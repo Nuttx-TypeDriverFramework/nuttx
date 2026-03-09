@@ -208,4 +208,8 @@ if(CONFIG_STM32H7_WWDG)
   list(APPEND SRCS stm32_wwdg.c)
 endif()
 
+if(CONFIG_STM32H7_RNG)
+  list(APPEND SRCS stm32_rng.c)
+endif()
+
 target_sources(arch PRIVATE ${SRCS})

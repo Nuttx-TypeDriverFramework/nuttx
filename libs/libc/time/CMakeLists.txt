@@ -36,6 +36,7 @@ set(SRCS
     lib_asctimer.c
     lib_ctime.c
     lib_ctimer.c
+    tzvars.c
     lib_gethrtime.c)
 
 if(CONFIG_LIBC_LOCALTIME)

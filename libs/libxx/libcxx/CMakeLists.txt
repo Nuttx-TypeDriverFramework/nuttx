@@ -66,6 +66,9 @@ if(CONFIG_LIBCXX)
 
   endif()
 
+  #复制__config到libcxx/include/__config
+  file(COPY ${CMAKE_CURRENT_LIST_DIR}/__config DESTINATION ${CMAKE_CURRENT_LIST_DIR}/libcxx/include)
+
   nuttx_create_symlink(${CMAKE_CURRENT_LIST_DIR}/libcxx/include
                        ${CMAKE_BINARY_DIR}/include/libcxx)
 

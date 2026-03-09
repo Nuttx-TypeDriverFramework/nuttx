@@ -82,4 +82,8 @@ void arm_fpuconfig(void)
   regval = getreg32(NVIC_CPACR);
   regval |= NVIC_CPACR_CP_FULL(10) | NVIC_CPACR_CP_FULL(11);
   putreg32(regval, NVIC_CPACR);
+
+  regval = getreg32(NVIC_CFGCON);
+  regval |= NVIC_CFGCON_DIV0TRP;
+  putreg32(regval,NVIC_CFGCON);
 }

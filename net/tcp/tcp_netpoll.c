@@ -392,7 +392,7 @@ notify:
    * error such as ENETDOWN above). Propagate these to the poller now.
    */
 
-  poll_notify(&fds, 1, eventset);
+  //poll_notify(&fds, 1, eventset); //bygq poll_notify只由tcp_poll_eventhandler调用一次即可，这里调用会导致重复通知
 
 errout_with_lock:
   conn_dev_unlock(&conn->sconn, conn->dev);

@@ -108,7 +108,7 @@ void up_tls_initialize(struct tls_info_s *info)
  *
  ****************************************************************************/
 
-__attribute__((naked))
+__attribute__((naked)) 
 void *__aeabi_read_tp(void)
 {
   __asm__ __volatile__
@@ -116,5 +116,5 @@ void *__aeabi_read_tp(void)
       "push {r1-r3, lr}\n\t"
       "bl arm_read_tp\n\t"
       "pop {r1-r3, pc}\n\t"
-    );
+    ); 
 }

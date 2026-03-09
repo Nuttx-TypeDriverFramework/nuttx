@@ -12,19 +12,6 @@ choice
 	default ARCH_CHIP_STM32H743ZI
 	depends on ARCH_CHIP_STM32H7
 
-config ARCH_CHIP_STM32H723VG
-	bool "STM32H723VG"
-	select STM32H7_STM32H7X3XX
-	select STM32H7_STM32H72XXX_OR_STM32H73XXX
-	select STM32H7_FLASH_CONFIG_G
-	select STM32H7_IO_CONFIG_V
-	select STM32H7_HAVE_FDCAN1
-	select STM32H7_HAVE_FDCAN2
-	select STM32H7_HAVE_FDCAN3
-	---help---
-		STM32 H7 Cortex M7, 1024 Kb FLASH, 564K Kb SRAM,
-		LQFP144
-
 config ARCH_CHIP_STM32H723ZG
 	bool "STM32H723ZG"
 	select STM32H7_STM32H7X3XX
@@ -38,6 +25,28 @@ config ARCH_CHIP_STM32H723ZG
 		STM32 H7 Cortex M7, 1024 Kb FLASH, 564K Kb SRAM,
 		LQFP144
 
+	select STM32H7_STM32H72XXX_OR_STM32H73XXX
+	select STM32H7_HAVE_FDCAN1
+	select STM32H7_HAVE_FDCAN2
+	select STM32H7_HAVE_FDCAN3
+
+config ARCH_CHIP_STM32H723VG
+	bool "STM32H723VG"
+	select STM32H7_STM32H7X3XX
+	select STM32H7_STM32H72XXX_OR_STM32H73XXX
+	select STM32H7_FLASH_CONFIG_G
+	select STM32H7_IO_CONFIG_V
+	select STM32H7_HAVE_FDCAN1
+	select STM32H7_HAVE_FDCAN2
+	select STM32H7_HAVE_FDCAN3
+	---help---
+		STM32 H7 Cortex M7, 1024 Kb FLASH, 564K Kb SRAM,
+		LQFP100
+
+	select STM32H7_STM32H72XXX_OR_STM32H73XXX
+	select STM32H7_HAVE_FDCAN1
+	select STM32H7_HAVE_FDCAN2
+	select STM32H7_HAVE_FDCAN3
 config ARCH_CHIP_STM32H743AG
 	bool "STM32H743AG"
 	select STM32H7_STM32H7X3XX
@@ -735,9 +744,23 @@ config STM32H7_HAVE_FDCAN3
 	bool
 	default n
 
-config STM32H7_HAVE_RNG
+config STM32H7_HAVE_CRYP
 	bool
 	default n
+	---help---
+		This MCU supports hardware AES/DES/TDES cryptographic accelerator (CRYP).
+
+config STM32H7_HAVE_HASH
+	bool
+	default n
+	---help---
+		This MCU supports hardware hash processor (HASH) for SHA1/SHA2.
+
+config STM32H7_HAVE_CRC
+	bool
+	default n
+	---help---
+		This MCU supports hardware CRC calculation unit.
 
 # These "hidden" settings are the OR of individual peripheral selections
 # indicating that the general capability is required.
@@ -970,11 +993,6 @@ config STM32H7_FDCAN1
 
 config STM32H7_FDCAN2
 	bool "FDCAN2"
-	default n
-	select STM32H7_FDCAN
-
-config STM32H7_FDCAN3
-	bool "FDCAN3"
 	default n
 	select STM32H7_FDCAN
 

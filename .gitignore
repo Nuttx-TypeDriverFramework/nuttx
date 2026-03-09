@@ -79,6 +79,8 @@ uImage
 .DS_Store
 tools/gdb/__pycache__
 /build
+/build_boot
+/build_app
 .ccls-cache
 compile_commands.json
 imx9-sdimage.img
@@ -88,3 +90,13 @@ SAVEconfig
 .aider*
 imx9-norimage.img
 config.txt
+*.user
+*.uvoptx
+build_nativeaot_publish_stm32h723
+build_boot_stm32h723
+build_nativeaot_stm32h723
+build_nativeaot_publish_stm32h750
+build_nativeaot_stm32h750
+build_evcc_stm32h750
+build_secc_stm32h750
+build_nativeaot_publish_stm32h723_test_llvm

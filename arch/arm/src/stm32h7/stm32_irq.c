@@ -196,6 +196,149 @@ static int stm32_reserved(int irq, void *context, void *arg)
 }
 #endif
 
+
+#include "signal/signal.h"
+
+
+
+#include <stdint.h>
+
+union CFSR_Type{
+    uint32_t value; // 完整的32位CFSR寄存器值
+    struct cfsr_bits{
+        /* 存储器管理故障状态寄存器 (MMFSR, bits 0-7) */
+        struct {
+          uint8_t IACCVIOL  : 1;  // bit 0: 指令访问违例
+          uint8_t DACCVIOL  : 1;  // bit 1: 数据访问违例
+          uint8_t           : 1;  // bit 2: 保留
+          uint8_t MUNSTKERR : 1;  // bit 3: 异常返回时出栈失败
+          uint8_t MSTKERR   : 1;  // bit 4: 异常进入时压栈失败
+          uint8_t MLSPERR   : 1;  // bit 5: 浮点寄存器惰性压栈/出栈错误
+          uint8_t           : 1;  // bit 6: 保留
+          uint8_t MMARVALID : 1;  // bit 7: MMFAR寄存器内容有效
+        } mmfsr;
+        
+        /* 总线故障状态寄存器 (BFSR, bits 8-15) */
+        struct {
+          uint8_t IBUSERR   : 1;  // bit 8: 指令总线错误
+          uint8_t PRECISERR  : 1;  // bit 9: 精确总线错误
+          uint8_t IMPRECISERR: 1;  // bit 10: 不精确总线错误
+          uint8_t UNSTKERR  : 1;  // bit 11: 异常返回时出栈失败
+          uint8_t STKERR    : 1;  // bit 12: 异常进入时压栈失败
+          uint8_t LSPERR    : 1;  // bit 13: 浮点寄存器惰性压栈/出栈错误
+          uint8_t           : 1;  // bit 14: 保留
+          uint8_t BFARVALID : 1;  // bit 15: BFAR寄存器内容有效
+        } bfsr;
+        
+        /* 用法故障状态寄存器 (UFSR, bits 16-31) */
+        struct {
+          uint16_t UNDEFINSTR : 1; // bit 16: 尝试执行未定义指令
+          uint16_t INVSTATE   : 1; // bit 17: 非法EPSR状态导致指令执行错误
+          uint16_t INVPC      : 1; // bit 18: 非法EXC_RETURN值导致异常返回错误
+          uint16_t NOCP       : 1; // bit 19: 尝试使用协处理器指令但协处理器不存在或未被使能
+          uint16_t            : 4; // bits 20-23: 保留
+          uint16_t UNALIGNED  : 1; // bit 24: 非对齐内存访问
+          uint16_t DIVBYZERO  : 1; // bit 25: 除零错误
+          uint16_t            : 6; // bits 26-31: 保留
+        } ufsr;
+    } bits;
+} ;
+
+/* SCB Configurable Fault Status Register (CFSR) 地址 */
+#define SCB_CFSR  (*(volatile union CFSR_Type *)0xE000ED28)
+
+
+int bus_fault_count=0;
+uint32_t cfsr_old=0;
+int stm32_busfault(int irq, void *context, void *arg)
+{
+  up_irq_save();
+
+  volatile union CFSR_Type cfsr=SCB_CFSR;
+  bus_fault_count++;
+  cfsr_old=cfsr.value;
+
+  
+  /* 通过写1清除BFSR标志位 */
+  cfsr.bits.bfsr.IBUSERR    = 1;
+  cfsr.bits.bfsr.PRECISERR  = 1;
+  cfsr.bits.bfsr.IMPRECISERR= 1;
+  cfsr.bits.bfsr.UNSTKERR   = 1;
+  cfsr.bits.bfsr.STKERR     = 1;
+  cfsr.bits.bfsr.LSPERR     = 1;
+  SCB_CFSR = cfsr;
+  
+  struct tcb_s **running_task = &g_running_tasks[this_cpu()];
+  struct tcb_s *tcb           = *running_task;
+  siginfo_t info;
+  memset(&info, 0, sizeof(siginfo_t));
+  info.si_signo = SIGSEGV;
+  info.si_code  = BUS_ADRALN;
+  info.si_errno = EFAULT;
+  nxsig_dispatch(tcb->pid, &info, true);
+
+  return 0;
+}
+int usage_fault_count=0;
+static int stm32_usagefault(int irq, void *context, void *arg)
+{
+  up_irq_save();
+  usage_fault_count++;
+  
+  /* 读取并清除Usage Fault状态标志位 */
+  volatile union CFSR_Type cfsr = SCB_CFSR;
+  
+  /* 通过写1清除UFSR标志位 */
+  cfsr.bits.ufsr.UNDEFINSTR = 1;
+  cfsr.bits.ufsr.INVSTATE = 1;
+  cfsr.bits.ufsr.INVPC = 1;
+  cfsr.bits.ufsr.NOCP = 1;
+  cfsr.bits.ufsr.UNALIGNED = 1;
+  cfsr.bits.ufsr.DIVBYZERO = 1;
+  SCB_CFSR = cfsr;
+
+  struct tcb_s **running_task = &g_running_tasks[this_cpu()];
+  struct tcb_s *tcb           = *running_task;
+  siginfo_t info;
+  memset(&info, 0, sizeof(siginfo_t));
+  info.si_signo = SIGSEGV;
+  info.si_code  = BUS_ADRALN;
+  info.si_errno = EFAULT;
+  nxsig_dispatch(tcb->pid, &info, true);
+
+  return 0;
+}
+//arm_memfault
+int mem_fault_count=0;
+static int stm32_memfault(int irq, void *context, void *arg)
+{
+  up_irq_save();
+  mem_fault_count++;
+  
+  /* 读取并清除MemManage Fault状态标志位 */
+  volatile union CFSR_Type cfsr = SCB_CFSR;
+  
+  /* 通过写1清除MMFSR标志位 */
+  cfsr.bits.mmfsr.IACCVIOL  = 1;
+  cfsr.bits.mmfsr.DACCVIOL  = 1;
+  cfsr.bits.mmfsr.MUNSTKERR = 1;
+  cfsr.bits.mmfsr.MSTKERR   = 1;
+  cfsr.bits.mmfsr.MLSPERR   = 1;
+  SCB_CFSR = cfsr;
+  
+  struct tcb_s **running_task = &g_running_tasks[this_cpu()];
+  struct tcb_s *tcb           = *running_task;
+  siginfo_t info;
+  memset(&info, 0, sizeof(siginfo_t));
+  info.si_signo = SIGSEGV;
+  info.si_code  = BUS_ADRALN;
+  info.si_errno = EFAULT;
+  nxsig_dispatch(tcb->pid, &info, true);
+  return 0;
+}
+
+
+
 /****************************************************************************
  * Name: stm32_prioritize_syscall
  *
@@ -494,11 +637,17 @@ void up_irqinitialize(void)
 
 #ifdef CONFIG_DEBUG_FEATURES
   irq_attach(STM32_IRQ_NMI, stm32_nmi, NULL);
-#ifndef CONFIG_ARM_MPU
-  irq_attach(STM32_IRQ_MEMFAULT, arm_memfault, NULL);
+  up_enable_irq(STM32_IRQ_NMI);//bygq
+#ifdef CONFIG_ARM_MPU
+  irq_attach(STM32_IRQ_MEMFAULT, stm32_memfault, NULL); //bygq arm_memfault
+  up_enable_irq(STM32_IRQ_MEMFAULT);//bygq
 #endif
-  irq_attach(STM32_IRQ_BUSFAULT, arm_busfault, NULL);
-  irq_attach(STM32_IRQ_USAGEFAULT, arm_usagefault, NULL);
+  irq_attach(STM32_IRQ_BUSFAULT, stm32_busfault, NULL);//bygq arm_busfault
+  up_enable_irq(STM32_IRQ_BUSFAULT);//bygq
+
+  irq_attach(STM32_IRQ_USAGEFAULT, stm32_usagefault, NULL);//bygq arm_usagefault
+  up_enable_irq(STM32_IRQ_USAGEFAULT);//bygq
+
   irq_attach(STM32_IRQ_PENDSV, stm32_pendsv, NULL);
   arm_enable_dbgmonitor();
   irq_attach(STM32_IRQ_DBGMONITOR, arm_dbgmonitor, NULL);
@@ -519,7 +668,7 @@ void up_irqinitialize(void)
   /* And finally, enable interrupts */
 
   arm_color_intstack();
-  up_irq_enable();
+  //up_irq_enable();
 #endif
 }
 

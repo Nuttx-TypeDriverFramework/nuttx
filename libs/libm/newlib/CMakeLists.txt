@@ -62,8 +62,10 @@ if(CONFIG_LIBM_NEWLIB)
   # Flags
   # ############################################################################
 
-  set(CFLAGS -Wno-undef -Wno-unused-but-set-variable -D__int32_t=int32_t
-             -D__uint32_t=uint32_t -D_REENT=0 -D_REENT_THREAD_LOCAL=1)
+  set(CFLAGS -Wno-undef -Wno-unused-but-set-variable 
+            #-D__int32_t=int
+            #-D__uint32_t=unsigned int 
+             -D_REENT=0 -D_REENT_THREAD_LOCAL=1)
 
   # ############################################################################
   # Sources
@@ -161,6 +163,9 @@ if(CONFIG_LIBM_NEWLIB)
   set_property(
     TARGET nuttx
     APPEND
-    PROPERTY NUTTX_INCLUDE_DIRECTORIES ${CMAKE_CURRENT_LIST_DIR}/include)
+    PROPERTY NUTTX_INCLUDE_DIRECTORIES ${CMAKE_CURRENT_LIST_DIR}/include
 
+    #添加头文件路径${CMAKE_CURRENT_LIST_DIR}/newlib/newlib/libc/include/sys
+    #PROPERTY NUTTX_INCLUDE_DIRECTORIES ${CMAKE_CURRENT_LIST_DIR}/newlib/newlib/libc/include/sys
+    )
 endif()

@@ -161,7 +161,7 @@ static int pkt_in(FAR struct net_driver_s *dev)
   if (conn)
     {
       uint32_t flags;
-
+#if 0
       if (conn->pendiob == dev->d_iob)
         {
           /* Do not read back the packet sent by oneself */
@@ -170,6 +170,7 @@ static int pkt_in(FAR struct net_driver_s *dev)
           pkt_conn_list_unlock();
           return OK;
         }
+#endif
 
 #if defined(CONFIG_NET_TIMESTAMP) && !defined(CONFIG_ARCH_HAVE_NETDEV_TIMESTAMP)
       /* Get system as timestamp if no hardware timestamp */

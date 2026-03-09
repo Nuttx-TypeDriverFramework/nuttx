@@ -237,7 +237,8 @@ void mld_send(FAR struct net_driver_s *dev, FAR struct mld_group_s *group,
   ra->hbyh.nxthdr = IP_PROTO_ICMP6;          /* ICMPv6 payload follows extension header */
   ra->hbyh.len    = 1;                       /* One 8-octet option follows */
   ra->type        = HOPBYHOP_ROUTER_ALERT;   /* Router alert */
-
+  ra->len         = 2;                       /*bygq Length of value field is 2 bytes */
+  ra->value       = HTONS(OPT_RA_MLD);                       /*bygq MLD uses value 0 (default) */
   /* Format the MLD ICMPv6 payload into place after the IPv6 header (with
    * router alert)
    */

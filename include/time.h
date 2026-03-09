@@ -241,6 +241,8 @@ int nanosleep(FAR const struct timespec *rqtp, FAR struct timespec *rmtp);
 void tzset(void);
 #endif
 
+extern long _timezone;
+
 #undef EXTERN
 #if defined(__cplusplus)
 }

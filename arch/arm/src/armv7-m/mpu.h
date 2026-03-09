@@ -482,16 +482,18 @@ void mpu_initialize(const struct mpu_region_s *table, size_t count,
  *
  * Description:
  *   Configure a region as user internal SRAM
- *
+ * https://community.st.com/t5/stm32-mcus-products/ldrex-instruction-on-the-stm32h755-when-mpu-activated-causes/td-p/174169
+ * the ldrex/strex instructions cause a MemManage fault when the MPU is enabled
+ * you have to configure ram as normal memory and bufferable & cacheable &  no shareable
  ****************************************************************************/
 
 #define mpu_user_intsram(base, size) \
   /* The configure the region */ \
   mpu_configure_region(base, size, \
-                       MPU_RASR_TEX_SO   | /* Ordered            */ \
+                       MPU_RASR_TEX_NOR   | /* Ordered            */ \
                        MPU_RASR_C        | /* Cacheable          */ \
-                                           /* Not Bufferable     */ \
-                       MPU_RASR_S        | /* Shareable          */ \
+                       MPU_RASR_B|                    /* Bufferable     */ \
+                              /*MPU_RASR_S  Not Shareable          */ \
                        MPU_RASR_AP_RWRW    /* P:RW   U:RW        */ \
                                            /* Instruction access */)
 

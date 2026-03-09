@@ -95,4 +95,9 @@ if(CONFIG_GOLDFISH_PIPE)
   list(APPEND SRCS goldfish_pipe.c)
 endif()
 
+if(CONFIG_GET_UNIQUEID)
+  list(APPEND SRCS uniqueid.c)
+endif()
+
+
 target_sources(drivers PRIVATE ${SRCS})

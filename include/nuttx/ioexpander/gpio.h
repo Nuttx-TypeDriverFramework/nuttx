@@ -201,6 +201,8 @@ struct gpio_dev_s
   FAR struct pollfd *fds[CONFIG_DEV_GPIO_NPOLLWAITERS];
 #endif
 
+  void *interrupt_arg;/* The argument provided to the interrupt handler. */
+
   /* Device specific, lower-half information may follow. */
 };
 

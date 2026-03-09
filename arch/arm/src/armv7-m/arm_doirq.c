@@ -60,7 +60,8 @@ uint32_t *arm_doirq(int irq, uint32_t *regs)
 {
   struct tcb_s **running_task = &g_running_tasks[this_cpu()];
   struct tcb_s *tcb           = *running_task;
-
+  struct sigcontext *sigcontext=(struct sigcontext *)regs;
+  (void)sigcontext;
   /* This judgment proves that (*running_task)->xcp.regs
    * is invalid, and we can safely overwrite it.
    */
@@ -101,6 +102,13 @@ uint32_t *arm_doirq(int irq, uint32_t *regs)
   else
     {
       irq_dispatch(irq, regs);
+#ifdef CONFIG_ENABLE_ALL_SIGNALS
+      if (tcb->sigdeliver)
+      {
+
+        up_schedule_sigaction(tcb);
+      }
+#endif      
     }
 
   tcb = this_task();

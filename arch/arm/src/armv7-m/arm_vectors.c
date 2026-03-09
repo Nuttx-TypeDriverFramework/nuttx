@@ -58,12 +58,18 @@
 
 extern void __start(void);
 
-static void start(void)
+__attribute__((naked,no_instrument_function)) void start(void)
 {
   /* Zero lr to mark the end of backtrace */
-
-  asm volatile ("mov lr, #0\n\t"
-                "b  __start\n\t");
+  __asm__ __volatile__ (
+      "ldr r0, =%0\n\t"
+      "msr msp, r0\n\t"
+      "mov lr, #0\n\t"
+      "b __start\n\t"
+      :
+      : "i" (IDLE_STACK)
+      : "r0"
+  );
 }
 
 /****************************************************************************

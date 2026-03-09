@@ -139,7 +139,7 @@ void nxsig_deliver(FAR struct tcb_s *stcb)
 
           leave_critical_section(flags);
           (*sigq->action.sighandler)(sigq->info.si_signo, &sigq->info,
-                                     NULL);
+                                     stcb->xcp.saved_regs);
         }
       else
 #endif
@@ -170,7 +170,7 @@ void nxsig_deliver(FAR struct tcb_s *stcb)
 
           leave_critical_section(flags);
           (*sigq->action.sighandler)(sigq->info.si_signo, &sigq->info,
-                                     NULL);
+                                     stcb->xcp.saved_regs);
         }
 
       /* Indicate that a signal has been delivered */

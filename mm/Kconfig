@@ -295,7 +295,6 @@ config MM_PGALLOC
 		Enable support for a MMU physical page allocator based on the
 		granule allocator.
 
-if MM_PGALLOC
 
 config MM_PGSIZE
 	int "Page Size"
@@ -312,8 +311,6 @@ config DEBUG_PGALLOC
 	---help---
 		Just like DEBUG_MM, but only generates output from the page
 		allocation logic.
-
-endif # MM_PGALLOC
 
 config MM_SHM
 	bool "Shared memory support"

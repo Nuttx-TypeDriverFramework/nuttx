@@ -73,6 +73,9 @@ endif()
 
 if(CONFIG_SCHED_THREAD_LOCAL)
   list(APPEND SRCS arm_tls.c)
+    if(CONFIG_BUILD_PROTECTED)
+      target_sources(arch_interface PRIVATE arm_tls.c)
+    endif()
 endif()
 
 if(CONFIG_UNWINDER_FRAME_POINTER)

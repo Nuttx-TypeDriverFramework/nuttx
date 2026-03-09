@@ -149,7 +149,7 @@ int ipv6_setsockopt(FAR struct socket *psock, int option,
       case IPV6_V6ONLY:           /* Restrict AF_INET6 socket to IPv6
                                    * communications only */
         nwarn("WARNING: Unimplemented IPv6 option: %d\n", option);
-        ret = -ENOSYS;
+        ret = OK;//bygq -ENOSYS;
         break;
 
       case IPV6_UNICAST_HOPS:     /* Unicast hop limit */

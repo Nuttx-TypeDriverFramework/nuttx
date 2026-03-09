@@ -103,7 +103,7 @@ void stm32_clockconfig(void)
 #ifndef CONFIG_STM32H7_BYPASS_CLOCKCONFIG
   /* Make sure that we are starting in the reset state */
 
-  rcc_reset();
+  //rcc_reset();
 
 #  if defined(CONFIG_STM32H7_PWR)
 

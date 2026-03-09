@@ -1,0 +1,8 @@
+*.exe binary
+*.a binary
+*.dll binary
+*.o binary
+*.png binary
+*.jpg binary
+*.zip binary
+*.pdf binary

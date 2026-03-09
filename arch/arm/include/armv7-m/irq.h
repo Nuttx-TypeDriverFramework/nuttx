@@ -253,7 +253,76 @@ struct xcptcontext
 /****************************************************************************
  * Public Data
  ****************************************************************************/
+struct sigcontext
+{
+    uint32_t  arm_sp;//             (0)  /* R13 = SP at time of interrupt */
+    uint32_t  arm_BASEPRI;//             (1)  /* BASEPRI */
+    uint32_t  arm_r4;//                  (2)  /* R4 */
+    uint32_t  arm_r5;//                  (3)  /* R5 */
+    uint32_t  arm_r6;//                  (4)  /* R6 */
+    uint32_t  arm_r7 ;//                 (5)  /* R7 */
+    uint32_t  arm_r8;//                  (6)  /* R8 */
+    uint32_t  arm_r9;//                  (7)  /* R9 */
+    uint32_t  arm_r10;//                 (8)  /* R10 */
+    uint32_t  arm_r11;//                (9)  /* R11 */
+    uint32_t  arm_CONTROL;//             (10) /* CONTROL */
+    uint32_t  arm_EXC_RETURN;//          (11) /* EXC_RETURN */
+    #ifdef CONFIG_ARCH_FPU
+    uint32_t arm_s16;
+    uint32_t arm_s17;
+    uint32_t arm_s18;
+    uint32_t arm_s19;
+    uint32_t arm_s20;
+    uint32_t arm_s21;
+    uint32_t arm_s22;
+    uint32_t arm_s23;
+    uint32_t arm_s24;
+    uint32_t arm_s25;
+    uint32_t arm_s26;
+    uint32_t arm_s27;
+    uint32_t arm_s28;
+    uint32_t arm_s29;
+    uint32_t arm_s30;
+    uint32_t arm_s31;
+    #endif
+    uint32_t  arm_r0;//   
+    uint32_t  arm_r1;//  
+    uint32_t  arm_r2;//
+    uint32_t  arm_r3;//
+    uint32_t  arm_r12;//
+    uint32_t  arm_lr;//                  (5)  /* R14 = LR */
+    uint32_t  arm_pc;//                  (6)  /* R15 = PC */
+    uint32_t  arm_xpsr;//               (7)  /* xPSR */  
+    #ifdef CONFIG_ARCH_FPU
+    uint32_t arm_s0;
+    uint32_t arm_s1;
+    uint32_t arm_s2;
+    uint32_t arm_s3;
+    uint32_t arm_s4;
+    uint32_t arm_s5;
+    uint32_t arm_s6;
+    uint32_t arm_s7;
+    uint32_t arm_s8;
+    uint32_t arm_s9;
+    uint32_t arm_s10;
+    uint32_t arm_s11;
+    uint32_t arm_s12;
+    uint32_t arm_s13;
+    uint32_t arm_s14;
+    uint32_t arm_s15;
+    uint32_t arm_fpscr;
+    uint32_t arm_fp_reserved;
+    #endif
 
+};
+typedef struct ucontext_t
+{
+  union
+  {
+    struct sigcontext uc_mcontext;
+    uint32_t regs[XCPTCONTEXT_REGS];
+  };
+}ucontext_t;
 /****************************************************************************
  * Inline functions
  ****************************************************************************/

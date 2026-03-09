@@ -409,6 +409,9 @@ udp_ipv6_active(FAR struct net_driver_s *dev, FAR struct udp_conn_s *conn,
            */
 
           (net_ipv6addr_cmp(conn->u.ipv6.laddr, g_ipv6_unspecaddr) ||
+#ifdef CONFIG_NET_BROADCAST //bygq add this
+           net_ipv6addr_hdrcmp(ip->destipaddr, g_ipv6_allnodes) ||
+#endif          
            net_ipv6addr_hdrcmp(ip->destipaddr, conn->u.ipv6.laddr))))
         {
           /* Check if the socket is connection mode.  In this case, only

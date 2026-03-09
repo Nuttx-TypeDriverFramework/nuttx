@@ -250,6 +250,9 @@ endif()
 add_compile_options(-Wno-attributes -Wno-unknown-pragmas
                     $<$<COMPILE_LANGUAGE:C>:-Wstrict-prototypes>)
 
+#-fno-short-enums
+add_compile_options(-fno-short-enums) 
+
 # When all C++ code is built using GCC 7.1 or a higher version, we can safely
 # disregard warnings of the type "parameter passing for X changed in GCC 7.1."
 # Refer to :
@@ -277,3 +280,8 @@ endif()
 set(CMAKE_EXE_LINKER_FLAGS_INIT "--specs=nosys.specs")
 
 set(PREPROCESS ${CMAKE_C_COMPILER} ${CMAKE_C_FLAG_ARGS} -E -P -x c)
+
+if(CONFIG_HAVE_CXX)
+  list(APPEND CMAKE_CXX_STANDARD_INCLUDE_DIRECTORIES
+       ${CMAKE_SOURCE_DIR}/include/cxx)
+endif()

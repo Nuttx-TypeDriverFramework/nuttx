@@ -86,7 +86,7 @@ endif()
 
 # Architecture flags
 
-add_link_options(-Wl,--entry=__start)
+add_link_options(-Wl,--entry=start)
 add_link_options(-nostdlib)
 add_compile_options(-fno-common -Wall -Wshadow -Wundef -nostdlib)
 
