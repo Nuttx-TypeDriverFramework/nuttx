@@ -101,7 +101,7 @@ static void register_partition(FAR struct partition_s *part, FAR void *arg)
           return;
         }
 
-      snprintf(path, PATH_MAX, "%s/%s", reg->dir, part->name);
+      snprintf(path, PATH_MAX, "%s/%s", reg->dir, part->name); 
       if (state->blk != NULL)
         {
           register_partition_with_inode(path, 0660, state->blk,
