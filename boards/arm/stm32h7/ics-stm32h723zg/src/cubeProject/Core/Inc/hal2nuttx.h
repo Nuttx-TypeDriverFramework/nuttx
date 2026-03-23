@@ -1,0 +1,38 @@
+#ifndef HAL2NUTTX_H
+#define HAL2NUTTX_H
+
+#define FUNC_EXPORT_TO_CSHARP
+
+//DMA1_Stream0 DMA1_Stream1 给了nuttx 串口了
+//增加串口1的DMA支持
+#define UART1_TX_DMA_STREAM DMA1_Stream0
+#define UART1_TX_DMA_STREAM_IRQn DMA1_Stream0_IRQn
+
+#define UART1_RX_DMA_STREAM DMA1_Stream1
+#define UART1_RX_DMA_STREAM_IRQn DMA1_Stream1_IRQn
+
+#define ADC1_DMA_STREAM DMA1_Stream2
+#define ADC1_DMA_STREAM_IRQn DMA1_Stream2_IRQn
+
+#define SPI1_TX_DMA_STREAM DMA1_Stream3
+#define SPI1_TX_DMA_STREAM_IRQn DMA1_Stream3_IRQn
+
+#define SPI1_RX_DMA_STREAM DMA1_Stream4
+#define SPI1_RX_DMA_STREAM_IRQn DMA1_Stream4_IRQn
+
+#define ADC2_DMA_STREAM DMA1_Stream5
+//#define ADC2_DMA_STREAM_IRQn DMA1_Stream5_IRQn
+
+#define UART2_TX_DMA_STREAM DMA1_Stream6
+#define UART2_TX_DMA_STREAM_IRQn DMA1_Stream6_IRQn
+
+#define UART2_RX_DMA_STREAM DMA1_Stream7
+#define UART2_RX_DMA_STREAM_IRQn DMA1_Stream7_IRQn
+
+#define UART3_TX_DMA_STREAM DMA2_Stream0
+#define UART3_TX_DMA_STREAM_IRQn DMA2_Stream0_IRQn
+
+#define UART3_RX_DMA_STREAM DMA2_Stream1
+#define UART3_RX_DMA_STREAM_IRQn DMA2_Stream1_IRQn
+
+#endif
