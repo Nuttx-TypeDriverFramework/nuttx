@@ -328,6 +328,7 @@ bool Hal_Uart_Send(int32_t uartIndex, const uint8_t *buffer, uint32_t length,
     El_ResetSemaphore(obj->TxCompleteSem, 0);
     // Send data using DMA (all UARTs have DMA support)
     HAL_StatusTypeDef status;
+    up_clean_dcache((uintptr_t)buffer, (uintptr_t)buffer + (uintptr_t)length);
     status = HAL_UART_Transmit_DMA(obj->HuartHandle, (uint8_t *)buffer, length);
 
     if (status != HAL_OK)
@@ -336,7 +337,8 @@ bool Hal_Uart_Send(int32_t uartIndex, const uint8_t *buffer, uint32_t length,
     }
 
     // Wait for transmission complete with timeout (all UARTs use DMA)
-    return (El_TakeSemaphore(obj->TxCompleteSem, timeoutMs, 0) == QueueState_OK);
+    QueueState qs=El_TakeSemaphore(obj->TxCompleteSem, timeoutMs, 0);
+    return ( qs== QueueState_OK);
 }
 
 bool Hal_Uart_StartReceive(int32_t uartIndex)
@@ -351,6 +353,10 @@ bool Hal_Uart_StartReceive(int32_t uartIndex)
     {
         return false;
     }
+
+    // For DMA RX, clean possible dirty lines before DMA writes this region.
+    up_clean_dcache((uintptr_t)obj->RxBuffer,
+                    (uintptr_t)obj->RxBuffer + (uintptr_t)obj->RxBufferSize);
 
     HAL_UARTEx_ReceiveToIdle_DMA(obj->HuartHandle, obj->RxBuffer, obj->RxBufferSize);
     __HAL_DMA_DISABLE_IT(obj->HuartHandle->hdmarx, DMA_IT_HT);
@@ -375,6 +381,12 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
     struct UartObject *obj = GetUartObject(huart);
     if (obj && g_GlobalEventQueue && obj->RxBuffer && obj->RxBufferSize > 0)
     {
+        if (Size > 0)
+        {
+            up_invalidate_dcache((uintptr_t)obj->RxBuffer,
+                                 (uintptr_t)obj->RxBuffer + (uintptr_t)Size);
+        }
+
         UartEventNative evt;
         memset(&evt, 0, sizeof(evt));
         evt.EventType = ICS_UART_EVENT_TYPE_RX_DATA;

@@ -1,20 +1,20 @@
 
 
-OpenDocument="ics_app_main.cpp", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/apps/ics/NativeAot/user_code/ics_app_main.cpp", Line=24
-OpenDocument="irq_initialize.c", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/sched/irq/irq_initialize.c", Line=65
-OpenDocument="stm32_start.c", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/arch/arm/src/stm32h7/stm32_start.c", Line=238
+OpenDocument="nuttx.jdebug", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/boards/arm/stm32h7/ics-stm32h723zg/DebugProject/NativeAOT_Publish/nuttx.jdebug", Line=0
+OpenDocument="irq_initialize.c", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/sched/irq/irq_initialize.c", Line=64
+OpenDocument="stm32_start.c", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/arch/arm/src/stm32h7/stm32_start.c", Line=186
 OpenDocument="arm_vectors.c", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/arch/arm/src/armv7-m/arm_vectors.c", Line=53
 OpenDocument="nuttx.jdebug", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/boards/arm/stm32h7/ics-stm32h723zg/DebugProject/NativeAOT/nuttx.jdebug", Line=119
 OpenDocument="arm_doirq.c", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/arch/arm/src/armv7-m/arm_doirq.c", Line=59
 OpenDocument="hal2nuttx.dma.c", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/boards/arm/stm32h7/ics-stm32h723zg/src/cubeProject/Core/Src/hal2nuttx.dma.c", Line=33
 OpenDocument="stm32h7xx_hal_uart.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/boards/arm/stm32h7/ics-stm32h723zg/src/cubeProject/Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_uart.c", Line=3770
-OpenDocument="clock_delay.c", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/sched/clock/clock_delay.c", Line=70
+OpenDocument="clock_delay.c", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/sched/clock/clock_delay.c", Line=82
 OpenDocument="hal2nuttx.uart.c", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/boards/arm/stm32h7/ics-stm32h723zg/src/cubeProject/Core/Src/hal2nuttx.uart.c", Line=365
 OpenDocument="fs_fat32.c", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/fs/fat/fs_fat32.c", Line=937
 OpenDocument="stm32h7xx_hal_uart_ex.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/boards/arm/stm32h7/ics-stm32h723zg/src/cubeProject/Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_uart_ex.c", Line=983
 OpenDocument="stm32_irq.c", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/arch/arm/src/stm32h7/stm32_irq.c", Line=639
 OpenDocument="gc.cpp", FilePath="D:/Project/runtime_nuttx/src/coreclr/gc/gc.cpp", Line=9693
-OpenDocument="nuttx.jdebug", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/boards/arm/stm32h7/ics-stm32h723zg/DebugProject/NativeAOT_Publish/nuttx.jdebug", Line=96
+OpenDocument="ics_app_main.cpp", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/apps/ics/NativeAot/user_code/ics_app_main.cpp", Line=15
 OpenDocument="usercode.cpp", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/apps/ics/NativeAot/user_code/usercode.cpp", Line=29
 OpenDocument="fs_partition.c", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/fs/partition/fs_partition.c", Line=222
 OpenDocument="fs_findblockdriver.c", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/fs/driver/fs_findblockdriver.c", Line=90
@@ -43,24 +43,24 @@ OpenDocument="stm32_appinitialize.c", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_C
 OpenDocument="irq.h", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/include/nuttx/irq.h", Line=381
 OpenToolbar="Debug", Floating=0, x=0, y=0
 OpenWindow="Call Stack", DockArea=RIGHT, x=1, y=1, w=474, h=428, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0
-OpenWindow="Registers 1", DockArea=LEFT, x=0, y=1, w=638, h=368, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0, FilteredItems=[], RefreshRate=1
+OpenWindow="Registers 1", DockArea=LEFT, x=0, y=1, w=638, h=372, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0, FilteredItems=[], RefreshRate=1
 OpenWindow="Disassembly", DockArea=RIGHT, x=0, y=0, w=1381, h=428, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0
-OpenWindow="Break & Tracepoints", DockArea=LEFT, x=0, y=0, w=638, h=488, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0, VectorCatchIndexMask=124
+OpenWindow="Break & Tracepoints", DockArea=LEFT, x=0, y=0, w=638, h=484, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0, VectorCatchIndexMask=124
 OpenWindow="Memory 1", DockArea=BOTTOM, x=0, y=0, w=859, h=441, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0, EditorAddress=0xC0001000
 OpenWindow="Local Data", DockArea=RIGHT, x=0, y=1, w=906, h=428, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0
 OpenWindow="Watched Data 1", DockArea=BOTTOM, x=3, y=0, w=1059, h=441, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0
 OpenWindow="Instruction Trace", DockArea=BOTTOM, x=1, y=0, w=876, h=441, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0
 OpenWindow="Console", DockArea=BOTTOM, x=2, y=0, w=643, h=441, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0
 SmartViewPlugin="", Page="", Toolbar="Hidden", Window="SmartView 1"
-TableHeader="Local Data", SortCol="Value", SortOrder="DESCENDING", VisibleCols=["Name";"Value";"Location";"Size";"Type";"Access";"Scope"], ColWidths=[359;377;100;122;198;27;284]
 TableHeader="Call Stack", SortCol="Function", SortOrder="ASCENDING", VisibleCols=["Function";"Stack Frame";"Source";"PC";"Return Address";"Stack Used"], ColWidths=[864;198;203;100;100;102]
 TableHeader="Vector Catches", SortCol="", SortOrder="ASCENDING", VisibleCols=["";"Vector Catch";"Description"], ColWidths=[50;300;500]
-TableHeader="Break & Tracepoints", SortCol="Type", SortOrder="ASCENDING", VisibleCols=["";"Type";"Location";"Extras"], ColWidths=[100;100;259;257]
+TableHeader="Break & Tracepoints", SortCol="Type", SortOrder="ASCENDING", VisibleCols=["";"Type";"Location";"Extras"], ColWidths=[100;100;259;179]
 TableHeader="Power Sampling", SortCol="None", SortOrder="ASCENDING", VisibleCols=["Index";"Time";"Ch 0"], ColWidths=[100;100;100]
 TableHeader="Registers 1", SortCol="Name", SortOrder="ASCENDING", VisibleCols=["Address";"Name";"Value";"Description"], ColWidths=[46;262;232;329]
 TableHeader="Watched Data 1", SortCol="Expression", SortOrder="ASCENDING", VisibleCols=["Expression";"Value";"Location";"Refresh";"Access"], ColWidths=[326;388;240;105;100]
 TableHeader="RegisterSelectionDialog", SortCol="None", SortOrder="ASCENDING", VisibleCols=[], ColWidths=[]
-TableHeader="TargetExceptionDialog", SortCol="Name", SortOrder="ASCENDING", VisibleCols=["Name";"Value";"Address";"Description"], ColWidths=[327;363;100;978]
+TableHeader="Local Data", SortCol="Value", SortOrder="DESCENDING", VisibleCols=["Name";"Value";"Location";"Size";"Type";"Access";"Scope"], ColWidths=[359;377;100;122;198;27;212]
+TableHeader="TargetExceptionDialog", SortCol="Name", SortOrder="ASCENDING", VisibleCols=["Name";"Value";"Address";"Description"], ColWidths=[338;246;100;1084]
 WatchedExpression="g_system_ticks", RefreshRate=5, Window=Watched Data 1
 WatchedExpression="reserved_memory_limit", DisplayFormat=DISPLAY_FORMAT_HEX, Window=Watched Data 1
 WatchedExpression="reserved_memory", DisplayFormat=DISPLAY_FORMAT_HEX, Window=Watched Data 1

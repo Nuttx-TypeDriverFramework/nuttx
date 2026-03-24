@@ -37,7 +37,10 @@ static uint32_t pwm_last_valid_update_tick = 0;
 void UpdateCpAdc();
 // [UnmanagedCallersOnly(EntryPoint = "Managed_CpChange")]
 // public static void Managed_CpChange(float cp)
-extern void Managed_CpChange(float cp);
+__weak void Managed_CpChange(float cp)
+{
+  
+}
 
 
 
