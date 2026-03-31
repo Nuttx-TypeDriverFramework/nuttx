@@ -23,19 +23,17 @@ void OnProjectLoad (void) {
   // Dialog-generated settings
   //
   Project.SetTraceSource ("Trace Buffer");
-  Project.AddPathSubstitute ("D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/boards/arm/stm32h7/ics-stm32h723zg/DebugProject/nativeaot_multiple_link", "$(ProjectDir)");
-  Project.AddPathSubstitute ("d:/project/runtime_nuttx/src/nuttx_workspace/nuttx/boards/arm/stm32h7/ics-stm32h723zg/debugproject/nativeaot_multiple_link", "$(ProjectDir)");
   Project.SetDevice ("STM32H723ZG");
   Project.SetHostIF ("USB", "");
   Project.SetTargetIF ("SWD");
   Project.SetTIFSpeed ("4 MHz");
   Project.AddSvdFile ("$(InstallDir)/Config/CPU/Cortex-M7F.svd");
-  Project.AddSvdFile ("D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/boards/arm/stm32h7/ics-stm32h723zg/DebugProject/STM32H723.svd");
+  Project.AddSvdFile ("../STM32H723.svd");
   //
   // User settings
   //
   Edit.SysVar (VAR_TRACE_CORE_CLOCK, 550000000);
-  File.Open ("D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/build/build_nativeaot_multiple_link_stm32h723/nuttx.elf");
+  File.Open ("../../../../../../build/build_nativeaot_multiple_link_stm32h723/nuttx.elf");
 	//File.Open ("D:/Project/ICS_CSharpBoardSdk/ICS/stage2_c_test/build_generic/ics_nativeaot_user.elf"); 
 }
 
