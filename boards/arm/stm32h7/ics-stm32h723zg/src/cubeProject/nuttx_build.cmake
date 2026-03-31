@@ -1,5 +1,24 @@
+if(CONFIG_NATIVEAOT_LINKER_MULTIPLE_ENABLE)
+    add_library(hal STATIC)
+    nuttx_add_library_internal(hal STATIC)
+else()
+    nuttx_add_library(hal STATIC)
+endif()
 
-target_sources(board PRIVATE 
+target_compile_definitions(hal PRIVATE 
+    USE_HAL_DRIVER
+    STM32H7
+    STM32H723xx
+    USE_PWR_LDO_SUPPLY
+)
+target_include_directories(hal PRIVATE
+    ${NUTTX_APPS_DIR}/include
+    ${NUTTX_APPS_DIR}/ics
+    ${NUTTX_BOARD_DIR}/include
+)
+
+
+ target_sources(hal PRIVATE 
     #${CMAKE_CURRENT_LIST_DIR}/Core/Src/main.c
     #${CMAKE_CURRENT_LIST_DIR}/Core/Src/quadspi.c
     ${CMAKE_CURRENT_LIST_DIR}/Core/Src/system_stm32h7xx.c
@@ -10,6 +29,7 @@ target_sources(board PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/Core/Src/hal2nuttx.tim.c
     ${CMAKE_CURRENT_LIST_DIR}/Core/Src/hal2nuttx.dma.c
     ${CMAKE_CURRENT_LIST_DIR}/Core/Src/hal2nuttx.uart.c
+    #${CMAKE_CURRENT_LIST_DIR}/Core/Src/stm32h7_crypto_hw.c
     ${CMAKE_CURRENT_LIST_DIR}/Core/Src/fdcan.c
     #${CMAKE_CURRENT_LIST_DIR}/Core/Src/adc.c
     #${CMAKE_CURRENT_LIST_DIR}/Core/Src/dma.c
@@ -21,6 +41,7 @@ target_sources(board PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_cortex.c
     ${CMAKE_CURRENT_LIST_DIR}/Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal.c
     ${CMAKE_CURRENT_LIST_DIR}/Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_pwr_ex.c
+    ${CMAKE_CURRENT_LIST_DIR}/Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_pwr.c
     ${CMAKE_CURRENT_LIST_DIR}/Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_fdcan.c
     ${CMAKE_CURRENT_LIST_DIR}/Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_qspi.c
     ${CMAKE_CURRENT_LIST_DIR}/Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_spi.c
@@ -39,9 +60,8 @@ target_sources(board PRIVATE
 )
 
 
-
-target_include_directories(board PRIVATE ${CMAKE_CURRENT_LIST_DIR}/Core/Inc)
-target_include_directories(board PRIVATE ${CMAKE_CURRENT_LIST_DIR}) #因为某些C文件引用了xxx.h头文件,而xxx.h在nuttx/include下也有一份,这些c文件引用的其实是cubeProject下的头文件 所以需要把cubeProject目录加到包含路径中
-target_include_directories(board PRIVATE ${CMAKE_CURRENT_LIST_DIR}/Drivers/STM32H7xx_HAL_Driver/Inc)
-target_include_directories(board PRIVATE ${CMAKE_CURRENT_LIST_DIR}/Drivers/CMSIS/Device/ST/STM32H7xx/Include)
-target_include_directories(board PRIVATE ${CMAKE_CURRENT_LIST_DIR}/Drivers/CMSIS/Include)
+ target_include_directories(hal PRIVATE ${CMAKE_CURRENT_LIST_DIR}/Core/Inc)
+ target_include_directories(hal PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+ target_include_directories(hal PRIVATE ${CMAKE_CURRENT_LIST_DIR}/Drivers/STM32H7xx_HAL_Driver/Inc)
+ target_include_directories(hal PRIVATE ${CMAKE_CURRENT_LIST_DIR}/Drivers/CMSIS/Device/ST/STM32H7xx/Include)
+ target_include_directories(hal PRIVATE ${CMAKE_CURRENT_LIST_DIR}/Drivers/CMSIS/Include)

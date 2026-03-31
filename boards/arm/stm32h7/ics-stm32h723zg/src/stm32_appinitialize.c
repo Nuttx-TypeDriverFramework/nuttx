@@ -41,8 +41,8 @@
 #include <nuttx/mtd/mtd.h>
 #include <nuttx/kmalloc.h>
 #include <nuttx/usb/usbmonitor.h>
-#include "../include/board.h"
-#include "stm32_sd_partition.h"
+#include <board.h>
+#include <stm32_sd_partition.h>
 
 #ifdef CONFIG_STM32H7_FDCAN
 #include "stm32_fdcan_sock.h"
@@ -63,7 +63,6 @@
 #include "arm_internal.h"
 #include <arch/barriers.h>
 #include <mpu.h>
-#include <stm32h7xx_hal.h>
 /****************************************************************************
  * Pre-processor Definitions
  ****************************************************************************/
@@ -240,7 +239,7 @@ int board_app_initialize(uintptr_t arg)
       return ret;
     }
 #endif
-    Hal_Dma_Init();
+   // Hal_Dma_Init(); //放到用户代码里初始化
     //mse102x_initialize();
   return OK;
 }
@@ -248,7 +247,7 @@ int board_app_initialize(uintptr_t arg)
 void stm32_sdram_initialize(void);
 void stm32_boardinitialize(void)
 {
-#ifdef CONFIG_MENU_ICS_BOOT
+#if defined(CONFIG_MENU_ICS_BOOT) || defined(CONFIG_NATIVEAOT_LINKER_MULTIPLE_ENABLE)
   stm32_sdram_initialize();
 #endif
 }
@@ -322,6 +321,30 @@ void board_jmp2app(void *address)
 
 }
 #endif
+extern uint8_t SDRAM_START[];
+extern uint8_t SDRAM_END[];
+void ics_nativeaot_platform_configure_user_mpu_region(void)
+{
+  size_t userRamSize = (size_t)((uintptr_t)&SDRAM_END - (uintptr_t)&SDRAM_START);
+  mpu_control(false, false, false);
+  mpu_configure_region((void*)SDRAM_START,
+    userRamSize,
+    MPU_RASR_TEX_NOR|
+    MPU_RASR_C|
+    MPU_RASR_B|
+    MPU_RASR_AP_RWRW);
+
+  // 配置0地址的内存区域为不可访问 用来实现null reference异常的捕获
+  mpu_configure_region((void*)0x0,
+    0x1000,
+    MPU_RASR_TEX_NOR|
+    MPU_RASR_C|
+    MPU_RASR_B|
+    MPU_RASR_AP_NONO);
+
+  mpu_control(true, false, true);
+}
+
 int board_reset(int status)
 {
   up_systemreset();

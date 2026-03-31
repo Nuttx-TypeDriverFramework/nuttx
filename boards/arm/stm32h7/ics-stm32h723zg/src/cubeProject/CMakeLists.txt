@@ -35,64 +35,32 @@ enable_language(C ASM)
 add_executable(${CMAKE_PROJECT_NAME})
 
 # Add STM32CubeMX generated sources
-add_subdirectory(cmake/stm32cubemx)
+#add_subdirectory(cmake/stm32cubemx)
+
+#add cmake/stm32cubemx/jlink.cmake
+include(cmake/stm32cubemx/jlink.cmake)
 
 # Link directories setup
 target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined library search paths
 )
 
-#‘ˆº”»´æ÷±‡“Î—°œÓ -fno-short-enums
+# -fno-short-enums
 add_compile_options(-fno-short-enums)
 
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
-    Core/Src/qspi_w25q256.c
-    Core/Src/disk_test.c
-    Core/Src/ics_boot.c
-    Core/Src/hal2nuttx.tim.c
-    ReadFirmware/Firmware.InterFace.c
-    ReadFirmware/Firmware.Port.c
-    ReadFirmware/Jumper.cpp
-    ReadFirmware/IDL/XrpcCodeGen/Cpp/FirmwareV12.EmbedXrpcSerialization.cpp
-    EmbedLibrary/Win32.Port/El.Win32.Port.cpp
-    EmbedLibrary/SoftCrc32.c
-    mbedtls/library/bignum.c
-    mbedtls/library/platform_util.c
-    mbedtls/mbedtls.port.c
-    mbedtls/library/aes.c
-    mbedtls/library/rsa.c
-    mbedtls/library/sha1.c
-    mbedtls/library/sha256.c
-    mbedtls/library/sha512.c
-    mbedtls/library/md.c
-    mbedtls/library/md5.c
-    mbedtls/library/cmac.c
-    mbedtls/library/cipher.c
-    mbedtls/library/rsa_alt_helpers.c
-    mbedtls/library/oid.c
-    mbedtls/library/cipher_wrap.c
+    Core/Src/jlink_sdram.c
 )
 
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
-    # Add user defined include paths
-    ${CMAKE_SOURCE_DIR}/ReadFirmware
-    ${CMAKE_SOURCE_DIR}/ReadFirmware/IDL/XrpcCodeGen/Cpp
-    ${CMAKE_SOURCE_DIR}/EmbedLibrary
-    ${CMAKE_SOURCE_DIR}/mbedtls/include
-    ${CMAKE_SOURCE_DIR}/mbedtls
 )
 
 # Add project symbols (macros)
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined symbols
-)
-
-target_compile_definitions(FreeRTOS PRIVATE
-    configAPPLICATION_ALLOCATED_HEAP=1
-    configHEAP_5_REGIONS=xHeap_5_Regions
 )
 
 # Remove wrong libob.a library dependency when using cpp files
@@ -104,9 +72,13 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
 
     # Add user defined libraries
 )
-#elf…˙≥…bin s19Œƒº˛
+#
 add_custom_command(TARGET ${CMAKE_PROJECT_NAME} POST_BUILD
     COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${CMAKE_PROJECT_NAME}> ${CMAKE_PROJECT_NAME}.bin
     COMMAND ${CMAKE_OBJCOPY} -O srec $<TARGET_FILE:${CMAKE_PROJECT_NAME}> ${CMAKE_PROJECT_NAME}.s19
+    #ÂéªÊéâÁ¨¶Âè∑Ë°® ÁîüÊàê${CMAKE_PROJECT_NAME}.stripped.elf
+    COMMAND ${CMAKE_OBJCOPY} -O elf32-littlearm --strip-all $<TARGET_FILE:${CMAKE_PROJECT_NAME}> ${CMAKE_PROJECT_NAME}.stripped.elf
+    #ÈáçÊñ∞ÊîπÂêçÁîüÊàêstm32h723.sdram.stldr
+    #COMMAND mv ${CMAKE_PROJECT_NAME}.stripped.elf stm32h723.sdram.stldr
     COMMENT "Generating binary and s19 files: ${CMAKE_PROJECT_NAME}.bin, ${CMAKE_PROJECT_NAME}.s19"
 )

@@ -1,5 +1,6 @@
 #include "main.h"
 #include <time.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <string.h>
 #include <pthread.h>
@@ -17,9 +18,14 @@ uint32_t HAL_GetTick(void)
 void HAL_Delay(uint32_t Delay)
 {
    struct timespec req;
+  struct timespec rem;
    req.tv_sec = Delay / 1000;
-   req.tv_nsec = (Delay % 1000) * 1000000;
-   msleep(Delay);
+  req.tv_nsec = (Delay % 1000) * 1000000L;
+
+  while (nanosleep(&req, &rem) == -1 && errno == EINTR)
+  {
+    req = rem;
+  }
 }
 #endif
 void Error_Handler(void)

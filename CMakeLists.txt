@@ -243,9 +243,6 @@ endif()
 
 nuttx_export_kconfig(${NUTTX_DEFCONFIG})
 
-#打印NUTTX_DEFCONFIG
-message(STATUS "NUTTX_DEFCONFIG is: ${NUTTX_DEFCONFIG}")
-
 if(CONFIG_ARCH_BOARD_CUSTOM)
   get_filename_component(NUTTX_BOARD_DIR ${CONFIG_ARCH_BOARD_CUSTOM_DIR}
                          ABSOLUTE BASE_DIR ${NUTTX_DIR})

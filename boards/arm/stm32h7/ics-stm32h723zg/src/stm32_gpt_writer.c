@@ -23,7 +23,7 @@
 #include <nuttx/crc32.h>
 #include <nuttx/compiler.h>
 
-#include "stm32_gpt_writer.h"
+#include <stm32_gpt_writer.h>
 
 /****************************************************************************
  * Pre-processor Definitions
