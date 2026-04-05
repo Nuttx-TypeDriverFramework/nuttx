@@ -1915,14 +1915,6 @@ config ARCH_BOARD_WEACT_STM32H750
 	---help---
 		This is WeAct MiniSTM32H7xx (STM32H750VB) board.
 		
-config ARCH_BOARD_ICS_STM32H723ZG
-	bool "ICS STM32H723"
-	depends on ARCH_CHIP_STM32H723ZG
-	select ARCH_HAVE_LEDS
-	select ARCH_HAVE_BUTTONS
-	select ARCH_HAVE_IRQBUTTONS
-	---help---
-		This is ICS(STM32H723ZG) board.
 config ARCH_BOARD_NUCLEO_H723ZG
 	bool "STM32H723 Nucleo H723ZG"
 	depends on ARCH_CHIP_STM32H723ZG
@@ -4451,12 +4443,6 @@ source "boards/arm/stm32h7/weact-stm32h743/Kconfig"
 endif
 if ARCH_BOARD_WEACT_STM32H750
 source "boards/arm/stm32h7/weact-stm32h750/Kconfig"
-endif
-if ARCH_BOARD_ICS_STM32H723ZG
-source "boards/arm/stm32h7/ics-stm32h723zg/Kconfig"
-endif
-if ARCH_BOARD_ICS_STM32H750XB
-source "boards/arm/stm32h7/ics-stm32h750xb/Kconfig"
 endif
 if ARCH_BOARD_NUCLEO_H723ZG
 source "boards/arm/stm32h7/nucleo-h723zg/Kconfig"

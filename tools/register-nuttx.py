@@ -15,46 +15,24 @@ After registration, external projects can use:
 from __future__ import annotations
 
 import argparse
-import datetime as _dt
 import hashlib
-import json
 import os
 from pathlib import Path
-import subprocess
 import sys
-from typing import Optional
+import subprocess
 
 
-def _default_registry_root() -> Path:
-    override = os.environ.get("NUTTX_REGISTRY_HOME")
-    if override:
-        return Path(override).expanduser().resolve()
-
+def _default_package_root() -> Path:
     if os.name == "nt":
         local_app_data = os.environ.get("LOCALAPPDATA")
         if local_app_data:
-            return Path(local_app_data) / "NuttX" / "registry"
+            return Path(local_app_data) / "NuttX" / "cmake-packages"
 
     xdg_data_home = os.environ.get("XDG_DATA_HOME")
     if xdg_data_home:
-        return Path(xdg_data_home) / "nuttx" / "registry"
+        return Path(xdg_data_home) / "nuttx" / "cmake-packages"
 
-    return Path.home() / ".local" / "share" / "nuttx" / "registry"
-
-
-def _git_branch(repo_path: Path) -> Optional[str]:
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(repo_path), "rev-parse", "--abbrev-ref", "HEAD"],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-        branch = result.stdout.strip()
-        return branch or None
-    except Exception:
-        return None
+    return Path.home() / ".local" / "share" / "nuttx" / "cmake-packages"
 
 
 def _cmake_escape(path_text: str) -> str:
@@ -113,7 +91,7 @@ def main() -> int:
     parser.add_argument(
         "--registry-root",
         default="",
-        help="Override registry root. Default uses LOCALAPPDATA/.local share.",
+        help="Override package root for generated <name>Config.cmake files.",
     )
     parser.add_argument(
         "--force",
@@ -133,40 +111,23 @@ def main() -> int:
         print(f"error: path does not exist: {repo_path}", file=sys.stderr)
         return 2
 
-    registry_root = (
+    package_root = (
         Path(args.registry_root).expanduser().resolve()
         if args.registry_root
-        else _default_registry_root()
+        else _default_package_root()
     )
 
-    instances_dir = registry_root / "instances"
-    packages_root = registry_root / "cmake" / "packages"
-    package_dir = packages_root / args.name
-    instance_file = instances_dir / f"{args.name}.json"
+    package_dir = package_root / args.name
     config_file = package_dir / f"{args.name}Config.cmake"
 
-    if instance_file.exists() and not args.force:
+    if config_file.exists() and not args.force:
         print(
             f"error: registration '{args.name}' already exists. Use --force to overwrite.",
             file=sys.stderr,
         )
         return 3
 
-    instances_dir.mkdir(parents=True, exist_ok=True)
     package_dir.mkdir(parents=True, exist_ok=True)
-
-    branch = _git_branch(repo_path)
-    metadata = {
-        "name": args.name,
-        "kind": args.kind,
-        "path": str(repo_path),
-        "label": args.label,
-        "branch": branch,
-        "registered_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
-        "schema": 1,
-    }
-
-    instance_file.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     config_file.write_text(
         _package_config_text(args.name, args.kind, repo_path, args.label),
         encoding="utf-8",
@@ -178,7 +139,6 @@ def main() -> int:
     print(f"registered: {args.name}")
     print(f"  kind:          {args.kind}")
     print(f"  path:          {repo_path}")
-    print(f"  metadata:      {instance_file}")
     print(f"  package config:{config_file}")
     print("  CMake usage:   find_package({} REQUIRED CONFIG)".format(args.name))
     return 0
