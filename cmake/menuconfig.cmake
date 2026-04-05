@@ -24,8 +24,10 @@
 # changes)
 
 set(KCONFIG_ENV
-    "KCONFIG_CONFIG=${CMAKE_BINARY_DIR}/.config" "EXTERNALDIR=dummy"
-    "APPSDIR=${NUTTX_APPS_DIR}" "DRIVERS_PLATFORM_DIR=dummy"
+        "KCONFIG_CONFIG=${CMAKE_BINARY_DIR}/.config"
+        "EXTERNALDIR=${NUTTX_EXTERNALDIR_ENV}"
+        "APPSDIR=${NUTTX_APPS_DIR}"
+        "DRIVERS_PLATFORM_DIR=${NUTTX_DRIVERS_PLATFORM_ENV}"
     "APPSBINDIR=${NUTTX_APPS_BINDIR}" "BINDIR=${CMAKE_BINARY_DIR}")
 
 # Use qconfig instead of menuconfig since PowerShell not support curses

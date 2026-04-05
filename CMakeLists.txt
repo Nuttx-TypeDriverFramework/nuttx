@@ -106,6 +106,20 @@ if(NOT KCONFIGLIB)
   # cmake-format: on
 endif()
 
+# ---- Out-of-tree registry-based auto-discovery (optional) ----
+# Pass -DNUTTX_APPS_INSTANCE=<name> to discover NUTTX_APPS_DIR from registry
+# Pass -DNUTTX_EXTERNAL_DIR=<path>  to specify external user apps directory
+# Pass -DNUTTX_EXTRA_BOARD_DIRS=<path> to specify external board directories
+# Instances are registered via: python tools/register-nuttx.py <name> --kind ...
+
+if(NUTTX_APPS_INSTANCE AND NOT NUTTX_APPS_DIR)
+  find_package(${NUTTX_APPS_INSTANCE} QUIET CONFIG)
+  if(NUTTX_APPS_BASE)
+    set(NUTTX_APPS_DIR "${NUTTX_APPS_BASE}")
+    message(STATUS "Discovered NUTTX_APPS_DIR from registry [${NUTTX_APPS_INSTANCE}]: ${NUTTX_APPS_DIR}")
+  endif()
+endif()
+
 # BOARD CONFIG can be set to directory path, or <board-name>[/:]<config-name>
 # configuration pair
 
@@ -149,10 +163,24 @@ else()
   list(GET CONFIG_ARRAY 0 NUTTX_BOARD)
   list(GET CONFIG_ARRAY 1 NUTTX_CONFIG)
 
-  file(
-    GLOB NUTTX_BOARD_DIR
-    LIST_DIRECTORIES true
-    "${NUTTX_DIR}/boards/*/*/${NUTTX_BOARD}")
+  # Search registered external board directories FIRST (out-of-tree boards
+  # take priority over in-tree boards with the same name)
+  if(NUTTX_EXTRA_BOARD_DIRS)
+    foreach(_extra_bdir IN LISTS NUTTX_EXTRA_BOARD_DIRS)
+      if(IS_DIRECTORY "${_extra_bdir}/${NUTTX_BOARD}")
+        set(NUTTX_BOARD_DIR "${_extra_bdir}/${NUTTX_BOARD}")
+        break()
+      endif()
+    endforeach()
+  endif()
+
+  # Fallback: search standard NuttX boards tree
+  if(NOT NUTTX_BOARD_DIR)
+    file(
+      GLOB NUTTX_BOARD_DIR
+      LIST_DIRECTORIES true
+      "${NUTTX_DIR}/boards/*/*/${NUTTX_BOARD}")
+  endif()
 
   if(EXISTS ${NUTTX_BOARD_DIR}/configs/${NUTTX_CONFIG}/defconfig)
     set(NUTTX_DEFCONFIG ${NUTTX_BOARD_DIR}/configs/${NUTTX_CONFIG}/defconfig)
@@ -181,7 +209,13 @@ include(nuttx_process_config)
 include(nuttx_kconfig)
 nuttx_export_kconfig_by_value(${NUTTX_DEFCONFIG} "CONFIG_APPS_DIR")
 
-if((NOT NUTTX_APPS_DIR) AND (NOT CONFIG_APPS_DIR))
+if(NUTTX_APPS_DIR)
+  get_filename_component(NUTTX_APPS_DIR ${NUTTX_APPS_DIR} ABSOLUTE)
+  set(CONFIG_APPS_DIR)
+elseif(CONFIG_APPS_DIR)
+  set(NUTTX_APPS_DIR ${CONFIG_APPS_DIR})
+  set(CONFIG_APPS_DIR)
+else()
   if(EXISTS "${NUTTX_DIR}/../apps")
     set(NUTTX_APPS_DIR "${NUTTX_DIR}/../apps")
   elseif(EXISTS "${NUTTX_DIR}/../nuttx-apps")
@@ -192,9 +226,6 @@ if((NOT NUTTX_APPS_DIR) AND (NOT CONFIG_APPS_DIR))
         "apps/nuttx-apps directory is not found, use dummy directory instead")
     set(NUTTX_APPS_DIR "${NUTTX_DIR}/dummy")
   endif()
-else()
-  set(NUTTX_APPS_DIR ${CONFIG_APPS_DIR})
-  set(CONFIG_APPS_DIR)
 endif()
 
 #Under occasional special circumstances, CMAKE may detect that the ../apps directory does not exist. However, the issue disappears after converting the path to an absolute address.
@@ -220,8 +251,33 @@ set(ENV{PYTHONPYCACHEPREFIX} ${CMAKE_BINARY_DIR})
 set(ENV{APPSDIR} ${NUTTX_APPS_DIR}) # TODO: support not having apps/
 set(ENV{APPSBINDIR} ${NUTTX_APPS_BINDIR}) # TODO: support not having apps/
 set(ENV{BINDIR} ${CMAKE_BINARY_DIR}) # TODO: support not having apps/
-set(ENV{EXTERNALDIR} dummy) # TODO
-set(ENV{DRIVERS_PLATFORM_DIR} dummy) # TODO
+
+# out-of-tree external/platform directories
+if(NUTTX_EXTERNAL_DIR)
+  get_filename_component(NUTTX_EXTERNAL_DIR ${NUTTX_EXTERNAL_DIR} ABSOLUTE)
+  if(EXISTS "${NUTTX_EXTERNAL_DIR}/Kconfig")
+    set(NUTTX_EXTERNALDIR_ENV ${NUTTX_EXTERNAL_DIR})
+  else()
+    message(
+      WARNING
+        "NUTTX_EXTERNAL_DIR does not contain Kconfig: ${NUTTX_EXTERNAL_DIR}; use dummy"
+    )
+    set(NUTTX_EXTERNALDIR_ENV dummy)
+  endif()
+else()
+  set(NUTTX_EXTERNALDIR_ENV dummy)
+endif()
+
+if(NUTTX_DRIVERS_PLATFORM_DIR)
+  get_filename_component(NUTTX_DRIVERS_PLATFORM_DIR ${NUTTX_DRIVERS_PLATFORM_DIR}
+                         ABSOLUTE)
+  set(NUTTX_DRIVERS_PLATFORM_ENV ${NUTTX_DRIVERS_PLATFORM_DIR})
+else()
+  set(NUTTX_DRIVERS_PLATFORM_ENV dummy)
+endif()
+
+set(ENV{EXTERNALDIR} ${NUTTX_EXTERNALDIR_ENV})
+set(ENV{DRIVERS_PLATFORM_DIR} ${NUTTX_DRIVERS_PLATFORM_ENV})
 
 set(ENV{HOST_LINUX} n)
 set(ENV{HOST_MACOS} n)
@@ -286,8 +342,13 @@ endif()
 
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/drivers)
 
-if(EXISTS ${NUTTX_BOARD_ABS_DIR}/../drivers
-   AND EXISTS ${NUTTX_BOARD_ABS_DIR}/../drivers/Kconfig)
+if(NOT "${NUTTX_DRIVERS_PLATFORM_DIR}" STREQUAL ""
+  AND EXISTS "${NUTTX_DRIVERS_PLATFORM_DIR}"
+  AND EXISTS "${NUTTX_DRIVERS_PLATFORM_DIR}/Kconfig")
+  nuttx_create_symlink(${NUTTX_DRIVERS_PLATFORM_DIR}
+                       ${CMAKE_BINARY_DIR}/drivers/platform)
+elseif(EXISTS ${NUTTX_BOARD_ABS_DIR}/../drivers
+       AND EXISTS ${NUTTX_BOARD_ABS_DIR}/../drivers/Kconfig)
   nuttx_create_symlink(${NUTTX_BOARD_ABS_DIR}/../drivers
                        ${CMAKE_BINARY_DIR}/drivers/platform)
 else()
@@ -395,6 +456,12 @@ if(NOT EXISTS ${CMAKE_BINARY_DIR}/.config OR NOT "${NUTTX_DEFCONFIG}" STREQUAL
   message(STATUS "  Board:  ${NUTTX_BOARD}")
   message(STATUS "  Config: ${NUTTX_CONFIG}")
   message(STATUS "  Appdir: ${NUTTX_APPS_DIR}")
+  if(NUTTX_EXTERNAL_DIR)
+    message(STATUS "  External dir: ${NUTTX_EXTERNAL_DIR}")
+  endif()
+  if(NUTTX_DRIVERS_PLATFORM_DIR)
+    message(STATUS "  Platform drivers: ${NUTTX_DRIVERS_PLATFORM_DIR}")
+  endif()
 endif()
 
 # declare global custom targets at very beginning `nuttx_global` is used to hold
@@ -633,6 +700,11 @@ if(EXISTS ${NUTTX_APPS_DIR}/CMakeLists.txt)
 else()
   message(
     STATUS "Application directory not found at ${NUTTX_APPS_DIR}, skipping")
+endif()
+
+if(NOT "${NUTTX_EXTERNAL_DIR}" STREQUAL ""
+   AND EXISTS "${NUTTX_EXTERNAL_DIR}/CMakeLists.txt")
+  add_subdirectory(${NUTTX_EXTERNAL_DIR} external)
 endif()
 
 # after we traverse all build directories unify all target dependencies and all
