@@ -1,10 +1,5 @@
-if(CONFIG_NATIVEAOT_LINKER_MULTIPLE_ENABLE)
-    add_library(hal STATIC)
-    nuttx_add_library_internal(hal STATIC)
-else()
-    nuttx_add_library(hal STATIC)
-endif()
 
+nuttx_add_library(hal STATIC)
 target_compile_definitions(hal PRIVATE 
     USE_HAL_DRIVER
     STM32H7
@@ -17,7 +12,7 @@ target_include_directories(hal PRIVATE
     ${NUTTX_BOARD_DIR}/include
 )
 
-
+# 添加源文件
  target_sources(hal PRIVATE 
     #${CMAKE_CURRENT_LIST_DIR}/Core/Src/main.c
     #${CMAKE_CURRENT_LIST_DIR}/Core/Src/quadspi.c
@@ -29,7 +24,8 @@ target_include_directories(hal PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/Core/Src/hal2nuttx.tim.c
     ${CMAKE_CURRENT_LIST_DIR}/Core/Src/hal2nuttx.dma.c
     ${CMAKE_CURRENT_LIST_DIR}/Core/Src/hal2nuttx.uart.c
-    #${CMAKE_CURRENT_LIST_DIR}/Core/Src/stm32h7_crypto_hw.c
+    ${CMAKE_CURRENT_LIST_DIR}/Core/Src/hal2nuttx.flashdriver.c
+    ${CMAKE_CURRENT_LIST_DIR}/Core/Src/stm32h7_crypto_hw.c
     ${CMAKE_CURRENT_LIST_DIR}/Core/Src/fdcan.c
     #${CMAKE_CURRENT_LIST_DIR}/Core/Src/adc.c
     #${CMAKE_CURRENT_LIST_DIR}/Core/Src/dma.c
@@ -57,9 +53,12 @@ target_include_directories(hal PRIVATE
     #uart and uart_ex
     ${CMAKE_CURRENT_LIST_DIR}/Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_uart.c
     ${CMAKE_CURRENT_LIST_DIR}/Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_uart_ex.c
+    #flash and flash_ex
+    ${CMAKE_CURRENT_LIST_DIR}/Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_flash.c
+    ${CMAKE_CURRENT_LIST_DIR}/Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_flash_ex.c
 )
 
-
+# 添加 include 路径
  target_include_directories(hal PRIVATE ${CMAKE_CURRENT_LIST_DIR}/Core/Inc)
  target_include_directories(hal PRIVATE ${CMAKE_CURRENT_LIST_DIR})
  target_include_directories(hal PRIVATE ${CMAKE_CURRENT_LIST_DIR}/Drivers/STM32H7xx_HAL_Driver/Inc)

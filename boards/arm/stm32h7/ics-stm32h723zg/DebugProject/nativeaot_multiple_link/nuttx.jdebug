@@ -28,7 +28,7 @@ void OnProjectLoad (void) {
   Project.SetTargetIF ("SWD");
   Project.SetTIFSpeed ("4 MHz");
   Project.AddSvdFile ("$(InstallDir)/Config/CPU/Cortex-M7F.svd");
-  Project.AddSvdFile ("../STM32H723.svd");
+  Project.AddSvdFile ("D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/boards/arm/stm32h7/ics-stm32h723zg/DebugProject/STM32H723.svd");
   //
   // User settings
   //
@@ -201,11 +201,11 @@ void AfterTargetReset (void) {
 **********************************************************************
 */
 void AfterTargetDownload (void) {
-  //_SetupTarget();
-  Debug.Continue(); 
-  Util.Sleep(100); 
-  Debug.Halt();
-  Target.LoadMemory("D:/Project/ICS_CSharpBoardSdk/ICS/stage2_c_test/build_generic/ics_nativeaot_user_PostBuild.bin",0xC0000000+0x1000);
+  _SetupTarget();
+  //Debug.Continue(); 
+  //Util.Sleep(100); 
+  //Debug.Halt();
+  //Target.LoadMemory("D:/Project/ICS_CSharpBoardSdk/ICS/stage2_c_test/build_generic/ics_nativeaot_user_PostBuild.bin",0xC0000000+0x1000);
 }
 
 /*********************************************************************
@@ -343,8 +343,29 @@ void AfterTargetDownload (void) {
 **********************************************************************
 */
 void _SetupTarget(void) {
+   unsigned int SP;
+  unsigned int PC;
+  unsigned int VectorTableAddr;
+
+  VectorTableAddr = Elf.GetBaseAddr();
   //
-  // this function is intentionally empty because both inital PC and
-  // initial SP were chosen not to be set
+  // Set up initial stack pointer
   //
+  if (VectorTableAddr != 0xFFFFFFFF) {
+    SP = Target.ReadU32(VectorTableAddr);
+    Target.SetReg("SP", SP);
+  }
+  //
+  // Set up entry point PC
+  //
+  PC = Elf.GetEntryPointPC();
+
+  if (PC != 0xFFFFFFFF) {
+    Target.SetReg("PC", PC);
+  } else if (VectorTableAddr != 0xFFFFFFFF) {
+    PC = Target.ReadU32(VectorTableAddr + 4);
+    Target.SetReg("PC", PC);
+  } else {
+    Util.Error("Project file error: failed to set entry point PC", 1);
+  }
 }

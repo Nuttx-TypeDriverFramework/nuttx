@@ -4455,6 +4455,9 @@ endif
 if ARCH_BOARD_ICS_STM32H723ZG
 source "boards/arm/stm32h7/ics-stm32h723zg/Kconfig"
 endif
+if ARCH_BOARD_ICS_STM32H750XB
+source "boards/arm/stm32h7/ics-stm32h750xb/Kconfig"
+endif
 if ARCH_BOARD_NUCLEO_H723ZG
 source "boards/arm/stm32h7/nucleo-h723zg/Kconfig"
 endif

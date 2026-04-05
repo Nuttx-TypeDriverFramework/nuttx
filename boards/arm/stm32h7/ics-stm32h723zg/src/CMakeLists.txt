@@ -23,7 +23,7 @@
 include(cubeProject/nuttx_build.cmake)
 list(APPEND SRCS stm32_appinitialize.c stm32_dma_alloc.c stm32_sdmmc.c board_clock_init.c board_usb_composite.c stm32_gpio.c stm32_sd_partition.c stm32_gpt_writer.c)
 
-if(CONFIG_MENU_ICS_BOOT OR CONFIG_NATIVEAOT_LINKER_MULTIPLE_ENABLE)
+if(CONFIG_ICS_BOOT OR CONFIG_NATIVEAOT_LINKER_MULTIPLE_ENABLE)
     list(APPEND SRCS stm32_extmem.c)
 endif()
 
@@ -35,18 +35,24 @@ target_include_directories(board PRIVATE
     ${NUTTX_BOARD_DIR}/include
 )
 
+if(CONFIG_NATIVEAOT_LINKER_MULTIPLE_ENABLE)
 
-if(CONFIG_MENU_ICS_BOOT)
-    set_property(GLOBAL PROPERTY LD_SCRIPT ${NUTTX_BOARD_DIR}/scripts/flash_boot.ld )
-elseif(CONFIG_BUILD_PROTECTED)
-    set_property(GLOBAL PROPERTY LD_SCRIPT ${NUTTX_BOARD_DIR}/scripts/flash_nuttx_kernel_protected.ld)
-    set_property(GLOBAL PROPERTY LD_SCRIPT_USER ${NUTTX_BOARD_DIR}/scripts/flash_nuttx_user_protected.ld)
-    target_sources(nuttx_user PRIVATE stm32_userspace.c)
-elseif(CONFIG_NATIVEAOT_LINKER_MULTIPLE_ENABLE)
-    set_property(GLOBAL PROPERTY LD_SCRIPT ${NUTTX_BOARD_DIR}/scripts/flash_app_flat.multiple_link.ld)
+    if(CONFIG_ICS_BOOT)
+        set_property(GLOBAL PROPERTY LD_SCRIPT ${NUTTX_BOARD_DIR}/scripts/flash_boot.multiple_link.ld )
+    else()
+         set_property(GLOBAL PROPERTY LD_SCRIPT ${NUTTX_BOARD_DIR}/scripts/flash_app_flat.multiple_link.ld)
+    endif()
+
 else()
-    set_property(GLOBAL PROPERTY LD_SCRIPT ${NUTTX_BOARD_DIR}/scripts/flash_app_flat.ld )
+
+    if(CONFIG_ICS_BOOT)
+        set_property(GLOBAL PROPERTY LD_SCRIPT ${NUTTX_BOARD_DIR}/scripts/flash_boot.ld )
+    else()
+         set_property(GLOBAL PROPERTY LD_SCRIPT ${NUTTX_BOARD_DIR}/scripts/flash_app_flat.ld)
+    endif()
+
 endif()
+
 
 
 

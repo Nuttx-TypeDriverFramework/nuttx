@@ -1,0 +1,1 @@
+BinMake GenerateS19V12 -i .\test.s19 -c .\BuildPackV12.csx -f 16 -b 0xff -a 16 -o PackV12_test.s19

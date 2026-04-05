@@ -42,7 +42,7 @@ void OnProjectLoad (void) {
   Edit.SysVar (VAR_STARTUP_COMPLETION_POINT, "");
   Edit.SysVar (VAR_CALLSTACK_UNWIND_INFO_SRC, "DWARF information");
   Edit.SysVar (VAR_HSS_SPEED, FREQ_10_KHZ);
-  File.Open ("../../../../../../build_nativeaot_publish_stm32h723/nuttx.elf");
+  File.Open ("../../../../../../build/build_nativeaot_publish_stm32h723/nuttx.elf");
   //Project.AddPathSubstitute("/home/david/projects/runtime_nativeaot/","$(ProjectDir)/../../../../../../");
   Project.AddPathSubstitute("/home/david/projects/runtime_nativeaot/src","D:/Project/runtime_nuttx/src");
 }
@@ -132,9 +132,10 @@ void OnStartupComplete (void) {
 */
 
 void AfterTargetReset (void) {
+	
 	unsigned int sdram_value;
   unsigned int sdram_pc;
-  Target.LoadMemory("../../../../../../build_nativeaot_publish_stm32h723/nuttx.bin",0xC0000000+0x1000);
+  Target.LoadMemory("D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/build/build_nativeaot_publish_stm32h723/nuttx.bin",0xC0000000+0x1000);
   unsigned int init_sdram_bin_pc;
   init_sdram_bin_pc=Target.ReadU32(0x08000000+4);
   Target.SetReg("PC", init_sdram_bin_pc);
@@ -146,7 +147,6 @@ void AfterTargetReset (void) {
 
 
   Util.Log("download debug file complete");
-	
 }
  
 /*

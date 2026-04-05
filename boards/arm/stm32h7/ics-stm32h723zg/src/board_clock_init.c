@@ -628,7 +628,7 @@ void stm32_board_clockconfig(void)
   uint32_t regval;
   volatile int32_t timeout;
 
-#ifdef CONFIG_MENU_ICS_BOOT
+#ifdef CONFIG_ICS_BOOT
   rcc_reset();
 #endif
 

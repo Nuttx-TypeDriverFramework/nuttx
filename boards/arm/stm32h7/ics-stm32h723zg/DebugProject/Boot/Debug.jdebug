@@ -25,13 +25,13 @@ void OnProjectLoad (void) {
   Project.SetDevice ("STM32H723ZG");
   Project.SetHostIF ("USB", "");
   Project.SetTargetIF ("SWD");
-  Project.SetTIFSpeed ("Automatic");
+  Project.SetTIFSpeed ("4 MHz");
   Project.AddSvdFile ("$(InstallDir)/Config/CPU/Cortex-M7F.svd");
   Project.AddSvdFile ("$(ProjectDir)/../../STM32H723.svd");
   //
   // User settings
   //
-  File.Open ("../../../../../../build_boot_stm32h723/nuttx.elf");
+  File.Open ("../../../../../../build/build_nativeaot_boot_multiple_link_stm32h723/nuttx.elf");
 }
 
 /*********************************************************************

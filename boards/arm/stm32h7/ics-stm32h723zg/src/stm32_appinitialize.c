@@ -239,7 +239,7 @@ int board_app_initialize(uintptr_t arg)
       return ret;
     }
 #endif
-   // Hal_Dma_Init(); //·Åµ½ÓÃ»§´úÂëÀï³õÊ¼»¯
+   // Hal_Dma_Init(); //æ”¾åˆ°ç”¨æˆ·ä»£ç é‡Œåˆå§‹åŒ–
     //mse102x_initialize();
   return OK;
 }
@@ -247,7 +247,7 @@ int board_app_initialize(uintptr_t arg)
 void stm32_sdram_initialize(void);
 void stm32_boardinitialize(void)
 {
-#if defined(CONFIG_MENU_ICS_BOOT) || defined(CONFIG_NATIVEAOT_LINKER_MULTIPLE_ENABLE)
+#if defined(CONFIG_ICS_BOOT) || defined(CONFIG_NATIVEAOT_LINKER_MULTIPLE_ENABLE)
   stm32_sdram_initialize();
 #endif
 }
@@ -293,7 +293,7 @@ static void cleanup_arm_nvic(void)
       putreg32(0xffffffff, NVIC_IRQ_CLRPEND(i));
     }
 }
-#ifdef CONFIG_MENU_ICS_BOOT
+#ifdef CONFIG_ICS_BOOT
 extern int APP_IMAGE_START;
 
 void board_jmp2app(void *address)
@@ -302,14 +302,6 @@ void board_jmp2app(void *address)
 
   cleanup_arm_nvic();
 
-  mpu_control(false, false, false);
-  mpu_configure_region((void*)&APP_IMAGE_START,
-    BOARD_SDRAM_SIZE,
-    MPU_RASR_TEX_NOR|
-    MPU_RASR_C|
-    MPU_RASR_B|
-    MPU_RASR_AP_RWRW);
-  mpu_control(true, false, true);
 
   uint32_t entryptr= *((uint32_t *)(address+4));
   //set msp in app 
@@ -334,7 +326,7 @@ void ics_nativeaot_platform_configure_user_mpu_region(void)
     MPU_RASR_B|
     MPU_RASR_AP_RWRW);
 
-  // ÅäÖÃ0µØÖ·µÄÄÚ´æÇøÓòÎª²»¿É·ÃÎÊ ÓÃÀ´ÊµÏÖnull referenceÒì³£µÄ²¶»ñ
+  // é…ç½®0åœ°å€çš„å†…å­˜åŒºåŸŸä¸ºä¸å¯è®¿é—® ç”¨æ¥å®ç°null referenceå¼‚å¸¸çš„æ•è·
   mpu_configure_region((void*)0x0,
     0x1000,
     MPU_RASR_TEX_NOR|

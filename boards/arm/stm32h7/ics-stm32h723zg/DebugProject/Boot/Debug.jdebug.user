@@ -1,28 +1,77 @@
 
 
-OpenDocument="irq.h", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/build_boot_stm32h723/include/arch/armv7-m/irq.h", Line=358
-OpenDocument="arm_exception.S", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/arch/arm/src/armv7-m/arm_exception.S", Line=114
-OpenDocument="stm32_appinitialize.c", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/boards/arm/stm32h7/ics-stm32h723zg/src/stm32_appinitialize.c", Line=283
-OpenDocument="arm_cache.c", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/arch/arm/src/armv7-m/arm_cache.c", Line=636
-OpenDocument="ics_boot.c", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/apps/ics/ics_boot/ics_boot.c", Line=0
-OpenDocument="stm32_start.c", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/arch/arm/src/stm32h7/stm32_start.c", Line=172
+OpenDocument="fw_process_upgrade.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/apps/ics/fw_process_upgrade/fw_process_upgrade.c", Line=261
+OpenDocument="stm32_start.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/arch/arm/src/stm32h7/stm32_start.c", Line=175
+OpenDocument="hal2nuttx.flashdriver.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/boards/arm/stm32h7/ics-stm32h723zg/src/cubeProject/Core/Src/hal2nuttx.flashdriver.c", Line=130
+OpenDocument="internal_flash_target_ops.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/apps/ics/fw_process_upgrade/internal_flash_target_ops.c", Line=95
+OpenDocument="serial.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/drivers/serial/serial.c", Line=1533
+OpenDocument="fs_write.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/fs/vfs/fs_write.c", Line=164
+OpenDocument="mutex.h", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/include/nuttx/mutex.h", Line=560
+OpenDocument="syslog_device.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/drivers/syslog/syslog_device.c", Line=427
+OpenDocument="ics_boot.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/apps/ics/ics_boot/ics_boot.c", Line=84
+OpenDocument="env_setenv.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/sched/environ/env_setenv.c", Line=72
+OpenDocument="lib_snprintf.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/libs/libc/stdio/lib_snprintf.c", Line=30
+OpenDocument="lib_memoutstream.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/libs/libc/stream/lib_memoutstream.c", Line=45
+OpenDocument="cmsis_gcc.h", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/boards/arm/stm32h7/ics-stm32h723zg/src/cubeProject/Drivers/CMSIS/Include/cmsis_gcc.h", Line=468
+OpenDocument="syslog_write.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/drivers/syslog/syslog_write.c", Line=117
+OpenDocument="lib_syslograwstream.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/libs/libc/stream/lib_syslograwstream.c", Line=223
+OpenDocument="lib_libvsprintf.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/libs/libc/stream/lib_libvsprintf.c", Line=1362
+OpenDocument="vsyslog.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/drivers/syslog/vsyslog.c", Line=239
+OpenDocument="lib_syslog.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/libs/libc/syslog/lib_syslog.c", Line=32
+OpenDocument="arm_vectors.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/arch/arm/src/armv7-m/arm_vectors.c", Line=51
+OpenDocument="irq.h", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/build/build_nativeaot_boot_multiple_link_stm32h723/include/arch/armv7-m/irq.h", Line=474
+OpenDocument="boardctl.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/boards/boardctl.c", Line=923
+OpenDocument="stm32_serial.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/arch/arm/src/stm32h7/stm32_serial.c", Line=3429
+OpenDocument="arm_exception.S", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/arch/arm/src/armv7-m/arm_exception.S", Line=114
+OpenDocument="nx_bringup.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/sched/init/nx_bringup.c", Line=189
+OpenDocument="sched_idletask.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/sched/sched/sched_idletask.c", Line=41
+OpenDocument="Firmware.Port.V13.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/apps/ics/ReadFirmware/Firmware.Port.V13.c", Line=12
+OpenDocument="arm_cache.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/arch/arm/src/armv7-m/arm_cache.c", Line=0
+OpenDocument="fw_partition.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/apps/ics/fw_process_upgrade/fw_partition.c", Line=572
+OpenDocument="arm_idle.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/arch/arm/src/common/arm_idle.c", Line=20
+OpenDocument="Debug.jdebug", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/boards/arm/stm32h7/ics-stm32h723zg/DebugProject/Boot/Debug.jdebug", Line=0
+OpenDocument="Debug.jdebug", FilePath="D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER/nuttx/boards/arm/stm32h7/ics-stm32h723zg/DebugProject/Boot/Debug.jdebug", Line=6
+OpenDocument="stm32_sd_partition.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/boards/arm/stm32h7/ics-stm32h723zg/src/stm32_sd_partition.c", Line=107
+OpenDocument="fs_inodereserve.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/fs/inode/fs_inodereserve.c", Line=217
+OpenDocument="fs_registerblockdriver.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/fs/driver/fs_registerblockdriver.c", Line=55
+OpenDocument="fs_findblockdriver.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/fs/driver/fs_findblockdriver.c", Line=85
+OpenDocument="fs_blockpartition.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/fs/driver/fs_blockpartition.c", Line=356
+OpenDocument="mkfatfs.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/apps/fsutils/mkfatfs/mkfatfs.c", Line=234
+OpenDocument="hpatch_impl.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/apps/ics/hpatchlite-wrapper/hpatch_impl.c", Line=72
+OpenDocument="fs_inotify.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/fs/vfs/fs_inotify.c", Line=1470
+OpenDocument="hpatch_interface.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/apps/ics/hpatchlite-wrapper/hpatch_interface.c", Line=68
+OpenDocument="string.h", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/include/string.h", Line=220
+OpenDocument="crypto_manager.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/apps/ics/ReadFirmware/crypto/crypto_manager.c", Line=26
+OpenDocument="arm_doirq.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/arch/arm/src/armv7-m/arm_doirq.c", Line=34
+OpenDocument="clock_delay.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/sched/clock/clock_delay.c", Line=80
+OpenDocument="umm_malloc.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/mm/umm_heap/umm_malloc.c", Line=15
+OpenDocument="crypto_hw.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/apps/ics/ReadFirmware/crypto/hardware/crypto_hw.c", Line=77
+OpenDocument="stm32_appinitialize.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/boards/arm/stm32h7/ics-stm32h723zg/src/stm32_appinitialize.c", Line=280
+OpenDocument="crypto_soft.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/apps/ics/ReadFirmware/crypto/software/crypto_soft.c", Line=109
+OpenDocument="fs_read.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/fs/vfs/fs_read.c", Line=358
+OpenDocument="nx_start.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/sched/init/nx_start.c", Line=708
+OpenDocument="Firmware.Interface.V13.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/apps/ics/ReadFirmware/Firmware.Interface.V13.c", Line=460
+OpenDocument="fs_stat.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/fs/vfs/fs_stat.c", Line=190
+OpenDocument="stm32_gpt_writer.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/boards/arm/stm32h7/ics-stm32h723zg/src/stm32_gpt_writer.c", Line=351
+OpenDocument="board_clock_init.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/boards/arm/stm32h7/ics-stm32h723zg/src/board_clock_init.c", Line=801
+OpenDocument="fs_open.c", FilePath="D:/Project/runtime_nuttx/src/nuttx_workspace/nuttx/fs/vfs/fs_open.c", Line=450
 OpenToolbar="Debug", Floating=0, x=0, y=0
-OpenWindow="Call Stack", DockArea=RIGHT, x=0, y=1, w=1067, h=383, TabPos=1, TopOfStack=1, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0
-OpenWindow="Registers 1", DockArea=LEFT, x=0, y=1, w=514, h=454, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0, FilteredItems=[], RefreshRate=1
-OpenWindow="Disassembly", DockArea=RIGHT, x=0, y=0, w=1067, h=525, TabPos=1, TopOfStack=1, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0
-OpenWindow="Break & Tracepoints", DockArea=LEFT, x=0, y=0, w=514, h=498, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0, VectorCatchIndexMask=254
-OpenWindow="Memory 1", DockArea=BOTTOM, x=0, y=0, w=1121, h=345, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0, EditorAddress=0x2400498C
-OpenWindow="Local Data", DockArea=RIGHT, x=0, y=1, w=1067, h=383, TabPos=0, TopOfStack=0, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0
-OpenWindow="Watched Data 1", DockArea=BOTTOM, x=2, y=0, w=756, h=345, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0
-OpenWindow="Instruction Trace", DockArea=RIGHT, x=0, y=0, w=1067, h=525, TabPos=0, TopOfStack=0, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0
-OpenWindow="Console", DockArea=BOTTOM, x=1, y=0, w=1561, h=345, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0
+OpenWindow="Call Stack", DockArea=RIGHT, x=0, y=1, w=1181, h=273, TabPos=1, TopOfStack=1, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0
+OpenWindow="Registers 1", DockArea=LEFT, x=0, y=1, w=514, h=355, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0, FilteredItems=[], RefreshRate=1
+OpenWindow="Disassembly", DockArea=RIGHT, x=0, y=0, w=1181, h=425, TabPos=1, TopOfStack=1, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0
+OpenWindow="Break & Tracepoints", DockArea=LEFT, x=0, y=0, w=514, h=387, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0, VectorCatchIndexMask=254
+OpenWindow="Memory 1", DockArea=BOTTOM, x=0, y=0, w=1121, h=555, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0, EditorAddress=0x8040EA0
+OpenWindow="Local Data", DockArea=RIGHT, x=0, y=1, w=1181, h=273, TabPos=0, TopOfStack=0, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0
+OpenWindow="Watched Data 1", DockArea=BOTTOM, x=2, y=0, w=1250, h=555, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0
+OpenWindow="Instruction Trace", DockArea=RIGHT, x=0, y=0, w=1181, h=425, TabPos=0, TopOfStack=0, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0
+OpenWindow="Console", DockArea=BOTTOM, x=1, y=0, w=1067, h=555, FilterBarShown=0, TotalValueBarShown=0, ToolBarShown=0
 SmartViewPlugin="", Page="", Toolbar="Hidden", Window="SmartView 1"
-TableHeader="Local Data", SortCol="Name", SortOrder="ASCENDING", VisibleCols=["Name";"Value";"Location";"Size";"Type";"Scope"], ColWidths=[395;492;100;100;105;100]
+TableHeader="Local Data", SortCol="Name", SortOrder="ASCENDING", VisibleCols=["Name";"Value";"Location";"Size";"Type";"Access";"Scope"], ColWidths=[395;470;100;100;105;0;212]
+TableHeader="Call Stack", SortCol="Function", SortOrder="ASCENDING", VisibleCols=["Function";"Stack Frame";"Source";"PC";"Return Address";"Stack Used"], ColWidths=[203;198;203;100;479;102]
 TableHeader="Vector Catches", SortCol="", SortOrder="ASCENDING", VisibleCols=["";"Vector Catch";"Description"], ColWidths=[50;300;500]
-TableHeader="Break & Tracepoints", SortCol="Type", SortOrder="ASCENDING", VisibleCols=["";"Type";"Location";"Extras"], ColWidths=[100;100;259;100]
+TableHeader="Break & Tracepoints", SortCol="Type", SortOrder="ASCENDING", VisibleCols=["";"Type";"Location";"Extras"], ColWidths=[100;100;259;266]
 TableHeader="Power Sampling", SortCol="None", SortOrder="ASCENDING", VisibleCols=["Index";"Time";"Ch 0"], ColWidths=[100;100;100]
 TableHeader="Registers 1", SortCol="Name", SortOrder="ASCENDING", VisibleCols=["Address";"Name";"Value";"Description"], ColWidths=[161;313;232;329]
-TableHeader="Watched Data 1", SortCol="Expression", SortOrder="ASCENDING", VisibleCols=["Expression";"Value";"Location";"Refresh"], ColWidths=[270;100;100;286]
+TableHeader="Watched Data 1", SortCol="Expression", SortOrder="ASCENDING", VisibleCols=["Expression";"Value";"Location";"Refresh";"Access"], ColWidths=[270;252;100;628;100]
 TableHeader="RegisterSelectionDialog", SortCol="None", SortOrder="ASCENDING", VisibleCols=[], ColWidths=[]
 TableHeader="TargetExceptionDialog", SortCol="Name", SortOrder="ASCENDING", VisibleCols=["Name";"Value";"Address";"Description"], ColWidths=[338;246;100;1084]
-TableHeader="Call Stack", SortCol="Function", SortOrder="ASCENDING", VisibleCols=["Function";"Stack Frame";"Source";"PC";"Return Address";"Stack Used"], ColWidths=[203;198;203;100;479;102]

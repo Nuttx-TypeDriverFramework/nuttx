@@ -204,6 +204,19 @@ void __start(void)
 
   mpu_early_reset();
 
+  /* Clear ABI BSS variables for NativeAOT compatibility.
+   * This section is marked NOLOAD in the linker script, so it must be
+   * explicitly zeroed at startup to ensure deterministic symbol addresses.
+   */
+
+  extern uint32_t __ics_abi_bss_vars_start;
+  extern uint32_t __ics_abi_bss_vars_end;
+
+  for (dest = &__ics_abi_bss_vars_start; dest < &__ics_abi_bss_vars_end; )
+    {
+      *dest++ = 0;
+    }
+
   /* Clear .bss.  We'll do this inline (vs. calling memset) just to be
    * certain that there are no issues with the state of global variables.
    */
