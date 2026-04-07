@@ -21,7 +21,7 @@ def main() -> int:
     cmd.extend(sys.argv[1:])
 
     if "--kind" not in cmd:
-  cmd.extend(["--kind", "apps"])
+      cmd.extend(["--kind", "apps"])
 
     return subprocess.call(cmd)
 
