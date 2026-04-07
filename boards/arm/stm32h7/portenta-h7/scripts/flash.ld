@@ -119,7 +119,7 @@ SECTIONS
         *(.bss .bss.*)
         *(.gnu.linkonce.b.*)
         *(COMMON)
-        . = ALIGN(4);
+        . = ALIGN(8);
         _ebss = ABSOLUTE(.);
     } > sram
 
@@ -130,7 +130,7 @@ SECTIONS
         KEEP(*(.shmem))
     } > shmem
 
-    /* Emit the the D3 power domain section for locating BDMA data
+    /* Emit the D3 power domain section for locating BDMA data
      *
      * Static data with locate_data(".sram4") will be located
      * at start of SRAM4; the rest of SRAM4 will be added to the heap.

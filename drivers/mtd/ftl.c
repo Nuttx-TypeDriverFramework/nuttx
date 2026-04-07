@@ -58,7 +58,7 @@
 #endif
 
 /* The maximum length of the device name paths is the maximum length of a
- * name plus 5 for the the length of "/dev/" and a NUL terminator.
+ * name plus 5 for the length of "/dev/" and a NUL terminator.
  */
 
 #define DEV_NAME_MAX    (NAME_MAX + 5)
@@ -455,6 +455,11 @@ static ssize_t ftl_read(FAR struct inode *inode, unsigned char *buffer,
 
   dev = inode->i_private;
 #ifdef FTL_HAVE_RWBUFFER
+  if (dev->oflags & O_DIRECT)
+    {
+      return ftl_reload(dev, buffer, start_sector, nsectors);
+    }
+
   return rwb_read(&dev->rwb, start_sector, nsectors, buffer);
 #else
   return ftl_reload(dev, buffer, start_sector, nsectors);
@@ -581,7 +586,7 @@ static ssize_t ftl_flush(FAR void *priv, FAR const uint8_t *buffer,
       return ftl_flush_direct(dev, buffer, startblock, nblocks);
     }
 
-  /* Get the aligned block.  Here is is assumed: (1) The number of R/W blocks
+  /* Get the aligned block.  Here it is assumed: (1) The number of R/W blocks
    * per erase block is a power of 2, and (2) the erase begins with that same
    * alignment.
    */
@@ -759,6 +764,12 @@ static ssize_t ftl_write(FAR struct inode *inode,
   DEBUGASSERT(inode->i_private);
   dev = inode->i_private;
 #ifdef FTL_HAVE_RWBUFFER
+  if (dev->oflags & O_DIRECT)
+    {
+      ssize_t ret = ftl_flush(dev, buffer, start_sector, nsectors);
+      return ret < 0 ? ret : nsectors;
+    }
+
   return rwb_write(&dev->rwb, start_sector, nsectors, buffer);
 #else
   return ftl_flush(dev, buffer, start_sector, nsectors);

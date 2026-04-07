@@ -94,6 +94,9 @@ endif
 
 ifeq ($(CONFIG_ESP_RMT),y)
 	CHIP_CSRCS += esp_rmt.c
+	ifeq ($(CONFIG_DRIVERS_RC),y)
+		CHIP_CSRCS += esp_lirc.c
+	endif
 	ifeq ($(CONFIG_WS2812_NON_SPI_DRIVER),y)
 		CHIP_CSRCS += esp_ws2812.c
 	endif
@@ -171,11 +174,15 @@ ifeq ($(CONFIG_ESPRESSIF_SHA_ACCELERATOR),y)
 	CHIP_CSRCS += esp_sha.c
 endif
 
+ifeq ($(CONFIG_ESPRESSIF_AES_ACCELERATOR),y)
+	CHIP_CSRCS += esp_aes.c
+endif
+
 ifeq ($(CONFIG_CRYPTO_CRYPTODEV_HARDWARE),y)
 	CHIP_CSRCS += esp_crypto.c
 endif
 
-ifeq ($(CONFIG_ESPRESSIF_USE_LP_CORE), y)
+ifeq ($(CONFIG_ESPRESSIF_USE_LP_CORE),y)
 	CHIP_CSRCS += esp_ulp.c
 endif
 
@@ -203,7 +210,7 @@ endif
 
 ESP_HAL_3RDPARTY_REPO   = esp-hal-3rdparty
 ifndef ESP_HAL_3RDPARTY_VERSION
-	ESP_HAL_3RDPARTY_VERSION = a85ce2f1bad9f745090146eb30a18d91b8ddd309
+	ESP_HAL_3RDPARTY_VERSION = 41b8c5f12063f6cce5796ce50b5eb4bd2ceeeb12
 endif
 
 ifndef ESP_HAL_3RDPARTY_URL

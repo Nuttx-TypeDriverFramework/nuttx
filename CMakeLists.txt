@@ -325,8 +325,15 @@ nuttx_export_kconfig(${NUTTX_DEFCONFIG})
 # CONFIG_ARCH_BOARD_CUSTOM_DIR, use it.  Otherwise keep the NUTTX_BOARD_DIR
 # that was already discovered via NUTTX_EXTRA_BOARD_DIRS / board tree search.
 if(CONFIG_ARCH_BOARD_CUSTOM AND NOT "${CONFIG_ARCH_BOARD_CUSTOM_DIR}" STREQUAL "")
-  get_filename_component(NUTTX_BOARD_DIR ${CONFIG_ARCH_BOARD_CUSTOM_DIR}
+  get_filename_component(_nuttx_board_custom_abs ${CONFIG_ARCH_BOARD_CUSTOM_DIR}
                          ABSOLUTE BASE_DIR ${NUTTX_DIR})
+  if(IS_DIRECTORY "${_nuttx_board_custom_abs}")
+    set(NUTTX_BOARD_DIR "${_nuttx_board_custom_abs}")
+  else()
+    message(STATUS "CONFIG_ARCH_BOARD_CUSTOM_DIR not found: '${_nuttx_board_custom_abs}' "
+                   "(stale path from another machine?). "
+                   "Keeping NUTTX_BOARD_DIR discovered via NUTTX_EXTRA_BOARD_DIRS: ${NUTTX_BOARD_DIR}")
+  endif()
 endif()
 
 if("${NUTTX_BOARD_DIR}" STREQUAL "")
@@ -342,8 +349,15 @@ endif()
 
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/boards/dummy)
 if(CONFIG_ARCH_BOARD_CUSTOM AND NOT "${CONFIG_ARCH_BOARD_CUSTOM_DIR}" STREQUAL "")
-  get_filename_component(NUTTX_BOARD_ABS_DIR ${CONFIG_ARCH_BOARD_CUSTOM_DIR}
+  get_filename_component(_nuttx_board_custom_abs ${CONFIG_ARCH_BOARD_CUSTOM_DIR}
                          ABSOLUTE BASE_DIR ${NUTTX_DIR})
+  if(IS_DIRECTORY "${_nuttx_board_custom_abs}")
+    set(NUTTX_BOARD_ABS_DIR "${_nuttx_board_custom_abs}")
+  else()
+    # Path from defconfig does not exist (stale path from another machine);
+    # fall back to the board discovered via NUTTX_EXTRA_BOARD_DIRS.
+    set(NUTTX_BOARD_ABS_DIR ${NUTTX_BOARD_DIR})
+  endif()
 elseif(CONFIG_ARCH_BOARD_CUSTOM)
   # OOT board: CONFIG_ARCH_BOARD_CUSTOM_DIR not in defconfig,
   # use NUTTX_BOARD_DIR discovered via NUTTX_EXTRA_BOARD_DIRS.
