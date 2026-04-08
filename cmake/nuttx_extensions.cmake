@@ -467,8 +467,36 @@ add_custom_target(
   WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 
 # Generate host tools CMake binary directory
-execute_process(COMMAND ${CMAKE_COMMAND} -B ${CMAKE_BINARY_DIR}/bin_host -S
-                        ${CMAKE_SOURCE_DIR}/tools)
+set(NUTTX_HOST_TOOLS_GENERATOR_ARGS -G "${CMAKE_GENERATOR}")
+set(NUTTX_HOST_TOOLS_COMPILER
+  ""
+  CACHE STRING "C compiler used to build host tools (bin_host)")
+
+if(CMAKE_GENERATOR_PLATFORM)
+  list(APPEND NUTTX_HOST_TOOLS_GENERATOR_ARGS -A
+       "${CMAKE_GENERATOR_PLATFORM}")
+endif()
+
+if(CMAKE_GENERATOR_TOOLSET)
+  list(APPEND NUTTX_HOST_TOOLS_GENERATOR_ARGS -T "${CMAKE_GENERATOR_TOOLSET}")
+endif()
+
+if(NOT NUTTX_HOST_TOOLS_COMPILER AND WIN32)
+  find_program(NUTTX_HOST_GCC gcc)
+  if(NUTTX_HOST_GCC)
+    set(NUTTX_HOST_TOOLS_COMPILER "${NUTTX_HOST_GCC}")
+  endif()
+endif()
+
+if(NUTTX_HOST_TOOLS_COMPILER)
+  list(APPEND NUTTX_HOST_TOOLS_GENERATOR_ARGS
+       -DCMAKE_C_COMPILER:FILEPATH=${NUTTX_HOST_TOOLS_COMPILER})
+  message(STATUS "Host tools C compiler: ${NUTTX_HOST_TOOLS_COMPILER}")
+endif()
+
+execute_process(
+  COMMAND ${CMAKE_COMMAND} ${NUTTX_HOST_TOOLS_GENERATOR_ARGS} -B
+          ${CMAKE_BINARY_DIR}/bin_host -S ${CMAKE_SOURCE_DIR}/tools)
 
 # Function: nuttx_build_host_target
 #
