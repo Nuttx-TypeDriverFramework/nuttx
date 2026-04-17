@@ -521,7 +521,7 @@ void up_irqinitialize(void)
    */
 
 #ifdef CONFIG_ARM_MPU
-  irq_attach(STM32_IRQ_MEMFAULT, arm_memfault, NULL);
+  irq_attach(STM32_IRQ_MEMFAULT, stm32_memfault, NULL); //bygq arm_memfault
   up_enable_irq(STM32_IRQ_MEMFAULT);
 #endif
 
