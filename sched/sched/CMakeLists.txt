@@ -26,6 +26,7 @@ set(SRCS
     sched_removereadytorun.c
     sched_addblocked.c
     sched_removeblocked.c
+    sched_freezethread.c
     sched_gettcb.c
     sched_verifytcb.c
     sched_releasetcb.c

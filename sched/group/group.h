@@ -115,5 +115,7 @@ int  group_setupidlefiles(void);
 int  group_setuptaskfiles(FAR struct tcb_s *tcb,
                           FAR const posix_spawn_file_actions_t *actions,
                           bool cloexec);
+int  group_freeze(FAR struct task_group_s *group);
+int  group_thaw(FAR struct task_group_s *group);
 
 #endif /* __SCHED_GROUP_GROUP_H */

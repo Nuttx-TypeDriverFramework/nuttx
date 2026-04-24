@@ -151,6 +151,10 @@ dq_queue_t g_waitingforfill;
 dq_queue_t g_stoppedtasks;
 #endif
 
+/* This is the list of all tasks that are runnable but held by debugger */
+
+dq_queue_t g_debugfrozentasks;
+
 /* This list of all tasks that have been initialized, but not yet
  * activated. NOTE:  This is the only list that is not prioritized.
  */
@@ -315,6 +319,11 @@ static void tasklist_initialize(void)
   tlist[TSTATE_TASK_STOPPED].attr = 0;
 
 #endif
+
+  /* TSTATE_TASK_DEBUG_FROZEN */
+
+  tlist[TSTATE_TASK_DEBUG_FROZEN].list = list_debugfrozentasks();
+  tlist[TSTATE_TASK_DEBUG_FROZEN].attr = 0;
 }
 
 /****************************************************************************

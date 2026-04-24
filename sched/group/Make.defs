@@ -22,7 +22,7 @@
 
 CSRCS += group_create.c group_join.c group_leave.c
 CSRCS += group_setupidlefiles.c group_setuptaskfiles.c
-CSRCS += group_foreachchild.c group_killchildren.c
+CSRCS += group_foreachchild.c group_killchildren.c group_freezethaw.c
 
 ifneq ($(CONFIG_DISABLE_ALL_SIGNALS),y)
 CSRCS += group_signal.c

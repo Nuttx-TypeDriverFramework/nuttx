@@ -59,6 +59,7 @@
 #define list_waitingforsignal()  (&g_waitingforsignal)
 #define list_waitingforfill()    (&g_waitingforfill)
 #define list_stoppedtasks()      (&g_stoppedtasks)
+#define list_debugfrozentasks()  (&g_debugfrozentasks)
 #define list_inactivetasks()     (&g_inactivetasks)
 
 /* These are macros to access the current CPU and the current task on a CPU.
@@ -229,6 +230,10 @@ extern dq_queue_t g_waitingforfill;
 extern dq_queue_t g_stoppedtasks;
 #endif
 
+/* This is the list of all tasks that are runnable but held by debugger */
+
+extern dq_queue_t g_debugfrozentasks;
+
 /* This the list of all tasks that have been initialized, but not yet
  * activated. NOTE:  This is the only list that is not prioritized.
  */
@@ -318,6 +323,8 @@ bool nxsched_remove_readytorun(FAR struct tcb_s *rtrtcb);
 void nxsched_remove_self(FAR struct tcb_s *rtrtcb);
 void nxsched_add_blocked(FAR struct tcb_s *btcb, tstate_t task_state);
 void nxsched_remove_blocked(FAR struct tcb_s *btcb);
+bool nxsched_freeze_thread(FAR struct tcb_s *tcb);
+bool nxsched_thaw_thread(FAR struct tcb_s *tcb);
 int  nxsched_set_priority(FAR struct tcb_s *tcb, int sched_priority);
 #ifndef CONFIG_SMP
 bool nxsched_merge_pending(void);

@@ -130,6 +130,10 @@ uint32_t *arm_doirq(int irq, uint32_t *regs)
   regs = tcb->xcp.regs;
 #endif
 
+#ifdef CONFIG_ARCH_HAVE_DEBUG
+  arm_dbgmonitor_prepare_resume(tcb);
+#endif
+
   board_autoled_off(LED_INIRQ);
 
   /* (*running_task)->xcp.regs is about to become invalid

@@ -83,6 +83,7 @@ void nxsched_get_stateinfo(FAR struct tcb_s *tcb, FAR char *state,
 #ifdef CONFIG_SIG_SIGSTOP_ACTION
       , "Stopped"
 #endif
+      , "Frozen"
     };
 
 #ifdef CONFIG_ARCH_ADDRENV

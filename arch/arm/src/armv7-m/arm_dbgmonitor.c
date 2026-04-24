@@ -31,8 +31,15 @@
 #include <string.h>
 #include <assert.h>
 #include <debug.h>
+#include <sched.h>
 
 #include <arch/irq.h>
+#include <arch/barriers.h>
+
+#include <nuttx/sched.h>
+
+#include <sched/sched.h>
+#include <group/group.h>
 
 #include "nvic.h"
 #include "fpb.h"
@@ -43,9 +50,12 @@
  * Pre-processor Definitions
  ****************************************************************************/
 
-/* 4 watchpoint, 4 breakpoint, 1 single step */
+/* 4 watchpoint, 4 hardware breakpoint, 32 software breakpoint,
+ * 1 single step
+ */
 
-#define ARM_DEBUG_MAX (4 + 4 + 1)
+#define ARM_SWBREAK_MAX 32
+#define ARM_DEBUG_MAX   (4 + 4 + ARM_SWBREAK_MAX + 1)
 
 #define ARM_FPB_NUM() \
         (((getreg32(FPB_CTRL) & FPB_CTRL_NUM_CODE2_MASK) >> \
@@ -60,6 +70,10 @@
         ((getreg32(DWT_CTRL) & DWT_CTRL_NUMCOMP_MASK) >> \
          DWT_CTRL_NUMCOMP_SHIFT)
 
+#define ARM_THUMB_BREAKPOINT_INSN 0xbe00
+
+#define KernelGroupId 0
+
 /****************************************************************************
  * Private Types
  ****************************************************************************/
@@ -71,6 +85,19 @@ struct arm_debug_s
   size_t size;
   debug_callback_t callback;
   void *arg;
+  uint16_t original_insn;
+  bool patched;
+};
+
+struct arm_step_state_s
+{
+  bool breakpoint_active;
+  bool breakpoint_step_armed;
+  int breakpoint_type;
+  uintptr_t breakpoint_addr;
+  uint16_t breakpoint_original_insn;
+  bool dbg_pending;
+  bool dbg_armed;
 };
 
 /****************************************************************************
@@ -78,6 +105,23 @@ struct arm_debug_s
  ****************************************************************************/
 
 static struct arm_debug_s g_arm_debug[ARM_DEBUG_MAX];
+static struct arm_step_state_s g_arm_step_state;
+static FAR struct tcb_s *g_arm_dbgmonitor_stopped_tcb;
+static FAR struct task_group_s *g_arm_dbgmonitor_debug_group;
+static FAR void *g_arm_dbgmonitor_context;
+
+struct arm_dbgmonitor_group_op_s
+{
+  FAR struct task_group_s *group;
+  FAR struct tcb_s *stopped_tcb;
+  bool switch_needed;
+};
+
+struct arm_dbgmonitor_global_op_s
+{
+  FAR struct tcb_s *excluded_tcb;
+  bool switch_needed;
+};
 
 /****************************************************************************
  * Private Functions
@@ -140,6 +184,9 @@ static void arm_dwt_init(void)
 static int arm_watchpoint_add(int type, uint32_t addr, size_t size)
 {
   uint32_t num = ARM_DWT_NUM();
+
+  // DWT watchpoint 的思路比较直接：找一个空槽，把访问类型和地址写进去。
+  // 真正触发时，硬件会把 MATCHED 位置起来，DebugMonitor 再回来扫描是哪一个槽命中了。
   uint32_t i;
 
   for (i = 0; i < num; i++)
@@ -253,6 +300,9 @@ static int arm_watchpoint_remove(int type, uint32_t addr, size_t size)
 static void arm_watchpoint_match(void)
 {
   uint32_t num = ARM_DWT_NUM();
+
+  // watchpoint 触发后，先从 DWT 槽里找出哪一个 comparator 命中了。
+  // 然后再回到 g_arm_debug[] 里找到对应的回调并通知上层。
   uint32_t addr = 0;
   uint32_t i;
   int type = 0;
@@ -322,6 +372,9 @@ static void arm_watchpoint_match(void)
 static int arm_breakpoint_add(uintptr_t addr)
 {
   uint32_t revision = ARM_FPB_REVISION();
+
+  // 硬件断点本质上就是往 FPB comparator 里写一个地址匹配项。
+  // rev0 和后续版本的编码方式略有不同，所以这里要先按版本拼出寄存器值。
   uint32_t num = ARM_FPB_NUM();
   uint32_t fpb_comp;
   uint32_t replace;
@@ -343,17 +396,17 @@ static int arm_breakpoint_add(uintptr_t addr)
     {
       comp = getreg32(FPB_COMP0 + i * 4);
 
-      if (comp == fpb_comp) /* Already set */
+      if (comp == fpb_comp)
         {
-          return 0;
+          return 0; // 已经设置过同一个 comparator 了。
         }
-      else if (comp & FPB_COMP0_ENABLE_MASK) /* Comparators is in use */
+      else if (comp & FPB_COMP0_ENABLE_MASK)
         {
-          continue;
+          continue; // 这个 comparator 已被占用，继续找下一个槽。
         }
-      else /* Find a free comparators */
+      else
         {
-          putreg32(fpb_comp, FPB_COMP0 + i * 4);
+          putreg32(fpb_comp, FPB_COMP0 + i * 4); // 找到空槽后直接写入。
           return 0;
         }
     }
@@ -418,6 +471,8 @@ static void arm_breakpoint_match(uint32_t pc)
 {
   uint32_t i;
 
+  // 这是最朴素的“硬件断点命中通知”路径。
+  // 如果当前 BKPT 事件没有被 step-over 逻辑接管，就回到 g_arm_debug[] 里找对应断点并通知上层。
   for (i = 0; i < ARM_DEBUG_MAX; i++)
     {
       if (g_arm_debug[i].type == DEBUGPOINT_BREAKPOINT &&
@@ -431,6 +486,439 @@ static void arm_breakpoint_match(uint32_t pc)
           break;
         }
     }
+}
+
+static int arm_steppoint(bool enable);
+static int arm_dbgmonitor_step_arm(void);
+
+static void arm_dbgmonitor_freeze_all_handler(FAR struct tcb_s *tcb,
+                                               FAR void *arg)
+{
+  FAR struct arm_dbgmonitor_global_op_s *op = arg;
+
+  if (tcb == NULL || tcb == op->excluded_tcb || tcb->group->tg_pid == KernelGroupId ||
+      tcb->group->tg_pid == g_arm_dbgmonitor_debug_group->tg_pid)
+    {
+      return;
+    }
+
+  op->switch_needed |= nxsched_freeze_thread(tcb);
+}
+
+static void arm_dbgmonitor_thaw_all_handler(FAR struct tcb_s *tcb,
+                                            FAR void *arg)
+{
+  FAR struct arm_dbgmonitor_global_op_s *op = arg;
+
+  if (tcb == NULL || tcb == op->excluded_tcb || 
+      tcb->group->tg_pid == KernelGroupId ||
+      tcb->group->tg_pid == g_arm_dbgmonitor_debug_group->tg_pid)
+    {
+      return;
+    }
+
+  op->switch_needed |= nxsched_thaw_thread(tcb);
+}
+
+void arm_dbgmonitor_set_debug_group(FAR struct task_group_s *group)
+{
+  irqstate_t flags = enter_critical_section();
+
+  g_arm_dbgmonitor_debug_group = group;
+
+  leave_critical_section(flags);
+}
+
+FAR struct task_group_s *arm_dbgmonitor_get_debug_group(void)
+{
+  return g_arm_dbgmonitor_debug_group;
+}
+
+static FAR volatile uint16_t *arm_swbreakpoint_ptr(uintptr_t addr)
+{
+  addr &= ~((uintptr_t)0x1);
+  return (FAR volatile uint16_t *)addr;
+}
+
+static int arm_swbreakpoint_add(uintptr_t addr, uint16_t *original_insn)
+{
+  FAR volatile uint16_t *insn;
+
+  // 软件断点的底层动作就是：先保存原始 Thumb 指令，再把该地址改写成 BKPT。
+  if (original_insn == NULL)
+    {
+      return -EINVAL;
+    }
+
+  insn = arm_swbreakpoint_ptr(addr);
+  *original_insn = *insn;
+  *insn = ARM_THUMB_BREAKPOINT_INSN;
+  UP_DSB();
+  UP_ISB();
+  return 0;
+}
+
+static int arm_swbreakpoint_remove(uintptr_t addr, uint16_t original_insn)
+{
+  FAR volatile uint16_t *insn = arm_swbreakpoint_ptr(addr);
+
+  *insn = original_insn;
+  UP_DSB();
+  UP_ISB();
+  return 0;
+}
+
+static FAR struct arm_debug_s *arm_find_debugpoint(int type, FAR void *addr,
+                                                   size_t size)
+{
+  uint32_t i;
+
+  // g_arm_debug[] 是所有 debugpoint 的软件登记表。
+  // 不管底层是 FPB、DWT 还是内存里的 BKPT，最终都要回到这里找元信息和回调。
+  for (i = 0; i < ARM_DEBUG_MAX; i++)
+    {
+      if (g_arm_debug[i].type == type &&
+          g_arm_debug[i].size == size &&
+          g_arm_debug[i].addr == addr)
+        {
+          return &g_arm_debug[i];
+        }
+    }
+
+  return NULL;
+}
+
+static FAR struct arm_debug_s *arm_find_swbreakpoint(uintptr_t addr)
+{
+  return arm_find_debugpoint(DEBUGPOINT_SWBREAKPOINT,
+                             (FAR void *)(addr & ~((uintptr_t)0x1)),
+                             sizeof(uint16_t));
+}
+
+static FAR struct arm_debug_s *arm_find_breakpoint(uintptr_t addr)
+{
+  return arm_find_debugpoint(DEBUGPOINT_BREAKPOINT,
+                             (FAR void *)(addr & ~((uintptr_t)0x1)),
+                             0);
+}
+
+static bool arm_has_steppoint(void)
+{
+  uint32_t i;
+
+  for (i = 0; i < ARM_DEBUG_MAX; i++)
+    {
+      if (g_arm_debug[i].type == DEBUGPOINT_STEPPOINT)
+        {
+          return true;
+        }
+    }
+
+  return false;
+}
+
+
+static bool arm_breakpoint_step_match(int type, uintptr_t addr)
+{
+  // BKPT/HALTED 回来时，只要类型和地址一致，就算同一轮全局 step-over。
+  return g_arm_step_state.breakpoint_active &&
+         g_arm_step_state.breakpoint_type == type &&
+         g_arm_step_state.breakpoint_addr == (addr & ~((uintptr_t)0x1));
+}
+
+static void arm_breakpoint_step_begin(int type, uintptr_t addr,
+                                      uint16_t original_insn)
+{
+  // 从这里开始，后续的 resume / HALTED 都围绕这次全局断点 step-over 会话展开。
+  g_arm_step_state.breakpoint_active = true;
+  g_arm_step_state.breakpoint_step_armed = false;
+  g_arm_step_state.breakpoint_type = type;
+  g_arm_step_state.breakpoint_addr = addr & ~((uintptr_t)0x1);
+  g_arm_step_state.breakpoint_original_insn = original_insn;
+}
+
+static int arm_breakpoint_step_arm_resume(void)
+{
+  int ret;
+
+  // 用户显式要求 step，就转成 explicit step；否则只开 hidden step 跨过断点本身。
+  if (g_arm_step_state.dbg_pending)
+    {
+      ret = arm_dbgmonitor_step_arm();
+    }
+  else
+    {
+      ret = arm_steppoint(true);
+    }
+
+  if (ret < 0)
+    {
+      return ret;
+    }
+
+  g_arm_step_state.breakpoint_step_armed = true; // 记录这次 step-over 已经真正打开了 MONSTEP。
+  return 0;
+}
+
+static void arm_breakpoint_step_remove_state(int type, uintptr_t addr)
+{
+  addr &= ~((uintptr_t)0x1);
+
+  // 如果用户在 step-over 过程中删掉这个断点，会话也必须一起作废。
+  if (g_arm_step_state.breakpoint_active && g_arm_step_state.breakpoint_type == type &&
+      g_arm_step_state.breakpoint_addr == addr)
+    {
+      if (g_arm_step_state.breakpoint_step_armed)
+        {
+          arm_steppoint(false); // 避免后面带着旧的 MONSTEP 状态继续跑。
+        }
+
+      memset(&g_arm_step_state, 0, sizeof(g_arm_step_state));
+      g_arm_step_state.breakpoint_type = -1;
+    }
+}
+
+static int arm_dbgmonitor_step_arm(void)
+{
+  int ret;
+
+  // 到这里才说明内核已经确定下一次真正恢复执行的上下文要接管这次全局 step。
+  ret = arm_steppoint(true);
+  if (ret < 0)
+    {
+      memset(&g_arm_step_state, 0, sizeof(g_arm_step_state));
+      g_arm_step_state.breakpoint_type = -1;
+      return ret;
+    }
+
+  g_arm_step_state.dbg_pending = false;
+  g_arm_step_state.dbg_armed = true;
+  return 0;
+}
+
+static void arm_dbgmonitor_step_disarm(void)
+{
+  if (g_arm_step_state.dbg_armed)
+    {
+      arm_steppoint(false);
+    }
+
+  memset(&g_arm_step_state, 0, sizeof(g_arm_step_state));
+  g_arm_step_state.breakpoint_type = -1;
+}
+
+static bool arm_swbreakpoint_resume_match(uint32_t pc,
+                                          uint32_t *current_pc)
+{
+  FAR struct arm_debug_s *debug;
+  int ret;
+
+  // 这里处理“同一个软件断点第二次进入 DebugMonitor”的场景。
+  if (!arm_breakpoint_step_match(DEBUGPOINT_SWBREAKPOINT, pc))
+    {
+      return false;
+    }
+
+  debug = arm_find_swbreakpoint(pc);
+  if (debug == NULL || debug->callback == NULL)
+    {
+      return false;
+    }
+
+  if (debug->patched)
+    {
+      // 先把 BKPT 恢复成原始指令，否则后面的 step 只会再次撞回 BKPT。
+      *arm_swbreakpoint_ptr((uintptr_t)debug->addr) = debug->original_insn;
+      UP_DSB();
+      UP_ISB();
+      debug->patched = false;
+    }
+
+  if (current_pc != NULL)
+    {
+      *current_pc = pc; // 对外仍然保持“当前停在断点地址”的语义。
+    }
+
+  ret = arm_breakpoint_step_arm_resume();
+  if (ret < 0)
+    {
+      return false;
+    }
+
+  return true; // 第二次 BKPT 只做跨越，不再向上层重复上报 breakpoint。
+}
+
+static bool arm_swbreakpoint_match(uint32_t pc, uint32_t *current_pc)
+{
+  FAR struct arm_debug_s *debug;
+
+  // 第一次命中软件断点时，只建 step-over 会话，不立即恢复原指令，也不立即开 MONSTEP。
+  debug = arm_find_swbreakpoint(pc);
+  if (debug == NULL || debug->callback == NULL)
+    {
+      return false;
+    }
+
+  if (current_pc != NULL)
+    {
+      *current_pc = pc; // 软件断点异常返回的 PC 会落在 BKPT 后面，这里改回断点地址。
+    }
+
+  arm_breakpoint_step_begin(DEBUGPOINT_SWBREAKPOINT,
+                            (uintptr_t)debug->addr,
+                            debug->original_insn);
+
+  // 第一次命中只通知上层停住，后续 continue 还是 step 由 resume_request 再决定。
+  debug->callback(debug->type,
+                  debug->addr,
+                  debug->size,
+                  debug->arg);
+  return true;
+}
+
+static bool arm_hwbreakpoint_hit(uint32_t pc)
+{
+  FAR struct arm_debug_s *debug;
+
+  // 硬件断点首次命中也先建立 step-over 会话。
+  // 区别只是后续跨越时它走 remove/add comparator，而不是恢复/重打 BKPT。
+  debug = arm_find_breakpoint(pc);
+  if (debug == NULL || debug->callback == NULL)
+    {
+      return false;
+    }
+
+  arm_breakpoint_step_begin(DEBUGPOINT_BREAKPOINT,
+                            (uintptr_t)debug->addr,
+                            0);
+  debug->callback(debug->type,
+                  debug->addr,
+                  debug->size,
+                  debug->arg);
+  return true;
+}
+
+static bool arm_breakpoint_hit(uint32_t pc, uint32_t *current_pc)
+{
+  uint32_t swpc = pc - sizeof(uint16_t);
+
+  // 命中阶段先看软件断点第二次回来跨越，再看软件断点首次命中，最后看硬件断点。
+  if (arm_swbreakpoint_resume_match(swpc, current_pc))
+    {
+      return true;
+    }
+
+  if (arm_swbreakpoint_match(swpc, current_pc))
+    {
+      return true;
+    }
+
+  return arm_hwbreakpoint_hit(pc);
+}
+
+static bool arm_breakpoint_begin_at_pc(uint32_t pc)
+{
+  FAR struct arm_debug_s *debug;
+
+  // 当前 PC 已经正好停在断点地址上时，恢复前先补建 step-over 会话。
+  // 典型场景就是 A、B 都是断点，用户从 A step 到 B 后再次 step。
+  debug = arm_find_swbreakpoint(pc);
+  if (debug != NULL && debug->callback != NULL)
+    {
+      arm_breakpoint_step_begin(DEBUGPOINT_SWBREAKPOINT,
+                                (uintptr_t)debug->addr,
+                                debug->original_insn);
+      return true;
+    }
+
+  debug = arm_find_breakpoint(pc);
+  if (debug != NULL && debug->callback != NULL)
+    {
+      arm_breakpoint_step_begin(DEBUGPOINT_BREAKPOINT,
+                                (uintptr_t)debug->addr,
+                                0);
+      return true;
+    }
+
+  return false;
+}
+
+static void arm_breakpoint_prepare_resume(FAR struct tcb_s *tcb)
+{
+  uint32_t *regs;
+
+  // 恢复前这里只判断当前是否已经处在某个全局 breakpoint step-over 会话里。
+  if (tcb == NULL)
+    {
+      return;
+    }
+
+  regs = tcb->xcp.regs;
+
+  if (!g_arm_step_state.breakpoint_active && regs != NULL)
+    {
+      // 如果当前 PC 已经落在断点地址上，恢复前先补建会话，避免再次 step 先被同一断点拦住。
+      (void)arm_breakpoint_begin_at_pc(regs[REG_PC]);
+    }
+
+  if (!g_arm_step_state.breakpoint_active)
+    {
+      return;
+    }
+
+  if (g_arm_step_state.breakpoint_type == DEBUGPOINT_BREAKPOINT)
+    {
+      // 硬件断点没有“再次执行到 BKPT 再回来”的第二次入口，
+      // 所以必须在异常返回前就先 remove 用户自己的 comparator。
+      (void)arm_breakpoint_remove(g_arm_step_state.breakpoint_addr);
+
+      // 如果用户显式请求了 step，这里会转成 explicit step；否则只开 hidden step 跨过断点。
+      (void)arm_breakpoint_step_arm_resume();
+    }
+}
+
+static bool arm_breakpoint_step_complete(void)
+{
+  FAR struct arm_debug_s *debug;
+  bool report_step = true;
+
+  if (!g_arm_step_state.breakpoint_active)
+    {
+      return true;
+    }
+
+  // 单步完成阶段统一负责恢复断点，再决定这次是否要向上层上报 step。
+  if (g_arm_step_state.breakpoint_type == DEBUGPOINT_SWBREAKPOINT)
+    {
+      debug = arm_find_swbreakpoint(g_arm_step_state.breakpoint_addr);
+      if (debug != NULL && !debug->patched)
+        {
+          // 软件断点跨越完成后，要把原地址重新 patch 回 BKPT，否则这个断点后面就丢了。
+          *arm_swbreakpoint_ptr((uintptr_t)debug->addr) = ARM_THUMB_BREAKPOINT_INSN;
+          UP_DSB();
+          UP_ISB();
+          debug->patched = true;
+          debug->original_insn = g_arm_step_state.breakpoint_original_insn;
+        }
+    }
+  else if (g_arm_step_state.breakpoint_type == DEBUGPOINT_BREAKPOINT)
+    {
+      debug = arm_find_breakpoint(g_arm_step_state.breakpoint_addr);
+      if (debug != NULL)
+        {
+          (void)arm_breakpoint_add((uintptr_t)debug->addr); // 硬件断点这里是把之前临时关掉的 comparator 加回去。
+        }
+    }
+
+  if (g_arm_step_state.breakpoint_step_armed)
+    {
+      arm_steppoint(false); // 不管 hidden 还是 explicit，这一轮单步现在都结束了。
+      report_step = g_arm_step_state.dbg_armed; // 只有显式 step 才继续向上层报告 step stop。
+    }
+
+  memset(&g_arm_step_state, 0, sizeof(g_arm_step_state));
+  g_arm_step_state.breakpoint_type = -1;
+  return report_step;
 }
 
 /****************************************************************************
@@ -488,6 +976,147 @@ static void arm_steppoint_match(void)
 }
 
 /****************************************************************************
+ * Name: arm_dbgmonitor_suspend_current
+ ****************************************************************************/
+
+int arm_dbgmonitor_suspend_current(void)
+{
+  FAR struct tcb_s *rtcb;
+  struct arm_dbgmonitor_global_op_s op;
+
+  // 这个函数在 DebugMonitor 回调链里把“当前被调试线程”真正挂起来。
+  DEBUGASSERT(up_interrupt_context());
+
+  rtcb = this_task();
+  if (g_arm_dbgmonitor_debug_group == NULL || rtcb == NULL ||
+      is_idle_task(rtcb) || rtcb->xcp.regs == NULL ||
+      rtcb->group->tg_pid == KernelGroupId ||
+      rtcb->group->tg_pid == g_arm_dbgmonitor_debug_group->tg_pid)
+    {
+      return -EINVAL;
+    }
+
+  if (g_arm_dbgmonitor_stopped_tcb != NULL &&
+      g_arm_dbgmonitor_stopped_tcb != rtcb)
+    {
+      return -EBUSY;
+    }
+
+  op.excluded_tcb = NULL;
+  op.switch_needed = false;
+  nxsched_foreach(arm_dbgmonitor_freeze_all_handler, &op);
+  g_arm_dbgmonitor_stopped_tcb = rtcb;
+
+  if (op.switch_needed)
+    {
+      up_switch_context(this_task(), rtcb);
+    }
+
+  return OK;
+}
+
+/****************************************************************************
+ * Name: arm_dbgmonitor_resume
+ ****************************************************************************/
+
+int arm_dbgmonitor_resume_request(pid_t pid, bool single_step)
+{
+  FAR struct tcb_s *ctcb;
+  FAR struct tcb_s *rtcb;
+  irqstate_t flags;
+  bool switch_needed;
+  int ret;
+
+  // 这个函数是“恢复停止线程”的总入口，只记录 continue/step 请求并恢复目标线程。
+  flags = enter_critical_section();
+  ctcb = this_task();
+  rtcb = g_arm_dbgmonitor_stopped_tcb;
+  if (ctcb == NULL || rtcb == NULL)
+    {
+      ret = rtcb == NULL ? -ENOENT : -EINVAL;
+      goto out;
+    }
+
+  if (pid != INVALID_PROCESS_ID && rtcb->pid != pid)
+    {
+      ret = -EINVAL;
+      goto out;
+    }
+
+  if (rtcb->task_state != TSTATE_TASK_DEBUG_FROZEN)
+    {
+      ret = -EINVAL;
+      goto out;
+    }
+
+  if (single_step)
+    {
+      if (!arm_has_steppoint())
+        {
+          ret = -EINVAL; // step 结果最终还要靠 STEPPOINT callback 上报。
+          goto out;
+        }
+
+      g_arm_step_state.dbg_pending = true; // 这里只记请求，不在这里直接 arm MONSTEP。
+      g_arm_step_state.dbg_armed = false;
+    }
+  else
+    {
+      arm_dbgmonitor_step_disarm(); // continue 说明旧的 pending/armed step 状态都该清掉了。
+    }
+
+  switch_needed = nxsched_thaw_thread(rtcb);
+
+  if (!single_step)
+    {
+      struct arm_dbgmonitor_global_op_s op;
+
+      op.excluded_tcb = rtcb;
+      op.switch_needed = false;
+      nxsched_foreach(arm_dbgmonitor_thaw_all_handler, &op);
+      switch_needed |= op.switch_needed;
+      g_arm_dbgmonitor_stopped_tcb = NULL;
+    }
+
+  rtcb = NULL;
+
+  if (switch_needed)
+    {
+      up_switch_context(this_task(), ctcb);
+    }
+
+  ret = OK;
+out:
+  leave_critical_section(flags);
+  return ret;
+}
+
+
+void arm_dbgmonitor_prepare_resume(FAR struct tcb_s *tcb)
+{
+  if (tcb == NULL)
+    {
+      return;
+    }
+
+  arm_breakpoint_prepare_resume(tcb); // 先让 breakpoint step-over 逻辑判断是否要接管。
+  if (!g_arm_step_state.breakpoint_active && g_arm_step_state.dbg_pending)
+    {
+      (void)arm_dbgmonitor_step_arm();
+    }
+
+}
+
+/****************************************************************************
+ * Name: arm_dbgmonitor_get_context
+ ****************************************************************************/
+
+FAR void *arm_dbgmonitor_get_context(void)
+{
+  return g_arm_dbgmonitor_context;
+}
+
+/****************************************************************************
  * Public Functions
  ****************************************************************************/
 
@@ -502,8 +1131,9 @@ static void arm_steppoint_match(void)
  *              DEBUGPOINT_WATCHPOINT_RO - Read only watchpoint.
  *              DEBUGPOINT_WATCHPOINT_WO - Write only watchpoint.
  *              DEBUGPOINT_WATCHPOINT_RW - Read and write watchpoint.
- *              DEBUGPOINT_BREAKPOINT    - Breakpoint.
+ *              DEBUGPOINT_BREAKPOINT    - Hardware breakpoint.
  *              DEBUGPOINT_STEPPOINT     - Single step.
+ *              DEBUGPOINT_SWBREAKPOINT  - Software breakpoint.
  *   addr     - The address to be debugged.
  *   size     - The watchpoint size. only for watchpoint.
  *   callback - The callback function when debugpoint triggered.
@@ -518,16 +1148,72 @@ static void arm_steppoint_match(void)
 int up_debugpoint_add(int type, void *addr, size_t size,
                       debug_callback_t callback, void *arg)
 {
-  int ret = -EINVAL;
+  uint16_t original_insn = 0;
+  bool patched = false;
   uint32_t i;
+  uint32_t slot;
+  int ret = -EINVAL;
+
+  // 这里管理的是“用户可见”的 debugpoint 注册表。
+  // 当前实现不会额外预留内部专用硬件断点槽位，硬件断点 step-over 直接复用用户自己的 comparator。
+  if (type == DEBUGPOINT_SWBREAKPOINT && size == 0)
+    {
+      size = sizeof(uint16_t);
+    }
+
+  if (type == DEBUGPOINT_BREAKPOINT || type == DEBUGPOINT_SWBREAKPOINT)
+    {
+      addr = (void *)((uintptr_t)addr & ~0x1);
+    }
+
+  for (i = 0; i < ARM_DEBUG_MAX; i++)
+    {
+      if (g_arm_debug[i].type == type &&
+          g_arm_debug[i].size == size &&
+          g_arm_debug[i].addr == addr)
+        {
+          if (type == DEBUGPOINT_SWBREAKPOINT && !g_arm_debug[i].patched)
+            {
+              ret = arm_swbreakpoint_add((uintptr_t)addr,
+                                         &g_arm_debug[i].original_insn);
+              if (ret < 0)
+                {
+                  return ret;
+                }
+
+              g_arm_debug[i].patched = true;
+            }
+
+          return 0;
+        }
+    }
+
+  if (type == DEBUGPOINT_SWBREAKPOINT && size != sizeof(uint16_t))
+    {
+      return -ENOTSUP;
+    }
+
+  for (slot = 0; slot < ARM_DEBUG_MAX; slot++)
+    {
+      if (g_arm_debug[slot].type == DEBUGPOINT_NONE)
+        {
+          break;
+        }
+    }
+
+  if (slot >= ARM_DEBUG_MAX)
+    {
+      return -ENOSPC;
+    }
 
   if (type == DEBUGPOINT_BREAKPOINT)
     {
-      ret = arm_breakpoint_add((uintptr_t)addr);
-
-      /* Thumb mode breakpoint address must be word-aligned */
-
-      addr = (void *)((uintptr_t)addr & ~0x1);
+      ret = arm_breakpoint_add((uintptr_t)addr); // 这里直接消耗一个真实的 FPB comparator，失败必须原样返回。
+    }
+  else if (type == DEBUGPOINT_SWBREAKPOINT)
+    {
+      ret = arm_swbreakpoint_add((uintptr_t)addr, &original_insn);
+      patched = ret >= 0;
     }
   else if (type == DEBUGPOINT_WATCHPOINT_RO ||
            type == DEBUGPOINT_WATCHPOINT_WO ||
@@ -537,7 +1223,7 @@ int up_debugpoint_add(int type, void *addr, size_t size,
     }
   else if (type == DEBUGPOINT_STEPPOINT)
     {
-      ret = arm_steppoint(true);
+      ret = 0;
     }
 
   if (ret < 0)
@@ -545,19 +1231,13 @@ int up_debugpoint_add(int type, void *addr, size_t size,
       return ret;
     }
 
-  for (i = 0; i < ARM_DEBUG_MAX; i++)
-    {
-      if (g_arm_debug[i].type == DEBUGPOINT_NONE)
-        {
-          g_arm_debug[i].type = type;
-          g_arm_debug[i].addr = addr;
-          g_arm_debug[i].size = size;
-          g_arm_debug[i].callback = callback;
-          g_arm_debug[i].arg = arg;
-          break;
-        }
-    }
-
+  g_arm_debug[slot].type = type;
+  g_arm_debug[slot].addr = addr;
+  g_arm_debug[slot].size = size;
+  g_arm_debug[slot].callback = callback;
+  g_arm_debug[slot].arg = arg;
+  g_arm_debug[slot].original_insn = original_insn;
+  g_arm_debug[slot].patched = patched;
   return ret;
 }
 
@@ -572,8 +1252,9 @@ int up_debugpoint_add(int type, void *addr, size_t size,
  *              DEBUGPOINT_WATCHPOINT_RO - Read only watchpoint.
  *              DEBUGPOINT_WATCHPOINT_WO - Write only watchpoint.
  *              DEBUGPOINT_WATCHPOINT_RW - Read and write watchpoint.
- *              DEBUGPOINT_BREAKPOINT    - Breakpoint.
+ *              DEBUGPOINT_BREAKPOINT    - Hardware breakpoint.
  *              DEBUGPOINT_STEPPOINT     - Single step.
+ *              DEBUGPOINT_SWBREAKPOINT  - Software breakpoint.
  *   addr     - The address to be debugged.
  *   size     - The watchpoint size. only for watchpoint.
  *
@@ -584,16 +1265,58 @@ int up_debugpoint_add(int type, void *addr, size_t size,
 
 int up_debugpoint_remove(int type, void *addr, size_t size)
 {
+  struct arm_debug_s *debug = NULL;
   int ret = -EINVAL;
   uint32_t i;
+
+  // remove 也是先在软件登记表里找到对应项，再去做底层 FPB / DWT / BKPT 的实际撤销动作。
+  if (type == DEBUGPOINT_SWBREAKPOINT && size == 0)
+    {
+      size = sizeof(uint16_t);
+    }
+
+  if (type == DEBUGPOINT_BREAKPOINT || type == DEBUGPOINT_SWBREAKPOINT)
+    {
+      addr = (void *)((uintptr_t)addr & ~0x1);
+    }
+
+  for (i = 0; i < ARM_DEBUG_MAX; i++)
+    {
+      if (g_arm_debug[i].type == type &&
+          g_arm_debug[i].size == size &&
+          g_arm_debug[i].addr == addr)
+        {
+          debug = &g_arm_debug[i];
+          break;
+        }
+    }
+
+  if (debug == NULL)
+    {
+      return -EINVAL;
+    }
 
   if (type == DEBUGPOINT_BREAKPOINT)
     {
       ret = arm_breakpoint_remove((uintptr_t)addr);
+      if (ret >= 0)
+        {
+          arm_breakpoint_step_remove_state(type, (uintptr_t)addr); // 避免 HALTED 时又把刚删掉的硬件断点偷偷 add 回来。
+        }
+    }
+  else if (type == DEBUGPOINT_SWBREAKPOINT)
+    {
+      ret = 0;
+      if (debug->patched)
+        {
+          ret = arm_swbreakpoint_remove((uintptr_t)addr,
+                                        debug->original_insn);
+        }
 
-      /* Thumb mode breakpoint address must be word-aligned */
-
-      addr = (void *)((uintptr_t)addr & ~0x1);
+      if (ret >= 0)
+        {
+          arm_breakpoint_step_remove_state(type, (uintptr_t)addr); // 既然用户已经删除，就不允许旧会话后面再重打 BKPT。
+        }
     }
   else if (type == DEBUGPOINT_WATCHPOINT_RO ||
            type == DEBUGPOINT_WATCHPOINT_WO ||
@@ -603,7 +1326,8 @@ int up_debugpoint_remove(int type, void *addr, size_t size)
     }
   else if (type == DEBUGPOINT_STEPPOINT)
     {
-      ret = arm_steppoint(false);
+      arm_dbgmonitor_step_disarm();
+      ret = 0;
     }
 
   if (ret < 0)
@@ -611,17 +1335,7 @@ int up_debugpoint_remove(int type, void *addr, size_t size)
       return ret;
     }
 
-  for (i = 0; i < ARM_DEBUG_MAX; i++)
-    {
-      if (g_arm_debug[i].type == type &&
-          g_arm_debug[i].size == size &&
-          g_arm_debug[i].addr == addr)
-        {
-          g_arm_debug[i].type = DEBUGPOINT_NONE;
-          break;
-        }
-    }
-
+  memset(debug, 0, sizeof(*debug));
   return ret;
 }
 
@@ -635,11 +1349,12 @@ int up_debugpoint_remove(int type, void *addr, size_t size)
 
 int arm_enable_dbgmonitor(void)
 {
+  memset(&g_arm_step_state, 0, sizeof(g_arm_step_state));
+  g_arm_step_state.breakpoint_type = -1;
+
   if (getreg32(NVIC_DHCSR) & NVIC_DHCSR_C_DEBUGEN)
     {
-      /* If already on debug mode(jtag/swo), just return */
-
-      return OK;
+      return OK; // 已经处在外部调试模式（jtag/swo）时，直接返回。
     }
 
   arm_fpb_init();
@@ -663,14 +1378,31 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
   uint32_t dfsr = getreg32(NVIC_DFAULTS);
   uint32_t *regs = (uint32_t *)context;
 
+  g_arm_dbgmonitor_context = context;
+
+  // DebugMonitor 整体分三段：HALTED 收尾、BKPT 断点命中、DWTTRAP 观察点命中。
   if ((dfsr & NVIC_DFAULTS_HALTED) != 0)
     {
-      arm_steppoint_match();
+      if (arm_breakpoint_step_complete())
+        {
+          if (g_arm_step_state.dbg_armed)
+            {
+              arm_dbgmonitor_step_disarm(); // 这是用户显式请求的 step，要向上层报告 step stop。
+              arm_steppoint_match();
+            }
+          else if (arm_has_steppoint())
+            {
+              arm_steppoint_match(); // 非断点场景下的普通单步，也是在这里通知上层。
+            }
+        }
     }
 
   if ((dfsr & NVIC_DFAULTS_BKPT) != 0)
     {
-      arm_breakpoint_match(regs[REG_PC]);
+      if (!arm_breakpoint_hit(regs[REG_PC], &regs[REG_PC]))
+        {
+          arm_breakpoint_match(regs[REG_PC]); // 如果不是我们这套 step-over 路径，就退回普通 breakpoint match。
+        }
     }
 
   if ((dfsr & NVIC_DFAULTS_DWTTRAP) != 0)

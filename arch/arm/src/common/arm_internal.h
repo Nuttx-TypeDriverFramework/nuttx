@@ -513,6 +513,12 @@ void arm_stack_check_init(void) noinstrument_function;
 #ifdef CONFIG_ARCH_HAVE_DEBUG
 int arm_enable_dbgmonitor(void);
 int arm_dbgmonitor(int irq, void *context, void *arg);
+int arm_dbgmonitor_suspend_current(void);
+int arm_dbgmonitor_resume_request(pid_t pid, bool single_step);
+void arm_dbgmonitor_prepare_resume(FAR struct tcb_s *tcb);
+FAR void *arm_dbgmonitor_get_context(void);
+void arm_dbgmonitor_set_debug_group(FAR struct task_group_s *group);
+FAR struct task_group_s *arm_dbgmonitor_get_debug_group(void);
 #endif
 
 #undef EXTERN

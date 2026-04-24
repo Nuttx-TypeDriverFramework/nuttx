@@ -27,7 +27,8 @@ set(SRCS
     group_setupidlefiles.c
     group_setuptaskfiles.c
     group_foreachchild.c
-    group_killchildren.c)
+    group_killchildren.c
+    group_freezethaw.c)
 
 if(NOT CONFIG_DISABLE_ALL_SIGNALS)
   list(APPEND SRCS group_signal.c)

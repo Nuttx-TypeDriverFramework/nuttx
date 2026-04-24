@@ -71,6 +71,12 @@ bool nxsched_add_readytorun(FAR struct tcb_s *btcb)
   FAR struct tcb_s *rtcb = this_task();
   bool ret;
 
+  if ((btcb->flags & TCB_FLAG_DEBUG_HOLD) != 0)
+    {
+      nxsched_add_blocked(btcb, TSTATE_TASK_DEBUG_FROZEN);
+      return false;
+    }
+
   /* Check if pre-emption is disabled for the current running task and if
    * the new ready-to-run task would cause the current running task to be
    * preempted.  NOTE that IRQs disabled implies that pre-emption is
@@ -256,6 +262,12 @@ bool nxsched_add_readytorun(FAR struct tcb_s *btcb)
   int target_cpu = btcb->flags & TCB_FLAG_CPU_LOCKED ? btcb->cpu :
     nxsched_select_cpu(btcb->affinity);
   FAR struct tcb_s *tcb = current_task(target_cpu);
+
+  if ((btcb->flags & TCB_FLAG_DEBUG_HOLD) != 0)
+    {
+      nxsched_add_blocked(btcb, TSTATE_TASK_DEBUG_FROZEN);
+      return false;
+    }
 
   /* Add the btcb to the ready to run list, and try to run it on the target
    * CPU
