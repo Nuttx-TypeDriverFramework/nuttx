@@ -98,6 +98,10 @@ struct arm_step_state_s
   uint16_t breakpoint_original_insn;
   bool dbg_pending;
   bool dbg_armed;
+  /* 非目标线程（如 Debug Group）命中 step-over 中的断点时，
+   * 执行静默跨越：临时恢复原始指令 + hidden MONSTEP，
+   * 跨越完成后重新 patch，全程不消费 T1 的 step-over 会话。 */
+  bool passthrough_active;
 };
 
 /****************************************************************************
@@ -711,9 +715,10 @@ static bool arm_swbreakpoint_resume_match(uint32_t pc,
                                           uint32_t *current_pc)
 {
   FAR struct arm_debug_s *debug;
+  FAR struct tcb_s *current;
   int ret;
 
-  // 这里处理“同一个软件断点第二次进入 DebugMonitor”的场景。
+  // 这里处理”同一个软件断点第二次进入 DebugMonitor”的场景。
   if (!arm_breakpoint_step_match(DEBUGPOINT_SWBREAKPOINT, pc))
     {
       return false;
@@ -725,6 +730,35 @@ static bool arm_swbreakpoint_resume_match(uint32_t pc,
       return false;
     }
 
+  // 检查当前线程是否为调试目标。
+  // 若是非目标线程（如 Debug Group）命中了处于 step-over 会话中的断点，
+  // 执行静默跨越：恢复原始指令 + hidden MONSTEP，但绝不消费 dbg_pending，
+  // 保留 T1 的 step-over 会话完好无损。
+  current = this_task();
+  if (g_arm_dbgmonitor_stopped_tcb != NULL &&
+      g_arm_dbgmonitor_stopped_tcb != current)
+    {
+      if (debug->patched)
+        {
+          *arm_swbreakpoint_ptr((uintptr_t)debug->addr) = debug->original_insn;
+          UP_DSB();
+          UP_ISB();
+          debug->patched = false;
+        }
+
+      if (current_pc != NULL)
+        {
+          *current_pc = pc;
+        }
+
+      // 直接开 hidden MONSTEP，不触碰 dbg_pending/dbg_armed/breakpoint_step_armed。
+      // HALTED 触发后由 passthrough 路径重新 patch 并退出，T1 会话保持不变。
+      arm_steppoint(true);
+      g_arm_step_state.passthrough_active = true;
+      return true;
+    }
+
+  // 正常路径：T1 的第二次命中，执行真正的 step-over。
   if (debug->patched)
     {
       // 先把 BKPT 恢复成原始指令，否则后面的 step 只会再次撞回 BKPT。
@@ -736,7 +770,7 @@ static bool arm_swbreakpoint_resume_match(uint32_t pc,
 
   if (current_pc != NULL)
     {
-      *current_pc = pc; // 对外仍然保持“当前停在断点地址”的语义。
+      *current_pc = pc; // 对外仍然保持”当前停在断点地址”的语义。
     }
 
   ret = arm_breakpoint_step_arm_resume();
@@ -751,6 +785,7 @@ static bool arm_swbreakpoint_resume_match(uint32_t pc,
 static bool arm_swbreakpoint_match(uint32_t pc, uint32_t *current_pc)
 {
   FAR struct arm_debug_s *debug;
+  FAR struct tcb_s *current;
 
   // 第一次命中软件断点时，只建 step-over 会话，不立即恢复原指令，也不立即开 MONSTEP。
   debug = arm_find_swbreakpoint(pc);
@@ -764,9 +799,17 @@ static bool arm_swbreakpoint_match(uint32_t pc, uint32_t *current_pc)
       *current_pc = pc; // 软件断点异常返回的 PC 会落在 BKPT 后面，这里改回断点地址。
     }
 
-  arm_breakpoint_step_begin(DEBUGPOINT_SWBREAKPOINT,
-                            (uintptr_t)debug->addr,
-                            debug->original_insn);
+  // 只有当前线程是调试目标（或尚无停止线程）时才建立 step-over 会话。
+  // 否则（如 Debug Group 触发断点）跳过建会话，避免污染 g_arm_step_state，
+  // 导致被调试线程的后续单步丢失。
+  current = this_task();
+  if (g_arm_dbgmonitor_stopped_tcb == NULL ||
+      g_arm_dbgmonitor_stopped_tcb == current)
+    {
+      arm_breakpoint_step_begin(DEBUGPOINT_SWBREAKPOINT,
+                                (uintptr_t)debug->addr,
+                                debug->original_insn);
+    }
 
   // 第一次命中只通知上层停住，后续 continue 还是 step 由 resume_request 再决定。
   debug->callback(debug->type,
@@ -779,6 +822,7 @@ static bool arm_swbreakpoint_match(uint32_t pc, uint32_t *current_pc)
 static bool arm_hwbreakpoint_hit(uint32_t pc)
 {
   FAR struct arm_debug_s *debug;
+  FAR struct tcb_s *current;
 
   // 硬件断点首次命中也先建立 step-over 会话。
   // 区别只是后续跨越时它走 remove/add comparator，而不是恢复/重打 BKPT。
@@ -788,9 +832,16 @@ static bool arm_hwbreakpoint_hit(uint32_t pc)
       return false;
     }
 
-  arm_breakpoint_step_begin(DEBUGPOINT_BREAKPOINT,
-                            (uintptr_t)debug->addr,
-                            0);
+  // 同软件断点：仅在当前线程为调试目标时才建立 step-over 会话。
+  current = this_task();
+  if (g_arm_dbgmonitor_stopped_tcb == NULL ||
+      g_arm_dbgmonitor_stopped_tcb == current)
+    {
+      arm_breakpoint_step_begin(DEBUGPOINT_BREAKPOINT,
+                                (uintptr_t)debug->addr,
+                                0);
+    }
+
   debug->callback(debug->type,
                   debug->addr,
                   debug->size,
@@ -1100,7 +1151,11 @@ void arm_dbgmonitor_prepare_resume(FAR struct tcb_s *tcb)
     }
 
   arm_breakpoint_prepare_resume(tcb); // 先让 breakpoint step-over 逻辑判断是否要接管。
-  if (!g_arm_step_state.breakpoint_active && g_arm_step_state.dbg_pending)
+
+  // 只有被调试的目标线程才能开启 MONSTEP，防止 Debug Group 等非目标线程
+  // 被调度时提前消费单步事件，导致目标线程步进丢失。
+  if (!g_arm_step_state.breakpoint_active && g_arm_step_state.dbg_pending &&
+      (g_arm_dbgmonitor_stopped_tcb == NULL || g_arm_dbgmonitor_stopped_tcb == tcb))
     {
       (void)arm_dbgmonitor_step_arm();
     }
@@ -1383,7 +1438,25 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
   // DebugMonitor 整体分三段：HALTED 收尾、BKPT 断点命中、DWTTRAP 观察点命中。
   if ((dfsr & NVIC_DFAULTS_HALTED) != 0)
     {
-      if (arm_breakpoint_step_complete())
+      if (g_arm_step_state.passthrough_active)
+        {
+          // 非目标线程的静默跨越完成：重新 patch 断点，关 MONSTEP，不向上层报告。
+          FAR struct arm_debug_s *ptdebug =
+            arm_find_swbreakpoint(g_arm_step_state.breakpoint_addr);
+          if (ptdebug != NULL && !ptdebug->patched)
+            {
+              *arm_swbreakpoint_ptr((uintptr_t)ptdebug->addr) =
+                ARM_THUMB_BREAKPOINT_INSN;
+              UP_DSB();
+              UP_ISB();
+              ptdebug->patched = true;
+              ptdebug->original_insn = g_arm_step_state.breakpoint_original_insn;
+            }
+
+          arm_steppoint(false);
+          g_arm_step_state.passthrough_active = false;
+        }
+      else if (arm_breakpoint_step_complete())
         {
           if (g_arm_step_state.dbg_armed)
             {
