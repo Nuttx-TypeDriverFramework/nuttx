@@ -131,7 +131,7 @@ uint32_t *arm_doirq(int irq, uint32_t *regs)
 #endif
 
 #ifdef CONFIG_ARCH_HAVE_DEBUG
-  arm_dbgmonitor_prepare_resume(tcb);
+  arm_dbgmonitor_on_context_switch(tcb);
 #endif
 
   board_autoled_off(LED_INIRQ);

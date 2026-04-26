@@ -72,7 +72,7 @@
 
 #define ARM_THUMB_BREAKPOINT_INSN 0xbe00
 
-#define KernelGroupId 0
+#define KERNEL_GROUP_ID 0
 
 /****************************************************************************
  * Private Types
@@ -99,8 +99,8 @@ struct arm_step_state_s
    * 这次 MON_STEP 是不是真的属于这次会话的目标线程（避免 IRQ 或被调度
    * 切到的其它线程的第一条指令被错认为目标线程的 step 完成）。 */
   FAR struct tcb_s *breakpoint_tcb;
-  bool dbg_pending;
-  bool dbg_armed;
+  bool explicit_step_requested;
+  bool explicit_step_armed;
   /* 非目标线程（如 Debug Group）命中断点时执行静默跨越：
    * 临时恢复原始指令 + hidden MONSTEP，跨越完成后重新 patch，
    * 全程不消费 T1 的 step-over 会话，也不向上层上报。
@@ -112,6 +112,29 @@ struct arm_step_state_s
   bool      passthrough_is_hwbp;       /* true = 硬件断点跨越, false = 软件断点跨越 */
 };
 
+/* arm_breakpoint_step_complete() 的三态返回值：
+ *   STEP_COMPLETE_NONE     - 当前没有 step-over 会话，本次 HALTED 不归我处理。
+ *   STEP_COMPLETE_HIDDEN   - hidden step-over（T1 跨越断点）完成，不上报。
+ *   STEP_COMPLETE_EXPLICIT - 用户显式 step（explicit_step_armed=T）完成，必须上报 STEPPOINT。
+ *
+ * 引入这个枚举是为了消除"先抓 explicit_step_armed 再 memset"的隐式协议：
+ * 调用方不再读 g_arm_step_state.explicit_step_armed（memset 之后永远为 0），
+ * 改为根据返回的枚举值选择动作（参见 D-12 / I-5）。
+ */
+enum arm_step_complete_result_e
+{
+  STEP_COMPLETE_NONE = 0,
+  STEP_COMPLETE_HIDDEN,
+  STEP_COMPLETE_EXPLICIT,
+};
+
+/* GDB 异步 interrupt（Ctrl-C）回调签名。
+ * pc 是被打断线程的 PC（来自 DemMon exception frame）；
+ * arg 是 stub 注册时传入的不透明上下文。
+ */
+
+typedef CODE void (*arm_interrupt_callback_t)(uintptr_t pc, FAR void *arg);
+
 /****************************************************************************
  * Private Data
  ****************************************************************************/
@@ -121,6 +144,22 @@ static struct arm_step_state_s g_arm_step_state;
 static FAR struct tcb_s *g_arm_dbgmonitor_stopped_tcb;
 static FAR struct task_group_s *g_arm_dbgmonitor_debug_group;
 static FAR void *g_arm_dbgmonitor_context;
+
+/* GDB 异步 interrupt 状态。详见 I-11（state_machine.md 第 8 节）。
+ * - 通过 arm_dbgmonitor_request_interrupt() 置位 + set DEMCR.MONPEND；
+ * - arm_dbgmonitor() 末尾的 Branch D 在确认当前线程是合法用户线程
+ *   （非 IRQ、非 idle、非 KernelGroup、非 DebugGroup）时消费一次；
+ * - Branch D 守卫不命中时**不重 pend** MONPEND（DemMon 优先级 16 高于
+ *   PendSV/SysTick 的 0xFF，在 IRQ 路径上紧密重 pend 会饿死调度器）；
+ * - 改为由 arm_dbgmonitor_on_context_switch() 在每次调度尾部主动补发：
+ *   只要 incoming tcb 是合法用户线程，就重新 set MONPEND，由异常返回
+ *   到 thread mode 时硬件投递。这样把"何时命中"从随机变成确定
+ *   (≤ 一个 SysTick)，且不会抢占 PendSV/SysTick。
+ */
+
+static volatile bool g_arm_dbgmonitor_interrupt_pending;
+static arm_interrupt_callback_t g_arm_dbgmonitor_interrupt_cb;
+static FAR void *g_arm_dbgmonitor_interrupt_arg;
 
 struct arm_dbgmonitor_group_op_s
 {
@@ -500,7 +539,7 @@ static void arm_breakpoint_match(uint32_t pc)
     }
 }
 
-static int arm_steppoint(bool enable);
+static int arm_monstep_enable(bool enable);
 static int arm_dbgmonitor_step_arm(void);
 
 static void arm_dbgmonitor_freeze_all_handler(FAR struct tcb_s *tcb,
@@ -508,7 +547,7 @@ static void arm_dbgmonitor_freeze_all_handler(FAR struct tcb_s *tcb,
 {
   FAR struct arm_dbgmonitor_global_op_s *op = arg;
 
-  if (tcb == NULL || tcb == op->excluded_tcb || tcb->group->tg_pid == KernelGroupId ||
+  if (tcb == NULL || tcb == op->excluded_tcb || tcb->group->tg_pid == KERNEL_GROUP_ID ||
       tcb->group->tg_pid == g_arm_dbgmonitor_debug_group->tg_pid)
     {
       return;
@@ -523,7 +562,7 @@ static void arm_dbgmonitor_thaw_all_handler(FAR struct tcb_s *tcb,
   FAR struct arm_dbgmonitor_global_op_s *op = arg;
 
   if (tcb == NULL || tcb == op->excluded_tcb || 
-      tcb->group->tg_pid == KernelGroupId ||
+      tcb->group->tg_pid == KERNEL_GROUP_ID ||
       tcb->group->tg_pid == g_arm_dbgmonitor_debug_group->tg_pid)
     {
       return;
@@ -544,6 +583,55 @@ void arm_dbgmonitor_set_debug_group(FAR struct task_group_s *group)
 FAR struct task_group_s *arm_dbgmonitor_get_debug_group(void)
 {
   return g_arm_dbgmonitor_debug_group;
+}
+
+/****************************************************************************
+ * Name: arm_dbgmonitor_set_interrupt_callback
+ *
+ * Description:
+ *   注册 GDB 异步 interrupt 命中时的回调。stub 在 initialize 时调用。
+ *   传 NULL 解除注册。
+ ****************************************************************************/
+
+void arm_dbgmonitor_set_interrupt_callback(arm_interrupt_callback_t cb,
+                                           FAR void *arg)
+{
+  irqstate_t flags = enter_critical_section();
+  g_arm_dbgmonitor_interrupt_cb = cb;
+  g_arm_dbgmonitor_interrupt_arg = arg;
+  leave_critical_section(flags);
+}
+
+/****************************************************************************
+ * Name: arm_dbgmonitor_request_interrupt
+ *
+ * Description:
+ *   请求异步 interrupt：set flag + set DEMCR.MONPEND 让 DemMon 在下次合适
+ *   时机触发。命中条件见不变式 I-11。
+ ****************************************************************************/
+
+void arm_dbgmonitor_request_interrupt(void)
+{
+  irqstate_t flags = enter_critical_section();
+  g_arm_dbgmonitor_interrupt_pending = true;
+  putreg32(getreg32(NVIC_DEMCR) | NVIC_DEMCR_MONPEND, NVIC_DEMCR);
+  leave_critical_section(flags);
+}
+
+/****************************************************************************
+ * Name: arm_dbgmonitor_clear_interrupt
+ *
+ * Description:
+ *   清除 pending 的 interrupt 请求（detach / 命中 callback 之后由 stub 调，
+ *   或 stub 主动撤销 ctrl-c）。注意：不清 DEMCR.MONPEND（硬件已自动清，
+ *   或本来就要由下次 DemMon 自然消费）。
+ ****************************************************************************/
+
+void arm_dbgmonitor_clear_interrupt(void)
+{
+  irqstate_t flags = enter_critical_section();
+  g_arm_dbgmonitor_interrupt_pending = false;
+  leave_critical_section(flags);
 }
 
 static FAR volatile uint16_t *arm_swbreakpoint_ptr(uintptr_t addr)
@@ -665,13 +753,13 @@ static int arm_breakpoint_step_arm_resume(void)
   int ret;
 
   // 用户显式要求 step，就转成 explicit step；否则只开 hidden step 跨过断点本身。
-  if (g_arm_step_state.dbg_pending)
+  if (g_arm_step_state.explicit_step_requested)
     {
       ret = arm_dbgmonitor_step_arm();
     }
   else
     {
-      ret = arm_steppoint(true);
+      ret = arm_monstep_enable(true);
     }
 
   if (ret < 0)
@@ -693,7 +781,7 @@ static void arm_breakpoint_step_remove_state(int type, uintptr_t addr)
     {
       if (g_arm_step_state.breakpoint_step_armed)
         {
-          arm_steppoint(false); // 避免后面带着旧的 MONSTEP 状态继续跑。
+          arm_monstep_enable(false); // 避免后面带着旧的 MONSTEP 状态继续跑。
         }
 
       memset(&g_arm_step_state, 0, sizeof(g_arm_step_state));
@@ -706,7 +794,7 @@ static int arm_dbgmonitor_step_arm(void)
   int ret;
 
   // 到这里才说明内核已经确定下一次真正恢复执行的上下文要接管这次全局 step。
-  ret = arm_steppoint(true);
+  ret = arm_monstep_enable(true);
   if (ret < 0)
     {
       memset(&g_arm_step_state, 0, sizeof(g_arm_step_state));
@@ -714,16 +802,16 @@ static int arm_dbgmonitor_step_arm(void)
       return ret;
     }
 
-  g_arm_step_state.dbg_pending = false;
-  g_arm_step_state.dbg_armed = true;
+  g_arm_step_state.explicit_step_requested = false;
+  g_arm_step_state.explicit_step_armed = true;
   return 0;
 }
 
 static void arm_dbgmonitor_step_disarm(void)
 {
-  if (g_arm_step_state.dbg_armed)
+  if (g_arm_step_state.explicit_step_armed)
     {
-      arm_steppoint(false);
+      arm_monstep_enable(false);
     }
 
   memset(&g_arm_step_state, 0, sizeof(g_arm_step_state));
@@ -757,7 +845,7 @@ static bool arm_dbgmonitor_should_passthrough(FAR struct tcb_s *current,
     }
 
   if (current != NULL && current->group != NULL &&
-      (current->group->tg_pid == KernelGroupId ||
+      (current->group->tg_pid == KERNEL_GROUP_ID ||
        (g_arm_dbgmonitor_debug_group != NULL &&
         current->group->tg_pid == g_arm_dbgmonitor_debug_group->tg_pid)))
     {
@@ -790,7 +878,7 @@ static bool arm_swbreakpoint_resume_match(uint32_t pc,
   // 检查当前线程是否为调试目标。
   // 若是非目标线程命中了处于 step-over 会话中的断点（包括 IRQ 抢占
   // 上下文），执行静默跨越：恢复原始指令 + hidden MONSTEP，但绝不
-  // 消费 dbg_pending，保留 T1 的 step-over 会话完好无损。
+  // 消费 explicit_step_requested，保留 T1 的 step-over 会话完好无损。
   current = this_task();
   if (arm_dbgmonitor_should_passthrough(current, in_irq))
     {
@@ -807,12 +895,12 @@ static bool arm_swbreakpoint_resume_match(uint32_t pc,
           *current_pc = pc;
         }
 
-      // 直接开 hidden MONSTEP，不触碰 dbg_pending/dbg_armed/breakpoint_step_armed。
+      // 直接开 hidden MONSTEP，不触碰 explicit_step_requested/explicit_step_armed/breakpoint_step_armed。
       // HALTED 触发后由 passthrough 路径重新 patch 并退出，T1 会话保持不变。
       g_arm_step_state.passthrough_addr = (uintptr_t)debug->addr & ~((uintptr_t)0x1);
       g_arm_step_state.passthrough_original_insn = debug->original_insn;
       g_arm_step_state.passthrough_is_hwbp = false;
-      arm_steppoint(true);
+      arm_monstep_enable(true);
       g_arm_step_state.passthrough_active = true;
       return true;
     }
@@ -880,7 +968,7 @@ static bool arm_swbreakpoint_match(uint32_t pc, uint32_t *current_pc,
         (uintptr_t)debug->addr & ~((uintptr_t)0x1);
       g_arm_step_state.passthrough_original_insn = debug->original_insn;
       g_arm_step_state.passthrough_is_hwbp = false;
-      arm_steppoint(true);
+      arm_monstep_enable(true);
       g_arm_step_state.passthrough_active = true;
       return true;
     }
@@ -925,7 +1013,7 @@ static bool arm_hwbreakpoint_hit(uint32_t pc, bool in_irq)
         (uintptr_t)debug->addr & ~((uintptr_t)0x1);
       g_arm_step_state.passthrough_original_insn = 0;
       g_arm_step_state.passthrough_is_hwbp = true;
-      arm_steppoint(true);
+      arm_monstep_enable(true);
       g_arm_step_state.passthrough_active = true;
       return true;
     }
@@ -1022,14 +1110,23 @@ static void arm_breakpoint_prepare_resume(FAR struct tcb_s *tcb)
     }
 }
 
-static bool arm_breakpoint_step_complete(void)
+static enum arm_step_complete_result_e arm_breakpoint_step_complete(void)
 {
   FAR struct arm_debug_s *debug;
-  bool report_step = true;
+  bool was_explicit;
+
+  /* 在任何状态变更之前抓住 explicit_step_armed —— 这是判定"显式 step vs hidden step-over"
+   * 的唯一依据。无论是否存在 step-over 会话（BA=F 时也可能是用户纯 step），
+   * 都以这次 HALTED 入口的 explicit_step_armed 决定上报语义。
+   */
+  was_explicit = g_arm_step_state.explicit_step_armed;
 
   if (!g_arm_step_state.breakpoint_active)
     {
-      return true;
+      /* 没有 step-over 会话：MS 与 explicit_step_armed 的清理交给上层
+       * （EXPLICIT 走 arm_dbgmonitor_step_disarm，HIDDEN 通常不可达，保守不动）。
+       */
+      return was_explicit ? STEP_COMPLETE_EXPLICIT : STEP_COMPLETE_HIDDEN;
     }
 
   // 单步完成阶段统一负责恢复断点，再决定这次是否要向上层上报 step。
@@ -1056,17 +1153,17 @@ static bool arm_breakpoint_step_complete(void)
 
   if (g_arm_step_state.breakpoint_step_armed)
     {
-      arm_steppoint(false); // 不管 hidden 还是 explicit，这一轮单步现在都结束了。
-      report_step = g_arm_step_state.dbg_armed; // 只有显式 step 才继续向上层报告 step stop。
+      arm_monstep_enable(false); // 不管 hidden 还是 explicit，这一轮单步现在都结束了。
     }
 
   memset(&g_arm_step_state, 0, sizeof(g_arm_step_state));
   g_arm_step_state.breakpoint_type = -1;
-  return report_step;
+
+  return was_explicit ? STEP_COMPLETE_EXPLICIT : STEP_COMPLETE_HIDDEN;
 }
 
 /****************************************************************************
- * Name: arm_steppoint
+ * Name: arm_monstep_enable
  *
  * Description:
  *   Enable/disable single step.
@@ -1079,7 +1176,7 @@ static bool arm_breakpoint_step_complete(void)
  *
  ****************************************************************************/
 
-static int arm_steppoint(bool enable)
+static int arm_monstep_enable(bool enable)
 {
   if (enable)
     {
@@ -1134,7 +1231,7 @@ int arm_dbgmonitor_suspend_current(void)
   rtcb = this_task();
   if (g_arm_dbgmonitor_debug_group == NULL || rtcb == NULL ||
       is_idle_task(rtcb) || rtcb->xcp.regs == NULL ||
-      rtcb->group->tg_pid == KernelGroupId ||
+      rtcb->group->tg_pid == KERNEL_GROUP_ID ||
       rtcb->group->tg_pid == g_arm_dbgmonitor_debug_group->tg_pid)
     {
       return -EINVAL;
@@ -1201,8 +1298,8 @@ int arm_dbgmonitor_resume_request(pid_t pid, bool single_step)
           goto out;
         }
 
-      g_arm_step_state.dbg_pending = true; // 这里只记请求，不在这里直接 arm MONSTEP。
-      g_arm_step_state.dbg_armed = false;
+      g_arm_step_state.explicit_step_requested = true; // 这里只记请求，不在这里直接 arm MONSTEP。
+      g_arm_step_state.explicit_step_armed = false;
     }
   else
     {
@@ -1236,7 +1333,7 @@ out:
 }
 
 
-void arm_dbgmonitor_prepare_resume(FAR struct tcb_s *tcb)
+void arm_dbgmonitor_on_context_switch(FAR struct tcb_s *tcb)
 {
   if (tcb == NULL)
     {
@@ -1247,12 +1344,45 @@ void arm_dbgmonitor_prepare_resume(FAR struct tcb_s *tcb)
 
   // 只有被调试的目标线程才能开启 MONSTEP，防止 Debug Group 等非目标线程
   // 被调度时提前消费单步事件，导致目标线程步进丢失。
-  if (!g_arm_step_state.breakpoint_active && g_arm_step_state.dbg_pending &&
+  if (!g_arm_step_state.breakpoint_active && g_arm_step_state.explicit_step_requested &&
       (g_arm_dbgmonitor_stopped_tcb == NULL || g_arm_dbgmonitor_stopped_tcb == tcb))
     {
       (void)arm_dbgmonitor_step_arm();
     }
 
+  /* I-11 增强：interrupt 重投递钩子。
+   *
+   * 调度即将切到一个合法用户线程时，重新 pend 一次 DemMon，确保 Branch D
+   * 在该线程的第一条指令前命中 GDB 异步 interrupt（Ctrl-C）。
+   *
+   * 解决的问题：arm_dbgmonitor_request_interrupt() 第一次 set MONPEND 时，
+   * CPU 可能恰好在 IRQ / Kernel / DebugGroup 上下文，硬件 take 后 Branch D
+   * 守卫不命中，flag 保留但 MONPEND 已被硬件清零；如果用户线程一直纯 CPU
+   * 不撞断点，就再也无法触发新一次 DemMon。这里在每次调度尾部主动补发，
+   * 把"什么时候投递"从随机变成确定（≤ 一个 SysTick）。
+   *
+   * 守卫与 Branch D 同：incoming tcb 必须是非 idle / 非 KernelGroup /
+   * 非 DebugGroup 的合法用户线程；并且当前不在 step-over / passthrough /
+   * stopped 状态（避免与状态机叠加）。
+   *
+   * 不会饿死调度器：此函数运行在 IRQ 上下文（arm_doirq 末尾），DemMon
+   * 优先级 16 < 当前 IRQ，pend 后要等异常返回到 thread mode 才投递，
+   * 不会抢占 PendSV/SysTick。
+   */
+
+  if (g_arm_dbgmonitor_interrupt_pending &&
+      g_arm_dbgmonitor_stopped_tcb == NULL &&
+      !g_arm_step_state.passthrough_active &&
+      !g_arm_step_state.breakpoint_active &&
+      !g_arm_step_state.explicit_step_armed &&
+      !g_arm_step_state.explicit_step_requested &&
+      !is_idle_task(tcb) && tcb->group != NULL &&
+      tcb->group->tg_pid != KERNEL_GROUP_ID &&
+      (g_arm_dbgmonitor_debug_group == NULL ||
+       tcb->group != g_arm_dbgmonitor_debug_group))
+    {
+      putreg32(getreg32(NVIC_DEMCR) | NVIC_DEMCR_MONPEND, NVIC_DEMCR);
+    }
 }
 
 /****************************************************************************
@@ -1610,7 +1740,7 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
           if (!(g_arm_step_state.breakpoint_active &&
                 g_arm_step_state.breakpoint_step_armed))
             {
-              arm_steppoint(false);
+              arm_monstep_enable(false);
             }
 
           g_arm_step_state.passthrough_active = false;
@@ -1625,7 +1755,7 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
            * 或者 CPU 还在 IRQ 上下文。这意味着 T1 的"下一条指令"被
            * 别人偷跑了。处理方式：把 BKPT/comparator 重新 patch 回去，
            * 关 MON_STEP，但保留 step-over 会话本身（breakpoint_active /
-           * dbg_armed 不动）。等 T1 真正被调度回来时它的 PC 仍然停在
+           * explicit_step_armed 不动）。等 T1 真正被调度回来时它的 PC 仍然停在
            * 断点地址，会再次触发 BKPT，走 arm_swbreakpoint_resume_match
            * 重新 unpatch + arm step，最终由 T1 的真正 HALTED 收尾。
            */
@@ -1652,19 +1782,33 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
                 }
             }
 
-          arm_steppoint(false);
+          arm_monstep_enable(false);
           g_arm_step_state.breakpoint_step_armed = false;
         }
-      else if (arm_breakpoint_step_complete())
+      else
         {
-          if (g_arm_step_state.dbg_armed)
+          /* 真 step-over 完成路径。step_complete 内部已经完成 repatch /
+           * comparator add-back / 关 MS / memset；这里只根据语义分流上报。
+           * 注意：不能再读 g_arm_step_state.explicit_step_armed —— 已被 memset 清零，
+           * 改由返回的枚举传达"这是不是用户显式 step"（参见 D-12 / I-5）。
+           */
+          switch (arm_breakpoint_step_complete())
             {
-              arm_dbgmonitor_step_disarm(); // 这是用户显式请求的 step，要向上层报告 step stop。
-              arm_steppoint_match();
-            }
-          else if (arm_has_steppoint())
-            {
-              arm_steppoint_match(); // 非断点场景下的普通单步，也是在这里通知上层。
+              case STEP_COMPLETE_EXPLICIT:
+                arm_dbgmonitor_step_disarm(); // 用户显式请求的 step，要向上层报告 step stop。
+                arm_steppoint_match();
+                break;
+
+              case STEP_COMPLETE_HIDDEN:
+                if (arm_has_steppoint())
+                  {
+                    arm_steppoint_match(); // 上层注册了 STEPPOINT slot：兼容地把 step 事件透出去。
+                  }
+                break;
+
+              case STEP_COMPLETE_NONE:
+              default:
+                break;
             }
         }
     }
@@ -1680,6 +1824,48 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
   if ((dfsr & NVIC_DFAULTS_DWTTRAP) != 0)
     {
       arm_watchpoint_match();
+    }
+
+  /* Branch D: GDB 异步 interrupt（Ctrl-C）。
+   *
+   * 必须放在所有真实 debug 事件之后：如果同一次 DemMon 同时携带 HALTED/
+   * BKPT/DWTTRAP，先把真实事件报告完，本次保留 flag 不消费，避免双 stop
+   * 与状态机冲突。命中条件（不变式 I-11）：
+   *   - !in_irq                  当前不在异常上下文（thread mode）
+   *   - 没有线程正停在 stop sem  避免与已 stopped 的会话叠加
+   *   - 没有 step-over 会话      避免破坏 hidden/explicit step 收尾
+   *   - 当前线程不是 idle / KernelGroup / DebugGroup
+   *
+   * Branch D 内**不**重 pend MONPEND（DemMon 优先级 16 > PendSV/SysTick
+   * 的 0xFF，在 IRQ 路径紧密重 pend 会饿死调度器）。补发动作由
+   * arm_dbgmonitor_on_context_switch() 在调度尾部完成：那里 pend 之后会
+   * 通过异常返回到 thread mode 才投递，不会抢占 PendSV/SysTick。
+   */
+
+  if (g_arm_dbgmonitor_interrupt_pending && !in_irq &&
+      g_arm_dbgmonitor_stopped_tcb == NULL &&
+      !g_arm_step_state.passthrough_active &&
+      !g_arm_step_state.breakpoint_active &&
+      !g_arm_step_state.explicit_step_armed &&
+      !g_arm_step_state.explicit_step_requested)
+    {
+      FAR struct tcb_s *current = this_task();
+
+      if (current != NULL && !is_idle_task(current) &&
+          current->xcp.regs != NULL && current->group != NULL &&
+          current->group->tg_pid != KERNEL_GROUP_ID &&
+          (g_arm_dbgmonitor_debug_group == NULL ||
+           current->group != g_arm_dbgmonitor_debug_group))
+        {
+          arm_interrupt_callback_t cb = g_arm_dbgmonitor_interrupt_cb;
+          FAR void *cb_arg = g_arm_dbgmonitor_interrupt_arg;
+
+          g_arm_dbgmonitor_interrupt_pending = false;
+          if (cb != NULL)
+            {
+              cb((uintptr_t)regs[REG_PC], cb_arg);
+            }
+        }
     }
 
   return OK;
