@@ -548,8 +548,12 @@ static void arm_dbgmonitor_freeze_all_handler(FAR struct tcb_s *tcb,
 {
   FAR struct arm_dbgmonitor_global_op_s *op = arg;
 
-  if (tcb == NULL || tcb == op->excluded_tcb || tcb->group->tg_pid == KERNEL_GROUP_ID ||
-      tcb->group->tg_pid == g_arm_dbgmonitor_debug_group->tg_pid)
+  if (tcb == NULL || tcb == op->excluded_tcb ||
+      tcb->task_state == TSTATE_TASK_INVALID ||
+      tcb->group == NULL ||
+      tcb->group->tg_pid == KERNEL_GROUP_ID ||
+      (g_arm_dbgmonitor_debug_group != NULL &&
+       tcb->group->tg_pid == g_arm_dbgmonitor_debug_group->tg_pid))
     {
       return;
     }
@@ -562,9 +566,12 @@ static void arm_dbgmonitor_thaw_all_handler(FAR struct tcb_s *tcb,
 {
   FAR struct arm_dbgmonitor_global_op_s *op = arg;
 
-  if (tcb == NULL || tcb == op->excluded_tcb || 
+  if (tcb == NULL || tcb == op->excluded_tcb ||
+      tcb->task_state == TSTATE_TASK_INVALID ||
+      tcb->group == NULL ||
       tcb->group->tg_pid == KERNEL_GROUP_ID ||
-      tcb->group->tg_pid == g_arm_dbgmonitor_debug_group->tg_pid)
+      (g_arm_dbgmonitor_debug_group != NULL &&
+       tcb->group->tg_pid == g_arm_dbgmonitor_debug_group->tg_pid))
     {
       return;
     }
@@ -703,33 +710,6 @@ static FAR struct arm_debug_s *arm_find_breakpoint(uintptr_t addr)
                              sizeof(uint16_t));
 }
 
-static void arm_step_state_dump(const char *tag)
-{
-  syslog(LOG_WARNING,
-         "#sym:tag:%s\n"
-         "#sym:breakpoint_active:%d\n"
-         "#sym:breakpoint_step_armed:%d\n"
-         "#sym:breakpoint_type:%d\n"
-         "#sym:breakpoint_addr:0x%08x\n"
-         "#sym:breakpoint_tcb:%p\n"
-         "#sym:explicit_step_requested:%d\n"
-         "#sym:explicit_step_armed:%d\n"
-         "#sym:passthrough_active:%d\n"
-         "#sym:passthrough_addr:0x%08x\n"
-         "#sym:passthrough_is_hwbp:%d\n",
-         tag,
-         (int)g_arm_step_state.breakpoint_active,
-         (int)g_arm_step_state.breakpoint_step_armed,
-         (int)g_arm_step_state.breakpoint_type,
-         (unsigned)g_arm_step_state.breakpoint_addr,
-         (void *)g_arm_step_state.breakpoint_tcb,
-         (int)g_arm_step_state.explicit_step_requested,
-         (int)g_arm_step_state.explicit_step_armed,
-         (int)g_arm_step_state.passthrough_active,
-         (unsigned)g_arm_step_state.passthrough_addr,
-         (int)g_arm_step_state.passthrough_is_hwbp);
-}
-
 static bool arm_has_steppoint(void)
 {
   uint32_t i;
@@ -764,7 +744,6 @@ static void arm_breakpoint_step_begin(int type, uintptr_t addr,
   g_arm_step_state.breakpoint_addr = addr & ~((uintptr_t)0x1);
   // 记录所有者：HALTED 时用它判断这次 step 完成是否真的属于本会话目标线程。
   g_arm_step_state.breakpoint_tcb = owner;
-  arm_step_state_dump("step_begin");
 }
 
 /* 判断当前 DebugMonitor 是不是在 IRQ 上下文里被进入的（即被中断的代码本身
@@ -833,13 +812,11 @@ static int arm_dbgmonitor_step_arm(void)
 
   g_arm_step_state.explicit_step_requested = false;
   g_arm_step_state.explicit_step_armed = true;
-  arm_step_state_dump("step_arm");
   return 0;
 }
 
 static void arm_dbgmonitor_step_disarm(void)
 {
-  arm_step_state_dump("step_disarm");
   if (g_arm_step_state.explicit_step_armed)
     {
       arm_monstep_enable(false);
@@ -1158,8 +1135,6 @@ static enum arm_step_complete_result_e arm_breakpoint_step_complete(void)
   FAR struct arm_debug_s *debug;
   bool was_explicit;
 
-  arm_step_state_dump("step_complete");
-
   /* 在任何状态变更之前抓住 explicit_step_armed —— 这是判定"显式 step vs hidden step-over"
    * 的唯一依据。无论是否存在 step-over 会话（BA=F 时也可能是用户纯 step），
    * 都以这次 HALTED 入口的 explicit_step_armed 决定上报语义。
@@ -1274,9 +1249,9 @@ int arm_dbgmonitor_suspend_current(void)
   DEBUGASSERT(up_interrupt_context());
 
   rtcb = this_task();
-  syslog(LOG_INFO, "dbgmon: suspend pid=%d\n", rtcb != NULL ? (int)rtcb->pid : -1);
   if (g_arm_dbgmonitor_debug_group == NULL || rtcb == NULL ||
       is_idle_task(rtcb) || rtcb->xcp.regs == NULL ||
+      rtcb->group == NULL ||
       rtcb->group->tg_pid == KERNEL_GROUP_ID ||
       rtcb->group->tg_pid == g_arm_dbgmonitor_debug_group->tg_pid)
     {
@@ -1296,7 +1271,7 @@ int arm_dbgmonitor_suspend_current(void)
 
   if (op.switch_needed)
     {
-      up_switch_context(this_task(), rtcb);
+      //sys_call0(SYS_switch_context);
     }
 
   return OK;
@@ -1308,9 +1283,6 @@ int arm_dbgmonitor_suspend_current(void)
 
 int arm_dbgmonitor_resume_request(pid_t pid, bool single_step)
 {
-  syslog(LOG_INFO, "dbgmon: resume_request pid=%d step=%d stopped=%p\n",
-         (int)pid, (int)single_step, (void *)g_arm_dbgmonitor_stopped_tcb);
-  arm_step_state_dump("resume_request");
   FAR struct tcb_s *ctcb;
   FAR struct tcb_s *rtcb;
   irqstate_t flags;
@@ -1482,7 +1454,6 @@ int up_debugpoint_add(int type, void *addr, size_t size,
   int ret = -EINVAL;
 
 
-  syslog(LOG_INFO, "dbgmon: add type=%d addr=%p size=%zu\n", type, addr, size);
   // 这里管理的是“用户可见”的 debugpoint 注册表。
   // 当前实现不会额外预留内部专用硬件断点槽位，硬件断点 step-over 直接复用用户自己的 comparator。
   if (type == DEBUGPOINT_SWBREAKPOINT && size == 0)
@@ -1628,7 +1599,6 @@ int up_debugpoint_remove(int type, void *addr, size_t size)
   struct arm_debug_s *debug = NULL;
   int ret = -EINVAL;
 
-  syslog(LOG_INFO, "dbgmon: remove type=%d addr=%p size=%zu\n", type, addr, size);
   uint32_t i;
 
   // remove 也是先在软件登记表里找到对应项，再去做底层 FPB / DWT / BKPT 的实际撤销动作。
@@ -1729,7 +1699,6 @@ int arm_enable_dbgmonitor(void)
     {
       return OK; // 已经处在外部调试模式（jtag/swo）时，直接返回。
     }
-  //arm_step_state_dump("enable_dbgmonitor");
   arm_fpb_init();
   arm_dwt_init();
   modifyreg32(NVIC_DEMCR, 0, NVIC_DEMCR_MONEN | NVIC_DEMCR_TRCENA);
@@ -1752,18 +1721,9 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
   uint32_t *regs = (uint32_t *)context;
   bool in_irq = arm_dbgmonitor_in_irq_context(regs);
 
-  g_arm_dbgmonitor_context = context;
+  putreg32(dfsr, NVIC_DFAULTS);
 
-  syslog(LOG_INFO,
-         "dbgmon: ENTER dfsr=0x%08x [%s%s%s%s] pc=0x%08x in_irq=%d\n",
-         (unsigned)dfsr,
-         (dfsr & NVIC_DFAULTS_HALTED)  ? "HALTED "  : "",
-         (dfsr & NVIC_DFAULTS_BKPT)    ? "BKPT "    : "",
-         (dfsr & NVIC_DFAULTS_DWTTRAP) ? "DWTTRAP " : "",
-         (dfsr & NVIC_DFAULTS_VCATCH)  ? "VCATCH "  : "",
-         regs ? (unsigned)regs[REG_PC] : 0u,
-         (int)in_irq);
-  arm_step_state_dump("dbgmon_enter");
+  g_arm_dbgmonitor_context = context;
 
   // DebugMonitor 整体分三段：HALTED 收尾、BKPT 断点命中、DWTTRAP 观察点命中。
   if ((dfsr & NVIC_DFAULTS_HALTED) != 0)

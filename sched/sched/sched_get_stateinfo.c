@@ -58,6 +58,7 @@ void nxsched_get_stateinfo(FAR struct tcb_s *tcb, FAR char *state,
                            size_t length)
 {
   irqstate_t flags;
+  bool debug_hold;
   static FAR const char * const g_statenames[] =
     {
       "Invalid",
@@ -98,6 +99,8 @@ void nxsched_get_stateinfo(FAR struct tcb_s *tcb, FAR char *state,
   /* if the state is waiting mutex */
 
   flags = enter_critical_section();
+  debug_hold = (tcb->flags & TCB_FLAG_DEBUG_HOLD) != 0 &&
+               tcb->task_state != TSTATE_TASK_DEBUG_FROZEN;
 
   if (tcb->task_state == TSTATE_WAIT_SEM &&
       ((FAR sem_t *)(tcb->waitobj))->flags & SEM_TYPE_MUTEX)
@@ -105,12 +108,21 @@ void nxsched_get_stateinfo(FAR struct tcb_s *tcb, FAR char *state,
       pid_t holder = nxmutex_get_holder((FAR mutex_t *)tcb->waitobj);
       leave_critical_section(flags);
 
-      snprintf(state, length, "Waiting,Mutex:%d", holder);
+      snprintf(state, length,
+               debug_hold ? "Frozen,Mutex:%d" : "Waiting,Mutex:%d",
+               holder);
     }
   else
     {
+      FAR const char *statename = g_statenames[tcb->task_state];
+
       leave_critical_section(flags);
-      strlcpy(state, g_statenames[tcb->task_state], length);
+      strlcpy(state, statename, length);
+
+      if (debug_hold && strncmp(statename, "Waiting,", 8) == 0)
+        {
+          snprintf(state, length, "Frozen,%s", statename + 8);
+        }
     }
 
 #ifdef CONFIG_ARCH_ADDRENV
