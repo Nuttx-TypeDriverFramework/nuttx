@@ -75,6 +75,20 @@
 
 #define KERNEL_GROUP_ID 0
 
+/* DebugMonitor 断点诊断日志默认关闭。
+ * 需要排查断点/单步/interrupt 问题时，把 DBG_MON_LOG_ENABLE 改成 1 即可。
+ */
+
+#ifndef DBG_MON_LOG_ENABLE
+#  define DBG_MON_LOG_ENABLE 0
+#endif
+
+#if DBG_MON_LOG_ENABLE
+#  define DBG_MON_LOG(...) syslog(LOG_INFO, __VA_ARGS__)
+#else
+#  define DBG_MON_LOG(...) do { } while (0)
+#endif
+
 /****************************************************************************
  * Private Types
  ****************************************************************************/
@@ -425,7 +439,8 @@ static void arm_watchpoint_match(void)
 static int arm_breakpoint_add(uintptr_t addr)
 {
   uint32_t revision = ARM_FPB_REVISION();
-  syslog(LOG_INFO, "arm_breakpoint_add: addr=%p revision=%u\n", (void *)addr, revision);
+  DBG_MON_LOG("arm_breakpoint_add: addr=%p revision=%u\n",
+              (void *)addr, revision);
   // 硬件断点本质上就是往 FPB comparator 里写一个地址匹配项。
   // rev0 和后续版本的编码方式略有不同，所以这里要先按版本拼出寄存器值。
   uint32_t num = ARM_FPB_NUM();
@@ -744,8 +759,8 @@ static int arm_swbreakpoint_add(uintptr_t addr, uint16_t *original_insn)
   *original_insn = *insn;
   *insn = ARM_THUMB_BREAKPOINT_INSN;
   arm_swbreakpoint_sync_cache(addr);
-  syslog(LOG_INFO, "arm_swbreakpoint_add: addr=%p orig=0x%04x patched=0x%04x\n",
-         (void *)addr, *original_insn, *insn);
+  DBG_MON_LOG("arm_swbreakpoint_add: addr=%p orig=0x%04x patched=0x%04x\n",
+              (void *)addr, *original_insn, *insn);
   return 0;
 }
 
@@ -927,15 +942,15 @@ static bool arm_dbgmonitor_should_passthrough(FAR struct tcb_s *current,
 {
   if (in_irq)
     {
-      syslog(LOG_INFO, "[dbg] passthrough: in_irq\n");
+      DBG_MON_LOG("[dbg] passthrough: in_irq\n");
       return true;
     }
 
   if (g_arm_dbgmonitor_stopped_tcb != NULL &&
       g_arm_dbgmonitor_stopped_tcb != current)
     {
-      syslog(LOG_INFO, "[dbg] passthrough: stopped_tcb=%p cur=%p\n",
-             g_arm_dbgmonitor_stopped_tcb, current);
+      DBG_MON_LOG("[dbg] passthrough: stopped_tcb=%p cur=%p\n",
+                  g_arm_dbgmonitor_stopped_tcb, current);
       return true;
     }
 
@@ -944,9 +959,9 @@ static bool arm_dbgmonitor_should_passthrough(FAR struct tcb_s *current,
        (g_arm_dbgmonitor_debug_group != NULL &&
         current->group->tg_pid == g_arm_dbgmonitor_debug_group->tg_pid)))
     {
-      syslog(LOG_INFO, "[dbg] passthrough: group pid=%d debug_grp_pid=%d\n",
-             current->group->tg_pid,
-             g_arm_dbgmonitor_debug_group ? g_arm_dbgmonitor_debug_group->tg_pid : -1);
+      DBG_MON_LOG("[dbg] passthrough: group pid=%d debug_grp_pid=%d\n",
+                  current->group->tg_pid,
+                  g_arm_dbgmonitor_debug_group ? g_arm_dbgmonitor_debug_group->tg_pid : -1);
       return true;
     }
 
@@ -1066,10 +1081,10 @@ static bool arm_swbreakpoint_match(uint32_t pc, uint32_t *current_pc,
     }
 
   current = this_task();
-  syslog(LOG_INFO, "[dbg] swbp_match: pc=%p cur=%p pid=%d dbggrp=%p\n",
-         (void *)(uintptr_t)pc, current,
-         (current && current->group) ? current->group->tg_pid : -1,
-         g_arm_dbgmonitor_debug_group);
+  DBG_MON_LOG("[dbg] swbp_match: pc=%p cur=%p pid=%d dbggrp=%p\n",
+              (void *)(uintptr_t)pc, current,
+              (current && current->group) ? current->group->tg_pid : -1,
+              g_arm_dbgmonitor_debug_group);
 
   /* 非目标场景（IRQ 上下文 / 已有 stopped_tcb 但当前非 stopped_tcb /
    * KernelGroup / Debug Group）首次命中此软件断点时，执行静默跨越：
@@ -1102,14 +1117,14 @@ static bool arm_swbreakpoint_match(uint32_t pc, uint32_t *current_pc,
                             (uintptr_t)debug->addr,
                             current);
 
-  syslog(LOG_INFO, "[dbg] swbp_match: calling callback cur=%p\n", current);
+  DBG_MON_LOG("[dbg] swbp_match: calling callback cur=%p\n", current);
   // 第一次命中只通知上层停住，后续 continue 还是 step 由 resume_request 再决定。
   debug->callback(debug->type,
                   debug->addr,
                   debug->size,
                   debug->arg);
-  syslog(LOG_INFO, "[dbg] swbp_match: callback done stopped_tcb=%p\n",
-         g_arm_dbgmonitor_stopped_tcb);
+  DBG_MON_LOG("[dbg] swbp_match: callback done stopped_tcb=%p\n",
+              g_arm_dbgmonitor_stopped_tcb);
   return true;
 }
 
@@ -1165,27 +1180,27 @@ static bool arm_breakpoint_hit(uint32_t pc, uint32_t *current_pc,
   // 命中阶段先看软件断点第二次回来跨越，再看软件断点首次命中，最后看硬件断点。
   if (arm_swbreakpoint_resume_match(swpc, current_pc, in_irq))
     {
-      syslog(LOG_INFO, "[dbg] bkpt: swbp_resume pc=%p swpc=%p\n",
-             (void *)(uintptr_t)pc, (void *)(uintptr_t)swpc);
+      DBG_MON_LOG("[dbg] bkpt: swbp_resume pc=%p swpc=%p\n",
+                  (void *)(uintptr_t)pc, (void *)(uintptr_t)swpc);
       return true;
     }
 
   if (arm_swbreakpoint_match(swpc, current_pc, in_irq))
     {
-      syslog(LOG_INFO, "[dbg] bkpt: swbp_first pc=%p swpc=%p\n",
-             (void *)(uintptr_t)pc, (void *)(uintptr_t)swpc);
+      DBG_MON_LOG("[dbg] bkpt: swbp_first pc=%p swpc=%p\n",
+                  (void *)(uintptr_t)pc, (void *)(uintptr_t)swpc);
       return true;
     }
 
   if (arm_hwbreakpoint_hit(pc, in_irq))
     {
-      syslog(LOG_INFO, "[dbg] bkpt: hwbp pc=%p\n", (void *)(uintptr_t)pc);
+      DBG_MON_LOG("[dbg] bkpt: hwbp pc=%p\n", (void *)(uintptr_t)pc);
       return true;
     }
 
-  syslog(LOG_INFO, "[dbg] bkpt: no_match pc=%p swpc=%p dfsr_bkpt=1\n",
-         (void *)(uintptr_t)pc,
-         (void *)(uintptr_t)swpc);
+  DBG_MON_LOG("[dbg] bkpt: no_match pc=%p swpc=%p dfsr_bkpt=1\n",
+              (void *)(uintptr_t)pc,
+              (void *)(uintptr_t)swpc);
   return false;
 }
 
@@ -1397,40 +1412,40 @@ int arm_dbgmonitor_suspend_current(void)
   DEBUGASSERT(up_interrupt_context());
 
   rtcb = this_task();
-  syslog(LOG_INFO, "[dbg] suspend: rtcb=%p dbggrp=%p regs=%p\n",
-         rtcb, g_arm_dbgmonitor_debug_group,
-         rtcb ? rtcb->xcp.regs : NULL);
+  DBG_MON_LOG("[dbg] suspend: rtcb=%p dbggrp=%p regs=%p\n",
+              rtcb, g_arm_dbgmonitor_debug_group,
+              rtcb ? rtcb->xcp.regs : NULL);
   if (g_arm_dbgmonitor_debug_group == NULL)
     {
-      syslog(LOG_INFO, "[dbg] suspend: EINVAL debug_group==NULL\n");
+      DBG_MON_LOG("[dbg] suspend: EINVAL debug_group==NULL\n");
       return -EINVAL;
     }
 
   if (rtcb == NULL || is_idle_task(rtcb) || rtcb->xcp.regs == NULL ||
       rtcb->group == NULL)
     {
-      syslog(LOG_INFO, "[dbg] suspend: EINVAL bad rtcb\n");
+      DBG_MON_LOG("[dbg] suspend: EINVAL bad rtcb\n");
       return -EINVAL;
     }
 
   if (rtcb->group->tg_pid == KERNEL_GROUP_ID)
     {
-      syslog(LOG_INFO, "[dbg] suspend: EINVAL kernel group\n");
+      DBG_MON_LOG("[dbg] suspend: EINVAL kernel group\n");
       return -EINVAL;
     }
 
   if (rtcb->group->tg_pid == g_arm_dbgmonitor_debug_group->tg_pid)
     {
-      syslog(LOG_INFO, "[dbg] suspend: EINVAL is debug group pid=%d\n",
-             rtcb->group->tg_pid);
+      DBG_MON_LOG("[dbg] suspend: EINVAL is debug group pid=%d\n",
+                  rtcb->group->tg_pid);
       return -EINVAL;
     }
 
   if (g_arm_dbgmonitor_stopped_tcb != NULL &&
       g_arm_dbgmonitor_stopped_tcb != rtcb)
     {
-      syslog(LOG_INFO, "[dbg] suspend: EBUSY stopped=%p rtcb=%p\n",
-             g_arm_dbgmonitor_stopped_tcb, rtcb);
+      DBG_MON_LOG("[dbg] suspend: EBUSY stopped=%p rtcb=%p\n",
+                  g_arm_dbgmonitor_stopped_tcb, rtcb);
       return -EBUSY;
     }
 
@@ -1903,7 +1918,7 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
 
   g_arm_dbgmonitor_context = context;
 
-    syslog(LOG_INFO,
+  DBG_MON_LOG(
       "[dbg] dbgmon: dfsr=0x%08lx pc=%p in_irq=%d cur=%p stopped=%p ba=%d bsa=%d pa=%d\n",
       (unsigned long)dfsr,
       regs != NULL ? (void *)(uintptr_t)regs[REG_PC] : NULL,
