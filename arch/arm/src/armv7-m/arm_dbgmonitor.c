@@ -102,6 +102,7 @@ struct arm_step_state_s
   FAR struct tcb_s *breakpoint_tcb;
   bool explicit_step_requested;
   bool explicit_step_armed;
+  bool explicit_step_window_frozen;
   /* 非目标线程（如 Debug Group）命中断点时执行静默跨越：
    * 临时恢复原始指令 + hidden MONSTEP，跨越完成后重新 patch，
    * 全程不消费 T1 的 step-over 会话，也不向上层上报。
@@ -579,6 +580,70 @@ static void arm_dbgmonitor_thaw_all_handler(FAR struct tcb_s *tcb,
   op->switch_needed |= nxsched_thaw_thread(tcb);
 }
 
+static void arm_dbgmonitor_freeze_group_handler(FAR struct tcb_s *tcb,
+                                                FAR void *arg)
+{
+  FAR struct arm_dbgmonitor_group_op_s *op = arg;
+
+  if (tcb == NULL || tcb == op->stopped_tcb ||
+      tcb->task_state == TSTATE_TASK_INVALID ||
+      tcb->group == NULL || tcb->group != op->group)
+    {
+      return;
+    }
+
+  op->switch_needed |= nxsched_freeze_thread(tcb);
+}
+
+static void arm_dbgmonitor_thaw_group_handler(FAR struct tcb_s *tcb,
+                                              FAR void *arg)
+{
+  FAR struct arm_dbgmonitor_group_op_s *op = arg;
+
+  if (tcb == NULL || tcb == op->stopped_tcb ||
+      tcb->task_state == TSTATE_TASK_INVALID ||
+      tcb->group == NULL || tcb->group != op->group)
+    {
+      return;
+    }
+
+  op->switch_needed |= nxsched_thaw_thread(tcb);
+}
+
+static void arm_dbgmonitor_step_window_freeze_debug_group(void)
+{
+  struct arm_dbgmonitor_group_op_s op;
+
+  if (g_arm_dbgmonitor_debug_group == NULL ||
+      g_arm_step_state.explicit_step_window_frozen)
+    {
+      return;
+    }
+
+  op.group = g_arm_dbgmonitor_debug_group;
+  op.stopped_tcb = g_arm_dbgmonitor_stopped_tcb;
+  op.switch_needed = false;
+  nxsched_foreach(arm_dbgmonitor_freeze_group_handler, &op);
+  g_arm_step_state.explicit_step_window_frozen = true;
+}
+
+static void arm_dbgmonitor_step_window_thaw_debug_group(void)
+{
+  struct arm_dbgmonitor_group_op_s op;
+
+  if (g_arm_dbgmonitor_debug_group == NULL ||
+      !g_arm_step_state.explicit_step_window_frozen)
+    {
+      return;
+    }
+
+  op.group = g_arm_dbgmonitor_debug_group;
+  op.stopped_tcb = g_arm_dbgmonitor_stopped_tcb;
+  op.switch_needed = false;
+  nxsched_foreach(arm_dbgmonitor_thaw_group_handler, &op);
+  g_arm_step_state.explicit_step_window_frozen = false;
+}
+
 void arm_dbgmonitor_set_debug_group(FAR struct task_group_s *group)
 {
   irqstate_t flags = enter_critical_section();
@@ -817,6 +882,8 @@ static int arm_dbgmonitor_step_arm(void)
 
 static void arm_dbgmonitor_step_disarm(void)
 {
+  arm_dbgmonitor_step_window_thaw_debug_group();
+
   if (g_arm_step_state.explicit_step_armed)
     {
       arm_monstep_enable(false);
@@ -1087,6 +1154,7 @@ static bool arm_breakpoint_begin_at_pc(uint32_t pc, FAR struct tcb_s *owner)
 static void arm_breakpoint_prepare_resume(FAR struct tcb_s *tcb)
 {
   uint32_t *regs;
+  int ret;
 
   // 恢复前这里只判断当前是否已经处在某个全局 breakpoint step-over 会话里。
   if (tcb == NULL)
@@ -1128,18 +1196,33 @@ static void arm_breakpoint_prepare_resume(FAR struct tcb_s *tcb)
       // 如果用户显式请求了 step，这里会转成 explicit step；否则只开 hidden step 跨过断点。
       (void)arm_breakpoint_step_arm_resume();
     }
+  else if (g_arm_step_state.breakpoint_type == DEBUGPOINT_SWBREAKPOINT &&
+           !g_arm_step_state.breakpoint_step_armed)
+    {
+      /* 软件断点的单步若被非 owner 线程偷跑消费，不需要先重打 BKPT 再让
+       * owner 二次命中。保持原始指令不变，等 owner 真正被调度时重新 arm
+       * MONSTEP，让它直接执行断点地址上的原始指令即可。这样 Debug Group
+       * 线程不会在 owner 的 in-flight step-over 期间反复撞回同址 BKPT。 */
+      ret = arm_breakpoint_step_arm_resume();
+      if (ret < 0)
+        {
+          arm_dbgmonitor_step_disarm();
+        }
+    }
 }
 
 static enum arm_step_complete_result_e arm_breakpoint_step_complete(void)
 {
   FAR struct arm_debug_s *debug;
   bool was_explicit;
+  bool step_window_frozen;
 
   /* 在任何状态变更之前抓住 explicit_step_armed —— 这是判定"显式 step vs hidden step-over"
    * 的唯一依据。无论是否存在 step-over 会话（BA=F 时也可能是用户纯 step），
    * 都以这次 HALTED 入口的 explicit_step_armed 决定上报语义。
    */
   was_explicit = g_arm_step_state.explicit_step_armed;
+  step_window_frozen = g_arm_step_state.explicit_step_window_frozen;
 
   if (!g_arm_step_state.breakpoint_active)
     {
@@ -1177,6 +1260,7 @@ static enum arm_step_complete_result_e arm_breakpoint_step_complete(void)
     }
 
   memset(&g_arm_step_state, 0, sizeof(g_arm_step_state));
+  g_arm_step_state.explicit_step_window_frozen = step_window_frozen;
   g_arm_step_state.breakpoint_type = -1;
 
   return was_explicit ? STEP_COMPLETE_EXPLICIT : STEP_COMPLETE_HIDDEN;
@@ -1359,6 +1443,14 @@ void arm_dbgmonitor_on_context_switch(FAR struct tcb_s *tcb)
   if (tcb == NULL)
     {
       return;
+    }
+
+  if (!g_arm_step_state.explicit_step_window_frozen &&
+      g_arm_step_state.explicit_step_requested &&
+      g_arm_dbgmonitor_stopped_tcb != NULL &&
+      g_arm_dbgmonitor_stopped_tcb == tcb)
+    {
+      arm_dbgmonitor_step_window_freeze_debug_group();
     }
 
   arm_breakpoint_prepare_resume(tcb); // 先让 breakpoint step-over 逻辑判断是否要接管。
@@ -1787,31 +1879,28 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
            * 或者 CPU 还在 IRQ 上下文。这意味着 T1 的"下一条指令"被
            * 别人偷跑了。处理方式：把 BKPT/comparator 重新 patch 回去，
            * 关 MON_STEP，但保留 step-over 会话本身（breakpoint_active /
-           * explicit_step_armed 不动）。等 T1 真正被调度回来时它的 PC 仍然停在
-           * 断点地址，会再次触发 BKPT，走 arm_swbreakpoint_resume_match
-           * 重新 unpatch + arm step，最终由 T1 的真正 HALTED 收尾。
+           * explicit_step_armed 不动）。等 owner 真正被调度回来时，
+           * arm_breakpoint_prepare_resume() 会重新 arm MONSTEP：
+           * - hwbp: comparator 仍保持移除状态，owner 单步完成后再统一 add 回去。
+           * - swbp: 保持原始指令不重打 BKPT，owner 直接单步执行原始指令，
+           *         完成后再由 arm_breakpoint_step_complete() 统一 patch 回去。
            */
           if (g_arm_step_state.breakpoint_type == DEBUGPOINT_SWBREAKPOINT)
             {
-              FAR struct arm_debug_s *debug =
-                arm_find_swbreakpoint(g_arm_step_state.breakpoint_addr);
-              if (debug != NULL && !debug->patched)
-                {
-                  *arm_swbreakpoint_ptr((uintptr_t)debug->addr) =
-                    ARM_THUMB_BREAKPOINT_INSN;
-                  UP_DSB();
-                  UP_ISB();
-                  debug->patched = true;
-                }
+              /* 软件断点的 spurious-step 不要立刻重打 BKPT。
+               * 否则 Debug Group / 非 owner 线程会继续反复撞同址 BKPT，
+               * 干扰 owner 的 in-flight step-over。 */
             }
           else if (g_arm_step_state.breakpoint_type == DEBUGPOINT_BREAKPOINT)
             {
-              FAR struct arm_debug_s *debug =
-                arm_find_breakpoint(g_arm_step_state.breakpoint_addr);
-              if (debug != NULL)
-                {
-                  (void)arm_breakpoint_add((uintptr_t)debug->addr);
-                }
+              /* 硬件断点的 spurious-step 不要立刻 add 回 comparator。
+               * 这里的 HALTED 说明 owner 的单步被非 owner 线程（典型是
+               * Debug Group 线程）偷跑消费了；如果此时把 FPB 立刻加回，
+               * 非 owner 线程会继续反复命中同一个 hwbp，持续扰乱 owner
+               * 的 step-over。保留 comparator 为“已移除”状态，等 owner
+               * 下一次真正被调度时由 arm_breakpoint_prepare_resume() 重新
+               * arm MONSTEP；等 owner 的 HALTED 正常收尾时，再由
+               * arm_breakpoint_step_complete() 统一 add 回去。 */
             }
 
           arm_monstep_enable(false);
