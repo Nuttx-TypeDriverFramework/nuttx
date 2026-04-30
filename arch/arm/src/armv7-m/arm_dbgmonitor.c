@@ -713,10 +713,27 @@ static FAR volatile uint16_t *arm_swbreakpoint_ptr(uintptr_t addr)
   return (FAR volatile uint16_t *)addr;
 }
 
+/* Cortex-M7 有独立的 I-Cache 和 D-Cache（Harvard 结构）。
+ * 对指令内存的写入只进 D-Cache；I-Cache 仍然缓存旧指令，导致 BKPT 写入后
+ * CPU 依然取指命中旧值，软件断点永远不会触发。
+ * 正确的序列：
+ *   1. 写指令内存（D-side）
+ *   2. up_clean_dcache  → 把脏 D-Cache 行刷到主存
+ *   3. up_invalidate_icache → 使对应 I-Cache 行失效，下次取指从主存获取
+ *   4. DSB + ISB        → 确保流水线刷新
+ */
+static void arm_swbreakpoint_sync_cache(uintptr_t addr)
+{
+  uintptr_t aligned = addr & ~((uintptr_t)0x1);
+  up_clean_dcache(aligned, aligned + sizeof(uint16_t));
+  up_invalidate_icache(aligned, aligned + sizeof(uint16_t));
+  UP_DSB();
+  UP_ISB();
+}
+
 static int arm_swbreakpoint_add(uintptr_t addr, uint16_t *original_insn)
 {
   FAR volatile uint16_t *insn;
-  syslog(LOG_INFO, "arm_swbreakpoint_add: addr=%p\n", (void *)addr);
   // 软件断点的底层动作就是：先保存原始 Thumb 指令，再把该地址改写成 BKPT。
   if (original_insn == NULL)
     {
@@ -726,8 +743,9 @@ static int arm_swbreakpoint_add(uintptr_t addr, uint16_t *original_insn)
   insn = arm_swbreakpoint_ptr(addr);
   *original_insn = *insn;
   *insn = ARM_THUMB_BREAKPOINT_INSN;
-  UP_DSB();
-  UP_ISB();
+  arm_swbreakpoint_sync_cache(addr);
+  syslog(LOG_INFO, "arm_swbreakpoint_add: addr=%p orig=0x%04x patched=0x%04x\n",
+         (void *)addr, *original_insn, *insn);
   return 0;
 }
 
@@ -736,8 +754,7 @@ static int arm_swbreakpoint_remove(uintptr_t addr, uint16_t original_insn)
   FAR volatile uint16_t *insn = arm_swbreakpoint_ptr(addr);
 
   *insn = original_insn;
-  UP_DSB();
-  UP_ISB();
+  arm_swbreakpoint_sync_cache(addr);
   return 0;
 }
 
@@ -910,12 +927,15 @@ static bool arm_dbgmonitor_should_passthrough(FAR struct tcb_s *current,
 {
   if (in_irq)
     {
+      syslog(LOG_INFO, "[dbg] passthrough: in_irq\n");
       return true;
     }
 
   if (g_arm_dbgmonitor_stopped_tcb != NULL &&
       g_arm_dbgmonitor_stopped_tcb != current)
     {
+      syslog(LOG_INFO, "[dbg] passthrough: stopped_tcb=%p cur=%p\n",
+             g_arm_dbgmonitor_stopped_tcb, current);
       return true;
     }
 
@@ -924,6 +944,9 @@ static bool arm_dbgmonitor_should_passthrough(FAR struct tcb_s *current,
        (g_arm_dbgmonitor_debug_group != NULL &&
         current->group->tg_pid == g_arm_dbgmonitor_debug_group->tg_pid)))
     {
+      syslog(LOG_INFO, "[dbg] passthrough: group pid=%d debug_grp_pid=%d\n",
+             current->group->tg_pid,
+             g_arm_dbgmonitor_debug_group ? g_arm_dbgmonitor_debug_group->tg_pid : -1);
       return true;
     }
 
@@ -960,8 +983,7 @@ static bool arm_swbreakpoint_resume_match(uint32_t pc,
       if (debug->patched)
         {
           *arm_swbreakpoint_ptr((uintptr_t)debug->addr) = debug->original_insn;
-          UP_DSB();
-          UP_ISB();
+          arm_swbreakpoint_sync_cache((uintptr_t)debug->addr);
           debug->patched = false;
         }
 
@@ -980,13 +1002,34 @@ static bool arm_swbreakpoint_resume_match(uint32_t pc,
       return true;
     }
 
+  /* 非 owner 线程命中了 T1 step-over 窗口中的同一个 swbp：
+   * 不能让 T2 走 passthrough 静默跨越——那会丢失 T2 的断点命中事件，GDB 永远看不到
+   * T2 停在 A。正确做法：中止 T1 的会话，返回 false，由 arm_swbreakpoint_match
+   * 以 T2 为 owner 重建会话并通知上层。
+   * T1 的 PC 仍在 A，下次被调度时 prepare_resume 会为它重新建立 step-over 会话。
+   */
+  if (g_arm_step_state.breakpoint_tcb != NULL &&
+      g_arm_step_state.breakpoint_tcb != current)
+    {
+      if (g_arm_step_state.breakpoint_step_armed)
+        {
+          arm_monstep_enable(false);
+        }
+
+      g_arm_step_state.breakpoint_active     = false;
+      g_arm_step_state.breakpoint_step_armed = false;
+      g_arm_step_state.breakpoint_type       = -1;
+      g_arm_step_state.breakpoint_tcb        = NULL;
+      g_arm_step_state.breakpoint_addr       = 0;
+      return false;
+    }
+
   // 正常路径：T1 的第二次命中，执行真正的 step-over。
   if (debug->patched)
     {
       // 先把 BKPT 恢复成原始指令，否则后面的 step 只会再次撞回 BKPT。
       *arm_swbreakpoint_ptr((uintptr_t)debug->addr) = debug->original_insn;
-      UP_DSB();
-      UP_ISB();
+      arm_swbreakpoint_sync_cache((uintptr_t)debug->addr);
       debug->patched = false;
     }
 
@@ -1023,6 +1066,10 @@ static bool arm_swbreakpoint_match(uint32_t pc, uint32_t *current_pc,
     }
 
   current = this_task();
+  syslog(LOG_INFO, "[dbg] swbp_match: pc=%p cur=%p pid=%d dbggrp=%p\n",
+         (void *)(uintptr_t)pc, current,
+         (current && current->group) ? current->group->tg_pid : -1,
+         g_arm_dbgmonitor_debug_group);
 
   /* 非目标场景（IRQ 上下文 / 已有 stopped_tcb 但当前非 stopped_tcb /
    * KernelGroup / Debug Group）首次命中此软件断点时，执行静默跨越：
@@ -1034,8 +1081,7 @@ static bool arm_swbreakpoint_match(uint32_t pc, uint32_t *current_pc,
       if (debug->patched)
         {
           *arm_swbreakpoint_ptr((uintptr_t)debug->addr) = debug->original_insn;
-          UP_DSB();
-          UP_ISB();
+          arm_swbreakpoint_sync_cache((uintptr_t)debug->addr);
           debug->patched = false;
         }
 
@@ -1056,11 +1102,14 @@ static bool arm_swbreakpoint_match(uint32_t pc, uint32_t *current_pc,
                             (uintptr_t)debug->addr,
                             current);
 
+  syslog(LOG_INFO, "[dbg] swbp_match: calling callback cur=%p\n", current);
   // 第一次命中只通知上层停住，后续 continue 还是 step 由 resume_request 再决定。
   debug->callback(debug->type,
                   debug->addr,
                   debug->size,
                   debug->arg);
+  syslog(LOG_INFO, "[dbg] swbp_match: callback done stopped_tcb=%p\n",
+         g_arm_dbgmonitor_stopped_tcb);
   return true;
 }
 
@@ -1108,20 +1157,36 @@ static bool arm_hwbreakpoint_hit(uint32_t pc, bool in_irq)
 static bool arm_breakpoint_hit(uint32_t pc, uint32_t *current_pc,
                                bool in_irq)
 {
-  uint32_t swpc = pc - sizeof(uint16_t);
+  uint32_t swpc = pc;
 
+  /* 这个目标上 BKPT 进入 DebugMonitor 时，PC 已经稳定指向 BKPT 本身。
+   * 因此软件断点必须按当前 PC 精确匹配；不要再回退到 pc-2，
+   * 否则相邻两个 16-bit Thumb 软件断点会存在误判风险。 */
   // 命中阶段先看软件断点第二次回来跨越，再看软件断点首次命中，最后看硬件断点。
   if (arm_swbreakpoint_resume_match(swpc, current_pc, in_irq))
     {
+      syslog(LOG_INFO, "[dbg] bkpt: swbp_resume pc=%p swpc=%p\n",
+             (void *)(uintptr_t)pc, (void *)(uintptr_t)swpc);
       return true;
     }
 
   if (arm_swbreakpoint_match(swpc, current_pc, in_irq))
     {
+      syslog(LOG_INFO, "[dbg] bkpt: swbp_first pc=%p swpc=%p\n",
+             (void *)(uintptr_t)pc, (void *)(uintptr_t)swpc);
       return true;
     }
 
-  return arm_hwbreakpoint_hit(pc, in_irq);
+  if (arm_hwbreakpoint_hit(pc, in_irq))
+    {
+      syslog(LOG_INFO, "[dbg] bkpt: hwbp pc=%p\n", (void *)(uintptr_t)pc);
+      return true;
+    }
+
+  syslog(LOG_INFO, "[dbg] bkpt: no_match pc=%p swpc=%p dfsr_bkpt=1\n",
+         (void *)(uintptr_t)pc,
+         (void *)(uintptr_t)swpc);
+  return false;
 }
 
 static bool arm_breakpoint_begin_at_pc(uint32_t pc, FAR struct tcb_s *owner)
@@ -1240,8 +1305,7 @@ static enum arm_step_complete_result_e arm_breakpoint_step_complete(void)
         {
           // 软件断点跨越完成后，要把原地址重新 patch 回 BKPT，否则这个断点后面就丢了。
           *arm_swbreakpoint_ptr((uintptr_t)debug->addr) = ARM_THUMB_BREAKPOINT_INSN;
-          UP_DSB();
-          UP_ISB();
+          arm_swbreakpoint_sync_cache((uintptr_t)debug->addr);
           debug->patched = true;
         }
     }
@@ -1333,18 +1397,40 @@ int arm_dbgmonitor_suspend_current(void)
   DEBUGASSERT(up_interrupt_context());
 
   rtcb = this_task();
-  if (g_arm_dbgmonitor_debug_group == NULL || rtcb == NULL ||
-      is_idle_task(rtcb) || rtcb->xcp.regs == NULL ||
-      rtcb->group == NULL ||
-      rtcb->group->tg_pid == KERNEL_GROUP_ID ||
-      rtcb->group->tg_pid == g_arm_dbgmonitor_debug_group->tg_pid)
+  syslog(LOG_INFO, "[dbg] suspend: rtcb=%p dbggrp=%p regs=%p\n",
+         rtcb, g_arm_dbgmonitor_debug_group,
+         rtcb ? rtcb->xcp.regs : NULL);
+  if (g_arm_dbgmonitor_debug_group == NULL)
     {
+      syslog(LOG_INFO, "[dbg] suspend: EINVAL debug_group==NULL\n");
+      return -EINVAL;
+    }
+
+  if (rtcb == NULL || is_idle_task(rtcb) || rtcb->xcp.regs == NULL ||
+      rtcb->group == NULL)
+    {
+      syslog(LOG_INFO, "[dbg] suspend: EINVAL bad rtcb\n");
+      return -EINVAL;
+    }
+
+  if (rtcb->group->tg_pid == KERNEL_GROUP_ID)
+    {
+      syslog(LOG_INFO, "[dbg] suspend: EINVAL kernel group\n");
+      return -EINVAL;
+    }
+
+  if (rtcb->group->tg_pid == g_arm_dbgmonitor_debug_group->tg_pid)
+    {
+      syslog(LOG_INFO, "[dbg] suspend: EINVAL is debug group pid=%d\n",
+             rtcb->group->tg_pid);
       return -EINVAL;
     }
 
   if (g_arm_dbgmonitor_stopped_tcb != NULL &&
       g_arm_dbgmonitor_stopped_tcb != rtcb)
     {
+      syslog(LOG_INFO, "[dbg] suspend: EBUSY stopped=%p rtcb=%p\n",
+             g_arm_dbgmonitor_stopped_tcb, rtcb);
       return -EBUSY;
     }
 
@@ -1817,6 +1903,17 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
 
   g_arm_dbgmonitor_context = context;
 
+    syslog(LOG_INFO,
+      "[dbg] dbgmon: dfsr=0x%08lx pc=%p in_irq=%d cur=%p stopped=%p ba=%d bsa=%d pa=%d\n",
+      (unsigned long)dfsr,
+      regs != NULL ? (void *)(uintptr_t)regs[REG_PC] : NULL,
+      in_irq,
+      this_task(),
+      g_arm_dbgmonitor_stopped_tcb,
+      g_arm_step_state.breakpoint_active,
+      g_arm_step_state.breakpoint_step_armed,
+      g_arm_step_state.passthrough_active);
+
   // DebugMonitor 整体分三段：HALTED 收尾、BKPT 断点命中、DWTTRAP 观察点命中。
   if ((dfsr & NVIC_DFAULTS_HALTED) != 0)
     {
@@ -1852,8 +1949,7 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
                 {
                   *arm_swbreakpoint_ptr((uintptr_t)ptdebug->addr) =
                     ARM_THUMB_BREAKPOINT_INSN;
-                  UP_DSB();
-                  UP_ISB();
+                  arm_swbreakpoint_sync_cache((uintptr_t)ptdebug->addr);
                   ptdebug->patched = true;
                 }
             }
