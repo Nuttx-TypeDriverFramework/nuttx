@@ -1463,6 +1463,85 @@ int arm_dbgmonitor_suspend_current(void)
 }
 
 /****************************************************************************
+ * Name: arm_dbgmonitor_transfer_stop
+ *
+ * Description:
+ *   将当前停止会话的单步目标从原始停止线程迁移到 new_pid 指定的线程。
+ *   调用前必须已通过 up_debugpoint_add(DEBUGPOINT_STEPPOINT, ...) 注册
+ *   步进回调（即 arm_has_steppoint() 返回 true）。
+ *
+ *   迁移完成后，new_pid 对应线程被解冻并等待被调度；arm_dbgmonitor_on_context_switch
+ *   钩子在该线程首次运行时自动 arm MONSTEP。
+ *   原始停止线程保持 DEBUG_FROZEN，等待后续 continue 时 thaw_all 统一解冻。
+ *
+ * Returned Value:
+ *   OK on success; a negated errno value on failure.
+ *   -EINVAL  参数不合法，或目标线程就是当前停止线程（应走普通 step 路径），
+ *            或 STEPPOINT 回调尚未注册。
+ *   -ENOENT  当前没有处于停止状态的线程。
+ *   -ESRCH   new_pid 对应的 TCB 不存在。
+ *
+ ****************************************************************************/
+
+int arm_dbgmonitor_transfer_stop(pid_t new_pid)
+{
+  FAR struct tcb_s *new_tcb;
+  irqstate_t flags;
+
+  if (new_pid < 0)
+    {
+      return -EINVAL;
+    }
+
+  if (!arm_has_steppoint())
+    {
+      return -EINVAL;
+    }
+
+  flags = enter_critical_section();
+
+  if (g_arm_dbgmonitor_stopped_tcb == NULL)
+    {
+      leave_critical_section(flags);
+      return -ENOENT;
+    }
+
+  if (g_arm_dbgmonitor_stopped_tcb->pid == new_pid)
+    {
+      /* 目标就是当前停止线程，应走普通 single_step 路径，不需要迁移。 */
+      leave_critical_section(flags);
+      return -EINVAL;
+    }
+
+  new_tcb = nxsched_get_tcb(new_pid);
+  if (new_tcb == NULL)
+    {
+      leave_critical_section(flags);
+      return -ESRCH;
+    }
+
+  if (new_tcb->task_state != TSTATE_TASK_DEBUG_FROZEN)
+    {
+      leave_critical_section(flags);
+      return -EINVAL;
+    }
+
+  /* 迁移停止目标：
+   *   - 旧线程保持 FROZEN（continue 时 thaw_all 会统一解冻）。
+   *   - 新线程解冻，等待被调度；on_context_switch 钩子负责 arm MONSTEP。
+   */
+
+  g_arm_dbgmonitor_stopped_tcb = new_tcb;
+  g_arm_step_state.explicit_step_requested = true;
+  g_arm_step_state.explicit_step_armed = false;
+
+  nxsched_thaw_thread(new_tcb);
+
+  leave_critical_section(flags);
+  return OK;
+}
+
+/****************************************************************************
  * Name: arm_dbgmonitor_resume
  ****************************************************************************/
 

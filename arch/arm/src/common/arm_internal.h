@@ -515,6 +515,7 @@ int arm_enable_dbgmonitor(void);
 int arm_dbgmonitor(int irq, void *context, void *arg);
 int arm_dbgmonitor_suspend_current(void);
 int arm_dbgmonitor_resume_request(pid_t pid, bool single_step);
+int arm_dbgmonitor_transfer_stop(pid_t new_pid);
 void arm_dbgmonitor_on_context_switch(FAR struct tcb_s *tcb);
 FAR void *arm_dbgmonitor_get_context(void);
 void arm_dbgmonitor_set_debug_group(FAR struct task_group_s *group);
