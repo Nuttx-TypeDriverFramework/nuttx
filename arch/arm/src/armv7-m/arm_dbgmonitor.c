@@ -1522,8 +1522,10 @@ int arm_dbgmonitor_transfer_stop(pid_t new_pid)
 
   if (new_tcb->task_state != TSTATE_TASK_DEBUG_FROZEN)
     {
+      /* 线程仍阻塞在等待对象上（nxsched_freeze_thread 仅设了 DEBUG_HOLD 标志，
+       * 未迁移到 TSTATE_TASK_DEBUG_FROZEN），无法单步。 */
       leave_critical_section(flags);
-      return -EINVAL;
+      return -ENOTSUP;
     }
 
   /* 迁移停止目标：
