@@ -1309,6 +1309,8 @@ static enum arm_step_complete_result_e arm_breakpoint_step_complete(void)
       /* 没有 step-over 会话：MS 与 explicit_step_armed 的清理交给上层
        * （EXPLICIT 走 arm_dbgmonitor_step_disarm，HIDDEN 通常不可达，保守不动）。
        */
+      DBG_MON_LOG("[dbg] step_complete: no_ba was_explicit=%d ewf=%d\n",
+                  was_explicit, step_window_frozen);
       return was_explicit ? STEP_COMPLETE_EXPLICIT : STEP_COMPLETE_HIDDEN;
     }
 
@@ -1333,9 +1335,14 @@ static enum arm_step_complete_result_e arm_breakpoint_step_complete(void)
         }
     }
 
-  if (g_arm_step_state.breakpoint_step_armed)
+  if (g_arm_step_state.breakpoint_step_armed || was_explicit)
     {
-      arm_monstep_enable(false); // 不管 hidden 还是 explicit，这一轮单步现在都结束了。
+      /* 两种情况都要关 MONSTEP：
+       *   1. 正常 step-over 路径：breakpoint_step_armed=true（由 arm_breakpoint_step_arm_resume 设置）。
+       *   2. transfer_stop 路径：bsa=false，但 MONSTEP 由 arm_dbgmonitor_step_arm 开启，
+       *      was_explicit=true。若不关，debug group 线程会被 MONSTEP 反复触发 HALTED 死循环。
+       */
+      arm_monstep_enable(false);
     }
 
   memset(&g_arm_step_state, 0, sizeof(g_arm_step_state));
@@ -1627,6 +1634,21 @@ void arm_dbgmonitor_on_context_switch(FAR struct tcb_s *tcb)
       return;
     }
 
+  /* 只在有活跃步进状态时打印，避免单纯 stopped 等待时刷屏 */
+
+  if (g_arm_step_state.explicit_step_requested ||
+      g_arm_step_state.explicit_step_armed)
+    {
+      DBG_MON_LOG("[dbg] ctx_sw: tid=%d esr=%d esa=%d ewf=%d ba=%d btcb=%p stopped=%p\n",
+                  tcb->pid,
+                  g_arm_step_state.explicit_step_requested,
+                  g_arm_step_state.explicit_step_armed,
+                  g_arm_step_state.explicit_step_window_frozen,
+                  g_arm_step_state.breakpoint_active,
+                  g_arm_step_state.breakpoint_tcb,
+                  g_arm_dbgmonitor_stopped_tcb);
+    }
+
   if (!g_arm_step_state.explicit_step_window_frozen &&
       g_arm_step_state.explicit_step_requested &&
       g_arm_dbgmonitor_stopped_tcb != NULL &&
@@ -1639,8 +1661,24 @@ void arm_dbgmonitor_on_context_switch(FAR struct tcb_s *tcb)
 
   // 只有被调试的目标线程才能开启 MONSTEP，防止 Debug Group 等非目标线程
   // 被调度时提前消费单步事件，导致目标线程步进丢失。
-  if (!g_arm_step_state.breakpoint_active && g_arm_step_state.explicit_step_requested &&
-      (g_arm_dbgmonitor_stopped_tcb == NULL || g_arm_dbgmonitor_stopped_tcb == tcb))
+  //
+  // transfer_stop 场景：stopped_tcb 已被切到 tcb（新目标），但 breakpoint_active
+  // 仍为 true（原停止线程的断点 step-over 会话尚未清理）。此时 tcb != breakpoint_tcb，
+  // breakpoint_prepare_resume 对 tcb 不做任何处理，必须在这里直接 arm MONSTEP。
+  if (g_arm_step_state.explicit_step_requested &&
+      g_arm_dbgmonitor_stopped_tcb == tcb &&
+      (!g_arm_step_state.breakpoint_active ||
+       g_arm_step_state.breakpoint_tcb != tcb))
+    {
+      DBG_MON_LOG("[dbg] on_ctx_sw: arm step for tid=%d ba=%d btcb=%p\n",
+                  tcb->pid,
+                  g_arm_step_state.breakpoint_active,
+                  g_arm_step_state.breakpoint_tcb);
+      (void)arm_dbgmonitor_step_arm();
+    }
+  else if (!g_arm_step_state.breakpoint_active &&
+           g_arm_step_state.explicit_step_requested &&
+           g_arm_dbgmonitor_stopped_tcb == NULL)
     {
       (void)arm_dbgmonitor_step_arm();
     }
@@ -2014,6 +2052,16 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
   if ((dfsr & NVIC_DFAULTS_HALTED) != 0)
     {
       FAR struct tcb_s *current = this_task();
+
+      DBG_MON_LOG("[dbg] HALTED: cur=%p pid=%d pa=%d ba=%d bsa=%d esr=%d esa=%d ewf=%d stopped=%p\n",
+                  current, current ? current->pid : -1,
+                  g_arm_step_state.passthrough_active,
+                  g_arm_step_state.breakpoint_active,
+                  g_arm_step_state.breakpoint_step_armed,
+                  g_arm_step_state.explicit_step_requested,
+                  g_arm_step_state.explicit_step_armed,
+                  g_arm_step_state.explicit_step_window_frozen,
+                  g_arm_dbgmonitor_stopped_tcb);
 
       if (g_arm_step_state.passthrough_active)
         {
