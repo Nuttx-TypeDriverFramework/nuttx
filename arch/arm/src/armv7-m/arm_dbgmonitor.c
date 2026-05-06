@@ -145,11 +145,11 @@ enum arm_step_complete_result_e
 };
 
 /* GDB 异步 interrupt（Ctrl-C）回调签名。
- * pc 是被打断线程的 PC（来自 DemMon exception frame）；
+ * 当前 DebugMonitor 异常现场可通过 arm_dbgmonitor_get_context() 读取；
  * arg 是 stub 注册时传入的不透明上下文。
  */
 
-typedef CODE void (*arm_interrupt_callback_t)(uintptr_t pc, FAR void *arg);
+typedef CODE void (*arm_interrupt_callback_t)(FAR void *arg);
 
 /****************************************************************************
  * Private Data
@@ -159,7 +159,7 @@ static struct arm_debug_s g_arm_debug[ARM_DEBUG_MAX];
 static struct arm_step_state_s g_arm_step_state;
 static FAR struct tcb_s *g_arm_dbgmonitor_stopped_tcb;
 static FAR struct task_group_s *g_arm_dbgmonitor_debug_group;
-static FAR void *g_arm_dbgmonitor_context;
+static FAR void *g_arm_dbgmonitor_context[CONFIG_SMP_NCPUS];
 
 /* GDB 异步 interrupt 状态。详见 I-11（state_machine.md 第 8 节）。
  * - 通过 arm_dbgmonitor_request_interrupt() 置位 + set DEMCR.MONPEND；
@@ -1724,7 +1724,7 @@ void arm_dbgmonitor_on_context_switch(FAR struct tcb_s *tcb)
 
 FAR void *arm_dbgmonitor_get_context(void)
 {
-  return g_arm_dbgmonitor_context;
+  return g_arm_dbgmonitor_context[this_cpu()];
 }
 
 /****************************************************************************
@@ -2035,7 +2035,7 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
 
   putreg32(dfsr, NVIC_DFAULTS);
 
-  g_arm_dbgmonitor_context = context;
+  g_arm_dbgmonitor_context[this_cpu()] = context;
 
   DBG_MON_LOG(
       "[dbg] dbgmon: dfsr=0x%08lx pc=%p in_irq=%d cur=%p stopped=%p ba=%d bsa=%d pa=%d\n",
@@ -2224,7 +2224,7 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
           g_arm_dbgmonitor_interrupt_pending = false;
           if (cb != NULL)
             {
-              cb((uintptr_t)regs[REG_PC], cb_arg);
+              cb(cb_arg);
             }
         }
     }
