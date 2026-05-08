@@ -46,6 +46,7 @@
 #include <nuttx/wdog.h>
 #include <nuttx/wqueue.h>
 #include <nuttx/signal.h>
+#include <nuttx/net/ethernet.h>
 #include <nuttx/net/mii.h>
 #include <nuttx/net/ip.h>
 #include <nuttx/net/netdev.h>
@@ -66,6 +67,11 @@
 #include "stm32_uid.h"
 
 #include <arch/board/board.h>
+
+#ifdef CONFIG_NET_ICMPv6
+void netdev_ipv6_addmcastmac(FAR struct net_driver_s *dev,
+                             const net_ipv6addr_t addr);
+#endif
 
 /* STM32H7_NETHERNET determines the number of physical interfaces that can
  * be supported by the hardware.  CONFIG_STM32H7_ETHMAC will defined if
@@ -788,6 +794,13 @@ static int  stm32_ifdown(struct net_driver_s *dev);
 
 static void stm32_txavail_work(void *arg);
 static int  stm32_txavail(struct net_driver_s *dev);
+
+#ifdef CONFIG_NET_IPv6
+static int  stm32_restore_ipv6_multicast(struct net_driver_s *dev,
+                                         struct netdev_ifaddr6_s *ifaddr,
+                                         void *arg);
+static void stm32_restore_multicast(struct stm32_ethmac_s *priv);
+#endif
 
 #if defined(CONFIG_NET_IGMP) || defined(CONFIG_NET_ICMPv6)
 static int  stm32_addmac(struct net_driver_s *dev, const uint8_t *mac);
@@ -2647,6 +2660,37 @@ static int stm32_txavail(struct net_driver_s *dev)
   return OK;
 }
 
+#ifdef CONFIG_NET_IPv6
+static int stm32_restore_ipv6_multicast(struct net_driver_s *dev,
+                                        struct netdev_ifaddr6_s *ifaddr,
+                                        void *arg)
+{
+  UNUSED(arg);
+
+  netdev_ipv6_addmcastmac(dev, ifaddr->addr);
+  return OK;
+}
+
+static void stm32_restore_multicast(struct stm32_ethmac_s *priv)
+{
+  struct net_driver_s *dev = &priv->dev;
+
+#if defined(CONFIG_NET_ICMPv6_AUTOCONF) || defined(CONFIG_NET_ICMPv6_ROUTER)
+  if (dev->d_addmac != NULL)
+    {
+#ifdef CONFIG_NET_ICMPv6_AUTOCONF
+      dev->d_addmac(dev, g_ipv6_ethallnodes.ether_addr_octet);
+#endif
+#ifdef CONFIG_NET_ICMPv6_ROUTER
+      dev->d_addmac(dev, g_ipv6_ethallrouters.ether_addr_octet);
+#endif
+    }
+#endif
+
+  netdev_ipv6_foreach(dev, stm32_restore_ipv6_multicast, NULL);
+}
+#endif
+
 /****************************************************************************
  * Function: stm32_calcethcrc
  *
@@ -4245,6 +4289,15 @@ static int stm32_ethconfig(struct stm32_ethmac_s *priv)
     {
       return ret;
     }
+
+#ifdef CONFIG_NET_IPv6
+  /* stm32_ethreset()/stm32_macconfig() clears the hardware multicast hash
+   * table, so restore the protocol-owned IPv6 multicast filters before the
+   * MAC starts receiving frames.
+   */
+
+  stm32_restore_multicast(priv);
+#endif
 
   /* Enable normal MAC operation */
 
