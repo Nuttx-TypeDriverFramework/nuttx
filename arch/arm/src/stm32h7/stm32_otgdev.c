@@ -690,7 +690,7 @@ static void        stm32_ep_freereq(struct usbdev_ep_s *ep,
 
 #ifdef CONFIG_USBDEV_DMA
 static void       *stm32_ep_allocbuffer(struct usbdev_ep_s *ep,
-                     unsigned bytes);
+                     uint16_t bytes);
 static void        stm32_ep_freebuffer(struct usbdev_ep_s *ep,
                      void *buf);
 #endif
@@ -4427,7 +4427,7 @@ static void stm32_ep_freereq(struct usbdev_ep_s *ep,
  ****************************************************************************/
 
 #ifdef CONFIG_USBDEV_DMA
-static void *stm32_ep_allocbuffer(struct usbdev_ep_s *ep, unsigned bytes)
+static void *stm32_ep_allocbuffer(struct usbdev_ep_s *ep, uint16_t bytes)
 {
   usbtrace(TRACE_EPALLOCBUFFER, ((struct stm32_ep_s *)ep)->epphy);
 
