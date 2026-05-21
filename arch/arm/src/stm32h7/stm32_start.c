@@ -208,7 +208,8 @@ void __start(void)
    * This section is marked NOLOAD in the linker script, so it must be
    * explicitly zeroed at startup to ensure deterministic symbol addresses.
    */
-
+   //if(CONFIG_ICS_NATIVEAOT_PUBLISH OR CONFIG_ICS_NATIVEAOT_DEV)
+#if(defined(CONFIG_ICS_NATIVEAOT_PUBLISH) || defined(CONFIG_ICS_NATIVEAOT_DEV))
   extern uint32_t __ics_abi_bss_vars_start;
   extern uint32_t __ics_abi_bss_vars_end;
 
@@ -216,7 +217,7 @@ void __start(void)
     {
       *dest++ = 0;
     }
-
+#endif
   /* Clear .bss.  We'll do this inline (vs. calling memset) just to be
    * certain that there are no issues with the state of global variables.
    */
