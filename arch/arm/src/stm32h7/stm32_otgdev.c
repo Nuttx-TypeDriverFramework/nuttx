@@ -747,6 +747,11 @@ static void        stm32_hwinitialize(struct stm32_usbdev_s *priv);
 
 static struct stm32_usbdev_s g_otghsdev;
 
+/* Last SOF frame number captured from OTG_DSTS; updated in SOF IRQ.
+ * Exposed to application layer via extern for FNSOF stamping.
+ */
+volatile uint32_t g_usb_last_sof_fn = 0;
+
 static const struct usbdev_epops_s g_epops =
 {
   .configure   = stm32_ep_configure,
@@ -3766,14 +3771,15 @@ static int stm32_usbinterrupt(int irq, void *context, void *arg)
 
       /* Start of frame interrupt */
 
-#ifdef CONFIG_USBDEV_SOFINTERRUPT
       if ((regval & OTG_GINT_SOF) != 0)
         {
+          g_usb_last_sof_fn = (uint32_t)stm32_getframe(&priv->usbdev);
+#ifdef CONFIG_USBDEV_SOFINTERRUPT
           usbtrace(TRACE_INTDECODE(STM32_TRACEINTID_SOF),
                   (uint16_t)regval);
-          usbdev_sof_irq(&priv->usbdev, stm32_getframe(&priv->usbdev));
-        }
+          usbdev_sof_irq(&priv->usbdev, (int)g_usb_last_sof_fn);
 #endif
+        }
 
       /* RxFIFO non-empty interrupt.  Indicates that there is at least one
        * packet pending to be read from the RxFIFO.
@@ -5572,9 +5578,7 @@ static void stm32_hwinitialize(struct stm32_usbdev_s *priv)
   regval |= (OTG_GINT_IISOIXFR | OTG_GINT_IISOOXFR);
 #endif
 
-#ifdef CONFIG_USBDEV_SOFINTERRUPT
-  regval |= OTG_GINT_SOF;
-#endif
+  regval |= OTG_GINT_SOF;  /* always enable for FNSOF capture */
 
 #ifdef CONFIG_USBDEV_VBUSSENSING
   regval |= (OTG_GINT_OTG | OTG_GINT_SRQ);

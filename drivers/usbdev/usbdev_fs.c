@@ -216,12 +216,12 @@ static void usbdev_fs_notify(FAR struct usbdev_fs_ep_s *fs_ep,
 
 static int usbdev_fs_submit_wrreq(FAR struct usbdev_ep_s *ep,
                                   FAR struct usbdev_fs_req_s *container,
-                                  uint16_t len)
+                                  uint16_t len, uint8_t flags)
 {
   FAR struct usbdev_req_s *req = container->req;
 
   req->len   = len;
-  req->flags = 0;
+  req->flags = flags;
   req->priv  = container;
   return EP_SUBMIT(ep, req);
 }
@@ -806,9 +806,12 @@ static ssize_t usbdev_fs_write(FAR struct file *filep,
 
       memcpy(req->buf, &buffer[wlen], cur_len);
 
-      /* Then submit the request to the endpoint */
+      /* Send a ZLP only when this is the last chunk and it exactly fills
+       * one packet — otherwise the host cannot detect end-of-transfer. */
 
-      ret = usbdev_fs_submit_wrreq(fs_ep->ep, container, cur_len);
+      ret = usbdev_fs_submit_wrreq(fs_ep->ep, container, cur_len,
+                                   (len == (size_t)fs_ep->ep->maxpacket) ?
+                                   USBDEV_REQFLAGS_NULLPKT : 0);
       if (ret < 0)
         {
           /* TODO add tx request back in txfree queue */
