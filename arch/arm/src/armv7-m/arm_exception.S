@@ -222,6 +222,78 @@ exception_common:
 	addne		r0, #(4*SW_FPU_REGS)
 #endif
 
+ 	 	/* Check if the desired SP (r2) differs from the implied SP.
+ 	 	 * The implied SP after exception return = r0 + hw_frame_size,
+ 	 	 * where hw_frame_size depends on whether the frame includes FPU
+ 	 	 * state (determined by EXC_RETURN bit 4 in r14).
+ 	 	 * If they differ, we must relocate the HW frame so that the final
+ 	 	 * SP after hardware pop equals the desired value (r2).
+ 	 	 */
+ 	 
+ 	 #ifdef CONFIG_ARCH_FPU
+ 	 	/* Determine actual HW frame size from EXC_RETURN:
+ 	 	 *   bit 4 set (STD_CONTEXT): 8 words = 32 bytes (no FPU)
+ 	 	 *   bit 4 clear:            26 words = 104 bytes (with FPU)
+ 	 	 */
+ 	 
+ 	 	tst		r14, #EXC_RETURN_STD_CONTEXT
+ 	 	ite		ne
+ 	 	movne		r1, #(4*HW_INT_REGS)			/* Standard frame: 32 bytes */
+ 	 	moveq		r1, #HW_XCPT_SIZE			/* Extended frame: 104 bytes */
+ 	 #else
+ 	 	mov		r1, #HW_XCPT_SIZE			/* Always 32 bytes without FPU */
+ 	 #endif
+ 	 	/* r1 = actual HW frame size in bytes */
+ 	 
+ 	 	add		r1, r0, r1				/* r1 = implied SP = r0 + frame_size */
+ 	 	cmp		r2, r1					/* desired SP == implied SP? */
+ 	 	beq		.Lno_sp_relocate			/* Yes, skip relocation */
+ 	 
+ 	 	/* Relocate HW exception frame from r0 to (r2 - frame_size).
+ 	 	 * frame_size = r1 - r0. We have r0 (source), r2 (desired SP).
+ 	 	 * r4-r11 are already restored. Available scratch: r1, r2, r3.
+ 	 	 * r3 holds basepri which we need to preserve — push to MSP.
+ 	 	 *
+ 	 	 * Copy direction matters for overlapping regions:
+ 	 	 *   dest < source: forward copy (low to high)
+ 	 	 *   dest > source: backward copy (high to low)
+ 	 	 */
+ 	 
+ 	 	push		{r3}					/* Save basepri on MSP */
+ 	 	sub		r3, r1, r0				/* r3 = frame_size = implied_SP - src */
+ 	 	sub		r2, r2, r3				/* r2 = dest = desired_SP - frame_size */
+ 	 	cmp		r2, r0					/* dest vs source? */
+ 	 	bhs		.Lsp_copy_backward			/* dest >= source: copy backward */
+ 	 
+ 	 	/* Forward copy (dest < source) */
+ 	 
+ 	 	push		{r2}					/* Save dest start for later */
+ 	 .Lsp_copy_fwd:
+ 	 	ldr		r1, [r0], #4
+ 	 	str		r1, [r2], #4
+ 	 	subs		r3, r3, #4
+ 	 	bne		.Lsp_copy_fwd
+ 	 	pop		{r0}					/* r0 = dest start = relocated frame */
+ 	 	pop		{r3}					/* Restore basepri */
+ 	 	b		.Lno_sp_relocate
+ 	 
+ 	 .Lsp_copy_backward:
+ 	 	/* Backward copy (dest >= source) */
+ 	 
+ 	 	push		{r2}					/* Save dest start for later */
+ 	 	add		r0, r0, r3				/* r0 = source end (one past) */
+ 	 	add		r2, r2, r3				/* r2 = dest end (one past) */
+ 	 .Lsp_copy_bwd:
+ 	 	ldr		r1, [r0, #-4]!				/* Pre-decrement, load */
+ 	 	str		r1, [r2, #-4]!				/* Pre-decrement, store */
+ 	 	subs		r3, r3, #4
+ 	 	bne		.Lsp_copy_bwd
+ 	 	pop		{r0}					/* r0 = dest start = relocated frame */
+ 	 	pop		{r3}					/* Restore basepri */
+ 	 
+ 	 .Lno_sp_relocate:
+ 	 
+ 	
 	/* The EXC_RETURN value tells us whether we are returning on the MSP or PSP
 	 */
 
