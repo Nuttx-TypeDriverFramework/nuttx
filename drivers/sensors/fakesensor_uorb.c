@@ -40,10 +40,20 @@
 #include <nuttx/sensors/fakesensor.h>
 #include <nuttx/sensors/sensor.h>
 #include <nuttx/signal.h>
-#include <debug.h>
+#include <nuttx/debug.h>
 
 #ifdef CONFIG_SENSORS_GNSS
 #include <nuttx/sensors/gnss.h>
+#endif
+
+/****************************************************************************
+ * Pre-processor Definitions
+ ****************************************************************************/
+
+/* Only float data type supported now */
+
+#ifdef CONFIG_SENSORS_USE_B16
+#  error fixed-point data type not supported yet
 #endif
 
 /****************************************************************************

@@ -27,7 +27,7 @@
 #include <nuttx/config.h>
 
 #include <errno.h>
-#include <debug.h>
+#include <nuttx/debug.h>
 
 #include <nuttx/board.h>
 #include <nuttx/analog/adc.h>
@@ -66,8 +66,8 @@ static const uint8_t  g_adc1_chanlist[ADC1_NCHANNELS] =
 
 static const uint32_t g_adc1_pinlist[ADC1_NCHANNELS]  =
 {
-  GPIO_ADC1_IN0,
-  GPIO_ADC1_IN4
+  GPIO_ADC1_IN0_0,
+  GPIO_ADC1_IN4_0
 };
 
 /****************************************************************************

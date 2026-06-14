@@ -64,6 +64,7 @@ target_include_directories(
     ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_gpio/include
     ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_rmt/include
     ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_rmt/src
+    ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_uart/include
     # ESP HAL RMT (hal/rmt_hal.h)
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_rmt/include
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_rmt/${CHIP_SERIES}/include
@@ -89,6 +90,7 @@ target_include_directories(
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_phy/${CHIP_SERIES}/include
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_phy/include
     # ESP PM
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_pm
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_pm/include
     # ESP ROM
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_rom
@@ -199,21 +201,22 @@ set(ESP_ROM_LD_DIR
 set(ESP_SOC_LD_DIR ${ESP_HAL_3RDPARTY_REPO}/components/soc/${CHIP_SERIES}/ld)
 set(ESP_RISCV_LD_DIR ${ESP_HAL_3RDPARTY_REPO}/components/riscv/ld)
 
-target_link_options(
-  nuttx
-  PRIVATE
-  -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.api.ld
-  -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.bt_funcs.ld
-  -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.eco3_bt_funcs.ld
-  -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.eco3.ld
-  -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.ld
-  -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.libc.ld
-  -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.libc-suboptimal_for_misaligned_mem.ld
-  -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.libgcc.ld
-  -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.newlib.ld
-  -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.version.ld
-  -T${ESP_SOC_LD_DIR}/${CHIP_SERIES}.peripherals.ld
-  -T${ESP_RISCV_LD_DIR}/rom.api.ld)
+set(_esp32c3_rom_ld_files
+    ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.api.ld
+    ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.bt_funcs.ld
+    ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.eco3_bt_funcs.ld
+    ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.eco3.ld
+    ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.ld
+    ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.libc.ld
+    ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.libc-suboptimal_for_misaligned_mem.ld
+    ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.libgcc.ld
+    ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.newlib.ld
+    ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.version.ld
+    ${ESP_SOC_LD_DIR}/${CHIP_SERIES}.peripherals.ld
+    ${ESP_RISCV_LD_DIR}/rom.api.ld)
+
+# Add these files to the GLOBAL PROPERTY LD_SCRIPT
+set_property(GLOBAL APPEND PROPERTY LD_SCRIPT ${_esp32c3_rom_ld_files})
 
 # ##############################################################################
 # HAL Source Files
@@ -302,7 +305,7 @@ list(
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_mm/esp_mmu_map.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_mm/esp_cache_utils.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_mm/port/${CHIP_SERIES}/ext_mem_layout.c
-)
+  ${ESP_HAL_3RDPARTY_REPO}/components/heap/port/${CHIP_SERIES}/memory_layout.c)
 
 # ESP PHY sources
 list(
@@ -312,6 +315,10 @@ list(
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_phy/src/phy_common.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_phy/src/phy_init.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_phy/${CHIP_SERIES}/phy_init_data.c)
+
+# ESP PM sources
+list(APPEND HAL_SRCS ${ESP_HAL_3RDPARTY_REPO}/components/esp_pm/pm_locks.c
+     ${ESP_HAL_3RDPARTY_REPO}/components/esp_pm/pm_impl.c)
 
 # ESP ROM sources
 list(
@@ -339,7 +346,16 @@ list(
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_system/port/soc/${CHIP_SERIES}/system_internal.c
 )
 
-# ESP Timer sources (not in CHIP_CSRCS in hal_esp32c3.mk - removed to match
+# ESP Timer
+list(
+  APPEND
+  HAL_SRCS
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_timer/src/esp_timer.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_timer/src/esp_timer_init.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_timer/src/esp_timer_impl_systimer.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_timer/src/system_time.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_timer/src/esp_timer_impl_common.c)
+
 # Make) HAL sources (paths from hal_esp32c3.mk: esp_hal_* and hal components)
 list(
   APPEND
@@ -399,14 +415,13 @@ list(
   HAL_SRCS
   ${ESP_HAL_3RDPARTY_REPO}/components/riscv/instruction_decode.c
   ${ESP_HAL_3RDPARTY_REPO}/components/riscv/interrupt.c
-  ${ESP_HAL_3RDPARTY_REPO}/components/riscv/interrupt_intc.c)
+  ${ESP_HAL_3RDPARTY_REPO}/components/riscv/interrupt_intc.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/riscv/rv_utils.c)
 
 # SPI Flash sources
 list(
   APPEND
   HAL_SRCS
-  ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/spi_flash_os_func_noos.c
-  ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/spi_flash_os_func_app.c
   ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/spi_flash_chip_generic.c
   ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/spi_flash_chip_boya.c
   ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/spi_flash_chip_gd.c
@@ -415,14 +430,34 @@ list(
   ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/spi_flash_chip_mxic_opi.c
   ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/spi_flash_chip_mxic.c
   ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/spi_flash_chip_th.c
-  ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/esp_flash_api.c
-  ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/flash_ops.c
   ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/spi_flash_chip_drivers.c
   ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/memspi_host_driver.c
-  ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/esp_flash_spi_init.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/flash_brownout_hook.c)
+
+# Cache (relates to SPI Flash)
+
+set(CACHE_SRCS)
+list(
+  APPEND
+  CACHE_SRCS
+  ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/cache_utils.c
   ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/flash_mmap.c
-  ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/flash_brownout_hook.c
-  ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/cache_utils.c)
+  ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/flash_ops.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/esp_flash_api.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/esp_flash_spi_init.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/spi_flash_os_func_app.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/spi_flash_os_func_noos.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/spi_flash_wrap.c)
+
+list(APPEND HAL_SRCS ${CACHE_SRCS})
+
+# Avoid cache miss by unexpected inlineing when built by -Os
+set_source_files_properties(
+  ${CACHE_SRCS} DIRECTORY ../../../../
+  PROPERTIES
+    COMPILE_FLAGS
+    "-fno-inline-functions -fno-inline-small-functions -fno-inline-functions-called-once"
+)
 
 # SOC sources (paths from hal_esp32c3.mk: esp_hal_* periph and soc)
 list(
@@ -469,11 +504,21 @@ list(
   ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_rmt/src/rmt_encoder_copy.c
   ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_rmt/src/rmt_encoder_simple.c
   ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_rmt/src/rmt_rx.c
-  ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_rmt/src/rmt_tx.c)
+  ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_rmt/src/rmt_tx.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_uart/src/uart_wakeup.c)
+
+if(CONFIG_ESPRESSIF_WIFI OR CONFIG_ESPRESSIF_EMAC)
+  list(APPEND HAL_SRCS ${ESP_HAL_3RDPARTY_REPO}/nuttx/src/esp_event.c)
+endif()
 
 # Bootloader flash encrypt source
 list(APPEND HAL_SRCS
      ${ESP_HAL_3RDPARTY_REPO}/components/bootloader_support/src/flash_encrypt.c)
+
+# Bootloader common
+list(
+  APPEND HAL_SRCS
+  ${ESP_HAL_3RDPARTY_REPO}/components/bootloader_support/src/bootloader_mem.c)
 
 # ##############################################################################
 # Simple Boot Sources
@@ -493,7 +538,6 @@ if(CONFIG_ESPRESSIF_SIMPLE_BOOT)
     ${ESP_HAL_3RDPARTY_REPO}/components/bootloader_support/bootloader_flash/src/bootloader_flash_config_${CHIP_SERIES}.c
     ${ESP_HAL_3RDPARTY_REPO}/components/bootloader_support/bootloader_flash/src/flash_qio_mode.c
     ${ESP_HAL_3RDPARTY_REPO}/components/bootloader_support/src/bootloader_clock_init.c
-    ${ESP_HAL_3RDPARTY_REPO}/components/bootloader_support/src/bootloader_mem.c
     ${ESP_HAL_3RDPARTY_REPO}/components/bootloader_support/src/bootloader_random.c
     ${ESP_HAL_3RDPARTY_REPO}/components/bootloader_support/src/bootloader_random_${CHIP_SERIES}.c
     ${ESP_HAL_3RDPARTY_REPO}/components/bootloader_support/src/esp_image_format.c

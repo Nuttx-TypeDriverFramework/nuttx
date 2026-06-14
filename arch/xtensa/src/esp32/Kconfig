@@ -293,7 +293,6 @@ config ESP32_LEDC
 	bool "LEDC (PWM)"
 	default n
 	select PWM
-	select ARCH_HAVE_PWM_MULTICHAN
 	---help---
 		Enable support to PWM on ESP32 using LEDC peripheral.
 
@@ -895,7 +894,18 @@ config ESP32_IRAM_HEAP
 	bool "Use the rest of IRAM as a separate heap"
 	select ARCH_HAVE_EXTRA_HEAPS
 	select LIBC_ARCH_ATOMIC
+	select ARCH_USE_TEXT_HEAP
 	default n
+
+config ESP32_DONT_USE_ROM_LIBC
+	bool "Don't use ROM libc functions"
+	default n
+	---help---
+		If enabled, NuttX libc will be used instead of ROM newlib
+		functions (strdup, strndup, atoi, etc.).
+
+		This is required when using flat build with USER_HEAP mode
+		to avoid heap allocation issues with ROM strdup.
 
 endmenu # Memory Configuration
 
@@ -1928,6 +1938,7 @@ config ESP32_SPI_FLASH_SUPPORT_PSRAM_STACK
 	default n
 	depends on ESP32_SPIRAM
 	select SCHED_LPWORK
+	select ESP32_DONT_USE_ROM_LIBC
 	---help---
 		Enable this option, Tasks which use PSRAM as stack
 		can do SPI Flash read/write/erase/map/unmap.

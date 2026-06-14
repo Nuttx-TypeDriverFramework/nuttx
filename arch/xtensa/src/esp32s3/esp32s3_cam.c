@@ -26,16 +26,14 @@
 
 #include <nuttx/config.h>
 
-#include <inttypes.h>
 #include <stdint.h>
 #include <string.h>
 #include <assert.h>
 #include <errno.h>
-#include <debug.h>
+#include <nuttx/debug.h>
 
 #include <nuttx/spinlock.h>
 #include <nuttx/kmalloc.h>
-#include <nuttx/semaphore.h>
 #include <nuttx/video/imgdata.h>
 
 #include <arch/board/board.h>
@@ -49,18 +47,15 @@
 #include "hardware/esp32s3_gpio_sigmap.h"
 #include "hardware/esp32s3_lcd_cam.h"
 
+#include "hal/cam_ll.h"
+
 #include "periph_ctrl.h"
 
 /****************************************************************************
  * Pre-processor Definitions
  ****************************************************************************/
 
-/* Use PLL=160MHz as clock resource for CAM */
-
-#define ESP32S3_CAM_CLK_SEL       2
-#define ESP32S3_CAM_CLK_MHZ       160
-
-/* XCLK = 160 / (6 + 2/3) = 24 MHz */
+/* XCLK = PLL240M / (6 + 2/3) / 1.5 ≈ 24 MHz */
 
 #define ESP32S3_CAM_CLKM_DIV_NUM  6
 #define ESP32S3_CAM_CLKM_DIV_A    3
@@ -75,6 +70,21 @@
 
 #define ESP32S3_CAM_VSYNC_FILTER  4
 
+/* GDMA external memory block size setting for PSRAM RX.
+ * Change this single macro to switch between 16B / 32B / 64B.
+ * ESP32S3_CAM_DMA_ALIGN is the byte alignment derived from it.
+ */
+
+#define ESP32S3_CAM_EXT_MEMBLK    ESP32S3_DMA_EXT_MEMBLK_64B
+
+#if ESP32S3_CAM_EXT_MEMBLK == ESP32S3_DMA_EXT_MEMBLK_64B
+#  define ESP32S3_CAM_DMA_ALIGN   64
+#elif ESP32S3_CAM_EXT_MEMBLK == ESP32S3_DMA_EXT_MEMBLK_32B
+#  define ESP32S3_CAM_DMA_ALIGN   32
+#else
+#  define ESP32S3_CAM_DMA_ALIGN   16
+#endif
+
 /****************************************************************************
  * Private Types
  ****************************************************************************/
@@ -82,18 +92,18 @@
 struct esp32s3_cam_s
 {
   struct imgdata_s data;
+  lcd_cam_dev_t *hw;
 
   bool capturing;
 
   int cpuint;
-  uint8_t cpu;
   int32_t dma_channel;
 
   struct esp32s3_dmadesc_s *dmadesc; /* Heap-allocated DMA descriptors */
 
   uint8_t *fb;                    /* Frame buffer */
   uint32_t fb_size;               /* Frame buffer size */
-  uint32_t fb_pos;                /* Current write position */
+  bool fb_allocated;              /* true if driver allocated fb */
   uint8_t vsync_cnt;              /* VSYNC counter for frame sync */
 
   imgdata_capture_t cb;           /* Capture done callback */
@@ -127,6 +137,9 @@ static int esp32s3_cam_start_capture(struct imgdata_s *data,
                                imgdata_capture_t callback,
                                void *arg);
 static int esp32s3_cam_stop_capture(struct imgdata_s *data);
+static void *esp32s3_cam_alloc(struct imgdata_s *data,
+                               uint32_t align_size, uint32_t size);
+static void esp32s3_cam_free(struct imgdata_s *data, void *addr);
 
 /****************************************************************************
  * Private Data
@@ -140,6 +153,8 @@ static const struct imgdata_ops_s g_cam_ops =
   .validate_frame_setting = esp32s3_cam_validate_frame_setting,
   .start_capture          = esp32s3_cam_start_capture,
   .stop_capture           = esp32s3_cam_stop_capture,
+  .alloc                  = esp32s3_cam_alloc,
+  .free                   = esp32s3_cam_free,
 };
 
 static struct esp32s3_cam_s g_cam_priv =
@@ -165,7 +180,7 @@ static struct esp32s3_cam_s g_cam_priv =
 static int IRAM_ATTR cam_interrupt(int irq, void *context, void *arg)
 {
   struct esp32s3_cam_s *priv = (struct esp32s3_cam_s *)arg;
-  uint32_t status = getreg32(LCD_CAM_LC_DMA_INT_ST_REG);
+  uint32_t status = cam_ll_get_interrupt_status(priv->hw);
 
   /* Only handle CAM VSYNC interrupt */
 
@@ -173,8 +188,8 @@ static int IRAM_ATTR cam_interrupt(int irq, void *context, void *arg)
     {
       /* Clear interrupt */
 
-      putreg32(LCD_CAM_CAM_VSYNC_INT_CLR_M,
-               LCD_CAM_LC_DMA_INT_CLR_REG);
+      cam_ll_clear_interrupt_status(priv->hw,
+                                    LCD_CAM_CAM_VSYNC_INT_CLR_M);
 
       if (priv->capturing)
         {
@@ -193,7 +208,6 @@ static int IRAM_ATTR cam_interrupt(int irq, void *context, void *arg)
           else if (priv->vsync_cnt >= 2 && priv->cb)
             {
               struct timeval ts;
-              uint32_t regval;
 
               /* Stop capture and DMA before invoking callback.
                * The callback may call set_buf() which rewrites DMA
@@ -203,13 +217,7 @@ static int IRAM_ATTR cam_interrupt(int irq, void *context, void *arg)
                * unrelated memory (e.g. g_cam_priv.data.ops).
                */
 
-              regval = getreg32(LCD_CAM_CAM_CTRL1_REG);
-              regval &= ~LCD_CAM_CAM_START_M;
-              putreg32(regval, LCD_CAM_CAM_CTRL1_REG);
-
-              regval = getreg32(LCD_CAM_CAM_CTRL_REG);
-              regval |= LCD_CAM_CAM_UPDATE_REG_M;
-              putreg32(regval, LCD_CAM_CAM_CTRL_REG);
+              cam_ll_stop(priv->hw);
 
               /* Stop DMA channel before callback to prevent race */
 
@@ -241,25 +249,13 @@ static int IRAM_ATTR cam_interrupt(int irq, void *context, void *arg)
                    * callback above.  Reset CAM + AFIFO now.
                    */
 
-                  /* Reset CAM + AFIFO */
-
-                  regval = getreg32(LCD_CAM_CAM_CTRL1_REG);
-                  regval |= LCD_CAM_CAM_RESET_M;
-                  putreg32(regval, LCD_CAM_CAM_CTRL1_REG);
-                  regval &= ~LCD_CAM_CAM_RESET_M;
-                  putreg32(regval, LCD_CAM_CAM_CTRL1_REG);
-
-                  regval |= LCD_CAM_CAM_AFIFO_RESET_M;
-                  putreg32(regval, LCD_CAM_CAM_CTRL1_REG);
-                  regval &= ~LCD_CAM_CAM_AFIFO_RESET_M;
-                  putreg32(regval, LCD_CAM_CAM_CTRL1_REG);
+                  cam_ll_reset(priv->hw);
+                  cam_ll_fifo_reset(priv->hw);
 
                   /* Re-set REC_DATA_BYTELEN after reset */
 
-                  regval &= ~LCD_CAM_CAM_REC_DATA_BYTELEN_M;
-                  regval |= ((ESP32S3_CAM_DMA_BUFLEN - 1)
-                             << LCD_CAM_CAM_REC_DATA_BYTELEN_S);
-                  putreg32(regval, LCD_CAM_CAM_CTRL1_REG);
+                  cam_ll_set_recv_data_bytelen(priv->hw,
+                                               ESP32S3_CAM_DMA_BUFLEN - 1);
 
                   /* Reload DMA descriptors */
 
@@ -269,13 +265,7 @@ static int IRAM_ATTR cam_interrupt(int irq, void *context, void *arg)
 
                   /* Restart */
 
-                  regval = getreg32(LCD_CAM_CAM_CTRL1_REG);
-                  regval |= LCD_CAM_CAM_START_M;
-                  putreg32(regval, LCD_CAM_CAM_CTRL1_REG);
-
-                  regval = getreg32(LCD_CAM_CAM_CTRL_REG);
-                  regval |= LCD_CAM_CAM_UPDATE_REG_M;
-                  putreg32(regval, LCD_CAM_CAM_CTRL_REG);
+                  cam_ll_start(priv->hw);
                 }
             }
         }
@@ -285,8 +275,8 @@ static int IRAM_ATTR cam_interrupt(int irq, void *context, void *arg)
 
   if (status & LCD_CAM_CAM_HS_INT_ST_M)
     {
-      putreg32(LCD_CAM_CAM_HS_INT_CLR_M,
-               LCD_CAM_LC_DMA_INT_CLR_REG);
+      cam_ll_clear_interrupt_status(priv->hw,
+                                    LCD_CAM_CAM_HS_INT_CLR_M);
     }
 
   return 0;
@@ -358,27 +348,25 @@ static void esp32s3_cam_gpio_config(void)
  *
  ****************************************************************************/
 
-static void esp32s3_cam_enableclk(void)
+static void esp32s3_cam_enableclk(struct esp32s3_cam_s *priv)
 {
-  uint32_t regval;
-
   /* Enable LCD_CAM peripheral clock (shared with LCD) */
 
   periph_module_enable(PERIPH_LCD_CAM_MODULE);
 
   /* Configure CAM clock:
-   *   CLK_SEL = 3 (PLL 160MHz)
+   *   CLK_SEL = 2 (PLL 240MHz)
    *   DIV_NUM = 6, DIV_A = 3, DIV_B = 2
-   *   XCLK = 160 / (6 + 2/3) = 24 MHz
+   *   XCLK = 240 / (6 + 2/3) / 1.5 ≈ 24 MHz
    */
 
-  regval = (ESP32S3_CAM_CLK_SEL << LCD_CAM_CAM_CLK_SEL_S) |
-           (ESP32S3_CAM_CLKM_DIV_A << LCD_CAM_CAM_CLKM_DIV_A_S) |
-           (ESP32S3_CAM_CLKM_DIV_B << LCD_CAM_CAM_CLKM_DIV_B_S) |
-           (ESP32S3_CAM_CLKM_DIV_NUM << LCD_CAM_CAM_CLKM_DIV_NUM_S) |
-           LCD_CAM_CAM_VS_EOF_EN_M |  /* VSYNC triggers DMA EOF */
-           (ESP32S3_CAM_VSYNC_FILTER << LCD_CAM_CAM_VSYNC_FILTER_THRES_S);
-  putreg32(regval, LCD_CAM_CAM_CTRL_REG);
+  cam_ll_select_clk_src(0, CAM_CLK_SRC_PLL240M);
+  cam_ll_set_group_clock_coeff(0,
+                               ESP32S3_CAM_CLKM_DIV_NUM,
+                               ESP32S3_CAM_CLKM_DIV_A,
+                               ESP32S3_CAM_CLKM_DIV_B);
+  cam_ll_enable_vsync_generate_eof(priv->hw, true);
+  cam_ll_set_vsync_filter_thres(priv->hw, ESP32S3_CAM_VSYNC_FILTER);
 }
 
 /****************************************************************************
@@ -401,7 +389,7 @@ static int esp32s3_cam_dmasetup(struct esp32s3_cam_s *priv)
 
   esp32s3_dma_set_ext_memblk(priv->dma_channel,
                              false,
-                             ESP32S3_DMA_EXT_MEMBLK_64B);
+                             ESP32S3_CAM_EXT_MEMBLK);
 
   return OK;
 }
@@ -416,14 +404,12 @@ static int esp32s3_cam_dmasetup(struct esp32s3_cam_s *priv)
 
 static int esp32s3_cam_config(struct esp32s3_cam_s *priv)
 {
-  int ret;
-  uint32_t regval;
   irqstate_t flags;
 
   /* Reset CAM module and AFIFO first */
 
-  regval = LCD_CAM_CAM_RESET_M | LCD_CAM_CAM_AFIFO_RESET_M;
-  putreg32(regval, LCD_CAM_CAM_CTRL1_REG);
+  cam_ll_reset(priv->hw);
+  cam_ll_fifo_reset(priv->hw);
 
   /* Configure CAM_CTRL1 after reset:
    *   - VSYNC filter enable
@@ -434,19 +420,16 @@ static int esp32s3_cam_config(struct esp32s3_cam_s *priv)
    *         Application must swap bytes if LE RGB565 is needed.
    */
 
-  regval = LCD_CAM_CAM_VSYNC_FILTER_EN_M |
-           ((ESP32S3_CAM_DMA_BUFLEN - 1) << LCD_CAM_CAM_REC_DATA_BYTELEN_S);
-  putreg32(regval, LCD_CAM_CAM_CTRL1_REG);
+  cam_ll_enable_vsync_filter(priv->hw, true);
+  cam_ll_set_recv_data_bytelen(priv->hw, ESP32S3_CAM_DMA_BUFLEN - 1);
 
-  /* Update registers */
+  /* Apply register updates */
 
-  regval = getreg32(LCD_CAM_CAM_CTRL_REG);
-  regval |= LCD_CAM_CAM_UPDATE_REG_M;
-  putreg32(regval, LCD_CAM_CAM_CTRL_REG);
+  priv->hw->cam_ctrl.cam_update = 1;
 
-  /* Bypass RGB/YUV conversion (bit=0 means bypass) */
+  /* Bypass RGB/YUV conversion */
 
-  putreg32(0, LCD_CAM_CAM_RGB_YUV_REG);
+  cam_ll_enable_rgb_yuv_convert(priv->hw, false);
 
   /* Setup DMA */
 
@@ -455,10 +438,13 @@ static int esp32s3_cam_config(struct esp32s3_cam_s *priv)
       return -ENOMEM;
     }
 
-  /* Disable all LCD_CAM interrupts and clear pending */
+  /* Disable all LCD_CAM interrupts and clear pending.
+   * Note: cam_ll_enable_interrupt is wrapped in __DECLARE_RCC_ATOMIC_ENV
+   * which is not available in NuttX, so use struct access here.
+   */
 
-  putreg32(0, LCD_CAM_LC_DMA_INT_ENA_REG);
-  putreg32(0xffffffff, LCD_CAM_LC_DMA_INT_CLR_REG);
+  priv->hw->lc_dma_int_ena.val = 0;
+  cam_ll_clear_interrupt_status(priv->hw, UINT32_MAX);
 
   /* Setup interrupt with CPU interrupts disabled.
    * Order matters:
@@ -471,9 +457,7 @@ static int esp32s3_cam_config(struct esp32s3_cam_s *priv)
 
   flags = spin_lock_irqsave(&priv->lock);
 
-  priv->cpu = this_cpu();
-
-  /* 1) Map peripheral → CPU interrupt (creates IRQ mapping) */
+  /* Map peripheral → CPU interrupt (creates IRQ mapping) */
 
   priv->cpuint = esp_setup_irq(ESP32S3_PERIPH_LCD_CAM,
                                ESP_IRQ_PRIORITY_DEFAULT,
@@ -482,11 +466,9 @@ static int esp32s3_cam_config(struct esp32s3_cam_s *priv)
                                priv);
   DEBUGASSERT(priv->cpuint >= 0);
 
-  UNUSED(ret);
+  /* Clear any spurious interrupt that fired during setup */
 
-  /* 3) Clear any spurious interrupt that fired during setup */
-
-  putreg32(0xffffffff, LCD_CAM_LC_DMA_INT_CLR_REG);
+  cam_ll_clear_interrupt_status(priv->hw, UINT32_MAX);
 
   spin_unlock_irqrestore(&priv->lock, flags);
 
@@ -494,9 +476,7 @@ static int esp32s3_cam_config(struct esp32s3_cam_s *priv)
 
   /* Enable CAM VSYNC interrupt in hardware */
 
-  regval = getreg32(LCD_CAM_LC_DMA_INT_ENA_REG);
-  regval |= LCD_CAM_CAM_VSYNC_INT_ENA_M;
-  putreg32(regval, LCD_CAM_LC_DMA_INT_ENA_REG);
+  priv->hw->lc_dma_int_ena.val |= LCD_CAM_CAM_VSYNC_INT_ENA_M;
 
   return OK;
 }
@@ -514,10 +494,10 @@ static int esp32s3_cam_init(struct imgdata_s *data)
   priv->cb_arg = NULL;
   priv->fb = NULL;
   priv->fb_size = 0;
-  priv->fb_pos = 0;
   priv->width = 0;
   priv->height = 0;
   priv->pixfmt = 0;
+  priv->hw = CAM_LL_GET_HW(0);
 
   spin_lock_init(&priv->lock);
 
@@ -544,7 +524,7 @@ static int esp32s3_cam_init(struct imgdata_s *data)
 
   /* Enable clock and configure XCLK */
 
-  esp32s3_cam_enableclk();
+  esp32s3_cam_enableclk(priv);
 
   /* Configure CAM controller */
 
@@ -558,27 +538,52 @@ static int esp32s3_cam_init(struct imgdata_s *data)
 static int esp32s3_cam_uninit(struct imgdata_s *data)
 {
   struct esp32s3_cam_s *priv = (struct esp32s3_cam_s *)data;
-  uint32_t regval;
+  irqstate_t flags;
 
   /* Stop capture */
 
-  regval = getreg32(LCD_CAM_CAM_CTRL1_REG);
-  regval &= ~LCD_CAM_CAM_START_M;
-  putreg32(regval, LCD_CAM_CAM_CTRL1_REG);
+  cam_ll_stop(priv->hw);
 
-  /* Disable interrupt */
+  /* Reset CAM module and AFIFO to stop all hardware activity */
 
-  up_disable_irq(ESP32S3_IRQ_LCD_CAM);
-  irq_detach(ESP32S3_IRQ_LCD_CAM);
-  esp_teardown_irq(ESP32S3_IRQ_LCD_CAM, priv->cpuint);
+  cam_ll_reset(priv->hw);
+  cam_ll_fifo_reset(priv->hw);
 
-  /* Release DMA */
+  /* Keep XCLK running so the sensor stays accessible via I2C for
+   * subsequent re-initialization.  VSYNC generation is already
+   * stopped by the CAM_RESET above.  Disable only the CAM_START
+   * bit in CAM_CTRL to stop the capture engine while preserving
+   * the clock divider configuration.
+   */
+
+  /* Stop and release DMA before tearing down the CPU-level IRQ.
+   * esp32s3_dma_release() detaches the GDMA channel interrupt;
+   * if DMA is still active it may fire after detach -> irq_unexpected.
+   */
 
   if (priv->dma_channel >= 0)
     {
+      esp32s3_dma_reset_channel(priv->dma_channel, false);
       esp32s3_dma_release(priv->dma_channel);
       priv->dma_channel = -1;
     }
+
+  /* Mask CPU interrupts so no new peripheral interrupt can be
+   * delivered between clearing the pending flag and detaching
+   * the handler.  XCLK is still running (kept for I2C access),
+   * so a VSYNC edge that arrived before the CAM_RESET could
+   * still be latched in the interrupt controller.
+   */
+
+  flags = spin_lock_irqsave(&priv->lock);
+
+  priv->hw->lc_dma_int_ena.val = 0;
+  cam_ll_clear_interrupt_status(priv->hw, UINT32_MAX);
+
+  up_disable_irq(ESP32S3_IRQ_LCD_CAM);
+  esp_teardown_irq(ESP32S3_PERIPH_LCD_CAM, priv->cpuint);
+
+  spin_unlock_irqrestore(&priv->lock, flags);
 
   /* Free DMA descriptors */
 
@@ -588,13 +593,15 @@ static int esp32s3_cam_uninit(struct imgdata_s *data)
       priv->dmadesc = NULL;
     }
 
-  /* Free frame buffer */
+  /* Free frame buffer only if driver allocated it */
 
-  if (priv->fb)
+  if (priv->fb && priv->fb_allocated)
     {
       kmm_free(priv->fb);
-      priv->fb = NULL;
     }
+
+  priv->fb = NULL;
+  priv->fb_allocated = false;
 
   priv->capturing = false;
 
@@ -622,6 +629,7 @@ static int esp32s3_cam_set_buf(struct imgdata_s *data,
     {
       priv->fb = addr;
       priv->fb_size = size;
+      priv->fb_allocated = false;
     }
   else
     {
@@ -630,12 +638,14 @@ static int esp32s3_cam_set_buf(struct imgdata_s *data,
        */
 
       priv->fb_size = priv->width * priv->height * 2;
-      priv->fb = kmm_memalign(64, priv->fb_size);
+      priv->fb = kmm_memalign(ESP32S3_CAM_DMA_ALIGN, priv->fb_size);
       if (!priv->fb)
         {
           snerr("ERROR: Failed to allocate frame buffer\n");
           return -ENOMEM;
         }
+
+      priv->fb_allocated = true;
     }
 
   memset(priv->fb, 0, priv->fb_size);
@@ -650,6 +660,31 @@ static int esp32s3_cam_set_buf(struct imgdata_s *data,
                     priv->dma_channel);
 
   return OK;
+}
+
+/****************************************************************************
+ * Name: esp32s3_cam_alloc
+ *
+ * Description:
+ *   Allocate frame buffer memory with GDMA-required alignment.
+ *   GDMA with EXT_MEMBLK_64B needs 64-byte aligned addresses
+ *   for PSRAM access.
+ *
+ ****************************************************************************/
+
+static void *esp32s3_cam_alloc(struct imgdata_s *data,
+                               uint32_t align_size, uint32_t size)
+{
+  return kmm_memalign(ESP32S3_CAM_DMA_ALIGN, size);
+}
+
+/****************************************************************************
+ * Name: esp32s3_cam_free
+ ****************************************************************************/
+
+static void esp32s3_cam_free(struct imgdata_s *data, void *addr)
+{
+  kmm_free(addr);
 }
 
 /****************************************************************************
@@ -691,7 +726,6 @@ static int esp32s3_cam_start_capture(struct imgdata_s *data,
                                void *arg)
 {
   struct esp32s3_cam_s *priv = (struct esp32s3_cam_s *)data;
-  uint32_t regval;
 
   if (priv->capturing)
     {
@@ -705,27 +739,16 @@ static int esp32s3_cam_start_capture(struct imgdata_s *data,
 
   priv->cb = callback;
   priv->cb_arg = arg;
-  priv->fb_pos = 0;
   priv->vsync_cnt = 0;
 
   /* Stop CAM first */
 
-  regval = getreg32(LCD_CAM_CAM_CTRL1_REG);
-  regval &= ~LCD_CAM_CAM_START_M;
-  putreg32(regval, LCD_CAM_CAM_CTRL1_REG);
+  cam_ll_stop(priv->hw);
 
   /* Reset CAM module + AFIFO (match esp32-camera ll_cam_start) */
 
-  regval = getreg32(LCD_CAM_CAM_CTRL1_REG);
-  regval |= LCD_CAM_CAM_RESET_M;
-  putreg32(regval, LCD_CAM_CAM_CTRL1_REG);
-  regval &= ~LCD_CAM_CAM_RESET_M;
-  putreg32(regval, LCD_CAM_CAM_CTRL1_REG);
-
-  regval |= LCD_CAM_CAM_AFIFO_RESET_M;
-  putreg32(regval, LCD_CAM_CAM_CTRL1_REG);
-  regval &= ~LCD_CAM_CAM_AFIFO_RESET_M;
-  putreg32(regval, LCD_CAM_CAM_CTRL1_REG);
+  cam_ll_reset(priv->hw);
+  cam_ll_fifo_reset(priv->hw);
 
   /* Reset DMA channel */
 
@@ -733,10 +756,7 @@ static int esp32s3_cam_start_capture(struct imgdata_s *data,
 
   /* Re-set REC_DATA_BYTELEN after reset (reference does this) */
 
-  regval = getreg32(LCD_CAM_CAM_CTRL1_REG);
-  regval &= ~LCD_CAM_CAM_REC_DATA_BYTELEN_M;
-  regval |= ((ESP32S3_CAM_DMA_BUFLEN - 1) << LCD_CAM_CAM_REC_DATA_BYTELEN_S);
-  putreg32(regval, LCD_CAM_CAM_CTRL1_REG);
+  cam_ll_set_recv_data_bytelen(priv->hw, ESP32S3_CAM_DMA_BUFLEN - 1);
 
   /* Load DMA descriptors */
 
@@ -745,15 +765,7 @@ static int esp32s3_cam_start_capture(struct imgdata_s *data,
 
   /* Start capture */
 
-  regval = getreg32(LCD_CAM_CAM_CTRL1_REG);
-  regval |= LCD_CAM_CAM_START_M;
-  putreg32(regval, LCD_CAM_CAM_CTRL1_REG);
-
-  /* Update registers */
-
-  regval = getreg32(LCD_CAM_CAM_CTRL_REG);
-  regval |= LCD_CAM_CAM_UPDATE_REG_M;
-  putreg32(regval, LCD_CAM_CAM_CTRL_REG);
+  cam_ll_start(priv->hw);
 
   priv->capturing = true;
 
@@ -767,21 +779,35 @@ static int esp32s3_cam_start_capture(struct imgdata_s *data,
 static int esp32s3_cam_stop_capture(struct imgdata_s *data)
 {
   struct esp32s3_cam_s *priv = (struct esp32s3_cam_s *)data;
-  uint32_t regval;
+  irqstate_t flags;
 
-  /* Stop capture */
+  flags = spin_lock_irqsave(&priv->lock);
 
-  regval = getreg32(LCD_CAM_CAM_CTRL1_REG);
-  regval &= ~LCD_CAM_CAM_START_M;
-  putreg32(regval, LCD_CAM_CAM_CTRL1_REG);
-
-  regval = getreg32(LCD_CAM_CAM_CTRL_REG);
-  regval |= LCD_CAM_CAM_UPDATE_REG_M;
-  putreg32(regval, LCD_CAM_CAM_CTRL_REG);
+  /* Mark not capturing first so ISR won't process further VSYNCs */
 
   priv->capturing = false;
   priv->cb = NULL;
   priv->cb_arg = NULL;
+
+  /* Stop capture engine */
+
+  cam_ll_stop(priv->hw);
+
+  /* Reset CAM + AFIFO to fully quiesce hardware */
+
+  cam_ll_reset(priv->hw);
+  cam_ll_fifo_reset(priv->hw);
+
+  /* Reset DMA channel to abort any in-flight transfer */
+
+  esp32s3_dma_reset_channel(priv->dma_channel, false);
+
+  /* Clear any pending VSYNC interrupt */
+
+  cam_ll_clear_interrupt_status(priv->hw,
+                                LCD_CAM_CAM_VSYNC_INT_CLR_M);
+
+  spin_unlock_irqrestore(&priv->lock, flags);
 
   return OK;
 }
@@ -804,6 +830,10 @@ static int esp32s3_cam_stop_capture(struct imgdata_s *data)
 
 struct imgdata_s *esp32s3_cam_initialize(void)
 {
+  struct esp32s3_cam_s *priv = &g_cam_priv;
+
+  priv->hw = CAM_LL_GET_HW(0);
+
   /* Start XCLK output to sensor — must be running before
    * sensor I2C communication (e.g. gc0308_initialize).
    */
@@ -811,7 +841,7 @@ struct imgdata_s *esp32s3_cam_initialize(void)
   esp_configgpio(CONFIG_ESP32S3_CAM_XCLK_PIN, OUTPUT);
   esp_gpio_matrix_out(CONFIG_ESP32S3_CAM_XCLK_PIN,
                       CAM_CLK_IDX, false, false);
-  esp32s3_cam_enableclk();
+  esp32s3_cam_enableclk(priv);
 
-  return &g_cam_priv.data;
+  return &priv->data;
 }

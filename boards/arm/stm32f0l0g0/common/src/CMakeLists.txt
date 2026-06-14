@@ -26,5 +26,13 @@ if(CONFIG_ARCH_BOARD_COMMON)
     list(APPEND SRCS stm32_ssd1306.c)
   endif()
 
+  if(CONFIG_SENSORS_QENCODER)
+    list(APPEND SRCS board_qencoder.c)
+  endif()
+
+  if(CONFIG_PWM)
+    list(APPEND SRCS board_pwm.c)
+  endif()
+
 endif()
 target_sources(board PRIVATE ${SRCS})

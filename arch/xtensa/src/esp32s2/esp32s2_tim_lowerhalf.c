@@ -29,7 +29,7 @@
 #include <string.h>
 #include <assert.h>
 #include <errno.h>
-#include <debug.h>
+#include <nuttx/debug.h>
 #include <stdio.h>
 #include <stdint.h>
 
@@ -405,7 +405,7 @@ static int esp32s2_timer_settimeout(struct timer_lowerhalf_s *lower,
 
   /* Set the timeout */
 
-  ESP32S2_TIM_SETALRVL(priv->tim, (uint64_t)timeout);
+  ESP32S2_TIM_SETALRVL(priv->tim, timeout);
 
   return ret;
 }

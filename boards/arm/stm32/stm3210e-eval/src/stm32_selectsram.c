@@ -27,11 +27,12 @@
 #include <nuttx/config.h>
 
 #include <stdint.h>
-#include <debug.h>
+#include <nuttx/debug.h>
 
 #include "chip.h"
 #include "arm_internal.h"
 #include "stm32.h"
+#include <arch/board/board.h>
 #include "stm3210e-eval.h"
 
 #ifdef CONFIG_STM32_FSMC

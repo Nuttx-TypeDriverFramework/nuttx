@@ -148,7 +148,12 @@ static ssize_t part_read(FAR struct inode *inode, FAR unsigned char *buffer,
   FAR struct part_struct_s *dev = inode->i_private;
   FAR struct inode *parent = dev->parent;
 
-  if (start_sector + nsectors > dev->nsectors)
+  if (start_sector >= (blkcnt_t)dev->nsectors)
+    {
+      return 0;
+    }
+
+  if (start_sector + nsectors > (blkcnt_t)dev->nsectors)
     {
       nsectors = dev->nsectors - start_sector;
     }
@@ -172,7 +177,12 @@ static ssize_t part_write(FAR struct inode *inode,
   FAR struct part_struct_s *dev = inode->i_private;
   FAR struct inode *parent = dev->parent;
 
-  if (start_sector + nsectors > dev->nsectors)
+  if (start_sector >= (blkcnt_t)dev->nsectors)
+    {
+      return 0;
+    }
+
+  if (start_sector + nsectors > (blkcnt_t)dev->nsectors)
     {
       nsectors = dev->nsectors - start_sector;
     }
@@ -247,6 +257,11 @@ static int part_ioctl(FAR struct inode *inode, int cmd, unsigned long arg)
                 FAR struct mtd_protect_s *prot =
                   (FAR struct mtd_protect_s *)ptr_arg;
 
+                if (prot == NULL)
+                  {
+                    return -EINVAL;
+                  }
+
                 prot->startblock += dev->firstsector;
               }
 
@@ -264,9 +279,18 @@ static int part_ioctl(FAR struct inode *inode, int cmd, unsigned long arg)
                   {
                     FAR struct mtd_geometry_s *mgeo =
                       (FAR struct mtd_geometry_s *)ptr_arg;
-                    uint32_t blkper = mgeo->erasesize / mgeo->blocksize;
 
-                    mgeo->neraseblocks = dev->nsectors / blkper;
+                    if (mgeo != NULL && mgeo->blocksize != 0)
+                      {
+                        uint32_t blkper =
+                          mgeo->erasesize / mgeo->blocksize;
+
+                        if (blkper != 0)
+                          {
+                            mgeo->neraseblocks =
+                              dev->nsectors / blkper;
+                          }
+                      }
                   }
               }
           }

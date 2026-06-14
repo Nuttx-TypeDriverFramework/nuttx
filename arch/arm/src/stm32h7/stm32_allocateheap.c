@@ -32,7 +32,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <assert.h>
-#include <debug.h>
+#include <nuttx/debug.h>
 
 #include <nuttx/arch.h>
 #include <nuttx/board.h>
@@ -134,8 +134,41 @@ void up_allocate_kheap(void **heap_start, size_t *heap_size)
 void arm_addregion(void)
 {
   
-
-}
+#ifdef HAVE_DTCM
+  if (mm_regions < CONFIG_MM_REGIONS)
+    {
+      addregion (DTCM_START, DTCM_END - DTCM_START, "DTCM");
+      mm_regions++;
+    }
 #endif
 
+#ifdef CONFIG_STM32_FMC
+  stm32_fmc_init();
+#endif
+
+#ifdef BOARD_SDRAM1_SIZE
+  if (mm_regions < CONFIG_MM_REGIONS)
+    {
+      addregion (STM32_FMC_BANK5, BOARD_SDRAM1_SIZE, "SDRAM1");
+      mm_regions++;
+    }
+#endif
+
+#ifdef BOARD_SDRAM2_SIZE
+  if (mm_regions < CONFIG_MM_REGIONS)
+    {
+      addregion (STM32_FMC_BANK6, BOARD_SDRAM2_SIZE, "SDRAM2");
+      mm_regions++;
+    }
+#endif
+
+#ifdef CONFIG_ARCH_HAVE_HEAP2
+  if (mm_regions < CONFIG_MM_REGIONS)
+    {
+      addregion (CONFIG_HEAP2_BASE, CONFIG_HEAP2_SIZE, "HEAP2");
+      mm_regions++;
+    }
+#endif
+}
+#endif
 

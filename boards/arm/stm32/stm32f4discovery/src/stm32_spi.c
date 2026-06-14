@@ -29,7 +29,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <errno.h>
-#include <debug.h>
+#include <nuttx/debug.h>
 
 #include <nuttx/spi/spi.h>
 #include <arch/board/board.h>
@@ -75,6 +75,10 @@ void weak_function stm32_spidev_initialize(void)
 
 #if defined(CONFIG_STM32_SPI1) && defined(CONFIG_CL_MFRC522)
   stm32_configgpio(GPIO_CS_MFRC522);  /* MFRC522 chip select */
+#endif
+
+#if defined(CONFIG_STM32_SPI1) && defined(CONFIG_SENSORS_MT6816)
+  stm32_configgpio(GPIO_CS_MT6816);
 #endif
 
 #if defined(CONFIG_STM32_SPI2) && defined(CONFIG_SENSORS_MAX31855)
@@ -189,6 +193,13 @@ void stm32_spi1select(struct spi_dev_s *dev, uint32_t devid,
   if (devid == SPIDEV_ACCELEROMETER(0))
     {
       stm32_gpiowrite(GPIO_CS_MEMS, !selected);
+    }
+#endif
+
+#if defined (CONFIG_SENSORS_MT6816)
+  if (devid == SPIDEV_MAG_ENCODER(0))
+    {
+      stm32_gpiowrite(GPIO_CS_MT6816, !selected);
     }
 #endif
 

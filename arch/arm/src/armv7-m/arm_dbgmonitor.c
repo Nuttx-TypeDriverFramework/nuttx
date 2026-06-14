@@ -75,8 +75,8 @@
 
 #define KERNEL_GROUP_ID 0
 
-/* DebugMonitor æ–­ç‚¹è¯Šæ–­æ—¥å¿—é»˜è®¤å…³é—­ã€‚
- * éœ€è¦æ’æŸ¥æ–­ç‚¹/å•æ­¥/interrupt é—®é¢˜æ—¶ï¼ŒæŠŠ DBG_MON_LOG_ENABLE æ”¹æˆ 1 å³å¯ã€‚
+/* DebugMonitor ¶ÏµãÕï¶ÏÈÕÖ¾Ä¬ÈÏ¹Ø±Õ¡£
+ * ĞèÒªÅÅ²é¶Ïµã/µ¥²½/interrupt ÎÊÌâÊ±£¬°Ñ DBG_MON_LOG_ENABLE ¸Ä³É 1 ¼´¿É¡£
  */
 
 #ifndef DBG_MON_LOG_ENABLE
@@ -110,32 +110,32 @@ struct arm_step_state_s
   bool breakpoint_step_armed;
   int breakpoint_type;
   uintptr_t breakpoint_addr;
-  /* breakpoint step-over ä¼šè¯çš„æ‰€æœ‰è€…çº¿ç¨‹ã€‚HALTED é˜¶æ®µç”¨å®ƒæ¥åˆ¤æ–­å½“å‰
-   * è¿™æ¬¡ MON_STEP æ˜¯ä¸æ˜¯çœŸçš„å±äºè¿™æ¬¡ä¼šè¯çš„ç›®æ ‡çº¿ç¨‹ï¼ˆé¿å… IRQ æˆ–è¢«è°ƒåº¦
-   * åˆ‡åˆ°çš„å…¶å®ƒçº¿ç¨‹çš„ç¬¬ä¸€æ¡æŒ‡ä»¤è¢«é”™è®¤ä¸ºç›®æ ‡çº¿ç¨‹çš„ step å®Œæˆï¼‰ã€‚ */
+  /* breakpoint step-over »á»°µÄËùÓĞÕßÏß³Ì¡£HALTED ½×¶ÎÓÃËüÀ´ÅĞ¶Ïµ±Ç°
+   * Õâ´Î MON_STEP ÊÇ²»ÊÇÕæµÄÊôÓÚÕâ´Î»á»°µÄÄ¿±êÏß³Ì£¨±ÜÃâ IRQ »ò±»µ÷¶È
+   * ÇĞµ½µÄÆäËüÏß³ÌµÄµÚÒ»ÌõÖ¸Áî±»´íÈÏÎªÄ¿±êÏß³ÌµÄ step Íê³É£©¡£ */
   FAR struct tcb_s *breakpoint_tcb;
   bool explicit_step_requested;
   bool explicit_step_armed;
   bool explicit_step_window_frozen;
-  /* éç›®æ ‡çº¿ç¨‹ï¼ˆå¦‚ Debug Groupï¼‰å‘½ä¸­æ–­ç‚¹æ—¶æ‰§è¡Œé™é»˜è·¨è¶Šï¼š
-   * ä¸´æ—¶æ¢å¤åŸå§‹æŒ‡ä»¤ + hidden MONSTEPï¼Œè·¨è¶Šå®Œæˆåé‡æ–° patchï¼Œ
-   * å…¨ç¨‹ä¸æ¶ˆè´¹ T1 çš„ step-over ä¼šè¯ï¼Œä¹Ÿä¸å‘ä¸Šå±‚ä¸ŠæŠ¥ã€‚
-   * passthrough_addr/passthrough_original_insn ç‹¬ç«‹å­˜å‚¨ï¼Œ
-   * é¿å…ä¸ T1 ä¼šè¯çš„ breakpoint_addr äº’ç›¸æ±¡æŸ“ã€‚ */
+  /* ·ÇÄ¿±êÏß³Ì£¨Èç Debug Group£©ÃüÖĞ¶ÏµãÊ±Ö´ĞĞ¾²Ä¬¿çÔ½£º
+   * ÁÙÊ±»Ö¸´Ô­Ê¼Ö¸Áî + hidden MONSTEP£¬¿çÔ½Íê³ÉºóÖØĞÂ patch£¬
+   * È«³Ì²»Ïû·Ñ T1 µÄ step-over »á»°£¬Ò²²»ÏòÉÏ²ãÉÏ±¨¡£
+   * passthrough_addr/passthrough_original_insn ¶ÀÁ¢´æ´¢£¬
+   * ±ÜÃâÓë T1 »á»°µÄ breakpoint_addr »¥ÏàÎÛÈ¾¡£ */
   bool      passthrough_active;
-  uintptr_t passthrough_addr;          /* æœ¬æ¬¡ passthrough è¦è·¨è¶Šçš„æ–­ç‚¹åœ°å€ */
-  uint16_t  passthrough_original_insn; /* è½¯ä»¶æ–­ç‚¹å¯¹åº”çš„åŸå§‹ Thumb æŒ‡ä»¤ */
-  bool      passthrough_is_hwbp;       /* true = ç¡¬ä»¶æ–­ç‚¹è·¨è¶Š, false = è½¯ä»¶æ–­ç‚¹è·¨è¶Š */
+  uintptr_t passthrough_addr;          /* ±¾´Î passthrough Òª¿çÔ½µÄ¶ÏµãµØÖ· */
+  uint16_t  passthrough_original_insn; /* Èí¼ş¶Ïµã¶ÔÓ¦µÄÔ­Ê¼ Thumb Ö¸Áî */
+  bool      passthrough_is_hwbp;       /* true = Ó²¼ş¶Ïµã¿çÔ½, false = Èí¼ş¶Ïµã¿çÔ½ */
 };
 
-/* arm_breakpoint_step_complete() çš„ä¸‰æ€è¿”å›å€¼ï¼š
- *   STEP_COMPLETE_NONE     - å½“å‰æ²¡æœ‰ step-over ä¼šè¯ï¼Œæœ¬æ¬¡ HALTED ä¸å½’æˆ‘å¤„ç†ã€‚
- *   STEP_COMPLETE_HIDDEN   - hidden step-overï¼ˆT1 è·¨è¶Šæ–­ç‚¹ï¼‰å®Œæˆï¼Œä¸ä¸ŠæŠ¥ã€‚
- *   STEP_COMPLETE_EXPLICIT - ç”¨æˆ·æ˜¾å¼ stepï¼ˆexplicit_step_armed=Tï¼‰å®Œæˆï¼Œå¿…é¡»ä¸ŠæŠ¥ STEPPOINTã€‚
+/* arm_breakpoint_step_complete() µÄÈıÌ¬·µ»ØÖµ£º
+ *   STEP_COMPLETE_NONE     - µ±Ç°Ã»ÓĞ step-over »á»°£¬±¾´Î HALTED ²»¹éÎÒ´¦Àí¡£
+ *   STEP_COMPLETE_HIDDEN   - hidden step-over£¨T1 ¿çÔ½¶Ïµã£©Íê³É£¬²»ÉÏ±¨¡£
+ *   STEP_COMPLETE_EXPLICIT - ÓÃ»§ÏÔÊ½ step£¨explicit_step_armed=T£©Íê³É£¬±ØĞëÉÏ±¨ STEPPOINT¡£
  *
- * å¼•å…¥è¿™ä¸ªæšä¸¾æ˜¯ä¸ºäº†æ¶ˆé™¤"å…ˆæŠ“ explicit_step_armed å† memset"çš„éšå¼åè®®ï¼š
- * è°ƒç”¨æ–¹ä¸å†è¯» g_arm_step_state.explicit_step_armedï¼ˆmemset ä¹‹åæ°¸è¿œä¸º 0ï¼‰ï¼Œ
- * æ”¹ä¸ºæ ¹æ®è¿”å›çš„æšä¸¾å€¼é€‰æ‹©åŠ¨ä½œï¼ˆå‚è§ D-12 / I-5ï¼‰ã€‚
+ * ÒıÈëÕâ¸öÃ¶¾ÙÊÇÎªÁËÏû³ı"ÏÈ×¥ explicit_step_armed ÔÙ memset"µÄÒşÊ½Ğ­Òé£º
+ * µ÷ÓÃ·½²»ÔÙ¶Á g_arm_step_state.explicit_step_armed£¨memset Ö®ºóÓÀÔ¶Îª 0£©£¬
+ * ¸ÄÎª¸ù¾İ·µ»ØµÄÃ¶¾ÙÖµÑ¡Ôñ¶¯×÷£¨²Î¼û D-12 / I-5£©¡£
  */
 enum arm_step_complete_result_e
 {
@@ -144,9 +144,9 @@ enum arm_step_complete_result_e
   STEP_COMPLETE_EXPLICIT,
 };
 
-/* GDB å¼‚æ­¥ interruptï¼ˆCtrl-Cï¼‰å›è°ƒç­¾åã€‚
- * å½“å‰ DebugMonitor å¼‚å¸¸ç°åœºå¯é€šè¿‡ arm_dbgmonitor_get_context() è¯»å–ï¼›
- * arg æ˜¯ stub æ³¨å†Œæ—¶ä¼ å…¥çš„ä¸é€æ˜ä¸Šä¸‹æ–‡ã€‚
+/* GDB Òì²½ interrupt£¨Ctrl-C£©»Øµ÷Ç©Ãû¡£
+ * µ±Ç° DebugMonitor Òì³£ÏÖ³¡¿ÉÍ¨¹ı arm_dbgmonitor_get_context() ¶ÁÈ¡£»
+ * arg ÊÇ stub ×¢²áÊ±´«ÈëµÄ²»Í¸Ã÷ÉÏÏÂÎÄ¡£
  */
 
 typedef CODE void (*arm_interrupt_callback_t)(FAR void *arg);
@@ -161,16 +161,16 @@ static FAR struct tcb_s *g_arm_dbgmonitor_stopped_tcb;
 static FAR struct task_group_s *g_arm_dbgmonitor_debug_group;
 static FAR void *g_arm_dbgmonitor_context[CONFIG_SMP_NCPUS];
 
-/* GDB å¼‚æ­¥ interrupt çŠ¶æ€ã€‚è¯¦è§ I-11ï¼ˆstate_machine.md ç¬¬ 8 èŠ‚ï¼‰ã€‚
- * - é€šè¿‡ arm_dbgmonitor_request_interrupt() ç½®ä½ + set DEMCR.MONPENDï¼›
- * - arm_dbgmonitor() æœ«å°¾çš„ Branch D åœ¨ç¡®è®¤å½“å‰çº¿ç¨‹æ˜¯åˆæ³•ç”¨æˆ·çº¿ç¨‹
- *   ï¼ˆé IRQã€é idleã€é KernelGroupã€é DebugGroupï¼‰æ—¶æ¶ˆè´¹ä¸€æ¬¡ï¼›
- * - Branch D å®ˆå«ä¸å‘½ä¸­æ—¶**ä¸é‡ pend** MONPENDï¼ˆDemMon ä¼˜å…ˆçº§ 16 é«˜äº
- *   PendSV/SysTick çš„ 0xFFï¼Œåœ¨ IRQ è·¯å¾„ä¸Šç´§å¯†é‡ pend ä¼šé¥¿æ­»è°ƒåº¦å™¨ï¼‰ï¼›
- * - æ”¹ä¸ºç”± arm_dbgmonitor_on_context_switch() åœ¨æ¯æ¬¡è°ƒåº¦å°¾éƒ¨ä¸»åŠ¨è¡¥å‘ï¼š
- *   åªè¦ incoming tcb æ˜¯åˆæ³•ç”¨æˆ·çº¿ç¨‹ï¼Œå°±é‡æ–° set MONPENDï¼Œç”±å¼‚å¸¸è¿”å›
- *   åˆ° thread mode æ—¶ç¡¬ä»¶æŠ•é€’ã€‚è¿™æ ·æŠŠ"ä½•æ—¶å‘½ä¸­"ä»éšæœºå˜æˆç¡®å®š
- *   (â‰¤ ä¸€ä¸ª SysTick)ï¼Œä¸”ä¸ä¼šæŠ¢å  PendSV/SysTickã€‚
+/* GDB Òì²½ interrupt ×´Ì¬¡£Ïê¼û I-11£¨state_machine.md µÚ 8 ½Ú£©¡£
+ * - Í¨¹ı arm_dbgmonitor_request_interrupt() ÖÃÎ» + set DEMCR.MONPEND£»
+ * - arm_dbgmonitor() Ä©Î²µÄ Branch D ÔÚÈ·ÈÏµ±Ç°Ïß³ÌÊÇºÏ·¨ÓÃ»§Ïß³Ì
+ *   £¨·Ç IRQ¡¢·Ç idle¡¢·Ç KernelGroup¡¢·Ç DebugGroup£©Ê±Ïû·ÑÒ»´Î£»
+ * - Branch D ÊØÎÀ²»ÃüÖĞÊ±**²»ÖØ pend** MONPEND£¨DemMon ÓÅÏÈ¼¶ 16 ¸ßÓÚ
+ *   PendSV/SysTick µÄ 0xFF£¬ÔÚ IRQ Â·¾¶ÉÏ½ôÃÜÖØ pend »á¶öËÀµ÷¶ÈÆ÷£©£»
+ * - ¸ÄÎªÓÉ arm_dbgmonitor_on_context_switch() ÔÚÃ¿´Îµ÷¶ÈÎ²²¿Ö÷¶¯²¹·¢£º
+ *   Ö»Òª incoming tcb ÊÇºÏ·¨ÓÃ»§Ïß³Ì£¬¾ÍÖØĞÂ set MONPEND£¬ÓÉÒì³£·µ»Ø
+ *   µ½ thread mode Ê±Ó²¼şÍ¶µİ¡£ÕâÑù°Ñ"ºÎÊ±ÃüÖĞ"´ÓËæ»ú±ä³ÉÈ·¶¨
+ *   (¡Ü Ò»¸ö SysTick)£¬ÇÒ²»»áÇÀÕ¼ PendSV/SysTick¡£
  */
 
 static volatile bool g_arm_dbgmonitor_interrupt_pending;
@@ -252,8 +252,8 @@ static int arm_watchpoint_add(int type, uint32_t addr, size_t size)
 {
   uint32_t num = ARM_DWT_NUM();
 
-  // DWT watchpoint çš„æ€è·¯æ¯”è¾ƒç›´æ¥ï¼šæ‰¾ä¸€ä¸ªç©ºæ§½ï¼ŒæŠŠè®¿é—®ç±»å‹å’Œåœ°å€å†™è¿›å»ã€‚
-  // çœŸæ­£è§¦å‘æ—¶ï¼Œç¡¬ä»¶ä¼šæŠŠ MATCHED ä½ç½®èµ·æ¥ï¼ŒDebugMonitor å†å›æ¥æ‰«ææ˜¯å“ªä¸€ä¸ªæ§½å‘½ä¸­äº†ã€‚
+  // DWT watchpoint µÄË¼Â·±È½ÏÖ±½Ó£ºÕÒÒ»¸ö¿Õ²Û£¬°Ñ·ÃÎÊÀàĞÍºÍµØÖ·Ğ´½øÈ¥¡£
+  // ÕæÕı´¥·¢Ê±£¬Ó²¼ş»á°Ñ MATCHED Î»ÖÃÆğÀ´£¬DebugMonitor ÔÙ»ØÀ´É¨ÃèÊÇÄÄÒ»¸ö²ÛÃüÖĞÁË¡£
   uint32_t i;
 
   for (i = 0; i < num; i++)
@@ -368,8 +368,8 @@ static void arm_watchpoint_match(void)
 {
   uint32_t num = ARM_DWT_NUM();
 
-  // watchpoint è§¦å‘åï¼Œå…ˆä» DWT æ§½é‡Œæ‰¾å‡ºå“ªä¸€ä¸ª comparator å‘½ä¸­äº†ã€‚
-  // ç„¶åå†å›åˆ° g_arm_debug[] é‡Œæ‰¾åˆ°å¯¹åº”çš„å›è°ƒå¹¶é€šçŸ¥ä¸Šå±‚ã€‚
+  // watchpoint ´¥·¢ºó£¬ÏÈ´Ó DWT ²ÛÀïÕÒ³öÄÄÒ»¸ö comparator ÃüÖĞÁË¡£
+  // È»ºóÔÙ»Øµ½ g_arm_debug[] ÀïÕÒµ½¶ÔÓ¦µÄ»Øµ÷²¢Í¨ÖªÉÏ²ã¡£
   uint32_t addr = 0;
   uint32_t i;
   int type = 0;
@@ -441,8 +441,8 @@ static int arm_breakpoint_add(uintptr_t addr)
   uint32_t revision = ARM_FPB_REVISION();
   DBG_MON_LOG("arm_breakpoint_add: addr=%p revision=%u\n",
               (void *)addr, revision);
-  // ç¡¬ä»¶æ–­ç‚¹æœ¬è´¨ä¸Šå°±æ˜¯å¾€ FPB comparator é‡Œå†™ä¸€ä¸ªåœ°å€åŒ¹é…é¡¹ã€‚
-  // rev0 å’Œåç»­ç‰ˆæœ¬çš„ç¼–ç æ–¹å¼ç•¥æœ‰ä¸åŒï¼Œæ‰€ä»¥è¿™é‡Œè¦å…ˆæŒ‰ç‰ˆæœ¬æ‹¼å‡ºå¯„å­˜å™¨å€¼ã€‚
+  // Ó²¼ş¶Ïµã±¾ÖÊÉÏ¾ÍÊÇÍù FPB comparator ÀïĞ´Ò»¸öµØÖ·Æ¥ÅäÏî¡£
+  // rev0 ºÍºóĞø°æ±¾µÄ±àÂë·½Ê½ÂÔÓĞ²»Í¬£¬ËùÒÔÕâÀïÒªÏÈ°´°æ±¾Æ´³ö¼Ä´æÆ÷Öµ¡£
   uint32_t num = ARM_FPB_NUM();
   uint32_t fpb_comp;
   uint32_t replace;
@@ -466,15 +466,15 @@ static int arm_breakpoint_add(uintptr_t addr)
 
       if (comp == fpb_comp)
         {
-          return 0; // å·²ç»è®¾ç½®è¿‡åŒä¸€ä¸ª comparator äº†ã€‚
+          return 0; // ÒÑ¾­ÉèÖÃ¹ıÍ¬Ò»¸ö comparator ÁË¡£
         }
       else if (comp & FPB_COMP0_ENABLE_MASK)
         {
-          continue; // è¿™ä¸ª comparator å·²è¢«å ç”¨ï¼Œç»§ç»­æ‰¾ä¸‹ä¸€ä¸ªæ§½ã€‚
+          continue; // Õâ¸ö comparator ÒÑ±»Õ¼ÓÃ£¬¼ÌĞøÕÒÏÂÒ»¸ö²Û¡£
         }
       else
         {
-          putreg32(fpb_comp, FPB_COMP0 + i * 4); // æ‰¾åˆ°ç©ºæ§½åç›´æ¥å†™å…¥ã€‚
+          putreg32(fpb_comp, FPB_COMP0 + i * 4); // ÕÒµ½¿Õ²ÛºóÖ±½ÓĞ´Èë¡£
           return 0;
         }
     }
@@ -539,8 +539,8 @@ static void arm_breakpoint_match(uint32_t pc)
 {
   uint32_t i;
 
-  // è¿™æ˜¯æœ€æœ´ç´ çš„â€œç¡¬ä»¶æ–­ç‚¹å‘½ä¸­é€šçŸ¥â€è·¯å¾„ã€‚
-  // å¦‚æœå½“å‰ BKPT äº‹ä»¶æ²¡æœ‰è¢« step-over é€»è¾‘æ¥ç®¡ï¼Œå°±å›åˆ° g_arm_debug[] é‡Œæ‰¾å¯¹åº”æ–­ç‚¹å¹¶é€šçŸ¥ä¸Šå±‚ã€‚
+  // ÕâÊÇ×îÆÓËØµÄ¡°Ó²¼ş¶ÏµãÃüÖĞÍ¨Öª¡±Â·¾¶¡£
+  // Èç¹ûµ±Ç° BKPT ÊÂ¼şÃ»ÓĞ±» step-over Âß¼­½Ó¹Ü£¬¾Í»Øµ½ g_arm_debug[] ÀïÕÒ¶ÔÓ¦¶Ïµã²¢Í¨ÖªÉÏ²ã¡£
   for (i = 0; i < ARM_DEBUG_MAX; i++)
     {
       if (g_arm_debug[i].type == DEBUGPOINT_BREAKPOINT &&
@@ -677,8 +677,8 @@ FAR struct task_group_s *arm_dbgmonitor_get_debug_group(void)
  * Name: arm_dbgmonitor_set_interrupt_callback
  *
  * Description:
- *   æ³¨å†Œ GDB å¼‚æ­¥ interrupt å‘½ä¸­æ—¶çš„å›è°ƒã€‚stub åœ¨ initialize æ—¶è°ƒç”¨ã€‚
- *   ä¼  NULL è§£é™¤æ³¨å†Œã€‚
+ *   ×¢²á GDB Òì²½ interrupt ÃüÖĞÊ±µÄ»Øµ÷¡£stub ÔÚ initialize Ê±µ÷ÓÃ¡£
+ *   ´« NULL ½â³ı×¢²á¡£
  ****************************************************************************/
 
 void arm_dbgmonitor_set_interrupt_callback(arm_interrupt_callback_t cb,
@@ -694,8 +694,8 @@ void arm_dbgmonitor_set_interrupt_callback(arm_interrupt_callback_t cb,
  * Name: arm_dbgmonitor_request_interrupt
  *
  * Description:
- *   è¯·æ±‚å¼‚æ­¥ interruptï¼šset flag + set DEMCR.MONPEND è®© DemMon åœ¨ä¸‹æ¬¡åˆé€‚
- *   æ—¶æœºè§¦å‘ã€‚å‘½ä¸­æ¡ä»¶è§ä¸å˜å¼ I-11ã€‚
+ *   ÇëÇóÒì²½ interrupt£ºset flag + set DEMCR.MONPEND ÈÃ DemMon ÔÚÏÂ´ÎºÏÊÊ
+ *   Ê±»ú´¥·¢¡£ÃüÖĞÌõ¼ş¼û²»±äÊ½ I-11¡£
  ****************************************************************************/
 
 void arm_dbgmonitor_request_interrupt(void)
@@ -710,9 +710,9 @@ void arm_dbgmonitor_request_interrupt(void)
  * Name: arm_dbgmonitor_clear_interrupt
  *
  * Description:
- *   æ¸…é™¤ pending çš„ interrupt è¯·æ±‚ï¼ˆdetach / å‘½ä¸­ callback ä¹‹åç”± stub è°ƒï¼Œ
- *   æˆ– stub ä¸»åŠ¨æ’¤é”€ ctrl-cï¼‰ã€‚æ³¨æ„ï¼šä¸æ¸… DEMCR.MONPENDï¼ˆç¡¬ä»¶å·²è‡ªåŠ¨æ¸…ï¼Œ
- *   æˆ–æœ¬æ¥å°±è¦ç”±ä¸‹æ¬¡ DemMon è‡ªç„¶æ¶ˆè´¹ï¼‰ã€‚
+ *   Çå³ı pending µÄ interrupt ÇëÇó£¨detach / ÃüÖĞ callback Ö®ºóÓÉ stub µ÷£¬
+ *   »ò stub Ö÷¶¯³·Ïú ctrl-c£©¡£×¢Òâ£º²»Çå DEMCR.MONPEND£¨Ó²¼şÒÑ×Ô¶¯Çå£¬
+ *   »ò±¾À´¾ÍÒªÓÉÏÂ´Î DemMon ×ÔÈ»Ïû·Ñ£©¡£
  ****************************************************************************/
 
 void arm_dbgmonitor_clear_interrupt(void)
@@ -728,14 +728,14 @@ static FAR volatile uint16_t *arm_swbreakpoint_ptr(uintptr_t addr)
   return (FAR volatile uint16_t *)addr;
 }
 
-/* Cortex-M7 æœ‰ç‹¬ç«‹çš„ I-Cache å’Œ D-Cacheï¼ˆHarvard ç»“æ„ï¼‰ã€‚
- * å¯¹æŒ‡ä»¤å†…å­˜çš„å†™å…¥åªè¿› D-Cacheï¼›I-Cache ä»ç„¶ç¼“å­˜æ—§æŒ‡ä»¤ï¼Œå¯¼è‡´ BKPT å†™å…¥å
- * CPU ä¾ç„¶å–æŒ‡å‘½ä¸­æ—§å€¼ï¼Œè½¯ä»¶æ–­ç‚¹æ°¸è¿œä¸ä¼šè§¦å‘ã€‚
- * æ­£ç¡®çš„åºåˆ—ï¼š
- *   1. å†™æŒ‡ä»¤å†…å­˜ï¼ˆD-sideï¼‰
- *   2. up_clean_dcache  â†’ æŠŠè„ D-Cache è¡Œåˆ·åˆ°ä¸»å­˜
- *   3. up_invalidate_icache â†’ ä½¿å¯¹åº” I-Cache è¡Œå¤±æ•ˆï¼Œä¸‹æ¬¡å–æŒ‡ä»ä¸»å­˜è·å–
- *   4. DSB + ISB        â†’ ç¡®ä¿æµæ°´çº¿åˆ·æ–°
+/* Cortex-M7 ÓĞ¶ÀÁ¢µÄ I-Cache ºÍ D-Cache£¨Harvard ½á¹¹£©¡£
+ * ¶ÔÖ¸ÁîÄÚ´æµÄĞ´ÈëÖ»½ø D-Cache£»I-Cache ÈÔÈ»»º´æ¾ÉÖ¸Áî£¬µ¼ÖÂ BKPT Ğ´Èëºó
+ * CPU ÒÀÈ»È¡Ö¸ÃüÖĞ¾ÉÖµ£¬Èí¼ş¶ÏµãÓÀÔ¶²»»á´¥·¢¡£
+ * ÕıÈ·µÄĞòÁĞ£º
+ *   1. Ğ´Ö¸ÁîÄÚ´æ£¨D-side£©
+ *   2. up_clean_dcache  ¡ú °ÑÔà D-Cache ĞĞË¢µ½Ö÷´æ
+ *   3. up_invalidate_icache ¡ú Ê¹¶ÔÓ¦ I-Cache ĞĞÊ§Ğ§£¬ÏÂ´ÎÈ¡Ö¸´ÓÖ÷´æ»ñÈ¡
+ *   4. DSB + ISB        ¡ú È·±£Á÷Ë®ÏßË¢ĞÂ
  */
 static void arm_swbreakpoint_sync_cache(uintptr_t addr)
 {
@@ -749,7 +749,7 @@ static void arm_swbreakpoint_sync_cache(uintptr_t addr)
 static int arm_swbreakpoint_add(uintptr_t addr, uint16_t *original_insn)
 {
   FAR volatile uint16_t *insn;
-  // è½¯ä»¶æ–­ç‚¹çš„åº•å±‚åŠ¨ä½œå°±æ˜¯ï¼šå…ˆä¿å­˜åŸå§‹ Thumb æŒ‡ä»¤ï¼Œå†æŠŠè¯¥åœ°å€æ”¹å†™æˆ BKPTã€‚
+  // Èí¼ş¶ÏµãµÄµ×²ã¶¯×÷¾ÍÊÇ£ºÏÈ±£´æÔ­Ê¼ Thumb Ö¸Áî£¬ÔÙ°Ñ¸ÃµØÖ·¸ÄĞ´³É BKPT¡£
   if (original_insn == NULL)
     {
       return -EINVAL;
@@ -778,8 +778,8 @@ static FAR struct arm_debug_s *arm_find_debugpoint(int type, FAR void *addr,
 {
   uint32_t i;
 
-  // g_arm_debug[] æ˜¯æ‰€æœ‰ debugpoint çš„è½¯ä»¶ç™»è®°è¡¨ã€‚
-  // ä¸ç®¡åº•å±‚æ˜¯ FPBã€DWT è¿˜æ˜¯å†…å­˜é‡Œçš„ BKPTï¼Œæœ€ç»ˆéƒ½è¦å›åˆ°è¿™é‡Œæ‰¾å…ƒä¿¡æ¯å’Œå›è°ƒã€‚
+  // g_arm_debug[] ÊÇËùÓĞ debugpoint µÄÈí¼şµÇ¼Ç±í¡£
+  // ²»¹Üµ×²ãÊÇ FPB¡¢DWT »¹ÊÇÄÚ´æÀïµÄ BKPT£¬×îÖÕ¶¼Òª»Øµ½ÕâÀïÕÒÔªĞÅÏ¢ºÍ»Øµ÷¡£
   for (i = 0; i < ARM_DEBUG_MAX; i++)
     {
       if (g_arm_debug[i].type == type &&
@@ -825,7 +825,7 @@ static bool arm_has_steppoint(void)
 
 static bool arm_breakpoint_step_match(int type, uintptr_t addr)
 {
-  // BKPT/HALTED å›æ¥æ—¶ï¼Œåªè¦ç±»å‹å’Œåœ°å€ä¸€è‡´ï¼Œå°±ç®—åŒä¸€è½®å…¨å±€ step-overã€‚
+  // BKPT/HALTED »ØÀ´Ê±£¬Ö»ÒªÀàĞÍºÍµØÖ·Ò»ÖÂ£¬¾ÍËãÍ¬Ò»ÂÖÈ«¾Ö step-over¡£
   return g_arm_step_state.breakpoint_active &&
          g_arm_step_state.breakpoint_type == type &&
          g_arm_step_state.breakpoint_addr == (addr & ~((uintptr_t)0x1));
@@ -834,19 +834,19 @@ static bool arm_breakpoint_step_match(int type, uintptr_t addr)
 static void arm_breakpoint_step_begin(int type, uintptr_t addr,
                                       FAR struct tcb_s *owner)
 {
-  // ä»è¿™é‡Œå¼€å§‹ï¼Œåç»­çš„ resume / HALTED éƒ½å›´ç»•è¿™æ¬¡å…¨å±€æ–­ç‚¹ step-over ä¼šè¯å±•å¼€ã€‚
+  // ´ÓÕâÀï¿ªÊ¼£¬ºóĞøµÄ resume / HALTED ¶¼Î§ÈÆÕâ´ÎÈ«¾Ö¶Ïµã step-over »á»°Õ¹¿ª¡£
   g_arm_step_state.breakpoint_active = true;
   g_arm_step_state.breakpoint_step_armed = false;
   g_arm_step_state.breakpoint_type = type;
   g_arm_step_state.breakpoint_addr = addr & ~((uintptr_t)0x1);
-  // è®°å½•æ‰€æœ‰è€…ï¼šHALTED æ—¶ç”¨å®ƒåˆ¤æ–­è¿™æ¬¡ step å®Œæˆæ˜¯å¦çœŸçš„å±äºæœ¬ä¼šè¯ç›®æ ‡çº¿ç¨‹ã€‚
+  // ¼ÇÂ¼ËùÓĞÕß£ºHALTED Ê±ÓÃËüÅĞ¶ÏÕâ´Î step Íê³ÉÊÇ·ñÕæµÄÊôÓÚ±¾»á»°Ä¿±êÏß³Ì¡£
   g_arm_step_state.breakpoint_tcb = owner;
 }
 
-/* åˆ¤æ–­å½“å‰ DebugMonitor æ˜¯ä¸æ˜¯åœ¨ IRQ ä¸Šä¸‹æ–‡é‡Œè¢«è¿›å…¥çš„ï¼ˆå³è¢«ä¸­æ–­çš„ä»£ç æœ¬èº«
- * å·²ç»åœ¨æŸä¸ªå¼‚å¸¸é‡Œï¼‰ã€‚HALTED æ—¶å¦‚æœ IPSR éé›¶ï¼Œè¯´æ˜è¿™æ¬¡ step å®Œæˆä¸æ˜¯
- * æ¥è‡ªè¢«è°ƒè¯•çº¿ç¨‹çš„ thread mode æ‰§è¡Œï¼Œå¿…é¡»å½“æˆ"è™šå‡ step"å¤„ç†ï¼Œå¦åˆ™ä¼šæŠŠ
- * IRQ Handler é‡Œè°ƒç”¨ memcpy ç­‰ patch å‡½æ•°è¯¯å½“æˆç›®æ ‡çº¿ç¨‹çš„ step å®Œæˆã€‚
+/* ÅĞ¶Ïµ±Ç° DebugMonitor ÊÇ²»ÊÇÔÚ IRQ ÉÏÏÂÎÄÀï±»½øÈëµÄ£¨¼´±»ÖĞ¶ÏµÄ´úÂë±¾Éí
+ * ÒÑ¾­ÔÚÄ³¸öÒì³£Àï£©¡£HALTED Ê±Èç¹û IPSR ·ÇÁã£¬ËµÃ÷Õâ´Î step Íê³É²»ÊÇ
+ * À´×Ô±»µ÷ÊÔÏß³ÌµÄ thread mode Ö´ĞĞ£¬±ØĞëµ±³É"Ğé¼Ù step"´¦Àí£¬·ñÔò»á°Ñ
+ * IRQ Handler Àïµ÷ÓÃ memcpy µÈ patch º¯ÊıÎóµ±³ÉÄ¿±êÏß³ÌµÄ step Íê³É¡£
  */
 static inline bool arm_dbgmonitor_in_irq_context(FAR uint32_t *regs)
 {
@@ -857,7 +857,7 @@ static int arm_breakpoint_step_arm_resume(void)
 {
   int ret;
 
-  // ç”¨æˆ·æ˜¾å¼è¦æ±‚ stepï¼Œå°±è½¬æˆ explicit stepï¼›å¦åˆ™åªå¼€ hidden step è·¨è¿‡æ–­ç‚¹æœ¬èº«ã€‚
+  // ÓÃ»§ÏÔÊ½ÒªÇó step£¬¾Í×ª³É explicit step£»·ñÔòÖ»¿ª hidden step ¿ç¹ı¶Ïµã±¾Éí¡£
   if (g_arm_step_state.explicit_step_requested)
     {
       ret = arm_dbgmonitor_step_arm();
@@ -872,7 +872,7 @@ static int arm_breakpoint_step_arm_resume(void)
       return ret;
     }
 
-  g_arm_step_state.breakpoint_step_armed = true; // è®°å½•è¿™æ¬¡ step-over å·²ç»çœŸæ­£æ‰“å¼€äº† MONSTEPã€‚
+  g_arm_step_state.breakpoint_step_armed = true; // ¼ÇÂ¼Õâ´Î step-over ÒÑ¾­ÕæÕı´ò¿ªÁË MONSTEP¡£
   return 0;
 }
 
@@ -880,13 +880,13 @@ static void arm_breakpoint_step_remove_state(int type, uintptr_t addr)
 {
   addr &= ~((uintptr_t)0x1);
 
-  // å¦‚æœç”¨æˆ·åœ¨ step-over è¿‡ç¨‹ä¸­åˆ æ‰è¿™ä¸ªæ–­ç‚¹ï¼Œä¼šè¯ä¹Ÿå¿…é¡»ä¸€èµ·ä½œåºŸã€‚
+  // Èç¹ûÓÃ»§ÔÚ step-over ¹ı³ÌÖĞÉ¾µôÕâ¸ö¶Ïµã£¬»á»°Ò²±ØĞëÒ»Æğ×÷·Ï¡£
   if (g_arm_step_state.breakpoint_active && g_arm_step_state.breakpoint_type == type &&
       g_arm_step_state.breakpoint_addr == addr)
     {
       if (g_arm_step_state.breakpoint_step_armed)
         {
-          arm_monstep_enable(false); // é¿å…åé¢å¸¦ç€æ—§çš„ MONSTEP çŠ¶æ€ç»§ç»­è·‘ã€‚
+          arm_monstep_enable(false); // ±ÜÃâºóÃæ´ø×Å¾ÉµÄ MONSTEP ×´Ì¬¼ÌĞøÅÜ¡£
         }
 
       memset(&g_arm_step_state, 0, sizeof(g_arm_step_state));
@@ -898,7 +898,7 @@ static int arm_dbgmonitor_step_arm(void)
 {
   int ret;
 
-  // åˆ°è¿™é‡Œæ‰è¯´æ˜å†…æ ¸å·²ç»ç¡®å®šä¸‹ä¸€æ¬¡çœŸæ­£æ¢å¤æ‰§è¡Œçš„ä¸Šä¸‹æ–‡è¦æ¥ç®¡è¿™æ¬¡å…¨å±€ stepã€‚
+  // µ½ÕâÀï²ÅËµÃ÷ÄÚºËÒÑ¾­È·¶¨ÏÂÒ»´ÎÕæÕı»Ö¸´Ö´ĞĞµÄÉÏÏÂÎÄÒª½Ó¹ÜÕâ´ÎÈ«¾Ö step¡£
   ret = arm_monstep_enable(true);
   if (ret < 0)
     {
@@ -925,17 +925,17 @@ static void arm_dbgmonitor_step_disarm(void)
   g_arm_step_state.breakpoint_type = -1;
 }
 
-/* åˆ¤æ–­å½“å‰ BKPT å‘½ä¸­æ˜¯ä¸æ˜¯"éç›®æ ‡"åœºæ™¯ï¼Œå¿…é¡»èµ° passthrough é™é»˜è·¨è¶Šã€‚
- * ä¸‰ç§æƒ…å†µéƒ½è§†ä¸ºéç›®æ ‡ï¼š
- *   1. å‘½ä¸­å‘ç”Ÿåœ¨ IRQ/å¼‚å¸¸ä¸Šä¸‹æ–‡å†…ï¼ˆè¢«ä¸­æ–­çš„ä»£ç ç¢°åˆ°äº† patch å‡½æ•°ï¼Œ
- *      æ­¤æ—¶è·Ÿ"å“ªä¸ªçº¿ç¨‹"æ— å…³ï¼Œç»ä¸èƒ½æ¶ˆè´¹ T1 çš„ step-over ä¼šè¯ï¼‰ã€‚
- *   2. å·²æœ‰è°ƒè¯•åœæ­¢çº¿ç¨‹ stopped_tcbï¼Œä¸”å½“å‰å¹¶é stopped_tcb è‡ªå·±
- *      ï¼ˆè°ƒåº¦åˆ‡åˆ°å¦ä¸€ä¸ªéç›®æ ‡çº¿ç¨‹ï¼Œå¯èƒ½æ˜¯ Debug Group/Kernelï¼Œä¹Ÿ
- *      å¯èƒ½æ˜¯æŸä¸ªæœªå®Œæˆ freeze çš„æ™®é€šçº¿ç¨‹ï¼‰ã€‚
- *   3. å½“å‰çº¿ç¨‹å±äº KernelGroup æˆ– Debug Groupï¼ˆè¿™ä¸¤ç±»çº¿ç¨‹ä»è®¾è®¡
- *      ä¸Šå°±ä¸è¢«å†»ç»“ï¼Œå¿…é¡»æ— å£°è·¨è¶Šï¼‰ã€‚
- * æ³¨æ„ï¼šç¬¬ä¸€æ¬¡å‘½ä¸­ä¸” stopped_tcb==NULL && !in_irq && current æ˜¯æ™®é€š
- * çº¿ç¨‹æ—¶ï¼Œä»èµ°æ­£å¸¸è·¯å¾„å»ºç«‹ä¼šè¯å¹¶ä¸ŠæŠ¥ä¸Šå±‚ã€‚
+/* ÅĞ¶Ïµ±Ç° BKPT ÃüÖĞÊÇ²»ÊÇ"·ÇÄ¿±ê"³¡¾°£¬±ØĞë×ß passthrough ¾²Ä¬¿çÔ½¡£
+ * ÈıÖÖÇé¿ö¶¼ÊÓÎª·ÇÄ¿±ê£º
+ *   1. ÃüÖĞ·¢ÉúÔÚ IRQ/Òì³£ÉÏÏÂÎÄÄÚ£¨±»ÖĞ¶ÏµÄ´úÂëÅöµ½ÁË patch º¯Êı£¬
+ *      ´ËÊ±¸ú"ÄÄ¸öÏß³Ì"ÎŞ¹Ø£¬¾ø²»ÄÜÏû·Ñ T1 µÄ step-over »á»°£©¡£
+ *   2. ÒÑÓĞµ÷ÊÔÍ£Ö¹Ïß³Ì stopped_tcb£¬ÇÒµ±Ç°²¢·Ç stopped_tcb ×Ô¼º
+ *      £¨µ÷¶ÈÇĞµ½ÁíÒ»¸ö·ÇÄ¿±êÏß³Ì£¬¿ÉÄÜÊÇ Debug Group/Kernel£¬Ò²
+ *      ¿ÉÄÜÊÇÄ³¸öÎ´Íê³É freeze µÄÆÕÍ¨Ïß³Ì£©¡£
+ *   3. µ±Ç°Ïß³ÌÊôÓÚ KernelGroup »ò Debug Group£¨ÕâÁ½ÀàÏß³Ì´ÓÉè¼Æ
+ *      ÉÏ¾Í²»±»¶³½á£¬±ØĞëÎŞÉù¿çÔ½£©¡£
+ * ×¢Òâ£ºµÚÒ»´ÎÃüÖĞÇÒ stopped_tcb==NULL && !in_irq && current ÊÇÆÕÍ¨
+ * Ïß³ÌÊ±£¬ÈÔ×ßÕı³£Â·¾¶½¨Á¢»á»°²¢ÉÏ±¨ÉÏ²ã¡£
  */
 static bool arm_dbgmonitor_should_passthrough(FAR struct tcb_s *current,
                                               bool in_irq)
@@ -976,7 +976,7 @@ static bool arm_swbreakpoint_resume_match(uint32_t pc,
   FAR struct tcb_s *current;
   int ret;
 
-  // è¿™é‡Œå¤„ç†"åŒä¸€ä¸ªè½¯ä»¶æ–­ç‚¹ç¬¬äºŒæ¬¡è¿›å…¥ DebugMonitor"çš„åœºæ™¯ã€‚
+  // ÕâÀï´¦Àí"Í¬Ò»¸öÈí¼ş¶ÏµãµÚ¶ş´Î½øÈë DebugMonitor"µÄ³¡¾°¡£
   if (!arm_breakpoint_step_match(DEBUGPOINT_SWBREAKPOINT, pc))
     {
       return false;
@@ -988,10 +988,10 @@ static bool arm_swbreakpoint_resume_match(uint32_t pc,
       return false;
     }
 
-  // æ£€æŸ¥å½“å‰çº¿ç¨‹æ˜¯å¦ä¸ºè°ƒè¯•ç›®æ ‡ã€‚
-  // è‹¥æ˜¯éç›®æ ‡çº¿ç¨‹å‘½ä¸­äº†å¤„äº step-over ä¼šè¯ä¸­çš„æ–­ç‚¹ï¼ˆåŒ…æ‹¬ IRQ æŠ¢å 
-  // ä¸Šä¸‹æ–‡ï¼‰ï¼Œæ‰§è¡Œé™é»˜è·¨è¶Šï¼šæ¢å¤åŸå§‹æŒ‡ä»¤ + hidden MONSTEPï¼Œä½†ç»ä¸
-  // æ¶ˆè´¹ explicit_step_requestedï¼Œä¿ç•™ T1 çš„ step-over ä¼šè¯å®Œå¥½æ— æŸã€‚
+  // ¼ì²éµ±Ç°Ïß³ÌÊÇ·ñÎªµ÷ÊÔÄ¿±ê¡£
+  // ÈôÊÇ·ÇÄ¿±êÏß³ÌÃüÖĞÁË´¦ÓÚ step-over »á»°ÖĞµÄ¶Ïµã£¨°üÀ¨ IRQ ÇÀÕ¼
+  // ÉÏÏÂÎÄ£©£¬Ö´ĞĞ¾²Ä¬¿çÔ½£º»Ö¸´Ô­Ê¼Ö¸Áî + hidden MONSTEP£¬µ«¾ø²»
+  // Ïû·Ñ explicit_step_requested£¬±£Áô T1 µÄ step-over »á»°ÍêºÃÎŞËğ¡£
   current = this_task();
   if (arm_dbgmonitor_should_passthrough(current, in_irq))
     {
@@ -1007,8 +1007,8 @@ static bool arm_swbreakpoint_resume_match(uint32_t pc,
           *current_pc = pc;
         }
 
-      // ç›´æ¥å¼€ hidden MONSTEPï¼Œä¸è§¦ç¢° explicit_step_requested/explicit_step_armed/breakpoint_step_armedã€‚
-      // HALTED è§¦å‘åç”± passthrough è·¯å¾„é‡æ–° patch å¹¶é€€å‡ºï¼ŒT1 ä¼šè¯ä¿æŒä¸å˜ã€‚
+      // Ö±½Ó¿ª hidden MONSTEP£¬²»´¥Åö explicit_step_requested/explicit_step_armed/breakpoint_step_armed¡£
+      // HALTED ´¥·¢ºóÓÉ passthrough Â·¾¶ÖØĞÂ patch ²¢ÍË³ö£¬T1 »á»°±£³Ö²»±ä¡£
       g_arm_step_state.passthrough_addr = (uintptr_t)debug->addr & ~((uintptr_t)0x1);
       g_arm_step_state.passthrough_original_insn = debug->original_insn;
       g_arm_step_state.passthrough_is_hwbp = false;
@@ -1017,11 +1017,11 @@ static bool arm_swbreakpoint_resume_match(uint32_t pc,
       return true;
     }
 
-  /* é owner çº¿ç¨‹å‘½ä¸­äº† T1 step-over çª—å£ä¸­çš„åŒä¸€ä¸ª swbpï¼š
-   * ä¸èƒ½è®© T2 èµ° passthrough é™é»˜è·¨è¶Šâ€”â€”é‚£ä¼šä¸¢å¤± T2 çš„æ–­ç‚¹å‘½ä¸­äº‹ä»¶ï¼ŒGDB æ°¸è¿œçœ‹ä¸åˆ°
-   * T2 åœåœ¨ Aã€‚æ­£ç¡®åšæ³•ï¼šä¸­æ­¢ T1 çš„ä¼šè¯ï¼Œè¿”å› falseï¼Œç”± arm_swbreakpoint_match
-   * ä»¥ T2 ä¸º owner é‡å»ºä¼šè¯å¹¶é€šçŸ¥ä¸Šå±‚ã€‚
-   * T1 çš„ PC ä»åœ¨ Aï¼Œä¸‹æ¬¡è¢«è°ƒåº¦æ—¶ prepare_resume ä¼šä¸ºå®ƒé‡æ–°å»ºç«‹ step-over ä¼šè¯ã€‚
+  /* ·Ç owner Ïß³ÌÃüÖĞÁË T1 step-over ´°¿ÚÖĞµÄÍ¬Ò»¸ö swbp£º
+   * ²»ÄÜÈÃ T2 ×ß passthrough ¾²Ä¬¿çÔ½¡ª¡ªÄÇ»á¶ªÊ§ T2 µÄ¶ÏµãÃüÖĞÊÂ¼ş£¬GDB ÓÀÔ¶¿´²»µ½
+   * T2 Í£ÔÚ A¡£ÕıÈ·×ö·¨£ºÖĞÖ¹ T1 µÄ»á»°£¬·µ»Ø false£¬ÓÉ arm_swbreakpoint_match
+   * ÒÔ T2 Îª owner ÖØ½¨»á»°²¢Í¨ÖªÉÏ²ã¡£
+   * T1 µÄ PC ÈÔÔÚ A£¬ÏÂ´Î±»µ÷¶ÈÊ± prepare_resume »áÎªËüÖØĞÂ½¨Á¢ step-over »á»°¡£
    */
   if (g_arm_step_state.breakpoint_tcb != NULL &&
       g_arm_step_state.breakpoint_tcb != current)
@@ -1039,10 +1039,10 @@ static bool arm_swbreakpoint_resume_match(uint32_t pc,
       return false;
     }
 
-  // æ­£å¸¸è·¯å¾„ï¼šT1 çš„ç¬¬äºŒæ¬¡å‘½ä¸­ï¼Œæ‰§è¡ŒçœŸæ­£çš„ step-overã€‚
+  // Õı³£Â·¾¶£ºT1 µÄµÚ¶ş´ÎÃüÖĞ£¬Ö´ĞĞÕæÕıµÄ step-over¡£
   if (debug->patched)
     {
-      // å…ˆæŠŠ BKPT æ¢å¤æˆåŸå§‹æŒ‡ä»¤ï¼Œå¦åˆ™åé¢çš„ step åªä¼šå†æ¬¡æ’å› BKPTã€‚
+      // ÏÈ°Ñ BKPT »Ö¸´³ÉÔ­Ê¼Ö¸Áî£¬·ñÔòºóÃæµÄ step Ö»»áÔÙ´Î×²»Ø BKPT¡£
       *arm_swbreakpoint_ptr((uintptr_t)debug->addr) = debug->original_insn;
       arm_swbreakpoint_sync_cache((uintptr_t)debug->addr);
       debug->patched = false;
@@ -1050,7 +1050,7 @@ static bool arm_swbreakpoint_resume_match(uint32_t pc,
 
   if (current_pc != NULL)
     {
-      *current_pc = pc; // å¯¹å¤–ä»ç„¶ä¿æŒ"å½“å‰åœåœ¨æ–­ç‚¹åœ°å€"çš„è¯­ä¹‰ã€‚
+      *current_pc = pc; // ¶ÔÍâÈÔÈ»±£³Ö"µ±Ç°Í£ÔÚ¶ÏµãµØÖ·"µÄÓïÒå¡£
     }
 
   ret = arm_breakpoint_step_arm_resume();
@@ -1059,7 +1059,7 @@ static bool arm_swbreakpoint_resume_match(uint32_t pc,
       return false;
     }
 
-  return true; // ç¬¬äºŒæ¬¡ BKPT åªåšè·¨è¶Šï¼Œä¸å†å‘ä¸Šå±‚é‡å¤ä¸ŠæŠ¥ breakpointã€‚
+  return true; // µÚ¶ş´Î BKPT Ö»×ö¿çÔ½£¬²»ÔÙÏòÉÏ²ãÖØ¸´ÉÏ±¨ breakpoint¡£
 }
 
 static bool arm_swbreakpoint_match(uint32_t pc, uint32_t *current_pc,
@@ -1068,7 +1068,7 @@ static bool arm_swbreakpoint_match(uint32_t pc, uint32_t *current_pc,
   FAR struct arm_debug_s *debug;
   FAR struct tcb_s *current;
 
-  // ç¬¬ä¸€æ¬¡å‘½ä¸­è½¯ä»¶æ–­ç‚¹æ—¶ï¼Œåªå»º step-over ä¼šè¯ï¼Œä¸ç«‹å³æ¢å¤åŸæŒ‡ä»¤ï¼Œä¹Ÿä¸ç«‹å³å¼€ MONSTEPã€‚
+  // µÚÒ»´ÎÃüÖĞÈí¼ş¶ÏµãÊ±£¬Ö»½¨ step-over »á»°£¬²»Á¢¼´»Ö¸´Ô­Ö¸Áî£¬Ò²²»Á¢¼´¿ª MONSTEP¡£
   debug = arm_find_swbreakpoint(pc);
   if (debug == NULL || debug->callback == NULL)
     {
@@ -1077,7 +1077,7 @@ static bool arm_swbreakpoint_match(uint32_t pc, uint32_t *current_pc,
 
   if (current_pc != NULL)
     {
-      *current_pc = pc; // è½¯ä»¶æ–­ç‚¹å¼‚å¸¸è¿”å›çš„ PC ä¼šè½åœ¨ BKPT åé¢ï¼Œè¿™é‡Œæ”¹å›æ–­ç‚¹åœ°å€ã€‚
+      *current_pc = pc; // Èí¼ş¶ÏµãÒì³£·µ»ØµÄ PC »áÂäÔÚ BKPT ºóÃæ£¬ÕâÀï¸Ä»Ø¶ÏµãµØÖ·¡£
     }
 
   current = this_task();
@@ -1086,11 +1086,11 @@ static bool arm_swbreakpoint_match(uint32_t pc, uint32_t *current_pc,
               (current && current->group) ? current->group->tg_pid : -1,
               g_arm_dbgmonitor_debug_group);
 
-  /* éç›®æ ‡åœºæ™¯ï¼ˆIRQ ä¸Šä¸‹æ–‡ / å·²æœ‰ stopped_tcb ä½†å½“å‰é stopped_tcb /
-   * KernelGroup / Debug Groupï¼‰é¦–æ¬¡å‘½ä¸­æ­¤è½¯ä»¶æ–­ç‚¹æ—¶ï¼Œæ‰§è¡Œé™é»˜è·¨è¶Šï¼š
-   * æ¢å¤åŸå§‹æŒ‡ä»¤ + hidden MONSTEPï¼Œä¸ä¸ŠæŠ¥ç»™ä¸Šå±‚ï¼Œä¸å»ºç«‹ step-over ä¼šè¯ï¼Œ
-   * é¿å…æ±¡æŸ“ T1 çš„è°ƒè¯•ä¸Šä¸‹æ–‡ã€‚
-   * æ³¨æ„ï¼špassthrough_addr ç‹¬ç«‹äº breakpoint_addrï¼Œä¸ä¼šç ´åå·²æœ‰çš„ T1 ä¼šè¯ã€‚ */
+  /* ·ÇÄ¿±ê³¡¾°£¨IRQ ÉÏÏÂÎÄ / ÒÑÓĞ stopped_tcb µ«µ±Ç°·Ç stopped_tcb /
+   * KernelGroup / Debug Group£©Ê×´ÎÃüÖĞ´ËÈí¼ş¶ÏµãÊ±£¬Ö´ĞĞ¾²Ä¬¿çÔ½£º
+   * »Ö¸´Ô­Ê¼Ö¸Áî + hidden MONSTEP£¬²»ÉÏ±¨¸øÉÏ²ã£¬²»½¨Á¢ step-over »á»°£¬
+   * ±ÜÃâÎÛÈ¾ T1 µÄµ÷ÊÔÉÏÏÂÎÄ¡£
+   * ×¢Òâ£ºpassthrough_addr ¶ÀÁ¢ÓÚ breakpoint_addr£¬²»»áÆÆ»µÒÑÓĞµÄ T1 »á»°¡£ */
   if (arm_dbgmonitor_should_passthrough(current, in_irq))
     {
       if (debug->patched)
@@ -1109,16 +1109,16 @@ static bool arm_swbreakpoint_match(uint32_t pc, uint32_t *current_pc,
       return true;
     }
 
-  /* åªæœ‰å½“å‰çº¿ç¨‹æ˜¯è°ƒè¯•ç›®æ ‡ï¼ˆæˆ–å°šæ— åœæ­¢çº¿ç¨‹ï¼‰æ—¶æ‰å»ºç«‹ step-over ä¼šè¯ã€‚
-   * ç»è¿‡ä¸Šé¢çš„ passthrough è¿‡æ»¤ï¼Œåˆ°è¿™é‡Œ stopped_tcb å¿…ç„¶æ˜¯ NULLï¼ˆé¦–æ¬¡
-   * å‘½ä¸­ï¼‰ï¼Œæˆ– stopped_tcb == currentï¼ˆç†è®ºä¸Šä¸ä¼šå‘ç”Ÿï¼Œå› ä¸ºåœæ­¢çº¿ç¨‹
-   * å¤„äº frozen çŠ¶æ€ä¸ä¼šå†è·‘ï¼‰ã€‚ */
+  /* Ö»ÓĞµ±Ç°Ïß³ÌÊÇµ÷ÊÔÄ¿±ê£¨»òÉĞÎŞÍ£Ö¹Ïß³Ì£©Ê±²Å½¨Á¢ step-over »á»°¡£
+   * ¾­¹ıÉÏÃæµÄ passthrough ¹ıÂË£¬µ½ÕâÀï stopped_tcb ±ØÈ»ÊÇ NULL£¨Ê×´Î
+   * ÃüÖĞ£©£¬»ò stopped_tcb == current£¨ÀíÂÛÉÏ²»»á·¢Éú£¬ÒòÎªÍ£Ö¹Ïß³Ì
+   * ´¦ÓÚ frozen ×´Ì¬²»»áÔÙÅÜ£©¡£ */
   arm_breakpoint_step_begin(DEBUGPOINT_SWBREAKPOINT,
                             (uintptr_t)debug->addr,
                             current);
 
   DBG_MON_LOG("[dbg] swbp_match: calling callback cur=%p\n", current);
-  // ç¬¬ä¸€æ¬¡å‘½ä¸­åªé€šçŸ¥ä¸Šå±‚åœä½ï¼Œåç»­ continue è¿˜æ˜¯ step ç”± resume_request å†å†³å®šã€‚
+  // µÚÒ»´ÎÃüÖĞÖ»Í¨ÖªÉÏ²ãÍ£×¡£¬ºóĞø continue »¹ÊÇ step ÓÉ resume_request ÔÙ¾ö¶¨¡£
   debug->callback(debug->type,
                   debug->addr,
                   debug->size,
@@ -1133,8 +1133,8 @@ static bool arm_hwbreakpoint_hit(uint32_t pc, bool in_irq)
   FAR struct arm_debug_s *debug;
   FAR struct tcb_s *current;
 
-  // ç¡¬ä»¶æ–­ç‚¹é¦–æ¬¡å‘½ä¸­ä¹Ÿå…ˆå»ºç«‹ step-over ä¼šè¯ã€‚
-  // åŒºåˆ«åªæ˜¯åç»­è·¨è¶Šæ—¶å®ƒèµ° remove/add comparatorï¼Œè€Œä¸æ˜¯æ¢å¤/é‡æ‰“ BKPTã€‚
+  // Ó²¼ş¶ÏµãÊ×´ÎÃüÖĞÒ²ÏÈ½¨Á¢ step-over »á»°¡£
+  // Çø±ğÖ»ÊÇºóĞø¿çÔ½Ê±Ëü×ß remove/add comparator£¬¶ø²»ÊÇ»Ö¸´/ÖØ´ò BKPT¡£
   debug = arm_find_breakpoint(pc);
   if (debug == NULL || debug->callback == NULL)
     {
@@ -1143,8 +1143,8 @@ static bool arm_hwbreakpoint_hit(uint32_t pc, bool in_irq)
 
   current = this_task();
 
-  /* éç›®æ ‡åœºæ™¯å‘½ä¸­ç¡¬ä»¶æ–­ç‚¹ï¼šé™é»˜è·¨è¶Šï¼ˆç§»é™¤ comparator + hidden MONSTEPï¼‰ï¼Œ
-   * HALTED åé‡æ–° add comparatorï¼Œä¸ä¸ŠæŠ¥ç»™ä¸Šå±‚ï¼Œä¸æ±¡æŸ“ T1 ä¼šè¯ã€‚ */
+  /* ·ÇÄ¿±ê³¡¾°ÃüÖĞÓ²¼ş¶Ïµã£º¾²Ä¬¿çÔ½£¨ÒÆ³ı comparator + hidden MONSTEP£©£¬
+   * HALTED ºóÖØĞÂ add comparator£¬²»ÉÏ±¨¸øÉÏ²ã£¬²»ÎÛÈ¾ T1 »á»°¡£ */
   if (arm_dbgmonitor_should_passthrough(current, in_irq))
     {
       (void)arm_breakpoint_remove((uintptr_t)debug->addr);
@@ -1157,7 +1157,7 @@ static bool arm_hwbreakpoint_hit(uint32_t pc, bool in_irq)
       return true;
     }
 
-  /* åŒè½¯ä»¶æ–­ç‚¹ï¼šåˆ°è¿™é‡Œåªå‰©é¦–æ¬¡å‘½ä¸­ç›®æ ‡çº¿ç¨‹çš„æƒ…å†µã€‚ */
+  /* Í¬Èí¼ş¶Ïµã£ºµ½ÕâÀïÖ»Ê£Ê×´ÎÃüÖĞÄ¿±êÏß³ÌµÄÇé¿ö¡£ */
   arm_breakpoint_step_begin(DEBUGPOINT_BREAKPOINT,
                             (uintptr_t)debug->addr,
                             current);
@@ -1174,10 +1174,10 @@ static bool arm_breakpoint_hit(uint32_t pc, uint32_t *current_pc,
 {
   uint32_t swpc = pc;
 
-  /* è¿™ä¸ªç›®æ ‡ä¸Š BKPT è¿›å…¥ DebugMonitor æ—¶ï¼ŒPC å·²ç»ç¨³å®šæŒ‡å‘ BKPT æœ¬èº«ã€‚
-   * å› æ­¤è½¯ä»¶æ–­ç‚¹å¿…é¡»æŒ‰å½“å‰ PC ç²¾ç¡®åŒ¹é…ï¼›ä¸è¦å†å›é€€åˆ° pc-2ï¼Œ
-   * å¦åˆ™ç›¸é‚»ä¸¤ä¸ª 16-bit Thumb è½¯ä»¶æ–­ç‚¹ä¼šå­˜åœ¨è¯¯åˆ¤é£é™©ã€‚ */
-  // å‘½ä¸­é˜¶æ®µå…ˆçœ‹è½¯ä»¶æ–­ç‚¹ç¬¬äºŒæ¬¡å›æ¥è·¨è¶Šï¼Œå†çœ‹è½¯ä»¶æ–­ç‚¹é¦–æ¬¡å‘½ä¸­ï¼Œæœ€åçœ‹ç¡¬ä»¶æ–­ç‚¹ã€‚
+  /* Õâ¸öÄ¿±êÉÏ BKPT ½øÈë DebugMonitor Ê±£¬PC ÒÑ¾­ÎÈ¶¨Ö¸Ïò BKPT ±¾Éí¡£
+   * Òò´ËÈí¼ş¶Ïµã±ØĞë°´µ±Ç° PC ¾«È·Æ¥Åä£»²»ÒªÔÙ»ØÍËµ½ pc-2£¬
+   * ·ñÔòÏàÁÚÁ½¸ö 16-bit Thumb Èí¼ş¶Ïµã»á´æÔÚÎóÅĞ·çÏÕ¡£ */
+  // ÃüÖĞ½×¶ÎÏÈ¿´Èí¼ş¶ÏµãµÚ¶ş´Î»ØÀ´¿çÔ½£¬ÔÙ¿´Èí¼ş¶ÏµãÊ×´ÎÃüÖĞ£¬×îºó¿´Ó²¼ş¶Ïµã¡£
   if (arm_swbreakpoint_resume_match(swpc, current_pc, in_irq))
     {
       DBG_MON_LOG("[dbg] bkpt: swbp_resume pc=%p swpc=%p\n",
@@ -1208,8 +1208,8 @@ static bool arm_breakpoint_begin_at_pc(uint32_t pc, FAR struct tcb_s *owner)
 {
   FAR struct arm_debug_s *debug;
 
-  // å½“å‰ PC å·²ç»æ­£å¥½åœåœ¨æ–­ç‚¹åœ°å€ä¸Šæ—¶ï¼Œæ¢å¤å‰å…ˆè¡¥å»º step-over ä¼šè¯ã€‚
-  // å…¸å‹åœºæ™¯å°±æ˜¯ Aã€B éƒ½æ˜¯æ–­ç‚¹ï¼Œç”¨æˆ·ä» A step åˆ° B åå†æ¬¡ stepã€‚
+  // µ±Ç° PC ÒÑ¾­ÕıºÃÍ£ÔÚ¶ÏµãµØÖ·ÉÏÊ±£¬»Ö¸´Ç°ÏÈ²¹½¨ step-over »á»°¡£
+  // µäĞÍ³¡¾°¾ÍÊÇ A¡¢B ¶¼ÊÇ¶Ïµã£¬ÓÃ»§´Ó A step µ½ B ºóÔÙ´Î step¡£
   debug = arm_find_swbreakpoint(pc);
   if (debug != NULL && debug->callback != NULL)
     {
@@ -1236,7 +1236,7 @@ static void arm_breakpoint_prepare_resume(FAR struct tcb_s *tcb)
   uint32_t *regs;
   int ret;
 
-  // æ¢å¤å‰è¿™é‡Œåªåˆ¤æ–­å½“å‰æ˜¯å¦å·²ç»å¤„åœ¨æŸä¸ªå…¨å±€ breakpoint step-over ä¼šè¯é‡Œã€‚
+  // »Ö¸´Ç°ÕâÀïÖ»ÅĞ¶Ïµ±Ç°ÊÇ·ñÒÑ¾­´¦ÔÚÄ³¸öÈ«¾Ö breakpoint step-over »á»°Àï¡£
   if (tcb == NULL)
     {
       return;
@@ -1246,7 +1246,7 @@ static void arm_breakpoint_prepare_resume(FAR struct tcb_s *tcb)
 
   if (!g_arm_step_state.breakpoint_active && regs != NULL)
     {
-      // å¦‚æœå½“å‰ PC å·²ç»è½åœ¨æ–­ç‚¹åœ°å€ä¸Šï¼Œæ¢å¤å‰å…ˆè¡¥å»ºä¼šè¯ï¼Œé¿å…å†æ¬¡ step å…ˆè¢«åŒä¸€æ–­ç‚¹æ‹¦ä½ã€‚
+      // Èç¹ûµ±Ç° PC ÒÑ¾­ÂäÔÚ¶ÏµãµØÖ·ÉÏ£¬»Ö¸´Ç°ÏÈ²¹½¨»á»°£¬±ÜÃâÔÙ´Î step ÏÈ±»Í¬Ò»¶ÏµãÀ¹×¡¡£
       (void)arm_breakpoint_begin_at_pc(regs[REG_PC], tcb);
     }
 
@@ -1255,10 +1255,10 @@ static void arm_breakpoint_prepare_resume(FAR struct tcb_s *tcb)
       return;
     }
 
-  /* åªæœ‰ step-over ä¼šè¯çš„ ownerï¼ˆbreakpoint_tcbï¼‰è¢«åˆ‡å…¥æ—¶æ‰ remove FPB / arm MONSTEPã€‚
-   * è‹¥å¯¹é owner çº¿ç¨‹ä¹Ÿæ‰§è¡Œï¼ŒMONSTEP ä¼šåœ¨ T2/T3 çš„ç¬¬ä¸€æ¡æŒ‡ä»¤åç«‹å³è§¦å‘ HALTEDï¼Œ
-   * è¢« "spurious step" è·¯å¾„é‡æ–° add FPBï¼Œå†å¯¹ä¸‹ä¸€ä¸ªåˆ‡å…¥çº¿ç¨‹é‡å¤ï¼Œ
-   * é€ æˆæ— é™å¾ªç¯å¯¼è‡´ step-over æ°¸è¿œæ— æ³•å®Œæˆã€‚
+  /* Ö»ÓĞ step-over »á»°µÄ owner£¨breakpoint_tcb£©±»ÇĞÈëÊ±²Å remove FPB / arm MONSTEP¡£
+   * Èô¶Ô·Ç owner Ïß³ÌÒ²Ö´ĞĞ£¬MONSTEP »áÔÚ T2/T3 µÄµÚÒ»ÌõÖ¸ÁîºóÁ¢¼´´¥·¢ HALTED£¬
+   * ±» "spurious step" Â·¾¶ÖØĞÂ add FPB£¬ÔÙ¶ÔÏÂÒ»¸öÇĞÈëÏß³ÌÖØ¸´£¬
+   * Ôì³ÉÎŞÏŞÑ­»·µ¼ÖÂ step-over ÓÀÔ¶ÎŞ·¨Íê³É¡£
    */
   if (g_arm_step_state.breakpoint_tcb != NULL &&
       g_arm_step_state.breakpoint_tcb != tcb)
@@ -1269,20 +1269,20 @@ static void arm_breakpoint_prepare_resume(FAR struct tcb_s *tcb)
   if (g_arm_step_state.breakpoint_type == DEBUGPOINT_BREAKPOINT &&
       !g_arm_step_state.breakpoint_step_armed)
     {
-      // ç¡¬ä»¶æ–­ç‚¹æ²¡æœ‰â€œå†æ¬¡æ‰§è¡Œåˆ° BKPT å†å›æ¥â€çš„ç¬¬äºŒæ¬¡å…¥å£ï¼Œ
-      // æ‰€ä»¥å¿…é¡»åœ¨å¼‚å¸¸è¿”å›å‰å°±å…ˆ remove ç”¨æˆ·è‡ªå·±çš„ comparatorã€‚
+      // Ó²¼ş¶ÏµãÃ»ÓĞ¡°ÔÙ´ÎÖ´ĞĞµ½ BKPT ÔÙ»ØÀ´¡±µÄµÚ¶ş´ÎÈë¿Ú£¬
+      // ËùÒÔ±ØĞëÔÚÒì³£·µ»ØÇ°¾ÍÏÈ remove ÓÃ»§×Ô¼ºµÄ comparator¡£
       (void)arm_breakpoint_remove(g_arm_step_state.breakpoint_addr);
 
-      // å¦‚æœç”¨æˆ·æ˜¾å¼è¯·æ±‚äº† stepï¼Œè¿™é‡Œä¼šè½¬æˆ explicit stepï¼›å¦åˆ™åªå¼€ hidden step è·¨è¿‡æ–­ç‚¹ã€‚
+      // Èç¹ûÓÃ»§ÏÔÊ½ÇëÇóÁË step£¬ÕâÀï»á×ª³É explicit step£»·ñÔòÖ»¿ª hidden step ¿ç¹ı¶Ïµã¡£
       (void)arm_breakpoint_step_arm_resume();
     }
   else if (g_arm_step_state.breakpoint_type == DEBUGPOINT_SWBREAKPOINT &&
            !g_arm_step_state.breakpoint_step_armed)
     {
-      /* è½¯ä»¶æ–­ç‚¹çš„å•æ­¥è‹¥è¢«é owner çº¿ç¨‹å·è·‘æ¶ˆè´¹ï¼Œä¸éœ€è¦å…ˆé‡æ‰“ BKPT å†è®©
-       * owner äºŒæ¬¡å‘½ä¸­ã€‚ä¿æŒåŸå§‹æŒ‡ä»¤ä¸å˜ï¼Œç­‰ owner çœŸæ­£è¢«è°ƒåº¦æ—¶é‡æ–° arm
-       * MONSTEPï¼Œè®©å®ƒç›´æ¥æ‰§è¡Œæ–­ç‚¹åœ°å€ä¸Šçš„åŸå§‹æŒ‡ä»¤å³å¯ã€‚è¿™æ · Debug Group
-       * çº¿ç¨‹ä¸ä¼šåœ¨ owner çš„ in-flight step-over æœŸé—´åå¤æ’å›åŒå€ BKPTã€‚ */
+      /* Èí¼ş¶ÏµãµÄµ¥²½Èô±»·Ç owner Ïß³ÌÍµÅÜÏû·Ñ£¬²»ĞèÒªÏÈÖØ´ò BKPT ÔÙÈÃ
+       * owner ¶ş´ÎÃüÖĞ¡£±£³ÖÔ­Ê¼Ö¸Áî²»±ä£¬µÈ owner ÕæÕı±»µ÷¶ÈÊ±ÖØĞÂ arm
+       * MONSTEP£¬ÈÃËüÖ±½ÓÖ´ĞĞ¶ÏµãµØÖ·ÉÏµÄÔ­Ê¼Ö¸Áî¼´¿É¡£ÕâÑù Debug Group
+       * Ïß³Ì²»»áÔÚ owner µÄ in-flight step-over ÆÚ¼ä·´¸´×²»ØÍ¬Ö· BKPT¡£ */
       ret = arm_breakpoint_step_arm_resume();
       if (ret < 0)
         {
@@ -1297,30 +1297,30 @@ static enum arm_step_complete_result_e arm_breakpoint_step_complete(void)
   bool was_explicit;
   bool step_window_frozen;
 
-  /* åœ¨ä»»ä½•çŠ¶æ€å˜æ›´ä¹‹å‰æŠ“ä½ explicit_step_armed â€”â€” è¿™æ˜¯åˆ¤å®š"æ˜¾å¼ step vs hidden step-over"
-   * çš„å”¯ä¸€ä¾æ®ã€‚æ— è®ºæ˜¯å¦å­˜åœ¨ step-over ä¼šè¯ï¼ˆBA=F æ—¶ä¹Ÿå¯èƒ½æ˜¯ç”¨æˆ·çº¯ stepï¼‰ï¼Œ
-   * éƒ½ä»¥è¿™æ¬¡ HALTED å…¥å£çš„ explicit_step_armed å†³å®šä¸ŠæŠ¥è¯­ä¹‰ã€‚
+  /* ÔÚÈÎºÎ×´Ì¬±ä¸üÖ®Ç°×¥×¡ explicit_step_armed ¡ª¡ª ÕâÊÇÅĞ¶¨"ÏÔÊ½ step vs hidden step-over"
+   * µÄÎ¨Ò»ÒÀ¾İ¡£ÎŞÂÛÊÇ·ñ´æÔÚ step-over »á»°£¨BA=F Ê±Ò²¿ÉÄÜÊÇÓÃ»§´¿ step£©£¬
+   * ¶¼ÒÔÕâ´Î HALTED Èë¿ÚµÄ explicit_step_armed ¾ö¶¨ÉÏ±¨ÓïÒå¡£
    */
   was_explicit = g_arm_step_state.explicit_step_armed;
   step_window_frozen = g_arm_step_state.explicit_step_window_frozen;
 
   if (!g_arm_step_state.breakpoint_active)
     {
-      /* æ²¡æœ‰ step-over ä¼šè¯ï¼šMS ä¸ explicit_step_armed çš„æ¸…ç†äº¤ç»™ä¸Šå±‚
-       * ï¼ˆEXPLICIT èµ° arm_dbgmonitor_step_disarmï¼ŒHIDDEN é€šå¸¸ä¸å¯è¾¾ï¼Œä¿å®ˆä¸åŠ¨ï¼‰ã€‚
+      /* Ã»ÓĞ step-over »á»°£ºMS Óë explicit_step_armed µÄÇåÀí½»¸øÉÏ²ã
+       * £¨EXPLICIT ×ß arm_dbgmonitor_step_disarm£¬HIDDEN Í¨³£²»¿É´ï£¬±£ÊØ²»¶¯£©¡£
        */
       DBG_MON_LOG("[dbg] step_complete: no_ba was_explicit=%d ewf=%d\n",
                   was_explicit, step_window_frozen);
       return was_explicit ? STEP_COMPLETE_EXPLICIT : STEP_COMPLETE_HIDDEN;
     }
 
-  // å•æ­¥å®Œæˆé˜¶æ®µç»Ÿä¸€è´Ÿè´£æ¢å¤æ–­ç‚¹ï¼Œå†å†³å®šè¿™æ¬¡æ˜¯å¦è¦å‘ä¸Šå±‚ä¸ŠæŠ¥ stepã€‚
+  // µ¥²½Íê³É½×¶ÎÍ³Ò»¸ºÔğ»Ö¸´¶Ïµã£¬ÔÙ¾ö¶¨Õâ´ÎÊÇ·ñÒªÏòÉÏ²ãÉÏ±¨ step¡£
   if (g_arm_step_state.breakpoint_type == DEBUGPOINT_SWBREAKPOINT)
     {
       debug = arm_find_swbreakpoint(g_arm_step_state.breakpoint_addr);
       if (debug != NULL && !debug->patched)
         {
-          // è½¯ä»¶æ–­ç‚¹è·¨è¶Šå®Œæˆåï¼Œè¦æŠŠåŸåœ°å€é‡æ–° patch å› BKPTï¼Œå¦åˆ™è¿™ä¸ªæ–­ç‚¹åé¢å°±ä¸¢äº†ã€‚
+          // Èí¼ş¶Ïµã¿çÔ½Íê³Éºó£¬Òª°ÑÔ­µØÖ·ÖØĞÂ patch »Ø BKPT£¬·ñÔòÕâ¸ö¶ÏµãºóÃæ¾Í¶ªÁË¡£
           *arm_swbreakpoint_ptr((uintptr_t)debug->addr) = ARM_THUMB_BREAKPOINT_INSN;
           arm_swbreakpoint_sync_cache((uintptr_t)debug->addr);
           debug->patched = true;
@@ -1331,16 +1331,16 @@ static enum arm_step_complete_result_e arm_breakpoint_step_complete(void)
       debug = arm_find_breakpoint(g_arm_step_state.breakpoint_addr);
       if (debug != NULL)
         {
-          (void)arm_breakpoint_add((uintptr_t)debug->addr); // ç¡¬ä»¶æ–­ç‚¹è¿™é‡Œæ˜¯æŠŠä¹‹å‰ä¸´æ—¶å…³æ‰çš„ comparator åŠ å›å»ã€‚
+          (void)arm_breakpoint_add((uintptr_t)debug->addr); // Ó²¼ş¶ÏµãÕâÀïÊÇ°ÑÖ®Ç°ÁÙÊ±¹ØµôµÄ comparator ¼Ó»ØÈ¥¡£
         }
     }
 
   if (g_arm_step_state.breakpoint_step_armed || was_explicit)
     {
-      /* ä¸¤ç§æƒ…å†µéƒ½è¦å…³ MONSTEPï¼š
-       *   1. æ­£å¸¸ step-over è·¯å¾„ï¼šbreakpoint_step_armed=trueï¼ˆç”± arm_breakpoint_step_arm_resume è®¾ç½®ï¼‰ã€‚
-       *   2. transfer_stop è·¯å¾„ï¼šbsa=falseï¼Œä½† MONSTEP ç”± arm_dbgmonitor_step_arm å¼€å¯ï¼Œ
-       *      was_explicit=trueã€‚è‹¥ä¸å…³ï¼Œdebug group çº¿ç¨‹ä¼šè¢« MONSTEP åå¤è§¦å‘ HALTED æ­»å¾ªç¯ã€‚
+      /* Á½ÖÖÇé¿ö¶¼Òª¹Ø MONSTEP£º
+       *   1. Õı³£ step-over Â·¾¶£ºbreakpoint_step_armed=true£¨ÓÉ arm_breakpoint_step_arm_resume ÉèÖÃ£©¡£
+       *   2. transfer_stop Â·¾¶£ºbsa=false£¬µ« MONSTEP ÓÉ arm_dbgmonitor_step_arm ¿ªÆô£¬
+       *      was_explicit=true¡£Èô²»¹Ø£¬debug group Ïß³Ì»á±» MONSTEP ·´¸´´¥·¢ HALTED ËÀÑ­»·¡£
        */
       arm_monstep_enable(false);
     }
@@ -1415,7 +1415,7 @@ int arm_dbgmonitor_suspend_current(void)
   FAR struct tcb_s *rtcb;
   struct arm_dbgmonitor_global_op_s op;
 
-  // è¿™ä¸ªå‡½æ•°åœ¨ DebugMonitor å›è°ƒé“¾é‡ŒæŠŠâ€œå½“å‰è¢«è°ƒè¯•çº¿ç¨‹â€çœŸæ­£æŒ‚èµ·æ¥ã€‚
+  // Õâ¸öº¯ÊıÔÚ DebugMonitor »Øµ÷Á´Àï°Ñ¡°µ±Ç°±»µ÷ÊÔÏß³Ì¡±ÕæÕı¹ÒÆğÀ´¡£
   DEBUGASSERT(up_interrupt_context());
 
   rtcb = this_task();
@@ -1473,20 +1473,20 @@ int arm_dbgmonitor_suspend_current(void)
  * Name: arm_dbgmonitor_transfer_stop
  *
  * Description:
- *   å°†å½“å‰åœæ­¢ä¼šè¯çš„å•æ­¥ç›®æ ‡ä»åŸå§‹åœæ­¢çº¿ç¨‹è¿ç§»åˆ° new_pid æŒ‡å®šçš„çº¿ç¨‹ã€‚
- *   è°ƒç”¨å‰å¿…é¡»å·²é€šè¿‡ up_debugpoint_add(DEBUGPOINT_STEPPOINT, ...) æ³¨å†Œ
- *   æ­¥è¿›å›è°ƒï¼ˆå³ arm_has_steppoint() è¿”å› trueï¼‰ã€‚
+ *   ½«µ±Ç°Í£Ö¹»á»°µÄµ¥²½Ä¿±ê´ÓÔ­Ê¼Í£Ö¹Ïß³ÌÇ¨ÒÆµ½ new_pid Ö¸¶¨µÄÏß³Ì¡£
+ *   µ÷ÓÃÇ°±ØĞëÒÑÍ¨¹ı up_debugpoint_add(DEBUGPOINT_STEPPOINT, ...) ×¢²á
+ *   ²½½ø»Øµ÷£¨¼´ arm_has_steppoint() ·µ»Ø true£©¡£
  *
- *   è¿ç§»å®Œæˆåï¼Œnew_pid å¯¹åº”çº¿ç¨‹è¢«è§£å†»å¹¶ç­‰å¾…è¢«è°ƒåº¦ï¼›arm_dbgmonitor_on_context_switch
- *   é’©å­åœ¨è¯¥çº¿ç¨‹é¦–æ¬¡è¿è¡Œæ—¶è‡ªåŠ¨ arm MONSTEPã€‚
- *   åŸå§‹åœæ­¢çº¿ç¨‹ä¿æŒ DEBUG_FROZENï¼Œç­‰å¾…åç»­ continue æ—¶ thaw_all ç»Ÿä¸€è§£å†»ã€‚
+ *   Ç¨ÒÆÍê³Éºó£¬new_pid ¶ÔÓ¦Ïß³Ì±»½â¶³²¢µÈ´ı±»µ÷¶È£»arm_dbgmonitor_on_context_switch
+ *   ¹³×ÓÔÚ¸ÃÏß³ÌÊ×´ÎÔËĞĞÊ±×Ô¶¯ arm MONSTEP¡£
+ *   Ô­Ê¼Í£Ö¹Ïß³Ì±£³Ö DEBUG_FROZEN£¬µÈ´ıºóĞø continue Ê± thaw_all Í³Ò»½â¶³¡£
  *
  * Returned Value:
  *   OK on success; a negated errno value on failure.
- *   -EINVAL  å‚æ•°ä¸åˆæ³•ï¼Œæˆ–ç›®æ ‡çº¿ç¨‹å°±æ˜¯å½“å‰åœæ­¢çº¿ç¨‹ï¼ˆåº”èµ°æ™®é€š step è·¯å¾„ï¼‰ï¼Œ
- *            æˆ– STEPPOINT å›è°ƒå°šæœªæ³¨å†Œã€‚
- *   -ENOENT  å½“å‰æ²¡æœ‰å¤„äºåœæ­¢çŠ¶æ€çš„çº¿ç¨‹ã€‚
- *   -ESRCH   new_pid å¯¹åº”çš„ TCB ä¸å­˜åœ¨ã€‚
+ *   -EINVAL  ²ÎÊı²»ºÏ·¨£¬»òÄ¿±êÏß³Ì¾ÍÊÇµ±Ç°Í£Ö¹Ïß³Ì£¨Ó¦×ßÆÕÍ¨ step Â·¾¶£©£¬
+ *            »ò STEPPOINT »Øµ÷ÉĞÎ´×¢²á¡£
+ *   -ENOENT  µ±Ç°Ã»ÓĞ´¦ÓÚÍ£Ö¹×´Ì¬µÄÏß³Ì¡£
+ *   -ESRCH   new_pid ¶ÔÓ¦µÄ TCB ²»´æÔÚ¡£
  *
  ****************************************************************************/
 
@@ -1515,7 +1515,7 @@ int arm_dbgmonitor_transfer_stop(pid_t new_pid)
 
   if (g_arm_dbgmonitor_stopped_tcb->pid == new_pid)
     {
-      /* ç›®æ ‡å°±æ˜¯å½“å‰åœæ­¢çº¿ç¨‹ï¼Œåº”èµ°æ™®é€š single_step è·¯å¾„ï¼Œä¸éœ€è¦è¿ç§»ã€‚ */
+      /* Ä¿±ê¾ÍÊÇµ±Ç°Í£Ö¹Ïß³Ì£¬Ó¦×ßÆÕÍ¨ single_step Â·¾¶£¬²»ĞèÒªÇ¨ÒÆ¡£ */
       leave_critical_section(flags);
       return -EINVAL;
     }
@@ -1529,15 +1529,15 @@ int arm_dbgmonitor_transfer_stop(pid_t new_pid)
 
   if (new_tcb->task_state != TSTATE_TASK_DEBUG_FROZEN)
     {
-      /* çº¿ç¨‹ä»é˜»å¡åœ¨ç­‰å¾…å¯¹è±¡ä¸Šï¼ˆnxsched_freeze_thread ä»…è®¾äº† DEBUG_HOLD æ ‡å¿—ï¼Œ
-       * æœªè¿ç§»åˆ° TSTATE_TASK_DEBUG_FROZENï¼‰ï¼Œæ— æ³•å•æ­¥ã€‚ */
+      /* Ïß³ÌÈÔ×èÈûÔÚµÈ´ı¶ÔÏóÉÏ£¨nxsched_freeze_thread ½öÉèÁË DEBUG_HOLD ±êÖ¾£¬
+       * Î´Ç¨ÒÆµ½ TSTATE_TASK_DEBUG_FROZEN£©£¬ÎŞ·¨µ¥²½¡£ */
       leave_critical_section(flags);
       return -ENOTSUP;
     }
 
-  /* è¿ç§»åœæ­¢ç›®æ ‡ï¼š
-   *   - æ—§çº¿ç¨‹ä¿æŒ FROZENï¼ˆcontinue æ—¶ thaw_all ä¼šç»Ÿä¸€è§£å†»ï¼‰ã€‚
-   *   - æ–°çº¿ç¨‹è§£å†»ï¼Œç­‰å¾…è¢«è°ƒåº¦ï¼›on_context_switch é’©å­è´Ÿè´£ arm MONSTEPã€‚
+  /* Ç¨ÒÆÍ£Ö¹Ä¿±ê£º
+   *   - ¾ÉÏß³Ì±£³Ö FROZEN£¨continue Ê± thaw_all »áÍ³Ò»½â¶³£©¡£
+   *   - ĞÂÏß³Ì½â¶³£¬µÈ´ı±»µ÷¶È£»on_context_switch ¹³×Ó¸ºÔğ arm MONSTEP¡£
    */
 
   g_arm_dbgmonitor_stopped_tcb = new_tcb;
@@ -1562,7 +1562,7 @@ int arm_dbgmonitor_resume_request(pid_t pid, bool single_step)
   bool switch_needed;
   int ret;
 
-  // è¿™ä¸ªå‡½æ•°æ˜¯â€œæ¢å¤åœæ­¢çº¿ç¨‹â€çš„æ€»å…¥å£ï¼Œåªè®°å½• continue/step è¯·æ±‚å¹¶æ¢å¤ç›®æ ‡çº¿ç¨‹ã€‚
+  // Õâ¸öº¯ÊıÊÇ¡°»Ö¸´Í£Ö¹Ïß³Ì¡±µÄ×ÜÈë¿Ú£¬Ö»¼ÇÂ¼ continue/step ÇëÇó²¢»Ö¸´Ä¿±êÏß³Ì¡£
   flags = enter_critical_section();
   ctcb = this_task();
   rtcb = g_arm_dbgmonitor_stopped_tcb;
@@ -1588,16 +1588,16 @@ int arm_dbgmonitor_resume_request(pid_t pid, bool single_step)
     {
       if (!arm_has_steppoint())
         {
-          ret = -EINVAL; // step ç»“æœæœ€ç»ˆè¿˜è¦é  STEPPOINT callback ä¸ŠæŠ¥ã€‚
+          ret = -EINVAL; // step ½á¹û×îÖÕ»¹Òª¿¿ STEPPOINT callback ÉÏ±¨¡£
           goto out;
         }
 
-      g_arm_step_state.explicit_step_requested = true; // è¿™é‡Œåªè®°è¯·æ±‚ï¼Œä¸åœ¨è¿™é‡Œç›´æ¥ arm MONSTEPã€‚
+      g_arm_step_state.explicit_step_requested = true; // ÕâÀïÖ»¼ÇÇëÇó£¬²»ÔÚÕâÀïÖ±½Ó arm MONSTEP¡£
       g_arm_step_state.explicit_step_armed = false;
     }
   else
     {
-      arm_dbgmonitor_step_disarm(); // continue è¯´æ˜æ—§çš„ pending/armed step çŠ¶æ€éƒ½è¯¥æ¸…æ‰äº†ã€‚
+      arm_dbgmonitor_step_disarm(); // continue ËµÃ÷¾ÉµÄ pending/armed step ×´Ì¬¶¼¸ÃÇåµôÁË¡£
     }
 
   switch_needed = nxsched_thaw_thread(rtcb);
@@ -1634,7 +1634,7 @@ void arm_dbgmonitor_on_context_switch(FAR struct tcb_s *tcb)
       return;
     }
 
-  /* åªåœ¨æœ‰æ´»è·ƒæ­¥è¿›çŠ¶æ€æ—¶æ‰“å°ï¼Œé¿å…å•çº¯ stopped ç­‰å¾…æ—¶åˆ·å± */
+  /* Ö»ÔÚÓĞ»îÔ¾²½½ø×´Ì¬Ê±´òÓ¡£¬±ÜÃâµ¥´¿ stopped µÈ´ıÊ±Ë¢ÆÁ */
 
   if (g_arm_step_state.explicit_step_requested ||
       g_arm_step_state.explicit_step_armed)
@@ -1657,14 +1657,14 @@ void arm_dbgmonitor_on_context_switch(FAR struct tcb_s *tcb)
       arm_dbgmonitor_step_window_freeze_debug_group();
     }
 
-  arm_breakpoint_prepare_resume(tcb); // å…ˆè®© breakpoint step-over é€»è¾‘åˆ¤æ–­æ˜¯å¦è¦æ¥ç®¡ã€‚
+  arm_breakpoint_prepare_resume(tcb); // ÏÈÈÃ breakpoint step-over Âß¼­ÅĞ¶ÏÊÇ·ñÒª½Ó¹Ü¡£
 
-  // åªæœ‰è¢«è°ƒè¯•çš„ç›®æ ‡çº¿ç¨‹æ‰èƒ½å¼€å¯ MONSTEPï¼Œé˜²æ­¢ Debug Group ç­‰éç›®æ ‡çº¿ç¨‹
-  // è¢«è°ƒåº¦æ—¶æå‰æ¶ˆè´¹å•æ­¥äº‹ä»¶ï¼Œå¯¼è‡´ç›®æ ‡çº¿ç¨‹æ­¥è¿›ä¸¢å¤±ã€‚
+  // Ö»ÓĞ±»µ÷ÊÔµÄÄ¿±êÏß³Ì²ÅÄÜ¿ªÆô MONSTEP£¬·ÀÖ¹ Debug Group µÈ·ÇÄ¿±êÏß³Ì
+  // ±»µ÷¶ÈÊ±ÌáÇ°Ïû·Ñµ¥²½ÊÂ¼ş£¬µ¼ÖÂÄ¿±êÏß³Ì²½½ø¶ªÊ§¡£
   //
-  // transfer_stop åœºæ™¯ï¼šstopped_tcb å·²è¢«åˆ‡åˆ° tcbï¼ˆæ–°ç›®æ ‡ï¼‰ï¼Œä½† breakpoint_active
-  // ä»ä¸º trueï¼ˆåŸåœæ­¢çº¿ç¨‹çš„æ–­ç‚¹ step-over ä¼šè¯å°šæœªæ¸…ç†ï¼‰ã€‚æ­¤æ—¶ tcb != breakpoint_tcbï¼Œ
-  // breakpoint_prepare_resume å¯¹ tcb ä¸åšä»»ä½•å¤„ç†ï¼Œå¿…é¡»åœ¨è¿™é‡Œç›´æ¥ arm MONSTEPã€‚
+  // transfer_stop ³¡¾°£ºstopped_tcb ÒÑ±»ÇĞµ½ tcb£¨ĞÂÄ¿±ê£©£¬µ« breakpoint_active
+  // ÈÔÎª true£¨Ô­Í£Ö¹Ïß³ÌµÄ¶Ïµã step-over »á»°ÉĞÎ´ÇåÀí£©¡£´ËÊ± tcb != breakpoint_tcb£¬
+  // breakpoint_prepare_resume ¶Ô tcb ²»×öÈÎºÎ´¦Àí£¬±ØĞëÔÚÕâÀïÖ±½Ó arm MONSTEP¡£
   if (g_arm_step_state.explicit_step_requested &&
       g_arm_dbgmonitor_stopped_tcb == tcb &&
       (!g_arm_step_state.breakpoint_active ||
@@ -1683,24 +1683,24 @@ void arm_dbgmonitor_on_context_switch(FAR struct tcb_s *tcb)
       (void)arm_dbgmonitor_step_arm();
     }
 
-  /* I-11 å¢å¼ºï¼šinterrupt é‡æŠ•é€’é’©å­ã€‚
+  /* I-11 ÔöÇ¿£ºinterrupt ÖØÍ¶µİ¹³×Ó¡£
    *
-   * è°ƒåº¦å³å°†åˆ‡åˆ°ä¸€ä¸ªåˆæ³•ç”¨æˆ·çº¿ç¨‹æ—¶ï¼Œé‡æ–° pend ä¸€æ¬¡ DemMonï¼Œç¡®ä¿ Branch D
-   * åœ¨è¯¥çº¿ç¨‹çš„ç¬¬ä¸€æ¡æŒ‡ä»¤å‰å‘½ä¸­ GDB å¼‚æ­¥ interruptï¼ˆCtrl-Cï¼‰ã€‚
+   * µ÷¶È¼´½«ÇĞµ½Ò»¸öºÏ·¨ÓÃ»§Ïß³ÌÊ±£¬ÖØĞÂ pend Ò»´Î DemMon£¬È·±£ Branch D
+   * ÔÚ¸ÃÏß³ÌµÄµÚÒ»ÌõÖ¸ÁîÇ°ÃüÖĞ GDB Òì²½ interrupt£¨Ctrl-C£©¡£
    *
-   * è§£å†³çš„é—®é¢˜ï¼šarm_dbgmonitor_request_interrupt() ç¬¬ä¸€æ¬¡ set MONPEND æ—¶ï¼Œ
-   * CPU å¯èƒ½æ°å¥½åœ¨ IRQ / Kernel / DebugGroup ä¸Šä¸‹æ–‡ï¼Œç¡¬ä»¶ take å Branch D
-   * å®ˆå«ä¸å‘½ä¸­ï¼Œflag ä¿ç•™ä½† MONPEND å·²è¢«ç¡¬ä»¶æ¸…é›¶ï¼›å¦‚æœç”¨æˆ·çº¿ç¨‹ä¸€ç›´çº¯ CPU
-   * ä¸æ’æ–­ç‚¹ï¼Œå°±å†ä¹Ÿæ— æ³•è§¦å‘æ–°ä¸€æ¬¡ DemMonã€‚è¿™é‡Œåœ¨æ¯æ¬¡è°ƒåº¦å°¾éƒ¨ä¸»åŠ¨è¡¥å‘ï¼Œ
-   * æŠŠ"ä»€ä¹ˆæ—¶å€™æŠ•é€’"ä»éšæœºå˜æˆç¡®å®šï¼ˆâ‰¤ ä¸€ä¸ª SysTickï¼‰ã€‚
+   * ½â¾öµÄÎÊÌâ£ºarm_dbgmonitor_request_interrupt() µÚÒ»´Î set MONPEND Ê±£¬
+   * CPU ¿ÉÄÜÇ¡ºÃÔÚ IRQ / Kernel / DebugGroup ÉÏÏÂÎÄ£¬Ó²¼ş take ºó Branch D
+   * ÊØÎÀ²»ÃüÖĞ£¬flag ±£Áôµ« MONPEND ÒÑ±»Ó²¼şÇåÁã£»Èç¹ûÓÃ»§Ïß³ÌÒ»Ö±´¿ CPU
+   * ²»×²¶Ïµã£¬¾ÍÔÙÒ²ÎŞ·¨´¥·¢ĞÂÒ»´Î DemMon¡£ÕâÀïÔÚÃ¿´Îµ÷¶ÈÎ²²¿Ö÷¶¯²¹·¢£¬
+   * °Ñ"Ê²Ã´Ê±ºòÍ¶µİ"´ÓËæ»ú±ä³ÉÈ·¶¨£¨¡Ü Ò»¸ö SysTick£©¡£
    *
-   * å®ˆå«ä¸ Branch D åŒï¼šincoming tcb å¿…é¡»æ˜¯é idle / é KernelGroup /
-   * é DebugGroup çš„åˆæ³•ç”¨æˆ·çº¿ç¨‹ï¼›å¹¶ä¸”å½“å‰ä¸åœ¨ step-over / passthrough /
-   * stopped çŠ¶æ€ï¼ˆé¿å…ä¸çŠ¶æ€æœºå åŠ ï¼‰ã€‚
+   * ÊØÎÀÓë Branch D Í¬£ºincoming tcb ±ØĞëÊÇ·Ç idle / ·Ç KernelGroup /
+   * ·Ç DebugGroup µÄºÏ·¨ÓÃ»§Ïß³Ì£»²¢ÇÒµ±Ç°²»ÔÚ step-over / passthrough /
+   * stopped ×´Ì¬£¨±ÜÃâÓë×´Ì¬»úµş¼Ó£©¡£
    *
-   * ä¸ä¼šé¥¿æ­»è°ƒåº¦å™¨ï¼šæ­¤å‡½æ•°è¿è¡Œåœ¨ IRQ ä¸Šä¸‹æ–‡ï¼ˆarm_doirq æœ«å°¾ï¼‰ï¼ŒDemMon
-   * ä¼˜å…ˆçº§ 16 < å½“å‰ IRQï¼Œpend åè¦ç­‰å¼‚å¸¸è¿”å›åˆ° thread mode æ‰æŠ•é€’ï¼Œ
-   * ä¸ä¼šæŠ¢å  PendSV/SysTickã€‚
+   * ²»»á¶öËÀµ÷¶ÈÆ÷£º´Ëº¯ÊıÔËĞĞÔÚ IRQ ÉÏÏÂÎÄ£¨arm_doirq Ä©Î²£©£¬DemMon
+   * ÓÅÏÈ¼¶ 16 < µ±Ç° IRQ£¬pend ºóÒªµÈÒì³£·µ»Øµ½ thread mode ²ÅÍ¶µİ£¬
+   * ²»»áÇÀÕ¼ PendSV/SysTick¡£
    */
 
   if (g_arm_dbgmonitor_interrupt_pending &&
@@ -1766,8 +1766,8 @@ int up_debugpoint_add(int type, void *addr, size_t size,
   int ret = -EINVAL;
 
 
-  // è¿™é‡Œç®¡ç†çš„æ˜¯â€œç”¨æˆ·å¯è§â€çš„ debugpoint æ³¨å†Œè¡¨ã€‚
-  // å½“å‰å®ç°ä¸ä¼šé¢å¤–é¢„ç•™å†…éƒ¨ä¸“ç”¨ç¡¬ä»¶æ–­ç‚¹æ§½ä½ï¼Œç¡¬ä»¶æ–­ç‚¹ step-over ç›´æ¥å¤ç”¨ç”¨æˆ·è‡ªå·±çš„ comparatorã€‚
+  // ÕâÀï¹ÜÀíµÄÊÇ¡°ÓÃ»§¿É¼û¡±µÄ debugpoint ×¢²á±í¡£
+  // µ±Ç°ÊµÏÖ²»»á¶îÍâÔ¤ÁôÄÚ²¿×¨ÓÃÓ²¼ş¶Ïµã²ÛÎ»£¬Ó²¼ş¶Ïµã step-over Ö±½Ó¸´ÓÃÓÃ»§×Ô¼ºµÄ comparator¡£
   if (type == DEBUGPOINT_SWBREAKPOINT && size == 0)
     {
       size = sizeof(uint16_t);
@@ -1778,21 +1778,21 @@ int up_debugpoint_add(int type, void *addr, size_t size,
       addr = (void *)((uintptr_t)addr & ~0x1);
     }
 
-  /* ç¡¬ä»¶æ–­ç‚¹ size ç»Ÿä¸€å½’ä¸€åŒ–ä¸º sizeof(uint16_t)ï¼Œä¸è½¯ä»¶æ–­ç‚¹ä¿æŒä¸€è‡´ã€‚
-   * GDB ä¼ æ¥çš„ Thumb kindï¼ˆ2 æˆ– 4ï¼‰å¯¹ FPB æ²¡æœ‰å®é™…æ„ä¹‰ï¼Œç»Ÿä¸€ä¸º 2
-   * å¯ç¡®ä¿ arm_find_breakpointï¼ˆæœç´¢æ—¶ä¹Ÿç”¨ sizeof(uint16_t)ï¼‰èƒ½æ­£ç¡®åŒ¹é…ã€‚ */
+  /* Ó²¼ş¶Ïµã size Í³Ò»¹éÒ»»¯Îª sizeof(uint16_t)£¬ÓëÈí¼ş¶Ïµã±£³ÖÒ»ÖÂ¡£
+   * GDB ´«À´µÄ Thumb kind£¨2 »ò 4£©¶Ô FPB Ã»ÓĞÊµ¼ÊÒâÒå£¬Í³Ò»Îª 2
+   * ¿ÉÈ·±£ arm_find_breakpoint£¨ËÑË÷Ê±Ò²ÓÃ sizeof(uint16_t)£©ÄÜÕıÈ·Æ¥Åä¡£ */
   if (type == DEBUGPOINT_BREAKPOINT)
     {
       size = sizeof(uint16_t);
     }
 
-  /* æ‹’ç»åŒåœ°å€æ··ç”¨è½¯/ç¡¬ä»¶æ–­ç‚¹ã€‚
+  /* ¾Ü¾øÍ¬µØÖ·»ìÓÃÈí/Ó²¼ş¶Ïµã¡£
    *
-   * åŸå› ï¼šè½¯ä»¶æ–­ç‚¹æ˜¯æŠŠå†…å­˜æ”¹æˆ BKPTï¼›ç¡¬ä»¶æ–­ç‚¹æ˜¯ FPB comparatorã€‚
-   * å¦‚æœåŒå€åŒæ—¶å­˜åœ¨ä¸¤è€…ï¼Œstep-over è·¯å¾„åªä¼šæ’¤æ‰å…¶ä¸­ä¸€ç§ï¼ˆæŒ‰å‘½ä¸­
-   * æ—¶åˆ†ç±»èµ° SWBP æˆ– HWBP åˆ†æ”¯ï¼‰ï¼Œå¦ä¸€ç§ä»ç„¶ä¼šè§¦å‘ BKPT å¼‚å¸¸å¹¶è¢«
-   * arm_swbreakpoint_resume_match åå¤"è¯†åˆ«ä¸ºç›®æ ‡æœ¬ä¼šè¯"ï¼Œå¯¼è‡´
-   * å•æ­¥æ°¸è¿œè·¨ä¸è¿‡å»ï¼ˆæ­»å¾ªç¯ï¼‰ã€‚
+   * Ô­Òò£ºÈí¼ş¶ÏµãÊÇ°ÑÄÚ´æ¸Ä³É BKPT£»Ó²¼ş¶ÏµãÊÇ FPB comparator¡£
+   * Èç¹ûÍ¬Ö·Í¬Ê±´æÔÚÁ½Õß£¬step-over Â·¾¶Ö»»á³·µôÆäÖĞÒ»ÖÖ£¨°´ÃüÖĞ
+   * Ê±·ÖÀà×ß SWBP »ò HWBP ·ÖÖ§£©£¬ÁíÒ»ÖÖÈÔÈ»»á´¥·¢ BKPT Òì³£²¢±»
+   * arm_swbreakpoint_resume_match ·´¸´"Ê¶±ğÎªÄ¿±ê±¾»á»°"£¬µ¼ÖÂ
+   * µ¥²½ÓÀÔ¶¿ç²»¹ıÈ¥£¨ËÀÑ­»·£©¡£
    */
   if (type == DEBUGPOINT_BREAKPOINT || type == DEBUGPOINT_SWBREAKPOINT)
     {
@@ -1851,7 +1851,7 @@ int up_debugpoint_add(int type, void *addr, size_t size,
 
   if (type == DEBUGPOINT_BREAKPOINT)
     {
-      ret = arm_breakpoint_add((uintptr_t)addr); // è¿™é‡Œç›´æ¥æ¶ˆè€—ä¸€ä¸ªçœŸå®çš„ FPB comparatorï¼Œå¤±è´¥å¿…é¡»åŸæ ·è¿”å›ã€‚
+      ret = arm_breakpoint_add((uintptr_t)addr); // ÕâÀïÖ±½ÓÏûºÄÒ»¸öÕæÊµµÄ FPB comparator£¬Ê§°Ü±ØĞëÔ­Ñù·µ»Ø¡£
     }
   else if (type == DEBUGPOINT_SWBREAKPOINT)
     {
@@ -1913,7 +1913,7 @@ int up_debugpoint_remove(int type, void *addr, size_t size)
 
   uint32_t i;
 
-  // remove ä¹Ÿæ˜¯å…ˆåœ¨è½¯ä»¶ç™»è®°è¡¨é‡Œæ‰¾åˆ°å¯¹åº”é¡¹ï¼Œå†å»åšåº•å±‚ FPB / DWT / BKPT çš„å®é™…æ’¤é”€åŠ¨ä½œã€‚
+  // remove Ò²ÊÇÏÈÔÚÈí¼şµÇ¼Ç±íÀïÕÒµ½¶ÔÓ¦Ïî£¬ÔÙÈ¥×öµ×²ã FPB / DWT / BKPT µÄÊµ¼Ê³·Ïú¶¯×÷¡£
   if (type == DEBUGPOINT_SWBREAKPOINT && size == 0)
     {
       size = sizeof(uint16_t);
@@ -1942,20 +1942,20 @@ int up_debugpoint_remove(int type, void *addr, size_t size)
 
   if (type == DEBUGPOINT_BREAKPOINT)
     {
-      /* é¡ºåºå¾ˆå…³é”®ï¼šå…ˆæ¸… step-over çŠ¶æ€æœºï¼Œå†æ’¤ comparatorã€‚
+      /* Ë³ĞòºÜ¹Ø¼ü£ºÏÈÇå step-over ×´Ì¬»ú£¬ÔÙ³· comparator¡£
        *
-       * åŸå› ï¼šå¦‚æœæ­¤ hwbp å½“å‰æ­£å¤„äº step-over ä¼šè¯ä¸­ï¼Œ
-       * arm_breakpoint_prepare_resume å·²ç»æŠŠ comparator ä¸´æ—¶æ’¤æ‰äº†ï¼›
-       * åç»­ HALTED èµ° arm_breakpoint_step_complete ä¼šæ— æ¡ä»¶ add å›å»ã€‚
-       * å¿…é¡»**å…ˆ**æŠ¹æ‰ä¼šè¯çŠ¶æ€ï¼Œå¦åˆ™ step_complete ä¼šæŠŠç”¨æˆ·å·²åˆ çš„
-       * ç¡¬ä»¶æ–­ç‚¹å·å·å¤æ´»ï¼›å¹¶ä¸”æ­¤æ—¶ arm_breakpoint_remove ä¹Ÿä¼šå› 
-       * comparator ä¸åœ¨ä½è€Œè¿”å› -EINVALï¼Œä½†è¿™ä¸æ˜¯é”™è¯¯ã€‚ */
+       * Ô­Òò£ºÈç¹û´Ë hwbp µ±Ç°Õı´¦ÓÚ step-over »á»°ÖĞ£¬
+       * arm_breakpoint_prepare_resume ÒÑ¾­°Ñ comparator ÁÙÊ±³·µôÁË£»
+       * ºóĞø HALTED ×ß arm_breakpoint_step_complete »áÎŞÌõ¼ş add »ØÈ¥¡£
+       * ±ØĞë**ÏÈ**Ä¨µô»á»°×´Ì¬£¬·ñÔò step_complete »á°ÑÓÃ»§ÒÑÉ¾µÄ
+       * Ó²¼ş¶ÏµãÍµÍµ¸´»î£»²¢ÇÒ´ËÊ± arm_breakpoint_remove Ò²»áÒò
+       * comparator ²»ÔÚÎ»¶ø·µ»Ø -EINVAL£¬µ«Õâ²»ÊÇ´íÎó¡£ */
       arm_breakpoint_step_remove_state(type, (uintptr_t)addr);
       ret = arm_breakpoint_remove((uintptr_t)addr);
       if (ret == -EINVAL)
         {
-          /* comparator å·²ä¸åœ¨ä½ï¼ˆè¢« step-over ä¸´æ—¶æ’¤æ‰ï¼Œæˆ–æœ¬å°±æ²¡è£…ä¸Šï¼‰ï¼š
-           * step state å·²æ¸…ï¼Œç™»è®°è¡¨ slot ä¹Ÿå³å°† memsetï¼Œè§†ä¸ºæˆåŠŸã€‚ */
+          /* comparator ÒÑ²»ÔÚÎ»£¨±» step-over ÁÙÊ±³·µô£¬»ò±¾¾ÍÃ»×°ÉÏ£©£º
+           * step state ÒÑÇå£¬µÇ¼Ç±í slot Ò²¼´½« memset£¬ÊÓÎª³É¹¦¡£ */
           ret = 0;
         }
     }
@@ -1970,7 +1970,7 @@ int up_debugpoint_remove(int type, void *addr, size_t size)
 
       if (ret >= 0)
         {
-          arm_breakpoint_step_remove_state(type, (uintptr_t)addr); // æ—¢ç„¶ç”¨æˆ·å·²ç»åˆ é™¤ï¼Œå°±ä¸å…è®¸æ—§ä¼šè¯åé¢å†é‡æ‰“ BKPTã€‚
+          arm_breakpoint_step_remove_state(type, (uintptr_t)addr); // ¼ÈÈ»ÓÃ»§ÒÑ¾­É¾³ı£¬¾Í²»ÔÊĞí¾É»á»°ºóÃæÔÙÖØ´ò BKPT¡£
         }
     }
   else if (type == DEBUGPOINT_WATCHPOINT_RO ||
@@ -2009,7 +2009,7 @@ int arm_enable_dbgmonitor(void)
 
   if (getreg32(NVIC_DHCSR) & NVIC_DHCSR_C_DEBUGEN)
     {
-      return OK; // å·²ç»å¤„åœ¨å¤–éƒ¨è°ƒè¯•æ¨¡å¼ï¼ˆjtag/swoï¼‰æ—¶ï¼Œç›´æ¥è¿”å›ã€‚
+      return OK; // ÒÑ¾­´¦ÔÚÍâ²¿µ÷ÊÔÄ£Ê½£¨jtag/swo£©Ê±£¬Ö±½Ó·µ»Ø¡£
     }
   arm_fpb_init();
   arm_dwt_init();
@@ -2048,7 +2048,7 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
       g_arm_step_state.breakpoint_step_armed,
       g_arm_step_state.passthrough_active);
 
-  // DebugMonitor æ•´ä½“åˆ†ä¸‰æ®µï¼šHALTED æ”¶å°¾ã€BKPT æ–­ç‚¹å‘½ä¸­ã€DWTTRAP è§‚å¯Ÿç‚¹å‘½ä¸­ã€‚
+  // DebugMonitor ÕûÌå·ÖÈı¶Î£ºHALTED ÊÕÎ²¡¢BKPT ¶ÏµãÃüÖĞ¡¢DWTTRAP ¹Û²ìµãÃüÖĞ¡£
   if ((dfsr & NVIC_DFAULTS_HALTED) != 0)
     {
       FAR struct tcb_s *current = this_task();
@@ -2065,15 +2065,15 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
 
       if (g_arm_step_state.passthrough_active)
         {
-          /* passthrough æ”¶å°¾çš„ä¸å˜å¼ï¼šæ— è®ºè¿™æ¬¡ HALTED æ˜¯ä¸æ˜¯ passthrough
-           * æ‰€æœ‰è€…æœ¬èº«è§¦å‘çš„ï¼ˆä¹Ÿå¯èƒ½æ˜¯ IRQ å·è·‘äº†ä¸€æ¡åŸå§‹æŒ‡ä»¤ï¼‰ï¼Œ
-           * éƒ½å¿…é¡»æŠŠ BKPT/comparator é‡æ–° patch å›å» â€”â€” å› ä¸ºåªè¦åœ°å€
-           * æ²¡æœ‰æ–­ç‚¹ï¼Œæ‰€æœ‰è€…ä¸‹æ¬¡æ ¹æœ¬æ— æ³•é‡æ–°è¿›å…¥ passthroughã€‚
-           * æ‰€æœ‰è€…çœŸæ­£è·¨è¶ŠæˆåŠŸçš„æ£€æŸ¥ä¸éœ€è¦ï¼šæ‰€æœ‰è€…çš„ PC ä»ç„¶åœåœ¨æ–­ç‚¹
-           * åœ°å€ï¼Œä¸‹æ¬¡è¢«è°ƒåº¦æ—¶ä¼šå†æ¬¡æ’ BKPTï¼Œè‡ªç„¶é‡åš passthroughã€‚ */
+          /* passthrough ÊÕÎ²µÄ²»±äÊ½£ºÎŞÂÛÕâ´Î HALTED ÊÇ²»ÊÇ passthrough
+           * ËùÓĞÕß±¾Éí´¥·¢µÄ£¨Ò²¿ÉÄÜÊÇ IRQ ÍµÅÜÁËÒ»ÌõÔ­Ê¼Ö¸Áî£©£¬
+           * ¶¼±ØĞë°Ñ BKPT/comparator ÖØĞÂ patch »ØÈ¥ ¡ª¡ª ÒòÎªÖ»ÒªµØÖ·
+           * Ã»ÓĞ¶Ïµã£¬ËùÓĞÕßÏÂ´Î¸ù±¾ÎŞ·¨ÖØĞÂ½øÈë passthrough¡£
+           * ËùÓĞÕßÕæÕı¿çÔ½³É¹¦µÄ¼ì²é²»ĞèÒª£ºËùÓĞÕßµÄ PC ÈÔÈ»Í£ÔÚ¶Ïµã
+           * µØÖ·£¬ÏÂ´Î±»µ÷¶ÈÊ±»áÔÙ´Î×² BKPT£¬×ÔÈ»ÖØ×ö passthrough¡£ */
           if (g_arm_step_state.passthrough_is_hwbp)
             {
-              /* ç¡¬ä»¶æ–­ç‚¹ï¼šé‡æ–° add comparator */
+              /* Ó²¼ş¶Ïµã£ºÖØĞÂ add comparator */
               FAR struct arm_debug_s *ptdebug_hw =
                 arm_find_breakpoint(g_arm_step_state.passthrough_addr);
               if (ptdebug_hw != NULL)
@@ -2083,9 +2083,9 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
             }
           else
             {
-              /* è½¯ä»¶æ–­ç‚¹ï¼šé‡æ–° patch BKPTã€‚æ³¨æ„ï¼šoriginal_insn åœ¨ add é˜¶æ®µ
-               * å·²ç»å†™å…¥ç™»è®°è¡¨ï¼Œpassthrough è·¯å¾„**ç»ä¸**å›å†™ç™»è®°è¡¨ï¼Œ
-               * å¦åˆ™ä¼šæ±¡æŸ“ç›®æ ‡çº¿ç¨‹çš„æ–­ç‚¹ã€‚
+              /* Èí¼ş¶Ïµã£ºÖØĞÂ patch BKPT¡£×¢Òâ£ºoriginal_insn ÔÚ add ½×¶Î
+               * ÒÑ¾­Ğ´ÈëµÇ¼Ç±í£¬passthrough Â·¾¶**¾ø²»**»ØĞ´µÇ¼Ç±í£¬
+               * ·ñÔò»áÎÛÈ¾Ä¿±êÏß³ÌµÄ¶Ïµã¡£
                */
               FAR struct arm_debug_s *ptdebug =
                 arm_find_swbreakpoint(g_arm_step_state.passthrough_addr);
@@ -2098,8 +2098,8 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
                 }
             }
 
-          /* åªæœ‰åœ¨æ²¡æœ‰å¹¶å‘çš„ breakpoint step-over ä»åœ¨ç­‰å¾… MON_STEP æ—¶
-           * æ‰èƒ½å…³ MON_STEPï¼›å¦åˆ™ä¼šå·èµ° T1 çš„å•æ­¥å¯¼è‡´ T1 è·¨è¶Šå¤±è´¥ã€‚
+          /* Ö»ÓĞÔÚÃ»ÓĞ²¢·¢µÄ breakpoint step-over ÈÔÔÚµÈ´ı MON_STEP Ê±
+           * ²ÅÄÜ¹Ø MON_STEP£»·ñÔò»áÍµ×ß T1 µÄµ¥²½µ¼ÖÂ T1 ¿çÔ½Ê§°Ü¡£
            */
           if (!(g_arm_step_state.breakpoint_active &&
                 g_arm_step_state.breakpoint_step_armed))
@@ -2115,32 +2115,32 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
                 (g_arm_step_state.breakpoint_tcb != NULL &&
                  g_arm_step_state.breakpoint_tcb != current)))
         {
-          /* è™šå‡ step å®Œæˆï¼šMON_STEP è§¦å‘æ—¶å½“å‰ä¸æ˜¯ä¼šè¯çš„ç›®æ ‡çº¿ç¨‹ï¼Œ
-           * æˆ–è€… CPU è¿˜åœ¨ IRQ ä¸Šä¸‹æ–‡ã€‚è¿™æ„å‘³ç€ T1 çš„"ä¸‹ä¸€æ¡æŒ‡ä»¤"è¢«
-           * åˆ«äººå·è·‘äº†ã€‚å¤„ç†æ–¹å¼ï¼šæŠŠ BKPT/comparator é‡æ–° patch å›å»ï¼Œ
-           * å…³ MON_STEPï¼Œä½†ä¿ç•™ step-over ä¼šè¯æœ¬èº«ï¼ˆbreakpoint_active /
-           * explicit_step_armed ä¸åŠ¨ï¼‰ã€‚ç­‰ owner çœŸæ­£è¢«è°ƒåº¦å›æ¥æ—¶ï¼Œ
-           * arm_breakpoint_prepare_resume() ä¼šé‡æ–° arm MONSTEPï¼š
-           * - hwbp: comparator ä»ä¿æŒç§»é™¤çŠ¶æ€ï¼Œowner å•æ­¥å®Œæˆåå†ç»Ÿä¸€ add å›å»ã€‚
-           * - swbp: ä¿æŒåŸå§‹æŒ‡ä»¤ä¸é‡æ‰“ BKPTï¼Œowner ç›´æ¥å•æ­¥æ‰§è¡ŒåŸå§‹æŒ‡ä»¤ï¼Œ
-           *         å®Œæˆåå†ç”± arm_breakpoint_step_complete() ç»Ÿä¸€ patch å›å»ã€‚
+          /* Ğé¼Ù step Íê³É£ºMON_STEP ´¥·¢Ê±µ±Ç°²»ÊÇ»á»°µÄÄ¿±êÏß³Ì£¬
+           * »òÕß CPU »¹ÔÚ IRQ ÉÏÏÂÎÄ¡£ÕâÒâÎ¶×Å T1 µÄ"ÏÂÒ»ÌõÖ¸Áî"±»
+           * ±ğÈËÍµÅÜÁË¡£´¦Àí·½Ê½£º°Ñ BKPT/comparator ÖØĞÂ patch »ØÈ¥£¬
+           * ¹Ø MON_STEP£¬µ«±£Áô step-over »á»°±¾Éí£¨breakpoint_active /
+           * explicit_step_armed ²»¶¯£©¡£µÈ owner ÕæÕı±»µ÷¶È»ØÀ´Ê±£¬
+           * arm_breakpoint_prepare_resume() »áÖØĞÂ arm MONSTEP£º
+           * - hwbp: comparator ÈÔ±£³ÖÒÆ³ı×´Ì¬£¬owner µ¥²½Íê³ÉºóÔÙÍ³Ò» add »ØÈ¥¡£
+           * - swbp: ±£³ÖÔ­Ê¼Ö¸Áî²»ÖØ´ò BKPT£¬owner Ö±½Óµ¥²½Ö´ĞĞÔ­Ê¼Ö¸Áî£¬
+           *         Íê³ÉºóÔÙÓÉ arm_breakpoint_step_complete() Í³Ò» patch »ØÈ¥¡£
            */
           if (g_arm_step_state.breakpoint_type == DEBUGPOINT_SWBREAKPOINT)
             {
-              /* è½¯ä»¶æ–­ç‚¹çš„ spurious-step ä¸è¦ç«‹åˆ»é‡æ‰“ BKPTã€‚
-               * å¦åˆ™ Debug Group / é owner çº¿ç¨‹ä¼šç»§ç»­åå¤æ’åŒå€ BKPTï¼Œ
-               * å¹²æ‰° owner çš„ in-flight step-overã€‚ */
+              /* Èí¼ş¶ÏµãµÄ spurious-step ²»ÒªÁ¢¿ÌÖØ´ò BKPT¡£
+               * ·ñÔò Debug Group / ·Ç owner Ïß³Ì»á¼ÌĞø·´¸´×²Í¬Ö· BKPT£¬
+               * ¸ÉÈÅ owner µÄ in-flight step-over¡£ */
             }
           else if (g_arm_step_state.breakpoint_type == DEBUGPOINT_BREAKPOINT)
             {
-              /* ç¡¬ä»¶æ–­ç‚¹çš„ spurious-step ä¸è¦ç«‹åˆ» add å› comparatorã€‚
-               * è¿™é‡Œçš„ HALTED è¯´æ˜ owner çš„å•æ­¥è¢«é owner çº¿ç¨‹ï¼ˆå…¸å‹æ˜¯
-               * Debug Group çº¿ç¨‹ï¼‰å·è·‘æ¶ˆè´¹äº†ï¼›å¦‚æœæ­¤æ—¶æŠŠ FPB ç«‹åˆ»åŠ å›ï¼Œ
-               * é owner çº¿ç¨‹ä¼šç»§ç»­åå¤å‘½ä¸­åŒä¸€ä¸ª hwbpï¼ŒæŒç»­æ‰°ä¹± owner
-               * çš„ step-overã€‚ä¿ç•™ comparator ä¸ºâ€œå·²ç§»é™¤â€çŠ¶æ€ï¼Œç­‰ owner
-               * ä¸‹ä¸€æ¬¡çœŸæ­£è¢«è°ƒåº¦æ—¶ç”± arm_breakpoint_prepare_resume() é‡æ–°
-               * arm MONSTEPï¼›ç­‰ owner çš„ HALTED æ­£å¸¸æ”¶å°¾æ—¶ï¼Œå†ç”±
-               * arm_breakpoint_step_complete() ç»Ÿä¸€ add å›å»ã€‚ */
+              /* Ó²¼ş¶ÏµãµÄ spurious-step ²»ÒªÁ¢¿Ì add »Ø comparator¡£
+               * ÕâÀïµÄ HALTED ËµÃ÷ owner µÄµ¥²½±»·Ç owner Ïß³Ì£¨µäĞÍÊÇ
+               * Debug Group Ïß³Ì£©ÍµÅÜÏû·ÑÁË£»Èç¹û´ËÊ±°Ñ FPB Á¢¿Ì¼Ó»Ø£¬
+               * ·Ç owner Ïß³Ì»á¼ÌĞø·´¸´ÃüÖĞÍ¬Ò»¸ö hwbp£¬³ÖĞøÈÅÂÒ owner
+               * µÄ step-over¡£±£Áô comparator Îª¡°ÒÑÒÆ³ı¡±×´Ì¬£¬µÈ owner
+               * ÏÂÒ»´ÎÕæÕı±»µ÷¶ÈÊ±ÓÉ arm_breakpoint_prepare_resume() ÖØĞÂ
+               * arm MONSTEP£»µÈ owner µÄ HALTED Õı³£ÊÕÎ²Ê±£¬ÔÙÓÉ
+               * arm_breakpoint_step_complete() Í³Ò» add »ØÈ¥¡£ */
             }
 
           arm_monstep_enable(false);
@@ -2148,22 +2148,22 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
         }
       else
         {
-          /* çœŸ step-over å®Œæˆè·¯å¾„ã€‚step_complete å†…éƒ¨å·²ç»å®Œæˆ repatch /
-           * comparator add-back / å…³ MS / memsetï¼›è¿™é‡Œåªæ ¹æ®è¯­ä¹‰åˆ†æµä¸ŠæŠ¥ã€‚
-           * æ³¨æ„ï¼šä¸èƒ½å†è¯» g_arm_step_state.explicit_step_armed â€”â€” å·²è¢« memset æ¸…é›¶ï¼Œ
-           * æ”¹ç”±è¿”å›çš„æšä¸¾ä¼ è¾¾"è¿™æ˜¯ä¸æ˜¯ç”¨æˆ·æ˜¾å¼ step"ï¼ˆå‚è§ D-12 / I-5ï¼‰ã€‚
+          /* Õæ step-over Íê³ÉÂ·¾¶¡£step_complete ÄÚ²¿ÒÑ¾­Íê³É repatch /
+           * comparator add-back / ¹Ø MS / memset£»ÕâÀïÖ»¸ù¾İÓïÒå·ÖÁ÷ÉÏ±¨¡£
+           * ×¢Òâ£º²»ÄÜÔÙ¶Á g_arm_step_state.explicit_step_armed ¡ª¡ª ÒÑ±» memset ÇåÁã£¬
+           * ¸ÄÓÉ·µ»ØµÄÃ¶¾Ù´«´ï"ÕâÊÇ²»ÊÇÓÃ»§ÏÔÊ½ step"£¨²Î¼û D-12 / I-5£©¡£
            */
           switch (arm_breakpoint_step_complete())
             {
               case STEP_COMPLETE_EXPLICIT:
-                arm_dbgmonitor_step_disarm(); // ç”¨æˆ·æ˜¾å¼è¯·æ±‚çš„ stepï¼Œè¦å‘ä¸Šå±‚æŠ¥å‘Š step stopã€‚
+                arm_dbgmonitor_step_disarm(); // ÓÃ»§ÏÔÊ½ÇëÇóµÄ step£¬ÒªÏòÉÏ²ã±¨¸æ step stop¡£
                 arm_steppoint_match();
                 break;
 
               case STEP_COMPLETE_HIDDEN:
                 if (arm_has_steppoint())
                   {
-                    arm_steppoint_match(); // ä¸Šå±‚æ³¨å†Œäº† STEPPOINT slotï¼šå…¼å®¹åœ°æŠŠ step äº‹ä»¶é€å‡ºå»ã€‚
+                    arm_steppoint_match(); // ÉÏ²ã×¢²áÁË STEPPOINT slot£º¼æÈİµØ°Ñ step ÊÂ¼şÍ¸³öÈ¥¡£
                   }
                 break;
 
@@ -2178,7 +2178,7 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
     {
       if (!arm_breakpoint_hit(regs[REG_PC], &regs[REG_PC], in_irq))
         {
-          arm_breakpoint_match(regs[REG_PC]); // å¦‚æœä¸æ˜¯æˆ‘ä»¬è¿™å¥— step-over è·¯å¾„ï¼Œå°±é€€å›æ™®é€š breakpoint matchã€‚
+          arm_breakpoint_match(regs[REG_PC]); // Èç¹û²»ÊÇÎÒÃÇÕâÌ× step-over Â·¾¶£¬¾ÍÍË»ØÆÕÍ¨ breakpoint match¡£
         }
     }
 
@@ -2187,20 +2187,20 @@ int arm_dbgmonitor(int irq, void *context, void *arg)
       arm_watchpoint_match();
     }
 
-  /* Branch D: GDB å¼‚æ­¥ interruptï¼ˆCtrl-Cï¼‰ã€‚
+  /* Branch D: GDB Òì²½ interrupt£¨Ctrl-C£©¡£
    *
-   * å¿…é¡»æ”¾åœ¨æ‰€æœ‰çœŸå® debug äº‹ä»¶ä¹‹åï¼šå¦‚æœåŒä¸€æ¬¡ DemMon åŒæ—¶æºå¸¦ HALTED/
-   * BKPT/DWTTRAPï¼Œå…ˆæŠŠçœŸå®äº‹ä»¶æŠ¥å‘Šå®Œï¼Œæœ¬æ¬¡ä¿ç•™ flag ä¸æ¶ˆè´¹ï¼Œé¿å…åŒ stop
-   * ä¸çŠ¶æ€æœºå†²çªã€‚å‘½ä¸­æ¡ä»¶ï¼ˆä¸å˜å¼ I-11ï¼‰ï¼š
-   *   - !in_irq                  å½“å‰ä¸åœ¨å¼‚å¸¸ä¸Šä¸‹æ–‡ï¼ˆthread modeï¼‰
-   *   - æ²¡æœ‰çº¿ç¨‹æ­£åœåœ¨ stop sem  é¿å…ä¸å·² stopped çš„ä¼šè¯å åŠ 
-   *   - æ²¡æœ‰ step-over ä¼šè¯      é¿å…ç ´å hidden/explicit step æ”¶å°¾
-   *   - å½“å‰çº¿ç¨‹ä¸æ˜¯ idle / KernelGroup / DebugGroup
+   * ±ØĞë·ÅÔÚËùÓĞÕæÊµ debug ÊÂ¼şÖ®ºó£ºÈç¹ûÍ¬Ò»´Î DemMon Í¬Ê±Ğ¯´ø HALTED/
+   * BKPT/DWTTRAP£¬ÏÈ°ÑÕæÊµÊÂ¼ş±¨¸æÍê£¬±¾´Î±£Áô flag ²»Ïû·Ñ£¬±ÜÃâË« stop
+   * Óë×´Ì¬»ú³åÍ»¡£ÃüÖĞÌõ¼ş£¨²»±äÊ½ I-11£©£º
+   *   - !in_irq                  µ±Ç°²»ÔÚÒì³£ÉÏÏÂÎÄ£¨thread mode£©
+   *   - Ã»ÓĞÏß³ÌÕıÍ£ÔÚ stop sem  ±ÜÃâÓëÒÑ stopped µÄ»á»°µş¼Ó
+   *   - Ã»ÓĞ step-over »á»°      ±ÜÃâÆÆ»µ hidden/explicit step ÊÕÎ²
+   *   - µ±Ç°Ïß³Ì²»ÊÇ idle / KernelGroup / DebugGroup
    *
-   * Branch D å†…**ä¸**é‡ pend MONPENDï¼ˆDemMon ä¼˜å…ˆçº§ 16 > PendSV/SysTick
-   * çš„ 0xFFï¼Œåœ¨ IRQ è·¯å¾„ç´§å¯†é‡ pend ä¼šé¥¿æ­»è°ƒåº¦å™¨ï¼‰ã€‚è¡¥å‘åŠ¨ä½œç”±
-   * arm_dbgmonitor_on_context_switch() åœ¨è°ƒåº¦å°¾éƒ¨å®Œæˆï¼šé‚£é‡Œ pend ä¹‹åä¼š
-   * é€šè¿‡å¼‚å¸¸è¿”å›åˆ° thread mode æ‰æŠ•é€’ï¼Œä¸ä¼šæŠ¢å  PendSV/SysTickã€‚
+   * Branch D ÄÚ**²»**ÖØ pend MONPEND£¨DemMon ÓÅÏÈ¼¶ 16 > PendSV/SysTick
+   * µÄ 0xFF£¬ÔÚ IRQ Â·¾¶½ôÃÜÖØ pend »á¶öËÀµ÷¶ÈÆ÷£©¡£²¹·¢¶¯×÷ÓÉ
+   * arm_dbgmonitor_on_context_switch() ÔÚµ÷¶ÈÎ²²¿Íê³É£ºÄÇÀï pend Ö®ºó»á
+   * Í¨¹ıÒì³£·µ»Øµ½ thread mode ²ÅÍ¶µİ£¬²»»áÇÀÕ¼ PendSV/SysTick¡£
    */
 
   if (g_arm_dbgmonitor_interrupt_pending && !in_irq &&

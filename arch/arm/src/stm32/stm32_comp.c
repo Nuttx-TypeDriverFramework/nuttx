@@ -29,7 +29,7 @@
 #include <stdint.h>
 #include <errno.h>
 #include <assert.h>
-#include <debug.h>
+#include <nuttx/debug.h>
 
 #include <arch/board/board.h>
 #include <nuttx/analog/comp.h>
@@ -47,9 +47,9 @@
  *   - STM32 COMP IP version 2: SMT32G4XXX
  */
 
-#if defined(CONFIG_STM32_HAVE_IP_COMP_V1)
+#if defined(CONFIG_STM32_HAVE_IP_COMP_M3M4_V1)
 #  include "stm32_comp_v1.c"
-#elif defined(CONFIG_STM32_HAVE_IP_COMP_V2)
+#elif defined(CONFIG_STM32_HAVE_IP_COMP_M3M4_V2)
 #  include "stm32_comp_v2.c"
 #else
 #  error "STM32 COMP IP version not supported."

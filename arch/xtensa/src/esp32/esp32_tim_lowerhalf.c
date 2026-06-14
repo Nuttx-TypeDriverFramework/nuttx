@@ -28,7 +28,7 @@
 #include <string.h>
 #include <assert.h>
 #include <errno.h>
-#include <debug.h>
+#include <nuttx/debug.h>
 #include <sys/types.h>
 
 #include <nuttx/arch.h>
@@ -408,7 +408,7 @@ static int esp32_timer_settimeout(struct timer_lowerhalf_s *lower,
 
   /* Set the timeout */
 
-  ESP32_TIM_SETALRVL(priv->tim, (uint64_t)timeout);
+  ESP32_TIM_SETALRVL(priv->tim, timeout);
 
   return ret;
 }

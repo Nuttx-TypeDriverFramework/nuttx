@@ -29,7 +29,7 @@
 #include <stdint.h>
 #include <pthread.h>
 #include <errno.h>
-#include <debug.h>
+#include <nuttx/debug.h>
 
 #include <nuttx/semaphore.h>
 #include <nuttx/pthread.h>
@@ -86,7 +86,7 @@ int pthread_mutex_init(FAR pthread_mutex_t *mutex,
   mutex->flags = attr && attr->robust == PTHREAD_MUTEX_ROBUST ?
                  _PTHREAD_MFLAGS_ROBUST : 0;
 #  else
-  mutex->flags = 0;
+  mutex->flags = _PTHREAD_MFLAGS_ROBUST;
 #  endif
 #endif
 

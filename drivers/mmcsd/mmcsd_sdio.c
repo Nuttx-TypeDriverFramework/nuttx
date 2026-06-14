@@ -41,7 +41,7 @@
 #include <unistd.h>
 #include <string.h>
 #include <assert.h>
-#include <debug.h>
+#include <nuttx/debug.h>
 #include <errno.h>
 
 #include <nuttx/kmalloc.h>
@@ -160,7 +160,9 @@ static int     mmcsd_get_r1(FAR struct mmcsd_state_s *priv,
                             FAR uint32_t *r1);
 static int     mmcsd_verifystate(FAR struct mmcsd_state_s *priv,
                                  uint32_t status);
+#ifdef CONFIG_MMCSD_MMCSUPPORT
 static int     mmcsd_switch(FAR struct mmcsd_state_s *priv, uint32_t arg);
+#endif
 
 /* Transfer helpers *********************************************************/
 
@@ -249,6 +251,7 @@ static const struct block_operations g_bops =
 static FAR const char *g_partname[MMCSD_PART_COUNT] =
     {
       "",
+#ifdef CONFIG_MMCSD_MMCSUPPORT
       "boot0",
       "boot1",
       "rpmb",
@@ -256,6 +259,7 @@ static FAR const char *g_partname[MMCSD_PART_COUNT] =
       "gp2",
       "gp3",
       "gp4"
+#endif
     };
 
 /****************************************************************************
@@ -1073,6 +1077,7 @@ static void mmcsd_decode_scr(FAR struct mmcsd_state_s *priv, uint32_t scr[2])
  *
  ****************************************************************************/
 
+#ifdef CONFIG_MMCSD_MMCSUPPORT
 static int mmcsd_switch(FAR struct mmcsd_state_s *priv, uint32_t arg)
 {
   /* After putting a slave into transfer state, master sends
@@ -1118,6 +1123,7 @@ static int mmcsd_switch(FAR struct mmcsd_state_s *priv, uint32_t arg)
   priv->wrbusy = true;
   return mmcsd_recv_r1(priv, MMCSD_CMD6);
 }
+#endif
 
 /****************************************************************************
  * Name: mmcsd_get_r1
@@ -1482,7 +1488,9 @@ static ssize_t mmcsd_readsingle(FAR struct mmcsd_part_s *part,
                                 FAR uint8_t *buffer, off_t startblock)
 {
   FAR struct mmcsd_state_s *priv = part->priv;
+#ifdef CONFIG_MMCSD_MMCSUPPORT
   uint32_t partnum = part - priv->part;
+#endif
   off_t offset;
   int ret;
 #ifdef CONFIG_SDIO_DMA
@@ -1502,6 +1510,7 @@ static ssize_t mmcsd_readsingle(FAR struct mmcsd_part_s *part,
       return -EPERM;
     }
 
+#ifdef CONFIG_MMCSD_MMCSUPPORT
   if (priv->partnum != partnum)
     {
       ret = mmcsd_switch(priv, MMC_CMD6_MODE(MMC_CMD6_MODE_WRITE_BYTE) |
@@ -1515,6 +1524,7 @@ static ssize_t mmcsd_readsingle(FAR struct mmcsd_part_s *part,
 
       priv->partnum = partnum;
     }
+#endif
 
 #if defined(CONFIG_SDIO_DMA)
 	 /* If we think we are going to perform a DMA transfer, make sure that we
@@ -1670,7 +1680,9 @@ static ssize_t mmcsd_readmultiple(FAR struct mmcsd_part_s *part,
 {
   FAR struct mmcsd_state_s *priv = part->priv;
   size_t nbytes = nblocks << priv->blockshift;
+#ifdef CONFIG_MMCSD_MMCSUPPORT
   uint32_t partnum = part - priv->part;
+#endif
   off_t  offset;
   int ret;
 #if defined(CONFIG_SDIO_DMA)
@@ -1690,6 +1702,7 @@ static ssize_t mmcsd_readmultiple(FAR struct mmcsd_part_s *part,
       return -EPERM;
     }
 
+#ifdef CONFIG_MMCSD_MMCSUPPORT
   if (priv->partnum != partnum)
     {
       ret = mmcsd_switch(priv, MMC_CMD6_MODE(MMC_CMD6_MODE_WRITE_BYTE) |
@@ -1703,6 +1716,7 @@ static ssize_t mmcsd_readmultiple(FAR struct mmcsd_part_s *part,
 
       priv->partnum = partnum;
     }
+#endif
 
 #if defined(CONFIG_SDIO_DMA)
   /* If we think we are going to perform a DMA transfer, make sure that we
@@ -1878,7 +1892,9 @@ static ssize_t mmcsd_writesingle(FAR struct mmcsd_part_s *part,
                                  FAR const uint8_t *buffer, off_t startblock)
 {
   FAR struct mmcsd_state_s *priv = part->priv;
+#ifdef CONFIG_MMCSD_MMCSUPPORT
   uint32_t partnum = part - priv->part;
+#endif
   off_t offset;
   int ret;
 
@@ -1902,6 +1918,7 @@ static ssize_t mmcsd_writesingle(FAR struct mmcsd_part_s *part,
       return -EPERM;
     }
 
+#ifdef CONFIG_MMCSD_MMCSUPPORT
   if (priv->partnum != partnum)
     {
       ret = mmcsd_switch(priv, MMC_CMD6_MODE(MMC_CMD6_MODE_WRITE_BYTE) |
@@ -1915,6 +1932,7 @@ static ssize_t mmcsd_writesingle(FAR struct mmcsd_part_s *part,
 
       priv->partnum = partnum;
     }
+#endif
 
 #if defined(CONFIG_SDIO_DMA) 
    if ((priv->caps & SDIO_CAPS_DMASUPPORTED) != 0)
@@ -2097,7 +2115,9 @@ static ssize_t mmcsd_writemultiple(FAR struct mmcsd_part_s *part,
 {
   FAR struct mmcsd_state_s *priv = part->priv;
   size_t nbytes = nblocks << priv->blockshift;
+#ifdef CONFIG_MMCSD_MMCSUPPORT
   uint32_t partnum = part - priv->part;
+#endif
   off_t  offset;
   int ret;
   int evret = OK;
@@ -2122,6 +2142,7 @@ static ssize_t mmcsd_writemultiple(FAR struct mmcsd_part_s *part,
       return -EPERM;
     }
 
+#ifdef CONFIG_MMCSD_MMCSUPPORT
   if (priv->partnum != partnum)
     {
       ret = mmcsd_switch(priv, MMC_CMD6_MODE(MMC_CMD6_MODE_WRITE_BYTE) |
@@ -2135,6 +2156,7 @@ static ssize_t mmcsd_writemultiple(FAR struct mmcsd_part_s *part,
 
       priv->partnum = partnum;
     }
+#endif
 
 #if defined(CONFIG_SDIO_DMA) 
 
@@ -3104,7 +3126,7 @@ static void mmcsd_decode_extcsd(FAR struct mmcsd_state_s *priv,
 
 static int mmcsd_mmcinitialize(FAR struct mmcsd_state_s *priv)
 {
-  uint8_t extcsd[512] aligned_data(16);
+  uint8_t extcsd[512];
   int ret;
 
   /* At this point, slow, ID mode clocking has been supplied to the card
@@ -3281,12 +3303,6 @@ static int mmcsd_read_extcsd(FAR struct mmcsd_state_s *priv,
 
   DEBUGASSERT(priv != NULL);
 
-#ifdef CONFIG_SDIO_DMA
-  struct dma_align_manager_s dma_align_manager;
-  memset(&dma_align_manager,0,sizeof(dma_align_manager));
-  uint8_t *aligned_buffer=extcsd;
-  struct dma_align_allocator_s *dma_align_allocator=SDIO_DMA_ALLOCATOR(priv->dev);
-#endif
   /* Check if the card is locked */
 
   if (priv->locked)
@@ -3297,43 +3313,13 @@ static int mmcsd_read_extcsd(FAR struct mmcsd_state_s *priv,
 
   memset(extcsd, 0, 512);
 
-#if defined(CONFIG_SDIO_DMA)
-  if ((priv->caps & SDIO_CAPS_DMASUPPORTED) != 0)
-  {
-    #ifdef CONFIG_ARCH_HAVE_SDIO_PREFLIGHT
-    ret = SDIO_DMAPREFLIGHT(priv->dev, extcsd, 512);
-    if (ret != OK)
-    {
-      return ret;
-    }
-    struct dma_align_manager_init_s dma_align_mgr_init_cfg;
-    memset(&dma_align_mgr_init_cfg,0,sizeof(dma_align_mgr_init_cfg));
-    dma_align_mgr_init_cfg.dev=(void *)priv->dev;
-    dma_align_mgr_init_cfg.allocator=dma_align_allocator;
-    dma_align_mgr_init_cfg.original_buffer=extcsd;
-    dma_align_mgr_init_cfg.original_buffer_len=512;
-    ret=dma_align_manager_init(&dma_align_manager,&dma_align_mgr_init_cfg);
-    if(ret!=OK)
-    {
-      return ret;
-    }
-    aligned_buffer=dma_align_manager_get_align_buffer(&dma_align_manager);
-    #endif 
-  }
-#endif
-
-  /* Verify that the card is ready for the transfer.  The card may still be
-   * busy from the preceding write transfer.  It would be simpler to check
-   * for write busy at the end of each write, rather than at the beginning of
-   * each read AND write, but putting the busy-wait at the beginning of the
-   * transfer allows for more overlap and, hopefully, better performance
-   */
+  /* Verify that the card is ready for the transfer. */
 
   ret = mmcsd_transferready(priv);
   if (ret != OK)
     {
       ferr("ERROR: Card not ready: %d\n", ret);
-      goto __exit;
+      return ret;
     }
 
   /* Select the block size for the card (CMD16) */
@@ -3342,38 +3328,18 @@ static int mmcsd_read_extcsd(FAR struct mmcsd_state_s *priv,
   if (ret != OK)
     {
       ferr("ERROR: mmcsd_setblocklen failed: %d\n", ret);
-      goto __exit;
+      return ret;
     }
 
-  /* Configure SDIO controller hardware for the read transfer */
+  /* Configure SDIO controller hardware for the read transfer (interrupt mode) */
 
   SDIO_BLOCKSETUP(priv->dev, 512, 1);
   SDIO_WAITENABLE(priv->dev,
                   SDIOWAIT_TRANSFERDONE | SDIOWAIT_TIMEOUT | SDIOWAIT_ERROR,
                   MMCSD_BLOCK_RDATADELAY);
+  SDIO_RECVSETUP(priv->dev, extcsd, 512);
 
-#ifdef CONFIG_SDIO_DMA
-  if ((priv->caps & SDIO_CAPS_DMASUPPORTED) != 0)
-    {
-      finfo("Setting up for DMA transfer.\n");
-      ret = SDIO_DMARECVSETUP(priv->dev, aligned_buffer, 512);
-      if (ret != OK)
-        {
-          ferr("SDIO_DMARECVSETUP: error %d\n", ret);
-          SDIO_CANCEL(priv->dev);
-          goto __exit;
-        }
-    }
-  else
-#endif
-    {
-      SDIO_RECVSETUP(priv->dev, extcsd, 512);
-    }
-
-  /* Send CMD8 in data-transfer mode to obtain the
-   * extended Card Specific Data (CSD) register, e.g., block length, card
-   * storage capacity, etc.
-   */
+  /* Send CMD8 to obtain the extended CSD register */
 
   mmcsd_sendcmdpoll(priv, MMC_CMD8, 0);
   ret = mmcsd_recv_r1(priv, MMC_CMD8);
@@ -3381,7 +3347,7 @@ static int mmcsd_read_extcsd(FAR struct mmcsd_state_s *priv,
     {
       ferr("ERROR: Could not get MMC extended CSD register: %d\n", ret);
       SDIO_CANCEL(priv->dev);
-      goto __exit;
+      return ret;
     }
 
   /* Then wait for the data transfer to complete */
@@ -3389,30 +3355,12 @@ static int mmcsd_read_extcsd(FAR struct mmcsd_state_s *priv,
   ret = mmcsd_eventwait(priv, SDIOWAIT_TIMEOUT | SDIOWAIT_ERROR);
   if (ret != OK)
     {
-      ferr("ERROR: CMD17 transfer failed: %d\n", ret);
-      goto __exit;
+      ferr("ERROR: CMD8 transfer failed: %d\n", ret);
+      return ret;
     }
 
   SDIO_GOTEXTCSD(priv->dev, extcsd);
-   /* Return value:  One sector read */
-  ret=OK;
-#ifdef CONFIG_SDIO_DMA
-  if ((priv->caps & SDIO_CAPS_DMASUPPORTED) != 0)
-  {
-    if(dma_align_manager.allocated)
-    {
-      memcpy(extcsd,aligned_buffer,512);
-    }
-  } 
-#endif
-__exit:
-#ifdef CONFIG_SDIO_DMA
-    if ((priv->caps & SDIO_CAPS_DMASUPPORTED) != 0)
-    {
-      dma_align_manager_finish(&dma_align_manager);
-    }
-#endif
-  return ret;
+  return OK;
 }
 #endif
 
@@ -3430,18 +3378,10 @@ static int mmcsd_general_cmd_write(FAR struct mmcsd_state_s *priv,
                                    off_t startblock)
 {
   int ret;
-#ifdef CONFIG_SDIO_DMA
-  struct dma_align_manager_s dma_align_manager;
-  memset(&dma_align_manager,0,sizeof(dma_align_manager));
-  uint8_t *aligned_buffer=(uint8_t *)buffer;
-  struct dma_align_allocator_s *dma_align_allocator=SDIO_DMA_ALLOCATOR(priv->dev);
-#endif
 
   DEBUGASSERT(priv != NULL && buffer != NULL);
 
-  /* Check if the card is locked or write protected (either via software or
-   * via the mechanical write protect on the card)
-   */
+  /* Check if the card is locked or write protected */
 
   if (mmcsd_wrprotected(priv))
     {
@@ -3449,48 +3389,13 @@ static int mmcsd_general_cmd_write(FAR struct mmcsd_state_s *priv,
       return -EPERM;
     }
 
-#if defined(CONFIG_SDIO_DMA) 
-  if ((priv->caps & SDIO_CAPS_DMASUPPORTED) != 0)
-    {
-      #ifdef CONFIG_ARCH_HAVE_SDIO_PREFLIGHT
-      ret = SDIO_DMAPREFLIGHT(priv->dev, buffer, priv->blocksize);
-      if (ret != OK)
-      {
-        struct dma_align_manager_init_s dma_align_mgr_init_cfg;
-        memset(&dma_align_mgr_init_cfg,0,sizeof(dma_align_mgr_init_cfg));
-        dma_align_mgr_init_cfg.dev=(void *)priv->dev;
-        dma_align_mgr_init_cfg.allocator=dma_align_allocator;
-        dma_align_mgr_init_cfg.original_buffer=(uint8_t *)buffer;
-        dma_align_mgr_init_cfg.original_buffer_len=priv->blocksize;
-        ret=dma_align_manager_init(&dma_align_manager,&dma_align_mgr_init_cfg);
-        if(ret!=OK)
-        {
-          return ret;
-        }
-        aligned_buffer=dma_align_manager_get_align_buffer(&dma_align_manager);
-        if(dma_align_manager.allocated)
-        {
-          memcpy(aligned_buffer,buffer, priv->blocksize);
-        }
-      }
-      
-    #endif 
-      
-    }
-#endif
-
-  /* Verify that the card is ready for the transfer.  The card may still be
-   * busy from the preceding write transfer.  It would be simpler to check
-   * for write busy at the end of each write, rather than at the beginning of
-   * each read AND write, but putting the busy-wait at the beginning of the
-   * transfer allows for more overlap and, hopefully, better performance
-   */
+  /* Verify that the card is ready for the transfer. */
 
   ret = mmcsd_transferready(priv);
   if (ret != OK)
     {
       ferr("ERROR: Card not ready: %d\n", ret);
-      goto __exit;
+      return ret;
     }
 
   /* Select the block size for the card */
@@ -3499,63 +3404,41 @@ static int mmcsd_general_cmd_write(FAR struct mmcsd_state_s *priv,
   if (ret != OK)
     {
       ferr("ERROR: mmcsd_setblocklen failed: %d\n", ret);
-      goto __exit;
+      return ret;
     }
 
-  /* If Controller does not need DMA setup before the write then send CMD56
-   * now.
-   */
+  /* If Controller does not need DMA setup before the write then send CMD56 now. */
 
   if ((priv->caps & SDIO_CAPS_DMABEFOREWRITE) == 0)
     {
-      /* Send CMD56, WRITE_BLOCK, and verify good R1 status is returned */
-
       mmcsd_sendcmdpoll(priv, MMCSD_CMD56WR, startblock);
       ret = mmcsd_recv_r1(priv, MMCSD_CMD56WR);
       if (ret != OK)
         {
           ferr("ERROR: mmcsd_recv_r1 for CMD56 failed: %d\n", ret);
-          goto __exit;
+          return ret;
         }
     }
 
-  /* Configure SDIO controller hardware for the write transfer */
+  /* Configure SDIO controller hardware for the write transfer (interrupt mode) */
 
   SDIO_BLOCKSETUP(priv->dev, priv->blocksize, 1);
   SDIO_WAITENABLE(priv->dev,
                   SDIOWAIT_TRANSFERDONE | SDIOWAIT_TIMEOUT | SDIOWAIT_ERROR,
                   MMCSD_BLOCK_WDATADELAY);
+  SDIO_SENDSETUP(priv->dev, buffer, priv->blocksize);
 
-#ifdef CONFIG_SDIO_DMA
-  if ((priv->caps & SDIO_CAPS_DMASUPPORTED) != 0)
-    {
-      ret = SDIO_DMASENDSETUP(priv->dev, aligned_buffer, priv->blocksize);
-      if (ret != OK)
-        {
-          finfo("SDIO_DMASENDSETUP: error %d\n", ret);
-          SDIO_CANCEL(priv->dev);
-          goto __exit;
-        }
-    }
-  else
-#endif
-    {
-      SDIO_SENDSETUP(priv->dev, buffer, priv->blocksize);
-    }
-
-  /* If Controller needs DMA setup before write then only send CMD24 now. */
+  /* If Controller needs DMA setup before write then send CMD56 now. */
 
   if ((priv->caps & SDIO_CAPS_DMABEFOREWRITE) != 0)
     {
-      /* Send CMD56, WRITE_BLOCK, and verify good R1 status is returned */
-
       mmcsd_sendcmdpoll(priv, MMCSD_CMD56WR, startblock);
       ret = mmcsd_recv_r1(priv, MMCSD_CMD56WR);
       if (ret != OK)
         {
           ferr("ERROR: mmcsd_recv_r1 for CMD56 failed: %d\n", ret);
           SDIO_CANCEL(priv->dev);
-          goto __exit;
+          return ret;
         }
     }
 
@@ -3565,33 +3448,17 @@ static int mmcsd_general_cmd_write(FAR struct mmcsd_state_s *priv,
   if (ret != OK)
     {
       ferr("ERROR: CMD56 transfer failed: %d\n", ret);
-      goto __exit;
+      return ret;
     }
-
-  /* Flag that a write transfer is pending that we will have to check for
-   * write complete at the beginning of the next transfer.
-   */
 
   priv->wrbusy = true;
 
 #if defined(CONFIG_MMCSD_SDIOWAIT_WRCOMPLETE)
-  /* Arm the write complete detection with timeout */
-
   SDIO_WAITENABLE(priv->dev, SDIOWAIT_WRCOMPLETE | SDIOWAIT_TIMEOUT,
                   MMCSD_BLOCK_WDATADELAY);
 #endif
 
-    /* On success, return OK */
-    ret=OK;
-  
-__exit:
-#ifdef CONFIG_SDIO_DMA
-    if ((priv->caps & SDIO_CAPS_DMASUPPORTED) != 0)
-    {
-      dma_align_manager_finish(&dma_align_manager);
-    }
-#endif
-  return ret;
+  return OK;
 }
 
 /****************************************************************************
@@ -3606,13 +3473,6 @@ static int mmcsd_general_cmd_read(FAR struct mmcsd_state_s *priv,
                                   FAR uint8_t *buffer, off_t startblock)
 {
   int ret;
-#ifdef CONFIG_SDIO_DMA
-  struct dma_align_manager_s dma_align_manager;
-  memset(&dma_align_manager,0,sizeof(dma_align_manager));
-  uint8_t *aligned_buffer=(uint8_t *)buffer;
-  struct dma_align_allocator_s *dma_align_allocator=SDIO_DMA_ALLOCATOR(priv->dev);
-#endif
-
 
   DEBUGASSERT(priv != NULL && buffer != NULL);
 
@@ -3624,44 +3484,13 @@ static int mmcsd_general_cmd_read(FAR struct mmcsd_state_s *priv,
       return -EPERM;
     }
 
-#if defined(CONFIG_SDIO_DMA) 
-    
-  if ((priv->caps & SDIO_CAPS_DMASUPPORTED) != 0)
-    {
-      #ifdef CONFIG_ARCH_HAVE_SDIO_PREFLIGHT
-      ret = SDIO_DMAPREFLIGHT(priv->dev, buffer, priv->blocksize);
-      if (ret != OK)
-      {
-        struct dma_align_manager_init_s dma_align_mgr_init_cfg;
-        memset(&dma_align_mgr_init_cfg,0,sizeof(dma_align_mgr_init_cfg));
-        dma_align_mgr_init_cfg.dev=(void *)priv->dev;
-        dma_align_mgr_init_cfg.allocator=dma_align_allocator;
-        dma_align_mgr_init_cfg.original_buffer=(uint8_t *)buffer;
-        dma_align_mgr_init_cfg.original_buffer_len=priv->blocksize;
-        ret=dma_align_manager_init(&dma_align_manager,&dma_align_mgr_init_cfg);
-        if(ret!=OK)
-        {
-          return ret;
-        }
-        aligned_buffer=dma_align_manager_get_align_buffer(&dma_align_manager);
-      }
-      
-      #endif 
-    }
-#endif
-
-  /* Verify that the card is ready for the transfer.  The card may still be
-   * busy from the preceding write transfer.  It would be simpler to check
-   * for write busy at the end of each write, rather than at the beginning of
-   * each read AND write, but putting the busy-wait at the beginning of the
-   * transfer allows for more overlap and, hopefully, better performance
-   */
+  /* Verify that the card is ready for the transfer. */
 
   ret = mmcsd_transferready(priv);
   if (ret != OK)
     {
       ferr("ERROR: Card not ready: %d\n", ret);
-      goto __exit;
+      return ret;
     }
 
   /* Select the block size for the card */
@@ -3670,36 +3499,18 @@ static int mmcsd_general_cmd_read(FAR struct mmcsd_state_s *priv,
   if (ret != OK)
     {
       ferr("ERROR: mmcsd_setblocklen failed: %d\n", ret);
-      goto __exit;
+      return ret;
     }
 
-  /* Configure SDIO controller hardware for the read transfer */
+  /* Configure SDIO controller hardware for the read transfer (interrupt mode) */
 
   SDIO_BLOCKSETUP(priv->dev, priv->blocksize, 1);
   SDIO_WAITENABLE(priv->dev,
                   SDIOWAIT_TRANSFERDONE | SDIOWAIT_TIMEOUT | SDIOWAIT_ERROR,
                   MMCSD_BLOCK_RDATADELAY);
+  SDIO_RECVSETUP(priv->dev, buffer, priv->blocksize);
 
-#ifdef CONFIG_SDIO_DMA
-  if ((priv->caps & SDIO_CAPS_DMASUPPORTED) != 0)
-    {
-      ret = SDIO_DMARECVSETUP(priv->dev, aligned_buffer, priv->blocksize);
-      if (ret != OK)
-        {
-          finfo("SDIO_DMARECVSETUP: error %d\n", ret);
-          SDIO_CANCEL(priv->dev);
-          goto __exit;
-        }
-    }
-  else
-#endif
-    {
-      SDIO_RECVSETUP(priv->dev, buffer, priv->blocksize);
-    }
-
-  /* Send CMD56: Read a sector size data and verify that good R1
-   * status is returned.
-   */
+  /* Send CMD56: Read a sector size data */
 
   mmcsd_sendcmdpoll(priv, MMCSD_CMD56RD, startblock);
   ret = mmcsd_recv_r1(priv, MMCSD_CMD56RD);
@@ -3707,7 +3518,7 @@ static int mmcsd_general_cmd_read(FAR struct mmcsd_state_s *priv,
     {
       ferr("ERROR: mmcsd_recv_r1 for CMD56 failed: %d\n", ret);
       SDIO_CANCEL(priv->dev);
-      goto __exit;
+      return ret;
     }
 
   /* Then wait for the data transfer to complete */
@@ -3716,30 +3527,8 @@ static int mmcsd_general_cmd_read(FAR struct mmcsd_state_s *priv,
   if (ret != OK)
     {
       ferr("ERROR: CMD56 transfer failed: %d\n", ret);
-      goto __exit;
+      return ret;
     }
-
-  /* Return value:  OK */
-  ret=OK;
-
-#ifdef CONFIG_SDIO_DMA
-    if ((priv->caps & SDIO_CAPS_DMASUPPORTED) != 0)
-    {
-      if(dma_align_manager.allocated)
-      {
-        memcpy(buffer,aligned_buffer,priv->blocksize);
-      }
-    } 
-#endif
-
-__exit:
-
-#ifdef CONFIG_SDIO_DMA
-    if ((priv->caps & SDIO_CAPS_DMASUPPORTED) != 0)
-    {
-      dma_align_manager_finish(&dma_align_manager);
-    }
-#endif
 
   return OK;
 }
@@ -3776,6 +3565,7 @@ static int mmcsd_iocmd(FAR struct mmcsd_part_s *part,
                priv->cid, sizeof(priv->cid));
       }
       break;
+#ifdef CONFIG_MMCSD_MMCSUPPORT
     case MMCSD_CMDIDX6: /* Switch commands */
       {
         ret = mmcsd_switch(priv, ic_ptr->arg);
@@ -3785,7 +3575,6 @@ static int mmcsd_iocmd(FAR struct mmcsd_part_s *part,
           }
       }
       break;
-#ifdef CONFIG_MMCSD_MMCSUPPORT
     case MMC_CMDIDX8: /* Get extended csd reg data */
       {
         ret = mmcsd_read_extcsd(priv,
@@ -4706,7 +4495,9 @@ static int mmcsd_hwinitialize(FAR struct mmcsd_state_s *priv)
    * removed from the slot (Initially all callbacks are disabled).
    */
 
+#if defined(CONFIG_SCHED_WORKQUEUE) && defined(CONFIG_SCHED_HPWORK)
   SDIO_REGISTERCALLBACK(priv->dev, mmcsd_mediachange, (FAR void *)priv);
+#endif
 
   /* Is there a card in the slot now? For an MMC/SD card, there are three
    * possible card detect mechanisms:

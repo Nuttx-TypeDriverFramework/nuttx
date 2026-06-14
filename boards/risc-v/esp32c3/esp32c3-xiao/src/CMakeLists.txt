@@ -23,8 +23,6 @@
 set(SRCS esp32c3_boot.c esp32c3_bringup.c)
 
 if(CONFIG_BOARDCTL)
-  list(APPEND SRCS esp32c3_appinit.c)
-
   if(CONFIG_BOARDCTL_RESET)
     list(APPEND SRCS esp32c3_reset.c)
   endif()
@@ -59,4 +57,4 @@ else()
        "${BOARD_COMMON_DIR}/scripts/${CHIP_SERIES}_legacy_sections.ld")
 endif()
 
-set_property(GLOBAL PROPERTY LD_SCRIPT ${LDSCRIPTS})
+set_property(GLOBAL APPEND PROPERTY LD_SCRIPT ${LDSCRIPTS})

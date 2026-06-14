@@ -597,6 +597,35 @@ config ARCH_BOARD_ESP32S3_LCKFB_SZPI
 	select ARCH_HAVE_BUTTONS
 	select ARCH_HAVE_IRQBUTTONS if ESPRESSIF_GPIO_IRQ
 
+config ARCH_BOARD_ESP32S3_WS_LCD128
+	bool "WaveShare ESP32-S3-(Touch)-LCD-1.28"
+	depends on ARCH_CHIP_ESP32S3CUSTOM
+	select ESP32S3_UART0
+	select ESP32S3_SPI2
+	select SPI_CMDDATA
+	select LCD
+	select LCD_DEV
+	select LCD_GC9A01
+	---help---
+		This board comes in two variants:
+		 1. Touch screen marked ESP32-S3-Touch-LCD-1.28 [1].
+		 2. No-Touch marked ESP32-S3-LCD-1.28 [2].
+
+		WaveShare ESP32-S3-(Touch)-LCD-1.28 board uses up to 240MHz dual core LX7
+		32-bit ESP32-S3R2 SoC with WiFi (802.11b/g/n) and Bluetooth 5 (LE) using
+		onboard antenna, 512KB SRAM, 384KB ROM, onboard 2MB PSRAM, external 16MB
+		NOR Flash (W25Q128JVSIQ). Flashing and console over CH434P UART-to-USB-C.
+		Board is equipped with round 240x240 GCA01 65K color SPI LCD, CST819 I2C
+		touch screen (touch variant), QMI8658 6-axis IMU, ETA6096 3.7V lithium
+		charger (MX1.25 connector), reset and boot buttons.
+
+		Touch variant provides 6 GPIO over SH-1.0 12 pin connector (goldpin ended
+		cable attached). Non-touch variant provides two 2x10 1.27mm female board
+		connectors.
+
+		[1] www.waveshare.com/esp32-s3-lcd-1.28.htm
+		[2] www.waveshare.com/esp32-s3-touch-lcd-1.28.htm
+
 config ARCH_BOARD_ESP32C6_DEVKITC
 	bool "Espressif ESP32-C6-DevKitC-1"
 	depends on ARCH_CHIP_ESP32C6WROOM1
@@ -1426,6 +1455,7 @@ config ARCH_BOARD_THINGY91
 	bool "Nordic Thingy:91 cellular IoT prototyping platform - nRF9160"
 	depends on ARCH_CHIP_NRF91
 	select ARCH_HAVE_BUTTONS
+	select ARCH_HAVE_IRQBUTTONS
 	---help---
 		This option selects the Thingy:91 cellular IoT prototyping platform - nRF9160 chip
 
@@ -1635,6 +1665,12 @@ config ARCH_BOARD_BEAGLEBONE_BLACK
 	select ARCH_HAVE_IRQBUTTONS
 	---help---
 		This is the port of NuttX to the TI Beaglebone Black board.
+
+config ARCH_BOARD_T3_GEM_O1
+	bool "T3 Gemstone O1"
+	depends on ARCH_CHIP_AM67
+	---help---
+		This is the port of NuttX to the T3 Gemstone O1 board.
 
 config ARCH_BOARD_PIC32MX_STARTERKIT
 	bool "Microchip PIC32MX Ethernet Starter Kit (DM320004)"
@@ -1988,6 +2024,15 @@ config ARCH_BOARD_LINUM_STM32H753BI
 	select ARCH_HAVE_BUTTONS
 	---help---
 		The Linum board is based on the STMicro STM32H753BI MCU.
+
+config ARCH_BOARD_NUCLEO_H753ZI
+	bool "STM32H753 Nucleo H753ZI"
+	depends on ARCH_CHIP_STM32H753ZI
+	select ARCH_HAVE_LEDS
+	select ARCH_HAVE_BUTTONS
+	select ARCH_HAVE_IRQBUTTONS
+	---help---
+		STMicro Nucleo H753ZI board based on the STMicro STM32H753ZI MCU.
 
 config ARCH_BOARD_OPENH743I
 	bool "Waveshare OpenH743I board"
@@ -2455,6 +2500,24 @@ config ARCH_BOARD_PINEPHONE
 	---help---
 		This options selects support for NuttX on PINE64 PinePhone based
 		on Allwinner A64 SoC with ARM Cortex-A53.
+
+config ARCH_BOARD_POCKETBEAGLE2
+	bool "BeagleBoard.org PocketBeagle 2"
+	depends on ARCH_CHIP_AM62X
+	select ARCH_HAVE_LEDS
+	---help---
+		BeagleBoard.org PocketBeagle 2 based on TI AM6254 SoC.
+		Quad Cortex-A53, 512 MB DDR4, USB-UART console on UART0.
+		https://docs.beagleboard.org/boards/pocketbeagle-2/
+
+config ARCH_BOARD_BEAGLEPLAY
+	bool "BeagleBoard.org BeaglePlay"
+	depends on ARCH_CHIP_AM62X
+	select ARCH_HAVE_LEDS
+	---help---
+		BeagleBoard.org BeaglePlay based on TI AM6254 SoC.
+		Quad Cortex-A53, 2 GB LPDDR4, GbE, WiFi/BT, mikro-BUS.
+		https://docs.beagleboard.org/boards/beagleplay/
 
 config ARCH_BOARD_PINEPHONE_PRO
 	bool "PINE64 PinePhonePro"
@@ -3123,6 +3186,16 @@ config ARCH_BOARD_NUCLEO_H563ZI
 	---help---
 		STMicro Nucleo-H563ZI board based on the STMicro STM32H563ZI MCU.
 
+config ARCH_BOARD_NUCLEO_N657X0_Q
+	bool "NUCLEO_N657X0_Q"
+	depends on ARCH_CHIP_STM32N657X0
+	select ARCH_HAVE_LEDS
+	---help---
+		STMicro Nucleo-N657X0-Q development board based on the STMicro
+		STM32N657X0 MCU (Cortex-M55).  Boots in DEV mode by loading
+		code directly into SRAM via the on-board ST-Link V3EC, with
+		the NSH console on USART1 (ST-Link Virtual COM Port).
+
 config ARCH_BOARD_STM32L562E_DK
 	bool "STM32L562E-DK"
 	depends on ARCH_CHIP_STM32L562QE
@@ -3627,6 +3700,7 @@ config ARCH_BOARD
 	default "esp32s3-box"                  if ARCH_BOARD_ESP32S3_BOX
 	default "esp32s3-korvo-2"              if ARCH_BOARD_ESP32S3_KORVO_2
 	default "lckfb-szpi-esp32s3"           if ARCH_BOARD_ESP32S3_LCKFB_SZPI
+	default "esp32s3-ws-lcd128"            if ARCH_BOARD_ESP32S3_WS_LCD128
 	default "esp32c6-devkitc"              if ARCH_BOARD_ESP32C6_DEVKITC
 	default "esp32c6-devkitm"              if ARCH_BOARD_ESP32C6_DEVKITM
 	default "esp32c6-xiao"                 if ARCH_BOARD_ESP32C6_XIAO
@@ -3746,6 +3820,7 @@ config ARCH_BOARD
 	default "stm32h745i-disco"             if ARCH_BOARD_STM32H745I_DISCO
 	default "stm32h750b-dk"                if ARCH_BOARD_STM32H750B_DK
 	default "linum-stm32h753bi"            if ARCH_BOARD_LINUM_STM32H753BI
+	default "nucleo-h753zi"                if ARCH_BOARD_NUCLEO_H753ZI
 	default "openh743i"                    if ARCH_BOARD_OPENH743I
 	default "portenta-h7"                  if ARCH_BOARD_PORTENTA_H7
 	default "nucleo-l073rz"                if ARCH_BOARD_NUCLEO_L073RZ
@@ -3830,6 +3905,8 @@ config ARCH_BOARD
 	default "qemu-armv8a"                  if ARCH_BOARD_QEMU_ARMV8A
 	default "pinephone"                    if ARCH_BOARD_PINEPHONE
 	default "pinephonepro"                 if ARCH_BOARD_PINEPHONE_PRO
+	default "pocketbeagle2"                if ARCH_BOARD_POCKETBEAGLE2
+	default "beagleplay"                   if ARCH_BOARD_BEAGLEPLAY
 	default "nanopi_m4"                    if ARCH_BOARD_NANOPI_M4
 	default "fvp-armv8r"                   if ARCH_BOARD_FVP_ARMV8R
 	default "fvp-armv8r-aarch32"           if ARCH_BOARD_FVP_ARMV8R_AARCH32
@@ -3895,6 +3972,7 @@ config ARCH_BOARD
 	default "b-l475e-iot01a"               if ARCH_BOARD_B_L475E_IOT01A
 	default "b-u585i-iot02a"               if ARCH_BOARD_B_U585I_IOT02A
 	default "nucleo-h563zi"                if ARCH_BOARD_NUCLEO_H563ZI
+	default "nucleo-n657x0-q"              if ARCH_BOARD_NUCLEO_N657X0_Q
 	default "nucleo-u5a5zj-q"              if ARCH_BOARD_NUCLEO_U5A5ZJ_Q
 	default "stm32l476vg-disco"            if ARCH_BOARD_STM32L476VG_DISCO
 	default "stm32l476-mdk"                if ARCH_BOARD_STM32L476_MDK
@@ -3904,6 +3982,7 @@ config ARCH_BOARD
 	default "stm32vldiscovery"             if ARCH_BOARD_STM32VL_DISCOVERY
 	default "mikroe-stm32f4"               if ARCH_BOARD_MIKROE_STM32F4
 	default "sure-pic32mx"                 if ARCH_BOARD_SUREPIC32MX
+	default "t3-gem-o1"                    if ARCH_BOARD_T3_GEM_O1
 	default "teensy-2.0"                   if ARCH_BOARD_TEENSY_20
 	default "teensy-3.x"                   if ARCH_BOARD_TEENSY_3X
 	default "teensy-4.x"                   if ARCH_BOARD_TEENSY_4X
@@ -3995,6 +4074,9 @@ endif
 if ARCH_BOARD_BEAGLEBONE_BLACK
 source "boards/arm/am335x/beaglebone-black/Kconfig"
 endif
+if ARCH_BOARD_T3_GEM_O1
+source "boards/arm/am67/t3-gem-o1/Kconfig"
+endif
 if ARCH_BOARD_C5471EVM
 source "boards/arm/c5471/c5471evm/Kconfig"
 endif
@@ -4063,6 +4145,12 @@ source "boards/arm64/a64/pinephone/Kconfig"
 endif
 if ARCH_BOARD_PINEPHONE_PRO
 source "boards/arm64/rk3399/pinephonepro/Kconfig"
+endif
+if ARCH_BOARD_POCKETBEAGLE2
+source "boards/arm64/am62x/pocketbeagle2/Kconfig"
+endif
+if ARCH_BOARD_BEAGLEPLAY
+source "boards/arm64/am62x/beagleplay/Kconfig"
 endif
 if ARCH_BOARD_FVP_ARMV8R
 source "boards/arm64/fvp-v8r/fvp-armv8r/Kconfig"
@@ -4499,6 +4587,9 @@ endif
 if ARCH_BOARD_LINUM_STM32H753BI
 source "boards/arm/stm32h7/linum-stm32h753bi/Kconfig"
 endif
+if ARCH_BOARD_NUCLEO_H753ZI
+source "boards/arm/stm32h7/nucleo-h753zi/Kconfig"
+endif
 if ARCH_BOARD_OPENH743I
 source "boards/arm/stm32h7/openh743i/Kconfig"
 endif
@@ -4546,6 +4637,9 @@ source "boards/arm/stm32l4/stm32l4r9ai-disco/Kconfig"
 endif
 if ARCH_BOARD_NUCLEO_H563ZI
 source "boards/arm/stm32h5/nucleo-h563zi/Kconfig"
+endif
+if ARCH_BOARD_NUCLEO_N657X0_Q
+source "boards/arm/stm32n6/nucleo-n657x0-q/Kconfig"
 endif
 if ARCH_BOARD_STM32L562E_DK
 source "boards/arm/stm32l5/stm32l562e-dk/Kconfig"
@@ -4916,6 +5010,9 @@ endif
 if ARCH_BOARD_ESP32S3_LHCBIT
 source "boards/xtensa/esp32s3/esp32s3-lhcbit/Kconfig"
 endif
+if ARCH_BOARD_ESP32S3_WS_LCD128
+source "boards/xtensa/esp32s3/esp32s3-ws-lcd128/Kconfig"
+endif
 if ARCH_BOARD_ESP32S3_XIAO
 source "boards/xtensa/esp32s3/esp32s3-xiao/Kconfig"
 endif
@@ -5236,8 +5333,7 @@ config BOARDCTL
 	bool "Enable boardctl() interface"
 	default n
 	---help---
-		Enables support for the boardctl() interface.  Architecture
-		specific logic must provide board_app_initialize() interface.
+		Enables support for the boardctl() interface.
 
 if BOARDCTL
 
@@ -5445,3 +5541,53 @@ config BOARD_MEMORY_RANGE
 		end: end address of memory range
 		flags: Executable 0x1, Writable 0x2, Readable 0x4
 		example:{0x1000,0x2000,0x4},{0x2000,0x3000,0x6},{0x3000,0x4000,0x7} ... {0x0,0x0,0x0}
+
+config BOARD_ETC_ROMFS_PASSWD_ENABLE
+	bool "Auto-generate /etc/passwd at build time"
+	default n
+	depends on ETC_ROMFS
+	---help---
+		Generate the /etc/passwd file at build time from a user-supplied
+		password.  This avoids shipping a hard-coded default password
+		(CWE-798).  When enabled, the build will fail if no password
+		is configured, forcing each build to set its own credentials.
+
+		The password is hashed at build time by the host tool
+		tools/mkpasswd (compiled from tools/mkpasswd.c) using the Tiny
+		Encryption Algorithm (TEA) — the same algorithm used at runtime
+		in libs/libc/misc/lib_tea_encrypt.c.  The plaintext password is
+		never stored in the firmware image.
+
+		See Documentation/components/passwd_autogen.rst for details.
+
+if BOARD_ETC_ROMFS_PASSWD_ENABLE
+
+config BOARD_ETC_ROMFS_PASSWD_USER
+	string "Admin username"
+	default "root"
+	---help---
+		The username for the auto-generated /etc/passwd entry.
+
+config BOARD_ETC_ROMFS_PASSWD_PASSWORD
+	string "Admin password (required)"
+	default "Administrator"
+	---help---
+		The plaintext password for the auto-generated /etc/passwd entry.
+		This value is hashed with TEA at build time; the plaintext is NOT
+		stored in the firmware image.  The build will fail if this is left
+		empty or shorter than 8 characters.  Set this via
+		'make menuconfig'.
+
+config BOARD_ETC_ROMFS_PASSWD_UID
+	int "Admin user ID"
+	default 0
+
+config BOARD_ETC_ROMFS_PASSWD_GID
+	int "Admin group ID"
+	default 0
+
+config BOARD_ETC_ROMFS_PASSWD_HOME
+	string "Admin home directory"
+	default "/"
+
+endif # BOARD_ETC_ROMFS_PASSWD_ENABLE

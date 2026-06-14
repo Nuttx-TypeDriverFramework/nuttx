@@ -150,13 +150,18 @@ list(
   sim_hosttime.c
   sim_hostuart.c)
 
-# Note: sim_macho_init.c is picky about the place in the object list for
-# linking. Namely, its constructor should be the first one in the executable.
-# For now, we are just assuming no other files in HOSTSRCS provide constructors.
-if(CONFIG_HOST_MACOS)
-  if(CONFIG_HAVE_CXXINITIALIZE)
-    list(APPEND HOSTSRCS sim_macho_init.c)
-  endif()
+if(CONFIG_HOST_MACOS AND CONFIG_HAVE_CXXINITIALIZE)
+  # Keep classic __mod_init_func format so post-link lief patching works
+  target_link_options(nuttx PRIVATE -Wl,-ld_classic,-no_fixup_chains)
+  add_custom_target(
+    sim_patch_macho_initsection ALL
+    COMMAND
+      ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/../patch_macho_initsection.py
+      $<TARGET_FILE:nuttx>
+    DEPENDS nuttx
+    COMMENT "Patching Mach-O init section type flags")
+  add_dependencies(nuttx_post sim_patch_macho_initsection)
 endif()
 
 if(CONFIG_SIM_CAMERA_V4L2)
@@ -190,10 +195,20 @@ endif()
 if(CONFIG_SIM_X11FB)
   list(APPEND HOSTSRCS sim_x11framebuffer.c)
   if(APPLE)
-    find_package(X11 REQUIRED)
+    find_package(X11)
+
     if(X11_FOUND)
       target_include_directories(nuttx PRIVATE ${X11_INCLUDE_DIR})
       target_link_libraries(nuttx PRIVATE ${X11_LIBRARIES})
+    else()
+      foreach(x11_prefix /opt/X11 /usr/X11)
+        if(EXISTS ${x11_prefix}/include/X11/Xlib.h)
+          target_include_directories(nuttx PRIVATE ${x11_prefix}/include)
+          target_link_directories(nuttx PRIVATE ${x11_prefix}/lib)
+          target_link_libraries(nuttx PRIVATE X11 Xext)
+          break()
+        endif()
+      endforeach()
     endif()
   else()
     list(APPEND STDLIBS X11 Xext)
