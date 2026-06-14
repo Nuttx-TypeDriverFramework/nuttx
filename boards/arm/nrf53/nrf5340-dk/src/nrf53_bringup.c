@@ -173,9 +173,6 @@ void rpmsg_serialinit(void)
  *   CONFIG_BOARD_LATE_INITIALIZE=y :
  *     Called from board_late_initialize().
  *
- *   CONFIG_BOARD_LATE_INITIALIZE=n && CONFIG_BOARDCTL=y :
- *     Called from the NSH library
- *
  ****************************************************************************/
 
 int nrf53_bringup(void)
@@ -264,6 +261,14 @@ int nrf53_bringup(void)
       syslog(LOG_ERR,
              "ERROR: Failed to initialize ADC driver: %d\n",
              ret);
+    }
+#endif
+
+#ifdef CONFIG_NRF53_QDEC0
+  ret = nrf53_qencoder_initialize(0);
+  if (ret < 0)
+    {
+      syslog(LOG_ERR, "ERROR: Failed to initialize qencoder: %d\n", ret);
     }
 #endif
 

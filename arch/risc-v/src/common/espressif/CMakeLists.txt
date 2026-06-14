@@ -34,6 +34,13 @@ list(APPEND SRCS esp_irq.c esp_gpio.c esp_rtc_gpio.c esp_libc_stubs.c)
 list(APPEND SRCS esp_lowputc.c esp_serial.c)
 list(APPEND SRCS esp_systemreset.c)
 
+if(CONFIG_ARCH_HAVE_EXTRA_HEAPS)
+  list(APPEND SRCS esp_extraheaps.c)
+  if(CONFIG_ESPRESSIF_RETENTION_HEAP)
+    list(APPEND SRCS esp_retentionheap.c)
+  endif()
+endif()
+
 if(CONFIG_SCHED_TICKLESS)
   list(APPEND SRCS esp_tickless.c)
 else()
@@ -49,7 +56,7 @@ if(CONFIG_DEV_RANDOM OR CONFIG_DEV_URANDOM_ARCH)
 endif()
 
 if(CONFIG_TIMER)
-  list(APPEND SRCS esp_timer.c)
+  list(APPEND SRCS esp_gptimer.c)
 endif()
 
 if(CONFIG_ONESHOT)
@@ -61,7 +68,7 @@ if(CONFIG_RTC)
 endif()
 
 if(CONFIG_ESPRESSIF_HR_TIMER)
-  list(APPEND SRCS esp_hr_timer.c esp_ets_timer_legacy.c)
+  list(APPEND SRCS esp_timer_adapter.c esp_ets_timer_legacy.c)
 endif()
 
 if(CONFIG_ESPRESSIF_EFUSE)
@@ -89,6 +96,9 @@ endif()
 
 if(CONFIG_ESP_RMT)
   list(APPEND SRCS esp_rmt.c)
+  if(CONFIG_DRIVERS_RC)
+    list(APPEND SRCS esp_lirc.c)
+  endif()
   if(CONFIG_WS2812_NON_SPI_DRIVER)
     list(APPEND SRCS esp_ws2812.c)
   endif()
@@ -147,11 +157,17 @@ if(CONFIG_ESPRESSIF_WIRELESS)
     list(APPEND SRCS esp_wifi_api.c)
     list(APPEND SRCS esp_wlan_netdev.c)
   endif()
-  list(APPEND SRCS esp_wifi_utils.c)
+  if(NOT CONFIG_ARCH_CHIP_ESP32H2)
+    list(APPEND SRCS esp_wifi_utils.c)
+  endif()
 endif()
 
 if(CONFIG_ESP_MCPWM)
   list(APPEND SRCS esp_mcpwm.c)
+endif()
+
+if(CONFIG_ESPRESSIF_EMAC)
+  list(APPEND SRCS esp_emac.c)
 endif()
 
 if(CONFIG_SYSTEM_NXDIAG_ESPRESSIF_CHIP_WO_TOOL)
@@ -172,6 +188,14 @@ endif()
 
 if(CONFIG_CRYPTO_CRYPTODEV_HARDWARE)
   list(APPEND SRCS esp_crypto.c)
+endif()
+
+if(CONFIG_ESPRESSIF_TOUCH)
+  list(APPEND SRCS esp_touch.c)
+endif()
+
+if(CONFIG_COMP)
+  list(APPEND SRCS esp_ana_cmpr.c)
 endif()
 
 if(CONFIG_ESPRESSIF_USE_LP_CORE)
@@ -199,7 +223,7 @@ if(DEFINED ENV{ESP_HAL_3RDPARTY_VERSION})
       CACHE STRING "ESP HAL 3rdparty version")
 else()
   set(ESP_HAL_3RDPARTY_VERSION
-      41b8c5f12063f6cce5796ce50b5eb4bd2ceeeb12
+      0eb59f7e02a4735f2b9a78797e691b66740fcadb
       CACHE STRING "ESP HAL 3rdparty version")
 endif()
 
@@ -233,8 +257,6 @@ if(NOT IS_DIRECTORY "${ESP_HAL_3RDPARTY_REPO}")
   # NXTMPDIR contains a cached version of the esp-hal-3rdparty repository, which
   # is located on nuttx/../nxtmpdir/esp-hal-3rdparty if it exists.
   if(NXTMPDIR)
-    include(${NUTTX_DIR}/cmake/nuttx_3rdparty.cmake)
-    nuttx_make_nxtmpdir()
     set(ESP_HAL_NXTMPDIR_CACHE "${NXTMPDIR_PATH}/${ESP_HAL_3RDPARTY_REPO_NAME}")
     get_filename_component(ESP_HAL_NXTMPDIR_CACHE "${ESP_HAL_NXTMPDIR_CACHE}"
                            REALPATH)
@@ -301,6 +323,8 @@ if(NOT IS_DIRECTORY "${ESP_HAL_3RDPARTY_REPO}")
       COMMAND
         git submodule --quiet update --init --depth=1 components/esp_phy/lib
         components/esp_wifi/lib components/bt/controller/lib_esp32c3_family
+        components/bt/controller/lib_esp32c6/esp32c6-bt-lib
+        components/bt/controller/lib_esp32h2/esp32h2-bt-lib
         components/esp_coex/lib
       WORKING_DIRECTORY ${ESP_HAL_3RDPARTY_REPO}
       RESULT_VARIABLE GIT_SUBMODULE_RESULT)
@@ -333,6 +357,7 @@ add_custom_command(
 add_custom_target(copy_esp3rdparty_headers DEPENDS ${_gpio_sig_map} ${_irq})
 
 add_dependencies(arch copy_esp3rdparty_headers)
+add_dependencies(nuttx_context copy_esp3rdparty_headers)
 
 # ##############################################################################
 # Compiler and Linker Flags
@@ -348,13 +373,13 @@ target_compile_options(
 # --undefined survives (otherwise ld sees the second symbol as an input file).
 set(_esp_startup_u_opts "SHELL:-u esp_system_include_startup_funcs")
 
-if(CONFIG_PM)
-  list(APPEND _esp_startup_u_opts "SHELL:-u esp_timer_init_include_func")
-endif()
+list(APPEND _esp_startup_u_opts "SHELL:-u esp_timer_init_include_func")
 
 if(CONFIG_ESPRESSIF_EFUSE)
   list(APPEND _esp_startup_u_opts "SHELL:-u esp_efuse_startup_include_func")
 endif()
+
+list(APPEND _esp_startup_u_opts "SHELL:-u esp_flash_spi_init_include_func")
 
 target_link_options(nuttx PRIVATE ${_esp_startup_u_opts})
 

@@ -28,7 +28,7 @@
 
 #include <errno.h>
 #include <assert.h>
-#include <debug.h>
+#include <nuttx/debug.h>
 
 #include <arch/board/board.h>
 
@@ -652,8 +652,6 @@ static void board_foc_trace(struct foc_dev_s *dev, int type, bool state)
  *
  * Description:
  *   Initialize FOC driver.
- *
- *   This function should be call by board_app_initialize().
  *
  * Returned Value:
  *   0 on success, a negated errno value on failure

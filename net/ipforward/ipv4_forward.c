@@ -28,7 +28,7 @@
 
 #include <string.h>
 #include <assert.h>
-#include <debug.h>
+#include <nuttx/debug.h>
 #include <errno.h>
 
 #include <nuttx/mm/iob.h>
@@ -631,6 +631,18 @@ void ipv4_forward_broadcast(FAR struct net_driver_s *dev,
     {
       nwarn("WARNING: IP broadcast forwarding disabled "
             "on source device %s\n", dev->d_ifname);
+      return;
+    }
+
+  /* Do not forward link-local multicast packets (224.0.0.0/24).
+   * Per RFC 3171, addresses in 224.0.0.0/24 are reserved for
+   * link-local scope and MUST NOT be forwarded by any router,
+   * regardless of TTL.
+   */
+
+  if ((net_ip4addr_conv32(ipv4->destipaddr) &
+       HTONL(0xffffff00)) == HTONL(0xe0000000))
+    {
       return;
     }
 

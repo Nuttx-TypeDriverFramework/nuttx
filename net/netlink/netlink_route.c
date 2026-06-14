@@ -30,7 +30,7 @@
 #include <string.h>
 #include <assert.h>
 #include <errno.h>
-#include <debug.h>
+#include <nuttx/debug.h>
 #include <arpa/inet.h>
 
 #include <net/route.h>
@@ -694,6 +694,7 @@ netlink_get_neighbor(FAR const void *neigh, int domain, int type,
     {
       if (neigh == NULL)
         {
+          kmm_free(alloc);
           return NULL;
         }
 

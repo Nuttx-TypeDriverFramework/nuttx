@@ -28,7 +28,7 @@
 
 #include <assert.h>
 #include <errno.h>
-#include <debug.h>
+#include <nuttx/debug.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -45,6 +45,16 @@
 #include <nuttx/sensors/l3gd20.h>
 
 #if defined(CONFIG_SPI) && defined(CONFIG_SENSORS_L3GD20)
+
+/****************************************************************************
+ * Pre-processor Definitions
+ ****************************************************************************/
+
+/* Only float data type supported now */
+
+#ifdef CONFIG_SENSORS_USE_B16
+#  error fixed-point data type not supported yet
+#endif
 
 /****************************************************************************
  * Private Types

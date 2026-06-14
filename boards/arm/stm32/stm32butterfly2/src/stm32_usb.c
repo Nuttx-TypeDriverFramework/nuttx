@@ -24,10 +24,11 @@
  * Included Files
  ****************************************************************************/
 
-#include <debug.h>
+#include <nuttx/debug.h>
 
 #include "stm32_gpio.h"
 
+#include <arch/board/board.h>
 #include "stm32_butterfly2.h"
 
 /****************************************************************************

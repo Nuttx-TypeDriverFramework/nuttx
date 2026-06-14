@@ -29,7 +29,7 @@
 #include <sys/types.h>
 #include <string.h>
 #include <errno.h>
-#include <debug.h>
+#include <nuttx/debug.h>
 
 #include <nuttx/net/netdev.h>
 #include <nuttx/net/ip.h>
@@ -113,6 +113,8 @@ void netdev_txnotify_dev(FAR struct net_driver_s *dev, uint32_t polltype)
 {
   if (dev != NULL && dev->d_txavail != NULL)
     {
+      ninfo("txnotify dev: %s\n", dev->d_ifname);
+
       /* Set the poll type flags */
 
       dev->d_polltype |= polltype;

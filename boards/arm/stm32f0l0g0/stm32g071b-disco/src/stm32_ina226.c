@@ -27,7 +27,7 @@
 #include <nuttx/config.h>
 
 #include <errno.h>
-#include <debug.h>
+#include <nuttx/debug.h>
 
 #include <nuttx/i2c/i2c_master.h>
 #include <nuttx/sensors/ina226.h>
@@ -39,7 +39,7 @@
  * Pre-processor Definitions
  ****************************************************************************/
 
-#ifndef CONFIG_STM32F0L0G0_I2C1
+#ifndef CONFIG_STM32_I2C1
 #  error I2C1 must be enabled!
 #endif
 

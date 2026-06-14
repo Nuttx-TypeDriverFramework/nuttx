@@ -49,6 +49,14 @@ set(ESP32P4_INCLUDES
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_app_format/include
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_blockdev/include
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_common/include
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_event/include
+    ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_touch_sens
+    ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_touch_sens/common
+    ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_touch_sens/hw_ver3
+    ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_touch_sens/hw_ver3/include
+    ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_touch_sens/include
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_ana_cmpr/include
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_ana_cmpr/${CHIP_SERIES}/include
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_ana_conv/${CHIP_SERIES}/include
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_ana_conv/include
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_cam/${CHIP_SERIES}/include
@@ -116,7 +124,11 @@ set(ESP32P4_INCLUDES
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/power_supply/include
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_libc/priv_include
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_mm/include
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_pm
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_pm/include
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_psram/include
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_psram/device/include
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_psram/xip_impl/include
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_rom/${CHIP_SERIES}
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_rom/${CHIP_SERIES}/include
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_rom/${CHIP_SERIES}/include/${CHIP_SERIES}
@@ -128,6 +140,7 @@ set(ESP32P4_INCLUDES
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_system/port/include/private
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_system/port/public_compat
     ${ESP_HAL_3RDPARTY_REPO}/components/esp_timer/include
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_timer/private_include
     ${ESP_HAL_3RDPARTY_REPO}/components/hal/${CHIP_SERIES}/include
     ${ESP_HAL_3RDPARTY_REPO}/components/hal/include
     ${ESP_HAL_3RDPARTY_REPO}/components/hal/platform_port/include
@@ -154,11 +167,14 @@ set(ESP32P4_INCLUDES
     ${ESP_HAL_3RDPARTY_REPO}/components/ulp/lp_core/include
     ${ESP_HAL_3RDPARTY_REPO}/components/ulp/ulp_common
     ${ESP_HAL_3RDPARTY_REPO}/components/ulp/ulp_common/include
+    ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_ana_cmpr/include
+    ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_ana_cmpr/${CHIP_SERIES}/include
     ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_dma/include
     ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_dma/src
     ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_gpio/include
     ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_rmt/include
-    ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_rmt/src)
+    ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_rmt/src
+    ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_uart/include)
 
 if(CONFIG_ESP32P4_SELECTS_REV_LESS_V3)
   list(APPEND ESP32P4_INCLUDES
@@ -179,40 +195,44 @@ set(ESP_ROM_LD_DIR
 set(ESP_SOC_LD_DIR ${ESP_HAL_3RDPARTY_REPO}/components/soc/${CHIP_SERIES}/ld)
 set(ESP_RISCV_LD_DIR ${ESP_HAL_3RDPARTY_REPO}/components/riscv/ld)
 
-if(CONFIG_ESP32P4_REV_MIN_300)
-  target_link_options(
-    nuttx
-    PRIVATE
-    -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.eco5.ld
-    -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.eco5.libc.ld
-    -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.eco5.libgcc.ld
-    -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.eco5.newlib.ld)
+if(NOT "${CONFIG_ESP32P4_SELECTS_REV_LESS_V3}" STREQUAL "y")
+  set(_esp32p4_rom_ld_files
+      ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.eco5.ld
+      ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.eco5.libc.ld
+      ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.eco5.libgcc.ld)
+  if(NOT "${CONFIG_ESPRESSIF_DONT_USE_ROM_LIBC}" STREQUAL "y")
+    list(APPEND _esp32p4_rom_ld_files
+         ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.eco5.newlib.ld)
+  endif()
 else()
-  target_link_options(
-    nuttx
-    PRIVATE
-    -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.ld
-    -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.libc.ld
-    -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.libgcc.ld
-    -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.newlib.ld)
+  set(_esp32p4_rom_ld_files
+      ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.ld
+      ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.libc.ld
+      ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.libgcc.ld)
+  if(NOT "${CONFIG_ESPRESSIF_DONT_USE_ROM_LIBC}" STREQUAL "y")
+    list(APPEND _esp32p4_rom_ld_files
+         ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.newlib.ld)
+  endif()
 endif()
 
-target_link_options(
-  nuttx
-  PRIVATE
-  -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.api.ld
-  -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.version.ld
-  -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.libc-suboptimal_for_misaligned_mem.ld
-  -T${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.systimer.ld
-  -T${ESP_SOC_LD_DIR}/${CHIP_SERIES}.peripherals.ld
-  -T${ESP_RISCV_LD_DIR}/rom.api.ld)
+list(
+  APPEND
+  _esp32p4_rom_ld_files
+  ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.api.ld
+  ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.version.ld
+  ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.libc-suboptimal_for_misaligned_mem.ld
+  ${ESP_ROM_LD_DIR}/${CHIP_SERIES}.rom.systimer.ld
+  ${ESP_SOC_LD_DIR}/${CHIP_SERIES}.peripherals.ld
+  ${ESP_RISCV_LD_DIR}/rom.api.ld)
 
 # Review the path below when ULP core is implemented on CMake
 if(CONFIG_ESPRESSIF_USE_LP_CORE)
-  target_link_options(
-    nuttx PRIVATE
-    -T${TOPDIR}/arch/${CONFIG_ARCH}/src/board/scripts/ulp_aliases.ld)
+  list(APPEND _esp32p4_rom_ld_files
+       ${TOPDIR}/arch/${CONFIG_ARCH}/src/board/scripts/ulp_aliases.ld)
 endif()
+
+# Add these files to the GLOBAL PROPERTY LD_SCRIPT
+set_property(GLOBAL APPEND PROPERTY LD_SCRIPT ${_esp32p4_rom_ld_files})
 
 # ##############################################################################
 # HAL Source Files (from hal_esp32p4.mk CHIP_CSRCS)
@@ -237,10 +257,14 @@ list(
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_adc/${CHIP_SERIES}/curve_fitting_coefficients.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_adc/adc_cali_curve_fitting.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_adc/adc_cali.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_ana_cmpr/${CHIP_SERIES}/ana_cmpr_periph.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_ana_conv/${CHIP_SERIES}/adc_periph.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_ana_conv/${CHIP_SERIES}/temperature_sensor_periph.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_ana_conv/adc_hal_common.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_ana_conv/adc_oneshot_hal.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_touch_sens/common/touch_sens_common.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_touch_sens/hw_ver3/touch_version_specific.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_touch_sens/${CHIP_SERIES}/touch_sensor_periph.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_security/aes_hal.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_clock/${CHIP_SERIES}/clk_tree_hal.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_dma/${CHIP_SERIES}/gdma_periph.c
@@ -275,12 +299,15 @@ list(
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_pcnt/${CHIP_SERIES}/pcnt_periph.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_pcnt/pcnt_hal.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_pmu/brownout_hal.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_pmu/${CHIP_SERIES}/pau_hal.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_pmu/${CHIP_SERIES}/pmu_hal.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_rmt/${CHIP_SERIES}/rmt_periph.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_rmt/rmt_hal.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_security/hmac_hal.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_security/sha_hal.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_timg/${CHIP_SERIES}/timer_periph.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_timg/timer_hal.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_touch_sens/touch_sens_hal.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_twai/${CHIP_SERIES}/twai_periph.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_twai/twai_hal_v1.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_uart/${CHIP_SERIES}/uart_periph.c
@@ -289,6 +316,7 @@ list(
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_wdt/wdt_hal_iram.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/adc_share_hw_ctrl.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/clk_ctrl_os.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/clk_utils.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/cpu.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/esp_clk.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/esp_gpio_reserve.c
@@ -298,6 +326,11 @@ list(
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/mac_addr.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/mspi/mspi_timing_tuning/mspi_timing_tuning.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/periph_ctrl.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/ldo/esp_ldo_regulator.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/lowpower/port/${CHIP_SERIES}/sleep_cpu_asm.S
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/lowpower/port/${CHIP_SERIES}/sleep_cpu.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/lowpower/port/${CHIP_SERIES}/sleep_cpu_static.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/lowpower/port/${CHIP_SERIES}/sleep_clock.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/port/${CHIP_SERIES}/cpu_region_protect.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/port/${CHIP_SERIES}/esp_clk_tree.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/port/${CHIP_SERIES}/esp_cpu_intr.c
@@ -306,21 +339,35 @@ list(
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/port/${CHIP_SERIES}/pmu_init.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/port/${CHIP_SERIES}/pmu_param.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/port/${CHIP_SERIES}/pmu_pvt.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/port/${CHIP_SERIES}/pmu_sleep.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/port/${CHIP_SERIES}/rtc_clk_init.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/port/${CHIP_SERIES}/rtc_clk.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/port/${CHIP_SERIES}/rtc_time.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/port/${CHIP_SERIES}/sar_periph_ctrl.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/port/${CHIP_SERIES}/systimer.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/port/esp_clk_tree_common.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/port/pau_regdma.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/port/regdma_link.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/power_supply/brownout.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/power_supply/vbat.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/regi2c_ctrl.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/rtc_module.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/sleep_console.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/sleep_event.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/sleep_gpio.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/sleep_modem.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/sleep_modes.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/sleep_mspi.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/sleep_retention.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/sleep_system_peripheral.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/sleep_uart.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/sleep_usb.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_mm/esp_cache_msync.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_mm/esp_cache_utils.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_mm/esp_mmu_map.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_mm/port/${CHIP_SERIES}/ext_mem_layout.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_pm/pm_impl.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_pm/pm_locks.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_rom/patches/esp_rom_clic.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_rom/patches/esp_rom_crc.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_rom/patches/esp_rom_efuse.c
@@ -342,6 +389,11 @@ list(
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_system/startup_funcs.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_system/startup.c
   ${ESP_HAL_3RDPARTY_REPO}/components/esp_system/system_time.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_timer/src/esp_timer.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_timer/src/esp_timer_init.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_timer/src/esp_timer_impl_systimer.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_timer/src/system_time.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/esp_timer/src/esp_timer_impl_common.c
   ${ESP_HAL_3RDPARTY_REPO}/components/hal/${CHIP_SERIES}/efuse_hal.c
   ${ESP_HAL_3RDPARTY_REPO}/components/hal/cache_hal.c
   ${ESP_HAL_3RDPARTY_REPO}/components/hal/efuse_hal.c
@@ -378,9 +430,11 @@ list(
   ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/spi_flash_os_func_app.c
   ${ESP_HAL_3RDPARTY_REPO}/components/spi_flash/spi_flash_os_func_noos.c
   ${ESP_HAL_3RDPARTY_REPO}/components/ulp/lp_core/lp_core_i2c.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/ulp/lp_core/lp_core_spi.c
   ${ESP_HAL_3RDPARTY_REPO}/components/ulp/lp_core/lp_core.c
   ${ESP_HAL_3RDPARTY_REPO}/components/ulp/lp_core/shared/ulp_lp_core_memory_shared.c
   ${ESP_HAL_3RDPARTY_REPO}/components/ulp/lp_core/shared/ulp_lp_core_lp_timer_shared.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_ana_cmpr/ana_cmpr.c
   ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_dma/src/esp_dma_utils.c
   ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_dma/src/gdma_link.c
   ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_dma/src/gdma.c
@@ -393,9 +447,40 @@ list(
   ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_rmt/src/rmt_encoder.c
   ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_rmt/src/rmt_rx.c
   ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_rmt/src/rmt_tx.c
+  ${ESP_HAL_3RDPARTY_REPO}/components/upper_hal_uart/src/uart_wakeup.c
   ${ESP_HAL_3RDPARTY_REPO}/nuttx/src/components/newlib/newlib/libc/misc/init.c
   ${ESP_HAL_3RDPARTY_REPO}/nuttx/src/heap_caps.c
   ${ESP_HAL_3RDPARTY_REPO}/nuttx/src/platform/os.c)
+
+if(CONFIG_ESPRESSIF_WIFI OR CONFIG_ESPRESSIF_EMAC)
+  list(APPEND HAL_SRCS ${ESP_HAL_3RDPARTY_REPO}/nuttx/src/esp_event.c)
+endif()
+
+if(CONFIG_ESPRESSIF_EMAC)
+  list(
+    APPEND
+    HAL_SRCS
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_emac/emac_hal.c
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_emac/${CHIP_SERIES}/emac_periph.c
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_eth/src/esp_eth.c
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_eth/src/mac/esp_eth_mac_esp.c
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_eth/src/mac/esp_eth_mac_esp_dma.c
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_eth/src/mac/esp_eth_mac_esp_gpio.c
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_eth/src/phy/esp_eth_phy_802_3.c
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_eth/src/phy/esp_eth_phy_generic.c
+    # log_buffers.c provides ESP_LOG_BUFFER_HEXDUMP used by esp_eth_mac_esp.c
+    # for its dump_hal_registers diagnostic helper; util.c supplies the hex
+    # conversion helper consumed by log_buffers.c.
+    ${ESP_HAL_3RDPARTY_REPO}/components/log/src/util.c
+    ${ESP_HAL_3RDPARTY_REPO}/components/log/src/buffer/log_buffers.c)
+  target_include_directories(
+    arch PRIVATE ${ESP_HAL_3RDPARTY_REPO}/components/esp_eth/include)
+endif()
+
+# Bootloader common
+list(
+  APPEND HAL_SRCS
+  ${ESP_HAL_3RDPARTY_REPO}/components/bootloader_support/src/bootloader_mem.c)
 
 if(CONFIG_ESPRESSIF_SIMPLE_BOOT)
   list(
@@ -412,13 +497,35 @@ if(CONFIG_ESPRESSIF_SIMPLE_BOOT)
     ${ESP_HAL_3RDPARTY_REPO}/components/bootloader_support/src/bootloader_common.c
     ${ESP_HAL_3RDPARTY_REPO}/components/bootloader_support/src/bootloader_console_loader.c
     ${ESP_HAL_3RDPARTY_REPO}/components/bootloader_support/src/bootloader_console.c
-    ${ESP_HAL_3RDPARTY_REPO}/components/bootloader_support/src/bootloader_mem.c
     ${ESP_HAL_3RDPARTY_REPO}/components/bootloader_support/src/bootloader_random_${CHIP_SERIES}.c
     ${ESP_HAL_3RDPARTY_REPO}/components/bootloader_support/src/bootloader_random.c
     ${ESP_HAL_3RDPARTY_REPO}/components/bootloader_support/src/bootloader_sha.c
     ${ESP_HAL_3RDPARTY_REPO}/components/efuse/src/esp_efuse_fields.c
     ${ESP_HAL_3RDPARTY_REPO}/nuttx/src/bootloader_banner_wrap.c)
   target_link_options(nuttx PRIVATE -Wl,--wrap=bootloader_print_banner)
+endif()
+
+if(CONFIG_ESPRESSIF_SPIRAM)
+  list(
+    APPEND
+    HAL_SRCS
+    ${ESP_HAL_3RDPARTY_REPO}/components/bootloader_support/bootloader_flash/src/bootloader_flash_config_${CHIP_SERIES}.c
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_hal_mspi/${CHIP_SERIES}/mspi_periph.c
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/mspi/mspi_timing_tuning/port/${CHIP_SERIES}/mspi_timing_config.c
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/mspi/mspi_timing_tuning/tuning_scheme_impl/mspi_timing_by_dqs.c
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_hw_support/mspi/mspi_timing_tuning/tuning_scheme_impl/mspi_timing_by_flash_delay.c
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_psram/system_layer/esp_psram_mspi.c
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_psram/system_layer/esp_psram.c
+    ${ESP_HAL_3RDPARTY_REPO}/components/esp_psram/device/esp_psram_impl_ap_hex.c
+  )
+
+  if(CONFIG_SPIRAM_FLASH_LOAD_TO_PSRAM)
+    list(
+      APPEND
+      HAL_SRCS
+      ${ESP_HAL_3RDPARTY_REPO}/components/esp_psram/xip_impl/mmu_psram_flash_v2.c
+    )
+  endif()
 endif()
 
 if(CONFIG_ESPRESSIF_IDF_ENV_FPGA)
@@ -477,6 +584,7 @@ function(nuttx_generate_preprocess_target)
     COMMAND
       ${PREPROCESS} -I${CMAKE_BINARY_DIR}/include -I${NUTTX_DIR}/include
       -I${NUTTX_CHIP_ABS_DIR} ${LD_SCRIPT_HAL_INCLUDE}
-      ${LD_SCRIPT_ADDITIONAL_INCLUDE} ${SOURCE_FILE} > ${TARGET_FILE}
+      ${LD_SCRIPT_ADDITIONAL_INCLUDE} -D__NuttX__ ${SOURCE_FILE} >
+      ${TARGET_FILE}
     DEPENDS ${SOURCE_FILE} ${DEPENDS})
 endfunction()

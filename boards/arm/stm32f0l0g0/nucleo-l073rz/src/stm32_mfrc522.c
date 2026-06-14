@@ -27,7 +27,7 @@
 #include <nuttx/config.h>
 
 #include <errno.h>
-#include <debug.h>
+#include <nuttx/debug.h>
 
 #include <nuttx/spi/spi.h>
 #include <nuttx/contactless/mfrc522.h>
@@ -36,7 +36,7 @@
 #include "stm32_spi.h"
 #include "nucleo-l073rz.h"
 
-#if defined(CONFIG_SPI) && defined(CONFIG_STM32F0L0G0_SPI2) && defined(CONFIG_CL_MFRC522)
+#if defined(CONFIG_SPI) && defined(CONFIG_STM32_SPI2) && defined(CONFIG_CL_MFRC522)
 
 /****************************************************************************
  * Pre-processor Definitions

@@ -37,7 +37,7 @@
 #include <errno.h>
 #include <unistd.h>
 
-#include <debug.h>
+#include <nuttx/debug.h>
 
 #include <nuttx/board.h>
 #include <nuttx/fs/fs.h>
@@ -554,8 +554,6 @@ static int powerled_ioctl(struct powerled_dev_s *dev, int cmd,
  *
  * Description:
  *  Initialize POWERLED driver.
- *
- *  This function should be call by board_app_initialize().
  *
  * Returned Value:
  *  0 on success, a negated errno value on failure
