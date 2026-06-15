@@ -36,6 +36,7 @@
 #include <nuttx/wqueue.h>
 #include <nuttx/mutex.h>
 #include <nuttx/dma/dma_align_manager.h>
+
 /****************************************************************************
  * Pre-processor Definitions
  ****************************************************************************/
@@ -476,8 +477,6 @@
 /* SDIO capability bits */
 
 #define SDIO_CAPS_1BIT_ONLY       0x01 /* Bit 0=1: Supports only 1-bit operation */
-#define SDIO_CAPS_DMASUPPORTED    0x02 /* Bit 1=1: Supports DMA data transfers */
-#define SDIO_CAPS_DMABEFOREWRITE  0x04 /* Bit 2=1: Executes DMA before write command */
 #define SDIO_CAPS_4BIT            0x08 /* Bit 3=1: Supports 4 bit operation */
 #define SDIO_CAPS_8BIT            0x10 /* Bit 4=1: Supports 8 bit operation */
 #define SDIO_CAPS_4BIT_ONLY       0x20 /* Bit 5=1: Supports 4-bit only operation */
@@ -844,80 +843,69 @@
  * Name: SDIO_DMAPREFLIGHT
  *
  * Description:
- *   Preflight an SDIO DMA operation.  If the buffer is not well-formed for
- *   SDIO DMA transfer (alignment, size, etc.) returns an error.
+ *   Preflight a high-performance SDIO sector transfer.  If the buffer is
+ *   not suitable for the controller's DMA or cache requirements, then the
+ *   framework may request a driver-provided aligned bounce buffer.
  *
  * Input Parameters:
  *   dev    - An instance of the SDIO device interface
  *   buffer - The memory to DMA to/from
- *   buflen - The size of the DMA transfer in bytes
+ *   buflen - The size of the transfer in bytes
  *
  * Returned Value:
- *   OK on success; a negated errno on failure
+ *   OK on success; a negated errno on failure.
  *
  ****************************************************************************/
 
-#if defined(CONFIG_SDIO_DMA) && defined(CONFIG_ARCH_HAVE_SDIO_PREFLIGHT)
+#ifdef CONFIG_ARCH_HAVE_SDIO_PREFLIGHT
 #  define SDIO_DMAPREFLIGHT(dev,buffer,len) \
-    ((dev)->dmapreflight?(dev)->dmapreflight(dev,buffer,len):OK)
+  ((dev)->dmapreflight ? (dev)->dmapreflight(dev,buffer,len) : OK)
+#  define SDIO_DMA_ALLOCATOR(dev) (&((dev)->dma_align_allocator))
 #else
 #  define SDIO_DMAPREFLIGHT(dev,buffer,len) (OK)
 #endif
 
-#ifdef CONFIG_SDIO_DMA 
-#define SDIO_DMA_ALLOCATOR(dev)  (&((dev)->dma_align_allocator))
-#endif
-
-
 /****************************************************************************
- * Name: SDIO_DMARECVSETUP
+ * Name: SDIO_SECTOR_RECVSETUP
  *
  * Description:
- *   Setup to perform a read DMA.  If the processor supports a data cache,
- *   then this method will also make sure that the contents of the DMA memory
- *   and the data cache are coherent.  For read transfers this may mean
- *   invalidating the data cache.  Upon return, DMA is enable and waiting.
+ *   Setup hardware for a high-performance sector read.  The framework
+ *   guarantees buffer is aligned to sector_buf_align bytes.  The driver
+ *   may use DMA or any other high-throughput mechanism.
  *
  * Input Parameters:
  *   dev    - An instance of the SDIO device interface
- *   buffer - The memory to DMA from
- *   buflen - The size of the DMA transfer in bytes
+ *   buffer - The memory to receive into (aligned per sector_buf_align)
+ *   buflen - The size of the transfer in bytes
  *
  * Returned Value:
  *   OK on success; a negated errno on failure
  *
  ****************************************************************************/
 
-#ifdef CONFIG_SDIO_DMA
-#  define SDIO_DMARECVSETUP(dev,buffer,len) ((dev)->dmarecvsetup(dev,buffer,len))
-#else
-#  define SDIO_DMARECVSETUP(dev,buffer,len) (-ENOSYS)
-#endif
+#define SDIO_SECTOR_RECVSETUP(dev,buffer,len) \
+  ((dev)->sector_recvsetup(dev,buffer,len))
 
 /****************************************************************************
- * Name: SDIO_DMASENDSETUP
+ * Name: SDIO_SECTOR_SENDSETUP
  *
  * Description:
- *   Setup to perform a write DMA.  If the processor supports a data cache,
- *   then this method will also make sure that the contents of the DMA memory
- *   and the data cache are coherent.  For write transfers, this may mean
- *   flushing the data cache.  Upon return, DMA is enable and waiting.
+ *   Setup hardware for a high-performance sector write.  The framework
+ *   guarantees buffer is aligned to sector_buf_align bytes.  The driver
+ *   may use DMA or any other high-throughput mechanism.
  *
  * Input Parameters:
  *   dev    - An instance of the SDIO device interface
- *   buffer - The memory to DMA into
- *   buflen - The size of the DMA transfer in bytes
+ *   buffer - The memory to send from (aligned per sector_buf_align)
+ *   buflen - The size of the transfer in bytes
  *
  * Returned Value:
  *   OK on success; a negated errno on failure
  *
  ****************************************************************************/
 
-#ifdef CONFIG_SDIO_DMA
-#  define SDIO_DMASENDSETUP(dev,buffer,len) ((dev)->dmasendsetup(dev,buffer,len))
-#else
-#  define SDIO_DMASENDSETUP(dev,buffer,len) (-ENOSYS)
-#endif
+#define SDIO_SECTOR_SENDSETUP(dev,buffer,len) \
+  ((dev)->sector_sendsetup(dev,buffer,len))
 
 /****************************************************************************
  * Name: SDIO_GOTEXTCSD
@@ -1044,23 +1032,22 @@ struct sdio_dev_s
                                  worker_t callback, FAR void *arg);
 #endif
 
-  /* DMA.  CONFIG_SDIO_DMA should be set if the driver supports BOTH DMA
-   * and non-DMA transfer modes.  If the driver supports only one mode
-   * CONFIG_SDIO_DMA is not required.
-   */
-
-#ifdef CONFIG_SDIO_DMA
 #ifdef CONFIG_ARCH_HAVE_SDIO_PREFLIGHT
   CODE int   (*dmapreflight)(FAR struct sdio_dev_s *dev,
                              FAR const uint8_t *buffer, size_t buflen);
-  /* when dmapreflight returns failure, this function is called to allocate memory. */
-  struct dma_align_allocator_s dma_align_allocator;                           
+  struct dma_align_allocator_s dma_align_allocator;
 #endif
-  CODE int   (*dmarecvsetup)(FAR struct sdio_dev_s *dev, FAR uint8_t *buffer,
-                             size_t buflen);
-  CODE int   (*dmasendsetup)(FAR struct sdio_dev_s *dev,
-                             FAR const uint8_t *buffer, size_t buflen);
-#endif /* CONFIG_SDIO_DMA */
+
+  /* High-performance sector transfer. The framework guarantees that
+   * buffer is aligned to sector_buf_align bytes before calling these.
+   * If sector_buf_align is 0, no alignment constraint is imposed.
+   */
+
+  size_t     sector_buf_align;
+  CODE int   (*sector_recvsetup)(FAR struct sdio_dev_s *dev,
+                                 FAR uint8_t *buffer, size_t buflen);
+  CODE int   (*sector_sendsetup)(FAR struct sdio_dev_s *dev,
+                                 FAR const uint8_t *buffer, size_t buflen);
   CODE void  (*gotextcsd)(FAR struct sdio_dev_s *dev,
                           FAR const uint8_t *buffer);
 };

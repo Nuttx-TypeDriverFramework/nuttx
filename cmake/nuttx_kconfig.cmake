@@ -44,11 +44,11 @@ function(nuttx_export_kconfig_by_value kconfigfile config)
   foreach(NameAndValue ${ConfigContents})
     decode_brackets(NameAndValue)
     encode_semicolon(NameAndValue)
-    string(REGEX REPLACE "^[ ]+" "" NameAndValue ${NameAndValue})
-    string(REGEX MATCH "^CONFIG[^=]+" Name ${NameAndValue})
-    if(Name STREQUAL ${config})
-      string(REPLACE "${Name}=" "" Value ${NameAndValue})
-      string(REPLACE "\"" "" Value ${Value})
+    string(REGEX REPLACE "^[ ]+" "" NameAndValue "${NameAndValue}")
+    string(REGEX MATCH "^CONFIG[^=]+" Name "${NameAndValue}")
+    if("${Name}" STREQUAL "${config}")
+      string(REPLACE "${Name}=" "" Value "${NameAndValue}")
+      string(REPLACE "\"" "" Value "${Value}")
       decode_semicolon(Value)
       set(${Name}
           ${Value}
@@ -71,17 +71,17 @@ function(nuttx_export_kconfig kconfigfile)
     decode_brackets(NameAndValue)
     encode_semicolon(NameAndValue)
     # Strip leading spaces
-    string(REGEX REPLACE "^[ ]+" "" NameAndValue ${NameAndValue})
+    string(REGEX REPLACE "^[ ]+" "" NameAndValue "${NameAndValue}")
 
     # Find variable name
-    string(REGEX MATCH "^CONFIG[^=]+" Name ${NameAndValue})
+    string(REGEX MATCH "^CONFIG[^=]+" Name "${NameAndValue}")
 
     if(Name)
       # Find the value
-      string(REPLACE "${Name}=" "" Value ${NameAndValue})
+      string(REPLACE "${Name}=" "" Value "${NameAndValue}")
 
       # remove extra quotes
-      string(REPLACE "\"" "" Value ${Value})
+      string(REPLACE "\"" "" Value "${Value}")
       decode_semicolon(Value)
       # Set the variable
       set(${Name}

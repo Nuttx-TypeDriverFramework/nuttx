@@ -386,6 +386,7 @@ struct stm32_dev_s
 #endif
   uint8_t            rxfifo[FIFO_SIZE_IN_BYTES] /* To offload with IDMA */
                      aligned_data(ARMV7M_DCACHE_LINESIZE);
+  uint32_t           waitenable_timeout; /* timeout (ms) saved by waitenable */
 };
 
 /* Register logging support */
@@ -451,13 +452,18 @@ static void stm32_dataconfig(struct stm32_dev_s *priv, uint32_t timeout,
 static void stm32_datadisable(struct stm32_dev_s *priv);
 #ifndef CONFIG_STM32_SDMMC_IDMA
 static void stm32_sendfifo(struct stm32_dev_s *priv);
-static void stm32_recvfifo(struct stm32_dev_s *priv);
 #else
 static void stm32_recvdma(struct stm32_dev_s *priv);
 #endif
+static void stm32_recvfifo(struct stm32_dev_s *priv);
+static sdio_eventset_t stm32_recvfifo_wait(struct stm32_dev_s *priv,
+                                           uint32_t ms_timeout);
+static void stm32_enablewaiter(struct stm32_dev_s *priv);
 static void stm32_eventtimeout(wdparm_t arg);
 static void stm32_endwait(struct stm32_dev_s *priv,
                           sdio_eventset_t wkupevent);
+static void stm32_endtransfer_polled(struct stm32_dev_s *priv,
+                                     sdio_eventset_t wkupevent);
 static void stm32_endtransfer(struct stm32_dev_s *priv,
                               sdio_eventset_t wkupevent);
 
@@ -492,12 +498,10 @@ static int  stm32_sendcmd(struct sdio_dev_s *dev, uint32_t cmd,
                           uint32_t arg);
 static void stm32_blocksetup(struct sdio_dev_s *dev,
               unsigned int blocksize, unsigned int nblocks);
-#ifndef CONFIG_STM32_SDMMC_IDMA
 static int  stm32_recvsetup(struct sdio_dev_s *dev, uint8_t *buffer,
                             size_t nbytes);
 static int  stm32_sendsetup(struct sdio_dev_s *dev,
                             const uint8_t *buffer, size_t nbytes);
-#endif
 static int  stm32_cancel(struct sdio_dev_s *dev);
 
 static int  stm32_waitresponse(struct sdio_dev_s *dev, uint32_t cmd);
@@ -518,30 +522,28 @@ static void stm32_callbackenable(struct sdio_dev_s *dev,
 static int  stm32_registercallback(struct sdio_dev_s *dev,
                                    worker_t callback, void *arg);
 
-/* DMA */
-
-#if defined(CONFIG_STM32_SDMMC_IDMA)
-#  if defined(CONFIG_ARCH_HAVE_SDIO_PREFLIGHT)
+#if defined(CONFIG_STM32_SDMMC_IDMA) && defined(CONFIG_ARCH_HAVE_SDIO_PREFLIGHT)
 static int  stm32_dmapreflight(struct sdio_dev_s *dev,
-                               const uint8_t *buffer, size_t buflen);
-#  endif
-static int  stm32_dmarecvsetup(struct sdio_dev_s *dev,
-                               uint8_t *buffer, size_t buflen);
-static int  stm32_dmasendsetup(struct sdio_dev_s *dev,
-                               const uint8_t *buffer, size_t buflen);
+                 const uint8_t *buffer, size_t buflen);
 #endif
+
+#if defined(CONFIG_STM32_SDMMC_IDMA) && defined(CONFIG_ARCH_HAVE_SDIO_PREFLIGHT) && \
+  defined(STM32_SDMMC_DMA_ALLOC) && defined(STM32_SDMMC_DMA_FREE)
+static uint8_t *stm32_dma_align_buffer_alloc(FAR void *dev, size_t buflen);
+static int  stm32_dma_align_buffer_free(FAR void *dev, uint8_t *buf);
+#endif
+
+/* Sector transfer */
+
+static int  stm32_sector_recvsetup(struct sdio_dev_s *dev,
+                                   uint8_t *buffer, size_t buflen);
+static int  stm32_sector_sendsetup(struct sdio_dev_s *dev,
+                                   const uint8_t *buffer, size_t buflen);
 
 /* Initialization/uninitialization/reset ************************************/
 
 static void stm32_callback(void *arg);
 static void stm32_default(struct stm32_dev_s *priv);
-
-/* DMA align buffer allocator (board-level) *********************************/
-
-#if defined(CONFIG_STM32_SDMMC_IDMA) && defined(STM32_SDMMC_DMA_ALLOC)
-static uint8_t *stm32_dma_align_buffer_alloc(FAR void *dev, size_t buflen);
-static int      stm32_dma_align_buffer_free(FAR void *dev, uint8_t *buf);
-#endif
 
 /****************************************************************************
  * Private Data
@@ -562,13 +564,8 @@ struct stm32_dev_s g_sdmmcdev1 =
     .attach           = stm32_attach,
     .sendcmd          = stm32_sendcmd,
     .blocksetup       = stm32_blocksetup,
-#if defined(CONFIG_STM32_SDMMC_IDMA)
-    .recvsetup        = stm32_dmarecvsetup,
-    .sendsetup        = stm32_dmasendsetup,
-#else
     .recvsetup        = stm32_recvsetup,
     .sendsetup        = stm32_sendsetup,
-#endif
     .cancel           = stm32_cancel,
     .waitresponse     = stm32_waitresponse,
     .recv_r1          = stm32_recvshortcrc,
@@ -582,17 +579,20 @@ struct stm32_dev_s g_sdmmcdev1 =
     .eventwait        = stm32_eventwait,
     .callbackenable   = stm32_callbackenable,
     .registercallback = stm32_registercallback,
-#if defined(CONFIG_STM32_SDMMC_IDMA)
-#  if defined(CONFIG_ARCH_HAVE_SDIO_PREFLIGHT)
+#if defined(CONFIG_STM32_SDMMC_IDMA) && defined(CONFIG_ARCH_HAVE_SDIO_PREFLIGHT)
     .dmapreflight     = stm32_dmapreflight,
-#  endif
-    .dmarecvsetup     = stm32_dmarecvsetup,
-    .dmasendsetup     = stm32_dmasendsetup,
-#  if defined(STM32_SDMMC_DMA_ALLOC)
-    .dma_align_allocator = {stm32_dma_align_buffer_alloc,
-                            stm32_dma_align_buffer_free},
-#  endif
 #endif
+#if defined(CONFIG_STM32_SDMMC_IDMA) && defined(CONFIG_ARCH_HAVE_SDIO_PREFLIGHT) && \
+    defined(STM32_SDMMC_DMA_ALLOC) && defined(STM32_SDMMC_DMA_FREE)
+    .dma_align_allocator =
+      {
+        .alloc_align_buffer = stm32_dma_align_buffer_alloc,
+        .free_align_buffer  = stm32_dma_align_buffer_free,
+      },
+#endif
+    .sector_buf_align = ARMV7M_DCACHE_LINESIZE,
+    .sector_recvsetup = stm32_sector_recvsetup,
+    .sector_sendsetup = stm32_sector_sendsetup,
   },
   .base               = STM32_SDMMC1_BASE,
   .nirq               = STM32_IRQ_SDMMC1,
@@ -621,13 +621,8 @@ struct stm32_dev_s g_sdmmcdev2 =
     .attach           = stm32_attach,
     .sendcmd          = stm32_sendcmd,
     .blocksetup       = stm32_blocksetup,
-#if defined(CONFIG_STM32_SDMMC_IDMA)
-    .recvsetup        = stm32_dmarecvsetup,
-    .sendsetup        = stm32_dmasendsetup,
-#else
     .recvsetup        = stm32_recvsetup,
     .sendsetup        = stm32_sendsetup,
-#endif
     .cancel           = stm32_cancel,
     .waitresponse     = stm32_waitresponse,
     .recv_r1          = stm32_recvshortcrc,
@@ -641,17 +636,20 @@ struct stm32_dev_s g_sdmmcdev2 =
     .eventwait        = stm32_eventwait,
     .callbackenable   = stm32_callbackenable,
     .registercallback = stm32_registercallback,
-#if defined(CONFIG_STM32_SDMMC_IDMA)
-#  if defined(CONFIG_ARCH_HAVE_SDIO_PREFLIGHT)
+#if defined(CONFIG_STM32_SDMMC_IDMA) && defined(CONFIG_ARCH_HAVE_SDIO_PREFLIGHT)
     .dmapreflight     = stm32_dmapreflight,
-#  endif
-    .dmarecvsetup     = stm32_dmarecvsetup,
-    .dmasendsetup     = stm32_dmasendsetup,
-#  if defined(STM32_SDMMC_DMA_ALLOC)
-    .dma_align_allocator = {stm32_dma_align_buffer_alloc,
-                            stm32_dma_align_buffer_free},
-#  endif
 #endif
+#if defined(CONFIG_STM32_SDMMC_IDMA) && defined(CONFIG_ARCH_HAVE_SDIO_PREFLIGHT) && \
+    defined(STM32_SDMMC_DMA_ALLOC) && defined(STM32_SDMMC_DMA_FREE)
+    .dma_align_allocator =
+      {
+        .alloc_align_buffer = stm32_dma_align_buffer_alloc,
+        .free_align_buffer  = stm32_dma_align_buffer_free,
+      },
+#endif
+    .sector_buf_align = ARMV7M_DCACHE_LINESIZE,
+    .sector_recvsetup = stm32_sector_recvsetup,
+    .sector_sendsetup = stm32_sector_sendsetup,
   },
   .base               = STM32_SDMMC2_BASE,
   .nirq               = STM32_IRQ_SDMMC2,
@@ -1228,7 +1226,7 @@ static void stm32_sendfifo(struct stm32_dev_s *priv)
            * padding with zero as necessary to extend to a full word.
            */
 
-          uint8_t *ptr = (uint8_t *)priv->remaining;
+          uint8_t *ptr = (uint8_t *)priv->buffer;
           int i;
 
           data.w = 0;
@@ -1263,7 +1261,6 @@ static void stm32_sendfifo(struct stm32_dev_s *priv)
  *
  ****************************************************************************/
 
-#if !defined(CONFIG_STM32_SDMMC_IDMA)
 static void stm32_recvfifo(struct stm32_dev_s *priv)
 {
   union
@@ -1308,7 +1305,81 @@ static void stm32_recvfifo(struct stm32_dev_s *priv)
         }
     }
 }
-#endif
+
+/****************************************************************************
+ * Name: stm32_recvfifo_wait
+ *
+ * Description:
+ *   Poll the RX FIFO and SDMMC status bits until a receive transfer reaches
+ *   DATAEND or fails.  This is used only for receive transfers that wait on
+ *   SDIOWAIT_TRANSFERDONE without any transfer interrupt mask enabled.
+ *
+ * Input Parameters:
+ *   priv       - Instance of the SDMMC private state structure.
+ *   ms_timeout - Timeout in milliseconds (0 = return immediately).
+ *
+ * Returned Value:
+ *   The wake-up event set describing the transfer result.
+ *
+ ****************************************************************************/
+
+static sdio_eventset_t stm32_recvfifo_wait(struct stm32_dev_s *priv,
+                                           uint32_t ms_timeout)
+{
+  int remain_timeout = (int)ms_timeout;
+  sdio_eventset_t wkupevent;
+
+  for (;;)
+    {
+      uint32_t status = sdmmc_getreg32(priv, STM32_SDMMC_STA_OFFSET);
+
+      if ((status & STM32_SDMMC_STA_DCRCFAIL) != 0)
+        {
+          mcerr("ERROR: Data block CRC failure, remaining: %u\n",
+                priv->remaining);
+          wkupevent = SDIOWAIT_TRANSFERDONE | SDIOWAIT_ERROR;
+          break;
+        }
+
+      if ((status & STM32_SDMMC_STA_DTIMEOUT) != 0)
+        {
+          mcerr("ERROR: Data timeout, remaining: %u\n", priv->remaining);
+          wkupevent = SDIOWAIT_TRANSFERDONE | SDIOWAIT_TIMEOUT;
+          break;
+        }
+
+      if ((status & STM32_SDMMC_STA_RXOVERR) != 0)
+        {
+          mcerr("ERROR: RX FIFO overrun, remaining: %u\n",
+                priv->remaining);
+          wkupevent = SDIOWAIT_TRANSFERDONE | SDIOWAIT_ERROR;
+          break;
+        }
+
+      stm32_recvfifo(priv);
+
+      status = sdmmc_getreg32(priv, STM32_SDMMC_STA_OFFSET);
+      if ((status & STM32_SDMMC_STA_DATAEND) != 0 && priv->remaining == 0)
+        {
+          wkupevent = SDIOWAIT_TRANSFERDONE;
+          break;
+        }
+
+      if (remain_timeout <= 0)
+        {
+          mcerr("ERROR: Polling timeout, remaining: %u STA: %08" PRIx32
+                "\n", priv->remaining, status);
+          wkupevent = SDIOWAIT_TRANSFERDONE | SDIOWAIT_TIMEOUT;
+          break;
+        }
+
+      nxsig_usleep(1000);
+      remain_timeout--;
+    }
+
+  stm32_endtransfer_polled(priv, wkupevent);
+  return wkupevent;
+}
 
 /****************************************************************************
  * Name: stm32_recvdma
@@ -1416,6 +1487,43 @@ static void stm32_endwait(struct stm32_dev_s *priv,
 }
 
 /****************************************************************************
+ * Name: stm32_endtransfer_polled
+ *
+ * Description:
+ *   Terminate a polled transfer without posting the event-wait semaphore.
+ *
+ * Input Parameters:
+ *   priv      - Instance of the SDMMC private state structure.
+ *   wkupevent - The event that caused the transfer to end.
+ *
+ * Returned Value:
+ *   None
+ *
+ ****************************************************************************/
+
+static void stm32_endtransfer_polled(struct stm32_dev_s *priv,
+                                     sdio_eventset_t wkupevent)
+{
+  stm32_configxfrints(priv, 0);
+
+  if ((wkupevent & (~SDIOWAIT_TRANSFERDONE)) != 0)
+    {
+      sdmmc_putreg32(priv, STM32_SDMMC_CMD_CMDSTOP,
+                     STM32_SDMMC_CMD_OFFSET);
+    }
+  else
+    {
+      sdmmc_modifyreg32(priv, STM32_SDMMC_CMD_OFFSET,
+                        STM32_SDMMC_CMD_CPSMEN, 0);
+    }
+
+  sdmmc_putreg32(priv, STM32_SDMMC_XFRDONE_ICR, STM32_SDMMC_ICR_OFFSET);
+  stm32_sample(priv, SAMPLENDX_END_TRANSFER);
+  priv->receivecnt = 0;
+  priv->remaining = 0;
+}
+
+/****************************************************************************
  * Name: stm32_endtransfer
  *
  * Description:
@@ -1465,6 +1573,7 @@ static void stm32_endtransfer(struct stm32_dev_s *priv,
 
   /* Mark the transfer finished */
 
+  priv->receivecnt = 0;
   priv->remaining = 0;
 
   /* Is a thread wait for these data transfer complete events? */
@@ -1757,7 +1866,7 @@ static int stm32_sdmmc_interrupt(int irq, void *context, void *arg)
 
               /* Yes.. Is there a thread waiting for command done? */
 
-              if ((priv->waitevents & SDIOWAIT_RESPONSEDONE) != 0)
+              if ((priv->waitevents & SDIOWAIT_CMDDONE) != 0)
                 {
                   /* Yes.. wake the thread up */
 
@@ -1940,12 +2049,6 @@ static sdio_capset_t stm32_capabilities(struct sdio_dev_s *dev)
     {
       caps |= SDIO_CAPS_1BIT_ONLY;
     }
-
-  caps |= SDIO_CAPS_DMABEFOREWRITE;
-
-#if defined(CONFIG_STM32_SDMMC_IDMA)
-  caps |= SDIO_CAPS_DMASUPPORTED;
-#endif
 
   return caps;
 }
@@ -2250,7 +2353,6 @@ static void stm32_blocksetup(struct sdio_dev_s *dev,
  *
  ****************************************************************************/
 
-#ifndef CONFIG_STM32_SDMMC_IDMA
 static int stm32_recvsetup(struct sdio_dev_s *dev, uint8_t *buffer,
                            size_t nbytes)
 {
@@ -2258,6 +2360,13 @@ static int stm32_recvsetup(struct sdio_dev_s *dev, uint8_t *buffer,
 
   DEBUGASSERT(priv != NULL && buffer != NULL && nbytes > 0);
   DEBUGASSERT(((uint32_t)buffer & 3) == 0);
+
+  /* Activate the wait-event configuration stored by stm32_waitenable().
+   * Some recvsetup() callers later complete through the dedicated polled
+   * receive path rather than transfer interrupts.
+   */
+
+  stm32_enablewaiter(priv);
 
   /* Reset the DPSM configuration */
 
@@ -2280,6 +2389,7 @@ static int stm32_recvsetup(struct sdio_dev_s *dev, uint8_t *buffer,
 
   stm32_dataconfig(priv, SDMMC_DTIMER_DATATIMEOUT_MS, nbytes, true);
 
+#ifndef CONFIG_STM32_SDMMC_IDMA
   /* Workaround the FIFO data available issue */
 
   if (nbytes < FIFO_SIZE_IN_BYTES / 2)
@@ -2301,11 +2411,16 @@ static int stm32_recvsetup(struct sdio_dev_s *dev, uint8_t *buffer,
   /* And enable interrupts */
 
   stm32_configxfrints(priv, STM32_SDMMC_RECV_MASK);
+#endif
+  /* Some recvsetup() callers complete through the dedicated polled receive
+   * path instead of transfer interrupts.  In that case stm32_eventwait()
+   * polls for DATAEND/error and drains the RX FIFO directly.
+   */
+
   stm32_sample(priv, SAMPLENDX_AFTER_SETUP);
 
   return OK;
 }
-#endif
 
 /****************************************************************************
  * Name: stm32_sendsetup
@@ -2326,7 +2441,6 @@ static int stm32_recvsetup(struct sdio_dev_s *dev, uint8_t *buffer,
  *
  ****************************************************************************/
 
-#ifndef CONFIG_STM32_SDMMC_IDMA
 static int stm32_sendsetup(struct sdio_dev_s *dev, const
                            uint8_t *buffer, size_t nbytes)
 {
@@ -2334,6 +2448,10 @@ static int stm32_sendsetup(struct sdio_dev_s *dev, const
 
   DEBUGASSERT(priv != NULL && buffer != NULL && nbytes > 0);
   DEBUGASSERT(((uint32_t)buffer & 3) == 0);
+
+  /* Activate the wait-event configuration stored by stm32_waitenable() */
+
+  stm32_enablewaiter(priv);
 
   /* Reset the DPSM configuration */
 
@@ -2360,7 +2478,6 @@ static int stm32_sendsetup(struct sdio_dev_s *dev, const
   stm32_sample(priv, SAMPLENDX_AFTER_SETUP);
   return OK;
 }
-#endif
 
 /****************************************************************************
  * Name: stm32_cancel
@@ -2409,6 +2526,7 @@ static int stm32_cancel(struct sdio_dev_s *dev)
 
   /* Mark no transfer in progress */
 
+  priv->receivecnt = 0;
   priv->remaining = 0;
   return OK;
 }
@@ -2702,6 +2820,69 @@ static int stm32_recvshort(struct sdio_dev_s *dev, uint32_t cmd,
 }
 
 /****************************************************************************
+ * Name: stm32_enablewaiter
+ *
+ * Description:
+ *   Activate the wait-event configuration that was previously stored by
+ *   stm32_waitenable().  This must be called from within the data-path
+ *   setup function before the transfer is started, so that:
+ *     1. All pending status flags are cleared (WAITALL_ICR).
+ *     2. The interrupt mask is updated with the stored waitmask.
+ *     3. The watchdog timer is armed if a timeout was requested.
+ *
+ *   The transfer-specific interrupt mask is configured later by the setup
+ *   routine itself.
+ *
+ *   This design avoids the race condition where stale status bits terminate
+ *   a new wait request before the transfer setup path takes effect.
+ *
+ * Input Parameters:
+ *   priv - Instance of the SDMMC private state structure.
+ *
+ * Returned Value:
+ *   None
+ *
+ ****************************************************************************/
+
+static void stm32_enablewaiter(struct stm32_dev_s *priv)
+{
+  /* Clear all pending status flags */
+
+  sdmmc_putreg32(priv, STM32_SDMMC_WAITALL_ICR, STM32_SDMMC_ICR_OFFSET);
+
+  /* Enable the interrupt mask saved by stm32_waitenable */
+
+  stm32_configwaitints(priv, priv->waitmask, priv->waitevents,
+                       priv->wkupevent);
+
+  /* Check if the timeout event is specified in the event set */
+
+  if ((priv->waitevents & SDIOWAIT_TIMEOUT) != 0)
+    {
+      int delay;
+      int ret;
+
+      /* Handle a corner-case: timeout requested but timeout == 0 */
+
+      if (!priv->waitenable_timeout)
+        {
+          priv->wkupevent = SDIOWAIT_TIMEOUT;
+          return;
+        }
+
+      /* Start the watchdog timer */
+
+      delay = MSEC2TICK(priv->waitenable_timeout);
+      ret   = wd_start(&priv->waitwdog, delay,
+                       stm32_eventtimeout, (wdparm_t)priv);
+      if (ret < OK)
+        {
+          mcerr("ERROR: wd_start failed: %d\n", ret);
+        }
+    }
+}
+
+/****************************************************************************
  * Name: stm32_waitenable
  *
  * Description:
@@ -2733,7 +2914,7 @@ static void stm32_waitenable(struct sdio_dev_s *dev,
 
   DEBUGASSERT(priv != NULL);
 
-  /* Disable event-related interrupts */
+  /* Disable event-related interrupts (clears old waitmask from MASK reg) */
 
   stm32_configwaitints(priv, 0, 0, 0);
 
@@ -2768,41 +2949,19 @@ static void stm32_waitenable(struct sdio_dev_s *dev,
         {
           waitmask |= STM32_SDMMC_XFRDONE_MASK;
         }
-
-      /* Enable event-related interrupts */
-
-      sdmmc_putreg32(priv, STM32_SDMMC_WAITALL_ICR, STM32_SDMMC_ICR_OFFSET);
     }
 
-  stm32_configwaitints(priv, waitmask, eventset, 0);
+  /* Save parameters for deferred activation by stm32_enablewaiter().
+   * The actual ICR clearing, MASK register update, and watchdog arm are
+   * deferred to the later transfer setup call.  This prevents stale status
+   * flags from terminating a new wait request before the transfer-specific
+   * setup path runs.
+   */
 
-  /* Check if the timeout event is specified in the event set */
-
-  if ((priv->waitevents & SDIOWAIT_TIMEOUT) != 0)
-    {
-      int delay;
-      int ret;
-
-      /* Yes.. Handle a cornercase: The user request a timeout event but
-       * with timeout == 0?
-       */
-
-      if (!timeout)
-        {
-          priv->wkupevent = SDIOWAIT_TIMEOUT;
-          return;
-        }
-
-      /* Start the watchdog timer */
-
-      delay = MSEC2TICK(timeout);
-      ret   = wd_start(&priv->waitwdog, delay,
-                       stm32_eventtimeout, (wdparm_t)priv);
-      if (ret < OK)
-        {
-          mcerr("ERROR: wd_start failed: %d\n", ret);
-        }
-    }
+  priv->waitmask           = waitmask;
+  priv->waitevents         = eventset;
+  priv->wkupevent          = 0;
+  priv->waitenable_timeout = timeout;
 }
 
 /****************************************************************************
@@ -2831,6 +2990,8 @@ static sdio_eventset_t stm32_eventwait(struct sdio_dev_s *dev)
   struct stm32_dev_s *priv = (struct stm32_dev_s *)dev;
   sdio_eventset_t wkupevent = 0;
   irqstate_t flags;
+  bool polled = false;
+  bool polled_rx_wait;
   int ret;
 
   /* There is a race condition here... the event may have completed before
@@ -2880,36 +3041,73 @@ static sdio_eventset_t stm32_eventwait(struct sdio_dev_s *dev)
 
   for (; ; )
     {
-      /* Wait for an event in event set to occur.  If this the event has
-       * already occurred, then the semaphore will already have been
-       * incremented and there will be no wait.
+      /* If we are waiting for a receive transfer completion without any
+       * transfer interrupts enabled, use a dedicated polling path instead
+       * of waiting on the semaphore.  Other wait types, such as
+       * SDIOWAIT_WRCOMPLETE, remain on the semaphore-driven path even when
+       * xfrmask is zero.
        */
 
-      ret = nxsem_wait_uninterruptible(&priv->waitsem);
-      if (ret < 0)
+      polled_rx_wait = priv->xfrmask == 0 &&
+                       priv->receivecnt > 0 &&
+                       (priv->waitevents & SDIOWAIT_TRANSFERDONE) != 0;
+
+      if (polled_rx_wait)
         {
-          /* Task canceled.  Cancel the wdog (assuming it was started) and
-           * return an SDIO error.
-           */
-
-          wd_cancel(&priv->waitwdog);
-          wkupevent = SDIOWAIT_ERROR;
-          goto errout_with_waitints;
-        }
-
-      wkupevent = priv->wkupevent;
-
-      /* Check if the event has occurred.  When the event has occurred, then
-       * evenset will be set to 0 and wkupevent will be set to a nonzero
-       * value.
-       */
-
-      if (wkupevent != 0)
-        {
-          /* Yes... break out of the loop with wkupevent non-zero */
+          if (priv->wkupevent != 0)
+            {
+              wkupevent = priv->wkupevent;
+            }
+          else
+            {
+              wd_cancel(&priv->waitwdog);
+              polled = true;
+            }
 
           break;
         }
+      else
+        {
+          /* Wait for an event in event set to occur.  If this the event has
+           * already occurred, then the semaphore will already have been
+           * incremented and there will be no wait.
+           */
+
+          ret = nxsem_wait_uninterruptible(&priv->waitsem);
+          if (ret < 0)
+            {
+              /* Task canceled.  Cancel the wdog (assuming it was started)
+               * and return an SDIO error.
+               */
+
+              wd_cancel(&priv->waitwdog);
+              wkupevent = SDIOWAIT_ERROR;
+              goto errout_with_waitints;
+            }
+
+          wkupevent = priv->wkupevent;
+
+          /* Check if the event has occurred.  When the event has occurred,
+           * then evenset will be set to 0 and wkupevent will be set to a
+           * nonzero value.
+           */
+
+          if (wkupevent != 0)
+            {
+              /* Yes... break out of the loop with wkupevent non-zero */
+
+              break;
+            }
+        }
+    }
+
+  if (polled)
+    {
+      leave_critical_section(flags);
+      wkupevent = stm32_recvfifo_wait(priv, priv->waitenable_timeout);
+      stm32_configwaitints(priv, 0, 0, 0);
+      stm32_dumpsamples(priv);
+      return wkupevent;
     }
 
   /* Disable event-related interrupts */
@@ -2995,16 +3193,63 @@ static int stm32_registercallback(struct sdio_dev_s *dev,
 }
 
 /****************************************************************************
- * Name: stm32_dma_align_buffer_alloc / stm32_dma_align_buffer_free
+ * Name: stm32_dmapreflight
  *
  * Description:
- *   Wrappers for the board-level STM32_SDMMC_DMA_ALLOC / STM32_SDMMC_DMA_FREE
- *   macros, adapting the (FAR void *dev, size_t) signature required by
- *   struct dma_align_allocator_s to the (int sdmmc_index, size_t) signature
- *   expected by the board implementation.
+ *   Preflight an SDIO DMA operation.  If the buffer is not well-formed for
+ *   SDIO DMA transfer (alignment, size, etc.) returns an error.
+ *
+ * Input Parameters:
+ *   dev    - An instance of the SDIO device interface
+ *   buffer - The memory to DMA to/from
+ *   buflen - The size of the DMA transfer in bytes
+ *
+ * Returned Value:
+ *   OK on success; a negated errno on failure.
+ *
  ****************************************************************************/
 
-#if defined(CONFIG_STM32_SDMMC_IDMA) && defined(STM32_SDMMC_DMA_ALLOC)
+#if defined(CONFIG_STM32_SDMMC_IDMA) && defined(CONFIG_ARCH_HAVE_SDIO_PREFLIGHT)
+static int stm32_dmapreflight(struct sdio_dev_s *dev,
+                              const uint8_t *buffer, size_t buflen)
+{
+  struct stm32_dev_s *priv = (struct stm32_dev_s *)dev;
+
+  DEBUGASSERT(priv != NULL && buffer != NULL && buflen > 0);
+
+#if defined(CONFIG_STM32_SDMMC1)
+  if (priv->base == STM32_SDMMC1_BASE)
+    {
+      if (((uintptr_t)buffer >= SRAM123_START &&
+           (uintptr_t)buffer + buflen <= SRAM123_END) ||
+          ((uintptr_t)buffer >= SRAM4_START &&
+           (uintptr_t)buffer + buflen <= SRAM4_END))
+        {
+          mcerr("invalid IDMA address buffer:0x%08" PRIxPTR
+                " end:0x%08" PRIxPTR "\n",
+                (uintptr_t)buffer,
+                (uintptr_t)(buffer + buflen - 1));
+          return -EFAULT;
+        }
+    }
+#endif
+
+#if defined(CONFIG_ARMV7M_DCACHE) && !defined(CONFIG_ARMV7M_DCACHE_WRITETHROUGH)
+  if (buffer != priv->rxfifo &&
+      (((uintptr_t)buffer & (ARMV7M_DCACHE_LINESIZE - 1)) != 0 ||
+       ((uintptr_t)(buffer + buflen) &
+        (ARMV7M_DCACHE_LINESIZE - 1)) != 0))
+    {
+      return -EFAULT;
+    }
+#endif
+
+  return OK;
+}
+#endif
+
+#if defined(CONFIG_STM32_SDMMC_IDMA) && defined(CONFIG_ARCH_HAVE_SDIO_PREFLIGHT) && \
+    defined(STM32_SDMMC_DMA_ALLOC) && defined(STM32_SDMMC_DMA_FREE)
 static uint8_t *stm32_dma_align_buffer_alloc(FAR void *dev, size_t buflen)
 {
   struct stm32_dev_s *priv = (struct stm32_dev_s *)dev;
@@ -3061,73 +3306,7 @@ static int stm32_dma_align_buffer_free(FAR void *dev, uint8_t *buf)
 #endif
 
 /****************************************************************************
- * Name: stm32_dmapreflight
- *
- * Description:
- *   Preflight an SDIO DMA operation.  If the buffer is not well-formed for
- *   SDIO DMA transfer (alignment, size, etc.) returns an error.
- *
- * Input Parameters:
- *   dev    - An instance of the SDIO device interface
- *   buffer - The memory to DMA to/from
- *   buflen - The size of the DMA transfer in bytes
- *
- * Returned Value:
- *   OK on success; a negated errno on failure
- ****************************************************************************/
-
-#if defined(CONFIG_STM32_SDMMC_IDMA) && defined(CONFIG_ARCH_HAVE_SDIO_PREFLIGHT)
-static int stm32_dmapreflight(struct sdio_dev_s *dev,
-                              const uint8_t *buffer, size_t buflen)
-{
-  struct stm32_dev_s *priv = (struct stm32_dev_s *)dev;
-  DEBUGASSERT(priv != NULL && buffer != NULL && buflen > 0);
-
-  /* IDMA must be possible to the buffer */
-
-#if defined(CONFIG_STM32_SDMMC1)
-  if (priv->base == STM32_SDMMC1_BASE)
-    {
-      /* For SDMMC1, IDMA cannot access SRAM123 or SRAM4. */
-
-      if (((uintptr_t)buffer >= SRAM123_START &&
-          (uintptr_t)buffer + buflen <= SRAM123_END) ||
-          ((uintptr_t)buffer >= SRAM4_START &&
-          (uintptr_t)buffer + buflen <= SRAM4_END))
-        {
-          mcerr("invalid IDMA address "
-                "buffer:0x%08" PRIxPTR " end:0x%08" PRIxPTR "\n",
-                (uintptr_t)buffer, (uintptr_t)(buffer + buflen - 1));
-          return -EFAULT;
-        }
-    }
-#endif
-
-#if defined(CONFIG_ARMV7M_DCACHE) && !defined(CONFIG_ARMV7M_DCACHE_WRITETHROUGH)
-  /* buffer alignment is required for DMA transfers with dcache in buffered
-   * mode (not write-through) because a) arch_invalidate_dcache could lose
-   * buffered writes and b) arch_flush_dcache could corrupt adjacent memory
-   * if the maddr and the mend+1, the next next address are not on
-   * ARMV7M_DCACHE_LINESIZE boundaries.
-   */
-
-  if (buffer != priv->rxfifo &&
-      (((uintptr_t)buffer & (ARMV7M_DCACHE_LINESIZE - 1)) != 0 ||
-      ((uintptr_t)(buffer + buflen) & (ARMV7M_DCACHE_LINESIZE - 1)) != 0))
-    {
-      mcerr("dcache unaligned "
-            "buffer:%p end:%p\n",
-            buffer, buffer + buflen - 1);
-      return -EFAULT;
-    }
-#endif
-
-  return 0;
-}
-#endif
-
-/****************************************************************************
- * Name: stm32_dmarecvsetup
+ * Name: stm32_sector_recvsetup
  *
  * Description:
  *   Setup to perform a read DMA.  If the processor supports a data cache,
@@ -3145,16 +3324,19 @@ static int stm32_dmapreflight(struct sdio_dev_s *dev,
  *
  ****************************************************************************/
 
-#if defined(CONFIG_STM32_SDMMC_IDMA)
-static int stm32_dmarecvsetup(struct sdio_dev_s *dev,
+static int stm32_sector_recvsetup(struct sdio_dev_s *dev,
                               uint8_t *buffer, size_t buflen)
 {
   struct stm32_dev_s *priv = (struct stm32_dev_s *)dev;
 
   DEBUGASSERT(priv != NULL && buffer != NULL && buflen > 0);
-#if defined(CONFIG_ARCH_HAVE_SDIO_PREFLIGHT)
-  DEBUGASSERT(stm32_dmapreflight(dev, buffer, buflen) == 0);
-#endif
+
+  /* Activate the wait-event configuration stored by stm32_waitenable().
+   * This clears stale ICR flags and arms the interrupt mask + watchdog
+   * now that the hardware is about to be configured for the transfer.
+   */
+
+  stm32_enablewaiter(priv);
 
   /* Invalidate dcache for the receive buffer. The framework (mmcsd_sdio)
    * guarantees buffer is cache-line aligned via preflight + dma_align_manager.
@@ -3199,10 +3381,9 @@ static int stm32_dmarecvsetup(struct sdio_dev_s *dev,
   stm32_sample(priv, SAMPLENDX_AFTER_SETUP);
   return OK;
 }
-#endif
 
 /****************************************************************************
- * Name: stm32_dmasendsetup
+ * Name: stm32_sector_sendsetup
  *
  * Description:
  *   Setup to perform a write DMA.  If the processor supports a data cache,
@@ -3220,16 +3401,19 @@ static int stm32_dmarecvsetup(struct sdio_dev_s *dev,
  *
  ****************************************************************************/
 
-#if defined(CONFIG_STM32_SDMMC_IDMA)
-static int stm32_dmasendsetup(struct sdio_dev_s *dev,
+static int stm32_sector_sendsetup(struct sdio_dev_s *dev,
                               const uint8_t *buffer, size_t buflen)
 {
   struct stm32_dev_s *priv = (struct stm32_dev_s *)dev;
 
   DEBUGASSERT(priv != NULL && buffer != NULL && buflen > 0);
-#if defined(CONFIG_ARCH_HAVE_SDIO_PREFLIGHT)
-  DEBUGASSERT(stm32_dmapreflight(dev, buffer, buflen) == 0);
-#endif
+
+  /* Activate the wait-event configuration stored by stm32_waitenable().
+   * This clears stale ICR flags and arms the interrupt mask + watchdog
+   * now that the hardware is about to be configured for the transfer.
+   */
+
+  stm32_enablewaiter(priv);
 
   /* Reset the DPSM configuration */
 
@@ -3275,7 +3459,6 @@ static int stm32_dmasendsetup(struct sdio_dev_s *dev,
   stm32_sample(priv, SAMPLENDX_AFTER_SETUP);
   return OK;
 }
-#endif
 
 /****************************************************************************
  * Name: stm32_callback

@@ -91,18 +91,11 @@
 
 #if !defined(CONFIG_SCHED_WORKQUEUE)
 #  error Work queue support is required
-#else
+#endif
 
 /* Select work queue */
 
-#  if defined(CONFIG_STM32H7_ETHMAC_HPWORK)
 #    define ETHWORK HPWORK
-#  elif defined(CONFIG_STM32H7_ETHMAC_LPWORK)
-#    define ETHWORK LPWORK
-#  else
-#    define ETHWORK LPWORK
-#  endif
-#endif
 
 #if defined(CONFIG_ETH0_PHY_AM79C874)
 #  define STM32_PHYID1       MII_PHYID1_AM79C874
@@ -2998,9 +2991,7 @@ static void stm32_rxdescinit(struct stm32_ethmac_s *priv,
 static int stm32_ioctl(struct net_driver_s *dev, int cmd, unsigned long arg)
 {
 #ifndef CONFIG_STM32_NO_PHY
-#ifdef CONFIG_ARCH_PHY_INTERRUPT
   struct stm32_ethmac_s *priv = (struct stm32_ethmac_s *)dev->d_private;
-#endif
   int ret;
 
   switch (cmd)

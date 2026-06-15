@@ -283,29 +283,16 @@ int sdio_io_rw_extended(FAR struct sdio_dev_s *dev, bool write,
     {
       wlinfo("prep write %d %d\n", blocklen, nblocks);
 
-      /* Get the capabilities of the SDIO hardware */
+      sdio_sendcmdpoll(dev, SD_ACMD53WR, arg.value);
+      ret = SDIO_RECVR5(dev, SD_ACMD53WR, &data);
 
-      if ((SDIO_CAPABILITIES(dev) & SDIO_CAPS_DMABEFOREWRITE) != 0)
-        {
-          SDIO_DMASENDSETUP(dev, buf, blocklen * nblocks);
-          SDIO_SENDCMD(dev, SD_ACMD53WR, arg.value);
-
-          wkupevent = SDIO_EVENTWAIT(dev);
-          ret = SDIO_RECVR5(dev, SD_ACMD53WR, &data);
-        }
-      else
-        {
-          sdio_sendcmdpoll(dev, SD_ACMD53WR, arg.value);
-          ret = SDIO_RECVR5(dev, SD_ACMD53WR, &data);
-
-          SDIO_DMASENDSETUP(dev, buf, blocklen * nblocks);
-          wkupevent = SDIO_EVENTWAIT(dev);
-        }
+      SDIO_SENDSETUP(dev, buf, blocklen * nblocks);
+      wkupevent = SDIO_EVENTWAIT(dev);
     }
   else
     {
       wlinfo("prep read %d\n", blocklen * nblocks);
-      SDIO_DMARECVSETUP(dev, buf, blocklen * nblocks);
+      SDIO_RECVSETUP(dev, buf, blocklen * nblocks);
       SDIO_SENDCMD(dev, SD_ACMD53RD, arg.value);
 
       wkupevent = SDIO_EVENTWAIT(dev);

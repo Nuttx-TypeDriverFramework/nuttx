@@ -1158,14 +1158,42 @@ static int fat_path2dirname(FAR const char **path,
        *   - we are creating file on NuttX -> write it as short file name
        */
 
-      if (strlen((FAR const char *)dirinfo->fd_lfname) <= DIR_MAXFNAME)
-        {
-          /* Get short file name for given path */
+      size_t lfnlen = 0;
 
-          char name[DIR_MAXFNAME];
-          memcpy(name, dirinfo->fd_lfname, DIR_MAXFNAME);
-          FAR const char *tmp = (FAR const char *)name;
-          fat_parsesfname(&tmp, dirinfo, NULL);
+      while (dirinfo->fd_lfname[lfnlen] != '\0')
+        {
+          lfnlen++;
+        }
+
+      if (lfnlen <= DIR_MAXFNAME)
+        {
+          /* Get short file name for given path.  fd_lfname is an lfnchar
+           * array and may be uint16_t when CONFIG_FAT_LFN_UTF8 is enabled,
+           * so do not use strlen/memcpy on its raw storage.
+           */
+
+          char name[DIR_MAXFNAME + 1];
+          FAR const char *tmp;
+          bool shortname = true;
+          unsigned int i;
+
+          for (i = 0; i < lfnlen; i++)
+            {
+              if (dirinfo->fd_lfname[i] > UINT8_MAX)
+                {
+                  shortname = false;
+                  break;
+                }
+
+              name[i] = (char)dirinfo->fd_lfname[i];
+            }
+
+          if (shortname)
+            {
+              name[lfnlen] = '\0';
+              tmp = name;
+              fat_parsesfname(&tmp, dirinfo, NULL);
+            }
         }
     }
 
