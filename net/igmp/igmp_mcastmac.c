@@ -112,6 +112,28 @@ void igmp_addmcastmac(FAR struct net_driver_s *dev, FAR const in_addr_t *ip)
 }
 
 /****************************************************************************
+ * Name:  igmp_restoremacfilter
+ *
+ * Description:
+ *   Restore IGMP MAC addresses to the device's MAC filter table.
+ *
+ ****************************************************************************/
+
+void igmp_restoremacfilter(FAR struct net_driver_s *dev)
+{
+  FAR struct igmp_group_s *group;
+
+  igmp_addmcastmac(dev, &g_ipv4_allrouters);
+
+  for (group = (FAR struct igmp_group_s *)dev->d_igmp_grplist.head;
+       group != NULL;
+       group = group->next)
+    {
+      igmp_addmcastmac(dev, &group->grpaddr);
+    }
+}
+
+/****************************************************************************
  * Name:  igmp_removemcastmac
  *
  * Description:

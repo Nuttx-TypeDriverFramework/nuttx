@@ -59,6 +59,29 @@ void icmpv6_devinit(FAR struct net_driver_s *dev)
 {
   ninfo("ICMPv6 initializing dev %p\n", dev);
 
+  icmpv6_restoremacfilter(dev);
+}
+
+/****************************************************************************
+ * Name: icmpv6_restoremacfilter
+ *
+ * Description:
+ *   Restore ICMPv6 MAC addresses to the device's MAC filter table.
+ *
+ * Input Parameters:
+ *   dev   - The device driver structure to configure.
+ *
+ * Returned Value:
+ *   None
+ *
+ * Assumptions:
+ *   The network is locked.
+ *
+ ****************************************************************************/
+
+void icmpv6_restoremacfilter(FAR struct net_driver_s *dev)
+{
+
 #ifdef CONFIG_NET_ETHERNET
 #  ifdef CONFIG_NET_ICMPv6_AUTOCONF
   /* Add the IPv6 all link-local nodes Ethernet address.  This is the

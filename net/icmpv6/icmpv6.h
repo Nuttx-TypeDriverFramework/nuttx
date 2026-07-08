@@ -188,6 +188,16 @@ EXTERN const struct sock_intf_s g_icmpv6_sockif;
 void icmpv6_devinit(FAR struct net_driver_s *dev);
 
 /****************************************************************************
+ * Name: icmpv6_restoremacfilter
+ *
+ * Description:
+ *   Restore ICMPv6 MAC addresses to the device's MAC filter table.
+ *
+ ****************************************************************************/
+
+void icmpv6_restoremacfilter(FAR struct net_driver_s *dev);
+
+/****************************************************************************
  * Name: icmpv6_input
  *
  * Description:

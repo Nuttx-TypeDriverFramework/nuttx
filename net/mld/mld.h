@@ -240,6 +240,16 @@ struct mld_mcast_listen_done_s;      /* Forward reference */
 void mld_devinit(FAR struct net_driver_s *dev);
 
 /****************************************************************************
+ * Name:  mld_restoremacfilter
+ *
+ * Description:
+ *   Restore MLD MAC addresses to the device's MAC filter table.
+ *
+ ****************************************************************************/
+
+void mld_restoremacfilter(FAR struct net_driver_s *dev);
+
+/****************************************************************************
  * Name: mld_query
  *
  * Description:

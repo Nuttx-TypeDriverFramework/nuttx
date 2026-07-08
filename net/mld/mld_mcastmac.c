@@ -35,6 +35,7 @@
 #include <nuttx/net/mld.h>
 
 #include "devif/devif.h"
+#include "inet/inet.h"
 #include "mld/mld.h"
 
 #ifdef CONFIG_NET_MLD
@@ -100,6 +101,29 @@ void mld_addmcastmac(FAR struct net_driver_s *dev,
     {
       mld_mcastmac(ipaddr, mcastmac);
       dev->d_addmac(dev, mcastmac);
+    }
+}
+
+/****************************************************************************
+ * Name:  mld_restoremacfilter
+ *
+ * Description:
+ *   Restore MLD MAC addresses to the device's MAC filter table.
+ *
+ ****************************************************************************/
+
+void mld_restoremacfilter(FAR struct net_driver_s *dev)
+{
+  FAR struct mld_group_s *group;
+
+  mld_addmcastmac(dev, g_ipv6_allrouters);
+  mld_addmcastmac(dev, g_ipv6_allmldv2routers);
+
+  for (group = (FAR struct mld_group_s *)dev->d_mld.grplist.head;
+       group != NULL;
+       group = group->next)
+    {
+      mld_addmcastmac(dev, group->grpaddr);
     }
 }
 

@@ -365,6 +365,16 @@ bool igmp_cmptimer(FAR struct igmp_group_s *group, int maxticks);
 void igmp_addmcastmac(FAR struct net_driver_s *dev, FAR const in_addr_t *ip);
 
 /****************************************************************************
+ * Name:  igmp_restoremacfilter
+ *
+ * Description:
+ *   Restore IGMP MAC addresses to the device's MAC filter table.
+ *
+ ****************************************************************************/
+
+void igmp_restoremacfilter(FAR struct net_driver_s *dev);
+
+/****************************************************************************
  * Name:  igmp_removemcastmac
  *
  * Description:

@@ -84,6 +84,7 @@
 #include "devif/devif.h"
 #include "igmp/igmp.h"
 #include "icmpv6/icmpv6.h"
+#include "mld/mld.h"
 #include "route/route.h"
 #include "netlink/netlink.h"
 #include "utils/utils.h"
@@ -2051,6 +2052,21 @@ int netdev_ifup(FAR struct net_driver_s *dev)
               /* Mark the interface as up */
 
               dev->d_flags |= IFF_UP;
+
+#ifdef CONFIG_NET_IGMP
+              igmp_restoremacfilter(dev);
+#endif
+
+#ifdef CONFIG_NET_MLD
+              if ((dev->d_flags & IFF_MULTICAST) != 0)
+                {
+                  mld_restoremacfilter(dev);
+                }
+#endif
+
+#ifdef NET_ICMPv6_HAVE_STACK
+              icmpv6_restoremacfilter(dev);
+#endif
 
               /* Update the driver status */
 

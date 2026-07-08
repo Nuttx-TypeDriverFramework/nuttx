@@ -101,7 +101,7 @@ struct stm32_mdio_lowerhalf_s g_stm32_mdio_lowerhalf =
 /****************************************************************************
  * Private Functions
  ****************************************************************************/
-
+volatile struct stm32_mdio_lowerhalf_s *gpriv=NULL;
 static int stm32_c22_read(struct mdio_lowerhalf_s *dev, uint8_t phydev,
                           uint8_t regaddr, uint16_t *value)
 {
@@ -111,7 +111,7 @@ static int stm32_c22_read(struct mdio_lowerhalf_s *dev, uint8_t phydev,
   int retval = -ETIMEDOUT;
   struct stm32_mdio_lowerhalf_s *priv =
          container_of(dev, struct stm32_mdio_lowerhalf_s, base);
-
+  gpriv=priv;
   /* Configure the MACMDIOAR register, preserving CSR Clock Range CR[3:0]
    * bits
    */
@@ -147,7 +147,7 @@ static int stm32_c22_read(struct mdio_lowerhalf_s *dev, uint8_t phydev,
 
   if (to <= 0)
     {
-      ninfo("MII transfer timed out: phydev: %04x regaddr: %04x\n",
+      nwarn("MII transfer timed out: phydev: %04x regaddr: %04x\n",
             phydev, regaddr);
     }
 
@@ -205,7 +205,7 @@ static int stm32_c22_write(struct mdio_lowerhalf_s *dev, uint8_t phydev,
 
   if (to <= 0)
     {
-      ninfo("MII transfer timed out: phydevaddr: %04x phyregaddr: %04x"
+      nwarn("MII transfer timed out: phydevaddr: %04x phyregaddr: %04x"
             "value: %04x\n", phydev, regaddr, value);
     }
 
