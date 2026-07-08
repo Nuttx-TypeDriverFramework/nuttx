@@ -3765,6 +3765,18 @@ static void stm32_ethreset(struct stm32_ethmac_s *priv)
   regval &= ~DMASBMR_CLEAR_MASK;
   regval |= DMASBMR_SET_MASK;
   stm32_putreg(regval, STM32_ETH_DMASBMR);
+
+  /* Workaround for undocumented ETH errata:
+   * After AHB reset + DMAMR_SWR, the MAC AHB master interface may not be
+   * fully stable. Consecutive CSR writes (e.g., MACHT + MACPFR) can trigger
+   * spurious AHB write transactions to external SDRAM via FMC, silently
+   * corrupting data. A delay here allows the internal state machine to
+   * stabilize before any subsequent CSR writes.
+   *
+   * See: stm32_ethernet_undocumented_errata.md
+   */
+
+  up_mdelay(10);
 }
 
 /****************************************************************************
@@ -4174,7 +4186,7 @@ static inline int stm32_ethinitialize(int intf)
   /* Configure GPIO pins to support Ethernet */
 
   stm32_ethgpioconfig(priv);
-
+  
   /* Initialize the MDIO device */
 
   priv->mdio = stm32_mdio_bus_initialize();
@@ -4203,7 +4215,7 @@ static inline int stm32_ethinitialize(int intf)
       return ret;
     }
 #endif
-
+    
   /* Put the interface in the down state. */
 
   stm32_ifdown(&priv->dev);
