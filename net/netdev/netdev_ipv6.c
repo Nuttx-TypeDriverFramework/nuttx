@@ -298,6 +298,20 @@ void netdev_ipv6_addmcastmac(FAR struct net_driver_s *dev,
     }
 }
 
+void netdev_ipv6_restoremacfilter(FAR struct net_driver_s *dev)
+{
+#ifdef CONFIG_NETDEV_MULTIPLE_IPv6
+  int i;
+
+  for (i = 0; i < CONFIG_NETDEV_MAX_IPv6_ADDR; i++)
+    {
+      netdev_ipv6_addmcastmac(dev, dev->d_ipv6[i].addr);
+    }
+#else
+  netdev_ipv6_addmcastmac(dev, dev->d_ipv6addr);
+#endif
+}
+
 void netdev_ipv6_removemcastmac(FAR struct net_driver_s *dev,
                                 const net_ipv6addr_t addr)
 {

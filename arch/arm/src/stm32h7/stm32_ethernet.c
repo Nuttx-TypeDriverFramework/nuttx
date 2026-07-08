@@ -2392,16 +2392,28 @@ static int stm32_interrupt(int irq, void *context, void *arg)
 static void stm32_txtimeout_work(void *arg)
 {
   struct stm32_ethmac_s *priv = (struct stm32_ethmac_s *)arg;
+  int ret;
 
   /* Reset the hardware.  Just take the interface down, then back up again. */
 
   net_lock();
-  stm32_ifdown(&priv->dev);
-  stm32_ifup(&priv->dev);
+  ret = netdev_ifdown(&priv->dev);
+  if (ret == OK)
+    {
+      ret = netdev_ifup(&priv->dev);
+    }
 
   /* Then poll for new XMIT data */
 
-  stm32_dopoll(priv);
+  if (ret == OK)
+    {
+      stm32_dopoll(priv);
+    }
+  else
+    {
+      nerr("ERROR: Failed to recover from TX timeout: %d\n", ret);
+    }
+
   net_unlock();
 }
 
@@ -2493,7 +2505,6 @@ static int stm32_ifup(struct net_driver_s *dev)
   up_enable_irq(STM32_IRQ_ETH);
 
   stm32_checksetup();
-  netdev_carrier_on(dev);
   return OK;
 }
 
@@ -2539,7 +2550,6 @@ static int stm32_ifdown(struct net_driver_s *dev)
   /* Mark the device "down" */
 
   priv->ifup = false;
-  netdev_carrier_off(dev);
   leave_critical_section(flags);
   return OK;
 }

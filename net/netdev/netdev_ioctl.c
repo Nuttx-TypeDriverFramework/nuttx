@@ -2068,9 +2068,19 @@ int netdev_ifup(FAR struct net_driver_s *dev)
               icmpv6_restoremacfilter(dev);
 #endif
 
+#ifdef CONFIG_NET_ICMPv6
+              netdev_ipv6_restoremacfilter(dev);
+#endif
+
               /* Update the driver status */
 
               netlink_device_notify(dev);
+
+              /* Report the carrier only after the interface is marked up
+               * and all protocol MAC filters have been restored.
+               */
+
+              netdev_carrier_on(dev);
             }
         }
       else
@@ -2096,28 +2106,33 @@ int netdev_ifdown(FAR struct net_driver_s *dev)
         {
           /* No, take the interface down now */
 
-          if ((ret = dev->d_ifdown(dev)) == OK)
+          /* Mark the interface as down */
+
+          dev->d_flags &= ~IFF_UP;
+
+          /* Update the driver status.  If the device is still running,
+           * netdev_carrier_off() will also report the carrier loss after
+           * the interface has been marked down.
+           */
+
+          if (IFF_IS_RUNNING(dev->d_flags))
             {
-              /* Mark the interface as down */
-
-              dev->d_flags &= ~(IFF_UP | IFF_RUNNING);
-
-              /* Update the driver status */
-
+              netdev_carrier_off(dev);
+            }
+          else
+            {
               netlink_device_notify(dev);
-
-              /* Notify clients that the network has been taken down */
-
-              devif_dev_event(dev, NETDEV_DOWN);
+            }
 
 #ifdef CONFIG_NETDOWN_NOTIFIER
-              /* Provide signal notifications to threads that want to be
-               * notified of the network down state via signal.
-               */
+          /* Provide signal notifications to threads that want to be
+           * notified of the network down state via signal.
+           */
 
-              netdown_notifier_signal(dev);
+          netdown_notifier_signal(dev);
 #endif
-            }
+
+          ret = dev->d_ifdown(dev);
         }
       else
         {

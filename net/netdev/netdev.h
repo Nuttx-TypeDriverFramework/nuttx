@@ -489,10 +489,12 @@ void netdown_notifier_signal(FAR struct net_driver_s *dev);
 #ifdef CONFIG_NET_ICMPv6
 void netdev_ipv6_addmcastmac(FAR struct net_driver_s *dev,
                              const net_ipv6addr_t addr);
+void netdev_ipv6_restoremacfilter(FAR struct net_driver_s *dev);
 void netdev_ipv6_removemcastmac(FAR struct net_driver_s *dev,
                                 const net_ipv6addr_t addr);
 #else
 #  define netdev_ipv6_addmcastmac(dev,addr)
+#  define netdev_ipv6_restoremacfilter(dev)
 #  define netdev_ipv6_removemcastmac(dev,addr)
 #endif
 
