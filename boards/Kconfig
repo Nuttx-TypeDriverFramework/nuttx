@@ -3596,24 +3596,10 @@ config ARCH_BOARD_CUSTOM_NAME
 		This is a name for the board.  It is not used except to return the
 		information via the NSH uname command.
 
-config ARCH_BOARD_CUSTOM_DIR
-	string "Custom board directory"
-	default ""
-	---help---
-		If the custom board configuration is selected, then it is necessary
-		to also tell the build system where it can find the board directory
-		for the custom board.
-
-		In this case, the board directory is assumed to lie outside the
-		NuttX directory.  The provided path must then be a full, absolute
-		path to some location outside of the NuttX source tree (like
-		"~/projects/myboard").
-
-config ARCH_BOARD_CUSTOM_DIR_RELPATH
-	bool "Relative custom board directory"
-	default y
-	---help---
-		Specifies that the board directory is relative to the NuttX directory.
+# CONFIG_ARCH_BOARD_CUSTOM_DIR is resolved by CMake via
+# NUTTX_EXTRA_BOARD_DIRS auto-discovery and injected at configure time.
+# It is intentionally NOT defined as a Kconfig symbol so that
+# savedefconfig never writes back a machine-specific path.
 
 config BOARD_CUSTOM_LEDS
 	bool "Custom board LEDs"

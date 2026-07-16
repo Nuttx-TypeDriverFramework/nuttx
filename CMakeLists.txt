@@ -422,11 +422,20 @@ else()
 endif()
 
 # Custom chip ###################################################
+#
+# For CONFIG_ARCH_CHIP_CUSTOM=y, auto-discover the chip directory under
+# EXTERNAL_NUTTX_DIR/arch/<ARCH>/src/<CHIP_NAME> (mirrors standard NuttX
+# layout e.g. arch/arm/src/stm32).  If not found there, error out.
+# No path is read from or written to defconfig / Kconfig.
 
 if(CONFIG_ARCH_CHIP_CUSTOM)
-  get_filename_component(NUTTX_CHIP_ABS_DIR ${CONFIG_ARCH_CHIP_CUSTOM_DIR}
-                         ABSOLUTE BASE_DIR ${NUTTX_DIR})
-  set(NUTTX_CHIP_ABS_DIR ${NUTTX_CHIP_ABS_DIR})
+  set(NUTTX_CHIP_ABS_DIR
+      "${EXTERNAL_NUTTX_DIR}/arch/${CONFIG_ARCH}/src/${CONFIG_ARCH_CHIP_CUSTOM_NAME}")
+  if(NOT IS_DIRECTORY "${NUTTX_CHIP_ABS_DIR}")
+    message(FATAL_ERROR
+      "Custom chip directory not found: ${NUTTX_CHIP_ABS_DIR}\n"
+      "  EXTERNAL_NUTTX_DIR=${EXTERNAL_NUTTX_DIR}")
+  endif()
 else()
   set(NUTTX_CHIP_ABS_DIR
       "${NUTTX_DIR}/arch/${CONFIG_ARCH}/src/${CONFIG_ARCH_CHIP}")
@@ -470,23 +479,9 @@ if(NOT EXISTS ${CMAKE_BINARY_DIR}/.config OR NOT "${NUTTX_DEFCONFIG}" STREQUAL
   configure_file(${NUTTX_DEFCONFIG} defconfig COPYONLY)
   configure_file(${NUTTX_DEFCONFIG} .config.compressed COPYONLY)
 
-  # Inject CONFIG_ARCH_BOARD_CUSTOM_DIR from the dynamically discovered
-  # NUTTX_BOARD_DIR so that defconfig files stay machine-independent.
-  # The defconfig only needs CONFIG_ARCH_BOARD_CUSTOM=y; the directory
-  # is computed at configure time from NUTTX_EXTRA_BOARD_DIRS / board tree.
-  if(NUTTX_BOARD_DIR)
-    file(READ ${CMAKE_BINARY_DIR}/.config.compressed _defconfig_content)
-    if(_defconfig_content MATCHES "CONFIG_ARCH_BOARD_CUSTOM=y")
-      # Remove any existing CONFIG_ARCH_BOARD_CUSTOM_DIR line
-      string(REGEX REPLACE "CONFIG_ARCH_BOARD_CUSTOM_DIR=\"[^\"]*\"\n?" ""
-                           _defconfig_content "${_defconfig_content}")
-      # Append the correct path
-      string(APPEND _defconfig_content
-             "CONFIG_ARCH_BOARD_CUSTOM_DIR=\"${NUTTX_BOARD_DIR}\"\n")
-      file(WRITE ${CMAKE_BINARY_DIR}/.config.compressed "${_defconfig_content}")
-      message(STATUS "  Injected ARCH_BOARD_CUSTOM_DIR -> ${NUTTX_BOARD_DIR}")
-    endif()
-  endif()
+  # CONFIG_ARCH_BOARD_CUSTOM_DIR is discovered via NUTTX_EXTRA_BOARD_DIRS
+  # and stored in the CMake variable NUTTX_BOARD_DIR.  It is NOT injected
+  # into .config.compressed because the Kconfig symbol has been removed.
 
   set(ENV{KCONFIG_CONFIG} ${CMAKE_BINARY_DIR}/.config.compressed)
 
