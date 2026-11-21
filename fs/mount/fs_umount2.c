@@ -35,6 +35,9 @@
 
 #include "inode/inode.h"
 #include "vfs/vfs.h"
+#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
+#include "driver/fs_typed_storage.h"
+#endif
 
 /****************************************************************************
  * Public Functions
@@ -60,6 +63,11 @@ int nx_umount2(FAR const char *target, unsigned int flags)
   FAR struct inode *mountpt_inode;
   FAR struct inode *blkdrvr_inode = NULL;
   struct inode_search_s desc;
+#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
+  struct fs_typed_storage *typed_storage = NULL;
+  FAR const struct mountpt_operations *saved_mops = NULL;
+  FAR void *saved_handle = NULL;
+#endif
   int ret;
 
   /* Verify required pointer arguments */
@@ -85,26 +93,6 @@ int nx_umount2(FAR const char *target, unsigned int flags)
   mountpt_inode = desc.node;
   DEBUGASSERT(mountpt_inode != NULL);
 
-  /* Verify that the inode is a mountpoint */
-
-  if (!INODE_IS_MOUNTPT(mountpt_inode))
-    {
-      ret = -EINVAL;
-      goto errout_with_mountpt;
-    }
-
-  /* Unbind the block driver from the file system (destroying any fs
-   * private data.
-   */
-
-  if (!mountpt_inode->u.i_mops->unbind)
-    {
-      /* The filesystem does not support the unbind operation ??? */
-
-      ret = -EINVAL;
-      goto errout_with_mountpt;
-    }
-
   /* The unbind method returns the number of references to the
    * filesystem (i.e., open files), zero if the unbind was
    * performed, or a negated error code on a failure.
@@ -113,24 +101,159 @@ int nx_umount2(FAR const char *target, unsigned int flags)
   /* Hold the semaphore through the unbind logic */
 
   inode_lock();
+#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
+  if (INODE_IS_TYPE(mountpt_inode,
+                    FSNODEFLAG_TYPE_TYPED_MOUNT_BUSY) &&
+      mountpt_inode->u.i_mops != NULL)
+    {
+      ret = -EBUSY;
+      goto errout_with_lock;
+    }
+
+  if (INODE_IS_TYPE(mountpt_inode,
+                    FSNODEFLAG_TYPE_TYPED_MOUNT_BUSY) &&
+      mountpt_inode->u.i_mops == NULL)
+    {
+      typed_storage = fs_typed_storage_from_placeholder(mountpt_inode);
+      if (typed_storage == NULL)
+        {
+          ret = -EINVAL;
+          goto errout_with_lock;
+        }
+
+      ret = fs_typed_storage_unmount_claim(typed_storage);
+      if (ret < 0)
+        {
+          goto errout_with_lock;
+        }
+
+      inode_unlock();
+      ret = fs_typed_storage_cleanup(typed_storage);
+      if (ret < 0)
+        {
+          fs_typed_storage_cleanup_failed(typed_storage);
+          goto errout_with_mountpt;
+        }
+
+      inode_lock();
+      goto finalize_mountpt;
+    }
+#endif
+  if (!INODE_IS_MOUNTPT(mountpt_inode) ||
+      mountpt_inode->u.i_mops == NULL ||
+      mountpt_inode->u.i_mops->unbind == NULL)
+    {
+      ret = -EINVAL;
+      goto errout_with_lock;
+    }
+
+#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
+  /* An enum pins this mount instance while using its operations unlocked. */
+  if (atomic_read(&mountpt_inode->i_typed_mount_pins) != 0)
+    {
+      ret = -EBUSY;
+      goto errout_with_lock;
+    }
+
+  typed_storage = fs_typed_storage_from_handle(mountpt_inode->i_private);
+  if (typed_storage != NULL)
+    {
+      ret = fs_typed_storage_unmount_claim(typed_storage);
+      if (ret < 0)
+        {
+          goto errout_with_lock;
+        }
+
+      if (atomic_read(&mountpt_inode->i_crefs) > 2)
+        {
+          fs_typed_storage_unmount_abort(typed_storage);
+          ret = -EBUSY;
+          goto errout_with_lock;
+        }
+
+      saved_mops = mountpt_inode->u.i_mops;
+      saved_handle = mountpt_inode->i_private;
+      INODE_SET_TYPED_MOUNT_BUSY(mountpt_inode);
+      inode_unlock();
+      ret = fs_typed_storage_prepare_unmount(typed_storage, flags);
+      if (ret < 0)
+        {
+          inode_lock();
+          INODE_SET_MOUNTPT(mountpt_inode);
+          inode_unlock();
+          goto errout_with_mountpt;
+        }
+
+      inode_lock();
+      if (!INODE_IS_TYPE(mountpt_inode,
+                         FSNODEFLAG_TYPE_TYPED_MOUNT_BUSY) ||
+          mountpt_inode->u.i_mops != saved_mops ||
+          mountpt_inode->i_private != saved_handle)
+        {
+          fs_typed_storage_unmount_abort(typed_storage);
+          INODE_SET_MOUNTPT(mountpt_inode);
+          ret = -EBUSY;
+          goto errout_with_lock;
+        }
+
+      INODE_SET_MOUNTPT(mountpt_inode);
+    }
+#endif
   ret = mountpt_inode->u.i_mops->unbind(mountpt_inode->i_private,
                                        &blkdrvr_inode, flags);
   if (ret < 0)
     {
+#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
+      if (typed_storage != NULL)
+        {
+          fs_typed_storage_unmount_abort(typed_storage);
+        }
+#endif
       /* The inode is unhappy with the blkdrvr for some reason */
 
       goto errout_with_lock;
     }
   else if (ret > 0)
     {
+#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
+      if (typed_storage != NULL)
+        {
+          fs_typed_storage_unmount_abort(typed_storage);
+        }
+#endif
       ret = -EBUSY;
       goto errout_with_lock;
     }
 
-  /* Successfully unbound.  Convert the mountpoint inode to regular
-   * pseudo-file inode.
-   */
+#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
+  if (typed_storage != NULL)
+    {
+      fs_typed_storage_unbound(typed_storage);
+      INODE_SET_TYPED_MOUNT_BUSY(mountpt_inode);
+      mountpt_inode->i_private = typed_storage;
+      mountpt_inode->u.i_mops = NULL;
+      inode_unlock();
+      if (blkdrvr_inode != NULL)
+        {
+          inode_release(blkdrvr_inode);
+          blkdrvr_inode = NULL;
+        }
 
+      ret = fs_typed_storage_cleanup(typed_storage);
+      if (ret < 0)
+        {
+          fs_typed_storage_cleanup_failed(typed_storage);
+          goto errout_with_mountpt;
+        }
+
+      inode_lock();
+    }
+#endif
+
+#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
+finalize_mountpt:
+#endif
+  /* The private inode and parent Session are now fully released. */
   mountpt_inode->i_flags  &= ~FSNODEFLAG_TYPE_MASK;
   mountpt_inode->i_private = NULL;
   mountpt_inode->u.i_mops  = NULL;

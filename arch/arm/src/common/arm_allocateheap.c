@@ -38,7 +38,6 @@
 #include <arch/board/board.h>
 
 #include "arm_internal.h"
-#include "chip.h"
 #ifdef CONFIG_BUILD_KERNEL
 #include "mmu.h"
 #endif

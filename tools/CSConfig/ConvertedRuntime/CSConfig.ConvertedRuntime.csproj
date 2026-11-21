@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Runtime/CSConfig.Runtime.csproj" />
+    <Compile Remove="Examples/**/CSConfig*.cs" />
+    <AuthorModule Condition="'$(SelectedWorkspace)' != 'true'" Include="../../../**/CSConfig*.cs;../../../../apps/**/CSConfig*.cs" Exclude="../../../tools/CSConfig/**;../../../**/obj/**;../../../../apps/**/obj/**" />
+    <AuthorModule Include="Examples/**/CSConfig*.cs" />
+    <Compile Condition="'$(SelectedWorkspace)' == 'true'" Include="../Convert/WorkspaceHostIndex.cs" />
+    <Compile Include="../Convert/SidecarSourceMap.cs;../Convert/ApplicationMenus.cs" />
+    <EmbeddedResource Include="../Convert/SidecarSourceMap.json" LogicalName="CSConfig.SidecarSourceMap.json" Condition="Exists('../Convert/SidecarSourceMap.json')" />
+    <ProjectReference Include="../AuthorCompiler/CSConfig.AuthorCompiler.csproj" ReferenceOutputAssembly="false" OutputItemType="AuthorCompilerAssembly" />
+    <ProjectReference Include="../Staging/CSConfig.Staging.csproj" />
+    <ProjectReference Include="../Publishing/CSConfig.Publishing.csproj" />
+  </ItemGroup>
+  <Target Name="IndexConfigSources" BeforeTargets="CoreCompile">
+    <Exec Condition="'$(SelectedWorkspace)' != 'true'" Command="python -B &quot;$(MSBuildThisFileDirectory)../Convert/convert.py&quot; --index-only --build-dir &quot;$(IntermediateOutputPath).&quot;" />
+    <ItemGroup Condition="'$(SelectedWorkspace)' != 'true'">
+      <AuthorModule Include="$(IntermediateOutputPath)Symbols.g.cs" />
+      <Compile Include="$(IntermediateOutputPath)SidecarIndex.g.cs;$(IntermediateOutputPath)Symbols.g.cs" />
+      <FileWrites Include="$(IntermediateOutputPath)SidecarIndex.g.cs;$(IntermediateOutputPath)Symbols.g.cs" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(IntermediateOutputPath)author-sources.txt" Lines="@(AuthorModule->'%(FullPath)')" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <Exec Command="dotnet &quot;@(AuthorCompilerAssembly->'%(FullPath)')&quot; &quot;$(IntermediateOutputPath)author-sources.txt&quot; &quot;$(IntermediateOutputPath)author-code&quot;" />
+    <ItemGroup>
+      <Compile Include="$(IntermediateOutputPath)author-code/*.g.cs" />
+    </ItemGroup>
+  </Target>
+</Project>

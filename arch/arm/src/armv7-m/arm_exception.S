@@ -44,7 +44,6 @@
 #include <arch/irq.h>
 #include <arch/armv7-m/nvicpri.h>
 
-#include "chip.h"
 #include "exc_return.h"
 #include "ghs_compat.S"
 

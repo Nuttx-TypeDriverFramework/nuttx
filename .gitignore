@@ -71,6 +71,8 @@ etctmp/
 **/tags
 /TAGS
 core
+!/drivers/typed/core/
+!/drivers/typed/core/**
 Make*.dep
 uImage
 /external

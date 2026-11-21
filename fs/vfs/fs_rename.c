@@ -201,6 +201,14 @@ static int pseudorename(FAR const char *oldpath, FAR struct inode *oldinode,
    */
 
   inode_lock();
+#if defined(CONFIG_TYPED_DRIVER_FRAMEWORK) && !defined(CONFIG_DISABLE_MOUNTPOINT)
+  if (INODE_IS_MOUNTPT(oldinode) &&
+      atomic_read(&oldinode->i_typed_mount_pins) != 0)
+    {
+      ret = -EBUSY;
+      goto errout_with_lock;
+    }
+#endif
   ret = inode_reserve(newpath, 0777, &newinode);
   if (ret < 0)
     {

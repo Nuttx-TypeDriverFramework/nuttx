@@ -34,6 +34,10 @@
 
 #include "inode/inode.h"
 #include "fs_heap.h"
+#if defined(CONFIG_TYPED_DRIVER_FRAMEWORK) && \
+    !defined(CONFIG_DISABLE_MOUNTPOINT)
+#include "driver/fs_typed_storage.h"
+#endif
 
 /****************************************************************************
  * Public Functions
@@ -64,6 +68,15 @@ void inode_free(FAR struct inode *inode)
 
       inode_free(inode->i_peer);
       inode_free(inode->i_child);
+
+#if defined(CONFIG_TYPED_DRIVER_FRAMEWORK) && \
+    !defined(CONFIG_DISABLE_MOUNTPOINT)
+      if (INODE_IS_TYPED_BLOCK(inode))
+        {
+          fs_typed_storage_inode_free(inode);
+          return;
+        }
+#endif
 
 #ifdef CONFIG_PSEUDOFS_SOFTLINKS
       /* If the inode is a symbolic link, the free the path to the linked

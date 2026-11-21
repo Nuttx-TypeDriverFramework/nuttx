@@ -1,0 +1,42 @@
+# The catalog resolves each target to one provider before writing the input file.
+function(_csconfig_selected_module inputs field value out)
+  string(JSON count LENGTH "${inputs}" modules)
+  math(EXPR last "${count} - 1")
+  foreach(i RANGE 0 ${last})
+    string(JSON module GET "${inputs}" modules ${i})
+    string(JSON candidate GET "${module}" "${field}")
+    if(candidate STREQUAL value)
+      string(JSON manifest GET "${module}" manifest)
+      set("${out}" "${manifest}" PARENT_SCOPE)
+      return()
+    endif()
+  endforeach()
+  message(FATAL_ERROR "Missing selected module with ${field} '${value}'")
+endfunction()
+
+function(csconfig_generate_selected_board inputs_json output_dir)
+  file(READ "${inputs_json}" inputs)
+  string(JSON board_key GET "${inputs}" board module)
+  _csconfig_selected_module("${inputs}" key "${board_key}" board_manifest)
+  file(READ "${board_manifest}" board)
+  string(JSON author GET "${board}" deviceTreeAuthor)
+  string(JSON soc_target GET "${board}" depends 0 target)
+  _csconfig_selected_module("${inputs}" target "${soc_target}" soc_manifest)
+  file(READ "${soc_manifest}" soc)
+  string(JSON soc_project GET "${soc}" hostProject)
+  get_filename_component(board_root "${board_manifest}" DIRECTORY)
+  get_filename_component(soc_root "${soc_manifest}" DIRECTORY)
+  set(author "${board_root}/${author}")
+  set(soc_project "${soc_root}/${soc_project}")
+  get_filename_component(board_host "${author}" DIRECTORY)
+  get_filename_component(soc_host "${soc_project}" DIRECTORY)
+  file(GLOB host_sources CONFIGURE_DEPENDS "${board_host}/*.cs" "${board_host}/*.csproj"
+                                         "${soc_host}/*.cs" "${soc_host}/*.csproj")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${inputs_json}" "${board_manifest}" "${soc_manifest}" ${host_sources})
+  find_program(_dotnet dotnet REQUIRED)
+  execute_process(COMMAND "${_dotnet}" run --file "${author}"
+    --artifacts-path "${CMAKE_CURRENT_BINARY_DIR}/board-author-artifacts"
+    "-p:SelectedSocHostProject=${soc_project}" -- --output "${output_dir}"
+    WORKING_DIRECTORY "${board_host}" COMMAND_ERROR_IS_FATAL ANY)
+endfunction()

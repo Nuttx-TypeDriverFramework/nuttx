@@ -1,0 +1,28 @@
+cmake_minimum_required(VERSION 3.20)
+project(NuttxConfiguration LANGUAGES NONE)
+
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
+  message(FATAL_ERROR "Choose a separate build directory using cmake -S . -B build")
+endif()
+set(_selection "${CMAKE_CURRENT_SOURCE_DIR}/csconfig-project.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_selection}")
+file(READ "${_selection}" _project)
+string(JSON _alias GET "${_project}" kernel)
+if(NOT _alias MATCHES "^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$")
+  message(FATAL_ERROR "Invalid NuttX registration alias in csconfig-project.json")
+endif()
+unset(${_alias}_DIR CACHE)
+if(DEFINED ENV{CSCONFIG_REGISTRY_ROOT} AND NOT "$ENV{CSCONFIG_REGISTRY_ROOT}" STREQUAL "")
+  find_package(${_alias} CONFIG REQUIRED PATHS "$ENV{CSCONFIG_REGISTRY_ROOT}/${_alias}" NO_DEFAULT_PATH)
+else()
+  find_package(${_alias} CONFIG REQUIRED)
+endif()
+
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(CSCONFIG_PROJECT_INPUTS "${CMAKE_CURRENT_BINARY_DIR}/csconfig-inputs.json")
+execute_process(
+  COMMAND "${Python3_EXECUTABLE}" -B "${NUTTX_BASE}/tools/CSConfig/ProjectInit/project.py"
+          resolve "${CMAKE_CURRENT_SOURCE_DIR}" --output "${CSCONFIG_PROJECT_INPUTS}"
+          --bootstrap-nuttx "${NUTTX_BASE}"
+  ENCODING UTF-8 COMMAND_ERROR_IS_FATAL ANY)
+include("${NUTTX_BASE}/tools/CSConfig/workspace.cmake")

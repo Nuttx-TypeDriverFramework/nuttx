@@ -26,6 +26,9 @@ set(SRCS fs_registerdriver.c fs_unregisterdriver.c fs_registerpipedriver.c
 # Don't built-in block driver support if there are no mountpoints
 
 if(NOT CONFIG_DISABLE_MOUNTPOINT)
+  if(CONFIG_TYPED_DRIVER_FRAMEWORK)
+    list(APPEND SRCS fs_typed_storage.c)
+  endif()
   list(
     APPEND
     SRCS

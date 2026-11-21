@@ -29,6 +29,7 @@ CSRCS = drivers_initialize.c
 # the appropriate paths to the VPATH variable
 
 include analog/Make.defs
+include typed/Make.defs
 include audio/Make.defs
 include bch/Make.defs
 include can/Make.defs

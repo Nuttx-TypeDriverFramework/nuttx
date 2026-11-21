@@ -1,0 +1,675 @@
+{
+  "type": "array",
+  "items": {
+    "oneOf": [
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "StableName",
+          "SelectorBindingId",
+          "Crc"
+        ],
+        "properties": {
+          "StableName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "SelectorBindingId": {
+            "const": 65563
+          },
+          "Crc": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "Contexts"
+            ],
+            "properties": {
+              "Contexts": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "StableName",
+          "SelectorBindingId",
+          "Gpio"
+        ],
+        "properties": {
+          "StableName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "SelectorBindingId": {
+            "const": 65541
+          },
+          "Gpio": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "Subscriptions",
+              "EdgeQueueDepth"
+            ],
+            "properties": {
+              "Subscriptions": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "EdgeQueueDepth": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "StableName",
+          "SelectorBindingId",
+          "Qspi"
+        ],
+        "properties": {
+          "StableName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "SelectorBindingId": {
+            "const": 65549
+          },
+          "Qspi": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "MappedLeases",
+              "MaxCommandBytes"
+            ],
+            "properties": {
+              "MappedLeases": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "MaxCommandBytes": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "StableName",
+          "SelectorBindingId",
+          "SpiTarget"
+        ],
+        "properties": {
+          "StableName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "SelectorBindingId": {
+            "const": 268435969
+          },
+          "SpiTarget": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "MaxSegments",
+              "MaxWordsPerSegment"
+            ],
+            "properties": {
+              "MaxSegments": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "MaxWordsPerSegment": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "StableName",
+          "SelectorBindingId",
+          "Dac"
+        ],
+        "properties": {
+          "StableName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "SelectorBindingId": {
+            "const": 65545
+          },
+          "Dac": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "MaxFiniteFrames",
+              "PeriodSlots",
+              "FramesPerPeriod"
+            ],
+            "properties": {
+              "MaxFiniteFrames": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "PeriodSlots": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "FramesPerPeriod": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "StableName",
+          "SelectorBindingId",
+          "Uart"
+        ],
+        "properties": {
+          "StableName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "SelectorBindingId": {
+            "const": 65540
+          },
+          "Uart": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "RxRingBytes",
+              "RxChunkSlots",
+              "RxChunkBytes",
+              "PacketPoolCount",
+              "MaxPacketBytes",
+              "MetadataReceiversMax"
+            ],
+            "properties": {
+              "RxRingBytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "RxChunkSlots": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "RxChunkBytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "PacketPoolCount": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "MaxPacketBytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "MetadataReceiversMax": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "StableName",
+          "SelectorBindingId",
+          "Can"
+        ],
+        "properties": {
+          "StableName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "SelectorBindingId": {
+            "const": 65537
+          },
+          "Can": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "RxFramesPerSession",
+              "FilterSlots",
+              "TxReceiptSlots"
+            ],
+            "properties": {
+              "RxFramesPerSession": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "FilterSlots": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "TxReceiptSlots": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "StableName",
+          "SelectorBindingId",
+          "I2c"
+        ],
+        "properties": {
+          "StableName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "SelectorBindingId": {
+            "const": 65539
+          },
+          "I2c": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "MaxMessages",
+              "MaxBytesPerMessage"
+            ],
+            "properties": {
+              "MaxMessages": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "MaxBytesPerMessage": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "StableName",
+          "SelectorBindingId",
+          "Mtd"
+        ],
+        "properties": {
+          "StableName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "SelectorBindingId": {
+            "const": 65548
+          },
+          "Mtd": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "PageWorkSlots",
+              "MaxPageBytes"
+            ],
+            "properties": {
+              "PageWorkSlots": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "MaxPageBytes": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "StableName",
+          "SelectorBindingId",
+          "Block"
+        ],
+        "properties": {
+          "StableName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "SelectorBindingId": {
+            "const": 65547
+          },
+          "Block": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "MaxBlocksPerRequest",
+              "MappingSlots"
+            ],
+            "properties": {
+              "MaxBlocksPerRequest": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "MappingSlots": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "StableName",
+          "SelectorBindingId",
+          "Display"
+        ],
+        "properties": {
+          "StableName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "SelectorBindingId": {
+            "const": 65556
+          },
+          "Display": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "SurfaceSlots",
+              "MaxSurfaceBytes"
+            ],
+            "properties": {
+              "SurfaceSlots": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "MaxSurfaceBytes": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "StableName",
+          "SelectorBindingId",
+          "Audio"
+        ],
+        "properties": {
+          "StableName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "SelectorBindingId": {
+            "const": 65558
+          },
+          "Audio": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "PeriodSlots",
+              "FramesPerPeriod"
+            ],
+            "properties": {
+              "PeriodSlots": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "FramesPerPeriod": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "StableName",
+          "SelectorBindingId",
+          "Entropy"
+        ],
+        "properties": {
+          "StableName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "SelectorBindingId": {
+            "const": 65562
+          },
+          "Entropy": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "MaxRequestBytes"
+            ],
+            "properties": {
+              "MaxRequestBytes": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "StableName",
+          "SelectorBindingId",
+          "Ethernet"
+        ],
+        "properties": {
+          "StableName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "SelectorBindingId": {
+            "const": 65551
+          },
+          "Ethernet": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "TxPackets",
+              "RxPackets",
+              "MaxFrameBytes"
+            ],
+            "properties": {
+              "TxPackets": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "RxPackets": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "MaxFrameBytes": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "StableName",
+          "SelectorBindingId",
+          "Sdmmc"
+        ],
+        "properties": {
+          "StableName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "SelectorBindingId": {
+            "const": 65546
+          },
+          "Sdmmc": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "MetadataBytes",
+              "MediaEvents"
+            ],
+            "properties": {
+              "MetadataBytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "MediaEvents": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "StableName",
+          "SelectorBindingId",
+          "Sensor"
+        ],
+        "properties": {
+          "StableName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "SelectorBindingId": {
+            "const": 65559
+          },
+          "Sensor": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "BatchFrames",
+              "EventSlots"
+            ],
+            "properties": {
+              "BatchFrames": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "EventSlots": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "StableName",
+          "SelectorBindingId",
+          "Timer"
+        ],
+        "properties": {
+          "StableName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "SelectorBindingId": {
+            "const": 65542
+          },
+          "Timer": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "EventSlots",
+              "CaptureSlots"
+            ],
+            "properties": {
+              "EventSlots": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "CaptureSlots": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "StableName",
+          "SelectorBindingId",
+          "Rtc"
+        ],
+        "properties": {
+          "StableName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "SelectorBindingId": {
+            "const": 65560
+          },
+          "Rtc": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "AlarmSlots"
+            ],
+            "properties": {
+              "AlarmSlots": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      }
+    ]
+  }
+}

@@ -5,6 +5,18 @@
 
 comment "ARMv7-M Configuration Options"
 
+config ARMV7M_COMMON_STARTUP
+	bool
+	select TIMER
+	select TIMER_ARCH
+	select ARMV7M_SYSTICK
+	help
+	  Use the common flat-image reset, NVIC and core-clock SysTick entry
+	  points. The SoC provides armv7m_chip_initialize() and NR_IRQS. The
+	  linker script must place word-aligned .data and .bss in RAM and
+	  export _sidata = LOADADDR(.data). With ARCH_RAMFUNCS it also exports
+	  _framfuncs = LOADADDR(.ramfunc) and the RAM bounds of .ramfunc.
+
 config ARMV7M_HAVE_ICACHE
 	bool
 	default n

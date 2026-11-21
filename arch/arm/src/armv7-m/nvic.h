@@ -28,6 +28,7 @@
  ****************************************************************************/
 
 #include <nuttx/config.h>
+#include <arch/armv7-m/irq_number.h>
 
 /****************************************************************************
  * Pre-processor Definitions
@@ -51,12 +52,6 @@
                                                /* Vector 13: Reserved */
 #define NVIC_IRQ_PENDSV                 (14)   /* Vector 14: Pendable system service request */
 #define NVIC_IRQ_SYSTICK                (15)   /* Vector 15: System tick */
-
-/* External interrupts (vectors >= 16).
- * These definitions are chip-specific
- */
-
-#define NVIC_IRQ_FIRST                  (16)    /* Vector number of the first interrupt */
 
 /* NVIC base address ********************************************************/
 

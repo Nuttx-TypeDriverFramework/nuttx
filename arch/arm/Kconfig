@@ -55,6 +55,7 @@ endchoice # ARM Toolchain Selection
 
 choice
 	prompt "ARM MCU selection"
+# NUTTX_MODULE_SOC_SELECTION_BEGIN
 	default ARCH_CHIP_STM32F1
 
 config ARCH_CHIP_A1X
@@ -637,22 +638,6 @@ config ARCH_CHIP_STM32F7
 	---help---
 		STMicro STM32 architectures (ARM Cortex-M7).
 
-config ARCH_CHIP_STM32H7
-	bool "STMicro STM32 H7"
-	select ARCH_CHIP_STM32
-	select ARCH_HAVE_MPU
-	select ARCH_HAVE_I2CRESET
-	select ARCH_HAVE_PROGMEM
-#	select ARCH_HAVE_HEAPCHECK
-	select ARCH_HAVE_SPI_BITORDER
-	select ARM_HAVE_MPU_UNIFIED
-	select ARMV7M_HAVE_STACKCHECK
-	select ARCH_HAVE_TICKLESS
-	select ARCH_HAVE_TIMEKEEPING
-	---help---
-		STMicro STM32H7 architectures (ARM Cortex-M7 or
-		dual ARM Cortex-M7 Cortex-M4).
-
 config ARCH_CHIP_STM32L4
 	bool "STMicro STM32 L4"
 	select ARCH_CHIP_STM32
@@ -909,8 +894,10 @@ config ARCH_CHIP_ARM_CUSTOM
 	---help---
 		Select this option if there is no directory for the chip under arch/arm/src/.
 
+# NUTTX_MODULE_SOC_SELECTION_END
 endchoice # ARM MCU selection
 
+# NUTTX_MODULE_SOC_ALIASES_BEGIN
 config ARCH_CHIP_STM32
 	bool
 	default n
@@ -918,6 +905,7 @@ config ARCH_CHIP_STM32
 		Common STM32 architecture selector.  This is selected by the concrete
 		STM32 family options and gates shared STM32 Kconfig options.
 
+# NUTTX_MODULE_SOC_ALIASES_END
 config ARCH_ARM7TDMI
 	bool
 	default n
@@ -1278,6 +1266,7 @@ config ARCH_FAMILY
 
 config ARCH_CHIP
 	string
+# NUTTX_MODULE_SOC_CHIP_DEFAULTS_BEGIN
 	default "a1x"		if ARCH_CHIP_A1X
 	default "am335x"	if ARCH_CHIP_AM335X
 	default "am67"		if ARCH_CHIP_AM67
@@ -1320,7 +1309,6 @@ config ARCH_CHIP
 	default "stm32"		if ARCH_CHIP_STM32F1 || ARCH_CHIP_STM32F2 || ARCH_CHIP_STM32F3 || ARCH_CHIP_STM32F4 || ARCH_CHIP_STM32G4 || ARCH_CHIP_STM32L1
 	default "stm32f0l0g0"	if ARCH_CHIP_STM32F0 || ARCH_CHIP_STM32L0 || ARCH_CHIP_STM32G0 || ARCH_CHIP_STM32C0
 	default "stm32f7"	if ARCH_CHIP_STM32F7
-	default "stm32h7"	if ARCH_CHIP_STM32H7
 	default "stm32l4"	if ARCH_CHIP_STM32L4
 	default "stm32h5"	if ARCH_CHIP_STM32H5
 	default "stm32n6"	if ARCH_CHIP_STM32N6
@@ -1344,6 +1332,7 @@ config ARCH_CHIP
 	default "csk6"		if ARCH_CHIP_CSK6
 	default "mcx-nxxx"	if ARCH_CHIP_MCX_NXXX
 
+# NUTTX_MODULE_SOC_CHIP_DEFAULTS_END
 config ARM_THUMB
 	bool "Thumb Mode"
 	default n
@@ -1702,6 +1691,7 @@ endif
 if ARCH_ARM7TDMI || ARCH_ARM920T || ARCH_ARM926EJS || ARCH_ARM1136J || ARCH_ARM1156T2 || ARCH_ARM1176JZ
 source "arch/arm/src/arm/Kconfig"
 endif
+# NUTTX_MODULE_SOC_OPTIONS_BEGIN
 if ARCH_CHIP_A1X
 source "arch/arm/src/a1x/Kconfig"
 endif
@@ -1828,9 +1818,6 @@ endif
 if ARCH_CHIP_STM32F7
 source "arch/arm/src/stm32f7/Kconfig"
 endif
-if ARCH_CHIP_STM32H7
-source "arch/arm/src/stm32h7/Kconfig"
-endif
 if ARCH_CHIP_STM32L4
 source "arch/arm/src/stm32l4/Kconfig"
 endif
@@ -1897,4 +1884,5 @@ endif
 if ARCH_CHIP_MCX_NXXX
 source "arch/arm/src/mcx-nxxx/Kconfig"
 endif
+# NUTTX_MODULE_SOC_OPTIONS_END
 endif # ARCH_ARM

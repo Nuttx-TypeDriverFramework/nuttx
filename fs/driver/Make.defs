@@ -26,6 +26,9 @@ CSRCS += fs_registerpipedriver.c fs_unregisterpipedriver.c
 # Don't built-in block driver support if there are no mountpoints
 
 ifneq ($(CONFIG_DISABLE_MOUNTPOINT),y)
+ifeq ($(CONFIG_TYPED_DRIVER_FRAMEWORK),y)
+CSRCS += fs_typed_storage.c
+endif
 CSRCS += fs_registerblockdriver.c fs_unregisterblockdriver.c
 CSRCS += fs_findblockdriver.c fs_openblockdriver.c fs_closeblockdriver.c
 CSRCS += fs_blockpartition.c fs_findmtddriver.c fs_closemtddriver.c

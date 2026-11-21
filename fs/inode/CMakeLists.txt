@@ -34,3 +34,7 @@ target_sources(
           fs_inoderemove.c
           fs_inodereserve.c
           fs_inodesearch.c)
+
+if(CONFIG_TYPED_DRIVER_FRAMEWORK)
+  target_sources(fs PRIVATE fs_typed_namespace.c)
+endif()

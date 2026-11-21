@@ -2016,9 +2016,10 @@ int fat_updatefsinfo(struct fat_mountpt_s *fs)
           fs->fs_dirty         = true;
           ret                  = fat_fscacheflush(fs);
 
-          /* No longer dirty */
-
-          fs->fs_fsidirty = false;
+          if (ret == OK)
+            {
+              fs->fs_fsidirty = false;
+            }
         }
     }
 

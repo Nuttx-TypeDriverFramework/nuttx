@@ -36,7 +36,6 @@
 #include "nvic.h"
 #include "ram_vectors.h"
 
-#include "chip.h"             /* May redefine VECTAB fields */
 #include "arm_internal.h"
 
 #ifdef CONFIG_ARCH_RAMVECTORS

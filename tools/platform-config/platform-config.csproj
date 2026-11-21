@@ -1,0 +1,47 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../PlatformConfigSdk/PlatformConfigSdk.csproj" />
+    <Compile Remove="IdentityAllocator.cs" />
+    <Compile Remove="ConfigIdentityCompiler.cs" />
+    <Compile Remove="IdentityBaselineResolver.cs" />
+    <Compile Remove="ProductProfileCompiler.cs" />
+    <Compile Remove="PoolLayoutCompiler.cs" />
+    <Compile Remove="GenerationPublisher.cs" />
+    <Compile Remove="CanonicalProjector.cs" />
+    <Compile Remove="CanonicalValueOverlay.cs" />
+    <Compile Remove="CanonicalGraphNormalizer.cs" />
+    <Compile Remove="CanonicalImageWriter.cs" />
+    <Compile Remove="CanonicalPlatformCompiler.cs" />
+    <Compile Remove="CanonicalDtbEquivalence.cs" />
+    <Compile Remove="ReadableCEmitter.cs" />
+    <Compile Remove="SourceMapWriter.cs" />
+    <Compile Remove="ManifestWriter.cs" />
+    <Compile Remove="BindingCatalogEmitter.cs" />
+    <Compile Remove="ConfigGraphValidator.cs" />
+    <Compile Remove="CanonicalScalarEncoder.cs" />
+    <Compile Remove="CanonicalOptionBuilder.cs" />
+    <Compile Remove="ModuleCatalogResolver.cs" />
+    <Compile Remove="DtbWriter.cs" />
+    <Compile Remove="DtbReader.cs" />
+    <Compile Remove="DtbRecordEmitter.cs" />
+    <Compile Remove="DtbPlatformEmitter.cs" />
+    <Compile Remove="ProductMemoryProfile.cs" />
+    <Compile Remove="TargetAbiLayoutReader.cs" />
+    <Compile Remove="TargetAbiCatalogReader.cs" />
+    <Compile Remove="CountFormulaEvaluator.cs" />
+    <Compile Remove="SelectedManifestReader.cs" />
+    <Compile Remove="HostRunOptions.cs" />
+    <Compile Remove="ConfigPreflight.cs" />
+    <Compile Remove="CompiledBindingCatalog.cs" />
+    <Compile Remove="LinkerMemoryReader.cs" />
+    <Compile Remove="GrossInternalBudgetCompiler.cs" />
+    <Compile Remove="TargetProvenanceCompiler.cs" />
+    <Compile Remove="ConfigTargetBuilder.cs" />
+  </ItemGroup>
+</Project>

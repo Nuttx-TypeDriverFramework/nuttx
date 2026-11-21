@@ -24,6 +24,10 @@ CSRCS += fs_files.c fs_foreachinode.c fs_inode.c fs_inodeaddref.c
 CSRCS += fs_inodebasename.c fs_inodefind.c fs_inodefree.c fs_inodegetpath.c
 CSRCS += fs_inoderelease.c fs_inoderemove.c fs_inodereserve.c fs_inodesearch.c
 
+ifeq ($(CONFIG_TYPED_DRIVER_FRAMEWORK),y)
+CSRCS += fs_typed_namespace.c
+endif
+
 # Include inode/utils build support
 
 DEPPATH += --dep-path inode

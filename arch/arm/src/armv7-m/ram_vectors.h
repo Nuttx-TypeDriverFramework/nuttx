@@ -29,25 +29,25 @@
 
 #include <nuttx/config.h>
 #include <arch/irq.h>
+#include <arch/armv7-m/irq_number.h>
 
 #include "arm_internal.h"
-#include "chip.h"
+#if __has_include("chip.h")
+#  include "chip.h" /* Optional physical vector count and alignment overrides. */
+#endif
 
 /****************************************************************************
  * Pre-processor Definitions
  ****************************************************************************/
 
-#ifndef ARMV7M_PERIPHERAL_INTERRUPTS
-#  error ARMV7M_PERIPHERAL_INTERRUPTS must be defined to the number of I/O interrupts to be supported
-#endif
-
-/* This is the size of the vector table (in 4-byte entries).  This size
- * includes the (1) the peripheral interrupts, (2) space for 15 Cortex-M
- * exceptions, and (3) IDLE stack pointer which lies at the beginning of the
- * table.
+/* Ports with software IRQs can specify the physical NVIC lines separately.
+ * On parts with only hardware IRQs the OS IRQ table is the vector table.
  */
-
-#define ARMV7M_VECTAB_SIZE (ARMV7M_PERIPHERAL_INTERRUPTS + 16)
+#ifdef ARMV7M_PERIPHERAL_INTERRUPTS
+#  define ARMV7M_VECTAB_SIZE ARMV7M_IRQ_NUMBER(ARMV7M_PERIPHERAL_INTERRUPTS)
+#else
+#  define ARMV7M_VECTAB_SIZE NR_IRQS
+#endif
 
 /* Vector Table Offset Register (VECTAB).  This mask seems to vary among
  * ARMv7-M implementations.  It may need to be redefined in some

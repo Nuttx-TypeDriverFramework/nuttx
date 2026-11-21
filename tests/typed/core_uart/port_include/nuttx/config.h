@@ -1,0 +1,22 @@
+#ifndef N1_HOST_NUTTX_CONFIG_H
+#define N1_HOST_NUTTX_CONFIG_H
+
+#include <assert.h>
+#include <stdlib.h>
+
+#define CONFIG_TYPED_DRIVER_FRAMEWORK 1
+#define CONFIG_TYPED_CORE_UART_HOSTED_TEST 1
+#define CONFIG_BUILD_FLAT 1
+#define CONFIG_DISABLE_MOUNTPOINT 1
+#define CONFIG_DISABLE_ENVIRON 1
+#define CONFIG_FS_BACKTRACE 0
+#define CONFIG_NFILE_DESCRIPTORS_PER_BLOCK 1
+#define STACK_ALIGNMENT 16
+#define SCHED_PRIORITY_MIN 1
+#define SCHED_PRIORITY_MAX 255
+#define DEBUGASSERT(value) assert(value)
+#define PANIC() abort()
+#define FAR
+#define OK 0
+
+#endif

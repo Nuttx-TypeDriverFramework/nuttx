@@ -36,7 +36,7 @@
 #  include <stdint.h>
 #  include <syscall.h>
 
-#  include "chip.h"
+#  include <arch/chip/chip.h>
 #endif
 
 /****************************************************************************

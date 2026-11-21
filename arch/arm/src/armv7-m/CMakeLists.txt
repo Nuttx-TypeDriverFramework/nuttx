@@ -41,6 +41,10 @@ set(SRCS
     arm_usagefault.c
     arm_dbgmonitor.c)
 
+if(CONFIG_ARMV7M_COMMON_STARTUP)
+  list(APPEND SRCS arm_start.c arm_nvic.c)
+endif()
+
 if(CONFIG_ENABLE_ALL_SIGNALS)
   list(APPEND SRCS arm_schedulesigaction.c arm_sigdeliver.c)
 endif()

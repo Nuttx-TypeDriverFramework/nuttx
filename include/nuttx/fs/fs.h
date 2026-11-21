@@ -128,6 +128,10 @@
 #define   FSNODEFLAG_TYPE_SOCKET     0x00000009 /*   Socket                 */
 #define   FSNODEFLAG_TYPE_PIPE       0x0000000a /*   Pipe                   */
 #define   FSNODEFLAG_TYPE_NAMEDEVENT 0x0000000b /*   Named event group      */
+#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
+#define   FSNODEFLAG_TYPE_TYPED_BLOCK 0x0000000c /* Private mount-only block */
+#define   FSNODEFLAG_TYPE_TYPED_MOUNT_BUSY 0x0000000d
+#endif
 
 #define INODE_IS_TYPE(i,t) \
   (((i)->i_flags & FSNODEFLAG_TYPE_MASK) == (t))
@@ -135,6 +139,9 @@
 #define INODE_IS_PSEUDODIR(i)  INODE_IS_TYPE(i,FSNODEFLAG_TYPE_PSEUDODIR)
 #define INODE_IS_DRIVER(i)     INODE_IS_TYPE(i,FSNODEFLAG_TYPE_DRIVER)
 #define INODE_IS_BLOCK(i)      INODE_IS_TYPE(i,FSNODEFLAG_TYPE_BLOCK)
+#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
+#define INODE_IS_TYPED_BLOCK(i) INODE_IS_TYPE(i,FSNODEFLAG_TYPE_TYPED_BLOCK)
+#endif
 #define INODE_IS_MOUNTPT(i)    INODE_IS_TYPE(i,FSNODEFLAG_TYPE_MOUNTPT)
 #define INODE_IS_NAMEDSEM(i)   INODE_IS_TYPE(i,FSNODEFLAG_TYPE_NAMEDSEM)
 #define INODE_IS_MQUEUE(i)     INODE_IS_TYPE(i,FSNODEFLAG_TYPE_MQUEUE)
@@ -155,6 +162,11 @@
 
 #define INODE_SET_DRIVER(i)     INODE_SET_TYPE(i,FSNODEFLAG_TYPE_DRIVER)
 #define INODE_SET_BLOCK(i)      INODE_SET_TYPE(i,FSNODEFLAG_TYPE_BLOCK)
+#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
+#define INODE_SET_TYPED_BLOCK(i) INODE_SET_TYPE(i,FSNODEFLAG_TYPE_TYPED_BLOCK)
+#define INODE_SET_TYPED_MOUNT_BUSY(i) \
+  INODE_SET_TYPE(i,FSNODEFLAG_TYPE_TYPED_MOUNT_BUSY)
+#endif
 #define INODE_SET_MOUNTPT(i)    INODE_SET_TYPE(i,FSNODEFLAG_TYPE_MOUNTPT)
 #define INODE_SET_NAMEDSEM(i)   INODE_SET_TYPE(i,FSNODEFLAG_TYPE_NAMEDSEM)
 #define INODE_SET_MQUEUE(i)     INODE_SET_TYPE(i,FSNODEFLAG_TYPE_MQUEUE)
@@ -417,6 +429,9 @@ struct inode
   struct timespec   i_ctime;    /* Time of last status change */
 #endif
   FAR void         *i_private;  /* Per inode driver private data */
+#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
+  atomic_t          i_typed_mount_pins; /* Active typed namespace readers */
+#endif
   char              i_name[1];  /* Name of inode (variable) */
 };
 

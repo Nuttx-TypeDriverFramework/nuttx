@@ -1,0 +1,7 @@
+config TYPED_DRIVER_FRAMEWORK
+	bool "C typed device and driver framework"
+	depends on BUILD_FLAT
+	default n
+	help
+	  Build the generated-profile typed device registry, session and
+	  request runtime. A product profile must be generated before build.

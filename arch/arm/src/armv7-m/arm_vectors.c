@@ -39,7 +39,6 @@
 
 #include <nuttx/config.h>
 
-#include "chip.h"
 #include "arm_internal.h"
 #include "ram_vectors.h"
 #include "nvic.h"
@@ -108,6 +107,6 @@ const void * const _vectors[] locate_data(".vectors")
   /* Vectors 2 - n point directly at the generic handler */
 
   [2 ... NVIC_IRQ_PENDSV] = &exception_common,
-  [(NVIC_IRQ_PENDSV + 1) ... (15 + ARMV7M_PERIPHERAL_INTERRUPTS)]
+  [(NVIC_IRQ_PENDSV + 1) ... (ARMV7M_VECTAB_SIZE - 1)]
                           = &exception_direct
 };

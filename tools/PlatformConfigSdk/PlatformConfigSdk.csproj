@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../PlatformConfigSchema/PlatformConfigSchema.csproj" />
+    <Compile Include="../platform-config/IdentityAllocator.cs" Link="Compiler/IdentityAllocator.cs" />
+    <Compile Include="../platform-config/ConfigIdentityCompiler.cs" Link="Compiler/ConfigIdentityCompiler.cs" />
+    <Compile Include="../platform-config/IdentityBaselineResolver.cs" Link="Compiler/IdentityBaselineResolver.cs" />
+    <Compile Include="../platform-config/ProductProfileCompiler.cs" Link="Compiler/ProductProfileCompiler.cs" />
+    <Compile Include="../platform-config/PoolLayoutCompiler.cs" Link="Compiler/PoolLayoutCompiler.cs" />
+    <Compile Include="../platform-config/ProductMemoryProfile.cs" Link="Compiler/ProductMemoryProfile.cs" />
+    <Compile Include="../platform-config/GenerationPublisher.cs" Link="Compiler/GenerationPublisher.cs" />
+    <Compile Include="../platform-config/CanonicalProjector.cs" Link="Compiler/CanonicalProjector.cs" />
+    <Compile Include="../platform-config/CanonicalValueOverlay.cs" Link="Compiler/CanonicalValueOverlay.cs" />
+    <Compile Include="../platform-config/CanonicalGraphNormalizer.cs" Link="Compiler/CanonicalGraphNormalizer.cs" />
+    <Compile Include="../platform-config/CanonicalImageWriter.cs" Link="Compiler/CanonicalImageWriter.cs" />
+    <Compile Include="../platform-config/CanonicalPlatformCompiler.cs" Link="Compiler/CanonicalPlatformCompiler.cs" />
+    <Compile Include="../platform-config/CanonicalDtbEquivalence.cs" Link="Compiler/CanonicalDtbEquivalence.cs" />
+    <Compile Include="../platform-config/ReadableCEmitter.cs" Link="Compiler/ReadableCEmitter.cs" />
+    <Compile Include="../platform-config/SourceMapWriter.cs" Link="Compiler/SourceMapWriter.cs" />
+    <Compile Include="../platform-config/ManifestWriter.cs" Link="Compiler/ManifestWriter.cs" />
+    <Compile Include="../platform-config/BindingCatalogEmitter.cs" Link="Compiler/BindingCatalogEmitter.cs" />
+    <Compile Include="../platform-config/ConfigGraphValidator.cs" Link="Compiler/ConfigGraphValidator.cs" />
+    <Compile Include="../platform-config/CanonicalScalarEncoder.cs" Link="Compiler/CanonicalScalarEncoder.cs" />
+    <Compile Include="../platform-config/CanonicalOptionBuilder.cs" Link="Compiler/CanonicalOptionBuilder.cs" />
+    <Compile Include="../platform-config/ModuleCatalogResolver.cs" Link="Compiler/ModuleCatalogResolver.cs" />
+    <Compile Include="../platform-config/SelectedManifestReader.cs" Link="Compiler/SelectedManifestReader.cs" />
+    <Compile Include="../platform-config/HostRunOptions.cs" Link="Compiler/HostRunOptions.cs" />
+    <Compile Include="../platform-config/ConfigPreflight.cs" Link="Compiler/ConfigPreflight.cs" />
+    <Compile Include="../platform-config/CompiledBindingCatalog.cs" Link="Compiler/CompiledBindingCatalog.cs" />
+    <Compile Include="../platform-config/LinkerMemoryReader.cs" Link="Compiler/LinkerMemoryReader.cs" />
+    <Compile Include="../platform-config/GrossInternalBudgetCompiler.cs" Link="Compiler/GrossInternalBudgetCompiler.cs" />
+    <Compile Include="../platform-config/TargetProvenanceCompiler.cs" Link="Compiler/TargetProvenanceCompiler.cs" />
+    <Compile Include="../platform-config/ConfigTargetBuilder.cs" Link="Compiler/ConfigTargetBuilder.cs" />
+    <Compile Include="../platform-config/DtbWriter.cs" Link="Compiler/DtbWriter.cs" />
+    <Compile Include="../platform-config/DtbRecordEmitter.cs" Link="Compiler/DtbRecordEmitter.cs" />
+    <Compile Include="../platform-config/DtbPlatformEmitter.cs" Link="Compiler/DtbPlatformEmitter.cs" />
+    <Compile Include="../platform-config/TargetAbiLayoutReader.cs" Link="Compiler/TargetAbiLayoutReader.cs" />
+    <Compile Include="../platform-config/TargetAbiCatalogReader.cs" Link="Compiler/TargetAbiCatalogReader.cs" />
+    <Compile Include="../platform-config/CountFormulaEvaluator.cs" Link="Compiler/CountFormulaEvaluator.cs" />
+    <Compile Include="../platform-config/DtbReader.cs" Link="Compiler/DtbReader.cs" />
+  </ItemGroup>
+</Project>

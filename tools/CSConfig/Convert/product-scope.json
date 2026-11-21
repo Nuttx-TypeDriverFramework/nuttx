@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "exclude_paths": [
+    "nuttx/arch/arm/src/stm32h7/**",
+    "nuttx/boards/arm/stm32h7/**"
+  ],
+  "exclude_symbols": {
+    "nuttx/arch/arm/Kconfig": [
+      "ARCH_CHIP_STM32H7"
+    ],
+    "nuttx/boards/Kconfig": [
+      "ARCH_BOARD_WEACT_STM32H743",
+      "ARCH_BOARD_WEACT_STM32H750",
+      "ARCH_BOARD_NUCLEO_H723ZG",
+      "ARCH_BOARD_NUCLEO_H743ZI",
+      "ARCH_BOARD_NUCLEO_H743ZI2",
+      "ARCH_BOARD_NUCLEO_H745ZI",
+      "ARCH_BOARD_STM32H745I_DISCO",
+      "ARCH_BOARD_STM32H750B_DK",
+      "ARCH_BOARD_LINUM_STM32H753BI",
+      "ARCH_BOARD_NUCLEO_H753ZI",
+      "ARCH_BOARD_OPENH743I",
+      "ARCH_BOARD_PORTENTA_H7",
+      "ARCH_BOARD_STM32H747I_DISCO"
+    ]
+  }
+}
