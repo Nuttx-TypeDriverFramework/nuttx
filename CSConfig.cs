@@ -16,14 +16,9 @@ internal sealed class NuttxMenu : Menu
     public NuttxNetworkingSupportMenu NetworkingSupport { get; private set; } = null!;
     public NuttxCryptoApiMenu CryptoApi { get; private set; } = null!;
     public NuttxFileSystemsMenu FileSystems { get; private set; } = null!;
-    public NuttxGraphicsSupportMenu GraphicsSupport { get; private set; } = null!;
     public NuttxMemoryManagementMenu MemoryManagement { get; private set; } = null!;
-    public NuttxAudioSupportMenu AudioSupport { get; private set; } = null!;
-    public NuttxVideoSupportMenu VideoSupport { get; private set; } = null!;
-    public NuttxWirelessSupportMenu WirelessSupport { get; private set; } = null!;
     public NuttxBinaryLoaderMenu BinaryLoader { get; private set; } = null!;
     public NuttxLibraryRoutinesMenu LibraryRoutines { get; private set; } = null!;
-    public NuttxOpenAsymmetricMultiProcessingMenu OpenAsymmetricMultiProcessing { get; private set; } = null!;
     public NuttxApplicationConfigurationMenu ApplicationConfiguration { get; private set; } = null!;
     public Config<string> Externaldir { get; private set; } = null!;
     public Config<string> ExternalAppsdir { get; private set; } = null!;
@@ -61,21 +56,11 @@ internal sealed class NuttxMenu : Menu
 
         FileSystems = this.Add(new NuttxFileSystemsMenu());
 
-        GraphicsSupport = this.Add(new NuttxGraphicsSupportMenu());
-
         MemoryManagement = this.Add(new NuttxMemoryManagementMenu());
-
-        AudioSupport = this.Add(new NuttxAudioSupportMenu());
-
-        VideoSupport = this.Add(new NuttxVideoSupportMenu());
-
-        WirelessSupport = this.Add(new NuttxWirelessSupportMenu());
 
         BinaryLoader = this.Add(new NuttxBinaryLoaderMenu());
 
         LibraryRoutines = this.Add(new NuttxLibraryRoutinesMenu());
-
-        OpenAsymmetricMultiProcessing = this.Add(new NuttxOpenAsymmetricMultiProcessingMenu());
 
         ApplicationConfiguration = this.Add(new NuttxApplicationConfigurationMenu());
 
@@ -96,7 +81,6 @@ internal sealed class NuttxLicenseSetupMenu : Menu
     public Config<bool> AllowBsdComponents { get; private set; } = null!;
     public Config<bool> AllowGplComponents { get; private set; } = null!;
     public Config<bool> AllowMitComponents { get; private set; } = null!;
-    public Config<bool> AllowBsdnordicComponents { get; private set; } = null!;
     public Config<bool> AllowEclipseComponents { get; private set; } = null!;
     public Config<bool> AllowIcsComponents { get; private set; } = null!;
     public Config<bool> AllowCustomPermissiveComponents { get; private set; } = null!;
@@ -117,14 +101,6 @@ internal sealed class NuttxLicenseSetupMenu : Menu
             .Prompt("Use components that have MIT licenses")
             .Default(false)
             .Help("When this option is enabled the project will allow the use\nof components that have MIT licenses.\n\nNOTE: Please check that the license for each enabled\ncomponent matches your project license.");
-
-        if (Symbols.ArchChipNrf52.Value || Symbols.ArchChipNrf53.Value || Symbols.ArchChipNrf91.Value)
-        {
-            AllowBsdnordicComponents = this.Config<bool>("ALLOW_BSDNORDIC_COMPONENTS")
-                .Prompt("Use components that have 5-Clause Nordic licenses")
-                .Default(false)
-                .Help("When this option is enabled the project will allow the use\nof components that have 5-Clause Nordic licenses.\n\nNOTE: Please check that the license for each enabled\ncomponent matches your project license.");
-        }
 
         AllowEclipseComponents = this.Config<bool>("ALLOW_ECLIPSE_COMPONENTS")
             .Prompt("Use components that have Eclipse Public Licenses")
@@ -163,20 +139,15 @@ internal sealed class NuttxBuildSetupMenu : Menu
     public Config<bool> Trace { get; private set; } = null!;
     public Config<bool> TraceApp { get; private set; } = null!;
     public Config<bool> TraceArch { get; private set; } = null!;
-    public Config<bool> TraceAudio { get; private set; } = null!;
     public Config<bool> TraceBoards { get; private set; } = null!;
     public Config<bool> TraceCrypto { get; private set; } = null!;
     public Config<bool> TraceDrivers { get; private set; } = null!;
     public Config<bool> TraceFs { get; private set; } = null!;
     public NuttxTraceFsSupportMenu TraceFsSupport { get; private set; } = null!;
-    public Config<bool> TraceGraphics { get; private set; } = null!;
-    public Config<bool> TraceInput { get; private set; } = null!;
     public Config<bool> TraceLibs { get; private set; } = null!;
     public Config<bool> TraceMm { get; private set; } = null!;
     public Config<bool> TraceNet { get; private set; } = null!;
     public Config<bool> TraceSched { get; private set; } = null!;
-    public Config<bool> TraceVideo { get; private set; } = null!;
-    public Config<bool> TraceWireless { get; private set; } = null!;
     public Config<bool> ArchHaveCustomopt { get; private set; } = null!;
     public Choice<OptimizationLevel> SelectedOptimizationLevel { get; private set; } = null!;
     public Config<string> DebugOptlevel { get; private set; } = null!;
@@ -299,10 +270,6 @@ internal sealed class NuttxBuildSetupMenu : Menu
                 .Prompt("Enable tracepoints in arch")
                 .Default(false);
 
-            TraceAudio = this.Config<bool>("TRACE_AUDIO")
-                .Prompt("Enable tracepoints in audio")
-                .Default(false);
-
             TraceBoards = this.Config<bool>("TRACE_BOARDS")
                 .Prompt("Enable tracepoints in boards")
                 .Default(false);
@@ -324,14 +291,6 @@ internal sealed class NuttxBuildSetupMenu : Menu
                 TraceFsSupport = this.Add(new NuttxTraceFsSupportMenu());
             }
 
-            TraceGraphics = this.Config<bool>("TRACE_GRAPHICS")
-                .Prompt("Enable tracepoints in graphics")
-                .Default(false);
-
-            TraceInput = this.Config<bool>("TRACE_INPUT")
-                .Prompt("Enable tracepoints in input")
-                .Default(false);
-
             TraceLibs = this.Config<bool>("TRACE_LIBS")
                 .Prompt("Enable tracepoints in libs")
                 .Default(false);
@@ -346,14 +305,6 @@ internal sealed class NuttxBuildSetupMenu : Menu
 
             TraceSched = this.Config<bool>("TRACE_SCHED")
                 .Prompt("Enable tracepoints in sched")
-                .Default(false);
-
-            TraceVideo = this.Config<bool>("TRACE_VIDEO")
-                .Prompt("Enable tracepoints in video")
-                .Default(false);
-
-            TraceWireless = this.Config<bool>("TRACE_WIRELESS")
-                .Prompt("Enable tracepoints in wireless")
                 .Default(false);
         }
 
@@ -503,50 +454,12 @@ internal sealed class NuttxFileSystemsMenu : Menu
     }
 }
 
-internal sealed class NuttxGraphicsSupportMenu : Menu
-{
-
-    internal NuttxGraphicsSupportMenu() : base("Graphics Support")
-    {
-        this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Graphics.GraphicsMenu>();
-
-        this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Libs.Libnx.LibnxMenu>();
-    }
-}
-
 internal sealed class NuttxMemoryManagementMenu : Menu
 {
 
     internal NuttxMemoryManagementMenu() : base("Memory Management")
     {
         this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Mm.MmMenu>();
-    }
-}
-
-internal sealed class NuttxAudioSupportMenu : Menu
-{
-
-    internal NuttxAudioSupportMenu() : base("Audio Support")
-    {
-        this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Audio.AudioMenu>();
-    }
-}
-
-internal sealed class NuttxVideoSupportMenu : Menu
-{
-
-    internal NuttxVideoSupportMenu() : base("Video Support")
-    {
-        this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Video.VideoMenu>();
-    }
-}
-
-internal sealed class NuttxWirelessSupportMenu : Menu
-{
-
-    internal NuttxWirelessSupportMenu() : base("Wireless Support")
-    {
-        this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Wireless.WirelessMenu>();
     }
 }
 
@@ -573,15 +486,6 @@ internal sealed class NuttxLibraryRoutinesMenu : Menu
         this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Libs.Libdsp.LibdspMenu>();
 
         this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Libs.Libbuiltin.LibbuiltinMenu>();
-    }
-}
-
-internal sealed class NuttxOpenAsymmetricMultiProcessingMenu : Menu
-{
-
-    internal NuttxOpenAsymmetricMultiProcessingMenu() : base("Open Asymmetric Multi Processing")
-    {
-        this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Openamp.OpenampMenu>();
     }
 }
 
@@ -927,18 +831,10 @@ internal sealed class NuttxDebugOptionsMenu : Menu
     public Config<bool> DebugAssertions { get; private set; } = null!;
     public Config<bool> DebugAssertionsExpression { get; private set; } = null!;
     public Config<bool> DebugAssertionsFilename { get; private set; } = null!;
-    public Config<bool> DebugAudio { get; private set; } = null!;
-    public Config<bool> DebugAudioError { get; private set; } = null!;
-    public Config<bool> DebugAudioWarn { get; private set; } = null!;
-    public Config<bool> DebugAudioInfo { get; private set; } = null!;
     public Config<bool> DebugBinfmt { get; private set; } = null!;
     public Config<bool> DebugBinfmtError { get; private set; } = null!;
     public Config<bool> DebugBinfmtWarn { get; private set; } = null!;
     public Config<bool> DebugBinfmtInfo { get; private set; } = null!;
-    public Config<bool> DebugContactless { get; private set; } = null!;
-    public Config<bool> DebugContactlessError { get; private set; } = null!;
-    public Config<bool> DebugContactlessWarn { get; private set; } = null!;
-    public Config<bool> DebugContactlessInfo { get; private set; } = null!;
     public Config<bool> DebugCrypto { get; private set; } = null!;
     public Config<bool> DebugCryptoError { get; private set; } = null!;
     public Config<bool> DebugCryptoWarn { get; private set; } = null!;
@@ -947,10 +843,6 @@ internal sealed class NuttxDebugOptionsMenu : Menu
     public Config<bool> DebugFsError { get; private set; } = null!;
     public Config<bool> DebugFsWarn { get; private set; } = null!;
     public Config<bool> DebugFsInfo { get; private set; } = null!;
-    public Config<bool> DebugGraphics { get; private set; } = null!;
-    public Config<bool> DebugGraphicsError { get; private set; } = null!;
-    public Config<bool> DebugGraphicsWarn { get; private set; } = null!;
-    public Config<bool> DebugGraphicsInfo { get; private set; } = null!;
     public Config<bool> DebugLib { get; private set; } = null!;
     public Config<bool> DebugLibError { get; private set; } = null!;
     public Config<bool> DebugLibWarn { get; private set; } = null!;
@@ -965,18 +857,6 @@ internal sealed class NuttxDebugOptionsMenu : Menu
     public Config<bool> DebugNetError { get; private set; } = null!;
     public Config<bool> DebugNetWarn { get; private set; } = null!;
     public Config<bool> DebugNetInfo { get; private set; } = null!;
-    public Config<bool> DebugPower { get; private set; } = null!;
-    public Config<bool> DebugPowerError { get; private set; } = null!;
-    public Config<bool> DebugPowerWarn { get; private set; } = null!;
-    public Config<bool> DebugPowerInfo { get; private set; } = null!;
-    public Config<bool> DebugBattery { get; private set; } = null!;
-    public Config<bool> DebugBatteryError { get; private set; } = null!;
-    public Config<bool> DebugBatteryWarn { get; private set; } = null!;
-    public Config<bool> DebugBatteryInfo { get; private set; } = null!;
-    public Config<bool> DebugWireless { get; private set; } = null!;
-    public Config<bool> DebugWirelessError { get; private set; } = null!;
-    public Config<bool> DebugWirelessWarn { get; private set; } = null!;
-    public Config<bool> DebugWirelessInfo { get; private set; } = null!;
     public Config<bool> DebugSched { get; private set; } = null!;
     public Config<bool> DebugSchedError { get; private set; } = null!;
     public Config<bool> DebugSchedWarn { get; private set; } = null!;
@@ -985,10 +865,6 @@ internal sealed class NuttxDebugOptionsMenu : Menu
     public Config<bool> DebugSyscallError { get; private set; } = null!;
     public Config<bool> DebugSyscallWarn { get; private set; } = null!;
     public Config<bool> DebugSyscallInfo { get; private set; } = null!;
-    public Config<bool> DebugDma { get; private set; } = null!;
-    public Config<bool> DebugDmaError { get; private set; } = null!;
-    public Config<bool> DebugDmaWarn { get; private set; } = null!;
-    public Config<bool> DebugDmaInfo { get; private set; } = null!;
     public Config<bool> DebugIrq { get; private set; } = null!;
     public Config<bool> DebugIrqError { get; private set; } = null!;
     public Config<bool> DebugIrqWarn { get; private set; } = null!;
@@ -997,140 +873,6 @@ internal sealed class NuttxDebugOptionsMenu : Menu
     public Config<bool> DebugPagingError { get; private set; } = null!;
     public Config<bool> DebugPagingWarn { get; private set; } = null!;
     public Config<bool> DebugPagingInfo { get; private set; } = null!;
-    public Config<bool> DebugLcd { get; private set; } = null!;
-    public Config<bool> DebugLcdError { get; private set; } = null!;
-    public Config<bool> DebugLcdWarn { get; private set; } = null!;
-    public Config<bool> DebugLcdInfo { get; private set; } = null!;
-    public Config<bool> DebugLeds { get; private set; } = null!;
-    public Config<bool> DebugLedsError { get; private set; } = null!;
-    public Config<bool> DebugLedsWarn { get; private set; } = null!;
-    public Config<bool> DebugLedsInfo { get; private set; } = null!;
-    public Config<bool> DebugInput { get; private set; } = null!;
-    public Config<bool> DebugInputError { get; private set; } = null!;
-    public Config<bool> DebugInputWarn { get; private set; } = null!;
-    public Config<bool> DebugInputInfo { get; private set; } = null!;
-    public Config<bool> DebugAnalog { get; private set; } = null!;
-    public Config<bool> DebugAnalogError { get; private set; } = null!;
-    public Config<bool> DebugAnalogWarn { get; private set; } = null!;
-    public Config<bool> DebugAnalogInfo { get; private set; } = null!;
-    public Config<bool> DebugCan { get; private set; } = null!;
-    public Config<bool> DebugCanError { get; private set; } = null!;
-    public Config<bool> DebugCanWarn { get; private set; } = null!;
-    public Config<bool> DebugCanInfo { get; private set; } = null!;
-    public Config<bool> DebugGpio { get; private set; } = null!;
-    public Config<bool> DebugGpioError { get; private set; } = null!;
-    public Config<bool> DebugGpioWarn { get; private set; } = null!;
-    public Config<bool> DebugGpioInfo { get; private set; } = null!;
-    public Config<bool> DebugI2c { get; private set; } = null!;
-    public Config<bool> DebugI2cError { get; private set; } = null!;
-    public Config<bool> DebugI2cWarn { get; private set; } = null!;
-    public Config<bool> DebugI2cInfo { get; private set; } = null!;
-    public Config<bool> DebugI2s { get; private set; } = null!;
-    public Config<bool> DebugI2sError { get; private set; } = null!;
-    public Config<bool> DebugI2sWarn { get; private set; } = null!;
-    public Config<bool> DebugI2sInfo { get; private set; } = null!;
-    public Config<bool> DebugI3c { get; private set; } = null!;
-    public Config<bool> DebugI3cError { get; private set; } = null!;
-    public Config<bool> DebugI3cInfo { get; private set; } = null!;
-    public Config<bool> DebugPwm { get; private set; } = null!;
-    public Config<bool> DebugPwmError { get; private set; } = null!;
-    public Config<bool> DebugPwmWarn { get; private set; } = null!;
-    public Config<bool> DebugPwmInfo { get; private set; } = null!;
-    public Config<bool> DebugCapture { get; private set; } = null!;
-    public Config<bool> DebugCaptureError { get; private set; } = null!;
-    public Config<bool> DebugCaptureWarn { get; private set; } = null!;
-    public Config<bool> DebugCaptureInfo { get; private set; } = null!;
-    public Config<bool> DebugRc { get; private set; } = null!;
-    public Config<bool> DebugRcError { get; private set; } = null!;
-    public Config<bool> DebugRcWarn { get; private set; } = null!;
-    public Config<bool> DebugRcInfo { get; private set; } = null!;
-    public Config<bool> DebugRegmap { get; private set; } = null!;
-    public Config<bool> DebugRegmapError { get; private set; } = null!;
-    public Config<bool> DebugRegmapWarn { get; private set; } = null!;
-    public Config<bool> DebugRegmapInfo { get; private set; } = null!;
-    public Config<bool> DebugRmt { get; private set; } = null!;
-    public Config<bool> DebugRmtError { get; private set; } = null!;
-    public Config<bool> DebugRmtWarn { get; private set; } = null!;
-    public Config<bool> DebugRmtInfo { get; private set; } = null!;
-    public Config<bool> DebugRtc { get; private set; } = null!;
-    public Config<bool> DebugRtcError { get; private set; } = null!;
-    public Config<bool> DebugRtcWarn { get; private set; } = null!;
-    public Config<bool> DebugRtcInfo { get; private set; } = null!;
-    public Config<bool> DebugMemcard { get; private set; } = null!;
-    public Config<bool> DebugMemcardError { get; private set; } = null!;
-    public Config<bool> DebugMemcardWarn { get; private set; } = null!;
-    public Config<bool> DebugMemcardInfo { get; private set; } = null!;
-    public Config<bool> DebugSensors { get; private set; } = null!;
-    public Config<bool> DebugSensorsError { get; private set; } = null!;
-    public Config<bool> DebugSensorsWarn { get; private set; } = null!;
-    public Config<bool> DebugSensorsInfo { get; private set; } = null!;
-    public Config<bool> DebugSpi { get; private set; } = null!;
-    public Config<bool> DebugSpiError { get; private set; } = null!;
-    public Config<bool> DebugSpiWarn { get; private set; } = null!;
-    public Config<bool> DebugSpiInfo { get; private set; } = null!;
-    public Config<bool> DebugThermal { get; private set; } = null!;
-    public Config<bool> DebugThermalError { get; private set; } = null!;
-    public Config<bool> DebugThermalWarn { get; private set; } = null!;
-    public Config<bool> DebugThermalInfo { get; private set; } = null!;
-    public Config<bool> DebugTimer { get; private set; } = null!;
-    public Config<bool> DebugTimerError { get; private set; } = null!;
-    public Config<bool> DebugTimerWarn { get; private set; } = null!;
-    public Config<bool> DebugTimerInfo { get; private set; } = null!;
-    public Config<bool> DebugUsb { get; private set; } = null!;
-    public Config<bool> DebugUsbError { get; private set; } = null!;
-    public Config<bool> DebugUsbWarn { get; private set; } = null!;
-    public Config<bool> DebugUsbInfo { get; private set; } = null!;
-    public Config<bool> DebugWatchdog { get; private set; } = null!;
-    public Config<bool> DebugWatchdogError { get; private set; } = null!;
-    public Config<bool> DebugWatchdogWarn { get; private set; } = null!;
-    public Config<bool> DebugWatchdogInfo { get; private set; } = null!;
-    public Config<bool> DebugMotor { get; private set; } = null!;
-    public Config<bool> DebugMotorError { get; private set; } = null!;
-    public Config<bool> DebugMotorWarn { get; private set; } = null!;
-    public Config<bool> DebugMotorInfo { get; private set; } = null!;
-    public Config<bool> DebugStepper { get; private set; } = null!;
-    public Config<bool> DebugStepperError { get; private set; } = null!;
-    public Config<bool> DebugStepperWarn { get; private set; } = null!;
-    public Config<bool> DebugStepperInfo { get; private set; } = null!;
-    public Config<bool> DebugVideo { get; private set; } = null!;
-    public Config<bool> DebugVideoError { get; private set; } = null!;
-    public Config<bool> DebugVideoWarn { get; private set; } = null!;
-    public Config<bool> DebugVideoInfo { get; private set; } = null!;
-    public Config<bool> DebugVirtio { get; private set; } = null!;
-    public Config<bool> DebugVirtioError { get; private set; } = null!;
-    public Config<bool> DebugVirtioWarn { get; private set; } = null!;
-    public Config<bool> DebugVirtioInfo { get; private set; } = null!;
-    public Config<bool> DebugVhost { get; private set; } = null!;
-    public Config<bool> DebugVhostError { get; private set; } = null!;
-    public Config<bool> DebugVhostWarn { get; private set; } = null!;
-    public Config<bool> DebugVhostInfo { get; private set; } = null!;
-    public Config<bool> DebugReset { get; private set; } = null!;
-    public Config<bool> DebugResetError { get; private set; } = null!;
-    public Config<bool> DebugResetInfo { get; private set; } = null!;
-    public Config<bool> DebugIpc { get; private set; } = null!;
-    public Config<bool> DebugIpcError { get; private set; } = null!;
-    public Config<bool> DebugIpcWarn { get; private set; } = null!;
-    public Config<bool> DebugIpcInfo { get; private set; } = null!;
-    public Config<bool> DebugPci { get; private set; } = null!;
-    public Config<bool> DebugPciError { get; private set; } = null!;
-    public Config<bool> DebugPciWarn { get; private set; } = null!;
-    public Config<bool> DebugPciInfo { get; private set; } = null!;
-    public Config<bool> DebugPtp { get; private set; } = null!;
-    public Config<bool> DebugPtpError { get; private set; } = null!;
-    public Config<bool> DebugPtpWarn { get; private set; } = null!;
-    public Config<bool> DebugPtpInfo { get; private set; } = null!;
-    public Config<bool> DebugRpmsg { get; private set; } = null!;
-    public Config<bool> DebugRpmsgError { get; private set; } = null!;
-    public Config<bool> DebugRpmsgWarn { get; private set; } = null!;
-    public Config<bool> DebugRpmsgInfo { get; private set; } = null!;
-    public Config<bool> DebugRptun { get; private set; } = null!;
-    public Config<bool> DebugRptunError { get; private set; } = null!;
-    public Config<bool> DebugRptunWarn { get; private set; } = null!;
-    public Config<bool> DebugRptunInfo { get; private set; } = null!;
-    public Config<bool> DebugCoresight { get; private set; } = null!;
-    public Config<bool> DebugCoresightError { get; private set; } = null!;
-    public Config<bool> DebugCoresightWarn { get; private set; } = null!;
-    public Config<bool> DebugCoresightInfo { get; private set; } = null!;
     public Config<bool> ArchProtectZeroAddress { get; private set; } = null!;
     public Config<bool> ArchHaveStackcheck { get; private set; } = null!;
     public Config<bool> StackColoration { get; private set; } = null!;
@@ -1242,41 +984,6 @@ internal sealed class NuttxDebugOptionsMenu : Menu
 
             this.Comment("Subsystem Debug Options");
 
-            if (Symbols.Audio.Value)
-            {
-                DebugAudio = this.Config<bool>("DEBUG_AUDIO")
-                    .Prompt("Audio Device Debug Features")
-                    .Default(false)
-                    .Help("Enable audio device debug features.\nEnable low level debug features for the audio subsystem and for audio\ndevice drivers. (disabled by default).  Support for this debug option\nis architecture-specific and may not be available for some MCUs.");
-            }
-
-            if (DebugAudio.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugAudioError = this.Config<bool>("DEBUG_AUDIO_ERROR")
-                        .Prompt("Audio Device Error Output")
-                        .Default(false)
-                        .Help("Enable audio device error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugAudioWarn = this.Config<bool>("DEBUG_AUDIO_WARN")
-                        .Prompt("Audio Device Warnings Output")
-                        .Default(false)
-                        .Help("Enable audio device warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugAudioInfo = this.Config<bool>("DEBUG_AUDIO_INFO")
-                        .Prompt("Audio Device Informational Output")
-                        .Default(false)
-                        .Help("Enable audio device informational output to SYSLOG.");
-                }
-            }
-
             if (!Symbols.BinfmtDisable.Value || Symbols.LibcElf.Value)
             {
                 DebugBinfmt = this.Config<bool>("DEBUG_BINFMT")
@@ -1309,41 +1016,6 @@ internal sealed class NuttxDebugOptionsMenu : Menu
                         .Prompt("Binary Loader Informational Output")
                         .Default(false)
                         .Help("Enable binary loader informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.DriversContactless.Value)
-            {
-                DebugContactless = this.Config<bool>("DEBUG_CONTACTLESS")
-                    .Prompt("Contactless Debug Features")
-                    .Default(false)
-                    .Help("Enable debug features for contactless (aka RFID) subsystem.");
-            }
-
-            if (DebugContactless.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugContactlessError = this.Config<bool>("DEBUG_CONTACTLESS_ERROR")
-                        .Prompt("Contactless Error Output")
-                        .Default(false)
-                        .Help("Enable contactless (aka RFID) subsystem error output to\nSYSLOG.");
-                }
-
-                if (DebugError.Value)
-                {
-                    DebugContactlessWarn = this.Config<bool>("DEBUG_CONTACTLESS_WARN")
-                        .Prompt("Contactless Warnings Output")
-                        .Default(false)
-                        .Help("Enable contactless (aka RFID) subsystem warning output to\nSYSLOG.");
-                }
-
-                if (DebugError.Value)
-                {
-                    DebugContactlessInfo = this.Config<bool>("DEBUG_CONTACTLESS_INFO")
-                        .Prompt("Contactless Informational Output")
-                        .Default(false)
-                        .Help("Enable contactless (aka RFID) subsystem informational output\nto SYSLOG.");
                 }
             }
 
@@ -1411,38 +1083,6 @@ internal sealed class NuttxDebugOptionsMenu : Menu
                         .Prompt("File System Informational Output")
                         .Default(false)
                         .Help("Enable file system informational output to SYSLOG.");
-                }
-            }
-
-            DebugGraphics = this.Config<bool>("DEBUG_GRAPHICS")
-                .Prompt("Graphics Debug Features")
-                .Default(false)
-                .Help("Enable NX graphics subsystem debug features.");
-
-            if (DebugGraphics.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugGraphicsError = this.Config<bool>("DEBUG_GRAPHICS_ERROR")
-                        .Prompt("Graphics Error Output")
-                        .Default(false)
-                        .Help("Enable NX graphics subsystem error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugGraphicsWarn = this.Config<bool>("DEBUG_GRAPHICS_WARN")
-                        .Prompt("Graphics Warnings Output")
-                        .Default(false)
-                        .Help("Enable NX graphics subsystem warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugGraphicsInfo = this.Config<bool>("DEBUG_GRAPHICS_INFO")
-                        .Prompt("Graphics Informational Output")
-                        .Default(false)
-                        .Help("Enable NX graphics subsystem informational output to SYSLOG.");
                 }
             }
 
@@ -1558,105 +1198,6 @@ internal sealed class NuttxDebugOptionsMenu : Menu
                 }
             }
 
-            DebugPower = this.Config<bool>("DEBUG_POWER")
-                .Prompt("Power-related Debug Features")
-                .Default(false)
-                .Help("Enable power-related debug features.");
-
-            if (DebugPower.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugPowerError = this.Config<bool>("DEBUG_POWER_ERROR")
-                        .Prompt("Power-related Error Output")
-                        .Default(false)
-                        .Help("Enable power-related error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugPowerWarn = this.Config<bool>("DEBUG_POWER_WARN")
-                        .Prompt("Power-related Warnings Output")
-                        .Default(false)
-                        .Help("Enable power-related warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugPowerInfo = this.Config<bool>("DEBUG_POWER_INFO")
-                        .Prompt("Power-related Informational Output")
-                        .Default(false)
-                        .Help("Enable power-related informational output to SYSLOG.");
-                }
-            }
-
-            DebugBattery = this.Config<bool>("DEBUG_BATTERY")
-                .Prompt("Battery-related Debug Features")
-                .Default(false)
-                .Help("Enable Battery-related debug features.");
-
-            if (DebugBattery.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugBatteryError = this.Config<bool>("DEBUG_BATTERY_ERROR")
-                        .Prompt("Battery-related Error Output")
-                        .Default(false)
-                        .Help("Enable battery-related error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugBatteryWarn = this.Config<bool>("DEBUG_BATTERY_WARN")
-                        .Prompt("Battery-related Warnings Output")
-                        .Default(false)
-                        .Help("Enable battery-related warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugBatteryInfo = this.Config<bool>("DEBUG_BATTERY_INFO")
-                        .Prompt("Battery-related Informational Output")
-                        .Default(false)
-                        .Help("Enable battery-related informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.Wireless.Value || Symbols.DriversWireless.Value)
-            {
-                DebugWireless = this.Config<bool>("DEBUG_WIRELESS")
-                    .Prompt("Wireless Debug Features")
-                    .Default(false)
-                    .Help("Enable wireless debug features.");
-            }
-
-            if (DebugWireless.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugWirelessError = this.Config<bool>("DEBUG_WIRELESS_ERROR")
-                        .Prompt("Wireless Error Output")
-                        .Default(false)
-                        .Help("Enable wireless error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugWirelessWarn = this.Config<bool>("DEBUG_WIRELESS_WARN")
-                        .Prompt("Wireless Warnings Output")
-                        .Default(false)
-                        .Help("Enable wireless warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugWirelessInfo = this.Config<bool>("DEBUG_WIRELESS_INFO")
-                        .Prompt("Wireless Informational Output")
-                        .Default(false)
-                        .Help("Enable wireless informational output to SYSLOG.");
-                }
-            }
-
             if (!Symbols.SyslogTimestamp.Value)
             {
                 DebugSched = this.Config<bool>("DEBUG_SCHED")
@@ -1729,41 +1270,6 @@ internal sealed class NuttxDebugOptionsMenu : Menu
 
             this.Comment("OS Function Debug Options");
 
-            if (Symbols.ArchDma.Value)
-            {
-                DebugDma = this.Config<bool>("DEBUG_DMA")
-                    .Prompt("DMA Debug Features")
-                    .Default(false)
-                    .Help("Enable DMA debug features.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-            }
-
-            if (DebugDma.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugDmaError = this.Config<bool>("DEBUG_DMA_ERROR")
-                        .Prompt("DMA Error Output")
-                        .Default(false)
-                        .Help("Enable DMA error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugDmaWarn = this.Config<bool>("DEBUG_DMA_WARN")
-                        .Prompt("DMA Warnings Output")
-                        .Default(false)
-                        .Help("Enable DMA warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugDmaInfo = this.Config<bool>("DEBUG_DMA_INFO")
-                        .Prompt("DMA Informational Output")
-                        .Default(false)
-                        .Help("Enable DMA informational output to SYSLOG.");
-                }
-            }
-
             DebugIrq = this.Config<bool>("DEBUG_IRQ")
                 .Prompt("Interrupt Controller Debug Features")
                 .Default(false)
@@ -1832,1168 +1338,6 @@ internal sealed class NuttxDebugOptionsMenu : Menu
             }
 
             this.Comment("Driver Debug Options");
-
-            if (Symbols.Lcd.Value || Symbols.Slcd.Value)
-            {
-                DebugLcd = this.Config<bool>("DEBUG_LCD")
-                    .Prompt("Low-level LCD Debug Features")
-                    .Default(false)
-                    .Help("Enable LCD driver debug features.\n\nSupport for this debug option is board-specific and may not\nbe available for some boards.");
-            }
-
-            if (DebugLcd.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugLcdError = this.Config<bool>("DEBUG_LCD_ERROR")
-                        .Prompt("LCD Driver Error Output")
-                        .Default(false)
-                        .Help("Enable LCD driver error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugLcdWarn = this.Config<bool>("DEBUG_LCD_WARN")
-                        .Prompt("LCD Driver Warnings Output")
-                        .Default(false)
-                        .Help("Enable LCD driver warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugLcdInfo = this.Config<bool>("DEBUG_LCD_INFO")
-                        .Prompt("LCD Driver Informational Output")
-                        .Default(false)
-                        .Help("Enable LCD driver informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.ArchHaveLeds.Value || Symbols.Ws2812.Value)
-            {
-                DebugLeds = this.Config<bool>("DEBUG_LEDS")
-                    .Prompt("Low-level LED Debug Features")
-                    .Default(false)
-                    .Help("Enable LED driver debug features.\n\nSupport for this debug option is board-specific and may not\nbe available for some boards.");
-            }
-
-            if (DebugLeds.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugLedsError = this.Config<bool>("DEBUG_LEDS_ERROR")
-                        .Prompt("LED Driver Error Output")
-                        .Default(false)
-                        .Help("Enable LED driver error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugLedsWarn = this.Config<bool>("DEBUG_LEDS_WARN")
-                        .Prompt("LED Driver Warnings Output")
-                        .Default(false)
-                        .Help("Enable LED driver warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugLedsInfo = this.Config<bool>("DEBUG_LEDS_INFO")
-                        .Prompt("LED Driver Informational Output")
-                        .Default(false)
-                        .Help("Enable LED driver informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.Input.Value)
-            {
-                DebugInput = this.Config<bool>("DEBUG_INPUT")
-                    .Prompt("Input Device Debug Features")
-                    .Default(false)
-                    .Help("Enable input d.\nEnable low level device debug features for the input device drivers\nsuch as mice and touchscreens (disabled by default).  Support for\nthis debug option is board-specific and may not be available for\nsome boards.");
-            }
-
-            if (DebugInput.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugInputError = this.Config<bool>("DEBUG_INPUT_ERROR")
-                        .Prompt("Input Device Error Output")
-                        .Default(false)
-                        .Help("Enable input device error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugInputWarn = this.Config<bool>("DEBUG_INPUT_WARN")
-                        .Prompt("Input Device Warnings Output")
-                        .Default(false)
-                        .Help("Enable input device warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugInputInfo = this.Config<bool>("DEBUG_INPUT_INFO")
-                        .Prompt("Input Device Informational Output")
-                        .Default(false)
-                        .Help("Enable input device informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.Analog.Value)
-            {
-                DebugAnalog = this.Config<bool>("DEBUG_ANALOG")
-                    .Prompt("Analog Device Debug Features")
-                    .Default(false)
-                    .Help("Enable analog device debug features.\nEnable low level debug features the analog device drivers such as\nA/D and D/A converters (disabled by default).  Support for this\ndebug option is architecture-specific and may not be available for\nsome MCUs.");
-            }
-
-            if (DebugAnalog.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugAnalogError = this.Config<bool>("DEBUG_ANALOG_ERROR")
-                        .Prompt("Analog Device Error Output")
-                        .Default(false)
-                        .Help("Enable analog device error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugAnalogWarn = this.Config<bool>("DEBUG_ANALOG_WARN")
-                        .Prompt("Analog Device Warnings Output")
-                        .Default(false)
-                        .Help("Enable analog device warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugAnalogInfo = this.Config<bool>("DEBUG_ANALOG_INFO")
-                        .Prompt("Analog Device Informational Output")
-                        .Default(false)
-                        .Help("Enable CAN driver informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.Can.Value)
-            {
-                DebugCan = this.Config<bool>("DEBUG_CAN")
-                    .Prompt("CAN Debug Features")
-                    .Default(false)
-                    .Help("Enable CAN driver debug features.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-            }
-
-            if (DebugCan.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugCanError = this.Config<bool>("DEBUG_CAN_ERROR")
-                        .Prompt("CAN Error Output")
-                        .Default(false)
-                        .Help("Enable CAN driver error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugCanWarn = this.Config<bool>("DEBUG_CAN_WARN")
-                        .Prompt("CAN Warnings Output")
-                        .Default(false)
-                        .Help("Enable CAN driver warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugCanInfo = this.Config<bool>("DEBUG_CAN_INFO")
-                        .Prompt("CAN Informational Output")
-                        .Default(false)
-                        .Help("Enable CAN driver informational output to SYSLOG.");
-                }
-            }
-
-            DebugGpio = this.Config<bool>("DEBUG_GPIO")
-                .Prompt("GPIO Debug Features")
-                .Default(false)
-                .Help("Enable GPIO debug features.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-
-            if (DebugGpio.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugGpioError = this.Config<bool>("DEBUG_GPIO_ERROR")
-                        .Prompt("GPIO Error Output")
-                        .Default(false)
-                        .Help("Enable GPIO error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugGpioWarn = this.Config<bool>("DEBUG_GPIO_WARN")
-                        .Prompt("GPIO Warnings Output")
-                        .Default(false)
-                        .Help("Enable GPIO warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugGpioInfo = this.Config<bool>("DEBUG_GPIO_INFO")
-                        .Prompt("GPIO Informational Output")
-                        .Default(false)
-                        .Help("Enable GPIO informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.I2c.Value)
-            {
-                DebugI2c = this.Config<bool>("DEBUG_I2C")
-                    .Prompt("I2C Debug Features")
-                    .Default(false)
-                    .Help("Enable I2C debug features.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-            }
-
-            if (DebugI2c.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugI2cError = this.Config<bool>("DEBUG_I2C_ERROR")
-                        .Prompt("I2C Error Output")
-                        .Default(false)
-                        .Help("Enable I2C driver error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugI2cWarn = this.Config<bool>("DEBUG_I2C_WARN")
-                        .Prompt("I2C Warnings Output")
-                        .Default(false)
-                        .Help("Enable I2C driver warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugI2cInfo = this.Config<bool>("DEBUG_I2C_INFO")
-                        .Prompt("I2C Informational Output")
-                        .Default(false)
-                        .Help("Enable I2C driver informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.I2s.Value)
-            {
-                DebugI2s = this.Config<bool>("DEBUG_I2S")
-                    .Prompt("I2S Debug Features")
-                    .Default(false)
-                    .Help("Enable I2S debug features.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-            }
-
-            if (DebugI2s.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugI2sError = this.Config<bool>("DEBUG_I2S_ERROR")
-                        .Prompt("I2S Error Output")
-                        .Default(false)
-                        .Help("Enable I2S driver error output to SYSLOG.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugI2sWarn = this.Config<bool>("DEBUG_I2S_WARN")
-                        .Prompt("I2S Warnings Output")
-                        .Default(false)
-                        .Help("Enable I2S driver warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugI2sInfo = this.Config<bool>("DEBUG_I2S_INFO")
-                        .Prompt("I2S Informational Output")
-                        .Default(false)
-                        .Help("Enable I2S driver informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.I3c.Value)
-            {
-                DebugI3c = this.Config<bool>("DEBUG_I3C")
-                    .Prompt("I3C Debug Features")
-                    .Default(false)
-                    .Help("Enable I3C debug features.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-            }
-
-            if (DebugI3c.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugI3cError = this.Config<bool>("DEBUG_I3C_ERROR")
-                        .Prompt("I3C Error Output")
-                        .Default(false)
-                        .Help("Enable I3C driver error output to SYSLOG.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugI3cInfo = this.Config<bool>("DEBUG_I3C_INFO")
-                        .Prompt("I3C Informational Output")
-                        .Default(false)
-                        .Help("Enable I3C driver informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.Pwm.Value)
-            {
-                DebugPwm = this.Config<bool>("DEBUG_PWM")
-                    .Prompt("PWM Debug Features")
-                    .Default(false)
-                    .Help("Enable PWM debug features.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-            }
-
-            if (DebugPwm.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugPwmError = this.Config<bool>("DEBUG_PWM_ERROR")
-                        .Prompt("PWM Error Output")
-                        .Default(false)
-                        .Help("Enable PWM driver error output to SYSLOG.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugPwmWarn = this.Config<bool>("DEBUG_PWM_WARN")
-                        .Prompt("PWM Warnings Output")
-                        .Default(false)
-                        .Help("Enable PWM driver warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugPwmInfo = this.Config<bool>("DEBUG_PWM_INFO")
-                        .Prompt("PWM Informational Output")
-                        .Default(false)
-                        .Help("Enable PWM driver informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.Capture.Value)
-            {
-                DebugCapture = this.Config<bool>("DEBUG_CAPTURE")
-                    .Prompt("CAPTURE Debug Features")
-                    .Default(false)
-                    .Help("Enable CAPTURE debug features.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-            }
-
-            if (DebugCapture.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugCaptureError = this.Config<bool>("DEBUG_CAPTURE_ERROR")
-                        .Prompt("CAPTURE Error Output")
-                        .Default(false)
-                        .Help("Enable CAPTURE driver error output to SYSLOG.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugCaptureWarn = this.Config<bool>("DEBUG_CAPTURE_WARN")
-                        .Prompt("CAPTURE Warnings Output")
-                        .Default(false)
-                        .Help("Enable CAPTURE driver warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugCaptureInfo = this.Config<bool>("DEBUG_CAPTURE_INFO")
-                        .Prompt("CAPTURE Informational Output")
-                        .Default(false)
-                        .Help("Enable CAPTURE driver informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.DriversRc.Value)
-            {
-                DebugRc = this.Config<bool>("DEBUG_RC")
-                    .Prompt("RC Debug Features")
-                    .Default(false)
-                    .Help("Enable RC debug features.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-            }
-
-            if (DebugRc.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugRcError = this.Config<bool>("DEBUG_RC_ERROR")
-                        .Prompt("RC Error Output")
-                        .Default(false)
-                        .Help("Enable RC driver error output to SYSLOG.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugRcWarn = this.Config<bool>("DEBUG_RC_WARN")
-                        .Prompt("RC Warnings Output")
-                        .Default(false)
-                        .Help("Enable RC driver warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugRcInfo = this.Config<bool>("DEBUG_RC_INFO")
-                        .Prompt("RC Informational Output")
-                        .Default(false)
-                        .Help("Enable RC driver informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.Regmap.Value)
-            {
-                DebugRegmap = this.Config<bool>("DEBUG_REGMAP")
-                    .Prompt("REGMAP Debug Features")
-                    .Default(false)
-                    .Help("Enable REGMAP debug features.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-            }
-
-            if (DebugRegmap.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugRegmapError = this.Config<bool>("DEBUG_REGMAP_ERROR")
-                        .Prompt("Regmap Error Output")
-                        .Default(false)
-                        .Help("Enable regmap subsystems error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugRegmapWarn = this.Config<bool>("DEBUG_REGMAP_WARN")
-                        .Prompt("Regmap Warnings Output")
-                        .Default(false)
-                        .Help("Enable regmap subsystems warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugRegmapInfo = this.Config<bool>("DEBUG_REGMAP_INFO")
-                        .Prompt("Regmap Informational Output")
-                        .Default(false)
-                        .Help("Enable regmap subsystems informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.Rmt.Raw)
-            {
-                DebugRmt = this.Config<bool>("DEBUG_RMT")
-                    .Prompt("RMT Debug Features")
-                    .Default(false)
-                    .Help("Enable RMT debug features.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-            }
-
-            if (DebugRmt.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugRmtError = this.Config<bool>("DEBUG_RMT_ERROR")
-                        .Prompt("RMT Error Output")
-                        .Default(false)
-                        .Help("Enable RMT driver error output to SYSLOG.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugRmtWarn = this.Config<bool>("DEBUG_RMT_WARN")
-                        .Prompt("RMT Warnings Output")
-                        .Default(false)
-                        .Help("Enable RMT driver warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugRmtInfo = this.Config<bool>("DEBUG_RMT_INFO")
-                        .Prompt("RMT Informational Output")
-                        .Default(false)
-                        .Help("Enable RMT driver informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.Rtc.Value)
-            {
-                DebugRtc = this.Config<bool>("DEBUG_RTC")
-                    .Prompt("RTC Debug Features")
-                    .Default(false)
-                    .Help("Enable RTC debug features.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-            }
-
-            if (DebugRtc.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugRtcError = this.Config<bool>("DEBUG_RTC_ERROR")
-                        .Prompt("RTC Error Output")
-                        .Default(false)
-                        .Help("Enable RTC driver error output to SYSLOG.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugRtcWarn = this.Config<bool>("DEBUG_RTC_WARN")
-                        .Prompt("RTC Warnings Output")
-                        .Default(false)
-                        .Help("Enable RTC driver warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugRtcInfo = this.Config<bool>("DEBUG_RTC_INFO")
-                        .Prompt("RTC Informational Output")
-                        .Default(false)
-                        .Help("Enable RTC driver informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.Mmcsd.Value)
-            {
-                DebugMemcard = this.Config<bool>("DEBUG_MEMCARD")
-                    .Prompt("Memory Card Driver Debug Features")
-                    .Default(false)
-                    .Help("Enable MMC/SD memory card Driver debug features.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-            }
-
-            if (DebugMemcard.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugMemcardError = this.Config<bool>("DEBUG_MEMCARD_ERROR")
-                        .Prompt("Memory Card Driver Error Output")
-                        .Default(false)
-                        .Help("Enable MMC/SD memory card driver error output to SYSLOG.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugMemcardWarn = this.Config<bool>("DEBUG_MEMCARD_WARN")
-                        .Prompt("Memory Card Driver Warnings Output")
-                        .Default(false)
-                        .Help("Enable MMC/SD memory card driver warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugMemcardInfo = this.Config<bool>("DEBUG_MEMCARD_INFO")
-                        .Prompt("Memory Card Driver Informational Output")
-                        .Default(false)
-                        .Help("Enable MMC/SD memory card driver informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.Sensors.Value)
-            {
-                DebugSensors = this.Config<bool>("DEBUG_SENSORS")
-                    .Prompt("Sensor Debug Features")
-                    .Default(false)
-                    .Help("Enable sensor driver debug features.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-            }
-
-            if (DebugSensors.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugSensorsError = this.Config<bool>("DEBUG_SENSORS_ERROR")
-                        .Prompt("Sensor Error Output")
-                        .Default(false)
-                        .Help("Enable sensor driver error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugSensorsWarn = this.Config<bool>("DEBUG_SENSORS_WARN")
-                        .Prompt("Sensor Warnings Output")
-                        .Default(false)
-                        .Help("Enable sensor driver warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugSensorsInfo = this.Config<bool>("DEBUG_SENSORS_INFO")
-                        .Prompt("Sensor Informational Output")
-                        .Default(false)
-                        .Help("Enable sensor driver informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.Spi.Value)
-            {
-                DebugSpi = this.Config<bool>("DEBUG_SPI")
-                    .Prompt("SPI Debug Features")
-                    .Default(false)
-                    .Help("Enable SPI debug features.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-            }
-
-            if (DebugSpi.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugSpiError = this.Config<bool>("DEBUG_SPI_ERROR")
-                        .Prompt("SPI Error Output")
-                        .Default(false)
-                        .Help("Enable SPI error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugSpiWarn = this.Config<bool>("DEBUG_SPI_WARN")
-                        .Prompt("SPI Warnings Output")
-                        .Default(false)
-                        .Help("Enable SPI warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugSpiInfo = this.Config<bool>("DEBUG_SPI_INFO")
-                        .Prompt("SPI Informational Output")
-                        .Default(false)
-                        .Help("Enable SPI informational output to SYSLOG.");
-                }
-            }
-
-            DebugThermal = this.Config<bool>("DEBUG_THERMAL")
-                .Prompt("Thermal Debug Features")
-                .Default(false)
-                .Help("Enable thermal debug features.");
-
-            if (DebugThermal.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugThermalError = this.Config<bool>("DEBUG_THERMAL_ERROR")
-                        .Prompt("Thermal Error Output")
-                        .Default(false)
-                        .Help("Enable thermal error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugThermalWarn = this.Config<bool>("DEBUG_THERMAL_WARN")
-                        .Prompt("Thermal Warnings Output")
-                        .Default(false)
-                        .Help("Enable thermal warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugThermalInfo = this.Config<bool>("DEBUG_THERMAL_INFO")
-                        .Prompt("Thermal Informational Output")
-                        .Default(false)
-                        .Help("Enable thermal informational output to SYSLOG.");
-                }
-            }
-
-            DebugTimer = this.Config<bool>("DEBUG_TIMER")
-                .Prompt("Timer Debug Features")
-                .Default(false)
-                .Help("Enable timer debug features.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-
-            if (DebugTimer.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugTimerError = this.Config<bool>("DEBUG_TIMER_ERROR")
-                        .Prompt("Timer Error Output")
-                        .Default(false)
-                        .Help("Enable timer error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugTimerWarn = this.Config<bool>("DEBUG_TIMER_WARN")
-                        .Prompt("Timer Warnings Output")
-                        .Default(false)
-                        .Help("Enable timer warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugTimerInfo = this.Config<bool>("DEBUG_TIMER_INFO")
-                        .Prompt("Timer Informational Output")
-                        .Default(false)
-                        .Help("Enable timer informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.Usbdev.Value || Symbols.Usbhost.Value)
-            {
-                DebugUsb = this.Config<bool>("DEBUG_USB")
-                    .Prompt("USB Debug Features")
-                    .Default(false)
-                    .Help("Enable USB debug features.");
-            }
-
-            if (DebugUsb.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugUsbError = this.Config<bool>("DEBUG_USB_ERROR")
-                        .Prompt("USB Error Output")
-                        .Default(false)
-                        .Help("Enable USB error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugUsbWarn = this.Config<bool>("DEBUG_USB_WARN")
-                        .Prompt("USB Warnings Output")
-                        .Default(false)
-                        .Help("Enable USB warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugUsbInfo = this.Config<bool>("DEBUG_USB_INFO")
-                        .Prompt("USB Informational Output")
-                        .Default(false)
-                        .Help("Enable USB informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.Watchdog.Value)
-            {
-                DebugWatchdog = this.Config<bool>("DEBUG_WATCHDOG")
-                    .Prompt("Watchdog Timer Debug Features")
-                    .Default(false)
-                    .Help("Enable watchdog timer debug features.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-            }
-
-            if (DebugWatchdog.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugWatchdogError = this.Config<bool>("DEBUG_WATCHDOG_ERROR")
-                        .Prompt("Watchdog Timer Error Output")
-                        .Default(false)
-                        .Help("Enable watchdog time error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugWatchdogWarn = this.Config<bool>("DEBUG_WATCHDOG_WARN")
-                        .Prompt("Watchdog Timer Warnings Output")
-                        .Default(false)
-                        .Help("Enable watchdog time warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugWatchdogInfo = this.Config<bool>("DEBUG_WATCHDOG_INFO")
-                        .Prompt("Watchdog Timer Informational Output")
-                        .Default(false)
-                        .Help("Enable watchdog time informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.Motor.Value)
-            {
-                DebugMotor = this.Config<bool>("DEBUG_MOTOR")
-                    .Prompt("Motor Debug Features")
-                    .Default(false)
-                    .Help("Enable motor debug features.");
-            }
-
-            if (DebugMotor.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugMotorError = this.Config<bool>("DEBUG_MOTOR_ERROR")
-                        .Prompt("Motor Error Output")
-                        .Default(false)
-                        .Help("Enable motor error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugMotorWarn = this.Config<bool>("DEBUG_MOTOR_WARN")
-                        .Prompt("Motor Warnings Output")
-                        .Default(false)
-                        .Help("Enable motor warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugMotorInfo = this.Config<bool>("DEBUG_MOTOR_INFO")
-                        .Prompt("Motor Informational Output")
-                        .Default(false)
-                        .Help("Enable motor informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.Stepper.Value)
-            {
-                DebugStepper = this.Config<bool>("DEBUG_STEPPER")
-                    .Prompt("Stepper Motor Debug Features")
-                    .Default(false)
-                    .Help("Enable motor debug features.");
-            }
-
-            if (DebugStepper.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugStepperError = this.Config<bool>("DEBUG_STEPPER_ERROR")
-                        .Prompt("Stepper Motor Error Output")
-                        .Default(false)
-                        .Help("Enable motor error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugStepperWarn = this.Config<bool>("DEBUG_STEPPER_WARN")
-                        .Prompt("Stepper Motor Warnings Output")
-                        .Default(false)
-                        .Help("Enable motor warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugStepperInfo = this.Config<bool>("DEBUG_STEPPER_INFO")
-                        .Prompt("Stepper Motor Informational Output")
-                        .Default(false)
-                        .Help("Enable motor informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.DriversVideo.Value)
-            {
-                DebugVideo = this.Config<bool>("DEBUG_VIDEO")
-                    .Prompt("Video Debug Features")
-                    .Default(false)
-                    .Help("Enable video debug features.");
-            }
-
-            if (DebugVideo.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugVideoError = this.Config<bool>("DEBUG_VIDEO_ERROR")
-                        .Prompt("Video Error Output")
-                        .Default(false)
-                        .Help("Enable video error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugVideoWarn = this.Config<bool>("DEBUG_VIDEO_WARN")
-                        .Prompt("Video Warnings Output")
-                        .Default(false)
-                        .Help("Enable video warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugVideoInfo = this.Config<bool>("DEBUG_VIDEO_INFO")
-                        .Prompt("Video Informational Output")
-                        .Default(false)
-                        .Help("Enable video informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.DriversVirtio.Value)
-            {
-                DebugVirtio = this.Config<bool>("DEBUG_VIRTIO")
-                    .Prompt("Virtio Debug Features")
-                    .Default(false)
-                    .Help("Enable virtio debug features.");
-            }
-
-            if (DebugVirtio.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugVirtioError = this.Config<bool>("DEBUG_VIRTIO_ERROR")
-                        .Prompt("Virtio Error Output")
-                        .Default(false)
-                        .Help("Enable virtio error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugVirtioWarn = this.Config<bool>("DEBUG_VIRTIO_WARN")
-                        .Prompt("Virtio Warnings Output")
-                        .Default(false)
-                        .Help("Enable virtio warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugVirtioInfo = this.Config<bool>("DEBUG_VIRTIO_INFO")
-                        .Prompt("Virtio Informational Output")
-                        .Default(false)
-                        .Help("Enable virtio informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.DriversVhost.Value)
-            {
-                DebugVhost = this.Config<bool>("DEBUG_VHOST")
-                    .Prompt("Vhost Debug Features")
-                    .Default(false)
-                    .Help("Enable vhost debug features.");
-            }
-
-            if (DebugVhost.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugVhostError = this.Config<bool>("DEBUG_VHOST_ERROR")
-                        .Prompt("Vhost Error Output")
-                        .Default(false)
-                        .Help("Enable vhost error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugVhostWarn = this.Config<bool>("DEBUG_VHOST_WARN")
-                        .Prompt("Vhost Warnings Output")
-                        .Default(false)
-                        .Help("Enable vhost warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugVhostInfo = this.Config<bool>("DEBUG_VHOST_INFO")
-                        .Prompt("Vhost Informational Output")
-                        .Default(false)
-                        .Help("Enable vhost informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.Reset.Value)
-            {
-                DebugReset = this.Config<bool>("DEBUG_RESET")
-                    .Prompt("RESET Debug Features")
-                    .Default(false)
-                    .Help("Enable RESET debug features.");
-            }
-
-            if (DebugReset.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugResetError = this.Config<bool>("DEBUG_RESET_ERROR")
-                        .Prompt("RESET Error Output")
-                        .Default(false)
-                        .Help("Enable RESET driver error output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugResetInfo = this.Config<bool>("DEBUG_RESET_INFO")
-                        .Prompt("RESET Informational Output")
-                        .Default(false)
-                        .Help("Enable RESET driver informational output to SYSLOG.");
-                }
-            }
-
-            DebugIpc = this.Config<bool>("DEBUG_IPC")
-                .Prompt("IPC (Inter-Process Communication) Debug Features")
-                .Default(false)
-                .Help("Enable IPC debug features.");
-
-            if (DebugIpc.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugIpcError = this.Config<bool>("DEBUG_IPC_ERROR")
-                        .Prompt("IPC Error Output")
-                        .Default(false)
-                        .Help("Enable IPC error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugIpcWarn = this.Config<bool>("DEBUG_IPC_WARN")
-                        .Prompt("IPC Warnings Output")
-                        .Default(false)
-                        .Help("Enable IPC warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugIpcInfo = this.Config<bool>("DEBUG_IPC_INFO")
-                        .Prompt("IPC Informational Output")
-                        .Default(false)
-                        .Help("Enable IPC informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.Pci.Value)
-            {
-                DebugPci = this.Config<bool>("DEBUG_PCI")
-                    .Prompt("PCI Debug Features")
-                    .Default(false)
-                    .Help("Enable PCI driver debug features.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-            }
-
-            if (DebugPci.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugPciError = this.Config<bool>("DEBUG_PCI_ERROR")
-                        .Prompt("PCI Error Output")
-                        .Default(false)
-                        .Help("Enable PCI driver error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugPciWarn = this.Config<bool>("DEBUG_PCI_WARN")
-                        .Prompt("PCI Warnings Output")
-                        .Default(false)
-                        .Help("Enable PCI driver warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugPciInfo = this.Config<bool>("DEBUG_PCI_INFO")
-                        .Prompt("PCI Informational Output")
-                        .Default(false)
-                        .Help("Enable PCI driver informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.PtpClock.Value)
-            {
-                DebugPtp = this.Config<bool>("DEBUG_PTP")
-                    .Prompt("PTP Debug Features")
-                    .Default(false)
-                    .Help("Enable PTP driver debug features.\n\nSupport for this debug option is architecture-specific and may not\nbe available for some MCUs.");
-            }
-
-            if (DebugPtp.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugPtpError = this.Config<bool>("DEBUG_PTP_ERROR")
-                        .Prompt("PTP Error Output")
-                        .Default(false)
-                        .Help("Enable PTP driver error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugPtpWarn = this.Config<bool>("DEBUG_PTP_WARN")
-                        .Prompt("PTP Warnings Output")
-                        .Default(false)
-                        .Help("Enable PTP driver warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugPtpInfo = this.Config<bool>("DEBUG_PTP_INFO")
-                        .Prompt("PTP Informational Output")
-                        .Default(false)
-                        .Help("Enable PTP driver informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.Rpmsg.Value)
-            {
-                DebugRpmsg = this.Config<bool>("DEBUG_RPMSG")
-                    .Prompt("RPMSG Debug Features")
-                    .Default(false)
-                    .Help("Enable RPMSG driver debug features.");
-            }
-
-            if (DebugRpmsg.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugRpmsgError = this.Config<bool>("DEBUG_RPMSG_ERROR")
-                        .Prompt("RPMSG Error Output")
-                        .Default(false)
-                        .Help("Enable RPMSG driver error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugRpmsgWarn = this.Config<bool>("DEBUG_RPMSG_WARN")
-                        .Prompt("RPMSG Warnings Output")
-                        .Default(false)
-                        .Help("Enable RPMSG driver warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugRpmsgInfo = this.Config<bool>("DEBUG_RPMSG_INFO")
-                        .Prompt("RPMSG Informational Output")
-                        .Default(false)
-                        .Help("Enable RPMSG driver informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.Rptun.Value)
-            {
-                DebugRptun = this.Config<bool>("DEBUG_RPTUN")
-                    .Prompt("Rptun Debug Features")
-                    .Default(false)
-                    .Help("Enable rptun debug features.");
-            }
-
-            if (DebugRptun.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugRptunError = this.Config<bool>("DEBUG_RPTUN_ERROR")
-                        .Prompt("Rptun Error Output")
-                        .Default(false)
-                        .Help("Enable rptun error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugRptunWarn = this.Config<bool>("DEBUG_RPTUN_WARN")
-                        .Prompt("Rptun Warnings Output")
-                        .Default(false)
-                        .Help("Enable rptun warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugRptunInfo = this.Config<bool>("DEBUG_RPTUN_INFO")
-                        .Prompt("Rptun Informational Output")
-                        .Default(false)
-                        .Help("Enable rptun informational output to SYSLOG.");
-                }
-            }
-
-            if (Symbols.Coresight.Value)
-            {
-                DebugCoresight = this.Config<bool>("DEBUG_CORESIGHT")
-                    .Prompt("Coresight Debug Features")
-                    .Default(false)
-                    .Help("Enable coresight debug features.");
-            }
-
-            if (DebugCoresight.Value)
-            {
-                if (DebugError.Value)
-                {
-                    DebugCoresightError = this.Config<bool>("DEBUG_CORESIGHT_ERROR")
-                        .Prompt("Coresight Error Output")
-                        .Default(false)
-                        .Help("Enable coresight driver error output to SYSLOG.");
-                }
-
-                if (DebugWarn.Value)
-                {
-                    DebugCoresightWarn = this.Config<bool>("DEBUG_CORESIGHT_WARN")
-                        .Prompt("Coresight Warnings Output")
-                        .Default(false)
-                        .Help("Enable coresight warning output to SYSLOG.");
-                }
-
-                if (DebugInfo.Value)
-                {
-                    DebugCoresightInfo = this.Config<bool>("DEBUG_CORESIGHT_INFO")
-                        .Prompt("Coresight Informational Output")
-                        .Default(false)
-                        .Help("Enable coresight driver informational output to SYSLOG.");
-                }
-            }
         }
 
         if (Symbols.ArchHaveDebug.Value)
@@ -3106,7 +1450,6 @@ internal sealed class NuttxTraceFsSupportMenu : Menu
 {
     public Config<bool> TraceLittlefsFs { get; private set; } = null!;
     public Config<bool> TraceRomfsFs { get; private set; } = null!;
-    public Config<bool> TraceRpmsgfsFs { get; private set; } = null!;
 
     internal NuttxTraceFsSupportMenu() : base("Trace Fs Support")
     {
@@ -3116,10 +1459,6 @@ internal sealed class NuttxTraceFsSupportMenu : Menu
 
         TraceRomfsFs = this.Config<bool>("TRACE_ROMFS_FS")
             .Prompt("Enable tracepoints in romfs")
-            .Default(false);
-
-        TraceRpmsgfsFs = this.Config<bool>("TRACE_RPMSGFS_FS")
-            .Prompt("Enable tracepoints in rpmsgfs")
             .Default(false);
     }
 }

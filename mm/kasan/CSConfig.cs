@@ -51,22 +51,11 @@ internal sealed class KasanMenu : Menu
                     .Help("KAsan based on software tags");
                 if (choice.Is(KAsanMode.SwTags))
                 {
-                    if (Symbols.ArchArm64.Value)
-                    {
-                        Symbols.Arm64Tbi.Value = true;
-                    }
                     Symbols.MmKasanInstrument.Value = true;
                 }
 
                 choice.Option(KAsanMode.HwTags, "MM_KASAN_HW_TAGS", "KAsan hardware tags")
                     .Help("KAsan based on hardware tags");
-                if (choice.Is(KAsanMode.HwTags))
-                {
-                    if (Symbols.ArchArm64.Value)
-                    {
-                        Symbols.Arm64Mte.Value = true;
-                    }
-                }
             });
 
             if (MmKasanInstrument.Value)

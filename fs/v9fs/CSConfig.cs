@@ -25,7 +25,7 @@ internal sealed class V9fsMenu : Menu
                 .Prompt("V9FS Default message max size")
                 .Default(65536);
 
-            if (Symbols.DriversVirtio.Value)
+            if (Symbols.DriversVirtio.Raw)
             {
                 V9fsVirtio9p = this.Config<bool>("V9FS_VIRTIO_9P")
                     .Prompt("Virtio 9P support")

@@ -575,44 +575,9 @@ internal sealed class MachineArchitectureSpecificSupportMenu : Menu
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Libs.Libc.Machine.Arm.ArmMenu>();
         }
 
-        if (Symbols.ArchArm64.Value)
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Libs.Libc.Machine.Arm64.Arm64Menu>();
-        }
-
-        if (Symbols.ArchRiscv.Value)
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Libs.Libc.Machine.RiscV.RiscVMenu>();
-        }
-
         if (Symbols.ArchSim.Value)
         {
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Libs.Libc.Machine.Sim.SimMenu>();
-        }
-
-        if (Symbols.ArchX86.Value)
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Libs.Libc.Machine.X86.X86Menu>();
-        }
-
-        if (Symbols.ArchX8664.Value)
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Libs.Libc.Machine.X8664.X8664Menu>();
-        }
-
-        if (Symbols.ArchXtensa.Value)
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Libs.Libc.Machine.Xtensa.XtensaMenu>();
-        }
-
-        if (Symbols.ArchRenesas.Value)
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Libs.Libc.Machine.Renesas.RenesasMenu>();
-        }
-
-        if (Symbols.ArchSparc.Value)
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Libs.Libc.Machine.Sparc.SparcMenu>();
         }
     }
 }

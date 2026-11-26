@@ -38,8 +38,106 @@ class ProductScope:
         return any(match(parts, PurePosixPath(p).parts) for p in self.paths)
 
 
-def project(parsed, scope, declarations, false_condition):
+def simplify_condition(parts, blocked, *, allow_partial_or=False):
+    """Evaluate blocked symbols as false; return ('keep', parts), ('true', None), ('false', None), or ('ambiguous', None)."""
+    if not parts or not blocked.intersection(parts):
+        return "keep", parts
+    pos = 0
+    rels = ("=", "!=", "<", "<=", ">", ">=")
+
+    def wrap(toks, prec, needed):
+        return toks if prec >= needed else ["(", *toks, ")"]
+
+    def parse_or():
+        nonlocal pos
+        left = parse_and()
+        while pos < len(parts) and parts[pos] == "||":
+            pos += 1
+            right = parse_and()
+            if left == ("const", True, 5) or right == ("const", True, 5):
+                left = ("const", True, 5)
+            elif left[0] == "ambiguous" or right[0] == "ambiguous":
+                left = ("ambiguous", None, 0)
+            elif left[0] == "const" and right[0] == "const":
+                left = ("const", left[1] or right[1], 5)
+            elif left == ("const", False, 5):
+                left = right if allow_partial_or else ("ambiguous", None, 0)
+            elif right == ("const", False, 5):
+                left = left if allow_partial_or else ("ambiguous", None, 0)
+            else:
+                left = ("expr", [*wrap(left[1], left[2], 1), "||", *wrap(right[1], right[2], 1)], 1)
+        return left
+
+    def parse_and():
+        nonlocal pos
+        left = parse_not()
+        while pos < len(parts) and parts[pos] == "&&":
+            pos += 1
+            right = parse_not()
+            if left == ("const", False, 5) or right == ("const", False, 5):
+                left = ("const", False, 5)
+            elif left[0] == "ambiguous" or right[0] == "ambiguous":
+                left = ("ambiguous", None, 0)
+            elif left == ("const", True, 5):
+                left = right
+            elif right == ("const", True, 5):
+                pass
+            else:
+                left = ("expr", [*wrap(left[1], left[2], 2), "&&", *wrap(right[1], right[2], 2)], 2)
+        return left
+
+    def parse_not():
+        nonlocal pos
+        if pos < len(parts) and parts[pos] == "!":
+            pos += 1
+            child = parse_not()
+            if child[0] == "ambiguous":
+                return child
+            if child[0] == "const":
+                return ("const", not child[1], 5)
+            return ("expr", ["!", *wrap(child[1], child[2], 3)], 3)
+        return parse_rel()
+
+    def parse_rel():
+        nonlocal pos
+        left = parse_atom()
+        if pos < len(parts) and parts[pos] in rels:
+            op = parts[pos]
+            pos += 1
+            right = parse_atom()
+            if left[0] != "expr" or right[0] != "expr":
+                return ("ambiguous", None, 0)
+            return ("expr", [*left[1], op, *right[1]], 4)
+        return left
+
+    def parse_atom():
+        nonlocal pos
+        if pos >= len(parts):
+            return ("ambiguous", None, 0)
+        tok = parts[pos]
+        if tok == "(":
+            pos += 1
+            inner = parse_or()
+            if pos >= len(parts) or parts[pos] != ")":
+                return ("ambiguous", None, 0)
+            pos += 1
+            return inner
+        if tok in ("!", "&&", "||", *rels, ")"):
+            return ("ambiguous", None, 0)
+        pos += 1
+        return ("const", False, 5) if tok in blocked else ("expr", [tok], 5)
+
+    res = parse_or()
+    if pos != len(parts) or res[0] == "ambiguous":
+        return "ambiguous", None
+    if res[0] == "const":
+        return ("true" if res[1] else "false"), None
+    return "keep", res[1]
+
+
+def project(parsed, scope, declarations, make_expression):
     """Remove entire declarations, edges and owned properties; never edit input files."""
+    false_condition = make_expression(["n"])
     excluded = {p for p in parsed if scope.excludes(p)}
     if "nuttx/Kconfig" in excluded:
         raise ValueError("The product scope excludes nuttx/Kconfig, the required root module")
@@ -66,9 +164,9 @@ def project(parsed, scope, declarations, false_condition):
                 for node in items:
                     name = json.loads(node.args["text"]) if node.kind in ("config", "menuconfig") else None
                     off = parent_off or name in scope.symbols[path]
-                    if node.kind == "if" and len(node.args["condition"].parts) == 1 and node.args["condition"].parts[0] in blocked:
+                    if node.kind == "if" and simplify_condition(node.args["condition"].parts, blocked)[0] == "false":
                         off = True
-                    if any(key == "depends" and len(a["condition"].parts) == 1 and a["condition"].parts[0] in blocked
+                    if any(key == "depends" and simplify_condition(a["condition"].parts, blocked)[0] == "false"
                            for _, key, a in node.properties):
                         off = True
                     if off and name:
@@ -82,25 +180,34 @@ def project(parsed, scope, declarations, false_condition):
         shared = path in scope.symbols
         nodes, _ = declarations(rows)
 
-        def disabled(expr, line):
+        def eval_cond(expr, line, *, allow_partial_or=False):
             if not shared or expr is None:
-                return False
-            found = blocked.intersection(expr.parts)
-            if not found:
-                return False
-            if len(expr.parts) == 1:
-                return True
-            raise ValueError(f"{path}:{line}: product scope needs review for compound expression containing "
-                             f"{', '.join(sorted(found))}: {' '.join(expr.parts)}")
+                return "keep", expr
+            state, new_parts = simplify_condition(expr.parts, blocked, allow_partial_or=allow_partial_or)
+            if state == "ambiguous":
+                found = blocked.intersection(expr.parts)
+                raise ValueError(f"{path}:{line}: product scope needs review for compound expression containing "
+                                 f"{', '.join(sorted(found))}: {' '.join(expr.parts)}")
+            if state == "keep" and tuple(new_parts) != tuple(expr.parts):
+                return "keep", make_expression(new_parts)
+            return state, expr
 
         def flatten(items):
             result = []
             for node in items:
-                args = node.args
+                args = dict(node.args)
                 if (path, node.line) in dropped:
                     continue
-                if node.kind == "if" and disabled(args["condition"], node.line):
-                    continue
+                if node.kind == "if":
+                    state, cond = eval_cond(args["condition"], node.line)
+                    if state == "false":
+                        continue
+                    if state == "true":
+                        result.extend(flatten(node.children))
+                        continue
+                    if cond is not args["condition"]:
+                        args["condition"] = cond
+                        args["text"] = json.dumps(" ".join(cond.parts))
                 if node.kind in ("source", "rsource", "osource", "orsource"):
                     target = json.loads(args["text"])
                     if target.startswith("$APPSDIR/"):
@@ -111,25 +218,52 @@ def project(parsed, scope, declarations, false_condition):
                         target = "nuttx/" + target
                     if scope.excludes(target):
                         continue
-                if any(k == "depends" and disabled(a["condition"], line) for line, k, a in node.properties):
-                    continue
                 props = []
+                drop_node = False
+                is_flag = any(pk in ("bool", "boolean", "tristate", "def_bool", "def_tristate")
+                              for _, pk, _ in node.properties)
                 for line, k, a in node.properties:
-                    if shared and k in ("select", "imply") and json.loads(a["text"]) in blocked:
+                    if k == "depends":
+                        state, cond = eval_cond(a["condition"], line)
+                        if state == "false":
+                            drop_node = True
+                            break
+                        if state == "true":
+                            continue
+                        if cond is not a["condition"]:
+                            a = {**a, "condition": cond, "text": json.dumps(" ".join(cond.parts))}
+                        props.append((line, k, a))
                         continue
-                    if shared and k == "default" and node.kind == "choice" and json.loads(a["text"]) in blocked:
+                    if k in ("select", "imply") and json.loads(a["text"]) in blocked:
                         continue
-                    if disabled(a.get("condition"), line):
+                    if k == "default" and node.kind == "choice" and json.loads(a["text"]) in blocked:
+                        continue
+                    state, cond = eval_cond(a.get("condition"), line,
+                                            allow_partial_or=k in ("default", "def_bool", "def_tristate", "select", "imply"))
+                    if state == "false":
                         if k in ("visible", "prompt", "bool", "boolean", "int", "hex", "string", "tristate",
                                  "def_bool", "def_tristate"):
                             # Visibility alone must never turn a surviving item into an unconditional option.
                             props.append((line, k, {**a, "condition": false_condition}))
                         continue
+                    if state == "true":
+                        a = {key: val for key, val in a.items() if key != "condition"}
+                    elif cond is not a.get("condition"):
+                        a = {**a, "condition": cond}
+                    if shared and is_flag and k in ("default", "def_bool", "def_tristate") and "value" in a and blocked.intersection(a["value"].parts):
+                        vstate, vparts = simplify_condition(a["value"].parts, blocked, allow_partial_or=True)
+                        if vstate in ("true", "false"):
+                            lit = "y" if vstate == "true" else "n"
+                            a = {**a, "value": make_expression([lit]), "text": json.dumps(lit)}
+                        elif vstate == "keep":
+                            a = {**a, "value": make_expression(vparts), "text": json.dumps(" ".join(vparts))}
                     if shared:
                         for key in ("value", "upper"):
                             if key in a and blocked.intersection(a[key].parts):
                                 raise ValueError(f"{path}:{line}: retained {k} uses excluded value: {' '.join(a[key].parts)}")
                     props.append((line, k, a))
+                if drop_node:
+                    continue
                 children = flatten(node.children)
                 if node.children and not children:
                     continue

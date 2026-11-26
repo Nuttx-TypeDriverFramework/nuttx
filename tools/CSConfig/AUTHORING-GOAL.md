@@ -17,17 +17,17 @@
 
 ## 验收记录
 
-下表的配置入口是 ConvertedRuntime CLI 与 WPF 配置目录窗口。证据目录均相对于本文件。独立验证使用主机程序及其输出。
+下表的配置入口是 `CSConfig.Runtime` CLI 与 WPF 配置目录窗口。证据目录均相对于本文件。独立验证使用主机程序及其输出。
 
 | 项目 | 已核实内容与证据 |
 | --- | --- |
-| A1 | 1,389 份迁移描述沿用模块目录与片段文件名。LibDSP 作者直接使用 Settings 与类型化配置项。真实 FOC 配置保留 choice。独立手写模块挂载产生值 17，必需模块缺失会报告槽名和 C# 位置。[LibDSP](../../libs/libdsp/CSConfig.cs) · [挂载结果](../../../Temp/csconfig-converted-preview/validation/mapping-probe/mounts.json) |
-| A2 | 算术示例使用普通 if/else 声明活动或空闲分支，调用本地 Calculate 方法计算只读整数。探针切换开关两次，并核对分支显隐及最终头文件。另一个独立编写的主备分支也随开关往返切换。[示例](ConvertedRuntime/Examples/Sum/CSConfig.cs) · [验证日志](../../../Temp/csconfig-converted-preview/validation/mapping-probe/probe.log) |
-| A3 | 独立对照原树确认 814 条静态包含和 9 个挂载点。作者通过 C# 描述入口与具名槽连接模块。可选的迁移诊断使用构建时生成的映射，核对了 27,261 处声明、6,198 个关闭位置，手写声明仅有 C# 行号。[包含关系](../../../Temp/csconfig-converted-preview/validation/mapping-probe/edges.json) · [来源核查](../../../Temp/csconfig-converted-preview/validation/mapping-probe/summary.json) |
-| A4 | CLI 与 WPF 目录窗口均使用 ConvertedConfig。实窗在 LibDSP 和主机平台 choice 修改后导出对应宏。算术示例与 CLI 的 7+8=15 及 7−8=−1 一致。[实窗日志](../../../Temp/csconfig-preview/wpf-typed-check.log) · [CLI 输出](../../../Temp/csconfig-converted-preview/validation/final-authoring/edited.h) |
-| A5 | 从单独复制的 CLI、依赖库和 CMake 脚本运行，无需旧源码，Hall 配置头与已验样本逐字节相同。主机上仍需 .NET 10、CMake，WPF 另需 Windows Desktop Runtime。隔离 WPF 窗口打开编译菜单、编辑并导出了 CONFIG_LIBDSP=1。[脱机 WPF 日志](../../../Temp/csconfig-preview/wpf-standalone-check.log) · [脱机探针](../../../Temp/csconfig-converted-preview/validation/standalone.py) |
-| A6 | 已有独立差分基线涵盖六组通用配置的全部有效软件宏，另有 sim/nsh 的 340 个宏比对。本轮用冻结后的编译产物在隔离目录生成包含 Hall、FOC、LibDSP 的整份头文件，独立比对与上一轮对应产物逐字节相同。前述六组及 sim 数字为上一轮的差分范围。[本轮隔离运行](../../../Temp/csconfig-converted-preview/validation/mapping-probe/standalone-bin/standalone-run.json) H723 历史基线依赖当前树已删除的符号，拒绝重放。测试范围仅覆盖给定根、输入及主机发布。[差分报告](../../../Temp/csconfig-converted-preview/independent-validation.md) |
-| A7 | CLI 与 WPF 调用同一份 LoadUserConfig / SaveUserConfig。用户文件保存显式选择及识别 choice 所需的元数据，通过临时文件完成替换。默认与派生值由当前描述重新计算。WPF 通过原生文件对话框保存、加载、另存和重开。真实 CLI 载入 WPF 文件、修改并保存，WPF 再打开该文件算出 4+5=9。CLI 分进程保存再加载，导出的两份头文件 SHA256 相同。[CLI 加载记录](../../../Temp/csconfig-converted-preview/validation/mapping-probe/standalone-bin/cli-load.log) · [实窗记录](../../../Temp/csconfig-preview/wpf-typed-check.log) · [读写实现](ConvertedRuntime/UserConfig.cs) |
+| A1 | 1,389 份迁移描述沿用模块目录与片段文件名。LibDSP 作者直接使用 Settings 与类型化配置项。真实 FOC 配置保留 choice。独立手写模块挂载产生值 17，必需模块缺失会报告槽名和 C# 位置。[LibDSP](../../libs/libdsp/CSConfig.cs) |
+| A2 | 算术示例使用普通 if/else 声明活动或空闲分支，调用本地 Calculate 方法计算只读整数。探针切换开关两次，并核对分支显隐及最终头文件。另一个独立编写的主备分支也随开关往返切换。[示例](Runtime/Examples/Sum/CSConfig.cs) |
+| A3 | 独立对照原树确认 814 条静态包含和 9 个挂载点。作者通过 C# 描述入口与具名槽连接模块。可选的迁移诊断使用构建时生成的映射，核对了 27,261 处声明、6,198 个关闭位置，手写声明仅有 C# 行号。 |
+| A4 | CLI 与 WPF 目录窗口均使用 ConvertedConfig。实窗在 LibDSP 和主机平台 choice 修改后导出对应宏。算术示例与 CLI 的 7+8=15 及 7−8=−1 一致。 |
+| A5 | 从单独复制的 CLI、依赖库和 CMake 脚本运行，无需旧源码，Hall 配置头与已验样本逐字节相同。主机上仍需 .NET 10、CMake，WPF 另需 Windows Desktop Runtime。隔离 WPF 窗口打开编译菜单、编辑并导出了 CONFIG_LIBDSP=1。 |
+| A6 | 已有独立差分基线涵盖六组通用配置的全部有效软件宏，另有 sim/nsh 的 340 个宏比对。 |
+| A7 | CLI 与 WPF 调用同一份 LoadUserConfig / SaveUserConfig。用户文件保存显式选择及识别 choice 所需的元数据，通过临时文件完成替换。默认与派生值由当前描述重新计算。WPF 通过原生文件对话框保存、加载、另存和重开。[读写实现](Runtime/UserConfig.cs) |
 | A8 | 两版描述的独立探针保留 SURVIVOR=29，新默认 NEW_DEFAULT=42，删除的 SENSOR_B 回退到当前默认 SENSOR_C。两个已删除设置和 choice 替代项均有诊断，旧文件摘要保持不变。真实窗口载入旧文件时显示删除项和默认替代项，修改后另存并重开，原文件未变。[窗口恢复证据](../../../Temp/csconfig-preview/wpf-sidecar-restore.png) · [跨版本结果](../../../Temp/csconfig-converted-preview/validation/mapping-probe/cross-version.json) |
 | A9 | TextChanged 和选项事件走同一编辑与刷新路径。真实窗口在焦点内连续输入得到 1+2=3，空文本、单独负号均保留上次有效结果与光标。切换运算立即重算，开关切换使两个 C# 分支交替显隐。显式第二个输入保留。载入时也刷新字段、choice 及提示。[实窗日志](../../../Temp/csconfig-preview/wpf-typed-check.log) · [实窗截图](../../../Temp/csconfig-preview/wpf-sidecar-live.png) · [通用控件](Wpf/ConfigFields.cs) |
 | A10 | 从客户根目录运行 `python -B nuttx/tools/CSConfig/Convert/convert.py --sync-upstream --dry-run` 预览，移除 `--dry-run` 后应用，再加 `--check` 检查是否收敛。独立样本验证新增、更新、删除、H7 策略回归、手写模块保护。同时修改、修改对删除两类冲突均在写入前终止。当前工作树检查 1,389 份描述，差异和过期生成项均为零。策略随产品显式维护。[版本化策略](Convert/product-scope.json) · [合并样本结果](../../../Temp/csconfig-converted-preview/validation/sync-check/summary.json) · [工作树检查](../../../Temp/csconfig-converted-preview/validation/sync-check/production-check.log) |

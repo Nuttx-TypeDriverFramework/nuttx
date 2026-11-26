@@ -1,33 +1,10 @@
-using System.Globalization;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
-using System.Windows.Data;
 using System.Windows.Media;
 using CSConfig.Runtime;
-using CSConfig.AuthoringDemo;
 
 namespace Nuttx.CSConfig.Wpf;
-
-public sealed class CatalogVisibility : IMultiValueConverter
-{
-    public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture)
-        => values.Length >= 2 && values[0] is CatalogEntry item && item.InSelectedBranch && (values[1] is true || Visible(item))
-            ? Visibility.Visible : Visibility.Collapsed;
-    internal static bool Visible(CatalogEntry item) => item.Node?.Visible ?? item.Children.Any(Visible);
-    public object[] ConvertBack(object value, Type[] types, object parameter, CultureInfo culture) => throw new NotSupportedException();
-}
-
-public sealed class CatalogChildren : IMultiValueConverter
-{
-    public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture)
-    {
-        if (values[0] is not CatalogEntry entry) return Array.Empty<CatalogEntry>();
-        return entry.VisibleChildren();
-    }
-
-    public object[] ConvertBack(object value, Type[] types, object parameter, CultureInfo culture) => throw new NotSupportedException();
-}
 
 public sealed class ConfigFields : StackPanel
 {
@@ -45,6 +22,7 @@ public sealed class ConfigFields : StackPanel
     private Row? row;
     private MenuSession? session;
     private bool rendering;
+    private bool editingText;
     public string? ValidationMessage => row is { Invalid: true } && session?.Find(row.Node.SessionKey) is { IsVisible: true, IsReadOnly: false } ? row.Error.Text : null;
     public bool Valid => ValidationMessage is null;
 
@@ -55,7 +33,7 @@ public sealed class ConfigFields : StackPanel
         if (row != null && ReferenceEquals(row.Node, selected) && row.Kind == field?.Kind) return;
         row = null;
         Children.Clear();
-        if (selected == null || field == null || selected.Kind == "menu") return;
+        if (selected == null || field == null || selected.Kind is "menu" or "comment") return;
         var node = selected;
         rendering = true;
         var panel = new StackPanel { Margin = new Thickness(0, 4, 0, 8) };
@@ -95,7 +73,9 @@ public sealed class ConfigFields : StackPanel
             input.TextChanged += (_, _) =>
             {
                 if (rendering) return;
-                update(node, input.Text);
+                editingText = true;
+                try { update(node, input.Text); }
+                finally { editingText = false; }
                 input.BorderBrush = bound.Invalid ? Brushes.Firebrick : SystemColors.ControlDarkBrush;
             };
         row = bound;
@@ -141,7 +121,7 @@ public sealed class ConfigFields : StackPanel
                 combo.SelectedItem = selected;
                 combo.IsEnabled = !state.IsReadOnly && combo.Items.Count > 0;
             }
-            else if (row.Editor is TextBox field && !field.IsKeyboardFocused && !row.Invalid && field.Text != value)
+            else if (row.Editor is TextBox field && !editingText && !field.IsKeyboardFocused && !row.Invalid && field.Text != value)
                 field.Text = value;
         }
         finally { rendering = false; }

@@ -1,9 +1,15 @@
+using System.Runtime.InteropServices;
 using System.Windows.Automation;
 using System.Windows.Controls;
 
 internal static class FileDialogChecks
 {
-    public static void Choose(Control control, string title, string file)
+    private const uint BmClick = 0x00F5;
+
+    [DllImport("user32.dll")]
+    private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    public static void Choose(Control control, string title, string? file, bool messageOnly = false)
     {
         var owner = new System.Windows.Interop.WindowInteropHelper(System.Windows.Window.GetWindow(control)).Handle;
         var driver = Task.Run(() =>
@@ -21,6 +27,11 @@ internal static class FileDialogChecks
             if (dialog == null) throw new TimeoutException(title);
             try
             {
+                if (messageOnly)
+                {
+                    ((WindowPattern)dialog.GetCurrentPattern(WindowPattern.Pattern)).Close();
+                    return;
+                }
                 AutomationElement? field = null;
                 while (field == null && DateTime.UtcNow < deadline)
                 {
@@ -32,11 +43,15 @@ internal static class FileDialogChecks
                     if (field == null) Thread.Sleep(50);
                 }
                 if (field == null) throw new TimeoutException(title + " filename field");
-                ((ValuePattern)field.GetCurrentPattern(ValuePattern.Pattern)).SetValue(file);
+                if (file != null) ((ValuePattern)field.GetCurrentPattern(ValuePattern.Pattern)).SetValue(file);
                 var ok = dialog.FindFirst(TreeScope.Descendants, new AndCondition(
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
-                    new PropertyCondition(AutomationElement.AutomationIdProperty, "1")));
-                ((InvokePattern)ok.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+                    new PropertyCondition(AutomationElement.AutomationIdProperty, file != null ? "1" : "2")))
+                    ?? throw new TimeoutException(title + " confirm button");
+                if (ok.Current.NativeWindowHandle != 0)
+                    PostMessage(new IntPtr(ok.Current.NativeWindowHandle), BmClick, IntPtr.Zero, IntPtr.Zero);
+                else
+                    ((InvokePattern)ok.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
             }
             catch
             {
@@ -44,7 +59,9 @@ internal static class FileDialogChecks
                 throw;
             }
         });
-        control.RaiseEvent(new System.Windows.RoutedEventArgs(control is MenuItem ? MenuItem.ClickEvent : Button.ClickEvent));
+        if (control is Button { Command: not null } button)
+            ((System.Windows.Input.RoutedCommand)button.Command).Execute(button.CommandParameter, button);
+        else control.RaiseEvent(new System.Windows.RoutedEventArgs(control is MenuItem ? MenuItem.ClickEvent : Button.ClickEvent));
         driver.GetAwaiter().GetResult();
     }
 }

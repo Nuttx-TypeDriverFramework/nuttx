@@ -1,8 +1,13 @@
+using System.CommandLine;
 using System.ComponentModel;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Threading;
 using CSConfig.Runtime;
 using Microsoft.Win32;
 
@@ -10,8 +15,12 @@ namespace Nuttx.CSConfig.Wpf;
 
 public sealed record CatalogEntry(string Title, ConfigNode? Node, string? Source, IReadOnlyList<CatalogEntry> Children)
 {
+    public CatalogEntry? Parent { get; internal set; }
     public IReadOnlyList<ConfigNode> OptionAncestors { get; init; } = [];
+    public bool IsComment => Node?.Kind == "comment";
     public bool InSelectedBranch => OptionAncestors.All(option => option.ChoiceGroup?.Value == option.OptionOwner);
+    internal bool CachedVisible;
+    internal bool CachedHasChildren;
     private string? visibleOption;
     private IReadOnlyList<CatalogEntry>? optionChildren;
 
@@ -27,12 +36,27 @@ public sealed record CatalogEntry(string Title, ConfigNode? Node, string? Source
     }
 
     public bool IsExpanded { get; set; }
-    public bool IsSelected { get; set; }
 
     public bool Matches(string query) => Title.Contains(query, StringComparison.OrdinalIgnoreCase)
         || (Source?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false)
         || Node?.Options.Any(option => (option.Name?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false)
             || option.Prompt.Contains(query, StringComparison.OrdinalIgnoreCase)) == true;
+}
+
+public sealed class CatalogRow
+{
+    public required CatalogEntry Entry { get; init; }
+    public CatalogRow? ParentRow { get; init; }
+    public ConfigNode? Node => Entry.Node;
+    public string Title => Entry.Title;
+    public string? Source => Entry.Source;
+    public int Depth { get; init; }
+    public Thickness IndentMargin => new(Depth * 18, 0, 0, 0);
+    public bool HasChildren { get; init; }
+    public bool IsExpanded => Entry.IsExpanded;
+    public Visibility ExpanderVisibility => HasChildren ? Visibility.Visible : Visibility.Hidden;
+    public string Glyph => Entry.IsExpanded ? "▾" : "▸";
+    public bool IsComment => Entry.IsComment;
 }
 
 public partial class CatalogWindow : Window
@@ -42,20 +66,27 @@ public partial class CatalogWindow : Window
     private string? baseline;
     private string? lastExport;
     private string? selectionPath;
-    private const string ChoicesFilter = "CSConfig 选择文件 (*.json)|*.json";
+    private const string ChoicesFilter = "CSConfig 配置文件 (*.csconfig)|*.csconfig";
     private bool modified;
     private bool loading;
     private bool replacingTree;
     private bool example;
     private CatalogEntry[] menus = [];
+    private CatalogEntry[] unreachableRoots = [];
     private CatalogEntry[] items = [];
     private CatalogEntry[] files = [];
+    private CatalogRow[] currentRows = [];
     private CatalogEntry? detail;
     private ConfigNode? sourceNode;
 
     private ConfigWorkspace? workspace;
     private readonly bool demo;
     private readonly string[] arguments;
+    private DispatcherTimer? copyFeedbackTimer;
+    public string LastCopiedText { get; private set; } = "";
+    public IReadOnlyList<CatalogEntry> RootMenus => menus;
+    public IReadOnlyList<CatalogRow> VisibleRows => currentRows;
+    public bool IsEntryVisible(CatalogEntry entry) => entry.CachedVisible;
 
     public CatalogWindow() : this(Environment.GetCommandLineArgs().Skip(1).ToArray()) { }
 
@@ -76,23 +107,98 @@ public partial class CatalogWindow : Window
             for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
                 if (File.Exists(Path.Combine(dir.FullName, "nuttx", "CSConfig.cs"))) { customerRoot = dir.FullName; break; }
             await LoadConfig(null);
+            return;
         }
-        else if (arguments is ["--build-dir", var directory])
-            await LoadWorkspace(directory);
-        else if (arguments.Length != 0)
-            Status.Text = "用法：CSConfig.Wpf.exe [--build-dir <build目录>]";
+
+        if (arguments.Length == 0)
+            return;
+
+        var workspaceOpt = new Option<string?>("--workspace", "-w") { Description = "打开已初始化的 CSConfig 工作区目录。" };
+        var openFileOpt = new Option<string?>("--open-file", "-f") { Description = "打开已保存的 .csconfig 配置文件。" };
+        var fileArg = new Argument<string?>("file")
+        {
+            Description = "要打开的 .csconfig 配置文件路径。",
+            Arity = ArgumentArity.ZeroOrOne
+        };
+        var rootCmd = new RootCommand("CSConfig 图形化配置编辑器") { workspaceOpt, openFileOpt, fileArg };
+        var parseResult = rootCmd.Parse(arguments);
+        if (parseResult.Errors.Count > 0)
+        {
+            Status.Text = "用法：CSConfig.Wpf.exe [<文件.csconfig>] | --open-file <文件.csconfig> | --workspace <目录>。";
+            return;
+        }
+
+        string? wsDir = parseResult.GetValue(workspaceOpt);
+        string? explicitFile = parseResult.GetValue(openFileOpt);
+        string? positionalFile = parseResult.GetValue(fileArg);
+        string? targetFile = explicitFile ?? positionalFile;
+        if ((wsDir != null && targetFile != null) || (explicitFile != null && positionalFile != null))
+        {
+            Status.Text = "用法：请仅指定 --workspace <目录> 或 --open-file <文件.csconfig> 之一。";
+            return;
+        }
+
+        if (wsDir != null)
+        {
+            string product = Path.Combine(wsDir, "product.csconfig");
+            await LoadConfig(null, buildDirectory: wsDir, userFile: File.Exists(product) ? product : null);
+        }
+        else if (targetFile != null)
+        {
+            await OpenFile(targetFile);
+        }
     }
 
-    private async void OpenWorkspace(object sender, RoutedEventArgs e)
+    private void CanOpenDocument(object sender, CanExecuteRoutedEventArgs e) => e.CanExecute = !loading && !demo;
+
+    private async void OpenDocument(object sender, ExecutedRoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog { Title = "打开配置文件", Filter = ChoicesFilter, DefaultExt = ".csconfig",
+            InitialDirectory = Path.GetDirectoryName(selectionPath) ?? "" };
+        if (dialog.ShowDialog(this) == true) await OpenFile(dialog.FileName);
+    }
+
+    private string? ChooseWorkspace()
     {
         var dialog = new OpenFolderDialog { Title = "选择已初始化的 build 目录" };
-        if (dialog.ShowDialog(this) == true) await LoadWorkspace(dialog.FolderName);
+        return dialog.ShowDialog(this) == true ? dialog.FolderName : null;
     }
 
-    private async Task LoadWorkspace(string directory)
+    private async Task OpenFile(string file)
     {
-        if (loading || !MayDiscard()) return;
-        await LoadConfig(null, buildDirectory: directory);
+        try
+        {
+            ConvertedConfig.ValidateUserFilePath(file);
+            file = Path.GetFullPath(file);
+            if (!File.Exists(file)) throw new FileNotFoundException("找不到配置文件", file);
+            if (MayDiscard()) await LoadConfig(null, userFile: file);
+        }
+        catch (Exception ex) { ReportLoadError($"{file} · {ex.Message}"); }
+    }
+
+    private async void RetrySnapshot(object sender, RoutedEventArgs e)
+    {
+        if (selectionPath != null) await OpenFile(selectionPath);
+    }
+
+    private async void NewDocument(object sender, RoutedEventArgs e)
+    {
+        if (ChooseWorkspace() is string directory && MayDiscard())
+            await LoadConfig(null, buildDirectory: directory, newDocument: true);
+    }
+
+    private void ReportLoadError(string message)
+    {
+        if (config == null)
+        {
+            Status.Foreground = Brushes.Firebrick;
+            Status.Text = $"配置加载失败：{message}";
+        }
+        else
+        {
+            UpdateStatus();
+            MessageBox.Show(this, message, "配置加载失败", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
     }
 
     private void ChooseSourceRoot(object sender, RoutedEventArgs e)
@@ -103,7 +209,7 @@ public partial class CatalogWindow : Window
         Show(detail);
     }
 
-    private async Task LoadConfig(string? path, bool loadExample = false, string? buildDirectory = null)
+    private async Task LoadConfig(string? path, bool loadExample = false, string? buildDirectory = null, string? userFile = null, bool newDocument = false)
     {
         if (loading) return;
         loading = true;
@@ -115,10 +221,10 @@ public partial class CatalogWindow : Window
             IReadOnlyList<string> warnings = [];
             var next = await Task.Run(() =>
             {
-                if (buildDirectory == null)
+                if (buildDirectory == null && userFile == null)
                     return loadExample ? ConvertedConfig.LoadAuthoringExample() : ConvertedConfig.Load(baselinePath: path);
-                nextWorkspace = ConfigWorkspace.Open(buildDirectory);
-                return nextWorkspace.LoadModel(out warnings);
+                nextWorkspace = buildDirectory != null ? ConfigWorkspace.Open(buildDirectory) : ConfigWorkspace.OpenForUserFile(userFile!);
+                return nextWorkspace.LoadModel(out warnings, userFile, loadDefaultUserFile: false);
             });
             workspace = nextWorkspace;
             if (workspace != null) customerRoot = workspace.SourceRoot;
@@ -129,37 +235,94 @@ public partial class CatalogWindow : Window
             example = loadExample;
             ExampleButton.Content = example ? "返回 NuttX 配置" : "C# 计算示例";
             BaselineButton.IsEnabled = !example;
-            Search.Clear();
+            replacingTree = true;
+            try { Search.Clear(); }
+            finally { replacingTree = false; }
             baseline = path;
-            selectionPath = workspace?.UserFile;
+            selectionPath = newDocument ? null : userFile ?? workspace?.UserFile;
+            SnapshotPanel.Visibility = Visibility.Collapsed;
+            SnapshotGrid.ItemsSource = null;
             ShowWarnings(warnings);
             Welcome.Visibility = Visibility.Collapsed;
-            Editor.Visibility = ExportButton.Visibility = Visibility.Visible;
+            Editor.Visibility = Visibility.Visible;
+            ExportButton.Visibility = workspace == null ? Visibility.Visible : Visibility.Collapsed;
             ExampleButton.Visibility = demo ? Visibility.Visible : Visibility.Collapsed;
-            WorkspaceButton.Visibility = WorkspaceSaveButton.Visibility = workspace == null ? Visibility.Collapsed : Visibility.Visible;
+            WorkspaceButton.Visibility = WorkspaceSaveButton.Visibility = WorkspaceSaveAsButton.Visibility = workspace == null ? Visibility.Collapsed : Visibility.Visible;
             lastExport = null;
             modified = false;
-            ExportButton.IsEnabled = true;
-            ExportButton.Content = workspace == null ? "导出 config.h…" : $"导出 {Path.GetFileName(workspace.HeaderFile)}…";
+            ExportButton.IsEnabled = workspace == null;
+            ExportButton.Content = "导出 config.h…";
             SourcePanel.IsExpanded = false;
             Filter();
             UpdateRuntimeStatus();
             if (example && menus.Length > 0)
             {
-                Tree.UpdateLayout();
-                if (Tree.ItemContainerGenerator.ContainerFromItem(menus[0]) is TreeViewItem branch)
-                {
-                    branch.IsExpanded = true;
-                    branch.IsSelected = true;
-                }
+                menus[0].IsExpanded = true;
+                RebuildRows(selectEntry: menus[0], preserveScroll: false, forceReplace: true);
+                Show(menus[0]);
             }
         }
         catch (Exception ex)
         {
-            Status.Foreground = System.Windows.Media.Brushes.Firebrick;
-            Status.Text = $"配置加载失败：{ex.Message}";
+            if (userFile == null) ReportLoadError(ex.Message);
+            else
+            {
+                try
+                {
+                    var snapshot = await Task.Run(() => ConvertedConfig.ReadSnapshot(userFile));
+                    ShowSnapshot(userFile, snapshot, ex.Message);
+                }
+                catch (Exception readError) { ReportLoadError(readError.Message); }
+            }
         }
-        finally { IsEnabled = true; loading = false; }
+        finally
+        {
+            loading = false;
+            IsEnabled = true;
+            CommandManager.InvalidateRequerySuggested();
+        }
+    }
+
+    private sealed record SnapshotRow(string Name, string? UserValue, string? EffectiveValue, string Origin, string Reasons);
+
+    private void ShowSnapshot(string path, ConvertedConfig.SnapshotFile snapshot, string issue)
+    {
+        if (config != null) config.Session.Changed -= ModelChanged;
+        config = null;
+        workspace = null;
+        modified = false;
+        menus = unreachableRoots = items = files = [];
+        currentRows = [];
+        Tree.ItemsSource = null;
+        Show(null);
+        selectionPath = path;
+        Welcome.Visibility = Editor.Visibility = ExportButton.Visibility = Visibility.Collapsed;
+        WorkspaceSaveButton.Visibility = WorkspaceSaveAsButton.Visibility = RestorePanel.Visibility = Visibility.Collapsed;
+        WorkspaceButton.Visibility = SnapshotPanel.Visibility = Visibility.Visible;
+        SnapshotIssue.Text = snapshot.Project is { } project
+            ? $"{issue}\n所需内核 {project.Kernel}，apps {project.Apps}，板配置 {project.Board.Module}/{project.Board.Name}:{project.Board.Config}" +
+              string.Concat(project.Modules.Select(module => $"\n模块包 {module}")) +
+              string.Concat((project.Features ?? []).Select(feature => $"\n功能 {feature.Module}/{feature.Name}")) +
+              "\n请用 ProjectInit/project.py register <包根目录> 注册所需版本，然后点击“重试自动恢复”。"
+            : "此快照未记录项目身份。请在原注册项目中重新生成带身份的配置文件。";
+        Status.Foreground = Brushes.DarkSlateGray;
+        Status.Text = $"只读快照    ·    {snapshot.Profile}    ·    {path}";
+        SnapshotSearch.Clear();
+        var rows = snapshot.Symbols.Select(pair => new SnapshotRow(pair.Key, pair.Value.UserValue ?? "（未指定）",
+            pair.Value.EffectiveValue, pair.Value.Origin, string.Join(Environment.NewLine,
+                (pair.Value.Reasons ?? []).Select(reason => $"{string.Join(", ", reason.Inputs)}  {reason.Location}"))));
+        SnapshotGrid.ItemsSource = rows.ToArray();
+        RuntimeUpdate.Text = $"已保存 {snapshot.Symbols.Count:N0} 个配置项";
+        RuntimeUpdate.ToolTip = null;
+    }
+
+    private void SnapshotSearchChanged(object sender, TextChangedEventArgs e)
+    {
+        if (SnapshotGrid?.ItemsSource == null) return;
+        string query = SnapshotSearch.Text.Trim();
+        SnapshotGrid.Items.Filter = query.Length == 0 ? null : item => item is SnapshotRow row &&
+            (row.Name.Contains(query, StringComparison.OrdinalIgnoreCase) || row.Origin.Contains(query, StringComparison.OrdinalIgnoreCase)
+            || row.Reasons.Contains(query, StringComparison.OrdinalIgnoreCase));
     }
 
     private long structureVersion;
@@ -168,15 +331,20 @@ public partial class CatalogWindow : Window
     {
         structureVersion = next.StructureVersion;
         menus = next.Roots.Select(n => Menu(n, [])).ToArray();
-        items = Flatten(menus).Concat(next.UnreachableDeclarations.Select(n => Menu(n, []))).ToArray();
+        unreachableRoots = next.UnreachableDeclarations.Select(n => Menu(n, [])).ToArray();
+        items = Flatten(menus).Concat(Flatten(unreachableRoots)).ToArray();
         var bySource = items.Where(x => !string.IsNullOrEmpty(x.Source)).ToLookup(x => x.Source!);
         files = next.Sources.Union(bySource.Select(group => group.Key), StringComparer.Ordinal).Order(StringComparer.Ordinal).Select(file =>
-            new CatalogEntry(file, null, file,
-                bySource[file].Select(item => item with { Children = [] }).ToArray())).ToArray();
+            new CatalogEntry(file, null, file, bySource[file].ToArray())).ToArray();
         var unreachable = next.UnreachableSources.ToHashSet(StringComparer.Ordinal);
         if (unreachable.Count > 0)
-            menus = [..menus, new CatalogEntry("未接入当前根菜单的配置文件", null, null,
-                files.Where(f => f.Source is not null && unreachable.Contains(f.Source)).ToArray())];
+        {
+            var unreachFiles = files.Where(f => f.Source is not null && unreachable.Contains(f.Source))
+                .Select(f => new CatalogEntry(f.Title, null, f.Source, f.Children)).ToArray();
+            var group = new CatalogEntry("未接入当前根菜单的配置文件", null, null, unreachFiles);
+            foreach (var uf in unreachFiles) uf.Parent = group;
+            menus = [.. menus, group];
+        }
     }
 
     private void ModelChanged(object? sender, EventArgs args)
@@ -209,8 +377,10 @@ public partial class CatalogWindow : Window
         IEnumerable<ConfigNode> children = node.Children;
         if (node.Kind == "choice" && !node.IsValueChoice)
             children = children.SelectMany(child => node.Options.Contains(child) ? child.Children : [child]);
-        return new CatalogEntry(title, node, node.Source, children.Select(n => Menu(n, owners)).ToArray())
-            { OptionAncestors = owners };
+        var childEntries = children.Select(n => Menu(n, owners)).ToArray();
+        var entry = new CatalogEntry(title, node, node.Source, childEntries) { OptionAncestors = owners };
+        foreach (var child in childEntries) child.Parent = entry;
+        return entry;
     }
 
     private static IEnumerable<CatalogEntry> Flatten(IEnumerable<CatalogEntry> entries)
@@ -222,22 +392,249 @@ public partial class CatalogWindow : Window
         }
     }
 
+    private static bool UpdateVisibility(IReadOnlyList<CatalogEntry> siblings, bool showHidden)
+    {
+        int count = siblings.Count;
+        if (count == 0) return false;
+
+        for (int i = 0; i < count; i++)
+        {
+            var entry = siblings[i];
+            if (!entry.InSelectedBranch)
+            {
+                entry.CachedHasChildren = false;
+                entry.CachedVisible = false;
+                continue;
+            }
+            var children = entry.VisibleChildren();
+            bool hasVisChild = children.Count > 0 && UpdateVisibility(children, showHidden);
+            entry.CachedHasChildren = !entry.IsComment && hasVisChild;
+
+            if (entry.Node is { Kind: "comment" } comment)
+            {
+                if (!comment.Visible && !showHidden)
+                    entry.CachedVisible = false;
+                else if (showHidden || comment.HasOwnCondition || comment.IsHardwareSummary)
+                    entry.CachedVisible = true;
+                else
+                    entry.CachedVisible = false;
+            }
+            else
+            {
+                entry.CachedVisible = showHidden || (entry.Node?.Visible ?? hasVisChild);
+            }
+        }
+
+        if (!showHidden)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                var entry = siblings[i];
+                if (!entry.InSelectedBranch) continue;
+                if (entry.Node is not { Kind: "comment", Visible: true, HasOwnCondition: false, IsHardwareSummary: false } banner)
+                    continue;
+                bool sectionHasVisible = false;
+                for (int j = i + 1; j < count; j++)
+                {
+                    var sib = siblings[j];
+                    if (sib.Node != null && !sib.Node.SharesCommentScopeWith(banner))
+                        break;
+                    if (sib.Node is { Kind: "comment", HasOwnCondition: false, IsHardwareSummary: false })
+                        break;
+                    if (sib.CachedVisible)
+                    {
+                        sectionHasVisible = true;
+                        break;
+                    }
+                }
+                entry.CachedVisible = sectionHasVisible;
+            }
+        }
+
+        for (int i = 0; i < count; i++)
+            if (siblings[i].CachedVisible) return true;
+        return false;
+    }
+
+    private CatalogRow[] BuildRows(bool showHidden, string rawQuery, bool byFile, out int matchedFileCount)
+    {
+        matchedFileCount = 0;
+        UpdateVisibility(unreachableRoots, showHidden);
+        UpdateVisibility(menus, showHidden);
+
+        string query = rawQuery;
+        if (query.StartsWith("CONFIG_", StringComparison.OrdinalIgnoreCase) && query.Length > 7)
+            query = query[7..];
+
+        var list = new List<CatalogRow>(256);
+        if (byFile)
+        {
+            foreach (var file in files)
+            {
+                var matchedChildren = query.Length == 0
+                    ? file.Children.Where(c => c.CachedVisible).ToArray()
+                    : file.Children.Where(c => c.CachedVisible && c.Matches(query)).ToArray();
+                bool fileMatches = query.Length > 0 && file.Matches(query);
+                if (!showHidden && matchedChildren.Length == 0 && !fileMatches) continue;
+                if (query.Length > 0 && matchedChildren.Length == 0 && !fileMatches) continue;
+
+                matchedFileCount++;
+                bool hasChildren = matchedChildren.Length > 0;
+                var fileRow = new CatalogRow
+                {
+                    Entry = file,
+                    ParentRow = null,
+                    Depth = 0,
+                    HasChildren = hasChildren && query.Length == 0
+                };
+                list.Add(fileRow);
+                if (hasChildren && (file.IsExpanded || query.Length > 0))
+                {
+                    foreach (var child in matchedChildren)
+                        list.Add(new CatalogRow { Entry = child, ParentRow = fileRow, Depth = 1, HasChildren = false });
+                }
+            }
+            return list.ToArray();
+        }
+
+        if (query.Length > 0)
+        {
+            foreach (var entry in items)
+            {
+                if (!entry.CachedVisible || !entry.Matches(query)) continue;
+                list.Add(new CatalogRow { Entry = entry, ParentRow = null, Depth = 0, HasChildren = false });
+            }
+            return list.ToArray();
+        }
+
+        void Emit(IReadOnlyList<CatalogEntry> level, int depth, CatalogRow? parentRow)
+        {
+            for (int i = 0; i < level.Count; i++)
+            {
+                var entry = level[i];
+                if (!entry.CachedVisible) continue;
+                var row = new CatalogRow
+                {
+                    Entry = entry,
+                    ParentRow = parentRow,
+                    Depth = depth,
+                    HasChildren = entry.CachedHasChildren
+                };
+                list.Add(row);
+                if (entry.CachedHasChildren && entry.IsExpanded)
+                    Emit(entry.VisibleChildren(), depth + 1, row);
+            }
+        }
+        Emit(menus, 0, null);
+        return list.ToArray();
+    }
+
+    private static bool SameRows(CatalogRow[] a, CatalogRow[] b)
+    {
+        if (a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++)
+        {
+            if (!ReferenceEquals(a[i].Entry, b[i].Entry) ||
+                a[i].Depth != b[i].Depth ||
+                a[i].HasChildren != b[i].HasChildren ||
+                a[i].IsExpanded != b[i].IsExpanded)
+                return false;
+        }
+        return true;
+    }
+
+    private void UpdateCountText(bool hasQuery, bool byFile, int rowCount, int matchedFileCount)
+    {
+        if (!hasQuery)
+            Count.Text = $"{(byFile ? files.Length : items.Length):N0} {(byFile ? "个源文件" : "个节点")}";
+        else
+            Count.Text = $"{(byFile ? matchedFileCount : rowCount):N0} {(byFile ? "个源文件" : "个匹配节点")}";
+    }
+
+    private ScrollViewer? GetTreeScrollViewer() => FindDescendant<ScrollViewer>(Tree);
+
+    private static T? FindDescendant<T>(DependencyObject? root) where T : DependencyObject
+    {
+        if (root == null) return null;
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T match) return match;
+            if (FindDescendant<T>(child) is { } nested) return nested;
+        }
+        return null;
+    }
+
+    private static T? FindAncestor<T>(DependencyObject? current, DependencyObject? stopAt = null) where T : DependencyObject
+    {
+        for (; current != null && !ReferenceEquals(current, stopAt); current = VisualTreeHelper.GetParent(current))
+            if (current is T match) return match;
+        return null;
+    }
+
+    private void RebuildRows(CatalogEntry? selectEntry, bool preserveScroll, bool scrollIntoView = false, bool forceReplace = false)
+    {
+        if (config == null) return;
+        bool showHidden = ShowHidden.IsChecked == true;
+        bool byFile = Grouping.SelectedIndex == 1;
+        string rawQuery = Search.Text.Trim();
+        var nextRows = BuildRows(showHidden, rawQuery, byFile, out int matchedFileCount);
+        static CatalogRow? FindRow(CatalogRow[] rows, CatalogEntry? target) => target == null ? null
+            : rows.FirstOrDefault(r => ReferenceEquals(r.Entry, target))
+              ?? (target.Node?.SessionKey is { Length: > 0 } key
+                  ? rows.FirstOrDefault(r => r.Node?.SessionKey == key)
+                  : null);
+
+        if (!forceReplace && SameRows(currentRows, nextRows))
+        {
+            var existingRow = FindRow(currentRows, selectEntry);
+            if (!ReferenceEquals(Tree.SelectedItem, existingRow))
+            {
+                replacingTree = true;
+                try { Tree.SelectedItem = existingRow; }
+                finally { replacingTree = false; }
+            }
+            if (scrollIntoView && existingRow != null)
+                Tree.ScrollIntoView(existingRow);
+            UpdateCountText(rawQuery.Length > 0, byFile, currentRows.Length, matchedFileCount);
+            return;
+        }
+
+        var selectedRow = FindRow(nextRows, selectEntry);
+        var scrollViewer = preserveScroll ? GetTreeScrollViewer() : null;
+        double savedVerticalOffset = scrollViewer?.VerticalOffset ?? 0;
+
+        currentRows = nextRows;
+        replacingTree = true;
+        try
+        {
+            Tree.ItemsSource = currentRows;
+            Tree.SelectedItem = selectedRow;
+        }
+        finally { replacingTree = false; }
+
+        UpdateCountText(rawQuery.Length > 0, byFile, currentRows.Length, matchedFileCount);
+
+        if (preserveScroll && scrollViewer != null)
+        {
+            Tree.UpdateLayout();
+            scrollViewer.ScrollToVerticalOffset(savedVerticalOffset);
+        }
+        else if (scrollIntoView && selectedRow != null)
+        {
+            Tree.UpdateLayout();
+            Tree.ScrollIntoView(selectedRow);
+        }
+    }
+
     private void FilterChanged(object sender, RoutedEventArgs e)
     {
-        if (config != null && !loading) Filter();
+        if (config != null && !loading && !replacingTree) Filter();
     }
 
     private void Filter(ConfigNode? restore = null, bool expanded = false)
     {
-        string query = Search.Text.Trim();
-        if (query.StartsWith("CONFIG_", StringComparison.OrdinalIgnoreCase) && query.Length > 7) query = query[7..];
-        bool matches(CatalogEntry item) => item.Matches(query);
-        bool byFile = Grouping.SelectedIndex == 1;
-        CatalogEntry[] result;
-        if (query.Length == 0) result = byFile ? files : menus;
-        else if (byFile) result = files.Select(file => file with { Children = file.Children.Where(matches).ToArray() })
-            .Where(file => matches(file) || file.Children.Count != 0).ToArray();
-        else result = items.Where(matches).Select(x => x with { Children = [] }).ToArray();
         CatalogEntry? restored = null;
         bool Restore(CatalogEntry entry)
         {
@@ -246,27 +643,118 @@ public partial class CatalogWindow : Window
             {
                 restored = entry;
                 entry.IsExpanded = expanded;
-                return entry.IsSelected = true;
+                return true;
             }
             if (!entry.Children.Any(Restore)) return false;
             return entry.IsExpanded = true;
         }
-        if (restore != null) _ = result.Any(Restore);
-        replacingTree = true;
-        try { Tree.ItemsSource = result; }
-        finally { replacingTree = false; }
-        Count.Text = query.Length == 0 ? $"{(byFile ? files.Length : items.Length):N0} {(byFile ? "个源文件" : "个节点")}" : $"{result.Length:N0} {(byFile ? "个源文件" : "个匹配节点")}";
+        if (restore != null) _ = menus.Any(Restore);
+        RebuildRows(selectEntry: restored, preserveScroll: false, scrollIntoView: restored != null, forceReplace: true);
         Show(restored);
         UpdateStatus();
     }
 
-    private void Selected(object sender, RoutedPropertyChangedEventArgs<object> e)
+    public void SetExpanded(CatalogEntry entry, bool expanded)
     {
-        if (!replacingTree) Show(e.NewValue as CatalogEntry);
+        entry.IsExpanded = expanded;
+        RebuildRows(selectEntry: detail, preserveScroll: true);
+    }
+
+    private void FocusSelectedListBoxItem()
+    {
+        if (Tree.SelectedItem == null) return;
+        Tree.UpdateLayout();
+        if (Tree.ItemContainerGenerator.ContainerFromItem(Tree.SelectedItem) is ListBoxItem item)
+            item.Focus();
+        else
+            Tree.Focus();
+    }
+
+    private void ExpanderClick(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if ((sender as FrameworkElement)?.DataContext is not CatalogRow row || !row.HasChildren) return;
+        row.Entry.IsExpanded = !row.Entry.IsExpanded;
+        RebuildRows(selectEntry: row.Entry, preserveScroll: true);
+        if (!ReferenceEquals(detail, row.Entry)) Show(row.Entry);
+        FocusSelectedListBoxItem();
+    }
+
+    private void TreeItemDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton != MouseButton.Left || sender is not ListBoxItem item) return;
+        if (FindAncestor<Button>(e.OriginalSource as DependencyObject, item) != null) return;
+        if (item.DataContext is not CatalogRow { HasChildren: true } row) return;
+        e.Handled = true;
+        row.Entry.IsExpanded = !row.Entry.IsExpanded;
+        RebuildRows(selectEntry: row.Entry, preserveScroll: true);
+        if (!ReferenceEquals(detail, row.Entry)) Show(row.Entry);
+        FocusSelectedListBoxItem();
+    }
+
+    private void TreePreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (Keyboard.Modifiers != ModifierKeys.None || Tree.SelectedItem is not CatalogRow row) return;
+        switch (e.Key)
+        {
+            case Key.Right:
+                if (row.HasChildren && !row.IsExpanded)
+                {
+                    e.Handled = true;
+                    row.Entry.IsExpanded = true;
+                    RebuildRows(selectEntry: row.Entry, preserveScroll: true);
+                    FocusSelectedListBoxItem();
+                }
+                else if (row.HasChildren && row.IsExpanded)
+                {
+                    e.Handled = true;
+                    int idx = Tree.SelectedIndex;
+                    if (idx >= 0 && idx + 1 < currentRows.Length && ReferenceEquals(currentRows[idx + 1].ParentRow, row))
+                    {
+                        Tree.SelectedIndex = idx + 1;
+                        Tree.ScrollIntoView(currentRows[idx + 1]);
+                        FocusSelectedListBoxItem();
+                    }
+                }
+                break;
+
+            case Key.Left:
+                if (row.HasChildren && row.IsExpanded)
+                {
+                    e.Handled = true;
+                    row.Entry.IsExpanded = false;
+                    RebuildRows(selectEntry: row.Entry, preserveScroll: true);
+                    FocusSelectedListBoxItem();
+                }
+                else if (row.ParentRow is { } parent)
+                {
+                    e.Handled = true;
+                    Tree.SelectedItem = parent;
+                    Tree.ScrollIntoView(parent);
+                    FocusSelectedListBoxItem();
+                }
+                break;
+
+            case Key.Return:
+                if (row.HasChildren)
+                {
+                    e.Handled = true;
+                    row.Entry.IsExpanded = !row.Entry.IsExpanded;
+                    RebuildRows(selectEntry: row.Entry, preserveScroll: true);
+                    FocusSelectedListBoxItem();
+                }
+                break;
+        }
+    }
+
+    private void Selected(object sender, SelectionChangedEventArgs e)
+    {
+        if (!replacingTree) Show((Tree.SelectedItem as CatalogRow)?.Entry);
     }
 
     private void Show(CatalogEntry? entry)
     {
+        ResetCopyButtons();
         ConfigNode? node = entry?.Node;
         if (node?.Kind == "menu" && !ReferenceEquals(node, detail?.Node)) SourcePanel.IsExpanded = false;
         detail = entry;
@@ -275,14 +763,18 @@ public partial class CatalogWindow : Window
         sourceNode = query.Length == 0 ? node : node?.Options.FirstOrDefault(option => string.Equals(option.Name, query, StringComparison.OrdinalIgnoreCase)
             || string.Equals(option.Prompt, query, StringComparison.OrdinalIgnoreCase)) ?? node;
         bool plainMenu = node?.Kind == "menu";
-        Kind.Visibility = State.Visibility = Symbol.Visibility = plainMenu ? Visibility.Collapsed : Visibility.Visible;
+        bool isComment = node?.Kind == "comment";
+        Kind.Visibility = State.Visibility = plainMenu ? Visibility.Collapsed : Visibility.Visible;
         SourcePanel.Visibility = entry?.Source is null ? Visibility.Collapsed : Visibility.Visible;
         OriginalTab.IsEnabled = customerRoot != null && !example;
         if (!OriginalTab.IsEnabled) ConvertedTab.IsSelected = true;
         if (SourcePanel.IsExpanded && SourcePanel.Visibility == Visibility.Visible) ShowSource();
-        Kind.Text = node?.Kind.ToUpperInvariant() ?? (entry is null ? "NuttX" : "源文件");
+        Kind.Text = isComment ? "分段注释" : (node?.Kind.ToUpperInvariant() ?? (entry is null ? "NuttX" : "源文件"));
         Heading.Text = node is null ? entry?.Title ?? "配置目录" : string.IsNullOrEmpty(node.Prompt) ? node.Name ?? node.Kind : node.Prompt;
-        Symbol.Text = node?.Name ?? "";
+        CopyTitleButton.Visibility = entry is null ? Visibility.Collapsed : Visibility.Visible;
+        string fullMacro = !string.IsNullOrEmpty(node?.Name) ? "CONFIG_" + node.Name : "";
+        Symbol.Text = fullMacro;
+        SymbolPanel.Visibility = fullMacro.Length == 0 || plainMenu || isComment ? Visibility.Collapsed : Visibility.Visible;
         var field = node?.SessionKey is string key ? config?.Session.Find(key) : null;
         Breadcrumb.Text = field == null ? "" : string.Join("  ›  ", field.Path);
         Breadcrumb.Visibility = string.IsNullOrEmpty(Breadcrumb.Text) ? Visibility.Collapsed : Visibility.Visible;
@@ -311,6 +803,8 @@ public partial class CatalogWindow : Window
                 ? "该文件未接入当前配置树，可展开上方源码对照。"
                 : $"此列表显示该文件中的 {entry.Children.Count:N0} 个节点。";
         }
+        if (!loading && config != null)
+            UpdateStatus();
     }
 
     private void ExpandSource(object sender, RoutedEventArgs e) => ShowSource();
@@ -364,28 +858,185 @@ public partial class CatalogWindow : Window
 
     private void UpdateNodeState()
     {
+        SelectorLinks.Children.Clear();
+        SelectorLinks.Visibility = Visibility.Collapsed;
         if (detail?.Node is not { } node) return;
+        if (node.Kind == "comment")
+        {
+            State.Text = node.Visible
+                ? "分段注释标题（仅用于归类下方选项，本身不是配置项）"
+                : $"分段注释标题（当前未显示：{node.Reason}）";
+            return;
+        }
         State.Text = string.Join("   ·   ", new[] { node.Type,
             node.Kind is "choice" or "menu" ? "" : node.Editable ? "可编辑" : node.Visible ? "只读" : "当前不可用", node.Reason
         }.Where(s => !string.IsNullOrWhiteSpace(s)));
         if (config?.Session.Find(node.SessionKey) is not { } field)
         {
             if (node.Kind == "menu" && config?.Session.FindItem(node.SessionKey) is { } menu)
-                State.Text = $"{(node.Visible ? "可见" : "已隐藏")}    ·    {(node.IsActive ? "生效" : "未生效")}    ·    {(menu.IsReadOnly ? "只读" : "可编辑")}";
+            {
+                string menuAccess = menu.IsReadOnly
+                    ? (node.ReadOnlyReason.Length > 0 ? $"只读 · {node.ReadOnlyReason}" : "只读")
+                    : "可编辑";
+                State.Text = $"{(node.Visible ? "可见" : "已隐藏")}    ·    {(node.IsActive ? "生效" : "未生效")}    ·    {menuAccess}";
+            }
             return;
         }
         string user = field.UserValue ?? "使用默认值";
         if (node.Type == "bool" && bool.TryParse(user, out bool bit)) user = bit ? "y" : "n";
         string effective = node.Value;
-        if (field.Kind == global::CSConfig.AuthoringDemo.FieldKind.Choice)
+        if (field.Kind == FieldKind.Choice)
         {
             effective = field.DisplayValue;
             user = field.Options.FirstOrDefault(option => option.Key == field.UserValue)?.Label ?? user;
         }
-        State.Text = $"{(field.IsVisible ? "可见" : "已隐藏")}    ·    {(node.IsActive ? "生效" : "未生效")}    ·    {(field.IsReadOnly ? "只读" : "可编辑")}" +
+        string accessText = !field.IsReadOnly ? "可编辑"
+            : (node.ReadOnlyReason.Length > 0 ? $"只读 · {node.ReadOnlyReason}" : "只读");
+        State.Text = $"{(field.IsVisible ? "可见" : "已隐藏")}    ·    {(node.IsActive ? "生效" : "未生效")}    ·    {accessText}" +
             $"\n用户选择  {user}    ·    有效值  {(node.IsActive ? effective : "未参与配置")}";
-        if (field.RequiredBy.Count != 0) State.Text += $"\n要求来源  {string.Join("、", field.RequiredBy)}";
-        if (node.Reason.Length > 0) State.Text += $"\n{node.Reason}";
+        if (!field.IsVisible)
+        {
+            if (field.RequiredBy.Count != 0) State.Text += $"\n要求来源  {string.Join("、", field.RequiredBy)}";
+            if (node.Reason.Length > 0) State.Text += $"\n{node.Reason}";
+        }
+        if (field.IsReadOnly)
+        {
+            foreach (var sel in node.ActiveSelectors.Where(s => !string.IsNullOrEmpty(s.TargetSessionKey)))
+            {
+                var jumpBtn = new Button
+                {
+                    Content = $"跳转至控制项：{sel.NavigationLabel} (CONFIG_{sel.Symbol}) ↗",
+                    Tag = sel.TargetSessionKey,
+                    Padding = new Thickness(10, 4, 10, 4),
+                    Margin = new Thickness(0, 2, 8, 2),
+                    FontSize = 12.5,
+                    ToolTip = $"在左侧配置树中定位并选中 {sel.DisplayText}"
+                };
+                AutomationProperties.SetAutomationId(jumpBtn, "jump-" + sel.Symbol);
+                string targetKey = sel.TargetSessionKey!;
+                jumpBtn.Click += (_, _) => JumpToSessionKey(targetKey);
+                SelectorLinks.Children.Add(jumpBtn);
+            }
+            if (SelectorLinks.Children.Count > 0)
+                SelectorLinks.Visibility = Visibility.Visible;
+        }
+    }
+
+    private void ResetCopyButtons()
+    {
+        copyFeedbackTimer?.Stop();
+        CopyTitleButton.Content = "复制名称";
+        CopyMacroButton.Content = "复制宏名";
+    }
+
+    private void CopyWithFeedback(string text, Button? feedbackButton)
+    {
+        if (string.IsNullOrEmpty(text)) return;
+        LastCopiedText = text;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                Clipboard.SetDataObject(text, copy: false);
+                break;
+            }
+            catch (COMException)
+            {
+                Thread.Sleep(5);
+            }
+        }
+        ResetCopyButtons();
+        if (feedbackButton != null)
+        {
+            feedbackButton.Content = "✓ 已复制";
+            copyFeedbackTimer ??= new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1400) };
+            copyFeedbackTimer.Tick -= OnCopyTimerTick;
+            copyFeedbackTimer.Tick += OnCopyTimerTick;
+            copyFeedbackTimer.Start();
+        }
+    }
+
+    private void OnCopyTimerTick(object? sender, EventArgs e) => ResetCopyButtons();
+
+    private void CopyHeadingClick(object sender, RoutedEventArgs e)
+    {
+        if (detail == null) return;
+        CopyWithFeedback(Heading.Text, CopyTitleButton);
+    }
+
+    private void CopyMacroClick(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(detail?.Node?.Name)) return;
+        CopyWithFeedback("CONFIG_" + detail.Node.Name, CopyMacroButton);
+    }
+
+    private void CanCopyFromTree(object sender, CanExecuteRoutedEventArgs e) => e.CanExecute = detail != null;
+
+    private void CopyFromTree(object sender, ExecutedRoutedEventArgs e)
+    {
+        if (detail == null) return;
+        if (!string.IsNullOrEmpty(detail.Node?.Name))
+            CopyWithFeedback("CONFIG_" + detail.Node.Name, CopyMacroButton);
+        else
+            CopyWithFeedback(Heading.Text, CopyTitleButton);
+    }
+
+    private void TreeRightButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (FindAncestor<ListBoxItem>(e.OriginalSource as DependencyObject, Tree) is { } item)
+        {
+            item.IsSelected = true;
+            item.Focus();
+        }
+    }
+
+    private void TreeContextMenuOpening(object sender, ContextMenuEventArgs e)
+    {
+        if (detail == null)
+        {
+            e.Handled = true;
+            return;
+        }
+        bool hasMacro = !string.IsNullOrEmpty(detail.Node?.Name);
+        TreeCopyMacroMenuItem.Visibility = hasMacro ? Visibility.Visible : Visibility.Collapsed;
+        TreeCopyMacroMenuItem.Header = hasMacro ? $"复制 CONFIG_ 宏名 (CONFIG_{detail!.Node!.Name})" : "复制 CONFIG_ 宏名";
+    }
+
+    public bool JumpToSessionKey(string sessionKey)
+    {
+        if (string.IsNullOrEmpty(sessionKey) || config == null) return false;
+        var path = new List<CatalogEntry>();
+        bool FindPath(IReadOnlyList<CatalogEntry> level)
+        {
+            for (int i = 0; i < level.Count; i++)
+            {
+                var entry = level[i];
+                if (!entry.InSelectedBranch) continue;
+                path.Add(entry);
+                if (entry.Node?.SessionKey == sessionKey) return true;
+                if (FindPath(entry.VisibleChildren())) return true;
+                path.RemoveAt(path.Count - 1);
+            }
+            return false;
+        }
+        if (!FindPath(menus)) return false;
+
+        for (int i = 0; i < path.Count - 1; i++)
+            path[i].IsExpanded = true;
+        var target = path[^1];
+
+        replacingTree = true;
+        try
+        {
+            if (Grouping.SelectedIndex != 0) Grouping.SelectedIndex = 0;
+            if (Search.Text.Length != 0) Search.Clear();
+        }
+        finally { replacingTree = false; }
+
+        RebuildRows(selectEntry: target, preserveScroll: false, scrollIntoView: true);
+        Show(target);
+        FocusSelectedListBoxItem();
+        return true;
     }
 
     private void VisibilityChanged(object sender, RoutedEventArgs e)
@@ -396,8 +1047,7 @@ public partial class CatalogWindow : Window
     private void RefreshValues()
     {
         UpdateNodeState();
-        Tree.DataContext = ShowHidden.IsChecked == true;
-        Tree.Tag = (Tree.Tag is int revision ? revision : 0) + 1;
+        RebuildRows(selectEntry: detail, preserveScroll: true);
         Fields.Refresh(ShowHidden.IsChecked == true, config?.ModulesEnabled ?? false);
     }
 
@@ -409,12 +1059,14 @@ public partial class CatalogWindow : Window
             config.Session.Edit(node.SessionKey, value);
             modified = true;
             lastExport = null;
+            CommandManager.InvalidateRequerySuggested();
             return null;
         }
         catch (Exception ex)
         {
             RefreshValues();
-            return $"无法应用 {node.Name} = {value}。{ex.Message}";
+            string target = !string.IsNullOrEmpty(node.Name) ? node.Name : (!string.IsNullOrEmpty(node.Prompt) ? node.Prompt : node.Kind);
+            return $"无法应用 {target} = {value}。{ex.Message}";
         }
     }
 
@@ -442,8 +1094,8 @@ public partial class CatalogWindow : Window
             modified = false;
             lastExport = null;
             ShowWarnings(warnings);
-            Show(detail);
             RefreshValues();
+            Show(detail);
             UpdateStatus();
         }
         catch (Exception ex) { MessageBox.Show(this, ex.Message, "打开选择失败", MessageBoxButton.OK, MessageBoxImage.Error); }
@@ -458,19 +1110,16 @@ public partial class CatalogWindow : Window
     }
 
     private void CanSaveWorkspace(object sender, CanExecuteRoutedEventArgs e) =>
-        e.CanExecute = workspace != null && !loading && Fields.Valid;
+        e.CanExecute = config != null && (workspace != null || demo) && !loading && Fields.Valid &&
+            (modified || RestorePanel.IsVisible || selectionPath == null || !File.Exists(selectionPath));
+
+    private void CanSaveWorkspaceAs(object sender, CanExecuteRoutedEventArgs e) =>
+        e.CanExecute = config != null && (workspace != null || demo) && !loading && Fields.Valid;
 
     private void SaveWorkspace(object sender, ExecutedRoutedEventArgs e)
     {
-        if (workspace == null || config == null || !Fields.Valid) return;
-        try
-        {
-            workspace.SaveUserConfig(config);
-            modified = false;
-            RestorePanel.Visibility = Visibility.Collapsed;
-            UpdateStatus();
-        }
-        catch (Exception ex) { MessageBox.Show(this, ex.Message, "保存选择失败", MessageBoxButton.OK, MessageBoxImage.Error); }
+        if (selectionPath == null) SaveChoices(sender, e);
+        else SaveDocument(selectionPath);
     }
 
     private void SaveChoices(object sender, RoutedEventArgs e)
@@ -478,15 +1127,23 @@ public partial class CatalogWindow : Window
         if (config is null || !Fields.Valid) return;
         string name = selectionPath == null ? "choices" : Path.GetFileNameWithoutExtension(selectionPath);
         if (RestorePanel.IsVisible) name += "-current";
-        var dialog = new SaveFileDialog { Filter = ChoicesFilter, DefaultExt = ".json", FileName = name + ".json",
-            Title = "另存配置选择", InitialDirectory = Path.GetDirectoryName(selectionPath) ?? "" };
-        if (dialog.ShowDialog(this) != true) return;
+        var dialog = new SaveFileDialog { Filter = ChoicesFilter, DefaultExt = ".csconfig", FileName = name + ".csconfig",
+            Title = "另存配置选择", InitialDirectory = Path.GetDirectoryName(selectionPath) ?? workspace?.WorkspaceDirectory ?? "" };
+        if (dialog.ShowDialog(this) == true) SaveDocument(dialog.FileName);
+    }
+
+    private void SaveDocument(string path)
+    {
+        if (config is null || !Fields.Valid) return;
         try
         {
-            config.Session.Save(dialog.FileName);
-            selectionPath = dialog.FileName;
+            if (workspace != null) workspace.SaveUserConfig(config, path);
+            else if (demo) config.Session.Save(path);
+            else throw new InvalidOperationException("保存前需要恢复已注册的项目定义。");
+            selectionPath = path;
             modified = false;
             RestorePanel.Visibility = Visibility.Collapsed;
+            CommandManager.InvalidateRequerySuggested();
             UpdateStatus();
         }
         catch (Exception ex) { MessageBox.Show(this, ex.Message, "保存选择失败", MessageBoxButton.OK, MessageBoxImage.Error); }
@@ -502,7 +1159,13 @@ public partial class CatalogWindow : Window
             var dialog = new SaveFileDialog { Title = "导出当前求值结果", InitialDirectory = directory ?? "",
                 FileName = workspace == null ? "config.h" : Path.GetFileName(workspace.HeaderFile), Filter = "C 头文件|*.h" };
             if (dialog.ShowDialog(this) != true) return;
-            config.Session.ExportEffective(dialog.FileName);
+            if (workspace != null && string.Equals(Path.GetFullPath(dialog.FileName), workspace.HeaderFile,
+                StringComparison.OrdinalIgnoreCase))
+            {
+                using var publication = ConfigWorkspace.LockPublication(workspace.WorkspaceDirectory);
+                config.ExportHeader(workspace.HeaderFile, Path.Combine(workspace.WorkspaceDirectory, ".config"));
+            }
+            else config.Session.ExportEffective(dialog.FileName);
             lastExport = dialog.FileName;
             UpdateStatus();
         }
@@ -511,16 +1174,18 @@ public partial class CatalogWindow : Window
 
     private void UpdateStatus()
     {
-        Status.Foreground = System.Windows.Media.Brushes.DarkSlateGray;
+        Status.Foreground = Brushes.DarkSlateGray;
         Status.Text = workspace != null ? $"板配置  {workspace.BoardConfig}" : example ? "C# 计算示例" : $"基线  {baseline ?? "C# 配置默认值"}";
         if (selectionPath != null) Status.Text += $"    ·    选择文件  {selectionPath}";
+        else if (workspace != null) Status.Text += "    ·    新建配置（尚未命名）";
         if (modified) Status.Text += "    ·    选择已修改，尚未保存";
         if (lastExport != null) Status.Text += $"    ·    已导出  {lastExport}";
         if (Fields.ValidationMessage is string error)
         {
-            Status.Text = error;
-            Status.Foreground = System.Windows.Media.Brushes.Firebrick;
+            Status.Text += $"    ·    {error}";
+            Status.Foreground = Brushes.Firebrick;
         }
+        CommandManager.InvalidateRequerySuggested();
     }
 
     private bool MayDiscard() => (!modified && Fields.Valid) || MessageBox.Show(this, "放弃尚未保存的配置选择？", "配置已修改",

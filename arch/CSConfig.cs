@@ -9,8 +9,6 @@ internal sealed class ArchMenu : Menu
     public enum BootMode { Runfromextsram, Runfromflash, Runfromisram, Runfromsdram, Copytoram }
     public Choice<CpuArchitecture> Architecture { get; private set; } = null!;
     public Config<string> Arch { get; private set; } = null!;
-    public Config<bool> ArchChipCustom { get; private set; } = null!;
-    public ArchCustomChipConfigurationMenu CustomChipConfiguration { get; private set; } = null!;
     public Config<bool> ArchToolchainGnu { get; private set; } = null!;
     public Config<bool> ArchToolchainArmclang { get; private set; } = null!;
     public Config<bool> ArchToolchainClang { get; private set; } = null!;
@@ -25,8 +23,6 @@ internal sealed class ArchMenu : Menu
     public Config<bool> ArchNointc { get; private set; } = null!;
     public Config<bool> ArchVecnotirq { get; private set; } = null!;
     public Config<bool> ArchHaveIrqtrigger { get; private set; } = null!;
-    public Config<bool> ArchDma { get; private set; } = null!;
-    public Config<bool> ArchDmaNoFlashTransfer { get; private set; } = null!;
     public Config<bool> ArchHaveIrqprio { get; private set; } = null!;
     public Config<bool> ArchIcache { get; private set; } = null!;
     public Config<bool> ArchIcacheLock { get; private set; } = null!;
@@ -51,11 +47,8 @@ internal sealed class ArchMenu : Menu
     public Config<bool> ArchHaveLazyfpu { get; private set; } = null!;
     public Config<bool> ArchHaveMmu { get; private set; } = null!;
     public Config<bool> ArchHaveMpu { get; private set; } = null!;
-    public Config<bool> ArchNandHwecc { get; private set; } = null!;
     public Config<bool> ArchHaveExtclk { get; private set; } = null!;
     public Config<bool> ArchHavePoweroff { get; private set; } = null!;
-    public Config<bool> ArchHaveProgmem { get; private set; } = null!;
-    public Config<bool> ArchHaveProgmemRead { get; private set; } = null!;
     public Config<bool> ArchHaveReset { get; private set; } = null!;
     public Config<bool> ArchLdst16bitNotAtomic { get; private set; } = null!;
     public Config<bool> ArchHaveUdelay { get; private set; } = null!;
@@ -64,7 +57,6 @@ internal sealed class ArchMenu : Menu
     public Config<bool> ArchHaveCustomTestset { get; private set; } = null!;
     public Config<bool> ArchHaveThreadLocal { get; private set; } = null!;
     public Config<bool> ArchHaveFetchadd { get; private set; } = null!;
-    public Config<bool> ArchHaveRtcSubseconds { get; private set; } = null!;
     public Config<bool> ArchHaveSyscallHooks { get; private set; } = null!;
     public Config<bool> ArchHaveBacktrace { get; private set; } = null!;
     public Config<bool> ArchHaveDebug { get; private set; } = null!;
@@ -134,11 +126,9 @@ internal sealed class ArchMenu : Menu
     public Config<bool> ArchStackdump { get; private set; } = null!;
     public Config<bool> ArchHaveRegcpy { get; private set; } = null!;
     public Config<int> ArchStackdumpMaxLength { get; private set; } = null!;
-    public Config<bool> ArchUsbdump { get; private set; } = null!;
     public Config<bool> ArchDeadlockdump { get; private set; } = null!;
     public Config<bool> EndianBig { get; private set; } = null!;
     public Config<bool> ArchIdleCustom { get; private set; } = null!;
-    public Config<bool> ArchCustomPminit { get; private set; } = null!;
     public Config<bool> ArchHaveRamfuncs { get; private set; } = null!;
     public Config<bool> ArchRamfuncs { get; private set; } = null!;
     public Config<bool> ArchHaveCustomVectors { get; private set; } = null!;
@@ -148,7 +138,6 @@ internal sealed class ArchMenu : Menu
     public Config<bool> ArchMinimalVectortableDynamic { get; private set; } = null!;
     public Config<bool> ArchIrqToNdx { get; private set; } = null!;
     public Config<int> ArchNuserInterrupts { get; private set; } = null!;
-    public ArchBringUpOptionsMenu BringUpOptions { get; private set; } = null!;
     public Config<int> BoardLoopspermsec { get; private set; } = null!;
     public Config<bool> ArchHaveInterruptstack { get; private set; } = null!;
     public Config<int> ArchInterruptstack { get; private set; } = null!;
@@ -179,7 +168,6 @@ internal sealed class ArchMenu : Menu
                     Symbols.ArchHaveSetjmp.Value = true;
                 }
                 Symbols.ArchHaveSyscallHooks.Value = true;
-                Symbols.ArchHaveRdwrMemCpuRun.Value = true;
                 Symbols.ArchHaveTcbinfo.Value = true;
                 Symbols.ArchHaveThreadLocal.Value = true;
             }
@@ -188,7 +176,6 @@ internal sealed class ArchMenu : Menu
                 .Help("The ARM64 architectures");
             if (choice.Is(CpuArchitecture.Arm64))
             {
-                Symbols.AlarmArch.Value = true;
                 Symbols.Arch64Bit.Value = true;
                 Symbols.ArchHaveBacktrace.Value = true;
                 Symbols.ArchHaveInterruptstack.Value = true;
@@ -201,12 +188,9 @@ internal sealed class ArchMenu : Menu
                 Symbols.ArchHaveStdargH.Value = true;
                 Symbols.ArchHaveSetjmp.Value = true;
                 Symbols.ArchHaveSyscallHooks.Value = true;
-                Symbols.ArchHaveRdwrMemCpuRun.Value = true;
                 Symbols.ArchHaveTcbinfo.Value = true;
                 Symbols.ArchHaveThreadLocal.Value = true;
                 Symbols.ArchHavePerfEvents.Value = true;
-                Symbols.Oneshot.Value = true;
-                Symbols.OneshotCount.Value = true;
             }
 
             choice.Option(CpuArchitecture.Avr, "ARCH_AVR", "AVR")
@@ -264,7 +248,6 @@ internal sealed class ArchMenu : Menu
                 Symbols.ArchHaveSetjmp.Value = true;
                 Symbols.ArchHaveStdargH.Value = true;
                 Symbols.ArchHaveSyscallHooks.Value = true;
-                Symbols.ArchHaveRdwrMemCpuRun.Value = true;
                 Symbols.ArchHaveTcbinfo.Value = true;
                 Symbols.ArchHaveThreadLocal.Value = true;
                 Symbols.ArchHavePoweroff.Value = true;
@@ -287,8 +270,6 @@ internal sealed class ArchMenu : Menu
                 {
                     Symbols.ArchHaveMulticpu.Value = true;
                 }
-                Symbols.ArchHaveRtcSubseconds.Value = true;
-                Symbols.ArchHaveSerialTermios.Value = true;
                 Symbols.ArchHaveSyscallHooks.Value = true;
                 Symbols.ArchHaveTickless.Value = true;
                 Symbols.ArchHavePoweroff.Value = true;
@@ -302,11 +283,6 @@ internal sealed class ArchMenu : Menu
                 Symbols.ArchHaveTcbinfo.Value = true;
                 Symbols.ArchHaveTextHeap.Value = true;
                 Symbols.ArchSetjmpH.Value = true;
-                Symbols.AlarmArch.Value = true;
-                Symbols.Oneshot.Value = true;
-                Symbols.OneshotCount.Value = true;
-                Symbols.SerialConsole.Value = true;
-                Symbols.SerialIflowcontrol.Value = true;
                 Symbols.SchedHpwork.Value = true;
                 Symbols.ArchHaveCpuinfo.Value = true;
             }
@@ -331,10 +307,6 @@ internal sealed class ArchMenu : Menu
                 Symbols.ArchHaveInterruptstack.Value = true;
                 Symbols.ArchHaveCustomopt.Value = true;
                 Symbols.ArchHaveThreadLocal.Value = true;
-                if (Symbols.Pci.Value)
-                {
-                    Symbols.PciLateDriversRegister.Value = true;
-                }
                 Symbols.ArchToolchainGnu.Value = true;
                 Symbols.ArchHaveBacktrace.Value = true;
                 if (!Symbols.BuildKernel.Value)
@@ -430,93 +402,9 @@ internal sealed class ArchMenu : Menu
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Arch.Arm.ArmMenu>();
         }
 
-        if (Architecture.Is(CpuArchitecture.Arm64))
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Arch.Arm64.Arm64Menu>();
-        }
-
-        if (Architecture.Is(CpuArchitecture.Avr))
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Arch.Avr.AvrMenu>();
-        }
-
-        if (Architecture.Is(CpuArchitecture.Hc))
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Arch.Hc.HcMenu>();
-        }
-
-        if (Architecture.Is(CpuArchitecture.Mips))
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Arch.Mips.MipsMenu>();
-        }
-
-        if (Architecture.Is(CpuArchitecture.Misoc))
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Arch.Misoc.MisocMenu>();
-        }
-
-        if (Architecture.Is(CpuArchitecture.Renesas))
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Arch.Renesas.RenesasMenu>();
-        }
-
-        if (Architecture.Is(CpuArchitecture.Riscv))
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Arch.RiscV.RiscVMenu>();
-        }
-
         if (Architecture.Is(CpuArchitecture.Sim))
         {
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Arch.Sim.SimMenu>();
-        }
-
-        if (Architecture.Is(CpuArchitecture.X86))
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Arch.X86.X86Menu>();
-        }
-
-        if (Architecture.Is(CpuArchitecture.X8664))
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Arch.X8664.X8664Menu>();
-        }
-
-        if (Architecture.Is(CpuArchitecture.Xtensa))
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Arch.Xtensa.XtensaMenu>();
-        }
-
-        if (Architecture.Is(CpuArchitecture.Z16))
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Arch.Z16.Z16Menu>();
-        }
-
-        if (Architecture.Is(CpuArchitecture.Z80))
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Arch.Z80.Z80Menu>();
-        }
-
-        if (Architecture.Is(CpuArchitecture.Or1k))
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Arch.Or1k.Or1kMenu>();
-        }
-
-        if (Architecture.Is(CpuArchitecture.Sparc))
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Arch.Sparc.SparcMenu>();
-        }
-
-        if (Architecture.Is(CpuArchitecture.Tricore))
-        {
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Arch.Tricore.TricoreMenu>();
-        }
-
-        ArchChipCustom = this.Config<bool>("ARCH_CHIP_CUSTOM")
-            .Prompt("Custom Chip Support")
-            .Default(false);
-
-        if (ArchChipCustom.Value)
-        {
-            CustomChipConfiguration = this.Add(new ArchCustomChipConfigurationMenu());
         }
 
         this.Mount(ConfigMount.Architecture);
@@ -592,12 +480,6 @@ internal sealed class ArchMenu : Menu
             ArchHaveIrqtrigger = this.Config<bool>("ARCH_HAVE_IRQTRIGGER")
                 .Default(false);
         }
-
-        ArchDma = this.Config<bool>("ARCH_DMA")
-            .Default(false);
-
-        ArchDmaNoFlashTransfer = this.Config<bool>("ARCH_DMA_NO_FLASH_TRANSFER")
-            .Default(false);
 
         ArchHaveIrqprio = this.Config<bool>("ARCH_HAVE_IRQPRIO")
             .Default(false);
@@ -698,23 +580,11 @@ internal sealed class ArchMenu : Menu
         ArchHaveMpu = this.Config<bool>("ARCH_HAVE_MPU")
             .Default(false);
 
-        ArchNandHwecc = this.Config<bool>("ARCH_NAND_HWECC")
-            .Default(false);
-
         ArchHaveExtclk = this.Config<bool>("ARCH_HAVE_EXTCLK")
             .Default(false);
 
         ArchHavePoweroff = this.Config<bool>("ARCH_HAVE_POWEROFF")
             .Default(false);
-
-        ArchHaveProgmem = this.Config<bool>("ARCH_HAVE_PROGMEM")
-            .Default(false);
-
-        if (ArchHaveProgmem.Value)
-        {
-            ArchHaveProgmemRead = this.Config<bool>("ARCH_HAVE_PROGMEM_READ")
-                .Default(false);
-        }
 
         ArchHaveReset = this.Config<bool>("ARCH_HAVE_RESET")
             .Default(false);
@@ -722,10 +592,6 @@ internal sealed class ArchMenu : Menu
         ArchLdst16bitNotAtomic = this.Config<bool>("ARCH_LDST_16BIT_NOT_ATOMIC")
             .Default(false)
             .Help("This configuration option denotes architecture incapable of loading\n16-bit values atomically, ie. in a single instruction. If this is set,\nit means that the architecture needs two (or more) instructions\nto perform such load AND that a interrupt service routine may run\nbetween their execution. The same applies for stores.\n\nIf set, any code running in non-interrupt context that reads 16-bit\nvariable that may be written in interrupt context must disable\ninterrupts or use another method that makes the read atomic.\n(The same applies for non-interrupt context write and interrupt\ncontext read.)");
-        if (Symbols.ArchLdst16BitNotAtomic.Value)
-        {
-            Symbols.ArchHave8BitSerialBufsize.Value = true;
-        }
 
         ArchHaveUdelay = this.Config<bool>("ARCH_HAVE_UDELAY")
             .Default(false)
@@ -752,9 +618,6 @@ internal sealed class ArchMenu : Menu
             .Default(false);
 
         ArchHaveFetchadd = this.Config<bool>("ARCH_HAVE_FETCHADD")
-            .Default(false);
-
-        ArchHaveRtcSubseconds = this.Config<bool>("ARCH_HAVE_RTC_SUBSECONDS")
             .Default(false);
 
         ArchHaveSyscallHooks = this.Config<bool>("ARCH_HAVE_SYSCALL_HOOKS")
@@ -788,7 +651,7 @@ internal sealed class ArchMenu : Menu
         {
             ArchPerfEvents = this.Config<bool>("ARCH_PERF_EVENTS")
                 .Prompt("Configure hardware performance counting")
-                .Default(true, when: static () => Symbols.SchedCritmonitor.Value || Symbols.SchedIrqmonitor.Value || Symbols.RpmsgPing.Value || Symbols.SeggerSysview.Value)
+                .Default(true, when: static () => Symbols.SchedCritmonitor.Value || Symbols.SchedIrqmonitor.Value)
                 .Default(false)
                 .Help("Enable hardware performance counter support for perf events. If\ndisabled, perf events will use software events only.");
         }
@@ -1190,14 +1053,6 @@ internal sealed class ArchMenu : Menu
                 .Default(0);
         }
 
-        if (Symbols.UsbdevTrace.Value)
-        {
-            ArchUsbdump = this.Config<bool>("ARCH_USBDUMP")
-                .Prompt("Dump USB trace data")
-                .Default(false)
-                .Help("Enable to do USB trace after assertions");
-        }
-
         ArchDeadlockdump = this.Config<bool>("ARCH_DEADLOCKDUMP")
             .Prompt("Dump dead lock thread")
             .Default(static () => RuleValue.From("n"))
@@ -1215,14 +1070,6 @@ internal sealed class ArchMenu : Menu
             .Prompt("Custom IDLE loop")
             .Default(false)
             .Help("Each architecture provides a \"default\" IDLE loop that exits when the\nMCU has nothing else to do.  This default IDLE loop can be replaced\nby a custom, board-specific IDLE loop by setting this option.  Such\na custom IDLE loop may do things like a continuous built-in test or\nperhaps or IDLE low power operations.\n\nNOTE: As of this writing, this capability is only supported by ARM\nand MIPS architectures.  However, the implementation is trivial:  If\nCONFIG_ARCH_IDLE_CUSTOM is defined, then the default IDLE loop file\nis not included in the MCU-specific Make.defs file.");
-
-        if (Symbols.Pm.Value)
-        {
-            ArchCustomPminit = this.Config<bool>("ARCH_CUSTOM_PMINIT")
-                .Prompt("Custom PM initialization")
-                .Default(false)
-                .Help("Each architecture provides default power management (PM)\ninitialization that is called automatically when the system is\nstarted. This default PM initialization can be replaced by custom,\nboard-specific PM initialization by setting this option.  Such a\ncustom initialization may do additional PM-related initialization\nthat is unique to the board power management requirements.\n\nNOTE: As of this writing, this capability is only supported by the\nSTM32.  However, the implementation is trivial:  If CONFIG_ARCH_CUSTOM_PMINIT,\nthen the default PM initialization is not included in the MCU-specific\nMake.defs file.");
-        }
 
         ArchHaveRamfuncs = this.Config<bool>("ARCH_HAVE_RAMFUNCS")
             .Default(false);
@@ -1277,11 +1124,6 @@ internal sealed class ArchMenu : Menu
                 .Prompt("Number of interrupts")
                 .Default(0)
                 .Help("If CONFIG_ARCH_MINIMAL_VECTORTABLE is defined, then this setting\ndefines the actual number of valid, mapped interrupts in g_irqmap.\nThis number will be the new size of the OS vector table");
-        }
-
-        if (Symbols.DebugFeatures.Value)
-        {
-            BringUpOptions = this.Add(new ArchBringUpOptionsMenu());
         }
 
         this.Comment("Board Settings");
@@ -1349,56 +1191,6 @@ internal sealed class ArchMenu : Menu
     }
 }
 
-internal sealed class ArchCustomChipConfigurationMenu : Menu
-{
-    public Config<string> ArchChipCustomName { get; private set; } = null!;
-
-    internal ArchCustomChipConfigurationMenu() : base("Custom Chip Configuration")
-    {
-        ArchChipCustomName = this.Config<string>("ARCH_CHIP_CUSTOM_NAME")
-            .Prompt("Custom chip name")
-            .Default("")
-            .Help("This is a name for the chip.  It is not used except to return the\ninformation via the NSH uname command.");
-    }
-}
-
-internal sealed class ArchBringUpOptionsMenu : Menu
-{
-    public Config<bool> SuppressClockConfig { get; private set; } = null!;
-    public Config<bool> SuppressInterrupts { get; private set; } = null!;
-    public Config<bool> SuppressTimerInts { get; private set; } = null!;
-    public Config<bool> SuppressSerialInts { get; private set; } = null!;
-    public Config<bool> SuppressUartConfig { get; private set; } = null!;
-
-    internal ArchBringUpOptionsMenu() : base("Bring-Up Options")
-    {
-        SuppressClockConfig = this.Config<bool>("SUPPRESS_CLOCK_CONFIG")
-            .Prompt("Suppress clock configuration")
-            .Default(false)
-            .Help("Do not configure clocking.  Instead relies on the reset clock\nconfiguration (or clock configuration provided by a bootloader).");
-
-        SuppressInterrupts = this.Config<bool>("SUPPRESS_INTERRUPTS")
-            .Prompt("Suppress all interrupts")
-            .Default(false)
-            .Help("Do not enable interrupts");
-
-        SuppressTimerInts = this.Config<bool>("SUPPRESS_TIMER_INTS")
-            .Prompt("No timer")
-            .Default(false)
-            .Help("Do not initialize or enable the system timer");
-
-        SuppressSerialInts = this.Config<bool>("SUPPRESS_SERIAL_INTS")
-            .Prompt("Suppress serial interrupts")
-            .Default(false)
-            .Help("Console will poll");
-
-        SuppressUartConfig = this.Config<bool>("SUPPRESS_UART_CONFIG")
-            .Prompt("Do no re-configure UART")
-            .Default(false)
-            .Help("Do not re-configure the serial console UART from its start-up state.\nThis is useful when a boot loader has already initialized the serial\nport.");
-    }
-}
-
 internal sealed class ArchBootMemoryConfigurationMenu : Menu
 {
     public Config<Hex> RamStart { get; private set; } = null!;
@@ -1408,7 +1200,6 @@ internal sealed class ArchBootMemoryConfigurationMenu : Menu
     public Config<Hex> FlashVstart { get; private set; } = null!;
     public Config<int> FlashSize { get; private set; } = null!;
     public Config<bool> ArchHaveSdram { get; private set; } = null!;
-    public Config<bool> BootSdramData { get; private set; } = null!;
 
     internal ArchBootMemoryConfigurationMenu() : base("Boot Memory Configuration")
     {
@@ -1453,13 +1244,5 @@ internal sealed class ArchBootMemoryConfigurationMenu : Menu
 
         ArchHaveSdram = this.Config<bool>("ARCH_HAVE_SDRAM")
             .Default(false);
-
-        if (ArchHaveSdram.Value && !Symbols.BootRunfromsdram.Value)
-        {
-            BootSdramData = this.Config<bool>("BOOT_SDRAM_DATA")
-                .Prompt("Data in SDRAM")
-                .Default(false)
-                .Help("This selection should be set if data lies in SDRAM (vs. SRAM) and if\nSDRAM was not previously initialized by a loader.  Obviously, this\ndoes not apply if we booting from SDRAM because SDRAM must have been\ninitialized priority to loading NuttX into SDRAM.\n\nIn the case where SDRAM must be initialized by NuttX, the\ninitialization sequence is a little different: Normally, .data and\n.bss must be initialized before starting the system.  But in this\ncase SDRAM must be configured by board-specific logic before the\n.data and .bss sections can be initialized.");
-        }
     }
 }

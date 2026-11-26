@@ -262,7 +262,7 @@ FORWARDED的notice_kind=3（既有hardware-quiesced名称）意为所有父请�
 
 ### D.0 源码落点与接入边界
 
-本轮直接阅读确认现有接入位置为`drivers/mtd/w25.c` 的w25_waitwritecomplete和页写/擦除调用、`include/nuttx/mtd/mtd.h`。旧SPI宏入口仅用于辨识协议落点；新包调用typed SPI。拟议实现文件位于本页既定`drivers/typed/mtd/`：`mtd_session.c`（geometry/maintenance）、`mtd_request.c`（page分段/Sync/进度）；包内`modules/drivers/w25qxx/native/w25qxx_typed.c`（FORWARDED worker与命令阶段）。公开/后端header沿用本页原路径；SoC-private落点为`modules/soc/st/stm32/h7/h723/native/typed/`下stm32_mtd_typed.c（仅物理片内MTD；W25不创建SoC专用MTD adapter）。board仅编译注册胶水与资源描述。启用family须接`drivers/typed/{Kconfig,Make.defs,CMakeLists.txt}`并并入`drivers/libdrivers`；交付由实际构建证据确认。旧字符/网络/块驱动不得与typed adapter同时拥有同一控制器IRQ、DMA和reset；编译选择/实例绑定在资源注册前拒绝重复owner。可复用寄存器辅助逻辑，不能将旧阻塞方法的返回值直接当异步quiesce。
+本轮直接阅读确认现有接入位置为`drivers/mtd/w25.c` 的w25_waitwritecomplete和页写/擦除调用、`include/nuttx/mtd/mtd.h`。旧SPI宏入口仅用于辨识协议落点；新包调用typed SPI。拟议实现文件位于本页既定`drivers/typed/mtd/`：`mtd_session.c`（geometry/maintenance）、`mtd_request.c`（page分段/Sync/进度）；包内`modules/drivers/w25qxx/native/w25qxx_typed.c`（FORWARDED worker与命令阶段）。公开/后端header沿用本页原路径；SoC-private落点为`modules/ST/soc/stm32/h7/h723/native/typed/`下stm32_mtd_typed.c（仅物理片内MTD；W25不创建SoC专用MTD adapter）。board仅编译注册胶水与资源描述。启用family须接`drivers/typed/{Kconfig,Make.defs,CMakeLists.txt}`并并入`drivers/libdrivers`；交付由实际构建证据确认。旧字符/网络/块驱动不得与typed adapter同时拥有同一控制器IRQ、DMA和reset；编译选择/实例绑定在资源注册前拒绝重复owner。可复用寄存器辅助逻辑，不能将旧阻塞方法的返回值直接当异步quiesce。
 
 ### D.1 内部存储、执行线程与锁
 

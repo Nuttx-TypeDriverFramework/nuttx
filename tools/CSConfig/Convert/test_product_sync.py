@@ -162,6 +162,20 @@ class ProductSyncChecks(unittest.TestCase):
         self.assertIn("product scope needs review for compound expression", self.run_sync(success=False))
         self.assertEqual(before, self.snapshot())
 
+    def test_pure_disjunction_of_excluded_symbols_is_disabled(self):
+        scope = {"version": 1, "exclude_paths": ["nuttx/chips/h7/**"],
+                 "exclude_symbols": {"nuttx/Kconfig": ["CHIP_H7", "CHIP_F7"]}}
+        self.write("nuttx/tools/CSConfig/Convert/product-scope.json", json.dumps(scope))
+        self.write("nuttx/Kconfig", ROOT +
+                   'config CHIP_H7\n bool "H7"\nconfig CHIP_F7\n bool "F7"\n'
+                   'if CHIP_H7 || CHIP_F7\nconfig BOTH_CHIPS_ONLY\n bool "Drop me"\nendif\n'
+                   'config BOARD_MULTI\n bool "Drop board"\n depends on (CHIP_H7 || CHIP_F7)\n')
+        self.run_sync()
+        cs = (self.root / "nuttx/CSConfig.cs").read_text()
+        self.assertNotIn("BOTH_CHIPS_ONLY", cs)
+        self.assertNotIn("BOARD_MULTI", cs)
+        self.run_sync("--check")
+
     def test_reopened_symbols_and_conditional_visibility(self):
         self.write("nuttx/Kconfig", ROOT + 'if CHIP_H7\nconfig SHARED_VALUE\n int "H7 only"\nendif\n'
                    'config SHARED_VALUE\n int "Keep other declaration"\n'

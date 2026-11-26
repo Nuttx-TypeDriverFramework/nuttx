@@ -85,7 +85,7 @@ internal sealed class ProcfsExcludeIndividualProcfsEntriesMenu : Menu
                 .Help("Causes the environment variable information to be excluded from the\nprocfs system.  This will reduce code space slightly.");
         }
 
-        if (Symbols.DeviceTree.Value)
+        if (Symbols.DeviceTree.Raw)
         {
             FsProcfsExcludeFdt = this.Config<bool>("FS_PROCFS_EXCLUDE_FDT")
                 .Prompt("Exclude flattened device tree blob")
@@ -105,7 +105,7 @@ internal sealed class ProcfsExcludeIndividualProcfsEntriesMenu : Menu
             .Default(static () => Symbols.DefaultSmall.Value)
             .Help("Causes the process information to be excluded from the procfs system.\nThis will reduce code space, but then giving access to process info\nwas kinda the whole point of procfs, but hey, whatever.");
 
-        if (Symbols.ArchHaveProgmem.Value && !Symbols.FsProcfsExcludeMeminfo.Value)
+        if (Symbols.ArchHaveProgmem.Raw & (RuleValue)(!Symbols.FsProcfsExcludeMeminfo.Value))
         {
             FsProcfsIncludeProgmem = this.Config<bool>("FS_PROCFS_INCLUDE_PROGMEM")
                 .Prompt("Include prog mem")

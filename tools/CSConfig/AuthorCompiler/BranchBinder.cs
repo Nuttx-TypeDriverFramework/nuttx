@@ -7,6 +7,12 @@ namespace CSConfig.AuthorCompiler;
 
 internal sealed class BranchBinder(CSharpCompilation compilation, SyntaxTree tree)
 {
+    internal static InvalidDataException Error(Location location, string message)
+    {
+        var line = location.GetMappedLineSpan();
+        return new($"{line.Path}({line.StartLinePosition.Line + 1},{line.StartLinePosition.Character + 1}): error CSCFG001: {message}");
+    }
+
     readonly SemanticModel model = compilation.GetSemanticModel(tree);
     readonly HashSet<IMethodSymbol> visiting = new(SymbolEqualityComparer.Default);
 
@@ -27,7 +33,7 @@ internal sealed class BranchBinder(CSharpCompilation compilation, SyntaxTree tre
     bool ImplicitScope(ExpressionSyntax expression) => expression is ThisExpressionSyntax ||
         expression is SimpleNameSyntax && model.GetSymbolInfo(expression).Symbol is IMethodSymbol m && IsMenu(m.ContainingType);
     static bool Declaration(string name) => name is "Config" or "Computed" or "Menu" or "Include" or
-        "Add" or "Mount" or "Choice" or "Comment" or "Title" or "Member" or "Option" or "Require" or "Live";
+        "Add" or "Mount" or "Choice" or "Comment" or "Title" or "Member" or "Option" or "Require";
 
     readonly Dictionary<IMethodSymbol,bool> helperWrites = new(SymbolEqualityComparer.Default);
     readonly HashSet<StatementSyntax> deferred = [];
@@ -109,7 +115,7 @@ internal sealed class BranchBinder(CSharpCompilation compilation, SyntaxTree tre
                     if (Api(type, "Config", "Choice", "Comment", "MenuScope", "IMenu") &&
                         member.Name.Identifier.ValueText is "Default" or "DefaultFrom" or "Prompt" or "VisibleWhen" or
                             "Help" or "Optional" or "DefaultMember" or "Range" or "Imply" or "Environment" or "ModuleSupport")
-                        throw Program.Error(call.GetLocation(), "put a conditional property on its declaration using its condition argument.");
+                        throw Error(call.GetLocation(), "put a conditional property on its declaration using its condition argument.");
                 }
                 if (statement is not EmptyStatementSyntax and not LocalFunctionStatementSyntax && !Writes(statement,model)) other.Add(statement);
             }
@@ -125,7 +131,7 @@ internal sealed class BranchBinder(CSharpCompilation compilation, SyntaxTree tre
                     (read.Name.Identifier.ValueText is ("Value" or "Raw") && Api(model.GetTypeInfo(read.Expression).Type, "Symbol", "Config", "Computed")) ||
                     (read.Name.Identifier.ValueText == "Is" && Api(model.GetTypeInfo(read.Expression).Type, "Choice")))) return;
             if (statements.Length != 0)
-                throw Program.Error(branch.GetLocation(), "this setting is read during declaration registration; use a menu declaration in the branch or move the calculation into a value callback.");
+                throw Error(branch.GetLocation(), "this setting is read during declaration registration; use a menu declaration in the branch or move the calculation into a value callback.");
             scope = EnclosingMenu(branch)!;
         }
         else if (roots.All(ImplicitScope))
@@ -139,16 +145,16 @@ internal sealed class BranchBinder(CSharpCompilation compilation, SyntaxTree tre
             if (symbol is not ILocalSymbol and not IParameterSymbol || first is not IdentifierNameSyntax ||
                 roots.Any(r => r is not IdentifierNameSyntax || !SymbolEqualityComparer.Default.Equals(symbol, model.GetSymbolInfo(r).Symbol)) ||
                 symbol.Locations.Any(l => l.SourceTree == tree && branch.Span.Contains(l.SourceSpan)))
-                throw Program.Error(branch.GetLocation(), "use one existing local or parameter as the menu scope of this conditional declaration.");
+                throw Error(branch.GetLocation(), "use one existing local or parameter as the menu scope of this conditional declaration.");
             scope = first.ToString();
         }
-        if (other.Count != 0) throw Program.Error(other[0].GetLocation(),
+        if (other.Count != 0) throw Error(other[0].GetLocation(),
             "a conditional menu body may only register declarations; move ordinary executable statements into a separate C# function or condition.");
         if (branch.Condition.DescendantNodesAndSelf().Any(n => n is SingleVariableDesignationSyntax))
-            throw Program.Error(branch.Condition.GetLocation(), "a dynamic menu condition cannot introduce pattern or out variables for its declaration body.");
+            throw Error(branch.Condition.GetLocation(), "a dynamic menu condition cannot introduce pattern or out variables for its declaration body.");
         foreach (var statement in statements)
             if (statement is not ExpressionStatementSyntax and not LocalDeclarationStatementSyntax and not EmptyStatementSyntax and not LocalFunctionStatementSyntax)
-                throw Program.Error(statement.GetLocation(), "use a declaration, block or nested if in a conditional menu body.");
+                throw Error(statement.GetLocation(), "use a declaration, block or nested if in a conditional menu body.");
         changes.Add(new(branch.IfKeyword.Span, $"global::CSConfig.Runtime.AuthorBranches.If({scope}, () =>"));
         changes.Add(new(new(branch.CloseParenToken.Span.End, 0), ", () => {"));
         if (branch.Else != null) changes.Add(new(branch.Else.ElseKeyword.Span, "}, () => {"));
@@ -237,13 +243,13 @@ internal sealed class BranchBinder(CSharpCompilation compilation, SyntaxTree tre
                     var args = call.ArgumentList.Arguments;
                     var argument = args.FirstOrDefault(a => a.NameColon?.Name.Identifier.ValueText == parameter.Name) ??
                         args.ElementAtOrDefault(parameter.Ordinal);
-                    if (argument == null) throw Program.Error(call.GetLocation(), "pass the conditional menu scope explicitly to the declaration helper.");
+                    if (argument == null) throw Error(call.GetLocation(), "pass the conditional menu scope explicitly to the declaration helper.");
                     yield return argument.Expression;
                 }
                 else if (helper.MethodKind == MethodKind.LocalFunction && definition.SyntaxTree == semantic.SyntaxTree &&
                     receiverSymbol?.Locations.Any(l => l.SourceTree == semantic.SyntaxTree && !definition.Span.Contains(l.SourceSpan)) == true)
                     yield return receiver;
-                else throw Program.Error(call.GetLocation(), "pass the menu scope to this declaration helper as an explicit parameter.");
+                else throw Error(call.GetLocation(), "pass the menu scope to this declaration helper as an explicit parameter.");
             }
         }
     }

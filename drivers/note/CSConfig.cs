@@ -15,16 +15,9 @@ internal sealed class NoteMenu : Menu
     public Config<bool> DriversNoteramCrashDump { get; private set; } = null!;
     public Config<bool> DriversNoteStripFormat { get; private set; } = null!;
     public Config<bool> DriversNotelowerout { get; private set; } = null!;
-    public Config<bool> DriversNotefile { get; private set; } = null!;
-    public Config<string> DriversNotefilePath { get; private set; } = null!;
     public Config<bool> DriversNotelog { get; private set; } = null!;
     public Config<bool> DriversNotesnap { get; private set; } = null!;
     public Config<int> DriversNotesnapNbuffers { get; private set; } = null!;
-    public Config<bool> DriversNoterpmsgServer { get; private set; } = null!;
-    public Config<bool> DriversNoterpmsg { get; private set; } = null!;
-    public Config<int> DriversNoterpmsgBufsize { get; private set; } = null!;
-    public Config<string> DriversNoterpmsgServerName { get; private set; } = null!;
-    public Config<int> DriversNoterpmsgWorkDelay { get; private set; } = null!;
 
     internal NoteMenu()
     {
@@ -92,18 +85,6 @@ internal sealed class NoteMenu : Menu
                 .Default(false)
                 .Help("Note uses lower output.");
 
-            DriversNotefile = this.Config<bool>("DRIVERS_NOTEFILE")
-                .Prompt("Note file driver")
-                .Help("The Note driver output to file.");
-
-            if (DriversNotefile.Value)
-            {
-                DriversNotefilePath = this.Config<string>("DRIVERS_NOTEFILE_PATH")
-                    .Prompt("Note file path")
-                    .Default("/dev/ttyS1")
-                    .Help("The Note driver output to file path.");
-            }
-
             DriversNotelog = this.Config<bool>("DRIVERS_NOTELOG")
                 .Prompt("Note syslog driver")
                 .Help("The Note driver output to syslog.");
@@ -119,42 +100,6 @@ internal sealed class NoteMenu : Menu
                     .Prompt("Number of last scheduling information buffers")
                     .Default(128)
                     .Help("Number of last scheduling information buffers.");
-            }
-
-            if (Symbols.Rptun.Value)
-            {
-                DriversNoterpmsgServer = this.Config<bool>("DRIVERS_NOTERPMSG_SERVER")
-                    .Prompt("Enable RPMSG server for NOTE")
-                    .Default(false)
-                    .Help("Use rpmsg to receive message from remote proc.");
-            }
-
-            if (Symbols.Rptun.Value)
-            {
-                if (Symbols.SchedWorkqueue.Value)
-                {
-                    DriversNoterpmsg = this.Config<bool>("DRIVERS_NOTERPMSG")
-                        .Prompt("Note to RPMSG")
-                        .Default(false)
-                        .Help("Use the rpmsg as a Note output device, send message to remote proc.");
-                }
-            }
-
-            if (DriversNoterpmsg.Value)
-            {
-                DriversNoterpmsgBufsize = this.Config<int>("DRIVERS_NOTERPMSG_BUFSIZE")
-                    .Prompt("Note RPMSG client buffer size")
-                    .Default(1024)
-                    .Help("The size of the client buffer (in bytes)");
-
-                DriversNoterpmsgServerName = this.Config<string>("DRIVERS_NOTERPMSG_SERVER_NAME")
-                    .Prompt("The name of Note Rpmsg Server")
-                    .Default("ap")
-                    .Help("The proc name of rpmsg server. Client sends message to\nspecified name of remote proc.");
-
-                DriversNoterpmsgWorkDelay = this.Config<int>("DRIVERS_NOTERPMSG_WORK_DELAY")
-                    .Prompt("NOTE RPMSG work delay(ms)")
-                    .Default(100);
             }
         }
     }

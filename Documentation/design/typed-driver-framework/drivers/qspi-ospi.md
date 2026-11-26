@@ -251,7 +251,7 @@ descriptor验证调用[namespace唯一映射](../core/02-device-namespace.md)的
 
 ### D.0 源码落点与接入边界
 
-本轮直接阅读确认现有接入位置为`include/nuttx/spi/qspi.h`、`drivers/spi/qspi_flash.c` 及 `arch/arm/src/stm32h7/stm32_qspi.c` 的qspi0_interrupt/stm32_qspi_initialize。拟议实现文件位于本页既定`drivers/typed/qspi/`：`qspi_session.c`（owner/phase校验）、`qspi_transfer.c`（indirect计划）、`qspi_mapping.c`（平台coordinator桥接/观察lease）。公开/后端header沿用本页原路径；SoC-private落点为`modules/soc/st/stm32/h7/h723/native/typed/`下stm32_qspi_typed.c。board仅编译注册胶水与资源描述。未来将family加入`drivers/typed/{Kconfig,Make.defs,CMakeLists.txt}`并并入`drivers/libdrivers`；不在本轮创建这些文件。旧字符/网络/块驱动不得与typed adapter同时拥有同一控制器IRQ、DMA和reset；编译选择/实例绑定在资源注册前拒绝重复owner。可复用寄存器辅助逻辑，不能将旧阻塞方法的返回值直接当异步quiesce。
+本轮直接阅读确认现有接入位置为`include/nuttx/spi/qspi.h`、`drivers/spi/qspi_flash.c` 及 `arch/arm/src/stm32h7/stm32_qspi.c` 的qspi0_interrupt/stm32_qspi_initialize。拟议实现文件位于本页既定`drivers/typed/qspi/`：`qspi_session.c`（owner/phase校验）、`qspi_transfer.c`（indirect计划）、`qspi_mapping.c`（平台coordinator桥接/观察lease）。公开/后端header沿用本页原路径；SoC-private落点为`modules/ST/soc/stm32/h7/h723/native/typed/`下stm32_qspi_typed.c。board仅编译注册胶水与资源描述。未来将family加入`drivers/typed/{Kconfig,Make.defs,CMakeLists.txt}`并并入`drivers/libdrivers`；不在本轮创建这些文件。旧字符/网络/块驱动不得与typed adapter同时拥有同一控制器IRQ、DMA和reset；编译选择/实例绑定在资源注册前拒绝重复owner。可复用寄存器辅助逻辑，不能将旧阻塞方法的返回值直接当异步quiesce。
 
 ### D.1 内部存储、执行线程与锁
 

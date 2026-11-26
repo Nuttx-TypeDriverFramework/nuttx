@@ -193,8 +193,7 @@ int inode_reserve(FAR const char *path,
     }
 
 #ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
-  if (os_typed_registry_path_reserved(path) ||
-      os_typed_namespace_stage_reserved(path))
+  if (os_typed_namespace_blocks_vfs_path(path))
     {
       return -EEXIST;
     }
@@ -205,13 +204,6 @@ int inode_reserve(FAR const char *path,
   SETUP_SEARCH(&desc, path, false);
 
   ret = inode_search(&desc);
-#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
-  if (os_typed_namespace_stage_active() && desc.buffer != NULL)
-    {
-      ret = -EEXIST;
-      goto errout_with_search;
-    }
-#endif
   if (ret >= 0)
     {
       /* It is an error if the node already exists in the tree (or if it
@@ -221,19 +213,6 @@ int inode_reserve(FAR const char *path,
       ret = -EEXIST;
       goto errout_with_search;
     }
-
-#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
-  if (ret != -ENOENT)
-    {
-      goto errout_with_search;
-    }
-
-  if (desc.parent != NULL && !INODE_IS_PSEUDODIR(desc.parent))
-    {
-      ret = -ENOTDIR;
-      goto errout_with_search;
-    }
-#endif
 
   /* Now we now where to insert the subtree */
 

@@ -29,7 +29,7 @@ H7公共定义 = 共用控制器版本实现 + 校验规则 + 已核公共事实
 
 芯片包内部的 typed 配置尽可能沿用它所用厂商库的字段名和层级。例如本地 H7 HAL 的 UART `Init.BaudRate/WordLength/Parity`、SPI `Init.CLKPolarity/CLKPhase/BaudRatePrescaler`。这样同一份已验证 C# 配置图能直接投影成具名 C 初始化字段，也能生成原有 canonical C/DTB。应用仍填波特率、SPI `FrequencyGoal` 等业务目标；板内接线写一次，HAL 分频和共享资源值由包推导并校验。其他厂商包也遵循字段对齐原则，按各自真实固件库输入形式适配；不要求应用写寄存器地址、AF 数字或重复的 HAL timing 字段。完整规则见[Host §1.1](tooling/01-host-platform-config-compiler.md#11-厂商配置字段对齐与单源生成)。
 
-首个手动 PC 节点先看得见结果：脚本一次写入完整、强类型的 HAL `Init` 值，Host 给出逐字段来源及 `pre-native candidate` C 预览。此时不再同时写另一套 baud/bitrate/频率目标，以免两处互相矛盾；上段业务目标推导是后续完整生产流程从同一配置源扩展的合同。预览可能仍待核 USART1 时钟来源、可达 921600 波特率、native adapter 和 canonical 字段身份，诊断须写 pending；它不是可直接烧录或宣布 Ready 的初始化程序。ST 的 HAL 读取和生成器放在 ST 模块 `modules/soc/st/stm32/h7/host/tools`，通用 `nuttx/tools` 只放芯片中立的部分。具体手动命令以源码完成后的实际入口为准。
+首个手动 PC 节点先看得见结果：脚本一次写入完整、强类型的 HAL `Init` 值，Host 给出逐字段来源及 `pre-native candidate` C 预览。此时不再同时写另一套 baud/bitrate/频率目标，以免两处互相矛盾；上段业务目标推导是后续完整生产流程从同一配置源扩展的合同。预览可能仍待核 USART1 时钟来源、可达 921600 波特率、native adapter 和 canonical 字段身份，诊断须写 pending；它不是可直接烧录或宣布 Ready 的初始化程序。ST 的 HAL 读取和生成器放在 ST 模块 `modules/ST/soc/stm32/h7/host/tools`，通用 `nuttx/tools` 只放芯片中立的部分。具体手动命令以源码完成后的实际入口为准。
 
 **伪代码／设计效果：Board的一次定义。**
 

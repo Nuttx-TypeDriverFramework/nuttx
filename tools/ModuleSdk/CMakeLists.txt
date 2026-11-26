@@ -54,10 +54,6 @@ foreach(_dir IN LISTS _nuttx_core_source_dirs)
           PATTERN "*.su" EXCLUDE
           ${_host_output_excludes})
 endforeach()
-install(FILES
-        "${NUTTX_CORE_ROOT}/generated/typed/typed_source_projection.h"
-        "${NUTTX_CORE_ROOT}/generated/typed/typed_source_projection.c"
-        DESTINATION "${CMAKE_INSTALL_DATADIR}/nuttx/core/generated/typed")
 install(FILES "${NUTTX_CORE_ROOT}/CMakeLists.txt"
               "${NUTTX_CORE_ROOT}/Kconfig"
               "${NUTTX_CORE_ROOT}/Makefile"

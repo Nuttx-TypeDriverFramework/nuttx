@@ -11,8 +11,6 @@ internal sealed class LibcMenu : Menu
 
         this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Libs.Libc.Stdio.StdioMenu>();
 
-        this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Libs.Libc.Audio.AudioMenu>();
-
         this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Libs.Libc.Machine.MachineMenu>();
 
         this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Libs.Libc.Stdlib.StdlibMenu>();
@@ -60,8 +58,6 @@ internal sealed class LibcMenu : Menu
         this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Libs.Libc.Stream.StreamMenu>();
 
         this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Libs.Libc.Regex.RegexMenu>();
-
-        this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Libs.Libc.Gnssutils.GnssutilsMenu>();
 
         this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Libs.Libc.Fdt.FdtMenu>();
 

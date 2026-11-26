@@ -3,39 +3,73 @@
         Title="CSConfig · NuttX 配置" Width="1220" Height="800" MinWidth="850" MinHeight="550"
         WindowStartupLocation="CenterScreen" FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="14"
         Background="#F6F8F6" Foreground="#193634" ContentRendered="OnReady" Closing="OnClosing">
+    <Window.InputBindings>
+        <KeyBinding Key="S" Modifiers="Control+Shift" Command="ApplicationCommands.SaveAs"/>
+    </Window.InputBindings>
     <Window.CommandBindings>
+        <CommandBinding Command="ApplicationCommands.Open" Executed="OpenDocument" CanExecute="CanOpenDocument"/>
         <CommandBinding Command="ApplicationCommands.Save" Executed="SaveWorkspace" CanExecute="CanSaveWorkspace"/>
+        <CommandBinding Command="ApplicationCommands.SaveAs" Executed="SaveChoices" CanExecute="CanSaveWorkspaceAs"/>
     </Window.CommandBindings>
     <Window.Resources>
-        <local:CatalogVisibility x:Key="CatalogVisibility"/>
-        <local:CatalogChildren x:Key="CatalogChildren"/>
-        <Style TargetType="TreeViewItem">
-            <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}"/>
-            <Setter Property="IsSelected" Value="{Binding IsSelected, Mode=TwoWay}"/>
-            <Setter Property="Visibility"><Setter.Value><MultiBinding Converter="{StaticResource CatalogVisibility}">
-                <Binding/><Binding Path="DataContext" RelativeSource="{RelativeSource AncestorType=TreeView}"/>
-                <Binding Path="Tag" RelativeSource="{RelativeSource AncestorType=TreeView}"/>
-            </MultiBinding></Setter.Value></Setter>
-        </Style>
-        <HierarchicalDataTemplate DataType="{x:Type local:CatalogEntry}">
-            <HierarchicalDataTemplate.ItemsSource>
-                <MultiBinding Converter="{StaticResource CatalogChildren}">
-                    <Binding/><Binding Path="Tag" RelativeSource="{RelativeSource AncestorType=TreeView}"/>
-                </MultiBinding>
-            </HierarchicalDataTemplate.ItemsSource>
-            <TextBlock Text="{Binding Title}" ToolTip="{Binding Title}" Padding="2,3"/>
-        </HierarchicalDataTemplate>
+        <DataTemplate DataType="{x:Type local:CatalogRow}">
+            <Grid Margin="{Binding IndentMargin}">
+                <Grid x:Name="NormalRow">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="20"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Button x:Name="ExpanderButton" Grid.Column="0" Width="20" Height="20" Padding="0" Margin="0"
+                            Focusable="False" Visibility="{Binding ExpanderVisibility}" Content="{Binding Glyph}"
+                            FontSize="12" Foreground="#455F58" Background="Transparent" BorderThickness="0"
+                            Click="ExpanderClick">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="BtnBorder" Background="{TemplateBinding Background}" CornerRadius="3">
+                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="BtnBorder" Property="Background" Value="#DCE8E3"/>
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
+                    <TextBlock Grid.Column="1" Text="{Binding Title}" ToolTip="{Binding Title}"
+                               TextWrapping="NoWrap" VerticalAlignment="Center" Padding="2,3"/>
+                </Grid>
+                <Grid x:Name="CommentBanner" Visibility="Collapsed" Margin="4,7,8,3"
+                      ToolTip="分段注释标题（仅用于归类下方选项，本身不是配置项）">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*" MinWidth="24"/>
+                    </Grid.ColumnDefinitions>
+                    <Border Grid.Column="0" Width="12" Height="1.5" Background="#8AA8A0" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                    <TextBlock Grid.Column="1" Text="{Binding Title}" Foreground="#466962" FontSize="12.5"
+                               FontWeight="SemiBold" TextWrapping="NoWrap"/>
+                    <Border Grid.Column="2" Height="1" Background="#CDDDD6" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                </Grid>
+            </Grid>
+            <DataTemplate.Triggers>
+                <DataTrigger Binding="{Binding IsComment}" Value="True">
+                    <Setter TargetName="NormalRow" Property="Visibility" Value="Collapsed"/>
+                    <Setter TargetName="CommentBanner" Property="Visibility" Value="Visible"/>
+                </DataTrigger>
+            </DataTemplate.Triggers>
+        </DataTemplate>
         <Style TargetType="Button">
             <Setter Property="Padding" Value="12,6"/><Setter Property="Margin" Value="4,0"/>
         </Style>
-        <Style TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/></Style>
     </Window.Resources>
     <DockPanel Background="#F6F8F6">
         <Border DockPanel.Dock="Top" Background="#193B3B" Padding="20,14">
             <DockPanel>
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Button x:Name="WorkspaceButton" Visibility="Collapsed" Content="打开 build 目录…" Click="OpenWorkspace"/>
+                    <Button x:Name="WorkspaceButton" Visibility="Collapsed" Content="打开配置…" ToolTip="Ctrl+O" Command="ApplicationCommands.Open"/>
                     <Button x:Name="WorkspaceSaveButton" Content="保存" ToolTip="Ctrl+S" Command="ApplicationCommands.Save" Visibility="Collapsed"/>
+                    <Button x:Name="WorkspaceSaveAsButton" Content="另存为…" ToolTip="Ctrl+Shift+S" Command="ApplicationCommands.SaveAs" Visibility="Collapsed"/>
                     <Menu x:Name="ExampleFiles" Visibility="Collapsed" VerticalAlignment="Center" Margin="0,0,4,0" Padding="0,4">
                         <MenuItem Header="选择文件" AutomationProperties.Name="选择文件">
                             <MenuItem x:Name="OpenChoicesButton" Header="打开选择…" Click="OpenChoices"/>
@@ -51,8 +85,8 @@
         </Border>
         <Border DockPanel.Dock="Bottom" Background="#E6EFEA" Padding="16,8">
             <StackPanel>
-                <TextBlock x:Name="Status" Text="请选择已初始化的 build 目录。" AutomationProperties.LiveSetting="Polite"/>
-                <TextBlock x:Name="RuntimeUpdate" Foreground="#455F58" FontSize="12"/>
+                <TextBlock x:Name="Status" Text="请选择 .csconfig 配置文件。" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+                <TextBlock x:Name="RuntimeUpdate" Foreground="#455F58" FontSize="12" TextWrapping="Wrap"/>
                 <Expander x:Name="RestorePanel" Visibility="Collapsed" Margin="0,4,0,0">
                     <TextBox x:Name="RestoreMessages" IsReadOnly="True" TextWrapping="Wrap" MaxHeight="110"
                              VerticalScrollBarVisibility="Auto" BorderThickness="0" Background="Transparent"/>
@@ -61,9 +95,37 @@
         </Border>
         <Grid>
             <StackPanel x:Name="Welcome" HorizontalAlignment="Center" VerticalAlignment="Center">
-                <TextBlock Text="打开构建工作区" FontSize="26" FontWeight="SemiBold" HorizontalAlignment="Center"/>
-                <Button Content="选择 build 目录…" Margin="0,16,0,0" Click="OpenWorkspace"/>
+                <TextBlock x:Name="WelcomeTitle" Text="CSConfig 配置编辑器" FontSize="26" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                <Button x:Name="WelcomeOpenButton" Content="打开配置文件…" Margin="0,16,0,0" Command="ApplicationCommands.Open" IsDefault="True"/>
+                <Button x:Name="NewProjectButton" Content="从已配置项目新建配置…" Margin="0,8,0,0" Click="NewDocument"/>
             </StackPanel>
+            <DockPanel x:Name="SnapshotPanel" Visibility="Collapsed" Margin="18,14">
+                <StackPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                    <DockPanel>
+                        <Button x:Name="SnapshotRetryButton" DockPanel.Dock="Right" Content="重试自动恢复" Click="RetrySnapshot"/>
+                        <TextBlock Text="已保存的配置快照（只读）" FontSize="22" FontWeight="SemiBold"/>
+                    </DockPanel>
+                    <TextBox x:Name="SnapshotIssue" IsReadOnly="True" TextWrapping="Wrap" Margin="0,6" MaxHeight="100"
+                             VerticalScrollBarVisibility="Auto" Background="Transparent" BorderThickness="0"/>
+                    <TextBox x:Name="SnapshotSearch" Padding="5" TextChanged="SnapshotSearchChanged"
+                             ToolTip="搜索配置名、来源或原因" AutomationProperties.Name="搜索快照配置名、来源或原因"/>
+                </StackPanel>
+                <DataGrid x:Name="SnapshotGrid" IsReadOnly="True" AutoGenerateColumns="False" CanUserAddRows="False"
+                          HeadersVisibility="Column" GridLinesVisibility="Horizontal" EnableRowVirtualization="True"
+                          AutomationProperties.Name="已保存的用户值、有效值和原因">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="配置项" Binding="{Binding Name}" Width="2*"/>
+                        <DataGridTextColumn Header="用户值" Binding="{Binding UserValue}" Width="*"/>
+                        <DataGridTextColumn Header="有效值" Binding="{Binding EffectiveValue}" Width="*"/>
+                        <DataGridTextColumn Header="来源" Binding="{Binding Origin}" Width="*"/>
+                        <DataGridTextColumn Header="原因 / 声明位置" Binding="{Binding Reasons}" Width="2*">
+                            <DataGridTextColumn.ElementStyle>
+                                <Style TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/></Style>
+                            </DataGridTextColumn.ElementStyle>
+                        </DataGridTextColumn>
+                    </DataGrid.Columns>
+                </DataGrid>
+            </DockPanel>
             <Grid x:Name="Editor" Visibility="Collapsed">
             <Grid.ColumnDefinitions><ColumnDefinition Width="42*" MinWidth="295"/><ColumnDefinition Width="5"/><ColumnDefinition Width="58*" MinWidth="360"/></Grid.ColumnDefinitions>
             <DockPanel Margin="15,16,8,12">
@@ -79,18 +141,59 @@
                     </DockPanel>
                 </StackPanel>
                 <CheckBox x:Name="ShowHidden" DockPanel.Dock="Top" Content="显示全部（含不可用项）" Margin="0,0,0,7" Click="VisibilityChanged"/>
-                <TreeView x:Name="Tree" SelectedItemChanged="Selected" BorderBrush="#CDDAD3"
-                          VirtualizingStackPanel.IsVirtualizing="True" VirtualizingStackPanel.VirtualizationMode="Recycling"
-                          ScrollViewer.CanContentScroll="True" AutomationProperties.Name="配置目录"/>
+                <ListBox x:Name="Tree" SelectionMode="Single" SelectionChanged="Selected"
+                         PreviewKeyDown="TreePreviewKeyDown"
+                         PreviewMouseRightButtonDown="TreeRightButtonDown" ContextMenuOpening="TreeContextMenuOpening"
+                         BorderBrush="#CDDAD3" Background="White" HorizontalContentAlignment="Stretch"
+                         VirtualizingPanel.IsVirtualizing="True"
+                         VirtualizingPanel.VirtualizationMode="Recycling"
+                         VirtualizingPanel.ScrollUnit="Pixel"
+                         VirtualizingPanel.CacheLength="1,1"
+                         VirtualizingPanel.CacheLengthUnit="Page"
+                         ScrollViewer.CanContentScroll="True"
+                         ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                         AutomationProperties.Name="配置目录">
+                    <ListBox.ItemContainerStyle>
+                        <Style TargetType="ListBoxItem">
+                            <Setter Property="Padding" Value="4,1"/>
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+                            <EventSetter Event="MouseDoubleClick" Handler="TreeItemDoubleClick"/>
+                        </Style>
+                    </ListBox.ItemContainerStyle>
+                    <ListBox.CommandBindings>
+                        <CommandBinding Command="ApplicationCommands.Copy" Executed="CopyFromTree" CanExecute="CanCopyFromTree"/>
+                    </ListBox.CommandBindings>
+                    <ListBox.ContextMenu>
+                        <ContextMenu x:Name="TreeContextMenu">
+                            <MenuItem x:Name="TreeCopyTitleMenuItem" Header="复制显示名称" Click="CopyHeadingClick"/>
+                            <MenuItem x:Name="TreeCopyMacroMenuItem" Header="复制 CONFIG_ 宏名" InputGestureText="Ctrl+C" Click="CopyMacroClick"/>
+                        </ContextMenu>
+                    </ListBox.ContextMenu>
+                </ListBox>
             </DockPanel>
             <GridSplitter Grid.Column="1" Width="5" HorizontalAlignment="Stretch" Background="#DCE4DF"/>
             <ScrollViewer Grid.Column="2" VerticalScrollBarVisibility="Auto">
+                <ScrollViewer.Resources>
+                    <Style TargetType="TextBlock">
+                        <Setter Property="TextWrapping" Value="Wrap"/>
+                    </Style>
+                </ScrollViewer.Resources>
                 <StackPanel Margin="23,20">
                     <TextBlock x:Name="Breadcrumb" Visibility="Collapsed" Foreground="#455F58" FontSize="12" Margin="0,0,0,6"/>
                     <TextBlock x:Name="Kind" Foreground="#266955" FontWeight="SemiBold" FontSize="13"/>
-                    <TextBlock x:Name="Heading" Text="选择菜单或配置项" FontSize="24" FontWeight="SemiBold" Margin="0,4,0,4"/>
-                    <TextBlock x:Name="Symbol" FontFamily="Consolas" Foreground="#3E6258"/>
-                    <TextBlock x:Name="State" Margin="0,4,0,10"/>
+                    <WrapPanel Margin="0,4,0,4">
+                        <TextBlock x:Name="Heading" Text="选择菜单或配置项" FontSize="24" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <Button x:Name="CopyTitleButton" Visibility="Collapsed" Content="复制名称" Padding="8,2" Margin="10,2,0,2"
+                                FontSize="12" VerticalAlignment="Center" ToolTip="复制当前条目的显示名称" Click="CopyHeadingClick"/>
+                    </WrapPanel>
+                    <WrapPanel x:Name="SymbolPanel" Visibility="Collapsed" Margin="0,0,0,2">
+                        <TextBlock x:Name="Symbol" FontFamily="Consolas" Foreground="#3E6258" VerticalAlignment="Center"/>
+                        <Button x:Name="CopyMacroButton" Content="复制宏名" Padding="8,2" Margin="10,0,0,0"
+                                FontSize="12" VerticalAlignment="Center" ToolTip="复制完整 CONFIG_ 宏名（树中按 Ctrl+C）" Click="CopyMacroClick"/>
+                    </WrapPanel>
+                    <TextBlock x:Name="State" Margin="0,4,0,6"/>
+                    <WrapPanel x:Name="SelectorLinks" Visibility="Collapsed" Margin="0,0,0,10"/>
                     <local:ConfigFields x:Name="Fields"/>
                     <TextBlock x:Name="HelpTitle" FontSize="16" FontWeight="SemiBold" Margin="0,12,0,4"/>
                     <TextBox x:Name="Help" IsReadOnly="True" TextWrapping="Wrap" BorderThickness="0" Padding="0" Background="Transparent"/>

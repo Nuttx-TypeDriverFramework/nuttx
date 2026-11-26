@@ -2,20 +2,16 @@
 
 set(NuttxSDK_VERSION "@PROJECT_VERSION@")
 set(NuttxSDK_ABI 1)
-set(NuttxSDK_SCHEMA_ABI 1)
 set(NuttxSDK_CORE_SOURCE "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_DATADIR@/nuttx/core")
-set(NuttxSDK_HOST_PROJECT "${NuttxSDK_CORE_SOURCE}/tools/PlatformConfigSdk/PlatformConfigSdk.csproj")
-set(NuttxSDK_SCHEMA_DIR "${NuttxSDK_CORE_SOURCE}/tools/PlatformConfigSchema")
+set(NuttxSDK_HOST_PROJECT "${NuttxSDK_CORE_SOURCE}/tools/CSConfig/Runtime/CSConfig.Runtime.csproj")
 if(NOT EXISTS "${NuttxSDK_CORE_SOURCE}/CMakeLists.txt" OR
-   NOT EXISTS "${NuttxSDK_HOST_PROJECT}" OR
-   NOT EXISTS "${NuttxSDK_SCHEMA_DIR}/schema/abi.schema.json")
+   NOT EXISTS "${NuttxSDK_HOST_PROJECT}")
   set(NuttxSDK_FOUND FALSE)
-  set(NuttxSDK_NOT_FOUND_MESSAGE "NuttxSDK source, Host project, or ABI schema is missing")
+  set(NuttxSDK_NOT_FOUND_MESSAGE "NuttxSDK source or Host project is missing")
   return()
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/NuttxSDKTargets.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/NuttxSDKModules.cmake")
 set_property(TARGET NuttxSDK::CoreSource PROPERTY NUTTX_CORE_SOURCE "${NuttxSDK_CORE_SOURCE}")
 set_property(TARGET NuttxSDK::HostTools PROPERTY NUTTX_HOST_PROJECT "${NuttxSDK_HOST_PROJECT}")
-set_property(TARGET NuttxSDK::HostTools PROPERTY NUTTX_SCHEMA_DIR "${NuttxSDK_SCHEMA_DIR}")
 check_required_components(NuttxSDK)

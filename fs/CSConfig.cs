@@ -198,8 +198,6 @@ internal sealed class FsMenu : Menu
 
         this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Fs.Hostfs.HostfsMenu>();
 
-        this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Fs.Rpmsgfs.RpmsgfsMenu>();
-
         this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Fs.Zipfs.ZipfsMenu>();
 
         this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Fs.Mnemofs.MnemofsMenu>();

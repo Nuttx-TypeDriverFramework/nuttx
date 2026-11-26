@@ -1,18 +1,15 @@
 """Run with python -B test_module_catalog.py; configure and compiler are not required."""
 import json
-import os
 from pathlib import Path
 import shutil
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 
 TOOLS = Path(__file__).resolve().parents[1]
 NUTTX = TOOLS.parents[1]
 sys.path.insert(0, str(TOOLS / "ProjectInit"))
 from module_catalog import Catalog, scan_modules
-import registry
 
 
 def dependency(target, package, version="1.0.0"):
@@ -25,15 +22,14 @@ class ModuleCatalogChecks(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.extra = Path(scratch.name)
         modules = NUTTX.parent / "modules"
-        self.board = modules / "boards/ics/ics-stm32h723zg"
-        self.soc = modules / "soc/st/stm32/h7"
+        self.board = modules / "ICS/boards/ics-stm32h723zg"
+        self.soc = modules / "ST/soc/stm32/h7"
         self.feature = self.extra / "software/any/vendor/crypto"
         self.roots = [self.board, self.soc, self.extra / "software"]
         self.feature.mkdir(parents=True)
         self.feature_data = {"formatVersion": 1, "target": "Feature::Crypto", "kind": "SERVICE",
-                             "version": "1.2.0", "sdkAbi": 1, "schemaAbi": 1, "sourceDir": ".",
-                             "nativeTarget": "Feature::NativeCrypto", "depends": [],
-                             "bindings": [], "schemaDir": "."}
+                             "version": "1.2.0", "sdkAbi": 1, "sourceDir": ".",
+                             "nativeTarget": "Feature::NativeCrypto", "depends": []}
         self.write(self.feature, self.feature_data)
 
     @staticmethod
@@ -70,34 +66,6 @@ class ModuleCatalogChecks(unittest.TestCase):
             a.resolve("NuttxModule::IcsH723Board:typed-base")
         self.assertEqual(b.resolve("NuttxModule::IcsH723Board:typed-base")[0].module.root, copied.resolve())
         self.assertEqual(a.modules[0].root, self.board.resolve())
-
-    def test_kernel_registry_rolls_back_whole_registration(self):
-        copy = self.extra / "other-board"
-        shutil.copytree(self.board, copy)
-        kernel_b = self.extra / "kernel-b"
-        kernel_b.mkdir()
-        (kernel_b / "CSConfig.cs").touch()
-        with patch.dict(os.environ, {registry.OVERRIDE: str(self.extra / "registry")}):
-            registry.register("kernel", "A", NUTTX)
-            registry.register("kernel", "B", kernel_b)
-            registry.register_modules("A", [self.board])
-            registry.register_modules("B", [copy, self.soc])
-            prior = registry.resources("A")
-            db = registry.root() / "A/csconfig-resources.sqlite3"
-            saved = db.read_bytes()
-            registry.register_modules("A", [self.board])
-            self.assertEqual(db.read_bytes(), saved)
-            # The first new insert must roll back if a later package conflicts.
-            with self.assertRaisesRegex(ValueError, "already registered"):
-                registry.register_modules("A", [self.feature, copy])
-            self.assertEqual(registry.resources("A"), prior)
-            self.assertEqual(db.read_bytes(), saved)
-            a = Catalog(NUTTX, [path for _, _, path in prior])
-            b = Catalog(kernel_b, [path for _, _, path in registry.resources("B")])
-            key = "NuttxModule::IcsH723Board:typed-base"
-            with self.assertRaisesRegex(ValueError, "No matching dependency"):
-                a.resolve(key)
-            self.assertEqual([m.kind for m in b.resolve(key)[1]], ["SOC", "BOARD"])
 
     def test_equal_board_directory_names_are_only_display_aliases(self):
         other = self.extra / "other-vendor" / self.board.name

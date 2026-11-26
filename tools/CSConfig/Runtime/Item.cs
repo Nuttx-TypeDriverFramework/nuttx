@@ -1,4 +1,4 @@
-namespace CSConfig.AuthoringDemo;
+namespace CSConfig.Runtime;
 
 public interface IItem
 {
@@ -54,9 +54,9 @@ public abstract class Item : IItem
     }
 }
 
-public sealed class Menu : Item
+public sealed class SessionMenu : Item
 {
-    internal Menu(MenuSession session, MenuNode node) : base(session, node) { }
+    internal SessionMenu(MenuSession session, MenuNode node) : base(session, node) { }
 }
 
 internal sealed record ItemSnapshot(NodeState State, bool Visible, bool Active, bool ReadOnly, string[]? Members);
@@ -104,16 +104,6 @@ public sealed partial class MenuSession
         batch?.Undo.Push(subscription.Attach);
     }
 
-    private void ClearHandlers(MenuNode owner)
-    {
-        if (owner.OwnedHandlers == null) return;
-        foreach (var subscription in owner.OwnedHandlers.ToArray())
-        {
-            subscription.Detach();
-            batch.Undo.Push(subscription.Attach);
-        }
-    }
-
     private static bool Visible(MenuNode node)
     {
         for (MenuNode? current = node; current != null; current = current.Owner)
@@ -133,7 +123,7 @@ public sealed partial class MenuSession
     private void RememberItem(MenuNode node)
     {
         if (declaring || node.Item?.Subscribers is not { Count: > 0 } || batch.ItemEvents.ContainsKey(node)) return;
-        batch.ItemEvents.Add(node, new(node.State, node.Visible, Active(node), ReadOnly(node), node.Item is Menu ? DirectMembers(node).ToArray() : null));
+        batch.ItemEvents.Add(node, new(node.State, node.Visible, Active(node), ReadOnly(node), node.Item is SessionMenu ? DirectMembers(node).ToArray() : null));
         batch.EventPaths[node] = currentEvent;
         batch.EventOrder.Enqueue(node);
     }
@@ -141,8 +131,10 @@ public sealed partial class MenuSession
     private void RememberParent(MenuNode node)
     {
         for (var parent = node.Owner; parent != null; parent = parent.Owner)
-            if (parent.Item is Menu) { RememberItem(parent); return; }
+            if (parent.Item is SessionMenu) { RememberItem(parent); return; }
     }
+
+    private const int MaxTotalItemEventsPerTransaction = 512;
 
     private void NotifyItems()
     {
@@ -157,6 +149,8 @@ public sealed partial class MenuSession
             if (before.Visible == node.Visible && before.Active == Active(node) && before.ReadOnly == ReadOnly(node) && before.State.SameValue(node.State) &&
                 Same(previousField, node.Field) &&
                 (before.Members == null || before.Members.SequenceEqual(DirectMembers(node)))) continue;
+            if (++batch.TotalItemEvents > MaxTotalItemEventsPerTransaction)
+                throw new ConfigCycleException($"检测到配置联动死循环（单次事务事件级联超过 {MaxTotalItemEventsPerTransaction} 次未收敛）：{DescribeNode(node)}");
             var previous = currentEvent;
             currentEvent = FollowEvent(node, batch.EventPaths.GetValueOrDefault(node));
             try

@@ -50,6 +50,7 @@
 #include <nuttx/serial/uart_ram.h>
 #include <nuttx/syslog/syslog.h>
 #include <nuttx/syslog/syslog_console.h>
+#include <nuttx/typed/console.h>
 #include <nuttx/thermal.h>
 #include <nuttx/timers/ptp_clock_dummy.h>
 #include <nuttx/timers/capture.h>
@@ -191,6 +192,8 @@ void drivers_initialize(void)
   lwlconsole_init();
 #elif defined(CONFIG_CONSOLE_SYSLOG)
   syslog_console_init();
+#elif defined(CONFIG_TYPED_DRIVER_FRAMEWORK) && defined(CONFIG_DEV_CONSOLE)
+  os_console_early_initialize();
 #endif
 
 #ifdef CONFIG_UART_HOSTFS

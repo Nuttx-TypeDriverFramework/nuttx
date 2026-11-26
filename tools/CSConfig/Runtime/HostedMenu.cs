@@ -1,4 +1,4 @@
-namespace CSConfig.AuthoringDemo;
+namespace CSConfig.Runtime;
 
 // Values governed by imported Kconfig rules still participate in this session's read tracking and events.
 public sealed class BoundItem : Item
@@ -7,7 +7,7 @@ public sealed class BoundItem : Item
     public string Value => (string)Session.Read(Node).Value!;
 }
 
-internal sealed partial class MenuScope
+internal sealed partial class SessionScope
 {
     internal BoundItem Bind(string key, string label, FieldKind kind)
     {
@@ -26,24 +26,19 @@ public sealed partial class MenuSession
         declaring = true;
         try { initialize(); } finally { declaring = false; }
     }
-    internal void Committed() => Changed?.Invoke(this,EventArgs.Empty);
-    internal Action<string,string>? HostedEdit;
+    internal void Committed() => Changed?.Invoke(this, EventArgs.Empty);
+    internal Action<string, string>? HostedEdit;
     internal Action<string>? HostedSave, HostedLoad, HostedExport;
-    internal void Recalculate(string key) => Invalidate(nodes[key]);
     internal Action<Action>? HostedChange;
     internal bool Editing => batch != null;
-    internal bool StructureChanged => batch.StructureChanged;
-    internal IEnumerable<string> MenuStates => batch.MenuStates;
     internal void ChangeItem(Action change)
     {
         if (HostedChange != null) HostedChange(change); else Transaction(change);
     }
-    internal IEnumerable<string> Touched => batch.Before.Keys;
     internal MenuNode NodeFor(string key) => nodes[key];
     public IItem? FindItem(string key) => nodes.GetValueOrDefault(key)?.Item;
-    internal IReadOnlyDictionary<string,string> Selections => selections;
 
-    internal void RefreshMenu(Menu item, bool visible, bool active, string? selected)
+    internal void RefreshMenu(SessionMenu item, bool visible, bool active, string? selected)
     {
         var node = item.Node;
         if (node.Visible == visible && node.Active == active && Equals(node.State.Value, selected)) return;
@@ -66,18 +61,19 @@ public sealed partial class MenuSession
         }
     }
 
-    internal void RefreshChoice(Menu item, string label, IReadOnlyList<Option> options, string? selected, bool visible,bool active)
+    internal void RefreshChoice(SessionMenu item, string label, IReadOnlyList<Option> options, string? selected, bool visible, bool active, bool choiceLocked = false)
     {
         var node = item.Node;
         var field = node.Field;
-        if (field != null && field.SelectedKey == selected && field.IsVisible == visible && field.IsActive == active && field.IsReadOnly == (item.IsReadOnly || !visible || options.Count == 0) && field.Options.SequenceEqual(options)) return;
+        bool readOnly = item.IsReadOnly || choiceLocked || !visible || options.Count == 0;
+        if (field != null && field.SelectedKey == selected && field.IsVisible == visible && field.IsActive == active && field.IsReadOnly == readOnly && field.Options.SequenceEqual(options)) return;
         RememberItem(node);
         var old = node.State;
         batch.Undo.Push(() => node.State = old);
         batch.Before.TryAdd(node.Key, field);
         if (field == null) { FieldCount++; batch.Undo.Push(() => FieldCount--); }
-        node.State = new(selected, new Field(node.Key,label,[],FieldKind.Choice,
-            options.FirstOrDefault(o => o.Key == selected)?.Label ?? "", selected, options, visible) { IsActive = active, IsReadOnly = item.IsReadOnly || !visible || options.Count == 0 });
+        node.State = new(selected, new Field(node.Key, label, [], FieldKind.Choice,
+            options.FirstOrDefault(o => o.Key == selected)?.Label ?? "", selected, options, visible) { IsActive = active, IsReadOnly = readOnly });
         foreach (var consumer in node.Consumers) Invalidate(consumer);
     }
 

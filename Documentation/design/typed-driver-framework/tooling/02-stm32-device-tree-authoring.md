@@ -1,45 +1,63 @@
 # STM32 板级设备树如何选芯片、写接线和校验
 
-本页定义下一版 PC 端 C# 编写接口。示例沿用 ICS 的时钟、串口和缓冲配置，展示拟议写法。现有构建使用板包自己的 board.cs。本文与文档目录中的示例均属于设计交付。
+## 当前 PC 实现如何找到一块板的硬件
 
-## 板作者只选一次完整料号
+从板的 [devicetree/board.cs](../../../../../modules/ICS/boards/ics-stm32h723zg/devicetree/board.cs) 沿 `STM32H723ZGT6.Chip` 可以追到 ST 包内的具体声明。
+
+```text
+modules/
+  ST/soc/stm32/h7/devicetree/
+    STM32H7/
+      STM32H7.cs                    系列共有资源
+      STM32H723/
+        STM32H723.cs                H723 型号差异、CPU 及路线
+        STM32H723VGT6.cs            VGT6，LQFP100
+        STM32H723ZGT6.cs            ZGT6，LQFP144
+    vendor/                        ST 发布的两份封装 XML 与许可
+  ICS/boards/ics-stm32h723zg/devicetree/
+    board.cs                       ZGT6 在该板的时钟、引脚、DMA 和中断接线
+```
+
+H7 的 Host 项目直接编译上述 C#。型号继承系列资源，料号绑定型号与独立封装数据。两个料号都有 USART1，PA9 在 VG 为物理 68 脚，在 ZG 为 101 脚。PG11 仅在 ZG 引出，为 126 脚。给 VG 板引用 PG11 会在执行声明时报告所选料号与封装。[系列定义](../../../../../modules/ST/soc/stm32/h7/devicetree/STM32H7/STM32H7.cs) · [型号定义](../../../../../modules/ST/soc/stm32/h7/devicetree/STM32H7/STM32H723/STM32H723.cs) · [ZG 料号](../../../../../modules/ST/soc/stm32/h7/devicetree/STM32H7/STM32H723/STM32H723ZGT6.cs)
+
+SoC 的 `module.json` 用 `hostProject` 定位编译项目，用 `deviceTreeRoot` 定位硬件声明目录。板清单的 `deviceTreeAuthor` 指向自己的入口。CMake 从注册的包分别解析这三个路径，跟踪各层 C#、封装 XML、项目文件和板的 Host 实现。输入变化时重新执行板声明并冻结新结果。板清单的 `hostProject` 和 `platformExporter` 指定实现 `IBoardPlatformExporter` 的项目与类型，`boardHeader` 和 `deviceTreeOutputs` 指定内核所用的板头与作者产物。项目和设备树目录之外的源码在 `hostSourceRoots` 声明，修改这些输入会重新生成并编译选中的包。[构建依赖](../../../../tools/CSConfig/selected-board.cmake)
+
+## 声明多个 UART 并选择控制台
+
+`BoardDeviceTree.Uarts` 接收板上的串口声明，`Console` 选择其中一个已启用的物理实例。`BoardUart` 分别持有引脚、收发方式、HAL 线路配置、DMA 路线、NVIC 优先级和容量。两路独立使用同一份产品默认容量。完整示例可以直接通过 .NET 执行。[可运行示例](examples/h723-uart/board.cs) · [实际板作者](../../../../../modules/ICS/boards/ics-stm32h723zg/devicetree/board.cs)
 
 ```csharp
-var chip = ST.STM32.STM32H7.STM32H723.STM32H723ZGT6.Chip;
-return BoardDeviceTree.Define(args, chip, board =>
+var auxiliary = new BoardUart(transport)
 {
-    // 接线节选。完整示例还配置时钟、DMA、中断和串口参数。
-    var consoleUart = board.Uart.Use(chip.USART1);
-    consoleUart.Tx = chip.PA9;
-    consoleUart.Rx = chip.PA10;
-});
+    Instance = chip.USART6, Tx = chip.PC6, Rx = chip.PC7,
+    Path = "/dev/uart1", Line = Line(460800),
+    RxIdleAfterOneFrame = true,
+    RxAllowBounce = useDma, TxAllowBounce = useDma,
+    RxRingBytes = 512, // 仅此端口扩大接收环
+    Dma = new(Rx: chip.DMA1.Stream2, Tx: chip.DMA1.Stream3)
+};
+
+// BoardDeviceTree 初始化器中的选择
+Console = chip.USART1,
+Uarts = [primary, auxiliary]
 ```
 
-从左到右是厂商、产品线、系列、型号和完整订货料号。末尾的 Chip 值携带当前料号身份。独立 DIY 板可选择同级 STM32H723VGT6.Chip。完整料号的静态目录预先提供只读 Chip、外设、GPIO 和 DMA 资源引用。chip.USART1、chip.PA9 和 chip.DMA1.Stream0 均取自所选目录。每个资源引用同时保留所属 chip 身份和系列资源身份。C# 类型区分 UART 实例、GPIO 引脚和 DMA 路线，IDE 可以显示整个系列的具名成员。能补全一个成员只说明系列目录收录了它。是否适用于这次配置由 PC 在执行 board.cs 时裁决。
+| 实例 | 设备路径 | TX / RX | 串口参数 | DMA1 候选 RX / TX |
+|---|---|---|---|---|
+| USART1，控制台 | `/dev/uart0` | PA9 / PA10，AF7 | 921600，8N1 | Stream0 / Stream1 |
+| USART6，演示接线 | `/dev/uart1` | PC6 / PC7，AF7 | 460800，8N1 | Stream2 / Stream3 |
 
-BoardDeviceTree.Define 在本次回调内提供独立的板配置草稿。board.Uart.Use(chip.USART1) 和 board.Uart.Use(chip.USART2) 各返回一个板内配置对象，分别记录其引脚、波特率、收发方式、DMA 候选和 NVIC 优先级。Use 引用芯片已有的控制器；同一板重复占用同一控制器应报冲突。回调结束即冻结，硬件启动顺序由依赖关系决定。
+两路默认分别使用 IRQ 收发。示例晶振为 8 MHz，PLL 配置产生 550 MHz SYSCLK、275 MHz HCLK，两个 APB 均为 137.5 MHz。USART1 和 USART6 共用一组 RCC 时钟选择器。USART6 的 PC6/PC7 经过封装和复用表校验，实际 PCB 连接待实板确认。[封装引脚](../../../../../modules/ST/soc/stm32/h7/devicetree/vendor/STM32H723/STM32H723ZGTx.xml) · [串口引脚复用](../../../../../modules/ST/soc/stm32/h7/devicetree/STM32H7/Stm32H7UartRoute.cs) · [H723 AF 表](../../../../../modules/ST/soc/stm32/h7/devicetree/STM32H7/STM32H723/H723PinAfData.cs)
 
-## 同一块示意板的两路 UART
+SoC Host 集中声明每个普通端口的默认容量。单口默认 RX 环为 256 B，分成 4 个 64 B 槽，包池为 2 × 64 B，复制发送区为 128 B。两路默认配置合计预留 512 B 的 RX 环、256 B 的包载荷和 256 B 的复制发送区。上例仅将 USART6 的 RX 环增至 512 B，因此两路 RX 环合计 768 B、12 个槽。Host 会校验覆盖后的环至少容纳两个完整槽，槽边界须满足 H723 的缓存行对齐要求。[串口默认容量](../../../../../modules/ST/soc/stm32/h7/host/UartDefaults.cs)
 
-[完整 board.cs](examples/h723-uart/board.cs) 只选一次 ZGT6，沿用 8 MHz HSE 与 PLL1，推导 SYSCLK 550 MHz、HCLK 275 MHz、PCLK1/PCLK2 各 137.5 MHz。两个 kernel 时钟虽然频率相同，选择器分别取自各自的时钟域。两路均为 IRQ 收发；USART1 保留板上既有的 DMA 候选与优先级，IRQ 模式下不占 stream 或启用 DMA IRQ。USART2 无须填写 DMA 路线。每实例沿用产品 UART 容量默认，按两个活动实例分别计入预算；RAW 接收不创建分隔符包池，Console 的队列与包大小按已有服务容量规则核对。
+注册工程生成的 `board-tree/hardware-declaration.json` 在每个 `uarts[].capacities` 下列出全部生效值。`board-tree/generated/typed/ics_h723_uart_selected.h` 中的 `DT_ICS_H723_UART_TOTAL_*` 给出启用端口各存储池的字节数或槽数。总 RAM 还包括各槽控制结构、框架、栈和对齐空间，核对本次 ARM 链接生成的 `nuttx.map`。DMA 中转池单独由 `BouncePool` 声明，当前双 DMA 产品另预留 2 × 128 B。
 
-| 板内用途 | UART 与接线（MCU 侧） | 唯一收发消费者 |
-|---|---|---|
-| 板控制台 | /dev/uart0，USART1 TX=PA9 (#101)、RX=PA10 (#102)，PCLK2、USART1_IRQn、921600 | Console 接管 typed UART Session。RX 按 LF 交完整包给标准输入，TX 承接标准输出。 |
-| 外接示例器件 | /dev/uart1，USART2 TX=PA2 (#36)、RX=PA3 (#37)，PCLK1、USART2_IRQn、115200 | DemoUartChip 的 native 驱动独占消费此 parent 的 RX chunk，并经同一 parent 提交 TX。器件向应用发布自己的 /dev/demo0。 |
+冻结模型为每个已启用实例保存独立的设备 ID、路径、HAL 选项和资源引用。改变声明顺序会改变生成表的顺序，物理实例的身份保持稳定。将次路的 `Enabled` 设为 `false` 会移除该节点；关闭当前控制台需要同时选择另一个启用实例。普通 UART/USART 使用 DMA1/2，由所选封装限制可用引脚。LPUART1 的时钟与 BDMA 需要专门适配。
 
-ZGT6 封装的实际信号见 [ST 引脚 XML](../../../../../modules/soc/st/stm32/h7/host/source/STM32H723ZGTx.xml)，两个独立 IRQ 和 APB 总线地址见 [H723 CMSIS](../../../../../modules/soc/st/stm32/h7/hal/CMSIS/Device/ST/STM32H7xx/Include/stm32h723xx.h)，两个 UART 的 kernel mux 见 [HAL RCC](../../../../../modules/soc/st/stm32/h7/hal/STM32H7xx_HAL_Driver/Inc/stm32h7xx_hal_rcc_ex.h)。现有 ICS 板级 Host 入口声明 USART1。USART2 是目标设计，其板外 TX/RX 连线仅作示意，不能据此宣称 ICS PCB、Host 生成或固件已支持第二路。
+## 外接器件与终端服务
 
-Attach 的接收者即器件唯一的 typed UART parent。new DemoUartChip() 只在 PC 上创建一个外接器件实例描述，包含该器件类型身份；它不创建 UART 控制器，也不操作引脚。DemoUartChip 为虚构器件，本文仅定义其挂接与独占收发关系。真正生成需要已选器件包提供 native 驱动和接口，缺失时按下面的失败合同退出。
-
-应用侧示意（待 native 服务及器件发布后）：
-
-```c
-puts("ready");                         // stdout → Console → USART1
-device = GenericOpen("/dev/demo0", …); // 通过器件自己的接口使用，USART2 由驱动持有
-```
-
-控制台内部使用 typed UART，stdio 由 Console 服务提供。应用消费终端或子器件，不再打开父 UART 竞争 RX/TX。详见 [Console 所有权](../services/01-console-shell.md)。
+单独的器件包可设计为持有一个 typed UART，向应用提供自己的设备路径，例如 `/dev/demo0`。该设计需要实际的器件驱动和独占收发契约。上面的可运行示例发布两路 UART。终端输入和子器件协议属于各自的服务。[Console 所有权](../services/01-console-shell.md)
 
 ## 厂商包怎样维护
 

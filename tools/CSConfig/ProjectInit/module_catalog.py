@@ -1,8 +1,13 @@
 """Discover package manifests and select the module graph before configuring a product."""
-from dataclasses import dataclass
+from __future__ import annotations
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 from pathlib import Path
 import re
 import runpy
+
+if TYPE_CHECKING:
+    from registry import Package
 
 read_metadata = runpy.run_path(str(Path(__file__).resolve().parents[2] /
                                    "ModuleSdk/module_metadata.py"))["read_metadata"]
@@ -12,6 +17,9 @@ read_metadata = runpy.run_path(str(Path(__file__).resolve().parents[2] /
 class Module:
     manifest: Path
     data: dict
+    package: Package | None = None
+    name: str | None = None
+    requires: dict = field(default_factory=dict)
 
     @property
     def root(self):
@@ -31,7 +39,7 @@ class Module:
 
     @property
     def key(self):
-        return self.target
+        return f"{self.package.id}/{self.name}" if self.package else self.target
 
 
 @dataclass(frozen=True)
@@ -46,6 +54,13 @@ class Board:
 def _version(text):
     # CMake VERSION_LESS compares the numeric components of the package version.
     return tuple(map(int, re.match(r"\d+\.\d+\.\d+", text).group().split(".")))
+
+
+def _release_order(text):
+    # SemVer orders a final release after prereleases with the same numeric core.
+    release, sep, prerelease = text.split("+", 1)[0].partition("-")
+    parts = tuple((0, int(s)) if s.isdigit() else (1, s) for s in prerelease.split("."))
+    return _version(release), not sep, parts, text
 
 
 def _unique(items, selection):
@@ -94,9 +109,9 @@ def scan_modules(roots: list[Path]):
 
 
 class Catalog:
-    def __init__(self, nuttx_root: Path, manifests: list[Path]):
+    def __init__(self, nuttx_root: Path, manifests: list[Path] = (), *, published=None):
         self.nuttx_root = Path(nuttx_root).resolve(strict=True)
-        self.modules = tuple(_read_modules(manifests))
+        self.modules = tuple(_read_modules(manifests) if published is None else published)
 
     def boards(self):
         found = []
@@ -106,7 +121,7 @@ class Catalog:
                 config = path.parent.name
                 found.append(Board(f"sim:{config}", "sim", config, path, None))
         for module in (m for m in self.modules if m.kind == "BOARD"):
-            name = module.root.name
+            name = module.name or module.root.name
             for path in sorted((module.root / module.data["boardConfigRoot"]).glob("*/defconfig")):
                 config = path.parent.name
                 found.append(Board(f"{module.key}:{config}", name, config, path, module))
@@ -123,11 +138,18 @@ class Catalog:
         packages = {}
         native_targets = {}
         targets = {}
+        selected_packages = {}
         roots = [board.module] if board.module else []
         for key in extra_modules:
-            roots.append(_unique([m for m in self.modules if m.target == key], f"module {key!r}"))
+            roots.append(_unique([m for m in self.modules if m.key == key], f"module {key!r}"))
+
+        for module in roots:
+            if module.package:
+                selected_packages[module.package.id] = module.package
 
         def visit(module):
+            if module.package:
+                selected_packages[module.package.id] = module.package
             prior = targets.setdefault(module.target, module)
             if prior.manifest != module.manifest:
                 raise ValueError(f"CMake target {module.target} would refer to both {prior.manifest} and {module.manifest}")
@@ -149,8 +171,23 @@ class Catalog:
                     raise ValueError(f"{target} requested via conflicting CMake packages: {previous}, {package}")
                 candidates = [m for m in self.modules if m.target == target and
                               (module.kind != "BOARD" or m.kind == "SOC")]
+                provider = module.requires.get(target)
+                if provider:
+                    candidates = [m for m in candidates if m.package and m.package.id == provider["package"]
+                                  and m.name == provider["id"] and
+                                  ("version" not in provider or provider["version"] == m.package.version)]
+                candidates = [m for m in candidates if not m.package or
+                              selected_packages.get(m.package.id, m.package) == m.package]
                 compatible = [m for m in candidates if _version(m.version) >= _version(minimum)]
+                if compatible and all(m.package for m in compatible):
+                    providers = {m.package.id for m in compatible}
+                    if len(providers) == 1:
+                        compatible = [max(compatible, key=lambda m: _release_order(m.package.version))]
                 label = f"dependency of {module.key}: {package} {minimum} ({target})"
+                if provider:
+                    label += f" from {provider['package']}/{provider['id']}"
+                    if "version" in provider:
+                        label += f"@{provider['version']}"
                 if candidates and not compatible:
                     raise ValueError(f"No compatible {label}; available: " +
                                      ", ".join(f"{m.key} {m.version}" for m in candidates))

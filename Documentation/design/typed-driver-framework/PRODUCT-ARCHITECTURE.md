@@ -1,0 +1,205 @@
+# 产品与系统架构总纲（Product & Architecture Charter）v2
+
+> **文档定位**：本工作区的 **#1 权威产品定义与系统架构宪章**。
+> **实施依据**：具体需求、接口与工作包见 [v2 重构需求规格](v2-requirements.md)（规范性文档）；问题诊断与设计推导见 [设计与实现问题审阅报告](design-and-implementation-review.md)（背景材料）。
+> **修订记录**：2026-11-27 按 v2 需求规格整体改写。旧版本（以 BuiltIn 为主、Local-COM `os_unknown`、异步请求与事件订阅）已废止，可从版本历史查阅。
+
+---
+
+## 1. 产品定位
+
+### 1.1 我们要解决的问题
+
+1. **同一份固件适配多种硬件**。工业产品通常有多种板子（不同接线、不同外设组合、不同晶振），但芯片相同。为每种板子单独编译、单独测试、单独发布固件，维护成本随板子数量成倍增长。**本产品的第一功能是：一份固件可以运行在多块板子上，每块板子对应一份二进制设备树（DTB），烧录不同的 DTB 即可适配不同的板子；固件还可以预留当前板子没有用到的驱动（例如 SPI、W25Qxx），供以后的板子直接使用。**
+2. **弱类型的外设接口**。`open/read/write/ioctl(fd, cmd, void*)` 把结构化外设压扁成字节流，编译器无法检查参数类型，帧边界、零拷贝接收、超时、取消、关闭排空都缺乏统一语义。
+3. **硬件配置错误要到上板才发现**。引脚复用、时钟、波特率误差、DMA 争用散落在 Kconfig、文本 DTS 和宏里，确定性的物理错误往往到固件烧录后外设静默失效才被发现。
+4. **魔改 RTOS 变成无法升级的孤岛**。芯片与板级代码散落在内核仓，逐渐丧失合入上游修复和演进的能力。
+
+### 1.2 产品公式：四个自研支柱 + 一个纯净上游锚点
+
+| 组成 | 位置 | 职责 |
+|---|---|---|
+| **支柱一：强类型驱动框架** | `nuttx/include/nuttx/typed/`、`nuttx/drivers/typed/` | 每个外设族一套强类型、同步阻塞的 C API；带代际号的值句柄；DTB 解码与分级启动；DMA/Cache/内存域安全契约 |
+| **支柱二：可执行 C# 设备树** | 硬件模型位于 `modules/`；通用契约位于 `nuttx/tools/CSConfig/Hardware/` | 用强类型 C# 描述芯片与板级接线；一份固件由一个主板文件 `board.cs` 定义（主板硬件 + 固件级声明）；Host 构建期完成全部物理校验 |
+| **支柱三：树外模块包** | `modules/<Vendor>/` | 芯片包（芯片模型 + 驱动 + Provider）、片外器件包（与芯片无关）、板包（主板文件与可选的衍生板文件） |
+| **支柱四：CSConfig 统一工具** | `nuttx/tools/CSConfig/` | **唯一的 Host 工具**：同一进程内加载设备树、把芯片事实注入配置求解（选定 H723 即锁定 ARM，隐藏其它架构选项）、求解内核配置、统一生成固件侧 C 代码与每块板的 DTB。通用部分不含 NuttX 专有代码，**规划独立开源**；NuttX 专有部分位于 `Hosts/NuttX/` 适配层。`convert.py --sync-upstream` 吸收上游 Kconfig |
+| **锚点：上游 NuttX 核心** | `sched/`、`fs/`、`mm/`、`net/`、`libs/`、公共 `arch/` | 保持原貌，只通过极少数明确列出的接缝协作（第 6 章） |
+
+---
+
+## 2. 最高工程准则
+
+1. **零向后兼容，先删除**。错误抽象、平行管线、多代重叠实现、死代码，一律直接删除并收敛为唯一实现，禁止叠加 Adapter / Wrapper 兼容层。
+2. **一条路径**。固件只有一条启动路径（解码 DTB），工具链只有一条生成管线，工作区只有一种格式。
+3. **编译期能确定的事，不留到运行期；运行期必须处理的事，不假装编译期已经保证**。驱动、Provider、配置结构体类型、别名在编译期确定并由编译器检查；设备实例来自 DTB，在固件中作为不可信输入完整校验。
+4. **同一个 ELF 内部没有版本握手**。禁止 `os_abi_header` 一类的伪跨进程仪式。DTB 跨越了二进制边界，其 `format-version` 与 `firmware-fingerprint` 是必要的跨二进制契约，不属于被禁止的仪式。
+5. **不为假想需求预留机制**。没有真实产品需求的能力（运行中热切换设备树、空壳外设目录、跨芯片型号的单镜像）不做。
+6. **最小化侵入上游**。修改范围见第 6 章。
+
+---
+
+## 3. 工程角色与目标体验
+
+### 3.1 应用工程师
+
+- 普通文件、目录、管道、网络 socket：使用标准 POSIX FD。
+- 物理外设：使用强类型、**零 `void*`** 的 C API，通过**别名**（对应 Linux 设备树的 `aliases`）打开设备，代码与板子无关。
+- 所有可能阻塞的调用都带截止时间；另一个任务可以中止阻塞中的调用；没有后台框架线程，接收数据直接拷入用户缓冲区，同时支持零后台线程的轻量侵入式底层事件回调（供任务唤醒使用）。
+
+```c
+#include <nuttx/typed/uart.h>
+#include <generated/typed/devices.h>
+
+os_result modbus_task(void)
+{
+  os_uart uart;
+  uint8_t buf[256];
+  os_uart_rx_info info;
+
+  OS_TRY(os_uart_open(OS_ALIAS_MODBUS, &uart));        /* A 板上是 USART1，B 板上是 USART3，代码相同 */
+  for (;;)
+    {
+      if (os_uart_read(uart, buf, sizeof(buf), OS_DEADLINE_MS(500), &info).code == OS_OK)
+        {
+          handle_frame(buf, info.bytes_read);          /* 数据已在用户 buf 中，可任意读写 */
+        }
+    }
+}
+```
+
+### 3.2 单板硬件工程师（板子作者）
+
+**一份固件只有一个主板文件 `board.cs`**，同时描述两件事：
+
+- **主板硬件**：外设实例与引脚、可用的 DMA stream、晶振与时钟方案、片外器件及其总线挂接、设备级参数（波特率、接收模式、缓冲区大小、是否使用 DMA）、别名（`aliases`）和控制台（`chosen`）。它生成内嵌在固件中的默认 DTB。
+- **固件级声明**（`Firmware` 段）：只写**主板设备隐含需要之外**的内容，包括 DTB 分区地址、预留驱动 `AlsoSupport`（例如主板没有 SPI，但要让以后的板子可以用 SPI 和 W25Qxx）、容量上调、只在部分板子上存在的可选别名。主板上用到的驱动自动编入固件，不需要重复声明。
+
+另一块板子要用同一份固件时，为它写一个**衍生板文件**：继承主板文件，只写硬件差异，生成自己的 DTB；它不能修改固件级声明。
+
+- IDE 补全即数据手册：`chip.USART1`、`chip.PA9`、`chip.DMA1.Stream0`，不存在的引脚和外设在类型层面写不出来。
+- 以下错误在 Host 构建时报错，并指向具体文件和字段：引脚未引出或不支持该复用、PLL/VCO/总线频率越界、波特率误差超限、引脚/外设/DMA/IRQ 争用、衍生板用到了未收录的驱动、超出容量上限、缺少必需的别名。
+- 禁止在 `board.cs` 中写会话数量或任何按配置名的分支。
+
+### 3.3 芯片与驱动工程师
+
+- 芯片包位于 `modules/<Vendor>/soc/<family>/`，与内核仓解耦，只依赖公开头文件。
+- **只提供数据，不写代码生成器**：芯片模型（Series → Line → Package，引脚数据来自原厂 XML 并校验哈希）、Provider 节点、外设节点。节点返回带类型的 C 值（`CValue`），C 代码和 DTB 由通用层生成。
+- **系列与型号分离**：系列公共驱动和全芯片共享 Provider（时钟、引脚、中断、DMA）面向整个系列编写；型号差异只放在型号子目录的变体钩子和数据中。
+- **原厂库使用规则**：初始化与去初始化使用原厂 HAL（无 HAL 的芯片使用其官方标准外设库）；寄存器访问使用 HAL 宏或 LL；**禁止使用 HAL 的 IT/DMA 传输状态机和 HAL 回调**；禁止直接写寄存器位域。
+
+### 3.4 片外器件驱动工程师
+
+片外器件包（如 W25Qxx）位于 `modules/<Vendor>/devices/`，**只依赖通用契约和族包，不引用任何芯片类型**，同一份代码可以挂在任何芯片的总线下。
+
+### 3.5 平台维护者
+
+- 上游核心保持原貌，同步上游时低冲突。
+- 完整保留 `nuttx/`、`apps/` 下的上游 `Kconfig`；拉取上游后执行 `python nuttx/tools/CSConfig/Convert/convert.py --sync-upstream`，按 `product-scope.json` 增量同步软件配置，并剔除上游芯片、旧板和旧的 `ioctl`/Upper-Half 物理驱动框架。
+- 构建期 100% 由 C# 完成配置求解与代码生成，不调用 Python Kconfiglib。
+
+---
+
+## 4. 架构与数据流
+
+### 4.1 总览
+
+```mermaid
+flowchart TB
+  subgraph Host["Host 构建期：CSConfig 单一工具（单进程，产物全部位于 build 目录）"]
+    MB["主板文件 board.cs<br/>主板硬件 + 固件级声明"]
+    DB["衍生板文件（可选，多份）"]
+    SOC["芯片包 Host 程序集"]
+    DEV["片外器件包"]
+    FAM["族包（NuttX 适配层）"]
+    CG["CSConfig.Codegen"]
+    CS["CSConfig.Config 配置求解"]
+    MB --> CG
+    DB --> CG
+    SOC --> CG
+    DEV --> CG
+    FAM --> CG
+    MB -->|"芯片事实 + 驱动符号（OS_UART、OS_SPI、W25QXX ...）"| CS
+  end
+  CG -->|"驱动表 / 解码表 / 静态池 / 别名表 / Flash 布局 / 内嵌默认 DTB"| FW["固件（一份）"]
+  CS -->|"config.h：决定编译哪些驱动"| FW
+  CG -->|"每块板一份"| DTB["*.dtb、*-dtb.hex"]
+  subgraph MCU["上电"]
+    S0["Stage 0：校验并直读定长前置头<br/>失败则使用内嵌默认 DTB"] --> CLK["配 PLL + 开 Cache + 点亮早期串口"]
+    CLK --> NX["nx_start"]
+    NX --> BOOT["board_late_initialize → os_platform_boot<br/>解码 FDT 树 → 解析别名 → 父先子后 probe"]
+    BOOT --> APP["应用任务"]
+  end
+  FW --> MCU
+  DTB --> MCU
+```
+
+### 4.2 分层与依赖规则
+
+| 层 | 位置 | 允许依赖 | 禁止 |
+|---|---|---|---|
+| 应用 | `apps/`、客户应用 | `<nuttx/typed/*.h>`、`<generated/typed/devices.h>`、POSIX | 直接操作 HAL 或寄存器；对硬件外设使用 `ioctl` |
+| 板包 | `modules/<V>/boards/<b>/devicetree/`（`board.cs` 与可选的 `derived/*.cs`） | 芯片包、器件包公开模型 | 会话数量；`ConfigName` 分支；Host 生成器；C 代码字符串；衍生板修改固件级声明 |
+| 芯片包 | `modules/<V>/soc/<family>/` | 通用契约、族包；`<nuttx/typed/*.h>`、`<nuttx/typed/backend/*.h>`；原厂 HAL/LL/SPL；公共 `arch/` 原语 | 拼接 C 代码字符串；include 内核私有头；引用板包；在系列公共代码中写死某个型号 |
+| 片外器件包 | `modules/<V>/devices/<dev>/` | 通用契约、族包；公开头文件 | 引用任何芯片类型 |
+| 驱动框架 | `nuttx/include/nuttx/typed/`、`nuttx/drivers/typed/` | 上游内核基础原语 | 厂商类型；后台框架线程；重型异步请求队列；公开与后端契约中的裸 `void*` |
+| Host 工具（CSConfig） | `nuttx/tools/CSConfig/`、`nuttx/cmake/nuttx_module_*.cmake` | .NET 标准库、Roslyn | 通用模块（`Config`/`Hardware`/`Codegen`/`Cli`/`Wpf`）中出现 NuttX 专有代码，或芯片、架构、外设族特有概念；`Config` 依赖 `Hardware`/`Codegen`；`Codegen` 依赖 `Config` |
+| 上游锚点 | `sched/`、`fs/`、`mm/`、`net/`、`libs/`、公共 `arch/` | 自身与 `config.h` | 散落树外芯片或业务补丁 |
+
+---
+
+## 5. 核心设计准则
+
+> 本章是原则性摘要。精确定义以 [v2 需求规格](v2-requirements.md) 第 2 节（DEC-1 至 DEC-17）与第 5–7 节为准。
+
+1. **DTB 是唯一的设备实例来源（两段式结构）**。`.dtb` 由“定长前置引导头 + 标准 FDT 树”组成：Stage 0（PLL 未配、Cache 未开）只校验并直读定长前置头以点亮时钟、Cache 和早期串口，失败时使用内嵌默认 DTB；进入 `nx_bringup` 后再运行完整的 FDT 树解码器。SD 卡只作为更新通道。不存在 BuiltIn 第二条路径。
+2. **类型由编译器检查，全面消除裸 `void*`**。驱动用 `OS_DRIVER(sym, cfg_type, probe)` 定义，配置类型名固定为 `<sym>_config_t`；字节缓冲统一用 `uint8_t *`，后端与事件监听器统一用侵入式基类结构体指针（配合 `OS_CONTAINER_OF`）；DTB 解码表用 `offsetof`/`sizeof` 对照真实头文件生成。
+3. **驱动收录**。主板文件中声明的设备所需的驱动自动编入固件，`AlsoSupport` 只列预留驱动；驱动对应的 CSConfig 符号只由 `board.cs` 推导，在 menuconfig 中只读。驱动与 Provider 是链接期对象，设备与驱动的绑定通过 Host 生成的驱动表完成；Provider 由对象指针引用，没有注册表和魔数 ID。DMA 是与时钟、引脚、中断并列的资源。
+4. **别名**。对齐 Linux 设备树的 `aliases` 与 `chosen`：应用面向的名字和外设族在编译期固定；指向哪个物理设备由 DTB 决定。主板上的别名对所有板子都是必需的，缺失或其设备 probe 失败则启动失败；可选别名缺失时打开返回 `OS_NOT_FOUND`。
+5. **执行与会话模型**。常规读写采用同步阻塞、带截止时间、可跨任务中止，串口接收直接拷入用户 `buf`；同时提供零后台线程的轻量侵入式底层事件回调（供上层任务发信号量或 `/dev/console` 唤醒使用）；删除重型异步请求、16KB 事件环和框架后台线程。点对点外设（如 UART）单会话独占，共享主控总线（如 SPI、I2C）天然支持多从机多会话并发与事务级互斥仲裁。
+6. **句柄**。所有对外句柄都是带代际号的值类型，旧句柄必定被拒绝。
+7. **多主控、多内存域与 Cache Line 安全**。框架内部常驻 DMA 池按物理内存域划分（如 D2 域与 `BDMA` 专属 D3 域），由 MPU 配为 Normal Non-Cacheable；应用传入的缓冲区按实际总线主控核验可达性与 Cache Line 对齐（TX 写回 Clean、RX 对齐双 Invalidate 防推测预取、非对齐首尾或 DTCM 不可达内存走分片 Bounce 中转），严禁对共享 Cache Line 的非对齐 RX 缓冲区直接 Invalidate，严禁静默改用轮询传输。
+8. **配置归属**。设备级参数（波特率、接收模式、缓冲区大小、是否使用 DMA）写在 `board.cs` 的设备声明上，随 DTB 下发；内核软件配置属于 CSConfig。设备树只向 CSConfig 推导客观物理事实（`ARCH_*`、`*_HAVE_*`、频率、Flash/RAM 边界）和驱动符号，绝不锁死编译 ABI、勘误开关或硬件单元启用策略。
+9. **静态内存**。框架与外设族不使用堆；所有池的大小由固件级声明中的容量上限决定。
+10. **单一驱动框架**。全系统只有强类型驱动框架；上游旧的物理驱动框架及其示例由 `convert.py` 剔除。除 `/dev/console` 适配器外，不提供任何 POSIX 字符设备形式的硬件访问，也不提供 poll/select 式的多路等待。
+
+---
+
+## 6. 上游接缝
+
+只允许以下接缝，新增接缝需要用户批准：
+
+| 接缝 | 位置 | 用途 |
+|---|---|---|
+| 启动挂接 | 标准 `board_late_initialize()` | 调用 `os_platform_boot` |
+| 命名空间守卫 | `fs/inode/fs_typed_namespace.*` 及 `fs_inodereserve.c` 中的一处调用 | 禁止 VFS 在 `/dev/typed` 下注册节点 |
+| 控制台注册 | `drivers/drivers_initialize.c` 中的一处调用 | 注册 `/dev/console` 适配器 |
+| 芯片启动 | 芯片包中的 `__start()` | 上游公共 ARMv7-M 向量表与 `start()` 保持不变 |
+
+---
+
+## 7. 验收试金石
+
+任何架构演进、新外设或新芯片接入，在合入主干前都必须对以下问题回答“是”：
+
+| 编号 | 问题 | 合格标准 |
+|---|---|---|
+| Gate 1 新板子 | 新增一块使用同一份固件的板子（换接线、换外设组合、换晶振），是否只需要新增一个衍生板文件？ | 不改固件、不改芯片包、不改内核；生成一份新 DTB 烧录即可（前提是用到的驱动已在主板文件中收录或预留） |
+| Gate 2 同系新型号 | 芯片包新增同系列型号，是否只需新增型号数据与变体钩子？ | 系列公共驱动与共享 Provider 零修改 |
+| Gate 3 新外设族与片外器件 | 新增 SPI 与挂在其上的 W25Qxx，是否不需要修改 CSConfig 通用模块和任何已有的芯片节点？ | 是；W25Qxx 包中不出现任何芯片类型 |
+| Gate 4 类型一致性 | 删除驱动配置结构体的一个字段而不重新生成，是否编译失败？ | 是 |
+| Gate 5 公开头文件隔离 | 树外模块移除所有内核私有头搜索路径后，能否零警告编译？ | 是 |
+| Gate 6 不可信 DTB | 截断、CRC 错误、指纹不匹配、字段越界的 DTB，是否都被拒绝并回退到默认 DTB，且不会崩溃？ | 是（有 Host 模糊测试覆盖） |
+| Gate 7 上游同步与策略边界 | `convert.py --sync-upstream` 是否剔除了旧驱动框架？设备树是否没有锁死编译 ABI、勘误与硬件单元启用策略？ | 是 |
+| Gate 8 MCU 体量与原厂库纪律 | 是否没有版本握手、没有后台框架线程、没有空壳目录、没有重复校验、没有裸寄存器位操作？ | 是 |
+
+---
+
+## 8. 文档体系与优先级
+
+| 优先级 | 文档 | 作用 |
+|---|---|---|
+| 1 | 本总纲 | 产品定义、原则、边界、试金石 |
+| 2 | [v2 需求规格](v2-requirements.md) | 规范性需求、接口、工作包与验收标准 |
+| 3 | [nuttx/AGENTS.md](../../../AGENTS.md) | 日常工程约定与审阅验收纪律 |
+| 背景 | [设计与实现问题审阅报告](design-and-implementation-review.md) | 问题诊断与设计推导 |
+| 历史 | [architecture-review.md](architecture-review.md) 及其余专题文档 | 已被 v2 取代，仅供查阅；与上述文档冲突时一律无效，将在 WP10 中清理 |

@@ -190,11 +190,7 @@ void inode_initialize(void);
 
 void inode_lock(void);
 #ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
-bool os_typed_registry_path_reserved(FAR const char *path);
-bool os_typed_registry_path_valid(FAR const char *path, bool allow_root);
-bool os_typed_registry_has_descendant(FAR const char *directory);
-bool os_typed_namespace_stage_reserved(FAR const char *path);
-bool os_typed_namespace_stage_active(void);
+bool os_typed_namespace_blocks_vfs_path(FAR const char *path);
 #endif
 
 /****************************************************************************

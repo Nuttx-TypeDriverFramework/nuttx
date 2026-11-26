@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -7,24 +8,39 @@ namespace CSConfig.Runtime;
 
 public static partial class SidecarIndex
 {
-    private sealed class MapEntry
-    {
-        [JsonPropertyName("originalSource")] public required string OriginalSource { get; init; }
-        [JsonPropertyName("csSha256")] public required string CsDigest { get; init; }
-        [JsonPropertyName("sourceSha256")] public required string OriginalDigest { get; init; }
-        [JsonPropertyName("lines")] public required int[] Lines { get; init; }
-        internal Dictionary<int, int> ByCsLine { get; } = [];
-    }
+    private sealed record MapEntry(string OriginalSource, string CsDigest, string OriginalDigest, Dictionary<int, int> ByCsLine);
 
     private static readonly Lazy<Dictionary<string, MapEntry>> Maps = new(() =>
     {
-        using var stream = typeof(SidecarIndex).Assembly.GetManifestResourceStream("CSConfig.SidecarSourceMap.json");
-        var maps = stream == null ? [] : JsonSerializer.Deserialize<Dictionary<string, MapEntry>>(stream)!;
-        foreach (var entry in maps.Values)
-            for (int i = 0; i < entry.Lines.Length; i += 2)
-                entry.ByCsLine.TryAdd(entry.Lines[i + 1], entry.Lines[i]);
+        string mapFile = Path.Combine(SidecarCatalogLoader.DefaultRepoRoot, "nuttx", "tools", "CSConfig", "Convert", "SidecarSourceMap.json");
+        if (!File.Exists(mapFile)) return [];
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(mapFile));
+        var maps = new Dictionary<string, MapEntry>(StringComparer.Ordinal);
+        foreach (var prop in doc.RootElement.EnumerateObject())
+        {
+            var obj = prop.Value;
+            string orig = obj.GetProperty("originalSource").GetString()!;
+            string csSha = obj.GetProperty("csSha256").GetString()!;
+            string srcSha = obj.GetProperty("sourceSha256").GetString()!;
+            var byCsLine = new Dictionary<int, int>();
+            var linesArr = obj.GetProperty("lines");
+            int len = linesArr.GetArrayLength();
+            for (int i = 0; i + 1 < len; i += 2)
+                byCsLine.TryAdd(linesArr[i + 1].GetInt32(), linesArr[i].GetInt32());
+            maps[prop.Name] = new MapEntry(orig, csSha, srcSha, byCsLine);
+        }
         return maps;
     });
+
+    private static readonly ConcurrentDictionary<string, bool> DefaultBuildMappings = new(StringComparer.Ordinal);
+
+    internal static bool HasBuildMapping(string key) =>
+        DefaultBuildMappings.GetOrAdd(key, static k =>
+            Maps.Value.TryGetValue(k, out var entry) &&
+            Matches(Path.Combine(SidecarCatalogLoader.DefaultRepoRoot, k), entry.CsDigest));
+
+    public static void Register(Action<string, Action<IMenu>> add) =>
+        SidecarCatalogLoader.RegisterDefault(add);
 
     public static string PhysicalSource(string key) => key;
 

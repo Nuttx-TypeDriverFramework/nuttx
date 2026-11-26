@@ -6,8 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../Runtime/CSConfig.Runtime.csproj" />
     <Reference Include="Microsoft.CodeAnalysis;Microsoft.CodeAnalysis.CSharp" HintPath="$(MSBuildToolsPath)/Roslyn/bincore/%(Identity).dll" />
-    <EmbeddedResource Include="../ConvertedRuntime/Menu.cs;../ConvertedRuntime/Authoring.cs;../ConvertedRuntime/Symbol.cs;../ConvertedRuntime/Modules.cs;../ConvertedRuntime/RuleValue.cs;../ConvertedRuntime/SidecarModel.cs" LogicalName="api/%(Filename).cs" />
+    <EmbeddedResource Include="../Runtime/Menu.cs;../Runtime/Authoring.cs;../Runtime/Symbol.cs;../Runtime/Modules.cs;../Runtime/RuleValue.cs;../Runtime/SidecarModel.cs;../Runtime/Item.cs;../Runtime/SessionScope.cs;../Runtime/HostedMenu.cs;../Runtime/ItemState.cs;../Runtime/MenuGraph.cs;../Runtime/MenuSession.cs;../Runtime/RuleCells.cs" LogicalName="api/%(Filename).cs" />
   </ItemGroup>
 </Project>

@@ -1,322 +1,225 @@
-/* Test-only canonical image and compiled UART binding catalog. */
+/* Declarative const platform boot descriptor on the 9-header Typed SDK */
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
-#include <string.h>
-#include <nuttx/typed/bsp.h>
+
+#include <nuttx/typed/backend/uart.h>
 #include <nuttx/typed/device.h>
+#include <nuttx/typed/dma.h>
+#include <nuttx/typed/init.h>
 #include <nuttx/typed/platform.h>
+#include <nuttx/typed/provider.h>
 #include <nuttx/typed/uart.h>
-#include "../../../../drivers/typed/config/internal.h"
-#include "../../../../drivers/typed/config/config_coordinator.h"
-#include "../../../../drivers/typed/core/internal.h"
-#include "../../../../drivers/typed/core/registry_epoch.h"
 
-#define N1_DEVICE_ID UINT64_C(1)
-#define N1_DESCRIPTOR_ID 1u
-#define N1_UART_BINDING 65540u
-#define N1_DMA_GROUP 2u
-#define N1_TRANSPORT_BINDING (OS_BINDING_SUBBINDING_BASE + \
-    OS_FAMILY_UART * OS_BINDING_FAMILY_STRIDE + \
-    OS_BINDING_TRANSPORT_POLICY_LOCAL_ID)
-#define N1_PATH "/dev/uart-test"
-#define N1_COMPAT "n1,soft-uart"
-#define N1_ALIAS "/dev/console-test"
-#define N1_CPU "n1,cpu"
-#define N1_COMPAT_OFF sizeof(N1_PATH)
-#define N1_ALIAS_OFF (N1_COMPAT_OFF + sizeof(N1_COMPAT))
-#define N1_CPU_OFF (N1_ALIAS_OFF + sizeof(N1_ALIAS))
-#define N1_STRING_BYTES (N1_CPU_OFF + sizeof(N1_CPU))
-#define N1_OFF(member) ((uint32_t)offsetof(struct n1_image, member))
-#define N1_STR(offset, literal) { N1_OFF(strings) + (offset), sizeof(literal) - 1u }
-#define N1_RESULT(code) ((os_result){ (code), OS_DOMAIN_PLATFORM, 0, 0 })
+/* Direct SoC hardware config payloads passed via `os_device_resource.config` */
 
-struct n1_transport_bytes
+static const uint32_t k_clk_cfg_uart0   = 1u;
+static const uint32_t k_clk_cfg_uart1   = 2u;
+static const uint32_t k_clk_cfg_spi0    = 3u;
+static const uint32_t k_clk_cfg_spi_bad = 4u;
+
+static const uint32_t k_pin_cfg_uart0   = 10u;
+static const uint32_t k_pin_cfg_uart1   = 20u;
+static const uint32_t k_pin_cfg_spi0    = 30u;
+static const uint32_t k_pin_cfg_spi_bad = 40u;
+
+static const uint32_t k_irq_cfg_uart0   = 37u;
+static const uint32_t k_irq_cfg_uart1   = 38u;
+static const uint32_t k_irq_cfg_spi0    = 35u;
+static const uint32_t k_irq_cfg_spi_bad = 36u;
+
+static const uint32_t k_dma_hw_cfg      = 41u;
+
+/* Channel ID 0u explicitly exercises 0-based DMA1.Stream0 indexing */
+const os_dma_link_desc g_n1_uart0_rx_dma_link =
 {
-  os_transport_policy_options root;
-  os_transport_policy_entry entries[2];
+  .provider_device_id = 103u,
+  .master_id = 2u,
+  .allow_bounce = 1u,
+  .address_align = 4u,
+  .length_granule = 1u,
+  .max_transfer_bytes = 64u,
+  .channel_id = 0u,
+  .hw_config = &k_dma_hw_cfg
 };
 
-struct n1_dma_route_bytes
+static const os_device_resource k_uart0_res[] =
 {
-  os_dma_route_options root;
-  uint32_t channels[1];
+  { .kind = OS_RESOURCE_CLOCK, .provider_device_id = 100u, .config = &k_clk_cfg_uart0 },
+  { .kind = OS_RESOURCE_PIN,   .provider_device_id = 101u, .config = &k_pin_cfg_uart0 },
+  { .kind = OS_RESOURCE_IRQ,   .provider_device_id = 102u, .config = &k_irq_cfg_uart0 }
 };
 
-struct n1_image
+static const os_device_resource k_uart1_res[] =
 {
-  os_platform_description root;
-  os_platform_cpu cpu;
-  os_platform_device device;
-  os_platform_alias alias;
-  os_platform_default defaults[2];
-  os_platform_resource dma_resource;
-  char strings[N1_STRING_BYTES];
-  struct n1_transport_bytes transport;
-  os_uart_default_options uart;
-  struct n1_dma_route_bytes dma_route;
+  { .kind = OS_RESOURCE_CLOCK, .provider_device_id = 100u, .config = &k_clk_cfg_uart1 },
+  { .kind = OS_RESOURCE_PIN,   .provider_device_id = 101u, .config = &k_pin_cfg_uart1 },
+  { .kind = OS_RESOURCE_IRQ,   .provider_device_id = 102u, .config = &k_irq_cfg_uart1 }
 };
 
-static const struct n1_image g_image =
+static const os_device_resource k_spi0_res[] =
 {
-  .root =
-  {
-    .abi = { sizeof(os_platform_description), 1u, 0u },
-    .schema_id = 1u,
-    .total_size = sizeof(struct n1_image),
-    .product_id = N1_DEVICE_ID,
-    .revision = 1u,
-    .strings = { N1_OFF(strings), N1_STRING_BYTES },
-    .cpus = { N1_OFF(cpu), 1u },
-    .devices = { N1_OFF(device), 1u },
-    .aliases = { N1_OFF(alias), 1u },
-    .defaults = { N1_OFF(defaults), 2u },
-    .resources = { N1_OFF(dma_resource), 1u },
-    .option_bytes = { N1_OFF(transport),
-                      N1_OFF(dma_route) + sizeof(struct n1_dma_route_bytes) -
-                      N1_OFF(transport) }
-  },
-  .cpu =
-  {
-    .id = 1u, .cpu_index = 0u, .master_id = 1u, .enabled = 1u,
-    .compatible = N1_STR(N1_CPU_OFF, N1_CPU)
-  },
-  .device =
-  {
-    .device_id = N1_DEVICE_ID,
-    .path = N1_STR(0u, N1_PATH),
-    .compatible = N1_STR(N1_COMPAT_OFF, N1_COMPAT),
-    .family_id = OS_FAMILY_UART,
-    .binding_id = N1_UART_BINDING,
-    .binding_major = 1u,
-    .enabled = 1u,
-    .descriptor_id = N1_DESCRIPTOR_ID,
-    .default_count = 2u
-  },
-  .alias = { .device_id = N1_DEVICE_ID,
-             .path = N1_STR(N1_ALIAS_OFF, N1_ALIAS) },
+  { .kind = OS_RESOURCE_CLOCK, .provider_device_id = 100u, .config = &k_clk_cfg_spi0 },
+  { .kind = OS_RESOURCE_PIN,   .provider_device_id = 101u, .config = &k_pin_cfg_spi0 },
+  { .kind = OS_RESOURCE_IRQ,   .provider_device_id = 102u, .config = &k_irq_cfg_spi0 }
+};
+
+/* spi1-bad also declares Clock + Pin + IRQ to verify:
+ * 1) Clock & Pin enabled BEFORE probe and rolled back on probe failure
+ * 2) IRQ NEVER enabled when probe fails!
+ */
+static const os_device_resource k_spi_bad_res[] =
+{
+  { .kind = OS_RESOURCE_CLOCK, .provider_device_id = 100u, .config = &k_clk_cfg_spi_bad },
+  { .kind = OS_RESOURCE_PIN,   .provider_device_id = 101u, .config = &k_pin_cfg_spi_bad },
+  { .kind = OS_RESOURCE_IRQ,   .provider_device_id = 102u, .config = &k_irq_cfg_spi_bad }
+};
+
+static os_uart_port_config g_uart0_cfg =
+{
   .defaults =
   {
-    { N1_DEVICE_ID, OS_DEVICE_ROLE_PRIMARY, N1_TRANSPORT_BINDING,
-      1u, 0u, N1_OFF(transport), sizeof(struct n1_transport_bytes), 0u },
-    { N1_DEVICE_ID, OS_DEVICE_ROLE_PRIMARY, N1_UART_BINDING,
-      1u, 0u, N1_OFF(uart), sizeof(os_uart_default_options), 0u }
-  },
-  .dma_resource =
-  {
-    .id = N1_DMA_GROUP,
-    .kind = OS_RESOURCE_DMA_ROUTE,
-    .provider_device_id = N1_DEVICE_ID,
-    .option_binding_id = OS_BINDING_DMA_ROUTE,
-    .option_major = 1u,
-    .option_offset = N1_OFF(dma_route),
-    .option_size = sizeof(struct n1_dma_route_bytes)
-  },
-  .strings = N1_PATH "\0" N1_COMPAT "\0" N1_ALIAS "\0" N1_CPU,
-  .transport =
-  {
-    .root = { .abi = { sizeof(os_transport_policy_options), 1u, 0u },
-              .entries_offset = sizeof(os_transport_policy_options),
-              .entries_count = 2u },
-    .entries =
-    {
-      { 0u, OS_TRANSPORT_DIRECTION_TX, OS_TRANSPORT_MODE_PIO,
-        0u, 0u, 0u },
-      { 0u, OS_TRANSPORT_DIRECTION_RX, OS_TRANSPORT_MODE_PIO,
-        0u, 0u, 0u }
-    }
-  },
-  .uart =
-  {
-    .abi = { sizeof(os_uart_default_options), 1u, 0u },
     .open =
     {
-      .abi = { sizeof(os_uart_open_options), 1u, 0u },
       .rx_ring_bytes = 16u,
       .rx_chunk_bytes = 8u,
       .rx_profile =
       {
-        .abi = { sizeof(os_uart_rx_profile), 1u, 0u },
         .mode = OS_UART_RX_DELIMITED_PACKET,
-        .delimiter = OS_UART_DELIMITER_CR,
+        .delimiter = OS_UART_DELIMITER_CRLF,
         .max_packet_bytes = 16u,
         .packet_pool_count = 2u
       }
     },
     .initial_line =
     {
-      .abi = { sizeof(os_uart_config), 1u, 0u },
       .baudrate = 115200u,
       .data_bits = 8u,
       .parity = OS_UART_PARITY_NONE,
       .stop_half_bits = 2u
     }
   },
-  .dma_route =
+  .capacity =
   {
-    .root =
+    .rx_ring_bytes = 16u,
+    .rx_chunk_slots = 2u,
+    .rx_chunk_bytes = 8u,
+    .packet_pool_count = 2u,
+    .max_packet_bytes = 16u,
+    .tx_request_quota = 2u,
+    .tx_copy_bytes = 64u
+  },
+  .rx_mode = OS_TRANSPORT_MODE_PIO,
+  .tx_mode = OS_TRANSPORT_MODE_PIO,
+  .rx_dma = NULL,
+  .tx_dma = NULL
+};
+
+static const os_uart_port_config k_uart1_cfg =
+{
+  .defaults =
+  {
+    .open =
     {
-      .abi = { sizeof(os_dma_route_options), 1u, 0u },
-      .path_id = 17u,
-      .channel_group = N1_DMA_GROUP,
-      .master_id = 2u,
-      .route_id = 41u,
-      .direction_mask = 3u,
-      .width_mask = 1u,
-      .burst_bytes = 1u,
-      .channel_ids_offset = sizeof(os_dma_route_options),
-      .channel_ids_count = 1u
+      .rx_ring_bytes = 32u,
+      .rx_chunk_bytes = 16u,
+      .rx_profile =
+      {
+        .mode = OS_UART_RX_RAW_CHUNK
+      }
     },
-    .channels = { 3u }
+    .initial_line =
+    {
+      .baudrate = 115200u,
+      .data_bits = 8u,
+      .parity = OS_UART_PARITY_NONE,
+      .stop_half_bits = 2u
+    }
+  },
+  .rx_mode = OS_TRANSPORT_MODE_PIO,
+  .tx_mode = OS_TRANSPORT_MODE_PIO,
+  .rx_dma = NULL,
+  .tx_dma = NULL
+};
+
+static os_device_boot_desc g_devices[] =
+{
+  /* Stage 30 (BUS): Primary test UART0 + auxiliary UART1 */
+  {
+    .device_id = 1u,
+    .family_id = OS_FAMILY_UART,
+    .path = "/dev/uart-test",
+    .compatible = "n1,soft-uart",
+    .resources = k_uart0_res,
+    .resource_count = 3u,
+    .family_config = &g_uart0_cfg
+  },
+  {
+    .device_id = 2u,
+    .family_id = OS_FAMILY_UART,
+    .path = "/dev/uart-aux",
+    .compatible = "n1,soft-uart",
+    .resources = k_uart1_res,
+    .resource_count = 3u,
+    .family_config = &k_uart1_cfg
+  },
+
+  /* Stage 30 (BUS) -> Stage 40 (EXTERNAL): Healthy parent bus + child flash */
+  {
+    .device_id = 10u,
+    .family_id = OS_FAMILY_SPI,
+    .path = "/dev/spi0",
+    .compatible = "n1,mock-spi",
+    .resources = k_spi0_res,
+    .resource_count = 3u
+  },
+  {
+    .device_id = 11u,
+    .parent_device_id = 10u,
+    .family_id = OS_FAMILY_MTD,
+    .path = "/dev/w25q0",
+    .compatible = "n1,mock-flash"
+  },
+
+  /* Stage 30 (BUS) -> Stage 40 (EXTERNAL): Failing parent bus blocks child! */
+  {
+    .device_id = 20u,
+    .family_id = OS_FAMILY_SPI,
+    .path = "/dev/spi1-bad",
+    .compatible = "n1,mock-spi-fail",
+    .resources = k_spi_bad_res,
+    .resource_count = 3u
+  },
+  {
+    .device_id = 21u,
+    .parent_device_id = 20u,
+    .family_id = OS_FAMILY_MTD,
+    .path = "/dev/w25q1-blocked",
+    .compatible = "n1,mock-flash"
   }
 };
 
-const os_platform_description *const os_generated_platform_description =
-    &g_image.root;
+/* Board-owned 32B-aligned DMA bounce pool (2 x 64B blocks in cached SRAM) */
+extern os_dma_bounce_pool g_n1_board_bounce_pool;
 
-os_result os_platform_binding_get(uint32_t binding_id,
-                                   os_platform_binding_entry *out)
+static os_result register_n1_board_bounce_pool(
+    const os_platform_boot_desc *boot)
 {
-  if (out == NULL || out->abi.abi_size < sizeof(*out) ||
-      out->abi.abi_major != 1u)
-    {
-      return N1_RESULT(OS_INVALID_ARGUMENT);
-    }
-
-  memset(out, 0, sizeof(*out));
-  out->abi.abi_size = sizeof(*out);
-  out->abi.abi_major = 1u;
-  out->binding_id = binding_id;
-  out->family_id = binding_id == OS_BINDING_DMA_ROUTE ? 0u : OS_FAMILY_UART;
-  out->binding_major = 1u;
-  out->option_kind = binding_id == OS_BINDING_DMA_ROUTE ?
-      OS_OPTION_KIND_RESOURCE : OS_OPTION_KIND_DEVICE_DEFAULT;
-  if (binding_id == N1_UART_BINDING)
-    {
-      out->record_size = sizeof(os_uart_default_options);
-      out->record_alignment = _Alignof(os_uart_default_options);
-    }
-  else if (binding_id == N1_TRANSPORT_BINDING)
-    {
-      out->record_size = sizeof(os_transport_policy_options);
-      out->record_alignment = _Alignof(os_transport_policy_options);
-    }
-  else if (binding_id == OS_BINDING_DMA_ROUTE)
-    {
-      out->record_size = sizeof(os_dma_route_options);
-      out->record_alignment = _Alignof(os_dma_route_options);
-    }
-  else
-    {
-      return N1_RESULT(OS_NOT_FOUND);
-    }
-
-  return N1_RESULT(OS_OK);
+  (void)boot;
+  return os_dma_register_bounce_pool(&g_n1_board_bounce_pool);
 }
+OS_SYS_INIT(n1_board_bounce_pool, register_n1_board_bounce_pool,
+            OS_INIT_LEVEL_SOC_CORE, 20);
 
-os_result os_generated_platform_instances_register(
-    const os_platform_snapshot *snapshot)
+const os_platform_boot_desc g_os_platform_boot_desc =
 {
-  const os_platform_resource *resources;
-  const os_platform_dependency *dependencies;
-  const os_platform_device *devices;
-  const char *path;
-  const char *const *aliases;
-  uint32_t resource_count, dependency_count, device_count, alias_count;
-  uint32_t rom_count;
-  struct os_typed_registry_instance instance;
-  os_result result = os_typed_config_snapshot_tables(snapshot,
-      &resources, &resource_count, &dependencies, &dependency_count,
-      &devices, &device_count);
-  if (result.code != OS_OK || device_count != 1u ||
-      devices[0].device_id != N1_DEVICE_ID || !devices[0].enabled)
-    {
-      return result.code == OS_OK ? N1_RESULT(OS_CONFIG_CONFLICT) : result;
-    }
+  .board_name = "n1-hosted-verification-board",
+  .devices = g_devices,
+  .device_count = sizeof(g_devices) / sizeof(g_devices[0])
+};
 
-  result = os_typed_config_snapshot_string(snapshot, devices[0].path, &path);
-  if (result.code != OS_OK)
-    {
-      return result;
-    }
-
-  result = os_typed_config_snapshot_alias_paths(snapshot, N1_DEVICE_ID,
-      &aliases, &alias_count);
-  if (result.code != OS_OK)
-    {
-      return result;
-    }
-
-  memset(&instance, 0, sizeof(instance));
-  instance.device_id = N1_DEVICE_ID;
-  instance.generation = 1u;
-  instance.descriptor_id = N1_DESCRIPTOR_ID;
-  instance.family_id = OS_FAMILY_UART;
-  instance.binding_id = N1_UART_BINDING;
-  instance.role = OS_DEVICE_ROLE_PRIMARY;
-  instance.state = OS_DEVICE_STATE_REGISTERED;
-  instance.path = path;
-  instance.aliases = aliases;
-  instance.alias_count = alias_count;
-  result = os_typed_config_snapshot_interfaces_get(snapshot,
-      instance.descriptor_id, &instance.interfaces,
-      &instance.interface_count, &instance.template_rows, &rom_count);
-  if (result.code != OS_OK)
-    {
-      return result;
-    }
-
-  return os_typed_registry_register_static(&instance, snapshot);
-}
-
-os_result os_generated_platform_registered_states(
-    const os_platform_snapshot *snapshot, os_registry_publish_state *rows,
-    uint32_t capacity, uint32_t *count)
+void n1_fixture_select_rx_dma(void)
 {
-  (void)snapshot;
-  if (rows == NULL || count == NULL || capacity < 1u)
-    {
-      return N1_RESULT(OS_INVALID_ARGUMENT);
-    }
-
-  rows[0].device_id = N1_DEVICE_ID;
-  rows[0].state = os_typed_registry_published_epoch() == 0 ?
-                  OS_DEVICE_STATE_REGISTERED : OS_DEVICE_STATE_READY;
-  rows[0].reserved = 0u;
-  rows[0].reason = N1_RESULT(OS_OK);
-  *count = 1u;
-  return N1_RESULT(OS_OK);
-}
-
-extern os_result n1_register_boot_ops(void);
-os_result os_generated_platform_boot(os_deadline deadline)
-{
-  os_platform_snapshot *snapshot = NULL;
-  os_result result = os_platform_description_load_static(
-      os_generated_platform_description,
-      os_generated_platform_description->total_size, &snapshot);
-  if (result.code != OS_OK)
-    {
-      fprintf(stderr, "N1 static load failed: %u/%u/%u\n",
-              result.code, result.domain, result.detail);
-      return result;
-    }
-
-  result = n1_register_boot_ops();
-  if (result.code != OS_OK)
-    {
-      fprintf(stderr, "N1 BSP registration failed: %u/%u/%u\n",
-              result.code, result.domain, result.detail);
-    }
-  if (result.code == OS_OK)
-    {
-      result = os_typed_config_boot_start(snapshot, deadline);
-      if (result.code != OS_OK)
-        {
-          fprintf(stderr, "N1 Core boot failed: %u/%u/%u\n",
-                  result.code, result.domain, result.detail);
-        }
-    }
-
-  os_result released = os_platform_snapshot_release(snapshot);
-  return result.code == OS_OK ? released : result;
+  g_uart0_cfg.rx_mode = OS_TRANSPORT_MODE_DMA;
+  g_uart0_cfg.rx_dma = &g_n1_uart0_rx_dma_link;
 }

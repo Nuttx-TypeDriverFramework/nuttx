@@ -1,35 +1,36 @@
-using System.Globalization;
-
-namespace CSConfig.AuthoringDemo;
+namespace CSConfig.Runtime;
 
 internal enum ItemFlag { Visible, Active, ReadOnly }
-internal sealed record EventTrail(string Key, NodeState State, bool Visible, bool Active, bool ReadOnly, EventTrail? Parent);
+internal sealed record EventTrail(MenuNode Node, NodeState State, bool Visible, bool Active, bool ReadOnly, EventTrail? Parent);
 public sealed class ConfigCycleException(string message) : InvalidOperationException(message);
-internal sealed record Requirement(MenuNode Target, MenuNode Source, MenuNode Owner);
-
-public static class BooleanRequirements
-{
-    public static void RequireTrue(this Config<bool> target, Config<bool> source)
-        => target.Session.AddRequirement(target, source);
-}
 
 public sealed partial class MenuSession
 {
+    private const int MaxEventRepeatsPerNode = 32;
     private EventTrail? currentEvent;
 
     private EventTrail FollowEvent(MenuNode node, EventTrail? parent)
     {
-        var step = new EventTrail(node.Key, node.State, node.Visible, Active(node), ReadOnly(node), parent);
+        var step = new EventTrail(node, node.State, node.Visible, Active(node), ReadOnly(node), parent);
         int visits = 0;
+        EventTrail? nearestSameNode = null;
         for (var prior = parent; prior != null; prior = prior.Parent)
         {
-            if (prior.Key != step.Key) continue;
-            // Repeated states catch oscillation. A non-repeating numeric feedback loop needs a bound.
-            if (++visits < 64 && !(prior.State.SameValue(step.State) && Same(prior.State.Field, step.State.Field) &&
-                prior.Visible == step.Visible && prior.Active == step.Active && prior.ReadOnly == step.ReadOnly)) continue;
-            var path = new Stack<string>();
-            for (var hop = step; hop != null; hop = hop.Parent) path.Push(hop.Key);
-            throw new ConfigCycleException($"配置事件循环：{string.Join(" → ", path)}");
+            if (!ReferenceEquals(prior.Node, node)) continue;
+            nearestSameNode ??= prior;
+            bool repeatedExactState = prior.State.SameValue(step.State) && Same(prior.State.Field, step.State.Field) &&
+                prior.Visible == step.Visible && prior.Active == step.Active && prior.ReadOnly == step.ReadOnly;
+            // Repeated states catch boolean/discrete oscillation immediately; visit bound catches numeric divergence.
+            if (++visits < MaxEventRepeatsPerNode && !repeatedExactState) continue;
+
+            var minimalCycle = new Stack<string>();
+            for (var hop = step; hop != null; hop = hop.Parent)
+            {
+                minimalCycle.Push(DescribeNode(hop.Node));
+                if (ReferenceEquals(hop, nearestSameNode)) break;
+            }
+            var formatted = CollapseConsecutiveClosedCycle(minimalCycle.ToList());
+            throw new ConfigCycleException($"检测到配置联动死循环（事件反复振荡未收敛）：{string.Join(" -> ", formatted)}");
         }
         return step;
     }
@@ -83,7 +84,7 @@ public sealed partial class MenuSession
 
     private void ApplyFlags(MenuNode node)
     {
-        if (node.Item is Menu) batch.MenuStates.Add(node.Key);
+        if (node.Item is SessionMenu) batch.MenuStates.Add(node.Key);
         if (node.Field is { } field)
         {
             var updated = WithFlags(node, field);
@@ -113,70 +114,6 @@ public sealed partial class MenuSession
         foreach (var child in node.Children) ApplyFlags(child);
     }
 
-    internal void Assign<T>(MenuNode node, T value)
-    {
-        if (node.Kind == FieldKind.Computed) throw new InvalidOperationException($"'{node.Key}' is computed.");
-        if (!node.Attached) throw new InvalidOperationException($"Inactive declaration '{node.Key}'.");
-        if (batch == null) { Edit(node.Key, Convert.ToString(value, CultureInfo.InvariantCulture)!); return; }
-        if (Equals(Read(node).Value, value)) return;
-        var before = node.Assigned;
-        batch.Undo.Push(() => node.Assigned = before);
-        node.Assigned = value;
-        Invalidate(node);
-        Ensure(node);
-    }
-
-    internal void AddRequirement(Config<bool> target, Config<bool> source)
-    {
-        if (target.Session != source.Session || target.Node.Kind != FieldKind.Boolean)
-            throw new ArgumentException("A boolean requirement needs an editable target and a source in the same session.");
-        if (batch == null) { ChangeItem(() => AddRequirement(target, source)); return; }
-        var owner = scope ?? source.Node;
-        var rule = new Requirement(target.Node, source.Node, owner);
-        if (target.Node.Requirements?.Contains(rule) == true) return;
-        Attach(rule);
-        batch.Undo.Push(() => Detach(rule));
-        Invalidate(target.Node);
-    }
-
-    private static void Attach(Requirement rule)
-    {
-        (rule.Target.Requirements ??= []).Add(rule);
-        (rule.Owner.OwnedRequirements ??= []).Add(rule);
-        (rule.Source.ProvidedRequirements ??= []).Add(rule);
-    }
-
-    private static void Detach(Requirement rule)
-    {
-        rule.Target.Requirements!.Remove(rule);
-        rule.Owner.OwnedRequirements!.Remove(rule);
-        rule.Source.ProvidedRequirements!.Remove(rule);
-    }
-
-    private void ClearRequirements(MenuNode owner)
-    {
-        if (owner.OwnedRequirements == null && owner.ProvidedRequirements == null && owner.Requirements == null) return;
-        foreach (var rule in (owner.OwnedRequirements ?? []).Concat(owner.ProvidedRequirements ?? []).Concat(owner.Requirements ?? []).Distinct().ToArray())
-        {
-            Detach(rule);
-            batch.Undo.Push(() => Attach(rule));
-            if (rule.Target.Attached) Invalidate(rule.Target);
-        }
-    }
-
-    internal IReadOnlyList<string> ActiveRequirements(MenuNode target)
-    {
-        if (target.Requirements == null) return [];
-        var active = new List<string>();
-        foreach (var rule in target.Requirements)
-        {
-            if (!rule.Source.Attached) continue;
-            var source = Read(rule.Source);
-            if (source.Field!.IsActive && source.Value is true) active.Add(rule.Source.Key);
-        }
-        return active.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
-    }
-
     public IReadOnlyDictionary<string, string> EffectiveValues()
     {
         var values = new SortedDictionary<string, string>(StringComparer.Ordinal);
@@ -186,5 +123,9 @@ public sealed partial class MenuSession
         return values;
     }
 
-    public void ExportEffective(string path) { if (HostedExport != null) HostedExport(path); else WriteJson(path, EffectiveValues()); }
+    public void ExportEffective(string path)
+    {
+        if (HostedExport == null) throw new InvalidOperationException("No configuration export handler is registered.");
+        HostedExport(path);
+    }
 }

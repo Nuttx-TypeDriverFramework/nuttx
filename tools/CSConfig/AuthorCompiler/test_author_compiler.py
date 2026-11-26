@@ -5,8 +5,11 @@ import tempfile
 
 
 HERE = Path(__file__).resolve().parent
-RUNTIME = HERE.parent / "ConvertedRuntime"
-API_FILES = ["Menu.cs", "Symbol.cs", "Modules.cs", "Authoring.cs", "RuleValue.cs", "SidecarModel.cs"]
+RUNTIME = HERE.parent / "Runtime"
+API_FILES = [
+    "Menu.cs", "Symbol.cs", "Modules.cs", "Authoring.cs", "RuleValue.cs", "SidecarModel.cs",
+    "Item.cs", "SessionScope.cs", "HostedMenu.cs", "ItemState.cs", "MenuGraph.cs", "MenuSession.cs", "RuleCells.cs",
+]
 
 
 def run(*args, fail=False):
@@ -19,8 +22,8 @@ def run(*args, fail=False):
 def main():
     with tempfile.TemporaryDirectory() as folder:
         tmp = Path(folder)
-        run("dotnet", "build", str(HERE / "CSConfig.AuthorCompiler.csproj"), "-o", str(tmp / "compiler"), "-v:q")
-        compiler = tmp / "compiler/CSConfig.AuthorCompiler.dll"
+        run("dotnet", "build", str(HERE / "CSConfig.AuthorCompiler.csproj"), "--artifacts-path", str(tmp / "compiler"), "-v:q")
+        compiler = tmp / "compiler/bin/CSConfig.AuthorCompiler/debug/CSConfig.AuthorCompiler.dll"
         a = tmp / "a/CSConfig.cs"
         b = tmp / "b/CSConfig.cs"
         a.parent.mkdir()
@@ -91,10 +94,9 @@ internal static class Fake {
         host.mkdir()
         includes = [symbols, *generated, *(RUNTIME / name for name in API_FILES)]
         items = "".join(f'<Compile Include="{p}"/>' for p in includes)
-        items += f'<ProjectReference Include="{RUNTIME.parent / "Runtime/CSConfig.Runtime.csproj"}"/>'
         project = host / "Host.csproj"
         project.write_text(f"""<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>
-<TargetFramework>net10.0</TargetFramework><AssemblyName>CSConfig.ConvertedRuntime</AssemblyName><ImplicitUsings>enable</ImplicitUsings>
+<TargetFramework>net10.0</TargetFramework><AssemblyName>CSConfig.Runtime</AssemblyName><ImplicitUsings>enable</ImplicitUsings>
 <Nullable>enable</Nullable><OutputType>Exe</OutputType></PropertyGroup><ItemGroup>
 {items}</ItemGroup></Project>""", encoding="utf-8")
         (host / "Program.cs").write_text("""

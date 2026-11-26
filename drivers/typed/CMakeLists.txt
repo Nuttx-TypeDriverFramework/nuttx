@@ -1,91 +1,31 @@
 if(CONFIG_TYPED_DRIVER_FRAMEWORK)
-  target_include_directories(drivers PRIVATE ${NUTTX_DIR}
-    ${CMAKE_CURRENT_SOURCE_DIR}/platform)
-  target_sources(drivers PRIVATE
-    core/bsp_port.c
-    core/config_owner.c
-    core/console_admission.c
-    core/control_guard.c
-    core/diagnostics.c
-    core/device_registry.c
-    core/device_session.c
-    core/namespace_enum.c
-    core/registry_epoch.c
-    core/request.c
-    core/runtime_services.c
-    core/session.c
-    core/soc_clock_binding.c
-    core/workers.c
-    config/config_bound.c
-    config/config_coordinator.c
-    config/config_dtb.c
-    config/config_load.c
-    config/config_snapshot.c
-    config/config_validate.c
-    platform/arch_critical.c
-    platform/dma_mapping.c
-    platform/dma_pool.c
-    platform/memory_hooks.c
-    platform/memory_plan.c
-    platform/memory_report.c
-    platform/memory_view.c
-    platform/pm.c
-    platform/resource_graph.c
-    platform/device_projection.c
-    platform/root_validators.c
-    platform/startup.c
-    providers/provider.c
-    uart/session.c
-    uart/transport.c
-    uart/rx_report.c
-    uart/rx.c
-    uart/packet.c
-    uart/events.c
-    uart/tx.c
-    uart/result.c
-    uart/report.c)
-  if(NUTTX_SELECTED_MANUAL_CONFIG)
-    target_compile_definitions(drivers PRIVATE OS_TYPED_CORE_UART_ONLY=1)
-  else()
-    target_sources(drivers PRIVATE
-    block/session.c
-    block/request.c
-    mtd/mtd_session.c
-    mtd/mtd_request.c
-    block/report.c
-    adc/defaults_validate.c
-    adc/adc_decode.c
-    camera/camera_geometry.c
-    can/frame.c
-    can/report.c
-    can/result.c
-    can/session.c
-    can/subscribe.c
-    can/tx.c
-    crc/crc_algorithm.c
-    dac/dac_pack.c
-    fmc/fmc_core.c
-    fmc/fmc_options.c
-    fmc/fmc_timing.c
-    i2c/transaction.c
-    spi/defaults_validate.c
-    spi/report.c
-    spi/result.c
-    spi/session.c
-    spi/parent.c
-    spi/subscribe.c
-    spi/transaction.c
-    spi/transfer.c
-    qspi/defaults_validate.c
-    rtc/rtc_calendar.c
-    sdmmc/sd_protocol.c
-    sdmmc/sd_host.c
-    sdmmc/sd_block.c
-    timer/timer_time.c
-    watchdog/watchdog.c
-    services/builtin_ls.c
-    services/console.c
-    services/console_fd.c
-    services/shell.c)
+  set(SRCS
+      core/device_registry.c
+      core/namespace_enum.c
+      core/request.c
+      core/session.c
+      core/workers.c
+      platform/boot.c
+      platform/vfs_mount.c
+      providers/provider.c)
+
+  if(CONFIG_OS_DMA)
+    list(APPEND SRCS platform/dma.c)
   endif()
+
+  if(CONFIG_OS_UART)
+    list(APPEND SRCS
+         uart/uart_core.c
+         uart/uart_rx.c
+         uart/uart_tx.c)
+  endif()
+
+  if((CONFIG_OS_UART AND CONFIG_OS_CONSOLE) OR CONFIG_DEV_CONSOLE)
+    list(APPEND SRCS console/console.c)
+  endif()
+
+  target_include_directories(drivers PRIVATE ${NUTTX_DIR})
+  target_sources(drivers PRIVATE ${SRCS})
+  set_source_files_properties(${SRCS} TARGET_DIRECTORY drivers PROPERTIES
+    COMPILE_OPTIONS "-Wall;-Wextra;-Werror")
 endif()

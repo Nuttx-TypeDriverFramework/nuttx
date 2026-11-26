@@ -5,7 +5,6 @@ namespace Nuttx.ConfigDescriptions.Nuttx.Net;
 internal sealed class NetworkMenu : Menu
 {
     public Config<bool> ArchHaveNet { get; private set; } = null!;
-    public Config<bool> ArchHavePhy { get; private set; } = null!;
     public Config<bool> ArchPhyInterrupt { get; private set; } = null!;
     public Config<bool> ArchPhyPolled { get; private set; } = null!;
     public Config<bool> ArchHaveNetdevStatistics { get; private set; } = null!;
@@ -21,16 +20,11 @@ internal sealed class NetworkMenu : Menu
     public NetworkLinkLayerSupportMenu LinkLayerSupport { get; private set; } = null!;
     public NetworkInternetProtocolSelectionMenu InternetProtocolSelection { get; private set; } = null!;
     public Config<bool> Statistics { get; private set; } = null!;
-    public Config<bool> NetHaveStar { get; private set; } = null!;
-    public NetworkTopologiesMenu Topologies { get; private set; } = null!;
     public Config<bool> NetNoLto { get; private set; } = null!;
 
     internal NetworkMenu()
     {
         ArchHaveNet = this.Config<bool>("ARCH_HAVE_NET")
-            .Default(false);
-
-        ArchHavePhy = this.Config<bool>("ARCH_HAVE_PHY")
             .Default(false);
 
         ArchPhyInterrupt = this.Config<bool>("ARCH_PHY_INTERRUPT")
@@ -106,8 +100,6 @@ internal sealed class NetworkMenu : Menu
 
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Net.Local.LocalMenu>();
 
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Net.Rpmsg.RpmsgMenu>();
-
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Net.Can.CanMenu>();
 
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Net.Netlink.NetlinkMenu>();
@@ -115,10 +107,6 @@ internal sealed class NetworkMenu : Menu
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Net.Tcp.TcpMenu>();
 
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Net.Udp.UdpMenu>();
-
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Net.Bluetooth.BluetoothMenu>();
-
-            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Net.Ieee802154.Ieee802154Menu>();
 
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Net.Icmp.IcmpMenu>();
 
@@ -141,12 +129,6 @@ internal sealed class NetworkMenu : Menu
                 .Default(false)
                 .Help("Network layer statistics on or off");
 
-            NetHaveStar = this.Config<bool>("NET_HAVE_STAR")
-                .Default(false)
-                .Help("Automatically enabled if at least one selected L2 protocol supports\na STAR topology.  In order to support the star topology, the L2\nprotocol must support relaying all packets to a well-known hub node.");
-
-            Topologies = this.Add(new NetworkTopologiesMenu());
-
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Net.Route.RouteMenu>();
 
             NetNoLto = this.Config<bool>("NET_NO_LTO")
@@ -160,7 +142,6 @@ internal sealed class NetworkMenu : Menu
 internal sealed class NetworkDriverBufferConfigurationMenu : Menu
 {
     public Config<int> NetEthPktsize { get; private set; } = null!;
-    public Config<int> NetSlipPktsize { get; private set; } = null!;
     public Config<int> NetGuardsize { get; private set; } = null!;
     public Config<int> NetLlGuardsize { get; private set; } = null!;
     public Config<bool> NetJumboFrame { get; private set; } = null!;
@@ -182,15 +163,6 @@ internal sealed class NetworkDriverBufferConfigurationMenu : Menu
                 .Help("Packet buffer size.  This size includes the TCP/UDP payload plus the\nsize of TCP/UDP header, the IP header, and the Ethernet header.\nThis value is related to the MTU (Maximum Transmission Unit), except\nthat it includes the size of the link layer header; the payload is\nthe MSS (Maximum Segment Size).\n\nIPv4 hosts are required to be able to handle an MSS of at least\n536 octets, resulting in a minimum buffer size of 536+20+20+14 =\n590.\n\nIPv6 hosts are required to be able to handle an MSS of 1220 octets,\nresulting in a minimum buffer size of 1220+20+40+14 = 1294\n\nTo get an MTU of 1500, for example, you would need packet buffer of\nsize 1514.");
         }
 
-        if (Symbols.NetSlip.Value)
-        {
-            NetSlipPktsize = this.Config<int>("NET_SLIP_PKTSIZE")
-                .Prompt("SLIP packet buffer size")
-                .Default(296)
-                .Range(static () => RuleValue.From("296"), static () => RuleValue.From("1518"))
-                .Help("Provides the size of the SLIP packet buffers.  This size includes\nthe TCP/UDP payload plus the size of TCP/UDP header and the IP header.\nThis value is related to the MTU (Maximum Transmission Unit), except\nthat it includes the size of the link layer header; the payload is\nthe MSS (Maximum Segment Size).  SLIP has no link layer header so for\nSLIP the MTU is the same as the PKTSIZE.\n\nSLIP is required to support at least 256+20+20 = 296.  Values other than\n296 are not recommended.\n\nThe Linux slip module hard-codes its MTU size to 296 (40 bytes for\nthe IP+TCP headers plus 256 bytes of data).  So you might as well\nset CONFIG_NET_SLIP_PKTSIZE to 296 as well.\n\nThere may be an issue with this setting, however.  I see that Linux\nuses a MTU of 296 and window of 256, but actually only sends 168\nbytes of data: 40 + 128.  I believe that is to allow for the 2x\nworst cast packet expansion.  Ideally we would like to advertise the\n256 MSS, but restrict transfers to 128 bytes (possibly by modifying\nthe MSS value in the TCP connection structure).");
-        }
-
         NetGuardsize = this.Config<int>("NET_GUARDSIZE")
             .Prompt("Driver I/O guard size")
             .Default(2)
@@ -198,7 +170,6 @@ internal sealed class NetworkDriverBufferConfigurationMenu : Menu
 
         NetLlGuardsize = this.Config<int>("NET_LL_GUARDSIZE")
             .Prompt("Data Link Layer(L2) Guard size of Network buffer(IOB)")
-            .Default(50, when: static () => Symbols.Rndis.Value)
             .Default(18, when: static () => Symbols.NetVlan.Value)
             .Default(16, when: static () => Symbols.NetCan.Value && Symbols.NetTimestamp.Value)
             .Default(14, when: static () => Symbols.NetEthernet.Value)
@@ -250,9 +221,6 @@ internal sealed class NetworkLinkLayerSupportMenu : Menu
     public Config<bool> NetCellular { get; private set; } = null!;
     public Config<bool> NetLoopback { get; private set; } = null!;
     public Config<int> NetLoopbackPktsize { get; private set; } = null!;
-    public Config<bool> NetMbim { get; private set; } = null!;
-    public Config<bool> NetSlip { get; private set; } = null!;
-    public Config<int> NetSlipNinterfaces { get; private set; } = null!;
     public Config<bool> NetTun { get; private set; } = null!;
     public Config<int> TunNinterfaces { get; private set; } = null!;
     public Config<int> NetTunPktsize { get; private set; } = null!;
@@ -288,30 +256,6 @@ internal sealed class NetworkLinkLayerSupportMenu : Menu
                 .Default(0)
                 .Range(static () => RuleValue.From("0"), static () => RuleValue.From("65535"))
                 .Help("The loopback driver packet buffer should be quite large.  The larger\nthe loopback packet buffer, the better will be TCP performance of\nthe loopback transfers.  The Linux loopback device historically used\npacket buffers of size 16Kb, but that was increased in recent Linux\nversions to 64Kb.  Those sizes may be excessive for resource\nconstrained MCUs, however.\n\nThe network enforces a lower limit that is the maximum packet size\nof all enabled link layer protocols.  The default value of\nCONFIG_NET_LOOPBACK_PKTSIZE is zero, meaning that this maximum\npacket size will be used by loopback driver.");
-        }
-
-        NetMbim = this.Config<bool>("NET_MBIM", isMenu: true)
-            .Prompt("MBIM modem support")
-            .Default(false);
-
-        if (Symbols.NetIpv4.Value)
-        {
-            NetSlip = this.Config<bool>("NET_SLIP", isMenu: true)
-                .Prompt("SLIP support")
-                .Default(false)
-                .Help("Enables building of the SLIP driver. SLIP requires\nat least one IP protocol selected.\n\nSLIP supports point-to-point IP communications over a serial port.\nThe default link layer for network layer is Ethernet. If NET_SLIP\nis defined in the NuttX configuration file, then SLIP will be\nsupported.  The basic differences between the SLIP and Ethernet\nconfigurations is that when SLIP is selected:\n\n        * The link level header (that comes before the IP header) is omitted.\n        * All MAC address processing is suppressed.\n        * ARP is disabled.\n\nIf NET_SLIP is not selected, then Ethernet will be used (there is\nno need to define anything special in the configuration file to use\nEthernet -- it is the default).");
-            if (Symbols.NetSlip.Value)
-            {
-                Symbols.ArchHaveNetdevStatistics.Value = true;
-            }
-        }
-
-        if (NetSlip.Value)
-        {
-            NetSlipNinterfaces = this.Config<int>("NET_SLIP_NINTERFACES")
-                .Prompt("Number of SLIP interfaces")
-                .Default(1)
-                .Help("Selects the number of physical SLIP\ninterfaces to support.\nDefault: 1");
         }
 
         if (Symbols.AllowBsdComponents.Value)
@@ -368,7 +312,6 @@ internal sealed class NetworkInternetProtocolSelectionMenu : Menu
 {
     public Config<bool> NetIPv4 { get; private set; } = null!;
     public Config<bool> NetIPv6 { get; private set; } = null!;
-    public Config<bool> Net6lowpan { get; private set; } = null!;
 
     internal NetworkInternetProtocolSelectionMenu() : base("Internet Protocol Selection")
     {
@@ -384,21 +327,6 @@ internal sealed class NetworkInternetProtocolSelectionMenu : Menu
 
         this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Net.Neighbor.NeighborMenu>();
 
-        if (NetIPv6.Value)
-        {
-            Net6lowpan = this.Config<bool>("NET_6LOWPAN", isMenu: true)
-                .Prompt("6LoWPAN support")
-                .Default(false)
-                .Help("Enable support for Low power Wireless Personal Area Networking (6LoWPAN)\nfor IEEE 802.15.4 or other packet radios.");
-            if (Symbols.Net6Lowpan.Value)
-            {
-                Symbols.NetdevIoctl.Value = true;
-                Symbols.NetHaveStar.Value = true;
-            }
-        }
-
-        this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Net.Sixlowpan.SixlowpanMenu>();
-
         this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Net.Ipforward.IpforwardMenu>();
 
         this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Net.Nat.NatMenu>();
@@ -408,43 +336,5 @@ internal sealed class NetworkInternetProtocolSelectionMenu : Menu
         this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Net.Netfilter.NetfilterMenu>();
 
         this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Net.Ipfrag.IpfragMenu>();
-    }
-}
-
-internal sealed class NetworkTopologiesMenu : Menu
-{
-    public enum NodeRole { Point, Hub }
-    public Config<bool> EnableStar { get; private set; } = null!;
-    public Choice<NodeRole> Role { get; private set; } = null!;
-
-    internal NetworkTopologiesMenu() : base("Network Topologies")
-    {
-        if (Symbols.NetHaveStar.Value && Symbols.NetIpv6.Value)
-        {
-            EnableStar = this.Config<bool>("NET_STAR")
-                .Prompt("Enable star topology")
-                .Default(false)
-                .Help("Enable support for a star network topology.\n\nNOTE: Currently only supported by 6LoWPAN.\nNOTE: L2 forwarding only supported for IPv6.");
-        }
-
-        if (EnableStar.Value)
-        {
-            Role = this.Choice<NodeRole>(choice =>
-            {
-                choice.Prompt("Node role");
-                choice.Default(NodeRole.Point);
-                choice.Help("Specifies the role of this node in the star configuration.");
-
-                choice.Option(NodeRole.Point, "NET_STARPOINT", "Point node in star")
-                    .Help("The node is a \"point\" in the star configuration and must send all\npackets to the star hub node.");
-
-                choice.Option(NodeRole.Hub, "NET_STARHUB", "Hub node of star")
-                    .Help("This is the \"hub\" node in the star configurations.  It will receive\npackets packets from all \"point\" nodes and perform L2 forwarding of\nthe packets that are not destined for this node.");
-                if (choice.Is(NodeRole.Hub))
-                {
-                    Symbols.NetIpforward.Value = true;
-                }
-            });
-        }
     }
 }

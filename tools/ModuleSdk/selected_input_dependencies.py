@@ -1,6 +1,5 @@
-"""List inputs from the existing defconfig expander or Kconfiglib parser."""
+"""List included defconfig files from the NuttX defconfig expander."""
 
-import os
 import sys
 from pathlib import Path
 
@@ -27,22 +26,11 @@ def defconfig_files(core: Path, entry: Path):
     return walk(tree)
 
 
-def kconfig_files(core: Path, entry: Path):
-    import kconfiglib
-
-    os.chdir(core)
-    parsed = kconfiglib.Kconfig(str(entry), warn=False, warn_to_stderr=False)
-    for name in parsed.kconfig_filenames:
-        path = Path(name)
-        yield (path if path.is_absolute() else core / path).resolve()
-
-
 def main():
-    if len(sys.argv) != 4 or sys.argv[1] not in {"defconfig", "kconfig"}:
-        raise SystemExit("usage: selected_input_dependencies.py defconfig|kconfig CORE ENTRY")
-    mode, core, entry = sys.argv[1], Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve()
-    files = defconfig_files(core, entry) if mode == "defconfig" else kconfig_files(core, entry)
-    for path in dict.fromkeys(files):
+    if len(sys.argv) != 4 or sys.argv[1] != "defconfig":
+        raise SystemExit("usage: selected_input_dependencies.py defconfig CORE ENTRY")
+    core, entry = Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve()
+    for path in dict.fromkeys(defconfig_files(core, entry)):
         print(path.as_posix())
 
 

@@ -231,7 +231,7 @@ DMA原生样本格式由同配置epoch的get_capabilities.native_storage_bytes/n
 
 ## 8. ADC 内部记录、转换和周期算法
 
-现存`drivers/analog/adc.c`与`include/nuttx/analog/adc.h`采用逐sample upper-half接收，不能据此保证typed完整frame或APP lease不覆盖。拟议`drivers/typed/adc/adc.c`负责API、`adc_stream.c`负责period、`adc_internal.h`保存记录，两个typed头见第7节；SoC适配独立在`modules/soc/st/stm32/h7/h723/native/typed/`，复用寄存器代码不复用字符FIFO所有权。
+现存`drivers/analog/adc.c`与`include/nuttx/analog/adc.h`采用逐sample upper-half接收，不能据此保证typed完整frame或APP lease不覆盖。拟议`drivers/typed/adc/adc.c`负责API、`adc_stream.c`负责period、`adc_internal.h`保存记录，两个typed头见第7节；SoC适配独立在`modules/ST/soc/stm32/h7/h723/native/typed/`，复用寄存器代码不复用字符FIFO所有权。
 
 controller记录持当前config深复制channel表、校准generation/info数组、active group reservation；stream记录含state、frames/period、producer slot、READY FIFO头尾、APP计数；period记录含FREE/HW/READY/APP、内部marker、raw staging、int32 backing、valid_frames、sequence与该generation引用。channel表上限为capabilities.maximum_channels，period数/frames来自StartStream经产品pool上限核准的options；一次预留全部period backing、raw storage、marker和lease槽后才启trigger。NoMemory零启动且无handle。信息generation记录与period共寿命，最后引用归还后才回收；不以单个current-info覆盖旧lease解释。
 

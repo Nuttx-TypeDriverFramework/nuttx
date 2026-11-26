@@ -44,28 +44,17 @@ internal sealed class SyslogSystemLoggingMenu : Menu
     public Config<bool> SyslogTimestamp { get; private set; } = null!;
     public Config<bool> SyslogProcessName { get; private set; } = null!;
     public Config<bool> SyslogProcessid { get; private set; } = null!;
-    public Config<string> SyslogDevpath { get; private set; } = null!;
-    public Config<bool> SyslogChar { get; private set; } = null!;
     public Config<bool> RamlogSyslog { get; private set; } = null!;
-    public Config<bool> SyslogRpmsg { get; private set; } = null!;
-    public Config<bool> SyslogCdcacm { get; private set; } = null!;
-    public Config<int> SyslogCdcacmMinor { get; private set; } = null!;
     public Config<bool> SyslogStream { get; private set; } = null!;
     public Config<bool> SyslogConsole { get; private set; } = null!;
     public Config<bool> SyslogDefault { get; private set; } = null!;
     public Config<string> RamlogBufferSection { get; private set; } = null!;
     public Config<int> RamlogBufsize { get; private set; } = null!;
-    public Config<string> SyslogRpmsgServerName { get; private set; } = null!;
-    public Config<int> SyslogRpmsgWorkDelay { get; private set; } = null!;
-    public Config<bool> SyslogRpmsgChardev { get; private set; } = null!;
-    public Config<bool> SyslogRpmsgServer { get; private set; } = null!;
-    public Config<bool> SyslogRpmsgServerChardev { get; private set; } = null!;
     public Config<bool> SyslogFile { get; private set; } = null!;
     public Config<bool> SyslogFileSeparate { get; private set; } = null!;
     public Config<int> SyslogFileRotations { get; private set; } = null!;
     public Config<int> SyslogFileSizeLimit { get; private set; } = null!;
     public Config<bool> ConsoleSyslog { get; private set; } = null!;
-    public Config<bool> SyslogIoctl { get; private set; } = null!;
     public Config<bool> SyslogRegister { get; private set; } = null!;
 
     internal SyslogSystemLoggingMenu() : base("System Logging")
@@ -283,56 +272,14 @@ internal sealed class SyslogSystemLoggingMenu : Menu
 
             this.Comment("SYSLOG channels");
 
-            SyslogDevpath = this.Config<string>("SYSLOG_DEVPATH")
-                .Prompt("System log device")
-                .Default("/dev/kmsg", when: static () => Symbols.RamlogSyslog.Value)
-                .Default("/dev/ttyS1", when: static () => !Symbols.RamlogSyslog.Value)
-                .Help("The full path to the system logging device.  For the RAMLOG SYSLOG device,\nthis is normally \"/dev/kmsg\".  For character SYSLOG devices, it should be\nsome other existing character device (or file) supported by the configuration\n(such as \"/dev/ttyS1\")/");
-
             if (!SelectedSystemLogging.Is(SystemLogging.ArchSyslog))
             {
-                SyslogChar = this.Config<bool>("SYSLOG_CHAR")
-                    .Prompt("Log to a character device")
-                    .Default(false)
-                    .Help("Enable the generic character device for the SYSLOG. The full path to the\nSYSLOG device is provided by SYSLOG_DEVPATH. A valid character device (or\nfile) must exist at this path.  It will by opened by syslog_initialize.");
-                if (Symbols.SyslogChar.Value)
-                {
-                    Symbols.SyslogRegister.Value = true;
-                }
-
                 if (Ramlog.Value)
                 {
                     RamlogSyslog = this.Config<bool>("RAMLOG_SYSLOG")
                         .Prompt("Use RAMLOG for SYSLOG")
                         .Default(false)
                         .Help("Use the RAM logging device for the syslogging interface.  If this\nfeature is enabled (along with SYSLOG), then all debug output (only)\nwill be re-directed to the circular buffer in RAM.  This RAM log can\nbe viewed from NSH using the 'dmesg' command.");
-                }
-
-                if (Symbols.Rpmsg.Value)
-                {
-                    if (Symbols.SchedWorkqueue.Value)
-                    {
-                        SyslogRpmsg = this.Config<bool>("SYSLOG_RPMSG")
-                            .Prompt("Log to RPMSG")
-                            .Default(false)
-                            .Help("Use the RPMSG as a SYSLOG output device, send message to remote proc.");
-                    }
-                }
-
-                if (Symbols.Cdcacm.Value)
-                {
-                    SyslogCdcacm = this.Config<bool>("SYSLOG_CDCACM")
-                        .Prompt("Log to CDCACM")
-                        .Default(false)
-                        .Help("Use the CDCACM as a SYSLOG output device, send message to remote proc.");
-                }
-
-                if (SyslogCdcacm.Value)
-                {
-                    SyslogCdcacmMinor = this.Config<int>("SYSLOG_CDCACM_MINOR")
-                        .Prompt("The syslog CDCACM minor number")
-                        .Default(0)
-                        .Help("If there are more than one CDCACM devices, then a device minor number\nmay also need to be provided. Default: 0");
                 }
 
                 SyslogStream = this.Config<bool>("SYSLOG_STREAM")
@@ -344,7 +291,7 @@ internal sealed class SyslogSystemLoggingMenu : Menu
                 {
                     SyslogConsole = this.Config<bool>("SYSLOG_CONSOLE")
                         .Prompt("Log to /dev/console")
-                        .Default(() => !Symbols.ArchLowputc.Value && !SyslogChar.Value && !RamlogSyslog.Value && !SyslogRpmsg.Value && !Symbols.SyslogRtt.Value && !SyslogCdcacm.Value)
+                        .Default(() => !Symbols.ArchLowputc.Value && !RamlogSyslog.Value)
                         .Help("Use the system console as a SYSLOG output device.");
                     if (Symbols.SyslogConsole.Value)
                     {
@@ -354,7 +301,7 @@ internal sealed class SyslogSystemLoggingMenu : Menu
 
                 SyslogDefault = this.Config<bool>("SYSLOG_DEFAULT")
                     .Prompt("Default SYSLOG device")
-                    .Default(() => Symbols.ArchLowputc.Value && !SyslogChar.Value && !RamlogSyslog.Value && !SyslogRpmsg.Value && !Symbols.SyslogRtt.Value && !SyslogCdcacm.Value && !SyslogConsole.Value)
+                    .Default(() => Symbols.ArchLowputc.Value && !RamlogSyslog.Value && !SyslogConsole.Value)
                     .Help("syslog() interfaces will be present, but all output will go to the\nup_putc(ARCH_LOWPUTC == y) or bit-bucket(ARCH_LOWPUTC == n).");
             }
 
@@ -369,33 +316,6 @@ internal sealed class SyslogSystemLoggingMenu : Menu
                     .Default(1024)
                     .Help("Size of the console RAM log.  Default: 1024");
             }
-
-            if (SyslogRpmsg.Value)
-            {
-                SyslogRpmsgServerName = this.Config<string>("SYSLOG_RPMSG_SERVER_NAME")
-                    .Prompt("The name of Syslog RPMSG Server")
-                    .Help("The proc name of RPMSG server. Client sends message to\nspecified name of remote proc.");
-
-                SyslogRpmsgWorkDelay = this.Config<int>("SYSLOG_RPMSG_WORK_DELAY")
-                    .Prompt("SYSLOG RPMSG work delay(ms)")
-                    .Default(100);
-
-                SyslogRpmsgChardev = this.Config<bool>("SYSLOG_RPMSG_CHARDEV")
-                    .Prompt("SYSLOG RPMSG character device")
-                    .Default(static () => Symbols.SyslogRpmsgWorkDelay.Raw != RuleValue.From("0"));
-            }
-
-            if (Symbols.Rpmsg.Value)
-            {
-                SyslogRpmsgServer = this.Config<bool>("SYSLOG_RPMSG_SERVER")
-                    .Prompt("Enable RPMSG server for SYSLOG")
-                    .Default(false)
-                    .Help("Use RPMSG to receive message from remote proc.");
-            }
-
-            SyslogRpmsgServerChardev = this.Config<bool>("SYSLOG_RPMSG_SERVER_CHARDEV")
-                .Prompt("SYSLOG RPMSG server character device")
-                .Default(false);
 
             SyslogFile = this.Config<bool>("SYSLOG_FILE", isMenu: true)
                 .Prompt("Syslog file output")
@@ -434,11 +354,6 @@ internal sealed class SyslogSystemLoggingMenu : Menu
                     .Default(false)
                     .Help("Use the syslog logging device as a system console. If this feature is\nenabled (along with DEV_CONSOLE), then all console output will be\nre-directed to syslog output (syslog_write). This is useful, for\nexample, if the only console is a Telnet console.  Then in that case,\nconsole output from non-Telnet threads will go to the syslog output.");
             }
-
-            SyslogIoctl = this.Config<bool>("SYSLOG_IOCTL")
-                .Prompt("SYSLOG IOCTL support")
-                .Default(false)
-                .Help("Enables support for the SYSLOG IOCTL command.  This command is used\nto control the behavior of the SYSLOG device. Currently, the supported\ncommands are SYSLOGIOC_SETFILTER/SYSLOGIOC_GETCHANNELS, which can be\nused to set the enable status of different channels");
 
             SyslogRegister = this.Config<bool>("SYSLOG_REGISTER")
                 .Prompt("Register syslog channel support")

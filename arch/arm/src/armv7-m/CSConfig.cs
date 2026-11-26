@@ -19,13 +19,6 @@ internal sealed class Armv7MMenu : Menu
     public Config<bool> Armv7mHaveStackcheck { get; private set; } = null!;
     public Config<bool> Armv7mStackcheck { get; private set; } = null!;
     public Config<bool> Armv7mStackcheckBreakpoint { get; private set; } = null!;
-    public Config<bool> Armv7mItmsyslog { get; private set; } = null!;
-    public Config<int> Armv7mItmsyslogPort { get; private set; } = null!;
-    public Config<int> Armv7mItmsyslogSwodiv { get; private set; } = null!;
-    public Config<bool> Armv7mSystick { get; private set; } = null!;
-    public Config<bool> Armv7mSystickIrqWqueue { get; private set; } = null!;
-    public Config<int> Armv7mSystickIrqWqueuePriority { get; private set; } = null!;
-    public Config<int> Armv7mSystickIrqThreadStackSize { get; private set; } = null!;
 
     internal Armv7MMenu()
     {
@@ -33,12 +26,6 @@ internal sealed class Armv7MMenu : Menu
 
         Armv7mCommonStartup = this.Config<bool>("ARMV7M_COMMON_STARTUP")
             .Help("Use the common flat-image reset, NVIC and core-clock SysTick entry\npoints. The SoC provides armv7m_chip_initialize() and NR_IRQS. The\nlinker script must place word-aligned .data and .bss in RAM and\nexport _sidata = LOADADDR(.data). With ARCH_RAMFUNCS it also exports\n_framfuncs = LOADADDR(.ramfunc) and the RAM bounds of .ramfunc.");
-        if (Symbols.Armv7mCommonStartup.Value)
-        {
-            Symbols.Timer.Value = true;
-            Symbols.TimerArch.Value = true;
-            Symbols.Armv7mSystick.Value = true;
-        }
 
         Armv7mHaveIcache = this.Config<bool>("ARMV7M_HAVE_ICACHE")
             .Default(false);
@@ -128,54 +115,6 @@ internal sealed class Armv7MMenu : Menu
                 .Prompt("Breakpoint on stack overflow")
                 .Default(false)
                 .Help("If enabled, a hard-coded breakpoint will be inserted to the stack\noverflow trap. This is useful to stop the execution of the program\nand diagnose the issue before the hardfault handler is called (and\ncontext information is lost).");
-        }
-
-        Armv7mItmsyslog = this.Config<bool>("ARMV7M_ITMSYSLOG")
-            .Prompt("ITM SYSLOG support")
-            .Default(false)
-            .Help("Enable hooks to support ITM syslog output.  This requires additional\nMCU support in order to be used.  See arch/arm/src/armv7-m/itm_syslog.h\nfor additional initialization information.");
-        if (Symbols.Armv7mItmsyslog.Value)
-        {
-            Symbols.SyslogRegister.Value = true;
-        }
-
-        if (Armv7mItmsyslog.Value)
-        {
-            Armv7mItmsyslogPort = this.Config<int>("ARMV7M_ITMSYSLOG_PORT")
-                .Prompt("ITM SYSLOG Port")
-                .Default(0)
-                .Range(static () => RuleValue.From("0"), static () => RuleValue.From("31"));
-
-            Armv7mItmsyslogSwodiv = this.Config<int>("ARMV7M_ITMSYSLOG_SWODIV")
-                .Prompt("ITM SYSLOG SWO divider")
-                .Default(15)
-                .Range(static () => RuleValue.From("1"), static () => RuleValue.From("8192"));
-        }
-
-        if (Symbols.Timer.Value)
-        {
-            Armv7mSystick = this.Config<bool>("ARMV7M_SYSTICK")
-                .Prompt("SysTick timer driver")
-                .Help("Enable SysTick timer driver.");
-        }
-
-        if (Armv7mSystick.Value)
-        {
-            Armv7mSystickIrqWqueue = this.Config<bool>("ARMV7M_SYSTICK_IRQ_WQUEUE")
-                .Prompt("attach irq by irq_attach_wqueue")
-                .Default(false);
-        }
-
-        if (Armv7mSystickIrqWqueue.Value)
-        {
-            Armv7mSystickIrqWqueuePriority = this.Config<int>("ARMV7M_SYSTICK_IRQ_WQUEUE_PRIORITY")
-                .Prompt("SYSTICK IRQ WQUEUE PRIORITY")
-                .Default(255)
-                .Range(static () => RuleValue.From("0"), static () => RuleValue.From("255"));
-
-            Armv7mSystickIrqThreadStackSize = this.Config<int>("ARMV7M_SYSTICK_IRQ_THREAD_STACK_SIZE")
-                .Prompt("SYSTICK IRQ THREAD STACK SIZE")
-                .Default(static () => Symbols.DefaultTaskStacksize.Raw);
         }
     }
 }

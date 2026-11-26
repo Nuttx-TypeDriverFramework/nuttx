@@ -245,7 +245,7 @@ Session引用说明：os_can_release只归还Owned管理引用，管理引用计
 
 ### D.0 源码落点与接入边界
 
-本轮直接阅读确认现有接入位置为`drivers/can/can.c` 的字符CAN路径、`arch/arm/src/stm32h7/stm32_fdcan_sock.c` 的FDCAN控制器/IRQ与`hardware/stm32_fdcan.h`。拟议实现文件位于本页既定`drivers/typed/can/`：`can_session.c`（公开方法/过滤器）、`can_tx.c`（mailbox队列/marker）、`can_rx.c`（RX匹配/overflow）。公开/后端header沿用本页原路径；SoC-private落点为`modules/soc/st/stm32/h7/h723/native/typed/`下stm32_can_typed.c。board仅编译注册胶水与资源描述。未来将family加入`drivers/typed/{Kconfig,Make.defs,CMakeLists.txt}`并并入`drivers/libdrivers`；不在本轮创建这些文件。旧字符/网络/块驱动不得与typed adapter同时拥有同一控制器IRQ、DMA和reset；编译选择/实例绑定在资源注册前拒绝重复owner。可复用寄存器辅助逻辑，不能将旧阻塞方法的返回值直接当异步quiesce。
+本轮直接阅读确认现有接入位置为`drivers/can/can.c` 的字符CAN路径、`arch/arm/src/stm32h7/stm32_fdcan_sock.c` 的FDCAN控制器/IRQ与`hardware/stm32_fdcan.h`。拟议实现文件位于本页既定`drivers/typed/can/`：`can_session.c`（公开方法/过滤器）、`can_tx.c`（mailbox队列/marker）、`can_rx.c`（RX匹配/overflow）。公开/后端header沿用本页原路径；SoC-private落点为`modules/ST/soc/stm32/h7/h723/native/typed/`下stm32_can_typed.c。board仅编译注册胶水与资源描述。未来将family加入`drivers/typed/{Kconfig,Make.defs,CMakeLists.txt}`并并入`drivers/libdrivers`；不在本轮创建这些文件。旧字符/网络/块驱动不得与typed adapter同时拥有同一控制器IRQ、DMA和reset；编译选择/实例绑定在资源注册前拒绝重复owner。可复用寄存器辅助逻辑，不能将旧阻塞方法的返回值直接当异步quiesce。
 
 ### D.1 内部存储、执行线程与锁
 

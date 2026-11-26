@@ -4,7 +4,7 @@ Contract version：1.0。状态：H723 VGT6/ZGT6 封装设计已独立复核；�
 
 ## 1. 最终系统：应用选择静态模块
 
-各厂商 SoC/BSP 包的私有 Host typed 配置尽量沿用其已 pin 固件库的配置字段、层级和枚举语义；完整生产流程由同一已验证图生成 canonical C/DTB 与厂商 native 初始化数据。早期手动 PC 节点输出标明 `pre-native candidate` 的可读 C；R17所选demo经真实ARM TargetAbi后已生成并对拍canonical C/DTB的Stage代，P9发布和native链接仍待后续验证。公共 family API 与 `nuttx/tools` 保持芯片中立；ST 的 HAL reader、宏规则和生成器在 `modules/soc/st/stm32/h7/host/tools`。精确规则见[Host §1.1](tooling/01-host-platform-config-compiler.md#11-厂商配置字段对齐与单源生成)，H7 是实际头文件示例，不限制其它厂商采用各自的 struct、表或函数参数形式。
+各厂商 SoC/BSP 包的私有 Host typed 配置尽量沿用其已 pin 固件库的配置字段、层级和枚举语义；完整生产流程由同一已验证图生成 canonical C/DTB 与厂商 native 初始化数据。早期手动 PC 节点输出标明 `pre-native candidate` 的可读 C；R17所选demo经真实ARM TargetAbi后已生成并对拍canonical C/DTB的Stage代，P9发布和native链接仍待后续验证。公共 family API 与 `nuttx/tools` 保持芯片中立；ST 的 HAL reader、宏规则和生成器在 `modules/ST/soc/stm32/h7/host/tools`。精确规则见[Host §1.1](tooling/01-host-platform-config-compiler.md#11-厂商配置字段对齐与单源生成)，H7 是实际头文件示例，不限制其它厂商采用各自的 struct、表或函数参数形式。
 
 核心保留操作系统基础能力；CPU架构、芯片、板、器件、文件系统、网络、服务和工具各有清楚的模块边界。应用用Host C#唯一选择精确芯片/封装、Board和所用外设/外接器件；所选芯片事实给出CPU架构、core、ISA和硬件能力，唯一module resolver据此选择公共架构模块、SoC/Board/native闭包及兼容工具链，并派生内部Kconfig架构/芯片符号。Kconfig人工输入只选OS软件且核对派生能力，Host归一化唯一规范设备图；MCU编译成一个静态链接固件。模块化不表示动态插件，不表示可以任意卸载kernel。
 
@@ -80,7 +80,7 @@ flowchart LR
 未来按需]
 ```
 
-拟议目录：`modules/soc/st/stm32/h7/`保存H7共有算法/描述，`h7/h723/`保存本次精确变体；未来`h7/h743/`、`stm32/f1/`等按需加入。`modules/boards/ics/ics-stm32h723zg/`保存用户板包；其它板厂商在`modules/boards/<vendor>/<board>/`各自独立。不是把ICS板归入ST模块，也不是把H723作为H743删几个字段的默认子集。
+拟议目录：`modules/ST/soc/stm32/h7/`保存H7共有算法/描述，`h7/h723/`保存本次精确变体；未来`h7/h743/`、`stm32/f1/`等按需加入。`modules/ICS/boards/ics-stm32h723zg/`保存用户板包；其它板厂商在`modules/<package>/boards/<board>/`各自独立。不是把ICS板归入ST模块，也不是把H723作为H743删几个字段的默认子集。
 
 ### 1.2 Host C#复用公共机制，芯片事实独立精确
 
@@ -90,7 +90,7 @@ H7可以复用寄存器协议规则、算法、字段结构和验证器；H723�
 
 精确类型/factory在[Host §2/§4/§9.2](tooling/01-host-platform-config-compiler.md)。Board静态Chip成员选厂商完整订货料号入口 `ST.STM32.STM32H7.STM32H723.STM32H723ZGT6.Chip`，其descriptor通过public PlatformDraft.UseChip/context factories组合SDK sealed对象；包内显式映射系列/die/封装等事实与HAL编译条件，不能用HAL共用define充当完整料号或猜后缀。该料号有现存板工程`.ioc`记录，尚不证明ICS板量产实物已核验完整后缀。Board wrapper只组合endpoint，不能继承sealed identity或调用其他程序集internal ctor。完整生产流程的产品使用生成的 `IcsH723Config.Run(args,identity,Configure)`，不再选一次H723，也不按probe后的数值重跑callback；这不是当前手动预览节点已实现的命令。独立 DIY 可 `PlatformConfig.Run` + VGT6 精确 descriptor.Create(draft)，仍须以实际生成的 C# API 为准。
 
-SoC语义 `.def`是精确variant/pad/instance/route关系源，HAL/CMSIS是numeric/API源，Board C#是PCB/part/source选择源；生成shape/JSON/native/neutral均为派生表示，只有一张resolved图。H723 两封装的完整 bondout 取自[固定版本 ST 官方 pin XML 和 DS13313](tooling/01-host-platform-config-compiler.md#4-一次声明派生native构建与确定性绑定)，不是手抄的家族引脚并集：VGT6/LQFP100 没有 `PG11`，ZGT6/LQFP144 的物理 `#103` 是 `PA11`。类复用不允许H7超集默认存在，系列目录可补全具名 typed 引用，PC 按完整料号核实使用的资源。MCU只执行native C及数据，不执行Host继承或反射。
+SoC 分层 C# 设备树是精确variant/pad/instance/route关系源，HAL/CMSIS是numeric/API源，Board C#是PCB/part/source选择源；生成shape/JSON/native/neutral均为派生表示，只有一张resolved图。H723 两封装的完整 bondout 取自[固定版本 ST 官方 pin XML 和 DS13313](tooling/01-host-platform-config-compiler.md#4-一次声明派生native构建与确定性绑定)，不是手抄的家族引脚并集：VGT6/LQFP100 没有 `PG11`，ZGT6/LQFP144 的物理 `#103` 是 `PA11`。类复用不允许H7超集默认存在，系列目录可补全具名 typed 引用，PC 按完整料号核实使用的资源。MCU只执行native C及数据，不执行Host继承或反射。
 
 ### 1.3 核心arch保留什么，厂商代码迁出什么
 

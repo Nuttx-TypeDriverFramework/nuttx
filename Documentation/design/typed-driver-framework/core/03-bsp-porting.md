@@ -12,7 +12,7 @@ BSP职责是报告真实resources/能力、转发专业硬件操作、可靠观�
 
 所有厂商和外设均以应用只调用专业typed API、Board包声明真实接线及板级事实为边界；SoC/BSP适配优先直接调用所选厂商已pin的HAL/SDK函数完成硬件配置、传输及观测，缺少合适HAL接口时优先使用该厂商LL/CMSIS。只有明确的功能缺口、资源所有权或时序/完成语义冲突，才在对应芯片私有实现中直接操作硬件，并记录冲突和保留的完成/静止证据；不能把相同寄存器逻辑移入另一wrapper充作库调用。此规则不引入通用HAL接口，也不转移framework的DMA映射/cache/quiesce、Request生命周期或OS IRQ调度所有权。
 
-每个厂商包的私有 Host typed 配置 DTO 应按其已 pin 固件库真实配置输入尽量对齐字段名称、嵌套、单位及枚举语义；目标库可以采用 struct、表或函数参数，不假定 STM32 HAL 风格。其 private adapter 从同一已验证配置图得到 native 初始化输入并实际 Observe，公共 family 合同不引入某一家字段。公共协议速率等目标由对应 owner 保留；分频、timing、共享 RAM/路由等 native 字段由包按已选事实 checked 派生，不能与应用输入双写。handle 的 Instance/State/Lock/DMA 指针/回调等执行状态属于 native context，不成为 board.cs 配置项。精确编译库版本、字段来源和转换规则随包 pin；Host 生成的厂商 C 初始化器与现有 canonical C/DTB 同源，C struct 内存布局不充当二进制 ABI。规范见[Host §1.1](../tooling/01-host-platform-config-compiler.md#11-厂商配置字段对齐与单源生成)，H7 示例见[port §7](../ports/stm32h7-clock-binding.md#7-厂商字段对齐示例)。
+每个厂商包的私有 Host typed 配置 DTO 应按其已 pin 固件库真实配置输入尽量对齐字段名称、嵌套、单位及枚举语义；目标库可以采用 struct、表或函数参数，不假定 STM32 HAL 风格。其 private adapter 从同一已验证配置图得到 native 初始化输入并实际 Observe，公共 family 合同不引入某一家字段。公共协议速率等目标由对应 owner 保留；分频、timing、共享 RAM/路由等 native 字段由包按已选事实 checked 派生，不能与应用输入双写。handle 的 Instance/State/Lock/DMA 指针/回调等执行状态属于 native context，不成为 board.cs 配置项。精确编译库版本、字段来源和转换规则随包 pin；Host 生成的厂商 C 初始化器与现有 canonical C/DTB 同源，C struct 内存布局不充当二进制 ABI。规范见[Host §1.1](../tooling/01-host-platform-config-compiler.md#11-厂商配置字段对齐与单源生成)，H7 示例见[port §7](../ports/stm32h7-clock-binding.md#7-厂商字段对齐示例)。H723 编译期 MPU、FPU 与缓存策略见 [port §8](../ports/stm32h7-clock-binding.md#8-h723-复位时的-mpufpu-与缓存)。
 
 ### 1.0 BSP实例导出与Host生成边界
 
@@ -95,11 +95,13 @@ get_payload仅SoC driver内部调用，expected_binding_id不符TypeMismatch，�
 
 ## 1.2 NativeStartup与普通provider activation的分界
 
-本文S表示customer根目录下modules/soc/st/stm32/h7，B表示modules/boards/ics/ics-stm32h723zg；与NuttX根同级。
+本文S表示customer根目录下modules/ST/soc/stm32/h7，B表示modules/ICS/boards/ics-stm32h723zg；与NuttX根同级。
 
 以下启动执行合同由本页独占，Host程序/reference/factory签名唯一在[Host §2/§9.2](../tooling/01-host-platform-config-compiler.md)。声明与probe在PC无硬件动作；生成后的MCU reset例外先执行build-owned early program，然后Load仍是纯数据验证。
 
-Selected H723 PLL1 has **NativeStartup** ownership. The early program is authored by the same selected C# Board/SoC configuration, resolved once and emitted by P6 as [Host §7](../tooling/01-host-platform-config-compiler.md) defined `generated/typed/early_clock_program.h/.c`. The actual early native clock entry consumes that generated artifact once **before ordinary OS driver activation**. Later CPU, PLL1P and PLL1Q providers expose the resulting state as immutable observed resources; they do not replay that program when FMC acquires its ancestor.
+**批准的启动合同。** H723 启动 PLL1 属于 NativeStartup。板作者在 board.cs 选择 ST 包提供的时钟方案和板上实际参数（例如晶振）；ST 的 Host 生成器验证选定料号及工作点，将唯一解析结果生成为 C 宏。BuiltIn 和 ExternalDtb 均须生成这些宏并随固件编译。ST 的原生复位时钟驱动在普通配置可读之前消费宏，执行一次供电、Flash 和时钟的有序切换并读回。若使用常量结构或 [Host §7](../tooling/01-host-platform-config-compiler.md) 定义的生成 C 单元，其初始化值引用同一头中的宏。板包只作硬件选择和接线，通用 Host 调度所选包的生成器；寄存器编码、HAL/LL 调用和硬件步骤归 ST。
+
+普通静态描述、外部启动 DTB、额外导出的 DTB 和运行中候选均省略此启动 PLL 程序及其私有编程参数。普通设备仍可引用既有 CPU、PLL1P/Q 和总线时钟输出；普通平台加载后由 provider 读取已建立的状态。FMC 等消费者申请资源时不会重放该程序。改变启动 PLL 需重新生成并编译固件。两种模式的最小介质引导及流程示例见[启动来源设计](../tooling/03-device-tree-to-csconfig.md)。
 
 ### 1.2.1 执行owner与phase
 
@@ -267,7 +269,7 @@ CORE BSP detail0x0200..0x02FF：ALREADY_REGISTERED0x0201、HOOK_MISSING0x0202、
 
 ## 8. BSP施工分解、注册账本与所有入口路径
 
-既有`arch/arm/src/stm32h7/stm32_rcc.c`及型号专用RCC文件、`stm32_dma.c`、`stm32_fmc.c`、`stm32_irq.c`是实际寄存器/芯片操作衔接点；拟增`modules/soc/st/stm32/h7/h723/native/typed/`下的对应adapter，board的现有`src/`仅选择真实实例并提供实际板参数。禁止把现有void初始化返回值转换为无条件成功：adapter必须补实际Ready/idle/timeout观察。vendor库仅受typed plan驱动，协议/资源/报告策略仍在framework。公共框架不包含PLL/VCO或特定厂商寄存器字段。
+既有`arch/arm/src/stm32h7/stm32_rcc.c`及型号专用RCC文件、`stm32_dma.c`、`stm32_fmc.c`、`stm32_irq.c`是实际寄存器/芯片操作衔接点；拟增`modules/ST/soc/stm32/h7/h723/native/typed/`下的对应adapter，board的现有`src/`仅选择真实实例并提供实际板参数。禁止把现有void初始化返回值转换为无条件成功：adapter必须补实际Ready/idle/timeout观察。vendor库仅受typed plan驱动，协议/资源/报告策略仍在framework。公共框架不包含PLL/VCO或特定厂商寄存器字段。
 
 `bsp_port.c`内部保存固定boot ops槽、critical ops槽、按binding ID排序的decoder表、不可变实例catalog引用、注册冻结标志；`soc_clock_binding.c`（拟增同core目录）保存config slot的引用数、binding/schema/source metadata、payload和destroy失败标志。注册锁保护表和冻结，config锁保护引用；decode/destroy/preflight/execute均不在锁内运行。config最后引用先转Destroying，成功才归还slot，失败转故障保留，由同worker重试，不可把仍有payload的slot重复分配。
 

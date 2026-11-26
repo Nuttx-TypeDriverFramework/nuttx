@@ -44,7 +44,7 @@ internal sealed class IobCommonIOBufferSupportMenu : Menu
 
             IobBufsize = this.Config<int>("IOB_BUFSIZE")
                 .Prompt("Payload size of one I/O buffer")
-                .Range(static () => RuleValue.From("196"), static () => RuleValue.From("65535"), when: static () => Symbols.NetTcpSelectiveAck.Value && Symbols.NetIpv6.Value && Symbols.Rndis.Value)
+                .Range(static () => RuleValue.From("196"), static () => RuleValue.From("65535"), when: static () => (RuleValue)(Symbols.NetTcpSelectiveAck.Value && Symbols.NetIpv6.Value) & Symbols.Rndis.Raw)
                 .Range(static () => RuleValue.From("128"), static () => RuleValue.From("65535"), when: static () => Symbols.NetTcpSelectiveAck.Value && (Symbols.NetIpv4.Value || Symbols.NetIpv6.Value))
                 .Default(196)
                 .Help("Each packet is represented by a series of small I/O buffers in a\nchain.  This setting determines the data payload each preallocated\nI/O buffer.");

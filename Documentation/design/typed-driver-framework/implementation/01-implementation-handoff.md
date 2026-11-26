@@ -21,8 +21,8 @@ W25Qxx已作为树外包接入有限hosted Core/SPI/MTD软件链，测试Board�
 | 核心typed | `include/nuttx/typed/`、`drivers/typed/core,providers,platform`及family目录（proposed） | 公共C ABI、registry/request、资源/DMA唯一owner；核心库在配置特定NuttX子构建内生成 |
 | NuttX现有构建 | 根`CMakeLists.txt`、`cmake/nuttx_add_library.cmake`、BOARD_CONFIG与NUTTX_EXTRA_BOARD_DIRS | 外层SDK bootstrap用ExternalProject隔离子构建；不把依赖全局目录的内核简单add_subdirectory当SDK。唯一nuttx target拥有最终ELF/config |
 | SDK package | `tools/ModuleSdk/`（proposed） | Config/Version、exported targets、NuttxSDKModules helper与CoreSource组件；标准显式prefix可独立使用，默认不写用户registry |
-| CPU/SoC | CPU公共部分保留架构模块；树外`modules/soc/st/stm32/h7/`及`h723/` | 原arch内厂商代码为迁出来源，不是第二份运行owner；H723实际IRQ/DMA/clock/register binding归SoC |
-| board | 树外`modules/boards/ics/ics-stm32h723zg/` | 从实际用户板源组织native/Host/config/linker；只选一个Board，移除核心历史boards引用前先确保所需依赖迁出 |
+| CPU/SoC | CPU公共部分保留架构模块；树外`modules/ST/soc/stm32/h7/`及`h723/` | 原arch内厂商代码为迁出来源，不是第二份运行owner；H723实际IRQ/DMA/clock/register binding归SoC |
+| board | 树外`modules/ICS/boards/ics-stm32h723zg/` | 从实际用户板源组织native/Host/config/linker；只选一个Board，移除核心历史boards引用前先确保所需依赖迁出 |
 | 器件/组合包 | 树外`modules/drivers/w25qxx/`、`nor-block/`等按需 | native唯一源码、host/schema同版本、SDK typed依赖；旧源可作迁移参考，不双编译 |
 | FS/net/services | 现有fs/net和拟议typed服务 | 按03完成通用私有桥，启用FS选配adapter；应用普通文件/socket不改为硬件访问 |
 | 应用 | 树外根CMake、board.cs、profile与C源码 | 选择包、真实接线及唯一配置；Host图不手写重复寄存器事实 |

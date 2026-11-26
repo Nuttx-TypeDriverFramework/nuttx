@@ -6,19 +6,33 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
 endif()
 set(_selection "${CMAKE_CURRENT_SOURCE_DIR}/csconfig-project.json")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_selection}")
-file(READ "${_selection}" _project)
-string(JSON _alias GET "${_project}" kernel)
-if(NOT _alias MATCHES "^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$")
-  message(FATAL_ERROR "Invalid NuttX registration alias in csconfig-project.json")
-endif()
-unset(${_alias}_DIR CACHE)
-if(DEFINED ENV{CSCONFIG_REGISTRY_ROOT} AND NOT "$ENV{CSCONFIG_REGISTRY_ROOT}" STREQUAL "")
-  find_package(${_alias} CONFIG REQUIRED PATHS "$ENV{CSCONFIG_REGISTRY_ROOT}/${_alias}" NO_DEFAULT_PATH)
-else()
-  find_package(${_alias} CONFIG REQUIRED)
-endif()
-
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+# Locate the selected kernel before its ProjectInit resolver is available.
+execute_process(COMMAND "${Python3_EXECUTABLE}" -B -c [=[
+import json, os, sqlite3, sys
+from pathlib import Path
+env = os.environ
+if env.get("CSCONFIG_REGISTRY_ROOT"):
+    root = Path(env["CSCONFIG_REGISTRY_ROOT"]).expanduser()
+elif os.name == "nt" and env.get("LOCALAPPDATA"):
+    root = Path(env["LOCALAPPDATA"]) / "NuttX/cmake-packages"
+else:
+    root = Path(env.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "nuttx/cmake-packages"
+kernel = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8-sig"))["kernel"]
+if not isinstance(kernel, dict) or set(kernel) != {"id", "version"}:
+    sys.exit("Expected a publisher kernel id and version")
+database = root / "csconfig-packages.sqlite3"
+if not database.is_file():
+    sys.exit(f"Unregistered kernel package {kernel['id']}@{kernel['version']} (registry {root})")
+with sqlite3.connect(database) as db:
+    entry = db.execute("SELECT path FROM packages WHERE kind='kernel' AND id=? AND version=?",
+                       (kernel["id"], kernel["version"])).fetchone()
+if not entry:
+    sys.exit(f"Unregistered kernel package {kernel['id']}@{kernel['version']}")
+sys.stdout.buffer.write(entry[0].encode("utf-8"))
+]=] "${_selection}" OUTPUT_VARIABLE NUTTX_BASE ENCODING UTF-8 COMMAND_ERROR_IS_FATAL ANY)
+file(TO_CMAKE_PATH "${NUTTX_BASE}" NUTTX_BASE)
 set(CSCONFIG_PROJECT_INPUTS "${CMAKE_CURRENT_BINARY_DIR}/csconfig-inputs.json")
 execute_process(
   COMMAND "${Python3_EXECUTABLE}" -B "${NUTTX_BASE}/tools/CSConfig/ProjectInit/project.py"

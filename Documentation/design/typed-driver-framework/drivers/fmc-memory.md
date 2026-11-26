@@ -265,7 +265,7 @@ os_fmc_backend_register输入controller为core02映射的os_descriptor_id，不�
 
 ## 10. 施工文件、内部bank记录与完整入口分派
 
-拟定upper实现`drivers/typed/fmc/fmc_core.c`、`fmc_timing.c`、`memory_domain.c`及私有`fmc_internal.h`，backend头仍为`include/nuttx/typed/backend/fmc-memory.h`。已有`arch/arm/src/stm32h7/stm32_fmc.c`具备SDRAM命令、timing、control及refresh寄存器操作，`stm32_allocateheap.c`有早期`stm32_fmc_init()`调用；拟由`modules/soc/st/stm32/h7/h723/native/typed/fmc.c`适配实际操作，并将typed模式下早期调用接入core06唯一引导协调器。旧BOARD宏初始化不能与新目标表同时执行，未启用typed实例的迁移边界按产品构建选择，最终每个控制器只有一个初始化owner。
+拟定upper实现`drivers/typed/fmc/fmc_core.c`、`fmc_timing.c`、`memory_domain.c`及私有`fmc_internal.h`，backend头仍为`include/nuttx/typed/backend/fmc-memory.h`。已有`arch/arm/src/stm32h7/stm32_fmc.c`具备SDRAM命令、timing、control及refresh寄存器操作，`stm32_allocateheap.c`有早期`stm32_fmc_init()`调用；拟由`modules/ST/soc/stm32/h7/h723/native/typed/fmc.c`适配实际操作，并将typed模式下早期调用接入core06唯一引导协调器。旧BOARD宏初始化不能与新目标表同时执行，未启用typed实例的迁移边界按产品构建选择，最终每个控制器只有一个初始化owner。
 
 controller record持descriptor/snapshot、ops/context、bank索引、共享timing求解工作区和串行执行标志；bank record持稳定target/backing身份、规范目标引用、actual clock/state、初始化完成位置和allocator发布位。observer handle只持record引用及Closing/Closed状态，不创建memory资源owner。资源依赖计数由core06持有；FMC不得再维护决定关电的私有refcount。
 

@@ -215,7 +215,7 @@ Write/Flush成功条件继续归原block及包profile：Flush须所有先前写�
 
 ### D.0 源码落点与接入边界
 
-本轮直接阅读确认现有接入位置为`drivers/mtd/ftl.c` 的ftl_flush_direct/BIOC_FLUSH、`drivers/mmcsd/mmcsd_sdio.c` 的块传输以及`include/nuttx/fs/fs.h`块接口。拟议实现文件位于本页既定`drivers/typed/block/`：`block_session.c`（geometry/分区）、`block_queue.c`（共享介质顺序/barrier）、`block_request.c`（整块结果）；拟议包内`modules/drivers/nor-block/native/nor_block_typed.c`（typed MTD衔接）。公开/后端header沿用本页原路径；SoC-private落点为`modules/soc/st/stm32/h7/h723/native/typed/`下无通用SoC block adapter；SD/USB等物理family或已编译NorBlock包提供backend。board仅编译注册胶水与资源描述。未来将family加入`drivers/typed/{Kconfig,Make.defs,CMakeLists.txt}`并并入`drivers/libdrivers`；不在本轮创建这些文件。旧字符/网络/块驱动不得与typed adapter同时拥有同一控制器IRQ、DMA和reset；编译选择/实例绑定在资源注册前拒绝重复owner。可复用寄存器辅助逻辑，不能将旧阻塞方法的返回值直接当异步quiesce。
+本轮直接阅读确认现有接入位置为`drivers/mtd/ftl.c` 的ftl_flush_direct/BIOC_FLUSH、`drivers/mmcsd/mmcsd_sdio.c` 的块传输以及`include/nuttx/fs/fs.h`块接口。拟议实现文件位于本页既定`drivers/typed/block/`：`block_session.c`（geometry/分区）、`block_queue.c`（共享介质顺序/barrier）、`block_request.c`（整块结果）；拟议包内`modules/drivers/nor-block/native/nor_block_typed.c`（typed MTD衔接）。公开/后端header沿用本页原路径；SoC-private落点为`modules/ST/soc/stm32/h7/h723/native/typed/`下无通用SoC block adapter；SD/USB等物理family或已编译NorBlock包提供backend。board仅编译注册胶水与资源描述。未来将family加入`drivers/typed/{Kconfig,Make.defs,CMakeLists.txt}`并并入`drivers/libdrivers`；不在本轮创建这些文件。旧字符/网络/块驱动不得与typed adapter同时拥有同一控制器IRQ、DMA和reset；编译选择/实例绑定在资源注册前拒绝重复owner。可复用寄存器辅助逻辑，不能将旧阻塞方法的返回值直接当异步quiesce。
 
 ### D.1 内部存储、执行线程与锁
 

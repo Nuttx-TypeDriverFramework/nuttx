@@ -136,20 +136,6 @@ errout:
 int inode_remove(FAR const char *path)
 {
   FAR struct inode *inode;
-#if defined(CONFIG_TYPED_DRIVER_FRAMEWORK) && !defined(CONFIG_DISABLE_MOUNTPOINT)
-  struct inode_search_s desc;
-
-  SETUP_SEARCH(&desc, path, true);
-  if (path != NULL && inode_search(&desc) >= 0 &&
-      INODE_IS_MOUNTPT(desc.node) &&
-      atomic_read(&desc.node->i_typed_mount_pins) != 0)
-    {
-      RELEASE_SEARCH(&desc);
-      return -EBUSY;
-    }
-
-  RELEASE_SEARCH(&desc);
-#endif
 
   /* Find the inode and unlink it from the in-memory inode tree */
 

@@ -41,7 +41,7 @@ internal static class Program
             return CSharpSyntaxTree.ParseText(input.ReadToEnd(), path: name);
         });
         var references = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!).Split(Path.PathSeparator)
-            .Append(typeof(global::CSConfig.AuthoringDemo.IMenuContent).Assembly.Location).Distinct()
+            .Append(typeof(System.Numerics.BigInteger).Assembly.Location).Distinct()
             .Select(p => MetadataReference.CreateFromFile(p));
         var compilation = CSharpCompilation.Create("AuthorSources", sources.Concat(api).Append(globals), references,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
@@ -53,7 +53,7 @@ internal static class Program
             if (syntaxError != null) throw new InvalidDataException(syntaxError.ToString());
             var directive = root.DescendantTrivia(descendIntoTrivia: true).FirstOrDefault(t => t.IsKind(SyntaxKind.IfDirectiveTrivia));
             if (directive.RawKind != 0)
-                throw Error(directive.GetLocation(), "conditional compilation in an author module is unsupported; use a C# condition.");
+                throw BranchBinder.Error(directive.GetLocation(), "conditional compilation in an author module is unsupported; use a C# condition.");
             var source = tree.GetText();
             var changes = new List<TextChange>();
             var binder = new BranchBinder(compilation, tree);
@@ -72,11 +72,5 @@ internal static class Program
         }
         foreach (var stale in Directory.EnumerateFiles(output, "module-*.g.cs"))
             if (!rendered.ContainsKey(Path.GetFileName(stale))) File.Delete(stale);
-    }
-
-    internal static InvalidDataException Error(Location location, string message)
-    {
-        var line = location.GetMappedLineSpan();
-        return new($"{line.Path}({line.StartLinePosition.Line + 1},{line.StartLinePosition.Character + 1}): error CSCFG001: {message}");
     }
 }

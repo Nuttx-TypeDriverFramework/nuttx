@@ -118,7 +118,7 @@ internal sealed class LibxxMenu : Menu
 
             CxxStandard = this.Config<string>("CXX_STANDARD")
                 .Prompt("Language standard")
-                .Default("c++14", when: static () => Symbols.TricoreToolchainTasking.Value)
+                .Default("c++14", when: static () => Symbols.TricoreToolchainTasking.Raw)
                 .Default("gnu++20", when: () => SelectedCLibrary.Is(CLibrary.Libcxx))
                 .Default("gnu++17", when: () => !SelectedCLibrary.Is(CLibrary.Libcxx))
                 .Help("Possible values:\ngnu++98/c++98, gnu++11/c++11, gnu++14/c++14, gnu++17/c++17 and gnu++20/c++20");

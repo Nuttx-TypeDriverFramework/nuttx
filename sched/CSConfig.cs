@@ -279,7 +279,7 @@ internal sealed class SchedClocksAndTimersMenu : Menu
         ArchHaveAdjtime = this.Config<bool>("ARCH_HAVE_ADJTIME")
             .Default(false);
 
-        if (ArchHaveAdjtime.Value || Symbols.RtcAdjtime.Value || Symbols.PtpClock.Value)
+        if ((RuleValue)(ArchHaveAdjtime.Value) | Symbols.RtcAdjtime.Raw | Symbols.PtpClock.Raw)
         {
             ClockAdjtime = this.Config<bool>("CLOCK_ADJTIME")
                 .Prompt("Support adjtime function")
@@ -343,7 +343,7 @@ internal sealed class SchedClocksAndTimersMenu : Menu
                 .Help("The number of pre-allocated POSIX timer structures.  The system manages a\npool of preallocated timer structures to minimize dynamic allocations.  Set to\nzero for all dynamic allocations.");
         }
 
-        if (Symbols.AlarmArch.Value || Symbols.TimerArch.Value || Symbols.ArchPerfEvents.Value)
+        if (Symbols.AlarmArch.Raw | Symbols.TimerArch.Raw | Symbols.ArchPerfEvents.Raw)
         {
             PerfOverflowCorrection = this.Config<bool>("PERF_OVERFLOW_CORRECTION")
                 .Prompt("Compensate perf count overflow")

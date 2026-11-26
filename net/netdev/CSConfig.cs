@@ -76,7 +76,7 @@ internal sealed class NetdevNetworkDeviceOperationsMenu : Menu
             }
         }
 
-        if (Symbols.DriversWireless.Value)
+        if (Symbols.DriversWireless.Raw)
         {
             NetdevWirelessIoctl = this.Config<bool>("NETDEV_WIRELESS_IOCTL")
                 .Prompt("Enable Wireless ioctl()")
@@ -88,7 +88,7 @@ internal sealed class NetdevNetworkDeviceOperationsMenu : Menu
             }
         }
 
-        if (Symbols.Modem.Value)
+        if (Symbols.Modem.Raw)
         {
             NetdevModemLteIoctl = this.Config<bool>("NETDEV_MODEM_LTE_IOCTL")
                 .Prompt("Enable LTE ioctl()")

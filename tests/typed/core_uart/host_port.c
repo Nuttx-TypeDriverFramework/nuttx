@@ -1,4 +1,4 @@
-#include "host_compat.h"
+#include "tests/typed/core_uart/host_compat.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -164,6 +164,12 @@ static int wait_sem(sem_t *sem, DWORD timeout)
 int nxsem_wait_uninterruptible(sem_t *sem)
 {
   return wait_sem(sem, INFINITE);
+}
+
+int nxsem_trywait(sem_t *sem)
+{
+  int r = wait_sem(sem, 0);
+  return r == -ETIMEDOUT ? -EAGAIN : r;
 }
 
 int nxsem_clockwait_uninterruptible(sem_t *sem, int clock_id,

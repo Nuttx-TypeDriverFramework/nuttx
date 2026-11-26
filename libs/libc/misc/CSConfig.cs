@@ -7,8 +7,6 @@ internal sealed class MiscMenu : Menu
     public enum SelectMemfdImplementation { Shmfs, Tmpfs, Error }
     public Config<bool> LibcCrc64Fast { get; private set; } = null!;
     public Config<bool> LibcCrc32Slow { get; private set; } = null!;
-    public Config<bool> LibcKbdcodec { get; private set; } = null!;
-    public Config<bool> LibcSlcdcodec { get; private set; } = null!;
     public Config<bool> LibcEnvpath { get; private set; } = null!;
     public Config<bool> Fdsan { get; private set; } = null!;
     public Config<bool> Fdcheck { get; private set; } = null!;
@@ -37,16 +35,6 @@ internal sealed class MiscMenu : Menu
             .Prompt("CRC32 not use table to decrease rodata size")
             .Default(false)
             .Help("Optional disable the CRC32 lookup table to decrease rodata usage.");
-
-        LibcKbdcodec = this.Config<bool>("LIBC_KBDCODEC")
-            .Prompt("Keyboard CODEC")
-            .Default(false)
-            .Help("In NuttX, a keyboard/keypad driver is simply a character driver that\nmay have an (optional) encoding/decoding layer on the data returned\nby the character driver. A keyboard may return simple text data\n(alphabetic, numeric, and punctuation) or control characters\n(enter, control-C, etc.).  However, in addition, most keyboards\nsupport actions that cannot be represented as text data. Such\nactions include things like cursor controls (home, up arrow,\npage down, etc.), editing functions (insert, delete, etc.), volume\ncontrols, (mute, volume up, etc.) and other special functions.\nSome special encoding may be required to multiplex these two classes\nof data.\n\nThis option enables the functions that implement the encoding and\ndecoding of keyboard data.  These are the interfaces prototyped in\ninclude/nuttx/input/kbd_codec.h.  While not correctly a part of\nthe C library, it is included here because the decoding side of this\ninterface must be accessible by end user programs.");
-
-        LibcSlcdcodec = this.Config<bool>("LIBC_SLCDCODEC")
-            .Prompt("Segment LCD CODEC")
-            .Default(false)
-            .Help("In NuttX, a character-oriented, segment LCD (SLCD) driver is simply\na character device that may have an (optional) encoding/decoding\nlayer on the data provided to the SLCD driver.  The application may\nprovide simple text data (alphabetic, numeric, and punctuation) or\ncontrol characters (enter, control-C, etc.).  However, in addition,\nmost SLCDs support actions that cannot be represented as text data.\nSuch actions include things like cursor controls (home, up arrow,\npage down, etc.) and other special functions (e.g., blinking).  Some\nspecial encoding may be required to multiplex these two classes of\ndata.\n\nThis option enables the functions that implement the encoding and\ndecoding of SLCD data.  These are the interfaces prototyped in\ninclude/nuttx/lcd/slcd_codec.h.  While not correctly a part of the C\nlibrary, it is included here because the encoding side of this\ninterface must be accessible by end user programs.");
 
         if (!Symbols.DisableEnviron.Value)
         {

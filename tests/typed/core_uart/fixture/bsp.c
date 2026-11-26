@@ -1,412 +1,736 @@
-/* Test-only host BSP: observed writable image memory and one software UART. */
-#include "../host_compat.h"
-#include "../soft_uart_backend.h"
+/* Hosted verification SoC + Board providers, flat DMA windows & drivers */
+#include "tests/typed/core_uart/host_compat.h"
+#include "tests/typed/core_uart/soft_uart_backend.h"
 
-#include <stdint.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
-#include <nuttx/typed/bsp.h>
-#include <nuttx/typed/backend/dma-route.h>
-#include <nuttx/typed/memory.h>
+
+#include <nuttx/typed/device.h>
+#include <nuttx/typed/dma.h>
+#include <nuttx/typed/init.h>
 #include <nuttx/typed/platform.h>
+#include <nuttx/typed/provider.h>
+#include <nuttx/typed/uart.h>
 
-#define N1_MAX_IMAGE_REGIONS 16u
-#define N1_DMA_GROUP 2u
-#define N1_RESULT(code) ((os_result){ (code), OS_DOMAIN_PLATFORM, 0, 0 })
+#define N1_MAX_WINDOWS      24u
+#define N1_CACHE_LINE_BYTES 32u
+#define N1_CPU_MASK         (UINT32_C(1) << 1)
+#define N1_DMA_MASK         (UINT32_C(1) << 2)
+#define N1_RESULT(code)     ((os_result){ (code), OS_DOMAIN_PLATFORM, 0, 0 })
 
-static struct n1_soft_uart g_soft_uart;
+os_dma_bounce_pool g_n1_board_bounce_pool;
+
+static uint8_t *g_mock_cached_sram;
+static uint8_t *g_mock_dtcm_ram;
+static uint8_t *g_mock_ro_flash;
+static os_memory_window g_windows[N1_MAX_WINDOWS];
+static os_memory_topology g_topology;
+
+static uint32_t g_cache_clean_count;
+static uint32_t g_cache_inv_count;
+static struct n1_soft_uart g_soft_uart[2];
+
 static struct
 {
   bool reserved;
   bool idle;
   uint32_t reserve_count;
   uint32_t release_count;
-} g_dma_route;
-static os_memory_region_desc g_regions[N1_MAX_IMAGE_REGIONS];
-static os_master_address_view g_views[N1_MAX_IMAGE_REGIONS + 1u];
-static os_master_region_edge g_edges[N1_MAX_IMAGE_REGIONS + 1u];
-static os_cpu_memory_snapshot g_cpu_state[N1_MAX_IMAGE_REGIONS];
-static os_bus_master_desc g_masters[2] =
+} g_dma_ch;
+
+static struct
 {
-  { .id = 1u, .kind = OS_MASTER_CPU },
-  { .id = 2u, .kind = OS_MASTER_DMA }
-};
-static const os_transport_path_desc g_dma_path =
+  uint32_t enable_count;
+  uint32_t disable_count;
+  uint32_t active_mask;
+} g_clk_prov;
+
+static struct
 {
-  .id = 17u,
-  .device_id = 1u,
-  .master_id = 2u,
-  .direction_mask = 3u,
-  .width_mask = 1u,
-  .address_alignment = 1u,
-  .length_granule = 1u,
-  .maximum_bytes = 64u,
-  .burst_bytes = 1u,
-  .route_id = 41u,
-  .channel_group_id = N1_DMA_GROUP
-};
-static uint32_t g_region_count;
-static bool g_registered;
+  uint32_t apply_count;
+  uint32_t release_count;
+  uint32_t active_mask;
+} g_pin_prov;
+
+static struct
+{
+  uint32_t enable_count;
+  uint32_t disable_count;
+  bool spi_bad_irq_enabled;
+} g_irq_prov;
+
+static uint32_t g_irq_premature_during_probe;
+static uint32_t g_preprobe_missing_count;
+static const char *g_boot_log[32];
+static uint32_t g_boot_log_count;
+static uint32_t g_flash_probe_count;
+
+static void record_boot_step(const char *step)
+{
+  if (g_boot_log_count < 32u)
+    {
+      g_boot_log[g_boot_log_count++] = step;
+    }
+}
 
 struct n1_soft_uart *n1_fixture_uart(void)
 {
-  return &g_soft_uart;
+  return &g_soft_uart[0];
+}
+
+struct n1_soft_uart *n1_fixture_uart_aux(void)
+{
+  return &g_soft_uart[1];
 }
 
 void n1_fixture_dma_set_idle(bool idle)
 {
-  g_dma_route.idle = idle;
+  g_dma_ch.idle = idle;
+}
+
+void *n1_fixture_dma_token(void)
+{
+  return &g_dma_ch;
 }
 
 uint32_t n1_fixture_dma_reserve_count(void)
 {
-  return g_dma_route.reserve_count;
+  return g_dma_ch.reserve_count;
 }
 
 uint32_t n1_fixture_dma_release_count(void)
 {
-  return g_dma_route.release_count;
+  return g_dma_ch.release_count;
 }
 
-static os_result dma_reserve(void *context,
-    const os_dma_route_options *selected, uint32_t constraint_index,
-    os_epoch epoch, os_dma_channel_info *out_info, void **out_token)
+uint32_t n1_fixture_clock_enable_count(void)
 {
-  const uint32_t *channels;
-  if (context != &g_dma_route || selected == NULL || out_info == NULL ||
-      out_token == NULL || constraint_index != 0u || epoch == 0 ||
-      selected->channel_group != N1_DMA_GROUP ||
-      selected->path_id != 17u || selected->master_id != 2u ||
-      selected->route_id != 41u || selected->channel_ids_count != 1u ||
-      selected->channel_ids_offset != sizeof(*selected))
-    {
-      return N1_RESULT(OS_CONFIG_CONFLICT);
-    }
-
-  channels = (const uint32_t *)((const uint8_t *)selected +
-                                selected->channel_ids_offset);
-  if (channels[0] != 3u)
-    {
-      return N1_RESULT(OS_CONFIG_CONFLICT);
-    }
-
-  if (g_dma_route.reserved)
-    {
-      return N1_RESULT(OS_BUSY);
-    }
-
-  memset(out_info, 0, sizeof(*out_info));
-  out_info->abi.abi_size = sizeof(*out_info);
-  out_info->abi.abi_major = 1u;
-  out_info->epoch = epoch;
-  out_info->channel_group = selected->channel_group;
-  out_info->channel_id = channels[0];
-  out_info->master_id = selected->master_id;
-  out_info->path_id = selected->path_id;
-  out_info->route_id = selected->route_id;
-  out_info->reservation_id = selected->reservation_id;
-  *out_token = &g_dma_route;
-  g_dma_route.reserved = true;
-  g_dma_route.idle = false;
-  g_dma_route.reserve_count++;
-  return N1_RESULT(OS_OK);
+  return g_clk_prov.enable_count;
 }
 
-static os_result dma_observe_idle(void *context, void *token, bool *out_idle)
+uint32_t n1_fixture_clock_disable_count(void)
 {
-  if (context != &g_dma_route || token != &g_dma_route ||
-      out_idle == NULL || !g_dma_route.reserved)
-    {
-      return N1_RESULT(OS_INVALID_ARGUMENT);
-    }
-
-  *out_idle = g_dma_route.idle;
-  return N1_RESULT(OS_OK);
+  return g_clk_prov.disable_count;
 }
 
-static os_result dma_release(void *context, void *token)
+uint32_t n1_fixture_pin_apply_count(void)
 {
-  if (context != &g_dma_route || token != &g_dma_route ||
-      !g_dma_route.reserved || !g_dma_route.idle)
-    {
-      return N1_RESULT(OS_BUSY);
-    }
-
-  g_dma_route.reserved = false;
-  g_dma_route.release_count++;
-  return N1_RESULT(OS_OK);
+  return g_pin_prov.apply_count;
 }
 
-static const os_dma_route_backend_ops g_dma_route_ops =
+uint32_t n1_fixture_pin_release_count(void)
 {
-  .abi = { sizeof(os_dma_route_backend_ops), 1u, 0u },
-  .reserve = dma_reserve,
-  .observe_idle = dma_observe_idle,
-  .release = dma_release
+  return g_pin_prov.release_count;
+}
+
+uint32_t n1_fixture_irq_enable_count(void)
+{
+  return g_irq_prov.enable_count;
+}
+
+uint32_t n1_fixture_irq_disable_count(void)
+{
+  return g_irq_prov.disable_count;
+}
+
+bool n1_fixture_spi_bad_irq_enabled(void)
+{
+  return g_irq_prov.spi_bad_irq_enabled;
+}
+
+uint32_t n1_fixture_irq_premature_count(void)
+{
+  return g_irq_premature_during_probe;
+}
+
+uint32_t n1_fixture_preprobe_missing_count(void)
+{
+  return g_preprobe_missing_count;
+}
+
+uint32_t n1_fixture_flash_probe_count(void)
+{
+  return g_flash_probe_count;
+}
+
+uint32_t n1_fixture_boot_log_count(void)
+{
+  return g_boot_log_count;
+}
+
+const char *n1_fixture_boot_log_entry(uint32_t idx)
+{
+  return idx < g_boot_log_count ? g_boot_log[idx] : NULL;
+}
+
+uint8_t *n1_fixture_cached_sram(void)
+{
+  return g_mock_cached_sram;
+}
+
+uint8_t *n1_fixture_dtcm_ram(void)
+{
+  return g_mock_dtcm_ram;
+}
+
+const uint8_t *n1_fixture_ro_flash(void)
+{
+  return g_mock_ro_flash;
+}
+
+uint32_t n1_fixture_cache_clean_count(void)
+{
+  return g_cache_clean_count;
+}
+
+uint32_t n1_fixture_cache_inv_count(void)
+{
+  return g_cache_inv_count;
+}
+
+const os_memory_topology *n1_fixture_memory_topology(void)
+{
+  return &g_topology;
+}
+
+/* Mock D-Cache maintenance callbacks enforcing 32B cache-line alignment */
+
+static void mock_cache_clean(uintptr_t addr, size_t len)
+{
+  if ((addr % N1_CACHE_LINE_BYTES) != 0u || len == 0u ||
+      (len % N1_CACHE_LINE_BYTES) != 0u)
+    {
+      abort();
+    }
+
+  g_cache_clean_count++;
+}
+
+static void mock_cache_invalidate(uintptr_t addr, size_t len)
+{
+  if ((addr % N1_CACHE_LINE_BYTES) != 0u || len == 0u ||
+      (len % N1_CACHE_LINE_BYTES) != 0u)
+    {
+      abort();
+    }
+
+  g_cache_inv_count++;
+}
+
+static const os_cache_ops k_mock_cache_ops =
+{
+  .clean = mock_cache_clean,
+  .invalidate = mock_cache_invalidate
 };
 
-os_result os_typed_current_cpu_master_id(os_master_id *out)
+static bool page_writable(DWORD protect)
 {
-  if (out == NULL)
-    {
-      return N1_RESULT(OS_INVALID_ARGUMENT);
-    }
-
-  *out = 1u;
-  return N1_RESULT(OS_OK);
+  DWORD base = protect & 0xffu;
+  return (protect & PAGE_GUARD) == 0u &&
+         (base == PAGE_READWRITE || base == PAGE_WRITECOPY ||
+          base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY);
 }
 
-static bool writable(DWORD protection)
+static os_result add_window(uintptr_t base, size_t size, uint32_t master_mask,
+                            uint8_t cache_policy, uint16_t line_bytes,
+                            uint32_t *io_count)
 {
-  if ((protection & PAGE_GUARD) != 0)
+  uint32_t idx = *io_count;
+
+  if (idx > 0u &&
+      g_windows[idx - 1u].cpu_base + g_windows[idx - 1u].size == base &&
+      g_windows[idx - 1u].master_mask == master_mask &&
+      g_windows[idx - 1u].cache_policy == cache_policy)
     {
-      return false;
+      g_windows[idx - 1u].size += size;
+      return OS_RESULT_OK;
     }
 
-  protection &= 0xffu;
-  return protection == PAGE_READWRITE || protection == PAGE_WRITECOPY ||
-         protection == PAGE_EXECUTE_READWRITE ||
-         protection == PAGE_EXECUTE_WRITECOPY;
-}
-
-static os_result add_writable_region(uint64_t base, uint64_t length,
-                                     uint32_t *count)
-{
-  uint32_t index = *count;
-  if (base > UINT64_MAX - length)
+  if (idx >= N1_MAX_WINDOWS)
     {
       return N1_RESULT(OS_NO_MEMORY);
     }
 
-  if (index != 0 &&
-      g_views[index - 1].address_base + g_views[index - 1].length == base)
-    {
-      g_regions[index - 1].length += length;
-      g_views[index - 1].length += length;
-      g_cpu_state[index - 1].length += length;
-      return N1_RESULT(OS_OK);
-    }
-
-  if (index == N1_MAX_IMAGE_REGIONS)
-    {
-      return N1_RESULT(OS_NO_MEMORY);
-    }
-
-  g_regions[index] = (os_memory_region_desc)
-    { index + 1u, OS_MEMORY_RAM, base, length, 0u,
-      OS_MEMORY_READY, 0u, 0u };
-  g_views[index] = (os_master_address_view)
-    { index + 1u, index + 1u, 1u, 0u, base, length };
-  g_edges[index] = (os_master_region_edge)
-    { 1u, index + 1u, OS_MEM_READ | OS_MEM_WRITE, 1u };
-  g_cpu_state[index] = (os_cpu_memory_snapshot)
-    { 1u, index + 1u, 0u, length,
-      OS_MEM_READ | OS_MEM_WRITE, OS_CACHE_NONE, 0u, 0u, 0u, 0u };
-  *count = index + 1u;
-  return N1_RESULT(OS_OK);
+  g_windows[idx] = (os_memory_window)
+  {
+    .cpu_base = base,
+    .dma_base = base,
+    .size = size,
+    .master_mask = master_mask,
+    .access = OS_MEMORY_ACCESS_RW,
+    .cache_policy = cache_policy,
+    .cache_line_bytes = line_bytes
+  };
+  *io_count = idx + 1u;
+  return OS_RESULT_OK;
 }
 
-static os_result observe_image_memory(void)
+static os_result build_flat_memory_topology(void)
 {
-  HMODULE module = GetModuleHandleW(NULL);
-  IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)module;
+  HMODULE mod = GetModuleHandleW(NULL);
+  IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)mod;
   IMAGE_NT_HEADERS *nt;
   uintptr_t cursor;
   uintptr_t end;
   ULONG_PTR stack_low;
   ULONG_PTR stack_high;
-  uint32_t count = 0;
-  if (module == NULL || dos->e_magic != IMAGE_DOS_SIGNATURE)
+  uint32_t count = 0u;
+
+  if (mod == NULL || dos->e_magic != IMAGE_DOS_SIGNATURE)
     {
       return N1_RESULT(OS_UNAVAILABLE);
     }
 
-  nt = (IMAGE_NT_HEADERS *)((uint8_t *)module + dos->e_lfanew);
-  if (nt->Signature != IMAGE_NT_SIGNATURE)
-    {
-      return N1_RESULT(OS_UNAVAILABLE);
-    }
-
-  cursor = (uintptr_t)module;
+  nt = (IMAGE_NT_HEADERS *)((uint8_t *)mod + dos->e_lfanew);
+  cursor = (uintptr_t)mod;
   end = cursor + nt->OptionalHeader.SizeOfImage;
   while (cursor < end)
     {
-      MEMORY_BASIC_INFORMATION info;
-      uintptr_t next;
-      if (VirtualQuery((const void *)cursor, &info, sizeof(info)) == 0 ||
-          info.RegionSize == 0)
+      MEMORY_BASIC_INFORMATION mbi;
+      if (VirtualQuery((const void *)cursor, &mbi, sizeof(mbi)) == 0 ||
+          mbi.RegionSize == 0u)
         {
           return N1_RESULT(OS_UNAVAILABLE);
         }
 
-      next = (uintptr_t)info.BaseAddress + info.RegionSize;
-      if (next <= cursor)
+      if (mbi.State == MEM_COMMIT && page_writable(mbi.Protect))
         {
-          return N1_RESULT(OS_CONFIG_CONFLICT);
+          OS_TRY(add_window((uintptr_t)mbi.BaseAddress, mbi.RegionSize,
+                            N1_CPU_MASK | N1_DMA_MASK, OS_CACHE_POLICY_NONE,
+                            0u, &count));
         }
 
-      if (info.State == MEM_COMMIT && writable(info.Protect) &&
-          (uintptr_t)info.BaseAddress >= (uintptr_t)module &&
-          (uintptr_t)info.BaseAddress < end)
-        {
-          os_result result = add_writable_region(
-              (uintptr_t)info.BaseAddress, info.RegionSize, &count);
-          if (result.code != OS_OK)
-            {
-              return result;
-            }
-        }
-
-      cursor = next;
+      cursor = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
     }
 
   GetCurrentThreadStackLimits(&stack_low, &stack_high);
   for (cursor = (uintptr_t)stack_low; cursor < (uintptr_t)stack_high; )
     {
-      MEMORY_BASIC_INFORMATION info;
-      uintptr_t next;
-      if (VirtualQuery((const void *)cursor, &info, sizeof(info)) == 0 ||
-          info.RegionSize == 0)
+      MEMORY_BASIC_INFORMATION mbi;
+      if (VirtualQuery((const void *)cursor, &mbi, sizeof(mbi)) == 0 ||
+          mbi.RegionSize == 0u)
         {
           return N1_RESULT(OS_UNAVAILABLE);
         }
 
-      next = (uintptr_t)info.BaseAddress + info.RegionSize;
-      if (next <= cursor)
+      if (mbi.State == MEM_COMMIT && page_writable(mbi.Protect))
         {
-          return N1_RESULT(OS_CONFIG_CONFLICT);
+          OS_TRY(add_window((uintptr_t)mbi.BaseAddress, mbi.RegionSize,
+                            N1_CPU_MASK | N1_DMA_MASK, OS_CACHE_POLICY_NONE,
+                            0u, &count));
         }
 
-      if (info.State == MEM_COMMIT && writable(info.Protect))
-        {
-          os_result result = add_writable_region(
-              (uintptr_t)info.BaseAddress, info.RegionSize, &count);
-          if (result.code != OS_OK)
-            {
-              return result;
-            }
-        }
-
-      cursor = next;
+      cursor = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
     }
 
-  if (count == 0)
+  if (g_mock_cached_sram == NULL)
     {
-      return N1_RESULT(OS_UNAVAILABLE);
+      g_mock_cached_sram = VirtualAlloc(NULL, 4096u, MEM_COMMIT | MEM_RESERVE,
+                                        PAGE_READWRITE);
     }
 
-  g_views[count] = (os_master_address_view)
-    { count + 1u, g_regions[0].id, 2u, 0u,
-      g_regions[0].physical_base, g_regions[0].length };
-  g_edges[count] = (os_master_region_edge)
-    { 2u, count + 1u, OS_MEM_READ | OS_MEM_WRITE, 1u };
-  g_region_count = count;
-  return N1_RESULT(OS_OK);
+  if (g_mock_dtcm_ram == NULL)
+    {
+      g_mock_dtcm_ram = VirtualAlloc(NULL, 4096u, MEM_COMMIT | MEM_RESERVE,
+                                     PAGE_READWRITE);
+    }
+
+  if (g_mock_ro_flash == NULL)
+    {
+      DWORD old_prot = 0u;
+      g_mock_ro_flash = VirtualAlloc(NULL, 4096u, MEM_COMMIT | MEM_RESERVE,
+                                     PAGE_READWRITE);
+      if (g_mock_ro_flash != NULL)
+        {
+          memcpy(g_mock_ro_flash, "FLASH-RODATA-CONST-BANNER-28", 28u);
+          (void)VirtualProtect(g_mock_ro_flash, 4096u, PAGE_READONLY,
+                               &old_prot);
+        }
+    }
+
+  if (g_mock_cached_sram == NULL || g_mock_dtcm_ram == NULL ||
+      g_mock_ro_flash == NULL)
+    {
+      return N1_RESULT(OS_NO_MEMORY);
+    }
+
+  /* 512 B Write-Back Cached AXI SRAM (CPU + DMA master 2 reachable, 32B line) */
+  OS_TRY(add_window((uintptr_t)g_mock_cached_sram, 512u,
+                    N1_CPU_MASK | N1_DMA_MASK, OS_CACHE_POLICY_WRITE_BACK,
+                    N1_CACHE_LINE_BYTES, &count));
+
+  /* 128 B CPU-only DTCM RAM (master_mask == N1_CPU_MASK, DMA unreachable!) */
+  OS_TRY(add_window((uintptr_t)g_mock_dtcm_ram, 128u,
+                    N1_CPU_MASK, OS_CACHE_POLICY_NONE, 0u, &count));
+
+  /* 256 B Read-Only AXI Flash (CPU + DMA master 2 reachable, READ-ONLY!) */
+  if (count >= N1_MAX_WINDOWS)
+    {
+      return N1_RESULT(OS_NO_MEMORY);
+    }
+
+  g_windows[count++] = (os_memory_window)
+  {
+    .cpu_base = (uintptr_t)g_mock_ro_flash,
+    .dma_base = (uintptr_t)g_mock_ro_flash,
+    .size = 256u,
+    .master_mask = N1_CPU_MASK | N1_DMA_MASK,
+    .access = OS_MEMORY_ACCESS_READ,
+    .cache_policy = OS_CACHE_POLICY_NONE,
+    .cache_line_bytes = 0u
+  };
+
+  /* Configure board bounce pool inside first 128 B (2 x 64 B) of cached SRAM */
+  g_n1_board_bounce_pool.buffer = g_mock_cached_sram;
+  g_n1_board_bounce_pool.block_bytes = 64u;
+  g_n1_board_bounce_pool.block_count = 2u;
+  g_n1_board_bounce_pool.master_mask = N1_DMA_MASK;
+
+  g_topology.windows = g_windows;
+  g_topology.window_count = count;
+  g_topology.cache_ops = &k_mock_cache_ops;
+  g_topology.bounce_pool = NULL; /* Provided by board g_os_platform_boot_desc! */
+
+  return os_dma_set_memory_topology(&g_topology);
 }
 
-os_result bsp_collect_platform_report(uint32_t boot_stage,
-                                      os_platform_report_view *out)
+/* 4 Lean Shared SoC Providers (<nuttx/typed/provider.h>) */
+
+static os_result clk_enable(void *ctx, const void *cfg)
 {
-  os_result result;
-  if (out == NULL || (boot_stage != OS_BOOT_STAGE_SAFE_INTERNAL &&
-                      boot_stage != OS_BOOT_STAGE_CORE_CLOCKS &&
-                      boot_stage != OS_BOOT_STAGE_EXTERNAL_MEMORY))
+  const uint32_t *id = cfg;
+  if (ctx != &g_clk_prov || id == NULL || *id == 0u || *id > 31u)
     {
       return N1_RESULT(OS_INVALID_ARGUMENT);
     }
 
-  result = observe_image_memory();
-  if (result.code != OS_OK)
-    {
-      return result;
-    }
-
-  memset(out, 0, sizeof(*out));
-  out->abi.abi_size = sizeof(*out);
-  out->abi.abi_major = 1u;
-  out->schema_major = 1u;
-  out->platform_id = 1u;
-  out->boot_stage = boot_stage;
-  out->regions = g_regions;
-  out->region_count = g_region_count;
-  out->masters = g_masters;
-  out->master_count = 2u;
-  out->views = g_views;
-  out->view_count = g_region_count + 1u;
-  out->edges = g_edges;
-  out->edge_count = g_region_count + 1u;
-  out->cpu_state = g_cpu_state;
-  out->cpu_state_count = g_region_count;
-  out->paths = &g_dma_path;
-  out->path_count = 1u;
-  return N1_RESULT(OS_OK);
+  g_clk_prov.enable_count++;
+  g_clk_prov.active_mask |= (UINT32_C(1) << *id);
+  return OS_RESULT_OK;
 }
 
-static os_result internal_memory(void *context)
+static os_result clk_disable(void *ctx, const void *cfg)
 {
-  os_result result = context == &g_soft_uart ? observe_image_memory() :
-                                                N1_RESULT(OS_CONFIG_CONFLICT);
-  if (result.code != OS_OK)
+  const uint32_t *id = cfg;
+  if (ctx != &g_clk_prov || id == NULL || *id == 0u || *id > 31u)
     {
-      fprintf(stderr, "N1 internal image observation failed: %u\n",
-              result.code);
+      return N1_RESULT(OS_INVALID_ARGUMENT);
     }
 
-  return result;
+  g_clk_prov.disable_count++;
+  g_clk_prov.active_mask &= ~(UINT32_C(1) << *id);
+  return OS_RESULT_OK;
 }
 
-static os_result register_providers(void *context)
+static os_result clk_get_rate(void *ctx, const void *cfg, uint32_t *out_hz)
 {
-  if (context != &g_soft_uart)
+  const uint32_t *id = cfg;
+  if (ctx != &g_clk_prov || id == NULL || out_hz == NULL)
     {
-      return N1_RESULT(OS_CONFIG_CONFLICT);
+      return N1_RESULT(OS_INVALID_ARGUMENT);
     }
 
-  return os_dma_route_provider_register(N1_DMA_GROUP, &g_dma_route_ops,
-                                        &g_dma_route);
+  *out_hz = *id <= 2u ? 64000000u : 48000000u;
+  return OS_RESULT_OK;
 }
 
-static os_result register_backends(void *context)
+static const os_clock_provider_ops k_clk_ops =
 {
-  os_result result = context == &g_soft_uart ?
-      os_uart_backend_register(1u, &n1_soft_uart_ops, context) :
-      N1_RESULT(OS_CONFIG_CONFLICT);
-  if (result.code != OS_OK)
-    {
-      fprintf(stderr, "N1 UART backend registration failed: %u/%u/%u\n",
-              result.code, result.domain, result.detail);
-    }
-
-  return result;
-}
-
-static const os_bsp_boot_ops g_boot_ops =
-{
-  .abi = { sizeof(os_bsp_boot_ops), 1u, 0u },
-  .initialize_internal_memory = internal_memory,
-  .register_providers = register_providers,
-  .register_family_backends = register_backends
+  .enable = clk_enable,
+  .disable = clk_disable,
+  .get_rate_hz = clk_get_rate
 };
 
-os_result n1_register_boot_ops(void)
+static os_result pin_apply(void *ctx, const void *cfg)
 {
-  if (g_registered)
+  const uint32_t *id = cfg;
+  if (ctx != &g_pin_prov || id == NULL || *id == 0u)
+    {
+      return N1_RESULT(OS_INVALID_ARGUMENT);
+    }
+
+  g_pin_prov.apply_count++;
+  g_pin_prov.active_mask |= (UINT32_C(1) << (*id / 10u));
+  return OS_RESULT_OK;
+}
+
+static os_result pin_release(void *ctx, const void *cfg)
+{
+  const uint32_t *id = cfg;
+  if (ctx != &g_pin_prov || id == NULL || *id == 0u)
+    {
+      return N1_RESULT(OS_INVALID_ARGUMENT);
+    }
+
+  g_pin_prov.release_count++;
+  g_pin_prov.active_mask &= ~(UINT32_C(1) << (*id / 10u));
+  return OS_RESULT_OK;
+}
+
+static const os_pin_provider_ops k_pin_ops =
+{
+  .apply = pin_apply,
+  .release = pin_release
+};
+
+static os_result irq_enable_cb(void *ctx, const void *cfg)
+{
+  const uint32_t *irqn = cfg;
+  if (ctx != &g_irq_prov || irqn == NULL)
+    {
+      return N1_RESULT(OS_INVALID_ARGUMENT);
+    }
+
+  if (*irqn == 36u)
+    {
+      g_irq_prov.spi_bad_irq_enabled = true;
+    }
+
+  g_irq_prov.enable_count++;
+  return OS_RESULT_OK;
+}
+
+static os_result irq_disable_cb(void *ctx, const void *cfg)
+{
+  const uint32_t *irqn = cfg;
+  if (ctx != &g_irq_prov || irqn == NULL)
+    {
+      return N1_RESULT(OS_INVALID_ARGUMENT);
+    }
+
+  g_irq_prov.disable_count++;
+  return OS_RESULT_OK;
+}
+
+static const os_irq_provider_ops k_irq_ops =
+{
+  .enable = irq_enable_cb,
+  .disable = irq_disable_cb
+};
+
+static os_result dma_reserve_cb(void *ctx,
+                                const struct os_dma_link_desc *link,
+                                void **out_token)
+{
+  if (ctx != &g_dma_ch || link == NULL || out_token == NULL ||
+      link->channel_id != 0u || link->master_id != 2u)
+    {
+      return N1_RESULT(OS_INVALID_ARGUMENT);
+    }
+
+  if (g_dma_ch.reserved)
+    {
+      return N1_RESULT(OS_BUSY);
+    }
+
+  g_dma_ch.reserved = true;
+  g_dma_ch.idle = false;
+  g_dma_ch.reserve_count++;
+  *out_token = &g_dma_ch;
+  return OS_RESULT_OK;
+}
+
+static os_result dma_observe_idle_cb(void *ctx, void *token, bool *out_idle)
+{
+  if (ctx != &g_dma_ch || token != &g_dma_ch || out_idle == NULL)
+    {
+      return N1_RESULT(OS_INVALID_ARGUMENT);
+    }
+
+  *out_idle = g_dma_ch.idle;
+  return OS_RESULT_OK;
+}
+
+static os_result dma_release_cb(void *ctx, void *token)
+{
+  if (ctx != &g_dma_ch || token != &g_dma_ch || !g_dma_ch.reserved)
+    {
+      return N1_RESULT(OS_INVALID_ARGUMENT);
+    }
+
+  g_dma_ch.reserved = false;
+  g_dma_ch.release_count++;
+  return OS_RESULT_OK;
+}
+
+static const os_dma_provider_ops k_dma_ops =
+{
+  .reserve = dma_reserve_cb,
+  .observe_idle = dma_observe_idle_cb,
+  .release = dma_release_cb
+};
+
+/* Staged OS_SYS_INIT hooks (including prio `08` to verify `#prio` non-octal!) */
+
+static os_result init_soc_memory(const os_platform_boot_desc *boot)
+{
+  (void)boot;
+  memset(&g_clk_prov, 0, sizeof(g_clk_prov));
+  memset(&g_pin_prov, 0, sizeof(g_pin_prov));
+  memset(&g_irq_prov, 0, sizeof(g_irq_prov));
+  memset(&g_dma_ch, 0, sizeof(g_dma_ch));
+  g_boot_log_count = 0u;
+  g_flash_probe_count = 0u;
+  g_irq_premature_during_probe = 0u;
+  g_preprobe_missing_count = 0u;
+  g_cache_clean_count = 0u;
+  g_cache_inv_count = 0u;
+
+  record_boot_step("SOC_CORE:05");
+  return build_flat_memory_topology();
+}
+OS_SYS_INIT(n1_soc_memory, init_soc_memory, OS_INIT_LEVEL_SOC_CORE, 05);
+
+static os_result init_soc_clocks(const os_platform_boot_desc *boot)
+{
+  (void)boot;
+  record_boot_step("SOC_CORE:08");
+  return OS_RESULT_OK;
+}
+OS_SYS_INIT(n1_soc_clocks, init_soc_clocks, OS_INIT_LEVEL_SOC_CORE, 08);
+
+static os_result init_soc_infra(const os_platform_boot_desc *boot)
+{
+  (void)boot;
+  record_boot_step("SOC_INFRA:10");
+  OS_TRY(os_clock_provider_register(100u, &k_clk_ops, &g_clk_prov));
+  OS_TRY(os_pin_provider_register(101u, &k_pin_ops, &g_pin_prov));
+  OS_TRY(os_irq_provider_register(102u, &k_irq_ops, &g_irq_prov));
+  OS_TRY(os_dma_provider_register(103u, &k_dma_ops, &g_dma_ch));
+  return OS_RESULT_OK;
+}
+OS_SYS_INIT(n1_soc_infra, init_soc_infra, OS_INIT_LEVEL_SOC_INFRA, 10);
+
+static uint32_t g_fs_stage_clk_disable_count;
+static uint32_t g_fs_stage_clk_active_mask;
+static bool g_claim_console_in_service;
+static os_uart_session *g_service_console_uart;
+
+uint32_t n1_fixture_fs_stage_clock_disable_count(void)
+{
+  return g_fs_stage_clk_disable_count;
+}
+
+uint32_t n1_fixture_fs_stage_clock_active_mask(void)
+{
+  return g_fs_stage_clk_active_mask;
+}
+
+void n1_fixture_set_claim_console_in_service(bool enable)
+{
+  g_claim_console_in_service = enable;
+}
+
+os_uart_session *n1_fixture_take_service_console_uart(void)
+{
+  os_uart_session *u = g_service_console_uart;
+  g_service_console_uart = NULL;
+  return u;
+}
+
+static os_result init_fs_hook(const os_platform_boot_desc *boot)
+{
+  (void)boot;
+  g_fs_stage_clk_disable_count = g_clk_prov.disable_count;
+  g_fs_stage_clk_active_mask = g_clk_prov.active_mask;
+  record_boot_step("FS:20");
+  return OS_RESULT_OK;
+}
+OS_SYS_INIT(n1_fs_hook, init_fs_hook, OS_INIT_LEVEL_FILESYSTEM, 20);
+
+static os_result init_service_hook(const os_platform_boot_desc *boot)
+{
+  record_boot_step("SERVICE:30");
+  if (g_claim_console_in_service && boot != NULL &&
+      boot->console_device_id != 0u)
+    {
+      const os_device_boot_desc *cdev =
+          os_platform_find_device(boot->console_device_id);
+      if (cdev == NULL || cdev->path == NULL)
+        {
+          return N1_RESULT(OS_CONFIG_CONFLICT);
+        }
+
+      OS_TRY(os_uart_open(cdev->path, NULL, &g_service_console_uart));
+    }
+
+  return OS_RESULT_OK;
+}
+OS_SYS_INIT(n1_service_hook, init_service_hook, OS_INIT_LEVEL_SERVICE, 30);
+
+/* Drivers registered via 3-arg OS_DRIVER_DEFINE(var, compat, probe) */
+
+static void verify_probe_resource_ordering(uint32_t slot_bit,
+                                           uint32_t expected_prior_irqs)
+{
+  if ((g_clk_prov.active_mask & (UINT32_C(1) << slot_bit)) == 0u ||
+      (g_pin_prov.active_mask & (UINT32_C(1) << slot_bit)) == 0u)
+    {
+      g_preprobe_missing_count++;
+    }
+
+  if (g_irq_prov.enable_count != expected_prior_irqs)
+    {
+      g_irq_premature_during_probe++;
+    }
+}
+
+static os_result soft_uart_probe(const os_device_boot_desc *dev)
+{
+  struct n1_soft_uart *u;
+  if (dev->device_id == 1u)
+    {
+      verify_probe_resource_ordering(1u, 0u);
+      record_boot_step("BUS:uart0");
+      u = &g_soft_uart[0];
+    }
+  else if (dev->device_id == 2u)
+    {
+      verify_probe_resource_ordering(2u, 0u);
+      record_boot_step("BUS:uart1");
+      u = &g_soft_uart[1];
+    }
+  else
     {
       return N1_RESULT(OS_CONFIG_CONFLICT);
     }
 
-  n1_soft_uart_init(&g_soft_uart, 1u);
-  g_registered = true;
-  return os_bsp_register_boot_ops(&g_boot_ops, &g_soft_uart);
+  n1_soft_uart_init(u, dev->device_id);
+  return os_uart_backend_register(dev->device_id, &n1_soft_uart_ops, u);
 }
+OS_DRIVER_DEFINE(n1_soft_uart_drv, "n1,soft-uart", soft_uart_probe);
 
-void __attribute__((noreturn)) bsp_typed_fatal_memory_loss(
-    os_backing_id backing_id, os_epoch epoch, uint32_t reason)
+static os_result mock_spi_probe(const os_device_boot_desc *dev)
 {
-  fprintf(stderr, "N1 fatal boot: backing=%u epoch=%llu reason=%u\n",
-          backing_id, (unsigned long long)epoch, reason);
-  abort();
+  (void)dev;
+  verify_probe_resource_ordering(3u, 0u);
+  record_boot_step("BUS:spi0");
+  return OS_RESULT_OK;
 }
+OS_DRIVER_DEFINE(n1_mock_spi_drv, "n1,mock-spi", mock_spi_probe);
+
+static os_result mock_spi_fail_probe(const os_device_boot_desc *dev)
+{
+  (void)dev;
+  verify_probe_resource_ordering(4u, 1u);
+  record_boot_step("BUS:spi1-bad");
+  return N1_RESULT(OS_IO_ERROR);
+}
+OS_DRIVER_DEFINE(n1_mock_spi_fail_drv, "n1,mock-spi-fail", mock_spi_fail_probe);
+
+static os_result mock_flash_probe(const os_device_boot_desc *dev)
+{
+  if (dev->device_id != 11u)
+    {
+      return N1_RESULT(OS_CONFIG_CONFLICT);
+    }
+
+  g_flash_probe_count++;
+  record_boot_step("EXT:w25q0");
+  return OS_RESULT_OK;
+}
+OS_DRIVER_DEFINE(n1_mock_flash_drv, "n1,mock-flash", mock_flash_probe);

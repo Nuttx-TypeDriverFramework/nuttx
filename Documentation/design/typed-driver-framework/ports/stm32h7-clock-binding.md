@@ -8,7 +8,7 @@ Contract version：1.0。状态：适配示例，非通用clock API或已批准�
 
 `C# selected clock program → post-probe resolution → NativeStartup early artifact 或 FrameworkTransaction private attachment → SoC HAL/LL → actual Observe`。Board主要声明器件、source、pins、启用实例和目标频率；SoC driver计算和验证实际PLL约束与寄存器计划。目标输出按logical output ID引用，只有本私有记录映射到H7内部PLL输出。
 
-示例binding ID固定 `0x80010001`、schema major1/minor0，仅这个已编译SoC decoder消费。ID以完整catalog查找，不从其位模式推导未知厂商算法。仅FrameworkTransaction-owned时对应option_kind为PORT_PRIVATE；H723 PLL1 NativeStartup使用本schema生成build-owned早启动数据，不在Load后执行同义附件；Host C#源的私有属性由这个binding转换到下列完整scalar记录，DTB不是原C结构dump。人工配置只有board.cs，不另要求人工DTS。
+示例binding ID固定 `0x80010001`、schema major1/minor0，仅这个已编译SoC decoder消费。ID以完整catalog查找，不从其位模式推导未知厂商算法。仅FrameworkTransaction-owned时对应option_kind为PORT_PRIVATE；H723 PLL1 NativeStartup 由 ST Host 按本 schema 在两种普通启动来源下都生成编译期 C 宏，供 ST 原生时钟驱动执行。外部 DTB 省略启动 PLL 编程字段，Load 后只观察既有输出。板包仅选择该方案和板级参数；Host C#源的私有属性由这个binding转换到下列完整scalar记录，DTB不是原C结构dump。人工配置只有board.cs，不另要求人工DTS。
 
 ```c
 typedef struct {
@@ -91,7 +91,7 @@ Board选 `chip.Clocks.Pll1.UseProgram(chip.Clocks.Programs.SelectedBoot)` 一次
 
 ## 5. 私有binding生成、求解与恢复实施契约
 
-本页文件均为拟议实施落点；STM32H7 私有 clock schema、`Stm32h7ClockValidator.cs`、HAL reader、宏规则与芯片专属生成器归 SoC 包 `modules/soc/st/stm32/h7/host/`，工具代码放其 `tools/`，生成 DTO 放包内 `generated/`。通用 `nuttx/tools/PlatformConfigSchema` 只拥有芯片中立的 schema reader/投影机制，通过所选包的 schema 输入工作，不增加 H7 分支。validator 读取同包芯片 profile 事实并实现 Host 纯计算。MCU decoder 与 prepared plan 在所选 STM32H7 port 私有目录实现，通过 core03 现有注册接口加入。选用哪一个实际芯片 profile 必须由目标 BSP 事实固定，缺少该 profile 时 OSCFG_TARGET_MISMATCH，不能选最宽的 H7 假想范围。
+本页文件均为拟议实施落点；STM32H7 私有 clock schema、`Stm32h7ClockValidator.cs`、HAL reader、宏规则与芯片专属生成器归 SoC 包 `modules/ST/soc/stm32/h7/host/`，工具代码放其 `tools/`，生成 DTO 放包内 `generated/`。通用 `nuttx/tools/PlatformConfigSchema` 只拥有芯片中立的 schema reader/投影机制，通过所选包的 schema 输入工作，不增加 H7 分支。validator 读取同包芯片 profile 事实并实现 Host 纯计算。MCU decoder 与 prepared plan 在所选 STM32H7 port 私有目录实现，通过 core03 现有注册接口加入。选用哪一个实际芯片 profile 必须由目标 BSP 事实固定，缺少该 profile 时 OSCFG_TARGET_MISMATCH，不能选最宽的 H7 假想范围。
 
 profile事实拥有source频率集合及容差、合法M/N/分频集合、fraction分母/位宽、PLL输入/VCO/output范围、输出映射、供电/Flash等待约束、boot/runtime能力mask、最大ready时间、safe hook要求和errata版本；这些来自已选芯片适配的一份事实源。Host生成库只读镜像事实，MCU编译同份事实，不要求board.cs填写这些字段。具名profile应由BSP库选择绑定私有选项；私有数值仅由该厂商schema/具名program/component事实拥有。
 
@@ -123,9 +123,9 @@ Decode只深复制这64B中的有效语义到受控SoC config并校验，不持s
 不同编号域验收固定：fixture profile新增source selector2（8MHz），允许边source2→PLL1，输入SourceSelector2/PllInstance1/Output.HardwarePllInstance1及原M8/N100/P2必须得到50MHz并通过，不能因为2≠1拒绝。source99不存在、profile无source2→PLL2连接边、options.PllInstance1而某output.HardwarePllInstance2分别拒绝，并定位SourceSelector、PllInstance、Outputs[i].HardwarePllInstance。SourceSelector与PLL数字相同并不能代替连接关系验证。此扩展是能力fixture，不声明真实H7源编号。
 ## 6. H723实际vendor输入、路由依据与待核迁移事实
 
-本文S表示customer根目录下modules/soc/st/stm32/h7，B表示modules/boards/ics/ics-stm32h723zg。
+本文S表示customer根目录下modules/ST/soc/stm32/h7，B表示modules/ICS/boards/ics-stm32h723zg。
 
-选中实际库位置为 `modules/soc/st/stm32/h7/hal/STM32H7xx_HAL_Driver`、`hal/CMSIS`，相对customer根目录；不是“缺厂家库”或把旧NuttX pinmap当全芯片事实。以下为输入/设计依据，非实际PCB/运行频率/联编证明。HAL数值和SoC语义关系不复制到Board C#，完整route importer见Host §15.1.1，执行phase见core03 §1.2。
+选中实际库位置为 `modules/ST/soc/stm32/h7/hal/STM32H7xx_HAL_Driver`、`hal/CMSIS`，相对customer根目录；不是“缺厂家库”或把旧NuttX pinmap当全芯片事实。以下为输入/设计依据，非实际PCB/运行频率/联编证明。HAL数值和SoC语义关系不复制到Board C#，完整route importer见Host §15.1.1，执行phase见core03 §1.2。
 
 Source identity evidence: local `STM32H7xx_HAL_Driver/Src/stm32h7xx_hal.c:52-59` declares version1.11.5, but local Release_Notes.html:43 latest heading is1.11.3. Do not label the entire supplied tree a verified uniform Cube release. Existing selected-file/depfile provenance must pin the actual headers/sources used. Three inspected SHA256 anchors are hal.c `E5DC7A87E2B8085454B87BE9050A7B735432B576B229D54A2AC32952E865F185`, device stm32h723xx.h `A3E892D7988B3A025F92E8AFA39EEC29F62131DC1E16E94849D4D374313A2D33`, and rcc_ex.h `F451450AD29EDFCE514A0BF0451B806529ABEC8A91AA9432A0316C5C2AA4A4F5`. No new pack-hash/security mechanism is proposed; this is normal current-input provenance.
 
@@ -151,7 +151,7 @@ HAL/CMSIS alone cannot determine exhaustive pad/package AF legality, PCB nets/co
 
 ## 7. 厂商字段对齐示例
 
-本节是所选 H7 HAL 头文件的**完整生产流程设计映射示例**，不是已生成的源码、已验证的板级实例或普通应用 API。当前获授权的手动 PC 节点按[Host §1.1](../tooling/01-host-platform-config-compiler.md#11-厂商配置字段对齐与单源生成)先从同一 C# 声明的完整 typed `Init` 输出 `pre-native candidate`，暂不执行下述 goal 推导、native probe 或 canonical 发布。跨厂商规范也见 Host §1.1。实际本地证据均在相对 customer 根的 `modules/soc/st/stm32/h7/hal/STM32H7xx_HAL_Driver/Inc/`：`stm32h7xx_hal_uart.h:46-97`、`stm32h7xx_hal_spi.h:45-130`、`stm32h7xx_hal_fdcan.h:57-148`。选中包须 pin 实际被编译的头文件/源及版本，不能从已有不一致的 HAL release 注记猜测整个目录统一版本。
+本节是所选 H7 HAL 头文件的**完整生产流程设计映射示例**，不是已生成的源码、已验证的板级实例或普通应用 API。当前获授权的手动 PC 节点按[Host §1.1](../tooling/01-host-platform-config-compiler.md#11-厂商配置字段对齐与单源生成)先从同一 C# 声明的完整 typed `Init` 输出 `pre-native candidate`，暂不执行下述 goal 推导、native probe 或 canonical 发布。跨厂商规范也见 Host §1.1。实际本地证据均在相对 customer 根的 `modules/ST/soc/stm32/h7/hal/STM32H7xx_HAL_Driver/Inc/`：`stm32h7xx_hal_uart.h:46-97`、`stm32h7xx_hal_spi.h:45-130`、`stm32h7xx_hal_fdcan.h:57-148`。选中包须 pin 实际被编译的头文件/源及版本，不能从已有不一致的 HAL release 注记猜测整个目录统一版本。
 
 | 已选 HAL 输入 | 包内 Host typed 字段与来源 | 同图生成到 private native C；公共语义例外 |
 |---|---|---|
@@ -220,3 +220,23 @@ CAN nominal/data bitrate + selected clock + message RAM allocator
 ```
 
 后两段仅展示被讨论的成员；真实生成器必须输出完整且验证过的 `SPI_InitTypeDef`/`FDCAN_InitTypeDef` 初始化计划及现有 canonical 字段，不能把片段当可直接编译的完整配置。`<...>` 是设计占位符，不是 C 语法。field map 对每一成员记录来源为用户 typed 字段、Board 已定事实、SoC 包事实、checked derivation 或共享 allocator，并连接到 canonical SourceFieldKey 和 C 成员；同一物理选择只有一个作者。HAL C struct 的内存布局从不作为 DTB/二进制 ABI。
+
+## 8. H723 复位时的 MPU、FPU 与缓存
+
+ICS H723 的 `board.cs` 用 ST 包的 `H723CpuStartup` 声明 CPU 启动策略。冻结声明中的 `cpu.*` 字段生成 `stm32h723_cpu.h`。两种 PC 导出共用这份头文件。当前 BuiltIn 固件使用 NuttX 公共向量和 `start`，由 ST 的 `__start(void)` 完成无栈供电握手并进入 C 启动。修改策略要求重新编译固件。外置 DTB 中仅保留运行时需要的设备配置。
+
+ICS STM32H723ZGT6 使用片内 LDO。复位入口在第一次写 SRAM 前读取 PWR_CR3。该料号的 CMSIS 头将位 2 定义为 SCUEN。位值为 1 时，保留其他位，提交 LDO 并读回 CR3。前级已锁定配置时直接检查读到的值。只有 `(CR3 & PWR_SUPPLY_CONFIG_MASK) == PWR_LDO_SUPPLY` 且 CSR1.ACTVOSRDY 置位才允许进入 C。选择不符时停在 `stm32h723_supply_mismatch`，就绪等待耗尽时停在 `stm32h723_supply_timeout`。两处均可由调试器在无栈阶段定位。[ST RM0468 §6.4.1](https://www.st.com/resource/en/reference_manual/dm00603761-stm32h723733-stm32h725735-and-stm32h730-value-line-advanced-armbased-32bit-mcus-stmicroelectronics.pdf) · [H723 设备头](../../../../../modules/ST/soc/stm32/h7/hal/CMSIS/Device/ST/STM32H7xx/Include/stm32h723xx.h) · [配套 HAL 供电选择检查](../../../../../modules/ST/soc/stm32/h7/hal/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_pwr_ex.c)
+
+H723 的 CMSIS 设备 ID 为 `0x483`。它的 A、Z 修订沿用复位或前级配置的 AXI SRAM 读并发度，H723 Host 及启动代码均不请求写 `AXI_TARG7_FN_MOD`。随包 CMSIS 模板把这项写入限定在设备 ID `0x450` 的旧修订。[H723 勘误 ES0491](https://www.st.com/resource/en/errata_sheet/es0491-stm32h72xx73xx-device-errata-stmicroelectronics.pdf) · [ES0392 §2.2.10 适用型号与修订](https://www.st.com/resource/en/errata_sheet/dm00368411-stm32h742xig-and-stm32h743xig-device-limitations-stmicroelectronics.pdf)
+
+| 板级选择 | H723 启动行为及构建约束 |
+|---|---|
+| `Mpu = PrivilegedDefault` | 通过 NuttX 的 MPU reset helper 清除各 region，再执行 `mpu_control(true, false, true)`。MPU_CTRL 为 5，特权代码使用默认内存映射，HardFault 和 NMI 使用默认映射。此板使用 flat 内核。 |
+| `Mpu = Disabled` | 复用已编入的 MPU reset helper，清除 region 并保持 MPU_CTRL 为 0。如果内核未编入 MPU 支持，入口要求 loader 已关闭 MPU。 |
+| `Fpu = DoubleHardFloat` | 在 IRQ 初始化前调用 `arm_fpuconfig()`，同步屏障后进入后续初始化。NuttX 负责 CP10/CP11、FPCA 和任务浮点上下文。构建须同时具备 ARCH_FPU、ARCH_DPFPU、双精度指令与 hard-float 调用约定。 |
+| `Fpu = Software` | 采用 NuttX 无浮点上下文的构建和编译器软件浮点 ABI；入口沿用复位态的 CP10/CP11。 |
+| `EnableICache`、`EnableDCache` | 分别调用 NuttX 的 I-cache、D-cache 初始化，启动选择须与 ARMV7M_ICACHE、ARMV7M_DCACHE 一致；实际数据缓存策略仍由当前构建和硬件状态决定。 |
+
+默认板启用特权默认映射、双精度 hard-float 及 I-cache、D-cache。外部 loader 按复位条件交接：特权 Thread 模式、有效 MSP、I-cache 与 D-cache 已关闭、脏数据已写回，可屏蔽中断已屏蔽，DMA 已停止。入口代码、栈及其在 MPU reset 前访问的内存必须可达；软件浮点入口需要复位态的 FPU。板包和 ST 包复用 NuttX 的架构函数，板级声明无需填写 MPU region 或缓存行大小。
+
+复位入口在清 BSS 之前读取 SCB_CCR。任一缓存仍启用时，入口停在调试符号 `stm32h723_cpu_handoff_error`；软件浮点配置也检查 CPACR.CP10/11、CONTROL.FPCA 和 FPCCR.LSPACT。没有 MPU reset helper 的构建检查 MPU_CTRL.ENABLE。停机保留现场寄存器，可用调试器定位 loader 违反的交接条件。

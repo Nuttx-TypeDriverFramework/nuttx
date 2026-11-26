@@ -506,6 +506,6 @@ Clock频差验证用无溢出的整数有理比较`abs(actual-desired)/desired <
 
 ### 9.1 接入与验收
 
-现有`arch/arm/src/stm32h7/stm32_rcc.c`/型号RCC、`stm32_irq.c`以及架构IRQ原语由`modules/soc/st/stm32/h7/h723/native/typed/`薄adapter消费；现有board pin/电源控制入口必须迁移为同一provider执行者。typed启用实例不得保留第二条board启动路径重复改同一clock/pin/reset。provider framework路径仍按§8，DMA和memory不在本页复制接口。
+现有`arch/arm/src/stm32h7/stm32_rcc.c`/型号RCC、`stm32_irq.c`以及架构IRQ原语由`modules/ST/soc/stm32/h7/h723/native/typed/`薄adapter消费；现有board pin/电源控制入口必须迁移为同一provider执行者。typed启用实例不得保留第二条board启动路径重复改同一clock/pin/reset。provider framework路径仍按§8，DMA和memory不在本页复制接口。
 
 必须用事件记录验证：固定源只调用capabilities/observe；共享reset有active consumer时写次数0；prepare失败时寄存器写次数0；IRQ mask后旧handler未退出时drain Timeout且context仍有效；power OFF失败时父regulator lease仍保留；两个clock节点共享controller并发prepare/apply不能交错破坏另一输出；critical计划在普通worker直接apply返回InvalidContext。以上仅规定验收，不声明测试完成。

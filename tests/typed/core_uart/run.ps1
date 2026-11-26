@@ -24,33 +24,29 @@ foreach ($line in $environment) {
   }
 }
 
-$dirs = @('drivers/typed/core', 'drivers/typed/config',
-  'drivers/typed/platform', 'drivers/typed/providers',
-  'drivers/typed/uart')
+$dirs = @(
+  'drivers/typed/core',
+  'drivers/typed/platform',
+  'drivers/typed/providers',
+  'drivers/typed/uart'
+)
 $source = @()
 foreach ($dir in $dirs) {
   $source += Get-ChildItem -LiteralPath (Join-Path $nuttx $dir) -Filter '*.c' -File |
     Select-Object -ExpandProperty FullName
 }
 $source += @(
-  'drivers/typed/adc/defaults_validate.c',
-  'drivers/typed/fmc/fmc_core.c',
-  'drivers/typed/fmc/fmc_options.c',
-  'drivers/typed/fmc/fmc_timing.c',
-  'drivers/typed/spi/defaults_validate.c',
-  'drivers/typed/qspi/defaults_validate.c',
-  'generated/typed/typed_source_projection.c'
-) | ForEach-Object { Join-Path $nuttx $_ }
-$source += @(
-  'host_port.c', 'host_namespace.c', 'soft_uart_backend.c', 'main.c',
-  'fixture/platform.c', 'fixture/bsp.c',
-  'fixture/generated/typed/product_profile.c',
-  'fixture/generated/typed/product_source_extension.c'
+  'host_port.c',
+  'host_namespace.c',
+  'soft_uart_backend.c',
+  'main.c',
+  'fixture/platform.c',
+  'fixture/bsp.c'
 ) | ForEach-Object { Join-Path $here $_ }
 $source = $source | Sort-Object -Unique
 $source | Set-Content -LiteralPath (Join-Path $OutputDirectory 'sources.txt')
 
-$resource = (& clang-cl.exe -print-resource-dir | Select-Object -First 1).Trim()
+$resource = @(& clang-cl.exe -print-resource-dir)[0].Trim()
 if ($LASTEXITCODE -ne 0) { throw 'clang-cl resource directory missing' }
 $includes = @(
   (Join-Path $here 'port_include'),
@@ -58,13 +54,8 @@ $includes = @(
 )
 $includes += $env:INCLUDE -split ';' | Where-Object { $_ -ne '' }
 $includes += @(
-  (Join-Path $here 'fixture'),
   (Join-Path $nuttx 'include'),
-  $nuttx,
-  (Join-Path $nuttx 'drivers/typed/platform'),
-  (Join-Path $nuttx 'drivers/typed/core'),
-  (Join-Path $nuttx 'drivers/typed/config'),
-  (Join-Path $nuttx 'drivers/typed/fmc')
+  $nuttx
 )
 $flags = @('/nologo', '-nostdinc', '/std:c11', '/W4', '/WX-', '/Od', '/Z7', '/Gy',
   '-Wno-nonportable-include-path', '-Wno-pragma-pack',
@@ -76,9 +67,12 @@ foreach ($file in $source) {
   if (-not (Test-Path -LiteralPath $file)) { throw "Missing source: $file" }
   $name = $file.Substring($nuttx.Length + 1).Replace('\', '_').Replace('/', '_')
   $object = Join-Path $OutputDirectory ($name + '.obj')
+  $ErrorActionPreference = 'Continue'
   $output = & clang-cl.exe @flags '/c' $file "/Fo$object" 2>&1
+  $exitCode = $LASTEXITCODE
+  $ErrorActionPreference = 'Stop'
   $output | Set-Content -LiteralPath ($object + '.log')
-  if ($LASTEXITCODE -ne 0) {
+  if ($exitCode -ne 0) {
     Write-Host "Compile failed: $file"
     $failures += $file
   }
@@ -95,3 +89,5 @@ if ($LASTEXITCODE -ne 0) { throw 'N1 link failed' }
 Write-Host "N1 executable: $exe"
 & $exe 2>&1 | Tee-Object -FilePath (Join-Path $OutputDirectory 'run.log')
 if ($LASTEXITCODE -ne 0) { throw "N1 runtime failed: $LASTEXITCODE" }
+& $exe --rx-dma 2>&1 | Tee-Object -FilePath (Join-Path $OutputDirectory 'run-rx-dma.log')
+if ($LASTEXITCODE -ne 0) { throw "N1 RX DMA runtime failed: $LASTEXITCODE" }

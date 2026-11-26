@@ -215,7 +215,7 @@ I2C transaction的传输方式按platform02 §6.1实例策略固定，所有mess
 
 ### D.0 源码落点与接入边界
 
-本轮直接阅读确认现有接入位置为`drivers/i2c/i2c_writeread.c` 的两message与I2C_M_NOSTOP、`include/nuttx/i2c/i2c_master.h` 及 `arch/arm/src/stm32h7/stm32_i2c.c` 的sendstart/sendstop/transfer。拟议实现文件位于本页既定`drivers/typed/i2c/`：`i2c_session.c`（地址/配置/恢复）、`i2c_transfer.c`（message计划/总线调度）。公开/后端header沿用本页原路径；SoC-private落点为`modules/soc/st/stm32/h7/h723/native/typed/`下stm32_i2c_typed.c。board仅编译注册胶水与资源描述。未来将family加入`drivers/typed/{Kconfig,Make.defs,CMakeLists.txt}`并并入`drivers/libdrivers`；不在本轮创建这些文件。旧字符/网络/块驱动不得与typed adapter同时拥有同一控制器IRQ、DMA和reset；编译选择/实例绑定在资源注册前拒绝重复owner。可复用寄存器辅助逻辑，不能将旧阻塞方法的返回值直接当异步quiesce。
+本轮直接阅读确认现有接入位置为`drivers/i2c/i2c_writeread.c` 的两message与I2C_M_NOSTOP、`include/nuttx/i2c/i2c_master.h` 及 `arch/arm/src/stm32h7/stm32_i2c.c` 的sendstart/sendstop/transfer。拟议实现文件位于本页既定`drivers/typed/i2c/`：`i2c_session.c`（地址/配置/恢复）、`i2c_transfer.c`（message计划/总线调度）。公开/后端header沿用本页原路径；SoC-private落点为`modules/ST/soc/stm32/h7/h723/native/typed/`下stm32_i2c_typed.c。board仅编译注册胶水与资源描述。未来将family加入`drivers/typed/{Kconfig,Make.defs,CMakeLists.txt}`并并入`drivers/libdrivers`；不在本轮创建这些文件。旧字符/网络/块驱动不得与typed adapter同时拥有同一控制器IRQ、DMA和reset；编译选择/实例绑定在资源注册前拒绝重复owner。可复用寄存器辅助逻辑，不能将旧阻塞方法的返回值直接当异步quiesce。
 
 ### D.1 内部存储、执行线程与锁
 

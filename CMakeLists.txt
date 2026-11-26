@@ -104,18 +104,20 @@ if(NOT DEFINED BOARD_CONFIG)
   message(FATAL_ERROR "Please define configuration with BOARD_CONFIG")
 endif()
 
-find_program(KCONFIGLIB olddefconfig)
-if(NOT KCONFIGLIB AND NOT NUTTX_CSCONFIG_DIR)
-  # cmake-format: off
-  message(
-    FATAL_ERROR "Kconfig environment depends on kconfiglib, Please install:
+if(NOT NUTTX_CSCONFIG_DIR)
+  find_program(KCONFIGLIB olddefconfig)
+  if(NOT KCONFIGLIB)
+    # cmake-format: off
+    message(
+      FATAL_ERROR "Kconfig environment depends on kconfiglib, Please install:
   (APT source)
     $ sudo apt install python3-kconfiglib
   or (pip source)
     $ pip install kconfiglib
   or (After Ubuntu 24.04)
     $ pip install kconfiglib --break-system-packages")
-  # cmake-format: on
+    # cmake-format: on
+  endif()
 endif()
 
 # ---- Out-of-tree registry-based auto-discovery (optional) ----
@@ -205,6 +207,9 @@ if("${NUTTX_CONFIG}" STREQUAL "")
 endif()
 
 if(NUTTX_SELECTED_MODULES_FILE)
+  if(DEFINED NUTTX_MODULE_BOARD_ID)
+    set(NUTTX_BOARD "${NUTTX_MODULE_BOARD_ID}")
+  endif()
   if(NOT NUTTX_BOARD_DIR STREQUAL NUTTX_MODULE_BOARD_DIR OR
      NOT NUTTX_DEFCONFIG STREQUAL NUTTX_MODULE_DEFCONFIG)
     message(FATAL_ERROR "NuttxSDK board discovery disagrees with the selected module")
@@ -218,7 +223,11 @@ endif()
 # Process initial defconfig ###################################################
 
 # Process initial defconfig to recursively expand #include in it
-include(nuttx_process_config)
+if(NUTTX_CSCONFIG_DIR)
+  set(NUTTX_ORIG_DEFCONFIG ${NUTTX_DEFCONFIG})
+else()
+  include(nuttx_process_config)
+endif()
 
 # Generate initial .config ###################################################
 # This is needed right before any other configure step so that we can source
@@ -227,7 +236,12 @@ include(nuttx_process_config)
 # The following commands need these variables to be passed via environment
 
 include(nuttx_kconfig)
-nuttx_export_kconfig_by_value(${NUTTX_DEFCONFIG} "CONFIG_APPS_DIR")
+if(NUTTX_CSCONFIG_DIR)
+  set(_initial_config "${NUTTX_CSCONFIG_DIR}/.config")
+else()
+  set(_initial_config "${NUTTX_DEFCONFIG}")
+endif()
+nuttx_export_kconfig_by_value("${_initial_config}" "CONFIG_APPS_DIR")
 
 if(NUTTX_APPS_DIR)
   get_filename_component(NUTTX_APPS_DIR ${NUTTX_APPS_DIR} ABSOLUTE)
@@ -344,11 +358,14 @@ include(nuttx_create_symlink)
 
 # Add apps/ to the build (if present)
 
-if(NOT EXISTS ${NUTTX_APPS_BINDIR}/Kconfig)
+if(NUTTX_CSCONFIG_DIR)
+  file(MAKE_DIRECTORY "${NUTTX_APPS_BINDIR}/include")
+  file(TOUCH "${NUTTX_APPS_BINDIR}/Kconfig")
+elseif(NOT EXISTS ${NUTTX_APPS_BINDIR}/Kconfig)
   add_subdirectory(${NUTTX_APPS_DIR} preapps)
 endif()
 
-nuttx_export_kconfig(${NUTTX_DEFCONFIG})
+nuttx_export_kconfig("${_initial_config}")
 
 # When CONFIG_ARCH_BOARD_CUSTOM is set and defconfig supplies an explicit
 # CONFIG_ARCH_BOARD_CUSTOM_DIR, use it.  Otherwise keep the NUTTX_BOARD_DIR
@@ -410,8 +427,7 @@ endif()
 # link dummy/Kconfig only if this is not upstream board otherwise the same
 # Kconfig file is included twice which cause CMake warnings
 if(NUTTX_SELECTED_MODULES_FILE)
-  nuttx_create_symlink(${_module_board_kconfig}
-                       ${CMAKE_BINARY_DIR}/boards/dummy/Kconfig)
+  file(TOUCH ${CMAKE_BINARY_DIR}/boards/dummy/Kconfig)
 elseif(CONFIG_ARCH_BOARD_CUSTOM
    AND EXISTS ${NUTTX_BOARD_ABS_DIR}/Kconfig
    AND NOT (IS_NUTTX_BOARD EQUAL 0))
@@ -427,8 +443,7 @@ file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/drivers)
 
 if(NUTTX_SELECTED_MODULES_FILE)
   file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/drivers/platform)
-  configure_file(${NUTTX_MODULE_DRIVERS_KCONFIG}
-                 ${CMAKE_BINARY_DIR}/drivers/platform/Kconfig COPYONLY)
+  file(TOUCH ${CMAKE_BINARY_DIR}/drivers/platform/Kconfig)
 elseif(NOT "${NUTTX_DRIVERS_PLATFORM_DIR}" STREQUAL ""
   AND EXISTS "${NUTTX_DRIVERS_PLATFORM_DIR}"
   AND EXISTS "${NUTTX_DRIVERS_PLATFORM_DIR}/Kconfig")
@@ -503,42 +518,17 @@ if(NUTTX_SELECTED_MODULES_FILE)
   set(_nuttx_module_source_inputs
       "${NUTTX_ORIG_DEFCONFIG}"
       "${NUTTX_SELECTED_MODULES_FILE}"
-      "${NUTTX_DIR}/Kconfig"
-      "${NUTTX_DIR}/arch/Kconfig"
-      "${_public_arch_kconfig}"
-      "${_module_board_kconfig}"
-      "${_module_soc_selection_kconfig}"
-      "${_module_soc_alias_kconfig}"
-      "${_module_soc_kconfig}"
-      "${NUTTX_DIR}/tools/ModuleSdk/selected_input_dependencies.py"
-      ${_module_kconfigs})
+      "${NUTTX_SELECTED_HARDWARE_CMAKE}"
+      "${NUTTX_CSCONFIG_DIR}/.config"
+      "${NUTTX_DIR}/tools/ModuleSdk/selected_input_dependencies.py")
   nuttx_sdk_resolve_inputs(_nuttx_defconfig_closure defconfig
                            "${NUTTX_DIR}" "${NUTTX_ORIG_DEFCONFIG}")
-  nuttx_sdk_resolve_inputs(_nuttx_kconfig_closure kconfig
-                           "${NUTTX_DIR}" "${NUTTX_MODULE_KCONFIG_ROOT}")
-  set(_nuttx_module_resolved_closure
-      ${_nuttx_defconfig_closure} ${_nuttx_kconfig_closure})
-  list(REMOVE_DUPLICATES _nuttx_module_resolved_closure)
-  foreach(_input IN LISTS _nuttx_module_resolved_closure)
-    string(FIND "${_input}" "${CMAKE_BINARY_DIR}/" _binary_prefix)
-    if(NOT _binary_prefix EQUAL 0)
-      list(APPEND _nuttx_module_source_inputs "${_input}")
-    endif()
-  endforeach()
+  list(APPEND _nuttx_module_source_inputs ${_nuttx_defconfig_closure})
   list(REMOVE_DUPLICATES _nuttx_module_source_inputs)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
                ${_nuttx_module_source_inputs})
-  set(_nuttx_module_effective_inputs
-      ${_nuttx_module_source_inputs}
-      ${_nuttx_module_resolved_closure}
-      "${NUTTX_DEFCONFIG}"
-      "${NUTTX_MODULE_KCONFIG_ROOT}"
-      "${_module_kconfig_dir}/arch.Kconfig"
-      "${_generated_arch_kconfig}"
-      "${NUTTX_MODULE_DRIVERS_KCONFIG}")
-  list(REMOVE_DUPLICATES _nuttx_module_effective_inputs)
   set(_nuttx_module_input_state "")
-  foreach(_input IN LISTS _nuttx_module_effective_inputs)
+  foreach(_input IN LISTS _nuttx_module_source_inputs)
     if(NOT EXISTS "${_input}")
       message(FATAL_ERROR "NuttxSDK selected configuration input is missing: ${_input}")
     endif()
@@ -558,6 +548,14 @@ if(NUTTX_SELECTED_MODULES_FILE)
   endif()
 endif()
 
+if(CMAKE_GENERATOR MATCHES "Ninja")
+  # Ninja generator does not yet know how to build archives in pieces, so
+  # response files must be used to deal with very long linker command lines.
+  set(CMAKE_NINJA_FORCE_RESPONSE_FILE
+    1
+    CACHE INTERNAL "")
+endif()
+
 if(NUTTX_CSCONFIG_DIR)
   set(_csconfig "${NUTTX_CSCONFIG_DIR}/.config")
   nuttx_export_kconfig_by_value("${_csconfig}" CONFIG_BASE_DEFCONFIG)
@@ -567,6 +565,12 @@ if(NUTTX_CSCONFIG_DIR)
     message(FATAL_ERROR "CSConfig ${CONFIG_BASE_DEFCONFIG} does not match ${_board_identity}")
   endif()
   configure_file("${_csconfig}" .config COPYONLY)
+  if(EXISTS "${NUTTX_CSCONFIG_DIR}/include/nuttx/config.h")
+    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/include/nuttx")
+    configure_file("${NUTTX_CSCONFIG_DIR}/include/nuttx/config.h"
+                   "${CMAKE_BINARY_DIR}/include/nuttx/config.h" COPYONLY)
+    configure_file("${_csconfig}" .config.prev COPYONLY)
+  endif()
   configure_file("${NUTTX_DEFCONFIG}" defconfig COPYONLY)
   set(NUTTX_DEFCONFIG_SAVED "" CACHE INTERNAL "Restore board defaults when leaving CSConfig mode" FORCE)
 elseif(NOT EXISTS ${CMAKE_BINARY_DIR}/.config OR NOT "${NUTTX_DEFCONFIG}" STREQUAL
@@ -633,11 +637,6 @@ elseif(NOT EXISTS ${CMAKE_BINARY_DIR}/.config OR NOT "${NUTTX_DEFCONFIG}" STREQU
       OUTPUT_STRIP_TRAILING_WHITESPACE)
     message(STATUS "  Ninja:  ${ninja_version}")
 
-    # Ninja generator does not yet know how to build archives in pieces, so
-    # response files must be used to deal with very long linker command lines.
-    set(CMAKE_NINJA_FORCE_RESPONSE_FILE
-        1
-        CACHE INTERNAL "")
   endif()
   message(STATUS "  Board:  ${NUTTX_BOARD}")
   message(STATUS "  Config: ${NUTTX_CONFIG}")
@@ -677,14 +676,10 @@ nuttx_export_kconfig(${CMAKE_BINARY_DIR}/.config)
 if(NUTTX_SELECTED_MODULES_FILE)
   if(NOT CONFIG_ARCH STREQUAL NUTTX_MODULE_ARCH_ID OR
      NOT CONFIG_ARCH_CHIP STREQUAL NUTTX_MODULE_CHIP_ID OR
-     NOT CONFIG_${NUTTX_MODULE_SOC_SELECTION_SYMBOL})
+     NOT CONFIG_${NUTTX_MODULE_SOC_SELECTION_SYMBOL} OR
+     NOT CONFIG_${NUTTX_MODULE_SILICON_SELECTION_SYMBOL})
     message(FATAL_ERROR "NuttxSDK resolved ARCH/CHIP differs from selected SOC")
   endif()
-  foreach(_other IN LISTS NUTTX_MODULE_OLD_CHOICE_SYMBOLS)
-    if(CONFIG_${_other})
-      message(FATAL_ERROR "NuttxSDK resolved a second ARM MCU selector: ${_other}")
-    endif()
-  endforeach()
 endif()
 
 include(nuttx_generate_headers)
@@ -810,16 +805,6 @@ endif()
 add_definitions(-D__NuttX__)
 
 add_compile_options($<$<COMPILE_LANGUAGE:ASM>:-D__ASSEMBLY__>)
-
-if(NUTTX_SELECTED_MODULES_FILE)
-  include(nuttx_module_targetabi)
-  if(NUTTX_SELECTED_MANUAL_CONFIG)
-    nuttx_module_manual_interface_produce()
-  else()
-    nuttx_module_targetabi_produce()
-    nuttx_module_targetabi_stage()
-  endif()
-endif()
 
 # Setup main nuttx target ####################################################
 

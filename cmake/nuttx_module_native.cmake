@@ -50,7 +50,6 @@ function(nuttx_module_load_native)
   set(_loaded_sources "${NUTTX_MODULE_SOC_SOURCE_ROOT}" "${NUTTX_MODULE_BOARD_DIR}")
   set(_selected_native_sources "")
   set(_selected_native_targets "")
-  set(_selected_driver_schema_dirs "")
   set(_unknown_source_owners "")
   math(EXPR _last "${NUTTX_SELECTED_COUNT}-1")
   foreach(_i RANGE 0 ${_last})
@@ -69,7 +68,7 @@ function(nuttx_module_load_native)
     if(NOT TARGET "${_module}")
       message(FATAL_ERROR "NuttxSDK selected Config did not register ${_module}: ${_config}")
     endif()
-    foreach(_field KIND VERSION PACKAGE_NAME PACKAGE_CONFIG METADATA SDK_ABI SCHEMA_ABI SOURCE_DIR NATIVE_TARGET DEPENDS DEPENDENCY_PACKAGES DEPENDENCY_VERSIONS HOST_PROJECT SCHEMA_DIR KCONFIG DEVICE_TREE_AUTHOR SOC_SELECTION_KCONFIG SOC_ALIAS_KCONFIG SOC_SELECTION_SYMBOL SILICON_SELECTION_SYMBOL SOC_SOURCE_ROOT SOC_INCLUDE_ROOT ARCH_ID CHIP_ID BOARD_CONFIG_ROOT LINKER_DIR LINKER_SCRIPT BOOT_OPS_REGISTER_HEADER BOOT_OPS_REGISTER_SYMBOL HEAP_ADMIT_HEADER HEAP_ADMIT_PRECHECK_SYMBOL HEAP_ADMIT_APPLY_SYMBOL HEAP_ADMIT_POSTCHECK_SYMBOL INTERNAL_USAGE_HEADER INTERNAL_OCCUPIED_SYMBOL TOOLCHAIN_FILE)
+    foreach(_field KIND VERSION PACKAGE_NAME PACKAGE_CONFIG METADATA SDK_ABI SOURCE_DIR NATIVE_TARGET DEPENDS DEPENDENCY_PACKAGES DEPENDENCY_VERSIONS HOST_PROJECT DEVICE_TREE_AUTHOR SOC_SOURCE_ROOT SOC_INCLUDE_ROOT DEVICE_TREE_ROOT ARCH_ID CHIP_ID BOARD_CONFIG_ROOT LINKER_SCRIPT TOOLCHAIN_FILE)
       get_target_property(_actual "${_module}" "NUTTX_MODULE_${_field}")
       if(_actual STREQUAL "_actual-NOTFOUND")
         set(_actual "")
@@ -79,9 +78,6 @@ function(nuttx_module_load_native)
       endif()
     endforeach()
     set(_source "${${_prefix}SOURCE_DIR}")
-    if("${${_prefix}KIND}" STREQUAL "DRIVER")
-      list(APPEND _selected_driver_schema_dirs "${${_prefix}SCHEMA_DIR}")
-    endif()
     if(NOT _source IN_LIST _loaded_sources)
       if(NOT EXISTS "${_source}/CMakeLists.txt")
         message(FATAL_ERROR "NuttxSDK native CMakeLists.txt missing: ${_source}")
@@ -182,181 +178,87 @@ function(nuttx_module_load_native)
       message(FATAL_ERROR "NuttxSDK application source missing: ${_source}")
     endif()
     target_sources(nuttx PRIVATE "${_source}")
+    set_source_files_properties("${_source}" TARGET_DIRECTORY nuttx PROPERTIES
+      COMPILE_OPTIONS "-Wall;-Wextra;-Werror")
   endforeach()
 
-  if(NUTTX_SELECTED_MANUAL_CONFIG)
-    if(NUTTX_SELECTED_PLATFORM OR NUTTX_SELECTED_PROFILE OR
-       NOT IS_ABSOLUTE "${NUTTX_SELECTED_MANUAL_CONFIG}" OR
-       NOT IS_DIRECTORY "${NUTTX_SELECTED_MANUAL_CONFIG}")
-      message(FATAL_ERROR "NuttxSDK manual C bundle is not pinned")
+  if(NOT IS_ABSOLUTE "${NUTTX_SELECTED_GENERATED_DIR}" OR
+     NOT IS_DIRECTORY "${NUTTX_SELECTED_GENERATED_DIR}")
+    message(FATAL_ERROR "NuttxSDK GENERATED_DIR is not pinned")
+  endif()
+  get_filename_component(_generated "${NUTTX_SELECTED_GENERATED_DIR}" REALPATH)
+  set(_description "${_generated}/platform_description.c")
+  set(_profile_header "${_generated}/product_profile.h")
+  foreach(_required IN ITEMS "${_description}" "${_profile_header}")
+    if(NOT EXISTS "${_required}")
+      message(FATAL_ERROR "NuttxSDK generated C/H artifact is missing: ${_required}")
     endif()
-    get_filename_component(_manual "${NUTTX_SELECTED_MANUAL_CONFIG}" REALPATH)
-    set(_manual_description "${_manual}/platform-description.c")
-    set(_manual_bindings "${_manual}/platform-bsp-bindings.c")
-    set(_manual_profile "${_manual}/generated/typed/product_profile.c")
-    set(_manual_header "${_manual}/generated/typed/product_profile.h")
-    set(_typed_projection
-        "${NUTTX_DIR}/generated/typed/typed_source_projection.c")
-    set(_typed_header
-        "${NUTTX_DIR}/generated/typed/typed_source_projection.h")
-    set(_extension
-        "${CMAKE_BINARY_DIR}/generated/typed/product_source_extension.c")
-    set(_extension_header
-        "${CMAKE_BINARY_DIR}/generated/typed/product_source_extension.h")
-    foreach(_required IN ITEMS "${_manual_description}" "${_manual_bindings}"
-        "${_manual_profile}" "${_manual_header}" "${_typed_projection}"
-        "${_typed_header}" "${_extension}" "${_extension_header}")
-      if(NOT EXISTS "${_required}")
-        message(FATAL_ERROR "NuttxSDK manual C source is missing: ${_required}")
-      endif()
-    endforeach()
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-      "${_manual_description}" "${_manual_bindings}"
-      "${_manual_profile}" "${_manual_header}"
-      "${_typed_projection}" "${_typed_header}"
-      "${_extension}" "${_extension_header}")
-    target_include_directories(nuttx_build_config INTERFACE
-      "${CMAKE_BINARY_DIR}" "${_manual}" "${NUTTX_DIR}"
-      "${NUTTX_MODULE_BOARD_DIR}/native/include"
-      "${NUTTX_MODULE_SOC_INCLUDE_ROOT}"
-      "${NUTTX_DIR}/drivers/typed/platform")
-    foreach(_compiled_owner IN ITEMS arch board drivers nuttx)
-      if(TARGET "${_compiled_owner}")
-        target_include_directories("${_compiled_owner}" PRIVATE
-          "${CMAKE_BINARY_DIR}" "${_manual}" "${NUTTX_DIR}"
-          "${NUTTX_MODULE_BOARD_DIR}/native/include"
-          "${NUTTX_MODULE_SOC_INCLUDE_ROOT}"
-          "${NUTTX_DIR}/drivers/typed/platform")
-      endif()
-    endforeach()
-    foreach(_compiled_owner IN LISTS _selected_native_targets)
-      target_include_directories("${_compiled_owner}" PRIVATE
-        "${CMAKE_BINARY_DIR}" "${_manual}" "${NUTTX_DIR}"
-        "${NUTTX_MODULE_BOARD_DIR}/native/include"
-        "${NUTTX_MODULE_SOC_INCLUDE_ROOT}"
-        "${NUTTX_DIR}/drivers/typed/platform")
-    endforeach()
-    target_include_directories(drivers PRIVATE "${NUTTX_DIR}/fs")
-    target_include_directories(fs PRIVATE "${_manual}")
-    target_compile_definitions(nuttx PRIVATE OS_TYPED_CORE_UART_ONLY=1)
-    target_sources(nuttx PRIVATE "${_manual_description}" "${_manual_bindings}"
-      "${_manual_profile}" "${_typed_projection}" "${_extension}")
-    return()
-  endif()
-
-  # The final map must be checked before CURRENT is committed.  This configure
-  # consumes only the immutable Stage receipt from this selected invocation.
-  if(NOT IS_ABSOLUTE "${NUTTX_PLATFORM_STAGE_DIR}" OR
-     NOT IS_DIRECTORY "${NUTTX_PLATFORM_STAGE_DIR}")
-    message(FATAL_ERROR
-      "NuttxSDK selected modules require a Host Stage absolute generation directory")
-  endif()
-  get_filename_component(NUTTX_PLATFORM_GENERATION_DIR
-                         "${NUTTX_PLATFORM_STAGE_DIR}" REALPATH)
-  set(_receipt "${NUTTX_PLATFORM_GENERATION_DIR}/generation-receipt.json")
-  if(NOT EXISTS "${_receipt}")
-    message(FATAL_ERROR "NuttxSDK Host Stage receipt is missing: ${_receipt}")
-  endif()
-  file(READ "${_receipt}" _receipt_json)
-  string(JSON _receipt_version ERROR_VARIABLE _receipt_error
-         GET "${_receipt_json}" formatVersion)
-  if(_receipt_error OR NOT _receipt_version EQUAL 1)
-    message(FATAL_ERROR "NuttxSDK Host Stage receipt format is invalid")
-  endif()
-  string(JSON _receipt_dir ERROR_VARIABLE _receipt_error
-         GET "${_receipt_json}" absoluteGenerationDir)
-  if(_receipt_error OR NOT IS_ABSOLUTE "${_receipt_dir}")
-    message(FATAL_ERROR "NuttxSDK Host Stage receipt directory is invalid")
-  endif()
-  get_filename_component(_receipt_dir "${_receipt_dir}" REALPATH)
-  if(NOT _receipt_dir STREQUAL NUTTX_PLATFORM_GENERATION_DIR)
-    message(FATAL_ERROR "NuttxSDK Host Stage receipt differs from selected generation")
-  endif()
-  set(_registration "${NUTTX_PLATFORM_GENERATION_DIR}/platform-bsp-bindings.c")
-  set(_description "${NUTTX_PLATFORM_GENERATION_DIR}/platform-description.c")
-  set(_profile_source
-      "${NUTTX_PLATFORM_GENERATION_DIR}/generated/typed/product_profile.c")
-  set(_profile_header
-      "${NUTTX_PLATFORM_GENERATION_DIR}/generated/typed/product_profile.h")
-  set(_typed_projection
-      "${NUTTX_DIR}/generated/typed/typed_source_projection.c")
-  set(_typed_projection_header
-      "${NUTTX_DIR}/generated/typed/typed_source_projection.h")
-  set(_product_extension
-      "${CMAKE_BINARY_DIR}/generated/typed/product_source_extension.c")
-  set(_product_extension_header
-      "${CMAKE_BINARY_DIR}/generated/typed/product_source_extension.h")
-  set(_product_interfaces
-      "${CMAKE_BINARY_DIR}/generated/typed/product_interface_templates.json")
-  set(_dtb "${NUTTX_PLATFORM_GENERATION_DIR}/platform.dtb")
-  set(_source_map "${NUTTX_PLATFORM_GENERATION_DIR}/source-map.json")
-  set(_capability_reference
-      "${NUTTX_PLATFORM_GENERATION_DIR}/capability-reference.json")
-  set(_manifest "${NUTTX_PLATFORM_GENERATION_DIR}/configuration-manifest.json")
-  if(NOT EXISTS "${_registration}" OR NOT EXISTS "${_description}" OR
-     NOT EXISTS "${_profile_source}" OR NOT EXISTS "${_profile_header}" OR
-     NOT EXISTS "${_product_extension}" OR
-     NOT EXISTS "${_product_extension_header}" OR
-     NOT EXISTS "${_product_interfaces}" OR
-     NOT EXISTS "${_dtb}" OR NOT EXISTS "${_source_map}" OR
-     NOT EXISTS "${_capability_reference}" OR NOT EXISTS "${_manifest}")
-    message(FATAL_ERROR "NuttxSDK CURRENT generation lacks Host P6 bindings, C description, or manifest: ${NUTTX_PLATFORM_GENERATION_DIR}")
-  endif()
-  if(NOT EXISTS "${_typed_projection}" OR
-     NOT EXISTS "${_typed_projection_header}")
-    message(FATAL_ERROR
-      "NuttxSDK controlled ABI source projection is missing from ${NUTTX_DIR}/generated/typed")
-  endif()
-  file(READ "${_product_interfaces}" _product_interface_json)
-  string(JSON _selected_package_count ERROR_VARIABLE _product_interface_error
-         GET "${_product_interface_json}" selectedPackageCount)
-  if(_product_interface_error OR
-     NOT _selected_package_count MATCHES "^[01]$")
-    message(FATAL_ERROR "NuttxSDK selected package interface count is invalid")
-  endif()
-  if(_selected_package_count EQUAL 1)
-    list(LENGTH _selected_driver_schema_dirs _selected_driver_count)
-    if(NOT _selected_driver_count EQUAL 1)
-      message(FATAL_ERROR
-        "NuttxSDK selected external interface needs one DRIVER schemaDir")
-    endif()
-    list(GET _selected_driver_schema_dirs 0 _selected_driver_schema_dir)
-    if(NOT IS_ABSOLUTE "${_selected_driver_schema_dir}" OR
-       NOT IS_DIRECTORY "${_selected_driver_schema_dir}")
-      message(FATAL_ERROR
-        "NuttxSDK selected DRIVER schemaDir is invalid: ${_selected_driver_schema_dir}")
-    endif()
-    target_include_directories(nuttx PRIVATE "${_selected_driver_schema_dir}")
-  endif()
+  endforeach()
+  file(GLOB _all_generated_headers "${_generated}/*.h")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${_receipt}" "${_registration}" "${_description}"
-    "${_profile_source}" "${_profile_header}" "${_dtb}"
-    "${_source_map}" "${_capability_reference}" "${_manifest}"
-    "${_typed_projection}" "${_typed_projection_header}")
+    "${_description}" "${_profile_header}" ${_all_generated_headers})
+
+  if(NUTTX_HARDWARE_CMSIS_PART_DEFINE)
+    if(TARGET arch)
+      target_compile_definitions(arch PRIVATE "${NUTTX_HARDWARE_CMSIS_PART_DEFINE}")
+    endif()
+    foreach(_native IN LISTS _selected_native_targets)
+      target_compile_definitions("${_native}" PRIVATE "${NUTTX_HARDWARE_CMSIS_PART_DEFINE}")
+    endforeach()
+  endif()
+
+  # Gate 4 Enforcement: out-of-tree modules and generated platform tables
+  # receive ONLY public NuttX/Typed SDK headers and authorized chip/board
+  # public headers — never private ${NUTTX_DIR}, drivers/, or fs/!
   target_include_directories(nuttx_build_config INTERFACE
-    "${CMAKE_BINARY_DIR}"
-    "${NUTTX_PLATFORM_GENERATION_DIR}"
-    "${NUTTX_DIR}"
-    "${NUTTX_DIR}/drivers/typed/platform")
-  foreach(_compiled_owner IN ITEMS arch board drivers nuttx)
+    "${NUTTX_MODULE_BOARD_DIR}/native/include"
+    "${NUTTX_MODULE_SOC_INCLUDE_ROOT}")
+  set(_public_module_includes
+    "${CMAKE_BINARY_DIR}/include"
+    "${NUTTX_DIR}/include"
+    "${NUTTX_MODULE_BOARD_DIR}/native/include"
+    "${NUTTX_MODULE_SOC_INCLUDE_ROOT}")
+  foreach(_compiled_owner IN ITEMS arch board nuttx ${_selected_native_targets})
     if(TARGET "${_compiled_owner}")
-      target_include_directories("${_compiled_owner}" PRIVATE
-        "${CMAKE_BINARY_DIR}"
-        "${NUTTX_PLATFORM_GENERATION_DIR}"
-        "${NUTTX_DIR}"
-        "${NUTTX_DIR}/drivers/typed/platform")
+      target_include_directories("${_compiled_owner}" PRIVATE ${_public_module_includes})
     endif()
   endforeach()
-  foreach(_compiled_owner IN LISTS _selected_native_targets)
-    target_include_directories("${_compiled_owner}" PRIVATE
-      "${CMAKE_BINARY_DIR}"
-      "${NUTTX_PLATFORM_GENERATION_DIR}"
-      "${NUTTX_DIR}"
-      "${NUTTX_DIR}/drivers/typed/platform")
+  if(TARGET drivers)
+    target_include_directories(drivers PRIVATE
+      "${CMAKE_BINARY_DIR}/include"
+      "${NUTTX_DIR}/include"
+      "${NUTTX_DIR}/fs")
+  endif()
+  if(TARGET arch)
+    target_sources(arch PRIVATE "${_description}")
+    set_source_files_properties("${_description}" TARGET_DIRECTORY arch PROPERTIES
+      COMPILE_OPTIONS "-Wall;-Wextra;-Werror")
+  endif()
+
+  # Force static-archive extraction of platform_description.c and all
+  # self-registered OS_SYS_INIT / OS_DRIVER_DEFINE descriptors.
+  set(_auto_reg_sources ${_selected_native_sources})
+  if(TARGET drivers)
+    _nuttx_module_target_sources(_drv_sources _drv_unknown drivers)
+    list(APPEND _auto_reg_sources ${_drv_sources})
+  endif()
+  list(REMOVE_DUPLICATES _auto_reg_sources)
+  set(_auto_reg_link_opts "-Wl,-u,g_os_platform_boot_desc")
+  foreach(_src IN LISTS _auto_reg_sources)
+    if(EXISTS "${_src}" AND _src MATCHES "\\.[cC]$")
+      file(STRINGS "${_src}" _reg_lines
+           REGEX "^[ \t]*OS_(SYS_INIT|DRIVER_DEFINE)[ \t]*\\([ \t]*[A-Za-z_][A-Za-z0-9_]*")
+      foreach(_line IN LISTS _reg_lines)
+        if(_line MATCHES "^[ \t]*OS_SYS_INIT[ \t]*\\([ \t]*([A-Za-z_][A-Za-z0-9_]*)")
+          list(APPEND _auto_reg_link_opts "-Wl,-u,__os_init_entry_${CMAKE_MATCH_1}")
+        elseif(_line MATCHES "^[ \t]*OS_DRIVER_DEFINE[ \t]*\\([ \t]*([A-Za-z_][A-Za-z0-9_]*)")
+          list(APPEND _auto_reg_link_opts "-Wl,-u,__os_driver_desc_${CMAKE_MATCH_1}")
+        endif()
+      endforeach()
+    endif()
   endforeach()
-  set_source_files_properties("${_registration}" "${_description}"
-    "${_profile_source}" "${_product_extension}"
-    PROPERTIES OBJECT_DEPENDS "${_manifest}")
-  target_sources(nuttx PRIVATE "${_registration}" "${_description}"
-    "${_profile_source}" "${_typed_projection}" "${_product_extension}")
+  if(_auto_reg_link_opts)
+    list(REMOVE_DUPLICATES _auto_reg_link_opts)
+    target_link_options(nuttx PRIVATE ${_auto_reg_link_opts})
+  endif()
 endfunction()

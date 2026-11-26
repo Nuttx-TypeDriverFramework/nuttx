@@ -38,9 +38,6 @@
 #include "driver/driver.h"
 #include "inode/inode.h"
 #include "vfs/vfs.h"
-#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
-#include "driver/fs_typed_storage.h"
-#endif
 
 /****************************************************************************
  * Pre-processor Definitions
@@ -298,10 +295,6 @@ int nx_mount(FAR const char *source, FAR const char *target,
   struct inode_search_s desc;
 #endif
   FAR void *fshandle = NULL;
-#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
-  struct fs_typed_storage *typed_storage = NULL;
-  bool typed_reserved = false;
-#endif
   int ret;
 
   /* Verify required pointer arguments */
@@ -310,29 +303,6 @@ int nx_mount(FAR const char *source, FAR const char *target,
 
   /* Find the specified filesystem. Try the block driver filesystems first */
 
-#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
-  if (source != NULL && source[0] != '\0' &&
-      os_typed_registry_path_reserved(source))
-    {
-      ret = fs_typed_storage_acquire(source, filesystemtype, mountflags,
-                                     &typed_storage);
-      if (ret < 0)
-        {
-          goto errout;
-        }
-
-      drvr_inode = fs_typed_storage_inode(typed_storage);
-#ifdef BDFS_SUPPORT
-      mops = mount_findfs(g_bdfsmap, filesystemtype);
-#endif
-      if (mops == NULL)
-        {
-          ret = -ENODEV;
-          goto errout_with_inode;
-        }
-    }
-  else
-#endif
   if (source != NULL && source[0] != '\0' &&
       find_blockdriver(source, mountflags, &drvr_inode) >= 0)
     {
@@ -429,24 +399,6 @@ int nx_mount(FAR const char *source, FAR const char *target,
     }
 #endif
 
-#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
-  if (typed_storage != NULL)
-    {
-      if (mountpt_inode == NULL)
-        {
-          ret = inode_reserve(target, 0777, &mountpt_inode);
-          if (ret < 0)
-            {
-              goto errout_with_lock;
-            }
-
-          typed_reserved = true;
-        }
-
-      INODE_SET_TYPED_MOUNT_BUSY(mountpt_inode);
-    }
-#endif
-
   /* Bind the block driver to an instance of the file system.  The file
    * system returns a reference to some opaque, fs-dependent structure
    * that encapsulates this binding.
@@ -503,13 +455,6 @@ int nx_mount(FAR const char *source, FAR const char *target,
       goto errout_with_lock;
     }
 
-#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
-  if (typed_storage != NULL)
-    {
-      fs_typed_storage_bound(typed_storage, fshandle);
-    }
-#endif
-
   /* Insert a dummy node -- we need to hold the inode semaphore
    * to do this because we will have a momentarily bad structure.
    * NOTE that the new inode will be created with an initial reference
@@ -542,12 +487,6 @@ int nx_mount(FAR const char *source, FAR const char *target,
 
   mountpt_inode->u.i_mops  = mops;
   mountpt_inode->i_private = fshandle;
-#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
-  if (typed_storage != NULL)
-    {
-      fs_typed_storage_published(typed_storage, mountpt_inode);
-    }
-#endif
   inode_unlock();
 
   /* We can release our reference to the blkdrver_inode, if the filesystem
@@ -561,9 +500,6 @@ int nx_mount(FAR const char *source, FAR const char *target,
   if (drvr_inode != NULL)
 #endif
     {
-#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
-      if (typed_storage == NULL)
-#endif
       inode_release(drvr_inode);
     }
 #endif
@@ -579,51 +515,12 @@ int nx_mount(FAR const char *source, FAR const char *target,
   /* A lot of goto's!  But they make the error handling much simpler */
 
 errout_with_bind:
-#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
-  if (typed_storage != NULL)
-    {
-      FAR struct inode *returned = NULL;
-      int bind_error = ret;
-      int cleanup_error;
-      inode_unlock();
-      cleanup_error = fs_typed_storage_prepare_unmount(typed_storage, 0);
-      if (cleanup_error == 0 && mops->unbind != NULL)
-        {
-          cleanup_error = mops->unbind(fshandle, &returned, 0);
-          if (cleanup_error == 0)
-            {
-              fs_typed_storage_unbound(typed_storage);
-              if (returned != NULL)
-                {
-                  inode_release(returned);
-                }
-            }
-        }
-
-      inode_lock();
-      ret = bind_error;
-      goto errout_with_lock;
-    }
-#endif
   if (mops->unbind != NULL)
     {
       mops->unbind(fshandle, &drvr_inode, 0);
     }
 
 errout_with_lock:
-#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
-  if (typed_reserved)
-    {
-      inode_remove(target);
-      inode_release(mountpt_inode);
-    }
-  else if (typed_storage != NULL && mountpt_inode != NULL &&
-           INODE_IS_TYPE(mountpt_inode,
-                         FSNODEFLAG_TYPE_TYPED_MOUNT_BUSY))
-    {
-      INODE_SET_TYPE(mountpt_inode, FSNODEFLAG_TYPE_PSEUDODIR);
-    }
-#endif
   inode_unlock();
 #ifndef CONFIG_DISABLE_PSEUDOFS_OPERATIONS
   RELEASE_SEARCH(&desc);
@@ -633,13 +530,6 @@ errout_with_inode:
 #if defined(BDFS_SUPPORT) || defined(MDFS_SUPPORT)
   if (drvr_inode != NULL)
     {
-#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
-      if (typed_storage != NULL)
-        {
-          fs_typed_storage_cleanup(typed_storage);
-          goto errout;
-        }
-#endif
       inode_release(drvr_inode);
     }
 #endif

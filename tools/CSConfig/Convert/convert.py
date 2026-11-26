@@ -850,7 +850,7 @@ def main():
             sys.exit("Upstream synchronization requires nuttx/Kconfig in the merged source checkout")
         before = {p: (len(rows), {a["text"] for _, k, a in rows if k in ("config", "menuconfig")}) for p, rows in parsed.items()}
         try:
-            excluded = project(parsed, scope, declarations, expression(["n"]))
+            excluded = project(parsed, scope, declarations, expression)
         except ValueError as exc:
             sys.exit(str(exc))
         for p in sorted(excluded):

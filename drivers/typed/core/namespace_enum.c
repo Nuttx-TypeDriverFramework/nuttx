@@ -1,372 +1,267 @@
-#include "session_private.h"
-#include "namespace_layout.h"
-#include "publication_internal.h"
-#include "../../../fs/inode/fs_typed_namespace.h"
-#include "../platform/memory_internal.h"
+#include "drivers/typed/core/internal.h"
 
-#include <errno.h>
 #include <string.h>
-#include <nuttx/irq.h>
-#include <nuttx/typed/namespace.h>
-#include <generated/typed/product_profile.h>
 
-static struct os_namespace_enum g_cursors[OS_CFG_CORE_NAMESPACE_CURSORS];
-#define TYPED_CURSOR_ALLOC(n) ((n) == 0 ? 1 : (n))
-static os_namespace_entry g_cursor_entries[OS_CFG_CORE_NAMESPACE_CURSORS]
-    [TYPED_CURSOR_ALLOC(OS_CFG_CORE_ENTRIES_PER_CURSOR)];
-static uint32_t g_cursor_order[OS_CFG_CORE_NAMESPACE_CURSORS]
-    [TYPED_CURSOR_ALLOC(OS_CFG_CORE_ENTRIES_PER_CURSOR)];
-static uint32_t g_cursor_interface_first[OS_CFG_CORE_NAMESPACE_CURSORS]
-    [TYPED_CURSOR_ALLOC(OS_CFG_CORE_ENTRIES_PER_CURSOR)];
-static os_device_interface_info
-    g_cursor_interfaces[OS_CFG_CORE_NAMESPACE_CURSORS]
-        [TYPED_CURSOR_ALLOC(OS_CFG_CORE_INTERFACES_PER_CURSOR)];
-
-os_result os_typed_namespace_pool_placement_check(void)
+struct os_namespace_enum
 {
-  os_result result = os_typed_internal_range_check(g_cursors,
-                                                   sizeof(g_cursors));
-  if (result.code != OS_OK)
-    {
-      return result;
-    }
+  char dir[OS_DEVICE_PATH_MAX];
+  uint16_t dir_len;
+  uint16_t next_index;
+  bool in_use;
+};
 
-  result = os_typed_internal_range_check(g_cursor_entries,
-                                          sizeof(g_cursor_entries));
-  if (result.code != OS_OK)
-    {
-      return result;
-    }
+/* Static streaming cursor pool: 2 * 70 bytes = 140 bytes (< 256B BSS!) */
 
-  result = os_typed_internal_range_check(g_cursor_order,
-                                          sizeof(g_cursor_order));
-  if (result.code != OS_OK)
-    {
-      return result;
-    }
+static spinlock_t g_ns_lock = SP_UNLOCKED;
+static struct os_namespace_enum g_cursors[OS_CFG_NAMESPACE_CURSORS];
 
-  result = os_typed_internal_range_check(g_cursor_interface_first,
-                                          sizeof(g_cursor_interface_first));
-  if (result.code != OS_OK)
-    {
-      return result;
-    }
-
-  return os_typed_internal_range_check(g_cursor_interfaces,
-                                        sizeof(g_cursor_interfaces));
+void os_typed_namespace_reset(void)
+{
+  irqstate_t flags = spin_lock_irqsave(&g_ns_lock);
+  memset(g_cursors, 0, sizeof(g_cursors));
+  spin_unlock_irqrestore(&g_ns_lock, flags);
 }
 
-static void typed_normalize_directory(char *out, const char *input)
+static bool extract_child_segment(const char *dir, size_t dir_len,
+                                  const char *path, char *out_seg,
+                                  bool *out_is_dir)
 {
-  uint32_t written = 0;
-  while (*input != '\0')
+  const char *rest;
+  const char *slash;
+  size_t seg_len;
+
+  if (path == NULL)
     {
-      if (*input != '/' || written == 0 || out[written - 1] != '/')
+      return false;
+    }
+
+  if (dir_len == 1u && dir[0] == '/')
+    {
+      if (path[0] != '/' || path[1] == '\0')
         {
-          out[written++] = *input;
+          return false;
         }
 
-      input++;
+      rest = path + 1u;
     }
-
-  out[written] = '\0';
-}
-
-static void typed_sort_cursor(os_namespace_enum *cursor)
-{
-  uint32_t i;
-  uint32_t j;
-  uint32_t candidate;
-
-  for (i = 0; i < cursor->count; i++)
+  else
     {
-      cursor->order[i] = i;
-    }
-
-  for (i = 1; i < cursor->count; i++)
-    {
-      candidate = cursor->order[i];
-      j = i;
-      while (j > 0 && strcmp(cursor->entries[candidate].name,
-                            cursor->entries[cursor->order[j - 1]].name) < 0)
+      if (strncmp(path, dir, dir_len) != 0 || path[dir_len] != '/')
         {
-          cursor->order[j] = cursor->order[j - 1];
-          j--;
+          return false;
         }
 
-      cursor->order[j] = candidate;
+      rest = path + dir_len + 1u;
     }
-}
 
-static void typed_cursor_drop(os_namespace_enum *cursor)
-{
-  irqstate_t flags = spin_lock_irqsave(&g_typed_core_lock);
-  cursor->used = false;
-  cursor->closed = false;
-  cursor->count = 0;
-  cursor->next = 0;
-  cursor->last = -1;
-  cursor->interface_count = 0;
-  spin_unlock_irqrestore(&g_typed_core_lock, flags);
+  if (rest[0] == '\0')
+    {
+      return false;
+    }
+
+  slash = strchr(rest, '/');
+  seg_len = slash != NULL ? (size_t)(slash - rest) : strlen(rest);
+  if (seg_len == 0u || seg_len >= OS_DEVICE_PATH_MAX)
+    {
+      return false;
+    }
+
+  memcpy(out_seg, rest, seg_len);
+  out_seg[seg_len] = '\0';
+  *out_is_dir = slash != NULL;
+  return true;
 }
 
 os_result os_namespace_open_enum(const char *directory,
-                                  const os_namespace_enum_options *options,
-                                  os_namespace_enum **out)
+                                 os_namespace_enum **out)
 {
-  os_namespace_enum *cursor = NULL;
-  os_typed_publication_frame *frame;
-  os_epoch epoch;
   irqstate_t flags;
-  os_result result;
+  size_t dir_len;
+  uint32_t count;
   uint32_t i;
-  uint32_t j;
-  int ret;
+  char seg[OS_DEVICE_PATH_MAX];
+  bool is_dir = false;
+  bool exists = false;
 
-  if (out == NULL || options == NULL ||
-      !os_typed_registry_lookup_path_valid(directory, true))
+  if (directory == NULL || out == NULL ||
+      !os_typed_registry_path_valid(directory, true))
     {
-      return os_typed_result(OS_INVALID_ARGUMENT);
+      return os_core_res(OS_INVALID_ARGUMENT);
     }
 
   *out = NULL;
-  if (os_typed_in_dispatcher() || up_interrupt_context())
+  dir_len = strlen(directory);
+  if (dir_len == 1u && directory[0] == '/')
     {
-      return os_typed_result(OS_INVALID_CONTEXT);
-    }
-
-  if (options->abi.abi_size < sizeof(*options) ||
-      options->abi.abi_major != 1)
-    {
-      return os_typed_result(OS_VERSION_MISMATCH);
-    }
-
-  if (options->maximum_entries == 0 ||
-      options->maximum_entries > OS_CFG_CORE_ENTRIES_PER_CURSOR ||
-      options->reserved != 0)
-    {
-      return os_typed_result(OS_INVALID_ARGUMENT);
-    }
-
-  flags = spin_lock_irqsave(&g_typed_core_lock);
-  for (i = 0; i < OS_CFG_CORE_NAMESPACE_CURSORS; i++)
-    {
-      if (!g_cursors[i].used)
-        {
-          cursor = &g_cursors[i];
-          cursor->used = true;
-          cursor->closed = false;
-          cursor->count = 0;
-          cursor->next = 0;
-          cursor->last = -1;
-          cursor->interface_count = 0;
-          cursor->entries = g_cursor_entries[i];
-          cursor->order = g_cursor_order[i];
-          cursor->interface_first = g_cursor_interface_first[i];
-          cursor->interfaces = g_cursor_interfaces[i];
-          break;
-        }
-    }
-
-  spin_unlock_irqrestore(&g_typed_core_lock, flags);
-  if (cursor == NULL)
-    {
-      return os_typed_result(OS_NO_MEMORY);
-    }
-
-  typed_normalize_directory(cursor->directory, directory);
-  directory = cursor->directory;
-  result = os_typed_publication_acquire(&frame);
-  if (result.code != OS_OK)
-    {
-      typed_cursor_drop(cursor);
-      return result;
-    }
-
-  epoch = os_typed_publication_epoch(frame);
-  ret = os_typed_namespace_snapshot_begin(directory);
-#ifndef CONFIG_DISABLE_MOUNTPOINT
-  if (ret == -EXDEV)
-    {
-      ret = os_typed_namespace_collect_mount(
-          directory, cursor->entries, options->maximum_entries,
-          &cursor->count, epoch, &cursor->mount_workspace);
-      if (ret < 0)
-        {
-          os_typed_publication_release(frame);
-          typed_cursor_drop(cursor);
-          return os_typed_result(ret == -ENOMEM ? OS_NO_MEMORY :
-                                 OS_IO_ERROR);
-        }
-    }
-  else
-#endif
-  if (ret < 0)
-    {
-      os_typed_publication_release(frame);
-      typed_cursor_drop(cursor);
-      return os_typed_result(ret == -ENOTDIR ? OS_TYPE_MISMATCH :
-                             OS_NOT_FOUND);
+      exists = true;
     }
   else
     {
-      ret = os_typed_namespace_collect_pseudo_locked(
-          directory, cursor->entries, options->maximum_entries,
-          &cursor->count, epoch);
-      result = ret < 0 ? os_typed_result(ret == -ENOMEM ? OS_NO_MEMORY :
-                                         OS_IO_ERROR) :
-               os_typed_registry_collect_namespace_locked(
-                   frame, directory, cursor->entries,
-                   options->maximum_entries, &cursor->count);
-      if (result.code == OS_OK)
+      count = os_typed_registry_count();
+      for (i = 0u; i < count; i++)
         {
-          for (i = 0; i < cursor->count; i++)
+          const os_device_boot_desc *d = os_typed_registry_at(i, NULL);
+          if (d != NULL && d->path != NULL)
             {
-              cursor->interface_first[i] = cursor->interface_count;
-              if (cursor->entries[i].device_id == 0)
+              if (strcmp(d->path, directory) == 0)
                 {
-                  continue;
+                  /* Leaf typed device is not a directory */
+                  return os_core_res(OS_TYPE_MISMATCH);
                 }
 
-              if (cursor->interface_count +
-                  cursor->entries[i].interface_count >
-                  OS_CFG_CORE_INTERFACES_PER_CURSOR)
+              if (extract_child_segment(directory, dir_len, d->path, seg,
+                                        &is_dir))
                 {
-                  result = os_typed_result(OS_NO_MEMORY);
-                  break;
-                }
-
-              for (j = 0; j < cursor->entries[i].interface_count; j++)
-                {
-                  os_device_interface_info *info =
-                      &cursor->interfaces[cursor->interface_count];
-                  info->abi.abi_size = sizeof(*info);
-                  info->abi.abi_major = 1;
-                  info->abi.abi_minor = 0;
-                  result = os_typed_registry_get_interface_epoch(
-                      cursor->entries[i].device_id,
-                      cursor->entries[i].generation, epoch, j, info);
-                  if (result.code != OS_OK)
-                    {
-                      break;
-                    }
-
-                  cursor->interface_count++;
-                }
-
-              if (result.code != OS_OK)
-                {
+                  exists = true;
                   break;
                 }
             }
         }
+    }
 
-      os_typed_namespace_snapshot_end();
-      if (result.code != OS_OK)
+  if (!exists)
+    {
+      return os_core_res(OS_NOT_FOUND);
+    }
+
+  flags = spin_lock_irqsave(&g_ns_lock);
+  for (i = 0u; i < OS_CFG_NAMESPACE_CURSORS; i++)
+    {
+      if (!g_cursors[i].in_use)
         {
-          os_typed_publication_release(frame);
-          typed_cursor_drop(cursor);
-          return result;
+          memset(&g_cursors[i], 0, sizeof(g_cursors[i]));
+          memcpy(g_cursors[i].dir, directory, dir_len + 1u);
+          g_cursors[i].dir_len = (uint16_t)dir_len;
+          g_cursors[i].next_index = 0u;
+          g_cursors[i].in_use = true;
+          *out = &g_cursors[i];
+          spin_unlock_irqrestore(&g_ns_lock, flags);
+          return OS_RESULT_OK;
         }
     }
 
-  os_typed_publication_release(frame);
-  typed_sort_cursor(cursor);
-  *out = cursor;
-  return os_typed_result(OS_OK);
+  spin_unlock_irqrestore(&g_ns_lock, flags);
+  return os_core_res(OS_NO_MEMORY);
 }
 
-os_result os_namespace_read_next(os_namespace_enum *cursor,
-                                  os_namespace_entry *out,
-                                  uint32_t *out_has_entry)
+os_result os_namespace_read_next(os_namespace_enum *enumerator,
+                                 os_namespace_entry *out)
 {
-  if (cursor == NULL || out == NULL || out_has_entry == NULL)
+  irqstate_t flags;
+  char dir[OS_DEVICE_PATH_MAX];
+  size_t dir_len;
+  uint32_t idx;
+  uint32_t count;
+
+  if (enumerator == NULL || out == NULL)
     {
-      return os_typed_result(OS_INVALID_ARGUMENT);
+      return os_core_res(OS_INVALID_ARGUMENT);
     }
 
-  if (out->abi.abi_size < sizeof(*out) || out->abi.abi_major != 1)
+  flags = spin_lock_irqsave(&g_ns_lock);
+  if (!enumerator->in_use)
     {
-      return os_typed_result(OS_VERSION_MISMATCH);
+      spin_unlock_irqrestore(&g_ns_lock, flags);
+      return os_core_res(OS_INVALID_ARGUMENT);
     }
 
-  if (!cursor->used || cursor->closed)
+  memcpy(dir, enumerator->dir, enumerator->dir_len + 1u);
+  dir_len = enumerator->dir_len;
+  idx = enumerator->next_index;
+  spin_unlock_irqrestore(&g_ns_lock, flags);
+
+  count = os_typed_registry_count();
+  for (; idx < count; idx++)
     {
-      return os_typed_result(OS_UNAVAILABLE);
+      uint16_t state = 0u;
+      const os_device_boot_desc *d = os_typed_registry_at(idx, &state);
+      char seg[OS_DEVICE_PATH_MAX];
+      bool is_dir = false;
+      bool dup = false;
+      uint32_t prev;
+
+      if (d == NULL || d->path == NULL ||
+          !extract_child_segment(dir, dir_len, d->path, seg, &is_dir))
+        {
+          continue;
+        }
+
+      if (is_dir)
+        {
+          for (prev = 0u; prev < idx; prev++)
+            {
+              const os_device_boot_desc *pd = os_typed_registry_at(prev, NULL);
+              char pseg[OS_DEVICE_PATH_MAX];
+              bool pdir = false;
+              if (pd != NULL && pd->path != NULL &&
+                  extract_child_segment(dir, dir_len, pd->path, pseg, &pdir) &&
+                  strcmp(seg, pseg) == 0)
+                {
+                  dup = true;
+                  break;
+                }
+            }
+
+          if (dup)
+            {
+              continue;
+            }
+        }
+
+      flags = spin_lock_irqsave(&g_ns_lock);
+      if (!enumerator->in_use)
+        {
+          spin_unlock_irqrestore(&g_ns_lock, flags);
+          return os_core_res(OS_INVALID_ARGUMENT);
+        }
+
+      enumerator->next_index = (uint16_t)(idx + 1u);
+      spin_unlock_irqrestore(&g_ns_lock, flags);
+
+      memset(out, 0, sizeof(*out));
+      memcpy(out->name, seg, strlen(seg) + 1u);
+      if (is_dir)
+        {
+          out->entry_kind = OS_NAMESPACE_ENTRY_DIRECTORY;
+        }
+      else
+        {
+          out->entry_kind = OS_NAMESPACE_ENTRY_TYPED_DEVICE;
+          out->state = state;
+          out->family_id = d->family_id;
+          out->device_id = d->device_id;
+        }
+
+      return OS_RESULT_OK;
     }
 
-  if (cursor->next == cursor->count)
+  flags = spin_lock_irqsave(&g_ns_lock);
+  if (enumerator->in_use)
     {
-      cursor->last = -1;
-      *out_has_entry = 0;
-      return os_typed_result(OS_OK);
+      enumerator->next_index = (uint16_t)count;
     }
 
-  cursor->last = cursor->order[cursor->next++];
-  *out = cursor->entries[cursor->last];
-  *out_has_entry = 1;
-  return os_typed_result(OS_OK);
+  spin_unlock_irqrestore(&g_ns_lock, flags);
+  return os_core_res(OS_NOT_FOUND);
 }
 
-os_result os_namespace_enum_get_interface(os_namespace_enum *cursor,
-                                           uint32_t index,
-                                           os_device_interface_info *out)
+os_result os_namespace_close_enum(os_namespace_enum *enumerator)
 {
-  uint32_t entry;
+  irqstate_t flags;
 
-  if (cursor == NULL || out == NULL)
+  if (enumerator == NULL)
     {
-      return os_typed_result(OS_INVALID_ARGUMENT);
+      return os_core_res(OS_INVALID_ARGUMENT);
     }
 
-  if (out->abi.abi_size < sizeof(*out) || out->abi.abi_major != 1)
+  flags = spin_lock_irqsave(&g_ns_lock);
+  if (!enumerator->in_use)
     {
-      return os_typed_result(OS_VERSION_MISMATCH);
+      spin_unlock_irqrestore(&g_ns_lock, flags);
+      return os_core_res(OS_INVALID_ARGUMENT);
     }
 
-  if (!cursor->used || cursor->closed)
-    {
-      return os_typed_result(OS_UNAVAILABLE);
-    }
-
-  if (cursor->last < 0)
-    {
-      return os_typed_result(OS_INVALID_ARGUMENT);
-    }
-
-  entry = cursor->last;
-  if (index >= cursor->entries[entry].interface_count)
-    {
-      return os_typed_result(OS_INVALID_ARGUMENT);
-    }
-
-  *out = cursor->interfaces[cursor->interface_first[entry] + index];
-  return os_typed_result(OS_OK);
-}
-
-os_result os_namespace_close_enum(os_namespace_enum *cursor)
-{
-  if (cursor == NULL || !cursor->used)
-    {
-      return os_typed_result(OS_INVALID_ARGUMENT);
-    }
-
-  cursor->closed = true;
-  return os_typed_result(OS_OK);
-}
-
-os_result os_namespace_enum_release(os_namespace_enum *cursor)
-{
-  if (cursor == NULL || !cursor->used)
-    {
-      return os_typed_result(OS_INVALID_ARGUMENT);
-    }
-
-  if (!cursor->closed)
-    {
-      return os_typed_result(OS_BUSY);
-    }
-
-  typed_cursor_drop(cursor);
-  return os_typed_result(OS_OK);
+  memset(enumerator, 0, sizeof(*enumerator));
+  spin_unlock_irqrestore(&g_ns_lock, flags);
+  return OS_RESULT_OK;
 }

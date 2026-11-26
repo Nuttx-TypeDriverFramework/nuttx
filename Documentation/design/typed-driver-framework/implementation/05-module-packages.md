@@ -8,14 +8,14 @@ Contract version：1.0。设计候选，未实施、构建或测试。模块是�
 
 本次交付为核心framework、Host配置及生成器、模块SDK与树外接入、通用FS/socket/console内部桥、唯一首目标`ics-stm32h723zg`所需arch/SoC/board支持。历史驱动和其它芯片以后按实际需求迁移；不承诺将全部旧drivers/arch/boards适配，不以全历史文件或所有defconfig数量作为验收分母。W25Qxx/NorBlock用于完整树外包接入参考，选用时按本文及03迁移其native实现；不能假称已实现，也不要求批量迁其它型号。
 
-所有新增厂商 SoC/BSP 包在各自已 pin 固件库版本下提供私有 typed 配置到 native 初始化字段的确定投影；字段名称、层级和枚举语义尽量与该库一致，差异在包内说明且验证。包输入仍归既有专业 schema/单一 `.def` 与 Board C# 事实 owner，不增一份人工映射表；Host P6 从同一已验证图生成 canonical C/DTB 和受控的厂商 C 初始化器。对只有配置表或函数参数的厂商库照其真实形式接入，不要求仿造 HAL struct。模块版本 pin 变更后重新检查字段映射与目标编译，公共 API 不按厂商扩字段。见[Host §1.1](../tooling/01-host-platform-config-compiler.md#11-厂商配置字段对齐与单源生成)。
+所有新增厂商 SoC/BSP 包在各自已 pin 固件库版本下提供私有 typed 配置到 native 初始化字段的确定投影；字段名称、层级和枚举语义尽量与该库一致，差异在包内说明且验证。包输入仍归既有专业 schema/分层 C# 设备树 与 Board C# 事实 owner，不增一份人工映射表；Host P6 从同一已验证图生成 canonical C/DTB 和受控的厂商 C 初始化器。对只有配置表或函数参数的厂商库照其真实形式接入，不要求仿造 HAL struct。模块版本 pin 变更后重新检查字段映射与目标编译，公共 API 不按厂商扩字段。见[Host §1.1](../tooling/01-host-platform-config-compiler.md#11-厂商配置字段对齐与单源生成)。
 
 | 模块种类 | 放置与职责 | 依赖/裁剪规则 |
 |---|---|---|
 | kernel/core | 核心仓`kernel/ sched/ mm/ libs/ include/`及`drivers/typed/core,providers,platform`等实际既有/拟议目录 | 调度、内存、ABI、registry/request为基础必需；同一发行模块可以含多个内部目录，不为每个.c造包；不可任意卸载 |
 | arch CPU | 核心仓所选`arch/arm/src/common`及Cortex-M公共启动/异常/IRQ/ABI支持 | 首目标只选真实依赖；公共CPU代码不随旧boards删除；硬件无关接口不绑定H723 |
-| SoC support | 树外`modules/soc/st/stm32/h7/`，含native、Host binding、schema与包配置 | STM32H723所需寄存器/HAL/provider/backend实现；依赖arch和SDK，不能复制framework DMA/cache/policy |
-| board | 树外`modules/boards/ics/ics-stm32h723zg/` | 唯一板包，连接、启动胶水、clock/pin/linker/内存事实及其配置；依赖SoC；每个固件恰好一个Board |
+| SoC support | 树外`modules/ST/soc/stm32/h7/`，含native、Host binding、schema与包配置 | STM32H723所需寄存器/HAL/provider/backend实现；依赖arch和SDK，不能复制framework DMA/cache/policy |
+| board | 树外`modules/ICS/boards/ics-stm32h723zg/` | 唯一板包，连接、启动胶水、clock/pin/linker/内存事实及其配置；依赖SoC；每个固件恰好一个Board |
 | driver | 树外`modules/drivers/w25qxx/`、`nor-block/`及以后按需包 | 依赖SDK和声明的parent接口角色；独立于特定board/厂商HAL；选中才链接及分配资源 |
 | filesystem/network | 核心仓现有`fs/ net/`可作为可选静态模块，树外扩展同协议 | FS算法/网络栈和普通file/socket保持；启用storage时必须包含03私有桥，不把树外化变为硬件FD兼容借口 |
 | services | 核心`drivers/typed/services/`或树外服务包 | console/storage manager等按启用服务选入；core04永久服务注册与固定生命周期不变 |
@@ -41,7 +41,7 @@ nuttx_sdk_register_module(
   SOURCE_DIR <absolute-package-source> NATIVE_TARGET <namespaced-native-target>
   DEPENDS <module-targets...>
   [HOST_PROJECT <absolute-csproj>] [SCHEMA_DIR <absolute-schema-dir>]
-  [HOST_SHAPE_SOURCE <canonical-absolute-SoC-.def>]
+  [DEVICE_TREE_ROOT <canonical-absolute-SoC-device-tree-directory>]
   [KCONFIG <absolute-Kconfig>]
   [SOC_SELECTION_KCONFIG <absolute-file>] [SOC_ALIAS_KCONFIG <absolute-file>]
   [SOC_SELECTION_SYMBOL <Kconfig-symbol>]
@@ -68,7 +68,7 @@ helper先按[Host §4](../tooling/01-host-platform-config-compiler.md)编译/单
 
 所有模块字段由包作者的唯一module声明源生成Config调用与manifest投影，不由target名字猜package名字。VERSION为该包发行版本，PACKAGE_CONFIG为当前Config的真实绝对路径；SOURCE_DIR及其余目录经REAL_PATH归一并记录原安装prefix。SDK_ABI/SCHEMA_ABI为包声明需要的兼容major，精确版本/能力由同源catalog声明核对。module identity是TARGET，native identity是NATIVE_TARGET；重复identity只有version、canonical Config/source与ABI及全部已声明元数据（包括三个Kconfig路径和显式SOC_SELECTION_SYMBOL）相等才幂等，否则拒绝。子构建使用记录的Config路径重新加载，不重新宽搜索其它checkout；native目标在单固件子构建内唯一，不让同源码从核心和树外各编一次。
 
-`B1-CATALOG`固定上述**唯一作者输入**为随包版本发布的`module.json` v1。包发布工具只从它生成Package Config中的`nuttx_sdk_register_module(...)`、selected manifest投影、Host typed包索引及C注册glue输入；作者不得另写一份同义CMake参数。B0登记函数新增`METADATA <canonical-absolute-module.json>`，与全部原字段一起参与重复注册相等性、父/子pin核对及configure依赖。声明中的路径相对包根，生成build-tree/install-tree Config时分别解析并由B0 REAL_PATH核实；`PACKAGE_CONFIG`由实际生成Config确定，不作为可移植JSON输入。顶层键精确为`formatVersion:1,target,kind,version,sdkAbi,schemaAbi,sourceDir,nativeTarget,depends[],hostProject?,schemaDir,kconfig?,bindings[]`；`depends[]`元素只接受上述对象形式，空数组合法；当前尚未发布包无需旧格式兼容。SOC必需附`socSelectionKconfig,socAliasKconfig,socSelectionSymbol,socSourceRoot,socIncludeRoot,archId,chipId,hostShapeSource`，其中`hostShapeSource`是包相对唯一`.def`路径；BOARD必需附`boardConfigRoot,linkerDir,toolchainFile`，必需性和唯一SOC依赖仍按本节。publisher从该SoC字段生成Config调用的`HOST_SHAPE_SOURCE`正规化绝对路径，登记函数与`METADATA`指向的同版JSON核相等，并纳入重复注册、父/子pin和configure依赖；Host compiler importer读取同一个已pin路径，并生成供SoC/Board程序集使用的封闭typed descriptor数据，不把路径/字符串lookup暴露为普通authoring SDK API。缺字段、路径不存在、越出包根或两处不一致则在声明前拒绝，不允许第二条shape路径。每个`bindings[]`项固定`bindingId:u32,familyId:u32,bindingRole:u32,optionKind:u32,schemaMajor:u16,schemaMinor:u16,inputRoot:{namespaceBindingId:u32,recordId:u32},parentFamilyId:u32,parentBindingRole:u32,parentConnectionRole:<generated Host token|null>,connectionRecord:<SourceKey|null>,adapterHeader:<package-relative path>,adapterSymbol:<C identifier>,adapterSignature:<BSP_FIXED_V1|EXTERNAL_PARENT_OPTIONS_V1>,kconfigSymbol:<symbol|null>,capacityRoots:SourceKey[]`。这些只登记身份、来源、连接和编入条件；专业能力、单位、几何、寄存器、预算字段只在包的专业schema/native事实源写一次。`adapterHeader`中的真实C prototype是唯一签名，生成glue按声明的封闭调用形态直接引用，编译/链接核对；不能把JSON字符串当运行函数指针。
+`B1-CATALOG`固定上述**唯一作者输入**为随包版本发布的`module.json` v1。包发布工具只从它生成Package Config中的`nuttx_sdk_register_module(...)`、selected manifest投影、Host typed包索引及C注册glue输入；作者不得另写一份同义CMake参数。B0登记函数新增`METADATA <canonical-absolute-module.json>`，与全部原字段一起参与重复注册相等性、父/子pin核对及configure依赖。声明中的路径相对包根，生成build-tree/install-tree Config时分别解析并由B0 REAL_PATH核实；`PACKAGE_CONFIG`由实际生成Config确定，不作为可移植JSON输入。顶层键精确为`formatVersion:1,target,kind,version,sdkAbi,schemaAbi,sourceDir,nativeTarget,depends[],hostProject?,schemaDir,kconfig?,bindings[]`；`depends[]`元素只接受上述对象形式，空数组合法；当前尚未发布包无需旧格式兼容。SOC必需附`socSelectionKconfig,socAliasKconfig,socSelectionSymbol,socSourceRoot,socIncludeRoot,archId,chipId,deviceTreeRoot`，其中`deviceTreeRoot`是包相对 C# 设备树目录；BOARD必需附`boardConfigRoot,linkerDir,toolchainFile`，必需性和唯一SOC依赖仍按本节。publisher从该SoC字段生成Config调用的`DEVICE_TREE_ROOT`正规化绝对路径，登记函数与`METADATA`指向的同版JSON核相等，并纳入重复注册、父/子pin和configure依赖；Host compiler importer读取同一个已pin路径，并生成供SoC/Board程序集使用的封闭typed descriptor数据，不把路径/字符串lookup暴露为普通authoring SDK API。缺字段、路径不存在、越出包根或两处不一致则在声明前拒绝，不允许第二条shape路径。每个`bindings[]`项固定`bindingId:u32,familyId:u32,bindingRole:u32,optionKind:u32,schemaMajor:u16,schemaMinor:u16,inputRoot:{namespaceBindingId:u32,recordId:u32},parentFamilyId:u32,parentBindingRole:u32,parentConnectionRole:<generated Host token|null>,connectionRecord:<SourceKey|null>,adapterHeader:<package-relative path>,adapterSymbol:<C identifier>,adapterSignature:<BSP_FIXED_V1|EXTERNAL_PARENT_OPTIONS_V1>,kconfigSymbol:<symbol|null>,capacityRoots:SourceKey[]`。这些只登记身份、来源、连接和编入条件；专业能力、单位、几何、寄存器、预算字段只在包的专业schema/native事实源写一次。`adapterHeader`中的真实C prototype是唯一签名，生成glue按声明的封闭调用形态直接引用，编译/链接核对；不能把JSON字符串当运行函数指针。
 
 `bindings[]`仅另允许可选`executionRoute:"FORWARDED"`：省略表示原物理route；显式值只对有`parentFamilyId`及`EXTERNAL_PARENT_OPTIONS_V1`的MTD逻辑binding合法，未知值/组合在`ModuleSdk/module_metadata.py`与`PlatformConfigSchema/PackageModuleReader.cs`拒绝。已选产品的source projection producer及后续`platform-config/BindingCatalogEmitter.cs`从同一pin把它投影为`os_platform_binding_entry.flags`的生成bit0 `OS_PLATFORM_BINDING_FLAG_FORWARDED`；fixture只薄转发该compiled row，不另写flag。MTD family按该bit冻结route，不能从`resume`函数指针推断；这个包字段不向Host作者提供第四种SPI传输方式，PIO/IRQ/DMA仍归物理target配置。
 
@@ -90,11 +90,11 @@ helper先按[Host §4](../tooling/01-host-platform-config-compiler.md)编译/单
 
 示例数值`268438529=0x10000c01`为已分配W25 MTD绑定，`NorBlock::Driver`固定`0x10000b01`（BLOCK=11/PRIMARY=1，父MTD=12/PRIMARY=1/Host `MtdDevice`），不得遇冲突另选ID；重复binding ID不同来源/版本/签名直接拒绝。W25父引用的wire family为`OS_FAMILY_SPI=2`、wire role为PRIMARY=1，Host连接角色`SpiTarget`由同源typed factory及SPI target `0x10000201`专业connection default判定，不存在`SPI_TARGET` family。两包分别直接调用专业owner的`w25qxx_register_instance(os_descriptor_id,os_device_id,const os_w25qxx_options *)`与`nor_block_register_instance(os_descriptor_id,os_device_id,const os_nor_block_options *)`；Host不执行目标C库。H723 SOC同一声明交本节三Kconfig文件/selector/source/include及身份，实际controller、CS与内存事实仍归其专业schema/native；BOARD只交自身路径和唯一SOC依赖。`depends[]`唯一格式为对象`{target,package,version}`：target是已登记module target，package是实际CMake Config package名，version为`find_dependency(package version CONFIG REQUIRED)`的**最低可接受版本**，不是exact；Board对SoC的例子是`{target:"NuttxModule::Stm32H7Soc",package:"Stm32H7Soc",version:"1.0.0"}`。当前两包尚未发布，直接升级此唯一输入格式与reader/Config生成器，不保留字符串依赖解析、迁移诊断或Config反解析。publisher从该表生成标准依赖查找与注册，manifest记录声明的minimum及实际解析版本、canonical Config/module路径，parent/child按B0 pin核真实来源；不从target拆package名。示例空数组表示父SPI连接在board.cs运行配置构图时校验，`NuttxSDK::Typed`另由native目标正常链接，不能冒充module依赖。
 
-SoC-only `module.json.hostShapeSource`指包内唯一 `.def`，与hostProject/schemaDir/native adapter同版；SOC_VARIANT以厂商完整订货料号为选型键，显式关联series/die/package/flash/temperature及所支持CPU事实，SOC_PAD、SOC_INSTANCE、资源port/output与语义route rows定义identity-only shape及精确membership，数值引用实际HAL/CMSIS。不靠拆订货号后缀猜事实；HAL `STM32H723xx`仅是共用编译define，不能代替完整料号。该精确芯片包还须同源声明CPU架构/core/ISA/硬件能力及所支持构建策略范围；复用既有包元数据与目标事实通道，不另加通用硬件DSL。SDK/publisher先产生shape供C#编译，不依赖.config/Board constructor/P6。早期C# ChipSelection及Board/组件/Enable声明派生公共架构模块、native模块、exact device define和隐藏instance/backend flags，之后才核用户OS软件配置/构建策略并做TargetAbi probe。Host P0/P1接已冻结声明和核实facts，不再执行Board/product callback；NativeStartupearly artifact在P6产生，不进入pre-P0 probe depfile。完整顺序、格式与合法跨程序集factory唯一见[Host §4/§9.2/§15.1.1](../tooling/01-host-platform-config-compiler.md)。
+SoC-only `module.json.deviceTreeRoot`指包内分层 C# 设备树目录，与hostProject/schemaDir/native adapter同版；型号及精确料号类以厂商完整订货料号为选型键，显式关联series/die/package/flash/temperature及所支持CPU事实，封装引脚表、外设资源和语义路线定义identity-only shape及精确membership，数值引用实际HAL/CMSIS。不靠拆订货号后缀猜事实；HAL `STM32H723xx`仅是共用编译define，不能代替完整料号。该精确芯片包还须同源声明CPU架构/core/ISA/硬件能力及所支持构建策略范围；复用既有包元数据与目标事实通道，不另加通用硬件DSL。Host 项目先编译这些 C# 定义供板作者使用，不依赖.config/Board constructor/P6。早期C# ChipSelection及Board/组件/Enable声明派生公共架构模块、native模块、exact device define和隐藏instance/backend flags，之后才核用户OS软件配置/构建策略并做TargetAbi probe。Host P0/P1接已冻结声明和核实facts，不再执行Board/product callback；NativeStartupearly artifact在P6产生，不进入pre-P0 probe depfile。完整顺序、格式与合法跨程序集factory唯一见[Host §4/§9.2/§15.1.1](../tooling/01-host-platform-config-compiler.md)。
 
-旧Board39 recordArrays/固定array262145仅迁移parity输入，不再为正式pin选择权威；SoC .def→generated pin-signals.json/shape→同.o NPRT数值route catalog与Board单一C# wiring生成neutral/native选择。不能同时merge旧固定列表作fallback。SourceKey/compiled projection/snapshot仍归platform02，多接口模板归core02；缺真实adapter在生成/最终link明确失败，Kconfig不能通过另一个硬件开关取消已声明设备。
+旧Board39 recordArrays/固定array262145仅迁移parity输入，不再为正式pin选择权威；SoC C# 声明→generated pin-signals.json/shape→同.o NPRT数值route catalog与Board单一C# wiring生成neutral/native选择。不能同时merge旧固定列表作fallback。SourceKey/compiled projection/snapshot仍归platform02，多接口模板归core02；缺真实adapter在生成/最终link明确失败，Kconfig不能通过另一个硬件开关取消已声明设备。
 
-SOC必须提供HOST_SHAPE_SOURCE、SOC_SELECTION_KCONFIG、SOC_ALIAS_KCONFIG、SOC_SELECTION_SYMBOL、KCONFIG、SOC_SOURCE_ROOT、SOC_INCLUDE_ROOT、ARCH_ID、CHIP_ID；HOST_SHAPE_SOURCE及三个SOC选择字段只允许KIND SOC，其它kind提供时拒绝。BOARD必须提供KCONFIG、BOARD_CONFIG_ROOT、LINKER_DIR、TOOLCHAIN_FILE且依赖恰好一个SOC；用户显式兼容工具链不取消此注册要求。无额外Kconfig项的driver可省KCONFIG；其编译声明仍在catalog。地址/IRQ/能力等芯片事实不放这些路径字段，仍归包唯一schema/native事实源。
+SOC必须提供DEVICE_TREE_ROOT、SOC_SELECTION_KCONFIG、SOC_ALIAS_KCONFIG、SOC_SELECTION_SYMBOL、KCONFIG、SOC_SOURCE_ROOT、SOC_INCLUDE_ROOT、ARCH_ID、CHIP_ID；DEVICE_TREE_ROOT及三个SOC选择字段只允许KIND SOC，其它kind提供时拒绝。BOARD必须提供KCONFIG、BOARD_CONFIG_ROOT、LINKER_DIR、TOOLCHAIN_FILE且依赖恰好一个SOC；用户显式兼容工具链不取消此注册要求。无额外Kconfig项的driver可省KCONFIG；其编译声明仍在catalog。地址/IRQ/能力等芯片事实不放这些路径字段，仍归包唯一schema/native事实源。
 
 架构来源的映射也由上述**唯一module resolver**负责，既有`archId`/`chipId`/SOC selection字段是精确芯片包事实的登记与Kconfig投影字段，不能由Board或OS_CONFIG反推芯片。包作者在同版SoC精确描述/目标事实中给出实际CPU拓扑（core身份及其ISA/硬件扩展能力），其`archId`须与这些事实及所依赖的公共arch模块一致；H723的已选精确descriptor是首个输入。先冻结C#所选精确vendor/model/package，再pin该芯片的SoC版本和CPU事实，再解析公共arch模块与全部native依赖，再确定兼容工具链及合法ABI策略，最后生成内部`ARCH`/`ARCH_CHIP`/型号和backend Kconfig投影与selected manifest。公共arch模块拥有CPU启动/上下文切换等目标代码；Host C#只选模块和生成事实投影，不执行或复制CPU启动代码。芯片包不为未支持的ISA/core/扩展填默认值；未来多CPU包须逐CPU记录真实拓扑并由其arch实现明确支持，当前H723验收不扩大硬件范围。
 
@@ -102,7 +102,7 @@ resolver对每条边核对：所选精确芯片的CPU事实↔公共arch实现�
 
 核心唯一module resolver首构建顺序如下；不要求人工BOARD/MODULES/型号defconfig，也不允许graph→Kconfig→probe→callback固定点：
 
-1. 恢复固定版本Host项目/包定义，shape exporter只读SoC .def literal身份/专业schema，生成精确model/package成员。普通包引用只代表可用。
+1. 恢复固定版本Host项目/包定义，编译 SoC 分层 C# 声明，提供精确型号与料号的具名成员。普通包引用只代表可用。
 2. 编译并执行C#一次：Board静态Chip或DIY descriptor.Create选择唯一精确vendor/model/package，Board wiring/外接部件及产品Enable记录literal/symbolic字段；生成hardware-declaration.json并冻结，禁止native数值getter决定后来更多硬件。
 3. 同一resolver从该declaration和精确芯片CPU事实pin公共arch实现、真实SoC/Board/driver/protocol依赖及兼容工具链，产生selected-modules、内部ARCH/CHIP/native hidden宏及路径投影；核用户OS_CONFIG软件service和对硬件能力的要求，兼容才olddefconfig。旧OS_CONFIG/defconfig若手填相反ARCH/CHIP，配置前按两处来源报冲突与迁移诊断，不静默改写；选中符号只作generated projection和相等检查，不是第二手填来源。
 4. 在基础config.h/正确HAL/CMSIS include/target compiler下probe shape/route/native facts与layout，核完整expected/provenance；不依赖P6 selected pins/early clock头。确定性绑定frozen声明并P0–P8，不重新调用C#，P8返回同代absolute generation及expected CURRENT token。
@@ -114,7 +114,7 @@ resolver对每条边核对：所选精确芯片的CPU事实↔公共arch实现�
 
 CMake构建中间过程不重新解析`CURRENT`：Stage成功只是`STAGED`，不代表固件构建成功；native链接/map失败或token失配时旧CURRENT保持完整。只有最终P9 Commit成功才向上层报告`COMMITTED`及完整build成功；提交后清理失败仅作diagnostic。P5对需最终map确定的native BSS/data pool row保留unresolved状态，不能以Count0冒充预算PASS；运行KMM地址/高水位仍属core06启动准入。
 
-SoC .def/shape exporter、Board/product/component/Host包lock、声明intermediate及其derived选择、声明源、Config/Version、canonical package路径、SOC_SELECTION_KCONFIG/SOC_ALIAS_KCONFIG/KCONFIG三个文件及SOC_SELECTION_SYMBOL、defconfig、toolchain/linker、schema/Host项目、platform/profile及SDK版本全部登记外层configure依赖与子构建configure依赖；输入变化重写manifest并触发ExternalProject configure及其后生成/编译/链接步骤，不能仅依旧stamp跳过。源码改动由native目标正常编译依赖处理。该hook和resolver由核心SDK集成owner实现，SoC/Board包只交事实，不在包中再造第二resolver。
+SoC 分层 C# 源与封装资料、Board/product/component/Host包lock、声明intermediate及其derived选择、声明源、Config/Version、canonical package路径、SOC_SELECTION_KCONFIG/SOC_ALIAS_KCONFIG/KCONFIG三个文件及SOC_SELECTION_SYMBOL、defconfig、toolchain/linker、schema/Host项目、platform/profile及SDK版本全部登记外层configure依赖与子构建configure依赖；输入变化重写manifest并触发ExternalProject configure及其后生成/编译/链接步骤，不能仅依旧stamp跳过。源码改动由native目标正常编译依赖处理。该hook和resolver由核心SDK集成owner实现，SoC/Board包只交事实，不在包中再造第二resolver。
 
 ### 2.2 ARM SoC选择投影合同（DC-K01 / DC-K02）
 
@@ -146,14 +146,14 @@ B2前四区间仍保留旧vendor内容供普通模式，模块投影完整替为
 ```cmake
 ARCH_ID arm
 CHIP_ID stm32h7
-HOST_SHAPE_SOURCE "${_soc_prefix}/share/nuttx/modules/soc/st/stm32/h7/host/h723.def"
+DEVICE_TREE_ROOT "${_soc_prefix}/share/nuttx/modules/stm32h7/devicetree"
 SOC_SELECTION_SYMBOL ARCH_CHIP_STM32H7
-SOC_SELECTION_KCONFIG "${_soc_prefix}/share/nuttx/modules/soc/st/stm32/h7/kconfig/selection.Kconfig"
-SOC_ALIAS_KCONFIG "${_soc_prefix}/share/nuttx/modules/soc/st/stm32/h7/kconfig/aliases.Kconfig"
-KCONFIG "${_soc_prefix}/share/nuttx/modules/soc/st/stm32/h7/kconfig/options.Kconfig"
+SOC_SELECTION_KCONFIG "${_soc_prefix}/share/nuttx/modules/stm32h7/kconfig/selection.Kconfig"
+SOC_ALIAS_KCONFIG "${_soc_prefix}/share/nuttx/modules/stm32h7/kconfig/aliases.Kconfig"
+KCONFIG "${_soc_prefix}/share/nuttx/modules/stm32h7/kconfig/options.Kconfig"
 ```
 
-示例SoC `module.json.hostShapeSource`对应包相对`host/h723.def`，由publisher解析为上面的`HOST_SHAPE_SOURCE`；路径只是拟议安装布局，实际同版文件及pin仍须核对。三个Kconfig文件与shape/native/host/schema同版发行：selection迁入原H7 family choice；aliases迁入隐藏ARCH_CHIP_STM32；options只迁H723必需H7/STM32 common功能及ARCH_CHIP_STM32H723ZG型号，不照搬未选旧型号。Board配置只给OS软件默认；C# descriptor的 `.def` variant relation派生ARCH_CHIP_STM32H7/ARCH_CHIP_STM32H723ZG=y与STM32H723xx、ARCH_CHIP="stm32h7"等隐藏native投影。用户不再在typed-base/defconfig独立选型号；actual数值仍据同代SoC/HAL facts。
+示例SoC `module.json.deviceTreeRoot`对应包相对`devicetree`，由publisher解析为上面的`DEVICE_TREE_ROOT`；路径只是拟议安装布局，实际同版文件及pin仍须核对。三个Kconfig文件与shape/native/host/schema同版发行：selection迁入原H7 family choice；aliases迁入隐藏ARCH_CHIP_STM32；options只迁H723必需H7/STM32 common功能及ARCH_CHIP_STM32H723ZG型号，不照搬未选旧型号。Board配置只给OS软件默认；C# descriptor的 C# 型号关系派生ARCH_CHIP_STM32H7/ARCH_CHIP_STM32H723ZG=y与STM32H723xx、ARCH_CHIP="stm32h7"等隐藏native投影。用户不再在typed-base/defconfig独立选型号；actual数值仍据同代SoC/HAL facts。
 
 MOD-02补充验收计划：B2后四空插槽的ARM fixture只接H723包，解析后family/alias/CHIP_ID/型号和依赖成立；B2前无manifest旧模式boot/nsh选择与原结果一致。负例覆盖缺任一入口/插槽、重复/错位、区间外vendor残留、第二selector、selection不含声明符号、Board选H723但结果非y、CHIP_ID冲突。静态检查与获授权后的Kconfig运行结果分开记录；本合同当前不提供PASS数字。
 

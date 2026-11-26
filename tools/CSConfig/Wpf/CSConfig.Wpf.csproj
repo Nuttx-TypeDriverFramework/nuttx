@@ -8,8 +8,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../ConvertedRuntime/CSConfig.ConvertedRuntime.csproj" />
-    <Compile Remove="MainWindow.xaml.cs" />
-    <Page Remove="MainWindow.xaml" />
+    <Reference Include="System.CommandLine" HintPath="$(MSBuildToolsPath)/System.CommandLine.dll" />
+    <None Update="README.md;FileAssociation.ps1" CopyToPublishDirectory="PreserveNewest" />
+    <ProjectReference Include="../Runtime/CSConfig.Runtime.csproj" />
   </ItemGroup>
 </Project>

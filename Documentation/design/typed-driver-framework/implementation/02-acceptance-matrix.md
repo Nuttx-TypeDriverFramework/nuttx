@@ -16,7 +16,7 @@ Host authoring验收必须覆盖：SDK→SoC→Board→产品真实独立程序�
 |---|---|---|---|
 | M-C01 | [core01](../core/01-c-api-contract.md) | H`types.h,request.h`；D`core/abi.c` | 公共ABI/结果；Host与目标C ABI断言、无手写镜像 |
 | M-C02 | [core02](../core/02-device-namespace.md) | H`device.h`；D`core/`命名/Session | core01/platform02；通用Open/Query、alias/目录快照、owner冲突 |
-| M-C03 | [core03](../core/03-bsp-porting.md) | H`backend/`注册头；树外`modules/soc/st/stm32/h7/h723/` | core06/platform01；真实BSP实例catalog、能力最小ops、不双注册 |
+| M-C03 | [core03](../core/03-bsp-porting.md) | H`backend/`注册头；树外`modules/ST/soc/stm32/h7/h723/` | core06/platform01；真实BSP实例catalog、能力最小ops、不双注册 |
 | M-C04 | [core04](../core/04-runtime-compat-diagnostics.md) | H`runtime_services.h`；D`core/`服务/诊断 | FS/net/console；file/socket保持、服务停止恢复与错误传播 |
 | M-C05 | [core05](../core/05-request-event-lifecycle.md) | D`core/request.c,subscription.c` | core01/02；终态一次、cancel竞争、callback drain、lease归还 |
 | M-C06 | [core06](../core/06-resource-startup-pm.md) | D`core/`启动/PM | core02/platform02；依赖图、失败保留、反序释放与重试 |

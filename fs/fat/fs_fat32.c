@@ -2651,11 +2651,6 @@ static int fat_bind(FAR struct inode *blkdriver, FAR const void *data,
   fs = fs_heap_zalloc(sizeof(struct fat_mountpt_s));
   if (!fs)
     {
-      if (blkdriver->u.i_bops->close)
-        {
-          blkdriver->u.i_bops->close(blkdriver);
-        }
-
       return -ENOMEM;
     }
 
@@ -2676,11 +2671,6 @@ static int fat_bind(FAR struct inode *blkdriver, FAR const void *data,
     {
       nxmutex_destroy(&fs->fs_lock);
       fs_heap_free(fs);
-      if (blkdriver->u.i_bops->close)
-        {
-          blkdriver->u.i_bops->close(blkdriver);
-        }
-
       return ret;
     }
 
@@ -2785,36 +2775,6 @@ static int fat_unbind(FAR void *handle, FAR struct inode **blkdriver,
   fs_heap_free(fs);
   return OK;
 }
-
-#ifdef CONFIG_TYPED_DRIVER_FRAMEWORK
-/* Preserve dirty FAT and directory sectors before the typed parent Flush. */
-int fat_typed_prepare_unmount(void *handle, unsigned int flags)
-{
-  FAR struct fat_mountpt_s *fs = handle;
-  int ret;
-
-  if (fs == NULL || flags != 0)
-    {
-      return -EINVAL;
-    }
-
-  ret = nxmutex_lock(&fs->fs_lock);
-  if (ret < 0)
-    {
-      return ret;
-    }
-
-  if (fs->fs_head != NULL)
-    {
-      nxmutex_unlock(&fs->fs_lock);
-      return -EBUSY;
-    }
-
-  ret = fat_updatefsinfo(fs);
-  nxmutex_unlock(&fs->fs_lock);
-  return ret;
-}
-#endif
 
 /****************************************************************************
  * Name: fat_statfs

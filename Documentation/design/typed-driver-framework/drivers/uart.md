@@ -150,6 +150,8 @@ Receive返回所选profile队列中最早RAW chunk或完整SHELL packet lease，
 
 ## 4. RX 有界所有权与停止
 
+RAW 接收端可按需同时订阅 `OS_UART_EVENT_RX_AVAILABLE` 与 `OS_UART_EVENT_RX_IDLE`。后者表示以空闲结束的有效块已就绪，应用用 `GetView` 读取其 `OS_UART_RX_IDLE_END` 标志。`rx_idle_us=0` 关闭这一切块条件，满槽、已验证的错误前缀和停止时的有效尾块仍按原合同交付。具体芯片可实现的空闲值、轮询服务间隔和持续输入速率见对应端口的实施合同。[H723 收发模式](../implementation/06-h723-uart-device-node.md#收发模式与资源合同)
+
 RAW RX backing按chunk分为ProducerOwned→Ready→AppLeased→Free；DELIMITED_PACKET模式transport chunk另经assembler，应用只拿独立packet pool backing，详见第8节。DMA只写ProducerOwned，cache/copyback完成后Ready；AppLeased不可被复用/覆盖，包括环形wrap。无Free时优先RTS/停止RX（真实能力才用），否则drop-new输入并累计lost_bytes；不可drop-old覆盖未归还lease。硬件连续DMA无法安全暂停则必须双缓冲/复制到独立lease pool，不让circular DMA覆盖应用持有区。RX_READY队列满也是drop-new已确认新chunk，计overflow；事件通知满可合并，但chunk是否可取由真实队列决定。环形DMA IRQ只归属已冻结period，处理生产索引与wrap竞争。
 
 ```mermaid
@@ -246,9 +248,17 @@ os_result os_uart_backend_report_tx(os_descriptor_id descriptor, const os_uart_b
 os_result os_uart_backend_report_rx(os_descriptor_id descriptor, const os_uart_backend_rx_progress *progress);
 ```
 
-execution PIO=0/IRQ=1/DMA=2（OS_UART_EXEC_）；PIO/IRQ使用准备后CPU pointer，DMA使用mapping.bus_address/length+已租dma_channel，非DMA mapping/channel为0，DMA CPU pointer为NULL。TX marker为Request ID，在硬件静止前不复用；producer_marker是framework分配非零64bit RX启动generation，与TX Request独立，不复用仍有backing的generation。所有plan/slots/buffer在相关静止前稳定。每slot固定编号0..slot_count-1、capacity>0，后端只写计划列出的ProducerOwned槽，不能自主circular绕回未归还槽；槽不够则停止，framework归还后以新RX plan重新启动。
+execution PIO=0/IRQ=1/DMA=2（OS_UART_EXEC_）。PIO/IRQ 使用准备好的 CPU 指针，DMA 使用 mapping.bus_address/length 和已租用的 dma_channel；非 DMA 的 mapping/channel 为零，DMA CPU 指针为 NULL。TX marker 为 Request ID，硬件静止前不复用。producer_marker 为框架分配的非零 64 位 RX 接收代，与 TX Request 独立。初始 plan 的槽编号为 0..slot_count-1，每槽 capacity>0。后端只写框架本次交付的 ProducerOwned 槽，各 plan、槽描述和 backing 在对应操作静止前保持有效。已结束的一批可按下述接口接续同代已准备的 DMA 槽；既无初始槽也无接续槽时应停止，随后由框架启动新一代。
 
-RX report.valid_bytes≤capacity；slot_quiesced=1表示该槽DMA/IRQ永不再写，producer_quiesced=1表示整producer全部静止。先报告槽静止，framework完成cache/copyback，RAW进入Ready，DELIMITED_PACKET仅进入内部assembler输入队列；RX progress.error/idle/tag在该槽语义明确，不直接向应用传pointer。RX计划config_epoch保存到RAW view或组包起始epoch；配置freeze前旧槽按旧epoch结算，新启动才使用新epoch。report_rx IRQ只记录slot状态/进度，quiesce前不发布AppLease。报告队列满仍保存每slot完成事实并停止producer，不丢弃后复用槽。
+RX report.valid_bytes≤capacity，表示该槽从头起连续、已确认有效的字节数。有线路错误时，错误边界位于该前缀之后。后端取走损坏字符，并从有效长度中排除它；无法定位错误时只能报告可以证实的前缀。框架先交付该前缀，再让分隔符组包器丢弃当前候选包，直到识别到下一个完整分隔符。
+
+PIO、IRQ、DMA 的每一代计划均可包含多个空闲槽，DMA 每槽有独立映射。后端先按初始计划顺序使用槽并报告。一次 `slot_quiesced=1` 归还该次交给硬件的槽，`producer_quiesced=1` 表示整代已停止访问。提前停止时，后端也逐一报告尾部已接纳但未使用的槽，有效长度为零。框架确认单槽静止后完成 cache/copyback，RAW 进入 Ready，分隔符模式进入组包器。应用持有的 lease 可跨多代。缺少无损背压能力时，保留接收槽记录实际丢弃的字节数。
+
+支持连续 DMA 的后端可在用完当前批次时调用 `os_uart_backend_take_rx_slot(descriptor, producer_marker, &slot)`。框架在任务上下文为已归还的空闲 backing 准备并提交新 mapping。后台准备完成后，此函数可在 DMA 完成中断中领取一个槽，传回地址、容量和槽号，保持原接收代及 DMA 通道。后续报告使用原 `producer_marker` 和刚领取的槽号；同一物理 backing 只有在此前的完成报告已消费、应用已归还时才可再次领取。无预备槽返回 `OS_PENDING`，正在关闭、改配置或代不匹配时返回 `OS_BUSY`。后端按原路径结算已拿到的槽并报告整代静止。整代结束后，框架释放未交给硬件的预备映射、剩余映射及 DMA 通道。
+
+RX 计划的 config_epoch 保存到 RAW view 或组包起始 epoch。配置冻结前，旧槽按旧 epoch 结算。report_rx 可以在 IRQ 中记录进度，应用只能获取已静止的槽。报告队列满时保存每槽完成事实并停止 producer。
+
+运行中 Configure 先保留 Session 并阻止本端口接纳新收发。RX 静止且其映射已归还后，框架领取 Core 控制 guard 改线。独立的未归还映射仍可阻止控制调用。拒绝或改线失败时恢复原配置和接收。并发 Close 则继续关闭。
 
 TX dma_consumed_bytes不等于bytes_on_wire，uart_tc/de_released为0/1，RS485 OFF的de_released固定1；只有hardware_quiesced且uart_tc且de_released、已全部byte上线路才能成功。line_complete_ns为最后bit与DE后置已完成时刻。即使DMA完成，lower仍监听UART TC再上报；request_stop_tx只意图，最终query/report给真实静止及已知partial。report入口可IRQ，可靠TX存预留Request槽；重复报告去重，不能产生第二terminal。
 
@@ -337,7 +347,7 @@ UART平台策略按platform02 §6.1分别给TX/RX固定mode，RX ring与TX buffe
 
 ### D.0 源码落点与接入边界
 
-本轮直接阅读确认现有接入位置为`drivers/serial/serial_io.c` 的uart_xmitchars/uart_recvchars、`drivers/serial/serial_dma.c` 及 `arch/arm/src/stm32h7/stm32_serial.c`。拟议实现文件位于本页既定`drivers/typed/uart/`：`uart_session.c`（line/profile/Drain）、`uart_tx.c`（TX与DE）、`uart_rx.c`（transport/lease）、`uart_packet.c`（delimiter assembler）。公开/后端header沿用本页原路径；SoC-private落点为`modules/soc/st/stm32/h7/h723/native/typed/`下stm32_uart_typed.c。board仅编译注册胶水与资源描述。未来将family加入`drivers/typed/{Kconfig,Make.defs,CMakeLists.txt}`并并入`drivers/libdrivers`；不在本轮创建这些文件。旧字符/网络/块驱动不得与typed adapter同时拥有同一控制器IRQ、DMA和reset；编译选择/实例绑定在资源注册前拒绝重复owner。可复用寄存器辅助逻辑，不能将旧阻塞方法的返回值直接当异步quiesce。
+本轮直接阅读确认现有接入位置为`drivers/serial/serial_io.c` 的uart_xmitchars/uart_recvchars、`drivers/serial/serial_dma.c` 及 `arch/arm/src/stm32h7/stm32_serial.c`。拟议实现文件位于本页既定`drivers/typed/uart/`：`uart_session.c`（line/profile/Drain）、`uart_tx.c`（TX与DE）、`uart_rx.c`（transport/lease）、`uart_packet.c`（delimiter assembler）。公开/后端header沿用本页原路径；SoC-private落点为`modules/ST/soc/stm32/h7/h723/native/typed/`下stm32_uart_typed.c。board仅编译注册胶水与资源描述。未来将family加入`drivers/typed/{Kconfig,Make.defs,CMakeLists.txt}`并并入`drivers/libdrivers`；不在本轮创建这些文件。旧字符/网络/块驱动不得与typed adapter同时拥有同一控制器IRQ、DMA和reset；编译选择/实例绑定在资源注册前拒绝重复owner。可复用寄存器辅助逻辑，不能将旧阻塞方法的返回值直接当异步quiesce。
 
 ### D.1 内部存储、执行线程与锁
 
