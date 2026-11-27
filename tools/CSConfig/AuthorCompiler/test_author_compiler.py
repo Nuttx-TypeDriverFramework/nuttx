@@ -5,7 +5,7 @@ import tempfile
 
 
 HERE = Path(__file__).resolve().parent
-RUNTIME = HERE.parent / "Runtime"
+API_DIR = HERE.parent / "Config"
 API_FILES = [
     "Menu.cs", "Symbol.cs", "Modules.cs", "Authoring.cs", "RuleValue.cs", "SidecarModel.cs",
     "Item.cs", "SessionScope.cs", "HostedMenu.cs", "ItemState.cs", "MenuGraph.cs", "MenuSession.cs", "RuleCells.cs",
@@ -92,7 +92,7 @@ internal static class Fake {
 
         host = tmp / "host"
         host.mkdir()
-        includes = [symbols, *generated, *(RUNTIME / name for name in API_FILES)]
+        includes = [symbols, *generated, *(API_DIR / name for name in API_FILES)]
         items = "".join(f'<Compile Include="{p}"/>' for p in includes)
         project = host / "Host.csproj"
         project.write_text(f"""<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>

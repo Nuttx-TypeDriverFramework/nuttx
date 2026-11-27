@@ -17,7 +17,6 @@ extern "C"
 #endif
 
 bool os_typed_namespace_blocks_vfs_path(FAR const char *path);
-bool os_typed_namespace_vfs_conflicts(FAR const char *path);
 
 #ifdef __cplusplus
 }

@@ -1,7 +1,14 @@
-#:project ../Runtime/CSConfig.Runtime.csproj
+#:project ../Config/CSConfig.Config.csproj
+#:project ../Hosting/CSConfig.Hosting.csproj
+#:project ../Hosts/NuttX/CSConfig.NuttX.csproj
+using CSConfig.Config;
+using CSConfig.Hosting;
+using CSConfig.NuttX;
 using CSConfig.Runtime;
 using System.Text.Json.Nodes;
 
+var host = new NuttXHostAdapter();
+var symbolFormat = host.ConfigExporter.SymbolFormat;
 
 var tempDir = Directory.CreateTempSubdirectory("csconfig-usercfg-");
 string output = tempDir.FullName;
@@ -12,7 +19,7 @@ old.SetValues(new Dictionary<string,string> { ["MOVED"] = "11", ["REMOVED"] = "y
     ["NEW_TYPE"] = "5", ["GATED"] = "y", ["KEEP"] = "13" });
 string saved = Path.Combine(output, "v1.csconfig");
 old.SaveUserConfig(saved);
-old.ExportHeader(Path.Combine(output,"v1.h"));
+host.ConfigExporter.Export(old, new ConfigExportOptions(Path.Combine(output, "v1.h")));
 var original = File.ReadAllBytes(saved);
 var snapshot = JsonNode.Parse(original)!;
 var rows = snapshot["symbols"]!.AsObject();
@@ -32,7 +39,7 @@ try { manual.LoadUserConfig(edited); throw new Exception("Accepted truncated sna
 catch (InvalidDataException) { }
 Check(manual.Find("MOVED").Value == "17", "truncated snapshot leaves model intact");
 File.WriteAllText(edited, File.ReadAllText(saved).Replace("\"formatVersion\": 4", "\"formatVersion\": 4, \"formatVersion\": 4"));
-try { ConvertedConfig.ReadSnapshot(edited); throw new Exception("Accepted duplicate JSON field"); }
+try { ConvertedConfig.ReadSnapshot(edited, symbolFormat); throw new Exception("Accepted duplicate JSON field"); }
 catch (InvalidDataException) { }
 File.WriteAllText(edited, "# CSConfig 2\n# settings 1\nCONFIG_BASE_DEFCONFIG=\"old\"\n");
 try { manual.LoadUserConfig(edited); throw new Exception("Accepted the intermediate text format"); }
@@ -41,7 +48,7 @@ var next = Version(2);
 var warnings = next.LoadUserConfig(saved);
 string header = Path.Combine(output,"v2.h");
 string nativeConfig = Path.Combine(output, ".config");
-next.ExportHeader(header, nativeConfig);
+host.ConfigExporter.Export(next, new ConfigExportOptions(header, nativeConfig));
 var assignments = File.ReadAllLines(nativeConfig);
 Check(assignments.Contains("CONFIG_MOVED=11") && assignments.Contains("CONFIG_FAST=y") &&
     assignments.Count(line => line.StartsWith("CONFIG_BASE_DEFCONFIG=")) == 1,
@@ -90,15 +97,15 @@ snapshot["project"] = JsonNode.Parse("""
      "definitionId":"definitions"}
     """);
 File.WriteAllText(edited, snapshot.ToJsonString());
-Check(ConvertedConfig.ReadSnapshot(edited).Project!.Modules.Single() == new PackageIdentity("board-pack","3"),
+Check(ConvertedConfig.ReadSnapshot(edited, symbolFormat).Project!.Modules.Single() == new PackageIdentity("board-pack","3"),
     "v4 reads the exact board package identity");
 snapshot["project"]!["modules"]!.AsArray().Add(JsonNode.Parse("""{"id":"board-pack","version":"4"}"""));
 File.WriteAllText(edited, snapshot.ToJsonString());
-try { ConvertedConfig.ReadSnapshot(edited); throw new Exception("Accepted two versions of the board package"); }
+try { ConvertedConfig.ReadSnapshot(edited, symbolFormat); throw new Exception("Accepted two versions of the board package"); }
 catch (InvalidDataException ex) when (ex.Message.Contains("exactly one version")) { }
-CheckRepeatedMounts(output);
+CheckRepeatedMounts(output, symbolFormat);
 CheckObjectMenu(output);
-CheckMaskedRequests(output);
+CheckMaskedRequests(output, symbolFormat);
 File.WriteAllLines(Path.Combine(output,"warnings.txt"), warnings);
 Console.WriteLine("User configuration round-trip and cross-version migration passed: " + output);
 }
@@ -107,42 +114,47 @@ finally
     tempDir.Delete(recursive: true);
 }
 
-static ConvertedConfig Version(int v) => ConvertedConfig.FromModule(new ConfigModule($"v{v}/CSConfig.cs", m =>
+ConvertedConfig Version(int v) => ConvertedConfig.Load(new SidecarLoadOptions
 {
-    Config<int>? moved = null;
-    if (v == 1)
+    EntrySource = $"v{v}/CSConfig.cs",
+    PrecompiledModules = [new ConfigModule($"v{v}/CSConfig.cs", m =>
     {
-        m.Menu("Menu deleted in v2", menu =>
+        Config<int>? moved = null;
+        if (v == 1)
         {
-            moved = menu.Config("MOVED","Moved",1);
-            menu.Config("REMOVED","Removed",false);
+            m.Menu("Menu deleted in v2", menu =>
+            {
+                moved = menu.Config("MOVED","Moved",1);
+                menu.Config("REMOVED","Removed",false);
+            });
+            m.Config("NEW_TYPE","Changes type",1);
+            m.Config("GATED","Changed dependency",true);
+        }
+        else
+        {
+            moved = m.Config("MOVED","Moved",1);
+            m.Config("NEW_TYPE","Changes type","v2");
+            // This file-based test builds the menu directly, bypassing the sidecar compiler.
+            AuthorBranches.If(m, () => false, () => m.Config("GATED","Changed dependency",false));
+        }
+        var keep = m.Config("KEEP","Keep",2);
+        m.Computed("TOTAL","Total",() => moved!.Value + keep.Value);
+        m.Choice<bool>("DRIVER_MODE", choice =>
+        {
+            choice.Prompt("Driver");
+            if (v == 1) choice.Member("SLOW","Slow");
+            if (v != 3) choice.DefaultMember(choice.Member("FAST","Fast"));
         });
-        m.Config("NEW_TYPE","Changes type",1);
-        m.Config("GATED","Changed dependency",true);
-    }
-    else
-    {
-        moved = m.Config("MOVED","Moved",1);
-        m.Config("NEW_TYPE","Changes type","v2");
-        // This file-based test builds the menu directly, bypassing the sidecar compiler.
-        AuthorBranches.If(m, () => false, () => m.Config("GATED","Changed dependency",false));
-    }
-    var keep = m.Config("KEEP","Keep",2);
-    m.Computed("TOTAL","Total",() => moved!.Value + keep.Value);
-    m.Choice<bool>("DRIVER_MODE", choice =>
-    {
-        choice.Prompt("Driver");
-        if (v == 1) choice.Member("SLOW","Slow");
-        if (v != 3) choice.DefaultMember(choice.Member("FAST","Fast"));
-    });
-}));
+    })],
+    SymbolFormat = symbolFormat
+});
 
 static void Check(bool condition, string message)
 {
     if (!condition) throw new Exception(message);
 }
 
-static void CheckRepeatedMounts(string output)
+static void CheckRepeatedMounts(string output, ISymbolFormat symbolFormat)
 {
     static void Device(IMenu menu) => menu.Choice<FlashMode>("DEVICE_MODE", c =>
     {
@@ -151,14 +163,20 @@ static void CheckRepeatedMounts(string output)
         c.Option(FlashMode.B, "FLASH_B", "B");
     });
     static void OtherDevice(IMenu menu) => Device(menu);
-    static ConvertedConfig Model(bool distinct) => ConvertedConfig.FromModule(new("root/CSConfig.cs", menu =>
+    ConvertedConfig Model(bool distinct) => ConvertedConfig.Load(new SidecarLoadOptions
     {
-        var second = menu.Config("SECOND_MOUNT", "Use second mount", false);
-        AuthorBranches.If(menu, () => second.Value, () => menu.Include(distinct ? OtherDevice : Device), () => menu.Include(Device));
-    }), new Dictionary<ConfigMount,ConfigModule>
-    {
-        [ConfigMount.Architecture] = new("device/CSConfig.cs", Device),
-        [ConfigMount.Board] = new("other/CSConfig.cs", OtherDevice)
+        EntrySource = "root/CSConfig.cs",
+        PrecompiledModules = [new ConfigModule("root/CSConfig.cs", menu =>
+        {
+            var second = menu.Config("SECOND_MOUNT", "Use second mount", false);
+            AuthorBranches.If(menu, () => second.Value, () => menu.Include(distinct ? OtherDevice : Device), () => menu.Include(Device));
+        })],
+        Mounts = new Dictionary<ConfigMount,ConfigModule>
+        {
+            [ConfigMount.Architecture] = new("device/CSConfig.cs", Device),
+            [ConfigMount.Board] = new("other/CSConfig.cs", OtherDevice)
+        },
+        SymbolFormat = symbolFormat
     });
 
     var first = Model(false);
@@ -180,16 +198,21 @@ static void CheckRepeatedMounts(string output)
     catch (InvalidDataException ex) when (ex.Message.Contains("multiple choices")) { }
 }
 
-static void CheckMaskedRequests(string output)
+static void CheckMaskedRequests(string output, ISymbolFormat symbolFormat)
 {
-    static ConvertedConfig Model() => ConvertedConfig.FromModule(new("forced/CSConfig.cs", menu =>
+    ConvertedConfig Model() => ConvertedConfig.Load(new SidecarLoadOptions
     {
-        var first = menu.Config("FIRST", "First source", false);
-        var second = menu.Config("SECOND", "Second source", false);
-        var feature = menu.Config("TARGET", "Target", true);
-        AuthorBranches.Run(menu, () => { if (first.Value) feature.Value = true; });
-        AuthorBranches.Run(menu, () => { if (second.Value) feature.Value = true; });
-    }));
+        EntrySource = "forced/CSConfig.cs",
+        PrecompiledModules = [new ConfigModule("forced/CSConfig.cs", menu =>
+        {
+            var first = menu.Config("FIRST", "First source", false);
+            var second = menu.Config("SECOND", "Second source", false);
+            var feature = menu.Config("TARGET", "Target", true);
+            AuthorBranches.Run(menu, () => { if (first.Value) feature.Value = true; });
+            AuthorBranches.Run(menu, () => { if (second.Value) feature.Value = true; });
+        })],
+        SymbolFormat = symbolFormat
+    });
     var model = Model();
     model.SetValue(model.Find("TARGET"), "n");
     model.SetValues(new Dictionary<string,string> { ["FIRST"] = "y", ["SECOND"] = "y" });

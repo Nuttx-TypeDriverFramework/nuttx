@@ -1,0 +1,277 @@
+using System.Buffers.Binary;
+using System.Security.Cryptography;
+using System.Text;
+using CSConfig.Hardware;
+
+namespace CSConfig.NuttX;
+
+public static class FirmwareFingerprintEmitter
+{
+    private const string DomainTag = "CSConfig.NuttX.FirmwareFingerprint.v1";
+
+    public static byte[] ComputeBytes(HardwareProfile profile)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        return ComputeBytes(
+            profile.MainPlatform,
+            profile.UartCapacity,
+            profile.RequiresDma,
+            profile.SpiCapacity,
+            profile.MtdCapacity);
+    }
+
+    internal static byte[] ComputeBytes(
+        IPlatform mainPlatform,
+        IReadOnlyDictionary<string, uint> uartCapacity,
+        bool requiresDma,
+        IReadOnlyDictionary<string, uint>? spiCapacity = null,
+        IReadOnlyDictionary<string, uint>? mtdCapacity = null)
+    {
+        ArgumentNullException.ThrowIfNull(mainPlatform);
+        ArgumentNullException.ThrowIfNull(uartCapacity);
+
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+
+        void AppendStr(string value)
+        {
+            byte[] utf8 = Encoding.UTF8.GetBytes(value);
+            AppendU32(checked((uint)utf8.Length));
+            sha.AppendData(utf8);
+        }
+
+        void AppendU32(uint value)
+        {
+            Span<byte> buf = stackalloc byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(buf, value);
+            sha.AppendData(buf);
+        }
+
+        void AppendU64(ulong value)
+        {
+            Span<byte> buf = stackalloc byte[8];
+            BinaryPrimitives.WriteUInt64LittleEndian(buf, value);
+            sha.AppendData(buf);
+        }
+
+        void AppendBool(bool value) => sha.AppendData([value ? (byte)1 : (byte)0]);
+
+        void AppendSchema(StructSchema? schema)
+        {
+            if (schema is null)
+            {
+                AppendBool(false);
+                return;
+            }
+
+            AppendBool(true);
+            AppendStr(schema.CTypeName);
+            AppendU32(checked((uint)schema.Fields.Count));
+            foreach (var field in schema.Fields)
+            {
+                AppendStr(field.Name);
+                AppendU32((uint)field.Kind);
+                AppendU32((uint)field.IntKind);
+                AppendStr(field.ElementCType ?? string.Empty);
+                AppendU32(field.MaxCount);
+                AppendSchema(field.NestedStruct);
+                AppendSchema(field.ArrayElementStruct);
+            }
+        }
+
+        // 1. Domain & DTB format version (zero board-name / derived-board coupling per I39).
+        AppendStr(DomainTag);
+        AppendU32(TwoStageDtbWriter.FormatVersion);
+
+        // 2. Chip identity & memory topology.
+        var chip = mainPlatform.Chip;
+        AppendStr(chip.Name);
+        AppendStr(chip.Architecture);
+
+        var sortedIdentity = chip.Identity.OrderBy(kv => kv.Key, StringComparer.Ordinal).ToArray();
+        AppendU32(checked((uint)sortedIdentity.Length));
+        foreach (var (k, v) in sortedIdentity)
+        {
+            AppendStr(k);
+            AppendStr(v);
+        }
+
+        var sortedWindows = chip.MemoryWindows
+            .OrderBy(w => w.CpuBase)
+            .ThenBy(w => w.DmaBase)
+            .ThenBy(w => w.Size)
+            .ThenBy(w => w.Name, StringComparer.Ordinal)
+            .ToArray();
+        AppendU32(checked((uint)sortedWindows.Length));
+        foreach (var w in sortedWindows)
+        {
+            AppendStr(w.Name);
+            AppendU64(w.CpuBase);
+            AppendU64(w.DmaBase);
+            AppendU64(w.Size);
+            AppendU64(w.MasterMask);
+            AppendU32((uint)w.Access);
+            AppendU32((uint)w.CachePolicy);
+            AppendU32(w.CacheLineBytes);
+        }
+
+        // 3. Providers & extracted config schema.
+        var providerSchemas = EmitterHelpers.BuildFirmwareProviderSchemas(mainPlatform);
+        var sortedProviders = mainPlatform.Providers
+            .OrderBy(p => p.Symbol, StringComparer.Ordinal)
+            .ToArray();
+        AppendU32(checked((uint)sortedProviders.Length));
+        foreach (var p in sortedProviders)
+        {
+            AppendStr(p.Symbol);
+            AppendU32((uint)p.Kind);
+            AppendStr(p.ConfigType.Name);
+            AppendStr(p.ConfigType.Header);
+            AppendSchema(providerSchemas[p.Symbol]);
+        }
+
+        // 4. Included drivers & extracted HW/family schemas.
+        var driverSchemas = EmitterHelpers.BuildFirmwareDriverSchemas(mainPlatform);
+        var sortedDrivers = mainPlatform.IncludedDrivers
+            .OrderBy(d => d.Compatible, StringComparer.Ordinal)
+            .ThenBy(d => d.Symbol, StringComparer.Ordinal)
+            .ToArray();
+        AppendU32(checked((uint)sortedDrivers.Length));
+        foreach (var drv in sortedDrivers)
+        {
+            AppendStr(drv.Compatible);
+            AppendStr(drv.Symbol);
+            AppendStr(drv.Header);
+            AppendStr(drv.ConfigSymbol);
+            AppendStr(drv.Family.Name);
+            AppendStr(drv.Family.ConfigSymbol);
+            AppendStr(drv.Family.DeviceType.Name);
+            AppendStr(drv.Family.FamilyConfigType.Name);
+            AppendSchema(driverSchemas[drv]);
+        }
+
+        var familySchemas = EmitterHelpers.BuildFirmwareFamilySchemas(mainPlatform);
+        var sortedFamilies = mainPlatform.IncludedFamilies
+            .OrderBy(f => f.Name, StringComparer.Ordinal)
+            .ToArray();
+        AppendU32(checked((uint)sortedFamilies.Length));
+        foreach (var fam in sortedFamilies)
+        {
+            AppendStr(fam.Name);
+            AppendStr(fam.ConfigSymbol);
+            AppendStr(fam.DeviceType.Name);
+            AppendStr(fam.FamilyConfigType.Name);
+            AppendSchema(familySchemas[fam]);
+        }
+
+        // 5. Effective firmware capacities & DMA requirement.
+        AppendBool(requiresDma);
+        var sortedUartCap = uartCapacity.OrderBy(kv => kv.Key, StringComparer.Ordinal).ToArray();
+        AppendU32(checked((uint)sortedUartCap.Length));
+        foreach (var (k, v) in sortedUartCap)
+        {
+            AppendStr(k);
+            AppendU32(v);
+        }
+
+        if (spiCapacity is not null && spiCapacity.Values.Any(v => v > 0u))
+        {
+            AppendStr("spi_cap");
+            foreach (var (k, v) in spiCapacity.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+            {
+                AppendStr(k);
+                AppendU32(v);
+            }
+        }
+
+        if (mtdCapacity is not null && mtdCapacity.Values.Any(v => v > 0u))
+        {
+            AppendStr("mtd_cap");
+            foreach (var (k, v) in mtdCapacity.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+            {
+                AppendStr(k);
+                AppendU32(v);
+            }
+        }
+
+        var sortedSupport = mainPlatform.Firmware.AlsoSupport
+            .OrderBy(s => s.Driver.Compatible, StringComparer.Ordinal)
+            .ThenBy(s => s.Driver.Symbol, StringComparer.Ordinal)
+            .ToArray();
+        AppendU32(checked((uint)sortedSupport.Length));
+        foreach (var sup in sortedSupport)
+        {
+            AppendStr(sup.Driver.Compatible);
+            AppendStr(sup.Driver.Symbol);
+            AppendU32(sup.MaxDevices);
+            var budgets = (sup.Budgets ?? new Dictionary<string, uint>())
+                .OrderBy(kv => kv.Key, StringComparer.Ordinal)
+                .ToArray();
+            AppendU32(checked((uint)budgets.Length));
+            foreach (var (bk, bv) in budgets)
+            {
+                AppendStr(bk);
+                AppendU32(bv);
+            }
+            var extras = (sup.ExtraConfigSymbols ?? [])
+                .OrderBy(x => x, StringComparer.Ordinal)
+                .ToArray();
+            AppendU32(checked((uint)extras.Length));
+            foreach (var ex in extras)
+                AppendStr(ex);
+        }
+
+        // 6. Firmware alias contract (alias name, family name, optional flag; zero target device name coupling).
+        var aliases = EmitterHelpers.CollectFirmwareAliases(mainPlatform);
+        AppendU32(checked((uint)aliases.Count));
+        foreach (var a in aliases)
+        {
+            AppendStr(a.AliasName);
+            AppendStr(a.Family.Name);
+            AppendBool(a.Optional);
+        }
+
+        // 7. DTB partition contract.
+        AppendU64(mainPlatform.Firmware.Dtb.Address);
+        AppendU64(mainPlatform.Firmware.Dtb.Size);
+
+        return sha.GetHashAndReset();
+    }
+
+    public static string ComputeHex(HardwareProfile profile) =>
+        Convert.ToHexStringLower(ComputeBytes(profile));
+
+    public static string EmitHeader(HardwareProfile profile)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        byte[] bytes = ComputeBytes(profile);
+        string hex = Convert.ToHexStringLower(bytes);
+
+        var sb = new StringBuilder();
+        sb.Append("/* Generated by CSConfig. Do not edit. */\n");
+        sb.Append("#ifndef __GENERATED_TYPED_FIRMWARE_FINGERPRINT_H\n");
+        sb.Append("#define __GENERATED_TYPED_FIRMWARE_FINGERPRINT_H\n\n");
+        sb.Append("#include <stdint.h>\n\n");
+        sb.Append("#ifndef OS_DTB_FORMAT_VERSION\n");
+        sb.Append($"#  define OS_DTB_FORMAT_VERSION {TwoStageDtbWriter.FormatVersion}u\n");
+        sb.Append("#endif\n");
+        sb.Append($"#define OS_FIRMWARE_FINGERPRINT_BYTES {TwoStageDtbWriter.FingerprintSize}u\n");
+        sb.Append($"#define OS_FIRMWARE_FINGERPRINT_HEX \"{hex}\"\n");
+        sb.Append("#define OS_FIRMWARE_FINGERPRINT_INIT \\\n");
+        sb.Append("  { \\\n");
+        for (int i = 0; i < bytes.Length; i += 8)
+        {
+            sb.Append("    ");
+            int end = Math.Min(bytes.Length, i + 8);
+            for (int j = i; j < end; j++)
+            {
+                sb.Append($"0x{bytes[j]:x2}u");
+                if (j + 1 < bytes.Length)
+                    sb.Append(", ");
+            }
+            sb.Append(" \\\n");
+        }
+        sb.Append("  }\n\n");
+        sb.Append("#endif /* __GENERATED_TYPED_FIRMWARE_FINGERPRINT_H */\n");
+        return sb.ToString();
+    }
+}

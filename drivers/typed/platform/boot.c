@@ -1,9 +1,30 @@
 #include "drivers/typed/core/internal.h"
-#include "fs/inode/fs_typed_namespace.h"
+#include "drivers/typed/platform/dtb_decode.h"
 
+#include <nuttx/typed/platform.h>
+#include <stdio.h>
 #include <string.h>
 
-static const uint8_t k_boot_levels[6] =
+#ifdef __NuttX__
+#  include <syslog.h>
+#  if defined(CONFIG_FS_PROCFS) && !defined(CONFIG_DISABLE_MOUNTPOINT)
+#    include <errno.h>
+#    include <nuttx/fs/fs.h>
+#  endif
+#endif
+
+#define OS_BOOT_MAX_DMA_SLOTS 64u
+
+typedef struct dev_dma_binding
+{
+  const os_device_desc *dev;
+  uint32_t dma_index;
+  uint32_t refcount;
+  os_dma_token token;
+  bool active;
+} dev_dma_binding;
+
+static const os_init_level k_boot_stages[6] =
 {
   OS_INIT_LEVEL_SOC_CORE,
   OS_INIT_LEVEL_SOC_INFRA,
@@ -14,129 +35,272 @@ static const uint8_t k_boot_levels[6] =
 };
 
 static spinlock_t g_boot_lock = SP_UNLOCKED;
-static const os_platform_boot_desc *g_current_boot;
 static bool g_boot_running;
+static bool g_has_active_boot;
+static uint32_t g_boot_flags;
+static os_platform_boot_desc g_active_boot_copy;
+static const os_platform_boot_desc *g_active_boot_desc;
+static os_dtb_decoded_meta g_active_meta;
+static char g_last_boot_error[160];
+static dev_dma_binding g_dma_bindings[OS_BOOT_MAX_DMA_SLOTS];
 
-#if !defined(__ELF__)
-static const os_init_entry *g_init_entries[OS_CFG_MAX_INIT_ENTRIES];
-static uint32_t g_init_count;
-static const os_driver_desc *g_drivers[OS_CFG_MAX_DRIVERS];
-static uint32_t g_driver_count;
+static void record_boot_error(const char *msg)
+{
+  if (msg != NULL && msg[0] != '\0')
+    {
+      snprintf(g_last_boot_error, sizeof(g_last_boot_error), "%s", msg);
+#ifdef __NuttX__
+      syslog(LOG_ERR, "typed boot error: %s\n", g_last_boot_error);
 #endif
+    }
+}
 
-static bool valid_level(uint8_t level)
+static bool is_session_parked_family(os_family_kind family)
+{
+  return family == OS_FAMILY_UART ||
+         family == OS_FAMILY_SPI ||
+         family == OS_FAMILY_I2C;
+}
+
+void os_platform_note_boot_flags(uint32_t flags)
+{
+  irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
+  g_boot_flags |= flags;
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+}
+
+uint32_t os_platform_get_boot_flags(void)
+{
+  irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
+  uint32_t flags = g_boot_flags;
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+  return flags;
+}
+
+const char *os_platform_board_name(void)
+{
+  return g_active_meta.board_name != NULL ? g_active_meta.board_name : "";
+}
+
+uint64_t os_platform_system_clock_hz(void)
+{
+  return g_active_meta.system_clock_hz;
+}
+
+const os_platform_boot_desc *os_platform_current_boot_desc(void)
+{
+  return g_active_boot_desc;
+}
+
+uint32_t os_platform_device_count(void)
+{
+  return g_active_meta.device_count;
+}
+
+const os_device_desc *os_platform_device_at(uint32_t index)
+{
+  if (g_active_boot_desc == NULL || g_active_boot_desc->devices == NULL ||
+      index >= g_active_meta.device_count)
+    {
+      return NULL;
+    }
+
+  return &g_active_boot_desc->devices[index];
+}
+
+const os_device_desc *os_platform_find_by_name(const char *name)
 {
   uint32_t i;
-  for (i = 0u; i < 6u; i++)
+
+  if (name == NULL || name[0] == '\0' ||
+      g_active_boot_desc == NULL || g_active_boot_desc->devices == NULL)
     {
-      if (k_boot_levels[i] == level)
-        {
-          return true;
-        }
+      return NULL;
     }
 
-  return false;
-}
-
-static bool parse_prio(const char prio[3], uint8_t *out_val)
-{
-  if (prio[0] < '0' || prio[0] > '9' ||
-      prio[1] < '0' || prio[1] > '9' ||
-      prio[2] != '\0')
+  for (i = 0u; i < g_active_meta.device_count; i++)
     {
-      return false;
-    }
-
-  *out_val = (uint8_t)((prio[0] - '0') * 10 + (prio[1] - '0'));
-  return true;
-}
-
-#if defined(__ELF__)
-
-os_result os_init_register(const os_init_entry *entry)
-{
-  (void)entry;
-  return os_plat_res(OS_UNSUPPORTED);
-}
-
-os_result os_driver_register(const os_driver_desc *driver)
-{
-  (void)driver;
-  return os_plat_res(OS_UNSUPPORTED);
-}
-
-static os_result validate_elf_sections(void)
-{
-  if (__os_init_start != NULL && __os_init_end != NULL)
-    {
-      const os_init_entry *it;
-      for (it = __os_init_start; it < __os_init_end; it++)
+      const os_device_desc *dev = &g_active_boot_desc->devices[i];
+      if (dev->name != NULL && strcmp(dev->name, name) == 0)
         {
-          uint8_t pval = 0u;
-          if (it->name == NULL || it->fn == NULL ||
-              !valid_level(it->level) || !parse_prio(it->prio, &pval))
-            {
-              return os_plat_res(OS_INVALID_ARGUMENT);
-            }
-        }
-    }
-
-  if (__os_driver_reg_start != NULL && __os_driver_reg_end != NULL)
-    {
-      const os_driver_desc *a;
-      for (a = __os_driver_reg_start; a < __os_driver_reg_end; a++)
-        {
-          const os_driver_desc *b;
-          if (a->name == NULL || a->compatible == NULL ||
-              a->compatible[0] == '\0' || a->probe == NULL)
-            {
-              return os_plat_res(OS_INVALID_ARGUMENT);
-            }
-
-          for (b = __os_driver_reg_start; b < a; b++)
-            {
-              if (strcmp(a->compatible, b->compatible) == 0)
-                {
-                  return os_plat_res(OS_CONFIG_CONFLICT);
-                }
-            }
-        }
-    }
-
-  return OS_RESULT_OK;
-}
-
-static const os_driver_desc *find_registered_driver(const char *compatible)
-{
-  if (compatible != NULL &&
-      __os_driver_reg_start != NULL && __os_driver_reg_end != NULL)
-    {
-      const os_driver_desc *drv;
-      for (drv = __os_driver_reg_start; drv < __os_driver_reg_end; drv++)
-        {
-          if (strcmp(drv->compatible, compatible) == 0)
-            {
-              return drv;
-            }
+          return dev;
         }
     }
 
   return NULL;
 }
 
-static os_result run_init_stage(const os_platform_boot_desc *desc,
-                                uint8_t level)
+const os_device_desc *os_platform_chosen_console(void)
 {
-  if (__os_init_start != NULL && __os_init_end != NULL)
+  return g_active_meta.chosen_console;
+}
+
+const char *os_platform_last_boot_error(void)
+{
+  return g_last_boot_error;
+}
+
+os_result os_platform_resolve_alias(const char *alias_name,
+                                    bool optional,
+                                    os_family_kind expected_family,
+                                    const os_device_desc **out_dev)
+{
+  uint32_t i;
+
+  if (out_dev != NULL)
     {
-      const os_init_entry *it;
-      for (it = __os_init_start; it < __os_init_end; it++)
+      *out_dev = NULL;
+    }
+
+  if (alias_name == NULL || alias_name[0] == '\0' || out_dev == NULL)
+    {
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+
+  if (g_active_boot_desc == NULL)
+    {
+      return os_plat_res(OS_UNAVAILABLE);
+    }
+
+  for (i = 0u; i < g_active_boot_desc->alias_count; i++)
+    {
+      const os_alias_entry *ae = &g_active_boot_desc->aliases[i];
+      if (ae->alias != NULL && strcmp(ae->alias, alias_name) == 0)
         {
-          if (it->level == level)
+          if (expected_family != OS_FAMILY_NONE && ae->family != expected_family)
             {
-              os_result res = it->fn(desc);
+              return os_plat_res(OS_TYPE_MISMATCH);
+            }
+          if (ae->target == NULL)
+            {
+              return os_plat_res(OS_NOT_FOUND);
+            }
+          if (ae->target->state != OS_DEVICE_STATE_READY)
+            {
+              return os_plat_res(OS_UNAVAILABLE);
+            }
+          *out_dev = ae->target;
+          return OS_RESULT_OK;
+        }
+    }
+
+  return os_plat_res(optional ? OS_NOT_FOUND : OS_INVALID_ARGUMENT);
+}
+
+os_result os_platform_resolve_path(const char *path,
+                                   os_family_kind expected_family,
+                                   const os_device_desc **out_dev)
+{
+  const char *leaf;
+  const os_device_desc *dev;
+  uint32_t i;
+
+  if (out_dev != NULL)
+    {
+      *out_dev = NULL;
+    }
+
+  if (path == NULL || out_dev == NULL)
+    {
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+
+  if (strncmp(path, "/dev/typed/", 11u) != 0)
+    {
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+
+  leaf = path + 11u;
+  if (leaf[0] == '\0' || strchr(leaf, '/') != NULL)
+    {
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+
+  if (g_active_boot_desc == NULL)
+    {
+      return os_plat_res(OS_UNAVAILABLE);
+    }
+
+  /* Match aliases first, then physical device names */
+  for (i = 0u; i < g_active_boot_desc->alias_count; i++)
+    {
+      const os_alias_entry *ae = &g_active_boot_desc->aliases[i];
+      if (ae->alias != NULL && strcmp(ae->alias, leaf) == 0)
+        {
+          if (ae->target == NULL)
+            {
+              return os_plat_res(OS_NOT_FOUND);
+            }
+          if (expected_family != OS_FAMILY_NONE &&
+              ae->target->family != expected_family)
+            {
+              return os_plat_res(OS_TYPE_MISMATCH);
+            }
+          if (ae->target->state != OS_DEVICE_STATE_READY)
+            {
+              return os_plat_res(OS_UNAVAILABLE);
+            }
+          *out_dev = ae->target;
+          return OS_RESULT_OK;
+        }
+    }
+
+  dev = os_platform_find_by_name(leaf);
+  if (dev == NULL)
+    {
+      return os_plat_res(OS_NOT_FOUND);
+    }
+  if (expected_family != OS_FAMILY_NONE && dev->family != expected_family)
+    {
+      return os_plat_res(OS_TYPE_MISMATCH);
+    }
+  if (dev->state != OS_DEVICE_STATE_READY)
+    {
+      return os_plat_res(OS_UNAVAILABLE);
+    }
+
+  *out_dev = dev;
+  return OS_RESULT_OK;
+}
+
+os_result os_device_clock_enable(const os_device_desc *dev)
+{
+  uint32_t i;
+
+  if (dev == NULL)
+    {
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+  if (dev->resources == NULL || dev->resource_count == 0u)
+    {
+      return OS_RESULT_OK;
+    }
+
+  for (i = 0u; i < dev->resource_count; i++)
+    {
+      const os_resource *r = &dev->resources[i];
+      if (r->kind == OS_RESOURCE_CLOCK && r->provider != NULL)
+        {
+          const os_clock_provider *cp =
+            OS_CONTAINER_OF(r->provider, const os_clock_provider, base);
+          if (cp->enable != NULL)
+            {
+              os_result res = cp->enable(cp, r->config);
               if (res.code != OS_OK)
                 {
+                  while (i > 0u)
+                    {
+                      const os_resource *prev = &dev->resources[--i];
+                      if (prev->kind == OS_RESOURCE_CLOCK && prev->provider != NULL)
+                        {
+                          const os_clock_provider *pcp =
+                            OS_CONTAINER_OF(prev->provider, const os_clock_provider, base);
+                          if (pcp->disable != NULL)
+                            {
+                              (void)pcp->disable(pcp, prev->config);
+                            }
+                        }
+                    }
                   return res;
                 }
             }
@@ -146,274 +310,111 @@ static os_result run_init_stage(const os_platform_boot_desc *desc,
   return OS_RESULT_OK;
 }
 
-#else /* !defined(__ELF__) */
-
-os_result os_init_register(const os_init_entry *entry)
-{
-  irqstate_t flags;
-  uint8_t pval = 0u;
-  uint32_t pos;
-  uint32_t i;
-
-  if (entry == NULL || entry->name == NULL || entry->fn == NULL ||
-      !valid_level(entry->level) || !parse_prio(entry->prio, &pval))
-    {
-      return os_plat_res(OS_INVALID_ARGUMENT);
-    }
-
-  flags = spin_lock_irqsave(&g_boot_lock);
-  for (i = 0u; i < g_init_count; i++)
-    {
-      if (g_init_entries[i] == entry)
-        {
-          spin_unlock_irqrestore(&g_boot_lock, flags);
-          return OS_RESULT_OK;
-        }
-    }
-
-  if (g_init_count >= OS_CFG_MAX_INIT_ENTRIES)
-    {
-      spin_unlock_irqrestore(&g_boot_lock, flags);
-      return os_plat_res(OS_NO_MEMORY);
-    }
-
-  pos = g_init_count;
-  for (i = 0u; i < g_init_count; i++)
-    {
-      uint8_t cur_p = 0u;
-      (void)parse_prio(g_init_entries[i]->prio, &cur_p);
-      if (entry->level < g_init_entries[i]->level ||
-          (entry->level == g_init_entries[i]->level && pval < cur_p))
-        {
-          pos = i;
-          break;
-        }
-    }
-
-  for (i = g_init_count; i > pos; i--)
-    {
-      g_init_entries[i] = g_init_entries[i - 1u];
-    }
-
-  g_init_entries[pos] = entry;
-  g_init_count++;
-  spin_unlock_irqrestore(&g_boot_lock, flags);
-  return OS_RESULT_OK;
-}
-
-os_result os_driver_register(const os_driver_desc *driver)
-{
-  irqstate_t flags;
-  uint32_t i;
-
-  if (driver == NULL || driver->name == NULL || driver->compatible == NULL ||
-      driver->compatible[0] == '\0' || driver->probe == NULL)
-    {
-      return os_plat_res(OS_INVALID_ARGUMENT);
-    }
-
-  flags = spin_lock_irqsave(&g_boot_lock);
-  for (i = 0u; i < g_driver_count; i++)
-    {
-      if (g_drivers[i] == driver)
-        {
-          spin_unlock_irqrestore(&g_boot_lock, flags);
-          return OS_RESULT_OK;
-        }
-
-      if (strcmp(g_drivers[i]->compatible, driver->compatible) == 0)
-        {
-          spin_unlock_irqrestore(&g_boot_lock, flags);
-          return os_plat_res(OS_CONFIG_CONFLICT);
-        }
-    }
-
-  if (g_driver_count >= OS_CFG_MAX_DRIVERS)
-    {
-      spin_unlock_irqrestore(&g_boot_lock, flags);
-      return os_plat_res(OS_NO_MEMORY);
-    }
-
-  g_drivers[g_driver_count++] = driver;
-  spin_unlock_irqrestore(&g_boot_lock, flags);
-  return OS_RESULT_OK;
-}
-
-static os_result validate_elf_sections(void)
-{
-  return OS_RESULT_OK;
-}
-
-static const os_driver_desc *find_registered_driver(const char *compatible)
-{
-  irqstate_t flags;
-  const os_driver_desc *found = NULL;
-  uint32_t i;
-
-  if (compatible == NULL)
-    {
-      return NULL;
-    }
-
-  flags = spin_lock_irqsave(&g_boot_lock);
-  for (i = 0u; i < g_driver_count; i++)
-    {
-      if (strcmp(g_drivers[i]->compatible, compatible) == 0)
-        {
-          found = g_drivers[i];
-          break;
-        }
-    }
-
-  spin_unlock_irqrestore(&g_boot_lock, flags);
-  return found;
-}
-
-static os_result run_init_stage(const os_platform_boot_desc *desc,
-                                uint8_t level)
-{
-  irqstate_t flags = spin_lock_irqsave(&g_boot_lock);
-  uint32_t total = g_init_count;
-  uint32_t i;
-
-  spin_unlock_irqrestore(&g_boot_lock, flags);
-  for (i = 0u; i < total; i++)
-    {
-      const os_init_entry *entry = g_init_entries[i];
-      if (entry != NULL && entry->level == level)
-        {
-          os_result res = entry->fn(desc);
-          if (res.code != OS_OK)
-            {
-              return res;
-            }
-        }
-    }
-
-  return OS_RESULT_OK;
-}
-
-#endif /* defined(__ELF__) */
-
-static uint8_t effective_device_stage(const os_device_boot_desc *dev)
-{
-  if (dev->init_level != 0u)
-    {
-      return dev->init_level;
-    }
-
-  return dev->parent_device_id == 0u ?
-         OS_INIT_LEVEL_BUS : OS_INIT_LEVEL_EXTERNAL;
-}
-
-static void rollback_preprobe_resources(const os_device_boot_desc *dev,
-                                        uint32_t count)
-{
-  while (count > 0u)
-    {
-      const os_device_resource *r = &dev->resources[--count];
-      if (r->kind == OS_RESOURCE_PIN)
-        {
-          (void)os_typed_provider_pin_release(r->provider_device_id,
-                                              r->config);
-        }
-      else if (r->kind == OS_RESOURCE_CLOCK)
-        {
-          (void)os_typed_provider_clock_disable(r->provider_device_id,
-                                                r->config);
-        }
-    }
-}
-
-static void rollback_irq_resources(const os_device_boot_desc *dev,
-                                   uint32_t count)
-{
-  while (count > 0u)
-    {
-      const os_device_resource *r = &dev->resources[--count];
-      if (r->kind == OS_RESOURCE_IRQ)
-        {
-          (void)os_irq_disable(r->provider_device_id, r->config);
-        }
-    }
-}
-
-os_result os_typed_device_clock_enable(const os_device_boot_desc *dev)
+void os_device_clock_disable(const os_device_desc *dev)
 {
   uint32_t i;
 
   if (dev == NULL || dev->resources == NULL)
     {
-      return OS_RESULT_OK;
+      return;
+    }
+
+  i = dev->resource_count;
+  while (i > 0u)
+    {
+      const os_resource *r = &dev->resources[--i];
+      if (r->kind == OS_RESOURCE_CLOCK && r->provider != NULL)
+        {
+          const os_clock_provider *cp =
+            OS_CONTAINER_OF(r->provider, const os_clock_provider, base);
+          if (cp->disable != NULL)
+            {
+              (void)cp->disable(cp, r->config);
+            }
+        }
+    }
+}
+
+os_result os_device_clock_rate_hz(const os_device_desc *dev,
+                                  uint32_t index,
+                                  uint64_t *out_hz)
+{
+  uint32_t seen = 0u;
+  uint32_t i;
+
+  if (dev == NULL || out_hz == NULL)
+    {
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+
+  *out_hz = 0u;
+  if (dev->resources == NULL)
+    {
+      return os_plat_res(OS_NOT_FOUND);
     }
 
   for (i = 0u; i < dev->resource_count; i++)
     {
-      const os_device_resource *r = &dev->resources[i];
-      if (r->kind == OS_RESOURCE_CLOCK)
+      const os_resource *r = &dev->resources[i];
+      if (r->kind == OS_RESOURCE_CLOCK && r->provider != NULL)
         {
-          os_result res = os_typed_provider_clock_enable(r->provider_device_id,
-                                                         r->config);
-          if (res.code != OS_OK)
+          if (seen == index)
             {
-              while (i > 0u)
+              const os_clock_provider *cp =
+                OS_CONTAINER_OF(r->provider, const os_clock_provider, base);
+              if (cp->get_rate_hz == NULL)
                 {
-                  const os_device_resource *prev = &dev->resources[--i];
-                  if (prev->kind == OS_RESOURCE_CLOCK)
-                    {
-                      (void)os_typed_provider_clock_disable(
-                          prev->provider_device_id, prev->config);
-                    }
+                  return os_plat_res(OS_UNSUPPORTED);
                 }
-
-              return res;
+              return cp->get_rate_hz(cp, r->config, out_hz);
             }
+          seen++;
         }
     }
 
-  return OS_RESULT_OK;
+  return os_plat_res(OS_NOT_FOUND);
 }
 
-void os_typed_device_clock_disable(const os_device_boot_desc *dev)
-{
-  uint32_t count;
-
-  if (dev == NULL || dev->resources == NULL)
-    {
-      return;
-    }
-
-  count = dev->resource_count;
-  while (count > 0u)
-    {
-      const os_device_resource *r = &dev->resources[--count];
-      if (r->kind == OS_RESOURCE_CLOCK)
-        {
-          (void)os_typed_provider_clock_disable(r->provider_device_id,
-                                                r->config);
-        }
-    }
-}
-
-os_result os_typed_device_irq_enable(const os_device_boot_desc *dev)
+os_result os_device_pin_apply(const os_device_desc *dev)
 {
   uint32_t i;
 
-  if (dev == NULL || dev->resources == NULL)
+  if (dev == NULL)
+    {
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+  if (dev->resources == NULL || dev->resource_count == 0u)
     {
       return OS_RESULT_OK;
     }
 
   for (i = 0u; i < dev->resource_count; i++)
     {
-      const os_device_resource *r = &dev->resources[i];
-      if (r->kind == OS_RESOURCE_IRQ)
+      const os_resource *r = &dev->resources[i];
+      if (r->kind == OS_RESOURCE_PIN && r->provider != NULL)
         {
-          os_result res = os_irq_enable(r->provider_device_id, r->config);
-          if (res.code != OS_OK)
+          const os_pin_provider *pp =
+            OS_CONTAINER_OF(r->provider, const os_pin_provider, base);
+          if (pp->apply != NULL)
             {
-              rollback_irq_resources(dev, i);
-              return res;
+              os_result res = pp->apply(pp, r->config);
+              if (res.code != OS_OK)
+                {
+                  while (i > 0u)
+                    {
+                      const os_resource *prev = &dev->resources[--i];
+                      if (prev->kind == OS_RESOURCE_PIN && prev->provider != NULL)
+                        {
+                          const os_pin_provider *ppp =
+                            OS_CONTAINER_OF(prev->provider, const os_pin_provider, base);
+                          if (ppp->release != NULL)
+                            {
+                              (void)ppp->release(ppp, prev->config);
+                            }
+                        }
+                    }
+                  return res;
+                }
             }
         }
     }
@@ -421,119 +422,382 @@ os_result os_typed_device_irq_enable(const os_device_boot_desc *dev)
   return OS_RESULT_OK;
 }
 
-void os_typed_device_irq_disable(const os_device_boot_desc *dev)
+void os_device_pin_release(const os_device_desc *dev)
 {
-  if (dev != NULL && dev->resources != NULL)
+  uint32_t i;
+
+  if (dev == NULL || dev->resources == NULL)
     {
-      rollback_irq_resources(dev, dev->resource_count);
+      return;
+    }
+
+  i = dev->resource_count;
+  while (i > 0u)
+    {
+      const os_resource *r = &dev->resources[--i];
+      if (r->kind == OS_RESOURCE_PIN && r->provider != NULL)
+        {
+          const os_pin_provider *pp =
+            OS_CONTAINER_OF(r->provider, const os_pin_provider, base);
+          if (pp->release != NULL)
+            {
+              (void)pp->release(pp, r->config);
+            }
+        }
     }
 }
 
-static void probe_one_device(const os_platform_boot_desc *desc,
-                             const os_device_boot_desc *dev)
+os_result os_device_irq_attach(const os_device_desc *dev,
+                               uint32_t index,
+                               os_irq_listener *listener)
 {
-  const os_driver_desc *drv;
-  os_result res;
+  uint32_t seen = 0u;
   uint32_t i;
 
-  (void)desc;
-
-  (void)os_typed_registry_set_state(dev->device_id,
-                                    OS_DEVICE_STATE_INITIALIZING,
-                                    os_plat_res(OS_PENDING));
-
-  if (dev->compatible == NULL && dev->family_id == OS_FAMILY_NONE &&
-      dev->resource_count == 0u)
+  if (dev == NULL)
     {
-      (void)os_typed_registry_set_state(dev->device_id,
-                                        OS_DEVICE_STATE_READY, OS_RESULT_OK);
-      return;
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+  if (dev->resources == NULL)
+    {
+      return os_plat_res(OS_NOT_FOUND);
     }
 
-  drv = find_registered_driver(dev->compatible);
-  if (drv == NULL)
-    {
-      (void)os_typed_registry_set_state(dev->device_id,
-                                        OS_DEVICE_STATE_FAILED,
-                                        os_plat_res(OS_NOT_FOUND));
-      return;
-    }
-
-  /* Phase A: Enable CLOCK and PIN resources BEFORE driver->probe(dev) */
   for (i = 0u; i < dev->resource_count; i++)
     {
-      const os_device_resource *r = &dev->resources[i];
-      if (r->kind == OS_RESOURCE_CLOCK)
+      const os_resource *r = &dev->resources[i];
+      if (r->kind == OS_RESOURCE_IRQ && r->provider != NULL)
         {
-          res = os_typed_provider_clock_enable(r->provider_device_id,
-                                               r->config);
-        }
-      else if (r->kind == OS_RESOURCE_PIN)
-        {
-          res = os_typed_provider_pin_apply(r->provider_device_id, r->config);
-        }
-      else if (r->kind == OS_RESOURCE_IRQ)
-        {
-          continue;
-        }
-      else
-        {
-          res = os_plat_res(OS_INVALID_ARGUMENT);
-        }
-
-      if (res.code != OS_OK)
-        {
-          rollback_preprobe_resources(dev, i);
-          (void)os_typed_registry_set_state(dev->device_id,
-                                            OS_DEVICE_STATE_FAILED, res);
-          return;
+          if (seen == index)
+            {
+              const os_irq_provider *ip =
+                OS_CONTAINER_OF(r->provider, const os_irq_provider, base);
+              if (ip->attach == NULL)
+                {
+                  return os_plat_res(OS_UNSUPPORTED);
+                }
+              return ip->attach(ip, r->config, listener);
+            }
+          seen++;
         }
     }
 
-  /* Phase B: Invoke driver->probe(dev) while NVIC IRQ line is still masked */
-  res = drv->probe(dev);
+  return os_plat_res(OS_NOT_FOUND);
+}
+
+os_result os_device_irq_enable(const os_device_desc *dev)
+{
+  uint32_t i;
+
+  if (dev == NULL)
+    {
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+  if (dev->resources == NULL || dev->resource_count == 0u)
+    {
+      return OS_RESULT_OK;
+    }
+
+  for (i = 0u; i < dev->resource_count; i++)
+    {
+      const os_resource *r = &dev->resources[i];
+      if (r->kind == OS_RESOURCE_IRQ && r->provider != NULL)
+        {
+          const os_irq_provider *ip =
+            OS_CONTAINER_OF(r->provider, const os_irq_provider, base);
+          if (ip->enable != NULL)
+            {
+              os_result res = ip->enable(ip, r->config);
+              if (res.code != OS_OK)
+                {
+                  while (i > 0u)
+                    {
+                      const os_resource *prev = &dev->resources[--i];
+                      if (prev->kind == OS_RESOURCE_IRQ && prev->provider != NULL)
+                        {
+                          const os_irq_provider *pip =
+                            OS_CONTAINER_OF(prev->provider, const os_irq_provider, base);
+                          if (pip->disable != NULL)
+                            {
+                              (void)pip->disable(pip, prev->config);
+                            }
+                        }
+                    }
+                  return res;
+                }
+            }
+        }
+    }
+
+  return OS_RESULT_OK;
+}
+
+void os_device_irq_disable(const os_device_desc *dev)
+{
+  uint32_t i;
+
+  if (dev == NULL || dev->resources == NULL)
+    {
+      return;
+    }
+
+  i = dev->resource_count;
+  while (i > 0u)
+    {
+      const os_resource *r = &dev->resources[--i];
+      if (r->kind == OS_RESOURCE_IRQ && r->provider != NULL)
+        {
+          const os_irq_provider *ip =
+            OS_CONTAINER_OF(r->provider, const os_irq_provider, base);
+          if (ip->disable != NULL)
+            {
+              (void)ip->disable(ip, r->config);
+            }
+        }
+    }
+}
+
+os_result os_device_dma_reserve(const os_device_desc *dev)
+{
+  uint32_t dma_idx = 0u;
+  uint32_t i;
+
+  if (dev == NULL)
+    {
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+  if (dev->resources == NULL || dev->resource_count == 0u)
+    {
+      return OS_RESULT_OK;
+    }
+
+  for (i = 0u; i < dev->resource_count; i++)
+    {
+      const os_resource *r = &dev->resources[i];
+      if (r->kind == OS_RESOURCE_DMA && r->provider != NULL)
+        {
+          const os_dma_provider *dp =
+            OS_CONTAINER_OF(r->provider, const os_dma_provider, base);
+          os_dma_token tok = { NULL, 0u };
+          irqstate_t irq;
+          uint32_t free_slot = UINT32_MAX;
+          uint32_t s;
+
+          irq = spin_lock_irqsave(&g_boot_lock);
+          for (s = 0u; s < OS_BOOT_MAX_DMA_SLOTS; s++)
+            {
+              if (g_dma_bindings[s].active &&
+                  g_dma_bindings[s].dev == dev &&
+                  g_dma_bindings[s].dma_index == dma_idx)
+                {
+                  g_dma_bindings[s].refcount++;
+                  free_slot = UINT32_MAX - 1u;
+                  break;
+                }
+              if (!g_dma_bindings[s].active && free_slot == UINT32_MAX)
+                {
+                  free_slot = s;
+                }
+            }
+          spin_unlock_irqrestore(&g_boot_lock, irq);
+
+          if (free_slot == UINT32_MAX - 1u)
+            {
+              dma_idx++;
+              continue;
+            }
+          if (free_slot == UINT32_MAX)
+            {
+              os_device_dma_release(dev);
+              return os_plat_res(OS_NO_MEMORY);
+            }
+
+          if (dp->reserve != NULL)
+            {
+              os_result res = dp->reserve(dp, r->config, &tok);
+              if (res.code != OS_OK)
+                {
+                  os_device_dma_release(dev);
+                  return res;
+                }
+            }
+          else
+            {
+              tok.provider = r->provider;
+              tok.slot = dma_idx;
+            }
+
+          irq = spin_lock_irqsave(&g_boot_lock);
+          g_dma_bindings[free_slot].dev = dev;
+          g_dma_bindings[free_slot].dma_index = dma_idx;
+          g_dma_bindings[free_slot].refcount = 1u;
+          g_dma_bindings[free_slot].token = tok;
+          g_dma_bindings[free_slot].active = true;
+          spin_unlock_irqrestore(&g_boot_lock, irq);
+
+          dma_idx++;
+        }
+    }
+
+  return OS_RESULT_OK;
+}
+
+void os_device_dma_release(const os_device_desc *dev)
+{
+  uint32_t s;
+
+  if (dev == NULL)
+    {
+      return;
+    }
+
+  s = OS_BOOT_MAX_DMA_SLOTS;
+  while (s > 0u)
+    {
+      os_dma_token tok = { NULL, 0u };
+      bool do_rel = false;
+      irqstate_t irq;
+
+      s--;
+      irq = spin_lock_irqsave(&g_boot_lock);
+      if (g_dma_bindings[s].active && g_dma_bindings[s].dev == dev)
+        {
+          if (g_dma_bindings[s].refcount > 1u)
+            {
+              g_dma_bindings[s].refcount--;
+            }
+          else
+            {
+              tok = g_dma_bindings[s].token;
+              memset(&g_dma_bindings[s], 0, sizeof(g_dma_bindings[s]));
+              do_rel = true;
+            }
+        }
+      spin_unlock_irqrestore(&g_boot_lock, irq);
+
+      if (do_rel && tok.provider != NULL)
+        {
+          const os_dma_provider *dp =
+            OS_CONTAINER_OF(tok.provider, const os_dma_provider, base);
+          if (dp->release != NULL)
+            {
+              (void)dp->release(dp, &tok);
+            }
+        }
+    }
+}
+
+os_result os_device_dma_token(const os_device_desc *dev,
+                              uint32_t index,
+                              os_dma_token *out_token)
+{
+  irqstate_t irq;
+  uint32_t s;
+
+  if (dev == NULL || out_token == NULL)
+    {
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+
+  memset(out_token, 0, sizeof(*out_token));
+  irq = spin_lock_irqsave(&g_boot_lock);
+  for (s = 0u; s < OS_BOOT_MAX_DMA_SLOTS; s++)
+    {
+      if (g_dma_bindings[s].active &&
+          g_dma_bindings[s].dev == dev &&
+          g_dma_bindings[s].dma_index == index)
+        {
+          *out_token = g_dma_bindings[s].token;
+          spin_unlock_irqrestore(&g_boot_lock, irq);
+          return OS_RESULT_OK;
+        }
+    }
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+  return os_plat_res(OS_NOT_FOUND);
+}
+
+static void probe_one_device(os_device_desc *dev)
+{
+  os_result res;
+
+  if (dev->driver == NULL || dev->driver->probe == NULL)
+    {
+      dev->state = OS_DEVICE_STATE_FAILED;
+      return;
+    }
+
+  /* Phase A: Enable CLOCK, apply PIN, reserve DMA before probe */
+  res = os_device_clock_enable(dev);
   if (res.code != OS_OK)
     {
-      rollback_preprobe_resources(dev, dev->resource_count);
-      (void)os_typed_registry_set_state(dev->device_id,
-                                        OS_DEVICE_STATE_FAILED, res);
+      dev->state = OS_DEVICE_STATE_FAILED;
       return;
     }
 
-  /* Phase C: Session-bound peripherals park Clock & keep NVIC IRQ masked until
-   * opened, except the early-console device whose clock stays active across
-   * Stage 30 -> Stage 60 handoff. Non-session kernel controllers enable IRQ
-   * immediately after probe.
-   */
-  if (os_typed_has_family_binding(dev->device_id))
+  res = os_device_pin_apply(dev);
+  if (res.code != OS_OK)
     {
-      bool keep_console_clk = false;
+      os_device_clock_disable(dev);
+      dev->state = OS_DEVICE_STATE_FAILED;
+      return;
+    }
+
+  res = os_device_dma_reserve(dev);
+  if (res.code != OS_OK)
+    {
+      os_device_pin_release(dev);
+      os_device_clock_disable(dev);
+      dev->state = OS_DEVICE_STATE_FAILED;
+      return;
+    }
+
+  /* Phase B: Probe driver while device IRQ remains masked */
+  res = dev->driver->probe(dev, dev->hw_config);
+  if (res.code != OS_OK)
+    {
+      os_device_irq_disable(dev);
+      os_device_dma_release(dev);
+      os_device_pin_release(dev);
+      os_device_clock_disable(dev);
+      dev->state = OS_DEVICE_STATE_FAILED;
+      return;
+    }
+
+  /* Phase C: Session-bound peripherals park clock and keep IRQ masked until a
+   * session opens. DMA reservations stay held across all boot probe stages so
+   * cross-device DMA stream conflicts in untrusted DTBs are guaranteed to fail
+   * probe, and are parked once all probe stages complete.
+   */
+  if (is_session_parked_family(dev->family))
+    {
+      bool keep_console_clock = false;
 #ifdef CONFIG_OS_CONSOLE
-      keep_console_clk = desc->console_device_id != 0u &&
-                         dev->device_id == desc->console_device_id;
+      keep_console_clock = (g_active_meta.chosen_console == dev);
 #endif
-      if (!keep_console_clk)
+      if (!keep_console_clock)
         {
-          os_typed_device_clock_disable(dev);
+          os_device_clock_disable(dev);
         }
     }
   else
     {
-      res = os_typed_device_irq_enable(dev);
+      res = os_device_irq_enable(dev);
       if (res.code != OS_OK)
         {
-          rollback_preprobe_resources(dev, dev->resource_count);
-          (void)os_typed_registry_set_state(dev->device_id,
-                                            OS_DEVICE_STATE_FAILED, res);
+          os_device_dma_release(dev);
+          os_device_pin_release(dev);
+          os_device_clock_disable(dev);
+          dev->state = OS_DEVICE_STATE_FAILED;
           return;
         }
     }
 
-  (void)os_typed_registry_set_state(dev->device_id,
-                                    OS_DEVICE_STATE_READY, OS_RESULT_OK);
+  dev->state = OS_DEVICE_STATE_READY;
 }
 
-static void run_device_stage(const os_platform_boot_desc *desc, uint8_t stage)
+static void run_probe_stage(const os_platform_boot_desc *boot_desc,
+                            uint32_t device_count,
+                            os_init_level stage)
 {
   bool progressed;
   uint32_t i;
@@ -541,188 +805,156 @@ static void run_device_stage(const os_platform_boot_desc *desc, uint8_t stage)
   do
     {
       progressed = false;
-      for (i = 0u; i < desc->device_count; i++)
+      for (i = 0u; i < device_count; i++)
         {
-          const os_device_boot_desc *dev = &desc->devices[i];
-          uint16_t state = 0u;
-
-          if (effective_device_stage(dev) != stage)
+          os_device_desc *dev = &boot_desc->devices[i];
+          if (dev->init_level != stage || dev->state != OS_DEVICE_STATE_UNPROBED)
             {
               continue;
             }
 
-          if (os_typed_registry_get_state(dev->device_id, &state, NULL).code !=
-                  OS_OK ||
-              state != OS_DEVICE_STATE_REGISTERED)
+          if (dev->parent != NULL)
             {
-              continue;
-            }
-
-          if (dev->parent_device_id != 0u)
-            {
-              uint16_t pstate = 0u;
-              if (dev->parent_device_id == dev->device_id ||
-                  os_typed_registry_get_state(dev->parent_device_id, &pstate,
-                                              NULL).code != OS_OK)
+              if (dev->parent->state == OS_DEVICE_STATE_FAILED)
                 {
-                  (void)os_typed_registry_set_state(
-                      dev->device_id, OS_DEVICE_STATE_FAILED,
-                      os_plat_res(OS_CONFIG_CONFLICT));
+                  dev->state = OS_DEVICE_STATE_FAILED;
                   progressed = true;
                   continue;
                 }
-
-              if (pstate == OS_DEVICE_STATE_FAILED)
-                {
-                  (void)os_typed_registry_set_state(
-                      dev->device_id, OS_DEVICE_STATE_FAILED,
-                      os_plat_res(OS_DEPENDENCY_FAILED));
-                  progressed = true;
-                  continue;
-                }
-
-              if (pstate != OS_DEVICE_STATE_READY)
+              if (dev->parent->state != OS_DEVICE_STATE_READY)
                 {
                   continue;
                 }
             }
 
-          probe_one_device(desc, dev);
+          probe_one_device(dev);
           progressed = true;
         }
     }
   while (progressed);
 
-  for (i = 0u; i < desc->device_count; i++)
+  for (i = 0u; i < device_count; i++)
     {
-      const os_device_boot_desc *dev = &desc->devices[i];
-      uint16_t state = 0u;
-      if (effective_device_stage(dev) == stage &&
-          os_typed_registry_get_state(dev->device_id, &state, NULL).code ==
-              OS_OK &&
-          state == OS_DEVICE_STATE_REGISTERED)
+      os_device_desc *dev = &boot_desc->devices[i];
+      if (dev->init_level == stage && dev->state == OS_DEVICE_STATE_UNPROBED)
         {
-          (void)os_typed_registry_set_state(
-              dev->device_id, OS_DEVICE_STATE_FAILED,
-              os_plat_res(OS_DEPENDENCY_FAILED));
+          dev->state = OS_DEVICE_STATE_FAILED;
         }
     }
 }
 
-os_result os_platform_boot(const os_platform_boot_desc *desc,
-                           os_deadline deadline)
+os_result os_platform_boot(const uint8_t *blob,
+                           uint32_t blob_bytes,
+                           const os_platform_boot_desc *boot_desc)
 {
-  irqstate_t flags;
+  irqstate_t irq;
   os_result res;
+  os_dtb_decoded_meta meta;
+  char err_msg[160];
   uint32_t s;
   uint32_t i;
-
-  (void)deadline;
-  if (desc == NULL ||
-      (desc->device_count > 0u && desc->devices == NULL))
-    {
-      return os_plat_res(OS_INVALID_ARGUMENT);
-    }
 
   if (up_interrupt_context())
     {
       return os_plat_res(OS_INVALID_CONTEXT);
     }
 
-  flags = spin_lock_irqsave(&g_boot_lock);
+  irq = spin_lock_irqsave(&g_boot_lock);
   if (g_boot_running)
     {
-      spin_unlock_irqrestore(&g_boot_lock, flags);
+      spin_unlock_irqrestore(&g_boot_lock, irq);
       return os_plat_res(OS_BUSY);
     }
-
   g_boot_running = true;
-  g_current_boot = desc;
-  spin_unlock_irqrestore(&g_boot_lock, flags);
+  g_last_boot_error[0] = '\0';
+  memset(g_dma_bindings, 0, sizeof(g_dma_bindings));
+  spin_unlock_irqrestore(&g_boot_lock, irq);
 
-  res = validate_elf_sections();
+  err_msg[0] = '\0';
+  res = os_dtb_decode_into_pools(blob, blob_bytes, boot_desc,
+                                 &meta, err_msg, sizeof(err_msg));
   if (res.code != OS_OK)
     {
+      record_boot_error(err_msg);
       goto out;
     }
 
-  /* Reset core kernel registries cleanly before executing staged boot */
-  os_typed_namespace_reset();
-  os_typed_requests_reset();
-  os_typed_sessions_reset();
-  os_typed_providers_reset();
-  os_typed_registry_reset();
+  g_active_boot_copy = *boot_desc;
+  g_has_active_boot = true;
+  g_active_boot_desc = &g_active_boot_copy;
+  g_active_meta = meta;
 
-  /* Validate and pre-register all declared devices & reserve /dev paths */
-  for (i = 0u; i < desc->device_count; i++)
-    {
-      const os_device_boot_desc *dev = &desc->devices[i];
-      if (dev->init_level != 0u && !valid_level(dev->init_level))
-        {
-          res = os_plat_res(OS_CONFIG_CONFLICT);
-          goto out;
-        }
-
-      if (dev->path != NULL && os_typed_namespace_vfs_conflicts(dev->path))
-        {
-          res = os_plat_res(OS_ALREADY_EXISTS);
-          goto out;
-        }
-
-      res = os_typed_registry_add(dev);
-      if (res.code != OS_OK)
-        {
-          goto out;
-        }
-    }
-
-  /* Execute the 6 canonical boot stages in strict ascending order */
   for (s = 0u; s < 6u; s++)
     {
-      uint8_t level = k_boot_levels[s];
-      res = run_init_stage(desc, level);
-      if (res.code != OS_OK)
+      run_probe_stage(boot_desc, meta.device_count, k_boot_stages[s]);
+#if defined(__NuttX__) && defined(CONFIG_FS_PROCFS) && \
+    !defined(CONFIG_DISABLE_MOUNTPOINT)
+      if (k_boot_stages[s] == OS_INIT_LEVEL_FILESYSTEM)
         {
+#  ifdef CONFIG_NSH_PROC_MOUNTPOINT
+          const char *mountpoint = CONFIG_NSH_PROC_MOUNTPOINT;
+#  else
+          const char *mountpoint = "/proc";
+#  endif
+          int mret = nx_mount(NULL, mountpoint, "procfs", 0, NULL);
+          if (mret < 0 && mret != -EEXIST)
+            {
+              snprintf(err_msg, sizeof(err_msg),
+                       "procfs auto-mount at '%s' failed (%d)",
+                       mountpoint, mret);
+              record_boot_error(err_msg);
+              res = os_plat_res(OS_IO_ERROR);
+              goto out;
+            }
+        }
+#endif
+    }
+
+  /* Park boot-time DMA reservations for session-bound peripherals now that
+   * cross-device DMA conflict verification across all 6 stages is complete.
+   */
+  for (i = 0u; i < meta.device_count; i++)
+    {
+      const os_device_desc *dev = &boot_desc->devices[i];
+      if (dev->state == OS_DEVICE_STATE_READY &&
+          is_session_parked_family(dev->family))
+        {
+          os_device_dma_release(dev);
+        }
+    }
+
+  /* Verify all required aliases and chosen.console probed successfully */
+  for (i = 0u; i < boot_desc->alias_count; i++)
+    {
+      const os_alias_entry *ae = &boot_desc->aliases[i];
+      if (!ae->optional &&
+          (ae->target == NULL || ae->target->state != OS_DEVICE_STATE_READY))
+        {
+          snprintf(err_msg, sizeof(err_msg),
+                   "required alias '%s' target device failed to probe",
+                   ae->alias != NULL ? ae->alias : "<null>");
+          record_boot_error(err_msg);
+          res = os_plat_res(OS_DEPENDENCY_FAILED);
           goto out;
         }
-
-      run_device_stage(desc, level);
     }
 
-#ifdef CONFIG_OS_CONSOLE
-  /* If Stage 60 console service did not claim console_device_id, park clock */
-  if (desc->console_device_id != 0u &&
-      !os_typed_has_active_session(desc->console_device_id))
+  if (meta.chosen_console != NULL &&
+      meta.chosen_console->state != OS_DEVICE_STATE_READY)
     {
-      uint16_t cstate = 0u;
-      const os_device_boot_desc *cdev =
-          os_typed_registry_find_by_id(desc->console_device_id);
-      if (cdev != NULL &&
-          os_typed_registry_get_state(cdev->device_id, &cstate, NULL).code ==
-              OS_OK &&
-          cstate == OS_DEVICE_STATE_READY &&
-          os_typed_has_family_binding(cdev->device_id))
-        {
-          os_typed_device_clock_disable(cdev);
-        }
+      snprintf(err_msg, sizeof(err_msg),
+               "chosen.console '%s' failed to probe",
+               meta.chosen_console->name != NULL ? meta.chosen_console->name : "<null>");
+      record_boot_error(err_msg);
+      res = os_plat_res(OS_DEPENDENCY_FAILED);
+      goto out;
     }
-#endif
 
   res = OS_RESULT_OK;
 
 out:
-  flags = spin_lock_irqsave(&g_boot_lock);
+  irq = spin_lock_irqsave(&g_boot_lock);
   g_boot_running = false;
-  spin_unlock_irqrestore(&g_boot_lock, flags);
+  spin_unlock_irqrestore(&g_boot_lock, irq);
   return res;
-}
-
-const os_platform_boot_desc *os_platform_boot_current(void)
-{
-  return g_current_boot;
-}
-
-const os_device_boot_desc *os_platform_find_device(os_device_id device_id)
-{
-  return os_typed_registry_find_by_id(device_id);
 }

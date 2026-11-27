@@ -1,6 +1,6 @@
-<Window x:Class="Nuttx.CSConfig.Wpf.CatalogWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="clr-namespace:Nuttx.CSConfig.Wpf"
-        Title="CSConfig · NuttX 配置" Width="1220" Height="800" MinWidth="850" MinHeight="550"
+<Window x:Class="CSConfig.Wpf.CatalogWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="clr-namespace:CSConfig.Wpf"
+        Title="CSConfig 配置编辑器" Width="1220" Height="800" MinWidth="850" MinHeight="550"
         WindowStartupLocation="CenterScreen" FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="14"
         Background="#F6F8F6" Foreground="#193634" ContentRendered="OnReady" Closing="OnClosing">
     <Window.InputBindings>
@@ -78,9 +78,9 @@
                     </Menu>
                     <Button Visibility="Collapsed" x:Name="ExampleButton" Content="C# 计算示例" Click="ToggleExample"/>
                     <Button Visibility="Collapsed" x:Name="BaselineButton" Content="更换基线…" Click="OpenBaseline"/>
-                    <Button Visibility="Collapsed" x:Name="ExportButton" Content="导出 config.h…" Click="Export" IsEnabled="False"/>
+                    <Button Visibility="Collapsed" x:Name="ExportButton" Content="导出头文件…" Click="Export" IsEnabled="False"/>
                 </StackPanel>
-                <TextBlock Foreground="White" Text="CSConfig  /  NuttX 配置" FontSize="22" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                <TextBlock x:Name="BannerTitle" Foreground="White" Text="CSConfig 配置" FontSize="22" FontWeight="SemiBold" VerticalAlignment="Center"/>
             </DockPanel>
         </Border>
         <Border DockPanel.Dock="Bottom" Background="#E6EFEA" Padding="16,8">
@@ -126,95 +126,229 @@
                     </DataGrid.Columns>
                 </DataGrid>
             </DockPanel>
-            <Grid x:Name="Editor" Visibility="Collapsed">
-            <Grid.ColumnDefinitions><ColumnDefinition Width="42*" MinWidth="295"/><ColumnDefinition Width="5"/><ColumnDefinition Width="58*" MinWidth="360"/></Grid.ColumnDefinitions>
-            <DockPanel Margin="15,16,8,12">
-                <StackPanel DockPanel.Dock="Top">
-                    <TextBlock Text="配置目录" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,8"/>
-                    <TextBlock Text="搜索名称、提示或源路径" FontSize="12" Foreground="#49605D" Margin="0,0,0,3"/>
-                    <TextBox x:Name="Search" Padding="6" ToolTip="搜索配置名、提示或源路径" AutomationProperties.Name="搜索配置名、提示或源路径" TextChanged="FilterChanged"/>
-                    <DockPanel Margin="0,8,0,8">
-                        <TextBlock DockPanel.Dock="Right" x:Name="Count" VerticalAlignment="Center" Foreground="#49605D"/>
-                        <ComboBox x:Name="Grouping" Width="130" HorizontalAlignment="Left" SelectedIndex="0" SelectionChanged="FilterChanged">
-                            <ComboBoxItem Content="按菜单浏览"/><ComboBoxItem Content="按源文件浏览"/>
-                        </ComboBox>
-                    </DockPanel>
-                </StackPanel>
-                <CheckBox x:Name="ShowHidden" DockPanel.Dock="Top" Content="显示全部（含不可用项）" Margin="0,0,0,7" Click="VisibilityChanged"/>
-                <ListBox x:Name="Tree" SelectionMode="Single" SelectionChanged="Selected"
-                         PreviewKeyDown="TreePreviewKeyDown"
-                         PreviewMouseRightButtonDown="TreeRightButtonDown" ContextMenuOpening="TreeContextMenuOpening"
-                         BorderBrush="#CDDAD3" Background="White" HorizontalContentAlignment="Stretch"
-                         VirtualizingPanel.IsVirtualizing="True"
-                         VirtualizingPanel.VirtualizationMode="Recycling"
-                         VirtualizingPanel.ScrollUnit="Pixel"
-                         VirtualizingPanel.CacheLength="1,1"
-                         VirtualizingPanel.CacheLengthUnit="Page"
-                         ScrollViewer.CanContentScroll="True"
-                         ScrollViewer.HorizontalScrollBarVisibility="Auto"
-                         AutomationProperties.Name="配置目录">
-                    <ListBox.ItemContainerStyle>
-                        <Style TargetType="ListBoxItem">
-                            <Setter Property="Padding" Value="4,1"/>
-                            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
-                            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
-                            <EventSetter Event="MouseDoubleClick" Handler="TreeItemDoubleClick"/>
-                        </Style>
-                    </ListBox.ItemContainerStyle>
-                    <ListBox.CommandBindings>
-                        <CommandBinding Command="ApplicationCommands.Copy" Executed="CopyFromTree" CanExecute="CanCopyFromTree"/>
-                    </ListBox.CommandBindings>
-                    <ListBox.ContextMenu>
-                        <ContextMenu x:Name="TreeContextMenu">
-                            <MenuItem x:Name="TreeCopyTitleMenuItem" Header="复制显示名称" Click="CopyHeadingClick"/>
-                            <MenuItem x:Name="TreeCopyMacroMenuItem" Header="复制 CONFIG_ 宏名" InputGestureText="Ctrl+C" Click="CopyMacroClick"/>
-                        </ContextMenu>
-                    </ListBox.ContextMenu>
-                </ListBox>
-            </DockPanel>
-            <GridSplitter Grid.Column="1" Width="5" HorizontalAlignment="Stretch" Background="#DCE4DF"/>
-            <ScrollViewer Grid.Column="2" VerticalScrollBarVisibility="Auto">
-                <ScrollViewer.Resources>
-                    <Style TargetType="TextBlock">
-                        <Setter Property="TextWrapping" Value="Wrap"/>
-                    </Style>
-                </ScrollViewer.Resources>
-                <StackPanel Margin="23,20">
-                    <TextBlock x:Name="Breadcrumb" Visibility="Collapsed" Foreground="#455F58" FontSize="12" Margin="0,0,0,6"/>
-                    <TextBlock x:Name="Kind" Foreground="#266955" FontWeight="SemiBold" FontSize="13"/>
-                    <WrapPanel Margin="0,4,0,4">
-                        <TextBlock x:Name="Heading" Text="选择菜单或配置项" FontSize="24" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                        <Button x:Name="CopyTitleButton" Visibility="Collapsed" Content="复制名称" Padding="8,2" Margin="10,2,0,2"
-                                FontSize="12" VerticalAlignment="Center" ToolTip="复制当前条目的显示名称" Click="CopyHeadingClick"/>
-                    </WrapPanel>
-                    <WrapPanel x:Name="SymbolPanel" Visibility="Collapsed" Margin="0,0,0,2">
-                        <TextBlock x:Name="Symbol" FontFamily="Consolas" Foreground="#3E6258" VerticalAlignment="Center"/>
-                        <Button x:Name="CopyMacroButton" Content="复制宏名" Padding="8,2" Margin="10,0,0,0"
-                                FontSize="12" VerticalAlignment="Center" ToolTip="复制完整 CONFIG_ 宏名（树中按 Ctrl+C）" Click="CopyMacroClick"/>
-                    </WrapPanel>
-                    <TextBlock x:Name="State" Margin="0,4,0,6"/>
-                    <WrapPanel x:Name="SelectorLinks" Visibility="Collapsed" Margin="0,0,0,10"/>
-                    <local:ConfigFields x:Name="Fields"/>
-                    <TextBlock x:Name="HelpTitle" FontSize="16" FontWeight="SemiBold" Margin="0,12,0,4"/>
-                    <TextBox x:Name="Help" IsReadOnly="True" TextWrapping="Wrap" BorderThickness="0" Padding="0" Background="Transparent"/>
-                    <Expander x:Name="SourcePanel" Header="查看 C# 声明" Margin="0,16,0,0" IsExpanded="False" Expanded="ExpandSource" Visibility="Collapsed">
-                        <StackPanel>
-                            <TextBlock x:Name="Location" Margin="0,6" Foreground="#455F58"/>
-                            <Button x:Name="LocateSource" Content="定位源码目录…" Click="ChooseSourceRoot" HorizontalAlignment="Left" Visibility="Collapsed"/>
-                            <TabControl Margin="0,5" Height="205">
-                                <TabItem x:Name="ConvertedTab" Header="CSConfig.cs" IsSelected="True"><TextBox x:Name="Converted" IsReadOnly="True" FontFamily="Consolas" FontSize="12" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"/></TabItem>
-                                <TabItem x:Name="OriginalTab" Header="迁移对照（可选）" Selector.Selected="OriginalSelected">
-                                    <DockPanel>
-                                        <TextBlock x:Name="OriginalPath" DockPanel.Dock="Top" Margin="3" Foreground="#49605D"/>
-                                        <TextBox x:Name="Original" IsReadOnly="True" FontFamily="Consolas" FontSize="12" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"/>
-                                    </DockPanel>
-                                </TabItem>
-                            </TabControl>
+            <TabControl x:Name="WorkspaceTabs" Visibility="Collapsed" Background="#F6F8F6" BorderThickness="0">
+                <TabItem x:Name="ConfigTab" Header="配置选项" IsSelected="True">
+                    <Grid x:Name="Editor" Visibility="Visible">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="42*" MinWidth="295"/><ColumnDefinition Width="5"/><ColumnDefinition Width="58*" MinWidth="360"/></Grid.ColumnDefinitions>
+                        <DockPanel Margin="15,16,8,12">
+                            <StackPanel DockPanel.Dock="Top">
+                                <TextBlock Text="配置目录" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                                <TextBlock Text="搜索名称、提示或源路径" FontSize="12" Foreground="#49605D" Margin="0,0,0,3"/>
+                                <TextBox x:Name="Search" Padding="6" ToolTip="搜索配置名、提示或源路径" AutomationProperties.Name="搜索配置名、提示或源路径" TextChanged="FilterChanged"/>
+                                <DockPanel Margin="0,8,0,8">
+                                    <TextBlock DockPanel.Dock="Right" x:Name="Count" VerticalAlignment="Center" Foreground="#49605D"/>
+                                    <ComboBox x:Name="Grouping" Width="130" HorizontalAlignment="Left" SelectedIndex="0" SelectionChanged="FilterChanged">
+                                        <ComboBoxItem Content="按菜单浏览"/><ComboBoxItem Content="按源文件浏览"/>
+                                    </ComboBox>
+                                </DockPanel>
+                            </StackPanel>
+                            <CheckBox x:Name="ShowHidden" DockPanel.Dock="Top" Content="显示全部（含不可用项）" Margin="0,0,0,7" Click="VisibilityChanged"/>
+                            <ListBox x:Name="Tree" SelectionMode="Single" SelectionChanged="Selected"
+                                     PreviewKeyDown="TreePreviewKeyDown"
+                                     PreviewMouseRightButtonDown="TreeRightButtonDown" ContextMenuOpening="TreeContextMenuOpening"
+                                     BorderBrush="#CDDAD3" Background="White" HorizontalContentAlignment="Stretch"
+                                     VirtualizingPanel.IsVirtualizing="True"
+                                     VirtualizingPanel.VirtualizationMode="Recycling"
+                                     VirtualizingPanel.ScrollUnit="Pixel"
+                                     VirtualizingPanel.CacheLength="1,1"
+                                     VirtualizingPanel.CacheLengthUnit="Page"
+                                     ScrollViewer.CanContentScroll="True"
+                                     ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                                     AutomationProperties.Name="配置目录">
+                                <ListBox.ItemContainerStyle>
+                                    <Style TargetType="ListBoxItem">
+                                        <Setter Property="Padding" Value="4,1"/>
+                                        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+                                        <EventSetter Event="MouseDoubleClick" Handler="TreeItemDoubleClick"/>
+                                    </Style>
+                                </ListBox.ItemContainerStyle>
+                                <ListBox.CommandBindings>
+                                    <CommandBinding Command="ApplicationCommands.Copy" Executed="CopyFromTree" CanExecute="CanCopyFromTree"/>
+                                </ListBox.CommandBindings>
+                                <ListBox.ContextMenu>
+                                    <ContextMenu x:Name="TreeContextMenu">
+                                        <MenuItem x:Name="TreeCopyTitleMenuItem" Header="复制显示名称" Click="CopyHeadingClick"/>
+                                        <MenuItem x:Name="TreeCopyMacroMenuItem" Header="复制宏名" InputGestureText="Ctrl+C" Click="CopyMacroClick"/>
+                                    </ContextMenu>
+                                </ListBox.ContextMenu>
+                            </ListBox>
+                        </DockPanel>
+                        <GridSplitter Grid.Column="1" Width="5" HorizontalAlignment="Stretch" Background="#DCE4DF"/>
+                        <ScrollViewer Grid.Column="2" VerticalScrollBarVisibility="Auto">
+                            <ScrollViewer.Resources>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="TextWrapping" Value="Wrap"/>
+                                </Style>
+                            </ScrollViewer.Resources>
+                            <StackPanel Margin="23,20">
+                                <TextBlock x:Name="Breadcrumb" Visibility="Collapsed" Foreground="#455F58" FontSize="12" Margin="0,0,0,6"/>
+                                <TextBlock x:Name="Kind" Foreground="#266955" FontWeight="SemiBold" FontSize="13"/>
+                                <WrapPanel Margin="0,4,0,4">
+                                    <TextBlock x:Name="Heading" Text="选择菜单或配置项" FontSize="24" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                    <Button x:Name="CopyTitleButton" Visibility="Collapsed" Content="复制名称" Padding="8,2" Margin="10,2,0,2"
+                                            FontSize="12" VerticalAlignment="Center" ToolTip="复制当前条目的显示名称" Click="CopyHeadingClick"/>
+                                </WrapPanel>
+                                <WrapPanel x:Name="SymbolPanel" Visibility="Collapsed" Margin="0,0,0,2">
+                                    <TextBlock x:Name="Symbol" FontFamily="Consolas" Foreground="#3E6258" VerticalAlignment="Center"/>
+                                    <Button x:Name="CopyMacroButton" Content="复制宏名" Padding="8,2" Margin="10,0,0,0"
+                                            FontSize="12" VerticalAlignment="Center" ToolTip="复制完整宏名（树中按 Ctrl+C）" Click="CopyMacroClick"/>
+                                </WrapPanel>
+                                <TextBlock x:Name="State" Margin="0,4,0,6"/>
+                                <WrapPanel x:Name="SelectorLinks" Visibility="Collapsed" Margin="0,0,0,10"/>
+                                <local:ConfigFields x:Name="Fields"/>
+                                <TextBlock x:Name="HelpTitle" FontSize="16" FontWeight="SemiBold" Margin="0,12,0,4"/>
+                                <TextBox x:Name="Help" IsReadOnly="True" TextWrapping="Wrap" BorderThickness="0" Padding="0" Background="Transparent"/>
+                                <Expander x:Name="SourcePanel" Header="查看 C# 声明" Margin="0,16,0,0" IsExpanded="False" Expanded="ExpandSource" Visibility="Collapsed">
+                                    <StackPanel>
+                                        <TextBlock x:Name="Location" Margin="0,6" Foreground="#455F58"/>
+                                        <Button x:Name="LocateSource" Content="定位源码目录…" Click="ChooseSourceRoot" HorizontalAlignment="Left" Visibility="Collapsed"/>
+                                        <TabControl Margin="0,5" Height="205">
+                                            <TabItem x:Name="ConvertedTab" Header="CSConfig.cs" IsSelected="True"><TextBox x:Name="Converted" IsReadOnly="True" FontFamily="Consolas" FontSize="12" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"/></TabItem>
+                                            <TabItem x:Name="OriginalTab" Header="迁移对照（可选）" Selector.Selected="OriginalSelected">
+                                                <DockPanel>
+                                                    <TextBlock x:Name="OriginalPath" DockPanel.Dock="Top" Margin="3" Foreground="#49605D"/>
+                                                    <TextBox x:Name="Original" IsReadOnly="True" FontFamily="Consolas" FontSize="12" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"/>
+                                                </DockPanel>
+                                            </TabItem>
+                                        </TabControl>
+                                    </StackPanel>
+                                </Expander>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </Grid>
+                </TabItem>
+                <TabItem x:Name="HardwareTab" Header="硬件视图" Visibility="Collapsed">
+                    <ScrollViewer x:Name="HardwareViewScroll" VerticalScrollBarVisibility="Auto">
+                        <StackPanel x:Name="HardwareViewPanel" Margin="20,16">
+                            <Border Background="White" BorderBrush="#CDDAD3" BorderThickness="1" CornerRadius="6" Padding="16,12" Margin="0,0,0,16">
+                                <StackPanel>
+                                    <TextBlock Text="硬件摘要" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,10"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="120"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="120"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto"/>
+                                            <RowDefinition Height="Auto"/>
+                                            <RowDefinition Height="Auto"/>
+                                            <RowDefinition Height="Auto"/>
+                                        </Grid.RowDefinitions>
+                                        <TextBlock Grid.Row="0" Grid.Column="0" Text="主板" Foreground="#455F58" FontWeight="SemiBold" Margin="0,2,8,4"/>
+                                        <TextBlock Grid.Row="0" Grid.Column="1" x:Name="HwMainBoard" TextWrapping="Wrap" Margin="0,2,16,4"/>
+                                        <TextBlock Grid.Row="0" Grid.Column="2" Text="芯片" Foreground="#455F58" FontWeight="SemiBold" Margin="0,2,8,4"/>
+                                        <TextBlock Grid.Row="0" Grid.Column="3" x:Name="HwChip" TextWrapping="Wrap" Margin="0,2,0,4"/>
+
+                                        <TextBlock Grid.Row="1" Grid.Column="0" Text="架构" Foreground="#455F58" FontWeight="SemiBold" Margin="0,2,8,4"/>
+                                        <TextBlock Grid.Row="1" Grid.Column="1" x:Name="HwArchitecture" TextWrapping="Wrap" Margin="0,2,16,4"/>
+                                        <TextBlock Grid.Row="1" Grid.Column="2" Text="控制台" Foreground="#455F58" FontWeight="SemiBold" Margin="0,2,8,4"/>
+                                        <TextBlock Grid.Row="1" Grid.Column="3" x:Name="HwConsole" TextWrapping="Wrap" Margin="0,2,0,4"/>
+
+                                        <TextBlock Grid.Row="2" Grid.Column="0" Text="来源与指纹" Foreground="#455F58" FontWeight="SemiBold" Margin="0,2,8,4"/>
+                                        <TextBlock Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3" x:Name="HwIdentityMeta" FontFamily="Consolas" FontSize="12.5" TextWrapping="Wrap" Margin="0,2,0,4"/>
+
+                                        <TextBlock Grid.Row="3" Grid.Column="0" Text="预留驱动" Foreground="#455F58" FontWeight="SemiBold" Margin="0,2,8,0"/>
+                                        <TextBlock Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="3" x:Name="HwAlsoSupport" TextWrapping="Wrap" Margin="0,2,0,0"/>
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+
+                            <TextBlock Text="主板设备" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                            <TextBlock x:Name="HwDevicesEmpty" Text="无已声明设备。" Foreground="#5B736C" Margin="0,0,0,12" Visibility="Collapsed"/>
+                            <DataGrid x:Name="HwDevicesGrid" IsReadOnly="True" AutoGenerateColumns="False" CanUserAddRows="False"
+                                      HeadersVisibility="Column" GridLinesVisibility="Horizontal" Margin="0,0,0,16"
+                                      AutomationProperties.Name="主板设备列表">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="设备名" Binding="{Binding Name}" Width="140"/>
+                                    <DataGridTextColumn Header="外设族" Binding="{Binding Family}" Width="100"/>
+                                    <DataGridTextColumn Header="Compatible" Binding="{Binding Compatible}" Width="180"/>
+                                    <DataGridTextColumn Header="摘要" Binding="{Binding Summary}" Width="2*">
+                                        <DataGridTextColumn.ElementStyle>
+                                            <Style TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/></Style>
+                                        </DataGridTextColumn.ElementStyle>
+                                    </DataGridTextColumn>
+                                    <DataGridTextColumn Header="声明来源" Binding="{Binding Source}" Width="*"/>
+                                </DataGrid.Columns>
+                            </DataGrid>
+
+                            <TextBlock Text="设备别名" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                            <TextBlock x:Name="HwAliasesEmpty" Text="未定义设备别名。" Foreground="#5B736C" Margin="0,0,0,12" Visibility="Collapsed"/>
+                            <DataGrid x:Name="HwAliasesGrid" IsReadOnly="True" AutoGenerateColumns="False" CanUserAddRows="False"
+                                      HeadersVisibility="Column" GridLinesVisibility="Horizontal" Margin="0,0,0,16"
+                                      AutomationProperties.Name="设备别名列表">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="别名" Binding="{Binding Alias}" Width="*"/>
+                                    <DataGridTextColumn Header="外设族" Binding="{Binding Family}" Width="*"/>
+                                    <DataGridTextColumn Header="目标设备" Binding="{Binding TargetDisplay}" Width="*"/>
+                                    <DataGridTextColumn Header="类型" Binding="{Binding KindDisplay}" Width="100"/>
+                                </DataGrid.Columns>
+                            </DataGrid>
+
+                            <TextBlock Text="衍生板" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                            <TextBlock x:Name="HwDerivedBoardsEmpty" Text="无衍生板定义。" Foreground="#5B736C" Margin="0,0,0,12" Visibility="Collapsed"/>
+                            <ItemsControl x:Name="HwDerivedBoardsList" Margin="0,0,0,16">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Expander Header="{Binding Header}" IsExpanded="True" Margin="0,0,0,8" Background="White" BorderBrush="#CDDAD3" BorderThickness="1" Padding="8">
+                                            <StackPanel Margin="4,6">
+                                                <TextBlock Text="设备" FontWeight="SemiBold" Foreground="#455F58" Margin="0,0,0,4"/>
+                                                <DataGrid ItemsSource="{Binding Devices}" IsReadOnly="True" AutoGenerateColumns="False" CanUserAddRows="False"
+                                                          HeadersVisibility="Column" GridLinesVisibility="Horizontal" Margin="0,0,0,8">
+                                                    <DataGrid.Columns>
+                                                        <DataGridTextColumn Header="设备名" Binding="{Binding Name}" Width="140"/>
+                                                        <DataGridTextColumn Header="外设族" Binding="{Binding Family}" Width="100"/>
+                                                        <DataGridTextColumn Header="Compatible" Binding="{Binding Compatible}" Width="180"/>
+                                                        <DataGridTextColumn Header="摘要" Binding="{Binding Summary}" Width="2*"/>
+                                                        <DataGridTextColumn Header="声明来源" Binding="{Binding Source}" Width="*"/>
+                                                    </DataGrid.Columns>
+                                                </DataGrid>
+                                                <TextBlock Text="别名" FontWeight="SemiBold" Foreground="#455F58" Margin="0,0,0,4"/>
+                                                <DataGrid ItemsSource="{Binding Aliases}" IsReadOnly="True" AutoGenerateColumns="False" CanUserAddRows="False"
+                                                          HeadersVisibility="Column" GridLinesVisibility="Horizontal">
+                                                    <DataGrid.Columns>
+                                                        <DataGridTextColumn Header="别名" Binding="{Binding Alias}" Width="*"/>
+                                                        <DataGridTextColumn Header="外设族" Binding="{Binding Family}" Width="*"/>
+                                                        <DataGridTextColumn Header="目标设备" Binding="{Binding TargetDisplay}" Width="*"/>
+                                                        <DataGridTextColumn Header="类型" Binding="{Binding KindDisplay}" Width="100"/>
+                                                    </DataGrid.Columns>
+                                                </DataGrid>
+                                            </StackPanel>
+                                        </Expander>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+
+                            <TextBlock Text="硬件锁定配置项与来源" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                            <TextBox x:Name="HwLockedSearch" Padding="6" Margin="0,0,0,8" TextChanged="HwLockedSearchChanged"
+                                     ToolTip="搜索被硬件锁定的配置项或来源" AutomationProperties.Name="搜索硬件锁定配置项"/>
+                            <DataGrid x:Name="HwLockedSymbolsGrid" IsReadOnly="True" AutoGenerateColumns="False" CanUserAddRows="False"
+                                      HeadersVisibility="Column" GridLinesVisibility="Horizontal" MouseDoubleClick="HwLockedDoubleClick"
+                                      AutomationProperties.Name="硬件锁定配置项列表">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="配置符号" Binding="{Binding FormattedSymbol}" Width="1.5*"/>
+                                    <DataGridTextColumn Header="锁定值" Binding="{Binding Value}" Width="*"/>
+                                    <DataGridTextColumn Header="类别" Binding="{Binding Category}" Width="*"/>
+                                    <DataGridTextColumn Header="来源" Binding="{Binding Provenance}" Width="2*">
+                                        <DataGridTextColumn.ElementStyle>
+                                            <Style TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/></Style>
+                                        </DataGridTextColumn.ElementStyle>
+                                    </DataGridTextColumn>
+                                    <DataGridTemplateColumn Header="操作" Width="80">
+                                        <DataGridTemplateColumn.CellTemplate>
+                                            <DataTemplate>
+                                                <Button Content="定位" Padding="8,2" Margin="2" FontSize="12" Tag="{Binding RawSymbol}" Click="JumpToLockedSymbolClick"/>
+                                            </DataTemplate>
+                                        </DataGridTemplateColumn.CellTemplate>
+                                    </DataGridTemplateColumn>
+                                </DataGrid.Columns>
+                            </DataGrid>
                         </StackPanel>
-                    </Expander>
-                </StackPanel>
-            </ScrollViewer>
-            </Grid>
+                    </ScrollViewer>
+                </TabItem>
+            </TabControl>
         </Grid>
     </DockPanel>
 </Window>

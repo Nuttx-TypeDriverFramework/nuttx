@@ -1,23 +1,23 @@
 if(CONFIG_TYPED_DRIVER_FRAMEWORK)
   set(SRCS
-      core/device_registry.c
-      core/namespace_enum.c
-      core/request.c
-      core/session.c
-      core/workers.c
-      platform/boot.c
-      platform/vfs_mount.c
-      providers/provider.c)
+      core/core.c
+      platform/dtb_decode.c
+      platform/boot.c)
 
   if(CONFIG_OS_DMA)
     list(APPEND SRCS platform/dma.c)
   endif()
 
   if(CONFIG_OS_UART)
-    list(APPEND SRCS
-         uart/uart_core.c
-         uart/uart_rx.c
-         uart/uart_tx.c)
+    list(APPEND SRCS uart/uart.c)
+  endif()
+
+  if(CONFIG_OS_SPI)
+    list(APPEND SRCS spi/spi.c)
+  endif()
+
+  if(CONFIG_OS_MTD)
+    list(APPEND SRCS mtd/mtd.c)
   endif()
 
   if((CONFIG_OS_UART AND CONFIG_OS_CONSOLE) OR CONFIG_DEV_CONSOLE)

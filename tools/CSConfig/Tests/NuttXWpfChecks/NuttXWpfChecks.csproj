@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <DefaultItemExcludes>$(DefaultItemExcludes);bin/**;obj/**</DefaultItemExcludes>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../Wpf/Tests/FileDialogChecks.cs" Link="FileDialogChecks.cs" />
+    <ProjectReference Include="../../Wpf/CSConfig.Wpf.csproj" />
+    <ProjectReference Include="../../Hosts/NuttX/CSConfig.NuttX.csproj" />
+    <ProjectReference Include="../../Cli/CSConfig.Cli.csproj" />
+  </ItemGroup>
+</Project>

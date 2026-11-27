@@ -15,14 +15,18 @@ class WorkspaceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             build = Path(directory) / "board A"
             configure = ["cmake", "-S", str(ROOT), "-B", str(build), "-G", "Ninja"]
-            subprocess.run([*configure, "-DCSCONFIG_BOARD=ics-stm32h723zg:typed-base"], check=True)
+            subprocess.run([*configure, "-DCSCONFIG_BOARD=ics-stm32h723zg:nsh"], check=True)
             descriptor = build / "csconfig-workspace.json"
             original = descriptor.read_bytes()
-            self.assertEqual(json.loads(original)["boardConfig"], "ics-stm32h723zg:typed-base")
+            desc_json = json.loads(original)
+            self.assertEqual(desc_json["formatVersion"], 2)
+            self.assertEqual(desc_json["boardConfig"], "ics-stm32h723zg:nsh")
 
             runtime = Path((build / "csconfig-host.txt").read_text(encoding="utf-8").strip())
             self.assertTrue(runtime.is_file())
             self.assertTrue(runtime.resolve().is_relative_to((build / "tools/csconfig").resolve()))
+            self.assertTrue((runtime.parent / "hosts/nuttx/CSConfig.NuttX.dll").is_file())
+            self.assertFalse((runtime.parent / "Stm32H7Host.dll").exists())
 
             selections = build / "product.csconfig"
             header = build / "include/nuttx/config.h"
@@ -32,18 +36,26 @@ class WorkspaceTest(unittest.TestCase):
             self.assertFalse(selections.exists())
             self.assertFalse(header.exists())
 
-            subprocess.run(["cmake", "--build", str(build), "--target", "devicetree"], check=True)
+            subprocess.run(["cmake", "--build", str(build), "--target", "dtb"], check=True)
             self.assertTrue((build / "hardware.cmake").is_file())
-            self.assertEqual(sorted(p.name for p in (build / "generated/typed").iterdir()),
-                             ["platform_description.c", "product_profile.h", "stm32h7_config.h"])
+            self.assertTrue((build / "dtb/ics-stm32h723zg.dtb").is_file())
+            self.assertTrue((build / "dtb/ics-stm32h723zg-dtb.hex").is_file())
+            self.assertTrue((build / "dtb/ics-stm32h723zg-b.dtb").is_file())
+            self.assertTrue((build / "dtb/ics-stm32h723zg-b-dtb.hex").is_file())
+            self.assertEqual(
+                sorted(p.name for p in (build / "generated/typed").iterdir()),
+                ["board-dtb.hex", "board.dtb", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld",
+                 "ics-stm32h723zg-b-dtb.hex", "ics-stm32h723zg-b.dtb", "typed_firmware.c"],
+            )
             self.assertEqual(list(build.rglob("*.dts")), [])
             self.assertFalse(header.exists())
             self.assertFalse((build / ".config").exists())
 
-            content = {"formatVersion": 4, "profile": "ics-stm32h723zg:typed-base", "symbols": {
+            content = {"formatVersion": 4, "profile": "ics-stm32h723zg:nsh", "symbols": {
                 "CONFIG_OS_UART": {"type": "bool", "effectiveValue": "y", "origin": "rule"},
-                "CONFIG_OS_DMA": {"type": "bool", "effectiveValue": "y", "userValue": "y", "origin": "user"},
-                "CONFIG_BASE_DEFCONFIG": {"type": "string", "effectiveValue": "ics-stm32h723zg:typed-base-dirty",
+                "CONFIG_OS_DMA": {"type": "bool", "effectiveValue": "y", "origin": "rule"},
+                "CONFIG_SYSTEM_DD": {"type": "tristate", "effectiveValue": "y", "userValue": "y", "origin": "user"},
+                "CONFIG_BASE_DEFCONFIG": {"type": "string", "effectiveValue": "ics-stm32h723zg:nsh-dirty",
                                           "origin": "identity"}}}
             choices = json.dumps(content).encode()
             legacy = build / "csconfig-user.json"
@@ -56,11 +68,14 @@ class WorkspaceTest(unittest.TestCase):
                                        capture_output=True, text=True, check=True)
             self.assertNotIn("Re-running CMake", cfg_build.stdout + cfg_build.stderr)
             uart = header.read_text()
+            self.assertIn("#define CONFIG_OS_UART 1", uart)
             self.assertIn("#define CONFIG_OS_DMA 1", uart)
+            self.assertIn("#define CONFIG_SYSTEM_DD 1", uart)
             self.assertIn("__INCLUDE_NUTTX_CONFIG_H", uart)
             self.assertIn("CONFIG_BASE_DEFCONFIG", uart)
             self.assertIn("CONFIG_RAM_END", uart)
             self.assertIn("CONFIG_OS_DMA=y", (build / ".config").read_text())
+            self.assertIn("CONFIG_SYSTEM_DD=y", (build / ".config").read_text())
             self.assertEqual(selections.read_bytes(), choices)
 
             first_mtime = header.stat().st_mtime_ns
@@ -74,7 +89,7 @@ class WorkspaceTest(unittest.TestCase):
 
             export = [str(runtime), "export-header", "--workspace", str(build), "--user-config"]
             alternate = build.parent / "alternate.csconfig"
-            content["symbols"]["CONFIG_OS_DMA"].update(userValue="n", effectiveValue="n")
+            content["symbols"]["CONFIG_SYSTEM_DD"].update(userValue="n", effectiveValue="n")
             content["symbols"]["CONFIG_BASE_DEFCONFIG"]["effectiveValue"] = content["profile"]
             alternate.write_text(json.dumps(content))
             unregistered = subprocess.run([*export, str(alternate)], capture_output=True, text=True)
@@ -93,7 +108,9 @@ class WorkspaceTest(unittest.TestCase):
             self.assertEqual(header.read_text(), uart)
             selections.write_bytes(alternate.read_bytes())
             subprocess.run(default_export, check=True)
-            self.assertNotIn("#define CONFIG_OS_DMA 1", header.read_text())
+            updated_header = header.read_text()
+            self.assertNotIn("#define CONFIG_SYSTEM_DD 1", updated_header)
+            self.assertIn("#define CONFIG_OS_DMA 1", updated_header)
 
 
 if __name__ == "__main__":

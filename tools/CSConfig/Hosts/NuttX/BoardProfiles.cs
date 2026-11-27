@@ -1,0 +1,1872 @@
+using System.Globalization;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using CSConfig.Config;
+using CSConfig.Hardware;
+using CSConfig.NuttX.Families;
+using CSConfig.Runtime;
+
+namespace CSConfig.NuttX;
+
+public sealed record PackageVersion(string Id, string Version);
+
+public sealed record SelectedProject(string BoardModule, string BoardConfig, PackageVersion[] Packages);
+
+public sealed record ConfigRequirement(string Symbol, bool DefaultValue, bool Required, string[] Sources)
+{
+    public string? Reason => Sources.Length > 0 ? string.Join("; ", Sources) : null;
+}
+
+public enum NuttXSymbolType
+{
+    Bool,
+    Tristate,
+    Int,
+    Hex,
+    String
+}
+
+public sealed record NuttXConfigSymbol(string Name, NuttXSymbolType Type, string Value, string Source = "");
+
+public interface INuttXChipSymbols
+{
+    IReadOnlyList<NuttXConfigSymbol> GetConfigSymbols(BoardDefinition board);
+}
+
+public sealed record LoadedDerivedBoard(BoardDefinition Board, IPlatform Platform, string SourceFile);
+
+internal sealed class NuttXPlatform : IPlatform
+{
+    private readonly IReadOnlyList<DriverRef> usedDrivers;
+    private readonly string? sourceRootDirectory;
+    private readonly Dictionary<string, IProviderNode> chipProvidersBySymbol;
+    private readonly List<string> chipProviderErrors = [];
+
+    public string BoardName { get; }
+    public bool IsDerived { get; }
+    public string SourceFile { get; }
+    public SourceRef? Source => new(SourceFile, nameof(BoardDefinition));
+    internal bool IsValidated { get; set; }
+    public IChip Chip { get; }
+    public IClockPlan Clock { get; }
+    public FirmwareDecl Firmware { get; }
+    public IReadOnlyList<IDeviceNode> Devices { get; }
+    public IReadOnlyList<IProviderNode> Providers { get; }
+    public IReadOnlyList<MemoryWindow> MemoryWindows => Chip.MemoryWindows;
+    public Aliases Aliases { get; }
+    public Chosen Chosen { get; }
+    public IReadOnlyList<DriverRef> IncludedDrivers { get; }
+    public IReadOnlyList<FamilyRef> IncludedFamilies { get; }
+    internal IReadOnlyList<DriverRef> UsedDrivers => usedDrivers;
+
+    internal static NuttXPlatform? TryCreate(
+        BoardDefinition board,
+        bool isDerived,
+        string sourceFile,
+        string? sourceRootDirectory,
+        ValidationContext ctx)
+    {
+        ArgumentNullException.ThrowIfNull(board);
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        bool hasFatalError = false;
+        string effectiveSourceFile = string.IsNullOrWhiteSpace(sourceFile) ? "board.cs" : sourceFile;
+
+        string boardName = string.Empty;
+        try
+        {
+            boardName = board.Name ?? string.Empty;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
+        {
+            EmitterHelpers.NormalizeDiagnosticException(ex, new SourceRef(effectiveSourceFile, nameof(BoardDefinition.Name)), sourceRootDirectory, ctx);
+            hasFatalError = true;
+        }
+
+        IChip? chip = null;
+        var chipSrc = new SourceRef(effectiveSourceFile, nameof(BoardDefinition.Chip));
+        try
+        {
+            chip = board.Chip;
+            if (chip is null)
+            {
+                ctx.Error(chipSrc, "OSCFG_TOPOLOGY", "BoardDefinition.Chip must not be null.");
+                hasFatalError = true;
+            }
+            else
+            {
+                if (string.IsNullOrWhiteSpace(chip.Name))
+                {
+                    ctx.Error(chipSrc, "OSCFG_TOPOLOGY", "Chip.Name must not be null or empty.");
+                    hasFatalError = true;
+                }
+                if (chip.Architecture is null || chip.Identity is null || chip.MemoryWindows is null || chip.Providers is null)
+                {
+                    ctx.Error(chipSrc, "OSCFG_TOPOLOGY",
+                        $"Chip '{chip.Name ?? "<null>"}' must not have null Architecture, Identity, MemoryWindows, or Providers.");
+                    hasFatalError = true;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
+        {
+            EmitterHelpers.NormalizeDiagnosticException(ex, chipSrc, sourceRootDirectory, ctx);
+            hasFatalError = true;
+        }
+
+        IClockPlan? clock = null;
+        var clockSrc = new SourceRef(effectiveSourceFile, nameof(BoardDefinition.Clock));
+        try
+        {
+            clock = board.Clock;
+            if (clock is null)
+            {
+                ctx.Error(clockSrc, "OSCFG_TOPOLOGY", "BoardDefinition.Clock must not be null.");
+                hasFatalError = true;
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
+        {
+            EmitterHelpers.NormalizeDiagnosticException(ex, clockSrc, sourceRootDirectory, ctx);
+            hasFatalError = true;
+        }
+
+        FirmwareDecl? firmware = null;
+        var firmwareSrc = new SourceRef(effectiveSourceFile, nameof(BoardDefinition.Firmware));
+        try
+        {
+            firmware = board.Firmware;
+            if (firmware is null)
+            {
+                ctx.Error(firmwareSrc, "OSCFG_TOPOLOGY", "BoardDefinition.Firmware must not be null.");
+                hasFatalError = true;
+            }
+            else
+            {
+                if (firmware.Dtb is null)
+                {
+                    ctx.Error(firmwareSrc, "OSCFG_CONFIG_MISSING", "Firmware.Dtb must not be null.");
+                    hasFatalError = true;
+                }
+                if (firmware.AlsoSupport is null)
+                {
+                    ctx.Error(firmwareSrc, "OSCFG_TOPOLOGY", "Firmware.AlsoSupport must not be null.");
+                    hasFatalError = true;
+                }
+                else
+                {
+                    foreach (var sup in firmware.AlsoSupport)
+                    {
+                        if (sup is null || sup.Driver is null || sup.Driver.Family is null)
+                        {
+                            ctx.Error(firmwareSrc, "OSCFG_TOPOLOGY",
+                                "Firmware.AlsoSupport entries and their Driver/Family must not be null.");
+                            hasFatalError = true;
+                            break;
+                        }
+                    }
+                }
+                if (firmware.OptionalAliases is null)
+                {
+                    ctx.Error(firmwareSrc, "OSCFG_TOPOLOGY", "Firmware.OptionalAliases must not be null.");
+                    hasFatalError = true;
+                }
+                if (firmware.Capacity is null)
+                {
+                    ctx.Error(firmwareSrc, "OSCFG_CONFIG_MISSING", "Firmware.Capacity must not be null.");
+                    hasFatalError = true;
+                }
+                else
+                {
+                    foreach (var cap in firmware.Capacity)
+                    {
+                        if (cap is null || cap.Family is null)
+                        {
+                            ctx.Error(firmwareSrc, "OSCFG_CONFIG_MISSING",
+                                "Firmware.Capacity entries and their Family must not be null.");
+                            hasFatalError = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
+        {
+            EmitterHelpers.NormalizeDiagnosticException(ex, firmwareSrc, sourceRootDirectory, ctx);
+            hasFatalError = true;
+        }
+
+        Aliases? aliases = null;
+        var aliasesSrc = new SourceRef(effectiveSourceFile, nameof(BoardDefinition.Aliases));
+        try
+        {
+            var rawAliases = board.Aliases;
+            if (rawAliases is null)
+            {
+                ctx.Error(aliasesSrc, "OSCFG_TOPOLOGY", "BoardDefinition.Aliases must not be null.");
+                hasFatalError = true;
+            }
+            else
+            {
+                aliases = new Aliases(rawAliases);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
+        {
+            EmitterHelpers.NormalizeDiagnosticException(ex, aliasesSrc, sourceRootDirectory, ctx);
+            hasFatalError = true;
+        }
+
+        Chosen? chosen = null;
+        var chosenSrc = new SourceRef(effectiveSourceFile, nameof(BoardDefinition.Chosen));
+        try
+        {
+            chosen = board.Chosen;
+            if (chosen is null)
+            {
+                ctx.Error(chosenSrc, "OSCFG_TOPOLOGY", "BoardDefinition.Chosen must not be null.");
+                hasFatalError = true;
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
+        {
+            EmitterHelpers.NormalizeDiagnosticException(ex, chosenSrc, sourceRootDirectory, ctx);
+            hasFatalError = true;
+        }
+
+        IDeviceNode[]? devices = null;
+        var devicesSrc = new SourceRef(effectiveSourceFile, nameof(BoardDefinition.Devices));
+        try
+        {
+            var rawDevices = board.Devices;
+            if (rawDevices is null)
+            {
+                ctx.Error(devicesSrc, "OSCFG_TOPOLOGY", "BoardDefinition.Devices must not be null.");
+                hasFatalError = true;
+            }
+            else
+            {
+                devices = rawDevices.ToArray();
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
+        {
+            EmitterHelpers.NormalizeDiagnosticException(ex, devicesSrc, sourceRootDirectory, ctx);
+            hasFatalError = true;
+        }
+
+        if (devices is not null)
+        {
+            foreach (var dev in devices)
+            {
+                if (dev is null)
+                {
+                    ctx.Error(devicesSrc, "OSCFG_TOPOLOGY", $"Board '{boardName}' Devices must not contain null entries.");
+                    hasFatalError = true;
+                    continue;
+                }
+
+                SourceRef devErrSrc = devicesSrc;
+                try
+                {
+                    if (dev.Source is null)
+                    {
+                        ctx.Error(devicesSrc, "OSCFG_TOPOLOGY",
+                            $"Device '{dev.Name ?? "<null>"}' Source must not be null.");
+                        hasFatalError = true;
+                    }
+                    else
+                    {
+                        devErrSrc = EmitterHelpers.NormalizeSourceRef(dev.Source, sourceRootDirectory);
+                    }
+
+                    string? devName = dev.Name;
+                    if (devName is null)
+                    {
+                        ctx.Error(devErrSrc, "OSCFG_TOPOLOGY", "Device Name must not be null.");
+                        hasFatalError = true;
+                    }
+
+                    string label = string.IsNullOrWhiteSpace(devName) ? "<unnamed>" : devName;
+                    if (dev.Driver is null)
+                    {
+                        ctx.Error(devErrSrc, "OSCFG_TOPOLOGY", $"Device '{label}' Driver must not be null.");
+                        hasFatalError = true;
+                    }
+                    else
+                    {
+                        if (dev.Driver.Family is null)
+                        {
+                            ctx.Error(devErrSrc, "OSCFG_TOPOLOGY", $"Device '{label}' Driver.Family must not be null.");
+                            hasFatalError = true;
+                        }
+                        if (dev.Driver.ConfigType is null)
+                        {
+                            ctx.Error(devErrSrc, "OSCFG_CONFIG_MISSING", $"Device '{label}' Driver.ConfigType must not be null.");
+                            hasFatalError = true;
+                        }
+                    }
+
+                    if (dev.Family is null)
+                    {
+                        ctx.Error(devErrSrc, "OSCFG_TOPOLOGY", $"Device '{label}' Family must not be null.");
+                        hasFatalError = true;
+                    }
+                    else if (dev.Family.FamilyConfigType is null)
+                    {
+                        ctx.Error(devErrSrc, "OSCFG_CONFIG_MISSING", $"Device '{label}' Family.FamilyConfigType must not be null.");
+                        hasFatalError = true;
+                    }
+
+                    if (dev.Resources is null)
+                    {
+                        ctx.Error(devErrSrc, "OSCFG_TOPOLOGY", $"Device '{label}' Resources must not be null.");
+                        hasFatalError = true;
+                    }
+                    else
+                    {
+                        _ = dev.Resources.ToArray();
+                    }
+
+                    if (dev.Storage is null)
+                    {
+                        ctx.Error(devErrSrc, "OSCFG_TOPOLOGY", $"Device '{label}' Storage must not be null.");
+                        hasFatalError = true;
+                    }
+                    else
+                    {
+                        var storageArr = dev.Storage.ToArray();
+                        if (storageArr.Any(static s => s is null))
+                        {
+                            ctx.Error(devErrSrc, "OSCFG_TOPOLOGY", $"Device '{label}' Storage must not contain null entries.");
+                            hasFatalError = true;
+                        }
+                    }
+
+                    if (dev.HwConfig is null)
+                    {
+                        ctx.Error(devErrSrc, "OSCFG_CONFIG_MISSING", $"Device '{label}' HwConfig must not be null.");
+                        hasFatalError = true;
+                    }
+
+                    if (dev.FamilyConfig is null)
+                    {
+                        ctx.Error(devErrSrc, "OSCFG_CONFIG_MISSING", $"Device '{label}' FamilyConfig must not be null.");
+                        hasFatalError = true;
+                    }
+                }
+                catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
+                {
+                    EmitterHelpers.NormalizeDiagnosticException(ex, devErrSrc, sourceRootDirectory, ctx);
+                    hasFatalError = true;
+                }
+            }
+        }
+
+        if (hasFatalError || chip is null || clock is null || firmware is null || aliases is null || chosen is null || devices is null)
+            return null;
+
+        return new NuttXPlatform(
+            boardName,
+            isDerived,
+            effectiveSourceFile,
+            sourceRootDirectory,
+            chip,
+            clock,
+            firmware,
+            aliases,
+            chosen,
+            devices);
+    }
+
+    private NuttXPlatform(
+        string boardName,
+        bool isDerived,
+        string sourceFile,
+        string? sourceRootDirectory,
+        IChip chip,
+        IClockPlan clock,
+        FirmwareDecl firmware,
+        Aliases aliases,
+        Chosen chosen,
+        IDeviceNode[] rawDevices)
+    {
+        BoardName = boardName;
+        IsDerived = isDerived;
+        SourceFile = sourceFile;
+        this.sourceRootDirectory = sourceRootDirectory;
+        Chip = chip;
+        Clock = clock;
+        Firmware = firmware;
+        Aliases = aliases;
+        Chosen = chosen;
+
+        Devices = SortDevicesDeterministic(rawDevices);
+
+        chipProvidersBySymbol = new Dictionary<string, IProviderNode>(StringComparer.Ordinal);
+        foreach (var p in Chip.Providers)
+        {
+            if (p is null)
+            {
+                chipProviderErrors.Add($"Chip '{Chip.Name}' declares a null provider in Chip.Providers.");
+                continue;
+            }
+            if (string.IsNullOrEmpty(p.Symbol) || p.Symbol.Contains('/') || p.Symbol.Contains('\0'))
+            {
+                chipProviderErrors.Add($"Chip '{Chip.Name}' provider symbol '{p.Symbol}' is invalid for FDT node naming.");
+                continue;
+            }
+            if (!chipProvidersBySymbol.TryAdd(p.Symbol, p))
+            {
+                chipProviderErrors.Add($"Chip '{Chip.Name}' declares duplicate provider symbol '{p.Symbol}'.");
+            }
+        }
+        Providers = chipProvidersBySymbol.Values.OrderBy(p => p.Symbol, StringComparer.Ordinal).ToArray();
+
+        usedDrivers = Devices
+            .Select(d => d.Driver)
+            .Distinct()
+            .OrderBy(d => d.Compatible, StringComparer.Ordinal)
+            .ToArray();
+
+        IncludedDrivers = usedDrivers
+            .Concat(Firmware.AlsoSupport.Select(s => s.Driver))
+            .Distinct()
+            .OrderBy(d => d.Compatible, StringComparer.Ordinal)
+            .ToArray();
+
+        IncludedFamilies = IncludedDrivers
+            .Select(d => d.Family)
+            .Distinct()
+            .OrderBy(f => f.Name, StringComparer.Ordinal)
+            .ToArray();
+    }
+
+    internal SourceRef NormalizeSource(SourceRef src) =>
+        EmitterHelpers.NormalizeSourceRef(src, sourceRootDirectory);
+
+    internal SourceRef NormalizeDeviceSource(IDeviceNode device) =>
+        device.Source is null
+            ? new SourceRef(SourceFile, nameof(BoardDefinition.Devices))
+            : NormalizeSource(device.Source);
+
+    internal bool IsOwnedByBoardFile(SourceRef? src)
+    {
+        if (src is null)
+            return true;
+        string normSrcFile = NormalizeSource(src).File;
+        string normBoardFile = NormalizeSource(new SourceRef(SourceFile, nameof(BoardDefinition))).File;
+        var pathCmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return string.Equals(normSrcFile, normBoardFile, pathCmp);
+    }
+
+    internal IReadOnlyList<IDeviceNode> GetDevicesInValidationOrder()
+    {
+        if (!IsDerived || Devices.Count <= 1)
+            return Devices;
+
+        var inherited = new List<IDeviceNode>(Devices.Count);
+        var owned = new List<IDeviceNode>(Devices.Count);
+        foreach (var d in Devices)
+        {
+            if (IsOwnedByBoardFile(d.Source))
+                owned.Add(d);
+            else
+                inherited.Add(d);
+        }
+
+        if (inherited.Count == 0 || owned.Count == 0)
+            return Devices;
+
+        inherited.AddRange(owned);
+        return inherited;
+    }
+
+    public void Validate(ValidationContext ctx)
+    {
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        var boardSource = new SourceRef(SourceFile, nameof(BoardDefinition));
+        if (string.IsNullOrWhiteSpace(BoardName))
+            ctx.Error(boardSource, "OSCFG_TOPOLOGY", "BoardDefinition.Name must not be empty.");
+
+        var chipSource = new SourceRef(SourceFile, nameof(BoardDefinition.Chip));
+        foreach (string err in chipProviderErrors)
+            ctx.Error(chipSource, "OSCFG_TOPOLOGY", err);
+
+        var localCtx = new ValidationContext();
+        SourceRef clockSource = NormalizeSource(Clock.Source ?? new SourceRef(SourceFile, nameof(BoardDefinition.Clock)));
+        try
+        {
+            Clock.Validate(localCtx, Chip);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
+        {
+            EmitterHelpers.NormalizeDiagnosticException(ex, clockSource, sourceRootDirectory, localCtx, "OSCFG_CLOCK_CONFLICT");
+        }
+
+        try
+        {
+            byte[]? earlyClockBlob = Clock.EncodeEarlyClockBlob();
+            if (earlyClockBlob is not null && earlyClockBlob.Length > TwoStageDtbWriter.EarlyClockMaxBytes)
+            {
+                localCtx.Error(clockSource, "OSCFG_CONFIG_MISSING",
+                    $"Early clock blob ({earlyClockBlob.Length} bytes) exceeds {TwoStageDtbWriter.EarlyClockMaxBytes}-byte limit.");
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
+        {
+            EmitterHelpers.NormalizeDiagnosticException(ex, clockSource, sourceRootDirectory, localCtx, "OSCFG_CONFIG_MISSING");
+        }
+
+        foreach (var fam in IncludedFamilies)
+        {
+            if (!EmitterHelpers.IsSupportedFamilyName(fam.Name))
+            {
+                localCtx.Error(new SourceRef(SourceFile, nameof(BoardDefinition.Devices)), "OSCFG_TOPOLOGY",
+                    $"Unsupported peripheral family '{fam.Name}'.");
+            }
+        }
+
+        var validationDevices = GetDevicesInValidationOrder();
+        var byName = new Dictionary<string, IDeviceNode>(StringComparer.Ordinal);
+        var validSet = new HashSet<IDeviceNode>(Devices, ReferenceEqualityComparer.Instance);
+        foreach (var d in validationDevices)
+        {
+            SourceRef devSrc = NormalizeDeviceSource(d);
+            if (!IsValidCIdentifier(d.Name))
+            {
+                localCtx.Error(devSrc, "OSCFG_TOPOLOGY",
+                    $"Device name '{d.Name}' must be a valid C identifier fragment.");
+            }
+            else if (!byName.TryAdd(d.Name, d))
+            {
+                localCtx.Error(devSrc, "OSCFG_TOPOLOGY",
+                    $"Duplicate device name '{d.Name}' on board '{BoardName}'.");
+            }
+        }
+
+        foreach (var d in validationDevices)
+        {
+            SourceRef devSrc = NormalizeDeviceSource(d);
+            if (d.Driver.Family != d.Family)
+            {
+                localCtx.Error(devSrc, "OSCFG_TOPOLOGY",
+                    $"Device '{d.Name}' driver '{d.Driver.Symbol}' belongs to family '{d.Driver.Family.Name}', expected '{d.Family.Name}'.");
+            }
+
+            if (d.Parent is { } parent)
+            {
+                if (!validSet.Contains(parent))
+                {
+                    localCtx.Error(devSrc, "OSCFG_TOPOLOGY",
+                        $"Device '{d.Name}' references parent '{parent.Name}' which is not present on board '{BoardName}'.");
+                }
+                else
+                {
+                    if ((int)d.Level < (int)parent.Level)
+                    {
+                        localCtx.Error(devSrc, "OSCFG_TOPOLOGY",
+                            $"Device '{d.Name}' InitLevel '{d.Level}' cannot precede parent '{parent.Name}' InitLevel '{parent.Level}'.");
+                    }
+
+                    var visited = new HashSet<IDeviceNode>(ReferenceEqualityComparer.Instance) { d };
+                    IDeviceNode? cur = parent;
+                    while (cur != null)
+                    {
+                        if (!visited.Add(cur))
+                        {
+                            localCtx.Error(devSrc, "OSCFG_TOPOLOGY",
+                                $"Cyclic parent relationship detected at device '{d.Name}'.");
+                            break;
+                        }
+                        cur = cur.Parent;
+                    }
+                }
+            }
+
+            foreach (var r in d.Resources)
+            {
+                if (r is null || r.Provider is null ||
+                    string.IsNullOrWhiteSpace(r.Provider.Symbol) ||
+                    !chipProvidersBySymbol.TryGetValue(r.Provider.Symbol, out var registered) ||
+                    !ReferenceEquals(registered, r.Provider))
+                {
+                    localCtx.Error(devSrc, "OSCFG_TOPOLOGY",
+                        $"Device '{d.Name}' resource references unknown or unregistered provider '{r?.Provider?.Symbol ?? "<null>"}' on chip '{Chip.Name}'.");
+                    continue;
+                }
+
+                if (r.Claims is null)
+                {
+                    localCtx.Error(devSrc, "OSCFG_TOPOLOGY",
+                        $"Device '{d.Name}' resource '{r.Provider.Symbol}' has null Claims.");
+                    continue;
+                }
+
+                foreach (var key in r.Claims)
+                {
+                    if (key is null)
+                    {
+                        localCtx.Error(devSrc, "OSCFG_TOPOLOGY",
+                            $"Device '{d.Name}' resource '{r.Provider.Symbol}' contains null ResourceKey.");
+                        continue;
+                    }
+
+                    string claimCat = r.Provider.Kind switch
+                    {
+                        ResourceKind.Pin => "OSCFG_PIN_CONFLICT",
+                        ResourceKind.Clock or ResourceKind.Irq => "OSCFG_CLOCK_CONFLICT",
+                        ResourceKind.Dma => key.Domain.Equals("irq", StringComparison.OrdinalIgnoreCase)
+                            ? "OSCFG_CLOCK_CONFLICT"
+                            : "OSCFG_DMA_EXHAUSTED",
+                        _ => "OSCFG_TOPOLOGY"
+                    };
+                    localCtx.Claim(key, devSrc, d.Name, claimCat);
+                }
+            }
+
+            try
+            {
+                d.Validate(localCtx);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
+            {
+                EmitterHelpers.NormalizeDiagnosticException(ex, devSrc, sourceRootDirectory, localCtx);
+            }
+        }
+
+        foreach (var diag in localCtx.Diagnostics)
+        {
+            SourceRef normSrc = NormalizeSource(diag.Source);
+            string cleanDesc = EmitterHelpers.StripOscfgPrefix(diag.Description);
+            string cat = EmitterHelpers.MapLegacyCategory(diag.Category, cleanDesc);
+            if (diag.Severity == DiagnosticSeverity.Error)
+                ctx.Error(normSrc, cat, cleanDesc);
+            else
+                ctx.Warning(normSrc, cat, cleanDesc);
+        }
+
+        var aliasSource = new SourceRef(SourceFile, nameof(BoardDefinition.Aliases));
+        var seenSnakeAliases = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (alias, target) in Aliases.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+        {
+            if (string.IsNullOrWhiteSpace(alias))
+            {
+                ctx.Error(aliasSource, "OSCFG_TOPOLOGY", "Alias name must not be empty.");
+                continue;
+            }
+            if (!EmitterHelpers.IsValidAliasName(alias))
+            {
+                ctx.Error(aliasSource, "OSCFG_TOPOLOGY",
+                    $"Alias name '{alias}' must be non-empty printable ASCII without whitespace or '/'.");
+            }
+            else
+            {
+                string snake = EmitterHelpers.ToSnakeIdentifier(alias);
+                if (!IsValidCIdentifier(snake))
+                {
+                    ctx.Error(aliasSource, "OSCFG_TOPOLOGY",
+                        $"Alias '{alias}' produces invalid C identifier '{snake}'.");
+                }
+                else if (!seenSnakeAliases.TryAdd(snake, alias))
+                {
+                    ctx.Error(aliasSource, "OSCFG_TOPOLOGY",
+                        $"Alias '{alias}' collides with alias '{seenSnakeAliases[snake]}' on C identifier 'g_os_alias_{snake}'.");
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(target) || !byName.ContainsKey(target))
+            {
+                ctx.Error(aliasSource, "OSCFG_TOPOLOGY",
+                    $"Alias '{alias}' points to missing device '{target}' on board '{BoardName}'.");
+            }
+        }
+
+        var chosenSource = NormalizeSource(Chosen.Source ?? new SourceRef(SourceFile, nameof(BoardDefinition.Chosen)));
+        IDeviceNode? consoleDevice = null;
+        if (!string.IsNullOrWhiteSpace(Chosen.Console) && !byName.TryGetValue(Chosen.Console, out consoleDevice))
+        {
+            ctx.Error(chosenSource, "OSCFG_TOPOLOGY",
+                $"Chosen console device '{Chosen.Console}' was not found on board '{BoardName}'.");
+        }
+        else if (consoleDevice is not null)
+        {
+            SourceRef consoleSrc = NormalizeSource(consoleDevice.Source);
+            try
+            {
+                byte[]? earlyConsoleBlob = consoleDevice.EarlyConsoleBlob;
+                if (earlyConsoleBlob is not null && earlyConsoleBlob.Length > TwoStageDtbWriter.EarlyConsoleMaxBytes)
+                {
+                    ctx.Error(consoleSrc, "OSCFG_CONFIG_MISSING",
+                        $"Early console blob ({earlyConsoleBlob.Length} bytes) exceeds {TwoStageDtbWriter.EarlyConsoleMaxBytes}-byte limit.");
+                }
+            }
+            catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
+            {
+                EmitterHelpers.NormalizeDiagnosticException(ex, consoleSrc, sourceRootDirectory, ctx, "OSCFG_CONFIG_MISSING");
+            }
+        }
+
+        if (!IsDerived)
+        {
+            var normalizedPartition = Firmware.Dtb with
+            {
+                Source = NormalizeSource(Firmware.Dtb.Source ?? new SourceRef(SourceFile, nameof(FirmwareDecl.Dtb)))
+            };
+            EmitterHelpers.ValidateDtbPartition(Chip, normalizedPartition, SourceFile, ctx);
+
+            var usedSet = new HashSet<DriverRef>(usedDrivers);
+            foreach (var sup in Firmware.AlsoSupport)
+            {
+                if (usedSet.Contains(sup.Driver))
+                {
+                    ctx.Warning(NormalizeSource(sup.Source ?? new SourceRef(SourceFile, nameof(FirmwareDecl.AlsoSupport))),
+                        "OSCFG_TOPOLOGY",
+                        $"Driver '{sup.Driver.Symbol}' is already used by main board devices and does not need to be repeated in Firmware.AlsoSupport.");
+                }
+            }
+
+            var seenOptionalAliases = new HashSet<string>(StringComparer.Ordinal);
+            var optSrc = new SourceRef(SourceFile, nameof(FirmwareDecl.OptionalAliases));
+            foreach (var (optAlias, optFamily) in Firmware.OptionalAliases)
+            {
+                if (string.IsNullOrWhiteSpace(optAlias))
+                {
+                    ctx.Error(optSrc, "OSCFG_TOPOLOGY", "Optional alias name must not be empty.");
+                    continue;
+                }
+                if (!EmitterHelpers.IsValidAliasName(optAlias))
+                {
+                    ctx.Error(optSrc, "OSCFG_TOPOLOGY",
+                        $"Optional alias name '{optAlias}' must be non-empty printable ASCII without whitespace or '/'.");
+                    continue;
+                }
+                if (optFamily is null)
+                {
+                    ctx.Error(optSrc, "OSCFG_TOPOLOGY", $"Optional alias '{optAlias}' must specify a FamilyRef.");
+                }
+                else if (!EmitterHelpers.IsSupportedFamilyName(optFamily.Name))
+                {
+                    ctx.Error(optSrc, "OSCFG_TOPOLOGY",
+                        $"Optional alias '{optAlias}' references unsupported family '{optFamily.Name}'.");
+                }
+                if (!seenOptionalAliases.Add(optAlias))
+                {
+                    ctx.Error(optSrc, "OSCFG_TOPOLOGY", $"Duplicate optional alias '{optAlias}' in Firmware.OptionalAliases.");
+                }
+                if (Aliases.ContainsKey(optAlias))
+                {
+                    ctx.Error(optSrc,
+                        "OSCFG_TOPOLOGY",
+                        $"Optional alias '{optAlias}' duplicates a required alias in main board Aliases.");
+                }
+                string optSnake = EmitterHelpers.ToSnakeIdentifier(optAlias);
+                if (!IsValidCIdentifier(optSnake))
+                {
+                    ctx.Error(optSrc, "OSCFG_TOPOLOGY",
+                        $"Optional alias '{optAlias}' produces invalid C identifier '{optSnake}'.");
+                }
+                else if (!seenSnakeAliases.TryAdd(optSnake, optAlias))
+                {
+                    ctx.Error(optSrc, "OSCFG_TOPOLOGY",
+                        $"Optional alias '{optAlias}' collides with alias '{seenSnakeAliases[optSnake]}' on C identifier 'g_os_alias_{optSnake}'.");
+                }
+            }
+        }
+    }
+
+    private static IReadOnlyList<IDeviceNode> SortDevicesDeterministic(IReadOnlyList<IDeviceNode> devices)
+    {
+        if (devices.Count <= 1)
+            return devices.ToArray();
+
+        var nodeSet = new HashSet<IDeviceNode>(devices, ReferenceEqualityComparer.Instance);
+        var children = new Dictionary<IDeviceNode, List<IDeviceNode>>(ReferenceEqualityComparer.Instance);
+        var inDegree = new Dictionary<IDeviceNode, int>(ReferenceEqualityComparer.Instance);
+
+        foreach (var d in devices)
+        {
+            inDegree[d] = 0;
+            children[d] = [];
+        }
+
+        foreach (var d in devices)
+        {
+            if (d.Parent is { } p && !ReferenceEquals(p, d) && nodeSet.Contains(p))
+            {
+                children[p].Add(d);
+                inDegree[d] = inDegree[d] + 1;
+            }
+        }
+
+        var ready = new SortedSet<(int Level, string Name, int Index)>(OrdinalDeviceOrderComparer.Instance);
+        var indexOf = new Dictionary<IDeviceNode, int>(ReferenceEqualityComparer.Instance);
+        for (int i = 0; i < devices.Count; i++)
+            indexOf[devices[i]] = i;
+
+        for (int i = 0; i < devices.Count; i++)
+        {
+            if (inDegree[devices[i]] == 0)
+                ready.Add(((int)devices[i].Level, devices[i].Name, i));
+        }
+
+        var ordered = new List<IDeviceNode>(devices.Count);
+        var emitted = new HashSet<IDeviceNode>(ReferenceEqualityComparer.Instance);
+
+        while (ready.Count > 0)
+        {
+            var min = ready.Min;
+            ready.Remove(min);
+            var node = devices[min.Index];
+            if (!emitted.Add(node))
+                continue;
+            ordered.Add(node);
+
+            foreach (var child in children[node])
+            {
+                int next = inDegree[child] - 1;
+                inDegree[child] = next;
+                if (next == 0)
+                    ready.Add(((int)child.Level, child.Name, indexOf[child]));
+            }
+        }
+
+        if (ordered.Count < devices.Count)
+        {
+            foreach (var remaining in devices
+                .Where(d => !emitted.Contains(d))
+                .OrderBy(d => (int)d.Level)
+                .ThenBy(d => d.Name, StringComparer.Ordinal))
+            {
+                ordered.Add(remaining);
+            }
+        }
+
+        return ordered.ToArray();
+    }
+
+    private sealed class OrdinalDeviceOrderComparer : IComparer<(int Level, string Name, int Index)>
+    {
+        public static OrdinalDeviceOrderComparer Instance { get; } = new();
+
+        public int Compare((int Level, string Name, int Index) x, (int Level, string Name, int Index) y)
+        {
+            int cmp = x.Level.CompareTo(y.Level);
+            if (cmp != 0)
+                return cmp;
+            cmp = StringComparer.Ordinal.Compare(x.Name, y.Name);
+            if (cmp != 0)
+                return cmp;
+            return x.Index.CompareTo(y.Index);
+        }
+    }
+
+    private static bool IsValidCIdentifier(string? name)
+    {
+        if (string.IsNullOrEmpty(name))
+            return false;
+        if (!(char.IsAsciiLetter(name[0]) || name[0] == '_'))
+            return false;
+        for (int i = 1; i < name.Length; i++)
+        {
+            if (!(char.IsAsciiLetterOrDigit(name[i]) || name[i] == '_'))
+                return false;
+        }
+        return true;
+    }
+}
+
+public sealed class HardwareProfile
+{
+    private readonly bool isValidated;
+
+    public BoardDefinition MainBoard { get; }
+    public IPlatform MainPlatform { get; }
+    public IReadOnlyList<LoadedDerivedBoard> DerivedBoards { get; }
+    public IReadOnlyDictionary<string, uint> UartCapacity { get; }
+    public IReadOnlyDictionary<string, uint> SpiCapacity { get; }
+    public IReadOnlyDictionary<string, uint> MtdCapacity { get; }
+    public string BoardId { get; }
+    public string? LinkerScript { get; }
+    public string? BoardHeaderFile { get; }
+    public SelectedProject? Project { get; }
+    public IReadOnlyDictionary<string, NuttXConfigSymbol> ConfigSymbols { get; }
+    public IReadOnlyList<ConfigRequirement> ConfigRequirements { get; }
+    public IReadOnlyList<ValidationDiagnostic> Warnings { get; }
+    internal string? HeadroomMemoryDomain { get; }
+
+    public bool RequiresDma => ConfigRequirements.Any(r => r.Symbol == "OS_DMA" && r.Required);
+    public string ArchFamily => IdentityValue("arch_family");
+    public string ChipId => IdentityValue("chip_id");
+    public string Part => IdentityValue("part", MainPlatform.Chip.Name);
+    public string NuttxPart => IdentityValue("nuttx_part", Part);
+    public string Package => IdentityValue("package");
+    public string Cpu => IdentityValue("core");
+    public string Isa => IdentityValue("isa");
+    public string CpuFlags => IdentityValue("cpu_flags");
+    public string CmsisPartDefine => IdentityValue("cmsis_part_define");
+    public uint FlashBytes => uint.TryParse(IdentityValue("flash_bytes"), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint fb) ? fb : 0u;
+
+    private HardwareProfile(
+        BoardDefinition mainBoard,
+        IPlatform mainPlatform,
+        IReadOnlyList<LoadedDerivedBoard> derivedBoards,
+        IReadOnlyDictionary<string, uint> uartCapacity,
+        IReadOnlyDictionary<string, uint> spiCapacity,
+        IReadOnlyDictionary<string, uint> mtdCapacity,
+        string boardId,
+        string? linkerScript,
+        string? boardHeaderFile,
+        SelectedProject? project,
+        IReadOnlyDictionary<string, NuttXConfigSymbol> configSymbols,
+        IReadOnlyList<ConfigRequirement> configRequirements,
+        IReadOnlyList<ValidationDiagnostic> warnings,
+        string? headroomMemoryDomain,
+        bool isValidated)
+    {
+        MainBoard = mainBoard;
+        MainPlatform = mainPlatform;
+        DerivedBoards = derivedBoards;
+        UartCapacity = uartCapacity;
+        SpiCapacity = spiCapacity;
+        MtdCapacity = mtdCapacity;
+        BoardId = boardId;
+        LinkerScript = linkerScript;
+        BoardHeaderFile = boardHeaderFile;
+        Project = project;
+        ConfigSymbols = configSymbols;
+        ConfigRequirements = configRequirements;
+        Warnings = warnings;
+        HeadroomMemoryDomain = headroomMemoryDomain;
+        this.isValidated = isValidated;
+    }
+
+    public static HardwareProfile From(
+        BoardDefinition mainBoard,
+        IReadOnlyList<(BoardDefinition Board, string SourceFile)>? derivedBoards = null,
+        string? boardId = null,
+        string? linkerScript = null,
+        string? boardHeaderFile = null,
+        SelectedProject? project = null,
+        string? mainSourceFile = null,
+        string? sourceRootDirectory = null)
+    {
+        ArgumentNullException.ThrowIfNull(mainBoard);
+
+        string effectiveMainSourceFile = ResolveMainSourceFile(mainBoard, mainSourceFile, sourceRootDirectory);
+        var ctx = new ValidationContext();
+        var mainPlatform = NuttXPlatform.TryCreate(
+            mainBoard,
+            isDerived: false,
+            effectiveMainSourceFile,
+            sourceRootDirectory,
+            ctx);
+
+        if (mainPlatform is null)
+        {
+            ctx.ThrowIfErrors();
+            throw new InvalidDataException($"{effectiveMainSourceFile}:BoardDefinition OSCFG_TOPOLOGY: Failed to load main board.");
+        }
+
+        mainPlatform.Validate(ctx);
+
+        var uartCapacity = UartFamily.Package.MergeCapacity(
+            mainPlatform.Devices,
+            mainPlatform.Firmware.AlsoSupport,
+            mainPlatform.Firmware.Capacity,
+            ctx,
+            new SourceRef(effectiveMainSourceFile, nameof(FirmwareDecl.Capacity)));
+
+        UartFamily.Package.CheckSubset(
+            mainPlatform.Devices,
+            uartCapacity,
+            ctx,
+            new SourceRef(effectiveMainSourceFile, nameof(BoardDefinition.Devices)));
+
+        var spiCapacity = SpiFamily.Package.MergeCapacity(
+            mainPlatform.Devices,
+            mainPlatform.Firmware.AlsoSupport,
+            mainPlatform.Firmware.Capacity,
+            ctx,
+            new SourceRef(effectiveMainSourceFile, nameof(FirmwareDecl.Capacity)));
+
+        SpiFamily.Package.CheckSubset(
+            mainPlatform.Devices,
+            spiCapacity,
+            ctx,
+            new SourceRef(effectiveMainSourceFile, nameof(BoardDefinition.Devices)));
+
+        var mtdCapacity = MtdFamily.Package.MergeCapacity(
+            mainPlatform.Devices,
+            mainPlatform.Firmware.AlsoSupport,
+            mainPlatform.Firmware.Capacity,
+            ctx,
+            new SourceRef(effectiveMainSourceFile, nameof(FirmwareDecl.Capacity)));
+
+        MtdFamily.Package.CheckSubset(
+            mainPlatform.Devices,
+            mtdCapacity,
+            ctx,
+            new SourceRef(effectiveMainSourceFile, nameof(BoardDefinition.Devices)));
+
+        var numericIdents = new Dictionary<string, (ulong Value, CIntKind Kind)>(StringComparer.Ordinal);
+        ValidateBoardCValues(mainPlatform, sourceRootDirectory, numericIdents, ctx);
+
+        Dictionary<DriverRef, StructSchema?>? driverSchemas = null;
+        Dictionary<FamilyRef, StructSchema?>? familySchemas = null;
+        Dictionary<string, StructSchema?>? providerSchemas = null;
+        try
+        {
+            driverSchemas = EmitterHelpers.BuildFirmwareDriverSchemas(mainPlatform);
+            familySchemas = EmitterHelpers.BuildFirmwareFamilySchemas(mainPlatform);
+            providerSchemas = EmitterHelpers.BuildFirmwareProviderSchemas(mainPlatform);
+        }
+        catch (InvalidDataException ex)
+        {
+            EmitterHelpers.NormalizeDiagnosticException(
+                ex,
+                new SourceRef(effectiveMainSourceFile, nameof(BoardDefinition.Devices)),
+                sourceRootDirectory,
+                ctx,
+                "OSCFG_CONFIG_MISSING");
+        }
+
+        try
+        {
+            _ = EmitterHelpers.CollectFirmwareAliases(
+                mainPlatform,
+                new SourceRef(effectiveMainSourceFile, nameof(BoardDefinition.Aliases)),
+                new SourceRef(effectiveMainSourceFile, nameof(FirmwareDecl.OptionalAliases)));
+        }
+        catch (InvalidDataException ex)
+        {
+            EmitterHelpers.NormalizeDiagnosticException(
+                ex,
+                new SourceRef(effectiveMainSourceFile, nameof(BoardDefinition.Aliases)),
+                sourceRootDirectory,
+                ctx,
+                "OSCFG_TOPOLOGY");
+        }
+
+        bool firmwareRequiresDma =
+            mainPlatform.Devices.Any(DeviceUsesDma) ||
+            mainPlatform.Firmware.AlsoSupport.Any(s =>
+                s.ExtraConfigSymbols?.Contains("OS_DMA", StringComparer.Ordinal) == true);
+
+        string? headroomMemoryDomain = EmitterHelpers.ValidateAndResolveHeadroomMemoryDomain(
+            mainPlatform,
+            uartCapacity,
+            firmwareRequiresDma,
+            effectiveMainSourceFile,
+            ctx,
+            sourceRootDirectory);
+
+        var loadedDerived = new List<LoadedDerivedBoard>();
+        var mainDevicesByName = BuildSafeDeviceMap(mainPlatform.Devices);
+        var includedDrivers = new HashSet<DriverRef>(mainPlatform.IncludedDrivers);
+        var dtbNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "board" };
+
+        if (derivedBoards != null)
+        {
+            foreach (var (dBoard, rawDerivedSource) in derivedBoards)
+            {
+                string dSource = EmitterHelpers.NormalizeSourceRef(
+                    new SourceRef(rawDerivedSource ?? "derived.cs", nameof(BoardDefinition)),
+                    sourceRootDirectory).File;
+
+                if (dBoard is null)
+                {
+                    ctx.Error(new SourceRef(dSource, nameof(BoardDefinition)), "OSCFG_TOPOLOGY",
+                        "Derived board instance must not be null.");
+                    continue;
+                }
+
+                var dType = dBoard.GetType();
+                var dFirmwareSrc = new SourceRef(dSource, nameof(BoardDefinition.Firmware));
+                BoardDefinition.ValidateDerivedContract(dType, ctx, dFirmwareSrc);
+                if (HasShadowedFirmwareField(dType))
+                {
+                    ctx.Error(dFirmwareSrc, "OSCFG_TOPOLOGY",
+                        $"Derived board '{dType.Name}' must not declare a field named '{nameof(BoardDefinition.Firmware)}'.");
+                }
+
+                var dPlatform = NuttXPlatform.TryCreate(
+                    dBoard,
+                    isDerived: true,
+                    dSource,
+                    sourceRootDirectory,
+                    ctx);
+                if (dPlatform is null)
+                    continue;
+
+                if (!string.Equals(dPlatform.Chip.Name, mainPlatform.Chip.Name, StringComparison.Ordinal))
+                {
+                    ctx.Error(new SourceRef(dSource, nameof(BoardDefinition.Chip)),
+                        "OSCFG_TOPOLOGY",
+                        $"Derived board '{dPlatform.BoardName}' chip '{dPlatform.Chip.Name}' does not match main board '{mainPlatform.BoardName}' chip '{mainPlatform.Chip.Name}'.");
+                }
+
+                dPlatform.Validate(ctx);
+
+                UartFamily.Package.CheckSubset(
+                    dPlatform.Devices,
+                    uartCapacity,
+                    ctx,
+                    new SourceRef(dSource, nameof(BoardDefinition.Devices)));
+
+                SpiFamily.Package.CheckSubset(
+                    dPlatform.Devices,
+                    spiCapacity,
+                    ctx,
+                    new SourceRef(dSource, nameof(BoardDefinition.Devices)));
+
+                MtdFamily.Package.CheckSubset(
+                    dPlatform.Devices,
+                    mtdCapacity,
+                    ctx,
+                    new SourceRef(dSource, nameof(BoardDefinition.Devices)));
+
+                EmitterHelpers.ValidateBoardDomainBudgets(dPlatform, ctx, sourceRootDirectory, dSource);
+                ValidateBoardCValues(
+                    dPlatform,
+                    sourceRootDirectory,
+                    new Dictionary<string, (ulong Value, CIntKind Kind)>(StringComparer.Ordinal),
+                    ctx);
+
+                foreach (var dev in dPlatform.Devices)
+                {
+                    SourceRef devSrc = dPlatform.NormalizeSource(dev.Source);
+                    if (!includedDrivers.Contains(dev.Driver))
+                    {
+                        ctx.Error(devSrc, "OSCFG_CONFIG_MISSING",
+                            $"{dev.Name} requires driver {dev.Driver.ConfigSymbol} ({dev.Driver.Compatible}), which is not included in main board {mainPlatform.BoardName}; add it to Firmware.AlsoSupport.");
+                    }
+                    else if (driverSchemas != null && driverSchemas.TryGetValue(dev.Driver, out var drvSchema))
+                    {
+                        EmitterHelpers.ValidateDerivedConfigAgainstSchema(
+                            drvSchema,
+                            dev.HwConfig,
+                            dev.Driver.ConfigType.Name,
+                            devSrc,
+                            $"{dev.Name}.HwConfig",
+                            ctx);
+                    }
+
+                    if (familySchemas != null && familySchemas.TryGetValue(dev.Family, out var famSchema))
+                    {
+                        EmitterHelpers.ValidateDerivedConfigAgainstSchema(
+                            famSchema,
+                            dev.FamilyConfig,
+                            dev.Family.FamilyConfigType.Name,
+                            devSrc,
+                            $"{dev.Name}.FamilyConfig",
+                            ctx);
+                    }
+
+                    int resIdx = 0;
+                    foreach (var res in dev.Resources)
+                    {
+                        if (res is null || res.Provider is null)
+                        {
+                            resIdx++;
+                            continue;
+                        }
+                        if (providerSchemas != null)
+                        {
+                            if (!providerSchemas.TryGetValue(res.Provider.Symbol, out var provSchema))
+                            {
+                                ctx.Error(devSrc, "OSCFG_CONFIG_MISSING",
+                                    $"{dev.Name}.Resources[{resIdx}] references provider '{res.Provider.Symbol}', which is not included in main board {mainPlatform.BoardName} firmware.");
+                            }
+                            else
+                            {
+                                EmitterHelpers.ValidateDerivedConfigAgainstSchema(
+                                    provSchema,
+                                    res.Config,
+                                    res.Provider.ConfigType.Name,
+                                    devSrc,
+                                    $"{dev.Name}.Resources[{resIdx}]({res.Provider.Symbol})",
+                                    ctx);
+                            }
+                        }
+                        resIdx++;
+                    }
+
+                    if (!firmwareRequiresDma && DeviceUsesDma(dev))
+                    {
+                        ctx.Error(devSrc, "OSCFG_CONFIG_MISSING",
+                            $"{dev.Name} requires OS_DMA, which is not compiled into main board {mainPlatform.BoardName} firmware; add DMA support to Firmware.AlsoSupport or enable DMA on a main-board device.");
+                    }
+                }
+
+                var dDevicesByName = BuildSafeDeviceMap(dPlatform.Devices);
+                var dAliasSrc = new SourceRef(dSource, nameof(BoardDefinition.Aliases));
+
+                foreach (var (reqAlias, mainTarget) in mainPlatform.Aliases.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                {
+                    if (!dPlatform.Aliases.TryGetValue(reqAlias, out var dTarget))
+                    {
+                        ctx.Error(dAliasSrc, "OSCFG_CONFIG_MISSING",
+                            $"Derived board '{dPlatform.BoardName}' is missing required alias '{reqAlias}' defined by main board '{mainPlatform.BoardName}'.");
+                        continue;
+                    }
+
+                    if (mainDevicesByName.TryGetValue(mainTarget, out var mainDev) &&
+                        dDevicesByName.TryGetValue(dTarget, out var dDev) &&
+                        dDev.Family != mainDev.Family)
+                    {
+                        ctx.Error(dAliasSrc, "OSCFG_CONFIG_MISSING",
+                            $"Derived board '{dPlatform.BoardName}' alias '{reqAlias}' maps to '{dTarget}' ({dDev.Family.Name}), expected family '{mainDev.Family.Name}'.");
+                    }
+                }
+
+                foreach (var (optAlias, optFamily) in mainPlatform.Firmware.OptionalAliases)
+                {
+                    if (dPlatform.Aliases.TryGetValue(optAlias, out var dTarget) &&
+                        dDevicesByName.TryGetValue(dTarget, out var dDev) &&
+                        dDev.Family != optFamily)
+                    {
+                        ctx.Error(dAliasSrc, "OSCFG_CONFIG_MISSING",
+                            $"Derived board '{dPlatform.BoardName}' optional alias '{optAlias}' maps to '{dTarget}' ({dDev.Family.Name}), expected family '{optFamily.Name}'.");
+                    }
+                }
+
+                var allowedDerivedAliases = new HashSet<string>(mainPlatform.Aliases.Keys, StringComparer.Ordinal);
+                foreach (var (optAlias, _) in mainPlatform.Firmware.OptionalAliases)
+                    allowedDerivedAliases.Add(optAlias);
+                foreach (var (dAlias, _) in dPlatform.Aliases.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                {
+                    if (!allowedDerivedAliases.Contains(dAlias))
+                    {
+                        ctx.Error(dAliasSrc, "OSCFG_CONFIG_MISSING",
+                            $"Derived board '{dPlatform.BoardName}' declares extra alias '{dAlias}' that is not present in main board Aliases or Firmware.OptionalAliases.");
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(mainPlatform.Chosen.Console) &&
+                    string.IsNullOrWhiteSpace(dPlatform.Chosen.Console))
+                {
+                    SourceRef dChosenSrc = dPlatform.NormalizeSource(
+                        dPlatform.Chosen.Source ?? new SourceRef(dSource, nameof(BoardDefinition.Chosen)));
+                    ctx.Error(dChosenSrc,
+                        "OSCFG_CONFIG_MISSING",
+                        $"Derived board '{dPlatform.BoardName}' must define Chosen.Console.");
+                }
+
+                string dtbStem = SanitizeFileName(dPlatform.BoardName);
+                if (!dtbNames.Add(dtbStem))
+                {
+                    ctx.Error(new SourceRef(dSource, nameof(BoardDefinition.Name)),
+                        "OSCFG_TOPOLOGY",
+                        $"Derived board DTB filename '{dtbStem}.dtb' collides with another board.");
+                }
+
+                dPlatform.IsValidated = true;
+                loadedDerived.Add(new LoadedDerivedBoard(dBoard, dPlatform, dSource));
+            }
+        }
+
+        if (!ctx.HasErrors && mainPlatform.Firmware.Dtb.Size > 0)
+        {
+            byte[] firmwareFp = FirmwareFingerprintEmitter.ComputeBytes(
+                mainPlatform, uartCapacity, firmwareRequiresDma, spiCapacity, mtdCapacity);
+            ValidateDtbBudget(mainPlatform, mainPlatform.Firmware.Dtb, firmwareFp, effectiveMainSourceFile, sourceRootDirectory, ctx);
+            foreach (var derived in loadedDerived)
+                ValidateDtbBudget(derived.Platform, mainPlatform.Firmware.Dtb, firmwareFp, derived.SourceFile, sourceRootDirectory, ctx);
+        }
+
+        ctx.ThrowIfErrors();
+
+        mainPlatform.IsValidated = true;
+
+        var symbols = BuildConfigSymbols(mainBoard, mainPlatform)
+            .ToDictionary(s => s.Name, s => s, StringComparer.Ordinal);
+        if (symbols.Count == 0)
+        {
+            ctx.Error(new SourceRef(effectiveMainSourceFile, nameof(BoardDefinition.Chip)),
+                "OSCFG_CONFIG_MISSING",
+                $"Platform hardware for {mainPlatform.BoardName} has no derived ConfigSymbols.");
+            ctx.ThrowIfErrors();
+        }
+
+        var requirements = DeriveRequirements(mainBoard, mainPlatform);
+
+        return new HardwareProfile(
+            mainBoard,
+            mainPlatform,
+            loadedDerived.OrderBy(d => d.Platform.BoardName, StringComparer.Ordinal).ToArray(),
+            uartCapacity,
+            spiCapacity,
+            mtdCapacity,
+            string.IsNullOrWhiteSpace(boardId) ? mainPlatform.BoardName : boardId,
+            linkerScript,
+            boardHeaderFile,
+            project,
+            symbols,
+            requirements,
+            ctx.Warnings,
+            headroomMemoryDomain,
+            isValidated: true);
+    }
+
+    public void Validate()
+    {
+        if (!isValidated)
+            throw new InvalidOperationException("HardwareProfile was not validated.");
+    }
+
+    public string[] RequirementSources(string key) =>
+        ConfigRequirements.FirstOrDefault(r => r.Symbol == key)?.Sources ?? [];
+
+    public string Fingerprint()
+    {
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        static void AppendText(IncrementalHash h, string text)
+        {
+            h.AppendData(Encoding.UTF8.GetBytes(text));
+            h.AppendData([0]);
+        }
+
+        AppendText(sha, "CSConfig.HardwareProfile.v2");
+        AppendText(sha, BoardId);
+        AppendText(sha, LinkerScript ?? "");
+        AppendText(sha, BoardHeaderFile ?? "");
+        AppendText(sha, MainBoard.Firmware.Dtb.Address.ToString("X", CultureInfo.InvariantCulture));
+        AppendText(sha, MainBoard.Firmware.Dtb.Size.ToString("X", CultureInfo.InvariantCulture));
+        AppendText(sha, MainBoard.Firmware.Baseline ?? "");
+
+        byte[] firmwareFp = FirmwareFingerprintEmitter.ComputeBytes(this);
+        byte[] mainDtb = NuttXTwoStageDtbEmitter.EmitDtb(MainPlatform, firmwareFp);
+        sha.AppendData(BitConverter.GetBytes(mainDtb.Length));
+        sha.AppendData(mainDtb);
+
+        foreach (var (k, v) in MainPlatform.Chip.Identity.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+        {
+            AppendText(sha, k);
+            AppendText(sha, v);
+        }
+
+        foreach (var (k, v) in UartCapacity.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+        {
+            AppendText(sha, $"cap:{k}={v}");
+        }
+
+        foreach (var sup in MainBoard.Firmware.AlsoSupport)
+        {
+            AppendText(sha, $"sup:{sup.Driver.Symbol}:{sup.Driver.Compatible}:{sup.MaxDevices}");
+        }
+
+        foreach (var (optAlias, optFamily) in MainBoard.Firmware.OptionalAliases)
+        {
+            AppendText(sha, $"opt-alias:{optAlias}:{optFamily.Name}");
+        }
+
+        foreach (var sym in ConfigSymbols.Values.OrderBy(s => s.Name, StringComparer.Ordinal))
+        {
+            AppendText(sha, $"sym:{sym.Name}:{sym.Type}:{sym.Value}");
+        }
+
+        foreach (var req in ConfigRequirements)
+        {
+            AppendText(sha, $"req:{req.Symbol}:{req.DefaultValue}:{req.Required}");
+        }
+
+        foreach (var derived in DerivedBoards)
+        {
+            AppendText(sha, $"derived:{derived.Platform.BoardName}:{derived.SourceFile}");
+            byte[] dDtb = NuttXTwoStageDtbEmitter.EmitDtb(derived.Platform, firmwareFp);
+            sha.AppendData(BitConverter.GetBytes(dDtb.Length));
+            sha.AppendData(dDtb);
+        }
+
+        return Convert.ToHexStringLower(sha.GetHashAndReset());
+    }
+
+    internal static string SanitizeFileName(string? name)
+    {
+        if (string.IsNullOrEmpty(name))
+            return "derived";
+        var sb = new StringBuilder(name.Length);
+        foreach (char c in name)
+        {
+            sb.Append(char.IsAsciiLetterOrDigit(c) || c is '-' or '_' ? c : '_');
+        }
+        return sb.Length > 0 ? sb.ToString() : "derived";
+    }
+
+    private string IdentityValue(string key, string fallback = "") =>
+        MainPlatform.Chip.Identity.TryGetValue(key, out var value) ? value : fallback;
+
+    private static Dictionary<string, IDeviceNode> BuildSafeDeviceMap(IReadOnlyList<IDeviceNode> devices)
+    {
+        var map = new Dictionary<string, IDeviceNode>(StringComparer.Ordinal);
+        foreach (var d in devices)
+            map.TryAdd(d.Name, d);
+        return map;
+    }
+
+    private static string ResolveMainSourceFile(BoardDefinition mainBoard, string? mainSourceFile, string? sourceRootDirectory)
+    {
+        if (!string.IsNullOrWhiteSpace(mainSourceFile))
+        {
+            return EmitterHelpers.NormalizeSourceRef(
+                new SourceRef(mainSourceFile, nameof(BoardDefinition)),
+                sourceRootDirectory).File;
+        }
+
+        try
+        {
+            if (mainBoard.Firmware.Dtb.Source is { File.Length: > 0 } dtbSrc)
+                return EmitterHelpers.NormalizeSourceRef(dtbSrc, sourceRootDirectory).File;
+        }
+        catch { }
+
+        try
+        {
+            if (mainBoard.Clock.Source is { File.Length: > 0 } clkSrc)
+                return EmitterHelpers.NormalizeSourceRef(clkSrc, sourceRootDirectory).File;
+        }
+        catch { }
+
+        try
+        {
+            var firstDev = mainBoard.Devices.FirstOrDefault();
+            if (firstDev?.Source is { File.Length: > 0 } devSrc)
+                return EmitterHelpers.NormalizeSourceRef(devSrc, sourceRootDirectory).File;
+        }
+        catch { }
+
+        return "board.cs";
+    }
+
+    private static void ValidateBoardCValues(
+        NuttXPlatform platform,
+        string? sourceRootDirectory,
+        Dictionary<string, (ulong Value, CIntKind Kind)>? numericIdents,
+        ValidationContext ctx)
+    {
+        var validDevices = new HashSet<IDeviceNode>(platform.Devices, ReferenceEqualityComparer.Instance);
+        var validProviders = new Dictionary<string, IProviderNode>(StringComparer.Ordinal);
+        foreach (var p in platform.Providers)
+            validProviders.TryAdd(p.Symbol, p);
+
+        SourceRef clkSrc = platform.NormalizeSource(
+            platform.Clock.Source ?? new SourceRef(platform.SourceFile, nameof(BoardDefinition.Clock)));
+        try
+        {
+            if (platform.Clock.Config is { } clkCfg)
+            {
+                EmitterHelpers.ValidateCValue(
+                    clkCfg,
+                    clkSrc,
+                    "Clock.Config",
+                    validDevices,
+                    validProviders,
+                    validStorage: null,
+                    numericIdents,
+                    ctx);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException)
+        {
+            EmitterHelpers.NormalizeDiagnosticException(ex, clkSrc, sourceRootDirectory, ctx, "OSCFG_CONFIG_MISSING");
+        }
+
+        foreach (var dev in platform.Devices)
+        {
+            SourceRef devSrc = platform.NormalizeSource(dev.Source);
+            var validStorage = new HashSet<StorageRequest>(dev.Storage, ReferenceEqualityComparer.Instance);
+            try
+            {
+                EmitterHelpers.ValidateCValue(
+                    dev.HwConfig,
+                    devSrc,
+                    $"{dev.Name}.HwConfig",
+                    validDevices,
+                    validProviders,
+                    validStorage,
+                    numericIdents,
+                    ctx);
+                EmitterHelpers.ValidateCValue(
+                    dev.FamilyConfig,
+                    devSrc,
+                    $"{dev.Name}.FamilyConfig",
+                    validDevices,
+                    validProviders,
+                    validStorage,
+                    numericIdents,
+                    ctx);
+                int resIdx = 0;
+                foreach (var res in dev.Resources)
+                {
+                    if (res is not null)
+                    {
+                        EmitterHelpers.ValidateCValue(
+                            res.Config,
+                            devSrc,
+                            $"{dev.Name}.Resources[{resIdx}]",
+                            validDevices,
+                            validProviders,
+                            validStorage,
+                            numericIdents,
+                            ctx);
+                    }
+                    resIdx++;
+                }
+            }
+            catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException)
+            {
+                EmitterHelpers.NormalizeDiagnosticException(ex, devSrc, sourceRootDirectory, ctx, "OSCFG_CONFIG_MISSING");
+            }
+        }
+    }
+
+    private static void ValidateDtbBudget(
+        IPlatform platform,
+        DtbPartition partition,
+        ReadOnlySpan<byte> firmwareFingerprint,
+        string sourceFile,
+        string? sourceRootDirectory,
+        ValidationContext ctx)
+    {
+        try
+        {
+            byte[] dtb = TwoStageDtbWriter.Write(platform, firmwareFingerprint);
+            if ((ulong)dtb.Length > partition.Size)
+            {
+                SourceRef dtbSrc = EmitterHelpers.NormalizeSourceRef(
+                    platform.IsDerived
+                        ? new SourceRef(sourceFile, nameof(BoardDefinition.Devices))
+                        : partition.Source ?? new SourceRef(sourceFile, nameof(FirmwareDecl.Dtb)),
+                    sourceRootDirectory);
+                ctx.Error(dtbSrc,
+                    "OSCFG_CONFIG_MISSING",
+                    $"DTB for '{platform.BoardName}' ({dtb.Length} bytes) exceeds Firmware.Dtb partition size ({partition.Size} bytes).");
+            }
+        }
+        catch (InvalidDataException ex)
+        {
+            EmitterHelpers.NormalizeDiagnosticException(
+                ex,
+                new SourceRef(sourceFile, nameof(BoardDefinition)),
+                sourceRootDirectory,
+                ctx,
+                "OSCFG_CONFIG_MISSING");
+        }
+    }
+
+    private static bool HasShadowedFirmwareField(Type boardType)
+    {
+        for (Type? current = boardType;
+             current != null && current != typeof(BoardDefinition) && current != typeof(object);
+             current = current.BaseType)
+        {
+            if (current.IsGenericType && current.GetGenericTypeDefinition() == typeof(DerivedBoard<>))
+                break;
+
+            var field = current.GetField(
+                nameof(BoardDefinition.Firmware),
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+            if (field != null)
+                return true;
+        }
+        return false;
+    }
+
+    private static IReadOnlyList<NuttXConfigSymbol> BuildConfigSymbols(BoardDefinition board, IPlatform platform)
+    {
+        if (board.Chip is INuttXChipSymbols chipSymbols)
+            return chipSymbols.GetConfigSymbols(board);
+
+        string arch = platform.Chip.Architecture;
+        string archUpper = arch.ToUpperInvariant();
+        string boardSym = "ARCH_BOARD_" + platform.BoardName.ToUpperInvariant().Replace('-', '_');
+        uint cpuHz = (uint)Math.Min(uint.MaxValue, platform.Clock.SystemClockHz);
+        uint cpuKhz = Math.Max(1u, cpuHz / 1000u);
+        uint loopsPerMsec = Math.Max(1u, cpuHz / 110_000u);
+
+        var list = new List<NuttXConfigSymbol>
+        {
+            new("ARCH", NuttXSymbolType.String, arch, "board.cs"),
+            new("ARCH_" + archUpper, NuttXSymbolType.Bool, "y", "board.cs"),
+            new("ARCH_BOARD", NuttXSymbolType.String, platform.BoardName, "board.cs"),
+            new(boardSym, NuttXSymbolType.Bool, "y", "board.cs"),
+            new("ARCH_CPUINFO_FREQ_KHZ", NuttXSymbolType.Int, cpuKhz.ToString(CultureInfo.InvariantCulture), "board.cs"),
+            new("BOARD_LOOPSPERMSEC", NuttXSymbolType.Int, loopsPerMsec.ToString(CultureInfo.InvariantCulture), "board.cs"),
+        };
+
+        if (platform.Chip.Identity.TryGetValue("arch_family", out var archFam) && archFam.Length > 0)
+            list.Add(new("ARCH_FAMILY", NuttXSymbolType.String, archFam, "board.cs"));
+        if (platform.Chip.Identity.TryGetValue("chip_id", out var chipId) && chipId.Length > 0)
+            list.Add(new("ARCH_CHIP", NuttXSymbolType.String, chipId, "board.cs"));
+        if (platform.Chip.Identity.TryGetValue("nuttx_part", out var nuttxPart) && nuttxPart.Length > 0)
+            list.Add(new("ARCH_CHIP_" + nuttxPart, NuttXSymbolType.Bool, "y", "board.cs"));
+        if (platform.Chip.Identity.TryGetValue("flash_base", out var flashBase) &&
+            platform.Chip.Identity.TryGetValue("flash_bytes", out var flashBytes))
+        {
+            list.Add(new("FLASH_START", NuttXSymbolType.Hex, flashBase, "board.cs"));
+            list.Add(new("FLASH_SIZE", NuttXSymbolType.Int, flashBytes, "board.cs"));
+        }
+        if (platform.Chip.Identity.TryGetValue("ram_base", out var ramBase) &&
+            platform.Chip.Identity.TryGetValue("ram_bytes", out var ramBytes))
+        {
+            list.Add(new("RAM_START", NuttXSymbolType.Hex, ramBase, "board.cs"));
+            list.Add(new("RAM_SIZE", NuttXSymbolType.Int, ramBytes, "board.cs"));
+        }
+
+        return list;
+    }
+
+    private static bool DeviceUsesDma(IDeviceNode d) =>
+        (d is UartNodeBase { UseDma: true }) ||
+        (d is SpiBusNodeBase { UseDma: true }) ||
+        d.Resources.Any(r => r?.Provider?.Kind == ResourceKind.Dma);
+
+    private static List<ConfigRequirement> DeriveRequirements(BoardDefinition mainBoard, IPlatform mainPlatform)
+    {
+        var order = new List<string>();
+        var merged = new Dictionary<string, (bool DefaultValue, bool Required, List<string> Sources)>(StringComparer.Ordinal);
+
+        void Add(string symbol, bool defaultValue, bool required, string source)
+        {
+            if (string.IsNullOrWhiteSpace(symbol))
+                return;
+            if (!merged.TryGetValue(symbol, out var entry))
+            {
+                order.Add(symbol);
+                entry = (false, false, []);
+            }
+            if (!string.IsNullOrWhiteSpace(source) && !entry.Sources.Contains(source, StringComparer.Ordinal))
+                entry.Sources.Add(source);
+            merged[symbol] = (entry.DefaultValue || defaultValue, entry.Required || required, entry.Sources);
+        }
+
+        Add("TYPED_DRIVER_FRAMEWORK", defaultValue: true, required: true, $"{mainPlatform.Source?.File ?? "board.cs"}:BoardDefinition");
+
+        var dmaSources = new List<string>();
+        foreach (var d in mainPlatform.Devices)
+        {
+            string devSrc = $"{d.Source.File}:{d.Source.Member} ({d.Name})";
+            Add(d.Family.ConfigSymbol, defaultValue: true, required: true, devSrc);
+            Add(d.Driver.ConfigSymbol, defaultValue: true, required: true, devSrc);
+            if (DeviceUsesDma(d))
+                dmaSources.Add($"{devSrc} DMA");
+        }
+
+        for (int i = 0; i < mainBoard.Firmware.AlsoSupport.Count; i++)
+        {
+            var sup = mainBoard.Firmware.AlsoSupport[i];
+            string supSrc = $"board.cs: Firmware.AlsoSupport[{i}] ({sup.Driver.ConfigSymbol})";
+            Add(sup.Driver.Family.ConfigSymbol, defaultValue: true, required: true, supSrc);
+            Add(sup.Driver.ConfigSymbol, defaultValue: true, required: true, supSrc);
+            if (sup.ExtraConfigSymbols != null)
+            {
+                foreach (var extra in sup.ExtraConfigSymbols)
+                {
+                    if (extra == "OS_DMA")
+                        dmaSources.Add(supSrc);
+                    else
+                        Add(extra, defaultValue: true, required: true, supSrc);
+                }
+            }
+        }
+
+        if (dmaSources.Count > 0)
+        {
+            foreach (var src in dmaSources)
+                Add("OS_DMA", defaultValue: true, required: true, src);
+        }
+
+        return order.Select(symbol =>
+        {
+            var (defaultValue, required, sources) = merged[symbol];
+            return new ConfigRequirement(symbol, defaultValue, required, sources.ToArray());
+        }).ToList();
+    }
+}
+
+public static class BoardProfiles
+{
+    private const string BoardSummarySource = "nuttx/tools/CSConfig/Hosts/NuttX/BoardProfiles.cs";
+    private const string HardwareSymbolsSource = "nuttx/tools/CSConfig/Hosts/NuttX/DeviceTreeSymbols.cs";
+
+    public static IReadOnlyList<(string Symbol, string LogicalSource)> DiscoverPromptlessDriverSymbols(string? repoRoot) =>
+        NuttXSidecarProvider.DiscoverPromptlessDriverSymbols(repoRoot);
+
+    public static ConvertedConfig LoadBoard(
+        string sourceRoot,
+        string boardConfig,
+        HardwareProfile? hardware = null,
+        ConfigModule[]? selected = null,
+        string? defconfig = null) =>
+        LoadBoard(sourceRoot, boardConfig, selected, defconfig, hardware, extraModuleRoots: null);
+
+    internal static ConvertedConfig LoadBoard(
+        string sourceRoot,
+        string boardConfig,
+        ConfigModule[]? selected,
+        string? defconfig,
+        HardwareProfile? profile,
+        IEnumerable<(string LogicalPrefix, string DirectoryPath)>? extraModuleRoots = null)
+    {
+        var mountPrefixes = new Dictionary<ConfigMount, string>
+        {
+            [ConfigMount.Applications] = "apps/"
+        };
+        var mountFallbackSources = new Dictionary<ConfigMount, string>
+        {
+            [ConfigMount.ExternalKernel] = "nuttx/dummy/CSConfig.cs",
+            [ConfigMount.ExternalApplications] = "nuttx/dummy/CSConfig.cs"
+        };
+
+        if (profile != null)
+        {
+            if (!boardConfig.StartsWith(profile.BoardId + ":", StringComparison.Ordinal))
+                throw new InvalidDataException($"Board {profile.BoardId} does not match configuration {boardConfig}.");
+
+            string boardIdentity = boardConfig.Replace(':', '/');
+            var boardModule = CreateHardwareModule(profile);
+            string candidateRepoRoot = Path.GetFullPath(Path.Combine(sourceRoot, ".."));
+            string? scanRepoRoot = Directory.Exists(Path.Combine(candidateRepoRoot, "nuttx")) ? candidateRepoRoot : sourceRoot;
+            var promptlessDrivers = NuttXSidecarProvider.DiscoverPromptlessDriverSymbols(scanRepoRoot, extraModuleRoots);
+            var facts = NuttXHardwareLoader.CreateFacts(profile, promptlessDrivers);
+
+            IReadOnlyDictionary<string, string>? baselineSettings = null;
+            IReadOnlyDictionary<string, string>? baselineRawSettings = null;
+            if (defconfig != null)
+            {
+                baselineSettings = NuttXConfigExporter.Instance.ReadBaseline(
+                    defconfig, normalizeHostBaseline: true, out baselineRawSettings);
+            }
+
+            if (selected != null)
+            {
+                return ConvertedConfig.Load(new SidecarLoadOptions
+                {
+                    EntrySource = "nuttx/CSConfig.cs",
+                    PrecompiledModules = selected,
+                    BaselineSettings = baselineSettings,
+                    BaselineRawSettings = baselineRawSettings,
+                    ProfileIdentity = boardIdentity,
+                    UserProfileName = boardConfig,
+                    CaptureDefaultsAsBaselineIfEmpty = defconfig == null,
+                    HardwareFacts = facts,
+                    SymbolFormat = NuttXSymbolFormat.Instance,
+                    OriginResolver = NuttXSourceOriginMapper.Instance,
+                    MountPrefixes = mountPrefixes,
+                    MountFallbackSources = mountFallbackSources,
+                    AdditionalModules = [boardModule],
+                    AdditionalRootSources = [BoardSummarySource],
+                    AdditionalRootPrefixes = ["modules/"],
+                    HardwareSummarySource = BoardSummarySource,
+                    HardwareSymbolsSource = HardwareSymbolsSource
+                });
+            }
+
+            string repoRoot = Path.GetFullPath(Path.Combine(sourceRoot, ".."));
+            return ConvertedConfig.Load(new SidecarLoadOptions
+            {
+                EntrySource = "nuttx/CSConfig.cs",
+                Roots = NuttXSidecarProvider.CreateRepoRoots(repoRoot),
+                ExternalSymbolsPath = NuttXSidecarProvider.GetExternalSymbolsPath(repoRoot),
+                BaselineSettings = baselineSettings,
+                BaselineRawSettings = baselineRawSettings,
+                ProfileIdentity = boardIdentity,
+                UserProfileName = boardConfig,
+                CaptureDefaultsAsBaselineIfEmpty = defconfig == null,
+                HardwareFacts = facts,
+                SymbolFormat = NuttXSymbolFormat.Instance,
+                OriginResolver = NuttXSourceOriginMapper.Instance,
+                MountPrefixes = mountPrefixes,
+                MountFallbackSources = mountFallbackSources,
+                DirectoryMenuTitles = NuttXSourceOriginMapper.Instance.GetDirectoryMenuTitles(),
+                DirectoryMenuSource = NuttXSourceOriginMapper.Instance.DirectoryMenuSource,
+                AdditionalModules = [boardModule],
+                AdditionalRootSources = [BoardSummarySource],
+                AdditionalRootPrefixes = ["modules/"],
+                HardwareSummarySource = BoardSummarySource,
+                HardwareSymbolsSource = HardwareSymbolsSource
+            });
+        }
+
+        // sim configs share the same compiled architecture and board declarations.
+        string[] parts = boardConfig.Split(':');
+        if (parts.Length != 2 || parts[0] != "sim" || parts[1].Length == 0 ||
+            !parts[1].All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+            throw new ArgumentException($"Unsupported board configuration '{boardConfig}'. Select a board with a device-tree author or sim:<config>.");
+        string path = defconfig ?? Path.Combine(sourceRoot, "boards", "sim", "sim", "sim", "configs", parts[1], "defconfig");
+        if (!File.Exists(path)) throw new FileNotFoundException($"No defconfig for {boardConfig}: {path}");
+
+        var simBaseline = NuttXConfigExporter.Instance.ReadBaseline(path, normalizeHostBaseline: false, out var simRaw);
+        string simIdentity = "sim/" + parts[1];
+        void ValidateSimInvariants(Func<string, string> readSymbol)
+        {
+            if (readSymbol("ARCH") != "sim" || readSymbol("ARCH_CHIP") != "sim" ||
+                readSymbol("ARCH_BOARD") != "sim" || readSymbol("BASE_DEFCONFIG") != simIdentity)
+                throw new ArgumentException($"This workspace is configured for {simIdentity}.");
+        }
+
+        if (selected != null)
+        {
+            return ConvertedConfig.Load(new SidecarLoadOptions
+            {
+                EntrySource = "nuttx/CSConfig.cs",
+                PrecompiledModules = selected,
+                BaselineSettings = simBaseline,
+                BaselineRawSettings = simRaw,
+                ProfileIdentity = simIdentity,
+                UserProfileName = boardConfig,
+                SymbolFormat = NuttXSymbolFormat.Instance,
+                OriginResolver = NuttXSourceOriginMapper.Instance,
+                MountPrefixes = mountPrefixes,
+                MountFallbackSources = mountFallbackSources,
+                AdditionalRootPrefixes = ["modules/"],
+                ValidateInvariants = ValidateSimInvariants
+            });
+        }
+
+        string simRepoRoot = Path.GetFullPath(Path.Combine(sourceRoot, ".."));
+        return ConvertedConfig.Load(new SidecarLoadOptions
+        {
+            EntrySource = "nuttx/CSConfig.cs",
+            Roots = NuttXSidecarProvider.CreateRepoRoots(simRepoRoot),
+            ExternalSymbolsPath = NuttXSidecarProvider.GetExternalSymbolsPath(simRepoRoot),
+            BaselineSettings = simBaseline,
+            BaselineRawSettings = simRaw,
+            ProfileIdentity = simIdentity,
+            UserProfileName = boardConfig,
+            SymbolFormat = NuttXSymbolFormat.Instance,
+            OriginResolver = NuttXSourceOriginMapper.Instance,
+            MountPrefixes = mountPrefixes,
+            MountFallbackSources = mountFallbackSources,
+            DirectoryMenuTitles = NuttXSourceOriginMapper.Instance.GetDirectoryMenuTitles(),
+            DirectoryMenuSource = NuttXSourceOriginMapper.Instance.DirectoryMenuSource,
+            AdditionalRootPrefixes = ["modules/"],
+            ValidateInvariants = ValidateSimInvariants
+        });
+    }
+
+    internal static ConfigModule CreateHardwareModule(HardwareProfile profile)
+    {
+        return new ConfigModule(BoardSummarySource, menu =>
+        {
+            menu.Menu($"{profile.BoardId} hardware and boot configuration", section =>
+            {
+                foreach (var node in profile.MainPlatform.Devices)
+                    section.Comment($"{node.Name} ({node.Driver.Compatible}) — {node.Family.Name}");
+
+                foreach (var req in profile.ConfigRequirements)
+                {
+                    if (!req.Required)
+                        continue;
+                    string sym = req.Symbol;
+                    section.Config<bool>(sym);
+                    AuthorBranches.Run(section, () => new Symbol<bool>(sym).Value = true);
+                }
+            });
+        });
+    }
+}

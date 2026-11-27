@@ -2,16 +2,21 @@ using System.CommandLine;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
+using CSConfig.Codegen;
+using CSConfig.Config;
+using CSConfig.Hosting;
 using CSConfig.Runtime;
 using Microsoft.Win32;
 
-namespace Nuttx.CSConfig.Wpf;
+namespace CSConfig.Wpf;
 
 public sealed record CatalogEntry(string Title, ConfigNode? Node, string? Source, IReadOnlyList<CatalogEntry> Children)
 {
@@ -61,6 +66,10 @@ public sealed class CatalogRow
 
 public partial class CatalogWindow : Window
 {
+    private sealed record HardwareAliasRow(string Alias, string Family, string TargetDisplay, string KindDisplay);
+    private sealed record HardwareDerivedBoardRow(string Header, IReadOnlyList<HardwareDeviceSummary> Devices, IReadOnlyList<HardwareAliasRow> Aliases);
+    private sealed record HardwareLockedRow(string RawSymbol, string FormattedSymbol, string Value, string Category, string Provenance);
+
     private ConvertedConfig? config;
     private string? customerRoot;
     private string? baseline;
@@ -76,10 +85,13 @@ public partial class CatalogWindow : Window
     private CatalogEntry[] items = [];
     private CatalogEntry[] files = [];
     private CatalogRow[] currentRows = [];
+    private HardwareLockedRow[] allLockedRows = [];
     private CatalogEntry? detail;
     private ConfigNode? sourceNode;
 
-    private ConfigWorkspace? workspace;
+    private IHostAdapter? host;
+    private readonly bool hostInjected;
+    private IWorkspaceSession? workspace;
     private readonly bool demo;
     private readonly string[] arguments;
     private DispatcherTimer? copyFeedbackTimer;
@@ -88,31 +100,41 @@ public partial class CatalogWindow : Window
     public IReadOnlyList<CatalogRow> VisibleRows => currentRows;
     public bool IsEntryVisible(CatalogEntry entry) => entry.CachedVisible;
 
+    private ISymbolFormat SymbolFormat => config?.SymbolFormat ?? host?.ConfigExporter.SymbolFormat ?? DefaultSymbolFormat.Instance;
+
     public CatalogWindow() : this(Environment.GetCommandLineArgs().Skip(1).ToArray()) { }
 
-    public CatalogWindow(string[] arguments, bool demo = false)
+    public CatalogWindow(string[] arguments, bool demo = false, IHostAdapter? host = null)
     {
         this.arguments = arguments;
         this.demo = demo;
+        this.host = host;
+        this.hostInjected = host != null;
         InitializeComponent();
+        ApplyHostMetadata();
+    }
+
+    private void ApplyHostMetadata()
+    {
+        if (host != null)
+        {
+            Title = $"CSConfig · {host.Metadata.DisplayName} 配置";
+            BannerTitle.Text = host.Metadata.BannerTitle;
+            ExportButton.Content = $"导出 {host.Metadata.DefaultHeaderFileName}…";
+        }
+        else
+        {
+            Title = "CSConfig 配置编辑器";
+            BannerTitle.Text = "CSConfig 配置";
+            ExportButton.Content = "导出头文件…";
+        }
     }
 
     private async void OnReady(object? sender, EventArgs e)
     {
         ContentRendered -= OnReady;
-        if (demo)
-        {
-            WorkspaceButton.Visibility = Visibility.Collapsed;
-            ExampleFiles.Visibility = BaselineButton.Visibility = Visibility.Visible;
-            for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
-                if (File.Exists(Path.Combine(dir.FullName, "nuttx", "CSConfig.cs"))) { customerRoot = dir.FullName; break; }
-            await LoadConfig(null);
-            return;
-        }
 
-        if (arguments.Length == 0)
-            return;
-
+        var hostOpt = new Option<string?>("--host") { Description = "指定宿主插件 ID、目录或程序集路径。" };
         var workspaceOpt = new Option<string?>("--workspace", "-w") { Description = "打开已初始化的 CSConfig 工作区目录。" };
         var openFileOpt = new Option<string?>("--open-file", "-f") { Description = "打开已保存的 .csconfig 配置文件。" };
         var fileArg = new Argument<string?>("file")
@@ -120,11 +142,50 @@ public partial class CatalogWindow : Window
             Description = "要打开的 .csconfig 配置文件路径。",
             Arity = ArgumentArity.ZeroOrOne
         };
-        var rootCmd = new RootCommand("CSConfig 图形化配置编辑器") { workspaceOpt, openFileOpt, fileArg };
+        var rootCmd = new RootCommand("CSConfig 图形化配置编辑器") { hostOpt, workspaceOpt, openFileOpt, fileArg };
         var parseResult = rootCmd.Parse(arguments);
+
+        if (!hostInjected)
+        {
+            string? hostSel = parseResult.Errors.Count == 0 ? parseResult.GetValue(hostOpt) : null;
+            try
+            {
+                host = string.IsNullOrWhiteSpace(hostSel)
+                    ? HostPluginLoader.TryDiscover()
+                    : HostPluginLoader.DiscoverRequired(hostSel);
+            }
+            catch (Exception ex)
+            {
+                ReportLoadError(ex.Message);
+                return;
+            }
+            ApplyHostMetadata();
+        }
+
+        if (demo)
+        {
+            WorkspaceButton.Visibility = Visibility.Collapsed;
+            ExampleFiles.Visibility = Visibility.Visible;
+            BaselineButton.Visibility = host != null ? Visibility.Visible : Visibility.Collapsed;
+            if (host != null)
+            {
+                customerRoot = host.SourceOrigins.FindDefaultSourceRoot(AppContext.BaseDirectory)
+                    ?? host.SourceOrigins.FindDefaultSourceRoot(Directory.GetCurrentDirectory());
+                await LoadConfig(null);
+            }
+            else
+            {
+                await LoadConfig(null, loadExample: true);
+            }
+            return;
+        }
+
+        if (arguments.Length == 0)
+            return;
+
         if (parseResult.Errors.Count > 0)
         {
-            Status.Text = "用法：CSConfig.Wpf.exe [<文件.csconfig>] | --open-file <文件.csconfig> | --workspace <目录>。";
+            Status.Text = "用法：CSConfig.Wpf.exe [<文件.csconfig>] | --open-file <文件.csconfig> | --workspace <目录> [--host <宿主>]。";
             return;
         }
 
@@ -140,13 +201,25 @@ public partial class CatalogWindow : Window
 
         if (wsDir != null)
         {
-            string product = Path.Combine(wsDir, "product.csconfig");
-            await LoadConfig(null, buildDirectory: wsDir, userFile: File.Exists(product) ? product : null);
+            if (host == null)
+            {
+                ReportLoadError("未找到可用的宿主插件。请通过 --host 或环境变量 CSCONFIG_HOST_PLUGIN 指定宿主插件。");
+                return;
+            }
+            string defaultUserFile = Path.Combine(wsDir, host.Metadata.DefaultUserConfigFileName);
+            await LoadConfig(null, buildDirectory: wsDir, userFile: File.Exists(defaultUserFile) ? defaultUserFile : null);
         }
         else if (targetFile != null)
         {
             await OpenFile(targetFile);
         }
+    }
+
+    private IHostAdapter EnsureHost()
+    {
+        if (!hostInjected && host == null)
+            host = HostPluginLoader.TryDiscover();
+        return host ?? throw new InvalidOperationException("未找到可用的宿主插件。请通过 --host 或环境变量 CSCONFIG_HOST_PLUGIN 指定宿主插件。");
     }
 
     private void CanOpenDocument(object sender, CanExecuteRoutedEventArgs e) => e.CanExecute = !loading && !demo;
@@ -203,7 +276,7 @@ public partial class CatalogWindow : Window
 
     private void ChooseSourceRoot(object sender, RoutedEventArgs e)
     {
-        var dialog = new OpenFolderDialog { Title = "选择含 nuttx 和 apps 的 C# 源码目录" };
+        var dialog = new OpenFolderDialog { Title = host?.Metadata.SourceRootDialogTitle ?? "选择 C# 配置源码目录" };
         if (dialog.ShowDialog(this) != true) return;
         customerRoot = dialog.FolderName;
         Show(detail);
@@ -217,13 +290,21 @@ public partial class CatalogWindow : Window
         Status.Text = "正在读取配置描述并求值…";
         try
         {
-            ConfigWorkspace? nextWorkspace = null;
+            IWorkspaceSession? nextWorkspace = null;
             IReadOnlyList<string> warnings = [];
             var next = await Task.Run(() =>
             {
                 if (buildDirectory == null && userFile == null)
-                    return loadExample ? ConvertedConfig.LoadAuthoringExample() : ConvertedConfig.Load(baselinePath: path);
-                nextWorkspace = buildDirectory != null ? ConfigWorkspace.Open(buildDirectory) : ConfigWorkspace.OpenForUserFile(userFile!);
+                {
+                    if (loadExample)
+                        return LoadAuthoringExample();
+                    var activeHost = EnsureHost();
+                    return activeHost.Workspace.LoadCatalog(customerRoot, path);
+                }
+                var wsHost = EnsureHost();
+                nextWorkspace = buildDirectory != null
+                    ? wsHost.Workspace.Open(buildDirectory)
+                    : wsHost.Workspace.OpenForUserFile(userFile!);
                 return nextWorkspace.LoadModel(out warnings, userFile, loadDefaultUserFile: false);
             });
             workspace = nextWorkspace;
@@ -233,25 +314,30 @@ public partial class CatalogWindow : Window
             config.Session.Changed += ModelChanged;
             IndexCatalog(next);
             example = loadExample;
-            ExampleButton.Content = example ? "返回 NuttX 配置" : "C# 计算示例";
+            ExampleButton.Content = example
+                ? (host != null ? $"返回 {host.Metadata.DisplayName} 配置" : "返回默认配置")
+                : "C# 计算示例";
             BaselineButton.IsEnabled = !example;
             replacingTree = true;
             try { Search.Clear(); }
             finally { replacingTree = false; }
             baseline = path;
-            selectionPath = newDocument ? null : userFile ?? workspace?.UserFile;
+            selectionPath = newDocument ? null : userFile ?? workspace?.UserConfigFile;
             SnapshotPanel.Visibility = Visibility.Collapsed;
             SnapshotGrid.ItemsSource = null;
             ShowWarnings(warnings);
             Welcome.Visibility = Visibility.Collapsed;
-            Editor.Visibility = Visibility.Visible;
+            WorkspaceTabs.Visibility = Editor.Visibility = Visibility.Visible;
+            ConfigTab.IsSelected = true;
+            UpdateHardwareView(next.HardwareFacts);
             ExportButton.Visibility = workspace == null ? Visibility.Visible : Visibility.Collapsed;
-            ExampleButton.Visibility = demo ? Visibility.Visible : Visibility.Collapsed;
+            ExampleButton.Visibility = demo && host != null ? Visibility.Visible : Visibility.Collapsed;
+            BaselineButton.Visibility = demo && host != null ? Visibility.Visible : Visibility.Collapsed;
             WorkspaceButton.Visibility = WorkspaceSaveButton.Visibility = WorkspaceSaveAsButton.Visibility = workspace == null ? Visibility.Collapsed : Visibility.Visible;
             lastExport = null;
             modified = false;
             ExportButton.IsEnabled = workspace == null;
-            ExportButton.Content = "导出 config.h…";
+            ApplyHostMetadata();
             SourcePanel.IsExpanded = false;
             Filter();
             UpdateRuntimeStatus();
@@ -269,7 +355,7 @@ public partial class CatalogWindow : Window
             {
                 try
                 {
-                    var snapshot = await Task.Run(() => ConvertedConfig.ReadSnapshot(userFile));
+                    var snapshot = await Task.Run(() => ConvertedConfig.ReadSnapshot(userFile, host?.ConfigExporter.SymbolFormat));
                     ShowSnapshot(userFile, snapshot, ex.Message);
                 }
                 catch (Exception readError) { ReportLoadError(readError.Message); }
@@ -281,6 +367,133 @@ public partial class CatalogWindow : Window
             IsEnabled = true;
             CommandManager.InvalidateRequerySuggested();
         }
+    }
+
+    private static ConvertedConfig LoadAuthoringExample()
+    {
+        using var stream = typeof(CatalogWindow).Assembly.GetManifestResourceStream("CSConfig.AuthoringExample.cs")
+            ?? throw new InvalidOperationException("Embedded authoring example resource is missing.");
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        string sourceText = reader.ReadToEnd();
+        string hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(sourceText)))[..12];
+        string exampleDir = Path.Combine(CSConfigCache.Root, "examples", "sum-" + hash);
+        string examplePath = Path.Combine(exampleDir, "CSConfig.cs");
+        ArtifactStaging.PublishDirectory(exampleDir, staging =>
+            File.WriteAllText(Path.Combine(staging, "CSConfig.cs"), sourceText, new UTF8Encoding(false)));
+        var module = SidecarCompiler.CompileSingleFile(examplePath, "examples/Sum/CSConfig.cs");
+        return ConvertedConfig.Load(new SidecarLoadOptions
+        {
+            EntrySource = module.Source,
+            PrecompiledModules = [module],
+            UserProfileName = "authoring-example"
+        });
+    }
+
+    private void UpdateHardwareView(IHardwareFacts? facts)
+    {
+        if (facts == null)
+        {
+            HardwareTab.Visibility = Visibility.Collapsed;
+            allLockedRows = [];
+            HwDevicesGrid.ItemsSource = null;
+            HwAliasesGrid.ItemsSource = null;
+            HwDerivedBoardsList.ItemsSource = null;
+            HwLockedSymbolsGrid.ItemsSource = null;
+            HwLockedSearch.Clear();
+            return;
+        }
+
+        HardwareTab.Visibility = Visibility.Visible;
+        var summary = facts.ViewSummary;
+        HwMainBoard.Text = summary?.MainBoardName ?? facts.Identity;
+        HwChip.Text = summary?.ChipName is { Length: > 0 } chip ? chip : "（未提供）";
+        HwArchitecture.Text = summary?.Architecture is { Length: > 0 } arch ? arch : "（未提供）";
+        HwConsole.Text = summary?.ConsoleDevice is { Length: > 0 } con ? con : "（未指定）";
+        HwIdentityMeta.Text = $"{facts.SourceLabel}  ·  {facts.Fingerprint}";
+        HwAlsoSupport.Text = summary?.AlsoSupportedDrivers is { Count: > 0 } drv ? string.Join(", ", drv) : "（无）";
+
+        var devices = summary?.Devices ?? [];
+        HwDevicesGrid.ItemsSource = devices;
+        HwDevicesEmpty.Visibility = devices.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        var aliases = (summary?.Aliases ?? [])
+            .Select(a => new HardwareAliasRow(
+                a.Alias,
+                a.Family,
+                string.IsNullOrEmpty(a.TargetDevice) ? "（未绑定）" : a.TargetDevice,
+                a.IsOptional ? "可选" : "必需"))
+            .ToArray();
+        HwAliasesGrid.ItemsSource = aliases;
+        HwAliasesEmpty.Visibility = aliases.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        var derived = (summary?.DerivedBoards ?? [])
+            .Select(d => new HardwareDerivedBoardRow(
+                $"{d.Name}  ·  控制台: {(string.IsNullOrEmpty(d.ConsoleDevice) ? "（未指定）" : d.ConsoleDevice)}  ·  {d.Source}",
+                d.Devices,
+                d.Aliases.Select(a => new HardwareAliasRow(
+                    a.Alias,
+                    a.Family,
+                    string.IsNullOrEmpty(a.TargetDevice) ? "（未绑定）" : a.TargetDevice,
+                    a.IsOptional ? "可选" : "必需")).ToArray()))
+            .ToArray();
+        HwDerivedBoardsList.ItemsSource = derived;
+        HwDerivedBoardsEmpty.Visibility = derived.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        var rows = new List<HardwareLockedRow>(facts.Symbols.Count + facts.Requirements.Count);
+        foreach (var s in facts.Symbols.Values)
+        {
+            string provenance = string.IsNullOrEmpty(s.Source) ? facts.SourceLabel : s.Source;
+            rows.Add(new HardwareLockedRow(s.Name, SymbolFormat.FormatSymbol(s.Name), s.Value, "硬件事实", provenance));
+        }
+        foreach (var r in facts.Requirements.Values)
+        {
+            if (!r.Required) continue;
+            string provenance = r.Reason is { Length: > 0 } reason ? reason : facts.SourceLabel;
+            rows.Add(new HardwareLockedRow(r.Symbol, SymbolFormat.FormatSymbol(r.Symbol), "y", "外设运行依赖", provenance));
+        }
+
+        allLockedRows = rows.OrderBy(r => r.FormattedSymbol, StringComparer.Ordinal).ToArray();
+        HwLockedSearch.Clear();
+        HwLockedSymbolsGrid.ItemsSource = allLockedRows;
+    }
+
+    private void HwLockedSearchChanged(object sender, TextChangedEventArgs e)
+    {
+        string query = HwLockedSearch.Text.Trim();
+        if (query.Length == 0)
+        {
+            HwLockedSymbolsGrid.ItemsSource = allLockedRows;
+            return;
+        }
+        HwLockedSymbolsGrid.ItemsSource = allLockedRows
+            .Where(r => r.RawSymbol.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || r.FormattedSymbol.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || r.Category.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || r.Provenance.Contains(query, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+    }
+
+    private void HwLockedDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (HwLockedSymbolsGrid.SelectedItem is HardwareLockedRow row)
+            JumpToLockedSymbol(row.RawSymbol);
+    }
+
+    private void JumpToLockedSymbolClick(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.Tag is string rawSymbol)
+            JumpToLockedSymbol(rawSymbol);
+    }
+
+    public bool JumpToLockedSymbol(string rawSymbol)
+    {
+        if (config == null || string.IsNullOrEmpty(rawSymbol) || !config.HasSymbol(rawSymbol))
+            return false;
+        string sessionKey = config.Find(rawSymbol).SessionKey;
+        if (string.IsNullOrEmpty(sessionKey))
+            return false;
+        ConfigTab.IsSelected = true;
+        return JumpToSessionKey(sessionKey);
     }
 
     private sealed record SnapshotRow(string Name, string? UserValue, string? EffectiveValue, string Origin, string Reasons);
@@ -295,15 +508,15 @@ public partial class CatalogWindow : Window
         currentRows = [];
         Tree.ItemsSource = null;
         Show(null);
+        UpdateHardwareView(null);
         selectionPath = path;
-        Welcome.Visibility = Editor.Visibility = ExportButton.Visibility = Visibility.Collapsed;
+        Welcome.Visibility = WorkspaceTabs.Visibility = Editor.Visibility = ExportButton.Visibility = Visibility.Collapsed;
         WorkspaceSaveButton.Visibility = WorkspaceSaveAsButton.Visibility = RestorePanel.Visibility = Visibility.Collapsed;
         WorkspaceButton.Visibility = SnapshotPanel.Visibility = Visibility.Visible;
         SnapshotIssue.Text = snapshot.Project is { } project
-            ? $"{issue}\n所需内核 {project.Kernel}，apps {project.Apps}，板配置 {project.Board.Module}/{project.Board.Name}:{project.Board.Config}" +
-              string.Concat(project.Modules.Select(module => $"\n模块包 {module}")) +
-              string.Concat((project.Features ?? []).Select(feature => $"\n功能 {feature.Module}/{feature.Name}")) +
-              "\n请用 ProjectInit/project.py register <包根目录> 注册所需版本，然后点击“重试自动恢复”。"
+            ? (host != null
+                ? host.Workspace.FormatMissingProjectMessage(project, issue)
+                : $"{issue}\n所需内核 {project.Kernel}，应用 {project.Apps}，板配置 {project.Board.Module}/{project.Board.Name}:{project.Board.Config}")
             : "此快照未记录项目身份。请在原注册项目中重新生成带身份的配置文件。";
         Status.Foreground = Brushes.DarkSlateGray;
         Status.Text = $"只读快照    ·    {snapshot.Profile}    ·    {path}";
@@ -463,8 +676,9 @@ public partial class CatalogWindow : Window
         UpdateVisibility(menus, showHidden);
 
         string query = rawQuery;
-        if (query.StartsWith("CONFIG_", StringComparison.OrdinalIgnoreCase) && query.Length > 7)
-            query = query[7..];
+        string prefix = SymbolFormat.Prefix;
+        if (!string.IsNullOrEmpty(prefix) && query.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && query.Length > prefix.Length)
+            query = query[prefix.Length..];
 
         var list = new List<CatalogRow>(256);
         if (byFile)
@@ -759,27 +973,39 @@ public partial class CatalogWindow : Window
         if (node?.Kind == "menu" && !ReferenceEquals(node, detail?.Node)) SourcePanel.IsExpanded = false;
         detail = entry;
         string query = Search.Text.Trim();
-        if (query.StartsWith("CONFIG_", StringComparison.OrdinalIgnoreCase)) query = query[7..];
+        string prefix = SymbolFormat.Prefix;
+        if (!string.IsNullOrEmpty(prefix) && query.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            query = query[prefix.Length..];
         sourceNode = query.Length == 0 ? node : node?.Options.FirstOrDefault(option => string.Equals(option.Name, query, StringComparison.OrdinalIgnoreCase)
             || string.Equals(option.Prompt, query, StringComparison.OrdinalIgnoreCase)) ?? node;
         bool plainMenu = node?.Kind == "menu";
         bool isComment = node?.Kind == "comment";
         Kind.Visibility = State.Visibility = plainMenu ? Visibility.Collapsed : Visibility.Visible;
         SourcePanel.Visibility = entry?.Source is null ? Visibility.Collapsed : Visibility.Visible;
-        OriginalTab.IsEnabled = customerRoot != null && !example;
+        bool hasOrigin = host != null && !example;
+        OriginalTab.Visibility = hasOrigin ? Visibility.Visible : Visibility.Collapsed;
+        OriginalTab.IsEnabled = hasOrigin && customerRoot != null;
         if (!OriginalTab.IsEnabled) ConvertedTab.IsSelected = true;
         if (SourcePanel.IsExpanded && SourcePanel.Visibility == Visibility.Visible) ShowSource();
-        Kind.Text = isComment ? "分段注释" : (node?.Kind.ToUpperInvariant() ?? (entry is null ? "NuttX" : "源文件"));
+        Kind.Text = isComment ? "分段注释" : (node?.Kind.ToUpperInvariant() ?? (entry is null ? (host?.Metadata.DisplayName ?? "配置") : "源文件"));
         Heading.Text = node is null ? entry?.Title ?? "配置目录" : string.IsNullOrEmpty(node.Prompt) ? node.Name ?? node.Kind : node.Prompt;
         CopyTitleButton.Visibility = entry is null ? Visibility.Collapsed : Visibility.Visible;
-        string fullMacro = !string.IsNullOrEmpty(node?.Name) ? "CONFIG_" + node.Name : "";
+        string fullMacro = !string.IsNullOrEmpty(node?.Name) ? SymbolFormat.FormatSymbol(node.Name) : "";
         Symbol.Text = fullMacro;
         SymbolPanel.Visibility = fullMacro.Length == 0 || plainMenu || isComment ? Visibility.Collapsed : Visibility.Visible;
         var field = node?.SessionKey is string key ? config?.Session.Find(key) : null;
         Breadcrumb.Text = field == null ? "" : string.Join("  ›  ", field.Path);
         Breadcrumb.Visibility = string.IsNullOrEmpty(Breadcrumb.Text) ? Visibility.Collapsed : Visibility.Visible;
-        Location.Text = sourceNode?.Source ?? entry?.Source ?? workspace?.SourceSummary ?? customerRoot ?? "已加载编译的 C# 配置";
-        if (sourceNode?.CsLine > 0) Location.Text += $"   ·   第 {sourceNode.CsLine} 行";
+
+        string? symSource = node?.Name != null &&
+            config?.HardwareFacts?.Symbols.TryGetValue(node.Name, out var symFact) == true &&
+            !string.IsNullOrEmpty(symFact.Source) &&
+            string.Equals(sourceNode?.Source ?? entry?.Source, "@hardware/symbols", StringComparison.Ordinal)
+            ? symFact.Source
+            : null;
+        Location.Text = symSource ?? sourceNode?.Source ?? entry?.Source ?? workspace?.SourceSummary ?? customerRoot ?? "已加载编译的 C# 配置";
+        if (symSource == null && sourceNode?.CsLine > 0) Location.Text += $"   ·   第 {sourceNode.CsLine} 行";
+
         Fields.Bind(node, EditValue, UpdateStatus, config?.Session);
         Fields.Refresh(ShowHidden.IsChecked == true, config?.ModulesEnabled ?? false);
         State.Text = "";
@@ -828,8 +1054,8 @@ public partial class CatalogWindow : Window
 
     private void ShowOriginal()
     {
-        if ((sourceNode?.Source ?? detail?.Source) is not string source || customerRoot is null || !OriginalTab.IsSelected) return;
-        string? original = SidecarIndex.OriginalSource(source);
+        if (host == null || (sourceNode?.Source ?? detail?.Source) is not string source || customerRoot is null || !OriginalTab.IsSelected) return;
+        string? original = host.SourceOrigins.OriginalSource(source);
         string? path = original == null ? null : ResolveSource(original);
         if (!File.Exists(path))
         {
@@ -837,8 +1063,8 @@ public partial class CatalogWindow : Window
             Original.Clear();
             return;
         }
-        int line = sourceNode is { CsLine: > 0 } node && SidecarIndex.MatchesSource(source, ResolveSource)
-            ? SidecarIndex.OriginalLine(source, node.CsLine) : 0;
+        int line = sourceNode is { CsLine: > 0 } node && host.SourceOrigins.MatchesSource(source, ResolveSource)
+            ? host.SourceOrigins.OriginalLine(source, node.CsLine) : 0;
         OriginalPath.Text = original + (sourceNode is null ? "" : line > 0 ? $"   ·   第 {line} 行" : "   ·   无对应行");
         ShowLines(Original, path!, line);
     }
@@ -894,6 +1120,13 @@ public partial class CatalogWindow : Window
             : (node.ReadOnlyReason.Length > 0 ? $"只读 · {node.ReadOnlyReason}" : "只读");
         State.Text = $"{(field.IsVisible ? "可见" : "已隐藏")}    ·    {(node.IsActive ? "生效" : "未生效")}    ·    {accessText}" +
             $"\n用户选择  {user}    ·    有效值  {(node.IsActive ? effective : "未参与配置")}";
+        if (node.Name != null &&
+            config.HardwareFacts?.Symbols.TryGetValue(node.Name, out var symFact) == true &&
+            !string.IsNullOrEmpty(symFact.Source) &&
+            !string.Equals(symFact.Source, config.HardwareFacts.SourceLabel, StringComparison.Ordinal))
+        {
+            State.Text += $"\n硬件来源  {symFact.Source}";
+        }
         if (!field.IsVisible)
         {
             if (field.RequiredBy.Count != 0) State.Text += $"\n要求来源  {string.Join("、", field.RequiredBy)}";
@@ -903,9 +1136,10 @@ public partial class CatalogWindow : Window
         {
             foreach (var sel in node.ActiveSelectors.Where(s => !string.IsNullOrEmpty(s.TargetSessionKey)))
             {
+                string formattedSym = sel.FormattedSymbol ?? SymbolFormat.FormatSymbol(sel.Symbol);
                 var jumpBtn = new Button
                 {
-                    Content = $"跳转至控制项：{sel.NavigationLabel} (CONFIG_{sel.Symbol}) ↗",
+                    Content = $"跳转至控制项：{sel.NavigationLabel} ({formattedSym}) ↗",
                     Tag = sel.TargetSessionKey,
                     Padding = new Thickness(10, 4, 10, 4),
                     Margin = new Thickness(0, 2, 8, 2),
@@ -967,7 +1201,7 @@ public partial class CatalogWindow : Window
     private void CopyMacroClick(object sender, RoutedEventArgs e)
     {
         if (string.IsNullOrEmpty(detail?.Node?.Name)) return;
-        CopyWithFeedback("CONFIG_" + detail.Node.Name, CopyMacroButton);
+        CopyWithFeedback(SymbolFormat.FormatSymbol(detail.Node.Name), CopyMacroButton);
     }
 
     private void CanCopyFromTree(object sender, CanExecuteRoutedEventArgs e) => e.CanExecute = detail != null;
@@ -976,7 +1210,7 @@ public partial class CatalogWindow : Window
     {
         if (detail == null) return;
         if (!string.IsNullOrEmpty(detail.Node?.Name))
-            CopyWithFeedback("CONFIG_" + detail.Node.Name, CopyMacroButton);
+            CopyWithFeedback(SymbolFormat.FormatSymbol(detail.Node.Name), CopyMacroButton);
         else
             CopyWithFeedback(Heading.Text, CopyTitleButton);
     }
@@ -997,9 +1231,16 @@ public partial class CatalogWindow : Window
             e.Handled = true;
             return;
         }
-        bool hasMacro = !string.IsNullOrEmpty(detail.Node?.Name);
-        TreeCopyMacroMenuItem.Visibility = hasMacro ? Visibility.Visible : Visibility.Collapsed;
-        TreeCopyMacroMenuItem.Header = hasMacro ? $"复制 CONFIG_ 宏名 (CONFIG_{detail!.Node!.Name})" : "复制 CONFIG_ 宏名";
+        if (detail.Node?.Name is { Length: > 0 } macroName)
+        {
+            TreeCopyMacroMenuItem.Visibility = Visibility.Visible;
+            TreeCopyMacroMenuItem.Header = $"复制宏名 ({SymbolFormat.FormatSymbol(macroName)})";
+        }
+        else
+        {
+            TreeCopyMacroMenuItem.Visibility = Visibility.Collapsed;
+            TreeCopyMacroMenuItem.Header = "复制宏名";
+        }
     }
 
     public bool JumpToSessionKey(string sessionKey)
@@ -1030,6 +1271,8 @@ public partial class CatalogWindow : Window
         {
             if (Grouping.SelectedIndex != 0) Grouping.SelectedIndex = 0;
             if (Search.Text.Length != 0) Search.Clear();
+            if (ShowHidden.IsChecked != true && path.Any(e => e.Node is { Visible: false }))
+                ShowHidden.IsChecked = true;
         }
         finally { replacingTree = false; }
 
@@ -1077,7 +1320,11 @@ public partial class CatalogWindow : Window
 
     private async void OpenBaseline(object sender, RoutedEventArgs e)
     {
-        var dialog = new OpenFileDialog { Title = "选择基线 .config 或 defconfig", Filter = "配置文件|.config;defconfig;*.config|所有文件|*.*" };
+        var dialog = new OpenFileDialog
+        {
+            Title = host?.Metadata.BaselineDialogTitle ?? "选择基线配置文件",
+            Filter = host?.Metadata.BaselineDialogFilter ?? "所有文件|*.*"
+        };
         if (dialog.ShowDialog(this) == true && MayDiscard()) await LoadConfig(dialog.FileName);
     }
 
@@ -1156,16 +1403,29 @@ public partial class CatalogWindow : Window
         {
             string? directory = workspace == null ? null : Path.GetDirectoryName(workspace.HeaderFile);
             if (directory != null) Directory.CreateDirectory(directory);
-            var dialog = new SaveFileDialog { Title = "导出当前求值结果", InitialDirectory = directory ?? "",
-                FileName = workspace == null ? "config.h" : Path.GetFileName(workspace.HeaderFile), Filter = "C 头文件|*.h" };
+            string defaultHeader = host?.Metadata.DefaultHeaderFileName ?? "csconfig.h";
+            var dialog = new SaveFileDialog
+            {
+                Title = "导出当前求值结果",
+                InitialDirectory = directory ?? "",
+                FileName = workspace == null ? defaultHeader : Path.GetFileName(workspace.HeaderFile),
+                Filter = host?.Metadata.HeaderDialogFilter ?? "C 头文件|*.h"
+            };
             if (dialog.ShowDialog(this) != true) return;
-            if (workspace != null && string.Equals(Path.GetFullPath(dialog.FileName), workspace.HeaderFile,
+            if (workspace != null && host != null && string.Equals(Path.GetFullPath(dialog.FileName), workspace.HeaderFile,
                 StringComparison.OrdinalIgnoreCase))
             {
-                using var publication = ConfigWorkspace.LockPublication(workspace.WorkspaceDirectory);
-                config.ExportHeader(workspace.HeaderFile, Path.Combine(workspace.WorkspaceDirectory, ".config"));
+                using var publication = workspace.LockPublication();
+                host.ConfigExporter.Export(config, new ConfigExportOptions(workspace.HeaderFile, workspace.ResolvedConfigFile));
             }
-            else config.Session.ExportEffective(dialog.FileName);
+            else if (host != null)
+            {
+                host.ConfigExporter.Export(config, new ConfigExportOptions(dialog.FileName));
+            }
+            else
+            {
+                config.Session.ExportEffective(dialog.FileName);
+            }
             lastExport = dialog.FileName;
             UpdateStatus();
         }
@@ -1175,7 +1435,7 @@ public partial class CatalogWindow : Window
     private void UpdateStatus()
     {
         Status.Foreground = Brushes.DarkSlateGray;
-        Status.Text = workspace != null ? $"板配置  {workspace.BoardConfig}" : example ? "C# 计算示例" : $"基线  {baseline ?? "C# 配置默认值"}";
+        Status.Text = workspace != null ? $"板配置  {workspace.Profile}" : example ? "C# 计算示例" : $"基线  {baseline ?? "C# 配置默认值"}";
         if (selectionPath != null) Status.Text += $"    ·    选择文件  {selectionPath}";
         else if (workspace != null) Status.Text += "    ·    新建配置（尚未命名）";
         if (modified) Status.Text += "    ·    选择已修改，尚未保存";

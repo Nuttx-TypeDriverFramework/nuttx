@@ -1,0 +1,1167 @@
+#define OS_TYPED_ALLOW_STORAGE_HEADERS 1
+#include <nuttx/typed/backend/uart.h>
+#include <nuttx/typed/backend/uart_storage.h>
+#include <nuttx/typed/dma.h>
+#include <nuttx/typed/driver.h>
+#include <nuttx/typed/platform.h>
+#include <nuttx/typed/provider.h>
+#include <nuttx/typed/types.h>
+#include <nuttx/typed/uart.h>
+
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define TEST_CHECK(cond) \
+  do \
+    { \
+      if (!(cond)) \
+        { \
+          fprintf(stderr, "FAIL: %s (%s:%d)\n", #cond, __FILE__, __LINE__); \
+          return 1; \
+        } \
+    } \
+  while (0)
+
+#define FDT_MAGIC      UINT32_C(0xd00dfeed)
+#define FDT_BEGIN_NODE UINT32_C(1)
+#define FDT_END_NODE   UINT32_C(2)
+#define FDT_PROP       UINT32_C(3)
+#define FDT_END        UINT32_C(9)
+
+/* Test provider & driver config types */
+struct mock_clk_cfg
+{
+  uint32_t clk_id;
+  uint64_t rate_hz;
+};
+
+struct mock_pin_item
+{
+  uintptr_t port_base;
+  uint16_t pin_num;
+  uint8_t af;
+};
+
+struct mock_pin_cfg
+{
+  const struct mock_pin_item *entries;
+  uint32_t entry_count;
+};
+
+struct mock_irq_cfg
+{
+  int32_t irqn;
+  uint8_t prio;
+};
+
+struct mock_dma_cfg
+{
+  uint32_t stream_id;
+  uint32_t master_id;
+};
+
+struct mock_bus_hw_cfg
+{
+  uintptr_t reg_base;
+  const char *label;
+  const struct mock_dma_cfg *opt_dma;
+};
+
+struct mock_child_hw_cfg
+{
+  const os_device_desc *bus_ref;
+  const os_provider *clk_prov_ref;
+  int8_t signed_trim;
+  bool fast_mode;
+};
+
+struct mock_uart_hw_cfg
+{
+  uintptr_t reg_base;
+  const struct mock_dma_cfg *rx_dma;
+};
+
+static int g_clk_active_count;
+static int g_pin_active_count;
+static int g_dma_active_count;
+static uint32_t g_dma_reserved_mask;
+static int g_irq_active_count;
+static uint32_t g_probe_order[8];
+static uint32_t g_probe_count;
+static bool g_fail_uart_probe;
+static struct mock_bus_hw_cfg g_captured_bus_cfg;
+static struct mock_child_hw_cfg g_captured_child_cfg;
+static struct mock_uart_hw_cfg g_captured_uart_cfg;
+static struct mock_dma_cfg g_captured_uart_dma;
+
+static os_result mock_clk_en(const struct mock_clk_cfg *cfg)
+{
+  if (cfg == NULL || cfg->clk_id == 999u)
+    {
+      return (os_result){ OS_IO_ERROR, OS_DOMAIN_PLATFORM, 0u, 0u };
+    }
+  g_clk_active_count++;
+  return OS_RESULT_OK;
+}
+
+static os_result mock_clk_dis(const struct mock_clk_cfg *cfg)
+{
+  (void)cfg;
+  g_clk_active_count--;
+  return OS_RESULT_OK;
+}
+
+static os_result mock_clk_rate(const struct mock_clk_cfg *cfg, uint64_t *out)
+{
+  *out = cfg->rate_hz;
+  return OS_RESULT_OK;
+}
+
+OS_CLOCK_PROVIDER(g_mock_clk_prov, struct mock_clk_cfg,
+                  mock_clk_en, mock_clk_dis, mock_clk_rate);
+
+static os_result mock_pin_apply(const struct mock_pin_cfg *cfg)
+{
+  if (cfg == NULL || cfg->entry_count == 0u || cfg->entries == NULL)
+    {
+      return (os_result){ OS_INVALID_ARGUMENT, OS_DOMAIN_GPIO, 0u, 0u };
+    }
+  g_pin_active_count++;
+  return OS_RESULT_OK;
+}
+
+static os_result mock_pin_rel(const struct mock_pin_cfg *cfg)
+{
+  (void)cfg;
+  g_pin_active_count--;
+  return OS_RESULT_OK;
+}
+
+OS_PIN_PROVIDER(g_mock_pin_prov, struct mock_pin_cfg,
+                mock_pin_apply, mock_pin_rel);
+
+static os_result mock_irq_en(const struct mock_irq_cfg *cfg)
+{
+  (void)cfg;
+  g_irq_active_count++;
+  return OS_RESULT_OK;
+}
+
+static os_result mock_irq_dis(const struct mock_irq_cfg *cfg)
+{
+  (void)cfg;
+  if (g_irq_active_count > 0)
+    {
+      g_irq_active_count--;
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result mock_irq_att(const struct mock_irq_cfg *cfg, os_irq_listener *l)
+{
+  (void)cfg;
+  (void)l;
+  return OS_RESULT_OK;
+}
+
+OS_IRQ_PROVIDER(g_mock_irq_prov, struct mock_irq_cfg,
+                mock_irq_en, mock_irq_dis, mock_irq_att);
+
+OS_DMA_PROVIDER_DECLARE(g_mock_dma_prov, struct mock_dma_cfg);
+
+static os_result mock_dma_res(const struct mock_dma_cfg *cfg, os_dma_token *out)
+{
+  uint32_t bit;
+  if (cfg == NULL || cfg->stream_id >= 32u)
+    {
+      return (os_result){ OS_INVALID_ARGUMENT, OS_DOMAIN_PLATFORM, 0u, 0u };
+    }
+  bit = 1u << cfg->stream_id;
+  if ((g_dma_reserved_mask & bit) != 0u)
+    {
+      return (os_result){ OS_BUSY, OS_DOMAIN_PLATFORM, 0u, 0u };
+    }
+  g_dma_reserved_mask |= bit;
+  out->provider = &g_mock_dma_prov.base;
+  out->slot = cfg->stream_id;
+  g_dma_active_count++;
+  return OS_RESULT_OK;
+}
+
+static os_result mock_dma_rel(const os_dma_token *tok)
+{
+  if (tok != NULL && tok->slot < 32u)
+    {
+      g_dma_reserved_mask &= ~(1u << tok->slot);
+    }
+  g_dma_active_count--;
+  return OS_RESULT_OK;
+}
+
+OS_DMA_PROVIDER(g_mock_dma_prov, struct mock_dma_cfg,
+                mock_dma_res, mock_dma_rel);
+
+static os_result noop_uart_cfg(os_uart_backend *hw, const os_uart_line *l, os_uart_line *a)
+{
+  (void)hw;
+  *a = *l;
+  return OS_RESULT_OK;
+}
+static os_result noop_uart_rx_start(os_uart_backend *hw, uint8_t *r, uint32_t b)
+{
+  (void)hw;
+  (void)r;
+  (void)b;
+  return OS_RESULT_OK;
+}
+static uint32_t noop_uart_rx_widx(os_uart_backend *hw)
+{
+  (void)hw;
+  return 0u;
+}
+static os_result noop_uart_rx_stop(os_uart_backend *hw)
+{
+  (void)hw;
+  return OS_RESULT_OK;
+}
+static os_result noop_uart_tx_start(os_uart_backend *hw, const uint8_t *b, uint32_t l)
+{
+  (void)hw;
+  (void)b;
+  (void)l;
+  return OS_RESULT_OK;
+}
+static uint32_t noop_uart_tx_stop(os_uart_backend *hw)
+{
+  (void)hw;
+  return 0u;
+}
+static os_result noop_uart_shutdown(os_uart_backend *hw)
+{
+  (void)hw;
+  return OS_RESULT_OK;
+}
+
+static const os_uart_backend_ops g_noop_uart_ops =
+{
+  .configure = noop_uart_cfg,
+  .rx_start = noop_uart_rx_start,
+  .rx_write_index = noop_uart_rx_widx,
+  .rx_stop = noop_uart_rx_stop,
+  .tx_start = noop_uart_tx_start,
+  .tx_stop = noop_uart_tx_stop,
+  .shutdown = noop_uart_shutdown
+};
+
+static os_uart_backend g_noop_uart_hw = { .ops = &g_noop_uart_ops };
+
+static os_result probe_bus(const os_device_desc *dev, const struct mock_bus_hw_cfg *cfg)
+{
+  (void)dev;
+  g_captured_bus_cfg = *cfg;
+  if (g_probe_count < 8u)
+    {
+      g_probe_order[g_probe_count++] = 1u;
+    }
+  return OS_RESULT_OK;
+}
+OS_DRIVER(g_mock_bus_drv, struct mock_bus_hw_cfg, probe_bus);
+
+static os_result probe_child(const os_device_desc *dev, const struct mock_child_hw_cfg *cfg)
+{
+  if (dev->parent == NULL || dev->parent->state != OS_DEVICE_STATE_READY)
+    {
+      return (os_result){ OS_DEPENDENCY_FAILED, OS_DOMAIN_PLATFORM, 0u, 0u };
+    }
+  g_captured_child_cfg = *cfg;
+  if (g_probe_count < 8u)
+    {
+      g_probe_order[g_probe_count++] = 2u;
+    }
+  return OS_RESULT_OK;
+}
+OS_DRIVER(g_mock_child_drv, struct mock_child_hw_cfg, probe_child);
+
+static os_result probe_uart(const os_device_desc *dev, const struct mock_uart_hw_cfg *cfg)
+{
+  os_dma_token tok;
+  if (g_fail_uart_probe)
+    {
+      return (os_result){ OS_IO_ERROR, OS_DOMAIN_UART, 0u, 0u };
+    }
+  /* Verify DMA token was reserved prior to probe (line 414 & 445) */
+  if (cfg->rx_dma != NULL && os_device_dma_token(dev, 0u, &tok).code != OS_OK)
+    {
+      return (os_result){ OS_CONFIG_CONFLICT, OS_DOMAIN_UART, 0u, 0u };
+    }
+  g_captured_uart_cfg = *cfg;
+  if (cfg->rx_dma != NULL)
+    {
+      g_captured_uart_dma = *cfg->rx_dma;
+    }
+  if (os_uart_backend_register(dev, &g_noop_uart_hw) == NULL)
+    {
+      return (os_result){ OS_INVALID_ARGUMENT, OS_DOMAIN_UART, 0u, 0u };
+    }
+  if (g_probe_count < 8u)
+    {
+      g_probe_order[g_probe_count++] = 3u;
+    }
+  return OS_RESULT_OK;
+}
+OS_DRIVER(g_mock_uart_drv, struct mock_uart_hw_cfg, probe_uart);
+
+/* Static decode tables */
+static const os_dtb_field_desc g_clk_fields[] =
+{
+  { "clk_id", OS_DTB_FIELD_U32, offsetof(struct mock_clk_cfg, clk_id), sizeof(uint32_t), NULL, 0u, 0u, 0u },
+  { "rate_hz", OS_DTB_FIELD_U64, offsetof(struct mock_clk_cfg, rate_hz), sizeof(uint64_t), NULL, 0u, 0u, 0u }
+};
+
+static const os_dtb_field_desc g_pin_item_fields[] =
+{
+  { "port_base", OS_DTB_FIELD_UINTPTR, offsetof(struct mock_pin_item, port_base), sizeof(uintptr_t), NULL, 0u, 0u, 0u },
+  { "pin_num", OS_DTB_FIELD_U16, offsetof(struct mock_pin_item, pin_num), sizeof(uint16_t), NULL, 0u, 0u, 0u },
+  { "af", OS_DTB_FIELD_U8, offsetof(struct mock_pin_item, af), sizeof(uint8_t), NULL, 0u, 0u, 0u }
+};
+
+static const os_dtb_field_desc g_pin_fields[] =
+{
+  { "entries", OS_DTB_FIELD_ARRAY, offsetof(struct mock_pin_cfg, entries), sizeof(const struct mock_pin_item *),
+    g_pin_item_fields, 3u, sizeof(struct mock_pin_item), 4u },
+  { "entry_count", OS_DTB_FIELD_U32, offsetof(struct mock_pin_cfg, entry_count), sizeof(uint32_t), NULL, 0u, 0u, 0u }
+};
+
+static const os_dtb_field_desc g_irq_fields[] =
+{
+  { "irqn", OS_DTB_FIELD_I32, offsetof(struct mock_irq_cfg, irqn), sizeof(int32_t), NULL, 0u, 0u, 0u },
+  { "prio", OS_DTB_FIELD_U8, offsetof(struct mock_irq_cfg, prio), sizeof(uint8_t), NULL, 0u, 0u, 0u }
+};
+
+static const os_dtb_field_desc g_dma_fields[] =
+{
+  { "stream_id", OS_DTB_FIELD_U32, offsetof(struct mock_dma_cfg, stream_id), sizeof(uint32_t), NULL, 0u, 0u, 0u },
+  { "master_id", OS_DTB_FIELD_U32, offsetof(struct mock_dma_cfg, master_id), sizeof(uint32_t), NULL, 0u, 0u, 0u }
+};
+
+static const os_dtb_field_desc g_bus_hw_fields[] =
+{
+  { "reg_base", OS_DTB_FIELD_UINTPTR, offsetof(struct mock_bus_hw_cfg, reg_base), sizeof(uintptr_t), NULL, 0u, 0u, 0u },
+  { "label", OS_DTB_FIELD_STR, offsetof(struct mock_bus_hw_cfg, label), sizeof(const char *), NULL, 0u, 0u, 0u },
+  { "opt_dma", OS_DTB_FIELD_PTR_OR_NULL, offsetof(struct mock_bus_hw_cfg, opt_dma), sizeof(const struct mock_dma_cfg *),
+    g_dma_fields, 2u, sizeof(struct mock_dma_cfg), 0u }
+};
+
+static const os_dtb_field_desc g_child_hw_fields[] =
+{
+  { "bus_ref", OS_DTB_FIELD_REF_NODE, offsetof(struct mock_child_hw_cfg, bus_ref), sizeof(const os_device_desc *), NULL, 0u, 0u, 0u },
+  { "clk_prov_ref", OS_DTB_FIELD_REF_PROVIDER, offsetof(struct mock_child_hw_cfg, clk_prov_ref), sizeof(const os_provider *), NULL, 0u, 0u, 0u },
+  { "signed_trim", OS_DTB_FIELD_I8, offsetof(struct mock_child_hw_cfg, signed_trim), sizeof(int8_t), NULL, 0u, 0u, 0u },
+  { "fast_mode", OS_DTB_FIELD_BOOL, offsetof(struct mock_child_hw_cfg, fast_mode), sizeof(bool), NULL, 0u, 0u, 0u }
+};
+
+static const os_dtb_field_desc g_uart_hw_fields[] =
+{
+  { "reg_base", OS_DTB_FIELD_UINTPTR, offsetof(struct mock_uart_hw_cfg, reg_base), sizeof(uintptr_t), NULL, 0u, 0u, 0u },
+  { "rx_dma", OS_DTB_FIELD_PTR_OR_NULL, offsetof(struct mock_uart_hw_cfg, rx_dma), sizeof(const struct mock_dma_cfg *),
+    g_dma_fields, 2u, sizeof(struct mock_dma_cfg), 0u }
+};
+
+static const os_dtb_field_desc g_uart_line_fields[] =
+{
+  { "baudrate", OS_DTB_FIELD_U32, offsetof(os_uart_line, baudrate), sizeof(uint32_t), NULL, 0u, 0u, 0u },
+  { "data_bits", OS_DTB_FIELD_U8, offsetof(os_uart_line, data_bits), sizeof(uint8_t), NULL, 0u, 0u, 0u },
+  { "parity", OS_DTB_FIELD_U32, offsetof(os_uart_line, parity), sizeof(os_uart_parity), NULL, 0u, 0u, 0u },
+  { "stop_half_bits", OS_DTB_FIELD_U8, offsetof(os_uart_line, stop_half_bits), sizeof(uint8_t), NULL, 0u, 0u, 0u }
+};
+
+static const os_dtb_field_desc g_uart_fam_fields[] =
+{
+  { "initial_line", OS_DTB_FIELD_STRUCT, offsetof(os_uart_family_config_t, initial_line), sizeof(os_uart_line),
+    g_uart_line_fields, 4u, sizeof(os_uart_line), 0u },
+  { "rx_ring", OS_DTB_FIELD_REF_STORAGE, offsetof(os_uart_family_config_t, rx_ring), sizeof(uint8_t *), NULL, 0u, 0u, 0u },
+  { "rx_ring_bytes", OS_DTB_FIELD_U32, offsetof(os_uart_family_config_t, rx_ring_bytes), sizeof(uint32_t), NULL, 0u, 0u, 0u },
+  { "rx_mode", OS_DTB_FIELD_U32, offsetof(os_uart_family_config_t, rx_mode), sizeof(os_uart_rx_mode), NULL, 0u, 0u, 0u },
+  { "delimiter", OS_DTB_FIELD_U32, offsetof(os_uart_family_config_t, delimiter), sizeof(os_uart_delimiter), NULL, 0u, 0u, 0u },
+  { "max_packet_bytes", OS_DTB_FIELD_U32, offsetof(os_uart_family_config_t, max_packet_bytes), sizeof(uint32_t), NULL, 0u, 0u, 0u },
+  { "use_dma", OS_DTB_FIELD_BOOL, offsetof(os_uart_family_config_t, use_dma), sizeof(bool), NULL, 0u, 0u, 0u }
+};
+
+static _Alignas(32) uint8_t g_test_d2_pool[512];
+static os_uart_dev g_test_uart_devs[2];
+static os_device_desc g_test_devices[4];
+static os_resource g_test_resources[16];
+static _Alignas(8) uint8_t g_test_arena[4096];
+
+static const os_memory_window g_test_windows[] =
+{
+  {
+    .name = "D2_SRAM1",
+    .cpu_base = 0x30000000u,
+    .dma_base = 0x30000000u,
+    .size = 16384u,
+    .master_mask = 0x0Cu,
+    .access = OS_MEMORY_ACCESS_RW,
+    .cache_policy = OS_CACHE_POLICY_NONE,
+    .cache_line_bytes = 32u
+  }
+};
+
+static const os_storage_pool_desc g_test_storage_pools[] =
+{
+  {
+    .name = "g_test_d2_pool",
+    .memory_domain = "D2_SRAM1",
+    .buffer = g_test_d2_pool,
+    .bytes = sizeof(g_test_d2_pool),
+    .align = 32u,
+    .master_mask = 0x0Cu
+  }
+};
+
+static const os_family_entry g_test_families[] =
+{
+  {
+    .family = OS_FAMILY_UART,
+    .family_config_size = sizeof(os_uart_family_config_t),
+    .family_config_align = _Alignof(os_uart_family_config_t),
+    .family_fields = g_uart_fam_fields,
+    .family_field_count = 7u,
+    .dev_pool = (uint8_t *)g_test_uart_devs,
+    .dev_stride = sizeof(os_uart_dev),
+    .dev_capacity = 2u
+  },
+  {
+    .family = OS_FAMILY_SPI,
+    .family_config_size = 0u,
+    .family_config_align = 1u,
+    .family_fields = NULL,
+    .family_field_count = 0u,
+    .dev_pool = NULL,
+    .dev_stride = 0u,
+    .dev_capacity = 0u
+  },
+  {
+    .family = OS_FAMILY_MTD,
+    .family_config_size = 0u,
+    .family_config_align = 1u,
+    .family_fields = NULL,
+    .family_field_count = 0u,
+    .dev_pool = NULL,
+    .dev_stride = 0u,
+    .dev_capacity = 0u
+  }
+};
+
+static const os_driver_entry g_test_drivers[] =
+{
+  { "test,bus", &g_mock_bus_drv, g_bus_hw_fields, 3u },
+  { "test,child", &g_mock_child_drv, g_child_hw_fields, 4u },
+  { "test,uart", &g_mock_uart_drv, g_uart_hw_fields, 2u }
+};
+
+static const os_provider_entry g_test_providers[] =
+{
+  { "g_mock_clk_prov", &g_mock_clk_prov.base, g_clk_fields, 2u },
+  { "g_mock_pin_prov", &g_mock_pin_prov.base, g_pin_fields, 2u },
+  { "g_mock_irq_prov", &g_mock_irq_prov.base, g_irq_fields, 2u },
+  { "g_mock_dma_prov", &g_mock_dma_prov.base, g_dma_fields, 2u }
+};
+
+static os_alias_entry g_test_aliases[] =
+{
+  { "debug", OS_FAMILY_UART, false, NULL },
+  { "storage", OS_FAMILY_MTD, true, NULL },
+  { "optional_uart", OS_FAMILY_UART, true, NULL }
+};
+
+static const uint8_t k_test_fp[OS_DTB_FINGERPRINT_BYTES] =
+{
+  0x10u, 0x11u, 0x12u, 0x13u, 0x14u, 0x15u, 0x16u, 0x17u,
+  0x18u, 0x19u, 0x1Au, 0x1Bu, 0x1Cu, 0x1Du, 0x1Eu, 0x1Fu,
+  0x20u, 0x21u, 0x22u, 0x23u, 0x24u, 0x25u, 0x26u, 0x27u,
+  0x28u, 0x29u, 0x2Au, 0x2Bu, 0x2Cu, 0x2Du, 0x2Eu, 0x2Fu
+};
+
+/* Minimal FDT builder for deterministic test & malformed vectors */
+typedef struct fdt_buf
+{
+  uint8_t sblk[8192];
+  size_t slen;
+  uint8_t str[1024];
+  size_t str_len;
+} fdt_buf;
+
+static void write_le32(uint8_t *p, uint32_t v)
+{
+  p[0] = (uint8_t)(v & 0xFFu);
+  p[1] = (uint8_t)((v >> 8) & 0xFFu);
+  p[2] = (uint8_t)((v >> 16) & 0xFFu);
+  p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void write_be32(uint8_t *p, uint32_t v)
+{
+  p[0] = (uint8_t)((v >> 24) & 0xFFu);
+  p[1] = (uint8_t)((v >> 16) & 0xFFu);
+  p[2] = (uint8_t)((v >> 8) & 0xFFu);
+  p[3] = (uint8_t)(v & 0xFFu);
+}
+
+static void fb_w32(fdt_buf *fb, uint32_t v)
+{
+  write_be32(fb->sblk + fb->slen, v);
+  fb->slen += 4u;
+}
+
+static uint32_t fb_str_off(fdt_buf *fb, const char *s)
+{
+  size_t off = 0u;
+  size_t nlen = strlen(s) + 1u;
+  while (off < fb->str_len)
+    {
+      const char *cur = (const char *)(fb->str + off);
+      if (strcmp(cur, s) == 0)
+        {
+          return (uint32_t)off;
+        }
+      off += strlen(cur) + 1u;
+    }
+  memcpy(fb->str + fb->str_len, s, nlen);
+  off = fb->str_len;
+  fb->str_len += nlen;
+  return (uint32_t)off;
+}
+
+static void fb_begin(fdt_buf *fb, const char *name)
+{
+  size_t nlen = strlen(name) + 1u;
+  fb_w32(fb, FDT_BEGIN_NODE);
+  memcpy(fb->sblk + fb->slen, name, nlen);
+  fb->slen += nlen;
+  while ((fb->slen & 3u) != 0u)
+    {
+      fb->sblk[fb->slen++] = 0u;
+    }
+}
+
+static void fb_end(fdt_buf *fb)
+{
+  fb_w32(fb, FDT_END_NODE);
+}
+
+static void fb_prop_empty(fdt_buf *fb, const char *name)
+{
+  uint32_t noff = fb_str_off(fb, name);
+  fb_w32(fb, FDT_PROP);
+  fb_w32(fb, 0u);
+  fb_w32(fb, noff);
+}
+
+static void fb_prop_u32(fdt_buf *fb, const char *name, uint32_t v)
+{
+  uint32_t noff = fb_str_off(fb, name);
+  fb_w32(fb, FDT_PROP);
+  fb_w32(fb, 4u);
+  fb_w32(fb, noff);
+  fb_w32(fb, v);
+}
+
+static void fb_prop_u64(fdt_buf *fb, const char *name, uint64_t v)
+{
+  uint32_t noff = fb_str_off(fb, name);
+  fb_w32(fb, FDT_PROP);
+  fb_w32(fb, 8u);
+  fb_w32(fb, noff);
+  fb_w32(fb, (uint32_t)(v >> 32));
+  fb_w32(fb, (uint32_t)(v & 0xFFFFFFFFu));
+}
+
+static void fb_prop_str(fdt_buf *fb, const char *name, const char *s)
+{
+  uint32_t noff = fb_str_off(fb, name);
+  size_t sl = strlen(s) + 1u;
+  fb_w32(fb, FDT_PROP);
+  fb_w32(fb, (uint32_t)sl);
+  fb_w32(fb, noff);
+  memcpy(fb->sblk + fb->slen, s, sl);
+  fb->slen += sl;
+  while ((fb->slen & 3u) != 0u)
+    {
+      fb->sblk[fb->slen++] = 0u;
+    }
+}
+
+static uint32_t crc32_ieee(const uint8_t *blob, uint32_t total_size)
+{
+  uint32_t crc = UINT32_C(0xFFFFFFFF);
+  uint32_t i;
+  for (i = 0u; i < total_size; i++)
+    {
+      uint8_t b = (i >= 16u && i < 20u) ? 0u : blob[i];
+      int bit;
+      crc ^= (uint32_t)b;
+      for (bit = 0; bit < 8; bit++)
+        {
+          crc = (crc & 1u) != 0u ? ((crc >> 1) ^ UINT32_C(0xEDB88320)) : (crc >> 1);
+        }
+    }
+  return crc ^ UINT32_C(0xFFFFFFFF);
+}
+
+static uint32_t wrap_two_stage(const fdt_buf *fb,
+                               const uint8_t fp[OS_DTB_FINGERPRINT_BYTES],
+                               uint8_t *out,
+                               size_t out_cap)
+{
+  uint32_t rsv_off = 40u;
+  uint32_t struct_off = 56u;
+  uint32_t strings_off = struct_off + (uint32_t)fb->slen;
+  uint32_t fdt_size = strings_off + (uint32_t)fb->str_len;
+  uint32_t total = OS_DTB_EARLY_HEADER_SIZE + fdt_size;
+
+  if (total > out_cap)
+    {
+      return 0u;
+    }
+
+  memset(out, 0, total);
+  write_le32(out + 0x00u, OS_DTB_EARLY_MAGIC);
+  write_le32(out + 0x04u, OS_DTB_FORMAT_VERSION);
+  write_le32(out + 0x08u, OS_DTB_EARLY_HEADER_SIZE);
+  write_le32(out + 0x0Cu, total);
+  write_le32(out + 0x10u, 0u);
+  write_le32(out + 0x14u, OS_DTB_EARLY_HEADER_SIZE);
+  write_le32(out + 0x18u, fdt_size);
+  write_le32(out + 0x1Cu, OS_DTB_FLAG_EARLY_CLOCK | OS_DTB_FLAG_EARLY_CONSOLE);
+  memcpy(out + 0x20u, fp, OS_DTB_FINGERPRINT_BYTES);
+
+  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x00u, FDT_MAGIC);
+  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x04u, fdt_size);
+  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x08u, struct_off);
+  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x0Cu, strings_off);
+  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x10u, rsv_off);
+  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x14u, 17u);
+  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x18u, 16u);
+  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x1Cu, 0u);
+  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x20u, (uint32_t)fb->str_len);
+  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x24u, (uint32_t)fb->slen);
+  memcpy(out + OS_DTB_EARLY_HEADER_SIZE + struct_off, fb->sblk, fb->slen);
+  memcpy(out + OS_DTB_EARLY_HEADER_SIZE + strings_off, fb->str, fb->str_len);
+
+  write_le32(out + 0x10u, crc32_ieee(out, total));
+  return total;
+}
+
+typedef struct dtb_mut_opts
+{
+  const char *uart_compat;
+  bool omit_debug_alias;
+  bool mismatch_debug_family;
+  bool cycle_parents;
+  bool bad_bool_val;
+  bool extra_unknown_prop;
+  bool conflict_spi_uart_dma;
+  uint32_t storage_bytes;
+  uint32_t extra_devices;
+} dtb_mut_opts;
+
+static uint32_t build_test_dtb(const dtb_mut_opts *opt, uint8_t *out, size_t cap)
+{
+  fdt_buf fb;
+  uint32_t dev_count = 3u + opt->extra_devices;
+  uint32_t e;
+
+  memset(&fb, 0, sizeof(fb));
+  fb_begin(&fb, "");
+  fb_prop_str(&fb, "board", "ics-stm32h723zg-test");
+  fb_prop_u64(&fb, "system-clock-hz", UINT64_C(550000000));
+
+  fb_begin(&fb, "chosen");
+  fb_prop_str(&fb, "console", "uart0");
+  fb_prop_u32(&fb, "console-phandle", 12u);
+  fb_end(&fb);
+
+  fb_begin(&fb, "aliases");
+  if (!opt->omit_debug_alias)
+    {
+      fb_prop_str(&fb, "debug", opt->mismatch_debug_family ? "spi0" : "uart0");
+    }
+  fb_prop_str(&fb, "storage", "flash0");
+  fb_end(&fb);
+
+  fb_begin(&fb, "providers");
+  fb_prop_u32(&fb, "count", 4u);
+  fb_begin(&fb, "g_mock_clk_prov");
+  fb_prop_u32(&fb, "phandle", 1u);
+  fb_prop_str(&fb, "symbol", "g_mock_clk_prov");
+  fb_prop_u32(&fb, "kind", OS_RESOURCE_CLOCK);
+  fb_end(&fb);
+  fb_begin(&fb, "g_mock_pin_prov");
+  fb_prop_u32(&fb, "phandle", 2u);
+  fb_prop_str(&fb, "symbol", "g_mock_pin_prov");
+  fb_prop_u32(&fb, "kind", OS_RESOURCE_PIN);
+  fb_end(&fb);
+  fb_begin(&fb, "g_mock_irq_prov");
+  fb_prop_u32(&fb, "phandle", 3u);
+  fb_prop_str(&fb, "symbol", "g_mock_irq_prov");
+  fb_prop_u32(&fb, "kind", OS_RESOURCE_IRQ);
+  fb_end(&fb);
+  fb_begin(&fb, "g_mock_dma_prov");
+  fb_prop_u32(&fb, "phandle", 4u);
+  fb_prop_str(&fb, "symbol", "g_mock_dma_prov");
+  fb_prop_u32(&fb, "kind", OS_RESOURCE_DMA);
+  fb_end(&fb);
+  fb_end(&fb);
+
+  fb_begin(&fb, "devices");
+  fb_prop_u32(&fb, "count", dev_count);
+
+  /* Device 0: spi0 (stage 30) */
+  fb_begin(&fb, "spi0");
+  fb_prop_u32(&fb, "phandle", 10u);
+  fb_prop_str(&fb, "compatible", "test,bus");
+  fb_prop_str(&fb, "family", "spi");
+  fb_prop_u32(&fb, "init-level", OS_INIT_LEVEL_BUS);
+  if (opt->cycle_parents)
+    {
+      fb_prop_u32(&fb, "parent", 11u);
+    }
+  fb_begin(&fb, "resources");
+  fb_prop_u32(&fb, "count", opt->conflict_spi_uart_dma ? 3u : 2u);
+  fb_begin(&fb, "item-0");
+  fb_prop_u32(&fb, "provider", 1u);
+  fb_prop_u32(&fb, "kind", OS_RESOURCE_CLOCK);
+  fb_begin(&fb, "config");
+  fb_prop_u32(&fb, "clk_id", 10u);
+  fb_prop_u64(&fb, "rate_hz", UINT64_C(137500000));
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_begin(&fb, "item-1");
+  fb_prop_u32(&fb, "provider", 2u);
+  fb_prop_u32(&fb, "kind", OS_RESOURCE_PIN);
+  fb_begin(&fb, "config");
+  fb_begin(&fb, "entries");
+  fb_prop_u32(&fb, "count", 2u);
+  fb_begin(&fb, "item-0");
+  fb_prop_u64(&fb, "port_base", UINT64_C(0x58021000));
+  fb_prop_u32(&fb, "pin_num", 2u);
+  fb_prop_u32(&fb, "af", 5u);
+  fb_end(&fb);
+  fb_begin(&fb, "item-1");
+  fb_prop_u64(&fb, "port_base", UINT64_C(0x58021000));
+  fb_prop_u32(&fb, "pin_num", 6u);
+  fb_prop_u32(&fb, "af", 5u);
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_prop_u32(&fb, "entry_count", 2u);
+  fb_end(&fb);
+  fb_end(&fb);
+  if (opt->conflict_spi_uart_dma)
+    {
+      fb_begin(&fb, "item-2");
+      fb_prop_u32(&fb, "provider", 4u);
+      fb_prop_u32(&fb, "kind", OS_RESOURCE_DMA);
+      fb_begin(&fb, "config");
+      fb_prop_u32(&fb, "stream_id", 0u); /* Conflicts with uart0 stream_id 0! */
+      fb_prop_u32(&fb, "master_id", 2u);
+      fb_end(&fb);
+      fb_end(&fb);
+    }
+  fb_end(&fb);
+  fb_begin(&fb, "hw-config");
+  fb_prop_u64(&fb, "reg_base", UINT64_C(0x40013400));
+  fb_prop_str(&fb, "label", "SPI4_BUS");
+  fb_prop_empty(&fb, "opt_dma"); /* NULL pointer */
+  if (opt->extra_unknown_prop)
+    {
+      fb_prop_u32(&fb, "unexpected_field", 123u);
+    }
+  fb_end(&fb);
+  fb_end(&fb);
+
+  /* Device 1: flash0 (stage 40, parent = spi0) */
+  fb_begin(&fb, "flash0");
+  fb_prop_u32(&fb, "phandle", 11u);
+  fb_prop_str(&fb, "compatible", "test,child");
+  fb_prop_str(&fb, "family", "mtd");
+  fb_prop_u32(&fb, "init-level", OS_INIT_LEVEL_EXTERNAL);
+  fb_prop_u32(&fb, "parent", 10u);
+  fb_begin(&fb, "resources");
+  fb_prop_u32(&fb, "count", 0u);
+  fb_end(&fb);
+  fb_begin(&fb, "hw-config");
+  fb_prop_u32(&fb, "bus_ref", 10u);
+  fb_prop_u32(&fb, "clk_prov_ref", 1u);
+  fb_prop_u32(&fb, "signed_trim", (uint32_t)(int32_t)-17);
+  fb_prop_u32(&fb, "fast_mode", opt->bad_bool_val ? 2u : 1u);
+  fb_end(&fb);
+  fb_end(&fb);
+
+  /* Device 2: uart0 (stage 30, with non-NULL rx_dma and D2_SRAM1 storage) */
+  fb_begin(&fb, "uart0");
+  fb_prop_u32(&fb, "phandle", 12u);
+  fb_prop_str(&fb, "compatible", opt->uart_compat != NULL ? opt->uart_compat : "test,uart");
+  fb_prop_str(&fb, "family", "uart");
+  fb_prop_u32(&fb, "init-level", OS_INIT_LEVEL_BUS);
+  fb_begin(&fb, "resources");
+  fb_prop_u32(&fb, "count", 3u);
+  fb_begin(&fb, "item-0");
+  fb_prop_u32(&fb, "provider", 1u);
+  fb_prop_u32(&fb, "kind", OS_RESOURCE_CLOCK);
+  fb_begin(&fb, "config");
+  fb_prop_u32(&fb, "clk_id", 1u);
+  fb_prop_u64(&fb, "rate_hz", UINT64_C(137500000));
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_begin(&fb, "item-1");
+  fb_prop_u32(&fb, "provider", 3u);
+  fb_prop_u32(&fb, "kind", OS_RESOURCE_IRQ);
+  fb_begin(&fb, "config");
+  fb_prop_u32(&fb, "irqn", 37u);
+  fb_prop_u32(&fb, "prio", 8u);
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_begin(&fb, "item-2");
+  fb_prop_u32(&fb, "provider", 4u);
+  fb_prop_u32(&fb, "kind", OS_RESOURCE_DMA);
+  fb_begin(&fb, "config");
+  fb_prop_u32(&fb, "stream_id", 0u);
+  fb_prop_u32(&fb, "master_id", 2u);
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_begin(&fb, "family-config");
+  fb_begin(&fb, "initial_line");
+  fb_prop_u32(&fb, "baudrate", 115200u);
+  fb_prop_u32(&fb, "data_bits", 8u);
+  fb_prop_u32(&fb, "parity", OS_UART_PARITY_NONE);
+  fb_prop_u32(&fb, "stop_half_bits", 2u);
+  fb_end(&fb);
+  fb_begin(&fb, "rx_ring");
+  fb_prop_str(&fb, "storage-name", "uart0_rx_ring");
+  fb_prop_u32(&fb, "bytes", opt->storage_bytes > 0u ? opt->storage_bytes : 256u);
+  fb_prop_u32(&fb, "align", 32u);
+  fb_prop_str(&fb, "memory-domain", "D2_SRAM1");
+  fb_end(&fb);
+  fb_prop_u32(&fb, "rx_ring_bytes", 256u);
+  fb_prop_u32(&fb, "rx_mode", OS_UART_RX_RAW);
+  fb_prop_u32(&fb, "delimiter", OS_UART_DELIMITER_NONE);
+  fb_prop_u32(&fb, "max_packet_bytes", 0u);
+  fb_prop_u32(&fb, "use_dma", 1u);
+  fb_end(&fb);
+  fb_begin(&fb, "hw-config");
+  fb_prop_u64(&fb, "reg_base", UINT64_C(0x40011000));
+  fb_begin(&fb, "rx_dma");
+  fb_prop_u32(&fb, "stream_id", 0u);
+  fb_prop_u32(&fb, "master_id", 2u);
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_end(&fb);
+
+  for (e = 0u; e < opt->extra_devices; e++)
+    {
+      char nm[16];
+      snprintf(nm, sizeof(nm), "extra_%u", (unsigned)e);
+      fb_begin(&fb, nm);
+      fb_prop_u32(&fb, "phandle", 50u + e);
+      fb_prop_str(&fb, "compatible", "test,bus");
+      fb_prop_str(&fb, "family", "spi");
+      fb_prop_u32(&fb, "init-level", OS_INIT_LEVEL_BUS);
+      fb_begin(&fb, "resources");
+      fb_prop_u32(&fb, "count", 0u);
+      fb_end(&fb);
+      fb_begin(&fb, "hw-config");
+      fb_prop_u64(&fb, "reg_base", UINT64_C(0x40000000));
+      fb_prop_str(&fb, "label", "EXTRA");
+      fb_prop_empty(&fb, "opt_dma");
+      fb_end(&fb);
+      fb_end(&fb);
+    }
+
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_w32(&fb, FDT_END);
+
+  return wrap_two_stage(&fb, k_test_fp, out, cap);
+}
+
+static os_platform_boot_desc make_boot_desc(const uint8_t *default_dtb, uint32_t default_sz)
+{
+  os_platform_boot_desc bd;
+  memset(&bd, 0, sizeof(bd));
+  bd.drivers = g_test_drivers;
+  bd.driver_count = 3u;
+  bd.providers = g_test_providers;
+  bd.provider_count = 4u;
+  bd.families = g_test_families;
+  bd.family_count = 3u;
+  bd.storage_pools = g_test_storage_pools;
+  bd.storage_pool_count = 1u;
+  bd.memory_windows = g_test_windows;
+  bd.memory_window_count = 1u;
+  bd.devices = g_test_devices;
+  bd.device_capacity = 4u;
+  bd.resource_pool = g_test_resources;
+  bd.resource_capacity = 16u;
+  bd.config_arena = g_test_arena;
+  bd.config_arena_bytes = sizeof(g_test_arena);
+  bd.aliases = g_test_aliases;
+  bd.alias_count = 3u;
+  bd.default_dtb = default_dtb;
+  bd.default_dtb_size = default_sz;
+  memcpy(bd.expected_fingerprint, k_test_fp, OS_DTB_FINGERPRINT_BYTES);
+  return bd;
+}
+
+static void reset_counters(void)
+{
+  os_uart_family_reset();
+  g_clk_active_count = 0;
+  g_pin_active_count = 0;
+  g_dma_active_count = 0;
+  g_dma_reserved_mask = 0u;
+  g_irq_active_count = 0;
+  g_probe_count = 0u;
+  g_fail_uart_probe = false;
+  memset(&g_captured_bus_cfg, 0, sizeof(g_captured_bus_cfg));
+  memset(&g_captured_child_cfg, 0, sizeof(g_captured_child_cfg));
+  memset(&g_captured_uart_cfg, 0, sizeof(g_captured_uart_cfg));
+  memset(&g_captured_uart_dma, 0, sizeof(g_captured_uart_dma));
+}
+
+int main(void)
+{
+  uint8_t valid_dtb[16384];
+  uint8_t mut_dtb[16384];
+  dtb_mut_opts opts;
+  uint32_t valid_len;
+  os_platform_boot_desc bd;
+  os_result res;
+  const os_device_desc *resolved = NULL;
+
+  memset(&opts, 0, sizeof(opts));
+  valid_len = build_test_dtb(&opts, valid_dtb, sizeof(valid_dtb));
+  TEST_CHECK(valid_len > OS_DTB_EARLY_HEADER_SIZE);
+
+  bd = make_boot_desc(valid_dtb, valid_len);
+
+  /* 1. Happy-path full boot + field-by-field verification (§8.1 Test 3) */
+  reset_counters();
+  TEST_CHECK(os_dtb_early_header_valid(valid_dtb, valid_len, bd.expected_fingerprint));
+  res = os_platform_boot(valid_dtb, valid_len, &bd);
+  TEST_CHECK(res.code == OS_OK);
+  TEST_CHECK(strcmp(os_platform_board_name(), "ics-stm32h723zg-test") == 0);
+  TEST_CHECK(os_platform_system_clock_hz() == UINT64_C(550000000));
+  TEST_CHECK(os_platform_device_count() == 3u);
+
+  /* Stage 30 devices (spi0, uart0) probed BEFORE Stage 40 child (flash0) */
+  TEST_CHECK(g_probe_count == 3u);
+  TEST_CHECK(g_probe_order[2] == 2u);
+
+  /* Session-parked devices (spi0, uart0) parked clocks & DMA after probe! */
+  TEST_CHECK(g_clk_active_count == 0);
+  TEST_CHECK(g_dma_active_count == 0);
+  TEST_CHECK(g_irq_active_count == 0);
+  TEST_CHECK(g_pin_active_count == 1);
+
+  /* Verify decoded struct fields match 100% */
+  TEST_CHECK(g_captured_bus_cfg.reg_base == (uintptr_t)0x40013400u);
+  TEST_CHECK(g_captured_bus_cfg.label != NULL && strcmp(g_captured_bus_cfg.label, "SPI4_BUS") == 0);
+  TEST_CHECK(g_captured_bus_cfg.opt_dma == NULL);
+
+  TEST_CHECK(g_captured_child_cfg.bus_ref == os_platform_find_by_name("spi0"));
+  TEST_CHECK(g_captured_child_cfg.clk_prov_ref == &g_mock_clk_prov.base);
+  TEST_CHECK(g_captured_child_cfg.signed_trim == -17);
+  TEST_CHECK(g_captured_child_cfg.fast_mode == true);
+
+  TEST_CHECK(g_captured_uart_cfg.reg_base == (uintptr_t)0x40011000u);
+  TEST_CHECK(g_captured_uart_cfg.rx_dma != NULL);
+  TEST_CHECK(g_captured_uart_dma.stream_id == 0u && g_captured_uart_dma.master_id == 2u);
+
+  {
+    const os_device_desc *udev = os_platform_find_by_name("uart0");
+    const os_uart_family_config_t *ufc;
+    const struct mock_pin_cfg *pcfg;
+    TEST_CHECK(udev != NULL && udev->family_config != NULL);
+    ufc = (const os_uart_family_config_t *)(uintptr_t)udev->family_config;
+    TEST_CHECK(ufc->initial_line.baudrate == 115200u);
+    TEST_CHECK(ufc->rx_ring == g_test_d2_pool);
+    TEST_CHECK(ufc->rx_ring_bytes == 256u);
+    TEST_CHECK(ufc->use_dma == true);
+
+    const os_device_desc *sdev = os_platform_find_by_name("spi0");
+    TEST_CHECK(sdev != NULL && sdev->resource_count == 2u);
+    pcfg = (const struct mock_pin_cfg *)(uintptr_t)sdev->resources[1].config;
+    TEST_CHECK(pcfg->entry_count == 2u);
+    TEST_CHECK(pcfg->entries[0].port_base == (uintptr_t)0x58021000u);
+    TEST_CHECK(pcfg->entries[0].pin_num == 2u && pcfg->entries[0].af == 5u);
+    TEST_CHECK(pcfg->entries[1].pin_num == 6u && pcfg->entries[1].af == 5u);
+  }
+
+  /* Verify alias & /dev/typed path resolution */
+  TEST_CHECK(os_platform_resolve_alias("debug", false, OS_FAMILY_UART, &resolved).code == OS_OK);
+  TEST_CHECK(resolved == os_platform_find_by_name("uart0"));
+  TEST_CHECK(os_platform_resolve_alias("storage", true, OS_FAMILY_MTD, &resolved).code == OS_OK);
+  TEST_CHECK(resolved == os_platform_find_by_name("flash0"));
+  TEST_CHECK(os_platform_resolve_alias("optional_uart", true, OS_FAMILY_UART, &resolved).code == OS_NOT_FOUND);
+  TEST_CHECK(os_platform_resolve_path("/dev/typed/debug", OS_FAMILY_UART, &resolved).code == OS_OK);
+  TEST_CHECK(resolved == os_platform_find_by_name("uart0"));
+  TEST_CHECK(os_platform_resolve_path("/dev/typed/uart0", OS_FAMILY_UART, &resolved).code == OS_OK);
+  TEST_CHECK(os_platform_resolve_path("/dev/uart0", OS_FAMILY_UART, &resolved).code == OS_INVALID_ARGUMENT);
+
+  /* 2. Malformed DTB vectors (§8.1 Test 4) */
+  /* 2a. Truncated */
+  reset_counters();
+  TEST_CHECK(!os_dtb_early_header_valid(valid_dtb, 120u, bd.expected_fingerprint));
+  TEST_CHECK(os_platform_boot(valid_dtb, valid_len - 4u, &bd).code != OS_OK);
+
+  /* 2b. Bad CRC */
+  memcpy(mut_dtb, valid_dtb, valid_len);
+  mut_dtb[valid_len - 1u] ^= 0xFFu;
+  TEST_CHECK(!os_dtb_early_header_valid(mut_dtb, valid_len, bd.expected_fingerprint));
+  TEST_CHECK(os_platform_boot(mut_dtb, valid_len, &bd).code != OS_OK);
+
+  /* 2c. Fingerprint mismatch */
+  memcpy(mut_dtb, valid_dtb, valid_len);
+  mut_dtb[0x25u] ^= 0x01u;
+  write_le32(mut_dtb + 0x10u, crc32_ieee(mut_dtb, valid_len));
+  TEST_CHECK(!os_dtb_early_header_valid(mut_dtb, valid_len, bd.expected_fingerprint));
+  TEST_CHECK(os_platform_boot(mut_dtb, valid_len, &bd).code != OS_OK);
+
+  /* 2d. Unincluded driver compatible */
+  memset(&opts, 0, sizeof(opts));
+  opts.uart_compat = "vendor,unincluded-uart";
+  {
+    uint32_t mlen = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+    reset_counters();
+    TEST_CHECK(os_platform_boot(mut_dtb, mlen, &bd).code == OS_NOT_FOUND);
+  }
+
+  /* 2e. Device count exceeding static pool */
+  memset(&opts, 0, sizeof(opts));
+  opts.extra_devices = 2u; /* 3 + 2 = 5 > device_capacity (4) */
+  {
+    uint32_t mlen = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+    reset_counters();
+    TEST_CHECK(os_platform_boot(mut_dtb, mlen, &bd).code == OS_NO_MEMORY);
+  }
+
+  /* 2f. CRefStorage exceeding static pool */
+  memset(&opts, 0, sizeof(opts));
+  opts.storage_bytes = 1024u; /* > 512B pool */
+  {
+    uint32_t mlen = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+    reset_counters();
+    TEST_CHECK(os_platform_boot(mut_dtb, mlen, &bd).code == OS_NO_MEMORY);
+  }
+
+  /* 2g. Parent phandle cycle */
+  memset(&opts, 0, sizeof(opts));
+  opts.cycle_parents = true;
+  {
+    uint32_t mlen = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+    reset_counters();
+    TEST_CHECK(os_platform_boot(mut_dtb, mlen, &bd).code == OS_CONFIG_CONFLICT);
+  }
+
+  /* 2h. Invalid BOOL value (2) & unexpected unknown property */
+  memset(&opts, 0, sizeof(opts));
+  opts.bad_bool_val = true;
+  {
+    uint32_t mlen = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+    reset_counters();
+    TEST_CHECK(os_platform_boot(mut_dtb, mlen, &bd).code == OS_INVALID_ARGUMENT);
+  }
+
+  memset(&opts, 0, sizeof(opts));
+  opts.extra_unknown_prop = true;
+  {
+    uint32_t mlen = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+    reset_counters();
+    TEST_CHECK(os_platform_boot(mut_dtb, mlen, &bd).code == OS_TYPE_MISMATCH);
+  }
+
+  /* 2i. Out-of-bounds field offset in decode table */
+  {
+    os_dtb_field_desc bad_field = g_bus_hw_fields[0];
+    os_driver_entry bad_drv_entries[3];
+    os_platform_boot_desc bad_bd = bd;
+    bad_field.offset = (uint16_t)(sizeof(struct mock_bus_hw_cfg) + 8u);
+    memcpy(bad_drv_entries, g_test_drivers, sizeof(g_test_drivers));
+    bad_drv_entries[0].hw_fields = &bad_field;
+    bad_drv_entries[0].hw_field_count = 1u;
+    bad_bd.drivers = bad_drv_entries;
+    reset_counters();
+    TEST_CHECK(os_platform_boot(valid_dtb, valid_len, &bad_bd).code == OS_CONFIG_CONFLICT);
+  }
+
+  /* 2j. Missing required alias & mismatched alias family */
+  memset(&opts, 0, sizeof(opts));
+  opts.omit_debug_alias = true;
+  {
+    uint32_t mlen = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+    reset_counters();
+    TEST_CHECK(os_platform_boot(mut_dtb, mlen, &bd).code == OS_NOT_FOUND);
+  }
+
+  memset(&opts, 0, sizeof(opts));
+  opts.mismatch_debug_family = true;
+  {
+    uint32_t mlen = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+    reset_counters();
+    TEST_CHECK(os_platform_boot(mut_dtb, mlen, &bd).code == OS_TYPE_MISMATCH);
+  }
+
+  /* 2k. Probe failure rolls back resources & fails boot when required alias fails */
+  reset_counters();
+  g_fail_uart_probe = true;
+  res = os_platform_boot(valid_dtb, valid_len, &bd);
+  TEST_CHECK(res.code == OS_DEPENDENCY_FAILED);
+  /* uart0's clock and DMA must have been rolled back on probe failure! */
+  TEST_CHECK(g_clk_active_count == 0);
+  TEST_CHECK(g_dma_active_count == 0);
+
+  /* 2l. Cross-device DMA stream conflict between session-parked peripherals
+   * (spi0 and uart0 both declaring stream_id=0) MUST be caught at boot!
+   */
+  memset(&opts, 0, sizeof(opts));
+  opts.conflict_spi_uart_dma = true;
+  {
+    uint32_t mlen = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+    reset_counters();
+    TEST_CHECK(os_platform_boot(mut_dtb, mlen, &bd).code == OS_DEPENDENCY_FAILED);
+    TEST_CHECK(os_platform_find_by_name("uart0") != NULL);
+    TEST_CHECK(os_platform_find_by_name("uart0")->state == OS_DEVICE_STATE_FAILED);
+    /* spi0's boot-time DMA hold must still be parked cleanly at end of boot! */
+    TEST_CHECK(g_dma_active_count == 0);
+    TEST_CHECK(g_dma_reserved_mask == 0u);
+  }
+
+  /* 2m. Stage-0 early header check distinguishes fingerprint mismatch vs CRC corruption */
+  {
+    uint32_t bflags = 0u;
+    TEST_CHECK(os_dtb_early_header_check(valid_dtb, valid_len, bd.expected_fingerprint, &bflags));
+    TEST_CHECK(bflags == OS_BOOT_FLAG_NONE);
+
+    memcpy(mut_dtb, valid_dtb, valid_len);
+    mut_dtb[0x20u] ^= 0xFFu;
+    write_le32(mut_dtb + 0x10u, crc32_ieee(mut_dtb, valid_len));
+    TEST_CHECK(!os_dtb_early_header_check(mut_dtb, valid_len, bd.expected_fingerprint, &bflags));
+    TEST_CHECK(bflags == (OS_BOOT_FLAG_FALLBACK_DTB | OS_BOOT_FLAG_FINGERPRINT_MISMATCH));
+
+    memcpy(mut_dtb, valid_dtb, valid_len);
+    mut_dtb[valid_len - 1u] ^= 0x01u;
+    TEST_CHECK(!os_dtb_early_header_check(mut_dtb, valid_len, bd.expected_fingerprint, &bflags));
+    TEST_CHECK(bflags == OS_BOOT_FLAG_FALLBACK_DTB);
+  }
+
+  os_uart_family_reset();
+  printf("typed_dtb_robustness: PASS\n");
+  return 0;
+}

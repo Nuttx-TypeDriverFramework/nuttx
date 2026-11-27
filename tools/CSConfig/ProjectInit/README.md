@@ -11,7 +11,7 @@ python -B $cli register "$sdk/nuttx" "$sdk/apps" "$sdk/modules/ST" "$sdk/modules
 python -B $cli list
 
 $product = "$env:TEMP/MyH723Product"
-python -B $cli init $product --kernel NuttX-ICS@1.0.0 --apps NuttX-Apps@1.0.0 --board ICS@1.0.0/ics-stm32h723zg --config typed-base
+python -B $cli init $product --kernel NuttX-ICS@1.0.0 --apps NuttX-Apps@1.0.0 --board ICS@1.0.0/ics-stm32h723zg --config nsh
 cmake -S $product -B "$product/build" -G Ninja
 cmake --build "$product/build" --target menuconfig
 ```
@@ -50,14 +50,14 @@ python -B $cli list modules
 
 ## H723 启动来源与独立产物生成
 
-已注册的 `ics-stm32h723zg:typed-base` 工程在 `cmake -S` 时仅在 `<build>/tools/csconfig` 下准备宿主工具并初始化工作区描述符，不预先写出 `.config`、`config.h` 或 `generated/typed/*`。可按需独立运行 `devicetree` 与 `config-header` 目标：
+已注册的 `ics-stm32h723zg:nsh` 工程在 `cmake -S` 时仅在 `<build>/tools/csconfig` 下准备宿主工具并初始化工作区描述符，不预先写出 `.config`、`config.h` 或 `generated/typed/*`。可按需独立运行 `dtb`（或 `devicetree`）与 `config-header` 目标：
 
 ```powershell
 cmake --build "$product/build" --target devicetree
 cmake --build "$product/build" --target config-header
 ```
 
-切换到外部二进制 DTB 可在 `menuconfig` 中选择 **External DTB** 并保存，也可使用基于 `System.CommandLine` 的 `CSConfig.Runtime` 子命令：
+切换到外部二进制 DTB 可在 `menuconfig` 中选择 **External DTB** 并保存，也可使用基于 `System.CommandLine` 的 `CSConfig.Cli` 子命令：
 
 ```powershell
 $build = "$product/build"

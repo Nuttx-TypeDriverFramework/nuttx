@@ -63,8 +63,6 @@ def read_metadata(path):
     extra = SOC if kind == "SOC" else BOARD if kind == "BOARD" else set()
     mandatory = REQUIRED | ((SOC - SOC_OPTIONAL) if kind == "SOC" else
                             BOARD - BOARD_OPTIONAL if kind == "BOARD" else set())
-    if kind == "SOC" and "hostProject" in data:
-        mandatory.update(("boardHeader", "deviceTreeOutputs"))
     exact_keys(data, mandatory, COMMON | extra, "top level")
     if "deviceTreeOutputs" in data:
         outputs = data["deviceTreeOutputs"]
@@ -98,8 +96,8 @@ def read_metadata(path):
                 dependency["target"] in dependency_targets:
             fail(f"depends[{index}] has invalid or duplicate identity")
         dependency_targets.add(dependency["target"])
-    if kind == "BOARD" and len(data["depends"]) != 1:
-        fail("BOARD must depend on exactly one SOC")
+    if kind == "BOARD" and len(data["depends"]) < 1:
+        fail("BOARD must depend on at least one module (including its SOC)")
     for key, path_kind in PATHS.items():
         if key in data:
             checked_path(root, data[key], path_kind, key)

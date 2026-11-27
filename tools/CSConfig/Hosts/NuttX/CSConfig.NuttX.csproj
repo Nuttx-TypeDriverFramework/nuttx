@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <OutputType>Library</OutputType>
+    <PathMap>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../..'))=/csconfig</PathMap>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Microsoft.CodeAnalysis;Microsoft.CodeAnalysis.CSharp" HintPath="$(MSBuildToolsPath)/Roslyn/bincore/%(Identity).dll" />
+    <ProjectReference Include="../../Config/CSConfig.Config.csproj" />
+    <ProjectReference Include="../../Hardware/CSConfig.Hardware.csproj" />
+    <ProjectReference Include="../../Codegen/CSConfig.Codegen.csproj" />
+    <ProjectReference Include="../../Hosting/CSConfig.Hosting.csproj" />
+    <Compile Include="../../Convert/SidecarSourceMap.cs" Link="Convert/SidecarSourceMap.cs" />
+    <Compile Include="../../Convert/ApplicationMenus.cs" Link="Convert/ApplicationMenus.cs" />
+    <EmbeddedResource Include="../../ProjectInit/Project.cmake.in" LogicalName="CSConfig.Project.cmake.in" />
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>CSConfig.RepoRoot</_Parameter1>
+      <_Parameter2>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../../../..'))</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
+</Project>

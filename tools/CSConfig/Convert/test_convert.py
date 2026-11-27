@@ -77,7 +77,7 @@ class ConvertChecks(unittest.TestCase):
             root = Path(temporary)
             index = root / "nuttx/tools/CSConfig/Convert/SidecarIndex.g.cs"
             index.parent.mkdir(parents=True)
-            example = index.parents[1] / "Runtime/Examples/Sum/CSConfig.cs"
+            example = index.parents[1] / "Config/Examples/Sum/CSConfig.cs"
             example.parent.mkdir(parents=True)
             example.write_text("// An authoring example is not a product module.", encoding="utf-8")
             apps = root / "apps"

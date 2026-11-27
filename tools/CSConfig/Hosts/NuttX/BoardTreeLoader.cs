@@ -1,0 +1,680 @@
+using System.Collections.Concurrent;
+using System.Reflection;
+using System.Runtime.Loader;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using CSConfig.Hardware;
+using CSConfig.NuttX.Families;
+using CSConfig.Runtime;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
+
+namespace CSConfig.NuttX;
+
+public static class BoardTreeLoader
+{
+    private sealed record LoadedBoardManifestTypes(
+        Type MainType,
+        string MainSourceFile,
+        IReadOnlyList<(Type DerivedType, string SourceFile)> DerivedTypes);
+
+    private static readonly AssemblyLoadContext HostAlc =
+        AssemblyLoadContext.GetLoadContext(typeof(BoardTreeLoader).Assembly) ?? AssemblyLoadContext.Default;
+
+    private static readonly ConcurrentDictionary<string, (Assembly Assembly, string DllPath)> LoadedSocAssemblies =
+        new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, (Assembly Assembly, string DllPath)> LoadedDeviceAssemblies =
+        new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, LoadedBoardManifestTypes> LoadedBoardTypes =
+        new(StringComparer.Ordinal);
+
+    private static readonly ConcurrentDictionary<string, Assembly> SocByAssemblySimpleName =
+        new(StringComparer.Ordinal);
+
+    static BoardTreeLoader()
+    {
+        HostAlc.Resolving += static (_, name) =>
+            name.Name != null && SocByAssemblySimpleName.TryGetValue(name.Name, out var asm) ? asm : null;
+    }
+
+    private static MetadataReference[] HostBridgeReferences() =>
+    [
+        MetadataReference.CreateFromFile(typeof(IChip).Assembly.Location),
+        MetadataReference.CreateFromFile(typeof(UartFamily).Assembly.Location)
+    ];
+
+    public static HardwareProfile Load(
+        string boardManifestPath,
+        string socManifestPath,
+        SelectedProject? project = null,
+        IReadOnlyList<string>? extraModuleManifests = null)
+    {
+        string boardManifest = Path.GetFullPath(boardManifestPath);
+        string socManifest = Path.GetFullPath(socManifestPath);
+        string boardRoot = Path.GetDirectoryName(boardManifest)
+            ?? throw new InvalidDataException($"Invalid board manifest path: {boardManifest}");
+        string socRoot = Path.GetDirectoryName(socManifest)
+            ?? throw new InvalidDataException($"Invalid SoC manifest path: {socManifest}");
+
+        using var boardDoc = JsonDocument.Parse(File.ReadAllBytes(boardManifest));
+        using var socDoc = JsonDocument.Parse(File.ReadAllBytes(socManifest));
+        var boardJson = boardDoc.RootElement;
+        var socJson = socDoc.RootElement;
+
+        string authorRel = (boardJson.TryGetProperty("deviceTreeAuthor", out var authorProp) ? authorProp.GetString() : null)
+            ?? throw new InvalidDataException($"Board manifest {boardManifest} has no deviceTreeAuthor.");
+        string? boardHeader = (boardJson.TryGetProperty("boardHeader", out var boardHeaderProp) ? boardHeaderProp.GetString() : null)
+            ?? (socJson.TryGetProperty("boardHeader", out var socHeaderProp) ? socHeaderProp.GetString() : null);
+        string? linkerScript = boardJson.TryGetProperty("linkerScript", out var linkerProp) ? linkerProp.GetString() : null;
+        string? boardHostRel = boardJson.TryGetProperty("hostProject", out var boardHostProp) ? boardHostProp.GetString() : null;
+
+        string socTreeRel = (socJson.TryGetProperty("deviceTreeRoot", out var treeProp) ? treeProp.GetString() : null)
+            ?? throw new InvalidDataException($"SoC manifest {socManifest} has no deviceTreeRoot.");
+        string socHostProjectRel = (socJson.TryGetProperty("hostProject", out var hostProp) ? hostProp.GetString() : null)
+            ?? throw new InvalidDataException($"SoC manifest {socManifest} has no hostProject.");
+
+        string authorFile = Path.GetFullPath(Path.Combine(boardRoot, authorRel));
+        if (!File.Exists(authorFile))
+            throw new FileNotFoundException($"Missing board DeviceTree author {authorFile}.", authorFile);
+        string authorDir = Path.GetDirectoryName(authorFile)!;
+        string? boardHostDir = string.IsNullOrWhiteSpace(boardHostRel)
+            ? null
+            : Path.GetDirectoryName(Path.GetFullPath(Path.Combine(boardRoot, boardHostRel)));
+        string socTreeDir = Path.GetFullPath(Path.Combine(socRoot, socTreeRel));
+        string socHostDir = Path.GetDirectoryName(Path.GetFullPath(Path.Combine(socRoot, socHostProjectRel)))!;
+
+        string socAssemblyName = Path.GetFileNameWithoutExtension(socHostProjectRel);
+        string preloadedSocDll = Path.Combine(AppContext.BaseDirectory, socAssemblyName + ".dll");
+        var (socAssembly, socDllPath) = File.Exists(preloadedSocDll)
+            ? (HostAlc.LoadFromAssemblyPath(Path.GetFullPath(preloadedSocDll)), preloadedSocDll)
+            : GetOrLoadSocAssembly(socRoot, socManifest, socTreeDir, socHostDir);
+
+        var deviceAssemblies = LoadDependentDeviceAssemblies(boardManifest, socManifest, boardJson, extraModuleManifests);
+
+        IEnumerable<string> boardCsSources = CollectFiles(authorDir, "*.cs").Append(authorFile);
+        if (boardHostDir != null)
+            boardCsSources = boardCsSources.Concat(CollectFiles(boardHostDir, "*.cs"));
+
+        string[] boardCsFiles = boardCsSources
+            .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
+            .OrderBy(p => Path.GetRelativePath(boardRoot, p).Replace('\\', '/'), StringComparer.Ordinal)
+            .ToArray();
+
+        var loadedTypes = GetOrLoadBoardTypes(boardRoot, boardManifest, authorFile, boardCsFiles, socAssembly, socDllPath, deviceAssemblies);
+
+        var mainBoard = InstantiateBoard(loadedTypes.MainType, loadedTypes.MainSourceFile, boardRoot);
+        var derivedBoards = new List<(BoardDefinition Board, string SourceFile)>(loadedTypes.DerivedTypes.Count);
+        foreach (var (derivedType, sourceFile) in loadedTypes.DerivedTypes)
+        {
+            derivedBoards.Add((InstantiateBoard(derivedType, sourceFile, boardRoot), sourceFile));
+        }
+
+        return HardwareProfile.From(
+            mainBoard,
+            derivedBoards,
+            boardId: null,
+            linkerScript: linkerScript,
+            boardHeaderFile: boardHeader,
+            project: project,
+            mainSourceFile: loadedTypes.MainSourceFile,
+            sourceRootDirectory: boardRoot);
+    }
+
+    private static BoardDefinition InstantiateBoard(Type boardType, string sourceFile, string boardRoot)
+    {
+        try
+        {
+            return (BoardDefinition)(Activator.CreateInstance(boardType)
+                ?? throw new InvalidDataException(
+                    $"{sourceFile}:{boardType.Name} OSCFG_TOPOLOGY: Could not instantiate board definition {boardType.FullName}."));
+        }
+        catch (Exception ex) when (ex is TargetInvocationException or TypeInitializationException or InvalidDataException or KeyNotFoundException or ArgumentException)
+        {
+            string formatted = EmitterHelpers.FormatExceptionDiagnostic(
+                ex,
+                new SourceRef(sourceFile, boardType.Name),
+                boardRoot);
+            throw new InvalidDataException(formatted, ex);
+        }
+    }
+
+    private static (Assembly Assembly, string DllPath) GetOrLoadSocAssembly(
+        string socRoot, string socManifest, string socTreeDir, string socHostDir)
+    {
+        if (TryHitSocStat(socRoot, socManifest, out string fastSocHash, out string fastSocDll))
+        {
+            return LoadedSocAssemblies.GetOrAdd(fastSocHash, _ =>
+            {
+                var asm = HostAlc.LoadFromAssemblyPath(Path.GetFullPath(fastSocDll));
+                SocByAssemblySimpleName[asm.GetName().Name!] = asm;
+                return (asm, fastSocDll);
+            });
+        }
+
+        var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        string[] socCsFiles = CollectFiles(socTreeDir, "*.cs")
+            .Concat(CollectFiles(socHostDir, "*.cs", excludeSubdir: "tools"))
+            .Distinct(cmp)
+            .OrderBy(p => Path.GetRelativePath(socRoot, p).Replace('\\', '/'), StringComparer.Ordinal)
+            .ToArray();
+
+        string[] socResourceFiles = CollectFiles(socTreeDir, "*.xml")
+            .Concat(CollectFiles(socHostDir, "*.in", excludeSubdir: "tools"))
+            .Distinct(cmp)
+            .OrderBy(p => Path.GetFileName(p), StringComparer.Ordinal)
+            .ToArray();
+
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        AppendText(sha, "CSConfig.SocHost.v5");
+        AppendText(sha, typeof(IChip).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
+        AppendText(sha, typeof(UartFamily).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
+        AppendFile(sha, "module.json", socManifest);
+        foreach (string f in socCsFiles)
+            AppendFile(sha, Path.GetRelativePath(socRoot, f).Replace('\\', '/'), f);
+        foreach (string r in socResourceFiles)
+            AppendFile(sha, "res:" + Path.GetFileName(r), r);
+        string socHash = Convert.ToHexStringLower(sha.GetHashAndReset());
+
+        var result = LoadedSocAssemblies.GetOrAdd(socHash, hash =>
+        {
+            var bridgeRefs = HostBridgeReferences();
+            string dllPath = CSConfigCache.GetOrBuildDll("soc", hash, peStream =>
+            {
+                var trees = new SyntaxTree[socCsFiles.Length];
+                Parallel.For(0, socCsFiles.Length, i =>
+                {
+                    string file = socCsFiles[i];
+                    string relPath = Path.GetRelativePath(socRoot, file).Replace('\\', '/');
+                    string text = File.ReadAllText(file, Encoding.UTF8);
+                    trees[i] = CSharpSyntaxTree.ParseText(
+                        SourceText.From(text, Encoding.UTF8),
+                        RoslynCompiler.ParseOptions,
+                        path: relPath);
+                });
+
+                var resources = socResourceFiles.Select(r =>
+                {
+                    byte[] bytes = File.ReadAllBytes(r);
+                    return new ResourceDescription(
+                        Path.GetFileName(r),
+                        () => new MemoryStream(bytes, writable: false),
+                        isPublic: true);
+                }).ToArray();
+
+                RoslynCompiler.EmitAssembly($"SocHost_{hash[..12]}", trees, bridgeRefs, resources, peStream);
+            }, enableReadyToRun: true, extraR2RReferences: [typeof(IChip).Assembly.Location, typeof(UartFamily).Assembly.Location]);
+
+            var asm = HostAlc.LoadFromAssemblyPath(Path.GetFullPath(dllPath));
+            SocByAssemblySimpleName[asm.GetName().Name!] = asm;
+            return (asm, dllPath);
+        });
+
+        WriteSocStat(socRoot, socManifest, [socTreeDir, socHostDir], socCsFiles, socResourceFiles, socHash);
+        return result;
+    }
+
+    private static string ComputeSocStatPath(string socRoot, string socManifest)
+    {
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        AppendText(sha, "CSConfig.SocStat.v4");
+        AppendText(sha, typeof(IChip).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
+        AppendText(sha, typeof(UartFamily).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
+        AppendText(sha, Path.GetFullPath(socRoot));
+        AppendText(sha, Path.GetFullPath(socManifest));
+        string key = Convert.ToHexStringLower(sha.GetHashAndReset());
+        return Path.Combine(CSConfigCache.Root, "soc", "stat-" + key + ".txt");
+    }
+
+    private static bool TryHitSocStat(string socRoot, string socManifest, out string socHash, out string dllPath)
+    {
+        socHash = "";
+        dllPath = "";
+        try
+        {
+            string statPath = ComputeSocStatPath(socRoot, socManifest);
+            if (!File.Exists(statPath)) return false;
+            string[] lines = File.ReadAllLines(statPath, Encoding.UTF8);
+            if (lines.Length < 2 || lines[0].Length == 0) return false;
+            socHash = lines[0];
+            dllPath = Path.Combine(CSConfigCache.Root, "soc", socHash + ".dll");
+            if (!File.Exists(dllPath)) return false;
+            for (int i = 1; i < lines.Length; i++)
+            {
+                string[] parts = lines[i].Split('|');
+                if (parts[0] == "DIR" && parts.Length == 3)
+                {
+                    if (!Directory.Exists(parts[1]) ||
+                        Directory.GetLastWriteTimeUtc(parts[1]).Ticks != long.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture))
+                        return false;
+                }
+                else if (parts[0] == "FILE" && parts.Length == 4)
+                {
+                    var fi = new FileInfo(parts[1]);
+                    if (!fi.Exists ||
+                        fi.Length != long.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture) ||
+                        fi.LastWriteTimeUtc.Ticks != long.Parse(parts[3], System.Globalization.CultureInfo.InvariantCulture))
+                        return false;
+                }
+                else return false;
+            }
+            return true;
+        }
+        catch { return false; }
+    }
+
+    private static void WriteSocStat(
+        string socRoot, string socManifest, string[] rootDirs, string[] csFiles, string[] resFiles, string socHash)
+    {
+        try
+        {
+            string statPath = ComputeSocStatPath(socRoot, socManifest);
+            Directory.CreateDirectory(Path.GetDirectoryName(statPath)!);
+            var sb = new StringBuilder();
+            sb.Append(socHash).Append('\n');
+            foreach (string rootDir in rootDirs.Where(Directory.Exists))
+            {
+                sb.Append("DIR|").Append(rootDir).Append('|').Append(Directory.GetLastWriteTimeUtc(rootDir).Ticks).Append('\n');
+                foreach (string sub in Directory.EnumerateDirectories(rootDir, "*", SearchOption.AllDirectories))
+                {
+                    string name = Path.GetFileName(sub);
+                    if (name.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
+                        name.Equals("obj", StringComparison.OrdinalIgnoreCase) ||
+                        name.Equals("tools", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    sb.Append("DIR|").Append(sub).Append('|').Append(Directory.GetLastWriteTimeUtc(sub).Ticks).Append('\n');
+                }
+            }
+            foreach (string f in new[] { socManifest }.Concat(csFiles).Concat(resFiles))
+            {
+                var fi = new FileInfo(f);
+                sb.Append("FILE|").Append(fi.FullName).Append('|').Append(fi.Length).Append('|').Append(fi.LastWriteTimeUtc.Ticks).Append('\n');
+            }
+            string tmp = statPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+            File.Move(tmp, statPath, overwrite: true);
+        }
+        catch { }
+    }
+
+    private static IReadOnlyList<(Assembly Assembly, string DllPath)> LoadDependentDeviceAssemblies(
+        string boardManifest,
+        string socManifest,
+        JsonElement boardJson,
+        IReadOnlyList<string>? extraModuleManifests)
+    {
+        var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var candidateManifests = new List<string>();
+        if (extraModuleManifests != null)
+        {
+            foreach (string m in extraModuleManifests)
+            {
+                if (!string.IsNullOrWhiteSpace(m) && File.Exists(m))
+                    candidateManifests.Add(Path.GetFullPath(m));
+            }
+        }
+        else if (boardJson.TryGetProperty("depends", out var deps) && deps.ValueKind == JsonValueKind.Array && deps.GetArrayLength() > 1)
+        {
+            var neededTargets = new HashSet<string>(StringComparer.Ordinal);
+            using var socDoc = JsonDocument.Parse(File.ReadAllBytes(socManifest));
+            string? socTarget = socDoc.RootElement.TryGetProperty("target", out var st) ? st.GetString() : null;
+            foreach (var dep in deps.EnumerateArray())
+            {
+                if (dep.TryGetProperty("target", out var tp) && tp.GetString() is { Length: > 0 } t && t != socTarget)
+                    neededTargets.Add(t);
+            }
+
+            if (neededTargets.Count > 0)
+            {
+                var searchRoots = new List<string>();
+                string? socModulesParent = Directory.GetParent(socManifest)?.Parent?.Parent?.Parent?.FullName;
+                if (socModulesParent != null && Directory.Exists(socModulesParent))
+                    searchRoots.Add(socModulesParent);
+                string defaultModulesDir = Path.Combine(NuttXSidecarProvider.DefaultRepoRoot, "modules");
+                if (Directory.Exists(defaultModulesDir) && !searchRoots.Contains(defaultModulesDir, cmp))
+                    searchRoots.Add(defaultModulesDir);
+
+                foreach (string root in searchRoots)
+                {
+                    foreach (string mf in CollectFiles(root, "module.json"))
+                    {
+                        try
+                        {
+                            using var doc = JsonDocument.Parse(File.ReadAllBytes(mf));
+                            if (doc.RootElement.TryGetProperty("target", out var tp) &&
+                                tp.GetString() is { } t &&
+                                neededTargets.Remove(t))
+                            {
+                                candidateManifests.Add(Path.GetFullPath(mf));
+                            }
+                        }
+                        catch { }
+                    }
+                    if (neededTargets.Count == 0)
+                        break;
+                }
+            }
+        }
+
+        var loaded = new List<(Assembly Assembly, string DllPath)>();
+        foreach (string mf in candidateManifests
+            .Where(m => !cmp.Equals(m, boardManifest) && !cmp.Equals(m, socManifest))
+            .Distinct(cmp)
+            .OrderBy(m => m, StringComparer.Ordinal))
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllBytes(mf));
+            var root = doc.RootElement;
+            string? kind = root.TryGetProperty("kind", out var kp) ? kp.GetString() : null;
+            if (kind is "BOARD" or "SOC")
+                continue;
+            string? hostRel = root.TryGetProperty("hostProject", out var hp) ? hp.GetString() : null;
+            if (string.IsNullOrWhiteSpace(hostRel))
+                continue;
+            string modRoot = Path.GetDirectoryName(mf)!;
+            string hostDir = Path.GetDirectoryName(Path.GetFullPath(Path.Combine(modRoot, hostRel)))!;
+            loaded.Add(GetOrLoadDeviceAssembly(modRoot, mf, hostDir));
+        }
+        return loaded;
+    }
+
+    private static (Assembly Assembly, string DllPath) GetOrLoadDeviceAssembly(
+        string modRoot, string manifestPath, string hostDir)
+    {
+        var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        string[] csFiles = CollectFiles(hostDir, "*.cs", excludeSubdir: "tools")
+            .Distinct(cmp)
+            .OrderBy(p => Path.GetRelativePath(modRoot, p).Replace('\\', '/'), StringComparer.Ordinal)
+            .ToArray();
+
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        AppendText(sha, "CSConfig.DeviceHost.v1");
+        AppendText(sha, typeof(IChip).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
+        AppendText(sha, typeof(UartFamily).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
+        AppendFile(sha, "module.json", manifestPath);
+        foreach (string f in csFiles)
+            AppendFile(sha, Path.GetRelativePath(modRoot, f).Replace('\\', '/'), f);
+        string devHash = Convert.ToHexStringLower(sha.GetHashAndReset());
+
+        return LoadedDeviceAssemblies.GetOrAdd(devHash, hash =>
+        {
+            // Device packages MUST compile strictly against HostBridgeReferences (Hardware + NuttX families) — ZERO SoC reference!
+            var bridgeRefs = HostBridgeReferences();
+            string dllPath = CSConfigCache.GetOrBuildDll("device", hash, peStream =>
+            {
+                var trees = csFiles.Select(file =>
+                {
+                    string relPath = Path.GetRelativePath(modRoot, file).Replace('\\', '/');
+                    string text = File.ReadAllText(file, Encoding.UTF8);
+                    return CSharpSyntaxTree.ParseText(
+                        SourceText.From(text, Encoding.UTF8),
+                        RoslynCompiler.ParseOptions,
+                        path: relPath);
+                }).ToArray();
+                RoslynCompiler.EmitAssembly($"DeviceHost_{hash[..12]}", trees, bridgeRefs, null, peStream);
+            });
+            var asm = HostAlc.LoadFromAssemblyPath(Path.GetFullPath(dllPath));
+            SocByAssemblySimpleName[asm.GetName().Name!] = asm;
+            return (asm, dllPath);
+        });
+    }
+
+    private static LoadedBoardManifestTypes GetOrLoadBoardTypes(
+        string boardRoot,
+        string boardManifest,
+        string authorFile,
+        string[] boardCsFiles,
+        Assembly socAssembly,
+        string socDllPath,
+        IReadOnlyList<(Assembly Assembly, string DllPath)> deviceAssemblies)
+    {
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        AppendText(sha, "CSConfig.BoardAuthor.v4");
+        AppendText(sha, typeof(IChip).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
+        AppendText(sha, typeof(UartFamily).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
+        AppendText(sha, socAssembly.ManifestModule.ModuleVersionId.ToString("N"));
+        foreach (var (devAsm, _) in deviceAssemblies)
+            AppendText(sha, devAsm.ManifestModule.ModuleVersionId.ToString("N"));
+        AppendFile(sha, "module.json", boardManifest);
+        foreach (string f in boardCsFiles)
+            AppendFile(sha, Path.GetRelativePath(boardRoot, f).Replace('\\', '/'), f);
+        string boardHash = Convert.ToHexStringLower(sha.GetHashAndReset());
+
+        return LoadedBoardTypes.GetOrAdd(boardHash, hash =>
+        {
+            var trees = boardCsFiles.Select(file =>
+            {
+                string relPath = Path.GetRelativePath(boardRoot, file).Replace('\\', '/');
+                string text = File.ReadAllText(file, Encoding.UTF8);
+                return CSharpSyntaxTree.ParseText(
+                    SourceText.From(text, Encoding.UTF8),
+                    RoslynCompiler.ParseOptions,
+                    path: relPath);
+            }).ToArray();
+
+            foreach (var tree in trees)
+                ValidateNoConfigNameUsage(boardRoot, tree);
+
+            var typeToSource = BuildClassSourceMap(boardRoot, trees);
+            string authorRelDisplay = Path.GetRelativePath(boardRoot, authorFile).Replace('\\', '/');
+
+            string dllPath = CSConfigCache.GetOrBuildDll("board", hash, peStream =>
+            {
+                var socRef = MetadataReference.CreateFromFile(socDllPath);
+                var devRefs = deviceAssemblies.Select(d => MetadataReference.CreateFromFile(d.DllPath));
+                MetadataReference[] extraRefs = [socRef, .. devRefs, .. HostBridgeReferences()];
+                RoslynCompiler.EmitAssembly($"BoardAuthor_{hash[..12]}", trees, extraRefs, null, peStream);
+            });
+
+            SocByAssemblySimpleName[socAssembly.GetName().Name!] = socAssembly;
+            foreach (var (devAsm, _) in deviceAssemblies)
+                SocByAssemblySimpleName[devAsm.GetName().Name!] = devAsm;
+            var assembly = HostAlc.LoadFromAssemblyPath(Path.GetFullPath(dllPath));
+            var candidates = assembly.GetTypes()
+                .Where(t => !t.IsAbstract && !t.IsInterface && typeof(BoardDefinition).IsAssignableFrom(t))
+                .ToArray();
+
+            var mainTypes = candidates.Where(t => !IsDerivedBoardType(t)).ToArray();
+            if (mainTypes.Length != 1)
+            {
+                throw new InvalidDataException(
+                    $"{authorRelDisplay}:BoardDefinition OSCFG_TOPOLOGY: Expected exactly one main BoardDefinition in board DeviceTree assembly, found {mainTypes.Length}.");
+            }
+
+            string mainSourceFile = ResolveTypeSource(typeToSource, mainTypes[0], authorRelDisplay);
+
+            var derivedList = new List<(Type DerivedType, string SourceFile)>();
+            foreach (var derivedType in candidates.Where(IsDerivedBoardType).OrderBy(t => t.FullName, StringComparer.Ordinal))
+            {
+                string sourceFile = ResolveTypeSource(typeToSource, derivedType, $"devicetree/derived/{derivedType.Name}.cs");
+                CheckNoConfigNameReflection(derivedType, sourceFile);
+                BoardDefinition.ValidateDerivedContract(derivedType, null, new SourceRef(sourceFile, nameof(BoardDefinition.Firmware)));
+                if (HasShadowedFirmwareField(derivedType))
+                {
+                    throw new InvalidDataException(
+                        $"{sourceFile}:{nameof(BoardDefinition.Firmware)} OSCFG_TOPOLOGY: Derived board '{derivedType.Name}' must not shadow {nameof(BoardDefinition.Firmware)}.");
+                }
+                derivedList.Add((derivedType, sourceFile));
+            }
+
+            CheckNoConfigNameReflection(mainTypes[0], mainSourceFile);
+
+            return new LoadedBoardManifestTypes(
+                mainTypes[0],
+                mainSourceFile,
+                derivedList.OrderBy(d => d.SourceFile, StringComparer.Ordinal)
+                    .ThenBy(d => d.DerivedType.FullName, StringComparer.Ordinal)
+                    .ToArray());
+        });
+    }
+
+    private static void ValidateNoConfigNameUsage(string boardRoot, SyntaxTree tree)
+    {
+        foreach (var node in tree.GetRoot().DescendantNodes())
+        {
+            string? id = node switch
+            {
+                IdentifierNameSyntax ins => ins.Identifier.ValueText,
+                GenericNameSyntax gns => gns.Identifier.ValueText,
+                PropertyDeclarationSyntax pds => pds.Identifier.ValueText,
+                VariableDeclaratorSyntax vds => vds.Identifier.ValueText,
+                ParameterSyntax ps => ps.Identifier.ValueText,
+                MethodDeclarationSyntax mds => mds.Identifier.ValueText,
+                BaseTypeDeclarationSyntax btd => btd.Identifier.ValueText,
+                DelegateDeclarationSyntax dds => dds.Identifier.ValueText,
+                LocalFunctionStatementSyntax lfs => lfs.Identifier.ValueText,
+                _ => null
+            };
+            if (string.Equals(id, "ConfigName", StringComparison.Ordinal))
+            {
+                var span = node.GetLocation().GetLineSpan();
+                string rel = Path.IsPathRooted(span.Path)
+                    ? Path.GetRelativePath(boardRoot, span.Path).Replace('\\', '/')
+                    : span.Path.Replace('\\', '/');
+                int line = span.StartLinePosition.Line + 1;
+                string member = ResolveEnclosingMemberName(node);
+                throw new InvalidDataException(
+                    $"{rel}:{member} OSCFG_TOPOLOGY: ConfigName branching is forbidden in board definitions (line {line}).");
+            }
+        }
+    }
+
+    private static string ResolveEnclosingMemberName(SyntaxNode node)
+    {
+        for (SyntaxNode? cur = node; cur != null; cur = cur.Parent)
+        {
+            switch (cur)
+            {
+                case PropertyDeclarationSyntax pds:
+                    return pds.Identifier.ValueText;
+                case MethodDeclarationSyntax mds:
+                    return mds.Identifier.ValueText;
+                case FieldDeclarationSyntax fds when fds.Declaration.Variables.Count > 0:
+                    return fds.Declaration.Variables[0].Identifier.ValueText;
+                case BaseTypeDeclarationSyntax btd:
+                    return btd.Identifier.ValueText;
+            }
+        }
+        return "ConfigName";
+    }
+
+    private static void CheckNoConfigNameReflection(Type boardType, string sourceFile)
+    {
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        for (Type? cur = boardType; cur != null && cur != typeof(BoardDefinition) && cur != typeof(object); cur = cur.BaseType)
+        {
+            if (cur.IsGenericType && cur.GetGenericTypeDefinition() == typeof(DerivedBoard<>))
+                break;
+            if (cur.GetMember("ConfigName", flags).Length > 0)
+            {
+                throw new InvalidDataException(
+                    $"{sourceFile}:ConfigName OSCFG_TOPOLOGY: ConfigName member is forbidden in board definitions on '{cur.Name}'.");
+            }
+        }
+    }
+
+    private static bool HasShadowedFirmwareField(Type boardType)
+    {
+        for (Type? cur = boardType; cur != null && cur != typeof(BoardDefinition) && cur != typeof(object); cur = cur.BaseType)
+        {
+            if (cur.IsGenericType && cur.GetGenericTypeDefinition() == typeof(DerivedBoard<>))
+                break;
+            if (cur.GetField(nameof(BoardDefinition.Firmware),
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly) != null)
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsDerivedBoardType(Type type)
+    {
+        for (Type? cur = type.BaseType; cur != null && cur != typeof(object); cur = cur.BaseType)
+        {
+            if (cur.IsGenericType && cur.GetGenericTypeDefinition() == typeof(DerivedBoard<>))
+                return true;
+        }
+        return false;
+    }
+
+    private static Dictionary<string, string> BuildClassSourceMap(string boardRoot, SyntaxTree[] trees)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var tree in trees)
+        {
+            string rel = Path.IsPathRooted(tree.FilePath)
+                ? Path.GetRelativePath(boardRoot, tree.FilePath).Replace('\\', '/')
+                : tree.FilePath.Replace('\\', '/');
+            foreach (var cls in tree.GetRoot().DescendantNodes().OfType<ClassDeclarationSyntax>())
+            {
+                string clrName = GetClrTypeName(cls);
+                map.TryAdd(clrName, rel);
+                map.TryAdd(cls.Identifier.ValueText, rel);
+            }
+        }
+        return map;
+    }
+
+    private static string ResolveTypeSource(Dictionary<string, string> map, Type type, string fallback)
+    {
+        if (type.FullName is { } fullName && map.TryGetValue(fullName, out string? byFull))
+            return byFull;
+        if (map.TryGetValue(type.Name, out string? bySimple))
+            return bySimple;
+        return fallback;
+    }
+
+    private static string GetClrTypeName(ClassDeclarationSyntax cls)
+    {
+        var nested = new Stack<string>();
+        for (SyntaxNode? cur = cls; cur != null; cur = cur.Parent)
+        {
+            if (cur is TypeDeclarationSyntax td)
+                nested.Push(td.Identifier.ValueText);
+            else
+                break;
+        }
+
+        var nsParts = new Stack<string>();
+        for (SyntaxNode? cur = cls.Parent; cur != null; cur = cur.Parent)
+        {
+            if (cur is BaseNamespaceDeclarationSyntax ns)
+                nsParts.Push(ns.Name.ToString());
+        }
+
+        string typePart = string.Join("+", nested);
+        return nsParts.Count > 0 ? $"{string.Join(".", nsParts)}.{typePart}" : typePart;
+    }
+
+    private static IEnumerable<string> CollectFiles(string directory, string pattern, string? excludeSubdir = null)
+    {
+        if (!Directory.Exists(directory)) yield break;
+        string? excludedPrefix = excludeSubdir == null
+            ? null
+            : Path.GetFullPath(Path.Combine(directory, excludeSubdir)) + Path.DirectorySeparatorChar;
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        foreach (string file in Directory.EnumerateFiles(directory, pattern, SearchOption.AllDirectories))
+        {
+            string full = Path.GetFullPath(file);
+            if (excludedPrefix != null && full.StartsWith(excludedPrefix, cmp)) continue;
+            string rel = Path.GetRelativePath(directory, full);
+            var segments = rel.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (segments.Any(s => s.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
+                                  s.Equals("obj", StringComparison.OrdinalIgnoreCase)))
+                continue;
+            yield return full;
+        }
+    }
+
+    private static void AppendText(IncrementalHash sha, string text)
+    {
+        sha.AppendData(Encoding.UTF8.GetBytes(text));
+        sha.AppendData([0]);
+    }
+
+    private static void AppendFile(IncrementalHash sha, string label, string file)
+    {
+        AppendText(sha, label);
+        sha.AppendData(SHA256.HashData(File.ReadAllBytes(file)));
+    }
+}

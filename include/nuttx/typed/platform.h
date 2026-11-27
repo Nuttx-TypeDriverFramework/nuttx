@@ -1,41 +1,242 @@
 #ifndef __INCLUDE_NUTTX_TYPED_PLATFORM_H
 #define __INCLUDE_NUTTX_TYPED_PLATFORM_H
 
+#include <nuttx/typed/dma.h>
+#include <nuttx/typed/driver.h>
 #include <nuttx/typed/provider.h>
 #include <nuttx/typed/types.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-typedef struct os_device_boot_desc
+#define OS_DTB_EARLY_MAGIC         UINT32_C(0x5444534F)
+#ifndef OS_DTB_FORMAT_VERSION
+#  define OS_DTB_FORMAT_VERSION    UINT32_C(1)
+#endif
+#define OS_DTB_EARLY_HEADER_SIZE   UINT32_C(224)
+#define OS_DTB_FINGERPRINT_BYTES   32u
+#define OS_DTB_EARLY_CLOCK_WORDS   24u
+#define OS_DTB_EARLY_CONSOLE_WORDS 16u
+
+typedef enum os_dtb_early_flags
 {
-  os_device_id device_id;
-  os_device_id parent_device_id;
-  os_family_id family_id;
-  uint8_t init_level;
-  const char *path;
+  OS_DTB_FLAG_EARLY_CLOCK   = 1u << 0,
+  OS_DTB_FLAG_EARLY_CONSOLE = 1u << 1
+} os_dtb_early_flags;
+
+typedef enum os_boot_flags
+{
+  OS_BOOT_FLAG_NONE                 = 0u,
+  OS_BOOT_FLAG_FALLBACK_DTB         = 1u << 0,
+  OS_BOOT_FLAG_FINGERPRINT_MISMATCH = 1u << 1
+} os_boot_flags;
+
+#define OS_BOOT_FALLBACK_DTB         OS_BOOT_FLAG_FALLBACK_DTB
+#define OS_BOOT_FINGERPRINT_MISMATCH OS_BOOT_FLAG_FINGERPRINT_MISMATCH
+
+typedef struct os_dtb_early_header
+{
+  uint32_t magic;
+  uint32_t format_version;
+  uint32_t header_size;
+  uint32_t total_size;
+  uint32_t crc32;
+  uint32_t fdt_offset;
+  uint32_t fdt_size;
+  uint32_t flags;
+  uint8_t firmware_fingerprint[OS_DTB_FINGERPRINT_BYTES];
+  uint32_t clock_words[OS_DTB_EARLY_CLOCK_WORDS];
+  uint32_t console_words[OS_DTB_EARLY_CONSOLE_WORDS];
+} os_dtb_early_header;
+
+_Static_assert(sizeof(os_dtb_early_header) == 224u,
+               "os_dtb_early_header must be exactly 224 bytes");
+
+typedef enum os_dtb_field_kind
+{
+  OS_DTB_FIELD_U8 = 1u,
+  OS_DTB_FIELD_I8,
+  OS_DTB_FIELD_U16,
+  OS_DTB_FIELD_I16,
+  OS_DTB_FIELD_U32,
+  OS_DTB_FIELD_I32,
+  OS_DTB_FIELD_U64,
+  OS_DTB_FIELD_I64,
+  OS_DTB_FIELD_BOOL,
+  OS_DTB_FIELD_SIZE,
+  OS_DTB_FIELD_UINTPTR,
+  OS_DTB_FIELD_STR,
+  OS_DTB_FIELD_STRUCT,
+  OS_DTB_FIELD_ARRAY,
+  OS_DTB_FIELD_REF_NODE,
+  OS_DTB_FIELD_REF_PROVIDER,
+  OS_DTB_FIELD_REF_STORAGE,
+  OS_DTB_FIELD_PTR_OR_NULL
+} os_dtb_field_kind;
+
+typedef struct os_dtb_field_desc
+{
+  const char *name;
+  os_dtb_field_kind kind;
+  uint16_t offset;
+  uint16_t size;
+  const struct os_dtb_field_desc *subfields;
+  uint16_t subfield_count;
+  uint16_t elem_size;
+  uint16_t max_count;
+} os_dtb_field_desc;
+
+typedef struct os_family_entry
+{
+  os_family_kind family;
+  uint32_t family_config_size;
+  uint32_t family_config_align;
+  const os_dtb_field_desc *family_fields;
+  uint16_t family_field_count;
+  uint8_t *dev_pool;
+  uint32_t dev_stride;
+  uint32_t dev_capacity;
+} os_family_entry;
+
+typedef struct os_storage_pool_desc
+{
+  const char *name;
+  const char *memory_domain;
+  uint8_t *buffer;
+  uint32_t bytes;
+  uint32_t align;
+  uint64_t master_mask;
+} os_storage_pool_desc;
+
+typedef struct os_driver_entry
+{
   const char *compatible;
-  const os_device_resource *resources;
+  const os_driver *driver;
+  const os_dtb_field_desc *hw_fields;
+  uint16_t hw_field_count;
+} os_driver_entry;
+
+typedef struct os_provider_entry
+{
+  const char *symbol;
+  const os_provider *provider;
+  const os_dtb_field_desc *cfg_fields;
+  uint16_t cfg_field_count;
+} os_provider_entry;
+
+typedef enum os_device_state
+{
+  OS_DEVICE_STATE_UNPROBED = 0u,
+  OS_DEVICE_STATE_READY    = 1u,
+  OS_DEVICE_STATE_FAILED   = 2u
+} os_device_state;
+
+typedef struct os_device_desc
+{
+  const char *name;
+  const char *compatible;
+  os_family_kind family;
+  os_init_level init_level;
+  os_device_state state;
+  const struct os_device_desc *parent;
+  const os_driver *driver;
+  const os_resource *resources;
   uint32_t resource_count;
-  const void *hw_config;
-  const void *family_config;
-} os_device_boot_desc;
+  uint8_t *hw_config;
+  uint8_t *family_config;
+  uint8_t *runtime;
+} os_device_desc;
+
+typedef struct os_alias_entry
+{
+  const char *alias;
+  os_family_kind family;
+  bool optional;
+  const os_device_desc *target;
+} os_alias_entry;
 
 typedef struct os_platform_boot_desc
 {
-  const char *board_name;
-  os_device_id console_device_id;
-  const os_device_boot_desc *devices;
-  uint32_t device_count;
+  const os_driver_entry *drivers;
+  uint32_t driver_count;
+  const os_provider_entry *providers;
+  uint32_t provider_count;
+  const os_family_entry *families;
+  uint32_t family_count;
+  const os_storage_pool_desc *storage_pools;
+  uint32_t storage_pool_count;
+  const os_memory_window *memory_windows;
+  uint32_t memory_window_count;
+  os_device_desc *devices;
+  uint32_t device_capacity;
+  os_resource *resource_pool;
+  uint32_t resource_capacity;
+  uint8_t *config_arena;
+  uint32_t config_arena_bytes;
+  os_alias_entry *aliases;
+  uint32_t alias_count;
+  const uint8_t *default_dtb;
+  uint32_t default_dtb_size;
+  uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES];
 } os_platform_boot_desc;
 
 extern const os_platform_boot_desc g_os_platform_boot_desc;
 
-os_result os_platform_boot(const os_platform_boot_desc *desc,
-                           os_deadline deadline);
-const os_platform_boot_desc *os_platform_boot_current(void);
-const os_device_boot_desc *os_platform_find_device(os_device_id device_id);
+bool os_dtb_early_header_valid(const uint8_t *blob,
+                               uint32_t max_bytes,
+                               const uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES]);
+
+bool os_dtb_early_header_check(const uint8_t *blob,
+                               uint32_t max_bytes,
+                               const uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES],
+                               uint32_t *out_boot_flags);
+
+os_result os_platform_boot(const uint8_t *blob,
+                           uint32_t blob_bytes,
+                           const os_platform_boot_desc *boot_desc);
+
+void os_platform_note_boot_flags(uint32_t flags);
+uint32_t os_platform_get_boot_flags(void);
+const char *os_platform_board_name(void);
+uint64_t os_platform_system_clock_hz(void);
+const os_platform_boot_desc *os_platform_current_boot_desc(void);
+uint32_t os_platform_device_count(void);
+const os_device_desc *os_platform_device_at(uint32_t index);
+const os_device_desc *os_platform_find_by_name(const char *name);
+const os_device_desc *os_platform_chosen_console(void);
+const char *os_platform_last_boot_error(void);
+
+os_result os_platform_resolve_alias(const char *alias_name,
+                                    bool optional,
+                                    os_family_kind expected_family,
+                                    const os_device_desc **out_dev);
+os_result os_platform_resolve_path(const char *path,
+                                   os_family_kind expected_family,
+                                   const os_device_desc **out_dev);
+
+/* Device resource helpers */
+
+os_result os_device_clock_enable(const os_device_desc *dev);
+void os_device_clock_disable(const os_device_desc *dev);
+os_result os_device_clock_rate_hz(const os_device_desc *dev,
+                                  uint32_t index,
+                                  uint64_t *out_hz);
+os_result os_device_pin_apply(const os_device_desc *dev);
+void os_device_pin_release(const os_device_desc *dev);
+os_result os_device_irq_attach(const os_device_desc *dev,
+                               uint32_t index,
+                               os_irq_listener *listener);
+os_result os_device_irq_enable(const os_device_desc *dev);
+void os_device_irq_disable(const os_device_desc *dev);
+os_result os_device_dma_reserve(const os_device_desc *dev);
+void os_device_dma_release(const os_device_desc *dev);
+os_result os_device_dma_token(const os_device_desc *dev,
+                              uint32_t index,
+                              os_dma_token *out_token);
 
 #ifdef __cplusplus
 }

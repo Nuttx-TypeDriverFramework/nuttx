@@ -303,6 +303,10 @@ public static partial class SidecarIndex
         add("nuttx/drivers/pipes/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Pipes.PipesMenu>.Define);
         add("nuttx/drivers/syslog/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Syslog.SyslogMenu>.Define);
         add("nuttx/drivers/typed/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.TypedMenu>.Define);
+        add("nuttx/drivers/typed/console/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Console.ConsoleMenu>.Define);
+        add("nuttx/drivers/typed/mtd/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Mtd.MtdMenu>.Define);
+        add("nuttx/drivers/typed/spi/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Spi.SpiMenu>.Define);
+        add("nuttx/drivers/typed/uart/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Uart.UartMenu>.Define);
         add("nuttx/drivers/usrsock/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Usrsock.UsrsockMenu>.Define);
         add("nuttx/dummy/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Nuttx.Dummy.DummyMenu>.Define);
         add("nuttx/fs/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Nuttx.Fs.FsMenu>.Define);

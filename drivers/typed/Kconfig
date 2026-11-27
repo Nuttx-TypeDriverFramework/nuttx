@@ -3,5 +3,17 @@ config TYPED_DRIVER_FRAMEWORK
 	depends on BUILD_FLAT
 	default n
 	help
-	  Build the generated-profile typed device registry, session and
-	  request runtime. A product profile must be generated before build.
+	  Build the v2 typed device and driver framework runtime.
+
+if TYPED_DRIVER_FRAMEWORK
+
+config OS_DMA
+	bool
+	default n
+
+source "drivers/typed/uart/Kconfig"
+source "drivers/typed/spi/Kconfig"
+source "drivers/typed/mtd/Kconfig"
+source "drivers/typed/console/Kconfig"
+
+endif # TYPED_DRIVER_FRAMEWORK

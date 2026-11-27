@@ -9,65 +9,74 @@
 extern "C" {
 #endif
 
-typedef uint64_t os_device_id;
-typedef uint64_t os_request_id;
-typedef uint64_t os_session_id;
-typedef uint32_t os_family_id;
-
 /* Canonical status codes */
 
-#define OS_OK                   0u
-#define OS_PENDING              1u
-#define OS_BUSY                 2u
-#define OS_NO_MEMORY            3u
-#define OS_INVALID_ARGUMENT     4u
-#define OS_NOT_FOUND            5u
-#define OS_TYPE_MISMATCH        6u
-#define OS_ALREADY_EXISTS       7u
-#define OS_PERMISSION_DENIED    8u
-#define OS_UNSUPPORTED          9u
-#define OS_TIMEOUT              10u
-#define OS_CANCELLED            11u
-#define OS_IO_ERROR             12u
-#define OS_UNAVAILABLE          13u
-#define OS_CONFIG_CONFLICT      14u
-#define OS_INVALID_CONTEXT      15u
-#define OS_PARTIAL_FAILURE      16u
-#define OS_DEPENDENCY_FAILED    17u
+typedef enum os_status_code
+{
+  OS_OK                 = 0u,
+  OS_PENDING            = 1u,
+  OS_BUSY               = 2u,
+  OS_NO_MEMORY          = 3u,
+  OS_INVALID_ARGUMENT   = 4u,
+  OS_NOT_FOUND          = 5u,
+  OS_TYPE_MISMATCH      = 6u,
+  OS_ALREADY_EXISTS     = 7u,
+  OS_PERMISSION_DENIED  = 8u,
+  OS_UNSUPPORTED        = 9u,
+  OS_TIMEOUT            = 10u,
+  OS_CANCELLED          = 11u,
+  OS_IO_ERROR           = 12u,
+  OS_UNAVAILABLE        = 13u,
+  OS_CONFIG_CONFLICT    = 14u,
+  OS_INVALID_CONTEXT    = 15u,
+  OS_PARTIAL_FAILURE    = 16u,
+  OS_DEPENDENCY_FAILED  = 17u,
+  OS_DMA_UNREACHABLE    = 18u,
+  OS_ALIGNMENT_ERROR    = 19u
+} os_status_code;
 
 /* Error / diagnostic domains */
 
-#define OS_DOMAIN_CORE          1u
-#define OS_DOMAIN_CAN           2u
-#define OS_DOMAIN_SPI           3u
-#define OS_DOMAIN_I2C           4u
-#define OS_DOMAIN_UART          5u
-#define OS_DOMAIN_GPIO          6u
-#define OS_DOMAIN_TIMER         7u
-#define OS_DOMAIN_PWM           8u
-#define OS_DOMAIN_ADC           9u
-#define OS_DOMAIN_DAC           10u
-#define OS_DOMAIN_STORAGE       11u
-#define OS_DOMAIN_NET           12u
-#define OS_DOMAIN_USB           13u
-#define OS_DOMAIN_RTC           14u
-#define OS_DOMAIN_WDT           15u
-#define OS_DOMAIN_CRC           16u
-#define OS_DOMAIN_MEMORY        17u
-#define OS_DOMAIN_PLATFORM      18u
+typedef enum os_error_domain
+{
+  OS_DOMAIN_CORE     = 1u,
+  OS_DOMAIN_CAN      = 2u,
+  OS_DOMAIN_SPI      = 3u,
+  OS_DOMAIN_I2C      = 4u,
+  OS_DOMAIN_UART     = 5u,
+  OS_DOMAIN_GPIO     = 6u,
+  OS_DOMAIN_TIMER    = 7u,
+  OS_DOMAIN_PWM      = 8u,
+  OS_DOMAIN_ADC      = 9u,
+  OS_DOMAIN_DAC      = 10u,
+  OS_DOMAIN_STORAGE  = 11u,
+  OS_DOMAIN_NET      = 12u,
+  OS_DOMAIN_USB      = 13u,
+  OS_DOMAIN_RTC      = 14u,
+  OS_DOMAIN_WDT      = 15u,
+  OS_DOMAIN_CRC      = 16u,
+  OS_DOMAIN_MEMORY   = 17u,
+  OS_DOMAIN_PLATFORM = 18u
+} os_error_domain;
 
-/* Completion & submission flags */
+typedef enum os_init_level
+{
+  OS_INIT_LEVEL_SOC_CORE   = 10u,
+  OS_INIT_LEVEL_SOC_INFRA  = 20u,
+  OS_INIT_LEVEL_BUS        = 30u,
+  OS_INIT_LEVEL_EXTERNAL   = 40u,
+  OS_INIT_LEVEL_FILESYSTEM = 50u,
+  OS_INIT_LEVEL_SERVICE    = 60u
+} os_init_level;
 
-#define OS_RESULT_PARTIAL           1u
-#define OS_RESULT_BUFFER_RETAINED   2u
-#define OS_RESULT_CONTEXT_RETAINED  4u
-
-#define OS_BUFFER_BORROW            0u
-#define OS_BUFFER_COPY_TX           1u
-
-/* Session open flags */
-
-#define OS_OPEN_CONFIG_OWNER        1u
+typedef enum os_family_kind
+{
+  OS_FAMILY_NONE = 0u,
+  OS_FAMILY_UART = 1u,
+  OS_FAMILY_SPI  = 2u,
+  OS_FAMILY_I2C  = 3u,
+  OS_FAMILY_MTD  = 4u
+} os_family_kind;
 
 typedef struct os_result
 {
@@ -100,41 +109,10 @@ typedef struct os_deadline
 #define OS_DEADLINE_MS(ms) \
   ((os_deadline){ os_typed_now_ns() + (uint64_t)(ms) * UINT64_C(1000000) })
 
-typedef struct os_interface_id
-{
-  uint8_t bytes[16];
-} os_interface_id;
+/* Type-checked intrusive container recovery without GNU typeof */
 
-typedef struct os_device_open_options
-{
-  os_deadline deadline;
-  uint32_t flags;
-} os_device_open_options;
-
-typedef struct os_submit_options
-{
-  os_deadline deadline;
-  uint32_t buffer_policy;
-  uint32_t flags;
-} os_submit_options;
-
-typedef struct os_completion_header
-{
-  os_request_id request_id;
-  os_result result;
-} os_completion_header;
-
-typedef struct os_request_result
-{
-  os_completion_header completion;
-  uint32_t family_operation;
-} os_request_result;
-
-typedef struct os_request os_request;
-typedef struct os_subscription os_subscription;
-typedef struct os_unknown os_unknown;
-
-/* Monotonic nanosecond clock helper */
+#define OS_CONTAINER_OF(ptr, type, member) \
+  ((type *)((uintptr_t)(1 ? (ptr) : &((type *)0)->member) - offsetof(type, member)))
 
 uint64_t os_typed_now_ns(void);
 

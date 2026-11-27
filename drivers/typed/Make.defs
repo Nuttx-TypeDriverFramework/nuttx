@@ -2,23 +2,24 @@ ifeq ($(CONFIG_TYPED_DRIVER_FRAMEWORK),y)
 
 CFLAGS += ${INCDIR_PREFIX}$(TOPDIR)
 
-CSRCS += typed/core/device_registry.c
-CSRCS += typed/core/namespace_enum.c
-CSRCS += typed/core/request.c
-CSRCS += typed/core/session.c
-CSRCS += typed/core/workers.c
+CSRCS += typed/core/core.c
+CSRCS += typed/platform/dtb_decode.c
 CSRCS += typed/platform/boot.c
-CSRCS += typed/platform/vfs_mount.c
-CSRCS += typed/providers/provider.c
 
 ifeq ($(CONFIG_OS_DMA),y)
 CSRCS += typed/platform/dma.c
 endif
 
 ifeq ($(CONFIG_OS_UART),y)
-CSRCS += typed/uart/uart_core.c
-CSRCS += typed/uart/uart_rx.c
-CSRCS += typed/uart/uart_tx.c
+CSRCS += typed/uart/uart.c
+endif
+
+ifeq ($(CONFIG_OS_SPI),y)
+CSRCS += typed/spi/spi.c
+endif
+
+ifeq ($(CONFIG_OS_MTD),y)
+CSRCS += typed/mtd/mtd.c
 endif
 
 ifneq ($(CONFIG_DEV_CONSOLE)$(CONFIG_OS_CONSOLE),)

@@ -87,6 +87,9 @@ function(nuttx_module_load_native)
     endif()
     set(_native "${${_prefix}NATIVE_TARGET}")
     if(NOT TARGET "${_native}")
+      if("${${_prefix}KIND}" STREQUAL "DRIVER")
+        continue()
+      endif()
       if(_source STREQUAL NUTTX_MODULE_SOC_SOURCE_ROOT OR
          _source STREQUAL NUTTX_MODULE_BOARD_DIR)
         message(FATAL_ERROR
@@ -187,16 +190,19 @@ function(nuttx_module_load_native)
     message(FATAL_ERROR "NuttxSDK GENERATED_DIR is not pinned")
   endif()
   get_filename_component(_generated "${NUTTX_SELECTED_GENERATED_DIR}" REALPATH)
-  set(_description "${_generated}/platform_description.c")
-  set(_profile_header "${_generated}/product_profile.h")
-  foreach(_required IN ITEMS "${_description}" "${_profile_header}")
+  set(_typed_firmware "${_generated}/typed_firmware.c")
+  set(_devices_header "${_generated}/devices.h")
+  set(_fingerprint_header "${_generated}/firmware_fingerprint.h")
+  set(_firmware_layout "${_generated}/firmware_layout.ld")
+  set(_board_dtb "${_generated}/board.dtb")
+  foreach(_required IN ITEMS "${_typed_firmware}" "${_devices_header}" "${_fingerprint_header}" "${_firmware_layout}" "${_board_dtb}")
     if(NOT EXISTS "${_required}")
-      message(FATAL_ERROR "NuttxSDK generated C/H artifact is missing: ${_required}")
+      message(FATAL_ERROR "NuttxSDK generated typed artifact is missing: ${_required}")
     endif()
   endforeach()
   file(GLOB _all_generated_headers "${_generated}/*.h")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${_description}" "${_profile_header}" ${_all_generated_headers})
+    "${_typed_firmware}" "${_devices_header}" "${_fingerprint_header}" "${_firmware_layout}" "${_board_dtb}" ${_all_generated_headers})
 
   if(NUTTX_HARDWARE_CMSIS_PART_DEFINE)
     if(TARGET arch)
@@ -208,16 +214,30 @@ function(nuttx_module_load_native)
   endif()
 
   # Gate 4 Enforcement: out-of-tree modules and generated platform tables
-  # receive ONLY public NuttX/Typed SDK headers and authorized chip/board
+  # receive ONLY public NuttX/Typed SDK headers and authorized chip/board/driver
   # public headers — never private ${NUTTX_DIR}, drivers/, or fs/!
+  set(_extra_driver_includes "")
+  math(EXPR _inc_last "${NUTTX_SELECTED_COUNT}-1")
+  foreach(_i RANGE 0 ${_inc_last})
+    foreach(_cand_inc "${NUTTX_SELECTED_${_i}_SOURCE_DIR}/native/include"
+                      "${NUTTX_SELECTED_${_i}_SOURCE_DIR}/include")
+      if(IS_DIRECTORY "${_cand_inc}")
+        list(APPEND _extra_driver_includes "${_cand_inc}")
+      endif()
+    endforeach()
+  endforeach()
+  list(REMOVE_DUPLICATES _extra_driver_includes)
+
   target_include_directories(nuttx_build_config INTERFACE
     "${NUTTX_MODULE_BOARD_DIR}/native/include"
-    "${NUTTX_MODULE_SOC_INCLUDE_ROOT}")
+    "${NUTTX_MODULE_SOC_INCLUDE_ROOT}"
+    ${_extra_driver_includes})
   set(_public_module_includes
     "${CMAKE_BINARY_DIR}/include"
     "${NUTTX_DIR}/include"
     "${NUTTX_MODULE_BOARD_DIR}/native/include"
-    "${NUTTX_MODULE_SOC_INCLUDE_ROOT}")
+    "${NUTTX_MODULE_SOC_INCLUDE_ROOT}"
+    ${_extra_driver_includes})
   foreach(_compiled_owner IN ITEMS arch board nuttx ${_selected_native_targets})
     if(TARGET "${_compiled_owner}")
       target_include_directories("${_compiled_owner}" PRIVATE ${_public_module_includes})
@@ -226,39 +246,17 @@ function(nuttx_module_load_native)
   if(TARGET drivers)
     target_include_directories(drivers PRIVATE
       "${CMAKE_BINARY_DIR}/include"
-      "${NUTTX_DIR}/include"
-      "${NUTTX_DIR}/fs")
+      "${NUTTX_DIR}/include")
   endif()
   if(TARGET arch)
-    target_sources(arch PRIVATE "${_description}")
-    set_source_files_properties("${_description}" TARGET_DIRECTORY arch PROPERTIES
+    target_sources(arch PRIVATE "${_typed_firmware}")
+    set_source_files_properties("${_typed_firmware}" TARGET_DIRECTORY arch PROPERTIES
       COMPILE_OPTIONS "-Wall;-Wextra;-Werror")
   endif()
 
-  # Force static-archive extraction of platform_description.c and all
-  # self-registered OS_SYS_INIT / OS_DRIVER_DEFINE descriptors.
-  set(_auto_reg_sources ${_selected_native_sources})
-  if(TARGET drivers)
-    _nuttx_module_target_sources(_drv_sources _drv_unknown drivers)
-    list(APPEND _auto_reg_sources ${_drv_sources})
-  endif()
-  list(REMOVE_DUPLICATES _auto_reg_sources)
-  set(_auto_reg_link_opts "-Wl,-u,g_os_platform_boot_desc")
-  foreach(_src IN LISTS _auto_reg_sources)
-    if(EXISTS "${_src}" AND _src MATCHES "\\.[cC]$")
-      file(STRINGS "${_src}" _reg_lines
-           REGEX "^[ \t]*OS_(SYS_INIT|DRIVER_DEFINE)[ \t]*\\([ \t]*[A-Za-z_][A-Za-z0-9_]*")
-      foreach(_line IN LISTS _reg_lines)
-        if(_line MATCHES "^[ \t]*OS_SYS_INIT[ \t]*\\([ \t]*([A-Za-z_][A-Za-z0-9_]*)")
-          list(APPEND _auto_reg_link_opts "-Wl,-u,__os_init_entry_${CMAKE_MATCH_1}")
-        elseif(_line MATCHES "^[ \t]*OS_DRIVER_DEFINE[ \t]*\\([ \t]*([A-Za-z_][A-Za-z0-9_]*)")
-          list(APPEND _auto_reg_link_opts "-Wl,-u,__os_driver_desc_${CMAKE_MATCH_1}")
-        endif()
-      endforeach()
-    endif()
-  endforeach()
-  if(_auto_reg_link_opts)
-    list(REMOVE_DUPLICATES _auto_reg_link_opts)
-    target_link_options(nuttx PRIVATE ${_auto_reg_link_opts})
-  endif()
+  # Force static-archive extraction of g_os_platform_boot_desc from typed_firmware.c
+  # and expose generated firmware_layout.ld to the board linker script.
+  target_link_options(nuttx PRIVATE
+    "-L${CMAKE_BINARY_DIR}/include/generated/typed"
+    "-Wl,-u,g_os_platform_boot_desc")
 endfunction()

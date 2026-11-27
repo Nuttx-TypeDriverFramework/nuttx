@@ -201,5 +201,5 @@ flowchart TB
 | 1 | 本总纲 | 产品定义、原则、边界、试金石 |
 | 2 | [v2 需求规格](v2-requirements.md) | 规范性需求、接口、工作包与验收标准 |
 | 3 | [nuttx/AGENTS.md](../../../AGENTS.md) | 日常工程约定与审阅验收纪律 |
+| 4 | [架构概要](ARCHITECTURE-OVERVIEW.md)、[公开 API 索引](API-INDEX.md) 与 [ADR 决策记录](README.md) | 运行机制速览、自动生成的真实头文件符号清单及关键架构与演进决策（`ADR-001` 至 `ADR-005`） |
 | 背景 | [设计与实现问题审阅报告](design-and-implementation-review.md) | 问题诊断与设计推导 |
-| 历史 | [architecture-review.md](architecture-review.md) 及其余专题文档 | 已被 v2 取代，仅供查阅；与上述文档冲突时一律无效，将在 WP10 中清理 |

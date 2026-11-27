@@ -1,0 +1,897 @@
+#:project ../Hardware/CSConfig.Hardware.csproj
+#:project ../Codegen/CSConfig.Codegen.csproj
+#:project ../Hosts/NuttX/CSConfig.NuttX.csproj
+#:project ../../../../modules/ST/soc/stm32/h7/host/Stm32H7Host.csproj
+#:property PublishAot=false
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using CSConfig.Codegen;
+using CSConfig.Hardware;
+using CSConfig.NuttX;
+using CSConfig.NuttX.Families;
+using ST.STM32.STM32H7;
+using ST.STM32.STM32H7.Host;
+using ST.STM32.STM32H7.STM32H723;
+
+string repoRoot = ResolveRepoRoot(args);
+string? cliDllOverride = ReadArgOption(args, "--cli-dll");
+string? roundtripExeOverride = ReadArgOption(args, "--roundtrip-exe");
+
+var work = Directory.CreateTempSubdirectory("csconfig-codegen-checks-");
+try
+{
+    TestCValueEmitter();
+    TestIncludeCollector();
+    TestIntelHexWriter();
+    TestArtifactStagingAndDeterminism(work.FullName);
+    TestTwoStageDtbWriterValidation();
+    TestUartFamilyConfigClangCompile(repoRoot, work.FullName);
+
+    string cliDll = cliDllOverride ?? BuildCliDll(repoRoot, work.FullName);
+    string roundtripExe = roundtripExeOverride ?? BuildRoundtripExe(repoRoot, work.FullName);
+
+    // Run typed_dtb_roundtrip self-test mode (argc == 1)
+    var (selfRc, selfOut, selfErr) = RunProcess(roundtripExe, []);
+    Assert(selfRc == 0 && selfOut.Contains("PASS", StringComparison.Ordinal),
+        $"typed_dtb_roundtrip self-test failed (rc={selfRc}): {selfOut}\n{selfErr}");
+
+    TestRealBoardDtbRoundtrip(repoRoot, work.FullName, cliDll, roundtripExe);
+    TestMultiDeviceTopologyDtbRoundtrip(work.FullName, cliDll, roundtripExe);
+
+    Console.WriteLine("All CodegenChecks (§8.1 Tests 1 & 3) passed.");
+    return 0;
+}
+finally
+{
+    work.Delete(recursive: true);
+}
+
+static void Assert(bool condition, string message)
+{
+    if (!condition)
+        throw new InvalidOperationException("Assertion failed: " + message);
+}
+
+static void AssertThrows<TException>(Action action, string message) where TException : Exception
+{
+    try
+    {
+        action();
+    }
+    catch (TException)
+    {
+        return;
+    }
+    throw new InvalidOperationException("Expected exception not thrown: " + message);
+}
+
+static string ResolveRepoRoot(string[] argv)
+{
+    for (int i = 0; i < argv.Length; i++)
+    {
+        if (!argv[i].StartsWith("--", StringComparison.Ordinal) &&
+            Directory.Exists(Path.Combine(argv[i], "modules")) &&
+            Directory.Exists(Path.Combine(argv[i], "nuttx")))
+        {
+            return Path.GetFullPath(argv[i]);
+        }
+    }
+
+    string candidate = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+    if (Directory.Exists(Path.Combine(candidate, "modules")) && Directory.Exists(Path.Combine(candidate, "nuttx")))
+        return candidate;
+
+    candidate = Directory.GetCurrentDirectory();
+    if (Directory.Exists(Path.Combine(candidate, "modules")) && Directory.Exists(Path.Combine(candidate, "nuttx")))
+        return candidate;
+
+    throw new DirectoryNotFoundException("Could not locate repository root containing 'nuttx' and 'modules'.");
+}
+
+static string? ReadArgOption(string[] argv, string name)
+{
+    for (int i = 0; i + 1 < argv.Length; i++)
+    {
+        if (string.Equals(argv[i], name, StringComparison.Ordinal))
+            return Path.GetFullPath(argv[i + 1]);
+    }
+    return null;
+}
+
+static void TestCValueEmitter()
+{
+    // All 12 CIntKind suffixes & edge values
+    Assert(CValueEmitter.EmitInitializer(new CInt(255, CIntKind.U8)) == "255u", "U8 mismatch.");
+    Assert(CValueEmitter.EmitInitializer(new CInt(unchecked((ulong)-128L), CIntKind.I8)) == "-128", "I8 min mismatch.");
+    Assert(CValueEmitter.EmitInitializer(new CInt(65535, CIntKind.U16)) == "65535u", "U16 mismatch.");
+    Assert(CValueEmitter.EmitInitializer(new CInt(unchecked((ulong)-32768L), CIntKind.I16)) == "-32768", "I16 min mismatch.");
+    Assert(CValueEmitter.EmitInitializer(new CInt(4294967295u, CIntKind.U32)) == "4294967295u", "U32 mismatch.");
+    Assert(CValueEmitter.EmitInitializer(new CInt(unchecked((ulong)int.MinValue), CIntKind.I32)) == "(-2147483647 - 1)", "INT32_MIN mismatch.");
+    Assert(CValueEmitter.EmitInitializer(new CInt(unchecked((ulong)-42L), CIntKind.I32)) == "-42", "I32 negative mismatch.");
+    Assert(CValueEmitter.EmitInitializer(new CInt(ulong.MaxValue, CIntKind.U64)) == "18446744073709551615ULL", "U64 mismatch.");
+    Assert(CValueEmitter.EmitInitializer(new CInt(unchecked((ulong)long.MinValue), CIntKind.I64)) == "(-9223372036854775807LL - 1LL)", "INT64_MIN mismatch.");
+    Assert(CValueEmitter.EmitInitializer(new CInt(4096, CIntKind.Size)) == "4096u", "Size 32-bit mismatch.");
+    Assert(CValueEmitter.EmitInitializer(new CInt(1UL << 40, CIntKind.Size)) == "1099511627776ULL", "Size 64-bit mismatch.");
+    Assert(CValueEmitter.EmitInitializer(new CInt(0x20001000u, CIntKind.UIntPtr)) == "0x20001000u", "UIntPtr 32-bit mismatch.");
+    Assert(CValueEmitter.EmitInitializer(new CInt(0x123456789ABCDEF0UL, CIntKind.UIntPtr)) == "0x123456789abcdef0ULL", "UIntPtr 64-bit mismatch.");
+    Assert(CValueEmitter.EmitInitializer(new CInt(0x40011000u, CIntKind.Hex32)) == "0x40011000u", "Hex32 mismatch.");
+    Assert(CValueEmitter.EmitInitializer(new CInt(0x080E0000UL, CIntKind.Hex64)) == "0x00000000080e0000ULL", "Hex64 mismatch.");
+
+    // Range rejections
+    AssertThrows<InvalidDataException>(() => CValueEmitter.EmitInitializer(new CInt(256, CIntKind.U8)), "U8 overflow must throw.");
+    AssertThrows<InvalidDataException>(() => CValueEmitter.EmitInitializer(new CInt(128, CIntKind.I8)), "I8 overflow must throw.");
+    AssertThrows<InvalidDataException>(() => CValueEmitter.EmitInitializer(new CInt(1UL << 32, CIntKind.U32)), "U32 overflow must throw.");
+    AssertThrows<InvalidDataException>(() => CValueEmitter.EmitInitializer(new CInt(1UL << 31, CIntKind.I32)), "I32 overflow must throw.");
+    AssertThrows<InvalidDataException>(() => CValueEmitter.EmitInitializer(new CInt(1UL << 32, CIntKind.Hex32)), "Hex32 overflow must throw.");
+
+    // CBool & CNull
+    Assert(CValueEmitter.EmitInitializer(new CBool(true)) == "true", "CBool true mismatch.");
+    Assert(CValueEmitter.EmitInitializer(new CBool(false)) == "false", "CBool false mismatch.");
+    Assert(CValueEmitter.EmitInitializer(CNull.Value) == "NULL", "CNull mismatch.");
+
+    // CStr strict UTF-8 octal escaping
+    string escaped = CValueEmitter.EscapeStringLiteral("a\"b\\c?d\ne\rf\tg\0\x1F\x7F中文");
+    Assert(escaped == "\"a\\\"b\\\\c\\?d\\ne\\rf\\tg\\000\\037\\177\\344\\270\\255\\346\\226\\207\"",
+        $"Unexpected CStr escaping: {escaped}");
+    AssertThrows<InvalidDataException>(() => CValueEmitter.EscapeStringLiteral("\uD800"), "Lone surrogate must throw.");
+
+    // CIdent validation
+    Assert(CValueEmitter.EmitInitializer(new CIdent("USART1", "<stm32h7xx_hal.h>")) == "USART1", "Valid CIdent mismatch.");
+    AssertThrows<InvalidDataException>(() => CValueEmitter.EmitInitializer(new CIdent("1bad")), "Leading digit CIdent must throw.");
+    AssertThrows<InvalidDataException>(() => CValueEmitter.EmitInitializer(new CIdent("foo()")), "Function-call CIdent must throw.");
+
+    // CArray (non-empty + empty rejection)
+    var arr = new CArray(new CType("uint32_t", "<stdint.h>"), [new CInt(1, CIntKind.U32), new CInt(2, CIntKind.U32)]);
+    Assert(CValueEmitter.EmitInitializer(arr) == "{\n  1u,\n  2u\n}", "CArray emission mismatch.");
+    AssertThrows<InvalidDataException>(() => CValueEmitter.EmitInitializer(new CArray(new CType("uint32_t", "<stdint.h>"), [])),
+        "Empty CArray must throw.");
+
+    // CStruct (empty { 0 }, designated initializers, duplicate/invalid field rejection)
+    var emptyStruct = new CStruct(new CType("empty_t", "<empty.h>"), []);
+    Assert(CValueEmitter.EmitInitializer(emptyStruct) == "{ 0 }", "Empty CStruct must emit { 0 }.");
+
+    var dev = new TestDevice("uart0");
+    var prov = new TestProvider("stm32h7_rcc", "<arch/chip/stm32h7_variant.h>", ResourceKind.Clock);
+    var storage = new StorageRequest("uart0_rx_ring", 512, 32, "D2_SRAM1");
+    var ctx = new CValueEmitContext
+    {
+        ResolveNodeRef = n => $"&g_dev_{n.Name}",
+        ResolveProviderRef = p => $"&{p.Symbol}.base",
+        ResolveStorageRef = s => s.Name
+    };
+    var fullStruct = new CStruct(
+        new CType("demo_cfg_t", "<demo.h>"),
+        [
+            new CField("peer", new CRefNode(dev)),
+            new CField("clk", new CRefProvider(prov)),
+            new CField("ring", new CRefStorage(storage)),
+            new CField("nested", new CStruct(new CType("sub_t", "<demo.h>"), [new CField("flag", new CBool(true))]))
+        ]);
+    string structC = CValueEmitter.EmitInitializer(fullStruct, ctx);
+    Assert(structC == "{\n  .peer = &g_dev_uart0,\n  .clk = &stm32h7_rcc.base,\n  .ring = uart0_rx_ring,\n  .nested = {\n    .flag = true\n  }\n}",
+        $"Unexpected CStruct emission:\n{structC}");
+    Assert(!structC.Contains('\r') && !structC.Contains("return ", StringComparison.Ordinal),
+        "Generated C initializer must use LF and contain zero function bodies.");
+
+    AssertThrows<InvalidOperationException>(() => CValueEmitter.EmitInitializer(new CRefNode(dev)),
+        "Missing ResolveNodeRef must throw.");
+    AssertThrows<InvalidDataException>(() => CValueEmitter.EmitInitializer(new CStruct(new CType("dup_t", "<d.h>"),
+        [new CField("x", new CInt(1)), new CField("x", new CInt(2))])),
+        "Duplicate CStruct field must throw.");
+}
+
+static void TestIncludeCollector()
+{
+    var collector = new IncludeCollector();
+    collector.Add("  <stdint.h> ");
+    collector.Add("\"local/z.h\"");
+    collector.Add("local/a.h");
+    collector.Add("<stdbool.h>");
+    collector.Add("<stdint.h>"); // duplicate
+    collector.Add((string?)null);
+    collector.Add("   ");
+    collector.Add(new CStruct(new CType("my_t", "<my_hdr.h>"),
+    [
+        new CField("sz", new CInt(4, CIntKind.Size)),
+        new CField("ptr", CNull.Value),
+        new CField("id", new CIdent("FOO", "<foo.h>"))
+    ]));
+
+    string formatted = collector.FormatDirectives();
+    string expected =
+        "#include <foo.h>\n" +
+        "#include <my_hdr.h>\n" +
+        "#include <stdbool.h>\n" +
+        "#include <stddef.h>\n" +
+        "#include <stdint.h>\n" +
+        "#include \"local/a.h\"\n" +
+        "#include \"local/z.h\"\n";
+    Assert(formatted == expected, $"Unexpected IncludeCollector output:\n{formatted}");
+    AssertThrows<InvalidDataException>(() => collector.Add("<unclosed.h"), "Malformed angle include must throw.");
+    AssertThrows<InvalidDataException>(() => collector.Add("bad\nline.h"), "Newline in include must throw.");
+}
+
+static void TestIntelHexWriter()
+{
+    // Span across 64 KiB boundary (0x080EFFF0 .. 0x080F0010, 32 bytes)
+    byte[] payload = Enumerable.Range(0, 37).Select(i => (byte)((i * 37 + 11) & 0xFF)).ToArray();
+    const uint baseAddr = 0x080EFFFCu;
+    string hex = IntelHexWriter.Format(baseAddr, payload);
+
+    Assert(!hex.Contains('\r'), "IntelHexWriter must use LF only.");
+    Assert(hex.EndsWith(":00000001FF\n", StringComparison.Ordinal), "IntelHexWriter must end with EOF record.");
+
+    byte[] parsed = ParseIntelHex(hex, baseAddr, payload.Length);
+    Assert(parsed.SequenceEqual(payload), "Intel HEX decoded bytes did not match input payload.");
+
+    // Verify 64 KiB boundary split produced both 0x080E and 0x080F ELA records
+    Assert(hex.Contains(":02000004080EE4\n", StringComparison.Ordinal), "Missing upper 0x080E ELA record.");
+    Assert(hex.Contains(":02000004080FE3\n", StringComparison.Ordinal), "Missing upper 0x080F ELA record.");
+
+    // Empty payload produces only EOF
+    Assert(IntelHexWriter.Format(0x080E0000u, ReadOnlySpan<byte>.Empty) == ":00000001FF\n",
+        "Empty Intel HEX must contain only EOF record.");
+
+    AssertThrows<ArgumentOutOfRangeException>(() => IntelHexWriter.Format(0xFFFFFFFEu, new byte[4]),
+        "32-bit address wrap must throw.");
+}
+
+static void TestArtifactStagingAndDeterminism(string workDir)
+{
+    string file = Path.Combine(workDir, "staged.c");
+    Assert(ArtifactStaging.WriteIfChanged(file, "const int x = 1;\n"), "Initial write must return true.");
+    DateTime mtime = File.GetLastWriteTimeUtc(file);
+    Thread.Sleep(25);
+    Assert(!ArtifactStaging.WriteIfChanged(file, "const int x = 1;\n"), "Unchanged write must return false.");
+    Assert(File.GetLastWriteTimeUtc(file) == mtime, "Unchanged WriteIfChanged must preserve mtime.");
+    Assert(ArtifactStaging.WriteIfChanged(file, "const int x = 2;\n"), "Changed write must return true.");
+}
+
+static void TestRealBoardDtbRoundtrip(string repoRoot, string workDir, string cliDll, string roundtripExe)
+{
+    string boardManifest = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "module.json");
+    string socManifest = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "module.json");
+    var profile = BoardTreeLoader.Load(boardManifest, socManifest);
+    var platform = profile.MainPlatform;
+
+    byte[] fp = SHA256.HashData(Encoding.UTF8.GetBytes(profile.Fingerprint()));
+    byte[] dtb1 = TwoStageDtbWriter.Write(platform, fp);
+    byte[] dtb2 = TwoStageDtbWriter.Write(platform, fp);
+    Assert(dtb1.SequenceEqual(dtb2), "TwoStageDtbWriter must be byte-deterministic for real H723 board.");
+
+    string hex1 = IntelHexWriter.Format(platform.Firmware.Dtb.Address, dtb1);
+    string hex2 = IntelHexWriter.Format(platform.Firmware.Dtb.Address, dtb2);
+    Assert(hex1 == hex2, "IntelHexWriter must be byte-deterministic.");
+    byte[] hexDecoded = ParseIntelHex(hex1, (uint)platform.Firmware.Dtb.Address, dtb1.Length);
+    Assert(hexDecoded.SequenceEqual(dtb1), "Intel HEX roundtrip mismatch for real H723 board.");
+
+    // Also emit CValue initializers + includes for every H723 device to verify zero function bodies & valid C
+    var collector = new IncludeCollector();
+    foreach (var dev in platform.Devices)
+    {
+        collector.Add(dev, includeStorageHeader: true);
+        string hwC = CValueEmitter.EmitInitializer(dev.HwConfig);
+        string famC = CValueEmitter.EmitInitializer(dev.FamilyConfig, new CValueEmitContext
+        {
+            ResolveStorageRef = s => s.Name
+        });
+        Assert(!hwC.Contains("return ", StringComparison.Ordinal) && !famC.Contains("return ", StringComparison.Ordinal),
+            "Emitted CValue must contain zero function bodies.");
+    }
+    string includes = collector.FormatDirectives();
+    Assert(includes.Contains("#include <nuttx/typed/uart.h>\n", StringComparison.Ordinal) &&
+           includes.Contains("#include <nuttx/typed/backend/uart_storage.h>\n", StringComparison.Ordinal) &&
+           includes.Contains("#include <arch/chip/stm32h7_variant.h>\n", StringComparison.Ordinal),
+        $"Missing expected includes:\n{includes}");
+
+    string dtbPath = Path.Combine(workDir, "ics-stm32h723zg.dtb");
+    File.WriteAllBytes(dtbPath, dtb1);
+
+    VerifyCrossDecoderParity(platform, fp, dtb1, dtbPath, cliDll, roundtripExe);
+    VerifyMalformedRejections(dtb1, workDir, cliDll, roundtripExe);
+}
+
+static void TestMultiDeviceTopologyDtbRoundtrip(string workDir, string cliDll, string roundtripExe)
+{
+    var clkProvider = new TestProvider("stm32h7_rcc", "<arch/chip/stm32h7_variant.h>", ResourceKind.Clock);
+    var dmaProvider = new TestProvider("stm32h7_dma", "<arch/chip/stm32h7_variant.h>", ResourceKind.Dma);
+    var busParent = new TestTopoDevice("spi1", InitLevel.Bus, parent: null, clkProvider, earlyConsoleBlob: BitConverter.GetBytes(0x01020304u));
+    var childDev = new TestTopoDevice("flash0", InitLevel.Bus, parent: busParent, dmaProvider, peerRef: busParent);
+
+    byte[] fp = Enumerable.Range(0, 32).Select(i => (byte)(0x30 + i)).ToArray();
+    var platform = new TestTopoPlatform(
+        "topo-test-board",
+        new TestChip(),
+        new TestEarlyClockPlan([0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04]),
+        [childDev, busParent],
+        [dmaProvider, clkProvider],
+        new Aliases { ["storage"] = "flash0", ["bus"] = "spi1" },
+        new Chosen { Console = "spi1" });
+
+    byte[] dtb = TwoStageDtbWriter.Write(platform, fp);
+    string dtbPath = Path.Combine(workDir, "topo-test.dtb");
+    File.WriteAllBytes(dtbPath, dtb);
+
+    VerifyCrossDecoderParity(platform, fp, dtb, dtbPath, cliDll, roundtripExe);
+}
+
+static void VerifyCrossDecoderParity(
+    IPlatform platform,
+    byte[] expectedFingerprint,
+    byte[] dtbBytes,
+    string dtbPath,
+    string cliDll,
+    string roundtripExe)
+{
+    string directJson = FdtDecoder.DecodeToJson(dtbBytes);
+    var (cliRc, cliOut, cliErr) = RunProcess("dotnet", [cliDll, "decode-dtb", dtbPath]);
+    Assert(cliRc == 0, $"csconfig decode-dtb failed (rc={cliRc}): {cliErr}");
+    Assert(cliOut.Replace("\r\n", "\n") == directJson.Replace("\r\n", "\n"),
+        "csconfig decode-dtb JSON differs from FdtDecoder.DecodeToJson.");
+
+    var (cRc, cOut, cErr) = RunProcess(roundtripExe, [dtbPath]);
+    Assert(cRc == 0, $"typed_dtb_roundtrip failed (rc={cRc}): {cErr}");
+
+    using var csDoc = JsonDocument.Parse(cliOut);
+    using var cDoc = JsonDocument.Parse(cOut);
+    var csRoot = csDoc.RootElement;
+    var cRoot = cDoc.RootElement;
+
+    // 1. earlyHeader exact parity
+    var csEarly = csRoot.GetProperty("earlyHeader");
+    var cEarly = cRoot.GetProperty("earlyHeader");
+    Assert(csEarly.GetProperty("magic").GetString() == "0x5444534f" &&
+           cEarly.GetProperty("magic").GetString() == "0x5444534f", "Early magic parity failed.");
+    Assert(csEarly.GetProperty("formatVersion").GetUInt32() == cEarly.GetProperty("formatVersion").GetUInt32(), "formatVersion parity failed.");
+    Assert(csEarly.GetProperty("headerSize").GetUInt32() == 224u && cEarly.GetProperty("headerSize").GetUInt32() == 224u, "headerSize parity failed.");
+    Assert(csEarly.GetProperty("totalSize").GetUInt32() == (uint)dtbBytes.Length &&
+           cEarly.GetProperty("totalSize").GetUInt32() == (uint)dtbBytes.Length, "totalSize parity failed.");
+    Assert(csEarly.GetProperty("crc32").GetString() == cEarly.GetProperty("crc32").GetString(), "crc32 parity failed.");
+    Assert(csEarly.GetProperty("fdtOffset").GetUInt32() == 224u && cEarly.GetProperty("fdtOffset").GetUInt32() == 224u, "fdtOffset parity failed.");
+    Assert(csEarly.GetProperty("fdtSize").GetUInt32() == cEarly.GetProperty("fdtSize").GetUInt32(), "fdtSize parity failed.");
+    Assert(csEarly.GetProperty("flags").GetUInt32() == cEarly.GetProperty("flags").GetUInt32(), "flags parity failed.");
+    string expectedFpHex = Convert.ToHexStringLower(expectedFingerprint);
+    Assert(csEarly.GetProperty("firmwareFingerprint").GetString() == expectedFpHex &&
+           cEarly.GetProperty("firmwareFingerprint").GetString() == expectedFpHex, "firmwareFingerprint parity failed.");
+
+    var csClkWords = csEarly.GetProperty("clockWords").EnumerateArray().Select(e => e.GetString()).ToArray();
+    var cClkWords = cEarly.GetProperty("clockWords").EnumerateArray().Select(e => e.GetString()).ToArray();
+    Assert(csClkWords.SequenceEqual(cClkWords), "clockWords parity failed.");
+
+    var csConWords = csEarly.GetProperty("consoleWords").EnumerateArray().Select(e => e.GetString()).ToArray();
+    var cConWords = cEarly.GetProperty("consoleWords").EnumerateArray().Select(e => e.GetString()).ToArray();
+    Assert(csConWords.SequenceEqual(cConWords), "consoleWords parity failed.");
+
+    // 2. Inner FDT header parity
+    var csHdr = csRoot.GetProperty("header");
+    var cHdr = cRoot.GetProperty("fdtHeader");
+    foreach (string field in new[] { "magic", "totalSize", "version", "lastCompVersion", "offDtStruct", "sizeDtStruct", "offDtStrings", "sizeDtStrings", "offMemRsvmap" })
+    {
+        Assert(csHdr.GetProperty(field).ToString() == cHdr.GetProperty(field).ToString(),
+            $"FDT header field '{field}' mismatch between C# and C decoders.");
+    }
+
+    // 3. Recursive node & property parity across the entire FDT tree
+    AssertNodeTreeParity(csRoot.GetProperty("root"), cRoot.GetProperty("root"));
+
+    // 4. Semantic parity against original IPlatform
+    var cRootProps = cRoot.GetProperty("root").GetProperty("properties");
+    Assert(cRootProps.GetProperty("board").GetProperty("string").GetString() == platform.BoardName, "C root.board mismatch.");
+    Assert(cRootProps.GetProperty("part").GetProperty("string").GetString() == platform.Chip.Name, "C root.part mismatch.");
+    Assert(cRootProps.GetProperty("architecture").GetProperty("string").GetString() == platform.Chip.Architecture, "C root.architecture mismatch.");
+    Assert(cRootProps.GetProperty("system-clock-hz").GetProperty("u64").GetUInt64() == platform.Clock.SystemClockHz, "C system-clock-hz mismatch.");
+
+    var cNodes = cRoot.GetProperty("root").GetProperty("nodes");
+    if (!string.IsNullOrWhiteSpace(platform.Chosen.Console))
+    {
+        Assert(cNodes.GetProperty("chosen").GetProperty("properties").GetProperty("console").GetProperty("string").GetString() == platform.Chosen.Console,
+            "C chosen.console mismatch.");
+    }
+
+    var cAliasProps = cNodes.GetProperty("aliases").GetProperty("properties");
+    foreach (var (alias, target) in platform.Aliases)
+        Assert(cAliasProps.GetProperty(alias).GetProperty("string").GetString() == target, $"C alias '{alias}' mismatch.");
+
+    var cDevices = cNodes.GetProperty("devices").GetProperty("nodes");
+    Assert(cNodes.GetProperty("devices").GetProperty("properties").GetProperty("count").GetProperty("u32").GetUInt32() == (uint)platform.Devices.Count,
+        "C devices.count mismatch.");
+    foreach (var dev in platform.Devices)
+    {
+        var cDev = cDevices.GetProperty(dev.Name);
+        var cDevProps = cDev.GetProperty("properties");
+        Assert(cDevProps.GetProperty("compatible").GetProperty("string").GetString() == dev.Driver.Compatible, $"C device '{dev.Name}' compatible mismatch.");
+        Assert(cDevProps.GetProperty("family").GetProperty("string").GetString() == dev.Family.Name, $"C device '{dev.Name}' family mismatch.");
+        Assert(cDevProps.GetProperty("driver-symbol").GetProperty("string").GetString() == dev.Driver.Symbol, $"C device '{dev.Name}' driver-symbol mismatch.");
+        Assert(cDevProps.GetProperty("init-level").GetProperty("u32").GetUInt32() == (uint)dev.Level, $"C device '{dev.Name}' init-level mismatch.");
+    }
+}
+
+static void AssertNodeTreeParity(JsonElement csNode, JsonElement cNode)
+{
+    Assert(csNode.GetProperty("name").GetString() == cNode.GetProperty("name").GetString(), "Node name parity failed.");
+    Assert(csNode.GetProperty("path").GetString() == cNode.GetProperty("path").GetString(), "Node path parity failed.");
+
+    var csProps = csNode.GetProperty("properties").EnumerateObject().ToDictionary(p => p.Name, p => p.Value, StringComparer.Ordinal);
+    var cProps = cNode.GetProperty("properties").EnumerateObject().ToDictionary(p => p.Name, p => p.Value, StringComparer.Ordinal);
+    Assert(csProps.Keys.OrderBy(k => k, StringComparer.Ordinal).SequenceEqual(cProps.Keys.OrderBy(k => k, StringComparer.Ordinal)),
+        $"Property keys mismatch at node '{csNode.GetProperty("path").GetString()}'.");
+
+    foreach (var (name, csProp) in csProps)
+    {
+        var cProp = cProps[name];
+        Assert(csProp.GetProperty("length").GetUInt32() == cProp.GetProperty("length").GetUInt32(),
+            $"Property '{name}' length mismatch at '{csNode.GetProperty("path").GetString()}'.");
+
+        string csType = csProp.GetProperty("type").GetString()!;
+        switch (csType)
+        {
+            case "string":
+                Assert(csProp.GetProperty("value").GetString() == cProp.GetProperty("string").GetString(),
+                    $"String property '{name}' mismatch at '{csNode.GetProperty("path").GetString()}'.");
+                break;
+            case "u32":
+                Assert(csProp.GetProperty("value").GetUInt32() == cProp.GetProperty("u32").GetUInt32(),
+                    $"u32 property '{name}' mismatch at '{csNode.GetProperty("path").GetString()}'.");
+                break;
+            case "u64":
+                Assert(csProp.GetProperty("value").GetUInt64() == cProp.GetProperty("u64").GetUInt64(),
+                    $"u64 property '{name}' mismatch at '{csNode.GetProperty("path").GetString()}'.");
+                break;
+            case "empty":
+                Assert(cProp.GetProperty("length").GetUInt32() == 0u, $"empty property '{name}' non-zero length in C.");
+                break;
+            case "cells":
+            case "bytes":
+                Assert(csProp.GetProperty("hex").GetString() == cProp.GetProperty("hex").GetString(),
+                    $"raw bytes property '{name}' hex mismatch.");
+                break;
+        }
+    }
+
+    var csChildren = csNode.GetProperty("nodes").EnumerateObject().ToArray();
+    var cChildren = cNode.GetProperty("nodes").EnumerateObject().ToArray();
+    Assert(csChildren.Select(x => x.Name).SequenceEqual(cChildren.Select(x => x.Name)),
+        $"Child node order/names mismatch at '{csNode.GetProperty("path").GetString()}'.");
+    for (int i = 0; i < csChildren.Length; i++)
+        AssertNodeTreeParity(csChildren[i].Value, cChildren[i].Value);
+}
+
+static void VerifyMalformedRejections(byte[] validDtb, string workDir, string cliDll, string roundtripExe)
+{
+    var cases = new List<(string Label, byte[] Bytes)>
+    {
+        ("truncated-header", validDtb[..128]),
+        ("raw-fdt-only", validDtb[224..]),
+    };
+
+    byte[] badMagic = (byte[])validDtb.Clone();
+    BinaryPrimitives.WriteUInt32LittleEndian(badMagic.AsSpan(0, 4), 0xBAD00001u);
+    cases.Add(("bad-early-magic", badMagic));
+
+    byte[] badCrc = (byte[])validDtb.Clone();
+    badCrc[^1] ^= 0xFF;
+    cases.Add(("bad-crc32", badCrc));
+
+    byte[] badTotalSize = (byte[])validDtb.Clone();
+    BinaryPrimitives.WriteUInt32LittleEndian(badTotalSize.AsSpan(12, 4), (uint)validDtb.Length + 4u);
+    cases.Add(("total-size-mismatch", badTotalSize));
+
+    byte[] overlapStruct = (byte[])validDtb.Clone();
+    uint oldStructSize = BinaryPrimitives.ReadUInt32BigEndian(overlapStruct.AsSpan(224 + 0x24, 4));
+    BinaryPrimitives.WriteUInt32BigEndian(overlapStruct.AsSpan(224 + 0x24, 4), oldStructSize + 4u);
+    BinaryPrimitives.WriteUInt32LittleEndian(overlapStruct.AsSpan(0x10, 4), ComputeTwoStageCrc32(overlapStruct));
+    cases.Add(("overlapping-struct-into-strings", overlapStruct));
+
+    byte[] fp = new byte[TwoStageDtbWriter.FingerprintSize];
+    cases.Add(("trailing-word-after-fdt-end", TwoStageDtbWriter.WrapRawFdt(
+        BuildCustomRawFdt([1u, 0u, 2u, 9u, 0xDEADBEEFu], []), fp)));
+    cases.Add(("slash-in-child-node-name", TwoStageDtbWriter.WrapRawFdt(
+        BuildCustomRawFdt([1u, 0u, 1u, 0x612F6200u, 2u, 2u, 9u], []), fp)));
+    cases.Add(("empty-prop-name", TwoStageDtbWriter.WrapRawFdt(
+        BuildCustomRawFdt([1u, 0u, 3u, 4u, 0u, 7u, 2u, 9u], [0]), fp)));
+
+    foreach (var (label, bytes) in cases)
+    {
+        AssertThrows<InvalidDataException>(() => FdtDecoder.DecodeToJson(bytes), $"FdtDecoder must reject {label}.");
+
+        string badPath = Path.Combine(workDir, $"bad-{label}.dtb");
+        File.WriteAllBytes(badPath, bytes);
+
+        var (cliRc, _, _) = RunProcess("dotnet", [cliDll, "decode-dtb", badPath]);
+        Assert(cliRc != 0, $"csconfig decode-dtb must reject {label}.");
+
+        var (cRc, _, _) = RunProcess(roundtripExe, [badPath]);
+        Assert(cRc != 0, $"typed_dtb_roundtrip must reject {label}.");
+    }
+}
+
+static void TestTwoStageDtbWriterValidation()
+{
+    byte[] fp = Enumerable.Range(0, TwoStageDtbWriter.FingerprintSize).Select(i => (byte)i).ToArray();
+    var baseDev = new TestDevice("uart0");
+
+    var slashAliasPlatform = new TestTopoPlatform(
+        "bad-alias-slash",
+        new TestChip(),
+        new TestEarlyClockPlan([]),
+        [baseDev],
+        [],
+        new Aliases { ["my/alias"] = "uart0" },
+        new Chosen());
+    AssertThrows<InvalidDataException>(() => TwoStageDtbWriter.Write(slashAliasPlatform, fp),
+        "TwoStageDtbWriter must reject alias containing '/'.");
+
+    try
+    {
+        TwoStageDtbWriter.Write(slashAliasPlatform, fp);
+        Assert(false, "Expected OSCFG_TOPOLOGY exception for 'my/alias'.");
+    }
+    catch (InvalidDataException ex)
+    {
+        Assert(ex.Message.Contains("OSCFG_TOPOLOGY:", StringComparison.Ordinal),
+            $"Alias rejection must report OSCFG_TOPOLOGY, got: {ex.Message}");
+    }
+
+    var spaceAliasPlatform = new TestTopoPlatform(
+        "bad-alias-space",
+        new TestChip(),
+        new TestEarlyClockPlan([]),
+        [baseDev],
+        [],
+        new Aliases { ["my alias"] = "uart0" },
+        new Chosen());
+    AssertThrows<InvalidDataException>(() => TwoStageDtbWriter.Write(spaceAliasPlatform, fp),
+        "TwoStageDtbWriter must reject alias containing space.");
+
+    var badIdentDev = new CustomHwConfigDevice("bad_ident_dev", new CStruct(
+        new CType("bad_cfg_t", "<bad.h>"),
+        [new CField("flag", new CIdent("1; system()"))]));
+    var badIdentPlatform = new TestTopoPlatform(
+        "bad-cident",
+        new TestChip(),
+        new TestEarlyClockPlan([]),
+        [badIdentDev],
+        [],
+        new Aliases(),
+        new Chosen());
+    AssertThrows<InvalidDataException>(() => TwoStageDtbWriter.Write(badIdentPlatform, fp),
+        "TwoStageDtbWriter must reject invalid CIdent.");
+
+    var emptyArrayDev = new CustomHwConfigDevice("empty_arr_dev", new CStruct(
+        new CType("bad_cfg_t", "<bad.h>"),
+        [new CField("items", new CArray(new CType("uint32_t", "<stdint.h>"), []))]));
+    var emptyArrayPlatform = new TestTopoPlatform(
+        "empty-carray",
+        new TestChip(),
+        new TestEarlyClockPlan([]),
+        [emptyArrayDev],
+        [],
+        new Aliases(),
+        new Chosen());
+    AssertThrows<InvalidDataException>(() => TwoStageDtbWriter.Write(emptyArrayPlatform, fp),
+        "TwoStageDtbWriter must reject empty CArray.");
+}
+
+static void TestUartFamilyConfigClangCompile(string repoRoot, string workDir)
+{
+    string boardManifest = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "module.json");
+    string socManifest = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "module.json");
+    var profile = BoardTreeLoader.Load(boardManifest, socManifest);
+    var boardUarts = profile.MainPlatform.Devices.OfType<UartNodeBase>().ToArray();
+    Assert(boardUarts.Length > 0, "Expected at least one UartNodeBase on ics-stm32h723zg.");
+
+    var smokeNodes = new List<UartNodeBase>(boardUarts)
+    {
+        new SmokeUartNode("smoke_cr", UartFamily.Line(115200), UartRx.Delimited(128, 4, UartRxDelimiter.Cr)),
+        new SmokeUartNode("smoke_lf", UartFamily.Line(115200, UartParity.Even), UartRx.Delimited(128, 4, UartRxDelimiter.Lf)),
+        new SmokeUartNode("smoke_crlf", UartFamily.Line(9600, UartParity.Odd), UartRx.Delimited(128, 4, UartRxDelimiter.CrLf)),
+    };
+
+    var collector = new IncludeCollector();
+    collector.Add("<nuttx/typed/backend/uart.h>");
+    var storageDecls = new StringBuilder();
+    var cfgDecls = new StringBuilder();
+    var ctx = new CValueEmitContext { ResolveStorageRef = s => s.Name };
+
+    foreach (var dev in smokeNodes)
+    {
+        collector.Add(dev.FamilyConfig);
+        foreach (var st in dev.Storage)
+            storageDecls.Append($"static uint8_t {st.Name}[{st.Bytes}u];\n");
+
+        string famInit = CValueEmitter.EmitInitializer(dev.FamilyConfig, ctx);
+        Assert(famInit.Contains("OS_UART_DELIMITER_", StringComparison.Ordinal),
+            $"Expected OS_UART_DELIMITER_* in emitted FamilyConfig:\n{famInit}");
+        cfgDecls.Append($"const os_uart_family_config_t g_smoke_{dev.Name}_cfg = {famInit};\n");
+    }
+
+    string src = collector.FormatDirectives() + "\n" + storageDecls + "\n" + cfgDecls;
+    string smokeDir = Path.Combine(workDir, "clang-uart-smoke");
+    Directory.CreateDirectory(smokeDir);
+    try
+    {
+        string incDir = Path.Combine(smokeDir, "inc");
+        string srcTyped = Path.Combine(repoRoot, "nuttx", "include", "nuttx", "typed");
+        string dstTyped = Path.Combine(incDir, "nuttx", "typed");
+        Directory.CreateDirectory(dstTyped);
+        foreach (string dir in Directory.GetDirectories(srcTyped, "*", SearchOption.AllDirectories))
+            Directory.CreateDirectory(Path.Combine(dstTyped, Path.GetRelativePath(srcTyped, dir)));
+        foreach (string file in Directory.GetFiles(srcTyped, "*", SearchOption.AllDirectories))
+            File.Copy(file, Path.Combine(dstTyped, Path.GetRelativePath(srcTyped, file)), overwrite: true);
+
+        string cPath = Path.Combine(smokeDir, "uart_family_smoke.c");
+        string oPath = Path.Combine(smokeDir, "uart_family_smoke.o");
+        File.WriteAllText(cPath, src, new UTF8Encoding(false));
+
+        var (rc, stdout, stderr) = RunProcess("clang",
+            ["-c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", incDir, cPath, "-o", oPath]);
+        Assert(rc == 0, $"clang smoke compile of UartNodeBase.FamilyConfig failed (rc={rc}):\n{stdout}\n{stderr}\nSource:\n{src}");
+    }
+    finally
+    {
+        if (Directory.Exists(smokeDir))
+            Directory.Delete(smokeDir, recursive: true);
+    }
+}
+
+static byte[] BuildCustomRawFdt(uint[] structWords, byte[] stringsBlock)
+{
+    uint structBytes = (uint)(structWords.Length * 4);
+    uint stringsBytes = (uint)stringsBlock.Length;
+    const uint rsvOff = 40u;
+    const uint structOff = 56u;
+    uint stringsOff = structOff + structBytes;
+    uint totalSize = stringsOff + stringsBytes;
+    byte[] fdt = new byte[totalSize];
+    var span = fdt.AsSpan();
+    BinaryPrimitives.WriteUInt32BigEndian(span[0x00..0x04], 0xd00dfeed);
+    BinaryPrimitives.WriteUInt32BigEndian(span[0x04..0x08], totalSize);
+    BinaryPrimitives.WriteUInt32BigEndian(span[0x08..0x0C], structOff);
+    BinaryPrimitives.WriteUInt32BigEndian(span[0x0C..0x10], stringsOff);
+    BinaryPrimitives.WriteUInt32BigEndian(span[0x10..0x14], rsvOff);
+    BinaryPrimitives.WriteUInt32BigEndian(span[0x14..0x18], 17u);
+    BinaryPrimitives.WriteUInt32BigEndian(span[0x18..0x1C], 16u);
+    BinaryPrimitives.WriteUInt32BigEndian(span[0x1C..0x20], 0u);
+    BinaryPrimitives.WriteUInt32BigEndian(span[0x20..0x24], stringsBytes);
+    BinaryPrimitives.WriteUInt32BigEndian(span[0x24..0x28], structBytes);
+    for (int i = 0; i < structWords.Length; i++)
+        BinaryPrimitives.WriteUInt32BigEndian(span.Slice((int)structOff + i * 4, 4), structWords[i]);
+    stringsBlock.CopyTo(span[(int)stringsOff..]);
+    return fdt;
+}
+
+static uint ComputeTwoStageCrc32(ReadOnlySpan<byte> image)
+{
+    uint crc = 0xFFFFFFFFu;
+    for (int i = 0; i < image.Length; i++)
+    {
+        byte b = (i >= 16 && i < 20) ? (byte)0 : image[i];
+        crc ^= b;
+        for (int bit = 0; bit < 8; bit++)
+            crc = (crc & 1u) != 0 ? (crc >> 1) ^ 0xEDB88320u : (crc >> 1);
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+static byte[] ParseIntelHex(string hexText, uint expectedBaseAddress, int expectedLength)
+{
+    var result = new byte[expectedLength];
+    var written = new bool[expectedLength];
+    uint upper = 0;
+    bool seenEof = false;
+
+    foreach (string rawLine in hexText.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+    {
+        Assert(rawLine.StartsWith(':'), $"Intel HEX line missing ':' prefix: {rawLine}");
+        byte[] raw = Convert.FromHexString(rawLine.AsSpan(1));
+        Assert(raw.Length >= 5, "Intel HEX record too short.");
+        int sum = 0;
+        foreach (byte b in raw) sum += b;
+        Assert((sum & 0xFF) == 0, $"Intel HEX checksum failure on line: {rawLine}");
+
+        byte len = raw[0];
+        uint offset16 = ((uint)raw[1] << 8) | raw[2];
+        byte type = raw[3];
+        Assert(raw.Length == 5 + len, "Intel HEX record length mismatch.");
+
+        switch (type)
+        {
+            case 0x00:
+            {
+                uint addr = upper | offset16;
+                long rel = (long)addr - expectedBaseAddress;
+                Assert(rel >= 0 && rel + len <= expectedLength, $"Intel HEX data out of range: 0x{addr:x8}");
+                for (int i = 0; i < len; i++)
+                {
+                    result[rel + i] = raw[4 + i];
+                    written[rel + i] = true;
+                }
+                break;
+            }
+            case 0x01:
+                seenEof = true;
+                break;
+            case 0x04:
+                Assert(len == 2, "ELA record must be 2 bytes.");
+                upper = (((uint)raw[4] << 8) | raw[5]) << 16;
+                break;
+            default:
+                throw new InvalidOperationException($"Unexpected Intel HEX record type 0x{type:x2}.");
+        }
+    }
+
+    Assert(seenEof, "Intel HEX missing EOF record.");
+    Assert(written.All(w => w), "Intel HEX did not cover entire payload.");
+    return result;
+}
+
+static string BuildCliDll(string repoRoot, string workDir)
+{
+    string artDir = Path.Combine(workDir, "cli-art");
+    string cliCsproj = Path.Combine(repoRoot, "nuttx", "tools", "CSConfig", "Cli", "CSConfig.Cli.csproj");
+    var (rc, stdout, stderr) = RunProcess("dotnet", ["build", cliCsproj, "-c", "Release", "--artifacts-path", artDir, "--disable-build-servers"]);
+    Assert(rc == 0, $"Building CSConfig.Cli failed:\n{stdout}\n{stderr}");
+    string dll = Path.Combine(artDir, "bin", "CSConfig.Cli", "release", "CSConfig.Cli.dll");
+    Assert(File.Exists(dll), $"CSConfig.Cli.dll not found at {dll}");
+    return dll;
+}
+
+static string BuildRoundtripExe(string repoRoot, string workDir)
+{
+    string testsDir = Path.Combine(repoRoot, "nuttx", "drivers", "typed", "tests");
+    string cBuildDir = Path.Combine(workDir, "c-build");
+    var (cfgRc, cfgOut, cfgErr) = RunProcess("cmake", ["-S", testsDir, "-B", cBuildDir, "-G", "Ninja", "-DCMAKE_C_COMPILER=clang"]);
+    Assert(cfgRc == 0, $"CMake configure failed:\n{cfgOut}\n{cfgErr}");
+    var (bldRc, bldOut, bldErr) = RunProcess("cmake", ["--build", cBuildDir, "--target", "typed_dtb_roundtrip"]);
+    Assert(bldRc == 0, $"CMake build failed:\n{bldOut}\n{bldErr}");
+    string exeName = OperatingSystem.IsWindows() ? "typed_dtb_roundtrip.exe" : "typed_dtb_roundtrip";
+    string exePath = Path.Combine(cBuildDir, exeName);
+    Assert(File.Exists(exePath), $"typed_dtb_roundtrip binary not found at {exePath}");
+    return exePath;
+}
+
+static (int ExitCode, string Stdout, string Stderr) RunProcess(string fileName, IReadOnlyList<string> arguments)
+{
+    var psi = new ProcessStartInfo(fileName)
+    {
+        RedirectStandardOutput = true,
+        RedirectStandardError = true,
+        UseShellExecute = false
+    };
+    foreach (string arg in arguments)
+        psi.ArgumentList.Add(arg);
+
+    using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start '{fileName}'.");
+    string stdout = proc.StandardOutput.ReadToEnd();
+    string stderr = proc.StandardError.ReadToEnd();
+    proc.WaitForExit();
+    return (proc.ExitCode, stdout, stderr);
+}
+
+sealed record TestProvider(string Symbol, string Header, ResourceKind Kind) : IProviderNode;
+
+sealed class TestDevice(string name) : IDeviceNode
+{
+    private static readonly FamilyRef Fam = new("uart", "OS_UART", new CType("os_uart_dev", "<nuttx/typed/backend/uart_storage.h>"), new CType("os_uart_family_config_t", "<nuttx/typed/backend/uart.h>"), "<nuttx/typed/uart.h>", "<nuttx/typed/backend/uart_storage.h>");
+    private static readonly DriverRef Drv = new("test_drv", "test,drv-v1", "<test_drv.h>", "TEST_DRV", Fam);
+    public string Name => name;
+    public IDeviceNode? Parent => null;
+    public FamilyRef Family => Fam;
+    public DriverRef Driver => Drv;
+    public SourceRef Source => new("board.cs", name);
+    public InitLevel Level => InitLevel.Bus;
+    public IEnumerable<ResourceUse> Resources => [];
+    public CValue HwConfig => CNull.Value;
+    public CValue FamilyConfig => CNull.Value;
+    public IEnumerable<StorageRequest> Storage => [];
+    public void Validate(ValidationContext ctx) { }
+}
+
+sealed class TestChip : IChip
+{
+    public string Name => "TopoChipX1";
+    public string Architecture => "arm";
+    public IReadOnlyDictionary<string, string> Identity { get; } = new Dictionary<string, string> { ["ARCH"] = "arm" };
+    public IReadOnlyList<MemoryWindow> MemoryWindows { get; } = [new("SRAM", 0x20000000, 0x20000000, 0x20000, 0x3, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 32)];
+    public IReadOnlyList<IProviderNode> Providers { get; } = [];
+}
+
+sealed class TestEarlyClockPlan(byte[] blob) : IClockPlan
+{
+    public ulong SystemClockHz => 550_000_000;
+    public CValue Config => new CStruct(new CType("test_clk_t", "<test_clk.h>"), [new CField("hz", new CInt(SystemClockHz, CIntKind.U64))]);
+    public byte[]? EncodeEarlyClockBlob() => blob;
+    public void Validate(ValidationContext ctx, IChip chip) { }
+}
+
+sealed class TestTopoDevice(
+    string name,
+    InitLevel level,
+    IDeviceNode? parent,
+    IProviderNode provider,
+    byte[]? earlyConsoleBlob = null,
+    IDeviceNode? peerRef = null) : IDeviceNode
+{
+    private static readonly FamilyRef Fam = new("spi", "OS_SPI", new CType("os_spi_dev", "<spi_s.h>"), new CType("os_spi_cfg_t", "<spi.h>"), "<spi.h>", "<spi_s.h>");
+    private static readonly DriverRef Drv = new("test_spi_drv", "vendor,spi-v1", "<test_spi.h>", "TEST_SPI", Fam);
+    private readonly StorageRequest buf = new($"{name}_buf", 128, 32, "D2_SRAM1");
+
+    public string Name => name;
+    public IDeviceNode? Parent => parent;
+    public FamilyRef Family => Fam;
+    public DriverRef Driver => Drv;
+    public SourceRef Source => new("board.cs", name);
+    public InitLevel Level => level;
+    public IEnumerable<ResourceUse> Resources => [new ResourceUse(provider, new CInt(7, CIntKind.U32), [])];
+    public byte[]? EarlyConsoleBlob => earlyConsoleBlob;
+    public CValue HwConfig => new CStruct(Drv.ConfigType,
+    [
+        new CField("storage", new CRefStorage(buf)),
+        new CField("prov", new CRefProvider(provider)),
+        new CField("peer", peerRef is null ? CNull.Value : new CRefNode(peerRef)),
+        new CField("mode", new CIdent("SPI_MODE_0", "<spi.h>", 0u, CIntKind.U32))
+    ]);
+    public CValue FamilyConfig => new CStruct(Fam.FamilyConfigType, [new CField("max_hz", new CInt(50_000_000, CIntKind.U32))]);
+    public IEnumerable<StorageRequest> Storage => [buf];
+    public void Validate(ValidationContext ctx) { }
+}
+
+sealed class TestTopoPlatform(
+    string boardName,
+    IChip chip,
+    IClockPlan clock,
+    IReadOnlyList<IDeviceNode> devices,
+    IReadOnlyList<IProviderNode> providers,
+    Aliases aliases,
+    Chosen chosen) : IPlatform
+{
+    public string BoardName => boardName;
+    public bool IsDerived => true;
+    public IChip Chip => chip;
+    public IClockPlan Clock => clock;
+    public FirmwareDecl Firmware { get; } = new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+    public IReadOnlyList<IDeviceNode> Devices => devices;
+    public IReadOnlyList<IProviderNode> Providers => providers;
+    public IReadOnlyList<MemoryWindow> MemoryWindows => chip.MemoryWindows;
+    public Aliases Aliases => aliases;
+    public Chosen Chosen => chosen;
+    public IReadOnlyList<DriverRef> IncludedDrivers => devices.Select(d => d.Driver).Distinct().ToArray();
+    public IReadOnlyList<FamilyRef> IncludedFamilies => devices.Select(d => d.Family).Distinct().ToArray();
+    public void Validate(ValidationContext ctx) { }
+}
+
+sealed class CustomHwConfigDevice(string name, CValue hwConfig) : IDeviceNode
+{
+    private static readonly FamilyRef Fam = new("uart", "OS_UART", new CType("os_uart_dev", "<nuttx/typed/backend/uart_storage.h>"), new CType("os_uart_family_config_t", "<nuttx/typed/backend/uart.h>"), "<nuttx/typed/uart.h>", "<nuttx/typed/backend/uart_storage.h>");
+    private static readonly DriverRef Drv = new("test_drv", "test,drv-v1", "<test_drv.h>", "TEST_DRV", Fam);
+    public string Name => name;
+    public IDeviceNode? Parent => null;
+    public FamilyRef Family => Fam;
+    public DriverRef Driver => Drv;
+    public SourceRef Source => new("board.cs", name);
+    public InitLevel Level => InitLevel.Bus;
+    public IEnumerable<ResourceUse> Resources => [];
+    public CValue HwConfig => hwConfig;
+    public CValue FamilyConfig => CNull.Value;
+    public IEnumerable<StorageRequest> Storage => [];
+    public void Validate(ValidationContext ctx) { }
+}
+
+sealed class SmokeUartNode(string name, UartLineConfig line, UartRxMode rxMode)
+    : UartNodeBase(name, line, rxMode)
+{
+    private static readonly DriverRef Drv = new(
+        "smoke_uart_drv",
+        "smoke,uart-v1",
+        "<nuttx/typed/backend/uart.h>",
+        "SMOKE_UART",
+        UartFamily.Ref);
+
+    public override DriverRef Driver => Drv;
+    public override IEnumerable<ResourceUse> Resources => [];
+    public override CValue HwConfig => CNull.Value;
+}

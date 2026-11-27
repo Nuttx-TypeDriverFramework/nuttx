@@ -1,5 +1,5 @@
 using System.Windows;
 
-namespace Nuttx.CSConfig.Wpf;
+namespace CSConfig.Wpf;
 
 public partial class App : Application { }

@@ -4,7 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using CSConfig.Runtime;
 
-namespace Nuttx.CSConfig.Wpf;
+namespace CSConfig.Wpf;
 
 public sealed class ConfigFields : StackPanel
 {

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -10,9 +11,30 @@ public static partial class SidecarIndex
 {
     private sealed record MapEntry(string OriginalSource, string CsDigest, string OriginalDigest, Dictionary<int, int> ByCsLine);
 
+    private static readonly Lazy<string?> RepoRoot = new(() =>
+    {
+        foreach (var attr in typeof(SidecarIndex).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>())
+        {
+            if (attr.Key == "CSConfig.RepoRoot" && !string.IsNullOrWhiteSpace(attr.Value) &&
+                Directory.Exists(Path.Combine(attr.Value, "nuttx")))
+            {
+                return Path.GetFullPath(attr.Value);
+            }
+        }
+
+        for (string? cur = Directory.GetCurrentDirectory(); cur != null; cur = Path.GetDirectoryName(cur))
+        {
+            if (File.Exists(Path.Combine(cur, "nuttx", "CSConfig.cs")))
+                return Path.GetFullPath(cur);
+        }
+
+        return null;
+    });
+
     private static readonly Lazy<Dictionary<string, MapEntry>> Maps = new(() =>
     {
-        string mapFile = Path.Combine(SidecarCatalogLoader.DefaultRepoRoot, "nuttx", "tools", "CSConfig", "Convert", "SidecarSourceMap.json");
+        if (RepoRoot.Value is not { } repoRoot) return [];
+        string mapFile = Path.Combine(repoRoot, "nuttx", "tools", "CSConfig", "Convert", "SidecarSourceMap.json");
         if (!File.Exists(mapFile)) return [];
         using var doc = JsonDocument.Parse(File.ReadAllBytes(mapFile));
         var maps = new Dictionary<string, MapEntry>(StringComparer.Ordinal);
@@ -36,11 +58,14 @@ public static partial class SidecarIndex
 
     internal static bool HasBuildMapping(string key) =>
         DefaultBuildMappings.GetOrAdd(key, static k =>
+            RepoRoot.Value is { } repoRoot &&
             Maps.Value.TryGetValue(k, out var entry) &&
-            Matches(Path.Combine(SidecarCatalogLoader.DefaultRepoRoot, k), entry.CsDigest));
+            Matches(Path.Combine(repoRoot, k), entry.CsDigest));
+
+    static partial void RegisterDefault(Action<string, Action<IMenu>> add);
 
     public static void Register(Action<string, Action<IMenu>> add) =>
-        SidecarCatalogLoader.RegisterDefault(add);
+        RegisterDefault(add);
 
     public static string PhysicalSource(string key) => key;
 

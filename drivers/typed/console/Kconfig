@@ -1,0 +1,6 @@
+config OS_CONSOLE
+	bool "Typed UART /dev/console adapter"
+	depends on OS_UART && DEV_CONSOLE
+	default y
+	help
+	  Bind /dev/console to the chosen typed UART device.

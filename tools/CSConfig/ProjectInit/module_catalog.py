@@ -164,13 +164,14 @@ class Catalog:
             if module.kind == "BOARD" and module != board.module:
                 raise ValueError(f"Dependency graph includes another board: {module.key}")
             visiting.append(module.key)
+            soc_deps = 0
             for dep in module.data["depends"]:
                 target, package, minimum = dep["target"], dep["package"], dep["version"]
                 previous = packages.setdefault(target, package)
                 if previous != package:
                     raise ValueError(f"{target} requested via conflicting CMake packages: {previous}, {package}")
                 candidates = [m for m in self.modules if m.target == target and
-                              (module.kind != "BOARD" or m.kind == "SOC")]
+                              (module.kind != "BOARD" or m.kind != "BOARD")]
                 provider = module.requires.get(target)
                 if provider:
                     candidates = [m for m in candidates if m.package and m.package.id == provider["package"]
@@ -192,6 +193,8 @@ class Catalog:
                     raise ValueError(f"No compatible {label}; available: " +
                                      ", ".join(f"{m.key} {m.version}" for m in candidates))
                 child = _unique(compatible, label)
+                if child.kind == "SOC":
+                    soc_deps += 1
                 # module.json exports target, while the package name comes from CMake.
                 # Source collections can also contain manifests without a built package Config.
                 exports = {m.group(1) for p in child.root.rglob("*.cmake*")
@@ -202,6 +205,8 @@ class Catalog:
                 if exports and package.casefold() not in {p.casefold() for p in exports}:
                     raise ValueError(f"{label}: {child.key} exports {sorted(exports)}")
                 visit(child)
+            if module.kind == "BOARD" and soc_deps != 1:
+                raise ValueError(f"BOARD {module.key} must depend on exactly one SOC, found {soc_deps}")
             visiting.pop()
             done.add(module.key)
             order.append(module)

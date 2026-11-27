@@ -1,0 +1,56 @@
+#ifndef __INCLUDE_NUTTX_TYPED_BACKEND_MTD_H
+#define __INCLUDE_NUTTX_TYPED_BACKEND_MTD_H
+
+#include <nuttx/typed/mtd.h>
+#include <nuttx/typed/platform.h>
+#include <nuttx/typed/types.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct os_mtd_family_config_t
+{
+  uint32_t flags;
+} os_mtd_family_config_t;
+
+typedef struct os_mtd_port os_mtd_port;
+typedef struct os_mtd_backend os_mtd_backend;
+
+typedef struct os_mtd_backend_ops
+{
+  os_result (*open)(os_mtd_backend *hw);
+  void (*close)(os_mtd_backend *hw);
+  void (*abort)(os_mtd_backend *hw);
+  os_result (*get_info)(os_mtd_backend *hw, os_mtd_info *out);
+  os_result (*read)(os_mtd_backend *hw,
+                    uint64_t offset,
+                    uint8_t *buf,
+                    uint32_t len,
+                    os_deadline deadline);
+  os_result (*write)(os_mtd_backend *hw,
+                     uint64_t offset,
+                     const uint8_t *buf,
+                     uint32_t len,
+                     os_deadline deadline);
+  os_result (*erase)(os_mtd_backend *hw,
+                     uint64_t offset,
+                     uint64_t len,
+                     os_deadline deadline);
+} os_mtd_backend_ops;
+
+struct os_mtd_backend
+{
+  const os_mtd_backend_ops *ops;
+};
+
+os_mtd_port *os_mtd_backend_register(const os_device_desc *dev,
+                                    os_mtd_backend *hw);
+void os_mtd_family_reset(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* __INCLUDE_NUTTX_TYPED_BACKEND_MTD_H */

@@ -6,57 +6,39 @@
 
 #include <nuttx/config.h>
 
-#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 
-#include <nuttx/fs/fs.h>
-
-#include "inode/inode.h"
 #include "inode/fs_typed_namespace.h"
-
-/* Provided by drivers/typed/core/device_registry.c when linked. */
-
-extern bool os_typed_registry_path_overlaps(FAR const char *path) weak_function;
 
 bool os_typed_namespace_blocks_vfs_path(FAR const char *path)
 {
-  if (path == NULL || path[0] == '\0' || os_typed_registry_path_overlaps == NULL)
+  if (path == NULL)
     {
       return false;
     }
 
-  return os_typed_registry_path_overlaps(path);
-}
-
-bool os_typed_namespace_vfs_conflicts(FAR const char *path)
-{
-  struct inode_search_s desc;
-  bool conflict = false;
-  int ret;
-
-  if (path == NULL || path[0] != '/')
+  while (*path == '/')
     {
-      return true;
+      path++;
     }
 
-  inode_rlock();
-  SETUP_SEARCH(&desc, path, true);
-  ret = inode_search(&desc);
-  if (ret >= 0)
+  if (path[0] != 'd' || path[1] != 'e' || path[2] != 'v' || path[3] != '/')
     {
-      conflict = true;
-    }
-  else if (ret != -ENOENT)
-    {
-      conflict = true;
-    }
-  else if (desc.parent != NULL && !INODE_IS_PSEUDODIR(desc.parent))
-    {
-      conflict = true;
+      return false;
     }
 
-  RELEASE_SEARCH(&desc);
-  inode_runlock();
-  return conflict;
+  path += 4;
+  while (*path == '/')
+    {
+      path++;
+    }
+
+  if (path[0] != 't' || path[1] != 'y' || path[2] != 'p' ||
+      path[3] != 'e' || path[4] != 'd')
+    {
+      return false;
+    }
+
+  return path[5] == '\0' || path[5] == '/';
 }

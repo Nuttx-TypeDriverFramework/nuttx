@@ -20,9 +20,10 @@ class ProjectInitTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.work = Path(temp.name).resolve()
         self.env = dict(os.environ, CSCONFIG_REGISTRY_ROOT=str(self.work / "registry"))
-        self.options = ["--apps", "NuttX-Apps", "--board", "ics-stm32h723zg", "--config", "typed-base"]
+        self.options = ["--apps", "NuttX-Apps", "--board", "ics-stm32h723zg", "--config", "nsh"]
         self.board = SDK / "modules/ICS"
         self.soc = SDK / "modules/ST"
+        self.driver = SDK / "modules/Winbond"
 
     def cli(self, *args, ok=True, answers=None):
         result = subprocess.run([sys.executable, "-B", str(CLI), *map(str, args)], env=self.env,
@@ -43,6 +44,8 @@ class ProjectInitTest(unittest.TestCase):
         self.assertFalse(product.exists())
         self.cli("register", self.soc)
         self.assertIn("skip", self.cli("register", self.soc))
+        self.assertIn("WinbondW25qxx", self.cli("init", product, "--kernel", "NuttX-ICS", *self.options, ok=False))
+        self.cli("register", self.driver)
         second = self.package(self.work / "other-kernel", NUTTX, id="Other-Kernel")
         (second / "CSConfig.cs").touch()
         self.cli("register", second)
@@ -50,13 +53,13 @@ class ProjectInitTest(unittest.TestCase):
             project = product / kernel
             self.cli("init", project, "--kernel", kernel, *self.options)
             selection = json.loads((project / "csconfig-project.json").read_bytes())
-            self.assertEqual(selection["board"], {"module": "ICS", "name": "ics-stm32h723zg", "config": "typed-base"})
+            self.assertEqual(selection["board"], {"module": "ICS", "name": "ics-stm32h723zg", "config": "nsh"})
             self.assertEqual(selection["kernel"], {"id": kernel, "version": "1.0.0"})
-            self.assertEqual([m["id"] for m in selection["modules"]], ["ST", "ICS"])
+            self.assertEqual([m["id"] for m in selection["modules"]], ["ST", "Winbond", "ICS"])
             output = project / "build/csconfig-inputs.json"
             self.cli("resolve", project, "--output", output)
             inputs = json.loads(output.read_bytes())
-            self.assertEqual([m["key"] for m in inputs["modules"]], ["ST/stm32h7", "ICS/ics-stm32h723zg"])
+            self.assertEqual([m["key"] for m in inputs["modules"]], ["ST/stm32h7", "Winbond/w25qxx", "ICS/ics-stm32h723zg"])
             self.assertEqual(inputs["board"]["module"], "ICS/ics-stm32h723zg")
             self.assertEqual(inputs["project"], {k:v for k,v in selection.items() if k != "formatVersion"})
         self.assertIn("Board", self.cli("init", self.work / "interactive", answers="1\n1\n1\n1\n"))
@@ -117,7 +120,7 @@ class ProjectInitTest(unittest.TestCase):
                         depends=[], socSourceRoot=".", socIncludeRoot=".",
                         deviceTreeRoot="devicetree", archId="arm", chipId="h7")
             (folder / "module.json").write_text(json.dumps(data))
-        self.cli("register", NUTTX, SDK / "apps", self.board, self.soc, self.work / "Vendor")
+        self.cli("register", NUTTX, SDK / "apps", self.board, self.soc, self.driver, self.work / "Vendor")
         product = self.work / "pinned-board"
         self.cli("init", product, "--kernel", "NuttX-ICS", *self.options)
         self.cli("register", self.work / "ST")
@@ -136,17 +139,17 @@ class ProjectInitTest(unittest.TestCase):
         (extra / "module.json").write_text(json.dumps(dict(formatVersion=1, target="Feature::Trace",kind="SERVICE",
             version="1.2.0",sdkAbi=1,sourceDir=".",nativeTarget="Feature::Native",
             depends=[])))
-        self.cli("register", NUTTX, SDK / "apps", board, self.soc, extra)
+        self.cli("register", NUTTX, SDK / "apps", board, self.soc, self.driver, extra)
         product = self.work / "renamed"
         self.cli("init", product, "--kernel", "NuttX-ICS", "--apps", "NuttX-Apps",
-                 "--board", "Demo-H723", "--config", "typed-base", "--feature", "trace")
+                 "--board", "Demo-H723", "--config", "nsh", "--feature", "trace")
         selection = json.loads((product / "csconfig-project.json").read_bytes())
         self.assertEqual(selection["features"], [{"module":"Utilities", "name":"trace"}])
         self.assertEqual(selection["board"]["name"], "Demo-H723")
         self.assertNotIn("NuttxModule::", str(selection))
         output = product / "build/csconfig-inputs.json"
         self.cli("resolve", product, "--output", output)
-        self.assertEqual(json.loads(output.read_bytes())["boardConfig"], "Demo-H723:typed-base")
+        self.assertEqual(json.loads(output.read_bytes())["boardConfig"], "Demo-H723:nsh")
 
 
 if __name__ == "__main__":

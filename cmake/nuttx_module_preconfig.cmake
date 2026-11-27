@@ -92,7 +92,7 @@ foreach(_i RANGE 0 ${_module_last})
 endforeach()
 if(NOT _module_board_count EQUAL 1 OR NOT _module_soc_count EQUAL 1 OR
    NOT _module_board STREQUAL NUTTX_SELECTED_BOARD OR
-   NOT _module_board_deps STREQUAL _module_soc)
+   NOT _module_soc IN_LIST _module_board_deps)
   message(FATAL_ERROR "NuttxSDK selected manifest must contain one BOARD depending on one SOC")
 endif()
 if(NOT NUTTX_MODULE_ARCH_ID MATCHES "^[A-Za-z0-9_-]+$" OR
@@ -106,8 +106,13 @@ if(NUTTX_MODULE_SOC_SOURCE_ROOT STREQUAL
    "${NUTTX_DIR}/arch/${NUTTX_MODULE_ARCH_ID}/src/${NUTTX_MODULE_CHIP_ID}")
   message(FATAL_ERROR "NuttxSDK selected SOC_SOURCE_ROOT still points at the core chip implementation")
 endif()
-configure_file("${NUTTX_SELECTED_GENERATED_DIR}/product_profile.h"
-               "${CMAKE_BINARY_DIR}/include/generated/typed/product_profile.h" COPYONLY)
+foreach(_required_typed_header IN ITEMS devices.h firmware_fingerprint.h)
+  if(NOT EXISTS "${NUTTX_SELECTED_GENERATED_DIR}/${_required_typed_header}")
+    message(FATAL_ERROR "NuttxSDK generated typed header is missing: ${NUTTX_SELECTED_GENERATED_DIR}/${_required_typed_header}")
+  endif()
+  configure_file("${NUTTX_SELECTED_GENERATED_DIR}/${_required_typed_header}"
+                 "${CMAKE_BINARY_DIR}/include/generated/typed/${_required_typed_header}" COPYONLY)
+endforeach()
 file(READ "${_module_board_manifest}" _board_metadata)
 file(READ "${_module_soc_manifest}" _soc_metadata)
 string(JSON _board_header ERROR_VARIABLE _no_board_header GET "${_board_metadata}" boardHeader)
@@ -122,12 +127,17 @@ file(GLOB _generated_typed_headers CONFIGURE_DEPENDS
      "${NUTTX_SELECTED_GENERATED_DIR}/*.h")
 foreach(_generated_header IN LISTS _generated_typed_headers)
   get_filename_component(_generated_header_name "${_generated_header}" NAME)
-  if(NOT _generated_header_name STREQUAL "product_profile.h" AND
+  if(NOT _generated_header_name STREQUAL "devices.h" AND
+     NOT _generated_header_name STREQUAL "firmware_fingerprint.h" AND
      (_no_board_header OR NOT _generated_header_name STREQUAL "${_board_header}"))
     configure_file("${_generated_header}"
                    "${CMAKE_BINARY_DIR}/include/generated/typed/${_generated_header_name}" COPYONLY)
   endif()
 endforeach()
+if(EXISTS "${NUTTX_SELECTED_GENERATED_DIR}/firmware_layout.ld")
+  configure_file("${NUTTX_SELECTED_GENERATED_DIR}/firmware_layout.ld"
+                 "${CMAKE_BINARY_DIR}/include/generated/typed/firmware_layout.ld" COPYONLY)
+endif()
 include("${NUTTX_SELECTED_HARDWARE_CMAKE}")
 set(NUTTX_MODULE_BOARD_ID "${NUTTX_HARDWARE_BOARD}")
 set(_nuttx_part "${NUTTX_HARDWARE_NUTTX_PART}")

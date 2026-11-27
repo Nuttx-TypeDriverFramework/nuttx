@@ -124,7 +124,7 @@ internal sealed class BranchBinder(CSharpCompilation compilation, SyntaxTree tre
         string scope;
         if (roots.Count == 0)
         {
-            // Empty Kconfig groups still appear in the source inventory. Capture their setting read too.
+            // Empty configuration groups still appear in the source inventory. Capture their setting read too.
             if (model.GetEnclosingSymbol(branch.SpanStart) is not IMethodSymbol owner ||
                 EnclosingMenu(branch) == null ||
                 !branch.Condition.DescendantNodesAndSelf().OfType<MemberAccessExpressionSyntax>().Any(read =>

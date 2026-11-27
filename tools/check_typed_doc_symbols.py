@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Verify that code symbols and header paths referenced in v2 docs exist in the workspace."""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import sys
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+DOC_ROOT = REPO_ROOT / "nuttx" / "Documentation" / "design" / "typed-driver-framework"
+
+CODE_DIRS = [
+    REPO_ROOT / "nuttx" / "include" / "nuttx" / "typed",
+    REPO_ROOT / "nuttx" / "drivers" / "typed",
+    REPO_ROOT / "nuttx" / "fs" / "inode",
+    REPO_ROOT / "nuttx" / "tools" / "CSConfig",
+    REPO_ROOT / "modules",
+    REPO_ROOT / "apps" / "testing" / "typed_uart_test",
+]
+
+FORBIDDEN_ACTIVE_V1_SYMBOLS = {
+    "os_unknown",
+    "os_interface_id",
+    "os_request",
+    "os_subscription",
+    "os_uart_rx_lease",
+    "typed_engine",
+    "typed_dispatch",
+    "os_abi_header",
+}
+
+SYMBOL_TOKEN_RE = re.compile(r"^`([^`\n]+)`$")
+IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
+
+
+def build_code_index() -> set[str]:
+    symbols: set[str] = set()
+    exts = {".h", ".c", ".cs", ".ld", ".cmake", ".py", ".json"}
+    for root in CODE_DIRS:
+        if not root.exists():
+            continue
+        for p in root.rglob("*"):
+            if not p.is_file() or p.suffix not in exts:
+                continue
+            if any(part in ("bin", "obj", "__pycache__") for part in p.parts):
+                continue
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            symbols.update(IDENT_RE.findall(text))
+    # Generated symbols emitted by DevicesHeaderEmitter / FirmwareFingerprintEmitter / FirmwareLayoutEmitter
+    symbols.update(
+        {
+            "OS_ALIAS_DEBUG",
+            "OS_ALIAS_MODBUS",
+            "OS_ALIAS_STORAGE",
+            "g_os_alias_debug",
+            "g_os_alias_modbus",
+            "g_os_alias_storage",
+            "OS_FIRMWARE_FINGERPRINT_HEX",
+            "OS_FIRMWARE_FINGERPRINT_BYTES",
+            "g_os_platform_boot_desc",
+            "__os_dtb_start",
+            "__os_dtb_size",
+            "__os_dtb_end",
+        }
+    )
+    return symbols
+
+
+def should_check_symbol(token: str) -> str | None:
+    s = token.strip()
+    if not s or " " in s and not s.startswith("struct "):
+        # Function signature in API-INDEX.md like `os_uart_read(os_uart uart, ...)`
+        m_fn = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(.*\)$", s)
+        if m_fn:
+            return m_fn.group(1)
+        m_struct = re.match(r"^struct\s+([A-Za-z_][A-Za-z0-9_]*)$", s)
+        if m_struct:
+            return m_struct.group(1)
+        return None
+
+    # Header angle-include `<nuttx/typed/uart.h>`
+    if s.startswith("<") and s.endswith(".h>"):
+        return s
+
+    # Macro invocation `OS_DRIVER(...)`
+    m_mac = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(.*\)$", s)
+    if m_mac:
+        return m_mac.group(1)
+
+    # Qualified C# member `BoardDefinition.Firmware`, `W25qxx.Support`
+    if "." in s and "/" not in s and not s.endswith((".c", ".h", ".cs", ".md", ".py", ".ld", ".json", ".hex", ".dtb", ".cmake")):
+        parts = [p.split("<")[0] for p in s.split(".") if p]
+        if parts and all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", p) for p in parts):
+            return parts[-1]
+
+    # C / C# identifier prefixes we own
+    if re.fullmatch(r"(?:os_[a-z0-9_]+|OS_[A-Z0-9_]+|stm32h7_[a-z0-9_]+|STM32H7_[A-Z0-9_]+|w25qxx_[a-z0-9_]+|W25QXX(?:_[A-Z0-9_]+)?|(?:Ics|Stm32H7|W25qxx|Uart|Spi|Mtd|Board|DerivedBoard|Firmware|TwoStageDtb|Fdt|CValue)[A-Za-z0-9_]*)", s):
+        return s
+
+    return None
+
+
+def verify_header_include(inc: str) -> bool:
+    rel = inc[1:-1]
+    candidates = [
+        REPO_ROOT / "nuttx" / "include" / rel,
+        REPO_ROOT / "modules" / "ST" / "soc" / "stm32" / "h7" / "native" / "include" / pathlib.PurePosixPath(rel).name,
+        REPO_ROOT / "modules" / "Winbond" / "devices" / "w25qxx" / "native" / "include" / rel,
+    ]
+    if rel.startswith("generated/typed/"):
+        return pathlib.PurePosixPath(rel).name in {"devices.h", "firmware_fingerprint.h"}
+    return any(c.exists() for c in candidates)
+
+
+def main() -> int:
+    code_symbols = build_code_index()
+    docs = [
+        DOC_ROOT / "ARCHITECTURE-OVERVIEW.md",
+        DOC_ROOT / "API-INDEX.md",
+        DOC_ROOT / "README.md",
+        *sorted((DOC_ROOT / "adr").glob("*.md")),
+    ]
+
+    missing: list[str] = []
+    checked_count = 0
+
+    for doc in docs:
+        if not doc.exists():
+            missing.append(f"{doc.relative_to(REPO_ROOT).as_posix()}: missing document file")
+            continue
+        text = doc.read_text(encoding="utf-8")
+        for m in re.finditer(r"`([^`\n]+)`", text):
+            raw = m.group(1).strip()
+            base_ident = raw.split("(")[0].strip()
+            if base_ident in FORBIDDEN_ACTIVE_V1_SYMBOLS:
+                missing.append(f"{doc.relative_to(REPO_ROOT).as_posix()}: references deleted v1 symbol `{raw}`")
+                continue
+
+            target = should_check_symbol(raw)
+            if target is None:
+                continue
+            checked_count += 1
+            if target.startswith("<") and target.endswith(">"):
+                if not verify_header_include(target):
+                    missing.append(f"{doc.relative_to(REPO_ROOT).as_posix()}: missing header `{target}`")
+            elif target not in code_symbols:
+                missing.append(f"{doc.relative_to(REPO_ROOT).as_posix()}: unknown code symbol `{raw}` (resolved `{target}`)")
+
+    if missing:
+        for err in missing:
+            print("ERROR:", err, file=sys.stderr)
+        return 1
+
+    print(f"OK: Verified {checked_count} code symbol & header references across {len(docs)} v2 documentation files.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,26 +1,35 @@
-#:project ../Runtime/CSConfig.Runtime.csproj
+#:project ../Config/CSConfig.Config.csproj
+#:project ../Hosting/CSConfig.Hosting.csproj
+#:project ../Hosts/NuttX/CSConfig.NuttX.csproj
+using CSConfig.Config;
+using CSConfig.Hosting;
+using CSConfig.NuttX;
 using CSConfig.Runtime;
 
 if (args.Length < 1) throw new ArgumentException("Supply the NuttX source root.");
+var host = new NuttXHostAdapter();
 string nuttxRoot = Path.GetFullPath(args[0]);
 string repoRoot = Path.GetFullPath(Path.Combine(nuttxRoot, ".."));
 string boardManifest = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "module.json");
 string socManifest = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "module.json");
 string boardRoot = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs");
-string baseDefconfig = Path.Combine(boardRoot, "typed-base", "defconfig");
-string dmaDefconfig = Path.Combine(boardRoot, "typed-dma", "defconfig");
+string baseDefconfig = Path.Combine(boardRoot, "nsh", "defconfig");
 
-var sim = ConvertedConfig.LoadBoard(nuttxRoot, "sim:nsh");
+var sim = BoardProfiles.LoadBoard(nuttxRoot, "sim:nsh");
 Check(sim.Find("ARCH_BOARD").Value == "sim" && sim.Find("BASE_DEFCONFIG").Value == "sim/nsh" &&
     sim.Find("IDLETHREAD_STACKSIZE").Value == "4096", "sim:nsh defconfig was not applied");
 Reject(() => sim.SetValues(new Dictionary<string, string> { ["ARCH_ARM"] = "y" }));
 Check(sim.Find("ARCH_SIM").Value == "y", "rejected edit changed the board");
 
-// Gate 3: every .cs file in CSConfig.Runtime and DeviceTree must be 100% chip-neutral and peripheral-neutral.
+// Gate 3: every .cs file in Config, Hardware, Codegen, Hosting, Cli, and Wpf must be 100% chip-neutral and peripheral-neutral.
 foreach (string neutralDir in new[]
 {
-    Path.Combine(nuttxRoot, "tools", "CSConfig", "Runtime"),
-    Path.Combine(nuttxRoot, "tools", "DeviceTree")
+    Path.Combine(nuttxRoot, "tools", "CSConfig", "Config"),
+    Path.Combine(nuttxRoot, "tools", "CSConfig", "Hardware"),
+    Path.Combine(nuttxRoot, "tools", "CSConfig", "Codegen"),
+    Path.Combine(nuttxRoot, "tools", "CSConfig", "Hosting"),
+    Path.Combine(nuttxRoot, "tools", "CSConfig", "Cli"),
+    Path.Combine(nuttxRoot, "tools", "CSConfig", "Wpf")
 })
 {
     foreach (string csFile in Directory.EnumerateFiles(neutralDir, "*.cs", SearchOption.AllDirectories))
@@ -37,81 +46,91 @@ foreach (string neutralDir in new[]
 }
 
 {
-    var irqHw = BoardTreeLoader.Load(boardManifest, socManifest, "typed-base");
-    var dmaHw = BoardTreeLoader.Load(boardManifest, socManifest, "typed-dma");
-    Check(irqHw.CpuFlags == "-mcpu=cortex-m7 -mthumb", $"CpuFlags must contain only core + ISA, got '{irqHw.CpuFlags}'");
-    Check(irqHw.LinkerScript == "native/scripts/flash.ld" && dmaHw.LinkerScript == "native/scripts/flash.ld",
-        $"LinkerScript must equal 'native/scripts/flash.ld', got '{irqHw.LinkerScript}' / '{dmaHw.LinkerScript}'");
-    Check(irqHw.BoardHeaderFile == "stm32h7_config.h" && dmaHw.BoardHeaderFile == "stm32h7_config.h",
-        $"BoardHeaderFile must equal 'stm32h7_config.h', got '{irqHw.BoardHeaderFile}' / '{dmaHw.BoardHeaderFile}'");
+    var profile = BoardTreeLoader.Load(boardManifest, socManifest);
+    Check(profile.CpuFlags == "-mcpu=cortex-m7 -mthumb", $"CpuFlags must contain only core + ISA, got '{profile.CpuFlags}'");
+    Check(profile.LinkerScript == "native/scripts/flash.ld",
+        $"LinkerScript must equal 'native/scripts/flash.ld', got '{profile.LinkerScript}'");
+    Check(string.IsNullOrEmpty(profile.BoardHeaderFile),
+        $"BoardHeaderFile must be null/empty for v2 two-stage DTB boards, got '{profile.BoardHeaderFile}'");
 
-    var irq = ConvertedConfig.LoadBoard(nuttxRoot, "ics-stm32h723zg:typed-base", irqHw, defconfig: baseDefconfig);
-    var dma = ConvertedConfig.LoadBoard(nuttxRoot, "ics-stm32h723zg:typed-dma", dmaHw, defconfig: dmaDefconfig);
-    Check(irq.Find("OS_UART").Value == "y" && irq.Find("OS_DMA").Value == "n", "IRQ defaults");
-    Check(irq.Find("ARCH_CHIP_STM32H723ZG").Value == "y" && irq.Find("ARCH_CHIP_STM32H7").Value == "y" &&
-        irq.Find("ARMV7M_SYSTICK").Value == "y" && irq.Find("TIMER").Value == "y" &&
-        irq.Find("TIMER_ARCH").Value == "y" && irq.Find("ARM_HAVE_DSP").Value == "y" &&
-        irq.Find("ARCH_HAVE_LAZYFPU").Value == "y" && irq.Find("ARCH_HAVE_RAMFUNCS").Value == "y" &&
-        irq.Find("ARM_MPU").Value == "y" && irq.Find("ARCH_FPU").Value == "y",
+    var loaded = host.Hardware.Load(new HardwareLoadRequest(boardManifest, socManifest, "nsh"));
+    var facts = loaded.Facts;
+    Check(facts.ViewSummary is { } summary &&
+          summary.MainBoardName == "ics-stm32h723zg" &&
+          summary.ChipName == "STM32H723ZGT6" &&
+          summary.ConsoleDevice == "uart0" &&
+          summary.Devices.Count == 2 &&
+          summary.Aliases.Count(a => !a.IsOptional) == 2 &&
+          summary.Aliases.Count(a => a.IsOptional && a.Alias == "storage") == 1 &&
+          summary.DerivedBoards.Count == 1 &&
+          summary.AlsoSupportedDrivers.Count == 2,
+        "HardwareViewSummary must reflect v2 BoardDefinition devices, aliases, derived board B, and AlsoSupport");
+
+    var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, defconfig: baseDefconfig);
+    Check(cfg.Find("OS_UART").Value == "y" &&
+          cfg.Find("STM32H7_UART").Value == "y" &&
+          cfg.Find("OS_DMA").Value == "y",
+        "Board device tree must require OS_UART, STM32H7_UART, and OS_DMA");
+    Check(cfg.Find("ARCH_CHIP_STM32H723ZG").Value == "y" && cfg.Find("ARCH_CHIP_STM32H7").Value == "y" &&
+        cfg.Find("ARMV7M_SYSTICK").Value == "y" && cfg.Find("TIMER").Value == "y" &&
+        cfg.Find("TIMER_ARCH").Value == "y" && cfg.Find("ARM_HAVE_DSP").Value == "y" &&
+        cfg.Find("ARCH_HAVE_LAZYFPU").Value == "y" && cfg.Find("ARCH_HAVE_RAMFUNCS").Value == "y" &&
+        cfg.Find("ARM_MPU").Value == "y" && cfg.Find("ARCH_FPU").Value == "y",
         "Hardware-derived STM32H723ZG identity and HAVE_* capabilities");
 
     // Stage 2 Read-Only Enforcement: CPU Architecture choice is hardware-locked, while Boot Mode choice is unlocked in CSConfig.
-    var cpuChoice = irq.Roots.SelectMany(Flatten).Single(n => n.Kind == "choice" && n.Prompt == "CPU Architecture");
-    Check(irq.Session.Find(cpuChoice.SessionKey)?.IsReadOnly == true &&
+    var cpuChoice = cfg.Roots.SelectMany(Flatten).Single(n => n.Kind == "choice" && n.Prompt == "CPU Architecture");
+    Check(cfg.Session.Find(cpuChoice.SessionKey)?.IsReadOnly == true &&
         cpuChoice.ReadOnlyReason == "由板级设备树 (board.cs) 硬件参数决定",
         "CPU Architecture choice field must be read-only with DeviceTree provenance");
-    Reject(() => irq.Session.Edit(cpuChoice.SessionKey, "ARCH_RISCV"));
+    Reject(() => cfg.Session.Edit(cpuChoice.SessionKey, "ARCH_RISCV"));
 
     // Universal Causal Provenance: Kconfig select rules expose human-readable controlling options and jump targets.
-    var archUseMpu = irq.Find("ARCH_USE_MPU");
+    var archUseMpu = cfg.Find("ARCH_USE_MPU");
     Check(archUseMpu.Visible && !archUseMpu.Editable &&
         archUseMpu.ReadOnlyReason.Contains("MPU support (CONFIG_ARM_MPU)", StringComparison.Ordinal) &&
         archUseMpu.ActiveSelectors.Count == 1 &&
         archUseMpu.ActiveSelectors[0].Symbol == "ARM_MPU" &&
-        archUseMpu.ActiveSelectors[0].TargetSessionKey == irq.Find("ARM_MPU").SessionKey,
+        archUseMpu.ActiveSelectors[0].TargetSessionKey == cfg.Find("ARM_MPU").SessionKey,
         $"ARCH_USE_MPU must report causal provenance from ARM_MPU (got '{archUseMpu.ReadOnlyReason}')");
 
-    var archIcache = irq.Find("ARCH_ICACHE");
-    var archDcache = irq.Find("ARCH_DCACHE");
+    var archIcache = cfg.Find("ARCH_ICACHE");
+    var archDcache = cfg.Find("ARCH_DCACHE");
     Check(archIcache.ReadOnlyReason.Contains("CONFIG_ARMV7M_ICACHE", StringComparison.Ordinal) &&
-        archIcache.ActiveSelectors.Any(s => s.Symbol == "ARMV7M_ICACHE" && s.TargetSessionKey == irq.Find("ARMV7M_ICACHE").SessionKey) &&
+        archIcache.ActiveSelectors.Any(s => s.Symbol == "ARMV7M_ICACHE" && s.TargetSessionKey == cfg.Find("ARMV7M_ICACHE").SessionKey) &&
         archDcache.ReadOnlyReason.Contains("CONFIG_ARMV7M_DCACHE", StringComparison.Ordinal) &&
-        archDcache.ActiveSelectors.Any(s => s.Symbol == "ARMV7M_DCACHE" && s.TargetSessionKey == irq.Find("ARMV7M_DCACHE").SessionKey),
+        archDcache.ActiveSelectors.Any(s => s.Symbol == "ARMV7M_DCACHE" && s.TargetSessionKey == cfg.Find("ARMV7M_DCACHE").SessionKey),
         "ARCH_ICACHE and ARCH_DCACHE must report causal provenance from ARMV7M_ICACHE/ARMV7M_DCACHE");
 
-    var unwinderChoice = irq.Roots.SelectMany(Flatten).Single(n => n.Kind == "choice" && n.Prompt == "Choose ARM unwinder");
-    var framePointer = irq.Find("FRAME_POINTER");
+    var unwinderChoice = cfg.Roots.SelectMany(Flatten).Single(n => n.Kind == "choice" && n.Prompt == "Choose ARM unwinder");
+    var framePointer = cfg.Find("FRAME_POINTER");
     Check(framePointer.Visible && !framePointer.Editable &&
         framePointer.ReadOnlyReason.Contains("Choose ARM unwinder: ARM EHABI stack unwinder (CONFIG_UNWINDER_ARM)", StringComparison.Ordinal) &&
         framePointer.ActiveSelectors.Any(s => s.Symbol == "UNWINDER_ARM" && s.TargetSessionKey == unwinderChoice.SessionKey),
         $"FRAME_POINTER must report choice candidate provenance and jump to Choose ARM unwinder (got '{framePointer.ReadOnlyReason}')");
 
-    var archHaveDebug = irq.Find("ARCH_HAVE_DEBUG");
+    var archHaveDebug = cfg.Find("ARCH_HAVE_DEBUG");
     Check(archHaveDebug.Visible && !archHaveDebug.Editable &&
         archHaveDebug.ReadOnlyReason.Contains("CONFIG_ARCH_ARMV7M", StringComparison.Ordinal),
         $"ARCH_HAVE_DEBUG must report causal provenance from ARCH_ARMV7M (got '{archHaveDebug.ReadOnlyReason}')");
 
-    Check(!irq.Find("OS_UART").Editable &&
-        irq.Find("OS_UART").ReadOnlyReason.Contains("当前板级设备树外设运行依赖", StringComparison.Ordinal) &&
-        irq.Find("OS_DMA").Editable && irq.Find("OS_DMA").ReadOnlyReason.Length == 0 &&
-        !dma.Find("OS_DMA").Editable &&
-        dma.Find("OS_DMA").ReadOnlyReason.Contains("当前板级设备树外设运行依赖", StringComparison.Ordinal),
-        "DeviceTree peripheral requirements report read-only provenance only when required by the board profile");
+    Check(!cfg.Find("OS_UART").Editable &&
+        cfg.Find("OS_UART").ReadOnlyReason.Contains("当前板级设备树外设运行依赖", StringComparison.Ordinal) &&
+        !cfg.Find("OS_DMA").Editable &&
+        cfg.Find("OS_DMA").ReadOnlyReason.Contains("当前板级设备树外设运行依赖", StringComparison.Ordinal),
+        "DeviceTree peripheral requirements report read-only provenance when required by board.cs");
 
-    var bootChoice = irq.Roots.SelectMany(Flatten).Single(n => n.Kind == "choice" && n.Prompt == "Boot Mode");
-    Check(irq.Session.Find(bootChoice.SessionKey)?.IsReadOnly == false && irq.Find("BOOT_RUNFROMFLASH").Value == "y",
+    var bootChoice = cfg.Roots.SelectMany(Flatten).Single(n => n.Kind == "choice" && n.Prompt == "Boot Mode");
+    Check(cfg.Session.Find(bootChoice.SessionKey)?.IsReadOnly == false && cfg.Find("BOOT_RUNFROMFLASH").Value == "y",
         "Boot Mode choice field must be editable in CSConfig and default to BOOT_RUNFROMFLASH");
-    irq.Session.Edit(bootChoice.SessionKey, "BOOT_RUNFROMISRAM");
-    Check(irq.Find("BOOT_RUNFROMISRAM").Value == "y" && irq.Find("BOOT_RUNFROMFLASH").Value == "n",
+    cfg.Session.Edit(bootChoice.SessionKey, "BOOT_RUNFROMISRAM");
+    Check(cfg.Find("BOOT_RUNFROMISRAM").Value == "y" && cfg.Find("BOOT_RUNFROMFLASH").Value == "n",
         "Boot Mode choice must allow switching to BOOT_RUNFROMISRAM");
-    irq.Session.Edit(bootChoice.SessionKey, "BOOT_RUNFROMFLASH");
-    Check(irq.Find("BOOT_RUNFROMFLASH").Value == "y", "Boot Mode choice restored to BOOT_RUNFROMFLASH");
+    cfg.Session.Edit(bootChoice.SessionKey, "BOOT_RUNFROMFLASH");
+    Check(cfg.Find("BOOT_RUNFROMFLASH").Value == "y", "Boot Mode choice restored to BOOT_RUNFROMFLASH");
 
-    // Verify ARM and ARMv7-M OS-facing menus wake up when ARCH_ARM=y / ARCH_ARMV7M=y:
-    // FPU ABI, silicon errata workarounds, TCM enablement, ELF relocation, RAM vectors/funcs, and CPU caches/MPU are editable in CSConfig,
-    // while physical silicon identity, clock frequencies, MPU region count, and primary Flash/SRAM geometry remain locked to DeviceTree.
-    Check(!irq.Diagnostics.Any(d => d.Contains("external baseline", StringComparison.OrdinalIgnoreCase)),
-        $"Expected zero legacy baseline diagnostics in typed-base/defconfig, got: {string.Join("; ", irq.Diagnostics)}");
+    Check(!cfg.Diagnostics.Any(d => d.Contains("external baseline", StringComparison.OrdinalIgnoreCase)),
+        $"Expected zero legacy baseline diagnostics in typed-base/defconfig, got: {string.Join("; ", cfg.Diagnostics)}");
     foreach (string prunedDriver in new[]
     {
         "nuttx/drivers/serial/CSConfig.cs",
@@ -122,17 +141,17 @@ foreach (string neutralDir in new[]
         "nuttx/drivers/virtio/CSConfig.cs",
         "nuttx/drivers/vhost/CSConfig.cs"
     })
-        Check(!irq.Sources.Contains(prunedDriver, StringComparer.Ordinal), $"Legacy driver sidecar {prunedDriver} must be purged");
+        Check(!cfg.Sources.Contains(prunedDriver, StringComparer.Ordinal), $"Legacy driver sidecar {prunedDriver} must be purged");
 
-    var stackCheck = irq.Find("ARMV7M_STACKCHECK");
-    var mpuRegions = irq.Find("ARM_MPU_NREGIONS");
-    var hardfaultAlert = irq.Find("DEBUG_HARDFAULT_ALERT");
-    var boardctl = irq.Find("BOARDCTL");
+    var stackCheck = cfg.Find("ARMV7M_STACKCHECK");
+    var mpuRegions = cfg.Find("ARM_MPU_NREGIONS");
+    var hardfaultAlert = cfg.Find("DEBUG_HARDFAULT_ALERT");
+    var boardctl = cfg.Find("BOARDCTL");
     Check(stackCheck.Visible && stackCheck.Editable, "ARMV7M_STACKCHECK menu option woke up and is editable");
     Check(mpuRegions.Visible && !mpuRegions.Editable && mpuRegions.Value == "16", "ARM_MPU_NREGIONS is locked to Cortex-M7 DeviceTree default 16");
     Check(hardfaultAlert.Visible && hardfaultAlert.Editable, "ARM fault debug menu options woke up");
     Check(boardctl.Visible && boardctl.Editable, "Board-common BOARDCTL menu options woke up");
-    Check(irq.Find("UNWINDER_ARM").Value == "y", "ARM unwinder choice woke up");
+    Check(cfg.Find("UNWINDER_ARM").Value == "y", "ARM unwinder choice woke up");
 
     foreach (var (editableSym, expectedDefault) in new (string, string)[]
     {
@@ -157,13 +176,13 @@ foreach (string neutralDir in new[]
         ("BOARD_MEMORY_RANGE", ""),
     })
     {
-        var node = irq.Find(editableSym);
-        bool sessionEditable = irq.Session.Find(node.SessionKey)?.IsReadOnly == false;
+        var node = cfg.Find(editableSym);
+        bool sessionEditable = cfg.Session.Find(node.SessionKey)?.IsReadOnly == false;
         Check(node.Visible && node.Editable && sessionEditable && node.Value == expectedDefault,
             $"{editableSym} must be editable (!IsReadOnly) in CSConfig with default '{expectedDefault}' (got Visible={node.Visible}, Editable={node.Editable}, SessionEditable={sessionEditable}, Value='{node.Value}')");
     }
 
-    irq.SetValues(new Dictionary<string, string>
+    cfg.SetValues(new Dictionary<string, string>
     {
         ["ARMV7M_DCACHE_WRITETHROUGH"] = "y",
         ["ARM_FPU_ABI_SOFT"] = "y",
@@ -174,21 +193,21 @@ foreach (string neutralDir in new[]
         ["ARMV7M_DTCM"] = "y",
         ["ARCH_RAMVECTORS"] = "y",
     });
-    Check(irq.Find("ARMV7M_DCACHE_WRITETHROUGH").Value == "y" &&
-        irq.Find("ARM_FPU_ABI_SOFT").Value == "y" &&
-        irq.Find("ARMV7M_BASEPRI_WAR").Value == "y" &&
-        irq.Find("ARMV7M_TARGET2_PREL").Value == "n" &&
-        irq.Find("ARCH_SIZET_LONG").Value == "y" &&
-        irq.Find("ARMV7M_ITCM").Value == "y" &&
-        irq.Find("ARMV7M_DTCM").Value == "y" &&
-        irq.Find("ARCH_RAMVECTORS").Value == "y",
+    Check(cfg.Find("ARMV7M_DCACHE_WRITETHROUGH").Value == "y" &&
+        cfg.Find("ARM_FPU_ABI_SOFT").Value == "y" &&
+        cfg.Find("ARMV7M_BASEPRI_WAR").Value == "y" &&
+        cfg.Find("ARMV7M_TARGET2_PREL").Value == "n" &&
+        cfg.Find("ARCH_SIZET_LONG").Value == "y" &&
+        cfg.Find("ARMV7M_ITCM").Value == "y" &&
+        cfg.Find("ARMV7M_DTCM").Value == "y" &&
+        cfg.Find("ARCH_RAMVECTORS").Value == "y",
         "Unlocked FPU ABI, errata, ELF relocation, size_t, TCM, and RAM vectors policies toggled in CSConfig");
-    irq.SetValues(new Dictionary<string, string> { ["ARMV7M_DCACHE"] = "n", ["ARCH_FPU"] = "n" });
-    Check(irq.Find("ARCH_DCACHE").Value == "n" && !irq.Find("ARMV7M_DCACHE_WRITETHROUGH").Visible && !irq.Find("ARCH_DPFPU").Visible,
+    cfg.SetValues(new Dictionary<string, string> { ["ARMV7M_DCACHE"] = "n", ["ARCH_FPU"] = "n" });
+    Check(cfg.Find("ARCH_DCACHE").Value == "n" && !cfg.Find("ARMV7M_DCACHE_WRITETHROUGH").Visible && !cfg.Find("ARCH_DPFPU").Visible,
         "Disabling ARMV7M_DCACHE/ARCH_FPU clears dependent cache/DPFPU options");
-    irq.SetValues(new Dictionary<string, string> { ["ARM_MPU"] = "n" });
-    Check(irq.Find("ARCH_USE_MPU").Value == "n", "Disabling ARM_MPU clears ARCH_USE_MPU");
-    irq.SetValues(new Dictionary<string, string>
+    cfg.SetValues(new Dictionary<string, string> { ["ARM_MPU"] = "n" });
+    Check(cfg.Find("ARCH_USE_MPU").Value == "n", "Disabling ARM_MPU clears ARCH_USE_MPU");
+    cfg.SetValues(new Dictionary<string, string>
     {
         ["ARM_MPU"] = "y",
         ["ARMV7M_DCACHE"] = "y",
@@ -217,25 +236,24 @@ foreach (string neutralDir in new[]
         ("FLASH_SIZE", "1048576"),
     })
     {
-        var node = irq.Find(lockedSym);
+        var node = cfg.Find(lockedSym);
         Check(!node.Editable && node.Value == expectedVal &&
             (!node.Visible || node.ReadOnlyReason == "由板级设备树 (board.cs) 硬件参数决定"),
             $"{lockedSym} must be locked to DeviceTree value '{expectedVal}' with hardware provenance (got Editable={node.Editable}, Value='{node.Value}', Reason='{node.ReadOnlyReason}')");
     }
-    Reject(() => irq.SetValues(new Dictionary<string, string> { ["ARM_THUMB"] = "n" }));
-    Reject(() => irq.SetValues(new Dictionary<string, string> { ["NCPUS"] = "2" }));
-    Reject(() => irq.SetValues(new Dictionary<string, string> { ["ARM_MPU_NREGIONS"] = "8" }));
-    Reject(() => irq.SetValues(new Dictionary<string, string> { ["RAM_START"] = "0x20000000" }));
-    Reject(() => irq.SetValues(new Dictionary<string, string> { ["FLASH_SIZE"] = "524288" }));
+    Reject(() => cfg.SetValues(new Dictionary<string, string> { ["ARM_THUMB"] = "n" }));
+    Reject(() => cfg.SetValues(new Dictionary<string, string> { ["NCPUS"] = "2" }));
+    Reject(() => cfg.SetValues(new Dictionary<string, string> { ["ARM_MPU_NREGIONS"] = "8" }));
+    Reject(() => cfg.SetValues(new Dictionary<string, string> { ["RAM_START"] = "0x20000000" }));
+    Reject(() => cfg.SetValues(new Dictionary<string, string> { ["FLASH_SIZE"] = "524288" }));
 
-    // Also verify mutating CPU Architecture from inside an active transaction/Changed handler is rejected and rolls back.
-    var stackCheckItem = irq.Session.FindItem(stackCheck.SessionKey)!;
-    EventHandler mutateLockedChoiceInBatch = (_, _) => irq.Session.Edit(cpuChoice.SessionKey, "ARCH_RISCV");
+    var stackCheckItem = cfg.Session.FindItem(stackCheck.SessionKey)!;
+    EventHandler mutateLockedChoiceInBatch = (_, _) => cfg.Session.Edit(cpuChoice.SessionKey, "ARCH_RISCV");
     stackCheckItem.Changed += mutateLockedChoiceInBatch;
     try
     {
-        Reject(() => irq.Session.Edit(stackCheck.SessionKey, "true"));
-        Check(irq.Find("ARCH_ARM").Value == "y" && irq.Find("ARMV7M_STACKCHECK").Value == "n",
+        Reject(() => cfg.Session.Edit(stackCheck.SessionKey, "true"));
+        Check(cfg.Find("ARCH_ARM").Value == "y" && cfg.Find("ARMV7M_STACKCHECK").Value == "n",
             "Rejected nested choice mutation must roll back cleanly");
     }
     finally
@@ -243,29 +261,91 @@ foreach (string neutralDir in new[]
         stackCheckItem.Changed -= mutateLockedChoiceInBatch;
     }
 
-    irq.SetValue(stackCheck, "y");
-    Check(irq.Find("ARMV7M_STACKCHECK").Value == "y" && irq.Find("ARMV7M_STACKCHECK_BREAKPOINT").Editable,
+    cfg.SetValue(stackCheck, "y");
+    Check(cfg.Find("ARMV7M_STACKCHECK").Value == "y" && cfg.Find("ARMV7M_STACKCHECK_BREAKPOINT").Editable,
         "Enabling ARMV7M_STACKCHECK wakes up ARMV7M_STACKCHECK_BREAKPOINT");
-    irq.SetValue(stackCheck, "n");
+    cfg.SetValue(stackCheck, "n");
 
     string uartHeader = Path.GetTempFileName();
     try
     {
-        irq.ExportHeader(uartHeader);
+        host.ConfigExporter.Export(cfg, new ConfigExportOptions(uartHeader));
         string header = File.ReadAllText(uartHeader);
-        Check(header.Contains("#define CONFIG_OS_UART 1") && !header.Contains("#define CONFIG_OS_DMA 1") &&
+        Check(header.Contains("#define CONFIG_OS_UART 1") &&
+            header.Contains("#define CONFIG_STM32H7_UART 1") &&
+            header.Contains("#define CONFIG_OS_DMA 1") &&
             header.Contains("#define CONFIG_OS_CONSOLE 1") &&
             header.Contains("#define CONFIG_INIT_ENTRYPOINT nsh_main") &&
             header.Contains("#define CONFIG_TESTING_TYPED_UART 1") &&
             header.Contains("#undef CONFIG_BOARD_MEMORY_RANGE") &&
             header.Contains("__INCLUDE_NUTTX_CONFIG_H") &&
-            irq.Find("OS_CONSOLE").Editable, "IRQ configuration header");
+            cfg.Find("OS_CONSOLE").Editable, "Configuration header export");
     }
     finally { File.Delete(uartHeader); }
-    irq.SetValue(irq.Find("OS_DMA"), "y");
-    Check(dma.Find("OS_DMA").Value == "y" && dma.Find("BASE_DEFCONFIG").Value == "ics-stm32h723zg/typed-dma", "DMA author policy and #include defconfig");
-    Reject(() => dma.SetValue(dma.Find("OS_DMA"), "n"));
-    Check(dma.Find("OS_DMA").Value == "y", "rejected edit changed required DMA");
+
+    Reject(() => cfg.SetValue(cfg.Find("OS_DMA"), "n"));
+    Check(cfg.Find("OS_DMA").Value == "y", "rejected edit changed required DMA");
+
+    // Roslyn BoardTreeLoader negative checks: reject ConfigName and DerivedBoard<T> Firmware shadowing.
+    var negBoardDir = Directory.CreateTempSubdirectory("csconfig-board-neg-");
+    try
+    {
+        string boardSrcDir = Path.GetDirectoryName(boardManifest)!;
+        string negManifest = Path.Combine(negBoardDir.FullName, "module.json");
+        string negDtDir = Path.Combine(negBoardDir.FullName, "devicetree");
+        string negDerivedDir = Path.Combine(negDtDir, "derived");
+        Directory.CreateDirectory(negDerivedDir);
+        File.Copy(boardManifest, negManifest);
+        string originalBoardCs = File.ReadAllText(Path.Combine(boardSrcDir, "devicetree", "board.cs"));
+        string negBoardCsPath = Path.Combine(negDtDir, "board.cs");
+
+        // 1. ConfigName rejection (members, types, delegates, local functions) & comment/string non-false-positive
+        string[] configNameSnippets =
+        [
+            "\n// test\nstatic class BadHelper { public static string ConfigName => \"typed-base\"; }\n",
+            "\ninternal sealed class ConfigName { }\n",
+            "\ninternal struct ConfigName { }\n",
+            "\ninternal delegate string ConfigName();\n",
+            "\npublic static class HelperLF { public static string Fn() { static string ConfigName() => \"x\"; return \"ok\"; } }\n"
+        ];
+        foreach (string snippet in configNameSnippets)
+        {
+            File.WriteAllText(negBoardCsPath, originalBoardCs + snippet);
+            ExpectInvalidData(() => BoardTreeLoader.Load(negManifest, socManifest), "devicetree/board.cs:");
+        }
+
+        File.WriteAllText(negBoardCsPath, originalBoardCs + "\n// ConfigName in comment\nstatic class OkCommentLiteral { public const string S = \"ConfigName\"; }\n");
+        _ = BoardTreeLoader.Load(negManifest, socManifest);
+
+        // 2. DerivedBoard<T> Firmware property shadowing rejection
+        File.WriteAllText(negBoardCsPath, originalBoardCs);
+        string badDerivedPath = Path.Combine(negDerivedDir, "shadow_prop.cs");
+        File.WriteAllText(badDerivedPath, """
+            using CSConfig.Hardware;
+            namespace ICS.Boards;
+            public sealed class ShadowPropBoard : DerivedBoard<IcsStm32H723ZgBoard>
+            {
+                public override string Name => "shadow-prop";
+                public new FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+            }
+            """);
+        ExpectInvalidData(() => BoardTreeLoader.Load(negManifest, socManifest), "devicetree/derived/shadow_prop.cs:Firmware OSCFG_TOPOLOGY:");
+        File.Delete(badDerivedPath);
+
+        // 3. DerivedBoard<T> Firmware field shadowing rejection
+        string badFieldPath = Path.Combine(negDerivedDir, "shadow_field.cs");
+        File.WriteAllText(badFieldPath, """
+            using CSConfig.Hardware;
+            namespace ICS.Boards;
+            public sealed class ShadowFieldBoard : DerivedBoard<IcsStm32H723ZgBoard>
+            {
+                public override string Name => "shadow-field";
+                private readonly FirmwareDecl Firmware = new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+            }
+            """);
+        ExpectInvalidData(() => BoardTreeLoader.Load(negManifest, socManifest), "devicetree/derived/shadow_field.cs:Firmware OSCFG_TOPOLOGY:");
+    }
+    finally { negBoardDir.Delete(true); }
 
     // Verify fast-stat cache detects in-place CSConfig.cs edits in-process even when ExternalSymbols.txt is absent.
     var miniRepo = Directory.CreateTempSubdirectory("csconfig-faststat-noext-");
@@ -303,19 +383,16 @@ foreach (string neutralDir in new[]
             """;
         File.WriteAllText(appSidecar, AppCode(10));
 
-        // 1st load: cold compile & writes stat file with EXT|-1 (no ExternalSymbols.txt).
-        Check(ConvertedConfig.Load(miniRepo.FullName).Find("MINI_TIMEOUT").Value == "10", "Initial load without ExternalSymbols.txt");
-        // 2nd load: hits TryLoadViaFastStat with EXT|-1.
-        Check(ConvertedConfig.Load(miniRepo.FullName).Find("MINI_TIMEOUT").Value == "10", "Warm fast-stat load without ExternalSymbols.txt");
-        // 3rd load after in-place edit: must NOT short-circuit on EXT|-1 or stale repo cache!
+        Check(host.Workspace.LoadCatalog(miniRepo.FullName).Find("MINI_TIMEOUT").Value == "10", "Initial load without ExternalSymbols.txt");
+        Check(host.Workspace.LoadCatalog(miniRepo.FullName).Find("MINI_TIMEOUT").Value == "10", "Warm fast-stat load without ExternalSymbols.txt");
         File.WriteAllText(appSidecar, AppCode(42));
         File.SetLastWriteTimeUtc(appSidecar, DateTime.UtcNow.AddSeconds(2));
-        Check(ConvertedConfig.Load(miniRepo.FullName).Find("MINI_TIMEOUT").Value == "42",
+        Check(host.Workspace.LoadCatalog(miniRepo.FullName).Find("MINI_TIMEOUT").Value == "42",
             "Fast-stat and in-process reload must detect CSConfig.cs edits even when ExternalSymbols.txt is absent");
     }
     finally { miniRepo.Delete(true); }
 
-    Console.WriteLine("sim board identity, 100% peripheral-neutral contracts, locked hardware choices, fast-stat reload without ExternalSymbols.txt, in-process H723 IRQ/DMA profiles, and ARM/ARMv7-M menu wake-up passed.");
+    Console.WriteLine("sim board identity, 100% peripheral-neutral contracts, locked hardware choices, Roslyn ConfigName/Firmware guards, fast-stat reload, and H723 board profile passed.");
 }
 
 static IEnumerable<ConfigNode> Flatten(ConfigNode node) =>
@@ -331,4 +408,11 @@ static void Reject(Action action)
     try { action(); }
     catch (ArgumentException) { return; }
     throw new InvalidDataException("Expected an invalid board edit to be rejected.");
+}
+
+static void ExpectInvalidData(Action action, string expectedSubstring)
+{
+    try { action(); }
+    catch (InvalidDataException ex) when (ex.Message.Contains(expectedSubstring, StringComparison.Ordinal)) { return; }
+    throw new InvalidDataException($"Expected InvalidDataException containing '{expectedSubstring}'.");
 }

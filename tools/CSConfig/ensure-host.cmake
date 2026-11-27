@@ -7,21 +7,33 @@ function(csconfig_ensure_host)
   get_filename_component(_tools_root "${_csconfig_root}/.." REALPATH)
 
   file(GLOB _engine_files CONFIGURE_DEPENDS
-    "${_tools_root}/DeviceTree/*.cs"
     "${_csconfig_root}/AuthorCompiler/*.cs"
     "${_csconfig_root}/AuthorCompiler/*.csproj"
+    "${_csconfig_root}/Config/*.cs"
+    "${_csconfig_root}/Config/*.csproj"
+    "${_csconfig_root}/Config/Examples/Sum/CSConfig.cs"
+    "${_csconfig_root}/Hardware/*.cs"
+    "${_csconfig_root}/Hardware/*.csproj"
+    "${_csconfig_root}/Codegen/*.cs"
+    "${_csconfig_root}/Codegen/*.csproj"
+    "${_csconfig_root}/Hosting/*.cs"
+    "${_csconfig_root}/Hosting/*.csproj"
+    "${_csconfig_root}/Cli/*.cs"
+    "${_csconfig_root}/Cli/*.csproj"
+    "${_csconfig_root}/Hosts/NuttX/*.cs"
+    "${_csconfig_root}/Hosts/NuttX/Emitters/*.cs"
+    "${_csconfig_root}/Hosts/NuttX/Families/*.cs"
+    "${_csconfig_root}/Hosts/NuttX/*.csproj"
     "${_csconfig_root}/Convert/ApplicationMenus.cs"
     "${_csconfig_root}/Convert/SidecarSourceMap.cs"
     "${_csconfig_root}/ProjectInit/Project.cmake.in"
-    "${_csconfig_root}/Runtime/*.cs"
-    "${_csconfig_root}/Runtime/*.csproj"
     "${_csconfig_root}/Wpf/*.cs"
     "${_csconfig_root}/Wpf/*.csproj"
     "${_csconfig_root}/Wpf/*.xaml")
   list(SORT _engine_files)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_engine_files})
 
-  set(_hash_input "CSConfigLocalHostV3\n${_csconfig_root}\n")
+  set(_hash_input "CSConfigLocalHostV4\n${_csconfig_root}\n")
   foreach(_ef IN LISTS _engine_files)
     file(SHA256 "${_ef}" _ef_sha)
     file(RELATIVE_PATH _ef_rel "${_tools_root}" "${_ef}")
@@ -36,10 +48,15 @@ function(csconfig_ensure_host)
   else()
     set(_exe_ext "")
   endif()
-  set(_runtime_bin "${_host_dir}/bin/CSConfig.Runtime/release")
+  set(_cli_bin "${_host_dir}/bin/CSConfig.Cli/release")
   set(_wpf_bin "${_host_dir}/bin/CSConfig.Wpf/release")
-  set(_runtime_exe "${_runtime_bin}/CSConfig.Runtime${_exe_ext}")
+  set(_nuttx_bin "${_host_dir}/bin/CSConfig.NuttX/release")
+  set(_cli_exe "${_cli_bin}/CSConfig.Cli${_exe_ext}")
+  set(_cli_dll "${_cli_bin}/CSConfig.Cli.dll")
   set(_wpf_exe "${_wpf_bin}/CSConfig.Wpf${_exe_ext}")
+  set(_nuttx_dll "${_nuttx_bin}/CSConfig.NuttX.dll")
+  set(_cli_nuttx_plugin "${_cli_bin}/hosts/nuttx/CSConfig.NuttX.dll")
+  set(_wpf_nuttx_plugin "${_wpf_bin}/hosts/nuttx/CSConfig.NuttX.dll")
 
   set(_saved_sha "")
   if(EXISTS "${_stamp}")
@@ -47,7 +64,12 @@ function(csconfig_ensure_host)
     string(STRIP "${_saved_sha}" _saved_sha)
   endif()
 
-  if(NOT _saved_sha STREQUAL _engine_sha OR NOT EXISTS "${_runtime_exe}" OR NOT EXISTS "${_wpf_exe}")
+  if(NOT _saved_sha STREQUAL _engine_sha
+     OR NOT EXISTS "${_cli_exe}"
+     OR NOT EXISTS "${_wpf_exe}"
+     OR NOT EXISTS "${_nuttx_dll}"
+     OR NOT EXISTS "${_cli_nuttx_plugin}"
+     OR NOT EXISTS "${_wpf_nuttx_plugin}")
     file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/tools")
     file(LOCK "${CMAKE_BINARY_DIR}/tools/.csconfig-host.lock" GUARD FUNCTION TIMEOUT 180)
     set(_saved_sha "")
@@ -55,11 +77,22 @@ function(csconfig_ensure_host)
       file(READ "${_stamp}" _saved_sha)
       string(STRIP "${_saved_sha}" _saved_sha)
     endif()
-    if(NOT _saved_sha STREQUAL _engine_sha OR NOT EXISTS "${_runtime_exe}" OR NOT EXISTS "${_wpf_exe}")
-      execute_process(
-        COMMAND "${_dotnet}" build "${_csconfig_root}/Wpf/CSConfig.Wpf.csproj"
-                -c Release --artifacts-path "${_host_dir}" --nologo -v:q
-        ENCODING UTF-8 COMMAND_ERROR_IS_FATAL ANY)
+    if(NOT _saved_sha STREQUAL _engine_sha
+       OR NOT EXISTS "${_cli_exe}"
+       OR NOT EXISTS "${_wpf_exe}"
+       OR NOT EXISTS "${_nuttx_dll}"
+       OR NOT EXISTS "${_cli_nuttx_plugin}"
+       OR NOT EXISTS "${_wpf_nuttx_plugin}")
+      foreach(_host_proj IN ITEMS
+          "${_csconfig_root}/Cli/CSConfig.Cli.csproj"
+          "${_csconfig_root}/Wpf/CSConfig.Wpf.csproj"
+          "${_csconfig_root}/Hosts/NuttX/CSConfig.NuttX.csproj")
+        execute_process(
+          COMMAND "${_dotnet}" build "${_host_proj}"
+                  -c Release -m:1 --disable-build-servers
+                  --artifacts-path "${_host_dir}" --nologo -v:q
+          ENCODING UTF-8 COMMAND_ERROR_IS_FATAL ANY)
+      endforeach()
 
       # Opportunistic offline ReadyToRun compilation if local crossgen2 is cached.
       if(WIN32 AND NOT "$ENV{USERPROFILE}" STREQUAL "")
@@ -73,16 +106,32 @@ function(csconfig_ensure_host)
           list(POP_BACK _cg_exes _cg_exe)
           list(SORT _shared_net)
           list(POP_BACK _shared_net _net_dir)
-          foreach(_rt_dir IN ITEMS "${_runtime_bin}" "${_wpf_bin}")
+          foreach(_cfg_dir IN ITEMS "${_cli_bin}" "${_wpf_bin}")
             execute_process(
-              COMMAND "${_cg_exe}" "${_rt_dir}/CSConfig.Runtime.dll" -O --compilebubblegenerics
-                      -o "${_rt_dir}/CSConfig.Runtime.r2r.dll"
-                      -r "${_rt_dir}/*.dll" -r "${_net_dir}/*.dll"
+              COMMAND "${_cg_exe}" "${_cfg_dir}/CSConfig.Config.dll" -O --compilebubblegenerics
+                      -o "${_cfg_dir}/CSConfig.Config.r2r.dll"
+                      -r "${_cfg_dir}/*.dll" -r "${_net_dir}/*.dll"
               RESULT_VARIABLE _r2r_rc OUTPUT_QUIET ERROR_QUIET)
-            if(_r2r_rc EQUAL 0 AND EXISTS "${_rt_dir}/CSConfig.Runtime.r2r.dll")
-              file(RENAME "${_rt_dir}/CSConfig.Runtime.r2r.dll" "${_rt_dir}/CSConfig.Runtime.dll")
+            if(_r2r_rc EQUAL 0 AND EXISTS "${_cfg_dir}/CSConfig.Config.r2r.dll")
+              file(RENAME "${_cfg_dir}/CSConfig.Config.r2r.dll" "${_cfg_dir}/CSConfig.Config.dll")
             endif()
           endforeach()
+          execute_process(
+            COMMAND "${_cg_exe}" "${_cli_dll}" -O --compilebubblegenerics
+                    -o "${_cli_bin}/CSConfig.Cli.r2r.dll"
+                    -r "${_cli_bin}/*.dll" -r "${_net_dir}/*.dll"
+            RESULT_VARIABLE _cli_rc OUTPUT_QUIET ERROR_QUIET)
+          if(_cli_rc EQUAL 0 AND EXISTS "${_cli_bin}/CSConfig.Cli.r2r.dll")
+            file(RENAME "${_cli_bin}/CSConfig.Cli.r2r.dll" "${_cli_dll}")
+          endif()
+          execute_process(
+            COMMAND "${_cg_exe}" "${_nuttx_dll}" -O --compilebubblegenerics
+                    -o "${_nuttx_bin}/CSConfig.NuttX.r2r.dll"
+                    -r "${_nuttx_bin}/*.dll" -r "${_net_dir}/*.dll"
+            RESULT_VARIABLE _nuttx_rc OUTPUT_QUIET ERROR_QUIET)
+          if(_nuttx_rc EQUAL 0 AND EXISTS "${_nuttx_bin}/CSConfig.NuttX.r2r.dll")
+            file(RENAME "${_nuttx_bin}/CSConfig.NuttX.r2r.dll" "${_nuttx_dll}")
+          endif()
           if(_shared_wpf)
             list(SORT _shared_wpf)
             list(POP_BACK _shared_wpf _wpf_dir)
@@ -98,15 +147,37 @@ function(csconfig_ensure_host)
         endif()
       endif()
 
+      foreach(_plugin_host IN ITEMS "${_cli_bin}" "${_wpf_bin}")
+        file(MAKE_DIRECTORY "${_plugin_host}/hosts/nuttx")
+        file(COPY_FILE "${_nuttx_dll}" "${_plugin_host}/hosts/nuttx/CSConfig.NuttX.dll")
+        if(EXISTS "${_nuttx_bin}/CSConfig.NuttX.deps.json")
+          file(COPY_FILE "${_nuttx_bin}/CSConfig.NuttX.deps.json"
+               "${_plugin_host}/hosts/nuttx/CSConfig.NuttX.deps.json")
+        endif()
+        if(EXISTS "${_nuttx_bin}/CSConfig.NuttX.pdb")
+          file(COPY_FILE "${_nuttx_bin}/CSConfig.NuttX.pdb"
+               "${_plugin_host}/hosts/nuttx/CSConfig.NuttX.pdb")
+        endif()
+      endforeach()
+
+      if(WIN32)
+        file(TO_NATIVE_PATH "${_cli_exe}" _cli_exe_native)
+        file(WRITE "${_host_dir}/csconfig.cmd" "@echo off\r\n\"${_cli_exe_native}\" %*\r\n")
+      else()
+        file(WRITE "${_host_dir}/csconfig" "#!/usr/bin/env sh\nexec \"${_cli_exe}\" \"$@\"\n")
+        file(CHMOD "${_host_dir}/csconfig" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+      endif()
+
       file(WRITE "${_stamp}" "${_engine_sha}\n")
     endif()
   endif()
 
   set(CSCONFIG_HOST_DIR "${_host_dir}" PARENT_SCOPE)
-  set(CSCONFIG_RUNTIME_EXE "${_runtime_exe}" PARENT_SCOPE)
+  set(CSCONFIG_CLI_EXE "${_cli_exe}" PARENT_SCOPE)
+  set(CSCONFIG_CLI_DLL "${_cli_dll}" PARENT_SCOPE)
   set(CSCONFIG_WPF_EXE "${_wpf_exe}" PARENT_SCOPE)
-  set(CSCONFIG_RUNTIME_DLL "${_runtime_bin}/CSConfig.Runtime.dll" PARENT_SCOPE)
   set(CSCONFIG_WPF_DLL "${_wpf_bin}/CSConfig.Wpf.dll" PARENT_SCOPE)
+  set(CSCONFIG_NUTTX_DLL "${_nuttx_dll}" PARENT_SCOPE)
 endfunction()
 
 function(csconfig_ensure_in_tree_packages _repo_root)
@@ -119,6 +190,9 @@ function(csconfig_ensure_in_tree_packages _repo_root)
     "${_repo_abs}/modules/ST/soc/stm32/h7/CMakeLists.txt"
     "${_repo_abs}/modules/ST/soc/stm32/h7/module.json"
     "${_repo_abs}/modules/ST/soc/stm32/h7/cmake/*.in"
+    "${_repo_abs}/modules/Winbond/devices/w25qxx/CMakeLists.txt"
+    "${_repo_abs}/modules/Winbond/devices/w25qxx/module.json"
+    "${_repo_abs}/modules/Winbond/devices/w25qxx/cmake/*.in"
     "${_repo_abs}/modules/ICS/boards/ics-stm32h723zg/module.json"
     "${_repo_abs}/modules/ICS/boards/ics-stm32h723zg/package/CMakeLists.txt"
     "${_repo_abs}/modules/ICS/boards/ics-stm32h723zg/package/*.in")
@@ -167,6 +241,12 @@ function(csconfig_ensure_in_tree_packages _repo_root)
         OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
       execute_process(
         COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}"
+                -S "${_repo_abs}/modules/Winbond/devices/w25qxx"
+                -B "${_pkg_dir}/w25qxx"
+                "-DNuttxSDK_DIR:PATH=${_pkg_dir}/sdk" -Wno-dev
+        OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}"
                 -S "${_repo_abs}/modules/ICS/boards/ics-stm32h723zg/package"
                 -B "${_pkg_dir}/board"
                 "-DNuttxSDK_DIR:PATH=${_pkg_dir}/sdk" -Wno-dev
@@ -177,5 +257,6 @@ function(csconfig_ensure_in_tree_packages _repo_root)
 
   set(CSCONFIG_INTREE_SDK_DIR "${_pkg_dir}/sdk" PARENT_SCOPE)
   set(CSCONFIG_INTREE_SOC_DIR "${_pkg_dir}/soc" PARENT_SCOPE)
+  set(CSCONFIG_INTREE_W25QXX_DIR "${_pkg_dir}/w25qxx" PARENT_SCOPE)
   set(CSCONFIG_INTREE_BOARD_DIR "${_pkg_dir}/board" PARENT_SCOPE)
 endfunction()

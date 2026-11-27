@@ -24,8 +24,9 @@ class ModuleCatalogChecks(unittest.TestCase):
         modules = NUTTX.parent / "modules"
         self.board = modules / "ICS/boards/ics-stm32h723zg"
         self.soc = modules / "ST/soc/stm32/h7"
+        self.driver = modules / "Winbond/devices/w25qxx"
         self.feature = self.extra / "software/any/vendor/crypto"
-        self.roots = [self.board, self.soc, self.extra / "software"]
+        self.roots = [self.board, self.soc, self.driver, self.extra / "software"]
         self.feature.mkdir(parents=True)
         self.feature_data = {"formatVersion": 1, "target": "Feature::Crypto", "kind": "SERVICE",
                              "version": "1.2.0", "sdkAbi": 1, "sourceDir": ".",
@@ -42,15 +43,15 @@ class ModuleCatalogChecks(unittest.TestCase):
 
     def test_independent_directories_and_only_selected_dependencies(self):
         catalog = self.catalog()
-        board, modules = catalog.resolve("ics-stm32h723zg:typed-base")
-        self.assertEqual(board.key, "NuttxModule::IcsH723Board:typed-base")
-        self.assertEqual([m.kind for m in modules], ["SOC", "BOARD"])
+        board, modules = catalog.resolve("ics-stm32h723zg:nsh")
+        self.assertEqual(board.key, "NuttxModule::IcsH723Board:nsh")
+        self.assertEqual([m.kind for m in modules], ["SOC", "DRIVER", "BOARD"])
         self.assertEqual(catalog.resolve("sim:nsh")[1], [])
         self.assertEqual([m.kind for m in catalog.resolve(board.key, ["Feature::Crypto"])[1]],
-                         ["SOC", "BOARD", "SERVICE"])
+                         ["SOC", "DRIVER", "BOARD", "SERVICE"])
         relocated = self.extra / "relocated-board"
         shutil.copytree(self.board, relocated)
-        other = self.catalog([relocated, self.soc])
+        other = self.catalog([relocated, self.soc, self.driver])
         self.assertEqual(other.resolve(board.key)[0].module.root, relocated.resolve())
 
     def test_registration_conflict_and_isolation(self):
@@ -59,12 +60,12 @@ class ModuleCatalogChecks(unittest.TestCase):
         copied = self.extra / "copy"
         shutil.copytree(self.board, copied)
         a = self.catalog([self.board])
-        b = self.catalog([copied, self.soc])
+        b = self.catalog([copied, self.soc, self.driver])
         with self.assertRaisesRegex(ValueError, "already exists"):
             self.catalog([self.board, copied])
         with self.assertRaisesRegex(ValueError, "No matching dependency.*Stm32H7Soc"):
-            a.resolve("NuttxModule::IcsH723Board:typed-base")
-        self.assertEqual(b.resolve("NuttxModule::IcsH723Board:typed-base")[0].module.root, copied.resolve())
+            a.resolve("NuttxModule::IcsH723Board:nsh")
+        self.assertEqual(b.resolve("NuttxModule::IcsH723Board:nsh")[0].module.root, copied.resolve())
         self.assertEqual(a.modules[0].root, self.board.resolve())
 
     def test_equal_board_directory_names_are_only_display_aliases(self):
@@ -72,11 +73,11 @@ class ModuleCatalogChecks(unittest.TestCase):
         shutil.copytree(self.board, other)
         data = json.loads((other / "module.json").read_text())
         self.write(other, dict(data, target="Other::Board", nativeTarget="Other::NativeBoard"))
-        catalog = self.catalog([self.board, self.soc, other])
+        catalog = self.catalog([self.board, self.soc, self.driver, other])
         with self.assertRaisesRegex(ValueError, "Ambiguous board"):
-            catalog.resolve("ics-stm32h723zg:typed-base")
-        self.assertEqual(catalog.resolve("Other::Board:typed-base")[0].module.root, other.resolve())
-        self.assertEqual(catalog.resolve("NuttxModule::IcsH723Board:typed-base")[0].module.root, self.board.resolve())
+            catalog.resolve("ics-stm32h723zg:nsh")
+        self.assertEqual(catalog.resolve("Other::Board:nsh")[0].module.root, other.resolve())
+        self.assertEqual(catalog.resolve("NuttxModule::IcsH723Board:nsh")[0].module.root, self.board.resolve())
     def test_cycle_missing_version_and_package(self):
         other = self.extra / "software/helper"
         other.mkdir()

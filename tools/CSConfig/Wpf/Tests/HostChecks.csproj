@@ -6,8 +6,10 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <DefaultItemExcludes>$(DefaultItemExcludes);bin/**;obj/**</DefaultItemExcludes>
+    <PathMap>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../..'))=/csconfig</PathMap>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../CSConfig.Wpf.csproj" />
+    <ProjectReference Include="../../Cli/CSConfig.Cli.csproj" />
   </ItemGroup>
 </Project>

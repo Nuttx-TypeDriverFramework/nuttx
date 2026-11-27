@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <termios.h>
 
@@ -23,53 +24,51 @@
 #include <nuttx/sched.h>
 #include <nuttx/semaphore.h>
 #include <nuttx/serial/tioctl.h>
+#include <nuttx/spinlock.h>
 #include <nuttx/syslog/syslog.h>
 #include <nuttx/typed/console.h>
-#include <nuttx/typed/init.h>
 #include <nuttx/typed/platform.h>
-#include <nuttx/typed/request.h>
+#include <nuttx/typed/types.h>
 #ifdef CONFIG_OS_UART
 #  include <nuttx/typed/uart.h>
 #endif
 
 #define CONSOLE_MAX_POLLWAITERS 4
 #define CONSOLE_TX_BUF_BYTES    256u
+#define CONSOLE_RX_BUF_BYTES    64u
 #define CONSOLE_ECHO_BUF_BYTES  64u
 #define CONSOLE_TX_TIMEOUT_MS   1000u
 
 struct os_console_state
 {
-  mutex_t          tx_lock;
-  mutex_t          rx_lock;
-  mutex_t          poll_lock;
-  sem_t            rx_sem;
-  struct termios   tc;
-  uint8_t          escape;
-  bool             early_registered;
-  volatile bool    handed_off;
+  mutex_t            tx_lock;
+  mutex_t            rx_lock;
+  spinlock_t         poll_lock;
+  sem_t              rx_sem;
+  struct termios     tc;
+  uint8_t            escape;
+  bool               early_registered;
+  volatile bool      handed_off;
   FAR struct pollfd *fds[CONSOLE_MAX_POLLWAITERS];
 #ifdef CONFIG_OS_UART
-  os_uart_session  *uart;
-  os_subscription  *rx_sub;
-  os_uart_rx_lease *rx_lease;
-  os_uart_rx_view   rx_view;
-  uint32_t          rx_offset;
+  os_uart            uart;
+  os_uart_listener   rx_listener;
+  uint8_t            rx_buf[CONSOLE_RX_BUF_BYTES];
+  uint32_t           rx_len;
+  uint32_t           rx_offset;
 #endif
 };
 
-/* 32-byte cache-line aligned static TX staging buffer in AXI SRAM so every
- * Stage-60 console/syslog batch hits the zero-copy DMA fast path.
- */
 #if defined(CONFIG_OS_UART)
 static uint8_t g_console_tx_buf[CONSOLE_TX_BUF_BYTES] aligned_data(32);
 #endif
 
 static struct os_console_state g_console =
 {
-  .tx_lock = NXMUTEX_INITIALIZER,
-  .rx_lock = NXMUTEX_INITIALIZER,
-  .poll_lock = NXMUTEX_INITIALIZER,
-  .rx_sem = SEM_INITIALIZER(0),
+  .tx_lock   = NXMUTEX_INITIALIZER,
+  .rx_lock   = NXMUTEX_INITIALIZER,
+  .poll_lock = SP_UNLOCKED,
+  .rx_sem    = SEM_INITIALIZER(0),
   .tc =
     {
       .c_iflag = ICRNL,
@@ -147,24 +146,47 @@ static bool console_can_use_typed_tx(void)
 #  endif
 
   return g_console.handed_off &&
-         g_console.uart != NULL &&
+         g_console.uart.v != 0u &&
          OSINIT_OS_READY() &&
          !OSINIT_IS_PANIC() &&
          !up_interrupt_context() &&
          !console_irqs_disabled() &&
          !sched_idletask() &&
-         !os_typed_in_dispatcher() &&
-         !os_typed_in_engine() &&
          !nxmutex_is_hold(&g_console.tx_lock);
 }
 
-static int console_send_typed_locked(const uint8_t *bytes, uint32_t len)
+static int map_os_tx_error(uint32_t code)
+{
+  switch (code)
+    {
+      case OS_TIMEOUT:
+        return -ETIMEDOUT;
+      case OS_CANCELLED:
+        return -ECANCELED;
+      case OS_BUSY:
+        return -EBUSY;
+      case OS_INVALID_ARGUMENT:
+        return -EINVAL;
+      default:
+        return -EIO;
+    }
+}
+
+static int console_send_typed_locked(const uint8_t *bytes,
+                                     uint32_t len,
+                                     uint32_t *out_sent)
 {
   uint32_t offset = 0u;
+
+  if (out_sent != NULL)
+    {
+      *out_sent = 0u;
+    }
 
   while (offset < len)
     {
       uint32_t chunk = len - offset;
+      uint32_t chunk_sent = 0u;
       os_result res;
 
       if (chunk > CONSOLE_TX_BUF_BYTES)
@@ -178,14 +200,17 @@ static int console_send_typed_locked(const uint8_t *bytes, uint32_t len)
         }
 
       res = os_uart_send(g_console.uart, g_console_tx_buf, chunk,
-                         OS_DEADLINE_MS(CONSOLE_TX_TIMEOUT_MS), NULL);
-      if (res.code != OS_OK)
+                         OS_DEADLINE_MS(CONSOLE_TX_TIMEOUT_MS), &chunk_sent);
+      offset += chunk_sent;
+      if (out_sent != NULL)
         {
-          console_lowputc_raw((const char *)(bytes + offset), len - offset);
-          return -EIO;
+          *out_sent = offset;
         }
 
-      offset += chunk;
+      if (res.code != OS_OK)
+        {
+          return map_os_tx_error(res.code);
+        }
     }
 
   return 0;
@@ -205,7 +230,9 @@ static ssize_t console_write_formatted(const char *buffer, size_t buflen,
 #if defined(CONFIG_OS_UART)
   if (console_can_use_typed_tx())
     {
+      uint16_t src_span[CONSOLE_TX_BUF_BYTES];
       uint32_t batch = 0u;
+      size_t confirmed_src = 0u;
       int ret = nxmutex_lock(&g_console.tx_lock);
       if (ret < 0)
         {
@@ -215,6 +242,8 @@ static ssize_t console_write_formatted(const char *buffer, size_t buflen,
       for (i = 0u; i < buflen; i++)
         {
           char ch = buffer[i];
+          bool insert_cr = false;
+
           if ((oflag & OPOST) != 0u)
             {
               if (ch == '\r' && (oflag & OCRNL) != 0u)
@@ -224,32 +253,60 @@ static ssize_t console_write_formatted(const char *buffer, size_t buflen,
 
               if (ch == '\n' && (oflag & (ONLCR | ONLRET)) != 0u)
                 {
-                  if (batch >= CONSOLE_TX_BUF_BYTES)
-                    {
-                      (void)console_send_typed_locked(g_console_tx_buf, batch);
-                      batch = 0u;
-                    }
-
-                  g_console_tx_buf[batch++] = '\r';
+                  insert_cr = true;
                 }
             }
 
-          if (batch >= CONSOLE_TX_BUF_BYTES)
+          if (batch + (insert_cr ? 2u : 1u) > CONSOLE_TX_BUF_BYTES)
             {
-              (void)console_send_typed_locked(g_console_tx_buf, batch);
+              uint32_t wire_sent = 0u;
+              uint32_t k;
+              int rc = console_send_typed_locked(g_console_tx_buf, batch,
+                                                 &wire_sent);
+              for (k = 0u; k < wire_sent && k < batch; k++)
+                {
+                  confirmed_src += src_span[k];
+                }
               batch = 0u;
+              if (rc < 0)
+                {
+                  nxmutex_unlock(&g_console.tx_lock);
+                  return confirmed_src > 0u ? (ssize_t)confirmed_src :
+                                              (ssize_t)rc;
+                }
             }
 
-          g_console_tx_buf[batch++] = (uint8_t)ch;
+          if (insert_cr)
+            {
+              g_console_tx_buf[batch] = '\r';
+              src_span[batch] = 0u;
+              batch++;
+            }
+
+          g_console_tx_buf[batch] = (uint8_t)ch;
+          src_span[batch] = 1u;
+          batch++;
         }
 
       if (batch > 0u)
         {
-          (void)console_send_typed_locked(g_console_tx_buf, batch);
+          uint32_t wire_sent = 0u;
+          uint32_t k;
+          int rc = console_send_typed_locked(g_console_tx_buf, batch,
+                                             &wire_sent);
+          for (k = 0u; k < wire_sent && k < batch; k++)
+            {
+              confirmed_src += src_span[k];
+            }
+          if (rc < 0)
+            {
+              nxmutex_unlock(&g_console.tx_lock);
+              return confirmed_src > 0u ? (ssize_t)confirmed_src : (ssize_t)rc;
+            }
         }
 
       nxmutex_unlock(&g_console.tx_lock);
-      return (ssize_t)buflen;
+      return (ssize_t)confirmed_src;
     }
 #endif
 
@@ -287,7 +344,8 @@ static void console_echo_raw(const char *buf, size_t len)
     {
       if (nxmutex_lock(&g_console.tx_lock) >= 0)
         {
-          (void)console_send_typed_locked((const uint8_t *)buf, (uint32_t)len);
+          (void)console_send_typed_locked((const uint8_t *)buf,
+                                          (uint32_t)len, NULL);
           nxmutex_unlock(&g_console.tx_lock);
           return;
         }
@@ -298,69 +356,52 @@ static void console_echo_raw(const char *buf, size_t len)
 
 static void console_flush_rx_locked(void)
 {
-  os_uart_rx_lease *lease = NULL;
+  os_uart_rx_info info;
 
-  if (g_console.rx_lease != NULL)
-    {
-      (void)os_uart_release_rx(g_console.rx_lease);
-      g_console.rx_lease = NULL;
-      memset(&g_console.rx_view, 0, sizeof(g_console.rx_view));
-      g_console.rx_offset = 0u;
-    }
+  g_console.rx_len = 0u;
+  g_console.rx_offset = 0u;
+  g_console.escape = 0u;
 
-  if (g_console.uart != NULL)
+  if (g_console.handed_off && g_console.uart.v != 0u)
     {
-      while (os_uart_try_receive(g_console.uart, &lease).code == OS_OK &&
-             lease != NULL)
+      while (os_uart_read(g_console.uart, g_console.rx_buf,
+                          sizeof(g_console.rx_buf),
+                          OS_DEADLINE_IMMEDIATE, &info).code == OS_OK &&
+             info.bytes_read > 0u)
         {
-          (void)os_uart_release_rx(lease);
-          lease = NULL;
         }
     }
-
-  g_console.escape = 0u;
 }
 
-static bool console_try_fill_lease_locked(void)
+static bool console_try_fill_rx_locked(void)
 {
-  while (g_console.rx_lease == NULL ||
-         g_console.rx_offset >= g_console.rx_view.length)
+  os_uart_rx_info info;
+  os_result res;
+
+  if (g_console.rx_offset < g_console.rx_len)
     {
-      os_uart_rx_lease *lease = NULL;
-      os_uart_rx_view view;
-
-      if (g_console.rx_lease != NULL)
-        {
-          (void)os_uart_release_rx(g_console.rx_lease);
-          g_console.rx_lease = NULL;
-          g_console.rx_offset = 0u;
-        }
-
-      if (!g_console.handed_off || g_console.uart == NULL)
-        {
-          return false;
-        }
-
-      if (os_uart_try_receive(g_console.uart, &lease).code != OS_OK ||
-          lease == NULL)
-        {
-          return false;
-        }
-
-      memset(&view, 0, sizeof(view));
-      if (os_uart_rx_get_view(lease, &view).code != OS_OK ||
-          view.bytes == NULL || view.length == 0u)
-        {
-          (void)os_uart_release_rx(lease);
-          continue;
-        }
-
-      g_console.rx_lease = lease;
-      g_console.rx_view = view;
-      g_console.rx_offset = 0u;
       return true;
     }
 
+  g_console.rx_len = 0u;
+  g_console.rx_offset = 0u;
+
+  if (!g_console.handed_off || g_console.uart.v == 0u)
+    {
+      return false;
+    }
+
+  memset(&info, 0, sizeof(info));
+  res = os_uart_read(g_console.uart, g_console.rx_buf,
+                     sizeof(g_console.rx_buf),
+                     OS_DEADLINE_IMMEDIATE, &info);
+  if (res.code != OS_OK || info.bytes_read == 0u)
+    {
+      return false;
+    }
+
+  g_console.rx_len = info.bytes_read;
+  g_console.rx_offset = 0u;
   return true;
 }
 #endif
@@ -375,7 +416,6 @@ static int console_open(FAR struct file *filep)
 
 static int console_close(FAR struct file *filep)
 {
-  /* Never close persistent g_console.uart when child tasks close fd 0/1/2 */
   (void)filep;
   return 0;
 }
@@ -415,7 +455,7 @@ static ssize_t console_read(FAR struct file *filep, FAR char *buffer,
       bool canonical = (lflag & ICANON) != 0u;
       char ch;
 
-      if (!console_try_fill_lease_locked())
+      if (!console_try_fill_rx_locked())
         {
           if (echo_len > 0u)
             {
@@ -453,11 +493,10 @@ static ssize_t console_read(FAR struct file *filep, FAR char *buffer,
           continue;
         }
 
-      ch = (char)g_console.rx_view.bytes[g_console.rx_offset++];
-      if (g_console.rx_offset >= g_console.rx_view.length)
+      ch = (char)g_console.rx_buf[g_console.rx_offset++];
+      if (g_console.rx_offset >= g_console.rx_len)
         {
-          (void)os_uart_release_rx(g_console.rx_lease);
-          g_console.rx_lease = NULL;
+          g_console.rx_len = 0u;
           g_console.rx_offset = 0u;
         }
 
@@ -705,9 +744,9 @@ static int console_ioctl(FAR struct file *filep, int cmd, unsigned long arg)
             }
 
 #if defined(CONFIG_OS_UART)
-          if (console_try_fill_lease_locked() && g_console.rx_lease != NULL)
+          if (console_try_fill_rx_locked())
             {
-              avail = (int)(g_console.rx_view.length - g_console.rx_offset);
+              avail = (int)(g_console.rx_len - g_console.rx_offset);
             }
 #endif
           nxmutex_unlock(&g_console.rx_lock);
@@ -725,7 +764,7 @@ static int console_poll(FAR struct file *filep, FAR struct pollfd *fds,
 {
   pollevent_t eventset = 0;
   int slot_idx = -1;
-  int ret;
+  irqstate_t flags;
   int i;
 
   (void)filep;
@@ -734,12 +773,7 @@ static int console_poll(FAR struct file *filep, FAR struct pollfd *fds,
       return -ENOSYS;
     }
 
-  ret = nxmutex_lock(&g_console.poll_lock);
-  if (ret < 0)
-    {
-      return ret;
-    }
-
+  flags = spin_lock_irqsave(&g_console.poll_lock);
   if (setup)
     {
       for (i = 0; i < CONSOLE_MAX_POLLWAITERS; i++)
@@ -756,7 +790,7 @@ static int console_poll(FAR struct file *filep, FAR struct pollfd *fds,
       if (slot_idx < 0)
         {
           fds->priv = NULL;
-          nxmutex_unlock(&g_console.poll_lock);
+          spin_unlock_irqrestore(&g_console.poll_lock, flags);
           return -EBUSY;
         }
     }
@@ -765,22 +799,22 @@ static int console_poll(FAR struct file *filep, FAR struct pollfd *fds,
       FAR struct pollfd **slot = (FAR struct pollfd **)fds->priv;
       *slot = NULL;
       fds->priv = NULL;
-      nxmutex_unlock(&g_console.poll_lock);
+      spin_unlock_irqrestore(&g_console.poll_lock, flags);
       return 0;
     }
   else
     {
-      nxmutex_unlock(&g_console.poll_lock);
+      spin_unlock_irqrestore(&g_console.poll_lock, flags);
       return 0;
     }
 
-  nxmutex_unlock(&g_console.poll_lock);
+  spin_unlock_irqrestore(&g_console.poll_lock, flags);
 
   eventset |= POLLOUT;
 #if defined(CONFIG_OS_UART)
   if (nxmutex_lock(&g_console.rx_lock) >= 0)
     {
-      if (console_try_fill_lease_locked())
+      if (console_try_fill_rx_locked())
         {
           eventset |= POLLIN;
         }
@@ -789,23 +823,21 @@ static int console_poll(FAR struct file *filep, FAR struct pollfd *fds,
     }
 #endif
 
-  if (nxmutex_lock(&g_console.poll_lock) >= 0)
-    {
-      poll_notify(&g_console.fds[slot_idx], 1, eventset);
-      nxmutex_unlock(&g_console.poll_lock);
-    }
+  flags = spin_lock_irqsave(&g_console.poll_lock);
+  poll_notify(&g_console.fds[slot_idx], 1, eventset);
+  spin_unlock_irqrestore(&g_console.poll_lock, flags);
 
   return 0;
 }
 
 static const struct file_operations g_console_fops =
 {
-  .open = console_open,
+  .open  = console_open,
   .close = console_close,
-  .read = console_read,
+  .read  = console_read,
   .write = console_write,
   .ioctl = console_ioctl,
-  .poll = console_poll
+  .poll  = console_poll
 };
 
 void os_console_early_initialize(void)
@@ -837,9 +869,9 @@ static void console_lowputc_crlf(const char *buf, size_t len)
     {
       char ch = buf[i];
       if (ch == '\n' && prev != '\r')
-        {
-          up_putc('\r');
-        }
+      {
+        up_putc('\r');
+      }
 
       up_putc((unsigned char)ch);
       prev = ch;
@@ -870,6 +902,10 @@ static int console_syslog_putc_force(FAR syslog_channel_t *channel, int ch)
 static ssize_t console_syslog_write(FAR syslog_channel_t *channel,
                                     FAR const char *buf, size_t buflen)
 {
+  uint32_t batch = 0u;
+  char prev = '\0';
+  size_t i;
+
   if (buflen == 0u)
     {
       return 0;
@@ -885,40 +921,43 @@ static ssize_t console_syslog_write(FAR syslog_channel_t *channel,
       return console_syslog_write_force(channel, buf, buflen);
     }
 
-  {
-    uint32_t batch = 0u;
-    char prev = '\0';
-    size_t i;
+  for (i = 0u; i < buflen; i++)
+    {
+      char ch = buf[i];
+      if (ch == '\n' && prev != '\r')
+        {
+          if (batch >= CONSOLE_TX_BUF_BYTES)
+            {
+              if (console_send_typed_locked(g_console_tx_buf, batch, NULL) < 0)
+                {
+                  console_lowputc_raw((const char *)g_console_tx_buf, batch);
+                }
+              batch = 0u;
+            }
 
-    for (i = 0u; i < buflen; i++)
-      {
-        char ch = buf[i];
-        if (ch == '\n' && prev != '\r')
-          {
-            if (batch >= CONSOLE_TX_BUF_BYTES)
-              {
-                (void)console_send_typed_locked(g_console_tx_buf, batch);
-                batch = 0u;
-              }
+          g_console_tx_buf[batch++] = '\r';
+        }
 
-            g_console_tx_buf[batch++] = '\r';
-          }
+      if (batch >= CONSOLE_TX_BUF_BYTES)
+        {
+          if (console_send_typed_locked(g_console_tx_buf, batch, NULL) < 0)
+            {
+              console_lowputc_raw((const char *)g_console_tx_buf, batch);
+            }
+          batch = 0u;
+        }
 
-        if (batch >= CONSOLE_TX_BUF_BYTES)
-          {
-            (void)console_send_typed_locked(g_console_tx_buf, batch);
-            batch = 0u;
-          }
+      g_console_tx_buf[batch++] = (uint8_t)ch;
+      prev = ch;
+    }
 
-        g_console_tx_buf[batch++] = (uint8_t)ch;
-        prev = ch;
-      }
-
-    if (batch > 0u)
-      {
-        (void)console_send_typed_locked(g_console_tx_buf, batch);
-      }
-  }
+  if (batch > 0u)
+    {
+      if (console_send_typed_locked(g_console_tx_buf, batch, NULL) < 0)
+        {
+          console_lowputc_raw((const char *)g_console_tx_buf, batch);
+        }
+    }
 
   nxmutex_unlock(&g_console.tx_lock);
   return (ssize_t)buflen;
@@ -933,12 +972,12 @@ static int console_syslog_putc(FAR syslog_channel_t *channel, int ch)
 
 static const struct syslog_channel_ops_s g_console_syslog_ops =
 {
-  .sc_putc = console_syslog_putc,
-  .sc_force = console_syslog_putc_force,
-  .sc_flush = NULL,
-  .sc_write = console_syslog_write,
+  .sc_putc        = console_syslog_putc,
+  .sc_force       = console_syslog_putc_force,
+  .sc_flush       = NULL,
+  .sc_write       = console_syslog_write,
   .sc_write_force = console_syslog_write_force,
-  .sc_close = NULL
+  .sc_close       = NULL
 };
 
 static syslog_channel_t g_console_syslog_channel =
@@ -953,93 +992,87 @@ static syslog_channel_t g_console_syslog_channel =
 };
 #  endif /* CONFIG_SYSLOG_REGISTER */
 
-static void console_wake_rx_waiters(void)
+/* §6.5 U9: Non-blocking ISR-safe wakeup callback using OS_CONTAINER_OF */
+static void console_wake_rx_waiters(struct os_console_state *con)
 {
+  irqstate_t flags;
   int sval = 0;
 
-  if (nxsem_get_value(&g_console.rx_sem, &sval) == 0 && sval <= 0)
+  if (nxsem_get_value(&con->rx_sem, &sval) == 0 && sval <= 0)
     {
-      (void)nxsem_post(&g_console.rx_sem);
+      (void)nxsem_post(&con->rx_sem);
     }
 
-  if (nxmutex_lock(&g_console.poll_lock) >= 0)
-    {
-      poll_notify(g_console.fds, CONSOLE_MAX_POLLWAITERS, POLLIN);
-      nxmutex_unlock(&g_console.poll_lock);
-    }
+  flags = spin_lock_irqsave(&con->poll_lock);
+  poll_notify(con->fds, CONSOLE_MAX_POLLWAITERS, POLLIN);
+  spin_unlock_irqrestore(&con->poll_lock, flags);
 }
 
-static void console_uart_event_cb(void *context, const os_uart_event *event)
+static void console_on_uart_event(os_uart_listener *self, uint32_t events)
 {
-  (void)context;
-  if (event == NULL)
-    {
-      return;
-    }
+  struct os_console_state *con =
+      OS_CONTAINER_OF(self, struct os_console_state, rx_listener);
 
-  if (event->kind == OS_UART_EVENT_RX_AVAILABLE ||
-      event->kind == OS_UART_EVENT_RX_IDLE ||
-      event->kind == OS_UART_EVENT_RX_ERROR)
+  if ((events & (OS_UART_EV_RX_READY | OS_UART_EV_ERROR)) != 0u)
     {
-      console_wake_rx_waiters();
+      console_wake_rx_waiters(con);
     }
 }
 
 #endif /* CONFIG_OS_UART && CONFIG_OS_CONSOLE */
 
-static os_result os_console_sys_init(const os_platform_boot_desc *boot)
+os_result os_console_late_initialize(void)
 {
 #if defined(CONFIG_OS_UART) && defined(CONFIG_OS_CONSOLE)
-  const os_device_boot_desc *dev;
-  os_uart_open_options opts;
+  const os_device_desc *dev;
+  char path[64];
   os_uart_state st;
   os_result res;
-  uint32_t ev_mask;
+  int n;
 
-  if (boot == NULL || boot->console_device_id == 0u)
+  if (g_console.handed_off && g_console.uart.v != 0u)
     {
       return OS_RESULT_OK;
     }
 
-  if (g_console.handed_off && g_console.uart != NULL)
+  dev = os_platform_chosen_console();
+  if (dev == NULL || dev->name == NULL)
     {
       return OS_RESULT_OK;
     }
 
-  dev = os_platform_find_device(boot->console_device_id);
-  if (dev == NULL || dev->path == NULL || dev->family_id != OS_FAMILY_UART)
+  if (dev->family != OS_FAMILY_UART)
     {
-      return os_plat_res(OS_CONFIG_CONFLICT);
+      return os_typed_res(OS_CONFIG_CONFLICT, OS_DOMAIN_PLATFORM, 0u, 0u);
     }
 
-  memset(&opts, 0, sizeof(opts));
-  opts.flags = OS_OPEN_CONFIG_OWNER;
-  opts.rx_profile.mode = OS_UART_RX_RAW_CHUNK;
+  n = snprintf(path, sizeof(path), "/dev/typed/%s", dev->name);
+  if (n <= 0 || (size_t)n >= sizeof(path))
+    {
+      return os_typed_res(OS_INVALID_ARGUMENT, OS_DOMAIN_PLATFORM, 0u, 0u);
+    }
 
-  res = os_uart_open(dev->path, &opts, &g_console.uart);
+  res = os_uart_open_path(path, &g_console.uart);
   if (res.code != OS_OK)
     {
       return res;
     }
 
-  ev_mask = OS_UART_EVENT_BIT(OS_UART_EVENT_RX_AVAILABLE) |
-            OS_UART_EVENT_BIT(OS_UART_EVENT_RX_IDLE) |
-            OS_UART_EVENT_BIT(OS_UART_EVENT_RX_ERROR);
-  res = os_uart_subscribe(g_console.uart, ev_mask, console_uart_event_cb,
-                          &g_console, &g_console.rx_sub);
+  g_console.rx_listener.on_event = console_on_uart_event;
+  res = os_uart_set_listener(g_console.uart, &g_console.rx_listener,
+                             OS_UART_EV_RX_READY | OS_UART_EV_ERROR);
   if (res.code != OS_OK)
     {
       (void)os_uart_close(g_console.uart, OS_DEADLINE_MS(200));
-      (void)os_uart_release(g_console.uart);
-      g_console.uart = NULL;
+      g_console.uart.v = 0u;
       return res;
     }
 
   memset(&st, 0, sizeof(st));
   if (os_uart_get_state(g_console.uart, &st).code == OS_OK &&
-      st.actual_baudrate != 0u)
+      st.actual_line.baudrate != 0u)
     {
-      g_console.tc.c_speed = (speed_t)st.actual_baudrate;
+      g_console.tc.c_speed = (speed_t)st.actual_line.baudrate;
     }
 
   g_console.handed_off = true;
@@ -1048,12 +1081,9 @@ static os_result os_console_sys_init(const os_platform_boot_desc *boot)
   (void)syslog_channel_register(&g_console_syslog_channel);
 #  endif
 
-  console_wake_rx_waiters();
+  console_wake_rx_waiters(&g_console);
   return OS_RESULT_OK;
 #else
-  (void)boot;
   return OS_RESULT_OK;
 #endif
 }
-OS_SYS_INIT(os_console_service, os_console_sys_init,
-            OS_INIT_LEVEL_SERVICE, 10);

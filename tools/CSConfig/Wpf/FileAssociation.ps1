@@ -8,7 +8,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$progId = 'Nuttx.CSConfig.Document'
+$progId = 'CSConfig.Document'
 $classes = 'HKCU:\Software\Classes'
 $openWith = "$classes\.csconfig\OpenWithProgids"
 $program = "$classes\$progId"

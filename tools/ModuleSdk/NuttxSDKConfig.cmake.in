@@ -3,9 +3,11 @@
 set(NuttxSDK_VERSION "@PROJECT_VERSION@")
 set(NuttxSDK_ABI 1)
 set(NuttxSDK_CORE_SOURCE "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_DATADIR@/nuttx/core")
-set(NuttxSDK_HOST_PROJECT "${NuttxSDK_CORE_SOURCE}/tools/CSConfig/Runtime/CSConfig.Runtime.csproj")
+set(NuttxSDK_HOST_PROJECT "${NuttxSDK_CORE_SOURCE}/tools/CSConfig/Cli/CSConfig.Cli.csproj")
 if(NOT EXISTS "${NuttxSDK_CORE_SOURCE}/CMakeLists.txt" OR
-   NOT EXISTS "${NuttxSDK_HOST_PROJECT}")
+   NOT EXISTS "${NuttxSDK_HOST_PROJECT}" OR
+   NOT EXISTS "${NuttxSDK_CORE_SOURCE}/tools/CSConfig/Wpf/CSConfig.Wpf.csproj" OR
+   NOT EXISTS "${NuttxSDK_CORE_SOURCE}/tools/CSConfig/Hosts/NuttX/CSConfig.NuttX.csproj")
   set(NuttxSDK_FOUND FALSE)
   set(NuttxSDK_NOT_FOUND_MESSAGE "NuttxSDK source or Host project is missing")
   return()
