@@ -54,10 +54,10 @@
 ## 固件实现
 
 - **启动**：芯片包 `__start()` 中先执行 Stage 0（只校验并直读 DTB 的定长前置引导头以配 PLL、开 Cache、点亮早期串口，绝不在早期盲区跑 FDT 树解析；校验失败用内嵌默认 DTB）；上游公共 ARMv7-M 向量表和 `start()` 保持不变。之后由标准钩子 `board_late_initialize()` 调用 `os_platform_boot`：解码后半段 FDT 树、解析别名、按层级父先子后 probe。DTB 是不可信输入，固件必须完整校验。
-- **原厂库使用规则**：初始化与去初始化使用 HAL（无 HAL 的芯片使用其官方标准外设库）；寄存器访问使用 HAL 宏或 LL；**禁止使用 HAL 的 IT/DMA 传输状态机和 HAL 回调**；禁止直接写寄存器位域（`regs->CR1 |= ...`、`GPIOx->MODER`、`getreg32/putreg32`），禁止用基址加步长猜端口或手算门控位。中断通过 IRQ Provider 挂接。
-- **执行与会话模型（零 `void*`）**：常规收发采用同步阻塞、带截止时间、可跨任务中止，串口接收直接拷入用户的 `uint8_t *buf`；提供零后台线程的侵入式底层事件回调（严禁在回调内阻塞）；后端与监听器一律采用侵入式结构体指针配合 `OS_CONTAINER_OF`，禁止裸 `void*`。点对点外设（UART）单会话独占，共享总线（SPI/I2C）支持多从机多会话并发与事务互斥仲裁。不使用框架后台线程，也不用工作队列推进数据路径。
+- **原厂库使用规则**：由内核外设族层统一托管多域可达性、Cache 同步与分片 Bounce 后，芯片适配层按显式 `cpu` / `dma` 双槽位**直接对接原厂 HAL/LL 库函数**（如 `HAL_UART_Transmit_IT`、`HAL_UART_Transmit_DMA`、`HAL_SD_ReadBlocks_DMA`）；外设初始化与协议握手阶段（如 SDMMC 读卡信息等少量字节控制面）即使设备树配置为 DMA 也允许直接使用简短轮询完成（见 [ADR-005](Documentation/design/typed-driver-framework/adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）。禁止直接裸写寄存器位域（`regs->CR1 |= ...`、`GPIOx->MODER`、`getreg32/putreg32`），禁止用基址加步长猜端口或手算门控位。中断通过 IRQ Provider 挂接。
+- **执行与会话模型（零 `void*`）**：常规收发采用同步阻塞、带截止时间、可跨任务中止；流式外设（如 UART）`open` 不传接收缓冲，需要接收时通过 `start_receive` 显式传入缓冲并由 `os_uart_read` 拷出；提供零后台线程的侵入式底层事件回调（严禁在回调内阻塞）；后端与监听器一律采用侵入式结构体指针配合 `OS_CONTAINER_OF`，禁止裸 `void*`。点对点外设（UART）单会话独占，共享总线（SPI/I2C）支持多从机多会话并发与事务互斥仲裁。不使用框架后台线程，也不用工作队列推进数据路径。
 - **句柄**：所有对外句柄都是带代际号的值类型。
-- **DMA 与内存安全**：框架常驻 DMA 池按物理内存域划分（如 D2 与 `BDMA` 专属 D3 域），由 MPU 配为 Normal Non-Cacheable（严禁配为 Device/Strongly-Ordered）；应用传入的调用者缓冲区按实际总线主控核验可达性与 Cache Line 边界（TX 写回 Clean、RX 对齐双 Invalidate、非对齐首尾或不可达 DTCM 走分片 Bounce），严禁对共享 Cache Line 的非对齐 RX 缓冲区直接 Invalidate，严禁静默改用轮询传输。UART 接收使用循环 DMA。
+- **DMA 与全可缓存内存安全**：全片保持标准可缓存内存布局（不在链接脚本中强制划分专门的 Non-Cacheable 区），统一依靠 Cache Line（32B）独占对齐与显式 D-Cache `Clean` / `Invalidate` 保证一致性；内核外设族层全权托管调用者缓冲区与 `start_receive` 缓冲的可达性与对齐分流（TX 写回 Clean、RX 对齐双 Invalidate、非对齐首尾或不可达 DTCM 自动经普通可缓存段内 `_Alignas(cache_line)` Bounce 块或微环分片中转），芯片层只面向已洗净的安全地址对接原厂库；严禁对共享 Cache Line 的非对齐 RX 缓冲区直接 Invalidate，数据面显式禁 Bounce 时严禁静默改用轮询。
 - **多实例**：每个实例拥有自己的 HAL handle、IRQ/DMA 上下文、收发状态和关闭状态。允许共享实现和内存池，但数据与状态必须归属正确的实例。关闭 A、切换控制台、改变节点顺序，都不能影响 B。禁止复制“串口一驱动”“串口二驱动”来通过双口测试。
 - 框架以 C 为接口，本阶段不增加 C++ 或托管包装。
 

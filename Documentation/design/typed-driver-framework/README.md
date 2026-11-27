@@ -25,7 +25,7 @@
   - [ADR-002：两段式 `.dtb` 引导与单固件多板预留机制](adr/ADR-002-two-stage-dtb-and-single-firmware-multiboard.md)
   - [ADR-003：零 `void*` 强类型句柄、侵入式后端与会话并发模型](adr/ADR-003-zero-void-ptr-handles-and-session-models.md)
   - [ADR-004：多主控、多内存域与 Cache Line 安全契约](adr/ADR-004-multi-domain-dma-and-cacheline-safety.md)
-  - [ADR-005：内核全托管 DMA 控制反转（IoC）与显式 CPU/DMA 后端双接口演进蓝图](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)
+  - [ADR-005：全可缓存内存、内核全托管 DMA 与极简芯片对接设计（伪代码定稿）](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)
 - **历史诊断与演进背景**：
   - [设计与实现问题审阅报告（design-and-implementation-review.md）](design-and-implementation-review.md) — I1–I40 问题台账与 v2 减法重构推导依据。
 

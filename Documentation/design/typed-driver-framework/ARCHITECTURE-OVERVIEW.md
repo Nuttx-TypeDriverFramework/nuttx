@@ -17,12 +17,11 @@
 3. **零 `void*` 强类型 C11 驱动与外设族契约（`nuttx/include/nuttx/typed/`、`nuttx/drivers/typed/`）**
    - 应用句柄（`os_uart`、`os_spi`、`os_mtd`）均为携带 16 位代际号（generation）的 32 位值类型，关闭后旧句柄立即失效。
    - 字节缓冲统一使用 `uint8_t *` / `const uint8_t *`；后端接口（`os_uart_backend`、`os_spi_backend`、`os_mtd_backend`）与中断事件监听器（`os_uart_listener`、`os_irq_listener`、`stm32h7_dma_listener`）一律采用侵入式结构体与 `OS_CONTAINER_OF` 还原上下文，公开与后端头文件零 `void*`。
-   - 点对点外设（`os_uart`）采用单会话独占模型 + 硬件循环 DMA 环形缓冲 + `os_uart_read` 直接拷入调用者缓冲；共享总线（`os_spi`）支持同一总线下多从机并发会话、片选冲突拦截与按事务互斥仲裁（`os_spi_transfer`、`os_spi_transfer_seq`）。
+   - 点对点外设（`os_uart`）采用单会话独占模型，`os_uart_open` 与显式 `start_receive` 解耦（只发不收零内存浪费），底层硬件循环 DMA 配合 `os_uart_read` 直接拷入调用者缓冲；共享总线（`os_spi`）支持同一总线下多从机并发会话、片选冲突拦截与按事务互斥仲裁（`os_spi_transfer`、`os_spi_transfer_seq`）。
    - 强类型设备统一位于 `/dev/typed/` 命名空间下，VFS 由 `fs_typed_namespace.c` 守卫禁止普通驱动抢占该前缀；`/dev/console` 由 `console.c` 保留完整 TTY 行规程并桥接到 `os_uart_read` + `os_uart_listener`。
-4. **多主控、多内存域与 Cache Line 安全层（`<nuttx/typed/dma.h>`）**
+4. **全可缓存内存、内核全托管 DMA 与 Cache Line 安全层（`<nuttx/typed/dma.h>`、[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**
    - 芯片模型（`PartSelection`）完整导出总线主控掩码与物理内存窗口（`os_memory_window`），启动期 `stm32h7_memory_initialize` 结合 `SCB`/`MPU` 硬件寄存器实况核验生效 Cache 策略。
-   - 常驻 DMA 池按物理域划分（`.bss.dma_nc_d2*`、`.bss.dma_nc_d3*`），由链接脚本放入独立 SRAM 区并由 MPU 配置为 Normal Non-Cacheable（`TEX=001, C=0, B=0`）。
-   - 调用者缓冲区经 `os_dma_prepare_tx` / `os_dma_prepare_rx` / `os_dma_stream` 严格执行决策矩阵：TX Write-Back 执行 Clean；RX Cache-Line 对齐执行双 Invalidate；RX 首尾非对齐或 DTCM 不可达内存自动经所属域 Bounce 槽分片搬运，绝不对非对齐首尾执行 Invalidate 破坏同行相邻变量（下一阶段将 `os_dma_stream` 控制流进一步上提至内核外设族层全权托管、芯片层拆分为显式 `cpu`/`dma` 槽位的演进规范见 [ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）。
+   - 全片保持标准可缓存内存布局（无需在链接脚本中划分专门的 Non-Cacheable 专区），统一依靠 32B Cache Line 独占对齐（`_Alignas`）与显式 D-Cache `Clean` / `Invalidate` 保证一致性；内核外设族层全权托管 `DMA` / `CPU` 分流、Cache 维护与内部 `_Alignas` Bounce / 256B 微环分片兜底，芯片适配层按显式 `cpu` / `dma` 双槽位极简对接原厂 HAL/LL（握手控制面允许直接使用短轮询）。
 
 ---
 
