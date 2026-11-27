@@ -1,56 +1,226 @@
-# ADR-005：内核全托管 DMA 控制反转（IoC）与显式 CPU/DMA 后端双接口演进蓝图
+# ADR-005：内核全托管 DMA 与芯片层极简对接设计（伪代码讨论稿）
 
-- **状态**：已达成架构共识（v2.1 芯片适配层极简瘦身演进规范；对外应用 API 与设备树语法零破坏）
-- **关联决策**：DEC-12、[ADR-004](ADR-004-multi-domain-dma-and-cacheline-safety.md)、[PRODUCT-ARCHITECTURE.md](../PRODUCT-ARCHITECTURE.md) §2–§4
+- **状态**：待审阅讨论（v2.1 内部重构草案，对外应用 API 与 `board.cs` 零破坏）
+- **一句话目标**：内核外设族包办一切 DTCM / 跨内存域 Bounce / Cache Line 对齐分片；芯片厂维护者无脑对接自家 `HAL_XXX_IT` / `HAL_XXX_DMA`。
 
-## 背景与问题
+---
 
-在完成 v2 平台层 `<nuttx/typed/dma.h>`（`os_memory_window`、`os_dma_prepare_tx`、`os_dma_prepare_rx`、`os_dma_stream`）落地后，多主控内存可达性、32B Cache Line 对齐与跨内存域 Bounce 算法已集中至内核平台层；但在外设族与芯片驱动的分工界面上，仍由各芯片驱动（如 `stm32h7_uart.c`、`stm32h7_spi.c`）自行持有 `os_dma_stream`、自行判断 `DMA` 或 `CPU` 分支、自行编写多片 DMA 续传循环及 SPI 半双工 Dummy 缓冲区。
+## 1. 设备树导出给内核的静态底牌（构建期生成）
 
-这导致两个痛点：
-1. **芯片维护者仍需理解分段续传状态机**：第三方芯片原厂工程师无法直接一行代码绑定原厂标准库（如 `HAL_UART_Transmit_DMA`、`HAL_SD_ReadBlocks_DMA`），因为原始调用者缓冲区可能位于不可达 `DTCM`、超出 `uint16_t` 单次计数上限或违反外设字对齐要求。
-2. **多芯片重复样板代码**：每新增一个芯片系列或新总线外设（如 I2C、SDMMC、QSPI），驱动作者都要重复编写一遍流式分片与半双工中转胶水。
+```csharp
+// board.cs：外设用哪个 DMA、哪个通道、中断优先级多少，全部静态写死
+Stm32H7Uart.Create("uart0", H723, ClockPlan, H723.USART1, tx: H723.PA9, rx: H723.PA10,
+    useDma: true, rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1,
+    nvic: new UartNvic(Uart: 8, RxDma: 8, TxDma: 8));
 
-## 决策（控制反转：内核外设族全权托管，芯片层纯对接原厂库）
+Stm32H7Uart.Create("lpuart1", H723, ClockPlan, H723.LPUART1, tx: H723.PA9, rx: H723.PA10,
+    useDma: true, rxDma: H723.BDMA.Channel0, txDma: H723.BDMA.Channel1); // 自动推导 D3 域
+```
 
-### 1. 设备树静态绑定事实直达内核外设族层
+```c
+// 生成进 typed_firmware.c，直接喂给内核外设族（uart.c / spi.c / sdmmc.c）
+struct family_dma_caps {
+    bool     use_tx_dma;
+    uint8_t  tx_master_id;      // 如 DMA1=1, BDMA=3, SDMMC1_IDMA=5
+    uint16_t tx_align_bytes;    // 如 UART=1, SDMMC_IDMA=4
+    uint32_t tx_max_step_bytes; // 如 DMA1=65535, SPIv2=32768
 
-外设实例使用哪个 DMA 主控（如 `STM32H7_DMA1_MASTER_ID`、`STM32H7_BDMA_MASTER_ID`、`STM32H7_SDMMC1_IDMA_MASTER_ID`）、哪条通道/请求线、硬件字节对齐要求（如串口 `1` 字节、H7 SDMMC IDMA `4` 字节）、单次最大传输字节数、中断优先级、以及收/发方向分别采用 `DMA` 还是 `CPU` 中断，全部在 `BoardDefinition` 设备树中声明并导出至内核外设族层可见的静态配置中。
+    bool     use_rx_dma;
+    uint8_t  rx_master_id;
+    uint16_t rx_align_bytes;
+    uint32_t rx_max_step_bytes;
+    uint8_t *rx_ring;           // 流式外设专用：已按 rx_master_id 静态落在 D2 或 D3 Non-Cacheable 段
+    uint32_t rx_ring_bytes;
+};
+```
 
-### 2. 芯片后端虚表显式拆分为 `cpu` 与 `dma` 两套槽位（允许按需二选一）
+---
 
-芯片后端 `ops` 不再通过单一入口混合分支，而是显式拆分为职责纯粹的两组原语：
+## 2. 芯片适配层接口：拆成 `cpu` 与 `dma` 两套纯槽位
 
-- **CPU 中断路径槽位（`tx_cpu` / `rx_cpu` / `xfer_cpu`）**：
-  - 当设备树声明该方向使用 CPU 中断传输时，内核外设族层完全跳过 DMA 可达性检查、Cache 维护与 Bounce 池分配，直接将调用者缓冲区传给 `cpu` 槽位；
-  - 芯片层直接对接原厂中断库函数（如 `HAL_UART_Transmit_IT`、`HAL_SPI_TransmitReceive_IT`）。
-- **DMA 路径槽位（`tx_dma` / `rx_dma` / `xfer_dma`）**：
-  - **内核强前置保证**：凡传入芯片层 `dma` 槽位的缓冲区地址与长度，必已由内核外设族层调用 `<nuttx/typed/dma.h>` 完成主控域可达性校验（例如挂载在 `BDMA` 上的 `LPUART1` 若收到 `DTCM` 或 D2 地址，内核自动路由至 D3 Non-Cacheable Bounce 池）、硬件字节对齐、Write-Back D-Cache `Clean` / 对齐双 `Invalidate` 以及硬件单次长度切分；
-  - 芯片层无需任何防御性地址判断或分段循环，可直接调用原厂 DMA 函数（如 `HAL_UART_Transmit_DMA`、`HAL_SD_WriteBlocks_DMA`）；每完成单片的传输，芯片在完成回调中通知内核外设族层，由内核自动推进下一分片并在最后一片完成后唤醒等待任务（同时可传入可选的 `is_last_chunk` 标志，供追求片间零空闲间隙的驱动区分中间片 DMA 完成与末片移位寄存器 `TC`）。
-- **按需实现与构建期门禁**：
-  - 允许芯片驱动只实现其中一套槽位而将另一套置为 `NULL`（例如 STM32H7 `SDMMC` 自带专用 IDMA，可仅实现 `xfer_dma`；无 DMA 的低速外设可仅实现 `cpu` 槽位）；
-  - 由 Host 侧 `DriverRef` 声明驱动支持的传输模式掩码，若单板在设备树中配置了该驱动未实现的模式，构建期直接报错拦截。
+> 规则：芯片驱动可只实现其中一套、另一套填 `NULL`（如 H7 SDMMC 只填 `dma`），C# `DriverRef` 在编译前拦截不匹配的 `board.cs` 配置。
 
-### 3. 发送（TX）与两类接收（RX）物理模型的统一设计
+```c
+// (A) 异步流式外设后端（UART 等）
+struct uart_hw_ops {
+    os_result (*configure)(uart_hw *hw, const os_uart_line *line, os_uart_line *actual);
 
-全平台所有外设的接收路径按“传输主动权与长度确定性”统一收敛为以下两种标准模型：
+    // 发送二选一：传给 tx_dma 的 safe_dma_buf 保证物理可达、已对齐、已刷 Cache、len <= max_step
+    os_result (*tx_cpu)(uart_hw *hw, const uint8_t *cpu_buf, uint32_t len);
+    os_result (*tx_dma)(uart_hw *hw, uintptr_t safe_dma_addr, uint32_t len, bool is_last_chunk);
+    uint32_t  (*tx_abort)(uart_hw *hw);
 
-1. **模型 A：主控发起、定长事务型接收（SPI、I2C、SDMMC、QSPI、ADC 块采样）**
-   - **物理特征**：由主控发命令/打时钟触发，调用 API 时目标缓冲区指针与字节数已 100% 确定。
-   - **内核托管流程（与 TX 完全对称）**：
-     - 若配置为 CPU 模式：直调 `rx_cpu`；
-     - 若配置为 DMA 模式（典型如 H7 `SDMMC1`，其专属 IDMA 仅可达 D1 AXI SRAM 且强制要求 4 字节字对齐）：内核检查调用者缓冲区——若可达、满足硬件字对齐且首尾均按 `cache_line_bytes` 对齐，则执行前/后双 `Invalidate` 零拷贝直调 `rx_dma`；若位于不可达 `DTCM`/D2、地址未按 4 字节对齐、或首尾未按 Cache Line 对齐，内核自动从所属主控域的 Non-Cacheable Bounce 池分片借块交由 `rx_dma` 接收，每片完成后由内核通过 CPU `memcpy` 安全拷回调用者缓冲区，绝不污染相邻栈变量。
-     - 对于 SPI 等全双工同步硬件的半双工调用（仅收或仅发），由内核 `spi.c` 统一提供所属域常驻 Non-Cacheable 的 `0xFF` Dummy 发送源与丢弃接收槽，使芯片层统一收敛至单一的 `xfer_dma` 全双工原语。
+    // 接收二选一：传给 rx_start_dma 的 safe_ring 保证已在对应 Non-Cacheable 域
+    os_result (*rx_start_cpu)(uart_hw *hw);
+    os_result (*rx_start_dma)(uart_hw *hw, uintptr_t safe_ring_addr, uint32_t ring_bytes);
+    uint32_t  (*rx_write_index)(uart_hw *hw); // DMA 模式返回 ring_bytes - NDTR
+    os_result (*rx_stop)(uart_hw *hw);
+};
 
-2. **模型 B：对端异步突发、未知时刻流式接收（UART、CAN、以太网 MAC）**
-   - **物理特征**：外部对端随时可能突发到达数据，无法等待应用调用 `os_uart_read` 后再挂载硬件 DMA。
-   - **内核托管流程（后台常驻安全环 + 前台 CPU 拷出）**：
-     - 构建期由设备树根据绑定的 `master_id` 在对应 Non-Cacheable 内存域（如 `DMA1` 归入 D2、未来的 `BDMA` 归入 D3）静态生成对齐可达的 `rx_ring`；
-     - 会话 `os_uart_open` 时，内核按配置调用芯片层的 `rx_start_dma`（传入必安全的 `rx_ring` 启动硬件循环 DMA，并配合 `rx_write_index` 读取硬件写偏移）或 `rx_start_irq`（由中断将字节推入同一环）；
-     - 应用调用 `os_uart_read` 时，由内核通过纯 CPU `memcpy` 将环内数据拷入应用缓冲区，使应用传入的任意 `DTCM` 或未对齐指针天然与硬件 DMA 及 Cache `Invalidate` 彻底隔离。
+// (B) 主控定长事务外设后端（SPI / I2C / SDMMC / QSPI 等）
+struct block_or_bus_hw_ops {
+    // CPU 中断路径：吃原始用户指针
+    os_result (*xfer_cpu)(bus_hw *hw, const uint8_t *tx_buf, uint8_t *rx_buf, uint32_t len);
 
-## 后果与收益
+    // DMA 路径：tx_dma_addr / rx_dma_addr 均已由内核洗干净（含半双工 Dummy 缓冲）
+    os_result (*xfer_dma)(bus_hw *hw,
+                          uintptr_t tx_dma_addr, bool tx_inc,
+                          uintptr_t rx_dma_addr, bool rx_inc,
+                          uint32_t len, bool is_last_chunk);
+    void      (*abort)(bus_hw *hw);
+};
+```
 
-- **对应用开发者**：调用 `os_uart_send`、`os_uart_read`、`os_spi_transfer` 及未来的 SDMMC/I2C 接口时，任意内存域与任意对齐状态的缓冲区均开箱即用、零踩踏隐患。
-- **对芯片原厂维护者**：彻底消除外设驱动内的分段状态机、Bounce 管理与半双工 Dummy 样板代码，芯片适配层退化为百行级的纯粹原厂 HAL/LL 绑定胶水。
-- **平滑演进**：本决策仅调整内核外设族层（`nuttx/drivers/typed/<family>/`）与后端接口（`<nuttx/typed/backend/uart.h>`、`<nuttx/typed/backend/spi.h>`、`<nuttx/typed/backend/mtd.h>`）之间的内部控制流，不改变任何公开应用 C API 与单板 `board.cs` 声明语法。
+---
+
+## 3. 内核外设族层干什么（核心兜底伪代码）
+
+### 3.1 发送（TX：UART / SPI / SDMMC 通用逻辑）
+
+```c
+os_result kernel_uart_send(os_uart h, const uint8_t *user_buf, uint32_t len, os_ticks_t deadline)
+{
+    port = lock_session(h);
+
+    // 路径 1：设备树配的是 CPU 中断发送 -> 跳过一切 Cache / Bounce，直调芯片层
+    if (!port->caps.use_tx_dma) {
+        port->hw->ops->tx_cpu(port->hw, user_buf, len);
+        return wait_sem(&port->tx_done_sem, deadline);
+    }
+
+    // 路径 2：设备树配的是 DMA 发送 -> 内核自己用 master_id 检查 user_buf
+    //   - user_buf 在 WB SRAM？内核自动 Clean Cache，零拷贝直传
+    //   - user_buf 在 DTCM 或 LPUART1 收到 D2 地址？内核自动去对应 D2/D3 Non-Cacheable 池分片拷贝
+    os_dma_stream_init_tx(&port->tx_stream,
+                          port->caps.tx_master_id, user_buf, len,
+                          port->caps.tx_align_bytes, port->caps.tx_max_step_bytes,
+                          /*allow_bounce=*/true);
+
+    kick_next_tx_dma_chunk(port); // 内部调 os_dma_stream_next -> hw->ops->tx_dma(...)
+    return wait_sem(&port->tx_done_sem, deadline);
+}
+
+// 芯片层每发完一片，在 ISR 里无脑回调这一句：
+void kernel_on_tx_chunk_done(uart_port *port)
+{
+    os_dma_stream_complete_step(&port->tx_stream, port->cur_seg.length, /*quiesced=*/true);
+
+    if (port->tx_stream.offset < port->tx_stream.total_len) {
+        kick_next_tx_dma_chunk(port); // 还有剩余分片（比如 4KB DTCM 切成 8×512B），内核自动续喂下一片
+    } else {
+        os_dma_stream_close(&port->tx_stream);
+        post_sem(&port->tx_done_sem); // 全部发完，唤醒 APP 线程
+    }
+}
+```
+
+### 3.2 接收模型 A：主控发起、定长接收（SPI / I2C / SDMMC / QSPI）
+
+```c
+os_result kernel_sdmmc_or_spi_read(session h, uint8_t *user_buf, uint32_t len, os_ticks_t deadline)
+{
+    bus = lock_bus_transaction(h, deadline);
+
+    // 路径 1：CPU 中断接收 -> 哪怕 user_buf 在 DTCM 或奇数地址，CPU 也能直接写
+    if (!bus->caps.use_rx_dma) {
+        bus->hw->ops->xfer_cpu(bus->hw, NULL, user_buf, len);
+        return wait_sem(&bus->xfer_done_sem, deadline);
+    }
+
+    // 路径 2：DMA 接收（如 H7 SDMMC1_IDMA 仅可达 AXI SRAM 且要求 4B 对齐）
+    //   - 对齐的 WB SRAM     -> 启动前 Invalidate + 完成后二次 Invalidate（零拷贝）
+    //   - 首尾未满 32B 对齐  -> 首尾零头走 Non-Cacheable Bounce，中间完整对齐段走零拷贝（绝不踩邻居变量）
+    //   - DTCM 或奇数地址    -> 自动借对应域 Bounce 块中转，每片收完由内核 CPU memcpy 回 user_buf
+    //   - SPI 只读无 tx_buf  -> 内核自动填入所属域常驻 0xFF Dummy 物理地址（tx_inc = false）
+    os_dma_stream_init_rx(&bus->rx_stream,
+                          bus->caps.rx_master_id, user_buf, len,
+                          bus->caps.rx_align_bytes, bus->caps.rx_max_step_bytes,
+                          /*allow_bounce=*/true);
+
+    kick_next_rx_dma_chunk(bus); // 调 hw->ops->xfer_dma(hw, dummy_ff, false, seg.bus_addr, true, seg.len, ...)
+    return wait_sem(&bus->xfer_done_sem, deadline);
+}
+
+// 芯片层每收完一片回调内核：
+void kernel_on_rx_chunk_done(bus_port *bus)
+{
+    // 若走了 Bounce，此函数内部自动 memcpy(user_buf + offset, bounce_buf, seg.len) 并归还槽位；
+    // 若走了零拷贝，此函数内部自动执行二次 Cache Invalidate！
+    os_dma_stream_complete_step(&bus->rx_stream, bus->cur_seg.length, /*quiesced=*/true);
+
+    if (bus->rx_stream.offset < bus->rx_stream.total_len) {
+        kick_next_rx_dma_chunk(bus);
+    } else {
+        os_dma_stream_close(&bus->rx_stream);
+        post_sem(&bus->xfer_done_sem);
+    }
+}
+```
+
+### 3.3 接收模型 B：对端突发、未知时刻流式接收（UART / CAN / 以太网）
+
+```c
+// 1. 打开设备时启动后台接水（此时还没有用户的 user_buf）
+os_result kernel_uart_open(os_uart *out, const os_device_desc *dev)
+{
+    if (port->caps.use_rx_dma) {
+        // rx_ring 编译期已放在正确 Non-Cacheable 域（DMA1->D2, BDMA->D3），天然安全
+        port->hw->ops->rx_start_dma(port->hw, (uintptr_t)port->caps.rx_ring, port->caps.rx_ring_bytes);
+    } else {
+        port->hw->ops->rx_start_cpu(port->hw); // RXNE 中断里芯片调 kernel_uart_push_byte(port, ch)
+    }
+}
+
+// 2. APP 随时来舀水：纯 CPU memcpy 从安全环拷入 user_buf（DTCM / 奇数地址 / 任意长度天然免疫踩踏）
+os_result kernel_uart_read(os_uart h, uint8_t *user_buf, size_t cap, size_t *out_n, os_ticks_t deadline)
+{
+    wait_until_ring_has_data(port, deadline);
+    *out_n = ring_cpu_memcpy_out(port->caps.rx_ring, user_buf, cap);
+    return OS_RESULT_OK;
+}
+```
+
+---
+
+## 4. 芯片原厂维护者实际写什么（极薄 HAL 对接示例）
+
+```c
+// ================= stm32h7_uart.c（芯片维护者视角：零 Bounce / 零 Cache / 零分段逻辑） =================
+
+static os_result stm32_uart_tx_cpu(uart_hw *hw, const uint8_t *buf, uint32_t len) {
+    stm32_uart *p = container_of(hw, stm32_uart, hw);
+    return HAL_UART_Transmit_IT(&p->huart, buf, len) == HAL_OK ? OS_RESULT_OK : ERR_IO;
+}
+
+static os_result stm32_uart_tx_dma(uart_hw *hw, uintptr_t safe_dma_addr, uint32_t len, bool is_last) {
+    stm32_uart *p = container_of(hw, stm32_uart, hw);
+    (void)is_last; // 直接复用 HAL：每片完成触发 HAL_UART_TxCpltCallback -> kernel_on_tx_chunk_done(p->port)
+    return HAL_UART_Transmit_DMA(&p->huart, (const uint8_t *)safe_dma_addr, (uint16_t)len) == HAL_OK
+           ? OS_RESULT_OK : ERR_IO;
+}
+
+static os_result stm32_uart_rx_start_dma(uart_hw *hw, uintptr_t safe_ring, uint32_t ring_bytes) {
+    stm32_uart *p = container_of(hw, stm32_uart, hw);
+    return HAL_UARTEx_ReceiveToIdle_DMA(&p->huart, (uint8_t *)safe_ring, (uint16_t)ring_bytes) == HAL_OK
+           ? OS_RESULT_OK : ERR_IO;
+}
+
+// ================= stm32h7_sdmmc.c（仅实现自带 IDMA，cpu 槽位留 NULL） =================
+
+static os_result stm32_sdmmc_xfer_dma(bus_hw *hw, uintptr_t tx_dma, bool tx_inc,
+                                      uintptr_t rx_dma, bool rx_inc, uint32_t len, bool is_last) {
+    stm32_sd *s = container_of(hw, stm32_sd, hw);
+    // 内核已保证地址位于 AXI SRAM、满足 4B 对齐且处理好 Cache / Bounce！
+    if (rx_dma != 0)
+        return HAL_SD_ReadBlocks_DMA(&s->hsd, (uint8_t *)rx_dma, s->cur_lba, len / 512) == HAL_OK ? OS_RESULT_OK : ERR_IO;
+    else
+        return HAL_SD_WriteBlocks_DMA(&s->hsd, (const uint8_t *)tx_dma, s->cur_lba, len / 512) == HAL_OK ? OS_RESULT_OK : ERR_IO;
+}
+```
+
+---
+
+## 5. 供审阅拍板的 2 个小确认点
+
+1. **H5 规则调整确认**：当前 `v2-requirements.md` H5 写了“禁止调 `HAL_UART_Transmit_DMA` 等 HAL 传输状态机（只用 LL/HAL 宏）”；若全面切到上述方案，是否允许芯片维护者自由选择**直接包 `HAL_XXX_IT / HAL_XXX_DMA`**（或对片间零间隙有要求时用 LL）？
+2. **总线半双工归一化**：SPI 这类全双工外设，芯片层只留一个全双工 `xfer_dma` 原语（上层只读/只写时由内核自动垫常驻 `0xFF` Dummy 地址），您看是否足够清爽？
