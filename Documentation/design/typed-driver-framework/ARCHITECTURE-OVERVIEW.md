@@ -17,11 +17,11 @@
 3. **零 `void*` 强类型 C11 驱动与外设族契约（`nuttx/include/nuttx/typed/`、`nuttx/drivers/typed/`）**
    - 应用句柄（`os_uart`、`os_spi`、`os_mtd`）均为携带 16 位代际号（generation）的 32 位值类型，关闭后旧句柄立即失效。
    - 字节缓冲统一使用 `uint8_t *` / `const uint8_t *`；后端接口（`os_uart_backend`、`os_spi_backend`、`os_mtd_backend`）与中断事件监听器（`os_uart_listener`、`os_irq_listener`、`stm32h7_dma_listener`）一律采用侵入式结构体与 `OS_CONTAINER_OF` 还原上下文，公开与后端头文件零 `void*`。
-   - 点对点外设（`os_uart`）采用单会话独占模型，`os_uart_open` 与显式 `start_receive` 解耦（只发不收零内存浪费），底层硬件循环 DMA 配合 `os_uart_read` 直接拷入调用者缓冲；共享总线（`os_spi`）支持同一总线下多从机并发会话、片选冲突拦截与按事务互斥仲裁（`os_spi_transfer`、`os_spi_transfer_seq`）。
+   - 点对点外设（`os_uart`）采用单会话独占与极简 `open → send / read → close` 模型，每个端口拥有来自静态池的单一路 Cache-Line 对齐循环接收环（支持 `ringBytes: 0` 纯发送端口零开销），`os_uart_open` 自动启动硬件循环 DMA 或中断接收，`os_uart_read` 在锁外按行 `Invalidate` 并单次拷入调用者任意缓冲区；共享总线（`os_spi`）支持同一总线下多从机并发会话、片选冲突拦截与按事务互斥仲裁（`os_spi_transfer`、`os_spi_transfer_seq`）。
    - 强类型设备统一位于 `/dev/typed/` 命名空间下，VFS 由 `fs_typed_namespace.c` 守卫禁止普通驱动抢占该前缀；`/dev/console` 由 `console.c` 保留完整 TTY 行规程并桥接到 `os_uart_read` + `os_uart_listener`。
 4. **全可缓存内存、内核全托管 DMA 与 Cache Line 安全层（`<nuttx/typed/dma.h>`、[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**
-   - 芯片模型（`PartSelection`）完整导出总线主控掩码与物理内存窗口（`os_memory_window`），启动期 `stm32h7_memory_initialize` 结合 `SCB`/`MPU` 硬件寄存器实况核验生效 Cache 策略。
-   - 全片保持标准可缓存内存布局（无需在链接脚本中划分专门的 Non-Cacheable 专区），统一依靠 32B Cache Line 独占对齐（`_Alignas`）与显式 D-Cache `Clean` / `Invalidate` 保证一致性；内核外设族层全权托管 `DMA` / `CPU` 分流、Cache 维护与内部 `_Alignas` Bounce / 256B 微环分片兜底，芯片适配层按显式 `cpu` / `dma` 双槽位极简对接原厂 HAL/LL（握手控制面允许直接使用短轮询）。
+   - 芯片模型（`PartSelection`）与板级 `ExternalMemoryWindows` 完整导出总线主控掩码与片上/片外物理内存窗口（`os_memory_window`），启动期先按 ST AN4838 配置 Cortex-M7 MPU 背景保护表再开启 I/D-Cache，由 `stm32h7_memory_initialize` 结合 `SCB`/`MPU` 硬件寄存器安全核验生效 Cache 策略。
+   - 全片保持标准可缓存内存布局（无需在链接脚本中划分专门的 Non-Cacheable 专区），统一依靠 32B Cache Line 独占对齐（`_Alignas`）与显式 D-Cache `Clean` / `Invalidate` 保证一致性；内核外设族层全权托管 `DMA` / `CPU` 分流、Cache 维护与内部 `_Alignas` Bounce 分片兜底，芯片适配层按显式 `cpu` / `dma` 双槽位以控制面 HAL + 数据面 LL（`stm32h7_dma` + `LL_*`）对接原厂库（握手控制面允许直接使用短轮询）。
 
 ---
 

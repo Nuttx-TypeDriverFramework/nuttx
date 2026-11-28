@@ -5,6 +5,7 @@
 
 #ifdef __NuttX__
 #  include <nuttx/clock.h>
+#  include <nuttx/sched.h>
 #endif
 
 #ifndef CLOCK_MONOTONIC
@@ -28,11 +29,21 @@ uint64_t os_typed_now_ns(void)
 
   return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
 }
+
+void os_typed_sleep_us(uint32_t us)
+{
+  if (us == 0u || up_interrupt_context())
+    {
+      return;
+    }
+
+  nxsched_usleep((useconds_t)us);
+}
 #endif
 
 os_result os_typed_sem_wait_deadline(sem_t *sem,
                                      os_deadline deadline,
-                                     uint16_t domain)
+                                     uint8_t domain)
 {
   int rc;
 

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Numerics;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -42,6 +43,7 @@ internal sealed class NuttXPlatform : IPlatform
     private readonly string? sourceRootDirectory;
     private readonly Dictionary<string, IProviderNode> chipProvidersBySymbol;
     private readonly List<string> chipProviderErrors = [];
+    private readonly List<string> externalMemoryWindowErrors = [];
 
     public string BoardName { get; }
     public bool IsDerived { get; }
@@ -53,7 +55,7 @@ internal sealed class NuttXPlatform : IPlatform
     public FirmwareDecl Firmware { get; }
     public IReadOnlyList<IDeviceNode> Devices { get; }
     public IReadOnlyList<IProviderNode> Providers { get; }
-    public IReadOnlyList<MemoryWindow> MemoryWindows => Chip.MemoryWindows;
+    public IReadOnlyList<MemoryWindow> MemoryWindows { get; }
     public Aliases Aliases { get; }
     public Chosen Chosen { get; }
     public IReadOnlyList<DriverRef> IncludedDrivers { get; }
@@ -236,6 +238,27 @@ internal sealed class NuttXPlatform : IPlatform
             hasFatalError = true;
         }
 
+        MemoryWindow[]? externalMemoryWindows = null;
+        var extMemSrc = new SourceRef(effectiveSourceFile, nameof(BoardDefinition.ExternalMemoryWindows));
+        try
+        {
+            var rawExtMem = board.ExternalMemoryWindows;
+            if (rawExtMem is null)
+            {
+                ctx.Error(extMemSrc, "OSCFG_DMA_DOMAIN", "BoardDefinition.ExternalMemoryWindows must not be null.");
+                hasFatalError = true;
+            }
+            else
+            {
+                externalMemoryWindows = rawExtMem.ToArray();
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
+        {
+            EmitterHelpers.NormalizeDiagnosticException(ex, extMemSrc, sourceRootDirectory, ctx, "OSCFG_DMA_DOMAIN");
+            hasFatalError = true;
+        }
+
         IDeviceNode[]? devices = null;
         var devicesSrc = new SourceRef(effectiveSourceFile, nameof(BoardDefinition.Devices));
         try
@@ -365,7 +388,7 @@ internal sealed class NuttXPlatform : IPlatform
             }
         }
 
-        if (hasFatalError || chip is null || clock is null || firmware is null || aliases is null || chosen is null || devices is null)
+        if (hasFatalError || chip is null || clock is null || firmware is null || aliases is null || chosen is null || externalMemoryWindows is null || devices is null)
             return null;
 
         return new NuttXPlatform(
@@ -378,6 +401,7 @@ internal sealed class NuttXPlatform : IPlatform
             firmware,
             aliases,
             chosen,
+            externalMemoryWindows,
             devices);
     }
 
@@ -391,6 +415,7 @@ internal sealed class NuttXPlatform : IPlatform
         FirmwareDecl firmware,
         Aliases aliases,
         Chosen chosen,
+        MemoryWindow[] externalMemoryWindows,
         IDeviceNode[] rawDevices)
     {
         BoardName = boardName;
@@ -402,6 +427,7 @@ internal sealed class NuttXPlatform : IPlatform
         Firmware = firmware;
         Aliases = aliases;
         Chosen = chosen;
+        MemoryWindows = BuildMergedMemoryWindows(chip, externalMemoryWindows, externalMemoryWindowErrors);
 
         Devices = SortDevicesDeterministic(rawDevices);
 
@@ -496,6 +522,10 @@ internal sealed class NuttXPlatform : IPlatform
         foreach (string err in chipProviderErrors)
             ctx.Error(chipSource, "OSCFG_TOPOLOGY", err);
 
+        var extMemSource = new SourceRef(SourceFile, nameof(BoardDefinition.ExternalMemoryWindows));
+        foreach (string err in externalMemoryWindowErrors)
+            ctx.Error(extMemSource, "OSCFG_DMA_DOMAIN", err);
+
         var localCtx = new ValidationContext();
         SourceRef clockSource = NormalizeSource(Clock.Source ?? new SourceRef(SourceFile, nameof(BoardDefinition.Clock)));
         try
@@ -509,7 +539,7 @@ internal sealed class NuttXPlatform : IPlatform
 
         try
         {
-            byte[]? earlyClockBlob = Clock.EncodeEarlyClockBlob();
+            byte[]? earlyClockBlob = Clock.EncodeEarlyClockBlob(Devices);
             if (earlyClockBlob is not null && earlyClockBlob.Length > TwoStageDtbWriter.EarlyClockMaxBytes)
             {
                 localCtx.Error(clockSource, "OSCFG_CONFIG_MISSING",
@@ -518,7 +548,7 @@ internal sealed class NuttXPlatform : IPlatform
         }
         catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
         {
-            EmitterHelpers.NormalizeDiagnosticException(ex, clockSource, sourceRootDirectory, localCtx, "OSCFG_CONFIG_MISSING");
+            EmitterHelpers.NormalizeDiagnosticException(ex, clockSource, sourceRootDirectory, localCtx, "OSCFG_CLOCK_CONFLICT");
         }
 
         foreach (var fam in IncludedFamilies)
@@ -612,6 +642,12 @@ internal sealed class NuttXPlatform : IPlatform
                     {
                         localCtx.Error(devSrc, "OSCFG_TOPOLOGY",
                             $"Device '{d.Name}' resource '{r.Provider.Symbol}' contains null ResourceKey.");
+                        continue;
+                    }
+
+                    if (key.Domain.Equals("clock-gate", StringComparison.OrdinalIgnoreCase))
+                    {
+                        localCtx.CheckConsistentValue(key, "enabled", devSrc, d.Name, "OSCFG_CLOCK_CONFLICT");
                         continue;
                     }
 
@@ -721,9 +757,22 @@ internal sealed class NuttXPlatform : IPlatform
             var usedSet = new HashSet<DriverRef>(usedDrivers);
             foreach (var sup in Firmware.AlsoSupport)
             {
+                var supSrc = NormalizeSource(sup.Source ?? new SourceRef(SourceFile, nameof(FirmwareDecl.AlsoSupport)));
+                bool supRequestsDma = sup.ExtraConfigSymbols?.Contains("OS_DMA", StringComparer.Ordinal) == true;
+                if (supRequestsDma && !sup.Driver.SupportsDma)
+                {
+                    ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
+                        $"Firmware.AlsoSupport requests DMA for driver '{sup.Driver.Symbol}', which does not support DMA operations (SupportsDma=false).");
+                }
+                else if (!supRequestsDma && !sup.Driver.SupportsCpu)
+                {
+                    ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
+                        $"Firmware.AlsoSupport configures CPU mode for driver '{sup.Driver.Symbol}', which is DMA-only (SupportsCpu=false).");
+                }
+
                 if (usedSet.Contains(sup.Driver))
                 {
-                    ctx.Warning(NormalizeSource(sup.Source ?? new SourceRef(SourceFile, nameof(FirmwareDecl.AlsoSupport))),
+                    ctx.Warning(supSrc,
                         "OSCFG_TOPOLOGY",
                         $"Driver '{sup.Driver.Symbol}' is already used by main board devices and does not need to be repeated in Firmware.AlsoSupport.");
                 }
@@ -864,6 +913,109 @@ internal sealed class NuttXPlatform : IPlatform
         }
     }
 
+    private static IReadOnlyList<MemoryWindow> BuildMergedMemoryWindows(
+        IChip chip,
+        MemoryWindow[] externalMemoryWindows,
+        List<string> errors)
+    {
+        if (externalMemoryWindows.Length == 0)
+            return chip.MemoryWindows;
+
+        bool is32Bit = chip.Architecture.Equals("arm", StringComparison.OrdinalIgnoreCase);
+        ulong maxAddr = is32Bit ? uint.MaxValue : ulong.MaxValue;
+        var merged = new List<MemoryWindow>(chip.MemoryWindows.Count + externalMemoryWindows.Length);
+        merged.AddRange(chip.MemoryWindows);
+
+        foreach (var w in externalMemoryWindows)
+        {
+            if (w is null)
+            {
+                errors.Add("ExternalMemoryWindows must not contain null entries.");
+                continue;
+            }
+            if (string.IsNullOrWhiteSpace(w.Name))
+            {
+                errors.Add("External memory window Name must not be empty.");
+                continue;
+            }
+            if (w.Size == 0UL)
+            {
+                errors.Add($"External memory window '{w.Name}' Size must be greater than 0.");
+                continue;
+            }
+            if (w.Size > maxAddr ||
+                w.CpuBase > maxAddr || (w.Size - 1UL) > maxAddr - w.CpuBase ||
+                w.DmaBase > maxAddr || (w.Size - 1UL) > maxAddr - w.DmaBase)
+            {
+                errors.Add($"External memory window '{w.Name}' (CpuBase=0x{w.CpuBase:X}, Size=0x{w.Size:X}) exceeds addressable space.");
+                continue;
+            }
+            if (w.Access == MemoryAccess.None || ((uint)w.Access & ~(uint)MemoryAccess.ReadWriteExecute) != 0u)
+            {
+                errors.Add($"External memory window '{w.Name}' must declare valid non-zero MemoryAccess.");
+                continue;
+            }
+            if (!Enum.IsDefined(w.CachePolicy) || w.CacheLineBytes > ushort.MaxValue)
+            {
+                errors.Add($"External memory window '{w.Name}' has invalid CachePolicy or CacheLineBytes.");
+                continue;
+            }
+            if (w.CachePolicy != CachePolicy.None)
+            {
+                if (w.CacheLineBytes == 0u || !BitOperations.IsPow2(w.CacheLineBytes))
+                {
+                    errors.Add($"External memory window '{w.Name}' with CachePolicy.{w.CachePolicy} requires power-of-two CacheLineBytes.");
+                    continue;
+                }
+                ulong cacheMask = (ulong)w.CacheLineBytes - 1UL;
+                if (w.Size > maxAddr - w.CpuBase ||
+                    (w.CpuBase + w.Size) > maxAddr - cacheMask)
+                {
+                    errors.Add($"External memory window '{w.Name}' cached span overflows {(is32Bit ? "32-bit" : "64-bit")} cache-line alignment.");
+                    continue;
+                }
+            }
+            else if (w.CacheLineBytes != 0u && !BitOperations.IsPow2(w.CacheLineBytes))
+            {
+                errors.Add($"External memory window '{w.Name}' CacheLineBytes ({w.CacheLineBytes}) must be 0 or a power of two.");
+                continue;
+            }
+
+            ulong curEnd = w.CpuBase + (w.Size - 1UL);
+            bool hasConflict = false;
+            foreach (var prev in merged)
+            {
+                if (string.Equals(prev.Name.Trim(), w.Name.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    errors.Add($"External memory window '{w.Name}' duplicates existing memory window '{prev.Name}'.");
+                    hasConflict = true;
+                    break;
+                }
+                if (prev.Size > 0UL)
+                {
+                    ulong prevEnd = prev.CpuBase + (prev.Size - 1UL);
+                    if (prev.CpuBase <= curEnd && w.CpuBase <= prevEnd)
+                    {
+                        errors.Add(
+                            $"External memory window '{w.Name}' [0x{w.CpuBase:X8}, 0x{curEnd:X8}] overlaps memory window '{prev.Name}' [0x{prev.CpuBase:X8}, 0x{prevEnd:X8}].");
+                        hasConflict = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!hasConflict)
+                merged.Add(w);
+        }
+
+        if (merged.Count > 64)
+        {
+            errors.Add($"Total merged memory windows ({merged.Count}) exceed firmware DTB limit (64).");
+        }
+
+        return merged.ToArray();
+    }
+
     private static bool IsValidCIdentifier(string? name)
     {
         if (string.IsNullOrEmpty(name))
@@ -896,7 +1048,6 @@ public sealed class HardwareProfile
     public IReadOnlyDictionary<string, NuttXConfigSymbol> ConfigSymbols { get; }
     public IReadOnlyList<ConfigRequirement> ConfigRequirements { get; }
     public IReadOnlyList<ValidationDiagnostic> Warnings { get; }
-    internal string? HeadroomMemoryDomain { get; }
 
     public bool RequiresDma => ConfigRequirements.Any(r => r.Symbol == "OS_DMA" && r.Required);
     public string ArchFamily => IdentityValue("arch_family");
@@ -924,7 +1075,6 @@ public sealed class HardwareProfile
         IReadOnlyDictionary<string, NuttXConfigSymbol> configSymbols,
         IReadOnlyList<ConfigRequirement> configRequirements,
         IReadOnlyList<ValidationDiagnostic> warnings,
-        string? headroomMemoryDomain,
         bool isValidated)
     {
         MainBoard = mainBoard;
@@ -940,7 +1090,6 @@ public sealed class HardwareProfile
         ConfigSymbols = configSymbols;
         ConfigRequirements = configRequirements;
         Warnings = warnings;
-        HeadroomMemoryDomain = headroomMemoryDomain;
         this.isValidated = isValidated;
     }
 
@@ -1013,6 +1162,7 @@ public sealed class HardwareProfile
             new SourceRef(effectiveMainSourceFile, nameof(BoardDefinition.Devices)));
 
         var numericIdents = new Dictionary<string, (ulong Value, CIntKind Kind)>(StringComparer.Ordinal);
+        ValidateFirmwareSchemaCValues(mainPlatform, effectiveMainSourceFile, numericIdents, ctx);
         ValidateBoardCValues(mainPlatform, sourceRootDirectory, numericIdents, ctx);
 
         Dictionary<DriverRef, StructSchema?>? driverSchemas = null;
@@ -1056,13 +1206,11 @@ public sealed class HardwareProfile
             mainPlatform.Firmware.AlsoSupport.Any(s =>
                 s.ExtraConfigSymbols?.Contains("OS_DMA", StringComparer.Ordinal) == true);
 
-        string? headroomMemoryDomain = EmitterHelpers.ValidateAndResolveHeadroomMemoryDomain(
+        EmitterHelpers.ValidateBoardDomainBudgets(
             mainPlatform,
-            uartCapacity,
-            firmwareRequiresDma,
-            effectiveMainSourceFile,
             ctx,
-            sourceRootDirectory);
+            sourceRootDirectory,
+            effectiveMainSourceFile);
 
         var loadedDerived = new List<LoadedDerivedBoard>();
         var mainDevicesByName = BuildSafeDeviceMap(mainPlatform.Devices);
@@ -1133,7 +1281,7 @@ public sealed class HardwareProfile
                 ValidateBoardCValues(
                     dPlatform,
                     sourceRootDirectory,
-                    new Dictionary<string, (ulong Value, CIntKind Kind)>(StringComparer.Ordinal),
+                    numericIdents,
                     ctx);
 
                 foreach (var dev in dPlatform.Devices)
@@ -1308,7 +1456,6 @@ public sealed class HardwareProfile
             symbols,
             requirements,
             ctx.Warnings,
-            headroomMemoryDomain,
             isValidated: true);
     }
 
@@ -1440,6 +1587,60 @@ public sealed class HardwareProfile
         catch { }
 
         return "board.cs";
+    }
+
+    private static void ValidateFirmwareSchemaCValues(
+        NuttXPlatform mainPlatform,
+        string mainSourceFile,
+        Dictionary<string, (ulong Value, CIntKind Kind)> numericIdents,
+        ValidationContext ctx)
+    {
+        var schemaSrc = new SourceRef(mainSourceFile, nameof(BoardDefinition.Firmware));
+        foreach (var fam in mainPlatform.IncludedFamilies)
+        {
+            if (fam.ConfigSchema is { } famProto)
+            {
+                EmitterHelpers.ValidateCValue(
+                    famProto,
+                    schemaSrc,
+                    $"Family({fam.Name}).ConfigSchema",
+                    validDevices: null,
+                    validProviders: null,
+                    validStorage: null,
+                    numericIdents,
+                    ctx);
+            }
+        }
+        foreach (var drv in mainPlatform.IncludedDrivers)
+        {
+            if (drv.ConfigSchema is { } drvProto)
+            {
+                EmitterHelpers.ValidateCValue(
+                    drvProto,
+                    schemaSrc,
+                    $"Driver({drv.Symbol}).ConfigSchema",
+                    validDevices: null,
+                    validProviders: null,
+                    validStorage: null,
+                    numericIdents,
+                    ctx);
+            }
+        }
+        foreach (var prov in mainPlatform.Providers)
+        {
+            if (prov.ConfigSchema is { } provProto)
+            {
+                EmitterHelpers.ValidateCValue(
+                    provProto,
+                    schemaSrc,
+                    $"Provider({prov.Symbol}).ConfigSchema",
+                    validDevices: null,
+                    validProviders: null,
+                    validStorage: null,
+                    numericIdents,
+                    ctx);
+            }
+        }
     }
 
     private static void ValidateBoardCValues(

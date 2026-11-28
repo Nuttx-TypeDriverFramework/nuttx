@@ -6,6 +6,7 @@
 #endif
 
 #include <nuttx/typed/backend/spi.h>
+#include <nuttx/typed/dma.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -14,6 +15,7 @@ extern "C" {
 #endif
 
 #define OS_SPI_MAX_SLAVE_SESSIONS 8u
+#define OS_SPI_DMA_DUMMY_BYTES    64u
 
 typedef struct os_spi_session_slot
 {
@@ -37,11 +39,36 @@ struct os_spi_bus
   uint16_t bus_index;
   bool has_applied_slave;
   bool xfer_active;
+  bool xfer_dma_mode;
+  bool xfer_launching_step;
+  bool xfer_pending_step_done;
+  bool tx_stream_open;
+  bool rx_stream_open;
   bool initialized;
   bool registered;
   os_result xfer_status;
+  os_result xfer_pending_status;
+
+  /* Family-managed full-duplex / half-duplex DMA streaming state */
+  const uint8_t *xfer_tx_buf;
+  uint8_t *xfer_rx_buf;
+  uint32_t xfer_total;
+  uint32_t xfer_done;
+  uint32_t step_len;
+  os_dma_stream tx_stream;
+  os_dma_stream rx_stream;
+  os_dma_mapping_info tx_seg;
+  os_dma_mapping_info rx_seg;
+  os_dma_mapping duplex_tx_map;
+  os_dma_mapping dummy_tx_map;
+  os_dma_mapping dummy_rx_map;
+  uintptr_t dummy_tx_bus_addr;
+  uintptr_t dummy_rx_bus_addr;
+
   os_spi_session_slot sessions[OS_SPI_MAX_SLAVE_SESSIONS];
   _Alignas(uintptr_t) uintptr_t sync_storage[64];
+  _Alignas(64) uint8_t dma_dummy_tx[OS_SPI_DMA_DUMMY_BYTES];
+  _Alignas(64) uint8_t dma_dummy_rx[OS_SPI_DMA_DUMMY_BYTES];
 };
 
 typedef struct os_spi_dev

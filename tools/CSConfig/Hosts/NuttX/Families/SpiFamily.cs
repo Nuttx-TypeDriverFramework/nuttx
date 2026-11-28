@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using CSConfig.Hardware;
 
@@ -31,7 +32,7 @@ public sealed class SpiFamily : IFamilyPackage
         [
             new CField("max_hz", new CInt(20_000_000, CIntKind.U32)),
             new CField("max_sessions", new CInt(8, CIntKind.U32)),
-            new CField("use_dma", new CBool(false))
+            new CField("dma", FamilyDmaCaps.SchemaPrototype)
         ]);
 
     public static FamilyRef Ref { get; } = new(
@@ -225,12 +226,31 @@ public abstract class SpiBusNodeBase : ISpiBus
     public bool UseDma { get; }
     public uint MaxSessions { get; }
 
+    protected virtual IChip? Chip => null;
+    protected virtual IReadOnlyList<MemoryWindow> MemoryWindows => Chip?.MemoryWindows ?? [];
+    protected virtual uint? TxDmaMasterId => null;
+    protected virtual uint? RxDmaMasterId => null;
+    protected virtual ushort TxDmaAlignBytes => 1;
+    protected virtual ushort RxDmaAlignBytes => 1;
+    protected virtual uint TxDmaMaxStepBytes => 0;
+    protected virtual uint RxDmaMaxStepBytes => 0;
+
+    public FamilyDmaCaps DmaCaps => new(
+        UseTxDma: UseDma && TxDmaMasterId is < 64u,
+        TxMasterId: (byte)(UseDma && TxDmaMasterId is < 64u ? TxDmaMasterId.Value : 0u),
+        TxAlignBytes: TxDmaAlignBytes,
+        TxMaxStepBytes: UseDma && TxDmaMasterId is < 64u ? TxDmaMaxStepBytes : 0u,
+        UseRxDma: UseDma && RxDmaMasterId is < 64u,
+        RxMasterId: (byte)(UseDma && RxDmaMasterId is < 64u ? RxDmaMasterId.Value : 0u),
+        RxAlignBytes: RxDmaAlignBytes,
+        RxMaxStepBytes: UseDma && RxDmaMasterId is < 64u ? RxDmaMaxStepBytes : 0u);
+
     public CValue FamilyConfig => new CStruct(
         SpiFamily.Ref.FamilyConfigType,
         [
             new CField("max_hz", new CInt(MaxHz, CIntKind.U32)),
             new CField("max_sessions", new CInt(MaxSessions, CIntKind.U32)),
-            new CField("use_dma", new CBool(UseDma))
+            new CField("dma", DmaCaps.ToCStruct())
         ]);
 
     public abstract ResourceUse BuildCsPinResource(IPin csPin, bool activeLow, SourceRef ownerSource);
@@ -249,6 +269,67 @@ public abstract class SpiBusNodeBase : ISpiBus
         {
             ctx.Error(Source, "OSCFG_CONFIG_MISSING",
                 $"SPI bus '{Name}' MaxSessions ({MaxSessions}) must be within 1..8.");
+        }
+
+        if (UseDma)
+        {
+            if (!Driver.SupportsDma)
+            {
+                ctx.Error(Source, "OSCFG_CONFIG_MISSING",
+                    $"SPI bus '{Name}' enables DMA, but driver '{Driver.Symbol}' does not support DMA operations (SupportsDma=false).");
+            }
+
+            if (TxDmaMasterId is null || RxDmaMasterId is null)
+            {
+                ctx.Error(Source, "OSCFG_DMA_DOMAIN",
+                    $"SPI bus '{Name}' enables DMA and requires both TX and RX DMA master IDs.");
+            }
+            else
+            {
+                ValidateDirectionMaster(ctx, "TX", TxDmaMasterId.Value, TxDmaAlignBytes);
+                ValidateDirectionMaster(ctx, "RX", RxDmaMasterId.Value, RxDmaAlignBytes);
+            }
+        }
+        else if (!Driver.SupportsCpu)
+        {
+            ctx.Error(Source, "OSCFG_CONFIG_MISSING",
+                $"SPI bus '{Name}' uses CPU/IRQ mode (useDma=false), but driver '{Driver.Symbol}' is DMA-only (SupportsCpu=false).");
+        }
+    }
+
+    private void ValidateDirectionMaster(ValidationContext ctx, string dirLabel, uint masterId, ushort alignBytes)
+    {
+        if (alignBytes == 0 || !BitOperations.IsPow2((uint)alignBytes))
+        {
+            ctx.Error(Source, "OSCFG_DMA_DOMAIN",
+                $"SPI bus '{Name}' {dirLabel} DMA alignment ({alignBytes}) must be a non-zero power of two.");
+        }
+
+        if (masterId >= 64u)
+        {
+            ctx.Error(Source, "OSCFG_DMA_DOMAIN",
+                $"SPI bus '{Name}' {dirLabel} DMA master ID ({masterId}) must be in range 0..63.");
+            return;
+        }
+
+        ulong bit = 1UL << (int)masterId;
+        if (Driver.SupportedMasterMask != 0UL && (Driver.SupportedMasterMask & bit) == 0UL)
+        {
+            ctx.Error(Source, "OSCFG_DMA_DOMAIN",
+                $"SPI bus '{Name}' {dirLabel} DMA master ID {masterId} is not supported by driver '{Driver.Symbol}' (SupportedMasterMask=0x{Driver.SupportedMasterMask:X}).");
+        }
+
+        var windows = MemoryWindows;
+        if (windows.Count > 0)
+        {
+            bool hasReachableRw = windows.Any(w =>
+                (w.Access & MemoryAccess.ReadWrite) == MemoryAccess.ReadWrite &&
+                (w.MasterMask & bit) != 0UL);
+            if (!hasReachableRw)
+            {
+                ctx.Error(Source, "OSCFG_DMA_DOMAIN",
+                    $"SPI bus '{Name}' {dirLabel} DMA master ID {masterId} cannot reach any read-write memory window on chip.");
+            }
         }
     }
 }

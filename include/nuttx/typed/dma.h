@@ -50,7 +50,20 @@ typedef struct os_cache_ops
 {
   void (*clean)(uintptr_t addr, size_t len);
   void (*invalidate)(uintptr_t addr, size_t len);
+  void (*clean_invalidate)(uintptr_t addr, size_t len);
 } os_cache_ops;
+
+typedef struct os_family_dma_caps
+{
+  bool use_tx_dma;
+  uint8_t tx_master_id;
+  uint16_t tx_align_bytes;
+  uint32_t tx_max_step_bytes;
+  bool use_rx_dma;
+  uint8_t rx_master_id;
+  uint16_t rx_align_bytes;
+  uint32_t rx_max_step_bytes;
+} os_family_dma_caps;
 
 typedef struct os_dma_bounce_pool
 {
@@ -148,6 +161,26 @@ os_result os_dma_stream_complete_step(os_dma_stream *stream,
                                       uint32_t valid_bytes,
                                       bool hardware_quiesced);
 void os_dma_stream_close(os_dma_stream *stream);
+
+os_result os_dma_prepare_circular_rx(uint8_t master_id,
+                                     uint8_t *ring_cpu,
+                                     uint32_t ring_bytes,
+                                     uint16_t align_bytes,
+                                     uint32_t max_step_bytes,
+                                     uintptr_t *out_bus_addr);
+void os_dma_rearm_circular_rx(const uint8_t *ring_cpu, uint32_t ring_bytes);
+void os_dma_invalidate_circular_range(const uint8_t *ring_cpu,
+                                      uint32_t ring_bytes,
+                                      uint32_t offset,
+                                      uint32_t count);
+os_result os_dma_prepare_fixed_byte(uint8_t master_id,
+                                    uint8_t dir,
+                                    uint8_t *local_line,
+                                    uint32_t local_bytes,
+                                    uint8_t fill_byte,
+                                    uint16_t align_bytes,
+                                    uintptr_t *out_bus_addr,
+                                    os_dma_mapping *out_fallback_mapping);
 
 #ifdef __cplusplus
 }

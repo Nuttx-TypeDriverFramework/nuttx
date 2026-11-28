@@ -53,17 +53,15 @@
 os_result modbus_task(void)
 {
   os_uart uart;
-  uint8_t rx_ring[1024];
   uint8_t buf[256];
   os_uart_rx_info info;
 
-  OS_TRY(os_uart_open(OS_ALIAS_MODBUS, &uart));        /* A 板上是 USART1，B 板上是 USART3；只发不收无需开启接收 */
-  OS_TRY(os_uart_start_receive(uart, rx_ring, sizeof(rx_ring))); /* 显式传入接收缓冲（DTCM/未对齐由内核自动微环兜底） */
+  OS_TRY(os_uart_open(OS_ALIAS_MODBUS, &uart));        /* A 板上是 USART1，B 板上是 USART3；配置含接收环时自动启动后台接收 */
   for (;;)
     {
       if (os_uart_read(uart, buf, sizeof(buf), OS_DEADLINE_MS(500), &info).code == OS_OK)
         {
-          handle_frame(buf, info.bytes_read);          /* 数据已在用户 buf 中，可任意读写 */
+          handle_frame(buf, info.bytes_read);          /* 从单内核循环环按行 Invalidate 拷入任意用户 buf（含 DTCM/栈缓冲） */
         }
     }
 }
@@ -87,7 +85,7 @@ os_result modbus_task(void)
 - 芯片包位于 `modules/<Vendor>/soc/<family>/`，与内核仓解耦，只依赖公开头文件。
 - **只提供数据，不写代码生成器**：芯片模型（Series → Line → Package，引脚数据来自原厂 XML 并校验哈希）、Provider 节点、外设节点。节点返回带类型的 C 值（`CValue`），C 代码和 DTB 由通用层生成。
 - **系列与型号分离**：系列公共驱动和全芯片共享 Provider（时钟、引脚、中断、DMA）面向整个系列编写；型号差异只放在型号子目录的变体钩子和数据中。
-- **原厂库使用规则**：内核外设族层统一包办 DMA 可达性、Cache 同步与分片兜底后，芯片适配层按显式 `cpu` / `dma` 槽位**直接对接原厂 HAL/LL 库函数**（如 `HAL_UART_Transmit_IT`、`HAL_UART_Transmit_DMA`、`HAL_SD_ReadBlocks_DMA`）；初始化与设备握手阶段（如 SDMMC 卡识别等极少字节控制面）即使设备树配为 DMA 也允许直接使用简短轮询完成。禁止直接裸写寄存器位域。
+- **原厂库使用规则**：内核外设族层统一包办 DMA 可达性、Cache 同步与分片兜底后，芯片适配层按显式 `cpu` / `dma` 槽位采用**控制面 HAL + 数据面 LL/HAL** 对接原厂库（如控制面调用 `HAL_UART_Init` / `HAL_SPI_Init`，数据面通过芯片共享 DMA Provider 与 `LL_*` 驱动传输；设备识别握手阶段允许直接使用简短轮询完成）。禁止直接裸写寄存器位域。
 
 ### 3.4 片外器件驱动工程师
 
@@ -159,7 +157,7 @@ flowchart TB
 4. **别名**。对齐 Linux 设备树的 `aliases` 与 `chosen`：应用面向的名字和外设族在编译期固定；指向哪个物理设备由 DTB 决定。主板上的别名对所有板子都是必需的，缺失或其设备 probe 失败则启动失败；可选别名缺失时打开返回 `OS_NOT_FOUND`。
 5. **执行与会话模型**。常规读写采用同步阻塞、带截止时间、可跨任务中止，串口接收直接拷入用户 `buf`；同时提供零后台线程的轻量侵入式底层事件回调（供上层任务发信号量或 `/dev/console` 唤醒使用）；删除重型异步请求、16KB 事件环和框架后台线程。点对点外设（如 UART）单会话独占，共享主控总线（如 SPI、I2C）天然支持多从机多会话并发与事务级互斥仲裁。
 6. **句柄**。所有对外句柄都是带代际号的值类型，旧句柄必定被拒绝。
-7. **全可缓存内存、内核全托管 DMA 与 Cache Line 安全（[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**。全片保持标准可缓存内存布局，**不在链接脚本中强制划分 Non-Cacheable 专区**，统一通过 32B Cache Line 独占对齐与显式 D-Cache `Clean` / `Invalidate` 保证一致性；内核外设族层全权托管调用者缓冲区与 `start_receive` 接收缓冲的可达性、对齐检查与内部 `_Alignas(cache_line)` Bounce / 微环兜底（TX 写回 Clean、RX 对齐双 Invalidate、非对齐首尾或不可达 DTCM 走分片 Bounce / 微环接力），严禁对共享 Cache Line 的非对齐 RX 缓冲区直接 Invalidate；数据面在显式禁 Bounce 时严禁静默改用轮询，握手/控制面允许使用短轮询。
+7. **全可缓存内存、内核全托管 DMA 与 Cache Line 安全（[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**。全片保持标准可缓存内存布局，**不在链接脚本中强制划分 Non-Cacheable 专区**，统一通过 32B Cache Line 独占对齐与显式 D-Cache `Clean` / `Invalidate` 保证一致性；内核外设族层全权托管调用者缓冲区与单内核循环接收环的可达性、对齐检查与内部 `_Alignas(cache_line)` Bounce 兜底（TX 写回 Clean、RX 对齐双 Invalidate、非对齐首尾或不可达 DTCM/片外内存窗口走分片 Bounce），严禁对共享 Cache Line 的非对齐 RX 缓冲区直接 Invalidate；数据面在显式禁 Bounce 时严禁静默改用轮询，握手/控制面允许使用短轮询。
 8. **配置归属**。设备级参数（波特率、接收模式、缓冲区大小、是否使用 DMA）写在 `board.cs` 的设备声明上，随 DTB 下发；内核软件配置属于 CSConfig。设备树只向 CSConfig 推导客观物理事实（`ARCH_*`、`*_HAVE_*`、频率、Flash/RAM 边界）和驱动符号，绝不锁死编译 ABI、勘误开关或硬件单元启用策略。
 9. **静态内存**。框架与外设族不使用堆；所有池的大小由固件级声明中的容量上限决定。
 10. **单一驱动框架**。全系统只有强类型驱动框架；上游旧的物理驱动框架及其示例由 `convert.py` 剔除。除 `/dev/console` 适配器外，不提供任何 POSIX 字符设备形式的硬件访问，也不提供 poll/select 式的多路等待。

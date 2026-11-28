@@ -36,7 +36,7 @@ static const os_memory_topology *g_topology;
 static uint64_t g_bounce_used_mask[OS_CFG_MAX_BOUNCE_POOLS];
 static os_dma_mapping_slot g_mappings[OS_CFG_MAX_DMA_MAPPINGS];
 
-static inline os_result dma_res(uint32_t code)
+static inline os_result dma_res(uint16_t code)
 {
   return os_typed_res(code, OS_DOMAIN_MEMORY, 0u, 0u);
 }
@@ -96,11 +96,85 @@ static bool valid_bounce_pool(const os_memory_topology *topo,
 
   if (win->cache_policy != OS_CACHE_POLICY_NONE)
     {
-      /* §6.9(2): Resident DMA bounce pools MUST be Normal Non-Cacheable */
-      return false;
+      /* ADR-005 §1 & §3.2: Cacheable bounce pools MUST be strictly aligned to
+       * cache_line_bytes on both pool base and block_bytes so adjacent blocks
+       * and neighboring variables never share a cache line.
+       */
+      uint16_t line = win->cache_line_bytes;
+      if (line == 0u || (line & (line - 1u)) != 0u ||
+          ((uintptr_t)pool->buffer % line) != 0u ||
+          (pool->block_bytes % line) != 0u)
+        {
+          return false;
+        }
+
+      if (topo->cache_ops == NULL || topo->cache_ops->invalidate == NULL)
+        {
+          return false;
+        }
+
+      if (win->cache_policy == OS_CACHE_POLICY_WRITE_BACK &&
+          topo->cache_ops->clean == NULL &&
+          topo->cache_ops->clean_invalidate == NULL)
+        {
+          return false;
+        }
     }
 
   return true;
+}
+
+static os_result cache_clean_invalidate_span(const os_memory_topology *topo,
+                                             const os_memory_window *win,
+                                             uintptr_t addr,
+                                             size_t len)
+{
+  uintptr_t c_start = 0u;
+  size_t c_len = 0u;
+
+  if (win == NULL || win->cache_policy == OS_CACHE_POLICY_NONE || len == 0u)
+    {
+      return OS_RESULT_OK;
+    }
+
+  if (win->cache_line_bytes == 0u ||
+      (win->cache_line_bytes & (win->cache_line_bytes - 1u)) != 0u)
+    {
+      return dma_res(OS_CONFIG_CONFLICT);
+    }
+
+  c_start = addr & ~((uintptr_t)win->cache_line_bytes - 1u);
+  c_len = (((addr + len + ((uintptr_t)win->cache_line_bytes - 1u)) &
+            ~((uintptr_t)win->cache_line_bytes - 1u)) - c_start);
+
+  if (topo == NULL || topo->cache_ops == NULL)
+    {
+      return dma_res(OS_CONFIG_CONFLICT);
+    }
+
+  if (win->cache_policy == OS_CACHE_POLICY_WRITE_BACK)
+    {
+      if (topo->cache_ops->clean_invalidate != NULL)
+        {
+          topo->cache_ops->clean_invalidate(c_start, c_len);
+          return OS_RESULT_OK;
+        }
+      if (topo->cache_ops->clean != NULL && topo->cache_ops->invalidate != NULL)
+        {
+          topo->cache_ops->clean(c_start, c_len);
+          topo->cache_ops->invalidate(c_start, c_len);
+          return OS_RESULT_OK;
+        }
+      return dma_res(OS_CONFIG_CONFLICT);
+    }
+
+  if (topo->cache_ops->invalidate == NULL)
+    {
+      return dma_res(OS_CONFIG_CONFLICT);
+    }
+
+  topo->cache_ops->invalidate(c_start, c_len);
+  return OS_RESULT_OK;
 }
 
 static bool cache_align_range(uintptr_t addr,
@@ -456,6 +530,38 @@ static os_result prepare_internal(uint8_t dir,
             {
               memset(dma_buf + len, 0, rounded_len - len);
             }
+
+          if (dma_win->cache_policy == OS_CACHE_POLICY_WRITE_BACK)
+            {
+              uintptr_t c_start = 0u;
+              size_t c_len = 0u;
+              if (cache_align_range((uintptr_t)dma_buf, (size_t)rounded_len,
+                                    dma_win->cache_line_bytes, &c_start, &c_len))
+                {
+                  if (topo->cache_ops->clean != NULL)
+                    {
+                      topo->cache_ops->clean(c_start, c_len);
+                    }
+                  else if (topo->cache_ops->clean_invalidate != NULL)
+                    {
+                      topo->cache_ops->clean_invalidate(c_start, c_len);
+                    }
+                }
+            }
+        }
+      else if (dir == OS_DMA_DIR_RX &&
+               dma_win->cache_policy != OS_CACHE_POLICY_NONE)
+        {
+          /* Discard any dirty CPU cache lines in this isolated bounce block
+           * from a prior reuse before RX DMA writes to physical RAM.
+           */
+          uintptr_t c_start = 0u;
+          size_t c_len = 0u;
+          if (cache_align_range((uintptr_t)dma_buf, (size_t)rounded_len,
+                                dma_win->cache_line_bytes, &c_start, &c_len))
+            {
+              topo->cache_ops->invalidate(c_start, c_len);
+            }
         }
     }
 
@@ -547,7 +653,7 @@ os_result os_dma_mapping_get_info(os_dma_mapping mapping,
   memset(out, 0, sizeof(*out));
   out->bus_addr = m->bus_addr;
   out->cpu_addr = m->dma_buf;
-  out->length = m->dma_span;
+  out->length = m->length;
   out->master_id = m->master_id;
   out->bounced = m->bounced;
   out->coherent = m->coherent;
@@ -566,6 +672,7 @@ os_result os_dma_mapping_complete(os_dma_mapping mapping,
   uint8_t *rx_caller;
   uint8_t *dma_buf;
   uint32_t full_len;
+  uint32_t dma_span;
   uint8_t dir;
   bool bounced;
 
@@ -599,6 +706,7 @@ os_result os_dma_mapping_complete(os_dma_mapping mapping,
   rx_caller = m->rx_caller;
   dma_buf = m->dma_buf;
   full_len = m->length;
+  dma_span = m->dma_span;
   dir = m->direction;
   bounced = m->bounced;
   spin_unlock_irqrestore(&g_dma_lock, flags);
@@ -621,7 +729,23 @@ os_result os_dma_mapping_complete(os_dma_mapping mapping,
         }
       else if (bounced && rx_caller != NULL)
         {
-          /* Bounce pool is Normal Non-Cacheable; CPU memcpy preserves adjacent lines */
+          /* ADR-005 §1 & §3.2: Invalidate isolated Cacheable bounce block
+           * BEFORE CPU memcpy so CPU reads fresh physical RAM and only touches
+           * [0..valid_bytes) in rx_caller (preserving adjacent canary bytes).
+           */
+          if (dma_win != NULL &&
+              dma_win->cache_policy != OS_CACHE_POLICY_NONE &&
+              topo != NULL && topo->cache_ops != NULL &&
+              topo->cache_ops->invalidate != NULL)
+            {
+              uintptr_t c_start = 0u;
+              size_t c_len = 0u;
+              if (cache_align_range((uintptr_t)dma_buf, (size_t)dma_span,
+                                    dma_win->cache_line_bytes, &c_start, &c_len))
+                {
+                  topo->cache_ops->invalidate(c_start, c_len);
+                }
+            }
           memcpy(rx_caller, dma_buf, valid_bytes);
         }
     }
@@ -849,7 +973,9 @@ static os_result stream_init_common(os_dma_stream *stream,
 
       if (aligned_end > aligned_start &&
           (aligned_end - aligned_start) >= (uintptr_t)line &&
-          (line % align) == 0u)
+          (line % align) == 0u &&
+          ((aligned_start - addr) % align) == 0u &&
+          ((end - aligned_end) % align) == 0u)
         {
           uintptr_t mid_bus = win->dma_base + (aligned_start - win->cpu_base);
           if ((mid_bus % align) == 0u)
@@ -1080,4 +1206,467 @@ void os_dma_stream_close(os_dma_stream *stream)
       (void)os_dma_mapping_release(stream->active_mapping);
       stream->active_mapping = OS_DMA_MAPPING_NONE;
     }
+}
+
+static os_result alloc_internal_bounce_block(const os_memory_topology *topo,
+                                             uint8_t master_id,
+                                             uint8_t dir,
+                                             uint32_t min_bytes,
+                                             uint32_t preferred_bytes,
+                                             uint32_t max_bytes,
+                                             uint32_t align,
+                                             const os_memory_window **out_win,
+                                             uint8_t **out_cpu_buf,
+                                             uintptr_t *out_bus_addr,
+                                             uint32_t *out_bytes,
+                                             os_dma_mapping *out_mapping)
+{
+  uint64_t master_bit = UINT64_C(1) << master_id;
+  bool any_domain_pool = false;
+  bool any_large_enough = false;
+  uint8_t *dma_buf = NULL;
+  const os_memory_window *dma_win = NULL;
+  uintptr_t bus_addr = 0u;
+  uint32_t chosen_bytes = 0u;
+  uint8_t pool_idx = 0xFFu;
+  uint8_t block_idx = 0xFFu;
+  os_dma_mapping_slot *slot = NULL;
+  uint16_t slot_idx = 0u;
+  uint16_t slot_gen = 0u;
+  irqstate_t flags;
+  uint32_t p;
+  uint32_t i;
+
+  *out_mapping = OS_DMA_MAPPING_NONE;
+
+  flags = spin_lock_irqsave(&g_dma_lock);
+  for (p = 0u; p < topo->bounce_pool_count; p++)
+    {
+      const os_dma_bounce_pool *pool = &topo->bounce_pools[p];
+      uint32_t b;
+
+      if ((pool->master_mask & master_bit) == 0ULL)
+        {
+          continue;
+        }
+      any_domain_pool = true;
+
+      if (pool->block_bytes < min_bytes)
+        {
+          continue;
+        }
+
+      for (b = 0u; b < pool->block_count; b++)
+        {
+          uint8_t *cand_buf = pool->buffer + (size_t)b * (size_t)pool->block_bytes;
+          const os_memory_window *cand_win =
+            find_window(topo, (uintptr_t)cand_buf, pool->block_bytes);
+          if (cand_win == NULL)
+            {
+              continue;
+            }
+
+          uint32_t gran = align;
+          if (cand_win->cache_policy != OS_CACHE_POLICY_NONE &&
+              cand_win->cache_line_bytes > gran)
+            {
+              gran = cand_win->cache_line_bytes;
+            }
+
+          uint32_t cap = pool->block_bytes < max_bytes ?
+                         pool->block_bytes : max_bytes;
+          uint32_t target = preferred_bytes <= cap ? preferred_bytes : cap;
+          uint32_t span = (target / gran) * gran;
+          if (span < min_bytes)
+            {
+              continue;
+            }
+          any_large_enough = true;
+
+          uint64_t bit = UINT64_C(1) << b;
+          if ((g_bounce_used_mask[p] & bit) == 0ULL)
+            {
+              uintptr_t cand_bus =
+                cand_win->dma_base + ((uintptr_t)cand_buf - cand_win->cpu_base);
+              if ((cand_bus % align) == 0u)
+                {
+                  g_bounce_used_mask[p] |= bit;
+                  pool_idx = (uint8_t)p;
+                  block_idx = (uint8_t)b;
+                  dma_buf = cand_buf;
+                  dma_win = cand_win;
+                  bus_addr = cand_bus;
+                  chosen_bytes = span;
+                  break;
+                }
+            }
+        }
+
+      if (dma_buf != NULL)
+        {
+          break;
+        }
+    }
+
+  if (dma_buf != NULL)
+    {
+      for (i = 0u; i < OS_CFG_MAX_DMA_MAPPINGS; i++)
+        {
+          if (!g_mappings[i].in_use)
+            {
+              uint16_t next_gen = os_handle_next_gen(g_mappings[i].generation);
+              slot = &g_mappings[i];
+              memset(slot, 0, sizeof(*slot));
+              slot->generation = next_gen;
+              slot->dma_win = dma_win;
+              slot->dma_buf = dma_buf;
+              slot->bus_addr = bus_addr;
+              slot->length = chosen_bytes;
+              slot->dma_span = chosen_bytes;
+              slot->direction = dir;
+              slot->master_id = master_id;
+              slot->bounce_pool_idx = pool_idx;
+              slot->bounce_block_idx = block_idx;
+              slot->bounced = true;
+              slot->coherent = (dma_win->cache_policy == OS_CACHE_POLICY_NONE);
+              slot->in_use = true;
+              slot_idx = (uint16_t)i;
+              slot_gen = next_gen;
+              break;
+            }
+        }
+
+      if (slot == NULL)
+        {
+          g_bounce_used_mask[pool_idx] &= ~(UINT64_C(1) << block_idx);
+        }
+    }
+  spin_unlock_irqrestore(&g_dma_lock, flags);
+
+  if (dma_buf == NULL)
+    {
+      if (!any_domain_pool)
+        {
+          return dma_res(OS_DMA_UNREACHABLE);
+        }
+      return dma_res(any_large_enough ? OS_BUSY : OS_NO_MEMORY);
+    }
+
+  if (slot == NULL)
+    {
+      return dma_res(OS_NO_MEMORY);
+    }
+
+  *out_win = dma_win;
+  *out_cpu_buf = dma_buf;
+  *out_bus_addr = bus_addr;
+  *out_bytes = chosen_bytes;
+  out_mapping->v = os_handle_pack(slot_idx, slot_gen);
+  return OS_RESULT_OK;
+}
+
+os_result os_dma_prepare_circular_rx(uint8_t master_id,
+                                     uint8_t *ring_cpu,
+                                     uint32_t ring_bytes,
+                                     uint16_t align_bytes,
+                                     uint32_t max_step_bytes,
+                                     uintptr_t *out_bus_addr)
+{
+  const os_memory_topology *topo;
+  const os_memory_window *ring_win;
+  uint32_t align = align_bytes > 1u ? (uint32_t)align_bytes : 1u;
+  uint32_t max_step = max_step_bytes > 0u ? max_step_bytes : UINT32_MAX;
+  uint64_t master_bit;
+  uintptr_t bus_addr;
+  os_result res;
+
+  if (out_bus_addr != NULL)
+    {
+      *out_bus_addr = 0u;
+    }
+
+  if (ring_cpu == NULL || ring_bytes < 4u || master_id >= 64u ||
+      (align & (align - 1u)) != 0u || out_bus_addr == NULL)
+    {
+      return dma_res(OS_INVALID_ARGUMENT);
+    }
+
+  topo = os_dma_get_memory_topology();
+  if (topo == NULL)
+    {
+      return dma_res(OS_UNAVAILABLE);
+    }
+
+  ring_win = find_window(topo, (uintptr_t)ring_cpu, (size_t)ring_bytes);
+  if (ring_win == NULL)
+    {
+      return dma_res(OS_DMA_UNREACHABLE);
+    }
+
+  if ((ring_win->access & OS_MEMORY_ACCESS_WRITE) == 0u)
+    {
+      return dma_res(OS_PERMISSION_DENIED);
+    }
+
+  master_bit = UINT64_C(1) << master_id;
+  if ((ring_win->master_mask & master_bit) == 0ULL)
+    {
+      return dma_res(OS_DMA_UNREACHABLE);
+    }
+
+  bus_addr = ring_win->dma_base + ((uintptr_t)ring_cpu - ring_win->cpu_base);
+  if ((bus_addr % align) != 0u ||
+      (ring_bytes % align) != 0u ||
+      ring_bytes > max_step)
+    {
+      return dma_res(OS_ALIGNMENT_ERROR);
+    }
+
+  if (ring_win->cache_policy != OS_CACHE_POLICY_NONE)
+    {
+      uint16_t line = ring_win->cache_line_bytes;
+      if (line == 0u ||
+          (((uintptr_t)ring_cpu % line) != 0u) ||
+          ((ring_bytes % line) != 0u))
+        {
+          return dma_res(OS_ALIGNMENT_ERROR);
+        }
+    }
+
+  res = cache_clean_invalidate_span(topo, ring_win,
+                                    (uintptr_t)ring_cpu,
+                                    (size_t)ring_bytes);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  *out_bus_addr = bus_addr;
+  return OS_RESULT_OK;
+}
+
+void os_dma_rearm_circular_rx(const uint8_t *ring_cpu, uint32_t ring_bytes)
+{
+  const os_memory_topology *topo;
+  const os_memory_window *win;
+
+  if (ring_cpu == NULL || ring_bytes == 0u)
+    {
+      return;
+    }
+
+  topo = os_dma_get_memory_topology();
+  if (topo == NULL)
+    {
+      return;
+    }
+
+  win = find_window(topo, (uintptr_t)ring_cpu, (size_t)ring_bytes);
+  if (win == NULL)
+    {
+      return;
+    }
+
+  (void)cache_clean_invalidate_span(topo, win,
+                                    (uintptr_t)ring_cpu, (size_t)ring_bytes);
+}
+
+void os_dma_invalidate_circular_range(const uint8_t *ring_cpu,
+                                      uint32_t ring_bytes,
+                                      uint32_t offset,
+                                      uint32_t count)
+{
+  const os_memory_topology *topo;
+  const os_memory_window *win;
+  uint32_t first;
+  uintptr_t c_start = 0u;
+  size_t c_len = 0u;
+
+  if (ring_cpu == NULL || ring_bytes == 0u || count == 0u)
+    {
+      return;
+    }
+
+  topo = os_dma_get_memory_topology();
+  if (topo == NULL || topo->cache_ops == NULL ||
+      topo->cache_ops->invalidate == NULL)
+    {
+      return;
+    }
+
+  win = find_window(topo, (uintptr_t)ring_cpu, (size_t)ring_bytes);
+  if (win == NULL || win->cache_policy == OS_CACHE_POLICY_NONE)
+    {
+      return;
+    }
+
+  if (count >= ring_bytes)
+    {
+      offset = 0u;
+      count = ring_bytes;
+    }
+  else
+    {
+      offset %= ring_bytes;
+    }
+
+  first = ring_bytes - offset;
+  if (count < first)
+    {
+      first = count;
+    }
+
+  if (cache_align_range((uintptr_t)(ring_cpu + offset), (size_t)first,
+                        win->cache_line_bytes, &c_start, &c_len))
+    {
+      topo->cache_ops->invalidate(c_start, c_len);
+    }
+
+  if (count > first)
+    {
+      uint32_t second = count - first;
+      if (cache_align_range((uintptr_t)ring_cpu, (size_t)second,
+                            win->cache_line_bytes, &c_start, &c_len))
+        {
+          topo->cache_ops->invalidate(c_start, c_len);
+        }
+    }
+}
+
+os_result os_dma_prepare_fixed_byte(uint8_t master_id,
+                                    uint8_t dir,
+                                    uint8_t *local_line,
+                                    uint32_t local_bytes,
+                                    uint8_t fill_byte,
+                                    uint16_t align_bytes,
+                                    uintptr_t *out_bus_addr,
+                                    os_dma_mapping *out_fallback_mapping)
+{
+  const os_memory_topology *topo;
+  uint32_t align = align_bytes > 1u ? (uint32_t)align_bytes : 1u;
+  uint64_t master_bit;
+  os_result res;
+
+  if (out_fallback_mapping != NULL)
+    {
+      *out_fallback_mapping = OS_DMA_MAPPING_NONE;
+    }
+
+  if (master_id >= 64u || (align & (align - 1u)) != 0u ||
+      out_bus_addr == NULL || out_fallback_mapping == NULL ||
+      (dir != OS_DMA_DIR_TX && dir != OS_DMA_DIR_RX))
+    {
+      return dma_res(OS_INVALID_ARGUMENT);
+    }
+
+  topo = os_dma_get_memory_topology();
+  if (topo == NULL)
+    {
+      return dma_res(OS_UNAVAILABLE);
+    }
+
+  master_bit = UINT64_C(1) << master_id;
+
+  if (local_line != NULL && local_bytes >= align)
+    {
+      const os_memory_window *win =
+        find_window(topo, (uintptr_t)local_line, (size_t)local_bytes);
+      if (win != NULL &&
+          (win->access & OS_MEMORY_ACCESS_RW) == OS_MEMORY_ACCESS_RW &&
+          (win->master_mask & master_bit) != 0ULL)
+        {
+          uintptr_t bus =
+            win->dma_base + ((uintptr_t)local_line - win->cpu_base);
+          bool cache_ok = true;
+          if (win->cache_policy != OS_CACHE_POLICY_NONE)
+            {
+              uint16_t line = win->cache_line_bytes;
+              cache_ok = (line > 0u) &&
+                         (((uintptr_t)local_line % line) == 0u) &&
+                         ((local_bytes % line) == 0u);
+            }
+
+          if ((bus % align) == 0u && cache_ok)
+            {
+              if (dir == OS_DMA_DIR_TX)
+                {
+                  memset(local_line, fill_byte, align);
+                  if (win->cache_policy == OS_CACHE_POLICY_WRITE_BACK)
+                    {
+                      if (topo->cache_ops == NULL)
+                        {
+                          return dma_res(OS_CONFIG_CONFLICT);
+                        }
+                      if (topo->cache_ops->clean != NULL)
+                        {
+                          topo->cache_ops->clean((uintptr_t)local_line,
+                                                 (size_t)local_bytes);
+                        }
+                      else if (topo->cache_ops->clean_invalidate != NULL)
+                        {
+                          topo->cache_ops->clean_invalidate(
+                              (uintptr_t)local_line, (size_t)local_bytes);
+                        }
+                      else
+                        {
+                          return dma_res(OS_CONFIG_CONFLICT);
+                        }
+                    }
+                }
+              else if (win->cache_policy != OS_CACHE_POLICY_NONE)
+                {
+                  if (topo->cache_ops == NULL ||
+                      topo->cache_ops->invalidate == NULL)
+                    {
+                      return dma_res(OS_CONFIG_CONFLICT);
+                    }
+                  topo->cache_ops->invalidate((uintptr_t)local_line,
+                                              (size_t)local_bytes);
+                }
+
+              *out_bus_addr = bus;
+              return OS_RESULT_OK;
+            }
+        }
+    }
+
+  {
+    const os_memory_window *b_win = NULL;
+    uint8_t *b_cpu = NULL;
+    uintptr_t b_bus = 0u;
+    uint32_t b_bytes = 0u;
+
+    res = alloc_internal_bounce_block(topo, master_id, dir,
+                                      align, align, UINT32_MAX, align,
+                                      &b_win, &b_cpu, &b_bus, &b_bytes,
+                                      out_fallback_mapping);
+    if (res.code != OS_OK)
+      {
+        return res;
+      }
+
+    if (dir == OS_DMA_DIR_TX)
+      {
+        memset(b_cpu, fill_byte, b_bytes);
+        if (b_win->cache_policy == OS_CACHE_POLICY_WRITE_BACK)
+          {
+            if (topo->cache_ops->clean != NULL)
+              {
+                topo->cache_ops->clean((uintptr_t)b_cpu, (size_t)b_bytes);
+              }
+            else if (topo->cache_ops->clean_invalidate != NULL)
+              {
+                topo->cache_ops->clean_invalidate((uintptr_t)b_cpu,
+                                                  (size_t)b_bytes);
+              }
+          }
+      }
+    else if (b_win->cache_policy != OS_CACHE_POLICY_NONE)
+      {
+        topo->cache_ops->invalidate((uintptr_t)b_cpu, (size_t)b_bytes);
+      }
+
+    *out_bus_addr = b_bus;
+    return OS_RESULT_OK;
+  }
 }

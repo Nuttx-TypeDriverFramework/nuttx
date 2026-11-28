@@ -6,6 +6,7 @@
 #endif
 
 #include <nuttx/typed/backend/uart.h>
+#include <nuttx/typed/dma.h>
 #include <nuttx/typed/types.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -24,12 +25,27 @@ struct os_uart_port
   uint32_t listener_mask;
   uint16_t slot_index;
   uint16_t generation;
+
+  /* Single kernel-managed circular RX ring & family-managed DMA state */
+  uintptr_t rx_ring_bus_addr;
   uint32_t rx_read_idx;
+  uint32_t rx_write_idx;
   uint32_t rx_prev_hw_idx;
   uint32_t rx_unread_bytes;
+  uint32_t rx_overrun_seq;
   uint32_t rx_pending_flags;
   uint32_t rx_pending_dropped;
   uint32_t rx_dropped;
+
+  /* Family-managed TX DMA stream state */
+  os_dma_stream tx_stream;
+  os_dma_mapping_info tx_seg;
+  uint32_t tx_total_req;
+  uint32_t tx_sent_done;
+  uint32_t tx_pending_err_sent;
+  uint32_t tx_abort_seq;
+  os_result tx_err;
+
   uint32_t error_count;
   uint64_t rx_total;
   uint64_t tx_total;
@@ -41,9 +57,17 @@ struct os_uart_port
   bool open;
   bool closing;
   bool reader_busy;
+  bool reader_waiting;
   bool rx_active;
+  bool rx_starting;
+  bool rx_reconfiguring;
+  bool rx_use_dma;
   bool tx_active;
+  bool tx_use_dma;
   bool tx_done_flag;
+  bool tx_launching_step;
+  bool tx_pending_step_done;
+  bool tx_pending_step_error;
   bool discard_until_delim;
   uint8_t prev_delim_cr;
   _Alignas(uintptr_t) uintptr_t sync_storage[64];

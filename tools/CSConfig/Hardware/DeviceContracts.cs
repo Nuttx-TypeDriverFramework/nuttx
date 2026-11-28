@@ -16,7 +16,9 @@ public sealed record DriverRef(
     string ConfigSymbol,
     FamilyRef Family,
     CValue? ConfigSchema = null,
-    ulong SupportedMasterMask = 0UL)
+    ulong SupportedMasterMask = 0UL,
+    bool SupportsCpu = true,
+    bool SupportsDma = true)
 {
     public CType ConfigType => new($"{Symbol}_config_t", Header);
 }

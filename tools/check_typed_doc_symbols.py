@@ -26,6 +26,8 @@ FORBIDDEN_ACTIVE_V1_SYMBOLS = {
     "os_request",
     "os_subscription",
     "os_uart_rx_lease",
+    "os_uart_start_receive",
+    "os_uart_stop_receive",
     "typed_engine",
     "typed_dispatch",
     "os_abi_header",

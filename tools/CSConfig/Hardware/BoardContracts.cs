@@ -54,6 +54,7 @@ public abstract class BoardDefinition
     public abstract IEnumerable<IDeviceNode> Devices { get; }
     public virtual Aliases Aliases => new();
     public virtual Chosen Chosen => new();
+    public virtual IReadOnlyList<MemoryWindow> ExternalMemoryWindows => [];
     public abstract FirmwareDecl Firmware { get; }
 
     public IDeviceNode Device(
@@ -131,5 +132,6 @@ public abstract class DerivedBoard<TBase> : BoardDefinition where TBase : BoardD
     public override IEnumerable<IDeviceNode> Devices => Base.Devices;
     public override Aliases Aliases => Base.Aliases;
     public override Chosen Chosen => Base.Chosen;
+    public override IReadOnlyList<MemoryWindow> ExternalMemoryWindows => Base.ExternalMemoryWindows;
     public sealed override FirmwareDecl Firmware => Base.Firmware;
 }

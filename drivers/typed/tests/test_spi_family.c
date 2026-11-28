@@ -9,6 +9,7 @@
 #include <nuttx/typed/backend/mtd_storage.h>
 #include <nuttx/typed/backend/spi.h>
 #include <nuttx/typed/backend/spi_storage.h>
+#include <nuttx/typed/dma.h>
 #include <nuttx/typed/driver.h>
 #include <nuttx/typed/mtd.h>
 #include <nuttx/typed/platform.h>
@@ -243,10 +244,10 @@ static os_result mock_spi_set_cs(os_spi_backend *b, uint32_t cs_id, bool active)
   return OS_RESULT_OK;
 }
 
-static os_result mock_spi_transfer_start(os_spi_backend *b,
-                                         const uint8_t *tx_buf,
-                                         uint8_t *rx_buf,
-                                         uint32_t len)
+static os_result mock_spi_xfer_cpu(os_spi_backend *b,
+                                   const uint8_t *tx_buf,
+                                   uint8_t *rx_buf,
+                                   uint32_t len)
 {
   mock_spi_hw *hw = OS_CONTAINER_OF(b, mock_spi_hw, base);
   irqstate_t flags = spin_lock_irqsave(&hw->lock);
@@ -286,7 +287,7 @@ static os_result mock_spi_transfer_start(os_spi_backend *b,
   return OS_RESULT_OK;
 }
 
-static void mock_spi_transfer_stop(os_spi_backend *b)
+static void mock_spi_abort(os_spi_backend *b)
 {
   mock_spi_hw *hw = OS_CONTAINER_OF(b, mock_spi_hw, base);
   irqstate_t flags = spin_lock_irqsave(&hw->lock);
@@ -305,11 +306,12 @@ static os_result mock_spi_shutdown(os_spi_backend *b)
 
 static const os_spi_backend_ops g_mock_spi_ops =
 {
-  .configure      = mock_spi_configure,
-  .set_cs         = mock_spi_set_cs,
-  .transfer_start = mock_spi_transfer_start,
-  .transfer_stop  = mock_spi_transfer_stop,
-  .shutdown       = mock_spi_shutdown
+  .configure = mock_spi_configure,
+  .set_cs    = mock_spi_set_cs,
+  .xfer_cpu  = mock_spi_xfer_cpu,
+  .xfer_dma  = NULL,
+  .abort     = mock_spi_abort,
+  .shutdown  = mock_spi_shutdown
 };
 
 struct mock_spi_drv_cfg
@@ -353,7 +355,22 @@ static DWORD WINAPI spi_transfer_thread(LPVOID arg)
 static int test_spi_multi_slave_arbitration_and_abort(void)
 {
   os_spi_dev spi_storage;
-  os_spi_family_config_t fam_cfg = { 20000000u, 4u, false };
+  os_spi_family_config_t fam_cfg =
+  {
+    .max_hz = 20000000u,
+    .max_sessions = 4u,
+    .dma =
+    {
+      .use_tx_dma = false,
+      .tx_master_id = 0u,
+      .tx_align_bytes = 1u,
+      .tx_max_step_bytes = 65535u,
+      .use_rx_dma = false,
+      .rx_master_id = 0u,
+      .rx_align_bytes = 1u,
+      .rx_max_step_bytes = 65535u
+    }
+  };
   struct mock_clk_cfg clk_cfg = { 1u };
   os_resource bus_res =
   {
@@ -692,11 +709,23 @@ static const os_dtb_field_desc g_spi_hw_fields[] =
   { "id", OS_DTB_FIELD_U32, offsetof(struct mock_spi_drv_cfg, id), sizeof(uint32_t), NULL, 0u, 0u, 0u }
 };
 
+static const os_dtb_field_desc g_spi_dma_fields[] =
+{
+  { "use_tx_dma", OS_DTB_FIELD_BOOL, offsetof(os_family_dma_caps, use_tx_dma), sizeof(bool), NULL, 0u, 0u, 0u },
+  { "tx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_master_id), sizeof(uint8_t), NULL, 0u, 0u, 0u },
+  { "tx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, tx_align_bytes), sizeof(uint16_t), NULL, 0u, 0u, 0u },
+  { "tx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, tx_max_step_bytes), sizeof(uint32_t), NULL, 0u, 0u, 0u },
+  { "use_rx_dma", OS_DTB_FIELD_BOOL, offsetof(os_family_dma_caps, use_rx_dma), sizeof(bool), NULL, 0u, 0u, 0u },
+  { "rx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_master_id), sizeof(uint8_t), NULL, 0u, 0u, 0u },
+  { "rx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, rx_align_bytes), sizeof(uint16_t), NULL, 0u, 0u, 0u },
+  { "rx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, rx_max_step_bytes), sizeof(uint32_t), NULL, 0u, 0u, 0u }
+};
+
 static const os_dtb_field_desc g_spi_fam_fields[] =
 {
   { "max_hz", OS_DTB_FIELD_U32, offsetof(os_spi_family_config_t, max_hz), sizeof(uint32_t), NULL, 0u, 0u, 0u },
   { "max_sessions", OS_DTB_FIELD_U32, offsetof(os_spi_family_config_t, max_sessions), sizeof(uint32_t), NULL, 0u, 0u, 0u },
-  { "use_dma", OS_DTB_FIELD_BOOL, offsetof(os_spi_family_config_t, use_dma), sizeof(bool), NULL, 0u, 0u, 0u }
+  { "dma", OS_DTB_FIELD_STRUCT, offsetof(os_spi_family_config_t, dma), sizeof(os_family_dma_caps), g_spi_dma_fields, 8u, sizeof(os_family_dma_caps), 0u }
 };
 
 static const os_dtb_field_desc g_mtd_fam_fields[] =
@@ -795,7 +824,16 @@ static uint32_t build_board_dtb(bool with_spi_flash, uint8_t *out, size_t cap)
       fb_begin(&fb, "family-config");
       fb_prop_u32(&fb, "max_hz", 20000000u);
       fb_prop_u32(&fb, "max_sessions", 4u);
-      fb_prop_u32(&fb, "use_dma", 0u);
+      fb_begin(&fb, "dma");
+      fb_prop_u32(&fb, "use_tx_dma", 0u);
+      fb_prop_u32(&fb, "tx_master_id", 0u);
+      fb_prop_u32(&fb, "tx_align_bytes", 1u);
+      fb_prop_u32(&fb, "tx_max_step_bytes", 65535u);
+      fb_prop_u32(&fb, "use_rx_dma", 0u);
+      fb_prop_u32(&fb, "rx_master_id", 0u);
+      fb_prop_u32(&fb, "rx_align_bytes", 1u);
+      fb_prop_u32(&fb, "rx_max_step_bytes", 65535u);
+      fb_end(&fb);
       fb_end(&fb);
       fb_begin(&fb, "hw-config");
       fb_prop_u32(&fb, "id", 4u);
@@ -966,6 +1004,398 @@ static int test_w25qxx_mtd_and_two_board_storage_alias(void)
   return 0;
 }
 
+#define SPI_TEST_CACHE_LINE 32u
+
+typedef struct spi_dma_sram_view
+{
+  _Alignas(64) os_spi_dev spi_dev;
+  _Alignas(32) uint8_t bounce_pool[4u * 128u];
+  _Alignas(32) uint8_t wb_tx[128u];
+  _Alignas(32) uint8_t wb_rx[128u];
+} spi_dma_sram_view;
+
+static _Alignas(64) spi_dma_sram_view g_spi_cpu_cache;
+static _Alignas(64) uint8_t g_spi_phys_ram[sizeof(spi_dma_sram_view)];
+static _Alignas(64) uint8_t g_spi_dtcm[512u];
+static uint32_t g_spi_clean_calls;
+static uint32_t g_spi_inval_calls;
+static uint32_t g_spi_clean_inval_calls;
+
+static void spi_sim_clean(uintptr_t addr, size_t len)
+{
+  uintptr_t cpu_base = (uintptr_t)&g_spi_cpu_cache;
+  uintptr_t line_mask = (uintptr_t)SPI_TEST_CACHE_LINE - 1u;
+  uintptr_t start;
+  uintptr_t end;
+
+  g_spi_clean_calls++;
+  if (len == 0u || addr < cpu_base ||
+      (addr - cpu_base) + len > sizeof(g_spi_cpu_cache))
+    {
+      return;
+    }
+
+  start = (addr - cpu_base) & ~line_mask;
+  end = ((addr - cpu_base) + len + line_mask) & ~line_mask;
+  if (end > sizeof(g_spi_cpu_cache))
+    {
+      end = sizeof(g_spi_cpu_cache);
+    }
+  memcpy(&g_spi_phys_ram[start],
+         ((const uint8_t *)&g_spi_cpu_cache) + start,
+         end - start);
+}
+
+static void spi_sim_inval(uintptr_t addr, size_t len)
+{
+  uintptr_t cpu_base = (uintptr_t)&g_spi_cpu_cache;
+  uintptr_t line_mask = (uintptr_t)SPI_TEST_CACHE_LINE - 1u;
+  uintptr_t start;
+  uintptr_t end;
+
+  g_spi_inval_calls++;
+  if (len == 0u || addr < cpu_base ||
+      (addr - cpu_base) + len > sizeof(g_spi_cpu_cache))
+    {
+      return;
+    }
+
+  start = (addr - cpu_base) & ~line_mask;
+  end = ((addr - cpu_base) + len + line_mask) & ~line_mask;
+  if (end > sizeof(g_spi_cpu_cache))
+    {
+      end = sizeof(g_spi_cpu_cache);
+    }
+  memcpy(((uint8_t *)&g_spi_cpu_cache) + start,
+         &g_spi_phys_ram[start],
+         end - start);
+}
+
+static void spi_sim_clean_inval(uintptr_t addr, size_t len)
+{
+  g_spi_clean_inval_calls++;
+  spi_sim_clean(addr, len);
+}
+
+static const os_cache_ops g_spi_sim_cache_ops =
+{
+  .clean            = spi_sim_clean,
+  .invalidate       = spi_sim_inval,
+  .clean_invalidate = spi_sim_clean_inval
+};
+
+typedef struct mock_spi_dma_hw
+{
+  os_spi_backend base;
+  os_spi_bus *bus;
+  uint32_t dma_step_calls;
+  bool last_tx_inc;
+  bool last_rx_inc;
+  bool saw_bad_bus_addr;
+  bool saw_non_ff_dummy_tx;
+  uint8_t captured_mosi[512u];
+  uint32_t captured_mosi_len;
+} mock_spi_dma_hw;
+
+static mock_spi_dma_hw g_mock_spi_dma;
+
+static os_result mock_spi_dma_configure(os_spi_backend *b,
+                                        const os_spi_slave_config *slave,
+                                        uint32_t *out_actual_hz)
+{
+  (void)b;
+  if (out_actual_hz != NULL)
+    {
+      *out_actual_hz = slave->max_hz;
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result mock_spi_dma_set_cs(os_spi_backend *b,
+                                     uint32_t cs_id,
+                                     bool active)
+{
+  (void)b;
+  (void)cs_id;
+  (void)active;
+  return OS_RESULT_OK;
+}
+
+static os_result mock_spi_xfer_dma(os_spi_backend *b,
+                                   uintptr_t tx_bus_addr,
+                                   bool tx_inc,
+                                   uintptr_t rx_bus_addr,
+                                   bool rx_inc,
+                                   uint32_t len,
+                                   bool is_last)
+{
+  mock_spi_dma_hw *hw = OS_CONTAINER_OF(b, mock_spi_dma_hw, base);
+  uintptr_t phys_base = (uintptr_t)g_spi_phys_ram;
+  uintptr_t phys_end = phys_base + sizeof(g_spi_phys_ram);
+  size_t tx_span = tx_inc ? (size_t)len : 1u;
+  size_t rx_span = rx_inc ? (size_t)len : 1u;
+  uint32_t i;
+
+  (void)is_last;
+  hw->dma_step_calls++;
+  hw->last_tx_inc = tx_inc;
+  hw->last_rx_inc = rx_inc;
+
+  if (tx_bus_addr < phys_base || tx_bus_addr + tx_span > phys_end ||
+      rx_bus_addr < phys_base || rx_bus_addr + rx_span > phys_end)
+    {
+      hw->saw_bad_bus_addr = true;
+      return (os_result){ OS_DMA_UNREACHABLE, OS_DOMAIN_SPI, 0u, 0u };
+    }
+
+  for (i = 0u; i < len; i++)
+    {
+      uint8_t mosi = ((const uint8_t *)tx_bus_addr)[tx_inc ? i : 0u];
+      uint8_t miso = (uint8_t)(mosi ^ 0x5Au);
+
+      if (!tx_inc && mosi != 0xFFu)
+        {
+          hw->saw_non_ff_dummy_tx = true;
+        }
+      if (hw->captured_mosi_len < sizeof(hw->captured_mosi))
+        {
+          hw->captured_mosi[hw->captured_mosi_len++] = mosi;
+        }
+      ((uint8_t *)rx_bus_addr)[rx_inc ? i : 0u] = miso;
+    }
+
+  os_spi_backend_transfer_done(hw->bus, OS_RESULT_OK);
+  return OS_RESULT_OK;
+}
+
+static void mock_spi_dma_abort(os_spi_backend *b)
+{
+  (void)b;
+}
+
+static os_result mock_spi_dma_shutdown(os_spi_backend *b)
+{
+  (void)b;
+  return OS_RESULT_OK;
+}
+
+static const os_spi_backend_ops g_dma_only_spi_ops =
+{
+  .configure = mock_spi_dma_configure,
+  .set_cs    = mock_spi_dma_set_cs,
+  .xfer_cpu  = NULL,
+  .xfer_dma  = mock_spi_xfer_dma,
+  .abort     = mock_spi_dma_abort,
+  .shutdown  = mock_spi_dma_shutdown
+};
+
+static int test_spi_dma_ioc_split_ops_and_canaries(void)
+{
+  os_memory_window wins[4];
+  os_dma_bounce_pool pool;
+  os_memory_topology topo;
+  _Alignas(32) uint8_t tx7[7] = { 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u };
+  _Alignas(32) uint8_t rx7[7] = { 0u };
+  os_spi_family_config_t dma_cfg =
+  {
+    .max_hz = 25000000u,
+    .max_sessions = 2u,
+    .dma = { true, 1u, 1u, 256u, true, 1u, 1u, 256u }
+  };
+  os_spi_family_config_t cpu_cfg =
+  {
+    .max_hz = 25000000u,
+    .max_sessions = 2u,
+    .dma = { false, 0u, 1u, 256u, false, 0u, 1u, 256u }
+  };
+  os_spi_family_config_t asym_cfg =
+  {
+    .max_hz = 25000000u,
+    .max_sessions = 2u,
+    .dma = { true, 1u, 1u, 256u, false, 0u, 1u, 256u }
+  };
+  os_device_desc bus_dev;
+  os_spi_slave_config slv = { CS_SENSOR, 10000000u, OS_SPI_MODE_0, 8u, false };
+  os_spi h = { 0u };
+  uint32_t i;
+
+  os_spi_family_reset();
+  os_dma_reset();
+  memset(&g_spi_cpu_cache, 0, sizeof(g_spi_cpu_cache));
+  memset(g_spi_phys_ram, 0x77, sizeof(g_spi_phys_ram));
+  memset(&g_mock_spi_dma, 0, sizeof(g_mock_spi_dma));
+  g_spi_clean_calls = 0u;
+  g_spi_inval_calls = 0u;
+  g_spi_clean_inval_calls = 0u;
+
+  wins[0].name = "axi_sram_wb";
+  wins[0].cpu_base = (uintptr_t)&g_spi_cpu_cache;
+  wins[0].dma_base = (uintptr_t)g_spi_phys_ram;
+  wins[0].size = sizeof(g_spi_cpu_cache);
+  wins[0].master_mask = (UINT64_C(1) << 1);
+  wins[0].access = OS_MEMORY_ACCESS_RW;
+  wins[0].cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+  wins[0].cache_line_bytes = SPI_TEST_CACHE_LINE;
+
+  wins[1].name = "dtcm";
+  wins[1].cpu_base = (uintptr_t)g_spi_dtcm;
+  wins[1].dma_base = (uintptr_t)g_spi_dtcm;
+  wins[1].size = sizeof(g_spi_dtcm);
+  wins[1].master_mask = 0ULL;
+  wins[1].access = OS_MEMORY_ACCESS_RW;
+  wins[1].cache_policy = OS_CACHE_POLICY_NONE;
+  wins[1].cache_line_bytes = 0u;
+
+  wins[2].name = "dtcm_stack_tx7";
+  wins[2].cpu_base = (uintptr_t)tx7;
+  wins[2].dma_base = (uintptr_t)tx7;
+  wins[2].size = 16u;
+  wins[2].master_mask = 0ULL;
+  wins[2].access = OS_MEMORY_ACCESS_RW;
+  wins[2].cache_policy = OS_CACHE_POLICY_NONE;
+  wins[2].cache_line_bytes = 0u;
+
+  wins[3].name = "dtcm_stack_rx7";
+  wins[3].cpu_base = (uintptr_t)rx7;
+  wins[3].dma_base = (uintptr_t)rx7;
+  wins[3].size = 16u;
+  wins[3].master_mask = 0ULL;
+  wins[3].access = OS_MEMORY_ACCESS_RW;
+  wins[3].cache_policy = OS_CACHE_POLICY_NONE;
+  wins[3].cache_line_bytes = 0u;
+
+  pool.buffer = g_spi_cpu_cache.bounce_pool;
+  pool.block_bytes = 128u;
+  pool.block_count = 4u;
+  pool.master_mask = (UINT64_C(1) << 1);
+
+  topo.windows = wins;
+  topo.window_count = 4u;
+  topo.cache_ops = &g_spi_sim_cache_ops;
+  topo.bounce_pools = &pool;
+  topo.bounce_pool_count = 1u;
+  TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+
+  memset(&bus_dev, 0, sizeof(bus_dev));
+  bus_dev.name = "spi_dma0";
+  bus_dev.family = OS_FAMILY_SPI;
+  bus_dev.init_level = OS_INIT_LEVEL_BUS;
+  bus_dev.driver = &g_mock_spi_driver;
+  bus_dev.runtime = (uint8_t *)&g_spi_cpu_cache.spi_dev;
+  bus_dev.state = OS_DEVICE_STATE_READY;
+
+  /* 1. NULL backend slot & asymmetric DMA rejection */
+  g_mock_spi.base.ops = &g_mock_spi_ops; /* xfer_dma == NULL */
+  bus_dev.family_config = (uint8_t *)&dma_cfg;
+  TEST_CHECK(os_spi_backend_register(&bus_dev, &g_mock_spi.base) == NULL);
+
+  g_mock_spi_dma.base.ops = &g_dma_only_spi_ops; /* xfer_cpu == NULL */
+  bus_dev.family_config = (uint8_t *)&cpu_cfg;
+  TEST_CHECK(os_spi_backend_register(&bus_dev, &g_mock_spi_dma.base) == NULL);
+
+  bus_dev.family_config = (uint8_t *)&asym_cfg;
+  TEST_CHECK(os_spi_backend_register(&bus_dev, &g_mock_spi_dma.base) == NULL);
+
+  /* 2. Valid DMA-only registration & open */
+  bus_dev.family_config = (uint8_t *)&dma_cfg;
+  g_mock_spi_dma.bus = os_spi_backend_register(&bus_dev, &g_mock_spi_dma.base);
+  TEST_CHECK(g_mock_spi_dma.bus != NULL);
+  TEST_CHECK(os_spi_open_device(&bus_dev, &slv, &h).code == OS_OK);
+
+  /* 3. Half-duplex os_spi_recv into unaligned WB buffer [12..60):
+   *    Dirty CPU cache lines with 0xC3 while phys_ram holds 0x77.
+   *    Framework MUST supply 0xFF dummy TX (tx_inc=false), bounce unaligned
+   *    RX edges, and preserve canary bytes [0..12) and [60..96)!
+   */
+  memset(g_spi_cpu_cache.wb_rx, 0xC3, 96u);
+  g_mock_spi_dma.dma_step_calls = 0u;
+  g_mock_spi_dma.saw_bad_bus_addr = false;
+  g_mock_spi_dma.saw_non_ff_dummy_tx = false;
+  TEST_CHECK(os_spi_recv(h, &g_spi_cpu_cache.wb_rx[12], 48u, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(!g_mock_spi_dma.saw_bad_bus_addr);
+  TEST_CHECK(!g_mock_spi_dma.saw_non_ff_dummy_tx);
+  TEST_CHECK(!g_mock_spi_dma.last_tx_inc);
+  TEST_CHECK(g_mock_spi_dma.last_rx_inc);
+
+  for (i = 0u; i < 12u; i++)
+    {
+      TEST_CHECK(g_spi_cpu_cache.wb_rx[i] == 0xC3u);
+    }
+  for (i = 12u; i < 60u; i++)
+    {
+      TEST_CHECK(g_spi_cpu_cache.wb_rx[i] == (uint8_t)(0xFFu ^ 0x5Au));
+    }
+  for (i = 60u; i < 96u; i++)
+    {
+      TEST_CHECK(g_spi_cpu_cache.wb_rx[i] == 0xC3u);
+    }
+
+  /* 4. Half-duplex os_spi_send of 400B from non-DMA DTCM:
+   *    Framework MUST stream 4 bounce chunks (128+128+128+16) and sink RX
+   *    into dummy_rx (rx_inc=false)!
+   */
+  for (i = 0u; i < 400u; i++)
+    {
+      g_spi_dtcm[i] = (uint8_t)((i * 19u + 0x31u) & 0xFFu);
+    }
+  g_mock_spi_dma.dma_step_calls = 0u;
+  g_mock_spi_dma.captured_mosi_len = 0u;
+  TEST_CHECK(os_spi_send(h, g_spi_dtcm, 400u, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(!g_mock_spi_dma.saw_bad_bus_addr);
+  TEST_CHECK(g_mock_spi_dma.dma_step_calls == 4u);
+  TEST_CHECK(g_mock_spi_dma.last_tx_inc);
+  TEST_CHECK(!g_mock_spi_dma.last_rx_inc);
+  TEST_CHECK(g_mock_spi_dma.captured_mosi_len == 400u);
+  TEST_CHECK(memcmp(g_mock_spi_dma.captured_mosi, g_spi_dtcm, 400u) == 0);
+
+  /* 5. Full-duplex zero-copy os_spi_transfer of 64B in 32B-aligned WB SRAM */
+  for (i = 0u; i < 64u; i++)
+    {
+      g_spi_cpu_cache.wb_tx[i] = (uint8_t)((i * 7u + 0xA2u) & 0xFFu);
+      g_spi_cpu_cache.wb_rx[i] = 0x00u;
+    }
+  g_mock_spi_dma.dma_step_calls = 0u;
+  TEST_CHECK(os_spi_transfer(h,
+                             g_spi_cpu_cache.wb_tx,
+                             g_spi_cpu_cache.wb_rx,
+                             64u,
+                             OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(!g_mock_spi_dma.saw_bad_bus_addr);
+  TEST_CHECK(g_mock_spi_dma.dma_step_calls == 1u);
+  TEST_CHECK(g_mock_spi_dma.last_tx_inc);
+  TEST_CHECK(g_mock_spi_dma.last_rx_inc);
+  for (i = 0u; i < 64u; i++)
+    {
+      TEST_CHECK(g_spi_cpu_cache.wb_rx[i] ==
+                 (uint8_t)(g_spi_cpu_cache.wb_tx[i] ^ 0x5Au));
+    }
+
+  /* 6. Regression (ASan out-of-bounds guard): full-duplex os_spi_transfer of
+   *    exact 7-byte stack arrays when tx_align_bytes=4, rx_align_bytes=4!
+   */
+  {
+    g_spi_cpu_cache.spi_dev.bus.config.dma.tx_align_bytes = 4u;
+    g_spi_cpu_cache.spi_dev.bus.config.dma.rx_align_bytes = 4u;
+    g_mock_spi_dma.dma_step_calls = 0u;
+    g_mock_spi_dma.captured_mosi_len = 0u;
+    TEST_CHECK(os_spi_transfer(h, tx7, rx7, 7u, OS_DEADLINE_MS(200)).code == OS_OK);
+    TEST_CHECK(!g_mock_spi_dma.saw_bad_bus_addr);
+    TEST_CHECK(g_mock_spi_dma.captured_mosi_len == 7u);
+    TEST_CHECK(memcmp(g_mock_spi_dma.captured_mosi, tx7, 7u) == 0);
+    for (i = 0u; i < 7u; i++)
+      {
+        TEST_CHECK(rx7[i] == (uint8_t)(tx7[i] ^ 0x5Au));
+      }
+    g_spi_cpu_cache.spi_dev.bus.config.dma.tx_align_bytes = 1u;
+    g_spi_cpu_cache.spi_dev.bus.config.dma.rx_align_bytes = 1u;
+  }
+
+  TEST_CHECK(os_spi_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+  os_spi_family_reset();
+  os_dma_reset();
+  return 0;
+}
+
 int main(void)
 {
   if (test_spi_multi_slave_arbitration_and_abort() != 0)
@@ -974,6 +1404,11 @@ int main(void)
     }
 
   if (test_w25qxx_mtd_and_two_board_storage_alias() != 0)
+    {
+      return 1;
+    }
+
+  if (test_spi_dma_ioc_split_ops_and_canaries() != 0)
     {
       return 1;
     }

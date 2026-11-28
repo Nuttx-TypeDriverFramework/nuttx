@@ -114,7 +114,7 @@ public static class TwoStageDtbWriter
         foreach (var device in sortedDevices)
             devicePhandles.Add(device, nextPhandle++);
 
-        byte[]? earlyClockBlob = platform.Clock.EncodeEarlyClockBlob();
+        byte[]? earlyClockBlob = platform.Clock.EncodeEarlyClockBlob(sortedDevices);
         if (earlyClockBlob is not null && earlyClockBlob.Length > EarlyClockMaxBytes)
         {
             throw new InvalidDataException(
@@ -139,6 +139,27 @@ public static class TwoStageDtbWriter
         dtb.PropertyU64("system-clock-hz", platform.Clock.SystemClockHz);
         if (platform.Clock.Config is { } clkCfg)
             EmitNamedCValue(dtb, "clock-config", clkCfg, devicePhandles, providerPhandles, clockSrc);
+
+        if (platform.MemoryWindows.Count > 0)
+        {
+            dtb.BeginNode("memory-windows");
+            dtb.PropertyU32("count", checked((uint)platform.MemoryWindows.Count));
+            for (int i = 0; i < platform.MemoryWindows.Count; i++)
+            {
+                var w = platform.MemoryWindows[i];
+                dtb.BeginNode("item-" + i.ToString(CultureInfo.InvariantCulture));
+                dtb.PropertyString("name", w.Name);
+                dtb.PropertyU64("cpu-base", w.CpuBase);
+                dtb.PropertyU64("dma-base", w.DmaBase);
+                dtb.PropertyU64("size", w.Size);
+                dtb.PropertyU64("master-mask", w.MasterMask);
+                dtb.PropertyU32("access", (uint)w.Access);
+                dtb.PropertyU32("cache-policy", (uint)w.CachePolicy);
+                dtb.PropertyU32("cache-line-bytes", w.CacheLineBytes);
+                dtb.EndNode();
+            }
+            dtb.EndNode();
+        }
 
         dtb.BeginNode("chosen");
         if (consoleDevice != null)

@@ -12,6 +12,8 @@ typedef struct os_dtb_decoded_meta
   uint64_t system_clock_hz;
   uint32_t device_count;
   const os_device_desc *chosen_console;
+  const os_memory_window *memory_windows;
+  uint32_t memory_window_count;
 } os_dtb_decoded_meta;
 
 os_result os_dtb_decode_into_pools(const uint8_t *blob,

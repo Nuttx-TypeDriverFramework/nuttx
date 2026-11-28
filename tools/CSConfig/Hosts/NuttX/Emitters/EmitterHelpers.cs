@@ -563,7 +563,7 @@ internal static class EmitterHelpers
 
         if (actualValue is CNull)
         {
-            if (expected.Kind != FieldSchemaKind.Struct)
+            if (expected.Kind is not (FieldSchemaKind.Struct or FieldSchemaKind.RefStorage))
             {
                 ctx.Error(source, "OSCFG_CONFIG_MISSING",
                     $"{subjectLabel} field '{parentStructName}.{expected.Name}' ({expected.Kind}) cannot be CNull.");
@@ -776,13 +776,15 @@ internal static class EmitterHelpers
                 return existing;
             if (incoming is CStruct st)
                 return BuildFieldSchema(existing.Name, st);
+            if (incoming is CRefStorage rs)
+                return BuildFieldSchema(existing.Name, rs);
             throw new InvalidDataException(
                 $"OSCFG_CONFIG_MISSING: Field '{parentStructName}.{existing.Name}' cannot merge CNull with '{incoming.GetType().Name}'.");
         }
 
         if (incoming is CNull)
         {
-            if (existing.Kind == FieldSchemaKind.Struct)
+            if (existing.Kind is FieldSchemaKind.Struct or FieldSchemaKind.RefStorage)
                 return existing;
             throw new InvalidDataException(
                 $"OSCFG_CONFIG_MISSING: Field '{parentStructName}.{existing.Name}' ({existing.Kind}) cannot merge with CNull.");
@@ -1059,52 +1061,22 @@ internal static class EmitterHelpers
         foreach (var dev in platform.Devices)
         {
             SourceRef devSrc = NormalizeSourceRef(dev.Source, sourceRootDirectory);
-            if (dev.Family == UartFamily.Ref)
+            foreach (var st in dev.Storage)
             {
-                string? domain = null;
-                ulong storageSum = 0UL;
-                foreach (var st in dev.Storage)
-                {
-                    if (domain is null && !string.IsNullOrWhiteSpace(st.MemoryDomain))
-                        domain = st.MemoryDomain.Trim();
-                    storageSum = checked(storageSum + st.Bytes);
-                }
-                ulong devBytes = dev is UartNodeBase uartNode ? uartNode.RxMode.RingBytes : storageSum;
-                if (devBytes == 0UL || domain is null)
+                if (string.IsNullOrWhiteSpace(st.MemoryDomain) || st.Bytes == 0u)
                     continue;
-
+                string domain = st.MemoryDomain.Trim();
                 if (usageByDomain.TryGetValue(domain, out var entry))
                 {
                     usageByDomain[domain] = (
-                        checked(entry.TotalBytes + devBytes),
+                        checked(entry.TotalBytes + st.Bytes),
                         entry.DeviceCount + 1,
-                        Math.Max(entry.MaxSingleBytes, devBytes),
+                        Math.Max(entry.MaxSingleBytes, st.Bytes),
                         PickSource(entry.PreferredSource, devSrc));
                 }
                 else
                 {
-                    usageByDomain[domain] = (devBytes, 1, devBytes, PickSource(null, devSrc));
-                }
-            }
-            else
-            {
-                foreach (var st in dev.Storage)
-                {
-                    if (string.IsNullOrWhiteSpace(st.MemoryDomain) || st.Bytes == 0u)
-                        continue;
-                    string domain = st.MemoryDomain.Trim();
-                    if (usageByDomain.TryGetValue(domain, out var entry))
-                    {
-                        usageByDomain[domain] = (
-                            checked(entry.TotalBytes + st.Bytes),
-                            entry.DeviceCount + 1,
-                            Math.Max(entry.MaxSingleBytes, st.Bytes),
-                            PickSource(entry.PreferredSource, devSrc));
-                    }
-                    else
-                    {
-                        usageByDomain[domain] = (st.Bytes, 1, st.Bytes, PickSource(null, devSrc));
-                    }
+                    usageByDomain[domain] = (st.Bytes, 1, st.Bytes, PickSource(null, devSrc));
                 }
             }
         }
@@ -1120,178 +1092,6 @@ internal static class EmitterHelpers
                     $"Combined storage for memory domain '{window.Name}' ({info.TotalBytes} bytes across {info.DeviceCount} device(s)) exceeds window size ({window.Size} bytes).");
             }
         }
-    }
-
-    public static string? ValidateAndResolveHeadroomMemoryDomain(
-        IPlatform mainPlatform,
-        IReadOnlyDictionary<string, uint> uartCapacity,
-        bool requiresDma,
-        string boardSourceFile,
-        ValidationContext? ctx,
-        string? sourceRootDirectory = null)
-    {
-        ArgumentNullException.ThrowIfNull(mainPlatform);
-        ArgumentNullException.ThrowIfNull(uartCapacity);
-
-        if (ctx is not null)
-            ValidateBoardDomainBudgets(mainPlatform, ctx, sourceRootDirectory, boardSourceFile);
-
-        if (!requiresDma)
-            return null;
-
-        var windows = mainPlatform.MemoryWindows;
-        static bool IsDmaWritable(MemoryWindow w) =>
-            (w.Access & MemoryAccess.ReadWrite) == MemoryAccess.ReadWrite && w.MasterMask != 0UL;
-
-        var usedBytesByDomain = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
-        ulong unassignedBytes = 0UL;
-        SourceRef? firstUnassignedSource = null;
-        foreach (var dev in mainPlatform.Devices)
-        {
-            if (dev.Family == UartFamily.Ref)
-            {
-                string? domain = null;
-                ulong storageSum = 0UL;
-                foreach (var st in dev.Storage)
-                {
-                    if (domain is null && !string.IsNullOrWhiteSpace(st.MemoryDomain))
-                        domain = st.MemoryDomain.Trim();
-                    storageSum = checked(storageSum + st.Bytes);
-                }
-
-                ulong devBytes = dev is UartNodeBase uartNode ? uartNode.RxMode.RingBytes : storageSum;
-                if (devBytes == 0UL)
-                    continue;
-
-                if (domain is null)
-                {
-                    unassignedBytes = checked(unassignedBytes + devBytes);
-                    firstUnassignedSource ??= NormalizeSourceRef(dev.Source, sourceRootDirectory);
-                }
-                else
-                {
-                    usedBytesByDomain[domain] = checked(usedBytesByDomain.GetValueOrDefault(domain, 0UL) + devBytes);
-                }
-            }
-            else
-            {
-                foreach (var st in dev.Storage)
-                {
-                    if (string.IsNullOrWhiteSpace(st.MemoryDomain) || st.Bytes == 0u)
-                        continue;
-                    string domain = st.MemoryDomain.Trim();
-                    usedBytesByDomain[domain] = checked(usedBytesByDomain.GetValueOrDefault(domain, 0UL) + st.Bytes);
-                }
-            }
-        }
-
-        uint assignedRxBytes = UartFamily.Package
-            .AggregateUsage(mainPlatform.Devices)
-            .GetValueOrDefault(UartFamily.RxBytesBudgetKey, 0u);
-        uint maxRxBytes = uartCapacity.GetValueOrDefault(UartFamily.RxBytesBudgetKey, 0u);
-        uint headroomBytes = maxRxBytes > assignedRxBytes ? maxRxBytes - assignedRxBytes : 0u;
-        ulong neededAdditionalBytes = checked((ulong)headroomBytes + unassignedBytes);
-
-        var dmaUartDrivers = new HashSet<DriverRef>();
-        foreach (var u in mainPlatform.Devices.OfType<UartNodeBase>())
-        {
-            if (u.UseDma)
-                dmaUartDrivers.Add(u.Driver);
-        }
-        foreach (var sup in mainPlatform.Firmware.AlsoSupport)
-        {
-            if (sup.Driver.Family == UartFamily.Ref &&
-                sup.ExtraConfigSymbols?.Contains("OS_DMA", StringComparer.Ordinal) == true)
-            {
-                dmaUartDrivers.Add(sup.Driver);
-            }
-        }
-
-        var driverMasks = dmaUartDrivers
-            .Select(d => d.SupportedMasterMask)
-            .Where(m => m != 0UL)
-            .Distinct()
-            .ToArray();
-
-        if (driverMasks.Length == 0)
-        {
-            driverMasks = mainPlatform.IncludedDrivers
-                .Where(d => d.Family == UartFamily.Ref && d.SupportedMasterMask != 0UL)
-                .Select(d => d.SupportedMasterMask)
-                .Distinct()
-                .ToArray();
-        }
-
-        bool WindowFits(MemoryWindow w)
-        {
-            ulong usedInW = usedBytesByDomain.GetValueOrDefault(w.Name.Trim(), 0UL);
-            return w.Size >= usedInW && (w.Size - usedInW) >= neededAdditionalBytes;
-        }
-
-        var writableCandidates = windows.Where(IsDmaWritable).ToArray();
-        MemoryWindow[] compatibleCandidates;
-        if (driverMasks.Length == 0)
-        {
-            compatibleCandidates = writableCandidates;
-        }
-        else
-        {
-            var allReachable = writableCandidates
-                .Where(w => driverMasks.All(m => (w.MasterMask & m) != 0UL))
-                .ToArray();
-            compatibleCandidates = allReachable.Length > 0
-                ? allReachable
-                : writableCandidates.Where(w => driverMasks.Any(m => (w.MasterMask & m) != 0UL)).ToArray();
-        }
-
-        var fitting = compatibleCandidates.Where(WindowFits).ToArray();
-        if (fitting.Length == 0)
-        {
-            if (neededAdditionalBytes == 0UL)
-                return null;
-
-            SourceRef? capSource = mainPlatform.Firmware.Capacity
-                .FirstOrDefault(c => c.Family == UartFamily.Ref && c.Source is not null)?.Source;
-            SourceRef? alsoSource = mainPlatform.Firmware.AlsoSupport
-                .FirstOrDefault(s => s.Driver.Family == UartFamily.Ref && s.Source is not null)?.Source;
-            SourceRef errSource = NormalizeSourceRef(
-                headroomBytes > 0u
-                    ? (capSource ?? alsoSource ?? new SourceRef(boardSourceFile, nameof(BoardDefinition.Firmware)))
-                    : (firstUnassignedSource ?? new SourceRef(boardSourceFile, nameof(BoardDefinition.Devices))),
-                sourceRootDirectory);
-            string msg = $"No compatible DMA-writable memory window has {neededAdditionalBytes} free bytes for UART RX pool/headroom.";
-            if (ctx is not null)
-            {
-                ctx.Error(errSource, "OSCFG_DMA_DOMAIN", msg);
-                return null;
-            }
-            throw new InvalidDataException($"{errSource.File}:{errSource.Member} OSCFG_DMA_DOMAIN: {msg}");
-        }
-
-        var fittingNames = new HashSet<string>(fitting.Select(w => w.Name.Trim()), StringComparer.OrdinalIgnoreCase);
-        foreach (var dev in mainPlatform.Devices.OfType<UartNodeBase>())
-        {
-            if (!dev.UseDma)
-                continue;
-            foreach (var st in dev.Storage)
-            {
-                if (string.IsNullOrWhiteSpace(st.MemoryDomain))
-                    continue;
-                string domain = st.MemoryDomain.Trim();
-                if (fittingNames.Contains(domain))
-                {
-                    var match = fitting.First(w => string.Equals(w.Name.Trim(), domain, StringComparison.OrdinalIgnoreCase));
-                    return match.Name.Trim();
-                }
-            }
-        }
-
-        var preferred =
-            fitting.FirstOrDefault(w => w.CachePolicy == CachePolicy.None) ??
-            fitting.FirstOrDefault(w => w.Name.Contains("D2", StringComparison.OrdinalIgnoreCase)) ??
-            fitting.FirstOrDefault(w => w.Name.Contains("DMA", StringComparison.OrdinalIgnoreCase)) ??
-            fitting[0];
-        return preferred.Name.Trim();
     }
 
     public static CIntKind NormalizeIntKind(CIntKind kind) => kind switch

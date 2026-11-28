@@ -1,6 +1,7 @@
 #ifndef __INCLUDE_NUTTX_TYPED_BACKEND_UART_H
 #define __INCLUDE_NUTTX_TYPED_BACKEND_UART_H
 
+#include <nuttx/typed/dma.h>
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/types.h>
 #include <nuttx/typed/uart.h>
@@ -33,7 +34,7 @@ typedef struct os_uart_family_config_t
   os_uart_rx_mode rx_mode;
   os_uart_delimiter delimiter;
   uint32_t max_packet_bytes;
-  bool use_dma;
+  os_family_dma_caps dma;
 } os_uart_family_config_t;
 
 typedef struct os_uart_port os_uart_port;
@@ -44,11 +45,25 @@ typedef struct os_uart_backend_ops
   os_result (*configure)(os_uart_backend *hw,
                          const os_uart_line *line,
                          os_uart_line *actual);
-  os_result (*rx_start)(os_uart_backend *hw, uint8_t *ring, uint32_t ring_bytes);
+
+  /* TX primitives: either side may be NULL when unsupported */
+  os_result (*tx_cpu)(os_uart_backend *hw,
+                      const uint8_t *buf,
+                      uint32_t len);
+  os_result (*tx_dma)(os_uart_backend *hw,
+                      uintptr_t safe_dma_addr,
+                      uint32_t len,
+                      bool is_last_chunk);
+  uint32_t (*tx_abort)(os_uart_backend *hw);
+
+  /* RX primitives: either side may be NULL when unsupported */
+  os_result (*rx_start_cpu)(os_uart_backend *hw);
+  os_result (*rx_start_dma)(os_uart_backend *hw,
+                            uintptr_t aligned_ring_addr,
+                            uint32_t ring_bytes);
   uint32_t (*rx_write_index)(os_uart_backend *hw);
   os_result (*rx_stop)(os_uart_backend *hw);
-  os_result (*tx_start)(os_uart_backend *hw, const uint8_t *buf, uint32_t len);
-  uint32_t (*tx_stop)(os_uart_backend *hw);
+
   os_result (*shutdown)(os_uart_backend *hw);
 } os_uart_backend_ops;
 
@@ -60,9 +75,14 @@ struct os_uart_backend
 os_uart_port *os_uart_backend_register(const os_device_desc *dev,
                                        os_uart_backend *hw);
 uint32_t os_uart_backend_rx_free_space(const os_uart_port *port);
+void os_uart_backend_rx_push(os_uart_port *port,
+                             const uint8_t *data,
+                             uint32_t len,
+                             uint32_t flags);
 void os_uart_backend_rx_event(os_uart_port *port, uint32_t flags);
 void os_uart_backend_rx_drop(os_uart_port *port, uint32_t dropped_bytes);
 void os_uart_backend_tx_done(os_uart_port *port);
+void os_uart_backend_tx_error(os_uart_port *port, uint32_t sent_bytes);
 void os_uart_family_reset(void);
 
 #ifdef __cplusplus

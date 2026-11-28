@@ -1,3 +1,5 @@
+#include <nuttx/config.h>
+
 #include "drivers/typed/core/internal.h"
 #include "drivers/typed/platform/dtb_decode.h"
 
@@ -38,11 +40,61 @@ static spinlock_t g_boot_lock = SP_UNLOCKED;
 static bool g_boot_running;
 static bool g_has_active_boot;
 static uint32_t g_boot_flags;
+#if defined(__NuttX__) && defined(CONFIG_OS_CONSOLE) && \
+    defined(CONFIG_OS_UART) && defined(CONFIG_DEV_CONSOLE)
+static bool g_hold_console_boot_clock = true;
+#else
+static bool g_hold_console_boot_clock = false;
+#endif
+static const os_device_desc *g_console_boot_clock_dev;
+static os_platform_memory_sync_fn g_memory_sync_fn;
 static os_platform_boot_desc g_active_boot_copy;
 static const os_platform_boot_desc *g_active_boot_desc;
 static os_dtb_decoded_meta g_active_meta;
 static char g_last_boot_error[160];
 static dev_dma_binding g_dma_bindings[OS_BOOT_MAX_DMA_SLOTS];
+
+void os_platform_set_console_boot_clock_hold(bool enable)
+{
+  irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
+  g_hold_console_boot_clock = enable;
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+}
+
+void os_platform_release_console_boot_clock(void)
+{
+  const os_device_desc *dev;
+  irqstate_t irq;
+
+  irq = spin_lock_irqsave(&g_boot_lock);
+  dev = g_console_boot_clock_dev;
+  g_console_boot_clock_dev = NULL;
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+
+  if (dev != NULL)
+    {
+      os_device_clock_disable(dev);
+    }
+}
+
+void os_platform_set_memory_sync_hook(os_platform_memory_sync_fn fn)
+{
+  irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
+  g_memory_sync_fn = fn;
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+}
+
+const os_memory_window *os_platform_memory_windows(uint32_t *out_count)
+{
+  if (out_count != NULL)
+    {
+      *out_count = g_active_boot_desc != NULL
+                     ? g_active_boot_desc->memory_window_count
+                     : 0u;
+    }
+
+  return g_active_boot_desc != NULL ? g_active_boot_desc->memory_windows : NULL;
+}
 
 static void record_boot_error(const char *msg)
 {
@@ -771,9 +823,17 @@ static void probe_one_device(os_device_desc *dev)
   if (is_session_parked_family(dev->family))
     {
       bool keep_console_clock = false;
-#ifdef CONFIG_OS_CONSOLE
-      keep_console_clock = (g_active_meta.chosen_console == dev);
-#endif
+      irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
+      if (g_hold_console_boot_clock &&
+          dev->family == OS_FAMILY_UART &&
+          g_active_meta.chosen_console == dev &&
+          g_console_boot_clock_dev == NULL)
+        {
+          g_console_boot_clock_dev = dev;
+          keep_console_clock = true;
+        }
+      spin_unlock_irqrestore(&g_boot_lock, irq);
+
       if (!keep_console_clock)
         {
           os_device_clock_disable(dev);
@@ -870,6 +930,8 @@ os_result os_platform_boot(const uint8_t *blob,
   memset(g_dma_bindings, 0, sizeof(g_dma_bindings));
   spin_unlock_irqrestore(&g_boot_lock, irq);
 
+  os_platform_release_console_boot_clock();
+
   err_msg[0] = '\0';
   res = os_dtb_decode_into_pools(blob, blob_bytes, boot_desc,
                                  &meta, err_msg, sizeof(err_msg));
@@ -880,9 +942,25 @@ os_result os_platform_boot(const uint8_t *blob,
     }
 
   g_active_boot_copy = *boot_desc;
+  g_active_boot_copy.memory_windows = meta.memory_windows;
+  g_active_boot_copy.memory_window_count = meta.memory_window_count;
   g_has_active_boot = true;
   g_active_boot_desc = &g_active_boot_copy;
   g_active_meta = meta;
+
+  if (g_memory_sync_fn != NULL)
+    {
+      res = g_memory_sync_fn(g_active_boot_copy.memory_windows,
+                             g_active_boot_copy.memory_window_count);
+      if (res.code != OS_OK)
+        {
+          snprintf(err_msg, sizeof(err_msg),
+                   "platform memory window sync failed (code=%u)",
+                   (unsigned int)res.code);
+          record_boot_error(err_msg);
+          goto out;
+        }
+    }
 
   for (s = 0u; s < 6u; s++)
     {

@@ -3,7 +3,7 @@
 > **文档性质**：本文是**规范性需求**，供实施 agent 直接执行。凡写成“必须 / 禁止”的条目都是硬性要求；没有写到的实现细节，由实施者自行决定，但不得违反本文。
 > **背景材料**：[design-and-implementation-review.md](design-and-implementation-review.md)（问题诊断与设计推导）。两者冲突时**以本文为准**。
 > **生效状态**：WP0 已于 2026-11-27 完成（总纲、`nuttx/AGENTS.md`、工作区 `AGENTS.md`、README 已与本文对齐，`architecture-review.md` 已归档）。本文立即生效。
-> **版本**：2026-11-27（修订：取消独立的 `product.cs`，固件级声明并入 `board.cs`；“角色”更名为“别名”；新增 [ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md) 全可缓存内存 + 内核全托管 DMA 控制反转 + 握手轮询/数据面分流 + 显式 `start_receive` 定稿，本文中与之相关的条款已同步修订）
+> **版本**：2026-11-28（修订：取消独立的 `product.cs`，固件级声明并入 `board.cs`；“角色”更名为“别名”；[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md) 全可缓存内存 + 内核全托管 DMA 控制反转 + 控制面 HAL / 数据面 LL + 单内核循环接收环 `open -> send / read -> close` 定稿，`os_result` 压缩至精确 8 字节，新增板级 `ExternalMemoryWindows`）
 
 ---
 
@@ -50,8 +50,8 @@
 | DEC-8 | **驱动收录规则**：主板文件中声明的设备所需的驱动**自动编入**固件；固件级声明中的 `AlsoSupport` 只列出**主板上没有用到、但要预留**的驱动。每个驱动对应一个 CSConfig 符号（如 `OS_SPI`、`W25QXX`），其取值**只由 `board.cs` 推导**，在 menuconfig 中只读并显示来源，不允许手工开关。 |
 | DEC-9 | **驱动和 Provider 是链接期对象**。设备与驱动的绑定在启动时，通过生成的驱动表（compatible → 驱动对象指针）完成。 |
 | DEC-10 | **配置结构体必须带类型**：驱动用 `OS_DRIVER(sym, cfg_type, probe)` 宏定义，配置类型名固定为 `<sym>_config_t`。DTB 解码表用 `offsetof`/`sizeof` 对照真实头文件生成。 |
-| DEC-11 | **UART 接收使用循环 DMA + 显式 `start_receive`（[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**：`open` 不传接收缓冲（只发不收零内存浪费）；需要接收时由应用调用 `start_receive` 传入接收缓冲（若该缓冲物理可达且首尾按 Cache Line 对齐则直接作为底层硬件循环 DMA 环并由 `read` 按行 `Invalidate` 拷出；若位于 `DTCM` 或未对齐则自动由内核内部 `_Alignas(cache_line)` 微环接力搬运）。 |
-| DEC-12 | **全可缓存内存、内核全托管 DMA 与 Cache Line 安全契约（见 6.9 与 [ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**：全片保持标准可缓存内存布局，**不在链接脚本中强制划分 Non-Cacheable 专区**；内核外设族层统一托管 `DMA` / `CPU` 分流、主控可达性核验、显式 D-Cache `Clean` / `Invalidate` 及普通可缓存段内 `_Alignas(cache_line)` Bounce / 微环分片中转，芯片适配层按显式 `cpu` / `dma` 槽位直接对接原厂 HAL/LL；**严禁对未按 Cache Line 对齐的 RX 区域做 Invalidate；握手/控制面允许使用短轮询，数据面在显式禁 Bounce 时严禁静默退化为轮询**。 |
+| DEC-11 | **UART 接收采用单内核循环环与极简 `open -> send / read -> close`（[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**：不提供独立的接收启停接口；每个 UART 端口由固件静态池（`g_os_uart_rx_pool`）按 `board.cs` 配置切分单一路 Cache-Line 对齐可缓存循环接收环（`ringBytes = 0` 表示纯发送端口，零接收环开销）；`os_uart_open` 自动启动硬件循环 DMA 或中断接收，`os_uart_read` 在亚微秒自旋锁外按行 `Invalidate` 后单次拷入用户任意缓冲区（含 `DTCM`/栈/非对齐地址）。 |
+| DEC-12 | **全可缓存内存、内核全托管 DMA 与 Cache Line 安全契约（见 6.9 与 [ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**：全片保持标准可缓存内存布局，**不在链接脚本中强制划分 Non-Cacheable 专区**；内核外设族层统一托管 `DMA` / `CPU` 分流、主控可达性核验（含 `BoardDefinition.ExternalMemoryWindows` 片外内存窗口）、显式 D-Cache `Clean` / `Invalidate` 及普通可缓存段内 `_Alignas(cache_line)` Bounce 分片中转，芯片适配层按显式 `cpu` / `dma` 槽位以控制面 HAL + 数据面 LL/HAL 对接原厂库；**严禁对未按 Cache Line 对齐的 RX 区域做 Invalidate；握手/控制面允许使用短轮询，数据面在显式禁 Bounce 时严禁静默退化为轮询**。 |
 | DEC-13 | **DTB 采用“定长前置引导头 + 标准 FDT 树”两段式结构**，存放在固定的 Flash 分区。`Stage 0`（PLL 未配、Cache 未开、早期串口未亮）**只校验并直读定长前置头**（魔数、CRC32、固件指纹、定长时钟与早期串口参数），绝不在早期盲区跑复杂的 FDT 树解析；进入 `nx_bringup` 线程态 `os_platform_boot` 后再解码后半段 FDT。固件内嵌默认 DTB 兜底；SD 卡只作为更新通道。 |
 | DEC-14 | **别名**：对齐 Linux 设备树的 `aliases` 与 `chosen`。别名的名字和外设族在编译期固定（应用代码使用它们），别名指向哪个物理设备由 DTB 决定。 |
 | DEC-15 | **配置的归属**：设备级参数（波特率、接收模式、缓冲区大小、是否使用 DMA）写在 `board.cs` 的设备声明上，随 DTB 下发；内核软件配置属于 CSConfig。`board.cs` 中禁止出现按配置名的分支（`ConfigName`）。 |
@@ -506,7 +506,7 @@ os_result os_uart_get_state(os_uart uart, os_uart_state *out);     /* 实际波�
 | U4 | `send` 超时：停止发送，等待硬件安静下来（有界等待），返回 `OS_TIMEOUT`，并在 `*sent` 中给出已经上线的字节数。参数统一使用 `const uint8_t *buf`，禁止 `void *`。 |
 | U5 | `os_uart_abort`：让所有阻塞中的调用在有界时间内返回 `OS_CANCELLED`；之后会话仍然可以继续使用。 |
 | U6 | `close`：先执行 abort 语义，等待所有阻塞调用及正在执行的 `listener->on_event` 退出，停止硬件，释放 DMA，停掉时钟；关闭后句柄代际号失效。 |
-| U7 | **显式 `start_receive` + 直接拷入用户 `buf`（废除 `lease / view / release`，见 [ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**：`open` 不分配或绑定接收缓冲；调用 `start_receive` 传入缓冲后（配对 `stop_receive`），若缓冲物理可达且首尾按 Cache Line 对齐则 `CleanInvalidate` 后直接作为底层循环 DMA 环（运行期 CPU 只读，`os_uart_read` 按行 `Invalidate` 后拷出），若在 `DTCM` 或未对齐则经内核 `_Alignas(cache_line)` 微环接力搬入用户环。若用户长期未读取导致环满，记录 `OS_UART_RX_DROPPED` 与准确 `dropped_bytes`。 |
+| U7 | **单内核循环环自动接收 + 锁外拷入用户 `buf`（废除 `lease / view / release` 与独立接收启停，见 [ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**：每个配置了 `rx_ring_bytes > 0` 的端口拥有来自静态池 `g_os_uart_rx_pool` 的 32B 对齐可缓存循环环；`os_uart_open`（及 `os_uart_configure` 重配后）自动执行一次 `CleanInvalidate` 并启动循环 DMA 或中断接收（`rx_ring_bytes == 0` 的纯发送端口在 `os_uart_read` 时返回 `OS_UNSUPPORTED`）。运行期 CPU 对 `rx_ring` 只读不写；`os_uart_read` 在自旋锁外按行 `Invalidate`、扫描分隔符、单次 `memcpy` 入用户 `buf`（7-bit 数据位在用户 `buf` 上执行 `& 0x7Fu` 掩码），并通过 `rx_overrun_seq` 序列号检测拷出期间的环满覆盖自动重试，记录 `OS_UART_RX_DROPPED` 与准确 `dropped_bytes`。 |
 | U8 | **分隔符模式接收**：在调用者 `os_uart_read` 中扫描环形缓冲直至遇到分隔符（`CR`/`LF`/`CRLF`），将完整一包直接拷入用户 `buf` 并置 `OS_UART_RX_PACKET`（无需额外的静态包池 `packet_bytes`）。若单包长度超过 `cap`，丢弃该超长包直至下一个分隔符并报告 `OS_UART_RX_DROPPED`。 |
 | U9 | **轻量事件通知 `os_uart_listener`**：上层可将 `os_uart_listener` 嵌入自有结构体（在 `on_event` 内用 `OS_CONTAINER_OF` 取回上下文，零 `void*`）。`on_event` 在中断或底层唤醒上下文直接调用，**严禁在回调内执行阻塞等待或重型业务**（只允许发信号量、写非阻塞队列、置原子标志或调用 `poll_notify`）。 |
 | U10 | 不使用任何框架后台线程，也不使用 NuttX 工作队列（HPWORK/LPWORK）推进数据路径。 |
@@ -519,11 +519,13 @@ typedef struct os_uart_backend os_uart_backend; /* 侵入式基类：具体芯�
 
 typedef struct {
   os_result (*configure)(os_uart_backend *hw, const os_uart_line *line, os_uart_line *actual);
-  os_result (*rx_start)(os_uart_backend *hw, uint8_t *ring, uint32_t ring_bytes); /* 循环接收，启动后不停止 */
-  uint32_t  (*rx_write_index)(os_uart_backend *hw);                                /* 硬件当前写位置（DMA 时由 NDTR 换算） */
+  os_result (*tx_cpu)(os_uart_backend *hw, const uint8_t *buf, uint32_t len);
+  os_result (*tx_dma)(os_uart_backend *hw, uintptr_t bus_addr, uint32_t len, bool is_last);
+  uint32_t  (*tx_abort)(os_uart_backend *hw);                                       /* 同步停止，返回已发送字节数 */
+  os_result (*rx_start_cpu)(os_uart_backend *hw);                                   /* RXNE 中断经 rx_push 喂入用户环 */
+  os_result (*rx_start_dma)(os_uart_backend *hw, uintptr_t ring_bus_addr, uint32_t ring_bytes);
+  uint32_t  (*rx_write_index)(os_uart_backend *hw);                                 /* 循环 DMA 当前写位置（NDTR 换算） */
   os_result (*rx_stop)(os_uart_backend *hw);
-  os_result (*tx_start)(os_uart_backend *hw, const uint8_t *buf, uint32_t len);
-  uint32_t  (*tx_stop)(os_uart_backend *hw);                                       /* 同步停止，返回已发送字节数 */
   os_result (*shutdown)(os_uart_backend *hw);
 } os_uart_backend_ops;
 
@@ -532,8 +534,9 @@ struct os_uart_backend {
 };
 
 os_uart_port *os_uart_backend_register(const os_device_desc *dev, os_uart_backend *hw);
+void os_uart_backend_rx_push(os_uart_port *port, const uint8_t *bytes, uint32_t len, uint32_t flags);
 void os_uart_backend_rx_event(os_uart_port *port, uint32_t flags);    /* ISR：半传输/传输完成/IDLE/错误 */
-void os_uart_backend_tx_done(os_uart_port *port);                     /* ISR：发送完成（TC） */
+void os_uart_backend_tx_done(os_uart_port *port);                     /* ISR：当前发送步或整包完成 */
 ```
 
 - 后端接口全程使用侵入式 `os_uart_backend *` 与 `uint8_t *`，**彻底消除 `void *`**。
@@ -591,7 +594,7 @@ void os_uart_backend_tx_done(os_uart_port *port);                     /* ISR：�
 | H2 | **运行态 Cache 策略实况核验（[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**：全片保持标准可缓存内存布局（无需在链接脚本中划分专门的 Non-Cacheable 段），保留启动时回读 `SCB` 与 `MPU` 寄存器核验各内存窗口实时 Cache 策略的机制，所有 DMA 缓冲统一通过 Cache Line 对齐隔离与显式 `Clean` / `Invalidate` 同步。 |
 | H3 | **完整多主控与多内存窗口表由 C# 芯片模型生成**：覆盖 H7 真实总线矩阵——主控含 `DMA1`、`DMA2`、`BDMA`（仅可达 D3 SRAM4）、`MDMA`、`SDMMC1_IDMA`、`SDMMC2_IDMA`、`ETH_DMA`；窗口含 `ITCM`、`DTCM`（外设 DMA 不可达）、`AXI_SRAM`、`D2_SRAM1/2`、`D3_SRAM4`、`FLASH`。删除 `stm32h723_soc.c` 中手写的 `variant_memory_map`。 |
 | H4 | **`stm32h7_variant.h` 只保留变体钩子**（供电、时钟、芯片识别）；各外设的配置结构体拆分到 `stm32h7_<periph>.h`。 |
-| H5 | **原厂库使用规则（[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**：内核外设族层全权托管多域可达性、Cache 同步与分片 Bounce 后，芯片适配层按显式 `cpu` / `dma` 槽位**允许并鼓励直接对接原厂 HAL/LL 传输函数**（如 `HAL_UART_Transmit_IT`、`HAL_UART_Transmit_DMA`、`HAL_SD_ReadBlocks_DMA`）；初始化与设备握手阶段（如 SDMMC 读卡信息等少量字节控制面）即使设备树配置为 DMA 也允许直接使用短轮询完成；禁止直接裸写寄存器位域。 |
+| H5 | **原厂库使用规则（[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**：内核外设族层全权托管多域可达性、Cache 同步与分片 Bounce 后，芯片适配层采用控制面原厂 HAL（如 `HAL_UART_Init`、`HAL_SPI_Init`）加数据面轻量原厂 LL/Provider（如共享 `stm32h7_dma` 配合 `LL_USART_*` / `LL_SPI_*`，或复杂协议外设的 `HAL_SD_ReadBlocks_DMA`）按显式 `cpu` / `dma` 槽位对接硬件，避免 `HAL_UART_Transmit_DMA` 等内部锁状态机与双通道耦合开销；初始化与设备握手阶段（如 SDMMC 读卡信息等少量字节控制面）即使设备树配置为 DMA 也允许直接使用短轮询完成；禁止直接裸写寄存器位域。 |
 | H6 | **早期控制台**：引脚必须经 GPIO Provider 登记，参数来自 DTB。 |
 | H7 | **时钟**：Stage 0 根据 DTB 中的时钟方案配置 PLL，删除对 `stm32h7_config.h` 中时钟宏的依赖。 |
 | H8 | DMA Provider 的 release 必须在没有通道使用时关闭 DMA 时钟。 |

@@ -3,6 +3,7 @@
 
 #include <nuttx/typed/backend/spi.h>
 #include <nuttx/typed/backend/spi_storage.h>
+#include <nuttx/typed/dma.h>
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/spi.h>
 #include <string.h>
@@ -38,7 +39,7 @@ static spinlock_t g_spi_list_lock = SP_UNLOCKED;
 static os_spi_bus *g_spi_buses_head;
 static uint16_t g_next_spi_bus_idx;
 
-static inline os_result spi_res(uint32_t code)
+static inline os_result spi_res(uint16_t code)
 {
   return os_typed_res(code, OS_DOMAIN_SPI, 0u, 0u);
 }
@@ -124,6 +125,250 @@ static uint32_t effective_max_sessions(const os_spi_bus *bus)
       cap = OS_SPI_MAX_SLAVE_SESSIONS;
     }
   return cap;
+}
+
+static inline bool spi_uses_dma(const os_spi_bus *bus)
+{
+  return bus->config.dma.use_tx_dma && bus->config.dma.use_rx_dma;
+}
+
+static void cleanup_dma_mappings_quiesced(os_spi_bus *bus)
+{
+  if (bus->duplex_tx_map.v != 0u)
+    {
+      (void)os_dma_mapping_release(bus->duplex_tx_map);
+      bus->duplex_tx_map = OS_DMA_MAPPING_NONE;
+    }
+  if (bus->dummy_tx_map.v != 0u)
+    {
+      (void)os_dma_mapping_release(bus->dummy_tx_map);
+      bus->dummy_tx_map = OS_DMA_MAPPING_NONE;
+    }
+  if (bus->dummy_rx_map.v != 0u)
+    {
+      (void)os_dma_mapping_release(bus->dummy_rx_map);
+      bus->dummy_rx_map = OS_DMA_MAPPING_NONE;
+    }
+  if (bus->tx_stream_open)
+    {
+      os_dma_stream_close(&bus->tx_stream);
+      bus->tx_stream_open = false;
+    }
+  if (bus->rx_stream_open)
+    {
+      os_dma_stream_close(&bus->rx_stream);
+      bus->rx_stream_open = false;
+    }
+  bus->dummy_tx_bus_addr = 0u;
+  bus->dummy_rx_bus_addr = 0u;
+}
+
+static os_result prepare_next_dma_step_locked(os_spi_bus *bus,
+                                              uintptr_t *out_tx_addr,
+                                              bool *out_tx_inc,
+                                              uintptr_t *out_rx_addr,
+                                              bool *out_rx_inc,
+                                              uint32_t *out_step,
+                                              bool *out_is_last)
+{
+  uint32_t step = 0u;
+  uintptr_t tx_addr = 0u;
+  uintptr_t rx_addr = 0u;
+  bool tx_inc = false;
+  bool rx_inc = false;
+  os_result res;
+
+  if (bus->rx_stream_open)
+    {
+      memset(&bus->rx_seg, 0, sizeof(bus->rx_seg));
+      res = os_dma_stream_next(&bus->rx_stream, &bus->rx_seg);
+      if (res.code != OS_OK)
+        {
+          return res;
+        }
+      step = bus->rx_seg.length;
+      rx_addr = bus->rx_seg.bus_addr;
+      rx_inc = true;
+
+      if (bus->xfer_tx_buf != NULL)
+        {
+          memset(&bus->tx_seg, 0, sizeof(bus->tx_seg));
+          res = os_dma_prepare_tx(bus->config.dma.tx_master_id,
+                                  bus->xfer_tx_buf + bus->xfer_done,
+                                  step,
+                                  bus->config.dma.tx_align_bytes,
+                                  true,
+                                  &bus->duplex_tx_map);
+          if (res.code != OS_OK)
+            {
+              return res;
+            }
+          res = os_dma_mapping_get_info(bus->duplex_tx_map, &bus->tx_seg);
+          if (res.code != OS_OK)
+            {
+              (void)os_dma_mapping_release(bus->duplex_tx_map);
+              bus->duplex_tx_map = OS_DMA_MAPPING_NONE;
+              return res;
+            }
+          tx_addr = bus->tx_seg.bus_addr;
+          tx_inc = true;
+        }
+      else
+        {
+          tx_addr = bus->dummy_tx_bus_addr;
+          tx_inc = false;
+        }
+    }
+  else
+    {
+      memset(&bus->tx_seg, 0, sizeof(bus->tx_seg));
+      res = os_dma_stream_next(&bus->tx_stream, &bus->tx_seg);
+      if (res.code != OS_OK)
+        {
+          return res;
+        }
+      step = bus->tx_seg.length;
+      tx_addr = bus->tx_seg.bus_addr;
+      tx_inc = true;
+      rx_addr = bus->dummy_rx_bus_addr;
+      rx_inc = false;
+    }
+
+  if (step == 0u)
+    {
+      return spi_res(OS_IO_ERROR);
+    }
+
+  bus->step_len = step;
+  *out_tx_addr = tx_addr;
+  *out_tx_inc = tx_inc;
+  *out_rx_addr = rx_addr;
+  *out_rx_inc = rx_inc;
+  *out_step = step;
+  *out_is_last = (bus->xfer_done + step >= bus->xfer_total);
+  return OS_RESULT_OK;
+}
+
+static void complete_current_dma_step_locked(os_spi_bus *bus)
+{
+  uint32_t step = bus->step_len;
+
+  if (bus->duplex_tx_map.v != 0u)
+    {
+      (void)os_dma_mapping_complete(bus->duplex_tx_map, step, true);
+      (void)os_dma_mapping_release(bus->duplex_tx_map);
+      bus->duplex_tx_map = OS_DMA_MAPPING_NONE;
+    }
+
+  if (bus->rx_stream_open)
+    {
+      (void)os_dma_stream_complete_step(&bus->rx_stream, step, true);
+    }
+  else if (bus->tx_stream_open)
+    {
+      (void)os_dma_stream_complete_step(&bus->tx_stream, step, true);
+    }
+
+  bus->xfer_done += step;
+  bus->step_len = 0u;
+}
+
+static void advance_dma_xfer_steps(os_spi_bus *bus, os_result initial_status)
+{
+  spi_sync_priv *priv = bus_priv(bus);
+  os_result status = initial_status;
+  irqstate_t flags;
+  bool wake = false;
+
+  flags = spin_lock_irqsave(&priv->lock);
+  for (; ; )
+    {
+      if (!bus->xfer_active)
+        {
+          spin_unlock_irqrestore(&priv->lock, flags);
+          return;
+        }
+
+      if (status.code != OS_OK)
+        {
+          cleanup_dma_mappings_quiesced(bus);
+          bus->xfer_status = status;
+          bus->xfer_active = false;
+          wake = true;
+          break;
+        }
+
+      complete_current_dma_step_locked(bus);
+
+      if (bus->xfer_done >= bus->xfer_total)
+        {
+          cleanup_dma_mappings_quiesced(bus);
+          bus->xfer_status = OS_RESULT_OK;
+          bus->xfer_active = false;
+          wake = true;
+          break;
+        }
+
+      {
+        uintptr_t tx_addr = 0u;
+        uintptr_t rx_addr = 0u;
+        bool tx_inc = false;
+        bool rx_inc = false;
+        uint32_t step = 0u;
+        bool is_last = false;
+        os_result step_res = prepare_next_dma_step_locked(
+            bus, &tx_addr, &tx_inc, &rx_addr, &rx_inc, &step, &is_last);
+        if (step_res.code != OS_OK)
+          {
+            cleanup_dma_mappings_quiesced(bus);
+            bus->xfer_status = step_res;
+            bus->xfer_active = false;
+            wake = true;
+            break;
+          }
+
+        bus->xfer_launching_step = true;
+        bus->xfer_pending_step_done = false;
+        bus->xfer_pending_status = OS_RESULT_OK;
+        spin_unlock_irqrestore(&priv->lock, flags);
+
+        step_res = bus->hw->ops->xfer_dma(bus->hw, tx_addr, tx_inc,
+                                          rx_addr, rx_inc, step, is_last);
+
+        flags = spin_lock_irqsave(&priv->lock);
+        bus->xfer_launching_step = false;
+        if (!bus->xfer_active)
+          {
+            spin_unlock_irqrestore(&priv->lock, flags);
+            return;
+          }
+
+        if (step_res.code != OS_OK)
+          {
+            cleanup_dma_mappings_quiesced(bus);
+            bus->xfer_status = step_res;
+            bus->xfer_active = false;
+            wake = true;
+            break;
+          }
+
+        if (bus->xfer_pending_step_done)
+          {
+            status = bus->xfer_pending_status;
+            bus->xfer_pending_step_done = false;
+            continue;
+          }
+
+        spin_unlock_irqrestore(&priv->lock, flags);
+        return;
+      }
+    }
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  if (wake)
+    {
+      (void)nxsem_post(&priv->xfer_done_sem);
+    }
 }
 
 static os_result acquire_session_op(os_spi h,
@@ -311,7 +556,6 @@ static os_result acquire_bus_tx(os_spi_bus *bus,
 
   if (wres.code != OS_OK)
     {
-      /* Drain the in-flight post from the poster before destroying stack sem */
       (void)os_typed_sem_wait_deadline(&w.sem,
                                        OS_DEADLINE_INFINITE,
                                        OS_DOMAIN_SPI);
@@ -372,19 +616,45 @@ os_spi_bus *os_spi_backend_register(const os_device_desc *dev,
   os_spi_dev *sdev;
   os_spi_bus *bus;
   const os_spi_family_config_t *fcfg;
+  const os_spi_backend_ops *ops;
   spi_sync_priv *priv;
+  bool want_dma;
   irqstate_t flags;
 
   if (dev == NULL || dev->runtime == NULL || dev->family_config == NULL ||
-      dev->family != OS_FAMILY_SPI || hw == NULL || hw->ops == NULL ||
-      hw->ops->configure == NULL || hw->ops->transfer_start == NULL ||
-      hw->ops->transfer_stop == NULL || hw->ops->shutdown == NULL)
+      dev->family != OS_FAMILY_SPI || hw == NULL || hw->ops == NULL)
+    {
+      return NULL;
+    }
+
+  ops = hw->ops;
+  if (ops->configure == NULL || ops->abort == NULL || ops->shutdown == NULL)
+    {
+      return NULL;
+    }
+
+  if (ops->xfer_cpu == NULL && ops->xfer_dma == NULL)
     {
       return NULL;
     }
 
   fcfg = (const os_spi_family_config_t *)(uintptr_t)dev->family_config;
   if (fcfg->max_hz == 0u)
+    {
+      return NULL;
+    }
+
+  if (fcfg->dma.use_tx_dma != fcfg->dma.use_rx_dma)
+    {
+      return NULL;
+    }
+
+  want_dma = fcfg->dma.use_tx_dma && fcfg->dma.use_rx_dma;
+  if (want_dma && ops->xfer_dma == NULL)
+    {
+      return NULL;
+    }
+  if (!want_dma && ops->xfer_cpu == NULL)
     {
       return NULL;
     }
@@ -457,6 +727,20 @@ void os_spi_backend_transfer_done(os_spi_bus *bus, os_result status)
   flags = spin_lock_irqsave(&priv->lock);
   if (bus->xfer_active)
     {
+      if (bus->xfer_dma_mode)
+        {
+          if (bus->xfer_launching_step)
+            {
+              bus->xfer_pending_step_done = true;
+              bus->xfer_pending_status = status;
+              spin_unlock_irqrestore(&priv->lock, flags);
+              return;
+            }
+          spin_unlock_irqrestore(&priv->lock, flags);
+          advance_dma_xfer_steps(bus, status);
+          return;
+        }
+
       bus->xfer_status = status;
       bus->xfer_active = false;
       wake = true;
@@ -614,6 +898,7 @@ os_result os_spi_open_device(const struct os_device_desc *bus_dev,
       bus->actual_hz = actual_hz;
       bus->has_applied_slave = true;
       bus->xfer_active = false;
+      bus->xfer_dma_mode = false;
       spin_unlock_irqrestore(&priv->lock, flags);
     }
 
@@ -857,6 +1142,131 @@ os_result os_spi_close(os_spi spi, os_deadline deadline)
   return OS_RESULT_OK;
 }
 
+static os_result setup_spi_dma_streams(os_spi_bus *bus,
+                                       const uint8_t *tx_buf,
+                                       uint8_t *rx_buf,
+                                       uint32_t len)
+{
+  uint32_t tx_max = bus->config.dma.tx_max_step_bytes > 0u ?
+                    bus->config.dma.tx_max_step_bytes : UINT32_MAX;
+  uint32_t rx_max = bus->config.dma.rx_max_step_bytes > 0u ?
+                    bus->config.dma.rx_max_step_bytes : UINT32_MAX;
+  uint32_t max_step = tx_max < rx_max ? tx_max : rx_max;
+  os_result res;
+
+  bus->xfer_tx_buf = tx_buf;
+  bus->xfer_rx_buf = rx_buf;
+  bus->xfer_total = len;
+  bus->xfer_done = 0u;
+  bus->step_len = 0u;
+  bus->duplex_tx_map = OS_DMA_MAPPING_NONE;
+  bus->dummy_tx_map = OS_DMA_MAPPING_NONE;
+  bus->dummy_rx_map = OS_DMA_MAPPING_NONE;
+  bus->dummy_tx_bus_addr = 0u;
+  bus->dummy_rx_bus_addr = 0u;
+  bus->tx_stream_open = false;
+  bus->rx_stream_open = false;
+
+  if (rx_buf != NULL)
+    {
+      if (tx_buf != NULL)
+        {
+          os_dma_stream tx_probe;
+          bool tx_bounces;
+
+          memset(&tx_probe, 0, sizeof(tx_probe));
+          res = os_dma_stream_init_tx(&tx_probe,
+                                      bus->config.dma.tx_master_id,
+                                      tx_buf,
+                                      len,
+                                      bus->config.dma.tx_align_bytes,
+                                      tx_max,
+                                      true);
+          if (res.code != OS_OK)
+            {
+              return res;
+            }
+
+          tx_bounces = (tx_probe.mid_start > 0u || tx_probe.mid_end < len);
+          os_dma_stream_close(&tx_probe);
+
+          if (tx_bounces)
+            {
+              uint32_t max_tx_blk =
+                os_dma_max_bounce_block(bus->config.dma.tx_master_id);
+              if (max_tx_blk == 0u)
+                {
+                  return os_typed_res(OS_DMA_UNREACHABLE, OS_DOMAIN_MEMORY, 0u, 0u);
+                }
+              if (max_tx_blk < max_step)
+                {
+                  max_step = max_tx_blk;
+                }
+            }
+        }
+      else
+        {
+          res = os_dma_prepare_fixed_byte(bus->config.dma.tx_master_id,
+                                          OS_DMA_DIR_TX,
+                                          bus->dma_dummy_tx,
+                                          sizeof(bus->dma_dummy_tx),
+                                          0xFFu,
+                                          bus->config.dma.tx_align_bytes,
+                                          &bus->dummy_tx_bus_addr,
+                                          &bus->dummy_tx_map);
+          if (res.code != OS_OK)
+            {
+              return res;
+            }
+        }
+
+      memset(&bus->rx_stream, 0, sizeof(bus->rx_stream));
+      res = os_dma_stream_init_rx(&bus->rx_stream,
+                                  bus->config.dma.rx_master_id,
+                                  rx_buf,
+                                  len,
+                                  bus->config.dma.rx_align_bytes,
+                                  max_step,
+                                  true);
+      if (res.code != OS_OK)
+        {
+          cleanup_dma_mappings_quiesced(bus);
+          return res;
+        }
+      bus->rx_stream_open = true;
+      return OS_RESULT_OK;
+    }
+
+  res = os_dma_prepare_fixed_byte(bus->config.dma.rx_master_id,
+                                  OS_DMA_DIR_RX,
+                                  bus->dma_dummy_rx,
+                                  sizeof(bus->dma_dummy_rx),
+                                  0x00u,
+                                  bus->config.dma.rx_align_bytes,
+                                  &bus->dummy_rx_bus_addr,
+                                  &bus->dummy_rx_map);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  memset(&bus->tx_stream, 0, sizeof(bus->tx_stream));
+  res = os_dma_stream_init_tx(&bus->tx_stream,
+                              bus->config.dma.tx_master_id,
+                              tx_buf,
+                              len,
+                              bus->config.dma.tx_align_bytes,
+                              max_step,
+                              true);
+  if (res.code != OS_OK)
+    {
+      cleanup_dma_mappings_quiesced(bus);
+      return res;
+    }
+  bus->tx_stream_open = true;
+  return OS_RESULT_OK;
+}
+
 os_result os_spi_transfer_seq(os_spi spi,
                               const os_spi_transfer_desc *segs,
                               uint32_t seg_count,
@@ -866,6 +1276,7 @@ os_result os_spi_transfer_seq(os_spi spi,
   uint16_t slot_idx = 0u;
   spi_sync_priv *priv;
   os_spi_session_slot *slot;
+  bool use_dma;
   uint32_t start_abort_seq;
   bool cs_asserted = false;
   irqstate_t flags;
@@ -894,6 +1305,14 @@ os_result os_spi_transfer_seq(os_spi spi,
   OS_TRY(acquire_session_op(spi, &bus, &slot_idx));
   priv = bus_priv(bus);
   slot = &bus->sessions[slot_idx];
+  use_dma = spi_uses_dma(bus);
+
+  if (use_dma ? (bus->hw->ops->xfer_dma == NULL)
+              : (bus->hw->ops->xfer_cpu == NULL))
+    {
+      release_session_op(bus, slot_idx);
+      return spi_res(OS_UNSUPPORTED);
+    }
 
   flags = spin_lock_irqsave(&priv->lock);
   start_abort_seq = slot->abort_seq;
@@ -926,6 +1345,12 @@ os_result os_spi_transfer_seq(os_spi spi,
   for (s = 0u; s < seg_count; s++)
     {
       const os_spi_transfer_desc *seg = &segs[s];
+      uintptr_t first_tx_addr = 0u;
+      uintptr_t first_rx_addr = 0u;
+      bool first_tx_inc = false;
+      bool first_rx_inc = false;
+      uint32_t first_step = 0u;
+      bool first_is_last = false;
 
       if (!cs_asserted &&
           slot->slave.cs_id != OS_SPI_CS_NONE &&
@@ -939,26 +1364,88 @@ os_result os_spi_transfer_seq(os_spi spi,
           cs_asserted = true;
         }
 
+      if (use_dma)
+        {
+          res = setup_spi_dma_streams(bus, seg->tx_buf, seg->rx_buf, seg->len);
+          if (res.code != OS_OK)
+            {
+              goto out_unlock;
+            }
+
+          res = prepare_next_dma_step_locked(bus,
+                                             &first_tx_addr, &first_tx_inc,
+                                             &first_rx_addr, &first_rx_inc,
+                                             &first_step, &first_is_last);
+          if (res.code != OS_OK)
+            {
+              cleanup_dma_mappings_quiesced(bus);
+              goto out_unlock;
+            }
+        }
+
       os_typed_sem_drain(&priv->xfer_done_sem);
       flags = spin_lock_irqsave(&priv->lock);
       if (slot->closing || slot->abort_seq != start_abort_seq)
         {
           spin_unlock_irqrestore(&priv->lock, flags);
+          if (use_dma)
+            {
+              cleanup_dma_mappings_quiesced(bus);
+            }
           res = spi_res(OS_CANCELLED);
           goto out_unlock;
         }
       bus->active_session_idx = slot_idx;
       bus->xfer_status = OS_RESULT_OK;
+      bus->xfer_dma_mode = use_dma;
+      bus->xfer_launching_step = use_dma;
+      bus->xfer_pending_step_done = false;
+      bus->xfer_pending_status = OS_RESULT_OK;
       bus->xfer_active = true;
       spin_unlock_irqrestore(&priv->lock, flags);
 
-      res = bus->hw->ops->transfer_start(bus->hw, seg->tx_buf,
-                                         seg->rx_buf, seg->len);
+      if (use_dma)
+        {
+          bool pending_done = false;
+          os_result pending_status = OS_RESULT_OK;
+
+          res = bus->hw->ops->xfer_dma(bus->hw,
+                                       first_tx_addr, first_tx_inc,
+                                       first_rx_addr, first_rx_inc,
+                                       first_step, first_is_last);
+
+          flags = spin_lock_irqsave(&priv->lock);
+          bus->xfer_launching_step = false;
+          if (res.code == OS_OK && bus->xfer_pending_step_done)
+            {
+              pending_done = true;
+              pending_status = bus->xfer_pending_status;
+              bus->xfer_pending_step_done = false;
+            }
+          spin_unlock_irqrestore(&priv->lock, flags);
+
+          if (pending_done)
+            {
+              advance_dma_xfer_steps(bus, pending_status);
+            }
+        }
+      else
+        {
+          res = bus->hw->ops->xfer_cpu(bus->hw, seg->tx_buf,
+                                       seg->rx_buf, seg->len);
+        }
+
       if (res.code != OS_OK)
         {
           flags = spin_lock_irqsave(&priv->lock);
           bus->xfer_active = false;
+          bus->xfer_launching_step = false;
+          bus->xfer_pending_step_done = false;
           spin_unlock_irqrestore(&priv->lock, flags);
+          if (use_dma)
+            {
+              cleanup_dma_mappings_quiesced(bus);
+            }
           goto out_unlock;
         }
 
@@ -972,6 +1459,10 @@ os_result os_spi_transfer_seq(os_spi spi,
           finished = !bus->xfer_active;
           xfer_rc = bus->xfer_status;
           cancelled = slot->closing || (slot->abort_seq != start_abort_seq);
+          if (!finished && cancelled)
+            {
+              bus->xfer_active = false;
+            }
           spin_unlock_irqrestore(&priv->lock, flags);
 
           if (finished)
@@ -982,10 +1473,11 @@ os_result os_spi_transfer_seq(os_spi spi,
 
           if (cancelled)
             {
-              bus->hw->ops->transfer_stop(bus->hw);
-              flags = spin_lock_irqsave(&priv->lock);
-              bus->xfer_active = false;
-              spin_unlock_irqrestore(&priv->lock, flags);
+              bus->hw->ops->abort(bus->hw);
+              if (use_dma)
+                {
+                  cleanup_dma_mappings_quiesced(bus);
+                }
               res = spi_res(OS_CANCELLED);
               goto out_unlock;
             }
@@ -999,6 +1491,10 @@ os_result os_spi_transfer_seq(os_spi spi,
               flags = spin_lock_irqsave(&priv->lock);
               still_active = bus->xfer_active;
               xfer_rc = bus->xfer_status;
+              if (still_active)
+                {
+                  bus->xfer_active = false;
+                }
               spin_unlock_irqrestore(&priv->lock, flags);
 
               if (!still_active)
@@ -1007,19 +1503,24 @@ os_result os_spi_transfer_seq(os_spi spi,
                   break;
                 }
 
-              bus->hw->ops->transfer_stop(bus->hw);
-              flags = spin_lock_irqsave(&priv->lock);
-              bus->xfer_active = false;
-              spin_unlock_irqrestore(&priv->lock, flags);
+              bus->hw->ops->abort(bus->hw);
+              if (use_dma)
+                {
+                  cleanup_dma_mappings_quiesced(bus);
+                }
               res = spi_res(OS_TIMEOUT);
               goto out_unlock;
             }
           else if (res.code != OS_OK)
             {
-              bus->hw->ops->transfer_stop(bus->hw);
               flags = spin_lock_irqsave(&priv->lock);
               bus->xfer_active = false;
               spin_unlock_irqrestore(&priv->lock, flags);
+              bus->hw->ops->abort(bus->hw);
+              if (use_dma)
+                {
+                  cleanup_dma_mappings_quiesced(bus);
+                }
               goto out_unlock;
             }
         }

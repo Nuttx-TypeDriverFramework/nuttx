@@ -291,7 +291,7 @@ internal sealed class UartOnlyBoard : TestH723BoardBase
     [
         Stm32H7Uart.Create(
             "uart0", H723, ClockPlan, H723.USART1, tx: H723.PA9, rx: H723.PA10,
-            line: UartFamily.Line(115200), rxMode: UartRx.Raw(ringBytes: 512),
+            line: UartFamily.Line(115200), rxMode: UartRx.Raw(),
             useDma: true, rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1),
     ];
 
@@ -310,7 +310,7 @@ internal sealed class UartPlusReservedSpiW25qBoard : TestH723BoardBase
     [
         Stm32H7Uart.Create(
             "uart0", H723, ClockPlan, H723.USART1, tx: H723.PA9, rx: H723.PA10,
-            line: UartFamily.Line(115200), rxMode: UartRx.Raw(ringBytes: 512),
+            line: UartFamily.Line(115200), rxMode: UartRx.Raw(),
             useDma: false),
     ];
 

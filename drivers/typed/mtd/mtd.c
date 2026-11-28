@@ -35,7 +35,7 @@ static spinlock_t g_mtd_list_lock = SP_UNLOCKED;
 static os_mtd_port *g_mtd_ports_head;
 static uint16_t g_next_mtd_slot;
 
-static inline os_result mtd_res(uint32_t code)
+static inline os_result mtd_res(uint16_t code)
 {
   return os_typed_res(code, OS_DOMAIN_STORAGE, 0u, 0u);
 }

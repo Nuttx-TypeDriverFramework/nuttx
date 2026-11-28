@@ -10,9 +10,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-static inline os_result os_typed_res(uint32_t code,
-                                     uint16_t domain,
-                                     uint16_t flags,
+static inline os_result os_typed_res(uint16_t code,
+                                     uint8_t domain,
+                                     uint8_t flags,
                                      uint32_t detail)
 {
   os_result r;
@@ -23,12 +23,12 @@ static inline os_result os_typed_res(uint32_t code,
   return r;
 }
 
-static inline os_result os_core_res(uint32_t code)
+static inline os_result os_core_res(uint16_t code)
 {
   return os_typed_res(code, OS_DOMAIN_CORE, 0u, 0u);
 }
 
-static inline os_result os_plat_res(uint32_t code)
+static inline os_result os_plat_res(uint16_t code)
 {
   return os_typed_res(code, OS_DOMAIN_PLATFORM, 0u, 0u);
 }
@@ -66,8 +66,11 @@ static inline bool os_handle_unpack(uint32_t raw,
 
 os_result os_typed_sem_wait_deadline(sem_t *sem,
                                      os_deadline deadline,
-                                     uint16_t domain);
+                                     uint8_t domain);
 
 void os_typed_sem_drain(sem_t *sem);
+
+void os_platform_set_console_boot_clock_hold(bool enable);
+void os_platform_release_console_boot_clock(void);
 
 #endif /* __DRIVERS_TYPED_CORE_INTERNAL_H */

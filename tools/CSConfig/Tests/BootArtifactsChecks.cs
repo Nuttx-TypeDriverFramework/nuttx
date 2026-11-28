@@ -74,10 +74,30 @@ try
         if (devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() != 2)
             throw new Exception("FdtDecoder did not decode 2 UART device nodes.");
         var uart0 = devicesNode.GetProperty("nodes").GetProperty("uart0");
+        var uart0Dma = uart0.GetProperty("nodes").GetProperty("family-config").GetProperty("nodes").GetProperty("dma").GetProperty("properties");
         if (uart0.GetProperty("properties").GetProperty("compatible").GetProperty("value").GetString() != "st,stm32h7-uart" ||
-            uart0.GetProperty("nodes").GetProperty("family-config").GetProperty("properties").GetProperty("use_dma").GetProperty("value").GetUInt32() != 1u)
-            throw new Exception("FdtDecoder did not decode uart0 compatible/family-config.");
+            uart0Dma.GetProperty("use_rx_dma").GetProperty("value").GetUInt32() != 1u ||
+            uart0Dma.GetProperty("use_tx_dma").GetProperty("value").GetUInt32() != 1u)
+            throw new Exception("FdtDecoder did not decode uart0 compatible/family-config/dma.");
+
+        var memWinsNode = rootNode.GetProperty("nodes").GetProperty("memory-windows");
+        var memWinNames = memWinsNode.GetProperty("nodes").EnumerateObject()
+            .Select(p => p.Value.GetProperty("properties").GetProperty("name").GetProperty("value").GetString())
+            .ToHashSet(StringComparer.Ordinal);
+        if (memWinsNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() != 10u ||
+            !memWinNames.Contains("OCTOSPI1") ||
+            !memWinNames.Contains("FMC_SDRAM1") ||
+            !memWinNames.Contains("FMC_SDRAM2"))
+            throw new Exception("FdtDecoder did not decode 10 merged /memory-windows including OCTOSPI1, FMC_SDRAM1, and FMC_SDRAM2.");
     }
+
+    string typedFwMainCheck = File.ReadAllText(Path.Combine(boot, "typed_firmware.c"));
+    if (!typedFwMainCheck.Contains("SPI4_BASE", StringComparison.Ordinal) ||
+        !typedFwMainCheck.Contains("RCC_PERIPHCLK_SPI4", StringComparison.Ordinal) ||
+        !typedFwMainCheck.Contains("DMA_REQUEST_SPI4_RX", StringComparison.Ordinal) ||
+        !typedFwMainCheck.Contains("SPI4_IRQn", StringComparison.Ordinal) ||
+        !typedFwMainCheck.Contains("g_os_uart_rx_pool[1024u]", StringComparison.Ordinal))
+        throw new Exception("typed_firmware.c missing AlsoSupport/DerivedBoard SPI4 CIdent _Static_asserts or g_os_uart_rx_pool[1024u].");
 
     string devicesHeader = File.ReadAllText(Path.Combine(boot, "devices.h"));
     if (!devicesHeader.Contains("OS_ALIAS_DEBUG (&g_os_alias_debug)", StringComparison.Ordinal) ||
@@ -98,8 +118,9 @@ try
         !typedFwC.Contains("g_os_platform_boot_desc", StringComparison.Ordinal) ||
         !typedFwC.Contains("g_os_memory_windows", StringComparison.Ordinal) ||
         !typedFwC.Contains("_Static_assert", StringComparison.Ordinal) ||
+        typedFwC.Contains("dma_nc_", StringComparison.Ordinal) ||
         typedFwC.Contains("return ", StringComparison.Ordinal))
-        throw new Exception("typed_firmware.c missing expected v2 firmware tables or contains function body.");
+        throw new Exception("typed_firmware.c missing expected v2 firmware tables, contains dma_nc_ section, or contains function body.");
 
     string boardHex = File.ReadAllText(Path.Combine(boot, "board-dtb.hex"));
     if (!boardHex.Contains(":02000004080E", StringComparison.Ordinal) ||
@@ -173,23 +194,23 @@ try
     if (File.GetLastWriteTimeUtc(Path.Combine(boot, "board.dtb")) != beforeMtime)
         throw new Exception("PlatformArtifacts.Write rewrote an unchanged board.dtb and altered its mtime.");
 
-    // Verify Stm32H7UartNode 10ms RX ring budget (pass + fail).
+    // Verify Stm32H7UartNode ADR-005 validation (pass + fail).
     {
         var chip = STM32H723ZGT6.Chip;
         var clk = CreateClockPlan();
         var passNode = Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10,
-            UartFamily.Line(115200), UartRx.Raw(128), useDma: true, rxDma: chip.DMA1.Stream0, txDma: chip.DMA1.Stream1);
+            UartFamily.Line(115200), UartRx.Raw(), useDma: true, rxDma: chip.DMA1.Stream0, txDma: chip.DMA1.Stream1);
         var passCtx = new ValidationContext();
         passNode.Validate(passCtx);
         if (passCtx.HasErrors)
-            throw new Exception($"128-byte ring at 115200 bps should pass 10ms budget, got: {string.Join("; ", passCtx.Errors)}");
+            throw new Exception($"Valid DMA UART node should pass validation, got: {string.Join("; ", passCtx.Errors)}");
 
         var failNode = Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10,
-            UartFamily.Line(115200), UartRx.Raw(96), useDma: true, rxDma: chip.DMA1.Stream0, txDma: chip.DMA1.Stream1);
+            UartFamily.Line(115200), UartRx.Delimited(0, UartRxDelimiter.Lf), useDma: false);
         var failCtx = new ValidationContext();
         failNode.Validate(failCtx);
-        if (!failCtx.Errors.Any(e => e.Category == "OSCFG_CONFIG_MISSING" && e.Description.Contains("10 ms", StringComparison.Ordinal)))
-            throw new Exception("96-byte ring at 115200 bps must fail OSCFG_CONFIG_MISSING 10ms check.");
+        if (!failCtx.Errors.Any(e => e.Category == "OSCFG_CONFIG_MISSING"))
+            throw new Exception("Delimited maxPacket == 0 must fail OSCFG_CONFIG_MISSING.");
     }
 
     // Verify headless 0-UART board builds cleanly without artificial exceptions.
@@ -220,6 +241,53 @@ try
         var irqOnlyProfile = HardwareProfile.From(new IrqOnlyH723Board());
         if (irqOnlyProfile.RequiresDma)
             throw new Exception("IRQ-only board must not require OS_DMA.");
+    }
+
+    // Verify EarlyClockBlob muxFlags for HSI UARTs, shared RCC mux conflicts, SPI clock validation, and ExternalMemoryWindows overlap rejection.
+    {
+        var chip = STM32H723ZGT6.Chip;
+        var clk = CreateClockPlan();
+        var u1Hsi = Stm32H7Uart.Create("u1", chip, clk, chip.USART1, chip.PA9, chip.PA10,
+            UartFamily.Line(115200), UartRx.Raw(), kernelSource: UartClockSource.Hsi);
+        var u2Hsi = Stm32H7Uart.Create("u2", chip, clk, chip.USART2, chip.PD5, chip.PA3,
+            UartFamily.Line(115200), UartRx.Raw(), kernelSource: UartClockSource.Hsi);
+        byte[]? blobBoth = clk.EncodeEarlyClockBlob([u1Hsi, u2Hsi]);
+        if (blobBoth is null || System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(blobBoth.AsSpan(56, 4)) != 3u)
+            throw new Exception("EncodeEarlyClockBlob did not encode muxFlags=3 for USART1(HSI)+USART2(HSI).");
+
+        var u6Pclk = Stm32H7Uart.Create("u6", chip, clk, chip.USART6, chip.PC6, chip.PC7,
+            UartFamily.Line(115200), UartRx.Raw(), kernelSource: UartClockSource.Pclk2);
+        bool muxConflict = false;
+        try { _ = clk.EncodeEarlyClockBlob([u1Hsi, u6Pclk]); }
+        catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_CLOCK_CONFLICT", StringComparison.Ordinal)) { muxConflict = true; }
+        if (!muxConflict)
+            throw new Exception("Conflicting USART1(Hsi) + USART6(Pclk2) in EncodeEarlyClockBlob must throw OSCFG_CLOCK_CONFLICT.");
+
+        var spiTooSlow = Stm32H7Spi.Create("spi4", chip, clk, chip.SPI4, chip.PE2, chip.PE5, chip.PE6, maxHz: 100_000);
+        var spiCtx = new ValidationContext();
+        spiTooSlow.Validate(spiCtx);
+        if (!spiCtx.Errors.Any(e => e.Category == "OSCFG_CLOCK_CONFLICT"))
+            throw new Exception("SPI4 MaxHz=100kHz (< 64MHz/256=250kHz) must fail OSCFG_CLOCK_CONFLICT.");
+
+        bool extOverlap = false;
+        try { _ = HardwareProfile.From(new OverlappingExtWindowBoard()); }
+        catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_DMA_DOMAIN", StringComparison.Ordinal)) { extOverlap = true; }
+        if (!extOverlap)
+            throw new Exception("Overlapping ExternalMemoryWindows must fail OSCFG_DMA_DOMAIN.");
+
+        // 32-bit top-of-address-space cached window alignment boundary:
+        // CpuBase + Size == 0xFFFF_FFE0 (UINT32_MAX - 31) passes; 0xFFFF_FFE1 fails OSCFG_DMA_DOMAIN.
+        var exactTopProfile = HardwareProfile.From(new TopBoundExtWindowBoard(0xFFFF_FF00UL, 0xE0UL));
+        exactTopProfile.Validate();
+
+        bool offByOneTopOverflow = false;
+        try { _ = HardwareProfile.From(new TopBoundExtWindowBoard(0xFFFF_FF00UL, 0xE1UL)); }
+        catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_DMA_DOMAIN", StringComparison.Ordinal)) { offByOneTopOverflow = true; }
+        if (!offByOneTopOverflow)
+            throw new Exception("Cached 32-bit ExternalMemoryWindow ending at 0xFFFF_FFE1 must fail OSCFG_DMA_DOMAIN.");
+
+        var sharedGateProfile = HardwareProfile.From(new SharedClockGateBoard());
+        sharedGateProfile.Validate();
     }
 
     Console.WriteLine("In-process BootArtifactsChecks passed.");
@@ -336,10 +404,10 @@ sealed class HeterogeneousH723Board : BoardDefinition
     public override IClockPlan Clock => Clk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw(512), useDma: false),
-        Stm32H7Uart.Create("uart1", H723, Clk, H723.USART2, H723.PD5, H723.PA3, UartFamily.Line(115200), UartRx.Raw(512), useDma: true, rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1),
-        Stm32H7Uart.Create("uart2", H723, Clk, H723.USART3, H723.PD8, H723.PD9, UartFamily.Line(9600, UartParity.Even), UartRx.Delimited(256, 4, UartRxDelimiter.CrLf), useDma: true, rxDma: H723.DMA1.Stream2),
-        Stm32H7Uart.Create("uart3", H723, Clk, H723.UART4, H723.PD1, H723.PD0, UartFamily.Line(4800), UartRx.Raw(256), useDma: false),
+        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw(), useDma: false),
+        Stm32H7Uart.Create("uart1", H723, Clk, H723.USART2, H723.PD5, H723.PA3, UartFamily.Line(115200), UartRx.Raw(), useDma: true, rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1),
+        Stm32H7Uart.Create("uart2", H723, Clk, H723.USART3, H723.PD8, H723.PD9, UartFamily.Line(9600, UartParity.Even), UartRx.Delimited(256, UartRxDelimiter.CrLf), useDma: true, rxDma: H723.DMA1.Stream2),
+        Stm32H7Uart.Create("uart3", H723, Clk, H723.UART4, H723.PD1, H723.PD0, UartFamily.Line(4800), UartRx.Raw(), useDma: false),
     ];
     public override Aliases Aliases => new() { ["debug"] = "uart0", ["modbus"] = "uart2" };
     public override Chosen Chosen => new() { Console = "uart0" };
@@ -360,8 +428,98 @@ sealed class IrqOnlyH723Board : BoardDefinition
     public override IClockPlan Clock => Clk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw(512), useDma: false)
+        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw(), useDma: false)
     ];
     public override Chosen Chosen => new() { Console = "uart0" };
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+}
+
+sealed class OverlappingExtWindowBoard : BoardDefinition
+{
+    private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
+    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    {
+        HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+        Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
+        CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+    });
+    public override string Name => "overlap-ext-win-test";
+    public override IChip Chip => H723;
+    public override IClockPlan Clock => Clk;
+    public override IReadOnlyList<MemoryWindow> ExternalMemoryWindows =>
+    [
+        // Overlaps AXI_SRAM at 0x24000000
+        new("BAD_EXT", 0x24000000UL, 0x24000000UL, 64UL * 1024UL, 0UL, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 32u)
+    ];
+    public override IEnumerable<IDeviceNode> Devices => [];
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+}
+
+sealed class DummySharedGateNode(string name, ResourceUse sharedClockGate) : IDeviceNode
+{
+    public string Name => name;
+    public IDeviceNode? Parent => null;
+    public FamilyRef Family => SpiFamily.Ref;
+    public DriverRef Driver => Stm32H7SpiNode.DriverRef;
+    public SourceRef Source => new("board.cs", name);
+    public InitLevel Level => InitLevel.Bus;
+    public IEnumerable<ResourceUse> Resources => [sharedClockGate];
+    public CValue FamilyConfig => SpiFamily.Ref.ConfigSchema!;
+    public CValue HwConfig => Stm32H7SpiNode.DriverRef.ConfigSchema!;
+    public IEnumerable<StorageRequest> Storage => [];
+    public void Validate(ValidationContext ctx) { }
+}
+
+sealed class SharedClockGateBoard : BoardDefinition
+{
+    private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
+    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    {
+        HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+        Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
+        CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+    });
+    public override string Name => "shared-clock-gate-test";
+    public override IChip Chip => H723;
+    public override IClockPlan Clock => Clk;
+    public override IEnumerable<IDeviceNode> Devices
+    {
+        get
+        {
+            var rccCfg = new CStruct(Stm32H7Providers.Rcc.ConfigType,
+            [
+                new CField("bus_group", new CInt(6, CIntKind.U32)),
+                new CField("ll_bus_periph", new CInt(0x100, CIntKind.U32)),
+                new CField("hal_periph_clk", new CInt(0, CIntKind.U64))
+            ]);
+            return
+            [
+                new DummySharedGateNode("dev_a", new ResourceUse(Stm32H7Providers.Rcc, rccCfg,
+                    [new ResourceKey("clock", "FDCAN1"), new ResourceKey("clock-gate", "6:0x100")])),
+                new DummySharedGateNode("dev_b", new ResourceUse(Stm32H7Providers.Rcc, rccCfg,
+                    [new ResourceKey("clock", "FDCAN2"), new ResourceKey("clock-gate", "6:0x100")]))
+            ];
+        }
+    }
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+}
+
+sealed class TopBoundExtWindowBoard(ulong cpuBase, ulong size) : BoardDefinition
+{
+    private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
+    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    {
+        HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+        Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
+        CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+    });
+    public override string Name => "top-bound-ext-win-test";
+    public override IChip Chip => H723;
+    public override IClockPlan Clock => Clk;
+    public override IReadOnlyList<MemoryWindow> ExternalMemoryWindows =>
+    [
+        new("TOP_EXT", cpuBase, cpuBase, size, 0UL, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 32u)
+    ];
+    public override IEnumerable<IDeviceNode> Devices => [];
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
 }

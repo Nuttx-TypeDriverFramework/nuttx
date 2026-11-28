@@ -71,87 +71,65 @@ try
 
     Assert(FirmwareFingerprintEmitter.ComputeHex(irqMainOnlyProfile) == FirmwareFingerprintEmitter.ComputeHex(dmaSupProfile),
         "Firmware fingerprint must not depend on DerivedBoards (I39).");
-    Assert(File.ReadAllBytes(Path.Combine(irqMainOnlyDir, "generated", "typed", "typed_firmware.c"))
-            .SequenceEqual(File.ReadAllBytes(Path.Combine(dmaSupDir, "generated", "typed", "typed_firmware.c"))),
-        "typed_firmware.c must be byte-identical with or without DerivedBoards (I39).");
-
+    string irqMainOnlyFwC = File.ReadAllText(Path.Combine(irqMainOnlyDir, "generated", "typed", "typed_firmware.c"));
     string dmaSupFwC = File.ReadAllText(Path.Combine(dmaSupDir, "generated", "typed", "typed_firmware.c"));
+    static string StripCompileTimeChecks(string src) =>
+        string.Join('\n', src.Split('\n').Where(l =>
+            !l.StartsWith("#include ", StringComparison.Ordinal) &&
+            !l.Contains("HAL constant mismatch:", StringComparison.Ordinal)));
+    Assert(StripCompileTimeChecks(irqMainOnlyFwC) == StripCompileTimeChecks(dmaSupFwC),
+        "Runtime tables/storage in typed_firmware.c must be identical with or without DerivedBoards (I39).");
+    Assert(dmaSupFwC.Contains("HAL constant mismatch: DMA_REQUEST_USART1_RX", StringComparison.Ordinal) &&
+           dmaSupFwC.Contains("HAL constant mismatch: DMA_REQUEST_USART1_TX", StringComparison.Ordinal),
+        "DerivedBoards CIdent constants must emit compile-time _Static_assert checks in typed_firmware.c.");
+
+    string realFwC = File.ReadAllText(Path.Combine(realDirA, "generated", "typed", "typed_firmware.c"));
+    Assert(realFwC.Contains("HAL constant mismatch: DMA_REQUEST_SPI4_RX", StringComparison.Ordinal) &&
+           realFwC.Contains("HAL constant mismatch: DMA_REQUEST_SPI4_TX", StringComparison.Ordinal) &&
+           realFwC.Contains("HAL constant mismatch: LL_APB2_GRP1_PERIPH_SPI4", StringComparison.Ordinal) &&
+           realFwC.Contains("HAL constant mismatch: SPI4_IRQn", StringComparison.Ordinal) &&
+           realFwC.Contains("HAL constant mismatch: GPIOE_BASE", StringComparison.Ordinal),
+        "Real ics-stm32h723zg typed_firmware.c must emit _Static_assert checks for derived board_b.cs SPI4/DMA/GPIOE CIdent constants.");
     Assert(dmaSupFwC.Contains("g_os_fields_type_stm32h7_dma_route_hw_config", StringComparison.Ordinal),
         "IrqMainWithDmaSupportBoard must emit stm32h7_dma_route_hw_config decode table for rx_dma/tx_dma.");
+    Assert(dmaSupFwC.Contains("g_os_fields_type_os_family_dma_caps", StringComparison.Ordinal),
+        "ADR-005 typed_firmware.c must emit os_family_dma_caps decode table.");
     Assert(!dmaSupFwC.Contains("\"rx_dma\",\n    .kind = OS_DTB_FIELD_PTR_OR_NULL", StringComparison.Ordinal),
         "rx_dma must emit _Generic struct/ptr decode entry, not bare OS_DTB_FIELD_PTR_OR_NULL with subfields=NULL.");
     Assert(!dmaSupFwC.Contains(".symbol = \"stm32h7_dma\",\n    .provider = &stm32h7_dma.base,\n    .cfg_fields = NULL", StringComparison.Ordinal),
         "stm32h7_dma provider must emit non-NULL cfg_fields.");
-    Assert(dmaSupFwC.Contains("g_os_uart_rx_pool_d2_sram1[512u] __attribute__((section(\".bss.dma_nc_d2_sram1\")))", StringComparison.Ordinal) &&
-           dmaSupFwC.Contains("g_os_uart_rx_headroom[512u] __attribute__((section(\".bss.dma_nc_d2_sram1_2\")))", StringComparison.Ordinal) &&
-           dmaSupFwC.Contains(".name = \"g_os_uart_rx_pool_d2_sram1\",\n    .memory_domain = \"D2_SRAM1\",\n    .buffer = g_os_uart_rx_pool_d2_sram1,\n    .bytes = 512u,\n    .align = 32u,\n    .master_mask = 0x00000000000001acULL", StringComparison.Ordinal) &&
-           dmaSupFwC.Contains(".name = \"g_os_uart_rx_headroom\",\n    .memory_domain = \"D2_SRAM1\",\n    .buffer = g_os_uart_rx_headroom,\n    .bytes = 512u,\n    .align = 32u,\n    .master_mask = 0x00000000000001acULL", StringComparison.Ordinal),
-        "Both g_os_uart_rx_pool_d2_sram1 and g_os_uart_rx_headroom must reside in .bss.dma_nc_d2_sram1* with non-zero master_mask when OS_DMA is required.");
-
-    // 2c. Fixture C2: IRQ-only main board + AlsoSupport(rxBytes: 0, useDma: true) -> main pool routed to DMA-NC D2_SRAM1
-    var zeroRxBoard = new IrqMainWithZeroRxDmaSupportTestBoard();
-    var zeroRxDerived = new DmaDerivedWithZeroRxSupportTestBoard();
-    var zeroRxProfile = HardwareProfile.From(zeroRxBoard, [(zeroRxDerived, "devicetree/derived/zero_rx_derived.cs")]);
-    string zeroRxDir = Path.Combine(work.FullName, "irq-zero-rx-dma-sup");
-    PlatformArtifacts.Write(zeroRxDir, zeroRxProfile);
-    string zeroRxFwC = File.ReadAllText(Path.Combine(zeroRxDir, "generated", "typed", "typed_firmware.c"));
-    Assert(zeroRxFwC.Contains("g_os_uart_rx_pool_d2_sram1[512u] __attribute__((section(\".bss.dma_nc_d2_sram1\")))", StringComparison.Ordinal) &&
-           zeroRxFwC.Contains(".name = \"g_os_uart_rx_pool_d2_sram1\",\n    .memory_domain = \"D2_SRAM1\",\n    .buffer = g_os_uart_rx_pool_d2_sram1,\n    .bytes = 512u,\n    .align = 32u,\n    .master_mask = 0x00000000000001acULL", StringComparison.Ordinal) &&
-           !zeroRxFwC.Contains(".memory_domain = NULL", StringComparison.Ordinal),
-        "IrqMainWithZeroRxDmaSupportTestBoard must place g_os_uart_rx_pool_d2_sram1 in .bss.dma_nc_d2_sram1 with master_mask=0x1ac.");
-    CompileWithArmGcc(armGcc, repoRoot, realHeaderRoot, zeroRxDir, Path.Combine(work.FullName, "obj-zero-rx.o"));
-
-    // 2d. 2E-OVERFLOW: Remaining free capacity checks (D2_SRAM1 16KB partial fill -> D2_SRAM2 -> AXI_SRAM -> reject)
-    var partialD2Board = new PartialFillD2Sram1TestBoard();
-    var partialD2Profile = HardwareProfile.From(partialD2Board);
-    string partialD2Dir = Path.Combine(work.FullName, "partial-d2-overflow");
-    PlatformArtifacts.Write(partialD2Dir, partialD2Profile);
-    string partialD2FwC = File.ReadAllText(Path.Combine(partialD2Dir, "generated", "typed", "typed_firmware.c"));
-    Assert(partialD2FwC.Contains("g_os_uart_rx_pool_d2_sram1[12288u] __attribute__((section(\".bss.dma_nc_d2_sram1\")))", StringComparison.Ordinal) &&
-           partialD2FwC.Contains("g_os_uart_rx_headroom[8192u] __attribute__((section(\".bss.dma_nc_d2_sram2\")))", StringComparison.Ordinal) &&
-           partialD2FwC.Contains(".name = \"g_os_uart_rx_headroom\",\n    .memory_domain = \"D2_SRAM2\"", StringComparison.Ordinal),
-        "PartialFillD2Sram1TestBoard must not overflow 16KB D2_SRAM1 and must place headroom in D2_SRAM2.");
-
-    var axiFallbackBoard = new PartialFillD2BothFallbackAxiTestBoard();
-    var axiFallbackProfile = HardwareProfile.From(axiFallbackBoard);
-    string axiFallbackDir = Path.Combine(work.FullName, "partial-d2-axi-fallback");
-    PlatformArtifacts.Write(axiFallbackDir, axiFallbackProfile);
-    string axiFallbackFwC = File.ReadAllText(Path.Combine(axiFallbackDir, "generated", "typed", "typed_firmware.c"));
-    Assert(axiFallbackFwC.Contains("g_os_uart_rx_headroom[8192u] __attribute__((section(\".bss.dma_nc_axi_sram\")))", StringComparison.Ordinal) &&
-           axiFallbackFwC.Contains(".name = \"g_os_uart_rx_headroom\",\n    .memory_domain = \"AXI_SRAM\"", StringComparison.Ordinal) &&
-           axiFallbackFwC.Contains(".master_mask = 0x00000000000001ecULL", StringComparison.Ordinal),
-        "PartialFillD2BothFallbackAxiTestBoard must fall back to AXI_SRAM (.bss.dma_nc_axi_sram) when D2_SRAM1/2 lack free headroom space.");
-    CompileWithArmGcc(armGcc, repoRoot, realHeaderRoot, axiFallbackDir, Path.Combine(work.FullName, "obj-axi-fallback.o"));
-
-    bool budgetRejected = false;
-    try
-    {
-        var impossibleProfile = HardwareProfile.From(new ImpossibleDmaBudgetTestBoard());
-        PlatformArtifacts.Write(Path.Combine(work.FullName, "impossible-budget"), impossibleProfile);
-    }
-    catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_DMA_DOMAIN", StringComparison.Ordinal))
-    {
-        budgetRejected = true;
-    }
-    Assert(budgetRejected, "Exceeding all DMA-writable memory windows must throw OSCFG_DMA_DOMAIN.");
-
-    // 2e. 2F-MASTER-MASK: BDMA-only CachePolicy.None window (0x10) must be skipped in favor of DMA1|DMA2 window (0x0c)
-    var multiNcProfile = HardwareProfile.From(new MultiNcMasterMaskTestBoard());
-    string multiNcDir = Path.Combine(work.FullName, "multi-nc-master-mask");
-    PlatformArtifacts.Write(multiNcDir, multiNcProfile);
-    string multiNcFwC = File.ReadAllText(Path.Combine(multiNcDir, "generated", "typed", "typed_firmware.c"));
-    Assert(multiNcFwC.Contains(".name = \"g_os_uart_rx_pool_d2_sram1\",\n    .memory_domain = \"D2_SRAM1\"", StringComparison.Ordinal) &&
-           multiNcFwC.Contains(".name = \"g_os_uart_rx_headroom\",\n    .memory_domain = \"D2_SRAM1\"", StringComparison.Ordinal) &&
-           multiNcFwC.Contains(".master_mask = 0x000000000000000cULL", StringComparison.Ordinal) &&
-           !multiNcFwC.Contains(".memory_domain = \"D3_NC\"", StringComparison.Ordinal) &&
-           !multiNcFwC.Contains("dma_nc_d3_nc", StringComparison.Ordinal),
-        "ResolveHeadroomMemoryDomain must exclude BDMA-only CachePolicy.None window (0x10) and select DMA1|DMA2 D2_SRAM1 (0x0c).");
+    Assert(dmaSupFwC.Contains("g_os_uart_devs[2u]", StringComparison.Ordinal) &&
+           dmaSupFwC.Contains("g_os_uart_rx_pool[1024u]", StringComparison.Ordinal) &&
+           dmaSupFwC.Contains("_Alignas(64u)", StringComparison.Ordinal) &&
+           !dmaSupFwC.Contains("dma_nc_", StringComparison.Ordinal),
+        "typed_firmware.c must allocate g_os_uart_devs[2u] and _Alignas(64u) g_os_uart_rx_pool[1024u] in normal Cacheable SRAM with zero .bss.dma_nc_* sections.");
 
     string multiFwC = File.ReadAllText(Path.Combine(multiDirA, "generated", "typed", "typed_firmware.c"));
-    Assert(multiFwC.Contains(".name = \"g_os_uart_rx_headroom\",\n    .memory_domain = \"D2_SRAM1\"", StringComparison.Ordinal) &&
-           multiFwC.Contains(".bss.dma_nc_d2_sram1", StringComparison.Ordinal) &&
-           !multiFwC.Contains(".name = \"g_os_uart_rx_headroom\",\n    .memory_domain = NULL", StringComparison.Ordinal),
-        "MultiInstanceUartTestBoard g_os_uart_rx_headroom must use a DMA-capable memory_domain.");
+    Assert(multiFwC.Contains("g_os_uart_devs[5u]", StringComparison.Ordinal) &&
+           multiFwC.Contains("g_os_uart_rx_pool[2560u]", StringComparison.Ordinal) &&
+           multiFwC.Contains("_Alignas(64u)", StringComparison.Ordinal) &&
+           multiFwC.Contains("g_os_fields_type_os_family_dma_caps", StringComparison.Ordinal) &&
+           !multiFwC.Contains("dma_nc_", StringComparison.Ordinal),
+        "MultiInstanceUartTestBoard must allocate g_os_uart_devs[5u] and g_os_uart_rx_pool[2560u] with zero dma_nc_ sections.");
+
+    // 2c. ADR-005 §3.1: DriverRef SupportsCpu / SupportsDma included in firmware fingerprint & enforced on AlsoSupport
+    {
+        var capBothProfile = HardwareProfile.From(new DriverCapFingerprintTestBoard(supportsCpu: true, supportsDma: true));
+        var capDmaOnlyProfile = HardwareProfile.From(new DriverCapFingerprintTestBoard(supportsCpu: false, supportsDma: true));
+        Assert(FirmwareFingerprintEmitter.ComputeHex(capBothProfile) != FirmwareFingerprintEmitter.ComputeHex(capDmaOnlyProfile),
+            "ADR-005 DriverRef(SupportsCpu/SupportsDma) change must alter firmware fingerprint.");
+
+        bool badAlsoRejected = false;
+        try
+        {
+            _ = HardwareProfile.From(new CpuOnlyDriverBadDmaAlsoSupportTestBoard());
+        }
+        catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_CONFIG_MISSING", StringComparison.Ordinal))
+        {
+            badAlsoRejected = true;
+        }
+        Assert(badAlsoRejected, "AlsoSupport requesting OS_DMA on a SupportsDma=false driver must fail OSCFG_CONFIG_MISSING.");
+    }
 
     // 3. §8.1 Test 2 Positive: arm-none-eabi-gcc -Wall -Wextra -Werror on all 3 fixtures + consumer TU
     CompileWithArmGcc(armGcc, repoRoot, realHeaderRoot, realDirA, Path.Combine(work.FullName, "obj-real.o"));
@@ -185,6 +163,11 @@ try
         Path.Combine("arch", "chip", "stm32h7_dma.h"),
         "  uint32_t request;\n",
         "request");
+    VerifyNegativeDeletedField(
+        armGcc, repoRoot, realHeaderRoot, multiDirA, work.FullName, "neg6-dma-caps-field",
+        Path.Combine("nuttx", "typed", "dma.h"),
+        "  uint32_t tx_max_step_bytes;\n",
+        "tx_max_step_bytes");
 
     // 4a-extra. §6.1 / §8.3: Direct inclusion of <nuttx/typed/backend/*_storage.h> outside generated/family code MUST fail compile!
     {
@@ -815,16 +798,16 @@ sealed class MultiInstanceUartTestBoard : BoardDefinition
     public override IEnumerable<IDeviceNode> Devices =>
     [
         Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-            UartFamily.Line(115200), UartRx.Raw(512),
-            useDma: true, rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1, rxMemoryDomain: "D2_SRAM1"),
+            UartFamily.Line(115200), UartRx.Raw(),
+            useDma: true, rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1),
         Stm32H7Uart.Create("uart1", H723, Clk, H723.USART2, H723.PD5, H723.PA3,
-            UartFamily.Line(9600, UartParity.Even), UartRx.Delimited(256, 4, UartRxDelimiter.CrLf),
+            UartFamily.Line(9600, UartParity.Even), UartRx.Delimited(256, UartRxDelimiter.CrLf),
             useDma: false),
         Stm32H7Uart.Create("uart2", H723, Clk, H723.USART3, H723.PB10, H723.PB11,
-            UartFamily.Line(460800, UartParity.Odd), UartRx.Delimited(512, 2, UartRxDelimiter.Cr),
+            UartFamily.Line(460800, UartParity.Odd), UartRx.Delimited(512, UartRxDelimiter.Cr),
             useDma: true, rxDma: H723.DMA1.Stream2, txDma: null),
         Stm32H7Uart.Create("uart3", H723, Clk, H723.UART4, H723.PD1, H723.PD0,
-            UartFamily.Line(115200), UartRx.Raw(256),
+            UartFamily.Line(115200), UartRx.Raw(),
             useDma: false)
     ];
 
@@ -841,7 +824,7 @@ sealed class MultiInstanceUartTestBoard : BoardDefinition
     {
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
         OptionalAliases = [("spare_uart", UartFamily.Ref)],
-        Capacity = [UartFamily.Max(devices: 5, rxBytes: 4096)]
+        Capacity = [UartFamily.Max(devices: 5)]
     };
 }
 
@@ -894,7 +877,7 @@ sealed class IrqMainWithDmaSupportTestBoard : BoardDefinition
     public override IEnumerable<IDeviceNode> Devices =>
     [
         Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-            UartFamily.Line(115200), UartRx.Raw(512), useDma: false)
+            UartFamily.Line(115200), UartRx.Raw(), useDma: false)
     ];
     public override Aliases Aliases => new() { ["debug"] = "uart0" };
     public override Chosen Chosen => new() { Console = "uart0" };
@@ -903,7 +886,7 @@ sealed class IrqMainWithDmaSupportTestBoard : BoardDefinition
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
         AlsoSupport =
         [
-            UartFamily.Support(Stm32H7UartNode.DriverRef, maxDevices: 1, rxBytes: 512, useDma: true)
+            UartFamily.Support(Stm32H7UartNode.DriverRef, maxDevices: 1, useDma: true)
         ]
     };
 }
@@ -920,7 +903,7 @@ sealed class DmaDerivedWithSupportTestBoard : DerivedBoard<IrqMainWithDmaSupport
             return
             [
                 Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10,
-                    UartFamily.Line(115200), UartRx.Raw(512),
+                    UartFamily.Line(115200), UartRx.Raw(),
                     useDma: true, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1)
             ];
         }
@@ -928,60 +911,7 @@ sealed class DmaDerivedWithSupportTestBoard : DerivedBoard<IrqMainWithDmaSupport
     public override Aliases Aliases => new() { ["debug"] = "uart0" };
 }
 
-sealed class IrqMainWithZeroRxDmaSupportTestBoard : BoardDefinition
-{
-    private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
-    {
-        HseCrystalHz = 8_000_000,
-        Pll1Source = Pll1ClockSource.HseCrystal,
-        Pll1M = 4, Pll1N = 275, Pll1P = 1,
-        SystemSource = SystemClockSource.Pll1P,
-        CpuDivider = 1, AhbDivider = 2,
-        Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
-
-    public override string Name => "irq-main-zero-rx-dma-support";
-    public override IChip Chip => H723;
-    public override IClockPlan Clock => Clk;
-    public override IEnumerable<IDeviceNode> Devices =>
-    [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-            UartFamily.Line(115200), UartRx.Raw(512), useDma: false)
-    ];
-    public override Aliases Aliases => new() { ["debug"] = "uart0" };
-    public override Chosen Chosen => new() { Console = "uart0" };
-    public override FirmwareDecl Firmware => new()
-    {
-        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        AlsoSupport =
-        [
-            UartFamily.Support(Stm32H7UartNode.DriverRef, maxDevices: 1, rxBytes: 0, useDma: true)
-        ]
-    };
-}
-
-sealed class DmaDerivedWithZeroRxSupportTestBoard : DerivedBoard<IrqMainWithZeroRxDmaSupportTestBoard>
-{
-    public override string Name => "dma-derived-zero-rx-ok";
-    public override IEnumerable<IDeviceNode> Devices
-    {
-        get
-        {
-            var h7 = (PartSelection)Chip;
-            var clk = (Stm32H7ClockPlanAdapter)Clock;
-            return
-            [
-                Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10,
-                    UartFamily.Line(115200), UartRx.Raw(512),
-                    useDma: true, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1)
-            ];
-        }
-    }
-    public override Aliases Aliases => new() { ["debug"] = "uart0" };
-}
-
-sealed class PartialFillD2Sram1TestBoard : BoardDefinition
+sealed class DriverCapFingerprintTestBoard(bool supportsCpu, bool supportsDma) : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
     private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
@@ -991,25 +921,30 @@ sealed class PartialFillD2Sram1TestBoard : BoardDefinition
         CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
     });
 
-    public override string Name => "partial-d2-sram1";
+    private readonly DriverRef customDriver = new(
+        "cap_fp_uart_driver", "test,cap-fp-uart", "<cap_fp_uart.h>", "CAP_FP_UART", UartFamily.Ref,
+        ConfigSchema: new CStruct(new CType("cap_fp_uart_driver_config_t", "<cap_fp_uart.h>"), [new CField("id", new CInt(1, CIntKind.U32))]),
+        SupportsCpu: supportsCpu,
+        SupportsDma: supportsDma);
+
+    public override string Name => "cap-fp-board";
     public override IChip Chip => H723;
     public override IClockPlan Clock => Clk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
         Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-            UartFamily.Line(115200), UartRx.Raw(12288),
-            useDma: true, rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1, rxMemoryDomain: "D2_SRAM1")
+            UartFamily.Line(115200), UartRx.Raw(), useDma: true, rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1)
     ];
     public override Aliases Aliases => new() { ["debug"] = "uart0" };
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        Capacity = [UartFamily.Max(devices: 2, rxBytes: 20480)]
+        AlsoSupport = [UartFamily.Support(customDriver, maxDevices: 1, useDma: supportsDma)]
     };
 }
 
-sealed class PartialFillD2BothFallbackAxiTestBoard : BoardDefinition
+sealed class CpuOnlyDriverBadDmaAlsoSupportTestBoard : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
     private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
@@ -1018,99 +953,23 @@ sealed class PartialFillD2BothFallbackAxiTestBoard : BoardDefinition
         Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
     });
+    private static readonly DriverRef CpuOnlyDriver = new(
+        "cpu_only_also_driver", "test,cpu-only-uart", "<cpu_only_uart.h>", "CPU_ONLY_UART", UartFamily.Ref,
+        SupportsCpu: true, SupportsDma: false);
 
-    public override string Name => "partial-d2-both-axi";
+    public override string Name => "cpu-only-bad-also";
     public override IChip Chip => H723;
     public override IClockPlan Clock => Clk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
         Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-            UartFamily.Line(115200), UartRx.Raw(12288),
-            useDma: true, rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1, rxMemoryDomain: "D2_SRAM1"),
-        Stm32H7Uart.Create("uart1", H723, Clk, H723.USART2, H723.PD5, H723.PA3,
-            UartFamily.Line(115200), UartRx.Raw(12288),
-            useDma: true, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3, rxMemoryDomain: "D2_SRAM2")
-    ];
-    public override Aliases Aliases => new() { ["debug"] = "uart0", ["modbus"] = "uart1" };
-    public override Chosen Chosen => new() { Console = "uart0" };
-    public override FirmwareDecl Firmware => new()
-    {
-        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        Capacity = [UartFamily.Max(devices: 3, rxBytes: 32768)]
-    };
-}
-
-sealed class ImpossibleDmaBudgetTestBoard : BoardDefinition
-{
-    private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
-    {
-        HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
-        Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
-        CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
-
-    public override string Name => "impossible-dma-budget";
-    public override IChip Chip => H723;
-    public override IClockPlan Clock => Clk;
-    public override IEnumerable<IDeviceNode> Devices =>
-    [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-            UartFamily.Line(115200), UartRx.Raw(512), useDma: false)
+            UartFamily.Line(115200), UartRx.Raw(), useDma: false)
     ];
     public override Aliases Aliases => new() { ["debug"] = "uart0" };
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        AlsoSupport = [UartFamily.Support(Stm32H7UartNode.DriverRef, maxDevices: 1, rxBytes: 512 * 1024, useDma: true)]
-    };
-}
-
-sealed class MultiNcMasterMaskTestBoard : BoardDefinition
-{
-    private sealed class MultiNcChipWrapper(IChip inner) : IChip
-    {
-        public string Name => inner.Name;
-        public string Architecture => inner.Architecture;
-        public IReadOnlyDictionary<string, string> Identity => inner.Identity;
-        public IReadOnlyList<IProviderNode> Providers => inner.Providers;
-        public IReadOnlyList<MemoryWindow> MemoryWindows { get; } =
-        [
-            new("D3_NC",    0x38000000UL, 0x38000000UL, 16UL * 1024UL, 1UL << 4,              MemoryAccess.ReadWrite, CachePolicy.None,      32u),
-            new("D2_SRAM1", 0x30000000UL, 0x30000000UL, 16UL * 1024UL, (1UL << 2) | (1UL << 3), MemoryAccess.ReadWrite, CachePolicy.WriteBack, 32u),
-        ];
-    }
-
-    private sealed class DelegatingClockPlan(IClockPlan inner, IChip realChip) : IClockPlan
-    {
-        public ulong SystemClockHz => inner.SystemClockHz;
-        public CValue Config => inner.Config;
-        public byte[]? EncodeEarlyClockBlob() => inner.EncodeEarlyClockBlob();
-        public void Validate(ValidationContext ctx, IChip chip) => inner.Validate(ctx, realChip);
-    }
-
-    private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
-    {
-        HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
-        Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
-        CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
-
-    public override string Name => "multi-nc-master-mask";
-    public override IChip Chip => new MultiNcChipWrapper(H723);
-    public override IClockPlan Clock => new DelegatingClockPlan(Clk, H723);
-    public override IEnumerable<IDeviceNode> Devices =>
-    [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-            UartFamily.Line(115200), UartRx.Raw(512), useDma: false)
-    ];
-    public override Aliases Aliases => new() { ["debug"] = "uart0" };
-    public override Chosen Chosen => new() { Console = "uart0" };
-    public override FirmwareDecl Firmware => new()
-    {
-        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        AlsoSupport = [UartFamily.Support(Stm32H7UartNode.DriverRef, maxDevices: 1, rxBytes: 512, useDma: true)]
+        AlsoSupport = [UartFamily.Support(CpuOnlyDriver, maxDevices: 1, useDma: true)]
     };
 }

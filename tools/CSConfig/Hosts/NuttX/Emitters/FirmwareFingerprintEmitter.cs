@@ -146,6 +146,8 @@ public static class FirmwareFingerprintEmitter
             AppendStr(drv.Family.ConfigSymbol);
             AppendStr(drv.Family.DeviceType.Name);
             AppendStr(drv.Family.FamilyConfigType.Name);
+            AppendBool(drv.SupportsCpu);
+            AppendBool(drv.SupportsDma);
             AppendSchema(driverSchemas[drv]);
         }
 

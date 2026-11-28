@@ -44,6 +44,7 @@ public interface IClockPlan
     CValue Config { get; }
     SourceRef? Source => null;
     byte[]? EncodeEarlyClockBlob() => null;
+    byte[]? EncodeEarlyClockBlob(IReadOnlyList<IDeviceNode> devices) => EncodeEarlyClockBlob();
     void Validate(ValidationContext ctx, IChip chip);
 }
 

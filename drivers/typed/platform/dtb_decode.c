@@ -20,6 +20,7 @@
 #define OS_DTB_MAX_DEVICES         128u
 #define OS_DTB_MAX_FAMILIES        16u
 #define OS_DTB_MAX_STORAGE_POOLS   32u
+#define OS_DTB_MAX_MEMORY_WINDOWS  64u
 
 typedef struct fdt_view
 {
@@ -54,6 +55,8 @@ typedef struct decoded_device_slot
 typedef struct decode_ctx
 {
   const os_platform_boot_desc *boot_desc;
+  const os_memory_window *memory_windows;
+  uint32_t memory_window_count;
   uint8_t *arena_base;
   uint32_t arena_cap;
   uint32_t arena_used;
@@ -201,7 +204,7 @@ bool os_dtb_early_header_valid(const uint8_t *blob,
   return os_dtb_early_header_check(blob, max_bytes, expected_fingerprint, NULL);
 }
 
-static os_result fail_decode(decode_ctx *ctx, uint32_t code, const char *msg)
+static os_result fail_decode(decode_ctx *ctx, uint16_t code, const char *msg)
 {
   if (ctx != NULL && ctx->err_buf != NULL && ctx->err_cap > 0u)
     {
@@ -1187,13 +1190,13 @@ static os_result allocate_storage_slice(decode_ctx *ctx,
       has_domain = true;
     }
 
-  if (has_domain && bd->memory_window_count > 0u)
+  if (has_domain && ctx->memory_window_count > 0u)
     {
       bool found_win = false;
       uint32_t w;
-      for (w = 0u; w < bd->memory_window_count; w++)
+      for (w = 0u; w < ctx->memory_window_count; w++)
         {
-          const os_memory_window *win = &bd->memory_windows[w];
+          const os_memory_window *win = &ctx->memory_windows[w];
           if (win->name != NULL && ascii_ieq(win->name, req_domain))
             {
               if ((win->access & OS_MEMORY_ACCESS_RW) != OS_MEMORY_ACCESS_RW)
@@ -1670,12 +1673,27 @@ static os_result decode_struct_fields(decode_ctx *ctx,
           case OS_DTB_FIELD_REF_STORAGE:
             {
               uint8_t *slice_ptr = NULL;
-              if (!has_subnode || f->size != sizeof(uint8_t *))
+              if (f->size != sizeof(uint8_t *))
                 {
-                  return fail_decode(ctx, OS_TYPE_MISMATCH, "missing or invalid REF_STORAGE subnode");
+                  return fail_decode(ctx, OS_CONFIG_CONFLICT, "REF_STORAGE field is not pointer-sized");
                 }
-              OS_TRY(allocate_storage_slice(ctx, &subnode, &slice_ptr));
-              memcpy(dst, &slice_ptr, sizeof(uint8_t *));
+              if (has_prop)
+                {
+                  if (plen != 0u)
+                    {
+                      return fail_decode(ctx, OS_TYPE_MISMATCH, "REF_STORAGE property must be empty");
+                    }
+                  memcpy(dst, &slice_ptr, sizeof(uint8_t *));
+                }
+              else if (has_subnode)
+                {
+                  OS_TRY(allocate_storage_slice(ctx, &subnode, &slice_ptr));
+                  memcpy(dst, &slice_ptr, sizeof(uint8_t *));
+                }
+              else
+                {
+                  return fail_decode(ctx, OS_TYPE_MISMATCH, "missing or invalid REF_STORAGE field");
+                }
               break;
             }
 
@@ -1842,6 +1860,222 @@ static os_result decode_optional_or_struct_node(decode_ctx *ctx,
   }
 }
 
+static os_result decode_memory_windows_node(decode_ctx *ctx,
+                                            const fdt_node_ref *root,
+                                            os_dtb_decoded_meta *out_meta)
+{
+  fdt_node_ref mw_node;
+  uint32_t win_count = 0u;
+  uint32_t prop_cursor = 0u;
+  const char *pname = NULL;
+  os_memory_window *wins;
+  uint32_t w;
+
+  ctx->memory_windows = ctx->boot_desc->memory_windows;
+  ctx->memory_window_count = ctx->boot_desc->memory_window_count;
+  if (out_meta != NULL)
+    {
+      out_meta->memory_windows = ctx->memory_windows;
+      out_meta->memory_window_count = ctx->memory_window_count;
+    }
+
+  if (fdt_get_prop(root, "memory-windows", NULL, NULL))
+    {
+      return fail_decode(ctx, OS_TYPE_MISMATCH,
+                         "/memory-windows must be a subnode");
+    }
+
+  if (!fdt_find_child(root, "memory-windows", &mw_node))
+    {
+      return OS_RESULT_OK;
+    }
+
+  while (fdt_next_prop(&mw_node, &prop_cursor, &pname, NULL, NULL))
+    {
+      if (strcmp(pname, "count") != 0)
+        {
+          return fail_decode(ctx, OS_TYPE_MISMATCH,
+                             "unexpected property in /memory-windows");
+        }
+    }
+
+  if (!fdt_read_u32_prop(&mw_node, "count", &win_count))
+    {
+      return fail_decode(ctx, OS_INVALID_ARGUMENT,
+                         "missing or invalid /memory-windows count");
+    }
+
+  if (win_count > OS_DTB_MAX_MEMORY_WINDOWS ||
+      fdt_count_children(&mw_node) != win_count)
+    {
+      return fail_decode(ctx,
+                         win_count > OS_DTB_MAX_MEMORY_WINDOWS
+                           ? OS_NO_MEMORY
+                           : OS_INVALID_ARGUMENT,
+                         "/memory-windows count mismatch");
+    }
+
+  if (win_count == 0u)
+    {
+      ctx->memory_windows = NULL;
+      ctx->memory_window_count = 0u;
+      if (out_meta != NULL)
+        {
+          out_meta->memory_windows = NULL;
+          out_meta->memory_window_count = 0u;
+        }
+      return OS_RESULT_OK;
+    }
+
+  wins = (os_memory_window *)arena_alloc(
+      ctx,
+      (size_t)win_count * sizeof(os_memory_window),
+      _Alignof(os_memory_window));
+  if (wins == NULL)
+    {
+      return fail_decode(ctx, OS_NO_MEMORY,
+                         "config_arena exhausted on /memory-windows");
+    }
+
+  for (w = 0u; w < win_count; w++)
+    {
+      char item_key[24];
+      fdt_node_ref witem;
+      uint32_t wprop_cursor = 0u;
+      const char *wpname = NULL;
+      const char *raw_name = NULL;
+      const char *dup_name;
+      uint64_t cpu_u64 = 0u;
+      uint64_t dma_u64 = 0u;
+      uint64_t size_u64 = 0u;
+      uint64_t master_mask = 0u;
+      uint32_t access = 0u;
+      uint32_t cache_policy = 0u;
+      uint32_t cache_line = 0u;
+      uint64_t cur_end;
+      uint32_t prev;
+
+      snprintf(item_key, sizeof(item_key), "item-%u", (unsigned)w);
+      if (!fdt_find_child(&mw_node, item_key, &witem) ||
+          fdt_count_children(&witem) != 0u)
+        {
+          return fail_decode(ctx, OS_INVALID_ARGUMENT,
+                             "missing or invalid /memory-windows item-i");
+        }
+
+      while (fdt_next_prop(&witem, &wprop_cursor, &wpname, NULL, NULL))
+        {
+          if (strcmp(wpname, "name") != 0 &&
+              strcmp(wpname, "cpu-base") != 0 &&
+              strcmp(wpname, "dma-base") != 0 &&
+              strcmp(wpname, "size") != 0 &&
+              strcmp(wpname, "master-mask") != 0 &&
+              strcmp(wpname, "access") != 0 &&
+              strcmp(wpname, "cache-policy") != 0 &&
+              strcmp(wpname, "cache-line-bytes") != 0)
+            {
+              return fail_decode(ctx, OS_TYPE_MISMATCH,
+                                 "unexpected property in /memory-windows item");
+            }
+        }
+
+      if (!fdt_read_str_prop(&witem, "name", &raw_name) ||
+          raw_name[0] == '\0' ||
+          !fdt_read_u64_prop(&witem, "cpu-base", &cpu_u64) ||
+          !fdt_read_u64_prop(&witem, "dma-base", &dma_u64) ||
+          !fdt_read_u64_prop(&witem, "size", &size_u64) ||
+          !fdt_read_u64_prop(&witem, "master-mask", &master_mask) ||
+          !fdt_read_u32_prop(&witem, "access", &access) ||
+          !fdt_read_u32_prop(&witem, "cache-policy", &cache_policy) ||
+          !fdt_read_u32_prop(&witem, "cache-line-bytes", &cache_line))
+        {
+          return fail_decode(ctx, OS_TYPE_MISMATCH,
+                             "malformed /memory-windows item properties");
+        }
+
+      if (size_u64 == 0u ||
+          size_u64 > (uint64_t)SIZE_MAX ||
+          cpu_u64 > (uint64_t)UINTPTR_MAX ||
+          (size_u64 - 1u) > (uint64_t)UINTPTR_MAX - cpu_u64 ||
+          dma_u64 > (uint64_t)UINTPTR_MAX ||
+          (size_u64 - 1u) > (uint64_t)UINTPTR_MAX - dma_u64 ||
+          access == 0u ||
+          (access & ~(uint32_t)(OS_MEMORY_ACCESS_RW | OS_MEMORY_ACCESS_EXECUTE)) != 0u ||
+          (cache_policy != OS_CACHE_POLICY_NONE &&
+           cache_policy != OS_CACHE_POLICY_WRITE_THROUGH &&
+           cache_policy != OS_CACHE_POLICY_WRITE_BACK) ||
+          cache_line > UINT16_MAX)
+        {
+          return fail_decode(ctx, OS_INVALID_ARGUMENT,
+                             "/memory-windows item out of bounds");
+        }
+
+      if (cache_policy != OS_CACHE_POLICY_NONE)
+        {
+          if (cache_line == 0u || (cache_line & (cache_line - 1u)) != 0u)
+            {
+              return fail_decode(ctx, OS_ALIGNMENT_ERROR,
+                                 "/memory-windows cached window requires power-of-2 cache-line-bytes");
+            }
+          if (size_u64 > (uint64_t)UINTPTR_MAX - cpu_u64 ||
+              (cpu_u64 + size_u64) >
+                (uint64_t)UINTPTR_MAX - ((uint64_t)cache_line - 1u))
+            {
+              return fail_decode(ctx, OS_CONFIG_CONFLICT,
+                                 "/memory-windows cached window overflows cache-line alignment");
+            }
+        }
+      else if (cache_line != 0u && (cache_line & (cache_line - 1u)) != 0u)
+        {
+          return fail_decode(ctx, OS_ALIGNMENT_ERROR,
+                             "/memory-windows cache-line-bytes is not power-of-2");
+        }
+
+      cur_end = cpu_u64 + (size_u64 - 1u);
+      for (prev = 0u; prev < w; prev++)
+        {
+          uint64_t prev_start = (uint64_t)wins[prev].cpu_base;
+          uint64_t prev_end = prev_start + ((uint64_t)wins[prev].size - 1u);
+          if (ascii_ieq(wins[prev].name, raw_name))
+            {
+              return fail_decode(ctx, OS_CONFIG_CONFLICT,
+                                 "duplicate /memory-windows name");
+            }
+          if (prev_start <= cur_end && cpu_u64 <= prev_end)
+            {
+              return fail_decode(ctx, OS_CONFIG_CONFLICT,
+                                 "overlapping /memory-windows CPU address ranges");
+            }
+        }
+
+      dup_name = arena_strdup(ctx, raw_name);
+      if (dup_name == NULL)
+        {
+          return fail_decode(ctx, OS_NO_MEMORY,
+                             "config_arena exhausted copying memory window name");
+        }
+
+      wins[w].name = dup_name;
+      wins[w].cpu_base = (uintptr_t)cpu_u64;
+      wins[w].dma_base = (uintptr_t)dma_u64;
+      wins[w].size = (size_t)size_u64;
+      wins[w].master_mask = master_mask;
+      wins[w].access = (uint8_t)access;
+      wins[w].cache_policy = (uint8_t)cache_policy;
+      wins[w].cache_line_bytes = (uint16_t)cache_line;
+    }
+
+  ctx->memory_windows = wins;
+  ctx->memory_window_count = win_count;
+  if (out_meta != NULL)
+    {
+      out_meta->memory_windows = wins;
+      out_meta->memory_window_count = win_count;
+    }
+
+  return OS_RESULT_OK;
+}
+
 os_result os_dtb_decode_into_pools(const uint8_t *blob,
                                    uint32_t blob_bytes,
                                    const os_platform_boot_desc *boot_desc,
@@ -1954,6 +2188,9 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
           out_meta->system_clock_hz = sysclk_hz;
         }
     }
+
+  /* 0. Decode optional /memory-windows */
+  OS_TRY(decode_memory_windows_node(&ctx, &root, out_meta));
 
   /* 1. Decode /providers */
   if (!fdt_find_child(&root, "providers", &providers_node) ||

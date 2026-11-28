@@ -3,6 +3,7 @@
 
 #include <nuttx/typed/backend/uart.h>
 #include <nuttx/typed/backend/uart_storage.h>
+#include <nuttx/typed/dma.h>
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/uart.h>
 #include <string.h>
@@ -11,6 +12,7 @@ typedef struct uart_sync_priv
 {
   spinlock_t lock;
   sem_t tx_serial_sem;
+  sem_t cfg_serial_sem;
   sem_t rx_sem;
   sem_t tx_done_sem;
   sem_t close_quiesce_sem;
@@ -27,7 +29,7 @@ static spinlock_t g_uart_list_lock = SP_UNLOCKED;
 static os_uart_port *g_uart_ports_head;
 static uint16_t g_next_uart_slot;
 
-static inline os_result uart_res(uint32_t code)
+static inline os_result uart_res(uint16_t code)
 {
   return os_typed_res(code, OS_DOMAIN_UART, 0u, 0u);
 }
@@ -66,9 +68,77 @@ static bool valid_line_config(const os_uart_line *line)
   return true;
 }
 
-static void sync_rx_ring_locked(os_uart_port *port, bool *out_new_data, bool *out_overflow)
+static void append_cpu_rx_locked(os_uart_port *port,
+                                 const uint8_t *src,
+                                 uint32_t len,
+                                 bool *out_overflow)
 {
-  uint32_t ring_bytes = port->config.rx_ring_bytes;
+  uint8_t *ring = port->config.rx_ring;
+  uint32_t cap = port->config.rx_ring_bytes;
+  uint32_t pre_drop = 0u;
+  uint32_t keep = len;
+  uint32_t first;
+  uint32_t free_space;
+
+  if (out_overflow != NULL)
+    {
+      *out_overflow = false;
+    }
+
+  if (len == 0u || ring == NULL || cap == 0u)
+    {
+      return;
+    }
+
+  if (keep > cap)
+    {
+      pre_drop = keep - cap;
+      src += pre_drop;
+      keep = cap;
+    }
+
+  first = cap - port->rx_write_idx;
+  if (keep <= first)
+    {
+      memcpy(ring + port->rx_write_idx, src, keep);
+    }
+  else
+    {
+      memcpy(ring + port->rx_write_idx, src, first);
+      memcpy(ring, src + first, keep - first);
+    }
+
+  port->rx_write_idx = (port->rx_write_idx + keep) % cap;
+  free_space = cap - port->rx_unread_bytes;
+
+  if (pre_drop > 0u || keep > free_space)
+    {
+      uint32_t ring_over = keep > free_space ? (keep - free_space) : 0u;
+      uint32_t total_over = pre_drop + ring_over;
+      port->rx_dropped += total_over;
+      port->rx_pending_dropped += total_over;
+      port->rx_pending_flags |= OS_UART_RX_DROPPED;
+      port->rx_unread_bytes = cap;
+      port->rx_read_idx = port->rx_write_idx;
+      port->rx_overrun_seq++;
+      if (out_overflow != NULL)
+        {
+          *out_overflow = true;
+        }
+    }
+  else
+    {
+      port->rx_unread_bytes += keep;
+    }
+}
+
+/* Sub-microsecond integer-only circular DMA progress sync under spinlock */
+static void sync_dma_rx_progress_locked(os_uart_port *port,
+                                        bool *out_new_data,
+                                        bool *out_overflow)
+{
+  uint32_t ring_bytes;
+  uint32_t old_hw;
   uint32_t cur_hw;
   uint32_t delta;
 
@@ -81,29 +151,33 @@ static void sync_rx_ring_locked(os_uart_port *port, bool *out_new_data, bool *ou
       *out_overflow = false;
     }
 
-  if (!port->rx_active || ring_bytes == 0u ||
+  if (!port->rx_active || !port->rx_use_dma ||
+      port->config.rx_ring == NULL || port->config.rx_ring_bytes == 0u ||
       port->hw == NULL || port->hw->ops == NULL ||
       port->hw->ops->rx_write_index == NULL)
     {
       return;
     }
 
+  ring_bytes = port->config.rx_ring_bytes;
+  old_hw = port->rx_prev_hw_idx;
   cur_hw = port->hw->ops->rx_write_index(port->hw) % ring_bytes;
-  if (cur_hw == port->rx_prev_hw_idx)
+  if (cur_hw == old_hw)
     {
       return;
     }
 
-  if (cur_hw >= port->rx_prev_hw_idx)
+  if (cur_hw >= old_hw)
     {
-      delta = cur_hw - port->rx_prev_hw_idx;
+      delta = cur_hw - old_hw;
     }
   else
     {
-      delta = (ring_bytes - port->rx_prev_hw_idx) + cur_hw;
+      delta = (ring_bytes - old_hw) + cur_hw;
     }
 
   port->rx_prev_hw_idx = cur_hw;
+  port->rx_write_idx = cur_hw;
   if (out_new_data != NULL && delta > 0u)
     {
       *out_new_data = true;
@@ -117,6 +191,7 @@ static void sync_rx_ring_locked(os_uart_port *port, bool *out_new_data, bool *ou
       port->rx_pending_flags |= OS_UART_RX_DROPPED;
       port->rx_unread_bytes = ring_bytes;
       port->rx_read_idx = cur_hw;
+      port->rx_overrun_seq++;
       if (out_overflow != NULL)
         {
           *out_overflow = true;
@@ -128,13 +203,17 @@ static void sync_rx_ring_locked(os_uart_port *port, bool *out_new_data, bool *ou
     }
 }
 
-static bool delimited_ready_locked(const os_uart_port *port)
+static bool delimited_ready_unlocked(const uint8_t *ring,
+                                     uint32_t ring_bytes,
+                                     uint32_t read_idx,
+                                     uint32_t unread,
+                                     os_uart_delimiter delim,
+                                     uint32_t max_pkt,
+                                     bool discard_until_delim,
+                                     uint8_t prev_delim_cr,
+                                     uint8_t data_mask,
+                                     bool use_dma)
 {
-  const uint8_t *ring = port->config.rx_ring;
-  uint32_t ring_bytes = port->config.rx_ring_bytes;
-  uint32_t unread = port->rx_unread_bytes;
-  os_uart_delimiter delim = port->config.delimiter;
-  uint32_t max_pkt = port->config.max_packet_bytes;
   uint32_t i;
 
   if (unread == 0u || ring == NULL || ring_bytes == 0u)
@@ -147,9 +226,14 @@ static bool delimited_ready_locked(const os_uart_port *port)
       return true;
     }
 
+  if (use_dma)
+    {
+      os_dma_invalidate_circular_range(ring, ring_bytes, read_idx, unread);
+    }
+
   for (i = 0u; i < unread; i++)
     {
-      uint8_t b = ring[(port->rx_read_idx + i) % ring_bytes];
+      uint8_t b = (uint8_t)(ring[(read_idx + i) % ring_bytes] & data_mask);
       if (delim == OS_UART_DELIMITER_CR && b == '\r')
         {
           return true;
@@ -160,15 +244,19 @@ static bool delimited_ready_locked(const os_uart_port *port)
         }
       if (delim == OS_UART_DELIMITER_CRLF)
         {
-          if (i == 0u && port->discard_until_delim &&
-              port->prev_delim_cr != 0u && b == '\n')
+          if (i == 0u && discard_until_delim &&
+              prev_delim_cr != 0u && b == '\n')
             {
               return true;
             }
-          if (i + 1u < unread && b == '\r' &&
-              ring[(port->rx_read_idx + i + 1u) % ring_bytes] == '\n')
+          if (i + 1u < unread && b == '\r')
             {
-              return true;
+              uint8_t b_next =
+                (uint8_t)(ring[(read_idx + i + 1u) % ring_bytes] & data_mask);
+              if (b_next == '\n')
+                {
+                  return true;
+                }
             }
         }
     }
@@ -316,6 +404,7 @@ void os_uart_family_reset(void)
       if (cur->initialized)
         {
           (void)nxsem_destroy(&priv->tx_serial_sem);
+          (void)nxsem_destroy(&priv->cfg_serial_sem);
           (void)nxsem_destroy(&priv->rx_sem);
           (void)nxsem_destroy(&priv->tx_done_sem);
           (void)nxsem_destroy(&priv->close_quiesce_sem);
@@ -334,32 +423,84 @@ os_uart_port *os_uart_backend_register(const os_device_desc *dev,
   os_uart_dev *udev;
   os_uart_port *port;
   const os_uart_family_config_t *fcfg;
+  const os_uart_backend_ops *ops;
   uart_sync_priv *priv;
   irqstate_t flags;
 
   if (dev == NULL || dev->runtime == NULL || dev->family_config == NULL ||
-      dev->family != OS_FAMILY_UART || hw == NULL || hw->ops == NULL ||
-      hw->ops->configure == NULL || hw->ops->rx_start == NULL ||
-      hw->ops->rx_write_index == NULL || hw->ops->rx_stop == NULL ||
-      hw->ops->tx_start == NULL || hw->ops->tx_stop == NULL ||
-      hw->ops->shutdown == NULL)
+       dev->family != OS_FAMILY_UART || hw == NULL || hw->ops == NULL)
+    {
+      return NULL;
+    }
+
+  ops = hw->ops;
+  if (ops->configure == NULL || ops->shutdown == NULL)
+    {
+      return NULL;
+    }
+
+  if (ops->tx_cpu == NULL && ops->tx_dma == NULL &&
+      ops->rx_start_cpu == NULL && ops->rx_start_dma == NULL)
     {
       return NULL;
     }
 
   fcfg = (const os_uart_family_config_t *)(uintptr_t)dev->family_config;
-  if (!valid_line_config(&fcfg->initial_line) ||
-      fcfg->rx_ring == NULL || fcfg->rx_ring_bytes == 0u)
+  if (!valid_line_config(&fcfg->initial_line))
     {
       return NULL;
     }
 
-  if (fcfg->rx_mode == OS_UART_RX_DELIMITED &&
-      fcfg->delimiter != OS_UART_DELIMITER_CR &&
-      fcfg->delimiter != OS_UART_DELIMITER_LF &&
-      fcfg->delimiter != OS_UART_DELIMITER_CRLF)
+  if ((fcfg->rx_ring_bytes > 0u && fcfg->rx_ring == NULL) ||
+      (fcfg->rx_ring_bytes == 0u && fcfg->rx_ring != NULL))
     {
       return NULL;
+    }
+
+  if (fcfg->rx_ring_bytes == 0u && fcfg->dma.use_rx_dma)
+    {
+      return NULL;
+    }
+
+  /* Enforce backend slot compatibility with configured DMA / CPU planes */
+  if (fcfg->dma.use_tx_dma)
+    {
+      if (ops->tx_dma == NULL || ops->tx_abort == NULL)
+        {
+          return NULL;
+        }
+    }
+  else if (ops->tx_cpu != NULL && ops->tx_abort == NULL)
+    {
+      return NULL;
+    }
+
+  if (fcfg->rx_ring_bytes > 0u)
+    {
+      if (fcfg->dma.use_rx_dma)
+        {
+          if (ops->rx_start_dma == NULL ||
+              ops->rx_write_index == NULL ||
+              ops->rx_stop == NULL)
+            {
+              return NULL;
+            }
+        }
+      else if (ops->rx_start_cpu == NULL || ops->rx_stop == NULL)
+        {
+          return NULL;
+        }
+    }
+
+  if (fcfg->rx_mode == OS_UART_RX_DELIMITED)
+    {
+      if (fcfg->rx_ring_bytes == 0u ||
+          (fcfg->delimiter != OS_UART_DELIMITER_CR &&
+           fcfg->delimiter != OS_UART_DELIMITER_LF &&
+           fcfg->delimiter != OS_UART_DELIMITER_CRLF))
+        {
+          return NULL;
+        }
     }
 
   udev = (os_uart_dev *)(uintptr_t)dev->runtime;
@@ -374,14 +515,21 @@ os_uart_port *os_uart_backend_register(const os_device_desc *dev,
         {
           return NULL;
         }
+      if (nxsem_init(&priv->cfg_serial_sem, 0, 1) != 0)
+        {
+          (void)nxsem_destroy(&priv->tx_serial_sem);
+          return NULL;
+        }
       if (nxsem_init(&priv->rx_sem, 0, 0) != 0)
         {
+          (void)nxsem_destroy(&priv->cfg_serial_sem);
           (void)nxsem_destroy(&priv->tx_serial_sem);
           return NULL;
         }
       if (nxsem_init(&priv->tx_done_sem, 0, 0) != 0)
         {
           (void)nxsem_destroy(&priv->rx_sem);
+          (void)nxsem_destroy(&priv->cfg_serial_sem);
           (void)nxsem_destroy(&priv->tx_serial_sem);
           return NULL;
         }
@@ -389,6 +537,7 @@ os_uart_port *os_uart_backend_register(const os_device_desc *dev,
         {
           (void)nxsem_destroy(&priv->tx_done_sem);
           (void)nxsem_destroy(&priv->rx_sem);
+          (void)nxsem_destroy(&priv->cfg_serial_sem);
           (void)nxsem_destroy(&priv->tx_serial_sem);
           return NULL;
         }
@@ -443,11 +592,162 @@ uint32_t os_uart_backend_rx_free_space(const os_uart_port *port)
 
   priv = (uart_sync_priv *)(uintptr_t)port->sync_storage;
   flags = spin_lock_irqsave(&priv->lock);
+  if (!port->rx_active || port->config.rx_ring_bytes == 0u)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return 0u;
+    }
   unread = port->rx_unread_bytes;
   cap = port->config.rx_ring_bytes;
   spin_unlock_irqrestore(&priv->lock, flags);
 
   return unread >= cap ? 0u : (cap - unread);
+}
+
+static void dispatch_rx_notifications(os_uart_port *port,
+                                      bool new_data,
+                                      bool overflow,
+                                      uint32_t rx_flags)
+{
+  uart_sync_priv *priv = port_priv(port);
+  irqstate_t flags;
+  uint32_t ev = 0u;
+  bool wake_reader = false;
+  bool need_delim_listener_check = false;
+  const uint8_t *snap_ring = NULL;
+  uint32_t snap_ring_bytes = 0u;
+  uint32_t snap_read_idx = 0u;
+  uint32_t snap_unread = 0u;
+  os_uart_delimiter snap_delim = OS_UART_DELIMITER_NONE;
+  uint32_t snap_max_pkt = 0u;
+  bool snap_discard = false;
+  uint8_t snap_prev_cr = 0u;
+  uint8_t snap_mask = 0xFFu;
+  bool snap_use_dma = false;
+
+  flags = spin_lock_irqsave(&priv->lock);
+  if (!port->open || port->closing || (!port->rx_active && !port->rx_starting))
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return;
+    }
+
+  if ((rx_flags & OS_UART_RX_ERROR) != 0u)
+    {
+      port->error_count++;
+      port->rx_pending_flags |= OS_UART_RX_ERROR;
+      ev |= OS_UART_EV_ERROR;
+    }
+  if ((rx_flags & OS_UART_RX_DROPPED) != 0u)
+    {
+      port->rx_pending_flags |= OS_UART_RX_DROPPED;
+      ev |= OS_UART_EV_ERROR;
+    }
+  if (overflow)
+    {
+      ev |= OS_UART_EV_ERROR;
+    }
+  if ((rx_flags & OS_UART_RX_IDLE_END) != 0u && port->rx_unread_bytes > 0u)
+    {
+      port->rx_pending_flags |= OS_UART_RX_IDLE_END;
+    }
+
+  if (port->config.rx_mode == OS_UART_RX_RAW)
+    {
+      if (new_data || port->rx_unread_bytes > 0u)
+        {
+          ev |= OS_UART_EV_RX_READY;
+          if (port->reader_waiting)
+            {
+              port->reader_waiting = false;
+              wake_reader = true;
+            }
+        }
+      else if ((ev & OS_UART_EV_ERROR) != 0u && port->reader_waiting)
+        {
+          port->reader_waiting = false;
+          wake_reader = true;
+        }
+    }
+  else
+    {
+      /* Delimited mode: wake any waiting reader thread so it scans outside
+       * spinlock; only snapshot for listener check if listener wants RX_READY.
+       */
+      if ((new_data || port->rx_unread_bytes > 0u || (ev & OS_UART_EV_ERROR) != 0u) &&
+          port->reader_waiting)
+        {
+          port->reader_waiting = false;
+          wake_reader = true;
+        }
+
+      if (port->rx_unread_bytes > 0u &&
+          port->listener != NULL &&
+          (port->listener_mask & OS_UART_EV_RX_READY) != 0u)
+        {
+          need_delim_listener_check = true;
+          snap_ring = port->config.rx_ring;
+          snap_ring_bytes = port->config.rx_ring_bytes;
+          snap_read_idx = port->rx_read_idx;
+          snap_unread = port->rx_unread_bytes;
+          snap_delim = port->config.delimiter;
+          snap_max_pkt = port->config.max_packet_bytes;
+          snap_discard = port->discard_until_delim;
+          snap_prev_cr = port->prev_delim_cr;
+          snap_mask = port->actual_line.data_bits == 7u ? 0x7Fu : 0xFFu;
+          snap_use_dma = port->rx_use_dma;
+        }
+    }
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  if (need_delim_listener_check &&
+      delimited_ready_unlocked(snap_ring, snap_ring_bytes, snap_read_idx,
+                               snap_unread, snap_delim, snap_max_pkt,
+                               snap_discard, snap_prev_cr, snap_mask,
+                               snap_use_dma))
+    {
+      ev |= OS_UART_EV_RX_READY;
+    }
+
+  if (wake_reader)
+    {
+      (void)nxsem_post(&priv->rx_sem);
+    }
+
+  invoke_listener_unlocked(port, ev);
+}
+
+void os_uart_backend_rx_push(os_uart_port *port,
+                             const uint8_t *data,
+                             uint32_t len,
+                             uint32_t rx_flags)
+{
+  uart_sync_priv *priv;
+  irqstate_t flags;
+  bool overflow = false;
+  bool active = false;
+
+  if (port == NULL || !port->initialized)
+    {
+      return;
+    }
+
+  priv = port_priv(port);
+  flags = spin_lock_irqsave(&priv->lock);
+  if (port->open && !port->closing && (port->rx_active || port->rx_starting))
+    {
+      active = true;
+      if (data != NULL && len > 0u)
+        {
+          append_cpu_rx_locked(port, data, len, &overflow);
+        }
+    }
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  if (active)
+    {
+      dispatch_rx_notifications(port, len > 0u, overflow, rx_flags);
+    }
 }
 
 void os_uart_backend_rx_event(os_uart_port *port, uint32_t rx_flags)
@@ -456,8 +756,7 @@ void os_uart_backend_rx_event(os_uart_port *port, uint32_t rx_flags)
   irqstate_t flags;
   bool new_data = false;
   bool overflow = false;
-  bool wake_reader = false;
-  uint32_t ev = 0u;
+  bool active = false;
 
   if (port == NULL || !port->initialized)
     {
@@ -468,51 +767,48 @@ void os_uart_backend_rx_event(os_uart_port *port, uint32_t rx_flags)
   flags = spin_lock_irqsave(&priv->lock);
   if (port->open && !port->closing)
     {
-      sync_rx_ring_locked(port, &new_data, &overflow);
+      if (port->rx_active)
+        {
+          active = true;
+          sync_dma_rx_progress_locked(port, &new_data, &overflow);
+        }
+      else if (port->rx_starting)
+        {
+          active = true;
+        }
+    }
+  spin_unlock_irqrestore(&priv->lock, flags);
 
-      if ((rx_flags & OS_UART_RX_ERROR) != 0u)
-        {
-          port->error_count++;
-          port->rx_pending_flags |= OS_UART_RX_ERROR;
-          ev |= OS_UART_EV_ERROR;
-        }
-      if ((rx_flags & OS_UART_RX_DROPPED) != 0u)
-        {
-          port->rx_pending_flags |= OS_UART_RX_DROPPED;
-          ev |= OS_UART_EV_ERROR;
-        }
-      if (overflow)
-        {
-          ev |= OS_UART_EV_ERROR;
-        }
-      if ((rx_flags & OS_UART_RX_IDLE_END) != 0u && port->rx_unread_bytes > 0u)
-        {
-          port->rx_pending_flags |= OS_UART_RX_IDLE_END;
-        }
+  if (active)
+    {
+      dispatch_rx_notifications(port, new_data, overflow, rx_flags);
+    }
+}
 
-      if (port->config.rx_mode == OS_UART_RX_DELIMITED)
+void os_uart_backend_rx_drop(os_uart_port *port, uint32_t dropped_bytes)
+{
+  uart_sync_priv *priv;
+  irqstate_t flags;
+  bool wake_reader = false;
+  bool active = false;
+
+  if (port == NULL || !port->initialized || dropped_bytes == 0u)
+    {
+      return;
+    }
+
+  priv = port_priv(port);
+  flags = spin_lock_irqsave(&priv->lock);
+  if (port->open && !port->closing && (port->rx_active || port->rx_starting))
+    {
+      active = true;
+      port->rx_dropped += dropped_bytes;
+      port->rx_pending_dropped += dropped_bytes;
+      port->rx_pending_flags |= OS_UART_RX_DROPPED;
+      if (port->reader_waiting)
         {
-          if (delimited_ready_locked(port))
-            {
-              ev |= OS_UART_EV_RX_READY;
-              wake_reader = true;
-            }
-          else if ((ev & OS_UART_EV_ERROR) != 0u)
-            {
-              wake_reader = true;
-            }
-        }
-      else
-        {
-          if (new_data || port->rx_unread_bytes > 0u)
-            {
-              ev |= OS_UART_EV_RX_READY;
-              wake_reader = true;
-            }
-          else if ((ev & OS_UART_EV_ERROR) != 0u)
-            {
-              wake_reader = true;
-            }
+          port->reader_waiting = false;
+          wake_reader = true;
         }
     }
   spin_unlock_irqrestore(&priv->lock, flags);
@@ -522,39 +818,173 @@ void os_uart_backend_rx_event(os_uart_port *port, uint32_t rx_flags)
       (void)nxsem_post(&priv->rx_sem);
     }
 
-  invoke_listener_unlocked(port, ev);
+  if (active)
+    {
+      invoke_listener_unlocked(port, OS_UART_EV_ERROR);
+    }
 }
 
-void os_uart_backend_rx_drop(os_uart_port *port, uint32_t dropped_bytes)
+static void advance_dma_tx_steps(os_uart_port *port)
+{
+  uart_sync_priv *priv = port_priv(port);
+  irqstate_t flags;
+  bool notify = false;
+  os_result err_snapshot = OS_RESULT_OK;
+
+  flags = spin_lock_irqsave(&priv->lock);
+  for (; ; )
+    {
+      if (!port->open || !port->tx_active)
+        {
+          spin_unlock_irqrestore(&priv->lock, flags);
+          return;
+        }
+
+      (void)os_dma_stream_complete_step(&port->tx_stream,
+                                        port->tx_seg.length, true);
+      port->tx_sent_done += port->tx_seg.length;
+
+      if (port->tx_sent_done < port->tx_total_req &&
+          !port->closing &&
+          port->abort_seq == port->tx_abort_seq)
+        {
+          os_result step_res;
+          memset(&port->tx_seg, 0, sizeof(port->tx_seg));
+          step_res = os_dma_stream_next(&port->tx_stream, &port->tx_seg);
+          if (step_res.code == OS_OK && port->tx_seg.length > 0u)
+            {
+              uintptr_t bus_addr = port->tx_seg.bus_addr;
+              uint32_t step_len = port->tx_seg.length;
+              bool is_last =
+                (port->tx_sent_done + step_len >= port->tx_total_req);
+
+              port->tx_launching_step = true;
+              port->tx_pending_step_done = false;
+              port->tx_pending_step_error = false;
+              port->tx_pending_err_sent = 0u;
+              spin_unlock_irqrestore(&priv->lock, flags);
+
+              step_res = port->hw->ops->tx_dma(port->hw, bus_addr,
+                                               step_len, is_last);
+
+              flags = spin_lock_irqsave(&priv->lock);
+              port->tx_launching_step = false;
+              if (!port->open || !port->tx_active)
+                {
+                  spin_unlock_irqrestore(&priv->lock, flags);
+                  return;
+                }
+
+              if (step_res.code == OS_OK)
+                {
+                  if (port->tx_pending_step_error)
+                    {
+                      uint32_t partial = port->tx_pending_err_sent;
+                      if (partial > step_len)
+                        {
+                          partial = step_len;
+                        }
+                      port->tx_pending_step_error = false;
+                      port->tx_sent_done += partial;
+                      port->error_count++;
+                      port->tx_err = uart_res(OS_IO_ERROR);
+                      err_snapshot = port->tx_err;
+                      os_dma_stream_close(&port->tx_stream);
+                      port->tx_active = false;
+                      port->tx_done_flag = true;
+                      notify = true;
+                      break;
+                    }
+                  if (port->tx_pending_step_done)
+                    {
+                      port->tx_pending_step_done = false;
+                      continue;
+                    }
+                  spin_unlock_irqrestore(&priv->lock, flags);
+                  return;
+                }
+            }
+
+          port->tx_err = step_res.code != OS_OK ?
+                         step_res : uart_res(OS_IO_ERROR);
+          err_snapshot = port->tx_err;
+          os_dma_stream_close(&port->tx_stream);
+          port->tx_active = false;
+          port->tx_done_flag = true;
+          notify = true;
+          break;
+        }
+      else
+        {
+          err_snapshot = port->tx_err;
+          os_dma_stream_close(&port->tx_stream);
+          port->tx_active = false;
+          port->tx_done_flag = true;
+          notify = true;
+          break;
+        }
+    }
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  if (notify)
+    {
+      (void)nxsem_post(&priv->tx_done_sem);
+      if (err_snapshot.code == OS_OK)
+        {
+          invoke_listener_unlocked(port, OS_UART_EV_TX_DONE);
+        }
+      else
+        {
+          invoke_listener_unlocked(port, OS_UART_EV_ERROR);
+        }
+    }
+}
+
+void os_uart_backend_tx_done(os_uart_port *port)
 {
   uart_sync_priv *priv;
   irqstate_t flags;
-  bool should_notify = false;
+  bool notify_cpu = false;
 
-  if (port == NULL || !port->initialized || dropped_bytes == 0u)
+  if (port == NULL || !port->initialized)
     {
       return;
     }
 
   priv = port_priv(port);
   flags = spin_lock_irqsave(&priv->lock);
-  if (port->open && !port->closing)
+  if (port->open && port->tx_active)
     {
-      port->rx_dropped += dropped_bytes;
-      port->rx_pending_dropped += dropped_bytes;
-      port->rx_pending_flags |= OS_UART_RX_DROPPED;
-      should_notify = true;
+      if (port->tx_use_dma)
+        {
+          if (port->tx_launching_step)
+            {
+              port->tx_pending_step_done = true;
+              spin_unlock_irqrestore(&priv->lock, flags);
+              return;
+            }
+          spin_unlock_irqrestore(&priv->lock, flags);
+          advance_dma_tx_steps(port);
+          return;
+        }
+      else
+        {
+          port->tx_sent_done = port->tx_total_req;
+          port->tx_active = false;
+          port->tx_done_flag = true;
+          notify_cpu = true;
+        }
     }
   spin_unlock_irqrestore(&priv->lock, flags);
 
-  if (should_notify)
+  if (notify_cpu)
     {
-      (void)nxsem_post(&priv->rx_sem);
-      invoke_listener_unlocked(port, OS_UART_EV_ERROR);
+      (void)nxsem_post(&priv->tx_done_sem);
+      invoke_listener_unlocked(port, OS_UART_EV_TX_DONE);
     }
 }
 
-void os_uart_backend_tx_done(os_uart_port *port)
+void os_uart_backend_tx_error(os_uart_port *port, uint32_t sent_bytes)
 {
   uart_sync_priv *priv;
   irqstate_t flags;
@@ -569,6 +999,32 @@ void os_uart_backend_tx_done(os_uart_port *port)
   flags = spin_lock_irqsave(&priv->lock);
   if (port->open && port->tx_active)
     {
+      if (port->tx_use_dma && port->tx_launching_step)
+        {
+          port->tx_pending_step_error = true;
+          port->tx_pending_err_sent = sent_bytes;
+          spin_unlock_irqrestore(&priv->lock, flags);
+          return;
+        }
+
+      if (port->tx_use_dma)
+        {
+          uint32_t partial = sent_bytes;
+          if (partial > port->tx_seg.length)
+            {
+              partial = port->tx_seg.length;
+            }
+          port->tx_sent_done += partial;
+          os_dma_stream_close(&port->tx_stream);
+        }
+      else
+        {
+          port->tx_sent_done = sent_bytes <= port->tx_total_req ?
+                               sent_bytes : port->tx_total_req;
+        }
+
+      port->error_count++;
+      port->tx_err = uart_res(OS_IO_ERROR);
       port->tx_active = false;
       port->tx_done_flag = true;
       notify = true;
@@ -578,8 +1034,116 @@ void os_uart_backend_tx_done(os_uart_port *port)
   if (notify)
     {
       (void)nxsem_post(&priv->tx_done_sem);
-      invoke_listener_unlocked(port, OS_UART_EV_TX_DONE);
+      invoke_listener_unlocked(port, OS_UART_EV_ERROR);
     }
+}
+
+static os_result start_port_rx(os_uart_port *port, bool clear_pending_errors)
+{
+  uart_sync_priv *priv = port_priv(port);
+  const os_uart_backend_ops *ops = port->hw->ops;
+  bool use_dma = port->config.dma.use_rx_dma;
+  uintptr_t bus_addr = 0u;
+  irqstate_t flags;
+  os_result res;
+
+  if (port->config.rx_ring_bytes == 0u || port->config.rx_ring == NULL)
+    {
+      flags = spin_lock_irqsave(&priv->lock);
+      port->rx_ring_bus_addr = 0u;
+      port->rx_active = false;
+      port->rx_starting = false;
+      port->rx_use_dma = false;
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return OS_RESULT_OK;
+    }
+
+  if (use_dma)
+    {
+      if (ops->rx_start_dma == NULL ||
+          ops->rx_write_index == NULL ||
+          ops->rx_stop == NULL)
+        {
+          return uart_res(OS_UNSUPPORTED);
+        }
+
+      res = os_dma_prepare_circular_rx(port->config.dma.rx_master_id,
+                                       port->config.rx_ring,
+                                       port->config.rx_ring_bytes,
+                                       port->config.dma.rx_align_bytes,
+                                       port->config.dma.rx_max_step_bytes,
+                                       &bus_addr);
+      if (res.code != OS_OK)
+        {
+          return res;
+        }
+    }
+  else
+    {
+      if (ops->rx_start_cpu == NULL || ops->rx_stop == NULL)
+        {
+          return uart_res(OS_UNSUPPORTED);
+        }
+    }
+
+  flags = spin_lock_irqsave(&priv->lock);
+  port->rx_ring_bus_addr = bus_addr;
+  port->rx_read_idx = 0u;
+  port->rx_write_idx = 0u;
+  port->rx_prev_hw_idx = 0u;
+  port->rx_unread_bytes = 0u;
+  port->rx_overrun_seq++;
+  if (clear_pending_errors)
+    {
+      port->rx_pending_flags = 0u;
+      port->rx_pending_dropped = 0u;
+    }
+  port->discard_until_delim = false;
+  port->prev_delim_cr = 0u;
+  port->rx_use_dma = use_dma;
+  port->rx_active = false;
+  port->rx_starting = true;
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  if (use_dma)
+    {
+      res = ops->rx_start_dma(port->hw, bus_addr, port->config.rx_ring_bytes);
+    }
+  else
+    {
+      res = ops->rx_start_cpu(port->hw);
+    }
+
+  if (res.code != OS_OK)
+    {
+      flags = spin_lock_irqsave(&priv->lock);
+      port->rx_starting = false;
+      port->rx_active = false;
+      port->rx_ring_bus_addr = 0u;
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return res;
+    }
+
+  {
+    bool new_data = false;
+    bool overflow = false;
+
+    flags = spin_lock_irqsave(&priv->lock);
+    port->rx_starting = false;
+    port->rx_active = true;
+    if (use_dma)
+      {
+        sync_dma_rx_progress_locked(port, &new_data, &overflow);
+      }
+    spin_unlock_irqrestore(&priv->lock, flags);
+
+    if (new_data || overflow)
+      {
+        dispatch_rx_notifications(port, new_data, overflow, 0u);
+      }
+  }
+
+  return OS_RESULT_OK;
 }
 
 static os_result open_port_device(const os_device_desc *dev, os_uart *out)
@@ -634,12 +1198,16 @@ static os_result open_port_device(const os_device_desc *dev, os_uart *out)
   port->open = true;
   port->closing = false;
   port->reader_busy = false;
+  port->reader_waiting = false;
   port->abort_seq = 0u;
   port->listener = NULL;
   port->listener_mask = 0u;
+  port->rx_ring_bus_addr = 0u;
   port->rx_read_idx = 0u;
+  port->rx_write_idx = 0u;
   port->rx_prev_hw_idx = 0u;
   port->rx_unread_bytes = 0u;
+  port->rx_overrun_seq = 0u;
   port->rx_pending_flags = 0u;
   port->rx_pending_dropped = 0u;
   port->rx_dropped = 0u;
@@ -649,8 +1217,15 @@ static os_result open_port_device(const os_device_desc *dev, os_uart *out)
   port->active_ops = 0u;
   port->active_callbacks = 0u;
   port->rx_active = false;
+  port->rx_starting = false;
+  port->rx_reconfiguring = false;
+  port->rx_use_dma = false;
   port->tx_active = false;
+  port->tx_use_dma = false;
   port->tx_done_flag = false;
+  port->tx_total_req = 0u;
+  port->tx_sent_done = 0u;
+  port->tx_err = OS_RESULT_OK;
   port->discard_until_delim = false;
   port->prev_delim_cr = 0u;
   spin_unlock_irqrestore(&priv->lock, flags);
@@ -660,6 +1235,8 @@ static os_result open_port_device(const os_device_desc *dev, os_uart *out)
   os_typed_sem_drain(&priv->close_quiesce_sem);
   os_typed_sem_drain(&priv->tx_serial_sem);
   (void)nxsem_post(&priv->tx_serial_sem);
+  os_typed_sem_drain(&priv->cfg_serial_sem);
+  (void)nxsem_post(&priv->cfg_serial_sem);
 
   res = os_device_clock_enable(dev);
   if (res.code != OS_OK)
@@ -681,27 +1258,17 @@ static os_result open_port_device(const os_device_desc *dev, os_uart *out)
     }
 
   port->actual_line = actual;
-  memset(port->config.rx_ring, 0, port->config.rx_ring_bytes);
 
-  res = os_device_irq_enable(dev);
+  res = start_port_rx(port, true);
   if (res.code != OS_OK)
     {
       goto fail_hw;
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
-  port->rx_active = true;
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  res = port->hw->ops->rx_start(port->hw, port->config.rx_ring,
-                                port->config.rx_ring_bytes);
+  res = os_device_irq_enable(dev);
   if (res.code != OS_OK)
     {
-      flags = spin_lock_irqsave(&priv->lock);
-      port->rx_active = false;
-      spin_unlock_irqrestore(&priv->lock, flags);
-      os_device_irq_disable(dev);
-      goto fail_hw;
+      goto fail_rx;
     }
 
   flags = spin_lock_irqsave(&priv->lock);
@@ -713,6 +1280,21 @@ static os_result open_port_device(const os_device_desc *dev, os_uart *out)
   spin_unlock_irqrestore(&priv->lock, flags);
   return OS_RESULT_OK;
 
+fail_rx:
+  flags = spin_lock_irqsave(&priv->lock);
+  if (port->rx_active)
+    {
+      port->rx_active = false;
+      spin_unlock_irqrestore(&priv->lock, flags);
+      if (port->hw->ops->rx_stop != NULL)
+        {
+          (void)port->hw->ops->rx_stop(port->hw);
+        }
+    }
+  else
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+    }
 fail_hw:
   (void)port->hw->ops->shutdown(port->hw);
 fail_dma:
@@ -781,6 +1363,9 @@ os_result os_uart_close(os_uart uart, os_deadline deadline)
   uint16_t gen = 0u;
   os_uart_port *port;
   uart_sync_priv *priv;
+  bool was_rx_active;
+  bool was_tx_active;
+  bool was_tx_dma;
   irqstate_t flags;
   bool need_wait;
 
@@ -810,14 +1395,22 @@ os_result os_uart_close(os_uart uart, os_deadline deadline)
 
   port->closing = true;
   port->abort_seq++;
-  os_typed_sem_drain(&priv->close_quiesce_sem);
   need_wait = (port->active_ops > 0u || port->active_callbacks > 0u);
   spin_unlock_irqrestore(&priv->lock, flags);
 
+  os_typed_sem_drain(&priv->close_quiesce_sem);
   wake_all_waiters(port);
 
   while (need_wait)
     {
+      flags = spin_lock_irqsave(&priv->lock);
+      need_wait = (port->active_ops > 0u || port->active_callbacks > 0u);
+      spin_unlock_irqrestore(&priv->lock, flags);
+      if (!need_wait)
+        {
+          break;
+        }
+
       os_result wres = os_typed_sem_wait_deadline(&priv->close_quiesce_sem,
                                                   deadline, OS_DOMAIN_UART);
       flags = spin_lock_irqsave(&priv->lock);
@@ -833,14 +1426,30 @@ os_result os_uart_close(os_uart uart, os_deadline deadline)
 
   /* Stop RX, TX, hardware, IRQ, DMA, and peripheral clock */
   flags = spin_lock_irqsave(&priv->lock);
+  was_rx_active = port->rx_active;
   port->rx_active = false;
+  port->rx_starting = false;
+  port->rx_reconfiguring = false;
+  was_tx_active = port->tx_active;
+  was_tx_dma = port->tx_use_dma;
+  port->tx_active = false;
   spin_unlock_irqrestore(&priv->lock, flags);
 
-  (void)port->hw->ops->rx_stop(port->hw);
-  if (port->tx_active)
+  if (was_rx_active && port->hw->ops->rx_stop != NULL)
     {
-      (void)port->hw->ops->tx_stop(port->hw);
-      port->tx_active = false;
+      (void)port->hw->ops->rx_stop(port->hw);
+    }
+
+  if (was_tx_active)
+    {
+      if (port->hw->ops->tx_abort != NULL)
+        {
+          (void)port->hw->ops->tx_abort(port->hw);
+        }
+      if (was_tx_dma)
+        {
+          os_dma_stream_close(&port->tx_stream);
+        }
     }
   (void)port->hw->ops->shutdown(port->hw);
 
@@ -849,6 +1458,7 @@ os_result os_uart_close(os_uart uart, os_deadline deadline)
   os_device_clock_disable(port->dev);
 
   flags = spin_lock_irqsave(&priv->lock);
+  port->rx_ring_bus_addr = 0u;
   port->listener = NULL;
   port->listener_mask = 0u;
   port->open = false;
@@ -864,6 +1474,7 @@ os_result os_uart_configure(os_uart uart, const os_uart_line *line)
   os_uart_port *port = NULL;
   uart_sync_priv *priv;
   os_uart_line actual;
+  bool was_rx_active = false;
   irqstate_t flags;
   os_result res;
 
@@ -880,10 +1491,19 @@ os_result os_uart_configure(os_uart uart, const os_uart_line *line)
   OS_TRY(acquire_session_op(uart, &port));
   priv = port_priv(port);
 
+  res = os_typed_sem_wait_deadline(&priv->cfg_serial_sem,
+                                   OS_DEADLINE_INFINITE, OS_DOMAIN_UART);
+  if (res.code != OS_OK)
+    {
+      release_session_op(port);
+      return res;
+    }
+
   res = os_typed_sem_wait_deadline(&priv->tx_serial_sem,
                                    OS_DEADLINE_INFINITE, OS_DOMAIN_UART);
   if (res.code != OS_OK)
     {
+      (void)nxsem_post(&priv->cfg_serial_sem);
       release_session_op(port);
       return res;
     }
@@ -893,32 +1513,65 @@ os_result os_uart_configure(os_uart uart, const os_uart_line *line)
     {
       spin_unlock_irqrestore(&priv->lock, flags);
       (void)nxsem_post(&priv->tx_serial_sem);
+      (void)nxsem_post(&priv->cfg_serial_sem);
       release_session_op(port);
       return uart_res(OS_CANCELLED);
     }
+  was_rx_active = port->rx_active;
+  port->rx_active = false;
+  port->rx_starting = false;
+  if (was_rx_active ||
+      (port->config.rx_ring != NULL && port->config.rx_ring_bytes > 0u))
+    {
+      port->rx_reconfiguring = true;
+      port->rx_read_idx = 0u;
+      port->rx_write_idx = 0u;
+      port->rx_prev_hw_idx = 0u;
+      port->rx_unread_bytes = 0u;
+      port->rx_overrun_seq++;
+    }
   spin_unlock_irqrestore(&priv->lock, flags);
 
-  (void)port->hw->ops->rx_stop(port->hw);
+  if (was_rx_active && port->hw->ops->rx_stop != NULL)
+    {
+      (void)port->hw->ops->rx_stop(port->hw);
+    }
+
   actual = *line;
   res = port->hw->ops->configure(port->hw, line, &actual);
   if (res.code == OS_OK)
     {
       flags = spin_lock_irqsave(&priv->lock);
       port->actual_line = actual;
-      port->rx_read_idx = 0u;
-      port->rx_prev_hw_idx = 0u;
-      port->rx_unread_bytes = 0u;
       spin_unlock_irqrestore(&priv->lock, flags);
-      res = port->hw->ops->rx_start(port->hw, port->config.rx_ring,
-                                    port->config.rx_ring_bytes);
+
+      res = start_port_rx(port, false);
     }
-  else
+  else if (was_rx_active)
     {
-      (void)port->hw->ops->rx_start(port->hw, port->config.rx_ring,
-                                    port->config.rx_ring_bytes);
+      (void)start_port_rx(port, false);
     }
 
+  {
+    bool wake_reader = false;
+
+    flags = spin_lock_irqsave(&priv->lock);
+    port->rx_reconfiguring = false;
+    if (port->reader_waiting)
+      {
+        port->reader_waiting = false;
+        wake_reader = true;
+      }
+    spin_unlock_irqrestore(&priv->lock, flags);
+
+    if (wake_reader)
+      {
+        (void)nxsem_post(&priv->rx_sem);
+      }
+  }
+
   (void)nxsem_post(&priv->tx_serial_sem);
+  (void)nxsem_post(&priv->cfg_serial_sem);
   release_session_op(port);
   return res;
 }
@@ -961,6 +1614,8 @@ os_result os_uart_send(os_uart uart,
 {
   os_uart_port *port = NULL;
   uart_sync_priv *priv;
+  const os_uart_backend_ops *ops;
+  bool use_dma;
   irqstate_t flags;
   uint32_t start_abort_seq;
   uint32_t actual_sent = 0u;
@@ -990,6 +1645,15 @@ os_result os_uart_send(os_uart uart,
 
   OS_TRY(acquire_session_op(uart, &port));
   priv = port_priv(port);
+  ops = port->hw->ops;
+  use_dma = port->config.dma.use_tx_dma;
+
+  if (use_dma ? (ops->tx_dma == NULL || ops->tx_abort == NULL)
+              : (ops->tx_cpu == NULL || ops->tx_abort == NULL))
+    {
+      release_session_op(port);
+      return uart_res(OS_UNSUPPORTED);
+    }
 
   flags = spin_lock_irqsave(&priv->lock);
   start_abort_seq = port->abort_seq;
@@ -1014,20 +1678,116 @@ os_result os_uart_send(os_uart uart,
       release_session_op(port);
       return uart_res(OS_CANCELLED);
     }
-
-  port->tx_active = true;
-  port->tx_done_flag = false;
   spin_unlock_irqrestore(&priv->lock, flags);
+
+  if (use_dma)
+    {
+      memset(&port->tx_stream, 0, sizeof(port->tx_stream));
+      memset(&port->tx_seg, 0, sizeof(port->tx_seg));
+      res = os_dma_stream_init_tx(&port->tx_stream,
+                                  port->config.dma.tx_master_id,
+                                  buf,
+                                  len,
+                                  port->config.dma.tx_align_bytes,
+                                  port->config.dma.tx_max_step_bytes,
+                                  true);
+      if (res.code != OS_OK)
+        {
+          (void)nxsem_post(&priv->tx_serial_sem);
+          release_session_op(port);
+          return res;
+        }
+
+      res = os_dma_stream_next(&port->tx_stream, &port->tx_seg);
+      if (res.code != OS_OK)
+        {
+          os_dma_stream_close(&port->tx_stream);
+          (void)nxsem_post(&priv->tx_serial_sem);
+          release_session_op(port);
+          return res;
+        }
+    }
 
   os_typed_sem_drain(&priv->tx_done_sem);
 
-  res = port->hw->ops->tx_start(port->hw, buf, len);
+  flags = spin_lock_irqsave(&priv->lock);
+  port->tx_use_dma = use_dma;
+  port->tx_total_req = len;
+  port->tx_sent_done = 0u;
+  port->tx_abort_seq = start_abort_seq;
+  port->tx_err = OS_RESULT_OK;
+  port->tx_active = true;
+  port->tx_done_flag = false;
+  port->tx_launching_step = use_dma;
+  port->tx_pending_step_done = false;
+  port->tx_pending_step_error = false;
+  port->tx_pending_err_sent = 0u;
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  if (use_dma)
+    {
+      bool is_last = (port->tx_seg.length >= len);
+      bool pending_done = false;
+      bool pending_err = false;
+
+      res = ops->tx_dma(port->hw, port->tx_seg.bus_addr,
+                        port->tx_seg.length, is_last);
+
+      flags = spin_lock_irqsave(&priv->lock);
+      port->tx_launching_step = false;
+      if (res.code == OS_OK)
+        {
+          if (port->tx_pending_step_error)
+            {
+              uint32_t partial = port->tx_pending_err_sent;
+              if (partial > port->tx_seg.length)
+                {
+                  partial = port->tx_seg.length;
+                }
+              port->tx_pending_step_error = false;
+              port->tx_sent_done += partial;
+              port->error_count++;
+              port->tx_err = uart_res(OS_IO_ERROR);
+              os_dma_stream_close(&port->tx_stream);
+              port->tx_active = false;
+              port->tx_done_flag = true;
+              pending_err = true;
+            }
+          else if (port->tx_pending_step_done)
+            {
+              port->tx_pending_step_done = false;
+              pending_done = true;
+            }
+        }
+      spin_unlock_irqrestore(&priv->lock, flags);
+
+      if (pending_err)
+        {
+          (void)nxsem_post(&priv->tx_done_sem);
+          invoke_listener_unlocked(port, OS_UART_EV_ERROR);
+        }
+      else if (pending_done)
+        {
+          advance_dma_tx_steps(port);
+        }
+    }
+  else
+    {
+      res = ops->tx_cpu(port->hw, buf, len);
+    }
+
   if (res.code != OS_OK)
     {
       flags = spin_lock_irqsave(&priv->lock);
       port->tx_active = false;
       port->tx_done_flag = false;
+      port->tx_launching_step = false;
+      port->tx_pending_step_done = false;
       spin_unlock_irqrestore(&priv->lock, flags);
+      if (use_dma)
+        {
+          os_dma_stream_close(&port->tx_stream);
+        }
       (void)nxsem_post(&priv->tx_serial_sem);
       release_session_op(port);
       return res;
@@ -1037,30 +1797,37 @@ os_result os_uart_send(os_uart uart,
     {
       bool done_now;
       bool cancelled_now;
+      os_result done_err;
 
       flags = spin_lock_irqsave(&priv->lock);
       done_now = port->tx_done_flag;
+      done_err = port->tx_err;
       cancelled_now = (port->closing || port->abort_seq != start_abort_seq);
+      if (!done_now && cancelled_now)
+        {
+          port->tx_active = false;
+        }
       spin_unlock_irqrestore(&priv->lock, flags);
 
       if (done_now)
         {
-          actual_sent = len;
-          res = OS_RESULT_OK;
+          actual_sent = port->tx_sent_done;
+          res = done_err;
           break;
         }
 
       if (cancelled_now)
         {
-          actual_sent = port->hw->ops->tx_stop(port->hw);
+          uint32_t partial = ops->tx_abort(port->hw);
+          if (use_dma)
+            {
+              os_dma_stream_close(&port->tx_stream);
+            }
+          actual_sent = port->tx_sent_done + partial;
           if (actual_sent > len)
             {
               actual_sent = len;
             }
-          flags = spin_lock_irqsave(&priv->lock);
-          port->tx_active = false;
-          port->tx_done_flag = false;
-          spin_unlock_irqrestore(&priv->lock, flags);
           res = uart_res(OS_CANCELLED);
           break;
         }
@@ -1068,28 +1835,36 @@ os_result os_uart_send(os_uart uart,
       res = os_typed_sem_wait_deadline(&priv->tx_done_sem, deadline, OS_DOMAIN_UART);
       if (res.code != OS_OK)
         {
+          uint32_t partial;
+
           /* Check if ISR completed right as wait timed out */
           flags = spin_lock_irqsave(&priv->lock);
           done_now = port->tx_done_flag;
+          done_err = port->tx_err;
           cancelled_now = (port->closing || port->abort_seq != start_abort_seq);
+          if (!done_now)
+            {
+              port->tx_active = false;
+            }
           spin_unlock_irqrestore(&priv->lock, flags);
 
           if (done_now)
             {
-              actual_sent = len;
-              res = OS_RESULT_OK;
+              actual_sent = port->tx_sent_done;
+              res = done_err;
               break;
             }
 
-          actual_sent = port->hw->ops->tx_stop(port->hw);
+          partial = ops->tx_abort(port->hw);
+          if (use_dma)
+            {
+              os_dma_stream_close(&port->tx_stream);
+            }
+          actual_sent = port->tx_sent_done + partial;
           if (actual_sent > len)
             {
               actual_sent = len;
             }
-          flags = spin_lock_irqsave(&priv->lock);
-          port->tx_active = false;
-          port->tx_done_flag = false;
-          spin_unlock_irqrestore(&priv->lock, flags);
 
           if (cancelled_now)
             {
@@ -1158,23 +1933,33 @@ os_result os_uart_drain(os_uart uart, os_deadline deadline)
   return OS_RESULT_OK;
 }
 
-static void copy_from_ring(const os_uart_port *port,
-                           uint32_t offset,
-                           uint8_t *dst,
-                           uint32_t count)
+static void copy_circular_unlocked(const uint8_t *ring,
+                                   uint32_t ring_bytes,
+                                   uint32_t start_idx,
+                                   uint8_t *dst,
+                                   uint32_t count,
+                                   uint8_t data_mask)
 {
-  uint32_t ring_bytes = port->config.rx_ring_bytes;
-  uint32_t start = (port->rx_read_idx + offset) % ring_bytes;
+  uint32_t start = start_idx % ring_bytes;
   uint32_t first = ring_bytes - start;
+  uint32_t i;
 
   if (count <= first)
     {
-      memcpy(dst, port->config.rx_ring + start, count);
+      memcpy(dst, ring + start, count);
     }
   else
     {
-      memcpy(dst, port->config.rx_ring + start, first);
-      memcpy(dst + first, port->config.rx_ring, count - first);
+      memcpy(dst, ring + start, first);
+      memcpy(dst + first, ring, count - first);
+    }
+
+  if (data_mask != 0xFFu)
+    {
+      for (i = 0u; i < count; i++)
+        {
+          dst[i] &= data_mask;
+        }
     }
 }
 
@@ -1183,7 +1968,7 @@ static void advance_ring_locked(os_uart_port *port, uint32_t count)
   uint32_t ring_bytes = port->config.rx_ring_bytes;
   if (count >= port->rx_unread_bytes)
     {
-      port->rx_read_idx = port->rx_prev_hw_idx;
+      port->rx_read_idx = port->rx_write_idx;
       port->rx_unread_bytes = 0u;
     }
   else
@@ -1193,232 +1978,399 @@ static void advance_ring_locked(os_uart_port *port, uint32_t count)
     }
 }
 
-/* Returns: 1 = ready to return OS_OK, 0 = need more data, -1 = cancelled */
-static int try_extract_rx_locked(os_uart_port *port,
-                                 uint32_t start_abort_seq,
-                                 uint8_t *buf,
-                                 uint32_t cap,
-                                 os_uart_rx_info *out)
+/* Attempt non-blocking RX extraction with sub-microsecond spinlock hold.
+ * Cache invalidation, delimiter scan, 7-bit masking, and memcpy execute
+ * OUTSIDE spin_lock_irqsave under reader_busy serialization.
+ *
+ * Returns:
+ *   1 = delivered data / drop report into *out (return OS_OK)
+ *   0 = need more data (snapshot stored in *out_wait_unread / *out_wait_seq / *out_wait_flags)
+ *  -1 = cancelled / closing (return OS_CANCELLED)
+ *  -2 = TX-only / RX unsupported (return OS_UNSUPPORTED)
+ */
+static int try_extract_rx_pass(os_uart_port *port,
+                               uint32_t start_abort_seq,
+                               uint8_t *buf,
+                               uint32_t cap,
+                               os_uart_rx_info *out,
+                               uint32_t *out_wait_unread,
+                               uint32_t *out_wait_seq,
+                               uint32_t *out_wait_flags,
+                               bool *out_wait_active)
 {
-  uint32_t ring_bytes = port->config.rx_ring_bytes;
+  uart_sync_priv *priv = port_priv(port);
+  uint32_t attempt;
 
-  if (port->closing || port->abort_seq != start_abort_seq)
+  for (attempt = 0u; attempt < 8u; attempt++)
     {
-      return -1;
-    }
+      const uint8_t *ring;
+      uint32_t ring_bytes;
+      uint32_t read_idx;
+      uint32_t unread;
+      uint32_t overrun_seq;
+      uint32_t pending_flags;
+      uint32_t pending_dropped;
+      bool use_dma;
+      bool discard_mode;
+      uint8_t prev_cr;
+      uint8_t data_mask;
+      os_uart_rx_mode rx_mode;
+      os_uart_delimiter delim;
+      uint32_t max_pkt;
+      irqstate_t flags;
 
-  sync_rx_ring_locked(port, NULL, NULL);
-
-  if (port->config.rx_mode == OS_UART_RX_RAW)
-    {
-      uint32_t attempt;
-      for (attempt = 0u; attempt < 4u; attempt++)
+      flags = spin_lock_irqsave(&priv->lock);
+      if (port->closing || port->abort_seq != start_abort_seq)
         {
-          uint32_t to_copy;
-          bool overtook = false;
+          spin_unlock_irqrestore(&priv->lock, flags);
+          return -1;
+        }
+      if ((!port->rx_active && !port->rx_reconfiguring && !port->rx_starting) ||
+          port->config.rx_ring == NULL ||
+          port->config.rx_ring_bytes == 0u)
+        {
+          spin_unlock_irqrestore(&priv->lock, flags);
+          return -2;
+        }
+      if (!port->rx_active)
+        {
+          *out_wait_unread = 0u;
+          *out_wait_seq = port->rx_overrun_seq;
+          *out_wait_flags = port->rx_pending_flags;
+          *out_wait_active = false;
+          spin_unlock_irqrestore(&priv->lock, flags);
+          return 0;
+        }
 
-          if (port->rx_unread_bytes == 0u)
+      sync_dma_rx_progress_locked(port, NULL, NULL);
+
+      ring = port->config.rx_ring;
+      ring_bytes = port->config.rx_ring_bytes;
+      read_idx = port->rx_read_idx;
+      unread = port->rx_unread_bytes;
+      overrun_seq = port->rx_overrun_seq;
+      pending_flags = port->rx_pending_flags;
+      pending_dropped = port->rx_pending_dropped;
+      use_dma = port->rx_use_dma;
+      discard_mode = port->discard_until_delim;
+      prev_cr = port->prev_delim_cr;
+      data_mask = port->actual_line.data_bits == 7u ? 0x7Fu : 0xFFu;
+      rx_mode = port->config.rx_mode;
+      delim = port->config.delimiter;
+      max_pkt = port->config.max_packet_bytes;
+
+      if (unread == 0u)
+        {
+          if (rx_mode == OS_UART_RX_DELIMITED &&
+              !discard_mode &&
+              (pending_flags & OS_UART_RX_DROPPED) != 0u &&
+              pending_dropped > 0u)
             {
-              return 0;
+              out->bytes_read = 0u;
+              out->flags = pending_flags;
+              out->dropped_bytes = pending_dropped;
+              port->rx_pending_flags = 0u;
+              port->rx_pending_dropped = 0u;
+              spin_unlock_irqrestore(&priv->lock, flags);
+              return 1;
             }
 
-          to_copy = port->rx_unread_bytes < cap ? port->rx_unread_bytes : cap;
-          copy_from_ring(port, 0u, buf, to_copy);
-          sync_rx_ring_locked(port, NULL, &overtook);
-          if (overtook && attempt < 3u)
+          *out_wait_unread = 0u;
+          *out_wait_seq = overrun_seq;
+          *out_wait_flags = pending_flags;
+          *out_wait_active = true;
+          spin_unlock_irqrestore(&priv->lock, flags);
+          return 0;
+        }
+      spin_unlock_irqrestore(&priv->lock, flags);
+
+      /* Outside spinlock: D-Cache invalidation, scan, mask, and memcpy */
+      if (rx_mode == OS_UART_RX_RAW)
+        {
+          uint32_t to_copy = unread < cap ? unread : cap;
+
+          if (use_dma)
             {
+              os_dma_invalidate_circular_range(ring, ring_bytes,
+                                               read_idx, to_copy);
+            }
+
+          copy_circular_unlocked(ring, ring_bytes, read_idx,
+                                 buf, to_copy, data_mask);
+
+          flags = spin_lock_irqsave(&priv->lock);
+          if (port->closing || port->abort_seq != start_abort_seq)
+            {
+              spin_unlock_irqrestore(&priv->lock, flags);
+              return -1;
+            }
+          sync_dma_rx_progress_locked(port, NULL, NULL);
+          if (port->rx_overrun_seq != overrun_seq)
+            {
+              spin_unlock_irqrestore(&priv->lock, flags);
               continue;
             }
 
-          if (!overtook)
-            {
-              advance_ring_locked(port, to_copy);
-            }
-
+          advance_ring_locked(port, to_copy);
           port->rx_total += to_copy;
           out->bytes_read = to_copy;
           out->flags = port->rx_pending_flags;
           out->dropped_bytes = port->rx_pending_dropped;
           port->rx_pending_flags = 0u;
           port->rx_pending_dropped = 0u;
+          spin_unlock_irqrestore(&priv->lock, flags);
           return 1;
+        }
+      else
+        {
+          uint32_t effective_max = cap;
+          uint32_t cur_off = 0u;
+          uint32_t cur_unread = unread;
+          bool cur_discard = discard_mode;
+          uint8_t cur_prev_cr = prev_cr;
+          uint32_t extra_dropped = 0u;
+          uint32_t extra_flags = 0u;
+          bool found_deliverable = false;
+          uint32_t deliver_off = 0u;
+          uint32_t deliver_len = 0u;
+
+          if (max_pkt > 0u && max_pkt < effective_max)
+            {
+              effective_max = max_pkt;
+            }
+
+          if (use_dma)
+            {
+              os_dma_invalidate_circular_range(ring, ring_bytes,
+                                               read_idx, unread);
+            }
+
+          while (cur_unread > 0u)
+            {
+              uint32_t pkt_len = 0u;
+              bool found_delim = false;
+              uint32_t i;
+
+              if (cur_discard)
+                {
+                  if (delim == OS_UART_DELIMITER_CRLF && cur_prev_cr != 0u)
+                    {
+                      uint8_t b0 = (uint8_t)(ring[(read_idx + cur_off) % ring_bytes] & data_mask);
+                      cur_prev_cr = 0u;
+                      if (b0 == '\n')
+                        {
+                          cur_off += 1u;
+                          cur_unread -= 1u;
+                          extra_dropped += 1u;
+                          extra_flags |= OS_UART_RX_DROPPED;
+                          cur_discard = false;
+                          continue;
+                        }
+                    }
+
+                  for (i = 0u; i < cur_unread; i++)
+                    {
+                      uint8_t b = (uint8_t)(ring[(read_idx + cur_off + i) % ring_bytes] & data_mask);
+                      if (delim == OS_UART_DELIMITER_CR && b == '\r')
+                        {
+                          pkt_len = i + 1u;
+                          found_delim = true;
+                          break;
+                        }
+                      if (delim == OS_UART_DELIMITER_LF && b == '\n')
+                        {
+                          pkt_len = i + 1u;
+                          found_delim = true;
+                          break;
+                        }
+                      if (delim == OS_UART_DELIMITER_CRLF && i + 1u < cur_unread && b == '\r')
+                        {
+                          uint8_t b_next =
+                            (uint8_t)(ring[(read_idx + cur_off + i + 1u) % ring_bytes] & data_mask);
+                          if (b_next == '\n')
+                            {
+                              pkt_len = i + 2u;
+                              found_delim = true;
+                              break;
+                            }
+                        }
+                    }
+
+                  if (found_delim)
+                    {
+                      cur_off += pkt_len;
+                      cur_unread -= pkt_len;
+                      extra_dropped += pkt_len;
+                      extra_flags |= OS_UART_RX_DROPPED;
+                      cur_discard = false;
+                      continue;
+                    }
+                  else
+                    {
+                      uint8_t last_b =
+                        (uint8_t)(ring[(read_idx + cur_off + cur_unread - 1u) % ring_bytes] & data_mask);
+                      cur_prev_cr = (delim == OS_UART_DELIMITER_CRLF && last_b == '\r') ? 1u : 0u;
+                      cur_off += cur_unread;
+                      extra_dropped += cur_unread;
+                      extra_flags |= OS_UART_RX_DROPPED;
+                      cur_unread = 0u;
+                      break;
+                    }
+                }
+
+              for (i = 0u; i < cur_unread; i++)
+                {
+                  uint8_t b = (uint8_t)(ring[(read_idx + cur_off + i) % ring_bytes] & data_mask);
+                  if (delim == OS_UART_DELIMITER_CR && b == '\r')
+                    {
+                      pkt_len = i + 1u;
+                      found_delim = true;
+                      break;
+                    }
+                  if (delim == OS_UART_DELIMITER_LF && b == '\n')
+                    {
+                      pkt_len = i + 1u;
+                      found_delim = true;
+                      break;
+                    }
+                  if (delim == OS_UART_DELIMITER_CRLF && i + 1u < cur_unread && b == '\r')
+                    {
+                      uint8_t b_next =
+                        (uint8_t)(ring[(read_idx + cur_off + i + 1u) % ring_bytes] & data_mask);
+                      if (b_next == '\n')
+                        {
+                          pkt_len = i + 2u;
+                          found_delim = true;
+                          break;
+                        }
+                    }
+                }
+
+              if (found_delim)
+                {
+                  if (pkt_len > effective_max)
+                    {
+                      cur_off += pkt_len;
+                      cur_unread -= pkt_len;
+                      extra_dropped += pkt_len;
+                      extra_flags |= OS_UART_RX_DROPPED;
+                      continue;
+                    }
+
+                  found_deliverable = true;
+                  deliver_off = cur_off;
+                  deliver_len = pkt_len;
+                  break;
+                }
+
+              if (cur_unread > effective_max || cur_unread >= ring_bytes)
+                {
+                  uint8_t last_b =
+                    (uint8_t)(ring[(read_idx + cur_off + cur_unread - 1u) % ring_bytes] & data_mask);
+                  cur_discard = true;
+                  cur_prev_cr = (delim == OS_UART_DELIMITER_CRLF && last_b == '\r') ? 1u : 0u;
+                  cur_off += cur_unread;
+                  extra_dropped += cur_unread;
+                  extra_flags |= OS_UART_RX_DROPPED;
+                  cur_unread = 0u;
+                  break;
+                }
+
+              break;
+            }
+
+          if (found_deliverable)
+            {
+              copy_circular_unlocked(ring, ring_bytes, read_idx + deliver_off,
+                                     buf, deliver_len, data_mask);
+
+              flags = spin_lock_irqsave(&priv->lock);
+              if (port->closing || port->abort_seq != start_abort_seq)
+                {
+                  spin_unlock_irqrestore(&priv->lock, flags);
+                  return -1;
+                }
+              sync_dma_rx_progress_locked(port, NULL, NULL);
+              if (port->rx_overrun_seq != overrun_seq)
+                {
+                  spin_unlock_irqrestore(&priv->lock, flags);
+                  continue;
+                }
+
+              advance_ring_locked(port, deliver_off + deliver_len);
+              port->discard_until_delim = false;
+              port->prev_delim_cr = 0u;
+              port->rx_dropped += extra_dropped;
+              port->rx_total += deliver_len;
+              out->bytes_read = deliver_len;
+              out->flags = port->rx_pending_flags | extra_flags | OS_UART_RX_PACKET;
+              out->dropped_bytes = port->rx_pending_dropped + extra_dropped;
+              port->rx_pending_flags = 0u;
+              port->rx_pending_dropped = 0u;
+              spin_unlock_irqrestore(&priv->lock, flags);
+              return 1;
+            }
+
+          /* No complete deliverable packet yet: commit any discarded prefix */
+          flags = spin_lock_irqsave(&priv->lock);
+          if (port->closing || port->abort_seq != start_abort_seq)
+            {
+              spin_unlock_irqrestore(&priv->lock, flags);
+              return -1;
+            }
+          sync_dma_rx_progress_locked(port, NULL, NULL);
+          if (port->rx_overrun_seq != overrun_seq)
+            {
+              spin_unlock_irqrestore(&priv->lock, flags);
+              continue;
+            }
+
+          if (cur_off > 0u)
+            {
+              advance_ring_locked(port, cur_off);
+              port->discard_until_delim = cur_discard;
+              port->prev_delim_cr = cur_prev_cr;
+              port->rx_dropped += extra_dropped;
+              port->rx_pending_dropped += extra_dropped;
+              port->rx_pending_flags |= extra_flags;
+
+              /* If new bytes arrived while we were discarding, re-evaluate immediately */
+              if (port->rx_unread_bytes > cur_unread)
+                {
+                  spin_unlock_irqrestore(&priv->lock, flags);
+                  continue;
+                }
+
+              /* If a complete overlong packet was discarded and ring is now empty, report drop */
+              if (port->rx_unread_bytes == 0u &&
+                  !port->discard_until_delim &&
+                  (port->rx_pending_flags & OS_UART_RX_DROPPED) != 0u &&
+                  port->rx_pending_dropped > 0u)
+                {
+                  out->bytes_read = 0u;
+                  out->flags = port->rx_pending_flags;
+                  out->dropped_bytes = port->rx_pending_dropped;
+                  port->rx_pending_flags = 0u;
+                  port->rx_pending_dropped = 0u;
+                  spin_unlock_irqrestore(&priv->lock, flags);
+                  return 1;
+                }
+            }
+
+          *out_wait_unread = port->rx_unread_bytes;
+          *out_wait_seq = port->rx_overrun_seq;
+          *out_wait_flags = port->rx_pending_flags;
+          *out_wait_active = port->rx_active;
+          spin_unlock_irqrestore(&priv->lock, flags);
+          return 0;
         }
     }
 
-  /* Delimited packet mode (U8) */
-  {
-    os_uart_delimiter delim = port->config.delimiter;
-    uint32_t effective_max = cap;
-    if (port->config.max_packet_bytes > 0u &&
-        port->config.max_packet_bytes < effective_max)
-      {
-        effective_max = port->config.max_packet_bytes;
-      }
-
-    for (; ; )
-      {
-        uint32_t unread = port->rx_unread_bytes;
-        uint32_t pkt_len = 0u;
-        bool found_delim = false;
-        uint32_t i;
-
-        if (unread == 0u)
-          {
-            /* If we just finished discarding a complete overlong packet and
-             * nothing follows yet, report OS_UART_RX_DROPPED immediately.
-             */
-            if (!port->discard_until_delim &&
-                (port->rx_pending_flags & OS_UART_RX_DROPPED) != 0u &&
-                port->rx_pending_dropped > 0u)
-              {
-                out->bytes_read = 0u;
-                out->flags = port->rx_pending_flags;
-                out->dropped_bytes = port->rx_pending_dropped;
-                port->rx_pending_flags = 0u;
-                port->rx_pending_dropped = 0u;
-                return 1;
-              }
-            return 0;
-          }
-
-        /* Handle ongoing overlong-packet discard until next delimiter */
-        if (port->discard_until_delim)
-          {
-            if (delim == OS_UART_DELIMITER_CRLF && port->prev_delim_cr != 0u)
-              {
-                uint8_t b0 = port->config.rx_ring[port->rx_read_idx];
-                port->prev_delim_cr = 0u;
-                if (b0 == '\n')
-                  {
-                    advance_ring_locked(port, 1u);
-                    port->rx_dropped += 1u;
-                    port->rx_pending_dropped += 1u;
-                    port->rx_pending_flags |= OS_UART_RX_DROPPED;
-                    port->discard_until_delim = false;
-                    continue;
-                  }
-              }
-
-            for (i = 0u; i < unread; i++)
-              {
-                uint8_t b = port->config.rx_ring[(port->rx_read_idx + i) % ring_bytes];
-                if (delim == OS_UART_DELIMITER_CR && b == '\r')
-                  {
-                    pkt_len = i + 1u;
-                    found_delim = true;
-                    break;
-                  }
-                if (delim == OS_UART_DELIMITER_LF && b == '\n')
-                  {
-                    pkt_len = i + 1u;
-                    found_delim = true;
-                    break;
-                  }
-                if (delim == OS_UART_DELIMITER_CRLF && i + 1u < unread &&
-                    b == '\r' &&
-                    port->config.rx_ring[(port->rx_read_idx + i + 1u) % ring_bytes] == '\n')
-                  {
-                    pkt_len = i + 2u;
-                    found_delim = true;
-                    break;
-                  }
-              }
-
-            if (found_delim)
-              {
-                advance_ring_locked(port, pkt_len);
-                port->rx_dropped += pkt_len;
-                port->rx_pending_dropped += pkt_len;
-                port->rx_pending_flags |= OS_UART_RX_DROPPED;
-                port->discard_until_delim = false;
-                continue;
-              }
-            else
-              {
-                uint8_t last_b = port->config.rx_ring[(port->rx_read_idx + unread - 1u) % ring_bytes];
-                port->prev_delim_cr = (delim == OS_UART_DELIMITER_CRLF && last_b == '\r') ? 1u : 0u;
-                advance_ring_locked(port, unread);
-                port->rx_dropped += unread;
-                port->rx_pending_dropped += unread;
-                port->rx_pending_flags |= OS_UART_RX_DROPPED;
-                return 0;
-              }
-          }
-
-        /* Normal scan for next delimiter */
-        for (i = 0u; i < unread; i++)
-          {
-            uint8_t b = port->config.rx_ring[(port->rx_read_idx + i) % ring_bytes];
-            if (delim == OS_UART_DELIMITER_CR && b == '\r')
-              {
-                pkt_len = i + 1u;
-                found_delim = true;
-                break;
-              }
-            if (delim == OS_UART_DELIMITER_LF && b == '\n')
-              {
-                pkt_len = i + 1u;
-                found_delim = true;
-                break;
-              }
-            if (delim == OS_UART_DELIMITER_CRLF && i + 1u < unread &&
-                b == '\r' &&
-                port->config.rx_ring[(port->rx_read_idx + i + 1u) % ring_bytes] == '\n')
-              {
-                pkt_len = i + 2u;
-                found_delim = true;
-                break;
-              }
-          }
-
-        if (found_delim)
-          {
-            if (pkt_len > effective_max)
-              {
-                advance_ring_locked(port, pkt_len);
-                port->rx_dropped += pkt_len;
-                port->rx_pending_dropped += pkt_len;
-                port->rx_pending_flags |= OS_UART_RX_DROPPED;
-                continue;
-              }
-
-            {
-              bool overtook = false;
-              copy_from_ring(port, 0u, buf, pkt_len);
-              sync_rx_ring_locked(port, NULL, &overtook);
-              if (overtook)
-                {
-                  continue;
-                }
-              advance_ring_locked(port, pkt_len);
-            }
-            port->rx_total += pkt_len;
-            out->bytes_read = pkt_len;
-            out->flags = port->rx_pending_flags | OS_UART_RX_PACKET;
-            out->dropped_bytes = port->rx_pending_dropped;
-            port->rx_pending_flags = 0u;
-            port->rx_pending_dropped = 0u;
-            return 1;
-          }
-
-        /* No delimiter yet: if unread already exceeds effective_max or fills ring,
-         * enter discard_until_delim immediately so the ring never deadlocks!
-         */
-        if (unread > effective_max || unread >= ring_bytes)
-          {
-            uint8_t last_b = port->config.rx_ring[(port->rx_read_idx + unread - 1u) % ring_bytes];
-            port->discard_until_delim = true;
-            port->prev_delim_cr = (delim == OS_UART_DELIMITER_CRLF && last_b == '\r') ? 1u : 0u;
-            advance_ring_locked(port, unread);
-            port->rx_dropped += unread;
-            port->rx_pending_dropped += unread;
-            port->rx_pending_flags |= OS_UART_RX_DROPPED;
-            return 0;
-          }
-
-        return 0;
-      }
-  }
+  *out_wait_unread = 0u;
+  *out_wait_seq = 0u;
+  *out_wait_flags = 0u;
+  *out_wait_active = false;
+  return 0;
 }
 
 os_result os_uart_read(os_uart uart,
@@ -1430,6 +2382,7 @@ os_result os_uart_read(os_uart uart,
   os_uart_port *port = NULL;
   uart_sync_priv *priv;
   os_uart_rx_info local_info;
+  uint32_t start_abort_seq;
   irqstate_t flags;
   os_result res = OS_RESULT_OK;
 
@@ -1454,63 +2407,115 @@ os_result os_uart_read(os_uart uart,
 
   /* U2: Concurrent second reader must immediately receive OS_BUSY */
   flags = spin_lock_irqsave(&priv->lock);
-  if (port->reader_busy)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      release_session_op(port);
-      return uart_res(OS_BUSY);
-    }
   if (port->closing)
     {
       spin_unlock_irqrestore(&priv->lock, flags);
       release_session_op(port);
       return uart_res(OS_CANCELLED);
     }
-  uint32_t start_abort_seq = port->abort_seq;
+  if ((!port->rx_active && !port->rx_reconfiguring && !port->rx_starting) ||
+      port->config.rx_ring == NULL ||
+      port->config.rx_ring_bytes == 0u)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      release_session_op(port);
+      return uart_res(OS_UNSUPPORTED);
+    }
+  if (port->reader_busy)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      release_session_op(port);
+      return uart_res(OS_BUSY);
+    }
+  start_abort_seq = port->abort_seq;
   port->reader_busy = true;
   spin_unlock_irqrestore(&priv->lock, flags);
 
   for (; ; )
     {
-      int rc;
-
-      flags = spin_lock_irqsave(&priv->lock);
-      rc = try_extract_rx_locked(port, start_abort_seq, buf, cap, &local_info);
-      if (rc == 0)
-        {
-          os_typed_sem_drain(&priv->rx_sem);
-          /* Re-check once after draining rx_sem so no wakeup is lost */
-          rc = try_extract_rx_locked(port, start_abort_seq, buf, cap, &local_info);
-        }
-      spin_unlock_irqrestore(&priv->lock, flags);
-
+      uint32_t wait_unread = 0u;
+      uint32_t wait_seq = 0u;
+      uint32_t wait_flags = 0u;
+      bool wait_active = false;
+      int rc = try_extract_rx_pass(port, start_abort_seq, buf, cap, &local_info,
+                                   &wait_unread, &wait_seq, &wait_flags,
+                                   &wait_active);
       if (rc > 0)
         {
           *out = local_info;
           res = OS_RESULT_OK;
           break;
         }
-      if (rc < 0)
+      if (rc == -1)
         {
           res = uart_res(OS_CANCELLED);
           break;
         }
+      if (rc == -2)
+        {
+          res = uart_res(OS_UNSUPPORTED);
+          break;
+        }
+
+      if (deadline.monotonic_ns == 0u)
+        {
+          res = uart_res(OS_TIMEOUT);
+          break;
+        }
+
+      /* Drain stale semaphore tokens UNLOCKED, then arm reader_waiting under
+       * spinlock only if zero new RX activity arrived in the meantime.
+       */
+      os_typed_sem_drain(&priv->rx_sem);
+
+      flags = spin_lock_irqsave(&priv->lock);
+      if (port->closing || port->abort_seq != start_abort_seq)
+        {
+          spin_unlock_irqrestore(&priv->lock, flags);
+          res = uart_res(OS_CANCELLED);
+          break;
+        }
+      if (!port->rx_active && !port->rx_reconfiguring && !port->rx_starting)
+        {
+          spin_unlock_irqrestore(&priv->lock, flags);
+          res = uart_res(OS_UNSUPPORTED);
+          break;
+        }
+      sync_dma_rx_progress_locked(port, NULL, NULL);
+      if (port->rx_active != wait_active ||
+          port->rx_unread_bytes != wait_unread ||
+          port->rx_overrun_seq != wait_seq ||
+          port->rx_pending_flags != wait_flags)
+        {
+          spin_unlock_irqrestore(&priv->lock, flags);
+          continue;
+        }
+      port->reader_waiting = true;
+      spin_unlock_irqrestore(&priv->lock, flags);
 
       res = os_typed_sem_wait_deadline(&priv->rx_sem, deadline, OS_DOMAIN_UART);
+
+      flags = spin_lock_irqsave(&priv->lock);
+      port->reader_waiting = false;
+      spin_unlock_irqrestore(&priv->lock, flags);
+
       if (res.code != OS_OK)
         {
-          flags = spin_lock_irqsave(&priv->lock);
-          rc = try_extract_rx_locked(port, start_abort_seq, buf, cap, &local_info);
-          spin_unlock_irqrestore(&priv->lock, flags);
-
+          rc = try_extract_rx_pass(port, start_abort_seq, buf, cap, &local_info,
+                                   &wait_unread, &wait_seq, &wait_flags,
+                                   &wait_active);
           if (rc > 0)
             {
               *out = local_info;
               res = OS_RESULT_OK;
             }
-          else if (rc < 0)
+          else if (rc == -1)
             {
               res = uart_res(OS_CANCELLED);
+            }
+          else if (rc == -2)
+            {
+              res = uart_res(OS_UNSUPPORTED);
             }
           break;
         }
@@ -1518,6 +2523,7 @@ os_result os_uart_read(os_uart uart,
 
   flags = spin_lock_irqsave(&priv->lock);
   port->reader_busy = false;
+  port->reader_waiting = false;
   spin_unlock_irqrestore(&priv->lock, flags);
 
   release_session_op(port);
@@ -1552,6 +2558,7 @@ os_result os_uart_abort(os_uart uart)
     }
 
   port->abort_seq++;
+  port->reader_waiting = false;
   spin_unlock_irqrestore(&priv->lock, flags);
 
   wake_all_waiters(port);
@@ -1574,7 +2581,7 @@ os_result os_uart_get_state(os_uart uart, os_uart_state *out)
   priv = port_priv(port);
 
   flags = spin_lock_irqsave(&priv->lock);
-  sync_rx_ring_locked(port, NULL, NULL);
+  sync_dma_rx_progress_locked(port, NULL, NULL);
   out->actual_line = port->actual_line;
   out->rx_bytes = port->rx_total;
   out->tx_bytes = port->tx_total;

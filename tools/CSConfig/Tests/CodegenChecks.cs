@@ -586,9 +586,9 @@ static void TestUartFamilyConfigClangCompile(string repoRoot, string workDir)
 
     var smokeNodes = new List<UartNodeBase>(boardUarts)
     {
-        new SmokeUartNode("smoke_cr", UartFamily.Line(115200), UartRx.Delimited(128, 4, UartRxDelimiter.Cr)),
-        new SmokeUartNode("smoke_lf", UartFamily.Line(115200, UartParity.Even), UartRx.Delimited(128, 4, UartRxDelimiter.Lf)),
-        new SmokeUartNode("smoke_crlf", UartFamily.Line(9600, UartParity.Odd), UartRx.Delimited(128, 4, UartRxDelimiter.CrLf)),
+        new SmokeUartNode("smoke_cr", UartFamily.Line(115200), UartRx.Delimited(128, UartRxDelimiter.Cr)),
+        new SmokeUartNode("smoke_lf", UartFamily.Line(115200, UartParity.Even), UartRx.Delimited(128, UartRxDelimiter.Lf)),
+        new SmokeUartNode("smoke_crlf", UartFamily.Line(9600, UartParity.Odd), UartRx.Delimited(128, UartRxDelimiter.CrLf)),
     };
 
     var collector = new IncludeCollector();

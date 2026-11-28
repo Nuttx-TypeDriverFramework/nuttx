@@ -199,6 +199,12 @@ os_result os_platform_boot(const uint8_t *blob,
                            uint32_t blob_bytes,
                            const os_platform_boot_desc *boot_desc);
 
+typedef os_result (*os_platform_memory_sync_fn)(const os_memory_window *windows,
+                                                uint32_t count);
+
+void os_platform_set_memory_sync_hook(os_platform_memory_sync_fn fn);
+const os_memory_window *os_platform_memory_windows(uint32_t *out_count);
+
 void os_platform_note_boot_flags(uint32_t flags);
 uint32_t os_platform_get_boot_flags(void);
 const char *os_platform_board_name(void);

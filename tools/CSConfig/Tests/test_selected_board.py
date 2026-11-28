@@ -203,7 +203,7 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             [
                 Base.Device("uart0"),
                 Stm32H7Uart.Create("uart2", h7, clk, h7.USART3, h7.PB10, h7.PB11,
-                    UartFamily.Line(9600, UartParity.Even), UartRx.Raw(512), useDma: false),
+                    UartFamily.Line(9600, UartParity.Even), UartRx.Raw(), useDma: false),
             ];
         }
     }
@@ -282,16 +282,16 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             self.assertEqual(decoded["root"]["nodes"]["aliases"]["properties"]["debug"]["value"], "uart0")
             self.assertEqual(decoded["root"]["nodes"]["aliases"]["properties"]["modbus"]["value"], "uart1")
             devices = decoded["root"]["nodes"]["devices"]["nodes"]
-            self.assertEqual(devices["uart0"]["nodes"]["family-config"]["properties"]["use_dma"]["value"], 1)
-            self.assertEqual(devices["uart1"]["nodes"]["family-config"]["properties"]["use_dma"]["value"], 1)
+            self.assertEqual(devices["uart0"]["nodes"]["family-config"]["nodes"]["dma"]["properties"]["use_rx_dma"]["value"], 1)
+            self.assertEqual(devices["uart1"]["nodes"]["family-config"]["nodes"]["dma"]["properties"]["use_rx_dma"]["value"], 1)
 
             # Mutating board.cs updates board.dtb cleanly.
             author = board_pkg / "boards/ics-stm32h723zg/devicetree/board.cs"
             valid = author.read_text(encoding="utf-8")
             author.write_text(
                 valid.replace("rx: H723.PA10", "rx: H723.PB7")
-                .replace("line: UartFamily.Line(115200), rxMode: UartRx.Raw(ringBytes: 4096),\n            useDma: true, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
-                         "line: UartFamily.Line(460800), rxMode: UartRx.Raw(ringBytes: 4096),\n            useDma: true, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3"),
+                .replace("line: UartFamily.Line(115200), rxMode: UartRx.Raw(),\n            useDma: true, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
+                         "line: UartFamily.Line(460800), rxMode: UartRx.Raw(),\n            useDma: true, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3"),
                 encoding="utf-8",
             )
             subprocess.run(["cmake", "--build", str(build), "--target", "devicetree"], env=env, check=True)
@@ -305,12 +305,12 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
 
             for replacement, diagnostic in (
                 (('Console = "uart0"', 'Console = "missing_uart"'), "devicetree/board.cs:Chosen OSCFG_TOPOLOGY"),
-                (("line: UartFamily.Line(115200), rxMode: UartRx.Raw(ringBytes: 4096),\n            useDma: true, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
-                  "line: UartFamily.Line(8300000), rxMode: UartRx.Raw(ringBytes: 4096),\n            useDma: true, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3"), "OSCFG_CLOCK_CONFLICT: UART 'uart1' baudrate error for 8300000 bps exceeds 2%"),
-                (("rxMode: UartRx.Raw(ringBytes: 4096),\n            useDma: true, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
-                  "rxMode: UartRx.Raw(ringBytes: 64),\n            useDma: false"), "devicetree/board.cs:Devices OSCFG_CONFIG_MISSING"),
-                (("rxMode: UartRx.Raw(ringBytes: 4096),\n            useDma: true, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
-                  "rxMode: UartRx.Raw(ringBytes: 255),\n            useDma: true, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3"), "devicetree/board.cs:Devices OSCFG_DMA_DOMAIN"),
+                (("line: UartFamily.Line(115200), rxMode: UartRx.Raw(),\n            useDma: true, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
+                  "line: UartFamily.Line(8300000), rxMode: UartRx.Raw(),\n            useDma: true, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3"), "OSCFG_CLOCK_CONFLICT: UART 'uart1' baudrate error for 8300000 bps exceeds 2%"),
+                (("rxMode: UartRx.Raw(),\n            useDma: true, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
+                  "rxMode: UartRx.Delimited(0),\n            useDma: false"), "devicetree/board.cs:Devices OSCFG_CONFIG_MISSING"),
+                (("rxMode: UartRx.Raw(),\n            useDma: true, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
+                  "rxMode: UartRx.Raw(),\n            useDma: true, rxDma: null, txDma: null"), "devicetree/board.cs:Devices OSCFG_DMA_DOMAIN"),
                 (('Name => "ics-stm32h723zg";', 'Name => "ics-stm32h723zg"; public string ConfigName => "x";'), "devicetree/board.cs:ConfigName OSCFG_TOPOLOGY: ConfigName branching is forbidden"),
             ):
                 mutated = valid.replace(*replacement)

@@ -159,6 +159,7 @@ try
     Check(fwC.Contains("#include <w25qxx/w25qxx.h>", StringComparison.Ordinal), "typed_firmware.c must include w25qxx/w25qxx.h");
     Check(fwC.Contains("g_os_spi_devs[1u]", StringComparison.Ordinal), "typed_firmware.c must allocate g_os_spi_devs[1u]");
     Check(fwC.Contains("g_os_mtd_devs[1u]", StringComparison.Ordinal), "typed_firmware.c must allocate g_os_mtd_devs[1u]");
+    Check(!fwC.Contains("dma_nc_", StringComparison.Ordinal), "ADR-005 typed_firmware.c must emit zero dma_nc_ sections");
     Check(devH.Contains("#define OS_ALIAS_STORAGE (&g_os_alias_storage)", StringComparison.Ordinal), "devices.h must emit OS_ALIAS_STORAGE");
     Check(File.Exists(Path.Combine(genDir, "board.dtb")) &&
           File.Exists(Path.Combine(genDir, "spi-test-board-b.dtb")),
@@ -253,7 +254,7 @@ sealed class DuplicateCsPinBoard(PartSelection h7, Stm32H7ClockPlanAdapter clk) 
             var bus = SpiBus;
             return
             [
-                Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw(512)),
+                Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw()),
                 bus,
                 FlashPrimary(bus),
                 FlashSecondary(bus)
@@ -268,7 +269,7 @@ sealed class DuplicateCsPinBoard(PartSelection h7, Stm32H7ClockPlanAdapter clk) 
 sealed class CsConflictsWithUartBoard(PartSelection h7, Stm32H7ClockPlanAdapter clk) : BoardDefinition
 {
     private Stm32H7UartNode ConsoleUart =>
-        Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw(512));
+        Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw());
     private W25qxxNode FlashBadCs(ISpiBus bus) => W25qxx.Create("flash0", bus, cs: h7.PA9);
 
     public override string Name => "uart-cs-conflict-board";
@@ -300,7 +301,7 @@ sealed class ValidDualSlaveBoard(PartSelection h7, Stm32H7ClockPlanAdapter clk) 
                 rxDma: h7.DMA1.Stream4, txDma: h7.DMA1.Stream5);
             return
             [
-                Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw(512)),
+                Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw()),
                 bus,
                 W25qxx.Create("flash0", bus, cs: h7.PE4),
                 W25qxx.Create("flash1", bus, cs: h7.PE3)
@@ -325,9 +326,9 @@ class ReservedSpiW25qMainBoard(PartSelection h7, Stm32H7ClockPlanAdapter clk) : 
     public override IClockPlan Clock => clk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw(512),
+        Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw(),
             useDma: true, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1),
-        Stm32H7Uart.Create("uart1", h7, clk, h7.USART2, h7.PD5, h7.PA3, UartFamily.Line(115200), UartRx.Raw(512),
+        Stm32H7Uart.Create("uart1", h7, clk, h7.USART2, h7.PD5, h7.PA3, UartFamily.Line(115200), UartRx.Raw(),
             useDma: true, rxDma: h7.DMA1.Stream2, txDma: h7.DMA1.Stream3)
     ];
     public override Aliases Aliases => new() { ["debug"] = "uart0", ["modbus"] = "uart1" };
@@ -355,9 +356,9 @@ sealed class DerivedSpiW25qBoardB(PartSelection h7, Stm32H7ClockPlanAdapter clk)
                 maxHz: 20_000_000, useDma: true, rxDma: h7.DMA1.Stream4, txDma: h7.DMA1.Stream5);
             return
             [
-                Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw(512),
+                Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw(),
                     useDma: true, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1),
-                Stm32H7Uart.Create("uart1", h7, clk, h7.USART2, h7.PD5, h7.PA3, UartFamily.Line(115200), UartRx.Raw(512),
+                Stm32H7Uart.Create("uart1", h7, clk, h7.USART2, h7.PD5, h7.PA3, UartFamily.Line(115200), UartRx.Raw(),
                     useDma: true, rxDma: h7.DMA1.Stream2, txDma: h7.DMA1.Stream3),
                 spi4,
                 W25qxx.Create("flash0", spi4, cs: h7.PE4, maxHz: 20_000_000)

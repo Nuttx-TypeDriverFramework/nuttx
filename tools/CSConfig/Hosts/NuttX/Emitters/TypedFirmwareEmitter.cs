@@ -59,14 +59,42 @@ public static class TypedFirmwareEmitter
             includes.Add(clkCfg);
 
         var numericIdents = new Dictionary<string, (ulong Value, CIntKind Kind)>(StringComparer.Ordinal);
+        foreach (var fam in main.IncludedFamilies)
+        {
+            if (fam.ConfigSchema is { } famSchemaProto)
+                CollectNumericCIdents(famSchemaProto, numericIdents, includes);
+        }
+        foreach (var drv in main.IncludedDrivers)
+        {
+            if (drv.ConfigSchema is { } drvSchemaProto)
+                CollectNumericCIdents(drvSchemaProto, numericIdents, includes);
+        }
+        foreach (var prov in main.Providers)
+        {
+            if (prov.ConfigSchema is { } provSchemaProto)
+                CollectNumericCIdents(provSchemaProto, numericIdents, includes);
+        }
         if (main.Clock.Config is { } clkConfig)
-            CollectNumericCIdents(clkConfig, numericIdents);
+            CollectNumericCIdents(clkConfig, numericIdents, includes);
         foreach (var dev in main.Devices)
         {
-            CollectNumericCIdents(dev.HwConfig, numericIdents);
-            CollectNumericCIdents(dev.FamilyConfig, numericIdents);
+            CollectNumericCIdents(dev.HwConfig, numericIdents, includes);
+            CollectNumericCIdents(dev.FamilyConfig, numericIdents, includes);
             foreach (var res in dev.Resources)
-                CollectNumericCIdents(res.Config, numericIdents);
+                CollectNumericCIdents(res.Config, numericIdents, includes);
+        }
+
+        foreach (var derived in profile.DerivedBoards)
+        {
+            if (derived.Platform.Clock.Config is { } dClk)
+                CollectNumericCIdents(dClk, numericIdents, includes);
+            foreach (var dDev in derived.Platform.Devices)
+            {
+                CollectNumericCIdents(dDev.HwConfig, numericIdents, includes);
+                CollectNumericCIdents(dDev.FamilyConfig, numericIdents, includes);
+                foreach (var dRes in dDev.Resources)
+                    CollectNumericCIdents(dRes.Config, numericIdents, includes);
+            }
         }
 
         // Extract schemas for included drivers, families, and providers.
@@ -268,12 +296,18 @@ public static class TypedFirmwareEmitter
         // 3. Static RAM pools & family storage pools.
         uint deviceCapacity = ComputeDeviceCapacity(profile);
         uint resourceCapacity = ComputeResourceCapacity(profile, deviceCapacity);
-        uint configArenaBytes = deviceCapacity > 0u ? Math.Max(4096u, checked(deviceCapacity * 1024u)) : 0u;
+        uint memWinArenaBytes = checked((uint)main.MemoryWindows.Count * 128u);
+        uint configArenaBytes = (deviceCapacity > 0u || main.MemoryWindows.Count > 0)
+            ? Math.Max(4096u, checked(deviceCapacity * 1024u + memWinArenaBytes))
+            : 0u;
 
         if (deviceCapacity > 0u)
         {
             sb.Append($"static os_device_desc g_os_device_descs[{deviceCapacity}u];\n");
             sb.Append($"static os_resource g_os_resource_pool[{resourceCapacity}u];\n");
+        }
+        if (configArenaBytes > 0u)
+        {
             sb.Append($"_Alignas(8) static uint8_t g_os_config_arena[{configArenaBytes}u];\n\n");
         }
 
@@ -284,8 +318,7 @@ public static class TypedFirmwareEmitter
         {
             var uartPools = UartFamily.Package.BuildStoragePools(
                 profile.UartCapacity,
-                main.Devices,
-                profile.HeadroomMemoryDomain);
+                main.Devices);
             foreach (var pool in uartPools)
             {
                 if (pool.ElementType == UartFamily.Ref.DeviceType)
@@ -297,10 +330,7 @@ public static class TypedFirmwareEmitter
                 {
                     storagePools.Add(pool);
                     string alignAttr = pool.Align > 0u ? $"_Alignas({pool.Align}u) " : string.Empty;
-                    string sectionAttr = !string.IsNullOrWhiteSpace(pool.Section)
-                        ? $" __attribute__((section({CValueEmitter.EscapeStringLiteral(pool.Section)})))"
-                        : string.Empty;
-                    sb.Append($"{alignAttr}static {pool.ElementType.Name} {pool.Symbol}[{pool.Count}u]{sectionAttr};\n");
+                    sb.Append($"{alignAttr}static {pool.ElementType.Name} {pool.Symbol}[{pool.Count}u];\n");
                 }
             }
             if (uartPools.Count > 0)
@@ -588,11 +618,13 @@ public static class TypedFirmwareEmitter
 
     private static void CollectNumericCIdents(
         CValue value,
-        Dictionary<string, (ulong Value, CIntKind Kind)> collected)
+        Dictionary<string, (ulong Value, CIntKind Kind)> collected,
+        IncludeCollector includes)
     {
         switch (value)
         {
             case CIdent id when id.NumericValue is ulong num:
+                includes.Add(id.Header);
                 if (collected.TryGetValue(id.Name, out var existing))
                 {
                     if (existing.Value != num || existing.Kind != id.NumericKind)
@@ -609,12 +641,12 @@ public static class TypedFirmwareEmitter
 
             case CStruct st:
                 foreach (var field in st.Fields)
-                    CollectNumericCIdents(field.Value, collected);
+                    CollectNumericCIdents(field.Value, collected, includes);
                 break;
 
             case CArray arr:
                 foreach (var item in arr.Items)
-                    CollectNumericCIdents(item, collected);
+                    CollectNumericCIdents(item, collected, includes);
                 break;
         }
     }

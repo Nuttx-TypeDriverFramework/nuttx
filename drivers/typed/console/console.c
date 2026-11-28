@@ -1032,31 +1032,41 @@ os_result os_console_late_initialize(void)
 
   if (g_console.handed_off && g_console.uart.v != 0u)
     {
+      os_platform_release_console_boot_clock();
       return OS_RESULT_OK;
     }
 
   dev = os_platform_chosen_console();
   if (dev == NULL || dev->name == NULL)
     {
+      os_platform_release_console_boot_clock();
       return OS_RESULT_OK;
     }
 
   if (dev->family != OS_FAMILY_UART)
     {
+      os_platform_release_console_boot_clock();
       return os_typed_res(OS_CONFIG_CONFLICT, OS_DOMAIN_PLATFORM, 0u, 0u);
     }
 
   n = snprintf(path, sizeof(path), "/dev/typed/%s", dev->name);
   if (n <= 0 || (size_t)n >= sizeof(path))
     {
+      os_platform_release_console_boot_clock();
       return os_typed_res(OS_INVALID_ARGUMENT, OS_DOMAIN_PLATFORM, 0u, 0u);
     }
 
   res = os_uart_open_path(path, &g_console.uart);
   if (res.code != OS_OK)
     {
+      os_platform_release_console_boot_clock();
       return res;
     }
+
+  /* Console UART session now holds its own clock reference (1 -> 2 -> 1);
+   * release the boot-handoff reference cleanly.
+   */
+  os_platform_release_console_boot_clock();
 
   g_console.rx_listener.on_event = console_on_uart_event;
   res = os_uart_set_listener(g_console.uart, &g_console.rx_listener,
@@ -1084,6 +1094,7 @@ os_result os_console_late_initialize(void)
   console_wake_rx_waiters(&g_console);
   return OS_RESULT_OK;
 #else
+  os_platform_release_console_boot_clock();
   return OS_RESULT_OK;
 #endif
 }

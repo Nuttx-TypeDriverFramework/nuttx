@@ -80,11 +80,14 @@ typedef enum os_family_kind
 
 typedef struct os_result
 {
-  uint32_t code;
-  uint16_t domain;
-  uint16_t flags;
+  uint16_t code;
+  uint8_t domain;
+  uint8_t flags;
   uint32_t detail;
 } os_result;
+
+_Static_assert(sizeof(os_result) == 8u,
+               "os_result must fit in 64-bit register pair");
 
 #define OS_RESULT_OK ((os_result){ OS_OK, 0u, 0u, 0u })
 
@@ -115,6 +118,7 @@ typedef struct os_deadline
   ((type *)((uintptr_t)(1 ? (ptr) : &((type *)0)->member) - offsetof(type, member)))
 
 uint64_t os_typed_now_ns(void);
+void os_typed_sleep_us(uint32_t us);
 
 #ifdef __cplusplus
 }
