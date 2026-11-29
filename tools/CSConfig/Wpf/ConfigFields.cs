@@ -36,17 +36,19 @@ public sealed class ConfigFields : StackPanel
         if (selected == null || field == null || selected.Kind is "menu" or "comment") return;
         var node = selected;
         rendering = true;
-        var panel = new StackPanel { Margin = new Thickness(0, 4, 0, 8) };
+        var panel = new StackPanel { Margin = new Thickness(0, 4, 0, 8), Background = new SolidColorBrush(Color.FromRgb(0xF6, 0xFA, 0xF8)) };
         panel.Children.Add(new TextBlock { Text = "配置值",
-            FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
+            FontSize = 12.5, Foreground = new SolidColorBrush(Color.FromRgb(0x48, 0x66, 0x5E)),
+            FontWeight = FontWeights.SemiBold, Margin = new Thickness(12, 10, 12, 6), TextWrapping = TextWrapping.Wrap });
         Control editor;
         if (field.Kind is FieldKind.Choice or FieldKind.Boolean or FieldKind.Tristate)
-            editor = new ComboBox { MinWidth = 100, HorizontalAlignment = HorizontalAlignment.Left, Padding = new Thickness(5) };
-        else editor = new TextBox { Padding = new Thickness(6) };
+            editor = new ComboBox { MinWidth = 160, HorizontalAlignment = HorizontalAlignment.Left, Padding = new Thickness(8, 5, 8, 5), Margin = new Thickness(12, 0, 12, 10) };
+        else editor = new TextBox { Padding = new Thickness(8, 6, 8, 6), MinWidth = 240, Margin = new Thickness(12, 0, 12, 10) };
         AutomationProperties.SetAutomationId(editor, "editor-" + (node.Name ?? node.Prompt));
         AutomationProperties.SetName(editor, node.Prompt);
         panel.Children.Add(editor);
-        var readout = new TextBlock { FontSize = 17, FontWeight = FontWeights.SemiBold };
+        var readout = new TextBlock { FontSize = 16, FontFamily = new FontFamily("Consolas, Segoe UI, Microsoft YaHei UI"),
+            Foreground = new SolidColorBrush(Color.FromRgb(0x16, 0x53, 0x45)), FontWeight = FontWeights.SemiBold, Margin = new Thickness(12, 0, 12, 10) };
         AutomationProperties.SetAutomationId(readout, "value-" + node.Name);
         panel.Children.Add(readout);
         var bound = new Row(node, field.Kind, panel, readout, editor);
