@@ -10,7 +10,7 @@
 
 ### 1.1 我们要解决的问题
 
-1. **同一份固件适配多种硬件**。工业产品通常有多种板子（不同接线、不同外设组合、不同晶振），但芯片相同。为每种板子单独编译、单独测试、单独发布固件，维护成本随板子数量成倍增长。**本产品的第一功能是：一份固件可以运行在多块板子上，每块板子对应一份二进制设备树（DTB），烧录不同的 DTB 即可适配不同的板子；固件还可以预留当前板子没有用到的驱动（例如 SPI、W25Qxx），供以后的板子直接使用。**
+1. **同一份固件适配多种硬件**。工业产品通常有多种板子（不同接线、不同外设组合与片外器件），但芯片与系统时钟方案相同。为每种板子单独编译、单独测试、单独发布固件，维护成本随板子数量成倍增长。**本产品的第一功能是：一份固件可以运行在多块板子上，每块板子对应一份纯标准格式的二进制设备树（DTB，`0xd00dfeed`），烧录不同的 DTB 即可适配不同的板子；固件还可以预留当前板子没有用到的驱动（例如 SPI、W25Qxx），供以后的板子直接使用。**
 2. **弱类型的外设接口**。`open/read/write/ioctl(fd, cmd, void*)` 把结构化外设压扁成字节流，编译器无法检查参数类型，帧边界、零拷贝接收、超时、取消、关闭排空都缺乏统一语义。
 3. **硬件配置错误要到上板才发现**。引脚复用、时钟、波特率误差、DMA 争用散落在 Kconfig、文本 DTS 和宏里，确定性的物理错误往往到固件烧录后外设静默失效才被发现。
 4. **魔改 RTOS 变成无法升级的孤岛**。芯片与板级代码散落在内核仓，逐渐丧失合入上游修复和演进的能力。
@@ -74,7 +74,7 @@ os_result modbus_task(void)
 - **主板硬件**：外设实例与引脚、可用的 DMA stream、晶振与时钟方案、片外器件及其总线挂接、设备级参数（波特率、接收模式、缓冲区大小、是否使用 DMA）、别名（`aliases`）和控制台（`chosen`）。它生成内嵌在固件中的默认 DTB。
 - **固件级声明**（`Firmware` 段）：只写**主板设备隐含需要之外**的内容，包括 DTB 分区地址、预留驱动 `AlsoSupport`（例如主板没有 SPI，但要让以后的板子可以用 SPI 和 W25Qxx）、容量上调、只在部分板子上存在的可选别名。主板上用到的驱动自动编入固件，不需要重复声明。
 
-另一块板子要用同一份固件时，为它写一个**衍生板文件**：继承主板文件，只写硬件差异，生成自己的 DTB；它不能修改固件级声明。
+另一块板子要用同一份固件时，为它写一个**衍生板文件**：继承主板文件（共享主板的固件级声明与系统时钟方案），只写设备拓扑、别名与控制台差异，生成自己的纯标准 FDT（`.dtb`）；它不能修改固件级声明或系统时钟方案。
 
 - IDE 补全即数据手册：`chip.USART1`、`chip.PA9`、`chip.DMA1.Stream0`，不存在的引脚和外设在类型层面写不出来。
 - 以下错误在 Host 构建时报错，并指向具体文件和字段：引脚未引出或不支持该复用、PLL/VCO/总线频率越界、波特率误差超限、引脚/外设/DMA/IRQ 争用、衍生板用到了未收录的驱动、超出容量上限、缺少必需的别名。
@@ -85,7 +85,7 @@ os_result modbus_task(void)
 - 芯片包位于 `modules/<Vendor>/soc/<family>/`，与内核仓解耦，只依赖公开头文件。
 - **只提供数据，不写代码生成器**：芯片模型（Series → Line → Package，引脚数据来自原厂 XML 并校验哈希）、Provider 节点、外设节点。节点返回带类型的 C 值（`CValue`），C 代码和 DTB 由通用层生成。
 - **系列与型号分离**：系列公共驱动和全芯片共享 Provider（时钟、引脚、中断、DMA）面向整个系列编写；型号差异只放在型号子目录的变体钩子和数据中。
-- **原厂库使用规则**：内核外设族层统一包办 DMA 可达性、Cache 同步与分片兜底后，芯片适配层按显式 `cpu` / `dma` 槽位采用**控制面 HAL + 数据面 LL/HAL** 对接原厂库（如控制面调用 `HAL_UART_Init` / `HAL_SPI_Init`，数据面通过芯片共享 DMA Provider 与 `LL_*` 驱动传输；设备识别握手阶段允许直接使用简短轮询完成）。禁止直接裸写寄存器位域。
+- **原厂库使用规则**：内核外设族层统一包办 DMA 可达性、Cache 同步、分片兜底与 `Poll` / `Irq` / `Dma` 三态传输分流后，芯片适配层按显式 `poll` / `irq` / `dma` 槽位采用**控制面 HAL + 数据面 LL/HAL** 对接原厂库（如控制面调用 `HAL_UART_Init` / `HAL_SPI_Init`，数据面通过芯片共享 DMA Provider 与 `LL_*` 驱动传输；设备识别握手与极短微包允许直接使用 `poll` 短轮询完成；未支持的槽位可留 `NULL` 由构建期静态校验）。禁止直接裸写寄存器位域。
 
 ### 3.4 片外器件驱动工程师
 
@@ -120,13 +120,12 @@ flowchart TB
     FAM --> CG
     MB -->|"芯片事实 + 驱动符号（OS_UART、OS_SPI、W25QXX ...）"| CS
   end
-  CG -->|"驱动表 / 解码表 / 静态池 / 别名表 / Flash 布局 / 内嵌默认 DTB"| FW["固件（一份）"]
+  CG -->|"驱动表 / 解码表 / 时钟与早期串口 C 结构体 / 静态池 / 别名表 / Flash 布局 / 内嵌默认 DTB"| FW["固件（一份）"]
   CS -->|"config.h：决定编译哪些驱动"| FW
-  CG -->|"每块板一份"| DTB["*.dtb、*-dtb.hex"]
+  CG -->|"每块板一份纯标准 FDT"| DTB["*.dtb、*-dtb.hex"]
   subgraph MCU["上电"]
-    S0["Stage 0：校验并直读定长前置头<br/>失败则使用内嵌默认 DTB"] --> CLK["配 PLL + 开 Cache + 点亮早期串口"]
-    CLK --> NX["nx_start"]
-    NX --> BOOT["board_late_initialize → os_platform_boot<br/>解码 FDT 树 → 解析别名 → 父先子后 probe"]
+    S0["Stage 0：读取编译期 C 结构体<br/>配 PLL + 开 MPU/Cache + 点亮早期串口 + 注册 SoC 钩子"] --> NX["nx_start（drivers_initialize 注册早期 /dev/console）"]
+    NX --> BOOT["标准框架 board_late_initialize → os_platform_boot_late<br/>1. memory_init / memory_sync（先于任何 probe）→ 2. os_platform_boot_partition（校验/回退标准 FDT + Stage 10..60 父先子后 probe）<br/>→ 3. os_console_late_initialize → 4. early_retire（退役未认领早期串口）→ 5. [TYPED-BOOT] + 可选弱钩子 os_board_late_hook"]
     BOOT --> APP["应用任务"]
   end
   FW --> MCU
@@ -138,7 +137,7 @@ flowchart TB
 | 层 | 位置 | 允许依赖 | 禁止 |
 |---|---|---|---|
 | 应用 | `apps/`、客户应用 | `<nuttx/typed/*.h>`、`<generated/typed/devices.h>`、POSIX | 直接操作 HAL 或寄存器；对硬件外设使用 `ioctl` |
-| 板包 | `modules/<V>/boards/<b>/devicetree/`（`board.cs` 与可选的 `derived/*.cs`） | 芯片包、器件包公开模型 | 会话数量；`ConfigName` 分支；Host 生成器；C 代码字符串；衍生板修改固件级声明 |
+| 板包 | `modules/<V>/boards/<b>/`（`devicetree/board.cs`、可选 `derived/*.cs`、`configs/` 与链接脚本；标准单板零手写 `.c`） | 芯片包、器件包公开模型 | 手写板级启动胶水 `.c` 或引用 `<arch/chip/...>`；会话数量；`ConfigName` 分支；Host 生成器；C 代码字符串；衍生板修改固件级声明或系统时钟方案 |
 | 芯片包 | `modules/<V>/soc/<family>/` | 通用契约、族包；`<nuttx/typed/*.h>`、`<nuttx/typed/backend/*.h>`；原厂 HAL/LL/SPL；公共 `arch/` 原语 | 拼接 C 代码字符串；include 内核私有头；引用板包；在系列公共代码中写死某个型号 |
 | 片外器件包 | `modules/<V>/devices/<dev>/` | 通用契约、族包；公开头文件 | 引用任何芯片类型 |
 | 驱动框架 | `nuttx/include/nuttx/typed/`、`nuttx/drivers/typed/` | 上游内核基础原语 | 厂商类型；后台框架线程；重型异步请求队列；公开与后端契约中的裸 `void*` |
@@ -151,13 +150,13 @@ flowchart TB
 
 > 本章是原则性摘要。精确定义以 [v2 需求规格](v2-requirements.md) 第 2 节（DEC-1 至 DEC-17）与第 5–7 节为准。
 
-1. **DTB 是唯一的设备实例来源（两段式结构）**。`.dtb` 由“定长前置引导头 + 标准 FDT 树”组成：Stage 0（PLL 未配、Cache 未开）只校验并直读定长前置头以点亮时钟、Cache 和早期串口，失败时使用内嵌默认 DTB；进入 `nx_bringup` 后再运行完整的 FDT 树解码器。SD 卡只作为更新通道。不存在 BuiltIn 第二条路径。
+1. **纯标准 FDT（`0xd00dfeed`）是唯一的设备实例来源，系统时钟与早期串口生成为编译期 C 结构体**。`.dtb` 为 100% 纯净的标准大端 FDT（不含任何定长前置引导头或时钟树参数），只描述设备实例、资源、别名与内存窗口；PLL 时钟树与可选的早期轮询串口由 Codegen 生成为强类型 `const` C 结构体编入 `typed_firmware.c`，供 Stage 0 直接读取完成早期初始化（零早期 Flash DTB 访问）；进入 `nx_bringup` 后由 `os_platform_boot_partition` 完整校验外部 Flash 分区的标准 FDT（未烧录、CRC 错误或指纹不匹配时自动回退至内嵌默认 DTB）并解码启动。SD 卡只作为更新通道。不存在 BuiltIn 第二条设备表路径。
 2. **类型由编译器检查，全面消除裸 `void*`**。驱动用 `OS_DRIVER(sym, cfg_type, probe)` 定义，配置类型名固定为 `<sym>_config_t`；字节缓冲统一用 `uint8_t *`，后端与事件监听器统一用侵入式基类结构体指针（配合 `OS_CONTAINER_OF`）；DTB 解码表用 `offsetof`/`sizeof` 对照真实头文件生成。
 3. **驱动收录**。主板文件中声明的设备所需的驱动自动编入固件，`AlsoSupport` 只列预留驱动；驱动对应的 CSConfig 符号只由 `board.cs` 推导，在 menuconfig 中只读。驱动与 Provider 是链接期对象，设备与驱动的绑定通过 Host 生成的驱动表完成；Provider 由对象指针引用，没有注册表和魔数 ID。DMA 是与时钟、引脚、中断并列的资源。
 4. **别名**。对齐 Linux 设备树的 `aliases` 与 `chosen`：应用面向的名字和外设族在编译期固定；指向哪个物理设备由 DTB 决定。主板上的别名对所有板子都是必需的，缺失或其设备 probe 失败则启动失败；可选别名缺失时打开返回 `OS_NOT_FOUND`。
 5. **执行与会话模型**。常规读写采用同步阻塞、带截止时间、可跨任务中止，串口接收直接拷入用户 `buf`；同时提供零后台线程的轻量侵入式底层事件回调（供上层任务发信号量或 `/dev/console` 唤醒使用）；删除重型异步请求、16KB 事件环和框架后台线程。点对点外设（如 UART）单会话独占，共享主控总线（如 SPI、I2C）天然支持多从机多会话并发与事务级互斥仲裁。
 6. **句柄**。所有对外句柄都是带代际号的值类型，旧句柄必定被拒绝。
-7. **全可缓存内存、内核全托管 DMA 与 Cache Line 安全（[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**。全片保持标准可缓存内存布局，**不在链接脚本中强制划分 Non-Cacheable 专区**，统一通过 32B Cache Line 独占对齐与显式 D-Cache `Clean` / `Invalidate` 保证一致性；内核外设族层全权托管调用者缓冲区与单内核循环接收环的可达性、对齐检查与内部 `_Alignas(cache_line)` Bounce 兜底（TX 写回 Clean、RX 对齐双 Invalidate、非对齐首尾或不可达 DTCM/片外内存窗口走分片 Bounce），严禁对共享 Cache Line 的非对齐 RX 缓冲区直接 Invalidate；数据面在显式禁 Bounce 时严禁静默改用轮询，握手/控制面允许使用短轮询。
+7. **全可缓存内存、内核全托管 DMA 与 `Poll / Irq / Dma` 三态传输契约（[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**。全片保持标准可缓存内存布局，**不在链接脚本中强制划分 Non-Cacheable 专区**，统一通过 32B Cache Line 独占对齐与显式 D-Cache `Clean` / `Invalidate` 保证一致性；传输模式（`Poll` 线程态开中断轮询、`Irq` 硬件中断、`Dma` 总线搬运）**一律在 `board.cs` 设备树中静态声明**（流式外设支持收发独立选择），应用层 `open / send / read / transfer` 保持硬件无关，严禁在应用 API 中暴露轮询/中断切换开关。`Dma` 模式下由内核外设族层全权托管可达性、对齐检查与 `_Alignas(cache_line)` Bounce 兜底（主控外设极短微包允许自动借道 `Poll` 快径），数据面在显式禁 Bounce 时严禁静默降级；选用 `Poll`（尤其是异步 `UART RX Poll`）时须向开发者明确披露无后台蓄水池与等待期占用当前线程 CPU 的物理边界。
 8. **配置归属**。设备级参数（波特率、接收模式、缓冲区大小、是否使用 DMA）写在 `board.cs` 的设备声明上，随 DTB 下发；内核软件配置属于 CSConfig。设备树只向 CSConfig 推导客观物理事实（`ARCH_*`、`*_HAVE_*`、频率、Flash/RAM 边界）和驱动符号，绝不锁死编译 ABI、勘误开关或硬件单元启用策略。
 9. **静态内存**。框架与外设族不使用堆；所有池的大小由固件级声明中的容量上限决定。
 10. **单一驱动框架**。全系统只有强类型驱动框架；上游旧的物理驱动框架及其示例由 `convert.py` 剔除。除 `/dev/console` 适配器外，不提供任何 POSIX 字符设备形式的硬件访问，也不提供 poll/select 式的多路等待。
@@ -170,7 +169,7 @@ flowchart TB
 
 | 接缝 | 位置 | 用途 |
 |---|---|---|
-| 启动挂接 | 标准 `board_late_initialize()` | 调用 `os_platform_boot` |
+| 启动挂接 | 框架统一提供的 `board_late_initialize()`（位于 `drivers/typed/platform/boot.c`） | 执行标准化启动流水线 `os_platform_boot_late`（`memory_init` → `os_platform_boot_partition` → `os_console_late_initialize` → `early_retire` → 可选弱钩子 `os_board_late_hook`） |
 | 命名空间守卫 | `fs/inode/fs_typed_namespace.*` 及 `fs_inodereserve.c` 中的一处调用 | 禁止 VFS 在 `/dev/typed` 下注册节点 |
 | 控制台注册 | `drivers/drivers_initialize.c` 中的一处调用 | 注册 `/dev/console` 适配器 |
 | 芯片启动 | 芯片包中的 `__start()` | 上游公共 ARMv7-M 向量表与 `start()` 保持不变 |
@@ -183,7 +182,7 @@ flowchart TB
 
 | 编号 | 问题 | 合格标准 |
 |---|---|---|
-| Gate 1 新板子 | 新增一块使用同一份固件的板子（换接线、换外设组合、换晶振），是否只需要新增一个衍生板文件？ | 不改固件、不改芯片包、不改内核；生成一份新 DTB 烧录即可（前提是用到的驱动已在主板文件中收录或预留） |
+| Gate 1 新板子 | 新增一块使用同一份固件的板子（换接线、换外设组合与片外器件），是否只需要新增一个衍生板文件？ | 不改固件、不改芯片包、不改内核；生成一份新 DTB 烧录即可（前提是用到的驱动已在主板文件中收录或预留） |
 | Gate 2 同系新型号 | 芯片包新增同系列型号，是否只需新增型号数据与变体钩子？ | 系列公共驱动与共享 Provider 零修改 |
 | Gate 3 新外设族与片外器件 | 新增 SPI 与挂在其上的 W25Qxx，是否不需要修改 CSConfig 通用模块和任何已有的芯片节点？ | 是；W25Qxx 包中不出现任何芯片类型 |
 | Gate 4 类型一致性 | 删除驱动配置结构体的一个字段而不重新生成，是否编译失败？ | 是 |

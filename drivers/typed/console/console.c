@@ -1,6 +1,6 @@
 #include <nuttx/config.h>
 
-#include "drivers/typed/core/internal.h"
+#include <drivers/typed/core/internal.h>
 
 #include <ctype.h>
 #include <errno.h>
@@ -24,12 +24,14 @@
 #include <nuttx/sched.h>
 #include <nuttx/semaphore.h>
 #include <nuttx/serial/tioctl.h>
+#include <nuttx/signal.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/syslog/syslog.h>
 #include <nuttx/typed/console.h>
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/types.h>
 #ifdef CONFIG_OS_UART
+#  include <nuttx/typed/backend/uart.h>
 #  include <nuttx/typed/uart.h>
 #endif
 
@@ -56,6 +58,9 @@ struct os_console_state
   uint8_t            rx_buf[CONSOLE_RX_BUF_BYTES];
   uint32_t           rx_len;
   uint32_t           rx_offset;
+  bool               rx_disabled;
+  bool               rx_poll_mode;
+  bool               rx_poll_delim;
 #endif
 };
 
@@ -362,7 +367,8 @@ static void console_flush_rx_locked(void)
   g_console.rx_offset = 0u;
   g_console.escape = 0u;
 
-  if (g_console.handed_off && g_console.uart.v != 0u)
+  if (g_console.handed_off && g_console.uart.v != 0u &&
+      !g_console.rx_disabled && !g_console.rx_poll_delim)
     {
       while (os_uart_read(g_console.uart, g_console.rx_buf,
                           sizeof(g_console.rx_buf),
@@ -386,7 +392,8 @@ static bool console_try_fill_rx_locked(void)
   g_console.rx_len = 0u;
   g_console.rx_offset = 0u;
 
-  if (!g_console.handed_off || g_console.uart.v == 0u)
+  if (!g_console.handed_off || g_console.uart.v == 0u ||
+      g_console.rx_disabled || g_console.rx_poll_delim)
     {
       return false;
     }
@@ -471,10 +478,85 @@ static ssize_t console_read(FAR struct file *filep, FAR char *buffer,
               continue;
             }
 
+          if (g_console.handed_off && g_console.rx_disabled)
+            {
+              nxmutex_unlock(&g_console.rx_lock);
+              return recvd > 0u ? (ssize_t)recvd : (ssize_t)-ENOTSUP;
+            }
+
           if ((!canonical && recvd > 0u) || file_nonblock)
             {
               nxmutex_unlock(&g_console.rx_lock);
               return recvd > 0u ? (ssize_t)recvd : (ssize_t)-EAGAIN;
+            }
+
+          if (g_console.handed_off && g_console.uart.v != 0u &&
+              g_console.rx_poll_mode)
+            {
+              if (g_console.rx_poll_delim)
+                {
+                  uint8_t poll_buf[CONSOLE_RX_BUF_BYTES];
+                  os_uart_rx_info info;
+                  os_result pres;
+
+                  nxmutex_unlock(&g_console.rx_lock);
+                  memset(&info, 0, sizeof(info));
+                  pres = os_uart_read(g_console.uart, poll_buf,
+                                      sizeof(poll_buf), OS_DEADLINE_INFINITE,
+                                      &info);
+                  if (pres.code != OS_OK)
+                    {
+                      if (pres.code == OS_BUSY)
+                        {
+                          ret = nxsig_usleep(1000);
+                          if (ret < 0)
+                            {
+                              return recvd > 0u ? (ssize_t)recvd :
+                                                  (ssize_t)ret;
+                            }
+                        }
+                      else
+                        {
+                          return recvd > 0u ? (ssize_t)recvd :
+                                              (ssize_t)map_os_tx_error(
+                                                  pres.code);
+                        }
+                    }
+
+                  ret = nxmutex_lock(&g_console.rx_lock);
+                  if (ret < 0)
+                    {
+                      return recvd > 0u ? (ssize_t)recvd : (ssize_t)ret;
+                    }
+
+                  if (pres.code == OS_OK && info.bytes_read > 0u)
+                    {
+                      uint32_t ncopy = info.bytes_read;
+                      if (ncopy > sizeof(g_console.rx_buf))
+                        {
+                          ncopy = sizeof(g_console.rx_buf);
+                        }
+                      memcpy(g_console.rx_buf, poll_buf, ncopy);
+                      g_console.rx_len = ncopy;
+                      g_console.rx_offset = 0u;
+                    }
+                  continue;
+                }
+
+              nxmutex_unlock(&g_console.rx_lock);
+              ret = nxsig_usleep(1000);
+              if (ret < 0)
+                {
+                  return recvd > 0u ? (ssize_t)recvd : (ssize_t)ret;
+                }
+
+              ret = nxmutex_lock(&g_console.rx_lock);
+              if (ret < 0)
+                {
+                  return recvd > 0u ? (ssize_t)recvd : (ssize_t)ret;
+                }
+
+              continue;
             }
 
           nxmutex_unlock(&g_console.rx_lock);
@@ -1024,6 +1106,7 @@ static void console_on_uart_event(os_uart_listener *self, uint32_t events)
 os_result os_console_late_initialize(void)
 {
 #if defined(CONFIG_OS_UART) && defined(CONFIG_OS_CONSOLE)
+  const os_uart_family_config_t *fcfg;
   const os_device_desc *dev;
   char path[64];
   os_uart_state st;
@@ -1048,6 +1131,15 @@ os_result os_console_late_initialize(void)
       os_platform_release_console_boot_clock();
       return os_typed_res(OS_CONFIG_CONFLICT, OS_DOMAIN_PLATFORM, 0u, 0u);
     }
+
+  fcfg = (const os_uart_family_config_t *)(uintptr_t)dev->family_config;
+  g_console.rx_disabled =
+      (fcfg != NULL && fcfg->rx_mode == OS_UART_RX_DISABLED);
+  g_console.rx_poll_mode =
+      (fcfg != NULL && fcfg->rx_mode != OS_UART_RX_DISABLED &&
+       fcfg->dma.rx_mode == OS_TRANSPORT_POLL);
+  g_console.rx_poll_delim =
+      (g_console.rx_poll_mode && fcfg->rx_mode == OS_UART_RX_DELIMITED);
 
   n = snprintf(path, sizeof(path), "/dev/typed/%s", dev->name);
   if (n <= 0 || (size_t)n >= sizeof(path))

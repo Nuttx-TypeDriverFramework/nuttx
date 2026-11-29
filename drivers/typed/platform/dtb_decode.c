@@ -1,6 +1,6 @@
-#include "drivers/typed/platform/dtb_decode.h"
+#include "dtb_decode.h"
 
-#include "drivers/typed/core/internal.h"
+#include <drivers/typed/core/internal.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -71,13 +71,7 @@ typedef struct decode_ctx
   size_t err_cap;
 } decode_ctx;
 
-static uint32_t read_le32(const uint8_t *p)
-{
-  return (uint32_t)p[0] |
-         ((uint32_t)p[1] << 8) |
-         ((uint32_t)p[2] << 16) |
-         ((uint32_t)p[3] << 24);
-}
+static decode_ctx g_decode_ctx;
 
 static uint32_t read_be32(const uint8_t *p)
 {
@@ -117,91 +111,18 @@ static uint32_t crc32_ieee_update(uint32_t crc, const uint8_t *data, size_t len)
   return crc;
 }
 
-static uint32_t crc32_two_stage(const uint8_t *blob, uint32_t total_size)
+static uint32_t crc32_fdt_slot(const uint8_t *blob,
+                               uint32_t total_size,
+                               uint32_t crc_offset)
 {
   static const uint8_t zeros[4] = { 0u, 0u, 0u, 0u };
   uint32_t crc = UINT32_C(0xFFFFFFFF);
 
-  crc = crc32_ieee_update(crc, blob, 16u);
+  crc = crc32_ieee_update(crc, blob, (size_t)crc_offset);
   crc = crc32_ieee_update(crc, zeros, 4u);
-  crc = crc32_ieee_update(crc, blob + 20u, (size_t)(total_size - 20u));
+  crc = crc32_ieee_update(crc, blob + crc_offset + 4u,
+                          (size_t)(total_size - crc_offset - 4u));
   return crc ^ UINT32_C(0xFFFFFFFF);
-}
-
-bool os_dtb_early_header_check(const uint8_t *blob,
-                               uint32_t max_bytes,
-                               const uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES],
-                               uint32_t *out_boot_flags)
-{
-  uint32_t magic;
-  uint32_t format_version;
-  uint32_t header_size;
-  uint32_t total_size;
-  uint32_t expected_crc;
-  uint32_t fdt_offset;
-  uint32_t fdt_size;
-  uint32_t flags;
-
-  if (out_boot_flags != NULL)
-    {
-      *out_boot_flags = OS_BOOT_FLAG_FALLBACK_DTB;
-    }
-
-  if (blob == NULL || expected_fingerprint == NULL ||
-      max_bytes < OS_DTB_EARLY_HEADER_SIZE)
-    {
-      return false;
-    }
-
-  magic = read_le32(blob + 0x00u);
-  format_version = read_le32(blob + 0x04u);
-  header_size = read_le32(blob + 0x08u);
-  total_size = read_le32(blob + 0x0Cu);
-  expected_crc = read_le32(blob + 0x10u);
-  fdt_offset = read_le32(blob + 0x14u);
-  fdt_size = read_le32(blob + 0x18u);
-  flags = read_le32(blob + 0x1Cu);
-
-  if (magic != OS_DTB_EARLY_MAGIC ||
-      format_version != OS_DTB_FORMAT_VERSION ||
-      header_size != OS_DTB_EARLY_HEADER_SIZE ||
-      fdt_offset != OS_DTB_EARLY_HEADER_SIZE ||
-      fdt_size < 40u ||
-      total_size > max_bytes ||
-      (uint64_t)fdt_offset + (uint64_t)fdt_size != (uint64_t)total_size ||
-      (flags & ~(OS_DTB_FLAG_EARLY_CLOCK | OS_DTB_FLAG_EARLY_CONSOLE)) != 0u)
-    {
-      return false;
-    }
-
-  if (crc32_two_stage(blob, total_size) != expected_crc)
-    {
-      return false;
-    }
-
-  if (memcmp(blob + 0x20u, expected_fingerprint, OS_DTB_FINGERPRINT_BYTES) != 0)
-    {
-      if (out_boot_flags != NULL)
-        {
-          *out_boot_flags = OS_BOOT_FLAG_FALLBACK_DTB |
-                            OS_BOOT_FLAG_FINGERPRINT_MISMATCH;
-        }
-      return false;
-    }
-
-  if (out_boot_flags != NULL)
-    {
-      *out_boot_flags = OS_BOOT_FLAG_NONE;
-    }
-
-  return true;
-}
-
-bool os_dtb_early_header_valid(const uint8_t *blob,
-                               uint32_t max_bytes,
-                               const uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES])
-{
-  return os_dtb_early_header_check(blob, max_bytes, expected_fingerprint, NULL);
 }
 
 static os_result fail_decode(decode_ctx *ctx, uint16_t code, const char *msg)
@@ -744,6 +665,121 @@ static bool fdt_get_prop(const fdt_node_ref *node,
     }
 
   return false;
+}
+
+static os_result dtb_check_and_open(
+    decode_ctx *ctx,
+    const uint8_t *blob,
+    uint32_t max_bytes,
+    const uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES],
+    uint32_t *out_boot_flags,
+    fdt_view *out_view,
+    fdt_node_ref *out_root)
+{
+  const uint8_t *crc_data = NULL;
+  uint32_t crc_len = 0u;
+  uint32_t crc_offset;
+  const uint8_t *ver_data = NULL;
+  uint32_t ver_len = 0u;
+  const uint8_t *fp_data = NULL;
+  uint32_t fp_len = 0u;
+  uint32_t total_size;
+  os_result res;
+
+  if (out_boot_flags != NULL)
+    {
+      *out_boot_flags = OS_BOOT_FLAG_FALLBACK_DTB;
+    }
+
+  if (blob == NULL || expected_fingerprint == NULL || max_bytes < 40u)
+    {
+      return fail_decode(ctx, OS_CONFIG_CONFLICT,
+                         "DTB buffer smaller than 40-byte FDT header");
+    }
+
+  if (read_be32(blob + 0x00u) != OS_DTB_FDT_MAGIC)
+    {
+      return fail_decode(ctx, OS_CONFIG_CONFLICT, "invalid FDT magic");
+    }
+
+  total_size = read_be32(blob + 0x04u);
+  if (total_size < 40u || total_size > max_bytes)
+    {
+      return fail_decode(ctx, OS_CONFIG_CONFLICT,
+                         "FDT totalsize out of partition bounds");
+    }
+
+  res = fdt_validate_and_open(ctx, blob, total_size, out_view, out_root);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  if (!fdt_get_prop(out_root, "crc32", &crc_data, &crc_len) ||
+      crc_len != 4u || crc_data == NULL ||
+      crc_data < blob || (size_t)(crc_data - blob) + 4u > (size_t)total_size)
+    {
+      return fail_decode(ctx, OS_CONFIG_CONFLICT,
+                         "missing or invalid root crc32 property");
+    }
+
+  crc_offset = (uint32_t)(crc_data - blob);
+  if (crc32_fdt_slot(blob, total_size, crc_offset) != read_be32(crc_data))
+    {
+      return fail_decode(ctx, OS_CONFIG_CONFLICT, "DTB CRC32 mismatch");
+    }
+
+  if (!fdt_get_prop(out_root, "format-version", &ver_data, &ver_len) ||
+      ver_len != 4u || ver_data == NULL ||
+      read_be32(ver_data) != OS_DTB_FORMAT_VERSION)
+    {
+      return fail_decode(ctx, OS_CONFIG_CONFLICT,
+                         "unsupported DTB format-version");
+    }
+
+  if (!fdt_get_prop(out_root, "firmware-fingerprint", &fp_data, &fp_len) ||
+      fp_len != OS_DTB_FINGERPRINT_BYTES || fp_data == NULL)
+    {
+      return fail_decode(ctx, OS_CONFIG_CONFLICT,
+                         "missing or invalid root firmware-fingerprint");
+    }
+
+  if (memcmp(fp_data, expected_fingerprint, OS_DTB_FINGERPRINT_BYTES) != 0)
+    {
+      if (out_boot_flags != NULL)
+        {
+          *out_boot_flags = OS_BOOT_FLAG_FALLBACK_DTB |
+                            OS_BOOT_FLAG_FINGERPRINT_MISMATCH;
+        }
+      return fail_decode(ctx, OS_CONFIG_CONFLICT,
+                         "DTB firmware-fingerprint mismatch");
+    }
+
+  if (out_boot_flags != NULL)
+    {
+      *out_boot_flags = OS_BOOT_FLAG_NONE;
+    }
+
+  return OS_RESULT_OK;
+}
+
+bool os_dtb_check(const uint8_t *blob,
+                  uint32_t max_bytes,
+                  const uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES],
+                  uint32_t *out_boot_flags)
+{
+  fdt_view view;
+  fdt_node_ref root;
+
+  return dtb_check_and_open(NULL, blob, max_bytes, expected_fingerprint,
+                            out_boot_flags, &view, &root).code == OS_OK;
+}
+
+bool os_dtb_valid(const uint8_t *blob,
+                  uint32_t max_bytes,
+                  const uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES])
+{
+  return os_dtb_check(blob, max_bytes, expected_fingerprint, NULL);
 }
 
 static bool fdt_find_child(const fdt_node_ref *parent,
@@ -2083,22 +2119,19 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
                                    char *err_buf,
                                    size_t err_cap)
 {
-  decode_ctx ctx;
+  decode_ctx *ctx = &g_decode_ctx;
   fdt_view view;
   fdt_node_ref root;
   fdt_node_ref providers_node;
   fdt_node_ref devices_node;
   fdt_node_ref aliases_node;
   fdt_node_ref chosen_node;
-  uint32_t fdt_offset;
-  uint32_t fdt_size;
   uint32_t declared_providers = 0u;
   uint32_t declared_devices = 0u;
   uint32_t cursor;
   fdt_node_ref child;
   const char *child_name = NULL;
   const char *raw_board = NULL;
-  uint64_t sysclk_hz = 0u;
   uint32_t i;
 
   if (err_buf != NULL && err_cap > 0u)
@@ -2111,14 +2144,14 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
       memset(out_meta, 0, sizeof(*out_meta));
     }
 
-  memset(&ctx, 0, sizeof(ctx));
-  ctx.boot_desc = boot_desc;
-  ctx.err_buf = err_buf;
-  ctx.err_cap = err_cap;
+  memset(ctx, 0, sizeof(*ctx));
+  ctx->boot_desc = boot_desc;
+  ctx->err_buf = err_buf;
+  ctx->err_cap = err_cap;
 
   if (blob == NULL || boot_desc == NULL)
     {
-      return fail_decode(&ctx, OS_INVALID_ARGUMENT, "NULL blob or boot_desc");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "NULL blob or boot_desc");
     }
 
   if ((boot_desc->device_capacity > 0u && boot_desc->devices == NULL) ||
@@ -2128,19 +2161,15 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
       boot_desc->family_count > OS_DTB_MAX_FAMILIES ||
       boot_desc->storage_pool_count > OS_DTB_MAX_STORAGE_POOLS)
     {
-      return fail_decode(&ctx, OS_INVALID_ARGUMENT, "invalid boot_desc pool pointers");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "invalid boot_desc pool pointers");
     }
 
-  if (!os_dtb_early_header_valid(blob, blob_bytes, boot_desc->expected_fingerprint))
-    {
-      return fail_decode(&ctx, OS_CONFIG_CONFLICT, "early DTB header validation failed");
-    }
+  OS_TRY(dtb_check_and_open(ctx, blob, blob_bytes,
+                            boot_desc->expected_fingerprint, NULL,
+                            &view, &root));
 
-  fdt_offset = read_le32(blob + 0x14u);
-  fdt_size = read_le32(blob + 0x18u);
-
-  ctx.arena_base = boot_desc->config_arena;
-  ctx.arena_cap = boot_desc->config_arena_bytes;
+  ctx->arena_base = boot_desc->config_arena;
+  ctx->arena_cap = boot_desc->config_arena_bytes;
 
   /* Reset mutable boot_desc pools cleanly */
   if (boot_desc->devices != NULL && boot_desc->device_capacity > 0u)
@@ -2162,14 +2191,12 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
       boot_desc->aliases[i].target = NULL;
     }
 
-  OS_TRY(fdt_validate_and_open(&ctx, blob + fdt_offset, fdt_size, &view, &root));
-
   if (fdt_read_str_prop(&root, "board", &raw_board) && raw_board[0] != '\0')
     {
-      const char *copied_board = arena_strdup(&ctx, raw_board);
-      if (copied_board == NULL && ctx.arena_cap > 0u)
+      const char *copied_board = arena_strdup(ctx, raw_board);
+      if (copied_board == NULL && ctx->arena_cap > 0u)
         {
-          return fail_decode(&ctx, OS_NO_MEMORY, "config_arena exhausted copying board name");
+          return fail_decode(ctx, OS_NO_MEMORY, "config_arena exhausted copying board name");
         }
       if (out_meta != NULL)
         {
@@ -2177,32 +2204,20 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
         }
     }
 
-  if (fdt_get_prop(&root, "system-clock-hz", NULL, NULL))
-    {
-      if (!fdt_read_u64_prop(&root, "system-clock-hz", &sysclk_hz))
-        {
-          return fail_decode(&ctx, OS_TYPE_MISMATCH, "invalid system-clock-hz property");
-        }
-      if (out_meta != NULL)
-        {
-          out_meta->system_clock_hz = sysclk_hz;
-        }
-    }
-
   /* 0. Decode optional /memory-windows */
-  OS_TRY(decode_memory_windows_node(&ctx, &root, out_meta));
+  OS_TRY(decode_memory_windows_node(ctx, &root, out_meta));
 
   /* 1. Decode /providers */
   if (!fdt_find_child(&root, "providers", &providers_node) ||
       !fdt_read_u32_prop(&providers_node, "count", &declared_providers))
     {
-      return fail_decode(&ctx, OS_INVALID_ARGUMENT, "missing /providers or count");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "missing /providers or count");
     }
 
   if (declared_providers > OS_DTB_MAX_PROVIDERS ||
       fdt_count_children(&providers_node) != declared_providers)
     {
-      return fail_decode(&ctx,
+      return fail_decode(ctx,
                          declared_providers > OS_DTB_MAX_PROVIDERS ? OS_NO_MEMORY : OS_INVALID_ARGUMENT,
                          "/providers count mismatch");
     }
@@ -2221,12 +2236,12 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
           strcmp(sym, child_name) != 0 ||
           !fdt_read_u32_prop(&child, "kind", &kind))
         {
-          return fail_decode(&ctx, OS_INVALID_ARGUMENT, "malformed provider node");
+          return fail_decode(ctx, OS_INVALID_ARGUMENT, "malformed provider node");
         }
 
-      if (phandle_exists(&ctx, ph))
+      if (phandle_exists(ctx, ph))
         {
-          return fail_decode(&ctx, OS_CONFIG_CONFLICT, "duplicate provider phandle");
+          return fail_decode(ctx, OS_CONFIG_CONFLICT, "duplicate provider phandle");
         }
 
       for (p = 0u; p < boot_desc->provider_count; p++)
@@ -2241,40 +2256,40 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
 
       if (matched_prov == NULL || matched_prov->provider == NULL)
         {
-          return fail_decode(&ctx, OS_NOT_FOUND, "provider symbol not registered in firmware");
+          return fail_decode(ctx, OS_NOT_FOUND, "provider symbol not registered in firmware");
         }
       if ((uint32_t)matched_prov->provider->kind != kind)
         {
-          return fail_decode(&ctx, OS_TYPE_MISMATCH, "provider resource kind mismatch");
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "provider resource kind mismatch");
         }
 
-      ctx.providers[ctx.provider_count].phandle = ph;
-      ctx.providers[ctx.provider_count].entry = matched_prov;
-      ctx.provider_count++;
+      ctx->providers[ctx->provider_count].phandle = ph;
+      ctx->providers[ctx->provider_count].entry = matched_prov;
+      ctx->provider_count++;
     }
 
   /* 2. Decode /devices (Pass 1: identity, phandle, driver, family & runtime slot) */
   if (!fdt_find_child(&root, "devices", &devices_node) ||
       !fdt_read_u32_prop(&devices_node, "count", &declared_devices))
     {
-      return fail_decode(&ctx, OS_INVALID_ARGUMENT, "missing /devices or count");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "missing /devices or count");
     }
 
   if (fdt_count_children(&devices_node) != declared_devices)
     {
-      return fail_decode(&ctx, OS_INVALID_ARGUMENT, "/devices child count != count property");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "/devices child count != count property");
     }
 
   if (declared_devices > boot_desc->device_capacity ||
       declared_devices > OS_DTB_MAX_DEVICES)
     {
-      return fail_decode(&ctx, OS_NO_MEMORY, "DTB device count exceeds firmware device_capacity");
+      return fail_decode(ctx, OS_NO_MEMORY, "DTB device count exceeds firmware device_capacity");
     }
 
   cursor = 0u;
   while (fdt_next_child(&devices_node, &cursor, &child, &child_name))
     {
-      uint32_t idx = ctx.device_count;
+      uint32_t idx = ctx->device_count;
       os_device_desc *dev = &boot_desc->devices[idx];
       uint32_t ph = 0u;
       const char *compat = NULL;
@@ -2294,12 +2309,12 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
           !fdt_read_u32_prop(&child, "init-level", &init_lvl) ||
           !valid_init_level(init_lvl))
         {
-          return fail_decode(&ctx, OS_INVALID_ARGUMENT, "malformed device identity properties");
+          return fail_decode(ctx, OS_INVALID_ARGUMENT, "malformed device identity properties");
         }
 
-      if (phandle_exists(&ctx, ph))
+      if (phandle_exists(ctx, ph))
         {
-          return fail_decode(&ctx, OS_CONFIG_CONFLICT, "duplicate device phandle");
+          return fail_decode(ctx, OS_CONFIG_CONFLICT, "duplicate device phandle");
         }
 
       for (d = 0u; d < boot_desc->driver_count; d++)
@@ -2315,7 +2330,7 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
       if (matched_drv == NULL || matched_drv->driver == NULL ||
           matched_drv->driver->probe == NULL)
         {
-          return fail_decode(&ctx, OS_NOT_FOUND, "device compatible driver not included in firmware");
+          return fail_decode(ctx, OS_NOT_FOUND, "device compatible driver not included in firmware");
         }
 
       if (fdt_get_prop(&child, "driver-symbol", NULL, NULL))
@@ -2324,7 +2339,7 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
               matched_drv->driver->name == NULL ||
               strcmp(drv_sym, matched_drv->driver->name) != 0)
             {
-              return fail_decode(&ctx, OS_TYPE_MISMATCH, "device driver-symbol mismatch");
+              return fail_decode(ctx, OS_TYPE_MISMATCH, "device driver-symbol mismatch");
             }
         }
 
@@ -2335,37 +2350,37 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
           for (f = 0u; f < boot_desc->family_count; f++)
             {
               if (boot_desc->families[f].family == fam_kind)
-                {
-                  matched_fam = &boot_desc->families[f];
-                  f_idx = f;
-                  break;
-                }
+              {
+                matched_fam = &boot_desc->families[f];
+                f_idx = f;
+                break;
+              }
             }
 
           if (matched_fam == NULL)
             {
-              return fail_decode(&ctx, OS_NOT_FOUND, "device family not included in firmware");
+              return fail_decode(ctx, OS_NOT_FOUND, "device family not included in firmware");
             }
 
           if (matched_fam->dev_stride > 0u)
             {
               uint32_t slot;
               if (matched_fam->dev_pool == NULL ||
-                  ctx.fam_dev_used[f_idx] >= matched_fam->dev_capacity)
+                  ctx->fam_dev_used[f_idx] >= matched_fam->dev_capacity)
                 {
-                  return fail_decode(&ctx, OS_NO_MEMORY, "family dev_pool capacity exceeded");
+                  return fail_decode(ctx, OS_NO_MEMORY, "family dev_pool capacity exceeded");
                 }
-              slot = ctx.fam_dev_used[f_idx]++;
+              slot = ctx->fam_dev_used[f_idx]++;
               dev->runtime = matched_fam->dev_pool + (size_t)slot * (size_t)matched_fam->dev_stride;
               memset(dev->runtime, 0, matched_fam->dev_stride);
             }
         }
 
-      dev->name = arena_strdup(&ctx, child_name);
-      dev->compatible = arena_strdup(&ctx, compat);
+      dev->name = arena_strdup(ctx, child_name);
+      dev->compatible = arena_strdup(ctx, compat);
       if (dev->name == NULL || dev->compatible == NULL)
         {
-          return fail_decode(&ctx, OS_NO_MEMORY, "config_arena exhausted copying device strings");
+          return fail_decode(ctx, OS_NO_MEMORY, "config_arena exhausted copying device strings");
         }
 
       dev->family = fam_kind;
@@ -2374,18 +2389,18 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
       dev->parent = NULL;
       dev->driver = matched_drv->driver;
 
-      ctx.devices[idx].phandle = ph;
-      ctx.devices[idx].node = child;
-      ctx.devices[idx].drv_entry = matched_drv;
-      ctx.devices[idx].fam_entry = matched_fam;
-      ctx.device_count++;
+      ctx->devices[idx].phandle = ph;
+      ctx->devices[idx].node = child;
+      ctx->devices[idx].drv_entry = matched_drv;
+      ctx->devices[idx].fam_entry = matched_fam;
+      ctx->device_count++;
     }
 
   /* 3. Decode /devices (Pass 2: parent hierarchy, resources, family-config, hw-config) */
-  for (i = 0u; i < ctx.device_count; i++)
+  for (i = 0u; i < ctx->device_count; i++)
     {
       os_device_desc *dev = &boot_desc->devices[i];
-      const fdt_node_ref *dnode = &ctx.devices[i].node;
+      const fdt_node_ref *dnode = &ctx->devices[i].node;
 
       if (fdt_get_prop(dnode, "parent", NULL, NULL))
         {
@@ -2393,23 +2408,23 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
           const os_device_desc *parent_dev;
           if (!fdt_read_u32_prop(dnode, "parent", &parent_ph))
             {
-              return fail_decode(&ctx, OS_TYPE_MISMATCH, "invalid parent phandle property");
+              return fail_decode(ctx, OS_TYPE_MISMATCH, "invalid parent phandle property");
             }
-          parent_dev = resolve_device_phandle(&ctx, parent_ph);
+          parent_dev = resolve_device_phandle(ctx, parent_ph);
           if (parent_dev == NULL)
             {
-              return fail_decode(&ctx, OS_NOT_FOUND, "parent phandle does not reference a device");
+              return fail_decode(ctx, OS_NOT_FOUND, "parent phandle does not reference a device");
             }
           if (parent_dev == dev)
             {
-              return fail_decode(&ctx, OS_CONFIG_CONFLICT, "device cannot be its own parent");
+              return fail_decode(ctx, OS_CONFIG_CONFLICT, "device cannot be its own parent");
             }
           dev->parent = parent_dev;
         }
     }
 
   /* Cycle and init-level ordering check across parent links */
-  for (i = 0u; i < ctx.device_count; i++)
+  for (i = 0u; i < ctx->device_count; i++)
     {
       const os_device_desc *dev = &boot_desc->devices[i];
       const os_device_desc *cur = dev->parent;
@@ -2417,26 +2432,26 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
 
       if (cur != NULL && cur->init_level > dev->init_level)
         {
-          return fail_decode(&ctx, OS_CONFIG_CONFLICT, "parent init_level exceeds child init_level");
+          return fail_decode(ctx, OS_CONFIG_CONFLICT, "parent init_level exceeds child init_level");
         }
 
       while (cur != NULL)
         {
-          if (cur == dev || hops >= ctx.device_count)
+          if (cur == dev || hops >= ctx->device_count)
             {
-              return fail_decode(&ctx, OS_CONFIG_CONFLICT, "cycle detected in device parent phandles");
+              return fail_decode(ctx, OS_CONFIG_CONFLICT, "cycle detected in device parent phandles");
             }
           cur = cur->parent;
           hops++;
         }
     }
 
-  for (i = 0u; i < ctx.device_count; i++)
+  for (i = 0u; i < ctx->device_count; i++)
     {
       os_device_desc *dev = &boot_desc->devices[i];
-      const fdt_node_ref *dnode = &ctx.devices[i].node;
-      const os_driver_entry *drv_entry = ctx.devices[i].drv_entry;
-      const os_family_entry *fam_entry = ctx.devices[i].fam_entry;
+      const fdt_node_ref *dnode = &ctx->devices[i].node;
+      const os_driver_entry *drv_entry = ctx->devices[i].drv_entry;
+      const os_family_entry *fam_entry = ctx->devices[i].fam_entry;
       fdt_node_ref res_node;
       uint32_t res_count = 0u;
       uint32_t r;
@@ -2445,15 +2460,15 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
           !fdt_read_u32_prop(&res_node, "count", &res_count) ||
           fdt_count_children(&res_node) != res_count)
         {
-          return fail_decode(&ctx, OS_INVALID_ARGUMENT, "missing or invalid device resources node");
+          return fail_decode(ctx, OS_INVALID_ARGUMENT, "missing or invalid device resources node");
         }
 
-      if (res_count > boot_desc->resource_capacity - ctx.res_used)
+      if (res_count > boot_desc->resource_capacity - ctx->res_used)
         {
-          return fail_decode(&ctx, OS_NO_MEMORY, "resource_pool capacity exceeded");
+          return fail_decode(ctx, OS_NO_MEMORY, "resource_pool capacity exceeded");
         }
 
-      dev->resources = res_count > 0u ? &boot_desc->resource_pool[ctx.res_used] : NULL;
+      dev->resources = res_count > 0u ? &boot_desc->resource_pool[ctx->res_used] : NULL;
       dev->resource_count = res_count;
 
       for (r = 0u; r < res_count; r++)
@@ -2464,28 +2479,28 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
           uint32_t rkind = 0u;
           const os_provider_entry *pe;
           uint8_t *rcfg = NULL;
-          os_resource *out_res = &boot_desc->resource_pool[ctx.res_used++];
+          os_resource *out_res = &boot_desc->resource_pool[ctx->res_used++];
 
           snprintf(rkey, sizeof(rkey), "item-%u", (unsigned)r);
           if (!fdt_find_child(&res_node, rkey, &ritem) ||
               !fdt_read_u32_prop(&ritem, "provider", &prov_ph) ||
               !fdt_read_u32_prop(&ritem, "kind", &rkind))
             {
-              return fail_decode(&ctx, OS_INVALID_ARGUMENT, "malformed resource item-i");
+              return fail_decode(ctx, OS_INVALID_ARGUMENT, "malformed resource item-i");
             }
 
-          pe = resolve_provider_phandle(&ctx, prov_ph);
+          pe = resolve_provider_phandle(ctx, prov_ph);
           if (pe == NULL || pe->provider == NULL)
             {
-              return fail_decode(&ctx, OS_NOT_FOUND, "resource provider phandle not found");
+              return fail_decode(ctx, OS_NOT_FOUND, "resource provider phandle not found");
             }
           if ((uint32_t)pe->provider->kind != rkind)
             {
-              return fail_decode(&ctx, OS_TYPE_MISMATCH, "resource kind != provider->kind");
+              return fail_decode(ctx, OS_TYPE_MISMATCH, "resource kind != provider->kind");
             }
 
           OS_TRY(decode_optional_or_struct_node(
-              &ctx, &ritem, "config",
+              ctx, &ritem, "config",
               pe->provider->config_size, pe->provider->config_align,
               pe->cfg_fields, pe->cfg_field_count, &rcfg));
 
@@ -2498,14 +2513,14 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
       if (fam_entry != NULL)
         {
           OS_TRY(decode_optional_or_struct_node(
-              &ctx, dnode, "family-config",
+              ctx, dnode, "family-config",
               fam_entry->family_config_size, fam_entry->family_config_align,
               fam_entry->family_fields, fam_entry->family_field_count,
               &dev->family_config));
         }
 
       OS_TRY(decode_optional_or_struct_node(
-          &ctx, dnode, "hw-config",
+          ctx, dnode, "hw-config",
           drv_entry->driver->hw_config_size, drv_entry->driver->hw_config_align,
           drv_entry->hw_fields, drv_entry->hw_field_count,
           &dev->hw_config));
@@ -2515,7 +2530,7 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
   if (!fdt_find_child(&root, "aliases", &aliases_node) ||
       fdt_count_children(&aliases_node) != 0u)
     {
-      return fail_decode(&ctx, OS_INVALID_ARGUMENT, "missing or invalid /aliases node");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "missing or invalid /aliases node");
     }
 
   cursor = 0u;
@@ -2529,9 +2544,9 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
         uint32_t d;
         if (!is_clean_cstring(alias_data, alias_len))
           {
-            return fail_decode(&ctx, OS_TYPE_MISMATCH, "non-string alias property");
+            return fail_decode(ctx, OS_TYPE_MISMATCH, "non-string alias property");
           }
-        for (d = 0u; d < ctx.device_count; d++)
+        for (d = 0u; d < ctx->device_count; d++)
           {
             if (strcmp(boot_desc->devices[d].name, (const char *)alias_data) == 0)
               {
@@ -2541,7 +2556,7 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
           }
         if (!found_dev)
           {
-            return fail_decode(&ctx, OS_NOT_FOUND, "DTB alias points to unknown device");
+            return fail_decode(ctx, OS_NOT_FOUND, "DTB alias points to unknown device");
           }
       }
   }
@@ -2553,7 +2568,7 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
 
       if (ae->alias == NULL || ae->alias[0] == '\0')
         {
-          return fail_decode(&ctx, OS_INVALID_ARGUMENT, "empty alias name in boot_desc");
+          return fail_decode(ctx, OS_INVALID_ARGUMENT, "empty alias name in boot_desc");
         }
 
       if (fdt_get_prop(&aliases_node, ae->alias, NULL, NULL))
@@ -2562,9 +2577,9 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
           uint32_t d;
           if (!fdt_read_str_prop(&aliases_node, ae->alias, &target_name))
             {
-              return fail_decode(&ctx, OS_TYPE_MISMATCH, "invalid alias string");
+              return fail_decode(ctx, OS_TYPE_MISMATCH, "invalid alias string");
             }
-          for (d = 0u; d < ctx.device_count; d++)
+          for (d = 0u; d < ctx->device_count; d++)
             {
               if (strcmp(boot_desc->devices[d].name, target_name) == 0)
                 {
@@ -2574,17 +2589,17 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
             }
           if (matched_target == NULL)
             {
-              return fail_decode(&ctx, OS_NOT_FOUND, "alias target device missing");
+              return fail_decode(ctx, OS_NOT_FOUND, "alias target device missing");
             }
           if (matched_target->family != ae->family)
             {
-              return fail_decode(&ctx, OS_TYPE_MISMATCH, "alias target family mismatch");
+              return fail_decode(ctx, OS_TYPE_MISMATCH, "alias target family mismatch");
             }
           ae->target = matched_target;
         }
       else if (!ae->optional)
         {
-          return fail_decode(&ctx, OS_NOT_FOUND, "required firmware alias missing in DTB");
+          return fail_decode(ctx, OS_NOT_FOUND, "required firmware alias missing in DTB");
         }
       else
         {
@@ -2596,7 +2611,7 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
   if (!fdt_find_child(&root, "chosen", &chosen_node) ||
       fdt_count_children(&chosen_node) != 0u)
     {
-      return fail_decode(&ctx, OS_INVALID_ARGUMENT, "missing or invalid /chosen node");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "missing or invalid /chosen node");
     }
 
   if (fdt_get_prop(&chosen_node, "console", NULL, NULL))
@@ -2607,9 +2622,9 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
 
       if (!fdt_read_str_prop(&chosen_node, "console", &console_name))
         {
-          return fail_decode(&ctx, OS_TYPE_MISMATCH, "invalid chosen.console string");
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "invalid chosen.console string");
         }
-      for (d = 0u; d < ctx.device_count; d++)
+      for (d = 0u; d < ctx->device_count; d++)
         {
           if (strcmp(boot_desc->devices[d].name, console_name) == 0)
             {
@@ -2618,9 +2633,9 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
                 {
                   uint32_t cph = 0u;
                   if (!fdt_read_u32_prop(&chosen_node, "console-phandle", &cph) ||
-                      cph != ctx.devices[d].phandle)
+                      cph != ctx->devices[d].phandle)
                     {
-                      return fail_decode(&ctx, OS_CONFIG_CONFLICT,
+                      return fail_decode(ctx, OS_CONFIG_CONFLICT,
                                          "chosen.console-phandle mismatch");
                     }
                 }
@@ -2629,7 +2644,12 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
         }
       if (console_dev == NULL)
         {
-          return fail_decode(&ctx, OS_NOT_FOUND, "chosen.console target device missing");
+          return fail_decode(ctx, OS_NOT_FOUND, "chosen.console target device missing");
+        }
+      if (console_dev->family != OS_FAMILY_UART)
+        {
+          return fail_decode(ctx, OS_TYPE_MISMATCH,
+                             "chosen.console target device is not a UART");
         }
       if (out_meta != NULL)
         {
@@ -2638,13 +2658,13 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
     }
   else if (fdt_get_prop(&chosen_node, "console-phandle", NULL, NULL))
     {
-      return fail_decode(&ctx, OS_CONFIG_CONFLICT,
+      return fail_decode(ctx, OS_CONFIG_CONFLICT,
                          "chosen.console-phandle present without chosen.console");
     }
 
   if (out_meta != NULL)
     {
-      out_meta->device_count = ctx.device_count;
+      out_meta->device_count = ctx->device_count;
     }
 
   return OS_RESULT_OK;

@@ -50,9 +50,9 @@ try
     ExpectError("duplicate DMA stream", new CustomH7Board(
         [
             Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw(),
-                useDma: true, rxDma: chip.DMA1.Stream0, txDma: chip.DMA1.Stream1),
+                txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: chip.DMA1.Stream0, txDma: chip.DMA1.Stream1),
             Stm32H7Uart.Create("uart1", chip, clk, chip.USART2, chip.PD5, chip.PA3, UartFamily.Line(115200), UartRx.Raw(),
-                useDma: true, rxDma: chip.DMA1.Stream2, txDma: chip.DMA1.Stream0)
+                txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: chip.DMA1.Stream2, txDma: chip.DMA1.Stream0)
         ],
         new() { ["debug"] = "uart0" }, new() { Console = "uart0" }), "OSCFG_DMA_EXHAUSTED");
 
@@ -68,16 +68,34 @@ try
         ],
         new() { ["debug"] = "uart0" }, new() { Console = "uart_missing" }), ":Chosen OSCFG_TOPOLOGY:");
 
-    // 2. Non-DMA UART must not claim DMA streams, allowing another DMA UART to reuse them.
+    ExpectError("non-UART chosen console", new CustomH7Board(
+        [
+            Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw()),
+            Stm32H7Spi.Create("spi4", chip, clk, chip.SPI4, sck: chip.PE2, miso: chip.PE5, mosi: chip.PE6)
+        ],
+        new() { ["debug"] = "uart0" }, new() { Console = "spi4" }), ":Chosen OSCFG_TOPOLOGY:");
+
+    // 2. Non-DMA UART (Irq / Poll) must not claim DMA streams, allowing another DMA UART to reuse them.
     var reused = HardwareProfile.From(new CustomH7Board(
         [
             Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw(),
-                useDma: false, rxDma: chip.DMA1.Stream0, txDma: chip.DMA1.Stream1),
+                txTransport: TransportMode.Irq, rxTransport: TransportMode.Poll, rxDma: chip.DMA1.Stream0, txDma: chip.DMA1.Stream1),
             Stm32H7Uart.Create("uart1", chip, clk, chip.USART2, chip.PD5, chip.PA3, UartFamily.Line(115200), UartRx.Raw(),
-                useDma: true, rxDma: chip.DMA1.Stream0, txDma: chip.DMA1.Stream1)
+                txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: chip.DMA1.Stream0, txDma: chip.DMA1.Stream1)
         ],
         new() { ["debug"] = "uart0", ["modbus"] = "uart1" }, new() { Console = "uart0" }));
     reused.Validate();
+
+    // 2b. TX-only UART (UartRx.Disabled) with stray rxDma must be rejected across ALL txTransport modes (Dma, Irq, Poll).
+    foreach (var txMode in new[] { TransportMode.Dma, TransportMode.Irq, TransportMode.Poll })
+    {
+        ExpectError($"TX-only UART with stray rxDma ({txMode})", new CustomH7Board(
+            [
+                Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Disabled,
+                    txTransport: txMode, rxDma: chip.DMA1.Stream0, txDma: txMode == TransportMode.Dma ? chip.DMA1.Stream1 : null)
+            ],
+            new() { ["debug"] = "uart0" }, new() { Console = "uart0" }), "OSCFG_CONFIG_MISSING");
+    }
 
     // 3. Derived board capacity subset & driver inclusion checks (pass + fail).
     var mainBoard = new MainH723TestBoard();
@@ -96,10 +114,10 @@ try
     using (var mainDoc = System.Text.Json.JsonDocument.Parse(FdtDecoder.DecodeToJson(File.ReadAllBytes(mainDtb))))
     using (var derivedDoc = System.Text.Json.JsonDocument.Parse(FdtDecoder.DecodeToJson(File.ReadAllBytes(derivedDtb))))
     {
-        string? mainFp = mainDoc.RootElement.GetProperty("earlyHeader").GetProperty("firmwareFingerprint").GetString();
-        string? derivedFp = derivedDoc.RootElement.GetProperty("earlyHeader").GetProperty("firmwareFingerprint").GetString();
+        string? mainFp = mainDoc.RootElement.GetProperty("root").GetProperty("properties").GetProperty("firmware-fingerprint").GetProperty("hex").GetString();
+        string? derivedFp = derivedDoc.RootElement.GetProperty("root").GetProperty("properties").GetProperty("firmware-fingerprint").GetProperty("hex").GetString();
         if (string.IsNullOrEmpty(mainFp) || mainFp != derivedFp)
-            throw new Exception($"Derived board DTB firmwareFingerprint '{derivedFp}' must equal main board '{mainFp}' (I39).");
+            throw new Exception($"Derived board DTB firmware-fingerprint '{derivedFp}' must equal main board '{mainFp}' (I39).");
     }
 
     // Also verify Roslyn BoardTreeLoader loads a real DerivedBoard<IcsStm32H723ZgBoard>.
@@ -134,7 +152,8 @@ try
                         [
                             Base.Device("uart0"),
                             Stm32H7Uart.Create("uart2", h7, clk, h7.USART3, h7.PB10, h7.PB11,
-                                UartFamily.Line(9600, UartParity.Even), UartRx.Raw(), useDma: false)
+                                UartFamily.Line(9600, UartParity.Even), UartRx.Raw(),
+                                txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
                         ];
                     }
                 }
@@ -194,11 +213,11 @@ try
 
     // IRQ-only main board (no OS_DMA) paired with DMA-enabled derived board must fail OSCFG_CONFIG_MISSING citing OS_DMA / AlsoSupport.
     var irqOnlyMain = new IrqOnlyMainBoard();
-    ExpectActionErrorAll("derived UseDma=true without OS_DMA in main board",
+    ExpectActionErrorAll("derived TransportMode.Dma without OS_DMA in main board",
         () => HardwareProfile.From(irqOnlyMain, [(new DmaEnabledDerivedBoard(), "devicetree/derived/dma_derived.cs")]),
         "OSCFG_CONFIG_MISSING:", "OS_DMA", "AlsoSupport");
 
-    // Same IRQ-only main board with UartFamily.Support(..., useDma: true) in AlsoSupport must succeed and require OS_DMA.
+    // Same IRQ-only main board with UartFamily.Support(..., txTransport: Dma, rxTransport: Dma) in AlsoSupport must succeed and require OS_DMA.
     var irqMainWithDmaSupport = new IrqMainWithDmaSupportBoard();
     var dmaSupportProfile = HardwareProfile.From(
         irqMainWithDmaSupport,
@@ -206,7 +225,7 @@ try
     if (!dmaSupportProfile.RequiresDma ||
         !dmaSupportProfile.ConfigRequirements.Any(r => r.Symbol == "OS_DMA" && r.Required))
     {
-        throw new Exception("IRQ-only main board with UartFamily.Support(useDma: true) must require OS_DMA.");
+        throw new Exception("IRQ-only main board with UartFamily.Support(txTransport: Dma, rxTransport: Dma) must require OS_DMA.");
     }
 
     // Derived board with mismatched Chip must fail OSCFG_TOPOLOGY.
@@ -332,7 +351,7 @@ static void RunRoslynTest5HostValidation(string boardManifestTemplate, string so
 
     const string DefaultUart0 = """
         Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10,
-            UartFamily.Line(115200), UartRx.Raw(), useDma: false)
+            UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
         """;
 
     // 5.1 Unbonded pin (LQFP100 VGT6 PG11)
@@ -341,7 +360,7 @@ static void RunRoslynTest5HostValidation(string boardManifestTemplate, string so
             chipExpr: "STM32H723VGT6.Chip",
             devicesBody: """
                 Stm32H7Uart.Create("uart0", h7, clk, h7.USART10, h7.PE3, h7.PG11,
-                    UartFamily.Line(115200), UartRx.Raw(), useDma: false)
+                    UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
                 """) },
         "devicetree/board.cs", "Devices", "OSCFG_PIN_CONFLICT", "PG11");
 
@@ -350,7 +369,7 @@ static void RunRoslynTest5HostValidation(string boardManifestTemplate, string so
         new() { ["devicetree/board.cs"] = MakeBoardCs(
             devicesBody: """
                 Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA10, h7.PA9,
-                    UartFamily.Line(115200), UartRx.Raw(), useDma: false)
+                    UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
                 """) },
         "devicetree/board.cs", "Devices", "OSCFG_PIN_CONFLICT");
 
@@ -418,7 +437,7 @@ static void RunRoslynTest5HostValidation(string boardManifestTemplate, string so
         new() { ["devicetree/board.cs"] = MakeBoardCs(
             devicesBody: """
                 Stm32H7Uart.Create("uart0", h7, clk, h7.USART2, h7.PD5, h7.PA3,
-                    UartFamily.Line(8_300_000), UartRx.Raw(), useDma: false)
+                    UartFamily.Line(8_300_000), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
                 """) },
         "devicetree/board.cs", "Devices", "OSCFG_CLOCK_CONFLICT", "2%");
 
@@ -427,7 +446,7 @@ static void RunRoslynTest5HostValidation(string boardManifestTemplate, string so
         new() { ["devicetree/board.cs"] = MakeBoardCs(
             devicesBody: """
                 Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10,
-                    UartFamily.Line(115200), UartRx.Raw(), useDma: false, nvic: new UartNvic(Uart: 7))
+                    UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq, nvic: new UartNvic(Uart: 7))
                 """) },
         "devicetree/board.cs", "Devices", "OSCFG_CLOCK_CONFLICT", "8..15");
 
@@ -436,7 +455,7 @@ static void RunRoslynTest5HostValidation(string boardManifestTemplate, string so
         new() { ["devicetree/board.cs"] = MakeBoardCs(
             devicesBody: """
                 Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10,
-                    UartFamily.Line(115200), UartRx.Raw(), useDma: true,
+                    UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
                     rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1, nvic: new UartNvic(RxDma: 16))
                 """) },
         "devicetree/board.cs", "Devices", "OSCFG_CLOCK_CONFLICT", "8..15");
@@ -504,9 +523,9 @@ static void RunRoslynTest5HostValidation(string boardManifestTemplate, string so
         new() { ["devicetree/board.cs"] = MakeBoardCs(
             devicesBody: """
                 Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw(),
-                    useDma: true, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1),
+                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1),
                 Stm32H7Uart.Create("uart1", h7, clk, h7.USART2, h7.PD5, h7.PA3, UartFamily.Line(115200), UartRx.Raw(),
-                    useDma: true, rxDma: h7.DMA1.Stream2, txDma: h7.DMA1.Stream0)
+                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream2, txDma: h7.DMA1.Stream0)
                 """) },
         "devicetree/board.cs", "Devices", "OSCFG_DMA_EXHAUSTED", "DMA1.S0");
 
@@ -515,7 +534,7 @@ static void RunRoslynTest5HostValidation(string boardManifestTemplate, string so
         new() { ["devicetree/board.cs"] = MakeBoardCs(
             devicesBody: """
                 Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw(),
-                    useDma: true, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream0)
+                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream0)
                 """) },
         "devicetree/board.cs", "Devices", "OSCFG_DMA_EXHAUSTED");
 
@@ -523,24 +542,24 @@ static void RunRoslynTest5HostValidation(string boardManifestTemplate, string so
     ExpectRoslynBoardError("5.10c 16 DMA streams exhausted + 9th UART", boardManifestTemplate, socManifest,
         new() { ["devicetree/board.cs"] = MakeBoardCs(
             devicesBody: """
-                Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw(), useDma: true, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1),
-                Stm32H7Uart.Create("uart1", h7, clk, h7.USART2, h7.PD5, h7.PA3, UartFamily.Line(115200), UartRx.Raw(), useDma: true, rxDma: h7.DMA1.Stream2, txDma: h7.DMA1.Stream3),
-                Stm32H7Uart.Create("uart2", h7, clk, h7.USART3, h7.PB10, h7.PB11, UartFamily.Line(115200), UartRx.Raw(), useDma: true, rxDma: h7.DMA1.Stream4, txDma: h7.DMA1.Stream5),
-                Stm32H7Uart.Create("uart3", h7, clk, h7.UART4, h7.PD1, h7.PD0, UartFamily.Line(115200), UartRx.Raw(), useDma: true, rxDma: h7.DMA1.Stream6, txDma: h7.DMA1.Stream7),
-                Stm32H7Uart.Create("uart4", h7, clk, h7.UART5, h7.PC12, h7.PD2, UartFamily.Line(115200), UartRx.Raw(), useDma: true, rxDma: h7.DMA2.Stream0, txDma: h7.DMA2.Stream1),
-                Stm32H7Uart.Create("uart5", h7, clk, h7.USART6, h7.PC6, h7.PC7, UartFamily.Line(115200), UartRx.Raw(), useDma: true, rxDma: h7.DMA2.Stream2, txDma: h7.DMA2.Stream3),
-                Stm32H7Uart.Create("uart6", h7, clk, h7.UART7, h7.PE8, h7.PE7, UartFamily.Line(115200), UartRx.Raw(), useDma: true, rxDma: h7.DMA2.Stream4, txDma: h7.DMA2.Stream5),
-                Stm32H7Uart.Create("uart7", h7, clk, h7.UART8, h7.PE1, h7.PE0, UartFamily.Line(115200), UartRx.Raw(), useDma: true, rxDma: h7.DMA2.Stream6, txDma: h7.DMA2.Stream7),
-                Stm32H7Uart.Create("uart8", h7, clk, h7.UART9, h7.PD15, h7.PD14, UartFamily.Line(115200), UartRx.Raw(), useDma: true, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1)
+                Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1),
+                Stm32H7Uart.Create("uart1", h7, clk, h7.USART2, h7.PD5, h7.PA3, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream2, txDma: h7.DMA1.Stream3),
+                Stm32H7Uart.Create("uart2", h7, clk, h7.USART3, h7.PB10, h7.PB11, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream4, txDma: h7.DMA1.Stream5),
+                Stm32H7Uart.Create("uart3", h7, clk, h7.UART4, h7.PD1, h7.PD0, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream6, txDma: h7.DMA1.Stream7),
+                Stm32H7Uart.Create("uart4", h7, clk, h7.UART5, h7.PC12, h7.PD2, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA2.Stream0, txDma: h7.DMA2.Stream1),
+                Stm32H7Uart.Create("uart5", h7, clk, h7.USART6, h7.PC6, h7.PC7, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA2.Stream2, txDma: h7.DMA2.Stream3),
+                Stm32H7Uart.Create("uart6", h7, clk, h7.UART7, h7.PE8, h7.PE7, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA2.Stream4, txDma: h7.DMA2.Stream5),
+                Stm32H7Uart.Create("uart7", h7, clk, h7.UART8, h7.PE1, h7.PE0, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA2.Stream6, txDma: h7.DMA2.Stream7),
+                Stm32H7Uart.Create("uart8", h7, clk, h7.UART9, h7.PD15, h7.PD14, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1)
                 """) },
         "devicetree/board.cs", "Devices", "OSCFG_DMA_EXHAUSTED");
 
-    // 5.11a ADR-005 useDma=true without any bound DMA stream
-    ExpectRoslynBoardError("5.11a useDma=true without streams", boardManifestTemplate, socManifest,
+    // 5.11a ADR-005 TransportMode.Dma without any bound DMA stream
+    ExpectRoslynBoardError("5.11a TransportMode.Dma without streams", boardManifestTemplate, socManifest,
         new() { ["devicetree/board.cs"] = MakeBoardCs(
             devicesBody: """
                 Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10,
-                    UartFamily.Line(115200), UartRx.Raw(), useDma: true, rxDma: null, txDma: null)
+                    UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: null, txDma: null)
                 """) },
         "devicetree/board.cs", "Devices", "OSCFG_DMA_DOMAIN");
 
@@ -549,7 +568,7 @@ static void RunRoslynTest5HostValidation(string boardManifestTemplate, string so
         new() { ["devicetree/board.cs"] = MakeBoardCs(
             extraTypes: """
                 internal sealed class BadMasterUartNode(IChip chip)
-                    : UartNodeBase("uart0", UartFamily.Line(115200), UartRx.Raw(), useDma: true, source: new SourceRef("devicetree/board.cs", nameof(BoardDefinition.Devices)))
+                    : UartNodeBase("uart0", UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Dma, source: new SourceRef("devicetree/board.cs", nameof(BoardDefinition.Devices)))
                 {
                     public override DriverRef Driver => Stm32H7UartNode.DriverRef;
                     public override IEnumerable<ResourceUse> Resources => [];
@@ -561,23 +580,41 @@ static void RunRoslynTest5HostValidation(string boardManifestTemplate, string so
             devicesBody: """new BadMasterUartNode(h7)""") },
         "devicetree/board.cs", "Devices", "OSCFG_DMA_DOMAIN", "SupportedMasterMask");
 
-    // 5.11c ADR-005 SupportsCpu=false driver used with useDma=false
-    ExpectRoslynBoardError("5.11c DMA-only driver used in CPU mode", boardManifestTemplate, socManifest,
+    // 5.11c ADR-005 DMA-only driver used in Irq mode
+    ExpectRoslynBoardError("5.11c DMA-only driver used in Irq mode", boardManifestTemplate, socManifest,
         new() { ["devicetree/board.cs"] = MakeBoardCs(
             extraTypes: """
                 internal sealed class DmaOnlyUartNode(string name)
-                    : UartNodeBase(name, UartFamily.Line(115200), UartRx.Raw(), useDma: false, source: new SourceRef("devicetree/board.cs", nameof(BoardDefinition.Devices)))
+                    : UartNodeBase(name, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq, source: new SourceRef("devicetree/board.cs", nameof(BoardDefinition.Devices)))
                 {
                     private static readonly DriverRef DmaOnlyDrv = new(
                         "dma_only_drv", "test,dma-only-uart", "<dma_only.h>", "DMA_ONLY_UART", UartFamily.Ref,
-                        SupportsCpu: false, SupportsDma: true);
+                        SupportsPoll: false, SupportsIrq: false, SupportsDma: true);
                     public override DriverRef Driver => DmaOnlyDrv;
                     public override IEnumerable<ResourceUse> Resources => [];
                     public override CValue HwConfig => CNull.Value;
                 }
                 """,
             devicesBody: """new DmaOnlyUartNode("uart0")""") },
-        "devicetree/board.cs", "Devices", "OSCFG_CONFIG_MISSING", "SupportsCpu=false");
+        "devicetree/board.cs", "Devices", "OSCFG_CONFIG_MISSING", "SupportsIrq=false");
+
+    // 5.11c-poll ADR-005 SupportsPoll=false driver used with TransportMode.Poll
+    ExpectRoslynBoardError("5.11c-poll SupportsPoll=false driver used in Poll mode", boardManifestTemplate, socManifest,
+        new() { ["devicetree/board.cs"] = MakeBoardCs(
+            extraTypes: """
+                internal sealed class NoPollUartNode(string name)
+                    : UartNodeBase(name, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Poll, rxTransport: TransportMode.Poll, source: new SourceRef("devicetree/board.cs", nameof(BoardDefinition.Devices)))
+                {
+                    private static readonly DriverRef NoPollDrv = new(
+                        "no_poll_drv", "test,no-poll-uart", "<no_poll.h>", "NO_POLL_UART", UartFamily.Ref,
+                        SupportsPoll: false, SupportsIrq: true, SupportsDma: true);
+                    public override DriverRef Driver => NoPollDrv;
+                    public override IEnumerable<ResourceUse> Resources => [];
+                    public override CValue HwConfig => CNull.Value;
+                }
+                """,
+            devicesBody: """new NoPollUartNode("uart0")""") },
+        "devicetree/board.cs", "Devices", "OSCFG_CONFIG_MISSING", "SupportsPoll=false");
 
     // 5.11d ADR-005 Firmware.AlsoSupport requesting DMA on SupportsDma=false driver emits normalized relative path
     ExpectRoslynBoardError("5.11d AlsoSupport SupportsDma=false normalized relative path", boardManifestTemplate, socManifest,
@@ -587,7 +624,7 @@ static void RunRoslynTest5HostValidation(string boardManifestTemplate, string so
                 {
                     public static readonly DriverRef Drv = new(
                         "cpu_only_drv", "test,cpu-only-uart", "<cpu_only.h>", "CPU_ONLY_UART", UartFamily.Ref,
-                        SupportsCpu: true, SupportsDma: false);
+                        SupportsPoll: true, SupportsIrq: true, SupportsDma: false);
                 }
                 """,
             devicesBody: DefaultUart0,
@@ -595,10 +632,31 @@ static void RunRoslynTest5HostValidation(string boardManifestTemplate, string so
                 new()
                 {
                     Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-                    AlsoSupport = [UartFamily.Support(CpuOnlyContracts.Drv, maxDevices: 1, useDma: true)]
+                    AlsoSupport = [UartFamily.Support(CpuOnlyContracts.Drv, maxDevices: 1, txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma)]
                 }
                 """) },
         "devicetree/board.cs", "Firmware", "OSCFG_CONFIG_MISSING", "SupportsDma=false");
+
+    // 5.11e ADR-005 Firmware.AlsoSupport requesting TransportMode.Poll on SupportsPoll=false driver fails OSCFG_CONFIG_MISSING
+    ExpectRoslynBoardError("5.11e AlsoSupport SupportsPoll=false normalized relative path", boardManifestTemplate, socManifest,
+        new() { ["devicetree/board.cs"] = MakeBoardCs(
+            extraTypes: """
+                internal static class NoPollAlsoContracts
+                {
+                    public static readonly DriverRef Drv = new(
+                        "no_poll_also_drv", "test,no-poll-uart", "<no_poll.h>", "NO_POLL_UART", UartFamily.Ref,
+                        SupportsPoll: false, SupportsIrq: true, SupportsDma: false);
+                }
+                """,
+            devicesBody: DefaultUart0,
+            firmwareExpr: """
+                new()
+                {
+                    Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
+                    AlsoSupport = [UartFamily.Support(NoPollAlsoContracts.Drv, maxDevices: 1, txTransport: TransportMode.Poll, rxTransport: TransportMode.Irq)]
+                }
+                """) },
+        "devicetree/board.cs", "Firmware", "OSCFG_CONFIG_MISSING", "SupportsPoll=false");
 
     // 5.12 DTB size > Firmware.Dtb.Size
     ExpectRoslynBoardError("5.12 DTB exceeds Firmware.Dtb.Size", boardManifestTemplate, socManifest,
@@ -809,9 +867,9 @@ static void RunRoslynTest7DerivedBoardMatching(string boardManifestTemplate, str
             public override IEnumerable<IDeviceNode> Devices =>
             [
                 Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-                    UartFamily.Line(115200), UartRx.Raw(), useDma: false),
+                    UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq),
                 Stm32H7Uart.Create("uart1", H723, Clk, H723.USART2, H723.PD5, H723.PA3,
-                    UartFamily.Line(115200), UartRx.Raw(), useDma: false)
+                    UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
             ];
             public override Aliases Aliases => new() { ["debug"] = "uart0", ["modbus"] = "uart1" };
             public override Chosen Chosen => new() { Console = "uart0" };
@@ -852,7 +910,7 @@ static void RunRoslynTest7DerivedBoardMatching(string boardManifestTemplate, str
                             [
                                 Base.Device("uart0"),
                                 Stm32H7Uart.Create("uart2", h7, clk, h7.USART3, h7.PB10, h7.PB11,
-                                    UartFamily.Line(9600, UartParity.Even), UartRx.Raw(), useDma: false)
+                                    UartFamily.Line(9600, UartParity.Even), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
                             ];
                         }
                     }
@@ -867,10 +925,10 @@ static void RunRoslynTest7DerivedBoardMatching(string boardManifestTemplate, str
             string gen = Path.Combine(artOut.FullName, "generated", "typed");
             using var mainDoc = System.Text.Json.JsonDocument.Parse(FdtDecoder.DecodeToJson(File.ReadAllBytes(Path.Combine(gen, "board.dtb"))));
             using var bDoc = System.Text.Json.JsonDocument.Parse(FdtDecoder.DecodeToJson(File.ReadAllBytes(Path.Combine(gen, "test7-board-b.dtb"))));
-            string? mainFp = mainDoc.RootElement.GetProperty("earlyHeader").GetProperty("firmwareFingerprint").GetString();
-            string? bFp = bDoc.RootElement.GetProperty("earlyHeader").GetProperty("firmwareFingerprint").GetString();
+            string? mainFp = mainDoc.RootElement.GetProperty("root").GetProperty("properties").GetProperty("firmware-fingerprint").GetProperty("hex").GetString();
+            string? bFp = bDoc.RootElement.GetProperty("root").GetProperty("properties").GetProperty("firmware-fingerprint").GetProperty("hex").GetString();
             if (string.IsNullOrEmpty(mainFp) || mainFp != bFp)
-                throw new Exception($"Test 7.0: derived firmwareFingerprint '{bFp}' != main '{mainFp}'.");
+                throw new Exception($"Test 7.0: derived firmware-fingerprint '{bFp}' != main '{mainFp}'.");
         }
         finally
         {
@@ -930,7 +988,7 @@ static void RunRoslynTest7DerivedBoardMatching(string boardManifestTemplate, str
                                 Base.Device("uart0"),
                                 Base.Device("uart1"),
                                 Stm32H7Uart.Create("uart2", h7, clk, h7.USART3, h7.PB10, h7.PB11,
-                                    UartFamily.Line(115200), UartRx.Raw(), useDma: false)
+                                    UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
                             ];
                         }
                     }
@@ -967,7 +1025,7 @@ static void RunRoslynTest7DerivedBoardMatching(string boardManifestTemplate, str
                                 Base.Device("uart0"),
                                 Stm32H7Uart.Create("uart2", h7, clk, h7.USART3, h7.PB10, h7.PB11,
                                     UartFamily.Line(115200), UartRx.Raw(),
-                                    useDma: true, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1)
+                                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1)
                             ];
                         }
                     }
@@ -1121,10 +1179,10 @@ static void RunRoslynTest7DerivedBoardMatching(string boardManifestTemplate, str
                     [
                         Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
                             UartFamily.Line(115200), UartRx.Raw(),
-                            useDma: true, rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1),
+                            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1),
                         Stm32H7Uart.Create("uart1", H723, Clk, H723.USART2, H723.PD5, H723.PA3,
                             UartFamily.Line(115200), UartRx.Raw(),
-                            useDma: true, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3)
+                            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3)
                     ];
                     public override Aliases Aliases => new() { ["debug"] = "uart0", ["modbus"] = "uart1" };
                     public override Chosen Chosen => new() { Console = "uart0" };
@@ -1153,7 +1211,7 @@ static void RunRoslynTest7DerivedBoardMatching(string boardManifestTemplate, str
                             [
                                 Stm32H7Uart.Create("uart0_d", h7, clk, h7.USART1, h7.PA9, h7.PA10,
                                     UartFamily.Line(115200), UartRx.Raw(),
-                                    useDma: true, rxDma: null, txDma: null),
+                                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: null, txDma: null),
                                 Base.Device("uart1")
                             ];
                         }
@@ -1193,7 +1251,7 @@ static void RunRoslynTest7DerivedBoardMatching(string boardManifestTemplate, str
                 public override IEnumerable<IDeviceNode> Devices =>
                 [
                     Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-                        UartFamily.Line(115200), UartRx.Raw(), useDma: false)
+                        UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
                 ];
                 public override Aliases Aliases => new() { ["debug"] = "uart0" };
                 public override Chosen Chosen => new() { Console = "uart0" };
@@ -1205,8 +1263,34 @@ static void RunRoslynTest7DerivedBoardMatching(string boardManifestTemplate, str
             }
             """;
         var mainOnly = LoadRoslynBoard(boardManifestTemplate, socManifest, new() { ["devicetree/board.cs"] = makeTightMainCs(16 * 1024) });
-        byte[] mainDtbBytes = TwoStageDtbWriter.Write(mainOnly.MainPlatform, new byte[TwoStageDtbWriter.FingerprintSize]);
+        byte[] mainDtbBytes = PlatformDtbWriter.Write(mainOnly.MainPlatform, new byte[PlatformDtbWriter.FingerprintSize]);
         ulong tightLimit = (ulong)mainDtbBytes.Length + 32UL;
+
+        ExpectRoslynBoardError("7.6c derived board shadows Clock", boardManifestTemplate, socManifest,
+            new()
+            {
+                ["devicetree/board.cs"] = makeTightMainCs(16 * 1024),
+                ["devicetree/derived/shadow_clock.cs"] = """
+                    using CSConfig.Hardware;
+                    using ST.STM32.STM32H7;
+                    using ST.STM32.STM32H7.Host;
+                    using ST.STM32.STM32H7.STM32H723;
+
+                    namespace ICS.Boards;
+
+                    public sealed class ShadowClockDerived : DerivedBoard<TightDtbMainBoard>
+                    {
+                        public override string Name => "shadow-clock-derived";
+                        public new IClockPlan Clock => Stm32H7Clock.From(new H723ClockPlan
+                        {
+                            HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+                            Pll1M = 4, Pll1N = 200, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
+                            CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+                        });
+                    }
+                    """
+            },
+            "devicetree/derived/shadow_clock.cs", "Clock", "OSCFG_TOPOLOGY");
 
         try
         {
@@ -1235,9 +1319,9 @@ static void RunRoslynTest7DerivedBoardMatching(string boardManifestTemplate, str
                                 [
                                     Base.Device("uart0"),
                                     Stm32H7Uart.Create("uart1", h7, clk, h7.USART2, h7.PD5, h7.PA3,
-                                        UartFamily.Line(115200), UartRx.Raw(), useDma: false),
+                                        UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq),
                                     Stm32H7Uart.Create("uart2", h7, clk, h7.USART3, h7.PB10, h7.PB11,
-                                        UartFamily.Line(115200), UartRx.Raw(), useDma: false)
+                                        UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
                                 ];
                             }
                         }
@@ -1288,8 +1372,8 @@ static void RunRoslynTest7DerivedBoardMatching(string boardManifestTemplate, str
             catch (UnauthorizedAccessException) { }
         }
         var sharedCache = Directory.CreateTempSubdirectory("csconfig-shared-cache-");
-        var dirA = Directory.CreateTempSubdirectory("csconfig-cache-runA-");
-        var dirB = Directory.CreateTempSubdirectory("csconfig-cache-runB-");
+        var dirA = Directory.CreateTempSubdirectory("csconfig-shared-runA-");
+        var dirB = Directory.CreateTempSubdirectory("csconfig-shared-runB-");
         string? prevCacheDir = Environment.GetEnvironmentVariable("CSCONFIG_CACHE_DIR");
         try
         {
@@ -1320,7 +1404,7 @@ static void RunRoslynTest7DerivedBoardMatching(string boardManifestTemplate, str
                     public override IEnumerable<IDeviceNode> Devices =>
                     [
                         Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-                            UartFamily.Line(115200), UartRx.Raw(), useDma: false)
+                            UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
                     ];
                     public override Aliases Aliases => new() { ["debug"] = "uart0" };
                     public override Chosen Chosen => new() { Console = "uart0" };
@@ -1563,9 +1647,9 @@ sealed class MainH723TestBoard : BoardDefinition
     public override IEnumerable<IDeviceNode> Devices =>
     [
         Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-            UartFamily.Line(115200), UartRx.Raw(), useDma: true, rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1),
+            UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1),
         Stm32H7Uart.Create("uart1", H723, Clk, H723.USART2, H723.PD5, H723.PA3,
-            UartFamily.Line(115200), UartRx.Raw(), useDma: false)
+            UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
     ];
     public override Aliases Aliases => new() { ["debug"] = "uart0", ["modbus"] = "uart1" };
     public override Chosen Chosen => new() { Console = "uart0" };
@@ -1589,7 +1673,7 @@ sealed class ValidDerivedH723Board : DerivedBoard<MainH723TestBoard>
             [
                 Base.Device("uart0"),
                 Stm32H7Uart.Create("uart2", h7, clk, h7.USART3, h7.PB10, h7.PB11,
-                    UartFamily.Line(9600, UartParity.Even), UartRx.Raw(), useDma: false)
+                    UartFamily.Line(9600, UartParity.Even), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
             ];
         }
     }
@@ -1610,7 +1694,7 @@ sealed class OverDeviceBudgetDerivedBoard : DerivedBoard<MainH723TestBoard>
                 Base.Device("uart0"),
                 Base.Device("uart1"),
                 Stm32H7Uart.Create("uart2", h7, clk, h7.USART3, h7.PB10, h7.PB11,
-                    UartFamily.Line(115200), UartRx.Raw(), useDma: false)
+                    UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
             ];
         }
     }
@@ -1644,8 +1728,8 @@ sealed class OptionalAliasMainBoard : BoardDefinition
     public override IClockPlan Clock => Clk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw(), useDma: false),
-        Stm32H7Uart.Create("uart1", H723, Clk, H723.USART2, H723.PD5, H723.PA3, UartFamily.Line(115200), UartRx.Raw(), useDma: false)
+        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq),
+        Stm32H7Uart.Create("uart1", H723, Clk, H723.USART2, H723.PD5, H723.PA3, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
     ];
     public override Aliases Aliases => new() { ["debug"] = "uart0" };
     public override Chosen Chosen => new() { Console = "uart0" };
@@ -1727,7 +1811,7 @@ sealed class IrqOnlyMainBoard : BoardDefinition
     public override IEnumerable<IDeviceNode> Devices =>
     [
         Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-            UartFamily.Line(115200), UartRx.Raw(), useDma: false)
+            UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
     ];
     public override Aliases Aliases => new() { ["debug"] = "uart0" };
     public override Chosen Chosen => new() { Console = "uart0" };
@@ -1754,7 +1838,7 @@ sealed class IrqMainWithDmaSupportBoard : BoardDefinition
     public override IEnumerable<IDeviceNode> Devices =>
     [
         Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-            UartFamily.Line(115200), UartRx.Raw(), useDma: false)
+            UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
     ];
     public override Aliases Aliases => new() { ["debug"] = "uart0" };
     public override Chosen Chosen => new() { Console = "uart0" };
@@ -1763,7 +1847,7 @@ sealed class IrqMainWithDmaSupportBoard : BoardDefinition
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
         AlsoSupport =
         [
-            UartFamily.Support(Stm32H7UartNode.DriverRef, maxDevices: 2, useDma: true)
+            UartFamily.Support(Stm32H7UartNode.DriverRef, maxDevices: 2, txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma)
         ],
         Baseline = "configs/nsh/defconfig"
     };
@@ -1782,7 +1866,7 @@ sealed class DmaEnabledDerivedBoard : DerivedBoard<IrqOnlyMainBoard>
             [
                 Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10,
                     UartFamily.Line(115200), UartRx.Raw(),
-                    useDma: true, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1)
+                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1)
             ];
         }
     }
@@ -1802,7 +1886,7 @@ sealed class DmaEnabledDerivedWithSupportBoard : DerivedBoard<IrqMainWithDmaSupp
             [
                 Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10,
                     UartFamily.Line(115200), UartRx.Raw(),
-                    useDma: true, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1)
+                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1)
             ];
         }
     }
@@ -1841,7 +1925,7 @@ sealed class InvalidOptionalAliasMainBoard(string badOptAlias) : BoardDefinition
     public override IClockPlan Clock => Clk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw(), useDma: false)
+        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
     ];
     public override Aliases Aliases => new() { ["debug"] = "uart0" };
     public override Chosen Chosen => new() { Console = "uart0" };
@@ -1885,7 +1969,7 @@ sealed class AlsoSchemaMainBoard : BoardDefinition
     public override IClockPlan Clock => Clk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw(), useDma: false)
+        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
     ];
     public override Aliases Aliases => new() { ["debug"] = "uart0" };
     public override Chosen Chosen => new() { Console = "uart0" };

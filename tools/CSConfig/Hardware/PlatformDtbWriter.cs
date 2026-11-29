@@ -30,29 +30,28 @@ internal static class Crc32Ieee
         return c;
     }
 
-    public static uint ComputeWithZeroedCrcSlot(ReadOnlySpan<byte> twoStageImage, int crcOffset = 16)
+    public static uint ComputeWithZeroedSlot(ReadOnlySpan<byte> image, int slotOffset)
     {
         ReadOnlySpan<byte> zeros = [0, 0, 0, 0];
         uint crc = 0xFFFFFFFFu;
-        crc = Update(crc, twoStageImage[..crcOffset]);
+        crc = Update(crc, image[..slotOffset]);
         crc = Update(crc, zeros);
-        crc = Update(crc, twoStageImage[(crcOffset + 4)..]);
+        crc = Update(crc, image[(slotOffset + 4)..]);
         return crc ^ 0xFFFFFFFFu;
     }
 }
 
-public static class TwoStageDtbWriter
+public static class PlatformDtbWriter
 {
-    public const uint EarlyHeaderMagic = 0x5444534Fu;
-    public const uint FormatVersion = 1u;
-    public const uint EarlyHeaderSize = 224u;
-    public const uint EarlyClockMaxBytes = 96u;
-    public const uint EarlyConsoleMaxBytes = 64u;
-    public const uint FlagEarlyClock = 1u << 0;
-    public const uint FlagEarlyConsole = 1u << 1;
+    public const uint FdtMagic = 0xd00dfeed;
+    public const uint FormatVersion = 2u;
     public const int FingerprintSize = 32;
 
-    private const uint FdtMagic = 0xd00dfeed;
+    private const uint FdtBeginNode = 1u;
+    private const uint FdtEndNode = 2u;
+    private const uint FdtProp = 3u;
+    private const uint FdtNop = 4u;
+    private const uint FdtEnd = 9u;
 
     public static byte[] Write(IPlatform platform, ReadOnlySpan<byte> firmwareFingerprint)
     {
@@ -63,7 +62,6 @@ public static class TwoStageDtbWriter
         SourceRef boardSrc = platform.Source ?? new SourceRef(platform.BoardName, "BoardDefinition");
         SourceRef aliasSrc = new(boardSrc.File, nameof(BoardDefinition.Aliases));
         SourceRef chosenSrc = platform.Chosen.Source ?? new SourceRef(boardSrc.File, nameof(BoardDefinition.Chosen));
-        SourceRef clockSrc = platform.Clock.Source ?? new SourceRef(boardSrc.File, nameof(BoardDefinition.Clock));
 
         IReadOnlyList<IProviderNode> sortedProviders = SortAndValidateProviders(platform.Providers, boardSrc);
         IReadOnlyList<IDeviceNode> sortedDevices = SortAndValidateDevices(platform.Devices, platform.BoardName, boardSrc);
@@ -114,31 +112,16 @@ public static class TwoStageDtbWriter
         foreach (var device in sortedDevices)
             devicePhandles.Add(device, nextPhandle++);
 
-        byte[]? earlyClockBlob = platform.Clock.EncodeEarlyClockBlob(sortedDevices);
-        if (earlyClockBlob is not null && earlyClockBlob.Length > EarlyClockMaxBytes)
-        {
-            throw new InvalidDataException(
-                $"{clockSrc.File}:{clockSrc.Member} OSCFG_CONFIG_MISSING: Early clock blob ({earlyClockBlob.Length} bytes) exceeds {EarlyClockMaxBytes}-byte limit.");
-        }
-
-        byte[]? earlyConsoleBlob = consoleDevice?.EarlyConsoleBlob;
-        if (earlyConsoleBlob is not null && earlyConsoleBlob.Length > EarlyConsoleMaxBytes)
-        {
-            SourceRef consoleSrc = consoleDevice?.Source ?? chosenSrc;
-            throw new InvalidDataException(
-                $"{consoleSrc.File}:{consoleSrc.Member} OSCFG_CONFIG_MISSING: Early console blob ({earlyConsoleBlob.Length} bytes) exceeds {EarlyConsoleMaxBytes}-byte limit.");
-        }
-
         var dtb = new DtbWriter();
         dtb.BeginNode("");
+        dtb.PropertyU32("format-version", FormatVersion);
+        dtb.PropertyU32("crc32", 0u);
+        dtb.Property("firmware-fingerprint", firmwareFingerprint);
         dtb.PropertyString("compatible", $"{platform.Chip.Architecture},{platform.Chip.Name}");
         dtb.PropertyString("board", platform.BoardName);
         dtb.PropertyString("part", platform.Chip.Name);
         dtb.PropertyString("architecture", platform.Chip.Architecture);
         dtb.PropertyU32("is-derived", platform.IsDerived ? 1u : 0u);
-        dtb.PropertyU64("system-clock-hz", platform.Clock.SystemClockHz);
-        if (platform.Clock.Config is { } clkCfg)
-            EmitNamedCValue(dtb, "clock-config", clkCfg, devicePhandles, providerPhandles, clockSrc);
 
         if (platform.MemoryWindows.Count > 0)
         {
@@ -229,60 +212,122 @@ public static class TwoStageDtbWriter
         dtb.EndNode();
 
         byte[] fdtBytes = dtb.Finish();
-        return WrapRawFdt(
-            fdtBytes,
-            firmwareFingerprint,
-            earlyClockBlob is null ? ReadOnlySpan<byte>.Empty : earlyClockBlob,
-            earlyConsoleBlob is null ? ReadOnlySpan<byte>.Empty : earlyConsoleBlob);
+        StampRootCrc32(fdtBytes);
+        return fdtBytes;
     }
 
-    public static byte[] WrapRawFdt(
-        ReadOnlySpan<byte> fdtBytes,
-        ReadOnlySpan<byte> firmwareFingerprint,
-        ReadOnlySpan<byte> earlyClockBlob = default,
-        ReadOnlySpan<byte> earlyConsoleBlob = default)
+    public static void StampRootCrc32(Span<byte> fdtBytes)
     {
-        if (firmwareFingerprint.Length != FingerprintSize)
-            throw new ArgumentException($"Firmware fingerprint must be exactly {FingerprintSize} bytes.", nameof(firmwareFingerprint));
-        if (fdtBytes.Length < 40 || BinaryPrimitives.ReadUInt32BigEndian(fdtBytes[..4]) != FdtMagic)
-            throw new InvalidDataException("dtb:WrapRawFdt OSCFG_CONFIG_MISSING: Inner FDT must begin with valid 0xd00dfeed big-endian magic.");
-        if (BinaryPrimitives.ReadUInt32BigEndian(fdtBytes[4..8]) != (uint)fdtBytes.Length)
-            throw new InvalidDataException("dtb:WrapRawFdt OSCFG_CONFIG_MISSING: Inner FDT totalSize must match payload length.");
-        if (earlyClockBlob.Length > EarlyClockMaxBytes)
-            throw new InvalidDataException($"dtb:WrapRawFdt OSCFG_CONFIG_MISSING: Early clock blob ({earlyClockBlob.Length} bytes) exceeds {EarlyClockMaxBytes}-byte limit.");
-        if (earlyConsoleBlob.Length > EarlyConsoleMaxBytes)
-            throw new InvalidDataException($"dtb:WrapRawFdt OSCFG_CONFIG_MISSING: Early console blob ({earlyConsoleBlob.Length} bytes) exceeds {EarlyConsoleMaxBytes}-byte limit.");
+        if (!TryFindRootPropertyValueOffset(fdtBytes, "crc32", out int crcOffset, out int crcLen) || crcLen != 4)
+            throw new InvalidDataException("dtb:StampRootCrc32 OSCFG_CONFIG_MISSING: Standard FDT root node is missing 4-byte 'crc32' property.");
 
-        uint fdtSize = checked((uint)fdtBytes.Length);
-        uint totalSize = checked(EarlyHeaderSize + fdtSize);
-        uint flags = 0u;
-        if (!earlyClockBlob.IsEmpty)
-            flags |= FlagEarlyClock;
-        if (!earlyConsoleBlob.IsEmpty)
-            flags |= FlagEarlyConsole;
+        uint crc = Crc32Ieee.ComputeWithZeroedSlot(fdtBytes, crcOffset);
+        BinaryPrimitives.WriteUInt32BigEndian(fdtBytes.Slice(crcOffset, 4), crc);
+    }
 
-        byte[] output = new byte[checked((int)totalSize)];
-        Span<byte> hdr = output.AsSpan(0, (int)EarlyHeaderSize);
+    public static uint ComputeFdtCrc32(ReadOnlySpan<byte> fdtBytes, int crcValueOffset) =>
+        Crc32Ieee.ComputeWithZeroedSlot(fdtBytes, crcValueOffset);
 
-        BinaryPrimitives.WriteUInt32LittleEndian(hdr[0x00..0x04], EarlyHeaderMagic);
-        BinaryPrimitives.WriteUInt32LittleEndian(hdr[0x04..0x08], FormatVersion);
-        BinaryPrimitives.WriteUInt32LittleEndian(hdr[0x08..0x0C], EarlyHeaderSize);
-        BinaryPrimitives.WriteUInt32LittleEndian(hdr[0x0C..0x10], totalSize);
-        BinaryPrimitives.WriteUInt32LittleEndian(hdr[0x10..0x14], 0u);
-        BinaryPrimitives.WriteUInt32LittleEndian(hdr[0x14..0x18], EarlyHeaderSize);
-        BinaryPrimitives.WriteUInt32LittleEndian(hdr[0x18..0x1C], fdtSize);
-        BinaryPrimitives.WriteUInt32LittleEndian(hdr[0x1C..0x20], flags);
-        firmwareFingerprint.CopyTo(hdr[0x20..0x40]);
-        if (!earlyClockBlob.IsEmpty)
-            earlyClockBlob.CopyTo(hdr[0x40..0xA0]);
-        if (!earlyConsoleBlob.IsEmpty)
-            earlyConsoleBlob.CopyTo(hdr[0xA0..0xE0]);
+    internal static bool TryFindRootPropertyValueOffset(
+        ReadOnlySpan<byte> fdtBytes,
+        string propertyName,
+        out int valueOffset,
+        out int valueLength)
+    {
+        valueOffset = -1;
+        valueLength = 0;
 
-        fdtBytes.CopyTo(output.AsSpan((int)EarlyHeaderSize));
+        if (fdtBytes.Length < 40 || BinaryPrimitives.ReadUInt32BigEndian(fdtBytes[0..4]) != FdtMagic)
+            return false;
 
-        uint crc = Crc32Ieee.ComputeWithZeroedCrcSlot(output);
-        BinaryPrimitives.WriteUInt32LittleEndian(output.AsSpan(0x10, 4), crc);
-        return output;
+        uint totalSize = BinaryPrimitives.ReadUInt32BigEndian(fdtBytes[4..8]);
+        uint offDtStruct = BinaryPrimitives.ReadUInt32BigEndian(fdtBytes[8..12]);
+        uint offDtStrings = BinaryPrimitives.ReadUInt32BigEndian(fdtBytes[12..16]);
+        uint sizeDtStrings = BinaryPrimitives.ReadUInt32BigEndian(fdtBytes[32..36]);
+        uint sizeDtStruct = BinaryPrimitives.ReadUInt32BigEndian(fdtBytes[36..40]);
+
+        if (totalSize < 40 || totalSize > (uint)fdtBytes.Length ||
+            offDtStruct < 40 || (offDtStruct & 3u) != 0u || (sizeDtStruct & 3u) != 0u ||
+            (ulong)offDtStruct + sizeDtStruct > totalSize ||
+            offDtStrings < 40 || (ulong)offDtStrings + sizeDtStrings > totalSize)
+        {
+            return false;
+        }
+
+        ReadOnlySpan<byte> structBlk = fdtBytes.Slice((int)offDtStruct, (int)sizeDtStruct);
+        ReadOnlySpan<byte> stringsBlk = fdtBytes.Slice((int)offDtStrings, (int)sizeDtStrings);
+        byte[] targetAscii = Encoding.ASCII.GetBytes(propertyName);
+
+        int pos = 0;
+        int depth = 0;
+        while (pos + 4 <= structBlk.Length)
+        {
+            uint token = BinaryPrimitives.ReadUInt32BigEndian(structBlk.Slice(pos, 4));
+            pos += 4;
+            switch (token)
+            {
+                case FdtBeginNode:
+                {
+                    int nul = structBlk[pos..].IndexOf((byte)0);
+                    if (nul < 0)
+                        return false;
+                    long next = ((long)pos + nul + 1L + 3L) & ~3L;
+                    if (next > structBlk.Length)
+                        return false;
+                    pos = (int)next;
+                    depth++;
+                    break;
+                }
+
+                case FdtEndNode:
+                    if (depth <= 0)
+                        return false;
+                    depth--;
+                    if (depth == 0)
+                        return false;
+                    break;
+
+                case FdtProp:
+                {
+                    if (depth <= 0 || pos + 8 > structBlk.Length)
+                        return false;
+                    uint len = BinaryPrimitives.ReadUInt32BigEndian(structBlk.Slice(pos, 4));
+                    uint nameOff = BinaryPrimitives.ReadUInt32BigEndian(structBlk.Slice(pos + 4, 4));
+                    pos += 8;
+                    if ((ulong)pos + len > (ulong)structBlk.Length || nameOff >= (uint)stringsBlk.Length)
+                        return false;
+
+                    if (depth == 1)
+                    {
+                        ReadOnlySpan<byte> s = stringsBlk[(int)nameOff..];
+                        int sNul = s.IndexOf((byte)0);
+                        if (sNul == targetAscii.Length && s[..sNul].SequenceEqual(targetAscii))
+                        {
+                            valueOffset = (int)offDtStruct + pos;
+                            valueLength = (int)len;
+                            return true;
+                        }
+                    }
+
+                    long next = ((long)pos + len + 3L) & ~3L;
+                    if (next > structBlk.Length)
+                        return false;
+                    pos = (int)next;
+                    break;
+                }
+
+                case FdtNop:
+                    break;
+
+                case FdtEnd:
+                    return false;
+
+                default:
+                    return false;
+            }
+        }
+
+        return false;
     }
 
     private static IReadOnlyList<IProviderNode> SortAndValidateProviders(IReadOnlyList<IProviderNode> providers, SourceRef boardSrc)

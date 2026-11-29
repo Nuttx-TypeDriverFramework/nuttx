@@ -13,20 +13,11 @@
 extern "C" {
 #endif
 
-#define OS_DTB_EARLY_MAGIC         UINT32_C(0x5444534F)
+#define OS_DTB_FDT_MAGIC           UINT32_C(0xd00dfeed)
 #ifndef OS_DTB_FORMAT_VERSION
-#  define OS_DTB_FORMAT_VERSION    UINT32_C(1)
+#  define OS_DTB_FORMAT_VERSION    UINT32_C(2)
 #endif
-#define OS_DTB_EARLY_HEADER_SIZE   UINT32_C(224)
 #define OS_DTB_FINGERPRINT_BYTES   32u
-#define OS_DTB_EARLY_CLOCK_WORDS   24u
-#define OS_DTB_EARLY_CONSOLE_WORDS 16u
-
-typedef enum os_dtb_early_flags
-{
-  OS_DTB_FLAG_EARLY_CLOCK   = 1u << 0,
-  OS_DTB_FLAG_EARLY_CONSOLE = 1u << 1
-} os_dtb_early_flags;
 
 typedef enum os_boot_flags
 {
@@ -37,24 +28,6 @@ typedef enum os_boot_flags
 
 #define OS_BOOT_FALLBACK_DTB         OS_BOOT_FLAG_FALLBACK_DTB
 #define OS_BOOT_FINGERPRINT_MISMATCH OS_BOOT_FLAG_FINGERPRINT_MISMATCH
-
-typedef struct os_dtb_early_header
-{
-  uint32_t magic;
-  uint32_t format_version;
-  uint32_t header_size;
-  uint32_t total_size;
-  uint32_t crc32;
-  uint32_t fdt_offset;
-  uint32_t fdt_size;
-  uint32_t flags;
-  uint8_t firmware_fingerprint[OS_DTB_FINGERPRINT_BYTES];
-  uint32_t clock_words[OS_DTB_EARLY_CLOCK_WORDS];
-  uint32_t console_words[OS_DTB_EARLY_CONSOLE_WORDS];
-} os_dtb_early_header;
-
-_Static_assert(sizeof(os_dtb_early_header) == 224u,
-               "os_dtb_early_header must be exactly 224 bytes");
 
 typedef enum os_dtb_field_kind
 {
@@ -179,6 +152,7 @@ typedef struct os_platform_boot_desc
   uint32_t config_arena_bytes;
   os_alias_entry *aliases;
   uint32_t alias_count;
+  uint64_t system_clock_hz;
   const uint8_t *default_dtb;
   uint32_t default_dtb_size;
   uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES];
@@ -186,23 +160,43 @@ typedef struct os_platform_boot_desc
 
 extern const os_platform_boot_desc g_os_platform_boot_desc;
 
-bool os_dtb_early_header_valid(const uint8_t *blob,
-                               uint32_t max_bytes,
-                               const uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES]);
+bool os_dtb_valid(const uint8_t *blob,
+                  uint32_t max_bytes,
+                  const uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES]);
 
-bool os_dtb_early_header_check(const uint8_t *blob,
-                               uint32_t max_bytes,
-                               const uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES],
-                               uint32_t *out_boot_flags);
+bool os_dtb_check(const uint8_t *blob,
+                  uint32_t max_bytes,
+                  const uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES],
+                  uint32_t *out_boot_flags);
 
 os_result os_platform_boot(const uint8_t *blob,
                            uint32_t blob_bytes,
                            const os_platform_boot_desc *boot_desc);
 
+os_result os_platform_boot_partition(const uint8_t *partition_blob,
+                                     uint32_t partition_bytes,
+                                     const os_platform_boot_desc *boot_desc);
+
+typedef os_result (*os_platform_memory_init_fn)(
+    const os_platform_boot_desc *boot_desc);
 typedef os_result (*os_platform_memory_sync_fn)(const os_memory_window *windows,
                                                 uint32_t count);
+typedef os_result (*os_platform_console_handoff_fn)(void);
+typedef void (*os_platform_early_retire_fn)(void);
+typedef os_result (*os_platform_board_late_fn)(void);
 
+void os_platform_set_memory_init_hook(os_platform_memory_init_fn fn);
 void os_platform_set_memory_sync_hook(os_platform_memory_sync_fn fn);
+void os_platform_set_console_handoff_hook(os_platform_console_handoff_fn fn);
+void os_platform_set_early_retire_hook(os_platform_early_retire_fn fn);
+void os_platform_set_board_late_hook(os_platform_board_late_fn fn);
+
+os_result os_board_late_hook(void);
+
+os_result os_platform_boot_late(const uint8_t *partition_blob,
+                                uint32_t partition_bytes,
+                                const os_platform_boot_desc *boot_desc);
+
 const os_memory_window *os_platform_memory_windows(uint32_t *out_count);
 
 void os_platform_note_boot_flags(uint32_t flags);

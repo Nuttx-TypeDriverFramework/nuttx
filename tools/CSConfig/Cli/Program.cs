@@ -207,10 +207,10 @@ internal static class Program
 
         // 6. decode-dtb
         {
-            var dtbArg = new Argument<string>("dtb-file") { Description = "Path to the two-stage binary .dtb (os_dtb_early_header + FDT) file." };
+            var dtbArg = new Argument<string>("dtb-file") { Description = "Path to the standard FDT binary .dtb file." };
             var outputOpt = new Option<string?>("--output", "-o") { Description = "Optional output JSON file path (writes to stdout if omitted)." };
 
-            var cmd = new Command("decode-dtb", "Decode a two-stage binary .dtb (os_dtb_early_header + FDT) file into human-readable structured JSON.")
+            var cmd = new Command("decode-dtb", "Decode a standard FDT binary .dtb file into human-readable structured JSON.")
             {
                 dtbArg, outputOpt
             };

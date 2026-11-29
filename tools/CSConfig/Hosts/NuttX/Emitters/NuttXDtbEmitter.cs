@@ -3,7 +3,7 @@ using CSConfig.Hardware;
 
 namespace CSConfig.NuttX;
 
-public static class NuttXTwoStageDtbEmitter
+public static class NuttXDtbEmitter
 {
     public static byte[] EmitDtb(HardwareProfile profile, IPlatform platform)
     {
@@ -16,7 +16,7 @@ public static class NuttXTwoStageDtbEmitter
     public static byte[] EmitDtb(IPlatform platform, ReadOnlySpan<byte> firmwareFingerprint)
     {
         ArgumentNullException.ThrowIfNull(platform);
-        return TwoStageDtbWriter.Write(platform, firmwareFingerprint);
+        return PlatformDtbWriter.Write(platform, firmwareFingerprint);
     }
 
     public static string EmitHex(IPlatform platform, ReadOnlySpan<byte> dtbBytes)

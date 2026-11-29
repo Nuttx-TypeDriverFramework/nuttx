@@ -9,7 +9,6 @@
 typedef struct os_dtb_decoded_meta
 {
   const char *board_name;
-  uint64_t system_clock_hz;
   uint32_t device_count;
   const os_device_desc *chosen_console;
   const os_memory_window *memory_windows;

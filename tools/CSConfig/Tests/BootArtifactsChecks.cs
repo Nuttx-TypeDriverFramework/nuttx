@@ -21,7 +21,7 @@ try
 {
     var profile = BoardTreeLoader.Load(boardManifest, socManifest);
     if (!profile.RequiresDma || profile.RequirementSources("OS_DMA").Count(s => s.Contains("uart0", StringComparison.Ordinal)) == 0)
-        throw new Exception("uart0 with UseDma=true must require OS_DMA.");
+        throw new Exception("uart0 with TransportMode.Dma must require OS_DMA.");
 
     PlatformArtifacts.Write(temp.FullName, profile);
     Expect(
@@ -35,34 +35,36 @@ try
         "typed_firmware.c");
     var dtbBytes = File.ReadAllBytes(Path.Combine(boot, "board.dtb"));
 
-    // Verify FdtDecoder (decode-dtb) decodes two-stage board.dtb into complete structured JSON.
+    // Verify FdtDecoder (decode-dtb) decodes standard 0xd00dfeed board.dtb into complete structured JSON with zero clock data.
+    if (System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(dtbBytes.AsSpan(0, 4)) != 0xd00dfeedu)
+        throw new Exception("board.dtb must begin directly with standard FDT magic 0xd00dfeed at byte 0.");
     string decodedJson = FdtDecoder.DecodeToJson(dtbBytes);
     using (var decodedDoc = System.Text.Json.JsonDocument.Parse(decodedJson))
     {
-        var earlyJson = decodedDoc.RootElement.GetProperty("earlyHeader");
-        string? dtbFp = earlyJson.GetProperty("firmwareFingerprint").GetString();
-        string fpHeader = File.ReadAllText(Path.Combine(boot, "firmware_fingerprint.h"));
-        if (earlyJson.GetProperty("magic").GetString() != "0x5444534f" ||
-            earlyJson.GetProperty("formatVersion").GetUInt32() != 1u ||
-            earlyJson.GetProperty("headerSize").GetUInt32() != 224u ||
-            earlyJson.GetProperty("fdtOffset").GetUInt32() != 224u ||
-            earlyJson.GetProperty("totalSize").GetUInt32() != (uint)dtbBytes.Length ||
-            string.IsNullOrEmpty(dtbFp) ||
-            dtbFp.Length != 64 ||
-            dtbFp == new string('0', 64) ||
-            !fpHeader.Contains($"#define OS_FIRMWARE_FINGERPRINT_HEX \"{dtbFp}\"", StringComparison.Ordinal))
-            throw new Exception("FdtDecoder did not decode expected two-stage earlyHeader.");
+        if (decodedDoc.RootElement.TryGetProperty("earlyHeader", out _))
+            throw new Exception("board.dtb decoded JSON must not contain earlyHeader.");
         var headerJson = decodedDoc.RootElement.GetProperty("header");
         if (headerJson.GetProperty("magic").GetString() != "0xd00dfeed" ||
+            headerJson.GetProperty("totalSize").GetUInt32() != (uint)dtbBytes.Length ||
             headerJson.GetProperty("version").GetUInt32() != 17)
             throw new Exception("FdtDecoder did not decode expected FDT header.");
         var rootNode = decodedDoc.RootElement.GetProperty("root");
         var rootProps = rootNode.GetProperty("properties");
+        string? dtbFp = rootProps.GetProperty("firmware-fingerprint").GetProperty("hex").GetString();
+        string fpHeader = File.ReadAllText(Path.Combine(boot, "firmware_fingerprint.h"));
         if (rootNode.GetProperty("path").GetString() != "/" ||
+            rootProps.TryGetProperty("clock-config", out _) ||
+            rootProps.TryGetProperty("system-clock-hz", out _) ||
+            rootProps.GetProperty("format-version").GetProperty("value").GetUInt32() != 2u ||
+            rootProps.GetProperty("crc32").GetProperty("type").GetString() != "u32" ||
+            string.IsNullOrEmpty(dtbFp) ||
+            dtbFp.Length != 64 ||
+            dtbFp == new string('0', 64) ||
+            !fpHeader.Contains($"#define OS_FIRMWARE_FINGERPRINT_HEX \"{dtbFp}\"", StringComparison.Ordinal) ||
             rootProps.GetProperty("compatible").GetProperty("value").GetString() != "arm,STM32H723ZGT6" ||
             rootProps.GetProperty("board").GetProperty("value").GetString() != "ics-stm32h723zg" ||
             rootProps.GetProperty("part").GetProperty("value").GetString() != "STM32H723ZGT6")
-            throw new Exception("FdtDecoder root properties disagree with STM32H723ZG board identity.");
+            throw new Exception("FdtDecoder root properties disagree with pure standard FDT STM32H723ZG board identity.");
         var chosenProps = rootNode.GetProperty("nodes").GetProperty("chosen").GetProperty("properties");
         if (chosenProps.GetProperty("console").GetProperty("value").GetString() != "uart0")
             throw new Exception("FdtDecoder did not decode chosen.console.");
@@ -76,8 +78,8 @@ try
         var uart0 = devicesNode.GetProperty("nodes").GetProperty("uart0");
         var uart0Dma = uart0.GetProperty("nodes").GetProperty("family-config").GetProperty("nodes").GetProperty("dma").GetProperty("properties");
         if (uart0.GetProperty("properties").GetProperty("compatible").GetProperty("value").GetString() != "st,stm32h7-uart" ||
-            uart0Dma.GetProperty("use_rx_dma").GetProperty("value").GetUInt32() != 1u ||
-            uart0Dma.GetProperty("use_tx_dma").GetProperty("value").GetUInt32() != 1u)
+            uart0Dma.GetProperty("rx_mode").GetProperty("value").GetUInt32() != (uint)TransportMode.Dma ||
+            uart0Dma.GetProperty("tx_mode").GetProperty("value").GetUInt32() != (uint)TransportMode.Dma)
             throw new Exception("FdtDecoder did not decode uart0 compatible/family-config/dma.");
 
         var memWinsNode = rootNode.GetProperty("nodes").GetProperty("memory-windows");
@@ -117,30 +119,30 @@ try
         !typedFwC.Contains("g_os_default_dtb", StringComparison.Ordinal) ||
         !typedFwC.Contains("g_os_platform_boot_desc", StringComparison.Ordinal) ||
         !typedFwC.Contains("g_os_memory_windows", StringComparison.Ordinal) ||
+        !typedFwC.Contains("const stm32h7_clock_config_t g_stm32h7_clock_config", StringComparison.Ordinal) ||
+        !typedFwC.Contains("const stm32h7_early_uart_config_t g_stm32h7_early_uart_config", StringComparison.Ordinal) ||
         !typedFwC.Contains("_Static_assert", StringComparison.Ordinal) ||
         typedFwC.Contains("dma_nc_", StringComparison.Ordinal) ||
         typedFwC.Contains("return ", StringComparison.Ordinal))
-        throw new Exception("typed_firmware.c missing expected v2 firmware tables, contains dma_nc_ section, or contains function body.");
+        throw new Exception("typed_firmware.c missing expected v2 firmware tables/C clock structs, contains dma_nc_ section, or contains function body.");
 
     string boardHex = File.ReadAllText(Path.Combine(boot, "board-dtb.hex"));
     if (!boardHex.Contains(":02000004080E", StringComparison.Ordinal) ||
         !boardHex.EndsWith(":00000001FF\n", StringComparison.Ordinal))
         throw new Exception("board-dtb.hex missing expected Intel HEX records.");
 
-    // Verify FdtDecoder rejects malformed two-stage DTBs cleanly with InvalidDataException.
-    ExpectInvalidDtb(dtbBytes[..100], "truncated early header");
-    ExpectInvalidDtb(MutateLeU32(dtbBytes, 0, 0xdeadbeefu), "bad early magic");
-    ExpectInvalidDtb(MutateLeU32(dtbBytes, 20, 228u), "bad fdtOffset");
-    ExpectInvalidDtb(MutateLeU32(dtbBytes, 12, (uint)dtbBytes.Length - 4u), "totalSize mismatch");
+    // Verify FdtDecoder rejects malformed standard FDTs cleanly with InvalidDataException.
+    ExpectInvalidDtb(dtbBytes[..24], "truncated FDT header");
+    ExpectInvalidDtb(MutateU32(dtbBytes, 0, 0xdeadbeefu), "bad FDT magic");
+    ExpectInvalidDtb(MutateU32(dtbBytes, 4, (uint)dtbBytes.Length - 4u), "totalSize mismatch");
     {
         byte[] badCrc = (byte[])dtbBytes.Clone();
         badCrc[^1] ^= 0x5A;
-        ExpectInvalidDtb(badCrc, "bad early CRC32");
+        ExpectInvalidDtb(badCrc, "bad root CRC32");
     }
 
     // Verify DecodeRawFdtToJson rejects malformed raw FDTs cleanly with InvalidDataException.
-    byte[] rawFdt = dtbBytes.AsSpan(224).ToArray();
-    ExpectInvalidDtb(rawFdt, "raw FDT without early header");
+    byte[] rawFdt = (byte[])dtbBytes.Clone();
     ExpectInvalidRawDtb(rawFdt[..20], "truncated raw FDT header");
     ExpectInvalidRawDtb(MutateU32(rawFdt, 0, 0xdeadbeef), "bad magic");
     ExpectInvalidRawDtb(MutateU32(rawFdt, 20, 16), "version < 17");
@@ -199,14 +201,17 @@ try
         var chip = STM32H723ZGT6.Chip;
         var clk = CreateClockPlan();
         var passNode = Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10,
-            UartFamily.Line(115200), UartRx.Raw(), useDma: true, rxDma: chip.DMA1.Stream0, txDma: chip.DMA1.Stream1);
+            UartFamily.Line(115200), UartRx.Raw(),
+            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
+            rxDma: chip.DMA1.Stream0, txDma: chip.DMA1.Stream1);
         var passCtx = new ValidationContext();
         passNode.Validate(passCtx);
         if (passCtx.HasErrors)
             throw new Exception($"Valid DMA UART node should pass validation, got: {string.Join("; ", passCtx.Errors)}");
 
         var failNode = Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10,
-            UartFamily.Line(115200), UartRx.Delimited(0, UartRxDelimiter.Lf), useDma: false);
+            UartFamily.Line(115200), UartRx.Delimited(0, UartRxDelimiter.Lf),
+            txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq);
         var failCtx = new ValidationContext();
         failNode.Validate(failCtx);
         if (!failCtx.Errors.Any(e => e.Category == "OSCFG_CONFIG_MISSING"))
@@ -241,9 +246,18 @@ try
         var irqOnlyProfile = HardwareProfile.From(new IrqOnlyH723Board());
         if (irqOnlyProfile.RequiresDma)
             throw new Exception("IRQ-only board must not require OS_DMA.");
+
+        var pollOnlyProfile = HardwareProfile.From(new PollOnlyH723Board());
+        if (pollOnlyProfile.RequiresDma)
+            throw new Exception("Poll-only board must not require OS_DMA.");
+        string pollDir = Path.Combine(temp.FullName, "poll-only");
+        PlatformArtifacts.Write(pollDir, pollOnlyProfile);
+        string pollFwC = File.ReadAllText(Path.Combine(pollDir, "generated", "typed", "typed_firmware.c"));
+        if (pollFwC.Contains("g_os_uart_rx_pool", StringComparison.Ordinal))
+            throw new Exception("Poll-only UART board must not allocate g_os_uart_rx_pool.");
     }
 
-    // Verify EarlyClockBlob muxFlags for HSI UARTs, shared RCC mux conflicts, SPI clock validation, and ExternalMemoryWindows overlap rejection.
+    // Verify C-struct g_stm32h7_clock_config mux_flags for HSI UARTs, shared RCC mux conflicts (intra-board & MainBoard-vs-DerivedBoard), SPI clock validation, and ExternalMemoryWindows overlap rejection.
     {
         var chip = STM32H723ZGT6.Chip;
         var clk = CreateClockPlan();
@@ -251,17 +265,32 @@ try
             UartFamily.Line(115200), UartRx.Raw(), kernelSource: UartClockSource.Hsi);
         var u2Hsi = Stm32H7Uart.Create("u2", chip, clk, chip.USART2, chip.PD5, chip.PA3,
             UartFamily.Line(115200), UartRx.Raw(), kernelSource: UartClockSource.Hsi);
-        byte[]? blobBoth = clk.EncodeEarlyClockBlob([u1Hsi, u2Hsi]);
-        if (blobBoth is null || System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(blobBoth.AsSpan(56, 4)) != 3u)
-            throw new Exception("EncodeEarlyClockBlob did not encode muxFlags=3 for USART1(HSI)+USART2(HSI).");
+        var clkObjBoth = clk.BuildFirmwareObject([u1Hsi, u2Hsi]);
+        if (clkObjBoth is null ||
+            clkObjBoth.Symbol != "g_stm32h7_clock_config" ||
+            clkObjBoth.Value.Fields.FirstOrDefault(f => f.Name == "mux_flags")?.Value is not CInt { Value: 3UL })
+            throw new Exception("BuildFirmwareObject did not emit mux_flags=3 for USART1(HSI)+USART2(HSI).");
 
         var u6Pclk = Stm32H7Uart.Create("u6", chip, clk, chip.USART6, chip.PC6, chip.PC7,
             UartFamily.Line(115200), UartRx.Raw(), kernelSource: UartClockSource.Pclk2);
         bool muxConflict = false;
-        try { _ = clk.EncodeEarlyClockBlob([u1Hsi, u6Pclk]); }
+        try { _ = clk.BuildFirmwareObject([u1Hsi, u6Pclk]); }
         catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_CLOCK_CONFLICT", StringComparison.Ordinal)) { muxConflict = true; }
         if (!muxConflict)
-            throw new Exception("Conflicting USART1(Hsi) + USART6(Pclk2) in EncodeEarlyClockBlob must throw OSCFG_CLOCK_CONFLICT.");
+            throw new Exception("Conflicting USART1(Hsi) + USART6(Pclk2) in BuildFirmwareObject must throw OSCFG_CLOCK_CONFLICT.");
+
+        // Cross-board mux conflict: MainBoard compiles Usart16910 as Pclk2, DerivedBoard attempts USART6(Hsi) -> OSCFG_CLOCK_CONFLICT!
+        bool crossBoardConflict = false;
+        try
+        {
+            _ = HardwareProfile.From(new IrqOnlyH723Board(), [(new ConflictingHsiDerivedBoard(), "derived/conflict_hsi.cs")]);
+        }
+        catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_CLOCK_CONFLICT", StringComparison.Ordinal))
+        {
+            crossBoardConflict = true;
+        }
+        if (!crossBoardConflict)
+            throw new Exception("DerivedBoard requesting HSI UART mux when MainBoard compiled PCLK2 must fail OSCFG_CLOCK_CONFLICT.");
 
         var spiTooSlow = Stm32H7Spi.Create("spi4", chip, clk, chip.SPI4, chip.PE2, chip.PE5, chip.PE6, maxHz: 100_000);
         var spiCtx = new ValidationContext();
@@ -314,13 +343,6 @@ static byte[] MutateU32(byte[] source, int offset, uint value)
 {
     byte[] copy = (byte[])source.Clone();
     System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(copy.AsSpan(offset, 4), value);
-    return copy;
-}
-
-static byte[] MutateLeU32(byte[] source, int offset, uint value)
-{
-    byte[] copy = (byte[])source.Clone();
-    System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(copy.AsSpan(offset, 4), value);
     return copy;
 }
 
@@ -404,10 +426,10 @@ sealed class HeterogeneousH723Board : BoardDefinition
     public override IClockPlan Clock => Clk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw(), useDma: false),
-        Stm32H7Uart.Create("uart1", H723, Clk, H723.USART2, H723.PD5, H723.PA3, UartFamily.Line(115200), UartRx.Raw(), useDma: true, rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1),
-        Stm32H7Uart.Create("uart2", H723, Clk, H723.USART3, H723.PD8, H723.PD9, UartFamily.Line(9600, UartParity.Even), UartRx.Delimited(256, UartRxDelimiter.CrLf), useDma: true, rxDma: H723.DMA1.Stream2),
-        Stm32H7Uart.Create("uart3", H723, Clk, H723.UART4, H723.PD1, H723.PD0, UartFamily.Line(4800), UartRx.Raw(), useDma: false),
+        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq),
+        Stm32H7Uart.Create("uart1", H723, Clk, H723.USART2, H723.PD5, H723.PA3, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1),
+        Stm32H7Uart.Create("uart2", H723, Clk, H723.USART3, H723.PD8, H723.PD9, UartFamily.Line(9600, UartParity.Even), UartRx.Delimited(256, UartRxDelimiter.CrLf), txTransport: TransportMode.Irq, rxTransport: TransportMode.Dma, rxDma: H723.DMA1.Stream2),
+        Stm32H7Uart.Create("uart3", H723, Clk, H723.UART4, H723.PD1, H723.PD0, UartFamily.Line(4800), UartRx.Raw(), txTransport: TransportMode.Poll, rxTransport: TransportMode.Poll),
     ];
     public override Aliases Aliases => new() { ["debug"] = "uart0", ["modbus"] = "uart2" };
     public override Chosen Chosen => new() { Console = "uart0" };
@@ -428,7 +450,53 @@ sealed class IrqOnlyH723Board : BoardDefinition
     public override IClockPlan Clock => Clk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw(), useDma: false)
+        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
+    ];
+    public override Chosen Chosen => new() { Console = "uart0" };
+    public override FirmwareDecl Firmware => new()
+    {
+        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
+        Capacity = [UartFamily.Max(devices: 2)]
+    };
+}
+
+sealed class ConflictingHsiDerivedBoard : DerivedBoard<IrqOnlyH723Board>
+{
+    public override string Name => "irq-only-h723-conflict-hsi";
+    public override IEnumerable<IDeviceNode> Devices
+    {
+        get
+        {
+            var h7 = (PartSelection)Chip;
+            var clk = (Stm32H7ClockPlanAdapter)Clock;
+            return
+            [
+                Base.Device("uart0"),
+                Stm32H7Uart.Create("uart6", h7, clk, h7.USART6, h7.PC6, h7.PC7,
+                    UartFamily.Line(115200), UartRx.Raw(),
+                    txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq,
+                    kernelSource: UartClockSource.Hsi)
+            ];
+        }
+    }
+}
+
+sealed class PollOnlyH723Board : BoardDefinition
+{
+    private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
+    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    {
+        HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+        Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
+        CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+    });
+    public override string Name => "poll-only-h723-test";
+    public override IChip Chip => H723;
+    public override IClockPlan Clock => Clk;
+    public override IEnumerable<IDeviceNode> Devices =>
+    [
+        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Poll, rxTransport: TransportMode.Poll),
+        Stm32H7Spi.Create("spi4", H723, Clk, H723.SPI4, H723.PE2, H723.PE5, H723.PE6, maxHz: 20_000_000, transport: TransportMode.Poll)
     ];
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };

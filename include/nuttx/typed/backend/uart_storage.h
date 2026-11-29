@@ -68,6 +68,8 @@ struct os_uart_port
   bool tx_launching_step;
   bool tx_pending_step_done;
   bool tx_pending_step_error;
+  volatile bool tx_poll_abort;
+  volatile bool rx_poll_abort;
   bool discard_until_delim;
   uint8_t prev_delim_cr;
   _Alignas(uintptr_t) uintptr_t sync_storage[64];

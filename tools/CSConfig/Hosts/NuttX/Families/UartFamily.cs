@@ -12,11 +12,11 @@ public sealed record FamilyStoragePool(
     string? MemoryDomain = null);
 
 public sealed record FamilyDmaCaps(
-    bool UseTxDma = false,
+    TransportMode TxMode = TransportMode.Irq,
     byte TxMasterId = 0,
     ushort TxAlignBytes = 1,
     uint TxMaxStepBytes = 0,
-    bool UseRxDma = false,
+    TransportMode RxMode = TransportMode.Irq,
     byte RxMasterId = 0,
     ushort RxAlignBytes = 1,
     uint RxMaxStepBytes = 0)
@@ -26,11 +26,11 @@ public sealed record FamilyDmaCaps(
     public static readonly CStruct SchemaPrototype = new(
         CStructType,
         [
-            new CField("use_tx_dma", new CBool(false)),
+            new CField("tx_mode", MapTransportMode(TransportMode.Irq)),
             new CField("tx_master_id", new CInt(0, CIntKind.U8)),
             new CField("tx_align_bytes", new CInt(1, CIntKind.U16)),
             new CField("tx_max_step_bytes", new CInt(0, CIntKind.U32)),
-            new CField("use_rx_dma", new CBool(false)),
+            new CField("rx_mode", MapTransportMode(TransportMode.Irq)),
             new CField("rx_master_id", new CInt(0, CIntKind.U8)),
             new CField("rx_align_bytes", new CInt(1, CIntKind.U16)),
             new CField("rx_max_step_bytes", new CInt(0, CIntKind.U32))
@@ -39,15 +39,22 @@ public sealed record FamilyDmaCaps(
     public CStruct ToCStruct() => new(
         CStructType,
         [
-            new CField("use_tx_dma", new CBool(UseTxDma)),
+            new CField("tx_mode", MapTransportMode(TxMode)),
             new CField("tx_master_id", new CInt(TxMasterId, CIntKind.U8)),
             new CField("tx_align_bytes", new CInt(TxAlignBytes > 0 ? TxAlignBytes : 1u, CIntKind.U16)),
             new CField("tx_max_step_bytes", new CInt(TxMaxStepBytes, CIntKind.U32)),
-            new CField("use_rx_dma", new CBool(UseRxDma)),
+            new CField("rx_mode", MapTransportMode(RxMode)),
             new CField("rx_master_id", new CInt(RxMasterId, CIntKind.U8)),
             new CField("rx_align_bytes", new CInt(RxAlignBytes > 0 ? RxAlignBytes : 1u, CIntKind.U16)),
             new CField("rx_max_step_bytes", new CInt(RxMaxStepBytes, CIntKind.U32))
         ]);
+
+    public static CIdent MapTransportMode(TransportMode mode) => mode switch
+    {
+        TransportMode.Poll => new CIdent("OS_TRANSPORT_POLL", "<nuttx/typed/dma.h>", 0UL, CIntKind.U8),
+        TransportMode.Dma => new CIdent("OS_TRANSPORT_DMA", "<nuttx/typed/dma.h>", 2UL, CIntKind.U8),
+        _ => new CIdent("OS_TRANSPORT_IRQ", "<nuttx/typed/dma.h>", 1UL, CIntKind.U8)
+    };
 }
 
 public interface IFamilyPackage
@@ -90,7 +97,8 @@ public sealed record UartLineConfig(
 public enum UartRxKind
 {
     Raw = 0,
-    Delimited = 1
+    Delimited = 1,
+    Disabled = 2
 }
 
 public enum UartRxDelimiter
@@ -105,15 +113,24 @@ public sealed record UartRxMode(
     UartRxKind Kind,
     uint MaxPacketBytes = 0,
     UartRxDelimiter Delimiter = UartRxDelimiter.None,
-    uint RingBytes = UartRx.DefaultRingBytes);
+    uint RingBytes = UartRx.DefaultRingBytes,
+    bool HasExplicitRingBytes = false);
 
 public static class UartRx
 {
     public const uint DefaultRingBytes = 512u;
     public const uint CacheLineBytes = 32u;
 
-    public static UartRxMode Raw(uint ringBytes = DefaultRingBytes) =>
-        new(UartRxKind.Raw, MaxPacketBytes: 0, Delimiter: UartRxDelimiter.None, RingBytes: ringBytes);
+    public static UartRxMode Disabled { get; } =
+        new(UartRxKind.Disabled, MaxPacketBytes: 0, Delimiter: UartRxDelimiter.None, RingBytes: 0u, HasExplicitRingBytes: true);
+
+    public static UartRxMode Raw(uint? ringBytes = null) =>
+        new(
+            UartRxKind.Raw,
+            MaxPacketBytes: 0,
+            Delimiter: UartRxDelimiter.None,
+            RingBytes: ringBytes ?? DefaultRingBytes,
+            HasExplicitRingBytes: ringBytes.HasValue);
 
     public static UartRxMode Delimited(
         uint maxPacket,
@@ -123,7 +140,12 @@ public static class UartRx
         uint resolvedRing = ringBytes ?? (maxPacket > 0u
             ? Math.Max(DefaultRingBytes, AlignUp(maxPacket, CacheLineBytes))
             : DefaultRingBytes);
-        return new(UartRxKind.Delimited, MaxPacketBytes: maxPacket, Delimiter: delimiter, RingBytes: resolvedRing);
+        return new(
+            UartRxKind.Delimited,
+            MaxPacketBytes: maxPacket,
+            Delimiter: delimiter,
+            RingBytes: resolvedRing,
+            HasExplicitRingBytes: ringBytes.HasValue);
     }
 
     private static uint AlignUp(uint value, uint align) =>
@@ -182,7 +204,8 @@ public sealed class UartFamily : IFamilyPackage
     public static DriverSupport Support(
         DriverRef driver,
         uint maxDevices = 1,
-        bool useDma = false,
+        TransportMode txTransport = TransportMode.Irq,
+        TransportMode rxTransport = TransportMode.Irq,
         uint? rxBytes = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
@@ -191,13 +214,16 @@ public sealed class UartFamily : IFamilyPackage
         if (driver.Family != Ref)
             throw new ArgumentException($"Driver '{driver.Symbol}' belongs to family '{driver.Family.Name}', expected '{Ref.Name}'.", nameof(driver));
 
-        uint effectiveRxBytes = rxBytes ?? checked(maxDevices * UartRx.DefaultRingBytes);
+        uint effectiveRxBytes = rxBytes ?? (rxTransport == TransportMode.Poll ? 0u : checked(maxDevices * UartRx.DefaultRingBytes));
+        bool usesDma = txTransport == TransportMode.Dma || rxTransport == TransportMode.Dma;
+        TransportMode[] requested = txTransport == rxTransport ? [txTransport] : [txTransport, rxTransport];
         return new DriverSupport(
             driver,
             maxDevices,
             new Dictionary<string, uint>(StringComparer.Ordinal) { [RxBytesBudgetKey] = effectiveRxBytes },
-            useDma ? ["OS_DMA"] : null,
-            new SourceRef(file, member));
+            usesDma ? ["OS_DMA"] : null,
+            new SourceRef(file, member),
+            requested);
     }
 
     public static FamilyCapacity Max(
@@ -265,6 +291,12 @@ public sealed class UartFamily : IFamilyPackage
             uint supRx = support.Budgets is not null && support.Budgets.TryGetValue(RxBytesBudgetKey, out uint b)
                 ? b
                 : checked(support.MaxDevices * UartRx.DefaultRingBytes);
+            if (supRx > 0u && (supRx % UartRx.CacheLineBytes) != 0u)
+            {
+                var supSrc = support.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.AlsoSupport");
+                ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
+                    $"UART Firmware.AlsoSupport rxBytes ({supRx}) must be 0 or a multiple of {UartRx.CacheLineBytes}-byte cache line.");
+            }
             checked { minRxBytes += supRx; }
         }
 
@@ -428,7 +460,8 @@ public abstract class UartNodeBase : IDeviceNode
         string name,
         UartLineConfig line,
         UartRxMode? rxMode = null,
-        bool useDma = false,
+        TransportMode txTransport = TransportMode.Irq,
+        TransportMode rxTransport = TransportMode.Irq,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
@@ -438,7 +471,8 @@ public abstract class UartNodeBase : IDeviceNode
         Name = name;
         Line = line;
         RxMode = rxMode ?? UartRx.Raw();
-        UseDma = useDma;
+        TxTransport = txTransport;
+        RxTransport = rxTransport;
         Source = source ?? new SourceRef(callerFile, callerMember);
     }
 
@@ -455,7 +489,10 @@ public abstract class UartNodeBase : IDeviceNode
 
     public UartLineConfig Line { get; }
     public UartRxMode RxMode { get; }
-    public bool UseDma { get; }
+    public TransportMode TxTransport { get; }
+    public TransportMode RxTransport { get; }
+    public bool IsRxEnabled => RxMode.Kind != UartRxKind.Disabled;
+    public uint EffectiveRxRingBytes => (!IsRxEnabled || RxTransport == TransportMode.Poll) ? 0u : RxMode.RingBytes;
 
     protected virtual IChip? Chip => null;
     protected virtual IReadOnlyList<MemoryWindow> MemoryWindows => Chip?.MemoryWindows ?? [];
@@ -468,19 +505,28 @@ public abstract class UartNodeBase : IDeviceNode
     protected virtual uint RxDmaMaxStepBytes => 0;
 
     private StorageRequest? RxRingStorage =>
-        RxMode.RingBytes > 0u
-            ? (rxRingStorage ??= new StorageRequest($"{Name}_rx_ring", RxMode.RingBytes, UartRx.CacheLineBytes, RxRingMemoryDomain))
+        EffectiveRxRingBytes > 0u
+            ? (rxRingStorage ??= new StorageRequest($"{Name}_rx_ring", EffectiveRxRingBytes, UartRx.CacheLineBytes, RxRingMemoryDomain))
             : null;
 
-    public FamilyDmaCaps DmaCaps => new(
-        UseTxDma: UseDma && TxDmaMasterId is < 64u,
-        TxMasterId: (byte)(UseDma && TxDmaMasterId is < 64u ? TxDmaMasterId.Value : 0u),
-        TxAlignBytes: TxDmaAlignBytes,
-        TxMaxStepBytes: UseDma && TxDmaMasterId is < 64u ? TxDmaMaxStepBytes : 0u,
-        UseRxDma: UseDma && RxMode.RingBytes > 0u && RxDmaMasterId is < 64u,
-        RxMasterId: (byte)(UseDma && RxMode.RingBytes > 0u && RxDmaMasterId is < 64u ? RxDmaMasterId.Value : 0u),
-        RxAlignBytes: RxDmaAlignBytes,
-        RxMaxStepBytes: UseDma && RxMode.RingBytes > 0u && RxDmaMasterId is < 64u ? RxDmaMaxStepBytes : 0u);
+    public FamilyDmaCaps DmaCaps
+    {
+        get
+        {
+            TransportMode effectiveRxMode = IsRxEnabled ? RxTransport : TransportMode.Poll;
+            bool useTxDma = TxTransport == TransportMode.Dma && TxDmaMasterId is < 64u;
+            bool useRxDma = effectiveRxMode == TransportMode.Dma && EffectiveRxRingBytes > 0u && RxDmaMasterId is < 64u;
+            return new FamilyDmaCaps(
+                TxMode: TxTransport,
+                TxMasterId: (byte)(useTxDma ? TxDmaMasterId!.Value : 0u),
+                TxAlignBytes: TxDmaAlignBytes,
+                TxMaxStepBytes: useTxDma ? TxDmaMaxStepBytes : 0u,
+                RxMode: effectiveRxMode,
+                RxMasterId: (byte)(useRxDma ? RxDmaMasterId!.Value : 0u),
+                RxAlignBytes: RxDmaAlignBytes,
+                RxMaxStepBytes: useRxDma ? RxDmaMaxStepBytes : 0u);
+        }
+    }
 
     public CValue FamilyConfig => new CStruct(
         UartFamily.Ref.FamilyConfigType,
@@ -493,7 +539,7 @@ public abstract class UartNodeBase : IDeviceNode
                 new CField("stop_half_bits", new CInt(Line.StopHalfBits, CIntKind.U8))
             ])),
             new CField("rx_ring", RxRingStorage is { } s ? new CRefStorage(s) : CNull.Value),
-            new CField("rx_ring_bytes", new CInt(RxMode.RingBytes, CIntKind.U32)),
+            new CField("rx_ring_bytes", new CInt(EffectiveRxRingBytes, CIntKind.U32)),
             new CField("rx_mode", MapRxKind(RxMode.Kind)),
             new CField("delimiter", MapDelimiter(RxMode.Delimiter)),
             new CField("max_packet_bytes", new CInt(RxMode.MaxPacketBytes, CIntKind.U32)),
@@ -534,11 +580,21 @@ public abstract class UartNodeBase : IDeviceNode
                 $"UART '{Name}' stop_half_bits ({Line.StopHalfBits}) must be 2, 3, or 4.");
         }
 
-        if (RxMode.RingBytes > 0u &&
-            (RxMode.RingBytes < UartRx.CacheLineBytes || (RxMode.RingBytes % UartRx.CacheLineBytes) != 0u))
+        if (!Enum.IsDefined(TxTransport))
         {
-            ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                $"UART '{Name}' RX ring size ({RxMode.RingBytes} bytes) must be 0 (TX-only) or a multiple of {UartRx.CacheLineBytes}-byte cache line.");
+            ctx.Error(Source, "OSCFG_CONFIG_MISSING",
+                $"UART '{Name}' TX transport ({TxTransport}) is not a valid TransportMode value.");
+        }
+        else if (!Driver.SupportsTransport(TxTransport))
+        {
+            ctx.Error(Source, "OSCFG_CONFIG_MISSING",
+                $"UART '{Name}' TX requests TransportMode.{TxTransport}, which is not supported by driver '{Driver.Symbol}' (Supports{TxTransport}=false).");
+        }
+
+        if (!Enum.IsDefined(RxTransport))
+        {
+            ctx.Error(Source, "OSCFG_CONFIG_MISSING",
+                $"UART '{Name}' RX transport ({RxTransport}) is not a valid TransportMode value.");
         }
 
         if (!Enum.IsDefined(RxMode.Kind))
@@ -546,82 +602,119 @@ public abstract class UartNodeBase : IDeviceNode
             ctx.Error(Source, "OSCFG_CONFIG_MISSING",
                 $"UART '{Name}' RX mode kind ({RxMode.Kind}) is invalid.");
         }
-        else if (RxMode.Kind == UartRxKind.Delimited)
+        else if (RxMode.Kind == UartRxKind.Disabled)
         {
-            if (RxMode.RingBytes == 0u)
+            if (RxMode.RingBytes != 0u || RxMode.MaxPacketBytes != 0u || RxMode.Delimiter != UartRxDelimiter.None)
             {
                 ctx.Error(Source, "OSCFG_CONFIG_MISSING",
-                    $"UART '{Name}' delimited RX mode cannot have RingBytes == 0 (TX-only).");
+                    $"UART '{Name}' disabled RX mode (TX-only) must have RingBytes=0, MaxPacketBytes=0, and Delimiter=None.");
             }
-            if (!Enum.IsDefined(RxMode.Delimiter) || RxMode.Delimiter == UartRxDelimiter.None)
+            if (RxTransport == TransportMode.Dma || RxDmaMasterId is not null)
             {
                 ctx.Error(Source, "OSCFG_CONFIG_MISSING",
-                    $"UART '{Name}' delimited RX mode requires a non-None delimiter.");
-            }
-            if (RxMode.MaxPacketBytes == 0)
-            {
-                ctx.Error(Source, "OSCFG_CONFIG_MISSING",
-                    $"UART '{Name}' delimited maxPacket ({RxMode.MaxPacketBytes}) must be greater than 0.");
-            }
-            else if (RxMode.RingBytes > 0u && RxMode.MaxPacketBytes > RxMode.RingBytes)
-            {
-                ctx.Error(Source, "OSCFG_CONFIG_MISSING",
-                    $"UART '{Name}' delimited maxPacket ({RxMode.MaxPacketBytes}) cannot exceed RX ring size ({RxMode.RingBytes}).");
+                    $"UART '{Name}' has RX disabled (UartRx.Disabled) and must not request RX DMA or bind an RX DMA channel.");
             }
         }
         else
         {
-            if (RxMode.Delimiter != UartRxDelimiter.None)
+            if (Enum.IsDefined(RxTransport) && !Driver.SupportsTransport(RxTransport))
             {
                 ctx.Error(Source, "OSCFG_CONFIG_MISSING",
-                    $"UART '{Name}' raw RX mode must use UartRxDelimiter.None.");
+                    $"UART '{Name}' RX requests TransportMode.{RxTransport}, which is not supported by driver '{Driver.Symbol}' (Supports{RxTransport}=false).");
             }
-            if (RxMode.MaxPacketBytes != 0)
+
+            if (RxTransport == TransportMode.Poll)
+            {
+                if (RxMode.HasExplicitRingBytes && RxMode.RingBytes > 0u)
+                {
+                    ctx.Error(Source, "OSCFG_CONFIG_MISSING",
+                        $"UART '{Name}' uses TransportMode.Poll RX which has no background RX ring; omit ringBytes or pass ringBytes: 0.");
+                }
+            }
+            else
+            {
+                if (RxMode.RingBytes == 0u)
+                {
+                    ctx.Error(Source, "OSCFG_CONFIG_MISSING",
+                        $"UART '{Name}' RX with TransportMode.{RxTransport} requires RingBytes > 0; use UartRx.Disabled for TX-only or TransportMode.Poll for ringless polling RX.");
+                }
+                else if (RxMode.RingBytes < UartRx.CacheLineBytes || (RxMode.RingBytes % UartRx.CacheLineBytes) != 0u)
+                {
+                    ctx.Error(Source, "OSCFG_DMA_DOMAIN",
+                        $"UART '{Name}' RX ring size ({RxMode.RingBytes} bytes) must be a multiple of {UartRx.CacheLineBytes}-byte cache line.");
+                }
+            }
+
+            if (RxMode.Kind == UartRxKind.Delimited)
+            {
+                if (!Enum.IsDefined(RxMode.Delimiter) || RxMode.Delimiter == UartRxDelimiter.None)
+                {
+                    ctx.Error(Source, "OSCFG_CONFIG_MISSING",
+                        $"UART '{Name}' delimited RX mode requires a non-None delimiter.");
+                }
+                if (RxMode.MaxPacketBytes == 0)
+                {
+                    ctx.Error(Source, "OSCFG_CONFIG_MISSING",
+                        $"UART '{Name}' delimited maxPacket ({RxMode.MaxPacketBytes}) must be greater than 0.");
+                }
+                else if (EffectiveRxRingBytes > 0u && RxMode.MaxPacketBytes > EffectiveRxRingBytes)
+                {
+                    ctx.Error(Source, "OSCFG_CONFIG_MISSING",
+                        $"UART '{Name}' delimited maxPacket ({RxMode.MaxPacketBytes}) cannot exceed RX ring size ({EffectiveRxRingBytes}).");
+                }
+            }
+            else
+            {
+                if (RxMode.Delimiter != UartRxDelimiter.None)
+                {
+                    ctx.Error(Source, "OSCFG_CONFIG_MISSING",
+                        $"UART '{Name}' raw RX mode must use UartRxDelimiter.None.");
+                }
+                if (RxMode.MaxPacketBytes != 0)
+                {
+                    ctx.Error(Source, "OSCFG_CONFIG_MISSING",
+                        $"UART '{Name}' raw RX mode must have MaxPacketBytes == 0 (got {RxMode.MaxPacketBytes}).");
+                }
+            }
+
+            if (RxTransport == TransportMode.Dma)
+            {
+                if (RxDmaMasterId is null)
+                {
+                    ctx.Error(Source, "OSCFG_DMA_DOMAIN",
+                        $"UART '{Name}' RX uses TransportMode.Dma, but no RX DMA master ID is bound.");
+                }
+                else
+                {
+                    uint rxMid = RxDmaMasterId.Value;
+                    ValidateDirectionMaster(ctx, "RX", rxMid, RxDmaAlignBytes);
+                    if (EffectiveRxRingBytes > 0u && rxMid < 64u)
+                        ValidateRxRingReachability(ctx, rxMid);
+                }
+            }
+            else if (RxDmaMasterId is not null)
             {
                 ctx.Error(Source, "OSCFG_CONFIG_MISSING",
-                    $"UART '{Name}' raw RX mode must have MaxPacketBytes == 0 (got {RxMode.MaxPacketBytes}).");
+                    $"UART '{Name}' RX uses TransportMode.{RxTransport} and must not bind an RX DMA channel.");
             }
         }
 
-        if (UseDma)
+        if (TxTransport == TransportMode.Dma)
         {
-            if (!Driver.SupportsDma)
-            {
-                ctx.Error(Source, "OSCFG_CONFIG_MISSING",
-                    $"UART '{Name}' enables DMA, but driver '{Driver.Symbol}' does not support DMA operations (SupportsDma=false).");
-            }
-
-            if (RxMode.RingBytes == 0u && RxDmaMasterId is not null)
-            {
-                ctx.Error(Source, "OSCFG_CONFIG_MISSING",
-                    $"UART '{Name}' has RingBytes == 0 (TX-only) and must not bind an RX DMA channel.");
-            }
-
-            if (TxDmaMasterId is null && RxDmaMasterId is null)
+            if (TxDmaMasterId is null)
             {
                 ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                    $"UART '{Name}' enables DMA, but neither TX nor RX DMA master ID is bound.");
+                    $"UART '{Name}' TX uses TransportMode.Dma, but no TX DMA master ID is bound.");
             }
-
-            if ((TxDmaMasterId is null || (RxMode.RingBytes > 0u && RxDmaMasterId is null)) && !Driver.SupportsCpu)
+            else
             {
-                ctx.Error(Source, "OSCFG_CONFIG_MISSING",
-                    $"UART '{Name}' leaves one direction on CPU while driver '{Driver.Symbol}' is DMA-only (SupportsCpu=false).");
-            }
-
-            if (TxDmaMasterId is uint txMid)
-                ValidateDirectionMaster(ctx, "TX", txMid, TxDmaAlignBytes);
-            if (RxDmaMasterId is uint rxMid)
-            {
-                ValidateDirectionMaster(ctx, "RX", rxMid, RxDmaAlignBytes);
-                if (RxMode.RingBytes > 0u && rxMid < 64u)
-                    ValidateRxRingReachability(ctx, rxMid);
+                ValidateDirectionMaster(ctx, "TX", TxDmaMasterId.Value, TxDmaAlignBytes);
             }
         }
-        else if (!Driver.SupportsCpu)
+        else if (TxDmaMasterId is not null)
         {
             ctx.Error(Source, "OSCFG_CONFIG_MISSING",
-                $"UART '{Name}' uses CPU/IRQ mode (useDma=false), but driver '{Driver.Symbol}' is DMA-only (SupportsCpu=false).");
+                $"UART '{Name}' TX uses TransportMode.{TxTransport} and must not bind a TX DMA channel.");
         }
     }
 
@@ -708,6 +801,7 @@ public abstract class UartNodeBase : IDeviceNode
     private static CIdent MapRxKind(UartRxKind kind) => kind switch
     {
         UartRxKind.Delimited => new CIdent("OS_UART_RX_DELIMITED", "<nuttx/typed/backend/uart.h>", 1UL, CIntKind.U32),
+        UartRxKind.Disabled => new CIdent("OS_UART_RX_DISABLED", "<nuttx/typed/backend/uart.h>", 2UL, CIntKind.U32),
         _ => new CIdent("OS_UART_RX_RAW", "<nuttx/typed/backend/uart.h>", 0UL, CIntKind.U32)
     };
 

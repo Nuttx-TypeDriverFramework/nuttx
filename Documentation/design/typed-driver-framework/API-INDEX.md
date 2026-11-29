@@ -8,17 +8,17 @@
 | Include Path | Role |
 |---|---|
 | `<nuttx/typed/console.h>` | Early-to-late `/dev/console` handoff lifecycle hooks. |
-| `<nuttx/typed/dma.h>` | Multi-master memory topology, D-Cache maintenance hooks (`clean`/`invalidate`/`clean_invalidate`), `os_family_dma_caps`, Cache-Line-aligned bounce pools, circular RX helpers, and segmented `os_dma_stream` API. |
+| `<nuttx/typed/dma.h>` | Multi-master memory topology, D-Cache maintenance hooks (`clean`/`invalidate`/`clean_invalidate`), `os_transport_mode` (`Poll`/`Irq`/`Dma`), `os_family_dma_caps`, Cache-Line-aligned bounce pools, circular RX helpers, and segmented `os_dma_stream` API. |
 | `<nuttx/typed/driver.h>` | Typed driver descriptor and `OS_DRIVER` / `OS_DRIVER_DECLARE` registration macros. |
 | `<nuttx/typed/mtd.h>` | NOR/NAND flash MTD storage session API (`os_mtd_get_info`, `os_mtd_read`, `os_mtd_write`, `os_mtd_erase`). |
-| `<nuttx/typed/platform.h>` | Two-stage DTB early header, `os_device_desc`, `os_platform_boot`, alias/path resolution, and resource helpers. |
+| `<nuttx/typed/platform.h>` | Standard FDT (`0xd00dfeed`) validation, `os_device_desc`, `os_platform_boot` / `os_platform_boot_partition` / `os_platform_boot_late`, SoC lifecycle hooks, `os_board_late_hook`, alias/path resolution, and resource helpers. |
 | `<nuttx/typed/provider.h>` | Shared infrastructure resource providers (`CLOCK`, `PIN`, `IRQ`, `DMA`) and declaration macros. |
 | `<nuttx/typed/spi.h>` | Multi-slave SPI bus session API with per-transaction bus arbitration and `keep_cs_active` sequences. |
 | `<nuttx/typed/types.h>` | Status codes, error domains, init levels, deadlines, and intrusive container recovery. |
 | `<nuttx/typed/uart.h>` | Point-to-point exclusive UART session API (`open -> send / read -> close`), single kernel RX ring, `os_uart_listener`, and diagnostics. |
 | `<nuttx/typed/backend/mtd.h>` | Intrusive `os_mtd_backend` contract for flash/storage device drivers. |
-| `<nuttx/typed/backend/spi.h>` | Intrusive `os_spi_backend` contract with split `xfer_cpu`/`xfer_dma` primitive slots and ISR completion callback. |
-| `<nuttx/typed/backend/uart.h>` | Intrusive `os_uart_backend` contract with split `cpu`/`dma` primitive slots and ISR completion/event callbacks. |
+| `<nuttx/typed/backend/spi.h>` | Intrusive `os_spi_backend` contract with split `xfer_poll`/`xfer_irq`/`xfer_dma` primitive slots, `OS_SPI_POLL_FASTPATH_BYTES`, and ISR completion callback. |
+| `<nuttx/typed/backend/uart.h>` | Intrusive `os_uart_backend` contract with split `tx_poll`/`tx_irq`/`tx_dma` and `rx_poll`/`rx_start_irq`/`rx_start_dma` primitive slots plus ISR callbacks. |
 | `<nuttx/typed/backend/mtd_storage.h>` | Static storage definition `os_mtd_dev` (restricted to generated `typed_firmware.c` and MTD family runtime). |
 | `<nuttx/typed/backend/spi_storage.h>` | Static storage definition `os_spi_dev` (restricted to generated `typed_firmware.c` and SPI family runtime). |
 | `<nuttx/typed/backend/uart_storage.h>` | Static storage definition `os_uart_dev` (restricted to generated `typed_firmware.c` and UART family runtime). |
@@ -33,9 +33,9 @@ Early-to-late `/dev/console` handoff lifecycle hooks.
 
 ## `<nuttx/typed/dma.h>`
 
-Multi-master memory topology, D-Cache maintenance hooks (`clean`/`invalidate`/`clean_invalidate`), `os_family_dma_caps`, Cache-Line-aligned bounce pools, circular RX helpers, and segmented `os_dma_stream` API.
+Multi-master memory topology, D-Cache maintenance hooks (`clean`/`invalidate`/`clean_invalidate`), `os_transport_mode` (`Poll`/`Irq`/`Dma`), `os_family_dma_caps`, Cache-Line-aligned bounce pools, circular RX helpers, and segmented `os_dma_stream` API.
 
-- **Types**: `os_dma_dir`, `os_memory_access`, `os_cache_policy`, `os_memory_window`, `os_cache_ops`, `os_family_dma_caps`, `os_dma_bounce_pool`, `os_memory_topology`, `os_dma_mapping`, `os_dma_mapping_info`, `os_dma_stream`
+- **Types**: `os_dma_dir`, `os_memory_access`, `os_cache_policy`, `os_memory_window`, `os_cache_ops`, `os_transport_mode`, `os_family_dma_caps`, `os_dma_bounce_pool`, `os_memory_topology`, `os_dma_mapping`, `os_dma_mapping_info`, `os_dma_stream`
 - **Macros**: `OS_CACHE_ALIGNED(n)`, `OS_DMA_MAPPING_NONE`
 - **Functions**:
   - `os_dma_reset(void)`
@@ -80,15 +80,22 @@ NOR/NAND flash MTD storage session API (`os_mtd_get_info`, `os_mtd_read`, `os_mt
 
 ## `<nuttx/typed/platform.h>`
 
-Two-stage DTB early header, `os_device_desc`, `os_platform_boot`, alias/path resolution, and resource helpers.
+Standard FDT (`0xd00dfeed`) validation, `os_device_desc`, `os_platform_boot` / `os_platform_boot_partition` / `os_platform_boot_late`, SoC lifecycle hooks, `os_board_late_hook`, alias/path resolution, and resource helpers.
 
-- **Types**: `os_dtb_early_flags`, `os_boot_flags`, `os_dtb_early_header`, `os_dtb_field_kind`, `os_dtb_field_desc`, `os_family_entry`, `os_storage_pool_desc`, `os_driver_entry`, `os_provider_entry`, `os_device_state`, `os_device_desc`, `os_alias_entry`, `os_platform_boot_desc`
-- **Macros**: `OS_DTB_EARLY_MAGIC`, `OS_DTB_FORMAT_VERSION`, `OS_DTB_EARLY_HEADER_SIZE`, `OS_DTB_FINGERPRINT_BYTES`, `OS_DTB_EARLY_CLOCK_WORDS`, `OS_DTB_EARLY_CONSOLE_WORDS`, `OS_BOOT_FALLBACK_DTB`, `OS_BOOT_FINGERPRINT_MISMATCH`
+- **Types**: `os_boot_flags`, `os_dtb_field_kind`, `os_dtb_field_desc`, `os_family_entry`, `os_storage_pool_desc`, `os_driver_entry`, `os_provider_entry`, `os_device_state`, `os_device_desc`, `os_alias_entry`, `os_platform_boot_desc`
+- **Macros**: `OS_DTB_FDT_MAGIC`, `OS_DTB_FORMAT_VERSION`, `OS_DTB_FINGERPRINT_BYTES`, `OS_BOOT_FALLBACK_DTB`, `OS_BOOT_FINGERPRINT_MISMATCH`
 - **Functions**:
-  - `os_dtb_early_header_valid(const uint8_t *blob, uint32_t max_bytes, const uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES])`
-  - `os_dtb_early_header_check(const uint8_t *blob, uint32_t max_bytes, const uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES], uint32_t *out_boot_flags)`
+  - `os_dtb_valid(const uint8_t *blob, uint32_t max_bytes, const uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES])`
+  - `os_dtb_check(const uint8_t *blob, uint32_t max_bytes, const uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES], uint32_t *out_boot_flags)`
   - `os_platform_boot(const uint8_t *blob, uint32_t blob_bytes, const os_platform_boot_desc *boot_desc)`
+  - `os_platform_boot_partition(const uint8_t *partition_blob, uint32_t partition_bytes, const os_platform_boot_desc *boot_desc)`
+  - `os_platform_set_memory_init_hook(os_platform_memory_init_fn fn)`
   - `os_platform_set_memory_sync_hook(os_platform_memory_sync_fn fn)`
+  - `os_platform_set_console_handoff_hook(os_platform_console_handoff_fn fn)`
+  - `os_platform_set_early_retire_hook(os_platform_early_retire_fn fn)`
+  - `os_platform_set_board_late_hook(os_platform_board_late_fn fn)`
+  - `os_board_late_hook(void)`
+  - `os_platform_boot_late(const uint8_t *partition_blob, uint32_t partition_bytes, const os_platform_boot_desc *boot_desc)`
   - `os_platform_memory_windows(uint32_t *out_count)`
   - `os_platform_note_boot_flags(uint32_t flags)`
   - `os_platform_get_boot_flags(void)`
@@ -176,9 +183,10 @@ Intrusive `os_mtd_backend` contract for flash/storage device drivers.
 
 ## `<nuttx/typed/backend/spi.h>`
 
-Intrusive `os_spi_backend` contract with split `xfer_cpu`/`xfer_dma` primitive slots and ISR completion callback.
+Intrusive `os_spi_backend` contract with split `xfer_poll`/`xfer_irq`/`xfer_dma` primitive slots, `OS_SPI_POLL_FASTPATH_BYTES`, and ISR completion callback.
 
 - **Types**: `os_spi_family_config_t`, `os_spi_bus`, `os_spi_backend`, `os_spi_backend_ops`
+- **Macros**: `OS_SPI_POLL_FASTPATH_BYTES`
 - **Functions**:
   - `os_spi_backend_register(const os_device_desc *dev, os_spi_backend *hw)`
   - `os_spi_backend_transfer_done(os_spi_bus *bus, os_result status)`
@@ -186,7 +194,7 @@ Intrusive `os_spi_backend` contract with split `xfer_cpu`/`xfer_dma` primitive s
 
 ## `<nuttx/typed/backend/uart.h>`
 
-Intrusive `os_uart_backend` contract with split `cpu`/`dma` primitive slots and ISR completion/event callbacks.
+Intrusive `os_uart_backend` contract with split `tx_poll`/`tx_irq`/`tx_dma` and `rx_poll`/`rx_start_irq`/`rx_start_dma` primitive slots plus ISR callbacks.
 
 - **Types**: `os_uart_rx_mode`, `os_uart_delimiter`, `os_uart_family_config_t`, `os_uart_port`, `os_uart_backend`, `os_uart_backend_ops`
 - **Functions**:

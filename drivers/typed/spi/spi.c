@@ -1,5 +1,9 @@
+#ifdef __NuttX__
+#  include <nuttx/config.h>
+#endif
+
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
-#include "drivers/typed/core/internal.h"
+#include <drivers/typed/core/internal.h>
 
 #include <nuttx/typed/backend/spi.h>
 #include <nuttx/typed/backend/spi_storage.h>
@@ -127,11 +131,111 @@ static uint32_t effective_max_sessions(const os_spi_bus *bus)
   return cap;
 }
 
-static inline bool spi_uses_dma(const os_spi_bus *bus)
+static inline uint8_t spi_transport_mode(const os_spi_bus *bus)
 {
-  return bus->config.dma.use_tx_dma && bus->config.dma.use_rx_dma;
+  return bus->config.dma.tx_mode;
 }
 
+static inline bool spi_needs_irq(const os_spi_bus *bus)
+{
+  return bus->config.dma.tx_mode != OS_TRANSPORT_POLL;
+}
+
+static os_result check_cpu_window_access(const uint8_t *tx_buf,
+                                         const uint8_t *rx_buf,
+                                         uint32_t len)
+{
+  const os_memory_window *windows = NULL;
+  uint32_t window_count = 0u;
+  uint32_t i;
+
+  if (len == 0u)
+    {
+      return OS_RESULT_OK;
+    }
+
+  if (tx_buf != NULL && (uintptr_t)tx_buf > UINTPTR_MAX - (len - 1u))
+    {
+      return os_typed_res(OS_PERMISSION_DENIED, OS_DOMAIN_MEMORY, 0u, 0u);
+    }
+
+  if (rx_buf != NULL && (uintptr_t)rx_buf > UINTPTR_MAX - (len - 1u))
+    {
+      return os_typed_res(OS_PERMISSION_DENIED, OS_DOMAIN_MEMORY, 0u, 0u);
+    }
+
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+  {
+    const os_memory_topology *topo = os_dma_get_memory_topology();
+    if (topo != NULL && topo->windows != NULL && topo->window_count > 0u)
+      {
+        windows = topo->windows;
+        window_count = topo->window_count;
+      }
+  }
+#endif
+  if (windows == NULL)
+    {
+      windows = os_platform_memory_windows(&window_count);
+    }
+
+  if (windows == NULL || window_count == 0u)
+    {
+      return OS_RESULT_OK;
+    }
+
+  if (tx_buf != NULL)
+    {
+      uintptr_t t_start = (uintptr_t)tx_buf;
+      uintptr_t t_last = t_start + (len - 1u);
+
+      for (i = 0u; i < window_count; i++)
+        {
+          const os_memory_window *w = &windows[i];
+          uintptr_t w_last;
+
+          if (w->size == 0u || w->cpu_base > UINTPTR_MAX - (w->size - 1u))
+            {
+              continue;
+            }
+          w_last = w->cpu_base + (w->size - 1u);
+          if (t_start <= w_last && w->cpu_base <= t_last &&
+              (w->access & OS_MEMORY_ACCESS_READ) == 0u)
+            {
+              return os_typed_res(OS_PERMISSION_DENIED,
+                                  OS_DOMAIN_MEMORY, 0u, 0u);
+            }
+        }
+    }
+
+  if (rx_buf != NULL)
+    {
+      uintptr_t r_start = (uintptr_t)rx_buf;
+      uintptr_t r_last = r_start + (len - 1u);
+
+      for (i = 0u; i < window_count; i++)
+        {
+          const os_memory_window *w = &windows[i];
+          uintptr_t w_last;
+
+          if (w->size == 0u || w->cpu_base > UINTPTR_MAX - (w->size - 1u))
+            {
+              continue;
+            }
+          w_last = w->cpu_base + (w->size - 1u);
+          if (r_start <= w_last && w->cpu_base <= r_last &&
+              (w->access & OS_MEMORY_ACCESS_WRITE) == 0u)
+            {
+              return os_typed_res(OS_PERMISSION_DENIED,
+                                  OS_DOMAIN_MEMORY, 0u, 0u);
+            }
+        }
+    }
+
+  return OS_RESULT_OK;
+}
+
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
 static void cleanup_dma_mappings_quiesced(os_spi_bus *bus)
 {
   if (bus->duplex_tx_map.v != 0u)
@@ -370,6 +474,7 @@ static void advance_dma_xfer_steps(os_spi_bus *bus, os_result initial_status)
       (void)nxsem_post(&priv->xfer_done_sem);
     }
 }
+#endif
 
 static os_result acquire_session_op(os_spi h,
                                     os_spi_bus **out_bus,
@@ -618,7 +723,6 @@ os_spi_bus *os_spi_backend_register(const os_device_desc *dev,
   const os_spi_family_config_t *fcfg;
   const os_spi_backend_ops *ops;
   spi_sync_priv *priv;
-  bool want_dma;
   irqstate_t flags;
 
   if (dev == NULL || dev->runtime == NULL || dev->family_config == NULL ||
@@ -628,12 +732,12 @@ os_spi_bus *os_spi_backend_register(const os_device_desc *dev,
     }
 
   ops = hw->ops;
-  if (ops->configure == NULL || ops->abort == NULL || ops->shutdown == NULL)
+  if (ops->configure == NULL || ops->shutdown == NULL)
     {
       return NULL;
     }
 
-  if (ops->xfer_cpu == NULL && ops->xfer_dma == NULL)
+  if (ops->xfer_poll == NULL && ops->xfer_irq == NULL && ops->xfer_dma == NULL)
     {
       return NULL;
     }
@@ -644,19 +748,39 @@ os_spi_bus *os_spi_backend_register(const os_device_desc *dev,
       return NULL;
     }
 
-  if (fcfg->dma.use_tx_dma != fcfg->dma.use_rx_dma)
+  if (fcfg->dma.tx_mode > OS_TRANSPORT_DMA ||
+      fcfg->dma.tx_mode != fcfg->dma.rx_mode)
     {
       return NULL;
     }
 
-  want_dma = fcfg->dma.use_tx_dma && fcfg->dma.use_rx_dma;
-  if (want_dma && ops->xfer_dma == NULL)
+#if defined(__NuttX__) && !defined(CONFIG_OS_DMA)
+  if (fcfg->dma.tx_mode == OS_TRANSPORT_DMA)
     {
       return NULL;
     }
-  if (!want_dma && ops->xfer_cpu == NULL)
+#endif
+
+  if (fcfg->dma.tx_mode == OS_TRANSPORT_POLL)
     {
-      return NULL;
+      if (ops->xfer_poll == NULL)
+        {
+          return NULL;
+        }
+    }
+  else if (fcfg->dma.tx_mode == OS_TRANSPORT_IRQ)
+    {
+      if (ops->xfer_irq == NULL || ops->abort == NULL)
+        {
+          return NULL;
+        }
+    }
+  else
+    {
+      if (ops->xfer_dma == NULL || ops->abort == NULL)
+        {
+          return NULL;
+        }
     }
 
   sdev = (os_spi_dev *)(uintptr_t)dev->runtime;
@@ -727,6 +851,7 @@ void os_spi_backend_transfer_done(os_spi_bus *bus, os_result status)
   flags = spin_lock_irqsave(&priv->lock);
   if (bus->xfer_active)
     {
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
       if (bus->xfer_dma_mode)
         {
           if (bus->xfer_launching_step)
@@ -740,6 +865,7 @@ void os_spi_backend_transfer_done(os_spi_bus *bus, os_result status)
           advance_dma_xfer_steps(bus, status);
           return;
         }
+#endif
 
       bus->xfer_status = status;
       bus->xfer_active = false;
@@ -879,14 +1005,17 @@ os_result os_spi_open_device(const struct os_device_desc *bus_dev,
           return res;
         }
 
-      res = os_device_irq_enable(bus_dev);
-      if (res.code != OS_OK)
+      if (spi_needs_irq(bus))
         {
-          (void)bus->hw->ops->shutdown(bus->hw);
-          os_device_dma_release(bus_dev);
-          os_device_clock_disable(bus_dev);
-          (void)nxsem_post(&priv->lifecycle_sem);
-          return res;
+          res = os_device_irq_enable(bus_dev);
+          if (res.code != OS_OK)
+            {
+              (void)bus->hw->ops->shutdown(bus->hw);
+              os_device_dma_release(bus_dev);
+              os_device_clock_disable(bus_dev);
+              (void)nxsem_post(&priv->lifecycle_sem);
+              return res;
+            }
         }
 
       os_typed_sem_drain(&priv->xfer_done_sem);
@@ -899,6 +1028,7 @@ os_result os_spi_open_device(const struct os_device_desc *bus_dev,
       bus->has_applied_slave = true;
       bus->xfer_active = false;
       bus->xfer_dma_mode = false;
+      bus->poll_abort = false;
       spin_unlock_irqrestore(&priv->lock, flags);
     }
 
@@ -1013,6 +1143,7 @@ os_result os_spi_abort(os_spi spi)
   wake_waiters = detach_session_bus_waiters_locked(priv, slot_idx);
   if (bus->xfer_active && bus->active_session_idx == slot_idx)
     {
+      bus->poll_abort = true;
       wake_xfer = true;
     }
   spin_unlock_irqrestore(&priv->lock, flags);
@@ -1072,6 +1203,7 @@ os_result os_spi_close(os_spi spi, os_deadline deadline)
   wake_waiters = detach_session_bus_waiters_locked(priv, slot_idx);
   if (bus->xfer_active && bus->active_session_idx == slot_idx)
     {
+      bus->poll_abort = true;
       wake_xfer = true;
     }
   need_wait = (slot->active_ops > 0u);
@@ -1133,7 +1265,10 @@ os_result os_spi_close(os_spi spi, os_deadline deadline)
   if (last_close)
     {
       (void)bus->hw->ops->shutdown(bus->hw);
-      os_device_irq_disable(bus->dev);
+      if (spi_needs_irq(bus))
+        {
+          os_device_irq_disable(bus->dev);
+        }
       os_device_dma_release(bus->dev);
       os_device_clock_disable(bus->dev);
     }
@@ -1142,6 +1277,7 @@ os_result os_spi_close(os_spi spi, os_deadline deadline)
   return OS_RESULT_OK;
 }
 
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
 static os_result setup_spi_dma_streams(os_spi_bus *bus,
                                        const uint8_t *tx_buf,
                                        uint8_t *rx_buf,
@@ -1266,6 +1402,7 @@ static os_result setup_spi_dma_streams(os_spi_bus *bus,
   bus->tx_stream_open = true;
   return OS_RESULT_OK;
 }
+#endif
 
 os_result os_spi_transfer_seq(os_spi spi,
                               const os_spi_transfer_desc *segs,
@@ -1276,7 +1413,7 @@ os_result os_spi_transfer_seq(os_spi spi,
   uint16_t slot_idx = 0u;
   spi_sync_priv *priv;
   os_spi_session_slot *slot;
-  bool use_dma;
+  uint8_t mode;
   uint32_t start_abort_seq;
   bool cs_asserted = false;
   irqstate_t flags;
@@ -1305,10 +1442,38 @@ os_result os_spi_transfer_seq(os_spi spi,
   OS_TRY(acquire_session_op(spi, &bus, &slot_idx));
   priv = bus_priv(bus);
   slot = &bus->sessions[slot_idx];
-  use_dma = spi_uses_dma(bus);
+  mode = spi_transport_mode(bus);
 
-  if (use_dma ? (bus->hw->ops->xfer_dma == NULL)
-              : (bus->hw->ops->xfer_cpu == NULL))
+  if (mode == OS_TRANSPORT_POLL)
+    {
+      if (bus->hw->ops->xfer_poll == NULL)
+        {
+          release_session_op(bus, slot_idx);
+          return spi_res(OS_UNSUPPORTED);
+        }
+    }
+  else if (mode == OS_TRANSPORT_IRQ)
+    {
+      if (bus->hw->ops->xfer_irq == NULL || bus->hw->ops->abort == NULL)
+        {
+          release_session_op(bus, slot_idx);
+          return spi_res(OS_UNSUPPORTED);
+        }
+    }
+  else if (mode == OS_TRANSPORT_DMA)
+    {
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+      if (bus->hw->ops->xfer_dma == NULL || bus->hw->ops->abort == NULL)
+        {
+          release_session_op(bus, slot_idx);
+          return spi_res(OS_UNSUPPORTED);
+        }
+#else
+      release_session_op(bus, slot_idx);
+      return spi_res(OS_UNSUPPORTED);
+#endif
+    }
+  else
     {
       release_session_op(bus, slot_idx);
       return spi_res(OS_UNSUPPORTED);
@@ -1345,12 +1510,20 @@ os_result os_spi_transfer_seq(os_spi spi,
   for (s = 0u; s < seg_count; s++)
     {
       const os_spi_transfer_desc *seg = &segs[s];
+      bool seg_use_poll =
+        (mode == OS_TRANSPORT_POLL) ||
+        (mode == OS_TRANSPORT_DMA &&
+         seg->len <= OS_SPI_POLL_FASTPATH_BYTES &&
+         bus->hw->ops->xfer_poll != NULL);
+      bool seg_use_dma = (!seg_use_poll && mode == OS_TRANSPORT_DMA);
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
       uintptr_t first_tx_addr = 0u;
       uintptr_t first_rx_addr = 0u;
       bool first_tx_inc = false;
       bool first_rx_inc = false;
       uint32_t first_step = 0u;
       bool first_is_last = false;
+#endif
 
       if (!cs_asserted &&
           slot->slave.cs_id != OS_SPI_CS_NONE &&
@@ -1364,170 +1537,238 @@ os_result os_spi_transfer_seq(os_spi spi,
           cs_asserted = true;
         }
 
-      if (use_dma)
+      if (seg_use_poll)
         {
-          res = setup_spi_dma_streams(bus, seg->tx_buf, seg->rx_buf, seg->len);
+          res = check_cpu_window_access(seg->tx_buf, seg->rx_buf, seg->len);
           if (res.code != OS_OK)
             {
               goto out_unlock;
             }
-
-          res = prepare_next_dma_step_locked(bus,
-                                             &first_tx_addr, &first_tx_inc,
-                                             &first_rx_addr, &first_rx_inc,
-                                             &first_step, &first_is_last);
-          if (res.code != OS_OK)
-            {
-              cleanup_dma_mappings_quiesced(bus);
-              goto out_unlock;
-            }
-        }
-
-      os_typed_sem_drain(&priv->xfer_done_sem);
-      flags = spin_lock_irqsave(&priv->lock);
-      if (slot->closing || slot->abort_seq != start_abort_seq)
-        {
-          spin_unlock_irqrestore(&priv->lock, flags);
-          if (use_dma)
-            {
-              cleanup_dma_mappings_quiesced(bus);
-            }
-          res = spi_res(OS_CANCELLED);
-          goto out_unlock;
-        }
-      bus->active_session_idx = slot_idx;
-      bus->xfer_status = OS_RESULT_OK;
-      bus->xfer_dma_mode = use_dma;
-      bus->xfer_launching_step = use_dma;
-      bus->xfer_pending_step_done = false;
-      bus->xfer_pending_status = OS_RESULT_OK;
-      bus->xfer_active = true;
-      spin_unlock_irqrestore(&priv->lock, flags);
-
-      if (use_dma)
-        {
-          bool pending_done = false;
-          os_result pending_status = OS_RESULT_OK;
-
-          res = bus->hw->ops->xfer_dma(bus->hw,
-                                       first_tx_addr, first_tx_inc,
-                                       first_rx_addr, first_rx_inc,
-                                       first_step, first_is_last);
 
           flags = spin_lock_irqsave(&priv->lock);
-          bus->xfer_launching_step = false;
-          if (res.code == OS_OK && bus->xfer_pending_step_done)
+          if (slot->closing || slot->abort_seq != start_abort_seq)
             {
-              pending_done = true;
-              pending_status = bus->xfer_pending_status;
-              bus->xfer_pending_step_done = false;
+              spin_unlock_irqrestore(&priv->lock, flags);
+              res = spi_res(OS_CANCELLED);
+              goto out_unlock;
+            }
+          bus->active_session_idx = slot_idx;
+          bus->xfer_status = OS_RESULT_OK;
+          bus->xfer_dma_mode = false;
+          bus->xfer_launching_step = false;
+          bus->xfer_pending_step_done = false;
+          bus->poll_abort = false;
+          bus->xfer_active = true;
+          spin_unlock_irqrestore(&priv->lock, flags);
+
+          res = bus->hw->ops->xfer_poll(bus->hw, seg->tx_buf, seg->rx_buf,
+                                        seg->len, deadline, &bus->poll_abort);
+
+          flags = spin_lock_irqsave(&priv->lock);
+          bus->xfer_active = false;
+          bus->poll_abort = false;
+          if (res.code != OS_OK &&
+              (slot->closing || slot->abort_seq != start_abort_seq))
+            {
+              res = spi_res(OS_CANCELLED);
             }
           spin_unlock_irqrestore(&priv->lock, flags);
 
-          if (pending_done)
+          if (res.code != OS_OK)
             {
-              advance_dma_xfer_steps(bus, pending_status);
+              goto out_unlock;
             }
         }
       else
         {
-          res = bus->hw->ops->xfer_cpu(bus->hw, seg->tx_buf,
-                                       seg->rx_buf, seg->len);
-        }
+          if (!seg_use_dma)
+            {
+              res = check_cpu_window_access(seg->tx_buf, seg->rx_buf, seg->len);
+              if (res.code != OS_OK)
+                {
+                  goto out_unlock;
+                }
+            }
 
-      if (res.code != OS_OK)
-        {
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+          if (seg_use_dma)
+            {
+              res = setup_spi_dma_streams(bus, seg->tx_buf, seg->rx_buf, seg->len);
+              if (res.code != OS_OK)
+                {
+                  goto out_unlock;
+                }
+
+              res = prepare_next_dma_step_locked(bus,
+                                                 &first_tx_addr, &first_tx_inc,
+                                                 &first_rx_addr, &first_rx_inc,
+                                                 &first_step, &first_is_last);
+              if (res.code != OS_OK)
+                {
+                  cleanup_dma_mappings_quiesced(bus);
+                  goto out_unlock;
+                }
+            }
+#endif
+
+          os_typed_sem_drain(&priv->xfer_done_sem);
           flags = spin_lock_irqsave(&priv->lock);
-          bus->xfer_active = false;
-          bus->xfer_launching_step = false;
-          bus->xfer_pending_step_done = false;
-          spin_unlock_irqrestore(&priv->lock, flags);
-          if (use_dma)
+          if (slot->closing || slot->abort_seq != start_abort_seq)
             {
-              cleanup_dma_mappings_quiesced(bus);
-            }
-          goto out_unlock;
-        }
-
-      for (;;)
-        {
-          bool finished;
-          bool cancelled;
-          os_result xfer_rc;
-
-          flags = spin_lock_irqsave(&priv->lock);
-          finished = !bus->xfer_active;
-          xfer_rc = bus->xfer_status;
-          cancelled = slot->closing || (slot->abort_seq != start_abort_seq);
-          if (!finished && cancelled)
-            {
-              bus->xfer_active = false;
-            }
-          spin_unlock_irqrestore(&priv->lock, flags);
-
-          if (finished)
-            {
-              res = xfer_rc;
-              break;
-            }
-
-          if (cancelled)
-            {
-              bus->hw->ops->abort(bus->hw);
-              if (use_dma)
+              spin_unlock_irqrestore(&priv->lock, flags);
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+              if (seg_use_dma)
                 {
                   cleanup_dma_mappings_quiesced(bus);
                 }
+#endif
               res = spi_res(OS_CANCELLED);
               goto out_unlock;
             }
+          bus->active_session_idx = slot_idx;
+          bus->xfer_status = OS_RESULT_OK;
+          bus->xfer_dma_mode = seg_use_dma;
+          bus->xfer_launching_step = seg_use_dma;
+          bus->xfer_pending_step_done = false;
+          bus->xfer_pending_status = OS_RESULT_OK;
+          bus->xfer_active = true;
+          spin_unlock_irqrestore(&priv->lock, flags);
 
-          res = os_typed_sem_wait_deadline(&priv->xfer_done_sem,
-                                           deadline,
-                                           OS_DOMAIN_SPI);
-          if (res.code == OS_TIMEOUT)
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+          if (seg_use_dma)
             {
-              bool still_active;
+              bool pending_done = false;
+              os_result pending_status = OS_RESULT_OK;
+
+              res = bus->hw->ops->xfer_dma(bus->hw,
+                                           first_tx_addr, first_tx_inc,
+                                           first_rx_addr, first_rx_inc,
+                                           first_step, first_is_last);
+
               flags = spin_lock_irqsave(&priv->lock);
-              still_active = bus->xfer_active;
+              bus->xfer_launching_step = false;
+              if (res.code == OS_OK && bus->xfer_pending_step_done)
+                {
+                  pending_done = true;
+                  pending_status = bus->xfer_pending_status;
+                  bus->xfer_pending_step_done = false;
+                }
+              spin_unlock_irqrestore(&priv->lock, flags);
+
+              if (pending_done)
+                {
+                  advance_dma_xfer_steps(bus, pending_status);
+                }
+            }
+          else
+#endif
+            {
+              res = bus->hw->ops->xfer_irq(bus->hw, seg->tx_buf,
+                                           seg->rx_buf, seg->len);
+            }
+
+          if (res.code != OS_OK)
+            {
+              flags = spin_lock_irqsave(&priv->lock);
+              bus->xfer_active = false;
+              bus->xfer_launching_step = false;
+              bus->xfer_pending_step_done = false;
+              spin_unlock_irqrestore(&priv->lock, flags);
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+              if (seg_use_dma)
+                {
+                  cleanup_dma_mappings_quiesced(bus);
+                }
+#endif
+              goto out_unlock;
+            }
+
+          for (;;)
+            {
+              bool finished;
+              bool cancelled;
+              os_result xfer_rc;
+
+              flags = spin_lock_irqsave(&priv->lock);
+              finished = !bus->xfer_active;
               xfer_rc = bus->xfer_status;
-              if (still_active)
+              cancelled = slot->closing || (slot->abort_seq != start_abort_seq);
+              if (!finished && cancelled)
                 {
                   bus->xfer_active = false;
                 }
               spin_unlock_irqrestore(&priv->lock, flags);
 
-              if (!still_active)
+              if (finished)
                 {
                   res = xfer_rc;
                   break;
                 }
 
-              bus->hw->ops->abort(bus->hw);
-              if (use_dma)
+              if (cancelled)
                 {
-                  cleanup_dma_mappings_quiesced(bus);
+                  bus->hw->ops->abort(bus->hw);
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+                  if (seg_use_dma)
+                    {
+                      cleanup_dma_mappings_quiesced(bus);
+                    }
+#endif
+                  res = spi_res(OS_CANCELLED);
+                  goto out_unlock;
                 }
-              res = spi_res(OS_TIMEOUT);
-              goto out_unlock;
-            }
-          else if (res.code != OS_OK)
-            {
-              flags = spin_lock_irqsave(&priv->lock);
-              bus->xfer_active = false;
-              spin_unlock_irqrestore(&priv->lock, flags);
-              bus->hw->ops->abort(bus->hw);
-              if (use_dma)
-                {
-                  cleanup_dma_mappings_quiesced(bus);
-                }
-              goto out_unlock;
-            }
-        }
 
-      if (res.code != OS_OK)
-        {
-          goto out_unlock;
+              res = os_typed_sem_wait_deadline(&priv->xfer_done_sem,
+                                               deadline,
+                                               OS_DOMAIN_SPI);
+              if (res.code == OS_TIMEOUT)
+                {
+                  bool still_active;
+                  flags = spin_lock_irqsave(&priv->lock);
+                  still_active = bus->xfer_active;
+                  xfer_rc = bus->xfer_status;
+                  if (still_active)
+                    {
+                      bus->xfer_active = false;
+                    }
+                  spin_unlock_irqrestore(&priv->lock, flags);
+
+                  if (!still_active)
+                    {
+                      res = xfer_rc;
+                      break;
+                    }
+
+                  bus->hw->ops->abort(bus->hw);
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+                  if (seg_use_dma)
+                    {
+                      cleanup_dma_mappings_quiesced(bus);
+                    }
+#endif
+                  res = spi_res(OS_TIMEOUT);
+                  goto out_unlock;
+                }
+              else if (res.code != OS_OK)
+                {
+                  flags = spin_lock_irqsave(&priv->lock);
+                  bus->xfer_active = false;
+                  spin_unlock_irqrestore(&priv->lock, flags);
+                  bus->hw->ops->abort(bus->hw);
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+                  if (seg_use_dma)
+                    {
+                      cleanup_dma_mappings_quiesced(bus);
+                    }
+#endif
+                  goto out_unlock;
+                }
+            }
+
+          if (res.code != OS_OK)
+            {
+              goto out_unlock;
+            }
         }
 
       if (cs_asserted &&

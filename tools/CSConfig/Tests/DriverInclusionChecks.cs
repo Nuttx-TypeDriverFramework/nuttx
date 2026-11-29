@@ -45,6 +45,8 @@ foreach (var (sym, expectedSource) in new (string, string)[]
     var profileA = HardwareProfile.From(new UartOnlyBoard(), mainSourceFile: "devicetree/board.cs");
     var cfgA = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profileA, defconfig: baseDefconfig);
 
+    Check(cfgA.Find("BOARD_LATE_INITIALIZE").Value == "y" && !cfgA.Find("BOARD_LATE_INITIALIZE").Editable,
+        "Scenario A: BOARD_LATE_INITIALIZE must be automatically selected and locked by TYPED_DRIVER_FRAMEWORK");
     Check(cfgA.Find("OS_UART").Value == "y" && !cfgA.Find("OS_UART").Editable, "Scenario A: OS_UART=y and read-only");
     Check(cfgA.Find("STM32H7_UART").Value == "y" && !cfgA.Find("STM32H7_UART").Editable, "Scenario A: STM32H7_UART=y and read-only");
     Check(cfgA.Find("OS_DMA").Value == "y" && !cfgA.Find("OS_DMA").Editable, "Scenario A: OS_DMA=y and read-only");
@@ -292,7 +294,8 @@ internal sealed class UartOnlyBoard : TestH723BoardBase
         Stm32H7Uart.Create(
             "uart0", H723, ClockPlan, H723.USART1, tx: H723.PA9, rx: H723.PA10,
             line: UartFamily.Line(115200), rxMode: UartRx.Raw(),
-            useDma: true, rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1),
+            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
+            rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1),
     ];
 
     public override Aliases Aliases => new() { ["debug"] = "uart0" };
@@ -311,7 +314,7 @@ internal sealed class UartPlusReservedSpiW25qBoard : TestH723BoardBase
         Stm32H7Uart.Create(
             "uart0", H723, ClockPlan, H723.USART1, tx: H723.PA9, rx: H723.PA10,
             line: UartFamily.Line(115200), rxMode: UartRx.Raw(),
-            useDma: false),
+            txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq),
     ];
 
     public override Aliases Aliases => new() { ["debug"] = "uart0" };

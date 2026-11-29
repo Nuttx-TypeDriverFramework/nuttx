@@ -1,14 +1,19 @@
 #include <nuttx/config.h>
 
-#include "drivers/typed/core/internal.h"
-#include "drivers/typed/platform/dtb_decode.h"
+#include <drivers/typed/core/internal.h>
+#include <drivers/typed/platform/dtb_decode.h>
 
 #include <nuttx/typed/platform.h>
 #include <stdio.h>
 #include <string.h>
 
 #ifdef __NuttX__
+#  include <assert.h>
+#  include <nuttx/board.h>
 #  include <syslog.h>
+#  ifdef CONFIG_DEV_CONSOLE
+#    include <nuttx/typed/console.h>
+#  endif
 #  if defined(CONFIG_FS_PROCFS) && !defined(CONFIG_DISABLE_MOUNTPOINT)
 #    include <errno.h>
 #    include <nuttx/fs/fs.h>
@@ -47,7 +52,16 @@ static bool g_hold_console_boot_clock = true;
 static bool g_hold_console_boot_clock = false;
 #endif
 static const os_device_desc *g_console_boot_clock_dev;
+static os_platform_memory_init_fn g_memory_init_fn;
 static os_platform_memory_sync_fn g_memory_sync_fn;
+#if defined(__NuttX__) && defined(CONFIG_DEV_CONSOLE)
+static os_platform_console_handoff_fn g_console_handoff_fn =
+    os_console_late_initialize;
+#else
+static os_platform_console_handoff_fn g_console_handoff_fn;
+#endif
+static os_platform_early_retire_fn g_early_retire_fn;
+static os_platform_board_late_fn g_board_late_fn;
 static os_platform_boot_desc g_active_boot_copy;
 static const os_platform_boot_desc *g_active_boot_desc;
 static os_dtb_decoded_meta g_active_meta;
@@ -77,11 +91,47 @@ void os_platform_release_console_boot_clock(void)
     }
 }
 
+void os_platform_set_memory_init_hook(os_platform_memory_init_fn fn)
+{
+  irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
+  g_memory_init_fn = fn;
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+}
+
 void os_platform_set_memory_sync_hook(os_platform_memory_sync_fn fn)
 {
   irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
   g_memory_sync_fn = fn;
   spin_unlock_irqrestore(&g_boot_lock, irq);
+}
+
+void os_platform_set_console_handoff_hook(os_platform_console_handoff_fn fn)
+{
+  irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
+  g_console_handoff_fn = fn;
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+}
+
+void os_platform_set_early_retire_hook(os_platform_early_retire_fn fn)
+{
+  irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
+  g_early_retire_fn = fn;
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+}
+
+void os_platform_set_board_late_hook(os_platform_board_late_fn fn)
+{
+  irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
+  g_board_late_fn = fn;
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+}
+
+#ifdef __ELF__
+__attribute__((weak))
+#endif
+os_result os_board_late_hook(void)
+{
+  return OS_RESULT_OK;
 }
 
 const os_memory_window *os_platform_memory_windows(uint32_t *out_count)
@@ -136,7 +186,7 @@ const char *os_platform_board_name(void)
 
 uint64_t os_platform_system_clock_hz(void)
 {
-  return g_active_meta.system_clock_hz;
+  return g_active_boot_desc != NULL ? g_active_boot_desc->system_clock_hz : 0u;
 }
 
 const os_platform_boot_desc *os_platform_current_boot_desc(void)
@@ -903,16 +953,44 @@ static void run_probe_stage(const os_platform_boot_desc *boot_desc,
     }
 }
 
-os_result os_platform_boot(const uint8_t *blob,
-                           uint32_t blob_bytes,
-                           const os_platform_boot_desc *boot_desc)
+static void park_session_dma_reservations(const os_platform_boot_desc *boot_desc,
+                                          uint32_t device_count)
+{
+  uint32_t i;
+
+  if (boot_desc == NULL || boot_desc->devices == NULL)
+    {
+      return;
+    }
+
+  for (i = 0u; i < device_count; i++)
+    {
+      const os_device_desc *dev = &boot_desc->devices[i];
+      if (dev->state == OS_DEVICE_STATE_READY &&
+          is_session_parked_family(dev->family))
+        {
+          os_device_dma_release(dev);
+        }
+    }
+}
+
+static os_result boot_from_blob(const uint8_t *blob,
+                                uint32_t blob_bytes,
+                                const os_platform_boot_desc *boot_desc,
+                                bool *out_decode_failed)
 {
   irqstate_t irq;
+  os_platform_memory_sync_fn mem_sync_fn;
   os_result res;
   os_dtb_decoded_meta meta;
   char err_msg[160];
   uint32_t s;
   uint32_t i;
+
+  if (out_decode_failed != NULL)
+    {
+      *out_decode_failed = false;
+    }
 
   if (up_interrupt_context())
     {
@@ -928,6 +1006,7 @@ os_result os_platform_boot(const uint8_t *blob,
   g_boot_running = true;
   g_last_boot_error[0] = '\0';
   memset(g_dma_bindings, 0, sizeof(g_dma_bindings));
+  mem_sync_fn = g_memory_sync_fn;
   spin_unlock_irqrestore(&g_boot_lock, irq);
 
   os_platform_release_console_boot_clock();
@@ -937,6 +1016,10 @@ os_result os_platform_boot(const uint8_t *blob,
                                  &meta, err_msg, sizeof(err_msg));
   if (res.code != OS_OK)
     {
+      if (out_decode_failed != NULL)
+        {
+          *out_decode_failed = true;
+        }
       record_boot_error(err_msg);
       goto out;
     }
@@ -948,12 +1031,19 @@ os_result os_platform_boot(const uint8_t *blob,
   g_active_boot_desc = &g_active_boot_copy;
   g_active_meta = meta;
 
-  if (g_memory_sync_fn != NULL)
+  if (mem_sync_fn != NULL)
     {
-      res = g_memory_sync_fn(g_active_boot_copy.memory_windows,
-                             g_active_boot_copy.memory_window_count);
+      res = mem_sync_fn(g_active_boot_copy.memory_windows,
+                        g_active_boot_copy.memory_window_count);
       if (res.code != OS_OK)
         {
+          g_has_active_boot = false;
+          g_active_boot_desc = NULL;
+          memset(&g_active_meta, 0, sizeof(g_active_meta));
+          if (out_decode_failed != NULL)
+            {
+              *out_decode_failed = true;
+            }
           snprintf(err_msg, sizeof(err_msg),
                    "platform memory window sync failed (code=%u)",
                    (unsigned int)res.code);
@@ -977,6 +1067,7 @@ os_result os_platform_boot(const uint8_t *blob,
           int mret = nx_mount(NULL, mountpoint, "procfs", 0, NULL);
           if (mret < 0 && mret != -EEXIST)
             {
+              park_session_dma_reservations(boot_desc, meta.device_count);
               snprintf(err_msg, sizeof(err_msg),
                        "procfs auto-mount at '%s' failed (%d)",
                        mountpoint, mret);
@@ -991,15 +1082,7 @@ os_result os_platform_boot(const uint8_t *blob,
   /* Park boot-time DMA reservations for session-bound peripherals now that
    * cross-device DMA conflict verification across all 6 stages is complete.
    */
-  for (i = 0u; i < meta.device_count; i++)
-    {
-      const os_device_desc *dev = &boot_desc->devices[i];
-      if (dev->state == OS_DEVICE_STATE_READY &&
-          is_session_parked_family(dev->family))
-        {
-          os_device_dma_release(dev);
-        }
-    }
+  park_session_dma_reservations(boot_desc, meta.device_count);
 
   /* Verify all required aliases and chosen.console probed successfully */
   for (i = 0u; i < boot_desc->alias_count; i++)
@@ -1036,3 +1119,249 @@ out:
   spin_unlock_irqrestore(&g_boot_lock, irq);
   return res;
 }
+
+os_result os_platform_boot(const uint8_t *blob,
+                           uint32_t blob_bytes,
+                           const os_platform_boot_desc *boot_desc)
+{
+  return boot_from_blob(blob, blob_bytes, boot_desc, NULL);
+}
+
+os_result os_platform_boot_partition(const uint8_t *partition_blob,
+                                     uint32_t partition_bytes,
+                                     const os_platform_boot_desc *boot_desc)
+{
+  irqstate_t irq;
+  uint32_t part_flags = OS_BOOT_FLAG_FALLBACK_DTB;
+
+  if (up_interrupt_context())
+    {
+      return os_plat_res(OS_INVALID_CONTEXT);
+    }
+
+  if (boot_desc == NULL)
+    {
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+
+  irq = spin_lock_irqsave(&g_boot_lock);
+  if (g_boot_running)
+    {
+      spin_unlock_irqrestore(&g_boot_lock, irq);
+      return os_plat_res(OS_BUSY);
+    }
+  g_boot_flags = OS_BOOT_FLAG_NONE;
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+
+  if (partition_blob != NULL && partition_bytes > 0u)
+    {
+      if (os_dtb_check(partition_blob, partition_bytes,
+                       boot_desc->expected_fingerprint, &part_flags))
+        {
+          bool decode_failed = false;
+          os_result ext_res = boot_from_blob(partition_blob, partition_bytes,
+                                             boot_desc, &decode_failed);
+          if (ext_res.code == OS_OK || !decode_failed)
+            {
+              return ext_res;
+            }
+
+          part_flags = OS_BOOT_FLAG_FALLBACK_DTB;
+        }
+    }
+
+  os_platform_note_boot_flags(part_flags | OS_BOOT_FLAG_FALLBACK_DTB);
+
+  if (boot_desc->default_dtb == NULL || boot_desc->default_dtb_size == 0u)
+    {
+      record_boot_error("embedded default DTB missing");
+      return os_plat_res(OS_CONFIG_CONFLICT);
+    }
+
+  return boot_from_blob(boot_desc->default_dtb,
+                        boot_desc->default_dtb_size,
+                        boot_desc,
+                        NULL);
+}
+
+os_result os_platform_boot_late(const uint8_t *partition_blob,
+                                uint32_t partition_bytes,
+                                const os_platform_boot_desc *boot_desc)
+{
+  os_platform_memory_init_fn mem_init_fn;
+  os_platform_console_handoff_fn console_fn;
+  os_platform_early_retire_fn retire_fn;
+  os_platform_board_late_fn board_fn;
+  char err_msg[160];
+  irqstate_t irq;
+  os_result res;
+
+  if (up_interrupt_context())
+    {
+      return os_plat_res(OS_INVALID_CONTEXT);
+    }
+
+  if (boot_desc == NULL)
+    {
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+
+  irq = spin_lock_irqsave(&g_boot_lock);
+  if (g_boot_running)
+    {
+      spin_unlock_irqrestore(&g_boot_lock, irq);
+      return os_plat_res(OS_BUSY);
+    }
+  g_boot_flags = OS_BOOT_FLAG_NONE;
+  g_last_boot_error[0] = '\0';
+  mem_init_fn = g_memory_init_fn;
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+
+  /* Step 1: SoC memory / MPU cache-policy & bounce topology initialization
+   * strictly BEFORE DTB boot and Stage 10..60 device probes!
+   */
+  if (mem_init_fn != NULL)
+    {
+      res = mem_init_fn(boot_desc);
+      if (res.code != OS_OK)
+        {
+          snprintf(err_msg, sizeof(err_msg),
+                   "memory/MPU verification failed (code=%u domain=%u)",
+                   (unsigned int)res.code, (unsigned int)res.domain);
+          record_boot_error(err_msg);
+          os_platform_release_console_boot_clock();
+          return res;
+        }
+    }
+
+  /* Step 2: External Flash FDT check/fallback -> decode -> live memory_sync
+   * -> multi-stage topological device probe (Stages 10..60).
+   */
+  res = os_platform_boot_partition(partition_blob, partition_bytes, boot_desc);
+  if (res.code != OS_OK)
+    {
+      os_platform_release_console_boot_clock();
+      return res;
+    }
+
+  /* Step 3: Late console handoff AFTER Stage 30 UART probe (balancing the
+   * boot-held +1 console clock reference) and strictly BEFORE retiring
+   * unclaimed Stage-0 early UART resources!
+   */
+  irq = spin_lock_irqsave(&g_boot_lock);
+  console_fn = g_console_handoff_fn;
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+
+  if (console_fn != NULL)
+    {
+      res = console_fn();
+      if (res.code != OS_OK)
+        {
+          snprintf(err_msg, sizeof(err_msg),
+                   "console handoff failed (code=%u domain=%u)",
+                   (unsigned int)res.code, (unsigned int)res.domain);
+          record_boot_error(err_msg);
+          os_platform_release_console_boot_clock();
+          return res;
+        }
+
+      os_platform_release_console_boot_clock();
+    }
+  else
+    {
+      os_platform_release_console_boot_clock();
+    }
+
+  /* Step 4: Retire any unclaimed Stage-0 early-boot pin/clock resources now
+   * that console handoff has completed cleanly.
+   */
+  irq = spin_lock_irqsave(&g_boot_lock);
+  retire_fn = g_early_retire_fn;
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+
+  if (retire_fn != NULL)
+    {
+      retire_fn();
+    }
+
+  /* Step 5: Emit [TYPED-BOOT] diagnostic banner over active console, then run
+   * optional board late hook (no-op OS_RESULT_OK on standard boards).
+   */
+#ifdef __NuttX__
+  if ((os_platform_get_boot_flags() & OS_BOOT_FLAG_FALLBACK_DTB) != 0u)
+    {
+      if ((os_platform_get_boot_flags() &
+           OS_BOOT_FLAG_FINGERPRINT_MISMATCH) != 0u)
+        {
+          syslog(LOG_WARNING,
+                 "[TYPED-BOOT] NOTICE: External DTB fingerprint mismatch; "
+                 "booted using embedded default DTB (%s).\n",
+                 os_platform_board_name());
+        }
+      else
+        {
+          syslog(LOG_WARNING,
+                 "[TYPED-BOOT] NOTICE: External DTB partition empty or invalid; "
+                 "booted using embedded default DTB (%s).\n",
+                 os_platform_board_name());
+        }
+    }
+  else
+    {
+      syslog(LOG_INFO,
+             "[TYPED-BOOT] Booted external DTB (%s, %llu Hz).\n",
+             os_platform_board_name(),
+             (unsigned long long)os_platform_system_clock_hz());
+    }
+#endif
+
+  irq = spin_lock_irqsave(&g_boot_lock);
+  board_fn = g_board_late_fn;
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+
+  res = board_fn != NULL ? board_fn() : os_board_late_hook();
+  if (res.code != OS_OK)
+    {
+      snprintf(err_msg, sizeof(err_msg),
+               "board late hook failed (code=%u domain=%u)",
+               (unsigned int)res.code, (unsigned int)res.domain);
+      record_boot_error(err_msg);
+      return res;
+    }
+
+  return OS_RESULT_OK;
+}
+
+#if defined(__NuttX__) && defined(CONFIG_TYPED_DRIVER_FRAMEWORK) && \
+    defined(CONFIG_BOARD_LATE_INITIALIZE)
+__attribute__((weak)) extern const uint8_t __os_dtb_start[];
+__attribute__((weak)) extern const uint8_t __os_dtb_end[];
+
+void board_late_initialize(void)
+{
+  uintptr_t dtb_start = (uintptr_t)__os_dtb_start;
+  uintptr_t dtb_end   = (uintptr_t)__os_dtb_end;
+  const uint8_t *part_blob = NULL;
+  uint32_t part_bytes = 0u;
+  os_result res;
+
+  if (dtb_start != 0u && dtb_end > dtb_start &&
+      (dtb_end - dtb_start) <= UINT32_MAX)
+    {
+      part_blob  = __os_dtb_start;
+      part_bytes = (uint32_t)(dtb_end - dtb_start);
+    }
+
+  res = os_platform_boot_late(part_blob, part_bytes,
+                              &g_os_platform_boot_desc);
+  if (res.code != OS_OK)
+    {
+      syslog(LOG_ERR,
+             "[TYPED-BOOT] Fatal boot failure: code=%u domain=%u detail=%s\n",
+             (unsigned int)res.code,
+             (unsigned int)res.domain,
+             os_platform_last_boot_error());
+      PANIC();
+    }
+}
+#endif

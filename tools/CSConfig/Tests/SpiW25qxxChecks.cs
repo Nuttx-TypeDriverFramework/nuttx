@@ -115,6 +115,23 @@ var clk = Stm32H7Clock.From(new H723ClockPlan
     var dualSlaveProfile = HardwareProfile.From(new ValidDualSlaveBoard(h7, clk));
     dualSlaveProfile.Validate();
     Check(dualSlaveProfile.MainPlatform.Devices.Count == 4, "ValidDualSlaveBoard must contain uart0, spi4, flash0, flash1.");
+
+    // Pure-Poll SPI4 bus omits IRQ and DMA resources cleanly
+    var pollSpi = Stm32H7Spi.Create("spi4_poll", h7, clk, h7.SPI4, h7.PE2, h7.PE5, h7.PE6,
+        maxHz: 20_000_000, transport: TransportMode.Poll);
+    var pollCtx = new ValidationContext();
+    pollSpi.Validate(pollCtx);
+    Check(!pollCtx.HasErrors, $"Poll SPI4 must validate cleanly, got: {string.Join("; ", pollCtx.Errors)}");
+    Check(!pollSpi.Resources.Any(r => Equals(r.Provider, Stm32H7Providers.Irq) || Equals(r.Provider, Stm32H7Providers.Dma)),
+        "Poll SPI4 must emit zero IRQ and zero DMA resources.");
+
+    // Invalid DMA priority enum value on Stm32H7Spi must be rejected with OSCFG_DMA_EXHAUSTED
+    var badPrioSpi = Stm32H7Spi.Create("spi4_bad_prio", h7, clk, h7.SPI4, h7.PE2, h7.PE5, h7.PE6,
+        maxHz: 20_000_000, transport: TransportMode.Irq, rxDmaPriority: (Stm32H7DmaPriority)99);
+    var badPrioCtx = new ValidationContext();
+    badPrioSpi.Validate(badPrioCtx);
+    Check(badPrioCtx.Errors.Any(e => e.Category == "OSCFG_DMA_EXHAUSTED"),
+        "Invalid Stm32H7Spi DMA priority must emit OSCFG_DMA_EXHAUSTED.");
 }
 
 // 3. DEC-8 Driver Inclusion & Promptless W25QXX discovery
@@ -297,8 +314,8 @@ sealed class ValidDualSlaveBoard(PartSelection h7, Stm32H7ClockPlanAdapter clk) 
     {
         get
         {
-            var bus = Stm32H7Spi.Create("spi4", h7, clk, h7.SPI4, h7.PE2, h7.PE5, h7.PE6, useDma: true,
-                rxDma: h7.DMA1.Stream4, txDma: h7.DMA1.Stream5);
+            var bus = Stm32H7Spi.Create("spi4", h7, clk, h7.SPI4, h7.PE2, h7.PE5, h7.PE6,
+                transport: TransportMode.Dma, rxDma: h7.DMA1.Stream4, txDma: h7.DMA1.Stream5);
             return
             [
                 Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw()),
@@ -327,9 +344,9 @@ class ReservedSpiW25qMainBoard(PartSelection h7, Stm32H7ClockPlanAdapter clk) : 
     public override IEnumerable<IDeviceNode> Devices =>
     [
         Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw(),
-            useDma: true, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1),
+            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1),
         Stm32H7Uart.Create("uart1", h7, clk, h7.USART2, h7.PD5, h7.PA3, UartFamily.Line(115200), UartRx.Raw(),
-            useDma: true, rxDma: h7.DMA1.Stream2, txDma: h7.DMA1.Stream3)
+            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream2, txDma: h7.DMA1.Stream3)
     ];
     public override Aliases Aliases => new() { ["debug"] = "uart0", ["modbus"] = "uart1" };
     public override Chosen Chosen => new() { Console = "uart0" };
@@ -338,7 +355,7 @@ class ReservedSpiW25qMainBoard(PartSelection h7, Stm32H7ClockPlanAdapter clk) : 
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
         AlsoSupport =
         [
-            Stm32H7Spi.Support(maxDevices: 1, useDma: true),
+            Stm32H7Spi.Support(maxDevices: 1, transport: TransportMode.Dma),
             W25qxx.Support(maxDevices: 1)
         ],
         OptionalAliases = [("storage", MtdFamily.Ref)]
@@ -353,13 +370,13 @@ sealed class DerivedSpiW25qBoardB(PartSelection h7, Stm32H7ClockPlanAdapter clk)
         get
         {
             var spi4 = Stm32H7Spi.Create("spi4", h7, clk, h7.SPI4, h7.PE2, h7.PE5, h7.PE6,
-                maxHz: 20_000_000, useDma: true, rxDma: h7.DMA1.Stream4, txDma: h7.DMA1.Stream5);
+                maxHz: 20_000_000, transport: TransportMode.Dma, rxDma: h7.DMA1.Stream4, txDma: h7.DMA1.Stream5);
             return
             [
                 Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw(),
-                    useDma: true, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1),
+                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1),
                 Stm32H7Uart.Create("uart1", h7, clk, h7.USART2, h7.PD5, h7.PA3, UartFamily.Line(115200), UartRx.Raw(),
-                    useDma: true, rxDma: h7.DMA1.Stream2, txDma: h7.DMA1.Stream3),
+                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream2, txDma: h7.DMA1.Stream3),
                 spi4,
                 W25qxx.Create("flash0", spi4, cs: h7.PE4, maxHz: 20_000_000)
             ];

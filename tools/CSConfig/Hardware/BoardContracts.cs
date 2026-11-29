@@ -18,7 +18,8 @@ public sealed record DriverSupport(
     uint MaxDevices = 1,
     IReadOnlyDictionary<string, uint>? Budgets = null,
     IReadOnlyList<string>? ExtraConfigSymbols = null,
-    SourceRef? Source = null);
+    SourceRef? Source = null,
+    IReadOnlyList<TransportMode>? RequestedTransports = null);
 
 public sealed record FamilyCapacity(
     FamilyRef Family,
@@ -75,9 +76,28 @@ public abstract class BoardDefinition
         throw new InvalidDataException($"{srcFile}:{srcMember} OSCFG_TOPOLOGY: Device '{name}' was not found on board '{Name}'.");
     }
 
-    public static bool HasShadowedFirmware(Type boardType)
+    public static bool HasShadowedFirmware(Type boardType) =>
+        HasShadowedMember(boardType, nameof(Firmware));
+
+    public static bool HasShadowedClock(Type boardType) =>
+        HasShadowedMember(boardType, nameof(Clock));
+
+    private static bool IsDerivedBoardSubtype(Type boardType)
+    {
+        for (Type? cur = boardType.BaseType; cur != null && cur != typeof(object); cur = cur.BaseType)
+        {
+            if (cur.IsGenericType && cur.GetGenericTypeDefinition() == typeof(DerivedBoard<>))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool HasShadowedMember(Type boardType, string memberName)
     {
         ArgumentNullException.ThrowIfNull(boardType);
+        bool isDerived = IsDerivedBoardSubtype(boardType);
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+
         for (Type? current = boardType;
              current != null && current != typeof(BoardDefinition) && current != typeof(object);
              current = current.BaseType)
@@ -85,15 +105,16 @@ public abstract class BoardDefinition
             if (current.IsGenericType && current.GetGenericTypeDefinition() == typeof(DerivedBoard<>))
                 break;
 
-            var prop = current.GetProperty(
-                nameof(Firmware),
-                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+            var prop = current.GetProperty(memberName, flags);
             if (prop != null)
             {
                 var getter = prop.GetMethod;
-                if (getter == null || getter.GetBaseDefinition().DeclaringType != typeof(BoardDefinition))
+                if (getter == null || getter.IsStatic || getter.GetBaseDefinition().DeclaringType != typeof(BoardDefinition))
                     return true;
             }
+
+            if (isDerived && current.GetField(memberName, flags) != null)
+                return true;
         }
         return false;
     }
@@ -101,18 +122,32 @@ public abstract class BoardDefinition
     public static void ValidateDerivedContract(Type boardType, ValidationContext? ctx = null, SourceRef? source = null)
     {
         ArgumentNullException.ThrowIfNull(boardType);
-        if (!HasShadowedFirmware(boardType))
-            return;
-
-        var effectiveSource = source ?? new SourceRef(boardType.Name, nameof(Firmware));
         const string category = "OSCFG_TOPOLOGY";
-        string description = $"Derived board '{boardType.Name}' must not shadow or redefine {nameof(Firmware)}.";
-        if (ctx != null)
+        string baseFile = source?.File is { Length: > 0 } sf ? sf : boardType.Name;
+        var errors = new List<string>();
+
+        if (HasShadowedFirmware(boardType))
         {
-            ctx.Error(effectiveSource, category, description);
-            return;
+            var fwSource = new SourceRef(baseFile, nameof(Firmware));
+            string description = $"Derived board '{boardType.Name}' must not shadow or redefine {nameof(Firmware)}.";
+            if (ctx != null)
+                ctx.Error(fwSource, category, description);
+            else
+                errors.Add($"{fwSource.File}:{fwSource.Member} {category}: {description}");
         }
-        throw new InvalidDataException($"{effectiveSource.File}:{effectiveSource.Member} {category}: {description}");
+
+        if (HasShadowedClock(boardType))
+        {
+            var clkSource = new SourceRef(baseFile, nameof(Clock));
+            string description = $"Derived board '{boardType.Name}' must not shadow or redefine {nameof(Clock)}.";
+            if (ctx != null)
+                ctx.Error(clkSource, category, description);
+            else
+                errors.Add($"{clkSource.File}:{clkSource.Member} {category}: {description}");
+        }
+
+        if (errors.Count > 0)
+            throw new InvalidDataException(string.Join(Environment.NewLine, errors));
     }
 }
 
@@ -128,7 +163,7 @@ public abstract class DerivedBoard<TBase> : BoardDefinition where TBase : BoardD
     protected TBase Base => baseBoard.Value;
 
     public override IChip Chip => Base.Chip;
-    public override IClockPlan Clock => Base.Clock;
+    public sealed override IClockPlan Clock => Base.Clock;
     public override IEnumerable<IDeviceNode> Devices => Base.Devices;
     public override Aliases Aliases => Base.Aliases;
     public override Chosen Chosen => Base.Chosen;

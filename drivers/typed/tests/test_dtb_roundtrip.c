@@ -19,18 +19,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-_Static_assert(offsetof(os_dtb_early_header, magic) == 0x00u, "magic offset");
-_Static_assert(offsetof(os_dtb_early_header, format_version) == 0x04u, "format_version offset");
-_Static_assert(offsetof(os_dtb_early_header, header_size) == 0x08u, "header_size offset");
-_Static_assert(offsetof(os_dtb_early_header, total_size) == 0x0Cu, "total_size offset");
-_Static_assert(offsetof(os_dtb_early_header, crc32) == 0x10u, "crc32 offset");
-_Static_assert(offsetof(os_dtb_early_header, fdt_offset) == 0x14u, "fdt_offset offset");
-_Static_assert(offsetof(os_dtb_early_header, fdt_size) == 0x18u, "fdt_size offset");
-_Static_assert(offsetof(os_dtb_early_header, flags) == 0x1Cu, "flags offset");
-_Static_assert(offsetof(os_dtb_early_header, firmware_fingerprint) == 0x20u, "fingerprint offset");
-_Static_assert(offsetof(os_dtb_early_header, clock_words) == 0x40u, "clock_words offset");
-_Static_assert(offsetof(os_dtb_early_header, console_words) == 0xA0u, "console_words offset");
-
+_Static_assert(OS_DTB_FDT_MAGIC == UINT32_C(0xd00dfeed), "FDT magic");
+_Static_assert(OS_DTB_FORMAT_VERSION == UINT32_C(2), "DTB format version");
 _Static_assert(sizeof(os_uart_dev) > 0u, "os_uart_dev must be complete");
 _Static_assert(sizeof(os_uart_family_config_t) > 0u, "os_uart_family_config_t must be complete");
 _Static_assert(sizeof(os_memory_window) > 0u, "os_memory_window must be complete");
@@ -44,14 +34,6 @@ _Static_assert(sizeof(os_memory_window) > 0u, "os_memory_window must be complete
 #define MAX_FDT_DEPTH   16u
 #define MAX_DTB_FILE    (4u * 1024u * 1024u)
 
-static uint32_t read_le32(const uint8_t *p)
-{
-  return (uint32_t)p[0] |
-         ((uint32_t)p[1] << 8) |
-         ((uint32_t)p[2] << 16) |
-         ((uint32_t)p[3] << 24);
-}
-
 static uint32_t read_be32(const uint8_t *p)
 {
   return ((uint32_t)p[0] << 24) |
@@ -63,14 +45,6 @@ static uint32_t read_be32(const uint8_t *p)
 static uint64_t read_be64(const uint8_t *p)
 {
   return ((uint64_t)read_be32(p) << 32) | (uint64_t)read_be32(p + 4);
-}
-
-static void write_le32(uint8_t *p, uint32_t v)
-{
-  p[0] = (uint8_t)(v & 0xFFu);
-  p[1] = (uint8_t)((v >> 8) & 0xFFu);
-  p[2] = (uint8_t)((v >> 16) & 0xFFu);
-  p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
 static void write_be32(uint8_t *p, uint32_t v)
@@ -104,13 +78,16 @@ static uint32_t crc32_ieee_update(uint32_t crc, const uint8_t *data, size_t len)
   return crc;
 }
 
-static uint32_t crc32_ieee_two_stage(const uint8_t *buf, uint32_t total_size)
+static uint32_t crc32_ieee_zeroed_slot(const uint8_t *buf,
+                                       uint32_t total_size,
+                                       uint32_t crc_offset)
 {
   static const uint8_t zeros[4] = { 0u, 0u, 0u, 0u };
   uint32_t crc = UINT32_C(0xFFFFFFFF);
-  crc = crc32_ieee_update(crc, buf, 16u);
+  crc = crc32_ieee_update(crc, buf, (size_t)crc_offset);
   crc = crc32_ieee_update(crc, zeros, 4u);
-  crc = crc32_ieee_update(crc, buf + 20u, (size_t)(total_size - 20u));
+  crc = crc32_ieee_update(crc, buf + crc_offset + 4u,
+                          (size_t)(total_size - crc_offset - 4u));
   return crc ^ UINT32_C(0xFFFFFFFF);
 }
 
@@ -177,6 +154,7 @@ typedef struct fdt_prop_item
   const char *name;
   const uint8_t *data;
   uint32_t len;
+  uint32_t data_offset;
 } fdt_prop_item;
 
 typedef struct fdt_node_item
@@ -191,9 +169,8 @@ typedef struct fdt_node_item
   size_t child_cap;
 } fdt_node_item;
 
-typedef struct decoded_two_stage
+typedef struct decoded_fdt
 {
-  os_dtb_early_header early;
   uint32_t fdt_magic;
   uint32_t fdt_totalsize;
   uint32_t fdt_off_dt_struct;
@@ -205,7 +182,7 @@ typedef struct decoded_two_stage
   uint32_t fdt_size_dt_strings;
   uint32_t fdt_size_dt_struct;
   fdt_node_item *root;
-} decoded_two_stage;
+} decoded_fdt;
 
 static fdt_node_item *alloc_node(const char *name, const char *path)
 {
@@ -247,7 +224,7 @@ static void free_node(fdt_node_item *n)
 }
 
 static bool add_prop(fdt_node_item *node, const char *name,
-                     const uint8_t *data, uint32_t len)
+                     const uint8_t *data, uint32_t len, uint32_t data_offset)
 {
   size_t i;
   fdt_prop_item *next;
@@ -272,8 +249,22 @@ static bool add_prop(fdt_node_item *node, const char *name,
   node->props[node->prop_count].name = name;
   node->props[node->prop_count].data = data;
   node->props[node->prop_count].len = len;
+  node->props[node->prop_count].data_offset = data_offset;
   node->prop_count++;
   return true;
+}
+
+static const fdt_prop_item *find_prop(const fdt_node_item *node, const char *name)
+{
+  size_t i;
+  for (i = 0u; i < node->prop_count; i++)
+    {
+      if (strcmp(node->props[i].name, name) == 0)
+        {
+          return &node->props[i];
+        }
+    }
+  return NULL;
 }
 
 static bool add_child(fdt_node_item *parent, fdt_node_item *child)
@@ -308,12 +299,10 @@ static bool ranges_overlap(uint64_t a_start, uint64_t a_end,
   return a_start < b_end && b_start < a_end;
 }
 
-static bool decode_two_stage_dtb(const uint8_t *buf, size_t len,
-                                 decoded_two_stage *out,
-                                 char *err, size_t err_cap)
+static bool decode_platform_dtb(const uint8_t *buf, size_t len,
+                                decoded_fdt *out,
+                                char *err, size_t err_cap)
 {
-  uint32_t expected_crc;
-  uint32_t actual_crc;
   const uint8_t *fdt;
   uint32_t fdt_size;
   const uint8_t *struct_blk;
@@ -323,86 +312,20 @@ static bool decode_two_stage_dtb(const uint8_t *buf, size_t len,
   bool ended = false;
   fdt_node_item *stack[MAX_FDT_DEPTH];
   uint32_t depth = 0u;
-  uint32_t i;
+  const fdt_prop_item *crc_prop;
+  const fdt_prop_item *ver_prop;
+  const fdt_prop_item *fp_prop;
+  uint32_t expected_crc;
+  uint32_t actual_crc;
 
   memset(out, 0, sizeof(*out));
-  if (buf == NULL || len < OS_DTB_EARLY_HEADER_SIZE)
+  if (buf == NULL || len < 40u)
     {
-      snprintf(err, err_cap, "buffer smaller than 224-byte early header");
+      snprintf(err, err_cap, "buffer smaller than 40-byte FDT header");
       return false;
     }
 
-  out->early.magic = read_le32(buf + 0x00u);
-  out->early.format_version = read_le32(buf + 0x04u);
-  out->early.header_size = read_le32(buf + 0x08u);
-  out->early.total_size = read_le32(buf + 0x0Cu);
-  out->early.crc32 = read_le32(buf + 0x10u);
-  out->early.fdt_offset = read_le32(buf + 0x14u);
-  out->early.fdt_size = read_le32(buf + 0x18u);
-  out->early.flags = read_le32(buf + 0x1Cu);
-  memcpy(out->early.firmware_fingerprint, buf + 0x20u, OS_DTB_FINGERPRINT_BYTES);
-  for (i = 0u; i < OS_DTB_EARLY_CLOCK_WORDS; i++)
-    {
-      out->early.clock_words[i] = read_le32(buf + 0x40u + i * 4u);
-    }
-  for (i = 0u; i < OS_DTB_EARLY_CONSOLE_WORDS; i++)
-    {
-      out->early.console_words[i] = read_le32(buf + 0xA0u + i * 4u);
-    }
-
-  if (out->early.magic != OS_DTB_EARLY_MAGIC)
-    {
-      snprintf(err, err_cap, "invalid early header magic 0x%08x", out->early.magic);
-      return false;
-    }
-  if (out->early.format_version != OS_DTB_FORMAT_VERSION)
-    {
-      snprintf(err, err_cap, "unsupported format_version %u", out->early.format_version);
-      return false;
-    }
-  if (out->early.header_size != OS_DTB_EARLY_HEADER_SIZE)
-    {
-      snprintf(err, err_cap, "invalid header_size %u", out->early.header_size);
-      return false;
-    }
-  if (out->early.fdt_offset != OS_DTB_EARLY_HEADER_SIZE)
-    {
-      snprintf(err, err_cap, "invalid fdt_offset %u", out->early.fdt_offset);
-      return false;
-    }
-  if (out->early.fdt_size < 40u)
-    {
-      snprintf(err, err_cap, "invalid fdt_size %u", out->early.fdt_size);
-      return false;
-    }
-  if ((uint64_t)out->early.fdt_offset + (uint64_t)out->early.fdt_size !=
-      (uint64_t)out->early.total_size)
-    {
-      snprintf(err, err_cap, "total_size mismatch");
-      return false;
-    }
-  if ((size_t)out->early.total_size != len)
-    {
-      snprintf(err, err_cap, "total_size %u != buffer len %zu", out->early.total_size, len);
-      return false;
-    }
-  if ((out->early.flags & ~(OS_DTB_FLAG_EARLY_CLOCK | OS_DTB_FLAG_EARLY_CONSOLE)) != 0u)
-    {
-      snprintf(err, err_cap, "unsupported flags 0x%08x", out->early.flags);
-      return false;
-    }
-
-  expected_crc = out->early.crc32;
-  actual_crc = crc32_ieee_two_stage(buf, out->early.total_size);
-  if (actual_crc != expected_crc)
-    {
-      snprintf(err, err_cap, "CRC32 mismatch: got 0x%08x expected 0x%08x",
-               actual_crc, expected_crc);
-      return false;
-    }
-
-  fdt = buf + out->early.fdt_offset;
-  fdt_size = out->early.fdt_size;
+  fdt = buf;
   out->fdt_magic = read_be32(fdt + 0x00u);
   out->fdt_totalsize = read_be32(fdt + 0x04u);
   out->fdt_off_dt_struct = read_be32(fdt + 0x08u);
@@ -419,12 +342,14 @@ static bool decode_two_stage_dtb(const uint8_t *buf, size_t len,
       snprintf(err, err_cap, "invalid FDT magic 0x%08x", out->fdt_magic);
       return false;
     }
-  if (out->fdt_totalsize != fdt_size)
+  if (out->fdt_totalsize < 40u || (size_t)out->fdt_totalsize != len)
     {
-      snprintf(err, err_cap, "FDT totalsize %u != fdt_size %u",
-               out->fdt_totalsize, fdt_size);
+      snprintf(err, err_cap, "FDT totalsize %u != buffer len %zu",
+               out->fdt_totalsize, len);
       return false;
     }
+  fdt_size = out->fdt_totalsize;
+
   if (out->fdt_version < 17u || out->fdt_last_comp_version < 16u ||
       out->fdt_last_comp_version > 17u ||
       out->fdt_version < out->fdt_last_comp_version)
@@ -661,7 +586,8 @@ static bool decode_two_stage_dtb(const uint8_t *buf, size_t len,
               return false;
             }
           prop_name = (const char *)(strings_blk + nameoff);
-          if (!add_prop(stack[depth - 1u], prop_name, struct_blk + pos, prop_len))
+          if (!add_prop(stack[depth - 1u], prop_name, struct_blk + pos, prop_len,
+                        out->fdt_off_dt_struct + pos))
             {
               snprintf(err, err_cap, "duplicate property '%s'", prop_name);
               free_node(out->root);
@@ -718,6 +644,44 @@ static bool decode_two_stage_dtb(const uint8_t *buf, size_t len,
       return false;
     }
 
+  crc_prop = find_prop(out->root, "crc32");
+  ver_prop = find_prop(out->root, "format-version");
+  fp_prop = find_prop(out->root, "firmware-fingerprint");
+  if (crc_prop == NULL || crc_prop->len != 4u)
+    {
+      snprintf(err, err_cap, "missing or invalid root crc32");
+      free_node(out->root);
+      out->root = NULL;
+      return false;
+    }
+  expected_crc = read_be32(crc_prop->data);
+  actual_crc = crc32_ieee_zeroed_slot(buf, fdt_size, crc_prop->data_offset);
+  if (actual_crc != expected_crc)
+    {
+      snprintf(err, err_cap, "CRC32 mismatch: got 0x%08x expected 0x%08x",
+               actual_crc, expected_crc);
+      free_node(out->root);
+      out->root = NULL;
+      return false;
+    }
+
+  if (ver_prop == NULL || ver_prop->len != 4u ||
+      read_be32(ver_prop->data) != OS_DTB_FORMAT_VERSION)
+    {
+      snprintf(err, err_cap, "missing or unsupported format-version");
+      free_node(out->root);
+      out->root = NULL;
+      return false;
+    }
+
+  if (fp_prop == NULL || fp_prop->len != OS_DTB_FINGERPRINT_BYTES)
+    {
+      snprintf(err, err_cap, "missing or invalid firmware-fingerprint");
+      free_node(out->root);
+      out->root = NULL;
+      return false;
+    }
+
   return true;
 }
 
@@ -760,9 +724,38 @@ static void print_json_str(const char *s, size_t len)
   putchar('"');
 }
 
-static bool is_clean_cstring(const uint8_t *data, uint32_t len)
+static bool is_known_non_string_prop(const char *name)
+{
+  static const char *const k_non_str[] =
+  {
+    "crc32", "format-version", "firmware-fingerprint",
+    "phandle", "parent", "console-phandle", "count",
+    "init-level", "is-derived", "provider", "kind",
+    "bytes", "align", "access", "cache-policy",
+    "cache-line-bytes", "cpu-base", "dma-base", "size", "master-mask"
+  };
+  size_t i;
+  for (i = 0u; i < sizeof(k_non_str) / sizeof(k_non_str[0]); i++)
+    {
+      if (strcmp(name, k_non_str[i]) == 0)
+        {
+          return true;
+        }
+    }
+  return false;
+}
+
+static bool is_clean_cstring(const char *node_path,
+                             const char *prop_name,
+                             const uint8_t *data,
+                             uint32_t len)
 {
   uint32_t i;
+  bool is_alias = strcmp(node_path, "/aliases") == 0;
+  if (!is_alias && is_known_non_string_prop(prop_name))
+    {
+      return false;
+    }
   if (len == 0u || data[len - 1u] != 0u)
     {
       return false;
@@ -812,7 +805,7 @@ static void print_node_json(const fdt_node_item *node)
         {
           printf(",\"u64\":%llu", (unsigned long long)read_be64(p->data));
         }
-      if (is_clean_cstring(p->data, p->len))
+      if (is_clean_cstring(node->path, p->name, p->data, p->len))
         {
           fputs(",\"string\":", stdout);
           print_json_str((const char *)p->data, p->len - 1u);
@@ -833,44 +826,9 @@ static void print_node_json(const fdt_node_item *node)
   fputs("}}", stdout);
 }
 
-static void print_decoded_json(const decoded_two_stage *d)
+static void print_decoded_json(const decoded_fdt *d)
 {
-  uint32_t i;
-  fputs("{\"earlyHeader\":{", stdout);
-  printf("\"magic\":\"0x%08x\",", d->early.magic);
-  printf("\"formatVersion\":%u,", d->early.format_version);
-  printf("\"headerSize\":%u,", d->early.header_size);
-  printf("\"totalSize\":%u,", d->early.total_size);
-  printf("\"crc32\":\"0x%08x\",", d->early.crc32);
-  printf("\"fdtOffset\":%u,", d->early.fdt_offset);
-  printf("\"fdtSize\":%u,", d->early.fdt_size);
-  printf("\"flags\":%u,", d->early.flags);
-  printf("\"hasEarlyClock\":%s,", (d->early.flags & OS_DTB_FLAG_EARLY_CLOCK) != 0u ? "true" : "false");
-  printf("\"hasEarlyConsole\":%s,", (d->early.flags & OS_DTB_FLAG_EARLY_CONSOLE) != 0u ? "true" : "false");
-  fputs("\"firmwareFingerprint\":\"", stdout);
-  for (i = 0u; i < OS_DTB_FINGERPRINT_BYTES; i++)
-    {
-      printf("%02x", (unsigned)d->early.firmware_fingerprint[i]);
-    }
-  fputs("\",\"clockWords\":[", stdout);
-  for (i = 0u; i < OS_DTB_EARLY_CLOCK_WORDS; i++)
-    {
-      if (i > 0u)
-        {
-          putchar(',');
-        }
-      printf("\"0x%08x\"", d->early.clock_words[i]);
-    }
-  fputs("],\"consoleWords\":[", stdout);
-  for (i = 0u; i < OS_DTB_EARLY_CONSOLE_WORDS; i++)
-    {
-      if (i > 0u)
-        {
-          putchar(',');
-        }
-      printf("\"0x%08x\"", d->early.console_words[i]);
-    }
-  fputs("]},\"fdtHeader\":{", stdout);
+  fputs("{\"header\":{", stdout);
   printf("\"magic\":\"0x%08x\",", d->fdt_magic);
   printf("\"totalSize\":%u,", d->fdt_totalsize);
   printf("\"version\":%u,", d->fdt_version);
@@ -892,6 +850,8 @@ typedef struct fdt_builder
   size_t slen;
   uint8_t str[512];
   size_t str_len;
+  uint32_t crc_sblk_off;
+  bool has_crc_slot;
 } fdt_builder;
 
 static void fb_word(fdt_builder *fb, uint32_t w)
@@ -946,76 +906,91 @@ static void fb_prop_u32(fdt_builder *fb, const char *name, uint32_t val)
   fb_word(fb, val);
 }
 
-static void fb_prop_str(fdt_builder *fb, const char *name, const char *val)
+static void fb_prop_bytes(fdt_builder *fb, const char *name,
+                          const uint8_t *data, size_t len)
 {
   uint32_t soff = fb_intern_str(fb, name);
-  size_t vlen = strlen(val) + 1u;
   fb_word(fb, FDT_PROP);
-  fb_word(fb, (uint32_t)vlen);
+  fb_word(fb, (uint32_t)len);
   fb_word(fb, soff);
-  memcpy(fb->sblk + fb->slen, val, vlen);
-  fb->slen += vlen;
+  memcpy(fb->sblk + fb->slen, data, len);
+  fb->slen += len;
   while ((fb->slen & 3u) != 0u)
     {
       fb->sblk[fb->slen++] = 0u;
     }
 }
 
-static size_t finalize_selftest_two_stage(const fdt_builder *fb, uint8_t *out, size_t out_cap)
+static void fb_prop_str(fdt_builder *fb, const char *name, const char *val)
+{
+  fb_prop_bytes(fb, name, (const uint8_t *)val, strlen(val) + 1u);
+}
+
+static void fb_add_root_integrity(fdt_builder *fb)
+{
+  uint8_t fp[OS_DTB_FINGERPRINT_BYTES];
+  uint32_t i;
+  for (i = 0u; i < OS_DTB_FINGERPRINT_BYTES; i++)
+    {
+      fp[i] = (uint8_t)(0xA0u + i);
+    }
+  fb_prop_u32(fb, "format-version", OS_DTB_FORMAT_VERSION);
+  fb->crc_sblk_off = (uint32_t)(fb->slen + 12u);
+  fb->has_crc_slot = true;
+  fb_prop_u32(fb, "crc32", 0u);
+  fb_prop_bytes(fb, "firmware-fingerprint", fp, sizeof(fp));
+}
+
+static size_t finalize_selftest_fdt(const fdt_builder *fb,
+                                    uint8_t *out,
+                                    size_t out_cap,
+                                    uint32_t *out_crc_off)
 {
   uint32_t rsv_off = 40u;
   uint32_t struct_off = 56u;
   uint32_t strings_off = struct_off + (uint32_t)fb->slen;
   uint32_t fdt_size = strings_off + (uint32_t)fb->str_len;
-  uint32_t total_size = OS_DTB_EARLY_HEADER_SIZE + fdt_size;
-  uint32_t i;
-  uint32_t crc;
+  uint32_t crc_off = struct_off + fb->crc_sblk_off;
 
-  if (total_size > out_cap)
+  if (fdt_size > out_cap)
     {
       return 0u;
     }
 
-  memset(out, 0, total_size);
-  write_le32(out + 0x00u, OS_DTB_EARLY_MAGIC);
-  write_le32(out + 0x04u, OS_DTB_FORMAT_VERSION);
-  write_le32(out + 0x08u, OS_DTB_EARLY_HEADER_SIZE);
-  write_le32(out + 0x0Cu, total_size);
-  write_le32(out + 0x10u, 0u);
-  write_le32(out + 0x14u, OS_DTB_EARLY_HEADER_SIZE);
-  write_le32(out + 0x18u, fdt_size);
-  write_le32(out + 0x1Cu, OS_DTB_FLAG_EARLY_CLOCK | OS_DTB_FLAG_EARLY_CONSOLE);
-  for (i = 0u; i < OS_DTB_FINGERPRINT_BYTES; i++)
+  memset(out, 0, fdt_size);
+  write_be32(out + 0x00u, FDT_MAGIC);
+  write_be32(out + 0x04u, fdt_size);
+  write_be32(out + 0x08u, struct_off);
+  write_be32(out + 0x0Cu, strings_off);
+  write_be32(out + 0x10u, rsv_off);
+  write_be32(out + 0x14u, 17u);
+  write_be32(out + 0x18u, 16u);
+  write_be32(out + 0x1Cu, 0u);
+  write_be32(out + 0x20u, (uint32_t)fb->str_len);
+  write_be32(out + 0x24u, (uint32_t)fb->slen);
+  memcpy(out + struct_off, fb->sblk, fb->slen);
+  memcpy(out + strings_off, fb->str, fb->str_len);
+
+  if (fb->has_crc_slot)
     {
-      out[0x20u + i] = (uint8_t)(0xA0u + i);
+      uint32_t crc = crc32_ieee_zeroed_slot(out, fdt_size, crc_off);
+      write_be32(out + crc_off, crc);
+      if (out_crc_off != NULL)
+        {
+          *out_crc_off = crc_off;
+        }
     }
-  write_le32(out + 0x40u, UINT32_C(0x11223344));
-  write_le32(out + 0xA0u, UINT32_C(0x55667788));
 
-  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x00u, FDT_MAGIC);
-  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x04u, fdt_size);
-  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x08u, struct_off);
-  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x0Cu, strings_off);
-  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x10u, rsv_off);
-  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x14u, 17u);
-  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x18u, 16u);
-  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x1Cu, 0u);
-  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x20u, (uint32_t)fb->str_len);
-  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x24u, (uint32_t)fb->slen);
-  memcpy(out + OS_DTB_EARLY_HEADER_SIZE + struct_off, fb->sblk, fb->slen);
-  memcpy(out + OS_DTB_EARLY_HEADER_SIZE + strings_off, fb->str, fb->str_len);
-
-  crc = crc32_ieee_two_stage(out, total_size);
-  write_le32(out + 0x10u, crc);
-  return total_size;
+  return fdt_size;
 }
 
-static size_t build_selftest_two_stage(uint8_t *out, size_t out_cap)
+static size_t build_selftest_dtb(uint8_t *out, size_t out_cap, uint32_t *out_crc_off)
 {
   fdt_builder fb;
 
   memset(&fb, 0, sizeof(fb));
   fb_begin(&fb, "");
+  fb_add_root_integrity(&fb);
   fb_prop_str(&fb, "board", "selftest-board");
   fb_begin(&fb, "chosen");
   fb_prop_str(&fb, "console", "uart0");
@@ -1046,14 +1021,14 @@ static size_t build_selftest_two_stage(uint8_t *out, size_t out_cap)
   fb_end(&fb);
   fb_word(&fb, FDT_END);
 
-  return finalize_selftest_two_stage(&fb, out, out_cap);
+  return finalize_selftest_fdt(&fb, out, out_cap, out_crc_off);
 }
 
 static void expect_reject(const uint8_t *buf, size_t len, const char *label)
 {
-  decoded_two_stage d;
+  decoded_fdt d;
   char err[256];
-  if (decode_two_stage_dtb(buf, len, &d, err, sizeof(err)))
+  if (decode_platform_dtb(buf, len, &d, err, sizeof(err)))
     {
       free_node(d.root);
       fprintf(stderr, "FAIL: malformed DTB '%s' was unexpectedly accepted\n", label);
@@ -1064,9 +1039,9 @@ static void expect_reject(const uint8_t *buf, size_t len, const char *label)
 static void expect_reject_with(const uint8_t *buf, size_t len,
                                const char *label, const char *expected_err)
 {
-  decoded_two_stage d;
+  decoded_fdt d;
   char err[256];
-  if (decode_two_stage_dtb(buf, len, &d, err, sizeof(err)))
+  if (decode_platform_dtb(buf, len, &d, err, sizeof(err)))
     {
       free_node(d.root);
       fprintf(stderr, "FAIL: malformed DTB '%s' was unexpectedly accepted\n", label);
@@ -1084,23 +1059,25 @@ static int run_selftest(void)
 {
   uint8_t valid[4096];
   uint8_t mutated[4096];
-  size_t len = build_selftest_two_stage(valid, sizeof(valid));
-  decoded_two_stage d;
+  uint32_t crc_off = 0u;
+  size_t len = build_selftest_dtb(valid, sizeof(valid), &crc_off);
+  decoded_fdt d;
   char err[256];
   fdt_builder fb;
   size_t bad_len;
 
-  if (len == 0u || !decode_two_stage_dtb(valid, len, &d, err, sizeof(err)))
+  if (len == 0u || !decode_platform_dtb(valid, len, &d, err, sizeof(err)))
     {
       fprintf(stderr, "FAIL: selftest valid DTB failed: %s\n", err);
       return 1;
     }
 
-  if (d.early.clock_words[0] != UINT32_C(0x11223344) ||
-      d.early.console_words[0] != UINT32_C(0x55667788) ||
+  if (d.fdt_magic != FDT_MAGIC ||
       d.root->child_count != 4u ||
       strcmp(d.root->children[3]->name, "devices") != 0 ||
-      d.root->children[3]->child_count != 2u)
+      d.root->children[3]->child_count != 2u ||
+      find_prop(d.root, "clock-config") != NULL ||
+      find_prop(d.root, "system-clock-hz") != NULL)
     {
       free_node(d.root);
       fprintf(stderr, "FAIL: selftest decoded structure mismatch\n");
@@ -1108,71 +1085,57 @@ static int run_selftest(void)
     }
   free_node(d.root);
 
-  expect_reject(valid, 100u, "truncated below 224B");
+  expect_reject(valid, 24u, "truncated below 40B FDT header");
   expect_reject(valid, len - 4u, "truncated tail");
 
   memcpy(mutated, valid, len);
-  write_le32(mutated + 0x00u, UINT32_C(0xdeadbeef));
-  expect_reject(mutated, len, "bad early magic");
+  write_be32(mutated + 0x00u, UINT32_C(0xdeadbeef));
+  expect_reject(mutated, len, "bad FDT magic");
 
   memcpy(mutated, valid, len);
   mutated[len - 1u] ^= 0x01u;
   expect_reject(mutated, len, "corrupted payload CRC32");
 
   memcpy(mutated, valid, len);
-  write_le32(mutated + 0x14u, 228u);
-  write_le32(mutated + 0x10u, crc32_ieee_two_stage(mutated, (uint32_t)len));
-  expect_reject(mutated, len, "bad fdt_offset");
-
-  memcpy(mutated, valid, len);
-  write_le32(mutated + 0x1Cu, 0x80000000u);
-  write_le32(mutated + 0x10u, crc32_ieee_two_stage(mutated, (uint32_t)len));
-  expect_reject(mutated, len, "unsupported flags");
-
-  memcpy(mutated, valid, len);
-  write_be32(mutated + OS_DTB_EARLY_HEADER_SIZE, UINT32_C(0xbad00000));
-  write_le32(mutated + 0x10u, crc32_ieee_two_stage(mutated, (uint32_t)len));
-  expect_reject(mutated, len, "bad inner FDT magic");
-
-  memcpy(mutated, valid, len);
-  write_be32(mutated + OS_DTB_EARLY_HEADER_SIZE + 0x24u,
-             read_be32(mutated + OS_DTB_EARLY_HEADER_SIZE + 0x24u) - 4u);
-  write_le32(mutated + 0x10u, crc32_ieee_two_stage(mutated, (uint32_t)len));
+  write_be32(mutated + 0x24u, read_be32(mutated + 0x24u) - 4u);
+  write_be32(mutated + crc_off, crc32_ieee_zeroed_slot(mutated, (uint32_t)len, crc_off));
   expect_reject(mutated, len, "missing FDT_END");
 
   /* Overlapping size_dt_struct into dt_strings */
   memcpy(mutated, valid, len);
-  write_be32(mutated + OS_DTB_EARLY_HEADER_SIZE + 0x24u,
-             read_be32(mutated + OS_DTB_EARLY_HEADER_SIZE + 0x24u) + 4u);
-  write_le32(mutated + 0x10u, crc32_ieee_two_stage(mutated, (uint32_t)len));
+  write_be32(mutated + 0x24u, read_be32(mutated + 0x24u) + 4u);
+  write_be32(mutated + crc_off, crc32_ieee_zeroed_slot(mutated, (uint32_t)len, crc_off));
   expect_reject_with(mutated, len, "overlapping size_dt_struct into dt_strings", "overlapping");
 
   /* Trailing word after FDT_END inside dt_struct */
   memset(&fb, 0, sizeof(fb));
   fb_begin(&fb, "");
+  fb_add_root_integrity(&fb);
   fb_end(&fb);
   fb_word(&fb, FDT_END);
   fb_word(&fb, UINT32_C(0xdeadbeef));
-  bad_len = finalize_selftest_two_stage(&fb, mutated, sizeof(mutated));
+  bad_len = finalize_selftest_fdt(&fb, mutated, sizeof(mutated), NULL);
   expect_reject_with(mutated, bad_len, "trailing word after FDT_END", "trailing data");
 
   /* '/' in child node name */
   memset(&fb, 0, sizeof(fb));
   fb_begin(&fb, "");
+  fb_add_root_integrity(&fb);
   fb_begin(&fb, "a/b");
   fb_end(&fb);
   fb_end(&fb);
   fb_word(&fb, FDT_END);
-  bad_len = finalize_selftest_two_stage(&fb, mutated, sizeof(mutated));
+  bad_len = finalize_selftest_fdt(&fb, mutated, sizeof(mutated), NULL);
   expect_reject_with(mutated, bad_len, "slash in child node name", "invalid FDT child node");
 
   /* Empty property name "" */
   memset(&fb, 0, sizeof(fb));
   fb_begin(&fb, "");
+  fb_add_root_integrity(&fb);
   fb_prop_u32(&fb, "", 7u);
   fb_end(&fb);
   fb_word(&fb, FDT_END);
-  bad_len = finalize_selftest_two_stage(&fb, mutated, sizeof(mutated));
+  bad_len = finalize_selftest_fdt(&fb, mutated, sizeof(mutated), NULL);
   expect_reject_with(mutated, bad_len, "empty property name", "invalid FDT_PROP string");
 
   printf("typed_dtb_roundtrip: PASS\n");
@@ -1184,7 +1147,7 @@ int main(int argc, char **argv)
   FILE *fp;
   long file_len;
   uint8_t *buf;
-  decoded_two_stage d;
+  decoded_fdt d;
   char err[256];
 
   if (argc < 2)
@@ -1230,7 +1193,7 @@ int main(int argc, char **argv)
     }
   fclose(fp);
 
-  if (!decode_two_stage_dtb(buf, (size_t)file_len, &d, err, sizeof(err)))
+  if (!decode_platform_dtb(buf, (size_t)file_len, &d, err, sizeof(err)))
     {
       free(buf);
       fprintf(stderr, "DTB validation failed: %s\n", err);

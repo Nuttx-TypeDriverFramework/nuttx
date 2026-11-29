@@ -28,7 +28,7 @@ try
     TestIncludeCollector();
     TestIntelHexWriter();
     TestArtifactStagingAndDeterminism(work.FullName);
-    TestTwoStageDtbWriterValidation();
+    TestPlatformDtbWriterValidation();
     TestUartFamilyConfigClangCompile(repoRoot, work.FullName);
 
     string cliDll = cliDllOverride ?? BuildCliDll(repoRoot, work.FullName);
@@ -259,9 +259,11 @@ static void TestRealBoardDtbRoundtrip(string repoRoot, string workDir, string cl
     var platform = profile.MainPlatform;
 
     byte[] fp = SHA256.HashData(Encoding.UTF8.GetBytes(profile.Fingerprint()));
-    byte[] dtb1 = TwoStageDtbWriter.Write(platform, fp);
-    byte[] dtb2 = TwoStageDtbWriter.Write(platform, fp);
-    Assert(dtb1.SequenceEqual(dtb2), "TwoStageDtbWriter must be byte-deterministic for real H723 board.");
+    byte[] dtb1 = PlatformDtbWriter.Write(platform, fp);
+    byte[] dtb2 = PlatformDtbWriter.Write(platform, fp);
+    Assert(dtb1.SequenceEqual(dtb2), "PlatformDtbWriter must be byte-deterministic for real H723 board.");
+    Assert(BinaryPrimitives.ReadUInt32BigEndian(dtb1.AsSpan(0, 4)) == PlatformDtbWriter.FdtMagic,
+        "PlatformDtbWriter output must begin directly with 0xd00dfeed at byte 0.");
 
     string hex1 = IntelHexWriter.Format(platform.Firmware.Dtb.Address, dtb1);
     string hex2 = IntelHexWriter.Format(platform.Firmware.Dtb.Address, dtb2);
@@ -299,20 +301,20 @@ static void TestMultiDeviceTopologyDtbRoundtrip(string workDir, string cliDll, s
 {
     var clkProvider = new TestProvider("stm32h7_rcc", "<arch/chip/stm32h7_variant.h>", ResourceKind.Clock);
     var dmaProvider = new TestProvider("stm32h7_dma", "<arch/chip/stm32h7_variant.h>", ResourceKind.Dma);
-    var busParent = new TestTopoDevice("spi1", InitLevel.Bus, parent: null, clkProvider, earlyConsoleBlob: BitConverter.GetBytes(0x01020304u));
+    var busParent = new TestTopoDevice("spi1", InitLevel.Bus, parent: null, clkProvider);
     var childDev = new TestTopoDevice("flash0", InitLevel.Bus, parent: busParent, dmaProvider, peerRef: busParent);
 
     byte[] fp = Enumerable.Range(0, 32).Select(i => (byte)(0x30 + i)).ToArray();
     var platform = new TestTopoPlatform(
         "topo-test-board",
         new TestChip(),
-        new TestEarlyClockPlan([0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04]),
+        new TestClockPlan(),
         [childDev, busParent],
         [dmaProvider, clkProvider],
         new Aliases { ["storage"] = "flash0", ["bus"] = "spi1" },
         new Chosen { Console = "spi1" });
 
-    byte[] dtb = TwoStageDtbWriter.Write(platform, fp);
+    byte[] dtb = PlatformDtbWriter.Write(platform, fp);
     string dtbPath = Path.Combine(workDir, "topo-test.dtb");
     File.WriteAllBytes(dtbPath, dtb);
 
@@ -327,6 +329,9 @@ static void VerifyCrossDecoderParity(
     string cliDll,
     string roundtripExe)
 {
+    Assert(BinaryPrimitives.ReadUInt32BigEndian(dtbBytes.AsSpan(0, 4)) == PlatformDtbWriter.FdtMagic,
+        "DTB must begin directly with standard FDT magic 0xd00dfeed at byte 0.");
+
     string directJson = FdtDecoder.DecodeToJson(dtbBytes);
     var (cliRc, cliOut, cliErr) = RunProcess("dotnet", [cliDll, "decode-dtb", dtbPath]);
     Assert(cliRc == 0, $"csconfig decode-dtb failed (rc={cliRc}): {cliErr}");
@@ -341,49 +346,42 @@ static void VerifyCrossDecoderParity(
     var csRoot = csDoc.RootElement;
     var cRoot = cDoc.RootElement;
 
-    // 1. earlyHeader exact parity
-    var csEarly = csRoot.GetProperty("earlyHeader");
-    var cEarly = cRoot.GetProperty("earlyHeader");
-    Assert(csEarly.GetProperty("magic").GetString() == "0x5444534f" &&
-           cEarly.GetProperty("magic").GetString() == "0x5444534f", "Early magic parity failed.");
-    Assert(csEarly.GetProperty("formatVersion").GetUInt32() == cEarly.GetProperty("formatVersion").GetUInt32(), "formatVersion parity failed.");
-    Assert(csEarly.GetProperty("headerSize").GetUInt32() == 224u && cEarly.GetProperty("headerSize").GetUInt32() == 224u, "headerSize parity failed.");
-    Assert(csEarly.GetProperty("totalSize").GetUInt32() == (uint)dtbBytes.Length &&
-           cEarly.GetProperty("totalSize").GetUInt32() == (uint)dtbBytes.Length, "totalSize parity failed.");
-    Assert(csEarly.GetProperty("crc32").GetString() == cEarly.GetProperty("crc32").GetString(), "crc32 parity failed.");
-    Assert(csEarly.GetProperty("fdtOffset").GetUInt32() == 224u && cEarly.GetProperty("fdtOffset").GetUInt32() == 224u, "fdtOffset parity failed.");
-    Assert(csEarly.GetProperty("fdtSize").GetUInt32() == cEarly.GetProperty("fdtSize").GetUInt32(), "fdtSize parity failed.");
-    Assert(csEarly.GetProperty("flags").GetUInt32() == cEarly.GetProperty("flags").GetUInt32(), "flags parity failed.");
-    string expectedFpHex = Convert.ToHexStringLower(expectedFingerprint);
-    Assert(csEarly.GetProperty("firmwareFingerprint").GetString() == expectedFpHex &&
-           cEarly.GetProperty("firmwareFingerprint").GetString() == expectedFpHex, "firmwareFingerprint parity failed.");
+    Assert(!csRoot.TryGetProperty("earlyHeader", out _) && !cRoot.TryGetProperty("earlyHeader", out _),
+        "Standard FDT JSON must not contain earlyHeader.");
 
-    var csClkWords = csEarly.GetProperty("clockWords").EnumerateArray().Select(e => e.GetString()).ToArray();
-    var cClkWords = cEarly.GetProperty("clockWords").EnumerateArray().Select(e => e.GetString()).ToArray();
-    Assert(csClkWords.SequenceEqual(cClkWords), "clockWords parity failed.");
-
-    var csConWords = csEarly.GetProperty("consoleWords").EnumerateArray().Select(e => e.GetString()).ToArray();
-    var cConWords = cEarly.GetProperty("consoleWords").EnumerateArray().Select(e => e.GetString()).ToArray();
-    Assert(csConWords.SequenceEqual(cConWords), "consoleWords parity failed.");
-
-    // 2. Inner FDT header parity
+    // 1. Standard FDT header exact parity
     var csHdr = csRoot.GetProperty("header");
-    var cHdr = cRoot.GetProperty("fdtHeader");
+    var cHdr = cRoot.GetProperty("header");
     foreach (string field in new[] { "magic", "totalSize", "version", "lastCompVersion", "offDtStruct", "sizeDtStruct", "offDtStrings", "sizeDtStrings", "offMemRsvmap" })
     {
         Assert(csHdr.GetProperty(field).ToString() == cHdr.GetProperty(field).ToString(),
             $"FDT header field '{field}' mismatch between C# and C decoders.");
     }
+    Assert(csHdr.GetProperty("magic").GetString() == "0xd00dfeed" &&
+           csHdr.GetProperty("totalSize").GetUInt32() == (uint)dtbBytes.Length,
+        "FDT header magic or totalSize mismatch.");
 
-    // 3. Recursive node & property parity across the entire FDT tree
+    // 2. Recursive node & property parity across the entire FDT tree
     AssertNodeTreeParity(csRoot.GetProperty("root"), cRoot.GetProperty("root"));
 
-    // 4. Semantic parity against original IPlatform
+    // 3. Root integrity & semantic parity against original IPlatform (zero clock data in DTB!)
+    string expectedFpHex = Convert.ToHexStringLower(expectedFingerprint);
+    var csRootProps = csRoot.GetProperty("root").GetProperty("properties");
     var cRootProps = cRoot.GetProperty("root").GetProperty("properties");
+    Assert(!csRootProps.TryGetProperty("clock-config", out _) && !csRootProps.TryGetProperty("system-clock-hz", out _),
+        "Standard FDT must not embed clock-config or system-clock-hz.");
+    Assert(csRootProps.GetProperty("format-version").GetProperty("value").GetUInt32() == PlatformDtbWriter.FormatVersion &&
+           cRootProps.GetProperty("format-version").GetProperty("u32").GetUInt32() == PlatformDtbWriter.FormatVersion,
+        "format-version parity failed.");
+    Assert(csRootProps.GetProperty("firmware-fingerprint").GetProperty("hex").GetString() == expectedFpHex &&
+           cRootProps.GetProperty("firmware-fingerprint").GetProperty("hex").GetString() == expectedFpHex,
+        "firmware-fingerprint parity failed.");
+    Assert(csRootProps.GetProperty("crc32").GetProperty("value").GetUInt32() ==
+           cRootProps.GetProperty("crc32").GetProperty("u32").GetUInt32(),
+        "crc32 parity failed.");
     Assert(cRootProps.GetProperty("board").GetProperty("string").GetString() == platform.BoardName, "C root.board mismatch.");
     Assert(cRootProps.GetProperty("part").GetProperty("string").GetString() == platform.Chip.Name, "C root.part mismatch.");
     Assert(cRootProps.GetProperty("architecture").GetProperty("string").GetString() == platform.Chip.Architecture, "C root.architecture mismatch.");
-    Assert(cRootProps.GetProperty("system-clock-hz").GetProperty("u64").GetUInt64() == platform.Clock.SystemClockHz, "C system-clock-hz mismatch.");
 
     var cNodes = cRoot.GetProperty("root").GetProperty("nodes");
     if (!string.IsNullOrWhiteSpace(platform.Chosen.Console))
@@ -464,35 +462,33 @@ static void VerifyMalformedRejections(byte[] validDtb, string workDir, string cl
 {
     var cases = new List<(string Label, byte[] Bytes)>
     {
-        ("truncated-header", validDtb[..128]),
-        ("raw-fdt-only", validDtb[224..]),
+        ("truncated-header", validDtb[..24]),
+        ("truncated-body", validDtb[..^8]),
     };
 
     byte[] badMagic = (byte[])validDtb.Clone();
-    BinaryPrimitives.WriteUInt32LittleEndian(badMagic.AsSpan(0, 4), 0xBAD00001u);
-    cases.Add(("bad-early-magic", badMagic));
+    BinaryPrimitives.WriteUInt32BigEndian(badMagic.AsSpan(0, 4), 0xBAD00001u);
+    cases.Add(("bad-fdt-magic", badMagic));
 
     byte[] badCrc = (byte[])validDtb.Clone();
     badCrc[^1] ^= 0xFF;
     cases.Add(("bad-crc32", badCrc));
 
     byte[] badTotalSize = (byte[])validDtb.Clone();
-    BinaryPrimitives.WriteUInt32LittleEndian(badTotalSize.AsSpan(12, 4), (uint)validDtb.Length + 4u);
+    BinaryPrimitives.WriteUInt32BigEndian(badTotalSize.AsSpan(4, 4), (uint)validDtb.Length + 4u);
     cases.Add(("total-size-mismatch", badTotalSize));
 
     byte[] overlapStruct = (byte[])validDtb.Clone();
-    uint oldStructSize = BinaryPrimitives.ReadUInt32BigEndian(overlapStruct.AsSpan(224 + 0x24, 4));
-    BinaryPrimitives.WriteUInt32BigEndian(overlapStruct.AsSpan(224 + 0x24, 4), oldStructSize + 4u);
-    BinaryPrimitives.WriteUInt32LittleEndian(overlapStruct.AsSpan(0x10, 4), ComputeTwoStageCrc32(overlapStruct));
+    uint offStruct = BinaryPrimitives.ReadUInt32BigEndian(overlapStruct.AsSpan(0x08, 4));
+    uint oldStructSize = BinaryPrimitives.ReadUInt32BigEndian(overlapStruct.AsSpan(0x24, 4));
+    int crcSlotOff = checked((int)offStruct + 36);
+    BinaryPrimitives.WriteUInt32BigEndian(overlapStruct.AsSpan(0x24, 4), oldStructSize + 4u);
+    BinaryPrimitives.WriteUInt32BigEndian(overlapStruct.AsSpan(crcSlotOff, 4), PlatformDtbWriter.ComputeFdtCrc32(overlapStruct, crcSlotOff));
     cases.Add(("overlapping-struct-into-strings", overlapStruct));
 
-    byte[] fp = new byte[TwoStageDtbWriter.FingerprintSize];
-    cases.Add(("trailing-word-after-fdt-end", TwoStageDtbWriter.WrapRawFdt(
-        BuildCustomRawFdt([1u, 0u, 2u, 9u, 0xDEADBEEFu], []), fp)));
-    cases.Add(("slash-in-child-node-name", TwoStageDtbWriter.WrapRawFdt(
-        BuildCustomRawFdt([1u, 0u, 1u, 0x612F6200u, 2u, 2u, 9u], []), fp)));
-    cases.Add(("empty-prop-name", TwoStageDtbWriter.WrapRawFdt(
-        BuildCustomRawFdt([1u, 0u, 3u, 4u, 0u, 7u, 2u, 9u], [0]), fp)));
+    cases.Add(("trailing-word-after-fdt-end", BuildCustomRawFdt([1u, 0u, 2u, 9u, 0xDEADBEEFu], [])));
+    cases.Add(("slash-in-child-node-name", BuildCustomRawFdt([1u, 0u, 1u, 0x612F6200u, 2u, 2u, 9u], [])));
+    cases.Add(("empty-prop-name", BuildCustomRawFdt([1u, 0u, 3u, 4u, 0u, 7u, 2u, 9u], [0])));
 
     foreach (var (label, bytes) in cases)
     {
@@ -509,25 +505,25 @@ static void VerifyMalformedRejections(byte[] validDtb, string workDir, string cl
     }
 }
 
-static void TestTwoStageDtbWriterValidation()
+static void TestPlatformDtbWriterValidation()
 {
-    byte[] fp = Enumerable.Range(0, TwoStageDtbWriter.FingerprintSize).Select(i => (byte)i).ToArray();
+    byte[] fp = Enumerable.Range(0, PlatformDtbWriter.FingerprintSize).Select(i => (byte)i).ToArray();
     var baseDev = new TestDevice("uart0");
 
     var slashAliasPlatform = new TestTopoPlatform(
         "bad-alias-slash",
         new TestChip(),
-        new TestEarlyClockPlan([]),
+        new TestClockPlan(),
         [baseDev],
         [],
         new Aliases { ["my/alias"] = "uart0" },
         new Chosen());
-    AssertThrows<InvalidDataException>(() => TwoStageDtbWriter.Write(slashAliasPlatform, fp),
-        "TwoStageDtbWriter must reject alias containing '/'.");
+    AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(slashAliasPlatform, fp),
+        "PlatformDtbWriter must reject alias containing '/'.");
 
     try
     {
-        TwoStageDtbWriter.Write(slashAliasPlatform, fp);
+        PlatformDtbWriter.Write(slashAliasPlatform, fp);
         Assert(false, "Expected OSCFG_TOPOLOGY exception for 'my/alias'.");
     }
     catch (InvalidDataException ex)
@@ -539,13 +535,13 @@ static void TestTwoStageDtbWriterValidation()
     var spaceAliasPlatform = new TestTopoPlatform(
         "bad-alias-space",
         new TestChip(),
-        new TestEarlyClockPlan([]),
+        new TestClockPlan(),
         [baseDev],
         [],
         new Aliases { ["my alias"] = "uart0" },
         new Chosen());
-    AssertThrows<InvalidDataException>(() => TwoStageDtbWriter.Write(spaceAliasPlatform, fp),
-        "TwoStageDtbWriter must reject alias containing space.");
+    AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(spaceAliasPlatform, fp),
+        "PlatformDtbWriter must reject alias containing space.");
 
     var badIdentDev = new CustomHwConfigDevice("bad_ident_dev", new CStruct(
         new CType("bad_cfg_t", "<bad.h>"),
@@ -553,13 +549,13 @@ static void TestTwoStageDtbWriterValidation()
     var badIdentPlatform = new TestTopoPlatform(
         "bad-cident",
         new TestChip(),
-        new TestEarlyClockPlan([]),
+        new TestClockPlan(),
         [badIdentDev],
         [],
         new Aliases(),
         new Chosen());
-    AssertThrows<InvalidDataException>(() => TwoStageDtbWriter.Write(badIdentPlatform, fp),
-        "TwoStageDtbWriter must reject invalid CIdent.");
+    AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(badIdentPlatform, fp),
+        "PlatformDtbWriter must reject invalid CIdent.");
 
     var emptyArrayDev = new CustomHwConfigDevice("empty_arr_dev", new CStruct(
         new CType("bad_cfg_t", "<bad.h>"),
@@ -567,13 +563,13 @@ static void TestTwoStageDtbWriterValidation()
     var emptyArrayPlatform = new TestTopoPlatform(
         "empty-carray",
         new TestChip(),
-        new TestEarlyClockPlan([]),
+        new TestClockPlan(),
         [emptyArrayDev],
         [],
         new Aliases(),
         new Chosen());
-    AssertThrows<InvalidDataException>(() => TwoStageDtbWriter.Write(emptyArrayPlatform, fp),
-        "TwoStageDtbWriter must reject empty CArray.");
+    AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(emptyArrayPlatform, fp),
+        "PlatformDtbWriter must reject empty CArray.");
 }
 
 static void TestUartFamilyConfigClangCompile(string repoRoot, string workDir)
@@ -662,19 +658,6 @@ static byte[] BuildCustomRawFdt(uint[] structWords, byte[] stringsBlock)
         BinaryPrimitives.WriteUInt32BigEndian(span.Slice((int)structOff + i * 4, 4), structWords[i]);
     stringsBlock.CopyTo(span[(int)stringsOff..]);
     return fdt;
-}
-
-static uint ComputeTwoStageCrc32(ReadOnlySpan<byte> image)
-{
-    uint crc = 0xFFFFFFFFu;
-    for (int i = 0; i < image.Length; i++)
-    {
-        byte b = (i >= 16 && i < 20) ? (byte)0 : image[i];
-        crc ^= b;
-        for (int bit = 0; bit < 8; bit++)
-            crc = (crc & 1u) != 0 ? (crc >> 1) ^ 0xEDB88320u : (crc >> 1);
-    }
-    return crc ^ 0xFFFFFFFFu;
 }
 
 static byte[] ParseIntelHex(string hexText, uint expectedBaseAddress, int expectedLength)
@@ -800,11 +783,10 @@ sealed class TestChip : IChip
     public IReadOnlyList<IProviderNode> Providers { get; } = [];
 }
 
-sealed class TestEarlyClockPlan(byte[] blob) : IClockPlan
+sealed class TestClockPlan : IClockPlan
 {
     public ulong SystemClockHz => 550_000_000;
     public CValue Config => new CStruct(new CType("test_clk_t", "<test_clk.h>"), [new CField("hz", new CInt(SystemClockHz, CIntKind.U64))]);
-    public byte[]? EncodeEarlyClockBlob() => blob;
     public void Validate(ValidationContext ctx, IChip chip) { }
 }
 
@@ -813,7 +795,6 @@ sealed class TestTopoDevice(
     InitLevel level,
     IDeviceNode? parent,
     IProviderNode provider,
-    byte[]? earlyConsoleBlob = null,
     IDeviceNode? peerRef = null) : IDeviceNode
 {
     private static readonly FamilyRef Fam = new("spi", "OS_SPI", new CType("os_spi_dev", "<spi_s.h>"), new CType("os_spi_cfg_t", "<spi.h>"), "<spi.h>", "<spi_s.h>");
@@ -827,7 +808,6 @@ sealed class TestTopoDevice(
     public SourceRef Source => new("board.cs", name);
     public InitLevel Level => level;
     public IEnumerable<ResourceUse> Resources => [new ResourceUse(provider, new CInt(7, CIntKind.U32), [])];
-    public byte[]? EarlyConsoleBlob => earlyConsoleBlob;
     public CValue HwConfig => new CStruct(Drv.ConfigType,
     [
         new CField("storage", new CRefStorage(buf)),

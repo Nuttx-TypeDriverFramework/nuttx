@@ -489,12 +489,7 @@ public static class BoardTreeLoader
             {
                 string sourceFile = ResolveTypeSource(typeToSource, derivedType, $"devicetree/derived/{derivedType.Name}.cs");
                 CheckNoConfigNameReflection(derivedType, sourceFile);
-                BoardDefinition.ValidateDerivedContract(derivedType, null, new SourceRef(sourceFile, nameof(BoardDefinition.Firmware)));
-                if (HasShadowedFirmwareField(derivedType))
-                {
-                    throw new InvalidDataException(
-                        $"{sourceFile}:{nameof(BoardDefinition.Firmware)} OSCFG_TOPOLOGY: Derived board '{derivedType.Name}' must not shadow {nameof(BoardDefinition.Firmware)}.");
-                }
+                BoardDefinition.ValidateDerivedContract(derivedType, null, new SourceRef(sourceFile, nameof(BoardDefinition)));
                 derivedList.Add((derivedType, sourceFile));
             }
 
@@ -572,19 +567,6 @@ public static class BoardTreeLoader
                     $"{sourceFile}:ConfigName OSCFG_TOPOLOGY: ConfigName member is forbidden in board definitions on '{cur.Name}'.");
             }
         }
-    }
-
-    private static bool HasShadowedFirmwareField(Type boardType)
-    {
-        for (Type? cur = boardType; cur != null && cur != typeof(BoardDefinition) && cur != typeof(object); cur = cur.BaseType)
-        {
-            if (cur.IsGenericType && cur.GetGenericTypeDefinition() == typeof(DerivedBoard<>))
-                break;
-            if (cur.GetField(nameof(BoardDefinition.Firmware),
-                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly) != null)
-                return true;
-        }
-        return false;
     }
 
     private static bool IsDerivedBoardType(Type type)

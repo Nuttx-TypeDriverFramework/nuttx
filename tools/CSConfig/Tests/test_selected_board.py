@@ -132,10 +132,13 @@ internal sealed class NativeRule : Menu
             subprocess.run([str(runtime), "decode-dtb", str(published / "board.dtb"),
                             "--output", str(decoded_file)], env=env, check=True)
             decoded = json.loads(decoded_file.read_text(encoding="utf-8"))
-            self.assertEqual(decoded["earlyHeader"]["magic"], "0x5444534f")
-            self.assertEqual(len(decoded["earlyHeader"]["firmwareFingerprint"]), 64)
-            self.assertNotEqual(decoded["earlyHeader"]["firmwareFingerprint"], "0" * 64)
+            self.assertNotIn("earlyHeader", decoded)
             self.assertEqual(decoded["header"]["magic"], "0xd00dfeed")
+            self.assertNotIn("clock-config", decoded["root"]["properties"])
+            self.assertNotIn("system-clock-hz", decoded["root"]["properties"])
+            self.assertEqual(decoded["root"]["properties"]["format-version"]["value"], 2)
+            self.assertEqual(len(decoded["root"]["properties"]["firmware-fingerprint"]["hex"]), 64)
+            self.assertNotEqual(decoded["root"]["properties"]["firmware-fingerprint"]["hex"], "0" * 64)
             self.assertEqual(decoded["root"]["properties"]["board"]["value"], "lab-h723")
             self.assertIn("lab_uart", decoded["root"]["nodes"]["devices"]["nodes"])
 
@@ -203,7 +206,8 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             [
                 Base.Device("uart0"),
                 Stm32H7Uart.Create("uart2", h7, clk, h7.USART3, h7.PB10, h7.PB11,
-                    UartFamily.Line(9600, UartParity.Even), UartRx.Raw(), useDma: false),
+                    UartFamily.Line(9600, UartParity.Even), UartRx.Raw(),
+                    txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq),
             ];
         }
     }
@@ -274,24 +278,29 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             subprocess.run([str(runtime), "decode-dtb", str(gen / "board.dtb"), "--output", str(decoded_path)],
                            env=env, check=True)
             decoded = json.loads(decoded_path.read_text(encoding="utf-8"))
-            self.assertEqual(decoded["earlyHeader"]["magic"], "0x5444534f")
-            self.assertEqual(len(decoded["earlyHeader"]["firmwareFingerprint"]), 64)
-            self.assertNotEqual(decoded["earlyHeader"]["firmwareFingerprint"], "0" * 64)
+            self.assertNotIn("earlyHeader", decoded)
+            self.assertEqual(decoded["header"]["magic"], "0xd00dfeed")
+            self.assertNotIn("clock-config", decoded["root"]["properties"])
+            self.assertNotIn("system-clock-hz", decoded["root"]["properties"])
+            self.assertEqual(decoded["root"]["properties"]["format-version"]["value"], 2)
+            self.assertEqual(len(decoded["root"]["properties"]["firmware-fingerprint"]["hex"]), 64)
+            self.assertNotEqual(decoded["root"]["properties"]["firmware-fingerprint"]["hex"], "0" * 64)
             self.assertEqual(decoded["root"]["properties"]["board"]["value"], "ics-stm32h723zg")
             self.assertEqual(decoded["root"]["nodes"]["chosen"]["properties"]["console"]["value"], "uart0")
             self.assertEqual(decoded["root"]["nodes"]["aliases"]["properties"]["debug"]["value"], "uart0")
             self.assertEqual(decoded["root"]["nodes"]["aliases"]["properties"]["modbus"]["value"], "uart1")
             devices = decoded["root"]["nodes"]["devices"]["nodes"]
-            self.assertEqual(devices["uart0"]["nodes"]["family-config"]["nodes"]["dma"]["properties"]["use_rx_dma"]["value"], 1)
-            self.assertEqual(devices["uart1"]["nodes"]["family-config"]["nodes"]["dma"]["properties"]["use_rx_dma"]["value"], 1)
+            self.assertEqual(devices["uart0"]["nodes"]["family-config"]["nodes"]["dma"]["properties"]["rx_mode"]["value"], 2)
+            self.assertEqual(devices["uart0"]["nodes"]["family-config"]["nodes"]["dma"]["properties"]["tx_mode"]["value"], 2)
+            self.assertEqual(devices["uart1"]["nodes"]["family-config"]["nodes"]["dma"]["properties"]["rx_mode"]["value"], 2)
 
             # Mutating board.cs updates board.dtb cleanly.
             author = board_pkg / "boards/ics-stm32h723zg/devicetree/board.cs"
             valid = author.read_text(encoding="utf-8")
             author.write_text(
                 valid.replace("rx: H723.PA10", "rx: H723.PB7")
-                .replace("line: UartFamily.Line(115200), rxMode: UartRx.Raw(),\n            useDma: true, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
-                         "line: UartFamily.Line(460800), rxMode: UartRx.Raw(),\n            useDma: true, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3"),
+                .replace("line: UartFamily.Line(115200), rxMode: UartRx.Raw(),\n            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n            rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
+                         "line: UartFamily.Line(460800), rxMode: UartRx.Raw(),\n            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n            rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3"),
                 encoding="utf-8",
             )
             subprocess.run(["cmake", "--build", str(build), "--target", "devicetree"], env=env, check=True)
@@ -305,12 +314,12 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
 
             for replacement, diagnostic in (
                 (('Console = "uart0"', 'Console = "missing_uart"'), "devicetree/board.cs:Chosen OSCFG_TOPOLOGY"),
-                (("line: UartFamily.Line(115200), rxMode: UartRx.Raw(),\n            useDma: true, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
-                  "line: UartFamily.Line(8300000), rxMode: UartRx.Raw(),\n            useDma: true, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3"), "OSCFG_CLOCK_CONFLICT: UART 'uart1' baudrate error for 8300000 bps exceeds 2%"),
-                (("rxMode: UartRx.Raw(),\n            useDma: true, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
-                  "rxMode: UartRx.Delimited(0),\n            useDma: false"), "devicetree/board.cs:Devices OSCFG_CONFIG_MISSING"),
-                (("rxMode: UartRx.Raw(),\n            useDma: true, rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
-                  "rxMode: UartRx.Raw(),\n            useDma: true, rxDma: null, txDma: null"), "devicetree/board.cs:Devices OSCFG_DMA_DOMAIN"),
+                (("line: UartFamily.Line(115200), rxMode: UartRx.Raw(),\n            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n            rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
+                  "line: UartFamily.Line(8300000), rxMode: UartRx.Raw(),\n            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n            rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3"), "OSCFG_CLOCK_CONFLICT: UART 'uart1' baudrate error for 8300000 bps exceeds 2%"),
+                (("rxMode: UartRx.Raw(),\n            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n            rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
+                  "rxMode: UartRx.Delimited(0),\n            txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq"), "devicetree/board.cs:Devices OSCFG_CONFIG_MISSING"),
+                (("rxMode: UartRx.Raw(),\n            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n            rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
+                  "rxMode: UartRx.Raw(),\n            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n            rxDma: null, txDma: null"), "devicetree/board.cs:Devices OSCFG_DMA_DOMAIN"),
                 (('Name => "ics-stm32h723zg";', 'Name => "ics-stm32h723zg"; public string ConfigName => "x";'), "devicetree/board.cs:ConfigName OSCFG_TOPOLOGY: ConfigName branching is forbidden"),
             ):
                 mutated = valid.replace(*replacement)

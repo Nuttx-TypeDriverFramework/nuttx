@@ -36,6 +36,12 @@ public interface IChip
     IReadOnlyDictionary<string, string> Identity { get; }
     IReadOnlyList<MemoryWindow> MemoryWindows { get; }
     IReadOnlyList<IProviderNode> Providers { get; }
+    IReadOnlyList<CObjectDecl> BuildFirmwareObjects(IPlatform mainPlatform, IReadOnlyList<IDeviceNode> firmwareDevices)
+    {
+        if (mainPlatform.Clock.BuildFirmwareObject(firmwareDevices) is { } clkObj)
+            return [clkObj];
+        return [];
+    }
 }
 
 public interface IClockPlan
@@ -43,8 +49,7 @@ public interface IClockPlan
     ulong SystemClockHz { get; }
     CValue Config { get; }
     SourceRef? Source => null;
-    byte[]? EncodeEarlyClockBlob() => null;
-    byte[]? EncodeEarlyClockBlob(IReadOnlyList<IDeviceNode> devices) => EncodeEarlyClockBlob();
+    CObjectDecl? BuildFirmwareObject(IReadOnlyList<IDeviceNode> firmwareDevices) => null;
     void Validate(ValidationContext ctx, IChip chip);
 }
 

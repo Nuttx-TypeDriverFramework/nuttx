@@ -57,7 +57,7 @@ try
     Assert(FirmwareFingerprintEmitter.ComputeHex(multiProfile) == FirmwareFingerprintEmitter.ComputeHex(renamedProfile),
         "Firmware fingerprint must be invariant across board name changes and derived board additions (I39).");
 
-    // 2b. Fixture C: IRQ-only main board + AlsoSupport(useDma: true) + DMA-enabled derived board (1D-SCHEMA-BUG & 1B-Headroom)
+    // 2b. Fixture C: IRQ-only main board + AlsoSupport(TransportMode.Dma) + DMA-enabled derived board (1D-SCHEMA-BUG & 1B-Headroom)
     var irqMainDmaSupBoard = new IrqMainWithDmaSupportTestBoard();
     var dmaDerivedWithSup = new DmaDerivedWithSupportTestBoard();
     var irqMainOnlyProfile = HardwareProfile.From(irqMainDmaSupBoard);
@@ -112,12 +112,15 @@ try
            !multiFwC.Contains("dma_nc_", StringComparison.Ordinal),
         "MultiInstanceUartTestBoard must allocate g_os_uart_devs[5u] and g_os_uart_rx_pool[2560u] with zero dma_nc_ sections.");
 
-    // 2c. ADR-005 §3.1: DriverRef SupportsCpu / SupportsDma included in firmware fingerprint & enforced on AlsoSupport
+    // 2c. ADR-005 §3.1: DriverRef SupportsPoll / SupportsIrq / SupportsDma included in firmware fingerprint & enforced on AlsoSupport
     {
-        var capBothProfile = HardwareProfile.From(new DriverCapFingerprintTestBoard(supportsCpu: true, supportsDma: true));
-        var capDmaOnlyProfile = HardwareProfile.From(new DriverCapFingerprintTestBoard(supportsCpu: false, supportsDma: true));
-        Assert(FirmwareFingerprintEmitter.ComputeHex(capBothProfile) != FirmwareFingerprintEmitter.ComputeHex(capDmaOnlyProfile),
-            "ADR-005 DriverRef(SupportsCpu/SupportsDma) change must alter firmware fingerprint.");
+        var capAllProfile = HardwareProfile.From(new DriverCapFingerprintTestBoard(supportsPoll: true, supportsIrq: true, supportsDma: true));
+        var capNoPollProfile = HardwareProfile.From(new DriverCapFingerprintTestBoard(supportsPoll: false, supportsIrq: true, supportsDma: true));
+        var capDmaOnlyProfile = HardwareProfile.From(new DriverCapFingerprintTestBoard(supportsPoll: false, supportsIrq: false, supportsDma: true));
+        Assert(FirmwareFingerprintEmitter.ComputeHex(capAllProfile) != FirmwareFingerprintEmitter.ComputeHex(capNoPollProfile) &&
+               FirmwareFingerprintEmitter.ComputeHex(capNoPollProfile) != FirmwareFingerprintEmitter.ComputeHex(capDmaOnlyProfile) &&
+               FirmwareFingerprintEmitter.ComputeHex(capAllProfile) != FirmwareFingerprintEmitter.ComputeHex(capDmaOnlyProfile),
+            "ADR-005 DriverRef(SupportsPoll/SupportsIrq/SupportsDma) change must alter firmware fingerprint.");
 
         bool badAlsoRejected = false;
         try
@@ -128,13 +131,25 @@ try
         {
             badAlsoRejected = true;
         }
-        Assert(badAlsoRejected, "AlsoSupport requesting OS_DMA on a SupportsDma=false driver must fail OSCFG_CONFIG_MISSING.");
+        Assert(badAlsoRejected, "AlsoSupport requesting TransportMode.Dma on a SupportsDma=false driver must fail OSCFG_CONFIG_MISSING.");
     }
 
-    // 3. §8.1 Test 2 Positive: arm-none-eabi-gcc -Wall -Wextra -Werror on all 3 fixtures + consumer TU
+    // 2d. Pure Poll + TX-only fixture: zero g_os_uart_rx_pool allocation, zero IRQ/DMA resources, compiles cleanly with arm-none-eabi-gcc
+    var pollOnlyProfile = HardwareProfile.From(new PurePollAndTxOnlyTestBoard());
+    string pollOnlyDir = Path.Combine(work.FullName, "poll-only");
+    PlatformArtifacts.Write(pollOnlyDir, pollOnlyProfile);
+    string pollOnlyFwC = File.ReadAllText(Path.Combine(pollOnlyDir, "generated", "typed", "typed_firmware.c"));
+    Assert(!pollOnlyProfile.RequiresDma &&
+           !pollOnlyFwC.Contains("g_os_uart_rx_pool", StringComparison.Ordinal) &&
+           pollOnlyFwC.Contains("OS_TRANSPORT_POLL", StringComparison.Ordinal) &&
+           pollOnlyFwC.Contains("OS_UART_RX_DISABLED", StringComparison.Ordinal),
+        "PurePollAndTxOnlyTestBoard must not require OS_DMA or emit g_os_uart_rx_pool, and must emit OS_TRANSPORT_POLL / OS_UART_RX_DISABLED.");
+
+    // 3. §8.1 Test 2 Positive: arm-none-eabi-gcc -Wall -Wextra -Werror on all 4 fixtures + consumer TU
     CompileWithArmGcc(armGcc, repoRoot, realHeaderRoot, realDirA, Path.Combine(work.FullName, "obj-real.o"));
     CompileWithArmGcc(armGcc, repoRoot, realHeaderRoot, multiDirA, Path.Combine(work.FullName, "obj-multi.o"));
     CompileWithArmGcc(armGcc, repoRoot, realHeaderRoot, dmaSupDir, Path.Combine(work.FullName, "obj-dma-sup.o"));
+    CompileWithArmGcc(armGcc, repoRoot, realHeaderRoot, pollOnlyDir, Path.Combine(work.FullName, "obj-poll-only.o"));
     CompileConsumerWithArmGcc(armGcc, repoRoot, realHeaderRoot, multiDirA, work.FullName);
 
     // 4. §8.1 Test 2 Negative: deleted-field compilation failures (Gate 4)
@@ -168,6 +183,16 @@ try
         Path.Combine("nuttx", "typed", "dma.h"),
         "  uint32_t tx_max_step_bytes;\n",
         "tx_max_step_bytes");
+    VerifyNegativeDeletedField(
+        armGcc, repoRoot, realHeaderRoot, multiDirA, work.FullName, "neg7-clock-cfg-field",
+        Path.Combine("arch", "chip", "stm32h7_variant.h"),
+        "  uint32_t pll1_n;\n",
+        "pll1_n");
+    VerifyNegativeDeletedField(
+        armGcc, repoRoot, realHeaderRoot, multiDirA, work.FullName, "neg8-early-uart-field",
+        Path.Combine("arch", "chip", "stm32h7_uart_early.h"),
+        "  uint32_t baudrate;\n",
+        "baudrate");
 
     // 4a-extra. §6.1 / §8.3: Direct inclusion of <nuttx/typed/backend/*_storage.h> outside generated/family code MUST fail compile!
     {
@@ -182,7 +207,7 @@ try
     // 4b. FirmwareLayoutEmitter linker checks (arm-none-eabi-ld): _eronly fallback + .data/.ramfunc flash LMA overlap
     VerifyFirmwareLayoutLinkerChecks(armLd, armGcc, Path.Combine(realDirA, "generated", "typed", "firmware_layout.ld"), work.FullName);
 
-    // 5. §8.1 Test 3: Real NuttXTwoStageDtbEmitter roundtrip + HEX + malformed rejections
+    // 5. §8.1 Test 3: Real NuttXDtbEmitter standard FDT roundtrip + HEX + malformed rejections
     VerifyDtbAndHexRoundtrip(realProfile, realProfile.MainPlatform, Path.Combine(realDirA, "generated", "typed", "board.dtb"), Path.Combine(realDirA, "generated", "typed", "board-dtb.hex"), Path.Combine(realDirA, "generated", "typed", "firmware_fingerprint.h"), cliDll, roundtripExe);
     VerifyDtbAndHexRoundtrip(multiProfile, multiProfile.MainPlatform, Path.Combine(multiDirA, "generated", "typed", "board.dtb"), Path.Combine(multiDirA, "generated", "typed", "board-dtb.hex"), Path.Combine(multiDirA, "generated", "typed", "firmware_fingerprint.h"), cliDll, roundtripExe);
     VerifyDtbAndHexRoundtrip(multiProfile, multiProfile.DerivedBoards[0].Platform, Path.Combine(multiDirA, "generated", "typed", "multi-uart-derived.dtb"), Path.Combine(multiDirA, "generated", "typed", "multi-uart-derived-dtb.hex"), Path.Combine(multiDirA, "generated", "typed", "firmware_fingerprint.h"), cliDll, roundtripExe);
@@ -313,7 +338,7 @@ static void VerifyArtifactsAndDeterminism(
     }
 
     string fpH = File.ReadAllText(Path.Combine(genA, "firmware_fingerprint.h"));
-    Assert(fpH.Contains("OS_DTB_FORMAT_VERSION 1u", StringComparison.Ordinal), "Missing OS_DTB_FORMAT_VERSION.");
+    Assert(fpH.Contains("OS_DTB_FORMAT_VERSION 2u", StringComparison.Ordinal), "Missing OS_DTB_FORMAT_VERSION.");
     Assert(fpH.Contains("#define OS_FIRMWARE_FINGERPRINT_BYTES 32u", StringComparison.Ordinal), "Missing OS_FIRMWARE_FINGERPRINT_BYTES.");
     Assert(fpH.Contains("#define OS_FIRMWARE_FINGERPRINT_HEX \"", StringComparison.Ordinal), "Missing OS_FIRMWARE_FINGERPRINT_HEX.");
 
@@ -474,22 +499,29 @@ static void VerifyDtbAndHexRoundtrip(
     var csRoot = csDoc.RootElement;
     var cRoot = cDoc.RootElement;
 
-    var csEarly = csRoot.GetProperty("earlyHeader");
-    var cEarly = cRoot.GetProperty("earlyHeader");
-    Assert(csEarly.GetProperty("magic").GetString() == "0x5444534f" &&
-           cEarly.GetProperty("magic").GetString() == "0x5444534f", "Early magic mismatch.");
-    Assert(csEarly.GetProperty("firmwareFingerprint").GetString() == expectedFpHex &&
-           cEarly.GetProperty("firmwareFingerprint").GetString() == expectedFpHex,
-        "earlyHeader.firmwareFingerprint mismatch against firmware_fingerprint.h.");
-    Assert(csEarly.GetProperty("crc32").GetString() == cEarly.GetProperty("crc32").GetString(), "crc32 parity failed.");
+    Assert(BinaryPrimitives.ReadUInt32BigEndian(dtbBytes.AsSpan(0, 4)) == PlatformDtbWriter.FdtMagic,
+        $"'{dtbPath}' must begin with standard FDT magic 0xd00dfeed at byte 0.");
+    Assert(!csRoot.TryGetProperty("earlyHeader", out _) && !cRoot.TryGetProperty("earlyHeader", out _),
+        "Decoded DTB JSON must not contain earlyHeader.");
 
     var csHdr = csRoot.GetProperty("header");
-    var cHdr = cRoot.GetProperty("fdtHeader");
+    var cHdr = cRoot.GetProperty("header");
     foreach (string field in new[] { "magic", "totalSize", "version", "lastCompVersion", "offDtStruct", "sizeDtStruct", "offDtStrings", "sizeDtStrings", "offMemRsvmap" })
     {
         Assert(csHdr.GetProperty(field).ToString() == cHdr.GetProperty(field).ToString(),
             $"FDT header field '{field}' mismatch.");
     }
+
+    var csRootProps = csRoot.GetProperty("root").GetProperty("properties");
+    var cRootProps = cRoot.GetProperty("root").GetProperty("properties");
+    Assert(!csRootProps.TryGetProperty("clock-config", out _) && !csRootProps.TryGetProperty("system-clock-hz", out _),
+        "Standard FDT must not embed clock-config or system-clock-hz.");
+    Assert(csRootProps.GetProperty("firmware-fingerprint").GetProperty("hex").GetString() == expectedFpHex &&
+           cRootProps.GetProperty("firmware-fingerprint").GetProperty("hex").GetString() == expectedFpHex,
+        "root.firmware-fingerprint mismatch against firmware_fingerprint.h.");
+    Assert(csRootProps.GetProperty("crc32").GetProperty("value").GetUInt32() ==
+           cRootProps.GetProperty("crc32").GetProperty("u32").GetUInt32(),
+        "root.crc32 parity failed.");
 
     AssertNodeTreeParity(csRoot.GetProperty("root"), cRoot.GetProperty("root"));
 
@@ -776,6 +808,61 @@ static void VerifyFirmwareLayoutLinkerChecks(string armLd, string armGcc, string
         }
         INCLUDE "{{layoutInclude}}"
         """, expectPass: false, expectedErr: "Firmware flash image overlaps DTB partition");
+
+    // 5. Archive link order check: libdrivers.a (W os_board_late_hook) vs custom libboard.a (T os_board_late_hook)
+    {
+        string armAr = RequireTool("arm-none-eabi-ar");
+        string armNm = RequireTool("arm-none-eabi-nm");
+        string drvC = Path.Combine(ldDir, "drv_boot.c");
+        string customBoardC = Path.Combine(ldDir, "custom_board_late.c");
+        string dummyBoardC = Path.Combine(ldDir, "dummy_board.c");
+        string bringupC = Path.Combine(ldDir, "bringup.c");
+
+        File.WriteAllText(drvC, """
+            __attribute__((weak)) int os_board_late_hook(void) { return 0; }
+            int board_late_initialize_sim(void) { return os_board_late_hook(); }
+            """, new UTF8Encoding(false));
+        File.WriteAllText(customBoardC, """
+            volatile int g_custom_board_late_marker = 42;
+            int os_board_late_hook(void) { return g_custom_board_late_marker; }
+            """, new UTF8Encoding(false));
+        File.WriteAllText(dummyBoardC, "", new UTF8Encoding(false));
+        File.WriteAllText(bringupC, """
+            int board_late_initialize_sim(void);
+            void _start(void) { (void)board_late_initialize_sim(); }
+            """, new UTF8Encoding(false));
+
+        string drvO = Path.Combine(ldDir, "drv_boot.o");
+        string customO = Path.Combine(ldDir, "custom_board_late.o");
+        string dummyO = Path.Combine(ldDir, "dummy_board.o");
+        string bringupO = Path.Combine(ldDir, "bringup.o");
+        foreach (var (src, obj) in new[] { (drvC, drvO), (customBoardC, customO), (dummyBoardC, dummyO), (bringupC, bringupO) })
+        {
+            var (rc, so, se) = RunProcess(armGcc, ["-c", "-mcpu=cortex-m7", "-mthumb", "-ffunction-sections", "-fdata-sections", "-std=c11", src, "-o", obj]);
+            Assert(rc == 0, $"Compile failed for {src}: {so}\n{se}");
+        }
+
+        string libDrivers = Path.Combine(ldDir, "libdrivers.a");
+        string libBoardEmpty = Path.Combine(ldDir, "libboard_empty.a");
+        string libBoardCustom = Path.Combine(ldDir, "libboard_custom.a");
+        Assert(RunProcess(armAr, ["rcs", libDrivers, drvO]).ExitCode == 0, "ar libdrivers.a failed.");
+        Assert(RunProcess(armAr, ["rcs", libBoardEmpty, dummyO]).ExitCode == 0, "ar libboard_empty.a failed.");
+        Assert(RunProcess(armAr, ["rcs", libBoardCustom, dummyO, customO]).ExitCode == 0, "ar libboard_custom.a failed.");
+
+        string stdElf = Path.Combine(ldDir, "std_board.elf");
+        Assert(RunProcess(armLd, ["--gc-sections", "-e", "_start", "-o", stdElf, bringupO, "--start-group", libDrivers, libBoardEmpty, "--end-group"]).ExitCode == 0,
+            "Linking standard zero-.c libboard_empty.a failed.");
+        var (_, stdNm, _) = RunProcess(armNm, [stdElf]);
+        Assert(stdNm.Contains(" W os_board_late_hook", StringComparison.Ordinal) && !stdNm.Contains("g_custom_board_late_marker", StringComparison.Ordinal),
+            $"Standard zero-.c board link must retain weak W os_board_late_hook:\n{stdNm}");
+
+        string customElf = Path.Combine(ldDir, "custom_board.elf");
+        Assert(RunProcess(armLd, ["--gc-sections", "-e", "_start", "-o", customElf, bringupO, "--whole-archive", libBoardCustom, "--no-whole-archive", "--start-group", libDrivers, libBoardCustom, "--end-group"]).ExitCode == 0,
+            "Linking custom libboard_custom.a failed.");
+        var (_, customNm, _) = RunProcess(armNm, [customElf]);
+        Assert(customNm.Contains(" T os_board_late_hook", StringComparison.Ordinal) && customNm.Contains("g_custom_board_late_marker", StringComparison.Ordinal),
+            $"Custom board link with nuttx_module_native.cmake whole-archive rule must override W os_board_late_hook with T os_board_late_hook:\n{customNm}");
+    }
 }
 
 sealed class MultiInstanceUartTestBoard : BoardDefinition
@@ -799,16 +886,18 @@ sealed class MultiInstanceUartTestBoard : BoardDefinition
     [
         Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
             UartFamily.Line(115200), UartRx.Raw(),
-            useDma: true, rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1),
+            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
+            rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1),
         Stm32H7Uart.Create("uart1", H723, Clk, H723.USART2, H723.PD5, H723.PA3,
             UartFamily.Line(9600, UartParity.Even), UartRx.Delimited(256, UartRxDelimiter.CrLf),
-            useDma: false),
+            txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq),
         Stm32H7Uart.Create("uart2", H723, Clk, H723.USART3, H723.PB10, H723.PB11,
             UartFamily.Line(460800, UartParity.Odd), UartRx.Delimited(512, UartRxDelimiter.Cr),
-            useDma: true, rxDma: H723.DMA1.Stream2, txDma: null),
+            txTransport: TransportMode.Irq, rxTransport: TransportMode.Dma,
+            rxDma: H723.DMA1.Stream2, txDma: null),
         Stm32H7Uart.Create("uart3", H723, Clk, H723.UART4, H723.PD1, H723.PD0,
             UartFamily.Line(115200), UartRx.Raw(),
-            useDma: false)
+            txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
     ];
 
     public override Aliases Aliases => new()
@@ -877,7 +966,8 @@ sealed class IrqMainWithDmaSupportTestBoard : BoardDefinition
     public override IEnumerable<IDeviceNode> Devices =>
     [
         Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-            UartFamily.Line(115200), UartRx.Raw(), useDma: false)
+            UartFamily.Line(115200), UartRx.Raw(),
+            txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
     ];
     public override Aliases Aliases => new() { ["debug"] = "uart0" };
     public override Chosen Chosen => new() { Console = "uart0" };
@@ -886,7 +976,8 @@ sealed class IrqMainWithDmaSupportTestBoard : BoardDefinition
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
         AlsoSupport =
         [
-            UartFamily.Support(Stm32H7UartNode.DriverRef, maxDevices: 1, useDma: true)
+            UartFamily.Support(Stm32H7UartNode.DriverRef, maxDevices: 1,
+                txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma)
         ]
     };
 }
@@ -904,14 +995,15 @@ sealed class DmaDerivedWithSupportTestBoard : DerivedBoard<IrqMainWithDmaSupport
             [
                 Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10,
                     UartFamily.Line(115200), UartRx.Raw(),
-                    useDma: true, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1)
+                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
+                    rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1)
             ];
         }
     }
     public override Aliases Aliases => new() { ["debug"] = "uart0" };
 }
 
-sealed class DriverCapFingerprintTestBoard(bool supportsCpu, bool supportsDma) : BoardDefinition
+sealed class DriverCapFingerprintTestBoard(bool supportsPoll, bool supportsIrq, bool supportsDma) : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
     private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
@@ -924,7 +1016,8 @@ sealed class DriverCapFingerprintTestBoard(bool supportsCpu, bool supportsDma) :
     private readonly DriverRef customDriver = new(
         "cap_fp_uart_driver", "test,cap-fp-uart", "<cap_fp_uart.h>", "CAP_FP_UART", UartFamily.Ref,
         ConfigSchema: new CStruct(new CType("cap_fp_uart_driver_config_t", "<cap_fp_uart.h>"), [new CField("id", new CInt(1, CIntKind.U32))]),
-        SupportsCpu: supportsCpu,
+        SupportsPoll: supportsPoll,
+        SupportsIrq: supportsIrq,
         SupportsDma: supportsDma);
 
     public override string Name => "cap-fp-board";
@@ -933,14 +1026,23 @@ sealed class DriverCapFingerprintTestBoard(bool supportsCpu, bool supportsDma) :
     public override IEnumerable<IDeviceNode> Devices =>
     [
         Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-            UartFamily.Line(115200), UartRx.Raw(), useDma: true, rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1)
+            UartFamily.Line(115200), UartRx.Raw(),
+            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
+            rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1)
     ];
     public override Aliases Aliases => new() { ["debug"] = "uart0" };
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        AlsoSupport = [UartFamily.Support(customDriver, maxDevices: 1, useDma: supportsDma)]
+        AlsoSupport =
+        [
+            UartFamily.Support(
+                customDriver,
+                maxDevices: 1,
+                txTransport: supportsDma ? TransportMode.Dma : (supportsIrq ? TransportMode.Irq : TransportMode.Poll),
+                rxTransport: supportsDma ? TransportMode.Dma : (supportsIrq ? TransportMode.Irq : TransportMode.Poll))
+        ]
     };
 }
 
@@ -955,7 +1057,7 @@ sealed class CpuOnlyDriverBadDmaAlsoSupportTestBoard : BoardDefinition
     });
     private static readonly DriverRef CpuOnlyDriver = new(
         "cpu_only_also_driver", "test,cpu-only-uart", "<cpu_only_uart.h>", "CPU_ONLY_UART", UartFamily.Ref,
-        SupportsCpu: true, SupportsDma: false);
+        SupportsPoll: true, SupportsIrq: true, SupportsDma: false);
 
     public override string Name => "cpu-only-bad-also";
     public override IChip Chip => H723;
@@ -963,13 +1065,43 @@ sealed class CpuOnlyDriverBadDmaAlsoSupportTestBoard : BoardDefinition
     public override IEnumerable<IDeviceNode> Devices =>
     [
         Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-            UartFamily.Line(115200), UartRx.Raw(), useDma: false)
+            UartFamily.Line(115200), UartRx.Raw(),
+            txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
     ];
     public override Aliases Aliases => new() { ["debug"] = "uart0" };
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        AlsoSupport = [UartFamily.Support(CpuOnlyDriver, maxDevices: 1, useDma: true)]
+        AlsoSupport = [UartFamily.Support(CpuOnlyDriver, maxDevices: 1, txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma)]
     };
+}
+
+sealed class PurePollAndTxOnlyTestBoard : BoardDefinition
+{
+    private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
+    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    {
+        HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+        Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
+        CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+    });
+
+    public override string Name => "pure-poll-txonly-board";
+    public override IChip Chip => H723;
+    public override IClockPlan Clock => Clk;
+    public override IEnumerable<IDeviceNode> Devices =>
+    [
+        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
+            UartFamily.Line(115200), UartRx.Raw(),
+            txTransport: TransportMode.Poll, rxTransport: TransportMode.Poll),
+        Stm32H7Uart.Create("uart1", H723, Clk, H723.USART2, H723.PD5, H723.PA3,
+            UartFamily.Line(115200), UartRx.Disabled,
+            txTransport: TransportMode.Poll, rxTransport: TransportMode.Poll),
+        Stm32H7Spi.Create("spi4", H723, Clk, H723.SPI4, H723.PE2, H723.PE5, H723.PE6,
+            maxHz: 20_000_000, transport: TransportMode.Poll)
+    ];
+    public override Aliases Aliases => new() { ["debug"] = "uart0", ["tx_log"] = "uart1" };
+    public override Chosen Chosen => new() { Console = "uart0" };
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
 }

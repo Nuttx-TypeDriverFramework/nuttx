@@ -20,7 +20,7 @@ TestCValueClosednessAndContracts(hardwareRef);
 TestBoardDefinitionAndDerivedImmutability(hardwareRef);
 TestValidationContextAndResourceClaims();
 TestDtbWriterAndFdtDecoderRoundTrip();
-TestTwoStageDtbWriterAndDecoder();
+TestPlatformDtbWriterAndDecoder();
 
 Console.WriteLine("All HardwareContractsChecks passed.");
 return 0;
@@ -88,6 +88,17 @@ static void TestCValueClosednessAndContracts(MetadataReference hardwareRef)
     var driver = new DriverRef("vendor_serial_driver", "vendor,serial-v1", "<vendor_serial.h>", "VENDOR_SERIAL", family);
     Assert(driver.ConfigType == new CType("vendor_serial_driver_config_t", "<vendor_serial.h>"),
         "DriverRef.ConfigType must derive <Symbol>_config_t.");
+    Assert((int)TransportMode.Poll == 0 && (int)TransportMode.Irq == 1 && (int)TransportMode.Dma == 2,
+        "TransportMode enum values must match Poll=0, Irq=1, Dma=2.");
+    Assert(driver.SupportsTransport(TransportMode.Poll) &&
+           driver.SupportsTransport(TransportMode.Irq) &&
+           driver.SupportsTransport(TransportMode.Dma),
+        "Default DriverRef must support Poll, Irq, and Dma.");
+    var irqOnlyDrv = driver with { SupportsPoll = false, SupportsIrq = true, SupportsDma = false };
+    Assert(!irqOnlyDrv.SupportsTransport(TransportMode.Poll) &&
+           irqOnlyDrv.SupportsTransport(TransportMode.Irq) &&
+           !irqOnlyDrv.SupportsTransport(TransportMode.Dma),
+        "DriverRef.SupportsTransport must reflect SupportsPoll/SupportsIrq/SupportsDma.");
 
     var provider = new StubProvider("vendor_clk", "<vendor_clk.h>", ResourceKind.Clock);
     Assert(((IProviderNode)provider).ConfigType == new CType("vendor_clk_config_t", "<vendor_clk.h>"),
@@ -130,6 +141,8 @@ static void TestBoardDefinitionAndDerivedImmutability(MetadataReference hardware
 
     Assert(ReferenceEquals(derived.Firmware, main.Firmware) || derived.Firmware.Dtb.Address == main.Firmware.Dtb.Address,
         "GoodDerivedBoard must inherit Firmware from MainBoard.");
+    Assert(ReferenceEquals(derived.Clock, main.Clock) || derived.Clock.SystemClockHz == main.Clock.SystemClockHz,
+        "GoodDerivedBoard must inherit Clock from MainBoard.");
     Assert(derived.Firmware.Baseline == "configs/sample/baseline", "FirmwareDecl.Baseline mismatch.");
     Assert(derived.Firmware.Dtb.Source is { Member: "get_Firmware" } || derived.Firmware.Dtb.Source is not null,
         "DtbPartition.Flash must capture SourceRef.");
@@ -143,6 +156,10 @@ static void TestBoardDefinitionAndDerivedImmutability(MetadataReference hardware
     Assert(!BoardDefinition.HasShadowedFirmware(typeof(SampleMainBoard)), "MainBoard must not be flagged as shadowed.");
     Assert(!BoardDefinition.HasShadowedFirmware(typeof(GoodDerivedBoard)), "GoodDerivedBoard must not be flagged as shadowed.");
     Assert(BoardDefinition.HasShadowedFirmware(typeof(ShadowDerivedBoard)), "ShadowDerivedBoard must be detected as shadowing Firmware.");
+    Assert(!BoardDefinition.HasShadowedClock(typeof(SampleMainBoard)), "MainBoard Clock must not be flagged as shadowed.");
+    Assert(!BoardDefinition.HasShadowedClock(typeof(GoodDerivedBoard)), "GoodDerivedBoard Clock must not be flagged as shadowed.");
+    Assert(BoardDefinition.HasShadowedClock(typeof(ShadowClockDerivedBoard)), "ShadowClockDerivedBoard must be detected as shadowing Clock.");
+    Assert(BoardDefinition.HasShadowedClock(typeof(ShadowClockFieldDerivedBoard)), "ShadowClockFieldDerivedBoard must be detected as shadowing Clock via field.");
 
     bool ctorThrew = false;
     try
@@ -155,12 +172,28 @@ static void TestBoardDefinitionAndDerivedImmutability(MetadataReference hardware
     }
     Assert(ctorThrew, "Instantiating ShadowDerivedBoard must throw InvalidDataException with OSCFG_TOPOLOGY.");
 
+    bool clkCtorThrew = false;
+    try
+    {
+        _ = new ShadowClockDerivedBoard();
+    }
+    catch (InvalidDataException ex) when (ex.Message.Contains("ShadowClockDerivedBoard:Clock OSCFG_TOPOLOGY:", StringComparison.Ordinal))
+    {
+        clkCtorThrew = true;
+    }
+    Assert(clkCtorThrew, "Instantiating ShadowClockDerivedBoard must throw InvalidDataException with OSCFG_TOPOLOGY.");
+
     var ctx = new ValidationContext();
     BoardDefinition.ValidateDerivedContract(typeof(ShadowDerivedBoard), ctx, new SourceRef("derived.cs", "Firmware"));
     Assert(ctx.HasErrors && ctx.Errors[0].Format().StartsWith("derived.cs:Firmware OSCFG_TOPOLOGY:", StringComparison.Ordinal),
         "ValidateDerivedContract must report OSCFG_TOPOLOGY to ValidationContext.");
 
-    // Roslyn external compile check: attempting `override Firmware` on DerivedBoard<T> must fail with CS0239
+    var clkCtx = new ValidationContext();
+    BoardDefinition.ValidateDerivedContract(typeof(ShadowClockDerivedBoard), clkCtx, new SourceRef("derived.cs", "Clock"));
+    Assert(clkCtx.HasErrors && clkCtx.Errors[0].Format().StartsWith("derived.cs:Clock OSCFG_TOPOLOGY:", StringComparison.Ordinal),
+        "ValidateDerivedContract must report Clock shadowing OSCFG_TOPOLOGY to ValidationContext.");
+
+    // Roslyn external compile check: attempting `override Firmware` or `override Clock` on DerivedBoard<T> must fail with CS0239
     var overrideTree = CSharpSyntaxTree.ParseText(
         """
         using System.Collections.Generic;
@@ -175,6 +208,7 @@ static void TestBoardDefinitionAndDerivedImmutability(MetadataReference hardware
         public sealed class BadOverrideBoard : DerivedBoard<BaseStubBoard>
         {
             public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x2000, 0x1000) };
+            public override IClockPlan Clock => null!;
         }
         """,
         RoslynCompiler.ParseOptions,
@@ -182,8 +216,8 @@ static void TestBoardDefinitionAndDerivedImmutability(MetadataReference hardware
 
     var comp = RoslynCompiler.CreateCompilation("BadOverrideBoardTest", [overrideTree], [hardwareRef]);
     var errors = comp.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error).ToArray();
-    Assert(errors.Any(d => d.Id == "CS0239"),
-        $"Overriding sealed Firmware on DerivedBoard<T> must fail with CS0239, got [{string.Join(", ", errors.Select(d => d.Id))}].");
+    Assert(errors.Count(d => d.Id == "CS0239") == 2,
+        $"Overriding sealed Firmware and Clock on DerivedBoard<T> must both fail with CS0239, got [{string.Join(", ", errors.Select(d => d.Id))}].");
 }
 
 static void TestValidationContextAndResourceClaims()
@@ -291,46 +325,54 @@ static void TestDtbWriterAndFdtDecoderRoundTrip()
     AssertThrows<InvalidDataException>(() => FdtDecoder.DecodeRawFdtToJson(badMagic), "Bad raw FDT magic must throw.");
     byte[] truncatedBody = dtb[..^4];
     AssertThrows<InvalidDataException>(() => FdtDecoder.DecodeRawFdtToJson(truncatedBody), "Truncated raw FDT body must throw.");
-    AssertThrows<InvalidDataException>(() => FdtDecoder.DecodeToJson(dtb), "Raw FDT without early header must be rejected by DecodeToJson.");
+    // Pure raw FDT is valid in DecodeToJson when exact length matches, and rejected when trailing padding bytes exist
+    _ = FdtDecoder.DecodeToJson(dtb);
+    byte[] paddedDtb = dtb.Concat(new byte[4]).ToArray();
+    AssertThrows<InvalidDataException>(() => FdtDecoder.DecodeToJson(paddedDtb), "FDT with trailing bytes must be rejected by DecodeToJson.");
 }
 
-static void TestTwoStageDtbWriterAndDecoder()
+static void TestPlatformDtbWriterAndDecoder()
 {
     var clkProvider = new StubProvider("vendor_clk", "<vendor_clk.h>", ResourceKind.Clock);
-    var busParent = new TopologyDeviceNode("z_bus", InitLevel.Bus, parent: null, earlyConsoleBlob: [0x11, 0x22, 0x33, 0x44], provider: clkProvider);
+    var busParent = new TopologyDeviceNode("z_bus", InitLevel.Bus, parent: null, provider: clkProvider);
     // Lower InitLevel than parent, but must still be sorted AFTER z_bus due to parent-before-child constraint.
-    var childDev = new TopologyDeviceNode("a_child", InitLevel.SocInfra, parent: busParent, earlyConsoleBlob: null, provider: clkProvider, peerRef: busParent);
+    var childDev = new TopologyDeviceNode("a_child", InitLevel.SocInfra, parent: busParent, provider: clkProvider, peerRef: busParent);
 
-    byte[] fingerprint = Enumerable.Range(0, TwoStageDtbWriter.FingerprintSize).Select(i => (byte)(0xB0 + i)).ToArray();
+    byte[] fingerprint = Enumerable.Range(0, PlatformDtbWriter.FingerprintSize).Select(i => (byte)(0xB0 + i)).ToArray();
     var platform = new StubPlatform(
-        "two-stage-board",
+        "standard-fdt-board",
         new StubChip(),
-        new EarlyBlobClockPlan([0x78, 0x56, 0x34, 0x12, 0x01, 0x00, 0x00, 0x00]),
+        new StubClockPlan(),
         [childDev, busParent],
         [clkProvider],
         new Aliases { ["log"] = "z_bus", ["flash"] = "a_child" },
         new Chosen { Console = "z_bus" });
 
-    byte[] twoStage = TwoStageDtbWriter.Write(platform, fingerprint);
-    byte[] twoStageAgain = TwoStageDtbWriter.Write(platform, fingerprint);
-    Assert(twoStage.SequenceEqual(twoStageAgain), "TwoStageDtbWriter output must be byte-identical across runs.");
+    byte[] dtb = PlatformDtbWriter.Write(platform, fingerprint);
+    byte[] dtbAgain = PlatformDtbWriter.Write(platform, fingerprint);
+    Assert(dtb.SequenceEqual(dtbAgain), "PlatformDtbWriter output must be byte-identical across runs.");
+    Assert(BinaryPrimitives.ReadUInt32BigEndian(dtb.AsSpan(0, 4)) == PlatformDtbWriter.FdtMagic,
+        "PlatformDtbWriter output must begin directly with 0xd00dfeed at byte 0.");
 
-    string json = FdtDecoder.DecodeToJson(twoStage);
+    string json = FdtDecoder.DecodeToJson(dtb);
     using var doc = JsonDocument.Parse(json);
     var root = doc.RootElement;
-    var early = root.GetProperty("earlyHeader");
-    Assert(early.GetProperty("magic").GetString() == "0x5444534f", "Early header magic mismatch.");
-    Assert(early.GetProperty("formatVersion").GetUInt32() == 1u, "Early header version mismatch.");
-    Assert(early.GetProperty("headerSize").GetUInt32() == 224u, "Early header size mismatch.");
-    Assert(early.GetProperty("fdtOffset").GetUInt32() == 224u, "Early header fdtOffset mismatch.");
-    Assert(early.GetProperty("totalSize").GetUInt32() == (uint)twoStage.Length, "Early header totalSize mismatch.");
-    Assert(early.GetProperty("hasEarlyClock").GetBoolean(), "hasEarlyClock must be true.");
-    Assert(early.GetProperty("hasEarlyConsole").GetBoolean(), "hasEarlyConsole must be true.");
-    Assert(early.GetProperty("firmwareFingerprint").GetString() == Convert.ToHexStringLower(fingerprint), "Fingerprint mismatch.");
-    Assert(early.GetProperty("clockWords")[0].GetString() == "0x12345678", "Early clock word 0 mismatch.");
-    Assert(early.GetProperty("consoleWords")[0].GetString() == "0x44332211", "Early console word 0 mismatch.");
+    Assert(!root.TryGetProperty("earlyHeader", out _), "Standard FDT JSON must not contain earlyHeader.");
+    var hdr = root.GetProperty("header");
+    Assert(hdr.GetProperty("magic").GetString() == "0xd00dfeed", "FDT header magic mismatch.");
+    Assert(hdr.GetProperty("totalSize").GetUInt32() == (uint)dtb.Length, "FDT header totalSize mismatch.");
 
     var fdtRoot = root.GetProperty("root");
+    var rootProps = fdtRoot.GetProperty("properties");
+    Assert(!rootProps.TryGetProperty("clock-config", out _) && !rootProps.TryGetProperty("system-clock-hz", out _),
+        "Standard FDT must not embed clock-config or system-clock-hz.");
+    Assert(rootProps.GetProperty("format-version").GetProperty("value").GetUInt32() == PlatformDtbWriter.FormatVersion,
+        "Root format-version mismatch.");
+    Assert(rootProps.GetProperty("crc32").GetProperty("type").GetString() == "u32",
+        "Root crc32 must decode as u32.");
+    Assert(rootProps.GetProperty("firmware-fingerprint").GetProperty("hex").GetString() == Convert.ToHexStringLower(fingerprint),
+        "Root firmware-fingerprint mismatch.");
+
     var chosenProps = fdtRoot.GetProperty("nodes").GetProperty("chosen").GetProperty("properties");
     Assert(chosenProps.GetProperty("console").GetProperty("value").GetString() == "z_bus", "chosen.console mismatch.");
     uint busPhandle = chosenProps.GetProperty("console-phandle").GetProperty("value").GetUInt32();
@@ -359,12 +401,12 @@ static void TestTwoStageDtbWriterAndDecoder()
     Assert(storageNode.GetProperty("align").GetProperty("value").GetUInt32() == 32u, "CRefStorage align mismatch.");
     Assert(storageNode.GetProperty("memory-domain").GetProperty("value").GetString() == "D2_SRAM", "CRefStorage memory-domain mismatch.");
 
-    // Malformed two-stage rejections
-    AssertThrows<InvalidDataException>(() => FdtDecoder.DecodeToJson(twoStage.AsSpan(0, 200)), "Truncated early header must throw.");
-    byte[] badEarlyMagic = twoStage.ToArray();
-    badEarlyMagic[0] = 0x00;
-    AssertThrows<InvalidDataException>(() => FdtDecoder.DecodeToJson(badEarlyMagic), "Bad early magic must throw.");
-    byte[] badCrc = twoStage.ToArray();
+    // Malformed FDT rejections
+    AssertThrows<InvalidDataException>(() => FdtDecoder.DecodeToJson(dtb.AsSpan(0, 24)), "Truncated FDT header must throw.");
+    byte[] badMagic = dtb.ToArray();
+    badMagic[0] = 0x00;
+    AssertThrows<InvalidDataException>(() => FdtDecoder.DecodeToJson(badMagic), "Bad FDT magic must throw.");
+    byte[] badCrc = dtb.ToArray();
     badCrc[^1] ^= 0xFF;
     AssertThrows<InvalidDataException>(() => FdtDecoder.DecodeToJson(badCrc), "Corrupted CRC32 must throw.");
 
@@ -374,15 +416,11 @@ static void TestTwoStageDtbWriterAndDecoder()
     cycA.MutableParent = cycB;
     cycB.MutableParent = cycA;
     var cycPlatform = new StubPlatform("cyc", new StubChip(), new StubClockPlan(), [cycA, cycB], [clkProvider], new Aliases(), new Chosen());
-    AssertThrows<InvalidDataException>(() => TwoStageDtbWriter.Write(cycPlatform, fingerprint), "Cycle in device parents must throw OSCFG_TOPOLOGY.");
+    AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(cycPlatform, fingerprint), "Cycle in device parents must throw OSCFG_TOPOLOGY.");
 
-    var orphan = new TopologyDeviceNode("orphan", InitLevel.Bus, parent: busParent, earlyConsoleBlob: null, provider: clkProvider);
+    var orphan = new TopologyDeviceNode("orphan", InitLevel.Bus, parent: busParent, provider: clkProvider);
     var missingParentPlatform = new StubPlatform("missing-p", new StubChip(), new StubClockPlan(), [orphan], [clkProvider], new Aliases(), new Chosen());
-    AssertThrows<InvalidDataException>(() => TwoStageDtbWriter.Write(missingParentPlatform, fingerprint), "Missing parent must throw OSCFG_TOPOLOGY.");
-
-    // Oversized early blobs
-    var bigClkPlatform = new StubPlatform("big-clk", new StubChip(), new EarlyBlobClockPlan(new byte[97]), [], [clkProvider], new Aliases(), new Chosen());
-    AssertThrows<InvalidDataException>(() => TwoStageDtbWriter.Write(bigClkPlatform, fingerprint), "Early clock > 96B must throw.");
+    AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(missingParentPlatform, fingerprint), "Missing parent must throw OSCFG_TOPOLOGY.");
 }
 
 static void AssertThrows<TException>(Action action, string message) where TException : Exception
@@ -484,19 +522,22 @@ sealed class ShadowDerivedBoard : DerivedBoard<SampleMainBoard>
     public new FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080F0000, 16 * 1024) };
 }
 
-sealed class EarlyBlobClockPlan(byte[] blob) : IClockPlan
+sealed class ShadowClockDerivedBoard : DerivedBoard<SampleMainBoard>
 {
-    public ulong SystemClockHz => 120_000_000;
-    public CValue Config => new CInt(SystemClockHz, CIntKind.U32);
-    public byte[]? EncodeEarlyClockBlob() => blob;
-    public void Validate(ValidationContext ctx, IChip chip) { }
+    public new IClockPlan Clock => new StubClockPlan();
+}
+
+sealed class ShadowClockFieldDerivedBoard : DerivedBoard<SampleMainBoard>
+{
+#pragma warning disable CS0414
+    public new readonly IClockPlan Clock = new StubClockPlan();
+#pragma warning restore CS0414
 }
 
 sealed class TopologyDeviceNode(
     string name,
     InitLevel level,
     IDeviceNode? parent,
-    byte[]? earlyConsoleBlob,
     IProviderNode provider,
     IDeviceNode? peerRef = null) : IDeviceNode
 {
@@ -524,7 +565,6 @@ sealed class TopologyDeviceNode(
     public SourceRef Source => new("board.cs", name);
     public InitLevel Level => level;
     public IEnumerable<ResourceUse> Resources => [new ResourceUse(provider, new CInt(1, CIntKind.U32), [])];
-    public byte[]? EarlyConsoleBlob => earlyConsoleBlob;
     public CValue HwConfig => new CStruct(
         SerialDriver.ConfigType,
         [

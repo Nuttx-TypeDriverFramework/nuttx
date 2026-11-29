@@ -30,7 +30,7 @@ public sealed class NuttXFirmwareGenerator : IFirmwareGenerator
             ? Directory.GetFiles(outputDir).OrderBy(Path.GetFileName, StringComparer.Ordinal).ToArray()
             : [];
 
-        return new FirmwareGenerationResult(outputDir, "Two-Stage DTB + Typed C11 (typed_firmware.c, board.dtb)", files);
+        return new FirmwareGenerationResult(outputDir, "Standard FDT DTB + Typed C11 (typed_firmware.c, board.dtb)", files);
     }
 
     public void Invalidate(IWorkspaceSession workspace)

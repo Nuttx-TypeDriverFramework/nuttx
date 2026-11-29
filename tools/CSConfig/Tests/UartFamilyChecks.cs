@@ -64,9 +64,9 @@ static void TestUartFamilyRefAndPackageContract()
            raw.RingBytes == UartRx.DefaultRingBytes,
         "UartRx.Raw mismatch.");
 
-    var txOnly = UartRx.Raw(ringBytes: 0);
-    Assert(txOnly.Kind == UartRxKind.Raw && txOnly.RingBytes == 0,
-        "UartRx.Raw(ringBytes: 0) TX-only mismatch.");
+    var txOnly = UartRx.Disabled;
+    Assert(txOnly.Kind == UartRxKind.Disabled && txOnly.RingBytes == 0,
+        "UartRx.Disabled TX-only mismatch.");
 
     var delim = UartRx.Delimited(256, delimiter: UartRxDelimiter.CrLf);
     Assert(delim.Kind == UartRxKind.Delimited &&
@@ -80,16 +80,23 @@ static void TestUartFamilyRefAndPackageContract()
         "UartRx.Delimited(>512) must align default RingBytes up to 32B cache line.");
 
     var uartDriver = new DriverRef("stub_uart_driver", "stub,uart", "<stub_uart.h>", "STUB_UART", UartFamily.Ref);
-    var supDma = UartFamily.Support(uartDriver, maxDevices: 2, useDma: true);
+    var supDma = UartFamily.Support(uartDriver, maxDevices: 2, txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma);
     Assert(supDma.Driver == uartDriver &&
            supDma.MaxDevices == 2 &&
            supDma.Budgets is not null &&
            supDma.Budgets[UartFamily.RxBytesBudgetKey] == 1024u &&
            supDma.ExtraConfigSymbols is ["OS_DMA"],
-        "UartFamily.Support(useDma: true) mismatch.");
+        "UartFamily.Support(Dma) mismatch.");
 
-    var supCpu = UartFamily.Support(uartDriver, maxDevices: 1, useDma: false);
-    Assert(supCpu.ExtraConfigSymbols is null, "UartFamily.Support(useDma: false) must not add OS_DMA.");
+    var supIrq = UartFamily.Support(uartDriver, maxDevices: 1, txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq);
+    Assert(supIrq.ExtraConfigSymbols is null &&
+           supIrq.Budgets![UartFamily.RxBytesBudgetKey] == 512u,
+        "UartFamily.Support(Irq) must not add OS_DMA and must budget 512 rxBytes.");
+
+    var supPoll = UartFamily.Support(uartDriver, maxDevices: 2, txTransport: TransportMode.Poll, rxTransport: TransportMode.Poll);
+    Assert(supPoll.ExtraConfigSymbols is null &&
+           supPoll.Budgets![UartFamily.RxBytesBudgetKey] == 0u,
+        "UartFamily.Support(Poll RX) must reserve 0 rxBytes by default.");
 
     var otherFamily = new FamilyRef(
         "spi", "OS_SPI",
@@ -106,7 +113,8 @@ static void TestUartNodeBaseFamilyConfigAndDmaCaps()
         "uart0",
         UartFamily.Line(115200),
         UartRx.Raw(),
-        useDma: true,
+        txTransport: TransportMode.Dma,
+        rxTransport: TransportMode.Dma,
         txDmaMasterId: 1,
         rxDmaMasterId: 0,
         txAlignBytes: 4,
@@ -142,11 +150,11 @@ static void TestUartNodeBaseFamilyConfigAndDmaCaps()
     Assert(dmaStruct is not null && dmaStruct.Type == FamilyDmaCaps.CStructType,
         "dma field must be CStruct of os_family_dma_caps.");
     var dmaFields = dmaStruct!.Fields.ToDictionary(f => f.Name, f => f.Value, StringComparer.Ordinal);
-    Assert(dmaFields["use_tx_dma"] is CBool { Value: true }, "use_tx_dma mismatch.");
+    Assert(dmaFields["tx_mode"] is CIdent { Name: "OS_TRANSPORT_DMA", NumericValue: 2 }, "tx_mode mismatch.");
     Assert(dmaFields["tx_master_id"] is CInt { Value: 1 }, "tx_master_id mismatch.");
     Assert(dmaFields["tx_align_bytes"] is CInt { Value: 4 }, "tx_align_bytes mismatch.");
     Assert(dmaFields["tx_max_step_bytes"] is CInt { Value: 65535 }, "tx_max_step_bytes mismatch.");
-    Assert(dmaFields["use_rx_dma"] is CBool { Value: true }, "use_rx_dma mismatch.");
+    Assert(dmaFields["rx_mode"] is CIdent { Name: "OS_TRANSPORT_DMA", NumericValue: 2 }, "rx_mode mismatch.");
     Assert(dmaFields["rx_master_id"] is CInt { Value: 0 }, "rx_master_id mismatch.");
     Assert(dmaFields["rx_align_bytes"] is CInt { Value: 2 }, "rx_align_bytes mismatch.");
     Assert(dmaFields["rx_max_step_bytes"] is CInt { Value: 32768 }, "rx_max_step_bytes mismatch.");
@@ -157,26 +165,42 @@ static void TestUartNodeBaseFamilyConfigAndDmaCaps()
     Assert(delimFields["delimiter"] is CIdent { Name: "OS_UART_DELIMITER_CRLF", NumericValue: 3 }, "Delimited delimiter mismatch.");
     Assert(delimFields["max_packet_bytes"] is CInt { Value: 256 }, "Delimited max_packet_bytes mismatch.");
     var delimDmaFields = ((CStruct)delimFields["dma"]).Fields.ToDictionary(f => f.Name, f => f.Value, StringComparer.Ordinal);
-    Assert(delimDmaFields["use_tx_dma"] is CBool { Value: false } &&
-           delimDmaFields["use_rx_dma"] is CBool { Value: false },
-        "CPU-mode UART must emit use_tx_dma=false and use_rx_dma=false.");
+    Assert(delimDmaFields["tx_mode"] is CIdent { Name: "OS_TRANSPORT_IRQ", NumericValue: 1 } &&
+           delimDmaFields["rx_mode"] is CIdent { Name: "OS_TRANSPORT_IRQ", NumericValue: 1 },
+        "IRQ-mode UART must emit tx_mode=OS_TRANSPORT_IRQ and rx_mode=OS_TRANSPORT_IRQ.");
 
     var txOnlyNode = new StubUartNode(
         "uart_tx_only",
         UartFamily.Line(115200),
-        UartRx.Raw(ringBytes: 0),
-        useDma: true,
+        UartRx.Disabled,
+        txTransport: TransportMode.Dma,
+        rxTransport: TransportMode.Poll,
         txDmaMasterId: 0,
-        rxDmaMasterId: 1,
         windows: StubUartNode.DefaultWindows);
-    Assert(!txOnlyNode.Storage.Any(), "TX-only UART (ringBytes=0) must request zero RX ring storage.");
+    Assert(!txOnlyNode.Storage.Any(), "TX-only UART (UartRx.Disabled) must request zero RX ring storage.");
     var txOnlyFields = ((CStruct)txOnlyNode.FamilyConfig).Fields.ToDictionary(f => f.Name, f => f.Value, StringComparer.Ordinal);
-    Assert(txOnlyFields["rx_ring"] is CNull && txOnlyFields["rx_ring_bytes"] is CInt { Value: 0 },
-        "TX-only UART must emit rx_ring=CNull and rx_ring_bytes=0.");
+    Assert(txOnlyFields["rx_mode"] is CIdent { Name: "OS_UART_RX_DISABLED", NumericValue: 2 } &&
+           txOnlyFields["rx_ring"] is CNull &&
+           txOnlyFields["rx_ring_bytes"] is CInt { Value: 0 },
+        "TX-only UART must emit rx_mode=OS_UART_RX_DISABLED, rx_ring=CNull, and rx_ring_bytes=0.");
     var txOnlyDma = ((CStruct)txOnlyFields["dma"]).Fields.ToDictionary(f => f.Name, f => f.Value, StringComparer.Ordinal);
-    Assert(txOnlyDma["use_tx_dma"] is CBool { Value: true } &&
-           txOnlyDma["use_rx_dma"] is CBool { Value: false },
-        "TX-only UART must disable use_rx_dma when RingBytes == 0.");
+    Assert(txOnlyDma["tx_mode"] is CIdent { Name: "OS_TRANSPORT_DMA", NumericValue: 2 } &&
+           txOnlyDma["rx_mode"] is CIdent { Name: "OS_TRANSPORT_POLL", NumericValue: 0 },
+        "TX-only UART must emit tx_mode=OS_TRANSPORT_DMA and rx_mode=OS_TRANSPORT_POLL.");
+
+    var pollRxNode = new StubUartNode(
+        "uart_poll_rx",
+        UartFamily.Line(115200),
+        UartRx.Raw(),
+        txTransport: TransportMode.Poll,
+        rxTransport: TransportMode.Poll);
+    Assert(!pollRxNode.Storage.Any() && pollRxNode.EffectiveRxRingBytes == 0u,
+        "Poll RX UART must request zero RX ring storage.");
+    var pollRxFields = ((CStruct)pollRxNode.FamilyConfig).Fields.ToDictionary(f => f.Name, f => f.Value, StringComparer.Ordinal);
+    Assert(pollRxFields["rx_mode"] is CIdent { Name: "OS_UART_RX_RAW", NumericValue: 0 } &&
+           pollRxFields["rx_ring"] is CNull &&
+           pollRxFields["rx_ring_bytes"] is CInt { Value: 0 },
+        "Poll RX UART must keep OS_UART_RX_RAW while emitting rx_ring=CNull and rx_ring_bytes=0.");
 }
 
 static void TestLineAndDelimitedValidationMatrix()
@@ -207,7 +231,13 @@ static void TestLineAndDelimitedValidationMatrix()
     AssertError(new StubUartNode("uart_bad_kind", UartFamily.Line(115200), new UartRxMode((UartRxKind)99)), "OSCFG_CONFIG_MISSING:");
     AssertError(new StubUartNode("uart_raw_delim", UartFamily.Line(9600), new UartRxMode(UartRxKind.Raw, 0, UartRxDelimiter.Lf)), "OSCFG_CONFIG_MISSING:");
     AssertError(new StubUartNode("uart_raw_maxpkt", UartFamily.Line(9600), new UartRxMode(UartRxKind.Raw, 64, UartRxDelimiter.None)), "OSCFG_CONFIG_MISSING:");
-    AssertValid(new StubUartNode("uart_tx_only_ok", UartFamily.Line(115200), UartRx.Raw(ringBytes: 0)));
+    AssertValid(new StubUartNode("uart_tx_only_ok", UartFamily.Line(115200), UartRx.Disabled));
+    AssertValid(new StubUartNode("uart_poll_delim_ok", UartFamily.Line(115200), UartRx.Delimited(64, UartRxDelimiter.CrLf),
+        txTransport: TransportMode.Poll, rxTransport: TransportMode.Poll));
+    AssertError(new StubUartNode("uart_poll_explicit_ring", UartFamily.Line(115200), UartRx.Raw(ringBytes: 256),
+        txTransport: TransportMode.Poll, rxTransport: TransportMode.Poll), "OSCFG_CONFIG_MISSING:");
+    AssertError(new StubUartNode("uart_irq_zero_ring", UartFamily.Line(115200), UartRx.Raw(ringBytes: 0),
+        txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq), "OSCFG_CONFIG_MISSING:");
     AssertError(new StubUartNode("uart_unaligned_ring", UartFamily.Line(115200), UartRx.Raw(ringBytes: 500)), "OSCFG_DMA_DOMAIN:");
     AssertError(new StubUartNode("uart_delim_small_ring", UartFamily.Line(115200), UartRx.Delimited(512, UartRxDelimiter.Lf, ringBytes: 256)), "OSCFG_CONFIG_MISSING:");
     AssertError(new StubUartNode("uart_delim_txonly", UartFamily.Line(115200), UartRx.Delimited(256, UartRxDelimiter.Lf, ringBytes: 0)), "OSCFG_CONFIG_MISSING:");
@@ -217,25 +247,39 @@ static void TestDmaDirectionMasterReachabilityAndDriverCaps()
 {
     var windows = StubUartNode.DefaultWindows;
 
-    // Pass: full-duplex DMA and asymmetric RX-only / TX-only DMA when driver supports both CPU & DMA
+    // Pass: full-duplex DMA and asymmetric RX-only / TX-only / Poll+Dma combinations
     AssertValid(new StubUartNode("u_full", UartFamily.Line(115200), UartRx.Raw(),
-        useDma: true, txDmaMasterId: 0, rxDmaMasterId: 1, windows: windows));
+        txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
+        txDmaMasterId: 0, rxDmaMasterId: 1, windows: windows));
     AssertValid(new StubUartNode("u_rx_only", UartFamily.Line(115200), UartRx.Raw(),
-        useDma: true, txDmaMasterId: null, rxDmaMasterId: 2, windows: windows));
+        txTransport: TransportMode.Irq, rxTransport: TransportMode.Dma,
+        txDmaMasterId: null, rxDmaMasterId: 2, windows: windows));
     AssertValid(new StubUartNode("u_tx_only", UartFamily.Line(115200), UartRx.Raw(),
-        useDma: true, txDmaMasterId: 0, rxDmaMasterId: null, windows: windows));
+        txTransport: TransportMode.Dma, rxTransport: TransportMode.Poll,
+        txDmaMasterId: 0, rxDmaMasterId: null, windows: windows));
 
-    // Fail: useDma=true with neither TX nor RX master bound
+    // Fail: TransportMode.Dma without master bound, or Poll/Irq with stray DMA master bound
     AssertError(new StubUartNode("u_no_masters", UartFamily.Line(115200), UartRx.Raw(),
-        useDma: true, txDmaMasterId: null, rxDmaMasterId: null, windows: windows),
+        txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
+        txDmaMasterId: null, rxDmaMasterId: null, windows: windows),
         "OSCFG_DMA_DOMAIN:");
+    AssertError(new StubUartNode("u_stray_tx_dma", UartFamily.Line(115200), UartRx.Raw(),
+        txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq,
+        txDmaMasterId: 0, windows: windows),
+        "OSCFG_CONFIG_MISSING:");
+    AssertError(new StubUartNode("u_stray_rx_dma", UartFamily.Line(115200), UartRx.Raw(),
+        txTransport: TransportMode.Poll, rxTransport: TransportMode.Poll,
+        rxDmaMasterId: 0, windows: windows),
+        "OSCFG_CONFIG_MISSING:");
 
     // Fail: master 5 cannot reach any ReadWrite window in DefaultWindows (masks are 0, 0b0011, 0b0100)
     AssertError(new StubUartNode("u_unreach_rx", UartFamily.Line(115200), UartRx.Raw(),
-        useDma: true, txDmaMasterId: 0, rxDmaMasterId: 5, windows: windows),
+        txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
+        txDmaMasterId: 0, rxDmaMasterId: 5, windows: windows),
         "OSCFG_DMA_DOMAIN:");
     AssertError(new StubUartNode("u_unreach_tx", UartFamily.Line(115200), UartRx.Raw(),
-        useDma: true, txDmaMasterId: 5, rxDmaMasterId: 0, windows: windows),
+        txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
+        txDmaMasterId: 5, rxDmaMasterId: 0, windows: windows),
         "OSCFG_DMA_DOMAIN:");
 
     // Fail: master >= 64 and non-power-of-two alignments
@@ -246,14 +290,17 @@ static void TestDmaDirectionMasterReachabilityAndDriverCaps()
     foreach (uint oobMaster in new uint[] { 64, 65, uint.MaxValue })
     {
         AssertError(new StubUartNode("u_oob", UartFamily.Line(115200), UartRx.Raw(),
-            useDma: true, rxDmaMasterId: oobMaster, windows: allMaskWin),
+            txTransport: TransportMode.Irq, rxTransport: TransportMode.Dma,
+            rxDmaMasterId: oobMaster, windows: allMaskWin),
             "OSCFG_DMA_DOMAIN:");
     }
     AssertError(new StubUartNode("u_align0", UartFamily.Line(115200), UartRx.Raw(),
-        useDma: true, rxDmaMasterId: 0, rxAlignBytes: 0, windows: allMaskWin),
+        txTransport: TransportMode.Irq, rxTransport: TransportMode.Dma,
+        rxDmaMasterId: 0, rxAlignBytes: 0, windows: allMaskWin),
         "OSCFG_DMA_DOMAIN:");
     AssertError(new StubUartNode("u_align3", UartFamily.Line(115200), UartRx.Raw(),
-        useDma: true, txDmaMasterId: 0, txAlignBytes: 3, windows: allMaskWin),
+        txTransport: TransportMode.Dma, rxTransport: TransportMode.Irq,
+        txDmaMasterId: 0, txAlignBytes: 3, windows: allMaskWin),
         "OSCFG_DMA_DOMAIN:");
 
     // 64-bit boundary master bits 0, 31, 32, 63
@@ -264,29 +311,46 @@ static void TestDmaDirectionMasterReachabilityAndDriverCaps()
             new MemoryWindow("SRAM", 0x30000000, 0x30000000, 64 * 1024, 1UL << (int)bit, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 32)
         };
         AssertValid(new StubUartNode("u_bit_ok", UartFamily.Line(115200), UartRx.Raw(),
-            useDma: true, txDmaMasterId: bit, rxDmaMasterId: bit, windows: singleWin));
+            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
+            txDmaMasterId: bit, rxDmaMasterId: bit, windows: singleWin));
     }
 
-    // ADR-005 §3.1: DriverRef SupportsCpu / SupportsDma enforcement
-    var cpuOnlyDriver = new DriverRef(
-        "cpu_only_uart_driver", "stub,cpu-uart", "<cpu_uart.h>", "CPU_UART", UartFamily.Ref,
-        SupportsCpu: true, SupportsDma: false);
+    // ADR-005 §3.1: DriverRef SupportsPoll / SupportsIrq / SupportsDma three-tier enforcement
+    var irqOnlyDriver = new DriverRef(
+        "irq_only_uart_driver", "stub,irq-uart", "<irq_uart.h>", "IRQ_UART", UartFamily.Ref,
+        SupportsPoll: false, SupportsIrq: true, SupportsDma: false);
     var dmaOnlyDriver = new DriverRef(
         "dma_only_uart_driver", "stub,dma-uart", "<dma_uart.h>", "DMA_UART", UartFamily.Ref,
-        SupportsCpu: false, SupportsDma: true);
+        SupportsPoll: false, SupportsIrq: false, SupportsDma: true);
+    var pollOnlyDriver = new DriverRef(
+        "poll_only_uart_driver", "stub,poll-uart", "<poll_uart.h>", "POLL_UART", UartFamily.Ref,
+        SupportsPoll: true, SupportsIrq: false, SupportsDma: false);
 
-    AssertValid(new StubUartNode("u_cpu_ok", UartFamily.Line(115200), UartRx.Raw(), useDma: false, driverOverride: cpuOnlyDriver));
-    AssertError(new StubUartNode("u_cpu_bad_dma", UartFamily.Line(115200), UartRx.Raw(),
-        useDma: true, rxDmaMasterId: 0, windows: windows, driverOverride: cpuOnlyDriver),
+    AssertValid(new StubUartNode("u_irq_ok", UartFamily.Line(115200), UartRx.Raw(),
+        txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq, driverOverride: irqOnlyDriver));
+    AssertError(new StubUartNode("u_irq_bad_dma", UartFamily.Line(115200), UartRx.Raw(),
+        txTransport: TransportMode.Irq, rxTransport: TransportMode.Dma,
+        rxDmaMasterId: 0, windows: windows, driverOverride: irqOnlyDriver),
+        "OSCFG_CONFIG_MISSING:");
+    AssertError(new StubUartNode("u_irq_bad_poll", UartFamily.Line(115200), UartRx.Raw(),
+        txTransport: TransportMode.Poll, rxTransport: TransportMode.Irq, driverOverride: irqOnlyDriver),
+        "OSCFG_CONFIG_MISSING:");
+
+    AssertValid(new StubUartNode("u_poll_ok", UartFamily.Line(115200), UartRx.Raw(),
+        txTransport: TransportMode.Poll, rxTransport: TransportMode.Poll, driverOverride: pollOnlyDriver));
+    AssertError(new StubUartNode("u_poll_bad_irq", UartFamily.Line(115200), UartRx.Raw(),
+        txTransport: TransportMode.Irq, rxTransport: TransportMode.Poll, driverOverride: pollOnlyDriver),
         "OSCFG_CONFIG_MISSING:");
 
     AssertValid(new StubUartNode("u_dma_ok", UartFamily.Line(115200), UartRx.Raw(),
-        useDma: true, txDmaMasterId: 0, rxDmaMasterId: 0, windows: windows, driverOverride: dmaOnlyDriver));
-    AssertError(new StubUartNode("u_dma_bad_cpu", UartFamily.Line(115200), UartRx.Raw(),
-        useDma: false, driverOverride: dmaOnlyDriver),
+        txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
+        txDmaMasterId: 0, rxDmaMasterId: 0, windows: windows, driverOverride: dmaOnlyDriver));
+    AssertError(new StubUartNode("u_dma_bad_irq", UartFamily.Line(115200), UartRx.Raw(),
+        txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq, driverOverride: dmaOnlyDriver),
         "OSCFG_CONFIG_MISSING:");
-    AssertError(new StubUartNode("u_dma_half_cpu", UartFamily.Line(115200), UartRx.Raw(),
-        useDma: true, txDmaMasterId: null, rxDmaMasterId: 0, windows: windows, driverOverride: dmaOnlyDriver),
+    AssertError(new StubUartNode("u_dma_half_irq", UartFamily.Line(115200), UartRx.Raw(),
+        txTransport: TransportMode.Irq, rxTransport: TransportMode.Dma,
+        txDmaMasterId: null, rxDmaMasterId: 0, windows: windows, driverOverride: dmaOnlyDriver),
         "OSCFG_CONFIG_MISSING:");
 }
 
@@ -296,7 +360,8 @@ static void TestCapacityAggregationAndDerivedBoardSubset()
 
     var mainDevices = new IDeviceNode[]
     {
-        new StubUartNode("uart0", UartFamily.Line(115200), UartRx.Raw(), useDma: true, txDmaMasterId: 0, rxDmaMasterId: 0),
+        new StubUartNode("uart0", UartFamily.Line(115200), UartRx.Raw(),
+            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, txDmaMasterId: 0, rxDmaMasterId: 0),
         new StubUartNode("uart1", UartFamily.Line(9600), UartRx.Raw())
     };
 
@@ -380,6 +445,12 @@ static void TestCapacityAggregationAndDerivedBoardSubset()
     Assert(unalignedRxCtx.Errors.Any(e => e.Category == "OSCFG_DMA_DOMAIN"),
         "Unaligned Firmware.Capacity rxBytes must emit OSCFG_DMA_DOMAIN.");
 
+    var unalignedSupportDriver = new DriverRef("sup_uart_drv", "stub,sup-uart", "<stub_uart.h>", "STUB_UART", UartFamily.Ref);
+    var unalignedSupportCtx = new ValidationContext();
+    pkg.MergeCapacity(mainDevices, [UartFamily.Support(unalignedSupportDriver, rxBytes: 500)], [], unalignedSupportCtx);
+    Assert(unalignedSupportCtx.Errors.Any(e => e.Category == "OSCFG_DMA_DOMAIN"),
+        "Unaligned Firmware.AlsoSupport rxBytes must emit OSCFG_DMA_DOMAIN.");
+
     var unknownKeyCtx = new ValidationContext();
     pkg.MergeCapacity([], [], [new FamilyCapacity(UartFamily.Ref, new Dictionary<string, uint> { ["bogusKey"] = 1024 })], unknownKeyCtx);
     Assert(unknownKeyCtx.Errors.Any(e => e.Category == "OSCFG_CONFIG_MISSING"),
@@ -398,9 +469,9 @@ static void TestCapacityAggregationAndDerivedBoardSubset()
            pools[1].MemoryDomain is null,
         "BuildStoragePools must emit g_os_uart_devs and _Alignas(64) g_os_uart_rx_pool in normal Cacheable SRAM.");
 
-    // TX-only firmware (rxBytes=0) omits g_os_uart_rx_pool cleanly
+    // TX-only / Poll RX firmware (rxBytes=0) omits g_os_uart_rx_pool cleanly
     var txOnlyCap = new Dictionary<string, uint> { ["devices"] = 1, ["rxBytes"] = 0 };
-    var txOnlyPools = pkg.BuildStoragePools(txOnlyCap, [new StubUartNode("u_tx", UartFamily.Line(115200), UartRx.Raw(ringBytes: 0))]);
+    var txOnlyPools = pkg.BuildStoragePools(txOnlyCap, [new StubUartNode("u_tx", UartFamily.Line(115200), UartRx.Disabled)]);
     Assert(txOnlyPools.Count == 1 && txOnlyPools[0].Symbol == "g_os_uart_devs",
         "TX-only firmware (rxBytes=0) must omit g_os_uart_rx_pool.");
 }
@@ -447,7 +518,8 @@ sealed class StubUartNode : UartNodeBase
         string name,
         UartLineConfig line,
         UartRxMode rxMode,
-        bool useDma = false,
+        TransportMode txTransport = TransportMode.Irq,
+        TransportMode rxTransport = TransportMode.Irq,
         uint? txDmaMasterId = null,
         uint? rxDmaMasterId = null,
         ushort txAlignBytes = 1,
@@ -457,7 +529,7 @@ sealed class StubUartNode : UartNodeBase
         IReadOnlyList<MemoryWindow>? windows = null,
         DriverRef? driverOverride = null,
         SourceRef? source = null)
-        : base(name, line, rxMode, useDma, source ?? new SourceRef("stub_board.cs", name))
+        : base(name, line, rxMode, txTransport, rxTransport, source ?? new SourceRef("stub_board.cs", name))
     {
         this.driver = driverOverride ?? StubDriver;
         this.windows = windows ?? DefaultWindows;

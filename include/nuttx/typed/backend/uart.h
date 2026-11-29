@@ -15,7 +15,8 @@ extern "C" {
 typedef enum os_uart_rx_mode
 {
   OS_UART_RX_RAW       = 0u,
-  OS_UART_RX_DELIMITED = 1u
+  OS_UART_RX_DELIMITED = 1u,
+  OS_UART_RX_DISABLED  = 2u
 } os_uart_rx_mode;
 
 typedef enum os_uart_delimiter
@@ -46,8 +47,14 @@ typedef struct os_uart_backend_ops
                          const os_uart_line *line,
                          os_uart_line *actual);
 
-  /* TX primitives: either side may be NULL when unsupported */
-  os_result (*tx_cpu)(os_uart_backend *hw,
+  /* TX three-tier primitives: unused transport slots may be NULL */
+  os_result (*tx_poll)(os_uart_backend *hw,
+                       const uint8_t *buf,
+                       uint32_t len,
+                       os_deadline deadline,
+                       const volatile bool *abort_flag,
+                       uint32_t *out_sent);
+  os_result (*tx_irq)(os_uart_backend *hw,
                       const uint8_t *buf,
                       uint32_t len);
   os_result (*tx_dma)(os_uart_backend *hw,
@@ -56,10 +63,16 @@ typedef struct os_uart_backend_ops
                       bool is_last_chunk);
   uint32_t (*tx_abort)(os_uart_backend *hw);
 
-  /* RX primitives: either side may be NULL when unsupported */
-  os_result (*rx_start_cpu)(os_uart_backend *hw);
+  /* RX three-tier primitives: unused transport slots may be NULL */
+  os_result (*rx_poll)(os_uart_backend *hw,
+                       uint8_t *buf,
+                       uint32_t cap,
+                       os_deadline deadline,
+                       const volatile bool *abort_flag,
+                       os_uart_rx_info *out);
+  os_result (*rx_start_irq)(os_uart_backend *hw);
   os_result (*rx_start_dma)(os_uart_backend *hw,
-                            uintptr_t aligned_ring_addr,
+                            uintptr_t ring_dma_addr,
                             uint32_t ring_bytes);
   uint32_t (*rx_write_index)(os_uart_backend *hw);
   os_result (*rx_stop)(os_uart_backend *hw);

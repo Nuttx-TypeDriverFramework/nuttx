@@ -1,5 +1,5 @@
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
-#include "drivers/typed/core/internal.h"
+#include <drivers/typed/core/internal.h>
 
 #include <nuttx/typed/backend/uart.h>
 #include <nuttx/typed/backend/uart_storage.h>
@@ -97,10 +97,48 @@ static int g_irq_active_count;
 static uint32_t g_probe_order[8];
 static uint32_t g_probe_count;
 static bool g_fail_uart_probe;
+static bool g_fail_child_probe;
 static struct mock_bus_hw_cfg g_captured_bus_cfg;
 static struct mock_child_hw_cfg g_captured_child_cfg;
 static struct mock_uart_hw_cfg g_captured_uart_cfg;
 static struct mock_dma_cfg g_captured_uart_dma;
+
+typedef enum lifecycle_event
+{
+  LC_NONE = 0u,
+  LC_MEMORY_INIT,
+  LC_MEMORY_SYNC,
+  LC_PROBE_BUS_30,
+  LC_PROBE_UART_30,
+  LC_PROBE_CHILD_40,
+  LC_CONSOLE_HANDOFF,
+  LC_EARLY_RETIRE,
+  LC_BOARD_LATE_HOOK
+} lifecycle_event;
+
+static lifecycle_event g_lifecycle_events[16];
+static uint32_t g_lifecycle_count;
+static bool g_trace_lifecycle;
+static bool g_memory_windows_active;
+static uint32_t g_synced_window_count;
+static bool g_fail_memory_init;
+static uint32_t g_reject_sync_window_count;
+static bool g_fail_console_handoff;
+static bool g_fail_board_late_hook;
+static bool g_early_retired;
+static int g_early_retire_clk_snapshot;
+static bool g_stage0_early_claim_simulated;
+static bool g_stage0_early_held;
+static bool g_emergency_console_alive;
+static os_uart g_lifecycle_console_uart;
+
+static void record_lc(lifecycle_event ev)
+{
+  if (g_trace_lifecycle && g_lifecycle_count < 16u)
+    {
+      g_lifecycle_events[g_lifecycle_count++] = ev;
+    }
+}
 
 static os_result mock_clk_en(const struct mock_clk_cfg *cfg)
 {
@@ -116,6 +154,10 @@ static os_result mock_clk_dis(const struct mock_clk_cfg *cfg)
 {
   (void)cfg;
   g_clk_active_count--;
+  if (g_stage0_early_claim_simulated && g_clk_active_count <= 0)
+    {
+      g_emergency_console_alive = false;
+    }
   return OS_RESULT_OK;
 }
 
@@ -212,10 +254,37 @@ OS_DMA_PROVIDER(g_mock_dma_prov, struct mock_dma_cfg,
 static os_result noop_uart_cfg(os_uart_backend *hw, const os_uart_line *l, os_uart_line *a)
 {
   (void)hw;
+  if (g_stage0_early_claim_simulated && g_stage0_early_held)
+    {
+      g_stage0_early_held = false;
+      g_clk_active_count--;
+      if (g_clk_active_count <= 0)
+        {
+          g_emergency_console_alive = false;
+        }
+    }
   *a = *l;
   return OS_RESULT_OK;
 }
-static os_result noop_uart_rx_start_cpu(os_uart_backend *hw)
+static os_result noop_uart_rx_poll(os_uart_backend *hw,
+                                   uint8_t *b,
+                                   uint32_t c,
+                                   os_deadline d,
+                                   const volatile bool *af,
+                                   os_uart_rx_info *o)
+{
+  (void)hw;
+  (void)b;
+  (void)c;
+  (void)d;
+  (void)af;
+  if (o != NULL)
+    {
+      memset(o, 0, sizeof(*o));
+    }
+  return (os_result){ OS_TIMEOUT, OS_DOMAIN_UART, 0u, 0u };
+}
+static os_result noop_uart_rx_start_irq(os_uart_backend *hw)
 {
   (void)hw;
   return OS_RESULT_OK;
@@ -237,7 +306,24 @@ static os_result noop_uart_rx_stop(os_uart_backend *hw)
   (void)hw;
   return OS_RESULT_OK;
 }
-static os_result noop_uart_tx_cpu(os_uart_backend *hw, const uint8_t *b, uint32_t l)
+static os_result noop_uart_tx_poll(os_uart_backend *hw,
+                                   const uint8_t *b,
+                                   uint32_t l,
+                                   os_deadline d,
+                                   const volatile bool *af,
+                                   uint32_t *s)
+{
+  (void)hw;
+  (void)b;
+  (void)d;
+  (void)af;
+  if (s != NULL)
+    {
+      *s = l;
+    }
+  return OS_RESULT_OK;
+}
+static os_result noop_uart_tx_irq(os_uart_backend *hw, const uint8_t *b, uint32_t l)
 {
   (void)hw;
   (void)b;
@@ -266,10 +352,12 @@ static os_result noop_uart_shutdown(os_uart_backend *hw)
 static const os_uart_backend_ops g_noop_uart_ops =
 {
   .configure = noop_uart_cfg,
-  .tx_cpu = noop_uart_tx_cpu,
+  .tx_poll = noop_uart_tx_poll,
+  .tx_irq = noop_uart_tx_irq,
   .tx_dma = noop_uart_tx_dma,
   .tx_abort = noop_uart_tx_abort,
-  .rx_start_cpu = noop_uart_rx_start_cpu,
+  .rx_poll = noop_uart_rx_poll,
+  .rx_start_irq = noop_uart_rx_start_irq,
   .rx_start_dma = noop_uart_rx_start_dma,
   .rx_write_index = noop_uart_rx_widx,
   .rx_stop = noop_uart_rx_stop,
@@ -281,26 +369,40 @@ static os_uart_backend g_noop_uart_hw = { .ops = &g_noop_uart_ops };
 static os_result probe_bus(const os_device_desc *dev, const struct mock_bus_hw_cfg *cfg)
 {
   (void)dev;
+  if (g_trace_lifecycle && !g_memory_windows_active)
+    {
+      return (os_result){ OS_INVALID_CONTEXT, OS_DOMAIN_MEMORY, 0u, 0u };
+    }
   g_captured_bus_cfg = *cfg;
   if (g_probe_count < 8u)
     {
       g_probe_order[g_probe_count++] = 1u;
     }
+  record_lc(LC_PROBE_BUS_30);
   return OS_RESULT_OK;
 }
 OS_DRIVER(g_mock_bus_drv, struct mock_bus_hw_cfg, probe_bus);
 
 static os_result probe_child(const os_device_desc *dev, const struct mock_child_hw_cfg *cfg)
 {
+  if (g_trace_lifecycle && !g_memory_windows_active)
+    {
+      return (os_result){ OS_INVALID_CONTEXT, OS_DOMAIN_MEMORY, 0u, 0u };
+    }
   if (dev->parent == NULL || dev->parent->state != OS_DEVICE_STATE_READY)
     {
       return (os_result){ OS_DEPENDENCY_FAILED, OS_DOMAIN_PLATFORM, 0u, 0u };
+    }
+  if (g_fail_child_probe)
+    {
+      return (os_result){ OS_IO_ERROR, OS_DOMAIN_STORAGE, 0u, 0u };
     }
   g_captured_child_cfg = *cfg;
   if (g_probe_count < 8u)
     {
       g_probe_order[g_probe_count++] = 2u;
     }
+  record_lc(LC_PROBE_CHILD_40);
   return OS_RESULT_OK;
 }
 OS_DRIVER(g_mock_child_drv, struct mock_child_hw_cfg, probe_child);
@@ -308,6 +410,10 @@ OS_DRIVER(g_mock_child_drv, struct mock_child_hw_cfg, probe_child);
 static os_result probe_uart(const os_device_desc *dev, const struct mock_uart_hw_cfg *cfg)
 {
   os_dma_token tok;
+  if (g_trace_lifecycle && !g_memory_windows_active)
+    {
+      return (os_result){ OS_INVALID_CONTEXT, OS_DOMAIN_MEMORY, 0u, 0u };
+    }
   if (g_fail_uart_probe)
     {
       return (os_result){ OS_IO_ERROR, OS_DOMAIN_UART, 0u, 0u };
@@ -330,6 +436,7 @@ static os_result probe_uart(const os_device_desc *dev, const struct mock_uart_hw
     {
       g_probe_order[g_probe_count++] = 3u;
     }
+  record_lc(LC_PROBE_UART_30);
   return OS_RESULT_OK;
 }
 OS_DRIVER(g_mock_uart_drv, struct mock_uart_hw_cfg, probe_uart);
@@ -401,11 +508,11 @@ static const os_dtb_field_desc g_uart_line_fields[] =
 
 static const os_dtb_field_desc g_family_dma_caps_fields[] =
 {
-  { "use_tx_dma", OS_DTB_FIELD_BOOL, offsetof(os_family_dma_caps, use_tx_dma), sizeof(bool), NULL, 0u, 0u, 0u },
+  { "tx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_mode), sizeof(uint8_t), NULL, 0u, 0u, 0u },
   { "tx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_master_id), sizeof(uint8_t), NULL, 0u, 0u, 0u },
   { "tx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, tx_align_bytes), sizeof(uint16_t), NULL, 0u, 0u, 0u },
   { "tx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, tx_max_step_bytes), sizeof(uint32_t), NULL, 0u, 0u, 0u },
-  { "use_rx_dma", OS_DTB_FIELD_BOOL, offsetof(os_family_dma_caps, use_rx_dma), sizeof(bool), NULL, 0u, 0u, 0u },
+  { "rx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_mode), sizeof(uint8_t), NULL, 0u, 0u, 0u },
   { "rx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_master_id), sizeof(uint8_t), NULL, 0u, 0u, 0u },
   { "rx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, rx_align_bytes), sizeof(uint16_t), NULL, 0u, 0u, 0u },
   { "rx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, rx_max_step_bytes), sizeof(uint32_t), NULL, 0u, 0u, 0u }
@@ -527,15 +634,9 @@ typedef struct fdt_buf
   size_t slen;
   uint8_t str[1024];
   size_t str_len;
+  uint32_t crc_sblk_off;
+  uint32_t fp_sblk_off;
 } fdt_buf;
-
-static void write_le32(uint8_t *p, uint32_t v)
-{
-  p[0] = (uint8_t)(v & 0xFFu);
-  p[1] = (uint8_t)((v >> 8) & 0xFFu);
-  p[2] = (uint8_t)((v >> 16) & 0xFFu);
-  p[3] = (uint8_t)((v >> 24) & 0xFFu);
-}
 
 static void write_be32(uint8_t *p, uint32_t v)
 {
@@ -614,28 +715,35 @@ static void fb_prop_u64(fdt_buf *fb, const char *name, uint64_t v)
   fb_w32(fb, (uint32_t)(v & 0xFFFFFFFFu));
 }
 
-static void fb_prop_str(fdt_buf *fb, const char *name, const char *s)
+static void fb_prop_bytes(fdt_buf *fb, const char *name,
+                          const uint8_t *data, size_t len)
 {
   uint32_t noff = fb_str_off(fb, name);
-  size_t sl = strlen(s) + 1u;
   fb_w32(fb, FDT_PROP);
-  fb_w32(fb, (uint32_t)sl);
+  fb_w32(fb, (uint32_t)len);
   fb_w32(fb, noff);
-  memcpy(fb->sblk + fb->slen, s, sl);
-  fb->slen += sl;
+  memcpy(fb->sblk + fb->slen, data, len);
+  fb->slen += len;
   while ((fb->slen & 3u) != 0u)
     {
       fb->sblk[fb->slen++] = 0u;
     }
 }
 
-static uint32_t crc32_ieee(const uint8_t *blob, uint32_t total_size)
+static void fb_prop_str(fdt_buf *fb, const char *name, const char *s)
+{
+  fb_prop_bytes(fb, name, (const uint8_t *)s, strlen(s) + 1u);
+}
+
+static uint32_t crc32_ieee_slot(const uint8_t *blob,
+                                uint32_t total_size,
+                                uint32_t crc_off)
 {
   uint32_t crc = UINT32_C(0xFFFFFFFF);
   uint32_t i;
   for (i = 0u; i < total_size; i++)
     {
-      uint8_t b = (i >= 16u && i < 20u) ? 0u : blob[i];
+      uint8_t b = (i >= crc_off && i < crc_off + 4u) ? 0u : blob[i];
       int bit;
       crc ^= (uint32_t)b;
       for (bit = 0; bit < 8; bit++)
@@ -646,48 +754,48 @@ static uint32_t crc32_ieee(const uint8_t *blob, uint32_t total_size)
   return crc ^ UINT32_C(0xFFFFFFFF);
 }
 
-static uint32_t wrap_two_stage(const fdt_buf *fb,
-                               const uint8_t fp[OS_DTB_FINGERPRINT_BYTES],
-                               uint8_t *out,
-                               size_t out_cap)
+static uint32_t finalize_fdt(const fdt_buf *fb,
+                             uint8_t *out,
+                             size_t out_cap,
+                             uint32_t *out_crc_off,
+                             uint32_t *out_fp_off)
 {
   uint32_t rsv_off = 40u;
   uint32_t struct_off = 56u;
   uint32_t strings_off = struct_off + (uint32_t)fb->slen;
   uint32_t fdt_size = strings_off + (uint32_t)fb->str_len;
-  uint32_t total = OS_DTB_EARLY_HEADER_SIZE + fdt_size;
+  uint32_t crc_off = struct_off + fb->crc_sblk_off;
+  uint32_t fp_off = struct_off + fb->fp_sblk_off;
 
-  if (total > out_cap)
+  if (fdt_size > out_cap)
     {
       return 0u;
     }
 
-  memset(out, 0, total);
-  write_le32(out + 0x00u, OS_DTB_EARLY_MAGIC);
-  write_le32(out + 0x04u, OS_DTB_FORMAT_VERSION);
-  write_le32(out + 0x08u, OS_DTB_EARLY_HEADER_SIZE);
-  write_le32(out + 0x0Cu, total);
-  write_le32(out + 0x10u, 0u);
-  write_le32(out + 0x14u, OS_DTB_EARLY_HEADER_SIZE);
-  write_le32(out + 0x18u, fdt_size);
-  write_le32(out + 0x1Cu, OS_DTB_FLAG_EARLY_CLOCK | OS_DTB_FLAG_EARLY_CONSOLE);
-  memcpy(out + 0x20u, fp, OS_DTB_FINGERPRINT_BYTES);
+  memset(out, 0, fdt_size);
+  write_be32(out + 0x00u, FDT_MAGIC);
+  write_be32(out + 0x04u, fdt_size);
+  write_be32(out + 0x08u, struct_off);
+  write_be32(out + 0x0Cu, strings_off);
+  write_be32(out + 0x10u, rsv_off);
+  write_be32(out + 0x14u, 17u);
+  write_be32(out + 0x18u, 16u);
+  write_be32(out + 0x1Cu, 0u);
+  write_be32(out + 0x20u, (uint32_t)fb->str_len);
+  write_be32(out + 0x24u, (uint32_t)fb->slen);
+  memcpy(out + struct_off, fb->sblk, fb->slen);
+  memcpy(out + strings_off, fb->str, fb->str_len);
 
-  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x00u, FDT_MAGIC);
-  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x04u, fdt_size);
-  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x08u, struct_off);
-  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x0Cu, strings_off);
-  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x10u, rsv_off);
-  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x14u, 17u);
-  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x18u, 16u);
-  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x1Cu, 0u);
-  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x20u, (uint32_t)fb->str_len);
-  write_be32(out + OS_DTB_EARLY_HEADER_SIZE + 0x24u, (uint32_t)fb->slen);
-  memcpy(out + OS_DTB_EARLY_HEADER_SIZE + struct_off, fb->sblk, fb->slen);
-  memcpy(out + OS_DTB_EARLY_HEADER_SIZE + strings_off, fb->str, fb->str_len);
-
-  write_le32(out + 0x10u, crc32_ieee(out, total));
-  return total;
+  write_be32(out + crc_off, crc32_ieee_slot(out, fdt_size, crc_off));
+  if (out_crc_off != NULL)
+    {
+      *out_crc_off = crc_off;
+    }
+  if (out_fp_off != NULL)
+    {
+      *out_fp_off = fp_off;
+    }
+  return fdt_size;
 }
 
 typedef struct dtb_mut_opts
@@ -701,10 +809,14 @@ typedef struct dtb_mut_opts
   bool conflict_spi_uart_dma;
   bool emit_external_mem_windows;
   bool overlap_mem_windows;
+  bool non_uart_console;
   bool tx_only_uart;
   uint32_t storage_bytes;
   uint32_t extra_devices;
 } dtb_mut_opts;
+
+static uint32_t g_last_crc_off;
+static uint32_t g_last_fp_off;
 
 static uint32_t build_test_dtb(const dtb_mut_opts *opt, uint8_t *out, size_t cap)
 {
@@ -714,8 +826,12 @@ static uint32_t build_test_dtb(const dtb_mut_opts *opt, uint8_t *out, size_t cap
 
   memset(&fb, 0, sizeof(fb));
   fb_begin(&fb, "");
+  fb_prop_u32(&fb, "format-version", OS_DTB_FORMAT_VERSION);
+  fb.crc_sblk_off = (uint32_t)(fb.slen + 12u);
+  fb_prop_u32(&fb, "crc32", 0u);
+  fb.fp_sblk_off = (uint32_t)(fb.slen + 12u);
+  fb_prop_bytes(&fb, "firmware-fingerprint", k_test_fp, OS_DTB_FINGERPRINT_BYTES);
   fb_prop_str(&fb, "board", "ics-stm32h723zg-test");
-  fb_prop_u64(&fb, "system-clock-hz", UINT64_C(550000000));
 
   if (opt->emit_external_mem_windows || opt->overlap_mem_windows)
     {
@@ -747,8 +863,8 @@ static uint32_t build_test_dtb(const dtb_mut_opts *opt, uint8_t *out, size_t cap
     }
 
   fb_begin(&fb, "chosen");
-  fb_prop_str(&fb, "console", "uart0");
-  fb_prop_u32(&fb, "console-phandle", 12u);
+  fb_prop_str(&fb, "console", opt->non_uart_console ? "spi0" : "uart0");
+  fb_prop_u32(&fb, "console-phandle", opt->non_uart_console ? 10u : 12u);
   fb_end(&fb);
 
   fb_begin(&fb, "aliases");
@@ -928,15 +1044,15 @@ static uint32_t build_test_dtb(const dtb_mut_opts *opt, uint8_t *out, size_t cap
       fb_end(&fb);
       fb_prop_u32(&fb, "rx_ring_bytes", 128u);
     }
-  fb_prop_u32(&fb, "rx_mode", OS_UART_RX_RAW);
+  fb_prop_u32(&fb, "rx_mode", opt->tx_only_uart ? OS_UART_RX_DISABLED : OS_UART_RX_RAW);
   fb_prop_u32(&fb, "delimiter", OS_UART_DELIMITER_NONE);
   fb_prop_u32(&fb, "max_packet_bytes", 0u);
   fb_begin(&fb, "dma");
-  fb_prop_u32(&fb, "use_tx_dma", 0u);
+  fb_prop_u32(&fb, "tx_mode", OS_TRANSPORT_IRQ);
   fb_prop_u32(&fb, "tx_master_id", 0u);
   fb_prop_u32(&fb, "tx_align_bytes", 1u);
   fb_prop_u32(&fb, "tx_max_step_bytes", 0u);
-  fb_prop_u32(&fb, "use_rx_dma", opt->tx_only_uart ? 0u : 1u);
+  fb_prop_u32(&fb, "rx_mode", opt->tx_only_uart ? OS_TRANSPORT_POLL : OS_TRANSPORT_DMA);
   fb_prop_u32(&fb, "rx_master_id", opt->tx_only_uart ? 0u : 2u);
   fb_prop_u32(&fb, "rx_align_bytes", 1u);
   fb_prop_u32(&fb, "rx_max_step_bytes", opt->tx_only_uart ? 0u : 65535u);
@@ -981,7 +1097,7 @@ static uint32_t build_test_dtb(const dtb_mut_opts *opt, uint8_t *out, size_t cap
   fb_end(&fb);
   fb_w32(&fb, FDT_END);
 
-  return wrap_two_stage(&fb, k_test_fp, out, cap);
+  return finalize_fdt(&fb, out, cap, &g_last_crc_off, &g_last_fp_off);
 }
 
 static os_platform_boot_desc make_boot_desc(const uint8_t *default_dtb, uint32_t default_sz)
@@ -1006,6 +1122,7 @@ static os_platform_boot_desc make_boot_desc(const uint8_t *default_dtb, uint32_t
   bd.config_arena_bytes = sizeof(g_test_arena);
   bd.aliases = g_test_aliases;
   bd.alias_count = 3u;
+  bd.system_clock_hz = UINT64_C(550000000);
   bd.default_dtb = default_dtb;
   bd.default_dtb_size = default_sz;
   memcpy(bd.expected_fingerprint, k_test_fp, OS_DTB_FINGERPRINT_BYTES);
@@ -1015,23 +1132,157 @@ static os_platform_boot_desc make_boot_desc(const uint8_t *default_dtb, uint32_t
 static void reset_counters(void)
 {
   os_uart_family_reset();
-  g_clk_active_count = 0;
+  g_stage0_early_held = g_stage0_early_claim_simulated;
+  g_emergency_console_alive = g_stage0_early_claim_simulated;
+  g_clk_active_count = g_stage0_early_claim_simulated ? 1 : 0;
   g_pin_active_count = 0;
   g_dma_active_count = 0;
   g_dma_reserved_mask = 0u;
   g_irq_active_count = 0;
   g_probe_count = 0u;
   g_fail_uart_probe = false;
+  g_fail_child_probe = false;
   memset(&g_captured_bus_cfg, 0, sizeof(g_captured_bus_cfg));
   memset(&g_captured_child_cfg, 0, sizeof(g_captured_child_cfg));
   memset(&g_captured_uart_cfg, 0, sizeof(g_captured_uart_cfg));
   memset(&g_captured_uart_dma, 0, sizeof(g_captured_uart_dma));
+  memset(g_lifecycle_events, 0, sizeof(g_lifecycle_events));
+  g_lifecycle_count = 0u;
+  g_memory_windows_active = false;
+  g_synced_window_count = 0u;
+  g_early_retired = false;
+  g_early_retire_clk_snapshot = -1;
+  g_lifecycle_console_uart.v = 0u;
+}
+
+static os_result mock_memory_sync_hook(const os_memory_window *windows,
+                                       uint32_t count)
+{
+  record_lc(LC_MEMORY_SYNC);
+  /* memory_sync MUST execute strictly BEFORE any Stage 10..60 device probe! */
+  if (g_probe_count != 0u)
+    {
+      return (os_result){ OS_INVALID_CONTEXT, OS_DOMAIN_MEMORY, 0u, 0u };
+    }
+  if (windows == NULL || count == 0u ||
+      (g_reject_sync_window_count != 0u && count == g_reject_sync_window_count))
+    {
+      g_memory_windows_active = false;
+      return (os_result){ OS_CONFIG_CONFLICT, OS_DOMAIN_MEMORY, 0u, 0u };
+    }
+  g_memory_windows_active = true;
+  g_synced_window_count = count;
+  return OS_RESULT_OK;
+}
+
+static os_result mock_memory_init_hook(const os_platform_boot_desc *boot_desc)
+{
+  record_lc(LC_MEMORY_INIT);
+  /* memory_init MUST be the very first hook executed in os_platform_boot_late! */
+  if (g_lifecycle_count != 1u || boot_desc == NULL ||
+      boot_desc->memory_windows == NULL || boot_desc->memory_window_count == 0u)
+    {
+      return (os_result){ OS_INVALID_CONTEXT, OS_DOMAIN_MEMORY, 0u, 0u };
+    }
+  if (g_fail_memory_init)
+    {
+      return (os_result){ OS_CONFIG_CONFLICT, OS_DOMAIN_MEMORY, 0u, 0u };
+    }
+  os_platform_set_memory_sync_hook(mock_memory_sync_hook);
+  g_memory_windows_active = true;
+  g_synced_window_count = boot_desc->memory_window_count;
+  return OS_RESULT_OK;
+}
+
+static os_result mock_console_handoff_hook(void)
+{
+  const os_device_desc *con_dev;
+  os_result res;
+
+  record_lc(LC_CONSOLE_HANDOFF);
+  /* Console handoff MUST run AFTER all Stage 10..60 probes AND BEFORE early_retire! */
+  if (g_probe_count != 3u || g_early_retired)
+    {
+      return (os_result){ OS_INVALID_CONTEXT, OS_DOMAIN_PLATFORM, 0u, 0u };
+    }
+  con_dev = os_platform_chosen_console();
+  if (con_dev == NULL || con_dev->state != OS_DEVICE_STATE_READY)
+    {
+      return (os_result){ OS_UNAVAILABLE, OS_DOMAIN_PLATFORM, 0u, 0u };
+    }
+  if (g_fail_console_handoff)
+    {
+      /* Deliberately do NOT call os_platform_release_console_boot_clock() here
+       * so we verify os_platform_boot_late releases it deterministically!
+       */
+      return (os_result){ OS_IO_ERROR, OS_DOMAIN_UART, 0u, 0u };
+    }
+  /* Stage-0 early clock (+1) + chosen.console boot hold (+1) == 2 before open */
+  if (g_clk_active_count != (g_stage0_early_claim_simulated ? 2 : 1) ||
+      (g_stage0_early_claim_simulated && !g_emergency_console_alive))
+    {
+      return (os_result){ OS_CONFIG_CONFLICT, OS_DOMAIN_PLATFORM, 0u, 0u };
+    }
+  res = os_uart_open_path("/dev/typed/uart0", &g_lifecycle_console_uart);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+  /* Opening session raised refcount 2 -> 3 and noop_uart_cfg retired Stage-0
+   * early hold 3 -> 2 without ever gating clock to 0; now release boot hold -> 1!
+   */
+  if (g_clk_active_count != 2 ||
+      (g_stage0_early_claim_simulated &&
+       (g_stage0_early_held || !g_emergency_console_alive)))
+    {
+      return (os_result){ OS_CONFIG_CONFLICT, OS_DOMAIN_PLATFORM, 0u, 0u };
+    }
+  os_platform_release_console_boot_clock();
+  if (g_clk_active_count != 1 ||
+      (g_stage0_early_claim_simulated && !g_emergency_console_alive))
+    {
+      return (os_result){ OS_CONFIG_CONFLICT, OS_DOMAIN_PLATFORM, 0u, 0u };
+    }
+  return OS_RESULT_OK;
+}
+
+static void mock_early_retire_hook(void)
+{
+  record_lc(LC_EARLY_RETIRE);
+  if (g_stage0_early_claim_simulated && g_stage0_early_held)
+    {
+      g_stage0_early_held = false;
+      g_clk_active_count--;
+      if (g_clk_active_count <= 0)
+        {
+          g_emergency_console_alive = false;
+        }
+    }
+  g_early_retired = true;
+  g_early_retire_clk_snapshot = g_clk_active_count;
+}
+
+static os_result mock_board_late_hook(void)
+{
+  record_lc(LC_BOARD_LATE_HOOK);
+  /* Board hook MUST run LAST, strictly after early_retire! */
+  if (!g_early_retired)
+    {
+      return (os_result){ OS_INVALID_CONTEXT, OS_DOMAIN_PLATFORM, 0u, 0u };
+    }
+  if (g_fail_board_late_hook)
+    {
+      return (os_result){ OS_IO_ERROR, OS_DOMAIN_PLATFORM, 0u, 0u };
+    }
+  return OS_RESULT_OK;
 }
 
 int main(void)
 {
   uint8_t valid_dtb[16384];
   uint8_t mut_dtb[16384];
+  uint32_t valid_crc_off;
+  uint32_t valid_fp_off;
   dtb_mut_opts opts;
   uint32_t valid_len;
   os_platform_boot_desc bd;
@@ -1040,13 +1291,17 @@ int main(void)
 
   memset(&opts, 0, sizeof(opts));
   valid_len = build_test_dtb(&opts, valid_dtb, sizeof(valid_dtb));
-  TEST_CHECK(valid_len > OS_DTB_EARLY_HEADER_SIZE);
+  valid_crc_off = g_last_crc_off;
+  valid_fp_off = g_last_fp_off;
+  TEST_CHECK(valid_len > 40u);
+  TEST_CHECK(valid_dtb[0] == 0xd0u && valid_dtb[1] == 0x0du &&
+             valid_dtb[2] == 0xfeu && valid_dtb[3] == 0xedu);
 
   bd = make_boot_desc(valid_dtb, valid_len);
 
   /* 1. Happy-path full boot + field-by-field verification (§8.1 Test 3) */
   reset_counters();
-  TEST_CHECK(os_dtb_early_header_valid(valid_dtb, valid_len, bd.expected_fingerprint));
+  TEST_CHECK(os_dtb_valid(valid_dtb, valid_len, bd.expected_fingerprint));
   res = os_platform_boot(valid_dtb, valid_len, &bd);
   TEST_CHECK(res.code == OS_OK);
   TEST_CHECK(strcmp(os_platform_board_name(), "ics-stm32h723zg-test") == 0);
@@ -1087,8 +1342,8 @@ int main(void)
     TEST_CHECK(ufc->initial_line.baudrate == 115200u);
     TEST_CHECK(ufc->rx_ring == g_test_d2_pool + 256u);
     TEST_CHECK(ufc->rx_ring_bytes == 128u);
-    TEST_CHECK(!ufc->dma.use_tx_dma);
-    TEST_CHECK(ufc->dma.use_rx_dma);
+    TEST_CHECK(ufc->dma.tx_mode == OS_TRANSPORT_IRQ);
+    TEST_CHECK(ufc->dma.rx_mode == OS_TRANSPORT_DMA);
     TEST_CHECK(ufc->dma.rx_master_id == 2u);
     TEST_CHECK(ufc->dma.rx_max_step_bytes == 65535u);
 
@@ -1115,20 +1370,20 @@ int main(void)
   /* 2. Malformed DTB vectors (§8.1 Test 4) */
   /* 2a. Truncated */
   reset_counters();
-  TEST_CHECK(!os_dtb_early_header_valid(valid_dtb, 120u, bd.expected_fingerprint));
+  TEST_CHECK(!os_dtb_valid(valid_dtb, 24u, bd.expected_fingerprint));
   TEST_CHECK(os_platform_boot(valid_dtb, valid_len - 4u, &bd).code != OS_OK);
 
   /* 2b. Bad CRC */
   memcpy(mut_dtb, valid_dtb, valid_len);
   mut_dtb[valid_len - 1u] ^= 0xFFu;
-  TEST_CHECK(!os_dtb_early_header_valid(mut_dtb, valid_len, bd.expected_fingerprint));
+  TEST_CHECK(!os_dtb_valid(mut_dtb, valid_len, bd.expected_fingerprint));
   TEST_CHECK(os_platform_boot(mut_dtb, valid_len, &bd).code != OS_OK);
 
   /* 2c. Fingerprint mismatch */
   memcpy(mut_dtb, valid_dtb, valid_len);
-  mut_dtb[0x25u] ^= 0x01u;
-  write_le32(mut_dtb + 0x10u, crc32_ieee(mut_dtb, valid_len));
-  TEST_CHECK(!os_dtb_early_header_valid(mut_dtb, valid_len, bd.expected_fingerprint));
+  mut_dtb[valid_fp_off + 5u] ^= 0x01u;
+  write_be32(mut_dtb + valid_crc_off, crc32_ieee_slot(mut_dtb, valid_len, valid_crc_off));
+  TEST_CHECK(!os_dtb_valid(mut_dtb, valid_len, bd.expected_fingerprint));
   TEST_CHECK(os_platform_boot(mut_dtb, valid_len, &bd).code != OS_OK);
 
   /* 2d. Unincluded driver compatible */
@@ -1240,22 +1495,67 @@ int main(void)
     TEST_CHECK(g_dma_reserved_mask == 0u);
   }
 
-  /* 2m. Stage-0 early header check distinguishes fingerprint mismatch vs CRC corruption */
+  /* 2m. Standard FDT check & os_platform_boot_partition fallback verification */
   {
     uint32_t bflags = 0u;
-    TEST_CHECK(os_dtb_early_header_check(valid_dtb, valid_len, bd.expected_fingerprint, &bflags));
+    TEST_CHECK(os_dtb_check(valid_dtb, valid_len, bd.expected_fingerprint, &bflags));
     TEST_CHECK(bflags == OS_BOOT_FLAG_NONE);
 
+    /* Valid external DTB inside 16KB 0xFF-erased Flash partition -> boots external */
+    memset(mut_dtb, 0xFF, sizeof(mut_dtb));
     memcpy(mut_dtb, valid_dtb, valid_len);
-    mut_dtb[0x20u] ^= 0xFFu;
-    write_le32(mut_dtb + 0x10u, crc32_ieee(mut_dtb, valid_len));
-    TEST_CHECK(!os_dtb_early_header_check(mut_dtb, valid_len, bd.expected_fingerprint, &bflags));
-    TEST_CHECK(bflags == (OS_BOOT_FLAG_FALLBACK_DTB | OS_BOOT_FLAG_FINGERPRINT_MISMATCH));
+    reset_counters();
+    TEST_CHECK(os_platform_boot_partition(mut_dtb, sizeof(mut_dtb), &bd).code == OS_OK);
+    TEST_CHECK(os_platform_get_boot_flags() == OS_BOOT_FLAG_NONE);
 
+    /* Erased 0xFF Flash partition -> falls back to default_dtb */
+    memset(mut_dtb, 0xFF, sizeof(mut_dtb));
+    reset_counters();
+    TEST_CHECK(os_platform_boot_partition(mut_dtb, sizeof(mut_dtb), &bd).code == OS_OK);
+    TEST_CHECK(os_platform_get_boot_flags() == OS_BOOT_FLAG_FALLBACK_DTB);
+
+    /* Fingerprint mismatch in external Flash partition -> falls back with FINGERPRINT_MISMATCH */
+    memcpy(mut_dtb, valid_dtb, valid_len);
+    mut_dtb[valid_fp_off] ^= 0xFFu;
+    write_be32(mut_dtb + valid_crc_off, crc32_ieee_slot(mut_dtb, valid_len, valid_crc_off));
+    TEST_CHECK(!os_dtb_check(mut_dtb, valid_len, bd.expected_fingerprint, &bflags));
+    TEST_CHECK(bflags == (OS_BOOT_FLAG_FALLBACK_DTB | OS_BOOT_FLAG_FINGERPRINT_MISMATCH));
+    reset_counters();
+    TEST_CHECK(os_platform_boot_partition(mut_dtb, valid_len, &bd).code == OS_OK);
+    TEST_CHECK(os_platform_get_boot_flags() ==
+               (OS_BOOT_FLAG_FALLBACK_DTB | OS_BOOT_FLAG_FINGERPRINT_MISMATCH));
+
+    /* CRC corruption -> falls back with OS_BOOT_FLAG_FALLBACK_DTB */
     memcpy(mut_dtb, valid_dtb, valid_len);
     mut_dtb[valid_len - 1u] ^= 0x01u;
-    TEST_CHECK(!os_dtb_early_header_check(mut_dtb, valid_len, bd.expected_fingerprint, &bflags));
+    TEST_CHECK(!os_dtb_check(mut_dtb, valid_len, bd.expected_fingerprint, &bflags));
     TEST_CHECK(bflags == OS_BOOT_FLAG_FALLBACK_DTB);
+    reset_counters();
+    TEST_CHECK(os_platform_boot_partition(mut_dtb, valid_len, &bd).code == OS_OK);
+    TEST_CHECK(os_platform_get_boot_flags() == OS_BOOT_FLAG_FALLBACK_DTB);
+
+    /* Schema decode error (e.g. unincluded driver) in external partition -> falls back to default_dtb */
+    memset(&opts, 0, sizeof(opts));
+    opts.uart_compat = "vendor,unincluded-uart";
+    {
+      uint32_t mlen = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+      reset_counters();
+      TEST_CHECK(os_platform_boot_partition(mut_dtb, mlen, &bd).code == OS_OK);
+      TEST_CHECK(os_platform_get_boot_flags() == OS_BOOT_FLAG_FALLBACK_DTB);
+    }
+
+    /* Non-UART /chosen/console ("spi0") rejected at decode time -> falls back to default_dtb */
+    memset(&opts, 0, sizeof(opts));
+    opts.non_uart_console = true;
+    {
+      uint32_t mlen = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+      reset_counters();
+      TEST_CHECK(os_platform_boot(mut_dtb, mlen, &bd).code == OS_TYPE_MISMATCH);
+      reset_counters();
+      TEST_CHECK(os_platform_boot_partition(mut_dtb, mlen, &bd).code == OS_OK);
+      TEST_CHECK(os_platform_get_boot_flags() == OS_BOOT_FLAG_FALLBACK_DTB);
+      TEST_CHECK(os_platform_chosen_console() == os_platform_find_by_name("uart0"));
+    }
   }
 
   /* 2n. /memory-windows decode (external FMC_SDRAM window + overlap rejection) & TX-only NULL rx_ring */
@@ -1338,6 +1638,233 @@ int main(void)
     os_platform_release_console_boot_clock();
     TEST_CHECK(g_clk_active_count == 0);
 
+    os_platform_set_console_boot_clock_hold(false);
+  }
+
+  /* 3. Standardized os_platform_boot_late causal initialization order & failure/fallback paths */
+  {
+    uint32_t tx_only_len;
+    uint32_t ext_mem_len;
+    uint8_t ext_mem_dtb[16384];
+
+    memset(&opts, 0, sizeof(opts));
+    opts.tx_only_uart = true;
+    tx_only_len = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+    TEST_CHECK(tx_only_len > 40u);
+
+    memset(&opts, 0, sizeof(opts));
+    opts.tx_only_uart = true;
+    opts.emit_external_mem_windows = true;
+    ext_mem_len = build_test_dtb(&opts, ext_mem_dtb, sizeof(ext_mem_dtb));
+    TEST_CHECK(ext_mem_len > 40u);
+
+    bd = make_boot_desc(mut_dtb, tx_only_len);
+
+    g_trace_lifecycle = true;
+    g_stage0_early_claim_simulated = true;
+    g_fail_memory_init = false;
+    g_reject_sync_window_count = 0u;
+    g_fail_console_handoff = false;
+    g_fail_board_late_hook = false;
+
+    os_platform_set_console_boot_clock_hold(true);
+    os_platform_set_memory_init_hook(mock_memory_init_hook);
+    os_platform_set_memory_sync_hook(NULL);
+    os_platform_set_console_handoff_hook(mock_console_handoff_hook);
+    os_platform_set_early_retire_hook(mock_early_retire_hook);
+    os_platform_set_board_late_hook(mock_board_late_hook);
+
+    /* 3a. Exact happy-path sequence on valid external DTB:
+     * memory_init -> memory_sync -> Stage 30 probes (spi0, uart0)
+     * -> Stage 40 child probe (flash0) -> console_handoff -> early_retire -> board_late_hook
+     */
+    reset_counters();
+    TEST_CHECK(os_platform_boot_late(ext_mem_dtb, ext_mem_len, &bd).code == OS_OK);
+    TEST_CHECK(os_platform_get_boot_flags() == OS_BOOT_FLAG_NONE);
+    TEST_CHECK(g_synced_window_count == 2u);
+    TEST_CHECK(g_lifecycle_count == 8u);
+    TEST_CHECK(g_lifecycle_events[0] == LC_MEMORY_INIT);
+    TEST_CHECK(g_lifecycle_events[1] == LC_MEMORY_SYNC);
+    TEST_CHECK(g_lifecycle_events[2] == LC_PROBE_BUS_30);
+    TEST_CHECK(g_lifecycle_events[3] == LC_PROBE_UART_30);
+    TEST_CHECK(g_lifecycle_events[4] == LC_PROBE_CHILD_40);
+    TEST_CHECK(g_lifecycle_events[5] == LC_CONSOLE_HANDOFF);
+    TEST_CHECK(g_lifecycle_events[6] == LC_EARLY_RETIRE);
+    TEST_CHECK(g_lifecycle_events[7] == LC_BOARD_LATE_HOOK);
+    TEST_CHECK(!g_stage0_early_held);
+    TEST_CHECK(g_emergency_console_alive);
+    TEST_CHECK(g_early_retire_clk_snapshot == 1);
+    TEST_CHECK(g_clk_active_count == 1);
+    TEST_CHECK(g_dma_active_count == 1);
+    TEST_CHECK(os_uart_close(g_lifecycle_console_uart, OS_DEADLINE_MS(100)).code == OS_OK);
+    TEST_CHECK(g_clk_active_count == 0);
+    TEST_CHECK(!g_emergency_console_alive);
+    TEST_CHECK(g_dma_active_count == 0);
+
+    /* 3b. Default weak/no-op os_board_late_hook() when no custom board hook registered */
+    os_platform_set_board_late_hook(NULL);
+    reset_counters();
+    TEST_CHECK(os_board_late_hook().code == OS_OK);
+    TEST_CHECK(os_platform_boot_late(mut_dtb, tx_only_len, &bd).code == OS_OK);
+    TEST_CHECK(g_lifecycle_count == 7u);
+    TEST_CHECK(g_lifecycle_events[0] == LC_MEMORY_INIT);
+    TEST_CHECK(g_lifecycle_events[1] == LC_MEMORY_SYNC);
+    TEST_CHECK(g_lifecycle_events[2] == LC_PROBE_BUS_30);
+    TEST_CHECK(g_lifecycle_events[3] == LC_PROBE_UART_30);
+    TEST_CHECK(g_lifecycle_events[4] == LC_PROBE_CHILD_40);
+    TEST_CHECK(g_lifecycle_events[5] == LC_CONSOLE_HANDOFF);
+    TEST_CHECK(g_lifecycle_events[6] == LC_EARLY_RETIRE);
+    TEST_CHECK(g_emergency_console_alive);
+    TEST_CHECK(os_uart_close(g_lifecycle_console_uart, OS_DEADLINE_MS(100)).code == OS_OK);
+    TEST_CHECK(g_clk_active_count == 0);
+    TEST_CHECK(!g_emergency_console_alive);
+    os_platform_set_board_late_hook(mock_board_late_hook);
+
+    /* 3c. Fallback paths:
+     *   (i)  0xFF erased Flash partition -> fallback to embedded default DTB
+     *   (ii) External DTB /memory-windows rejected by memory_sync_hook BEFORE any
+     *        device probe -> zero probes on external DTB, clean fallback to default DTB!
+     */
+    {
+      uint8_t erased_part[512];
+      memset(erased_part, 0xFF, sizeof(erased_part));
+      reset_counters();
+      TEST_CHECK(os_platform_boot_late(erased_part, sizeof(erased_part), &bd).code == OS_OK);
+      TEST_CHECK(os_platform_get_boot_flags() == OS_BOOT_FLAG_FALLBACK_DTB);
+      TEST_CHECK(g_lifecycle_count == 8u);
+      TEST_CHECK(g_lifecycle_events[0] == LC_MEMORY_INIT);
+      TEST_CHECK(g_lifecycle_events[1] == LC_MEMORY_SYNC);
+      TEST_CHECK(g_lifecycle_events[5] == LC_CONSOLE_HANDOFF);
+      TEST_CHECK(g_lifecycle_events[6] == LC_EARLY_RETIRE);
+      TEST_CHECK(g_lifecycle_events[7] == LC_BOARD_LATE_HOOK);
+      TEST_CHECK(g_emergency_console_alive);
+      TEST_CHECK(os_uart_close(g_lifecycle_console_uart, OS_DEADLINE_MS(100)).code == OS_OK);
+      TEST_CHECK(g_clk_active_count == 0);
+
+      g_reject_sync_window_count = 2u; /* Reject ext_mem_dtb (2 windows), accept default_dtb (1 window) */
+      reset_counters();
+      TEST_CHECK(os_platform_boot_late(ext_mem_dtb, ext_mem_len, &bd).code == OS_OK);
+      TEST_CHECK(os_platform_get_boot_flags() == OS_BOOT_FLAG_FALLBACK_DTB);
+      TEST_CHECK(g_synced_window_count == 1u);
+      TEST_CHECK(g_lifecycle_count == 9u);
+      TEST_CHECK(g_lifecycle_events[0] == LC_MEMORY_INIT);
+      TEST_CHECK(g_lifecycle_events[1] == LC_MEMORY_SYNC); /* Rejected external /memory-windows */
+      TEST_CHECK(g_lifecycle_events[2] == LC_MEMORY_SYNC); /* Synced fallback default_dtb */
+      TEST_CHECK(g_lifecycle_events[3] == LC_PROBE_BUS_30);
+      TEST_CHECK(g_lifecycle_events[4] == LC_PROBE_UART_30);
+      TEST_CHECK(g_lifecycle_events[5] == LC_PROBE_CHILD_40);
+      TEST_CHECK(g_lifecycle_events[6] == LC_CONSOLE_HANDOFF);
+      TEST_CHECK(g_lifecycle_events[7] == LC_EARLY_RETIRE);
+      TEST_CHECK(g_lifecycle_events[8] == LC_BOARD_LATE_HOOK);
+      TEST_CHECK(g_emergency_console_alive);
+      TEST_CHECK(os_uart_close(g_lifecycle_console_uart, OS_DEADLINE_MS(100)).code == OS_OK);
+      TEST_CHECK(g_clk_active_count == 0);
+      g_reject_sync_window_count = 0u;
+    }
+
+    /* 3d. Failure & deterministic resource cleanup paths (verifying Stage-0 emergency
+     *     UART clock stays alive for [TYPED-BOOT] Fatal boot failure + PANIC()!)
+     */
+    /* (i) memory_init fails -> clears stale boot_flags, aborts before decode/probe/retire,
+     *     and preserves Stage-0 emergency UART (+1 early clock)!
+     */
+    g_fail_memory_init = true;
+    reset_counters();
+    TEST_CHECK(os_platform_boot_late(mut_dtb, tx_only_len, &bd).code == OS_CONFIG_CONFLICT);
+    TEST_CHECK(os_platform_get_boot_flags() == OS_BOOT_FLAG_NONE);
+    TEST_CHECK(g_lifecycle_count == 1u);
+    TEST_CHECK(g_lifecycle_events[0] == LC_MEMORY_INIT);
+    TEST_CHECK(!g_early_retired);
+    TEST_CHECK(g_stage0_early_held && g_emergency_console_alive);
+    TEST_CHECK(g_clk_active_count == 1);
+    g_fail_memory_init = false;
+
+    /* (ii) Stage 30 chosen.console ("uart0") probes READY holding +1 boot clock
+     *      (total clk = 2: +1 Stage-0 early + +1 boot hold), then Stage 40 required
+     *      alias ("storage") fails probe -> os_platform_boot_late deterministically
+     *      releases console_boot_clock (2 -> 1) WITHOUT gating Stage-0 emergency UART!
+     */
+    g_test_aliases[1].optional = false; /* Make "storage" -> flash0 required */
+    reset_counters();
+    g_fail_child_probe = true;
+    TEST_CHECK(os_platform_boot_late(mut_dtb, tx_only_len, &bd).code == OS_DEPENDENCY_FAILED);
+    TEST_CHECK(g_lifecycle_count == 4u);
+    TEST_CHECK(g_lifecycle_events[0] == LC_MEMORY_INIT);
+    TEST_CHECK(g_lifecycle_events[1] == LC_MEMORY_SYNC);
+    TEST_CHECK(g_lifecycle_events[2] == LC_PROBE_BUS_30);
+    TEST_CHECK(g_lifecycle_events[3] == LC_PROBE_UART_30);
+    TEST_CHECK(g_stage0_early_held && g_emergency_console_alive);
+    TEST_CHECK(g_clk_active_count == 1);
+    TEST_CHECK(g_dma_active_count == 0);
+    TEST_CHECK(!g_early_retired);
+    g_test_aliases[1].optional = true;
+
+    /* (ii-b) Stage 30 chosen.console ("uart0") itself fails probe -> device clock
+     *        rolls back (2 -> 1) while Stage-0 emergency UART stays alive for PANIC!
+     */
+    reset_counters();
+    g_fail_uart_probe = true;
+    TEST_CHECK(os_platform_boot_late(mut_dtb, tx_only_len, &bd).code == OS_DEPENDENCY_FAILED);
+    TEST_CHECK(g_stage0_early_held && g_emergency_console_alive);
+    TEST_CHECK(g_clk_active_count == 1);
+    TEST_CHECK(g_dma_active_count == 0);
+    TEST_CHECK(!g_early_retired);
+
+    /* (iii) console_handoff fails -> deterministically releases console_boot_clock (2 -> 1),
+     *       skips early_retire, and keeps Stage-0 emergency UART alive for PANIC!
+     */
+    g_fail_console_handoff = true;
+    reset_counters();
+    TEST_CHECK(os_platform_boot_late(mut_dtb, tx_only_len, &bd).code == OS_IO_ERROR);
+    TEST_CHECK(g_lifecycle_count == 6u);
+    TEST_CHECK(g_lifecycle_events[5] == LC_CONSOLE_HANDOFF);
+    TEST_CHECK(g_stage0_early_held && g_emergency_console_alive);
+    TEST_CHECK(g_clk_active_count == 1);
+    TEST_CHECK(!g_early_retired);
+    g_fail_console_handoff = false;
+
+    /* (iv) Console disabled (console_handoff == NULL) -> releases boot-held console clock
+     *      (2 -> 1) BEFORE early_retire runs, and early_retire gates off unclaimed Stage-0
+     *      UART clock cleanly (1 -> 0)!
+     */
+    os_platform_set_console_handoff_hook(NULL);
+    reset_counters();
+    TEST_CHECK(os_platform_boot_late(mut_dtb, tx_only_len, &bd).code == OS_OK);
+    TEST_CHECK(g_lifecycle_count == 7u);
+    TEST_CHECK(g_lifecycle_events[4] == LC_PROBE_CHILD_40);
+    TEST_CHECK(g_lifecycle_events[5] == LC_EARLY_RETIRE);
+    TEST_CHECK(g_lifecycle_events[6] == LC_BOARD_LATE_HOOK);
+    TEST_CHECK(!g_stage0_early_held && !g_emergency_console_alive);
+    TEST_CHECK(g_early_retire_clk_snapshot == 0);
+    TEST_CHECK(g_clk_active_count == 0);
+    os_platform_set_console_handoff_hook(mock_console_handoff_hook);
+
+    /* (v) Custom board_late_hook failure propagates cleanly after early_retire
+     *     while active console UART session stays alive for PANIC!
+     */
+    g_fail_board_late_hook = true;
+    reset_counters();
+    TEST_CHECK(os_platform_boot_late(mut_dtb, tx_only_len, &bd).code == OS_IO_ERROR);
+    TEST_CHECK(g_lifecycle_count == 8u);
+    TEST_CHECK(g_lifecycle_events[6] == LC_EARLY_RETIRE);
+    TEST_CHECK(g_lifecycle_events[7] == LC_BOARD_LATE_HOOK);
+    TEST_CHECK(g_early_retired && g_emergency_console_alive);
+    TEST_CHECK(g_clk_active_count == 1);
+    TEST_CHECK(os_uart_close(g_lifecycle_console_uart, OS_DEADLINE_MS(100)).code == OS_OK);
+    TEST_CHECK(g_clk_active_count == 0);
+    TEST_CHECK(!g_emergency_console_alive);
+    g_fail_board_late_hook = false;
+
+    /* (vi) NULL boot_desc rejected cleanly */
+    TEST_CHECK(os_platform_boot_late(mut_dtb, tx_only_len, NULL).code == OS_INVALID_ARGUMENT);
+
+    g_stage0_early_claim_simulated = false;
+    g_trace_lifecycle = false;
+    os_platform_set_memory_init_hook(NULL);
+    os_platform_set_memory_sync_hook(NULL);
+    os_platform_set_console_handoff_hook(NULL);
+    os_platform_set_early_retire_hook(NULL);
+    os_platform_set_board_late_hook(NULL);
     os_platform_set_console_boot_clock_hold(false);
   }
 

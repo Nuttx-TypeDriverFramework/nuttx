@@ -9,6 +9,13 @@ public sealed record FamilyRef(
     string StorageHeader,
     CValue? ConfigSchema = null);
 
+public enum TransportMode
+{
+    Poll = 0,
+    Irq = 1,
+    Dma = 2
+}
+
 public sealed record DriverRef(
     string Symbol,
     string Compatible,
@@ -17,10 +24,19 @@ public sealed record DriverRef(
     FamilyRef Family,
     CValue? ConfigSchema = null,
     ulong SupportedMasterMask = 0UL,
-    bool SupportsCpu = true,
+    bool SupportsPoll = true,
+    bool SupportsIrq = true,
     bool SupportsDma = true)
 {
     public CType ConfigType => new($"{Symbol}_config_t", Header);
+
+    public bool SupportsTransport(TransportMode mode) => mode switch
+    {
+        TransportMode.Poll => SupportsPoll,
+        TransportMode.Irq => SupportsIrq,
+        TransportMode.Dma => SupportsDma,
+        _ => false
+    };
 }
 
 public enum ResourceKind
@@ -72,6 +88,5 @@ public interface IDeviceNode
     CValue HwConfig { get; }
     CValue FamilyConfig { get; }
     IEnumerable<StorageRequest> Storage { get; }
-    byte[]? EarlyConsoleBlob => null;
     void Validate(ValidationContext ctx);
 }

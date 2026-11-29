@@ -109,6 +109,17 @@ typedef struct mock_uart_hw
   uint32_t shutdown_calls;
   HANDLE configure_enter_event;
   HANDLE configure_allow_exit_event;
+
+  /* Poll simulation state */
+  uint8_t poll_rx_fifo[256];
+  uint32_t poll_rx_head;
+  uint32_t poll_rx_tail;
+  uint32_t poll_rx_idle_after;
+  uint32_t poll_rx_error_flags;
+  uint32_t poll_tx_stall_after;
+  bool poll_tx_force_io_err;
+  bool poll_tx_stalled;
+  HANDLE poll_enter_event;
 } mock_uart_hw;
 
 static os_result mock_configure(os_uart_backend *b,
@@ -128,7 +139,86 @@ static os_result mock_configure(os_uart_backend *b,
   return OS_RESULT_OK;
 }
 
-static os_result mock_rx_start_cpu(os_uart_backend *b)
+static os_result mock_rx_poll(os_uart_backend *b,
+                              uint8_t *buf,
+                              uint32_t cap,
+                              os_deadline deadline,
+                              const volatile bool *abort_flag,
+                              os_uart_rx_info *out)
+{
+  mock_uart_hw *hw = OS_CONTAINER_OF(b, mock_uart_hw, base);
+  uint32_t count = 0u;
+  uint32_t rx_flags = 0u;
+
+  memset(out, 0, sizeof(*out));
+  if (hw->poll_enter_event != NULL)
+    {
+      SetEvent(hw->poll_enter_event);
+    }
+
+  while (count < cap)
+    {
+      bool got_byte = false;
+      bool hit_idle = false;
+      irqstate_t flags = spin_lock_irqsave(&hw->lock);
+
+      if (hw->poll_rx_error_flags != 0u)
+        {
+          rx_flags |= hw->poll_rx_error_flags;
+          hw->poll_rx_error_flags = 0u;
+        }
+
+      if (hw->poll_rx_head < hw->poll_rx_tail)
+        {
+          buf[count++] = hw->poll_rx_fifo[hw->poll_rx_head++];
+          got_byte = true;
+          if (hw->poll_rx_idle_after > 0u && count >= hw->poll_rx_idle_after)
+            {
+              hw->poll_rx_idle_after = 0u;
+              hit_idle = true;
+            }
+        }
+      spin_unlock_irqrestore(&hw->lock, flags);
+
+      if (hit_idle)
+        {
+          rx_flags |= OS_UART_RX_IDLE_END;
+          break;
+        }
+
+      if (got_byte)
+        {
+          continue;
+        }
+
+      if (abort_flag != NULL && *abort_flag)
+        {
+          out->bytes_read = count;
+          out->flags = rx_flags;
+          return (os_result){ OS_CANCELLED, OS_DOMAIN_UART, 0u, 0u };
+        }
+
+      if (deadline.monotonic_ns == 0u ||
+          (deadline.monotonic_ns != UINT64_MAX &&
+           os_typed_now_ns() >= deadline.monotonic_ns))
+        {
+          if (count > 0u)
+            {
+              break;
+            }
+          out->flags = rx_flags;
+          return (os_result){ OS_TIMEOUT, OS_DOMAIN_UART, 0u, 0u };
+        }
+
+      Sleep(1);
+    }
+
+  out->bytes_read = count;
+  out->flags = rx_flags;
+  return OS_RESULT_OK;
+}
+
+static os_result mock_rx_start_irq(os_uart_backend *b)
 {
   mock_uart_hw *hw = OS_CONTAINER_OF(b, mock_uart_hw, base);
   irqstate_t flags = spin_lock_irqsave(&hw->lock);
@@ -190,7 +280,64 @@ static os_result mock_rx_stop(os_uart_backend *b)
   return OS_RESULT_OK;
 }
 
-static os_result mock_tx_cpu(os_uart_backend *b, const uint8_t *buf, uint32_t len)
+static os_result mock_tx_poll(os_uart_backend *b,
+                              const uint8_t *buf,
+                              uint32_t len,
+                              os_deadline deadline,
+                              const volatile bool *abort_flag,
+                              uint32_t *out_sent)
+{
+  mock_uart_hw *hw = OS_CONTAINER_OF(b, mock_uart_hw, base);
+  uint32_t i = 0u;
+
+  *out_sent = 0u;
+  if (hw->poll_enter_event != NULL)
+    {
+      SetEvent(hw->poll_enter_event);
+    }
+
+  if (hw->poll_tx_force_io_err)
+    {
+      uint32_t part = len > 2u ? 2u : len;
+      memcpy(hw->tx_capture + hw->tx_len, buf, part);
+      hw->tx_len += part;
+      *out_sent = part;
+      return (os_result){ OS_IO_ERROR, OS_DOMAIN_UART, 0u, 0u };
+    }
+
+  while (i < len)
+    {
+      if (hw->poll_tx_stalled ||
+          (hw->poll_tx_stall_after > 0u && i >= hw->poll_tx_stall_after))
+        {
+          if (abort_flag != NULL && *abort_flag)
+            {
+              *out_sent = i;
+              return (os_result){ OS_CANCELLED, OS_DOMAIN_UART, 0u, 0u };
+            }
+          if (deadline.monotonic_ns == 0u ||
+              (deadline.monotonic_ns != UINT64_MAX &&
+               os_typed_now_ns() >= deadline.monotonic_ns))
+            {
+              *out_sent = i;
+              return (os_result){ OS_TIMEOUT, OS_DOMAIN_UART, 0u, 0u };
+            }
+          Sleep(1);
+          continue;
+        }
+
+      if (hw->tx_len < sizeof(hw->tx_capture))
+        {
+          hw->tx_capture[hw->tx_len++] = buf[i];
+        }
+      i++;
+    }
+
+  *out_sent = len;
+  return OS_RESULT_OK;
+}
+
+static os_result mock_tx_irq(os_uart_backend *b, const uint8_t *buf, uint32_t len)
 {
   mock_uart_hw *hw = OS_CONTAINER_OF(b, mock_uart_hw, base);
   uint32_t copy_n = len <= sizeof(hw->tx_capture) ? len : (uint32_t)sizeof(hw->tx_capture);
@@ -252,10 +399,12 @@ static os_result mock_shutdown(os_uart_backend *b)
 static const os_uart_backend_ops g_mock_ops =
 {
   .configure = mock_configure,
-  .tx_cpu = mock_tx_cpu,
+  .tx_poll = mock_tx_poll,
+  .tx_irq = mock_tx_irq,
   .tx_dma = mock_tx_dma,
   .tx_abort = mock_tx_abort,
-  .rx_start_cpu = mock_rx_start_cpu,
+  .rx_poll = mock_rx_poll,
+  .rx_start_irq = mock_rx_start_irq,
   .rx_start_dma = mock_rx_start_dma,
   .rx_write_index = mock_rx_write_index,
   .rx_stop = mock_rx_stop,
@@ -474,15 +623,20 @@ static void setup_mock_platform(os_uart_delimiter delim, uint32_t max_pkt, bool 
     {
       g_fcfg_raw.dma = (os_family_dma_caps)
       {
-        .use_tx_dma = true,
+        .tx_mode = OS_TRANSPORT_DMA,
         .tx_master_id = SIM_MASTER_DMA1,
         .tx_align_bytes = 1u,
         .tx_max_step_bytes = 65535u,
-        .use_rx_dma = true,
+        .rx_mode = OS_TRANSPORT_DMA,
         .rx_master_id = SIM_MASTER_DMA1,
         .rx_align_bytes = 1u,
         .rx_max_step_bytes = 65535u
       };
+    }
+  else
+    {
+      g_fcfg_raw.dma.tx_mode = OS_TRANSPORT_IRQ;
+      g_fcfg_raw.dma.rx_mode = OS_TRANSPORT_IRQ;
     }
 
   memset(&g_fcfg_delim, 0, sizeof(g_fcfg_delim));
@@ -492,25 +646,40 @@ static void setup_mock_platform(os_uart_delimiter delim, uint32_t max_pkt, bool 
   g_fcfg_delim.rx_mode = OS_UART_RX_DELIMITED;
   g_fcfg_delim.delimiter = delim;
   g_fcfg_delim.max_packet_bytes = max_pkt;
-  if (use_dma)
-    {
-      g_fcfg_delim.dma = g_fcfg_raw.dma;
-    }
+  g_fcfg_delim.dma = g_fcfg_raw.dma;
 
   {
     static uint8_t blob[2048];
-    uint8_t sblk[512];
+    uint8_t sblk[768];
     size_t slen = 0u;
-    const char *strs = "board\0count\0console\0debug\0delim\0phandle\0compatible\0family\0init-level\0";
-    size_t str_len = 69u;
+    uint32_t crc_sblk_off;
+    static const char strs[] =
+        "board\0"                /* 0 */
+        "count\0"                /* 6 */
+        "console\0"              /* 12 */
+        "debug\0"                /* 20 */
+        "delim\0"                /* 26 */
+        "phandle\0"              /* 32 */
+        "compatible\0"           /* 40 */
+        "family\0"               /* 51 */
+        "init-level\0"           /* 58 */
+        "format-version\0"       /* 69 */
+        "crc32\0"                /* 84 */
+        "firmware-fingerprint\0"; /* 90 (total 111) */
+    size_t str_len = sizeof(strs) - 1u;
     #define W32(v) do { sblk[slen]=(uint8_t)((v)>>24); sblk[slen+1]=(uint8_t)((v)>>16); sblk[slen+2]=(uint8_t)((v)>>8); sblk[slen+3]=(uint8_t)(v); slen+=4u; } while(0)
     #define NODE(nm) do { size_t l=strlen(nm)+1u; W32(1u); memcpy(sblk+slen,nm,l); slen=(slen+l+3u)&~3u; } while(0)
     #define ENDN() W32(2u)
     #define PU32(off,val) do { W32(3u); W32(4u); W32(off); W32(val); } while(0)
     #define PSTR(off,s) do { size_t l=strlen(s)+1u; W32(3u); W32((uint32_t)l); W32(off); memcpy(sblk+slen,s,l); slen=(slen+l+3u)&~3u; } while(0)
+    #define PZERO(off,n) do { W32(3u); W32((uint32_t)(n)); W32(off); slen+=(((size_t)(n))+3u)&~3u; } while(0)
 
     memset(sblk, 0, sizeof(sblk));
     NODE("");
+    PU32(69u, OS_DTB_FORMAT_VERSION);
+    crc_sblk_off = (uint32_t)(slen + 12u);
+    PU32(84u, 0u);
+    PZERO(90u, OS_DTB_FINGERPRINT_BYTES);
     PSTR(0u, "mock");
     NODE("chosen"); PSTR(12u, "uart0"); ENDN();
     NODE("aliases"); PSTR(20u, "uart0"); PSTR(26u, "uart1"); ENDN();
@@ -526,43 +695,37 @@ static void setup_mock_platform(os_uart_delimiter delim, uint32_t max_pkt, bool 
     ENDN();
     W32(9u);
 
-    uint32_t fdt_sz = 56u + (uint32_t)slen + (uint32_t)str_len;
-    uint32_t tot = 224u + fdt_sz;
+    uint32_t tot = 56u + (uint32_t)slen + (uint32_t)str_len;
+    uint32_t crc_off = 56u + crc_sblk_off;
     static _Alignas(8) uint8_t arena[1024];
     static os_platform_boot_desc bd;
     uint32_t crc = UINT32_C(0xFFFFFFFF);
     uint32_t i;
 
     memset(blob, 0, tot);
-    blob[0]=0x4Fu; blob[1]=0x53u; blob[2]=0x44u; blob[3]=0x54u;
-    blob[4]=1u; blob[8]=224u;
-    blob[12]=(uint8_t)tot; blob[13]=(uint8_t)(tot>>8);
-    blob[20]=224u;
-    blob[24]=(uint8_t)fdt_sz; blob[25]=(uint8_t)(fdt_sz>>8);
-
     #define WB32(p,v) do { (p)[0]=(uint8_t)((v)>>24); (p)[1]=(uint8_t)((v)>>16); (p)[2]=(uint8_t)((v)>>8); (p)[3]=(uint8_t)(v); } while(0)
-    WB32(blob+224u+0u, 0xd00dfeedu);
-    WB32(blob+224u+4u, fdt_sz);
-    WB32(blob+224u+8u, 56u);
-    WB32(blob+224u+12u, 56u + (uint32_t)slen);
-    WB32(blob+224u+16u, 40u);
-    WB32(blob+224u+20u, 17u);
-    WB32(blob+224u+24u, 16u);
-    WB32(blob+224u+32u, (uint32_t)str_len);
-    WB32(blob+224u+36u, (uint32_t)slen);
-    memcpy(blob+224u+56u, sblk, slen);
-    memcpy(blob+224u+56u+slen, strs, str_len);
+    WB32(blob + 0u, 0xd00dfeedu);
+    WB32(blob + 4u, tot);
+    WB32(blob + 8u, 56u);
+    WB32(blob + 12u, 56u + (uint32_t)slen);
+    WB32(blob + 16u, 40u);
+    WB32(blob + 20u, 17u);
+    WB32(blob + 24u, 16u);
+    WB32(blob + 32u, (uint32_t)str_len);
+    WB32(blob + 36u, (uint32_t)slen);
+    memcpy(blob + 56u, sblk, slen);
+    memcpy(blob + 56u + slen, strs, str_len);
 
     for (i = 0u; i < tot; i++)
       {
-        uint8_t b = (i >= 16u && i < 20u) ? 0u : blob[i];
+        uint8_t b = (i >= crc_off && i < crc_off + 4u) ? 0u : blob[i];
         int bit;
         crc ^= b;
         for (bit = 0; bit < 8; bit++)
           crc = (crc & 1u) ? ((crc >> 1) ^ UINT32_C(0xEDB88320)) : (crc >> 1);
       }
     crc ^= UINT32_C(0xFFFFFFFF);
-    blob[16]=(uint8_t)crc; blob[17]=(uint8_t)(crc>>8); blob[18]=(uint8_t)(crc>>16); blob[19]=(uint8_t)(crc>>24);
+    WB32(blob + crc_off, crc);
 
     g_aliases[0] = (os_alias_entry){ "debug", OS_FAMILY_UART, false, NULL };
     g_aliases[1] = (os_alias_entry){ "delim", OS_FAMILY_UART, false, NULL };
@@ -579,6 +742,7 @@ static void setup_mock_platform(os_uart_delimiter delim, uint32_t max_pkt, bool 
     bd.config_arena_bytes = sizeof(arena);
     bd.aliases = g_aliases;
     bd.alias_count = 3u;
+    bd.system_clock_hz = UINT64_C(550000000);
 
     (void)os_platform_boot(blob, tot, &bd);
     g_devs[0].family_config = (uint8_t *)&g_fcfg_raw;
@@ -593,6 +757,7 @@ static void setup_mock_platform(os_uart_delimiter delim, uint32_t max_pkt, bool 
     #undef ENDN
     #undef PU32
     #undef PSTR
+    #undef PZERO
     #undef WB32
   }
 }
@@ -678,20 +843,34 @@ static int test_dma_ioc_single_ring_and_split_ops(void)
   os_dma_reset();
   TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
 
-  /* Backend NULL-slot validation: DMA-only ops accepted when DMA enabled, rejected when CPU requested */
+  /* Backend NULL-slot validation across Poll / Irq / Dma tiers */
   {
     os_uart_dev tmp_dev;
     os_device_desc tmp_desc;
     os_uart_family_config_t tmp_cfg;
     os_uart_backend tmp_hw;
     os_uart_backend_ops dma_only_ops = g_mock_ops;
-    os_uart_backend_ops cpu_only_ops = g_mock_ops;
+    os_uart_backend_ops irq_only_ops = g_mock_ops;
+    os_uart_backend_ops poll_only_ops = g_mock_ops;
 
-    dma_only_ops.tx_cpu = NULL;
-    dma_only_ops.rx_start_cpu = NULL;
-    cpu_only_ops.tx_dma = NULL;
-    cpu_only_ops.rx_start_dma = NULL;
-    cpu_only_ops.rx_write_index = NULL;
+    dma_only_ops.tx_poll = NULL;
+    dma_only_ops.tx_irq = NULL;
+    dma_only_ops.rx_poll = NULL;
+    dma_only_ops.rx_start_irq = NULL;
+
+    irq_only_ops.tx_poll = NULL;
+    irq_only_ops.tx_dma = NULL;
+    irq_only_ops.rx_poll = NULL;
+    irq_only_ops.rx_start_dma = NULL;
+    irq_only_ops.rx_write_index = NULL;
+
+    poll_only_ops.tx_irq = NULL;
+    poll_only_ops.tx_dma = NULL;
+    poll_only_ops.tx_abort = NULL;
+    poll_only_ops.rx_start_irq = NULL;
+    poll_only_ops.rx_start_dma = NULL;
+    poll_only_ops.rx_write_index = NULL;
+    poll_only_ops.rx_stop = NULL;
 
     memset(&tmp_dev, 0, sizeof(tmp_dev));
     memset(&tmp_desc, 0, sizeof(tmp_desc));
@@ -699,30 +878,46 @@ static int test_dma_ioc_single_ring_and_split_ops(void)
     tmp_cfg.initial_line = (os_uart_line){ 115200u, 8u, OS_UART_PARITY_NONE, 2u };
     tmp_cfg.rx_ring = g_sim_wb_cpu + 256u;
     tmp_cfg.rx_ring_bytes = 64u;
-    tmp_cfg.dma.use_tx_dma = true;
-    tmp_cfg.dma.use_rx_dma = true;
+    tmp_cfg.dma.tx_mode = OS_TRANSPORT_DMA;
+    tmp_cfg.dma.rx_mode = OS_TRANSPORT_DMA;
 
     tmp_desc.name = "tmp_uart";
     tmp_desc.family = OS_FAMILY_UART;
     tmp_desc.runtime = (uint8_t *)&tmp_dev;
     tmp_desc.family_config = (uint8_t *)&tmp_cfg;
 
-    tmp_hw.ops = &cpu_only_ops;
+    tmp_hw.ops = &irq_only_ops;
+    TEST_CHECK(os_uart_backend_register(&tmp_desc, &tmp_hw) == NULL);
+
+    tmp_hw.ops = &poll_only_ops;
     TEST_CHECK(os_uart_backend_register(&tmp_desc, &tmp_hw) == NULL);
 
     tmp_hw.ops = &dma_only_ops;
+    TEST_CHECK(os_uart_backend_register(&tmp_desc, &tmp_hw) != NULL);
+    os_uart_family_reset();
+
+    /* Poll RX must reject non-zero rx_ring and accept ringless rx_ring == NULL */
+    memset(&tmp_dev, 0, sizeof(tmp_dev));
+    tmp_cfg.dma.tx_mode = OS_TRANSPORT_POLL;
+    tmp_cfg.dma.rx_mode = OS_TRANSPORT_POLL;
+    tmp_hw.ops = &poll_only_ops;
+    TEST_CHECK(os_uart_backend_register(&tmp_desc, &tmp_hw) == NULL);
+
+    tmp_cfg.rx_ring = NULL;
+    tmp_cfg.rx_ring_bytes = 0u;
     TEST_CHECK(os_uart_backend_register(&tmp_desc, &tmp_hw) != NULL);
     os_uart_family_reset();
   }
 
   setup_mock_platform(OS_UART_DELIMITER_CRLF, 20u, true);
 
-  /* 1. TX-only UART (rx_ring_bytes == 0): rx_started is false, read -> OS_UNSUPPORTED,
-   *    multi-chunk DMA TX from DTCM works!
+  /* 1. TX-only UART (rx_mode == OS_UART_RX_DISABLED, rx_ring_bytes == 0):
+   *    rx_started is false, read -> OS_UNSUPPORTED, multi-chunk DMA TX from DTCM works!
    */
+  g_uart_devs[0].port.config.rx_mode = OS_UART_RX_DISABLED;
   g_uart_devs[0].port.config.rx_ring = NULL;
   g_uart_devs[0].port.config.rx_ring_bytes = 0u;
-  g_uart_devs[0].port.config.dma.use_rx_dma = false;
+  g_uart_devs[0].port.config.dma.rx_mode = OS_TRANSPORT_POLL;
   TEST_CHECK(os_uart_open(&k_debug_alias, &u).code == OS_OK);
   TEST_CHECK(!g_hw_raw.rx_started);
   TEST_CHECK(os_uart_read(u, rx_out, 16u, OS_DEADLINE_IMMEDIATE, &info).code == OS_UNSUPPORTED);
@@ -1158,6 +1353,180 @@ int main(void)
     {
       return 1;
     }
+
+  /* 10. Three-tier Poll transport: TX/RX Poll, Raw + IDLE, Delimited CRLF + Overlong,
+   *     7-bit parity mask, concurrent reader OS_BUSY, deadline timeout, and cross-task abort!
+   */
+  {
+    test_listener_ctx lctx;
+    os_uart_state st;
+    uint32_t sent = 0u;
+    uint8_t out_buf[32];
+
+    setup_mock_platform(OS_UART_DELIMITER_CRLF, 12u, false);
+    g_uart_devs[0].port.config.rx_ring = NULL;
+    g_uart_devs[0].port.config.rx_ring_bytes = 0u;
+    g_uart_devs[0].port.config.dma.tx_mode = OS_TRANSPORT_POLL;
+    g_uart_devs[0].port.config.dma.rx_mode = OS_TRANSPORT_POLL;
+
+    g_uart_devs[1].port.config.rx_ring = NULL;
+    g_uart_devs[1].port.config.rx_ring_bytes = 0u;
+    g_uart_devs[1].port.config.dma.tx_mode = OS_TRANSPORT_POLL;
+    g_uart_devs[1].port.config.dma.rx_mode = OS_TRANSPORT_POLL;
+
+    /* Raw Poll UART: open starts NO background RX IRQ/DMA */
+    TEST_CHECK(os_uart_open(&k_debug_alias, &u).code == OS_OK);
+    TEST_CHECK(!g_hw_raw.rx_started);
+
+    memset(&lctx, 0, sizeof(lctx));
+    lctx.base.on_event = on_test_uart_event;
+    TEST_CHECK(os_uart_set_listener(u, &lctx.base,
+                                    OS_UART_EV_RX_READY | OS_UART_EV_TX_DONE | OS_UART_EV_ERROR).code == OS_OK);
+
+    /* Poll TX: success, deadline timeout partial sent, IO error, and cross-thread abort */
+    TEST_CHECK(os_uart_send(u, (const uint8_t *)"POLLTX", 6u, OS_DEADLINE_MS(200), &sent).code == OS_OK);
+    TEST_CHECK(sent == 6u && g_hw_raw.tx_len == 6u);
+    TEST_CHECK(memcmp(g_hw_raw.tx_capture, "POLLTX", 6u) == 0);
+    TEST_CHECK(lctx.tx_done_count == 1);
+
+    g_hw_raw.poll_tx_stall_after = 3u;
+    TEST_CHECK(os_uart_send(u, (const uint8_t *)"ABCDEF", 6u, OS_DEADLINE_MS(20), &sent).code == OS_TIMEOUT);
+    TEST_CHECK(sent == 3u);
+    g_hw_raw.poll_tx_stall_after = 0u;
+
+    g_hw_raw.poll_tx_force_io_err = true;
+    TEST_CHECK(os_uart_send(u, (const uint8_t *)"ERR!", 4u, OS_DEADLINE_MS(200), &sent).code == OS_IO_ERROR);
+    TEST_CHECK(sent == 2u && lctx.error_count == 1);
+    g_hw_raw.poll_tx_force_io_err = false;
+
+    /* Poll RX: 7-bit parity mask + IDLE frame end */
+    {
+      os_uart_line line7 = { 115200u, 7u, OS_UART_PARITY_EVEN, 2u };
+      uint8_t wire7[4] = { 0xC8u, 0x49u, 0xA1u, 0x8Au }; /* "HI!\n" with MSB parity set */
+      TEST_CHECK(os_uart_configure(u, &line7).code == OS_OK);
+      memcpy(g_hw_raw.poll_rx_fifo, wire7, 4u);
+      g_hw_raw.poll_rx_head = 0u;
+      g_hw_raw.poll_rx_tail = 4u;
+      g_hw_raw.poll_rx_idle_after = 4u;
+
+      memset(out_buf, 0, sizeof(out_buf));
+      TEST_CHECK(os_uart_read(u, out_buf, sizeof(out_buf), OS_DEADLINE_MS(200), &info).code == OS_OK);
+      TEST_CHECK(info.bytes_read == 4u);
+      TEST_CHECK((info.flags & OS_UART_RX_IDLE_END) != 0u);
+      TEST_CHECK(memcmp(out_buf, "HI!\n", 4u) == 0);
+      TEST_CHECK(lctx.rx_ready_count == 1);
+    }
+
+    /* Poll RX concurrent second reader OS_BUSY + cross-thread os_uart_abort -> OS_CANCELLED */
+    {
+      blocked_read_arg br;
+      HANDLE th;
+      g_hw_raw.poll_rx_head = 0u;
+      g_hw_raw.poll_rx_tail = 0u;
+      g_hw_raw.poll_enter_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+      memset(&br, 0, sizeof(br));
+      br.uart = u;
+      br.entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+      th = CreateThread(NULL, 0u, blocked_read_thread, &br, 0u, NULL);
+      TEST_CHECK(th != NULL);
+      TEST_CHECK(WaitForSingleObject(g_hw_raw.poll_enter_event, 1000u) == WAIT_OBJECT_0);
+
+      /* Concurrent second reader must fail immediately with OS_BUSY; configure must also fail OS_BUSY */
+      TEST_CHECK(os_uart_read(u, out_buf, sizeof(out_buf), OS_DEADLINE_IMMEDIATE, &info).code == OS_BUSY);
+      {
+        os_uart_line line8 = { 115200u, 8u, OS_UART_PARITY_NONE, 2u };
+        TEST_CHECK(os_uart_configure(u, &line8).code == OS_BUSY);
+      }
+
+      TEST_CHECK(os_uart_abort(u).code == OS_OK);
+      TEST_CHECK(WaitForSingleObject(th, 1000u) == WAIT_OBJECT_0);
+      CloseHandle(th);
+      CloseHandle(br.entered);
+      CloseHandle(g_hw_raw.poll_enter_event);
+      g_hw_raw.poll_enter_event = NULL;
+      TEST_CHECK(br.res.code == OS_CANCELLED);
+    }
+
+    /* Partial Poll RX bytes consumed before cross-thread os_uart_abort must be accounted in dropped_bytes */
+    {
+      blocked_read_arg br;
+      HANDLE th;
+      LONG err_before = lctx.error_count;
+
+      memcpy(g_hw_raw.poll_rx_fifo, "ABC", 3u);
+      g_hw_raw.poll_rx_head = 0u;
+      g_hw_raw.poll_rx_tail = 3u;
+      g_hw_raw.poll_rx_idle_after = 0u;
+      g_hw_raw.poll_enter_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+      memset(&br, 0, sizeof(br));
+      br.uart = u;
+      br.entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+      th = CreateThread(NULL, 0u, blocked_read_thread, &br, 0u, NULL);
+      TEST_CHECK(th != NULL);
+      TEST_CHECK(WaitForSingleObject(g_hw_raw.poll_enter_event, 1000u) == WAIT_OBJECT_0);
+      Sleep(15);
+
+      TEST_CHECK(os_uart_abort(u).code == OS_OK);
+      TEST_CHECK(WaitForSingleObject(th, 1000u) == WAIT_OBJECT_0);
+      CloseHandle(th);
+      CloseHandle(br.entered);
+      CloseHandle(g_hw_raw.poll_enter_event);
+      g_hw_raw.poll_enter_event = NULL;
+      TEST_CHECK(br.res.code == OS_CANCELLED);
+      TEST_CHECK(lctx.error_count == err_before + 1);
+
+      TEST_CHECK(os_uart_get_state(u, &st).code == OS_OK);
+      TEST_CHECK(st.dropped_bytes == 3u);
+
+      {
+        os_uart_line line8 = { 115200u, 8u, OS_UART_PARITY_NONE, 2u };
+        TEST_CHECK(os_uart_configure(u, &line8).code == OS_OK);
+      }
+      g_hw_raw.poll_rx_fifo[0] = 'Z';
+      g_hw_raw.poll_rx_head = 0u;
+      g_hw_raw.poll_rx_tail = 1u;
+      g_hw_raw.poll_rx_idle_after = 1u;
+      TEST_CHECK(os_uart_read(u, out_buf, sizeof(out_buf), OS_DEADLINE_MS(200), &info).code == OS_OK);
+      TEST_CHECK(info.bytes_read == 1u && out_buf[0] == 'Z');
+      TEST_CHECK((info.flags & OS_UART_RX_DROPPED) != 0u && info.dropped_bytes == 3u);
+    }
+
+    TEST_CHECK(os_uart_get_state(u, &st).code == OS_OK);
+    TEST_CHECK(st.tx_bytes == 11u && st.rx_bytes == 5u && st.dropped_bytes == 3u && st.error_count == 1u);
+    TEST_CHECK(os_uart_close(u, OS_DEADLINE_MS(500)).code == OS_OK);
+
+    /* Delimited Poll RX (ring_bytes == 0, CRLF, max_packet_bytes == 12) */
+    TEST_CHECK(os_uart_open(&k_delim_alias, &u).code == OS_OK);
+    TEST_CHECK(!g_hw_delim.rx_started);
+
+    memcpy(g_hw_delim.poll_rx_fifo, "PING\r\n", 6u);
+    g_hw_delim.poll_rx_head = 0u;
+    g_hw_delim.poll_rx_tail = 6u;
+    TEST_CHECK(os_uart_read(u, out_buf, sizeof(out_buf), OS_DEADLINE_MS(200), &info).code == OS_OK);
+    TEST_CHECK(info.bytes_read == 6u && (info.flags & OS_UART_RX_PACKET) != 0u);
+    TEST_CHECK(memcmp(out_buf, "PING\r\n", 6u) == 0);
+
+    /* Overlong packet (18B > 12B) followed immediately by valid "OK\r\n" */
+    memcpy(g_hw_delim.poll_rx_fifo, "0123456789ABCDEF\r\nOK\r\n", 22u);
+    g_hw_delim.poll_rx_head = 0u;
+    g_hw_delim.poll_rx_tail = 22u;
+    TEST_CHECK(os_uart_read(u, out_buf, sizeof(out_buf), OS_DEADLINE_MS(200), &info).code == OS_OK);
+    TEST_CHECK(info.bytes_read == 4u);
+    TEST_CHECK((info.flags & (OS_UART_RX_PACKET | OS_UART_RX_DROPPED)) ==
+               (OS_UART_RX_PACKET | OS_UART_RX_DROPPED));
+    TEST_CHECK(info.dropped_bytes == 18u);
+    TEST_CHECK(memcmp(out_buf, "OK\r\n", 4u) == 0);
+
+    /* Exact boundary overlong (13B > 12B where CRLF straddles byte 12 & 13) with empty FIFO behind */
+    memcpy(g_hw_delim.poll_rx_fifo, "0123456789A\r\n", 13u);
+    g_hw_delim.poll_rx_head = 0u;
+    g_hw_delim.poll_rx_tail = 13u;
+    TEST_CHECK(os_uart_read(u, out_buf, sizeof(out_buf), OS_DEADLINE_MS(200), &info).code == OS_OK);
+    TEST_CHECK(info.bytes_read == 0u);
+    TEST_CHECK((info.flags & OS_UART_RX_DROPPED) != 0u && info.dropped_bytes == 13u);
+
+    TEST_CHECK(os_uart_close(u, OS_DEADLINE_MS(500)).code == OS_OK);
+  }
 
   os_uart_family_reset();
   printf("typed_uart_family: PASS\n");

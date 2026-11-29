@@ -12,6 +12,8 @@
 extern "C" {
 #endif
 
+#define OS_SPI_POLL_FASTPATH_BYTES 8u
+
 typedef struct os_spi_family_config_t
 {
   uint32_t max_hz;
@@ -29,8 +31,14 @@ typedef struct os_spi_backend_ops
                          uint32_t *out_actual_hz);
   os_result (*set_cs)(os_spi_backend *hw, uint32_t cs_id, bool active);
 
-  /* Transfer primitives: either side may be NULL when unsupported */
-  os_result (*xfer_cpu)(os_spi_backend *hw,
+  /* Three-tier transfer primitives: unused transport slots may be NULL */
+  os_result (*xfer_poll)(os_spi_backend *hw,
+                         const uint8_t *tx_buf,
+                         uint8_t *rx_buf,
+                         uint32_t len,
+                         os_deadline deadline,
+                         const volatile bool *abort_flag);
+  os_result (*xfer_irq)(os_spi_backend *hw,
                         const uint8_t *tx_buf,
                         uint8_t *rx_buf,
                         uint32_t len);

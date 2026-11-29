@@ -31,6 +31,17 @@ FORBIDDEN_ACTIVE_V1_SYMBOLS = {
     "typed_engine",
     "typed_dispatch",
     "os_abi_header",
+    "os_dtb_early_header",
+    "os_dtb_early_flags",
+    "OS_DTB_EARLY_MAGIC",
+    "OS_DTB_EARLY_HEADER_SIZE",
+    "OS_DTB_EARLY_CLOCK_WORDS",
+    "OS_DTB_EARLY_CONSOLE_WORDS",
+    "os_dtb_early_header_valid",
+    "os_dtb_early_header_check",
+    "TwoStageDtbWriter",
+    "NuttXTwoStageDtbEmitter",
+    "stm32h7_stage0_dtb_blob",
 }
 
 SYMBOL_TOKEN_RE = re.compile(r"^`([^`\n]+)`$")
@@ -98,7 +109,7 @@ def should_check_symbol(token: str) -> str | None:
             return parts[-1]
 
     # C / C# identifier prefixes we own
-    if re.fullmatch(r"(?:os_[a-z0-9_]+|OS_[A-Z0-9_]+|stm32h7_[a-z0-9_]+|STM32H7_[A-Z0-9_]+|w25qxx_[a-z0-9_]+|W25QXX(?:_[A-Z0-9_]+)?|(?:Ics|Stm32H7|W25qxx|Uart|Spi|Mtd|Board|DerivedBoard|Firmware|TwoStageDtb|Fdt|CValue)[A-Za-z0-9_]*)", s):
+    if re.fullmatch(r"(?:os_[a-z0-9_]+|OS_[A-Z0-9_]+|stm32h7_[a-z0-9_]+|STM32H7_[A-Z0-9_]+|w25qxx_[a-z0-9_]+|W25QXX(?:_[A-Z0-9_]+)?|(?:Ics|Stm32H7|W25qxx|Uart|Spi|Mtd|Board|DerivedBoard|Firmware|PlatformDtb|Fdt|CValue)[A-Za-z0-9_]*)", s):
         return s
 
     return None

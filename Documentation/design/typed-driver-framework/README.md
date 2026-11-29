@@ -11,7 +11,7 @@
 1. **[产品与系统架构总纲（PRODUCT-ARCHITECTURE.md）](PRODUCT-ARCHITECTURE.md)** — **#1 权威产品与架构宪章**
    产品定位（单固件多硬件与预留驱动为第一功能）、最高工程准则、工程角色与目标体验、分层与依赖规则、核心设计准则、上游接缝与验收试金石。
 2. **[v2 重构需求规格（v2-requirements.md）](v2-requirements.md)** — **规范性需求与验收依据**
-   已确定的设计决策（DEC-1 至 DEC-17）、Host `CSConfig` 六模块解耦与单 `BoardDefinition` / `DerivedBoard<T>` 契约、两段式 `.dtb` 与固件侧契约、STM32H7 适配要求、自动化测试与板测矩阵。
+   已确定的设计决策（DEC-1 至 DEC-17）、Host `CSConfig` 六模块解耦与单 `BoardDefinition` / `DerivedBoard<T>` 契约、纯标准 FDT（`0xd00dfeed`）`.dtb` 与固件侧契约、STM32H7 适配要求、自动化测试与板测矩阵。
 3. **[NuttX 设备树与驱动开发约定（../../../AGENTS.md）](../../../AGENTS.md)** — **日常工程与审阅验收纪律**
 
 ---
@@ -22,10 +22,10 @@
 - **[公开 C API 索引（API-INDEX.md）](API-INDEX.md)** — 由 `nuttx/tools/generate_typed_api_index.py` 直接从 `nuttx/include/nuttx/typed/**/*.h` 生成的完整公开头文件、类型、宏与函数清单。
 - **架构决策记录（`adr/`）**：
   - [ADR-001：CSConfig 通用开源底座与 NuttX 宿主插件彻底解耦](adr/ADR-001-csconfig-open-core-separation.md)
-  - [ADR-002：两段式 `.dtb` 引导与单固件多板预留机制](adr/ADR-002-two-stage-dtb-and-single-firmware-multiboard.md)
+  - [ADR-002：纯标准 FDT `.dtb` 引导、编译期时钟结构体与单固件多板预留机制](adr/ADR-002-two-stage-dtb-and-single-firmware-multiboard.md)
   - [ADR-003：零 `void*` 强类型句柄、侵入式后端与会话并发模型](adr/ADR-003-zero-void-ptr-handles-and-session-models.md)
   - [ADR-004：多主控、多内存域与 Cache Line 安全契约](adr/ADR-004-multi-domain-dma-and-cacheline-safety.md)
-  - [ADR-005：全可缓存内存、内核全托管 DMA 与极简芯片对接设计（伪代码定稿）](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)
+  - [ADR-005：全可缓存内存、内核全托管 DMA 与 `Poll / Irq / Dma` 三态传输对接设计](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)
 - **历史诊断与演进背景**：
   - [设计与实现问题审阅报告（design-and-implementation-review.md）](design-and-implementation-review.md) — I1–I40 问题台账与 v2 减法重构推导依据。
 

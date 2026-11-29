@@ -53,7 +53,7 @@ public sealed class SpiFamily : IFamilyPackage
     public static DriverSupport Support(
         DriverRef driver,
         uint maxDevices = 1,
-        bool useDma = false,
+        TransportMode transport = TransportMode.Irq,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
     {
@@ -69,8 +69,9 @@ public sealed class SpiFamily : IFamilyPackage
             driver,
             maxDevices,
             null,
-            useDma ? ["OS_DMA"] : null,
-            new SourceRef(file, member));
+            transport == TransportMode.Dma ? ["OS_DMA"] : null,
+            new SourceRef(file, member),
+            [transport]);
     }
 
     public static FamilyCapacity Max(
@@ -199,7 +200,7 @@ public abstract class SpiBusNodeBase : ISpiBus
     protected SpiBusNodeBase(
         string name,
         uint maxHz,
-        bool useDma = false,
+        TransportMode transport = TransportMode.Irq,
         uint maxSessions = 8,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
@@ -207,7 +208,7 @@ public abstract class SpiBusNodeBase : ISpiBus
     {
         Name = name;
         MaxHz = maxHz;
-        UseDma = useDma;
+        Transport = transport;
         MaxSessions = maxSessions;
         Source = source ?? new SourceRef(callerFile, callerMember);
     }
@@ -223,7 +224,7 @@ public abstract class SpiBusNodeBase : ISpiBus
     public virtual IEnumerable<StorageRequest> Storage => [];
 
     public uint MaxHz { get; }
-    public bool UseDma { get; }
+    public TransportMode Transport { get; }
     public uint MaxSessions { get; }
 
     protected virtual IChip? Chip => null;
@@ -235,15 +236,23 @@ public abstract class SpiBusNodeBase : ISpiBus
     protected virtual uint TxDmaMaxStepBytes => 0;
     protected virtual uint RxDmaMaxStepBytes => 0;
 
-    public FamilyDmaCaps DmaCaps => new(
-        UseTxDma: UseDma && TxDmaMasterId is < 64u,
-        TxMasterId: (byte)(UseDma && TxDmaMasterId is < 64u ? TxDmaMasterId.Value : 0u),
-        TxAlignBytes: TxDmaAlignBytes,
-        TxMaxStepBytes: UseDma && TxDmaMasterId is < 64u ? TxDmaMaxStepBytes : 0u,
-        UseRxDma: UseDma && RxDmaMasterId is < 64u,
-        RxMasterId: (byte)(UseDma && RxDmaMasterId is < 64u ? RxDmaMasterId.Value : 0u),
-        RxAlignBytes: RxDmaAlignBytes,
-        RxMaxStepBytes: UseDma && RxDmaMasterId is < 64u ? RxDmaMaxStepBytes : 0u);
+    public FamilyDmaCaps DmaCaps
+    {
+        get
+        {
+            bool useTxDma = Transport == TransportMode.Dma && TxDmaMasterId is < 64u;
+            bool useRxDma = Transport == TransportMode.Dma && RxDmaMasterId is < 64u;
+            return new FamilyDmaCaps(
+                TxMode: Transport,
+                TxMasterId: (byte)(useTxDma ? TxDmaMasterId!.Value : 0u),
+                TxAlignBytes: TxDmaAlignBytes,
+                TxMaxStepBytes: useTxDma ? TxDmaMaxStepBytes : 0u,
+                RxMode: Transport,
+                RxMasterId: (byte)(useRxDma ? RxDmaMasterId!.Value : 0u),
+                RxAlignBytes: RxDmaAlignBytes,
+                RxMaxStepBytes: useRxDma ? RxDmaMaxStepBytes : 0u);
+        }
+    }
 
     public CValue FamilyConfig => new CStruct(
         SpiFamily.Ref.FamilyConfigType,
@@ -271,18 +280,25 @@ public abstract class SpiBusNodeBase : ISpiBus
                 $"SPI bus '{Name}' MaxSessions ({MaxSessions}) must be within 1..8.");
         }
 
-        if (UseDma)
+        if (!Enum.IsDefined(Transport))
         {
-            if (!Driver.SupportsDma)
-            {
-                ctx.Error(Source, "OSCFG_CONFIG_MISSING",
-                    $"SPI bus '{Name}' enables DMA, but driver '{Driver.Symbol}' does not support DMA operations (SupportsDma=false).");
-            }
+            ctx.Error(Source, "OSCFG_CONFIG_MISSING",
+                $"SPI bus '{Name}' transport ({Transport}) is not a valid TransportMode value.");
+            return;
+        }
 
+        if (!Driver.SupportsTransport(Transport))
+        {
+            ctx.Error(Source, "OSCFG_CONFIG_MISSING",
+                $"SPI bus '{Name}' requests TransportMode.{Transport}, which is not supported by driver '{Driver.Symbol}' (Supports{Transport}=false).");
+        }
+
+        if (Transport == TransportMode.Dma)
+        {
             if (TxDmaMasterId is null || RxDmaMasterId is null)
             {
                 ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                    $"SPI bus '{Name}' enables DMA and requires both TX and RX DMA master IDs.");
+                    $"SPI bus '{Name}' uses TransportMode.Dma and requires both TX and RX DMA master IDs.");
             }
             else
             {
@@ -290,10 +306,10 @@ public abstract class SpiBusNodeBase : ISpiBus
                 ValidateDirectionMaster(ctx, "RX", RxDmaMasterId.Value, RxDmaAlignBytes);
             }
         }
-        else if (!Driver.SupportsCpu)
+        else if (TxDmaMasterId is not null || RxDmaMasterId is not null)
         {
             ctx.Error(Source, "OSCFG_CONFIG_MISSING",
-                $"SPI bus '{Name}' uses CPU/IRQ mode (useDma=false), but driver '{Driver.Symbol}' is DMA-only (SupportsCpu=false).");
+                $"SPI bus '{Name}' uses TransportMode.{Transport} and must not bind DMA master IDs.");
         }
     }
 

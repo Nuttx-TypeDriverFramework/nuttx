@@ -20,8 +20,8 @@ public static class PlatformArtifacts
         ArtifactStaging.PublishDirectory(published, staging =>
         {
             byte[] fingerprint = FirmwareFingerprintEmitter.ComputeBytes(profile);
-            byte[] mainDtb = NuttXTwoStageDtbEmitter.EmitDtb(profile.MainPlatform, fingerprint);
-            string mainHex = NuttXTwoStageDtbEmitter.EmitHex(profile.MainPlatform, mainDtb);
+            byte[] mainDtb = NuttXDtbEmitter.EmitDtb(profile.MainPlatform, fingerprint);
+            string mainHex = NuttXDtbEmitter.EmitHex(profile.MainPlatform, mainDtb);
 
             File.WriteAllText(
                 Path.Combine(staging, "firmware_fingerprint.h"),
@@ -45,8 +45,8 @@ public static class PlatformArtifacts
             foreach (var derived in profile.DerivedBoards)
             {
                 string stem = HardwareProfile.SanitizeFileName(derived.Platform.BoardName);
-                byte[] derivedDtb = NuttXTwoStageDtbEmitter.EmitDtb(derived.Platform, fingerprint);
-                string derivedHex = NuttXTwoStageDtbEmitter.EmitHex(derived.Platform, derivedDtb);
+                byte[] derivedDtb = NuttXDtbEmitter.EmitDtb(derived.Platform, fingerprint);
+                string derivedHex = NuttXDtbEmitter.EmitHex(derived.Platform, derivedDtb);
                 File.WriteAllBytes(Path.Combine(staging, stem + ".dtb"), derivedDtb);
                 File.WriteAllText(Path.Combine(staging, stem + "-dtb.hex"), derivedHex, Utf8NoBom);
             }
@@ -64,8 +64,8 @@ public static class PlatformArtifacts
         {
             byte[] fingerprint = FirmwareFingerprintEmitter.ComputeBytes(profile);
             string mainStem = HardwareProfile.SanitizeFileName(profile.MainPlatform.BoardName);
-            byte[] mainDtb = NuttXTwoStageDtbEmitter.EmitDtb(profile.MainPlatform, fingerprint);
-            string mainHex = NuttXTwoStageDtbEmitter.EmitHex(profile.MainPlatform, mainDtb);
+            byte[] mainDtb = NuttXDtbEmitter.EmitDtb(profile.MainPlatform, fingerprint);
+            string mainHex = NuttXDtbEmitter.EmitHex(profile.MainPlatform, mainDtb);
 
             File.WriteAllBytes(Path.Combine(staging, mainStem + ".dtb"), mainDtb);
             File.WriteAllText(Path.Combine(staging, mainStem + "-dtb.hex"), mainHex, Utf8NoBom);
@@ -78,8 +78,8 @@ public static class PlatformArtifacts
             foreach (var derived in profile.DerivedBoards)
             {
                 string stem = HardwareProfile.SanitizeFileName(derived.Platform.BoardName);
-                byte[] derivedDtb = NuttXTwoStageDtbEmitter.EmitDtb(derived.Platform, fingerprint);
-                string derivedHex = NuttXTwoStageDtbEmitter.EmitHex(derived.Platform, derivedDtb);
+                byte[] derivedDtb = NuttXDtbEmitter.EmitDtb(derived.Platform, fingerprint);
+                string derivedHex = NuttXDtbEmitter.EmitHex(derived.Platform, derivedDtb);
                 File.WriteAllBytes(Path.Combine(staging, stem + ".dtb"), derivedDtb);
                 File.WriteAllText(Path.Combine(staging, stem + "-dtb.hex"), derivedHex, Utf8NoBom);
             }

@@ -20,7 +20,7 @@ public static class FdtDecoder
     {
         public required string Name { get; init; }
         public required string Path { get; init; }
-        public List<(string Name, byte[] Bytes)> Properties { get; } = [];
+        public List<(string Name, byte[] Bytes, int DataOffset)> Properties { get; } = [];
         public List<DecodedNode> Children { get; } = [];
         public HashSet<string> PropertyNames { get; } = new(StringComparer.Ordinal);
         public HashSet<string> ChildNames { get; } = new(StringComparer.Ordinal);
@@ -42,54 +42,8 @@ public static class FdtDecoder
 
     public static string DecodeToJson(ReadOnlySpan<byte> dtb)
     {
-        if (dtb.Length < TwoStageDtbWriter.EarlyHeaderSize)
-            throw new InvalidDataException($"Invalid two-stage DTB: file is only {dtb.Length} bytes (expected >= {TwoStageDtbWriter.EarlyHeaderSize}-byte early header).");
-
-        uint earlyMagic = BinaryPrimitives.ReadUInt32LittleEndian(dtb[0x00..0x04]);
-        if (earlyMagic != TwoStageDtbWriter.EarlyHeaderMagic)
-            throw new InvalidDataException($"Invalid early header magic 0x{earlyMagic:x8} (expected 0x{TwoStageDtbWriter.EarlyHeaderMagic:x8}).");
-
-        uint formatVersion = BinaryPrimitives.ReadUInt32LittleEndian(dtb[0x04..0x08]);
-        if (formatVersion != TwoStageDtbWriter.FormatVersion)
-            throw new InvalidDataException($"Unsupported early header format_version {formatVersion} (expected {TwoStageDtbWriter.FormatVersion}).");
-
-        uint headerSize = BinaryPrimitives.ReadUInt32LittleEndian(dtb[0x08..0x0C]);
-        if (headerSize != TwoStageDtbWriter.EarlyHeaderSize)
-            throw new InvalidDataException($"Invalid early header size {headerSize} (expected {TwoStageDtbWriter.EarlyHeaderSize}).");
-
-        uint earlyTotalSize = BinaryPrimitives.ReadUInt32LittleEndian(dtb[0x0C..0x10]);
-        uint expectedCrc32 = BinaryPrimitives.ReadUInt32LittleEndian(dtb[0x10..0x14]);
-        uint fdtOffset = BinaryPrimitives.ReadUInt32LittleEndian(dtb[0x14..0x18]);
-        uint fdtSize = BinaryPrimitives.ReadUInt32LittleEndian(dtb[0x18..0x1C]);
-        uint flags = BinaryPrimitives.ReadUInt32LittleEndian(dtb[0x1C..0x20]);
-
-        if (fdtOffset != TwoStageDtbWriter.EarlyHeaderSize)
-            throw new InvalidDataException($"Invalid early header fdt_offset {fdtOffset} (expected {TwoStageDtbWriter.EarlyHeaderSize}).");
-        if (fdtSize < 40u)
-            throw new InvalidDataException($"Invalid early header fdt_size {fdtSize} (expected >= 40).");
-        if ((ulong)fdtOffset + fdtSize != earlyTotalSize)
-            throw new InvalidDataException($"Early header total_size {earlyTotalSize} does not match fdt_offset + fdt_size ({(ulong)fdtOffset + fdtSize}).");
-        if (earlyTotalSize != (uint)dtb.Length)
-            throw new InvalidDataException($"Early header total_size {earlyTotalSize} does not match DTB byte length {dtb.Length}.");
-        if ((flags & ~(TwoStageDtbWriter.FlagEarlyClock | TwoStageDtbWriter.FlagEarlyConsole)) != 0u)
-            throw new InvalidDataException($"Unsupported early header flags 0x{flags:x8}.");
-
-        uint actualCrc32 = Crc32Ieee.ComputeWithZeroedCrcSlot(dtb[..(int)earlyTotalSize]);
-        if (actualCrc32 != expectedCrc32)
-            throw new InvalidDataException($"Early header CRC32 mismatch: got 0x{actualCrc32:x8}, header says 0x{expectedCrc32:x8}.");
-
-        ReadOnlySpan<byte> fingerprint = dtb.Slice(0x20, TwoStageDtbWriter.FingerprintSize);
-        var clockWords = new uint[TwoStageDtbWriter.EarlyClockMaxBytes / 4u];
-        for (int i = 0; i < clockWords.Length; i++)
-            clockWords[i] = BinaryPrimitives.ReadUInt32LittleEndian(dtb.Slice(0x40 + i * 4, 4));
-        var consoleWords = new uint[TwoStageDtbWriter.EarlyConsoleMaxBytes / 4u];
-        for (int i = 0; i < consoleWords.Length; i++)
-            consoleWords[i] = BinaryPrimitives.ReadUInt32LittleEndian(dtb.Slice(0xA0 + i * 4, 4));
-
-        ReadOnlySpan<byte> fdtSlice = dtb.Slice((int)fdtOffset, (int)fdtSize);
-        DecodedFdt fdt = ParseFdt(fdtSlice);
-        if (fdt.TotalSize != fdtSize)
-            throw new InvalidDataException($"Inner FDT totalSize {fdt.TotalSize} does not match early header fdt_size {fdtSize}.");
+        DecodedFdt fdt = ParseFdt(dtb, requireExactLength: true);
+        ValidateOptionalPlatformIntegrity(dtb[..(int)fdt.TotalSize], fdt.Root);
 
         using var ms = new MemoryStream();
         using (var writer = new Utf8JsonWriter(ms, new JsonWriterOptions
@@ -99,32 +53,6 @@ public static class FdtDecoder
         }))
         {
             writer.WriteStartObject();
-
-            writer.WritePropertyName("earlyHeader");
-            writer.WriteStartObject();
-            writer.WriteString("magic", $"0x{earlyMagic:x8}");
-            writer.WriteNumber("formatVersion", formatVersion);
-            writer.WriteNumber("headerSize", headerSize);
-            writer.WriteNumber("totalSize", earlyTotalSize);
-            writer.WriteString("crc32", $"0x{expectedCrc32:x8}");
-            writer.WriteNumber("fdtOffset", fdtOffset);
-            writer.WriteNumber("fdtSize", fdtSize);
-            writer.WriteNumber("flags", flags);
-            writer.WriteBoolean("hasEarlyClock", (flags & TwoStageDtbWriter.FlagEarlyClock) != 0);
-            writer.WriteBoolean("hasEarlyConsole", (flags & TwoStageDtbWriter.FlagEarlyConsole) != 0);
-            writer.WriteString("firmwareFingerprint", Convert.ToHexStringLower(fingerprint));
-            writer.WritePropertyName("clockWords");
-            writer.WriteStartArray();
-            foreach (uint w in clockWords)
-                writer.WriteStringValue($"0x{w:x8}");
-            writer.WriteEndArray();
-            writer.WritePropertyName("consoleWords");
-            writer.WriteStartArray();
-            foreach (uint w in consoleWords)
-                writer.WriteStringValue($"0x{w:x8}");
-            writer.WriteEndArray();
-            writer.WriteEndObject();
-
             WriteFdtBody(writer, fdt);
             writer.WriteEndObject();
         }
@@ -134,7 +62,8 @@ public static class FdtDecoder
 
     public static string DecodeRawFdtToJson(ReadOnlySpan<byte> dtb)
     {
-        DecodedFdt fdt = ParseFdt(dtb);
+        DecodedFdt fdt = ParseFdt(dtb, requireExactLength: false);
+        ValidateOptionalPlatformIntegrity(dtb[..(int)fdt.TotalSize], fdt.Root);
 
         using var ms = new MemoryStream();
         using (var writer = new Utf8JsonWriter(ms, new JsonWriterOptions
@@ -151,7 +80,57 @@ public static class FdtDecoder
         return Encoding.UTF8.GetString(ms.ToArray()) + "\n";
     }
 
-    private static DecodedFdt ParseFdt(ReadOnlySpan<byte> dtb)
+    private static void ValidateOptionalPlatformIntegrity(ReadOnlySpan<byte> fdtImage, DecodedNode root)
+    {
+        (string Name, byte[] Bytes, int DataOffset)? crcProp = null;
+        (string Name, byte[] Bytes, int DataOffset)? verProp = null;
+        (string Name, byte[] Bytes, int DataOffset)? fpProp = null;
+
+        foreach (var prop in root.Properties)
+        {
+            switch (prop.Name)
+            {
+                case "crc32":
+                    crcProp = prop;
+                    break;
+                case "format-version":
+                    verProp = prop;
+                    break;
+                case "firmware-fingerprint":
+                    fpProp = prop;
+                    break;
+            }
+        }
+
+        if (crcProp is null && verProp is null && fpProp is null)
+            return;
+
+        if (crcProp is not { } crc)
+            throw new InvalidDataException("Platform FDT root node is missing 'crc32' property.");
+        if (crc.Bytes.Length != 4)
+            throw new InvalidDataException($"Invalid root 'crc32' property length {crc.Bytes.Length} (expected 4).");
+
+        uint expectedCrc32 = BinaryPrimitives.ReadUInt32BigEndian(crc.Bytes);
+        uint actualCrc32 = Crc32Ieee.ComputeWithZeroedSlot(fdtImage, crc.DataOffset);
+        if (actualCrc32 != expectedCrc32)
+            throw new InvalidDataException($"DTB CRC32 mismatch: got 0x{actualCrc32:x8}, root 'crc32' says 0x{expectedCrc32:x8}.");
+
+        if (verProp is { } ver)
+        {
+            if (ver.Bytes.Length != 4)
+                throw new InvalidDataException($"Invalid root 'format-version' property length {ver.Bytes.Length} (expected 4).");
+            uint formatVersion = BinaryPrimitives.ReadUInt32BigEndian(ver.Bytes);
+            if (formatVersion != PlatformDtbWriter.FormatVersion)
+                throw new InvalidDataException($"Unsupported DTB format-version {formatVersion} (expected {PlatformDtbWriter.FormatVersion}).");
+        }
+
+        if (fpProp is { } fp && fp.Bytes.Length != PlatformDtbWriter.FingerprintSize)
+        {
+            throw new InvalidDataException($"Invalid root 'firmware-fingerprint' property length {fp.Bytes.Length} (expected {PlatformDtbWriter.FingerprintSize}).");
+        }
+    }
+
+    private static DecodedFdt ParseFdt(ReadOnlySpan<byte> dtb, bool requireExactLength)
     {
         if (dtb.Length < 40)
             throw new InvalidDataException($"Invalid DTB: file is only {dtb.Length} bytes (expected >= 40-byte FDT header).");
@@ -172,7 +151,7 @@ public static class FdtDecoder
 
         if (version < 17 || lastCompVersion < 16 || lastCompVersion > 17 || version < lastCompVersion)
             throw new InvalidDataException($"Unsupported DTB version {version} (last_comp_version {lastCompVersion}).");
-        if (totalSize < 40 || totalSize > (uint)dtb.Length)
+        if (totalSize < 40 || totalSize > (uint)dtb.Length || (requireExactLength && totalSize != (uint)dtb.Length))
             throw new InvalidDataException($"Invalid DTB totalSize {totalSize} (buffer length {dtb.Length}).");
         if (offDtStruct < 40 || (offDtStruct & 3) != 0 || (ulong)offDtStruct + sizeDtStruct > totalSize || (sizeDtStruct & 3) != 0)
             throw new InvalidDataException("Invalid DTB structure block bounds or alignment.");
@@ -198,7 +177,8 @@ public static class FdtDecoder
 
         var root = ReadStructure(
             image.Slice((int)offDtStruct, (int)sizeDtStruct),
-            image.Slice((int)offDtStrings, (int)sizeDtStrings));
+            image.Slice((int)offDtStrings, (int)sizeDtStrings),
+            (int)offDtStruct);
 
         return new DecodedFdt(
             magic, totalSize, offDtStruct, offDtStrings, offMemRsvmap,
@@ -261,7 +241,7 @@ public static class FdtDecoder
         }
     }
 
-    private static DecodedNode ReadStructure(ReadOnlySpan<byte> structBlock, ReadOnlySpan<byte> stringsBlock)
+    private static DecodedNode ReadStructure(ReadOnlySpan<byte> structBlock, ReadOnlySpan<byte> stringsBlock, int structBaseOffset)
     {
         var stack = new Stack<DecodedNode>();
         DecodedNode? root = null;
@@ -331,9 +311,10 @@ public static class FdtDecoder
                     var owner = stack.Peek();
                     if (!owner.PropertyNames.Add(propName))
                         throw new InvalidDataException($"Duplicate FDT property '{propName}' on '{owner.Path}'.");
+                    int dataOffset = structBaseOffset + pos;
                     byte[] valueBytes = structBlock.Slice(pos, (int)len).ToArray();
                     pos = Align4((long)pos + len, structBlock.Length);
-                    owner.Properties.Add((propName, valueBytes));
+                    owner.Properties.Add((propName, valueBytes, dataOffset));
                     break;
                 }
 
@@ -398,7 +379,7 @@ public static class FdtDecoder
         bool isAliasNode = node.Path == "/aliases";
         writer.WritePropertyName("properties");
         writer.WriteStartObject();
-        foreach (var (propName, propBytes) in node.Properties)
+        foreach (var (propName, propBytes, _) in node.Properties)
         {
             writer.WritePropertyName(propName);
             WritePropertyValue(writer, propName, propBytes, isAliasNode);
@@ -497,6 +478,8 @@ public static class FdtDecoder
     private static bool TryDecodeStringList(string propName, byte[] bytes, bool forceKnownString, out string[]? strings)
     {
         strings = null;
+        if (!forceKnownString && IsKnownNonStringProperty(propName))
+            return false;
         if (bytes[^1] != 0)
             return false;
 
@@ -550,6 +533,13 @@ public static class FdtDecoder
         strings = parts.ToArray();
         return parts.Count > 0;
     }
+
+    private static bool IsKnownNonStringProperty(string name) =>
+        name is "crc32" or "format-version" or "firmware-fingerprint"
+            or "phandle" or "parent" or "console-phandle" or "count"
+            or "init-level" or "is-derived" or "provider" or "kind"
+            or "bytes" or "align" or "access" or "cache-policy"
+            or "cache-line-bytes" or "cpu-base" or "dma-base" or "size" or "master-mask";
 
     private static bool IsKnownStringProperty(string name) =>
         name is "compatible" or "model" or "status" or "device_type" or "name" or "label"

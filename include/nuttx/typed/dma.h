@@ -53,13 +53,20 @@ typedef struct os_cache_ops
   void (*clean_invalidate)(uintptr_t addr, size_t len);
 } os_cache_ops;
 
+typedef enum os_transport_mode
+{
+  OS_TRANSPORT_POLL = 0u,
+  OS_TRANSPORT_IRQ  = 1u,
+  OS_TRANSPORT_DMA  = 2u
+} os_transport_mode;
+
 typedef struct os_family_dma_caps
 {
-  bool use_tx_dma;
+  uint8_t tx_mode;
   uint8_t tx_master_id;
   uint16_t tx_align_bytes;
   uint32_t tx_max_step_bytes;
-  bool use_rx_dma;
+  uint8_t rx_mode;
   uint8_t rx_master_id;
   uint16_t rx_align_bytes;
   uint32_t rx_max_step_bytes;

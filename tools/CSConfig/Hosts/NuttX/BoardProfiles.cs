@@ -3,6 +3,7 @@ using System.Numerics;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
+using CSConfig.Codegen;
 using CSConfig.Config;
 using CSConfig.Hardware;
 using CSConfig.NuttX.Families;
@@ -537,20 +538,6 @@ internal sealed class NuttXPlatform : IPlatform
             EmitterHelpers.NormalizeDiagnosticException(ex, clockSource, sourceRootDirectory, localCtx, "OSCFG_CLOCK_CONFLICT");
         }
 
-        try
-        {
-            byte[]? earlyClockBlob = Clock.EncodeEarlyClockBlob(Devices);
-            if (earlyClockBlob is not null && earlyClockBlob.Length > TwoStageDtbWriter.EarlyClockMaxBytes)
-            {
-                localCtx.Error(clockSource, "OSCFG_CONFIG_MISSING",
-                    $"Early clock blob ({earlyClockBlob.Length} bytes) exceeds {TwoStageDtbWriter.EarlyClockMaxBytes}-byte limit.");
-            }
-        }
-        catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
-        {
-            EmitterHelpers.NormalizeDiagnosticException(ex, clockSource, sourceRootDirectory, localCtx, "OSCFG_CLOCK_CONFLICT");
-        }
-
         foreach (var fam in IncludedFamilies)
         {
             if (!EmitterHelpers.IsSupportedFamilyName(fam.Name))
@@ -722,27 +709,17 @@ internal sealed class NuttXPlatform : IPlatform
         }
 
         var chosenSource = NormalizeSource(Chosen.Source ?? new SourceRef(SourceFile, nameof(BoardDefinition.Chosen)));
-        IDeviceNode? consoleDevice = null;
-        if (!string.IsNullOrWhiteSpace(Chosen.Console) && !byName.TryGetValue(Chosen.Console, out consoleDevice))
+        if (!string.IsNullOrWhiteSpace(Chosen.Console))
         {
-            ctx.Error(chosenSource, "OSCFG_TOPOLOGY",
-                $"Chosen console device '{Chosen.Console}' was not found on board '{BoardName}'.");
-        }
-        else if (consoleDevice is not null)
-        {
-            SourceRef consoleSrc = NormalizeSource(consoleDevice.Source);
-            try
+            if (!byName.TryGetValue(Chosen.Console, out var consoleDev))
             {
-                byte[]? earlyConsoleBlob = consoleDevice.EarlyConsoleBlob;
-                if (earlyConsoleBlob is not null && earlyConsoleBlob.Length > TwoStageDtbWriter.EarlyConsoleMaxBytes)
-                {
-                    ctx.Error(consoleSrc, "OSCFG_CONFIG_MISSING",
-                        $"Early console blob ({earlyConsoleBlob.Length} bytes) exceeds {TwoStageDtbWriter.EarlyConsoleMaxBytes}-byte limit.");
-                }
+                ctx.Error(chosenSource, "OSCFG_TOPOLOGY",
+                    $"Chosen console device '{Chosen.Console}' was not found on board '{BoardName}'.");
             }
-            catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
+            else if (!string.Equals(consoleDev.Family.Name, UartFamily.Ref.Name, StringComparison.OrdinalIgnoreCase))
             {
-                EmitterHelpers.NormalizeDiagnosticException(ex, consoleSrc, sourceRootDirectory, ctx, "OSCFG_CONFIG_MISSING");
+                ctx.Error(chosenSource, "OSCFG_TOPOLOGY",
+                    $"Chosen console device '{Chosen.Console}' on board '{BoardName}' has family '{consoleDev.Family.Name}', expected '{UartFamily.Ref.Name}'.");
             }
         }
 
@@ -759,15 +736,31 @@ internal sealed class NuttXPlatform : IPlatform
             {
                 var supSrc = NormalizeSource(sup.Source ?? new SourceRef(SourceFile, nameof(FirmwareDecl.AlsoSupport)));
                 bool supRequestsDma = sup.ExtraConfigSymbols?.Contains("OS_DMA", StringComparer.Ordinal) == true;
-                if (supRequestsDma && !sup.Driver.SupportsDma)
+                if (sup.RequestedTransports is { Count: > 0 } reqModes)
+                {
+                    foreach (var mode in reqModes)
+                    {
+                        if (!Enum.IsDefined(mode))
+                        {
+                            ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
+                                $"Firmware.AlsoSupport specifies invalid TransportMode '{mode}' for driver '{sup.Driver.Symbol}'.");
+                        }
+                        else if (!sup.Driver.SupportsTransport(mode))
+                        {
+                            ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
+                                $"Firmware.AlsoSupport requests TransportMode.{mode} for driver '{sup.Driver.Symbol}', which does not support {mode} (Supports{mode}=false).");
+                        }
+                    }
+                }
+                else if (supRequestsDma && !sup.Driver.SupportsDma)
                 {
                     ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
                         $"Firmware.AlsoSupport requests DMA for driver '{sup.Driver.Symbol}', which does not support DMA operations (SupportsDma=false).");
                 }
-                else if (!supRequestsDma && !sup.Driver.SupportsCpu)
+                else if (!supRequestsDma && !sup.Driver.SupportsPoll && !sup.Driver.SupportsIrq)
                 {
                     ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                        $"Firmware.AlsoSupport configures CPU mode for driver '{sup.Driver.Symbol}', which is DMA-only (SupportsCpu=false).");
+                        $"Firmware.AlsoSupport configures non-DMA mode for driver '{sup.Driver.Symbol}', which is DMA-only (SupportsPoll=false, SupportsIrq=false).");
                 }
 
                 if (usedSet.Contains(sup.Driver))
@@ -1233,13 +1226,7 @@ public sealed class HardwareProfile
                 }
 
                 var dType = dBoard.GetType();
-                var dFirmwareSrc = new SourceRef(dSource, nameof(BoardDefinition.Firmware));
-                BoardDefinition.ValidateDerivedContract(dType, ctx, dFirmwareSrc);
-                if (HasShadowedFirmwareField(dType))
-                {
-                    ctx.Error(dFirmwareSrc, "OSCFG_TOPOLOGY",
-                        $"Derived board '{dType.Name}' must not declare a field named '{nameof(BoardDefinition.Firmware)}'.");
-                }
+                BoardDefinition.ValidateDerivedContract(dType, ctx, new SourceRef(dSource, nameof(BoardDefinition)));
 
                 var dPlatform = NuttXPlatform.TryCreate(
                     dBoard,
@@ -1417,6 +1404,51 @@ public sealed class HardwareProfile
             }
         }
 
+        {
+            var allFirmwareDevices = mainPlatform.Devices
+                .Concat(loadedDerived.SelectMany(d => d.Platform.Devices))
+                .ToArray();
+            SourceRef fwObjSrc = mainPlatform.NormalizeSource(
+                mainPlatform.Clock.Source ?? new SourceRef(effectiveMainSourceFile, nameof(BoardDefinition.Clock)));
+            try
+            {
+                var fwObjects = mainPlatform.Chip.BuildFirmwareObjects(mainPlatform, allFirmwareDevices);
+                var validDevices = new HashSet<IDeviceNode>(allFirmwareDevices, ReferenceEqualityComparer.Instance);
+                var validProviders = new Dictionary<string, IProviderNode>(StringComparer.Ordinal);
+                foreach (var p in mainPlatform.Providers)
+                    validProviders.TryAdd(p.Symbol, p);
+
+                var seenFwObjSyms = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var obj in fwObjects)
+                {
+                    if (obj is null || obj.Value is null || !CValueEmitter.IsValidIdentifier(obj.Symbol))
+                    {
+                        ctx.Error(fwObjSrc, "OSCFG_CONFIG_MISSING",
+                            $"Invalid firmware C object symbol '{obj?.Symbol ?? "<null>"}'.");
+                        continue;
+                    }
+                    if (!seenFwObjSyms.Add(obj.Symbol))
+                    {
+                        ctx.Error(fwObjSrc, "OSCFG_CONFIG_MISSING",
+                            $"Duplicate firmware C object symbol '{obj.Symbol}'.");
+                    }
+                    EmitterHelpers.ValidateCValue(
+                        obj.Value,
+                        fwObjSrc,
+                        obj.Symbol,
+                        validDevices,
+                        validProviders,
+                        validStorage: null,
+                        numericIdents,
+                        ctx);
+                }
+            }
+            catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
+            {
+                EmitterHelpers.NormalizeDiagnosticException(ex, fwObjSrc, sourceRootDirectory, ctx, "OSCFG_CLOCK_CONFLICT");
+            }
+        }
+
         if (!ctx.HasErrors && mainPlatform.Firmware.Dtb.Size > 0)
         {
             byte[] firmwareFp = FirmwareFingerprintEmitter.ComputeBytes(
@@ -1486,7 +1518,7 @@ public sealed class HardwareProfile
         AppendText(sha, MainBoard.Firmware.Baseline ?? "");
 
         byte[] firmwareFp = FirmwareFingerprintEmitter.ComputeBytes(this);
-        byte[] mainDtb = NuttXTwoStageDtbEmitter.EmitDtb(MainPlatform, firmwareFp);
+        byte[] mainDtb = NuttXDtbEmitter.EmitDtb(MainPlatform, firmwareFp);
         sha.AppendData(BitConverter.GetBytes(mainDtb.Length));
         sha.AppendData(mainDtb);
 
@@ -1524,7 +1556,7 @@ public sealed class HardwareProfile
         foreach (var derived in DerivedBoards)
         {
             AppendText(sha, $"derived:{derived.Platform.BoardName}:{derived.SourceFile}");
-            byte[] dDtb = NuttXTwoStageDtbEmitter.EmitDtb(derived.Platform, firmwareFp);
+            byte[] dDtb = NuttXDtbEmitter.EmitDtb(derived.Platform, firmwareFp);
             sha.AppendData(BitConverter.GetBytes(dDtb.Length));
             sha.AppendData(dDtb);
         }
@@ -1735,7 +1767,7 @@ public sealed class HardwareProfile
     {
         try
         {
-            byte[] dtb = TwoStageDtbWriter.Write(platform, firmwareFingerprint);
+            byte[] dtb = PlatformDtbWriter.Write(platform, firmwareFingerprint);
             if ((ulong)dtb.Length > partition.Size)
             {
                 SourceRef dtbSrc = EmitterHelpers.NormalizeSourceRef(
@@ -1757,24 +1789,6 @@ public sealed class HardwareProfile
                 ctx,
                 "OSCFG_CONFIG_MISSING");
         }
-    }
-
-    private static bool HasShadowedFirmwareField(Type boardType)
-    {
-        for (Type? current = boardType;
-             current != null && current != typeof(BoardDefinition) && current != typeof(object);
-             current = current.BaseType)
-        {
-            if (current.IsGenericType && current.GetGenericTypeDefinition() == typeof(DerivedBoard<>))
-                break;
-
-            var field = current.GetField(
-                nameof(BoardDefinition.Firmware),
-                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
-            if (field != null)
-                return true;
-        }
-        return false;
     }
 
     private static IReadOnlyList<NuttXConfigSymbol> BuildConfigSymbols(BoardDefinition board, IPlatform platform)
@@ -1822,8 +1836,8 @@ public sealed class HardwareProfile
     }
 
     private static bool DeviceUsesDma(IDeviceNode d) =>
-        (d is UartNodeBase { UseDma: true }) ||
-        (d is SpiBusNodeBase { UseDma: true }) ||
+        (d is UartNodeBase u && (u.TxTransport == TransportMode.Dma || (u.IsRxEnabled && u.RxTransport == TransportMode.Dma))) ||
+        (d is SpiBusNodeBase { Transport: TransportMode.Dma }) ||
         d.Resources.Any(r => r?.Provider?.Kind == ResourceKind.Dma);
 
     private static List<ConfigRequirement> DeriveRequirements(BoardDefinition mainBoard, IPlatform mainPlatform)

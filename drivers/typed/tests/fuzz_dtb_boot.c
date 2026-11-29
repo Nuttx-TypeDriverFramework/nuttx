@@ -8,6 +8,7 @@
 #include <nuttx/typed/types.h>
 #include <nuttx/typed/uart.h>
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -139,11 +140,11 @@ static const os_dtb_field_desc g_fz_line_f[] =
 
 static const os_dtb_field_desc g_fz_dma_caps_f[] =
 {
-  { "use_tx_dma", OS_DTB_FIELD_BOOL, offsetof(os_family_dma_caps, use_tx_dma), sizeof(bool), NULL, 0u, 0u, 0u },
+  { "tx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_mode), 1u, NULL, 0u, 0u, 0u },
   { "tx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_master_id), 1u, NULL, 0u, 0u, 0u },
   { "tx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, tx_align_bytes), 2u, NULL, 0u, 0u, 0u },
   { "tx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, tx_max_step_bytes), 4u, NULL, 0u, 0u, 0u },
-  { "use_rx_dma", OS_DTB_FIELD_BOOL, offsetof(os_family_dma_caps, use_rx_dma), sizeof(bool), NULL, 0u, 0u, 0u },
+  { "rx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_mode), 1u, NULL, 0u, 0u, 0u },
   { "rx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_master_id), 1u, NULL, 0u, 0u, 0u },
   { "rx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, rx_align_bytes), 2u, NULL, 0u, 0u, 0u },
   { "rx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, rx_max_step_bytes), 4u, NULL, 0u, 0u, 0u }
@@ -233,6 +234,7 @@ static const os_platform_boot_desc g_fz_boot_desc =
   .config_arena_bytes = sizeof(g_fz_arena),
   .aliases = g_fz_aliases,
   .alias_count = 2u,
+  .system_clock_hz = UINT64_C(550000000),
   .default_dtb = NULL,
   .default_dtb_size = 0u,
   .expected_fingerprint =
@@ -244,14 +246,6 @@ static const os_platform_boot_desc g_fz_boot_desc =
   }
 };
 
-static void write_le32(uint8_t *p, uint32_t v)
-{
-  p[0] = (uint8_t)(v & 0xFFu);
-  p[1] = (uint8_t)((v >> 8) & 0xFFu);
-  p[2] = (uint8_t)((v >> 16) & 0xFFu);
-  p[3] = (uint8_t)((v >> 24) & 0xFFu);
-}
-
 static void write_be32(uint8_t *p, uint32_t v)
 {
   p[0] = (uint8_t)((v >> 24) & 0xFFu);
@@ -260,13 +254,15 @@ static void write_be32(uint8_t *p, uint32_t v)
   p[3] = (uint8_t)(v & 0xFFu);
 }
 
-static uint32_t crc32_ieee(const uint8_t *blob, uint32_t total_size)
+static uint32_t crc32_ieee_slot(const uint8_t *blob,
+                                uint32_t total_size,
+                                uint32_t crc_offset)
 {
   uint32_t crc = UINT32_C(0xFFFFFFFF);
   uint32_t i;
   for (i = 0u; i < total_size; i++)
     {
-      uint8_t b = (i >= 16u && i < 20u) ? 0u : blob[i];
+      uint8_t b = (i >= crc_offset && i < crc_offset + 4u) ? 0u : blob[i];
       int bit;
       crc ^= (uint32_t)b;
       for (bit = 0; bit < 8; bit++)
@@ -277,60 +273,217 @@ static uint32_t crc32_ieee(const uint8_t *blob, uint32_t total_size)
   return crc ^ UINT32_C(0xFFFFFFFF);
 }
 
+/* Build a valid minimal standard FDT with root integrity + fuzzed body tokens */
+static uint32_t build_framed_fdt(const uint8_t *body_tokens,
+                                 size_t body_len,
+                                 const uint8_t *extra_strs,
+                                 size_t extra_str_len,
+                                 uint8_t *out,
+                                 size_t out_cap)
+{
+  static const char k_base_strs[] =
+      "format-version\0"       /* 0 */
+      "crc32\0"                /* 15 */
+      "firmware-fingerprint\0" /* 21 */
+      "board\0"                /* 42 */
+      "count\0"                /* 48 */
+      "phandle\0"              /* 54 */
+      "symbol\0"               /* 62 */
+      "kind\0"                 /* 69 */
+      "compatible\0"           /* 74 */
+      "family\0"               /* 85 */
+      "init-level\0";          /* 92 (total 103) */
+  size_t padded_body = (body_len + 3u) & ~3u;
+  uint32_t prefix_words = 21u; /* FDT_BEGIN_NODE "" (2w) + format-version (4w) + crc32 (4w) + fingerprint (11w) */
+  uint32_t suffix_words = 2u;  /* FDT_END_NODE + FDT_END */
+  uint32_t struct_size = (prefix_words + suffix_words) * 4u + (uint32_t)padded_body;
+  uint32_t strings_size = (uint32_t)(sizeof(k_base_strs) - 1u + extra_str_len + 1u);
+  uint32_t rsv_off = 40u;
+  uint32_t struct_off = 56u;
+  uint32_t strings_off = struct_off + struct_size;
+  uint32_t total = strings_off + strings_size;
+  uint32_t pos;
+  uint32_t crc_off;
+
+  if (total > out_cap)
+    {
+      return 0u;
+    }
+
+  memset(out, 0, total);
+  write_be32(out + 0x00u, OS_DTB_FDT_MAGIC);
+  write_be32(out + 0x04u, total);
+  write_be32(out + 0x08u, struct_off);
+  write_be32(out + 0x0Cu, strings_off);
+  write_be32(out + 0x10u, rsv_off);
+  write_be32(out + 0x14u, 17u);
+  write_be32(out + 0x18u, 16u);
+  write_be32(out + 0x1Cu, 0u);
+  write_be32(out + 0x20u, strings_size);
+  write_be32(out + 0x24u, struct_size);
+
+  pos = struct_off;
+  /* FDT_BEGIN_NODE "" (padded to 4 bytes) */
+  write_be32(out + pos, 1u);
+  pos += 8u;
+
+  /* format-version = OS_DTB_FORMAT_VERSION */
+  write_be32(out + pos + 0u, 3u);
+  write_be32(out + pos + 4u, 4u);
+  write_be32(out + pos + 8u, 0u);
+  write_be32(out + pos + 12u, OS_DTB_FORMAT_VERSION);
+  pos += 16u;
+
+  /* crc32 = 0 (stamped below) */
+  write_be32(out + pos + 0u, 3u);
+  write_be32(out + pos + 4u, 4u);
+  write_be32(out + pos + 8u, 15u);
+  crc_off = pos + 12u;
+  write_be32(out + crc_off, 0u);
+  pos += 16u;
+
+  /* firmware-fingerprint = k_fz_fp */
+  write_be32(out + pos + 0u, 3u);
+  write_be32(out + pos + 4u, OS_DTB_FINGERPRINT_BYTES);
+  write_be32(out + pos + 8u, 21u);
+  memcpy(out + pos + 12u, k_fz_fp, OS_DTB_FINGERPRINT_BYTES);
+  pos += 12u + OS_DTB_FINGERPRINT_BYTES;
+
+  if (body_len > 0u)
+    {
+      memcpy(out + pos, body_tokens, body_len);
+    }
+  pos += (uint32_t)padded_body;
+
+  /* FDT_END_NODE + FDT_END */
+  write_be32(out + pos + 0u, 2u);
+  write_be32(out + pos + 4u, 9u);
+
+  memcpy(out + strings_off, k_base_strs, sizeof(k_base_strs) - 1u);
+  if (extra_str_len > 0u)
+    {
+      memcpy(out + strings_off + sizeof(k_base_strs) - 1u, extra_strs, extra_str_len);
+    }
+  out[total - 1u] = 0u;
+
+  write_be32(out + crc_off, crc32_ieee_slot(out, total, crc_off));
+  return total;
+}
+
+static uint32_t build_valid_default_dtb(uint8_t *out, size_t out_cap)
+{
+  /* Minimal valid platform FDT: chosen{}, aliases{}, providers{count=0}, devices{count=0} */
+  uint8_t body[128];
+  size_t p = 0u;
+
+  /* chosen {} */
+  write_be32(body + p, 1u); p += 4u;
+  memcpy(body + p, "chosen", 7u); p += 8u;
+  write_be32(body + p, 2u); p += 4u;
+
+  /* aliases {} */
+  write_be32(body + p, 1u); p += 4u;
+  memcpy(body + p, "aliases", 8u); p += 8u;
+  write_be32(body + p, 2u); p += 4u;
+
+  /* providers { count = 0 } */
+  write_be32(body + p, 1u); p += 4u;
+  memcpy(body + p, "providers\0\0\0", 12u); p += 12u;
+  write_be32(body + p, 3u); p += 4u;
+  write_be32(body + p, 4u); p += 4u;
+  write_be32(body + p, 48u); p += 4u;
+  write_be32(body + p, 0u); p += 4u;
+  write_be32(body + p, 2u); p += 4u;
+
+  /* devices { count = 0 } */
+  write_be32(body + p, 1u); p += 4u;
+  memcpy(body + p, "devices", 8u); p += 8u;
+  write_be32(body + p, 3u); p += 4u;
+  write_be32(body + p, 4u); p += 4u;
+  write_be32(body + p, 48u); p += 4u;
+  write_be32(body + p, 0u); p += 4u;
+  write_be32(body + p, 2u); p += 4u;
+
+  return build_framed_fdt(body, p, NULL, 0u, out, out_cap);
+}
+
+static os_result fz_mem_sync(const os_memory_window *wins, uint32_t count)
+{
+  if (wins == NULL || count == 0u || count > 64u)
+    {
+      return (os_result){ OS_CONFIG_CONFLICT, OS_DOMAIN_MEMORY, 0u, 0u };
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result fz_mem_init(const os_platform_boot_desc *bd)
+{
+  if (bd == NULL || bd->memory_windows == NULL || bd->memory_window_count == 0u)
+    {
+      return (os_result){ OS_CONFIG_CONFLICT, OS_DOMAIN_MEMORY, 0u, 0u };
+    }
+  os_platform_set_memory_sync_hook(fz_mem_sync);
+  return OS_RESULT_OK;
+}
+
+static void fz_early_retire(void)
+{
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
   static uint8_t framed[65536];
+  static uint8_t default_dtb[512];
+  static uint32_t default_dtb_len;
+  uint32_t bflags = 0u;
+  os_platform_boot_desc part_desc;
 
-  if (size > 65000u)
+  if (size > 60000u)
     {
       return 0;
     }
 
-  /* Pass 1: Raw unframed fuzzer bytes (exercises Stage-0 early header checks) */
-  (void)os_dtb_early_header_valid(data, (uint32_t)size, k_fz_fp);
+  if (default_dtb_len == 0u)
+    {
+      default_dtb_len = build_valid_default_dtb(default_dtb, sizeof(default_dtb));
+      if (default_dtb_len == 0u ||
+          !os_dtb_valid(default_dtb, default_dtb_len, k_fz_fp))
+        {
+          __builtin_trap();
+        }
+      os_platform_set_memory_init_hook(fz_mem_init);
+      os_platform_set_early_retire_hook(fz_early_retire);
+    }
+
+  /* Pass 1: Raw unframed fuzzer bytes (exercises standard FDT header/bounds/CRC checks & partition fallback) */
+  (void)os_dtb_valid(data, (uint32_t)size, k_fz_fp);
+  (void)os_dtb_check(data, (uint32_t)size, k_fz_fp, &bflags);
   (void)os_platform_boot(data, (uint32_t)size, &g_fz_boot_desc);
 
-  /* Pass 2: Repair early header + CRC32 around fuzzed FDT payload so libFuzzer
-   * deeply exercises FDT structure validation, string table, phandles, and
-   * schema-driven struct decoding!
+  part_desc = g_fz_boot_desc;
+  part_desc.default_dtb = default_dtb;
+  part_desc.default_dtb_size = default_dtb_len;
+  (void)os_platform_boot_late(data, (uint32_t)size, &part_desc);
+
+  /* Pass 2: Frame fuzzed FDT child/property tokens inside a valid standard FDT
+   * with valid root format-version, firmware-fingerprint, and stamped crc32 so
+   * libFuzzer deeply exercises FDT structure validation, string table, phandles,
+   * and schema-driven struct decoding!
    */
-  if (size >= 40u)
+  if (size >= 4u)
     {
-      const uint8_t *fdt_src = data;
-      size_t fdt_len = size;
-      uint32_t total;
-
-      if (size > OS_DTB_EARLY_HEADER_SIZE + 40u &&
-          data[0] == 0x4Fu && data[1] == 0x53u && data[2] == 0x44u && data[3] == 0x54u)
+      size_t split = (size * 3u) / 4u;
+      uint32_t total = build_framed_fdt(
+          data, split,
+          data + split, size - split,
+          framed, sizeof(framed));
+      if (total > 0u)
         {
-          fdt_src = data + OS_DTB_EARLY_HEADER_SIZE;
-          fdt_len = size - OS_DTB_EARLY_HEADER_SIZE;
+          (void)os_platform_boot(framed, total, &g_fz_boot_desc);
+          (void)os_platform_boot_late(framed, total, &part_desc);
         }
-
-      total = OS_DTB_EARLY_HEADER_SIZE + (uint32_t)fdt_len;
-      memset(framed, 0, OS_DTB_EARLY_HEADER_SIZE);
-      write_le32(framed + 0x00u, OS_DTB_EARLY_MAGIC);
-      write_le32(framed + 0x04u, OS_DTB_FORMAT_VERSION);
-      write_le32(framed + 0x08u, OS_DTB_EARLY_HEADER_SIZE);
-      write_le32(framed + 0x0Cu, total);
-      write_le32(framed + 0x10u, 0u);
-      write_le32(framed + 0x14u, OS_DTB_EARLY_HEADER_SIZE);
-      write_le32(framed + 0x18u, (uint32_t)fdt_len);
-      write_le32(framed + 0x1Cu, 0u);
-      memcpy(framed + 0x20u, k_fz_fp, OS_DTB_FINGERPRINT_BYTES);
-      memcpy(framed + OS_DTB_EARLY_HEADER_SIZE, fdt_src, fdt_len);
-
-      /* Also pin inner FDT magic + totalsize half the time to reach deep token paths */
-      if ((fdt_src[0] & 1u) != 0u)
-        {
-          write_be32(framed + OS_DTB_EARLY_HEADER_SIZE + 0x00u, UINT32_C(0xd00dfeed));
-          write_be32(framed + OS_DTB_EARLY_HEADER_SIZE + 0x04u, (uint32_t)fdt_len);
-        }
-
-      write_le32(framed + 0x10u, crc32_ieee(framed, total));
-      (void)os_platform_boot(framed, total, &g_fz_boot_desc);
     }
 
   return 0;

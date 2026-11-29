@@ -3,7 +3,7 @@
 #endif
 #include <Windows.h>
 
-#include "drivers/typed/tests/host_runtime.h"
+#include "host_runtime.h"
 
 #include <errno.h>
 #include <limits.h>

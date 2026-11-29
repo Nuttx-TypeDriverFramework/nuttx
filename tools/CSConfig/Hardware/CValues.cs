@@ -39,3 +39,5 @@ public sealed record CNull : CValue
 public sealed record CRefNode(IDeviceNode Node) : CValue;
 public sealed record CRefProvider(IProviderNode Provider) : CValue;
 public sealed record CRefStorage(StorageRequest Storage) : CValue;
+
+public sealed record CObjectDecl(string Symbol, CStruct Value);

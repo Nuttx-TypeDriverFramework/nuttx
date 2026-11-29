@@ -3,7 +3,7 @@
 > **文档性质**：本文是**规范性需求**，供实施 agent 直接执行。凡写成“必须 / 禁止”的条目都是硬性要求；没有写到的实现细节，由实施者自行决定，但不得违反本文。
 > **背景材料**：[design-and-implementation-review.md](design-and-implementation-review.md)（问题诊断与设计推导）。两者冲突时**以本文为准**。
 > **生效状态**：WP0 已于 2026-11-27 完成（总纲、`nuttx/AGENTS.md`、工作区 `AGENTS.md`、README 已与本文对齐，`architecture-review.md` 已归档）。本文立即生效。
-> **版本**：2026-11-28（修订：取消独立的 `product.cs`，固件级声明并入 `board.cs`；“角色”更名为“别名”；[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md) 全可缓存内存 + 内核全托管 DMA 控制反转 + 控制面 HAL / 数据面 LL + 单内核循环接收环 `open -> send / read -> close` 定稿，`os_result` 压缩至精确 8 字节，新增板级 `ExternalMemoryWindows`）
+> **版本**：2026-11-29（修订：删除定长前置头 `os_dtb_early_header`，`.dtb` 收敛为 100% 纯标准 FDT `0xd00dfeed` 且不再含时钟数据，系统时钟与 Stage 0 早期串口直接生成为强类型 C `const` 结构体编入固件；取消独立的 `product.cs`，固件级声明并入 `board.cs`；“角色”更名为“别名”；[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md) 全可缓存内存 + 内核全托管 DMA 控制反转 + 控制面 HAL / 数据面 LL + 单内核循环接收环 `open -> send / read -> close` 定稿，`os_result` 压缩至精确 8 字节，新增板级 `ExternalMemoryWindows`）
 
 ---
 
@@ -50,9 +50,9 @@
 | DEC-8 | **驱动收录规则**：主板文件中声明的设备所需的驱动**自动编入**固件；固件级声明中的 `AlsoSupport` 只列出**主板上没有用到、但要预留**的驱动。每个驱动对应一个 CSConfig 符号（如 `OS_SPI`、`W25QXX`），其取值**只由 `board.cs` 推导**，在 menuconfig 中只读并显示来源，不允许手工开关。 |
 | DEC-9 | **驱动和 Provider 是链接期对象**。设备与驱动的绑定在启动时，通过生成的驱动表（compatible → 驱动对象指针）完成。 |
 | DEC-10 | **配置结构体必须带类型**：驱动用 `OS_DRIVER(sym, cfg_type, probe)` 宏定义，配置类型名固定为 `<sym>_config_t`。DTB 解码表用 `offsetof`/`sizeof` 对照真实头文件生成。 |
-| DEC-11 | **UART 接收采用单内核循环环与极简 `open -> send / read -> close`（[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**：不提供独立的接收启停接口；每个 UART 端口由固件静态池（`g_os_uart_rx_pool`）按 `board.cs` 配置切分单一路 Cache-Line 对齐可缓存循环接收环（`ringBytes = 0` 表示纯发送端口，零接收环开销）；`os_uart_open` 自动启动硬件循环 DMA 或中断接收，`os_uart_read` 在亚微秒自旋锁外按行 `Invalidate` 后单次拷入用户任意缓冲区（含 `DTCM`/栈/非对齐地址）。 |
-| DEC-12 | **全可缓存内存、内核全托管 DMA 与 Cache Line 安全契约（见 6.9 与 [ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**：全片保持标准可缓存内存布局，**不在链接脚本中强制划分 Non-Cacheable 专区**；内核外设族层统一托管 `DMA` / `CPU` 分流、主控可达性核验（含 `BoardDefinition.ExternalMemoryWindows` 片外内存窗口）、显式 D-Cache `Clean` / `Invalidate` 及普通可缓存段内 `_Alignas(cache_line)` Bounce 分片中转，芯片适配层按显式 `cpu` / `dma` 槽位以控制面 HAL + 数据面 LL/HAL 对接原厂库；**严禁对未按 Cache Line 对齐的 RX 区域做 Invalidate；握手/控制面允许使用短轮询，数据面在显式禁 Bounce 时严禁静默退化为轮询**。 |
-| DEC-13 | **DTB 采用“定长前置引导头 + 标准 FDT 树”两段式结构**，存放在固定的 Flash 分区。`Stage 0`（PLL 未配、Cache 未开、早期串口未亮）**只校验并直读定长前置头**（魔数、CRC32、固件指纹、定长时钟与早期串口参数），绝不在早期盲区跑复杂的 FDT 树解析；进入 `nx_bringup` 线程态 `os_platform_boot` 后再解码后半段 FDT。固件内嵌默认 DTB 兜底；SD 卡只作为更新通道。 |
+| DEC-11 | **UART 接收极简 `open -> send / read -> close` 生命周期与三态分流（[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**：不提供独立的接收启停或应用层模式切换接口；传输模式（`Poll` / `Irq` / `Dma`）由 `board.cs` 静态指定（允许收发独立配置）。当接收配置为 `Irq` 或 `Dma` 时，由固件静态池（`g_os_uart_rx_pool`）切分单一路 Cache-Line 对齐可缓存循环接收环，`os_uart_open` 自动启动后台接收，`os_uart_read` 在亚微秒自旋锁外按行 `Invalidate` 后单次拷入用户任意缓冲区；`ringBytes = 0` 用于纯发送端口或显式 `Poll` 接收端口（`Poll` 接收仅在 `os_uart_read` 调用期间现场开中断轮询寄存器，须在文档与工具链中明确告知开发者无后台蓄水池、离开 `read` 可能溢出丢字节及等待期占用当前线程 CPU 的物理约束）。 |
+| DEC-12 | **全可缓存内存、内核全托管 DMA 与 `Poll / Irq / Dma` 安全契约（见 6.9 与 [ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**：全片保持标准可缓存内存布局，**不在链接脚本中强制划分 Non-Cacheable 专区**；传输模式（`Poll` / `Irq` / `Dma`）完全归属设备树 `board.cs`，内核外设族层统一托管模式分流、主控可达性核验（含 `BoardDefinition.ExternalMemoryWindows` 片外内存窗口）、显式 D-Cache `Clean` / `Invalidate` 及普通可缓存段内 `_Alignas(cache_line)` Bounce 分片中转，芯片适配层按显式 `poll` / `irq` / `dma` 槽位以控制面 HAL + 数据面 LL/HAL 对接原厂库；**严禁对未按 Cache Line 对齐的 RX 区域做 Invalidate；握手控制面及主控外设 `Dma` 模式下的极短微包允许直接走 `Poll` 快径，但大块 `Dma` 数据面在显式禁 Bounce 时严禁静默退化为轮询**。 |
+| DEC-13 | **`.dtb` 采用 100% 纯标准 FDT（`0xd00dfeed`）格式，系统时钟与早期串口生成为固件编译期强类型 C `const` 结构体**。彻底删除定长前置二进制头与 `.dtb` 内的时钟参数；`Stage 0`（PLL 未配、Cache 未开、早期串口未亮）直接从 `typed_firmware.c` 中的编译期 C `const` 结构体配 PLL、开 MPU/Cache 并点亮早期轮询串口（零早期 Flash DTB 访问，绝不在早期盲区解析 FDT）；进入 `nx_bringup` 线程态后由 `os_platform_boot_partition` 完整校验外部 Flash 分区中的标准 FDT（魔数、长度、结构边界、根节点 `crc32`、`format-version` 与 `firmware-fingerprint`），校验或解码失败时自动回退至固件内嵌默认标准 FDT（`g_os_default_dtb`）；SD 卡只作为更新通道。 |
 | DEC-14 | **别名**：对齐 Linux 设备树的 `aliases` 与 `chosen`。别名的名字和外设族在编译期固定（应用代码使用它们），别名指向哪个物理设备由 DTB 决定。 |
 | DEC-15 | **配置的归属**：设备级参数（波特率、接收模式、缓冲区大小、是否使用 DMA）写在 `board.cs` 的设备声明上，随 DTB 下发；内核软件配置属于 CSConfig。`board.cs` 中禁止出现按配置名的分支（`ConfigName`）。 |
 | DEC-16 | **全面消除裸 `void*` 类型擦除，串口接收直接拷入用户 `buf`**：字节缓冲区参数一律使用 `uint8_t *` / `const uint8_t *`；后端接口与事件监听器统一使用侵入式基类结构体指针（配合 `OS_CONTAINER_OF` 还原具体结构体），驱动与应用 C 代码零 `void*`。串口接收废除 `lease / view / release` 零拷贝租约三件套，统一由 `os_uart_read` 安全拷入用户的 `uint8_t *buf` 后交由用户自由处理。 |
@@ -64,10 +64,10 @@
 
 | 术语 | 含义 |
 |---|---|
-| 主板文件 | 一份 `board.cs`。描述主板的硬件，以及固件级声明（DTB 位置、预留驱动、容量、可选别名）。**一份固件对应一个主板文件** |
+| 主板文件 | 一份 `board.cs`。描述主板的硬件（含系统时钟方案 `Clock`），以及固件级声明（DTB 位置、预留驱动、容量、可选别名）。**一份固件对应一个主板文件** |
 | 固件级声明 | 主板文件中的 `Firmware` 段：DTB 分区、`AlsoSupport` 预留驱动、容量上限的上调、只在部分板子上存在的可选别名 |
-| 衍生板文件 | 另一块使用同一份固件的板子的描述。继承主板文件，只写硬件差异，不能修改固件级声明。生成一份独立的 DTB |
-| 默认 DTB | 由主板文件生成、内嵌在固件中的 DTB。DTB 分区为空或无效时使用 |
+| 衍生板文件 | 另一块使用同一份固件的板子的描述。继承主板文件，只写设备拓扑、别名与控制台差异，共享主板的 `Firmware` 与 `Clock`。生成一份独立的纯标准 FDT（`.dtb`） |
+| 默认 DTB | 由主板文件生成、内嵌在固件中的纯标准 FDT（`g_os_default_dtb`）。外部 Flash DTB 分区为空、校验失败或解码失败时使用 |
 | 别名 | 应用面向的设备名字，如 `modbus`。对应 Linux 设备树的 `aliases`；控制台对应 `chosen` |
 | 物理设备 | DTB 中的一个设备节点，如 `uart3`（USART3） |
 | Provider | 全芯片共享的基础设施控制器：时钟（RCC）、引脚（GPIO）、中断（NVIC）、DMA |
@@ -82,7 +82,7 @@
 ```mermaid
 flowchart TB
   subgraph Host["Host 构建期：CSConfig 单一工具（单进程）"]
-    MB["主板文件 board.cs<br/>主板硬件 + 固件级声明"]
+    MB["主板文件 board.cs<br/>主板硬件 + 时钟方案 + 固件级声明"]
     DB["衍生板文件（可选，多份）"]
     SOC["SoC 包 Host 程序集<br/>芯片模型 + 节点数据"]
     DEV["片外器件包"]
@@ -96,16 +96,15 @@ flowchart TB
     FAM --> CG
     MB -->|"芯片事实（ARCH_* 等）+ 驱动符号（OS_UART、OS_SPI、W25QXX ...）"| CS
   end
-  CG -->|"驱动表 / 解码表 / 静态池 / 别名表 / Flash 布局 / 默认 DTB"| FW["固件镜像（一份）"]
+  CG -->|"驱动表 / 解码表 / 时钟与早期串口 C 结构体 / 静态池 / 别名表 / Flash 布局 / 默认 DTB"| FW["固件镜像（一份）"]
   CS -->|"config.h：决定编译哪些驱动"| FW
-  CG -->|"每块板一份"| DTB["*.dtb 与烧录用 hex"]
+  CG -->|"每块板一份纯标准 FDT"| DTB["*.dtb 与烧录用 hex"]
   subgraph Boot["固件运行期"]
-    S0["Stage 0：校验并直读定长前置头<br/>无效则用内嵌默认 DTB"]
-    CLK["配 PLL + 开 Cache + 点亮早期串口"]
-    NX["nx_start"]
-    PB["os_platform_boot：解码 FDT 树 → 解析别名 → probe"]
+    S0["Stage 0：读取编译期 C 结构体<br/>配 PLL + 开 MPU/Cache + 点亮早期串口 + 注册 SoC 钩子"]
+    NX["nx_start（drivers_initialize 注册早期 /dev/console）"]
+    PB["标准框架 board_late_initialize → os_platform_boot_late：<br/>memory_init → os_platform_boot_partition（校验/回退标准 FDT + memory_sync + Stage 10..60 probe）→ console 交接 → early_retire → os_board_late_hook"]
     APP["应用任务：os_uart_open(OS_ALIAS_MODBUS) → read/send + 轻量事件回调"]
-    S0 --> CLK --> NX --> PB --> APP
+    S0 --> NX --> PB --> APP
   end
   FW --> Boot
   DTB --> Boot
@@ -227,8 +226,8 @@ public sealed class IcsH723BoardB : DerivedBoard<IcsH723Board>
 }
 ```
 
-- 衍生板文件**只能修改硬件**：设备、别名、`Chosen`、时钟方案。**不能修改固件级声明**（`Firmware` 段由主板文件独占）。
-- 每个衍生板文件生成一份独立的 DTB。
+- 衍生板文件**只能修改设备拓扑、别名与 `Chosen`**；**不能修改固件级声明 `Firmware` 或系统时钟方案 `Clock`**（二者由主板文件定义并密封继承，跨板共享的外设时钟源复用在 Host 构建期统一校验）。
+- 每个衍生板文件生成一份独立的纯标准 FDT（`<board>.dtb`）。
 
 ### 5.3 C# 契约（`nuttx/tools/CSConfig/Hardware/`）
 
@@ -321,17 +320,17 @@ public interface IDeviceNode
 
 | 文件 | 内容 |
 |---|---|
-| `typed_firmware.c` | 驱动表（只含已收录的驱动）、Provider 表、每种配置结构体的 DTB 解码表、HAL 常量 `_Static_assert`、各族静态池（设备描述符、配置结构体、族运行期对象、缓冲区，按容量上限分配）、别名表、内嵌默认 DTB 字节数组 |
+| `typed_firmware.c` | 驱动表（只含已收录的驱动）、Provider 表、每种配置结构体的 DTB 解码表、系统时钟与可选早期轮询串口的强类型 `const` C 结构体（如 `g_stm32h7_clock_config`、`g_stm32h7_early_uart_config`）、HAL 常量 `_Static_assert`、各族静态池（设备描述符、配置结构体、族运行期对象、缓冲区，按容量上限分配）、别名表、内嵌默认标准 FDT 字节数组 `g_os_default_dtb` |
 | `devices.h` | 别名符号：`extern const os_uart_alias g_os_alias_modbus; #define OS_ALIAS_MODBUS (&g_os_alias_modbus)` |
 | `firmware_layout.ld` | 由 `Firmware.Dtb` 生成的 MEMORY/符号片段，被板级链接脚本 include；必须保证固件区和 DTB 分区不重叠 |
 | `hardware.cmake` | `Identity` 键值、板名、固件指纹 |
-| `firmware_fingerprint.h` | 固件指纹：由固件级声明（收录的驱动、容量上限、别名清单、DTB 格式版本）计算得出 |
+| `firmware_fingerprint.h` | 固件指纹：由固件级声明与主板编译期时钟配置（收录的驱动、容量上限、别名清单、系统时钟配置、DTB 格式版本）计算得出 |
 
 **DTB 输出**（默认 DTB 和每块衍生板各一份）：
 
 | 文件 | 内容 |
 |---|---|
-| `<board>.dtb` | **两段式二进制结构**：前半段为定长引导头 `os_dtb_early_header`（含魔数、总长度、整包 `crc32`、`format-version`、`firmware-fingerprint`、定长时钟参数块、定长早期串口参数块）；后半段为标准 FDT（`0xd00dfeed`，含 `chosen`、`aliases`、设备节点） |
+| `<board>.dtb` | **100% 纯标准 FDT（`0xd00dfeed`）**：字节偏移 `0` 即为标准大端 FDT 头，根节点 `/` 含 `format-version`、整包 IEEE `crc32`、`firmware-fingerprint` 等契约属性，子节点包含 `memory-windows`、`chosen`、`aliases`、`providers` 与 `devices`；**绝不含定长前置二进制头，也不含 PLL/系统时钟树参数** |
 | `<board>-dtb.hex` | 按 DTB 分区地址生成的烧录文件 |
 
 **生成规则**：
@@ -348,7 +347,7 @@ public interface IDeviceNode
 1. 芯片层：引脚是否引出、AF 是否支持、PLL/VCO/总线频率是否在范围内、波特率误差 ≤ 2%、NVIC 优先级在内核允许的范围内（8..15）；
 2. 资源冲突：引脚、外设实例、DMA stream/通道、IRQ 线，通过 `ResourceKey` 统一登记；
 3. 拓扑：节点名唯一且是合法的 C 标识符片段、父节点存在且不成环；别名指向的节点存在且外设族匹配；
-4. **衍生板与固件的匹配**（对每个衍生板文件）：用到的驱动都已收录（`board-b.cs: flash0 需要驱动 W25QXX，但主板文件 IcsH723Board 没有收录它，请加入 Firmware.AlsoSupport`）；各族用量不超过容量上限；主板上的每个别名都已提供；`chosen.console` 已设置；
+4. **衍生板与固件的匹配**（对每个衍生板文件）：禁止遮蔽或修改 `Firmware` 与 `Clock`；跨主板与衍生板共享的外设时钟源复用无冲突（否则报 `OSCFG_CLOCK_CONFLICT`）；用到的驱动都已收录（`board-b.cs: flash0 需要驱动 W25QXX，但主板文件 IcsH723Board 没有收录它，请加入 Firmware.AlsoSupport`）；各族用量不超过容量上限；主板上的每个别名都已提供；可选 `chosen.console` 若设置则必须指向已声明的 UART 节点；
 5. DTB 大小不超过分区大小。
 
 ### 5.7 配置求解（`CSConfig.Config` 与 NuttX 适配层）
@@ -388,7 +387,7 @@ cmake --build build                                      # 同步生成物并编
 | `types.h` | `os_result`、`os_deadline`、通用错误码、类型安全侵入式还原宏 `OS_CONTAINER_OF(ptr, type, member)` |
 | `driver.h` | `os_driver`、`OS_DRIVER(...)` 宏 |
 | `provider.h` | 四类 Provider 对象和 `OS_*_PROVIDER(...)` 宏、`os_resource` |
-| `platform.h` | `os_device_desc`、`os_platform_boot`、设备信息查询与枚举 |
+| `platform.h` | 标准 FDT（`0xd00dfeed`）校验、`os_device_desc`、`os_platform_boot` / `os_platform_boot_partition` / `os_platform_boot_late`、芯片无关生命周期钩子与弱钩子 `os_board_late_hook`、设备信息查询与枚举 |
 | `dma.h` | 内存窗口、DMA 映射（只供驱动使用） |
 | `uart.h` | UART 应用 API（6.5） |
 | `backend/uart.h` | UART backend 契约（6.6） |
@@ -413,39 +412,54 @@ OS_CLOCK_PROVIDER(stm32h7_rcc, struct stm32h7_clock_cfg, rcc_enable, rcc_disable
 - 删除 `os_*_provider_register`、`g_providers[]`、Provider 魔数 ID（100–103）及 stage 20 的注册条目。
 - DMA 是第四种资源（`OS_RESOURCE_DMA`），在 boot 时统一预留和检查冲突。DMA 中断必须通过 IRQ Provider 挂接。
 
-### 6.3 Stage 0：定长引导头校验与早期初始化
+### 6.3 Stage 0：编译期强类型 C 结构体早期初始化（零早期 DTB 访问）
 
-在 `__start` 中、配置 PLL 与开启 Cache **之前**执行（此时运行在 HSI 上、早期串口尚未亮起，**严禁在此阶段解析可变长 FDT 树**）：
+在 `__start` 中、进入 `nx_start()` **之前**执行（此时运行在复位默认时钟上、早期串口尚未亮起，**严禁在此阶段访问或解析外部 Flash DTB**）：
 
 ```text
-blob = DTB 分区地址（来自 firmware_layout.ld 中的符号）
-hdr  = (const os_dtb_early_header *)blob
-if (!early_header_valid(hdr))
-    blob = 内嵌默认 DTB，hdr = (const os_dtb_early_header *)blob，并记录 OS_BOOT_FALLBACK_DTB
-early_header_valid(hdr) =
-    引导头魔数正确 && 总大小 ≤ 分区大小 && 整包 crc32 匹配
-    && format_version 受支持 && firmware_fingerprint == 本固件的指纹
-直接从 hdr 定长字段读取时钟参数 → 配置 PLL → 开启 I/D-Cache 与 MPU → 点亮早期轮询控制台
+直接读取 typed_firmware.c 中生成的强类型 const C 结构体（如 &g_stm32h7_clock_config）
+  → 供电握手与 VOS 切换 → 清零 .bss / 拷贝 .data → 配置 PLL 与总线分频 → 开启 MPU 背景保护表、ITCM/DTCM 与 I/D-Cache
+  → 若 g_stm32h7_early_uart_config.enabled 为真，登记 GPIO 引脚并点亮早期轮询串口 up_putc
+  → 向平台框架注册芯片无关生命周期钩子（memory_init 与 early_retire）→ 进入 nx_start()
 ```
 
-- Stage 0 代码极简（纯定长结构体直读 + CRC32 校验），不得使用堆，不得遍历 FDT 字符串或节点树。
-- 默认 DTB 也校验失败时（说明固件本身已损坏），停机。一旦早期控制台点亮，后续 `os_platform_boot` 中 FDT 解码的任何错误都必须通过早期控制台清晰打印出来。
+- Stage 0 代码极简（纯编译期强类型 `const` C 结构体直读，无 `DT_` 宏，无堆分配，零 FDT 解析）。
+- 一旦早期控制台点亮，后续线程态 `os_platform_boot_late` / `os_platform_boot_partition` / `os_platform_boot` 中标准 FDT 校验、回退或节点解码的任何诊断都必须通过早期控制台清晰打印出来。
 
-### 6.4 平台启动 `os_platform_boot`
+### 6.4 标准化平台启动流水线 `board_late_initialize`、`os_platform_boot_late` 与 `os_platform_boot_partition`
+
+标准单板包不包含任何手写板级 `.c` 启动胶水；`board_late_initialize()` 由 `nuttx/drivers/typed/platform/boot.c` 芯片无关地统一实现，并严格遵循以下因果初始化顺序（`os_platform_boot_late`）：
 
 ```text
-os_platform_boot(blob):
-  解码 DTB 中所有设备节点 → 填入静态池中的配置结构体和 os_device_desc（位于 RAM）
-     每个字段都通过生成的解码表写入：校验字段名、kind、长度、取值范围
-     compatible → 在生成的驱动表中查找驱动对象；找不到（该驱动未收录）→ 失败
-     phandle → 解析为父设备指针或 Provider 对象指针
-     数量超过静态池 → 失败
-  解析别名：主板上的必需别名缺失 → 失败；外设族不匹配 → 失败；可选别名缺失 → 记为未绑定
-  按层级、父先子后的顺序 probe：
-     启用资源（时钟、引脚、DMA 预留）→ driver->probe(dev, typed_cfg)
-     会话型设备在 probe 后停掉时钟、屏蔽 IRQ，等 open 时再启用
-     probe 失败：撤销本设备已启用的全部资源；设备标记为 FAILED
-  任何必需别名所指向的设备 probe 失败 → boot 失败（PANIC，并通过控制台输出原因）
+os_platform_boot_late(partition_blob, partition_bytes, desc):
+  1. SoC 内存拓扑与 MPU/Cache 实况初始化（memory_init 钩子，严格先于任何设备 probe）：
+     核验编译期内存窗口与硬件 SCB/MPU 策略，就绪 os_dma_* 多域拓扑与对齐 Bounce 池，注册 memory_sync 钩子
+  2. os_platform_boot_partition(partition_blob, partition_bytes, desc)：
+     调用 os_dtb_check 校验外部 Flash 分区中的纯标准 FDT（0xd00dfeed）：
+        FDT 魔数正确 && totalsize ≤ partition_bytes && 结构块/字符串块边界合法且无重叠
+        && 根节点 "/" 的整包 crc32 匹配 && format-version 受支持 && firmware-fingerprint == 本固件指纹
+     若外部 Flash 分区未烧录（全 0xFF）、校验失败、首次解码失败或外部 DTB 的 /memory-windows 实况核验失败：
+        自动回退至固件内嵌默认标准 FDT（desc->default_dtb），置 OS_BOOT_FLAG_FALLBACK_DTB
+        （若因固件指纹不匹配回退，同时置 OS_BOOT_FLAG_FINGERPRINT_MISMATCH）
+     对选定的有效标准 FDT 执行 os_platform_boot(blob, blob_len, desc)：
+        解码 DTB 中所有设备节点与 /memory-windows → 填入静态池中的配置结构体和 os_device_desc（位于 RAM）
+           每个字段都通过生成的解码表写入：校验字段名、kind、长度、取值范围
+           compatible → 在生成的驱动表中查找驱动对象；找不到（该驱动未收录）→ 失败
+           phandle → 解析为父设备指针或 Provider 对象指针；数量超过静态池 → 失败
+        对解码得到的 memory_windows 执行实时 SCB/MPU 同步（memory_sync 钩子，严格先于 Stage 10..60 probe）
+        解析别名：主板上的必需别名缺失 → 失败；外设族不匹配 → 失败；可选别名缺失 → 记为未绑定
+        按 Stage 10 → 20 → 30 → 40 → 50（procfs 挂载）→ 60 及同级父先子后的拓扑顺序 probe：
+           启用资源（时钟、引脚、DMA 预留）→ driver->probe(dev, typed_cfg)
+           跨全部 6 级保持 DMA 预留以拦截跨设备通道冲突，随后统一释放会话型外设的启动期 DMA 预留
+           会话型设备在 probe 后停掉时钟、屏蔽 IRQ（chosen.console 保持 +1 启动时钟引用直至控制台交接）
+           probe 失败：撤销本设备已启用的全部资源；设备标记为 FAILED
+        任何必需别名或 chosen.console 在硬件 probe 阶段失败 → 严禁回退默认 DTB，直接返回启动失败（PANIC 并输出原因）
+  3. 线程态控制台平滑交接（os_console_late_initialize，位于 Stage 30 UART probe 之后、退役早期串口之前）：
+     打开 /dev/typed/<console> 会话并释放启动期保持的 +1 控制台时钟引用（1 → 2 → 1 无毛刺过渡）；
+     若启动或交接任一步骤失败，确定性释放启动期控制台时钟引用后触发 PANIC()
+  4. 退役未认领的 Stage 0 早期资源（early_retire 钩子，如 stm32h7_early_uart_retire_unclaimed）：
+     若衍生板切换了控制台串口或禁用了控制台，安全释放 Stage 0 未被认领的早期串口引脚与总线时钟
+  5. 输出 [TYPED-BOOT] 启动诊断横幅，并调用可选弱扩展钩子 os_board_late_hook()（标准板默认返回 OS_RESULT_OK）
 ```
 
 - **DTB 是不可信输入**：上面所有检查都必须在固件中执行，不能因为 Host 已经检查过就省略。
@@ -506,8 +520,8 @@ os_result os_uart_get_state(os_uart uart, os_uart_state *out);     /* 实际波�
 | U4 | `send` 超时：停止发送，等待硬件安静下来（有界等待），返回 `OS_TIMEOUT`，并在 `*sent` 中给出已经上线的字节数。参数统一使用 `const uint8_t *buf`，禁止 `void *`。 |
 | U5 | `os_uart_abort`：让所有阻塞中的调用在有界时间内返回 `OS_CANCELLED`；之后会话仍然可以继续使用。 |
 | U6 | `close`：先执行 abort 语义，等待所有阻塞调用及正在执行的 `listener->on_event` 退出，停止硬件，释放 DMA，停掉时钟；关闭后句柄代际号失效。 |
-| U7 | **单内核循环环自动接收 + 锁外拷入用户 `buf`（废除 `lease / view / release` 与独立接收启停，见 [ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**：每个配置了 `rx_ring_bytes > 0` 的端口拥有来自静态池 `g_os_uart_rx_pool` 的 32B 对齐可缓存循环环；`os_uart_open`（及 `os_uart_configure` 重配后）自动执行一次 `CleanInvalidate` 并启动循环 DMA 或中断接收（`rx_ring_bytes == 0` 的纯发送端口在 `os_uart_read` 时返回 `OS_UNSUPPORTED`）。运行期 CPU 对 `rx_ring` 只读不写；`os_uart_read` 在自旋锁外按行 `Invalidate`、扫描分隔符、单次 `memcpy` 入用户 `buf`（7-bit 数据位在用户 `buf` 上执行 `& 0x7Fu` 掩码），并通过 `rx_overrun_seq` 序列号检测拷出期间的环满覆盖自动重试，记录 `OS_UART_RX_DROPPED` 与准确 `dropped_bytes`。 |
-| U8 | **分隔符模式接收**：在调用者 `os_uart_read` 中扫描环形缓冲直至遇到分隔符（`CR`/`LF`/`CRLF`），将完整一包直接拷入用户 `buf` 并置 `OS_UART_RX_PACKET`（无需额外的静态包池 `packet_bytes`）。若单包长度超过 `cap`，丢弃该超长包直至下一个分隔符并报告 `OS_UART_RX_DROPPED`。 |
+| U7 | **单内核循环环自动接收 + 锁外拷入用户 `buf`（废除 `lease / view / release` 与独立接收启停，见 [ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**：每个 `Irq` / `Dma` 接收端口拥有来自静态池 `g_os_uart_rx_pool` 的 32B 对齐可缓存循环环（`rx_ring_bytes > 0`），`os_uart_open`（及 `os_uart_configure` 重配后）自动执行一次 `CleanInvalidate` 并启动循环 DMA 或中断接收；`UartRx.Disabled`（`OS_UART_RX_DISABLED`）纯发送端口在 `os_uart_read` 时返回 `OS_UNSUPPORTED`；`Poll` 接收端口（`OS_TRANSPORT_POLL`）不分配后台环（`rx_ring_bytes == 0`），仅在 `os_uart_read` 调用期间经 `rx_poll` 现场轮询寄存器。运行期 CPU 对 `rx_ring` 只读不写；`os_uart_read` 在自旋锁外按行 `Invalidate`、扫描分隔符、单次 `memcpy` 入用户 `buf`（7-bit 数据位在用户 `buf` 上执行 `& 0x7Fu` 掩码），并通过 `rx_overrun_seq` 序列号检测拷出期间的环满覆盖自动重试，记录 `OS_UART_RX_DROPPED` 与准确 `dropped_bytes`。 |
+| U8 | **分隔符模式接收**：在调用者 `os_uart_read` 中扫描环形缓冲（或 `Poll` 流）直至遇到分隔符（`CR`/`LF`/`CRLF`），将完整一包直接拷入用户 `buf` 并置 `OS_UART_RX_PACKET`（无需额外的静态包池 `packet_bytes`）。若单包长度超过 `cap`（或 `max_packet_bytes`），丢弃该超长包直至下一个分隔符并报告 `OS_UART_RX_DROPPED`。 |
 | U9 | **轻量事件通知 `os_uart_listener`**：上层可将 `os_uart_listener` 嵌入自有结构体（在 `on_event` 内用 `OS_CONTAINER_OF` 取回上下文，零 `void*`）。`on_event` 在中断或底层唤醒上下文直接调用，**严禁在回调内执行阻塞等待或重型业务**（只允许发信号量、写非阻塞队列、置原子标志或调用 `poll_notify`）。 |
 | U10 | 不使用任何框架后台线程，也不使用 NuttX 工作队列（HPWORK/LPWORK）推进数据路径。 |
 
@@ -517,13 +531,17 @@ os_result os_uart_get_state(os_uart uart, os_uart_state *out);     /* 实际波�
 typedef struct os_uart_port os_uart_port;       /* 由族层提供，backend 通过 dev->runtime 获取 */
 typedef struct os_uart_backend os_uart_backend; /* 侵入式基类：具体芯片驱动将其嵌入自身结构体，用 OS_CONTAINER_OF 还原，零 void* */
 
-typedef struct {
+typedef struct os_uart_backend_ops {
   os_result (*configure)(os_uart_backend *hw, const os_uart_line *line, os_uart_line *actual);
-  os_result (*tx_cpu)(os_uart_backend *hw, const uint8_t *buf, uint32_t len);
-  os_result (*tx_dma)(os_uart_backend *hw, uintptr_t bus_addr, uint32_t len, bool is_last);
+  os_result (*tx_poll)(os_uart_backend *hw, const uint8_t *buf, uint32_t len,
+                       os_deadline deadline, const volatile bool *abort_flag, uint32_t *out_sent);
+  os_result (*tx_irq)(os_uart_backend *hw, const uint8_t *buf, uint32_t len);
+  os_result (*tx_dma)(os_uart_backend *hw, uintptr_t safe_dma_addr, uint32_t len, bool is_last_chunk);
   uint32_t  (*tx_abort)(os_uart_backend *hw);                                       /* 同步停止，返回已发送字节数 */
-  os_result (*rx_start_cpu)(os_uart_backend *hw);                                   /* RXNE 中断经 rx_push 喂入用户环 */
-  os_result (*rx_start_dma)(os_uart_backend *hw, uintptr_t ring_bus_addr, uint32_t ring_bytes);
+  os_result (*rx_poll)(os_uart_backend *hw, uint8_t *buf, uint32_t cap,
+                       os_deadline deadline, const volatile bool *abort_flag, os_uart_rx_info *out);
+  os_result (*rx_start_irq)(os_uart_backend *hw);                                   /* RXFT+IDLE 或 RXNE 中断经 rx_push 喂入环 */
+  os_result (*rx_start_dma)(os_uart_backend *hw, uintptr_t ring_dma_addr, uint32_t ring_bytes);
   uint32_t  (*rx_write_index)(os_uart_backend *hw);                                 /* 循环 DMA 当前写位置（NDTR 换算） */
   os_result (*rx_stop)(os_uart_backend *hw);
   os_result (*shutdown)(os_uart_backend *hw);
@@ -534,12 +552,12 @@ struct os_uart_backend {
 };
 
 os_uart_port *os_uart_backend_register(const os_device_desc *dev, os_uart_backend *hw);
-void os_uart_backend_rx_push(os_uart_port *port, const uint8_t *bytes, uint32_t len, uint32_t flags);
+void os_uart_backend_rx_push(os_uart_port *port, const uint8_t *data, uint32_t len, uint32_t flags);
 void os_uart_backend_rx_event(os_uart_port *port, uint32_t flags);    /* ISR：半传输/传输完成/IDLE/错误 */
 void os_uart_backend_tx_done(os_uart_port *port);                     /* ISR：当前发送步或整包完成 */
 ```
 
-- 后端接口全程使用侵入式 `os_uart_backend *` 与 `uint8_t *`，**彻底消除 `void *`**。
+- 后端接口全程使用侵入式 `os_uart_backend *` 与 `uint8_t *`，**彻底消除 `void *`**；非 DMA 路径按 [ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md) 细化为 `poll`（线程态开中断轮询）与 `irq`（硬件中断）槽位，与 `dma` 构成三态后端槽位（芯片驱动可按能力填子集，未支持槽位留 `NULL` 由构建期静态拦截）。
 - 所有 ISR 回调都以 `os_uart_port *` 作为参数，不得按设备 ID 查找。
 - 硬件能力通过 Host 生成到 `FamilyConfig` 里，运行期不再调用 `describe`。
 
@@ -594,9 +612,9 @@ void os_uart_backend_tx_done(os_uart_port *port);                     /* ISR：�
 | H2 | **运行态 Cache 策略实况核验（[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**：全片保持标准可缓存内存布局（无需在链接脚本中划分专门的 Non-Cacheable 段），保留启动时回读 `SCB` 与 `MPU` 寄存器核验各内存窗口实时 Cache 策略的机制，所有 DMA 缓冲统一通过 Cache Line 对齐隔离与显式 `Clean` / `Invalidate` 同步。 |
 | H3 | **完整多主控与多内存窗口表由 C# 芯片模型生成**：覆盖 H7 真实总线矩阵——主控含 `DMA1`、`DMA2`、`BDMA`（仅可达 D3 SRAM4）、`MDMA`、`SDMMC1_IDMA`、`SDMMC2_IDMA`、`ETH_DMA`；窗口含 `ITCM`、`DTCM`（外设 DMA 不可达）、`AXI_SRAM`、`D2_SRAM1/2`、`D3_SRAM4`、`FLASH`。删除 `stm32h723_soc.c` 中手写的 `variant_memory_map`。 |
 | H4 | **`stm32h7_variant.h` 只保留变体钩子**（供电、时钟、芯片识别）；各外设的配置结构体拆分到 `stm32h7_<periph>.h`。 |
-| H5 | **原厂库使用规则（[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**：内核外设族层全权托管多域可达性、Cache 同步与分片 Bounce 后，芯片适配层采用控制面原厂 HAL（如 `HAL_UART_Init`、`HAL_SPI_Init`）加数据面轻量原厂 LL/Provider（如共享 `stm32h7_dma` 配合 `LL_USART_*` / `LL_SPI_*`，或复杂协议外设的 `HAL_SD_ReadBlocks_DMA`）按显式 `cpu` / `dma` 槽位对接硬件，避免 `HAL_UART_Transmit_DMA` 等内部锁状态机与双通道耦合开销；初始化与设备握手阶段（如 SDMMC 读卡信息等少量字节控制面）即使设备树配置为 DMA 也允许直接使用短轮询完成；禁止直接裸写寄存器位域。 |
-| H6 | **早期控制台**：引脚必须经 GPIO Provider 登记，参数来自 DTB。 |
-| H7 | **时钟**：Stage 0 根据 DTB 中的时钟方案配置 PLL，删除对 `stm32h7_config.h` 中时钟宏的依赖。 |
+| H5 | **原厂库使用规则（[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**：内核外设族层全权托管多域可达性、Cache 同步、分片 Bounce 与 `Poll / Irq / Dma` 三态分流后，芯片适配层采用控制面原厂 HAL（如 `HAL_UART_Init`、`HAL_SPI_Init`）加数据面轻量原厂 LL/Provider（如共享 `stm32h7_dma` 配合 `LL_USART_*` / `LL_SPI_*`，有硬件 FIFO 时 `irq` 槽位优先使用 `TXFT` / `RXFT` + `IDLE` 水位线中断）按显式 `poll` / `irq` / `dma` 槽位对接硬件，避免 `HAL_UART_Transmit_DMA` 等内部锁状态机与双通道耦合开销；初始化握手及主控外设 `Dma` 模式下的极短微包允许直接使用 `poll` 短轮询完成；禁止直接裸写寄存器位域。 |
+| H6 | **早期控制台**：引脚必须经 GPIO Provider 登记，参数来自 `typed_firmware.c` 中生成的编译期强类型 `const` C 结构体 `g_stm32h7_early_uart_config`；当衍生板将早期串口引脚复用给其它设备或切换到另一路控制台串口时，自动平滑交接并退役早期轮询口。 |
+| H7 | **时钟**：Stage 0 根据 `typed_firmware.c` 中生成的编译期强类型 `const` C 结构体 `g_stm32h7_clock_config` 配置 PLL、总线分频与外设时钟源复用，删除对 `stm32h7_config.h` 中时钟宏及 `.dtb` 内时钟参数的依赖。 |
 | H8 | DMA Provider 的 release 必须在没有通道使用时关闭 DMA 时钟。 |
 | H9 | probe 失败时，必须撤销 probe 内部已经执行的副作用（例如中断挂接）。 |
 
@@ -623,8 +641,8 @@ void os_uart_backend_tx_done(os_uart_port *port);                     /* ISR：�
 | 测试 | 通过标准 |
 |---|---|
 | 同一固件两份 DTB | 主板：`debug`=USART1、`modbus`=USART2；衍生板 B：两者交换。同一个固件镜像分别烧入两份 DTB，两种情况下应用都能正常工作 |
-| 默认 DTB 兜底 | 擦除 DTB 分区后上电，Stage 0 校验前置头失败后使用内嵌默认 DTB 启动，控制台输出兜底提示 |
-| 错误 DTB 拒绝 | 烧入为另一份固件生成的 DTB，Stage 0 指纹比对拒绝并回退到默认 DTB |
+| 默认 DTB 兜底 | 擦除 DTB 分区后上电，`os_platform_boot_partition` 校验外部 Flash 分区失败后自动回退至内嵌默认 DTB 启动，控制台输出兜底提示 |
+| 错误 DTB 拒绝 | 烧入为另一份固件生成的 DTB，`os_platform_boot_partition` 指纹比对拒绝并回退到默认 DTB（置 `OS_BOOT_FLAG_FALLBACK_DTB | OS_BOOT_FLAG_FINGERPRINT_MISMATCH`） |
 | 高波特率连续接收 | 921600 bps 连续发送 10 分钟，应用循环 `os_uart_read` 拷入用户缓冲区零丢失；故意暂停读取触发环满后，恢复读取时正确报告 `OS_UART_RX_DROPPED` 且 `dropped_bytes` 准确，拷入 `buf` 的新数据完整无损 |
 | 事件回调、abort 与 close | 注册 `os_uart_listener` 能即时唤醒等待任务；一个任务阻塞在 `read` 中，另一个任务调用 `abort`/`close`，前者在 1 ms 内返回 `OS_CANCELLED`；反复 open/close 10000 次没有资源泄漏 |
 | 发送超时与跨内存域缓冲 | 在硬件流控阻塞的情况下，`send` 按截止时间返回 `OS_TIMEOUT`，`*sent` 准确；分别传入 Flash 常量、DTCM 数组、WB-Cache 未按 32B 对齐的局部数组调用 DMA 外设收发（WP6 测串口 TX，WP9 测 SPI 收发且栈上相邻金丝雀变量零损坏），数据均完整正确 |
@@ -657,7 +675,7 @@ void os_uart_backend_tx_done(os_uart_port *port);                     /* ISR：�
 |---|---|---|
 | **ST 芯片三层 C# 模型与原厂数据源** | `modules/ST/soc/stm32/h7/devicetree/`、`Stm32HalInitGenerator.cs`、`GeneratedHal.g.cs` | Series → Line → Package、ST 官方引脚 XML（SHA-256 校验）、AF 表、PLL 时钟树物理校验算法 **100% 保留复用** |
 | **CSConfig 求解引擎、语法转换、缓存与 UI** | `nuttx/tools/CSConfig/`（`RuleGraph`、`BranchBinder`、`<build>/tools/cache`、Write-If-Changed、`Wpf`、`Convert/convert.py`） | **完整保留** `if (Symbols.X.Value)` 语法、`BranchBinder`、响应式求解图、本地哈希缓存与同步转换器；只做模块边界解耦与新硬件事实接入 |
-| **标准 FDT 编解码底座** | `DtbWriter.cs`、`FdtDecoder.cs` | 保留并在外层封装 `os_dtb_early_header` 定长引导头 |
+| **标准 FDT 编解码底座** | `DtbWriter.cs`、`PlatformDtbWriter.cs`、`FdtDecoder.cs` | 直接输出并校验 100% 纯标准 FDT（`0xd00dfeed`，根节点含整包 `crc32`、`format-version` 与 `firmware-fingerprint`） |
 | **DMA 窗口算法与硬件 Cache 实况回读** | `drivers/typed/platform/dma.c`、`stm32h7_cache.c` | 窗口可达性判断、Cache Line 对齐检查、实时回读 `SCB`/`MPU` 寄存器核验策略的核心逻辑保留，在此基础上消除 `void*` 并扩充多域池与分片 Bounce |
 | **STM32H7 底层启动与 4 个共享 Provider 硬件逻辑** | `stm32h7_start.c`、`stm32h723_clock.c`、`stm32h7_{rcc,gpio,irq,dma}_provider.c`、`stm32h7_uart_early.c` | 供电握手、VOS0 切换、DWT 早期计时、GPIO `claimed_mask` 原子仲裁、IRQ 优先级检查、`HAL_UART_Init`/FIFO/早期控制台平滑交接等硬件操作**全部保留**，仅将外层包装替换为强类型宏与循环 DMA |
 | **Console 软件 TTY 行规程与分级启动机制** | `drivers/typed/console/console.c`、`drivers/typed/platform/boot.c` | `console.c` 的 TTY 行规程与 `syslog`/panic 回退逻辑保留 90%（仅把底层读写换成 `os_uart_read` + `os_uart_listener`）；`boot.c` 的分级启动、父节点就绪门控、会话停泊时钟省电机制保留 |

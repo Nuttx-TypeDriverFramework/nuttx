@@ -78,14 +78,78 @@ public static class FirmwareFingerprintEmitter
             }
         }
 
+        void AppendCValue(CValue? val)
+        {
+            if (val is null)
+            {
+                AppendU32(0u);
+                return;
+            }
+            switch (val)
+            {
+                case CInt i:
+                    AppendU32(1u);
+                    AppendU32((uint)i.Kind);
+                    AppendU64(i.Value);
+                    break;
+                case CBool b:
+                    AppendU32(2u);
+                    AppendBool(b.Value);
+                    break;
+                case CStr s:
+                    AppendU32(3u);
+                    AppendStr(s.Value);
+                    break;
+                case CIdent id:
+                    AppendU32(4u);
+                    AppendStr(id.Name);
+                    AppendStr(id.Header ?? string.Empty);
+                    AppendBool(id.NumericValue.HasValue);
+                    if (id.NumericValue is ulong nv)
+                    {
+                        AppendU32((uint)id.NumericKind);
+                        AppendU64(nv);
+                    }
+                    break;
+                case CNull:
+                    AppendU32(5u);
+                    break;
+                case CStruct st:
+                    AppendU32(6u);
+                    AppendStr(st.Type.Name);
+                    AppendStr(st.Type.Header);
+                    AppendU32(checked((uint)st.Fields.Count));
+                    foreach (var f in st.Fields)
+                    {
+                        AppendStr(f.Name);
+                        AppendCValue(f.Value);
+                    }
+                    break;
+                case CArray arr:
+                    AppendU32(7u);
+                    AppendStr(arr.Element.Name);
+                    AppendStr(arr.Element.Header);
+                    AppendU32(checked((uint)arr.Items.Count));
+                    foreach (var item in arr.Items)
+                        AppendCValue(item);
+                    break;
+                default:
+                    AppendU32(99u);
+                    AppendStr(val.GetType().Name);
+                    break;
+            }
+        }
+
         // 1. Domain & DTB format version (zero board-name / derived-board coupling per I39).
         AppendStr(DomainTag);
-        AppendU32(TwoStageDtbWriter.FormatVersion);
+        AppendU32(PlatformDtbWriter.FormatVersion);
 
-        // 2. Chip identity & memory topology.
+        // 2. Chip identity, firmware clock tree, & memory topology.
         var chip = mainPlatform.Chip;
         AppendStr(chip.Name);
         AppendStr(chip.Architecture);
+        AppendU64(mainPlatform.Clock.SystemClockHz);
+        AppendCValue(mainPlatform.Clock.BuildFirmwareObject(mainPlatform.Devices)?.Value ?? mainPlatform.Clock.Config);
 
         var sortedIdentity = chip.Identity.OrderBy(kv => kv.Key, StringComparer.Ordinal).ToArray();
         AppendU32(checked((uint)sortedIdentity.Length));
@@ -146,7 +210,8 @@ public static class FirmwareFingerprintEmitter
             AppendStr(drv.Family.ConfigSymbol);
             AppendStr(drv.Family.DeviceType.Name);
             AppendStr(drv.Family.FamilyConfigType.Name);
-            AppendBool(drv.SupportsCpu);
+            AppendBool(drv.SupportsPoll);
+            AppendBool(drv.SupportsIrq);
             AppendBool(drv.SupportsDma);
             AppendSchema(driverSchemas[drv]);
         }
@@ -220,6 +285,12 @@ public static class FirmwareFingerprintEmitter
             AppendU32(checked((uint)extras.Length));
             foreach (var ex in extras)
                 AppendStr(ex);
+            var reqModes = (sup.RequestedTransports ?? [])
+                .OrderBy(m => (int)m)
+                .ToArray();
+            AppendU32(checked((uint)reqModes.Length));
+            foreach (var m in reqModes)
+                AppendU32((uint)m);
         }
 
         // 6. Firmware alias contract (alias name, family name, optional flag; zero target device name coupling).
@@ -254,9 +325,9 @@ public static class FirmwareFingerprintEmitter
         sb.Append("#define __GENERATED_TYPED_FIRMWARE_FINGERPRINT_H\n\n");
         sb.Append("#include <stdint.h>\n\n");
         sb.Append("#ifndef OS_DTB_FORMAT_VERSION\n");
-        sb.Append($"#  define OS_DTB_FORMAT_VERSION {TwoStageDtbWriter.FormatVersion}u\n");
+        sb.Append($"#  define OS_DTB_FORMAT_VERSION {PlatformDtbWriter.FormatVersion}u\n");
         sb.Append("#endif\n");
-        sb.Append($"#define OS_FIRMWARE_FINGERPRINT_BYTES {TwoStageDtbWriter.FingerprintSize}u\n");
+        sb.Append($"#define OS_FIRMWARE_FINGERPRINT_BYTES {PlatformDtbWriter.FingerprintSize}u\n");
         sb.Append($"#define OS_FIRMWARE_FINGERPRINT_HEX \"{hex}\"\n");
         sb.Append("#define OS_FIRMWARE_FINGERPRINT_INIT \\\n");
         sb.Append("  { \\\n");

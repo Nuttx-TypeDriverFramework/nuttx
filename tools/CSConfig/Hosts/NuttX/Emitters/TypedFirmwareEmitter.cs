@@ -19,10 +19,15 @@ public static class TypedFirmwareEmitter
             string srcFile = (profile.MainPlatform as NuttXPlatform)?.SourceFile ?? profile.MainPlatform.Source?.File ?? "board.cs";
             throw new InvalidDataException($"{srcFile}:Dtb OSCFG_CONFIG_MISSING: Default DTB must not be empty.");
         }
-        if (expectedFingerprint.Length != TwoStageDtbWriter.FingerprintSize)
-            throw new ArgumentException($"Fingerprint must be {TwoStageDtbWriter.FingerprintSize} bytes.", nameof(expectedFingerprint));
+        if (expectedFingerprint.Length != PlatformDtbWriter.FingerprintSize)
+            throw new ArgumentException($"Fingerprint must be {PlatformDtbWriter.FingerprintSize} bytes.", nameof(expectedFingerprint));
 
         var main = profile.MainPlatform;
+        var allFirmwareDevices = main.Devices
+            .Concat(profile.DerivedBoards.SelectMany(d => d.Platform.Devices))
+            .ToArray();
+        var firmwareObjects = main.Chip.BuildFirmwareObjects(main, allFirmwareDevices);
+
         var includes = new IncludeCollector();
         includes.Add("<generated/typed/devices.h>");
         includes.Add("<generated/typed/firmware_fingerprint.h>");
@@ -57,6 +62,15 @@ public static class TypedFirmwareEmitter
             includes.Add(dev, includeStorageHeader: true);
         if (main.Clock.Config is { } clkCfg)
             includes.Add(clkCfg);
+        var seenObjSymbols = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var obj in firmwareObjects)
+        {
+            if (obj is null || obj.Value is null || !CValueEmitter.IsValidIdentifier(obj.Symbol))
+                throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Invalid firmware C object symbol '{obj?.Symbol ?? "<null>"}'.");
+            if (!seenObjSymbols.Add(obj.Symbol))
+                throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Duplicate firmware C object symbol '{obj.Symbol}'.");
+            includes.Add(obj.Value);
+        }
 
         var numericIdents = new Dictionary<string, (ulong Value, CIntKind Kind)>(StringComparer.Ordinal);
         foreach (var fam in main.IncludedFamilies)
@@ -76,6 +90,8 @@ public static class TypedFirmwareEmitter
         }
         if (main.Clock.Config is { } clkConfig)
             CollectNumericCIdents(clkConfig, numericIdents, includes);
+        foreach (var obj in firmwareObjects)
+            CollectNumericCIdents(obj.Value, numericIdents, includes);
         foreach (var dev in main.Devices)
         {
             CollectNumericCIdents(dev.HwConfig, numericIdents, includes);
@@ -107,7 +123,7 @@ public static class TypedFirmwareEmitter
         sb.Append("#define OS_TYPED_ALLOW_STORAGE_HEADERS 1\n");
         sb.Append(includes.FormatDirectives());
         sb.Append('\n');
-        sb.Append($"_Static_assert(OS_DTB_FORMAT_VERSION == {TwoStageDtbWriter.FormatVersion}u, \"DTB format version mismatch\");\n\n");
+        sb.Append($"_Static_assert(OS_DTB_FORMAT_VERSION == {PlatformDtbWriter.FormatVersion}u, \"DTB format version mismatch\");\n\n");
 
         // 1. HAL constant _Static_asserts.
         if (numericIdents.Count > 0)
@@ -505,7 +521,19 @@ public static class TypedFirmwareEmitter
             sb.Append("};\n\n");
         }
 
-        // 8. Embedded default DTB.
+        // 8. Firmware-compiled typed C constant structs (e.g. PLL/clock tree & Stage-0 early console).
+        if (firmwareObjects.Count > 0)
+        {
+            foreach (var obj in firmwareObjects)
+            {
+                string initText = CValueEmitter.EmitInitializer(obj.Value);
+                sb.Append($"const {obj.Value.Type.Name} {obj.Symbol} =\n");
+                sb.Append(initText);
+                sb.Append(";\n\n");
+            }
+        }
+
+        // 9. Embedded default DTB (pure standard 0xd00dfeed FDT).
         sb.Append($"_Alignas(8) static const uint8_t g_os_default_dtb[{mainDtb.Length}u] =\n");
         sb.Append("{\n");
         for (int i = 0; i < mainDtb.Length; i += 12)
@@ -522,7 +550,7 @@ public static class TypedFirmwareEmitter
         }
         sb.Append("};\n\n");
 
-        // 9. Root platform boot descriptor (references all static pools -> 0 unused warnings).
+        // 10. Root platform boot descriptor (references all static pools -> 0 unused warnings).
         sb.Append("const os_platform_boot_desc g_os_platform_boot_desc =\n");
         sb.Append("{\n");
         sb.Append(main.IncludedDrivers.Count > 0
@@ -552,6 +580,7 @@ public static class TypedFirmwareEmitter
         sb.Append(aliases.Count > 0
             ? "  .aliases = g_os_aliases,\n  .alias_count = (uint32_t)(sizeof(g_os_aliases) / sizeof(g_os_aliases[0])),\n"
             : "  .aliases = NULL,\n  .alias_count = 0u,\n");
+        sb.Append($"  .system_clock_hz = {CValueEmitter.EmitInitializer(new CInt(main.Clock.SystemClockHz, CIntKind.U64))},\n");
         sb.Append("  .default_dtb = g_os_default_dtb,\n");
         sb.Append($"  .default_dtb_size = (uint32_t)sizeof(g_os_default_dtb),\n");
         sb.Append("  .expected_fingerprint = OS_FIRMWARE_FINGERPRINT_INIT\n");

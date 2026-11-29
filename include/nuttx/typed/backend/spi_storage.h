@@ -42,6 +42,7 @@ struct os_spi_bus
   bool xfer_dma_mode;
   bool xfer_launching_step;
   bool xfer_pending_step_done;
+  volatile bool poll_abort;
   bool tx_stream_open;
   bool rx_stream_open;
   bool initialized;

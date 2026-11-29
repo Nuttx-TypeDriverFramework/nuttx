@@ -15,6 +15,10 @@ internal sealed class TypedMenu : Menu
                 .Prompt("C typed device and driver framework")
                 .Default(false)
                 .Help("Build the v2 typed device and driver framework runtime.");
+            if (Symbols.TypedDriverFramework.Value)
+            {
+                Symbols.BoardLateInitialize.Value = true;
+            }
         }
 
         if (TypedDriverFramework.Value)

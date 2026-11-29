@@ -137,6 +137,22 @@ function(nuttx_module_load_native)
     endforeach()
     if(NOT _native IN_LIST _linked_libs)
       nuttx_add_external_library("${_native}" MODE KERNEL)
+    elseif("${${_prefix}KIND}" STREQUAL "BOARD" AND
+           NOT CONFIG_ARCH_SIM AND
+           NOT CONFIG_ARCH_TOOLCHAIN_TASKING)
+      get_filename_component(_board_root "${NUTTX_MODULE_BOARD_DIR}" REALPATH)
+      set(_has_custom_board_sources FALSE)
+      foreach(_unit IN LISTS _native_sources)
+        cmake_path(IS_PREFIX _board_root "${_unit}" NORMALIZE _is_board_unit)
+        if(_is_board_unit)
+          set(_has_custom_board_sources TRUE)
+          break()
+        endif()
+      endforeach()
+      if(_has_custom_board_sources)
+        target_link_libraries(nuttx PRIVATE
+          "-Wl,--whole-archive" "${_native}" "-Wl,--no-whole-archive")
+      endif()
     endif()
   endforeach()
 

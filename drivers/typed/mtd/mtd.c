@@ -1,5 +1,5 @@
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
-#include "drivers/typed/core/internal.h"
+#include <drivers/typed/core/internal.h>
 
 #include <nuttx/typed/backend/mtd.h>
 #include <nuttx/typed/backend/mtd_storage.h>
