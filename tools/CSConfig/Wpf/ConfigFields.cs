@@ -39,7 +39,7 @@ public sealed class ConfigFields : StackPanel
         var panel = new StackPanel { Margin = new Thickness(0, 4, 0, 8), Background = new SolidColorBrush(Color.FromRgb(0xF6, 0xFA, 0xF8)) };
         panel.Children.Add(new TextBlock { Text = "配置值",
             FontSize = 12.5, Foreground = new SolidColorBrush(Color.FromRgb(0x48, 0x66, 0x5E)),
-            FontWeight = FontWeights.SemiBold, Margin = new Thickness(12, 10, 12, 6), TextWrapping = TextWrapping.Wrap });
+            Margin = new Thickness(12, 10, 12, 6), TextWrapping = TextWrapping.Wrap });
         Control editor;
         if (field.Kind is FieldKind.Choice or FieldKind.Boolean or FieldKind.Tristate)
             editor = new ComboBox { MinWidth = 160, HorizontalAlignment = HorizontalAlignment.Left, Padding = new Thickness(8, 5, 8, 5), Margin = new Thickness(12, 0, 12, 10) };
@@ -48,7 +48,7 @@ public sealed class ConfigFields : StackPanel
         AutomationProperties.SetName(editor, node.Prompt);
         panel.Children.Add(editor);
         var readout = new TextBlock { FontSize = 16, FontFamily = new FontFamily("Consolas, Segoe UI, Microsoft YaHei UI"),
-            Foreground = new SolidColorBrush(Color.FromRgb(0x16, 0x53, 0x45)), FontWeight = FontWeights.SemiBold, Margin = new Thickness(12, 0, 12, 10) };
+            Foreground = new SolidColorBrush(Color.FromRgb(0x16, 0x53, 0x45)), Margin = new Thickness(12, 0, 12, 10) };
         AutomationProperties.SetAutomationId(readout, "value-" + node.Name);
         panel.Children.Add(readout);
         var bound = new Row(node, field.Kind, panel, readout, editor);

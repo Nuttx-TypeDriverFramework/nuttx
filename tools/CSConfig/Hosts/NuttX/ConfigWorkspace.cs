@@ -53,8 +53,8 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
 
     public ProjectIdentity? Project { get; }
     private readonly Inputs selection;
-    private readonly string catalog;
-    private readonly string? catalogDefinition;
+    private string catalog;
+    private string? catalogDefinition;
 
     private static (string BoardManifest, string SocManifest, string[] ExtraManifests)? ResolveBoardManifests(Inputs selected)
     {
@@ -399,17 +399,8 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
             }
         }
 
-        var roots = new List<(string Prefix, string RootDir, bool IsModule)>
-        {
-            ("apps", selected.AppsRoot, false),
-            ("nuttx", selected.NuttxRoot, false)
-        };
-        foreach (var module in selected.Modules)
-            roots.Add(("modules/" + module.Key, module.Root, true));
-
-        string externalSymbolsFile = Path.Combine(selected.NuttxRoot, "tools", "CSConfig", "Convert", "ExternalSymbols.txt");
-        if (!File.Exists(externalSymbolsFile))
-            externalSymbolsFile = Path.Combine(NuttXSidecarProvider.DefaultRepoRoot, "nuttx", "tools", "CSConfig", "Convert", "ExternalSymbols.txt");
+        var roots = BuildSidecarRoots(selected);
+        string externalSymbolsFile = ResolveExternalSymbolsFile(selected);
 
         var builtCatalog = NuttXSidecarProvider.BuildSelectedCatalog(roots, externalSymbolsFile, selected.Board.Defconfig);
         string catalogDir = Path.Combine(fullDir, "catalog");
@@ -452,6 +443,99 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         return workspace;
     }
 
+    private static List<(string Prefix, string RootDir, bool IsModule)> BuildSidecarRoots(Inputs selected)
+    {
+        var roots = new List<(string Prefix, string RootDir, bool IsModule)>
+        {
+            ("apps", selected.AppsRoot, false),
+            ("nuttx", selected.NuttxRoot, false)
+        };
+        foreach (var module in selected.Modules)
+            roots.Add(("modules/" + module.Key, module.Root, true));
+        return roots;
+    }
+
+    private static string ResolveExternalSymbolsFile(Inputs selected)
+    {
+        string externalSymbolsFile = Path.Combine(selected.NuttxRoot, "tools", "CSConfig", "Convert", "ExternalSymbols.txt");
+        if (!File.Exists(externalSymbolsFile))
+            externalSymbolsFile = Path.Combine(NuttXSidecarProvider.DefaultRepoRoot, "nuttx", "tools", "CSConfig", "Convert", "ExternalSymbols.txt");
+        return externalSymbolsFile;
+    }
+
+    private ConfigModule[] RefreshSourceCatalogIfNeeded()
+    {
+        var builtCatalog = NuttXSidecarProvider.BuildSelectedCatalog(
+            BuildSidecarRoots(selection),
+            ResolveExternalSymbolsFile(selection),
+            selection.Board.Defconfig);
+
+        string newCatalogRel = Path.Combine("catalog", builtCatalog.RulesId[..16] + ".dll");
+        string destination = Path.Combine(WorkspaceDirectory, newCatalogRel);
+        if (string.Equals(builtCatalog.RulesId, catalogDefinition, StringComparison.Ordinal) &&
+            string.Equals(newCatalogRel, catalog, StringComparison.Ordinal) &&
+            File.Exists(destination))
+        {
+            return builtCatalog.Modules;
+        }
+
+        string catalogDir = Path.Combine(WorkspaceDirectory, "catalog");
+        Directory.CreateDirectory(catalogDir);
+        if (!File.Exists(destination))
+        {
+            string tmpDll = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            File.Copy(builtCatalog.CachedDllPath, tmpDll, overwrite: true);
+            try
+            {
+                File.Move(tmpDll, destination, overwrite: true);
+            }
+            catch when (File.Exists(destination))
+            {
+                try { File.Delete(tmpDll); } catch { }
+            }
+        }
+
+        ArtifactStaging.WriteIfChanged(
+            Path.Combine(catalogDir, "software-inputs.txt"),
+            string.Join("\n", builtCatalog.SoftwareInputPaths) + (builtCatalog.SoftwareInputPaths.Length > 0 ? "\n" : ""));
+        ArtifactStaging.WriteIfChanged(
+            Path.Combine(catalogDir, "definition-id.txt"),
+            builtCatalog.RulesId);
+        ArtifactStaging.WriteIfChanged(
+            Path.Combine(catalogDir, "cached-sidecar-dll.txt"),
+            builtCatalog.CachedDllPath);
+
+        string previousCatalog = catalog;
+        catalog = newCatalogRel;
+        catalogDefinition = builtCatalog.RulesId;
+
+        var descriptor = new Descriptor(
+            CurrentFormatVersion,
+            SourceRoot,
+            BoardConfig,
+            selection,
+            catalog,
+            Project,
+            catalogDefinition);
+        ArtifactStaging.WriteIfChanged(
+            Path.Combine(WorkspaceDirectory, DescriptorName),
+            JsonSerializer.Serialize(descriptor, WorkspaceJsonContext.Default.Descriptor) + "\n");
+
+        if (!string.Equals(previousCatalog, catalog, StringComparison.Ordinal))
+        {
+            string oldCatPath = Path.Combine(WorkspaceDirectory, previousCatalog);
+            try
+            {
+                if (File.Exists(oldCatPath))
+                    File.Delete(oldCatPath);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        return builtCatalog.Modules;
+    }
+
     // Advance the projection version when the mapping from hardware to software changes.
     static string DefinitionId(string catalogId, HardwareProfile? profile) => profile == null ? catalogId :
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
@@ -491,12 +575,19 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         ConfigModule[]? modules = preloadedModules;
         if (modules == null)
         {
-            string workspaceCatalogDll = Path.Combine(WorkspaceDirectory, catalog);
-            string pointerFile = Path.Combine(WorkspaceDirectory, "catalog", "cached-sidecar-dll.txt");
-            string? cachedDll = File.Exists(pointerFile) ? File.ReadAllText(pointerFile, Encoding.UTF8).Trim() : null;
-            if (!File.Exists(workspaceCatalogDll))
-                throw new FileNotFoundException("The compiled configuration catalog is missing. Reconfigure this project.");
-            modules = NuttXSidecarProvider.LoadModulesFromDllPath(workspaceCatalogDll, cachedDll);
+            if (Project == null)
+            {
+                modules = RefreshSourceCatalogIfNeeded();
+            }
+            else
+            {
+                string workspaceCatalogDll = Path.Combine(WorkspaceDirectory, catalog);
+                string pointerFile = Path.Combine(WorkspaceDirectory, "catalog", "cached-sidecar-dll.txt");
+                string? cachedDll = File.Exists(pointerFile) ? File.ReadAllText(pointerFile, Encoding.UTF8).Trim() : null;
+                if (!File.Exists(workspaceCatalogDll))
+                    throw new FileNotFoundException("The compiled configuration catalog is missing. Reconfigure this project.");
+                modules = NuttXSidecarProvider.LoadModulesFromDllPath(workspaceCatalogDll, cachedDll);
+            }
         }
 
         var profile = configuredHardware ?? LoadBoardProfileInProcess();

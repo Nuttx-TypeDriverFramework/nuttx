@@ -361,9 +361,17 @@ foreach (string neutralDir in new[]
             internal sealed class RootMenu : Menu
             {
                 public Config<bool> Enabled { get; }
+                public Config<string> Arch { get; }
+                public Config<string> ArchChip { get; }
+                public Config<string> ArchBoard { get; }
+                public Config<string> BaseDefconfig { get; }
                 internal RootMenu()
                 {
                     Enabled = this.Config("MINI_ENABLED", "Enabled", true);
+                    Arch = this.Config("ARCH", "Arch", "sim");
+                    ArchChip = this.Config("ARCH_CHIP", "Chip", "sim");
+                    ArchBoard = this.Config("ARCH_BOARD", "Board", "sim");
+                    BaseDefconfig = this.Config("BASE_DEFCONFIG", "Base defconfig", "sim/nsh");
                     this.Mount(ConfigMount.Applications);
                 }
             }
@@ -389,8 +397,72 @@ foreach (string neutralDir in new[]
         File.SetLastWriteTimeUtc(appSidecar, DateTime.UtcNow.AddSeconds(2));
         Check(host.Workspace.LoadCatalog(miniRepo.FullName).Find("MINI_TIMEOUT").Value == "42",
             "Fast-stat and in-process reload must detect CSConfig.cs edits even when ExternalSymbols.txt is absent");
+
+        // Verify source-tree ConfigWorkspace.Open -> LoadModel (used by menuconfig / sync-build)
+        // automatically refreshes both edited CSConfig.cs items and newly created CSConfig.cs files
+        // without requiring a prior manual CMake reconfigure.
+        string miniDefconfig = Path.Combine(miniNuttx, "boards", "sim", "sim", "sim", "configs", "nsh", "defconfig");
+        Directory.CreateDirectory(Path.GetDirectoryName(miniDefconfig)!);
+        File.WriteAllText(miniDefconfig, "CONFIG_MINI_ENABLED=y\n");
+        string miniWsDir = Path.Combine(miniRepo.FullName, "ws");
+        host.Workspace.Configure(new CSConfig.Hosting.WorkspaceConfigureOptions(
+            miniWsDir, miniRepo.FullName, "sim:nsh", miniDefconfig, null, null, ResetOnProfileChange: true));
+
+        File.WriteAllText(appSidecar, """
+            using CSConfig.Runtime;
+            namespace Mini.Apps;
+            internal sealed class DemoMenu : Menu
+            {
+                public Config<int> Timeout { get; }
+                public Config<string> newconfig { get; private set; } = null!;
+                internal DemoMenu() : base("Demo")
+                {
+                    Timeout = this.Config("MINI_TIMEOUT", "Timeout", 42);
+                    newconfig = this.Config<string>("newconfig").Prompt("提示").Default("哈哈哈哈哈");
+                }
+            }
+            """);
+        File.SetLastWriteTimeUtc(appSidecar, DateTime.UtcNow.AddSeconds(4));
+
+        var reopenedWs = host.Workspace.Open(miniWsDir);
+        var refreshedModel = reopenedWs.LoadModel(out _, loadDefaultUserFile: false);
+        var addedItem = refreshedModel.Find("newconfig");
+        Check(addedItem.Prompt == "提示" && addedItem.Value == "哈哈哈哈哈",
+            "Opening workspace after editing CSConfig.cs must immediately include newly added config items");
+        reopenedWs.SaveUserConfig(refreshedModel);
+        Check(File.Exists(reopenedWs.UserConfigFile),
+            "Saving user config after in-process workspace catalog refresh must succeed without stale catalog mismatch");
+
+        string newPkgDir = Path.Combine(miniRepo.FullName, "apps", "extra_pkg");
+        Directory.CreateDirectory(newPkgDir);
+        string newPkgSidecar = Path.Combine(newPkgDir, "CSConfig.cs");
+        File.WriteAllText(newPkgSidecar, """
+            using CSConfig.Runtime;
+            namespace Mini.Apps.Extra;
+            internal sealed class ExtraMenu : Menu
+            {
+                public Config<bool> ExtraFlag { get; }
+                internal ExtraMenu() : base("Extra")
+                {
+                    ExtraFlag = this.Config("MINI_EXTRA_FLAG", "Extra Flag", true);
+                }
+            }
+            """);
+        Directory.SetLastWriteTimeUtc(Path.Combine(miniRepo.FullName, "apps"), DateTime.UtcNow.AddSeconds(6));
+        File.SetLastWriteTimeUtc(newPkgSidecar, DateTime.UtcNow.AddSeconds(6));
+
+        var reopenedWs2 = host.Workspace.Open(miniWsDir);
+        var refreshedModel2 = reopenedWs2.LoadModel(out _);
+        Check(refreshedModel2.Find("MINI_EXTRA_FLAG").Value == "y" && refreshedModel2.Find("newconfig").Value == "哈哈哈哈哈",
+            "Opening workspace after creating a brand-new CSConfig.cs directory must auto-discover and compile it");
     }
-    finally { miniRepo.Delete(true); }
+    finally
+    {
+        CSConfigCache.ActiveWorkspaceCacheDir = null;
+        try { miniRepo.Delete(true); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
 
     Console.WriteLine("sim board identity, 100% peripheral-neutral contracts, locked hardware choices, Roslyn ConfigName/Firmware guards, fast-stat reload, and H723 board profile passed.");
 }
