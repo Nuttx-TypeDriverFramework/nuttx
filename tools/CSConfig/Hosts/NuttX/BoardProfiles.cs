@@ -430,7 +430,7 @@ internal sealed class NuttXPlatform : IPlatform
         Chosen = chosen;
         MemoryWindows = BuildMergedMemoryWindows(chip, externalMemoryWindows, externalMemoryWindowErrors);
 
-        Devices = SortDevicesDeterministic(rawDevices);
+        Devices = EmitterHelpers.OrderDevicesForDtb(rawDevices).ToArray();
 
         chipProvidersBySymbol = new Dictionary<string, IProviderNode>(StringComparer.Ordinal);
         foreach (var p in Chip.Providers)
@@ -735,6 +735,11 @@ internal sealed class NuttXPlatform : IPlatform
             foreach (var sup in Firmware.AlsoSupport)
             {
                 var supSrc = NormalizeSource(sup.Source ?? new SourceRef(SourceFile, nameof(FirmwareDecl.AlsoSupport)));
+                if (sup.MaxDevices == 0u)
+                {
+                    ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
+                        $"Firmware.AlsoSupport MaxDevices for driver '{sup.Driver.Symbol}' must be greater than 0.");
+                }
                 bool supRequestsDma = sup.ExtraConfigSymbols?.Contains("OS_DMA", StringComparer.Ordinal) == true;
                 if (sup.RequestedTransports is { Count: > 0 } reqModes)
                 {
@@ -817,92 +822,6 @@ internal sealed class NuttXPlatform : IPlatform
                         $"Optional alias '{optAlias}' collides with alias '{seenSnakeAliases[optSnake]}' on C identifier 'g_os_alias_{optSnake}'.");
                 }
             }
-        }
-    }
-
-    private static IReadOnlyList<IDeviceNode> SortDevicesDeterministic(IReadOnlyList<IDeviceNode> devices)
-    {
-        if (devices.Count <= 1)
-            return devices.ToArray();
-
-        var nodeSet = new HashSet<IDeviceNode>(devices, ReferenceEqualityComparer.Instance);
-        var children = new Dictionary<IDeviceNode, List<IDeviceNode>>(ReferenceEqualityComparer.Instance);
-        var inDegree = new Dictionary<IDeviceNode, int>(ReferenceEqualityComparer.Instance);
-
-        foreach (var d in devices)
-        {
-            inDegree[d] = 0;
-            children[d] = [];
-        }
-
-        foreach (var d in devices)
-        {
-            if (d.Parent is { } p && !ReferenceEquals(p, d) && nodeSet.Contains(p))
-            {
-                children[p].Add(d);
-                inDegree[d] = inDegree[d] + 1;
-            }
-        }
-
-        var ready = new SortedSet<(int Level, string Name, int Index)>(OrdinalDeviceOrderComparer.Instance);
-        var indexOf = new Dictionary<IDeviceNode, int>(ReferenceEqualityComparer.Instance);
-        for (int i = 0; i < devices.Count; i++)
-            indexOf[devices[i]] = i;
-
-        for (int i = 0; i < devices.Count; i++)
-        {
-            if (inDegree[devices[i]] == 0)
-                ready.Add(((int)devices[i].Level, devices[i].Name, i));
-        }
-
-        var ordered = new List<IDeviceNode>(devices.Count);
-        var emitted = new HashSet<IDeviceNode>(ReferenceEqualityComparer.Instance);
-
-        while (ready.Count > 0)
-        {
-            var min = ready.Min;
-            ready.Remove(min);
-            var node = devices[min.Index];
-            if (!emitted.Add(node))
-                continue;
-            ordered.Add(node);
-
-            foreach (var child in children[node])
-            {
-                int next = inDegree[child] - 1;
-                inDegree[child] = next;
-                if (next == 0)
-                    ready.Add(((int)child.Level, child.Name, indexOf[child]));
-            }
-        }
-
-        if (ordered.Count < devices.Count)
-        {
-            foreach (var remaining in devices
-                .Where(d => !emitted.Contains(d))
-                .OrderBy(d => (int)d.Level)
-                .ThenBy(d => d.Name, StringComparer.Ordinal))
-            {
-                ordered.Add(remaining);
-            }
-        }
-
-        return ordered.ToArray();
-    }
-
-    private sealed class OrdinalDeviceOrderComparer : IComparer<(int Level, string Name, int Index)>
-    {
-        public static OrdinalDeviceOrderComparer Instance { get; } = new();
-
-        public int Compare((int Level, string Name, int Index) x, (int Level, string Name, int Index) y)
-        {
-            int cmp = x.Level.CompareTo(y.Level);
-            if (cmp != 0)
-                return cmp;
-            cmp = StringComparer.Ordinal.Compare(x.Name, y.Name);
-            if (cmp != 0)
-                return cmp;
-            return x.Index.CompareTo(y.Index);
         }
     }
 
@@ -1026,20 +945,25 @@ internal sealed class NuttXPlatform : IPlatform
 
 public sealed class HardwareProfile
 {
+    private static readonly IReadOnlyDictionary<string, uint> EmptyCapacity =
+        new Dictionary<string, uint>(StringComparer.Ordinal);
     private readonly bool isValidated;
 
     public BoardDefinition MainBoard { get; }
     public IPlatform MainPlatform { get; }
     public IReadOnlyList<LoadedDerivedBoard> DerivedBoards { get; }
-    public IReadOnlyDictionary<string, uint> UartCapacity { get; }
-    public IReadOnlyDictionary<string, uint> SpiCapacity { get; }
-    public IReadOnlyDictionary<string, uint> MtdCapacity { get; }
+    public IReadOnlyDictionary<string, IReadOnlyDictionary<string, uint>> FamilyCapacities { get; }
+    public IReadOnlyDictionary<string, uint> UartCapacity => GetFamilyCapacity(UartFamily.Ref);
+    public IReadOnlyDictionary<string, uint> SpiCapacity => GetFamilyCapacity(SpiFamily.Ref);
+    public IReadOnlyDictionary<string, uint> MtdCapacity => GetFamilyCapacity(MtdFamily.Ref);
+    public IReadOnlyDictionary<string, uint> BlockCapacity => GetFamilyCapacity(BlockFamily.Ref);
     public string BoardId { get; }
     public string? LinkerScript { get; }
     public string? BoardHeaderFile { get; }
     public SelectedProject? Project { get; }
     public IReadOnlyDictionary<string, NuttXConfigSymbol> ConfigSymbols { get; }
     public IReadOnlyList<ConfigRequirement> ConfigRequirements { get; }
+    internal IReadOnlyList<string> ExtraFirmwareSymbols { get; }
     public IReadOnlyList<ValidationDiagnostic> Warnings { get; }
 
     public bool RequiresDma => ConfigRequirements.Any(r => r.Symbol == "OS_DMA" && r.Required);
@@ -1054,34 +978,43 @@ public sealed class HardwareProfile
     public string CmsisPartDefine => IdentityValue("cmsis_part_define");
     public uint FlashBytes => uint.TryParse(IdentityValue("flash_bytes"), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint fb) ? fb : 0u;
 
+    public IReadOnlyDictionary<string, uint> GetFamilyCapacity(FamilyRef family)
+    {
+        ArgumentNullException.ThrowIfNull(family);
+        return GetFamilyCapacity(family.Name);
+    }
+
+    public IReadOnlyDictionary<string, uint> GetFamilyCapacity(string familyName) =>
+        !string.IsNullOrWhiteSpace(familyName) && FamilyCapacities.TryGetValue(familyName, out var cap)
+            ? cap
+            : EmptyCapacity;
+
     private HardwareProfile(
         BoardDefinition mainBoard,
         IPlatform mainPlatform,
         IReadOnlyList<LoadedDerivedBoard> derivedBoards,
-        IReadOnlyDictionary<string, uint> uartCapacity,
-        IReadOnlyDictionary<string, uint> spiCapacity,
-        IReadOnlyDictionary<string, uint> mtdCapacity,
+        IReadOnlyDictionary<string, IReadOnlyDictionary<string, uint>> familyCapacities,
         string boardId,
         string? linkerScript,
         string? boardHeaderFile,
         SelectedProject? project,
         IReadOnlyDictionary<string, NuttXConfigSymbol> configSymbols,
         IReadOnlyList<ConfigRequirement> configRequirements,
+        IReadOnlyList<string> extraFirmwareSymbols,
         IReadOnlyList<ValidationDiagnostic> warnings,
         bool isValidated)
     {
         MainBoard = mainBoard;
         MainPlatform = mainPlatform;
         DerivedBoards = derivedBoards;
-        UartCapacity = uartCapacity;
-        SpiCapacity = spiCapacity;
-        MtdCapacity = mtdCapacity;
+        FamilyCapacities = familyCapacities;
         BoardId = boardId;
         LinkerScript = linkerScript;
         BoardHeaderFile = boardHeaderFile;
         Project = project;
         ConfigSymbols = configSymbols;
         ConfigRequirements = configRequirements;
+        ExtraFirmwareSymbols = extraFirmwareSymbols;
         Warnings = warnings;
         this.isValidated = isValidated;
     }
@@ -1115,44 +1048,32 @@ public sealed class HardwareProfile
 
         mainPlatform.Validate(ctx);
 
-        var uartCapacity = UartFamily.Package.MergeCapacity(
-            mainPlatform.Devices,
-            mainPlatform.Firmware.AlsoSupport,
-            mainPlatform.Firmware.Capacity,
-            ctx,
-            new SourceRef(effectiveMainSourceFile, nameof(FirmwareDecl.Capacity)));
+        var familyCapacities = new Dictionary<string, IReadOnlyDictionary<string, uint>>(StringComparer.OrdinalIgnoreCase);
+        var defaultCapSrc = new SourceRef(effectiveMainSourceFile, nameof(FirmwareDecl.Capacity));
+        var mainDevicesSrc = new SourceRef(effectiveMainSourceFile, nameof(BoardDefinition.Devices));
+        foreach (var pkg in NuttXFamilyRegistry.All)
+        {
+            var mergedCap = pkg.MergeCapacity(
+                mainPlatform.Devices,
+                mainPlatform.Firmware.AlsoSupport,
+                mainPlatform.Firmware.Capacity,
+                ctx,
+                defaultCapSrc);
+            familyCapacities[pkg.Family.Name] = mergedCap;
+            pkg.CheckSubset(mainPlatform.Devices, mergedCap, ctx, mainDevicesSrc);
+        }
 
-        UartFamily.Package.CheckSubset(
-            mainPlatform.Devices,
-            uartCapacity,
-            ctx,
-            new SourceRef(effectiveMainSourceFile, nameof(BoardDefinition.Devices)));
-
-        var spiCapacity = SpiFamily.Package.MergeCapacity(
-            mainPlatform.Devices,
-            mainPlatform.Firmware.AlsoSupport,
-            mainPlatform.Firmware.Capacity,
-            ctx,
-            new SourceRef(effectiveMainSourceFile, nameof(FirmwareDecl.Capacity)));
-
-        SpiFamily.Package.CheckSubset(
-            mainPlatform.Devices,
-            spiCapacity,
-            ctx,
-            new SourceRef(effectiveMainSourceFile, nameof(BoardDefinition.Devices)));
-
-        var mtdCapacity = MtdFamily.Package.MergeCapacity(
-            mainPlatform.Devices,
-            mainPlatform.Firmware.AlsoSupport,
-            mainPlatform.Firmware.Capacity,
-            ctx,
-            new SourceRef(effectiveMainSourceFile, nameof(FirmwareDecl.Capacity)));
-
-        MtdFamily.Package.CheckSubset(
-            mainPlatform.Devices,
-            mtdCapacity,
-            ctx,
-            new SourceRef(effectiveMainSourceFile, nameof(BoardDefinition.Devices)));
+        foreach (var cap in mainPlatform.Firmware.Capacity)
+        {
+            if (!NuttXFamilyRegistry.TryGetPackage(cap.Family, out _))
+            {
+                var capSrc = cap.Source is { } cs
+                    ? mainPlatform.NormalizeSource(cs)
+                    : defaultCapSrc;
+                ctx.Error(capSrc, "OSCFG_TOPOLOGY",
+                    $"Firmware.Capacity references unsupported or unpackaged family '{cap.Family.Name}'.");
+            }
+        }
 
         var numericIdents = new Dictionary<string, (ulong Value, CIntKind Kind)>(StringComparer.Ordinal);
         ValidateFirmwareSchemaCValues(mainPlatform, effectiveMainSourceFile, numericIdents, ctx);
@@ -1194,16 +1115,28 @@ public sealed class HardwareProfile
                 "OSCFG_TOPOLOGY");
         }
 
-        bool firmwareRequiresDma =
-            mainPlatform.Devices.Any(DeviceUsesDma) ||
-            mainPlatform.Firmware.AlsoSupport.Any(s =>
-                s.ExtraConfigSymbols?.Contains("OS_DMA", StringComparer.Ordinal) == true);
+        var requirements = DeriveRequirements(mainBoard, mainPlatform);
+        var requiredSymbols = requirements
+            .Where(r => r.Required)
+            .Select(r => r.Symbol)
+            .ToHashSet(StringComparer.Ordinal);
+        bool firmwareRequiresDma = requiredSymbols.Contains("OS_DMA");
+        var extraFirmwareSymbols = ExtractExtraFirmwareSymbols(mainPlatform, requiredSymbols);
 
         EmitterHelpers.ValidateBoardDomainBudgets(
             mainPlatform,
             ctx,
             sourceRootDirectory,
             effectiveMainSourceFile);
+
+        var storageLayout = EmitterHelpers.BuildFirmwareStorageLayout(
+            mainPlatform,
+            fam => familyCapacities[fam.Name]);
+        ValidateStorageSliceAllocation(
+            mainPlatform,
+            mainPlatform,
+            storageLayout.GlobalStoragePools,
+            ctx);
 
         var loadedDerived = new List<LoadedDerivedBoard>();
         var mainDevicesByName = BuildSafeDeviceMap(mainPlatform.Devices);
@@ -1246,23 +1179,20 @@ public sealed class HardwareProfile
 
                 dPlatform.Validate(ctx);
 
-                UartFamily.Package.CheckSubset(
-                    dPlatform.Devices,
-                    uartCapacity,
-                    ctx,
-                    new SourceRef(dSource, nameof(BoardDefinition.Devices)));
-
-                SpiFamily.Package.CheckSubset(
-                    dPlatform.Devices,
-                    spiCapacity,
-                    ctx,
-                    new SourceRef(dSource, nameof(BoardDefinition.Devices)));
-
-                MtdFamily.Package.CheckSubset(
-                    dPlatform.Devices,
-                    mtdCapacity,
-                    ctx,
-                    new SourceRef(dSource, nameof(BoardDefinition.Devices)));
+                var dDevicesSrc = new SourceRef(dSource, nameof(BoardDefinition.Devices));
+                foreach (var pkg in NuttXFamilyRegistry.All)
+                {
+                    pkg.CheckSubset(
+                        dPlatform.Devices,
+                        familyCapacities[pkg.Family.Name],
+                        ctx,
+                        dDevicesSrc);
+                }
+                ValidateStorageSliceAllocation(
+                    mainPlatform,
+                    dPlatform,
+                    storageLayout.GlobalStoragePools,
+                    ctx);
 
                 EmitterHelpers.ValidateBoardDomainBudgets(dPlatform, ctx, sourceRootDirectory, dSource);
                 ValidateBoardCValues(
@@ -1334,6 +1264,20 @@ public sealed class HardwareProfile
                     {
                         ctx.Error(devSrc, "OSCFG_CONFIG_MISSING",
                             $"{dev.Name} requires OS_DMA, which is not compiled into main board {mainPlatform.BoardName} firmware; add DMA support to Firmware.AlsoSupport or enable DMA on a main-board device.");
+                    }
+
+                    if (dev is IExtraConfigNode dExtra && dExtra.ExtraConfigSymbols is not null)
+                    {
+                        foreach (var extraSym in dExtra.ExtraConfigSymbols)
+                        {
+                            if (string.IsNullOrWhiteSpace(extraSym) || extraSym == "OS_DMA")
+                                continue;
+                            if (!requiredSymbols.Contains(extraSym))
+                            {
+                                ctx.Error(devSrc, "OSCFG_CONFIG_MISSING",
+                                    $"{dev.Name} requires {extraSym}, which is not compiled into main board {mainPlatform.BoardName} firmware; add it via Firmware.AlsoSupport.");
+                            }
+                        }
                     }
                 }
 
@@ -1452,7 +1396,7 @@ public sealed class HardwareProfile
         if (!ctx.HasErrors && mainPlatform.Firmware.Dtb.Size > 0)
         {
             byte[] firmwareFp = FirmwareFingerprintEmitter.ComputeBytes(
-                mainPlatform, uartCapacity, firmwareRequiresDma, spiCapacity, mtdCapacity);
+                mainPlatform, familyCapacities, firmwareRequiresDma, extraFirmwareSymbols);
             ValidateDtbBudget(mainPlatform, mainPlatform.Firmware.Dtb, firmwareFp, effectiveMainSourceFile, sourceRootDirectory, ctx);
             foreach (var derived in loadedDerived)
                 ValidateDtbBudget(derived.Platform, mainPlatform.Firmware.Dtb, firmwareFp, derived.SourceFile, sourceRootDirectory, ctx);
@@ -1472,23 +1416,161 @@ public sealed class HardwareProfile
             ctx.ThrowIfErrors();
         }
 
-        var requirements = DeriveRequirements(mainBoard, mainPlatform);
-
         return new HardwareProfile(
             mainBoard,
             mainPlatform,
             loadedDerived.OrderBy(d => d.Platform.BoardName, StringComparer.Ordinal).ToArray(),
-            uartCapacity,
-            spiCapacity,
-            mtdCapacity,
+            familyCapacities,
             string.IsNullOrWhiteSpace(boardId) ? mainPlatform.BoardName : boardId,
             linkerScript,
             boardHeaderFile,
             project,
             symbols,
             requirements,
+            extraFirmwareSymbols,
             ctx.Warnings,
             isValidated: true);
+    }
+
+    private static void ValidateStorageSliceAllocation(
+        IPlatform mainPlatform,
+        NuttXPlatform boardPlatform,
+        IReadOnlyList<FamilyStoragePool> fwPools,
+        ValidationContext ctx)
+    {
+        int poolCount = fwPools.Count;
+        var poolUsed = new ulong[poolCount];
+        var guaranteedAlign = new uint[poolCount];
+        var offsetFromGuaranteed = new ulong[poolCount];
+        for (int p = 0; p < poolCount; p++)
+        {
+            uint rawPoolAlign = fwPools[p].Align == 0u ? 1u : fwPools[p].Align;
+            guaranteedAlign[p] = BitOperations.IsPow2(rawPoolAlign) ? rawPoolAlign : 1u;
+        }
+
+        bool isDerived = !ReferenceEquals(boardPlatform, mainPlatform);
+
+        foreach (var dev in boardPlatform.Devices)
+        {
+            SourceRef devSrc = boardPlatform.NormalizeSource(dev.Source);
+            string devFamilyName = dev.Family?.Name ?? string.Empty;
+            var storages = EmitterHelpers.CollectDeviceCRefStoragesInDtbOrder(dev);
+
+            foreach (var st in storages)
+            {
+                if (st is null)
+                    continue;
+
+                if (string.IsNullOrEmpty(st.Name) || st.Bytes == 0u)
+                {
+                    ctx.Error(devSrc, "OSCFG_CONFIG_MISSING",
+                        $"Device '{dev.Name}' CRefStorage '{st.Name ?? "<empty>"}' must specify a non-empty name and non-zero byte length.");
+                    continue;
+                }
+
+                uint align = st.Align == 0u ? 1u : st.Align;
+                if (!BitOperations.IsPow2(align))
+                {
+                    ctx.Error(devSrc, "OSCFG_DMA_DOMAIN",
+                        $"Device '{dev.Name}' storage '{st.Name}' alignment ({st.Align}) must be a power of two.");
+                    continue;
+                }
+
+                bool hasDomain = !string.IsNullOrWhiteSpace(st.MemoryDomain);
+                string? reqDomain = hasDomain ? st.MemoryDomain!.Trim() : null;
+                ulong bytes = st.Bytes;
+                bool allocated = false;
+
+                for (int pass = 0; pass < (hasDomain ? 1 : 2) && !allocated; pass++)
+                {
+                    for (int p = 0; p < poolCount; p++)
+                    {
+                        var pool = fwPools[p];
+                        if (pool.Count == 0u)
+                            continue;
+
+                        if (!string.IsNullOrEmpty(pool.FamilyName) &&
+                            !string.Equals(pool.FamilyName, devFamilyName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        bool poolHasDomain = !string.IsNullOrWhiteSpace(pool.MemoryDomain);
+                        if (hasDomain)
+                        {
+                            if (!poolHasDomain ||
+                                !string.Equals(pool.MemoryDomain!.Trim(), reqDomain, StringComparison.OrdinalIgnoreCase))
+                            {
+                                continue;
+                            }
+                        }
+                        else if (pass == 0 && poolHasDomain)
+                        {
+                            continue;
+                        }
+
+                        uint g = guaranteedAlign[p];
+                        ulong off = offsetFromGuaranteed[p];
+                        ulong pad;
+                        if (align <= g)
+                        {
+                            pad = ((ulong)align - (off % align)) % align;
+                        }
+                        else
+                        {
+                            ulong r = off % g;
+                            pad = r == 0UL ? ((ulong)align - g) : ((ulong)align - r);
+                        }
+
+                        ulong remaining = (ulong)pool.Count - poolUsed[p];
+                        if (pad <= remaining && bytes <= remaining - pad)
+                        {
+                            poolUsed[p] += pad + bytes;
+                            if (align <= g)
+                            {
+                                offsetFromGuaranteed[p] = off + pad + bytes;
+                            }
+                            else
+                            {
+                                guaranteedAlign[p] = align;
+                                offsetFromGuaranteed[p] = bytes;
+                            }
+                            allocated = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (!allocated)
+                {
+                    string domainDesc = hasDomain ? $" in memory domain '{reqDomain}'" : string.Empty;
+                    string msg = isDerived
+                        ? $"Derived board '{boardPlatform.BoardName}' device '{dev.Name}' storage '{st.Name}' ({st.Bytes} bytes, align={align}{domainDesc}) exceeds or lacks matching storage pool in main board '{mainPlatform.BoardName}' firmware."
+                        : $"Main board '{boardPlatform.BoardName}' device '{dev.Name}' storage '{st.Name}' ({st.Bytes} bytes, align={align}{domainDesc}) exceeds or lacks matching storage pool in firmware.";
+                    ctx.Error(devSrc, "OSCFG_CONFIG_MISSING", msg);
+                }
+            }
+        }
+    }
+
+    private static IReadOnlyList<string> ExtractExtraFirmwareSymbols(
+        IPlatform mainPlatform,
+        IReadOnlySet<string> requiredSymbols)
+    {
+        var baseSymbols = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "TYPED_DRIVER_FRAMEWORK",
+            "OS_DMA"
+        };
+        foreach (var fam in mainPlatform.IncludedFamilies)
+            baseSymbols.Add(fam.ConfigSymbol);
+        foreach (var drv in mainPlatform.IncludedDrivers)
+            baseSymbols.Add(drv.ConfigSymbol);
+
+        return requiredSymbols
+            .Where(s => !string.IsNullOrWhiteSpace(s) && !baseSymbols.Contains(s))
+            .OrderBy(s => s, StringComparer.Ordinal)
+            .ToArray();
     }
 
     public void Validate()
@@ -1528,9 +1610,19 @@ public sealed class HardwareProfile
             AppendText(sha, v);
         }
 
-        foreach (var (k, v) in UartCapacity.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+        foreach (var pkg in NuttXFamilyRegistry.All)
         {
-            AppendText(sha, $"cap:{k}={v}");
+            var cap = GetFamilyCapacity(pkg.Family);
+            if (pkg.FingerprintCapTag is null)
+            {
+                foreach (var (k, v) in cap.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                    AppendText(sha, $"cap:{k}={v}");
+            }
+            else if (cap.Values.Any(v => v > 0u))
+            {
+                foreach (var (k, v) in cap.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                    AppendText(sha, $"cap:{pkg.Family.Name}:{k}={v}");
+            }
         }
 
         foreach (var sup in MainBoard.Firmware.AlsoSupport)
@@ -1836,8 +1928,8 @@ public sealed class HardwareProfile
     }
 
     private static bool DeviceUsesDma(IDeviceNode d) =>
-        (d is UartNodeBase u && (u.TxTransport == TransportMode.Dma || (u.IsRxEnabled && u.RxTransport == TransportMode.Dma))) ||
-        (d is SpiBusNodeBase { Transport: TransportMode.Dma }) ||
+        d is IDmaTransportNode { UsesDmaTransport: true } ||
+        (d is IExtraConfigNode extra && extra.ExtraConfigSymbols?.Contains("OS_DMA", StringComparer.Ordinal) == true) ||
         d.Resources.Any(r => r?.Provider?.Kind == ResourceKind.Dma);
 
     private static List<ConfigRequirement> DeriveRequirements(BoardDefinition mainBoard, IPlatform mainPlatform)
@@ -1867,6 +1959,15 @@ public sealed class HardwareProfile
             string devSrc = $"{d.Source.File}:{d.Source.Member} ({d.Name})";
             Add(d.Family.ConfigSymbol, defaultValue: true, required: true, devSrc);
             Add(d.Driver.ConfigSymbol, defaultValue: true, required: true, devSrc);
+            if (d is IExtraConfigNode extraNode && extraNode.ExtraConfigSymbols is not null)
+            {
+                foreach (var extra in extraNode.ExtraConfigSymbols)
+                {
+                    if (extra == "OS_DMA")
+                        continue;
+                    Add(extra, defaultValue: true, required: true, devSrc);
+                }
+            }
             if (DeviceUsesDma(d))
                 dmaSources.Add($"{devSrc} DMA");
         }

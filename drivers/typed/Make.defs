@@ -22,6 +22,17 @@ ifeq ($(CONFIG_OS_MTD),y)
 CSRCS += typed/mtd/mtd.c
 endif
 
+ifeq ($(CONFIG_OS_BLOCK),y)
+CSRCS += typed/block/block.c
+CSRCS += typed/block/block_vfs.c
+endif
+
+ifeq ($(CONFIG_OS_SDMMC),y)
+CSRCS += typed/sdmmc/sdmmc_core.c
+CSRCS += typed/sdmmc/sdmmc_sd.c
+CSRCS += typed/sdmmc/sdmmc_mmc.c
+endif
+
 ifneq ($(CONFIG_DEV_CONSOLE)$(CONFIG_OS_CONSOLE),)
 CSRCS += typed/console/console.c
 endif

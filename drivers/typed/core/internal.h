@@ -5,6 +5,7 @@
 #include <nuttx/mutex.h>
 #include <nuttx/semaphore.h>
 #include <nuttx/spinlock.h>
+#include <nuttx/typed/backend/sync.h>
 #include <nuttx/typed/types.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -63,12 +64,6 @@ static inline bool os_handle_unpack(uint32_t raw,
   *out_gen = gen;
   return true;
 }
-
-os_result os_typed_sem_wait_deadline(sem_t *sem,
-                                     os_deadline deadline,
-                                     uint8_t domain);
-
-void os_typed_sem_drain(sem_t *sem);
 
 void os_platform_set_console_boot_clock_hold(bool enable);
 void os_platform_release_console_boot_clock(void);

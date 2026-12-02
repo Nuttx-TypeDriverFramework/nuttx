@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Numerics;
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -7,6 +8,11 @@ using CSConfig.Hardware;
 using CSConfig.NuttX.Families;
 
 namespace CSConfig.NuttX;
+
+internal sealed record FirmwareStorageLayout(
+    IReadOnlyList<(FamilyRef Family, IReadOnlyList<FamilyStoragePool> Pools)> FamilyPools,
+    IReadOnlyDictionary<FamilyRef, FamilyStoragePool> DevicePoolsByFamily,
+    IReadOnlyList<FamilyStoragePool> GlobalStoragePools);
 
 internal sealed record FirmwareAliasSpec(
     string AliasName,
@@ -54,7 +60,7 @@ internal static class EmitterHelpers
         RegexOptions.CultureInvariant);
 
     public static bool IsSupportedFamilyName(string? familyName) =>
-        familyName?.ToLowerInvariant() is "uart" or "spi" or "i2c" or "mtd";
+        NuttXFamilyRegistry.IsSupported(familyName);
 
     public static SourceRef NormalizeSourceRef(SourceRef src, string? sourceRootDirectory)
     {
@@ -108,6 +114,7 @@ internal static class EmitterHelpers
         {
             case "OSCFG_PIN_CONFLICT":
             case "OSCFG_CLOCK_CONFLICT":
+            case "OSCFG_IRQ_CONFLICT":
             case "OSCFG_DMA_EXHAUSTED":
             case "OSCFG_DMA_DOMAIN":
             case "OSCFG_CONFIG_MISSING":
@@ -1100,4 +1107,255 @@ internal static class EmitterHelpers
         CIntKind.Hex64 => CIntKind.U64,
         _ => kind
     };
+
+    public static FirmwareStorageLayout BuildFirmwareStorageLayout(
+        IPlatform mainPlatform,
+        Func<FamilyRef, IReadOnlyDictionary<string, uint>> getCapacity)
+    {
+        ArgumentNullException.ThrowIfNull(mainPlatform);
+        ArgumentNullException.ThrowIfNull(getCapacity);
+
+        var familyPools = new List<(FamilyRef Family, IReadOnlyList<FamilyStoragePool> Pools)>();
+        var devicePoolsByFamily = new Dictionary<FamilyRef, FamilyStoragePool>();
+        var globalStoragePools = new List<FamilyStoragePool>();
+
+        foreach (var pkg in NuttXFamilyRegistry.All)
+        {
+            var includedFam = mainPlatform.IncludedFamilies.FirstOrDefault(
+                f => NuttXFamilyRegistry.TryGetPackage(f, out var p) && ReferenceEquals(p, pkg));
+            if (includedFam is null)
+                continue;
+
+            var rawPools = pkg.BuildStoragePools(getCapacity(pkg.Family), mainPlatform.Devices);
+            var normalized = new List<FamilyStoragePool>(rawPools.Count);
+            foreach (var raw in rawPools)
+            {
+                var pool = raw with
+                {
+                    FamilyName = string.IsNullOrEmpty(raw.FamilyName) ? pkg.Family.Name : raw.FamilyName,
+                    CFamilyEnumMacro = string.IsNullOrEmpty(raw.CFamilyEnumMacro) ? pkg.CFamilyEnumMacro : raw.CFamilyEnumMacro
+                };
+                normalized.Add(pool);
+                if (pool.IsDevicePool)
+                    devicePoolsByFamily[includedFam] = pool;
+                else
+                    globalStoragePools.Add(pool);
+            }
+
+            familyPools.Add((includedFam, normalized));
+        }
+
+        return new FirmwareStorageLayout(familyPools, devicePoolsByFamily, globalStoragePools);
+    }
+
+    public static IReadOnlyList<IDeviceNode> OrderDevicesForDtb(IEnumerable<IDeviceNode> rawDevices)
+    {
+        ArgumentNullException.ThrowIfNull(rawDevices);
+        IReadOnlyList<IDeviceNode> devices = rawDevices as IReadOnlyList<IDeviceNode> ?? rawDevices.ToArray();
+        int count = devices.Count;
+        if (count <= 1)
+            return devices;
+
+        var firstIndexByNode = new Dictionary<IDeviceNode, int>(ReferenceEqualityComparer.Instance);
+        for (int i = 0; i < count; i++)
+            firstIndexByNode.TryAdd(devices[i], i);
+
+        var children = new List<int>[count];
+        var inDegree = new int[count];
+        for (int i = 0; i < count; i++)
+            children[i] = [];
+
+        for (int i = 0; i < count; i++)
+        {
+            var parent = devices[i].Parent;
+            if (parent is null || ReferenceEquals(parent, devices[i]))
+                continue;
+            if (firstIndexByNode.TryGetValue(parent, out int parentIdx) && parentIdx != i)
+            {
+                children[parentIdx].Add(i);
+                inDegree[i]++;
+            }
+        }
+
+        var ready = new SortedSet<(int Level, string Name, int Index)>(DtbDeviceOrderComparer.Instance);
+        var visited = new bool[count];
+        for (int i = 0; i < count; i++)
+        {
+            if (inDegree[i] == 0)
+                ready.Add(((int)devices[i].Level, devices[i].Name ?? string.Empty, i));
+        }
+
+        var ordered = new List<IDeviceNode>(count);
+        while (ready.Count > 0)
+        {
+            var min = ready.Min;
+            ready.Remove(min);
+            visited[min.Index] = true;
+            ordered.Add(devices[min.Index]);
+
+            foreach (int childIdx in children[min.Index])
+            {
+                int next = --inDegree[childIdx];
+                if (next == 0)
+                    ready.Add(((int)devices[childIdx].Level, devices[childIdx].Name ?? string.Empty, childIdx));
+            }
+        }
+
+        if (ordered.Count < count)
+        {
+            var rem = new List<(int Level, string Name, int Index)>(count - ordered.Count);
+            for (int i = 0; i < count; i++)
+            {
+                if (!visited[i])
+                    rem.Add(((int)devices[i].Level, devices[i].Name ?? string.Empty, i));
+            }
+            rem.Sort(DtbDeviceOrderComparer.Instance);
+            foreach (var item in rem)
+                ordered.Add(devices[item.Index]);
+        }
+
+        return ordered;
+    }
+
+    public static IReadOnlyList<StorageRequest> CollectDeviceCRefStoragesInDtbOrder(IDeviceNode device)
+    {
+        ArgumentNullException.ThrowIfNull(device);
+        var list = new List<StorageRequest>();
+
+        try
+        {
+            foreach (var res in device.Resources)
+            {
+                if (res is not null)
+                    AppendCRefStorages(res.Config, list);
+            }
+
+            if (!string.IsNullOrEmpty(device.Family?.Name))
+                AppendCRefStorages(device.FamilyConfig, list);
+
+            AppendCRefStorages(device.HwConfig, list);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException)
+        {
+            // Malformed CValue diagnostics are emitted by ValidateBoardCValues.
+        }
+
+        return list;
+    }
+
+    public static void AppendMergedNamedDomainPools(
+        List<FamilyStoragePool> targetPools,
+        IEnumerable<IDeviceNode> devices,
+        Func<FamilyRef?, bool> isMatchingFamily,
+        string baseSymbol,
+        CType elementType,
+        uint minPoolAlign,
+        string familyName,
+        string cFamilyEnumMacro)
+    {
+        ArgumentNullException.ThrowIfNull(targetPools);
+        ArgumentNullException.ThrowIfNull(devices);
+        ArgumentNullException.ThrowIfNull(isMatchingFamily);
+
+        var orderedDevices = OrderDevicesForDtb(devices);
+        var domainGroups = new List<(string CanonicalDomain, uint MaxReqAlign, List<StorageRequest> Requests)>();
+        var groupIndexByDomain = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var device in orderedDevices)
+        {
+            if (!isMatchingFamily(device.Family))
+                continue;
+
+            var dtbStorages = CollectDeviceCRefStoragesInDtbOrder(device);
+            var seenInDtb = new HashSet<StorageRequest>(dtbStorages, ReferenceEqualityComparer.Instance);
+            var combined = new List<StorageRequest>(dtbStorages);
+            foreach (var st in device.Storage)
+            {
+                if (st is not null && seenInDtb.Add(st))
+                    combined.Add(st);
+            }
+
+            foreach (var st in combined)
+            {
+                if (st is null || st.Bytes == 0u || string.IsNullOrWhiteSpace(st.MemoryDomain))
+                    continue;
+
+                string canonical = st.MemoryDomain.Trim();
+                uint reqAlign = st.Align > 0u && BitOperations.IsPow2(st.Align) ? st.Align : 1u;
+                if (!groupIndexByDomain.TryGetValue(canonical, out int grpIdx))
+                {
+                    grpIdx = domainGroups.Count;
+                    groupIndexByDomain.Add(canonical, grpIdx);
+                    domainGroups.Add((canonical, reqAlign, [st]));
+                }
+                else
+                {
+                    var cur = domainGroups[grpIdx];
+                    cur.Requests.Add(st);
+                    domainGroups[grpIdx] = (cur.CanonicalDomain, Math.Max(cur.MaxReqAlign, reqAlign), cur.Requests);
+                }
+            }
+        }
+
+        for (int i = 0; i < domainGroups.Count; i++)
+        {
+            var grp = domainGroups[i];
+            uint poolAlign = Math.Max(minPoolAlign, grp.MaxReqAlign);
+            ulong offset64 = 0UL;
+            foreach (var req in grp.Requests)
+            {
+                uint reqAlign = req.Align > 0u && BitOperations.IsPow2(req.Align) ? req.Align : 1u;
+                ulong pad = ((ulong)reqAlign - (offset64 % reqAlign)) % reqAlign;
+                offset64 += pad + req.Bytes;
+            }
+
+            uint poolIdx = (uint)(i + 1);
+            string sym = poolIdx == 1u ? baseSymbol : $"{baseSymbol}_{poolIdx}";
+            targetPools.Add(new FamilyStoragePool(
+                Symbol: sym,
+                ElementType: elementType,
+                Count: (uint)Math.Min(offset64, uint.MaxValue),
+                Align: poolAlign,
+                MemoryDomain: grp.CanonicalDomain,
+                IsDevicePool: false,
+                FamilyName: familyName,
+                CFamilyEnumMacro: cFamilyEnumMacro));
+        }
+    }
+
+    private static void AppendCRefStorages(CValue? value, List<StorageRequest> target)
+    {
+        switch (value)
+        {
+            case CRefStorage rs when rs.Storage is not null:
+                target.Add(rs.Storage);
+                break;
+
+            case CStruct st:
+                foreach (var field in st.Fields)
+                    AppendCRefStorages(field.Value, target);
+                break;
+
+            case CArray arr:
+                foreach (var item in arr.Items)
+                    AppendCRefStorages(item, target);
+                break;
+        }
+    }
+
+    private sealed class DtbDeviceOrderComparer : IComparer<(int Level, string Name, int Index)>
+    {
+        public static DtbDeviceOrderComparer Instance { get; } = new();
+
+        public int Compare((int Level, string Name, int Index) x, (int Level, string Name, int Index) y)
+        {
+            int cmp = x.Level.CompareTo(y.Level);
+            if (cmp != 0)
+                return cmp;
+            cmp = StringComparer.Ordinal.Compare(x.Name, y.Name);
+            if (cmp != 0)
+                return cmp;
+            return x.Index.CompareTo(y.Index);
+        }
+    }
 }

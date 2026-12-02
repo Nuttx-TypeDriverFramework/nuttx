@@ -205,13 +205,14 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             return
             [
                 Base.Device("uart0"),
+                Base.Device("sd0"),
                 Stm32H7Uart.Create("uart2", h7, clk, h7.USART3, h7.PB10, h7.PB11,
                     UartFamily.Line(9600, UartParity.Even), UartRx.Raw(),
                     txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq),
             ];
         }
     }
-    public override Aliases Aliases => new() { ["debug"] = "uart0", ["modbus"] = "uart2" };
+    public override Aliases Aliases => new() { ["debug"] = "uart0", ["modbus"] = "uart2", ["sdcard"] = "sd0" };
 }
 """, encoding="utf-8")
             subprocess.run(["cmake", "-S", project, "-B", build, "-G", "Ninja"], env=env, check=True)
@@ -289,10 +290,12 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             self.assertEqual(decoded["root"]["nodes"]["chosen"]["properties"]["console"]["value"], "uart0")
             self.assertEqual(decoded["root"]["nodes"]["aliases"]["properties"]["debug"]["value"], "uart0")
             self.assertEqual(decoded["root"]["nodes"]["aliases"]["properties"]["modbus"]["value"], "uart1")
+            self.assertEqual(decoded["root"]["nodes"]["aliases"]["properties"]["sdcard"]["value"], "sd0")
             devices = decoded["root"]["nodes"]["devices"]["nodes"]
             self.assertEqual(devices["uart0"]["nodes"]["family-config"]["nodes"]["dma"]["properties"]["rx_mode"]["value"], 2)
             self.assertEqual(devices["uart0"]["nodes"]["family-config"]["nodes"]["dma"]["properties"]["tx_mode"]["value"], 2)
             self.assertEqual(devices["uart1"]["nodes"]["family-config"]["nodes"]["dma"]["properties"]["rx_mode"]["value"], 2)
+            self.assertEqual(devices["sd0"]["nodes"]["family-config"]["properties"]["vfs_path"]["value"], "/dev/sd0")
 
             # Mutating board.cs updates board.dtb cleanly.
             author = board_pkg / "boards/ics-stm32h723zg/devicetree/board.cs"

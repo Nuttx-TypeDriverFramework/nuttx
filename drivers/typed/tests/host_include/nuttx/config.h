@@ -5,6 +5,9 @@
 #define CONFIG_OS_DMA 1
 #define CONFIG_OS_UART 1
 #define CONFIG_OS_SPI 1
+#define CONFIG_OS_MTD 1
+#define CONFIG_OS_BLOCK 1
+#define CONFIG_OS_SDMMC 1
 #define CONFIG_OS_CONSOLE 1
 #define CONFIG_SPINLOCK 1
 

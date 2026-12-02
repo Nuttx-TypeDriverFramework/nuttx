@@ -120,18 +120,7 @@ public sealed class NuttXHardwareLoader : IHardwareLoader
 
         static HardwareDeviceSummary ToDeviceSummary(IDeviceNode node)
         {
-            string summary = node switch
-            {
-                UartNodeBase uart when !uart.IsRxEnabled =>
-                    $"{uart.Line.Baudrate} bps, TX:{uart.TxTransport}, RX:Disabled",
-                UartNodeBase uart when uart.TxTransport == uart.RxTransport =>
-                    $"{uart.Line.Baudrate} bps, {uart.RxMode.Kind}, {uart.TxTransport}",
-                UartNodeBase uart =>
-                    $"{uart.Line.Baudrate} bps, {uart.RxMode.Kind}, TX:{uart.TxTransport}/RX:{uart.RxTransport}",
-                SpiBusNodeBase spi =>
-                    $"{spi.MaxHz / 1_000_000.0:0.##} MHz, {spi.Transport}",
-                _ => node.Driver.Compatible
-            };
+            string summary = NuttXFamilyRegistry.DescribeDevice(node);
             return new HardwareDeviceSummary(
                 Name: node.Name,
                 Compatible: node.Driver.Compatible,

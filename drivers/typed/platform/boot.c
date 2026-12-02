@@ -4,6 +4,12 @@
 #include <drivers/typed/platform/dtb_decode.h>
 
 #include <nuttx/typed/platform.h>
+#ifdef CONFIG_OS_BLOCK
+#  include <nuttx/typed/backend/block.h>
+#endif
+#ifdef CONFIG_OS_SDMMC
+#  include <nuttx/typed/backend/sdmmc.h>
+#endif
 #include <stdio.h>
 #include <string.h>
 
@@ -161,7 +167,8 @@ static bool is_session_parked_family(os_family_kind family)
 {
   return family == OS_FAMILY_UART ||
          family == OS_FAMILY_SPI ||
-         family == OS_FAMILY_I2C;
+         family == OS_FAMILY_I2C ||
+         family == OS_FAMILY_BLOCK;
 }
 
 void os_platform_note_boot_flags(uint32_t flags)
@@ -1010,6 +1017,13 @@ static os_result boot_from_blob(const uint8_t *blob,
   spin_unlock_irqrestore(&g_boot_lock, irq);
 
   os_platform_release_console_boot_clock();
+
+#ifdef CONFIG_OS_SDMMC
+  os_sdmmc_reset_all();
+#endif
+#ifdef CONFIG_OS_BLOCK
+  os_block_family_reset();
+#endif
 
   err_msg[0] = '\0';
   res = os_dtb_decode_into_pools(blob, blob_bytes, boot_desc,

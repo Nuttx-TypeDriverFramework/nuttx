@@ -67,6 +67,7 @@ typedef struct decode_ctx
   uint32_t provider_count;
   decoded_device_slot devices[OS_DTB_MAX_DEVICES];
   uint32_t device_count;
+  os_family_kind cur_dev_family;
   char *err_buf;
   size_t err_cap;
 } decode_ctx;
@@ -1155,6 +1156,11 @@ static bool parse_family_name(const char *s, os_family_kind *out_kind)
       *out_kind = OS_FAMILY_MTD;
       return true;
     }
+  if (strcmp(s, "block") == 0)
+    {
+      *out_kind = OS_FAMILY_BLOCK;
+      return true;
+    }
   return false;
 }
 
@@ -1262,6 +1268,12 @@ static os_result allocate_storage_slice(decode_ctx *ctx,
           size_t pad;
 
           if (pool->buffer == NULL || pool->bytes == 0u)
+            {
+              continue;
+            }
+
+          if (pool->family != OS_FAMILY_NONE &&
+              pool->family != ctx->cur_dev_family)
             {
               continue;
             }
@@ -2456,6 +2468,8 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
       uint32_t res_count = 0u;
       uint32_t r;
 
+      ctx->cur_dev_family = dev->family;
+
       if (!fdt_find_child(dnode, "resources", &res_node) ||
           !fdt_read_u32_prop(&res_node, "count", &res_count) ||
           fdt_count_children(&res_node) != res_count)
@@ -2525,6 +2539,7 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
           drv_entry->hw_fields, drv_entry->hw_field_count,
           &dev->hw_config));
     }
+  ctx->cur_dev_family = OS_FAMILY_NONE;
 
   /* 4. Decode /aliases */
   if (!fdt_find_child(&root, "aliases", &aliases_node) ||

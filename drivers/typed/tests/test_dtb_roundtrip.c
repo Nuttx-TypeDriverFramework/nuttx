@@ -3,8 +3,11 @@
 #endif
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 
+#include <nuttx/typed/backend/block.h>
+#include <nuttx/typed/backend/block_storage.h>
 #include <nuttx/typed/backend/uart.h>
 #include <nuttx/typed/backend/uart_storage.h>
+#include <nuttx/typed/block.h>
 #include <nuttx/typed/dma.h>
 #include <nuttx/typed/driver.h>
 #include <nuttx/typed/platform.h>
@@ -23,6 +26,8 @@ _Static_assert(OS_DTB_FDT_MAGIC == UINT32_C(0xd00dfeed), "FDT magic");
 _Static_assert(OS_DTB_FORMAT_VERSION == UINT32_C(2), "DTB format version");
 _Static_assert(sizeof(os_uart_dev) > 0u, "os_uart_dev must be complete");
 _Static_assert(sizeof(os_uart_family_config_t) > 0u, "os_uart_family_config_t must be complete");
+_Static_assert(sizeof(os_block_dev) > 0u, "os_block_dev must be complete");
+_Static_assert(sizeof(os_block_family_config_t) > 0u, "os_block_family_config_t must be complete");
 _Static_assert(sizeof(os_memory_window) > 0u, "os_memory_window must be complete");
 
 #define FDT_MAGIC       UINT32_C(0xd00dfeed)
@@ -998,6 +1003,7 @@ static size_t build_selftest_dtb(uint8_t *out, size_t out_cap, uint32_t *out_crc
   fb_end(&fb);
   fb_begin(&fb, "aliases");
   fb_prop_str(&fb, "debug", "uart0");
+  fb_prop_str(&fb, "sdcard", "sd0");
   fb_end(&fb);
   fb_begin(&fb, "providers");
   fb_prop_u32(&fb, "count", 1u);
@@ -1007,7 +1013,7 @@ static size_t build_selftest_dtb(uint8_t *out, size_t out_cap, uint32_t *out_crc
   fb_end(&fb);
   fb_end(&fb);
   fb_begin(&fb, "devices");
-  fb_prop_u32(&fb, "count", 2u);
+  fb_prop_u32(&fb, "count", 3u);
   fb_begin(&fb, "uart0");
   fb_prop_u32(&fb, "phandle", 2u);
   fb_prop_u32(&fb, "init-level", 30u);
@@ -1016,6 +1022,33 @@ static size_t build_selftest_dtb(uint8_t *out, size_t out_cap, uint32_t *out_crc
   fb_prop_u32(&fb, "phandle", 3u);
   fb_prop_u32(&fb, "parent", 2u);
   fb_prop_u32(&fb, "init-level", 40u);
+  fb_end(&fb);
+  fb_begin(&fb, "sd0");
+  fb_prop_u32(&fb, "phandle", 4u);
+  fb_prop_str(&fb, "compatible", "st,stm32h7-sdmmc");
+  fb_prop_str(&fb, "family", "block");
+  fb_prop_u32(&fb, "init-level", 30u);
+  fb_begin(&fb, "family-config");
+  fb_prop_str(&fb, "vfs_path", "/dev/sd0");
+  fb_begin(&fb, "bounce_buf");
+  fb_prop_str(&fb, "storage-name", "sd0_bounce");
+  fb_prop_u32(&fb, "bytes", 4096u);
+  fb_prop_u32(&fb, "align", 64u);
+  fb_prop_str(&fb, "memory-domain", "SRAM_AXI");
+  fb_end(&fb);
+  fb_prop_u32(&fb, "bounce_bytes", 4096u);
+  fb_prop_u32(&fb, "max_hz", 50000000u);
+  fb_begin(&fb, "dma");
+  fb_prop_u32(&fb, "tx_mode", OS_TRANSPORT_DMA);
+  fb_prop_u32(&fb, "tx_master_id", 3u);
+  fb_prop_u32(&fb, "tx_align_bytes", 4u);
+  fb_prop_u32(&fb, "tx_max_step_bytes", 0x01FFFE00u);
+  fb_prop_u32(&fb, "rx_mode", OS_TRANSPORT_DMA);
+  fb_prop_u32(&fb, "rx_master_id", 3u);
+  fb_prop_u32(&fb, "rx_align_bytes", 4u);
+  fb_prop_u32(&fb, "rx_max_step_bytes", 0x01FFFE00u);
+  fb_end(&fb);
+  fb_end(&fb);
   fb_end(&fb);
   fb_end(&fb);
   fb_end(&fb);
@@ -1074,8 +1107,22 @@ static int run_selftest(void)
 
   if (d.fdt_magic != FDT_MAGIC ||
       d.root->child_count != 4u ||
+      find_prop(d.root->children[1], "sdcard") == NULL ||
+      strcmp((const char *)find_prop(d.root->children[1], "sdcard")->data, "sd0") != 0 ||
       strcmp(d.root->children[3]->name, "devices") != 0 ||
-      d.root->children[3]->child_count != 2u ||
+      d.root->children[3]->child_count != 3u ||
+      strcmp(d.root->children[3]->children[2]->name, "sd0") != 0 ||
+      find_prop(d.root->children[3]->children[2], "family") == NULL ||
+      strcmp((const char *)find_prop(d.root->children[3]->children[2], "family")->data,
+             "block") != 0 ||
+      d.root->children[3]->children[2]->child_count != 1u ||
+      find_prop(d.root->children[3]->children[2]->children[0], "vfs_path") == NULL ||
+      strcmp((const char *)find_prop(d.root->children[3]->children[2]->children[0],
+                                     "vfs_path")->data,
+             "/dev/sd0") != 0 ||
+      find_prop(d.root->children[3]->children[2]->children[0], "bounce_bytes") == NULL ||
+      read_be32(find_prop(d.root->children[3]->children[2]->children[0],
+                          "bounce_bytes")->data) != 4096u ||
       find_prop(d.root, "clock-config") != NULL ||
       find_prop(d.root, "system-clock-hz") != NULL)
     {

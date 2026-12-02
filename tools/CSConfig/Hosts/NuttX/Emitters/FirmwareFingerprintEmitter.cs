@@ -2,33 +2,34 @@ using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using CSConfig.Hardware;
+using CSConfig.NuttX.Families;
 
 namespace CSConfig.NuttX;
 
 public static class FirmwareFingerprintEmitter
 {
     private const string DomainTag = "CSConfig.NuttX.FirmwareFingerprint.v1";
+    private static readonly IReadOnlyDictionary<string, uint> EmptyCapacity =
+        new Dictionary<string, uint>(StringComparer.Ordinal);
 
     public static byte[] ComputeBytes(HardwareProfile profile)
     {
         ArgumentNullException.ThrowIfNull(profile);
         return ComputeBytes(
             profile.MainPlatform,
-            profile.UartCapacity,
+            profile.FamilyCapacities,
             profile.RequiresDma,
-            profile.SpiCapacity,
-            profile.MtdCapacity);
+            profile.ExtraFirmwareSymbols);
     }
 
     internal static byte[] ComputeBytes(
         IPlatform mainPlatform,
-        IReadOnlyDictionary<string, uint> uartCapacity,
+        IReadOnlyDictionary<string, IReadOnlyDictionary<string, uint>> familyCapacities,
         bool requiresDma,
-        IReadOnlyDictionary<string, uint>? spiCapacity = null,
-        IReadOnlyDictionary<string, uint>? mtdCapacity = null)
+        IReadOnlyList<string>? extraFirmwareSymbols = null)
     {
         ArgumentNullException.ThrowIfNull(mainPlatform);
-        ArgumentNullException.ThrowIfNull(uartCapacity);
+        ArgumentNullException.ThrowIfNull(familyCapacities);
 
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
@@ -232,32 +233,39 @@ public static class FirmwareFingerprintEmitter
 
         // 5. Effective firmware capacities & DMA requirement.
         AppendBool(requiresDma);
-        var sortedUartCap = uartCapacity.OrderBy(kv => kv.Key, StringComparer.Ordinal).ToArray();
-        AppendU32(checked((uint)sortedUartCap.Length));
-        foreach (var (k, v) in sortedUartCap)
+        foreach (var pkg in NuttXFamilyRegistry.All)
         {
-            AppendStr(k);
-            AppendU32(v);
-        }
+            var cap = familyCapacities.TryGetValue(pkg.Family.Name, out var foundCap)
+                ? foundCap
+                : EmptyCapacity;
 
-        if (spiCapacity is not null && spiCapacity.Values.Any(v => v > 0u))
-        {
-            AppendStr("spi_cap");
-            foreach (var (k, v) in spiCapacity.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+            if (pkg.FingerprintCapTag is null)
             {
-                AppendStr(k);
-                AppendU32(v);
+                var sortedCap = cap.OrderBy(kv => kv.Key, StringComparer.Ordinal).ToArray();
+                AppendU32(checked((uint)sortedCap.Length));
+                foreach (var (k, v) in sortedCap)
+                {
+                    AppendStr(k);
+                    AppendU32(v);
+                }
+            }
+            else if (cap.Values.Any(v => v > 0u))
+            {
+                AppendStr(pkg.FingerprintCapTag);
+                foreach (var (k, v) in cap.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                {
+                    AppendStr(k);
+                    AppendU32(v);
+                }
             }
         }
 
-        if (mtdCapacity is not null && mtdCapacity.Values.Any(v => v > 0u))
+        if (extraFirmwareSymbols is { Count: > 0 })
         {
-            AppendStr("mtd_cap");
-            foreach (var (k, v) in mtdCapacity.OrderBy(kv => kv.Key, StringComparer.Ordinal))
-            {
-                AppendStr(k);
-                AppendU32(v);
-            }
+            AppendStr("extra_cfg_syms");
+            AppendU32(checked((uint)extraFirmwareSymbols.Count));
+            foreach (var sym in extraFirmwareSymbols)
+                AppendStr(sym);
         }
 
         var sortedSupport = mainPlatform.Firmware.AlsoSupport

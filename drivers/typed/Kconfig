@@ -15,6 +15,8 @@ config OS_DMA
 source "drivers/typed/uart/Kconfig"
 source "drivers/typed/spi/Kconfig"
 source "drivers/typed/mtd/Kconfig"
+source "drivers/typed/block/Kconfig"
+source "drivers/typed/sdmmc/Kconfig"
 source "drivers/typed/console/Kconfig"
 
 endif # TYPED_DRIVER_FRAMEWORK

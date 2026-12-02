@@ -42,6 +42,10 @@ FORBIDDEN_CASE_INSENSITIVE = [
     ("w25q", re.compile(r"w25q", re.IGNORECASE)),
     ("os_uart", re.compile(r"os_uart", re.IGNORECASE)),
     ("os_spi", re.compile(r"os_spi", re.IGNORECASE)),
+    ("os_mtd", re.compile(r"os_mtd", re.IGNORECASE)),
+    ("os_block", re.compile(r"os_block", re.IGNORECASE)),
+    ("os_sdmmc", re.compile(r"os_sdmmc", re.IGNORECASE)),
+    ("sdmmc", re.compile(r"sdmmc", re.IGNORECASE)),
     ("apps/", re.compile(r"apps/", re.IGNORECASE)),
 ]
 
@@ -1726,6 +1730,20 @@ def run_self_tests(real_root: Path) -> int:
         assert any("BadView.xaml" in v for v in v16), f"Missed NEW_E Page: {v16}"
         assert any("Res.txt" in v for v in v16), f"Missed NEW_E Resource: {v16}"
         assert any("App.xaml" in v for v in v16), f"Missed NEW_E ApplicationDefinition: {v16}"
+
+        # 17. Storage/block/SDMMC forbidden keyword scan in generic layers
+        syn17 = tmp_path / "storage_kw"
+        for d in ("AuthorCompiler", "Config", "Hardware", "Codegen", "Hosting", "Cli", "Wpf", "Wpf/Tests", "Hosts/NuttX"):
+            (syn17 / "nuttx" / "tools" / "CSConfig" / d).mkdir(parents=True, exist_ok=True)
+        for idx_kw, leaked_kw in enumerate(("os_mtd_dev", "os_block_open", "os_sdmmc_slot", "SdmmcBusWidth")):
+            (syn17 / "nuttx" / "tools" / "CSConfig" / "Hardware" / f"BadLeak{idx_kw}.cs").write_text(
+                f'namespace Bad; public static class C{idx_kw} {{ public const string S = "{leaked_kw}"; }}\n',
+                encoding="utf-8",
+            )
+        v17: list[str] = []
+        check_source_tree(syn17, allow_wpf_tests_nuttx=False, violations=v17)
+        for expected_kw in ("os_mtd", "os_block", "os_sdmmc", "sdmmc"):
+            assert any(f"'{expected_kw}'" in v for v in v17), f"Missed forbidden keyword '{expected_kw}': {v17}"
 
     print("check_architecture_boundaries.py --self-test PASSED (all negative and positive fixtures verified).")
     return 0

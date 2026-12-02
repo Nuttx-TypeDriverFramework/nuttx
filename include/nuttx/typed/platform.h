@@ -83,6 +83,7 @@ typedef struct os_storage_pool_desc
   uint32_t bytes;
   uint32_t align;
   uint64_t master_mask;
+  os_family_kind family;
 } os_storage_pool_desc;
 
 typedef struct os_driver_entry

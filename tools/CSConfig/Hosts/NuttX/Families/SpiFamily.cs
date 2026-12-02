@@ -1,4 +1,4 @@
-using System.Numerics;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using CSConfig.Hardware;
 
@@ -49,6 +49,15 @@ public sealed class SpiFamily : IFamilyPackage
     private SpiFamily() { }
 
     public FamilyRef Family => Ref;
+
+    public string CFamilyEnumMacro => "OS_FAMILY_SPI";
+
+    public string? FingerprintCapTag => "spi_cap";
+
+    public string? DescribeDevice(IDeviceNode node) =>
+        node is SpiBusNodeBase spi
+            ? string.Create(CultureInfo.InvariantCulture, $"{spi.MaxHz / 1_000_000.0:0.##} MHz, {spi.Transport}")
+            : null;
 
     public static DriverSupport Support(
         DriverRef driver,
@@ -188,14 +197,14 @@ public sealed class SpiFamily : IFamilyPackage
             return [];
 
         var devType = devices.FirstOrDefault(d => IsSpiFamily(d.Family))?.Family.DeviceType ?? Ref.DeviceType;
-        return [new FamilyStoragePool("g_os_spi_devs", devType, maxDevices)];
+        return [new FamilyStoragePool("g_os_spi_devs", devType, maxDevices, IsDevicePool: true)];
     }
 
     internal static bool IsSpiFamily(FamilyRef? f) =>
         f is not null && string.Equals(f.Name, "spi", StringComparison.OrdinalIgnoreCase);
 }
 
-public abstract class SpiBusNodeBase : ISpiBus
+public abstract class SpiBusNodeBase : ISpiBus, IDmaTransportNode
 {
     protected SpiBusNodeBase(
         string name,
@@ -226,6 +235,7 @@ public abstract class SpiBusNodeBase : ISpiBus
     public uint MaxHz { get; }
     public TransportMode Transport { get; }
     public uint MaxSessions { get; }
+    public bool UsesDmaTransport => Transport == TransportMode.Dma;
 
     protected virtual IChip? Chip => null;
     protected virtual IReadOnlyList<MemoryWindow> MemoryWindows => Chip?.MemoryWindows ?? [];
@@ -302,50 +312,15 @@ public abstract class SpiBusNodeBase : ISpiBus
             }
             else
             {
-                ValidateDirectionMaster(ctx, "TX", TxDmaMasterId.Value, TxDmaAlignBytes);
-                ValidateDirectionMaster(ctx, "RX", RxDmaMasterId.Value, RxDmaAlignBytes);
+                string devLabel = $"SPI bus '{Name}'";
+                FamilyDmaValidation.ValidateDirectionMaster(ctx, Source, devLabel, "TX", Driver, MemoryWindows, TxDmaMasterId.Value, TxDmaAlignBytes);
+                FamilyDmaValidation.ValidateDirectionMaster(ctx, Source, devLabel, "RX", Driver, MemoryWindows, RxDmaMasterId.Value, RxDmaAlignBytes);
             }
         }
         else if (TxDmaMasterId is not null || RxDmaMasterId is not null)
         {
             ctx.Error(Source, "OSCFG_CONFIG_MISSING",
                 $"SPI bus '{Name}' uses TransportMode.{Transport} and must not bind DMA master IDs.");
-        }
-    }
-
-    private void ValidateDirectionMaster(ValidationContext ctx, string dirLabel, uint masterId, ushort alignBytes)
-    {
-        if (alignBytes == 0 || !BitOperations.IsPow2((uint)alignBytes))
-        {
-            ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                $"SPI bus '{Name}' {dirLabel} DMA alignment ({alignBytes}) must be a non-zero power of two.");
-        }
-
-        if (masterId >= 64u)
-        {
-            ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                $"SPI bus '{Name}' {dirLabel} DMA master ID ({masterId}) must be in range 0..63.");
-            return;
-        }
-
-        ulong bit = 1UL << (int)masterId;
-        if (Driver.SupportedMasterMask != 0UL && (Driver.SupportedMasterMask & bit) == 0UL)
-        {
-            ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                $"SPI bus '{Name}' {dirLabel} DMA master ID {masterId} is not supported by driver '{Driver.Symbol}' (SupportedMasterMask=0x{Driver.SupportedMasterMask:X}).");
-        }
-
-        var windows = MemoryWindows;
-        if (windows.Count > 0)
-        {
-            bool hasReachableRw = windows.Any(w =>
-                (w.Access & MemoryAccess.ReadWrite) == MemoryAccess.ReadWrite &&
-                (w.MasterMask & bit) != 0UL);
-            if (!hasReachableRw)
-            {
-                ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                    $"SPI bus '{Name}' {dirLabel} DMA master ID {masterId} cannot reach any read-write memory window on chip.");
-            }
         }
     }
 }

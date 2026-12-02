@@ -7,11 +7,13 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <nuttx/fs/fs.h>
 #include <nuttx/irq.h>
 #include <nuttx/mutex.h>
 #include <nuttx/semaphore.h>
 #include <nuttx/spinlock.h>
 #include <stdalign.h>
+#include <string.h>
 
 #ifndef ETIMEDOUT
 #  define ETIMEDOUT 138
@@ -390,4 +392,185 @@ bool nxmutex_is_locked(mutex_t *mutex)
     }
 
   return InterlockedCompareExchange((volatile LONG *)&mutex->opaque[1], 0, 0) != 0;
+}
+
+#define HOST_FS_MAX_BLK_SLOTS 16u
+
+typedef struct host_blk_slot
+{
+  bool active;
+  char path[128];
+  struct inode node;
+} host_blk_slot;
+
+static SRWLOCK g_host_blk_lock = SRWLOCK_INIT;
+static host_blk_slot g_host_blk_slots[HOST_FS_MAX_BLK_SLOTS];
+
+static bool host_typed_namespace_blocks_path(const char *path)
+{
+  if (path == NULL)
+    {
+      return false;
+    }
+
+  while (*path == '/')
+    {
+      path++;
+    }
+
+  if (path[0] != 'd' || path[1] != 'e' || path[2] != 'v' || path[3] != '/')
+    {
+      return false;
+    }
+
+  path += 4;
+  while (*path == '/')
+    {
+      path++;
+    }
+
+  if (path[0] != 't' || path[1] != 'y' || path[2] != 'p' ||
+      path[3] != 'e' || path[4] != 'd')
+    {
+      return false;
+    }
+
+  return path[5] == '\0' || path[5] == '/';
+}
+
+int register_blockdriver(FAR const char *path,
+                         FAR const struct block_operations *bops,
+                         mode_t mode,
+                         FAR void *priv)
+{
+  size_t len;
+  const char *leaf;
+  size_t leaf_len;
+  uint32_t free_idx = HOST_FS_MAX_BLK_SLOTS;
+  uint32_t i;
+
+  if (path == NULL || path[0] != '/' || bops == NULL ||
+      host_typed_namespace_blocks_path(path))
+    {
+      return -EINVAL;
+    }
+
+  len = strlen(path);
+  if (len == 0u || len >= sizeof(g_host_blk_slots[0].path))
+    {
+      return -EINVAL;
+    }
+
+  leaf = strrchr(path, '/');
+  leaf = leaf != NULL ? (leaf + 1) : path;
+  leaf_len = strlen(leaf);
+  if (leaf_len == 0u || leaf_len >= sizeof(g_host_blk_slots[0].node.i_name))
+    {
+      return -EINVAL;
+    }
+
+  AcquireSRWLockExclusive(&g_host_blk_lock);
+  for (i = 0u; i < HOST_FS_MAX_BLK_SLOTS; i++)
+    {
+      if (g_host_blk_slots[i].active &&
+          strcmp(g_host_blk_slots[i].path, path) == 0)
+        {
+          ReleaseSRWLockExclusive(&g_host_blk_lock);
+          return -EEXIST;
+        }
+      if (!g_host_blk_slots[i].active && free_idx == HOST_FS_MAX_BLK_SLOTS)
+        {
+          free_idx = i;
+        }
+    }
+
+  if (free_idx == HOST_FS_MAX_BLK_SLOTS)
+    {
+      ReleaseSRWLockExclusive(&g_host_blk_lock);
+      return -ENOMEM;
+    }
+
+  memset(&g_host_blk_slots[free_idx], 0, sizeof(g_host_blk_slots[free_idx]));
+  g_host_blk_slots[free_idx].active = true;
+  memcpy(g_host_blk_slots[free_idx].path, path, len + 1u);
+  g_host_blk_slots[free_idx].node.u.i_bops = bops;
+  g_host_blk_slots[free_idx].node.i_mode = mode;
+  g_host_blk_slots[free_idx].node.i_private = priv;
+  memcpy(g_host_blk_slots[free_idx].node.i_name, leaf, leaf_len + 1u);
+
+  ReleaseSRWLockExclusive(&g_host_blk_lock);
+  return 0;
+}
+
+int unregister_blockdriver(FAR const char *path)
+{
+  uint32_t i;
+
+  if (path == NULL || path[0] == '\0')
+    {
+      return -EINVAL;
+    }
+
+  AcquireSRWLockExclusive(&g_host_blk_lock);
+  for (i = 0u; i < HOST_FS_MAX_BLK_SLOTS; i++)
+    {
+      if (g_host_blk_slots[i].active &&
+          strcmp(g_host_blk_slots[i].path, path) == 0)
+        {
+          memset(&g_host_blk_slots[i], 0, sizeof(g_host_blk_slots[i]));
+          ReleaseSRWLockExclusive(&g_host_blk_lock);
+          return 0;
+        }
+    }
+
+  ReleaseSRWLockExclusive(&g_host_blk_lock);
+  return -ENOENT;
+}
+
+FAR struct inode *host_fs_find_blockdriver(FAR const char *path)
+{
+  FAR struct inode *found = NULL;
+  uint32_t i;
+
+  if (path == NULL)
+    {
+      return NULL;
+    }
+
+  AcquireSRWLockExclusive(&g_host_blk_lock);
+  for (i = 0u; i < HOST_FS_MAX_BLK_SLOTS; i++)
+    {
+      if (g_host_blk_slots[i].active &&
+          strcmp(g_host_blk_slots[i].path, path) == 0)
+        {
+          found = &g_host_blk_slots[i].node;
+          break;
+        }
+    }
+  ReleaseSRWLockExclusive(&g_host_blk_lock);
+  return found;
+}
+
+uint32_t host_fs_blockdriver_count(void)
+{
+  uint32_t count = 0u;
+  uint32_t i;
+
+  AcquireSRWLockExclusive(&g_host_blk_lock);
+  for (i = 0u; i < HOST_FS_MAX_BLK_SLOTS; i++)
+    {
+      if (g_host_blk_slots[i].active)
+        {
+          count++;
+        }
+    }
+  ReleaseSRWLockExclusive(&g_host_blk_lock);
+  return count;
+}
+
+void host_fs_reset_blockdrivers(void)
+{
+  AcquireSRWLockExclusive(&g_host_blk_lock);
+  memset(g_host_blk_slots, 0, sizeof(g_host_blk_slots));
+  ReleaseSRWLockExclusive(&g_host_blk_lock);
 }

@@ -30,8 +30,11 @@ foreach (var (sym, expectedSource) in new (string, string)[]
     ("OS_UART", "nuttx/drivers/typed/uart/CSConfig.cs"),
     ("OS_SPI", "nuttx/drivers/typed/spi/CSConfig.cs"),
     ("OS_MTD", "nuttx/drivers/typed/mtd/CSConfig.cs"),
+    ("OS_BLOCK", "nuttx/drivers/typed/block/CSConfig.cs"),
+    ("OS_SDMMC", "nuttx/drivers/typed/sdmmc/CSConfig.cs"),
     ("STM32H7_UART", "modules/ST/soc/stm32/h7/CSConfig.cs"),
     ("STM32H7_SPI", "modules/ST/soc/stm32/h7/CSConfig.cs"),
+    ("STM32H7_SDMMC", "modules/ST/soc/stm32/h7/CSConfig.cs"),
 })
 {
     Check(discoveredPromptless.TryGetValue(sym, out string? actualSrc) &&
@@ -55,7 +58,7 @@ foreach (var (sym, expectedSource) in new (string, string)[]
     Check(cfgA.Find("STM32H7_UART").ReadOnlyReason.Contains("uart0", StringComparison.Ordinal),
         $"Scenario A: STM32H7_UART ReadOnlyReason must cite uart0, got '{cfgA.Find("STM32H7_UART").ReadOnlyReason}'");
 
-    foreach (string disabledSym in new[] { "OS_SPI", "STM32H7_SPI", "OS_MTD" })
+    foreach (string disabledSym in new[] { "OS_SPI", "STM32H7_SPI", "STM32H7_SDMMC", "OS_MTD", "OS_BLOCK", "OS_SDMMC" })
     {
         var node = cfgA.Find(disabledSym);
         Check(node.Value == "n" && !node.Editable &&
@@ -70,11 +73,13 @@ foreach (var (sym, expectedSource) in new (string, string)[]
     Reject(() => cfgA.SetValues(new Dictionary<string, string> { ["OS_UART"] = "n" }));
     Reject(() => cfgA.SetValues(new Dictionary<string, string> { ["STM32H7_UART"] = "n" }));
 
-    // Driver tuning option visibility (§5.7): STM32H7_UART_DEBUG visible+editable, STM32H7_SPI_DEBUG hidden+inactive
+    // Driver tuning option visibility (§5.7): STM32H7_UART_DEBUG visible+editable, STM32H7_SPI_DEBUG & STM32H7_SDMMC_DEBUG hidden+inactive
     Check(cfgA.Find("STM32H7_UART_DEBUG").Visible && cfgA.Find("STM32H7_UART_DEBUG").Editable,
         "Scenario A: STM32H7_UART_DEBUG must be visible and editable when STM32H7_UART=y");
     Check(!cfgA.Find("STM32H7_SPI_DEBUG").Visible && !cfgA.Find("STM32H7_SPI_DEBUG").Editable,
         "Scenario A: STM32H7_SPI_DEBUG must be hidden when STM32H7_SPI=n");
+    Check(!cfgA.Find("STM32H7_SDMMC_DEBUG").Visible && !cfgA.Find("STM32H7_SDMMC_DEBUG").Editable,
+        "Scenario A: STM32H7_SDMMC_DEBUG must be hidden when STM32H7_SDMMC=n");
 
     string headerA = ExportHeaderText(host, cfgA);
     Check(headerA.Contains("#define CONFIG_OS_UART 1", StringComparison.Ordinal) &&
@@ -82,7 +87,10 @@ foreach (var (sym, expectedSource) in new (string, string)[]
           headerA.Contains("#define CONFIG_OS_DMA 1", StringComparison.Ordinal) &&
           !headerA.Contains("CONFIG_OS_SPI", StringComparison.Ordinal) &&
           !headerA.Contains("CONFIG_STM32H7_SPI", StringComparison.Ordinal) &&
+          !headerA.Contains("CONFIG_STM32H7_SDMMC", StringComparison.Ordinal) &&
           !headerA.Contains("CONFIG_OS_MTD", StringComparison.Ordinal) &&
+          !headerA.Contains("CONFIG_OS_BLOCK", StringComparison.Ordinal) &&
+          !headerA.Contains("CONFIG_OS_SDMMC", StringComparison.Ordinal) &&
           !headerA.Contains("CONFIG_W25QXX", StringComparison.Ordinal),
         "Scenario A: config.h must define only included UART+DMA driver symbols");
 }
@@ -140,7 +148,7 @@ foreach (var (sym, expectedSource) in new (string, string)[]
     var profileC = HardwareProfile.From(new EmptyPeripheralsBoard(), mainSourceFile: "devicetree/board.cs");
     var cfgC = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profileC);
 
-    foreach (string sym in new[] { "OS_UART", "STM32H7_UART", "OS_SPI", "STM32H7_SPI", "OS_MTD", "OS_DMA" })
+    foreach (string sym in new[] { "OS_UART", "STM32H7_UART", "OS_SPI", "STM32H7_SPI", "STM32H7_SDMMC", "OS_MTD", "OS_BLOCK", "OS_SDMMC", "OS_DMA" })
     {
         var node = cfgC.Find(sym);
         Check(node.Value == "n" && !node.Editable,
@@ -149,11 +157,65 @@ foreach (var (sym, expectedSource) in new (string, string)[]
     }
 
     string headerC = ExportHeaderText(host, cfgC);
-    foreach (string macro in new[] { "CONFIG_OS_UART", "CONFIG_STM32H7_UART", "CONFIG_OS_SPI", "CONFIG_STM32H7_SPI", "CONFIG_OS_MTD", "CONFIG_W25QXX", "CONFIG_OS_DMA" })
+    foreach (string macro in new[] { "CONFIG_OS_UART", "CONFIG_STM32H7_UART", "CONFIG_OS_SPI", "CONFIG_STM32H7_SPI", "CONFIG_STM32H7_SDMMC", "CONFIG_OS_MTD", "CONFIG_OS_BLOCK", "CONFIG_OS_SDMMC", "CONFIG_W25QXX", "CONFIG_OS_DMA" })
     {
         Check(!headerC.Contains(macro, StringComparison.Ordinal),
             $"Scenario C: unused driver symbol {macro} must not be defined in config.h");
     }
+}
+
+// 4b. Scenario D ([D-7] & [D-9]): Real Stm32H7Sdmmc in Devices & Firmware.AlsoSupport
+//     derives STM32H7_SDMMC=y, OS_BLOCK=y, OS_SDMMC=y, and conditionally OS_DMA=y only when TransportMode.Dma is selected.
+{
+    var profileDma = HardwareProfile.From(new RealSdmmcBoard(TransportMode.Dma), mainSourceFile: "devicetree/board.cs");
+    var cfgDma = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profileDma, defconfig: baseDefconfig);
+    foreach (string sym in new[] { "STM32H7_SDMMC", "OS_BLOCK", "OS_SDMMC", "OS_DMA" })
+    {
+        var node = cfgDma.Find(sym);
+        Check(node.Value == "y" && !node.Editable &&
+              node.ReadOnlyReason.Contains("sd0", StringComparison.Ordinal),
+            $"Scenario D1 (IDMA): {sym} must be 'y', read-only, and cite sd0 (got Value='{node.Value}', Reason='{node.ReadOnlyReason}')");
+        Reject(() => cfgDma.SetValue(node, "n"));
+    }
+    Check(cfgDma.Find("STM32H7_SDMMC_DEBUG").Visible && cfgDma.Find("STM32H7_SDMMC_DEBUG").Editable,
+        "Scenario D1 (IDMA): STM32H7_SDMMC_DEBUG must become visible and editable when STM32H7_SDMMC=y");
+    string headerDma = ExportHeaderText(host, cfgDma);
+    Check(headerDma.Contains("#define CONFIG_STM32H7_SDMMC 1", StringComparison.Ordinal) &&
+          headerDma.Contains("#define CONFIG_OS_BLOCK 1", StringComparison.Ordinal) &&
+          headerDma.Contains("#define CONFIG_OS_SDMMC 1", StringComparison.Ordinal) &&
+          headerDma.Contains("#define CONFIG_OS_DMA 1", StringComparison.Ordinal),
+        "Scenario D1 (IDMA): config.h must define CONFIG_STM32H7_SDMMC, CONFIG_OS_BLOCK, CONFIG_OS_SDMMC, and CONFIG_OS_DMA");
+
+    var profilePoll = HardwareProfile.From(new RealSdmmcBoard(TransportMode.Poll), mainSourceFile: "devicetree/board.cs");
+    var cfgPoll = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profilePoll, defconfig: baseDefconfig);
+    Check(cfgPoll.Find("STM32H7_SDMMC").Value == "y" && !cfgPoll.Find("STM32H7_SDMMC").Editable, "Scenario D2 (Poll): STM32H7_SDMMC=y");
+    Check(cfgPoll.Find("OS_BLOCK").Value == "y" && !cfgPoll.Find("OS_BLOCK").Editable, "Scenario D2 (Poll): OS_BLOCK=y");
+    Check(cfgPoll.Find("OS_SDMMC").Value == "y" && !cfgPoll.Find("OS_SDMMC").Editable, "Scenario D2 (Poll): OS_SDMMC=y");
+    Check(cfgPoll.Find("OS_DMA").Value == "n" && !cfgPoll.Find("OS_DMA").Editable,
+        "Scenario D2 (Poll): OS_DMA must remain 'n' when SDMMC uses Poll and no other device uses DMA");
+    string headerPoll = ExportHeaderText(host, cfgPoll);
+    Check(headerPoll.Contains("#define CONFIG_STM32H7_SDMMC 1", StringComparison.Ordinal) &&
+          headerPoll.Contains("#define CONFIG_OS_BLOCK 1", StringComparison.Ordinal) &&
+          headerPoll.Contains("#define CONFIG_OS_SDMMC 1", StringComparison.Ordinal) &&
+          !headerPoll.Contains("CONFIG_OS_DMA", StringComparison.Ordinal),
+        "Scenario D2 (Poll): config.h must omit CONFIG_OS_DMA");
+
+    var profileAlsoDma = HardwareProfile.From(new ReservedSdmmcOnlyBoard(TransportMode.Dma), mainSourceFile: "devicetree/board.cs");
+    var cfgAlsoDma = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profileAlsoDma, defconfig: baseDefconfig);
+    foreach (string sym in new[] { "STM32H7_SDMMC", "OS_BLOCK", "OS_SDMMC", "OS_DMA" })
+    {
+        var node = cfgAlsoDma.Find(sym);
+        Check(node.Value == "y" && !node.Editable &&
+              node.ReadOnlyReason.Contains("Firmware.AlsoSupport[0] (STM32H7_SDMMC)", StringComparison.Ordinal),
+            $"Scenario D3 ([D-9] AlsoSupport Dma): {sym} must be 'y' with AlsoSupport provenance (got '{node.ReadOnlyReason}')");
+    }
+
+    var profileAlsoIrq = HardwareProfile.From(new ReservedSdmmcOnlyBoard(TransportMode.Irq), mainSourceFile: "devicetree/board.cs");
+    var cfgAlsoIrq = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profileAlsoIrq, defconfig: baseDefconfig);
+    Check(cfgAlsoIrq.Find("STM32H7_SDMMC").Value == "y" &&
+          cfgAlsoIrq.Find("OS_BLOCK").Value == "y" && cfgAlsoIrq.Find("OS_SDMMC").Value == "y" &&
+          cfgAlsoIrq.Find("OS_DMA").Value == "n",
+        "Scenario D4 ([D-9] AlsoSupport Irq): STM32H7_SDMMC=y, OS_BLOCK=y, OS_SDMMC=y, OS_DMA=n");
 }
 
 // 5. WP8 Single Workspace Format Check: Configure produces FormatVersion 2, and FormatVersion 1 is rejected!
@@ -338,5 +400,87 @@ internal sealed class EmptyPeripheralsBoard : TestH723BoardBase
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024)
+    };
+}
+
+internal sealed class RealSdmmcBoard(TransportMode transport) : TestH723BoardBase
+{
+    private static readonly Stm32H7ClockPlanAdapter SdmmcClockPlan = Stm32H7Clock.From(new H723ClockPlan
+    {
+        HseCrystalHz = 8_000_000,
+        Pll1Source = Pll1ClockSource.HseCrystal,
+        Pll1M = 4,
+        Pll1N = 275,
+        Pll1P = 1,
+        Pll2M = 4,
+        Pll2N = 200,
+        Pll2R = 2,
+        SdmmcSource = SdmmcClockSource.Pll2R,
+        SystemSource = SystemClockSource.Pll1P,
+        CpuDivider = 1,
+        AhbDivider = 2,
+        Apb1Divider = 2,
+        Apb2Divider = 2,
+        Apb3Divider = 2,
+        Apb4Divider = 2
+    });
+
+    public override IClockPlan Clock => SdmmcClockPlan;
+
+    public override IEnumerable<IDeviceNode> Devices =>
+    [
+        Stm32H7Sdmmc.Create4Bit(
+            "sd0", H723, SdmmcClockPlan, H723.SDMMC2,
+            ck: H723.PD6, cmd: H723.PA0,
+            d0: H723.PB14, d1: H723.PB15, d2: H723.PG11, d3: H723.PG12,
+            cd: H723.PD12, cdActiveLow: true,
+            maxHz: 50_000_000,
+            media: SdmmcMediaPolicy.SdOnly,
+            transport: transport,
+            bounceSectors: transport == TransportMode.Dma ? 8u : 0u,
+            vfsPath: "/dev/sd0")
+    ];
+
+    public override Aliases Aliases => new() { ["sdcard"] = "sd0" };
+    public override FirmwareDecl Firmware => new()
+    {
+        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
+        Baseline = "configs/nsh/defconfig"
+    };
+}
+
+internal sealed class ReservedSdmmcOnlyBoard(TransportMode transport) : TestH723BoardBase
+{
+    private static readonly Stm32H7ClockPlanAdapter SdmmcClockPlan = Stm32H7Clock.From(new H723ClockPlan
+    {
+        HseCrystalHz = 8_000_000,
+        Pll1Source = Pll1ClockSource.HseCrystal,
+        Pll1M = 4,
+        Pll1N = 275,
+        Pll1P = 1,
+        Pll2M = 4,
+        Pll2N = 200,
+        Pll2R = 2,
+        SdmmcSource = SdmmcClockSource.Pll2R,
+        SystemSource = SystemClockSource.Pll1P,
+        CpuDivider = 1,
+        AhbDivider = 2,
+        Apb1Divider = 2,
+        Apb2Divider = 2,
+        Apb3Divider = 2,
+        Apb4Divider = 2
+    });
+
+    public override IClockPlan Clock => SdmmcClockPlan;
+    public override IEnumerable<IDeviceNode> Devices => [];
+    public override FirmwareDecl Firmware => new()
+    {
+        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
+        AlsoSupport =
+        [
+            Stm32H7Sdmmc.Support(maxDevices: 1, transport: transport, bounceSectors: transport == TransportMode.Dma ? 8u : 0u)
+        ],
+        OptionalAliases = [("sdcard", BlockFamily.Ref)],
+        Baseline = "configs/nsh/defconfig"
     };
 }

@@ -1,0 +1,71 @@
+using CSConfig.Hardware;
+
+namespace CSConfig.NuttX.Families;
+
+public interface IDmaTransportNode
+{
+    bool UsesDmaTransport { get; }
+}
+
+public interface IExtraConfigNode
+{
+    IReadOnlyList<string> ExtraConfigSymbols { get; }
+}
+
+public static class NuttXFamilyRegistry
+{
+    private static readonly (string Key, string CFamilyEnumMacro, IFamilyPackage? Package)[] Entries =
+    [
+        (UartFamily.Ref.Name, UartFamily.Package.CFamilyEnumMacro, UartFamily.Package),
+        (SpiFamily.Ref.Name, SpiFamily.Package.CFamilyEnumMacro, SpiFamily.Package),
+        ("i2c", "OS_FAMILY_I2C", null),
+        (MtdFamily.Ref.Name, MtdFamily.Package.CFamilyEnumMacro, MtdFamily.Package),
+        (BlockFamily.Ref.Name, BlockFamily.Package.CFamilyEnumMacro, BlockFamily.Package)
+    ];
+
+    private static readonly Dictionary<string, (string Key, string CFamilyEnumMacro, IFamilyPackage? Package)> EntryByKey =
+        Entries.ToDictionary(e => e.Key, StringComparer.OrdinalIgnoreCase);
+
+    public static IReadOnlyList<IFamilyPackage> All { get; } =
+    [
+        UartFamily.Package,
+        SpiFamily.Package,
+        MtdFamily.Package,
+        BlockFamily.Package
+    ];
+
+    public static bool TryGetPackage(FamilyRef? family, out IFamilyPackage package)
+    {
+        if (family is not null &&
+            !string.IsNullOrWhiteSpace(family.Name) &&
+            EntryByKey.TryGetValue(family.Name, out var entry) &&
+            entry.Package is { } pkg)
+        {
+            package = pkg;
+            return true;
+        }
+
+        package = null!;
+        return false;
+    }
+
+    public static bool IsSupported(string? familyName) =>
+        !string.IsNullOrWhiteSpace(familyName) && EntryByKey.ContainsKey(familyName);
+
+    public static string MapCFamilyEnumMacro(string? familyName)
+    {
+        if (!string.IsNullOrWhiteSpace(familyName) && EntryByKey.TryGetValue(familyName, out var entry))
+            return entry.CFamilyEnumMacro;
+
+        throw new InvalidDataException($"OSCFG_TOPOLOGY: Unsupported family '{familyName}' in TypedFirmwareEmitter.");
+    }
+
+    public static string DescribeDevice(IDeviceNode node)
+    {
+        ArgumentNullException.ThrowIfNull(node);
+        if (TryGetPackage(node.Family, out var pkg) && pkg.DescribeDevice(node) is { Length: > 0 } summary)
+            return summary;
+
+        return node.Driver.Compatible;
+    }
+}

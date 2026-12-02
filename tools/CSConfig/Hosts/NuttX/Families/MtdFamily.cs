@@ -31,6 +31,12 @@ public sealed class MtdFamily : IFamilyPackage
 
     public FamilyRef Family => Ref;
 
+    public string CFamilyEnumMacro => "OS_FAMILY_MTD";
+
+    public string? FingerprintCapTag => "mtd_cap";
+
+    public string? DescribeDevice(IDeviceNode node) => null;
+
     public static DriverSupport Support(
         DriverRef driver,
         uint maxDevices = 1,
@@ -162,7 +168,7 @@ public sealed class MtdFamily : IFamilyPackage
             return [];
 
         var devType = devices.FirstOrDefault(d => IsMtdFamily(d.Family))?.Family.DeviceType ?? Ref.DeviceType;
-        return [new FamilyStoragePool("g_os_mtd_devs", devType, maxDevices)];
+        return [new FamilyStoragePool("g_os_mtd_devs", devType, maxDevices, IsDevicePool: true)];
     }
 
     internal static bool IsMtdFamily(FamilyRef? f) =>

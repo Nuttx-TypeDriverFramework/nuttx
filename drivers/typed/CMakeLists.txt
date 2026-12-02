@@ -20,6 +20,17 @@ if(CONFIG_TYPED_DRIVER_FRAMEWORK)
     list(APPEND SRCS mtd/mtd.c)
   endif()
 
+  if(CONFIG_OS_BLOCK)
+    list(APPEND SRCS block/block.c block/block_vfs.c)
+  endif()
+
+  if(CONFIG_OS_SDMMC)
+    list(APPEND SRCS
+         sdmmc/sdmmc_core.c
+         sdmmc/sdmmc_sd.c
+         sdmmc/sdmmc_mmc.c)
+  endif()
+
   if((CONFIG_OS_UART AND CONFIG_OS_CONSOLE) OR CONFIG_DEV_CONSOLE)
     list(APPEND SRCS console/console.c)
   endif()

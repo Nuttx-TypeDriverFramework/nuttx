@@ -38,7 +38,7 @@ try
     string realDirB = Path.Combine(work.FullName, "real-b");
     PlatformArtifacts.Write(realDirA, realProfile);
     PlatformArtifacts.Write(realDirB, realProfile);
-    VerifyArtifactsAndDeterminism(realDirA, realDirB, realProfile, ["debug", "modbus"]);
+    VerifyArtifactsAndDeterminism(realDirA, realDirB, realProfile, ["debug", "modbus", "sdcard"]);
 
     // 2. Fixture B: Multi-instance heterogeneous UART + derived board
     var multiBoard = new MultiInstanceUartTestBoard();
@@ -88,8 +88,13 @@ try
            realFwC.Contains("HAL constant mismatch: DMA_REQUEST_SPI4_TX", StringComparison.Ordinal) &&
            realFwC.Contains("HAL constant mismatch: LL_APB2_GRP1_PERIPH_SPI4", StringComparison.Ordinal) &&
            realFwC.Contains("HAL constant mismatch: SPI4_IRQn", StringComparison.Ordinal) &&
-           realFwC.Contains("HAL constant mismatch: GPIOE_BASE", StringComparison.Ordinal),
-        "Real ics-stm32h723zg typed_firmware.c must emit _Static_assert checks for derived board_b.cs SPI4/DMA/GPIOE CIdent constants.");
+           realFwC.Contains("HAL constant mismatch: GPIOE_BASE", StringComparison.Ordinal) &&
+           realFwC.Contains("HAL constant mismatch: SDMMC2_BASE", StringComparison.Ordinal) &&
+           realFwC.Contains("HAL constant mismatch: LL_AHB2_GRP1_PERIPH_SDMMC2", StringComparison.Ordinal) &&
+           realFwC.Contains("HAL constant mismatch: SDMMC2_IRQn", StringComparison.Ordinal) &&
+           realFwC.Contains("g_os_block_devs[1u]", StringComparison.Ordinal) &&
+           realFwC.Contains("g_os_block_bounce_pool[4096u]", StringComparison.Ordinal),
+        "Real ics-stm32h723zg typed_firmware.c must emit _Static_assert checks and pools for SDMMC2 and derived board_b.cs SPI4.");
     Assert(dmaSupFwC.Contains("g_os_fields_type_stm32h7_dma_route_hw_config", StringComparison.Ordinal),
         "IrqMainWithDmaSupportBoard must emit stm32h7_dma_route_hw_config decode table for rx_dma/tx_dma.");
     Assert(dmaSupFwC.Contains("g_os_fields_type_os_family_dma_caps", StringComparison.Ordinal),

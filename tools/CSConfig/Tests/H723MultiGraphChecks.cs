@@ -19,8 +19,10 @@ var output = Directory.CreateTempSubdirectory("stm32h7-graph-");
 try
 {
     var baseProfile = BoardTreeLoader.Load(boardManifest, socManifest);
-    if (baseProfile.MainPlatform.Devices.Count != 2)
-        throw new ArgumentException("This fixture requires two UARTs on main board.");
+    if (baseProfile.MainPlatform.Devices.Count != 3 ||
+        baseProfile.MainPlatform.Devices.Count(d => d.Family == UartFamily.Ref) != 2 ||
+        baseProfile.MainPlatform.Devices.Count(d => d.Family == BlockFamily.Ref) != 1)
+        throw new ArgumentException("This fixture requires two UARTs and one SDMMC block device on main board.");
 
     var chip = STM32H723ZGT6.Chip;
     var clk = (Stm32H7ClockPlanAdapter)baseProfile.MainPlatform.Clock;
@@ -151,13 +153,14 @@ try
                         return
                         [
                             Base.Device("uart0"),
+                            Base.Device("sd0"),
                             Stm32H7Uart.Create("uart2", h7, clk, h7.USART3, h7.PB10, h7.PB11,
                                 UartFamily.Line(9600, UartParity.Even), UartRx.Raw(),
                                 txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
                         ];
                     }
                 }
-                public override Aliases Aliases => new() { ["debug"] = "uart0", ["modbus"] = "uart2" };
+                public override Aliases Aliases => new() { ["debug"] = "uart0", ["modbus"] = "uart2", ["sdcard"] = "sd0" };
             }
             """);
         var loadedWithDerived = BoardTreeLoader.Load(roslynManifest, socManifest);
@@ -252,8 +255,9 @@ try
     // §8.1 Tests 5 & 7 via real Roslyn BoardTreeLoader
     RunRoslynTest5HostValidation(boardManifest, socManifest);
     RunRoslynTest7DerivedBoardMatching(boardManifest, socManifest);
+    RunSdmmcGraphAndCrossCompileChecks(repoRoot, boardManifest, socManifest);
 
-    Console.WriteLine("STM32H7 graph: conflicts rejected, DMA stream reuse allowed, derived capacity/inclusion/OS_DMA/chip pass & fail, and Roslyn §8.1 Tests 5 & 7 verified.");
+    Console.WriteLine("STM32H7 graph: conflicts rejected, DMA stream reuse allowed, derived capacity/inclusion/OS_DMA/chip pass & fail, SDMMC positive/negative/GCC checks, and Roslyn §8.1 Tests 5 & 7 verified.");
 }
 finally
 {
@@ -1574,7 +1578,7 @@ static void AssertDiagnostic(
     params string[] extraSubstrings)
 {
     var lineRegex = new Regex(
-        @"^(?![A-Za-z]:)(?![/\\])[^:\\\r\n]+:[^:\s]+\sOSCFG_(PIN_CONFLICT|CLOCK_CONFLICT|DMA_EXHAUSTED|DMA_DOMAIN|CONFIG_MISSING|TOPOLOGY):\s+\S",
+        @"^(?![A-Za-z]:)(?![/\\])[^:\\\r\n]+:[^:\s]+\sOSCFG_(PIN_CONFLICT|CLOCK_CONFLICT|IRQ_CONFLICT|DMA_EXHAUSTED|DMA_DOMAIN|CONFIG_MISSING|TOPOLOGY):\s+\S",
         RegexOptions.CultureInvariant);
     string[] lines = message.Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
     if (lines.Length == 0)
@@ -1600,6 +1604,645 @@ static void AssertDiagnostic(
         if (!message.Contains(extra, StringComparison.Ordinal))
             throw new Exception($"Expected substring '{extra}' in diagnostic for '{label}', got:\n{message}");
     }
+}
+
+static void RunSdmmcGraphAndCrossCompileChecks(
+    string repoRoot,
+    string boardManifestTemplate,
+    string socManifest)
+{
+    const string Pll2RClockExpr = """
+        Stm32H7Clock.From(new H723ClockPlan
+        {
+            HseCrystalHz = 8_000_000,
+            Pll1Source = Pll1ClockSource.HseCrystal,
+            Pll1M = 4, Pll1N = 275, Pll1P = 1,
+            Pll2M = 4, Pll2N = 200, Pll2R = 2,
+            SdmmcSource = SdmmcClockSource.Pll2R,
+            SystemSource = SystemClockSource.Pll1P,
+            CpuDivider = 1, AhbDivider = 2,
+            Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+        })
+        """;
+
+    // 1. Positive dual-controller graph via Roslyn BoardTreeLoader:
+    //    Main board: UART0 + SDMMC2 4-bit TF slot (ICS V1.3 pins + CD + D2_SRAM1 bounce) + SDMMC1 8-bit 12-pin eMMC (with CD + WP)
+    //    Derived board: UART0 + SDMMC2 4-bit TF slot subset.
+    string dualMainCs = $$"""
+        using System.Collections.Generic;
+        using CSConfig.Hardware;
+        using CSConfig.NuttX.Families;
+        using ST.STM32.STM32H7;
+        using ST.STM32.STM32H7.Host;
+        using ST.STM32.STM32H7.STM32H723;
+
+        namespace ICS.Boards;
+
+        public class SdmmcDualMainBoard : BoardDefinition
+        {
+            internal static readonly PartSelection H723 = STM32H723ZGT6.Chip;
+            internal static readonly Stm32H7ClockPlanAdapter ClockPlan = {{Pll2RClockExpr}};
+
+            public override string Name => "ics-stm32h723zg-sdmmc-main";
+            public override IChip Chip => H723;
+            public override IClockPlan Clock => ClockPlan;
+
+            public override IEnumerable<IDeviceNode> Devices =>
+            [
+                Stm32H7Uart.Create(
+                    "uart0", H723, ClockPlan, H723.USART1, tx: H723.PA9, rx: H723.PA10,
+                    line: UartFamily.Line(115200), rxMode: UartRx.Raw(),
+                    txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq),
+                Stm32H7Sdmmc.Create4Bit(
+                    "sd0", H723, ClockPlan, H723.SDMMC2,
+                    ck: H723.PD6, cmd: H723.PA0,
+                    d0: H723.PB14, d1: H723.PB15, d2: H723.PG11, d3: H723.PG12,
+                    cd: H723.PD12, cdActiveLow: true,
+                    maxHz: 50_000_000,
+                    media: SdmmcMediaPolicy.SdOnly,
+                    transport: TransportMode.Dma,
+                    bounceSectors: 8,
+                    vfsPath: "/dev/sd0"),
+                Stm32H7Sdmmc.Create8Bit(
+                    "emmc0", H723, ClockPlan, H723.SDMMC1,
+                    ck: H723.PC12, cmd: H723.PD2,
+                    d0: H723.PC8, d1: H723.PC9, d2: H723.PC10, d3: H723.PC11,
+                    d4: H723.PB8, d5: H723.PB9, d6: H723.PC6, d7: H723.PC7,
+                    cd: H723.PD13, cdActiveLow: true,
+                    wp: H723.PD14, wpActiveLow: false,
+                    maxHz: 52_000_000,
+                    media: SdmmcMediaPolicy.EmmcOnly,
+                    removable: false,
+                    transport: TransportMode.Dma,
+                    bounceSectors: 8,
+                    bounceMemoryDomain: "AXI_SRAM",
+                    vfsPath: "/dev/mmc0")
+            ];
+
+            public override Aliases Aliases => new()
+            {
+                ["debug"] = "uart0",
+                ["sdcard"] = "sd0"
+            };
+
+            public override Chosen Chosen => new() { Console = "uart0" };
+
+            public override FirmwareDecl Firmware => new()
+            {
+                Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
+                OptionalAliases = [("emmc", BlockFamily.Ref)]
+            };
+        }
+        """;
+
+    string dualDerivedCs = """
+        using System.Collections.Generic;
+        using CSConfig.Hardware;
+        using ST.STM32.STM32H7.Host;
+
+        namespace ICS.Boards;
+
+        public sealed class SdmmcDerivedBoard : DerivedBoard<SdmmcDualMainBoard>
+        {
+            public override string Name => "ics-stm32h723zg-sdmmc-derived";
+            public override IEnumerable<IDeviceNode> Devices =>
+            [
+                Base.Device("uart0"),
+                Base.Device("sd0"),
+                Base.Device("emmc0")
+            ];
+            public override Aliases Aliases => new(Base.Aliases) { ["emmc"] = "emmc0" };
+        }
+        """;
+
+    var positiveProfile = LoadRoslynBoard(
+        boardManifestTemplate,
+        socManifest,
+        new()
+        {
+            ["devicetree/board.cs"] = dualMainCs,
+            ["devicetree/derived/sdmmc_derived.cs"] = dualDerivedCs
+        });
+    if (!positiveProfile.RequiresDma)
+        throw new Exception("SDMMC board using built-in IDMA must set HardwareProfile.RequiresDma = true.");
+
+    // Also verify [D-9] main board with zero block devices in Devices + Stm32H7Sdmmc.Support(...) in AlsoSupport + 8-bit eMMC derived board!
+    string alsoSupportMainCs = $$"""
+        using System.Collections.Generic;
+        using CSConfig.Hardware;
+        using CSConfig.NuttX.Families;
+        using ST.STM32.STM32H7;
+        using ST.STM32.STM32H7.Host;
+        using ST.STM32.STM32H7.STM32H723;
+
+        namespace ICS.Boards;
+
+        public class AlsoSdmmcMainBoard : BoardDefinition
+        {
+            internal static readonly PartSelection H723 = STM32H723ZGT6.Chip;
+            internal static readonly Stm32H7ClockPlanAdapter ClockPlan = {{Pll2RClockExpr}};
+
+            public override string Name => "also-sdmmc-main";
+            public override IChip Chip => H723;
+            public override IClockPlan Clock => ClockPlan;
+
+            public override IEnumerable<IDeviceNode> Devices =>
+            [
+                Stm32H7Uart.Create(
+                    "uart0", H723, ClockPlan, H723.USART1, tx: H723.PA9, rx: H723.PA10,
+                    line: UartFamily.Line(115200), rxMode: UartRx.Raw(),
+                    txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
+            ];
+
+            public override Aliases Aliases => new() { ["debug"] = "uart0" };
+            public override Chosen Chosen => new() { Console = "uart0" };
+
+            public override FirmwareDecl Firmware => new()
+            {
+                Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
+                AlsoSupport = [Stm32H7Sdmmc.Support(maxDevices: 1, transport: TransportMode.Dma, bounceSectors: 8)],
+                OptionalAliases = [("sdcard", BlockFamily.Ref)]
+            };
+        }
+        """;
+
+    string alsoSupportDerivedCs = """
+        using System.Collections.Generic;
+        using CSConfig.Hardware;
+        using CSConfig.NuttX.Families;
+        using ST.STM32.STM32H7.Host;
+        using static ICS.Boards.AlsoSdmmcMainBoard;
+
+        namespace ICS.Boards;
+
+        public sealed class AlsoSdmmcDerivedBoard : DerivedBoard<AlsoSdmmcMainBoard>
+        {
+            public override string Name => "also-sdmmc-derived";
+            public override IEnumerable<IDeviceNode> Devices =>
+            [
+                Base.Device("uart0"),
+                Stm32H7Sdmmc.Create8Bit(
+                    "emmc0", H723, ClockPlan, H723.SDMMC1,
+                    ck: H723.PC12, cmd: H723.PD2,
+                    d0: H723.PC8, d1: H723.PC9, d2: H723.PC10, d3: H723.PC11,
+                    d4: H723.PB8, d5: H723.PB9, d6: H723.PC6, d7: H723.PC7,
+                    maxHz: 50_000_000,
+                    media: SdmmcMediaPolicy.EmmcOnly,
+                    removable: false,
+                    transport: TransportMode.Dma,
+                    bounceSectors: 8,
+                    vfsPath: "/dev/mmc0")
+            ];
+            public override Aliases Aliases => new(Base.Aliases) { ["sdcard"] = "emmc0" };
+        }
+        """;
+
+    var alsoProfile = LoadRoslynBoard(
+        boardManifestTemplate,
+        socManifest,
+        new()
+        {
+            ["devicetree/board.cs"] = alsoSupportMainCs,
+            ["devicetree/derived/emmc_board.cs"] = alsoSupportDerivedCs
+        });
+    if (!alsoProfile.RequiresDma)
+        throw new Exception("[D-9] Stm32H7Sdmmc.Support(Dma) must derive RequiresDma = true.");
+
+    // Emit C + DTB artifacts and cross-compile generated typed_firmware.c + stm32h7_sdmmc.c with arm-none-eabi-gcc -Wall -Wextra -Werror!
+    var ccTemp = Directory.CreateTempSubdirectory("csconfig-sdmmc-gcc-");
+    try
+    {
+        PlatformArtifacts.Write(ccTemp.FullName, positiveProfile);
+        string genTyped = Path.Combine(ccTemp.FullName, "generated", "typed");
+        string fwCPath = Path.Combine(genTyped, "typed_firmware.c");
+        string fwC = File.ReadAllText(fwCPath);
+
+        if (!fwC.Contains("stm32h7_sdmmc_driver", StringComparison.Ordinal) ||
+            !fwC.Contains("STM32H7_SDMMC_CLK_PLL2R", StringComparison.Ordinal) ||
+            !fwC.Contains(".pll2_m = 4u", StringComparison.Ordinal) ||
+            !fwC.Contains(".pll2_n = 200u", StringComparison.Ordinal) ||
+            !fwC.Contains(".pll2_r = 2u", StringComparison.Ordinal) ||
+            !fwC.Contains("0x00000000000000ecULL", StringComparison.Ordinal))
+        {
+            throw new Exception("Generated typed_firmware.c is missing expected SDMMC driver, PLL2R clock fields, or FlashMastersMask (0xecULL = DMA1|DMA2|MDMA|SDMMC1|SDMMC2).");
+        }
+
+        byte[] mainDtbBytes = File.ReadAllBytes(Path.Combine(genTyped, "board.dtb"));
+        using (var doc = System.Text.Json.JsonDocument.Parse(FdtDecoder.DecodeToJson(mainDtbBytes)))
+        {
+            var devs = doc.RootElement.GetProperty("root").GetProperty("nodes").GetProperty("devices").GetProperty("nodes");
+            var sd0 = devs.GetProperty("sd0");
+            var emmc0 = devs.GetProperty("emmc0");
+            if (sd0.GetProperty("properties").GetProperty("compatible").GetProperty("value").GetString() != "st,stm32h7-sdmmc" ||
+                sd0.GetProperty("properties").GetProperty("family").GetProperty("value").GetString() != "block" ||
+                sd0.GetProperty("nodes").GetProperty("family-config").GetProperty("properties").GetProperty("vfs_path").GetProperty("value").GetString() != "/dev/sd0" ||
+                emmc0.GetProperty("nodes").GetProperty("resources").GetProperty("nodes").GetProperty("item-1").GetProperty("nodes").GetProperty("config").GetProperty("properties").GetProperty("entry_count").GetProperty("value").GetUInt32() != 12u)
+            {
+                throw new Exception("Decoded board.dtb did not preserve sd0 / 12-pin emmc0 SDMMC structure.");
+            }
+        }
+
+        string incStage = Path.Combine(ccTemp.FullName, "stage_inc");
+        Directory.CreateDirectory(Path.Combine(incStage, "nuttx"));
+        Directory.CreateDirectory(Path.Combine(incStage, "arch", "chip"));
+        Directory.CreateDirectory(Path.Combine(incStage, "arch", "board"));
+        CopyDirectoryRecursive(Path.Combine(repoRoot, "nuttx", "arch", "arm", "include"), Path.Combine(incStage, "arch"));
+        CopyDirectoryRecursive(Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "native", "include"), Path.Combine(incStage, "arch", "chip"));
+        File.Copy(Path.Combine(repoRoot, "nuttx", "include", "nuttx", "lib", "math.h"), Path.Combine(incStage, "math.h"), overwrite: true);
+        File.WriteAllText(Path.Combine(incStage, "arch", "board", "board.h"), "#pragma once\n");
+        File.WriteAllText(Path.Combine(incStage, "nuttx", "config.h"), """
+            #pragma once
+            #define CONFIG_ARCH_ARM 1
+            #define CONFIG_ARCH_ARMV7M 1
+            #define CONFIG_ARCH_CORTEXM7 1
+            #define CONFIG_ARCH_CHIP_STM32H7 1
+            #define CONFIG_ARCH_CHIP_STM32H723ZG 1
+            #define CONFIG_ARCH_FPU 1
+            #define CONFIG_ARCH_DPFPU 1
+            #define CONFIG_ARMV7M_ICACHE 1
+            #define CONFIG_ARMV7M_DCACHE 1
+            #define CONFIG_ARMV7M_DTCM 1
+            #define CONFIG_ARMV7M_SYSTICK 1
+            #define CONFIG_TIMER 1
+            #define CONFIG_TIMER_ARCH 1
+            #define CONFIG_LIBC_ARCH_ATOMIC 1
+            #define CONFIG_IDLETHREAD_STACKSIZE 2048
+            #define CONFIG_MAX_TASKS 16
+            #define CONFIG_NFILE_DESCRIPTORS_PER_BLOCK 8
+            #define CONFIG_LIBC_MAX_EXITFUNS 1
+            #define CONFIG_LIBC_OPEN_MAX 256
+            #define CONFIG_LIBC_MUTEX_BACKTRACE 0
+            #define CONFIG_FORTIFY_SOURCE 0
+            #define CONFIG_TLS_NCLEANUP 0
+            #define CONFIG_TLS_TASK_NELEM 0
+            #define CONFIG_FS_LOCK_BUCKET_SIZE 0
+            #define CONFIG_FS_BACKTRACE 0
+            #define CONFIG_RR_INTERVAL 200
+            #define CONFIG_SCHED_STACK_RECORD 0
+            #define CONFIG_TASK_NAME_SIZE 31
+            #define CONFIG_PTHREAD_MUTEX_ROBUST 1
+            #define CONFIG_TYPED_DRIVER_FRAMEWORK 1
+            #define CONFIG_OS_DMA 1
+            #define CONFIG_OS_UART 1
+            #define CONFIG_OS_BLOCK 1
+            #define CONFIG_OS_SDMMC 1
+            #define CONFIG_STM32H7_UART 1
+            #define CONFIG_STM32H7_SDMMC 1
+            """);
+
+        string gccInc = RunToolCapture("arm-none-eabi-gcc", ["-print-file-name=include"]).Trim();
+        string h7Root = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7");
+        string[] commonArgs =
+        [
+            "-c", "-mcpu=cortex-m7", "-mthumb", "-mfpu=fpv5-d16", "-mfloat-abi=hard",
+            "-Og", "-std=c11", "--param=min-pagesize=0",
+            "-Wundef", "-Wall", "-Wextra", "-Werror",
+            "-D__NuttX__", "-D__KERNEL__", "-DUSE_HAL_DRIVER", "-DSTM32H723xx",
+            "-nostdinc",
+            "-include", Path.Combine(h7Root, "native", "chip", "stm32h7_cmsis.h"),
+            "-I" + ccTemp.FullName,
+            "-I" + incStage,
+            "-I" + Path.Combine(repoRoot, "nuttx", "include"),
+            "-I" + Path.Combine(h7Root, "native", "chip"),
+            "-I" + Path.Combine(h7Root, "native", "include"),
+            "-I" + Path.Combine(h7Root, "hal", "STM32H7xx_HAL_Driver", "Inc"),
+            "-I" + Path.Combine(h7Root, "hal", "CMSIS", "Core", "Include"),
+            "-I" + Path.Combine(h7Root, "hal", "CMSIS", "Device", "ST", "STM32H7xx", "Include"),
+            "-isystem", gccInc
+        ];
+
+        RunToolCapture("arm-none-eabi-gcc", [..commonArgs, fwCPath, "-o", Path.Combine(ccTemp.FullName, "typed_firmware.o")]);
+        RunToolCapture("arm-none-eabi-gcc", [..commonArgs, Path.Combine(h7Root, "native", "chip", "typed", "stm32h7_sdmmc.c"), "-o", Path.Combine(ccTemp.FullName, "stm32h7_sdmmc.o")]);
+    }
+    finally
+    {
+        ccTemp.Delete(recursive: true);
+    }
+
+    // 2. Negative gate matrix for Stm32H7Sdmmc & PLL2R clock tree:
+    static string MakeSdmmcBoardCs(
+        string sdmmcExpr,
+        string clockExpr = Pll2RClockExpr,
+        string extraDevices = "",
+        string firmwareExpr = """new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) }""")
+    {
+        string tail = string.IsNullOrWhiteSpace(extraDevices) ? "" : ",\n                    " + extraDevices;
+        string devEntry = string.IsNullOrWhiteSpace(sdmmcExpr) ? "" : ",\n                    " + sdmmcExpr;
+        return $$"""
+            using System.Collections.Generic;
+            using CSConfig.Hardware;
+            using CSConfig.NuttX.Families;
+            using ST.STM32.STM32H7;
+            using ST.STM32.STM32H7.Host;
+            using ST.STM32.STM32H7.STM32H723;
+
+            namespace ICS.Boards;
+
+            public sealed class SdmmcNegBoard : BoardDefinition
+            {
+                private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
+                public override string Name => "sdmmc-neg";
+                public override IChip Chip => H723;
+                public override IClockPlan Clock => {{clockExpr}};
+                public override IEnumerable<IDeviceNode> Devices
+                {
+                    get
+                    {
+                        var clk = (Stm32H7ClockPlanAdapter)Clock;
+                        return
+                        [
+                            Stm32H7Uart.Create("uart0", H723, clk, H723.USART1, H723.PA9, H723.PA10,
+                                UartFamily.Line(115200), UartRx.Raw(),
+                                txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq){{devEntry}}{{tail}}
+                        ];
+                    }
+                }
+                public override Aliases Aliases => new() { ["debug"] = "uart0" };
+                public override Chosen Chosen => new() { Console = "uart0" };
+                public override FirmwareDecl Firmware => {{firmwareExpr}};
+            }
+            """;
+    }
+
+    const string ValidSd0Expr = """
+        Stm32H7Sdmmc.Create4Bit(
+            "sd0", H723, clk, H723.SDMMC2,
+            ck: H723.PD6, cmd: H723.PA0,
+            d0: H723.PB14, d1: H723.PB15, d2: H723.PG11, d3: H723.PG12,
+            cd: H723.PD12, maxHz: 50_000_000, media: SdmmcMediaPolicy.SdOnly, vfsPath: "/dev/sd0")
+        """;
+
+    // 2a. Missing SdmmcSource (defaults to SdmmcClockSource.None -> 0 Hz) with SDMMC in Devices -> OSCFG_CLOCK_CONFLICT
+    ExpectRoslynBoardError("SDMMC missing SdmmcSource in Devices", boardManifestTemplate, socManifest,
+        new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
+            sdmmcExpr: ValidSd0Expr,
+            clockExpr: """
+                Stm32H7Clock.From(new H723ClockPlan
+                {
+                    HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+                    Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
+                    CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+                })
+                """) },
+        "devicetree/board.cs", "Devices", "OSCFG_CLOCK_CONFLICT", "SdmmcSource");
+
+    // 2b. Missing SdmmcSource when main board Devices has NO SDMMC, only Firmware.AlsoSupport reserves Stm32H7Sdmmc -> OSCFG_CLOCK_CONFLICT
+    ExpectRoslynBoardError("SDMMC missing SdmmcSource in Firmware.AlsoSupport", boardManifestTemplate, socManifest,
+        new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
+            sdmmcExpr: "",
+            clockExpr: """
+                Stm32H7Clock.From(new H723ClockPlan
+                {
+                    HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+                    Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
+                    CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+                })
+                """,
+            firmwareExpr: """
+                new()
+                {
+                    Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
+                    AlsoSupport = [Stm32H7Sdmmc.Support(maxDevices: 1, transport: TransportMode.Dma, bounceSectors: 8)]
+                }
+                """) },
+        "devicetree/board.cs", "Clock", "OSCFG_CLOCK_CONFLICT", "STM32H7_SDMMC");
+
+    // 2c. Illegal PLL2 dividers / VCI / VCO / >200MHz SDMMCCLK -> OSCFG_CLOCK_CONFLICT
+    ExpectRoslynBoardError("SDMMC PLL2R zero divider", boardManifestTemplate, socManifest,
+        new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
+            sdmmcExpr: ValidSd0Expr,
+            clockExpr: """
+                Stm32H7Clock.From(new H723ClockPlan
+                {
+                    HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+                    Pll1M = 4, Pll1N = 275, Pll1P = 1,
+                    Pll2M = 4, Pll2N = 200, Pll2R = 0, SdmmcSource = SdmmcClockSource.Pll2R,
+                    SystemSource = SystemClockSource.Pll1P,
+                    CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+                })
+                """) },
+        "devicetree/board.cs", "Clock", "OSCFG_CLOCK_CONFLICT");
+
+    ExpectRoslynBoardError("SDMMC PLL2R >200MHz ceiling", boardManifestTemplate, socManifest,
+        new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
+            sdmmcExpr: ValidSd0Expr,
+            clockExpr: """
+                Stm32H7Clock.From(new H723ClockPlan
+                {
+                    HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+                    Pll1M = 4, Pll1N = 275, Pll1P = 1,
+                    Pll2M = 4, Pll2N = 300, Pll2R = 2, SdmmcSource = SdmmcClockSource.Pll2R,
+                    SystemSource = SystemClockSource.Pll1P,
+                    CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+                })
+                """) },
+        "devicetree/board.cs", "Clock", "OSCFG_CLOCK_CONFLICT", "200 MHz");
+
+    ExpectRoslynBoardError("SDMMC Pll1Q with SystemSource=Hsi", boardManifestTemplate, socManifest,
+        new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
+            sdmmcExpr: ValidSd0Expr,
+            clockExpr: """
+                Stm32H7Clock.From(new H723ClockPlan
+                {
+                    HseCrystalHz = 0, Pll1Source = Pll1ClockSource.Hsi,
+                    Pll1M = 0, Pll1N = 0, Pll1P = 0, SdmmcSource = SdmmcClockSource.Pll1Q,
+                    SystemSource = SystemClockSource.Hsi,
+                    CpuDivider = 1, AhbDivider = 1, Apb1Divider = 1, Apb2Divider = 1, Apb3Divider = 1, Apb4Divider = 1
+                })
+                """) },
+        "devicetree/board.cs", "Clock", "OSCFG_CLOCK_CONFLICT", "Pll1Q");
+
+    // 2d. Wrong AF / cross-instance pin (PC12 is SDMMC1_CK, not SDMMC2_CK) -> OSCFG_PIN_CONFLICT
+    ExpectRoslynBoardError("SDMMC wrong AF pin", boardManifestTemplate, socManifest,
+        new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
+            sdmmcExpr: """
+                Stm32H7Sdmmc.Create4Bit(
+                    "sd0", H723, clk, H723.SDMMC2,
+                    ck: H723.PC12, cmd: H723.PA0,
+                    d0: H723.PB14, d1: H723.PB15, d2: H723.PG11, d3: H723.PG12)
+                """) },
+        "devicetree/board.cs", "Devices", "OSCFG_PIN_CONFLICT", "SDMMC2_CK");
+
+    // 2e. Analog-switch _C pad on high-speed CMD signal (PA0_C instead of PA0) -> OSCFG_PIN_CONFLICT
+    ExpectRoslynBoardError("SDMMC analog-switch PA0_C pad rejected", boardManifestTemplate, socManifest,
+        new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
+            sdmmcExpr: """
+                Stm32H7Sdmmc.Create4Bit(
+                    "sd0", H723, clk, H723.SDMMC2,
+                    ck: H723.PD6, cmd: H723.PA0_C,
+                    d0: H723.PB14, d1: H723.PB15, d2: H723.PG11, d3: H723.PG12)
+                """) },
+        "devicetree/board.cs", "Devices", "OSCFG_PIN_CONFLICT", "PA0_C");
+
+    // 2f. Internal duplicate pin & cross-device PG12 pin conflict -> OSCFG_PIN_CONFLICT
+    ExpectRoslynBoardError("SDMMC internal duplicate pin", boardManifestTemplate, socManifest,
+        new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
+            sdmmcExpr: """
+                Stm32H7Sdmmc.Create4Bit(
+                    "sd0", H723, clk, H723.SDMMC2,
+                    ck: H723.PD6, cmd: H723.PA0,
+                    d0: H723.PB14, d1: H723.PB15, d2: H723.PG11, d3: H723.PG12,
+                    cd: H723.PG12)
+                """) },
+        "devicetree/board.cs", "Devices", "OSCFG_PIN_CONFLICT", "PG12");
+
+    ExpectRoslynBoardError("SDMMC cross-device PG12 conflict", boardManifestTemplate, socManifest,
+        new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
+            sdmmcExpr: ValidSd0Expr,
+            extraDevices: """
+                Stm32H7Spi.Create("spi6", H723, clk, H723.SPI6,
+                    sck: H723.PG13, miso: H723.PG12, mosi: H723.PG14, transport: TransportMode.Poll)
+                """) },
+        "devicetree/board.cs", "Devices", "OSCFG_PIN_CONFLICT", "PG12");
+
+    // 2g. NVIC priority outside 8..15 -> OSCFG_IRQ_CONFLICT
+    ExpectRoslynBoardError("SDMMC invalid NVIC priority", boardManifestTemplate, socManifest,
+        new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
+            sdmmcExpr: """
+                Stm32H7Sdmmc.Create4Bit(
+                    "sd0", H723, clk, H723.SDMMC2,
+                    ck: H723.PD6, cmd: H723.PA0,
+                    d0: H723.PB14, d1: H723.PB15, d2: H723.PG11, d3: H723.PG12,
+                    irqPriority: 5)
+                """) },
+        "devicetree/board.cs", "Devices", "OSCFG_IRQ_CONFLICT", "8..15");
+
+    // 2h. Bus-matrix IDMA unreachable bounce window:
+    //     SDMMC1 (D1 AXI master 6) cannot reach D2_SRAM1 ("not reachable"), whereas SDMMC2 (D2 master 7) reaches D2_SRAM1
+    //     and hits default .bss placement check; neither reaches DTCM ("not reachable") -> OSCFG_DMA_DOMAIN
+    ExpectRoslynBoardError("SDMMC1 bounce in unreachable D2_SRAM1", boardManifestTemplate, socManifest,
+        new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
+            sdmmcExpr: """
+                Stm32H7Sdmmc.Create4Bit(
+                    "sd1", H723, clk, H723.SDMMC1,
+                    ck: H723.PC12, cmd: H723.PD2,
+                    d0: H723.PC8, d1: H723.PC9, d2: H723.PC10, d3: H723.PC11,
+                    bounceSectors: 8, bounceMemoryDomain: "D2_SRAM1")
+                """) },
+        "devicetree/board.cs", "Devices", "OSCFG_DMA_DOMAIN", "D2_SRAM1", "cannot reach bounce memory domain");
+
+    ExpectRoslynBoardError("SDMMC2 reaches D2_SRAM1 (hits .bss placement check)", boardManifestTemplate, socManifest,
+        new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
+            sdmmcExpr: """
+                Stm32H7Sdmmc.Create4Bit(
+                    "sd0", H723, clk, H723.SDMMC2,
+                    ck: H723.PD6, cmd: H723.PA0,
+                    d0: H723.PB14, d1: H723.PB15, d2: H723.PG11, d3: H723.PG12,
+                    bounceSectors: 8, bounceMemoryDomain: "D2_SRAM1")
+                """) },
+        "devicetree/board.cs", "Devices", "OSCFG_DMA_DOMAIN", "D2_SRAM1", "default .bss RAM window 'AXI_SRAM'");
+
+    ExpectRoslynBoardError("SDMMC2 bounce in unreachable DTCM", boardManifestTemplate, socManifest,
+        new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
+            sdmmcExpr: """
+                Stm32H7Sdmmc.Create4Bit(
+                    "sd0", H723, clk, H723.SDMMC2,
+                    ck: H723.PD6, cmd: H723.PA0,
+                    d0: H723.PB14, d1: H723.PB15, d2: H723.PG11, d3: H723.PG12,
+                    bounceSectors: 8, bounceMemoryDomain: "DTCM")
+                """) },
+        "devicetree/board.cs", "Devices", "OSCFG_DMA_DOMAIN", "DTCM", "cannot reach bounce memory domain");
+
+    // 2i. Topology guards: SdOnly with 8-bit width & reserved /dev/typed VFS path -> OSCFG_TOPOLOGY
+    ExpectRoslynBoardError("SDMMC SdOnly with 8-bit width", boardManifestTemplate, socManifest,
+        new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
+            sdmmcExpr: """
+                Stm32H7Sdmmc.Create8Bit(
+                    "sd8", H723, clk, H723.SDMMC1,
+                    ck: H723.PC12, cmd: H723.PD2,
+                    d0: H723.PC8, d1: H723.PC9, d2: H723.PC10, d3: H723.PC11,
+                    d4: H723.PB8, d5: H723.PB9, d6: H723.PC6, d7: H723.PC7,
+                    media: SdmmcMediaPolicy.SdOnly)
+                """) },
+        "devicetree/board.cs", "Devices", "OSCFG_TOPOLOGY", "SdOnly");
+
+    ExpectRoslynBoardError("SDMMC VFS path under /dev/typed", boardManifestTemplate, socManifest,
+        new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
+            sdmmcExpr: """
+                Stm32H7Sdmmc.Create4Bit(
+                    "sd0", H723, clk, H723.SDMMC2,
+                    ck: H723.PD6, cmd: H723.PA0,
+                    d0: H723.PB14, d1: H723.PB15, d2: H723.PG11, d3: H723.PG12,
+                    vfsPath: "/dev/typed/sd0")
+                """) },
+        "devicetree/board.cs", "Devices", "OSCFG_TOPOLOGY", "/dev/typed");
+
+    // 2j. Derived board declaring Stm32H7Sdmmc when main board omitted Stm32H7Sdmmc.Support -> OSCFG_CONFIG_MISSING
+    ExpectRoslynBoardError("SDMMC derived board without AlsoSupport", boardManifestTemplate, socManifest,
+        new()
+        {
+            ["devicetree/board.cs"] = MakeSdmmcBoardCs(
+                sdmmcExpr: "",
+                firmwareExpr: """
+                    new()
+                    {
+                        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
+                        OptionalAliases = [("sdcard", BlockFamily.Ref)]
+                    }
+                    """),
+            ["devicetree/derived/unreserved_sdmmc.cs"] = """
+                using System.Collections.Generic;
+                using CSConfig.Hardware;
+                using CSConfig.NuttX.Families;
+                using ST.STM32.STM32H7;
+                using ST.STM32.STM32H7.Host;
+
+                namespace ICS.Boards;
+
+                public sealed class UnreservedSdmmcDerived : DerivedBoard<SdmmcNegBoard>
+                {
+                    public override string Name => "unreserved-sdmmc-derived";
+                    public override IEnumerable<IDeviceNode> Devices
+                    {
+                        get
+                        {
+                            var h7 = (PartSelection)Chip;
+                            var clk = (Stm32H7ClockPlanAdapter)Clock;
+                            return
+                            [
+                                Base.Device("uart0"),
+                                Stm32H7Sdmmc.Create4Bit(
+                                    "sd0", h7, clk, h7.SDMMC2,
+                                    ck: h7.PD6, cmd: h7.PA0,
+                                    d0: h7.PB14, d1: h7.PB15, d2: h7.PG11, d3: h7.PG12,
+                                    transport: TransportMode.Irq)
+                            ];
+                        }
+                    }
+                    public override Aliases Aliases => new(Base.Aliases) { ["sdcard"] = "sd0" };
+                }
+                """
+        },
+        "devicetree/derived/unreserved_sdmmc.cs", "Devices", "OSCFG_CONFIG_MISSING", "STM32H7_SDMMC");
+}
+
+static void CopyDirectoryRecursive(string srcDir, string dstDir)
+{
+    Directory.CreateDirectory(dstDir);
+    foreach (string file in Directory.GetFiles(srcDir))
+        File.Copy(file, Path.Combine(dstDir, Path.GetFileName(file)), overwrite: true);
+    foreach (string sub in Directory.GetDirectories(srcDir))
+        CopyDirectoryRecursive(sub, Path.Combine(dstDir, Path.GetFileName(sub)));
+}
+
+static string RunToolCapture(string exe, string[] toolArgs)
+{
+    var psi = new System.Diagnostics.ProcessStartInfo(exe)
+    {
+        RedirectStandardOutput = true,
+        RedirectStandardError = true,
+        UseShellExecute = false
+    };
+    foreach (string a in toolArgs)
+        psi.ArgumentList.Add(a);
+    using var proc = System.Diagnostics.Process.Start(psi)
+        ?? throw new Exception($"Failed to start '{exe}'.");
+    string stdout = proc.StandardOutput.ReadToEnd();
+    string stderr = proc.StandardError.ReadToEnd();
+    proc.WaitForExit();
+    if (proc.ExitCode != 0)
+        throw new Exception($"'{exe}' exited with code {proc.ExitCode}:\n{stdout}\n{stderr}");
+    return stdout;
 }
 
 sealed class CustomH7Board : BoardDefinition

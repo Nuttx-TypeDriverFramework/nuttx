@@ -71,7 +71,7 @@
 | 别名 | 应用面向的设备名字，如 `modbus`。对应 Linux 设备树的 `aliases`；控制台对应 `chosen` |
 | 物理设备 | DTB 中的一个设备节点，如 `uart3`（USART3） |
 | Provider | 全芯片共享的基础设施控制器：时钟（RCC）、引脚（GPIO）、中断（NVIC）、DMA |
-| 外设族 | 一类外设的通用运行时和 API，如 UART、SPI、MTD |
+| 外设族 | 一类外设的通用运行时和 API，如 UART（`OS_FAMILY_UART`）、SPI（`OS_FAMILY_SPI`）、I2C（`OS_FAMILY_I2C`）、裸 Flash 存储 MTD（`OS_FAMILY_MTD`）及自带内部 FTL 的托管块存储 BLOCK（`OS_FAMILY_BLOCK`） |
 | 族包 | Host 侧每个外设族对应的 C# 代码，负责族配置、存储需求和配置依赖推导 |
 | `CValue` | Host 侧描述“C 常量初始化器”的带类型数据模型 |
 
@@ -384,14 +384,18 @@ cmake --build build                                      # 同步生成物并编
 
 | 头文件 | 内容 |
 |---|---|
-| `types.h` | `os_result`、`os_deadline`、通用错误码、类型安全侵入式还原宏 `OS_CONTAINER_OF(ptr, type, member)` |
+| `types.h` | `os_result`、`os_deadline`、`os_family_kind`（含 `OS_FAMILY_BLOCK`）、通用错误码（含 `OS_NO_MEDIA`、`OS_MEDIA_CHANGED`）、类型安全侵入式还原宏 `OS_CONTAINER_OF(ptr, type, member)` |
 | `driver.h` | `os_driver`、`OS_DRIVER(...)` 宏 |
 | `provider.h` | 四类 Provider 对象和 `OS_*_PROVIDER(...)` 宏、`os_resource` |
-| `platform.h` | 标准 FDT（`0xd00dfeed`）校验、`os_device_desc`、`os_platform_boot` / `os_platform_boot_partition` / `os_platform_boot_late`、芯片无关生命周期钩子与弱钩子 `os_board_late_hook`、设备信息查询与枚举 |
-| `dma.h` | 内存窗口、DMA 映射（只供驱动使用） |
-| `uart.h` | UART 应用 API（6.5） |
-| `backend/uart.h` | UART backend 契约（6.6） |
-| `backend/uart_storage.h` | `os_uart_dev` 的完整定义，**只允许被生成物 include** |
+| `platform.h` | 标准 FDT（`0xd00dfeed`）校验、`os_device_desc`、`os_storage_pool_desc`（含跨族正交隔离字段 `family`）、`os_platform_boot` / `os_platform_boot_partition` / `os_platform_boot_late`、芯片无关生命周期钩子与弱钩子 `os_board_late_hook`、设备信息查询与枚举 |
+| `dma.h` | 内存窗口、DMA 映射与 Cache Line 对齐辅助原语 |
+| `console.h` | 早期控制台到线程态 `/dev/console` 的平滑交接钩子 |
+| `uart.h` / `backend/uart.h` / `backend/uart_storage.h` | UART 应用 API（6.5）、三态侵入式后端契约（6.6）与仅生成物/族运行时可见的 `os_uart_dev` |
+| `spi.h` / `backend/spi.h` / `backend/spi_storage.h` | 多从机 SPI 应用 API、三态侵入式后端契约与仅生成物/族运行时可见的 `os_spi_dev` |
+| `mtd.h` / `backend/mtd.h` / `backend/mtd_storage.h` | 无内部 FTL 的裸 NOR/NAND Flash 存储族（如 `W25Qxx`）应用 API、后端契约与 `os_mtd_dev` |
+| `block.h` / `backend/block.h` / `backend/block_storage.h` | 自带内部 FTL 的托管块存储族（`OS_FAMILY_BLOCK`：SD/microSD/eMMC）强类型会话 API、扇区 Bounce/热插拔/VFS 互斥后端契约与 `os_block_dev` |
+| `backend/sdmmc.h` | 芯片无关的 SD v2.0 / eMMC v4.51/v5.1 协议核契约（`CONFIG_OS_SDMMC`：`os_sdmmc_slot`、`os_sdmmc_hc_backend_ops` 与 ISR 回调） |
+| `backend/sync.h` | 内核外设族/协议核与树外芯片驱动专用的基于 `<nuttx/semaphore.h>` 的信号量截止期等待与排空辅助头（`os_typed_sem_wait_deadline`、`os_typed_sem_drain`，不含互斥锁或自旋锁封装；公开应用头 `nuttx/include/nuttx/typed/*.h` 严禁包含） |
 
 **必须删除**：`device.h` 中的 `os_unknown*`、`os_device_open/close`、`os_interface_id`；`request.h` 整个文件；`init.h` 中的 `.os_driver_reg` 相关内容（`OS_SYS_INIT` 是否保留由实施者决定，如果保留，同一级别内的顺序必须是确定的全序）。
 
@@ -567,10 +571,11 @@ void os_uart_backend_tx_done(os_uart_port *port);                     /* ISR：�
 - 绑定到 DTB 中 `chosen.console` 指向的设备，在 boot 结束后打开 UART 会话，并通过 `os_uart_set_listener` 注册接收唤醒监听器驱动 `rx_sem` 与 `poll_notify`（替代原来的 `os_subscription`），底层数据读取改调 `os_uart_read`（替代原来的 `lease`）。
 - 发送失败时，`write` 必须返回实际写出的字节数或错误码，不得假装全部成功。
 
-### 6.8 命名空间
+### 6.8 命名空间与存储双轨边界
 
 - 强类型设备只能出现在 `/dev/typed/` 下。
 - fs 侧守卫简化为：禁止 VFS 在 `/dev/typed` 下注册任何节点。删除逐路径的双向重叠检查和 `boot.c` 对 fs 私有头的引用。
+- 存储设备严格按物理介质划分为两条正交轨道：无内部 FTL 的裸 Flash（如 `W25Qxx`）归属 `OS_FAMILY_MTD`；自带内部 FTL 的托管块介质（SD/microSD/eMMC）直走 `OS_FAMILY_BLOCK`（底层共享 `CONFIG_OS_SDMMC` 协议核）。对于声明了非空 `vfs_path`（如 `/dev/sd0`，严禁使用 `/dev/typed` 前缀）的 `OS_FAMILY_BLOCK` 实例，由 `nuttx/drivers/typed/block/block_vfs.c` 调用上游既有 `register_blockdriver` / `unregister_blockdriver` 导出标准块设备节点供 `fs/fat` 挂载，`nuttx/fs/` 自身保持零改动，且强类型 `os_block_open` 与 VFS 挂载会话在族层严格互斥。
 - 可选：在 `/dev/typed` 注册一个只读伪目录，让 `ls /dev/typed` 列出别名、物理设备及其状态。
 
 ### 6.9 多主控、多内存域与 Cache Line 安全契约（`dma.h`）

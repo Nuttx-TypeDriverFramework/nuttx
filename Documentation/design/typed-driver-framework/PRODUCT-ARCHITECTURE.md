@@ -154,12 +154,12 @@ flowchart TB
 2. **类型由编译器检查，全面消除裸 `void*`**。驱动用 `OS_DRIVER(sym, cfg_type, probe)` 定义，配置类型名固定为 `<sym>_config_t`；字节缓冲统一用 `uint8_t *`，后端与事件监听器统一用侵入式基类结构体指针（配合 `OS_CONTAINER_OF`）；DTB 解码表用 `offsetof`/`sizeof` 对照真实头文件生成。
 3. **驱动收录**。主板文件中声明的设备所需的驱动自动编入固件，`AlsoSupport` 只列预留驱动；驱动对应的 CSConfig 符号只由 `board.cs` 推导，在 menuconfig 中只读。驱动与 Provider 是链接期对象，设备与驱动的绑定通过 Host 生成的驱动表完成；Provider 由对象指针引用，没有注册表和魔数 ID。DMA 是与时钟、引脚、中断并列的资源。
 4. **别名**。对齐 Linux 设备树的 `aliases` 与 `chosen`：应用面向的名字和外设族在编译期固定；指向哪个物理设备由 DTB 决定。主板上的别名对所有板子都是必需的，缺失或其设备 probe 失败则启动失败；可选别名缺失时打开返回 `OS_NOT_FOUND`。
-5. **执行与会话模型**。常规读写采用同步阻塞、带截止时间、可跨任务中止，串口接收直接拷入用户 `buf`；同时提供零后台线程的轻量侵入式底层事件回调（供上层任务发信号量或 `/dev/console` 唤醒使用）；删除重型异步请求、16KB 事件环和框架后台线程。点对点外设（如 UART）单会话独占，共享主控总线（如 SPI、I2C）天然支持多从机多会话并发与事务级互斥仲裁。
+5. **执行、会话与存储双轨模型**。常规读写采用同步阻塞、带截止时间、可跨任务中止，串口接收直接拷入用户 `buf`；同时提供零后台线程的轻量侵入式底层事件回调（供上层任务发信号量或 `/dev/console` 唤醒使用）；删除重型异步请求、16KB 事件环和框架后台线程。点对点外设（如 UART）单会话独占，共享主控总线（如 SPI、I2C）天然支持多从机多会话并发与事务级互斥仲裁。存储设备按物理介质分层双轨演进：无内部 FTL 的裸 NOR/NAND Flash（如 `W25Qxx`）归属 `OS_FAMILY_MTD`（`<nuttx/typed/mtd.h>`）；自带内部 FTL 的托管块介质（SD/microSD/eMMC）直走第 5 外设族 `OS_FAMILY_BLOCK`（`<nuttx/typed/block.h>`，底层共享芯片无关协议核 `CONFIG_OS_SDMMC` `<nuttx/typed/backend/sdmmc.h>`），并在族层统一仲裁强类型 `os_block` 裸块会话与可选 NuttX VFS 块设备挂载会话的互斥与 FIFO 扇区串行化。
 6. **句柄**。所有对外句柄都是带代际号的值类型，旧句柄必定被拒绝。
 7. **全可缓存内存、内核全托管 DMA 与 `Poll / Irq / Dma` 三态传输契约（[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**。全片保持标准可缓存内存布局，**不在链接脚本中强制划分 Non-Cacheable 专区**，统一通过 32B Cache Line 独占对齐与显式 D-Cache `Clean` / `Invalidate` 保证一致性；传输模式（`Poll` 线程态开中断轮询、`Irq` 硬件中断、`Dma` 总线搬运）**一律在 `board.cs` 设备树中静态声明**（流式外设支持收发独立选择），应用层 `open / send / read / transfer` 保持硬件无关，严禁在应用 API 中暴露轮询/中断切换开关。`Dma` 模式下由内核外设族层全权托管可达性、对齐检查与 `_Alignas(cache_line)` Bounce 兜底（主控外设极短微包允许自动借道 `Poll` 快径），数据面在显式禁 Bounce 时严禁静默降级；选用 `Poll`（尤其是异步 `UART RX Poll`）时须向开发者明确披露无后台蓄水池与等待期占用当前线程 CPU 的物理边界。
 8. **配置归属**。设备级参数（波特率、接收模式、缓冲区大小、是否使用 DMA）写在 `board.cs` 的设备声明上，随 DTB 下发；内核软件配置属于 CSConfig。设备树只向 CSConfig 推导客观物理事实（`ARCH_*`、`*_HAVE_*`、频率、Flash/RAM 边界）和驱动符号，绝不锁死编译 ABI、勘误开关或硬件单元启用策略。
-9. **静态内存**。框架与外设族不使用堆；所有池的大小由固件级声明中的容量上限决定。
-10. **单一驱动框架**。全系统只有强类型驱动框架；上游旧的物理驱动框架及其示例由 `convert.py` 剔除。除 `/dev/console` 适配器外，不提供任何 POSIX 字符设备形式的硬件访问，也不提供 poll/select 式的多路等待。
+9. **静态内存与跨族池隔离**。框架与外设族不使用堆；所有池的大小由固件级声明中的容量上限决定，静态存储池通过 `os_storage_pool_desc.family`（`<nuttx/typed/platform.h>`）按外设族正交隔离，杜绝跨族切片混用或对齐污染。
+10. **单一驱动框架**。全系统只有强类型驱动框架；上游旧的物理驱动框架及其示例由 `convert.py` 剔除。除 `/dev/console` 字符终端适配器及 `OS_FAMILY_BLOCK` 为对接标准文件系统（如 `fs/fat`）按 `vfs_path` 可选导出的标准块设备节点（如 `/dev/sd0`）外，不提供任何 POSIX 字符设备 `ioctl` 形式的硬件外设访问，也不提供 poll/select 式的多路等待。
 
 ---
 
@@ -172,6 +172,7 @@ flowchart TB
 | 启动挂接 | 框架统一提供的 `board_late_initialize()`（位于 `drivers/typed/platform/boot.c`） | 执行标准化启动流水线 `os_platform_boot_late`（`memory_init` → `os_platform_boot_partition` → `os_console_late_initialize` → `early_retire` → 可选弱钩子 `os_board_late_hook`） |
 | 命名空间守卫 | `fs/inode/fs_typed_namespace.*` 及 `fs_inodereserve.c` 中的一处调用 | 禁止 VFS 在 `/dev/typed` 下注册节点 |
 | 控制台注册 | `drivers/drivers_initialize.c` 中的一处调用 | 注册 `/dev/console` 适配器 |
+| VFS 块设备桥接 | `drivers/typed/block/block_vfs.c` 调用上游既有 `register_blockdriver` / `unregister_blockdriver` | 将配置了非空 `vfs_path`（如 `/dev/sd0`）的 `OS_FAMILY_BLOCK` 设备桥接至标准文件系统（如 `fs/fat`），`nuttx/fs/` 自身保持零改动 |
 | 芯片启动 | 芯片包中的 `__start()` | 上游公共 ARMv7-M 向量表与 `start()` 保持不变 |
 
 ---

@@ -18,6 +18,7 @@ CODE_DIRS = [
     REPO_ROOT / "nuttx" / "tools" / "CSConfig",
     REPO_ROOT / "modules",
     REPO_ROOT / "apps" / "testing" / "typed_uart_test",
+    REPO_ROOT / "apps" / "testing" / "typed_sdmmc_test",
 ]
 
 FORBIDDEN_ACTIVE_V1_SYMBOLS = {
@@ -66,9 +67,11 @@ def build_code_index() -> set[str]:
         {
             "OS_ALIAS_DEBUG",
             "OS_ALIAS_MODBUS",
+            "OS_ALIAS_SDCARD",
             "OS_ALIAS_STORAGE",
             "g_os_alias_debug",
             "g_os_alias_modbus",
+            "g_os_alias_sdcard",
             "g_os_alias_storage",
             "OS_FIRMWARE_FINGERPRINT_HEX",
             "OS_FIRMWARE_FINGERPRINT_BYTES",
@@ -109,7 +112,7 @@ def should_check_symbol(token: str) -> str | None:
             return parts[-1]
 
     # C / C# identifier prefixes we own
-    if re.fullmatch(r"(?:os_[a-z0-9_]+|OS_[A-Z0-9_]+|stm32h7_[a-z0-9_]+|STM32H7_[A-Z0-9_]+|w25qxx_[a-z0-9_]+|W25QXX(?:_[A-Z0-9_]+)?|(?:Ics|Stm32H7|W25qxx|Uart|Spi|Mtd|Board|DerivedBoard|Firmware|PlatformDtb|Fdt|CValue)[A-Za-z0-9_]*)", s):
+    if re.fullmatch(r"(?:os_[a-z0-9_]+|OS_[A-Z0-9_]+|stm32h7_[a-z0-9_]+|STM32H7_[A-Z0-9_]+|w25qxx_[a-z0-9_]+|W25QXX(?:_[A-Z0-9_]+)?|(?:Ics|Stm32H7|W25qxx|Uart|Spi|Mtd|Block|Sdmmc|NuttXFamily|Board|DerivedBoard|Firmware|PlatformDtb|Fdt|CValue)[A-Za-z0-9_]*)", s):
         return s
 
     return None

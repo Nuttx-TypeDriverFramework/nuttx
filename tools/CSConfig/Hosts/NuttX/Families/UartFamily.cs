@@ -1,4 +1,4 @@
-using System.Numerics;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using CSConfig.Hardware;
 
@@ -9,7 +9,10 @@ public sealed record FamilyStoragePool(
     CType ElementType,
     uint Count,
     uint Align = 0,
-    string? MemoryDomain = null);
+    string? MemoryDomain = null,
+    bool IsDevicePool = false,
+    string? FamilyName = null,
+    string? CFamilyEnumMacro = null);
 
 public sealed record FamilyDmaCaps(
     TransportMode TxMode = TransportMode.Irq,
@@ -60,6 +63,12 @@ public sealed record FamilyDmaCaps(
 public interface IFamilyPackage
 {
     FamilyRef Family { get; }
+
+    string CFamilyEnumMacro { get; }
+
+    string? FingerprintCapTag { get; }
+
+    string? DescribeDevice(IDeviceNode node);
 
     IReadOnlyDictionary<string, uint> AggregateUsage(IEnumerable<IDeviceNode> devices);
 
@@ -194,6 +203,21 @@ public sealed class UartFamily : IFamilyPackage
 
     public FamilyRef Family => Ref;
 
+    public string CFamilyEnumMacro => "OS_FAMILY_UART";
+
+    public string? FingerprintCapTag => null;
+
+    public string? DescribeDevice(IDeviceNode node) => node switch
+    {
+        UartNodeBase uart when !uart.IsRxEnabled =>
+            string.Create(CultureInfo.InvariantCulture, $"{uart.Line.Baudrate} bps, TX:{uart.TxTransport}, RX:Disabled"),
+        UartNodeBase uart when uart.TxTransport == uart.RxTransport =>
+            string.Create(CultureInfo.InvariantCulture, $"{uart.Line.Baudrate} bps, {uart.RxMode.Kind}, {uart.TxTransport}"),
+        UartNodeBase uart =>
+            string.Create(CultureInfo.InvariantCulture, $"{uart.Line.Baudrate} bps, {uart.RxMode.Kind}, TX:{uart.TxTransport}/RX:{uart.RxTransport}"),
+        _ => null
+    };
+
     public static UartLineConfig Line(
         uint baudrate,
         UartParity parity = UartParity.None,
@@ -248,7 +272,7 @@ public sealed class UartFamily : IFamilyPackage
 
         foreach (var device in devices)
         {
-            if (device.Family != Ref)
+            if (!IsUartFamily(device.Family))
                 continue;
 
             checked { count++; }
@@ -284,7 +308,7 @@ public sealed class UartFamily : IFamilyPackage
 
         foreach (var support in alsoSupport)
         {
-            if (support.Driver.Family != Ref)
+            if (!IsUartFamily(support.Driver.Family))
                 continue;
 
             checked { minDevices += support.MaxDevices; }
@@ -306,7 +330,7 @@ public sealed class UartFamily : IFamilyPackage
 
         foreach (var cap in explicitCapacities)
         {
-            if (cap.Family != Ref || cap.Limits is null)
+            if (!IsUartFamily(cap.Family) || cap.Limits is null)
                 continue;
 
             var src = cap.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
@@ -409,10 +433,17 @@ public sealed class UartFamily : IFamilyPackage
 
         var pools = new List<FamilyStoragePool>();
         uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (maxDevices > 0u)
-        {
-            pools.Add(new FamilyStoragePool("g_os_uart_devs", Ref.DeviceType, maxDevices));
-        }
+        if (maxDevices == 0u)
+            return pools;
+
+        var devType = devices.FirstOrDefault(d => IsUartFamily(d.Family))?.Family.DeviceType ?? Ref.DeviceType;
+        pools.Add(new FamilyStoragePool(
+            Symbol: "g_os_uart_devs",
+            ElementType: devType,
+            Count: maxDevices,
+            IsDevicePool: true,
+            FamilyName: Ref.Name,
+            CFamilyEnumMacro: CFamilyEnumMacro));
 
         uint maxRxBytes = firmwareCapacity.GetValueOrDefault(RxBytesBudgetKey, 0u);
         if (maxRxBytes > 0u)
@@ -422,36 +453,30 @@ public sealed class UartFamily : IFamilyPackage
                 ElementType: U8Type,
                 Count: maxRxBytes,
                 Align: 64u,
-                MemoryDomain: null));
+                MemoryDomain: null,
+                IsDevicePool: false,
+                FamilyName: Ref.Name,
+                CFamilyEnumMacro: CFamilyEnumMacro));
         }
 
-        uint extraPoolIdx = 0u;
-        foreach (var device in devices)
-        {
-            if (device.Family != Ref)
-                continue;
-
-            foreach (var storage in device.Storage)
-            {
-                if (storage.Bytes == 0u || string.IsNullOrWhiteSpace(storage.MemoryDomain))
-                    continue;
-
-                extraPoolIdx++;
-                string sym = extraPoolIdx == 1u ? "g_os_uart_storage" : $"g_os_uart_storage_{extraPoolIdx}";
-                pools.Add(new FamilyStoragePool(
-                    Symbol: sym,
-                    ElementType: U8Type,
-                    Count: storage.Bytes,
-                    Align: Math.Max(UartRx.CacheLineBytes, storage.Align),
-                    MemoryDomain: storage.MemoryDomain.Trim()));
-            }
-        }
+        EmitterHelpers.AppendMergedNamedDomainPools(
+            pools,
+            devices,
+            IsUartFamily,
+            baseSymbol: "g_os_uart_storage",
+            elementType: U8Type,
+            minPoolAlign: UartRx.CacheLineBytes,
+            familyName: Ref.Name,
+            cFamilyEnumMacro: CFamilyEnumMacro);
 
         return pools;
     }
+
+    internal static bool IsUartFamily(FamilyRef? f) =>
+        f is not null && string.Equals(f.Name, "uart", StringComparison.OrdinalIgnoreCase);
 }
 
-public abstract class UartNodeBase : IDeviceNode
+public abstract class UartNodeBase : IDeviceNode, IDmaTransportNode
 {
     private static readonly CType LineStructType = new("os_uart_line", "<nuttx/typed/uart.h>");
     private StorageRequest? rxRingStorage;
@@ -492,6 +517,8 @@ public abstract class UartNodeBase : IDeviceNode
     public TransportMode TxTransport { get; }
     public TransportMode RxTransport { get; }
     public bool IsRxEnabled => RxMode.Kind != UartRxKind.Disabled;
+    public bool UsesDmaTransport =>
+        TxTransport == TransportMode.Dma || (IsRxEnabled && RxTransport == TransportMode.Dma);
     public uint EffectiveRxRingBytes => (!IsRxEnabled || RxTransport == TransportMode.Poll) ? 0u : RxMode.RingBytes;
 
     protected virtual IChip? Chip => null;
@@ -686,10 +713,14 @@ public abstract class UartNodeBase : IDeviceNode
                 }
                 else
                 {
+                    string devLabel = $"UART '{Name}'";
                     uint rxMid = RxDmaMasterId.Value;
-                    ValidateDirectionMaster(ctx, "RX", rxMid, RxDmaAlignBytes);
+                    FamilyDmaValidation.ValidateDirectionMaster(ctx, Source, devLabel, "RX", Driver, MemoryWindows, rxMid, RxDmaAlignBytes);
                     if (EffectiveRxRingBytes > 0u && rxMid < 64u)
-                        ValidateRxRingReachability(ctx, rxMid);
+                    {
+                        FamilyDmaValidation.ValidateBufferPoolReachability(
+                            ctx, Source, devLabel, "RX ring", Chip, MemoryWindows, RxRingMemoryDomain, 1UL << (int)rxMid, $"RX DMA master ID {rxMid}");
+                    }
                 }
             }
             else if (RxDmaMasterId is not null)
@@ -708,86 +739,13 @@ public abstract class UartNodeBase : IDeviceNode
             }
             else
             {
-                ValidateDirectionMaster(ctx, "TX", TxDmaMasterId.Value, TxDmaAlignBytes);
+                FamilyDmaValidation.ValidateDirectionMaster(ctx, Source, $"UART '{Name}'", "TX", Driver, MemoryWindows, TxDmaMasterId.Value, TxDmaAlignBytes);
             }
         }
         else if (TxDmaMasterId is not null)
         {
             ctx.Error(Source, "OSCFG_CONFIG_MISSING",
                 $"UART '{Name}' TX uses TransportMode.{TxTransport} and must not bind a TX DMA channel.");
-        }
-    }
-
-    private void ValidateRxRingReachability(ValidationContext ctx, uint rxMasterId)
-    {
-        var windows = MemoryWindows;
-        if (windows.Count == 0)
-            return;
-
-        ulong bit = 1UL << (int)rxMasterId;
-        if (!string.IsNullOrWhiteSpace(RxRingMemoryDomain))
-        {
-            string domain = RxRingMemoryDomain.Trim();
-            var win = windows.FirstOrDefault(w => string.Equals(w.Name.Trim(), domain, StringComparison.OrdinalIgnoreCase));
-            if (win is null)
-            {
-                ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                    $"UART '{Name}' RX ring memory domain '{domain}' was not found in chip/board memory windows.");
-            }
-            else if ((win.Access & MemoryAccess.ReadWrite) != MemoryAccess.ReadWrite || (win.MasterMask & bit) == 0UL)
-            {
-                ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                    $"UART '{Name}' RX DMA master ID {rxMasterId} cannot reach RX ring memory domain '{win.Name}'.");
-            }
-            return;
-        }
-
-        if (Chip?.Identity.TryGetValue("ram_base", out string? ramBaseText) == true &&
-            EmitterHelpers.TryParseUInt64(ramBaseText, out ulong ramBase))
-        {
-            var ramWin = windows.FirstOrDefault(w =>
-                ramBase >= w.CpuBase && w.Size > 0UL && (ramBase - w.CpuBase) < w.Size);
-            if (ramWin is not null && (ramWin.MasterMask & bit) == 0UL)
-            {
-                ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                    $"UART '{Name}' RX DMA master ID {rxMasterId} cannot reach default RAM window '{ramWin.Name}' (0x{ramWin.CpuBase:x8}).");
-            }
-        }
-    }
-
-    private void ValidateDirectionMaster(ValidationContext ctx, string dirLabel, uint masterId, ushort alignBytes)
-    {
-        if (alignBytes == 0 || !BitOperations.IsPow2((uint)alignBytes))
-        {
-            ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                $"UART '{Name}' {dirLabel} DMA alignment ({alignBytes}) must be a non-zero power of two.");
-        }
-
-        if (masterId >= 64u)
-        {
-            ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                $"UART '{Name}' {dirLabel} DMA master ID ({masterId}) must be in range 0..63.");
-            return;
-        }
-
-        ulong bit = 1UL << (int)masterId;
-        if (Driver.SupportedMasterMask != 0UL && (Driver.SupportedMasterMask & bit) == 0UL)
-        {
-            ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                $"UART '{Name}' {dirLabel} DMA master ID {masterId} is not supported by driver '{Driver.Symbol}' (SupportedMasterMask=0x{Driver.SupportedMasterMask:X}).");
-        }
-
-        var windows = MemoryWindows;
-        if (windows.Count > 0)
-        {
-            bool hasReachableRw = windows.Any(w =>
-                (w.Access & MemoryAccess.ReadWrite) == MemoryAccess.ReadWrite &&
-                (w.MasterMask & bit) != 0UL);
-            if (!hasReachableRw)
-            {
-                ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                    $"UART '{Name}' {dirLabel} DMA master ID {masterId} cannot reach any read-write memory window on chip.");
-            }
         }
     }
 

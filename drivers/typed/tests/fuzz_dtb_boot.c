@@ -1,6 +1,9 @@
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
+#include <nuttx/typed/backend/block.h>
+#include <nuttx/typed/backend/block_storage.h>
 #include <nuttx/typed/backend/uart.h>
 #include <nuttx/typed/backend/uart_storage.h>
+#include <nuttx/typed/block.h>
 #include <nuttx/typed/dma.h>
 #include <nuttx/typed/driver.h>
 #include <nuttx/typed/platform.h>
@@ -163,8 +166,20 @@ static const os_dtb_field_desc g_fz_ufam_f[] =
     g_fz_dma_caps_f, 8u, sizeof(os_family_dma_caps), 0u }
 };
 
+static const os_dtb_field_desc g_fz_bfam_f[] =
+{
+  { "vfs_path", OS_DTB_FIELD_STR, offsetof(os_block_family_config_t, vfs_path), sizeof(const char *), NULL, 0u, 0u, 0u },
+  { "bounce_buf", OS_DTB_FIELD_REF_STORAGE, offsetof(os_block_family_config_t, bounce_buf), sizeof(uint8_t *), NULL, 0u, 0u, 0u },
+  { "bounce_bytes", OS_DTB_FIELD_U32, offsetof(os_block_family_config_t, bounce_bytes), 4u, NULL, 0u, 0u, 0u },
+  { "max_hz", OS_DTB_FIELD_U32, offsetof(os_block_family_config_t, max_hz), 4u, NULL, 0u, 0u, 0u },
+  { "dma", OS_DTB_FIELD_STRUCT, offsetof(os_block_family_config_t, dma), sizeof(os_family_dma_caps),
+    g_fz_dma_caps_f, 8u, sizeof(os_family_dma_caps), 0u }
+};
+
 static _Alignas(32) uint8_t g_fz_pool[1024];
+static _Alignas(64) uint8_t g_fz_bpool[4096];
 static os_uart_dev g_fz_udevs[4];
+static os_block_dev g_fz_bdevs[2];
 static os_device_desc g_fz_devs[8];
 static os_resource g_fz_res[32];
 static _Alignas(8) uint8_t g_fz_arena[8192];
@@ -176,20 +191,25 @@ static const os_memory_window g_fz_wins[] =
 
 static const os_storage_pool_desc g_fz_spools[] =
 {
-  { "g_fz_pool", "D2_SRAM1", g_fz_pool, sizeof(g_fz_pool), 32u, 0x0Cu }
+  { "g_fz_pool", "D2_SRAM1", g_fz_pool, sizeof(g_fz_pool), 32u, 0x0Cu, OS_FAMILY_NONE },
+  { "g_fz_bpool", "D2_SRAM1", g_fz_bpool, sizeof(g_fz_bpool), 64u, 0x0Cu, OS_FAMILY_BLOCK }
 };
 
 static const os_family_entry g_fz_fams[] =
 {
   { OS_FAMILY_UART, sizeof(os_uart_family_config_t), _Alignof(os_uart_family_config_t),
     g_fz_ufam_f, 7u, (uint8_t *)g_fz_udevs, sizeof(os_uart_dev), 4u },
+  { OS_FAMILY_BLOCK, sizeof(os_block_family_config_t), _Alignof(os_block_family_config_t),
+    g_fz_bfam_f, 5u, (uint8_t *)g_fz_bdevs, sizeof(os_block_dev), 2u },
   { OS_FAMILY_SPI, 0u, 1u, NULL, 0u, NULL, 0u, 0u }
 };
 
 static const os_driver_entry g_fz_drvs[] =
 {
   { "st,stm32h7-uart", &g_fz_drv, g_fz_drv_f, 4u },
+  { "st,stm32h7-sdmmc", &g_fz_drv, g_fz_drv_f, 4u },
   { "test,uart", &g_fz_drv, g_fz_drv_f, 4u },
+  { "test,block", &g_fz_drv, g_fz_drv_f, 4u },
   { "test,bus", &g_fz_drv, g_fz_drv_f, 4u }
 };
 
@@ -203,7 +223,8 @@ static const os_provider_entry g_fz_provs[] =
 static os_alias_entry g_fz_aliases[] =
 {
   { "debug", OS_FAMILY_UART, true, NULL },
-  { "modbus", OS_FAMILY_UART, true, NULL }
+  { "modbus", OS_FAMILY_UART, true, NULL },
+  { "sdcard", OS_FAMILY_BLOCK, true, NULL }
 };
 
 static const uint8_t k_fz_fp[OS_DTB_FINGERPRINT_BYTES] =
@@ -217,13 +238,13 @@ static const uint8_t k_fz_fp[OS_DTB_FINGERPRINT_BYTES] =
 static const os_platform_boot_desc g_fz_boot_desc =
 {
   .drivers = g_fz_drvs,
-  .driver_count = 3u,
+  .driver_count = 5u,
   .providers = g_fz_provs,
   .provider_count = 3u,
   .families = g_fz_fams,
-  .family_count = 2u,
+  .family_count = 3u,
   .storage_pools = g_fz_spools,
-  .storage_pool_count = 1u,
+  .storage_pool_count = 2u,
   .memory_windows = g_fz_wins,
   .memory_window_count = 1u,
   .devices = g_fz_devs,
@@ -233,7 +254,7 @@ static const os_platform_boot_desc g_fz_boot_desc =
   .config_arena = g_fz_arena,
   .config_arena_bytes = sizeof(g_fz_arena),
   .aliases = g_fz_aliases,
-  .alias_count = 2u,
+  .alias_count = 3u,
   .system_clock_hz = UINT64_C(550000000),
   .default_dtb = NULL,
   .default_dtb_size = 0u,
@@ -458,10 +479,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     }
 
   /* Pass 1: Raw unframed fuzzer bytes (exercises standard FDT header/bounds/CRC checks & partition fallback) */
+  os_uart_family_reset();
+  os_block_family_reset();
   (void)os_dtb_valid(data, (uint32_t)size, k_fz_fp);
   (void)os_dtb_check(data, (uint32_t)size, k_fz_fp, &bflags);
   (void)os_platform_boot(data, (uint32_t)size, &g_fz_boot_desc);
 
+  os_uart_family_reset();
+  os_block_family_reset();
   part_desc = g_fz_boot_desc;
   part_desc.default_dtb = default_dtb;
   part_desc.default_dtb_size = default_dtb_len;
@@ -481,7 +506,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
           framed, sizeof(framed));
       if (total > 0u)
         {
+          os_uart_family_reset();
+          os_block_family_reset();
           (void)os_platform_boot(framed, total, &g_fz_boot_desc);
+          os_uart_family_reset();
+          os_block_family_reset();
           (void)os_platform_boot_late(framed, total, &part_desc);
         }
     }

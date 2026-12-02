@@ -70,17 +70,26 @@ try
             throw new Exception("FdtDecoder did not decode chosen.console.");
         var aliasProps = rootNode.GetProperty("nodes").GetProperty("aliases").GetProperty("properties");
         if (aliasProps.GetProperty("debug").GetProperty("value").GetString() != "uart0" ||
-            aliasProps.GetProperty("modbus").GetProperty("value").GetString() != "uart1")
-            throw new Exception("FdtDecoder did not decode aliases.");
+            aliasProps.GetProperty("modbus").GetProperty("value").GetString() != "uart1" ||
+            aliasProps.GetProperty("sdcard").GetProperty("value").GetString() != "sd0")
+            throw new Exception("FdtDecoder did not decode aliases (debug, modbus, sdcard).");
         var devicesNode = rootNode.GetProperty("nodes").GetProperty("devices");
-        if (devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() != 2)
-            throw new Exception("FdtDecoder did not decode 2 UART device nodes.");
+        if (devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() != 3)
+            throw new Exception("FdtDecoder did not decode 3 device nodes (uart0, uart1, sd0).");
         var uart0 = devicesNode.GetProperty("nodes").GetProperty("uart0");
         var uart0Dma = uart0.GetProperty("nodes").GetProperty("family-config").GetProperty("nodes").GetProperty("dma").GetProperty("properties");
         if (uart0.GetProperty("properties").GetProperty("compatible").GetProperty("value").GetString() != "st,stm32h7-uart" ||
             uart0Dma.GetProperty("rx_mode").GetProperty("value").GetUInt32() != (uint)TransportMode.Dma ||
             uart0Dma.GetProperty("tx_mode").GetProperty("value").GetUInt32() != (uint)TransportMode.Dma)
             throw new Exception("FdtDecoder did not decode uart0 compatible/family-config/dma.");
+        var sd0 = devicesNode.GetProperty("nodes").GetProperty("sd0");
+        var sd0FamProps = sd0.GetProperty("nodes").GetProperty("family-config").GetProperty("properties");
+        if (sd0.GetProperty("properties").GetProperty("compatible").GetProperty("value").GetString() != "st,stm32h7-sdmmc" ||
+            sd0.GetProperty("properties").GetProperty("family").GetProperty("value").GetString() != "block" ||
+            sd0FamProps.GetProperty("vfs_path").GetProperty("value").GetString() != "/dev/sd0" ||
+            sd0FamProps.GetProperty("bounce_bytes").GetProperty("value").GetUInt32() != 4096u ||
+            sd0FamProps.GetProperty("max_hz").GetProperty("value").GetUInt32() != 50_000_000u)
+            throw new Exception("FdtDecoder did not decode sd0 compatible/family-config.");
 
         var memWinsNode = rootNode.GetProperty("nodes").GetProperty("memory-windows");
         var memWinNames = memWinsNode.GetProperty("nodes").EnumerateObject()
@@ -98,13 +107,18 @@ try
         !typedFwMainCheck.Contains("RCC_PERIPHCLK_SPI4", StringComparison.Ordinal) ||
         !typedFwMainCheck.Contains("DMA_REQUEST_SPI4_RX", StringComparison.Ordinal) ||
         !typedFwMainCheck.Contains("SPI4_IRQn", StringComparison.Ordinal) ||
+        !typedFwMainCheck.Contains("SDMMC2_BASE", StringComparison.Ordinal) ||
+        !typedFwMainCheck.Contains("SDMMC2_IRQn", StringComparison.Ordinal) ||
+        !typedFwMainCheck.Contains("g_os_block_devs[1u]", StringComparison.Ordinal) ||
+        !typedFwMainCheck.Contains("g_os_block_bounce_pool[4096u]", StringComparison.Ordinal) ||
         !typedFwMainCheck.Contains("g_os_uart_rx_pool[1024u]", StringComparison.Ordinal))
-        throw new Exception("typed_firmware.c missing AlsoSupport/DerivedBoard SPI4 CIdent _Static_asserts or g_os_uart_rx_pool[1024u].");
+        throw new Exception("typed_firmware.c missing SPI4/SDMMC2 CIdent _Static_asserts or static pools.");
 
     string devicesHeader = File.ReadAllText(Path.Combine(boot, "devices.h"));
     if (!devicesHeader.Contains("OS_ALIAS_DEBUG (&g_os_alias_debug)", StringComparison.Ordinal) ||
-        !devicesHeader.Contains("OS_ALIAS_MODBUS (&g_os_alias_modbus)", StringComparison.Ordinal))
-        throw new Exception("devices.h did not declare expected OS_ALIAS_DEBUG/OS_ALIAS_MODBUS symbols.");
+        !devicesHeader.Contains("OS_ALIAS_MODBUS (&g_os_alias_modbus)", StringComparison.Ordinal) ||
+        !devicesHeader.Contains("OS_ALIAS_SDCARD (&g_os_alias_sdcard)", StringComparison.Ordinal))
+        throw new Exception("devices.h did not declare expected OS_ALIAS_DEBUG/OS_ALIAS_MODBUS/OS_ALIAS_SDCARD symbols.");
 
     string layoutLd = File.ReadAllText(Path.Combine(boot, "firmware_layout.ld"));
     if (!layoutLd.Contains("__os_dtb_start", StringComparison.Ordinal) ||

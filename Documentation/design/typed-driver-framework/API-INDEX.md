@@ -7,6 +7,7 @@
 
 | Include Path | Role |
 |---|---|
+| `<nuttx/typed/block.h>` | Managed block storage session API (`os_block`, `os_block_get_info`, `os_block_read`, `os_block_write`, `os_block_sync`, `os_block_trim`, `os_block_abort`, `os_block_listener`). |
 | `<nuttx/typed/console.h>` | Early-to-late `/dev/console` handoff lifecycle hooks. |
 | `<nuttx/typed/dma.h>` | Multi-master memory topology, D-Cache maintenance hooks (`clean`/`invalidate`/`clean_invalidate`), `os_transport_mode` (`Poll`/`Irq`/`Dma`), `os_family_dma_caps`, Cache-Line-aligned bounce pools, circular RX helpers, and segmented `os_dma_stream` API. |
 | `<nuttx/typed/driver.h>` | Typed driver descriptor and `OS_DRIVER` / `OS_DRIVER_DECLARE` registration macros. |
@@ -16,12 +17,33 @@
 | `<nuttx/typed/spi.h>` | Multi-slave SPI bus session API with per-transaction bus arbitration and `keep_cs_active` sequences. |
 | `<nuttx/typed/types.h>` | Status codes, error domains, init levels, deadlines, and intrusive container recovery. |
 | `<nuttx/typed/uart.h>` | Point-to-point exclusive UART session API (`open -> send / read -> close`), single kernel RX ring, `os_uart_listener`, and diagnostics. |
+| `<nuttx/typed/backend/block.h>` | Intrusive `os_block_backend` contract, `os_block_family_config_t` (`vfs_path`, sector bounce slice, `os_family_dma_caps`), and media event notification helpers. |
 | `<nuttx/typed/backend/mtd.h>` | Intrusive `os_mtd_backend` contract for flash/storage device drivers. |
+| `<nuttx/typed/backend/sdmmc.h>` | Chip-independent SD v2.0 / eMMC v4.51/v5.1 protocol core (`os_sdmmc_slot`, `os_sdmmc_cmd`, `os_sdmmc_bus_config`, `os_sdmmc_slot_caps`, `os_sdmmc_hc_backend_ops`, ISR callbacks). |
 | `<nuttx/typed/backend/spi.h>` | Intrusive `os_spi_backend` contract with split `xfer_poll`/`xfer_irq`/`xfer_dma` primitive slots, `OS_SPI_POLL_FASTPATH_BYTES`, and ISR completion callback. |
+| `<nuttx/typed/backend/sync.h>` | Kernel/backend semaphore deadline helpers (`os_typed_sem_wait_deadline`, `os_typed_sem_drain`, restricted to kernel families/protocols and SoC drivers). |
 | `<nuttx/typed/backend/uart.h>` | Intrusive `os_uart_backend` contract with split `tx_poll`/`tx_irq`/`tx_dma` and `rx_poll`/`rx_start_irq`/`rx_start_dma` primitive slots plus ISR callbacks. |
+| `<nuttx/typed/backend/block_storage.h>` | Static storage definition `os_block_dev` (restricted to generated `typed_firmware.c` and block family runtime). |
 | `<nuttx/typed/backend/mtd_storage.h>` | Static storage definition `os_mtd_dev` (restricted to generated `typed_firmware.c` and MTD family runtime). |
 | `<nuttx/typed/backend/spi_storage.h>` | Static storage definition `os_spi_dev` (restricted to generated `typed_firmware.c` and SPI family runtime). |
 | `<nuttx/typed/backend/uart_storage.h>` | Static storage definition `os_uart_dev` (restricted to generated `typed_firmware.c` and UART family runtime). |
+
+## `<nuttx/typed/block.h>`
+
+Managed block storage session API (`os_block`, `os_block_get_info`, `os_block_read`, `os_block_write`, `os_block_sync`, `os_block_trim`, `os_block_abort`, `os_block_listener`).
+
+- **Types**: `os_block`, `os_block_alias`, `os_block_media_kind`, `os_block_flags`, `os_block_info`, `os_block_event_mask`, `os_block_listener`
+- **Functions**:
+  - `os_block_open(const os_block_alias *alias, os_block *out)`
+  - `os_block_open_path(const char *path, os_block *out)`
+  - `os_block_close(os_block blk, os_deadline deadline)`
+  - `os_block_get_info(os_block blk, os_block_info *out)`
+  - `os_block_read(os_block blk, uint64_t start_lba, uint8_t *buf, uint32_t sector_count, os_deadline deadline)`
+  - `os_block_write(os_block blk, uint64_t start_lba, const uint8_t *buf, uint32_t sector_count, os_deadline deadline)`
+  - `os_block_sync(os_block blk, os_deadline deadline)`
+  - `os_block_trim(os_block blk, uint64_t start_lba, uint64_t sector_count, os_deadline deadline)`
+  - `os_block_abort(os_block blk)`
+  - `os_block_set_listener(os_block blk, os_block_listener *listener, uint32_t event_mask)`
 
 ## `<nuttx/typed/console.h>`
 
@@ -172,6 +194,16 @@ Point-to-point exclusive UART session API (`open -> send / read -> close`), sing
   - `os_uart_abort(os_uart uart)`
   - `os_uart_get_state(os_uart uart, os_uart_state *out)`
 
+## `<nuttx/typed/backend/block.h>`
+
+Intrusive `os_block_backend` contract, `os_block_family_config_t` (`vfs_path`, sector bounce slice, `os_family_dma_caps`), and media event notification helpers.
+
+- **Types**: `os_block_family_config_t`, `os_block_port`, `os_block_backend`, `os_block_backend_ops`
+- **Functions**:
+  - `os_block_backend_register(const os_device_desc *dev, os_block_backend *hw)`
+  - `os_block_backend_notify_event(os_block_port *port, uint32_t events)`
+  - `os_block_family_reset(void)`
+
 ## `<nuttx/typed/backend/mtd.h>`
 
 Intrusive `os_mtd_backend` contract for flash/storage device drivers.
@@ -180,6 +212,18 @@ Intrusive `os_mtd_backend` contract for flash/storage device drivers.
 - **Functions**:
   - `os_mtd_backend_register(const os_device_desc *dev, os_mtd_backend *hw)`
   - `os_mtd_family_reset(void)`
+
+## `<nuttx/typed/backend/sdmmc.h>`
+
+Chip-independent SD v2.0 / eMMC v4.51/v5.1 protocol core (`os_sdmmc_slot`, `os_sdmmc_cmd`, `os_sdmmc_bus_config`, `os_sdmmc_slot_caps`, `os_sdmmc_hc_backend_ops`, ISR callbacks).
+
+- **Types**: `os_sdmmc_bus_width`, `os_sdmmc_timing`, `os_sdmmc_media_policy`, `os_sdmmc_resp_kind`, `os_sdmmc_cmd_flags`, `os_sdmmc_cmd`, `os_sdmmc_bus_config`, `os_sdmmc_slot_caps`, `os_sdmmc_slot`, `os_sdmmc_hc_backend`, `os_sdmmc_hc_backend_ops`
+- **Macros**: `OS_SDMMC_SECTOR_BYTES`
+- **Functions**:
+  - `os_sdmmc_slot_init(os_sdmmc_slot *slot, const os_device_desc *dev, os_sdmmc_hc_backend *hc, const os_sdmmc_slot_caps *caps)`
+  - `os_sdmmc_hc_notify_xfer_done(os_sdmmc_slot *slot, os_result status)`
+  - `os_sdmmc_hc_notify_card_detect(os_sdmmc_slot *slot, bool inserted)`
+  - `os_sdmmc_reset_all(void)`
 
 ## `<nuttx/typed/backend/spi.h>`
 
@@ -191,6 +235,14 @@ Intrusive `os_spi_backend` contract with split `xfer_poll`/`xfer_irq`/`xfer_dma`
   - `os_spi_backend_register(const os_device_desc *dev, os_spi_backend *hw)`
   - `os_spi_backend_transfer_done(os_spi_bus *bus, os_result status)`
   - `os_spi_family_reset(void)`
+
+## `<nuttx/typed/backend/sync.h>`
+
+Kernel/backend semaphore deadline helpers (`os_typed_sem_wait_deadline`, `os_typed_sem_drain`, restricted to kernel families/protocols and SoC drivers).
+
+- **Functions**:
+  - `os_typed_sem_wait_deadline(sem_t *sem, os_deadline deadline, uint8_t domain)`
+  - `os_typed_sem_drain(sem_t *sem)`
 
 ## `<nuttx/typed/backend/uart.h>`
 
@@ -206,6 +258,12 @@ Intrusive `os_uart_backend` contract with split `tx_poll`/`tx_irq`/`tx_dma` and 
   - `os_uart_backend_tx_done(os_uart_port *port)`
   - `os_uart_backend_tx_error(os_uart_port *port, uint32_t sent_bytes)`
   - `os_uart_family_reset(void)`
+
+## `<nuttx/typed/backend/block_storage.h>`
+
+Static storage definition `os_block_dev` (restricted to generated `typed_firmware.c` and block family runtime).
+
+- **Types**: `struct os_block_port`, `os_block_dev`
 
 ## `<nuttx/typed/backend/mtd_storage.h>`
 

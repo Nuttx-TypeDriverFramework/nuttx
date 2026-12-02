@@ -1,8 +1,11 @@
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 #include <drivers/typed/core/internal.h>
 
+#include <nuttx/typed/backend/block.h>
+#include <nuttx/typed/backend/block_storage.h>
 #include <nuttx/typed/backend/uart.h>
 #include <nuttx/typed/backend/uart_storage.h>
+#include <nuttx/typed/block.h>
 #include <nuttx/typed/dma.h>
 #include <nuttx/typed/driver.h>
 #include <nuttx/typed/platform.h>
@@ -89,6 +92,12 @@ struct mock_uart_hw_cfg
   const struct mock_dma_cfg *rx_dma;
 };
 
+struct mock_block_hw_cfg
+{
+  uintptr_t reg_base;
+  uint8_t bus_width;
+};
+
 static int g_clk_active_count;
 static int g_pin_active_count;
 static int g_dma_active_count;
@@ -98,10 +107,13 @@ static uint32_t g_probe_order[8];
 static uint32_t g_probe_count;
 static bool g_fail_uart_probe;
 static bool g_fail_child_probe;
+static bool g_fail_block_probe;
 static struct mock_bus_hw_cfg g_captured_bus_cfg;
 static struct mock_child_hw_cfg g_captured_child_cfg;
 static struct mock_uart_hw_cfg g_captured_uart_cfg;
 static struct mock_dma_cfg g_captured_uart_dma;
+static struct mock_block_hw_cfg g_captured_block_cfg;
+static const os_device_desc *g_captured_block_dev;
 
 typedef enum lifecycle_event
 {
@@ -441,6 +453,157 @@ static os_result probe_uart(const os_device_desc *dev, const struct mock_uart_hw
 }
 OS_DRIVER(g_mock_uart_drv, struct mock_uart_hw_cfg, probe_uart);
 
+static os_result noop_block_open(os_block_backend *hw,
+                                 os_deadline deadline,
+                                 uint32_t *out_media_gen)
+{
+  os_result res;
+  (void)hw;
+  (void)deadline;
+  if (g_captured_block_dev != NULL)
+    {
+      res = os_device_clock_enable(g_captured_block_dev);
+      if (res.code != OS_OK)
+        {
+          return res;
+        }
+      res = os_device_irq_enable(g_captured_block_dev);
+      if (res.code != OS_OK)
+        {
+          os_device_clock_disable(g_captured_block_dev);
+          return res;
+        }
+    }
+  if (out_media_gen != NULL)
+    {
+      *out_media_gen = 1u;
+    }
+  return OS_RESULT_OK;
+}
+static void noop_block_close(os_block_backend *hw)
+{
+  (void)hw;
+  if (g_captured_block_dev != NULL)
+    {
+      os_device_irq_disable(g_captured_block_dev);
+      os_device_clock_disable(g_captured_block_dev);
+    }
+}
+static void noop_block_abort(os_block_backend *hw)
+{
+  (void)hw;
+}
+static os_result noop_block_probe_media(os_block_backend *hw,
+                                        bool *out_present,
+                                        bool *out_read_only,
+                                        uint32_t *out_media_gen)
+{
+  (void)hw;
+  *out_present = true;
+  *out_read_only = false;
+  *out_media_gen = 1u;
+  return OS_RESULT_OK;
+}
+static os_result noop_block_get_info(os_block_backend *hw, os_block_info *out)
+{
+  (void)hw;
+  memset(out, 0, sizeof(*out));
+  out->sector_count = 65536u;
+  out->sector_bytes = 512u;
+  out->optimal_io_sectors = 8u;
+  out->bus_hz = 50000000u;
+  out->media_generation = 1u;
+  out->flags = OS_BLOCK_FLAG_REMOVABLE | OS_BLOCK_FLAG_MEDIA_PRESENT |
+               OS_BLOCK_FLAG_SUPPORTS_TRIM;
+  out->media_kind = OS_BLOCK_MEDIA_SDHC;
+  out->bus_width = 4u;
+  out->manufacturer_id = 0x03u;
+  memcpy(out->product_name, "SL16G", 6u);
+  return OS_RESULT_OK;
+}
+static os_result noop_block_read(os_block_backend *hw,
+                                 uint64_t start_lba,
+                                 uint8_t *buf,
+                                 uint32_t sector_count,
+                                 os_deadline deadline)
+{
+  (void)hw;
+  (void)start_lba;
+  (void)deadline;
+  memset(buf, 0x5Au, (size_t)sector_count * 512u);
+  return OS_RESULT_OK;
+}
+static os_result noop_block_write(os_block_backend *hw,
+                                  uint64_t start_lba,
+                                  const uint8_t *buf,
+                                  uint32_t sector_count,
+                                  os_deadline deadline)
+{
+  (void)hw;
+  (void)start_lba;
+  (void)buf;
+  (void)sector_count;
+  (void)deadline;
+  return OS_RESULT_OK;
+}
+static os_result noop_block_sync(os_block_backend *hw, os_deadline deadline)
+{
+  (void)hw;
+  (void)deadline;
+  return OS_RESULT_OK;
+}
+static os_result noop_block_trim(os_block_backend *hw,
+                                 uint64_t start_lba,
+                                 uint64_t sector_count,
+                                 os_deadline deadline)
+{
+  (void)hw;
+  (void)start_lba;
+  (void)sector_count;
+  (void)deadline;
+  return OS_RESULT_OK;
+}
+
+static const os_block_backend_ops g_noop_block_ops =
+{
+  .open = noop_block_open,
+  .close = noop_block_close,
+  .abort = noop_block_abort,
+  .probe_media = noop_block_probe_media,
+  .get_info = noop_block_get_info,
+  .read = noop_block_read,
+  .write = noop_block_write,
+  .sync = noop_block_sync,
+  .trim = noop_block_trim
+};
+
+static os_block_backend g_noop_block_hw = { .ops = &g_noop_block_ops };
+
+static os_result probe_block(const os_device_desc *dev, const struct mock_block_hw_cfg *cfg)
+{
+  if (g_trace_lifecycle && !g_memory_windows_active)
+    {
+      return (os_result){ OS_INVALID_CONTEXT, OS_DOMAIN_MEMORY, 0u, 0u };
+    }
+  if (g_fail_block_probe)
+    {
+      return (os_result){ OS_IO_ERROR, OS_DOMAIN_STORAGE, 0u, 0u };
+    }
+  g_captured_block_cfg = *cfg;
+  g_captured_block_dev = dev;
+  if (os_block_backend_register(dev, &g_noop_block_hw) == NULL)
+    {
+      g_captured_block_dev = NULL;
+      return (os_result){ OS_INVALID_ARGUMENT, OS_DOMAIN_STORAGE, 0u, 0u };
+    }
+  if (g_probe_count < 8u)
+    {
+      g_probe_order[g_probe_count++] = 4u;
+    }
+  return OS_RESULT_OK;
+}
+OS_DRIVER(g_mock_block_drv, struct mock_block_hw_cfg, probe_block);
+
 /* Static decode tables */
 static const os_dtb_field_desc g_clk_fields[] =
 {
@@ -531,10 +694,29 @@ static const os_dtb_field_desc g_uart_fam_fields[] =
     g_family_dma_caps_fields, 8u, sizeof(os_family_dma_caps), 0u }
 };
 
+static const os_dtb_field_desc g_block_hw_fields[] =
+{
+  { "reg_base", OS_DTB_FIELD_UINTPTR, offsetof(struct mock_block_hw_cfg, reg_base), sizeof(uintptr_t), NULL, 0u, 0u, 0u },
+  { "bus_width", OS_DTB_FIELD_U8, offsetof(struct mock_block_hw_cfg, bus_width), sizeof(uint8_t), NULL, 0u, 0u, 0u }
+};
+
+static const os_dtb_field_desc g_block_fam_fields[] =
+{
+  { "vfs_path", OS_DTB_FIELD_STR, offsetof(os_block_family_config_t, vfs_path), sizeof(const char *), NULL, 0u, 0u, 0u },
+  { "bounce_buf", OS_DTB_FIELD_REF_STORAGE, offsetof(os_block_family_config_t, bounce_buf), sizeof(uint8_t *), NULL, 0u, 0u, 0u },
+  { "bounce_bytes", OS_DTB_FIELD_U32, offsetof(os_block_family_config_t, bounce_bytes), sizeof(uint32_t), NULL, 0u, 0u, 0u },
+  { "max_hz", OS_DTB_FIELD_U32, offsetof(os_block_family_config_t, max_hz), sizeof(uint32_t), NULL, 0u, 0u, 0u },
+  { "dma", OS_DTB_FIELD_STRUCT, offsetof(os_block_family_config_t, dma), sizeof(os_family_dma_caps),
+    g_family_dma_caps_fields, 8u, sizeof(os_family_dma_caps), 0u }
+};
+
 static _Alignas(32) uint8_t g_test_d2_pool[512];
+static _Alignas(64) uint8_t g_test_uart_only_pool[8192];
+static _Alignas(64) uint8_t g_test_block_bounce_pool[4096];
 static os_uart_dev g_test_uart_devs[2];
-static os_device_desc g_test_devices[4];
-static os_resource g_test_resources[16];
+static os_block_dev g_test_block_devs[2];
+static os_device_desc g_test_devices[6];
+static os_resource g_test_resources[24];
 static _Alignas(8) uint8_t g_test_arena[4096];
 
 static const os_memory_window g_test_windows[] =
@@ -559,7 +741,26 @@ static const os_storage_pool_desc g_test_storage_pools[] =
     .buffer = g_test_d2_pool,
     .bytes = sizeof(g_test_d2_pool),
     .align = 32u,
-    .master_mask = 0x0Cu
+    .master_mask = 0x0Cu,
+    .family = OS_FAMILY_NONE
+  },
+  {
+    .name = "g_test_uart_only_pool",
+    .memory_domain = "D2_SRAM1",
+    .buffer = g_test_uart_only_pool,
+    .bytes = sizeof(g_test_uart_only_pool),
+    .align = 64u,
+    .master_mask = 0x0Cu,
+    .family = OS_FAMILY_UART
+  },
+  {
+    .name = "g_test_block_bounce_pool",
+    .memory_domain = "D2_SRAM1",
+    .buffer = g_test_block_bounce_pool,
+    .bytes = sizeof(g_test_block_bounce_pool),
+    .align = 64u,
+    .master_mask = 0x0Cu,
+    .family = OS_FAMILY_BLOCK
   }
 };
 
@@ -573,6 +774,16 @@ static const os_family_entry g_test_families[] =
     .family_field_count = 7u,
     .dev_pool = (uint8_t *)g_test_uart_devs,
     .dev_stride = sizeof(os_uart_dev),
+    .dev_capacity = 2u
+  },
+  {
+    .family = OS_FAMILY_BLOCK,
+    .family_config_size = sizeof(os_block_family_config_t),
+    .family_config_align = _Alignof(os_block_family_config_t),
+    .family_fields = g_block_fam_fields,
+    .family_field_count = 5u,
+    .dev_pool = (uint8_t *)g_test_block_devs,
+    .dev_stride = sizeof(os_block_dev),
     .dev_capacity = 2u
   },
   {
@@ -601,7 +812,8 @@ static const os_driver_entry g_test_drivers[] =
 {
   { "test,bus", &g_mock_bus_drv, g_bus_hw_fields, 4u },
   { "test,child", &g_mock_child_drv, g_child_hw_fields, 4u },
-  { "test,uart", &g_mock_uart_drv, g_uart_hw_fields, 2u }
+  { "test,uart", &g_mock_uart_drv, g_uart_hw_fields, 2u },
+  { "test,block", &g_mock_block_drv, g_block_hw_fields, 2u }
 };
 
 static const os_provider_entry g_test_providers[] =
@@ -616,7 +828,8 @@ static os_alias_entry g_test_aliases[] =
 {
   { "debug", OS_FAMILY_UART, false, NULL },
   { "storage", OS_FAMILY_MTD, true, NULL },
-  { "optional_uart", OS_FAMILY_UART, true, NULL }
+  { "optional_uart", OS_FAMILY_UART, true, NULL },
+  { "sdcard", OS_FAMILY_BLOCK, true, NULL }
 };
 
 static const uint8_t k_test_fp[OS_DTB_FINGERPRINT_BYTES] =
@@ -812,7 +1025,15 @@ typedef struct dtb_mut_opts
   bool non_uart_console;
   bool tx_only_uart;
   uint32_t storage_bytes;
+  uint32_t uart_rx_ring_bytes;
   uint32_t extra_devices;
+  bool include_sd0;
+  bool mismatch_sdcard_family;
+  bool sd0_zero_bounce;
+  const char *sd0_vfs_path;
+  uint32_t sd0_bounce_slice_bytes;
+  uint32_t sd0_bounce_cfg_bytes;
+  uint32_t sd0_max_hz;
 } dtb_mut_opts;
 
 static uint32_t g_last_crc_off;
@@ -821,7 +1042,7 @@ static uint32_t g_last_fp_off;
 static uint32_t build_test_dtb(const dtb_mut_opts *opt, uint8_t *out, size_t cap)
 {
   fdt_buf fb;
-  uint32_t dev_count = 3u + opt->extra_devices;
+  uint32_t dev_count = 3u + (opt->include_sd0 ? 1u : 0u) + opt->extra_devices;
   uint32_t e;
 
   memset(&fb, 0, sizeof(fb));
@@ -873,6 +1094,10 @@ static uint32_t build_test_dtb(const dtb_mut_opts *opt, uint8_t *out, size_t cap
       fb_prop_str(&fb, "debug", opt->mismatch_debug_family ? "spi0" : "uart0");
     }
   fb_prop_str(&fb, "storage", "flash0");
+  if (opt->include_sd0 || opt->mismatch_sdcard_family)
+    {
+      fb_prop_str(&fb, "sdcard", opt->mismatch_sdcard_family ? "spi0" : "sd0");
+    }
   fb_end(&fb);
 
   fb_begin(&fb, "providers");
@@ -1036,13 +1261,14 @@ static uint32_t build_test_dtb(const dtb_mut_opts *opt, uint8_t *out, size_t cap
     }
   else
     {
+      uint32_t rx_bytes = opt->uart_rx_ring_bytes > 0u ? opt->uart_rx_ring_bytes : 128u;
       fb_begin(&fb, "rx_ring");
       fb_prop_str(&fb, "storage-name", "uart0_rx_ring");
-      fb_prop_u32(&fb, "bytes", 128u);
+      fb_prop_u32(&fb, "bytes", rx_bytes);
       fb_prop_u32(&fb, "align", 32u);
       fb_prop_str(&fb, "memory-domain", "D2_SRAM1");
       fb_end(&fb);
-      fb_prop_u32(&fb, "rx_ring_bytes", 128u);
+      fb_prop_u32(&fb, "rx_ring_bytes", rx_bytes);
     }
   fb_prop_u32(&fb, "rx_mode", opt->tx_only_uart ? OS_UART_RX_DISABLED : OS_UART_RX_RAW);
   fb_prop_u32(&fb, "delimiter", OS_UART_DELIMITER_NONE);
@@ -1066,6 +1292,93 @@ static uint32_t build_test_dtb(const dtb_mut_opts *opt, uint8_t *out, size_t cap
   fb_end(&fb);
   fb_end(&fb);
   fb_end(&fb);
+
+  /* Optional Device 3: sd0 (stage 30, OS_FAMILY_BLOCK, IDMA + 64B-aligned bounce slice) */
+  if (opt->include_sd0)
+    {
+      const char *vfs_path = opt->sd0_vfs_path != NULL ? opt->sd0_vfs_path : "/dev/sd0";
+      uint32_t b_slice = opt->sd0_bounce_slice_bytes > 0u ? opt->sd0_bounce_slice_bytes : 4096u;
+      uint32_t b_cfg = opt->sd0_bounce_cfg_bytes > 0u ? opt->sd0_bounce_cfg_bytes : b_slice;
+      uint32_t max_hz = opt->sd0_max_hz > 0u ? opt->sd0_max_hz : 50000000u;
+      if (opt->sd0_max_hz == UINT32_MAX)
+        {
+          max_hz = 0u;
+        }
+
+      fb_begin(&fb, "sd0");
+      fb_prop_u32(&fb, "phandle", 13u);
+      fb_prop_str(&fb, "compatible", "test,block");
+      fb_prop_str(&fb, "family", "block");
+      fb_prop_u32(&fb, "init-level", OS_INIT_LEVEL_BUS);
+      fb_begin(&fb, "resources");
+      fb_prop_u32(&fb, "count", 3u);
+      fb_begin(&fb, "item-0");
+      fb_prop_u32(&fb, "provider", 1u);
+      fb_prop_u32(&fb, "kind", OS_RESOURCE_CLOCK);
+      fb_begin(&fb, "config");
+      fb_prop_u32(&fb, "clk_id", 22u);
+      fb_prop_u64(&fb, "rate_hz", UINT64_C(200000000));
+      fb_end(&fb);
+      fb_end(&fb);
+      fb_begin(&fb, "item-1");
+      fb_prop_u32(&fb, "provider", 2u);
+      fb_prop_u32(&fb, "kind", OS_RESOURCE_PIN);
+      fb_begin(&fb, "config");
+      fb_begin(&fb, "entries");
+      fb_prop_u32(&fb, "count", 1u);
+      fb_begin(&fb, "item-0");
+      fb_prop_u64(&fb, "port_base", UINT64_C(0x58020C00));
+      fb_prop_u32(&fb, "pin_num", 6u);
+      fb_prop_u32(&fb, "af", 11u);
+      fb_end(&fb);
+      fb_end(&fb);
+      fb_prop_u32(&fb, "entry_count", 1u);
+      fb_end(&fb);
+      fb_end(&fb);
+      fb_begin(&fb, "item-2");
+      fb_prop_u32(&fb, "provider", 3u);
+      fb_prop_u32(&fb, "kind", OS_RESOURCE_IRQ);
+      fb_begin(&fb, "config");
+      fb_prop_u32(&fb, "irqn", 124u);
+      fb_prop_u32(&fb, "prio", 8u);
+      fb_end(&fb);
+      fb_end(&fb);
+      fb_end(&fb);
+      fb_begin(&fb, "family-config");
+      fb_prop_str(&fb, "vfs_path", vfs_path);
+      if (opt->sd0_zero_bounce)
+        {
+          fb_prop_empty(&fb, "bounce_buf");
+          fb_prop_u32(&fb, "bounce_bytes", 0u);
+        }
+      else
+        {
+          fb_begin(&fb, "bounce_buf");
+          fb_prop_str(&fb, "storage-name", "sd0_bounce");
+          fb_prop_u32(&fb, "bytes", b_slice);
+          fb_prop_u32(&fb, "align", 64u);
+          fb_prop_str(&fb, "memory-domain", "D2_SRAM1");
+          fb_end(&fb);
+          fb_prop_u32(&fb, "bounce_bytes", b_cfg);
+        }
+      fb_prop_u32(&fb, "max_hz", max_hz);
+      fb_begin(&fb, "dma");
+      fb_prop_u32(&fb, "tx_mode", OS_TRANSPORT_DMA);
+      fb_prop_u32(&fb, "tx_master_id", 3u);
+      fb_prop_u32(&fb, "tx_align_bytes", 4u);
+      fb_prop_u32(&fb, "tx_max_step_bytes", 0x01FFFE00u);
+      fb_prop_u32(&fb, "rx_mode", OS_TRANSPORT_DMA);
+      fb_prop_u32(&fb, "rx_master_id", 3u);
+      fb_prop_u32(&fb, "rx_align_bytes", 4u);
+      fb_prop_u32(&fb, "rx_max_step_bytes", 0x01FFFE00u);
+      fb_end(&fb);
+      fb_end(&fb);
+      fb_begin(&fb, "hw-config");
+      fb_prop_u64(&fb, "reg_base", UINT64_C(0x48022400));
+      fb_prop_u32(&fb, "bus_width", 4u);
+      fb_end(&fb);
+      fb_end(&fb);
+    }
 
   for (e = 0u; e < opt->extra_devices; e++)
     {
@@ -1105,23 +1418,23 @@ static os_platform_boot_desc make_boot_desc(const uint8_t *default_dtb, uint32_t
   os_platform_boot_desc bd;
   memset(&bd, 0, sizeof(bd));
   bd.drivers = g_test_drivers;
-  bd.driver_count = 3u;
+  bd.driver_count = 4u;
   bd.providers = g_test_providers;
   bd.provider_count = 4u;
   bd.families = g_test_families;
-  bd.family_count = 3u;
+  bd.family_count = 4u;
   bd.storage_pools = g_test_storage_pools;
-  bd.storage_pool_count = 1u;
+  bd.storage_pool_count = 3u;
   bd.memory_windows = g_test_windows;
   bd.memory_window_count = 1u;
   bd.devices = g_test_devices;
   bd.device_capacity = 4u;
   bd.resource_pool = g_test_resources;
-  bd.resource_capacity = 16u;
+  bd.resource_capacity = 24u;
   bd.config_arena = g_test_arena;
   bd.config_arena_bytes = sizeof(g_test_arena);
   bd.aliases = g_test_aliases;
-  bd.alias_count = 3u;
+  bd.alias_count = 4u;
   bd.system_clock_hz = UINT64_C(550000000);
   bd.default_dtb = default_dtb;
   bd.default_dtb_size = default_sz;
@@ -1132,6 +1445,7 @@ static os_platform_boot_desc make_boot_desc(const uint8_t *default_dtb, uint32_t
 static void reset_counters(void)
 {
   os_uart_family_reset();
+  os_block_family_reset();
   g_stage0_early_held = g_stage0_early_claim_simulated;
   g_emergency_console_alive = g_stage0_early_claim_simulated;
   g_clk_active_count = g_stage0_early_claim_simulated ? 1 : 0;
@@ -1142,10 +1456,13 @@ static void reset_counters(void)
   g_probe_count = 0u;
   g_fail_uart_probe = false;
   g_fail_child_probe = false;
+  g_fail_block_probe = false;
   memset(&g_captured_bus_cfg, 0, sizeof(g_captured_bus_cfg));
   memset(&g_captured_child_cfg, 0, sizeof(g_captured_child_cfg));
   memset(&g_captured_uart_cfg, 0, sizeof(g_captured_uart_cfg));
   memset(&g_captured_uart_dma, 0, sizeof(g_captured_uart_dma));
+  memset(&g_captured_block_cfg, 0, sizeof(g_captured_block_cfg));
+  g_captured_block_dev = NULL;
   memset(g_lifecycle_events, 0, sizeof(g_lifecycle_events));
   g_lifecycle_count = 0u;
   g_memory_windows_active = false;
@@ -1442,7 +1759,7 @@ int main(void)
   /* 2i. Out-of-bounds field offset in decode table */
   {
     os_dtb_field_desc bad_field = g_bus_hw_fields[0];
-    os_driver_entry bad_drv_entries[3];
+    os_driver_entry bad_drv_entries[4];
     os_platform_boot_desc bad_bd = bd;
     bad_field.offset = (uint16_t)(sizeof(struct mock_bus_hw_cfg) + 8u);
     memcpy(bad_drv_entries, g_test_drivers, sizeof(g_test_drivers));
@@ -1868,7 +2185,174 @@ int main(void)
     os_platform_set_console_boot_clock_hold(false);
   }
 
+  /* 4. OS_FAMILY_BLOCK ("block") roundtrip, vfs_path validation & [B3-R1a] orthogonal storage pool isolation */
+  {
+    uint32_t blk_len;
+    os_platform_boot_desc blk_bd;
+    const os_device_desc *bdev;
+    const os_block_family_config_t *bfc;
+    os_block blk_h = { 0u };
+    os_block_info binfo;
+    const char *const bad_vfs_paths[] =
+    {
+      "sd0",
+      "/dev/typed",
+      "/dev/typed/sd0",
+      "/dev/sd0/",
+      "/dev/../sd0",
+      "/dev//sd0"
+    };
+    size_t vi;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.include_sd0 = true;
+    blk_len = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+    TEST_CHECK(blk_len > 40u);
+
+    blk_bd = make_boot_desc(mut_dtb, blk_len);
+    blk_bd.device_capacity = 5u;
+
+    /* 4a. Happy-path OS_FAMILY_BLOCK decode, probe, VFS node, session-parked Clock/IRQ & alias/open */
+    reset_counters();
+    TEST_CHECK(os_platform_boot(mut_dtb, blk_len, &blk_bd).code == OS_OK);
+    TEST_CHECK(os_platform_device_count() == 4u);
+    TEST_CHECK(g_probe_count == 4u);
+    /* Stage 30 (spi0=1, uart0=3, sd0=4) probed strictly before Stage 40 child (flash0=2) */
+    TEST_CHECK(g_probe_order[3] == 2u);
+    /* Session-parked Clock & IRQ gated off after probe; spi0 + sd0 pins remain applied */
+    TEST_CHECK(g_clk_active_count == 0);
+    TEST_CHECK(g_irq_active_count == 0);
+    TEST_CHECK(g_dma_active_count == 0);
+    TEST_CHECK(g_pin_active_count == 2);
+
+    bdev = os_platform_find_by_name("sd0");
+    TEST_CHECK(bdev != NULL && bdev->family == OS_FAMILY_BLOCK);
+    TEST_CHECK(bdev->state == OS_DEVICE_STATE_READY);
+    TEST_CHECK(g_captured_block_cfg.reg_base == (uintptr_t)0x48022400u);
+    TEST_CHECK(g_captured_block_cfg.bus_width == 4u);
+
+    bfc = (const os_block_family_config_t *)(uintptr_t)bdev->family_config;
+    TEST_CHECK(bfc != NULL);
+    TEST_CHECK(bfc->vfs_path != NULL && strcmp(bfc->vfs_path, "/dev/sd0") == 0);
+    /* Allocated from OS_FAMILY_BLOCK pool (skipping OS_FAMILY_UART 8192B pool!) */
+    TEST_CHECK(bfc->bounce_buf == g_test_block_bounce_pool);
+    TEST_CHECK(bfc->bounce_bytes == 4096u);
+    TEST_CHECK(bfc->max_hz == 50000000u);
+    TEST_CHECK(bfc->dma.tx_mode == OS_TRANSPORT_DMA);
+    TEST_CHECK(bfc->dma.tx_master_id == 3u);
+    TEST_CHECK(bfc->dma.tx_align_bytes == 4u);
+    TEST_CHECK(bfc->dma.tx_max_step_bytes == 0x01FFFE00u);
+
+    TEST_CHECK(os_platform_resolve_alias("sdcard", false, OS_FAMILY_BLOCK, &resolved).code == OS_OK);
+    TEST_CHECK(resolved == bdev);
+    TEST_CHECK(os_platform_resolve_path("/dev/typed/sdcard", OS_FAMILY_BLOCK, &resolved).code == OS_OK);
+    TEST_CHECK(resolved == bdev);
+
+    TEST_CHECK(os_block_open_path("/dev/typed/sdcard", &blk_h).code == OS_OK);
+    /* Opening block session activates sd0 Clock (+1) and IRQ (+1) */
+    TEST_CHECK(g_clk_active_count == 1);
+    TEST_CHECK(g_irq_active_count == 1);
+    memset(&binfo, 0, sizeof(binfo));
+    TEST_CHECK(os_block_get_info(blk_h, &binfo).code == OS_OK);
+    TEST_CHECK(binfo.sector_count == 65536u && binfo.sector_bytes == 512u);
+    TEST_CHECK(os_block_close(blk_h, OS_DEADLINE_MS(200)).code == OS_OK);
+    TEST_CHECK(g_clk_active_count == 0);
+    TEST_CHECK(g_irq_active_count == 0);
+
+    /* Empty vfs_path ("") + zero bounce_buf (empty prop) also boots & registers cleanly */
+    memset(&opts, 0, sizeof(opts));
+    opts.include_sd0 = true;
+    opts.sd0_vfs_path = "";
+    opts.sd0_zero_bounce = true;
+    blk_len = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+    reset_counters();
+    TEST_CHECK(os_platform_boot(mut_dtb, blk_len, &blk_bd).code == OS_OK);
+    bdev = os_platform_find_by_name("sd0");
+    bfc = (const os_block_family_config_t *)(uintptr_t)bdev->family_config;
+    TEST_CHECK(bfc->vfs_path != NULL && bfc->vfs_path[0] == '\0');
+    TEST_CHECK(bfc->bounce_buf == NULL && bfc->bounce_bytes == 0u);
+
+    /* 4b. [B3-R1a] Bidirectional os_storage_pool_desc.family cross-family isolation:
+     *   (i)  OS_FAMILY_BLOCK requesting 4608B (> 4096B block pool) MUST fail OS_NO_MEMORY
+     *        even though OS_FAMILY_UART pool has 8192B free!
+     *   (ii) OS_FAMILY_UART requesting 1024B when only OS_FAMILY_NONE (512B) + OS_FAMILY_BLOCK (4096B)
+     *        pools are present MUST fail OS_NO_MEMORY without stealing from OS_FAMILY_BLOCK!
+     */
+    memset(&opts, 0, sizeof(opts));
+    opts.include_sd0 = true;
+    opts.sd0_bounce_slice_bytes = 4608u;
+    blk_len = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+    reset_counters();
+    TEST_CHECK(os_platform_boot(mut_dtb, blk_len, &blk_bd).code == OS_NO_MEMORY);
+
+    {
+      const os_storage_pool_desc non_uart_pools[2] =
+      {
+        g_test_storage_pools[0], /* OS_FAMILY_NONE: 512B */
+        g_test_storage_pools[2]  /* OS_FAMILY_BLOCK: 4096B */
+      };
+      os_platform_boot_desc iso_bd = blk_bd;
+      iso_bd.storage_pools = non_uart_pools;
+      iso_bd.storage_pool_count = 2u;
+
+      memset(&opts, 0, sizeof(opts));
+      opts.uart_rx_ring_bytes = 1024u;
+      blk_len = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+      reset_counters();
+      TEST_CHECK(os_platform_boot(mut_dtb, blk_len, &iso_bd).code == OS_NO_MEMORY);
+    }
+
+    /* 4c. Malformed block DTB vectors: invalid vfs_path, unaligned bounce_bytes, zero max_hz,
+     *     and mismatched sdcard alias family!
+     */
+    g_test_aliases[3].optional = false; /* Require "sdcard" -> sd0 */
+    for (vi = 0u; vi < sizeof(bad_vfs_paths) / sizeof(bad_vfs_paths[0]); vi++)
+      {
+        memset(&opts, 0, sizeof(opts));
+        opts.include_sd0 = true;
+        opts.sd0_vfs_path = bad_vfs_paths[vi];
+        blk_len = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+        reset_counters();
+        TEST_CHECK(os_platform_boot(mut_dtb, blk_len, &blk_bd).code == OS_DEPENDENCY_FAILED);
+        TEST_CHECK(os_platform_find_by_name("sd0") != NULL);
+        TEST_CHECK(os_platform_find_by_name("sd0")->state == OS_DEVICE_STATE_FAILED);
+        /* Failed sd0 probe must roll back Clock, Pin, and IRQ cleanly */
+        TEST_CHECK(g_clk_active_count == 0);
+        TEST_CHECK(g_irq_active_count == 0);
+        TEST_CHECK(g_pin_active_count == 1); /* Only spi0 pin remains active */
+      }
+
+    /* bounce_bytes not multiple of 512u -> rejected */
+    memset(&opts, 0, sizeof(opts));
+    opts.include_sd0 = true;
+    opts.sd0_bounce_slice_bytes = 1024u;
+    opts.sd0_bounce_cfg_bytes = 500u;
+    blk_len = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+    reset_counters();
+    TEST_CHECK(os_platform_boot(mut_dtb, blk_len, &blk_bd).code == OS_DEPENDENCY_FAILED);
+    TEST_CHECK(g_clk_active_count == 0 && g_irq_active_count == 0);
+
+    /* max_hz == 0 -> rejected */
+    memset(&opts, 0, sizeof(opts));
+    opts.include_sd0 = true;
+    opts.sd0_max_hz = UINT32_MAX; /* sentinel for 0u */
+    blk_len = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+    reset_counters();
+    TEST_CHECK(os_platform_boot(mut_dtb, blk_len, &blk_bd).code == OS_DEPENDENCY_FAILED);
+    TEST_CHECK(g_clk_active_count == 0 && g_irq_active_count == 0);
+
+    g_test_aliases[3].optional = true;
+
+    /* Mismatched sdcard alias pointing to spi0 ("spi" != "block") -> OS_TYPE_MISMATCH */
+    memset(&opts, 0, sizeof(opts));
+    opts.mismatch_sdcard_family = true;
+    blk_len = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+    reset_counters();
+    TEST_CHECK(os_platform_boot(mut_dtb, blk_len, &blk_bd).code == OS_TYPE_MISMATCH);
+  }
+
   os_uart_family_reset();
+  os_block_family_reset();
   printf("typed_dtb_robustness: PASS\n");
   return 0;
 }

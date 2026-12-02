@@ -39,6 +39,9 @@ foreach (string neutralDir in new[]
             continue;
         string text = File.ReadAllText(csFile);
         Check(!text.Contains("STM32", StringComparison.OrdinalIgnoreCase) &&
+              !text.Contains("SDMMC", StringComparison.OrdinalIgnoreCase) &&
+              !text.Contains("os_block", StringComparison.OrdinalIgnoreCase) &&
+              !text.Contains("os_mtd", StringComparison.OrdinalIgnoreCase) &&
               !text.Contains("UartDeviceNode", StringComparison.Ordinal) &&
               !text.Contains("UartCapacities", StringComparison.Ordinal),
             $"Kernel host tool source {csFile} must remain 100% chip-neutral and peripheral-neutral.");
@@ -59,18 +62,30 @@ foreach (string neutralDir in new[]
           summary.MainBoardName == "ics-stm32h723zg" &&
           summary.ChipName == "STM32H723ZGT6" &&
           summary.ConsoleDevice == "uart0" &&
-          summary.Devices.Count == 2 &&
-          summary.Aliases.Count(a => !a.IsOptional) == 2 &&
+          summary.Devices.Count == 3 &&
+          summary.Aliases.Count(a => !a.IsOptional) == 3 &&
           summary.Aliases.Count(a => a.IsOptional && a.Alias == "storage") == 1 &&
           summary.DerivedBoards.Count == 1 &&
           summary.AlsoSupportedDrivers.Count == 2,
-        "HardwareViewSummary must reflect v2 BoardDefinition devices, aliases, derived board B, and AlsoSupport");
+        "HardwareViewSummary must reflect v2 BoardDefinition devices (uart0, uart1, sd0), aliases, derived board B, and AlsoSupport");
 
     var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, defconfig: baseDefconfig);
+    var realDiags = cfg.Diagnostics.Where(d => !d.Contains("optional C# module mount ", StringComparison.Ordinal)).ToArray();
+    Check(realDiags.Length == 0,
+        $"Expected zero warnings/conflicts loading ics-stm32h723zg:nsh defconfig, got: {string.Join("; ", realDiags)}");
     Check(cfg.Find("OS_UART").Value == "y" &&
           cfg.Find("STM32H7_UART").Value == "y" &&
-          cfg.Find("OS_DMA").Value == "y",
-        "Board device tree must require OS_UART, STM32H7_UART, and OS_DMA");
+          cfg.Find("OS_BLOCK").Value == "y" &&
+          cfg.Find("OS_SDMMC").Value == "y" &&
+          cfg.Find("STM32H7_SDMMC").Value == "y" &&
+          cfg.Find("OS_DMA").Value == "y" &&
+          cfg.Find("FS_FAT").Value == "y" &&
+          cfg.Find("MBR_PARTITION").Value == "y" &&
+          cfg.Find("FSUTILS_MKFATFS").Value == "y" &&
+          cfg.Find("SYSTEM_DD_STACKSIZE").Value == "8192" &&
+          cfg.Find("TESTING_TYPED_SDMMC_TEST").Value == "y" &&
+          cfg.Find("TESTING_TYPED_SDMMC_TEST_STACKSIZE").Value == "8192",
+        "Board device tree and defconfig must require OS_UART, STM32H7_UART, OS_BLOCK, OS_SDMMC, STM32H7_SDMMC, OS_DMA, FS_FAT, MBR_PARTITION, FSUTILS_MKFATFS, SYSTEM_DD_STACKSIZE=8192, and TESTING_TYPED_SDMMC_TEST_STACKSIZE=8192");
     Check(cfg.Find("ARCH_CHIP_STM32H723ZG").Value == "y" && cfg.Find("ARCH_CHIP_STM32H7").Value == "y" &&
         cfg.Find("ARMV7M_SYSTICK").Value == "y" && cfg.Find("TIMER").Value == "y" &&
         cfg.Find("TIMER_ARCH").Value == "y" && cfg.Find("ARM_HAVE_DSP").Value == "y" &&
@@ -273,10 +288,15 @@ foreach (string neutralDir in new[]
         string header = File.ReadAllText(uartHeader);
         Check(header.Contains("#define CONFIG_OS_UART 1") &&
             header.Contains("#define CONFIG_STM32H7_UART 1") &&
+            header.Contains("#define CONFIG_OS_BLOCK 1") &&
+            header.Contains("#define CONFIG_OS_SDMMC 1") &&
+            header.Contains("#define CONFIG_STM32H7_SDMMC 1") &&
             header.Contains("#define CONFIG_OS_DMA 1") &&
             header.Contains("#define CONFIG_OS_CONSOLE 1") &&
             header.Contains("#define CONFIG_INIT_ENTRYPOINT nsh_main") &&
+            header.Contains("#define CONFIG_FS_FAT 1") &&
             header.Contains("#define CONFIG_TESTING_TYPED_UART 1") &&
+            header.Contains("#define CONFIG_TESTING_TYPED_SDMMC_TEST 1") &&
             header.Contains("#undef CONFIG_BOARD_MEMORY_RANGE") &&
             header.Contains("__INCLUDE_NUTTX_CONFIG_H") &&
             cfg.Find("OS_CONSOLE").Editable, "Configuration header export");

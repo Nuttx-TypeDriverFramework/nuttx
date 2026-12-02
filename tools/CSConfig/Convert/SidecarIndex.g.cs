@@ -277,6 +277,7 @@ public static partial class SidecarIndex
         add("apps/testing/sched/smp/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Apps.Testing.Sched.Smp.SmpMenu>.Define);
         add("apps/testing/sched/timerjitter/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Apps.Testing.Sched.Timerjitter.TimerjitterMenu>.Define);
         add("apps/testing/testsuites/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Apps.Testing.Testsuites.TestsuitesMenu>.Define);
+        add("apps/testing/typed_sdmmc_test/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Apps.Testing.TypedSdmmcTest.TypedSdmmcTestMenu>.Define);
         add("apps/testing/typed_uart_test/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Apps.Testing.TypedUartTest.TypedUartTestMenu>.Define);
         add("apps/testing/unity/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Apps.Testing.Unity.UnityMenu>.Define);
         add("apps/tools/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Apps.Tools.ToolsMenu>.Define);
@@ -303,8 +304,10 @@ public static partial class SidecarIndex
         add("nuttx/drivers/pipes/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Pipes.PipesMenu>.Define);
         add("nuttx/drivers/syslog/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Syslog.SyslogMenu>.Define);
         add("nuttx/drivers/typed/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.TypedMenu>.Define);
+        add("nuttx/drivers/typed/block/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Block.BlockMenu>.Define);
         add("nuttx/drivers/typed/console/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Console.ConsoleMenu>.Define);
         add("nuttx/drivers/typed/mtd/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Mtd.MtdMenu>.Define);
+        add("nuttx/drivers/typed/sdmmc/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Sdmmc.SdmmcMenu>.Define);
         add("nuttx/drivers/typed/spi/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Spi.SpiMenu>.Define);
         add("nuttx/drivers/typed/uart/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Uart.UartMenu>.Define);
         add("nuttx/drivers/usrsock/CSConfig.cs", global::CSConfig.Runtime.MenuFactory<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Usrsock.UsrsockMenu>.Define);

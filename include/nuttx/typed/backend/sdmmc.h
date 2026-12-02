@@ -1,0 +1,198 @@
+#ifndef __INCLUDE_NUTTX_TYPED_BACKEND_SDMMC_H
+#define __INCLUDE_NUTTX_TYPED_BACKEND_SDMMC_H
+
+#include <nuttx/typed/backend/block.h>
+#include <nuttx/typed/dma.h>
+#include <nuttx/typed/platform.h>
+#include <nuttx/typed/types.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define OS_SDMMC_SECTOR_BYTES 512u
+
+typedef enum os_sdmmc_bus_width
+{
+  OS_SDMMC_BUS_WIDTH_1B = 1u,
+  OS_SDMMC_BUS_WIDTH_4B = 4u,
+  OS_SDMMC_BUS_WIDTH_8B = 8u
+} os_sdmmc_bus_width;
+
+typedef enum os_sdmmc_timing
+{
+  OS_SDMMC_TIMING_IDENT = 0u,  /* <= 400 kHz 初始化识别速率 */
+  OS_SDMMC_TIMING_DS    = 1u,  /* 25 MHz (SD Default Speed) / 26 MHz (eMMC Legacy) */
+  OS_SDMMC_TIMING_HS    = 2u   /* 50 MHz (SD 3.3V High Speed) / 52 MHz (eMMC HS SDR) */
+} os_sdmmc_timing;
+
+typedef enum os_sdmmc_media_policy
+{
+  OS_SDMMC_MEDIA_AUTO      = 0u,  /* 先试 SD (CMD8+ACMD41)，超时回退 eMMC (CMD1) */
+  OS_SDMMC_MEDIA_SD_ONLY   = 1u,  /* 板载 TF/SD 卡槽专用 */
+  OS_SDMMC_MEDIA_EMMC_ONLY = 2u   /* 板载焊接 eMMC 专用 */
+} os_sdmmc_media_policy;
+
+typedef enum os_sdmmc_resp_kind
+{
+  OS_SDMMC_RESP_NONE = 0u,  /* 无响应 (CMD0) */
+  OS_SDMMC_RESP_R1   = 1u,  /* 48-bit 常规状态响应，硬件校验 CRC7 与命令号 */
+  OS_SDMMC_RESP_R1B  = 2u,  /* 48-bit R1 + D0 忙信号 (CMD6, CMD7, CMD12, CMD38) */
+  OS_SDMMC_RESP_R2   = 3u,  /* 136-bit CID/CSD 长响应，无命令号回显 */
+  OS_SDMMC_RESP_R3   = 4u,  /* 48-bit OCR 响应 (ACMD41, CMD1)，硬件必须忽略 CCRCFAIL */
+  OS_SDMMC_RESP_R6   = 5u,  /* 48-bit SD RCA 发布响应 (CMD3) */
+  OS_SDMMC_RESP_R7   = 6u   /* 48-bit SD 接口电压校验响应 (CMD8 0x1AA) */
+} os_sdmmc_resp_kind;
+
+typedef enum os_sdmmc_cmd_flags
+{
+  OS_SDMMC_CMD_FLAG_NONE       = 0u,
+  OS_SDMMC_CMD_FLAG_DATA_XFER  = 1u << 0, /* 带数据阶段命令（H7 v2 原子置位 CMDTRANS） */
+  OS_SDMMC_CMD_FLAG_ABORT_XFER = 1u << 1  /* 中止传输命令 CMD12（H7 v2 原子置位 CMDSTOP） */
+} os_sdmmc_cmd_flags;
+
+typedef struct os_sdmmc_cmd
+{
+  uint8_t            cmd_index;
+  os_sdmmc_resp_kind resp_kind;
+  uint16_t           flags;
+  uint32_t           arg;
+  uint32_t           resp[4];  /* R1/R3/R6/R7 存于 resp[0]；R2 按大端高至低字存于 resp[0..3] */
+} os_sdmmc_cmd;
+
+typedef struct os_sdmmc_bus_config
+{
+  uint32_t           target_hz;
+  os_sdmmc_bus_width width;
+  os_sdmmc_timing    timing;
+  bool               power_save;     /* 74-clock 阶段必须为 false，正常阶段可置 true */
+  bool               open_drain_cmd; /* eMMC CMD1/CMD2/CMD3 识别阶段置 true，其余置 false */
+} os_sdmmc_bus_config;
+
+typedef struct os_sdmmc_slot_caps
+{
+  os_sdmmc_bus_width    max_bus_width;          /* 硬件布线最大位宽：1、4 或 8 */
+  os_sdmmc_media_policy media_policy;           /* AUTO / SD_ONLY / EMMC_ONLY */
+  uint32_t              max_data_bytes;         /* 单次硬件 DLEN 上限，必须严格为 512B 整数倍（如 H7 为 0x01FFFE00u = 65535u * 512u） */
+  bool                  removable;              /* 是否为可插拔卡槽 */
+  bool                  has_card_detect;        /* 是否具备硬件 CD 检测脚 */
+  bool                  has_write_protect;      /* 是否具备硬件 WP 检测脚 */
+  bool                  supports_1v8_signaling; /* 是否具备外置 1.8V 电平转换器（无则严禁发 S18R/CMD11） */
+} os_sdmmc_slot_caps;
+
+typedef struct os_sdmmc_slot os_sdmmc_slot;
+typedef struct os_sdmmc_hc_backend os_sdmmc_hc_backend;
+
+typedef struct os_sdmmc_hc_backend_ops
+{
+  /* 总线硬件生命周期所有权（[D-3]）：
+   * acquire_bus_hw: 开启 os_device_clock_enable(dev)，非 Poll 模式再调 os_device_irq_enable(dev)（失败回滚关时钟）；
+   * release_bus_hw: 先执行 abort_halt + power_off，再逆序配对 os_device_irq_disable(dev) + os_device_clock_disable(dev)。 */
+  os_result (*acquire_bus_hw)(os_sdmmc_hc_backend *hc);
+  void      (*release_bus_hw)(os_sdmmc_hc_backend *hc);
+
+  os_result (*set_bus)(os_sdmmc_hc_backend *hc,
+                       const os_sdmmc_bus_config *cfg,
+                       uint32_t *out_actual_hz);
+  os_result (*power_up_clocks)(os_sdmmc_hc_backend *hc);
+  void      (*power_off)(os_sdmmc_hc_backend *hc);
+
+  os_result (*get_slot_signals)(os_sdmmc_hc_backend *hc,
+                                bool *out_card_present,
+                                bool *out_write_protected);
+
+  os_result (*exec_cmd)(os_sdmmc_hc_backend *hc,
+                        os_sdmmc_cmd *cmd,
+                        os_deadline deadline,
+                        const volatile bool *abort_flag);
+
+  os_result (*wait_busy)(os_sdmmc_hc_backend *hc,
+                         os_deadline deadline,
+                         const volatile bool *abort_flag);
+
+  /* 三态原子数据命令原语（tx_buf 与 rx_buf 互斥非空，未支持槽位填 NULL） */
+  os_result (*xfer_poll)(os_sdmmc_hc_backend *hc,
+                         os_sdmmc_cmd *cmd,
+                         const uint8_t *tx_buf,
+                         uint8_t *rx_buf,
+                         uint32_t byte_len,
+                         uint8_t block_size_log2,
+                         uint32_t data_timeout_ms,
+                         os_deadline deadline,
+                         const volatile bool *abort_flag);
+
+  os_result (*xfer_irq)(os_sdmmc_hc_backend *hc,
+                        os_sdmmc_cmd *cmd,
+                        const uint8_t *tx_buf,
+                        uint8_t *rx_buf,
+                        uint32_t byte_len,
+                        uint8_t block_size_log2,
+                        uint32_t data_timeout_ms);
+
+  os_result (*xfer_dma)(os_sdmmc_hc_backend *hc,
+                        os_sdmmc_cmd *cmd,
+                        uintptr_t safe_dma_addr,
+                        bool is_rx,
+                        uint32_t byte_len,
+                        uint8_t block_size_log2,
+                        uint32_t data_timeout_ms);
+
+  void      (*abort_halt)(os_sdmmc_hc_backend *hc);
+  void      (*wake_waiters)(os_sdmmc_hc_backend *hc);
+  void      (*deinit_hw)(os_sdmmc_hc_backend *hc);
+} os_sdmmc_hc_backend_ops;
+
+struct os_sdmmc_hc_backend
+{
+  const os_sdmmc_hc_backend_ops *ops;
+};
+
+struct os_sdmmc_slot
+{
+  os_block_backend     block_hw;
+  const os_device_desc *dev;
+  os_block_port        *block_port;
+  os_sdmmc_hc_backend  *hc;
+  os_sdmmc_slot_caps    caps;
+  os_block_info         info;
+  uint32_t              rca;
+  bool                  card_initialized;
+  bool                  high_capacity_lba;  /* true: 扇区寻址 (SDHC/SDXC/eMMC Sector)；false: 字节寻址 (SDSC) */
+  bool                  supports_cmd23;     /* SCR CMD23 位或 eMMC 原生支持 */
+  bool                  emmc_supports_trim; /* EXT_CSD SEC_FEATURE_SUPPORT bit 4 */
+  volatile bool         abort_requested;
+  _Alignas(uintptr_t) uintptr_t sync_storage[32];
+  _Alignas(64) uint8_t  ctrl_scratch[512];  /* 64B 对齐控制面缓冲（SCR 8B / CMD6 64B / EXT_CSD 512B） */
+};
+
+_Static_assert(sizeof(((struct os_sdmmc_slot *)0)->ctrl_scratch) ==
+               OS_SDMMC_SECTOR_BYTES,
+               "os_sdmmc_slot.ctrl_scratch must be exactly 512 bytes");
+_Static_assert(_Alignof(struct os_sdmmc_slot) >= 64u,
+               "os_sdmmc_slot must be at least 64-byte aligned");
+_Static_assert((offsetof(struct os_sdmmc_slot, ctrl_scratch) % 64u) == 0u,
+               "os_sdmmc_slot.ctrl_scratch must be 64-byte aligned");
+_Static_assert(sizeof(((struct os_sdmmc_slot *)0)->sync_storage) ==
+               32u * sizeof(uintptr_t),
+               "os_sdmmc_slot.sync_storage must be 32 uintptr_t words");
+_Static_assert((offsetof(struct os_sdmmc_slot, sync_storage) %
+                _Alignof(uintptr_t)) == 0u,
+               "os_sdmmc_slot.sync_storage must be uintptr_t aligned");
+
+os_result os_sdmmc_slot_init(os_sdmmc_slot *slot,
+                             const os_device_desc *dev,
+                             os_sdmmc_hc_backend *hc,
+                             const os_sdmmc_slot_caps *caps);
+
+void os_sdmmc_hc_notify_xfer_done(os_sdmmc_slot *slot, os_result status);
+void os_sdmmc_hc_notify_card_detect(os_sdmmc_slot *slot, bool inserted);
+void os_sdmmc_reset_all(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* __INCLUDE_NUTTX_TYPED_BACKEND_SDMMC_H */

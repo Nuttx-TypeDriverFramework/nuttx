@@ -1,0 +1,2324 @@
+#include <nuttx/config.h>
+
+#define OS_TYPED_ALLOW_STORAGE_HEADERS 1
+#include <drivers/typed/block/block_internal.h>
+#include <drivers/typed/core/internal.h>
+
+#include <nuttx/typed/platform.h>
+#include <string.h>
+
+#define OS_BLOCK_OPEN_TIMEOUT_MS   2000u
+#define OS_BLOCK_VFS_IO_TIMEOUT_MS 5000u
+
+typedef struct block_io_waiter
+{
+  struct block_io_waiter *next;
+  struct block_io_waiter *wake_next;
+  sem_t sem;
+  bool granted;
+  bool poster_claiming;
+} block_io_waiter;
+
+typedef struct block_sync_priv
+{
+  spinlock_t lock;
+  mutex_t lifecycle_lock;
+  sem_t close_quiesce_sem;
+  sem_t abort_done_sem;
+  block_io_waiter *wait_head;
+  os_block_port *next_port;
+  bool io_locked;
+} block_sync_priv;
+
+_Static_assert(sizeof(os_block) == 4u,
+               "os_block handle must be 4 bytes");
+_Static_assert(sizeof(block_sync_priv) <=
+               sizeof(((struct os_block_port *)0)->sync_storage),
+               "os_block_port.sync_storage too small for block_sync_priv");
+_Static_assert(_Alignof(block_sync_priv) <= _Alignof(uintptr_t),
+               "os_block_port.sync_storage alignment mismatch");
+
+static spinlock_t g_block_list_lock = SP_UNLOCKED;
+static os_block_port *g_block_ports_head;
+static uint16_t g_next_block_slot;
+
+static inline os_result block_res(uint16_t code)
+{
+  return os_typed_res(code, OS_DOMAIN_STORAGE, 0u, 0u);
+}
+
+static inline os_result block_norm_res(os_result res)
+{
+  if (res.code != OS_OK && res.domain == 0u)
+    {
+      res.domain = OS_DOMAIN_STORAGE;
+    }
+
+  return res;
+}
+
+static inline block_sync_priv *port_priv(os_block_port *port)
+{
+  return (block_sync_priv *)(uintptr_t)port->sync_storage;
+}
+
+static inline bool is_port_ready(const os_block_port *port)
+{
+  return port != NULL &&
+         port->initialized &&
+         port->registered &&
+         port->hw != NULL &&
+         port->dev != NULL &&
+         port->dev->state == OS_DEVICE_STATE_READY;
+}
+
+static bool is_valid_vfs_path(const char *path)
+{
+  const char *p;
+
+  if (path == NULL || path[0] == '\0')
+    {
+      return true;
+    }
+
+  if (strncmp(path, "/dev/", 5u) != 0 || path[5] == '\0')
+    {
+      return false;
+    }
+
+  if (strcmp(path, "/dev/typed") == 0 ||
+      strncmp(path, "/dev/typed/", 11u) == 0)
+    {
+      return false;
+    }
+
+  /* Reject empty segments ("//"), "." / ".." traversal, or trailing '/' */
+  p = path + 5u;
+  while (*p != '\0')
+    {
+      const char *seg = p;
+      size_t seg_len = 0u;
+
+      while (*p != '\0' && *p != '/')
+        {
+          seg_len++;
+          p++;
+        }
+
+      if (seg_len == 0u)
+        {
+          return false;
+        }
+      if ((seg_len == 1u && seg[0] == '.') ||
+          (seg_len == 2u && seg[0] == '.' && seg[1] == '.'))
+        {
+          return false;
+        }
+
+      if (*p == '/')
+        {
+          p++;
+          if (*p == '\0')
+            {
+              return false;
+            }
+        }
+    }
+
+  return true;
+}
+
+static os_block_port *find_port_by_slot(uint16_t slot)
+{
+  irqstate_t flags = spin_lock_irqsave(&g_block_list_lock);
+  os_block_port *cur = g_block_ports_head;
+
+  while (cur != NULL)
+    {
+      if (cur->slot_index == slot)
+        {
+          spin_unlock_irqrestore(&g_block_list_lock, flags);
+          return cur;
+        }
+      cur = port_priv(cur)->next_port;
+    }
+
+  spin_unlock_irqrestore(&g_block_list_lock, flags);
+  return NULL;
+}
+
+static os_result acquire_raw_op(os_block h,
+                                os_block_port **out_port,
+                                uint32_t *out_abort_seq)
+{
+  uint16_t slot = 0u;
+  uint16_t gen  = 0u;
+  os_block_port *port;
+  block_sync_priv *priv;
+  irqstate_t flags;
+
+  *out_port = NULL;
+  if (!os_handle_unpack(h.v, &slot, &gen))
+    {
+      return block_res(OS_NOT_FOUND);
+    }
+
+  port = find_port_by_slot(slot);
+  if (!is_port_ready(port))
+    {
+      return block_res(OS_NOT_FOUND);
+    }
+
+  priv = port_priv(port);
+  flags = spin_lock_irqsave(&priv->lock);
+  if (!port->raw_open || port->closing || port->generation != gen)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_NOT_FOUND);
+    }
+
+  port->active_ops++;
+  if (out_abort_seq != NULL)
+    {
+      *out_abort_seq = port->abort_seq;
+    }
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  *out_port = port;
+  return OS_RESULT_OK;
+}
+
+static os_result acquire_vfs_op(os_block_port *port, uint32_t *out_abort_seq)
+{
+  block_sync_priv *priv;
+  irqstate_t flags;
+
+  if (!is_port_ready(port))
+    {
+      return block_res(OS_UNAVAILABLE);
+    }
+
+  priv = port_priv(port);
+  flags = spin_lock_irqsave(&priv->lock);
+  if (port->vfs_open_refs == 0u || port->closing)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_UNAVAILABLE);
+    }
+
+  port->active_ops++;
+  if (out_abort_seq != NULL)
+    {
+      *out_abort_seq = port->abort_seq;
+    }
+  spin_unlock_irqrestore(&priv->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static void release_session_op(os_block_port *port)
+{
+  block_sync_priv *priv = port_priv(port);
+  bool wake_close = false;
+  irqstate_t flags = spin_lock_irqsave(&priv->lock);
+
+  if (port->active_ops > 0u)
+    {
+      port->active_ops--;
+    }
+  if (port->closing &&
+      port->active_ops == 0u &&
+      port->callback_running == 0u)
+    {
+      wake_close = true;
+    }
+
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  if (wake_close)
+    {
+      (void)nxsem_post(&priv->close_quiesce_sem);
+    }
+}
+
+static block_io_waiter *detach_all_block_waiters_locked(block_sync_priv *priv)
+{
+  block_io_waiter *head = priv->wait_head;
+  block_io_waiter *cur = head;
+
+  priv->wait_head = NULL;
+  while (cur != NULL)
+    {
+      block_io_waiter *next = cur->next;
+      cur->next = NULL;
+      cur->poster_claiming = true;
+      cur->wake_next = next;
+      cur = next;
+    }
+
+  return head;
+}
+
+static void post_detached_block_waiters(block_io_waiter *head)
+{
+  while (head != NULL)
+    {
+      block_io_waiter *next = head->wake_next;
+      head->wake_next = NULL;
+      (void)nxsem_post(&head->sem);
+      head = next;
+    }
+}
+
+static void release_block_io(os_block_port *port)
+{
+  block_sync_priv *priv = port_priv(port);
+  block_io_waiter *next_owner = NULL;
+  irqstate_t flags = spin_lock_irqsave(&priv->lock);
+
+  if (priv->wait_head != NULL)
+    {
+      next_owner = priv->wait_head;
+      priv->wait_head = next_owner->next;
+      next_owner->next = NULL;
+      next_owner->granted = true;
+      next_owner->poster_claiming = true;
+    }
+  else
+    {
+      priv->io_locked = false;
+    }
+
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  if (next_owner != NULL)
+    {
+      (void)nxsem_post(&next_owner->sem);
+    }
+}
+
+static os_result acquire_block_io(os_block_port *port,
+                                  uint32_t start_abort_seq,
+                                  os_deadline deadline)
+{
+  block_sync_priv *priv = port_priv(port);
+  block_io_waiter w;
+  block_io_waiter **tail;
+  os_result wres;
+  irqstate_t flags;
+
+  flags = spin_lock_irqsave(&priv->lock);
+  if (port->closing || port->abort_seq != start_abort_seq)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_CANCELLED);
+    }
+
+  if (!priv->io_locked)
+    {
+      priv->io_locked = true;
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return OS_RESULT_OK;
+    }
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  memset(&w, 0, sizeof(w));
+  if (nxsem_init(&w.sem, 0, 0) != 0)
+    {
+      return block_res(OS_NO_MEMORY);
+    }
+
+  flags = spin_lock_irqsave(&priv->lock);
+  if (port->closing || port->abort_seq != start_abort_seq)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      (void)nxsem_destroy(&w.sem);
+      return block_res(OS_CANCELLED);
+    }
+
+  if (!priv->io_locked)
+    {
+      priv->io_locked = true;
+      spin_unlock_irqrestore(&priv->lock, flags);
+      (void)nxsem_destroy(&w.sem);
+      return OS_RESULT_OK;
+    }
+
+  tail = &priv->wait_head;
+  while (*tail != NULL)
+    {
+      tail = &(*tail)->next;
+    }
+  *tail = &w;
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  wres = os_typed_sem_wait_deadline(&w.sem, deadline, OS_DOMAIN_STORAGE);
+
+  flags = spin_lock_irqsave(&priv->lock);
+  if (!w.poster_claiming)
+    {
+      block_io_waiter **pp = &priv->wait_head;
+      while (*pp != NULL)
+        {
+          if (*pp == &w)
+            {
+              *pp = w.next;
+              w.next = NULL;
+              break;
+            }
+          pp = &(*pp)->next;
+        }
+      spin_unlock_irqrestore(&priv->lock, flags);
+      (void)nxsem_destroy(&w.sem);
+      return block_res(wres.code != OS_OK ? wres.code : OS_TIMEOUT);
+    }
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  if (wres.code != OS_OK)
+    {
+      (void)os_typed_sem_wait_deadline(&w.sem,
+                                       OS_DEADLINE_INFINITE,
+                                       OS_DOMAIN_STORAGE);
+    }
+  (void)nxsem_destroy(&w.sem);
+
+  if (w.granted)
+    {
+      bool cancelled;
+      flags = spin_lock_irqsave(&priv->lock);
+      cancelled = port->closing || (port->abort_seq != start_abort_seq);
+      spin_unlock_irqrestore(&priv->lock, flags);
+
+      if (cancelled)
+        {
+          release_block_io(port);
+          return block_res(OS_CANCELLED);
+        }
+      return OS_RESULT_OK;
+    }
+
+  return block_res(OS_CANCELLED);
+}
+
+static void close_backend_if_needed(os_block_port *port)
+{
+  if (port->hw != NULL && port->hw->ops != NULL && port->hw->ops->close != NULL)
+    {
+      port->hw->ops->close(port->hw);
+    }
+}
+
+static void bind_session_info_locked(os_block_port *port,
+                                     const os_block_info *info,
+                                     uint32_t media_gen)
+{
+  port->bound_media_gen = media_gen;
+  port->session_sector_count = info->sector_count;
+  port->session_sector_bytes = info->sector_bytes;
+  port->session_supports_trim =
+    ((info->flags & OS_BLOCK_FLAG_SUPPORTS_TRIM) != 0u) &&
+    (port->hw != NULL && port->hw->ops != NULL && port->hw->ops->trim != NULL);
+  port->session_read_only = (info->flags & OS_BLOCK_FLAG_READ_ONLY) != 0u;
+}
+
+static void clear_session_info_locked(os_block_port *port)
+{
+  port->bound_media_gen = 0u;
+  port->session_sector_count = 0u;
+  port->session_sector_bytes = 0u;
+  port->session_supports_trim = false;
+  port->session_read_only = false;
+  port->media_stale = false;
+  port->io_in_backend = false;
+  port->io_waiting_abort_done = false;
+  port->backend_abort_inflight = 0u;
+}
+
+static void run_backend_abort_tracked(os_block_port *port)
+{
+  block_sync_priv *priv = port_priv(port);
+  bool wake_io_holder = false;
+  irqstate_t flags;
+
+  port->hw->ops->abort(port->hw);
+
+  flags = spin_lock_irqsave(&priv->lock);
+  if (port->backend_abort_inflight > 0u)
+    {
+      port->backend_abort_inflight--;
+    }
+  if (port->backend_abort_inflight == 0u && port->io_waiting_abort_done)
+    {
+      port->io_waiting_abort_done = false;
+      wake_io_holder = true;
+    }
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  if (wake_io_holder)
+    {
+      (void)nxsem_post(&priv->abort_done_sem);
+    }
+}
+
+static os_result finish_backend_io_and_release(os_block_port *port,
+                                               uint32_t start_abort_seq,
+                                               os_result res)
+{
+  block_sync_priv *priv = port_priv(port);
+  bool wait_abort = false;
+  irqstate_t flags;
+
+  flags = spin_lock_irqsave(&priv->lock);
+  port->io_in_backend = false;
+  if (res.code == OS_NO_MEDIA || res.code == OS_MEDIA_CHANGED)
+    {
+      port->media_stale = true;
+      res = block_res(OS_MEDIA_CHANGED);
+    }
+  else if (res.code != OS_OK &&
+           (port->closing || port->abort_seq != start_abort_seq))
+    {
+      res = block_res(OS_CANCELLED);
+    }
+
+  if (port->backend_abort_inflight > 0u)
+    {
+      port->io_waiting_abort_done = true;
+      wait_abort = true;
+    }
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  if (wait_abort)
+    {
+      for (;;)
+        {
+          (void)os_typed_sem_wait_deadline(&priv->abort_done_sem,
+                                           OS_DEADLINE_INFINITE,
+                                           OS_DOMAIN_STORAGE);
+          flags = spin_lock_irqsave(&priv->lock);
+          if (port->backend_abort_inflight == 0u)
+            {
+              port->io_waiting_abort_done = false;
+              spin_unlock_irqrestore(&priv->lock, flags);
+              break;
+            }
+          port->io_waiting_abort_done = true;
+          spin_unlock_irqrestore(&priv->lock, flags);
+        }
+    }
+
+  release_block_io(port);
+  return block_norm_res(res);
+}
+
+static os_result query_live_info(os_block_port *port,
+                                 os_block_info *out_info,
+                                 bool *out_present,
+                                 bool *out_read_only,
+                                 uint32_t *out_media_gen)
+{
+  block_sync_priv *priv = port_priv(port);
+  os_block_info info;
+  bool present = false;
+  bool read_only = false;
+  uint32_t cur_gen = 0u;
+  irqstate_t flags;
+  os_result res;
+
+  memset(&info, 0, sizeof(info));
+  res = port->hw->ops->get_info(port->hw, &info);
+  if (res.code != OS_OK)
+    {
+      return block_norm_res(res);
+    }
+
+  present = (info.flags & OS_BLOCK_FLAG_MEDIA_PRESENT) != 0u;
+  read_only = (info.flags & OS_BLOCK_FLAG_READ_ONLY) != 0u;
+  cur_gen = info.media_generation;
+
+  if (port->hw->ops->probe_media != NULL)
+    {
+      res = port->hw->ops->probe_media(port->hw, &present, &read_only, &cur_gen);
+      if (res.code == OS_NO_MEDIA)
+        {
+          present = false;
+        }
+      else if (res.code != OS_OK)
+        {
+          return block_norm_res(res);
+        }
+    }
+
+  if (present && cur_gen == 0u)
+    {
+      return block_res(OS_IO_ERROR);
+    }
+
+  if (present)
+    {
+      info.flags |= OS_BLOCK_FLAG_MEDIA_PRESENT;
+    }
+  else
+    {
+      info.flags &= ~(uint32_t)OS_BLOCK_FLAG_MEDIA_PRESENT;
+    }
+
+  if (read_only)
+    {
+      info.flags |= OS_BLOCK_FLAG_READ_ONLY;
+    }
+  else
+    {
+      info.flags &= ~(uint32_t)OS_BLOCK_FLAG_READ_ONLY;
+    }
+
+  info.media_generation = cur_gen;
+
+  flags = spin_lock_irqsave(&priv->lock);
+  if (port->vfs_open_refs > 0u)
+    {
+      info.flags |= OS_BLOCK_FLAG_VFS_MOUNTED;
+    }
+  else
+    {
+      info.flags &= ~(uint32_t)OS_BLOCK_FLAG_VFS_MOUNTED;
+    }
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  if (out_info != NULL)
+    {
+      *out_info = info;
+    }
+  if (out_present != NULL)
+    {
+      *out_present = present;
+    }
+  if (out_read_only != NULL)
+    {
+      *out_read_only = read_only;
+    }
+  if (out_media_gen != NULL)
+    {
+      *out_media_gen = cur_gen;
+    }
+
+  return OS_RESULT_OK;
+}
+
+static os_result open_backend_checked(os_block_port *port,
+                                      os_deadline deadline,
+                                      os_block_info *out_info,
+                                      uint32_t *out_media_gen)
+{
+  os_block_info info;
+  uint32_t media_gen = 0u;
+  os_result res;
+
+  res = port->hw->ops->open(port->hw, deadline, &media_gen);
+  if (res.code != OS_OK)
+    {
+      return block_norm_res(res);
+    }
+
+  if (media_gen == 0u)
+    {
+      close_backend_if_needed(port);
+      return block_res(OS_IO_ERROR);
+    }
+
+  memset(&info, 0, sizeof(info));
+  res = port->hw->ops->get_info(port->hw, &info);
+  if (res.code != OS_OK)
+    {
+      close_backend_if_needed(port);
+      return block_norm_res(res);
+    }
+
+  if ((info.flags & OS_BLOCK_FLAG_MEDIA_PRESENT) == 0u)
+    {
+      close_backend_if_needed(port);
+      return block_res(OS_NO_MEDIA);
+    }
+
+  if (info.media_generation == 0u || info.sector_bytes == 0u)
+    {
+      close_backend_if_needed(port);
+      return block_res(OS_IO_ERROR);
+    }
+
+  if (info.media_generation != media_gen)
+    {
+      close_backend_if_needed(port);
+      return block_res(OS_MEDIA_CHANGED);
+    }
+
+  if (out_info != NULL)
+    {
+      *out_info = info;
+    }
+  if (out_media_gen != NULL)
+    {
+      *out_media_gen = media_gen;
+    }
+
+  return OS_RESULT_OK;
+}
+
+static os_result check_session_media_and_info(os_block_port *port,
+                                              bool is_vfs,
+                                              os_block_info *out_info,
+                                              bool *out_read_only)
+{
+  block_sync_priv *priv = port_priv(port);
+  bool present = false;
+  bool read_only = false;
+  uint32_t cur_gen = 0u;
+  irqstate_t flags;
+  os_result res;
+
+  flags = spin_lock_irqsave(&priv->lock);
+  if (is_vfs)
+    {
+      if (port->vfs_open_refs == 0u || port->closing)
+        {
+          spin_unlock_irqrestore(&priv->lock, flags);
+          return block_res(OS_UNAVAILABLE);
+        }
+    }
+  else
+    {
+      if (!port->raw_open || port->closing)
+        {
+          spin_unlock_irqrestore(&priv->lock, flags);
+          return block_res(OS_NOT_FOUND);
+        }
+    }
+
+  if (port->media_stale)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_MEDIA_CHANGED);
+    }
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  res = query_live_info(port, out_info, &present, &read_only, &cur_gen);
+  if (res.code == OS_NO_MEDIA || res.code == OS_MEDIA_CHANGED)
+    {
+      flags = spin_lock_irqsave(&priv->lock);
+      port->media_stale = true;
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_MEDIA_CHANGED);
+    }
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  flags = spin_lock_irqsave(&priv->lock);
+  if (is_vfs && (port->vfs_open_refs == 0u || port->closing))
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_UNAVAILABLE);
+    }
+  if (!is_vfs && (!port->raw_open || port->closing))
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_NOT_FOUND);
+    }
+
+  if (port->media_stale || !present || cur_gen != port->bound_media_gen)
+    {
+      port->media_stale = true;
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_MEDIA_CHANGED);
+    }
+
+  if (port->session_read_only)
+    {
+      read_only = true;
+    }
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  if (out_read_only != NULL)
+    {
+      *out_read_only = read_only;
+    }
+
+  return OS_RESULT_OK;
+}
+
+static os_result check_span_values(uint64_t cap_sectors,
+                                   uint32_t sector_bytes,
+                                   uint64_t start_lba,
+                                   uint32_t sector_count,
+                                   const uint8_t *buf,
+                                   bool allow_zero_sectors)
+{
+  uint64_t total_bytes;
+
+  if (buf == NULL)
+    {
+      return block_res(OS_INVALID_ARGUMENT);
+    }
+  if (sector_bytes == 0u)
+    {
+      return block_res(OS_IO_ERROR);
+    }
+  if (sector_count == 0u)
+    {
+      if (!allow_zero_sectors || start_lba > cap_sectors)
+        {
+          return block_res(OS_INVALID_ARGUMENT);
+        }
+      return OS_RESULT_OK;
+    }
+  if (start_lba >= cap_sectors ||
+      (uint64_t)sector_count > (cap_sectors - start_lba))
+    {
+      return block_res(OS_INVALID_ARGUMENT);
+    }
+
+  total_bytes = (uint64_t)sector_count * (uint64_t)sector_bytes;
+  if (total_bytes > (uint64_t)UINTPTR_MAX ||
+      (uintptr_t)buf > UINTPTR_MAX - ((uintptr_t)total_bytes - 1u))
+    {
+      return block_res(OS_INVALID_ARGUMENT);
+    }
+
+  return OS_RESULT_OK;
+}
+
+static os_result check_sector_span(const os_block_info *info,
+                                   uint64_t start_lba,
+                                   uint32_t sector_count,
+                                   const uint8_t *buf,
+                                   bool allow_zero_sectors)
+{
+  return check_span_values(info->sector_count,
+                           info->sector_bytes,
+                           start_lba,
+                           sector_count,
+                           buf,
+                           allow_zero_sectors);
+}
+
+static os_result execute_session_read(os_block_port *port,
+                                      bool is_vfs,
+                                      uint32_t start_abort_seq,
+                                      uint64_t start_lba,
+                                      uint8_t *buf,
+                                      uint32_t sector_count,
+                                      os_deadline deadline)
+{
+  block_sync_priv *priv = port_priv(port);
+  os_block_info info;
+  irqstate_t flags;
+  os_result res;
+
+  /* Stage 1: zero-HW lock-only fast screening via cached session attributes */
+  flags = spin_lock_irqsave(&priv->lock);
+  if (is_vfs && (port->vfs_open_refs == 0u || port->closing))
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_UNAVAILABLE);
+    }
+  if (!is_vfs && (!port->raw_open || port->closing))
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_NOT_FOUND);
+    }
+  if (port->media_stale)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_MEDIA_CHANGED);
+    }
+  res = check_span_values(port->session_sector_count,
+                          port->session_sector_bytes,
+                          start_lba,
+                          sector_count,
+                          buf,
+                          is_vfs);
+  spin_unlock_irqrestore(&priv->lock, flags);
+  OS_TRY(res);
+
+  OS_TRY(acquire_block_io(port, start_abort_seq, deadline));
+
+  /* Stage 2: serialized media_generation, bounds & abort verification */
+  res = check_session_media_and_info(port, is_vfs, &info, NULL);
+  if (res.code == OS_OK)
+    {
+      res = check_sector_span(&info, start_lba, sector_count, buf, is_vfs);
+    }
+  if (res.code != OS_OK)
+    {
+      release_block_io(port);
+      return res;
+    }
+
+  flags = spin_lock_irqsave(&priv->lock);
+  if (port->closing || port->abort_seq != start_abort_seq)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      release_block_io(port);
+      return block_res(OS_CANCELLED);
+    }
+  if (sector_count == 0u)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      release_block_io(port);
+      return OS_RESULT_OK;
+    }
+  port->io_in_backend = true;
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  res = port->hw->ops->read(port->hw, start_lba, buf, sector_count, deadline);
+  return finish_backend_io_and_release(port, start_abort_seq, res);
+}
+
+static os_result execute_session_write(os_block_port *port,
+                                       bool is_vfs,
+                                       uint32_t start_abort_seq,
+                                       uint64_t start_lba,
+                                       const uint8_t *buf,
+                                       uint32_t sector_count,
+                                       os_deadline deadline)
+{
+  block_sync_priv *priv = port_priv(port);
+  os_block_info info;
+  bool read_only = false;
+  irqstate_t flags;
+  os_result res;
+
+  /* Stage 1: zero-HW lock-only fast screening via cached session attributes */
+  flags = spin_lock_irqsave(&priv->lock);
+  if (is_vfs && (port->vfs_open_refs == 0u || port->closing))
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_UNAVAILABLE);
+    }
+  if (!is_vfs && (!port->raw_open || port->closing))
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_NOT_FOUND);
+    }
+  if (port->media_stale)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_MEDIA_CHANGED);
+    }
+  if (port->session_read_only)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_PERMISSION_DENIED);
+    }
+  res = check_span_values(port->session_sector_count,
+                          port->session_sector_bytes,
+                          start_lba,
+                          sector_count,
+                          buf,
+                          is_vfs);
+  spin_unlock_irqrestore(&priv->lock, flags);
+  OS_TRY(res);
+
+  OS_TRY(acquire_block_io(port, start_abort_seq, deadline));
+
+  /* Stage 2: serialized media_generation, write-protect, bounds & abort check */
+  res = check_session_media_and_info(port, is_vfs, &info, &read_only);
+  if (res.code == OS_OK && read_only)
+    {
+      res = block_res(OS_PERMISSION_DENIED);
+    }
+  if (res.code == OS_OK)
+    {
+      res = check_sector_span(&info, start_lba, sector_count, buf, is_vfs);
+    }
+  if (res.code != OS_OK)
+    {
+      release_block_io(port);
+      return res;
+    }
+
+  flags = spin_lock_irqsave(&priv->lock);
+  if (port->closing || port->abort_seq != start_abort_seq)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      release_block_io(port);
+      return block_res(OS_CANCELLED);
+    }
+  if (sector_count == 0u)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      release_block_io(port);
+      return OS_RESULT_OK;
+    }
+  port->io_in_backend = true;
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  res = port->hw->ops->write(port->hw, start_lba, buf, sector_count, deadline);
+  return finish_backend_io_and_release(port, start_abort_seq, res);
+}
+
+static os_result execute_session_sync(os_block_port *port,
+                                      bool is_vfs,
+                                      uint32_t start_abort_seq,
+                                      bool skip_if_readonly,
+                                      os_deadline deadline)
+{
+  block_sync_priv *priv = port_priv(port);
+  os_block_info info;
+  bool read_only = false;
+  irqstate_t flags;
+  os_result res;
+
+  /* Stage 1: zero-HW lock-only fast screening via cached session attributes */
+  flags = spin_lock_irqsave(&priv->lock);
+  if (is_vfs && (port->vfs_open_refs == 0u || port->closing))
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_UNAVAILABLE);
+    }
+  if (!is_vfs && (!port->raw_open || port->closing))
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_NOT_FOUND);
+    }
+  if (port->media_stale)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_MEDIA_CHANGED);
+    }
+  if (skip_if_readonly && port->session_read_only)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return OS_RESULT_OK;
+    }
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  OS_TRY(acquire_block_io(port, start_abort_seq, deadline));
+
+  /* Stage 2: serialized media_generation & abort verification */
+  res = check_session_media_and_info(port, is_vfs, &info, &read_only);
+  if (res.code != OS_OK)
+    {
+      release_block_io(port);
+      return res;
+    }
+
+  if ((skip_if_readonly && read_only) || port->hw->ops->sync == NULL)
+    {
+      release_block_io(port);
+      return OS_RESULT_OK;
+    }
+
+  flags = spin_lock_irqsave(&priv->lock);
+  if (port->closing || port->abort_seq != start_abort_seq)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      release_block_io(port);
+      return block_res(OS_CANCELLED);
+    }
+  port->io_in_backend = true;
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  res = port->hw->ops->sync(port->hw, deadline);
+  return finish_backend_io_and_release(port, start_abort_seq, res);
+}
+
+void os_block_family_reset(void)
+{
+  irqstate_t flags = spin_lock_irqsave(&g_block_list_lock);
+  os_block_port *cur = g_block_ports_head;
+
+  g_block_ports_head = NULL;
+  g_next_block_slot = 0u;
+  spin_unlock_irqrestore(&g_block_list_lock, flags);
+
+  while (cur != NULL)
+    {
+      block_sync_priv *priv = port_priv(cur);
+      os_block_port *next = priv->next_port;
+
+      if (cur->initialized)
+        {
+          if (cur->vfs_registered)
+            {
+              os_block_vfs_unregister(cur);
+            }
+          (void)nxsem_destroy(&priv->abort_done_sem);
+          (void)nxsem_destroy(&priv->close_quiesce_sem);
+          (void)nxmutex_destroy(&priv->lifecycle_lock);
+          priv->wait_head = NULL;
+          priv->io_locked = false;
+          priv->next_port = NULL;
+          clear_session_info_locked(cur);
+          cur->initialized = false;
+          cur->registered = false;
+          cur->raw_open = false;
+          cur->raw_opening = false;
+          cur->closing = false;
+          cur->vfs_open_refs = 0u;
+          cur->vfs_transient_busy = false;
+        }
+
+      cur = next;
+    }
+}
+
+os_block_port *os_block_backend_register(const os_device_desc *dev,
+                                         os_block_backend *hw)
+{
+  os_block_dev *bdev;
+  os_block_port *port;
+  const os_block_family_config_t *fcfg;
+  block_sync_priv *priv;
+  irqstate_t flags;
+
+  if (dev == NULL || dev->runtime == NULL || dev->family_config == NULL ||
+      dev->family != OS_FAMILY_BLOCK || hw == NULL || hw->ops == NULL ||
+      hw->ops->open == NULL || hw->ops->probe_media == NULL ||
+      hw->ops->get_info == NULL || hw->ops->read == NULL ||
+      hw->ops->write == NULL)
+    {
+      return NULL;
+    }
+
+  fcfg = (const os_block_family_config_t *)(uintptr_t)dev->family_config;
+  if (!is_valid_vfs_path(fcfg->vfs_path))
+    {
+      return NULL;
+    }
+  if (fcfg->max_hz == 0u ||
+      fcfg->dma.tx_mode > OS_TRANSPORT_DMA ||
+      fcfg->dma.rx_mode != fcfg->dma.tx_mode)
+    {
+      return NULL;
+    }
+#if defined(__NuttX__) && !defined(CONFIG_OS_DMA)
+  if (fcfg->dma.tx_mode == OS_TRANSPORT_DMA)
+    {
+      return NULL;
+    }
+#endif
+  if ((fcfg->bounce_bytes % 512u) != 0u ||
+      (fcfg->bounce_bytes > 0u && fcfg->bounce_buf == NULL) ||
+      (fcfg->bounce_bytes == 0u && fcfg->bounce_buf != NULL))
+    {
+      return NULL;
+    }
+
+  bdev = (os_block_dev *)(uintptr_t)dev->runtime;
+  port = &bdev->port;
+  if (port->initialized || port->registered)
+    {
+      return NULL;
+    }
+
+  memset(port, 0, sizeof(*port));
+  priv = port_priv(port);
+  spin_lock_init(&priv->lock);
+  if (nxmutex_init(&priv->lifecycle_lock) != 0)
+    {
+      return NULL;
+    }
+  if (nxsem_init(&priv->close_quiesce_sem, 0, 0) != 0)
+    {
+      (void)nxmutex_destroy(&priv->lifecycle_lock);
+      return NULL;
+    }
+  if (nxsem_init(&priv->abort_done_sem, 0, 0) != 0)
+    {
+      (void)nxsem_destroy(&priv->close_quiesce_sem);
+      (void)nxmutex_destroy(&priv->lifecycle_lock);
+      return NULL;
+    }
+
+  priv->wait_head = NULL;
+  priv->io_locked = false;
+  port->generation = 1u;
+  port->dev = dev;
+  port->hw = hw;
+  port->config = *fcfg;
+
+  if (port->config.vfs_path != NULL &&
+      port->config.vfs_path[0] != '\0')
+    {
+      if (os_block_vfs_register(port) != 0)
+        {
+          (void)nxsem_destroy(&priv->abort_done_sem);
+          (void)nxsem_destroy(&priv->close_quiesce_sem);
+          (void)nxmutex_destroy(&priv->lifecycle_lock);
+          memset(port, 0, sizeof(*port));
+          return NULL;
+        }
+    }
+
+  port->initialized = true;
+
+  flags = spin_lock_irqsave(&g_block_list_lock);
+  port->slot_index = g_next_block_slot++;
+  priv->next_port = g_block_ports_head;
+  g_block_ports_head = port;
+  port->registered = true;
+  spin_unlock_irqrestore(&g_block_list_lock, flags);
+
+  return port;
+}
+
+void os_block_backend_notify_event(os_block_port *port, uint32_t events)
+{
+  block_sync_priv *priv;
+  os_block_listener *cb = NULL;
+  uint32_t matched = 0u;
+  irqstate_t flags;
+
+  if (port == NULL || !port->initialized || events == 0u)
+    {
+      return;
+    }
+
+  priv = port_priv(port);
+  flags = spin_lock_irqsave(&priv->lock);
+
+  if ((events & (OS_BLOCK_EV_MEDIA_REMOVED | OS_BLOCK_EV_MEDIA_INSERTED)) != 0u)
+    {
+      if (port->raw_open || port->raw_opening ||
+          port->vfs_open_refs > 0u || port->vfs_transient_busy)
+        {
+          port->media_stale = true;
+        }
+    }
+
+  if (port->raw_open && !port->closing &&
+      port->listener != NULL && port->listener->on_event != NULL)
+    {
+      matched = events & port->listener_mask;
+      if (matched != 0u)
+        {
+          cb = port->listener;
+          port->callback_running++;
+        }
+    }
+
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  if (cb != NULL)
+    {
+      bool wake_close = false;
+
+      cb->on_event(cb, matched);
+
+      flags = spin_lock_irqsave(&priv->lock);
+      if (port->callback_running > 0u)
+        {
+          port->callback_running--;
+        }
+      if (port->closing &&
+          port->active_ops == 0u &&
+          port->callback_running == 0u)
+        {
+          wake_close = true;
+        }
+      spin_unlock_irqrestore(&priv->lock, flags);
+
+      if (wake_close)
+        {
+          (void)nxsem_post(&priv->close_quiesce_sem);
+        }
+    }
+}
+
+/* =========================================================================
+ * Internal VFS session & I/O channel primitives (single source for block_vfs.c)
+ * ========================================================================= */
+
+os_result os_block_vfs_check_ready(const os_block_port *port)
+{
+  if (up_interrupt_context())
+    {
+      return block_res(OS_INVALID_CONTEXT);
+    }
+  if (!is_port_ready(port))
+    {
+      return block_res(OS_UNAVAILABLE);
+    }
+
+  return OS_RESULT_OK;
+}
+
+os_result os_block_vfs_open_session(os_block_port *port)
+{
+  block_sync_priv *priv;
+  os_block_info info;
+  uint32_t media_gen = 0u;
+  irqstate_t flags;
+  os_result res;
+
+  OS_TRY(os_block_vfs_check_ready(port));
+
+  priv = port_priv(port);
+  if (nxmutex_lock(&priv->lifecycle_lock) < 0)
+    {
+      return block_res(OS_IO_ERROR);
+    }
+
+  if (!is_port_ready(port))
+    {
+      (void)nxmutex_unlock(&priv->lifecycle_lock);
+      return block_res(OS_UNAVAILABLE);
+    }
+
+  flags = spin_lock_irqsave(&priv->lock);
+  if (port->raw_open || port->raw_opening || port->closing)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      (void)nxmutex_unlock(&priv->lifecycle_lock);
+      return block_res(OS_BUSY);
+    }
+
+  if (port->vfs_open_refs > 0u)
+    {
+      uint32_t abort_seq = port->abort_seq;
+
+      if (port->vfs_open_refs == UINT32_MAX)
+        {
+          spin_unlock_irqrestore(&priv->lock, flags);
+          (void)nxmutex_unlock(&priv->lifecycle_lock);
+          return block_res(OS_NO_MEMORY);
+        }
+      if (port->media_stale)
+        {
+          spin_unlock_irqrestore(&priv->lock, flags);
+          (void)nxmutex_unlock(&priv->lifecycle_lock);
+          return block_res(OS_MEDIA_CHANGED);
+        }
+      spin_unlock_irqrestore(&priv->lock, flags);
+
+      res = acquire_block_io(port,
+                             abort_seq,
+                             OS_DEADLINE_MS(OS_BLOCK_VFS_IO_TIMEOUT_MS));
+      if (res.code != OS_OK)
+        {
+          (void)nxmutex_unlock(&priv->lifecycle_lock);
+          return res;
+        }
+
+      res = check_session_media_and_info(port, true, NULL, NULL);
+      release_block_io(port);
+      if (res.code != OS_OK)
+        {
+          (void)nxmutex_unlock(&priv->lifecycle_lock);
+          return res;
+        }
+
+      flags = spin_lock_irqsave(&priv->lock);
+      if (port->closing || port->vfs_open_refs == 0u)
+        {
+          spin_unlock_irqrestore(&priv->lock, flags);
+          (void)nxmutex_unlock(&priv->lifecycle_lock);
+          return block_res(OS_UNAVAILABLE);
+        }
+      if (port->media_stale)
+        {
+          spin_unlock_irqrestore(&priv->lock, flags);
+          (void)nxmutex_unlock(&priv->lifecycle_lock);
+          return block_res(OS_MEDIA_CHANGED);
+        }
+      if (port->vfs_open_refs == UINT32_MAX)
+        {
+          spin_unlock_irqrestore(&priv->lock, flags);
+          (void)nxmutex_unlock(&priv->lifecycle_lock);
+          return block_res(OS_NO_MEMORY);
+        }
+      port->vfs_open_refs++;
+      spin_unlock_irqrestore(&priv->lock, flags);
+      (void)nxmutex_unlock(&priv->lifecycle_lock);
+      return OS_RESULT_OK;
+    }
+
+  port->vfs_transient_busy = true;
+  port->media_stale = false;
+  port->active_ops = 0u;
+  port->abort_seq = 0u;
+  port->io_in_backend = false;
+  port->io_waiting_abort_done = false;
+  port->backend_abort_inflight = 0u;
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  os_typed_sem_drain(&priv->abort_done_sem);
+
+  res = open_backend_checked(port,
+                             OS_DEADLINE_MS(OS_BLOCK_OPEN_TIMEOUT_MS),
+                             &info,
+                             &media_gen);
+  if (res.code != OS_OK)
+    {
+      flags = spin_lock_irqsave(&priv->lock);
+      port->vfs_transient_busy = false;
+      port->media_stale = false;
+      spin_unlock_irqrestore(&priv->lock, flags);
+      (void)nxmutex_unlock(&priv->lifecycle_lock);
+      return res;
+    }
+
+  flags = spin_lock_irqsave(&priv->lock);
+  if (port->media_stale)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      close_backend_if_needed(port);
+      flags = spin_lock_irqsave(&priv->lock);
+      port->vfs_transient_busy = false;
+      port->media_stale = false;
+      spin_unlock_irqrestore(&priv->lock, flags);
+      (void)nxmutex_unlock(&priv->lifecycle_lock);
+      return block_res(OS_MEDIA_CHANGED);
+    }
+
+  priv->wait_head = NULL;
+  priv->io_locked = false;
+  bind_session_info_locked(port, &info, media_gen);
+  port->vfs_open_refs = 1u;
+  port->vfs_transient_busy = false;
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  (void)nxmutex_unlock(&priv->lifecycle_lock);
+  return OS_RESULT_OK;
+}
+
+os_result os_block_vfs_close_session(os_block_port *port)
+{
+  block_sync_priv *priv;
+  block_io_waiter *wake_waiters;
+  uint32_t abort_seq;
+  bool should_sync;
+  bool abort_backend;
+  bool need_wait;
+  irqstate_t flags;
+
+  if (up_interrupt_context())
+    {
+      return block_res(OS_INVALID_CONTEXT);
+    }
+  if (port == NULL || !port->initialized)
+    {
+      return block_res(OS_UNAVAILABLE);
+    }
+
+  priv = port_priv(port);
+  if (nxmutex_lock(&priv->lifecycle_lock) < 0)
+    {
+      return block_res(OS_IO_ERROR);
+    }
+
+  flags = spin_lock_irqsave(&priv->lock);
+  if (port->vfs_open_refs == 0u)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      (void)nxmutex_unlock(&priv->lifecycle_lock);
+      return block_res(OS_INVALID_ARGUMENT);
+    }
+  if (port->vfs_open_refs > 1u)
+    {
+      port->vfs_open_refs--;
+      spin_unlock_irqrestore(&priv->lock, flags);
+      (void)nxmutex_unlock(&priv->lifecycle_lock);
+      return OS_RESULT_OK;
+    }
+
+  should_sync = !port->media_stale && !port->session_read_only;
+  port->vfs_transient_busy = true;
+  abort_seq = port->abort_seq;
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  /* Best-effort serialized sync before final VFS unmount */
+  if (should_sync && is_port_ready(port) && port->hw->ops->sync != NULL)
+    {
+      (void)execute_session_sync(port,
+                                 true,
+                                 abort_seq,
+                                 true,
+                                 OS_DEADLINE_MS(OS_BLOCK_VFS_IO_TIMEOUT_MS));
+    }
+
+  flags = spin_lock_irqsave(&priv->lock);
+  port->closing = true;
+  port->abort_seq++;
+  wake_waiters = detach_all_block_waiters_locked(priv);
+  abort_backend = port->io_in_backend &&
+                  port->hw != NULL &&
+                  port->hw->ops->abort != NULL;
+  if (abort_backend)
+    {
+      port->backend_abort_inflight++;
+    }
+  need_wait = (port->active_ops > 0u ||
+               port->callback_running > 0u ||
+               port->backend_abort_inflight > 0u);
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  os_typed_sem_drain(&priv->close_quiesce_sem);
+  post_detached_block_waiters(wake_waiters);
+  if (abort_backend)
+    {
+      run_backend_abort_tracked(port);
+    }
+
+  while (need_wait)
+    {
+      flags = spin_lock_irqsave(&priv->lock);
+      need_wait = (port->active_ops > 0u ||
+                   port->callback_running > 0u ||
+                   port->backend_abort_inflight > 0u);
+      spin_unlock_irqrestore(&priv->lock, flags);
+      if (!need_wait)
+        {
+          break;
+        }
+
+      (void)os_typed_sem_wait_deadline(&priv->close_quiesce_sem,
+                                       OS_DEADLINE_MS(OS_BLOCK_VFS_IO_TIMEOUT_MS),
+                                       OS_DOMAIN_STORAGE);
+    }
+
+  close_backend_if_needed(port);
+
+  flags = spin_lock_irqsave(&priv->lock);
+  port->vfs_open_refs = 0u;
+  clear_session_info_locked(port);
+  port->closing = false;
+  port->vfs_transient_busy = false;
+  priv->wait_head = NULL;
+  priv->io_locked = false;
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  (void)nxmutex_unlock(&priv->lifecycle_lock);
+  return OS_RESULT_OK;
+}
+
+os_result os_block_vfs_read_sectors(os_block_port *port,
+                                    uint64_t start_lba,
+                                    uint8_t *buf,
+                                    uint32_t sector_count)
+{
+  uint32_t start_abort_seq = 0u;
+  os_result res;
+
+  if (up_interrupt_context())
+    {
+      return block_res(OS_INVALID_CONTEXT);
+    }
+  if (buf == NULL)
+    {
+      return block_res(OS_INVALID_ARGUMENT);
+    }
+
+  OS_TRY(acquire_vfs_op(port, &start_abort_seq));
+  res = execute_session_read(port,
+                             true,
+                             start_abort_seq,
+                             start_lba,
+                             buf,
+                             sector_count,
+                             OS_DEADLINE_MS(OS_BLOCK_VFS_IO_TIMEOUT_MS));
+  release_session_op(port);
+  return res;
+}
+
+os_result os_block_vfs_write_sectors(os_block_port *port,
+                                     uint64_t start_lba,
+                                     const uint8_t *buf,
+                                     uint32_t sector_count)
+{
+  uint32_t start_abort_seq = 0u;
+  os_result res;
+
+  if (up_interrupt_context())
+    {
+      return block_res(OS_INVALID_CONTEXT);
+    }
+  if (buf == NULL)
+    {
+      return block_res(OS_INVALID_ARGUMENT);
+    }
+
+  OS_TRY(acquire_vfs_op(port, &start_abort_seq));
+  res = execute_session_write(port,
+                              true,
+                              start_abort_seq,
+                              start_lba,
+                              buf,
+                              sector_count,
+                              OS_DEADLINE_MS(OS_BLOCK_VFS_IO_TIMEOUT_MS));
+  release_session_op(port);
+  return res;
+}
+
+os_result os_block_vfs_sync_session(os_block_port *port)
+{
+  uint32_t start_abort_seq = 0u;
+  os_result res;
+
+  if (up_interrupt_context())
+    {
+      return block_res(OS_INVALID_CONTEXT);
+    }
+
+  OS_TRY(acquire_vfs_op(port, &start_abort_seq));
+  res = execute_session_sync(port,
+                             true,
+                             start_abort_seq,
+                             false,
+                             OS_DEADLINE_MS(OS_BLOCK_VFS_IO_TIMEOUT_MS));
+  release_session_op(port);
+  return res;
+}
+
+os_result os_block_vfs_probe_geometry(os_block_port *port,
+                                      os_block_info *out_info,
+                                      bool *out_available,
+                                      bool *out_mediachanged,
+                                      bool *out_writeenabled)
+{
+  block_sync_priv *priv;
+  os_block_info info;
+  uint32_t refs;
+  uint32_t abort_seq;
+  irqstate_t flags;
+
+  if (up_interrupt_context())
+    {
+      return block_res(OS_INVALID_CONTEXT);
+    }
+  if (out_info == NULL || out_available == NULL ||
+      out_mediachanged == NULL || out_writeenabled == NULL)
+    {
+      return block_res(OS_INVALID_ARGUMENT);
+    }
+
+  memset(&info, 0, sizeof(info));
+  *out_info = info;
+  *out_available = false;
+  *out_mediachanged = false;
+  *out_writeenabled = false;
+
+  OS_TRY(os_block_vfs_check_ready(port));
+
+  priv = port_priv(port);
+  if (nxmutex_lock(&priv->lifecycle_lock) < 0)
+    {
+      return block_res(OS_IO_ERROR);
+    }
+
+  if (!is_port_ready(port))
+    {
+      (void)nxmutex_unlock(&priv->lifecycle_lock);
+      return block_res(OS_UNAVAILABLE);
+    }
+
+  flags = spin_lock_irqsave(&priv->lock);
+  if (port->raw_open || port->raw_opening || port->closing)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      (void)nxmutex_unlock(&priv->lifecycle_lock);
+      return block_res(OS_BUSY);
+    }
+
+  refs = port->vfs_open_refs;
+  abort_seq = port->abort_seq;
+  if (refs == 0u)
+    {
+      port->vfs_transient_busy = true;
+      port->media_stale = false;
+    }
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  /* [D-3] Parked-state safe transient open -> query_live_info -> close */
+  if (refs == 0u)
+    {
+      bool present = false;
+      bool read_only = false;
+      bool had_stale_ev = false;
+      uint32_t media_gen = 0u;
+      uint32_t cur_gen = 0u;
+      os_result res = port->hw->ops->open(port->hw,
+                                          OS_DEADLINE_MS(OS_BLOCK_OPEN_TIMEOUT_MS),
+                                          &media_gen);
+      if (res.code == OS_NO_MEDIA || res.code == OS_MEDIA_CHANGED)
+        {
+          flags = spin_lock_irqsave(&priv->lock);
+          port->vfs_transient_busy = false;
+          port->media_stale = false;
+          spin_unlock_irqrestore(&priv->lock, flags);
+          (void)nxmutex_unlock(&priv->lifecycle_lock);
+
+          info.sector_bytes = 512u;
+          *out_info = info;
+          return OS_RESULT_OK;
+        }
+      if (res.code != OS_OK)
+        {
+          flags = spin_lock_irqsave(&priv->lock);
+          port->vfs_transient_busy = false;
+          port->media_stale = false;
+          spin_unlock_irqrestore(&priv->lock, flags);
+          (void)nxmutex_unlock(&priv->lifecycle_lock);
+          return block_norm_res(res);
+        }
+      if (media_gen == 0u)
+        {
+          close_backend_if_needed(port);
+          flags = spin_lock_irqsave(&priv->lock);
+          port->vfs_transient_busy = false;
+          port->media_stale = false;
+          spin_unlock_irqrestore(&priv->lock, flags);
+          (void)nxmutex_unlock(&priv->lifecycle_lock);
+          return block_res(OS_IO_ERROR);
+        }
+
+      res = query_live_info(port, &info, &present, &read_only, &cur_gen);
+      close_backend_if_needed(port);
+
+      flags = spin_lock_irqsave(&priv->lock);
+      had_stale_ev = port->media_stale;
+      port->vfs_transient_busy = false;
+      port->media_stale = false;
+      spin_unlock_irqrestore(&priv->lock, flags);
+      (void)nxmutex_unlock(&priv->lifecycle_lock);
+
+      if (res.code == OS_NO_MEDIA || res.code == OS_MEDIA_CHANGED)
+        {
+          memset(&info, 0, sizeof(info));
+          info.sector_bytes = 512u;
+          *out_info = info;
+          return OS_RESULT_OK;
+        }
+      if (res.code != OS_OK)
+        {
+          return res;
+        }
+
+      if (!present || had_stale_ev || cur_gen != media_gen)
+        {
+          memset(&info, 0, sizeof(info));
+          info.sector_bytes = 512u;
+          *out_info = info;
+          return OS_RESULT_OK;
+        }
+
+      *out_info = info;
+      *out_available = true;
+      *out_mediachanged = false;
+      *out_writeenabled = !read_only;
+      return OS_RESULT_OK;
+    }
+  else
+    {
+      bool present = false;
+      bool read_only = false;
+      bool changed = false;
+      uint32_t cur_gen = 0u;
+      os_result io_res;
+      os_result qres;
+
+      io_res = acquire_block_io(port,
+                                abort_seq,
+                                OS_DEADLINE_MS(OS_BLOCK_VFS_IO_TIMEOUT_MS));
+      if (io_res.code != OS_OK)
+        {
+          (void)nxmutex_unlock(&priv->lifecycle_lock);
+          return io_res;
+        }
+
+      qres = query_live_info(port, &info, &present, &read_only, &cur_gen);
+      release_block_io(port);
+
+      if (qres.code == OS_NO_MEDIA || qres.code == OS_MEDIA_CHANGED)
+        {
+          present = false;
+          qres = OS_RESULT_OK;
+        }
+      else if (qres.code != OS_OK)
+        {
+          (void)nxmutex_unlock(&priv->lifecycle_lock);
+          return qres;
+        }
+
+      flags = spin_lock_irqsave(&priv->lock);
+      changed = port->media_stale || !present ||
+                (cur_gen != port->bound_media_gen);
+      if (changed)
+        {
+          port->media_stale = true;
+        }
+      if (!present && info.sector_bytes == 0u)
+        {
+          info.sector_bytes = port->session_sector_bytes != 0u
+                                ? port->session_sector_bytes
+                                : 512u;
+        }
+      if (port->session_read_only)
+        {
+          read_only = true;
+        }
+      spin_unlock_irqrestore(&priv->lock, flags);
+      (void)nxmutex_unlock(&priv->lifecycle_lock);
+
+      *out_info = info;
+      *out_available = present;
+      *out_mediachanged = changed;
+      *out_writeenabled = present && !read_only;
+      return OS_RESULT_OK;
+    }
+}
+
+/* =========================================================================
+ * Public typed block family API
+ * ========================================================================= */
+
+static os_result open_block_device(const os_device_desc *dev, os_block *out)
+{
+  os_block_dev *bdev;
+  os_block_port *port;
+  block_sync_priv *priv;
+  os_block_info info;
+  uint32_t media_gen = 0u;
+  uint16_t gen;
+  irqstate_t flags;
+  os_result res;
+
+  if (out != NULL)
+    {
+      out->v = 0u;
+    }
+  if (up_interrupt_context())
+    {
+      return block_res(OS_INVALID_CONTEXT);
+    }
+  if (dev == NULL || out == NULL)
+    {
+      return block_res(OS_INVALID_ARGUMENT);
+    }
+  if (dev->family != OS_FAMILY_BLOCK)
+    {
+      return block_res(OS_TYPE_MISMATCH);
+    }
+  if (dev->state != OS_DEVICE_STATE_READY || dev->runtime == NULL)
+    {
+      return block_res(OS_UNAVAILABLE);
+    }
+
+  bdev = (os_block_dev *)(uintptr_t)dev->runtime;
+  port = &bdev->port;
+  if (!is_port_ready(port))
+    {
+      return block_res(OS_UNAVAILABLE);
+    }
+
+  priv = port_priv(port);
+  flags = spin_lock_irqsave(&priv->lock);
+  if (port->raw_open || port->raw_opening || port->closing ||
+      port->vfs_open_refs > 0u || port->vfs_transient_busy)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_BUSY);
+    }
+
+  port->raw_opening = true;
+  port->media_stale = false;
+  port->active_ops = 0u;
+  port->callback_running = 0u;
+  port->abort_seq = 0u;
+  port->listener = NULL;
+  port->listener_mask = 0u;
+  port->io_in_backend = false;
+  port->io_waiting_abort_done = false;
+  port->backend_abort_inflight = 0u;
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  os_typed_sem_drain(&priv->abort_done_sem);
+
+  res = open_backend_checked(port,
+                             OS_DEADLINE_MS(OS_BLOCK_OPEN_TIMEOUT_MS),
+                             &info,
+                             &media_gen);
+  if (res.code != OS_OK)
+    {
+      flags = spin_lock_irqsave(&priv->lock);
+      port->raw_opening = false;
+      port->media_stale = false;
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return res;
+    }
+
+  flags = spin_lock_irqsave(&priv->lock);
+  if (port->media_stale)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      close_backend_if_needed(port);
+      flags = spin_lock_irqsave(&priv->lock);
+      port->raw_opening = false;
+      port->media_stale = false;
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_MEDIA_CHANGED);
+    }
+
+  priv->wait_head = NULL;
+  priv->io_locked = false;
+  if (port->generation == 0u)
+    {
+      port->generation = 1u;
+    }
+  bind_session_info_locked(port, &info, media_gen);
+  port->raw_open = true;
+  port->raw_opening = false;
+  port->closing = false;
+  gen = port->generation;
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  out->v = os_handle_pack(port->slot_index, gen);
+  return OS_RESULT_OK;
+}
+
+os_result os_block_open(const os_block_alias *alias, os_block *out)
+{
+  const os_device_desc *dev = NULL;
+  os_result res;
+
+  if (out != NULL)
+    {
+      out->v = 0u;
+    }
+  if (up_interrupt_context())
+    {
+      return block_res(OS_INVALID_CONTEXT);
+    }
+  if (alias == NULL || alias->name == NULL || out == NULL)
+    {
+      return block_res(OS_INVALID_ARGUMENT);
+    }
+
+  res = os_platform_resolve_alias(alias->name, alias->optional,
+                                  OS_FAMILY_BLOCK, &dev);
+  if (res.code != OS_OK)
+    {
+      return block_res(res.code);
+    }
+
+  return open_block_device(dev, out);
+}
+
+os_result os_block_open_path(const char *path, os_block *out)
+{
+  const os_device_desc *dev = NULL;
+  os_result res;
+
+  if (out != NULL)
+    {
+      out->v = 0u;
+    }
+  if (up_interrupt_context())
+    {
+      return block_res(OS_INVALID_CONTEXT);
+    }
+  if (path == NULL || out == NULL)
+    {
+      return block_res(OS_INVALID_ARGUMENT);
+    }
+
+  res = os_platform_resolve_path(path, OS_FAMILY_BLOCK, &dev);
+  if (res.code != OS_OK)
+    {
+      return block_res(res.code);
+    }
+
+  return open_block_device(dev, out);
+}
+
+os_result os_block_close(os_block blk, os_deadline deadline)
+{
+  uint16_t slot = 0u;
+  uint16_t gen  = 0u;
+  os_block_port *port;
+  block_sync_priv *priv;
+  block_io_waiter *wake_waiters;
+  bool abort_backend;
+  bool need_wait;
+  irqstate_t flags;
+
+  if (up_interrupt_context())
+    {
+      return block_res(OS_INVALID_CONTEXT);
+    }
+  if (!os_handle_unpack(blk.v, &slot, &gen))
+    {
+      return block_res(OS_NOT_FOUND);
+    }
+
+  port = find_port_by_slot(slot);
+  if (port == NULL || !port->initialized)
+    {
+      return block_res(OS_NOT_FOUND);
+    }
+
+  priv = port_priv(port);
+  flags = spin_lock_irqsave(&priv->lock);
+  if (!port->raw_open || port->closing || port->generation != gen)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_NOT_FOUND);
+    }
+
+  port->closing = true;
+  port->abort_seq++;
+  wake_waiters = detach_all_block_waiters_locked(priv);
+  abort_backend = port->io_in_backend &&
+                  port->hw != NULL &&
+                  port->hw->ops->abort != NULL;
+  if (abort_backend)
+    {
+      port->backend_abort_inflight++;
+    }
+  need_wait = (port->active_ops > 0u ||
+               port->callback_running > 0u ||
+               port->backend_abort_inflight > 0u);
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  os_typed_sem_drain(&priv->close_quiesce_sem);
+  post_detached_block_waiters(wake_waiters);
+  if (abort_backend)
+    {
+      run_backend_abort_tracked(port);
+    }
+
+  while (need_wait)
+    {
+      os_result wres;
+
+      flags = spin_lock_irqsave(&priv->lock);
+      need_wait = (port->active_ops > 0u ||
+                   port->callback_running > 0u ||
+                   port->backend_abort_inflight > 0u);
+      spin_unlock_irqrestore(&priv->lock, flags);
+      if (!need_wait)
+        {
+          break;
+        }
+
+      wres = os_typed_sem_wait_deadline(&priv->close_quiesce_sem,
+                                        deadline,
+                                        OS_DOMAIN_STORAGE);
+      flags = spin_lock_irqsave(&priv->lock);
+      need_wait = (port->active_ops > 0u ||
+                   port->callback_running > 0u ||
+                   port->backend_abort_inflight > 0u);
+      if (need_wait && wres.code != OS_OK)
+        {
+          port->closing = false;
+          spin_unlock_irqrestore(&priv->lock, flags);
+          return block_res(wres.code);
+        }
+      spin_unlock_irqrestore(&priv->lock, flags);
+    }
+
+  close_backend_if_needed(port);
+
+  flags = spin_lock_irqsave(&priv->lock);
+  port->listener = NULL;
+  port->listener_mask = 0u;
+  clear_session_info_locked(port);
+  priv->wait_head = NULL;
+  priv->io_locked = false;
+  port->generation = os_handle_next_gen(port->generation);
+  port->raw_open = false;
+  port->closing = false;
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  return OS_RESULT_OK;
+}
+
+os_result os_block_abort(os_block blk)
+{
+  os_block_port *port = NULL;
+  block_sync_priv *priv;
+  block_io_waiter *wake_waiters;
+  bool abort_backend;
+  irqstate_t flags;
+
+  OS_TRY(acquire_raw_op(blk, &port, NULL));
+  priv = port_priv(port);
+
+  flags = spin_lock_irqsave(&priv->lock);
+  if (port->closing)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      release_session_op(port);
+      return block_res(OS_NOT_FOUND);
+    }
+
+  port->abort_seq++;
+  wake_waiters = detach_all_block_waiters_locked(priv);
+  abort_backend = port->io_in_backend &&
+                  port->hw != NULL &&
+                  port->hw->ops->abort != NULL;
+  if (abort_backend)
+    {
+      port->backend_abort_inflight++;
+    }
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  post_detached_block_waiters(wake_waiters);
+  if (abort_backend)
+    {
+      run_backend_abort_tracked(port);
+    }
+
+  release_session_op(port);
+  return OS_RESULT_OK;
+}
+
+os_result os_block_set_listener(os_block blk,
+                                os_block_listener *listener,
+                                uint32_t event_mask)
+{
+  os_block_port *port = NULL;
+  block_sync_priv *priv;
+  irqstate_t flags;
+
+  if (listener != NULL && listener->on_event == NULL)
+    {
+      return block_res(OS_INVALID_ARGUMENT);
+    }
+
+  if ((event_mask & ~(OS_BLOCK_EV_MEDIA_INSERTED |
+                      OS_BLOCK_EV_MEDIA_REMOVED |
+                      OS_BLOCK_EV_IO_ERROR)) != 0u)
+    {
+      return block_res(OS_INVALID_ARGUMENT);
+    }
+
+  OS_TRY(acquire_raw_op(blk, &port, NULL));
+  priv = port_priv(port);
+
+  flags = spin_lock_irqsave(&priv->lock);
+  port->listener = listener;
+  port->listener_mask = listener != NULL ? event_mask : 0u;
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  release_session_op(port);
+  return OS_RESULT_OK;
+}
+
+os_result os_block_get_info(os_block blk, os_block_info *out)
+{
+  os_block_port *port = NULL;
+  uint32_t start_abort_seq = 0u;
+  os_result res;
+
+  if (up_interrupt_context())
+    {
+      return block_res(OS_INVALID_CONTEXT);
+    }
+  if (out == NULL)
+    {
+      return block_res(OS_INVALID_ARGUMENT);
+    }
+
+  OS_TRY(acquire_raw_op(blk, &port, &start_abort_seq));
+  res = acquire_block_io(port, start_abort_seq, OS_DEADLINE_INFINITE);
+  if (res.code != OS_OK)
+    {
+      release_session_op(port);
+      return res;
+    }
+
+  res = query_live_info(port, out, NULL, NULL, NULL);
+  release_block_io(port);
+  release_session_op(port);
+  return res;
+}
+
+os_result os_block_read(os_block blk,
+                        uint64_t start_lba,
+                        uint8_t *buf,
+                        uint32_t sector_count,
+                        os_deadline deadline)
+{
+  os_block_port *port = NULL;
+  uint32_t start_abort_seq = 0u;
+  os_result res;
+
+  if (up_interrupt_context())
+    {
+      return block_res(OS_INVALID_CONTEXT);
+    }
+  if (buf == NULL || sector_count == 0u)
+    {
+      return block_res(OS_INVALID_ARGUMENT);
+    }
+
+  OS_TRY(acquire_raw_op(blk, &port, &start_abort_seq));
+  res = execute_session_read(port,
+                             false,
+                             start_abort_seq,
+                             start_lba,
+                             buf,
+                             sector_count,
+                             deadline);
+  release_session_op(port);
+  return res;
+}
+
+os_result os_block_write(os_block blk,
+                         uint64_t start_lba,
+                         const uint8_t *buf,
+                         uint32_t sector_count,
+                         os_deadline deadline)
+{
+  os_block_port *port = NULL;
+  uint32_t start_abort_seq = 0u;
+  os_result res;
+
+  if (up_interrupt_context())
+    {
+      return block_res(OS_INVALID_CONTEXT);
+    }
+  if (buf == NULL || sector_count == 0u)
+    {
+      return block_res(OS_INVALID_ARGUMENT);
+    }
+
+  OS_TRY(acquire_raw_op(blk, &port, &start_abort_seq));
+  res = execute_session_write(port,
+                              false,
+                              start_abort_seq,
+                              start_lba,
+                              buf,
+                              sector_count,
+                              deadline);
+  release_session_op(port);
+  return res;
+}
+
+os_result os_block_sync(os_block blk, os_deadline deadline)
+{
+  os_block_port *port = NULL;
+  uint32_t start_abort_seq = 0u;
+  os_result res;
+
+  if (up_interrupt_context())
+    {
+      return block_res(OS_INVALID_CONTEXT);
+    }
+
+  OS_TRY(acquire_raw_op(blk, &port, &start_abort_seq));
+  res = execute_session_sync(port, false, start_abort_seq, false, deadline);
+  release_session_op(port);
+  return res;
+}
+
+os_result os_block_trim(os_block blk,
+                        uint64_t start_lba,
+                        uint64_t sector_count,
+                        os_deadline deadline)
+{
+  os_block_port *port = NULL;
+  block_sync_priv *priv;
+  os_block_info info;
+  bool read_only = false;
+  uint32_t start_abort_seq = 0u;
+  irqstate_t flags;
+  os_result res;
+
+  if (up_interrupt_context())
+    {
+      return block_res(OS_INVALID_CONTEXT);
+    }
+  if (sector_count == 0u)
+    {
+      return block_res(OS_INVALID_ARGUMENT);
+    }
+
+  OS_TRY(acquire_raw_op(blk, &port, &start_abort_seq));
+  priv = port_priv(port);
+
+  /* Stage 1: zero-HW lock-only fast screening via cached session attributes */
+  flags = spin_lock_irqsave(&priv->lock);
+  if (!port->raw_open || port->closing)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      release_session_op(port);
+      return block_res(OS_NOT_FOUND);
+    }
+  if (port->media_stale)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      release_session_op(port);
+      return block_res(OS_MEDIA_CHANGED);
+    }
+  if (port->session_read_only)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      release_session_op(port);
+      return block_res(OS_PERMISSION_DENIED);
+    }
+  if (start_lba >= port->session_sector_count ||
+      sector_count > (port->session_sector_count - start_lba))
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      release_session_op(port);
+      return block_res(OS_INVALID_ARGUMENT);
+    }
+  if (!port->session_supports_trim || port->hw->ops->trim == NULL)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      release_session_op(port);
+      return block_res(OS_UNSUPPORTED);
+    }
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  res = acquire_block_io(port, start_abort_seq, deadline);
+  if (res.code != OS_OK)
+    {
+      release_session_op(port);
+      return res;
+    }
+
+  /* Stage 2: serialized media_generation, write-protect, bounds & abort check */
+  res = check_session_media_and_info(port, false, &info, &read_only);
+  if (res.code == OS_OK && read_only)
+    {
+      res = block_res(OS_PERMISSION_DENIED);
+    }
+  if (res.code == OS_OK &&
+      (start_lba >= info.sector_count ||
+       sector_count > (info.sector_count - start_lba)))
+    {
+      res = block_res(OS_INVALID_ARGUMENT);
+    }
+  if (res.code == OS_OK &&
+      ((info.flags & OS_BLOCK_FLAG_SUPPORTS_TRIM) == 0u ||
+       port->hw->ops->trim == NULL))
+    {
+      res = block_res(OS_UNSUPPORTED);
+    }
+  if (res.code != OS_OK)
+    {
+      release_block_io(port);
+      release_session_op(port);
+      return res;
+    }
+
+  flags = spin_lock_irqsave(&priv->lock);
+  if (port->closing || port->abort_seq != start_abort_seq)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      release_block_io(port);
+      release_session_op(port);
+      return block_res(OS_CANCELLED);
+    }
+  port->io_in_backend = true;
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  res = port->hw->ops->trim(port->hw, start_lba, sector_count, deadline);
+  res = finish_backend_io_and_release(port, start_abort_seq, res);
+  release_session_op(port);
+  return res;
+}

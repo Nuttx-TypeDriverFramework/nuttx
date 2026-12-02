@@ -29,6 +29,7 @@ HEADER_DESCRIPTIONS: dict[str, str] = {
     "uart.h": "Point-to-point exclusive UART session API (`open -> send / read -> close`), single kernel RX ring, `os_uart_listener`, and diagnostics.",
     "spi.h": "Multi-slave SPI bus session API with per-transaction bus arbitration and `keep_cs_active` sequences.",
     "mtd.h": "NOR/NAND flash MTD storage session API (`os_mtd_get_info`, `os_mtd_read`, `os_mtd_write`, `os_mtd_erase`).",
+    "block.h": "Managed block storage session API (`os_block`, `os_block_get_info`, `os_block_read`, `os_block_write`, `os_block_sync`, `os_block_trim`, `os_block_abort`, `os_block_listener`).",
     "console.h": "Early-to-late `/dev/console` handoff lifecycle hooks.",
     "backend/uart.h": "Intrusive `os_uart_backend` contract with split `tx_poll`/`tx_irq`/`tx_dma` and `rx_poll`/`rx_start_irq`/`rx_start_dma` primitive slots plus ISR callbacks.",
     "backend/uart_storage.h": "Static storage definition `os_uart_dev` (restricted to generated `typed_firmware.c` and UART family runtime).",
@@ -36,6 +37,10 @@ HEADER_DESCRIPTIONS: dict[str, str] = {
     "backend/spi_storage.h": "Static storage definition `os_spi_dev` (restricted to generated `typed_firmware.c` and SPI family runtime).",
     "backend/mtd.h": "Intrusive `os_mtd_backend` contract for flash/storage device drivers.",
     "backend/mtd_storage.h": "Static storage definition `os_mtd_dev` (restricted to generated `typed_firmware.c` and MTD family runtime).",
+    "backend/block.h": "Intrusive `os_block_backend` contract, `os_block_family_config_t` (`vfs_path`, sector bounce slice, `os_family_dma_caps`), and media event notification helpers.",
+    "backend/block_storage.h": "Static storage definition `os_block_dev` (restricted to generated `typed_firmware.c` and block family runtime).",
+    "backend/sdmmc.h": "Chip-independent SD v2.0 / eMMC v4.51/v5.1 protocol core (`os_sdmmc_slot`, `os_sdmmc_cmd`, `os_sdmmc_bus_config`, `os_sdmmc_slot_caps`, `os_sdmmc_hc_backend_ops`, ISR callbacks).",
+    "backend/sync.h": "Kernel/backend semaphore deadline helpers (`os_typed_sem_wait_deadline`, `os_typed_sem_drain`, restricted to kernel families/protocols and SoC drivers).",
 }
 
 

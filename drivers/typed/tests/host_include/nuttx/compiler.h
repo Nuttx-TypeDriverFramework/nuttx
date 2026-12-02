@@ -5,6 +5,10 @@
 #  define FAR
 #endif
 
+#ifndef OK
+#  define OK 0
+#endif
+
 #ifndef NEAR
 #  define NEAR
 #endif

@@ -1,0 +1,3657 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+#endif
+#define OS_TYPED_ALLOW_STORAGE_HEADERS 1
+#include <Windows.h>
+
+#include <drivers/typed/tests/host_runtime.h>
+#include <nuttx/fs/fs.h>
+#include <nuttx/fs/ioctl.h>
+#include <nuttx/irq.h>
+#include <nuttx/semaphore.h>
+#include <nuttx/spinlock.h>
+#include <nuttx/typed/backend/block.h>
+#include <nuttx/typed/backend/block_storage.h>
+#include <nuttx/typed/backend/sdmmc.h>
+#include <nuttx/typed/backend/sync.h>
+#include <nuttx/typed/block.h>
+#include <nuttx/typed/dma.h>
+#include <nuttx/typed/driver.h>
+#include <nuttx/typed/platform.h>
+#include <nuttx/typed/provider.h>
+#include <nuttx/typed/types.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+/* Standard SD/MMC R1 response status bits for host mock card model */
+#define MOCK_R1_APP_CMD            UINT32_C(0x00000020)
+#define MOCK_R1_SWITCH_ERROR       UINT32_C(0x00000080)
+#define MOCK_R1_READY_FOR_DATA     UINT32_C(0x00000100)
+#define MOCK_R1_WP_VIOLATION       UINT32_C(0x04000000)
+#define MOCK_R1_BLOCK_LEN_ERR      UINT32_C(0x20000000)
+#define MOCK_R1_ADDRESS_MISALIGN   UINT32_C(0x40000000)
+#define MOCK_R1_ADDR_OUT_OF_RANGE  UINT32_C(0x80000000)
+
+static inline os_result mock_typed_res(uint16_t code,
+                                       uint8_t domain,
+                                       uint8_t flags,
+                                       uint32_t detail)
+{
+  os_result r;
+  r.code = code;
+  r.domain = domain;
+  r.flags = flags;
+  r.detail = detail;
+  return r;
+}
+
+#define TEST_CHECK(cond) \
+  do \
+    { \
+      if (!(cond)) \
+        { \
+          fprintf(stderr, "FAIL: %s (%s:%d) [boot_err=%s]\n", \
+                  #cond, __FILE__, __LINE__, os_platform_last_boot_error()); \
+          return 1; \
+        } \
+    } \
+  while (0)
+
+#define FDT_MAGIC         UINT32_C(0xd00dfeed)
+#define FDT_BEGIN_NODE    UINT32_C(1)
+#define FDT_END_NODE      UINT32_C(2)
+#define FDT_PROP          UINT32_C(3)
+#define FDT_END           UINT32_C(9)
+
+#define MASTER_SDMMC2     7u
+#define CACHE_LINE_BYTES  32u
+#define CANARY_BYTES      64u
+#define CANARY_VAL        0xA5u
+#define BUS_POISON_VAL    0x3Cu
+
+#define DISK_BACKING_SECTORS 128u
+#define DISK_HIGH_LBA_BASE   UINT64_C(100000000)
+
+#define AXI_ARENA_BYTES      32768u
+#define AXI_SHARED_POOL_OFF  (AXI_ARENA_BYTES - 2048u)
+#define AXI_DEDIC_POOL_OFF   (AXI_ARENA_BYTES - 4096u)
+
+#define DTCM_ARENA_BYTES     8192u
+#define FLASH_RO_BYTES       4096u
+
+typedef enum mock_card_profile
+{
+  CARD_NONE         = 0,
+  CARD_SDSC_V1      = 1, /* 1 GB SDSC, SD v1.x (no CMD8), byte addr, no CMD23 */
+  CARD_SDSC_V2      = 2, /* 1 GB SDSC, SD v2.0 (CCS=0), byte addr, no CMD23 */
+  CARD_SDHC_16G     = 3, /* 16 GB SDHC, sector addr, CMD23, 4-bit, 50 MHz HS */
+  CARD_SDXC_64G     = 4, /* 64 GB SDXC, sector addr, CMD23, 4-bit, 50 MHz HS */
+  CARD_EMMC_32G     = 5, /* 32 GB eMMC, CMD1 OD->PP, EXT_CSD, 8-bit, 52 MHz HS, TRIM */
+  CARD_SDSC_4G_BYTE = 6, /* >4 GB capacity with CCS=0 (byte-addressed wire span cap!) */
+  CARD_SDXC_2TB     = 7  /* 2 TB SDXC (0x100000000 sectors, max LBA = UINT32_MAX) */
+} mock_card_profile;
+
+typedef enum mock_fault_kind
+{
+  FAULT_NONE          = 0,
+  FAULT_DCRCFAIL      = 1,
+  FAULT_DTIMEOUT      = 2,
+  FAULT_IDMATE        = 3,
+  FAULT_WP_VIOLATION  = 4,
+  FAULT_OUT_OF_RANGE  = 5,
+  FAULT_ADDR_MISALIGN = 6
+} mock_fault_kind;
+
+struct mock_clk_cfg
+{
+  uint32_t id;
+};
+
+struct mock_irq_cfg
+{
+  uint32_t irqn;
+};
+
+struct mock_sdmmc_drv_cfg
+{
+  uint32_t slot_id;
+};
+
+/* All large buffers and arenas live in static .bss (zero >=128B stack frames) */
+static _Alignas(64) uint8_t g_disk_low[DISK_BACKING_SECTORS * OS_SDMMC_SECTOR_BYTES];
+static _Alignas(64) uint8_t g_disk_high[16u * OS_SDMMC_SECTOR_BYTES];
+static _Alignas(64) uint8_t g_disk_sdsc_eof[2u * OS_SDMMC_SECTOR_BYTES];
+static _Alignas(64) uint8_t g_disk_extreme[2u * OS_SDMMC_SECTOR_BYTES];
+
+static _Alignas(64) uint8_t g_axi_cpu_cache[AXI_ARENA_BYTES];
+static _Alignas(64) uint8_t g_axi_bus_ram[AXI_ARENA_BYTES];
+static _Alignas(64) uint8_t g_dtcm_arena[DTCM_ARENA_BYTES];
+static _Alignas(64) uint8_t g_flash_ro[FLASH_RO_BYTES];
+static _Alignas(64) uint8_t g_unmapped_buf[2u * OS_SDMMC_SECTOR_BYTES];
+static _Alignas(64) uint8_t g_adj_sram[4u * OS_SDMMC_SECTOR_BYTES];
+static _Alignas(64) uint8_t g_expected_pat[16u * OS_SDMMC_SECTOR_BYTES];
+
+static _Alignas(64) os_sdmmc_slot g_sdmmc_slot;
+static os_block_dev               g_block_devs[2];
+static os_device_desc             g_dev_descs[2];
+static os_resource                g_res_pool[8];
+static _Alignas(8) uint8_t        g_cfg_arena[4096];
+static uint8_t                    g_dtb_blob[8192];
+static os_platform_boot_desc      g_boot_desc;
+
+static os_memory_window           g_mem_windows[3];
+static os_dma_bounce_pool         g_shared_pools[1];
+static os_memory_topology         g_mem_topo;
+
+static int32_t  g_clk_active_count;
+static int32_t  g_irq_active_count;
+static uint32_t g_cache_clean_calls;
+static uint32_t g_cache_inv_calls;
+
+static void sim_cache_clean(uintptr_t addr, size_t len)
+{
+  uintptr_t base = (uintptr_t)g_axi_cpu_cache;
+  g_cache_clean_calls++;
+
+  if (addr >= base && len <= AXI_ARENA_BYTES &&
+      (addr - base) <= AXI_ARENA_BYTES - len)
+    {
+      uintptr_t start = (addr - base) & ~(uintptr_t)(CACHE_LINE_BYTES - 1u);
+      uintptr_t end = ((addr - base) + len + (CACHE_LINE_BYTES - 1u)) &
+                      ~(uintptr_t)(CACHE_LINE_BYTES - 1u);
+      memcpy(g_axi_bus_ram + start,
+             g_axi_cpu_cache + start,
+             (size_t)(end - start));
+    }
+}
+
+static void sim_cache_invalidate(uintptr_t addr, size_t len)
+{
+  uintptr_t base = (uintptr_t)g_axi_cpu_cache;
+  g_cache_inv_calls++;
+
+  if (addr >= base && len <= AXI_ARENA_BYTES &&
+      (addr - base) <= AXI_ARENA_BYTES - len)
+    {
+      uintptr_t start = (addr - base) & ~(uintptr_t)(CACHE_LINE_BYTES - 1u);
+      uintptr_t end = ((addr - base) + len + (CACHE_LINE_BYTES - 1u)) &
+                      ~(uintptr_t)(CACHE_LINE_BYTES - 1u);
+      memcpy(g_axi_cpu_cache + start,
+             g_axi_bus_ram + start,
+             (size_t)(end - start));
+    }
+}
+
+static void sim_cache_clean_invalidate(uintptr_t addr, size_t len)
+{
+  sim_cache_clean(addr, len);
+  sim_cache_invalidate(addr, len);
+}
+
+static const os_cache_ops k_sim_cache_ops =
+{
+  .clean            = sim_cache_clean,
+  .invalidate       = sim_cache_invalidate,
+  .clean_invalidate = sim_cache_clean_invalidate
+};
+
+static uint8_t *resolve_bus_ptr(uintptr_t bus_addr)
+{
+  uintptr_t axi_cpu = (uintptr_t)g_axi_cpu_cache;
+  uintptr_t axi_dma = axi_cpu + (uintptr_t)0x10000000u;
+
+  if (bus_addr >= axi_dma && bus_addr < axi_dma + AXI_ARENA_BYTES)
+    {
+      return g_axi_bus_ram + (bus_addr - axi_dma);
+    }
+
+  return (uint8_t *)bus_addr;
+}
+
+static bool is_in_shared_bounce_pool(uintptr_t bus_addr)
+{
+  uintptr_t axi_dma = (uintptr_t)g_axi_cpu_cache + (uintptr_t)0x10000000u;
+  uintptr_t pool_start = axi_dma + AXI_SHARED_POOL_OFF;
+  uintptr_t pool_end = pool_start + 2048u;
+  return bus_addr >= pool_start && bus_addr < pool_end;
+}
+
+static bool is_in_dedic_bounce_pool(uintptr_t bus_addr)
+{
+  uintptr_t axi_dma = (uintptr_t)g_axi_cpu_cache + (uintptr_t)0x10000000u;
+  uintptr_t pool_start = axi_dma + AXI_DEDIC_POOL_OFF;
+  uintptr_t pool_end = pool_start + 2048u;
+  return bus_addr >= pool_start && bus_addr < pool_end;
+}
+
+static os_result mock_clk_enable(const struct mock_clk_cfg *cfg)
+{
+  (void)cfg;
+  g_clk_active_count++;
+  return OS_RESULT_OK;
+}
+
+static os_result mock_clk_disable(const struct mock_clk_cfg *cfg)
+{
+  (void)cfg;
+  g_clk_active_count--;
+  return OS_RESULT_OK;
+}
+
+static os_result mock_clk_rate(const struct mock_clk_cfg *cfg, uint64_t *out)
+{
+  (void)cfg;
+  *out = UINT64_C(200000000);
+  return OS_RESULT_OK;
+}
+
+OS_CLOCK_PROVIDER(g_mock_clk_prov,
+                  struct mock_clk_cfg,
+                  mock_clk_enable,
+                  mock_clk_disable,
+                  mock_clk_rate);
+
+static os_result mock_irq_attach(const struct mock_irq_cfg *cfg,
+                                 os_irq_listener *listener)
+{
+  (void)cfg;
+  (void)listener;
+  return OS_RESULT_OK;
+}
+
+static os_result mock_irq_enable(const struct mock_irq_cfg *cfg)
+{
+  (void)cfg;
+  g_irq_active_count++;
+  return OS_RESULT_OK;
+}
+
+static os_result mock_irq_disable(const struct mock_irq_cfg *cfg)
+{
+  (void)cfg;
+  g_irq_active_count--;
+  return OS_RESULT_OK;
+}
+
+OS_IRQ_PROVIDER(g_mock_irq_prov,
+                struct mock_irq_cfg,
+                mock_irq_enable,
+                mock_irq_disable,
+                mock_irq_attach);
+
+typedef struct mock_sdmmc_hc
+{
+  os_sdmmc_hc_backend base;
+  const os_device_desc *dev;
+  os_sdmmc_slot *slot;
+  os_sdmmc_slot_caps caps;
+
+  mock_card_profile profile;
+  bool card_present;
+  bool write_protected;
+  bool bus_acquired;
+  bool powered_on;
+  os_sdmmc_bus_config cur_bus;
+
+  /* Simulated card protocol state */
+  uint32_t card_state; /* 0=IDLE,1=READY,2=IDENT,3=STBY,4=TRAN,5=DATA,6=RCV,7=PRG */
+  uint32_t card_rca;
+  uint32_t acmd41_polls_until_ready;
+  uint32_t cmd1_polls_until_ready;
+  uint32_t pending_cmd23_blocks;
+  uint32_t prg_cmd13_polls_remaining;
+  uint32_t inject_prg_polls_on_write;
+  bool app_cmd_next;
+  bool inject_r3_pseudo_ccrc;
+  bool inject_emmc_switch_err;
+
+  /* Fault & async stall injection */
+  mock_fault_kind next_data_fault;
+  bool check_dma_order_on_fault;
+  bool fault_triggered;
+  bool abort_halt_before_cmd12;
+  bool saw_abort_halt_since_fault;
+  bool bounce_still_held_at_abort_halt;
+  bool bounce_released_before_cmd12;
+
+  volatile bool stall_async_xfer;
+  volatile bool async_halted;
+  uintptr_t stalled_dma_addr;
+  uint32_t stalled_byte_len;
+  uint64_t stalled_start_lba;
+  bool inject_launch_race_hotplug_vs_done;
+  bool inject_cmd12_oor;
+  bool in_post_cmd12;
+  bool saw_wait_busy_after_cmd12;
+  bool disable_emmc_trim_cap;
+  spinlock_t busy_lock;
+  sem_t busy_sem;
+  bool busy_sem_inited;
+  volatile bool stall_wait_busy;
+  bool waiting_busy;
+  bool busy_done;
+  uint32_t wake_waiters_calls;
+  HANDLE xfer_started_ev;
+  HANDLE xfer_abort_ev;
+  HANDLE busy_started_ev;
+
+  /* Telemetry & protocol assertions */
+  bool saw_acmd41;
+  bool acmd41_had_s18r;
+  bool acmd41_had_hcs;
+  bool open_drain_during_cmd1_to_3;
+  bool push_pull_at_cmd9;
+  bool saw_cmd16;
+  bool saw_cmd23;
+  bool saw_cmd12;
+  bool saw_acmd42;
+  bool saw_acmd6;
+  bool saw_sd_cmd6_check;
+  bool saw_sd_cmd6_switch;
+  bool saw_emmc_hs_switch;
+  bool saw_emmc_bw_switch;
+
+  uint32_t cmd13_calls;
+  uint32_t cmd38_calls;
+  uint32_t wait_busy_calls;
+  uint32_t abort_halt_calls;
+  uint32_t xfer_poll_calls;
+  uint32_t xfer_irq_calls;
+  uint32_t xfer_dma_calls;
+  uint32_t ctrl_poll_calls;
+  uint32_t ctrl_dma_calls;
+  uint32_t data_xfer_calls;
+  uint32_t bad_sector_len_calls;
+  uint32_t bad_wire_addr_calls;
+  uint32_t tier1_zerocopy_hits;
+  uint32_t tier2a_dedic_hits;
+  uint32_t tier2b_shared_hits;
+  uint32_t last_data_wire_addr;
+  uint32_t last_cmd38_arg;
+  uint64_t last_cmd38_deadline_ns;
+  uint32_t last_erase_start_wire;
+  uint32_t last_erase_end_wire;
+} mock_sdmmc_hc;
+
+static mock_sdmmc_hc g_hc;
+static uint32_t g_hc_deinit_calls;
+static bool g_hc_in_use;
+
+static void set_r2_bit(uint32_t resp[4], uint32_t bit, uint32_t val)
+{
+  uint32_t word_idx = 3u - (bit / 32u);
+  uint32_t shift = bit % 32u;
+
+  if (val != 0u)
+    {
+      resp[word_idx] |= (UINT32_C(1) << shift);
+    }
+  else
+    {
+      resp[word_idx] &= ~(UINT32_C(1) << shift);
+    }
+}
+
+static void set_r2_bits(uint32_t resp[4],
+                        uint32_t msb,
+                        uint32_t lsb,
+                        uint32_t val)
+{
+  uint32_t b;
+  for (b = lsb; b <= msb; b++)
+    {
+      set_r2_bit(resp, b, (val >> (b - lsb)) & 1u);
+    }
+}
+
+static void encode_r2_ascii(uint32_t resp[4],
+                            uint32_t msb,
+                            const char *str,
+                            uint32_t nchars)
+{
+  uint32_t i;
+  for (i = 0u; i < nchars; i++)
+    {
+      uint8_t ch = (str[i] != '\0') ? (uint8_t)str[i] : (uint8_t)' ';
+      uint32_t hi = msb - i * 8u;
+      set_r2_bits(resp, hi, hi - 7u, ch);
+    }
+}
+
+static uint32_t make_r1(uint32_t state, uint32_t extra_flags)
+{
+  return ((state & 0x0Fu) << 9u) | MOCK_R1_READY_FOR_DATA | extra_flags;
+}
+
+static uint8_t *disk_sector_ptr(uint64_t lba)
+{
+  if (lba < DISK_BACKING_SECTORS)
+    {
+      return &g_disk_low[(size_t)lba * OS_SDMMC_SECTOR_BYTES];
+    }
+  if (lba >= DISK_HIGH_LBA_BASE && lba < DISK_HIGH_LBA_BASE + 16u)
+    {
+      return &g_disk_high[(size_t)(lba - DISK_HIGH_LBA_BASE) * OS_SDMMC_SECTOR_BYTES];
+    }
+  if (lba >= UINT64_C(2097150) && lba <= UINT64_C(2097151))
+    {
+      return &g_disk_sdsc_eof[(size_t)(lba - UINT64_C(2097150)) * OS_SDMMC_SECTOR_BYTES];
+    }
+  if (lba == UINT64_C(0x7FFFFF))
+    {
+      return &g_disk_extreme[0];
+    }
+  if (lba == (uint64_t)UINT32_MAX)
+    {
+      return &g_disk_extreme[OS_SDMMC_SECTOR_BYTES];
+    }
+  return NULL;
+}
+
+static bool mock_is_byte_addressed(mock_card_profile p)
+{
+  return p == CARD_SDSC_V1 || p == CARD_SDSC_V2 || p == CARD_SDSC_4G_BYTE;
+}
+
+static os_result mock_hc_acquire_bus_hw(os_sdmmc_hc_backend *b)
+{
+  mock_sdmmc_hc *hc = OS_CONTAINER_OF(b, mock_sdmmc_hc, base);
+  const os_block_family_config_t *fcfg =
+    (const os_block_family_config_t *)(uintptr_t)hc->dev->family_config;
+  os_result res;
+
+  res = os_device_clock_enable(hc->dev);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  if (fcfg->dma.tx_mode != OS_TRANSPORT_POLL)
+    {
+      res = os_device_irq_enable(hc->dev);
+      if (res.code != OS_OK)
+        {
+          os_device_clock_disable(hc->dev);
+          return res;
+        }
+    }
+
+  hc->bus_acquired = true;
+  return OS_RESULT_OK;
+}
+
+static void mock_hc_abort_halt(os_sdmmc_hc_backend *b)
+{
+  mock_sdmmc_hc *hc = OS_CONTAINER_OF(b, mock_sdmmc_hc, base);
+
+  hc->abort_halt_calls++;
+  hc->async_halted = true;
+  if (hc->fault_triggered)
+    {
+      hc->saw_abort_halt_since_fault = true;
+      if (hc->check_dma_order_on_fault)
+        {
+          os_dma_mapping probe = OS_DMA_MAPPING_NONE;
+          os_result pres = os_dma_prepare_rx(MASTER_SDMMC2,
+                                             g_dtcm_arena,
+                                             512u,
+                                             4u,
+                                             true,
+                                             &probe);
+          if (pres.code == OS_BUSY)
+            {
+              hc->bounce_still_held_at_abort_halt = true;
+            }
+          else if (pres.code == OS_OK)
+            {
+              (void)os_dma_mapping_release(probe);
+            }
+        }
+    }
+  if (hc->xfer_abort_ev != NULL)
+    {
+      SetEvent(hc->xfer_abort_ev);
+    }
+
+  {
+    irqstate_t flags = spin_lock_irqsave(&hc->busy_lock);
+    bool wake = hc->waiting_busy && hc->busy_sem_inited;
+    hc->waiting_busy = false;
+    hc->busy_done = false;
+    spin_unlock_irqrestore(&hc->busy_lock, flags);
+    if (wake)
+      {
+        (void)nxsem_post(&hc->busy_sem);
+      }
+  }
+}
+
+static void mock_hc_wake_waiters(os_sdmmc_hc_backend *b)
+{
+  mock_sdmmc_hc *hc = OS_CONTAINER_OF(b, mock_sdmmc_hc, base);
+  irqstate_t flags = spin_lock_irqsave(&hc->busy_lock);
+  bool wake = hc->waiting_busy && hc->busy_sem_inited;
+
+  hc->wake_waiters_calls++;
+  spin_unlock_irqrestore(&hc->busy_lock, flags);
+
+  if (wake)
+    {
+      (void)nxsem_post(&hc->busy_sem);
+    }
+}
+
+static void mock_hc_power_off(os_sdmmc_hc_backend *b)
+{
+  mock_sdmmc_hc *hc = OS_CONTAINER_OF(b, mock_sdmmc_hc, base);
+  hc->powered_on = false;
+  hc->card_state = 0u;
+  hc->app_cmd_next = false;
+  hc->pending_cmd23_blocks = 0u;
+}
+
+static void mock_hc_release_bus_hw(os_sdmmc_hc_backend *b)
+{
+  mock_sdmmc_hc *hc = OS_CONTAINER_OF(b, mock_sdmmc_hc, base);
+  const os_block_family_config_t *fcfg =
+    (const os_block_family_config_t *)(uintptr_t)hc->dev->family_config;
+
+  mock_hc_abort_halt(b);
+  mock_hc_power_off(b);
+
+  if (hc->bus_acquired)
+    {
+      if (fcfg->dma.tx_mode != OS_TRANSPORT_POLL)
+        {
+          os_device_irq_disable(hc->dev);
+        }
+      os_device_clock_disable(hc->dev);
+      hc->bus_acquired = false;
+    }
+}
+
+static os_result mock_hc_set_bus(os_sdmmc_hc_backend *b,
+                                 const os_sdmmc_bus_config *cfg,
+                                 uint32_t *out_actual_hz)
+{
+  mock_sdmmc_hc *hc = OS_CONTAINER_OF(b, mock_sdmmc_hc, base);
+
+  if (!hc->bus_acquired || cfg == NULL)
+    {
+      return mock_typed_res(OS_INVALID_CONTEXT, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+
+  hc->cur_bus = *cfg;
+  if (out_actual_hz != NULL)
+    {
+      *out_actual_hz = cfg->target_hz;
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result mock_hc_power_up_clocks(os_sdmmc_hc_backend *b)
+{
+  mock_sdmmc_hc *hc = OS_CONTAINER_OF(b, mock_sdmmc_hc, base);
+
+  if (!hc->bus_acquired || hc->cur_bus.power_save ||
+      hc->cur_bus.target_hz > 400000u)
+    {
+      return mock_typed_res(OS_CONFIG_CONFLICT, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+
+  hc->powered_on = true;
+  hc->card_state = 0u;
+  hc->app_cmd_next = false;
+  return OS_RESULT_OK;
+}
+
+static os_result mock_hc_get_slot_signals(os_sdmmc_hc_backend *b,
+                                          bool *out_card_present,
+                                          bool *out_write_protected)
+{
+  mock_sdmmc_hc *hc = OS_CONTAINER_OF(b, mock_sdmmc_hc, base);
+
+  if (out_card_present != NULL)
+    {
+      *out_card_present = hc->card_present;
+    }
+  if (out_write_protected != NULL)
+    {
+      *out_write_protected = hc->write_protected;
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result mock_hc_wait_busy(os_sdmmc_hc_backend *b,
+                                   os_deadline deadline,
+                                   const volatile bool *abort_flag)
+{
+  mock_sdmmc_hc *hc = OS_CONTAINER_OF(b, mock_sdmmc_hc, base);
+
+  hc->wait_busy_calls++;
+  if (hc->in_post_cmd12)
+    {
+      hc->saw_wait_busy_after_cmd12 = true;
+      hc->in_post_cmd12 = false;
+    }
+
+  if (abort_flag != NULL && *abort_flag)
+    {
+      return mock_typed_res(OS_CANCELLED, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+  if (deadline.monotonic_ns == 0u ||
+      (deadline.monotonic_ns != UINT64_MAX &&
+       os_typed_now_ns() >= deadline.monotonic_ns))
+    {
+      return mock_typed_res(OS_TIMEOUT, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+
+  if (hc->stall_wait_busy && hc->busy_sem_inited)
+    {
+      irqstate_t flags;
+      os_result wres;
+
+      os_typed_sem_drain(&hc->busy_sem);
+      flags = spin_lock_irqsave(&hc->busy_lock);
+      if (abort_flag != NULL && *abort_flag)
+        {
+          spin_unlock_irqrestore(&hc->busy_lock, flags);
+          return mock_typed_res(OS_CANCELLED, OS_DOMAIN_STORAGE, 0u, 0u);
+        }
+      hc->waiting_busy = true;
+      hc->busy_done = false;
+      spin_unlock_irqrestore(&hc->busy_lock, flags);
+
+      if (hc->busy_started_ev != NULL)
+        {
+          SetEvent(hc->busy_started_ev);
+        }
+
+      for (;;)
+        {
+          wres = os_typed_sem_wait_deadline(&hc->busy_sem,
+                                            deadline,
+                                            OS_DOMAIN_STORAGE);
+          flags = spin_lock_irqsave(&hc->busy_lock);
+          if ((abort_flag != NULL && *abort_flag) ||
+              (!hc->waiting_busy && !hc->busy_done))
+            {
+              hc->waiting_busy = false;
+              hc->busy_done = false;
+              spin_unlock_irqrestore(&hc->busy_lock, flags);
+              os_typed_sem_drain(&hc->busy_sem);
+              return mock_typed_res(OS_CANCELLED, OS_DOMAIN_STORAGE, 0u, 0u);
+            }
+          if (hc->busy_done)
+            {
+              hc->waiting_busy = false;
+              hc->busy_done = false;
+              spin_unlock_irqrestore(&hc->busy_lock, flags);
+              os_typed_sem_drain(&hc->busy_sem);
+              return OS_RESULT_OK;
+            }
+          if (wres.code != OS_OK)
+            {
+              hc->waiting_busy = false;
+              hc->busy_done = false;
+              spin_unlock_irqrestore(&hc->busy_lock, flags);
+              os_typed_sem_drain(&hc->busy_sem);
+              return wres;
+            }
+          spin_unlock_irqrestore(&hc->busy_lock, flags);
+        }
+    }
+
+  return OS_RESULT_OK;
+}
+
+static os_result mock_hc_exec_cmd(os_sdmmc_hc_backend *b,
+                                  os_sdmmc_cmd *cmd,
+                                  os_deadline deadline,
+                                  const volatile bool *abort_flag)
+{
+  mock_sdmmc_hc *hc = OS_CONTAINER_OF(b, mock_sdmmc_hc, base);
+  bool is_emmc = (hc->profile == CARD_EMMC_32G);
+  bool is_sd = (hc->profile >= CARD_SDSC_V1 && hc->profile <= CARD_SDXC_64G) ||
+               hc->profile == CARD_SDSC_4G_BYTE ||
+               hc->profile == CARD_SDXC_2TB;
+
+  (void)deadline;
+  if (!hc->bus_acquired || !hc->powered_on)
+    {
+      return mock_typed_res(OS_INVALID_CONTEXT, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+  if (abort_flag != NULL && *abort_flag)
+    {
+      return mock_typed_res(OS_CANCELLED, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+
+  memset(cmd->resp, 0, sizeof(cmd->resp));
+
+  /* CMD0 always succeeds (broadcast, no response) */
+  if (cmd->cmd_index == 0u)
+    {
+      hc->card_state = 0u;
+      hc->app_cmd_next = false;
+      hc->open_drain_during_cmd1_to_3 = true;
+      return OS_RESULT_OK;
+    }
+
+  if (cmd->cmd_index == 13u)
+    {
+      hc->cmd13_calls++;
+    }
+
+  if ((hc->caps.has_card_detect && !hc->card_present) ||
+      hc->profile == CARD_NONE)
+    {
+      return mock_typed_res(OS_TIMEOUT, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+
+  /* Handle ACMD following CMD55 */
+  if (hc->app_cmd_next)
+    {
+      hc->app_cmd_next = false;
+      if (!is_sd)
+        {
+          return mock_typed_res(OS_TIMEOUT, OS_DOMAIN_STORAGE, 0u, 0u);
+        }
+
+      if (cmd->cmd_index == 41u)
+        {
+          uint32_t ocr = UINT32_C(0x00FF8000);
+          hc->saw_acmd41 = true;
+          if ((cmd->arg & UINT32_C(0x01000000)) != 0u)
+            {
+              hc->acmd41_had_s18r = true;
+            }
+          if ((cmd->arg & UINT32_C(0x40000000)) != 0u)
+            {
+              hc->acmd41_had_hcs = true;
+            }
+
+          /* Verify R3 ignores pseudo CCRCFAIL in controller */
+          if (hc->inject_r3_pseudo_ccrc && cmd->resp_kind != OS_SDMMC_RESP_R3)
+            {
+              return mock_typed_res(OS_IO_ERROR, OS_DOMAIN_STORAGE, 0u, 0u);
+            }
+
+          if (hc->acmd41_polls_until_ready > 0u)
+            {
+              hc->acmd41_polls_until_ready--;
+              cmd->resp[0] = ocr; /* BUSY bit 31 = 0 */
+              return OS_RESULT_OK;
+            }
+
+          ocr |= UINT32_C(0x80000000); /* Power-up complete */
+          if (hc->profile == CARD_SDHC_16G ||
+              hc->profile == CARD_SDXC_64G ||
+              hc->profile == CARD_SDXC_2TB)
+            {
+              ocr |= UINT32_C(0x40000000); /* CCS = 1 */
+            }
+          cmd->resp[0] = ocr;
+          hc->card_state = 1u; /* READY */
+          return OS_RESULT_OK;
+        }
+
+      if (cmd->cmd_index == 42u)
+        {
+          hc->saw_acmd42 = true;
+          cmd->resp[0] = make_r1(hc->card_state, MOCK_R1_APP_CMD);
+          return OS_RESULT_OK;
+        }
+
+      if (cmd->cmd_index == 6u)
+        {
+          hc->saw_acmd6 = (cmd->arg == 2u);
+          cmd->resp[0] = make_r1(hc->card_state, MOCK_R1_APP_CMD);
+          return OS_RESULT_OK;
+        }
+
+      return mock_typed_res(OS_TIMEOUT, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+
+  switch (cmd->cmd_index)
+    {
+      case 1u: /* eMMC SEND_OP_COND */
+        if (!is_emmc)
+          {
+            return mock_typed_res(OS_TIMEOUT, OS_DOMAIN_STORAGE, 0u, 0u);
+          }
+        if (!hc->cur_bus.open_drain_cmd)
+          {
+            hc->open_drain_during_cmd1_to_3 = false;
+          }
+        if (hc->cmd1_polls_until_ready > 0u)
+          {
+            hc->cmd1_polls_until_ready--;
+            cmd->resp[0] = UINT32_C(0x40FF8080);
+            return OS_RESULT_OK;
+          }
+        cmd->resp[0] = UINT32_C(0xC0FF8080); /* BUSY=1 + Sector Mode (0b10) */
+        hc->card_state = 1u;
+        return OS_RESULT_OK;
+
+      case 2u: /* ALL_SEND_CID */
+        if (is_emmc && !hc->cur_bus.open_drain_cmd)
+          {
+            hc->open_drain_during_cmd1_to_3 = false;
+          }
+        if (is_emmc)
+          {
+            set_r2_bits(cmd->resp, 127u, 120u, 0x15u);
+            encode_r2_ascii(cmd->resp, 103u, "EMMC32", 6u);
+          }
+        else
+          {
+            set_r2_bits(cmd->resp, 127u, 120u, 0x03u);
+            encode_r2_ascii(cmd->resp, 103u,
+                            hc->profile == CARD_SDXC_2TB ? "SD2TB" :
+                            (hc->profile == CARD_SDXC_64G ? "SD64G" :
+                            (hc->profile == CARD_SDHC_16G ? "SD16G" : "SD01G")),
+                            5u);
+          }
+        hc->card_state = 2u; /* IDENT */
+        return OS_RESULT_OK;
+
+      case 3u: /* SD publish RCA (R6) / eMMC assign RCA (R1) */
+        if (is_emmc)
+          {
+            if (!hc->cur_bus.open_drain_cmd)
+              {
+                hc->open_drain_during_cmd1_to_3 = false;
+              }
+            hc->card_rca = (cmd->arg >> 16u) & 0xFFFFu;
+            hc->card_state = 3u; /* STBY */
+            cmd->resp[0] = make_r1(3u, 0u);
+          }
+        else
+          {
+            hc->card_rca = 0x1234u;
+            hc->card_state = 3u; /* STBY */
+            cmd->resp[0] = (hc->card_rca << 16u) | (3u << 9u);
+          }
+        return OS_RESULT_OK;
+
+      case 6u: /* eMMC R1b SWITCH (SD CMD6 is data xfer handled in xfer_*) */
+        if (!is_emmc)
+          {
+            return mock_typed_res(OS_IO_ERROR, OS_DOMAIN_STORAGE, 0u, 0u);
+          }
+        {
+          uint8_t idx = (uint8_t)((cmd->arg >> 16u) & 0xFFu);
+          uint8_t val = (uint8_t)((cmd->arg >> 8u) & 0xFFu);
+          if (idx == 185u && val == 1u)
+            {
+              hc->saw_emmc_hs_switch = true;
+            }
+          else if (idx == 183u && (val == 1u || val == 2u))
+            {
+              hc->saw_emmc_bw_switch = true;
+            }
+          cmd->resp[0] = make_r1(7u /* PRG */, 0u);
+          hc->card_state = 4u; /* transitions back to TRAN */
+          return OS_RESULT_OK;
+        }
+
+      case 7u: /* SELECT_CARD */
+        hc->card_state = 4u; /* TRAN */
+        cmd->resp[0] = make_r1(3u, 0u);
+        return OS_RESULT_OK;
+
+      case 8u: /* SD SEND_IF_COND (0x1AA, R7) */
+        if (!is_sd || hc->profile == CARD_SDSC_V1)
+          {
+            return mock_typed_res(OS_TIMEOUT, OS_DOMAIN_STORAGE, 0u, 0u);
+          }
+        cmd->resp[0] = cmd->arg;
+        return OS_RESULT_OK;
+
+      case 9u: /* SEND_CSD (R2) */
+        hc->push_pull_at_cmd9 = !hc->cur_bus.open_drain_cmd;
+        if (is_emmc)
+          {
+            set_r2_bits(cmd->resp, 127u, 126u, 3u); /* EXT_CSD capacity */
+            set_r2_bits(cmd->resp, 125u, 122u, 4u); /* SPEC_VERS = 4 */
+            set_r2_bits(cmd->resp, 83u, 80u, 9u);
+            set_r2_bits(cmd->resp, 73u, 62u, 4095u);
+            set_r2_bits(cmd->resp, 49u, 47u, 7u);
+          }
+        else if (hc->profile == CARD_SDSC_V1 || hc->profile == CARD_SDSC_V2)
+          {
+            /* CSD v1.0: 1 GB = (4095 + 1) * 512 * 512B = 2,097,152 sectors */
+            set_r2_bits(cmd->resp, 127u, 126u, 0u);
+            set_r2_bits(cmd->resp, 83u, 80u, 9u);
+            set_r2_bits(cmd->resp, 73u, 62u, 4095u);
+            set_r2_bits(cmd->resp, 49u, 47u, 7u);
+            set_r2_bits(cmd->resp, 46u, 46u, 1u); /* ERASE_BLK_EN = 1 */
+            set_r2_bits(cmd->resp, 45u, 39u, 31u);
+          }
+        else if (hc->profile == CARD_SDHC_16G ||
+                 hc->profile == CARD_SDSC_4G_BYTE)
+          {
+            /* CSD v2.0: 16 GB = (32767 + 1) * 1024 = 33,554,432 sectors */
+            set_r2_bits(cmd->resp, 127u, 126u, 1u);
+            set_r2_bits(cmd->resp, 69u, 48u, 32767u);
+          }
+        else if (hc->profile == CARD_SDXC_64G)
+          {
+            /* CSD v2.0: 64 GB = (131071 + 1) * 1024 = 134,217,728 sectors */
+            set_r2_bits(cmd->resp, 127u, 126u, 1u);
+            set_r2_bits(cmd->resp, 69u, 48u, 131071u);
+          }
+        else if (hc->profile == CARD_SDXC_2TB)
+          {
+            /* CSD v2.0 max: 2 TB = (0x3FFFFF + 1) * 1024 = 0x100000000 sectors */
+            set_r2_bits(cmd->resp, 127u, 126u, 1u);
+            set_r2_bits(cmd->resp, 69u, 48u, 0x3FFFFFu);
+          }
+        return OS_RESULT_OK;
+
+      case 12u: /* STOP_TRANSMISSION (ABORT_XFER) */
+        hc->saw_cmd12 = true;
+        hc->saw_wait_busy_after_cmd12 = false;
+        hc->in_post_cmd12 = true;
+        if (hc->fault_triggered)
+          {
+            hc->abort_halt_before_cmd12 = hc->saw_abort_halt_since_fault;
+            if (hc->check_dma_order_on_fault)
+              {
+                os_dma_mapping probe = OS_DMA_MAPPING_NONE;
+                os_result pres = os_dma_prepare_rx(MASTER_SDMMC2,
+                                                   g_dtcm_arena,
+                                                   512u,
+                                                   4u,
+                                                   true,
+                                                   &probe);
+                if (pres.code == OS_OK)
+                  {
+                    hc->bounce_released_before_cmd12 = true;
+                    (void)os_dma_mapping_release(probe);
+                  }
+              }
+            hc->fault_triggered = false;
+          }
+        hc->pending_cmd23_blocks = 0u;
+        hc->card_state = 4u; /* Recovered to TRAN! */
+        if (hc->inject_cmd12_oor)
+          {
+            hc->inject_cmd12_oor = false;
+            cmd->resp[0] = make_r1(4u, MOCK_R1_ADDR_OUT_OF_RANGE);
+          }
+        else
+          {
+            cmd->resp[0] = make_r1(4u, 0u);
+          }
+        return OS_RESULT_OK;
+
+      case 13u: /* SEND_STATUS */
+        if (hc->inject_emmc_switch_err)
+          {
+            hc->inject_emmc_switch_err = false;
+            cmd->resp[0] = make_r1(4u, MOCK_R1_SWITCH_ERROR);
+            return OS_RESULT_OK;
+          }
+        if (hc->next_data_fault == FAULT_WP_VIOLATION)
+          {
+            hc->next_data_fault = FAULT_NONE;
+            cmd->resp[0] = make_r1(4u, MOCK_R1_WP_VIOLATION);
+            return OS_RESULT_OK;
+          }
+        if (hc->prg_cmd13_polls_remaining > 0u)
+          {
+            hc->prg_cmd13_polls_remaining--;
+            cmd->resp[0] = (7u /* PRG */ << 9u); /* READY_FOR_DATA = 0 */
+            return OS_RESULT_OK;
+          }
+        hc->card_state = 4u;
+        cmd->resp[0] = make_r1(4u, 0u);
+        return OS_RESULT_OK;
+
+      case 16u: /* SET_BLOCKLEN */
+        if (cmd->arg != 512u)
+          {
+            cmd->resp[0] = make_r1(4u, MOCK_R1_BLOCK_LEN_ERR);
+            return OS_RESULT_OK;
+          }
+        hc->saw_cmd16 = true;
+        cmd->resp[0] = make_r1(4u, 0u);
+        return OS_RESULT_OK;
+
+      case 23u: /* SET_BLOCK_COUNT */
+        hc->saw_cmd23 = true;
+        hc->pending_cmd23_blocks = cmd->arg;
+        cmd->resp[0] = make_r1(4u, 0u);
+        return OS_RESULT_OK;
+
+      case 32u:
+      case 35u:
+        hc->last_erase_start_wire = cmd->arg;
+        cmd->resp[0] = make_r1(4u, 0u);
+        return OS_RESULT_OK;
+
+      case 33u:
+      case 36u:
+        hc->last_erase_end_wire = cmd->arg;
+        cmd->resp[0] = make_r1(4u, 0u);
+        return OS_RESULT_OK;
+
+      case 38u:
+        hc->cmd38_calls++;
+        hc->last_cmd38_arg = cmd->arg;
+        hc->last_cmd38_deadline_ns = deadline.monotonic_ns;
+        {
+          uint64_t s_lba = mock_is_byte_addressed(hc->profile)
+                             ? (hc->last_erase_start_wire / 512ULL)
+                             : (uint64_t)hc->last_erase_start_wire;
+          uint64_t e_lba = mock_is_byte_addressed(hc->profile)
+                             ? (hc->last_erase_end_wire / 512ULL)
+                             : (uint64_t)hc->last_erase_end_wire;
+          uint64_t cur;
+          uint64_t lo_end = e_lba < (DISK_BACKING_SECTORS - 1u)
+                              ? e_lba
+                              : (DISK_BACKING_SECTORS - 1u);
+
+          if (s_lba < DISK_BACKING_SECTORS)
+            {
+              for (cur = s_lba; cur <= lo_end; cur++)
+                {
+                  memset(disk_sector_ptr(cur), 0x00, OS_SDMMC_SECTOR_BYTES);
+                }
+            }
+          for (cur = DISK_HIGH_LBA_BASE; cur < DISK_HIGH_LBA_BASE + 16u; cur++)
+            {
+              if (cur >= s_lba && cur <= e_lba)
+                {
+                  memset(disk_sector_ptr(cur), 0x00, OS_SDMMC_SECTOR_BYTES);
+                }
+            }
+          if (UINT64_C(2097150) >= s_lba && UINT64_C(2097150) <= e_lba)
+            {
+              memset(disk_sector_ptr(UINT64_C(2097150)), 0x00, OS_SDMMC_SECTOR_BYTES);
+            }
+          if (UINT64_C(2097151) >= s_lba && UINT64_C(2097151) <= e_lba)
+            {
+              memset(disk_sector_ptr(UINT64_C(2097151)), 0x00, OS_SDMMC_SECTOR_BYTES);
+            }
+          if (UINT64_C(0x7FFFFF) >= s_lba && UINT64_C(0x7FFFFF) <= e_lba)
+            {
+              memset(disk_sector_ptr(UINT64_C(0x7FFFFF)), 0x00, OS_SDMMC_SECTOR_BYTES);
+            }
+          if ((uint64_t)UINT32_MAX >= s_lba && (uint64_t)UINT32_MAX <= e_lba)
+            {
+              memset(disk_sector_ptr((uint64_t)UINT32_MAX), 0x00, OS_SDMMC_SECTOR_BYTES);
+            }
+        }
+        cmd->resp[0] = make_r1(4u, 0u);
+        return OS_RESULT_OK;
+
+      case 55u: /* APP_CMD */
+        if (!is_sd)
+          {
+            return mock_typed_res(OS_TIMEOUT, OS_DOMAIN_STORAGE, 0u, 0u);
+          }
+        hc->app_cmd_next = true;
+        cmd->resp[0] = make_r1(hc->card_state, MOCK_R1_APP_CMD);
+        return OS_RESULT_OK;
+
+      default:
+        return mock_typed_res(OS_TIMEOUT, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+}
+
+static os_result mock_process_data_cmd(mock_sdmmc_hc *hc,
+                                       os_sdmmc_cmd *cmd,
+                                       const uint8_t *src_tx,
+                                       uint8_t *dst_rx,
+                                       uint32_t byte_len,
+                                       uint8_t block_size_log2,
+                                       bool via_poll,
+                                       bool via_dma,
+                                       uintptr_t raw_dma_addr)
+{
+  /* 1. Control-plane data commands: ACMD51(8B SCR), SD CMD6(64B), eMMC CMD8(512B) */
+  if (cmd->cmd_index == 51u)
+    {
+      hc->app_cmd_next = false;
+      if (byte_len != 8u || block_size_log2 != 3u || dst_rx == NULL)
+        {
+          return mock_typed_res(OS_INVALID_ARGUMENT, OS_DOMAIN_STORAGE, 0u, 0u);
+        }
+      if (via_poll)
+        {
+          hc->ctrl_poll_calls++;
+        }
+      if (via_dma)
+        {
+          hc->ctrl_dma_calls++;
+        }
+      memset(dst_rx, 0, 8u);
+      dst_rx[0] = (hc->profile == CARD_SDSC_V1) ? 0x00u : 0x02u; /* SD_SPEC */
+      dst_rx[1] = 0x05u; /* 1-bit + 4-bit supported */
+      /* SDSC: disable CMD23 to test open-ended CMD18/25 + CMD12; SDHC/SDXC: enable CMD23 */
+      dst_rx[2] = (hc->profile == CARD_SDXC_64G || hc->profile == CARD_SDXC_2TB)
+                    ? 0x80u
+                    : 0x00u;
+      dst_rx[3] = (hc->profile == CARD_SDHC_16G ||
+                   hc->profile == CARD_SDXC_64G ||
+                   hc->profile == CARD_SDXC_2TB)
+                    ? 0x02u
+                    : 0x00u;
+      cmd->resp[0] = make_r1(4u, MOCK_R1_APP_CMD);
+      return OS_RESULT_OK;
+    }
+
+  if (cmd->cmd_index == 6u)
+    {
+      if (byte_len != 64u || block_size_log2 != 6u || dst_rx == NULL)
+        {
+          return mock_typed_res(OS_INVALID_ARGUMENT, OS_DOMAIN_STORAGE, 0u, 0u);
+        }
+      if (via_poll)
+        {
+          hc->ctrl_poll_calls++;
+        }
+      if (via_dma)
+        {
+          hc->ctrl_dma_calls++;
+        }
+      if ((cmd->arg & UINT32_C(0x80000000)) == 0u)
+        {
+          hc->saw_sd_cmd6_check = true;
+        }
+      else
+        {
+          hc->saw_sd_cmd6_switch = true;
+        }
+      memset(dst_rx, 0, 64u);
+      dst_rx[0] = 0x00u;
+      dst_rx[1] = 0x64u; /* 100 mA max current */
+      dst_rx[13] = 0x03u; /* Function 0 (DS) & Function 1 (HS) supported */
+      dst_rx[16] = 0x01u; /* Function 1 selected */
+      cmd->resp[0] = make_r1(4u, 0u);
+      return OS_RESULT_OK;
+    }
+
+  if (cmd->cmd_index == 8u && hc->profile == CARD_EMMC_32G)
+    {
+      uint32_t sec_cnt = 67108864u; /* 32 GB = 67,108,864 * 512B sectors */
+      if (byte_len != 512u || block_size_log2 != 9u || dst_rx == NULL)
+        {
+          return mock_typed_res(OS_INVALID_ARGUMENT, OS_DOMAIN_STORAGE, 0u, 0u);
+        }
+      if (via_dma)
+        {
+          hc->ctrl_dma_calls++;
+        }
+      memset(dst_rx, 0, 512u);
+      dst_rx[196] = 0x03u; /* HS 26 MHz + HS 52 MHz */
+      dst_rx[212] = (uint8_t)(sec_cnt & 0xFFu);
+      dst_rx[213] = (uint8_t)((sec_cnt >> 8u) & 0xFFu);
+      dst_rx[214] = (uint8_t)((sec_cnt >> 16u) & 0xFFu);
+      dst_rx[215] = (uint8_t)((sec_cnt >> 24u) & 0xFFu);
+      dst_rx[231] = hc->disable_emmc_trim_cap ? 0x00u : 0x10u; /* SEC_GB_CL_EN */
+      cmd->resp[0] = make_r1(4u, 0u);
+      return OS_RESULT_OK;
+    }
+
+  /* 2. Sector data-plane commands: CMD17, CMD18, CMD24, CMD25 */
+  hc->data_xfer_calls++;
+  hc->last_data_wire_addr = cmd->arg;
+  if (byte_len == 0u || (byte_len % OS_SDMMC_SECTOR_BYTES) != 0u ||
+      block_size_log2 != 9u)
+    {
+      hc->bad_sector_len_calls++;
+      return mock_typed_res(OS_ALIGNMENT_ERROR, OS_DOMAIN_STORAGE, 0u, byte_len);
+    }
+
+  if (via_dma)
+    {
+      if (is_in_shared_bounce_pool(raw_dma_addr))
+        {
+          hc->tier2b_shared_hits++;
+        }
+      else if (is_in_dedic_bounce_pool(raw_dma_addr))
+        {
+          hc->tier2a_dedic_hits++;
+        }
+      else
+        {
+          hc->tier1_zerocopy_hits++;
+        }
+    }
+
+  /* If card was left stuck in DATA/RCV without CMD12 recovery, fail! */
+  if (hc->card_state != 4u)
+    {
+      return mock_typed_res(OS_IO_ERROR, OS_DOMAIN_STORAGE, 0u, 0xBAD57A7Eu);
+    }
+
+  if (hc->next_data_fault == FAULT_OUT_OF_RANGE)
+    {
+      hc->next_data_fault = FAULT_NONE;
+      cmd->resp[0] = make_r1(4u, MOCK_R1_ADDR_OUT_OF_RANGE);
+      return OS_RESULT_OK;
+    }
+
+  if (hc->next_data_fault == FAULT_ADDR_MISALIGN)
+    {
+      hc->next_data_fault = FAULT_NONE;
+      cmd->resp[0] = make_r1(4u, MOCK_R1_ADDRESS_MISALIGN);
+      return OS_RESULT_OK;
+    }
+
+  if (hc->next_data_fault == FAULT_DCRCFAIL ||
+      hc->next_data_fault == FAULT_DTIMEOUT ||
+      hc->next_data_fault == FAULT_IDMATE)
+    {
+      mock_fault_kind fk = hc->next_data_fault;
+      hc->next_data_fault = FAULT_NONE;
+      hc->fault_triggered = true;
+      hc->saw_abort_halt_since_fault = false;
+      hc->abort_halt_before_cmd12 = false;
+      hc->card_state = (cmd->cmd_index == 17u || cmd->cmd_index == 18u)
+                         ? 5u /* DATA */
+                         : 6u /* RCV */;
+      return mock_typed_res(fk == FAULT_DTIMEOUT ? OS_TIMEOUT : OS_IO_ERROR,
+                          OS_DOMAIN_STORAGE,
+                          0u,
+                          (uint32_t)fk);
+    }
+
+  {
+    uint32_t nblocks = byte_len / OS_SDMMC_SECTOR_BYTES;
+    uint64_t start_lba;
+    uint32_t s;
+
+    if (mock_is_byte_addressed(hc->profile))
+      {
+        if ((cmd->arg % OS_SDMMC_SECTOR_BYTES) != 0u)
+          {
+            hc->bad_wire_addr_calls++;
+            cmd->resp[0] = make_r1(4u, MOCK_R1_ADDRESS_MISALIGN);
+            return OS_RESULT_OK;
+          }
+        start_lba = (uint64_t)(cmd->arg / OS_SDMMC_SECTOR_BYTES);
+      }
+    else
+      {
+        start_lba = (uint64_t)cmd->arg;
+      }
+
+    for (s = 0u; s < nblocks; s++)
+      {
+        uint8_t *dptr = disk_sector_ptr(start_lba + s);
+        size_t off = (size_t)s * OS_SDMMC_SECTOR_BYTES;
+
+        if (cmd->cmd_index == 17u || cmd->cmd_index == 18u)
+          {
+            if (dptr != NULL)
+              {
+                memcpy(dst_rx + off, dptr, OS_SDMMC_SECTOR_BYTES);
+              }
+            else
+              {
+                memset(dst_rx + off, 0xEE, OS_SDMMC_SECTOR_BYTES);
+              }
+          }
+        else if (cmd->cmd_index == 24u || cmd->cmd_index == 25u)
+          {
+            if (dptr != NULL && hc->next_data_fault != FAULT_WP_VIOLATION)
+              {
+                memcpy(dptr, src_tx + off, OS_SDMMC_SECTOR_BYTES);
+              }
+          }
+      }
+
+    if (cmd->cmd_index == 24u || cmd->cmd_index == 25u)
+      {
+        hc->prg_cmd13_polls_remaining = hc->inject_prg_polls_on_write;
+      }
+
+    if (hc->pending_cmd23_blocks > 0u)
+      {
+        hc->pending_cmd23_blocks = 0u;
+        hc->card_state = 4u;
+      }
+    else if (cmd->cmd_index == 18u)
+      {
+        hc->card_state = 5u; /* Open-ended read stays in DATA until CMD12! */
+      }
+    else if (cmd->cmd_index == 25u)
+      {
+        hc->card_state = 6u; /* Open-ended write stays in RCV until CMD12! */
+      }
+    else
+      {
+        hc->card_state = 4u;
+      }
+
+    cmd->resp[0] = make_r1(4u, 0u);
+    return OS_RESULT_OK;
+  }
+}
+
+static os_result mock_hc_xfer_poll(os_sdmmc_hc_backend *b,
+                                   os_sdmmc_cmd *cmd,
+                                   const uint8_t *tx_buf,
+                                   uint8_t *rx_buf,
+                                   uint32_t byte_len,
+                                   uint8_t block_size_log2,
+                                   uint32_t data_timeout_ms,
+                                   os_deadline deadline,
+                                   const volatile bool *abort_flag)
+{
+  mock_sdmmc_hc *hc = OS_CONTAINER_OF(b, mock_sdmmc_hc, base);
+  (void)data_timeout_ms;
+  (void)deadline;
+
+  if (abort_flag != NULL && *abort_flag)
+    {
+      return mock_typed_res(OS_CANCELLED, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+
+  hc->xfer_poll_calls++;
+  return mock_process_data_cmd(hc,
+                               cmd,
+                               tx_buf,
+                               rx_buf,
+                               byte_len,
+                               block_size_log2,
+                               true,
+                               false,
+                               0u);
+}
+
+static os_result mock_hc_xfer_irq(os_sdmmc_hc_backend *b,
+                                  os_sdmmc_cmd *cmd,
+                                  const uint8_t *tx_buf,
+                                  uint8_t *rx_buf,
+                                  uint32_t byte_len,
+                                  uint8_t block_size_log2,
+                                  uint32_t data_timeout_ms)
+{
+  mock_sdmmc_hc *hc = OS_CONTAINER_OF(b, mock_sdmmc_hc, base);
+  os_result res;
+  bool prev_isr;
+  (void)data_timeout_ms;
+
+  hc->xfer_irq_calls++;
+  res = mock_process_data_cmd(hc,
+                              cmd,
+                              tx_buf,
+                              rx_buf,
+                              byte_len,
+                              block_size_log2,
+                              false,
+                              false,
+                              0u);
+
+  prev_isr = g_host_in_isr;
+  g_host_in_isr = true;
+  os_sdmmc_hc_notify_xfer_done(hc->slot, res);
+  g_host_in_isr = prev_isr;
+  return OS_RESULT_OK;
+}
+
+static os_result mock_hc_xfer_dma(os_sdmmc_hc_backend *b,
+                                  os_sdmmc_cmd *cmd,
+                                  uintptr_t safe_dma_addr,
+                                  bool is_rx,
+                                  uint32_t byte_len,
+                                  uint8_t block_size_log2,
+                                  uint32_t data_timeout_ms)
+{
+  mock_sdmmc_hc *hc = OS_CONTAINER_OF(b, mock_sdmmc_hc, base);
+  uint8_t *bus_ptr = resolve_bus_ptr(safe_dma_addr);
+  os_result res;
+  bool prev_isr;
+  (void)data_timeout_ms;
+
+  hc->xfer_dma_calls++;
+  hc->async_halted = false;
+
+  if (hc->inject_launch_race_hotplug_vs_done &&
+      (cmd->cmd_index == 17u || cmd->cmd_index == 18u))
+    {
+      hc->inject_launch_race_hotplug_vs_done = false;
+      hc->card_present = false;
+      cmd->resp[0] = make_r1(4u, 0u);
+
+      /* Fire card_detect(false) FIRST during xfer_launching, then immediately
+       * fire notify_xfer_done(OS_RESULT_OK) to verify [B2-1] preserves the
+       * first terminal status (OS_MEDIA_CHANGED)!
+       */
+      prev_isr = g_host_in_isr;
+      g_host_in_isr = true;
+      os_sdmmc_hc_notify_card_detect(hc->slot, false);
+      os_sdmmc_hc_notify_xfer_done(hc->slot, OS_RESULT_OK);
+      g_host_in_isr = prev_isr;
+      return OS_RESULT_OK;
+    }
+
+  if (hc->stall_async_xfer && (cmd->cmd_index == 17u || cmd->cmd_index == 18u))
+    {
+      hc->fault_triggered = true;
+      hc->saw_abort_halt_since_fault = false;
+      hc->abort_halt_before_cmd12 = false;
+      hc->stalled_dma_addr = safe_dma_addr;
+      hc->stalled_byte_len = byte_len;
+      hc->stalled_start_lba = mock_is_byte_addressed(hc->profile)
+                                ? (uint64_t)(cmd->arg / OS_SDMMC_SECTOR_BYTES)
+                                : (uint64_t)cmd->arg;
+      hc->card_state = 5u; /* Card enters DATA state */
+      cmd->resp[0] = make_r1(4u, 0u);
+      if (hc->xfer_started_ev != NULL)
+        {
+          SetEvent(hc->xfer_started_ev);
+        }
+      /* Leave transfer pending until notify_xfer_done, abort, or timeout! */
+      return OS_RESULT_OK;
+    }
+
+  res = mock_process_data_cmd(hc,
+                              cmd,
+                              is_rx ? NULL : bus_ptr,
+                              is_rx ? bus_ptr : NULL,
+                              byte_len,
+                              block_size_log2,
+                              false,
+                              true,
+                              safe_dma_addr);
+
+  prev_isr = g_host_in_isr;
+  g_host_in_isr = true;
+  os_sdmmc_hc_notify_xfer_done(hc->slot, res);
+  g_host_in_isr = prev_isr;
+  return OS_RESULT_OK;
+}
+
+static void mock_hc_deinit_hw(os_sdmmc_hc_backend *b)
+{
+  mock_sdmmc_hc *hc = OS_CONTAINER_OF(b, mock_sdmmc_hc, base);
+
+  /* [ARCH-B4-1] Bus must already be released before deinit_hw tears down port */
+  if (!hc->bus_acquired)
+    {
+      g_hc_deinit_calls++;
+    }
+
+  if (hc->busy_sem_inited)
+    {
+      (void)nxsem_destroy(&hc->busy_sem);
+      hc->busy_sem_inited = false;
+    }
+
+  hc->dev = NULL;
+  hc->slot = NULL;
+  g_hc_in_use = false;
+}
+
+static const os_sdmmc_hc_backend_ops k_hc_ops_full =
+{
+  .acquire_bus_hw   = mock_hc_acquire_bus_hw,
+  .release_bus_hw   = mock_hc_release_bus_hw,
+  .set_bus          = mock_hc_set_bus,
+  .power_up_clocks  = mock_hc_power_up_clocks,
+  .power_off        = mock_hc_power_off,
+  .get_slot_signals = mock_hc_get_slot_signals,
+  .exec_cmd         = mock_hc_exec_cmd,
+  .wait_busy        = mock_hc_wait_busy,
+  .xfer_poll        = mock_hc_xfer_poll,
+  .xfer_irq         = mock_hc_xfer_irq,
+  .xfer_dma         = mock_hc_xfer_dma,
+  .abort_halt       = mock_hc_abort_halt,
+  .wake_waiters     = mock_hc_wake_waiters,
+  .deinit_hw        = mock_hc_deinit_hw
+};
+
+/* Pure-DMA backend ops (xfer_poll == NULL && xfer_irq == NULL) for [D-6] */
+static const os_sdmmc_hc_backend_ops k_hc_ops_pure_dma =
+{
+  .acquire_bus_hw   = mock_hc_acquire_bus_hw,
+  .release_bus_hw   = mock_hc_release_bus_hw,
+  .set_bus          = mock_hc_set_bus,
+  .power_up_clocks  = mock_hc_power_up_clocks,
+  .power_off        = mock_hc_power_off,
+  .get_slot_signals = mock_hc_get_slot_signals,
+  .exec_cmd         = mock_hc_exec_cmd,
+  .wait_busy        = mock_hc_wait_busy,
+  .xfer_poll        = NULL,
+  .xfer_irq         = NULL,
+  .xfer_dma         = mock_hc_xfer_dma,
+  .abort_halt       = mock_hc_abort_halt
+};
+
+typedef struct mock_probe_setup
+{
+  mock_card_profile profile;
+  bool card_present;
+  bool write_protected;
+  bool wipe_disk;
+  os_sdmmc_slot_caps caps;
+  const os_sdmmc_hc_backend_ops *ops;
+} mock_probe_setup;
+
+static mock_probe_setup g_pending_probe;
+
+static os_result mock_sdmmc_drv_probe(const os_device_desc *dev,
+                                      const struct mock_sdmmc_drv_cfg *cfg)
+{
+  HANDLE start_ev = g_hc.xfer_started_ev;
+  HANDLE abort_ev = g_hc.xfer_abort_ev;
+  HANDLE busy_ev = g_hc.busy_started_ev;
+
+  (void)cfg;
+  if (g_hc.busy_sem_inited)
+    {
+      (void)nxsem_destroy(&g_hc.busy_sem);
+      g_hc.busy_sem_inited = false;
+    }
+  memset(&g_hc, 0, sizeof(g_hc));
+  if (g_pending_probe.wipe_disk)
+    {
+      memset(g_disk_low, 0xFF, sizeof(g_disk_low));
+      memset(g_disk_high, 0xFF, sizeof(g_disk_high));
+      memset(g_disk_sdsc_eof, 0xFF, sizeof(g_disk_sdsc_eof));
+      memset(g_disk_extreme, 0xFF, sizeof(g_disk_extreme));
+    }
+
+  spin_lock_init(&g_hc.busy_lock);
+  (void)nxsem_init(&g_hc.busy_sem, 0, 0);
+  g_hc.busy_sem_inited = true;
+  g_hc.base.ops = g_pending_probe.ops != NULL
+                    ? g_pending_probe.ops
+                    : &k_hc_ops_full;
+  g_hc.dev = dev;
+  g_hc.slot = &g_sdmmc_slot;
+  g_hc_in_use = (g_hc.base.ops->deinit_hw != NULL);
+  g_hc.caps = g_pending_probe.caps;
+  g_hc.profile = g_pending_probe.profile;
+  g_hc.card_present = g_pending_probe.card_present;
+  g_hc.write_protected = g_pending_probe.write_protected;
+  g_hc.acmd41_polls_until_ready = 2u;
+  g_hc.cmd1_polls_until_ready = 2u;
+  g_hc.inject_r3_pseudo_ccrc = true;
+  g_hc.xfer_started_ev = start_ev;
+  g_hc.xfer_abort_ev = abort_ev;
+  g_hc.busy_started_ev = busy_ev;
+  if (start_ev != NULL)
+    {
+      ResetEvent(start_ev);
+    }
+  if (abort_ev != NULL)
+    {
+      ResetEvent(abort_ev);
+    }
+  if (busy_ev != NULL)
+    {
+      ResetEvent(busy_ev);
+    }
+
+  return os_sdmmc_slot_init(&g_sdmmc_slot, dev, &g_hc.base, &g_hc.caps);
+}
+
+OS_DRIVER(g_mock_sdmmc_driver, struct mock_sdmmc_drv_cfg, mock_sdmmc_drv_probe);
+
+/* Minimal standard FDT builder in .bss */
+typedef struct fdt_buf
+{
+  uint8_t sblk[4096];
+  size_t slen;
+  uint8_t str[1024];
+  size_t str_len;
+} fdt_buf;
+
+static fdt_buf g_fb;
+
+static void write_be32(uint8_t *p, uint32_t v)
+{
+  p[0] = (uint8_t)((v >> 24) & 0xFFu);
+  p[1] = (uint8_t)((v >> 16) & 0xFFu);
+  p[2] = (uint8_t)((v >> 8) & 0xFFu);
+  p[3] = (uint8_t)(v & 0xFFu);
+}
+
+static void fb_w32(fdt_buf *fb, uint32_t v)
+{
+  write_be32(fb->sblk + fb->slen, v);
+  fb->slen += 4u;
+}
+
+static uint32_t fb_str_off(fdt_buf *fb, const char *s)
+{
+  size_t off = 0u;
+  size_t nlen = strlen(s) + 1u;
+  while (off < fb->str_len)
+    {
+      if (strcmp((const char *)(fb->str + off), s) == 0)
+        {
+          return (uint32_t)off;
+        }
+      off += strlen((const char *)(fb->str + off)) + 1u;
+    }
+  memcpy(fb->str + fb->str_len, s, nlen);
+  off = fb->str_len;
+  fb->str_len += nlen;
+  return (uint32_t)off;
+}
+
+static void fb_begin(fdt_buf *fb, const char *name)
+{
+  size_t nlen = strlen(name) + 1u;
+  fb_w32(fb, FDT_BEGIN_NODE);
+  memcpy(fb->sblk + fb->slen, name, nlen);
+  fb->slen += nlen;
+  while ((fb->slen & 3u) != 0u)
+    {
+      fb->sblk[fb->slen++] = 0u;
+    }
+}
+
+static void fb_end(fdt_buf *fb)
+{
+  fb_w32(fb, FDT_END_NODE);
+}
+
+static void fb_prop_u32(fdt_buf *fb, const char *name, uint32_t v)
+{
+  uint32_t noff = fb_str_off(fb, name);
+  fb_w32(fb, FDT_PROP);
+  fb_w32(fb, 4u);
+  fb_w32(fb, noff);
+  fb_w32(fb, v);
+}
+
+static void fb_prop_str(fdt_buf *fb, const char *name, const char *s)
+{
+  uint32_t noff = fb_str_off(fb, name);
+  size_t sl = strlen(s) + 1u;
+  fb_w32(fb, FDT_PROP);
+  fb_w32(fb, (uint32_t)sl);
+  fb_w32(fb, noff);
+  memcpy(fb->sblk + fb->slen, s, sl);
+  fb->slen += sl;
+  while ((fb->slen & 3u) != 0u)
+    {
+      fb->sblk[fb->slen++] = 0u;
+    }
+}
+
+static void fb_prop_bytes(fdt_buf *fb,
+                           const char *name,
+                           const uint8_t *data,
+                           size_t len)
+{
+  uint32_t noff = fb_str_off(fb, name);
+  fb_w32(fb, FDT_PROP);
+  fb_w32(fb, (uint32_t)len);
+  fb_w32(fb, noff);
+  if (len > 0u && data != NULL)
+    {
+      memcpy(fb->sblk + fb->slen, data, len);
+      fb->slen += len;
+      while ((fb->slen & 3u) != 0u)
+        {
+          fb->sblk[fb->slen++] = 0u;
+        }
+    }
+}
+
+static uint32_t crc32_ieee_slot(const uint8_t *blob,
+                                uint32_t total_size,
+                                uint32_t crc_off)
+{
+  uint32_t crc = UINT32_C(0xFFFFFFFF);
+  uint32_t i;
+  for (i = 0u; i < total_size; i++)
+    {
+      uint8_t b = (i >= crc_off && i < crc_off + 4u) ? 0u : blob[i];
+      int bit;
+      crc ^= (uint32_t)b;
+      for (bit = 0; bit < 8; bit++)
+        {
+          crc = (crc & 1u) != 0u
+                  ? ((crc >> 1) ^ UINT32_C(0xEDB88320))
+                  : (crc >> 1);
+        }
+    }
+  return crc ^ UINT32_C(0xFFFFFFFF);
+}
+
+static uint32_t finalize_fdt(const fdt_buf *fb,
+                             uint32_t crc_sblk_off,
+                             uint8_t *out,
+                             size_t out_cap)
+{
+  uint32_t rsv_off = 40u;
+  uint32_t struct_off = 56u;
+  uint32_t strings_off = struct_off + (uint32_t)fb->slen;
+  uint32_t fdt_size = strings_off + (uint32_t)fb->str_len;
+  uint32_t crc_off = struct_off + crc_sblk_off;
+
+  if (fdt_size > out_cap)
+    {
+      return 0u;
+    }
+
+  memset(out, 0, fdt_size);
+  write_be32(out + 0x00u, FDT_MAGIC);
+  write_be32(out + 0x04u, fdt_size);
+  write_be32(out + 0x08u, struct_off);
+  write_be32(out + 0x0Cu, strings_off);
+  write_be32(out + 0x10u, rsv_off);
+  write_be32(out + 0x14u, 17u);
+  write_be32(out + 0x18u, 16u);
+  write_be32(out + 0x1Cu, 0u);
+  write_be32(out + 0x20u, (uint32_t)fb->str_len);
+  write_be32(out + 0x24u, (uint32_t)fb->slen);
+  memcpy(out + struct_off, fb->sblk, fb->slen);
+  memcpy(out + strings_off, fb->str, fb->str_len);
+  write_be32(out + crc_off, crc32_ieee_slot(out, fdt_size, crc_off));
+  return fdt_size;
+}
+
+static const os_dtb_field_desc g_clk_fields[] =
+{
+  { "id", OS_DTB_FIELD_U32, offsetof(struct mock_clk_cfg, id), 4u, NULL, 0u, 0u, 0u }
+};
+
+static const os_dtb_field_desc g_irq_fields[] =
+{
+  { "irqn", OS_DTB_FIELD_U32, offsetof(struct mock_irq_cfg, irqn), 4u, NULL, 0u, 0u, 0u }
+};
+
+static const os_dtb_field_desc g_sdmmc_hw_fields[] =
+{
+  { "slot_id", OS_DTB_FIELD_U32, offsetof(struct mock_sdmmc_drv_cfg, slot_id), 4u, NULL, 0u, 0u, 0u }
+};
+
+static const os_dtb_field_desc g_dma_caps_fields[] =
+{
+  { "tx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_mode), 1u, NULL, 0u, 0u, 0u },
+  { "tx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_master_id), 1u, NULL, 0u, 0u, 0u },
+  { "tx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, tx_align_bytes), 2u, NULL, 0u, 0u, 0u },
+  { "tx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, tx_max_step_bytes), 4u, NULL, 0u, 0u, 0u },
+  { "rx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_mode), 1u, NULL, 0u, 0u, 0u },
+  { "rx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_master_id), 1u, NULL, 0u, 0u, 0u },
+  { "rx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, rx_align_bytes), 2u, NULL, 0u, 0u, 0u },
+  { "rx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, rx_max_step_bytes), 4u, NULL, 0u, 0u, 0u }
+};
+
+static const os_dtb_field_desc g_block_fam_fields[] =
+{
+  { "vfs_path", OS_DTB_FIELD_STR, offsetof(os_block_family_config_t, vfs_path), sizeof(const char *), NULL, 0u, 0u, 0u },
+  { "bounce_buf", OS_DTB_FIELD_REF_STORAGE, offsetof(os_block_family_config_t, bounce_buf), sizeof(uint8_t *), NULL, 0u, 0u, 0u },
+  { "bounce_bytes", OS_DTB_FIELD_U32, offsetof(os_block_family_config_t, bounce_bytes), 4u, NULL, 0u, 0u, 0u },
+  { "max_hz", OS_DTB_FIELD_U32, offsetof(os_block_family_config_t, max_hz), 4u, NULL, 0u, 0u, 0u },
+  { "dma", OS_DTB_FIELD_STRUCT, offsetof(os_block_family_config_t, dma), sizeof(os_family_dma_caps),
+    g_dma_caps_fields, 8u, sizeof(os_family_dma_caps), 0u }
+};
+
+static const uint8_t k_sdmmc_fp[OS_DTB_FINGERPRINT_BYTES] =
+{
+  0x51u, 0x52u, 0x53u, 0x54u, 0x55u, 0x56u, 0x57u, 0x58u,
+  0x59u, 0x5Au, 0x5Bu, 0x5Cu, 0x5Du, 0x5Eu, 0x5Fu, 0x60u,
+  0x61u, 0x62u, 0x63u, 0x64u, 0x65u, 0x66u, 0x67u, 0x68u,
+  0x69u, 0x6Au, 0x6Bu, 0x6Cu, 0x6Du, 0x6Eu, 0x6Fu, 0x70u
+};
+
+static const os_provider_entry g_providers[] =
+{
+  { "g_mock_clk_prov", &g_mock_clk_prov.base, g_clk_fields, 1u },
+  { "g_mock_irq_prov", &g_mock_irq_prov.base, g_irq_fields, 1u }
+};
+
+static const os_driver_entry g_drivers[] =
+{
+  { "test,mock-sdmmc", &g_mock_sdmmc_driver, g_sdmmc_hw_fields, 1u }
+};
+
+static const os_storage_pool_desc g_spools[] =
+{
+  {
+    "g_os_block_bounce_pool",
+    "AXI_SRAM",
+    g_axi_cpu_cache + AXI_DEDIC_POOL_OFF,
+    2048u,
+    64u,
+    UINT64_C(1) << MASTER_SDMMC2,
+    OS_FAMILY_BLOCK
+  }
+};
+
+static const os_family_entry g_families[] =
+{
+  {
+    .family              = OS_FAMILY_BLOCK,
+    .family_config_size  = sizeof(os_block_family_config_t),
+    .family_config_align = _Alignof(os_block_family_config_t),
+    .family_fields       = g_block_fam_fields,
+    .family_field_count  = 5u,
+    .dev_pool            = (uint8_t *)g_block_devs,
+    .dev_stride          = sizeof(os_block_dev),
+    .dev_capacity        = 2u
+  }
+};
+
+static os_alias_entry g_aliases[] =
+{
+  { "sdcard", OS_FAMILY_BLOCK, false, NULL }
+};
+
+static const os_block_alias k_alias_sdcard = { "sdcard", false };
+
+static void setup_memory_topology(void)
+{
+  uint32_t i;
+
+  for (i = 0u; i < sizeof(g_flash_ro); i++)
+    {
+      g_flash_ro[i] = (uint8_t)(0x93u ^ ((i * 29u) & 0xFFu));
+    }
+
+  memset(g_mem_windows, 0, sizeof(g_mem_windows));
+
+  /* 0: DTCM (CPU-only, unreachable by SDMMC2 IDMA) */
+  g_mem_windows[0].name = "DTCM";
+  g_mem_windows[0].cpu_base = (uintptr_t)g_dtcm_arena;
+  g_mem_windows[0].dma_base = (uintptr_t)g_dtcm_arena;
+  g_mem_windows[0].size = sizeof(g_dtcm_arena);
+  g_mem_windows[0].master_mask = 0ULL;
+  g_mem_windows[0].access = OS_MEMORY_ACCESS_RW;
+  g_mem_windows[0].cache_policy = OS_CACHE_POLICY_NONE;
+  g_mem_windows[0].cache_line_bytes = 0u;
+
+  /* 1: AXI_SRAM (Write-Back 32B cache line, reachable by SDMMC2 IDMA) */
+  g_mem_windows[1].name = "AXI_SRAM";
+  g_mem_windows[1].cpu_base = (uintptr_t)g_axi_cpu_cache;
+  g_mem_windows[1].dma_base = (uintptr_t)g_axi_cpu_cache + (uintptr_t)0x10000000u;
+  g_mem_windows[1].size = AXI_ARENA_BYTES;
+  g_mem_windows[1].master_mask = UINT64_C(1) << MASTER_SDMMC2;
+  g_mem_windows[1].access = OS_MEMORY_ACCESS_RW;
+  g_mem_windows[1].cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+  g_mem_windows[1].cache_line_bytes = CACHE_LINE_BYTES;
+
+  /* 2: FLASH (Read-only, reachable by SDMMC2 IDMA via D2-to-D1 bridge) */
+  g_mem_windows[2].name = "FLASH";
+  g_mem_windows[2].cpu_base = (uintptr_t)g_flash_ro;
+  g_mem_windows[2].dma_base = (uintptr_t)g_flash_ro;
+  g_mem_windows[2].size = sizeof(g_flash_ro);
+  g_mem_windows[2].master_mask = UINT64_C(1) << MASTER_SDMMC2;
+  g_mem_windows[2].access = OS_MEMORY_ACCESS_READ | OS_MEMORY_ACCESS_EXECUTE;
+  g_mem_windows[2].cache_policy = OS_CACHE_POLICY_NONE;
+  g_mem_windows[2].cache_line_bytes = 0u;
+
+  /* Chip-shared 512B x 4 WB Cacheable bounce pool for Tier-2B */
+  g_shared_pools[0].buffer = g_axi_cpu_cache + AXI_SHARED_POOL_OFF;
+  g_shared_pools[0].block_bytes = 512u;
+  g_shared_pools[0].block_count = 4u;
+  g_shared_pools[0].master_mask = UINT64_C(1) << MASTER_SDMMC2;
+
+  memset(&g_mem_topo, 0, sizeof(g_mem_topo));
+  g_mem_topo.windows = g_mem_windows;
+  g_mem_topo.window_count = 3u;
+  g_mem_topo.cache_ops = &k_sim_cache_ops;
+  g_mem_topo.bounce_pools = g_shared_pools;
+  g_mem_topo.bounce_pool_count = 1u;
+
+  /* Also map g_sdmmc_slot into a fourth coherent window when pure-DMA maps ctrl_scratch */
+}
+
+static os_memory_window g_mem_windows_with_slot[6];
+static uint32_t g_override_max_step_bytes;
+
+static os_result install_full_memory_topology(void)
+{
+  setup_memory_topology();
+  memset(g_mem_windows_with_slot, 0, sizeof(g_mem_windows_with_slot));
+  memcpy(g_mem_windows_with_slot, g_mem_windows, sizeof(g_mem_windows));
+
+  /* 3: Kernel .bss window hosting g_sdmmc_slot (WB 32B cache line, SDMMC2 reachable) */
+  g_mem_windows_with_slot[3].name = "KERNEL_SRAM";
+  g_mem_windows_with_slot[3].cpu_base = (uintptr_t)&g_sdmmc_slot;
+  g_mem_windows_with_slot[3].dma_base = (uintptr_t)&g_sdmmc_slot;
+  g_mem_windows_with_slot[3].size = sizeof(g_sdmmc_slot);
+  g_mem_windows_with_slot[3].master_mask = UINT64_C(1) << MASTER_SDMMC2;
+  g_mem_windows_with_slot[3].access = OS_MEMORY_ACCESS_RW;
+  g_mem_windows_with_slot[3].cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+  g_mem_windows_with_slot[3].cache_line_bytes = CACHE_LINE_BYTES;
+
+  /* 4 & 5: Two strictly adjacent RW SRAM windows (unreachable by IDMA -> bounce)
+   * over g_adj_sram[0..1024) and g_adj_sram[1024..2048) for [B2-3] cross-seam test!
+   */
+  g_mem_windows_with_slot[4].name = "SRAM_ADJ_A";
+  g_mem_windows_with_slot[4].cpu_base = (uintptr_t)g_adj_sram;
+  g_mem_windows_with_slot[4].dma_base = (uintptr_t)g_adj_sram;
+  g_mem_windows_with_slot[4].size = 2u * OS_SDMMC_SECTOR_BYTES;
+  g_mem_windows_with_slot[4].master_mask = 0ULL;
+  g_mem_windows_with_slot[4].access = OS_MEMORY_ACCESS_RW;
+  g_mem_windows_with_slot[4].cache_policy = OS_CACHE_POLICY_NONE;
+  g_mem_windows_with_slot[4].cache_line_bytes = 0u;
+
+  g_mem_windows_with_slot[5].name = "SRAM_ADJ_B";
+  g_mem_windows_with_slot[5].cpu_base =
+    (uintptr_t)(g_adj_sram + 2u * OS_SDMMC_SECTOR_BYTES);
+  g_mem_windows_with_slot[5].dma_base =
+    (uintptr_t)(g_adj_sram + 2u * OS_SDMMC_SECTOR_BYTES);
+  g_mem_windows_with_slot[5].size = 2u * OS_SDMMC_SECTOR_BYTES;
+  g_mem_windows_with_slot[5].master_mask = 0ULL;
+  g_mem_windows_with_slot[5].access = OS_MEMORY_ACCESS_RW;
+  g_mem_windows_with_slot[5].cache_policy = OS_CACHE_POLICY_NONE;
+  g_mem_windows_with_slot[5].cache_line_bytes = 0u;
+
+  g_mem_topo.windows = g_mem_windows_with_slot;
+  g_mem_topo.window_count = 6u;
+
+  os_dma_reset();
+  return os_dma_set_memory_topology(&g_mem_topo);
+}
+
+static uint32_t build_sdmmc_dtb(const char *vfs_path,
+                                uint32_t bounce_bytes,
+                                uint32_t max_hz,
+                                uint8_t transport_mode,
+                                uint8_t *out,
+                                size_t out_cap)
+{
+  uint32_t crc_sblk_off;
+  memset(&g_fb, 0, sizeof(g_fb));
+
+  fb_begin(&g_fb, "");
+  fb_prop_u32(&g_fb, "format-version", OS_DTB_FORMAT_VERSION);
+  crc_sblk_off = (uint32_t)(g_fb.slen + 12u);
+  fb_prop_u32(&g_fb, "crc32", 0u);
+  fb_prop_bytes(&g_fb, "firmware-fingerprint", k_sdmmc_fp, OS_DTB_FINGERPRINT_BYTES);
+  fb_prop_str(&g_fb, "board", "ics-stm32h723zg-sdmmc-test");
+
+  fb_begin(&g_fb, "chosen");
+  fb_end(&g_fb);
+
+  fb_begin(&g_fb, "aliases");
+  fb_prop_str(&g_fb, "sdcard", "sd0");
+  fb_end(&g_fb);
+
+  fb_begin(&g_fb, "providers");
+  fb_prop_u32(&g_fb, "count", 2u);
+  fb_begin(&g_fb, "g_mock_clk_prov");
+  fb_prop_u32(&g_fb, "phandle", 1u);
+  fb_prop_str(&g_fb, "symbol", "g_mock_clk_prov");
+  fb_prop_u32(&g_fb, "kind", OS_RESOURCE_CLOCK);
+  fb_end(&g_fb);
+  fb_begin(&g_fb, "g_mock_irq_prov");
+  fb_prop_u32(&g_fb, "phandle", 2u);
+  fb_prop_str(&g_fb, "symbol", "g_mock_irq_prov");
+  fb_prop_u32(&g_fb, "kind", OS_RESOURCE_IRQ);
+  fb_end(&g_fb);
+  fb_end(&g_fb);
+
+  fb_begin(&g_fb, "devices");
+  fb_prop_u32(&g_fb, "count", 1u);
+
+  fb_begin(&g_fb, "sd0");
+  fb_prop_u32(&g_fb, "phandle", 10u);
+  fb_prop_str(&g_fb, "compatible", "test,mock-sdmmc");
+  fb_prop_str(&g_fb, "family", "block");
+  fb_prop_u32(&g_fb, "init-level", OS_INIT_LEVEL_BUS);
+
+  fb_begin(&g_fb, "resources");
+  fb_prop_u32(&g_fb, "count", 2u);
+  fb_begin(&g_fb, "item-0");
+  fb_prop_u32(&g_fb, "provider", 1u);
+  fb_prop_u32(&g_fb, "kind", OS_RESOURCE_CLOCK);
+  fb_begin(&g_fb, "config");
+  fb_prop_u32(&g_fb, "id", 2u);
+  fb_end(&g_fb);
+  fb_end(&g_fb);
+  fb_begin(&g_fb, "item-1");
+  fb_prop_u32(&g_fb, "provider", 2u);
+  fb_prop_u32(&g_fb, "kind", OS_RESOURCE_IRQ);
+  fb_begin(&g_fb, "config");
+  fb_prop_u32(&g_fb, "irqn", 124u);
+  fb_end(&g_fb);
+  fb_end(&g_fb);
+  fb_end(&g_fb);
+
+  fb_begin(&g_fb, "family-config");
+  fb_prop_str(&g_fb, "vfs_path", vfs_path);
+  if (bounce_bytes > 0u)
+    {
+      fb_begin(&g_fb, "bounce_buf");
+      fb_prop_str(&g_fb, "storage-name", "g_os_block_bounce_pool");
+      fb_prop_u32(&g_fb, "bytes", bounce_bytes);
+      fb_prop_u32(&g_fb, "align", 64u);
+      fb_prop_str(&g_fb, "memory-domain", "AXI_SRAM");
+      fb_end(&g_fb);
+    }
+  else
+    {
+      fb_prop_bytes(&g_fb, "bounce_buf", NULL, 0u);
+    }
+  fb_prop_u32(&g_fb, "bounce_bytes", bounce_bytes);
+  fb_prop_u32(&g_fb, "max_hz", max_hz);
+  fb_begin(&g_fb, "dma");
+  fb_prop_u32(&g_fb, "tx_mode", transport_mode);
+  fb_prop_u32(&g_fb, "tx_master_id", MASTER_SDMMC2);
+  fb_prop_u32(&g_fb, "tx_align_bytes", 4u);
+  fb_prop_u32(&g_fb,
+              "tx_max_step_bytes",
+              g_override_max_step_bytes != 0u
+                ? g_override_max_step_bytes
+                : (65535u * OS_SDMMC_SECTOR_BYTES));
+  fb_prop_u32(&g_fb, "rx_mode", transport_mode);
+  fb_prop_u32(&g_fb, "rx_master_id", MASTER_SDMMC2);
+  fb_prop_u32(&g_fb, "rx_align_bytes", 4u);
+  fb_prop_u32(&g_fb,
+              "rx_max_step_bytes",
+              g_override_max_step_bytes != 0u
+                ? g_override_max_step_bytes
+                : (65535u * OS_SDMMC_SECTOR_BYTES));
+  fb_end(&g_fb);
+  fb_end(&g_fb);
+
+  fb_begin(&g_fb, "hw-config");
+  fb_prop_u32(&g_fb, "slot_id", 2u);
+  fb_end(&g_fb);
+  fb_end(&g_fb);
+
+  fb_end(&g_fb);
+  fb_end(&g_fb);
+  fb_w32(&g_fb, FDT_END);
+
+  return finalize_fdt(&g_fb, crc_sblk_off, out, out_cap);
+}
+
+static uint32_t build_empty_dtb(uint8_t *out, size_t out_cap)
+{
+  uint32_t crc_sblk_off;
+  memset(&g_fb, 0, sizeof(g_fb));
+
+  fb_begin(&g_fb, "");
+  fb_prop_u32(&g_fb, "format-version", OS_DTB_FORMAT_VERSION);
+  crc_sblk_off = (uint32_t)(g_fb.slen + 12u);
+  fb_prop_u32(&g_fb, "crc32", 0u);
+  fb_prop_bytes(&g_fb, "firmware-fingerprint", k_sdmmc_fp, OS_DTB_FINGERPRINT_BYTES);
+  fb_prop_str(&g_fb, "board", "ics-stm32h723zg-sdmmc-empty");
+
+  fb_begin(&g_fb, "chosen");
+  fb_end(&g_fb);
+
+  fb_begin(&g_fb, "aliases");
+  fb_end(&g_fb);
+
+  fb_begin(&g_fb, "providers");
+  fb_prop_u32(&g_fb, "count", 0u);
+  fb_end(&g_fb);
+
+  fb_begin(&g_fb, "devices");
+  fb_prop_u32(&g_fb, "count", 0u);
+  fb_end(&g_fb);
+
+  fb_end(&g_fb);
+  fb_w32(&g_fb, FDT_END);
+
+  return finalize_fdt(&g_fb, crc_sblk_off, out, out_cap);
+}
+
+static os_result boot_sdmmc_env_ex(const char *vfs_path,
+                                   mock_card_profile profile,
+                                   bool card_present,
+                                   bool write_protected,
+                                   bool has_card_detect,
+                                   bool has_write_protect,
+                                   bool removable,
+                                   bool wipe_disk,
+                                   os_sdmmc_bus_width max_width,
+                                   os_sdmmc_media_policy policy,
+                                   uint8_t transport_mode,
+                                   uint32_t max_hz,
+                                   uint32_t bounce_bytes,
+                                   const os_sdmmc_hc_backend_ops *ops_override)
+{
+  uint32_t dtb_len;
+  os_result res;
+
+  /* [ARCH-B2-1] Zero manual reset calls here: os_platform_boot() below must
+   * automatically invoke os_sdmmc_reset_all() -> os_block_family_reset()!
+   */
+  res = install_full_memory_topology();
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  memset(&g_pending_probe, 0, sizeof(g_pending_probe));
+  g_pending_probe.profile = profile;
+  g_pending_probe.card_present = card_present;
+  g_pending_probe.write_protected = write_protected;
+  g_pending_probe.wipe_disk = wipe_disk;
+  g_pending_probe.ops = ops_override;
+  g_pending_probe.caps.max_bus_width = max_width;
+  g_pending_probe.caps.media_policy = policy;
+  g_pending_probe.caps.max_data_bytes = 65535u * OS_SDMMC_SECTOR_BYTES; /* 0x01FFFE00u */
+  g_pending_probe.caps.removable = removable;
+  g_pending_probe.caps.has_card_detect = has_card_detect;
+  g_pending_probe.caps.has_write_protect = has_write_protect;
+  g_pending_probe.caps.supports_1v8_signaling = false;
+
+  dtb_len = build_sdmmc_dtb(vfs_path,
+                            bounce_bytes,
+                            max_hz,
+                            transport_mode,
+                            g_dtb_blob,
+                            sizeof(g_dtb_blob));
+  if (dtb_len == 0u)
+    {
+      return mock_typed_res(OS_NO_MEMORY, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+
+  memset(&g_boot_desc, 0, sizeof(g_boot_desc));
+  g_boot_desc.drivers = g_drivers;
+  g_boot_desc.driver_count = 1u;
+  g_boot_desc.providers = g_providers;
+  g_boot_desc.provider_count = 2u;
+  g_boot_desc.families = g_families;
+  g_boot_desc.family_count = 1u;
+  g_boot_desc.storage_pools = g_spools;
+  g_boot_desc.storage_pool_count = 1u;
+  g_boot_desc.devices = g_dev_descs;
+  g_boot_desc.device_capacity = 2u;
+  g_boot_desc.resource_pool = g_res_pool;
+  g_boot_desc.resource_capacity = 8u;
+  g_boot_desc.config_arena = g_cfg_arena;
+  g_boot_desc.config_arena_bytes = sizeof(g_cfg_arena);
+  g_boot_desc.aliases = g_aliases;
+  g_boot_desc.alias_count = 1u;
+  g_boot_desc.system_clock_hz = UINT64_C(550000000);
+  g_boot_desc.default_dtb = g_dtb_blob;
+  g_boot_desc.default_dtb_size = dtb_len;
+  memcpy(g_boot_desc.expected_fingerprint, k_sdmmc_fp, OS_DTB_FINGERPRINT_BYTES);
+
+  return os_platform_boot(g_dtb_blob, dtb_len, &g_boot_desc);
+}
+
+static os_result boot_sdmmc_env(mock_card_profile profile,
+                                bool card_present,
+                                os_sdmmc_bus_width max_width,
+                                os_sdmmc_media_policy policy,
+                                uint8_t transport_mode,
+                                uint32_t max_hz,
+                                uint32_t bounce_bytes,
+                                const os_sdmmc_hc_backend_ops *ops_override)
+{
+  return boot_sdmmc_env_ex("/dev/sd0",
+                           profile,
+                           card_present,
+                           false,
+                           true,
+                           true,
+                           profile != CARD_EMMC_32G,
+                           true,
+                           max_width,
+                           policy,
+                           transport_mode,
+                           max_hz,
+                           bounce_bytes,
+                           ops_override);
+}
+
+static void fill_pattern(uint8_t *dst, size_t bytes, uint8_t seed)
+{
+  size_t i;
+  for (i = 0u; i < bytes; i++)
+    {
+      dst[i] = (uint8_t)(((i * 37u) + seed) & 0xFFu);
+    }
+}
+
+static void sync_axi_arena_clean(void)
+{
+  memcpy(g_axi_bus_ram, g_axi_cpu_cache, AXI_ARENA_BYTES);
+}
+
+static void prepare_canary_slice(uint8_t *arena_cpu,
+                                 uint8_t *arena_bus_opt,
+                                 size_t slice_off,
+                                 size_t slice_len,
+                                 uint8_t init_payload)
+{
+  memset(arena_cpu + slice_off - CANARY_BYTES, CANARY_VAL, CANARY_BYTES);
+  memset(arena_cpu + slice_off, init_payload, slice_len);
+  memset(arena_cpu + slice_off + slice_len, CANARY_VAL, CANARY_BYTES);
+
+  if (arena_bus_opt != NULL)
+    {
+      /* Poison backing physical RAM in the canary cache lines so any illegal
+       * D-Cache Invalidate on unaligned edges immediately corrupts g_axi_cpu_cache!
+       */
+      memset(arena_bus_opt + slice_off - CANARY_BYTES,
+             BUS_POISON_VAL,
+             CANARY_BYTES + slice_len + CANARY_BYTES);
+    }
+}
+
+static bool verify_canaries_intact(const uint8_t *arena_cpu,
+                                   size_t slice_off,
+                                   size_t slice_len)
+{
+  size_t i;
+  for (i = 0u; i < CANARY_BYTES; i++)
+    {
+      if (arena_cpu[slice_off - CANARY_BYTES + i] != CANARY_VAL)
+        {
+          return false;
+        }
+      if (arena_cpu[slice_off + slice_len + i] != CANARY_VAL)
+        {
+          return false;
+        }
+    }
+  return true;
+}
+
+/* =========================================================================
+ * 1) Card Protocol Matrix: SDSC (v1/v2), SDHC, SDXC, eMMC + S18R==0 & AUTO
+ * ========================================================================= */
+static int test_card_profiles_and_s18r_guard(void)
+{
+  os_block blk = { 0u };
+  os_block_info info;
+  uint8_t *tx = g_axi_cpu_cache + 256u;
+  uint8_t *rx = g_axi_cpu_cache + 4096u;
+
+  /* 1A. Empty slot boot -> READY, clock/IRQ parked, open -> OS_NO_MEDIA */
+  TEST_CHECK(boot_sdmmc_env(CARD_NONE,
+                            false,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            2048u,
+                            NULL).code == OS_OK);
+  TEST_CHECK(g_clk_active_count == 0 && g_irq_active_count == 0);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_NO_MEDIA);
+  TEST_CHECK(g_clk_active_count == 0 && g_irq_active_count == 0);
+
+  /* Card slot reports present via CD, but dead/missing card doesn't answer CMD55 */
+  g_hc.card_present = true;
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_NO_MEDIA);
+  TEST_CHECK(!g_hc.powered_on && g_clk_active_count == 0 && g_irq_active_count == 0);
+
+  /* 1B. SDSC 1 GB (SD v1.x: CMD8 timeout degradation + byte addressing + CMD16 + CMD12) */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDSC_V1,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            2048u,
+                            NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(g_clk_active_count == 1 && g_irq_active_count == 1);
+  TEST_CHECK(g_hc.saw_acmd41 && !g_hc.acmd41_had_s18r && !g_hc.acmd41_had_hcs);
+  TEST_CHECK(g_hc.saw_cmd16 && g_hc.saw_acmd42 && g_hc.saw_acmd6);
+  TEST_CHECK(!g_hc.saw_sd_cmd6_switch); /* SD_SPEC == 0 stays at 25 MHz DS */
+
+  TEST_CHECK(os_block_get_info(blk, &info).code == OS_OK);
+  TEST_CHECK(info.media_kind == OS_BLOCK_MEDIA_SDSC);
+  TEST_CHECK(info.sector_count == UINT64_C(2097152)); /* 1 GB */
+  TEST_CHECK(info.sector_bytes == 512u);
+  TEST_CHECK(info.bus_width == 4u && info.bus_hz == 25000000u);
+  TEST_CHECK(strcmp(info.product_name, "SD01G") == 0);
+
+  fill_pattern(tx, 3u * 512u, 0x11u);
+  sync_axi_arena_clean();
+  memset(rx, 0, 3u * 512u);
+  sync_axi_arena_clean();
+
+  TEST_CHECK(os_block_write(blk, 5u, tx, 3u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(!g_hc.saw_cmd23 && g_hc.saw_cmd12 && g_hc.bad_wire_addr_calls == 0u);
+  TEST_CHECK(os_block_read(blk, 5u, rx, 3u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(memcmp(tx, rx, 3u * 512u) == 0);
+
+  TEST_CHECK(os_block_trim(blk, 5u, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.last_erase_start_wire == 5u * 512u);
+  TEST_CHECK(g_hc.last_erase_end_wire == 6u * 512u);
+  TEST_CHECK(g_hc.last_cmd38_arg == 0u);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_clk_active_count == 0 && g_irq_active_count == 0);
+
+  /* 1C. SDSC 1 GB (SD v2.0: CMD8 0x1AA OK, HCS=1, S18R=0, CCS=0 -> byte addressing) */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDSC_V2,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            2048u,
+                            NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(g_hc.saw_acmd41 && g_hc.acmd41_had_hcs && !g_hc.acmd41_had_s18r);
+  TEST_CHECK(g_hc.saw_sd_cmd6_check && g_hc.saw_sd_cmd6_switch);
+  TEST_CHECK(os_block_get_info(blk, &info).code == OS_OK);
+  TEST_CHECK(info.media_kind == OS_BLOCK_MEDIA_SDSC && info.bus_hz == 50000000u);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* 1D. SDHC 16 GB (sector addressing + CMD23 fastpath without CMD12 + 4-bit 50MHz HS) */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            2048u,
+                            NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(g_hc.saw_acmd41 && g_hc.acmd41_had_hcs && !g_hc.acmd41_had_s18r);
+  TEST_CHECK(g_hc.saw_acmd42 && g_hc.saw_acmd6);
+  TEST_CHECK(g_hc.saw_sd_cmd6_check && g_hc.saw_sd_cmd6_switch);
+
+  TEST_CHECK(os_block_get_info(blk, &info).code == OS_OK);
+  TEST_CHECK(info.media_kind == OS_BLOCK_MEDIA_SDHC);
+  TEST_CHECK(info.sector_count == UINT64_C(33554432)); /* 16 GB */
+  TEST_CHECK(info.bus_width == 4u && info.bus_hz == 50000000u);
+  TEST_CHECK(strcmp(info.product_name, "SD16G") == 0);
+
+  fill_pattern(tx, 4u * 512u, 0x37u);
+  sync_axi_arena_clean();
+  memset(rx, 0, 4u * 512u);
+  sync_axi_arena_clean();
+
+  g_hc.saw_cmd12 = false;
+  g_hc.saw_cmd23 = false;
+  TEST_CHECK(os_block_write(blk, 12u, tx, 4u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.saw_cmd23 && !g_hc.saw_cmd12); /* CMD23 skips CMD12! */
+  TEST_CHECK(os_block_read(blk, 12u, rx, 4u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(memcmp(tx, rx, 4u * 512u) == 0);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* 1E. SDXC 64 GB (large LBA > 32 GB sector addressing) */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDXC_64G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            2048u,
+                            NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(g_hc.saw_acmd41 && !g_hc.acmd41_had_s18r);
+  TEST_CHECK(os_block_get_info(blk, &info).code == OS_OK);
+  TEST_CHECK(info.media_kind == OS_BLOCK_MEDIA_SDXC);
+  TEST_CHECK(info.sector_count == UINT64_C(134217728)); /* 64 GB */
+  TEST_CHECK(strcmp(info.product_name, "SD64G") == 0);
+
+  fill_pattern(tx, 4u * 512u, 0x7Au);
+  sync_axi_arena_clean();
+  memset(rx, 0, 4u * 512u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_write(blk, DISK_HIGH_LBA_BASE + 2u, tx, 4u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(os_block_read(blk, DISK_HIGH_LBA_BASE + 2u, rx, 4u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(memcmp(tx, rx, 4u * 512u) == 0);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* 1F. eMMC 32 GB via AUTO fallback (SD timeout -> CMD0 + OD CMD1..3 -> PP CMD9 -> EXT_CSD -> 8-bit 52MHz + TRIM) */
+  TEST_CHECK(boot_sdmmc_env(CARD_EMMC_32G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_8B,
+                            OS_SDMMC_MEDIA_AUTO,
+                            OS_TRANSPORT_DMA,
+                            52000000u,
+                            2048u,
+                            NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(g_hc.open_drain_during_cmd1_to_3 && g_hc.push_pull_at_cmd9);
+  TEST_CHECK(g_hc.card_rca == 2u);
+  TEST_CHECK(g_hc.saw_emmc_hs_switch && g_hc.saw_emmc_bw_switch);
+
+  TEST_CHECK(os_block_get_info(blk, &info).code == OS_OK);
+  TEST_CHECK(info.media_kind == OS_BLOCK_MEDIA_EMMC);
+  TEST_CHECK(info.sector_count == UINT64_C(67108864)); /* 32 GB */
+  TEST_CHECK(info.bus_width == 8u && info.bus_hz == 52000000u);
+  TEST_CHECK(info.manufacturer_id == 0x15u);
+  TEST_CHECK(strcmp(info.product_name, "EMMC32") == 0);
+  TEST_CHECK((info.flags & OS_BLOCK_FLAG_SUPPORTS_TRIM) != 0u);
+
+  fill_pattern(tx, 3u * 512u, 0xC3u);
+  sync_axi_arena_clean();
+  memset(rx, 0, 3u * 512u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_write(blk, 10u, tx, 3u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(os_block_read(blk, 10u, rx, 3u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(memcmp(tx, rx, 3u * 512u) == 0);
+
+  TEST_CHECK(os_block_trim(blk, 10u, 3u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.last_erase_start_wire == 10u && g_hc.last_erase_end_wire == 12u);
+  TEST_CHECK(g_hc.last_cmd38_arg == 1u); /* TRIM bit enabled via EXT_CSD[231] bit 4! */
+  TEST_CHECK(os_block_read(blk, 10u, rx, 3u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(rx[0] == 0u && rx[1024] == 0u);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* 1G. eMMC CMD6 SWITCH_ERROR (bit 7 = 0x80u) -> open fails + clean clock/IRQ rollback */
+  {
+    os_result sres;
+    g_hc.inject_emmc_switch_err = true;
+    sres = os_block_open(&k_alias_sdcard, &blk);
+    TEST_CHECK(sres.code == OS_IO_ERROR && sres.detail == MOCK_R1_SWITCH_ERROR);
+    TEST_CHECK(!g_hc.powered_on && g_clk_active_count == 0 && g_irq_active_count == 0);
+  }
+
+  return 0;
+}
+
+/* =========================================================================
+ * 2) Poll / Irq / Dma Transport Coverage + Short-Packet Poll Fastpath & [D-6]
+ * ========================================================================= */
+static int test_transport_modes_and_ctrl_fastpath(void)
+{
+  os_block blk = { 0u };
+  uint8_t *tx = g_axi_cpu_cache + 512u;
+  uint8_t *rx = g_axi_cpu_cache + 4096u;
+  uint8_t modes[3] = { OS_TRANSPORT_POLL, OS_TRANSPORT_IRQ, OS_TRANSPORT_DMA };
+  uint32_t m;
+
+  for (m = 0u; m < 3u; m++)
+    {
+      uint8_t mode = modes[m];
+      TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G,
+                                true,
+                                OS_SDMMC_BUS_WIDTH_4B,
+                                OS_SDMMC_MEDIA_SD_ONLY,
+                                mode,
+                                50000000u,
+                                2048u,
+                                NULL).code == OS_OK);
+      TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+
+      if (mode == OS_TRANSPORT_POLL)
+        {
+          TEST_CHECK(g_clk_active_count == 1 && g_irq_active_count == 0);
+        }
+      else
+        {
+          TEST_CHECK(g_clk_active_count == 1 && g_irq_active_count == 1);
+        }
+
+      /* In ALL modes when xfer_poll != NULL, 8B SCR + 2x 64B CMD6 use xfer_poll! */
+      TEST_CHECK(g_hc.ctrl_poll_calls == 3u && g_hc.ctrl_dma_calls == 0u);
+
+      fill_pattern(tx, 3u * 512u, (uint8_t)(0x40u + m));
+      sync_axi_arena_clean();
+      memset(rx, 0, 3u * 512u);
+      sync_axi_arena_clean();
+
+      TEST_CHECK(os_block_write(blk, 2u, tx, 3u, OS_DEADLINE_MS(500)).code == OS_OK);
+      TEST_CHECK(os_block_read(blk, 2u, rx, 3u, OS_DEADLINE_MS(500)).code == OS_OK);
+      TEST_CHECK(memcmp(tx, rx, 3u * 512u) == 0);
+
+      if (mode == OS_TRANSPORT_POLL)
+        {
+          TEST_CHECK(g_hc.xfer_irq_calls == 0u && g_hc.xfer_dma_calls == 0u);
+        }
+      else if (mode == OS_TRANSPORT_IRQ)
+        {
+          TEST_CHECK(g_hc.xfer_irq_calls == 2u && g_hc.xfer_dma_calls == 0u);
+        }
+      else
+        {
+          TEST_CHECK(g_hc.xfer_dma_calls == 2u && g_hc.xfer_irq_calls == 0u);
+        }
+
+      TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+      TEST_CHECK(g_clk_active_count == 0 && g_irq_active_count == 0);
+    }
+
+  /* [D-6] Pure-DMA controller (xfer_poll == NULL):
+   * Shrink shared bounce pool to 0 blocks to PROVE 8B SCR & 64B CMD6 map
+   * 64B-aligned ctrl_scratch directly with ZERO bounce slot consumption!
+   */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            2048u,
+                            &k_hc_ops_pure_dma).code == OS_OK);
+  g_mem_topo.bounce_pools = NULL;
+  g_mem_topo.bounce_pool_count = 0u;
+  os_dma_reset();
+  TEST_CHECK(os_dma_set_memory_topology(&g_mem_topo).code == OS_OK);
+
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(g_hc.ctrl_poll_calls == 0u && g_hc.ctrl_dma_calls == 3u);
+
+  fill_pattern(tx, 2u * 512u, 0x99u);
+  sync_axi_arena_clean();
+  memset(rx, 0, 2u * 512u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_write(blk, 0u, tx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(os_block_read(blk, 0u, rx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(memcmp(tx, rx, 2u * 512u) == 0);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  return 0;
+}
+
+/* =========================================================================
+ * 3) Fault Recovery, [D-12] Backoff, R1 Decoding, Cross-Thread Abort, Hotplug
+ * ========================================================================= */
+typedef struct ev_counter_sink
+{
+  os_block_listener base;
+  volatile LONG events;
+} ev_counter_sink;
+
+static void on_sdmmc_ev(os_block_listener *self, uint32_t events)
+{
+  ev_counter_sink *s = OS_CONTAINER_OF(self, ev_counter_sink, base);
+  InterlockedOr(&s->events, (LONG)events);
+}
+
+typedef struct abort_worker_ctx
+{
+  os_block blk;
+  os_result res;
+  uint64_t done_ns;
+} abort_worker_ctx;
+
+static DWORD WINAPI abort_read_worker(LPVOID arg)
+{
+  abort_worker_ctx *ctx = (abort_worker_ctx *)arg;
+  ctx->res = os_block_read(ctx->blk,
+                           0u,
+                           g_axi_cpu_cache + 512u,
+                           2u,
+                           OS_DEADLINE_MS(5000));
+  ctx->done_ns = os_typed_now_ns();
+  return 0u;
+}
+
+static DWORD WINAPI abort_trim_worker(LPVOID arg)
+{
+  abort_worker_ctx *ctx = (abort_worker_ctx *)arg;
+  ctx->res = os_block_trim(ctx->blk,
+                           4u,
+                           2u,
+                           OS_DEADLINE_MS(5000));
+  ctx->done_ns = os_typed_now_ns();
+  return 0u;
+}
+
+static int test_fault_recovery_d12_abort_and_hotplug(void)
+{
+  os_block blk = { 0u };
+  os_block blk2 = { 0u };
+  ev_counter_sink sink;
+  uint8_t *tx = g_axi_cpu_cache + 512u;
+  uint8_t *rx = g_axi_cpu_cache + 4096u;
+  mock_fault_kind faults[3] = { FAULT_DCRCFAIL, FAULT_DTIMEOUT, FAULT_IDMATE };
+  uint32_t f;
+  os_result res;
+
+  memset(&sink, 0, sizeof(sink));
+  sink.base.on_event = on_sdmmc_ev;
+
+  TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            0u /* Use shared bounce pool to verify exact DMA release order! */,
+                            NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(os_block_set_listener(blk,
+                                   &sink.base,
+                                   OS_BLOCK_EV_MEDIA_INSERTED |
+                                   OS_BLOCK_EV_MEDIA_REMOVED |
+                                   OS_BLOCK_EV_IO_ERROR).code == OS_OK);
+
+  fill_pattern(tx, 2u * 512u, 0x55u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_write(blk, 4u, tx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* 3A. DCRCFAIL / DTIMEOUT / IDMATE -> abort_halt -> release DMA -> CMD12 recovery */
+  g_shared_pools[0].block_count = 1u;
+  os_dma_reset();
+  TEST_CHECK(os_dma_set_memory_topology(&g_mem_topo).code == OS_OK);
+  for (f = 0u; f < 3u; f++)
+    {
+      uint32_t halts_before = g_hc.abort_halt_calls;
+      g_hc.saw_cmd12 = false;
+      g_hc.bounce_still_held_at_abort_halt = false;
+      g_hc.bounce_released_before_cmd12 = false;
+      g_hc.check_dma_order_on_fault = true;
+      g_hc.next_data_fault = faults[f];
+
+      res = os_block_read(blk, 4u, g_dtcm_arena + 256u, 2u, OS_DEADLINE_MS(500));
+      g_hc.check_dma_order_on_fault = false;
+      TEST_CHECK(res.code == (faults[f] == FAULT_DTIMEOUT ? OS_TIMEOUT : OS_IO_ERROR));
+      TEST_CHECK(g_hc.abort_halt_calls > halts_before);
+      TEST_CHECK(g_hc.saw_cmd12 && g_hc.abort_halt_before_cmd12);
+      TEST_CHECK(g_hc.bounce_still_held_at_abort_halt &&
+                 g_hc.bounce_released_before_cmd12);
+      TEST_CHECK(g_hc.card_state == 4u); /* Back in TRAN! */
+
+      /* Next normal read immediately succeeds without re-opening */
+      memset(rx, 0, 2u * 512u);
+      sync_axi_arena_clean();
+      TEST_CHECK(os_block_read(blk, 4u, rx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+      TEST_CHECK(memcmp(tx, rx, 2u * 512u) == 0);
+    }
+  g_shared_pools[0].block_count = 4u;
+  os_dma_reset();
+  TEST_CHECK(os_dma_set_memory_topology(&g_mem_topo).code == OS_OK);
+  TEST_CHECK((sink.events & OS_BLOCK_EV_IO_ERROR) != 0);
+
+  /* 3B. [D-12] Post-write PRG busy for 6 rounds of CMD13 -> 4 fast + backoff sleep */
+  g_hc.inject_prg_polls_on_write = 6u;
+  g_hc.cmd13_calls = 0u;
+  TEST_CHECK(os_block_write(blk, 8u, tx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.cmd13_calls == 7u);
+  g_hc.inject_prg_polls_on_write = 0u;
+
+  /* 3C. R1 WP_VIOLATION -> OS_PERMISSION_DENIED + detail;
+   *     OUT_OF_RANGE & ADDRESS_MISALIGN -> OS_INVALID_ARGUMENT + detail ([ARCH-B2-3])
+   */
+  g_hc.next_data_fault = FAULT_WP_VIOLATION;
+  res = os_block_write(blk, 8u, tx, 1u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_PERMISSION_DENIED);
+  TEST_CHECK(res.detail == MOCK_R1_WP_VIOLATION);
+
+  g_hc.next_data_fault = FAULT_OUT_OF_RANGE;
+  res = os_block_read(blk, 8u, rx, 1u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(res.detail == MOCK_R1_ADDR_OUT_OF_RANGE);
+
+  g_hc.next_data_fault = FAULT_ADDR_MISALIGN;
+  res = os_block_read(blk, 8u, rx, 1u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(res.detail == MOCK_R1_ADDRESS_MISALIGN);
+
+  /* 3D. Cross-thread os_block_abort wakes stalled DMA transfer quickly -> OS_CANCELLED */
+  {
+    abort_worker_ctx wctx;
+    HANDLE th;
+    uint64_t abort_call_ns;
+
+    memset(&wctx, 0, sizeof(wctx));
+    wctx.blk = blk;
+    ResetEvent(g_hc.xfer_started_ev);
+    ResetEvent(g_hc.xfer_abort_ev);
+    g_hc.stall_async_xfer = true;
+
+    th = CreateThread(NULL, 0u, abort_read_worker, &wctx, 0u, NULL);
+    TEST_CHECK(th != NULL);
+    TEST_CHECK(WaitForSingleObject(g_hc.xfer_started_ev, 1000u) == WAIT_OBJECT_0);
+
+    abort_call_ns = os_typed_now_ns();
+    TEST_CHECK(os_block_abort(blk).code == OS_OK);
+    TEST_CHECK(WaitForSingleObject(th, 1000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    g_hc.stall_async_xfer = false;
+
+    TEST_CHECK(wctx.res.code == OS_CANCELLED);
+    TEST_CHECK(wctx.done_ns >= abort_call_ns);
+    /* Verify abort woke the blocked transfer promptly (well within 20ms on Windows scheduler, <1ms typical) */
+    TEST_CHECK((wctx.done_ns - abort_call_ns) < UINT64_C(20000000));
+    TEST_CHECK(g_hc.abort_halt_before_cmd12 && g_hc.card_state == 4u);
+
+    /* Session stays valid after os_block_abort! */
+    memset(rx, 0, 2u * 512u);
+    sync_axi_arena_clean();
+    TEST_CHECK(os_block_read(blk, 4u, rx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+    TEST_CHECK(memcmp(tx, rx, 2u * 512u) == 0);
+  }
+
+  /* 3E. ISR-safe os_sdmmc_hc_notify_card_detect -> OS_MEDIA_CHANGED protection */
+  {
+    os_block_info pre_info;
+    os_block_info post_info;
+    bool prev_isr;
+
+    TEST_CHECK(os_block_get_info(blk, &pre_info).code == OS_OK);
+
+    g_hc.card_present = false;
+    prev_isr = g_host_in_isr;
+    g_host_in_isr = true;
+    os_sdmmc_hc_notify_card_detect(&g_sdmmc_slot, false);
+    g_host_in_isr = prev_isr;
+
+    TEST_CHECK((sink.events & OS_BLOCK_EV_MEDIA_REMOVED) != 0);
+    TEST_CHECK(os_block_read(blk, 4u, rx, 1u, OS_DEADLINE_MS(200)).code == OS_MEDIA_CHANGED);
+    TEST_CHECK(os_block_write(blk, 4u, tx, 1u, OS_DEADLINE_MS(200)).code == OS_MEDIA_CHANGED);
+
+    /* Re-insert card while old handle is still open -> old handle STILL rejected! */
+    g_hc.card_present = true;
+    prev_isr = g_host_in_isr;
+    g_host_in_isr = true;
+    os_sdmmc_hc_notify_card_detect(&g_sdmmc_slot, true);
+    g_host_in_isr = prev_isr;
+
+    TEST_CHECK((sink.events & OS_BLOCK_EV_MEDIA_INSERTED) != 0);
+    TEST_CHECK(os_block_write(blk, 4u, tx, 1u, OS_DEADLINE_MS(200)).code == OS_MEDIA_CHANGED);
+
+    /* Close old handle and open fresh handle -> new media_generation bound */
+    TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+    TEST_CHECK(os_block_open(&k_alias_sdcard, &blk2).code == OS_OK);
+    TEST_CHECK(os_block_get_info(blk2, &post_info).code == OS_OK);
+    TEST_CHECK(post_info.media_generation > pre_info.media_generation);
+    TEST_CHECK(os_block_read(blk2, 4u, rx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+
+    /* 3F. [B4-3] wake_waiters immediately wakes wait_busy on both os_block_abort
+     * (-> OS_CANCELLED) and ISR os_sdmmc_hc_notify_card_detect (-> OS_MEDIA_CHANGED)!
+     */
+    {
+      abort_worker_ctx wctx;
+      HANDLE th;
+      uint64_t wake_call_ns;
+      uint32_t wakes_before;
+
+      /* 3F-1: User os_block_abort during blocked wait_busy -> OS_CANCELLED */
+      memset(&wctx, 0, sizeof(wctx));
+      wctx.blk = blk2;
+      ResetEvent(g_hc.busy_started_ev);
+      wakes_before = g_hc.wake_waiters_calls;
+      g_hc.stall_wait_busy = true;
+
+      th = CreateThread(NULL, 0u, abort_trim_worker, &wctx, 0u, NULL);
+      TEST_CHECK(th != NULL);
+      TEST_CHECK(WaitForSingleObject(g_hc.busy_started_ev, 1000u) == WAIT_OBJECT_0);
+
+      wake_call_ns = os_typed_now_ns();
+      TEST_CHECK(os_block_abort(blk2).code == OS_OK);
+      TEST_CHECK(WaitForSingleObject(th, 1000u) == WAIT_OBJECT_0);
+      CloseHandle(th);
+      g_hc.stall_wait_busy = false;
+
+      TEST_CHECK(g_hc.wake_waiters_calls == wakes_before + 1u);
+      TEST_CHECK(wctx.res.code == OS_CANCELLED);
+      TEST_CHECK(wctx.done_ns >= wake_call_ns);
+      TEST_CHECK((wctx.done_ns - wake_call_ns) < UINT64_C(50000000));
+      TEST_CHECK(os_block_read(blk2, 4u, rx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+
+      /* 3F-2: ISR notify_card_detect(false) during blocked wait_busy -> OS_MEDIA_CHANGED */
+      memset(&wctx, 0, sizeof(wctx));
+      wctx.blk = blk2;
+      ResetEvent(g_hc.busy_started_ev);
+      wakes_before = g_hc.wake_waiters_calls;
+      g_hc.stall_wait_busy = true;
+
+      th = CreateThread(NULL, 0u, abort_trim_worker, &wctx, 0u, NULL);
+      TEST_CHECK(th != NULL);
+      TEST_CHECK(WaitForSingleObject(g_hc.busy_started_ev, 1000u) == WAIT_OBJECT_0);
+
+      wake_call_ns = os_typed_now_ns();
+      g_hc.card_present = false;
+      prev_isr = g_host_in_isr;
+      g_host_in_isr = true;
+      os_sdmmc_hc_notify_card_detect(&g_sdmmc_slot, false);
+      g_host_in_isr = prev_isr;
+
+      TEST_CHECK(WaitForSingleObject(th, 1000u) == WAIT_OBJECT_0);
+      CloseHandle(th);
+      g_hc.stall_wait_busy = false;
+      g_hc.card_present = true;
+
+      TEST_CHECK(g_hc.wake_waiters_calls == wakes_before + 1u);
+      TEST_CHECK(wctx.res.code == OS_MEDIA_CHANGED);
+      TEST_CHECK(wctx.done_ns >= wake_call_ns);
+      TEST_CHECK((wctx.done_ns - wake_call_ns) < UINT64_C(50000000));
+    }
+
+    TEST_CHECK(os_block_close(blk2, OS_DEADLINE_MS(500)).code == OS_OK);
+  }
+
+  return 0;
+}
+
+/* =========================================================================
+ * 4) ADR-005 Sector Atomicity & Cache-Line Canary Suite (Tier-1 / 2A / 2B)
+ * ========================================================================= */
+static int test_adr005_sector_atomicity_and_canaries(void)
+{
+  os_block blk = { 0u };
+  const size_t base_off = 512u;
+
+  /* ---- Part A: Tier-1 Zero-Copy + Tier-2A Dedicated Multi-Sector bounce_buf (1024B = 2 sectors) ---- */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            1024u /* K = 2 sectors dedicated bounce_buf */,
+                            NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+
+  /* A1. 32B-aligned WB AXI_SRAM TX & RX (4 sectors) -> Tier-1 Zero-Copy */
+  fill_pattern(g_expected_pat, 4u * 512u, 0x21u);
+  prepare_canary_slice(g_axi_cpu_cache, g_axi_bus_ram, base_off, 4u * 512u, 0u);
+  memcpy(g_axi_cpu_cache + base_off, g_expected_pat, 4u * 512u);
+
+  g_hc.tier1_zerocopy_hits = 0u;
+  g_hc.tier2a_dedic_hits = 0u;
+  g_hc.tier2b_shared_hits = 0u;
+  TEST_CHECK(os_block_write(blk, 20u, g_axi_cpu_cache + base_off, 4u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.tier1_zerocopy_hits == 1u && g_hc.tier2a_dedic_hits == 0u);
+  TEST_CHECK(verify_canaries_intact(g_axi_cpu_cache, base_off, 4u * 512u));
+
+  prepare_canary_slice(g_axi_cpu_cache, g_axi_bus_ram, base_off + 4096u, 4u * 512u, 0xCCu);
+  TEST_CHECK(os_block_read(blk, 20u, g_axi_cpu_cache + base_off + 4096u, 4u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.tier1_zerocopy_hits == 2u && g_hc.tier2a_dedic_hits == 0u);
+  TEST_CHECK(memcmp(g_axi_cpu_cache + base_off + 4096u, g_expected_pat, 4u * 512u) == 0);
+  TEST_CHECK(verify_canaries_intact(g_axi_cpu_cache, base_off + 4096u, 4u * 512u));
+
+  /* A2. +4B word-aligned WB AXI_SRAM:
+   * - TX hits Tier-1 Zero-Copy (Clean preserves dirty canaries in shared 32B line!)
+   * - RX hits Tier-2A multi-sector bounce (2 + 1 sectors, zero Invalidate on caller slice!)
+   */
+  fill_pattern(g_expected_pat, 3u * 512u, 0x63u);
+  prepare_canary_slice(g_axi_cpu_cache, g_axi_bus_ram, base_off + 4u, 3u * 512u, 0u);
+  memcpy(g_axi_cpu_cache + base_off + 4u, g_expected_pat, 3u * 512u);
+
+  g_hc.tier1_zerocopy_hits = 0u;
+  g_hc.tier2a_dedic_hits = 0u;
+  TEST_CHECK(os_block_write(blk, 30u, g_axi_cpu_cache + base_off + 4u, 3u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.tier1_zerocopy_hits == 1u && g_hc.tier2a_dedic_hits == 0u);
+  TEST_CHECK(verify_canaries_intact(g_axi_cpu_cache, base_off + 4u, 3u * 512u));
+
+  prepare_canary_slice(g_axi_cpu_cache, g_axi_bus_ram, base_off + 4096u + 4u, 3u * 512u, 0x77u);
+  TEST_CHECK(os_block_read(blk, 30u, g_axi_cpu_cache + base_off + 4096u + 4u, 3u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.tier2a_dedic_hits == 2u); /* 2-sector CMD18 + 1-sector CMD17 */
+  TEST_CHECK(memcmp(g_axi_cpu_cache + base_off + 4096u + 4u, g_expected_pat, 3u * 512u) == 0);
+  TEST_CHECK(verify_canaries_intact(g_axi_cpu_cache, base_off + 4096u + 4u, 3u * 512u));
+
+  /* A3. +3B byte-misaligned WB AXI_SRAM TX & RX (5 sectors -> 2 + 2 + 1 via Tier-2A) */
+  fill_pattern(g_expected_pat, 5u * 512u, 0x8Bu);
+  prepare_canary_slice(g_axi_cpu_cache, g_axi_bus_ram, base_off + 3u, 5u * 512u, 0u);
+  memcpy(g_axi_cpu_cache + base_off + 3u, g_expected_pat, 5u * 512u);
+
+  g_hc.tier2a_dedic_hits = 0u;
+  TEST_CHECK(os_block_write(blk, 40u, g_axi_cpu_cache + base_off + 3u, 5u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.tier2a_dedic_hits == 3u);
+  TEST_CHECK(verify_canaries_intact(g_axi_cpu_cache, base_off + 3u, 5u * 512u));
+
+  prepare_canary_slice(g_axi_cpu_cache, g_axi_bus_ram, base_off + 4096u + 3u, 5u * 512u, 0x11u);
+  TEST_CHECK(os_block_read(blk, 40u, g_axi_cpu_cache + base_off + 4096u + 3u, 5u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.tier2a_dedic_hits == 6u);
+  TEST_CHECK(memcmp(g_axi_cpu_cache + base_off + 4096u + 3u, g_expected_pat, 5u * 512u) == 0);
+  TEST_CHECK(verify_canaries_intact(g_axi_cpu_cache, base_off + 4096u + 3u, 5u * 512u));
+
+  /* A4. Unreachable DTCM (+3B) TX & RX + Read-Only FLASH zero-copy TX & RX permission check */
+  fill_pattern(g_expected_pat, 3u * 512u, 0xD4u);
+  prepare_canary_slice(g_dtcm_arena, NULL, 256u + 3u, 3u * 512u, 0u);
+  memcpy(g_dtcm_arena + 256u + 3u, g_expected_pat, 3u * 512u);
+
+  g_hc.tier2a_dedic_hits = 0u;
+  TEST_CHECK(os_block_write(blk, 50u, g_dtcm_arena + 256u + 3u, 3u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.tier2a_dedic_hits == 2u);
+  TEST_CHECK(verify_canaries_intact(g_dtcm_arena, 256u + 3u, 3u * 512u));
+
+  prepare_canary_slice(g_dtcm_arena, NULL, 2560u + 3u, 3u * 512u, 0xEEu);
+  TEST_CHECK(os_block_read(blk, 50u, g_dtcm_arena + 2560u + 3u, 3u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.tier2a_dedic_hits == 4u);
+  TEST_CHECK(memcmp(g_dtcm_arena + 2560u + 3u, g_expected_pat, 3u * 512u) == 0);
+  TEST_CHECK(verify_canaries_intact(g_dtcm_arena, 2560u + 3u, 3u * 512u));
+
+  /* FLASH TX -> Tier-1 zero-copy; FLASH RX -> OS_PERMISSION_DENIED! */
+  g_hc.tier1_zerocopy_hits = 0u;
+  TEST_CHECK(os_block_write(blk, 60u, g_flash_ro, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.tier1_zerocopy_hits == 1u);
+  prepare_canary_slice(g_axi_cpu_cache, g_axi_bus_ram, base_off, 2u * 512u, 0u);
+  TEST_CHECK(os_block_read(blk, 60u, g_axi_cpu_cache + base_off, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(memcmp(g_axi_cpu_cache + base_off, g_flash_ro, 2u * 512u) == 0);
+  TEST_CHECK(os_block_read(blk, 60u, g_flash_ro, 1u, OS_DEADLINE_MS(500)).code == OS_PERMISSION_DENIED);
+
+  TEST_CHECK(g_hc.bad_sector_len_calls == 0u);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* ---- Part B: Tier-2B Shared 512B Bounce Pool (bounce_bytes = 0, no dedicated bounce_buf) ---- */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            0u /* No dedicated bounce_buf -> forces Tier-2B! */,
+                            NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+
+  /* B1. +3B WB AXI_SRAM TX & +4B WB AXI_SRAM RX (3 sectors -> 3 x 512B single-sector shared bounce!) */
+  fill_pattern(g_expected_pat, 3u * 512u, 0xE7u);
+  prepare_canary_slice(g_axi_cpu_cache, g_axi_bus_ram, base_off + 3u, 3u * 512u, 0u);
+  memcpy(g_axi_cpu_cache + base_off + 3u, g_expected_pat, 3u * 512u);
+
+  g_hc.tier2a_dedic_hits = 0u;
+  g_hc.tier2b_shared_hits = 0u;
+  TEST_CHECK(os_block_write(blk, 70u, g_axi_cpu_cache + base_off + 3u, 3u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.tier2b_shared_hits == 3u && g_hc.tier2a_dedic_hits == 0u);
+  TEST_CHECK(verify_canaries_intact(g_axi_cpu_cache, base_off + 3u, 3u * 512u));
+
+  prepare_canary_slice(g_axi_cpu_cache, g_axi_bus_ram, base_off + 4096u + 4u, 3u * 512u, 0x44u);
+  TEST_CHECK(os_block_read(blk, 70u, g_axi_cpu_cache + base_off + 4096u + 4u, 3u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.tier2b_shared_hits == 6u && g_hc.tier2a_dedic_hits == 0u);
+  TEST_CHECK(memcmp(g_axi_cpu_cache + base_off + 4096u + 4u, g_expected_pat, 3u * 512u) == 0);
+  TEST_CHECK(verify_canaries_intact(g_axi_cpu_cache, base_off + 4096u + 4u, 3u * 512u));
+
+  /* B2. DTCM TX & RX via Tier-2B shared 512B bounce pool */
+  fill_pattern(g_expected_pat, 2u * 512u, 0x1Fu);
+  prepare_canary_slice(g_dtcm_arena, NULL, 256u + 4u, 2u * 512u, 0u);
+  memcpy(g_dtcm_arena + 256u + 4u, g_expected_pat, 2u * 512u);
+  TEST_CHECK(os_block_write(blk, 75u, g_dtcm_arena + 256u + 4u, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(verify_canaries_intact(g_dtcm_arena, 256u + 4u, 2u * 512u));
+
+  prepare_canary_slice(g_dtcm_arena, NULL, 2048u + 3u, 2u * 512u, 0x99u);
+  TEST_CHECK(os_block_read(blk, 75u, g_dtcm_arena + 2048u + 3u, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(memcmp(g_dtcm_arena + 2048u + 3u, g_expected_pat, 2u * 512u) == 0);
+  TEST_CHECK(verify_canaries_intact(g_dtcm_arena, 2048u + 3u, 2u * 512u));
+
+  /* Global invariant: 100% of data transfers had (byte_len % 512 == 0) */
+  TEST_CHECK(g_hc.bad_sector_len_calls == 0u);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  return 0;
+}
+
+/* =========================================================================
+ * 5) os_sdmmc_slot_init Parameter & Backend Ops Validation Negative Tests
+ * ========================================================================= */
+static int test_slot_init_validation(void)
+{
+  const os_device_desc *dev;
+  os_sdmmc_slot_caps bad_caps;
+
+  TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            1024u,
+                            NULL).code == OS_OK);
+  dev = os_platform_find_by_name("sd0");
+  TEST_CHECK(dev != NULL);
+
+  TEST_CHECK(os_sdmmc_slot_init(NULL, dev, &g_hc.base, &g_hc.caps).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_sdmmc_slot_init(&g_sdmmc_slot, NULL, &g_hc.base, &g_hc.caps).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_sdmmc_slot_init(&g_sdmmc_slot, dev, NULL, &g_hc.caps).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_sdmmc_slot_init(&g_sdmmc_slot, dev, &g_hc.base, NULL).code == OS_INVALID_ARGUMENT);
+
+  bad_caps = g_hc.caps;
+  bad_caps.max_data_bytes = 0x01FFFFFFu; /* Not a multiple of 512B ([D-8])! */
+  TEST_CHECK(os_sdmmc_slot_init(&g_sdmmc_slot, dev, &g_hc.base, &bad_caps).code == OS_INVALID_ARGUMENT);
+
+  bad_caps = g_hc.caps;
+  bad_caps.media_policy = OS_SDMMC_MEDIA_SD_ONLY;
+  bad_caps.max_bus_width = OS_SDMMC_BUS_WIDTH_8B; /* 8-bit illegal for SD_ONLY */
+  TEST_CHECK(os_sdmmc_slot_init(&g_sdmmc_slot, dev, &g_hc.base, &bad_caps).code == OS_CONFIG_CONFLICT);
+
+  return 0;
+}
+
+/* =========================================================================
+ * 6) [ARCH-B2-1] Automatic Cross-DTB Reboot & [ARCH-B2-2] CD-less Slot Probe
+ * ========================================================================= */
+static int test_arch_b2_reboot_and_cd_less_slot(void)
+{
+  os_block blk = { 0u };
+  os_block blk2 = { 0u };
+  os_block_info pre_info;
+  os_block_info post_info;
+  ev_counter_sink sink;
+  uint8_t *tx = g_axi_cpu_cache + 512u;
+  uint8_t *rx = g_axi_cpu_cache + 4096u;
+  struct inode *vfs_node;
+  uint32_t empty_len;
+  uint32_t base_deinits;
+  bool prev_isr;
+
+  /* ---- 6A. [ARCH-B2-1] & [ARCH-B4-1] Cross-DTB Reboot WITHOUT manual reset calls ----
+   * Boot #1 (/dev/sd0, SDHC) -> open session (clock+IRQ active) -> directly
+   * boot DTB #2 (/dev/mmc0, eMMC) without closing or calling any reset helper!
+   * boot_from_blob() must run os_sdmmc_reset_all() BEFORE os_block_family_reset()
+   * and BEFORE os_dtb_decode_into_pools(), halting/releasing the active SDMMC bus,
+   * invoking deinit_hw() once on the old backend, unregistering /dev/sd0, and
+   * probing /dev/mmc0 cleanly.
+   */
+  TEST_CHECK(boot_sdmmc_env_ex("/dev/sd0",
+                               CARD_SDHC_16G,
+                               true,
+                               false,
+                               true,
+                               true,
+                               true,
+                               true,
+                               OS_SDMMC_BUS_WIDTH_4B,
+                               OS_SDMMC_MEDIA_SD_ONLY,
+                               OS_TRANSPORT_DMA,
+                               50000000u,
+                               1024u,
+                               NULL).code == OS_OK);
+  base_deinits = g_hc_deinit_calls;
+  TEST_CHECK(g_hc_in_use);
+  TEST_CHECK(host_fs_find_blockdriver("/dev/sd0") != NULL);
+  TEST_CHECK(host_fs_find_blockdriver("/dev/mmc0") == NULL);
+  TEST_CHECK(host_fs_blockdriver_count() == 1u);
+
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(g_hc.bus_acquired && g_clk_active_count == 1 && g_irq_active_count == 1);
+  TEST_CHECK(g_sdmmc_slot.block_port != NULL);
+
+  fill_pattern(tx, 2u * 512u, 0xA2u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_write(blk, 3u, tx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* Directly reboot into DTB #2 (/dev/mmc0) while blk is STILL open! */
+  TEST_CHECK(boot_sdmmc_env_ex("/dev/mmc0",
+                               CARD_EMMC_32G,
+                               true,
+                               false,
+                               false,
+                               false,
+                               false,
+                               false /* preserve backing sectors across reboot */,
+                               OS_SDMMC_BUS_WIDTH_8B,
+                               OS_SDMMC_MEDIA_EMMC_ONLY,
+                               OS_TRANSPORT_DMA,
+                               52000000u,
+                               1024u,
+                               NULL).code == OS_OK);
+
+  /* Old controller bus was cleanly released & deinit_hw() fired once before re-probe */
+  TEST_CHECK(g_hc_deinit_calls == base_deinits + 1u);
+  TEST_CHECK(g_hc_in_use);
+  TEST_CHECK(g_clk_active_count == 0 && g_irq_active_count == 0);
+  TEST_CHECK(host_fs_find_blockdriver("/dev/sd0") == NULL);
+  vfs_node = host_fs_find_blockdriver("/dev/mmc0");
+  TEST_CHECK(vfs_node != NULL && host_fs_blockdriver_count() == 1u);
+
+  /* Old handle from Boot #1 is rejected; fresh Boot #2 session works */
+  TEST_CHECK(os_block_read(blk, 3u, rx, 2u, OS_DEADLINE_MS(200)).code == OS_NOT_FOUND);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk2).code == OS_OK);
+  TEST_CHECK(g_clk_active_count == 1 && g_irq_active_count == 1);
+  TEST_CHECK(os_block_get_info(blk2, &post_info).code == OS_OK);
+  TEST_CHECK(post_info.media_kind == OS_BLOCK_MEDIA_EMMC);
+  memset(rx, 0, 2u * 512u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_read(blk2, 3u, rx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(memcmp(tx, rx, 2u * 512u) == 0);
+
+  /* Reboot into an empty DTB (0 devices) while blk2 is open -> verify
+   * os_sdmmc_reset_all() invokes deinit_hw() to tear down the controller port,
+   * zeroes g_sdmmc_slot.block_port == NULL, and unregisters /dev/mmc0!
+   */
+  empty_len = build_empty_dtb(g_dtb_blob, sizeof(g_dtb_blob));
+  TEST_CHECK(empty_len > 0u);
+  g_boot_desc.alias_count = 0u;
+  g_boot_desc.default_dtb = g_dtb_blob;
+  g_boot_desc.default_dtb_size = empty_len;
+  TEST_CHECK(os_platform_boot(g_dtb_blob, empty_len, &g_boot_desc).code == OS_OK);
+  TEST_CHECK(g_hc_deinit_calls == base_deinits + 2u);
+  TEST_CHECK(!g_hc_in_use && g_hc.dev == NULL && g_hc.slot == NULL);
+  TEST_CHECK(g_sdmmc_slot.block_port == NULL);
+  TEST_CHECK(!g_sdmmc_slot.card_initialized);
+  TEST_CHECK(g_clk_active_count == 0 && g_irq_active_count == 0);
+  TEST_CHECK(host_fs_blockdriver_count() == 0u);
+
+  /* ---- 6B. [ARCH-B2-2] Soldered/non-CD slot (!has_card_detect, !has_write_protect) ----
+   * Raw GPIO signals report card_present=false & write_protected=true, yet caps
+   * disable both pins -> driver must ignore raw pins and spurious CD IRQs!
+   */
+  TEST_CHECK(boot_sdmmc_env_ex("/dev/mmc0",
+                               CARD_EMMC_32G,
+                               false /* raw card_present floating LOW */,
+                               true  /* raw write_protected floating HIGH */,
+                               false /* has_card_detect = false */,
+                               false /* has_write_protect = false */,
+                               false /* removable = false */,
+                               true,
+                               OS_SDMMC_BUS_WIDTH_8B,
+                               OS_SDMMC_MEDIA_EMMC_ONLY,
+                               OS_TRANSPORT_DMA,
+                               52000000u,
+                               1024u,
+                               NULL).code == OS_OK);
+
+  memset(&sink, 0, sizeof(sink));
+  sink.base.on_event = on_sdmmc_ev;
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(os_block_set_listener(blk,
+                                   &sink.base,
+                                   OS_BLOCK_EV_MEDIA_REMOVED |
+                                   OS_BLOCK_EV_MEDIA_INSERTED).code == OS_OK);
+
+  fill_pattern(tx, 2u * 512u, 0x5Cu);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_write(blk, 6u, tx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* Spurious ISR notify_card_detect on a !has_card_detect slot must be ignored */
+  prev_isr = g_host_in_isr;
+  g_host_in_isr = true;
+  os_sdmmc_hc_notify_card_detect(&g_sdmmc_slot, false);
+  g_host_in_isr = prev_isr;
+  TEST_CHECK(sink.events == 0);
+
+  memset(rx, 0, 2u * 512u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_read(blk, 6u, rx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(memcmp(tx, rx, 2u * 512u) == 0);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* ---- 6C. [ARCH-B2-2] Removable CD-less TF card slot (removable && !has_card_detect) ----
+   * Hardware has NO CD pin (raw card_present=false), so presence when initialized
+   * is verified via bounded CMD13 liveness probe in sdmmc_block_probe_media()!
+   */
+  TEST_CHECK(boot_sdmmc_env_ex("/dev/sd0",
+                               CARD_SDHC_16G,
+                               false /* raw card_present unwired/false */,
+                               false,
+                               false /* has_card_detect = false */,
+                               false /* has_write_protect = false */,
+                               true  /* removable = true (TF socket without CD pin!) */,
+                               true,
+                               OS_SDMMC_BUS_WIDTH_4B,
+                               OS_SDMMC_MEDIA_SD_ONLY,
+                               OS_TRANSPORT_DMA,
+                               50000000u,
+                               1024u,
+                               NULL).code == OS_OK);
+
+  memset(&sink, 0, sizeof(sink));
+  sink.base.on_event = on_sdmmc_ev;
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(os_block_set_listener(blk,
+                                   &sink.base,
+                                   OS_BLOCK_EV_MEDIA_REMOVED).code == OS_OK);
+  TEST_CHECK(os_block_get_info(blk, &pre_info).code == OS_OK);
+  TEST_CHECK((pre_info.flags & OS_BLOCK_FLAG_REMOVABLE) != 0u);
+  TEST_CHECK((pre_info.flags & OS_BLOCK_FLAG_MEDIA_PRESENT) != 0u);
+
+  fill_pattern(tx, 2u * 512u, 0xB7u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_write(blk, 9u, tx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* Confirm CMD13 online probe runs during session get_info/read while card present */
+  g_hc.cmd13_calls = 0u;
+  TEST_CHECK(os_block_get_info(blk, &pre_info).code == OS_OK);
+  TEST_CHECK(g_hc.cmd13_calls >= 1u);
+
+  /* Physically pull TF card from CD-less socket -> CMD13 times out on bus! */
+  g_hc.profile = CARD_NONE;
+  g_hc.cmd13_calls = 0u;
+  TEST_CHECK(os_block_read(blk, 9u, rx, 1u, OS_DEADLINE_MS(300)).code == OS_MEDIA_CHANGED);
+  TEST_CHECK(g_hc.cmd13_calls >= 1u);
+  TEST_CHECK(!g_sdmmc_slot.card_initialized);
+  TEST_CHECK((sink.events & OS_BLOCK_EV_MEDIA_REMOVED) != 0);
+  TEST_CHECK(os_block_write(blk, 9u, tx, 1u, OS_DEADLINE_MS(300)).code == OS_MEDIA_CHANGED);
+
+  /* Re-insert TF card: stale handle MUST still fail with OS_MEDIA_CHANGED */
+  g_hc.profile = CARD_SDHC_16G;
+  g_hc.acmd41_polls_until_ready = 1u;
+  TEST_CHECK(os_block_read(blk, 9u, rx, 1u, OS_DEADLINE_MS(300)).code == OS_MEDIA_CHANGED);
+
+  /* Close stale handle -> open fresh handle -> re-enumerates with incremented generation */
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_clk_active_count == 0 && g_irq_active_count == 0);
+
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk2).code == OS_OK);
+  TEST_CHECK(os_block_get_info(blk2, &post_info).code == OS_OK);
+  TEST_CHECK(post_info.media_generation > pre_info.media_generation);
+  memset(rx, 0, 2u * 512u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_read(blk2, 9u, rx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(memcmp(tx, rx, 2u * 512u) == 0);
+  TEST_CHECK(os_block_close(blk2, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_clk_active_count == 0 && g_irq_active_count == 0);
+
+  return 0;
+}
+
+/* =========================================================================
+ * 7) [B2-1] ~ [B2-5] Concurrency, Window Bounds, EOF CMD12 & 2TB/TRIM Probes
+ * ========================================================================= */
+static int test_b2_red_probes(void)
+{
+  os_block blk = { 0u };
+  os_block blk2 = { 0u };
+  os_block_info info;
+  ev_counter_sink sink;
+  uint8_t *tx = g_axi_cpu_cache + 512u;
+  uint8_t *rx = g_axi_cpu_cache + 4096u;
+  os_result res;
+  bool prev_isr;
+
+  /* ---- 7A. [B2-1] Spurious/residual semaphore wakeups + launch race ---- */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            1024u,
+                            NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+
+  fill_pattern(tx, 2u * 512u, 0x3Eu);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_write(blk, 14u, tx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* Inject 2 early/spurious tokens onto xfer_done_sem while xfer_dma is in flight:
+   * worker must NOT falsely fail with OS_TIMEOUT or halt DMA; must wait for real
+   * os_sdmmc_hc_notify_xfer_done and complete with OS_OK + exact payload!
+   */
+  {
+    abort_worker_ctx wctx;
+    HANDLE th;
+    sem_t *slot_sem = (sem_t *)(uintptr_t)&g_sdmmc_slot.sync_storage[1];
+    uint32_t halts_before = g_hc.abort_halt_calls;
+    uint8_t *stalled_bus;
+
+    /* Copy LBA 14..15 to LBA 0..1 because abort_read_worker reads LBA 0..1 */
+    TEST_CHECK(os_block_write(blk, 0u, tx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+    memset(g_axi_cpu_cache + 512u, 0, 2u * 512u);
+    sync_axi_arena_clean();
+
+    memset(&wctx, 0, sizeof(wctx));
+    wctx.blk = blk;
+    ResetEvent(g_hc.xfer_started_ev);
+    g_hc.stall_async_xfer = true;
+
+    th = CreateThread(NULL, 0u, abort_read_worker, &wctx, 0u, NULL);
+    TEST_CHECK(th != NULL);
+    TEST_CHECK(WaitForSingleObject(g_hc.xfer_started_ev, 1000u) == WAIT_OBJECT_0);
+
+    /* Spurious post #1 & #2 while DMA is still active! */
+    (void)nxsem_post(slot_sem);
+    Sleep(5u);
+    (void)nxsem_post(slot_sem);
+    Sleep(5u);
+
+    /* Worker must STILL be waiting, with zero abort_halt calls! */
+    TEST_CHECK(WaitForSingleObject(th, 0u) == WAIT_TIMEOUT);
+    TEST_CHECK(g_hc.abort_halt_calls == halts_before);
+
+    /* Now finish the simulated DMA transfer into bus RAM and post real done ISR */
+    stalled_bus = resolve_bus_ptr(g_hc.stalled_dma_addr);
+    memcpy(stalled_bus, disk_sector_ptr(0u), 2u * 512u);
+    g_hc.fault_triggered = false;
+    g_hc.card_state = 4u;
+    g_hc.stall_async_xfer = false;
+
+    prev_isr = g_host_in_isr;
+    g_host_in_isr = true;
+    os_sdmmc_hc_notify_xfer_done(&g_sdmmc_slot, OS_RESULT_OK);
+    g_host_in_isr = prev_isr;
+
+    TEST_CHECK(WaitForSingleObject(th, 1000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+
+    TEST_CHECK(wctx.res.code == OS_OK);
+    TEST_CHECK(g_hc.abort_halt_calls == halts_before);
+    fill_pattern(g_expected_pat, 2u * 512u, 0x3Eu);
+    TEST_CHECK(memcmp(g_axi_cpu_cache + 512u, g_expected_pat, 2u * 512u) == 0);
+  }
+
+  /* [B2-1] Part 2: Synchronous xfer_launching race — notify_card_detect(false)
+   * followed immediately by notify_xfer_done(OS_OK) MUST preserve first terminal
+   * status OS_MEDIA_CHANGED!
+   */
+  g_hc.inject_launch_race_hotplug_vs_done = true;
+  res = os_block_read(blk, 0u, rx, 1u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_MEDIA_CHANGED);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* ---- 7B. [B2-2] Blocked os_block_read + ISR notify_card_detect(false)+(true) bounce ---- */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            1024u,
+                            NULL).code == OS_OK);
+  memset(&sink, 0, sizeof(sink));
+  sink.base.on_event = on_sdmmc_ev;
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(os_block_set_listener(blk,
+                                   &sink.base,
+                                   OS_BLOCK_EV_MEDIA_REMOVED |
+                                   OS_BLOCK_EV_MEDIA_INSERTED).code == OS_OK);
+
+  {
+    abort_worker_ctx wctx;
+    HANDLE th;
+
+    memset(&wctx, 0, sizeof(wctx));
+    wctx.blk = blk;
+    ResetEvent(g_hc.xfer_started_ev);
+    g_hc.stall_async_xfer = true;
+
+    th = CreateThread(NULL, 0u, abort_read_worker, &wctx, 0u, NULL);
+    TEST_CHECK(th != NULL);
+    TEST_CHECK(WaitForSingleObject(g_hc.xfer_started_ev, 1000u) == WAIT_OBJECT_0);
+
+    /* ISR contact bounce: card removed then immediately re-inserted while read blocked! */
+    prev_isr = g_host_in_isr;
+    g_host_in_isr = true;
+    g_hc.card_present = false;
+    os_sdmmc_hc_notify_card_detect(&g_sdmmc_slot, false);
+    g_hc.card_present = true;
+    os_sdmmc_hc_notify_card_detect(&g_sdmmc_slot, true);
+    g_host_in_isr = prev_isr;
+
+    TEST_CHECK(WaitForSingleObject(th, 1000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    g_hc.stall_async_xfer = false;
+
+    /* MUST report OS_MEDIA_CHANGED, NEVER overwritten with OS_CANCELLED! */
+    TEST_CHECK(wctx.res.code == OS_MEDIA_CHANGED);
+    TEST_CHECK((sink.events & OS_BLOCK_EV_MEDIA_REMOVED) != 0);
+    TEST_CHECK((sink.events & OS_BLOCK_EV_MEDIA_INSERTED) != 0);
+    TEST_CHECK(os_block_read(blk, 0u, rx, 1u, OS_DEADLINE_MS(200)).code == OS_MEDIA_CHANGED);
+  }
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* ---- 7C. [B2-3] Tier-2A/2B caller window bounds, FLASH tail & adjacent RW seam ---- */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            1024u /* Tier-2A 2-sector dedicated bounce_buf */,
+                            NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+
+  /* 7C-1: Unmapped .bss buffer under Tier-2A -> OS_DMA_UNREACHABLE (zero HW xfer!) */
+  {
+    uint32_t xfers_before = g_hc.data_xfer_calls;
+    res = os_block_read(blk, 0u, g_unmapped_buf, 1u, OS_DEADLINE_MS(300));
+    TEST_CHECK(res.code == OS_DMA_UNREACHABLE && res.domain == OS_DOMAIN_MEMORY);
+    res = os_block_write(blk, 0u, g_unmapped_buf, 1u, OS_DEADLINE_MS(300));
+    TEST_CHECK(res.code == OS_DMA_UNREACHABLE && res.domain == OS_DOMAIN_MEMORY);
+    TEST_CHECK(g_hc.data_xfer_calls == xfers_before);
+  }
+
+  /* 7C-2: Read/write straddling read-only FLASH tail boundary -> zero ASan OOB! */
+  {
+    uint8_t *flash_tail = g_flash_ro + (FLASH_RO_BYTES - 256u);
+    uint32_t xfers_before = g_hc.data_xfer_calls;
+
+    res = os_block_read(blk, 0u, flash_tail, 1u, OS_DEADLINE_MS(300));
+    TEST_CHECK((res.code == OS_PERMISSION_DENIED || res.code == OS_DMA_UNREACHABLE) &&
+               res.domain == OS_DOMAIN_MEMORY);
+
+    res = os_block_write(blk, 0u, flash_tail, 1u, OS_DEADLINE_MS(300));
+    TEST_CHECK(res.code == OS_DMA_UNREACHABLE && res.domain == OS_DOMAIN_MEMORY);
+    TEST_CHECK(g_hc.data_xfer_calls == xfers_before);
+  }
+
+  /* 7C-3: 2-sector RW straddling seam between adjacent SRAM_ADJ_A & SRAM_ADJ_B (Tier-2A) */
+  fill_pattern(g_expected_pat, 2u * 512u, 0x6Du);
+  memcpy(g_adj_sram + 512u, g_expected_pat, 2u * 512u);
+  TEST_CHECK(os_block_write(blk, 18u, g_adj_sram + 512u, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  memset(g_adj_sram + 512u, 0, 2u * 512u);
+  TEST_CHECK(os_block_read(blk, 18u, g_adj_sram + 512u, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(memcmp(g_adj_sram + 512u, g_expected_pat, 2u * 512u) == 0);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* 7C-4: Same 2-sector cross-seam RW under Tier-2B with 1024B shared bounce blocks
+   * (forces step_sectors=2 -> OS_DMA_UNREACHABLE -> fallback step_sectors=1!)
+   */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            0u /* Tier-2B */,
+                            NULL).code == OS_OK);
+  g_shared_pools[0].block_bytes = 1024u;
+  g_shared_pools[0].block_count = 2u;
+  os_dma_reset();
+  TEST_CHECK(os_dma_set_memory_topology(&g_mem_topo).code == OS_OK);
+
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  fill_pattern(g_expected_pat, 2u * 512u, 0x94u);
+  memcpy(g_adj_sram + 512u, g_expected_pat, 2u * 512u);
+  TEST_CHECK(os_block_write(blk, 22u, g_adj_sram + 512u, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  memset(g_adj_sram + 512u, 0, 2u * 512u);
+  TEST_CHECK(os_block_read(blk, 22u, g_adj_sram + 512u, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(memcmp(g_adj_sram + 512u, g_expected_pat, 2u * 512u) == 0);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* 7C-5: Non-zero DMA max_step_bytes < 512B rejected by os_sdmmc_slot_init */
+  g_override_max_step_bytes = 256u;
+  res = boot_sdmmc_env(CARD_SDHC_16G,
+                       true,
+                       OS_SDMMC_BUS_WIDTH_4B,
+                       OS_SDMMC_MEDIA_SD_ONLY,
+                       OS_TRANSPORT_DMA,
+                       50000000u,
+                       1024u,
+                       NULL);
+  g_override_max_step_bytes = 0u;
+  TEST_CHECK(res.code != OS_OK);
+
+  /* ---- 7D. [B2-4] Open-ended CMD18 at end-of-card masks CMD12 ADDR_OUT_OF_RANGE ---- */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDSC_V1,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            1024u,
+                            NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(os_block_get_info(blk, &info).code == OS_OK);
+  TEST_CHECK(info.sector_count == UINT64_C(2097152));
+
+  fill_pattern(tx, 2u * 512u, 0xC8u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_write(blk,
+                            info.sector_count - 2u,
+                            tx,
+                            2u,
+                            OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* Open-ended CMD18 reading last 2 sectors -> CMD12 returns ADDR_OUT_OF_RANGE -> OS_OK! */
+  memset(rx, 0, 2u * 512u);
+  sync_axi_arena_clean();
+  g_hc.inject_cmd12_oor = true;
+  g_hc.saw_cmd12 = false;
+  TEST_CHECK(os_block_read(blk,
+                           info.sector_count - 2u,
+                           rx,
+                           2u,
+                           OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.saw_cmd12 && g_hc.saw_wait_busy_after_cmd12);
+  TEST_CHECK(memcmp(tx, rx, 2u * 512u) == 0);
+
+  /* Non-EOF CMD18 with CMD12 ADDR_OUT_OF_RANGE -> STILL drains wait_busy, then returns error! */
+  g_hc.inject_cmd12_oor = true;
+  g_hc.saw_cmd12 = false;
+  res = os_block_read(blk, 10u, rx, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT && res.detail == MOCK_R1_ADDR_OUT_OF_RANGE);
+  TEST_CHECK(g_hc.saw_cmd12 && g_hc.saw_wait_busy_after_cmd12);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* ---- 7E. [B2-5] 4GB Byte-Addr Cap, 2TB SDXC UINT32_MAX + Infinite TRIM, eMMC No-TRIM ---- */
+  /* 7E-1: Byte-addressed card: LBA 0x7FFFFF (wire 0xFFFFFE00) OK; LBA 0x800000 rejected! */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDSC_4G_BYTE,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            1024u,
+                            NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+
+  fill_pattern(tx, 512u, 0x7Fu);
+  sync_axi_arena_clean();
+  memset(rx, 0, 512u);
+  sync_axi_arena_clean();
+
+  TEST_CHECK(os_block_write(blk, UINT64_C(0x7FFFFF), tx, 1u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.last_data_wire_addr == UINT32_C(0xFFFFFE00));
+  TEST_CHECK(os_block_read(blk, UINT64_C(0x7FFFFF), rx, 1u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(memcmp(tx, rx, 512u) == 0);
+
+  /* LBA 0x800000 would overflow 32-bit byte wire address -> MUST reject! */
+  TEST_CHECK(os_block_read(blk, UINT64_C(0x800000), rx, 1u, OS_DEADLINE_MS(500)).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_block_write(blk, UINT64_C(0x800000), tx, 1u, OS_DEADLINE_MS(500)).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_block_read(blk, UINT64_C(0x7FFFFF), rx, 2u, OS_DEADLINE_MS(500)).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* 7E-2: 2TB SDXC (0x100000000 sectors): LBA UINT32_MAX RW + full-card infinite TRIM! */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDXC_2TB,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            1024u,
+                            NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk2).code == OS_OK);
+  TEST_CHECK(os_block_get_info(blk2, &info).code == OS_OK);
+  TEST_CHECK(info.media_kind == OS_BLOCK_MEDIA_SDXC);
+  TEST_CHECK(info.sector_count == UINT64_C(0x100000000));
+
+  fill_pattern(tx, 512u, 0xE2u);
+  sync_axi_arena_clean();
+  memset(rx, 0, 512u);
+  sync_axi_arena_clean();
+
+  TEST_CHECK(os_block_write(blk2, (uint64_t)UINT32_MAX, tx, 1u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.last_data_wire_addr == UINT32_MAX);
+  TEST_CHECK(os_block_read(blk2, (uint64_t)UINT32_MAX, rx, 1u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(memcmp(tx, rx, 512u) == 0);
+
+  TEST_CHECK(os_block_trim(blk2,
+                           0u,
+                           UINT64_C(0x100000000),
+                           OS_DEADLINE_INFINITE).code == OS_OK);
+  TEST_CHECK(g_hc.last_erase_start_wire == 0u);
+  TEST_CHECK(g_hc.last_erase_end_wire == UINT32_MAX);
+  TEST_CHECK(g_hc.last_cmd38_deadline_ns == UINT64_MAX);
+  TEST_CHECK(os_block_read(blk2, (uint64_t)UINT32_MAX, rx, 1u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(rx[0] == 0u && rx[511] == 0u);
+  TEST_CHECK(os_block_close(blk2, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* 7E-3: eMMC with EXT_CSD[231] = 0 (no SEC_GB_CL_EN) -> trim returns OS_UNSUPPORTED! */
+  TEST_CHECK(boot_sdmmc_env(CARD_EMMC_32G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_8B,
+                            OS_SDMMC_MEDIA_EMMC_ONLY,
+                            OS_TRANSPORT_DMA,
+                            52000000u,
+                            1024u,
+                            NULL).code == OS_OK);
+  g_hc.disable_emmc_trim_cap = true;
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(os_block_get_info(blk, &info).code == OS_OK);
+  TEST_CHECK((info.flags & OS_BLOCK_FLAG_SUPPORTS_TRIM) == 0u);
+
+  fill_pattern(tx, 512u, 0xA9u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_write(blk, 10u, tx, 1u, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  g_hc.cmd38_calls = 0u;
+  TEST_CHECK(os_block_trim(blk, 10u, 1u, OS_DEADLINE_MS(500)).code == OS_UNSUPPORTED);
+  TEST_CHECK(g_hc.cmd38_calls == 0u);
+
+  memset(rx, 0, 512u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_read(blk, 10u, rx, 1u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(memcmp(tx, rx, 512u) == 0);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  return 0;
+}
+
+int main(void)
+{
+  int rc = 0;
+
+  g_hc.xfer_started_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  g_hc.xfer_abort_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  g_hc.busy_started_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(g_hc.xfer_started_ev != NULL &&
+             g_hc.xfer_abort_ev != NULL &&
+             g_hc.busy_started_ev != NULL);
+
+  rc = test_card_profiles_and_s18r_guard();
+  if (rc != 0)
+    {
+      goto cleanup;
+    }
+
+  rc = test_transport_modes_and_ctrl_fastpath();
+  if (rc != 0)
+    {
+      goto cleanup;
+    }
+
+  rc = test_fault_recovery_d12_abort_and_hotplug();
+  if (rc != 0)
+    {
+      goto cleanup;
+    }
+
+  rc = test_adr005_sector_atomicity_and_canaries();
+  if (rc != 0)
+    {
+      goto cleanup;
+    }
+
+  rc = test_slot_init_validation();
+  if (rc != 0)
+    {
+      goto cleanup;
+    }
+
+  rc = test_arch_b2_reboot_and_cd_less_slot();
+  if (rc != 0)
+    {
+      goto cleanup;
+    }
+
+  rc = test_b2_red_probes();
+  if (rc != 0)
+    {
+      goto cleanup;
+    }
+
+  printf("typed_sdmmc_family: PASS\n");
+
+cleanup:
+  os_sdmmc_reset_all();
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  os_dma_reset();
+  if (g_hc.busy_sem_inited)
+    {
+      (void)nxsem_destroy(&g_hc.busy_sem);
+      g_hc.busy_sem_inited = false;
+    }
+  if (g_hc.xfer_started_ev != NULL)
+    {
+      CloseHandle(g_hc.xfer_started_ev);
+    }
+  if (g_hc.xfer_abort_ev != NULL)
+    {
+      CloseHandle(g_hc.xfer_abort_ev);
+    }
+  if (g_hc.busy_started_ev != NULL)
+    {
+      CloseHandle(g_hc.busy_started_ev);
+    }
+  return rc;
+}

@@ -327,55 +327,19 @@ public static class TypedFirmwareEmitter
             sb.Append($"_Alignas(8) static uint8_t g_os_config_arena[{configArenaBytes}u];\n\n");
         }
 
-        var storagePools = new List<FamilyStoragePool>();
-        var devicePoolByFamily = new Dictionary<FamilyRef, FamilyStoragePool>();
+        var storageLayout = EmitterHelpers.BuildFirmwareStorageLayout(main, profile.GetFamilyCapacity);
+        var devicePoolByFamily = storageLayout.DevicePoolsByFamily;
+        var storagePools = storageLayout.GlobalStoragePools;
 
-        if (main.IncludedFamilies.Contains(UartFamily.Ref))
+        foreach (var (_, pools) in storageLayout.FamilyPools)
         {
-            var uartPools = UartFamily.Package.BuildStoragePools(
-                profile.UartCapacity,
-                main.Devices);
-            foreach (var pool in uartPools)
+            foreach (var pool in pools)
             {
-                if (pool.ElementType == UartFamily.Ref.DeviceType)
-                {
-                    devicePoolByFamily[UartFamily.Ref] = pool;
-                    sb.Append($"static {pool.ElementType.Name} {pool.Symbol}[{pool.Count}u];\n");
-                }
-                else
-                {
-                    storagePools.Add(pool);
-                    string alignAttr = pool.Align > 0u ? $"_Alignas({pool.Align}u) " : string.Empty;
-                    sb.Append($"{alignAttr}static {pool.ElementType.Name} {pool.Symbol}[{pool.Count}u];\n");
-                }
+                string alignAttr = pool.Align > 0u ? $"_Alignas({pool.Align}u) " : string.Empty;
+                sb.Append($"{alignAttr}static {pool.ElementType.Name} {pool.Symbol}[{pool.Count}u];\n");
             }
-            if (uartPools.Count > 0)
-                sb.Append('\n');
-        }
 
-        var spiIncludedFam = main.IncludedFamilies.FirstOrDefault(SpiFamily.IsSpiFamily);
-        if (spiIncludedFam is not null)
-        {
-            var spiPools = SpiFamily.Package.BuildStoragePools(profile.SpiCapacity, main.Devices);
-            foreach (var pool in spiPools)
-            {
-                devicePoolByFamily[spiIncludedFam] = pool;
-                sb.Append($"static {pool.ElementType.Name} {pool.Symbol}[{pool.Count}u];\n");
-            }
-            if (spiPools.Count > 0)
-                sb.Append('\n');
-        }
-
-        var mtdIncludedFam = main.IncludedFamilies.FirstOrDefault(MtdFamily.IsMtdFamily);
-        if (mtdIncludedFam is not null)
-        {
-            var mtdPools = MtdFamily.Package.BuildStoragePools(profile.MtdCapacity, main.Devices);
-            foreach (var pool in mtdPools)
-            {
-                devicePoolByFamily[mtdIncludedFam] = pool;
-                sb.Append($"static {pool.ElementType.Name} {pool.Symbol}[{pool.Count}u];\n");
-            }
-            if (mtdPools.Count > 0)
+            if (pools.Count > 0)
                 sb.Append('\n');
         }
 
@@ -390,13 +354,17 @@ public static class TypedFirmwareEmitter
                 string domainExpr = string.IsNullOrWhiteSpace(pool.MemoryDomain)
                     ? "NULL"
                     : CValueEmitter.EscapeStringLiteral(pool.MemoryDomain);
+                string familyExpr = string.IsNullOrWhiteSpace(pool.CFamilyEnumMacro)
+                    ? "OS_FAMILY_NONE"
+                    : pool.CFamilyEnumMacro;
                 sb.Append("  {\n");
                 sb.Append($"    .name = {CValueEmitter.EscapeStringLiteral(pool.Symbol)},\n");
                 sb.Append($"    .memory_domain = {domainExpr},\n");
                 sb.Append($"    .buffer = {pool.Symbol},\n");
                 sb.Append($"    .bytes = {pool.Count}u,\n");
                 sb.Append($"    .align = {pool.Align}u,\n");
-                sb.Append($"    .master_mask = 0x{masterMask:x16}ULL\n");
+                sb.Append($"    .master_mask = 0x{masterMask:x16}ULL,\n");
+                sb.Append($"    .family = {familyExpr}\n");
                 sb.Append(i + 1 < storagePools.Count ? "  },\n" : "  }\n");
             }
             sb.Append("};\n\n");
@@ -592,31 +560,25 @@ public static class TypedFirmwareEmitter
     private static uint ComputeDeviceCapacity(HardwareProfile profile)
     {
         uint total = 0u;
-        if (profile.MainPlatform.IncludedFamilies.Contains(UartFamily.Ref))
-            total = checked(total + profile.UartCapacity.GetValueOrDefault(UartFamily.DevicesBudgetKey, 0u));
-        if (profile.MainPlatform.IncludedFamilies.Any(SpiFamily.IsSpiFamily))
-            total = checked(total + profile.SpiCapacity.GetValueOrDefault(SpiFamily.DevicesBudgetKey, 0u));
-        if (profile.MainPlatform.IncludedFamilies.Any(MtdFamily.IsMtdFamily))
-            total = checked(total + profile.MtdCapacity.GetValueOrDefault(MtdFamily.DevicesBudgetKey, 0u));
+        foreach (var pkg in NuttXFamilyRegistry.All)
+        {
+            if (profile.MainPlatform.IncludedFamilies.Any(
+                f => NuttXFamilyRegistry.TryGetPackage(f, out var p) && ReferenceEquals(p, pkg)))
+            {
+                total = checked(total + profile.GetFamilyCapacity(pkg.Family).GetValueOrDefault("devices", 0u));
+            }
+        }
 
         foreach (var dev in profile.MainPlatform.Devices)
         {
-            if (dev.Family != UartFamily.Ref &&
-                !SpiFamily.IsSpiFamily(dev.Family) &&
-                !MtdFamily.IsMtdFamily(dev.Family))
-            {
+            if (!NuttXFamilyRegistry.TryGetPackage(dev.Family, out _))
                 total = checked(total + 1u);
-            }
         }
 
         foreach (var sup in profile.MainBoard.Firmware.AlsoSupport)
         {
-            if (sup.Driver.Family != UartFamily.Ref &&
-                !SpiFamily.IsSpiFamily(sup.Driver.Family) &&
-                !MtdFamily.IsMtdFamily(sup.Driver.Family))
-            {
+            if (!NuttXFamilyRegistry.TryGetPackage(sup.Driver.Family, out _))
                 total = checked(total + sup.MaxDevices);
-            }
         }
 
         uint mainCount = checked((uint)profile.MainPlatform.Devices.Count);
@@ -744,14 +706,8 @@ public static class TypedFirmwareEmitter
         _ => throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Unsupported CIntKind '{kind}'.")
     };
 
-    private static string MapFamilyKind(string familyName) => familyName.ToLowerInvariant() switch
-    {
-        "uart" => "OS_FAMILY_UART",
-        "spi" => "OS_FAMILY_SPI",
-        "i2c" => "OS_FAMILY_I2C",
-        "mtd" => "OS_FAMILY_MTD",
-        _ => throw new InvalidDataException($"OSCFG_TOPOLOGY: Unsupported family '{familyName}' in TypedFirmwareEmitter.")
-    };
+    private static string MapFamilyKind(string familyName) =>
+        NuttXFamilyRegistry.MapCFamilyEnumMacro(familyName);
 
     private static string FormatMemoryAccess(MemoryAccess access)
     {
