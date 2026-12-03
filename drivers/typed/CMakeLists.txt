@@ -31,6 +31,28 @@ if(CONFIG_TYPED_DRIVER_FRAMEWORK)
          sdmmc/sdmmc_mmc.c)
   endif()
 
+  if(CONFIG_OS_USB_DEV)
+    list(APPEND SRCS
+         usb/usb_dev.c
+         usb/usb_ep0.c)
+  endif()
+
+  if(CONFIG_OS_USB_SERIAL)
+    list(APPEND SRCS usb/usb_serial.c)
+  endif()
+
+  if(CONFIG_OS_USB_BULK)
+    list(APPEND SRCS usb/usb_bulk.c)
+  endif()
+
+  if(CONFIG_OS_USB_MSC)
+    list(APPEND SRCS usb/usb_msc.c)
+  endif()
+
+  if(CONFIG_OS_USB_NET)
+    list(APPEND SRCS usb/usb_net.c usb/usb_net_netdev.c)
+  endif()
+
   if((CONFIG_OS_UART AND CONFIG_OS_CONSOLE) OR CONFIG_DEV_CONSOLE)
     list(APPEND SRCS console/console.c)
   endif()

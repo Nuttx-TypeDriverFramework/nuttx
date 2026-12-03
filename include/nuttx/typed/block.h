@@ -64,6 +64,8 @@ typedef enum os_block_event_mask
 typedef struct os_block_listener
 {
   void (*on_event)(struct os_block_listener *self, uint32_t events);
+  struct os_block_listener *next; /* Framework-managed; zero-init before watch */
+  uint32_t                  mask; /* Framework-managed */
 } os_block_listener;
 
 typedef struct os_block_media_state
@@ -79,6 +81,7 @@ typedef struct os_block_automount_info
   bool        running;
   bool        present;
   bool        mounted;
+  bool        suspended;
   uint32_t    insert_count;
   uint32_t    remove_count;
   uint32_t    mount_ok_count;
@@ -129,11 +132,25 @@ os_result os_block_watch_media_path(const char *path,
                                     uint32_t event_mask,
                                     os_block_media_state *out_initial_state);
 
+os_result os_block_unwatch_media(const os_block_alias *alias,
+                                 os_block_listener *listener);
+
+os_result os_block_unwatch_media_path(const char *path,
+                                      os_block_listener *listener);
+
 os_result os_block_automount_start(const os_block_alias *alias,
                                    const char *mount_point,
                                    const char *fstype);
 
 os_result os_block_automount_stop(void);
+
+os_result os_block_automount_suspend(const os_block_alias *alias, bool force);
+
+os_result os_block_automount_resume(const os_block_alias *alias);
+
+os_result os_block_automount_suspend_path(const char *path, bool force);
+
+os_result os_block_automount_resume_path(const char *path);
 
 os_result os_block_automount_get_info(os_block_automount_info *out);
 

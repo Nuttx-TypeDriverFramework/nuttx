@@ -62,12 +62,14 @@ foreach (string neutralDir in new[]
           summary.MainBoardName == "ics-stm32h723zg" &&
           summary.ChipName == "STM32H723ZGT6" &&
           summary.ConsoleDevice == "uart0" &&
-          summary.Devices.Count == 3 &&
+          summary.Devices.Count == 8 &&
           summary.Aliases.Count(a => !a.IsOptional) == 3 &&
           summary.Aliases.Count(a => a.IsOptional && a.Alias == "storage") == 1 &&
+          summary.Aliases.Count(a => a.IsOptional && a.Alias == "usb0") == 1 &&
+          summary.Aliases.Count(a => a.IsOptional && a.Alias == "usb_net0") == 1 &&
           summary.DerivedBoards.Count == 1 &&
           summary.AlsoSupportedDrivers.Count == 2,
-        "HardwareViewSummary must reflect v2 BoardDefinition devices (uart0, uart1, sd0), aliases, derived board B, and AlsoSupport");
+        "HardwareViewSummary must reflect v2 BoardDefinition devices (uart0, uart1, sd0 + 4-in-1 USB), aliases, derived board B, and AlsoSupport");
 
     var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, defconfig: baseDefconfig);
     var realDiags = cfg.Diagnostics.Where(d => !d.Contains("optional C# module mount ", StringComparison.Ordinal)).ToArray();
@@ -78,6 +80,14 @@ foreach (string neutralDir in new[]
           cfg.Find("OS_BLOCK").Value == "y" &&
           cfg.Find("OS_SDMMC").Value == "y" &&
           cfg.Find("STM32H7_SDMMC").Value == "y" &&
+          cfg.Find("OS_USB_DEV").Value == "y" &&
+          cfg.Find("STM32H7_USB_DEVICE").Value == "y" &&
+          cfg.Find("OS_USB_SERIAL").Value == "y" &&
+          cfg.Find("OS_USB_BULK").Value == "y" &&
+          cfg.Find("OS_USB_MSC").Value == "y" &&
+          cfg.Find("OS_USB_NET").Value == "y" &&
+          cfg.Find("NET").Value == "y" &&
+          cfg.Find("NET_ETHERNET").Value == "y" &&
           cfg.Find("OS_DMA").Value == "y" &&
           cfg.Find("FS_FAT").Value == "y" &&
           cfg.Find("FS_LARGEFILE").Value == "y" &&
@@ -85,8 +95,9 @@ foreach (string neutralDir in new[]
           cfg.Find("FSUTILS_MKFATFS").Value == "y" &&
           cfg.Find("SYSTEM_DD_STACKSIZE").Value == "8192" &&
           cfg.Find("TESTING_TYPED_SDMMC_TEST").Value == "y" &&
-          cfg.Find("TESTING_TYPED_SDMMC_TEST_STACKSIZE").Value == "8192",
-        "Board device tree and defconfig must require OS_UART, STM32H7_UART, OS_BLOCK, OS_SDMMC, STM32H7_SDMMC, OS_DMA, FS_FAT, MBR_PARTITION, FSUTILS_MKFATFS, SYSTEM_DD_STACKSIZE=8192, and TESTING_TYPED_SDMMC_TEST_STACKSIZE=8192");
+          cfg.Find("TESTING_TYPED_SDMMC_TEST_STACKSIZE").Value == "8192" &&
+          cfg.Find("TESTING_TYPED_USB_TEST").Value == "y",
+        "Board device tree and defconfig must require UART, SDMMC, 4-in-1 USB, NET, OS_DMA, FAT, and typed test apps");
     Check(cfg.Find("ARCH_CHIP_STM32H723ZG").Value == "y" && cfg.Find("ARCH_CHIP_STM32H7").Value == "y" &&
         cfg.Find("ARMV7M_SYSTICK").Value == "y" && cfg.Find("TIMER").Value == "y" &&
         cfg.Find("TIMER_ARCH").Value == "y" && cfg.Find("ARM_HAVE_DSP").Value == "y" &&

@@ -18,6 +18,13 @@ extern "C" {
 #  define OS_DTB_FORMAT_VERSION    UINT32_C(2)
 #endif
 #define OS_DTB_FINGERPRINT_BYTES   32u
+#define OS_DTB_BYTES_MAX_LEN       16384u
+
+typedef struct os_dtb_bytes
+{
+  const uint8_t *data;
+  uint32_t len;
+} os_dtb_bytes;
 
 typedef enum os_boot_flags
 {
@@ -48,7 +55,8 @@ typedef enum os_dtb_field_kind
   OS_DTB_FIELD_REF_NODE,
   OS_DTB_FIELD_REF_PROVIDER,
   OS_DTB_FIELD_REF_STORAGE,
-  OS_DTB_FIELD_PTR_OR_NULL
+  OS_DTB_FIELD_PTR_OR_NULL,
+  OS_DTB_FIELD_BYTES = 19u
 } os_dtb_field_kind;
 
 typedef struct os_dtb_field_desc

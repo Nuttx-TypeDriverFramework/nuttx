@@ -132,11 +132,15 @@ public sealed class NuttXHardwareLoader : IHardwareLoader
         static HardwareAliasSummary[] ToAliasSummaries(IPlatform p, IReadOnlyList<(string Alias, FamilyRef Family)>? optionalAliases)
         {
             var deviceMap = p.Devices.ToDictionary(d => d.Name, StringComparer.Ordinal);
+            var optionalSet = optionalAliases is null
+                ? null
+                : new HashSet<string>(optionalAliases.Select(static o => o.Alias), StringComparer.Ordinal);
             var list = new List<HardwareAliasSummary>();
             foreach (var (alias, target) in p.Aliases.OrderBy(kv => kv.Key, StringComparer.Ordinal))
             {
                 string family = deviceMap.TryGetValue(target, out var dev) ? dev.Family.Name : "";
-                list.Add(new HardwareAliasSummary(alias, family, target, IsOptional: false));
+                bool isOptional = optionalSet is not null && optionalSet.Contains(alias);
+                list.Add(new HardwareAliasSummary(alias, family, target, IsOptional: isOptional));
             }
             if (optionalAliases != null)
             {

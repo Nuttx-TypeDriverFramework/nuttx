@@ -58,9 +58,9 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
 // 1. Single-Source Family Registry (SSOT) & [ARCH-B2-3] Contract Parity
 // ============================================================================
 {
-    string[] expectedPackages = ["uart", "spi", "mtd", "block"];
+    string[] expectedPackages = ["uart", "spi", "mtd", "block", "usb_dev", "usb_serial", "usb_bulk", "usb_msc", "usb_net"];
     Assert(NuttXFamilyRegistry.All.Select(p => p.Family.Name).SequenceEqual(expectedPackages, StringComparer.Ordinal),
-        "NuttXFamilyRegistry.All must contain exact ordered packages [uart, spi, mtd, block].");
+        "NuttXFamilyRegistry.All must contain exact ordered packages [uart, spi, mtd, block, usb_dev, usb_serial, usb_bulk, usb_msc, usb_net].");
 
     foreach (var (key, macro) in new (string, string)[]
     {
@@ -69,6 +69,11 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
         ("i2c", "OS_FAMILY_I2C"),
         ("mtd", "OS_FAMILY_MTD"),
         ("block", "OS_FAMILY_BLOCK"),
+        ("usb_dev", "OS_FAMILY_USB_DEV"),
+        ("usb_serial", "OS_FAMILY_USB_SERIAL"),
+        ("usb_bulk", "OS_FAMILY_USB_BULK"),
+        ("usb_msc", "OS_FAMILY_USB_MSC"),
+        ("usb_net", "OS_FAMILY_USB_NET"),
     })
     {
         Assert(NuttXFamilyRegistry.IsSupported(key) &&

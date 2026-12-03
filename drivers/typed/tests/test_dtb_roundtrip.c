@@ -14,6 +14,7 @@
 #include <nuttx/typed/provider.h>
 #include <nuttx/typed/types.h>
 #include <nuttx/typed/uart.h>
+#include <nuttx/typed/usb_spec.h>
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -29,6 +30,8 @@ _Static_assert(sizeof(os_uart_family_config_t) > 0u, "os_uart_family_config_t mu
 _Static_assert(sizeof(os_block_dev) > 0u, "os_block_dev must be complete");
 _Static_assert(sizeof(os_block_family_config_t) > 0u, "os_block_family_config_t must be complete");
 _Static_assert(sizeof(os_memory_window) > 0u, "os_memory_window must be complete");
+_Static_assert(sizeof(os_dtb_bytes) >= 8u, "os_dtb_bytes must be complete");
+_Static_assert(sizeof(os_usb_setup_packet) == 8u, "os_usb_setup_packet must be 8 bytes");
 
 #define FDT_MAGIC       UINT32_C(0xd00dfeed)
 #define FDT_BEGIN_NODE  UINT32_C(1)

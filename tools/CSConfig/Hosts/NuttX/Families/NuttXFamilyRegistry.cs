@@ -1,4 +1,5 @@
 using CSConfig.Hardware;
+using CSConfig.NuttX.Families.Usb;
 
 namespace CSConfig.NuttX.Families;
 
@@ -20,7 +21,12 @@ public static class NuttXFamilyRegistry
         (SpiFamily.Ref.Name, SpiFamily.Package.CFamilyEnumMacro, SpiFamily.Package),
         ("i2c", "OS_FAMILY_I2C", null),
         (MtdFamily.Ref.Name, MtdFamily.Package.CFamilyEnumMacro, MtdFamily.Package),
-        (BlockFamily.Ref.Name, BlockFamily.Package.CFamilyEnumMacro, BlockFamily.Package)
+        (BlockFamily.Ref.Name, BlockFamily.Package.CFamilyEnumMacro, BlockFamily.Package),
+        (UsbDevFamily.Ref.Name, UsbDevFamily.Package.CFamilyEnumMacro, UsbDevFamily.Package),
+        (UsbSerialFamily.Ref.Name, UsbSerialFamily.Package.CFamilyEnumMacro, UsbSerialFamily.Package),
+        (UsbBulkFamily.Ref.Name, UsbBulkFamily.Package.CFamilyEnumMacro, UsbBulkFamily.Package),
+        (UsbMscFamily.Ref.Name, UsbMscFamily.Package.CFamilyEnumMacro, UsbMscFamily.Package),
+        (UsbNetFamily.Ref.Name, UsbNetFamily.Package.CFamilyEnumMacro, UsbNetFamily.Package)
     ];
 
     private static readonly Dictionary<string, (string Key, string CFamilyEnumMacro, IFamilyPackage? Package)> EntryByKey =
@@ -31,7 +37,12 @@ public static class NuttXFamilyRegistry
         UartFamily.Package,
         SpiFamily.Package,
         MtdFamily.Package,
-        BlockFamily.Package
+        BlockFamily.Package,
+        UsbDevFamily.Package,
+        UsbSerialFamily.Package,
+        UsbBulkFamily.Package,
+        UsbMscFamily.Package,
+        UsbNetFamily.Package
     ];
 
     public static bool TryGetPackage(FamilyRef? family, out IFamilyPackage package)

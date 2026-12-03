@@ -45,6 +45,7 @@ struct fuzz_drv_cfg
   const char *label;
   const struct fuzz_dma_cfg *dma;
   bool flag;
+  os_dtb_bytes blob;
 };
 
 static os_result fz_clk_en(const struct fuzz_clk_cfg *c)
@@ -130,7 +131,8 @@ static const os_dtb_field_desc g_fz_drv_f[] =
   { "label", OS_DTB_FIELD_STR, offsetof(struct fuzz_drv_cfg, label), sizeof(const char *), NULL, 0u, 0u, 0u },
   { "dma", OS_DTB_FIELD_PTR_OR_NULL, offsetof(struct fuzz_drv_cfg, dma), sizeof(const struct fuzz_dma_cfg *),
     g_fz_dma_f, 2u, sizeof(struct fuzz_dma_cfg), 0u },
-  { "flag", OS_DTB_FIELD_BOOL, offsetof(struct fuzz_drv_cfg, flag), sizeof(bool), NULL, 0u, 0u, 0u }
+  { "flag", OS_DTB_FIELD_BOOL, offsetof(struct fuzz_drv_cfg, flag), sizeof(bool), NULL, 0u, 0u, 0u },
+  { "blob", OS_DTB_FIELD_BYTES, offsetof(struct fuzz_drv_cfg, blob), sizeof(os_dtb_bytes), NULL, 0u, 0u, 256u }
 };
 
 static const os_dtb_field_desc g_fz_line_f[] =
@@ -206,11 +208,11 @@ static const os_family_entry g_fz_fams[] =
 
 static const os_driver_entry g_fz_drvs[] =
 {
-  { "st,stm32h7-uart", &g_fz_drv, g_fz_drv_f, 4u },
-  { "st,stm32h7-sdmmc", &g_fz_drv, g_fz_drv_f, 4u },
-  { "test,uart", &g_fz_drv, g_fz_drv_f, 4u },
-  { "test,block", &g_fz_drv, g_fz_drv_f, 4u },
-  { "test,bus", &g_fz_drv, g_fz_drv_f, 4u }
+  { "st,stm32h7-uart", &g_fz_drv, g_fz_drv_f, 5u },
+  { "st,stm32h7-sdmmc", &g_fz_drv, g_fz_drv_f, 5u },
+  { "test,uart", &g_fz_drv, g_fz_drv_f, 5u },
+  { "test,block", &g_fz_drv, g_fz_drv_f, 5u },
+  { "test,bus", &g_fz_drv, g_fz_drv_f, 5u }
 };
 
 static const os_provider_entry g_fz_provs[] =

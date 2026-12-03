@@ -75,7 +75,15 @@ add_library(typed_firmware_core STATIC
   "${NUTTX_DIR}/drivers/typed/sdmmc/sdmmc_core.c"
   "${NUTTX_DIR}/drivers/typed/sdmmc/sdmmc_sd.c"
   "${NUTTX_DIR}/drivers/typed/sdmmc/sdmmc_mmc.c"
+  "${NUTTX_DIR}/drivers/typed/usb/usb_dev.c"
+  "${NUTTX_DIR}/drivers/typed/usb/usb_ep0.c"
+  "${NUTTX_DIR}/drivers/typed/usb/usb_serial.c"
+  "${NUTTX_DIR}/drivers/typed/usb/usb_bulk.c"
+  "${NUTTX_DIR}/drivers/typed/usb/usb_msc.c"
+  "${NUTTX_DIR}/drivers/typed/usb/usb_net.c"
+  "${NUTTX_DIR}/drivers/typed/usb/usb_net_netdev.c"
 )
+target_compile_definitions(typed_firmware_core PUBLIC OS_USB_NET_HOST_TEST=1)
 target_link_libraries(typed_firmware_core PUBLIC typed_host_base)
 if(TYPED_HOST_ENABLE_FUZZER)
   target_compile_options(typed_firmware_core PRIVATE -fsanitize=fuzzer-no-link)
@@ -187,6 +195,61 @@ typed_add_host_test(
   NAME typed_sdmmc_family
   SOURCES test_sdmmc_family.c
   LIBS typed_firmware_core
+)
+
+typed_add_host_test(
+  NAME test_usb_dev_core
+  SOURCES test_usb_dev_core.c
+  LIBS typed_firmware_core
+)
+
+typed_add_host_test(
+  NAME test_usb_serial_bulk
+  SOURCES test_usb_serial_bulk.c
+  LIBS typed_firmware_core
+)
+
+typed_add_host_test(
+  NAME test_usb_msc
+  SOURCES test_usb_msc.c
+  LIBS typed_firmware_core
+)
+
+typed_add_host_test(
+  NAME test_usb_net_ncm
+  SOURCES test_usb_net_ncm.c
+  LIBS typed_firmware_core
+)
+
+typed_add_host_test(
+  NAME typed_block_automount
+  SOURCES
+    test_block_automount.c
+    "${NUTTX_DIR}/drivers/typed/core/core.c"
+    "${NUTTX_DIR}/drivers/typed/platform/dtb_decode.c"
+    "${NUTTX_DIR}/drivers/typed/platform/boot.c"
+    "${NUTTX_DIR}/drivers/typed/platform/dma.c"
+    "${NUTTX_DIR}/drivers/typed/uart/uart.c"
+    "${NUTTX_DIR}/drivers/typed/spi/spi.c"
+    "${NUTTX_DIR}/drivers/typed/mtd/mtd.c"
+    "${NUTTX_DIR}/drivers/typed/block/block.c"
+    "${NUTTX_DIR}/drivers/typed/block/block_vfs.c"
+    "${NUTTX_DIR}/drivers/typed/block/block_automount.c"
+    "${NUTTX_DIR}/drivers/typed/sdmmc/sdmmc_core.c"
+    "${NUTTX_DIR}/drivers/typed/sdmmc/sdmmc_sd.c"
+    "${NUTTX_DIR}/drivers/typed/sdmmc/sdmmc_mmc.c"
+    "${NUTTX_DIR}/drivers/typed/usb/usb_dev.c"
+    "${NUTTX_DIR}/drivers/typed/usb/usb_ep0.c"
+    "${NUTTX_DIR}/drivers/typed/usb/usb_serial.c"
+    "${NUTTX_DIR}/drivers/typed/usb/usb_bulk.c"
+    "${NUTTX_DIR}/drivers/typed/usb/usb_msc.c"
+    "${NUTTX_DIR}/drivers/typed/usb/usb_net.c"
+    "${NUTTX_DIR}/drivers/typed/usb/usb_net_netdev.c"
+)
+target_compile_definitions(typed_block_automount PRIVATE
+  CONFIG_OS_BLOCK_AUTOMOUNT=1
+  OS_BLOCK_AUTOMOUNT_HOST_TEST=1
+  OS_USB_NET_HOST_TEST=1
 )
 
 typed_add_host_fuzzer(

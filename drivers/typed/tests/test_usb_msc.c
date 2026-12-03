@@ -1,0 +1,3001 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+#endif
+#define OS_TYPED_ALLOW_STORAGE_HEADERS 1
+#include <Windows.h>
+
+#include <drivers/typed/core/internal.h>
+#include <nuttx/typed/backend/block.h>
+#include <nuttx/typed/backend/block_storage.h>
+#include <nuttx/typed/backend/usb_dev.h>
+#include <nuttx/typed/backend/usb_dev_storage.h>
+#include <nuttx/typed/backend/usb_msc_storage.h>
+#include <nuttx/typed/block.h>
+#include <nuttx/typed/driver.h>
+#include <nuttx/typed/platform.h>
+#include <nuttx/typed/types.h>
+#include <nuttx/typed/usb_dev.h>
+#include <nuttx/typed/usb_msc.h>
+#include <nuttx/typed/usb_spec.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+_Static_assert(sizeof(os_usb_msc) == 4u, "os_usb_msc must be 4 bytes");
+_Static_assert(OS_FAMILY_USB_MSC == 9u, "OS_FAMILY_USB_MSC must be 9u");
+
+#define TEST_CHECK(cond) \
+  do \
+    { \
+      if (!(cond)) \
+        { \
+          fprintf(stderr, "FAIL: %s (%s:%d)\n", #cond, __FILE__, __LINE__); \
+          return 1; \
+        } \
+    } \
+  while (0)
+
+#define MSC_IFACE_NUM     0u
+#define MSC_EP_IN_NUM     1u
+#define MSC_EP_OUT_NUM    1u
+#define MSC_EP_IN_ADDR    os_usb_ep_addr_in(MSC_EP_IN_NUM)
+#define MSC_EP_OUT_ADDR   os_usb_ep_addr_out(MSC_EP_OUT_NUM)
+
+#define MOCK_BACKING_SECTORS 32u
+#define MOCK_SECTOR_BYTES    512u
+#define TX_CAPTURE_CAP       16384u
+#define TX_QUEUE_CAP         64u
+
+/* =========================================================================
+ * Mock Block Backend (Supports Virtual 1G / 2G Capacity + 32-Sector Backing)
+ * ========================================================================= */
+
+typedef struct mock_block_hw
+{
+  os_block_backend base;
+  os_block_port   *port;
+  spinlock_t       lock;
+  bool             present;
+  bool             read_only;
+  uint32_t         media_gen;
+  uint64_t         virtual_sectors;
+  uint32_t         open_count;
+  uint32_t         close_count;
+  uint32_t         sync_count;
+  uint32_t         read_count;
+  uint32_t         write_count;
+  uint32_t         read_delay_ms;
+  uint8_t          backing[MOCK_BACKING_SECTORS * MOCK_SECTOR_BYTES];
+} mock_block_hw;
+
+static mock_block_hw g_blk_hw;
+
+static os_result mblk_open(os_block_backend *b, os_deadline dl, uint32_t *gen)
+{
+  mock_block_hw *hw = OS_CONTAINER_OF(b, mock_block_hw, base);
+  irqstate_t flags;
+  (void)dl;
+
+  flags = spin_lock_irqsave(&hw->lock);
+  if (!hw->present)
+    {
+      spin_unlock_irqrestore(&hw->lock, flags);
+      return os_typed_res(OS_NO_MEDIA, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+  hw->open_count++;
+  *gen = hw->media_gen;
+  spin_unlock_irqrestore(&hw->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static void mblk_close(os_block_backend *b)
+{
+  mock_block_hw *hw = OS_CONTAINER_OF(b, mock_block_hw, base);
+  irqstate_t flags = spin_lock_irqsave(&hw->lock);
+  hw->close_count++;
+  spin_unlock_irqrestore(&hw->lock, flags);
+}
+
+static os_result mblk_probe_media(os_block_backend *b,
+                                  bool allow_bus,
+                                  os_deadline dl,
+                                  bool *out_present,
+                                  bool *out_ro,
+                                  uint32_t *out_gen)
+{
+  mock_block_hw *hw = OS_CONTAINER_OF(b, mock_block_hw, base);
+  irqstate_t flags;
+  (void)allow_bus;
+  (void)dl;
+
+  flags = spin_lock_irqsave(&hw->lock);
+  *out_present = hw->present;
+  *out_ro = hw->read_only;
+  *out_gen = hw->media_gen;
+  spin_unlock_irqrestore(&hw->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static os_result mblk_query_presence(os_block_backend *b, bool *out_present)
+{
+  mock_block_hw *hw = OS_CONTAINER_OF(b, mock_block_hw, base);
+  irqstate_t flags = spin_lock_irqsave(&hw->lock);
+  *out_present = hw->present;
+  spin_unlock_irqrestore(&hw->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static os_result mblk_get_info(os_block_backend *b, os_block_info *info)
+{
+  mock_block_hw *hw = OS_CONTAINER_OF(b, mock_block_hw, base);
+  irqstate_t flags = spin_lock_irqsave(&hw->lock);
+  memset(info, 0, sizeof(*info));
+  info->sector_count = hw->virtual_sectors;
+  info->sector_bytes = MOCK_SECTOR_BYTES;
+  info->media_generation = hw->media_gen;
+  info->flags = OS_BLOCK_FLAG_REMOVABLE |
+                (hw->present ? OS_BLOCK_FLAG_MEDIA_PRESENT : 0u) |
+                (hw->read_only ? OS_BLOCK_FLAG_READ_ONLY : 0u);
+  spin_unlock_irqrestore(&hw->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static os_result mblk_read(os_block_backend *b, uint64_t lba, uint8_t *buf,
+                           uint32_t count, os_deadline dl)
+{
+  mock_block_hw *hw = OS_CONTAINER_OF(b, mock_block_hw, base);
+  uint32_t i;
+  uint32_t delay_ms;
+  irqstate_t flags;
+  (void)dl;
+
+  flags = spin_lock_irqsave(&hw->lock);
+  delay_ms = hw->read_delay_ms;
+  spin_unlock_irqrestore(&hw->lock, flags);
+  if (delay_ms > 0u)
+    {
+      Sleep(delay_ms);
+    }
+
+  flags = spin_lock_irqsave(&hw->lock);
+  if (!hw->present)
+    {
+      spin_unlock_irqrestore(&hw->lock, flags);
+      return os_typed_res(OS_NO_MEDIA, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+  hw->read_count += count;
+  for (i = 0u; i < count; i++)
+    {
+      uint64_t idx = (lba + i) % MOCK_BACKING_SECTORS;
+      memcpy(buf + (size_t)i * MOCK_SECTOR_BYTES,
+             hw->backing + (size_t)idx * MOCK_SECTOR_BYTES,
+             MOCK_SECTOR_BYTES);
+    }
+  spin_unlock_irqrestore(&hw->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static os_result mblk_write(os_block_backend *b, uint64_t lba,
+                            const uint8_t *buf, uint32_t count, os_deadline dl)
+{
+  mock_block_hw *hw = OS_CONTAINER_OF(b, mock_block_hw, base);
+  uint32_t i;
+  irqstate_t flags;
+  (void)dl;
+
+  flags = spin_lock_irqsave(&hw->lock);
+  if (!hw->present)
+    {
+      spin_unlock_irqrestore(&hw->lock, flags);
+      return os_typed_res(OS_NO_MEDIA, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+  if (hw->read_only)
+    {
+      spin_unlock_irqrestore(&hw->lock, flags);
+      return os_typed_res(OS_PERMISSION_DENIED, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+  hw->write_count += count;
+  for (i = 0u; i < count; i++)
+    {
+      uint64_t idx = (lba + i) % MOCK_BACKING_SECTORS;
+      memcpy(hw->backing + (size_t)idx * MOCK_SECTOR_BYTES,
+             buf + (size_t)i * MOCK_SECTOR_BYTES,
+             MOCK_SECTOR_BYTES);
+    }
+  spin_unlock_irqrestore(&hw->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static os_result mblk_sync(os_block_backend *b, os_deadline dl)
+{
+  mock_block_hw *hw = OS_CONTAINER_OF(b, mock_block_hw, base);
+  irqstate_t flags;
+  (void)dl;
+
+  flags = spin_lock_irqsave(&hw->lock);
+  if (!hw->present)
+    {
+      spin_unlock_irqrestore(&hw->lock, flags);
+      return os_typed_res(OS_NO_MEDIA, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+  hw->sync_count++;
+  spin_unlock_irqrestore(&hw->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static const os_block_backend_ops g_mblk_ops =
+{
+  .open = mblk_open,
+  .close = mblk_close,
+  .probe_media = mblk_probe_media,
+  .query_presence = mblk_query_presence,
+  .get_info = mblk_get_info,
+  .read = mblk_read,
+  .write = mblk_write,
+  .sync = mblk_sync,
+  .trim = NULL,
+  .abort = NULL,
+  .clear_abort = NULL
+};
+
+/* =========================================================================
+ * Mock UDC (Supports FS 64B & HS 512B + Async TX Completion + Clear Halt)
+ * ========================================================================= */
+
+typedef struct pending_tx
+{
+  uint8_t  ep_in;
+  uint32_t len;
+} pending_tx;
+
+typedef struct ep_in_state
+{
+  bool     open;
+  bool     stalled;
+  bool     armed;
+  uint16_t mps;
+  uint32_t submit_count;
+  uint32_t zlp_count;
+  uint8_t  capture[TX_CAPTURE_CAP];
+  uint32_t capture_len;
+} ep_in_state;
+
+typedef struct ep_out_state
+{
+  bool     open;
+  bool     stalled;
+  bool     armed;
+  uint16_t mps;
+  uint8_t *buf;
+  uint32_t max_len;
+  uint32_t arm_count;
+} ep_out_state;
+
+typedef struct mock_udc
+{
+  os_usb_udc_backend base;
+  os_usb_dev_port   *port;
+  bool               started;
+  uint32_t           ep0_in_len;
+  uint8_t            ep0_in_pkt[64];
+  bool               ep0_stalled;
+  ep_in_state        in[16];
+  ep_out_state       out[16];
+  spinlock_t         lock;
+  HANDLE             tx_ev;
+  HANDLE             tx_thread;
+  bool               tx_stop;
+  bool               tx_hold;
+  pending_tx         tx_q[TX_QUEUE_CAP];
+  uint32_t           tx_head;
+  uint32_t           tx_tail;
+  uint32_t           tx_count;
+} mock_udc;
+
+static mock_udc g_udc;
+
+static DWORD WINAPI udc_tx_worker(LPVOID arg)
+{
+  mock_udc *u = (mock_udc *)arg;
+
+  for (;;)
+    {
+      pending_tx item;
+      bool have = false;
+      bool stop = false;
+      irqstate_t flags;
+
+      flags = spin_lock_irqsave(&u->lock);
+      if (u->tx_count > 0u && !u->tx_hold)
+        {
+          item = u->tx_q[u->tx_head];
+          u->tx_head = (u->tx_head + 1u) % TX_QUEUE_CAP;
+          u->tx_count--;
+          if (u->started && u->in[os_usb_ep_num(item.ep_in)].open)
+            {
+              u->in[os_usb_ep_num(item.ep_in)].armed = false;
+              have = true;
+            }
+        }
+      else
+        {
+          stop = u->tx_stop;
+        }
+      spin_unlock_irqrestore(&u->lock, flags);
+
+      if (have)
+        {
+          os_usb_udc_on_ep_in_done(u->port, item.ep_in, item.len);
+          continue;
+        }
+      if (stop)
+        {
+          break;
+        }
+      (void)WaitForSingleObject(u->tx_ev, 50u);
+    }
+
+  return 0u;
+}
+
+static os_result mudc_start(os_usb_udc_backend *hw, uintptr_t setup_dma_addr)
+{
+  mock_udc *u = OS_CONTAINER_OF(hw, mock_udc, base);
+  irqstate_t flags;
+  (void)setup_dma_addr;
+
+  flags = spin_lock_irqsave(&u->lock);
+  u->started = true;
+  u->tx_stop = false;
+  u->tx_head = 0u;
+  u->tx_tail = 0u;
+  u->tx_count = 0u;
+  spin_unlock_irqrestore(&u->lock, flags);
+
+  u->tx_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+  u->tx_thread = CreateThread(NULL, 0, udc_tx_worker, u, 0, NULL);
+  return OS_RESULT_OK;
+}
+
+static void mudc_stop(os_usb_udc_backend *hw)
+{
+  mock_udc *u = OS_CONTAINER_OF(hw, mock_udc, base);
+  HANDLE th;
+  HANDLE ev;
+  irqstate_t flags;
+
+  flags = spin_lock_irqsave(&u->lock);
+  u->started = false;
+  u->tx_stop = true;
+  u->tx_head = 0u;
+  u->tx_tail = 0u;
+  u->tx_count = 0u;
+  th = u->tx_thread;
+  ev = u->tx_ev;
+  u->tx_thread = NULL;
+  u->tx_ev = NULL;
+  spin_unlock_irqrestore(&u->lock, flags);
+
+  if (ev != NULL)
+    {
+      SetEvent(ev);
+    }
+  if (th != NULL)
+    {
+      (void)WaitForSingleObject(th, 2000u);
+      CloseHandle(th);
+    }
+  if (ev != NULL)
+    {
+      CloseHandle(ev);
+    }
+}
+
+static os_result mudc_set_addr(os_usb_udc_backend *hw, uint8_t addr)
+{
+  (void)hw;
+  (void)addr;
+  return OS_RESULT_OK;
+}
+
+static os_result mudc_arm_setup(os_usb_udc_backend *hw, uintptr_t addr)
+{
+  (void)hw;
+  (void)addr;
+  return OS_RESULT_OK;
+}
+
+static os_result mudc_ep_open(os_usb_udc_backend *hw,
+                              uint8_t ep_addr,
+                              os_usb_ep_type type,
+                              uint16_t mps)
+{
+  mock_udc *u = OS_CONTAINER_OF(hw, mock_udc, base);
+  uint8_t n = os_usb_ep_num(ep_addr);
+  irqstate_t flags = spin_lock_irqsave(&u->lock);
+  (void)type;
+  if (os_usb_ep_is_in(ep_addr))
+    {
+      u->in[n].open = true;
+      u->in[n].mps = mps;
+      u->in[n].stalled = false;
+      u->in[n].armed = false;
+    }
+  else
+    {
+      u->out[n].open = true;
+      u->out[n].mps = mps;
+      u->out[n].stalled = false;
+      u->out[n].armed = false;
+    }
+  spin_unlock_irqrestore(&u->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static void mudc_ep_close(os_usb_udc_backend *hw, uint8_t ep_addr)
+{
+  mock_udc *u = OS_CONTAINER_OF(hw, mock_udc, base);
+  uint8_t n = os_usb_ep_num(ep_addr);
+  irqstate_t flags = spin_lock_irqsave(&u->lock);
+  if (os_usb_ep_is_in(ep_addr))
+    {
+      u->in[n].open = false;
+      u->in[n].armed = false;
+    }
+  else
+    {
+      u->out[n].open = false;
+      u->out[n].armed = false;
+    }
+  spin_unlock_irqrestore(&u->lock, flags);
+}
+
+static os_result mudc_ep_stall(os_usb_udc_backend *hw,
+                               uint8_t ep_addr,
+                               bool stall)
+{
+  mock_udc *u = OS_CONTAINER_OF(hw, mock_udc, base);
+  uint8_t n = os_usb_ep_num(ep_addr);
+  irqstate_t flags = spin_lock_irqsave(&u->lock);
+  if (n == 0u)
+    {
+      u->ep0_stalled = stall;
+    }
+  else if (os_usb_ep_is_in(ep_addr))
+    {
+      u->in[n].stalled = stall;
+    }
+  else
+    {
+      u->out[n].stalled = stall;
+    }
+  spin_unlock_irqrestore(&u->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static bool mudc_ep_is_stalled(os_usb_udc_backend *hw, uint8_t ep_addr)
+{
+  mock_udc *u = OS_CONTAINER_OF(hw, mock_udc, base);
+  uint8_t n = os_usb_ep_num(ep_addr);
+  bool st;
+  irqstate_t flags = spin_lock_irqsave(&u->lock);
+  if (n == 0u)
+    {
+      st = u->ep0_stalled;
+    }
+  else
+    {
+      st = os_usb_ep_is_in(ep_addr) ? u->in[n].stalled : u->out[n].stalled;
+    }
+  spin_unlock_irqrestore(&u->lock, flags);
+  return st;
+}
+
+static os_result mudc_ep_tx_irq(os_usb_udc_backend *hw,
+                                uint8_t ep_in,
+                                const uint8_t *buf,
+                                uint32_t len)
+{
+  mock_udc *u = OS_CONTAINER_OF(hw, mock_udc, base);
+  uint8_t n = os_usb_ep_num(ep_in);
+  irqstate_t flags;
+
+  if (n == 0u)
+    {
+      u->ep0_in_len = len;
+      if (len > 0u && buf != NULL && len <= sizeof(u->ep0_in_pkt))
+        {
+          memcpy(u->ep0_in_pkt, buf, len);
+        }
+      return OS_RESULT_OK;
+    }
+
+  flags = spin_lock_irqsave(&u->lock);
+  u->in[n].armed = true;
+  u->in[n].submit_count++;
+  if (len == 0u)
+    {
+      u->in[n].zlp_count++;
+    }
+  else if (buf != NULL)
+    {
+      uint32_t room = TX_CAPTURE_CAP - u->in[n].capture_len;
+      uint32_t copy = len < room ? len : room;
+      if (copy > 0u)
+        {
+          memcpy(u->in[n].capture + u->in[n].capture_len, buf, copy);
+          u->in[n].capture_len += copy;
+        }
+    }
+  if (u->tx_count < TX_QUEUE_CAP)
+    {
+      u->tx_q[u->tx_tail].ep_in = ep_in;
+      u->tx_q[u->tx_tail].len = len;
+      u->tx_tail = (u->tx_tail + 1u) % TX_QUEUE_CAP;
+      u->tx_count++;
+    }
+  spin_unlock_irqrestore(&u->lock, flags);
+
+  if (u->tx_ev != NULL)
+    {
+      SetEvent(u->tx_ev);
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result mudc_ep_rx_irq(os_usb_udc_backend *hw,
+                                uint8_t ep_out,
+                                uint8_t *buf,
+                                uint32_t max_len)
+{
+  mock_udc *u = OS_CONTAINER_OF(hw, mock_udc, base);
+  uint8_t n = os_usb_ep_num(ep_out);
+  irqstate_t flags;
+
+  if (n == 0u)
+    {
+      return OS_RESULT_OK;
+    }
+
+  flags = spin_lock_irqsave(&u->lock);
+  u->out[n].armed = true;
+  u->out[n].buf = buf;
+  u->out[n].max_len = max_len;
+  u->out[n].arm_count++;
+  spin_unlock_irqrestore(&u->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static void mudc_ep_abort(os_usb_udc_backend *hw, uint8_t ep_addr)
+{
+  mock_udc *u = OS_CONTAINER_OF(hw, mock_udc, base);
+  uint8_t n = os_usb_ep_num(ep_addr);
+  irqstate_t flags = spin_lock_irqsave(&u->lock);
+  if (os_usb_ep_is_in(ep_addr))
+    {
+      u->in[n].armed = false;
+    }
+  else
+    {
+      u->out[n].armed = false;
+    }
+  spin_unlock_irqrestore(&u->lock, flags);
+}
+
+static const os_usb_udc_backend_ops g_mudc_ops =
+{
+  .start = mudc_start,
+  .stop = mudc_stop,
+  .set_address = mudc_set_addr,
+  .ep0_arm_setup = mudc_arm_setup,
+  .ep_open = mudc_ep_open,
+  .ep_close = mudc_ep_close,
+  .ep_stall = mudc_ep_stall,
+  .ep_is_stalled = mudc_ep_is_stalled,
+  .ep_tx_irq = mudc_ep_tx_irq,
+  .ep_rx_irq = mudc_ep_rx_irq,
+  .ep_tx_dma = NULL,
+  .ep_rx_dma = NULL,
+  .ep_abort = mudc_ep_abort
+};
+
+/* =========================================================================
+ * Static Descriptor & Platform Boot Harness (USB_DEV + USB_MSC + BLOCK)
+ * ========================================================================= */
+
+static const uint8_t k_dev_desc[18] =
+{
+  18u, 0x01u, 0x00u, 0x02u, 0x00u, 0x00u, 0x00u, 64u,
+  0x09u, 0x12u, 0x30u, 0x72u, 0x00u, 0x01u, 1u, 2u, 3u, 1u
+};
+
+static const uint8_t k_dev_qual[10] =
+{
+  10u, 0x06u, 0x00u, 0x02u, 0x00u, 0x00u, 0x00u, 64u, 1u, 0u
+};
+
+static const uint8_t k_fs_cfg_desc[32] =
+{
+  9u, 0x02u, 32u, 0u, 1u, 1u, 0u, 0xC0u, 125u,
+  9u, 0x04u, MSC_IFACE_NUM, 0u, 2u, 0x08u, 0x06u, 0x50u, 0u,
+  7u, 0x05u, 0x81u, 0x02u, 64u, 0u, 0u,
+  7u, 0x05u, 0x01u, 0x02u, 64u, 0u, 0u
+};
+
+static const uint8_t k_hs_cfg_desc[32] =
+{
+  9u, 0x02u, 32u, 0u, 1u, 1u, 0u, 0xC0u, 125u,
+  9u, 0x04u, MSC_IFACE_NUM, 0u, 2u, 0x08u, 0x06u, 0x50u, 0u,
+  7u, 0x05u, 0x81u, 0x02u, 0x00u, 0x02u, 0u,
+  7u, 0x05u, 0x01u, 0x02u, 0x00u, 0x02u, 0u
+};
+
+static const uint8_t k_str_tbl[] =
+{
+  4u, 0x03u, 0x09u, 0x04u,
+  8u, 0x03u, 'I', 0u, 'C', 0u, 'S', 0u,
+  8u, 0x03u, 'M', 0u, 'S', 0u, 'C', 0u,
+  8u, 0x03u, '0', 0u, '0', 0u, '1', 0u
+};
+
+static _Alignas(32) uint8_t g_ep0_buf[256];
+static _Alignas(32) uint8_t g_msc_io_buf[4096];
+static _Alignas(32) uint8_t g_msc_cbw_buf[512];
+static _Alignas(32) uint8_t g_host_tx_scratch[8192];
+static _Alignas(32) uint8_t g_host_rx_scratch[8192];
+
+static os_usb_dev_instance g_usb_dev_inst;
+static os_usb_msc_instance g_usb_msc_inst;
+static os_block_dev g_blk_inst;
+
+static os_usb_dev_family_config_t g_usb_dev_fcfg;
+static os_usb_msc_family_config_t g_usb_msc_fcfg;
+static os_block_family_config_t g_blk_fcfg;
+
+static os_device_desc g_devs[3];
+static os_alias_entry g_aliases[3];
+static os_platform_boot_desc g_boot_desc;
+
+static const uint8_t k_fp[32] = { 0x42u };
+
+#define FDT_MAGIC      UINT32_C(0xd00dfeed)
+#define FDT_BEGIN_NODE UINT32_C(1)
+#define FDT_END_NODE   UINT32_C(2)
+#define FDT_PROP       UINT32_C(3)
+#define FDT_END        UINT32_C(9)
+
+struct msc_test_dummy_cfg
+{
+  uint8_t reserved;
+};
+
+static os_result mock_udc_probe(const os_device_desc *dev,
+                                const struct msc_test_dummy_cfg *cfg)
+{
+  (void)cfg;
+  memset(&g_udc, 0, sizeof(g_udc));
+  spin_lock_init(&g_udc.lock);
+  g_udc.base.ops = &g_mudc_ops;
+  g_udc.port = os_usb_udc_register(dev, &g_udc.base);
+  return g_udc.port != NULL
+           ? OS_RESULT_OK
+           : os_typed_res(OS_IO_ERROR, OS_DOMAIN_USB, 0u, 0u);
+}
+
+static os_result mock_blk_probe(const os_device_desc *dev,
+                                const struct msc_test_dummy_cfg *cfg)
+{
+  (void)cfg;
+  spin_lock_init(&g_blk_hw.lock);
+  g_blk_hw.base.ops = &g_mblk_ops;
+  g_blk_hw.port = os_block_backend_register(dev, &g_blk_hw.base);
+  return g_blk_hw.port != NULL
+           ? OS_RESULT_OK
+           : os_typed_res(OS_IO_ERROR, OS_DOMAIN_STORAGE, 0u, 0u);
+}
+
+OS_DRIVER(g_mock_udc_drv, struct msc_test_dummy_cfg, mock_udc_probe);
+OS_DRIVER(g_mock_blk_drv, struct msc_test_dummy_cfg, mock_blk_probe);
+
+static const os_dtb_field_desc k_dummy_fields[] =
+{
+  {
+    .name = "reserved",
+    .kind = OS_DTB_FIELD_U8,
+    .offset = 0u,
+    .size = 1u
+  }
+};
+
+static const os_dtb_field_desc k_dma_fields[] =
+{
+  {
+    .name = "tx_mode",
+    .kind = OS_DTB_FIELD_U8,
+    .offset = (uint16_t)offsetof(os_family_dma_caps, tx_mode),
+    .size = 1u
+  },
+  {
+    .name = "rx_mode",
+    .kind = OS_DTB_FIELD_U8,
+    .offset = (uint16_t)offsetof(os_family_dma_caps, rx_mode),
+    .size = 1u
+  }
+};
+
+static const os_dtb_field_desc k_usb_dev_f_fields[] =
+{
+  {
+    .name = "device_desc",
+    .kind = OS_DTB_FIELD_BYTES,
+    .offset = (uint16_t)offsetof(os_usb_dev_family_config_t, device_desc),
+    .size = (uint16_t)sizeof(os_dtb_bytes),
+    .max_count = 18u
+  },
+  {
+    .name = "device_qualifier_desc",
+    .kind = OS_DTB_FIELD_BYTES,
+    .offset = (uint16_t)offsetof(os_usb_dev_family_config_t, device_qualifier_desc),
+    .size = (uint16_t)sizeof(os_dtb_bytes),
+    .max_count = 10u
+  },
+  {
+    .name = "fs_config_desc",
+    .kind = OS_DTB_FIELD_BYTES,
+    .offset = (uint16_t)offsetof(os_usb_dev_family_config_t, fs_config_desc),
+    .size = (uint16_t)sizeof(os_dtb_bytes),
+    .max_count = 1024u
+  },
+  {
+    .name = "hs_config_desc",
+    .kind = OS_DTB_FIELD_BYTES,
+    .offset = (uint16_t)offsetof(os_usb_dev_family_config_t, hs_config_desc),
+    .size = (uint16_t)sizeof(os_dtb_bytes),
+    .max_count = 1024u
+  },
+  {
+    .name = "string_table",
+    .kind = OS_DTB_FIELD_BYTES,
+    .offset = (uint16_t)offsetof(os_usb_dev_family_config_t, string_table),
+    .size = (uint16_t)sizeof(os_dtb_bytes),
+    .max_count = 512u
+  },
+  {
+    .name = "ep0_buf",
+    .kind = OS_DTB_FIELD_REF_STORAGE,
+    .offset = (uint16_t)offsetof(os_usb_dev_family_config_t, ep0_buf),
+    .size = (uint16_t)sizeof(uint8_t *)
+  },
+  {
+    .name = "ep0_buf_bytes",
+    .kind = OS_DTB_FIELD_U32,
+    .offset = (uint16_t)offsetof(os_usb_dev_family_config_t, ep0_buf_bytes),
+    .size = 4u
+  },
+  {
+    .name = "dma",
+    .kind = OS_DTB_FIELD_STRUCT,
+    .offset = (uint16_t)offsetof(os_usb_dev_family_config_t, dma),
+    .size = (uint16_t)sizeof(os_family_dma_caps),
+    .subfields = k_dma_fields,
+    .subfield_count = 2u,
+    .elem_size = (uint16_t)sizeof(os_family_dma_caps)
+  },
+  {
+    .name = "max_endpoints",
+    .kind = OS_DTB_FIELD_U8,
+    .offset = (uint16_t)offsetof(os_usb_dev_family_config_t, max_endpoints),
+    .size = 1u
+  },
+  {
+    .name = "hs_capable",
+    .kind = OS_DTB_FIELD_BOOL,
+    .offset = (uint16_t)offsetof(os_usb_dev_family_config_t, hs_capable),
+    .size = 1u
+  }
+};
+
+static const os_dtb_field_desc k_usb_msc_f_fields[] =
+{
+  {
+    .name = "vendor_str",
+    .kind = OS_DTB_FIELD_STR,
+    .offset = (uint16_t)offsetof(os_usb_msc_family_config_t, vendor_str),
+    .size = (uint16_t)sizeof(const char *)
+  },
+  {
+    .name = "product_str",
+    .kind = OS_DTB_FIELD_STR,
+    .offset = (uint16_t)offsetof(os_usb_msc_family_config_t, product_str),
+    .size = (uint16_t)sizeof(const char *)
+  },
+  {
+    .name = "revision_str",
+    .kind = OS_DTB_FIELD_STR,
+    .offset = (uint16_t)offsetof(os_usb_msc_family_config_t, revision_str),
+    .size = (uint16_t)sizeof(const char *)
+  },
+  {
+    .name = "io_buf",
+    .kind = OS_DTB_FIELD_REF_STORAGE,
+    .offset = (uint16_t)offsetof(os_usb_msc_family_config_t, io_buf),
+    .size = (uint16_t)sizeof(uint8_t *)
+  },
+  {
+    .name = "io_buf_bytes",
+    .kind = OS_DTB_FIELD_U32,
+    .offset = (uint16_t)offsetof(os_usb_msc_family_config_t, io_buf_bytes),
+    .size = 4u
+  },
+  {
+    .name = "cbw_csw_buf",
+    .kind = OS_DTB_FIELD_REF_STORAGE,
+    .offset = (uint16_t)offsetof(os_usb_msc_family_config_t, cbw_csw_buf),
+    .size = (uint16_t)sizeof(uint8_t *)
+  },
+  {
+    .name = "cbw_csw_bytes",
+    .kind = OS_DTB_FIELD_U32,
+    .offset = (uint16_t)offsetof(os_usb_msc_family_config_t, cbw_csw_bytes),
+    .size = 4u
+  },
+  {
+    .name = "fs_mps",
+    .kind = OS_DTB_FIELD_U16,
+    .offset = (uint16_t)offsetof(os_usb_msc_family_config_t, fs_mps),
+    .size = 2u
+  },
+  {
+    .name = "hs_mps",
+    .kind = OS_DTB_FIELD_U16,
+    .offset = (uint16_t)offsetof(os_usb_msc_family_config_t, hs_mps),
+    .size = 2u
+  },
+  {
+    .name = "first_interface",
+    .kind = OS_DTB_FIELD_U8,
+    .offset = (uint16_t)offsetof(os_usb_msc_family_config_t, first_interface),
+    .size = 1u
+  },
+  {
+    .name = "ep_bulk_in",
+    .kind = OS_DTB_FIELD_U8,
+    .offset = (uint16_t)offsetof(os_usb_msc_family_config_t, ep_bulk_in),
+    .size = 1u
+  },
+  {
+    .name = "ep_bulk_out",
+    .kind = OS_DTB_FIELD_U8,
+    .offset = (uint16_t)offsetof(os_usb_msc_family_config_t, ep_bulk_out),
+    .size = 1u
+  }
+};
+
+static const os_dtb_field_desc k_blk_f_fields[] =
+{
+  {
+    .name = "max_hz",
+    .kind = OS_DTB_FIELD_U32,
+    .offset = (uint16_t)offsetof(os_block_family_config_t, max_hz),
+    .size = 4u
+  },
+  {
+    .name = "dma",
+    .kind = OS_DTB_FIELD_STRUCT,
+    .offset = (uint16_t)offsetof(os_block_family_config_t, dma),
+    .size = (uint16_t)sizeof(os_family_dma_caps),
+    .subfields = k_dma_fields,
+    .subfield_count = 2u,
+    .elem_size = (uint16_t)sizeof(os_family_dma_caps)
+  }
+};
+
+static const os_driver_entry k_drv_tbl[] =
+{
+  {
+    .compatible = "mock,udc",
+    .driver = &g_mock_udc_drv,
+    .hw_fields = k_dummy_fields,
+    .hw_field_count = 1u
+  },
+  {
+    .compatible = "typed,usb-msc-bot",
+    .driver = &os_usb_msc_driver,
+    .hw_fields = k_dummy_fields,
+    .hw_field_count = 1u
+  },
+  {
+    .compatible = "mock,block",
+    .driver = &g_mock_blk_drv,
+    .hw_fields = k_dummy_fields,
+    .hw_field_count = 1u
+  }
+};
+
+static const os_family_entry k_fam_tbl[] =
+{
+  {
+    .family = OS_FAMILY_USB_DEV,
+    .family_config_size = (uint32_t)sizeof(os_usb_dev_family_config_t),
+    .family_config_align = (uint32_t)_Alignof(os_usb_dev_family_config_t),
+    .family_fields = k_usb_dev_f_fields,
+    .family_field_count = (uint16_t)(sizeof(k_usb_dev_f_fields) /
+                                     sizeof(k_usb_dev_f_fields[0])),
+    .dev_pool = (uint8_t *)&g_usb_dev_inst,
+    .dev_stride = (uint32_t)sizeof(os_usb_dev_instance),
+    .dev_capacity = 1u
+  },
+  {
+    .family = OS_FAMILY_USB_MSC,
+    .family_config_size = (uint32_t)sizeof(os_usb_msc_family_config_t),
+    .family_config_align = (uint32_t)_Alignof(os_usb_msc_family_config_t),
+    .family_fields = k_usb_msc_f_fields,
+    .family_field_count = (uint16_t)(sizeof(k_usb_msc_f_fields) /
+                                     sizeof(k_usb_msc_f_fields[0])),
+    .dev_pool = (uint8_t *)&g_usb_msc_inst,
+    .dev_stride = (uint32_t)sizeof(os_usb_msc_instance),
+    .dev_capacity = 1u
+  },
+  {
+    .family = OS_FAMILY_BLOCK,
+    .family_config_size = (uint32_t)sizeof(os_block_family_config_t),
+    .family_config_align = (uint32_t)_Alignof(os_block_family_config_t),
+    .family_fields = k_blk_f_fields,
+    .family_field_count = (uint16_t)(sizeof(k_blk_f_fields) /
+                                     sizeof(k_blk_f_fields[0])),
+    .dev_pool = (uint8_t *)&g_blk_inst,
+    .dev_stride = (uint32_t)sizeof(os_block_dev),
+    .dev_capacity = 1u
+  }
+};
+
+static const os_storage_pool_desc k_storage_pools[] =
+{
+  {
+    .name = "g_usb_dev_pool",
+    .memory_domain = NULL,
+    .buffer = g_ep0_buf,
+    .bytes = (uint32_t)sizeof(g_ep0_buf),
+    .align = 32u,
+    .master_mask = 0u,
+    .family = OS_FAMILY_USB_DEV
+  },
+  {
+    .name = "g_usb_msc_pool",
+    .memory_domain = NULL,
+    .buffer = g_msc_io_buf,
+    .bytes = (uint32_t)sizeof(g_msc_io_buf),
+    .align = 32u,
+    .master_mask = 0u,
+    .family = OS_FAMILY_USB_MSC
+  },
+  {
+    .name = "g_usb_msc_cbw_pool",
+    .memory_domain = "cbw",
+    .buffer = g_msc_cbw_buf,
+    .bytes = (uint32_t)sizeof(g_msc_cbw_buf),
+    .align = 32u,
+    .master_mask = 0u,
+    .family = OS_FAMILY_USB_MSC
+  }
+};
+
+static _Alignas(8) uint8_t g_cfg_arena[8192];
+static uint8_t g_dtb_buf[8192];
+
+typedef struct fdt_b
+{
+  uint8_t  sblk[6144];
+  uint32_t slen;
+  char     strs[1024];
+  uint32_t str_len;
+} fdt_b;
+
+static fdt_b g_fb;
+
+static void wbe32(uint8_t *p, uint32_t v)
+{
+  p[0] = (uint8_t)(v >> 24);
+  p[1] = (uint8_t)(v >> 16);
+  p[2] = (uint8_t)(v >> 8);
+  p[3] = (uint8_t)v;
+}
+
+static void fb_u32(uint32_t v)
+{
+  wbe32(g_fb.sblk + g_fb.slen, v);
+  g_fb.slen += 4u;
+}
+
+static uint32_t fb_str(const char *s)
+{
+  uint32_t off = g_fb.str_len;
+  uint32_t len = (uint32_t)strlen(s) + 1u;
+  memcpy(g_fb.strs + off, s, len);
+  g_fb.str_len += len;
+  return off;
+}
+
+static void fb_begin(const char *name)
+{
+  uint32_t len = (uint32_t)strlen(name) + 1u;
+  fb_u32(FDT_BEGIN_NODE);
+  memcpy(g_fb.sblk + g_fb.slen, name, len);
+  g_fb.slen = (g_fb.slen + len + 3u) & ~3u;
+}
+
+static void fb_end(void)
+{
+  fb_u32(FDT_END_NODE);
+}
+
+static void fb_prop(const char *name, const uint8_t *data, uint32_t len)
+{
+  uint32_t noff = fb_str(name);
+  fb_u32(FDT_PROP);
+  fb_u32(len);
+  fb_u32(noff);
+  if (len > 0u)
+    {
+      memcpy(g_fb.sblk + g_fb.slen, data, len);
+    }
+  g_fb.slen = (g_fb.slen + len + 3u) & ~3u;
+}
+
+static void fb_prop_u32(const char *name, uint32_t v)
+{
+  uint8_t b[4];
+  wbe32(b, v);
+  fb_prop(name, b, 4u);
+}
+
+static void fb_prop_str(const char *name, const char *s)
+{
+  fb_prop(name, (const uint8_t *)s, (uint32_t)strlen(s) + 1u);
+}
+
+static void fb_prop_sref(const char *name, uint32_t bytes, uint32_t align,
+                         const char *domain)
+{
+  fb_begin(name);
+  fb_prop_str("storage-name", name);
+  fb_prop_u32("bytes", bytes);
+  fb_prop_u32("align", align);
+  if (domain != NULL)
+    {
+      fb_prop_str("memory-domain", domain);
+    }
+  fb_end();
+}
+
+static uint32_t crc32_ieee(const uint8_t *data, uint32_t len)
+{
+  uint32_t crc = UINT32_C(0xFFFFFFFF);
+  uint32_t i;
+  for (i = 0u; i < len; i++)
+    {
+      int bit;
+      crc ^= data[i];
+      for (bit = 0; bit < 8; bit++)
+        {
+          crc = (crc & 1u) ? ((crc >> 1) ^ UINT32_C(0xEDB88320)) : (crc >> 1);
+        }
+    }
+  return crc ^ UINT32_C(0xFFFFFFFF);
+}
+
+static uint32_t build_msc_platform_dtb(bool hs_capable, uint32_t cbw_bytes)
+{
+  uint32_t crc_sblk_off;
+  uint32_t off_rsv = 40u;
+  uint32_t off_struct = 56u;
+  uint32_t off_strings;
+  uint32_t total;
+  uint32_t crc;
+  uint16_t hs_mps = hs_capable ? OS_USB_HS_BULK_MPS : OS_USB_FS_BULK_MPS;
+
+  memset(&g_fb, 0, sizeof(g_fb));
+  fb_begin("");
+  fb_prop_u32("format-version", OS_DTB_FORMAT_VERSION);
+  crc_sblk_off = g_fb.slen + 12u;
+  fb_prop_u32("crc32", 0u);
+  fb_prop("firmware-fingerprint", k_fp, OS_DTB_FINGERPRINT_BYTES);
+  fb_prop_str("board", hs_capable ? "msc-hs-board" : "msc-fs-board");
+
+  fb_begin("chosen");
+  fb_end();
+
+  fb_begin("aliases");
+  fb_prop_str("usb_main", "usb0");
+  fb_prop_str("usb_reader", "usb_msc0");
+  fb_prop_str("sdcard", "sd0");
+  fb_end();
+
+  fb_begin("providers");
+  fb_prop_u32("count", 0u);
+  fb_end();
+
+  fb_begin("devices");
+  fb_prop_u32("count", 3u);
+
+  /* Device 0: USB_DEV (Stage 30) */
+  fb_begin("usb0");
+  fb_prop_u32("phandle", 1u);
+  fb_prop_str("compatible", "mock,udc");
+  fb_prop_str("family", "usb_dev");
+  fb_prop_u32("init-level", OS_INIT_LEVEL_BUS);
+  fb_begin("resources");
+  fb_prop_u32("count", 0u);
+  fb_end();
+  fb_begin("hw-config");
+  fb_prop_u32("reserved", 0u);
+  fb_end();
+  fb_begin("family-config");
+  fb_prop("device_desc", k_dev_desc, sizeof(k_dev_desc));
+  if (hs_capable)
+    {
+      fb_prop("device_qualifier_desc", k_dev_qual, sizeof(k_dev_qual));
+      fb_prop("hs_config_desc", k_hs_cfg_desc, sizeof(k_hs_cfg_desc));
+    }
+  else
+    {
+      fb_prop("device_qualifier_desc", NULL, 0u);
+      fb_prop("hs_config_desc", NULL, 0u);
+    }
+  fb_prop("fs_config_desc", k_fs_cfg_desc, sizeof(k_fs_cfg_desc));
+  fb_prop("string_table", k_str_tbl, sizeof(k_str_tbl));
+  fb_prop_sref("ep0_buf", 256u, 32u, NULL);
+  fb_prop_u32("ep0_buf_bytes", 256u);
+  fb_begin("dma");
+  fb_prop_u32("tx_mode", OS_TRANSPORT_IRQ);
+  fb_prop_u32("rx_mode", OS_TRANSPORT_IRQ);
+  fb_end();
+  fb_prop_u32("max_endpoints", 9u);
+  fb_prop_u32("hs_capable", hs_capable ? 1u : 0u);
+  fb_end();
+  fb_end();
+
+  /* Device 1: USB_MSC (Stage 40, parent=usb0) */
+  fb_begin("usb_msc0");
+  fb_prop_u32("phandle", 2u);
+  fb_prop_u32("parent", 1u);
+  fb_prop_str("compatible", "typed,usb-msc-bot");
+  fb_prop_str("family", "usb_msc");
+  fb_prop_u32("init-level", OS_INIT_LEVEL_EXTERNAL);
+  fb_begin("resources");
+  fb_prop_u32("count", 0u);
+  fb_end();
+  fb_begin("hw-config");
+  fb_prop_u32("reserved", 0u);
+  fb_end();
+  fb_begin("family-config");
+  fb_prop_str("vendor_str", "ICS     ");
+  fb_prop_str("product_str", "SD Card Reader  ");
+  fb_prop_str("revision_str", "1.00");
+  fb_prop_sref("io_buf", 4096u, 32u, NULL);
+  fb_prop_u32("io_buf_bytes", 4096u);
+  fb_prop_sref("cbw_csw_buf", cbw_bytes, 32u, "cbw");
+  fb_prop_u32("cbw_csw_bytes", cbw_bytes);
+  fb_prop_u32("fs_mps", OS_USB_FS_BULK_MPS);
+  fb_prop_u32("hs_mps", hs_mps);
+  fb_prop_u32("first_interface", MSC_IFACE_NUM);
+  fb_prop_u32("ep_bulk_in", MSC_EP_IN_NUM);
+  fb_prop_u32("ep_bulk_out", MSC_EP_OUT_NUM);
+  fb_end();
+  fb_end();
+
+  /* Device 2: BLOCK (Stage 40) */
+  fb_begin("sd0");
+  fb_prop_u32("phandle", 3u);
+  fb_prop_str("compatible", "mock,block");
+  fb_prop_str("family", "block");
+  fb_prop_u32("init-level", OS_INIT_LEVEL_EXTERNAL);
+  fb_begin("resources");
+  fb_prop_u32("count", 0u);
+  fb_end();
+  fb_begin("hw-config");
+  fb_prop_u32("reserved", 0u);
+  fb_end();
+  fb_begin("family-config");
+  fb_prop_u32("max_hz", 50000000u);
+  fb_begin("dma");
+  fb_prop_u32("tx_mode", OS_TRANSPORT_POLL);
+  fb_prop_u32("rx_mode", OS_TRANSPORT_POLL);
+  fb_end();
+  fb_end();
+  fb_end();
+
+  fb_end();
+  fb_end();
+  fb_u32(FDT_END);
+
+  off_strings = off_struct + g_fb.slen;
+  total = off_strings + g_fb.str_len;
+  memset(g_dtb_buf, 0, total);
+  wbe32(g_dtb_buf + 0u, FDT_MAGIC);
+  wbe32(g_dtb_buf + 4u, total);
+  wbe32(g_dtb_buf + 8u, off_struct);
+  wbe32(g_dtb_buf + 12u, off_strings);
+  wbe32(g_dtb_buf + 16u, off_rsv);
+  wbe32(g_dtb_buf + 20u, 17u);
+  wbe32(g_dtb_buf + 24u, 16u);
+  wbe32(g_dtb_buf + 32u, g_fb.str_len);
+  wbe32(g_dtb_buf + 36u, g_fb.slen);
+  memcpy(g_dtb_buf + off_struct, g_fb.sblk, g_fb.slen);
+  memcpy(g_dtb_buf + off_strings, g_fb.strs, g_fb.str_len);
+
+  crc = crc32_ieee(g_dtb_buf, total);
+  wbe32(g_dtb_buf + off_struct + crc_sblk_off, crc);
+  return total;
+}
+
+static void udc_set_tx_hold(bool hold)
+{
+  irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
+  g_udc.tx_hold = hold;
+  spin_unlock_irqrestore(&g_udc.lock, flags);
+
+  if (!hold && g_udc.tx_ev != NULL)
+    {
+      SetEvent(g_udc.tx_ev);
+    }
+}
+
+static bool boot_and_enumerate_closed(os_usb_speed speed,
+                                      bool hs_capable,
+                                      uint32_t cbw_bytes,
+                                      os_usb_dev *out_udev)
+{
+  static const os_usb_dev_alias k_usb = { "usb_main", false };
+  uint32_t dtb_len;
+  uint8_t setup_set_cfg[8] = { 0x00u, 0x09u, 0x01u, 0x00u, 0u, 0u, 0u, 0u };
+
+  (void)g_usb_dev_fcfg;
+  (void)g_usb_msc_fcfg;
+  (void)g_blk_fcfg;
+
+  os_platform_reset();
+  memset(&g_blk_hw, 0, sizeof(g_blk_hw));
+  g_blk_hw.present = false;
+  g_blk_hw.media_gen = 1u;
+  g_blk_hw.virtual_sectors = MOCK_BACKING_SECTORS;
+
+  dtb_len = build_msc_platform_dtb(hs_capable, cbw_bytes);
+  memset(g_aliases, 0, sizeof(g_aliases));
+  g_aliases[0].alias = "usb_main";
+  g_aliases[0].family = OS_FAMILY_USB_DEV;
+  g_aliases[1].alias = "usb_reader";
+  g_aliases[1].family = OS_FAMILY_USB_MSC;
+  g_aliases[2].alias = "sdcard";
+  g_aliases[2].family = OS_FAMILY_BLOCK;
+
+  memset(&g_boot_desc, 0, sizeof(g_boot_desc));
+  g_boot_desc.default_dtb = g_dtb_buf;
+  g_boot_desc.default_dtb_size = dtb_len;
+  memcpy(g_boot_desc.expected_fingerprint, k_fp, OS_DTB_FINGERPRINT_BYTES);
+  g_boot_desc.drivers = k_drv_tbl;
+  g_boot_desc.driver_count = 3u;
+  g_boot_desc.families = k_fam_tbl;
+  g_boot_desc.family_count = 3u;
+  g_boot_desc.storage_pools = k_storage_pools;
+  g_boot_desc.storage_pool_count = 3u;
+  g_boot_desc.devices = g_devs;
+  g_boot_desc.device_capacity = 3u;
+  g_boot_desc.config_arena = g_cfg_arena;
+  g_boot_desc.config_arena_bytes = sizeof(g_cfg_arena);
+  g_boot_desc.aliases = g_aliases;
+  g_boot_desc.alias_count = 3u;
+
+  {
+    os_result bres = os_platform_boot(g_dtb_buf, dtb_len, &g_boot_desc);
+    if (bres.code != OS_OK)
+      {
+        fprintf(stderr, "msc boot failed: code=%u err=%s\n",
+                (unsigned int)bres.code, os_platform_last_boot_error());
+        return false;
+      }
+  }
+
+  if (os_usb_dev_open(&k_usb, out_udev).code != OS_OK)
+    {
+      return false;
+    }
+  if (os_usb_dev_connect(*out_udev).code != OS_OK)
+    {
+      return false;
+    }
+  os_usb_udc_on_reset(g_udc.port, speed);
+  os_usb_udc_on_setup(g_udc.port, setup_set_cfg);
+  os_usb_udc_on_ep_in_done(g_udc.port, 0x80u, 0u);
+  return true;
+}
+
+static bool boot_and_enumerate(os_usb_speed speed,
+                               bool hs_capable,
+                               uint32_t cbw_bytes,
+                               os_usb_dev *out_udev,
+                               os_usb_msc *out_msc)
+{
+  static const os_usb_msc_alias k_msc = { "usb_reader", false };
+
+  if (!boot_and_enumerate_closed(speed, hs_capable, cbw_bytes, out_udev))
+    {
+      return false;
+    }
+
+  if (os_usb_msc_open(&k_msc, out_msc).code != OS_OK)
+    {
+      return false;
+    }
+
+  return true;
+}
+
+/* =========================================================================
+ * Host-Side BOT Helpers (CBW Builder, OUT Feeder, Capture & CSW Parser)
+ * ========================================================================= */
+
+static void udc_reset_in_capture(void)
+{
+  irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
+  g_udc.in[MSC_EP_IN_NUM].capture_len = 0u;
+  g_udc.in[MSC_EP_IN_NUM].zlp_count = 0u;
+  g_udc.in[MSC_EP_IN_NUM].submit_count = 0u;
+  spin_unlock_irqrestore(&g_udc.lock, flags);
+}
+
+static bool udc_wait_out_armed(uint32_t timeout_ms)
+{
+  uint32_t waited = 0u;
+  while (waited < timeout_ms)
+    {
+      bool armed;
+      irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
+      armed = g_udc.out[MSC_EP_OUT_NUM].armed;
+      spin_unlock_irqrestore(&g_udc.lock, flags);
+      if (armed)
+        {
+          return true;
+        }
+      Sleep(1);
+      waited += 1u;
+    }
+  return false;
+}
+
+static bool udc_wait_in_capture_len(uint32_t want_len, uint32_t timeout_ms)
+{
+  uint32_t waited = 0u;
+  while (waited < timeout_ms)
+    {
+      uint32_t cur;
+      irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
+      cur = g_udc.in[MSC_EP_IN_NUM].capture_len;
+      spin_unlock_irqrestore(&g_udc.lock, flags);
+      if (cur >= want_len)
+        {
+          return true;
+        }
+      Sleep(1);
+      waited += 1u;
+    }
+  return false;
+}
+
+static bool udc_feed_out(const uint8_t *data, uint32_t len, bool fill_to_max)
+{
+  uint8_t *dst;
+  uint32_t max_len;
+  irqstate_t flags;
+
+  if (!udc_wait_out_armed(1000u))
+    {
+      return false;
+    }
+
+  flags = spin_lock_irqsave(&g_udc.lock);
+  dst = g_udc.out[MSC_EP_OUT_NUM].buf;
+  max_len = g_udc.out[MSC_EP_OUT_NUM].max_len;
+  g_udc.out[MSC_EP_OUT_NUM].armed = false;
+  spin_unlock_irqrestore(&g_udc.lock, flags);
+
+  if (dst == NULL || len > max_len)
+    {
+      return false;
+    }
+  if (fill_to_max && max_len > len)
+    {
+      /* Simulate DWC2 HS 512B full-packet DMA write beyond 31B CBW */
+      memset(dst + len, 0xCC, max_len - len);
+    }
+  if (len > 0u)
+    {
+      memcpy(dst, data, len);
+    }
+  os_usb_udc_on_ep_out_done(g_udc.port, MSC_EP_OUT_ADDR, len);
+  return true;
+}
+
+static void build_cbw(uint8_t out_cbw[31],
+                      uint32_t tag,
+                      uint32_t data_len,
+                      bool dir_in,
+                      const uint8_t *cdb,
+                      uint8_t cb_len)
+{
+  memset(out_cbw, 0, 31u);
+  os_usb_put_le32(&out_cbw[0], OS_USB_MSC_CBW_SIG);
+  os_usb_put_le32(&out_cbw[4], tag);
+  os_usb_put_le32(&out_cbw[8], data_len);
+  out_cbw[12] = dir_in ? OS_USB_MSC_CBW_FLAG_DATA_IN : 0x00u;
+  out_cbw[13] = 0u;
+  out_cbw[14] = cb_len;
+  memcpy(&out_cbw[15], cdb, cb_len);
+}
+
+static void host_send_clear_halt(uint8_t ep_addr)
+{
+  uint8_t setup[8] =
+  {
+    0x02u, OS_USB_REQ_CLEAR_FEATURE,
+    OS_USB_FEAT_ENDPOINT_HALT, 0x00u,
+    ep_addr, 0x00u,
+    0x00u, 0x00u
+  };
+  os_usb_udc_on_setup(g_udc.port, setup);
+  os_usb_udc_on_ep_in_done(g_udc.port, 0x80u, 0u);
+}
+
+static void host_send_bot_reset(void)
+{
+  uint8_t setup[8] =
+  {
+    0x21u, OS_USB_MSC_REQ_BOT_RESET,
+    0x00u, 0x00u,
+    MSC_IFACE_NUM, 0x00u,
+    0x00u, 0x00u
+  };
+  os_usb_udc_on_setup(g_udc.port, setup);
+  os_usb_udc_on_ep_in_done(g_udc.port, 0x80u, 0u);
+}
+
+static bool host_get_max_lun(uint8_t *out_lun)
+{
+  uint8_t setup[8] =
+  {
+    0xA1u, OS_USB_MSC_REQ_GET_MAX_LUN,
+    0x00u, 0x00u,
+    MSC_IFACE_NUM, 0x00u,
+    0x01u, 0x00u
+  };
+  g_udc.ep0_stalled = false;
+  g_udc.ep0_in_len = 0u;
+  os_usb_udc_on_setup(g_udc.port, setup);
+  os_usb_udc_on_ep_in_done(g_udc.port, 0x80u, g_udc.ep0_in_len);
+  os_usb_udc_on_ep_out_done(g_udc.port, 0x00u, 0u);
+  if (g_udc.ep0_stalled || g_udc.ep0_in_len != 1u)
+    {
+      return false;
+    }
+  *out_lun = g_udc.ep0_in_pkt[0];
+  return true;
+}
+
+typedef struct out_feeder_ctx
+{
+  const uint8_t *data;
+  uint32_t       len;
+  uint32_t       chunk;
+  bool           ok;
+} out_feeder_ctx;
+
+static DWORD WINAPI host_out_feeder_thread(LPVOID arg)
+{
+  out_feeder_ctx *ctx = (out_feeder_ctx *)arg;
+  uint32_t off = 0u;
+
+  ctx->ok = true;
+  while (off < ctx->len)
+    {
+      uint32_t step = (ctx->len - off) > ctx->chunk ? ctx->chunk : (ctx->len - off);
+      if (!udc_feed_out(ctx->data + off, step, false))
+        {
+          ctx->ok = false;
+          return 1u;
+        }
+      off += step;
+    }
+  return 0u;
+}
+
+/* Execute one BOT command via os_usb_msc_poll_step() and parse data + 13B CSW */
+static bool run_bot_cmd(os_usb_msc msc,
+                        uint32_t tag,
+                        const uint8_t *cdb,
+                        uint8_t cb_len,
+                        uint32_t h_len,
+                        bool dir_in,
+                        const uint8_t *out_data,
+                        uint32_t out_chunk,
+                        bool fill_cbw_to_mps,
+                        uint8_t *in_data,
+                        uint32_t *out_in_len,
+                        uint32_t *out_residue,
+                        uint8_t *out_status,
+                        bool *out_in_stalled,
+                        bool *out_out_stalled)
+{
+  uint8_t cbw[31];
+  HANDLE feeder = NULL;
+  out_feeder_ctx fctx;
+  os_result res;
+  uint32_t cap_len;
+  const uint8_t *csw;
+
+  udc_reset_in_capture();
+  build_cbw(cbw, tag, h_len, dir_in, cdb, cb_len);
+  if (!udc_feed_out(cbw, 31u, fill_cbw_to_mps))
+    {
+      return false;
+    }
+
+  if (!dir_in && h_len > 0u && out_data != NULL)
+    {
+      memset(&fctx, 0, sizeof(fctx));
+      fctx.data = out_data;
+      fctx.len = h_len;
+      fctx.chunk = out_chunk;
+      feeder = CreateThread(NULL, 0, host_out_feeder_thread, &fctx, 0, NULL);
+    }
+
+  res = os_usb_msc_poll_step(msc, OS_DEADLINE_MS(2000u));
+
+  if (feeder != NULL)
+    {
+      (void)WaitForSingleObject(feeder, 2000u);
+      CloseHandle(feeder);
+    }
+
+  if (res.code != OS_OK)
+    {
+      return false;
+    }
+
+  if (out_in_stalled != NULL)
+    {
+      *out_in_stalled = g_udc.in[MSC_EP_IN_NUM].stalled;
+    }
+  if (out_out_stalled != NULL)
+    {
+      *out_out_stalled = g_udc.out[MSC_EP_OUT_NUM].stalled;
+    }
+
+  /* If pipe stalled for BOT Case recovery, host clears halt and collects CSW */
+  if (g_udc.in[MSC_EP_IN_NUM].stalled)
+    {
+      host_send_clear_halt(MSC_EP_IN_ADDR);
+    }
+  if (g_udc.out[MSC_EP_OUT_NUM].stalled)
+    {
+      host_send_clear_halt(MSC_EP_OUT_ADDR);
+    }
+
+  if (!udc_wait_in_capture_len(OS_USB_MSC_CSW_LEN, 1000u))
+    {
+      return false;
+    }
+
+  /* Wait until CSW TX completion has re-armed OUT for next CBW */
+  if (!udc_wait_out_armed(1000u))
+    {
+      return false;
+    }
+
+  cap_len = g_udc.in[MSC_EP_IN_NUM].capture_len;
+  if (cap_len < OS_USB_MSC_CSW_LEN)
+    {
+      return false;
+    }
+
+  csw = g_udc.in[MSC_EP_IN_NUM].capture + (cap_len - OS_USB_MSC_CSW_LEN);
+  if (os_usb_get_le32(&csw[0]) != OS_USB_MSC_CSW_SIG ||
+      os_usb_get_le32(&csw[4]) != tag)
+    {
+      return false;
+    }
+
+  if (out_residue != NULL)
+    {
+      *out_residue = os_usb_get_le32(&csw[8]);
+    }
+  if (out_status != NULL)
+    {
+      *out_status = csw[12];
+    }
+
+  {
+    uint32_t data_bytes = cap_len - OS_USB_MSC_CSW_LEN;
+    if (out_in_len != NULL)
+      {
+        *out_in_len = data_bytes;
+      }
+    if (in_data != NULL && data_bytes > 0u)
+      {
+        memcpy(in_data, g_udc.in[MSC_EP_IN_NUM].capture, data_bytes);
+      }
+  }
+
+  return true;
+}
+
+static bool query_sense(os_usb_msc msc, uint32_t tag,
+                        uint8_t *sk, uint8_t *asc, uint8_t *ascq)
+{
+  uint8_t cdb[6] = { OS_USB_SCSI_REQUEST_SENSE, 0u, 0u, 0u, 18u, 0u };
+  uint8_t buf[32];
+  uint32_t in_len = 0u;
+  uint32_t res = 0u;
+  uint8_t st = 0xFFu;
+
+  if (!run_bot_cmd(msc, tag, cdb, 6u, 18u, true, NULL, 0u, false,
+                   buf, &in_len, &res, &st, NULL, NULL))
+    {
+      return false;
+    }
+  if (st != OS_USB_MSC_CSW_STATUS_PASSED || in_len != 18u || buf[0] != 0x70u)
+    {
+      return false;
+    }
+  *sk = buf[2];
+  *asc = buf[12];
+  *ascq = buf[13];
+  return true;
+}
+
+/* =========================================================================
+ * Test 1: Full 13-Command SCSI Suite + HS 512B CBW Overrun Protection
+ * ========================================================================= */
+
+static int run_scsi_suite_for_speed(os_usb_speed speed, bool hs_capable)
+{
+  static const os_block_alias k_sd = { "sdcard", false };
+  os_usb_dev udev = OS_USB_DEV_INVALID;
+  os_usb_msc msc = OS_USB_MSC_INVALID;
+  os_usb_msc_state st;
+  uint16_t expect_mps = (speed == OS_USB_SPEED_HIGH) ? 512u : 64u;
+  uint32_t cbw_bytes = hs_capable ? 512u : 64u;
+  uint8_t max_lun = 0xFFu;
+  uint32_t in_len = 0u;
+  uint32_t residue = 0u;
+  uint8_t csw_st = 0xFFu;
+  uint8_t sk = 0u, asc = 0u, ascq = 0u;
+  uint32_t i;
+
+  TEST_CHECK(boot_and_enumerate(speed, hs_capable, cbw_bytes, &udev, &msc));
+
+  /* Verify GET_MAX_LUN (0xFE) returns 0x00 */
+  TEST_CHECK(host_get_max_lun(&max_lun) && max_lun == 0x00u);
+
+  /* Verify default empty card slot & negotiated active_mps */
+  TEST_CHECK(os_usb_msc_get_state(msc, &st).code == OS_OK);
+  TEST_CHECK(st.configured && !st.media_attached && !st.service_running);
+  TEST_CHECK(st.active_mps == expect_mps);
+
+  /* Verify OUT CBW armed with exact active_mps (512B on HS, 64B on FS) */
+  TEST_CHECK(g_udc.out[MSC_EP_OUT_NUM].armed &&
+             g_udc.out[MSC_EP_OUT_NUM].max_len == expect_mps);
+
+  /* 1) INQUIRY (0x12) with HS 512B tail padding to verify zero buffer overrun */
+  {
+    uint8_t cdb[6] = { OS_USB_SCSI_INQUIRY, 0u, 0u, 0u, 36u, 0u };
+    TEST_CHECK(run_bot_cmd(msc, 1u, cdb, 6u, 36u, true, NULL, 0u, true,
+                           g_host_rx_scratch, &in_len, &residue, &csw_st,
+                           NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && in_len == 36u &&
+               residue == 0u);
+    TEST_CHECK(g_host_rx_scratch[0] == 0x00u && g_host_rx_scratch[1] == 0x80u);
+    TEST_CHECK(memcmp(&g_host_rx_scratch[8], "ICS     ", 8u) == 0);
+    TEST_CHECK(memcmp(&g_host_rx_scratch[16], "SD Card Reader  ", 16u) == 0);
+    TEST_CHECK(memcmp(&g_host_rx_scratch[32], "1.00", 4u) == 0);
+  }
+
+  /* 2) Empty slot: TEST_UNIT_READY -> FAILED + 02/3A/00, then sense cleared */
+  {
+    uint8_t cdb[6] = { OS_USB_SCSI_TEST_UNIT_READY, 0u, 0u, 0u, 0u, 0u };
+    TEST_CHECK(run_bot_cmd(msc, 2u, cdb, 6u, 0u, false, NULL, 0u, true,
+                           NULL, NULL, &residue, &csw_st, NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_FAILED);
+    TEST_CHECK(query_sense(msc, 3u, &sk, &asc, &ascq));
+    TEST_CHECK(sk == 0x02u && asc == 0x3Au && ascq == 0x00u);
+    /* Second REQUEST_SENSE must return 00/00/00 (auto-cleared) */
+    TEST_CHECK(query_sense(msc, 4u, &sk, &asc, &ascq));
+    TEST_CHECK(sk == 0x00u && asc == 0x00u && ascq == 0x00u);
+  }
+
+  /* 3) Empty slot: READ_FORMAT_CAPACITIES (0x23) returns descriptor code 0x03 */
+  {
+    uint8_t cdb[10] = { OS_USB_SCSI_READ_FORMAT_CAPACITIES, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 12u, 0u };
+    TEST_CHECK(run_bot_cmd(msc, 5u, cdb, 10u, 12u, true, NULL, 0u, false,
+                           g_host_rx_scratch, &in_len, &residue, &csw_st,
+                           NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && in_len == 12u);
+    TEST_CHECK(g_host_rx_scratch[8] == 0x03u);
+  }
+
+  /* Attach writable card -> Unit Attention (06/28/00) -> READY */
+  g_blk_hw.present = true;
+  g_blk_hw.read_only = false;
+  g_blk_hw.virtual_sectors = MOCK_BACKING_SECTORS;
+  TEST_CHECK(os_usb_msc_attach_media(msc, &k_sd, false).code == OS_OK);
+
+  {
+    uint8_t cdb[6] = { OS_USB_SCSI_TEST_UNIT_READY, 0u, 0u, 0u, 0u, 0u };
+    TEST_CHECK(run_bot_cmd(msc, 6u, cdb, 6u, 0u, false, NULL, 0u, false,
+                           NULL, NULL, &residue, &csw_st, NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_FAILED);
+    TEST_CHECK(query_sense(msc, 7u, &sk, &asc, &ascq));
+    TEST_CHECK(sk == 0x06u && asc == 0x28u && ascq == 0x00u);
+
+    TEST_CHECK(run_bot_cmd(msc, 8u, cdb, 6u, 0u, false, NULL, 0u, false,
+                           NULL, NULL, &residue, &csw_st, NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED);
+  }
+
+  /* 4) READ_FORMAT_CAPACITIES ready -> 0x02 */
+  {
+    uint8_t cdb[10] = { OS_USB_SCSI_READ_FORMAT_CAPACITIES, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 12u, 0u };
+    TEST_CHECK(run_bot_cmd(msc, 9u, cdb, 10u, 12u, true, NULL, 0u, false,
+                           g_host_rx_scratch, &in_len, &residue, &csw_st,
+                           NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && in_len == 12u);
+    TEST_CHECK(g_host_rx_scratch[8] == 0x02u);
+  }
+
+  /* 5) READ_CAPACITY(10) (0x25) */
+  {
+    uint8_t cdb[10] = { OS_USB_SCSI_READ_CAPACITY_10, 0u };
+    uint32_t last_lba;
+    uint32_t sec_sz;
+    TEST_CHECK(run_bot_cmd(msc, 10u, cdb, 10u, 8u, true, NULL, 0u, false,
+                           g_host_rx_scratch, &in_len, &residue, &csw_st,
+                           NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && in_len == 8u);
+    last_lba = ((uint32_t)g_host_rx_scratch[0] << 24) |
+               ((uint32_t)g_host_rx_scratch[1] << 16) |
+               ((uint32_t)g_host_rx_scratch[2] << 8) |
+               (uint32_t)g_host_rx_scratch[3];
+    sec_sz = ((uint32_t)g_host_rx_scratch[4] << 24) |
+             ((uint32_t)g_host_rx_scratch[5] << 16) |
+             ((uint32_t)g_host_rx_scratch[6] << 8) |
+             (uint32_t)g_host_rx_scratch[7];
+    TEST_CHECK(last_lba == MOCK_BACKING_SECTORS - 1u && sec_sz == 512u);
+  }
+
+  /* 6 & 7) MODE_SENSE(6) & MODE_SENSE(10) writable (WP bit == 0, never STALL) */
+  {
+    uint8_t cdb6[6] = { OS_USB_SCSI_MODE_SENSE_6, 0u, 0x3Fu, 0u, 4u, 0u };
+    uint8_t cdb10[10] = { OS_USB_SCSI_MODE_SENSE_10, 0u, 0x3Fu, 0u, 0u, 0u, 0u, 0u, 8u, 0u };
+    bool in_st = true;
+    TEST_CHECK(run_bot_cmd(msc, 11u, cdb6, 6u, 4u, true, NULL, 0u, false,
+                           g_host_rx_scratch, &in_len, &residue, &csw_st,
+                           &in_st, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && !in_st &&
+               in_len == 4u && (g_host_rx_scratch[2] & 0x80u) == 0u);
+
+    TEST_CHECK(run_bot_cmd(msc, 12u, cdb10, 10u, 8u, true, NULL, 0u, false,
+                           g_host_rx_scratch, &in_len, &residue, &csw_st,
+                           &in_st, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && !in_st &&
+               in_len == 8u && (g_host_rx_scratch[3] & 0x80u) == 0u);
+  }
+
+  /* 8) PREVENT_ALLOW_MEDIUM_REMOVAL (0x1E) */
+  {
+    uint8_t cdb[6] = { OS_USB_SCSI_PREVENT_ALLOW_REMOVAL, 0u, 0u, 0u, 1u, 0u };
+    TEST_CHECK(run_bot_cmd(msc, 13u, cdb, 6u, 0u, false, NULL, 0u, false,
+                           NULL, NULL, &residue, &csw_st, NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED);
+  }
+
+  /* 9, 10, 11) Multi-chunk WRITE(10) 10 sectors (5120B > 4096B io_buf) ->
+   *            SYNCHRONIZE_CACHE(10) -> READ(10) full verify + ZERO extra ZLP!
+   */
+  for (i = 0u; i < 10u * 512u; i++)
+    {
+      g_host_tx_scratch[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
+    }
+  {
+    uint8_t wcdb[10] = { OS_USB_SCSI_WRITE_10, 0u, 0u, 0u, 0u, 2u, 0u, 0u, 10u, 0u };
+    uint8_t scdb[10] = { OS_USB_SCSI_SYNCHRONIZE_CACHE_10, 0u };
+    uint8_t rcdb[10] = { OS_USB_SCSI_READ_10, 0u, 0u, 0u, 0u, 2u, 0u, 0u, 10u, 0u };
+    uint8_t vcdb[10] = { OS_USB_SCSI_VERIFY_10, 0u, 0u, 0u, 0u, 2u, 0u, 0u, 10u, 0u };
+
+    TEST_CHECK(run_bot_cmd(msc, 14u, wcdb, 10u, 5120u, false,
+                           g_host_tx_scratch, expect_mps, false,
+                           NULL, NULL, &residue, &csw_st, NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && residue == 0u);
+
+    g_blk_hw.sync_count = 0u;
+    TEST_CHECK(run_bot_cmd(msc, 15u, scdb, 10u, 0u, false, NULL, 0u, false,
+                           NULL, NULL, &residue, &csw_st, NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && g_blk_hw.sync_count == 1u);
+
+    memset(g_host_rx_scratch, 0, 5120u);
+    TEST_CHECK(run_bot_cmd(msc, 16u, rcdb, 10u, 5120u, true, NULL, 0u, false,
+                           g_host_rx_scratch, &in_len, &residue, &csw_st,
+                           NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && in_len == 5120u &&
+               residue == 0u);
+    TEST_CHECK(g_udc.in[MSC_EP_IN_NUM].zlp_count == 0u);
+    TEST_CHECK(memcmp(g_host_rx_scratch, g_host_tx_scratch, 5120u) == 0);
+
+    /* 12) VERIFY(10) (0x2F) */
+    TEST_CHECK(run_bot_cmd(msc, 17u, vcdb, 10u, 0u, false, NULL, 0u, false,
+                           NULL, NULL, &residue, &csw_st, NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED);
+  }
+
+  /* LBA out-of-range -> 05/21/00 */
+  {
+    uint8_t oob_cdb[10] = { OS_USB_SCSI_READ_10, 0u, 0u, 0u, 0u, 30u, 0u, 0u, 5u, 0u };
+    bool in_st = false;
+    TEST_CHECK(run_bot_cmd(msc, 18u, oob_cdb, 10u, 2560u, true, NULL, 0u, false,
+                           NULL, NULL, &residue, &csw_st, &in_st, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_FAILED && in_st &&
+               residue == 2560u);
+    TEST_CHECK(query_sense(msc, 19u, &sk, &asc, &ascq));
+    TEST_CHECK(sk == 0x05u && asc == 0x21u && ascq == 0x00u);
+  }
+
+  /* Unknown command -> 05/20/00 */
+  {
+    uint8_t unk[6] = { 0x99u, 0u, 0u, 0u, 0u, 0u };
+    TEST_CHECK(run_bot_cmd(msc, 20u, unk, 6u, 0u, false, NULL, 0u, false,
+                           NULL, NULL, &residue, &csw_st, NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_FAILED);
+    TEST_CHECK(query_sense(msc, 21u, &sk, &asc, &ascq));
+    TEST_CHECK(sk == 0x05u && asc == 0x20u && ascq == 0x00u);
+  }
+
+  /* Read-only mode -> MODE_SENSE WP=0x80 and WRITE(10) -> 07/27/00 */
+  TEST_CHECK(os_usb_msc_detach_media(msc, OS_DEADLINE_MS(500u)).code == OS_OK);
+  TEST_CHECK(os_usb_msc_attach_media(msc, &k_sd, true).code == OS_OK);
+  {
+    uint8_t tur[6] = { OS_USB_SCSI_TEST_UNIT_READY, 0u };
+    uint8_t ms6[6] = { OS_USB_SCSI_MODE_SENSE_6, 0u, 0x3Fu, 0u, 4u, 0u };
+    uint8_t ms10[10] = { OS_USB_SCSI_MODE_SENSE_10, 0u, 0x3Fu, 0u, 0u, 0u, 0u, 0u, 8u, 0u };
+    uint8_t wcdb[10] = { OS_USB_SCSI_WRITE_10, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u };
+    bool out_st = false;
+
+    /* Consume Unit Attention */
+    TEST_CHECK(run_bot_cmd(msc, 22u, tur, 6u, 0u, false, NULL, 0u, false,
+                           NULL, NULL, &residue, &csw_st, NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_FAILED);
+
+    TEST_CHECK(run_bot_cmd(msc, 23u, ms6, 6u, 4u, true, NULL, 0u, false,
+                           g_host_rx_scratch, &in_len, &residue, &csw_st,
+                           NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED &&
+               (g_host_rx_scratch[2] & 0x80u) != 0u);
+
+    TEST_CHECK(run_bot_cmd(msc, 24u, ms10, 10u, 8u, true, NULL, 0u, false,
+                           g_host_rx_scratch, &in_len, &residue, &csw_st,
+                           NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED &&
+               (g_host_rx_scratch[3] & 0x80u) != 0u);
+
+    TEST_CHECK(run_bot_cmd(msc, 25u, wcdb, 10u, 512u, false, NULL, 0u, false,
+                           NULL, NULL, &residue, &csw_st, NULL, &out_st));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_FAILED && out_st &&
+               residue == 512u);
+    TEST_CHECK(query_sense(msc, 26u, &sk, &asc, &ascq));
+    TEST_CHECK(sk == 0x07u && asc == 0x27u && ascq == 0x00u);
+  }
+
+  TEST_CHECK(os_usb_msc_close(msc, OS_DEADLINE_MS(500u)).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(udev).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+/* =========================================================================
+ * Test 2: Hot-Swap 1G -> 2G Card + Safe Eject + wait_event / listener / abort
+ * ========================================================================= */
+
+typedef struct msc_ev_sink
+{
+  os_usb_msc_listener base;
+  volatile LONG       events;
+  volatile LONG       count;
+} msc_ev_sink;
+
+static void msc_sink_cb(os_usb_msc_listener *self, uint32_t events)
+{
+  msc_ev_sink *s = OS_CONTAINER_OF(self, msc_ev_sink, base);
+  InterlockedOr(&s->events, (LONG)events);
+  InterlockedIncrement(&s->count);
+}
+
+typedef struct wait_ev_worker_ctx
+{
+  os_usb_msc msc;
+  uint32_t   mask;
+  uint32_t   got;
+  os_result  res;
+} wait_ev_worker_ctx;
+
+static DWORD WINAPI wait_ev_worker(LPVOID arg)
+{
+  wait_ev_worker_ctx *w = (wait_ev_worker_ctx *)arg;
+  w->res = os_usb_msc_wait_event(w->msc, w->mask, OS_DEADLINE_MS(5000u), &w->got);
+  return 0u;
+}
+
+static int test_hotswap_1g_to_2g_and_eject_events(void)
+{
+  static const os_block_alias k_sd = { "sdcard", false };
+  const uint64_t k_1g_sectors = UINT64_C(2097152); /* 1 GiB / 512 B */
+  const uint64_t k_2g_sectors = UINT64_C(4194304); /* 2 GiB / 512 B */
+  os_usb_dev udev = OS_USB_DEV_INVALID;
+  os_usb_msc msc = OS_USB_MSC_INVALID;
+  os_usb_msc_state st;
+  msc_ev_sink sink;
+  uint32_t in_len = 0u;
+  uint32_t residue = 0u;
+  uint8_t csw_st = 0xFFu;
+  uint8_t sk = 0u, asc = 0u, ascq = 0u;
+  uint32_t ev = 0u;
+  uint32_t last_lba = 0u;
+
+  TEST_CHECK(boot_and_enumerate(OS_USB_SPEED_HIGH, true, 512u, &udev, &msc));
+
+  memset(&sink, 0, sizeof(sink));
+  sink.base.on_event = msc_sink_cb;
+  TEST_CHECK(os_usb_msc_set_listener(msc, &sink.base, OS_USB_MSC_EV_ALL).code == OS_OK);
+
+  /* Insert 1G card & attach */
+  g_blk_hw.present = true;
+  g_blk_hw.media_gen = 10u;
+  g_blk_hw.virtual_sectors = k_1g_sectors;
+  TEST_CHECK(os_usb_msc_attach_media(msc, &k_sd, false).code == OS_OK);
+  TEST_CHECK(os_usb_msc_wait_event(msc, OS_USB_MSC_EV_ATTACHED,
+                                   OS_DEADLINE_MS(500u), &ev).code == OS_OK);
+  TEST_CHECK(ev == OS_USB_MSC_EV_ATTACHED);
+  TEST_CHECK((sink.events & (LONG)OS_USB_MSC_EV_ATTACHED) != 0);
+
+  /* Consume initial Unit Attention (06/28/00), then verify 1G capacity */
+  {
+    uint8_t tur[6] = { OS_USB_SCSI_TEST_UNIT_READY, 0u };
+    uint8_t rcap[10] = { OS_USB_SCSI_READ_CAPACITY_10, 0u };
+
+    TEST_CHECK(run_bot_cmd(msc, 100u, tur, 6u, 0u, false, NULL, 0u, false,
+                           NULL, NULL, &residue, &csw_st, NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_FAILED);
+    TEST_CHECK(query_sense(msc, 101u, &sk, &asc, &ascq));
+    TEST_CHECK(sk == 0x06u && asc == 0x28u && ascq == 0x00u);
+
+    TEST_CHECK(run_bot_cmd(msc, 102u, rcap, 10u, 8u, true, NULL, 0u, false,
+                           g_host_rx_scratch, &in_len, &residue, &csw_st,
+                           NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && in_len == 8u);
+    last_lba = ((uint32_t)g_host_rx_scratch[0] << 24) |
+               ((uint32_t)g_host_rx_scratch[1] << 16) |
+               ((uint32_t)g_host_rx_scratch[2] << 8) |
+               (uint32_t)g_host_rx_scratch[3];
+    TEST_CHECK(last_lba == (uint32_t)(k_1g_sectors - 1u));
+  }
+
+  /* Physically remove 1G card -> block watcher fires -> poll_step releases
+   * stale os_block, switches to empty slot, emits EV_MEDIA_LOST!
+   */
+  g_blk_hw.present = false;
+  os_block_backend_notify_event(g_blk_hw.port, OS_BLOCK_EV_MEDIA_REMOVED);
+  TEST_CHECK(os_usb_msc_poll_step(msc, OS_DEADLINE_MS(500u)).code == OS_OK);
+
+  TEST_CHECK(os_usb_msc_wait_event(msc, OS_USB_MSC_EV_MEDIA_LOST,
+                                   OS_DEADLINE_MS(500u), &ev).code == OS_OK);
+  TEST_CHECK(ev == OS_USB_MSC_EV_MEDIA_LOST);
+  TEST_CHECK(os_usb_msc_get_state(msc, &st).code == OS_OK && !st.media_attached);
+  TEST_CHECK(g_blk_hw.close_count >= 1u);
+
+  /* Host polls TUR -> gets 02/3A/00 (empty slot) */
+  {
+    uint8_t tur[6] = { OS_USB_SCSI_TEST_UNIT_READY, 0u };
+    TEST_CHECK(run_bot_cmd(msc, 103u, tur, 6u, 0u, false, NULL, 0u, false,
+                           NULL, NULL, &residue, &csw_st, NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_FAILED);
+    TEST_CHECK(query_sense(msc, 104u, &sk, &asc, &ascq));
+    TEST_CHECK(sk == 0x02u && asc == 0x3Au && ascq == 0x00u);
+  }
+
+  /* Insert 2G card & re-attach -> FIRST TUR reports 06/28/00 -> READ_CAPACITY returns 2G! */
+  g_blk_hw.present = true;
+  g_blk_hw.media_gen = 11u;
+  g_blk_hw.virtual_sectors = k_2g_sectors;
+  TEST_CHECK(os_usb_msc_attach_media(msc, &k_sd, false).code == OS_OK);
+
+  {
+    uint8_t tur[6] = { OS_USB_SCSI_TEST_UNIT_READY, 0u };
+    uint8_t rcap[10] = { OS_USB_SCSI_READ_CAPACITY_10, 0u };
+
+    TEST_CHECK(run_bot_cmd(msc, 105u, tur, 6u, 0u, false, NULL, 0u, false,
+                           NULL, NULL, &residue, &csw_st, NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_FAILED);
+    TEST_CHECK(query_sense(msc, 106u, &sk, &asc, &ascq));
+    TEST_CHECK(sk == 0x06u && asc == 0x28u && ascq == 0x00u);
+
+    TEST_CHECK(run_bot_cmd(msc, 107u, tur, 6u, 0u, false, NULL, 0u, false,
+                           NULL, NULL, &residue, &csw_st, NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED);
+
+    TEST_CHECK(run_bot_cmd(msc, 108u, rcap, 10u, 8u, true, NULL, 0u, false,
+                           g_host_rx_scratch, &in_len, &residue, &csw_st,
+                           NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && in_len == 8u);
+    last_lba = ((uint32_t)g_host_rx_scratch[0] << 24) |
+               ((uint32_t)g_host_rx_scratch[1] << 16) |
+               ((uint32_t)g_host_rx_scratch[2] << 8) |
+               (uint32_t)g_host_rx_scratch[3];
+    TEST_CHECK(last_lba == (uint32_t)(k_2g_sectors - 1u));
+  }
+
+  /* 13) PC Safe Eject: START_STOP_UNIT(LOEJ=1, START=0) -> sync + EV_EJECTED
+   *     received by BOTH set_listener AND independent sticky wait_event!
+   */
+  g_blk_hw.sync_count = 0u;
+  InterlockedExchange(&sink.events, 0);
+  {
+    uint8_t eject_cdb[6] = { OS_USB_SCSI_START_STOP_UNIT, 0u, 0u, 0u, 0x02u, 0u };
+    TEST_CHECK(run_bot_cmd(msc, 109u, eject_cdb, 6u, 0u, false, NULL, 0u, false,
+                           NULL, NULL, &residue, &csw_st, NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED);
+  }
+  TEST_CHECK(g_blk_hw.sync_count == 1u);
+  TEST_CHECK((sink.events & (LONG)OS_USB_MSC_EV_EJECTED) != 0);
+  TEST_CHECK(os_usb_msc_wait_event(msc, OS_USB_MSC_EV_EJECTED,
+                                   OS_DEADLINE_MS(500u), &ev).code == OS_OK);
+  TEST_CHECK(ev == OS_USB_MSC_EV_EJECTED);
+  TEST_CHECK(os_usb_msc_get_state(msc, &st).code == OS_OK && st.host_ejected);
+
+  /* Blocked wait_event woken by os_usb_msc_abort() -> OS_CANCELLED */
+  {
+    wait_ev_worker_ctx w;
+    HANDLE th;
+    memset(&w, 0, sizeof(w));
+    w.msc = msc;
+    w.mask = OS_USB_MSC_EV_EJECTED;
+    th = CreateThread(NULL, 0, wait_ev_worker, &w, 0, NULL);
+    TEST_CHECK(th != NULL);
+    Sleep(20);
+    TEST_CHECK(os_usb_msc_abort(msc).code == OS_OK);
+    TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    TEST_CHECK(w.res.code == OS_CANCELLED);
+  }
+
+  /* Blocked wait_event woken by os_usb_msc_close() -> OS_CANCELLED */
+  {
+    wait_ev_worker_ctx w;
+    HANDLE th;
+    memset(&w, 0, sizeof(w));
+    w.msc = msc;
+    w.mask = OS_USB_MSC_EV_EJECTED;
+    th = CreateThread(NULL, 0, wait_ev_worker, &w, 0, NULL);
+    TEST_CHECK(th != NULL);
+    Sleep(20);
+    TEST_CHECK(os_usb_msc_close(msc, OS_DEADLINE_MS(1000u)).code == OS_OK);
+    TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    TEST_CHECK(w.res.code == OS_CANCELLED);
+  }
+
+  TEST_CHECK(os_usb_dev_close(udev).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+/* =========================================================================
+ * Test 3: BOT 13 Cases Anomaly Recovery & Reset Recovery
+ * ========================================================================= */
+
+static int test_bot_13_cases_and_reset_recovery(void)
+{
+  static const os_block_alias k_sd = { "sdcard", false };
+  os_usb_dev udev = OS_USB_DEV_INVALID;
+  os_usb_msc msc = OS_USB_MSC_INVALID;
+  uint32_t in_len = 0u;
+  uint32_t residue = 0u;
+  uint8_t csw_st = 0xFFu;
+  bool in_st = false;
+  bool out_st = false;
+
+  TEST_CHECK(boot_and_enumerate(OS_USB_SPEED_HIGH, true, 512u, &udev, &msc));
+
+  g_blk_hw.present = true;
+  g_blk_hw.media_gen = 1u;
+  g_blk_hw.virtual_sectors = MOCK_BACKING_SECTORS;
+  TEST_CHECK(os_usb_msc_attach_media(msc, &k_sd, false).code == OS_OK);
+
+  /* Consume initial Unit Attention */
+  {
+    uint8_t tur[6] = { OS_USB_SCSI_TEST_UNIT_READY, 0u };
+    TEST_CHECK(run_bot_cmd(msc, 200u, tur, 6u, 0u, false, NULL, 0u, false,
+                           NULL, NULL, &residue, &csw_st, NULL, NULL));
+  }
+
+  /* 1) Invalid CBW (bad signature) -> dual STALL IN + OUT;
+   *    CLEAR_FEATURE(HALT) BEFORE BOT_RESET MUST keep endpoints STALLED!
+   *    BOT_RESET + dual CLEAR_FEATURE(HALT) recovers cleanly!
+   */
+  {
+    uint8_t bad_cbw[31];
+    uint8_t inq[6] = { OS_USB_SCSI_INQUIRY, 0u, 0u, 0u, 36u, 0u };
+
+    memset(bad_cbw, 0xEE, sizeof(bad_cbw));
+    TEST_CHECK(udc_feed_out(bad_cbw, 31u, false));
+    TEST_CHECK(os_usb_msc_poll_step(msc, OS_DEADLINE_MS(500u)).code == OS_OK);
+    TEST_CHECK(g_udc.in[MSC_EP_IN_NUM].stalled &&
+               g_udc.out[MSC_EP_OUT_NUM].stalled);
+
+    /* Premature CLEAR_FEATURE before BOT_RESET must stay stalled */
+    host_send_clear_halt(MSC_EP_IN_ADDR);
+    TEST_CHECK(g_udc.in[MSC_EP_IN_NUM].stalled);
+
+    /* Proper Reset Recovery: BOT_RESET -> CLEAR_FEATURE(IN) -> CLEAR_FEATURE(OUT) */
+    host_send_bot_reset();
+    host_send_clear_halt(MSC_EP_IN_ADDR);
+    host_send_clear_halt(MSC_EP_OUT_ADDR);
+    TEST_CHECK(!g_udc.in[MSC_EP_IN_NUM].stalled &&
+               !g_udc.out[MSC_EP_OUT_NUM].stalled);
+    TEST_CHECK(udc_wait_out_armed(500u));
+
+    /* Next normal INQUIRY succeeds cleanly */
+    TEST_CHECK(run_bot_cmd(msc, 201u, inq, 6u, 36u, true, NULL, 0u, false,
+                           g_host_rx_scratch, &in_len, &residue, &csw_st,
+                           NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && in_len == 36u);
+  }
+
+  /* 2) Case 4 (Hi > Dn): Host asks 64B IN on TEST_UNIT_READY -> STALL IN + CSW */
+  {
+    uint8_t tur[6] = { OS_USB_SCSI_TEST_UNIT_READY, 0u };
+    in_st = false;
+    TEST_CHECK(run_bot_cmd(msc, 202u, tur, 6u, 64u, true, NULL, 0u, false,
+                           NULL, &in_len, &residue, &csw_st, &in_st, NULL));
+    TEST_CHECK(in_st && csw_st == OS_USB_MSC_CSW_STATUS_PASSED &&
+               residue == 64u);
+  }
+
+  /* 3) Case 8 (Hi != Do): Host uses IN dir on WRITE(10) -> no write + STALL IN + PHASE_ERROR */
+  {
+    uint8_t wcdb[10] = { OS_USB_SCSI_WRITE_10, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u };
+    uint32_t wr_before = g_blk_hw.write_count;
+    in_st = false;
+    TEST_CHECK(run_bot_cmd(msc, 203u, wcdb, 10u, 512u, true, NULL, 0u, false,
+                           NULL, &in_len, &residue, &csw_st, &in_st, NULL));
+    TEST_CHECK(in_st && csw_st == OS_USB_MSC_CSW_STATUS_PHASE_ERROR &&
+               residue == 512u && g_blk_hw.write_count == wr_before);
+  }
+
+  /* 4) Case 10 (Ho != Di): Host uses OUT dir on READ(10) -> STALL OUT + PHASE_ERROR */
+  {
+    uint8_t rcdb[10] = { OS_USB_SCSI_READ_10, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u };
+    out_st = false;
+    TEST_CHECK(run_bot_cmd(msc, 204u, rcdb, 10u, 512u, false, NULL, 0u, false,
+                           NULL, NULL, &residue, &csw_st, NULL, &out_st));
+    TEST_CHECK(out_st && csw_st == OS_USB_MSC_CSW_STATUS_PHASE_ERROR &&
+               residue == 512u);
+  }
+
+  /* 5) Case 13 (Ho < Do): Host gives 256B OUT for 1-sector (512B) WRITE(10) -> STALL OUT + PHASE_ERROR */
+  {
+    uint8_t wcdb[10] = { OS_USB_SCSI_WRITE_10, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u };
+    out_st = false;
+    TEST_CHECK(run_bot_cmd(msc, 205u, wcdb, 10u, 256u, false, NULL, 0u, false,
+                           NULL, NULL, &residue, &csw_st, NULL, &out_st));
+    TEST_CHECK(out_st && csw_st == OS_USB_MSC_CSW_STATUS_PHASE_ERROR &&
+               residue == 256u);
+  }
+
+  TEST_CHECK(os_usb_msc_close(msc, OS_DEADLINE_MS(500u)).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(udev).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+/* =========================================================================
+ * Test 4: Managed Service Thread + Reverse-Order os_platform_reset()
+ * ========================================================================= */
+
+static int test_managed_service_and_reverse_platform_reset(void)
+{
+  static const os_block_alias k_sd = { "sdcard", false };
+  os_usb_dev udev = OS_USB_DEV_INVALID;
+  os_usb_msc msc = OS_USB_MSC_INVALID;
+  os_usb_msc_state st;
+  uint8_t cbw[31];
+  uint8_t inq[6] = { OS_USB_SCSI_INQUIRY, 0u, 0u, 0u, 36u, 0u };
+  const uint8_t *csw;
+
+  TEST_CHECK(boot_and_enumerate(OS_USB_SPEED_HIGH, true, 512u, &udev, &msc));
+
+  g_blk_hw.present = true;
+  g_blk_hw.media_gen = 1u;
+  g_blk_hw.virtual_sectors = MOCK_BACKING_SECTORS;
+  TEST_CHECK(os_usb_msc_attach_media(msc, &k_sd, false).code == OS_OK);
+
+  TEST_CHECK(os_usb_msc_service_start(msc, NULL).code == OS_OK);
+  TEST_CHECK(os_usb_msc_get_state(msc, &st).code == OS_OK && st.service_running);
+
+  /* Send INQUIRY without calling poll_step: managed service handles it! */
+  udc_reset_in_capture();
+  build_cbw(cbw, 300u, 36u, true, inq, 6u);
+  TEST_CHECK(udc_feed_out(cbw, 31u, true));
+  TEST_CHECK(udc_wait_in_capture_len(36u + OS_USB_MSC_CSW_LEN, 1000u));
+  csw = g_udc.in[MSC_EP_IN_NUM].capture + 36u;
+  TEST_CHECK(os_usb_get_le32(&csw[0]) == OS_USB_MSC_CSW_SIG &&
+             os_usb_get_le32(&csw[4]) == 300u &&
+             csw[12] == OS_USB_MSC_CSW_STATUS_PASSED);
+
+  /* Clear initial Unit Attention before slow multi-chunk READ(10)/WRITE(10) */
+  {
+    uint8_t tur[6] = { OS_USB_SCSI_TEST_UNIT_READY, 0u };
+    udc_reset_in_capture();
+    build_cbw(cbw, 301u, 0u, false, tur, 6u);
+    TEST_CHECK(udc_feed_out(cbw, 31u, true));
+    TEST_CHECK(udc_wait_in_capture_len(OS_USB_MSC_CSW_LEN, 1000u));
+  }
+
+  /* P0 #1 regression: multi-chunk (16 sectors = 8KB = 2 x 4KB) READ(10) where
+   * each block read takes 80ms (> 50ms service idle wait). Managed service MUST
+   * use per-transaction/per-chunk 5000ms deadline and NEVER time out at 50ms!
+   */
+  {
+    uint8_t rcdb[10] = {
+      OS_USB_SCSI_READ_10, 0u,
+      0u, 0u, 0u, 2u, /* LBA = 2 */
+      0u,
+      0u, 16u,        /* 16 sectors = 8192 bytes (2 chunks of 4096B) */
+      0u
+    };
+    uint32_t i;
+
+    for (i = 0u; i < 16u * MOCK_SECTOR_BYTES; i++)
+      {
+        g_blk_hw.backing[2u * MOCK_SECTOR_BYTES + i] = (uint8_t)(0x3Cu ^ (i & 0xFFu));
+      }
+
+    g_blk_hw.read_delay_ms = 80u;
+    udc_reset_in_capture();
+    build_cbw(cbw, 302u, 16u * MOCK_SECTOR_BYTES, true, rcdb, 10u);
+    TEST_CHECK(udc_feed_out(cbw, 31u, true));
+    TEST_CHECK(udc_wait_in_capture_len(16u * MOCK_SECTOR_BYTES + OS_USB_MSC_CSW_LEN,
+                                       3000u));
+    g_blk_hw.read_delay_ms = 0u;
+
+    csw = g_udc.in[MSC_EP_IN_NUM].capture + (16u * MOCK_SECTOR_BYTES);
+    TEST_CHECK(os_usb_get_le32(&csw[0]) == OS_USB_MSC_CSW_SIG &&
+               os_usb_get_le32(&csw[4]) == 302u &&
+               os_usb_get_le32(&csw[8]) == 0u &&
+               csw[12] == OS_USB_MSC_CSW_STATUS_PASSED);
+    TEST_CHECK(memcmp(g_udc.in[MSC_EP_IN_NUM].capture,
+                      &g_blk_hw.backing[2u * MOCK_SECTOR_BYTES],
+                      16u * MOCK_SECTOR_BYTES) == 0);
+  }
+
+  /* P0 #1 regression (WRITE(10)): 16-sector write where host pauses 80ms
+   * (> 50ms idle wait) before sending the 2nd 4KB chunk.
+   */
+  {
+    uint8_t wcdb[10] = {
+      OS_USB_SCSI_WRITE_10, 0u,
+      0u, 0u, 0u, 10u, /* LBA = 10 (10 + 16 <= 32 MOCK_BACKING_SECTORS) */
+      0u,
+      0u, 16u,         /* 16 sectors = 8192 bytes */
+      0u
+    };
+    static uint8_t wr_pat[16u * MOCK_SECTOR_BYTES];
+    uint32_t i;
+
+    for (i = 0u; i < sizeof(wr_pat); i++)
+      {
+        wr_pat[i] = (uint8_t)(0xA5u + (i & 0x7Fu));
+      }
+
+    udc_reset_in_capture();
+    build_cbw(cbw, 303u, sizeof(wr_pat), false, wcdb, 10u);
+    TEST_CHECK(udc_feed_out(cbw, 31u, true));
+    TEST_CHECK(udc_wait_out_armed(1000u));
+    TEST_CHECK(udc_feed_out(wr_pat, 4096u, true));
+    TEST_CHECK(udc_wait_out_armed(1000u));
+    Sleep(80u); /* Exceeds 50ms service idle wait! */
+    TEST_CHECK(udc_feed_out(wr_pat + 4096u, 4096u, true));
+    TEST_CHECK(udc_wait_in_capture_len(OS_USB_MSC_CSW_LEN, 2000u));
+    csw = g_udc.in[MSC_EP_IN_NUM].capture;
+    TEST_CHECK(os_usb_get_le32(&csw[0]) == OS_USB_MSC_CSW_SIG &&
+               os_usb_get_le32(&csw[4]) == 303u &&
+               os_usb_get_le32(&csw[8]) == 0u &&
+               csw[12] == OS_USB_MSC_CSW_STATUS_PASSED);
+    TEST_CHECK(memcmp(&g_blk_hw.backing[10u * MOCK_SECTOR_BYTES],
+                      wr_pat, sizeof(wr_pat)) == 0);
+  }
+
+  /* Call os_platform_reset() WHILE service is running & block media attached!
+   * Verifies strict reverse order: usb_msc_family_reset -> usb_dev -> block.
+   */
+  os_platform_reset();
+  TEST_CHECK(g_blk_hw.close_count >= 1u);
+  TEST_CHECK(os_usb_msc_get_state(msc, &st).code == OS_NOT_FOUND);
+  return 0;
+}
+
+/* =========================================================================
+ * Test 5: Gate 6 Invalid Config Rejection (HS cbw_csw_bytes < 512B)
+ * ========================================================================= */
+
+static int test_gate6_rejects_undersized_hs_cbw_buf(void)
+{
+  uint32_t dtb_len;
+
+  os_platform_reset();
+  dtb_len = build_msc_platform_dtb(true, 64u); /* HS hs_mps=512 but cbw_csw_bytes=64 */
+
+  memset(g_aliases, 0, sizeof(g_aliases));
+  g_aliases[0].alias = "usb_main";
+  g_aliases[0].family = OS_FAMILY_USB_DEV;
+  g_aliases[1].alias = "usb_reader";
+  g_aliases[1].family = OS_FAMILY_USB_MSC;
+  g_aliases[1].optional = true;
+  g_aliases[2].alias = "sdcard";
+  g_aliases[2].family = OS_FAMILY_BLOCK;
+
+  memset(&g_boot_desc, 0, sizeof(g_boot_desc));
+  g_boot_desc.default_dtb = g_dtb_buf;
+  g_boot_desc.default_dtb_size = dtb_len;
+  memcpy(g_boot_desc.expected_fingerprint, k_fp, OS_DTB_FINGERPRINT_BYTES);
+  g_boot_desc.drivers = k_drv_tbl;
+  g_boot_desc.driver_count = 3u;
+  g_boot_desc.families = k_fam_tbl;
+  g_boot_desc.family_count = 3u;
+  g_boot_desc.storage_pools = k_storage_pools;
+  g_boot_desc.storage_pool_count = 3u;
+  g_boot_desc.devices = g_devs;
+  g_boot_desc.device_capacity = 3u;
+  g_boot_desc.config_arena = g_cfg_arena;
+  g_boot_desc.config_arena_bytes = sizeof(g_cfg_arena);
+  g_boot_desc.aliases = g_aliases;
+  g_boot_desc.alias_count = 3u;
+
+  TEST_CHECK(os_platform_boot(g_dtb_buf, dtb_len, &g_boot_desc).code == OS_OK);
+  /* usb_msc0 MUST have failed probe due to undersized cbw_csw_buf! */
+  TEST_CHECK(g_devs[1].state == OS_DEVICE_STATE_FAILED);
+  os_platform_reset();
+  return 0;
+}
+
+/* =========================================================================
+ * Helper for !port->open Empty-Slot BOT Commands (Zero poll_step() calls!)
+ * ========================================================================= */
+
+static bool udc_wait_stall_or_csw(uint32_t timeout_ms)
+{
+  uint32_t waited = 0u;
+  while (waited < timeout_ms)
+    {
+      bool done;
+      irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
+      done = g_udc.in[MSC_EP_IN_NUM].stalled ||
+             g_udc.out[MSC_EP_OUT_NUM].stalled ||
+             (g_udc.in[MSC_EP_IN_NUM].capture_len >= OS_USB_MSC_CSW_LEN &&
+              g_udc.out[MSC_EP_OUT_NUM].armed);
+      spin_unlock_irqrestore(&g_udc.lock, flags);
+      if (done)
+        {
+          return true;
+        }
+      Sleep(1);
+      waited += 1u;
+    }
+  return false;
+}
+
+static bool run_idle_bot_cmd(uint32_t tag,
+                             const uint8_t *cdb,
+                             uint8_t cb_len,
+                             uint32_t h_len,
+                             bool dir_in,
+                             bool fill_cbw_to_mps,
+                             uint8_t *in_data,
+                             uint32_t *out_in_len,
+                             uint32_t *out_residue,
+                             uint8_t *out_status,
+                             bool *out_in_stalled,
+                             bool *out_out_stalled)
+{
+  uint8_t cbw[31];
+  uint32_t cap_len;
+  const uint8_t *csw;
+  bool in_st;
+  bool out_st;
+
+  udc_reset_in_capture();
+  build_cbw(cbw, tag, h_len, dir_in, cdb, cb_len);
+  if (!udc_feed_out(cbw, 31u, fill_cbw_to_mps))
+    {
+      return false;
+    }
+
+  if (!udc_wait_stall_or_csw(1000u))
+    {
+      return false;
+    }
+
+  in_st = g_udc.in[MSC_EP_IN_NUM].stalled;
+  out_st = g_udc.out[MSC_EP_OUT_NUM].stalled;
+  if (out_in_stalled != NULL)
+    {
+      *out_in_stalled = in_st;
+    }
+  if (out_out_stalled != NULL)
+    {
+      *out_out_stalled = out_st;
+    }
+
+  if (in_st)
+    {
+      host_send_clear_halt(MSC_EP_IN_ADDR);
+    }
+  if (out_st)
+    {
+      host_send_clear_halt(MSC_EP_OUT_ADDR);
+    }
+
+  if (!udc_wait_in_capture_len(OS_USB_MSC_CSW_LEN, 1000u))
+    {
+      return false;
+    }
+  if (!udc_wait_out_armed(1000u))
+    {
+      return false;
+    }
+
+  cap_len = g_udc.in[MSC_EP_IN_NUM].capture_len;
+  if (cap_len < OS_USB_MSC_CSW_LEN)
+    {
+      return false;
+    }
+
+  csw = g_udc.in[MSC_EP_IN_NUM].capture + (cap_len - OS_USB_MSC_CSW_LEN);
+  if (os_usb_get_le32(&csw[0]) != OS_USB_MSC_CSW_SIG ||
+      os_usb_get_le32(&csw[4]) != tag)
+    {
+      return false;
+    }
+
+  if (out_residue != NULL)
+    {
+      *out_residue = os_usb_get_le32(&csw[8]);
+    }
+  if (out_status != NULL)
+    {
+      *out_status = csw[12];
+    }
+
+  {
+    uint32_t data_bytes = cap_len - OS_USB_MSC_CSW_LEN;
+    if (out_in_len != NULL)
+      {
+        *out_in_len = data_bytes;
+      }
+    if (in_data != NULL && data_bytes > 0u)
+      {
+        memcpy(in_data, g_udc.in[MSC_EP_IN_NUM].capture, data_bytes);
+      }
+  }
+
+  return true;
+}
+
+static bool query_idle_sense(uint32_t tag,
+                             uint8_t *sk,
+                             uint8_t *asc,
+                             uint8_t *ascq)
+{
+  uint8_t cdb[6] = { OS_USB_SCSI_REQUEST_SENSE, 0u, 0u, 0u, 18u, 0u };
+  uint8_t buf[32];
+  uint32_t in_len = 0u;
+  uint32_t res = 0u;
+  uint8_t st = 0xFFu;
+
+  if (!run_idle_bot_cmd(tag, cdb, 6u, 18u, true, false,
+                        buf, &in_len, &res, &st, NULL, NULL))
+    {
+      return false;
+    }
+  if (st != OS_USB_MSC_CSW_STATUS_PASSED || in_len != 18u || buf[0] != 0x70u)
+    {
+      return false;
+    }
+  *sk = buf[2];
+  *asc = buf[12];
+  *ascq = buf[13];
+  return true;
+}
+
+/* =========================================================================
+ * Test 6: Empty-Slot (!port->open) Full Control-Plane SCSI + BOT Cases
+ * ========================================================================= */
+
+static int test_idle_empty_slot_full_bot_and_scsi(void)
+{
+  os_usb_dev udev = OS_USB_DEV_INVALID;
+  uint32_t in_len = 0u;
+  uint32_t residue = 0u;
+  uint8_t csw_st = 0xFFu;
+  uint8_t sk = 0u, asc = 0u, ascq = 0u;
+  bool in_st = false;
+  bool out_st = false;
+
+  TEST_CHECK(boot_and_enumerate_closed(OS_USB_SPEED_HIGH, true, 512u, &udev));
+  TEST_CHECK(!g_usb_msc_inst.port.open);
+
+  /* 1) INQUIRY with 16-bit alloc_len=256 (cdb[3]=0x01, cdb[4]=0x00) [P2-2] */
+  {
+    uint8_t cdb[6] = { OS_USB_SCSI_INQUIRY, 0u, 0u, 0x01u, 0x00u, 0u };
+    TEST_CHECK(run_idle_bot_cmd(401u, cdb, 6u, 36u, true, true,
+                                g_host_rx_scratch, &in_len, &residue, &csw_st,
+                                &in_st, &out_st));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && !in_st && !out_st &&
+               in_len == 36u && residue == 0u);
+    TEST_CHECK(memcmp(&g_host_rx_scratch[8], "ICS     ", 8u) == 0);
+    TEST_CHECK(memcmp(&g_host_rx_scratch[16], "SD Card Reader  ", 16u) == 0);
+    TEST_CHECK(memcmp(&g_host_rx_scratch[32], "1.00", 4u) == 0);
+  }
+
+  /* 2) TUR -> FAILED + REQUEST_SENSE 02/3A/00 -> second REQUEST_SENSE 00/00/00 */
+  {
+    uint8_t tur[6] = { OS_USB_SCSI_TEST_UNIT_READY, 0u };
+    TEST_CHECK(run_idle_bot_cmd(402u, tur, 6u, 0u, false, true,
+                                NULL, NULL, &residue, &csw_st, NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_FAILED);
+    TEST_CHECK(query_idle_sense(403u, &sk, &asc, &ascq));
+    TEST_CHECK(sk == 0x02u && asc == 0x3Au && ascq == 0x00u);
+    TEST_CHECK(query_idle_sense(404u, &sk, &asc, &ascq));
+    TEST_CHECK(sk == 0x00u && asc == 0x00u && ascq == 0x00u);
+  }
+
+  /* 3) READ_FORMAT_CAPACITIES -> 0x03 (No Media Present), 512B sector */
+  {
+    uint8_t cdb[10] = { OS_USB_SCSI_READ_FORMAT_CAPACITIES, 0u, 0u, 0u, 0u,
+                        0u, 0u, 0u, 12u, 0u };
+    TEST_CHECK(run_idle_bot_cmd(405u, cdb, 10u, 12u, true, false,
+                                g_host_rx_scratch, &in_len, &residue, &csw_st,
+                                NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && in_len == 12u &&
+               residue == 0u && g_host_rx_scratch[3] == 8u &&
+               g_host_rx_scratch[8] == 0x03u &&
+               g_host_rx_scratch[10] == 0x02u && g_host_rx_scratch[11] == 0x00u);
+  }
+
+  /* 4) MODE_SENSE_6 & MODE_SENSE_10 */
+  {
+    uint8_t ms6[6] = { OS_USB_SCSI_MODE_SENSE_6, 0u, 0x3Fu, 0u, 4u, 0u };
+    uint8_t ms10[10] = { OS_USB_SCSI_MODE_SENSE_10, 0u, 0x3Fu, 0u, 0u,
+                         0u, 0u, 0u, 8u, 0u };
+    TEST_CHECK(run_idle_bot_cmd(406u, ms6, 6u, 4u, true, false,
+                                g_host_rx_scratch, &in_len, &residue, &csw_st,
+                                &in_st, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && !in_st &&
+               in_len == 4u && g_host_rx_scratch[0] == 3u);
+
+    TEST_CHECK(run_idle_bot_cmd(407u, ms10, 10u, 8u, true, false,
+                                g_host_rx_scratch, &in_len, &residue, &csw_st,
+                                &in_st, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && !in_st &&
+               in_len == 8u && os_usb_get_be16(&g_host_rx_scratch[0]) == 6u);
+  }
+
+  /* 5) REPORT_LUNS (0xA0) -> 16B single LUN 0 */
+  {
+    uint8_t rl[12] = { OS_USB_SCSI_REPORT_LUNS, 0u, 0u, 0u, 0u, 0u,
+                       0u, 0u, 0u, 16u, 0u, 0u };
+    TEST_CHECK(run_idle_bot_cmd(408u, rl, 12u, 16u, true, false,
+                                g_host_rx_scratch, &in_len, &residue, &csw_st,
+                                &in_st, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && !in_st &&
+               in_len == 16u && residue == 0u &&
+               os_usb_get_be32(&g_host_rx_scratch[0]) == 8u);
+  }
+
+  /* 6) WRITE_10 in empty slot -> Data-Out STALL + ClearHalt + CSW FAILED + 02/3A/00 */
+  {
+    uint8_t wcdb[10] = { OS_USB_SCSI_WRITE_10, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u };
+    in_st = false;
+    out_st = false;
+    TEST_CHECK(run_idle_bot_cmd(409u, wcdb, 10u, 512u, false, false,
+                                NULL, &in_len, &residue, &csw_st,
+                                &in_st, &out_st));
+    TEST_CHECK(!in_st && out_st && csw_st == OS_USB_MSC_CSW_STATUS_FAILED &&
+               residue == 512u);
+    TEST_CHECK(query_idle_sense(410u, &sk, &asc, &ascq));
+    TEST_CHECK(sk == 0x02u && asc == 0x3Au && ascq == 0x00u);
+  }
+
+  /* 7) [P2-1] BOT_RESET while ep_out is stalled MUST NOT prematurely arm CBW
+   *    until host issues CLEAR_FEATURE(HALT, ep_out)!
+   */
+  {
+    uint8_t wcdb[10] = { OS_USB_SCSI_WRITE_10, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u };
+    uint8_t cbw[31];
+    uint8_t inq[6] = { OS_USB_SCSI_INQUIRY, 0u, 0u, 0u, 36u, 0u };
+
+    udc_reset_in_capture();
+    build_cbw(cbw, 411u, 512u, false, wcdb, 10u);
+    TEST_CHECK(udc_feed_out(cbw, 31u, false));
+    TEST_CHECK(udc_wait_stall_or_csw(1000u));
+    TEST_CHECK(g_udc.out[MSC_EP_OUT_NUM].stalled && !g_udc.out[MSC_EP_OUT_NUM].armed);
+
+    host_send_bot_reset();
+    TEST_CHECK(!g_udc.out[MSC_EP_OUT_NUM].armed);
+    host_send_clear_halt(MSC_EP_OUT_ADDR);
+    TEST_CHECK(!g_udc.out[MSC_EP_OUT_NUM].stalled);
+    TEST_CHECK(udc_wait_out_armed(500u));
+
+    TEST_CHECK(run_idle_bot_cmd(412u, inq, 6u, 36u, true, false,
+                                g_host_rx_scratch, &in_len, &residue, &csw_st,
+                                NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && in_len == 36u);
+  }
+
+  /* 8) Invalid CBW in empty slot -> dual STALL + BOT_RESET + dual ClearHalt */
+  {
+    uint8_t bad_cbw[31];
+    uint8_t inq[6] = { OS_USB_SCSI_INQUIRY, 0u, 0u, 0u, 36u, 0u };
+
+    memset(bad_cbw, 0xAA, sizeof(bad_cbw));
+    TEST_CHECK(udc_feed_out(bad_cbw, 31u, false));
+    TEST_CHECK(g_udc.in[MSC_EP_IN_NUM].stalled &&
+               g_udc.out[MSC_EP_OUT_NUM].stalled);
+
+    /* Premature ClearHalt before BOT_RESET must stay stalled */
+    host_send_clear_halt(MSC_EP_IN_ADDR);
+    TEST_CHECK(g_udc.in[MSC_EP_IN_NUM].stalled);
+
+    host_send_bot_reset();
+    host_send_clear_halt(MSC_EP_IN_ADDR);
+    host_send_clear_halt(MSC_EP_OUT_ADDR);
+    TEST_CHECK(!g_udc.in[MSC_EP_IN_NUM].stalled &&
+               !g_udc.out[MSC_EP_OUT_NUM].stalled);
+    TEST_CHECK(udc_wait_out_armed(500u));
+
+    TEST_CHECK(run_idle_bot_cmd(413u, inq, 6u, 36u, true, false,
+                                g_host_rx_scratch, &in_len, &residue, &csw_st,
+                                NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && in_len == 36u);
+  }
+
+  /* 9) Case 5 (Hi > Di): INQUIRY with h_len=256, alloc_len=256 -> 36B + residue=220 */
+  {
+    uint8_t cdb[6] = { OS_USB_SCSI_INQUIRY, 0u, 0u, 0x01u, 0x00u, 0u };
+    in_st = false;
+    TEST_CHECK(run_idle_bot_cmd(414u, cdb, 6u, 256u, true, false,
+                                g_host_rx_scratch, &in_len, &residue, &csw_st,
+                                &in_st, NULL));
+    TEST_CHECK(!in_st && csw_st == OS_USB_MSC_CSW_STATUS_PASSED &&
+               in_len == 36u && residue == 220u);
+  }
+
+  /* 10) Case 7 (Hi < Di) [P1-3]: INQUIRY alloc_len=36, h_len=16 -> STALL IN + PHASE_ERROR */
+  {
+    uint8_t cdb[6] = { OS_USB_SCSI_INQUIRY, 0u, 0u, 0u, 36u, 0u };
+    in_st = false;
+    TEST_CHECK(run_idle_bot_cmd(415u, cdb, 6u, 16u, true, false,
+                                g_host_rx_scratch, &in_len, &residue, &csw_st,
+                                &in_st, NULL));
+    TEST_CHECK(in_st && csw_st == OS_USB_MSC_CSW_STATUS_PHASE_ERROR &&
+               in_len == 0u && residue == 16u);
+
+    /* Verify BOT state machine stays completely healthy afterwards */
+    TEST_CHECK(run_idle_bot_cmd(416u, cdb, 6u, 36u, true, false,
+                                g_host_rx_scratch, &in_len, &residue, &csw_st,
+                                &in_st, NULL));
+    TEST_CHECK(!in_st && csw_st == OS_USB_MSC_CSW_STATUS_PASSED && in_len == 36u);
+  }
+
+  TEST_CHECK(os_usb_dev_close(udev).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+/* =========================================================================
+ * Test 7: 100 Empty-Slot TURs (Zero bot_sem Leak) + Open Handoff + REPORT_LUNS
+ * ========================================================================= */
+
+static int test_idle_100_turs_open_handoff_and_report_luns(void)
+{
+  static const os_usb_msc_alias k_msc = { "usb_reader", false };
+  static const os_block_alias k_sd = { "sdcard", false };
+  os_usb_dev udev = OS_USB_DEV_INVALID;
+  os_usb_msc msc = OS_USB_MSC_INVALID;
+  os_usb_msc_state st;
+  uint8_t tur[6] = { OS_USB_SCSI_TEST_UNIT_READY, 0u };
+  uint32_t in_len = 0u;
+  uint32_t residue = 0u;
+  uint8_t csw_st = 0xFFu;
+  uint8_t sk = 0u, asc = 0u, ascq = 0u;
+  uint32_t i;
+
+  TEST_CHECK(boot_and_enumerate_closed(OS_USB_SPEED_HIGH, true, 512u, &udev));
+
+  /* 1) High-frequency 100 empty-slot TURs: must never leak bot_sem tokens */
+  for (i = 0u; i < 100u; i++)
+    {
+      TEST_CHECK(run_idle_bot_cmd(500u + i, tur, 6u, 0u, false, false,
+                                  NULL, NULL, &residue, &csw_st, NULL, NULL));
+      TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_FAILED);
+    }
+
+  /* 2) [P1-1] Hold CSW IN completion in flight: os_usb_msc_open() must wait 50ms
+   *    and return OS_BUSY without stealing port->open!
+   */
+  {
+    uint8_t cbw[31];
+    os_result open_res;
+
+    udc_reset_in_capture();
+    udc_set_tx_hold(true);
+    build_cbw(cbw, 600u, 0u, false, tur, 6u);
+    TEST_CHECK(udc_feed_out(cbw, 31u, false));
+
+    open_res = os_usb_msc_open(&k_msc, &msc);
+    TEST_CHECK(open_res.code == OS_BUSY && msc.v == 0u);
+    TEST_CHECK(!g_usb_msc_inst.port.open);
+
+    udc_set_tx_hold(false);
+    TEST_CHECK(udc_wait_in_capture_len(OS_USB_MSC_CSW_LEN, 1000u));
+    TEST_CHECK(udc_wait_out_armed(1000u));
+  }
+
+  /* 3) Now open() succeeds immediately (< 30ms) and poll_step(IMMEDIATE) times out cleanly */
+  {
+    ULONGLONG t0 = GetTickCount64();
+    TEST_CHECK(os_usb_msc_open(&k_msc, &msc).code == OS_OK);
+    TEST_CHECK((GetTickCount64() - t0) < 30u);
+    TEST_CHECK(os_usb_msc_poll_step(msc, OS_DEADLINE_IMMEDIATE).code == OS_TIMEOUT);
+    TEST_CHECK(os_usb_msc_get_state(msc, &st).code == OS_OK);
+    TEST_CHECK(st.cmd_count == 101u && st.error_count == 101u);
+  }
+
+  /* 4) Attach media -> verify Unit Attention 06/28/00 & open-mode REPORT_LUNS */
+  g_blk_hw.present = true;
+  g_blk_hw.read_only = false;
+  g_blk_hw.virtual_sectors = MOCK_BACKING_SECTORS;
+  TEST_CHECK(os_usb_msc_attach_media(msc, &k_sd, false).code == OS_OK);
+
+  TEST_CHECK(run_bot_cmd(msc, 601u, tur, 6u, 0u, false, NULL, 0u, false,
+                         NULL, NULL, &residue, &csw_st, NULL, NULL));
+  TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_FAILED);
+  TEST_CHECK(query_sense(msc, 602u, &sk, &asc, &ascq));
+  TEST_CHECK(sk == 0x06u && asc == 0x28u && ascq == 0x00u);
+
+  TEST_CHECK(run_bot_cmd(msc, 603u, tur, 6u, 0u, false, NULL, 0u, false,
+                         NULL, NULL, &residue, &csw_st, NULL, NULL));
+  TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED);
+
+  /* Open-mode REPORT_LUNS & 16-bit INQUIRY alloc_len match idle behavior */
+  {
+    uint8_t rl[12] = { OS_USB_SCSI_REPORT_LUNS, 0u, 0u, 0u, 0u, 0u,
+                       0u, 0u, 0u, 16u, 0u, 0u };
+    uint8_t inq[6] = { OS_USB_SCSI_INQUIRY, 0u, 0u, 0x01u, 0x00u, 0u };
+
+    TEST_CHECK(run_bot_cmd(msc, 604u, rl, 12u, 16u, true, NULL, 0u, false,
+                           g_host_rx_scratch, &in_len, &residue, &csw_st,
+                           NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && in_len == 16u &&
+               residue == 0u && os_usb_get_be32(&g_host_rx_scratch[0]) == 8u);
+
+    TEST_CHECK(run_bot_cmd(msc, 605u, inq, 6u, 36u, true, NULL, 0u, false,
+                           g_host_rx_scratch, &in_len, &residue, &csw_st,
+                           NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && in_len == 36u &&
+               residue == 0u);
+  }
+
+  TEST_CHECK(os_usb_msc_close(msc, OS_DEADLINE_MS(500u)).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(udev).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+/* =========================================================================
+ * Test 8: close() Tail cbw_ready Flush + Mid-Stage Cancel -> NEED_RESET Recovery
+ * ========================================================================= */
+
+typedef struct poll_worker_ctx
+{
+  os_usb_msc msc;
+  os_result  res;
+} poll_worker_ctx;
+
+static DWORD WINAPI poll_step_worker(LPVOID arg)
+{
+  poll_worker_ctx *p = (poll_worker_ctx *)arg;
+  p->res = os_usb_msc_poll_step(p->msc, OS_DEADLINE_MS(5000u));
+  return 0u;
+}
+
+static int test_close_tail_cbw_flush_and_midstage_need_reset(void)
+{
+  static const os_usb_msc_alias k_msc = { "usb_reader", false };
+  static const os_block_alias k_sd = { "sdcard", false };
+  os_usb_dev udev = OS_USB_DEV_INVALID;
+  os_usb_msc msc = OS_USB_MSC_INVALID;
+  uint8_t cbw[31];
+  uint32_t in_len = 0u;
+  uint32_t residue = 0u;
+  uint8_t csw_st = 0xFFu;
+
+  TEST_CHECK(boot_and_enumerate(OS_USB_SPEED_HIGH, true, 512u, &udev, &msc));
+
+  /* Part A: Feed an INQUIRY CBW while open (cbw_ready=true), then close()
+   * WITHOUT calling poll_step(). close() MUST flush it via empty-slot responder!
+   */
+  {
+    uint8_t inq[6] = { OS_USB_SCSI_INQUIRY, 0u, 0u, 0u, 36u, 0u };
+    const uint8_t *csw;
+
+    udc_reset_in_capture();
+    build_cbw(cbw, 701u, 36u, true, inq, 6u);
+    TEST_CHECK(udc_feed_out(cbw, 31u, true));
+    TEST_CHECK(g_usb_msc_inst.port.cbw_ready);
+
+    TEST_CHECK(os_usb_msc_close(msc, OS_DEADLINE_MS(1000u)).code == OS_OK);
+    TEST_CHECK(!g_usb_msc_inst.port.open && !g_usb_msc_inst.port.closing);
+
+    TEST_CHECK(udc_wait_in_capture_len(36u + OS_USB_MSC_CSW_LEN, 1000u));
+    TEST_CHECK(udc_wait_out_armed(1000u));
+    csw = g_udc.in[MSC_EP_IN_NUM].capture + 36u;
+    TEST_CHECK(os_usb_get_le32(&csw[0]) == OS_USB_MSC_CSW_SIG &&
+               os_usb_get_le32(&csw[4]) == 701u &&
+               os_usb_get_le32(&csw[8]) == 0u &&
+               csw[12] == OS_USB_MSC_CSW_STATUS_PASSED);
+
+    /* Follow-up idle INQUIRY works seamlessly */
+    TEST_CHECK(run_idle_bot_cmd(702u, inq, 6u, 36u, true, false,
+                                g_host_rx_scratch, &in_len, &residue, &csw_st,
+                                NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && in_len == 36u);
+  }
+
+  /* Part B: Re-open, attach media, start a WRITE_10 that blocks in
+   * MSC_BOT_DATA_OUT, then close() -> poll_step returns OS_CANCELLED,
+   * close() aborts IN/OUT and enters MSC_BOT_NEED_RESET (dual STALL) ->
+   * BOT_RESET + dual ClearHalt recovers cleanly!
+   */
+  TEST_CHECK(os_usb_msc_open(&k_msc, &msc).code == OS_OK);
+  g_blk_hw.present = true;
+  g_blk_hw.read_only = false;
+  g_blk_hw.virtual_sectors = MOCK_BACKING_SECTORS;
+  TEST_CHECK(os_usb_msc_attach_media(msc, &k_sd, false).code == OS_OK);
+
+  /* Consume Unit Attention */
+  {
+    uint8_t tur[6] = { OS_USB_SCSI_TEST_UNIT_READY, 0u };
+    TEST_CHECK(run_bot_cmd(msc, 703u, tur, 6u, 0u, false, NULL, 0u, false,
+                           NULL, NULL, &residue, &csw_st, NULL, NULL));
+  }
+
+  {
+    uint8_t wcdb[10] = { OS_USB_SCSI_WRITE_10, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u };
+    uint8_t inq[6] = { OS_USB_SCSI_INQUIRY, 0u, 0u, 0u, 36u, 0u };
+    poll_worker_ctx pw;
+    HANDLE th;
+    uint32_t waited = 0u;
+
+    udc_reset_in_capture();
+    build_cbw(cbw, 704u, 512u, false, wcdb, 10u);
+    TEST_CHECK(udc_feed_out(cbw, 31u, false));
+
+    memset(&pw, 0, sizeof(pw));
+    pw.msc = msc;
+    th = CreateThread(NULL, 0, poll_step_worker, &pw, 0, NULL);
+    TEST_CHECK(th != NULL);
+
+    /* Wait until poll_step arms Bulk OUT for the 512B WRITE_10 data phase */
+    while (waited < 1000u)
+      {
+        bool in_data_out;
+        irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
+        in_data_out = g_udc.out[MSC_EP_OUT_NUM].armed &&
+                      g_udc.out[MSC_EP_OUT_NUM].max_len == 512u &&
+                      g_udc.out[MSC_EP_OUT_NUM].buf == g_msc_io_buf;
+        spin_unlock_irqrestore(&g_udc.lock, flags);
+        if (in_data_out)
+          {
+            break;
+          }
+        Sleep(1);
+        waited += 1u;
+      }
+    TEST_CHECK(waited < 1000u);
+
+    /* Close while mid-transaction -> cancels poll_step & enters NEED_RESET */
+    TEST_CHECK(os_usb_msc_close(msc, OS_DEADLINE_MS(1000u)).code == OS_OK);
+    TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    TEST_CHECK(pw.res.code == OS_CANCELLED);
+
+    /* Both Bulk IN and Bulk OUT MUST be stalled (MSC_BOT_NEED_RESET) */
+    TEST_CHECK(g_udc.in[MSC_EP_IN_NUM].stalled &&
+               g_udc.out[MSC_EP_OUT_NUM].stalled);
+
+    /* Premature ClearHalt before BOT_RESET must stay stalled */
+    host_send_clear_halt(MSC_EP_IN_ADDR);
+    TEST_CHECK(g_udc.in[MSC_EP_IN_NUM].stalled);
+
+    /* Standard BOT Reset Recovery restores normal empty-slot operation */
+    host_send_bot_reset();
+    host_send_clear_halt(MSC_EP_IN_ADDR);
+    host_send_clear_halt(MSC_EP_OUT_ADDR);
+    TEST_CHECK(!g_udc.in[MSC_EP_IN_NUM].stalled &&
+               !g_udc.out[MSC_EP_OUT_NUM].stalled);
+    TEST_CHECK(udc_wait_out_armed(500u));
+
+    TEST_CHECK(run_idle_bot_cmd(705u, inq, 6u, 36u, true, false,
+                                g_host_rx_scratch, &in_len, &residue, &csw_st,
+                                NULL, NULL));
+    TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && in_len == 36u);
+  }
+
+  TEST_CHECK(os_usb_dev_close(udev).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+int main(void)
+{
+  /* Run complete 13-command SCSI suite at BOTH FS (64B) AND HS (512B)! */
+  if (run_scsi_suite_for_speed(OS_USB_SPEED_FULL, false) != 0)
+    {
+      return 1;
+    }
+  if (run_scsi_suite_for_speed(OS_USB_SPEED_HIGH, true) != 0)
+    {
+      return 1;
+    }
+  if (test_hotswap_1g_to_2g_and_eject_events() != 0)
+    {
+      return 1;
+    }
+  if (test_bot_13_cases_and_reset_recovery() != 0)
+    {
+      return 1;
+    }
+  if (test_managed_service_and_reverse_platform_reset() != 0)
+    {
+      return 1;
+    }
+  if (test_gate6_rejects_undersized_hs_cbw_buf() != 0)
+    {
+      return 1;
+    }
+  if (test_idle_empty_slot_full_bot_and_scsi() != 0)
+    {
+      return 1;
+    }
+  if (test_idle_100_turs_open_handoff_and_report_luns() != 0)
+    {
+      return 1;
+    }
+  if (test_close_tail_cbw_flush_and_midstage_need_reset() != 0)
+    {
+      return 1;
+    }
+
+  printf("test_usb_msc: PASS (FS 64B + HS 512B + 13 SCSI + 1G->2G HotSwap + "
+         "Eject + BOT 13 Cases + Reverse Reset + Idle Empty-Slot + "
+         "100xTUR Open Handoff + Close Flush/NeedReset)\n");
+  return 0;
+}

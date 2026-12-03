@@ -134,6 +134,12 @@ public static class FirmwareFingerprintEmitter
                     foreach (var item in arr.Items)
                         AppendCValue(item);
                     break;
+                case CBytes bytes:
+                    AppendU32(8u);
+                    AppendU32(bytes.ResolvedMaxBytes);
+                    AppendU32(checked((uint)bytes.Data.Length));
+                    sha.AppendData(bytes.Data);
+                    break;
                 default:
                     AppendU32(99u);
                     AppendStr(val.GetType().Name);
@@ -277,7 +283,8 @@ public static class FirmwareFingerprintEmitter
 
         uint deviceCapacity = EmitterHelpers.ComputeFirmwareDeviceCapacity(mainPlatform, GetCap);
         uint resourceCapacity = EmitterHelpers.ComputeFirmwareResourceCapacity(mainPlatform, deviceCapacity);
-        uint configArenaBytes = EmitterHelpers.ComputeFirmwareConfigArenaBytes(mainPlatform, deviceCapacity, resourceCapacity);
+        uint configArenaBytes = EmitterHelpers.ComputeFirmwareConfigArenaBytes(
+            mainPlatform, deviceCapacity, resourceCapacity, GetCap);
         AppendStr("fw_pools_v1");
         AppendU32(deviceCapacity);
         AppendU32(resourceCapacity);

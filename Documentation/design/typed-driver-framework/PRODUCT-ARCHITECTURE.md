@@ -173,6 +173,7 @@ flowchart TB
 | 命名空间守卫 | `fs/inode/fs_typed_namespace.*` 及 `fs_inodereserve.c` 中的一处调用 | 禁止 VFS 在 `/dev/typed` 下注册节点 |
 | 控制台注册 | `drivers/drivers_initialize.c` 中的一处调用 | 注册 `/dev/console` 适配器 |
 | VFS 块设备桥接 | `drivers/typed/block/block_vfs.c` 调用上游既有 `register_blockdriver` / `unregister_blockdriver` | 将配置了非空 `vfs_path`（如 `/dev/sd0`）的 `OS_FAMILY_BLOCK` 设备桥接至标准文件系统（如 `fs/fat`），`nuttx/fs/` 自身保持零改动 |
+| USB 虚拟网卡桥接 | `drivers/typed/usb/usb_net_netdev.c` 调用上游既有 `netdev_lower_register` / `netdev_lower_unregister` / `netdev_lower_carrier_on` / `netdev_lower_carrier_off` / `netdev_lower_rxready` / `netdev_lower_txdone` | 将 `OS_FAMILY_USB_NET`（CDC-NCM 虚拟网卡，如 `usb0`）接入标准 POSIX Socket / TCP/IP 协议栈，对上游 `nuttx/net/` 与 `nuttx/drivers/net/` 均保持零行改动，不暴露字符设备或 `ioctl` |
 | 芯片启动 | 芯片包中的 `__start()` | 上游公共 ARMv7-M 向量表与 `start()` 保持不变 |
 
 ---

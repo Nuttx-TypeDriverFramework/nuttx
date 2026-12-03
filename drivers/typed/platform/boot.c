@@ -19,6 +19,11 @@
 #ifdef CONFIG_OS_UART
 #  include <nuttx/typed/backend/uart.h>
 #endif
+#if defined(CONFIG_OS_USB_DEV) || defined(CONFIG_OS_USB_SERIAL) || \
+    defined(CONFIG_OS_USB_BULK) || defined(CONFIG_OS_USB_MSC) || \
+    defined(CONFIG_OS_USB_NET)
+#  include <nuttx/typed/backend/usb_dev.h>
+#endif
 #include <stdio.h>
 #include <string.h>
 
@@ -178,7 +183,8 @@ static bool is_session_parked_family(os_family_kind family)
   return family == OS_FAMILY_UART ||
          family == OS_FAMILY_SPI ||
          family == OS_FAMILY_I2C ||
-         family == OS_FAMILY_BLOCK;
+         family == OS_FAMILY_BLOCK ||
+         family == OS_FAMILY_USB_DEV;
 }
 
 void os_platform_note_boot_flags(uint32_t flags)
@@ -1037,6 +1043,21 @@ static void teardown_active_boot_resources(void)
 
   os_platform_release_console_boot_clock();
 
+#ifdef CONFIG_OS_USB_NET
+  os_usb_net_family_reset();
+#endif
+#ifdef CONFIG_OS_USB_MSC
+  os_usb_msc_family_reset();
+#endif
+#ifdef CONFIG_OS_USB_BULK
+  os_usb_bulk_family_reset();
+#endif
+#ifdef CONFIG_OS_USB_SERIAL
+  os_usb_serial_family_reset();
+#endif
+#ifdef CONFIG_OS_USB_DEV
+  os_usb_dev_family_reset();
+#endif
 #ifdef CONFIG_OS_BLOCK
   os_block_family_reset();
 #endif

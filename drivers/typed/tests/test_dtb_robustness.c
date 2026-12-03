@@ -12,6 +12,7 @@
 #include <nuttx/typed/provider.h>
 #include <nuttx/typed/types.h>
 #include <nuttx/typed/uart.h>
+#include <nuttx/typed/usb_spec.h>
 
 #include <assert.h>
 #include <stdbool.h>
@@ -1646,6 +1647,339 @@ static os_result mock_board_late_hook(void)
   return OS_RESULT_OK;
 }
 
+/* =========================================================================
+ * Batch 1 tests: <nuttx/typed/usb_spec.h>, OS_DTB_FIELD_BYTES,
+ *                OS_DTB_MAX_FAMILIES=32, and USB family name mapping
+ * ========================================================================= */
+
+struct mock_bytes_hw_cfg
+{
+  os_dtb_bytes desc;
+  os_dtb_bytes ext;
+};
+
+static struct mock_bytes_hw_cfg g_captured_bytes_cfg;
+
+static os_result probe_bytes_drv(const os_device_desc *dev,
+                                 const struct mock_bytes_hw_cfg *cfg)
+{
+  (void)dev;
+  g_captured_bytes_cfg = *cfg;
+  return OS_RESULT_OK;
+}
+OS_DRIVER(g_mock_bytes_drv, struct mock_bytes_hw_cfg, probe_bytes_drv);
+
+static const os_dtb_field_desc g_bytes_hw_fields[] =
+{
+  {
+    "desc", OS_DTB_FIELD_BYTES,
+    offsetof(struct mock_bytes_hw_cfg, desc), sizeof(os_dtb_bytes),
+    NULL, 0u, 0u, 18u
+  },
+  {
+    "ext", OS_DTB_FIELD_BYTES,
+    offsetof(struct mock_bytes_hw_cfg, ext), sizeof(os_dtb_bytes),
+    NULL, 0u, 0u, 0u
+  }
+};
+
+typedef struct big_fdt_buf
+{
+  uint8_t sblk[24576];
+  size_t slen;
+  uint8_t str[1024];
+  size_t str_len;
+  uint32_t crc_sblk_off;
+} big_fdt_buf;
+
+static big_fdt_buf g_big_fb;
+static uint8_t g_big_dtb[26624];
+static _Alignas(8) uint8_t g_big_arena[24576];
+static os_device_desc g_big_devs[4];
+static os_resource g_big_res[4];
+static uint8_t g_big_payload[16385];
+
+static void bfb_w32(big_fdt_buf *fb, uint32_t v)
+{
+  write_be32(fb->sblk + fb->slen, v);
+  fb->slen += 4u;
+}
+
+static uint32_t bfb_str_off(big_fdt_buf *fb, const char *s)
+{
+  size_t off = 0u;
+  size_t nlen = strlen(s) + 1u;
+  while (off < fb->str_len)
+    {
+      const char *cur = (const char *)(fb->str + off);
+      if (strcmp(cur, s) == 0)
+        {
+          return (uint32_t)off;
+        }
+      off += strlen(cur) + 1u;
+    }
+  memcpy(fb->str + fb->str_len, s, nlen);
+  off = fb->str_len;
+  fb->str_len += nlen;
+  return (uint32_t)off;
+}
+
+static void bfb_begin(big_fdt_buf *fb, const char *name)
+{
+  size_t nlen = strlen(name) + 1u;
+  bfb_w32(fb, FDT_BEGIN_NODE);
+  memcpy(fb->sblk + fb->slen, name, nlen);
+  fb->slen += nlen;
+  while ((fb->slen & 3u) != 0u)
+    {
+      fb->sblk[fb->slen++] = 0u;
+    }
+}
+
+static void bfb_end(big_fdt_buf *fb)
+{
+  bfb_w32(fb, FDT_END_NODE);
+}
+
+static void bfb_prop_bytes(big_fdt_buf *fb, const char *name,
+                           const uint8_t *data, size_t len)
+{
+  uint32_t noff = bfb_str_off(fb, name);
+  bfb_w32(fb, FDT_PROP);
+  bfb_w32(fb, (uint32_t)len);
+  bfb_w32(fb, noff);
+  if (len > 0u)
+    {
+      memcpy(fb->sblk + fb->slen, data, len);
+      fb->slen += len;
+    }
+  while ((fb->slen & 3u) != 0u)
+    {
+      fb->sblk[fb->slen++] = 0u;
+    }
+}
+
+static void bfb_prop_u32(big_fdt_buf *fb, const char *name, uint32_t v)
+{
+  uint32_t noff = bfb_str_off(fb, name);
+  bfb_w32(fb, FDT_PROP);
+  bfb_w32(fb, 4u);
+  bfb_w32(fb, noff);
+  bfb_w32(fb, v);
+}
+
+static void bfb_prop_str(big_fdt_buf *fb, const char *name, const char *s)
+{
+  bfb_prop_bytes(fb, name, (const uint8_t *)s, strlen(s) + 1u);
+}
+
+static uint32_t build_bytes_test_dtb(const char *family_name,
+                                     const uint8_t *desc_data, size_t desc_len,
+                                     const uint8_t *ext_data, size_t ext_len)
+{
+  uint32_t rsv_off = 40u;
+  uint32_t struct_off = 56u;
+  uint32_t strings_off;
+  uint32_t fdt_size;
+  uint32_t crc_off;
+
+  memset(&g_big_fb, 0, sizeof(g_big_fb));
+  bfb_begin(&g_big_fb, "");
+  bfb_prop_u32(&g_big_fb, "format-version", OS_DTB_FORMAT_VERSION);
+  g_big_fb.crc_sblk_off = (uint32_t)(g_big_fb.slen + 12u);
+  bfb_prop_u32(&g_big_fb, "crc32", 0u);
+  bfb_prop_bytes(&g_big_fb, "firmware-fingerprint", k_test_fp, OS_DTB_FINGERPRINT_BYTES);
+  bfb_prop_str(&g_big_fb, "board", "bytes-test-board");
+
+  bfb_begin(&g_big_fb, "chosen");
+  bfb_end(&g_big_fb);
+
+  bfb_begin(&g_big_fb, "aliases");
+  bfb_end(&g_big_fb);
+
+  bfb_begin(&g_big_fb, "providers");
+  bfb_prop_u32(&g_big_fb, "count", 0u);
+  bfb_end(&g_big_fb);
+
+  bfb_begin(&g_big_fb, "devices");
+  bfb_prop_u32(&g_big_fb, "count", 1u);
+
+  bfb_begin(&g_big_fb, "usb0");
+  bfb_prop_u32(&g_big_fb, "phandle", 1u);
+  bfb_prop_str(&g_big_fb, "compatible", "test,bytes");
+  bfb_prop_str(&g_big_fb, "family", family_name);
+  bfb_prop_u32(&g_big_fb, "init-level", OS_INIT_LEVEL_BUS);
+
+  bfb_begin(&g_big_fb, "resources");
+  bfb_prop_u32(&g_big_fb, "count", 0u);
+  bfb_end(&g_big_fb);
+
+  bfb_prop_bytes(&g_big_fb, "family-config", NULL, 0u);
+
+  bfb_begin(&g_big_fb, "hw-config");
+  bfb_prop_bytes(&g_big_fb, "desc", desc_data, desc_len);
+  bfb_prop_bytes(&g_big_fb, "ext", ext_data, ext_len);
+  bfb_end(&g_big_fb);
+
+  bfb_end(&g_big_fb); /* usb0 */
+  bfb_end(&g_big_fb); /* devices */
+  bfb_end(&g_big_fb); /* root */
+  bfb_w32(&g_big_fb, FDT_END);
+
+  strings_off = struct_off + (uint32_t)g_big_fb.slen;
+  fdt_size = strings_off + (uint32_t)g_big_fb.str_len;
+  crc_off = struct_off + g_big_fb.crc_sblk_off;
+  if (fdt_size > sizeof(g_big_dtb))
+    {
+      return 0u;
+    }
+
+  memset(g_big_dtb, 0, fdt_size);
+  write_be32(g_big_dtb + 0x00u, FDT_MAGIC);
+  write_be32(g_big_dtb + 0x04u, fdt_size);
+  write_be32(g_big_dtb + 0x08u, struct_off);
+  write_be32(g_big_dtb + 0x0Cu, strings_off);
+  write_be32(g_big_dtb + 0x10u, rsv_off);
+  write_be32(g_big_dtb + 0x14u, 17u);
+  write_be32(g_big_dtb + 0x18u, 16u);
+  write_be32(g_big_dtb + 0x1Cu, 0u);
+  write_be32(g_big_dtb + 0x20u, (uint32_t)g_big_fb.str_len);
+  write_be32(g_big_dtb + 0x24u, (uint32_t)g_big_fb.slen);
+  memcpy(g_big_dtb + struct_off, g_big_fb.sblk, g_big_fb.slen);
+  memcpy(g_big_dtb + strings_off, g_big_fb.str, g_big_fb.str_len);
+  write_be32(g_big_dtb + crc_off, crc32_ieee_slot(g_big_dtb, fdt_size, crc_off));
+  return fdt_size;
+}
+
+static int test_dtb_bytes_and_families_capacity(void)
+{
+  static const os_driver_entry bytes_drvs[] =
+  {
+    { "test,bytes", &g_mock_bytes_drv, g_bytes_hw_fields, 2u }
+  };
+  static os_family_entry fam33[33];
+  static const char *const usb_fam_names[5] =
+  {
+    "usb_dev", "usb_serial", "usb_bulk", "usb_msc", "usb_net"
+  };
+  static const os_family_kind usb_fam_kinds[5] =
+  {
+    OS_FAMILY_USB_DEV, OS_FAMILY_USB_SERIAL, OS_FAMILY_USB_BULK,
+    OS_FAMILY_USB_MSC, OS_FAMILY_USB_NET
+  };
+  const uint8_t sample_desc[18] =
+  {
+    0x12u, 0x01u, 0x01u, 0x02u, 0xEFu, 0x02u, 0x01u, 0x40u,
+    0x09u, 0x12u, 0x30u, 0x72u, 0x00u, 0x01u, 0x01u, 0x02u,
+    0x03u, 0x01u
+  };
+  const uint8_t raw_setup[8] =
+  {
+    0x80u, 0x06u, 0x00u, 0x01u, 0x00u, 0x00u, 0x12u, 0x00u
+  };
+  os_usb_setup_packet setup;
+  uint8_t endian_buf[4];
+  os_platform_boot_desc bd;
+  uint32_t dtb_len;
+  uint32_t i;
+
+  /* 1. Verify usb_spec.h, types.h, platform.h constants & helpers */
+  TEST_CHECK(OS_DISCONNECTED == 22u);
+  TEST_CHECK(OS_FAMILY_USB_DEV == 6u && OS_FAMILY_USB_NET == 10u);
+  TEST_CHECK(OS_DTB_FIELD_BYTES == 19u);
+  TEST_CHECK(sizeof(os_usb_setup_packet) == 8u);
+  os_usb_parse_setup(raw_setup, &setup);
+  TEST_CHECK(setup.bm_request_type == 0x80u &&
+             setup.b_request == OS_USB_REQ_GET_DESCRIPTOR &&
+             setup.w_value == 0x0100u &&
+             setup.w_index == 0u &&
+             setup.w_length == 18u);
+  os_usb_put_le32(endian_buf, OS_USB_MSC_CBW_SIG);
+  TEST_CHECK(os_usb_get_le32(endian_buf) == OS_USB_MSC_CBW_SIG);
+  os_usb_put_be32(endian_buf, UINT32_C(0x12345678));
+  TEST_CHECK(os_usb_get_be32(endian_buf) == UINT32_C(0x12345678));
+  TEST_CHECK(os_usb_ep_num(os_usb_ep_addr_in(3u)) == 3u &&
+             os_usb_ep_is_in(os_usb_ep_addr_in(3u)) &&
+             !os_usb_ep_is_in(os_usb_ep_addr_out(3u)));
+
+  /* Prepare 33 family entries (first 5 are the 5 USB families, rest are valid kinds) */
+  memset(fam33, 0, sizeof(fam33));
+  for (i = 0u; i < 5u; i++)
+    {
+      fam33[i].family = usb_fam_kinds[i];
+      fam33[i].family_config_align = 1u;
+    }
+  for (i = 5u; i < 33u; i++)
+    {
+      fam33[i].family = OS_FAMILY_SPI;
+      fam33[i].family_config_align = 1u;
+    }
+
+  memset(&bd, 0, sizeof(bd));
+  bd.drivers = bytes_drvs;
+  bd.driver_count = 1u;
+  bd.families = fam33;
+  bd.family_count = 32u; /* Exact OS_DTB_MAX_FAMILIES = 32 */
+  bd.devices = g_big_devs;
+  bd.device_capacity = 4u;
+  bd.resource_pool = g_big_res;
+  bd.resource_capacity = 4u;
+  bd.config_arena = g_big_arena;
+  bd.config_arena_bytes = sizeof(g_big_arena);
+  memcpy(bd.expected_fingerprint, k_test_fp, OS_DTB_FINGERPRINT_BYTES);
+
+  /* 2. Normal 18B CBytes + empty 0B CBytes + 32 families capacity + all 5 USB family names */
+  for (i = 0u; i < 5u; i++)
+    {
+      memset(&g_captured_bytes_cfg, 0, sizeof(g_captured_bytes_cfg));
+      dtb_len = build_bytes_test_dtb(usb_fam_names[i], sample_desc, sizeof(sample_desc), NULL, 0u);
+      TEST_CHECK(dtb_len > 0u);
+      TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_OK);
+      TEST_CHECK(g_captured_bytes_cfg.desc.len == sizeof(sample_desc));
+      TEST_CHECK(g_captured_bytes_cfg.desc.data != NULL);
+      TEST_CHECK(((uintptr_t)g_captured_bytes_cfg.desc.data & 3u) == 0u);
+      TEST_CHECK(memcmp(g_captured_bytes_cfg.desc.data, sample_desc, sizeof(sample_desc)) == 0);
+      TEST_CHECK(g_captured_bytes_cfg.ext.data == NULL && g_captured_bytes_cfg.ext.len == 0u);
+      TEST_CHECK(os_platform_find_by_name("usb0") != NULL &&
+                 os_platform_find_by_name("usb0")->family == usb_fam_kinds[i]);
+    }
+
+  /* 3. Negative: 33 families (> OS_DTB_MAX_FAMILIES=32) must be rejected */
+  bd.family_count = 33u;
+  dtb_len = build_bytes_test_dtb("usb_dev", sample_desc, sizeof(sample_desc), NULL, 0u);
+  TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_INVALID_ARGUMENT);
+  bd.family_count = 32u;
+
+  /* 4. Negative: exceeding field max_count (19 > 18) -> OS_INVALID_ARGUMENT */
+  for (i = 0u; i < sizeof(g_big_payload); i++)
+    {
+      g_big_payload[i] = (uint8_t)(i & 0xFFu);
+    }
+  dtb_len = build_bytes_test_dtb("usb_dev", g_big_payload, 19u, NULL, 0u);
+  TEST_CHECK(dtb_len > 0u);
+  TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_INVALID_ARGUMENT);
+
+  /* 5. Boundary positive: exact 16384B hard limit succeeds */
+  memset(&g_captured_bytes_cfg, 0, sizeof(g_captured_bytes_cfg));
+  dtb_len = build_bytes_test_dtb("usb_dev", NULL, 0u, g_big_payload, OS_DTB_BYTES_MAX_LEN);
+  TEST_CHECK(dtb_len > 0u);
+  TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_OK);
+  TEST_CHECK(g_captured_bytes_cfg.desc.data == NULL && g_captured_bytes_cfg.desc.len == 0u);
+  TEST_CHECK(g_captured_bytes_cfg.ext.len == OS_DTB_BYTES_MAX_LEN &&
+             g_captured_bytes_cfg.ext.data != NULL &&
+             g_captured_bytes_cfg.ext.data[0] == g_big_payload[0] &&
+             g_captured_bytes_cfg.ext.data[OS_DTB_BYTES_MAX_LEN - 1u] ==
+               g_big_payload[OS_DTB_BYTES_MAX_LEN - 1u]);
+
+  /* 6. Negative: exceeding 16384B hard limit (16385B) -> OS_INVALID_ARGUMENT */
+  dtb_len = build_bytes_test_dtb("usb_dev", NULL, 0u, g_big_payload, OS_DTB_BYTES_MAX_LEN + 1u);
+  TEST_CHECK(dtb_len > 0u);
+  TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_INVALID_ARGUMENT);
+
+  os_platform_reset();
+  return 0;
+}
+
 int main(void)
 {
   uint8_t valid_dtb[16384];
@@ -2453,6 +2787,8 @@ int main(void)
     TEST_CHECK(g_clk_active_count == 0 && g_irq_active_count == 0 &&
                g_dma_active_count == 0 && g_pin_active_count == 0);
   }
+
+  TEST_CHECK(test_dtb_bytes_and_families_capacity() == 0);
 
   os_uart_family_reset();
   os_block_family_reset();

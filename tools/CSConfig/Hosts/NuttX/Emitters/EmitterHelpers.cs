@@ -35,6 +35,7 @@ internal enum FieldSchemaKind
     Int,
     Bool,
     Str,
+    Bytes,
     Struct,
     Array,
     RefNode,
@@ -119,6 +120,10 @@ internal static class EmitterHelpers
             case "OSCFG_DMA_DOMAIN":
             case "OSCFG_CONFIG_MISSING":
             case "OSCFG_TOPOLOGY":
+            case "OSCFG_VALUE_RANGE":
+            case "OSCFG_RESOURCE_CONFLICT":
+            case "OSCFG_USB_EMPTY_CONFIG":
+            case "OSCFG_USB_FIFO_OVERFLOW":
                 return rawCategory;
 
             case "OSCFG_CLOCK":
@@ -275,6 +280,15 @@ internal static class EmitterHelpers
             specs.Add(new FirmwareAliasSpec(rawAlias, family, optional, snake, snake.ToUpperInvariant()));
         }
 
+        var optionalFamilyByAlias = new Dictionary<string, FamilyRef>(StringComparer.Ordinal);
+        foreach (var (optAlias, optFamily) in mainPlatform.Firmware.OptionalAliases)
+        {
+            if (optFamily is null)
+                throw new InvalidDataException($"{optSrc.File}:{optSrc.Member} OSCFG_TOPOLOGY: Optional alias '{optAlias}' must specify a FamilyRef.");
+            if (!optionalFamilyByAlias.TryAdd(optAlias, optFamily))
+                throw new InvalidDataException($"{optSrc.File}:{optSrc.Member} OSCFG_TOPOLOGY: Duplicate firmware alias '{optAlias}'.");
+        }
+
         foreach (var (alias, target) in mainPlatform.Aliases.OrderBy(kv => kv.Key, StringComparer.Ordinal))
         {
             if (!devicesByName.TryGetValue(target, out var dev))
@@ -282,13 +296,23 @@ internal static class EmitterHelpers
                 throw new InvalidDataException(
                     $"{reqSrc.File}:{reqSrc.Member} OSCFG_TOPOLOGY: Main board alias '{alias}' points to missing device '{target}'.");
             }
-            AddAlias(alias, dev.Family, optional: false, reqSrc);
+            bool isOptional = false;
+            if (optionalFamilyByAlias.TryGetValue(alias, out var optFam))
+            {
+                if (optFam != dev.Family)
+                {
+                    throw new InvalidDataException(
+                        $"{optSrc.File}:{optSrc.Member} OSCFG_TOPOLOGY: Optional alias '{alias}' family '{optFam.Name}' does not match main board device '{target}' ({dev.Family.Name}).");
+                }
+                isOptional = true;
+            }
+            AddAlias(alias, dev.Family, optional: isOptional, reqSrc);
         }
 
         foreach (var (optAlias, optFamily) in mainPlatform.Firmware.OptionalAliases)
         {
-            if (optFamily is null)
-                throw new InvalidDataException($"{optSrc.File}:{optSrc.Member} OSCFG_TOPOLOGY: Optional alias '{optAlias}' must specify a FamilyRef.");
+            if (mainPlatform.Aliases.ContainsKey(optAlias))
+                continue;
             AddAlias(optAlias, optFamily, optional: true, optSrc);
         }
 
@@ -585,7 +609,10 @@ internal static class EmitterHelpers
         }
         catch (InvalidDataException ex)
         {
-            ctx.Error(source, "OSCFG_CONFIG_MISSING", $"{subjectLabel}: {StripOscfgPrefix(ex.Message)}");
+            string cat = ex.Message.Contains("OSCFG_VALUE_RANGE", StringComparison.Ordinal)
+                ? "OSCFG_VALUE_RANGE"
+                : "OSCFG_CONFIG_MISSING";
+            ctx.Error(source, cat, $"{subjectLabel}: {StripOscfgPrefix(ex.Message)}");
             return;
         }
 
@@ -593,6 +620,16 @@ internal static class EmitterHelpers
         {
             ctx.Error(source, "OSCFG_CONFIG_MISSING",
                 $"{subjectLabel} field '{parentStructName}.{expected.Name}' kind mismatch: expected {expected.Kind}, got {actual.Kind}.");
+            return;
+        }
+
+        if (expected.Kind == FieldSchemaKind.Bytes && actualValue is CBytes bytesActual)
+        {
+            if ((uint)bytesActual.Data.Length > expected.MaxCount)
+            {
+                ctx.Error(source, "OSCFG_VALUE_RANGE",
+                    $"{subjectLabel} bytes field '{parentStructName}.{expected.Name}' has {bytesActual.Data.Length} byte(s), exceeding firmware max_count ({expected.MaxCount}).");
+            }
             return;
         }
 
@@ -724,6 +761,10 @@ internal static class EmitterHelpers
             case CStr:
                 return new FieldSchemaEntry(name, FieldSchemaKind.Str, CIntKind.U32, null, null, null, 0u);
 
+            case CBytes bytes:
+                bytes.ValidateBounds($"field '{name}'");
+                return new FieldSchemaEntry(name, FieldSchemaKind.Bytes, CIntKind.U8, null, null, null, bytes.ResolvedMaxBytes);
+
             case CIdent id:
                 if (id.NumericValue.HasValue)
                     return new FieldSchemaEntry(name, FieldSchemaKind.Int, NormalizeIntKind(id.NumericKind), null, null, null, 0u);
@@ -821,6 +862,12 @@ internal static class EmitterHelpers
             return existing;
         }
 
+        if (existing.Kind == FieldSchemaKind.Bytes && incoming is CBytes bytesIncoming)
+        {
+            bytesIncoming.ValidateBounds($"field '{parentStructName}.{existing.Name}'");
+            return existing with { MaxCount = Math.Max(existing.MaxCount, bytesIncoming.ResolvedMaxBytes) };
+        }
+
         if (existing.Kind == FieldSchemaKind.Array && incoming is CArray arrIncoming)
         {
             if (!string.Equals(existing.ElementCType, arrIncoming.Element.Name, StringComparison.Ordinal))
@@ -886,6 +933,13 @@ internal static class EmitterHelpers
                     {
                         ctx.Error(source, "OSCFG_CONFIG_MISSING", $"{subjectLabel} contains invalid Unicode surrogate sequence.");
                     }
+                }
+                break;
+
+            case CBytes bytes:
+                if (!bytes.TryValidateBounds(out string? bytesErr))
+                {
+                    ctx.Error(source, "OSCFG_VALUE_RANGE", $"{subjectLabel}: {bytesErr}");
                 }
                 break;
 
@@ -1237,17 +1291,133 @@ internal static class EmitterHelpers
     public static uint ComputeFirmwareConfigArenaBytes(
         IPlatform mainPlatform,
         uint deviceCapacity,
-        uint resourceCapacity)
+        uint resourceCapacity,
+        Func<FamilyRef, IReadOnlyDictionary<string, uint>>? getCapacity = null)
     {
         ArgumentNullException.ThrowIfNull(mainPlatform);
         if (deviceCapacity == 0u && mainPlatform.MemoryWindows.Count == 0)
             return 0u;
 
         ulong mainEst = EstimatePlatformConfigArenaBytes(mainPlatform);
+        ulong schemaBytesBudget = ComputeFirmwareSchemaBytesBudget(mainPlatform, getCapacity);
         ulong memWinHeadroom = (ulong)mainPlatform.MemoryWindows.Count * 128UL + 512UL;
-        ulong capHeadroom = (ulong)deviceCapacity * 1536UL + (ulong)resourceCapacity * 128UL + memWinHeadroom;
-        ulong target = Math.Max(8192UL, Math.Max(mainEst + 2048UL, capHeadroom));
+        ulong capHeadroom = (ulong)deviceCapacity * 1536UL + (ulong)resourceCapacity * 128UL + memWinHeadroom + schemaBytesBudget;
+        ulong target = Math.Max(8192UL, Math.Max(mainEst + schemaBytesBudget + 2048UL, capHeadroom));
         return (uint)Math.Min(target, uint.MaxValue);
+    }
+
+    private static ulong SumSchemaBytesBudget(StructSchema? schema)
+    {
+        if (schema is null)
+            return 0UL;
+
+        static ulong AlignUp4(ulong n) => (n + 3UL) & ~3UL;
+
+        ulong sum = 0UL;
+        foreach (var f in schema.Fields)
+        {
+            switch (f.Kind)
+            {
+                case FieldSchemaKind.Bytes:
+                    // Each non-empty os_dtb_bytes allocates AlignUp(len, 4) with 4B alignment in config_arena.
+                    // Add 4B worst-case inter-field alignment slack on top of AlignUp(MaxCount, 4).
+                    sum += AlignUp4(f.MaxCount) + 4UL;
+                    break;
+                case FieldSchemaKind.Struct:
+                    sum += SumSchemaBytesBudget(f.NestedStruct);
+                    break;
+                case FieldSchemaKind.Array when f.ArrayElementStruct is not null:
+                    sum += (ulong)f.MaxCount * SumSchemaBytesBudget(f.ArrayElementStruct);
+                    break;
+            }
+        }
+        return sum;
+    }
+
+    private static ulong ComputeFirmwareSchemaBytesBudget(
+        IPlatform mainPlatform,
+        Func<FamilyRef, IReadOnlyDictionary<string, uint>>? getCapacity)
+    {
+        Dictionary<DriverRef, StructSchema?> driverSchemas;
+        Dictionary<FamilyRef, StructSchema?> familySchemas;
+        Dictionary<string, StructSchema?> providerSchemas;
+        try
+        {
+            driverSchemas = BuildFirmwareDriverSchemas(mainPlatform);
+            familySchemas = BuildFirmwareFamilySchemas(mainPlatform);
+            providerSchemas = BuildFirmwareProviderSchemas(mainPlatform);
+        }
+        catch (InvalidDataException)
+        {
+            // Schema diagnostics are already reported by HardwareProfile.From.
+            return 0UL;
+        }
+
+        ulong total = 0UL;
+        var accountedSlotsByFamily = new Dictionary<FamilyRef, ulong>();
+
+        // 1. Main board devices: budget every CBytes field using the merged firmware StructSchema MaxCount.
+        foreach (var dev in mainPlatform.Devices)
+        {
+            if (driverSchemas.TryGetValue(dev.Driver, out var drvSchema))
+                total += SumSchemaBytesBudget(drvSchema);
+            if (familySchemas.TryGetValue(dev.Family, out var famSchema))
+                total += SumSchemaBytesBudget(famSchema);
+            foreach (var res in dev.Resources)
+            {
+                if (res?.Provider is not null &&
+                    providerSchemas.TryGetValue(res.Provider.Symbol, out var provSchema))
+                {
+                    total += SumSchemaBytesBudget(provSchema);
+                }
+            }
+
+            accountedSlotsByFamily[dev.Family] = accountedSlotsByFamily.GetValueOrDefault(dev.Family, 0UL) + 1UL;
+        }
+
+        // 2. AlsoSupport reserved drivers: budget MaxDevices slots from DriverRef.ConfigSchema + FamilyRef.ConfigSchema.
+        foreach (var sup in mainPlatform.Firmware.AlsoSupport)
+        {
+            ulong perSlot = 0UL;
+            if (driverSchemas.TryGetValue(sup.Driver, out var drvSchema))
+                perSlot += SumSchemaBytesBudget(drvSchema);
+            if (familySchemas.TryGetValue(sup.Driver.Family, out var famSchema))
+                perSlot += SumSchemaBytesBudget(famSchema);
+            total += (ulong)sup.MaxDevices * perSlot;
+
+            accountedSlotsByFamily[sup.Driver.Family] =
+                accountedSlotsByFamily.GetValueOrDefault(sup.Driver.Family, 0UL) + sup.MaxDevices;
+        }
+
+        // 3. Extra Firmware.Capacity slots above main + AlsoSupport: reserve worst-case CBytes budget per family.
+        if (getCapacity is not null)
+        {
+            foreach (var fam in mainPlatform.IncludedFamilies)
+            {
+                ulong capSlots = getCapacity(fam).GetValueOrDefault("devices", 0u);
+                ulong accounted = accountedSlotsByFamily.GetValueOrDefault(fam, 0UL);
+                if (capSlots <= accounted)
+                    continue;
+
+                ulong extraSlots = capSlots - accounted;
+                ulong maxDrvBytes = 0UL;
+                foreach (var drv in mainPlatform.IncludedDrivers)
+                {
+                    if (drv.Family == fam && driverSchemas.TryGetValue(drv, out var dSchema))
+                    {
+                        ulong b = SumSchemaBytesBudget(dSchema);
+                        if (b > maxDrvBytes)
+                            maxDrvBytes = b;
+                    }
+                }
+                ulong famBytes = familySchemas.TryGetValue(fam, out var fSchema)
+                    ? SumSchemaBytesBudget(fSchema)
+                    : 0UL;
+                total += extraSlots * (maxDrvBytes + famBytes);
+            }
+        }
+
+        return total;
     }
 
     public static ulong EstimatePlatformConfigArenaBytes(IPlatform platform)
@@ -1305,6 +1475,7 @@ internal static class EmitterHelpers
                     _ => (8UL, 8UL)
                 }
                 : (8UL, 8UL),
+            CBytes => (16UL, 8UL),
             CStruct nested => (CalcInlineStructSize(nested), 8UL),
             // Pointers (CStr, CArray, CRefNode, CRefProvider, CRefStorage, CNull / PTR_OR_NULL)
             _ => (8UL, 8UL)
@@ -1316,6 +1487,11 @@ internal static class EmitterHelpers
             {
                 case CStr cs:
                     AllocStr(cs.Value);
+                    break;
+
+                case CBytes cb:
+                    if (cb.Data.Length > 0)
+                        Alloc(AlignUp((ulong)cb.Data.Length, 4UL), 4UL);
                     break;
 
                 case CIdent id when !id.NumericValue.HasValue:

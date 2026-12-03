@@ -7,8 +7,9 @@
 #include <nuttx/typed/platform.h>
 #include <string.h>
 
-#define OS_BLOCK_OPEN_TIMEOUT_MS   2000u
-#define OS_BLOCK_VFS_IO_TIMEOUT_MS 5000u
+#define OS_BLOCK_OPEN_TIMEOUT_MS    2000u
+#define OS_BLOCK_VFS_IO_TIMEOUT_MS  5000u
+#define OS_BLOCK_MAX_MEDIA_WATCHERS 8u
 
 typedef struct block_io_waiter
 {
@@ -28,8 +29,8 @@ typedef struct block_sync_priv
   sem_t media_quiesce_sem;
   block_io_waiter *wait_head;
   os_block_port *next_port;
-  os_block_listener *media_listener;
-  uint32_t media_listener_mask;
+  os_block_listener *media_watchers_head;
+  uint32_t media_watcher_count;
   uint32_t media_callback_running;
   uint32_t media_unwatch_waiters;
   bool io_locked;
@@ -1195,8 +1196,18 @@ void os_block_family_reset(void)
           cur->closing = true;
           cur->listener = NULL;
           cur->listener_mask = 0u;
-          priv->media_listener = NULL;
-          priv->media_listener_mask = 0u;
+          {
+            os_block_listener *w = priv->media_watchers_head;
+            while (w != NULL)
+              {
+                os_block_listener *wn = w->next;
+                w->next = NULL;
+                w->mask = 0u;
+                w = wn;
+              }
+            priv->media_watchers_head = NULL;
+            priv->media_watcher_count = 0u;
+          }
           if (priv->media_callback_running > 0u)
             {
               priv->media_unwatch_waiters++;
@@ -1338,8 +1349,8 @@ os_block_port *os_block_backend_register(const os_device_desc *dev,
 
   priv->wait_head = NULL;
   priv->io_locked = false;
-  priv->media_listener = NULL;
-  priv->media_listener_mask = 0u;
+  priv->media_watchers_head = NULL;
+  priv->media_watcher_count = 0u;
   priv->media_callback_running = 0u;
   priv->media_unwatch_waiters = 0u;
   port->generation = 1u;
@@ -1378,8 +1389,10 @@ void os_block_backend_notify_event(os_block_port *port, uint32_t events)
   block_sync_priv *priv;
   os_block_listener *cb = NULL;
   uint32_t matched = 0u;
-  os_block_listener *media_cb = NULL;
-  uint32_t media_matched = 0u;
+  os_block_listener *media_cbs[OS_BLOCK_MAX_MEDIA_WATCHERS];
+  uint32_t media_hits[OS_BLOCK_MAX_MEDIA_WATCHERS];
+  uint32_t media_count = 0u;
+  uint32_t i;
   irqstate_t flags;
 
   if (port == NULL || !port->initialized || events == 0u)
@@ -1415,15 +1428,24 @@ void os_block_backend_notify_event(os_block_port *port, uint32_t events)
         }
     }
 
-  if (priv->media_listener != NULL && priv->media_listener->on_event != NULL)
-    {
-      media_matched = events & priv->media_listener_mask;
-      if (media_matched != 0u)
-        {
-          media_cb = priv->media_listener;
-          priv->media_callback_running++;
-        }
-    }
+  {
+    os_block_listener *cur = priv->media_watchers_head;
+    while (cur != NULL && media_count < OS_BLOCK_MAX_MEDIA_WATCHERS)
+      {
+        uint32_t hit = events & cur->mask;
+        if (cur->on_event != NULL && hit != 0u)
+          {
+            media_cbs[media_count] = cur;
+            media_hits[media_count] = hit;
+            media_count++;
+          }
+        cur = cur->next;
+      }
+    if (media_count > 0u)
+      {
+        priv->media_callback_running++;
+      }
+  }
 
   spin_unlock_irqrestore(&priv->lock, flags);
 
@@ -1452,11 +1474,14 @@ void os_block_backend_notify_event(os_block_port *port, uint32_t events)
         }
     }
 
-  if (media_cb != NULL)
+  if (media_count > 0u)
     {
       uint32_t wake_count = 0u;
 
-      media_cb->on_event(media_cb, media_matched);
+      for (i = 0u; i < media_count; i++)
+        {
+          media_cbs[i]->on_event(media_cbs[i], media_hits[i]);
+        }
 
       flags = spin_lock_irqsave(&priv->lock);
       if (priv->media_callback_running > 0u)
@@ -2777,14 +2802,37 @@ static os_result fill_media_state(os_block_port *port,
   return OS_RESULT_OK;
 }
 
+static bool unlink_media_watcher_locked(block_sync_priv *priv,
+                                        os_block_listener *listener)
+{
+  os_block_listener **pp = &priv->media_watchers_head;
+
+  while (*pp != NULL)
+    {
+      if (*pp == listener)
+        {
+          *pp = listener->next;
+          listener->next = NULL;
+          listener->mask = 0u;
+          if (priv->media_watcher_count > 0u)
+            {
+              priv->media_watcher_count--;
+            }
+          return true;
+        }
+      pp = &(*pp)->next;
+    }
+
+  return false;
+}
+
 os_result os_block_watch_media_port(os_block_port *port,
                                     os_block_listener *listener,
                                     uint32_t event_mask,
                                     os_block_media_state *out_initial_state)
 {
   block_sync_priv *priv;
-  os_block_listener *prev_listener;
-  uint32_t prev_mask;
+  os_block_listener *cur;
   irqstate_t flags;
 
   if (out_initial_state != NULL)
@@ -2800,7 +2848,7 @@ os_result os_block_watch_media_port(os_block_port *port,
     {
       return block_res(OS_UNAVAILABLE);
     }
-  if (listener != NULL && listener->on_event == NULL)
+  if (listener == NULL || listener->on_event == NULL)
     {
       return block_res(OS_INVALID_ARGUMENT);
     }
@@ -2813,35 +2861,31 @@ os_result os_block_watch_media_port(os_block_port *port,
 
   priv = port_priv(port);
 
-  if (listener == NULL)
-    {
-      flags = spin_lock_irqsave(&priv->lock);
-      priv->media_listener = NULL;
-      priv->media_listener_mask = 0u;
-      spin_unlock_irqrestore(&priv->lock, flags);
-
-      wait_media_callback_quiesce(port);
-
-      if (out_initial_state != NULL)
-        {
-          return fill_media_state(port, out_initial_state);
-        }
-      return OS_RESULT_OK;
-    }
-
   /* Install watcher BEFORE reading initial hardware state so no hot-plug edge
    * occurring concurrently with registration can ever be lost.
    */
   flags = spin_lock_irqsave(&priv->lock);
-  if (priv->media_listener != NULL && priv->media_listener != listener)
+  cur = priv->media_watchers_head;
+  while (cur != NULL)
+    {
+      if (cur == listener)
+        {
+          spin_unlock_irqrestore(&priv->lock, flags);
+          return block_res(OS_ALREADY_EXISTS);
+        }
+      cur = cur->next;
+    }
+
+  if (priv->media_watcher_count >= OS_BLOCK_MAX_MEDIA_WATCHERS)
     {
       spin_unlock_irqrestore(&priv->lock, flags);
-      return block_res(OS_BUSY);
+      return block_res(OS_NO_MEMORY);
     }
-  prev_listener = priv->media_listener;
-  prev_mask = priv->media_listener_mask;
-  priv->media_listener = listener;
-  priv->media_listener_mask = event_mask;
+
+  listener->mask = event_mask;
+  listener->next = priv->media_watchers_head;
+  priv->media_watchers_head = listener;
+  priv->media_watcher_count++;
   spin_unlock_irqrestore(&priv->lock, flags);
 
   if (out_initial_state != NULL)
@@ -2850,20 +2894,47 @@ os_result os_block_watch_media_port(os_block_port *port,
       if (res.code != OS_OK)
         {
           flags = spin_lock_irqsave(&priv->lock);
-          if (priv->media_listener == listener)
-            {
-              priv->media_listener = prev_listener;
-              priv->media_listener_mask = prev_mask;
-            }
+          (void)unlink_media_watcher_locked(priv, listener);
           spin_unlock_irqrestore(&priv->lock, flags);
-          if (prev_listener == NULL)
-            {
-              wait_media_callback_quiesce(port);
-            }
+          wait_media_callback_quiesce(port);
           return res;
         }
     }
 
+  return OS_RESULT_OK;
+}
+
+os_result os_block_unwatch_media_port(os_block_port *port,
+                                      os_block_listener *listener)
+{
+  block_sync_priv *priv;
+  bool removed;
+  irqstate_t flags;
+
+  if (up_interrupt_context())
+    {
+      return block_res(OS_INVALID_CONTEXT);
+    }
+  if (!is_port_ready(port))
+    {
+      return block_res(OS_UNAVAILABLE);
+    }
+  if (listener == NULL)
+    {
+      return block_res(OS_INVALID_ARGUMENT);
+    }
+
+  priv = port_priv(port);
+  flags = spin_lock_irqsave(&priv->lock);
+  removed = unlink_media_watcher_locked(priv, listener);
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  if (!removed)
+    {
+      return block_res(OS_NOT_FOUND);
+    }
+
+  wait_media_callback_quiesce(port);
   return OS_RESULT_OK;
 }
 
@@ -2918,6 +2989,30 @@ os_result os_block_resolve_port_by_alias(const os_block_alias *alias,
 
   res = os_platform_resolve_alias(alias->name, alias->optional,
                                   OS_FAMILY_BLOCK, &dev);
+  if (res.code != OS_OK)
+    {
+      return block_res(res.code);
+    }
+
+  return resolve_device_to_port(dev, out_port);
+}
+
+os_result os_block_resolve_port_by_path(const char *path,
+                                        os_block_port **out_port)
+{
+  const os_device_desc *dev = NULL;
+  os_result res;
+
+  if (out_port != NULL)
+    {
+      *out_port = NULL;
+    }
+  if (path == NULL || out_port == NULL)
+    {
+      return block_res(OS_INVALID_ARGUMENT);
+    }
+
+  res = os_platform_resolve_path(path, OS_FAMILY_BLOCK, &dev);
   if (res.code != OS_OK)
     {
       return block_res(res.code);
@@ -3020,7 +3115,6 @@ os_result os_block_watch_media_path(const char *path,
                                     uint32_t event_mask,
                                     os_block_media_state *out_initial_state)
 {
-  const os_device_desc *dev = NULL;
   os_block_port *port = NULL;
   os_result res;
 
@@ -3037,17 +3131,59 @@ os_result os_block_watch_media_path(const char *path,
       return block_res(OS_INVALID_ARGUMENT);
     }
 
-  res = os_platform_resolve_path(path, OS_FAMILY_BLOCK, &dev);
-  if (res.code != OS_OK)
-    {
-      return block_res(res.code);
-    }
-
-  res = resolve_device_to_port(dev, &port);
+  res = os_block_resolve_port_by_path(path, &port);
   if (res.code != OS_OK)
     {
       return res;
     }
 
   return os_block_watch_media_port(port, listener, event_mask, out_initial_state);
+}
+
+os_result os_block_unwatch_media(const os_block_alias *alias,
+                                 os_block_listener *listener)
+{
+  os_block_port *port = NULL;
+  os_result res;
+
+  if (up_interrupt_context())
+    {
+      return block_res(OS_INVALID_CONTEXT);
+    }
+  if (alias == NULL || alias->name == NULL || listener == NULL)
+    {
+      return block_res(OS_INVALID_ARGUMENT);
+    }
+
+  res = os_block_resolve_port_by_alias(alias, &port);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  return os_block_unwatch_media_port(port, listener);
+}
+
+os_result os_block_unwatch_media_path(const char *path,
+                                      os_block_listener *listener)
+{
+  os_block_port *port = NULL;
+  os_result res;
+
+  if (up_interrupt_context())
+    {
+      return block_res(OS_INVALID_CONTEXT);
+    }
+  if (path == NULL || listener == NULL)
+    {
+      return block_res(OS_INVALID_ARGUMENT);
+    }
+
+  res = os_block_resolve_port_by_path(path, &port);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  return os_block_unwatch_media_port(port, listener);
 }

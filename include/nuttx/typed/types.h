@@ -34,7 +34,8 @@ typedef enum os_status_code
   OS_DMA_UNREACHABLE    = 18u,
   OS_ALIGNMENT_ERROR    = 19u,
   OS_NO_MEDIA           = 20u,
-  OS_MEDIA_CHANGED      = 21u
+  OS_MEDIA_CHANGED      = 21u,
+  OS_DISCONNECTED       = 22u
 } os_status_code;
 
 /* Error / diagnostic domains */
@@ -73,12 +74,17 @@ typedef enum os_init_level
 
 typedef enum os_family_kind
 {
-  OS_FAMILY_NONE  = 0u,
-  OS_FAMILY_UART  = 1u,
-  OS_FAMILY_SPI   = 2u,
-  OS_FAMILY_I2C   = 3u,
-  OS_FAMILY_MTD   = 4u,
-  OS_FAMILY_BLOCK = 5u
+  OS_FAMILY_NONE       = 0u,
+  OS_FAMILY_UART       = 1u,
+  OS_FAMILY_SPI        = 2u,
+  OS_FAMILY_I2C        = 3u,
+  OS_FAMILY_MTD        = 4u,
+  OS_FAMILY_BLOCK      = 5u,
+  OS_FAMILY_USB_DEV    = 6u,
+  OS_FAMILY_USB_SERIAL = 7u,
+  OS_FAMILY_USB_BULK   = 8u,
+  OS_FAMILY_USB_MSC    = 9u,
+  OS_FAMILY_USB_NET    = 10u
 } os_family_kind;
 
 typedef struct os_result

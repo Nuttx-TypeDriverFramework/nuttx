@@ -473,6 +473,15 @@ public static class PlatformDtbWriter
                 dtb.PropertyString(propName, s.Value);
                 break;
 
+            case CBytes bytes:
+                if (!bytes.TryValidateBounds(out string? bytesErr))
+                {
+                    throw new InvalidDataException(
+                        $"{ownerSource.File}:{ownerSource.Member} OSCFG_VALUE_RANGE: Property '{name}' {bytesErr}");
+                }
+                dtb.Property(propName, bytes.Data);
+                break;
+
             case CIdent id:
                 if (!IsValidCIdentifier(id.Name))
                     throw new InvalidDataException($"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: Invalid C identifier '{id.Name}' for property '{name}'.");

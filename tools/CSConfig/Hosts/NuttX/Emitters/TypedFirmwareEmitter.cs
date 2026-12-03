@@ -206,6 +206,13 @@ public static class TypedFirmwareEmitter
                         kindExpr = "OS_DTB_FIELD_STR";
                         break;
 
+                    case FieldSchemaKind.Bytes:
+                        kindExpr =
+                            $"_Generic(((({parentType} *)0)->{fieldName}), " +
+                            "os_dtb_bytes: OS_DTB_FIELD_BYTES)";
+                        maxCountExpr = $"{field.MaxCount}u";
+                        break;
+
                     case FieldSchemaKind.RefNode:
                         kindExpr = "OS_DTB_FIELD_REF_NODE";
                         break;
@@ -316,7 +323,8 @@ public static class TypedFirmwareEmitter
         // 3. Static RAM pools & family storage pools (strictly MainBoard + MainBoard.Firmware per Gate 1 / I39).
         uint deviceCapacity = EmitterHelpers.ComputeFirmwareDeviceCapacity(main, profile.GetFamilyCapacity);
         uint resourceCapacity = EmitterHelpers.ComputeFirmwareResourceCapacity(main, deviceCapacity);
-        uint configArenaBytes = EmitterHelpers.ComputeFirmwareConfigArenaBytes(main, deviceCapacity, resourceCapacity);
+        uint configArenaBytes = EmitterHelpers.ComputeFirmwareConfigArenaBytes(
+            main, deviceCapacity, resourceCapacity, profile.GetFamilyCapacity);
 
         if (deviceCapacity > 0u)
         {

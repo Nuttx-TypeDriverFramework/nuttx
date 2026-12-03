@@ -36,6 +36,8 @@ internal sealed class TypedMenu : Menu
 
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Sdmmc.SdmmcMenu>();
 
+            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Usb.UsbMenu>();
+
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Console.ConsoleMenu>();
         }
     }

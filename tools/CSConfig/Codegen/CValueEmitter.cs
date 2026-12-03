@@ -9,6 +9,7 @@ public sealed class CValueEmitContext
     public Func<IDeviceNode, string>? ResolveNodeRef { get; init; }
     public Func<IProviderNode, string>? ResolveProviderRef { get; init; }
     public Func<StorageRequest, string>? ResolveStorageRef { get; init; }
+    public Func<CBytes, string>? ResolveBytesRef { get; init; }
 }
 
 public static class CValueEmitter
@@ -26,6 +27,7 @@ public static class CValueEmitter
             CInt integer => FormatInt(integer),
             CBool boolean => boolean.Value ? "true" : "false",
             CStr str => EscapeStringLiteral(str.Value),
+            CBytes bytes => EmitBytes(bytes, context),
             CIdent ident => FormatIdent(ident),
             CNull => "NULL",
             CRefNode nodeRef => ResolveRef(context?.ResolveNodeRef, nodeRef.Node, "CRefNode"),
@@ -182,6 +184,57 @@ public static class CValueEmitter
             default:
                 throw new InvalidDataException($"Unsupported CIntKind '{integer.Kind}'.");
         }
+    }
+
+    public static string EmitStaticByteArray(string symbol, CBytes bytes)
+    {
+        ArgumentNullException.ThrowIfNull(bytes);
+        if (!IsValidIdentifier(symbol))
+            throw new InvalidDataException($"Invalid C symbol identifier '{symbol}'.");
+        bytes.ValidateBounds($"symbol '{symbol}'");
+        if (bytes.Data.Length == 0)
+            throw new InvalidDataException($"Empty CBytes static array for symbol '{symbol}' is forbidden in ISO C11.");
+
+        var sb = new StringBuilder();
+        sb.Append($"static const uint8_t {symbol}[{bytes.Data.Length}u] =\n{{\n");
+        for (int i = 0; i < bytes.Data.Length; i += 12)
+        {
+            sb.Append("  ");
+            int end = Math.Min(bytes.Data.Length, i + 12);
+            for (int j = i; j < end; j++)
+            {
+                sb.Append($"0x{bytes.Data[j]:x2}u");
+                if (j + 1 < bytes.Data.Length)
+                    sb.Append(", ");
+            }
+            sb.Append('\n');
+        }
+        sb.Append("};");
+        return sb.ToString();
+    }
+
+    private static string EmitBytes(CBytes bytes, CValueEmitContext? context)
+    {
+        bytes.ValidateBounds();
+        if (bytes.Data.Length == 0)
+            return "{ .data = 0, .len = 0u }";
+
+        if (context?.ResolveBytesRef is { } resolver)
+        {
+            string sym = ResolveRef(resolver, bytes, "CBytes");
+            return string.Create(CultureInfo.InvariantCulture, $"{{ .data = {sym}, .len = {(uint)bytes.Data.Length}u }}");
+        }
+
+        var sb = new StringBuilder();
+        sb.Append("{ .data = (const uint8_t[]){ ");
+        for (int i = 0; i < bytes.Data.Length; i++)
+        {
+            if (i > 0)
+                sb.Append(", ");
+            sb.Append($"0x{bytes.Data[i]:x2}u");
+        }
+        sb.Append(string.Create(CultureInfo.InvariantCulture, $" }}, .len = {(uint)bytes.Data.Length}u }}"));
+        return sb.ToString();
     }
 
     private static string FormatIdent(CIdent ident)

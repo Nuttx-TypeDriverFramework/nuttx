@@ -18,7 +18,7 @@
 #define OS_DTB_MAX_SCHEMA_DEPTH    8u
 #define OS_DTB_MAX_PROVIDERS       64u
 #define OS_DTB_MAX_DEVICES         128u
-#define OS_DTB_MAX_FAMILIES        16u
+#define OS_DTB_MAX_FAMILIES        32u
 #define OS_DTB_MAX_STORAGE_POOLS   32u
 #define OS_DTB_MAX_MEMORY_WINDOWS  64u
 
@@ -1161,6 +1161,31 @@ static bool parse_family_name(const char *s, os_family_kind *out_kind)
       *out_kind = OS_FAMILY_BLOCK;
       return true;
     }
+  if (strcmp(s, "usb_dev") == 0)
+    {
+      *out_kind = OS_FAMILY_USB_DEV;
+      return true;
+    }
+  if (strcmp(s, "usb_serial") == 0)
+    {
+      *out_kind = OS_FAMILY_USB_SERIAL;
+      return true;
+    }
+  if (strcmp(s, "usb_bulk") == 0)
+    {
+      *out_kind = OS_FAMILY_USB_BULK;
+      return true;
+    }
+  if (strcmp(s, "usb_msc") == 0)
+    {
+      *out_kind = OS_FAMILY_USB_MSC;
+      return true;
+    }
+  if (strcmp(s, "usb_net") == 0)
+    {
+      *out_kind = OS_FAMILY_USB_NET;
+      return true;
+    }
   return false;
 }
 
@@ -1826,6 +1851,45 @@ static os_result decode_struct_fields(decode_ctx *ctx,
                 }
 
               memcpy(dst, &arr_buf, sizeof(uint8_t *));
+              break;
+            }
+
+          case OS_DTB_FIELD_BYTES:
+            {
+              os_dtb_bytes out_bytes;
+              if (!has_prop)
+                {
+                  return fail_decode(ctx, OS_TYPE_MISMATCH, "missing BYTES property in struct");
+                }
+              if (f->size != sizeof(os_dtb_bytes))
+                {
+                  return fail_decode(ctx, OS_CONFIG_CONFLICT, "BYTES field size != sizeof(os_dtb_bytes)");
+                }
+              if (plen > OS_DTB_BYTES_MAX_LEN)
+                {
+                  return fail_decode(ctx, OS_INVALID_ARGUMENT, "BYTES property exceeds 16384B hard limit");
+                }
+              if (f->max_count > 0u && plen > (uint32_t)f->max_count)
+                {
+                  return fail_decode(ctx, OS_INVALID_ARGUMENT, "BYTES property exceeds schema max_count");
+                }
+              if (plen == 0u)
+                {
+                  out_bytes.data = NULL;
+                  out_bytes.len = 0u;
+                }
+              else
+                {
+                  uint8_t *copy_buf = arena_alloc(ctx, (size_t)plen, 4u);
+                  if (copy_buf == NULL)
+                    {
+                      return fail_decode(ctx, OS_NO_MEMORY, "config_arena exhausted copying BYTES");
+                    }
+                  memcpy(copy_buf, pdata, (size_t)plen);
+                  out_bytes.data = copy_buf;
+                  out_bytes.len = plen;
+                }
+              memcpy(dst, &out_bytes, sizeof(os_dtb_bytes));
               break;
             }
 

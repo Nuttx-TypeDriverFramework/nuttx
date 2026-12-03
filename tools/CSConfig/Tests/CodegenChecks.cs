@@ -144,6 +144,25 @@ static void TestCValueEmitter()
     AssertThrows<InvalidDataException>(() => CValueEmitter.EmitInitializer(new CIdent("1bad")), "Leading digit CIdent must throw.");
     AssertThrows<InvalidDataException>(() => CValueEmitter.EmitInitializer(new CIdent("foo()")), "Function-call CIdent must throw.");
 
+    // CBytes emission & bounds
+    var emptyBytes = new CBytes([], 64u);
+    Assert(emptyBytes.ResolvedMaxBytes == 64u, "CBytes explicit MaxBytes mismatch.");
+    Assert(new CBytes([]).ResolvedMaxBytes == 1u, "Empty CBytes default ResolvedMaxBytes must be 1.");
+    Assert(CValueEmitter.EmitInitializer(emptyBytes) == "{ .data = 0, .len = 0u }", "Empty CBytes emission mismatch.");
+    var sampleBytes = new CBytes([0x12, 0x01, 0x00, 0x02], 18u);
+    Assert(CValueEmitter.EmitInitializer(sampleBytes) == "{ .data = (const uint8_t[]){ 0x12u, 0x01u, 0x00u, 0x02u }, .len = 4u }",
+        "CBytes inline emission mismatch.");
+    var bytesCtx = new CValueEmitContext { ResolveBytesRef = _ => "g_blob_0" };
+    Assert(CValueEmitter.EmitInitializer(sampleBytes, bytesCtx) == "{ .data = g_blob_0, .len = 4u }",
+        "CBytes resolved-symbol emission mismatch.");
+    string staticArr = CValueEmitter.EmitStaticByteArray("g_blob_0", sampleBytes);
+    Assert(staticArr == "static const uint8_t g_blob_0[4u] =\n{\n  0x12u, 0x01u, 0x00u, 0x02u\n};",
+        $"Unexpected EmitStaticByteArray output:\n{staticArr}");
+    AssertThrows<InvalidDataException>(() => CValueEmitter.EmitInitializer(new CBytes(new byte[5], 4u)),
+        "CBytes exceeding MaxBytes must throw.");
+    AssertThrows<InvalidDataException>(() => CValueEmitter.EmitInitializer(new CBytes([1], CBytes.HardMaxBytes + 1u)),
+        "CBytes exceeding HardMaxBytes must throw.");
+
     // CArray (non-empty + empty rejection)
     var arr = new CArray(new CType("uint32_t", "<stdint.h>"), [new CInt(1, CIntKind.U32), new CInt(2, CIntKind.U32)]);
     Assert(CValueEmitter.EmitInitializer(arr) == "{\n  1u,\n  2u\n}", "CArray emission mismatch.");
@@ -211,6 +230,12 @@ static void TestIncludeCollector()
         "#include \"local/a.h\"\n" +
         "#include \"local/z.h\"\n";
     Assert(formatted == expected, $"Unexpected IncludeCollector output:\n{formatted}");
+
+    // CBytes MUST collect ONLY <stdint.h> (strict open-source core boundary).
+    var bytesOnlyCollector = new IncludeCollector();
+    bytesOnlyCollector.Add(new CBytes([0xAA, 0xBB], 16u));
+    Assert(bytesOnlyCollector.FormatDirectives() == "#include <stdint.h>\n",
+        $"IncludeCollector.Add(CBytes) must emit only <stdint.h>, got:\n{bytesOnlyCollector.FormatDirectives()}");
     AssertThrows<InvalidDataException>(() => collector.Add("<unclosed.h"), "Malformed angle include must throw.");
     AssertThrows<InvalidDataException>(() => collector.Add("bad\nline.h"), "Newline in include must throw.");
 }

@@ -45,6 +45,7 @@ FORBIDDEN_CASE_INSENSITIVE = [
     ("os_mtd", re.compile(r"os_mtd", re.IGNORECASE)),
     ("os_block", re.compile(r"os_block", re.IGNORECASE)),
     ("os_sdmmc", re.compile(r"os_sdmmc", re.IGNORECASE)),
+    ("os_usb", re.compile(r"os_usb", re.IGNORECASE)),
     ("sdmmc", re.compile(r"sdmmc", re.IGNORECASE)),
     ("apps/", re.compile(r"apps/", re.IGNORECASE)),
 ]

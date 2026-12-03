@@ -2952,6 +2952,7 @@ static void media_watch_on_event(os_block_listener *self, uint32_t events)
 typedef struct unwatch_worker_ctx
 {
   const os_block_alias *alias;
+  os_block_listener    *listener;
   os_result             res;
   volatile LONG         done;
 } unwatch_worker_ctx;
@@ -2959,7 +2960,7 @@ typedef struct unwatch_worker_ctx
 static DWORD WINAPI unwatch_worker_proc(LPVOID param)
 {
   unwatch_worker_ctx *ctx = (unwatch_worker_ctx *)param;
-  ctx->res = os_block_watch_media(ctx->alias, NULL, 0u, NULL);
+  ctx->res = os_block_unwatch_media(ctx->alias, ctx->listener);
   InterlockedExchange(&ctx->done, 1);
   return 0;
 }
@@ -3057,13 +3058,53 @@ static int test_device_media_watch_and_automount_helpers(void)
   TEST_CHECK(!state.vfs_mounted);
   TEST_CHECK(state.vfs_path != NULL && strcmp(state.vfs_path, "/dev/sd0") == 0);
 
-  /* Second distinct watcher is rejected with OS_BUSY */
+  /* Duplicate registration of same listener is rejected with OS_ALREADY_EXISTS */
+  TEST_CHECK(os_block_watch_media(&k_alias_sdcard,
+                                  &media_sink.base,
+                                  OS_BLOCK_EV_MEDIA_INSERTED,
+                                  NULL).code == OS_ALREADY_EXISTS);
+
+  /* NULL listener rejected by watch_media (explicit unwatch_media required) */
+  TEST_CHECK(os_block_watch_media(&k_alias_sdcard,
+                                  NULL,
+                                  OS_BLOCK_EV_MEDIA_INSERTED,
+                                  NULL).code == OS_INVALID_ARGUMENT);
+
+  /* Second distinct watcher SUCCEEDS (multi-observer intrusive list, max 8) */
   memset(&second_sink, 0, sizeof(second_sink));
   second_sink.base.on_event = media_watch_on_event;
   TEST_CHECK(os_block_watch_media(&k_alias_sdcard,
                                   &second_sink.base,
                                   OS_BLOCK_EV_MEDIA_INSERTED,
-                                  NULL).code == OS_BUSY);
+                                  NULL).code == OS_OK);
+
+  /* Capacity limit check (8 concurrent watchers max -> 9th returns OS_NO_MEMORY) */
+  {
+    media_watch_sink extra_sinks[7];
+    uint32_t k;
+    for (k = 0u; k < 6u; k++)
+      {
+        memset(&extra_sinks[k], 0, sizeof(extra_sinks[k]));
+        extra_sinks[k].base.on_event = media_watch_on_event;
+        TEST_CHECK(os_block_watch_media(&k_alias_sdcard,
+                                        &extra_sinks[k].base,
+                                        OS_BLOCK_EV_MEDIA_REMOVED,
+                                        NULL).code == OS_OK);
+      }
+    memset(&extra_sinks[6], 0, sizeof(extra_sinks[6]));
+    extra_sinks[6].base.on_event = media_watch_on_event;
+    TEST_CHECK(os_block_watch_media(&k_alias_sdcard,
+                                    &extra_sinks[6].base,
+                                    OS_BLOCK_EV_MEDIA_REMOVED,
+                                    NULL).code == OS_NO_MEMORY);
+    for (k = 0u; k < 6u; k++)
+      {
+        TEST_CHECK(os_block_unwatch_media(&k_alias_sdcard,
+                                          &extra_sinks[k].base).code == OS_OK);
+      }
+    TEST_CHECK(os_block_unwatch_media(&k_alias_sdcard,
+                                      &extra_sinks[0].base).code == OS_NOT_FOUND);
+  }
 
   /* Invalid mask rejected */
   TEST_CHECK(os_block_watch_media(&k_alias_sdcard,
@@ -3071,10 +3112,14 @@ static int test_device_media_watch_and_automount_helpers(void)
                                   1u << 15,
                                   NULL).code == OS_INVALID_ARGUMENT);
 
-  /* Card insertion fires OS_BLOCK_EV_MEDIA_INSERTED even when closed! */
+  /* Card insertion fires OS_BLOCK_EV_MEDIA_INSERTED to BOTH watchers! */
   mock_simulate_card_insert(MOCK_MAX_SECTORS, false);
   TEST_CHECK(media_sink.count == 1);
   TEST_CHECK(media_sink.events == (LONG)OS_BLOCK_EV_MEDIA_INSERTED);
+  TEST_CHECK(second_sink.count == 1);
+  TEST_CHECK(second_sink.events == (LONG)OS_BLOCK_EV_MEDIA_INSERTED);
+  TEST_CHECK(os_block_unwatch_media(&k_alias_sdcard,
+                                    &second_sink.base).code == OS_OK);
 
   /* 2) Watch via path while VFS is mounted (vfs_open_refs > 0):
    *    reports vfs_mounted=true & present=true; card removal fires
@@ -3087,9 +3132,11 @@ static int test_device_media_watch_and_automount_helpers(void)
 
   InterlockedExchange(&media_sink.count, 0);
   InterlockedExchange(&media_sink.events, 0);
+  memset(&second_sink, 0, sizeof(second_sink));
+  second_sink.base.on_event = media_watch_on_event;
   memset(&state, 0, sizeof(state));
   res = os_block_watch_media_path("/dev/typed/sdcard",
-                                  &media_sink.base,
+                                  &second_sink.base,
                                   OS_BLOCK_EV_MEDIA_INSERTED |
                                   OS_BLOCK_EV_MEDIA_REMOVED,
                                   &state);
@@ -3102,6 +3149,10 @@ static int test_device_media_watch_and_automount_helpers(void)
   mock_simulate_card_remove();
   TEST_CHECK(media_sink.count == 1);
   TEST_CHECK(media_sink.events == (LONG)OS_BLOCK_EV_MEDIA_REMOVED);
+  TEST_CHECK(second_sink.count == 1);
+  TEST_CHECK(second_sink.events == (LONG)OS_BLOCK_EV_MEDIA_REMOVED);
+  TEST_CHECK(os_block_unwatch_media_path("/dev/typed/sdcard",
+                                         &second_sink.base).code == OS_OK);
   /* Stale VFS session MUST fail I/O with -ENODEV and report geo_mediachanged */
   TEST_CHECK(bops->read(vfs_node, g_rx_buf, 0u, 1u) == -ENODEV);
   memset(&g_geo, 0, sizeof(g_geo));
@@ -3129,8 +3180,9 @@ static int test_device_media_watch_and_automount_helpers(void)
              media_sink.events == (LONG)OS_BLOCK_EV_MEDIA_REMOVED);
   TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(200)).code == OS_OK);
 
-  /* 4) Unregister (listener=NULL) waits for in-flight callback quiesce and
-   *    stops all further callbacks!
+  /* 4) Concurrent unwatch_media while multi-observer snapshot callback is
+   *    in-flight: unwatch waits for quiesce (zero UAF) and second watcher
+   *    still receives the snapshotted event!
    */
   {
     HANDLE cb_entered = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -3141,6 +3193,13 @@ static int test_device_media_watch_and_automount_helpers(void)
     HANDLE th_unwatch;
 
     TEST_CHECK(cb_entered != NULL && cb_release != NULL);
+    memset(&second_sink, 0, sizeof(second_sink));
+    second_sink.base.on_event = media_watch_on_event;
+    TEST_CHECK(os_block_watch_media(&k_alias_sdcard,
+                                    &second_sink.base,
+                                    OS_BLOCK_EV_MEDIA_INSERTED,
+                                    NULL).code == OS_OK);
+
     media_sink.entered_ev = cb_entered;
     media_sink.release_ev = cb_release;
     InterlockedExchange(&media_sink.count, 0);
@@ -3154,10 +3213,11 @@ static int test_device_media_watch_and_automount_helpers(void)
 
     memset(&uctx, 0, sizeof(uctx));
     uctx.alias = &k_alias_sdcard;
+    uctx.listener = &media_sink.base;
     th_unwatch = CreateThread(NULL, 0, unwatch_worker_proc, &uctx, 0, NULL);
     TEST_CHECK(th_unwatch != NULL);
 
-    /* Unwatch MUST stay blocked until in-flight callback exits */
+    /* Unwatch MUST stay blocked until in-flight snapshot callback exits */
     Sleep(25);
     TEST_CHECK(InterlockedCompareExchange(&uctx.done, 0, 0) == 0);
 
@@ -3172,6 +3232,10 @@ static int test_device_media_watch_and_automount_helpers(void)
     media_sink.entered_ev = NULL;
     media_sink.release_ev = NULL;
     TEST_CHECK(uctx.res.code == OS_OK);
+    TEST_CHECK(second_sink.count == 1 &&
+               second_sink.events == (LONG)OS_BLOCK_EV_MEDIA_INSERTED);
+    TEST_CHECK(os_block_unwatch_media(&k_alias_sdcard,
+                                      &second_sink.base).code == OS_OK);
   }
 
   InterlockedExchange(&media_sink.count, 0);
@@ -3180,7 +3244,7 @@ static int test_device_media_watch_and_automount_helpers(void)
   mock_simulate_card_remove();
   TEST_CHECK(media_sink.count == 0 && media_sink.events == 0);
 
-  /* 5) Automount port discovery & Host stubs */
+  /* 5) Automount port discovery & Host stubs (suspend/resume return OS_OK) */
   TEST_CHECK(os_block_find_automount_port() == g_mock_hw.port);
   g_mock_hw.removable = false;
   TEST_CHECK(os_block_find_automount_port() == NULL);
@@ -3189,9 +3253,13 @@ static int test_device_media_watch_and_automount_helpers(void)
   TEST_CHECK(os_block_automount_start(&k_alias_opt_sdcard, "/mnt/sd", "vfat").code ==
              OS_UNSUPPORTED);
   TEST_CHECK(os_block_automount_stop().code == OS_UNSUPPORTED);
+  TEST_CHECK(os_block_automount_suspend(&k_alias_opt_sdcard, false).code == OS_OK);
+  TEST_CHECK(os_block_automount_resume(&k_alias_opt_sdcard).code == OS_OK);
+  TEST_CHECK(os_block_automount_suspend_path("/dev/typed/sdcard", true).code == OS_OK);
+  TEST_CHECK(os_block_automount_resume_path("/dev/typed/sdcard").code == OS_OK);
   memset(&am_info, 0xFF, sizeof(am_info));
   TEST_CHECK(os_block_automount_get_info(&am_info).code == OS_UNSUPPORTED);
-  TEST_CHECK(!am_info.running && !am_info.mounted);
+  TEST_CHECK(!am_info.running && !am_info.mounted && !am_info.suspended);
   os_block_automount_boot();
 
   /* 6) DerivedBoard without TF card (0 block devices in DTB):

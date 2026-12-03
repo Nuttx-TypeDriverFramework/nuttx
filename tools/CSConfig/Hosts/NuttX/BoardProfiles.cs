@@ -7,6 +7,7 @@ using CSConfig.Codegen;
 using CSConfig.Config;
 using CSConfig.Hardware;
 using CSConfig.NuttX.Families;
+using CSConfig.NuttX.Families.Usb;
 using CSConfig.Runtime;
 
 namespace CSConfig.NuttX;
@@ -283,6 +284,7 @@ internal sealed class NuttXPlatform : IPlatform
 
         if (devices is not null)
         {
+            // Pass 1: validate device identity & family/driver metadata before running immutable USB compilation.
             foreach (var dev in devices)
             {
                 if (dev is null)
@@ -343,48 +345,83 @@ internal sealed class NuttXPlatform : IPlatform
                         ctx.Error(devErrSrc, "OSCFG_CONFIG_MISSING", $"Device '{label}' Family.FamilyConfigType must not be null.");
                         hasFatalError = true;
                     }
-
-                    if (dev.Resources is null)
-                    {
-                        ctx.Error(devErrSrc, "OSCFG_TOPOLOGY", $"Device '{label}' Resources must not be null.");
-                        hasFatalError = true;
-                    }
-                    else
-                    {
-                        _ = dev.Resources.ToArray();
-                    }
-
-                    if (dev.Storage is null)
-                    {
-                        ctx.Error(devErrSrc, "OSCFG_TOPOLOGY", $"Device '{label}' Storage must not be null.");
-                        hasFatalError = true;
-                    }
-                    else
-                    {
-                        var storageArr = dev.Storage.ToArray();
-                        if (storageArr.Any(static s => s is null))
-                        {
-                            ctx.Error(devErrSrc, "OSCFG_TOPOLOGY", $"Device '{label}' Storage must not contain null entries.");
-                            hasFatalError = true;
-                        }
-                    }
-
-                    if (dev.HwConfig is null)
-                    {
-                        ctx.Error(devErrSrc, "OSCFG_CONFIG_MISSING", $"Device '{label}' HwConfig must not be null.");
-                        hasFatalError = true;
-                    }
-
-                    if (dev.FamilyConfig is null)
-                    {
-                        ctx.Error(devErrSrc, "OSCFG_CONFIG_MISSING", $"Device '{label}' FamilyConfig must not be null.");
-                        hasFatalError = true;
-                    }
                 }
                 catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
                 {
                     EmitterHelpers.NormalizeDiagnosticException(ex, devErrSrc, sourceRootDirectory, ctx);
                     hasFatalError = true;
+                }
+            }
+
+            // Immutable per-board USB composite compilation (zero mutation of shared Base.Device(...) nodes;
+            // zero-overhead pass-through when board has no USB nodes).
+            if (!hasFatalError)
+            {
+                int usbErrorsBefore = ctx.Errors.Count;
+                IReadOnlyList<IDeviceNode> compiledDevices = UsbCompositeCompiler.CompilePlatform(
+                    devices,
+                    ctx,
+                    effectiveSourceFile,
+                    sourceRootDirectory);
+                if (!ReferenceEquals(compiledDevices, devices))
+                    devices = compiledDevices.ToArray();
+                if (ctx.Errors.Count > usbErrorsBefore)
+                    hasFatalError = true;
+            }
+
+            // Pass 2: validate compiled Resources, Storage, HwConfig, and FamilyConfig.
+            if (!hasFatalError)
+            {
+                foreach (var dev in devices)
+                {
+                    SourceRef devErrSrc = dev.Source is not null
+                        ? EmitterHelpers.NormalizeSourceRef(dev.Source, sourceRootDirectory)
+                        : devicesSrc;
+                    string label = string.IsNullOrWhiteSpace(dev.Name) ? "<unnamed>" : dev.Name;
+                    try
+                    {
+                        if (dev.Resources is null)
+                        {
+                            ctx.Error(devErrSrc, "OSCFG_TOPOLOGY", $"Device '{label}' Resources must not be null.");
+                            hasFatalError = true;
+                        }
+                        else
+                        {
+                            _ = dev.Resources.ToArray();
+                        }
+
+                        if (dev.Storage is null)
+                        {
+                            ctx.Error(devErrSrc, "OSCFG_TOPOLOGY", $"Device '{label}' Storage must not be null.");
+                            hasFatalError = true;
+                        }
+                        else
+                        {
+                            var storageArr = dev.Storage.ToArray();
+                            if (storageArr.Any(static s => s is null))
+                            {
+                                ctx.Error(devErrSrc, "OSCFG_TOPOLOGY", $"Device '{label}' Storage must not contain null entries.");
+                                hasFatalError = true;
+                            }
+                        }
+
+                        if (dev.HwConfig is null)
+                        {
+                            ctx.Error(devErrSrc, "OSCFG_CONFIG_MISSING", $"Device '{label}' HwConfig must not be null.");
+                            hasFatalError = true;
+                        }
+
+                        if (dev.FamilyConfig is null)
+                        {
+                            ctx.Error(devErrSrc, "OSCFG_CONFIG_MISSING", $"Device '{label}' FamilyConfig must not be null.");
+                            hasFatalError = true;
+                        }
+                    }
+                    catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
+                    {
+                        EmitterHelpers.NormalizeDiagnosticException(ex, devErrSrc, sourceRootDirectory, ctx);
+                        hasFatalError = true;
+                    }
                 }
             }
         }
@@ -807,11 +844,15 @@ internal sealed class NuttXPlatform : IPlatform
                 {
                     ctx.Error(optSrc, "OSCFG_TOPOLOGY", $"Duplicate optional alias '{optAlias}' in Firmware.OptionalAliases.");
                 }
-                if (Aliases.ContainsKey(optAlias))
+                if (Aliases.TryGetValue(optAlias, out var mainTargetName) &&
+                    !string.IsNullOrWhiteSpace(mainTargetName) &&
+                    byName.TryGetValue(mainTargetName, out var mainAliasDev) &&
+                    optFamily is not null &&
+                    mainAliasDev.Family != optFamily)
                 {
                     ctx.Error(optSrc,
                         "OSCFG_TOPOLOGY",
-                        $"Optional alias '{optAlias}' duplicates a required alias in main board Aliases.");
+                        $"Optional alias '{optAlias}' family '{optFamily.Name}' does not match main board alias target '{mainTargetName}' ({mainAliasDev.Family.Name}).");
                 }
                 string optSnake = EmitterHelpers.ToSnakeIdentifier(optAlias);
                 if (!CValueEmitter.IsValidIdentifier(optSnake))
@@ -819,7 +860,7 @@ internal sealed class NuttXPlatform : IPlatform
                     ctx.Error(optSrc, "OSCFG_TOPOLOGY",
                         $"Optional alias '{optAlias}' produces invalid C identifier '{optSnake}'.");
                 }
-                else if (!seenSnakeAliases.TryAdd(optSnake, optAlias))
+                else if (!Aliases.ContainsKey(optAlias) && !seenSnakeAliases.TryAdd(optSnake, optAlias))
                 {
                     ctx.Error(optSrc, "OSCFG_TOPOLOGY",
                         $"Optional alias '{optAlias}' collides with alias '{seenSnakeAliases[optSnake]}' on C identifier 'g_os_alias_{optSnake}'.");
@@ -1130,7 +1171,8 @@ public sealed class HardwareProfile
         uint fwConfigArenaBytes = EmitterHelpers.ComputeFirmwareConfigArenaBytes(
             mainPlatform,
             fwDeviceCapacity,
-            fwResourceCapacity);
+            fwResourceCapacity,
+            fam => familyCapacities[fam.Name]);
 
         ValidatePlatformFitsFirmwarePools(
             mainPlatform,
@@ -1298,8 +1340,15 @@ public sealed class HardwareProfile
                 var dDevicesByName = BuildSafeDeviceMap(dPlatform.Devices);
                 var dAliasSrc = new SourceRef(dSource, nameof(BoardDefinition.Aliases));
 
+                var optionalAliasNames = new HashSet<string>(
+                    mainPlatform.Firmware.OptionalAliases.Select(static o => o.Alias),
+                    StringComparer.Ordinal);
+
                 foreach (var (reqAlias, mainTarget) in mainPlatform.Aliases.OrderBy(kv => kv.Key, StringComparer.Ordinal))
                 {
+                    if (optionalAliasNames.Contains(reqAlias))
+                        continue;
+
                     if (!dPlatform.Aliases.TryGetValue(reqAlias, out var dTarget))
                     {
                         ctx.Error(dAliasSrc, "OSCFG_CONFIG_MISSING",

@@ -49,7 +49,7 @@ static void TestCValueClosednessAndContracts(MetadataReference hardwareRef)
 
     var expectedSubtypes = new[]
     {
-        typeof(CInt), typeof(CBool), typeof(CStr), typeof(CIdent),
+        typeof(CInt), typeof(CBool), typeof(CStr), typeof(CBytes), typeof(CIdent),
         typeof(CStruct), typeof(CArray), typeof(CNull),
         typeof(CRefNode), typeof(CRefProvider), typeof(CRefStorage)
     }.OrderBy(t => t.FullName, StringComparer.Ordinal).ToArray();
@@ -60,7 +60,7 @@ static void TestCValueClosednessAndContracts(MetadataReference hardwareRef)
         .ToArray();
 
     Assert(actualSubtypes.SequenceEqual(expectedSubtypes),
-        $"Expected exact 10 CValue subclasses, got [{string.Join(", ", actualSubtypes.Select(t => t.Name))}].");
+        $"Expected exact 11 CValue subclasses, got [{string.Join(", ", actualSubtypes.Select(t => t.Name))}].");
     Assert(actualSubtypes.All(t => t.IsSealed), "All CValue subclasses must be sealed.");
 
     // Roslyn external subclassing must fail with CS0122 (private protected ctor)

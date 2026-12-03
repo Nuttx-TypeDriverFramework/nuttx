@@ -74,8 +74,8 @@ try
             aliasProps.GetProperty("sdcard").GetProperty("value").GetString() != "sd0")
             throw new Exception("FdtDecoder did not decode aliases (debug, modbus, sdcard).");
         var devicesNode = rootNode.GetProperty("nodes").GetProperty("devices");
-        if (devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() != 3)
-            throw new Exception("FdtDecoder did not decode 3 device nodes (uart0, uart1, sd0).");
+        if (devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() != 8)
+            throw new Exception("FdtDecoder did not decode 8 device nodes (uart0, uart1, sd0, usb0, usb_cdc0, usb_bulk0, usb_net0, usb_msc0).");
         var uart0 = devicesNode.GetProperty("nodes").GetProperty("uart0");
         var uart0Dma = uart0.GetProperty("nodes").GetProperty("family-config").GetProperty("nodes").GetProperty("dma").GetProperty("properties");
         if (uart0.GetProperty("properties").GetProperty("compatible").GetProperty("value").GetString() != "st,stm32h7-uart" ||

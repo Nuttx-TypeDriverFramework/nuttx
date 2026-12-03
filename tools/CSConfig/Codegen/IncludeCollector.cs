@@ -69,6 +69,10 @@ public sealed class IncludeCollector
                     Add("<stddef.h>");
                 break;
 
+            case CBytes:
+                Add("<stdint.h>");
+                break;
+
             case CBool:
                 Add("<stdbool.h>");
                 break;

@@ -4523,6 +4523,7 @@ static int test_sdmmc_query_presence_and_media_watch(void)
    * and CD IRQ notifies device-level media watcher!
    */
   g_hc.card_present = true;
+  TEST_CHECK(os_block_unwatch_media(&k_alias_sdcard, &sink.base).code == OS_OK);
   memset(&state, 0, sizeof(state));
   res = os_block_watch_media(&k_alias_sdcard,
                              &sink.base,
@@ -4541,8 +4542,7 @@ static int test_sdmmc_query_presence_and_media_watch(void)
   os_sdmmc_hc_notify_card_detect(&g_sdmmc_slot, false);
   TEST_CHECK(sink.events == (LONG)OS_BLOCK_EV_MEDIA_REMOVED);
 
-  TEST_CHECK(os_block_watch_media(&k_alias_sdcard, NULL, 0u, &state).code == OS_OK);
-  TEST_CHECK(!state.present);
+  TEST_CHECK(os_block_unwatch_media(&k_alias_sdcard, &sink.base).code == OS_OK);
 
   InterlockedExchange(&sink.events, 0);
   os_sdmmc_hc_notify_card_detect(&g_sdmmc_slot, true);

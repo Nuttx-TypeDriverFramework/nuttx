@@ -29,8 +29,14 @@ HEADER_DESCRIPTIONS: dict[str, str] = {
     "uart.h": "Point-to-point exclusive UART session API (`open -> send / read -> close`), single kernel RX ring, `os_uart_listener`, and diagnostics.",
     "spi.h": "Multi-slave SPI bus session API with per-transaction bus arbitration and `keep_cs_active` sequences.",
     "mtd.h": "NOR/NAND flash MTD storage session API (`os_mtd_get_info`, `os_mtd_read`, `os_mtd_write`, `os_mtd_erase`).",
-    "block.h": "Managed block storage session API (`os_block`, `os_block_get_info`, `os_block_read`, `os_block_write`, `os_block_sync`, `os_block_trim`, `os_block_abort`, `os_block_listener`).",
+    "block.h": "Managed block storage session API (`os_block`, `os_block_get_info`, `os_block_read`, `os_block_write`, `os_block_sync`, `os_block_trim`, `os_block_abort`, `os_block_watch_media`, `os_block_unwatch_media`, `os_block_automount_suspend`, `os_block_automount_resume`).",
     "console.h": "Early-to-late `/dev/console` handoff lifecycle hooks.",
+    "usb_spec.h": "Shared USB 2.0 / CDC-ACM / CDC-NCM / MSC BOT / SCSI / MS OS 2.0 protocol constants, setup packet layout, and alignment-safe endianness helpers.",
+    "usb_dev.h": "Typed USB Device controller API (`os_usb_dev_open`, `connect`, `disconnect`, `set_serial_string`, `get_state`, multi-observer `watch`/`unwatch`, cursor-based `wait_event`).",
+    "usb_serial.h": "Typed USB CDC-ACM virtual serial API (`os_usb_serial_open`, `read`, `write`, `drain`, `abort`, `get_state`, `set_listener`).",
+    "usb_bulk.h": "Typed USB Vendor Bulk (WinUSB) packet API (`os_usb_bulk_open`, `send_packet`, `recv_packet`, `abort`, `is_connected`, `set_listener`).",
+    "usb_msc.h": "Typed USB Mass Storage (BOT + SCSI) card reader mechanism API (`os_usb_msc_open`, `attach_media`, `detach_media`, `poll_step`, `service_start`/`stop`, `wait_event`, `get_state`).",
+    "usb_net.h": "Typed USB CDC-NCM virtual Ethernet observation API (`os_usb_net_open`, `close`, `get_info`, `get_stats`, `set_listener`).",
     "backend/uart.h": "Intrusive `os_uart_backend` contract with split `tx_poll`/`tx_irq`/`tx_dma` and `rx_poll`/`rx_start_irq`/`rx_start_dma` primitive slots plus ISR callbacks.",
     "backend/uart_storage.h": "Static storage definition `os_uart_dev` (restricted to generated `typed_firmware.c` and UART family runtime).",
     "backend/spi.h": "Intrusive `os_spi_backend` contract with split `xfer_poll`/`xfer_irq`/`xfer_dma` primitive slots, `OS_SPI_POLL_FASTPATH_BYTES`, and ISR completion callback.",
@@ -41,6 +47,12 @@ HEADER_DESCRIPTIONS: dict[str, str] = {
     "backend/block_storage.h": "Static storage definition `os_block_dev` (restricted to generated `typed_firmware.c` and block family runtime).",
     "backend/sdmmc.h": "Chip-independent SD v2.0 / eMMC v4.51/v5.1 protocol core (`os_sdmmc_slot`, `os_sdmmc_cmd`, `os_sdmmc_bus_config`, `os_sdmmc_slot_caps`, `os_sdmmc_hc_backend_ops`, ISR callbacks).",
     "backend/sync.h": "Kernel/backend semaphore deadline helpers (`os_typed_sem_wait_deadline`, `os_typed_sem_drain`, restricted to kernel families/protocols and SoC drivers).",
+    "backend/usb_dev.h": "Intrusive `os_usb_udc_backend` (split IRQ/DMA slots) and `os_usb_function` composite contracts, plus kernel-managed endpoint transport and family reset declarations.",
+    "backend/usb_dev_storage.h": "Static storage definition `os_usb_dev_instance` (restricted to generated `typed_firmware.c` and USB_DEV family runtime).",
+    "backend/usb_serial_storage.h": "Static storage definition `os_usb_serial_instance` (restricted to generated `typed_firmware.c` and USB_SERIAL family runtime).",
+    "backend/usb_bulk_storage.h": "Static storage definition `os_usb_bulk_instance` (restricted to generated `typed_firmware.c` and USB_BULK family runtime).",
+    "backend/usb_msc_storage.h": "Static storage definition `os_usb_msc_instance` (restricted to generated `typed_firmware.c` and USB_MSC family runtime).",
+    "backend/usb_net_storage.h": "Static storage definition `os_usb_net_instance` (restricted to generated `typed_firmware.c` and USB_NET family runtime).",
 }
 
 

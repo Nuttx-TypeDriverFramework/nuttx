@@ -43,8 +43,12 @@ os_result os_block_watch_media_port(os_block_port *port,
                                     os_block_listener *listener,
                                     uint32_t event_mask,
                                     os_block_media_state *out_initial_state);
+os_result os_block_unwatch_media_port(os_block_port *port,
+                                      os_block_listener *listener);
 os_result os_block_resolve_port_by_alias(const os_block_alias *alias,
                                          os_block_port **out_port);
+os_result os_block_resolve_port_by_path(const char *path,
+                                        os_block_port **out_port);
 os_block_port *os_block_find_automount_port(void);
 void os_block_automount_reset(void);
 
