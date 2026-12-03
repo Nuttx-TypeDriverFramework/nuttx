@@ -123,7 +123,11 @@ public static class TypedFirmwareEmitter
         sb.Append("#define OS_TYPED_ALLOW_STORAGE_HEADERS 1\n");
         sb.Append(includes.FormatDirectives());
         sb.Append('\n');
-        sb.Append($"_Static_assert(OS_DTB_FORMAT_VERSION == {PlatformDtbWriter.FormatVersion}u, \"DTB format version mismatch\");\n\n");
+        sb.Append($"_Static_assert(OS_DTB_FORMAT_VERSION == {PlatformDtbWriter.FormatVersion}u, \"DTB format version mismatch\");\n");
+        sb.Append($"_Static_assert((uint32_t)OS_RESOURCE_CLOCK == {(uint)ResourceKind.Clock}u, \"OS_RESOURCE_CLOCK mismatch\");\n");
+        sb.Append($"_Static_assert((uint32_t)OS_RESOURCE_PIN == {(uint)ResourceKind.Pin}u, \"OS_RESOURCE_PIN mismatch\");\n");
+        sb.Append($"_Static_assert((uint32_t)OS_RESOURCE_IRQ == {(uint)ResourceKind.Irq}u, \"OS_RESOURCE_IRQ mismatch\");\n");
+        sb.Append($"_Static_assert((uint32_t)OS_RESOURCE_DMA == {(uint)ResourceKind.Dma}u, \"OS_RESOURCE_DMA mismatch\");\n\n");
 
         // 1. HAL constant _Static_asserts.
         if (numericIdents.Count > 0)
@@ -309,13 +313,10 @@ public static class TypedFirmwareEmitter
             }
         }
 
-        // 3. Static RAM pools & family storage pools.
-        uint deviceCapacity = ComputeDeviceCapacity(profile);
-        uint resourceCapacity = ComputeResourceCapacity(profile, deviceCapacity);
-        uint memWinArenaBytes = checked((uint)main.MemoryWindows.Count * 128u);
-        uint configArenaBytes = (deviceCapacity > 0u || main.MemoryWindows.Count > 0)
-            ? Math.Max(4096u, checked(deviceCapacity * 1024u + memWinArenaBytes))
-            : 0u;
+        // 3. Static RAM pools & family storage pools (strictly MainBoard + MainBoard.Firmware per Gate 1 / I39).
+        uint deviceCapacity = EmitterHelpers.ComputeFirmwareDeviceCapacity(main, profile.GetFamilyCapacity);
+        uint resourceCapacity = EmitterHelpers.ComputeFirmwareResourceCapacity(main, deviceCapacity);
+        uint configArenaBytes = EmitterHelpers.ComputeFirmwareConfigArenaBytes(main, deviceCapacity, resourceCapacity);
 
         if (deviceCapacity > 0u)
         {
@@ -350,7 +351,7 @@ public static class TypedFirmwareEmitter
             for (int i = 0; i < storagePools.Count; i++)
             {
                 var pool = storagePools[i];
-                ulong masterMask = ResolveMasterMask(main.MemoryWindows, pool.MemoryDomain);
+                ulong masterMask = EmitterHelpers.ResolvePoolMasterMask(main.Chip, main.MemoryWindows, pool.MemoryDomain);
                 string domainExpr = string.IsNullOrWhiteSpace(pool.MemoryDomain)
                     ? "NULL"
                     : CValueEmitter.EscapeStringLiteral(pool.MemoryDomain);
@@ -555,56 +556,6 @@ public static class TypedFirmwareEmitter
         sb.Append("};\n");
 
         return sb.ToString();
-    }
-
-    private static uint ComputeDeviceCapacity(HardwareProfile profile)
-    {
-        uint total = 0u;
-        foreach (var pkg in NuttXFamilyRegistry.All)
-        {
-            if (profile.MainPlatform.IncludedFamilies.Any(
-                f => NuttXFamilyRegistry.TryGetPackage(f, out var p) && ReferenceEquals(p, pkg)))
-            {
-                total = checked(total + profile.GetFamilyCapacity(pkg.Family).GetValueOrDefault("devices", 0u));
-            }
-        }
-
-        foreach (var dev in profile.MainPlatform.Devices)
-        {
-            if (!NuttXFamilyRegistry.TryGetPackage(dev.Family, out _))
-                total = checked(total + 1u);
-        }
-
-        foreach (var sup in profile.MainBoard.Firmware.AlsoSupport)
-        {
-            if (!NuttXFamilyRegistry.TryGetPackage(sup.Driver.Family, out _))
-                total = checked(total + sup.MaxDevices);
-        }
-
-        uint mainCount = checked((uint)profile.MainPlatform.Devices.Count);
-        return Math.Max(total, mainCount);
-    }
-
-    private static uint ComputeResourceCapacity(HardwareProfile profile, uint deviceCapacity)
-    {
-        if (deviceCapacity == 0u)
-            return 0u;
-
-        uint maxResources = checked((uint)profile.MainPlatform.Devices.Sum(d => d.Resources.Count()));
-        return Math.Max(maxResources, checked(deviceCapacity * 8u));
-    }
-
-    private static ulong ResolveMasterMask(IReadOnlyList<MemoryWindow> windows, string? domain)
-    {
-        if (string.IsNullOrWhiteSpace(domain))
-            return 0UL;
-        string trimmed = domain.Trim();
-        for (int i = 0; i < windows.Count; i++)
-        {
-            if (string.Equals(windows[i].Name.Trim(), trimmed, StringComparison.OrdinalIgnoreCase))
-                return windows[i].MasterMask;
-        }
-        return 0UL;
     }
 
     private static void CollectNumericCIdents(

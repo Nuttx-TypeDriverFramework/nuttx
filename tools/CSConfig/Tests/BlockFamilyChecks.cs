@@ -710,6 +710,271 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
 
     // Tightness proof: 640B (192 + 192 + 256) is exact worst-case bound and succeeds!
     _ = HardwareProfile.From(new HighAlignWorstPadMainBoard(explicitRxCapBytes: 640u));
+
+    // 2.13 [EXP-06], [EXP-07], [EXP-08], [EXP-18] Round-1 Expert Audit Regressions
+    {
+        // [EXP-18]: Standalone Validate() on UartNodeBase, SpiBusNodeBase, and BlockNodeBase
+        // each catches invalid identifier "0bad" with 1 OSCFG_TOPOLOGY error, while
+        // HardwareProfile.From / NuttXPlatform.Validate emits ZERO duplicate OSCFG_TOPOLOGY errors!
+        var standaloneUartCtx = new ValidationContext();
+        new FakeUartDeviceNode("0bad", FakeBlockChip.Instance, instanceId: 1u, rxBytes: 256u).Validate(standaloneUartCtx);
+        Assert(standaloneUartCtx.Errors.Count == 1 && standaloneUartCtx.Errors[0].Category == "OSCFG_TOPOLOGY",
+            $"Expected 1 standalone OSCFG_TOPOLOGY error on UartNodeBase('0bad'), got {standaloneUartCtx.Errors.Count}.");
+
+        var standaloneSpiCtx = new ValidationContext();
+        new FakeSpiBusDeviceNode("0bad", FakeBlockChip.Instance).Validate(standaloneSpiCtx);
+        Assert(standaloneSpiCtx.Errors.Count == 1 && standaloneSpiCtx.Errors[0].Category == "OSCFG_TOPOLOGY",
+            $"Expected 1 standalone OSCFG_TOPOLOGY error on SpiBusNodeBase('0bad'), got {standaloneSpiCtx.Errors.Count}.");
+
+        var standaloneBlkCtx = new ValidationContext();
+        new FakeSdmmcSlotNode("0bad", FakeBlockChip.Instance).Validate(standaloneBlkCtx);
+        Assert(standaloneBlkCtx.Errors.Count == 1 && standaloneBlkCtx.Errors[0].Category == "OSCFG_TOPOLOGY",
+            $"Expected 1 standalone OSCFG_TOPOLOGY error on BlockNodeBase('0bad'), got {standaloneBlkCtx.Errors.Count}.");
+
+        foreach (IDeviceNode badDev in new IDeviceNode[]
+        {
+            new FakeUartDeviceNode("0bad", FakeBlockChip.Instance, instanceId: 1u, rxBytes: 256u),
+            new FakeSpiBusDeviceNode("0bad", FakeBlockChip.Instance),
+            new FakeSdmmcSlotNode("0bad", FakeBlockChip.Instance)
+        })
+        {
+            bool caught = false;
+            try
+            {
+                _ = HardwareProfile.From(new SingleDeviceTestBoard(FakeBlockChip.Instance, badDev));
+            }
+            catch (InvalidDataException ex)
+            {
+                caught = true;
+                string[] lines = ex.Message.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+                int topoCount = lines.Count(l => l.Contains("OSCFG_TOPOLOGY", StringComparison.Ordinal));
+                Assert(topoCount == 1,
+                    $"[EXP-18] Expected exactly 1 OSCFG_TOPOLOGY diagnostic for '{badDev.GetType().Name}', got {topoCount}:\n{ex.Message}");
+            }
+            Assert(caught, $"Expected HardwareProfile.From to reject invalid device name '0bad' for {badDev.GetType().Name}.");
+        }
+
+        // [EXP-08]: BlockFamily.Max(devices: 3) without explicit bounceBytes/bounceSectors:
+        //   - Scales bounceBytes by DefaultBounceSectors*512 per extra slot when DMA is used;
+        //   - Keeps bounceBytes == 0 when firmware is Poll/Irq-only!
+        var dmaScaledProfile = HardwareProfile.From(new CustomFirmwareBoard(
+            new FirmwareDecl
+            {
+                Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
+                Capacity = [BlockFamily.Max(devices: 3u)]
+            },
+            devices: [new FakeSdmmcSlotNode("sd0", FakeBlockChip.Instance, transport: TransportMode.Dma, bounceSectors: 8u)]));
+        Assert(dmaScaledProfile.BlockCapacity[BlockFamily.DevicesBudgetKey] == 3u &&
+               dmaScaledProfile.BlockCapacity[BlockFamily.BounceBytesBudgetKey] == 12_288u,
+            $"[EXP-08] Expected DMA-scaled BlockCapacity {{devices:3, bounceBytes:12288}}, got {dmaScaledProfile.BlockCapacity[BlockFamily.BounceBytesBudgetKey]}.");
+
+        var pollUnscaledProfile = HardwareProfile.From(new CustomFirmwareBoard(
+            new FirmwareDecl
+            {
+                Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
+                Capacity = [BlockFamily.Max(devices: 3u)]
+            },
+            devices: [new FakeSdmmcSlotNode("sd0", FakeBlockChip.Instance, transport: TransportMode.Poll)]));
+        Assert(pollUnscaledProfile.BlockCapacity[BlockFamily.DevicesBudgetKey] == 3u &&
+               pollUnscaledProfile.BlockCapacity[BlockFamily.BounceBytesBudgetKey] == 0u &&
+               !pollUnscaledProfile.RequiresDma,
+            $"[EXP-08] Expected Poll-only BlockCapacity {{devices:3, bounceBytes:0}}, got {pollUnscaledProfile.BlockCapacity[BlockFamily.BounceBytesBudgetKey]}.");
+
+        // [EXP-06]:
+        //   1) ExternalMemoryWindows on MainBoard enables Tier-2B DMA master 15 validation AND alters fingerprint;
+        //   2) DerivedBoard with ExternalMemoryWindows leaves MainBoard fingerprint & typed_firmware.c 100% invariant (I39);
+        //   3) Changing MainBoard named-domain pool size (g_os_block_storage 2048B vs 4096B) alters fingerprint!
+        var baseNoExtProfile = HardwareProfile.From(new ExtWindowMainTestBoard(includeExtWindow: false, useMaster15: false));
+        var mainWithExtProfile = HardwareProfile.From(new ExtWindowMainTestBoard(includeExtWindow: true, useMaster15: true));
+        var mainPlusExtDerivedProfile = HardwareProfile.From(
+            new ExtWindowMainTestBoard(includeExtWindow: false, useMaster15: false),
+            [(new ExtWindowDerivedTestBoard(), "devicetree/derived/ext_win_derived.cs")]);
+        Assert(FirmwareFingerprintEmitter.ComputeHex(baseNoExtProfile) != FirmwareFingerprintEmitter.ComputeHex(mainWithExtProfile),
+            "[EXP-06] MainBoard.ExternalMemoryWindows change must alter firmware fingerprint.");
+        Assert(FirmwareFingerprintEmitter.ComputeHex(baseNoExtProfile) == FirmwareFingerprintEmitter.ComputeHex(mainPlusExtDerivedProfile),
+            "[EXP-06 / I39] DerivedBoard ExternalMemoryWindows must NEVER alter MainBoard firmware fingerprint.");
+        byte[] baseFpBytes = FirmwareFingerprintEmitter.ComputeBytes(baseNoExtProfile);
+        byte[] derivedFpBytes = FirmwareFingerprintEmitter.ComputeBytes(mainPlusExtDerivedProfile);
+        byte[] baseMainDtb = NuttXDtbEmitter.EmitDtb(baseNoExtProfile.MainPlatform, baseFpBytes);
+        byte[] derivedMainDtb = NuttXDtbEmitter.EmitDtb(mainPlusExtDerivedProfile.MainPlatform, derivedFpBytes);
+        Assert(TypedFirmwareEmitter.Emit(baseNoExtProfile, baseMainDtb, baseFpBytes) ==
+               TypedFirmwareEmitter.Emit(mainPlusExtDerivedProfile, derivedMainDtb, derivedFpBytes),
+            "[EXP-06 / I39] DerivedBoard ExternalMemoryWindows must NEVER alter MainBoard typed_firmware.c.");
+
+        var named2kProfile = HardwareProfile.From(
+            new SingleDeviceTestBoard(FakeBlockChip.Instance,
+                new FakeSdmmcSlotNode("sd0", FakeBlockChip.Instance, bounceSectors: 4u, bounceMemoryDomain: "AXI_SRAM")));
+        var named4kProfile = HardwareProfile.From(
+            new SingleDeviceTestBoard(FakeBlockChip.Instance,
+                new FakeSdmmcSlotNode("sd0", FakeBlockChip.Instance, bounceSectors: 8u, bounceMemoryDomain: "AXI_SRAM")));
+        Assert(FirmwareFingerprintEmitter.ComputeHex(named2kProfile) != FirmwareFingerprintEmitter.ComputeHex(named4kProfile),
+            "[EXP-06] Changing MainBoard named-domain storage pool (g_os_block_storage 2048B vs 4096B) must alter firmware fingerprint.");
+
+        // [EXP-07]: ValidatePlatformFitsFirmwarePools rejects DerivedBoard exceeding g_os_resource_pool or g_os_config_arena
+        ExpectOscfgError(
+            () => HardwareProfile.From(
+                new ResourceBudgetMainBoard(),
+                [(new ExcessResourcesDerivedBoard(), "devicetree/derived/excess_res.cs")]),
+            "OSCFG_CONFIG_MISSING",
+            "g_os_resource_pool capacity",
+            "EXP07-DerivedExceedsResourcePool");
+
+        ExpectOscfgError(
+            () => HardwareProfile.From(
+                new ResourceBudgetMainBoard(),
+                [(new ExcessArenaDerivedBoard(), "devicetree/derived/excess_arena.cs")]),
+            "OSCFG_CONFIG_MISSING",
+            "g_os_config_arena",
+            "EXP07-DerivedExceedsConfigArena");
+
+        // [EXP-06 Round-2]: Non-DMA UartNodeBase (Irq) & custom IDeviceNode CRefStorage domain checks
+        ExpectOscfgError(
+            () => HardwareProfile.From(
+                new SingleDeviceTestBoard(FakeBlockChip.Instance,
+                    new FakeUartDomainNode("u_irq_missing", FakeBlockChip.Instance, rxDomain: "NO_SUCH_RAM"))),
+            "OSCFG_DMA_DOMAIN",
+            "was not found",
+            "EXP06-IrqUartMissingDomain");
+        ExpectOscfgError(
+            () => HardwareProfile.From(
+                new SingleDeviceTestBoard(FakeBlockChip.Instance,
+                    new FakeUartDomainNode("u_irq_ro", FakeBlockChip.Instance, rxDomain: "FLASH"))),
+            "OSCFG_DMA_DOMAIN",
+            "is not read-write",
+            "EXP06-IrqUartReadOnlyDomain");
+        ExpectOscfgError(
+            () => HardwareProfile.From(
+                new SingleDeviceTestBoard(FakeBlockChip.Instance,
+                    new FakeUartDomainNode("u_irq_sram2", FakeBlockChip.Instance, rxDomain: "SRAM2"))),
+            "OSCFG_DMA_DOMAIN",
+            "default .bss RAM window 'AXI_SRAM'",
+            "EXP06-IrqUartNonBssDomain");
+
+        ExpectOscfgError(
+            () => HardwareProfile.From(
+                new SingleDeviceTestBoard(FakeBlockChip.Instance,
+                    new CustomAlignedUartStorageNode("u_cust_ro", FakeBlockChip.Instance, bytes: 256u, align: 64u, memoryDomain: "FLASH"))),
+            "OSCFG_DMA_DOMAIN",
+            "is not read-write",
+            "EXP06-CustomStorageReadOnlyDomain");
+        ExpectOscfgError(
+            () => HardwareProfile.From(
+                new SingleDeviceTestBoard(FakeBlockChip.Instance,
+                    new CustomAlignedUartStorageNode("u_cust_sram2", FakeBlockChip.Instance, bytes: 256u, align: 64u, memoryDomain: "SRAM2"))),
+            "OSCFG_DMA_DOMAIN",
+            "default .bss RAM window 'AXI_SRAM'",
+            "EXP06-CustomStorageNonBssDomain");
+
+        // [EXP-06 Round-2]: Single-device storage > MemoryWindow.Size AND combined null + "AXI_SRAM" default .bss overflow
+        ExpectOscfgError(
+            () => HardwareProfile.From(
+                new SingleDeviceTestBoard(TinyRamChip.Instance,
+                    new FakeSdmmcSlotNode("sd_over_win", TinyRamChip.Instance, bounceSectors: 16u))),
+            "OSCFG_DMA_DOMAIN",
+            "exceeds window size",
+            "EXP06-SingleDeviceExceedsWindowSize");
+        ExpectOscfgError(
+            () => HardwareProfile.From(
+                new MultiDeviceTestBoard(
+                    TinyRamChip.Instance,
+                    [
+                        new FakeSdmmcSlotNode("sd_def", TinyRamChip.Instance, instanceId: 1u, bounceSectors: 6u, vfsPath: "/dev/sd0"),
+                        new FakeSdmmcSlotNode("sd_exp", TinyRamChip.Instance, instanceId: 2u, bounceSectors: 6u, vfsPath: "/dev/sd1", bounceMemoryDomain: "AXI_SRAM")
+                    ])),
+            "OSCFG_DMA_DOMAIN",
+            "exceeds window size",
+            "EXP06-CombinedUnpinnedAndExplicitDefaultRamOverflow");
+
+        // [EXP-07 Round-2]: EstimatePlatformConfigArenaBytes counts non-numeric CIdent (OS_DTB_FIELD_STR)
+        ExpectOscfgError(
+            () => HardwareProfile.From(
+                new NonNumericIdentArenaMainBoard(),
+                [(new NonNumericIdentArenaDerivedBoard(), "devicetree/derived/ident_arena.cs")]),
+            "OSCFG_CONFIG_MISSING",
+            "g_os_config_arena",
+            "EXP07-NonNumericCIdentArenaOverflow");
+
+        // [R2-04]:
+        //   1) node.Chip == null falls back to board Chip via PlatformValidationScope (catches non-.bss SRAM2 even when SRAM2 is first window);
+        //   2) SpiBusNodeBase CRefStorage is NOT skipped by validatedByBase AND never skips !allocated pool check;
+        //   3) BlockNodeBase secondary HwConfig CRefStorage is NOT skipped by validatedByBase!
+        {
+            bool caughtNullChip = false;
+            try
+            {
+                _ = HardwareProfile.From(new SingleDeviceTestBoard(
+                    SecondWindowBssChip.Instance,
+                    new NullChipBlockNode("sd_null_chip", bounceMemoryDomain: "SRAM2")));
+            }
+            catch (InvalidDataException ex)
+            {
+                caughtNullChip = true;
+                string[] lines = ex.Message.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+                int dmaDomCount = lines.Count(l => l.Contains("OSCFG_DMA_DOMAIN", StringComparison.Ordinal));
+                Assert(dmaDomCount == 1 && ex.Message.Contains("default .bss RAM window 'AXI_SRAM'", StringComparison.Ordinal),
+                    $"[R2-04] Expected 1 OSCFG_DMA_DOMAIN for NullChipBlockNode('SRAM2'), got {dmaDomCount}:\n{ex.Message}");
+            }
+            Assert(caughtNullChip, "[R2-04] Expected NullChipBlockNode('SRAM2') to fail with OSCFG_DMA_DOMAIN.");
+
+            bool caughtSpiMissingDom = false;
+            try
+            {
+                _ = HardwareProfile.From(new SingleDeviceTestBoard(
+                    FakeBlockChip.Instance,
+                    new SpiWithCustomStorageNode("spi_bad_dom", FakeBlockChip.Instance, memoryDomain: "NO_SUCH_RAM")));
+            }
+            catch (InvalidDataException ex)
+            {
+                caughtSpiMissingDom = true;
+                Assert(ex.Message.Contains("OSCFG_DMA_DOMAIN", StringComparison.Ordinal) &&
+                       ex.Message.Contains("was not found", StringComparison.OrdinalIgnoreCase) &&
+                       ex.Message.Contains("OSCFG_CONFIG_MISSING", StringComparison.Ordinal) &&
+                       ex.Message.Contains("spi_scratch", StringComparison.Ordinal),
+                    $"[R2-04] Expected both OSCFG_DMA_DOMAIN and OSCFG_CONFIG_MISSING for SpiWithCustomStorageNode('NO_SUCH_RAM'), got:\n{ex.Message}");
+            }
+            Assert(caughtSpiMissingDom, "[R2-04] Expected SpiWithCustomStorageNode('NO_SUCH_RAM') to fail.");
+
+            ExpectOscfgError(
+                () => HardwareProfile.From(new SingleDeviceTestBoard(
+                    FakeBlockChip.Instance,
+                    new SpiWithCustomStorageNode("spi_sram2", FakeBlockChip.Instance, memoryDomain: "SRAM2"))),
+                "OSCFG_DMA_DOMAIN",
+                "default .bss RAM window 'AXI_SRAM'",
+                "R204-SpiCustomStorageNonBssDomain");
+
+            ExpectOscfgError(
+                () => HardwareProfile.From(new SingleDeviceTestBoard(
+                    FakeBlockChip.Instance,
+                    new BlockWithExtraHwStorageNode("sd_extra_ro", FakeBlockChip.Instance, extraDomain: "FLASH"))),
+                "OSCFG_DMA_DOMAIN",
+                "is not read-write",
+                "R204-BlockSecondaryStorageReadOnly");
+
+            ExpectOscfgError(
+                () => HardwareProfile.From(new SingleDeviceTestBoard(
+                    FakeBlockChip.Instance,
+                    new BlockWithExtraHwStorageNode("sd_extra_sram2", FakeBlockChip.Instance, extraDomain: "SRAM2"))),
+                "OSCFG_DMA_DOMAIN",
+                "default .bss RAM window 'AXI_SRAM'",
+                "R204-BlockSecondaryStorageNonBss");
+
+            ExpectOscfgError(
+                () => HardwareProfile.From(new SingleDeviceTestBoard(
+                    FakeBlockChip.Instance,
+                    new BlockWithExtraHwStorageNode("sd_extra_unalloc", FakeBlockChip.Instance, extraDomain: null))),
+                "OSCFG_CONFIG_MISSING",
+                "extra_meta",
+                "R204-BlockSecondaryStorageUnallocated");
+
+            ExpectOscfgError(
+                () => HardwareProfile.From(new SingleDeviceTestBoard(
+                    FakeBlockChip.Instance,
+                    new OverridesValidateWithoutBaseBlockNode("sd_no_base_val", FakeBlockChip.Instance, bounceMemoryDomain: "FLASH"))),
+                "OSCFG_DMA_DOMAIN",
+                "is not read-write",
+                "R204-OverriddenValidateWithoutBaseStillChecked");
+        }
+    }
 }
 
 // ============================================================================
@@ -784,6 +1049,7 @@ try
         #ifndef __TEST_FAKE_SDMMC_H
         #define __TEST_FAKE_SDMMC_H
         #include <nuttx/typed/driver.h>
+        #include <nuttx/typed/provider.h>
         #include <stdbool.h>
         #include <stdint.h>
 
@@ -795,7 +1061,16 @@ try
           bool removable;
         };
 
+        struct fake_clk_cfg { uint32_t clk_id; };
+        struct fake_pin_cfg { uint32_t pin_id; };
+        struct fake_irq_cfg { uint32_t irqn; };
+        struct fake_dma_cfg { uint32_t ch; };
+
         OS_DRIVER_DECLARE(fake_sdmmc_driver, struct fake_sdmmc_hw_config);
+        OS_CLOCK_PROVIDER_DECLARE(fake_clk_prov, struct fake_clk_cfg);
+        OS_PIN_PROVIDER_DECLARE(fake_pin_prov, struct fake_pin_cfg);
+        OS_IRQ_PROVIDER_DECLARE(fake_irq_prov, struct fake_irq_cfg);
+        OS_DMA_PROVIDER_DECLARE(fake_dma_prov, struct fake_dma_cfg);
         #endif
         """, new UTF8Encoding(false));
     File.WriteAllText(Path.Combine(stubInc, "fake_uart.h"), """
@@ -844,7 +1119,7 @@ try
     string derivedDtbPath = Path.Combine(genDir, "derived-dual-emmc.dtb");
     VerifyDtbParity(mainDtbPath, cliDll, roundtripExe, expectedSdcardTarget: "sd0", expectedSd0VfsPath: "/dev/sd0", expectedSd0BounceBytes: 4096u);
     VerifyDtbParity(derivedDtbPath, cliDll, roundtripExe, expectedSdcardTarget: "sd0", expectedSd0VfsPath: "/dev/sd0", expectedSd0BounceBytes: 4096u, expectEmmc0: true);
-    VerifyRuntimeCDecode(nuttxRoot, stubInc, outDir, mainDtbPath, derivedDtbPath, work.FullName);
+    VerifyRuntimeCDecode(nuttxRoot, stubInc, outDir, mainDtbPath, derivedDtbPath, work.FullName, roundtripExe);
 
     // [B3-3].1: End-to-end verification of vfsPath: null (raw-only block device without VFS inode)
     {
@@ -861,7 +1136,7 @@ try
 
         string nullVfsDtb = Path.Combine(outNullVfs, "generated", "typed", "board.dtb");
         VerifyDtbParity(nullVfsDtb, cliDll, roundtripExe, expectedSdcardTarget: "sd0", expectedSd0VfsPath: "", expectedSd0BounceBytes: 4096u);
-        VerifyNullVfsRuntimeCDecode(nuttxRoot, stubInc, outNullVfs, work.FullName);
+        VerifyNullVfsRuntimeCDecode(nuttxRoot, stubInc, outNullVfs, work.FullName, roundtripExe);
     }
 
     // Also test Tier-2B / Poll mode (zero bounceSectors): zero g_os_block_bounce_pool emitted, compiles cleanly
@@ -896,7 +1171,7 @@ try
 
         CompileGeneratedFirmwareArmGcc(armGcc, stubInc, outCross, Path.Combine(work.FullName, "typed_firmware_cross.o"));
         string crossDerivedDtb = Path.Combine(outCross, "generated", "typed", "derived-cross-uart-block.dtb");
-        VerifyCrossFamilyRuntimeCDecode(nuttxRoot, stubInc, outCross, crossDerivedDtb, work.FullName);
+        VerifyCrossFamilyRuntimeCDecode(nuttxRoot, stubInc, outCross, crossDerivedDtb, work.FullName, roundtripExe);
     }
 
     // [B3-R1b] Probe #2: Reverse-lexicographic [sd_z(4096B, "AXI_SRAM"), sd_a(2048B, "AXI_SRAM")] merged pool + real boot
@@ -917,10 +1192,29 @@ try
 
         CompileGeneratedFirmwareArmGcc(armGcc, stubInc, outRevLex, Path.Combine(work.FullName, "typed_firmware_revlex.o"));
         string revLexDerivedDtb = Path.Combine(outRevLex, "generated", "typed", "derived-rev-lex.dtb");
-        VerifyReverseLexNamedDomainRuntimeCDecode(nuttxRoot, stubInc, outRevLex, revLexDerivedDtb, work.FullName);
+        VerifyReverseLexNamedDomainRuntimeCDecode(nuttxRoot, stubInc, outRevLex, revLexDerivedDtb, work.FullName, roundtripExe);
     }
 
-    Console.WriteLine("All BlockFamilyChecks ([ARCH-B3-1..4] + [B3-1..3] + [B3-R1a..c], SSOT registry, 55+ negative gates, cross-family & named-domain C boot) passed.");
+    // End-to-end C# -> C os_platform_boot() parity across ALL 4 provider kinds (Clock/Pin/Irq/Dma)
+    {
+        var allProvProfile = HardwareProfile.From(
+            new AllFourProvidersMainBoard(),
+            mainSourceFile: "devicetree/board.cs");
+        string outAllProv = Path.Combine(work.FullName, "out-all-providers");
+        PlatformArtifacts.Write(outAllProv, allProvProfile);
+
+        string allProvFwC = File.ReadAllText(Path.Combine(outAllProv, "generated", "typed", "typed_firmware.c"));
+        Assert(allProvFwC.Contains("OS_RESOURCE_CLOCK == 0u", StringComparison.Ordinal) &&
+               allProvFwC.Contains("OS_RESOURCE_PIN == 1u", StringComparison.Ordinal) &&
+               allProvFwC.Contains("OS_RESOURCE_IRQ == 2u", StringComparison.Ordinal) &&
+               allProvFwC.Contains("OS_RESOURCE_DMA == 3u", StringComparison.Ordinal),
+            "typed_firmware.c must emit compile-time _Static_assert parity checks for all 4 os_resource_kind values.");
+
+        CompileGeneratedFirmwareArmGcc(armGcc, stubInc, outAllProv, Path.Combine(work.FullName, "typed_firmware_all_prov.o"));
+        VerifyAllFourProvidersRuntimeCBoot(nuttxRoot, stubInc, outAllProv, work.FullName, roundtripExe);
+    }
+
+    Console.WriteLine("All BlockFamilyChecks ([ARCH-B3-1..4] + [B3-1..3] + [B3-R1a..c], SSOT registry, 55+ negative gates, 4-provider & cross-family C boot) passed.");
 }
 finally
 {
@@ -1022,7 +1316,8 @@ static void VerifyRuntimeCDecode(
     string outDir,
     string mainDtbPath,
     string derivedDtbPath,
-    string workDir)
+    string workDir,
+    string roundtripExe)
 {
     string clang = RequireTool("clang");
     string harnessC = Path.Combine(workDir, "verify_block_dtb_decode.c");
@@ -1158,14 +1453,15 @@ static void VerifyRuntimeCDecode(
         }
         """, new UTF8Encoding(false));
 
-    CompileAndRunHostHarness(clang, nuttxRoot, stubInc, outDir, harnessC, harnessExe, [mainDtbPath, derivedDtbPath], workDir);
+    CompileAndRunHostHarness(clang, nuttxRoot, stubInc, outDir, harnessC, harnessExe, [mainDtbPath, derivedDtbPath], workDir, roundtripExe);
 }
 
 static void VerifyNullVfsRuntimeCDecode(
     string nuttxRoot,
     string stubInc,
     string outNullVfsDir,
-    string workDir)
+    string workDir,
+    string roundtripExe)
 {
     string clang = RequireTool("clang");
     string harnessC = Path.Combine(workDir, "verify_null_vfs_decode.c");
@@ -1218,7 +1514,7 @@ static void VerifyNullVfsRuntimeCDecode(
         }
         """, new UTF8Encoding(false));
 
-    CompileAndRunHostHarness(clang, nuttxRoot, stubInc, outNullVfsDir, harnessC, harnessExe, [], workDir);
+    CompileAndRunHostHarness(clang, nuttxRoot, stubInc, outNullVfsDir, harnessC, harnessExe, [], workDir, roundtripExe);
 }
 
 static void VerifyCrossFamilyRuntimeCDecode(
@@ -1226,7 +1522,8 @@ static void VerifyCrossFamilyRuntimeCDecode(
     string stubInc,
     string outCrossDir,
     string derivedDtbPath,
-    string workDir)
+    string workDir,
+    string roundtripExe)
 {
     string clang = RequireTool("clang");
     string harnessC = Path.Combine(workDir, "verify_cross_fam_decode.c");
@@ -1352,7 +1649,7 @@ static void VerifyCrossFamilyRuntimeCDecode(
         }
         """, new UTF8Encoding(false));
 
-    CompileAndRunHostHarness(clang, nuttxRoot, stubInc, outCrossDir, harnessC, harnessExe, [derivedDtbPath], workDir);
+    CompileAndRunHostHarness(clang, nuttxRoot, stubInc, outCrossDir, harnessC, harnessExe, [derivedDtbPath], workDir, roundtripExe);
 }
 
 static void VerifyReverseLexNamedDomainRuntimeCDecode(
@@ -1360,7 +1657,8 @@ static void VerifyReverseLexNamedDomainRuntimeCDecode(
     string stubInc,
     string outRevLexDir,
     string derivedDtbPath,
-    string workDir)
+    string workDir,
+    string roundtripExe)
 {
     string clang = RequireTool("clang");
     string harnessC = Path.Combine(workDir, "verify_rev_lex_decode.c");
@@ -1461,7 +1759,97 @@ static void VerifyReverseLexNamedDomainRuntimeCDecode(
         }
         """, new UTF8Encoding(false));
 
-    CompileAndRunHostHarness(clang, nuttxRoot, stubInc, outRevLexDir, harnessC, harnessExe, [derivedDtbPath], workDir);
+    CompileAndRunHostHarness(clang, nuttxRoot, stubInc, outRevLexDir, harnessC, harnessExe, [derivedDtbPath], workDir, roundtripExe);
+}
+
+static void VerifyAllFourProvidersRuntimeCBoot(
+    string nuttxRoot,
+    string stubInc,
+    string outAllProvDir,
+    string workDir,
+    string roundtripExe)
+{
+    string clang = RequireTool("clang");
+    string harnessC = Path.Combine(workDir, "verify_all_four_providers_boot.c");
+    string harnessExe = Path.Combine(workDir, OperatingSystem.IsWindows() ? "verify_all_four_providers_boot.exe" : "verify_all_four_providers_boot");
+
+    File.WriteAllText(harnessC, """
+        #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
+        #include <fake_sdmmc.h>
+        #include <generated/typed/devices.h>
+        #include <nuttx/typed/backend/block.h>
+        #include <nuttx/typed/platform.h>
+        #include <nuttx/typed/provider.h>
+        #include <stdio.h>
+        #include <stdint.h>
+
+        static uint32_t g_clk_seen = 0u;
+        static uint32_t g_pin_seen = 0u;
+        static uint32_t g_irq_seen = 0u;
+        static uint32_t g_dma_seen = 0u;
+
+        static os_result fake_clk_en(const struct fake_clk_cfg *c) { g_clk_seen = c->clk_id; return OS_RESULT_OK; }
+        static os_result fake_clk_dis(const struct fake_clk_cfg *c) { (void)c; return OS_RESULT_OK; }
+        static os_result fake_clk_rate(const struct fake_clk_cfg *c, uint64_t *hz) { (void)c; *hz = 100000000ULL; return OS_RESULT_OK; }
+        OS_CLOCK_PROVIDER(fake_clk_prov, struct fake_clk_cfg, fake_clk_en, fake_clk_dis, fake_clk_rate);
+
+        static os_result fake_pin_apply(const struct fake_pin_cfg *c) { g_pin_seen = c->pin_id; return OS_RESULT_OK; }
+        static os_result fake_pin_rel(const struct fake_pin_cfg *c) { (void)c; return OS_RESULT_OK; }
+        OS_PIN_PROVIDER(fake_pin_prov, struct fake_pin_cfg, fake_pin_apply, fake_pin_rel);
+
+        static os_result fake_irq_en(const struct fake_irq_cfg *c) { g_irq_seen = c->irqn; return OS_RESULT_OK; }
+        static os_result fake_irq_dis(const struct fake_irq_cfg *c) { (void)c; return OS_RESULT_OK; }
+        static os_result fake_irq_att(const struct fake_irq_cfg *c, os_irq_listener *l) { (void)c; (void)l; return OS_RESULT_OK; }
+        OS_IRQ_PROVIDER(fake_irq_prov, struct fake_irq_cfg, fake_irq_en, fake_irq_dis, fake_irq_att);
+
+        static os_result fake_dma_res(const struct fake_dma_cfg *c, os_dma_token *tok)
+        {
+          g_dma_seen = c->ch;
+          tok->slot = c->ch;
+          return OS_RESULT_OK;
+        }
+        static os_result fake_dma_rel(const os_dma_token *tok) { (void)tok; return OS_RESULT_OK; }
+        OS_DMA_PROVIDER(fake_dma_prov, struct fake_dma_cfg, fake_dma_res, fake_dma_rel);
+
+        static os_result fake_sdmmc_probe(const os_device_desc *dev, const struct fake_sdmmc_hw_config *cfg)
+        {
+          os_result r;
+          (void)cfg;
+          if (dev->resource_count != 4u) return (os_result){ OS_CONFIG_CONFLICT, OS_DOMAIN_PLATFORM, 0u, 1u };
+          r = os_device_irq_enable(dev);
+          if (r.code != OS_OK) return r;
+          r = os_device_dma_reserve(dev);
+          if (r.code != OS_OK) return r;
+          os_device_dma_release(dev);
+          return OS_RESULT_OK;
+        }
+        OS_DRIVER(fake_sdmmc_driver, struct fake_sdmmc_hw_config, fake_sdmmc_probe);
+
+        extern const os_platform_boot_desc g_os_platform_boot_desc;
+
+        int main(void)
+        {
+          os_result res = os_platform_boot(g_os_platform_boot_desc.default_dtb,
+                                           g_os_platform_boot_desc.default_dtb_size,
+                                           &g_os_platform_boot_desc);
+          if (res.code != OS_OK)
+            {
+              fprintf(stderr, "4-provider boot failed: code=%u domain=%u err=%s\n",
+                      res.code, res.domain, os_platform_last_boot_error());
+              return 50;
+            }
+          if (g_clk_seen != 101u || g_pin_seen != 202u ||
+              g_irq_seen != 303u || g_dma_seen != 404u)
+            {
+              fprintf(stderr, "4-provider decoded config mismatch: clk=%u pin=%u irq=%u dma=%u\n",
+                      g_clk_seen, g_pin_seen, g_irq_seen, g_dma_seen);
+              return 51;
+            }
+          return 0;
+        }
+        """, new UTF8Encoding(false));
+
+    CompileAndRunHostHarness(clang, nuttxRoot, stubInc, outAllProvDir, harnessC, harnessExe, [], workDir, roundtripExe);
 }
 
 static void CompileAndRunHostHarness(
@@ -1472,22 +1860,99 @@ static void CompileAndRunHostHarness(
     string harnessC,
     string harnessExe,
     IReadOnlyList<string> runArgs,
-    string workDir)
+    string workDir,
+    string roundtripExe)
 {
     string fwCPath = Path.Combine(outDir, "generated", "typed", "typed_firmware.c");
-    string cBuildDir = Path.Combine(workDir, "c-build");
     string hostInclude = Path.Combine(nuttxRoot, "drivers", "typed", "tests", "host_include");
     string libExt = OperatingSystem.IsWindows() ? ".lib" : ".a";
     string libPrefix = OperatingSystem.IsWindows() ? "" : "lib";
+    string cBuildDir = Path.Combine(workDir, "c-build");
+    if (!Directory.Exists(cBuildDir))
+    {
+        string? fallbackDir = Path.GetDirectoryName(Path.GetFullPath(roundtripExe));
+        if (!string.IsNullOrEmpty(fallbackDir) &&
+            File.Exists(Path.Combine(fallbackDir, $"{libPrefix}typed_firmware_core{libExt}")) &&
+            File.Exists(Path.Combine(fallbackDir, $"{libPrefix}typed_host_time_stub{libExt}")) &&
+            File.Exists(Path.Combine(fallbackDir, $"{libPrefix}typed_host_runtime{libExt}")))
+        {
+            cBuildDir = fallbackDir;
+        }
+        else
+        {
+            _ = BuildRoundtripExe(Path.GetFullPath(Path.Combine(nuttxRoot, "..")), workDir);
+        }
+    }
 
-    var (ccRc, ccOut, ccErr) = RunProcess(clang,
-    [
+    var ccArgs = new List<string>
+    {
         "-std=c11",
         "-O1",
         "-D_CRT_SECURE_NO_WARNINGS",
         "-Wall",
         "-Wextra",
-        "-Werror",
+        "-Werror"
+    };
+
+    if (OperatingSystem.IsWindows())
+    {
+        string ninjaPath = Path.Combine(cBuildDir, "build.ninja");
+        if (File.Exists(ninjaPath))
+        {
+            string ninjaText = File.ReadAllText(ninjaPath);
+            if (ninjaText.Contains("--dependent-lib=msvcrtd", StringComparison.Ordinal))
+                ccArgs.AddRange(["-D_DEBUG", "-D_DLL", "-D_MT", "-Xclang", "--dependent-lib=msvcrtd"]);
+            else if (ninjaText.Contains("--dependent-lib=libcmtd", StringComparison.Ordinal))
+                ccArgs.AddRange(["-D_DEBUG", "-D_MT", "-Xclang", "--dependent-lib=libcmtd"]);
+            else if (ninjaText.Contains("--dependent-lib=libcmt", StringComparison.Ordinal))
+                ccArgs.AddRange(["-D_MT", "-Xclang", "--dependent-lib=libcmt"]);
+            else if (ninjaText.Contains("--dependent-lib=msvcrt", StringComparison.Ordinal))
+                ccArgs.AddRange(["-D_DLL", "-D_MT", "-Xclang", "--dependent-lib=msvcrt"]);
+        }
+    }
+
+    string cmakeCachePath = Path.Combine(cBuildDir, "CMakeCache.txt");
+    if (File.Exists(cmakeCachePath))
+    {
+        string cacheText = File.ReadAllText(cmakeCachePath);
+        if (cacheText.Contains("TYPED_HOST_ENABLE_ASAN:BOOL=ON", StringComparison.Ordinal) ||
+            cacheText.Contains("TYPED_HOST_ENABLE_FUZZER:BOOL=ON", StringComparison.Ordinal))
+        {
+            ccArgs.Add("-fsanitize=address");
+            if (OperatingSystem.IsWindows())
+            {
+                string asanDllDst = Path.Combine(Path.GetDirectoryName(harnessExe)!, "clang_rt.asan_dynamic-x86_64.dll");
+                if (!File.Exists(asanDllDst))
+                {
+                    string asanDllSrc = Path.Combine(cBuildDir, "clang_rt.asan_dynamic-x86_64.dll");
+                    if (!File.Exists(asanDllSrc))
+                    {
+                        var (rtRc, rtOut, _) = RunProcess(clang, ["-print-runtime-dir"]);
+                        if (rtRc == 0)
+                        {
+                            string rtDir = rtOut.Trim();
+                            foreach (string candDir in new[] { rtDir, Path.Combine(rtDir, "..", "windows") })
+                            {
+                                string candDll = Path.Combine(candDir, "clang_rt.asan_dynamic-x86_64.dll");
+                                if (File.Exists(candDll))
+                                {
+                                    asanDllSrc = candDll;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (File.Exists(asanDllSrc))
+                    {
+                        File.Copy(asanDllSrc, asanDllDst);
+                    }
+                }
+            }
+        }
+    }
+
+    ccArgs.AddRange([
         "-I", outDir,
         "-I", stubInc,
         "-I", hostInclude,
@@ -1499,6 +1964,8 @@ static void CompileAndRunHostHarness(
         Path.Combine(cBuildDir, $"{libPrefix}typed_host_runtime{libExt}"),
         "-o", harnessExe
     ]);
+
+    var (ccRc, ccOut, ccErr) = RunProcess(clang, ccArgs);
     Assert(ccRc == 0, $"Host clang compile of {harnessC} failed:\n{ccOut}\n{ccErr}");
 
     var (runRc, runOut, runErr) = RunProcess(harnessExe, runArgs);
@@ -2126,6 +2593,156 @@ internal sealed class NullVfsPathBlockBoard : BoardDefinition
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
 }
 
+internal sealed class FakeSpiBusDeviceNode(string name, IChip chip)
+    : SpiBusNodeBase(name, maxHz: 20_000_000u, transport: TransportMode.Irq, maxSessions: 4u)
+{
+    private static readonly DriverRef SpiDriverDef = new(
+        Symbol: "fake_spi_driver",
+        Compatible: "test,fake-spi",
+        Header: "<fake_spi.h>",
+        ConfigSymbol: "STM32H7_UART",
+        Family: SpiFamily.Ref,
+        SupportsPoll: true,
+        SupportsIrq: true,
+        SupportsDma: true);
+
+    public override DriverRef Driver => SpiDriverDef;
+    protected override IChip? Chip => chip;
+    public override IEnumerable<ResourceUse> Resources => [];
+    public override CValue HwConfig => CNull.Value;
+    public override ResourceUse BuildCsPinResource(IPin csPin, bool activeLow, SourceRef ownerSource) =>
+        throw new NotSupportedException();
+    public override uint GetCsPinHandle(IPin csPin, bool activeLow, SourceRef ownerSource) => 0u;
+    public override void ValidateCsPin(IPin csPin, SourceRef ownerSource, ValidationContext ctx) { }
+}
+
+internal class ExtWindowMainTestBoard(bool includeExtWindow, bool useMaster15) : BoardDefinition
+{
+    public ExtWindowMainTestBoard() : this(includeExtWindow: false, useMaster15: false) { }
+
+    public override string Name => "ics-stm32h723zg";
+    public override IChip Chip => FakeBlockChip.Instance;
+    public override IClockPlan Clock => FakeClockPlan.Instance;
+    public override IReadOnlyList<MemoryWindow> ExternalMemoryWindows => includeExtWindow
+        ? [new MemoryWindow("EXT_SDRAM", 0xC0000000UL, 0xC0000000UL, 8 * 1024 * 1024UL,
+               MasterMask: 1UL << 15, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 32u)]
+        : [];
+    public override IEnumerable<IDeviceNode> Devices =>
+    [
+        new FakeSdmmcSlotNode(
+            "sd0",
+            FakeBlockChip.Instance,
+            idmaMasterId: useMaster15 ? 15u : 7u,
+            transport: TransportMode.Dma,
+            bounceSectors: 0u /* Tier-2B */,
+            vfsPath: "/dev/sd0")
+    ];
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+}
+
+internal sealed class ExtWindowDerivedTestBoard : DerivedBoard<ExtWindowMainTestBoard>
+{
+    public override string Name => "ext-win-derived";
+    public override IReadOnlyList<MemoryWindow> ExternalMemoryWindows =>
+    [
+        new MemoryWindow("EXT_SDRAM", 0xC0000000UL, 0xC0000000UL, 8 * 1024 * 1024UL,
+            MasterMask: 1UL << 15, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 32u)
+    ];
+    public override IEnumerable<IDeviceNode> Devices =>
+    [
+        new FakeSdmmcSlotNode(
+            "sd0",
+            FakeBlockChip.Instance,
+            idmaMasterId: 15u,
+            transport: TransportMode.Dma,
+            bounceSectors: 0u,
+            vfsPath: "/dev/sd0")
+    ];
+}
+
+internal sealed class FakeMockProviderNode : IProviderNode
+{
+    public static readonly FakeMockProviderNode Instance = new();
+    public static readonly CType CfgType = new("struct fake_prov_cfg", "<fake_sdmmc.h>");
+    public string Symbol => "fake_prov";
+    public string Header => "<fake_sdmmc.h>";
+    public ResourceKind Kind => ResourceKind.Clock;
+    public CType ConfigType => CfgType;
+    public CValue ConfigSchema => new CStruct(CfgType, [new CField("id", new CInt(0u, CIntKind.U32))]);
+    public void Validate(ValidationContext ctx) { }
+}
+
+internal sealed class FakeChipWithProvider : IChip
+{
+    public static readonly FakeChipWithProvider Instance = new();
+    public string Name => FakeBlockChip.Instance.Name;
+    public string Architecture => FakeBlockChip.Instance.Architecture;
+    public IReadOnlyDictionary<string, string> Identity => FakeBlockChip.Instance.Identity;
+    public IReadOnlyList<MemoryWindow> MemoryWindows => FakeBlockChip.Instance.MemoryWindows;
+    public IReadOnlyList<IProviderNode> Providers => [FakeMockProviderNode.Instance];
+}
+
+internal sealed class ConfigurableBlockBudgetNode(
+    string name,
+    IChip chip,
+    int resourceCount,
+    string vfsPath)
+    : BlockNodeBase(name, maxHz: 25_000_000u, transport: TransportMode.Poll, bounceSectors: 0u, vfsPath: vfsPath)
+{
+    public static readonly CType PayloadStructType = new("struct fake_budget_cfg", "<fake_sdmmc.h>");
+    private readonly ResourceUse[] resources = Enumerable.Range(0, resourceCount)
+        .Select(i => new ResourceUse(
+            FakeMockProviderNode.Instance,
+            new CStruct(FakeMockProviderNode.CfgType, [new CField("id", new CInt((ulong)i, CIntKind.U32))]),
+            []))
+        .ToArray();
+
+    public override DriverRef Driver => BudgetDriverDef;
+    protected override IChip? Chip => chip;
+    public override IEnumerable<ResourceUse> Resources => resources;
+    public override CValue HwConfig => new CStruct(PayloadStructType,
+    [
+        new CField("label", new CStr(resourceCount == 0 ? new string('x', 10000) : "ok"))
+    ]);
+
+    public static readonly DriverRef BudgetDriverDef = new(
+        Symbol: "fake_budget_blk_driver",
+        Compatible: "test,fake-budget-blk",
+        Header: "<fake_sdmmc.h>",
+        ConfigSymbol: "STM32H7_UART",
+        Family: BlockFamily.Ref,
+        ConfigSchema: new CStruct(PayloadStructType, [new CField("label", new CStr("proto"))]),
+        SupportsPoll: true,
+        SupportsIrq: true,
+        SupportsDma: false);
+}
+
+internal class ResourceBudgetMainBoard : BoardDefinition
+{
+    public override string Name => "ics-stm32h723zg";
+    public override IChip Chip => FakeChipWithProvider.Instance;
+    public override IClockPlan Clock => FakeClockPlan.Instance;
+    public override IEnumerable<IDeviceNode> Devices =>
+        [new ConfigurableBlockBudgetNode("sd0", FakeChipWithProvider.Instance, resourceCount: 1, vfsPath: "/dev/sd0")];
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024) };
+}
+
+internal sealed class ExcessResourcesDerivedBoard : DerivedBoard<ResourceBudgetMainBoard>
+{
+    public override string Name => "excess-res-derived";
+    public override IEnumerable<IDeviceNode> Devices =>
+        // fwDeviceCapacity == 1 -> fwResourceCapacity == 12; 13 resources must fail OSCFG_CONFIG_MISSING!
+        [new ConfigurableBlockBudgetNode("sd0", FakeChipWithProvider.Instance, resourceCount: 13, vfsPath: "/dev/sd0")];
+}
+
+internal sealed class ExcessArenaDerivedBoard : DerivedBoard<ResourceBudgetMainBoard>
+{
+    public override string Name => "excess-arena-derived";
+    public override IEnumerable<IDeviceNode> Devices =>
+        // 3000-byte CStr in HwConfig exceeds 1-device config_arena_bytes (~2752B) while staying < 32KB DTB!
+        [new ConfigurableBlockBudgetNode("sd0", FakeChipWithProvider.Instance, resourceCount: 0, vfsPath: "/dev/sd0")];
+}
+
 internal sealed class FakeUartDeviceNode(string name, IChip chip, uint instanceId, uint rxBytes)
     : UartNodeBase(
         name,
@@ -2158,10 +2775,15 @@ internal sealed class FakeUartDeviceNode(string name, IChip chip, uint instanceI
         [new CField("instance_id", new CInt(instanceId, CIntKind.U32))]);
 }
 
-internal sealed class CustomAlignedUartStorageNode(string name, IChip chip, uint bytes, uint align) : IDeviceNode
+internal sealed class CustomAlignedUartStorageNode(
+    string name,
+    IChip chip,
+    uint bytes,
+    uint align,
+    string? memoryDomain = null) : IDeviceNode
 {
     private static readonly CType LineStructType = new("os_uart_line", "<nuttx/typed/uart.h>");
-    private readonly StorageRequest req = new($"{name}_rx_ring", bytes, align);
+    private readonly StorageRequest req = new($"{name}_rx_ring", bytes, align, memoryDomain);
 
     public string Name => name;
     public IDeviceNode? Parent => null;
@@ -2299,4 +2921,272 @@ internal sealed class PollZeroBounceBlockBoard : BoardDefinition
 
     public override Aliases Aliases => new() { ["sdcard"] = "sd0" };
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+}
+
+internal sealed class FakeUartDomainNode(string name, IChip chip, string? rxDomain)
+    : UartNodeBase(
+        name,
+        UartFamily.Line(115200),
+        UartRx.Raw(ringBytes: 512u),
+        txTransport: TransportMode.Irq,
+        rxTransport: TransportMode.Irq)
+{
+    public override DriverRef Driver => FakeUartDeviceNode.DriverDef;
+    protected override IChip? Chip => chip;
+    protected override string? RxRingMemoryDomain => rxDomain;
+    public override IEnumerable<ResourceUse> Resources => [];
+    public override CValue HwConfig => FakeUartDeviceNode.ConfigPrototype;
+}
+
+internal sealed class TinyRamChip : IChip
+{
+    public static readonly TinyRamChip Instance = new();
+
+    private static readonly IReadOnlyDictionary<string, string> IdentityMap = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["arch_family"] = "stm32h7",
+        ["chip_id"] = "stm32h7",
+        ["part"] = "STM32H723ZGT6",
+        ["nuttx_part"] = "STM32H723ZG",
+        ["core"] = "cortex-m7",
+        ["isa"] = "thumb",
+        ["cpu_flags"] = "-mcpu=cortex-m7 -mthumb",
+        ["flash_base"] = "0x08000000",
+        ["flash_bytes"] = "1048576",
+        ["ram_base"] = "0x24000000",
+        ["ram_bytes"] = "4096"
+    };
+
+    private static readonly IReadOnlyList<MemoryWindow> Windows =
+    [
+        new MemoryWindow("AXI_SRAM", 0x24000000UL, 0x24000000UL, 4096UL, MasterMask: 1UL << 7, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 32u)
+    ];
+
+    public string Name => "STM32H723ZGT6";
+    public string Architecture => "arm";
+    public IReadOnlyDictionary<string, string> Identity => IdentityMap;
+    public IReadOnlyList<MemoryWindow> MemoryWindows => Windows;
+    public IReadOnlyList<IProviderNode> Providers => [];
+}
+
+internal sealed class NonNumericIdentArenaNode(string name, IChip chip, string symIdent)
+    : BlockNodeBase(name, maxHz: 25_000_000u, transport: TransportMode.Poll, bounceSectors: 0u, vfsPath: "/dev/sd0")
+{
+    public static readonly CType PayloadStructType = new("struct fake_ident_arena_cfg", "<fake_sdmmc.h>");
+    public static readonly DriverRef IdentDriverDef = new(
+        Symbol: "fake_ident_blk_driver",
+        Compatible: "test,fake-ident-blk",
+        Header: "<fake_sdmmc.h>",
+        ConfigSymbol: "STM32H7_UART",
+        Family: BlockFamily.Ref,
+        ConfigSchema: new CStruct(PayloadStructType, [new CField("sym", new CIdent("PROTO_IDENT", "<fake_sdmmc.h>"))]),
+        SupportsPoll: true,
+        SupportsIrq: true,
+        SupportsDma: false);
+
+    public override DriverRef Driver => IdentDriverDef;
+    protected override IChip? Chip => chip;
+    public override IEnumerable<ResourceUse> Resources => [];
+    public override CValue HwConfig => new CStruct(PayloadStructType,
+    [
+        new CField("sym", new CIdent(symIdent, "<fake_sdmmc.h>"))
+    ]);
+}
+
+internal class NonNumericIdentArenaMainBoard : BoardDefinition
+{
+    public override string Name => "ics-stm32h723zg";
+    public override IChip Chip => FakeBlockChip.Instance;
+    public override IClockPlan Clock => FakeClockPlan.Instance;
+    public override IEnumerable<IDeviceNode> Devices =>
+        [new NonNumericIdentArenaNode("sd0", FakeBlockChip.Instance, "SHORT_IDENT")];
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024) };
+}
+
+internal sealed class NonNumericIdentArenaDerivedBoard : DerivedBoard<NonNumericIdentArenaMainBoard>
+{
+    public override string Name => "ident-arena-derived";
+    public override IEnumerable<IDeviceNode> Devices =>
+        [new NonNumericIdentArenaNode("sd0", FakeBlockChip.Instance, new string('A', 9000))];
+}
+
+internal sealed class SecondWindowBssChip : IChip
+{
+    public static readonly SecondWindowBssChip Instance = new();
+
+    private static readonly IReadOnlyDictionary<string, string> IdentityMap = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["vendor"] = "st",
+        ["arch_family"] = "armv7-m",
+        ["chip_id"] = "stm32h7",
+        ["part"] = "STM32H723ZGT6",
+        ["nuttx_part"] = "STM32H723ZG",
+        ["package"] = "LQFP144",
+        ["core"] = "cortex-m7",
+        ["isa"] = "thumb2",
+        ["fpu"] = "fpv5-d16",
+        ["mpu"] = "true",
+        ["dcache"] = "true",
+        ["icache"] = "true",
+        ["flash_base"] = "0x08000000",
+        ["flash_size"] = "0x00100000",
+        ["ram_base"] = "0x24000000",
+        ["ram_size"] = "0x00020000"
+    };
+
+    private static readonly IReadOnlyList<MemoryWindow> Windows =
+    [
+        // Deliberately place SRAM2 FIRST so ResolveDefaultRamWindow(null, Windows) would pick SRAM2 instead of AXI_SRAM!
+        new MemoryWindow("SRAM2",    0x30000000UL, 0x30000000UL, 0x00008000UL, MasterMask: 1UL << 7, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 32u),
+        new MemoryWindow("AXI_SRAM", 0x24000000UL, 0x24000000UL, 0x00020000UL, MasterMask: 1UL << 7, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 32u)
+    ];
+
+    public string Name => "STM32H723ZGT6";
+    public string Architecture => "arm";
+    public IReadOnlyDictionary<string, string> Identity => IdentityMap;
+    public IReadOnlyList<MemoryWindow> MemoryWindows => Windows;
+    public IReadOnlyList<IProviderNode> Providers => [];
+}
+
+internal sealed class NullChipBlockNode(string name, string? bounceMemoryDomain)
+    : BlockNodeBase(name, maxHz: 25_000_000u, transport: TransportMode.Dma, bounceSectors: 8u, vfsPath: "/dev/sd0")
+{
+    public override DriverRef Driver => FakeSdmmcSlotNode.DriverDef;
+    protected override IChip? Chip => null;
+    protected override string? BounceMemoryDomain => bounceMemoryDomain;
+    protected override uint? TxDmaMasterId => 7u;
+    protected override uint? RxDmaMasterId => 7u;
+    protected override uint TxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
+    protected override uint RxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
+    public override IEnumerable<ResourceUse> Resources => [];
+    public override CValue HwConfig => FakeSdmmcSlotNode.ConfigPrototype;
+}
+
+internal sealed class SpiWithCustomStorageNode(string name, IChip chip, string? memoryDomain)
+    : SpiBusNodeBase(name, maxHz: 20_000_000u, transport: TransportMode.Irq, maxSessions: 4u)
+{
+    private static readonly CType ScratchCfgType = new("struct fake_spi_scratch_cfg", "<fake_spi.h>");
+    private static readonly DriverRef SpiScratchDriverDef = new(
+        Symbol: "fake_spi_scratch_driver",
+        Compatible: "test,fake-spi-scratch",
+        Header: "<fake_spi.h>",
+        ConfigSymbol: "STM32H7_UART",
+        Family: SpiFamily.Ref,
+        ConfigSchema: new CStruct(ScratchCfgType,
+            [new CField("scratch", new CRefStorage(new StorageRequest("proto_spi_scratch", 256u, 32u)))]),
+        SupportsPoll: true,
+        SupportsIrq: true,
+        SupportsDma: true);
+
+    private readonly StorageRequest req = new("spi_scratch", 256u, 32u, memoryDomain);
+
+    public override DriverRef Driver => SpiScratchDriverDef;
+    protected override IChip? Chip => chip;
+    public override IEnumerable<ResourceUse> Resources => [];
+    public override CValue HwConfig => new CStruct(ScratchCfgType, [new CField("scratch", new CRefStorage(req))]);
+    public override ResourceUse BuildCsPinResource(IPin csPin, bool activeLow, SourceRef ownerSource) =>
+        throw new NotSupportedException();
+    public override uint GetCsPinHandle(IPin csPin, bool activeLow, SourceRef ownerSource) => 0u;
+    public override void ValidateCsPin(IPin csPin, SourceRef ownerSource, ValidationContext ctx) { }
+}
+
+internal sealed class BlockWithExtraHwStorageNode(string name, IChip chip, string? extraDomain)
+    : BlockNodeBase(name, maxHz: 50_000_000u, transport: TransportMode.Dma, bounceSectors: 8u, vfsPath: "/dev/sd0")
+{
+    private static readonly CType ExtraCfgType = new("struct fake_blk_extra_cfg", "<fake_sdmmc.h>");
+    private static readonly DriverRef ExtraDriverDef = new(
+        Symbol: "fake_blk_extra_driver",
+        Compatible: "test,fake-blk-extra",
+        Header: "<fake_sdmmc.h>",
+        ConfigSymbol: "STM32H7_UART",
+        Family: BlockFamily.Ref,
+        ConfigSchema: new CStruct(ExtraCfgType,
+            [new CField("extra", new CRefStorage(new StorageRequest("proto_extra", 512u, 64u)))]),
+        SupportsPoll: true,
+        SupportsIrq: true,
+        SupportsDma: true);
+
+    private readonly StorageRequest extraReq = new("extra_meta", 512u, 64u, extraDomain);
+
+    public override DriverRef Driver => ExtraDriverDef;
+    protected override IChip? Chip => chip;
+    protected override uint? TxDmaMasterId => 7u;
+    protected override uint? RxDmaMasterId => 7u;
+    protected override uint TxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
+    protected override uint RxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
+    public override IEnumerable<ResourceUse> Resources => [];
+    public override CValue HwConfig => new CStruct(ExtraCfgType, [new CField("extra", new CRefStorage(extraReq))]);
+}
+
+internal sealed class OverridesValidateWithoutBaseBlockNode(string name, IChip chip, string? bounceMemoryDomain)
+    : BlockNodeBase(name, maxHz: 25_000_000u, transport: TransportMode.Dma, bounceSectors: 8u, vfsPath: "/dev/sd0")
+{
+    public override DriverRef Driver => FakeSdmmcSlotNode.DriverDef;
+    protected override IChip? Chip => chip;
+    protected override string? BounceMemoryDomain => bounceMemoryDomain;
+    protected override uint? TxDmaMasterId => 7u;
+    protected override uint? RxDmaMasterId => 7u;
+    protected override uint TxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
+    protected override uint RxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
+    public override IEnumerable<ResourceUse> Resources => [];
+    public override CValue HwConfig => FakeSdmmcSlotNode.ConfigPrototype;
+
+    public override void Validate(ValidationContext ctx)
+    {
+        // Intentionally omits base.Validate(ctx): ValidateStorageSliceAllocation must still catch invalid BounceMemoryDomain!
+    }
+}
+
+internal sealed class FakeFourKindProviderNode(string symbol, ResourceKind kind, string structType, string fieldName) : IProviderNode
+{
+    public CType CfgType { get; } = new(structType, "<fake_sdmmc.h>");
+    public string Symbol => symbol;
+    public string Header => "<fake_sdmmc.h>";
+    public ResourceKind Kind => kind;
+    public CType ConfigType => CfgType;
+    public CValue ConfigSchema => new CStruct(CfgType, [new CField(fieldName, new CInt(0u, CIntKind.U32))]);
+    public void Validate(ValidationContext ctx) { }
+}
+
+internal sealed class FakeChipWithAllFourProviders : IChip
+{
+    public static readonly FakeFourKindProviderNode Clk = new("fake_clk_prov", ResourceKind.Clock, "struct fake_clk_cfg", "clk_id");
+    public static readonly FakeFourKindProviderNode Pin = new("fake_pin_prov", ResourceKind.Pin, "struct fake_pin_cfg", "pin_id");
+    public static readonly FakeFourKindProviderNode Irq = new("fake_irq_prov", ResourceKind.Irq, "struct fake_irq_cfg", "irqn");
+    public static readonly FakeFourKindProviderNode Dma = new("fake_dma_prov", ResourceKind.Dma, "struct fake_dma_cfg", "ch");
+    public static readonly FakeChipWithAllFourProviders Instance = new();
+
+    public string Name => FakeBlockChip.Instance.Name;
+    public string Architecture => FakeBlockChip.Instance.Architecture;
+    public IReadOnlyDictionary<string, string> Identity => FakeBlockChip.Instance.Identity;
+    public IReadOnlyList<MemoryWindow> MemoryWindows => FakeBlockChip.Instance.MemoryWindows;
+    public IReadOnlyList<IProviderNode> Providers => [Clk, Pin, Irq, Dma];
+}
+
+internal sealed class AllFourProvidersBlockNode()
+    : BlockNodeBase("sd0", maxHz: 25_000_000u, transport: TransportMode.Dma, bounceSectors: 8u, vfsPath: "/dev/sd0")
+{
+    public override DriverRef Driver => FakeSdmmcSlotNode.DriverDef;
+    protected override IChip? Chip => FakeChipWithAllFourProviders.Instance;
+    protected override uint? TxDmaMasterId => 7u;
+    protected override uint? RxDmaMasterId => 7u;
+    protected override uint TxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
+    protected override uint RxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
+    public override IEnumerable<ResourceUse> Resources =>
+    [
+        new ResourceUse(FakeChipWithAllFourProviders.Clk, new CStruct(FakeChipWithAllFourProviders.Clk.CfgType, [new CField("clk_id", new CInt(101u, CIntKind.U32))]), []),
+        new ResourceUse(FakeChipWithAllFourProviders.Pin, new CStruct(FakeChipWithAllFourProviders.Pin.CfgType, [new CField("pin_id", new CInt(202u, CIntKind.U32))]), []),
+        new ResourceUse(FakeChipWithAllFourProviders.Irq, new CStruct(FakeChipWithAllFourProviders.Irq.CfgType, [new CField("irqn", new CInt(303u, CIntKind.U32))]), []),
+        new ResourceUse(FakeChipWithAllFourProviders.Dma, new CStruct(FakeChipWithAllFourProviders.Dma.CfgType, [new CField("ch", new CInt(404u, CIntKind.U32))]), []),
+    ];
+    public override CValue HwConfig => FakeSdmmcSlotNode.ConfigPrototype;
+}
+
+internal sealed class AllFourProvidersMainBoard : BoardDefinition
+{
+    public override string Name => "ics-stm32h723zg";
+    public override IChip Chip => FakeChipWithAllFourProviders.Instance;
+    public override IClockPlan Clock => FakeClockPlan.Instance;
+    public override IEnumerable<IDeviceNode> Devices => [new AllFourProvidersBlockNode()];
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024) };
 }

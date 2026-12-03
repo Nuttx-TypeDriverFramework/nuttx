@@ -66,6 +66,28 @@ typedef struct os_block_listener
   void (*on_event)(struct os_block_listener *self, uint32_t events);
 } os_block_listener;
 
+typedef struct os_block_media_state
+{
+  bool        present;
+  bool        removable;
+  bool        vfs_mounted;
+  const char *vfs_path;
+} os_block_media_state;
+
+typedef struct os_block_automount_info
+{
+  bool        running;
+  bool        present;
+  bool        mounted;
+  uint32_t    insert_count;
+  uint32_t    remove_count;
+  uint32_t    mount_ok_count;
+  uint32_t    mount_fail_count;
+  int         last_mount_errno;
+  const char *dev_path;
+  const char *mount_point;
+} os_block_automount_info;
+
 os_result os_block_open(const os_block_alias *alias, os_block *out);
 os_result os_block_open_path(const char *path, os_block *out);
 os_result os_block_close(os_block blk, os_deadline deadline);
@@ -96,6 +118,24 @@ os_result os_block_abort(os_block blk);
 os_result os_block_set_listener(os_block blk,
                                 os_block_listener *listener,
                                 uint32_t event_mask);
+
+os_result os_block_watch_media(const os_block_alias *alias,
+                               os_block_listener *listener,
+                               uint32_t event_mask,
+                               os_block_media_state *out_initial_state);
+
+os_result os_block_watch_media_path(const char *path,
+                                    os_block_listener *listener,
+                                    uint32_t event_mask,
+                                    os_block_media_state *out_initial_state);
+
+os_result os_block_automount_start(const os_block_alias *alias,
+                                   const char *mount_point,
+                                   const char *fstype);
+
+os_result os_block_automount_stop(void);
+
+os_result os_block_automount_get_info(os_block_automount_info *out);
 
 #ifdef __cplusplus
 }

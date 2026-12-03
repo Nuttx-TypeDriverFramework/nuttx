@@ -240,6 +240,9 @@ public sealed class BlockFamily : IFamilyPackage
 
         var defaultSrc = defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
         var (minDevices64, minBounceBytes64) = AggregateUsage64(mainDevices);
+        bool anyMainBlockUsesDma = mainDevices.Any(
+            d => IsBlockFamily(d.Family) && d is IDmaTransportNode { UsesDmaTransport: true });
+        bool anyAlsoSupportUsesDma = false;
 
         foreach (var sup in alsoSupport)
         {
@@ -268,6 +271,8 @@ public sealed class BlockFamily : IFamilyPackage
             bool supUsesDma =
                 sup.ExtraConfigSymbols?.Contains("OS_DMA", StringComparer.Ordinal) == true ||
                 sup.RequestedTransports?.Contains(TransportMode.Dma) == true;
+            if (supUsesDma)
+                anyAlsoSupportUsesDma = true;
 
             ulong supBounce64 = sup.Budgets is not null && sup.Budgets.TryGetValue(BounceBytesBudgetKey, out uint b)
                 ? b
@@ -332,6 +337,7 @@ public sealed class BlockFamily : IFamilyPackage
         uint minBounceBytes = (uint)minBounceBytes64;
         uint finalDevices = minDevices;
         uint finalBounceBytes = minBounceBytes;
+        bool hasExplicitBounceBytes = false;
 
         foreach (var cap in explicitCapacities)
         {
@@ -355,6 +361,7 @@ public sealed class BlockFamily : IFamilyPackage
                 }
                 else if (key == BounceBytesBudgetKey)
                 {
+                    hasExplicitBounceBytes = true;
                     if (value > 0u && (value < MinBounceSectors * SectorBytes || (value % SectorBytes) != 0u))
                     {
                         ctx.Error(src, "OSCFG_DMA_DOMAIN",
@@ -375,6 +382,24 @@ public sealed class BlockFamily : IFamilyPackage
                     ctx.Error(src, "OSCFG_CONFIG_MISSING",
                         $"Unknown Block capacity budget key '{key}'. Expected '{DevicesBudgetKey}' or '{BounceBytesBudgetKey}'.");
                 }
+            }
+        }
+
+        // [EXP-08] Scale default bounceBytes for extra device slots ONLY when block DMA is used.
+        bool blockUsesDma = minBounceBytes > 0u || anyMainBlockUsesDma || anyAlsoSupportUsesDma;
+        if (!hasExplicitBounceBytes && finalDevices > minDevices && blockUsesDma)
+        {
+            ulong scaledBounce64 = (ulong)finalBounceBytes +
+                (ulong)(finalDevices - minDevices) * DefaultBounceSectors * SectorBytes;
+            if (scaledBounce64 > uint.MaxValue)
+            {
+                ctx.Error(defaultSrc, "OSCFG_DMA_DOMAIN",
+                    $"Total Block bounceBytes requirement ({scaledBounce64}) exceeds 32-bit firmware pool limit ({uint.MaxValue} bytes).");
+                finalBounceBytes = uint.MaxValue;
+            }
+            else
+            {
+                finalBounceBytes = (uint)scaledBounce64;
             }
         }
 
@@ -536,10 +561,14 @@ public abstract class BlockNodeBase : IDeviceNode, IDmaTransportNode
     protected virtual uint TxDmaMaxStepBytes => 0;
     protected virtual uint RxDmaMaxStepBytes => 0;
 
+    private StorageRequest? lastValidatedStorage;
+
     private StorageRequest? BounceStorage =>
         EffectiveBounceBytes > 0u
             ? (bounceStorage ??= new StorageRequest($"{Name}_bounce", EffectiveBounceBytes, BlockFamily.BouncePoolAlignBytes, BounceMemoryDomain))
             : null;
+
+    internal StorageRequest? PrimaryValidatedStorage => lastValidatedStorage;
 
     public FamilyDmaCaps DmaCaps
     {
@@ -572,6 +601,9 @@ public abstract class BlockNodeBase : IDeviceNode, IDmaTransportNode
     public virtual void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
+        lastValidatedStorage = null;
+
+        FamilyDmaValidation.ValidateStandaloneDeviceName(ctx, Source, Name);
 
         if (MaxHz == 0u)
         {
@@ -631,8 +663,9 @@ public abstract class BlockNodeBase : IDeviceNode, IDmaTransportNode
                 {
                     ulong mask = (1UL << (int)txMid) | (1UL << (int)rxMid);
                     string masterDesc = txMid == rxMid ? $"DMA master ID {txMid}" : $"DMA master mask 0x{mask:X}";
+                    lastValidatedStorage = BounceStorage;
                     FamilyDmaValidation.ValidateBufferPoolReachability(
-                        ctx, Source, devLabel, "bounce", Chip, MemoryWindows, BounceMemoryDomain, mask, masterDesc);
+                        ctx, Source, devLabel, "bounce", Chip, MemoryWindows, BounceMemoryDomain, mask, masterDesc, EffectiveBounceBytes);
                 }
             }
         }

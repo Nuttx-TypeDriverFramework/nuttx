@@ -160,7 +160,9 @@ public static class FirmwareFingerprintEmitter
             AppendStr(v);
         }
 
-        var sortedWindows = chip.MemoryWindows
+        // [EXP-06] Hash mainPlatform.MemoryWindows (including MainBoard.ExternalMemoryWindows)
+        // rather than chip.MemoryWindows alone; remains 100% invariant to DerivedBoards (I39).
+        var sortedWindows = mainPlatform.MemoryWindows
             .OrderBy(w => w.CpuBase)
             .ThenBy(w => w.DmaBase)
             .ThenBy(w => w.Size)
@@ -266,6 +268,32 @@ public static class FirmwareFingerprintEmitter
             AppendU32(checked((uint)extraFirmwareSymbols.Count));
             foreach (var sym in extraFirmwareSymbols)
                 AppendStr(sym);
+        }
+
+        // [EXP-06] Hash compiled firmware static pool budgets & GlobalStoragePools
+        // (computed strictly from MainPlatform + MainBoard.Firmware capacities per I39).
+        IReadOnlyDictionary<string, uint> GetCap(FamilyRef fam) =>
+            familyCapacities.TryGetValue(fam.Name, out var c) ? c : EmptyCapacity;
+
+        uint deviceCapacity = EmitterHelpers.ComputeFirmwareDeviceCapacity(mainPlatform, GetCap);
+        uint resourceCapacity = EmitterHelpers.ComputeFirmwareResourceCapacity(mainPlatform, deviceCapacity);
+        uint configArenaBytes = EmitterHelpers.ComputeFirmwareConfigArenaBytes(mainPlatform, deviceCapacity, resourceCapacity);
+        AppendStr("fw_pools_v1");
+        AppendU32(deviceCapacity);
+        AppendU32(resourceCapacity);
+        AppendU32(configArenaBytes);
+
+        var storageLayout = EmitterHelpers.BuildFirmwareStorageLayout(mainPlatform, GetCap);
+        AppendU32(checked((uint)storageLayout.GlobalStoragePools.Count));
+        foreach (var pool in storageLayout.GlobalStoragePools)
+        {
+            ulong masterMask = EmitterHelpers.ResolvePoolMasterMask(chip, mainPlatform.MemoryWindows, pool.MemoryDomain);
+            AppendStr(pool.Symbol);
+            AppendStr(pool.MemoryDomain?.Trim() ?? string.Empty);
+            AppendU32(pool.Count);
+            AppendU32(pool.Align);
+            AppendU64(masterMask);
+            AppendStr(string.IsNullOrWhiteSpace(pool.CFamilyEnumMacro) ? "OS_FAMILY_NONE" : pool.CFamilyEnumMacro);
         }
 
         var sortedSupport = mainPlatform.Firmware.AlsoSupport

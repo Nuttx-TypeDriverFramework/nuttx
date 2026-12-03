@@ -16,7 +16,6 @@
 #define EMMC_EXT_CSD_SEC_COUNT     212u
 #define EMMC_EXT_CSD_SEC_FEAT      231u
 
-#define EMMC_DEV_TYPE_HS_26        0x01u
 #define EMMC_DEV_TYPE_HS_52        0x02u
 #define EMMC_SEC_FEAT_GB_CL_EN     0x10u
 
@@ -151,12 +150,12 @@ os_result sdmmc_init_mmc(os_sdmmc_slot *slot,
   /* 7. CMD7: SELECT_CARD (R1b) + wait_busy */
   OS_TRY(sdmmc_cmd_select_card(slot, deadline));
 
-  /* 8. Switch bus to 26 MHz Legacy/DS speed (1-bit, power_save=true) */
+  /* 8. Switch bus to 26 MHz Legacy/DS speed (1-bit, power_save=false) */
   ds_hz = fcfg->max_hz < SDMMC_EMMC_DS_HZ ? fcfg->max_hz : SDMMC_EMMC_DS_HZ;
   bcfg.target_hz = ds_hz;
   bcfg.width = OS_SDMMC_BUS_WIDTH_1B;
   bcfg.timing = OS_SDMMC_TIMING_DS;
-  bcfg.power_save = true;
+  bcfg.power_save = false;
   bcfg.open_drain_cmd = false;
   OS_TRY(slot->hc->ops->set_bus(slot->hc, &bcfg, &actual_hz));
   slot->info.bus_hz = actual_hz != 0u ? actual_hz : ds_hz;
@@ -201,16 +200,13 @@ os_result sdmmc_init_mmc(os_sdmmc_slot *slot,
           slot->info.flags |= OS_BLOCK_FLAG_SUPPORTS_TRIM;
         }
 
-      /* 10. Switch to High-Speed: CMD6 write EXT_CSD[185] = 1 + wait_busy + CMD13 */
-      if (fcfg->max_hz >= SDMMC_SD_HS_HZ &&
-          (dev_type & (EMMC_DEV_TYPE_HS_26 | EMMC_DEV_TYPE_HS_52)) != 0u)
+      /* 10. Switch to High-Speed (> 26 MHz with HS_52): CMD6 write EXT_CSD[185] = 1 */
+      if (fcfg->max_hz > SDMMC_EMMC_DS_HZ &&
+          (dev_type & EMMC_DEV_TYPE_HS_52) != 0u)
         {
-          uint32_t max_card_hz = (dev_type & EMMC_DEV_TYPE_HS_52) != 0u
-                                   ? SDMMC_EMMC_HS_HZ
-                                   : SDMMC_EMMC_DS_HZ;
-          uint32_t hs_hz = fcfg->max_hz < max_card_hz
+          uint32_t hs_hz = fcfg->max_hz < SDMMC_EMMC_HS_HZ
                              ? fcfg->max_hz
-                             : max_card_hz;
+                             : SDMMC_EMMC_HS_HZ;
 
           memset(&cmd, 0, sizeof(cmd));
           cmd.cmd_index = SDMMC_CMD_SWITCH;

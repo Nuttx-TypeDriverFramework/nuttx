@@ -279,6 +279,7 @@ public abstract class SpiBusNodeBase : ISpiBus, IDmaTransportNode
     public virtual void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
+        FamilyDmaValidation.ValidateStandaloneDeviceName(ctx, Source, Name);
         if (MaxHz == 0u)
         {
             ctx.Error(Source, "OSCFG_CLOCK_CONFLICT",

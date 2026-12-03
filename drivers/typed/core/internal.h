@@ -67,5 +67,6 @@ static inline bool os_handle_unpack(uint32_t raw,
 
 void os_platform_set_console_boot_clock_hold(bool enable);
 void os_platform_release_console_boot_clock(void);
+void os_platform_reset(void);
 
 #endif /* __DRIVERS_TYPED_CORE_INTERNAL_H */

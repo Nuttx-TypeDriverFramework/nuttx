@@ -2167,6 +2167,23 @@ static void RunSdmmcGraphAndCrossCompileChecks(
                 """) },
         "devicetree/board.cs", "Devices", "OSCFG_TOPOLOGY", "/dev/typed");
 
+    // 2i-bis. Two removable SDMMC slots whose CD pins share EXTI line 12 (PD12 vs PE12) -> OSCFG_RESOURCE_CONFLICT
+    ExpectRoslynBoardError("SDMMC CD EXTI line conflict across ports (PD12 vs PE12)", boardManifestTemplate, socManifest,
+        new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
+            sdmmcExpr: """
+                Stm32H7Sdmmc.Create4Bit(
+                    "sd0", H723, clk, H723.SDMMC2,
+                    ck: H723.PD6, cmd: H723.PA0,
+                    d0: H723.PB14, d1: H723.PB15, d2: H723.PG11, d3: H723.PG12,
+                    cd: H723.PD12, removable: true),
+                Stm32H7Sdmmc.Create4Bit(
+                    "sd1", H723, clk, H723.SDMMC1,
+                    ck: H723.PC12, cmd: H723.PD2,
+                    d0: H723.PC8, d1: H723.PC9, d2: H723.PC10, d3: H723.PC11,
+                    cd: H723.PE12, removable: true)
+                """) },
+        "devicetree/board.cs", "Devices", "OSCFG_PIN_CONFLICT", "EXTI12");
+
     // 2j. Derived board declaring Stm32H7Sdmmc when main board omitted Stm32H7Sdmmc.Support -> OSCFG_CONFIG_MISSING
     ExpectRoslynBoardError("SDMMC derived board without AlsoSupport", boardManifestTemplate, socManifest,
         new()

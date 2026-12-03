@@ -29,6 +29,22 @@ static inline bool nsectors_exceeds_ssize_max(size_t nsectors)
   return nsectors > (size_t)SSIZE_MAX;
 }
 
+static inline bool sector_count_exceeds_blkcnt(uint64_t sector_count)
+{
+  const unsigned int shift =
+    (sizeof(blkcnt_t) < sizeof(uint64_t))
+      ? (unsigned int)(sizeof(blkcnt_t) * CHAR_BIT)
+      : 0u;
+
+  if (shift == 0u)
+    {
+      (void)sector_count;
+      return false;
+    }
+
+  return sector_count >= (UINT64_C(1) << shift);
+}
+
 static int block_status_to_errno(os_result res)
 {
   switch (res.code)
@@ -185,7 +201,7 @@ static int block_vfs_geometry(FAR struct inode *inode,
 
   if (available)
     {
-      if (info.sector_count > (uint64_t)(blkcnt_t)~(blkcnt_t)0 ||
+      if (sector_count_exceeds_blkcnt(info.sector_count) ||
           info.sector_bytes == 0u ||
           info.sector_bytes > (uint32_t)INT16_MAX)
         {
@@ -207,9 +223,12 @@ static int block_vfs_geometry(FAR struct inode *inode,
   geometry->geo_available = available;
   geometry->geo_mediachanged = mediachanged;
   geometry->geo_writeenabled = writeenabled;
-  copy_product_model(geometry->geo_model,
-                     sizeof(geometry->geo_model),
-                     info.product_name);
+  if (geometry->geo_available)
+    {
+      copy_product_model(geometry->geo_model,
+                         sizeof(geometry->geo_model),
+                         info.product_name);
+    }
   return OK;
 }
 
@@ -296,7 +315,7 @@ static int block_vfs_ioctl(FAR struct inode *inode, int cmd, unsigned long arg)
           {
             return -ENOMEDIUM;
           }
-        if (info.sector_count > (uint64_t)(blkcnt_t)~(blkcnt_t)0)
+        if (sector_count_exceeds_blkcnt(info.sector_count))
           {
             return -EOVERFLOW;
           }
@@ -324,6 +343,11 @@ static int block_vfs_ioctl(FAR struct inode *inode, int cmd, unsigned long arg)
         return available ? OK : -ENOMEDIUM;
 
       case BIOC_DISCARD:
+        /* Upstream NuttX BIOC_DISCARD (_BIOC(0x0011), IN: None) discards any
+         * block-device read-ahead buffer (see include/nuttx/fs/ioctl.h &
+         * drivers/bch/bchdev_driver.c), not sector TRIM; read-only media must
+         * succeed with OK once presence and media generation are verified.
+         */
         res = os_block_vfs_probe_geometry(port,
                                           &info,
                                           &available,
@@ -340,10 +364,6 @@ static int block_vfs_ioctl(FAR struct inode *inode, int cmd, unsigned long arg)
         if (!available)
           {
             return -ENOMEDIUM;
-          }
-        if (!writeenabled)
-          {
-            return -EROFS;
           }
         return OK;
 

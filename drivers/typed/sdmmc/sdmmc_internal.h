@@ -55,8 +55,10 @@
 #define SDMMC_R1_ADDR_OUT_OF_RANGE     UINT32_C(0x80000000)
 #define SDMMC_R1_ADDRESS_MISALIGN      UINT32_C(0x40000000)
 #define SDMMC_R1_BLOCK_LEN_ERR         UINT32_C(0x20000000)
+#define SDMMC_R1_ERASE_SEQ_ERROR       UINT32_C(0x10000000)
 #define SDMMC_R1_WP_VIOLATION          UINT32_C(0x04000000)
 #define SDMMC_R1_ILLEGAL_COMMAND       UINT32_C(0x00400000)
+#define SDMMC_R1_ERASE_RESET           UINT32_C(0x00002000)
 #define SDMMC_R1_READY_FOR_DATA        UINT32_C(0x00000100)
 #define SDMMC_R1_SWITCH_ERROR          UINT32_C(0x00000080)
 #define SDMMC_R1_APP_CMD               UINT32_C(0x00000020)
@@ -78,6 +80,8 @@ typedef struct sdmmc_sync_priv
   bool            xfer_launching;
   bool            xfer_done_pending;
   bool            media_abort_pending;
+  bool            card_busy_pending;
+  bool            erase_seq_pending;
 } sdmmc_sync_priv;
 
 _Static_assert(sizeof(sdmmc_sync_priv) <=

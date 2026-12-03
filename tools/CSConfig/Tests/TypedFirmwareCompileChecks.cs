@@ -93,8 +93,15 @@ try
            realFwC.Contains("HAL constant mismatch: LL_AHB2_GRP1_PERIPH_SDMMC2", StringComparison.Ordinal) &&
            realFwC.Contains("HAL constant mismatch: SDMMC2_IRQn", StringComparison.Ordinal) &&
            realFwC.Contains("g_os_block_devs[1u]", StringComparison.Ordinal) &&
-           realFwC.Contains("g_os_block_bounce_pool[4096u]", StringComparison.Ordinal),
-        "Real ics-stm32h723zg typed_firmware.c must emit _Static_assert checks and pools for SDMMC2 and derived board_b.cs SPI4.");
+           realFwC.Contains("g_os_block_bounce_pool[4096u]", StringComparison.Ordinal) &&
+           realFwC.Contains(".name = \"cmd_pin\"", StringComparison.Ordinal) &&
+           realFwC.Contains(".name = \"cd_pin\"", StringComparison.Ordinal) &&
+           realFwC.Contains(".name = \"wp_pin\"", StringComparison.Ordinal) &&
+           !realFwC.Contains(".name = \"ck_pin\"", StringComparison.Ordinal) &&
+           !realFwC.Contains(".name = \"d0_pin\"", StringComparison.Ordinal) &&
+           !realFwC.Contains(".name = \"d1_pin\"", StringComparison.Ordinal) &&
+           !realFwC.Contains(".name = \"d7_pin\"", StringComparison.Ordinal),
+        "Real ics-stm32h723zg typed_firmware.c must emit _Static_assert checks, slimmed SDMMC pin fields (cmd_pin/cd_pin/wp_pin only), and pools for SDMMC2 and derived board_b.cs SPI4.");
     Assert(dmaSupFwC.Contains("g_os_fields_type_stm32h7_dma_route_hw_config", StringComparison.Ordinal),
         "IrqMainWithDmaSupportBoard must emit stm32h7_dma_route_hw_config decode table for rx_dma/tx_dma.");
     Assert(dmaSupFwC.Contains("g_os_fields_type_os_family_dma_caps", StringComparison.Ordinal),
@@ -156,8 +163,19 @@ try
     CompileWithArmGcc(armGcc, repoRoot, realHeaderRoot, dmaSupDir, Path.Combine(work.FullName, "obj-dma-sup.o"));
     CompileWithArmGcc(armGcc, repoRoot, realHeaderRoot, pollOnlyDir, Path.Combine(work.FullName, "obj-poll-only.o"));
     CompileConsumerWithArmGcc(armGcc, repoRoot, realHeaderRoot, multiDirA, work.FullName);
+    CompileRealBoardBlockConsumerWithArmGcc(armGcc, repoRoot, realHeaderRoot, realDirA, work.FullName);
 
     // 4. §8.1 Test 2 Negative: deleted-field compilation failures (Gate 4)
+    VerifyNegativeDeletedField(
+        armGcc, repoRoot, realHeaderRoot, realDirA, work.FullName, "neg9-sdmmc-drv-field",
+        Path.Combine("arch", "chip", "stm32h7_sdmmc.h"),
+        "  stm32h7_pin_hw_entry        cmd_pin;\n",
+        "cmd_pin");
+    VerifyNegativeDeletedField(
+        armGcc, repoRoot, realHeaderRoot, realDirA, work.FullName, "neg10-block-fam-field",
+        Path.Combine("nuttx", "typed", "backend", "block.h"),
+        "  const char        *vfs_path;      /* 如 \"/dev/sd0\"；不导出 VFS 块节点时为 \"\" */\n",
+        "vfs_path");
     VerifyNegativeDeletedField(
         armGcc, repoRoot, realHeaderRoot, multiDirA, work.FullName, "neg1-drv-field",
         Path.Combine("arch", "chip", "stm32h7_uart.h"),
@@ -207,6 +225,13 @@ try
         var badRes = RunArmGccCompile(armGcc, repoRoot, Path.Combine(repoRoot, "nuttx", "include"), realDirA, badStorageC, badStorageO);
         Assert(badRes.ExitCode != 0 && badRes.Stderr.Contains("may only be included by generated firmware code", StringComparison.Ordinal),
             "Expected direct inclusion of <nuttx/typed/backend/uart_storage.h> to fail compilation.");
+
+        string badBlkStorageC = Path.Combine(work.FullName, "illegal_block_storage_include.c");
+        string badBlkStorageO = Path.Combine(work.FullName, "illegal_block_storage_include.o");
+        File.WriteAllText(badBlkStorageC, "#include <nuttx/typed/backend/block_storage.h>\nint illegal_blk_probe(void) { return 0; }\n");
+        var badBlkRes = RunArmGccCompile(armGcc, repoRoot, Path.Combine(repoRoot, "nuttx", "include"), realDirA, badBlkStorageC, badBlkStorageO);
+        Assert(badBlkRes.ExitCode != 0 && badBlkRes.Stderr.Contains("may only be included by generated firmware code", StringComparison.Ordinal),
+            "Expected direct inclusion of <nuttx/typed/backend/block_storage.h> to fail compilation.");
     }
 
     // 4b. FirmwareLayoutEmitter linker checks (arm-none-eabi-ld): _eronly fallback + .data/.ramfunc flash LMA overlap
@@ -421,6 +446,44 @@ static void CompileConsumerWithArmGcc(string armGcc, string repoRoot, string v2I
     var (rc, stdout, stderr) = RunArmGccCompile(armGcc, repoRoot, v2IncludeDir, outDir, consumerC, consumerO);
     Assert(rc == 0 && string.IsNullOrWhiteSpace(stderr),
         $"arm-none-eabi-gcc failed for consumer.c (rc={rc}):\n{stdout}\n{stderr}");
+}
+
+static void CompileRealBoardBlockConsumerWithArmGcc(string armGcc, string repoRoot, string v2IncludeDir, string outDir, string workDir)
+{
+    string consumerC = Path.Combine(workDir, "consumer_block.c");
+    File.WriteAllText(consumerC, """
+        #include <generated/typed/devices.h>
+        #include <generated/typed/firmware_fingerprint.h>
+        #include <nuttx/typed/block.h>
+        #include <nuttx/typed/backend/block.h>
+        #include <nuttx/typed/backend/sdmmc.h>
+        #include <nuttx/typed/platform.h>
+
+        const void *test_block_refs(os_sdmmc_slot_caps *caps, os_block_backend_ops *ops);
+        const void *test_block_refs(os_sdmmc_slot_caps *caps, os_block_backend_ops *ops)
+        {
+          os_block blk = { 0u };
+          (void)blk;
+          (void)OS_ALIAS_DEBUG;
+          (void)OS_ALIAS_MODBUS;
+          (void)OS_ALIAS_SDCARD;
+          (void)OS_ALIAS_STORAGE;
+          if (caps != (os_sdmmc_slot_caps *)0)
+            {
+              caps->has_card_detect_irq = false;
+            }
+          if (ops != (os_block_backend_ops *)0)
+            {
+              ops->clear_abort = 0;
+            }
+          return &g_os_platform_boot_desc;
+        }
+        """, new UTF8Encoding(false));
+
+    string consumerO = Path.Combine(workDir, "consumer_block.o");
+    var (rc, stdout, stderr) = RunArmGccCompile(armGcc, repoRoot, v2IncludeDir, outDir, consumerC, consumerO);
+    Assert(rc == 0 && string.IsNullOrWhiteSpace(stderr),
+        $"arm-none-eabi-gcc failed for consumer_block.c (rc={rc}):\n{stdout}\n{stderr}");
 }
 
 static string StageRealHeaders(string repoRoot, string dstDir)

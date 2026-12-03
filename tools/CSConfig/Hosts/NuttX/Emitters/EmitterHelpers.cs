@@ -1064,15 +1064,22 @@ internal static class EmitterHelpers
         foreach (var w in platform.MemoryWindows)
             windowsByName.TryAdd(w.Name.Trim(), w);
 
+        MemoryWindow? defaultRamWin = ResolveDefaultRamWindow(platform.Chip, platform.MemoryWindows);
+        string? defaultDomainName = defaultRamWin?.Name.Trim();
+
         var usageByDomain = new Dictionary<string, (ulong TotalBytes, int DeviceCount, ulong MaxSingleBytes, SourceRef PreferredSource)>(StringComparer.OrdinalIgnoreCase);
         foreach (var dev in platform.Devices)
         {
             SourceRef devSrc = NormalizeSourceRef(dev.Source, sourceRootDirectory);
             foreach (var st in dev.Storage)
             {
-                if (string.IsNullOrWhiteSpace(st.MemoryDomain) || st.Bytes == 0u)
+                if (st.Bytes == 0u)
                     continue;
-                string domain = st.MemoryDomain.Trim();
+                string? domain = !string.IsNullOrWhiteSpace(st.MemoryDomain)
+                    ? st.MemoryDomain.Trim()
+                    : defaultDomainName;
+                if (string.IsNullOrEmpty(domain))
+                    continue;
                 if (usageByDomain.TryGetValue(domain, out var entry))
                 {
                     usageByDomain[domain] = (
@@ -1093,7 +1100,7 @@ internal static class EmitterHelpers
             if (!windowsByName.TryGetValue(domain, out var window))
                 continue;
 
-            if (info.TotalBytes > window.Size && (info.DeviceCount > 1 || info.MaxSingleBytes <= window.Size))
+            if (info.TotalBytes > window.Size)
             {
                 ctx.Error(info.PreferredSource, "OSCFG_DMA_DOMAIN",
                     $"Combined storage for memory domain '{window.Name}' ({info.TotalBytes} bytes across {info.DeviceCount} device(s)) exceeds window size ({window.Size} bytes).");
@@ -1146,6 +1153,251 @@ internal static class EmitterHelpers
         }
 
         return new FirmwareStorageLayout(familyPools, devicePoolsByFamily, globalStoragePools);
+    }
+
+    public static MemoryWindow? ResolveDefaultRamWindow(IChip? chip, IReadOnlyList<MemoryWindow> windows)
+    {
+        if (windows.Count == 0)
+            return null;
+        if (chip?.Identity.TryGetValue("ram_base", out string? ramBaseText) == true &&
+            TryParseUInt64(ramBaseText, out ulong ramBase))
+        {
+            return windows.FirstOrDefault(w =>
+                ramBase >= w.CpuBase && w.Size > 0UL && (ramBase - w.CpuBase) < w.Size);
+        }
+        return null;
+    }
+
+    public static ulong ResolvePoolMasterMask(IChip? chip, IReadOnlyList<MemoryWindow> windows, string? domain)
+    {
+        if (!string.IsNullOrWhiteSpace(domain))
+        {
+            string trimmed = domain.Trim();
+            for (int i = 0; i < windows.Count; i++)
+            {
+                if (string.Equals(windows[i].Name.Trim(), trimmed, StringComparison.OrdinalIgnoreCase))
+                    return windows[i].MasterMask;
+            }
+            return 0UL;
+        }
+
+        return ResolveDefaultRamWindow(chip, windows)?.MasterMask ?? 0UL;
+    }
+
+    public static uint ComputeFirmwareDeviceCapacity(
+        IPlatform mainPlatform,
+        Func<FamilyRef, IReadOnlyDictionary<string, uint>> getCapacity)
+    {
+        ArgumentNullException.ThrowIfNull(mainPlatform);
+        ArgumentNullException.ThrowIfNull(getCapacity);
+
+        ulong total = 0UL;
+        foreach (var pkg in NuttXFamilyRegistry.All)
+        {
+            if (mainPlatform.IncludedFamilies.Any(
+                f => NuttXFamilyRegistry.TryGetPackage(f, out var p) && ReferenceEquals(p, pkg)))
+            {
+                total += getCapacity(pkg.Family).GetValueOrDefault("devices", 0u);
+            }
+        }
+
+        foreach (var dev in mainPlatform.Devices)
+        {
+            if (!NuttXFamilyRegistry.TryGetPackage(dev.Family, out _))
+                total += 1UL;
+        }
+
+        foreach (var sup in mainPlatform.Firmware.AlsoSupport)
+        {
+            if (!NuttXFamilyRegistry.TryGetPackage(sup.Driver.Family, out _))
+                total += sup.MaxDevices;
+        }
+
+        ulong mainCount = (ulong)mainPlatform.Devices.Count;
+        ulong effective = Math.Max(total, mainCount);
+        return (uint)Math.Min(effective, uint.MaxValue);
+    }
+
+    public static uint ComputeFirmwareResourceCapacity(IPlatform mainPlatform, uint deviceCapacity)
+    {
+        ArgumentNullException.ThrowIfNull(mainPlatform);
+        if (deviceCapacity == 0u)
+            return 0u;
+
+        ulong mainResources = 0UL;
+        foreach (var dev in mainPlatform.Devices)
+        {
+            mainResources += (ulong)dev.Resources.Count();
+        }
+
+        ulong perDeviceHeadroom = (ulong)deviceCapacity * 12UL;
+        return (uint)Math.Min(Math.Max(mainResources, perDeviceHeadroom), uint.MaxValue);
+    }
+
+    public static uint ComputeFirmwareConfigArenaBytes(
+        IPlatform mainPlatform,
+        uint deviceCapacity,
+        uint resourceCapacity)
+    {
+        ArgumentNullException.ThrowIfNull(mainPlatform);
+        if (deviceCapacity == 0u && mainPlatform.MemoryWindows.Count == 0)
+            return 0u;
+
+        ulong mainEst = EstimatePlatformConfigArenaBytes(mainPlatform);
+        ulong memWinHeadroom = (ulong)mainPlatform.MemoryWindows.Count * 128UL + 512UL;
+        ulong capHeadroom = (ulong)deviceCapacity * 1536UL + (ulong)resourceCapacity * 128UL + memWinHeadroom;
+        ulong target = Math.Max(8192UL, Math.Max(mainEst + 2048UL, capHeadroom));
+        return (uint)Math.Min(target, uint.MaxValue);
+    }
+
+    public static ulong EstimatePlatformConfigArenaBytes(IPlatform platform)
+    {
+        ArgumentNullException.ThrowIfNull(platform);
+        if (platform.Devices.Count == 0 && platform.MemoryWindows.Count == 0)
+            return 0UL;
+        ulong used = 0UL;
+
+        static ulong AlignUp(ulong off, ulong align) =>
+            align <= 1UL ? off : ((off + align - 1UL) / align) * align;
+
+        void Alloc(ulong size, ulong align)
+        {
+            if (size == 0UL)
+                return;
+            used = AlignUp(used, align) + size;
+        }
+
+        void AllocStr(string? s)
+        {
+            if (string.IsNullOrEmpty(s))
+                Alloc(1UL, 1UL);
+            else
+                Alloc((ulong)Encoding.UTF8.GetByteCount(s) + 1UL, 1UL);
+        }
+
+        ulong CalcInlineStructSize(CStruct st)
+        {
+            ulong sz = 0UL;
+            foreach (var f in st.Fields)
+            {
+                var (fSz, fAl) = CalcFieldSlot(f.Value);
+                sz = AlignUp(sz, fAl) + fSz;
+            }
+            return AlignUp(Math.Max(1UL, sz), 8UL);
+        }
+
+        (ulong Size, ulong Align) CalcFieldSlot(CValue? v) => v switch
+        {
+            CBool => (1UL, 1UL),
+            CInt ci => ci.Kind switch
+            {
+                CIntKind.U8 or CIntKind.I8 => (1UL, 1UL),
+                CIntKind.U16 or CIntKind.I16 => (2UL, 2UL),
+                CIntKind.U32 or CIntKind.I32 or CIntKind.Hex32 => (4UL, 4UL),
+                _ => (8UL, 8UL)
+            },
+            CIdent id => id.NumericValue.HasValue
+                ? id.NumericKind switch
+                {
+                    CIntKind.U8 or CIntKind.I8 => (1UL, 1UL),
+                    CIntKind.U16 or CIntKind.I16 => (2UL, 2UL),
+                    CIntKind.U32 or CIntKind.I32 or CIntKind.Hex32 => (4UL, 4UL),
+                    _ => (8UL, 8UL)
+                }
+                : (8UL, 8UL),
+            CStruct nested => (CalcInlineStructSize(nested), 8UL),
+            // Pointers (CStr, CArray, CRefNode, CRefProvider, CRefStorage, CNull / PTR_OR_NULL)
+            _ => (8UL, 8UL)
+        };
+
+        void AllocValueDynamic(CValue? val, bool isNestedStructField)
+        {
+            switch (val)
+            {
+                case CStr cs:
+                    AllocStr(cs.Value);
+                    break;
+
+                case CIdent id when !id.NumericValue.HasValue:
+                    AllocStr(id.Name);
+                    break;
+
+                case CStruct sub:
+                    if (isNestedStructField)
+                    {
+                        // Conservatively account for PTR_OR_NULL heap-like arena allocation too!
+                        Alloc(CalcInlineStructSize(sub), 8UL);
+                    }
+                    foreach (var sf in sub.Fields)
+                        AllocValueDynamic(sf.Value, isNestedStructField: true);
+                    break;
+
+                case CArray arr when arr.Items.Count > 0:
+                {
+                    ulong maxElemSz = 8UL;
+                    foreach (var it in arr.Items)
+                    {
+                        var (eSz, _) = CalcFieldSlot(it);
+                        if (eSz > maxElemSz)
+                            maxElemSz = eSz;
+                    }
+                    Alloc((ulong)arr.Items.Count * AlignUp(maxElemSz, 8UL), 8UL);
+                    foreach (var it in arr.Items)
+                        AllocValueDynamic(it, isNestedStructField: false);
+                    break;
+                }
+            }
+        }
+
+        void AllocTopStruct(CStruct st)
+        {
+            // Include 64-byte conservative headroom for C _Alignas(<=64) / struct tail padding.
+            Alloc(CalcInlineStructSize(st) + 64UL, 8UL);
+            foreach (var f in st.Fields)
+                AllocValueDynamic(f.Value, isNestedStructField: true);
+        }
+
+        AllocStr(platform.BoardName);
+
+        if (platform.MemoryWindows.Count > 0)
+        {
+            // sizeof(os_memory_window) <= 48 bytes on 64-bit
+            Alloc((ulong)platform.MemoryWindows.Count * 48UL, 8UL);
+            foreach (var w in platform.MemoryWindows)
+                AllocStr(w.Name);
+        }
+
+        var orderedDevs = OrderDevicesForDtb(platform.Devices);
+
+        // Pass 1 (matches dtb_decode.c): device Name and Compatible strings
+        foreach (var dev in orderedDevs)
+        {
+            AllocStr(dev.Name);
+            AllocStr(dev.Driver?.Compatible ?? string.Empty);
+        }
+
+        // Pass 2 (matches dtb_decode.c): Resources -> FamilyConfig -> HwConfig
+        foreach (var dev in orderedDevs)
+        {
+            try
+            {
+                foreach (var res in dev.Resources)
+                {
+                    if (res?.Config is CStruct resSt)
+                        AllocTopStruct(resSt);
+                }
+                if (!string.IsNullOrEmpty(dev.Family?.Name) && dev.FamilyConfig is CStruct famSt)
+                    AllocTopStruct(famSt);
+                if (dev.HwConfig is CStruct hwSt)
+                    AllocTopStruct(hwSt);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException)
+            {
+                // Reported by ValidateBoardCValues.
+            }
+        }
+
+        return used;
     }
 
     public static IReadOnlyList<IDeviceNode> OrderDevicesForDtb(IEnumerable<IDeviceNode> rawDevices)

@@ -38,4 +38,14 @@ os_result os_block_vfs_check_ready(const os_block_port *port);
 int os_block_vfs_register(os_block_port *port);
 void os_block_vfs_unregister(os_block_port *port);
 
+os_result os_block_query_port_presence(os_block_port *port, bool *out_present);
+os_result os_block_watch_media_port(os_block_port *port,
+                                    os_block_listener *listener,
+                                    uint32_t event_mask,
+                                    os_block_media_state *out_initial_state);
+os_result os_block_resolve_port_by_alias(const os_block_alias *alias,
+                                         os_block_port **out_port);
+os_block_port *os_block_find_automount_port(void);
+void os_block_automount_reset(void);
+
 #endif /* __DRIVERS_TYPED_BLOCK_BLOCK_INTERNAL_H */

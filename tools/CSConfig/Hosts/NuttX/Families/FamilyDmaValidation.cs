@@ -1,10 +1,62 @@
 using System.Numerics;
+using CSConfig.Codegen;
 using CSConfig.Hardware;
 
 namespace CSConfig.NuttX.Families;
 
 internal static class FamilyDmaValidation
 {
+    private static readonly AsyncLocal<(bool Active, IChip? PlatformChip, IReadOnlyList<MemoryWindow>? PlatformWindows)> PlatformValidationScope = new();
+
+    public readonly struct Scope(bool prevActive, IChip? prevChip, IReadOnlyList<MemoryWindow>? prevWindows) : IDisposable
+    {
+        public void Dispose() => PlatformValidationScope.Value = (prevActive, prevChip, prevWindows);
+    }
+
+    public static Scope UsePlatformValidationScope(IChip? platformChip, IReadOnlyList<MemoryWindow> platformWindows)
+    {
+        var prev = PlatformValidationScope.Value;
+        PlatformValidationScope.Value = (true, platformChip, platformWindows);
+        return new Scope(prev.Active, prev.PlatformChip, prev.PlatformWindows);
+    }
+
+    public static bool IsInsidePlatformValidation => PlatformValidationScope.Value.Active;
+
+    public static void ValidateStandaloneDeviceName(
+        ValidationContext ctx,
+        SourceRef source,
+        string? name)
+    {
+        if (!IsInsidePlatformValidation && !CValueEmitter.IsValidIdentifier(name))
+        {
+            ctx.Error(source, "OSCFG_TOPOLOGY",
+                $"Device name '{name}' must be a valid C identifier fragment.");
+        }
+    }
+
+    private static IReadOnlyList<MemoryWindow> ResolveEffectiveWindows(IReadOnlyList<MemoryWindow> nodeWindows)
+    {
+        var (_, _, platWins) = PlatformValidationScope.Value;
+        if (platWins is null || platWins.Count == 0)
+            return nodeWindows;
+        if (nodeWindows.Count == 0)
+            return platWins;
+
+        var merged = new List<MemoryWindow>(platWins.Count + nodeWindows.Count);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var w in platWins)
+        {
+            merged.Add(w);
+            seen.Add(w.Name.Trim());
+        }
+        foreach (var w in nodeWindows)
+        {
+            if (seen.Add(w.Name.Trim()))
+                merged.Add(w);
+        }
+        return merged;
+    }
+
     public static void ValidateDirectionMaster(
         ValidationContext ctx,
         SourceRef source,
@@ -15,6 +67,7 @@ internal static class FamilyDmaValidation
         uint masterId,
         ushort alignBytes)
     {
+        windows = ResolveEffectiveWindows(windows);
         if (alignBytes == 0 || !BitOperations.IsPow2((uint)alignBytes))
         {
             ctx.Error(source, "OSCFG_DMA_DOMAIN",
@@ -57,18 +110,15 @@ internal static class FamilyDmaValidation
         IReadOnlyList<MemoryWindow> windows,
         string? memoryDomain,
         ulong requiredMasterMask,
-        string masterDesc)
+        string masterDesc,
+        ulong bufferBytes = 0UL)
     {
-        if (windows.Count == 0 || requiredMasterMask == 0UL)
+        windows = ResolveEffectiveWindows(windows);
+        if (windows.Count == 0)
             return;
 
-        MemoryWindow? defaultRamWin = null;
-        if (chip?.Identity.TryGetValue("ram_base", out string? ramBaseText) == true &&
-            EmitterHelpers.TryParseUInt64(ramBaseText, out ulong ramBase))
-        {
-            defaultRamWin = windows.FirstOrDefault(w =>
-                ramBase >= w.CpuBase && w.Size > 0UL && (ramBase - w.CpuBase) < w.Size);
-        }
+        IChip? effectiveChip = chip ?? PlatformValidationScope.Value.PlatformChip;
+        MemoryWindow? defaultRamWin = EmitterHelpers.ResolveDefaultRamWindow(effectiveChip, windows);
 
         if (!string.IsNullOrWhiteSpace(memoryDomain))
         {
@@ -81,8 +131,14 @@ internal static class FamilyDmaValidation
                 return;
             }
 
-            if ((win.Access & MemoryAccess.ReadWrite) != MemoryAccess.ReadWrite ||
-                (win.MasterMask & requiredMasterMask) != requiredMasterMask)
+            if ((win.Access & MemoryAccess.ReadWrite) != MemoryAccess.ReadWrite)
+            {
+                ctx.Error(source, "OSCFG_DMA_DOMAIN",
+                    $"{deviceLabel} {bufferLabel} memory domain '{win.Name}' is not read-write ({win.Access}).");
+                return;
+            }
+
+            if (requiredMasterMask != 0UL && (win.MasterMask & requiredMasterMask) != requiredMasterMask)
             {
                 ctx.Error(source, "OSCFG_DMA_DOMAIN",
                     $"{deviceLabel} {masterDesc} cannot reach {bufferLabel} memory domain '{win.Name}'.");
@@ -94,6 +150,13 @@ internal static class FamilyDmaValidation
             {
                 ctx.Error(source, "OSCFG_DMA_DOMAIN",
                     $"{deviceLabel} declares {bufferLabel} memory domain '{win.Name}', but static firmware storage pools reside in default .bss RAM window '{defaultRamWin.Name}' (0x{defaultRamWin.CpuBase:x8}) without custom linker section placement.");
+                return;
+            }
+
+            if (!IsInsidePlatformValidation && bufferBytes > 0UL && bufferBytes > win.Size)
+            {
+                ctx.Error(source, "OSCFG_DMA_DOMAIN",
+                    $"{deviceLabel} {bufferLabel} ({bufferBytes} bytes) exceeds memory domain '{win.Name}' size ({win.Size} bytes).");
             }
             return;
         }
@@ -105,10 +168,15 @@ internal static class FamilyDmaValidation
                 ctx.Error(source, "OSCFG_DMA_DOMAIN",
                     $"{deviceLabel} default RAM window '{defaultRamWin.Name}' (0x{defaultRamWin.CpuBase:x8}) is not read-write ({defaultRamWin.Access}).");
             }
-            else if ((defaultRamWin.MasterMask & requiredMasterMask) != requiredMasterMask)
+            else if (requiredMasterMask != 0UL && (defaultRamWin.MasterMask & requiredMasterMask) != requiredMasterMask)
             {
                 ctx.Error(source, "OSCFG_DMA_DOMAIN",
                     $"{deviceLabel} {masterDesc} cannot reach default RAM window '{defaultRamWin.Name}' (0x{defaultRamWin.CpuBase:x8}).");
+            }
+            else if (!IsInsidePlatformValidation && bufferBytes > 0UL && bufferBytes > defaultRamWin.Size)
+            {
+                ctx.Error(source, "OSCFG_DMA_DOMAIN",
+                    $"{deviceLabel} {bufferLabel} ({bufferBytes} bytes) exceeds default RAM window '{defaultRamWin.Name}' size ({defaultRamWin.Size} bytes).");
             }
         }
     }

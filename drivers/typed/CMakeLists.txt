@@ -21,7 +21,7 @@ if(CONFIG_TYPED_DRIVER_FRAMEWORK)
   endif()
 
   if(CONFIG_OS_BLOCK)
-    list(APPEND SRCS block/block.c block/block_vfs.c)
+    list(APPEND SRCS block/block.c block/block_vfs.c block/block_automount.c)
   endif()
 
   if(CONFIG_OS_SDMMC)

@@ -80,6 +80,7 @@ foreach (string neutralDir in new[]
           cfg.Find("STM32H7_SDMMC").Value == "y" &&
           cfg.Find("OS_DMA").Value == "y" &&
           cfg.Find("FS_FAT").Value == "y" &&
+          cfg.Find("FS_LARGEFILE").Value == "y" &&
           cfg.Find("MBR_PARTITION").Value == "y" &&
           cfg.Find("FSUTILS_MKFATFS").Value == "y" &&
           cfg.Find("SYSTEM_DD_STACKSIZE").Value == "8192" &&
@@ -295,6 +296,7 @@ foreach (string neutralDir in new[]
             header.Contains("#define CONFIG_OS_CONSOLE 1") &&
             header.Contains("#define CONFIG_INIT_ENTRYPOINT nsh_main") &&
             header.Contains("#define CONFIG_FS_FAT 1") &&
+            header.Contains("#define CONFIG_FS_LARGEFILE 1") &&
             header.Contains("#define CONFIG_TESTING_TYPED_UART 1") &&
             header.Contains("#define CONFIG_TESTING_TYPED_SDMMC_TEST 1") &&
             header.Contains("#undef CONFIG_BOARD_MEMORY_RANGE") &&

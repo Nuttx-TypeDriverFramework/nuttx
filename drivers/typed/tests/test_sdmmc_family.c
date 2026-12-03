@@ -30,6 +30,8 @@
 #define MOCK_R1_APP_CMD            UINT32_C(0x00000020)
 #define MOCK_R1_SWITCH_ERROR       UINT32_C(0x00000080)
 #define MOCK_R1_READY_FOR_DATA     UINT32_C(0x00000100)
+#define MOCK_R1_ERASE_RESET        UINT32_C(0x00002000)
+#define MOCK_R1_ERASE_SEQ_ERROR    UINT32_C(0x10000000)
 #define MOCK_R1_WP_VIOLATION       UINT32_C(0x04000000)
 #define MOCK_R1_BLOCK_LEN_ERR      UINT32_C(0x20000000)
 #define MOCK_R1_ADDRESS_MISALIGN   UINT32_C(0x40000000)
@@ -327,6 +329,12 @@ typedef struct mock_sdmmc_hc
   bool in_post_cmd12;
   bool saw_wait_busy_after_cmd12;
   bool disable_emmc_trim_cap;
+  bool emmc_hs26_only;
+  bool ever_saw_power_save_true;
+  bool preserve_card_state_on_cmd13;
+  bool fail_next_wait_busy_timeout;
+  bool honor_cmd_deadline;
+  uint32_t inject_cmd13_errors_remaining;
   spinlock_t busy_lock;
   sem_t busy_sem;
   bool busy_sem_inited;
@@ -353,6 +361,8 @@ typedef struct mock_sdmmc_hc
   bool saw_sd_cmd6_switch;
   bool saw_emmc_hs_switch;
   bool saw_emmc_bw_switch;
+  bool latched_illegal_cmd;
+  uint32_t cmd0_calls;
 
   uint32_t cmd13_calls;
   uint32_t cmd38_calls;
@@ -374,9 +384,16 @@ typedef struct mock_sdmmc_hc
   uint64_t last_cmd38_deadline_ns;
   uint32_t last_erase_start_wire;
   uint32_t last_erase_end_wire;
+  bool erase_seq_open;
+  bool saw_erase_reset_r1;
+  bool saw_erase_seq_error_r1;
+  uint32_t fail_trim_cmd_index;
+  uint32_t fail_trim_r1_bits;
+  uint16_t fail_trim_wire_code;
 } mock_sdmmc_hc;
 
 static mock_sdmmc_hc g_hc;
+static struct geometry g_sdmmc_geo;
 static uint32_t g_hc_deinit_calls;
 static bool g_hc_in_use;
 
@@ -584,6 +601,10 @@ static os_result mock_hc_set_bus(os_sdmmc_hc_backend *b,
       return mock_typed_res(OS_INVALID_CONTEXT, OS_DOMAIN_STORAGE, 0u, 0u);
     }
 
+  if (cfg->power_save)
+    {
+      hc->ever_saw_power_save_true = true;
+    }
   hc->cur_bus = *cfg;
   if (out_actual_hz != NULL)
     {
@@ -641,6 +662,20 @@ static os_result mock_hc_wait_busy(os_sdmmc_hc_backend *b,
   if (abort_flag != NULL && *abort_flag)
     {
       return mock_typed_res(OS_CANCELLED, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+  if (hc->honor_cmd_deadline &&
+      (deadline.monotonic_ns == 0u ||
+       (deadline.monotonic_ns != UINT64_MAX &&
+        os_typed_now_ns() >= deadline.monotonic_ns)))
+    {
+      return mock_typed_res(OS_TIMEOUT, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+  if (hc->fail_next_wait_busy_timeout)
+    {
+      hc->fail_next_wait_busy_timeout = false;
+      hc->card_state = 7u; /* Card remains in PRG state after timeout! */
+      hc->prg_cmd13_polls_remaining = 2u;
+      return mock_typed_res(OS_TIMEOUT, OS_DOMAIN_STORAGE, 0u, 0u);
     }
   if (deadline.monotonic_ns == 0u ||
       (deadline.monotonic_ns != UINT64_MAX &&
@@ -728,14 +763,23 @@ static os_result mock_hc_exec_cmd(os_sdmmc_hc_backend *b,
     {
       return mock_typed_res(OS_CANCELLED, OS_DOMAIN_STORAGE, 0u, 0u);
     }
+  if (hc->honor_cmd_deadline &&
+      (deadline.monotonic_ns == 0u ||
+       (deadline.monotonic_ns != UINT64_MAX &&
+        os_typed_now_ns() >= deadline.monotonic_ns)))
+    {
+      return mock_typed_res(OS_TIMEOUT, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
 
   memset(cmd->resp, 0, sizeof(cmd->resp));
 
-  /* CMD0 always succeeds (broadcast, no response) */
+  /* CMD0 always succeeds (broadcast, no response) and clears latched errors */
   if (cmd->cmd_index == 0u)
     {
+      hc->cmd0_calls++;
       hc->card_state = 0u;
       hc->app_cmd_next = false;
+      hc->latched_illegal_cmd = false;
       hc->open_drain_during_cmd1_to_3 = true;
       return OS_RESULT_OK;
     }
@@ -904,8 +948,14 @@ static os_result mock_hc_exec_cmd(os_sdmmc_hc_backend *b,
         return OS_RESULT_OK;
 
       case 8u: /* SD SEND_IF_COND (0x1AA, R7) */
-        if (!is_sd || hc->profile == CARD_SDSC_V1)
+        if (!is_sd)
           {
+            return mock_typed_res(OS_TIMEOUT, OS_DOMAIN_STORAGE, 0u, 0u);
+          }
+        if (hc->profile == CARD_SDSC_V1)
+          {
+            /* [EXP-10] Real SD v1.x silicon latches ILLEGAL_COMMAND on CMD8 */
+            hc->latched_illegal_cmd = true;
             return mock_typed_res(OS_TIMEOUT, OS_DOMAIN_STORAGE, 0u, 0u);
           }
         cmd->resp[0] = cmd->arg;
@@ -981,7 +1031,14 @@ static os_result mock_hc_exec_cmd(os_sdmmc_hc_backend *b,
         if (hc->inject_cmd12_oor)
           {
             hc->inject_cmd12_oor = false;
+            hc->erase_seq_open = false;
             cmd->resp[0] = make_r1(4u, MOCK_R1_ADDR_OUT_OF_RANGE);
+          }
+        else if (hc->erase_seq_open)
+          {
+            hc->erase_seq_open = false;
+            hc->saw_erase_reset_r1 = true;
+            cmd->resp[0] = make_r1(4u, MOCK_R1_ERASE_RESET);
           }
         else
           {
@@ -990,6 +1047,11 @@ static os_result mock_hc_exec_cmd(os_sdmmc_hc_backend *b,
         return OS_RESULT_OK;
 
       case 13u: /* SEND_STATUS */
+        if (hc->inject_cmd13_errors_remaining > 0u)
+          {
+            hc->inject_cmd13_errors_remaining--;
+            return mock_typed_res(OS_IO_ERROR, OS_DOMAIN_STORAGE, 0u, 0xCC2CFA11u);
+          }
         if (hc->inject_emmc_switch_err)
           {
             hc->inject_emmc_switch_err = false;
@@ -1006,6 +1068,11 @@ static os_result mock_hc_exec_cmd(os_sdmmc_hc_backend *b,
           {
             hc->prg_cmd13_polls_remaining--;
             cmd->resp[0] = (7u /* PRG */ << 9u); /* READY_FOR_DATA = 0 */
+            return OS_RESULT_OK;
+          }
+        if (hc->preserve_card_state_on_cmd13)
+          {
+            cmd->resp[0] = (hc->card_state << 9u);
             return OS_RESULT_OK;
           }
         hc->card_state = 4u;
@@ -1025,22 +1092,87 @@ static os_result mock_hc_exec_cmd(os_sdmmc_hc_backend *b,
       case 23u: /* SET_BLOCK_COUNT */
         hc->saw_cmd23 = true;
         hc->pending_cmd23_blocks = cmd->arg;
-        cmd->resp[0] = make_r1(4u, 0u);
+        if (hc->erase_seq_open)
+          {
+            hc->erase_seq_open = false;
+            hc->saw_erase_reset_r1 = true;
+            cmd->resp[0] = make_r1(4u, MOCK_R1_ERASE_RESET);
+          }
+        else
+          {
+            cmd->resp[0] = make_r1(4u, 0u);
+          }
         return OS_RESULT_OK;
 
       case 32u:
       case 35u:
+        if (hc->fail_trim_cmd_index == cmd->cmd_index)
+          {
+            uint16_t wcode = hc->fail_trim_wire_code;
+            uint32_t r1b = hc->fail_trim_r1_bits;
+            hc->fail_trim_cmd_index = 0u;
+            hc->fail_trim_wire_code = 0u;
+            hc->fail_trim_r1_bits = 0u;
+            if (wcode != 0u)
+              {
+                return mock_typed_res(wcode, OS_DOMAIN_STORAGE, 0u, 0x7320u);
+              }
+            cmd->resp[0] = make_r1(4u, r1b);
+            return OS_RESULT_OK;
+          }
+        if (hc->erase_seq_open)
+          {
+            hc->erase_seq_open = false;
+            hc->saw_erase_seq_error_r1 = true;
+            cmd->resp[0] = make_r1(4u, MOCK_R1_ERASE_SEQ_ERROR);
+            return OS_RESULT_OK;
+          }
         hc->last_erase_start_wire = cmd->arg;
+        hc->erase_seq_open = true;
         cmd->resp[0] = make_r1(4u, 0u);
         return OS_RESULT_OK;
 
       case 33u:
       case 36u:
+        if (hc->fail_trim_cmd_index == cmd->cmd_index)
+          {
+            uint16_t wcode = hc->fail_trim_wire_code;
+            uint32_t r1b = hc->fail_trim_r1_bits;
+            hc->fail_trim_cmd_index = 0u;
+            hc->fail_trim_wire_code = 0u;
+            hc->fail_trim_r1_bits = 0u;
+            if (wcode != 0u)
+              {
+                return mock_typed_res(wcode, OS_DOMAIN_STORAGE, 0u, 0x7330u);
+              }
+            if ((r1b & (MOCK_R1_ERASE_RESET | MOCK_R1_ERASE_SEQ_ERROR)) != 0u)
+              {
+                hc->erase_seq_open = false;
+              }
+            cmd->resp[0] = make_r1(4u, r1b);
+            return OS_RESULT_OK;
+          }
         hc->last_erase_end_wire = cmd->arg;
         cmd->resp[0] = make_r1(4u, 0u);
         return OS_RESULT_OK;
 
       case 38u:
+        if (hc->fail_trim_cmd_index == cmd->cmd_index)
+          {
+            uint16_t wcode = hc->fail_trim_wire_code;
+            uint32_t r1b = hc->fail_trim_r1_bits;
+            hc->fail_trim_cmd_index = 0u;
+            hc->fail_trim_wire_code = 0u;
+            hc->fail_trim_r1_bits = 0u;
+            if (wcode != 0u)
+              {
+                return mock_typed_res(wcode, OS_DOMAIN_STORAGE, 0u, 0x7380u);
+              }
+            hc->erase_seq_open = false;
+            cmd->resp[0] = make_r1(4u, r1b);
+            return OS_RESULT_OK;
+          }
+        hc->erase_seq_open = false;
         hc->cmd38_calls++;
         hc->last_cmd38_arg = cmd->arg;
         hc->last_cmd38_deadline_ns = deadline.monotonic_ns;
@@ -1096,7 +1228,12 @@ static os_result mock_hc_exec_cmd(os_sdmmc_hc_backend *b,
             return mock_typed_res(OS_TIMEOUT, OS_DOMAIN_STORAGE, 0u, 0u);
           }
         hc->app_cmd_next = true;
-        cmd->resp[0] = make_r1(hc->card_state, MOCK_R1_APP_CMD);
+        cmd->resp[0] = make_r1(hc->card_state,
+                               MOCK_R1_APP_CMD |
+                                 (hc->latched_illegal_cmd
+                                    ? UINT32_C(0x00400000)
+                                    : 0u));
+        hc->latched_illegal_cmd = false;
         return OS_RESULT_OK;
 
       default:
@@ -1114,6 +1251,12 @@ static os_result mock_process_data_cmd(mock_sdmmc_hc *hc,
                                        bool via_dma,
                                        uintptr_t raw_dma_addr)
 {
+  if ((hc->caps.has_card_detect && !hc->card_present) ||
+      hc->profile == CARD_NONE)
+    {
+      return mock_typed_res(OS_TIMEOUT, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+
   /* 1. Control-plane data commands: ACMD51(8B SCR), SD CMD6(64B), eMMC CMD8(512B) */
   if (cmd->cmd_index == 51u)
     {
@@ -1184,12 +1327,16 @@ static os_result mock_process_data_cmd(mock_sdmmc_hc *hc,
         {
           return mock_typed_res(OS_INVALID_ARGUMENT, OS_DOMAIN_STORAGE, 0u, 0u);
         }
+      if (via_poll)
+        {
+          hc->ctrl_poll_calls++;
+        }
       if (via_dma)
         {
           hc->ctrl_dma_calls++;
         }
       memset(dst_rx, 0, 512u);
-      dst_rx[196] = 0x03u; /* HS 26 MHz + HS 52 MHz */
+      dst_rx[196] = hc->emmc_hs26_only ? 0x01u : 0x03u; /* HS 26 MHz (+ HS 52 MHz) */
       dst_rx[212] = (uint8_t)(sec_cnt & 0xFFu);
       dst_rx[213] = (uint8_t)((sec_cnt >> 8u) & 0xFFu);
       dst_rx[214] = (uint8_t)((sec_cnt >> 16u) & 0xFFu);
@@ -1234,6 +1381,7 @@ static os_result mock_process_data_cmd(mock_sdmmc_hc *hc,
   if (hc->next_data_fault == FAULT_OUT_OF_RANGE)
     {
       hc->next_data_fault = FAULT_NONE;
+      hc->erase_seq_open = false;
       cmd->resp[0] = make_r1(4u, MOCK_R1_ADDR_OUT_OF_RANGE);
       return OS_RESULT_OK;
     }
@@ -1241,6 +1389,7 @@ static os_result mock_process_data_cmd(mock_sdmmc_hc *hc,
   if (hc->next_data_fault == FAULT_ADDR_MISALIGN)
     {
       hc->next_data_fault = FAULT_NONE;
+      hc->erase_seq_open = false;
       cmd->resp[0] = make_r1(4u, MOCK_R1_ADDRESS_MISALIGN);
       return OS_RESULT_OK;
     }
@@ -1254,6 +1403,19 @@ static os_result mock_process_data_cmd(mock_sdmmc_hc *hc,
       hc->fault_triggered = true;
       hc->saw_abort_halt_since_fault = false;
       hc->abort_halt_before_cmd12 = false;
+      if (fk != FAULT_IDMATE)
+        {
+          if (hc->erase_seq_open)
+            {
+              hc->erase_seq_open = false;
+              hc->saw_erase_reset_r1 = true;
+              cmd->resp[0] = make_r1(4u, MOCK_R1_ERASE_RESET);
+            }
+          else
+            {
+              cmd->resp[0] = make_r1(4u, 0u);
+            }
+        }
       hc->card_state = (cmd->cmd_index == 17u || cmd->cmd_index == 18u)
                          ? 5u /* DATA */
                          : 6u /* RCV */;
@@ -1331,7 +1493,16 @@ static os_result mock_process_data_cmd(mock_sdmmc_hc *hc,
         hc->card_state = 4u;
       }
 
-    cmd->resp[0] = make_r1(4u, 0u);
+    if (hc->erase_seq_open)
+      {
+        hc->erase_seq_open = false;
+        hc->saw_erase_reset_r1 = true;
+        cmd->resp[0] = make_r1(4u, MOCK_R1_ERASE_RESET);
+      }
+    else
+      {
+        cmd->resp[0] = make_r1(4u, 0u);
+      }
     return OS_RESULT_OK;
   }
 }
@@ -1353,6 +1524,13 @@ static os_result mock_hc_xfer_poll(os_sdmmc_hc_backend *b,
   if (abort_flag != NULL && *abort_flag)
     {
       return mock_typed_res(OS_CANCELLED, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+  if (hc->honor_cmd_deadline &&
+      (deadline.monotonic_ns == 0u ||
+       (deadline.monotonic_ns != UINT64_MAX &&
+        os_typed_now_ns() >= deadline.monotonic_ns)))
+    {
+      return mock_typed_res(OS_TIMEOUT, OS_DOMAIN_STORAGE, 0u, 0u);
     }
 
   hc->xfer_poll_calls++;
@@ -2098,6 +2276,8 @@ static uint32_t build_empty_dtb(uint8_t *out, size_t out_cap)
   return finalize_fdt(&g_fb, crc_sblk_off, out, out_cap);
 }
 
+static bool g_force_has_cd_irq;
+
 static os_result boot_sdmmc_env_ex(const char *vfs_path,
                                    mock_card_profile profile,
                                    bool card_present,
@@ -2136,6 +2316,7 @@ static os_result boot_sdmmc_env_ex(const char *vfs_path,
   g_pending_probe.caps.max_data_bytes = 65535u * OS_SDMMC_SECTOR_BYTES; /* 0x01FFFE00u */
   g_pending_probe.caps.removable = removable;
   g_pending_probe.caps.has_card_detect = has_card_detect;
+  g_pending_probe.caps.has_card_detect_irq = has_card_detect && g_force_has_cd_irq;
   g_pending_probe.caps.has_write_protect = has_write_protect;
   g_pending_probe.caps.supports_1v8_signaling = false;
 
@@ -2184,20 +2365,26 @@ static os_result boot_sdmmc_env(mock_card_profile profile,
                                 uint32_t bounce_bytes,
                                 const os_sdmmc_hc_backend_ops *ops_override)
 {
-  return boot_sdmmc_env_ex("/dev/sd0",
-                           profile,
-                           card_present,
-                           false,
-                           true,
-                           true,
-                           profile != CARD_EMMC_32G,
-                           true,
-                           max_width,
-                           policy,
-                           transport_mode,
-                           max_hz,
-                           bounce_bytes,
-                           ops_override);
+  bool prev_irq = g_force_has_cd_irq;
+  os_result res;
+
+  g_force_has_cd_irq = true;
+  res = boot_sdmmc_env_ex("/dev/sd0",
+                          profile,
+                          card_present,
+                          false,
+                          true,
+                          true,
+                          profile != CARD_EMMC_32G,
+                          true,
+                          max_width,
+                          policy,
+                          transport_mode,
+                          max_hz,
+                          bounce_bytes,
+                          ops_override);
+  g_force_has_cd_irq = prev_irq;
+  return res;
 }
 
 static void fill_pattern(uint8_t *dst, size_t bytes, uint8_t seed)
@@ -2430,6 +2617,26 @@ static int test_card_profiles_and_s18r_guard(void)
   TEST_CHECK(g_hc.last_cmd38_arg == 1u); /* TRIM bit enabled via EXT_CSD[231] bit 4! */
   TEST_CHECK(os_block_read(blk, 10u, rx, 3u, OS_DEADLINE_MS(500)).code == OS_OK);
   TEST_CHECK(rx[0] == 0u && rx[1024] == 0u);
+
+  /* [R3-01] eMMC CMD35/CMD36/CMD38 (removable=false, no pre-trim CMD13 liveness):
+   * Trim #1 aborts at CMD36 -> Trim #2a expired deadline hits sdmmc_exec_cmd(CMD35)
+   * directly -> Trim #2b CMD35 wire timeout -> Trim #3 retries ERASE_SEQ_ERROR!
+   */
+  TEST_CHECK(os_block_write(blk, 10u, tx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  g_hc.saw_erase_seq_error_r1 = false;
+  g_hc.fail_trim_cmd_index = 36u;
+  g_hc.fail_trim_wire_code = OS_CANCELLED;
+  TEST_CHECK(os_block_trim(blk, 10u, 2u, OS_DEADLINE_MS(500)).code == OS_CANCELLED);
+  TEST_CHECK(g_hc.erase_seq_open);
+  TEST_CHECK(os_block_trim(blk, 10u, 2u, OS_DEADLINE_IMMEDIATE).code == OS_TIMEOUT);
+  TEST_CHECK(g_hc.erase_seq_open);
+  g_hc.fail_trim_cmd_index = 35u;
+  g_hc.fail_trim_wire_code = OS_TIMEOUT;
+  TEST_CHECK(os_block_trim(blk, 10u, 2u, OS_DEADLINE_MS(500)).code == OS_TIMEOUT);
+  TEST_CHECK(g_hc.erase_seq_open && !g_hc.saw_erase_seq_error_r1);
+  TEST_CHECK(os_block_trim(blk, 10u, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.saw_erase_seq_error_r1 && !g_hc.erase_seq_open);
+
   TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
 
   /* 1G. eMMC CMD6 SWITCH_ERROR (bit 7 = 0x80u) -> open fails + clean clock/IRQ rollback */
@@ -2724,6 +2931,18 @@ static int test_fault_recovery_d12_abort_and_hotplug(void)
     g_host_in_isr = prev_isr;
 
     TEST_CHECK((sink.events & OS_BLOCK_EV_MEDIA_REMOVED) != 0);
+    memset(&post_info, 0xFF, sizeof(post_info));
+    TEST_CHECK(os_block_get_info(blk, &post_info).code == OS_OK);
+    TEST_CHECK((post_info.flags & OS_BLOCK_FLAG_MEDIA_PRESENT) == 0u);
+    TEST_CHECK((post_info.flags & OS_BLOCK_FLAG_REMOVABLE) != 0u);
+    TEST_CHECK((post_info.flags & OS_BLOCK_FLAG_SUPPORTS_TRIM) == 0u);
+    TEST_CHECK(post_info.sector_bytes == OS_SDMMC_SECTOR_BYTES);
+    TEST_CHECK(post_info.sector_count == 0u);
+    TEST_CHECK(post_info.product_name[0] == '\0');
+    TEST_CHECK(post_info.media_kind == OS_BLOCK_MEDIA_UNKNOWN);
+    TEST_CHECK(post_info.bus_hz == 0u);
+    TEST_CHECK(post_info.bus_width == 0u);
+    TEST_CHECK(post_info.media_generation == pre_info.media_generation + 1u);
     TEST_CHECK(os_block_read(blk, 4u, rx, 1u, OS_DEADLINE_MS(200)).code == OS_MEDIA_CHANGED);
     TEST_CHECK(os_block_write(blk, 4u, tx, 1u, OS_DEADLINE_MS(200)).code == OS_MEDIA_CHANGED);
 
@@ -2990,6 +3209,12 @@ static int test_slot_init_validation(void)
   bad_caps = g_hc.caps;
   bad_caps.media_policy = OS_SDMMC_MEDIA_SD_ONLY;
   bad_caps.max_bus_width = OS_SDMMC_BUS_WIDTH_8B; /* 8-bit illegal for SD_ONLY */
+  TEST_CHECK(os_sdmmc_slot_init(&g_sdmmc_slot, dev, &g_hc.base, &bad_caps).code == OS_CONFIG_CONFLICT);
+
+  /* [EXP-01] has_card_detect_irq without has_card_detect is invalid */
+  bad_caps = g_hc.caps;
+  bad_caps.has_card_detect = false;
+  bad_caps.has_card_detect_irq = true;
   TEST_CHECK(os_sdmmc_slot_init(&g_sdmmc_slot, dev, &g_hc.base, &bad_caps).code == OS_CONFIG_CONFLICT);
 
   return 0;
@@ -3576,6 +3801,756 @@ static int test_b2_red_probes(void)
   return 0;
 }
 
+/* =========================================================================
+ * 8) [EXP-01..04, EXP-09..12] Round-1 Expert Audit Regression Suite
+ * ========================================================================= */
+static int test_exp_audit_regressions(void)
+{
+  os_block blk = { 0u };
+  os_block blk2 = { 0u };
+  os_block_info pre_info;
+  os_block_info post_info;
+  ev_counter_sink sink;
+  uint8_t *tx = g_axi_cpu_cache + 512u;
+  uint8_t *rx = g_axi_cpu_cache + 4096u;
+  os_result res;
+  bool present_out = false;
+  bool ro_out = false;
+  uint32_t gen_out = 0u;
+
+  /* ---- 8A. [EXP-01] Polled CD (has_card_detect=true, has_card_detect_irq=false) vs EXTI ---- */
+  /* 1) EXTI-IRQ slot (has_card_detect_irq=true) skips CMD13 bus probe on get_info */
+  g_force_has_cd_irq = true;
+  TEST_CHECK(boot_sdmmc_env_ex("/dev/sd0",
+                               CARD_SDHC_16G,
+                               true,
+                               false,
+                               true  /* has_card_detect = true */,
+                               true,
+                               true  /* removable = true */,
+                               true,
+                               OS_SDMMC_BUS_WIDTH_4B,
+                               OS_SDMMC_MEDIA_SD_ONLY,
+                               OS_TRANSPORT_DMA,
+                               50000000u,
+                               1024u,
+                               NULL).code == OS_OK);
+  g_force_has_cd_irq = false;
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  g_hc.cmd13_calls = 0u;
+  TEST_CHECK(os_block_get_info(blk, &pre_info).code == OS_OK);
+  TEST_CHECK(g_hc.cmd13_calls == 0u);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* 2) Polled-CD slot (ICS V1.3 PD12: removable=true, has_card_detect=true,
+   *    has_card_detect_irq=false):
+   *    - Clean read/write do NOT issue redundant proactive CMD13;
+   *    - 1x CMD13 CRC noise is tolerated via retry without false removal;
+   *    - OS_DEADLINE_IMMEDIATE returns OS_TIMEOUT without false removal;
+   *    - Idle Card A (16G SDHC) -> cold Idle Card B (64G SDXC) swap while
+   *      card_present stays true clears stale geometry, fires MEDIA_REMOVED,
+   *      and returns OS_MEDIA_CHANGED until re-opened!
+   */
+  TEST_CHECK(boot_sdmmc_env_ex("/dev/sd0",
+                               CARD_SDHC_16G,
+                               true  /* card_present stays true across idle swap */,
+                               false,
+                               true  /* has_card_detect = true */,
+                               true,
+                               true  /* removable = true */,
+                               true,
+                               OS_SDMMC_BUS_WIDTH_4B,
+                               OS_SDMMC_MEDIA_SD_ONLY,
+                               OS_TRANSPORT_DMA,
+                               50000000u,
+                               1024u,
+                               NULL).code == OS_OK);
+  memset(&sink, 0, sizeof(sink));
+  sink.base.on_event = on_sdmmc_ev;
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(!g_hc.ever_saw_power_save_true); /* [EXP-02] */
+  TEST_CHECK(os_block_set_listener(blk,
+                                   &sink.base,
+                                   OS_BLOCK_EV_MEDIA_REMOVED).code == OS_OK);
+  TEST_CHECK(os_block_get_info(blk, &pre_info).code == OS_OK);
+  TEST_CHECK(pre_info.sector_count == UINT64_C(33554432));
+
+  /* Clean read/write do NOT issue redundant proactive CMD13 */
+  fill_pattern(tx, 512u, 0x73u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_write(blk, 4u, tx, 1u, OS_DEADLINE_MS(500)).code == OS_OK);
+  g_hc.cmd13_calls = 0u;
+  memset(rx, 0, 512u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_read(blk, 4u, rx, 1u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.cmd13_calls == 0u);
+  TEST_CHECK(memcmp(tx, rx, 512u) == 0);
+
+  /* Single-packet CMD13 CRC noise -> 1x retry succeeds, card NOT marked removed */
+  g_hc.cmd13_calls = 0u;
+  g_hc.inject_cmd13_errors_remaining = 1u;
+  TEST_CHECK(os_block_get_info(blk, &pre_info).code == OS_OK);
+  TEST_CHECK(g_hc.cmd13_calls == 2u);
+  TEST_CHECK(g_sdmmc_slot.card_initialized);
+  TEST_CHECK((pre_info.flags & OS_BLOCK_FLAG_MEDIA_PRESENT) != 0u);
+  TEST_CHECK(sink.events == 0u);
+
+  /* Caller OS_DEADLINE_IMMEDIATE during probe_media -> OS_TIMEOUT without false removal */
+  g_hc.honor_cmd_deadline = true;
+  res = g_sdmmc_slot.block_hw.ops->probe_media(&g_sdmmc_slot.block_hw,
+                                               true,
+                                               OS_DEADLINE_IMMEDIATE,
+                                               &present_out,
+                                               &ro_out,
+                                               &gen_out);
+  g_hc.honor_cmd_deadline = false;
+  TEST_CHECK(res.code == OS_TIMEOUT);
+  TEST_CHECK(g_sdmmc_slot.card_initialized);
+  TEST_CHECK(sink.events == 0u);
+
+  /* Idle card swap: Card A (16G SDHC) pulled and Card B (64G SDXC) inserted
+   * in cold IDLE state (0) while polled PD12 sees card_present == true!
+   */
+  g_hc.profile = CARD_SDXC_64G;
+  g_hc.card_state = 0u; /* Cold IDLE state < TRAN */
+  g_hc.preserve_card_state_on_cmd13 = true;
+  g_hc.cmd13_calls = 0u;
+  memset(&post_info, 0xFF, sizeof(post_info));
+  TEST_CHECK(os_block_get_info(blk, &post_info).code == OS_OK);
+  TEST_CHECK(g_hc.cmd13_calls == 2u); /* Initial CMD13 + 1x retry before mark_removed */
+  TEST_CHECK(!g_sdmmc_slot.card_initialized);
+  TEST_CHECK(post_info.sector_count == 0u);
+  TEST_CHECK((post_info.flags & OS_BLOCK_FLAG_MEDIA_PRESENT) == 0u);
+  TEST_CHECK((sink.events & OS_BLOCK_EV_MEDIA_REMOVED) != 0u);
+  g_hc.preserve_card_state_on_cmd13 = false;
+
+  /* Subsequent session I/O returns OS_MEDIA_CHANGED until closed & re-opened */
+  TEST_CHECK(os_block_read(blk, 4u, rx, 1u, OS_DEADLINE_MS(300)).code == OS_MEDIA_CHANGED);
+  TEST_CHECK(os_block_write(blk, 4u, tx, 1u, OS_DEADLINE_MS(300)).code == OS_MEDIA_CHANGED);
+  TEST_CHECK(os_block_trim(blk, 4u, 1u, OS_DEADLINE_MS(300)).code == OS_MEDIA_CHANGED);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  g_hc.acmd41_polls_until_ready = 1u;
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk2).code == OS_OK);
+  TEST_CHECK(os_block_get_info(blk2, &post_info).code == OS_OK);
+  TEST_CHECK(post_info.media_kind == OS_BLOCK_MEDIA_SDXC);
+  TEST_CHECK(post_info.sector_count == UINT64_C(134217728));
+  TEST_CHECK(post_info.media_generation > pre_info.media_generation);
+  TEST_CHECK(os_block_close(blk2, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* ---- 8B. [EXP-03] & [EXP-04] card_busy_pending Across Timed-Out Write/Trim & clear_abort ---- */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            1024u,
+                            NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+
+  /* [EXP-04] Verify backend clear_abort clears slot->abort_requested */
+  TEST_CHECK(g_sdmmc_slot.block_hw.ops->clear_abort != NULL);
+  g_sdmmc_slot.abort_requested = true;
+  g_sdmmc_slot.block_hw.ops->clear_abort(&g_sdmmc_slot.block_hw);
+  TEST_CHECK(!g_sdmmc_slot.abort_requested);
+
+  /* [EXP-03] 1) Write post-data wait_busy times out leaving card in PRG (7u):
+   * Next os_block_read MUST await sdmmc_wait_card_tran before CMD17 and succeed!
+   */
+  fill_pattern(tx, 512u, 0x9Bu);
+  sync_axi_arena_clean();
+  g_hc.fail_next_wait_busy_timeout = true;
+  TEST_CHECK(os_block_write(blk, 12u, tx, 1u, OS_DEADLINE_MS(500)).code == OS_TIMEOUT);
+  TEST_CHECK(g_hc.card_state == 7u);
+
+  g_hc.cmd13_calls = 0u;
+  memset(rx, 0, 512u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_read(blk, 12u, rx, 1u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.cmd13_calls >= 3u);
+  TEST_CHECK(g_hc.card_state == 4u);
+  TEST_CHECK(memcmp(tx, rx, 512u) == 0);
+
+  /* [EXP-03] 2) CMD38 trim wait_busy times out leaving card in PRG (7u):
+   * Next os_block_write MUST await sdmmc_wait_card_tran before CMD24 and succeed!
+   */
+  g_hc.fail_next_wait_busy_timeout = true;
+  TEST_CHECK(os_block_trim(blk, 12u, 1u, OS_DEADLINE_MS(500)).code == OS_TIMEOUT);
+  TEST_CHECK(g_hc.card_state == 7u);
+
+  fill_pattern(tx, 512u, 0x4Du);
+  sync_axi_arena_clean();
+  g_hc.cmd13_calls = 0u;
+  TEST_CHECK(os_block_write(blk, 12u, tx, 1u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.cmd13_calls >= 3u);
+  TEST_CHECK(g_hc.card_state == 4u);
+  memset(rx, 0, 512u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_read(blk, 12u, rx, 1u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(memcmp(tx, rx, 512u) == 0);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* ---- 8C. [EXP-09], [EXP-10], [EXP-11], [EXP-02] Handshake, CMD0 Re-Issue & 48 MHz HS Thresholds ---- */
+  /* [EXP-10]: SDSC v1.x latches ILLEGAL_COMMAND on CMD8 -> driver re-issues CMD0 (cmd0_calls >= 2) */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDSC_V1,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            1024u,
+                            NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(g_hc.cmd0_calls >= 2u);
+  TEST_CHECK(!g_hc.ever_saw_power_save_true);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* [EXP-11] SD at 48 MHz (> 25 MHz) MUST issue CMD6 HS switch and run at 48 MHz */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            48000000u,
+                            1024u,
+                            NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(g_hc.saw_sd_cmd6_check && g_hc.saw_sd_cmd6_switch);
+  TEST_CHECK(g_hc.cur_bus.target_hz == 48000000u);
+  TEST_CHECK(!g_hc.ever_saw_power_save_true);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* [EXP-11] SD at 25 MHz (<= 25 MHz) MUST NOT issue CMD6 HS switch */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            25000000u,
+                            1024u,
+                            NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(!g_hc.saw_sd_cmd6_check && !g_hc.saw_sd_cmd6_switch);
+  TEST_CHECK(g_hc.cur_bus.target_hz == 25000000u);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* [EXP-09] & [EXP-11] eMMC at 48 MHz (> 26 MHz, HS_52):
+   *   - 512B CMD8 EXT_CSD uses xfer_poll (ctrl_poll_calls == 1, ctrl_dma_calls == 0);
+   *   - CMD6 HS_TIMING switch runs and bus is configured to 48 MHz;
+   *   - power_save stays false throughout!
+   */
+  TEST_CHECK(boot_sdmmc_env(CARD_EMMC_32G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_8B,
+                            OS_SDMMC_MEDIA_EMMC_ONLY,
+                            OS_TRANSPORT_DMA,
+                            48000000u,
+                            1024u,
+                            NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(g_hc.ctrl_poll_calls == 1u && g_hc.ctrl_dma_calls == 0u);
+  TEST_CHECK(g_hc.saw_emmc_hs_switch);
+  TEST_CHECK(g_hc.cur_bus.target_hz == 48000000u);
+  TEST_CHECK(!g_hc.ever_saw_power_save_true);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* [EXP-11] eMMC at 26 MHz (<= 26 MHz) OR HS_26-only eMMC at 48 MHz MUST NOT issue HS switch */
+  TEST_CHECK(boot_sdmmc_env(CARD_EMMC_32G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_8B,
+                            OS_SDMMC_MEDIA_EMMC_ONLY,
+                            OS_TRANSPORT_DMA,
+                            26000000u,
+                            1024u,
+                            NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(!g_hc.saw_emmc_hs_switch);
+  TEST_CHECK(g_hc.cur_bus.target_hz == 26000000u);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  TEST_CHECK(boot_sdmmc_env(CARD_EMMC_32G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_8B,
+                            OS_SDMMC_MEDIA_EMMC_ONLY,
+                            OS_TRANSPORT_DMA,
+                            48000000u,
+                            1024u,
+                            NULL).code == OS_OK);
+  g_hc.emmc_hs26_only = true;
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(!g_hc.saw_emmc_hs_switch);
+  TEST_CHECK(g_hc.cur_bus.target_hz == 26000000u);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* ---- 8D. [EXP-12] Open-ended CMD25 at end-of-card masks CMD12 ADDR_OUT_OF_RANGE ---- */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDSC_V2,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            1024u,
+                            NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(os_block_get_info(blk, &pre_info).code == OS_OK);
+  TEST_CHECK(pre_info.sector_count == UINT64_C(2097152));
+
+  fill_pattern(tx, 2u * 512u, 0xD6u);
+  sync_axi_arena_clean();
+  g_hc.inject_cmd12_oor = true;
+  g_hc.saw_cmd12 = false;
+  TEST_CHECK(os_block_write(blk,
+                            pre_info.sector_count - 2u,
+                            tx,
+                            2u,
+                            OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.saw_cmd12 && g_hc.saw_wait_busy_after_cmd12);
+
+  memset(rx, 0, 2u * 512u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_read(blk,
+                           pre_info.sector_count - 2u,
+                           rx,
+                           2u,
+                           OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(memcmp(tx, rx, 2u * 512u) == 0);
+
+  /* Non-EOF open-ended CMD25 with CMD12 ADDR_OUT_OF_RANGE still surfaces error! */
+  g_hc.inject_cmd12_oor = true;
+  g_hc.saw_cmd12 = false;
+  res = os_block_write(blk, 10u, tx, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT && res.detail == MOCK_R1_ADDR_OUT_OF_RANGE);
+  TEST_CHECK(g_hc.saw_cmd12 && g_hc.saw_wait_busy_after_cmd12);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* ---- 8E. Review Round 2 Regressions: R1 state > PRG liveness & sticky-error TRAN clear ---- */
+  TEST_CHECK(boot_sdmmc_env_ex("/dev/sd0",
+                               CARD_SDHC_16G,
+                               true  /* polled PD12 sees card_present=true */,
+                               false,
+                               true  /* has_card_detect = true */,
+                               false /* has_write_protect = false */,
+                               true  /* removable = true */,
+                               true,
+                               OS_SDMMC_BUS_WIDTH_4B,
+                               OS_SDMMC_MEDIA_SD_ONLY,
+                               OS_TRANSPORT_DMA,
+                               50000000u,
+                               1024u,
+                               NULL).code == OS_OK);
+  memset(&sink, 0, sizeof(sink));
+  sink.base.on_event = on_sdmmc_ev;
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(os_block_set_listener(blk,
+                                   &sink.base,
+                                   OS_BLOCK_EV_MEDIA_REMOVED).code == OS_OK);
+
+  /* 1) Sticky R1 error bit (WP_VIOLATION) observed when card has ALREADY reached
+   *    TRAN + READY_FOR_DATA must clear card_busy_pending so the next read does
+   *    not issue a redundant wait_busy + CMD13 barrier!
+   */
+  fill_pattern(tx, 512u, 0xA3u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_write(blk, 6u, tx, 1u, OS_DEADLINE_MS(500)).code == OS_OK);
+  g_hc.next_data_fault = FAULT_WP_VIOLATION;
+  TEST_CHECK(os_block_write(blk, 6u, tx, 1u, OS_DEADLINE_MS(500)).code == OS_PERMISSION_DENIED);
+  g_hc.cmd13_calls = 0u;
+  memset(rx, 0, 512u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_read(blk, 6u, rx, 1u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.cmd13_calls == 0u);
+
+  /* 2) CMD13 R1 CURRENT_STATE > PRG (e.g. 8=DIS or 15=corrupt pull-up) on a
+   *    polled-CD slot must NOT be treated as a live selected card!
+   */
+  g_hc.card_state = 15u;
+  g_hc.preserve_card_state_on_cmd13 = true;
+  g_hc.cmd13_calls = 0u;
+  memset(&post_info, 0xFF, sizeof(post_info));
+  TEST_CHECK(os_block_get_info(blk, &post_info).code == OS_OK);
+  TEST_CHECK(g_hc.cmd13_calls == 2u);
+  TEST_CHECK(!g_sdmmc_slot.card_initialized);
+  TEST_CHECK((post_info.flags & OS_BLOCK_FLAG_MEDIA_PRESENT) == 0u);
+  TEST_CHECK((sink.events & OS_BLOCK_EV_MEDIA_REMOVED) != 0u);
+  g_hc.preserve_card_state_on_cmd13 = false;
+  TEST_CHECK(os_block_read(blk, 6u, rx, 1u, OS_DEADLINE_MS(300)).code == OS_MEDIA_CHANGED);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* ---- 8F. [R2-01] & [R2-02] Trim Non-CMD12 Error Recovery, ERASE_RESET,
+   *          has_card_detect_irq Guard, VFS Geo Scrub & wait_card_tran > PRG ---- */
+  TEST_CHECK(boot_sdmmc_env_ex("/dev/sd0",
+                               CARD_SDHC_16G,
+                               true  /* polled PD12 sees card_present=true */,
+                               false,
+                               true  /* has_card_detect = true */,
+                               false /* has_write_protect = false */,
+                               true  /* removable = true, has_card_detect_irq = false */,
+                               true,
+                               OS_SDMMC_BUS_WIDTH_4B,
+                               OS_SDMMC_MEDIA_SD_ONLY,
+                               OS_TRANSPORT_DMA,
+                               50000000u,
+                               1024u,
+                               NULL).code == OS_OK);
+  memset(&sink, 0, sizeof(sink));
+  sink.base.on_event = on_sdmmc_ev;
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(os_block_set_listener(blk,
+                                   &sink.base,
+                                   OS_BLOCK_EV_MEDIA_REMOVED |
+                                   OS_BLOCK_EV_MEDIA_INSERTED |
+                                   OS_BLOCK_EV_IO_ERROR).code == OS_OK);
+
+  fill_pattern(tx, 2u * 512u, 0x67u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_write(blk, 16u, tx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* [R2-02] 1) Spurious notify_card_detect on polled-CD (!has_card_detect_irq) ignored */
+  {
+    bool prev_isr = g_host_in_isr;
+    g_host_in_isr = true;
+    os_sdmmc_hc_notify_card_detect(&g_sdmmc_slot, false);
+    g_host_in_isr = prev_isr;
+  }
+  TEST_CHECK(sink.events == 0);
+  TEST_CHECK(g_sdmmc_slot.card_initialized);
+
+  /* [R2-01] 2) CMD32, CMD33, and CMD38 errors NEVER issue illegal CMD12,
+   *            probe CMD13 liveness, keep ERASE_RESET as error on CMD33/CMD38,
+   *            and notify OS_BLOCK_EV_IO_ERROR on OS_IO_ERROR!
+   */
+  g_hc.saw_cmd12 = false;
+  g_hc.cmd13_calls = 0u;
+  g_hc.fail_trim_cmd_index = 32u;
+  g_hc.fail_trim_wire_code = OS_IO_ERROR;
+  res = os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_IO_ERROR);
+  TEST_CHECK(!g_hc.saw_cmd12);
+  TEST_CHECK(g_hc.cmd13_calls >= 2u); /* Pre-trim CMD13 + post-error liveness CMD13 */
+  TEST_CHECK((sink.events & OS_BLOCK_EV_IO_ERROR) != 0);
+
+  InterlockedExchange(&sink.events, 0);
+  g_hc.saw_cmd12 = false;
+  g_hc.fail_trim_cmd_index = 33u;
+  g_hc.fail_trim_r1_bits = MOCK_R1_ERASE_RESET;
+  res = os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.detail == MOCK_R1_ERASE_RESET);
+  TEST_CHECK(!g_hc.saw_cmd12);
+  TEST_CHECK((sink.events & OS_BLOCK_EV_IO_ERROR) != 0);
+
+  InterlockedExchange(&sink.events, 0);
+  g_hc.saw_cmd12 = false;
+  g_hc.fail_trim_cmd_index = 38u;
+  g_hc.fail_trim_r1_bits = MOCK_R1_ERASE_RESET;
+  res = os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.detail == MOCK_R1_ERASE_RESET);
+  TEST_CHECK(!g_hc.saw_cmd12);
+  TEST_CHECK((sink.events & OS_BLOCK_EV_IO_ERROR) != 0);
+
+  /* [R2-01] 3) Trim aborted/timed out after CMD32 leaves erase_seq_open=true:
+   *   - Single-sector read (CMD17) returning ERASE_RESET succeeds cleanly!
+   *   - Multi-sector read (CMD23 + CMD18) returning ERASE_RESET on CMD23 succeeds cleanly!
+   */
+  g_hc.saw_cmd12 = false;
+  g_hc.saw_erase_reset_r1 = false;
+  g_hc.fail_trim_cmd_index = 33u;
+  g_hc.fail_trim_wire_code = OS_TIMEOUT;
+  res = os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_TIMEOUT);
+  TEST_CHECK(!g_hc.saw_cmd12 && g_hc.erase_seq_open);
+
+  memset(rx, 0, 512u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_read(blk, 16u, rx, 1u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.saw_erase_reset_r1 && !g_hc.erase_seq_open);
+  TEST_CHECK(memcmp(tx, rx, 512u) == 0);
+
+  g_hc.saw_erase_reset_r1 = false;
+  g_hc.fail_trim_cmd_index = 33u;
+  g_hc.fail_trim_wire_code = OS_CANCELLED;
+  res = os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_CANCELLED);
+  TEST_CHECK(!g_hc.saw_cmd12 && g_hc.erase_seq_open);
+
+  memset(rx, 0, 2u * 512u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_read(blk, 16u, rx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(g_hc.saw_erase_reset_r1 && !g_hc.erase_seq_open);
+  TEST_CHECK(memcmp(tx, rx, 2u * 512u) == 0);
+
+  /* [R2-01] 3b) Back-to-back os_block_trim after aborted CMD32 (with NO
+   *             intervening sector read/write) absorbs the sequence-clearing
+   *             ERASE_SEQ_ERROR on CMD32 and succeeds on the first retry!
+   *             Meanwhile a genuine ERASE_SEQ_ERROR when no sequence was open
+   *             still fails with OS_IO_ERROR!
+   */
+  InterlockedExchange(&sink.events, 0);
+  g_hc.saw_cmd12 = false;
+  g_hc.saw_erase_seq_error_r1 = false;
+  g_hc.fail_trim_cmd_index = 33u;
+  g_hc.fail_trim_wire_code = OS_CANCELLED;
+  res = os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_CANCELLED);
+  TEST_CHECK(!g_hc.saw_cmd12 && g_hc.erase_seq_open);
+
+  res = os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_OK);
+  TEST_CHECK(g_hc.saw_erase_seq_error_r1 && !g_hc.erase_seq_open);
+  TEST_CHECK(!g_hc.saw_cmd12 && sink.events == 0);
+
+  memset(rx, 0xFF, 2u * 512u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_read(blk, 16u, rx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(rx[0] == 0u && rx[511] == 0u && rx[512] == 0u && rx[1023] == 0u);
+
+  InterlockedExchange(&sink.events, 0);
+  g_hc.fail_trim_cmd_index = 32u;
+  g_hc.fail_trim_r1_bits = MOCK_R1_ERASE_SEQ_ERROR;
+  res = os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.detail == MOCK_R1_ERASE_SEQ_ERROR);
+  TEST_CHECK((sink.events & OS_BLOCK_EV_IO_ERROR) != 0);
+
+  /* [R3-01] 3c) Defer clearing erase_seq_pending until CMD32/CMD35 executes on
+   *             the wire: Trim #1 aborts after CMD32, Trim #2 fails CMD32 on
+   *             expired deadline / wire timeout / wire abort (card erase seq
+   *             remains open), and Trim #3 STILL retries ERASE_SEQ_ERROR and
+   *             returns OS_OK! Also verify CMD33 ERASE_RESET clears pending.
+   */
+  TEST_CHECK(os_block_write(blk, 16u, tx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  InterlockedExchange(&sink.events, 0);
+  g_hc.saw_cmd12 = false;
+  g_hc.saw_erase_seq_error_r1 = false;
+
+  /* Trim #1: CMD32 opens sequence, CMD33 aborts -> erase_seq_open stays true */
+  g_hc.fail_trim_cmd_index = 33u;
+  g_hc.fail_trim_wire_code = OS_CANCELLED;
+  res = os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_CANCELLED);
+  TEST_CHECK(!g_hc.saw_cmd12 && g_hc.erase_seq_open);
+
+  /* Trim #2a: Expired deadline fails before CMD32 reaches card */
+  res = os_block_trim(blk, 16u, 2u, OS_DEADLINE_IMMEDIATE);
+  TEST_CHECK(res.code == OS_TIMEOUT);
+  TEST_CHECK(g_hc.erase_seq_open);
+
+  /* Trim #2b: CMD32 fails on wire timeout (CTIMEOUT) before card processes it */
+  g_hc.fail_trim_cmd_index = 32u;
+  g_hc.fail_trim_wire_code = OS_TIMEOUT;
+  res = os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_TIMEOUT);
+  TEST_CHECK(!g_hc.saw_cmd12 && g_hc.erase_seq_open && !g_hc.saw_erase_seq_error_r1);
+
+  /* Trim #2c: CMD32 fails on wire abort before card processes it */
+  g_hc.fail_trim_cmd_index = 32u;
+  g_hc.fail_trim_wire_code = OS_CANCELLED;
+  res = os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_CANCELLED);
+  TEST_CHECK(!g_hc.saw_cmd12 && g_hc.erase_seq_open && !g_hc.saw_erase_seq_error_r1);
+
+  /* Trim #2d: CMD32 fails on wire CCRCFAIL (OS_IO_ERROR) */
+  g_hc.fail_trim_cmd_index = 32u;
+  g_hc.fail_trim_wire_code = OS_IO_ERROR;
+  res = os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_IO_ERROR);
+  TEST_CHECK(!g_hc.saw_cmd12 && g_hc.erase_seq_open && !g_hc.saw_erase_seq_error_r1);
+  InterlockedExchange(&sink.events, 0);
+
+  /* Trim #3: Absorbs ERASE_SEQ_ERROR on CMD32, retries CMD32, and succeeds! */
+  res = os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_OK);
+  TEST_CHECK(g_hc.saw_erase_seq_error_r1 && !g_hc.erase_seq_open);
+  TEST_CHECK(!g_hc.saw_cmd12 && sink.events == 0);
+
+  memset(rx, 0xFF, 2u * 512u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_read(blk, 16u, rx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(rx[0] == 0u && rx[511] == 0u && rx[512] == 0u && rx[1023] == 0u);
+
+  /* Trim #1b: CMD38 fails on wire (abort before card receives CMD38) ->
+   * card_busy_pending + erase_seq_open both stay true -> Trim #2 fails CMD32 ->
+   * Trim #3 drains TRAN, absorbs ERASE_SEQ_ERROR on CMD32, and succeeds!
+   */
+  TEST_CHECK(os_block_write(blk, 16u, tx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
+  g_hc.saw_erase_seq_error_r1 = false;
+  g_hc.fail_trim_cmd_index = 38u;
+  g_hc.fail_trim_wire_code = OS_CANCELLED;
+  res = os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_CANCELLED);
+  TEST_CHECK(g_hc.erase_seq_open);
+
+  g_hc.fail_trim_cmd_index = 32u;
+  g_hc.fail_trim_wire_code = OS_TIMEOUT;
+  res = os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_TIMEOUT);
+  TEST_CHECK(g_hc.erase_seq_open && !g_hc.saw_erase_seq_error_r1);
+
+  res = os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_OK);
+  TEST_CHECK(g_hc.saw_erase_seq_error_r1 && !g_hc.erase_seq_open);
+
+  /* Failed single-sector read (CMD17 + CMD12 recovery) after aborted CMD32
+   * clears erase_seq_pending so subsequent genuine ERASE_SEQ_ERROR fails!
+   */
+  g_hc.fail_trim_cmd_index = 33u;
+  g_hc.fail_trim_wire_code = OS_CANCELLED;
+  TEST_CHECK(os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500)).code == OS_CANCELLED);
+  TEST_CHECK(g_hc.erase_seq_open);
+
+  g_hc.saw_cmd12 = false;
+  g_hc.next_data_fault = FAULT_IDMATE;
+  TEST_CHECK(os_block_read(blk, 16u, rx, 1u, OS_DEADLINE_MS(500)).code == OS_IO_ERROR);
+  TEST_CHECK(g_hc.saw_cmd12 && !g_hc.erase_seq_open);
+
+  InterlockedExchange(&sink.events, 0);
+  g_hc.fail_trim_cmd_index = 32u;
+  g_hc.fail_trim_r1_bits = MOCK_R1_ERASE_SEQ_ERROR;
+  res = os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.detail == MOCK_R1_ERASE_SEQ_ERROR);
+  TEST_CHECK((sink.events & OS_BLOCK_EV_IO_ERROR) != 0);
+
+  /* Converse: CMD33 R1 ERASE_RESET resets card sequence -> subsequent genuine
+   * ERASE_SEQ_ERROR on CMD32 must NOT retry and must fail with OS_IO_ERROR!
+   */
+  g_hc.fail_trim_cmd_index = 33u;
+  g_hc.fail_trim_r1_bits = MOCK_R1_ERASE_RESET;
+  res = os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.detail == MOCK_R1_ERASE_RESET);
+  TEST_CHECK(!g_hc.erase_seq_open);
+
+  InterlockedExchange(&sink.events, 0);
+  g_hc.fail_trim_cmd_index = 32u;
+  g_hc.fail_trim_r1_bits = MOCK_R1_ERASE_SEQ_ERROR;
+  res = os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.detail == MOCK_R1_ERASE_SEQ_ERROR);
+  TEST_CHECK((sink.events & OS_BLOCK_EV_IO_ERROR) != 0);
+
+  /* [R2-02] 4) sdmmc_wait_card_tran treats state > PRG (e.g. 8=DIS) symmetrically
+   *            with 1x liveness retry + sdmmc_mark_card_removed -> OS_MEDIA_CHANGED!
+   */
+  InterlockedExchange(&sink.events, 0);
+  g_hc.card_state = 8u; /* DIS > PRG */
+  g_hc.preserve_card_state_on_cmd13 = true;
+  g_hc.cmd13_calls = 0u;
+  res = os_block_sync(blk, OS_DEADLINE_MS(500));
+  g_hc.preserve_card_state_on_cmd13 = false;
+  TEST_CHECK(res.code == OS_MEDIA_CHANGED);
+  TEST_CHECK(g_hc.cmd13_calls == 2u);
+  TEST_CHECK(!g_sdmmc_slot.card_initialized);
+  TEST_CHECK((sink.events & OS_BLOCK_EV_MEDIA_REMOVED) != 0);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* [R2-02] 5) VFS block_vfs_geometry leaves geo_model empty when !geo_available */
+  {
+    struct inode *vfs_node = host_fs_find_blockdriver("/dev/sd0");
+    TEST_CHECK(vfs_node != NULL && vfs_node->u.i_bops != NULL);
+    g_hc.card_present = false;
+    memset(&g_sdmmc_geo, 0x7F, sizeof(g_sdmmc_geo));
+    TEST_CHECK(vfs_node->u.i_bops->geometry(vfs_node, &g_sdmmc_geo) == OK);
+    TEST_CHECK(!g_sdmmc_geo.geo_available);
+    TEST_CHECK(g_sdmmc_geo.geo_model[0] == '\0');
+  }
+
+  /* [R3-01] 6) Poll-mode xfer_poll data-phase failure after CMD17 R1 clears
+   *            erase_seq_pending even before/without relying solely on CMD12
+   */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_POLL,
+                            50000000u,
+                            0u,
+                            NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  g_hc.fail_trim_cmd_index = 33u;
+  g_hc.fail_trim_wire_code = OS_CANCELLED;
+  TEST_CHECK(os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500)).code == OS_CANCELLED);
+  TEST_CHECK(g_hc.erase_seq_open);
+
+  g_hc.saw_erase_reset_r1 = false;
+  g_hc.next_data_fault = FAULT_DCRCFAIL;
+  TEST_CHECK(os_block_read(blk, 16u, rx, 1u, OS_DEADLINE_MS(500)).code == OS_IO_ERROR);
+  TEST_CHECK(g_hc.saw_erase_reset_r1 && !g_hc.erase_seq_open);
+
+  g_hc.fail_trim_cmd_index = 32u;
+  g_hc.fail_trim_r1_bits = MOCK_R1_ERASE_SEQ_ERROR;
+  res = os_block_trim(blk, 16u, 2u, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.detail == MOCK_R1_ERASE_SEQ_ERROR);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  return 0;
+}
+
+static int test_sdmmc_query_presence_and_media_watch(void)
+{
+  os_block_media_state state;
+  ev_counter_sink sink;
+  os_result res;
+
+  /* Boot SDMMC slot with hardware CD + CD IRQ, starting with NO card inserted.
+   * Verify query_presence works cleanly BEFORE open() (unpowered bus, clk=0)!
+   */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G,
+                            false,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            2048u,
+                            NULL).code == OS_OK);
+  TEST_CHECK(!g_hc.bus_acquired);
+  TEST_CHECK(g_clk_active_count == 0);
+
+  memset(&sink, 0, sizeof(sink));
+  sink.base.on_event = on_sdmmc_ev;
+  memset(&state, 0xFF, sizeof(state));
+  res = os_block_watch_media(&k_alias_sdcard,
+                             &sink.base,
+                             OS_BLOCK_EV_MEDIA_INSERTED |
+                             OS_BLOCK_EV_MEDIA_REMOVED,
+                             &state);
+  TEST_CHECK(res.code == OS_OK);
+  TEST_CHECK(!state.present);
+  TEST_CHECK(state.removable);
+  TEST_CHECK(!state.vfs_mounted);
+  TEST_CHECK(state.vfs_path != NULL && strcmp(state.vfs_path, "/dev/sd0") == 0);
+  /* Bus MUST remain unpowered & clock parked! */
+  TEST_CHECK(!g_hc.bus_acquired);
+  TEST_CHECK(g_clk_active_count == 0);
+
+  /* Card inserted while closed -> query_presence sees true without powering bus,
+   * and CD IRQ notifies device-level media watcher!
+   */
+  g_hc.card_present = true;
+  memset(&state, 0, sizeof(state));
+  res = os_block_watch_media(&k_alias_sdcard,
+                             &sink.base,
+                             OS_BLOCK_EV_MEDIA_INSERTED |
+                             OS_BLOCK_EV_MEDIA_REMOVED,
+                             &state);
+  TEST_CHECK(res.code == OS_OK);
+  TEST_CHECK(state.present);
+  TEST_CHECK(!g_hc.bus_acquired && g_clk_active_count == 0);
+
+  os_sdmmc_hc_notify_card_detect(&g_sdmmc_slot, true);
+  TEST_CHECK(sink.events == (LONG)OS_BLOCK_EV_MEDIA_INSERTED);
+
+  InterlockedExchange(&sink.events, 0);
+  g_hc.card_present = false;
+  os_sdmmc_hc_notify_card_detect(&g_sdmmc_slot, false);
+  TEST_CHECK(sink.events == (LONG)OS_BLOCK_EV_MEDIA_REMOVED);
+
+  TEST_CHECK(os_block_watch_media(&k_alias_sdcard, NULL, 0u, &state).code == OS_OK);
+  TEST_CHECK(!state.present);
+
+  InterlockedExchange(&sink.events, 0);
+  os_sdmmc_hc_notify_card_detect(&g_sdmmc_slot, true);
+  TEST_CHECK(sink.events == 0);
+
+  return 0;
+}
+
 int main(void)
 {
   int rc = 0;
@@ -3624,6 +4599,18 @@ int main(void)
     }
 
   rc = test_b2_red_probes();
+  if (rc != 0)
+    {
+      goto cleanup;
+    }
+
+  rc = test_exp_audit_regressions();
+  if (rc != 0)
+    {
+      goto cleanup;
+    }
+
+  rc = test_sdmmc_query_presence_and_media_watch();
   if (rc != 0)
     {
       goto cleanup;

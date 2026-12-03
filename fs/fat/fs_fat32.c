@@ -2651,6 +2651,15 @@ static int fat_bind(FAR struct inode *blkdriver, FAR const void *data,
   fs = fs_heap_zalloc(sizeof(struct fat_mountpt_s));
   if (!fs)
     {
+      /* Close the block driver opened above so a failed bind does not leak
+       * an open reference on drivers that enforce exclusive sessions.
+       */
+
+      if (blkdriver->u.i_bops->close)
+        {
+          blkdriver->u.i_bops->close(blkdriver);
+        }
+
       return -ENOMEM;
     }
 
@@ -2671,6 +2680,17 @@ static int fat_bind(FAR struct inode *blkdriver, FAR const void *data,
     {
       nxmutex_destroy(&fs->fs_lock);
       fs_heap_free(fs);
+
+      /* Pair the bops->open() call above on mount failure (e.g. unformatted
+       * or non-FAT media); nx_mount() only drops inode->i_crefs and never
+       * invokes bops->close() when mops->bind() returns an error.
+       */
+
+      if (blkdriver->u.i_bops->close)
+        {
+          blkdriver->u.i_bops->close(blkdriver);
+        }
+
       return ret;
     }
 

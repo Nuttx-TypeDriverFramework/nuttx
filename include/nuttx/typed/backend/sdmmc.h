@@ -68,7 +68,7 @@ typedef struct os_sdmmc_bus_config
   uint32_t           target_hz;
   os_sdmmc_bus_width width;
   os_sdmmc_timing    timing;
-  bool               power_save;     /* 74-clock 阶段必须为 false，正常阶段可置 true */
+  bool               power_save;     /* 识别及活动会话阶段保持 false 以保障连续时钟；会话关闭由 release_bus_hw 断钟 */
   bool               open_drain_cmd; /* eMMC CMD1/CMD2/CMD3 识别阶段置 true，其余置 false */
 } os_sdmmc_bus_config;
 
@@ -78,7 +78,8 @@ typedef struct os_sdmmc_slot_caps
   os_sdmmc_media_policy media_policy;           /* AUTO / SD_ONLY / EMMC_ONLY */
   uint32_t              max_data_bytes;         /* 单次硬件 DLEN 上限，必须严格为 512B 整数倍（如 H7 为 0x01FFFE00u = 65535u * 512u） */
   bool                  removable;              /* 是否为可插拔卡槽 */
-  bool                  has_card_detect;        /* 是否具备硬件 CD 检测脚 */
+  bool                  has_card_detect;        /* 是否具备硬件 CD 电平检测脚 */
+  bool                  has_card_detect_irq;    /* CD 脚是否已挂接双边沿异步中断（无中断轮询脚为 false，需配 CMD13 活体换卡复核） */
   bool                  has_write_protect;      /* 是否具备硬件 WP 检测脚 */
   bool                  supports_1v8_signaling; /* 是否具备外置 1.8V 电平转换器（无则严禁发 S18R/CMD11） */
 } os_sdmmc_slot_caps;

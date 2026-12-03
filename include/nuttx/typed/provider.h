@@ -11,10 +11,10 @@ extern "C" {
 
 typedef enum os_resource_kind
 {
-  OS_RESOURCE_CLOCK = 1u,
-  OS_RESOURCE_PIN   = 2u,
-  OS_RESOURCE_IRQ   = 3u,
-  OS_RESOURCE_DMA   = 4u
+  OS_RESOURCE_CLOCK = 0u,
+  OS_RESOURCE_PIN   = 1u,
+  OS_RESOURCE_IRQ   = 2u,
+  OS_RESOURCE_DMA   = 3u
 } os_resource_kind;
 
 typedef struct os_provider

@@ -31,10 +31,14 @@ typedef struct os_block_backend_ops
                     uint32_t *out_media_gen);
   void      (*close)(os_block_backend *hw);
   void      (*abort)(os_block_backend *hw);
+  void      (*clear_abort)(os_block_backend *hw);
   os_result (*probe_media)(os_block_backend *hw,
+                           bool allow_bus_xfer,
+                           os_deadline deadline,
                            bool *out_present,
                            bool *out_read_only,
                            uint32_t *out_media_gen);
+  os_result (*query_presence)(os_block_backend *hw, bool *out_present);
   os_result (*get_info)(os_block_backend *hw, os_block_info *out);
   os_result (*read)(os_block_backend *hw,
                     uint64_t start_lba,
@@ -62,6 +66,7 @@ os_block_port *os_block_backend_register(const os_device_desc *dev,
                                          os_block_backend *hw);
 void os_block_backend_notify_event(os_block_port *port, uint32_t events);
 void os_block_family_reset(void);
+void os_block_automount_boot(void);
 
 #ifdef __cplusplus
 }

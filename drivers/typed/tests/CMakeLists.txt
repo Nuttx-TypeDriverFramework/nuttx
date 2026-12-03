@@ -71,6 +71,7 @@ add_library(typed_firmware_core STATIC
   "${NUTTX_DIR}/drivers/typed/mtd/mtd.c"
   "${NUTTX_DIR}/drivers/typed/block/block.c"
   "${NUTTX_DIR}/drivers/typed/block/block_vfs.c"
+  "${NUTTX_DIR}/drivers/typed/block/block_automount.c"
   "${NUTTX_DIR}/drivers/typed/sdmmc/sdmmc_core.c"
   "${NUTTX_DIR}/drivers/typed/sdmmc/sdmmc_sd.c"
   "${NUTTX_DIR}/drivers/typed/sdmmc/sdmmc_mmc.c"

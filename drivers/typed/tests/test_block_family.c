@@ -132,9 +132,14 @@ typedef struct mock_block_hw
   bool force_info_not_present;
   uint32_t notify_during_open_events;
   volatile bool stall_read;
+  volatile bool stall_bus_probe;
+  volatile bool bus_probe_ignore_abort_status;
   volatile bool abort_called;
   volatile bool hold_abort;
   volatile bool abort_returns_io_error;
+  volatile bool set_abort_called_at_abort_exit;
+  volatile bool check_residual_abort_on_read;
+  volatile bool clear_geometry_on_bus_probe;
   volatile bool in_write;
   volatile bool aborted_innocent_write;
   volatile int32_t clk_active_at_abort_exit;
@@ -145,7 +150,12 @@ typedef struct mock_block_hw
   uint32_t open_calls;
   uint32_t close_calls;
   uint32_t abort_calls;
+  uint32_t clear_abort_calls;
   uint32_t probe_calls;
+  uint32_t probe_bus_xfer_calls;
+  uint32_t probe_no_bus_calls;
+  bool last_probe_allow_bus_xfer;
+  os_deadline last_probe_deadline;
   uint32_t read_calls;
   uint32_t write_calls;
   uint32_t sync_calls;
@@ -280,6 +290,10 @@ static void mock_hw_abort(os_block_backend *b)
     }
 
   flags = spin_lock_irqsave(&hw->lock);
+  if (hw->set_abort_called_at_abort_exit)
+    {
+      hw->abort_called = true;
+    }
   if (hw->in_write)
     {
       hw->aborted_innocent_write = true;
@@ -287,7 +301,19 @@ static void mock_hw_abort(os_block_backend *b)
   spin_unlock_irqrestore(&hw->lock, flags);
 }
 
+static void mock_hw_clear_abort(os_block_backend *b)
+{
+  mock_block_hw *hw = OS_CONTAINER_OF(b, mock_block_hw, base);
+  irqstate_t flags = spin_lock_irqsave(&hw->lock);
+
+  hw->clear_abort_calls++;
+  hw->abort_called = false;
+  spin_unlock_irqrestore(&hw->lock, flags);
+}
+
 static os_result mock_hw_probe_media(os_block_backend *b,
+                                     bool allow_bus_xfer,
+                                     os_deadline deadline,
                                      bool *out_present,
                                      bool *out_read_only,
                                      uint32_t *out_media_gen)
@@ -295,10 +321,57 @@ static os_result mock_hw_probe_media(os_block_backend *b,
   mock_block_hw *hw = OS_CONTAINER_OF(b, mock_block_hw, base);
   irqstate_t flags;
 
+  if (allow_bus_xfer && hw->stall_bus_probe)
+    {
+      if (hw->read_entered_event != NULL)
+        {
+          SetEvent(hw->read_entered_event);
+        }
+      while (hw->stall_bus_probe && !hw->abort_called)
+        {
+          if (deadline.monotonic_ns == 0u ||
+              (deadline.monotonic_ns != UINT64_MAX &&
+               os_typed_now_ns() >= deadline.monotonic_ns))
+            {
+              return os_typed_res(OS_TIMEOUT, OS_DOMAIN_STORAGE, 0u, 0u);
+            }
+          if (hw->abort_wake_event != NULL)
+            {
+              (void)WaitForSingleObject(hw->abort_wake_event, 2u);
+            }
+          else
+            {
+              Sleep(1);
+            }
+        }
+      if (hw->abort_called && !hw->bus_probe_ignore_abort_status)
+        {
+          hw->abort_called = false;
+          return os_typed_res(OS_CANCELLED, OS_DOMAIN_STORAGE, 0u, 0u);
+        }
+    }
+
   mock_bus_enter(hw);
   flags = spin_lock_irqsave(&hw->lock);
 
   hw->probe_calls++;
+  hw->last_probe_allow_bus_xfer = allow_bus_xfer;
+  hw->last_probe_deadline = deadline;
+  if (allow_bus_xfer)
+    {
+      hw->probe_bus_xfer_calls++;
+      if (hw->clear_geometry_on_bus_probe)
+        {
+          hw->clear_geometry_on_bus_probe = false;
+          hw->card_present = false;
+          hw->reported_sectors = 0u;
+          hw->media_gen = 0u;
+        }
+    }
+  else
+    {
+      hw->probe_no_bus_calls++;
+    }
   if (out_present != NULL)
     {
       *out_present = hw->force_info_not_present ? false : hw->card_present;
@@ -410,6 +483,11 @@ static os_result mock_hw_read(os_block_backend *b,
                             : (uint16_t)OS_CANCELLED;
       hw->abort_called = false;
       return os_typed_res(err_code, OS_DOMAIN_STORAGE, 0u, 0xDEADu);
+    }
+
+  if (hw->check_residual_abort_on_read && hw->abort_called)
+    {
+      return os_typed_res(OS_CANCELLED, OS_DOMAIN_STORAGE, 0u, 0xBEEFu);
     }
 
   mock_bus_enter(hw);
@@ -531,11 +609,26 @@ static const os_block_backend_ops k_mock_block_ops =
   .open        = mock_hw_open,
   .close       = mock_hw_close,
   .abort       = mock_hw_abort,
+  .clear_abort = mock_hw_clear_abort,
   .probe_media = mock_hw_probe_media,
   .get_info    = mock_hw_get_info,
   .read        = mock_hw_read,
   .write       = mock_hw_write,
   .sync        = mock_hw_sync,
+  .trim        = mock_hw_trim
+};
+
+static const os_block_backend_ops k_mock_block_ops_no_sync =
+{
+  .open        = mock_hw_open,
+  .close       = mock_hw_close,
+  .abort       = mock_hw_abort,
+  .clear_abort = mock_hw_clear_abort,
+  .probe_media = mock_hw_probe_media,
+  .get_info    = mock_hw_get_info,
+  .read        = mock_hw_read,
+  .write       = mock_hw_write,
+  .sync        = NULL,
   .trim        = mock_hw_trim
 };
 
@@ -2206,19 +2299,27 @@ static int test_b1_red_probes(void)
   TEST_CHECK(bops->read(vfs_node, g_rx_buf, 0u, 0u) == 0);
   TEST_CHECK(bops->write(vfs_node, g_tx_buf, 0u, 0u) == 0);
 
-  /* Dynamic read-only toggle (Stage 2) on nsectors=0 */
+  /* Dynamic read-only toggle (Stage 2) on nsectors=0 + BIOC_DISCARD ([R3-02]) */
   g_mock_hw.read_only = true;
   TEST_CHECK(bops->read(vfs_node, g_rx_buf, 0u, 0u) == 0);
   TEST_CHECK(bops->write(vfs_node, g_tx_buf, 0u, 0u) == -EROFS);
+  TEST_CHECK(bops->ioctl(vfs_node, BIOC_DISCARD, 0UL) == OK);
   TEST_CHECK(bops->close(vfs_node) == OK);
 
-  /* Open-time read-only card (Stage 1 cached session_read_only) on nsectors=0 */
+  /* Open-time read-only card (Stage 1 cached session_read_only) on nsectors=0 + BIOC_DISCARD ([R3-02]) */
   TEST_CHECK(bops->open(vfs_node) == OK);
   TEST_CHECK(bops->read(vfs_node, g_rx_buf, 0u, 0u) == 0);
   TEST_CHECK(bops->write(vfs_node, g_tx_buf, 0u, 0u) == -EROFS);
-  TEST_CHECK(bops->ioctl(vfs_node, BIOC_DISCARD, 0UL) == -EROFS);
+  TEST_CHECK(bops->ioctl(vfs_node, BIOC_DISCARD, 0UL) == OK);
   TEST_CHECK(bops->close(vfs_node) == OK);
+
+  /* Parked read-only card succeeds BIOC_DISCARD (OK); parked empty slot returns -ENOMEDIUM */
+  TEST_CHECK(bops->ioctl(vfs_node, BIOC_DISCARD, 0UL) == OK);
   g_mock_hw.read_only = false;
+  g_mock_hw.card_present = false;
+  TEST_CHECK(bops->ioctl(vfs_node, BIOC_PROBE, 0UL) == -ENOMEDIUM);
+  TEST_CHECK(bops->ioctl(vfs_node, BIOC_DISCARD, 0UL) == -ENOMEDIUM);
+  g_mock_hw.card_present = true;
 
   /* Silent poll-detected media swap before 2nd partition open (1 -> 2) */
   TEST_CHECK(bops->open(vfs_node) == OK);
@@ -2466,6 +2567,661 @@ static int test_illegal_vfs_paths_and_family_reset_cleanup(void)
   return 0;
 }
 
+static DWORD WINAPI sync_worker_proc(LPVOID param)
+{
+  worker_io_ctx *ctx = (worker_io_ctx *)param;
+  ctx->result = os_block_sync(ctx->blk, OS_DEADLINE_MS(5000));
+  return 0;
+}
+
+static DWORD WINAPI get_info_worker_proc(LPVOID param)
+{
+  worker_io_ctx *ctx = (worker_io_ctx *)param;
+  os_block_info local_info;
+  ctx->result = os_block_get_info(ctx->blk, &local_info);
+  return 0;
+}
+
+typedef struct vfs_zero_probe_ctx
+{
+  struct inode *node;
+  bool is_write;
+  ssize_t rc;
+} vfs_zero_probe_ctx;
+
+static DWORD WINAPI vfs_zero_probe_worker_proc(LPVOID param)
+{
+  vfs_zero_probe_ctx *ctx = (vfs_zero_probe_ctx *)param;
+  if (ctx->is_write)
+    {
+      ctx->rc = ctx->node->u.i_bops->write(ctx->node, g_tx_buf, 0u, 0u);
+    }
+  else
+    {
+      ctx->rc = ctx->node->u.i_bops->read(ctx->node, g_rx_buf, 0u, 0u);
+    }
+  return 0;
+}
+
+static int test_exp01_and_exp04_probes(void)
+{
+  uint32_t dtb_len;
+  struct inode *vfs_node;
+  const struct block_operations *bops;
+  os_block blk = { 0u };
+  os_block_info info;
+  worker_io_ctx r_ctx;
+  worker_io_ctx r2_ctx;
+  abort_worker_ctx a_ctx;
+  HANDLE th_r;
+  HANDLE th_r2;
+  HANDLE th_a;
+  uint32_t clear_before;
+
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  g_clk_active_count = 0;
+  g_clk_enable_calls = 0u;
+  g_clk_disable_calls = 0u;
+  mock_hw_reset(true);
+
+  dtb_len = build_block_dtb("/dev/sd0", 1024u, g_dtb_blob, sizeof(g_dtb_blob));
+  TEST_CHECK(dtb_len > 0u);
+  init_boot_desc(g_dtb_blob, dtb_len);
+  TEST_CHECK(os_platform_boot(g_dtb_blob, dtb_len, &g_boot_desc).code == OS_OK);
+
+  vfs_node = host_fs_find_blockdriver("/dev/sd0");
+  TEST_CHECK(vfs_node != NULL && vfs_node->u.i_bops != NULL);
+  bops = vfs_node->u.i_bops;
+
+  /* -----------------------------------------------------------------------
+   * [EXP-01] Part 1: Parked VFS geometry (refs == 0) uses allow_bus_xfer=false;
+   * active VFS geometry (refs > 0), 0-sector VFS RW, and os_block_get_info use
+   * allow_bus_xfer=true; non-zero-sector read/write/trim use allow_bus_xfer=false.
+   * ----------------------------------------------------------------------- */
+  g_mock_hw.probe_bus_xfer_calls = 0u;
+  g_mock_hw.probe_no_bus_calls = 0u;
+  TEST_CHECK(bops->geometry(vfs_node, &g_geo) == OK);
+  TEST_CHECK(g_mock_hw.probe_bus_xfer_calls == 0u &&
+             g_mock_hw.probe_no_bus_calls == 1u);
+
+  TEST_CHECK(bops->open(vfs_node) == OK);
+  g_mock_hw.probe_bus_xfer_calls = 0u;
+  g_mock_hw.probe_no_bus_calls = 0u;
+  TEST_CHECK(bops->geometry(vfs_node, &g_geo) == OK);
+  TEST_CHECK(g_mock_hw.probe_bus_xfer_calls == 1u &&
+             g_mock_hw.probe_no_bus_calls == 0u);
+
+  /* 0-sector VFS read/write probe liveness with allow_bus_xfer=true */
+  g_mock_hw.probe_bus_xfer_calls = 0u;
+  g_mock_hw.probe_no_bus_calls = 0u;
+  TEST_CHECK(bops->read(vfs_node, g_rx_buf, 0u, 0u) == 0);
+  TEST_CHECK(bops->write(vfs_node, g_tx_buf, 0u, 0u) == 0);
+  TEST_CHECK(g_mock_hw.probe_bus_xfer_calls == 2u &&
+             g_mock_hw.probe_no_bus_calls == 0u);
+
+  /* Non-zero VFS read/write avoid redundant proactive bus probe */
+  g_mock_hw.probe_bus_xfer_calls = 0u;
+  g_mock_hw.probe_no_bus_calls = 0u;
+  memset(g_tx_buf, 0x5Au, MOCK_SECTOR_BYTES);
+  TEST_CHECK(bops->write(vfs_node, g_tx_buf, 2u, 1u) == 1);
+  TEST_CHECK(bops->read(vfs_node, g_rx_buf, 2u, 1u) == 1);
+  TEST_CHECK(g_mock_hw.probe_bus_xfer_calls == 0u &&
+             g_mock_hw.probe_no_bus_calls == 2u);
+  /* Final VFS close with ops->sync != NULL avoids redundant bus probe before ops->sync */
+  TEST_CHECK(bops->close(vfs_node) == OK);
+  TEST_CHECK(g_mock_hw.probe_bus_xfer_calls == 0u &&
+             g_mock_hw.probe_no_bus_calls == 3u);
+
+  /* -----------------------------------------------------------------------
+   * [EXP-01] Part 2: query_live_info runs probe_media BEFORE get_info so an
+   * idle card removal/swap detected only on bus probe never leaks Card A's
+   * stale geometry, and latches port->media_stale for subsequent session I/O.
+   * ----------------------------------------------------------------------- */
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  g_mock_hw.probe_bus_xfer_calls = 0u;
+  g_mock_hw.probe_no_bus_calls = 0u;
+  TEST_CHECK(os_block_write(blk, 3u, g_tx_buf, 1u, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_block_read(blk, 3u, g_rx_buf, 1u, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_block_trim(blk, 3u, 1u, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(g_mock_hw.probe_bus_xfer_calls == 0u &&
+             g_mock_hw.probe_no_bus_calls == 3u);
+
+  g_mock_hw.clear_geometry_on_bus_probe = true;
+  memset(&info, 0xFF, sizeof(info));
+  TEST_CHECK(os_block_get_info(blk, &info).code == OS_OK);
+  TEST_CHECK(info.sector_count == 0u);
+  TEST_CHECK(info.media_generation == 0u);
+  TEST_CHECK((info.flags & OS_BLOCK_FLAG_MEDIA_PRESENT) == 0u);
+
+  /* Even if replacement card appears, stale session handle MUST fail OS_MEDIA_CHANGED */
+  g_mock_hw.card_present = true;
+  g_mock_hw.reported_sectors = MOCK_MAX_SECTORS * 2u;
+  g_mock_hw.media_gen = 9u;
+  TEST_CHECK(os_block_read(blk, 0u, g_rx_buf, 1u, OS_DEADLINE_MS(200)).code == OS_MEDIA_CHANGED);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(200)).code == OS_OK);
+
+  /* -----------------------------------------------------------------------
+   * [EXP-04]: Late os_block_abort latching backend abort_called AFTER reader
+   * returns from backend->read (while finish_backend_io_and_release waits on
+   * abort_done_sem) MUST be cleared by ops->clear_abort BEFORE release_block_io,
+   * so the very next un-aborted read succeeds cleanly!
+   * ----------------------------------------------------------------------- */
+  mock_hw_reset(true);
+  TEST_CHECK(os_platform_boot(g_dtb_blob, dtb_len, &g_boot_desc).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+
+  ResetEvent(g_mock_hw.read_entered_event);
+  ResetEvent(g_mock_hw.abort_wake_event);
+  ResetEvent(g_mock_hw.abort_entered_event);
+  ResetEvent(g_mock_hw.abort_release_event);
+  g_mock_hw.stall_read = true;
+  g_mock_hw.abort_called = false;
+  g_mock_hw.hold_abort = true;
+  g_mock_hw.set_abort_called_at_abort_exit = true;
+  g_mock_hw.check_residual_abort_on_read = true;
+  clear_before = g_mock_hw.clear_abort_calls;
+
+  memset(&r_ctx, 0, sizeof(r_ctx));
+  r_ctx.blk = blk;
+  r_ctx.is_write = false;
+  th_r = CreateThread(NULL, 0, block_io_worker_proc, &r_ctx, 0, NULL);
+  TEST_CHECK(th_r != NULL);
+  TEST_CHECK(WaitForSingleObject(g_mock_hw.read_entered_event, 2000u) == WAIT_OBJECT_0);
+
+  memset(&a_ctx, 0, sizeof(a_ctx));
+  a_ctx.blk = blk;
+  th_a = CreateThread(NULL, 0, abort_worker_proc, &a_ctx, 0, NULL);
+  TEST_CHECK(th_a != NULL);
+  TEST_CHECK(WaitForSingleObject(g_mock_hw.abort_entered_event, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(wait_for_io_waiting_abort_done(g_mock_hw.port, 2000u));
+  g_mock_hw.stall_read = false;
+
+  /* Queue innocent second reader while first reader drains abort_done_sem */
+  memset(&r2_ctx, 0, sizeof(r2_ctx));
+  r2_ctx.blk = blk;
+  r2_ctx.is_write = false;
+  th_r2 = CreateThread(NULL, 0, block_io_worker_proc, &r2_ctx, 0, NULL);
+  TEST_CHECK(th_r2 != NULL);
+  TEST_CHECK(wait_for_active_ops_at_least(g_mock_hw.port, 3u, 2000u));
+
+  /* Release mock_hw_abort (which sets abort_called=true at exit!) */
+  SetEvent(g_mock_hw.abort_release_event);
+  TEST_CHECK(WaitForSingleObject(th_a, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(th_r, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(th_r2, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th_a);
+  CloseHandle(th_r);
+  CloseHandle(th_r2);
+
+  g_mock_hw.hold_abort = false;
+  g_mock_hw.set_abort_called_at_abort_exit = false;
+  g_mock_hw.check_residual_abort_on_read = false;
+
+  TEST_CHECK(a_ctx.result.code == OS_OK);
+  TEST_CHECK(r_ctx.result.code == OS_CANCELLED);
+  TEST_CHECK(g_mock_hw.clear_abort_calls >= clear_before + 1u);
+  TEST_CHECK(!g_mock_hw.abort_called);
+  TEST_CHECK(r2_ctx.result.code == OS_OK);
+
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(200)).code == OS_OK);
+
+  /* -----------------------------------------------------------------------
+   * [R2-03]: When ops->sync == NULL, os_block_sync brackets its live bus
+   * probe_media(allow_bus_xfer=true) in io_in_backend + finish_backend_io
+   * AND checks post-probe abort_seq before returning OS_RESULT_OK!
+   * Also verify [R2-02] VFS block_vfs_geometry scrubs geo_model when !available.
+   * ----------------------------------------------------------------------- */
+  mock_hw_reset(true);
+  g_mock_hw.base.ops = &k_mock_block_ops_no_sync;
+  TEST_CHECK(os_platform_boot(g_dtb_blob, dtb_len, &g_boot_desc).code == OS_OK);
+  g_mock_hw.base.ops = &k_mock_block_ops_no_sync;
+
+  vfs_node = host_fs_find_blockdriver("/dev/sd0");
+  TEST_CHECK(vfs_node != NULL && vfs_node->u.i_bops != NULL);
+  bops = vfs_node->u.i_bops;
+
+  /* [R2-02] geo_model copied when available, left empty when !available */
+  memset(&g_geo, 0x5A, sizeof(g_geo));
+  TEST_CHECK(bops->geometry(vfs_node, &g_geo) == OK);
+  TEST_CHECK(g_geo.geo_available && strcmp(g_geo.geo_model, "MOCKSD") == 0);
+  g_mock_hw.card_present = false;
+  memset(&g_geo, 0x5A, sizeof(g_geo));
+  TEST_CHECK(bops->geometry(vfs_node, &g_geo) == OK);
+  TEST_CHECK(!g_geo.geo_available && g_geo.geo_model[0] == '\0');
+  g_mock_hw.card_present = true;
+
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+
+  /* Case 1: probe_media wakes on backend->abort and returns OS_CANCELLED */
+  {
+    uint32_t aborts_before = g_mock_hw.abort_calls;
+    clear_before = g_mock_hw.clear_abort_calls;
+    ResetEvent(g_mock_hw.read_entered_event);
+    ResetEvent(g_mock_hw.abort_wake_event);
+    g_mock_hw.stall_bus_probe = true;
+    g_mock_hw.bus_probe_ignore_abort_status = false;
+
+    memset(&r_ctx, 0, sizeof(r_ctx));
+    r_ctx.blk = blk;
+    th_r = CreateThread(NULL, 0, sync_worker_proc, &r_ctx, 0, NULL);
+    TEST_CHECK(th_r != NULL);
+    TEST_CHECK(WaitForSingleObject(g_mock_hw.read_entered_event, 2000u) == WAIT_OBJECT_0);
+
+    TEST_CHECK(os_block_abort(blk).code == OS_OK);
+    TEST_CHECK(WaitForSingleObject(th_r, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th_r);
+    g_mock_hw.stall_bus_probe = false;
+
+    TEST_CHECK(r_ctx.result.code == OS_CANCELLED);
+    TEST_CHECK(g_mock_hw.abort_calls == aborts_before + 1u);
+    TEST_CHECK(g_mock_hw.clear_abort_calls >= clear_before + 1u);
+    TEST_CHECK(!g_mock_hw.abort_called);
+  }
+
+  /* Case 2: probe_media wakes on backend->abort and returns OS_OK anyway ->
+   * post-probe abort_seq check still returns OS_CANCELLED!
+   */
+  {
+    uint32_t aborts_before = g_mock_hw.abort_calls;
+    clear_before = g_mock_hw.clear_abort_calls;
+    ResetEvent(g_mock_hw.read_entered_event);
+    ResetEvent(g_mock_hw.abort_wake_event);
+    g_mock_hw.stall_bus_probe = true;
+    g_mock_hw.bus_probe_ignore_abort_status = true;
+
+    memset(&r_ctx, 0, sizeof(r_ctx));
+    r_ctx.blk = blk;
+    th_r = CreateThread(NULL, 0, sync_worker_proc, &r_ctx, 0, NULL);
+    TEST_CHECK(th_r != NULL);
+    TEST_CHECK(WaitForSingleObject(g_mock_hw.read_entered_event, 2000u) == WAIT_OBJECT_0);
+
+    TEST_CHECK(os_block_abort(blk).code == OS_OK);
+    TEST_CHECK(WaitForSingleObject(th_r, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th_r);
+    g_mock_hw.stall_bus_probe = false;
+    g_mock_hw.bus_probe_ignore_abort_status = false;
+
+    TEST_CHECK(r_ctx.result.code == OS_CANCELLED);
+    TEST_CHECK(g_mock_hw.abort_calls == aborts_before + 1u);
+    TEST_CHECK(g_mock_hw.clear_abort_calls >= clear_before + 1u);
+    TEST_CHECK(!g_mock_hw.abort_called);
+  }
+
+  /* Case 3: os_block_get_info post-probe abort_seq check returns OS_CANCELLED
+   * even when probe_media returns OS_OK!
+   */
+  {
+    uint32_t aborts_before = g_mock_hw.abort_calls;
+    clear_before = g_mock_hw.clear_abort_calls;
+    ResetEvent(g_mock_hw.read_entered_event);
+    ResetEvent(g_mock_hw.abort_wake_event);
+    g_mock_hw.stall_bus_probe = true;
+    g_mock_hw.bus_probe_ignore_abort_status = true;
+
+    memset(&r_ctx, 0, sizeof(r_ctx));
+    r_ctx.blk = blk;
+    th_r = CreateThread(NULL, 0, get_info_worker_proc, &r_ctx, 0, NULL);
+    TEST_CHECK(th_r != NULL);
+    TEST_CHECK(WaitForSingleObject(g_mock_hw.read_entered_event, 2000u) == WAIT_OBJECT_0);
+
+    TEST_CHECK(os_block_abort(blk).code == OS_OK);
+    TEST_CHECK(WaitForSingleObject(th_r, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th_r);
+    g_mock_hw.stall_bus_probe = false;
+    g_mock_hw.bus_probe_ignore_abort_status = false;
+
+    TEST_CHECK(r_ctx.result.code == OS_CANCELLED);
+    TEST_CHECK(g_mock_hw.abort_calls == aborts_before + 1u);
+    TEST_CHECK(g_mock_hw.clear_abort_calls >= clear_before + 1u);
+    TEST_CHECK(!g_mock_hw.abort_called);
+  }
+
+  /* Normal un-aborted sync with ops->sync == NULL still succeeds cleanly */
+  TEST_CHECK(os_block_sync(blk, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(200)).code == OS_OK);
+
+  /* Case 4: Concurrent VFS 0-sector read & write probes stalled in probe_media
+   * racing against bops->close (os_block_vfs_close_session) wake via backend
+   * abort, return -ECANCELED, and unmount cleanly!
+   */
+  {
+    int dir;
+    for (dir = 0; dir < 2; dir++)
+      {
+        vfs_zero_probe_ctx vctx;
+        uint32_t aborts_before = g_mock_hw.abort_calls;
+        clear_before = g_mock_hw.clear_abort_calls;
+
+        TEST_CHECK(bops->open(vfs_node) == OK);
+        ResetEvent(g_mock_hw.read_entered_event);
+        ResetEvent(g_mock_hw.abort_wake_event);
+        g_mock_hw.stall_bus_probe = true;
+        g_mock_hw.bus_probe_ignore_abort_status = (dir == 1);
+
+        memset(&vctx, 0, sizeof(vctx));
+        vctx.node = vfs_node;
+        vctx.is_write = (dir == 1);
+        th_r = CreateThread(NULL, 0, vfs_zero_probe_worker_proc, &vctx, 0, NULL);
+        TEST_CHECK(th_r != NULL);
+        TEST_CHECK(WaitForSingleObject(g_mock_hw.read_entered_event, 2000u) == WAIT_OBJECT_0);
+
+        TEST_CHECK(bops->close(vfs_node) == OK);
+        TEST_CHECK(WaitForSingleObject(th_r, 2000u) == WAIT_OBJECT_0);
+        CloseHandle(th_r);
+        g_mock_hw.stall_bus_probe = false;
+        g_mock_hw.bus_probe_ignore_abort_status = false;
+
+        TEST_CHECK(vctx.rc == -ECANCELED);
+        TEST_CHECK(g_mock_hw.abort_calls == aborts_before + 1u);
+        TEST_CHECK(g_mock_hw.clear_abort_calls >= clear_before + 1u);
+        TEST_CHECK(!g_mock_hw.abort_called);
+      }
+  }
+
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  return 0;
+}
+
+typedef struct media_watch_sink
+{
+  os_block_listener base;
+  volatile LONG     count;
+  volatile LONG     events;
+  HANDLE            entered_ev;
+  HANDLE            release_ev;
+} media_watch_sink;
+
+static void media_watch_on_event(os_block_listener *self, uint32_t events)
+{
+  media_watch_sink *s = OS_CONTAINER_OF(self, media_watch_sink, base);
+
+  InterlockedIncrement(&s->count);
+  InterlockedOr(&s->events, (LONG)events);
+  if (s->entered_ev != NULL)
+    {
+      SetEvent(s->entered_ev);
+    }
+  if (s->release_ev != NULL)
+    {
+      (void)WaitForSingleObject(s->release_ev, 2000u);
+    }
+}
+
+typedef struct unwatch_worker_ctx
+{
+  const os_block_alias *alias;
+  os_result             res;
+  volatile LONG         done;
+} unwatch_worker_ctx;
+
+static DWORD WINAPI unwatch_worker_proc(LPVOID param)
+{
+  unwatch_worker_ctx *ctx = (unwatch_worker_ctx *)param;
+  ctx->res = os_block_watch_media(ctx->alias, NULL, 0u, NULL);
+  InterlockedExchange(&ctx->done, 1);
+  return 0;
+}
+
+typedef struct media_notify_worker_ctx
+{
+  os_block_port *port;
+  uint32_t       events;
+} media_notify_worker_ctx;
+
+static DWORD WINAPI media_notify_worker_proc(LPVOID param)
+{
+  media_notify_worker_ctx *ctx = (media_notify_worker_ctx *)param;
+  os_block_backend_notify_event(ctx->port, ctx->events);
+  return 0;
+}
+
+static uint32_t build_empty_board_dtb(uint8_t *out, size_t out_cap)
+{
+  uint32_t crc_sblk_off;
+  memset(&g_fb, 0, sizeof(g_fb));
+
+  fb_begin(&g_fb, "");
+  fb_prop_u32(&g_fb, "format-version", OS_DTB_FORMAT_VERSION);
+  crc_sblk_off = (uint32_t)(g_fb.slen + 12u);
+  fb_prop_u32(&g_fb, "crc32", 0u);
+  fb_prop_bytes(&g_fb, "firmware-fingerprint", k_block_test_fp, OS_DTB_FINGERPRINT_BYTES);
+  fb_prop_str(&g_fb, "board", "ics-stm32h723zg-no-sd-derived");
+
+  fb_begin(&g_fb, "chosen");
+  fb_end(&g_fb);
+
+  fb_begin(&g_fb, "aliases");
+  fb_end(&g_fb);
+
+  fb_begin(&g_fb, "providers");
+  fb_prop_u32(&g_fb, "count", 1u);
+  fb_begin(&g_fb, "g_mock_clk_prov");
+  fb_prop_u32(&g_fb, "phandle", 1u);
+  fb_prop_str(&g_fb, "symbol", "g_mock_clk_prov");
+  fb_prop_u32(&g_fb, "kind", OS_RESOURCE_CLOCK);
+  fb_end(&g_fb);
+  fb_end(&g_fb);
+
+  fb_begin(&g_fb, "devices");
+  fb_prop_u32(&g_fb, "count", 0u);
+  fb_end(&g_fb);
+
+  fb_end(&g_fb);
+  fb_w32(&g_fb, FDT_END);
+
+  return finalize_fdt(&g_fb, crc_sblk_off, out, out_cap);
+}
+
+static int test_device_media_watch_and_automount_helpers(void)
+{
+  static const os_block_alias k_alias_opt_sdcard = { "sdcard", true };
+  uint32_t dtb_len;
+  struct inode *vfs_node;
+  const struct block_operations *bops;
+  os_block blk = { 0u };
+  os_block_media_state state;
+  os_block_automount_info am_info;
+  media_watch_sink media_sink;
+  media_watch_sink second_sink;
+  media_watch_sink raw_sink;
+  os_result res;
+
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  g_clk_active_count = 0;
+  g_clk_enable_calls = 0u;
+  g_clk_disable_calls = 0u;
+
+  /* 1) Empty slot (no card inserted): watch succeeds, reports present=false,
+   *    and receives OS_BLOCK_EV_MEDIA_INSERTED when card is inserted!
+   */
+  mock_hw_reset(false);
+  dtb_len = build_block_dtb("/dev/sd0", 1024u, g_dtb_blob, sizeof(g_dtb_blob));
+  TEST_CHECK(dtb_len > 0u);
+  init_boot_desc(g_dtb_blob, dtb_len);
+  TEST_CHECK(os_platform_boot(g_dtb_blob, dtb_len, &g_boot_desc).code == OS_OK);
+
+  memset(&media_sink, 0, sizeof(media_sink));
+  media_sink.base.on_event = media_watch_on_event;
+  memset(&state, 0xA5, sizeof(state));
+  res = os_block_watch_media(&k_alias_sdcard,
+                             &media_sink.base,
+                             OS_BLOCK_EV_MEDIA_INSERTED |
+                             OS_BLOCK_EV_MEDIA_REMOVED,
+                             &state);
+  TEST_CHECK(res.code == OS_OK);
+  TEST_CHECK(!state.present);
+  TEST_CHECK(state.removable);
+  TEST_CHECK(!state.vfs_mounted);
+  TEST_CHECK(state.vfs_path != NULL && strcmp(state.vfs_path, "/dev/sd0") == 0);
+
+  /* Second distinct watcher is rejected with OS_BUSY */
+  memset(&second_sink, 0, sizeof(second_sink));
+  second_sink.base.on_event = media_watch_on_event;
+  TEST_CHECK(os_block_watch_media(&k_alias_sdcard,
+                                  &second_sink.base,
+                                  OS_BLOCK_EV_MEDIA_INSERTED,
+                                  NULL).code == OS_BUSY);
+
+  /* Invalid mask rejected */
+  TEST_CHECK(os_block_watch_media(&k_alias_sdcard,
+                                  &media_sink.base,
+                                  1u << 15,
+                                  NULL).code == OS_INVALID_ARGUMENT);
+
+  /* Card insertion fires OS_BLOCK_EV_MEDIA_INSERTED even when closed! */
+  mock_simulate_card_insert(MOCK_MAX_SECTORS, false);
+  TEST_CHECK(media_sink.count == 1);
+  TEST_CHECK(media_sink.events == (LONG)OS_BLOCK_EV_MEDIA_INSERTED);
+
+  /* 2) Watch via path while VFS is mounted (vfs_open_refs > 0):
+   *    reports vfs_mounted=true & present=true; card removal fires
+   *    OS_BLOCK_EV_MEDIA_REMOVED AND marks port->media_stale!
+   */
+  vfs_node = host_fs_find_blockdriver("/dev/sd0");
+  TEST_CHECK(vfs_node != NULL && vfs_node->u.i_bops != NULL);
+  bops = vfs_node->u.i_bops;
+  TEST_CHECK(bops->open(vfs_node) == OK);
+
+  InterlockedExchange(&media_sink.count, 0);
+  InterlockedExchange(&media_sink.events, 0);
+  memset(&state, 0, sizeof(state));
+  res = os_block_watch_media_path("/dev/typed/sdcard",
+                                  &media_sink.base,
+                                  OS_BLOCK_EV_MEDIA_INSERTED |
+                                  OS_BLOCK_EV_MEDIA_REMOVED,
+                                  &state);
+  TEST_CHECK(res.code == OS_OK);
+  TEST_CHECK(state.present);
+  TEST_CHECK(state.removable);
+  TEST_CHECK(state.vfs_mounted);
+  TEST_CHECK(strcmp(state.vfs_path, "/dev/sd0") == 0);
+
+  mock_simulate_card_remove();
+  TEST_CHECK(media_sink.count == 1);
+  TEST_CHECK(media_sink.events == (LONG)OS_BLOCK_EV_MEDIA_REMOVED);
+  /* Stale VFS session MUST fail I/O with -ENODEV and report geo_mediachanged */
+  TEST_CHECK(bops->read(vfs_node, g_rx_buf, 0u, 1u) == -ENODEV);
+  memset(&g_geo, 0, sizeof(g_geo));
+  TEST_CHECK(bops->geometry(vfs_node, &g_geo) == OK);
+  TEST_CHECK(!g_geo.geo_available && g_geo.geo_mediachanged);
+  TEST_CHECK(bops->close(vfs_node) == OK);
+
+  /* 3) While raw session is open: BOTH raw session listener AND device media
+   *    watcher receive hot-plug events!
+   */
+  mock_simulate_card_insert(MOCK_MAX_SECTORS, false);
+  InterlockedExchange(&media_sink.count, 0);
+  InterlockedExchange(&media_sink.events, 0);
+
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  memset(&raw_sink, 0, sizeof(raw_sink));
+  raw_sink.base.on_event = media_watch_on_event;
+  TEST_CHECK(os_block_set_listener(blk,
+                                   &raw_sink.base,
+                                   OS_BLOCK_EV_MEDIA_REMOVED).code == OS_OK);
+  mock_simulate_card_remove();
+  TEST_CHECK(raw_sink.count == 1 &&
+             raw_sink.events == (LONG)OS_BLOCK_EV_MEDIA_REMOVED);
+  TEST_CHECK(media_sink.count == 1 &&
+             media_sink.events == (LONG)OS_BLOCK_EV_MEDIA_REMOVED);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(200)).code == OS_OK);
+
+  /* 4) Unregister (listener=NULL) waits for in-flight callback quiesce and
+   *    stops all further callbacks!
+   */
+  {
+    HANDLE cb_entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE cb_release = CreateEventW(NULL, TRUE, FALSE, NULL);
+    media_notify_worker_ctx nctx;
+    unwatch_worker_ctx uctx;
+    HANDLE th_notify;
+    HANDLE th_unwatch;
+
+    TEST_CHECK(cb_entered != NULL && cb_release != NULL);
+    media_sink.entered_ev = cb_entered;
+    media_sink.release_ev = cb_release;
+    InterlockedExchange(&media_sink.count, 0);
+    InterlockedExchange(&media_sink.events, 0);
+
+    nctx.port = g_mock_hw.port;
+    nctx.events = OS_BLOCK_EV_MEDIA_INSERTED;
+    th_notify = CreateThread(NULL, 0, media_notify_worker_proc, &nctx, 0, NULL);
+    TEST_CHECK(th_notify != NULL);
+    TEST_CHECK(WaitForSingleObject(cb_entered, 2000u) == WAIT_OBJECT_0);
+
+    memset(&uctx, 0, sizeof(uctx));
+    uctx.alias = &k_alias_sdcard;
+    th_unwatch = CreateThread(NULL, 0, unwatch_worker_proc, &uctx, 0, NULL);
+    TEST_CHECK(th_unwatch != NULL);
+
+    /* Unwatch MUST stay blocked until in-flight callback exits */
+    Sleep(25);
+    TEST_CHECK(InterlockedCompareExchange(&uctx.done, 0, 0) == 0);
+
+    SetEvent(cb_release);
+    TEST_CHECK(WaitForSingleObject(th_notify, 2000u) == WAIT_OBJECT_0);
+    TEST_CHECK(WaitForSingleObject(th_unwatch, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th_notify);
+    CloseHandle(th_unwatch);
+    CloseHandle(cb_entered);
+    CloseHandle(cb_release);
+
+    media_sink.entered_ev = NULL;
+    media_sink.release_ev = NULL;
+    TEST_CHECK(uctx.res.code == OS_OK);
+  }
+
+  InterlockedExchange(&media_sink.count, 0);
+  InterlockedExchange(&media_sink.events, 0);
+  mock_simulate_card_insert(MOCK_MAX_SECTORS, false);
+  mock_simulate_card_remove();
+  TEST_CHECK(media_sink.count == 0 && media_sink.events == 0);
+
+  /* 5) Automount port discovery & Host stubs */
+  TEST_CHECK(os_block_find_automount_port() == g_mock_hw.port);
+  g_mock_hw.removable = false;
+  TEST_CHECK(os_block_find_automount_port() == NULL);
+  g_mock_hw.removable = true;
+
+  TEST_CHECK(os_block_automount_start(&k_alias_opt_sdcard, "/mnt/sd", "vfat").code ==
+             OS_UNSUPPORTED);
+  TEST_CHECK(os_block_automount_stop().code == OS_UNSUPPORTED);
+  memset(&am_info, 0xFF, sizeof(am_info));
+  TEST_CHECK(os_block_automount_get_info(&am_info).code == OS_UNSUPPORTED);
+  TEST_CHECK(!am_info.running && !am_info.mounted);
+  os_block_automount_boot();
+
+  /* 6) DerivedBoard without TF card (0 block devices in DTB):
+   *    os_block_watch_media returns OS_NOT_FOUND and automount discovery
+   *    returns NULL!
+   */
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  dtb_len = build_empty_board_dtb(g_dtb_blob, sizeof(g_dtb_blob));
+  TEST_CHECK(dtb_len > 0u);
+  init_boot_desc(g_dtb_blob, dtb_len);
+  g_test_aliases[0].optional = true;
+  TEST_CHECK(os_platform_boot(g_dtb_blob, dtb_len, &g_boot_desc).code == OS_OK);
+  g_test_aliases[0].optional = false;
+
+  TEST_CHECK(os_block_find_automount_port() == NULL);
+  TEST_CHECK(os_block_watch_media(&k_alias_opt_sdcard,
+                                  &media_sink.base,
+                                  OS_BLOCK_EV_MEDIA_INSERTED,
+                                  &state).code == OS_NOT_FOUND);
+  TEST_CHECK(os_block_watch_media_path("/dev/typed/sdcard",
+                                       &media_sink.base,
+                                       OS_BLOCK_EV_MEDIA_INSERTED,
+                                       &state).code == OS_NOT_FOUND);
+
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  return 0;
+}
+
 int main(void)
 {
   int rc = 0;
@@ -2510,6 +3266,14 @@ int main(void)
   if (rc == 0)
     {
       rc = test_illegal_vfs_paths_and_family_reset_cleanup();
+    }
+  if (rc == 0)
+    {
+      rc = test_exp01_and_exp04_probes();
+    }
+  if (rc == 0)
+    {
+      rc = test_device_media_watch_and_automount_helpers();
     }
 
   CloseHandle(g_mock_hw.read_entered_event);

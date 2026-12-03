@@ -553,7 +553,7 @@ internal sealed class NuttXPlatform : IPlatform
         foreach (var d in validationDevices)
         {
             SourceRef devSrc = NormalizeDeviceSource(d);
-            if (!IsValidCIdentifier(d.Name))
+            if (!CValueEmitter.IsValidIdentifier(d.Name))
             {
                 localCtx.Error(devSrc, "OSCFG_TOPOLOGY",
                     $"Device name '{d.Name}' must be a valid C identifier fragment.");
@@ -653,7 +653,10 @@ internal sealed class NuttXPlatform : IPlatform
 
             try
             {
-                d.Validate(localCtx);
+                using (FamilyDmaValidation.UsePlatformValidationScope(Chip, MemoryWindows))
+                {
+                    d.Validate(localCtx);
+                }
             }
             catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
             {
@@ -689,7 +692,7 @@ internal sealed class NuttXPlatform : IPlatform
             else
             {
                 string snake = EmitterHelpers.ToSnakeIdentifier(alias);
-                if (!IsValidCIdentifier(snake))
+                if (!CValueEmitter.IsValidIdentifier(snake))
                 {
                     ctx.Error(aliasSource, "OSCFG_TOPOLOGY",
                         $"Alias '{alias}' produces invalid C identifier '{snake}'.");
@@ -811,7 +814,7 @@ internal sealed class NuttXPlatform : IPlatform
                         $"Optional alias '{optAlias}' duplicates a required alias in main board Aliases.");
                 }
                 string optSnake = EmitterHelpers.ToSnakeIdentifier(optAlias);
-                if (!IsValidCIdentifier(optSnake))
+                if (!CValueEmitter.IsValidIdentifier(optSnake))
                 {
                     ctx.Error(optSrc, "OSCFG_TOPOLOGY",
                         $"Optional alias '{optAlias}' produces invalid C identifier '{optSnake}'.");
@@ -926,20 +929,6 @@ internal sealed class NuttXPlatform : IPlatform
         }
 
         return merged.ToArray();
-    }
-
-    private static bool IsValidCIdentifier(string? name)
-    {
-        if (string.IsNullOrEmpty(name))
-            return false;
-        if (!(char.IsAsciiLetter(name[0]) || name[0] == '_'))
-            return false;
-        for (int i = 1; i < name.Length; i++)
-        {
-            if (!(char.IsAsciiLetterOrDigit(name[i]) || name[i] == '_'))
-                return false;
-        }
-        return true;
     }
 }
 
@@ -1132,6 +1121,24 @@ public sealed class HardwareProfile
         var storageLayout = EmitterHelpers.BuildFirmwareStorageLayout(
             mainPlatform,
             fam => familyCapacities[fam.Name]);
+        uint fwDeviceCapacity = EmitterHelpers.ComputeFirmwareDeviceCapacity(
+            mainPlatform,
+            fam => familyCapacities[fam.Name]);
+        uint fwResourceCapacity = EmitterHelpers.ComputeFirmwareResourceCapacity(
+            mainPlatform,
+            fwDeviceCapacity);
+        uint fwConfigArenaBytes = EmitterHelpers.ComputeFirmwareConfigArenaBytes(
+            mainPlatform,
+            fwDeviceCapacity,
+            fwResourceCapacity);
+
+        ValidatePlatformFitsFirmwarePools(
+            mainPlatform,
+            fwDeviceCapacity,
+            fwResourceCapacity,
+            fwConfigArenaBytes,
+            new SourceRef(effectiveMainSourceFile, nameof(BoardDefinition.Devices)),
+            ctx);
         ValidateStorageSliceAllocation(
             mainPlatform,
             mainPlatform,
@@ -1188,6 +1195,13 @@ public sealed class HardwareProfile
                         ctx,
                         dDevicesSrc);
                 }
+                ValidatePlatformFitsFirmwarePools(
+                    dPlatform,
+                    fwDeviceCapacity,
+                    fwResourceCapacity,
+                    fwConfigArenaBytes,
+                    dDevicesSrc,
+                    ctx);
                 ValidateStorageSliceAllocation(
                     mainPlatform,
                     dPlatform,
@@ -1432,6 +1446,38 @@ public sealed class HardwareProfile
             isValidated: true);
     }
 
+    private static void ValidatePlatformFitsFirmwarePools(
+        NuttXPlatform boardPlatform,
+        uint fwDeviceCapacity,
+        uint fwResourceCapacity,
+        uint fwConfigArenaBytes,
+        SourceRef boardDevicesSource,
+        ValidationContext ctx)
+    {
+        ulong usedDevices = (ulong)boardPlatform.Devices.Count;
+        if (usedDevices > fwDeviceCapacity)
+        {
+            ctx.Error(boardDevicesSource, "OSCFG_CONFIG_MISSING",
+                $"Board '{boardPlatform.BoardName}' declares {usedDevices} device(s), exceeding firmware device_capacity ({fwDeviceCapacity}).");
+        }
+
+        ulong usedResources = 0UL;
+        foreach (var dev in boardPlatform.Devices)
+            usedResources += (ulong)dev.Resources.Count();
+        if (usedResources > fwResourceCapacity)
+        {
+            ctx.Error(boardDevicesSource, "OSCFG_CONFIG_MISSING",
+                $"Board '{boardPlatform.BoardName}' uses {usedResources} provider resource binding(s), exceeding firmware g_os_resource_pool capacity ({fwResourceCapacity}).");
+        }
+
+        ulong estArenaBytes = EmitterHelpers.EstimatePlatformConfigArenaBytes(boardPlatform);
+        if (estArenaBytes > fwConfigArenaBytes)
+        {
+            ctx.Error(boardDevicesSource, "OSCFG_CONFIG_MISSING",
+                $"Board '{boardPlatform.BoardName}' requires up to {estArenaBytes} bytes in g_os_config_arena, exceeding firmware config_arena_bytes ({fwConfigArenaBytes}).");
+        }
+    }
+
     private static void ValidateStorageSliceAllocation(
         IPlatform mainPlatform,
         NuttXPlatform boardPlatform,
@@ -1450,7 +1496,7 @@ public sealed class HardwareProfile
 
         bool isDerived = !ReferenceEquals(boardPlatform, mainPlatform);
 
-        foreach (var dev in boardPlatform.Devices)
+        foreach (var dev in EmitterHelpers.OrderDevicesForDtb(boardPlatform.Devices))
         {
             SourceRef devSrc = boardPlatform.NormalizeSource(dev.Source);
             string devFamilyName = dev.Family?.Name ?? string.Empty;
@@ -1478,6 +1524,56 @@ public sealed class HardwareProfile
 
                 bool hasDomain = !string.IsNullOrWhiteSpace(st.MemoryDomain);
                 string? reqDomain = hasDomain ? st.MemoryDomain!.Trim() : null;
+                if (boardPlatform.MemoryWindows.Count > 0)
+                {
+                    bool validatedByBase = dev switch
+                    {
+                        Families.UartNodeBase uart => ReferenceEquals(st, uart.PrimaryValidatedStorage),
+                        Families.BlockNodeBase blk => ReferenceEquals(st, blk.PrimaryValidatedStorage),
+                        _ => false
+                    };
+                    var defaultRamWin = EmitterHelpers.ResolveDefaultRamWindow(boardPlatform.Chip, boardPlatform.MemoryWindows);
+                    if (hasDomain)
+                    {
+                        var win = boardPlatform.MemoryWindows.FirstOrDefault(
+                            w => string.Equals(w.Name.Trim(), reqDomain, StringComparison.OrdinalIgnoreCase));
+                        if (win is null)
+                        {
+                            if (!validatedByBase)
+                            {
+                                ctx.Error(devSrc, "OSCFG_DMA_DOMAIN",
+                                    $"Device '{dev.Name}' storage '{st.Name}' memory domain '{reqDomain}' was not found in chip/board memory windows.");
+                            }
+                        }
+                        else if ((win.Access & MemoryAccess.ReadWrite) != MemoryAccess.ReadWrite)
+                        {
+                            if (!validatedByBase)
+                            {
+                                ctx.Error(devSrc, "OSCFG_DMA_DOMAIN",
+                                    $"Device '{dev.Name}' storage '{st.Name}' memory domain '{win.Name}' is not read-write ({win.Access}).");
+                            }
+                        }
+                        else if (defaultRamWin is not null &&
+                                 !string.Equals(win.Name.Trim(), defaultRamWin.Name.Trim(), StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!validatedByBase)
+                            {
+                                ctx.Error(devSrc, "OSCFG_DMA_DOMAIN",
+                                    $"Device '{dev.Name}' storage '{st.Name}' declares memory domain '{win.Name}', but static firmware storage pools reside in default .bss RAM window '{defaultRamWin.Name}' (0x{defaultRamWin.CpuBase:x8}) without custom linker section placement.");
+                            }
+                        }
+                    }
+                    else if (defaultRamWin is not null &&
+                             (defaultRamWin.Access & MemoryAccess.ReadWrite) != MemoryAccess.ReadWrite)
+                    {
+                        if (!validatedByBase)
+                        {
+                            ctx.Error(devSrc, "OSCFG_DMA_DOMAIN",
+                                $"Device '{dev.Name}' default RAM window '{defaultRamWin.Name}' (0x{defaultRamWin.CpuBase:x8}) is not read-write ({defaultRamWin.Access}).");
+                        }
+                    }
+                }
+
                 ulong bytes = st.Bytes;
                 bool allocated = false;
 

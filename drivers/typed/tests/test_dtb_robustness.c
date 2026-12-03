@@ -494,11 +494,15 @@ static void noop_block_abort(os_block_backend *hw)
   (void)hw;
 }
 static os_result noop_block_probe_media(os_block_backend *hw,
+                                        bool allow_bus_xfer,
+                                        os_deadline deadline,
                                         bool *out_present,
                                         bool *out_read_only,
                                         uint32_t *out_media_gen)
 {
   (void)hw;
+  (void)allow_bus_xfer;
+  (void)deadline;
   *out_present = true;
   *out_read_only = false;
   *out_media_gen = 1u;
@@ -1034,6 +1038,7 @@ typedef struct dtb_mut_opts
   uint32_t sd0_bounce_slice_bytes;
   uint32_t sd0_bounce_cfg_bytes;
   uint32_t sd0_max_hz;
+  bool flash0_full_resources;
 } dtb_mut_opts;
 
 static uint32_t g_last_crc_off;
@@ -1204,7 +1209,53 @@ static uint32_t build_test_dtb(const dtb_mut_opts *opt, uint8_t *out, size_t cap
   fb_prop_u32(&fb, "init-level", OS_INIT_LEVEL_EXTERNAL);
   fb_prop_u32(&fb, "parent", 10u);
   fb_begin(&fb, "resources");
-  fb_prop_u32(&fb, "count", 0u);
+  if (opt->flash0_full_resources)
+    {
+      fb_prop_u32(&fb, "count", 4u);
+      fb_begin(&fb, "item-0");
+      fb_prop_u32(&fb, "provider", 1u);
+      fb_prop_u32(&fb, "kind", OS_RESOURCE_CLOCK);
+      fb_begin(&fb, "config");
+      fb_prop_u32(&fb, "clk_id", 77u);
+      fb_prop_u64(&fb, "rate_hz", UINT64_C(100000000));
+      fb_end(&fb);
+      fb_end(&fb);
+      fb_begin(&fb, "item-1");
+      fb_prop_u32(&fb, "provider", 2u);
+      fb_prop_u32(&fb, "kind", OS_RESOURCE_PIN);
+      fb_begin(&fb, "config");
+      fb_begin(&fb, "entries");
+      fb_prop_u32(&fb, "count", 1u);
+      fb_begin(&fb, "item-0");
+      fb_prop_u64(&fb, "port_base", UINT64_C(0x58021000));
+      fb_prop_u32(&fb, "pin_num", 11u);
+      fb_prop_u32(&fb, "af", 0u);
+      fb_end(&fb);
+      fb_end(&fb);
+      fb_prop_u32(&fb, "entry_count", 1u);
+      fb_end(&fb);
+      fb_end(&fb);
+      fb_begin(&fb, "item-2");
+      fb_prop_u32(&fb, "provider", 3u);
+      fb_prop_u32(&fb, "kind", OS_RESOURCE_IRQ);
+      fb_begin(&fb, "config");
+      fb_prop_u32(&fb, "irqn", 88u);
+      fb_prop_u32(&fb, "prio", 9u);
+      fb_end(&fb);
+      fb_end(&fb);
+      fb_begin(&fb, "item-3");
+      fb_prop_u32(&fb, "provider", 4u);
+      fb_prop_u32(&fb, "kind", OS_RESOURCE_DMA);
+      fb_begin(&fb, "config");
+      fb_prop_u32(&fb, "stream_id", 1u);
+      fb_prop_u32(&fb, "master_id", 2u);
+      fb_end(&fb);
+      fb_end(&fb);
+    }
+  else
+    {
+      fb_prop_u32(&fb, "count", 0u);
+    }
   fb_end(&fb);
   fb_begin(&fb, "hw-config");
   fb_prop_u32(&fb, "bus_ref", 10u);
@@ -1444,6 +1495,7 @@ static os_platform_boot_desc make_boot_desc(const uint8_t *default_dtb, uint32_t
 
 static void reset_counters(void)
 {
+  os_platform_reset();
   os_uart_family_reset();
   os_block_family_reset();
   g_stage0_early_held = g_stage0_early_claim_simulated;
@@ -2349,6 +2401,57 @@ int main(void)
     blk_len = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
     reset_counters();
     TEST_CHECK(os_platform_boot(mut_dtb, blk_len, &blk_bd).code == OS_TYPE_MISMATCH);
+
+    /* 4d. [EXP-14] Back-to-back os_platform_boot() WITHOUT manual reset_counters():
+     *   - Boot #1 claims non-parked Clock/Pin/IRQ/DMA(stream 1) on flash0 (MTD) +
+     *     pins on spi0 & sd0 (/dev/sd0);
+     *   - Boot #2 (/dev/mmc0, flash0 0 resources) tears down Boot #1 in reverse
+     *     probe order before re-decoding, leaving zero leaked Clock/Pin/IRQ/DMA;
+     *   - Boot #3 re-claims flash0 DMA stream 1 cleanly (proving g_dma_reserved_mask
+     *     bit 1 was released during Boot #2 teardown)!
+     */
+    reset_counters();
+    memset(&opts, 0, sizeof(opts));
+    opts.include_sd0 = true;
+    opts.sd0_vfs_path = "/dev/sd0";
+    opts.flash0_full_resources = true;
+    blk_len = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+    TEST_CHECK(os_platform_boot(mut_dtb, blk_len, &blk_bd).code == OS_OK);
+    TEST_CHECK(g_clk_active_count == 1);
+    TEST_CHECK(g_irq_active_count == 1);
+    TEST_CHECK(g_dma_active_count == 1 && (g_dma_reserved_mask & (1u << 1)) != 0u);
+    TEST_CHECK(g_pin_active_count == 3); /* spi0 + sd0 + flash0 */
+
+    /* Boot #2 directly without reset_counters()! */
+    memset(&opts, 0, sizeof(opts));
+    opts.include_sd0 = true;
+    opts.sd0_vfs_path = "/dev/mmc0";
+    opts.flash0_full_resources = false;
+    blk_len = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+    TEST_CHECK(os_platform_boot(mut_dtb, blk_len, &blk_bd).code == OS_OK);
+    TEST_CHECK(g_clk_active_count == 0);
+    TEST_CHECK(g_irq_active_count == 0);
+    TEST_CHECK(g_dma_active_count == 0 && g_dma_reserved_mask == 0u);
+    TEST_CHECK(g_pin_active_count == 2); /* Only spi0 + sd0 from Boot #2! */
+    /* Verify os_uart_family_reset() ran during Boot #2 teardown: walking
+     * g_uart_ports_head for a non-matching slot must return OS_NOT_FOUND
+     * immediately instead of hanging in a self-loop on g_uart_devs[0]!
+     */
+    TEST_CHECK(os_uart_close((os_uart){ 0x00010005u },
+                             OS_DEADLINE_IMMEDIATE).code == OS_NOT_FOUND);
+
+    /* Boot #3 re-claims flash0 DMA stream 1 without reset_counters()! */
+    memset(&opts, 0, sizeof(opts));
+    opts.include_sd0 = true;
+    opts.sd0_vfs_path = "/dev/sd0";
+    opts.flash0_full_resources = true;
+    blk_len = build_test_dtb(&opts, mut_dtb, sizeof(mut_dtb));
+    TEST_CHECK(os_platform_boot(mut_dtb, blk_len, &blk_bd).code == OS_OK);
+    TEST_CHECK(g_clk_active_count == 1 && g_irq_active_count == 1);
+    TEST_CHECK(g_dma_active_count == 1 && g_pin_active_count == 3);
+    os_platform_reset();
+    TEST_CHECK(g_clk_active_count == 0 && g_irq_active_count == 0 &&
+               g_dma_active_count == 0 && g_pin_active_count == 0);
   }
 
   os_uart_family_reset();

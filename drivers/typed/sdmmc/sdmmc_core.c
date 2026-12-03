@@ -30,6 +30,8 @@ static void sdmmc_cleanup_slot_resources(os_sdmmc_slot *slot)
   priv->xfer_launching = false;
   priv->xfer_done_pending = false;
   priv->media_abort_pending = false;
+  priv->card_busy_pending = false;
+  priv->erase_seq_pending = false;
   slot->abort_requested = false;
   slot->card_initialized = false;
   slot->block_port = NULL;
@@ -53,12 +55,15 @@ static void sdmmc_cleanup_slot_resources(os_sdmmc_slot *slot)
         }
     }
 
-  (void)nxsem_destroy(&priv->xfer_done_sem);
-
+  /* Tear down hardware IRQs / EXTI debounce workers BEFORE destroying
+   * xfer_done_sem so no in-flight ISR/worker can post a destroyed semaphore.
+   */
   if (hc != NULL && hc->ops != NULL && hc->ops->deinit_hw != NULL)
     {
       hc->ops->deinit_hw(hc);
     }
+
+  (void)nxsem_destroy(&priv->xfer_done_sem);
 }
 
 static void sdmmc_detach_if_tracked(os_sdmmc_slot *slot)
@@ -896,9 +901,10 @@ os_result sdmmc_ctrl_read(os_sdmmc_slot *slot,
   memset(slot->ctrl_scratch, 0, sizeof(slot->ctrl_scratch));
   cmd->flags |= OS_SDMMC_CMD_FLAG_DATA_XFER;
 
-  /* §3.4 Short control block (< 512B) fastpath via xfer_poll when available */
-  if ((byte_len < OS_SDMMC_SECTOR_BYTES && slot->hc->ops->xfer_poll != NULL) ||
-      mode == OS_TRANSPORT_POLL)
+  /* [EXP-09] Control/handshake block reads (8B SCR, 64B CMD6 status, and
+   * 512B eMMC CMD8 EXT_CSD) always prefer xfer_poll when supported by the HC.
+   */
+  if (slot->hc->ops->xfer_poll != NULL || mode == OS_TRANSPORT_POLL)
     {
       if (slot->hc->ops->xfer_poll == NULL)
         {
@@ -998,6 +1004,122 @@ os_result sdmmc_ctrl_read(os_sdmmc_slot *slot,
   return sdmmc_decode_r1_error(cmd->resp[0], false);
 }
 
+static inline bool sdmmc_slot_needs_cmd13_liveness(const os_sdmmc_slot *slot)
+{
+  return slot->caps.removable && !slot->caps.has_card_detect_irq;
+}
+
+static void sdmmc_set_card_busy_pending(os_sdmmc_slot *slot, bool pending)
+{
+  sdmmc_sync_priv *priv = sdmmc_slot_priv(slot);
+  irqstate_t flags = spin_lock_irqsave(&priv->lock);
+
+  priv->card_busy_pending = pending;
+  spin_unlock_irqrestore(&priv->lock, flags);
+}
+
+static bool sdmmc_is_card_busy_pending(os_sdmmc_slot *slot)
+{
+  sdmmc_sync_priv *priv = sdmmc_slot_priv(slot);
+  irqstate_t flags = spin_lock_irqsave(&priv->lock);
+  bool pending = priv->card_busy_pending;
+
+  spin_unlock_irqrestore(&priv->lock, flags);
+  return pending;
+}
+
+static void sdmmc_set_erase_seq_pending(os_sdmmc_slot *slot, bool pending)
+{
+  sdmmc_sync_priv *priv = sdmmc_slot_priv(slot);
+  irqstate_t flags = spin_lock_irqsave(&priv->lock);
+
+  priv->erase_seq_pending = pending;
+  spin_unlock_irqrestore(&priv->lock, flags);
+}
+
+static bool sdmmc_is_erase_seq_pending(os_sdmmc_slot *slot)
+{
+  sdmmc_sync_priv *priv = sdmmc_slot_priv(slot);
+  irqstate_t flags = spin_lock_irqsave(&priv->lock);
+  bool pending = priv->erase_seq_pending;
+
+  spin_unlock_irqrestore(&priv->lock, flags);
+  return pending;
+}
+
+/* [EXP-01] Bounded CMD13 liveness & swap check for removable slots without an
+ * EXTI edge-triggered CD interrupt (both CD-less and polled-CD slots).
+ * Distinguishes caller deadline expiry / abort from wire failure or cold
+ * replacement card (CURRENT_STATE < TRAN), with 1x CMD13 retry for CRC noise.
+ */
+static inline bool sdmmc_r1_state_is_transfer_active(uint32_t state)
+{
+  return state >= SDMMC_R1_STATE_TRAN && state <= SDMMC_R1_STATE_PRG;
+}
+
+static os_result sdmmc_probe_card_alive_cmd13(os_sdmmc_slot *slot,
+                                              uint32_t rca,
+                                              os_deadline deadline,
+                                              bool *out_alive)
+{
+  uint32_t attempt;
+
+  *out_alive = false;
+  OS_TRY(sdmmc_check_deadline(slot, deadline));
+
+  for (attempt = 0u; attempt < 2u; attempt++)
+    {
+      os_deadline probe_dl;
+      os_sdmmc_cmd cmd13;
+      os_result lres;
+      os_result dres;
+      uint32_t r1;
+      uint32_t state;
+
+      if (attempt > 0u)
+        {
+          OS_TRY(sdmmc_check_deadline(slot, deadline));
+        }
+
+      probe_dl = sdmmc_clamp_deadline_ms(deadline, SDMMC_RECOVERY_TIMEOUT_MS);
+      memset(&cmd13, 0, sizeof(cmd13));
+      cmd13.cmd_index = SDMMC_CMD_SEND_STATUS;
+      cmd13.resp_kind = OS_SDMMC_RESP_R1;
+      cmd13.flags = OS_SDMMC_CMD_FLAG_NONE;
+      cmd13.arg = rca << 16u;
+
+      lres = slot->hc->ops->exec_cmd(slot->hc,
+                                     &cmd13,
+                                     probe_dl,
+                                     &slot->abort_requested);
+      if (lres.code != OS_OK)
+        {
+          dres = sdmmc_check_deadline(slot, deadline);
+          if (dres.code != OS_OK)
+            {
+              return dres;
+            }
+          continue;
+        }
+
+      r1 = cmd13.resp[0];
+      state = sdmmc_r1_current_state(r1);
+      if (sdmmc_r1_state_is_transfer_active(state))
+        {
+          if (state == SDMMC_R1_STATE_TRAN &&
+              (r1 & SDMMC_R1_READY_FOR_DATA) != 0u)
+            {
+              sdmmc_set_card_busy_pending(slot, false);
+            }
+          *out_alive = true;
+          return OS_RESULT_OK;
+        }
+    }
+
+  *out_alive = false;
+  return OS_RESULT_OK;
+}
+
 static void sdmmc_mark_card_removed(os_sdmmc_slot *slot)
 {
   sdmmc_sync_priv *priv = sdmmc_slot_priv(slot);
@@ -1005,13 +1127,20 @@ static void sdmmc_mark_card_removed(os_sdmmc_slot *slot)
   bool notify = false;
   irqstate_t flags = spin_lock_irqsave(&priv->lock);
 
+  priv->csd_write_protect = false;
+  priv->card_busy_pending = false;
+  priv->erase_seq_pending = false;
   if (slot->card_initialized ||
       (slot->info.flags & OS_BLOCK_FLAG_MEDIA_PRESENT) != 0u)
     {
+      uint32_t next_gen = sdmmc_next_media_gen(slot->info.media_generation);
+      uint32_t keep_flags = slot->info.flags & (uint32_t)OS_BLOCK_FLAG_REMOVABLE;
+
       slot->card_initialized = false;
-      slot->info.flags &= ~(uint32_t)OS_BLOCK_FLAG_MEDIA_PRESENT;
-      slot->info.media_generation =
-        sdmmc_next_media_gen(slot->info.media_generation);
+      memset(&slot->info, 0, sizeof(slot->info));
+      slot->info.sector_bytes = OS_SDMMC_SECTOR_BYTES;
+      slot->info.flags = keep_flags;
+      slot->info.media_generation = next_gen;
       port = slot->block_port;
       notify = (port != NULL);
     }
@@ -1035,6 +1164,7 @@ os_result sdmmc_wait_card_tran(os_sdmmc_slot *slot,
                                bool check_switch_err)
 {
   uint32_t fast_retries = 0u;
+  uint32_t liveness_retries = 0u;
   os_result res;
 
   OS_TRY(sdmmc_check_deadline(slot, deadline));
@@ -1067,6 +1197,7 @@ os_result sdmmc_wait_card_tran(os_sdmmc_slot *slot,
         {
           bool present = true;
           bool wp = false;
+          os_result dres;
 
           if (sdmmc_read_slot_signals(slot, &present, &wp).code == OS_OK &&
               !present)
@@ -1074,23 +1205,53 @@ os_result sdmmc_wait_card_tran(os_sdmmc_slot *slot,
               sdmmc_mark_card_removed(slot);
               return sdmmc_res(OS_MEDIA_CHANGED);
             }
+
+          dres = sdmmc_check_deadline(slot, deadline);
+          if (dres.code != OS_OK)
+            {
+              return dres;
+            }
+
+          if (sdmmc_slot_needs_cmd13_liveness(slot))
+            {
+              if (liveness_retries == 0u)
+                {
+                  liveness_retries++;
+                  continue;
+                }
+              sdmmc_mark_card_removed(slot);
+              return sdmmc_res(OS_MEDIA_CHANGED);
+            }
           return res;
         }
 
       r1 = cmd13.resp[0];
-      OS_TRY(sdmmc_decode_r1_error(r1, check_switch_err));
-
       state = sdmmc_r1_current_state(r1);
+      if (!sdmmc_r1_state_is_transfer_active(state))
+        {
+          if (sdmmc_slot_needs_cmd13_liveness(slot))
+            {
+              if (liveness_retries == 0u)
+                {
+                  liveness_retries++;
+                  continue;
+                }
+              sdmmc_mark_card_removed(slot);
+              return sdmmc_res(OS_MEDIA_CHANGED);
+            }
+          return sdmmc_res_detail(OS_IO_ERROR, r1);
+        }
+
+      liveness_retries = 0u;
       if (state == SDMMC_R1_STATE_TRAN &&
           (r1 & SDMMC_R1_READY_FOR_DATA) != 0u)
         {
+          sdmmc_set_card_busy_pending(slot, false);
+          OS_TRY(sdmmc_decode_r1_error(r1, check_switch_err));
           return OS_RESULT_OK;
         }
 
-      if (state < SDMMC_R1_STATE_TRAN || state > SDMMC_R1_STATE_PRG)
-        {
-          return sdmmc_res_detail(OS_IO_ERROR, r1);
-        }
+      OS_TRY(sdmmc_decode_r1_error(r1, check_switch_err));
 
       OS_TRY(sdmmc_check_deadline(slot, deadline));
 
@@ -1117,7 +1278,8 @@ static os_result sdmmc_recover_after_xfer_error(os_sdmmc_slot *slot,
   os_deadline rec_dl;
   os_sdmmc_cmd cmd;
   os_result sig_res;
-  os_result c13_res;
+  os_result c13_res = OS_RESULT_OK;
+  uint32_t attempt;
 
   sig_res = sdmmc_read_slot_signals(slot, &present, &wp);
   if (sig_res.code == OS_OK && !present)
@@ -1126,6 +1288,7 @@ static os_result sdmmc_recover_after_xfer_error(os_sdmmc_slot *slot,
       return sdmmc_res(OS_MEDIA_CHANGED);
     }
 
+  sdmmc_set_card_busy_pending(slot, true);
   rec_dl = OS_DEADLINE_MS(SDMMC_RECOVERY_TIMEOUT_MS);
 
   memset(&cmd, 0, sizeof(cmd));
@@ -1133,22 +1296,98 @@ static os_result sdmmc_recover_after_xfer_error(os_sdmmc_slot *slot,
   cmd.resp_kind = OS_SDMMC_RESP_R1B;
   cmd.flags = OS_SDMMC_CMD_FLAG_ABORT_XFER;
   cmd.arg = 0u;
-  (void)slot->hc->ops->exec_cmd(slot->hc, &cmd, rec_dl, &no_abort);
+  if (slot->hc->ops->exec_cmd(slot->hc, &cmd, rec_dl, &no_abort).code == OS_OK)
+    {
+      sdmmc_set_erase_seq_pending(slot, false);
+    }
   (void)slot->hc->ops->wait_busy(slot->hc, rec_dl, &no_abort);
 
-  rec_dl = OS_DEADLINE_MS(SDMMC_RECOVERY_TIMEOUT_MS);
-  memset(&cmd, 0, sizeof(cmd));
-  cmd.cmd_index = SDMMC_CMD_SEND_STATUS;
-  cmd.resp_kind = OS_SDMMC_RESP_R1;
-  cmd.flags = OS_SDMMC_CMD_FLAG_NONE;
-  cmd.arg = slot->rca << 16u;
-  c13_res = slot->hc->ops->exec_cmd(slot->hc, &cmd, rec_dl, &no_abort);
-  if (c13_res.code != OS_OK &&
-      slot->caps.removable &&
-      !slot->caps.has_card_detect)
+  for (attempt = 0u; attempt < 2u; attempt++)
+    {
+      uint32_t state;
+
+      rec_dl = OS_DEADLINE_MS(SDMMC_RECOVERY_TIMEOUT_MS);
+      memset(&cmd, 0, sizeof(cmd));
+      cmd.cmd_index = SDMMC_CMD_SEND_STATUS;
+      cmd.resp_kind = OS_SDMMC_RESP_R1;
+      cmd.flags = OS_SDMMC_CMD_FLAG_NONE;
+      cmd.arg = slot->rca << 16u;
+      c13_res = slot->hc->ops->exec_cmd(slot->hc, &cmd, rec_dl, &no_abort);
+      state = sdmmc_r1_current_state(cmd.resp[0]);
+      if (c13_res.code == OS_OK && sdmmc_r1_state_is_transfer_active(state))
+        {
+          if (state == SDMMC_R1_STATE_TRAN &&
+              (cmd.resp[0] & SDMMC_R1_READY_FOR_DATA) != 0u)
+            {
+              sdmmc_set_card_busy_pending(slot, false);
+            }
+          break;
+        }
+      if (!sdmmc_slot_needs_cmd13_liveness(slot))
+        {
+          break;
+        }
+    }
+
+  if (sdmmc_slot_needs_cmd13_liveness(slot) &&
+      (c13_res.code != OS_OK ||
+       !sdmmc_r1_state_is_transfer_active(sdmmc_r1_current_state(cmd.resp[0]))))
     {
       sdmmc_mark_card_removed(slot);
       return sdmmc_res(OS_MEDIA_CHANGED);
+    }
+
+  if (orig_err.code == OS_MEDIA_CHANGED)
+    {
+      return sdmmc_res(OS_MEDIA_CHANGED);
+    }
+
+  if (slot->abort_requested)
+    {
+      return sdmmc_abort_status(slot);
+    }
+
+  if (orig_err.code == OS_IO_ERROR && slot->block_port != NULL)
+    {
+      os_block_backend_notify_event(slot->block_port, OS_BLOCK_EV_IO_ERROR);
+    }
+
+  return sdmmc_norm_res(orig_err);
+}
+
+/* [R2-01] Dedicated non-CMD12 error recovery for erase/TRIM commands
+ * (CMD32/35, CMD33/36, CMD38), since CMD12 is illegal in TRAN/PRG state per
+ * SD Physical Spec Table 4-29.
+ */
+static os_result sdmmc_recover_after_trim_error(os_sdmmc_slot *slot,
+                                                os_deadline deadline,
+                                                os_result orig_err)
+{
+  bool present = true;
+  bool wp = false;
+
+  if (sdmmc_read_slot_signals(slot, &present, &wp).code == OS_OK && !present)
+    {
+      sdmmc_mark_card_removed(slot);
+      return sdmmc_res(OS_MEDIA_CHANGED);
+    }
+
+  if (sdmmc_slot_needs_cmd13_liveness(slot) &&
+      sdmmc_check_deadline(slot, deadline).code == OS_OK)
+    {
+      bool alive = true;
+      os_result pres;
+
+      pres = sdmmc_probe_card_alive_cmd13(slot, slot->rca, deadline, &alive);
+      if (pres.code == OS_OK && !alive)
+        {
+          sdmmc_mark_card_removed(slot);
+          return sdmmc_res(OS_MEDIA_CHANGED);
+        }
+      if (pres.code == OS_MEDIA_CHANGED)
+        {
+          return sdmmc_res(OS_MEDIA_CHANGED);
+        }
     }
 
   if (orig_err.code == OS_MEDIA_CHANGED)
@@ -1291,7 +1530,9 @@ static os_result sdmmc_exec_sector_data_phase(os_sdmmc_slot *slot,
           return res;
         }
 
-      r1_res = sdmmc_decode_r1_error(cmd23.resp[0], false);
+      sdmmc_set_erase_seq_pending(slot, false);
+      r1_res = sdmmc_decode_r1_error(cmd23.resp[0] & ~SDMMC_R1_ERASE_RESET,
+                                     false);
       if (r1_res.code != OS_OK)
         {
           slot->hc->ops->abort_halt(slot->hc);
@@ -1302,6 +1543,7 @@ static os_result sdmmc_exec_sector_data_phase(os_sdmmc_slot *slot,
   memset(&dcmd, 0, sizeof(dcmd));
   if (is_write)
     {
+      sdmmc_set_card_busy_pending(slot, true);
       dcmd.cmd_index = (nblocks == 1u)
                          ? SDMMC_CMD_WRITE_SINGLE_BLOCK
                          : SDMMC_CMD_WRITE_MULTIPLE_BLOCK;
@@ -1365,12 +1607,15 @@ static os_result sdmmc_exec_sector_data_phase(os_sdmmc_slot *slot,
       if (res.code != OS_OK)
         {
           slot->hc->ops->abort_halt(slot->hc);
-          if (slot->abort_requested)
-            {
-              return sdmmc_abort_status(slot);
-            }
-          return sdmmc_norm_res(res);
+          res = slot->abort_requested
+                  ? sdmmc_abort_status(slot)
+                  : sdmmc_norm_res(res);
         }
+    }
+
+  if (dcmd.resp[0] != 0u)
+    {
+      sdmmc_set_erase_seq_pending(slot, false);
     }
 
   if (res.code != OS_OK)
@@ -1378,7 +1623,8 @@ static os_result sdmmc_exec_sector_data_phase(os_sdmmc_slot *slot,
       return res;
     }
 
-  r1_res = sdmmc_decode_r1_error(dcmd.resp[0], false);
+  sdmmc_set_erase_seq_pending(slot, false);
+  r1_res = sdmmc_decode_r1_error(dcmd.resp[0] & ~SDMMC_R1_ERASE_RESET, false);
   if (r1_res.code != OS_OK)
     {
       slot->hc->ops->abort_halt(slot->hc);
@@ -1417,11 +1663,12 @@ static os_result sdmmc_finish_sector_tail(os_sdmmc_slot *slot,
         }
 
       r1 = cmd12.resp[0];
-      if (!is_write && reached_card_end)
+      if (reached_card_end)
         {
-          /* [B2-4] SD Spec §4.3.3 & §4.10.1: open-ended CMD18 reading up to
-           * the last sector triggers internal prefetch of (last_lba + 1),
-           * raising ADDR_OUT_OF_RANGE in CMD12's R1b response. Mask it out.
+          /* [B2-4] & [EXP-12] SD Spec §4.3.3 & §4.10.1: open-ended CMD18/CMD25
+           * transferring up to the last sector of the card advances the card's
+           * internal address counter to (last_lba + 1), raising expected
+           * ADDR_OUT_OF_RANGE in CMD12's R1b response. Mask it out.
            */
           r1 &= ~SDMMC_R1_ADDR_OUT_OF_RANGE;
         }
@@ -1822,6 +2069,8 @@ static void sdmmc_reset_card_fields(os_sdmmc_slot *slot, uint32_t keep_gen)
   sdmmc_sync_priv *priv = sdmmc_slot_priv(slot);
 
   priv->csd_write_protect = false;
+  priv->card_busy_pending = false;
+  priv->erase_seq_pending = false;
   slot->rca = 0u;
   slot->card_initialized = false;
   slot->high_capacity_lba = false;
@@ -1888,6 +2137,8 @@ static os_result sdmmc_block_open(os_block_backend *hw,
   flags = spin_lock_irqsave(&priv->lock);
   slot->abort_requested = false;
   priv->media_abort_pending = false;
+  priv->card_busy_pending = false;
+  priv->erase_seq_pending = false;
   priv->opening = true;
   priv->xfer_active = false;
   priv->xfer_launching = false;
@@ -2043,6 +2294,8 @@ fail_rollback:
   slot->info.flags &= ~(uint32_t)OS_BLOCK_FLAG_MEDIA_PRESENT;
   priv->bus_acquired = false;
   priv->opening = false;
+  priv->card_busy_pending = false;
+  priv->erase_seq_pending = false;
   slot->abort_requested = false;
   priv->media_abort_pending = false;
   spin_unlock_irqrestore(&priv->lock, flags);
@@ -2063,6 +2316,8 @@ static void sdmmc_block_close(os_block_backend *hw)
   flags = spin_lock_irqsave(&priv->lock);
   slot->abort_requested = false;
   priv->media_abort_pending = false;
+  priv->card_busy_pending = false;
+  priv->erase_seq_pending = false;
   priv->opening = false;
   slot->card_initialized = false;
   slot->info.flags &= ~(uint32_t)OS_BLOCK_FLAG_MEDIA_PRESENT;
@@ -2112,7 +2367,20 @@ static void sdmmc_block_abort(os_block_backend *hw)
     }
 }
 
+static void sdmmc_block_clear_abort(os_block_backend *hw)
+{
+  os_sdmmc_slot *slot = OS_CONTAINER_OF(hw, os_sdmmc_slot, block_hw);
+  sdmmc_sync_priv *priv = sdmmc_slot_priv(slot);
+  irqstate_t flags = spin_lock_irqsave(&priv->lock);
+
+  /* [EXP-04] Clear residual user abort while preserving async media removal */
+  slot->abort_requested = false;
+  spin_unlock_irqrestore(&priv->lock, flags);
+}
+
 static os_result sdmmc_block_probe_media(os_block_backend *hw,
+                                         bool allow_bus_xfer,
+                                         os_deadline deadline,
                                          bool *out_present,
                                          bool *out_read_only,
                                          uint32_t *out_media_gen)
@@ -2144,31 +2412,24 @@ static os_result sdmmc_block_probe_media(os_block_backend *hw,
           return res;
         }
 
-      /* [ARCH-B2-2] For removable TF/SD slots wired without a hardware CD pin,
-       * actively verify card presence via a bounded CMD13 status probe.
+      /* [ARCH-B2-2] & [EXP-01] For removable slots without an EXTI edge-IRQ
+       * (both CD-less and polled-CD slots), verify live card identity/state
+       * via CMD13 when bus traffic is allowed by the caller.
        */
       if (present &&
           was_init &&
-          slot->caps.removable &&
-          !slot->caps.has_card_detect)
+          allow_bus_xfer &&
+          sdmmc_slot_needs_cmd13_liveness(slot))
         {
-          const volatile bool no_abort = false;
-          os_deadline probe_dl = OS_DEADLINE_MS(SDMMC_RECOVERY_TIMEOUT_MS);
-          os_sdmmc_cmd cmd13;
-          os_result lres;
+          bool alive = false;
 
-          memset(&cmd13, 0, sizeof(cmd13));
-          cmd13.cmd_index = SDMMC_CMD_SEND_STATUS;
-          cmd13.resp_kind = OS_SDMMC_RESP_R1;
-          cmd13.flags = OS_SDMMC_CMD_FLAG_NONE;
-          cmd13.arg = rca_snap << 16u;
-
-          lres = slot->hc->ops->exec_cmd(slot->hc,
-                                         &cmd13,
-                                         probe_dl,
-                                         &no_abort);
-          if (lres.code != OS_OK ||
-              sdmmc_r1_current_state(cmd13.resp[0]) < SDMMC_R1_STATE_TRAN)
+          res = sdmmc_probe_card_alive_cmd13(slot, rca_snap, deadline, &alive);
+          sdmmc_block_clear_abort(&slot->block_hw);
+          if (res.code != OS_OK)
+            {
+              return res;
+            }
+          if (!alive)
             {
               present = false;
             }
@@ -2216,6 +2477,26 @@ static os_result sdmmc_block_probe_media(os_block_backend *hw,
     }
 
   return is_init ? OS_RESULT_OK : sdmmc_res(OS_NO_MEDIA);
+}
+
+static os_result sdmmc_block_query_presence(os_block_backend *hw,
+                                            bool *out_present)
+{
+  os_sdmmc_slot *slot = OS_CONTAINER_OF(hw, os_sdmmc_slot, block_hw);
+
+  if (out_present == NULL)
+    {
+      return sdmmc_res(OS_INVALID_ARGUMENT);
+    }
+
+  *out_present = false;
+  if (slot->hc == NULL || slot->hc->ops == NULL ||
+      slot->hc->ops->get_slot_signals == NULL)
+    {
+      return sdmmc_res(OS_UNAVAILABLE);
+    }
+
+  return sdmmc_read_slot_signals(slot, out_present, NULL);
 }
 
 static os_result sdmmc_block_get_info(os_block_backend *hw, os_block_info *out)
@@ -2283,6 +2564,16 @@ static os_result sdmmc_block_read(os_block_backend *hw,
     {
       sdmmc_clear_abort_flags(slot);
       return res;
+    }
+
+  if (sdmmc_is_card_busy_pending(slot))
+    {
+      res = sdmmc_wait_card_tran(slot, deadline, false);
+      if (res.code != OS_OK)
+        {
+          sdmmc_clear_abort_flags(slot);
+          return res;
+        }
     }
 
   if (fcfg->dma.rx_mode == OS_TRANSPORT_DMA)
@@ -2367,6 +2658,16 @@ static os_result sdmmc_block_write(os_block_backend *hw,
     {
       sdmmc_clear_abort_flags(slot);
       return res;
+    }
+
+  if (sdmmc_is_card_busy_pending(slot))
+    {
+      res = sdmmc_wait_card_tran(slot, deadline, false);
+      if (res.code != OS_OK)
+        {
+          sdmmc_clear_abort_flags(slot);
+          return res;
+        }
     }
 
   if (fcfg->dma.tx_mode == OS_TRANSPORT_DMA)
@@ -2482,27 +2783,88 @@ static os_result sdmmc_block_trim(os_block_backend *hw,
       return res;
     }
 
+  if (sdmmc_is_card_busy_pending(slot))
+    {
+      res = sdmmc_wait_card_tran(slot, deadline, false);
+      if (res.code != OS_OK)
+        {
+          sdmmc_clear_abort_flags(slot);
+          return res;
+        }
+    }
+  else if (sdmmc_slot_needs_cmd13_liveness(slot))
+    {
+      bool alive = false;
+
+      res = sdmmc_probe_card_alive_cmd13(slot, slot->rca, deadline, &alive);
+      if (res.code != OS_OK)
+        {
+          sdmmc_clear_abort_flags(slot);
+          return res;
+        }
+      if (!alive)
+        {
+          sdmmc_mark_card_removed(slot);
+          sdmmc_clear_abort_flags(slot);
+          return sdmmc_res(OS_MEDIA_CHANGED);
+        }
+    }
+
   first_wire = sdmmc_sector_wire_addr(slot, start_lba);
   last_wire = sdmmc_sector_wire_addr(slot, start_lba + sector_count - 1ULL);
 
-  /* Start erase block / group command (SD CMD32 / eMMC CMD35) */
-  memset(&cmd, 0, sizeof(cmd));
-  cmd.cmd_index = is_emmc
-                    ? SDMMC_CMD_ERASE_GROUP_START
-                    : SDMMC_CMD_ERASE_WR_BLK_START;
-  cmd.resp_kind = OS_SDMMC_RESP_R1;
-  cmd.flags = OS_SDMMC_CMD_FLAG_NONE;
-  cmd.arg = first_wire;
-  res = sdmmc_exec_cmd(slot, &cmd, deadline);
-  if (res.code == OS_OK)
-    {
-      res = sdmmc_decode_r1_error(cmd.resp[0], false);
-    }
-  if (res.code != OS_OK)
-    {
-      sdmmc_clear_abort_flags(slot);
-      return res;
-    }
+  /* Start erase block / group command (SD CMD32 / eMMC CMD35):
+   * Per SD Spec §4.3.5.1 & JEDEC JESD84-B51 §6.6.9, if an earlier trim was
+   * aborted/timed out after CMD32/35 before CMD38, sending CMD32/35 again
+   * raises ERASE_SEQ_ERROR (0x10000000) and resets the open sequence; retry
+   * CMD32/35 once in that exact case so back-to-back trims succeed cleanly.
+   * Defer clearing erase_seq_pending until CMD32/35 actually executes on the
+   * wire (res.code == OS_OK) so a pre-wire timeout/abort keeps it armed.
+   */
+  {
+    bool prev_erase_open = sdmmc_is_erase_seq_pending(slot);
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.cmd_index = is_emmc
+                      ? SDMMC_CMD_ERASE_GROUP_START
+                      : SDMMC_CMD_ERASE_WR_BLK_START;
+    cmd.resp_kind = OS_SDMMC_RESP_R1;
+    cmd.flags = OS_SDMMC_CMD_FLAG_NONE;
+    cmd.arg = first_wire;
+    res = sdmmc_exec_cmd(slot, &cmd, deadline);
+    if (res.code == OS_OK)
+      {
+        sdmmc_set_erase_seq_pending(slot, false);
+        if (prev_erase_open)
+          {
+            uint32_t r1_err = cmd.resp[0] & SDMMC_R1_ERROR_MASK;
+
+            if (r1_err != 0u &&
+                (r1_err & ~(SDMMC_R1_ERASE_SEQ_ERROR | SDMMC_R1_ERASE_RESET)) == 0u)
+              {
+                memset(&cmd, 0, sizeof(cmd));
+                cmd.cmd_index = is_emmc
+                                  ? SDMMC_CMD_ERASE_GROUP_START
+                                  : SDMMC_CMD_ERASE_WR_BLK_START;
+                cmd.resp_kind = OS_SDMMC_RESP_R1;
+                cmd.flags = OS_SDMMC_CMD_FLAG_NONE;
+                cmd.arg = first_wire;
+                res = sdmmc_exec_cmd(slot, &cmd, deadline);
+              }
+          }
+      }
+    if (res.code == OS_OK)
+      {
+        res = sdmmc_decode_r1_error(cmd.resp[0], false);
+      }
+    if (res.code != OS_OK)
+      {
+        res = sdmmc_recover_after_trim_error(slot, deadline, res);
+        sdmmc_clear_abort_flags(slot);
+        return res;
+      }
+    sdmmc_set_erase_seq_pending(slot, true);
+  }
 
   /* End erase block / group command (SD CMD33 / eMMC CMD36) */
   memset(&cmd, 0, sizeof(cmd));
@@ -2515,17 +2877,25 @@ static os_result sdmmc_block_trim(os_block_backend *hw,
   res = sdmmc_exec_cmd(slot, &cmd, deadline);
   if (res.code == OS_OK)
     {
+      if ((cmd.resp[0] &
+           (SDMMC_R1_ERASE_RESET | SDMMC_R1_ERASE_SEQ_ERROR)) != 0u)
+        {
+          sdmmc_set_erase_seq_pending(slot, false);
+        }
       res = sdmmc_decode_r1_error(cmd.resp[0], false);
     }
   if (res.code != OS_OK)
     {
+      res = sdmmc_recover_after_trim_error(slot, deadline, res);
       sdmmc_clear_abort_flags(slot);
       return res;
     }
 
-  /* [B2-5] Execute erase / TRIM passing caller deadline directly;
-   * eMMC is strictly gated above on slot->emmc_supports_trim (arg=1 TRIM).
+  /* [B2-5] & [EXP-03] Execute erase / TRIM passing caller deadline directly;
+   * mark card_busy_pending prior to CMD38 so an aborted/timed-out TRIM still
+   * awaits TRAN before subsequent data/erase commands.
    */
+  sdmmc_set_card_busy_pending(slot, true);
   memset(&cmd, 0, sizeof(cmd));
   cmd.cmd_index = SDMMC_CMD_ERASE;
   cmd.resp_kind = OS_SDMMC_RESP_R1B;
@@ -2534,11 +2904,20 @@ static os_result sdmmc_block_trim(os_block_backend *hw,
   res = sdmmc_exec_cmd(slot, &cmd, deadline);
   if (res.code == OS_OK)
     {
+      sdmmc_set_erase_seq_pending(slot, false);
       res = sdmmc_decode_r1_error(cmd.resp[0], false);
     }
   if (res.code == OS_OK)
     {
       res = sdmmc_wait_card_tran(slot, deadline, false);
+      if (res.code == OS_IO_ERROR && slot->block_port != NULL)
+        {
+          os_block_backend_notify_event(slot->block_port, OS_BLOCK_EV_IO_ERROR);
+        }
+    }
+  else
+    {
+      res = sdmmc_recover_after_trim_error(slot, deadline, res);
     }
 
   sdmmc_clear_abort_flags(slot);
@@ -2547,15 +2926,17 @@ static os_result sdmmc_block_trim(os_block_backend *hw,
 
 static const os_block_backend_ops k_sdmmc_block_ops =
 {
-  .open        = sdmmc_block_open,
-  .close       = sdmmc_block_close,
-  .abort       = sdmmc_block_abort,
-  .probe_media = sdmmc_block_probe_media,
-  .get_info    = sdmmc_block_get_info,
-  .read        = sdmmc_block_read,
-  .write       = sdmmc_block_write,
-  .sync        = sdmmc_block_sync,
-  .trim        = sdmmc_block_trim
+  .open           = sdmmc_block_open,
+  .close          = sdmmc_block_close,
+  .abort          = sdmmc_block_abort,
+  .clear_abort    = sdmmc_block_clear_abort,
+  .probe_media    = sdmmc_block_probe_media,
+  .query_presence = sdmmc_block_query_presence,
+  .get_info       = sdmmc_block_get_info,
+  .read           = sdmmc_block_read,
+  .write          = sdmmc_block_write,
+  .sync           = sdmmc_block_sync,
+  .trim           = sdmmc_block_trim
 };
 
 static bool sdmmc_valid_bus_width(os_sdmmc_bus_width width)
@@ -2605,8 +2986,9 @@ os_result os_sdmmc_slot_init(os_sdmmc_slot *slot,
       return sdmmc_res(OS_INVALID_ARGUMENT);
     }
 
-  if (caps->media_policy == OS_SDMMC_MEDIA_SD_ONLY &&
-      caps->max_bus_width == OS_SDMMC_BUS_WIDTH_8B)
+  if ((caps->media_policy == OS_SDMMC_MEDIA_SD_ONLY &&
+       caps->max_bus_width == OS_SDMMC_BUS_WIDTH_8B) ||
+      (caps->has_card_detect_irq && !caps->has_card_detect))
     {
       return sdmmc_res(OS_CONFIG_CONFLICT);
     }
@@ -2739,6 +3121,8 @@ void os_sdmmc_hc_notify_card_detect(os_sdmmc_slot *slot, bool inserted)
   os_sdmmc_hc_backend *hc;
   os_block_port *port;
   bool wake_xfer = false;
+  uint32_t next_gen;
+  uint32_t keep_flags;
   uint32_t event;
   irqstate_t flags;
 
@@ -2749,7 +3133,7 @@ void os_sdmmc_hc_notify_card_detect(os_sdmmc_slot *slot, bool inserted)
 
   priv = sdmmc_slot_priv(slot);
   flags = spin_lock_irqsave(&priv->lock);
-  if (!slot->caps.has_card_detect)
+  if (!slot->caps.has_card_detect || !slot->caps.has_card_detect_irq)
     {
       spin_unlock_irqrestore(&priv->lock, flags);
       return;
@@ -2757,10 +3141,17 @@ void os_sdmmc_hc_notify_card_detect(os_sdmmc_slot *slot, bool inserted)
 
   hc = slot->hc;
   port = slot->block_port;
+  next_gen = sdmmc_next_media_gen(slot->info.media_generation);
+  keep_flags = slot->info.flags & (uint32_t)OS_BLOCK_FLAG_REMOVABLE;
+
+  priv->csd_write_protect = false;
+  priv->card_busy_pending = false;
+  priv->erase_seq_pending = false;
   slot->card_initialized = false;
-  slot->info.flags &= ~(uint32_t)OS_BLOCK_FLAG_MEDIA_PRESENT;
-  slot->info.media_generation =
-    sdmmc_next_media_gen(slot->info.media_generation);
+  memset(&slot->info, 0, sizeof(slot->info));
+  slot->info.sector_bytes = OS_SDMMC_SECTOR_BYTES;
+  slot->info.flags = keep_flags;
+  slot->info.media_generation = next_gen;
   slot->abort_requested = true;
   priv->media_abort_pending = true;
 

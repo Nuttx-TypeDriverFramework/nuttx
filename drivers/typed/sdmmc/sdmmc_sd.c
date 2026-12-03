@@ -121,6 +121,10 @@ os_result sdmmc_init_sd(os_sdmmc_slot *slot,
     }
   else if (res.code == OS_TIMEOUT)
     {
+      /* [EXP-10] Real SD v1.x silicon sets latched ILLEGAL_COMMAND on CMD8;
+       * re-issue CMD0 so the subsequent CMD55 sees clean R1 without bit 22.
+       */
+      OS_TRY(sdmmc_cmd_go_idle(slot, deadline));
       sd_v2 = false;
     }
   else
@@ -241,13 +245,16 @@ os_result sdmmc_init_sd(os_sdmmc_slot *slot,
   /* 7. CMD7: SELECT_CARD (R1b) + wait_busy */
   OS_TRY(sdmmc_cmd_select_card(slot, deadline));
 
-  /* 8. Switch bus to 25 MHz Default Speed (1-bit, power_save=true) */
+  /* 8. Switch bus to 25 MHz Default Speed (1-bit, power_save=false so
+   *    SDMMC_CK runs continuously for post-CMD6 8-clock & DAT0 busy release;
+   *    idle power gating is handled by release_bus_hw on session close).
+   */
   ds_hz = fcfg->max_hz < SDMMC_SD_DS_HZ ? fcfg->max_hz : SDMMC_SD_DS_HZ;
   memset(&bcfg, 0, sizeof(bcfg));
   bcfg.target_hz = ds_hz;
   bcfg.width = OS_SDMMC_BUS_WIDTH_1B;
   bcfg.timing = OS_SDMMC_TIMING_DS;
-  bcfg.power_save = true;
+  bcfg.power_save = false;
   bcfg.open_drain_cmd = false;
   OS_TRY(slot->hc->ops->set_bus(slot->hc, &bcfg, &actual_hz));
   slot->info.bus_hz = actual_hz != 0u ? actual_hz : ds_hz;
@@ -300,8 +307,8 @@ os_result sdmmc_init_sd(os_sdmmc_slot *slot,
       slot->info.bus_width = 4u;
     }
 
-  /* 12. 50 MHz High-Speed switch: CMD6 Mode 0 Check + Mode 1 Switch (64B) */
-  if (fcfg->max_hz >= SDMMC_SD_HS_HZ && sd_spec >= 1u)
+  /* 12. High-Speed switch (> 25 MHz): CMD6 Mode 0 Check + Mode 1 Switch (64B) */
+  if (fcfg->max_hz > SDMMC_SD_DS_HZ && sd_spec >= 1u)
     {
       memset(&cmd, 0, sizeof(cmd));
       cmd.cmd_index = SDMMC_CMD_SWITCH;
@@ -349,6 +356,15 @@ os_result sdmmc_init_sd(os_sdmmc_slot *slot,
                        ? sdmmc_abort_status(slot)
                        : sdmmc_norm_res(res);
             }
+
+          /* [EXP-02] SD Physical Spec §4.3.10.4 requires >= 8 continuous clocks
+           * (320 ns at 25 MHz) after the CMD6 status block / busy end before
+           * switching host clock frequency. With power_save=false, sleeping
+           * >= 5 us guarantees >= 125 clocks at 25 MHz on fast Cortex-M7 cores.
+           */
+          OS_TRY(sdmmc_check_deadline(slot, deadline));
+          sdmmc_sleep_bounded_us(deadline, 5u);
+          OS_TRY(sdmmc_check_deadline(slot, deadline));
 
           bcfg.target_hz = hs_hz;
           bcfg.timing = OS_SDMMC_TIMING_HS;

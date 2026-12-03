@@ -531,10 +531,14 @@ public abstract class UartNodeBase : IDeviceNode, IDmaTransportNode
     protected virtual uint TxDmaMaxStepBytes => 0;
     protected virtual uint RxDmaMaxStepBytes => 0;
 
+    private StorageRequest? lastValidatedStorage;
+
     private StorageRequest? RxRingStorage =>
         EffectiveRxRingBytes > 0u
             ? (rxRingStorage ??= new StorageRequest($"{Name}_rx_ring", EffectiveRxRingBytes, UartRx.CacheLineBytes, RxRingMemoryDomain))
             : null;
+
+    internal StorageRequest? PrimaryValidatedStorage => lastValidatedStorage;
 
     public FamilyDmaCaps DmaCaps
     {
@@ -576,12 +580,9 @@ public abstract class UartNodeBase : IDeviceNode, IDmaTransportNode
     public virtual void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
+        lastValidatedStorage = null;
 
-        if (!IsValidCIdentifier(Name))
-        {
-            ctx.Error(Source, "OSCFG_TOPOLOGY",
-                $"UART device name '{Name}' must be a valid C identifier fragment.");
-        }
+        FamilyDmaValidation.ValidateStandaloneDeviceName(ctx, Source, Name);
 
         if (Line.Baudrate == 0)
         {
@@ -718,15 +719,25 @@ public abstract class UartNodeBase : IDeviceNode, IDmaTransportNode
                     FamilyDmaValidation.ValidateDirectionMaster(ctx, Source, devLabel, "RX", Driver, MemoryWindows, rxMid, RxDmaAlignBytes);
                     if (EffectiveRxRingBytes > 0u && rxMid < 64u)
                     {
+                        lastValidatedStorage = RxRingStorage;
                         FamilyDmaValidation.ValidateBufferPoolReachability(
-                            ctx, Source, devLabel, "RX ring", Chip, MemoryWindows, RxRingMemoryDomain, 1UL << (int)rxMid, $"RX DMA master ID {rxMid}");
+                            ctx, Source, devLabel, "RX ring", Chip, MemoryWindows, RxRingMemoryDomain, 1UL << (int)rxMid, $"RX DMA master ID {rxMid}", EffectiveRxRingBytes);
                     }
                 }
             }
-            else if (RxDmaMasterId is not null)
+            else
             {
-                ctx.Error(Source, "OSCFG_CONFIG_MISSING",
-                    $"UART '{Name}' RX uses TransportMode.{RxTransport} and must not bind an RX DMA channel.");
+                if (RxDmaMasterId is not null)
+                {
+                    ctx.Error(Source, "OSCFG_CONFIG_MISSING",
+                        $"UART '{Name}' RX uses TransportMode.{RxTransport} and must not bind an RX DMA channel.");
+                }
+                if (EffectiveRxRingBytes > 0u)
+                {
+                    lastValidatedStorage = RxRingStorage;
+                    FamilyDmaValidation.ValidateBufferPoolReachability(
+                        ctx, Source, $"UART '{Name}'", "RX ring", Chip, MemoryWindows, RxRingMemoryDomain, 0UL, "CPU", EffectiveRxRingBytes);
+                }
             }
         }
 
@@ -770,18 +781,4 @@ public abstract class UartNodeBase : IDeviceNode, IDmaTransportNode
         UartRxDelimiter.CrLf => new CIdent("OS_UART_DELIMITER_CRLF", "<nuttx/typed/backend/uart.h>", 3UL, CIntKind.U32),
         _ => new CIdent("OS_UART_DELIMITER_NONE", "<nuttx/typed/backend/uart.h>", 0UL, CIntKind.U32)
     };
-
-    private static bool IsValidCIdentifier(string? name)
-    {
-        if (string.IsNullOrEmpty(name))
-            return false;
-        if (!(char.IsAsciiLetter(name[0]) || name[0] == '_'))
-            return false;
-        for (int i = 1; i < name.Length; i++)
-        {
-            if (!(char.IsAsciiLetterOrDigit(name[i]) || name[i] == '_'))
-                return false;
-        }
-        return true;
-    }
 }

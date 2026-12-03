@@ -1,3 +1,11 @@
 config OS_BLOCK
 	bool
 	default n
+
+config OS_BLOCK_AUTOMOUNT
+	bool "Event-driven block device auto-mount service"
+	depends on OS_BLOCK && !DISABLE_MOUNTPOINT
+	default n
+	help
+	  Automatically mount and unmount removable VFS-exported block
+	  devices on interrupt-driven media hot-plug events.
