@@ -609,7 +609,9 @@ static bool host_drain_control_in(mock_udc *u,
       os_usb_udc_on_ep_in_done(u->port, os_usb_ep_addr_in(0u), n);
     }
 
-  if (u->ep0_out_armed && u->ep0_out_max == 0u)
+  if (u->ep0_out_armed &&
+      (u->use_dma ? (u->ep0_out_max == OS_USB_EP0_MPS)
+                  : (u->ep0_out_max == 0u)))
     {
       u->ep0_out_armed = false;
       os_usb_udc_on_ep_out_done(u->port, os_usb_ep_addr_out(0u), 0u);
@@ -1859,6 +1861,292 @@ static int test_concurrent_unwatch_quiesce(void)
   return 0;
 }
 
+/* =========================================================================
+ * Test 5: DMA Back-to-Back SETUP (setup_dma_buf + 8/16) & DATA_OUT Preempted
+ *         SETUP (ep0_buf) Cache Invalidation and Slot Selection
+ * ========================================================================= */
+
+static int test_dma_b2b_and_preempted_setup(void)
+{
+  const os_usb_dev_alias k_alias = { "usb_main", false };
+  os_usb_dev dev = OS_USB_DEV_INVALID;
+  uint8_t stale_pkt[8] = { 0x00u, OS_USB_REQ_SET_ADDRESS, 3u, 0u, 0u, 0u, 0u, 0u };
+  uint8_t b2b2_pkt[8]  = { 0x00u, OS_USB_REQ_SET_ADDRESS, 11u, 0u, 0u, 0u, 0u, 0u };
+  uint8_t b2b3_pkt[8]  = { 0x00u, OS_USB_REQ_SET_ADDRESS, 15u, 0u, 0u, 0u, 0u, 0u };
+  uint8_t preempt_pkt[8] = { 0x00u, OS_USB_REQ_SET_ADDRESS, 19u, 0u, 0u, 0u, 0u, 0u };
+  uint8_t *setup_bus;
+  uint8_t *ep0_bus;
+
+  TEST_CHECK(boot_mock_usb_platform(true, true).code == OS_OK);
+  TEST_CHECK(os_usb_dev_register_function(g_udc.port, &g_fn.base).code == OS_OK);
+  TEST_CHECK(os_usb_dev_open(&k_alias, &dev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_connect(dev).code == OS_OK);
+  os_usb_udc_on_reset(g_udc.port, OS_USB_SPEED_HIGH);
+
+  /* 5a. Back-to-Back SETUP #2 at setup_dma_buf + 8:
+   * Poison CPU cache for all 32B of setup_dma_buf, write stale SETUP #1 at
+   * offset 0 and active SETUP #2 (SET_ADDRESS=11) at offset 8 in bus RAM.
+   */
+  TEST_CHECK(g_udc.port->setup_dma_active);
+  setup_bus = resolve_bus_ptr(g_udc.last_setup_dma_addr);
+  memset(g_fcfg.setup_dma_buf, 0xCC, 32u);
+  memcpy(setup_bus + 0u, stale_pkt, 8u);
+  memcpy(setup_bus + 8u, b2b2_pkt, 8u);
+  g_udc.ep0_stall_events = 0u;
+
+  os_usb_udc_on_setup(g_udc.port,
+                      (const uint8_t *)(g_udc.last_setup_dma_addr + 8u));
+  TEST_CHECK(g_udc.ep0_stall_events == 0u);
+  TEST_CHECK(g_udc.hw_address == 11u);
+  TEST_CHECK(g_udc.ep0_in_armed && g_udc.ep0_in_len == 0u);
+  g_udc.ep0_in_armed = false;
+  os_usb_udc_on_ep_in_done(g_udc.port, os_usb_ep_addr_in(0u), 0u);
+
+  /* 5b. Back-to-Back SETUP #3 at setup_dma_buf + 16 (SET_ADDRESS=15) */
+  TEST_CHECK(g_udc.port->setup_dma_active);
+  setup_bus = resolve_bus_ptr(g_udc.last_setup_dma_addr);
+  memset(g_fcfg.setup_dma_buf, 0xBB, 32u);
+  memcpy(setup_bus + 0u, stale_pkt, 8u);
+  memcpy(setup_bus + 16u, b2b3_pkt, 8u);
+  g_udc.ep0_stall_events = 0u;
+
+  os_usb_udc_on_setup(g_udc.port,
+                      (const uint8_t *)(g_udc.last_setup_dma_addr + 16u));
+  TEST_CHECK(g_udc.ep0_stall_events == 0u);
+  TEST_CHECK(g_udc.hw_address == 15u);
+  TEST_CHECK(g_udc.ep0_in_armed && g_udc.ep0_in_len == 0u);
+  g_udc.ep0_in_armed = false;
+  os_usb_udc_on_ep_in_done(g_udc.port, os_usb_ep_addr_in(0u), 0u);
+
+  /* 5c. Misaligned hint (setup_dma_addr + 4) safely falls back to setup_dma_buf + 0 */
+  TEST_CHECK(g_udc.port->setup_dma_active);
+  setup_bus = resolve_bus_ptr(g_udc.last_setup_dma_addr);
+  memset(g_fcfg.setup_dma_buf, 0xAA, 32u);
+  memcpy(setup_bus + 0u, stale_pkt, 8u);
+  os_usb_udc_on_setup(g_udc.port,
+                      (const uint8_t *)(g_udc.last_setup_dma_addr + 4u));
+  TEST_CHECK(g_udc.ep0_stall_events == 0u);
+  TEST_CHECK(g_udc.hw_address == 3u);
+  TEST_CHECK(g_udc.ep0_in_armed && g_udc.ep0_in_len == 0u);
+  g_udc.ep0_in_armed = false;
+  os_usb_udc_on_ep_in_done(g_udc.port, os_usb_ep_addr_in(0u), 0u);
+
+  /* 5d. Host preempts active EP0 DATA_OUT with a new SETUP placed in ep0_buf:
+   * First configure the device and start a Class Control-OUT (SET_LINE_CODING, 7B)
+   * so ep0_stage == DATA_OUT and port->ep_out_dma[0] is active pointing at ep0_buf.
+   */
+  TEST_CHECK(host_control_nodata(&g_udc, 0x00u, OS_USB_REQ_SET_CONFIGURATION, 1u, 0u));
+  host_send_setup(&g_udc, 0x21u, 0x20u, 0u, 0u, 7u);
+  TEST_CHECK(g_udc.ep0_stall_events == 0u);
+  TEST_CHECK(g_udc.ep0_out_armed && g_udc.port->ep_out_dma[0].v != 0u);
+
+  /* Hardware DMA writes preempting SETUP (SET_ADDRESS=19) into bus RAM backing
+   * ep0_buf while CPU cache still holds poisoned 0xDD bytes.
+   */
+  ep0_bus = resolve_bus_ptr(g_udc.ep0_out_dma_addr);
+  memset(g_fcfg.ep0_buf, 0xDD, 64u);
+  memcpy(ep0_bus, preempt_pkt, 8u);
+
+  os_usb_udc_on_setup(g_udc.port, (const uint8_t *)g_udc.ep0_out_dma_addr);
+  TEST_CHECK(g_udc.ep0_stall_events == 0u);
+  TEST_CHECK(g_udc.port->ep_out_dma[0].v == 0u);
+  TEST_CHECK(g_udc.hw_address == 19u);
+  TEST_CHECK(g_udc.ep0_in_armed && g_udc.ep0_in_len == 0u);
+  g_udc.ep0_in_armed = false;
+  os_usb_udc_on_ep_in_done(g_udc.port, os_usb_ep_addr_in(0u), 0u);
+
+  TEST_CHECK(os_usb_dev_disconnect(dev).code == OS_OK);
+  TEST_CHECK(g_udc.port->setup_dma_map.v == 0u);
+  TEST_CHECK(g_udc.port->ep_out_dma[0].v == 0u);
+  TEST_CHECK(os_usb_dev_close(dev).code == OS_OK);
+  /* Re-applying topology proves zero leaked DMA mappings or bounce blocks */
+  TEST_CHECK(os_dma_set_memory_topology(&g_sim_topo).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+/* =========================================================================
+ * Test 6: DMA STATUS_OUT (64B ep0_buf) Normal ZLP & Preemptive SETUP
+ * ========================================================================= */
+
+static int test_dma_status_out_zlp_and_preempted_setup(void)
+{
+  const os_usb_dev_alias k_alias = { "usb_main", false };
+  os_usb_dev dev = OS_USB_DEV_INVALID;
+  uint8_t stale_setup[8]   = { 0x00u, OS_USB_REQ_SET_ADDRESS, 5u, 0u, 0u, 0u, 0u, 0u };
+  uint8_t preempt_setup[8] = { 0x00u, OS_USB_REQ_SET_ADDRESS, 27u, 0u, 0u, 0u, 0u, 0u };
+  uint32_t arm_before;
+  uint8_t *setup_bus;
+  uint8_t *ep0_bus;
+
+  TEST_CHECK(boot_mock_usb_platform(true, true).code == OS_OK);
+  TEST_CHECK(os_usb_dev_register_function(g_udc.port, &g_fn.base).code == OS_OK);
+  TEST_CHECK(os_usb_dev_open(&k_alias, &dev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_connect(dev).code == OS_OK);
+  os_usb_udc_on_reset(g_udc.port, OS_USB_SPEED_HIGH);
+
+  /* 6a. Normal STATUS_OUT ZLP in DMA mode:
+   * Control-IN (GET_DESCRIPTOR DEVICE, 18B) completes DATA_IN -> enters
+   * OS_USB_EP0_STATUS_OUT with setup_dma released and ep_out_dma[0] armed on
+   * 64B ep0_buf. Receiving ZLP (xferred == 0) returns to IDLE and rearms SETUP.
+   */
+  host_send_setup(&g_udc, 0x80u, OS_USB_REQ_GET_DESCRIPTOR,
+                  (uint16_t)(OS_USB_DESC_DEVICE << 8), 0u, 18u);
+  TEST_CHECK(g_udc.ep0_stall_events == 0u);
+  TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_DATA_IN);
+  TEST_CHECK(g_udc.port->setup_dma_active);
+  TEST_CHECK(g_udc.ep0_in_armed && g_udc.ep0_in_len == 18u);
+
+  g_udc.ep0_in_armed = false;
+  os_usb_udc_on_ep_in_done(g_udc.port, os_usb_ep_addr_in(0u), 18u);
+
+  TEST_CHECK(g_udc.ep0_stall_events == 0u);
+  TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_STATUS_OUT);
+  TEST_CHECK(!g_udc.port->setup_dma_active);
+  TEST_CHECK(g_udc.port->setup_dma_map.v == 0u);
+  TEST_CHECK(g_udc.ep0_out_armed && g_udc.ep0_out_max == OS_USB_EP0_MPS);
+  TEST_CHECK(g_udc.port->ep_out_dma[0].v != 0u);
+  TEST_CHECK(g_udc.ep0_out_dma_addr ==
+             (uintptr_t)g_fcfg.ep0_buf + AXI_DMA_OFFSET);
+
+  arm_before = g_udc.arm_setup_calls;
+  g_udc.ep0_out_armed = false;
+  os_usb_udc_on_ep_out_done(g_udc.port, os_usb_ep_addr_out(0u), 0u);
+
+  TEST_CHECK(g_udc.ep0_stall_events == 0u);
+  TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_IDLE);
+  TEST_CHECK(g_udc.port->ep_out_dma[0].v == 0u);
+  TEST_CHECK(g_udc.port->setup_dma_active);
+  TEST_CHECK(g_udc.port->setup_dma_map.v != 0u);
+  TEST_CHECK(g_udc.arm_setup_calls == arm_before + 1u);
+
+  /* 6b. Host preempts OS_USB_EP0_STATUS_OUT with a new SETUP written into
+   * ep0_buf by DMA. Plant a recognizable stale SETUP (SET_ADDRESS=5) in
+   * setup_dma_buf (both CPU and bus RAM) to prove it is NEVER replayed!
+   */
+  host_send_setup(&g_udc, 0x80u, OS_USB_REQ_GET_DESCRIPTOR,
+                  (uint16_t)(OS_USB_DESC_DEVICE << 8), 0u, 18u);
+  TEST_CHECK(g_udc.ep0_stall_events == 0u);
+  TEST_CHECK(g_udc.ep0_in_armed && g_udc.ep0_in_len == 18u);
+  g_udc.ep0_in_armed = false;
+  os_usb_udc_on_ep_in_done(g_udc.port, os_usb_ep_addr_in(0u), 18u);
+
+  TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_STATUS_OUT);
+  TEST_CHECK(!g_udc.port->setup_dma_active);
+  TEST_CHECK(g_udc.ep0_out_armed && g_udc.ep0_out_max == OS_USB_EP0_MPS);
+  TEST_CHECK(g_udc.port->ep_out_dma[0].v != 0u);
+
+  /* Plant stale SETUP in setup_dma_buf; poison ep0_buf CPU cache with 0xEE;
+   * write new SETUP (SET_ADDRESS=27) into bus RAM backing ep0_buf.
+   */
+  setup_bus = resolve_bus_ptr((uintptr_t)g_fcfg.setup_dma_buf + AXI_DMA_OFFSET);
+  memcpy(g_fcfg.setup_dma_buf, stale_setup, 8u);
+  memcpy(setup_bus, stale_setup, 8u);
+
+  ep0_bus = resolve_bus_ptr(g_udc.ep0_out_dma_addr);
+  memset(g_fcfg.ep0_buf, 0xEE, OS_USB_EP0_MPS);
+  memcpy(ep0_bus, preempt_setup, 8u);
+  g_udc.ep0_stall_events = 0u;
+
+  os_usb_udc_on_setup(g_udc.port, (const uint8_t *)g_udc.ep0_out_dma_addr);
+
+  TEST_CHECK(g_udc.ep0_stall_events == 0u);
+  TEST_CHECK(g_udc.port->ep_out_dma[0].v == 0u);
+  TEST_CHECK(g_udc.hw_address == 27u);
+  TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_STATUS_IN);
+  TEST_CHECK(g_udc.ep0_in_armed && g_udc.ep0_in_len == 0u);
+  TEST_CHECK(g_udc.port->setup_dma_active);
+
+  g_udc.ep0_in_armed = false;
+  os_usb_udc_on_ep_in_done(g_udc.port, os_usb_ep_addr_in(0u), 0u);
+  TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_IDLE);
+
+  TEST_CHECK(os_usb_dev_disconnect(dev).code == OS_OK);
+  TEST_CHECK(g_udc.port->setup_dma_map.v == 0u);
+  TEST_CHECK(g_udc.port->ep_out_dma[0].v == 0u);
+  TEST_CHECK(os_usb_dev_close(dev).code == OS_OK);
+  /* Re-applying topology proves zero leaked DMA mappings or bounce blocks */
+  TEST_CHECK(os_dma_set_memory_topology(&g_sim_topo).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+/* =========================================================================
+ * Test 7: DMA STATUS_IN Completion Must Not Double-Call ep0_arm_setup()
+ * ========================================================================= */
+
+static int test_dma_status_in_no_double_arm_setup(void)
+{
+  const os_usb_dev_alias k_alias = { "usb_main", false };
+  os_usb_dev dev = OS_USB_DEV_INVALID;
+  uint32_t arm_before;
+  os_dma_mapping map_before;
+
+  TEST_CHECK(boot_mock_usb_platform(true, true).code == OS_OK);
+  TEST_CHECK(os_usb_dev_register_function(g_udc.port, &g_fn.base).code == OS_OK);
+  TEST_CHECK(os_usb_dev_open(&k_alias, &dev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_connect(dev).code == OS_OK);
+  os_usb_udc_on_reset(g_udc.port, OS_USB_SPEED_HIGH);
+
+  /* 7a. Control-No-Data (SET_ADDRESS=33) enters STATUS_IN and rearms SETUP once;
+   * completing STATUS_IN XFRC must NOT invoke ep0_arm_setup() a second time.
+   */
+  host_send_setup(&g_udc, 0x00u, OS_USB_REQ_SET_ADDRESS, 33u, 0u, 0u);
+  TEST_CHECK(g_udc.ep0_stall_events == 0u);
+  TEST_CHECK(g_udc.hw_address == 33u);
+  TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_STATUS_IN);
+  TEST_CHECK(g_udc.port->setup_dma_active);
+  TEST_CHECK(g_udc.port->setup_dma_map.v != 0u);
+  TEST_CHECK(g_udc.ep0_in_armed && g_udc.ep0_in_len == 0u);
+
+  arm_before = g_udc.arm_setup_calls;
+  map_before = g_udc.port->setup_dma_map;
+
+  g_udc.ep0_in_armed = false;
+  os_usb_udc_on_ep_in_done(g_udc.port, os_usb_ep_addr_in(0u), 0u);
+
+  TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_IDLE);
+  TEST_CHECK(g_udc.arm_setup_calls == arm_before);
+  TEST_CHECK(g_udc.port->setup_dma_active);
+  TEST_CHECK(g_udc.port->setup_dma_map.v == map_before.v);
+
+  /* 7b. Control-OUT (SET_LINE_CODING, 7B) enters STATUS_IN after DATA_OUT and
+   * rearms SETUP once; completing STATUS_IN XFRC must NOT double-call arm_setup.
+   */
+  TEST_CHECK(host_control_nodata(&g_udc, 0x00u, OS_USB_REQ_SET_CONFIGURATION, 1u, 0u));
+  host_send_setup(&g_udc, 0x21u, 0x20u, 0u, 0u, 7u);
+  TEST_CHECK(g_udc.ep0_out_armed && g_udc.ep0_out_max == OS_USB_EP0_MPS);
+  {
+    const uint8_t lc_in[7] = { 0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08 };
+    uint8_t *dst = resolve_bus_ptr(g_udc.ep0_out_dma_addr);
+    memcpy(dst, lc_in, 7u);
+  }
+  g_udc.ep0_out_armed = false;
+  os_usb_udc_on_ep_out_done(g_udc.port, os_usb_ep_addr_out(0u), 7u);
+
+  TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_STATUS_IN);
+  TEST_CHECK(g_udc.port->setup_dma_active);
+  TEST_CHECK(g_udc.ep0_in_armed && g_udc.ep0_in_len == 0u);
+
+  arm_before = g_udc.arm_setup_calls;
+  map_before = g_udc.port->setup_dma_map;
+
+  g_udc.ep0_in_armed = false;
+  os_usb_udc_on_ep_in_done(g_udc.port, os_usb_ep_addr_in(0u), 0u);
+
+  TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_IDLE);
+  TEST_CHECK(g_udc.arm_setup_calls == arm_before);
+  TEST_CHECK(g_udc.port->setup_dma_active);
+  TEST_CHECK(g_udc.port->setup_dma_map.v == map_before.v);
+
+  TEST_CHECK(os_usb_dev_disconnect(dev).code == OS_OK);
+  TEST_CHECK(g_udc.port->setup_dma_map.v == 0u);
+  TEST_CHECK(os_usb_dev_close(dev).code == OS_OK);
+  TEST_CHECK(os_dma_set_memory_topology(&g_sim_topo).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
 int main(void)
 {
   if (test_gate6_validation() != 0)
@@ -1887,6 +2175,21 @@ int main(void)
     }
 
   if (test_concurrent_unwatch_quiesce() != 0)
+    {
+      return 1;
+    }
+
+  if (test_dma_b2b_and_preempted_setup() != 0)
+    {
+      return 1;
+    }
+
+  if (test_dma_status_out_zlp_and_preempted_setup() != 0)
+    {
+      return 1;
+    }
+
+  if (test_dma_status_in_no_double_arm_setup() != 0)
     {
       return 1;
     }

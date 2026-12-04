@@ -283,17 +283,35 @@ static void TestStm32H7UsbDevFsNodeAndConflicts(PartSelection chip)
         ];
     }), "OSCFG_CLOCK_CONFLICT");
 
-    // Negative: FS with TransportMode.Dma rejected
-    ExpectProfileError("FS with TransportMode.Dma", new H7UsbTestBoard(chip, clk, () =>
+    // Positive: Embedded FS with TransportMode.Dma is supported on USB1_OTG_HS (internal DMA Master 9)
     {
-        var usb0 = Stm32H7UsbDev.CreateFs("usb0", chip, clk, chip.USB1_OTG_HS, chip.PA11, chip.PA12, id, transport: TransportMode.Dma);
-        return
-        [
-            Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw()),
-            usb0,
-            new StubH7UsbBulkChild("bulk0", usb0, "Bulk", null)
-        ];
-    }), "OSCFG_CONFIG_MISSING");
+        var fsDmaBoard = new H7UsbTestBoard(chip, clk, () =>
+        {
+            var usb0 = Stm32H7UsbDev.CreateFs("usb0", chip, clk, chip.USB1_OTG_HS, chip.PA11, chip.PA12, id, transport: TransportMode.Dma);
+            return
+            [
+                Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw()),
+                usb0,
+                new StubH7UsbBulkChild("bulk0", usb0, "Bulk", null)
+            ];
+        });
+        var fsDmaProfile = HardwareProfile.From(fsDmaBoard, mainSourceFile: "board_fs_dma.cs");
+        fsDmaProfile.Validate();
+        Assert(fsDmaProfile.RequiresDma, "FS DMA board must set HardwareProfile.RequiresDma.");
+
+        var compiledFsDma = fsDmaProfile.MainPlatform.Devices.OfType<Stm32H7UsbDevNode>().Single();
+        var hwCfg = (CStruct)compiledFsDma.HwConfig;
+        Assert(((CBool)hwCfg.Fields.Single(f => f.Name == "dma_enable").Value).Value,
+            "FS DMA HwConfig must emit dma_enable = true.");
+        Assert(compiledFsDma.DmaCaps.TxMasterId == 9 && compiledFsDma.DmaCaps.RxMasterId == 9,
+            "FS DMA DmaCaps must emit dma_master_id = 9.");
+
+        byte[] fsDmaFp = FirmwareFingerprintEmitter.ComputeBytes(fsDmaProfile);
+        byte[] fsDmaDtb = PlatformDtbWriter.Write(fsDmaProfile.MainPlatform, fsDmaFp);
+        string fsDmaFwC = TypedFirmwareEmitter.Emit(fsDmaProfile, fsDmaDtb, fsDmaFp);
+        Assert(fsDmaFwC.Contains("stm32h7_usb_device_driver", StringComparison.Ordinal),
+            "FS DMA typed_firmware.c must reference stm32h7_usb_device_driver.");
+    }
 
     // Negative: Pin conflict between UART4 (PA11/PA12) and USB FS (PA11/PA12)
     ExpectProfileError("FS PA11/PA12 pin conflict", new H7UsbTestBoard(chip, clk, () =>
@@ -393,6 +411,24 @@ static void TestStm32H7UsbDevUlpiHsNodeAndDualRcc(PartSelection chip)
     Assert(fwC.Contains("USB_OTG_ULPI_PHY", StringComparison.Ordinal) &&
            fwC.Contains("USBD_HS_SPEED", StringComparison.Ordinal),
         "typed_firmware.c must check USB_OTG_ULPI_PHY and USBD_HS_SPEED.");
+
+    // Negative: ULPI HS with TransportMode.Irq rejected
+    ExpectProfileError("ULPI HS with TransportMode.Irq", new H7UsbTestBoard(chip, clkNone, () =>
+    {
+        var usb0 = Stm32H7UsbDev.CreateUlpiHs(
+            "usb0", chip, clkNone, chip.USB1_OTG_HS,
+            ck: chip.PA5, stp: chip.PC0, dir: chip.PC2_C, nxt: chip.PC3_C,
+            d0: chip.PA3, d1: chip.PB0, d2: chip.PB1, d3: chip.PB10,
+            d4: chip.PB11, d5: chip.PB12, d6: chip.PB13, d7: chip.PB5,
+            identity: id,
+            transport: TransportMode.Irq);
+        return
+        [
+            Stm32H7Uart.Create("uart0", chip, clkNone, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw()),
+            usb0,
+            new StubH7UsbBulkChild("bulk0", usb0, "ICS HS WinUSB", null)
+        ];
+    }), "OSCFG_CONFIG_MISSING");
 }
 
 static void TestDuplicateControllerConflictKey(PartSelection chip)
@@ -409,7 +445,7 @@ static void TestDuplicateControllerConflictKey(PartSelection chip)
             ck: chip.PA5, stp: chip.PC0, dir: chip.PC2_C, nxt: chip.PC3_C,
             d0: chip.PA3, d1: chip.PB0, d2: chip.PB1, d3: chip.PB10,
             d4: chip.PB11, d5: chip.PB12, d6: chip.PB13, d7: chip.PB5,
-            identity: id, transport: TransportMode.Irq);
+            identity: id, transport: TransportMode.Dma);
         return
         [
             Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw()),
@@ -697,7 +733,7 @@ sealed class H7UsbGate1MainBoard : BoardDefinition
     {
         get
         {
-            var usb0 = Stm32H7UsbDev.CreateFs("usb0", H723, Clk, H723.USB1_OTG_HS, H723.PA11, H723.PA12, Id);
+            var usb0 = Stm32H7UsbDev.CreateFs("usb0", H723, Clk, H723.USB1_OTG_HS, H723.PA11, H723.PA12, Id, transport: TransportMode.Dma);
             return
             [
                 Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw()),
@@ -730,7 +766,7 @@ sealed class H7UsbGate1UlpiDerivedBoard : DerivedBoard<H7UsbGate1MainBoard>
                 d0: h723.PA3, d1: h723.PB0, d2: h723.PB1, d3: h723.PB10,
                 d4: h723.PB11, d5: h723.PB12, d6: h723.PB13, d7: h723.PB5,
                 identity: Id,
-                transport: TransportMode.Irq);
+                transport: TransportMode.Dma);
             return
             [
                 Base.Device("uart0"),

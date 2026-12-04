@@ -66,7 +66,18 @@ static void ep0_arm_status_out(os_usb_dev_port *port)
   os_result res;
 
   port->ep0_stage = OS_USB_EP0_STATUS_OUT;
-  res = os_usb_dev_ep_rx(port, os_usb_ep_addr_out(0u), NULL, 0u);
+  if (port->use_dma)
+    {
+      usb_dev_release_setup_dma(port);
+      res = os_usb_dev_ep_rx(port,
+                             os_usb_ep_addr_out(0u),
+                             port->config.ep0_buf,
+                             OS_USB_EP0_MPS);
+    }
+  else
+    {
+      res = os_usb_dev_ep_rx(port, os_usb_ep_addr_out(0u), NULL, 0u);
+    }
   if (res.code != OS_OK)
     {
       ep0_stall(port);
@@ -902,7 +913,14 @@ void usb_ep0_on_in_done(os_usb_dev_port *port, uint32_t xferred)
 {
   if (port->ep0_stage == OS_USB_EP0_STATUS_IN)
     {
-      ep0_return_to_idle(port);
+      if (port->use_dma && port->setup_dma_active)
+        {
+          usb_ep0_reset(port);
+        }
+      else
+        {
+          ep0_return_to_idle(port);
+        }
       return;
     }
 

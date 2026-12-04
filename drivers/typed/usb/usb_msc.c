@@ -24,7 +24,7 @@
 #endif
 
 #define OS_USB_MSC_SECTOR_BYTES        512u
-#define OS_USB_MSC_DEFAULT_SVC_PRIO    100
+#define OS_USB_MSC_DEFAULT_SVC_PRIO    120
 #define OS_USB_MSC_DEFAULT_SVC_STACK   4096u
 #define OS_USB_MSC_IO_TIMEOUT_MS       5000u
 
@@ -1570,13 +1570,12 @@ static const os_usb_function_ops g_usb_msc_fn_ops =
  * BOT Blocking Data-Stage & CSW Primitives
  * ========================================================================= */
 
-static os_result msc_wait_data_in(struct os_usb_msc_port *port,
-                                  const uint8_t *buf,
-                                  uint32_t len,
-                                  uint32_t start_abort,
-                                  uint32_t start_conn_gen,
-                                  bool is_service,
-                                  os_deadline deadline)
+static os_result msc_start_data_in(struct os_usb_msc_port *port,
+                                   const uint8_t *buf,
+                                   uint32_t len,
+                                   uint32_t start_abort,
+                                   uint32_t start_conn_gen,
+                                   bool is_service)
 {
   usb_msc_sync_priv *priv = msc_priv(port);
   uint8_t ep_in = os_usb_ep_addr_in(port->config.ep_bulk_in);
@@ -1598,26 +1597,34 @@ static os_result msc_wait_data_in(struct os_usb_msc_port *port,
   port->bot_stage = MSC_BOT_DATA_IN;
   port->data_in_done = false;
   port->data_in_xferred = 0u;
-  spin_unlock_irqrestore(&priv->lock, flags);
-
   /* BOT fixed-length data phase: NEVER send extra trailing ZLP! */
   res = os_usb_dev_ep_tx(port->parent, ep_in, buf, len);
   if (res.code != OS_OK)
     {
+      port->bot_stage = MSC_BOT_CBW_READY;
+      spin_unlock_irqrestore(&priv->lock, flags);
       return usb_msc_norm_res(res);
     }
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  return OS_RESULT_OK;
+}
+
+static os_result msc_await_data_in(struct os_usb_msc_port *port,
+                                   uint32_t start_abort,
+                                   uint32_t start_conn_gen,
+                                   bool is_service,
+                                   os_deadline deadline)
+{
+  usb_msc_sync_priv *priv = msc_priv(port);
+  uint8_t ep_in = os_usb_ep_addr_in(port->config.ep_bulk_in);
+  irqstate_t flags;
 
   for (;;)
     {
       os_result wres;
 
       flags = spin_lock_irqsave(&priv->lock);
-      if (port->data_in_done)
-        {
-          port->data_in_done = false;
-          spin_unlock_irqrestore(&priv->lock, flags);
-          return OS_RESULT_OK;
-        }
       if (!port->configured || port->conn_gen != start_conn_gen)
         {
           spin_unlock_irqrestore(&priv->lock, flags);
@@ -1626,9 +1633,19 @@ static os_result msc_wait_data_in(struct os_usb_msc_port *port,
       if (port->closing || port->resetting || port->abort_seq != start_abort ||
           (is_service && port->service_stop_req))
         {
+          if (port->parent != NULL)
+            {
+              os_usb_dev_ep_abort(port->parent, ep_in);
+            }
+          port->data_in_done = false;
           spin_unlock_irqrestore(&priv->lock, flags);
-          os_usb_dev_ep_abort(port->parent, ep_in);
           return usb_msc_res(OS_CANCELLED);
+        }
+      if (port->data_in_done)
+        {
+          port->data_in_done = false;
+          spin_unlock_irqrestore(&priv->lock, flags);
+          return OS_RESULT_OK;
         }
       port->bot_waiters++;
       spin_unlock_irqrestore(&priv->lock, flags);
@@ -1643,13 +1660,18 @@ static os_result msc_wait_data_in(struct os_usb_msc_port *port,
         }
       if (wres.code != OS_OK)
         {
-          bool done = port->data_in_done;
           bool disc = !port->configured || port->conn_gen != start_conn_gen;
           bool canc = port->closing || port->resetting ||
                       port->abort_seq != start_abort ||
                       (is_service && port->service_stop_req);
+          bool done = !disc && !canc && port->data_in_done;
           if (done)
             {
+              port->data_in_done = false;
+            }
+          else if (!disc && port->parent != NULL)
+            {
+              os_usb_dev_ep_abort(port->parent, ep_in);
               port->data_in_done = false;
             }
           spin_unlock_irqrestore(&priv->lock, flags);
@@ -1661,28 +1683,42 @@ static os_result msc_wait_data_in(struct os_usb_msc_port *port,
             {
               return usb_msc_res(OS_DISCONNECTED);
             }
-          os_usb_dev_ep_abort(port->parent, ep_in);
           return canc ? usb_msc_res(OS_CANCELLED) : wres;
         }
       spin_unlock_irqrestore(&priv->lock, flags);
     }
 }
 
-static os_result msc_wait_data_out(struct os_usb_msc_port *port,
-                                   uint8_t *buf,
-                                   uint32_t max_len,
-                                   uint32_t start_abort,
-                                   uint32_t start_conn_gen,
-                                   bool is_service,
-                                   os_deadline deadline,
-                                   uint32_t *out_xferred)
+static os_result msc_wait_data_in(struct os_usb_msc_port *port,
+                                  const uint8_t *buf,
+                                  uint32_t len,
+                                  uint32_t start_abort,
+                                  uint32_t start_conn_gen,
+                                  bool is_service,
+                                  os_deadline deadline)
+{
+  os_result res = msc_start_data_in(port, buf, len,
+                                    start_abort, start_conn_gen, is_service);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  return msc_await_data_in(port, start_abort, start_conn_gen,
+                           is_service, deadline);
+}
+
+static os_result msc_start_data_out(struct os_usb_msc_port *port,
+                                    uint8_t *buf,
+                                    uint32_t max_len,
+                                    uint32_t start_abort,
+                                    uint32_t start_conn_gen,
+                                    bool is_service)
 {
   usb_msc_sync_priv *priv = msc_priv(port);
   uint8_t ep_out = os_usb_ep_addr_out(port->config.ep_bulk_out);
   os_result res;
   irqstate_t flags;
-
-  *out_xferred = 0u;
 
   flags = spin_lock_irqsave(&priv->lock);
   if (!port->configured || port->conn_gen != start_conn_gen)
@@ -1699,26 +1735,36 @@ static os_result msc_wait_data_out(struct os_usb_msc_port *port,
   port->bot_stage = MSC_BOT_DATA_OUT;
   port->data_out_done = false;
   port->data_out_xferred = 0u;
-  spin_unlock_irqrestore(&priv->lock, flags);
-
   res = os_usb_dev_ep_rx(port->parent, ep_out, buf, max_len);
   if (res.code != OS_OK)
     {
+      port->bot_stage = MSC_BOT_CBW_READY;
+      spin_unlock_irqrestore(&priv->lock, flags);
       return usb_msc_norm_res(res);
     }
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  return OS_RESULT_OK;
+}
+
+static os_result msc_await_data_out(struct os_usb_msc_port *port,
+                                    uint32_t start_abort,
+                                    uint32_t start_conn_gen,
+                                    bool is_service,
+                                    os_deadline deadline,
+                                    uint32_t *out_xferred)
+{
+  usb_msc_sync_priv *priv = msc_priv(port);
+  uint8_t ep_out = os_usb_ep_addr_out(port->config.ep_bulk_out);
+  irqstate_t flags;
+
+  *out_xferred = 0u;
 
   for (;;)
     {
       os_result wres;
 
       flags = spin_lock_irqsave(&priv->lock);
-      if (port->data_out_done)
-        {
-          *out_xferred = port->data_out_xferred;
-          port->data_out_done = false;
-          spin_unlock_irqrestore(&priv->lock, flags);
-          return OS_RESULT_OK;
-        }
       if (!port->configured || port->conn_gen != start_conn_gen)
         {
           spin_unlock_irqrestore(&priv->lock, flags);
@@ -1727,9 +1773,20 @@ static os_result msc_wait_data_out(struct os_usb_msc_port *port,
       if (port->closing || port->resetting || port->abort_seq != start_abort ||
           (is_service && port->service_stop_req))
         {
+          if (port->parent != NULL)
+            {
+              os_usb_dev_ep_abort(port->parent, ep_out);
+            }
+          port->data_out_done = false;
           spin_unlock_irqrestore(&priv->lock, flags);
-          os_usb_dev_ep_abort(port->parent, ep_out);
           return usb_msc_res(OS_CANCELLED);
+        }
+      if (port->data_out_done)
+        {
+          *out_xferred = port->data_out_xferred;
+          port->data_out_done = false;
+          spin_unlock_irqrestore(&priv->lock, flags);
+          return OS_RESULT_OK;
         }
       port->bot_waiters++;
       spin_unlock_irqrestore(&priv->lock, flags);
@@ -1744,14 +1801,19 @@ static os_result msc_wait_data_out(struct os_usb_msc_port *port,
         }
       if (wres.code != OS_OK)
         {
-          bool done = port->data_out_done;
-          uint32_t got = port->data_out_xferred;
           bool disc = !port->configured || port->conn_gen != start_conn_gen;
           bool canc = port->closing || port->resetting ||
                       port->abort_seq != start_abort ||
                       (is_service && port->service_stop_req);
+          bool done = !disc && !canc && port->data_out_done;
+          uint32_t got = port->data_out_xferred;
           if (done)
             {
+              port->data_out_done = false;
+            }
+          else if (!disc && port->parent != NULL)
+            {
+              os_usb_dev_ep_abort(port->parent, ep_out);
               port->data_out_done = false;
             }
           spin_unlock_irqrestore(&priv->lock, flags);
@@ -1764,11 +1826,33 @@ static os_result msc_wait_data_out(struct os_usb_msc_port *port,
             {
               return usb_msc_res(OS_DISCONNECTED);
             }
-          os_usb_dev_ep_abort(port->parent, ep_out);
           return canc ? usb_msc_res(OS_CANCELLED) : wres;
         }
       spin_unlock_irqrestore(&priv->lock, flags);
     }
+}
+
+static os_result msc_wait_data_out(struct os_usb_msc_port *port,
+                                   uint8_t *buf,
+                                   uint32_t max_len,
+                                   uint32_t start_abort,
+                                   uint32_t start_conn_gen,
+                                   bool is_service,
+                                   os_deadline deadline,
+                                   uint32_t *out_xferred)
+{
+  os_result res;
+
+  *out_xferred = 0u;
+  res = msc_start_data_out(port, buf, max_len,
+                           start_abort, start_conn_gen, is_service);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  return msc_await_data_out(port, start_abort, start_conn_gen,
+                            is_service, deadline, out_xferred);
 }
 
 static os_result msc_finish_csw(struct os_usb_msc_port *port,
@@ -2065,6 +2149,136 @@ static os_result msc_complete_nodata(struct os_usb_msc_port *port,
                         start_abort, start_conn_gen, is_service, deadline);
 }
 
+static void msc_handle_block_read_err_locked(struct os_usb_msc_port *port,
+                                             uint16_t err_code)
+{
+  if (err_code == OS_NO_MEDIA || err_code == OS_MEDIA_CHANGED)
+    {
+      msc_handle_media_lost_locked(port);
+    }
+  else
+    {
+      msc_set_sense(port, OS_USB_SCSI_SENSE_MEDIUM_ERROR,
+                    OS_USB_SCSI_ASC_UNRECOVERED_READ, 0u);
+    }
+}
+
+static void msc_handle_block_write_err_locked(struct os_usb_msc_port *port,
+                                              uint16_t err_code)
+{
+  if (err_code == OS_NO_MEDIA || err_code == OS_MEDIA_CHANGED)
+    {
+      msc_handle_media_lost_locked(port);
+    }
+  else if (err_code == OS_PERMISSION_DENIED)
+    {
+      msc_set_sense(port, OS_USB_SCSI_SENSE_DATA_PROTECT,
+                    OS_USB_SCSI_ASC_WRITE_PROTECTED, 0u);
+    }
+  else
+    {
+      msc_set_sense(port, OS_USB_SCSI_SENSE_MEDIUM_ERROR,
+                    OS_USB_SCSI_ASC_WRITE_ERROR, 0u);
+    }
+}
+
+static os_result msc_recv_write_chunk(struct os_usb_msc_port *port,
+                                      uint8_t *dst_buf,
+                                      uint32_t chunk_bytes,
+                                      uint16_t active_mps,
+                                      bool first_rx_started,
+                                      uint32_t start_abort,
+                                      uint32_t start_conn_gen,
+                                      bool is_service,
+                                      os_deadline chunk_dl,
+                                      uint32_t *inout_rx_total,
+                                      bool *out_short_pkt)
+{
+  uint32_t chunk_rx = 0u;
+  bool await_first = first_rx_started;
+
+  *out_short_pkt = false;
+
+  while (chunk_rx < chunk_bytes)
+    {
+      uint32_t got = 0u;
+      uint32_t rem = chunk_bytes - chunk_rx;
+      os_result wres;
+
+      if (await_first)
+        {
+          await_first = false;
+          wres = msc_await_data_out(port, start_abort, start_conn_gen,
+                                    is_service, chunk_dl, &got);
+          if (wres.code != OS_OK)
+            {
+              return wres;
+            }
+          if (got > rem)
+            {
+              got = rem;
+            }
+          chunk_rx += got;
+          *inout_rx_total += got;
+        }
+      else
+        {
+          bool aligned_32 = ((chunk_rx % 32u) == 0u) &&
+                            (active_mps > 0u) &&
+                            (rem >= (uint32_t)active_mps) &&
+                            ((rem % (uint32_t)active_mps) == 0u);
+
+          if (aligned_32)
+            {
+              wres = msc_wait_data_out(port, dst_buf + chunk_rx, rem,
+                                       start_abort, start_conn_gen,
+                                       is_service, chunk_dl, &got);
+              if (wres.code != OS_OK)
+                {
+                  return wres;
+                }
+              if (got > rem)
+                {
+                  got = rem;
+                }
+              chunk_rx += got;
+              *inout_rx_total += got;
+            }
+          else
+            {
+              /* Unaligned short-packet tail: receive into cbw_csw_buf safely */
+              uint32_t copy_len;
+              wres = msc_wait_data_out(port, port->config.cbw_csw_buf,
+                                       (uint32_t)active_mps,
+                                       start_abort, start_conn_gen,
+                                       is_service, chunk_dl, &got);
+              if (wres.code != OS_OK)
+                {
+                  return wres;
+                }
+              copy_len = got < rem ? got : rem;
+              if (copy_len > 0u)
+                {
+                  memcpy(dst_buf + chunk_rx,
+                         port->config.cbw_csw_buf, copy_len);
+                }
+              chunk_rx += copy_len;
+              *inout_rx_total += copy_len;
+            }
+        }
+
+      if (got == 0u ||
+          (chunk_rx < chunk_bytes && active_mps > 0u &&
+           (got % (uint32_t)active_mps) != 0u))
+        {
+          *out_short_pkt = true;
+          return OS_RESULT_OK;
+        }
+    }
+
+  return OS_RESULT_OK;
+}
+
 static os_result msc_exec_read10_locked(struct os_usb_msc_port *port,
                                         uint32_t tag,
                                         uint32_t h_len,
@@ -2085,7 +2299,9 @@ static os_result msc_exec_read10_locked(struct os_usb_msc_port *port,
   uint32_t sec_bytes;
   uint64_t dev_bytes64;
   uint32_t dev_len;
-  uint32_t max_chunk_secs;
+  uint32_t total_secs;
+  uint32_t half_secs;
+  bool use_pingpong;
   uint32_t done_secs = 0u;
   uint32_t sent_bytes = 0u;
   os_block blk;
@@ -2160,8 +2376,8 @@ static os_result msc_exec_read10_locked(struct os_usb_msc_port *port,
                             is_service, deadline);
     }
 
-  max_chunk_secs = port->config.io_buf_bytes / sec_bytes;
-  if (max_chunk_secs == 0u)
+  total_secs = port->config.io_buf_bytes / sec_bytes;
+  if (total_secs == 0u)
     {
       msc_set_sense(port, OS_USB_SCSI_SENSE_HARDWARE_ERROR, 0u, 0u);
       return msc_finish_csw(port, tag, h_len, OS_USB_MSC_CSW_STATUS_FAILED,
@@ -2169,50 +2385,142 @@ static os_result msc_exec_read10_locked(struct os_usb_msc_port *port,
                             is_service, deadline);
     }
 
-  while (done_secs < blocks)
+  half_secs = total_secs / 2u;
+  use_pingpong = (total_secs >= 2u) &&
+                 (blocks > half_secs) &&
+                 (active_mps > 0u) &&
+                 (sec_bytes >= (uint32_t)active_mps) &&
+                 ((sec_bytes % 32u) == 0u);
+
+  if (!use_pingpong)
     {
-      uint32_t rem_secs = blocks - done_secs;
-      uint32_t chunk_secs = rem_secs > max_chunk_secs
-                              ? max_chunk_secs
-                              : rem_secs;
-      uint32_t chunk_bytes = chunk_secs * sec_bytes;
+      while (done_secs < blocks)
+        {
+          uint32_t rem_secs = blocks - done_secs;
+          uint32_t chunk_secs = rem_secs > total_secs
+                                  ? total_secs
+                                  : rem_secs;
+          uint32_t chunk_bytes = chunk_secs * sec_bytes;
+          os_deadline chunk_dl = is_service
+                                   ? OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS)
+                                   : deadline;
+          os_result rres;
+
+          rres = os_block_read(blk,
+                               (uint64_t)start_lba + (uint64_t)done_secs,
+                               port->config.io_buf,
+                               chunk_secs,
+                               OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS));
+          if (rres.code != OS_OK)
+            {
+              msc_handle_block_read_err_locked(port, rres.code);
+              return msc_finish_csw(port, tag, h_len - sent_bytes,
+                                    OS_USB_MSC_CSW_STATUS_FAILED,
+                                    ep_in, start_abort, start_conn_gen,
+                                    is_service, chunk_dl);
+            }
+
+          rres = msc_wait_data_in(port, port->config.io_buf, chunk_bytes,
+                                  start_abort, start_conn_gen,
+                                  is_service, chunk_dl);
+          if (rres.code != OS_OK)
+            {
+              return rres;
+            }
+
+          done_secs += chunk_secs;
+          sent_bytes += chunk_bytes;
+        }
+    }
+  else
+    {
+      uint8_t *bufs[2] = {
+        port->config.io_buf,
+        port->config.io_buf + (half_secs * sec_bytes)
+      };
+      uint32_t cur = 0u;
+      uint32_t cur_secs = (blocks > half_secs) ? half_secs : blocks;
       os_deadline chunk_dl = is_service
                                ? OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS)
                                : deadline;
       os_result rres;
 
+      /* Prime pipeline: read chunk 0 into bufs[0] */
       rres = os_block_read(blk,
-                           (uint64_t)start_lba + (uint64_t)done_secs,
-                           port->config.io_buf,
-                           chunk_secs,
+                           (uint64_t)start_lba,
+                           bufs[0],
+                           cur_secs,
                            OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS));
       if (rres.code != OS_OK)
         {
-          if (rres.code == OS_NO_MEDIA || rres.code == OS_MEDIA_CHANGED)
-            {
-              msc_handle_media_lost_locked(port);
-            }
-          else
-            {
-              msc_set_sense(port, OS_USB_SCSI_SENSE_MEDIUM_ERROR,
-                            OS_USB_SCSI_ASC_UNRECOVERED_READ, 0u);
-            }
+          msc_handle_block_read_err_locked(port, rres.code);
           return msc_finish_csw(port, tag, h_len - sent_bytes,
                                 OS_USB_MSC_CSW_STATUS_FAILED,
                                 ep_in, start_abort, start_conn_gen,
                                 is_service, chunk_dl);
         }
 
-      rres = msc_wait_data_in(port, port->config.io_buf, chunk_bytes,
-                              start_abort, start_conn_gen,
-                              is_service, chunk_dl);
-      if (rres.code != OS_OK)
+      while (done_secs < blocks)
         {
-          return rres;
-        }
+          uint32_t cur_bytes = cur_secs * sec_bytes;
+          uint32_t next_done = done_secs + cur_secs;
+          uint32_t next_secs = 0u;
+          os_result next_rres = OS_RESULT_OK;
+          os_result tx_res;
 
-      done_secs += chunk_secs;
-      sent_bytes += chunk_bytes;
+          /* 1) Launch Bulk IN TX of bufs[cur] */
+          tx_res = msc_start_data_in(port, bufs[cur], cur_bytes,
+                                     start_abort, start_conn_gen, is_service);
+          if (tx_res.code != OS_OK)
+            {
+              return tx_res;
+            }
+
+          /* 2) Overlap next block read into bufs[cur ^ 1] while TX is in flight */
+          if (next_done < blocks)
+            {
+              uint32_t rem_next = blocks - next_done;
+              next_secs = (rem_next > half_secs) ? half_secs : rem_next;
+              next_rres = os_block_read(blk,
+                                        (uint64_t)start_lba + (uint64_t)next_done,
+                                        bufs[cur ^ 1u],
+                                        next_secs,
+                                        OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS));
+            }
+
+          /* 3) Always complete legitimate in-flight Bulk IN packet first */
+          chunk_dl = is_service
+                       ? OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS)
+                       : deadline;
+          tx_res = msc_await_data_in(port, start_abort, start_conn_gen,
+                                     is_service, chunk_dl);
+          if (tx_res.code != OS_OK)
+            {
+              if (next_secs > 0u &&
+                  (next_rres.code == OS_NO_MEDIA ||
+                   next_rres.code == OS_MEDIA_CHANGED))
+                {
+                  msc_handle_media_lost_locked(port);
+                }
+              return tx_res;
+            }
+
+          done_secs = next_done;
+          sent_bytes += cur_bytes;
+
+          /* 4) Report prefetched block read error after current TX completes */
+          if (next_secs > 0u && next_rres.code != OS_OK)
+            {
+              msc_handle_block_read_err_locked(port, next_rres.code);
+              return msc_finish_csw(port, tag, h_len - sent_bytes,
+                                    OS_USB_MSC_CSW_STATUS_FAILED,
+                                    ep_in, start_abort, start_conn_gen,
+                                    is_service, chunk_dl);
+            }
+
+          cur ^= 1u;
+          cur_secs = next_secs;
+        }
     }
 
   flags = spin_lock_irqsave(&priv->lock);
@@ -2261,7 +2569,9 @@ static os_result msc_exec_write10_locked(struct os_usb_msc_port *port,
   bool read_only;
   uint64_t dev_bytes64;
   uint32_t dev_len;
-  uint32_t max_chunk_secs;
+  uint32_t total_secs;
+  uint32_t half_secs;
+  bool use_pingpong;
   uint32_t done_secs = 0u;
   uint32_t rx_total = 0u;
   os_block blk;
@@ -2347,8 +2657,8 @@ static os_result msc_exec_write10_locked(struct os_usb_msc_port *port,
                             is_service, deadline);
     }
 
-  max_chunk_secs = port->config.io_buf_bytes / sec_bytes;
-  if (max_chunk_secs == 0u)
+  total_secs = port->config.io_buf_bytes / sec_bytes;
+  if (total_secs == 0u)
     {
       msc_set_sense(port, OS_USB_SCSI_SENSE_HARDWARE_ERROR, 0u, 0u);
       return msc_finish_csw(port, tag, h_len, OS_USB_MSC_CSW_STATUS_FAILED,
@@ -2356,66 +2666,38 @@ static os_result msc_exec_write10_locked(struct os_usb_msc_port *port,
                             is_service, deadline);
     }
 
-  while (done_secs < blocks)
+  half_secs = total_secs / 2u;
+  use_pingpong = (total_secs >= 2u) &&
+                 (blocks > half_secs) &&
+                 (active_mps > 0u) &&
+                 (sec_bytes >= (uint32_t)active_mps) &&
+                 ((sec_bytes % 32u) == 0u);
+
+  if (!use_pingpong)
     {
-      uint32_t rem_secs = blocks - done_secs;
-      uint32_t chunk_secs = rem_secs > max_chunk_secs
-                              ? max_chunk_secs
-                              : rem_secs;
-      uint32_t chunk_bytes = chunk_secs * sec_bytes;
-      uint32_t chunk_rx = 0u;
-      os_deadline chunk_dl = is_service
-                               ? OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS)
-                               : deadline;
-      os_result wres;
-
-      while (chunk_rx < chunk_bytes)
+      while (done_secs < blocks)
         {
-          uint32_t got = 0u;
-          uint32_t rem = chunk_bytes - chunk_rx;
-          bool aligned_32 = ((chunk_rx % 32u) == 0u) &&
-                            (rem >= (uint32_t)active_mps) &&
-                            ((rem % (uint32_t)active_mps) == 0u);
+          uint32_t rem_secs = blocks - done_secs;
+          uint32_t chunk_secs = rem_secs > total_secs
+                                  ? total_secs
+                                  : rem_secs;
+          uint32_t chunk_bytes = chunk_secs * sec_bytes;
+          os_deadline chunk_dl = is_service
+                                   ? OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS)
+                                   : deadline;
+          bool short_pkt = false;
+          os_result wres;
 
-          if (aligned_32)
+          wres = msc_recv_write_chunk(port, port->config.io_buf, chunk_bytes,
+                                      active_mps, false,
+                                      start_abort, start_conn_gen,
+                                      is_service, chunk_dl,
+                                      &rx_total, &short_pkt);
+          if (wres.code != OS_OK)
             {
-              wres = msc_wait_data_out(port, port->config.io_buf + chunk_rx,
-                                       rem, start_abort, start_conn_gen,
-                                       is_service, chunk_dl, &got);
-              if (wres.code != OS_OK)
-                {
-                  return wres;
-                }
-              if (got > rem)
-                {
-                  got = rem;
-                }
-              chunk_rx += got;
-              rx_total += got;
+              return wres;
             }
-          else
-            {
-              /* Unaligned short-packet tail: receive into cbw_csw_buf safely */
-              uint32_t copy_len;
-              wres = msc_wait_data_out(port, port->config.cbw_csw_buf,
-                                       (uint32_t)active_mps,
-                                       start_abort, start_conn_gen,
-                                       is_service, chunk_dl, &got);
-              if (wres.code != OS_OK)
-                {
-                  return wres;
-                }
-              copy_len = got < rem ? got : rem;
-              if (copy_len > 0u)
-                {
-                  memcpy(port->config.io_buf + chunk_rx,
-                         port->config.cbw_csw_buf, copy_len);
-                }
-              chunk_rx += copy_len;
-              rx_total += copy_len;
-            }
-
-          if (got == 0u || (got < (uint32_t)active_mps && chunk_rx < chunk_bytes))
+          if (short_pkt)
             {
               /* Premature short packet before filling sector chunk */
               msc_set_sense(port, OS_USB_SCSI_SENSE_ILLEGAL_REQUEST,
@@ -2425,37 +2707,234 @@ static os_result msc_exec_write10_locked(struct os_usb_msc_port *port,
                                     ep_out, start_abort, start_conn_gen,
                                     is_service, chunk_dl);
             }
-        }
 
-      wres = os_block_write(blk,
-                            (uint64_t)start_lba + (uint64_t)done_secs,
-                            port->config.io_buf,
-                            chunk_secs,
-                            OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS));
+          wres = os_block_write(blk,
+                                (uint64_t)start_lba + (uint64_t)done_secs,
+                                port->config.io_buf,
+                                chunk_secs,
+                                OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS));
+          if (wres.code != OS_OK)
+            {
+              msc_handle_block_write_err_locked(port, wres.code);
+              return msc_finish_csw(port, tag, h_len - rx_total,
+                                    OS_USB_MSC_CSW_STATUS_FAILED,
+                                    h_len > rx_total ? ep_out : 0u,
+                                    start_abort, start_conn_gen,
+                                    is_service, chunk_dl);
+            }
+
+          done_secs += chunk_secs;
+        }
+    }
+  else
+    {
+      uint8_t *bufs[2] = {
+        port->config.io_buf,
+        port->config.io_buf + (half_secs * sec_bytes)
+      };
+      uint32_t cur = 0u;
+      uint32_t cur_secs = (blocks > half_secs) ? half_secs : blocks;
+      os_deadline chunk_dl = is_service
+                               ? OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS)
+                               : deadline;
+      bool short_pkt = false;
+      os_result wres;
+
+      /* Prime pipeline: receive chunk 0 into bufs[0] */
+      wres = msc_recv_write_chunk(port, bufs[0], cur_secs * sec_bytes,
+                                  active_mps, false,
+                                  start_abort, start_conn_gen,
+                                  is_service, chunk_dl,
+                                  &rx_total, &short_pkt);
       if (wres.code != OS_OK)
         {
-          if (wres.code == OS_NO_MEDIA || wres.code == OS_MEDIA_CHANGED)
-            {
-              msc_handle_media_lost_locked(port);
-            }
-          else if (wres.code == OS_PERMISSION_DENIED)
-            {
-              msc_set_sense(port, OS_USB_SCSI_SENSE_DATA_PROTECT,
-                            OS_USB_SCSI_ASC_WRITE_PROTECTED, 0u);
-            }
-          else
-            {
-              msc_set_sense(port, OS_USB_SCSI_SENSE_MEDIUM_ERROR,
-                            OS_USB_SCSI_ASC_WRITE_ERROR, 0u);
-            }
+          return wres;
+        }
+      if (short_pkt)
+        {
+          msc_set_sense(port, OS_USB_SCSI_SENSE_ILLEGAL_REQUEST,
+                        OS_USB_SCSI_ASC_INVALID_FIELD_IN_CDB, 0u);
           return msc_finish_csw(port, tag, h_len - rx_total,
-                                OS_USB_MSC_CSW_STATUS_FAILED,
-                                h_len > rx_total ? ep_out : 0u,
-                                start_abort, start_conn_gen,
+                                OS_USB_MSC_CSW_STATUS_PHASE_ERROR,
+                                ep_out, start_abort, start_conn_gen,
                                 is_service, chunk_dl);
         }
 
-      done_secs += chunk_secs;
+      while (done_secs < blocks)
+        {
+          uint32_t next_done = done_secs + cur_secs;
+          uint32_t next_secs = 0u;
+          uint32_t next_bytes = 0u;
+          bool next_rx_started = false;
+
+          /* 1) Pre-arm Bulk OUT RX for next chunk into bufs[cur ^ 1] */
+          if (next_done < blocks)
+            {
+              uint32_t rem_next = blocks - next_done;
+              next_secs = (rem_next > half_secs) ? half_secs : rem_next;
+              next_bytes = next_secs * sec_bytes;
+              if ((next_bytes % 32u) == 0u &&
+                  next_bytes >= (uint32_t)active_mps &&
+                  (next_bytes % (uint32_t)active_mps) == 0u)
+                {
+                  os_result rx_res = msc_start_data_out(port, bufs[cur ^ 1u],
+                                                        next_bytes, start_abort,
+                                                        start_conn_gen,
+                                                        is_service);
+                  if (rx_res.code != OS_OK)
+                    {
+                      return rx_res;
+                    }
+                  next_rx_started = true;
+                }
+            }
+
+          /* 2) Write bufs[cur] to block device in parallel with next RX */
+          wres = os_block_write(blk,
+                                (uint64_t)start_lba + (uint64_t)done_secs,
+                                bufs[cur],
+                                cur_secs,
+                                OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS));
+          if (wres.code != OS_OK)
+            {
+              uint32_t usb_rx_total = rx_total;
+              bool tail_handled = false;
+
+              if (next_rx_started)
+                {
+                  bool need_tail_await = false;
+
+                  if ((uint64_t)rx_total + (uint64_t)next_bytes >=
+                      (uint64_t)h_len)
+                    {
+                      flags = spin_lock_irqsave(&priv->lock);
+                      if (port->configured && !port->resetting &&
+                          port->conn_gen == start_conn_gen)
+                        {
+                          if (port->data_out_done)
+                            {
+                              uint32_t got_next = port->data_out_xferred;
+                              if (got_next > next_bytes)
+                                {
+                                  got_next = next_bytes;
+                                }
+                              usb_rx_total += got_next;
+                              port->data_out_done = false;
+                              port->data_out_xferred = 0u;
+                              tail_handled = true;
+                            }
+                          else
+                            {
+                              need_tail_await = true;
+                            }
+                        }
+                      else
+                        {
+                          tail_handled = true;
+                        }
+                      spin_unlock_irqrestore(&priv->lock, flags);
+                    }
+
+                  if (need_tail_await)
+                    {
+                      uint32_t tail_got = 0u;
+                      os_result tail_res = msc_await_data_out(
+                                             port, start_abort, start_conn_gen,
+                                             is_service, OS_DEADLINE_MS(25u),
+                                             &tail_got);
+                      if (tail_res.code == OS_OK)
+                        {
+                          if (tail_got > next_bytes)
+                            {
+                              tail_got = next_bytes;
+                            }
+                          usb_rx_total += tail_got;
+                          tail_handled = true;
+                        }
+                      else if (tail_res.code == OS_DISCONNECTED ||
+                               tail_res.code == OS_CANCELLED)
+                        {
+                          if (wres.code == OS_NO_MEDIA ||
+                              wres.code == OS_MEDIA_CHANGED)
+                            {
+                              msc_handle_media_lost_locked(port);
+                            }
+                          return tail_res;
+                        }
+                    }
+
+                  if (!tail_handled)
+                    {
+                      flags = spin_lock_irqsave(&priv->lock);
+                      if (port->configured && !port->resetting &&
+                          port->conn_gen == start_conn_gen)
+                        {
+                          if (port->data_out_done)
+                            {
+                              uint32_t got_next = port->data_out_xferred;
+                              if (got_next > next_bytes)
+                                {
+                                  got_next = next_bytes;
+                                }
+                              usb_rx_total += got_next;
+                            }
+                          if (port->parent != NULL)
+                            {
+                              os_usb_dev_ep_abort(port->parent, ep_out);
+                            }
+                          port->data_out_done = false;
+                          port->data_out_xferred = 0u;
+                        }
+                      spin_unlock_irqrestore(&priv->lock, flags);
+                    }
+                }
+
+              msc_handle_block_write_err_locked(port, wres.code);
+              chunk_dl = is_service
+                           ? OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS)
+                           : deadline;
+              return msc_finish_csw(port, tag,
+                                    h_len > usb_rx_total
+                                      ? (h_len - usb_rx_total)
+                                      : 0u,
+                                    OS_USB_MSC_CSW_STATUS_FAILED,
+                                    h_len > usb_rx_total ? ep_out : 0u,
+                                    start_abort, start_conn_gen,
+                                    is_service, chunk_dl);
+            }
+
+          done_secs = next_done;
+
+          /* 3) Collect the prefetched (or remaining) next chunk */
+          if (done_secs < blocks)
+            {
+              chunk_dl = is_service
+                           ? OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS)
+                           : deadline;
+              short_pkt = false;
+              wres = msc_recv_write_chunk(port, bufs[cur ^ 1u], next_bytes,
+                                          active_mps, next_rx_started,
+                                          start_abort, start_conn_gen,
+                                          is_service, chunk_dl,
+                                          &rx_total, &short_pkt);
+              if (wres.code != OS_OK)
+                {
+                  return wres;
+                }
+              if (short_pkt)
+                {
+                  msc_set_sense(port, OS_USB_SCSI_SENSE_ILLEGAL_REQUEST,
+                                OS_USB_SCSI_ASC_INVALID_FIELD_IN_CDB, 0u);
+                  return msc_finish_csw(port, tag, h_len - rx_total,
+                                        OS_USB_MSC_CSW_STATUS_PHASE_ERROR,
+                                        ep_out, start_abort, start_conn_gen,
+                                        is_service, chunk_dl);
+                }
+
+              cur ^= 1u;
+              cur_secs = next_secs;
+            }
+        }
     }
 
   flags = spin_lock_irqsave(&priv->lock);

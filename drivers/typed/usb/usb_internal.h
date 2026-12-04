@@ -63,6 +63,7 @@ void usb_dev_release_ep_dma(os_usb_dev_port *port,
                             uint8_t ep_num,
                             uint32_t valid_bytes,
                             bool hardware_quiesced);
+void usb_dev_release_setup_dma(os_usb_dev_port *port);
 os_result usb_dev_rearm_setup(os_usb_dev_port *port);
 os_usb_function *usb_dev_find_function_by_iface(os_usb_dev_port *port,
                                                 uint8_t iface);

@@ -505,8 +505,13 @@ static os_result usb_dev_prepare_setup_dma(os_usb_dev_port *port,
   return OS_RESULT_OK;
 }
 
-static void usb_dev_release_setup_dma(os_usb_dev_port *port)
+void usb_dev_release_setup_dma(os_usb_dev_port *port)
 {
+  if (port == NULL)
+    {
+      return;
+    }
+
   if (port->setup_dma_active && port->setup_dma_map.v != 0u)
     {
       os_dma_mapping map = port->setup_dma_map;
@@ -2480,19 +2485,124 @@ void os_usb_udc_on_setup(os_usb_dev_port *port, const uint8_t *setup_8b)
       return;
     }
 
-  if (port->use_dma && port->setup_dma_active && port->setup_dma_map.v != 0u)
+  if (port->use_dma)
     {
-      os_dma_mapping map = port->setup_dma_map;
-      port->setup_dma_map = OS_DMA_MAPPING_NONE;
-      port->setup_dma_addr = 0u;
-      port->setup_dma_active = false;
-      (void)os_dma_mapping_complete(map, 8u, true);
-      (void)os_dma_mapping_release(map);
+      usb_dev_sync_priv *priv = usb_dev_priv(port);
+      os_dma_mapping ep0_out_map;
+      irqstate_t flags;
+      uintptr_t hint = (uintptr_t)setup_8b;
+      uintptr_t setup_bus_addr = 0u;
+      uint32_t setup_bus_len = 0u;
+      uintptr_t ep0_bus_addr = 0u;
+      uint32_t ep0_bus_len = 0u;
+      const uint8_t *ep0_rx_cpu = port->config.ep0_buf;
+
+      if (port->setup_dma_active && port->setup_dma_map.v != 0u)
+        {
+          os_dma_mapping map = port->setup_dma_map;
+          os_dma_mapping_info setup_info;
+          setup_bus_addr = port->setup_dma_addr;
+          setup_bus_len = OS_USB_DEV_SETUP_DMA_BYTES;
+          if (os_dma_mapping_get_info(map, &setup_info).code == OS_OK)
+            {
+              setup_bus_addr = setup_info.bus_addr;
+              if (setup_info.length > 0u)
+                {
+                  setup_bus_len = setup_info.length;
+                }
+            }
+          port->setup_dma_map = OS_DMA_MAPPING_NONE;
+          port->setup_dma_addr = 0u;
+          port->setup_dma_active = false;
+          (void)os_dma_mapping_complete(map, OS_USB_DEV_SETUP_DMA_BYTES, true);
+          (void)os_dma_mapping_release(map);
+        }
+
+      /* If Host preempted an active EP0 DATA_OUT or STATUS_OUT with a new
+       * SETUP, DWC2 DMA writes the 8B SETUP packet at DOEPDMA0 inside ep0_buf;
+       * record its DMA bus_addr/len, then invalidate and release ep_out_dma[0]
+       * before reading the SETUP packet via the CPU address.
+       */
+      flags = spin_lock_irqsave(&priv->lock);
+      ep0_out_map = port->ep_out_dma[0];
+      port->ep_out_dma[0] = OS_DMA_MAPPING_NONE;
+      spin_unlock_irqrestore(&priv->lock, flags);
+
+      if (ep0_out_map.v != 0u)
+        {
+          os_dma_mapping_info ep0_info;
+          uint32_t valid_len = OS_USB_EP0_MPS;
+          if (os_dma_mapping_get_info(ep0_out_map, &ep0_info).code == OS_OK)
+            {
+              ep0_bus_addr = ep0_info.bus_addr;
+              if (ep0_info.length > 0u)
+                {
+                  valid_len = ep0_info.length;
+                  ep0_bus_len = ep0_info.length;
+                }
+              else
+                {
+                  ep0_bus_len = valid_len;
+                }
+              if (port->ep0_stage == OS_USB_EP0_DATA_OUT &&
+                  port->ep0_out_received <= port->config.ep0_buf_bytes)
+                {
+                  ep0_rx_cpu = port->config.ep0_buf + port->ep0_out_received;
+                }
+            }
+          (void)os_dma_mapping_complete(ep0_out_map, valid_len, true);
+          (void)os_dma_mapping_release(ep0_out_map);
+        }
+
+      src = port->config.setup_dma_buf;
+      if (setup_8b != NULL)
+        {
+          bool matched = false;
+
+          if (port->config.setup_dma_buf != NULL &&
+              setup_bus_addr != 0u &&
+              setup_bus_len >= 8u &&
+              port->config.setup_dma_buf_bytes >= 8u &&
+              hint >= setup_bus_addr)
+            {
+              uintptr_t off = hint - setup_bus_addr;
+              uint32_t max_span = setup_bus_len < port->config.setup_dma_buf_bytes
+                                    ? setup_bus_len
+                                    : port->config.setup_dma_buf_bytes;
+              if (off <= (uintptr_t)16u &&
+                  off <= (uintptr_t)(max_span - 8u) &&
+                  (off & (uintptr_t)7u) == 0u)
+                {
+                  src = port->config.setup_dma_buf + off;
+                  matched = true;
+                }
+            }
+
+          if (!matched &&
+              ep0_rx_cpu != NULL &&
+              ep0_bus_addr != 0u &&
+              ep0_bus_len >= 8u &&
+              hint >= ep0_bus_addr)
+            {
+              uintptr_t off = hint - ep0_bus_addr;
+              uintptr_t cpu_rem = (uintptr_t)(port->config.ep0_buf +
+                                              port->config.ep0_buf_bytes -
+                                              ep0_rx_cpu);
+              uintptr_t max_span = (uintptr_t)ep0_bus_len < cpu_rem
+                                     ? (uintptr_t)ep0_bus_len
+                                     : cpu_rem;
+              if (max_span >= 8u && off <= max_span - 8u)
+                {
+                  src = ep0_rx_cpu + off;
+                }
+            }
+        }
+    }
+  else
+    {
+      src = setup_8b;
     }
 
-  src = setup_8b != NULL
-          ? setup_8b
-          : (port->use_dma ? port->config.setup_dma_buf : NULL);
   if (src == NULL)
     {
       return;

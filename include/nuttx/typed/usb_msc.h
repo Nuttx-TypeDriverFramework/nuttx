@@ -64,7 +64,7 @@ typedef struct os_usb_msc_listener
 
 typedef struct os_usb_msc_service_config
 {
-  int      priority;    /* 0 -> default (100) */
+  int      priority;    /* 0 -> default (120) */
   uint32_t stack_bytes; /* 0 -> default (4096) */
 } os_usb_msc_service_config;
 
