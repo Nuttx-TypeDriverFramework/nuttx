@@ -42,6 +42,8 @@ public static class TypedFirmwareEmitter
 
         foreach (var fam in main.IncludedFamilies)
         {
+            if (NoneFamily.IsNoneFamily(fam))
+                continue;
             includes.Add(fam, includeStorageHeader: true);
             if (fam.ConfigSchema is { } famProto)
                 includes.Add(famProto);
@@ -379,13 +381,17 @@ public static class TypedFirmwareEmitter
             sb.Append("};\n\n");
         }
 
-        if (main.IncludedFamilies.Count > 0)
+        var emittedFamilies = main.IncludedFamilies
+            .Where(fam => !NoneFamily.IsNoneFamily(fam))
+            .ToArray();
+
+        if (emittedFamilies.Length > 0)
         {
             sb.Append("static const os_family_entry g_os_families[] =\n");
             sb.Append("{\n");
-            for (int i = 0; i < main.IncludedFamilies.Count; i++)
+            for (int i = 0; i < emittedFamilies.Length; i++)
             {
-                var fam = main.IncludedFamilies[i];
+                var fam = emittedFamilies[i];
                 var (famTbl, famCount) = familyTableRefs[fam];
                 string devPoolExpr = "NULL";
                 string devStrideExpr = $"(uint32_t)sizeof({fam.DeviceType.Name})";
@@ -405,7 +411,7 @@ public static class TypedFirmwareEmitter
                 sb.Append($"    .dev_pool = {devPoolExpr},\n");
                 sb.Append($"    .dev_stride = {devStrideExpr},\n");
                 sb.Append($"    .dev_capacity = {devCapExpr}\n");
-                sb.Append(i + 1 < main.IncludedFamilies.Count ? "  },\n" : "  }\n");
+                sb.Append(i + 1 < emittedFamilies.Length ? "  },\n" : "  }\n");
             }
             sb.Append("};\n\n");
         }
@@ -536,7 +542,7 @@ public static class TypedFirmwareEmitter
         sb.Append(main.Providers.Count > 0
             ? "  .providers = g_os_providers,\n  .provider_count = (uint32_t)(sizeof(g_os_providers) / sizeof(g_os_providers[0])),\n"
             : "  .providers = NULL,\n  .provider_count = 0u,\n");
-        sb.Append(main.IncludedFamilies.Count > 0
+        sb.Append(emittedFamilies.Length > 0
             ? "  .families = g_os_families,\n  .family_count = (uint32_t)(sizeof(g_os_families) / sizeof(g_os_families[0])),\n"
             : "  .families = NULL,\n  .family_count = 0u,\n");
         sb.Append(storagePools.Count > 0

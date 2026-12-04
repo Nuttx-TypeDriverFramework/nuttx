@@ -372,6 +372,7 @@ internal sealed class NuttXPlatform : IPlatform
             // Pass 2: validate compiled Resources, Storage, HwConfig, and FamilyConfig.
             if (!hasFatalError)
             {
+                var contributedWindows = new List<MemoryWindow>();
                 foreach (var dev in devices)
                 {
                     SourceRef devErrSrc = dev.Source is not null
@@ -416,12 +417,31 @@ internal sealed class NuttXPlatform : IPlatform
                             ctx.Error(devErrSrc, "OSCFG_CONFIG_MISSING", $"Device '{label}' FamilyConfig must not be null.");
                             hasFatalError = true;
                         }
+
+                        if (dev is IMemoryWindowContributor memContributor)
+                        {
+                            var rawContributed = memContributor.MemoryWindows;
+                            if (rawContributed is null)
+                            {
+                                ctx.Error(devErrSrc, "OSCFG_DMA_DOMAIN", $"Device '{label}' MemoryWindows must not be null.");
+                                hasFatalError = true;
+                            }
+                            else
+                            {
+                                contributedWindows.AddRange(rawContributed);
+                            }
+                        }
                     }
                     catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
                     {
                         EmitterHelpers.NormalizeDiagnosticException(ex, devErrSrc, sourceRootDirectory, ctx);
                         hasFatalError = true;
                     }
+                }
+
+                if (!hasFatalError && externalMemoryWindows is not null && contributedWindows.Count > 0)
+                {
+                    externalMemoryWindows = [..externalMemoryWindows, ..contributedWindows];
                 }
             }
         }
@@ -741,10 +761,15 @@ internal sealed class NuttXPlatform : IPlatform
                 }
             }
 
-            if (string.IsNullOrWhiteSpace(target) || !byName.ContainsKey(target))
+            if (string.IsNullOrWhiteSpace(target) || !byName.TryGetValue(target, out var aliasTargetDev))
             {
                 ctx.Error(aliasSource, "OSCFG_TOPOLOGY",
                     $"Alias '{alias}' points to missing device '{target}' on board '{BoardName}'.");
+            }
+            else if (NoneFamily.IsNoneFamily(aliasTargetDev.Family))
+            {
+                ctx.Error(aliasSource, "OSCFG_TOPOLOGY",
+                    $"Alias '{alias}' cannot bind to device '{target}' with family '{NoneFamily.Ref.Name}' (OS_FAMILY_NONE).");
             }
         }
 
@@ -834,6 +859,11 @@ internal sealed class NuttXPlatform : IPlatform
                 if (optFamily is null)
                 {
                     ctx.Error(optSrc, "OSCFG_TOPOLOGY", $"Optional alias '{optAlias}' must specify a FamilyRef.");
+                }
+                else if (NoneFamily.IsNoneFamily(optFamily))
+                {
+                    ctx.Error(optSrc, "OSCFG_TOPOLOGY",
+                        $"Optional alias '{optAlias}' cannot use family '{NoneFamily.Ref.Name}' (OS_FAMILY_NONE).");
                 }
                 else if (!EmitterHelpers.IsSupportedFamilyName(optFamily.Name))
                 {
@@ -1159,12 +1189,15 @@ public sealed class HardwareProfile
             sourceRootDirectory,
             effectiveMainSourceFile);
 
+        IReadOnlyDictionary<string, uint> GetCap(FamilyRef fam) =>
+            familyCapacities.TryGetValue(fam.Name, out var cap) ? cap : EmptyCapacity;
+
         var storageLayout = EmitterHelpers.BuildFirmwareStorageLayout(
             mainPlatform,
-            fam => familyCapacities[fam.Name]);
+            GetCap);
         uint fwDeviceCapacity = EmitterHelpers.ComputeFirmwareDeviceCapacity(
             mainPlatform,
-            fam => familyCapacities[fam.Name]);
+            GetCap);
         uint fwResourceCapacity = EmitterHelpers.ComputeFirmwareResourceCapacity(
             mainPlatform,
             fwDeviceCapacity);
@@ -1172,7 +1205,7 @@ public sealed class HardwareProfile
             mainPlatform,
             fwDeviceCapacity,
             fwResourceCapacity,
-            fam => familyCapacities[fam.Name]);
+            GetCap);
 
         ValidatePlatformFitsFirmwarePools(
             mainPlatform,

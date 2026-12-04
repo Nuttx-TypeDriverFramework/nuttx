@@ -29,6 +29,11 @@ public sealed record MemoryWindow(
     CachePolicy CachePolicy,
     uint CacheLineBytes = 0);
 
+public interface IMemoryWindowContributor
+{
+    IEnumerable<MemoryWindow> MemoryWindows { get; }
+}
+
 public interface IChip
 {
     string Name { get; }

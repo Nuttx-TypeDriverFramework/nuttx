@@ -62,14 +62,14 @@ foreach (string neutralDir in new[]
           summary.MainBoardName == "ics-stm32h723zg" &&
           summary.ChipName == "STM32H723ZGT6" &&
           summary.ConsoleDevice == "uart0" &&
-          summary.Devices.Count == 8 &&
+          summary.Devices.Count == 9 &&
           summary.Aliases.Count(a => !a.IsOptional) == 3 &&
           summary.Aliases.Count(a => a.IsOptional && a.Alias == "storage") == 1 &&
           summary.Aliases.Count(a => a.IsOptional && a.Alias == "usb0") == 1 &&
           summary.Aliases.Count(a => a.IsOptional && a.Alias == "usb_net0") == 1 &&
           summary.DerivedBoards.Count == 1 &&
           summary.AlsoSupportedDrivers.Count == 2,
-        "HardwareViewSummary must reflect v2 BoardDefinition devices (uart0, uart1, sd0 + 4-in-1 USB), aliases, derived board B, and AlsoSupport");
+        "HardwareViewSummary must reflect v2 BoardDefinition devices (sdram0, uart0, uart1, sd0 + 4-in-1 USB), aliases, derived board B, and AlsoSupport");
 
     var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, defconfig: baseDefconfig);
     var realDiags = cfg.Diagnostics.Where(d => !d.Contains("optional C# module mount ", StringComparison.Ordinal)).ToArray();
@@ -82,6 +82,7 @@ foreach (string neutralDir in new[]
           cfg.Find("STM32H7_SDMMC").Value == "y" &&
           cfg.Find("OS_USB_DEV").Value == "y" &&
           cfg.Find("STM32H7_USB_DEVICE").Value == "y" &&
+          cfg.Find("STM32H7_FMC_SDRAM").Value == "y" &&
           cfg.Find("OS_USB_SERIAL").Value == "y" &&
           cfg.Find("OS_USB_BULK").Value == "y" &&
           cfg.Find("OS_USB_MSC").Value == "y" &&

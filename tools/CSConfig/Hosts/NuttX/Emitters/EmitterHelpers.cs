@@ -262,6 +262,11 @@ internal static class EmitterHelpers
                 throw new InvalidDataException(
                     $"{src.File}:{src.Member} OSCFG_TOPOLOGY: Alias name '{rawAlias}' must be non-empty printable ASCII without whitespace or '/'.");
             }
+            if (NoneFamily.IsNoneFamily(family))
+            {
+                throw new InvalidDataException(
+                    $"{src.File}:{src.Member} OSCFG_TOPOLOGY: Alias '{rawAlias}' cannot bind to family '{NoneFamily.Ref.Name}' (OS_FAMILY_NONE).");
+            }
             if (!seenRaw.Add(rawAlias))
                 throw new InvalidDataException($"{src.File}:{src.Member} OSCFG_TOPOLOGY: Duplicate firmware alias '{rawAlias}'.");
 
@@ -1300,9 +1305,12 @@ internal static class EmitterHelpers
 
         ulong mainEst = EstimatePlatformConfigArenaBytes(mainPlatform);
         ulong schemaBytesBudget = ComputeFirmwareSchemaBytesBudget(mainPlatform, getCapacity);
+        ulong extraSlots = deviceCapacity > (uint)mainPlatform.Devices.Count
+            ? (ulong)(deviceCapacity - (uint)mainPlatform.Devices.Count)
+            : 0UL;
         ulong memWinHeadroom = (ulong)mainPlatform.MemoryWindows.Count * 128UL + 512UL;
         ulong capHeadroom = (ulong)deviceCapacity * 1536UL + (ulong)resourceCapacity * 128UL + memWinHeadroom + schemaBytesBudget;
-        ulong target = Math.Max(8192UL, Math.Max(mainEst + schemaBytesBudget + 2048UL, capHeadroom));
+        ulong target = Math.Max(8192UL, Math.Max(mainEst + schemaBytesBudget + extraSlots * 3072UL + 2048UL, capHeadroom));
         return (uint)Math.Min(target, uint.MaxValue);
     }
 

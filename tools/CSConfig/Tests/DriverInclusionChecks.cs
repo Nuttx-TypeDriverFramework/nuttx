@@ -35,6 +35,7 @@ foreach (var (sym, expectedSource) in new (string, string)[]
     ("STM32H7_UART", "modules/ST/soc/stm32/h7/CSConfig.cs"),
     ("STM32H7_SPI", "modules/ST/soc/stm32/h7/CSConfig.cs"),
     ("STM32H7_SDMMC", "modules/ST/soc/stm32/h7/CSConfig.cs"),
+    ("STM32H7_FMC_SDRAM", "modules/ST/soc/stm32/h7/CSConfig.cs"),
 })
 {
     Check(discoveredPromptless.TryGetValue(sym, out string? actualSrc) &&

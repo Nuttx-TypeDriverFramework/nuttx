@@ -1935,7 +1935,12 @@ static os_result decode_optional_or_struct_node(decode_ctx *ctx,
         }
       if (has_sub && field_count == 0u && fdt_count_children(&sub) == 0u)
         {
-          return OS_RESULT_OK;
+          uint32_t prop_cursor = 0u;
+          const char *pname = NULL;
+          if (!fdt_next_prop(&sub, &prop_cursor, &pname, NULL, NULL))
+            {
+              return OS_RESULT_OK;
+            }
         }
       if (!has_prop && !has_sub && field_count == 0u)
         {
@@ -2595,6 +2600,12 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
               fam_entry->family_config_size, fam_entry->family_config_align,
               fam_entry->family_fields, fam_entry->family_field_count,
               &dev->family_config));
+        }
+      else
+        {
+          OS_TRY(decode_optional_or_struct_node(
+              ctx, dnode, "family-config",
+              0u, 0u, NULL, 0u, &dev->family_config));
         }
 
       OS_TRY(decode_optional_or_struct_node(

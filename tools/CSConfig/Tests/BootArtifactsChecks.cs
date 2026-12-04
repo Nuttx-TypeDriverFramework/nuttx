@@ -74,8 +74,17 @@ try
             aliasProps.GetProperty("sdcard").GetProperty("value").GetString() != "sd0")
             throw new Exception("FdtDecoder did not decode aliases (debug, modbus, sdcard).");
         var devicesNode = rootNode.GetProperty("nodes").GetProperty("devices");
-        if (devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() != 8)
-            throw new Exception("FdtDecoder did not decode 8 device nodes (uart0, uart1, sd0, usb0, usb_cdc0, usb_bulk0, usb_net0, usb_msc0).");
+        if (devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() != 9)
+            throw new Exception("FdtDecoder did not decode 9 device nodes (sdram0, uart0, uart1, sd0, usb0, usb_cdc0, usb_bulk0, usb_net0, usb_msc0).");
+        var sdram0 = devicesNode.GetProperty("nodes").GetProperty("sdram0");
+        var sdram0HwProps = sdram0.GetProperty("nodes").GetProperty("hw-config").GetProperty("properties");
+        if (sdram0.GetProperty("properties").GetProperty("compatible").GetProperty("value").GetString() != "st,stm32h7-fmc-sdram" ||
+            sdram0.GetProperty("properties").GetProperty("family").GetProperty("value").GetString() != "none" ||
+            sdram0.GetProperty("properties").GetProperty("init-level").GetProperty("value").GetUInt32() != (uint)InitLevel.SocCore ||
+            sdram0HwProps.GetProperty("cpu_base").GetProperty("value").GetUInt32() != 0xC0000000u ||
+            sdram0HwProps.GetProperty("size_bytes").GetProperty("value").GetUInt32() != 32u * 1024u * 1024u ||
+            sdram0HwProps.GetProperty("refresh_count").GetProperty("value").GetUInt32() != 761u)
+            throw new Exception("FdtDecoder did not decode sdram0 compatible/family/hw-config.");
         var uart0 = devicesNode.GetProperty("nodes").GetProperty("uart0");
         var uart0Dma = uart0.GetProperty("nodes").GetProperty("family-config").GetProperty("nodes").GetProperty("dma").GetProperty("properties");
         if (uart0.GetProperty("properties").GetProperty("compatible").GetProperty("value").GetString() != "st,stm32h7-uart" ||
@@ -95,11 +104,11 @@ try
         var memWinNames = memWinsNode.GetProperty("nodes").EnumerateObject()
             .Select(p => p.Value.GetProperty("properties").GetProperty("name").GetProperty("value").GetString())
             .ToHashSet(StringComparer.Ordinal);
-        if (memWinsNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() != 10u ||
+        if (memWinsNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() != 9u ||
             !memWinNames.Contains("OCTOSPI1") ||
             !memWinNames.Contains("FMC_SDRAM1") ||
-            !memWinNames.Contains("FMC_SDRAM2"))
-            throw new Exception("FdtDecoder did not decode 10 merged /memory-windows including OCTOSPI1, FMC_SDRAM1, and FMC_SDRAM2.");
+            memWinNames.Contains("FMC_SDRAM2"))
+            throw new Exception("FdtDecoder did not decode 9 merged /memory-windows including OCTOSPI1 and FMC_SDRAM1 (without DNP FMC_SDRAM2).");
     }
 
     string typedFwMainCheck = File.ReadAllText(Path.Combine(boot, "typed_firmware.c"));

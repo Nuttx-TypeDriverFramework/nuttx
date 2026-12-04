@@ -17,6 +17,7 @@ public static class NuttXFamilyRegistry
 {
     private static readonly (string Key, string CFamilyEnumMacro, IFamilyPackage? Package)[] Entries =
     [
+        (NoneFamily.Ref.Name, "OS_FAMILY_NONE", null),
         (UartFamily.Ref.Name, UartFamily.Package.CFamilyEnumMacro, UartFamily.Package),
         (SpiFamily.Ref.Name, SpiFamily.Package.CFamilyEnumMacro, SpiFamily.Package),
         ("i2c", "OS_FAMILY_I2C", null),
