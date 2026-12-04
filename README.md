@@ -5,12 +5,12 @@
 <h1 align="center">Typed NuttX</h1>
 
 <p align="center">
-  <strong>Write hardware like modern code. Ship one firmware for all your boards. Run 100% pure C11 on your MCU.</strong>
+  <strong>像写现代应用一样写硬件配置 · 一份固件适配多块板子 · 单片机上运行 100% 纯净 C11</strong>
 </p>
 
 <p align="center">
-  <a href="README.md"><strong>English</strong></a> |
-  <a href="README_zh.md">简体中文</a>
+  <a href="README.md"><strong>简体中文</strong></a> |
+  <a href="README_en.md">English</a>
 </p>
 
 <p align="center">
@@ -20,47 +20,47 @@
   <img src="https://img.shields.io/badge/License-Apache%202.0-orange?style=flat" alt="Apache 2.0">
 </p>
 
-> **No, C# does NOT run on your MCU.**
-> Your microcontroller runs **100% pure, deterministic, zero-heap C11** on top of an untouched Apache NuttX POSIX kernel. C# is used *strictly on your PC at build time* as a strongly-typed replacement for fragile text `.dts` files and Kconfig macros—giving you real IDE autocomplete and compile-time hardware verification before you ever flash a chip.
+> **先说最重要的一句：单片机上不跑一行 C# / .NET！**
+> MCU 上运行的是 **100% 纯净、确定性、零堆分配的 C11**，底层锚定纯净的 Apache NuttX POSIX 内核。C# **仅在 PC 构建期** 替代传统脆弱的文本 `.dts` 与 Kconfig 宏——让你在 IDE 里获得真实芯片的自动补全，并在烧录前把硬件错误全部拦在电脑上。
 
 ---
 
-## Why Switch? (Before vs. After)
+## 为什么值得换？一眼看懂前后对比
 
-If you have ever maintained an embedded RTOS product across multiple hardware revisions, you know these headaches:
+只要做过带多块硬件改版的 RTOS 产品，这些痛你一定踩过：
 
-| Real-World Scenario | Traditional RTOS | Typed NuttX |
+| 真实开发痛点 | 传统 RTOS | Typed NuttX |
 |---|---|---|
-| **5 board revisions on the same MCU** | 5 separate firmware builds, 5 QA cycles, `#ifdef BOARD_V2` everywhere. | **1 firmware binary + 5 tiny `.dtb` files.** Flash a different DTB for each board. Even drivers unused on Board A (e.g., SPI + NOR Flash) can be pre-reserved for future boards. |
-| **Wiring a UART with DMA on Cortex-M7** | Hack linker scripts for Non-Cacheable SRAM, debug silent `SCB_CleanDCache` corruption, copy-paste 150 lines of `board_init.c`. | **6 lines in `board.cs`, zero board `.c` glue.** Keep all SRAM cacheable—the kernel framework automatically handles DMA reachability, 32-byte cache alignment, and bounce buffering. |
-| **Pin, clock, or DMA conflict** | Compiles fine; fails silently on the bench at 2 AM with a logic analyzer. | **Fails in 1 second on your PC** with exact file, line, and conflict reason. |
-| **Calling peripheral drivers in C** | `ioctl(fd, CMD_FOO, (void *)&arg)` — no compiler type checking, messy timeouts and cancellation. | **Zero-`void*` C11 APIs** opened by board-independent alias, with deadline timeouts and cross-task abort. |
-| **Upgrading the upstream RTOS** | Impossible—your SoC and board hacks are welded into the kernel tree. | **Out-of-tree vendor packages.** SoCs, external chips, and boards live in separate repos; upstream NuttX stays clean. |
+| **同芯片 5 块改版板** | 编 5 份固件、测 5 遍、满屏 `#ifdef BOARD_V2`。 | **1 份固件 + 5 个极小 `.dtb` 文件。** 烧不同 DTB 即适配不同板子；主板未用到的驱动（如 SPI + NOR Flash）也可提前预留给未来衍生板。 |
+| **Cortex-M7 开 D-Cache 跑 DMA 串口** | 改链接脚本硬切 Non-Cacheable 区、半夜查 `SCB_CleanDCache` 脏数据、复制粘贴 150 行 `board_init.c`。 | **`board.cs` 写 6 行，板级 `.c` 零代码。** 全片保持可缓存，内核框架自动托管 DMA 可达性、32 字节 Cache 行对齐与自动中转。 |
+| **引脚、时钟或 DMA 配冲突** | 编译全绿通过，上板后外设静默失效，拿逻辑分析仪熬夜排查。 | **PC 构建期 1 秒精准拦截**，直接报错到具体文件、成员与冲突原因。 |
+| **应用层调外设驱动** | `ioctl(fd, CMD_FOO, (void *)&arg)` —— 编译器不管类型，超时和取消全靠人肉写。 | **零 `void*` 强类型 C11 API**，按别名打开（与板子无关），原生带截止时间与跨任务中止。 |
+| **升级上游 RTOS 内核** | 魔改代码散落在内核各处，彻底沦为无法合并上游的孤岛。 | **树外模块化注册。** 芯片包、片外器件包、板包全在独立仓库，上游 NuttX 保持纯净。 |
 
 ---
 
-## Why Rewrite These Parts of NuttX?
+## 为什么要重写 NuttX 的这些部分？
 
-Apache NuttX has one of the best small-footprint **POSIX RTOS cores** in the industry (`sched/`, `fs/`, `mm/`, `net/`, `libs/`). **We keep that core completely intact.**
+Apache NuttX 拥有业界最优秀的轻量级 **POSIX RTOS 内核**（`sched/`、`fs/`、`mm/`、`net/`、`libs/`），**这部分我们原封不动保留**。
 
-What we intentionally replaced is the **hardware abstraction, board/SoC tree, and hardware configuration layer**—because four structural limitations in upstream NuttX cannot be fixed with small patches:
+我们真正重写的是 NuttX 的**硬件驱动框架、芯片/板级组织方式与硬件配置体系**——因为上游 NuttX 在这四个维度存在结构性瓶颈，无法靠打补丁解决：
 
-1. **Compile-time `board.h` macros lock you into "one board, one firmware."**
-   In upstream NuttX, pin muxes, PLL dividers, DMA channels, and peripheral instances are baked into `#define`s inside `boards/.../include/board.h` and `Kconfig`. Changing a pin or adding a flash chip forces a full firmware rebuild and a separate release image. Replacing that layer with an **executable C# DeviceTree → standard FDT (`.dtb`)** decouples hardware topology from the firmware binary.
-2. **Forcing MCU peripherals through `ioctl(fd, cmd, arg)` sacrifices type safety and DMA/Cache discipline.**
-   POSIX `open/read/write` is ideal for files, pipes, and sockets, but squeezing structured hardware (UART circular DMA, multi-slave SPI transactions, SDMMC, USB composite) through untyped `ioctl` calls discards compiler type checking, lacks unified deadline/cancellation semantics, and pushes tricky Cortex-M7 D-Cache/DMA rules onto every individual driver. Rewriting the peripheral layer as a **zero-`void*` strongly-typed C11 framework** solves all of these once, in the framework itself.
-3. **In-tree, hand-written register drivers make new silicon bring-up slow and fork-heavy.**
-   Upstream NuttX re-implements raw register bit-twiddling for every chip inside `nuttx/arch/`. Maintaining custom chips or boards inside the kernel tree turns every upstream rebase into a merge nightmare. Moving SoCs, external devices, and boards into **out-of-tree vendor packages**—and pairing framework-managed DMA/Cache with **vendor HAL (control plane) + LL (data plane)**—keeps the kernel clean and speeds up chip bring-up dramatically.
-4. **Kconfig was built for software flags, not physical hardware constraints.**
-   Kconfig works well for choosing `TCP/IP` or `FAT`, not for verifying pin bondouts, alternate-function matrices, PLL VCO ranges, DMA bus-domain reachability, or baud-rate error. Separating **physical hardware modeling** (C# DeviceTree) from **software configuration** (`CSConfig`, which still syncs upstream NuttX `Kconfig` via `convert.py --sync-upstream`) lets each tool do what it is actually good at.
+1. **上游 `board.h` + Kconfig 编译期硬编码，天生无法做到“一份固件适配多块板子”。**
+   原版 NuttX 把引脚复用、PLL 分频、DMA 通道和外设实例全部写死在 `boards/.../include/board.h` 宏和 Kconfig 里。哪怕只是换两个串口引脚或加一颗 Flash，都必须重新编译、测试并发布一份新固件。用**可执行 C# 设备树 → 纯标准 FDT（`.dtb`）**重写这一层后，硬件拓扑与固件二进制彻底解耦。
+2. **把单片机外设硬塞进 `ioctl(fd, cmd, arg)`，牺牲了类型安全与 DMA/Cache 纪律。**
+   POSIX `open/read/write` 非常适合文件、管道和网络 Socket，但把结构化物理外设（循环 DMA 串口、多从机 SPI 事务、SDMMC、USB 复合设备）压扁成无类型的 `ioctl`，既丢失了编译器类型检查、又缺乏统一的超时与跨任务取消语义，更让 Cortex-M7 的 D-Cache / DMA 一致性隐患散落在每个驱动里。重写为**零 `void*` 强类型 C11 外设族框架**后，这些复杂问题在框架层一次性根治。
+3. **内核仓内手写裸寄存器驱动，导致新芯片适配慢、合并上游痛苦。**
+   原版 NuttX 倾向在 `nuttx/arch/` 里从零手写各家芯片的寄存器位操作，既容易出错，又把芯片和板级代码深度绑死在内核仓库里。把芯片包、片外器件包、板包拆成**树外独立注册仓库**，并在芯片层采用**框架全托管 DMA/Cache + 原厂 HAL（控制面）+ LL（数据面）**，既极大加速新芯片落地，又让上游 NuttX 保持干净、低冲突同步。
+4. **Kconfig 适合管“软件开关”，不适合校验“物理硬件规则”。**
+   Kconfig 管 `TCP/IP`、`FAT` 很顺手，但它根本校验不了芯片封装有没有引出这个引脚、AF 复用对不对、PLL VCO 超没超频、DMA 能不能访问目标总线域、波特率误差超没超标。把**物理硬件建模**交给可执行 C# 设备树、把**软件配置求解**交给 `CSConfig`（同时通过 `convert.py --sync-upstream` 持续吸收上游 Kconfig），让两件事各归其位。
 
 ---
 
-## See It in Action
+## 写起来有多爽？看三个真实片段
 
-### 1. Your IDE Is the Datasheet — Catch Hardware Bugs on Your PC
+### 1. IDE 自动补全就是数据手册，硬件错误上板前直接拦死
 
-Instead of hunting through 3,000-page reference manuals for AF numbers and DMA stream tables, declare your board in `board.cs`. Every peripheral, pin, and DMA stream is strongly typed—non-existent pins won't even compile:
+不用再去翻 3000 页芯片手册查 AF 复用编号和 DMA Stream 映射表。直接在 `board.cs` 里声明接线，敲下 `H723.` 只会出现这颗封装真实引出的引脚与外设——不存在的引脚连编译都过不了：
 
 ```csharp
 public sealed class IcsStm32H723ZgBoard : BoardDefinition
@@ -69,14 +69,14 @@ public sealed class IcsStm32H723ZgBoard : BoardDefinition
 
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        // Type "H723." in your IDE -> autocomplete lists only pins actually bonded on this package
+        // 敲下 H723. 即弹出真实封装引脚与外设，无需查 AF 编号
         Stm32H7Uart.Create(
             "uart0", H723, ClockPlan, H723.USART1, tx: H723.PA9, rx: H723.PA10,
             line: UartFamily.Line(115200), rxMode: UartRx.Raw(),
             txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
             rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1),
 
-        // 4-bit microSD slot, optionally bridged to /dev/sd0 for standard FAT filesystem
+        // 4-bit microSD 卡槽，同时可选桥接 /dev/sd0 直接挂载标准 FAT 文件系统
         Stm32H7Sdmmc.Create4Bit(
             "sd0", H723, ClockPlan, H723.SDMMC2,
             ck: H723.PD6, cmd: H723.PA0,
@@ -95,7 +95,7 @@ public sealed class IcsStm32H723ZgBoard : BoardDefinition
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(address: 0x080E0000, size: 32 * 1024),
-        // Pre-reserve drivers for future derived boards without compiling separate firmware
+        // 预留主板未用到的驱动，让未来的衍生板无需重编固件即可直接使用
         AlsoSupport =
         [
             Stm32H7Spi.Support(maxDevices: 1, transport: TransportMode.Dma),
@@ -106,7 +106,7 @@ public sealed class IcsStm32H723ZgBoard : BoardDefinition
 }
 ```
 
-Accidentally wire two peripherals to the same pin, pick a DMA controller that can't reach that bus, or misconfigure a PLL? **The build stops immediately on your PC:**
+不小心把两个外设绑到了同一个引脚、选了跨总线域不可达的 DMA 通道，或者 PLL 超频？**构建期直接拦下：**
 
 ```text
 board.cs:Devices OSCFG_CONFLICT: Pin PA9 is already claimed by device 'uart0'.
@@ -114,9 +114,9 @@ board.cs:Devices OSCFG_DMA_DOMAIN: Selected DMA stream cannot reach peripheral d
 board.cs:Clock   OSCFG_CLOCK_CONFLICT: PLL / bus frequency exceeds STM32H723ZGT6 limit.
 ```
 
-### 2. Add a New Board Variant — Zero Firmware Rebuild
+### 2. 加一块新改版板子：只写 25 行，固件一行不用重编
 
-Need **Board B** that swaps `debug`/`modbus` UARTs and adds a Winbond `W25Qxx` NOR Flash on SPI4? Add one 25-line derived board file and flash its `.dtb`. **Zero kernel changes, zero firmware recompilation:**
+现在来了**衍生板 B**：要把 `debug` / `modbus` 串口对调，再加一路 SPI4 挂一颗 Winbond `W25Qxx` NOR Flash。只需新增一个派生板文件，生成新的 `.dtb` 烧录即可——**不改内核、不改芯片包、不重编固件**：
 
 ```csharp
 public sealed class IcsStm32H723ZgBoardB : DerivedBoard<IcsStm32H723ZgBoard>
@@ -146,9 +146,9 @@ public sealed class IcsStm32H723ZgBoardB : DerivedBoard<IcsStm32H723ZgBoard>
 }
 ```
 
-### 3. Write Clean, Board-Independent C11 Application Code
+### 3. 应用层写起来极干净：零 `void*`，栈数组直接收发
 
-Files, pipes, and TCP/IP sockets stay 100% standard **POSIX**. Hardware peripherals use strongly-typed, zero-`void*` C11 APIs opened by alias—pass any stack or DTCM buffer safely without worrying about DMA or D-Cache:
+普通文件、管道、TCP/IP Socket 继续用标准 **POSIX**；物理外设按别名打开，全链路强类型 C11 检查。哪怕直接传局部栈数组或 DTCM 缓冲，DMA 与 D-Cache 一致性也由框架全权兜底：
 
 ```c
 #include <nuttx/typed/uart.h>
@@ -157,10 +157,10 @@ Files, pipes, and TCP/IP sockets stay 100% standard **POSIX**. Hardware peripher
 os_result modbus_task(void)
 {
   os_uart uart;
-  uint8_t buf[256];      /* Regular stack buffer — no __attribute__((section(".nocache"))) needed */
+  uint8_t buf[256];      /* 普通栈数组即可 —— 不需要 __attribute__((section(".nocache"))) */
   os_uart_rx_info info;
 
-  /* USART2 on Board A, USART1 on Board B — identical binary, zero #ifdef */
+  /* A 板上自动映射 USART2，B 板上自动映射 USART1 —— 同一份固件，零 #ifdef */
   OS_TRY(os_uart_open(OS_ALIAS_MODBUS, &uart));
 
   for (;;)
@@ -174,140 +174,140 @@ os_result modbus_task(void)
 }
 ```
 
-### 4. Visual `menuconfig` & Live Hardware View (`CSConfig`)
+### 4. 现代化图形 `menuconfig` 与实时硬件视图（`CSConfig`）
 
-Goodbye, cryptic terminal ncurses menus. `CSConfig` gives you a modern desktop UI that reflects your live `board.cs` hardware topology—showing every device, DMA/transport mode, reserved driver, required/optional alias, and firmware fingerprint at a glance—and links every software config option directly back to its C# declaration:
+告别黑底白字的终端 `ncurses` 菜单。`CSConfig` 提供现代桌面配置界面：不仅实时展示从 `board.cs` 自动推导出的芯片、固件指纹、预留驱动、外设拓扑与必需/可选别名，还能在软件配置项中直接展开对应的 C# 声明源码（包括树外模块包的配置项）：
 
 <p align="center">
-  <img src="tools/CSConfig/doc/ui2.jpg" alt="CSConfig Live Hardware View" width="90%">
+  <img src="tools/CSConfig/doc/ui2.jpg" alt="CSConfig 硬件视图" width="90%">
   <br>
-  <em>Live Hardware View: board summary, firmware fingerprint, reserved drivers, device topology, and required/optional aliases auto-derived from <code>board.cs</code>.</em>
+  <em>硬件视图：自动汇总主板信息、固件指纹、预留驱动、主板设备清单与设备别名，全部直出 <code>board.cs</code>。</em>
 </p>
 
 <p align="center">
-  <img src="tools/CSConfig/doc/ui1.jpg" alt="CSConfig Configuration View" width="90%">
+  <img src="tools/CSConfig/doc/ui1.jpg" alt="CSConfig 配置选项视图" width="90%">
   <br>
-  <em>Configuration Options: out-of-tree module options (e.g., <code>CONFIG_W25QXX_DEBUG</code>) appear automatically when included by <code>board.cs</code>, with inline C# source preview.</em>
+  <em>配置选项视图：树外器件包选项（如 <code>CONFIG_W25QXX_DEBUG</code>）随 <code>board.cs</code> 自动浮现，并支持内联查看 C# 声明源码。</em>
 </p>
 
 ---
 
-## Multi-Repository Ecosystem
+## 多仓库生态是如何协同的？
 
-Instead of stuffing everything into one giant forked kernel, the platform is split into independent, out-of-tree repositories registered via `csconfig-package.json`:
+这套体系没有把所有代码塞进一个庞大的魔改内核仓，而是拆成多个职责独立的仓库，通过 `csconfig-package.json` 进行**树外包注册**：
 
 ```text
 workspace/
-├── CMakeLists.txt           # Top-level product build entry
-├── nuttx/                   # [This repo] Untouched Apache NuttX core + Typed Driver Framework + CSConfig toolchain
-├── apps/                    # User-space apps & NSH shell
-└── modules/                 # Independent out-of-tree vendor packages (can live anywhere on disk)
-    ├── ST/                  # SoC package: chip models (Series → Line → Package) + STM32H7 drivers
-    ├── Winbond/             # Chip-agnostic external device package: W25Qxx NOR Flash (zero MCU dependency)
-    └── ICS/                 # Board package: board.cs + derived/*.cs + defconfig (zero hand-written .c glue)
+├── CMakeLists.txt           # 顶层产品构建入口
+├── nuttx/                   # [本仓库] 纯净上游 Apache NuttX 内核 + 强类型驱动框架 + CSConfig 统一工具链
+├── apps/                    # 用户态应用与 NSH 命令行
+└── modules/                 # 独立的树外厂商包仓库（可放在本机任意目录，甚至跨盘符注册）
+    ├── ST/                  # 芯片包：三层芯片模型（Series → Line → Package）+ STM32H7 驱动
+    ├── Winbond/             # 芯片无关片外器件包：W25Qxx NOR Flash（零 MCU 依赖，挂任意芯片总线）
+    └── ICS/                 # 板包：board.cs + derived/*.cs + defconfig（标准板零手写 .c 胶水）
 ```
 
 ```mermaid
 flowchart LR
-  subgraph PC["Your PC (Build Time — CSConfig)"]
-    B["board.cs + derived/*.cs"] --> T["CSConfig<br/>Validate · Solve · Generate"]
-    M["Out-of-Tree Packages<br/>SoC · External Devices"] --> T
+  subgraph PC["PC 构建期（CSConfig 统一工具）"]
+    B["board.cs + derived/*.cs"] --> T["CSConfig<br/>物理校验 · 配置求解 · 代码/DTB 生成"]
+    M["树外注册模块包<br/>芯片包 · 片外器件包"] --> T
   end
 
-  T -->|"1 Shared Binary"| FW["firmware.elf / .bin<br/>(100% Pure C11 + Default DTB)"]
-  T -->|"1 Standard FDT per Board"| DTB["board-a.dtb<br/>board-b.dtb"]
+  T -->|"1 份共享固件"| FW["firmware.elf / .bin<br/>（100% 纯净 C11 + 内嵌默认 DTB）"]
+  T -->|"每块板 1 份标准 FDT"| DTB["board-a.dtb<br/>board-b.dtb"]
 
-  FW --> MCU["Target MCU<br/>Untouched NuttX Core + Typed Drivers<br/>(Auto-Fallback if External DTB Missing/Corrupt)"]
+  FW --> MCU["目标 MCU<br/>纯净 NuttX 核心 + 强类型驱动<br/>（外部 DTB 缺失或损坏时自动回退默认 DTB）"]
   DTB --> MCU
 ```
 
 ---
 
-## What Works Today
+## 当前实测支持范围
 
-| Category | Current Status |
+| 维度 | 当前已落地状态 |
 |---|---|
-| **Verified Silicon** | **STM32H723ZGT6** (`modules/ICS/boards/ics-stm32h723zg` + derived `board_b` sharing one firmware image) |
-| **Typed Peripheral Families** | **`os_uart`** (circular DMA/IRQ + `/dev/console`), **`os_spi`** (multi-slave bus), **`os_mtd`** (`W25Qxx` NOR Flash), **`os_block`** (SDMMC + `/dev/sd0` FAT VFS), **`os_usb_dev`** 4-in-1 Composite (`CDC-ACM` serial, `WinUSB` bulk, `CDC-NCM` Ethernet → POSIX sockets, `MSC` card reader) |
-| **DMA & Cache Safety** | Fully cacheable memory layout, kernel-managed DMA + D-Cache coherency + automatic bounce; `Poll` / `Irq` / `Dma` selected in `board.cs` |
-| **DeviceTree & Boot** | Pure standard FDT (`0xd00dfeed`) with CRC32 + firmware fingerprint verification and automatic fallback to embedded default DTB |
-| **Host Toolchain (`CSConfig`)** | Single-process config solver, hardware validator, code/DTB emitter, CLI (`decode-dtb` → JSON), and WPF `menuconfig` |
+| **实板验证平台** | **STM32H723ZGT6**（`modules/ICS/boards/ics-stm32h723zg` 主板 + 衍生板 `board_b` 共享同一份固件镜像） |
+| **强类型外设族** | **`os_uart`**（循环 DMA/IRQ + `/dev/console`）、**`os_spi`**（多从机并发总线）、**`os_mtd`**（`W25Qxx` NOR Flash）、**`os_block`**（SDMMC + `/dev/sd0` FAT 文件系统）、**`os_usb_dev`** 四合一复合设备（`CDC-ACM` 串口、`WinUSB` 高速块传输、`CDC-NCM` 虚拟网卡直连 POSIX Socket、`MSC` 读卡器） |
+| **DMA 与 Cache 安全** | 全片保持可缓存内存布局，框架托管 DMA + D-Cache 一致性与自动 Bounce；`Poll` / `Irq` / `Dma` 在 `board.cs` 中静态声明 |
+| **设备树与安全启动** | 纯标准 FDT（`0xd00dfeed`），带 CRC32 与固件指纹校验，异常自动安全回退至固件内嵌默认 DTB |
+| **Host 工具链（`CSConfig`）** | 单进程配置求解、硬件校验、代码与 DTB 生成、CLI（`decode-dtb` 转可读 JSON）与 WPF 图形化 `menuconfig` |
 
 ---
 
-## Quick Start
+## 快速开始
 
-### Prerequisites
-- **CMake** ≥ 3.20 & **Ninja**
-- **.NET 10 SDK** (for `CSConfig` host build tools)
-- **Python 3.10+** (for out-of-tree package registration & upstream Kconfig sync)
-- **ARM GCC** (`arm-none-eabi-gcc`)
+### 环境准备
+- **CMake** ≥ 3.20 与 **Ninja**
+- **.NET 10 SDK**（用于运行 `CSConfig` Host 工具链）
+- **Python 3.10+**（用于树外包注册与上游 Kconfig 同步）
+- **ARM GCC**（`arm-none-eabi-gcc`）
 
-### Option A: Build Inside the Multi-Repo Workspace
+### 方式一：在多仓工作区直接构建
 
-Place `nuttx/`, `apps/`, and `modules/` under the workspace root (matching the directory tree above), then run:
+按上面的目录结构放好 `nuttx/`、`apps/` 与 `modules/`，在工作区根目录执行：
 
 ```powershell
-# 1. Configure (builds CSConfig host tools & validates board.cs automatically)
+# 1. 配置工程（自动构建 CSConfig 工具并校验 board.cs）
 cmake -S . -B build -G Ninja -DBOARD=ics-stm32h723zg
 
-# 2. (Optional) Open interactive WPF menuconfig
+# 2. （可选）打开 WPF 图形化 menuconfig
 cmake --build build -t menuconfig
 
-# 3. Export pure standard .dtb / .hex for the main board and all derived boards
+# 3. 导出主板及全部衍生板的纯标准 .dtb / .hex
 cmake --build build -t dtb
 
-# 4. Build the single firmware image
+# 4. 编译单一固件镜像
 cmake --build build
 
-# 5. Inspect any generated binary DTB as readable JSON
+# 5. 把任意二进制 DTB 解码成可读 JSON 检视
 build/tools/csconfig/csconfig.cmd decode-dtb build/dtb/ics-stm32h723zg.dtb
 build/tools/csconfig/csconfig.cmd decode-dtb build/dtb/ics-stm32h723zg-b.dtb
 ```
 
-### Option B: Out-of-Tree Package Registration (Standalone Product Repo)
+### 方式二：树外包注册（独立客户产品工程）
 
-Keep `nuttx`, `apps`, and vendor module repos anywhere on your machine (even on different drives), register them once, and initialize as many customer products as you want:
+`nuttx`、`apps` 和各厂商模块包可以放在本机任意路径（甚至不同磁盘），登记一次即可供多个产品工程按精确版本组合复用：
 
 ```powershell
-$cli = "<path-to-nuttx>/tools/CSConfig/ProjectInit/project.py"
+$cli = "<nuttx仓库路径>/tools/CSConfig/ProjectInit/project.py"
 
-# 1. Register out-of-tree packages once
-python -B $cli register <path-to-nuttx> <path-to-apps> <path-to-modules/ST> <path-to-modules/ICS>
+# 1. 在本机登记各独立仓库（只需执行一次）
+python -B $cli register <nuttx路径> <apps路径> <modules/ST路径> <modules/ICS路径>
 python -B $cli list
 
-# 2. Create a standalone product project pinned to exact package versions
+# 2. 初始化一个独立产品工程（自动锁定各包精确版本）
 python -B $cli init ./MyProduct --kernel NuttX-ICS@1.0.0 --apps NuttX-Apps@1.0.0 --board ICS@1.0.0/ics-stm32h723zg --config nsh
 
-# 3. Configure & open menuconfig
+# 3. 配置工程并启动图形化 menuconfig
 cmake -S ./MyProduct -B ./MyProduct/build -G Ninja
 cmake --build ./MyProduct/build --target menuconfig
 ```
 
 ---
 
-## Extending the Platform
+## 扩展开发有多简单？
 
-- **Adding a new board variant on the same MCU** → Add one `DerivedBoard<T>` `.cs` file and flash its `.dtb`. No firmware rebuild.
-- **Adding a new external chip (Flash, sensor, ADC)** → Create one chip-agnostic package under `modules/<Vendor>/devices/` using `<nuttx/typed/spi.h>` (or other bus family). Zero MCU headers.
-- **Adding a new application task** → Include `<nuttx/typed/*.h>` + `<generated/typed/devices.h>` and open peripherals by alias. Zero board `#ifdef`s.
-- **Syncing upstream Apache NuttX** → Pull upstream `nuttx` and run `python nuttx/tools/CSConfig/Convert/convert.py --sync-upstream`.
+- **新增一块同芯片改版板** → 加 1 个 `DerivedBoard<T>` `.cs` 文件，生成并烧录新 `.dtb`，**固件零重编**。
+- **新增一颗片外芯片（Flash / 传感器 / ADC）** → 在 `modules/<Vendor>/devices/` 新建 1 个芯片无关器件包，只依赖 `<nuttx/typed/spi.h>` 等公开总线契约，**零芯片头文件依赖**。
+- **新增一个业务应用任务** → 引入 `<nuttx/typed/*.h>` 和 `<generated/typed/devices.h>`，按别名打开外设，**零 `#ifdef`**。
+- **同步上游 Apache NuttX** → 拉取上游更新后执行 `python nuttx/tools/CSConfig/Convert/convert.py --sync-upstream`。
 
 ---
 
-## Deep-Dive Documentation
+## 进阶文档
 
-| Document | What You'll Find |
+| 文档 | 内容说明 |
 |---|---|
-| [Product & Architecture Charter](Documentation/design/typed-driver-framework/PRODUCT-ARCHITECTURE.md) | Full product vision, design principles, upstream seams, and acceptance gates |
-| [Architecture Overview (v2)](Documentation/design/typed-driver-framework/ARCHITECTURE-OVERVIEW.md) | End-to-end technical walkthrough and out-of-tree module boundaries |
-| [v2 Requirements Specification](Documentation/design/typed-driver-framework/v2-requirements.md) | Normative architecture decisions (`DEC-1`–`DEC-17`) and work packages |
-| [Public C API Index](Documentation/design/typed-driver-framework/API-INDEX.md) | Auto-generated reference of all `<nuttx/typed/*.h>` public C symbols |
-| [Out-of-Tree Project Init Guide](tools/CSConfig/ProjectInit/README.md) | `register`, `relocate`, `init`, and multi-machine project migration |
-| [Development Conventions](AGENTS.md) | Contributor rules, layer boundaries, and review checklist |
+| [产品与系统架构总纲](Documentation/design/typed-driver-framework/PRODUCT-ARCHITECTURE.md) | 权威产品定义、核心设计原则、上游接缝边界与验收试金石 |
+| [架构概要（v2）](Documentation/design/typed-driver-framework/ARCHITECTURE-OVERVIEW.md) | 端到端架构走读与树外模块解耦边界 |
+| [v2 重构需求规格](Documentation/design/typed-driver-framework/v2-requirements.md) | 规范性架构决策（`DEC-1`–`DEC-17`）与工作包定义 |
+| [公开 C API 索引](Documentation/design/typed-driver-framework/API-INDEX.md) | 自动生成的 `<nuttx/typed/*.h>` 全量公开 C 符号清单 |
+| [树外包注册与工程初始化指南](tools/CSConfig/ProjectInit/README.md) | `register` / `relocate` / `init` 多仓注册与跨机迁移指南 |
+| [日常开发与审阅约定](AGENTS.md) | 贡献规范、分层约束与验收清单 |
 
 ---
 
-## License
+## 开源协议
 
-Built on [Apache NuttX](https://nuttx.apache.org/) and licensed under the **Apache License 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+基于 [Apache NuttX](https://nuttx.apache.org/) 构建，遵循 **Apache License 2.0** 协议。详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
