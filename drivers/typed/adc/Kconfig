@@ -1,0 +1,7 @@
+config OS_ADC
+	bool
+	default n
+
+config OS_ADC_STREAM
+	bool
+	default n

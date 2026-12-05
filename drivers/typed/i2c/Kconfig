@@ -1,0 +1,3 @@
+config OS_I2C
+	bool
+	default n

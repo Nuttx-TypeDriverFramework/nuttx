@@ -4,10 +4,23 @@
 #include <drivers/typed/core/internal.h>
 #include <nuttx/typed/backend/usb_bulk_storage.h>
 #include <nuttx/typed/backend/usb_dev.h>
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+#  include <nuttx/typed/dma.h>
+#endif
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/usb_bulk.h>
 #include <nuttx/typed/usb_spec.h>
 #include <string.h>
+
+static inline uint32_t usb_bulk_dma_align_bytes(void)
+{
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+  uint32_t line = os_dma_cache_line_bytes();
+  return line > 4u ? line : 4u;
+#else
+  return 4u;
+#endif
+}
 
 typedef struct usb_bulk_sync_priv
 {
@@ -483,24 +496,28 @@ static bool validate_bulk_config(const os_usb_bulk_family_config_t *cfg)
       return false;
     }
 
-  max_mps = cfg->hs_mps > cfg->fs_mps ? cfg->hs_mps : cfg->fs_mps;
-  min_rx_align = max_mps > 32u ? max_mps : 32u;
+  {
+    uint32_t dma_align = usb_bulk_dma_align_bytes();
 
-  if (cfg->rx_buf == NULL ||
-      ((uintptr_t)cfg->rx_buf % 32u) != 0u ||
-      cfg->rx_buf_bytes < max_mps ||
-      (cfg->rx_buf_bytes % min_rx_align) != 0u)
-    {
-      return false;
-    }
+    max_mps = cfg->hs_mps > cfg->fs_mps ? cfg->hs_mps : cfg->fs_mps;
+    min_rx_align = max_mps > dma_align ? max_mps : dma_align;
 
-  if (cfg->tx_buf == NULL ||
-      ((uintptr_t)cfg->tx_buf % 32u) != 0u ||
-      cfg->tx_buf_bytes < max_mps ||
-      (cfg->tx_buf_bytes % 32u) != 0u)
-    {
-      return false;
-    }
+    if (cfg->rx_buf == NULL ||
+        ((uintptr_t)cfg->rx_buf % dma_align) != 0u ||
+        cfg->rx_buf_bytes < max_mps ||
+        (cfg->rx_buf_bytes % min_rx_align) != 0u)
+      {
+        return false;
+      }
+
+    if (cfg->tx_buf == NULL ||
+        ((uintptr_t)cfg->tx_buf % dma_align) != 0u ||
+        cfg->tx_buf_bytes < max_mps ||
+        (cfg->tx_buf_bytes % dma_align) != 0u)
+      {
+        return false;
+      }
+  }
 
   return true;
 }

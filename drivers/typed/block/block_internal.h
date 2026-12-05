@@ -49,7 +49,9 @@ os_result os_block_resolve_port_by_alias(const os_block_alias *alias,
                                          os_block_port **out_port);
 os_result os_block_resolve_port_by_path(const char *path,
                                         os_block_port **out_port);
-os_block_port *os_block_find_automount_port(void);
+uint32_t os_block_count_automount_ports(void);
+os_block_port *os_block_get_automount_port_at(uint32_t index);
 void os_block_automount_reset(void);
+uint32_t os_block_automount_worker_spawn_count(void);
 
 #endif /* __DRIVERS_TYPED_BLOCK_BLOCK_INTERNAL_H */

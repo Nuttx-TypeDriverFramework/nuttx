@@ -26,12 +26,19 @@ public sealed record FamilyCapacity(
     IReadOnlyDictionary<string, uint>? Limits = null,
     SourceRef? Source = null);
 
+public sealed record DriverCapacity(
+    DriverRef Driver,
+    int MaxDevices,
+    SourceRef? Source = null);
+
 public sealed record FirmwareDecl
 {
     public required DtbPartition Dtb { get; init; }
     public IReadOnlyList<DriverSupport> AlsoSupport { get; init; } = [];
     public IReadOnlyList<(string Alias, FamilyRef Family)> OptionalAliases { get; init; } = [];
     public IReadOnlyList<FamilyCapacity> Capacity { get; init; } = [];
+    public IReadOnlyList<DriverCapacity> DriverCapacity { get; init; } = [];
+    public IReadOnlyList<string> ManualHeapWindows { get; init; } = [];
     public string? Baseline { get; init; }
 }
 

@@ -194,6 +194,30 @@ internal sealed class NuttXPlatform : IPlatform
                         }
                     }
                 }
+                if (firmware.DriverCapacity is null)
+                {
+                    ctx.Error(firmwareSrc, "OSCFG_CONFIG_MISSING", "Firmware.DriverCapacity must not be null.");
+                    hasFatalError = true;
+                }
+                else
+                {
+                    foreach (var dcap in firmware.DriverCapacity)
+                    {
+                        if (dcap is null || dcap.Driver is null || dcap.Driver.Family is null)
+                        {
+                            ctx.Error(firmwareSrc, "OSCFG_CONFIG_MISSING",
+                                "Firmware.DriverCapacity entries and their Driver/Family must not be null.");
+                            hasFatalError = true;
+                            break;
+                        }
+                    }
+                }
+                if (firmware.ManualHeapWindows is null)
+                {
+                    ctx.Error(new SourceRef(effectiveSourceFile, nameof(FirmwareDecl.ManualHeapWindows)), "OSCFG_DMA_DOMAIN",
+                        "Firmware.ManualHeapWindows must not be null.");
+                    hasFatalError = true;
+                }
             }
         }
         catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
@@ -584,6 +608,17 @@ internal sealed class NuttXPlatform : IPlatform
         foreach (string err in externalMemoryWindowErrors)
             ctx.Error(extMemSource, "OSCFG_DMA_DOMAIN", err);
 
+        const uint validMemoryAccessMask = (uint)MemoryAccess.ReadWriteExecute;
+        foreach (var w in MemoryWindows)
+        {
+            uint accessBits = (uint)w.Access;
+            if (w.Access == MemoryAccess.None || (accessBits & ~validMemoryAccessMask) != 0u)
+            {
+                ctx.Error(chipSource, "OSCFG_DMA_DOMAIN",
+                    $"Memory window '{w.Name}' has invalid MemoryAccess flags (0x{accessBits:X}).");
+            }
+        }
+
         var localCtx = new ValidationContext();
         SourceRef clockSource = NormalizeSource(Clock.Source ?? new SourceRef(SourceFile, nameof(BoardDefinition.Clock)));
         try
@@ -721,6 +756,15 @@ internal sealed class NuttXPlatform : IPlatform
             }
         }
 
+        try
+        {
+            Chip.CompileBoardDevices(this, localCtx);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
+        {
+            EmitterHelpers.NormalizeDiagnosticException(ex, boardSource, sourceRootDirectory, localCtx);
+        }
+
         foreach (var diag in localCtx.Diagnostics)
         {
             SourceRef normSrc = NormalizeSource(diag.Source);
@@ -731,6 +775,8 @@ internal sealed class NuttXPlatform : IPlatform
             else
                 ctx.Warning(normSrc, cat, cleanDesc);
         }
+
+        ValidateDmaRegionBudgets(ctx, chipSource);
 
         var aliasSource = new SourceRef(SourceFile, nameof(BoardDefinition.Aliases));
         var seenSnakeAliases = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -896,6 +942,173 @@ internal sealed class NuttXPlatform : IPlatform
                         $"Optional alias '{optAlias}' collides with alias '{seenSnakeAliases[optSnake]}' on C identifier 'g_os_alias_{optSnake}'.");
                 }
             }
+
+            var manualHeapSrc = new SourceRef(SourceFile, nameof(FirmwareDecl.ManualHeapWindows));
+            var seenManualHeaps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var rawName in Firmware.ManualHeapWindows)
+            {
+                if (string.IsNullOrWhiteSpace(rawName))
+                {
+                    ctx.Error(manualHeapSrc, "OSCFG_DMA_DOMAIN",
+                        "Firmware.ManualHeapWindows entries must not be null or empty.");
+                    continue;
+                }
+
+                string trimmed = rawName.Trim();
+                if (!seenManualHeaps.Add(trimmed))
+                {
+                    ctx.Error(manualHeapSrc, "OSCFG_DMA_DOMAIN",
+                        $"Duplicate window '{trimmed}' in Firmware.ManualHeapWindows.");
+                    continue;
+                }
+
+                var match = Chip.MemoryWindows.FirstOrDefault(
+                    w => string.Equals(w.Name.Trim(), trimmed, StringComparison.OrdinalIgnoreCase));
+                if (match is null)
+                {
+                    ctx.Error(manualHeapSrc, "OSCFG_DMA_DOMAIN",
+                        $"Firmware.ManualHeapWindows entry '{trimmed}' does not match any on-chip memory window on chip '{Chip.Name}'.");
+                    continue;
+                }
+
+                if ((match.Access & MemoryAccess.ReadWrite) != MemoryAccess.ReadWrite || match.MasterMask == 0UL)
+                {
+                    ctx.Error(manualHeapSrc, "OSCFG_DMA_DOMAIN",
+                        $"Firmware.ManualHeapWindows entry '{trimmed}' must reference a DMA-reachable ReadWrite on-chip window (Access={match.Access}, MasterMask=0x{match.MasterMask:X}).");
+                }
+            }
+        }
+    }
+
+    private void ValidateDmaRegionBudgets(ValidationContext ctx, SourceRef chipSource)
+    {
+        const ulong HeapChunkHeaderOverhead = 32UL;
+
+        var budgets = new List<(SourceRef Source, string Owner, DmaRegionBudget Budget)>();
+        if (Chip.PlatformDmaBudgets is { Count: > 0 } platformBudgets)
+        {
+            foreach (var b in platformBudgets)
+                budgets.Add((chipSource, Chip.Name, b));
+        }
+
+        foreach (var d in Devices)
+        {
+            if (d is IDmaRegionConsumer consumer && consumer.DmaRegionBudgets is { Count: > 0 } devBudgets)
+            {
+                SourceRef devSrc = NormalizeDeviceSource(d);
+                foreach (var b in devBudgets)
+                    budgets.Add((devSrc, d.Name, b));
+            }
+        }
+
+        if (budgets.Count == 0)
+            return;
+
+        MemoryWindow? defaultRamWindow = EmitterHelpers.ResolveDefaultRamWindow(Chip, Chip.MemoryWindows);
+        var manualWindowNames = new HashSet<string>(
+            Firmware.ManualHeapWindows
+                .Where(static s => !string.IsNullOrWhiteSpace(s))
+                .Select(static s => s.Trim()),
+            StringComparer.OrdinalIgnoreCase);
+
+        var autoWindows = new List<(int OriginalIndex, MemoryWindow Window)>();
+        var manualWindows = new List<MemoryWindow>();
+        for (int i = 0; i < Chip.MemoryWindows.Count; i++)
+        {
+            var w = Chip.MemoryWindows[i];
+            if (w.Size == 0UL ||
+                (w.Access & MemoryAccess.ReadWrite) != MemoryAccess.ReadWrite ||
+                w.MasterMask == 0UL)
+            {
+                continue;
+            }
+
+            if (defaultRamWindow is not null && ReferenceEquals(w, defaultRamWindow))
+                continue;
+
+            if (manualWindowNames.Contains(w.Name.Trim()))
+                manualWindows.Add(w);
+            else
+                autoWindows.Add((i, w));
+        }
+
+        var usedBytes = new ulong[autoWindows.Count];
+
+        foreach (var (src, owner, budget) in budgets)
+        {
+            if (budget.Bytes == 0u)
+                continue;
+
+            string purpose = string.IsNullOrWhiteSpace(budget.Purpose) ? "DMA buffer" : budget.Purpose;
+            if (budget.MasterId >= 64u)
+            {
+                ctx.Error(src, "OSCFG_DMA_DOMAIN",
+                    $"DMA budget '{purpose}' for '{owner}' has invalid master ID {budget.MasterId} (must be 0..63).");
+                continue;
+            }
+
+            if (budget.AlignBytes != 0u && !BitOperations.IsPow2(budget.AlignBytes))
+            {
+                ctx.Error(src, "OSCFG_DMA_DOMAIN",
+                    $"DMA budget '{purpose}' for '{owner}' alignment ({budget.AlignBytes}) must be 0 or a power of two.");
+                continue;
+            }
+
+            ulong masterBit = 1UL << (int)budget.MasterId;
+            var candidates = new List<(int PoolIndex, int PopCount, ulong Size, int OriginalIndex, MemoryWindow Window)>();
+            for (int p = 0; p < autoWindows.Count; p++)
+            {
+                var (origIdx, w) = autoWindows[p];
+                if ((w.MasterMask & masterBit) != 0UL)
+                {
+                    candidates.Add((p, BitOperations.PopCount(w.MasterMask), w.Size, origIdx, w));
+                }
+            }
+
+            if (candidates.Count == 0)
+            {
+                // Window is explicitly exempted via Firmware.ManualHeapWindows -> runtime managed, skip build-time check.
+                if (manualWindows.Any(w => (w.MasterMask & masterBit) != 0UL))
+                    continue;
+
+                ctx.Error(src, "OSCFG_MEMORY_BUDGET",
+                    $"DMA budget '{purpose}' ({budget.Bytes} B) for '{owner}' (master ID {budget.MasterId}) has no reachable auto-managed on-chip SRAM window.");
+                continue;
+            }
+
+            candidates.Sort((a, b) =>
+            {
+                int cmp = a.PopCount.CompareTo(b.PopCount);
+                if (cmp != 0) return cmp;
+                cmp = b.Size.CompareTo(a.Size);
+                if (cmp != 0) return cmp;
+                return a.OriginalIndex.CompareTo(b.OriginalIndex);
+            });
+
+            bool placed = false;
+            foreach (var cand in candidates)
+            {
+                ulong effAlign = Math.Max((ulong)ChipCacheGeometry.MinDmaAlignBytes, Math.Max(cand.Window.CacheLineBytes, (ulong)budget.AlignBytes));
+                ulong alignedBytes = ((ulong)budget.Bytes + effAlign - 1UL) / effAlign * effAlign;
+                ulong cost = alignedBytes + HeapChunkHeaderOverhead;
+                if (usedBytes[cand.PoolIndex] <= cand.Window.Size &&
+                    cost <= cand.Window.Size - usedBytes[cand.PoolIndex])
+                {
+                    usedBytes[cand.PoolIndex] += cost;
+                    placed = true;
+                    break;
+                }
+            }
+
+            if (!placed)
+            {
+                var primary = candidates[0];
+                ulong effAlign = Math.Max((ulong)ChipCacheGeometry.MinDmaAlignBytes, Math.Max(primary.Window.CacheLineBytes, (ulong)budget.AlignBytes));
+                ulong alignedBytes = ((ulong)budget.Bytes + effAlign - 1UL) / effAlign * effAlign;
+                ulong cost = alignedBytes + HeapChunkHeaderOverhead;
+                ctx.Error(src, "OSCFG_MEMORY_BUDGET",
+                    $"DMA budget '{purpose}' ({budget.Bytes} B, aligned+overhead={cost} B) for '{owner}' (master ID {budget.MasterId}) exceeds on-chip window '{primary.Window.Name}' capacity ({usedBytes[primary.PoolIndex]} / {primary.Window.Size} B used).");
+            }
         }
     }
 
@@ -936,7 +1149,8 @@ internal sealed class NuttXPlatform : IPlatform
                 errors.Add($"External memory window '{w.Name}' (CpuBase=0x{w.CpuBase:X}, Size=0x{w.Size:X}) exceeds addressable space.");
                 continue;
             }
-            if (w.Access == MemoryAccess.None || ((uint)w.Access & ~(uint)MemoryAccess.ReadWriteExecute) != 0u)
+            const uint validAccessMask = (uint)MemoryAccess.ReadWriteExecute;
+            if (w.Access == MemoryAccess.None || ((uint)w.Access & ~validAccessMask) != 0u)
             {
                 errors.Add($"External memory window '{w.Name}' must declare valid non-zero MemoryAccess.");
                 continue;
@@ -994,9 +1208,9 @@ internal sealed class NuttXPlatform : IPlatform
                 merged.Add(w);
         }
 
-        if (merged.Count > 64)
+        if (merged.Count > 256)
         {
-            errors.Add($"Total merged memory windows ({merged.Count}) exceed firmware DTB limit (64).");
+            errors.Add($"Total merged memory windows ({merged.Count}) exceed sanity limit (256).");
         }
 
         return merged.ToArray();
@@ -1013,6 +1227,7 @@ public sealed class HardwareProfile
     public IPlatform MainPlatform { get; }
     public IReadOnlyList<LoadedDerivedBoard> DerivedBoards { get; }
     public IReadOnlyDictionary<string, IReadOnlyDictionary<string, uint>> FamilyCapacities { get; }
+    public IReadOnlyDictionary<string, uint> DriverCapacities { get; }
     public IReadOnlyDictionary<string, uint> UartCapacity => GetFamilyCapacity(UartFamily.Ref);
     public IReadOnlyDictionary<string, uint> SpiCapacity => GetFamilyCapacity(SpiFamily.Ref);
     public IReadOnlyDictionary<string, uint> MtdCapacity => GetFamilyCapacity(MtdFamily.Ref);
@@ -1054,6 +1269,7 @@ public sealed class HardwareProfile
         IPlatform mainPlatform,
         IReadOnlyList<LoadedDerivedBoard> derivedBoards,
         IReadOnlyDictionary<string, IReadOnlyDictionary<string, uint>> familyCapacities,
+        IReadOnlyDictionary<string, uint> driverCapacities,
         string boardId,
         string? linkerScript,
         string? boardHeaderFile,
@@ -1068,6 +1284,7 @@ public sealed class HardwareProfile
         MainPlatform = mainPlatform;
         DerivedBoards = derivedBoards;
         FamilyCapacities = familyCapacities;
+        DriverCapacities = driverCapacities;
         BoardId = boardId;
         LinkerScript = linkerScript;
         BoardHeaderFile = boardHeaderFile;
@@ -1108,6 +1325,7 @@ public sealed class HardwareProfile
 
         mainPlatform.Validate(ctx);
 
+        uint dcacheLineBytes = ChipCacheGeometry.ResolveDcacheLineBytes(mainPlatform.Chip, mainPlatform.MemoryWindows);
         var familyCapacities = new Dictionary<string, IReadOnlyDictionary<string, uint>>(StringComparer.OrdinalIgnoreCase);
         var defaultCapSrc = new SourceRef(effectiveMainSourceFile, nameof(FirmwareDecl.Capacity));
         var mainDevicesSrc = new SourceRef(effectiveMainSourceFile, nameof(BoardDefinition.Devices));
@@ -1118,9 +1336,10 @@ public sealed class HardwareProfile
                 mainPlatform.Firmware.AlsoSupport,
                 mainPlatform.Firmware.Capacity,
                 ctx,
-                defaultCapSrc);
+                defaultCapSrc,
+                dcacheLineBytes);
             familyCapacities[pkg.Family.Name] = mergedCap;
-            pkg.CheckSubset(mainPlatform.Devices, mergedCap, ctx, mainDevicesSrc);
+            pkg.CheckSubset(mainPlatform.Devices, mergedCap, ctx, mainDevicesSrc, dcacheLineBytes);
         }
 
         foreach (var cap in mainPlatform.Firmware.Capacity)
@@ -1133,6 +1352,91 @@ public sealed class HardwareProfile
                 ctx.Error(capSrc, "OSCFG_TOPOLOGY",
                     $"Firmware.Capacity references unsupported or unpackaged family '{cap.Family.Name}'.");
             }
+        }
+
+        var includedDrivers = new HashSet<DriverRef>(mainPlatform.IncludedDrivers);
+        var mainCountByDriver = new Dictionary<string, uint>(StringComparer.Ordinal);
+        foreach (var dev in mainPlatform.Devices)
+            mainCountByDriver[dev.Driver.Symbol] = mainCountByDriver.GetValueOrDefault(dev.Driver.Symbol, 0u) + 1u;
+
+        var baseCountByDriver64 = new Dictionary<string, ulong>(StringComparer.Ordinal);
+        var minFamilyDevsByFamily64 = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
+        foreach (var drv in mainPlatform.IncludedDrivers)
+        {
+            ulong baseCount64 = mainCountByDriver.GetValueOrDefault(drv.Symbol, 0u);
+            foreach (var sup in mainPlatform.Firmware.AlsoSupport)
+            {
+                if (string.Equals(sup.Driver.Symbol, drv.Symbol, StringComparison.Ordinal))
+                    baseCount64 += sup.MaxDevices;
+            }
+            baseCountByDriver64[drv.Symbol] = baseCount64;
+
+            if (NuttXFamilyRegistry.TryGetPackage(drv.Family, out var pkg))
+            {
+                minFamilyDevsByFamily64[pkg.Family.Name] =
+                    minFamilyDevsByFamily64.GetValueOrDefault(pkg.Family.Name, 0UL) + baseCount64;
+            }
+        }
+
+        var driverCapacities = new Dictionary<string, uint>(StringComparer.Ordinal);
+        foreach (var drv in mainPlatform.IncludedDrivers)
+        {
+            ulong baseCount64 = baseCountByDriver64.GetValueOrDefault(drv.Symbol, 0UL);
+            if (NuttXFamilyRegistry.TryGetPackage(drv.Family, out var pkg))
+            {
+                ulong famDevs64 = familyCapacities[pkg.Family.Name].GetValueOrDefault("devices", 0u);
+                ulong minFamDevs64 = minFamilyDevsByFamily64.GetValueOrDefault(pkg.Family.Name, 0UL);
+                ulong extraHeadroom64 = famDevs64 > minFamDevs64 ? (famDevs64 - minFamDevs64) : 0UL;
+                uint drvCap = (uint)Math.Min(baseCount64 + extraHeadroom64, uint.MaxValue);
+                if (drvCap > 0u)
+                    driverCapacities[drv.Symbol] = drvCap;
+            }
+            else
+            {
+                driverCapacities[drv.Symbol] = (uint)Math.Min(baseCount64, uint.MaxValue);
+            }
+        }
+
+        var defaultDrvCapSrc = new SourceRef(effectiveMainSourceFile, nameof(FirmwareDecl.DriverCapacity));
+        var seenDrvCapSymbols = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var dcap in mainPlatform.Firmware.DriverCapacity)
+        {
+            var dcapSrc = dcap.Source is { } ds
+                ? mainPlatform.NormalizeSource(ds)
+                : defaultDrvCapSrc;
+            if (!seenDrvCapSymbols.Add(dcap.Driver.Symbol))
+            {
+                ctx.Error(dcapSrc, "OSCFG_TOPOLOGY",
+                    $"Duplicate Firmware.DriverCapacity entry for driver '{dcap.Driver.Symbol}'.");
+                continue;
+            }
+            if (NuttXFamilyRegistry.TryGetPackage(dcap.Driver.Family, out _))
+            {
+                ctx.Error(dcapSrc, "OSCFG_TOPOLOGY",
+                    $"Firmware.DriverCapacity only governs unpackaged (OS_FAMILY_NONE) drivers; driver '{dcap.Driver.Symbol}' belongs to packaged family '{dcap.Driver.Family.Name}', use Firmware.Capacity instead.");
+                continue;
+            }
+            if (dcap.MaxDevices <= 0)
+            {
+                ctx.Error(dcapSrc, "OSCFG_CONFIG_MISSING",
+                    $"Firmware.DriverCapacity MaxDevices ({dcap.MaxDevices}) for driver '{dcap.Driver.Symbol}' must be greater than 0.");
+                continue;
+            }
+            if (!includedDrivers.Contains(dcap.Driver))
+            {
+                ctx.Error(dcapSrc, "OSCFG_CONFIG_MISSING",
+                    $"Firmware.DriverCapacity references driver '{dcap.Driver.Symbol}' ({dcap.Driver.Compatible}), which is not included in main board '{mainPlatform.BoardName}'; add a device using it or include it in Firmware.AlsoSupport.");
+                continue;
+            }
+            uint mainUsed = mainCountByDriver.GetValueOrDefault(dcap.Driver.Symbol, 0u);
+            if ((uint)dcap.MaxDevices < mainUsed)
+            {
+                ctx.Error(dcapSrc, "OSCFG_CONFIG_MISSING",
+                    $"Firmware.DriverCapacity MaxDevices ({dcap.MaxDevices}) for driver '{dcap.Driver.Symbol}' cannot be less than main board instance count ({mainUsed}).");
+                continue;
+            }
+            uint cur = driverCapacities.GetValueOrDefault(dcap.Driver.Symbol, mainUsed);
+            driverCapacities[dcap.Driver.Symbol] = Math.Max(cur, (uint)dcap.MaxDevices);
         }
 
         var numericIdents = new Dictionary<string, (ulong Value, CIntKind Kind)>(StringComparer.Ordinal);
@@ -1222,7 +1526,6 @@ public sealed class HardwareProfile
 
         var loadedDerived = new List<LoadedDerivedBoard>();
         var mainDevicesByName = BuildSafeDeviceMap(mainPlatform.Devices);
-        var includedDrivers = new HashSet<DriverRef>(mainPlatform.IncludedDrivers);
         var dtbNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "board" };
 
         if (derivedBoards != null)
@@ -1268,7 +1571,40 @@ public sealed class HardwareProfile
                         dPlatform.Devices,
                         familyCapacities[pkg.Family.Name],
                         ctx,
-                        dDevicesSrc);
+                        dDevicesSrc,
+                        dcacheLineBytes);
+                }
+                {
+                    var derivedDriverCounts = new Dictionary<string, (uint Count, string? PackagedFamily)>(StringComparer.Ordinal);
+                    foreach (var dev in dPlatform.Devices)
+                    {
+                        string? pkgFam = NuttXFamilyRegistry.TryGetPackage(dev.Family, out var pkg) ? pkg.Family.Name : null;
+                        uint nextCount = derivedDriverCounts.TryGetValue(dev.Driver.Symbol, out var prev) ? prev.Count + 1u : 1u;
+                        derivedDriverCounts[dev.Driver.Symbol] = (nextCount, pkgFam);
+                    }
+
+                    foreach (var (drvSym, info) in derivedDriverCounts.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                    {
+                        if (!driverCapacities.TryGetValue(drvSym, out uint fwMax) || info.Count <= fwMax)
+                            continue;
+
+                        if (info.PackagedFamily is not null)
+                        {
+                            uint famMax = familyCapacities.TryGetValue(info.PackagedFamily, out var fCap)
+                                ? fCap.GetValueOrDefault("devices", 0u)
+                                : 0u;
+                            if (info.Count > famMax)
+                                continue;
+
+                            ctx.Error(dDevicesSrc, "OSCFG_CONFIG_MISSING",
+                                $"Derived board '{dPlatform.BoardName}' declares {info.Count} device(s) for driver '{drvSym}', exceeding firmware driver capacity ({fwMax}); raise Firmware.Capacity or Firmware.AlsoSupport.");
+                        }
+                        else
+                        {
+                            ctx.Error(dDevicesSrc, "OSCFG_CONFIG_MISSING",
+                                $"Derived board '{dPlatform.BoardName}' declares {info.Count} device(s) for driver '{drvSym}', exceeding firmware capacity ({fwMax}); raise Firmware.DriverCapacity or Firmware.AlsoSupport.");
+                        }
+                    }
                 }
                 ValidatePlatformFitsFirmwarePools(
                     dPlatform,
@@ -1421,16 +1757,6 @@ public sealed class HardwareProfile
                     }
                 }
 
-                if (!string.IsNullOrWhiteSpace(mainPlatform.Chosen.Console) &&
-                    string.IsNullOrWhiteSpace(dPlatform.Chosen.Console))
-                {
-                    SourceRef dChosenSrc = dPlatform.NormalizeSource(
-                        dPlatform.Chosen.Source ?? new SourceRef(dSource, nameof(BoardDefinition.Chosen)));
-                    ctx.Error(dChosenSrc,
-                        "OSCFG_CONFIG_MISSING",
-                        $"Derived board '{dPlatform.BoardName}' must define Chosen.Console.");
-                }
-
                 string dtbStem = SanitizeFileName(dPlatform.BoardName);
                 if (!dtbNames.Add(dtbStem))
                 {
@@ -1492,7 +1818,7 @@ public sealed class HardwareProfile
         if (!ctx.HasErrors && mainPlatform.Firmware.Dtb.Size > 0)
         {
             byte[] firmwareFp = FirmwareFingerprintEmitter.ComputeBytes(
-                mainPlatform, familyCapacities, firmwareRequiresDma, extraFirmwareSymbols);
+                mainPlatform, familyCapacities, driverCapacities, firmwareRequiresDma, extraFirmwareSymbols);
             ValidateDtbBudget(mainPlatform, mainPlatform.Firmware.Dtb, firmwareFp, effectiveMainSourceFile, sourceRootDirectory, ctx);
             foreach (var derived in loadedDerived)
                 ValidateDtbBudget(derived.Platform, mainPlatform.Firmware.Dtb, firmwareFp, derived.SourceFile, sourceRootDirectory, ctx);
@@ -1517,6 +1843,7 @@ public sealed class HardwareProfile
             mainPlatform,
             loadedDerived.OrderBy(d => d.Platform.BoardName, StringComparer.Ordinal).ToArray(),
             familyCapacities,
+            driverCapacities,
             string.IsNullOrWhiteSpace(boardId) ? mainPlatform.BoardName : boardId,
             linkerScript,
             boardHeaderFile,
@@ -1555,8 +1882,11 @@ public sealed class HardwareProfile
         ulong estArenaBytes = EmitterHelpers.EstimatePlatformConfigArenaBytes(boardPlatform);
         if (estArenaBytes > fwConfigArenaBytes)
         {
+            string hint = boardPlatform.IsDerived
+                ? " Raise Firmware.Capacity, Firmware.DriverCapacity, or Firmware.AlsoSupport on the main board to reserve additional g_os_config_arena headroom."
+                : string.Empty;
             ctx.Error(boardDevicesSource, "OSCFG_CONFIG_MISSING",
-                $"Board '{boardPlatform.BoardName}' requires up to {estArenaBytes} bytes in g_os_config_arena, exceeding firmware config_arena_bytes ({fwConfigArenaBytes}).");
+                $"Board '{boardPlatform.BoardName}' requires up to {estArenaBytes} bytes in g_os_config_arena, exceeding firmware config_arena_bytes ({fwConfigArenaBytes}).{hint}");
         }
     }
 
@@ -1806,6 +2136,11 @@ public sealed class HardwareProfile
         foreach (var sup in MainBoard.Firmware.AlsoSupport)
         {
             AppendText(sha, $"sup:{sup.Driver.Symbol}:{sup.Driver.Compatible}:{sup.MaxDevices}");
+        }
+
+        foreach (var dcap in MainBoard.Firmware.DriverCapacity)
+        {
+            AppendText(sha, $"drv-cap:{dcap.Driver.Symbol}:{dcap.Driver.Compatible}:{dcap.MaxDevices}");
         }
 
         foreach (var (optAlias, optFamily) in MainBoard.Firmware.OptionalAliases)
@@ -2063,43 +2398,54 @@ public sealed class HardwareProfile
 
     private static IReadOnlyList<NuttXConfigSymbol> BuildConfigSymbols(BoardDefinition board, IPlatform platform)
     {
+        List<NuttXConfigSymbol> list;
         if (board.Chip is INuttXChipSymbols chipSymbols)
-            return chipSymbols.GetConfigSymbols(board);
-
-        string arch = platform.Chip.Architecture;
-        string archUpper = arch.ToUpperInvariant();
-        string boardSym = "ARCH_BOARD_" + platform.BoardName.ToUpperInvariant().Replace('-', '_');
-        uint cpuHz = (uint)Math.Min(uint.MaxValue, platform.Clock.SystemClockHz);
-        uint cpuKhz = Math.Max(1u, cpuHz / 1000u);
-        uint loopsPerMsec = Math.Max(1u, cpuHz / 110_000u);
-
-        var list = new List<NuttXConfigSymbol>
         {
-            new("ARCH", NuttXSymbolType.String, arch, "board.cs"),
-            new("ARCH_" + archUpper, NuttXSymbolType.Bool, "y", "board.cs"),
-            new("ARCH_BOARD", NuttXSymbolType.String, platform.BoardName, "board.cs"),
-            new(boardSym, NuttXSymbolType.Bool, "y", "board.cs"),
-            new("ARCH_CPUINFO_FREQ_KHZ", NuttXSymbolType.Int, cpuKhz.ToString(CultureInfo.InvariantCulture), "board.cs"),
-            new("BOARD_LOOPSPERMSEC", NuttXSymbolType.Int, loopsPerMsec.ToString(CultureInfo.InvariantCulture), "board.cs"),
-        };
-
-        if (platform.Chip.Identity.TryGetValue("arch_family", out var archFam) && archFam.Length > 0)
-            list.Add(new("ARCH_FAMILY", NuttXSymbolType.String, archFam, "board.cs"));
-        if (platform.Chip.Identity.TryGetValue("chip_id", out var chipId) && chipId.Length > 0)
-            list.Add(new("ARCH_CHIP", NuttXSymbolType.String, chipId, "board.cs"));
-        if (platform.Chip.Identity.TryGetValue("nuttx_part", out var nuttxPart) && nuttxPart.Length > 0)
-            list.Add(new("ARCH_CHIP_" + nuttxPart, NuttXSymbolType.Bool, "y", "board.cs"));
-        if (platform.Chip.Identity.TryGetValue("flash_base", out var flashBase) &&
-            platform.Chip.Identity.TryGetValue("flash_bytes", out var flashBytes))
-        {
-            list.Add(new("FLASH_START", NuttXSymbolType.Hex, flashBase, "board.cs"));
-            list.Add(new("FLASH_SIZE", NuttXSymbolType.Int, flashBytes, "board.cs"));
+            list = new List<NuttXConfigSymbol>(chipSymbols.GetConfigSymbols(board));
         }
-        if (platform.Chip.Identity.TryGetValue("ram_base", out var ramBase) &&
-            platform.Chip.Identity.TryGetValue("ram_bytes", out var ramBytes))
+        else
         {
-            list.Add(new("RAM_START", NuttXSymbolType.Hex, ramBase, "board.cs"));
-            list.Add(new("RAM_SIZE", NuttXSymbolType.Int, ramBytes, "board.cs"));
+            string arch = platform.Chip.Architecture;
+            string archUpper = arch.ToUpperInvariant();
+            string boardSym = "ARCH_BOARD_" + platform.BoardName.ToUpperInvariant().Replace('-', '_');
+            uint cpuHz = (uint)Math.Min(uint.MaxValue, platform.Clock.SystemClockHz);
+            uint cpuKhz = Math.Max(1u, cpuHz / 1000u);
+            uint loopsPerMsec = Math.Max(1u, cpuHz / 110_000u);
+
+            list =
+            [
+                new("ARCH", NuttXSymbolType.String, arch, "board.cs"),
+                new("ARCH_" + archUpper, NuttXSymbolType.Bool, "y", "board.cs"),
+                new("ARCH_BOARD", NuttXSymbolType.String, platform.BoardName, "board.cs"),
+                new(boardSym, NuttXSymbolType.Bool, "y", "board.cs"),
+                new("ARCH_CPUINFO_FREQ_KHZ", NuttXSymbolType.Int, cpuKhz.ToString(CultureInfo.InvariantCulture), "board.cs"),
+                new("BOARD_LOOPSPERMSEC", NuttXSymbolType.Int, loopsPerMsec.ToString(CultureInfo.InvariantCulture), "board.cs"),
+            ];
+
+            if (platform.Chip.Identity.TryGetValue("arch_family", out var archFam) && archFam.Length > 0)
+                list.Add(new("ARCH_FAMILY", NuttXSymbolType.String, archFam, "board.cs"));
+            if (platform.Chip.Identity.TryGetValue("chip_id", out var chipId) && chipId.Length > 0)
+                list.Add(new("ARCH_CHIP", NuttXSymbolType.String, chipId, "board.cs"));
+            if (platform.Chip.Identity.TryGetValue("nuttx_part", out var nuttxPart) && nuttxPart.Length > 0)
+                list.Add(new("ARCH_CHIP_" + nuttxPart, NuttXSymbolType.Bool, "y", "board.cs"));
+            if (platform.Chip.Identity.TryGetValue("flash_base", out var flashBase) &&
+                platform.Chip.Identity.TryGetValue("flash_bytes", out var flashBytes))
+            {
+                list.Add(new("FLASH_START", NuttXSymbolType.Hex, flashBase, "board.cs"));
+                list.Add(new("FLASH_SIZE", NuttXSymbolType.Int, flashBytes, "board.cs"));
+            }
+            if (platform.Chip.Identity.TryGetValue("ram_base", out var ramBase) &&
+                platform.Chip.Identity.TryGetValue("ram_bytes", out var ramBytes))
+            {
+                list.Add(new("RAM_START", NuttXSymbolType.Hex, ramBase, "board.cs"));
+                list.Add(new("RAM_SIZE", NuttXSymbolType.Int, ramBytes, "board.cs"));
+            }
+        }
+
+        if (!list.Any(s => string.Equals(s.Name, "OS_DCACHE_LINE_BYTES", StringComparison.Ordinal)))
+        {
+            uint dcacheLineBytes = ChipCacheGeometry.ResolveDcacheLineBytes(platform.Chip, platform.MemoryWindows);
+            list.Add(new("OS_DCACHE_LINE_BYTES", NuttXSymbolType.Int, dcacheLineBytes.ToString(CultureInfo.InvariantCulture), "board.cs"));
         }
 
         return list;

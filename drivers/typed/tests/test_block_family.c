@@ -931,7 +931,7 @@ static const os_provider_entry g_test_providers[] =
 
 static const os_driver_entry g_test_drivers[] =
 {
-  { "test,mock-block", &g_mock_block_driver, g_block_hw_fields, 1u }
+  { "test,mock-block", &g_mock_block_driver, g_block_hw_fields, 1u, 0u, 0u, 0u }
 };
 
 static const os_storage_pool_desc g_test_spools[] =
@@ -3245,9 +3245,12 @@ static int test_device_media_watch_and_automount_helpers(void)
   TEST_CHECK(media_sink.count == 0 && media_sink.events == 0);
 
   /* 5) Automount port discovery & Host stubs (suspend/resume return OS_OK) */
-  TEST_CHECK(os_block_find_automount_port() == g_mock_hw.port);
+  TEST_CHECK(os_block_count_automount_ports() == 1u);
+  TEST_CHECK(os_block_get_automount_port_at(0u) == g_mock_hw.port);
+  TEST_CHECK(os_block_get_automount_port_at(1u) == NULL);
   g_mock_hw.removable = false;
-  TEST_CHECK(os_block_find_automount_port() == NULL);
+  TEST_CHECK(os_block_count_automount_ports() == 0u);
+  TEST_CHECK(os_block_get_automount_port_at(0u) == NULL);
   g_mock_hw.removable = true;
 
   TEST_CHECK(os_block_automount_start(&k_alias_opt_sdcard, "/mnt/sd", "vfat").code ==
@@ -3260,6 +3263,7 @@ static int test_device_media_watch_and_automount_helpers(void)
   memset(&am_info, 0xFF, sizeof(am_info));
   TEST_CHECK(os_block_automount_get_info(&am_info).code == OS_UNSUPPORTED);
   TEST_CHECK(!am_info.running && !am_info.mounted && !am_info.suspended);
+  TEST_CHECK(am_info.dev_path[0] == '\0' && am_info.mount_point[0] == '\0');
   os_block_automount_boot();
 
   /* 6) DerivedBoard without TF card (0 block devices in DTB):
@@ -3275,7 +3279,8 @@ static int test_device_media_watch_and_automount_helpers(void)
   TEST_CHECK(os_platform_boot(g_dtb_blob, dtb_len, &g_boot_desc).code == OS_OK);
   g_test_aliases[0].optional = false;
 
-  TEST_CHECK(os_block_find_automount_port() == NULL);
+  TEST_CHECK(os_block_count_automount_ports() == 0u);
+  TEST_CHECK(os_block_get_automount_port_at(0u) == NULL);
   TEST_CHECK(os_block_watch_media(&k_alias_opt_sdcard,
                                   &media_sink.base,
                                   OS_BLOCK_EV_MEDIA_INSERTED,

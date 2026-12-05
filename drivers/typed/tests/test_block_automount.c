@@ -37,26 +37,95 @@
 
 /* =========================================================================
  * Host Mount / Umount Simulation Hooks for block_automount.c
+ * (Tracks per-mount-point state for concurrent multi-card automount testing!)
  * ========================================================================= */
 
+#define VFS_SIM_MAX_MOUNTS 8u
+
+typedef struct vfs_sim_mount_slot
+{
+  bool     used;
+  bool     mounted;
+  bool     files_open;
+  char     target[64];
+  char     source[64];
+  uint32_t mount_calls;
+  uint32_t umount_calls;
+  uint32_t umount_force_calls;
+} vfs_sim_mount_slot;
+
 static spinlock_t g_vfs_sim_lock = SP_UNLOCKED;
-static bool g_vfs_sim_mounted;
-static bool g_vfs_sim_files_open;
+static vfs_sim_mount_slot g_vfs_sim_slots[VFS_SIM_MAX_MOUNTS];
 static uint32_t g_vfs_mount_calls;
 static uint32_t g_vfs_umount_calls;
 static uint32_t g_vfs_umount_force_calls;
+
+static vfs_sim_mount_slot *vfs_sim_find_or_alloc_locked(const char *target)
+{
+  uint32_t i;
+  vfs_sim_mount_slot *free_slot = NULL;
+
+  for (i = 0u; i < VFS_SIM_MAX_MOUNTS; i++)
+    {
+      if (g_vfs_sim_slots[i].used &&
+          strcmp(g_vfs_sim_slots[i].target, target) == 0)
+        {
+          return &g_vfs_sim_slots[i];
+        }
+      if (!g_vfs_sim_slots[i].used && free_slot == NULL)
+        {
+          free_slot = &g_vfs_sim_slots[i];
+        }
+    }
+
+  if (free_slot != NULL)
+    {
+      memset(free_slot, 0, sizeof(*free_slot));
+      free_slot->used = true;
+      snprintf(free_slot->target, sizeof(free_slot->target), "%s", target);
+    }
+
+  return free_slot;
+}
+
+static void vfs_sim_set_files_open(const char *target, bool open)
+{
+  irqstate_t flags = spin_lock_irqsave(&g_vfs_sim_lock);
+  vfs_sim_mount_slot *slot = vfs_sim_find_or_alloc_locked(target);
+  if (slot != NULL)
+    {
+      slot->files_open = open;
+    }
+  spin_unlock_irqrestore(&g_vfs_sim_lock, flags);
+}
+
+static bool vfs_sim_is_mounted(const char *target)
+{
+  irqstate_t flags = spin_lock_irqsave(&g_vfs_sim_lock);
+  vfs_sim_mount_slot *slot = vfs_sim_find_or_alloc_locked(target);
+  bool mounted = (slot != NULL) && slot->mounted;
+  spin_unlock_irqrestore(&g_vfs_sim_lock, flags);
+  return mounted;
+}
 
 int os_block_am_host_mount(const char *source, const char *target,
                            const char *fstype)
 {
   irqstate_t flags;
-  (void)source;
-  (void)target;
+  vfs_sim_mount_slot *slot;
   (void)fstype;
 
   flags = spin_lock_irqsave(&g_vfs_sim_lock);
+  slot = vfs_sim_find_or_alloc_locked(target);
+  if (slot == NULL)
+    {
+      spin_unlock_irqrestore(&g_vfs_sim_lock, flags);
+      return -ENOMEM;
+    }
+  snprintf(slot->source, sizeof(slot->source), "%s", source != NULL ? source : "");
+  slot->mount_calls++;
+  slot->mounted = true;
   g_vfs_mount_calls++;
-  g_vfs_sim_mounted = true;
   spin_unlock_irqrestore(&g_vfs_sim_lock, flags);
   return 0;
 }
@@ -64,8 +133,8 @@ int os_block_am_host_mount(const char *source, const char *target,
 int os_block_am_host_umount2(const char *target, unsigned int mnt_flags)
 {
   irqstate_t flags;
+  vfs_sim_mount_slot *slot;
   bool force = (mnt_flags & MNT_FORCE) != 0u;
-  (void)target;
 
   flags = spin_lock_irqsave(&g_vfs_sim_lock);
   g_vfs_umount_calls++;
@@ -73,17 +142,23 @@ int os_block_am_host_umount2(const char *target, unsigned int mnt_flags)
     {
       g_vfs_umount_force_calls++;
     }
-  if (!g_vfs_sim_mounted)
+  slot = vfs_sim_find_or_alloc_locked(target);
+  if (slot == NULL || !slot->mounted)
     {
       spin_unlock_irqrestore(&g_vfs_sim_lock, flags);
       return -ENOENT;
     }
-  if (!force && g_vfs_sim_files_open)
+  slot->umount_calls++;
+  if (force)
+    {
+      slot->umount_force_calls++;
+    }
+  if (!force && slot->files_open)
     {
       spin_unlock_irqrestore(&g_vfs_sim_lock, flags);
       return -EBUSY;
     }
-  g_vfs_sim_mounted = false;
+  slot->mounted = false;
   spin_unlock_irqrestore(&g_vfs_sim_lock, flags);
   return 0;
 }
@@ -515,6 +590,65 @@ static bool pred_inserted_once(void)
          info.insert_count >= 1u && info.present;
 }
 
+static bool pred_both_cards_mounted(void)
+{
+  static const os_block_alias k_sd = { "sdcard", false };
+  static const os_block_alias k_aux = { "auxcard", false };
+  os_block_automount_info i0;
+  os_block_automount_info i1;
+
+  return os_block_automount_get_info_alias(&k_sd, &i0).code == OS_OK &&
+         os_block_automount_get_info_alias(&k_aux, &i1).code == OS_OK &&
+         i0.mounted && i1.mounted;
+}
+
+static bool pred_aux_removed_once(void)
+{
+  static const os_block_alias k_aux = { "auxcard", false };
+  os_block_automount_info i1;
+
+  return os_block_automount_get_info_alias(&k_aux, &i1).code == OS_OK &&
+         i1.remove_count >= 1u && !i1.present && !i1.mounted;
+}
+
+static bool pred_aux_remounted_twice(void)
+{
+  static const os_block_alias k_aux = { "auxcard", false };
+  os_block_automount_info i1;
+
+  return os_block_automount_get_info_alias(&k_aux, &i1).code == OS_OK &&
+         i1.insert_count >= 1u && i1.present && i1.mounted &&
+         i1.mount_ok_count == 2u;
+}
+
+static bool pred_aux_suspended_hotplug_seen(void)
+{
+  static const os_block_alias k_aux = { "auxcard", false };
+  os_block_automount_info i1;
+
+  return os_block_automount_get_info_alias(&k_aux, &i1).code == OS_OK &&
+         i1.remove_count >= 2u && i1.insert_count >= 2u && i1.present;
+}
+
+static bool pred_sd_remounted_twice(void)
+{
+  static const os_block_alias k_sd = { "sdcard", false };
+  os_block_automount_info i0;
+
+  return os_block_automount_get_info_alias(&k_sd, &i0).code == OS_OK &&
+         i0.remove_count >= 1u && i0.insert_count >= 1u &&
+         i0.present && i0.mounted && i0.mount_ok_count == 2u;
+}
+
+static bool pred_aux_removed_three(void)
+{
+  static const os_block_alias k_aux = { "auxcard", false };
+  os_block_automount_info i1;
+
+  return os_block_automount_get_info_alias(&k_aux, &i1).code == OS_OK &&
+         i1.remove_count >= 3u && !i1.present && !i1.mounted;
+}
+
 int main(void)
 {
   static const os_block_alias k_sd = { "sdcard", false };
@@ -577,7 +711,7 @@ int main(void)
   /* 4) Simulated open file (-EBUSY): force=false MUST return OS_BUSY and
    *    MUST NOT set suspended=true!
    */
-  g_vfs_sim_files_open = true;
+  vfs_sim_set_files_open("/mnt/sd", true);
   TEST_CHECK(os_block_automount_suspend(&k_sd, false).code == OS_BUSY);
   TEST_CHECK(os_block_automount_get_info(&info).code == OS_OK);
   TEST_CHECK(info.mounted && !info.suspended);
@@ -594,7 +728,7 @@ int main(void)
   /* 6) Hot-remove & hot-insert while suspended: updates present & counters
    *    but NEVER triggers automatic mount!
    */
-  g_vfs_sim_files_open = false;
+  vfs_sim_set_files_open("/mnt/sd", false);
   g_hw0.present = false;
   os_block_backend_notify_event(g_hw0.port, OS_BLOCK_EV_MEDIA_REMOVED);
   TEST_CHECK(wait_condition_ms(pred_removed_once, 1000u));
@@ -631,6 +765,173 @@ int main(void)
   TEST_CHECK(os_block_automount_stop().code == OS_OK);
   TEST_CHECK(os_block_automount_get_info(&info).code == OS_OK);
   TEST_CHECK(!info.running && !info.mounted && !info.suspended);
+  TEST_CHECK(os_block_automount_count() == 0u);
+  TEST_CHECK(!vfs_sim_is_mounted("/mnt/sd"));
+
+  /* =======================================================================
+   * 10) Dual TF Card Concurrent Automount (os_block_automount_boot ->
+   *     /mnt/sd0 + /mnt/sd1 sharing ONE single event-driven worker thread!)
+   * ======================================================================= */
+  os_block_automount_reset();
+  g_hw0.present = true;
+  g_hw1.present = true;
+  os_block_automount_boot();
+
+  TEST_CHECK(os_block_automount_count() == 2u);
+  TEST_CHECK(os_block_automount_worker_spawn_count() == 1u);
+  TEST_CHECK(wait_condition_ms(pred_both_cards_mounted, 1000u));
+
+  {
+    os_block_automount_info i0;
+    os_block_automount_info i1;
+    os_block_automount_info i2;
+
+    TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &i0).code == OS_OK);
+    TEST_CHECK(os_block_automount_get_info_alias(&k_aux, &i1).code == OS_OK);
+    TEST_CHECK(i0.running && i0.present && i0.mounted && !i0.suspended);
+    TEST_CHECK(strcmp(i0.dev_path, "/dev/sd0") == 0);
+    TEST_CHECK(strcmp(i0.mount_point, "/mnt/sd0") == 0);
+    TEST_CHECK(i1.running && i1.present && i1.mounted && !i1.suspended);
+    TEST_CHECK(strcmp(i1.dev_path, "/dev/sd1") == 0);
+    TEST_CHECK(strcmp(i1.mount_point, "/mnt/sd1") == 0);
+    TEST_CHECK(vfs_sim_is_mounted("/mnt/sd0") && vfs_sim_is_mounted("/mnt/sd1"));
+
+    /* Enumerate via index */
+    TEST_CHECK(os_block_automount_get_info_at(0u, &i0).code == OS_OK);
+    TEST_CHECK(os_block_automount_get_info_at(1u, &i1).code == OS_OK);
+    TEST_CHECK(os_block_automount_get_info_at(2u, &i2).code == OS_NOT_FOUND);
+    TEST_CHECK(!i2.running);
+
+    /* Duplicate port or duplicate mount point MUST return OS_BUSY */
+    TEST_CHECK(os_block_automount_start(&k_sd, "/mnt/other", "vfat").code ==
+               OS_BUSY);
+    TEST_CHECK(os_block_automount_start_path("/dev/typed/auxcard", "/mnt/sd0",
+                                             "vfat").code == OS_BUSY);
+  }
+
+  /* 11) Independent hot-plug on card 1 does NOT disturb card 0 */
+  g_hw1.present = false;
+  os_block_backend_notify_event(g_hw1.port, OS_BLOCK_EV_MEDIA_REMOVED);
+  TEST_CHECK(wait_condition_ms(pred_aux_removed_once, 1000u));
+  TEST_CHECK(!vfs_sim_is_mounted("/mnt/sd1"));
+  TEST_CHECK(vfs_sim_is_mounted("/mnt/sd0"));
+
+  {
+    os_block_automount_info i0;
+    TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &i0).code == OS_OK);
+    TEST_CHECK(i0.mounted && i0.present && i0.remove_count == 0u &&
+               i0.mount_ok_count == 1u);
+  }
+
+  g_hw1.media_gen++;
+  g_hw1.present = true;
+  os_block_backend_notify_event(g_hw1.port, OS_BLOCK_EV_MEDIA_INSERTED);
+  TEST_CHECK(wait_condition_ms(pred_aux_remounted_twice, 1000u));
+  TEST_CHECK(vfs_sim_is_mounted("/mnt/sd1") && vfs_sim_is_mounted("/mnt/sd0"));
+
+  /* 12) USB MSC suspend/resume isolation: suspending card 1 MUST NOT affect
+   *     card 0; card 0 still handles hot-plug while card 1 stays suspended!
+   */
+  TEST_CHECK(os_block_automount_suspend_path("/dev/typed/auxcard", false).code ==
+             OS_OK);
+  TEST_CHECK(!vfs_sim_is_mounted("/mnt/sd1") && vfs_sim_is_mounted("/mnt/sd0"));
+
+  {
+    os_block_automount_info i0;
+    os_block_automount_info i1;
+    TEST_CHECK(os_block_automount_get_info_path("/dev/typed/sdcard", &i0).code ==
+               OS_OK);
+    TEST_CHECK(os_block_automount_get_info_path("/dev/typed/auxcard", &i1).code ==
+               OS_OK);
+    TEST_CHECK(!i0.suspended && i0.mounted);
+    TEST_CHECK(i1.suspended && !i1.mounted);
+  }
+
+  /* Hot-swap card 1 while suspended -> stays unmounted */
+  g_hw1.present = false;
+  os_block_backend_notify_event(g_hw1.port, OS_BLOCK_EV_MEDIA_REMOVED);
+  g_hw1.media_gen++;
+  g_hw1.present = true;
+  os_block_backend_notify_event(g_hw1.port, OS_BLOCK_EV_MEDIA_INSERTED);
+  TEST_CHECK(wait_condition_ms(pred_aux_suspended_hotplug_seen, 1000u));
+  Sleep(25);
+  TEST_CHECK(!vfs_sim_is_mounted("/mnt/sd1"));
+
+  /* Meanwhile hot-swap card 0 -> unmounts & remounts cleanly! */
+  g_hw0.present = false;
+  os_block_backend_notify_event(g_hw0.port, OS_BLOCK_EV_MEDIA_REMOVED);
+  g_hw0.media_gen++;
+  g_hw0.present = true;
+  os_block_backend_notify_event(g_hw0.port, OS_BLOCK_EV_MEDIA_INSERTED);
+  TEST_CHECK(wait_condition_ms(pred_sd_remounted_twice, 1000u));
+  TEST_CHECK(vfs_sim_is_mounted("/mnt/sd0") && !vfs_sim_is_mounted("/mnt/sd1"));
+
+  /* Resume card 1 -> remounts at /mnt/sd1 without disturbing /mnt/sd0 */
+  TEST_CHECK(os_block_automount_resume(&k_aux).code == OS_OK);
+  TEST_CHECK(vfs_sim_is_mounted("/mnt/sd0") && vfs_sim_is_mounted("/mnt/sd1"));
+  TEST_CHECK(os_block_automount_worker_spawn_count() == 1u);
+
+  /* 13) Stop ONLY card 0 -> card 1 keeps running on the SAME shared worker!
+   *     Also verify P1-1 snapshot safety under ASan: info captured BEFORE
+   *     stop_alias() frees the slot remains safely readable afterward!
+   */
+  {
+    os_block_automount_info snap0;
+    TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &snap0).code == OS_OK);
+    TEST_CHECK(os_block_automount_stop_alias(&k_sd).code == OS_OK);
+    TEST_CHECK(strcmp(snap0.dev_path, "/dev/sd0") == 0);
+    TEST_CHECK(strcmp(snap0.mount_point, "/mnt/sd0") == 0);
+  }
+  TEST_CHECK(os_block_automount_count() == 1u);
+  TEST_CHECK(!vfs_sim_is_mounted("/mnt/sd0") && vfs_sim_is_mounted("/mnt/sd1"));
+  TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &info).code == OS_NOT_FOUND);
+  TEST_CHECK(info.dev_path[0] == '\0' && info.mount_point[0] == '\0');
+  TEST_CHECK(os_block_automount_stop_alias(&k_sd).code == OS_NOT_FOUND);
+
+  g_hw1.present = false;
+  os_block_backend_notify_event(g_hw1.port, OS_BLOCK_EV_MEDIA_REMOVED);
+  TEST_CHECK(wait_condition_ms(pred_aux_removed_three, 1000u));
+  TEST_CHECK(!vfs_sim_is_mounted("/mnt/sd1"));
+  TEST_CHECK(os_block_automount_worker_spawn_count() == 1u);
+
+  /* Stop last remaining card -> worker cleanly exits */
+  TEST_CHECK(os_block_automount_stop_path("/dev/typed/auxcard").code == OS_OK);
+  TEST_CHECK(os_block_automount_count() == 0u);
+
+  /* 14) Restart both cards explicitly via start + start_path -> spawns exactly
+   *     1 new shared worker (spawn_count == 2), then stop-all leaves 0 leaks
+   *     and pre-stop snapshots remain valid (zero UAF under ASan)!
+   */
+  g_hw0.present = true;
+  g_hw1.present = true;
+  TEST_CHECK(os_block_automount_start(&k_sd, "/mnt/sd0", "vfat").code == OS_OK);
+  TEST_CHECK(os_block_automount_start_path("/dev/typed/auxcard", "/mnt/sd1",
+                                           "vfat").code == OS_OK);
+  TEST_CHECK(os_block_automount_count() == 2u);
+  TEST_CHECK(os_block_automount_worker_spawn_count() == 2u);
+  TEST_CHECK(wait_condition_ms(pred_both_cards_mounted, 1000u));
+  {
+    os_block_automount_info snap0;
+    os_block_automount_info snap1;
+    TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &snap0).code == OS_OK);
+    TEST_CHECK(os_block_automount_get_info_alias(&k_aux, &snap1).code == OS_OK);
+    TEST_CHECK(os_block_automount_stop().code == OS_OK);
+    TEST_CHECK(strcmp(snap0.dev_path, "/dev/sd0") == 0);
+    TEST_CHECK(strcmp(snap0.mount_point, "/mnt/sd0") == 0);
+    TEST_CHECK(strcmp(snap1.dev_path, "/dev/sd1") == 0);
+    TEST_CHECK(strcmp(snap1.mount_point, "/mnt/sd1") == 0);
+  }
+  TEST_CHECK(os_block_automount_count() == 0u);
+  TEST_CHECK(!vfs_sim_is_mounted("/mnt/sd0") && !vfs_sim_is_mounted("/mnt/sd1"));
+
+  /* 15) Long fstype (> 32 chars) via C99 flexible array succeeds cleanly (ASan) */
+  {
+    const char *long_fs = "custom_long_filesystem_type_name_40chars";
+    TEST_CHECK(os_block_automount_start(&k_sd, "/mnt/sd0", long_fs).code == OS_OK);
+    TEST_CHECK(wait_condition_ms(pred_mounted, 1000u));
+    TEST_CHECK(os_block_automount_stop().code == OS_OK);
+    TEST_CHECK(os_block_automount_count() == 0u);
+  }
 
   os_platform_reset();
   host_fs_reset_blockdrivers();

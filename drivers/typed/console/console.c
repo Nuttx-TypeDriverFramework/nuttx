@@ -35,11 +35,25 @@
 #  include <nuttx/typed/uart.h>
 #endif
 
-#define CONSOLE_MAX_POLLWAITERS 4
+#ifndef CONFIG_OS_CONSOLE_MAX_POLLWAITERS
+#  define CONFIG_OS_CONSOLE_MAX_POLLWAITERS 4
+#endif
+
+#define CONSOLE_MAX_POLLWAITERS CONFIG_OS_CONSOLE_MAX_POLLWAITERS
 #define CONSOLE_TX_BUF_BYTES    256u
 #define CONSOLE_RX_BUF_BYTES    64u
 #define CONSOLE_ECHO_BUF_BYTES  64u
 #define CONSOLE_TX_TIMEOUT_MS   1000u
+
+#if defined(CONFIG_OS_DCACHE_LINE_BYTES)
+#  define CONSOLE_DMA_ALIGN CONFIG_OS_DCACHE_LINE_BYTES
+#elif defined(CONFIG_DCACHE_LINESIZE)
+#  define CONSOLE_DMA_ALIGN CONFIG_DCACHE_LINESIZE
+#elif defined(CONFIG_ARMV7M_DCACHE_LINESIZE)
+#  define CONSOLE_DMA_ALIGN CONFIG_ARMV7M_DCACHE_LINESIZE
+#else
+#  define CONSOLE_DMA_ALIGN 32
+#endif
 
 struct os_console_state
 {
@@ -56,6 +70,7 @@ struct os_console_state
   os_uart            uart;
   os_uart_listener   rx_listener;
   uint8_t            rx_buf[CONSOLE_RX_BUF_BYTES];
+  uint8_t            src_span_bits[(CONSOLE_TX_BUF_BYTES + 7u) / 8u];
   uint32_t           rx_len;
   uint32_t           rx_offset;
   bool               rx_disabled;
@@ -65,7 +80,8 @@ struct os_console_state
 };
 
 #if defined(CONFIG_OS_UART)
-static uint8_t g_console_tx_buf[CONSOLE_TX_BUF_BYTES] aligned_data(32);
+static uint8_t g_console_tx_buf[CONSOLE_TX_BUF_BYTES]
+    aligned_data(CONSOLE_DMA_ALIGN);
 #endif
 
 static struct os_console_state g_console =
@@ -119,22 +135,31 @@ static bool console_irqs_disabled(void)
     }
 #  endif
 
-#  if defined(CONFIG_ARCH_ARMV7M) || defined(CONFIG_ARCH_ARMV8M_MAIN) || \
-      defined(CONFIG_ARCH_ARMV8M_BASE)
+#  if defined(CONFIG_ARCH_ARMV7M) || defined(CONFIG_ARCH_ARMV8M_MAIN)
   if (getbasepri() != 0u || (getprimask() & 1u) != 0u)
     {
       return true;
     }
-#  elif defined(CONFIG_ARCH_ARMV6M)
+#  elif defined(CONFIG_ARCH_ARMV6M) || defined(CONFIG_ARCH_ARMV8M_BASE)
   if ((getprimask() & 1u) != 0u)
     {
       return true;
     }
-#  elif defined(CONFIG_ARCH_SIM)
-  if (up_irq_flags() != 0)
-    {
-      return true;
-    }
+#  elif defined(__NuttX__)
+  /* Portable fallback for non-ARM-M NuttX architectures (ARM64, RISC-V,
+   * ARMv7-A/R, Xtensa, x86, SIM): up_irq_save() returns the prior IRQ mask
+   * and disables interrupts; a second up_irq_save() returns the disabled mask.
+   * When IRQs were already masked (spinlock / critical section), prev == disabled.
+   */
+  {
+    irqstate_t prev = up_irq_save();
+    irqstate_t disabled = up_irq_save();
+    up_irq_restore(prev);
+    if (prev == disabled)
+      {
+        return true;
+      }
+  }
 #  endif
 
   return false;
@@ -156,6 +181,7 @@ static bool console_can_use_typed_tx(void)
          !OSINIT_IS_PANIC() &&
          !up_interrupt_context() &&
          !console_irqs_disabled() &&
+         sched_lockcount() == 0 &&
          !sched_idletask() &&
          !nxmutex_is_hold(&g_console.tx_lock);
 }
@@ -235,7 +261,6 @@ static ssize_t console_write_formatted(const char *buffer, size_t buflen,
 #if defined(CONFIG_OS_UART)
   if (console_can_use_typed_tx())
     {
-      uint16_t src_span[CONSOLE_TX_BUF_BYTES];
       uint32_t batch = 0u;
       size_t confirmed_src = 0u;
       int ret = nxmutex_lock(&g_console.tx_lock);
@@ -270,7 +295,9 @@ static ssize_t console_write_formatted(const char *buffer, size_t buflen,
                                                  &wire_sent);
               for (k = 0u; k < wire_sent && k < batch; k++)
                 {
-                  confirmed_src += src_span[k];
+                  confirmed_src +=
+                      (size_t)((g_console.src_span_bits[k >> 3u] >>
+                                (k & 7u)) & 1u);
                 }
               batch = 0u;
               if (rc < 0)
@@ -284,12 +311,14 @@ static ssize_t console_write_formatted(const char *buffer, size_t buflen,
           if (insert_cr)
             {
               g_console_tx_buf[batch] = '\r';
-              src_span[batch] = 0u;
+              g_console.src_span_bits[batch >> 3u] &=
+                  (uint8_t)~(1u << (batch & 7u));
               batch++;
             }
 
           g_console_tx_buf[batch] = (uint8_t)ch;
-          src_span[batch] = 1u;
+          g_console.src_span_bits[batch >> 3u] |=
+              (uint8_t)(1u << (batch & 7u));
           batch++;
         }
 
@@ -301,7 +330,9 @@ static ssize_t console_write_formatted(const char *buffer, size_t buflen,
                                              &wire_sent);
           for (k = 0u; k < wire_sent && k < batch; k++)
             {
-              confirmed_src += src_span[k];
+              confirmed_src +=
+                  (size_t)((g_console.src_span_bits[k >> 3u] >>
+                            (k & 7u)) & 1u);
             }
           if (rc < 0)
             {

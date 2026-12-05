@@ -27,9 +27,83 @@ TestUsbDevFamilyRegistrationAndCodegen();
 TestUsbSerialAndBulkFamiliesEndToEnd();
 TestUsbMscFamilyEndToEnd();
 TestUsbNetAndFourInOneCompositeEndToEnd();
+TestSynthetic64ByteAndUncachedChipCacheLinePortability();
 
-Console.WriteLine("All UsbCompilerChecks (Batch 1 + Batch 2A + Batch 3 + Batch 4 + Batch 5 4-in-1 UsbNet) passed.");
+Console.WriteLine("All UsbCompilerChecks (Batch 1 + Batch 2A + Batch 3 + Batch 4 + Batch 5 4-in-1 UsbNet + 64B CacheLine) passed.");
 return 0;
+
+static void TestSynthetic64ByteAndUncachedChipCacheLinePortability()
+{
+    // 1. Synthetic 64-byte D-Cache chip (e.g. Cortex-A / RISC-V) -> zero 32u leak across USB, AdcStream, ConfigSymbols & typed_firmware.c!
+    var chip64 = new SyntheticCacheLineChip("SYNTH_A55_64B", 64u);
+    var board64 = new Synthetic64BPortabilityBoard(chip64, adcRingFrames: 128u);
+    var profile64 = HardwareProfile.From(board64, mainSourceFile: "board_64b.cs");
+    profile64.Validate();
+
+    Assert(profile64.ConfigSymbols.TryGetValue("OS_DCACHE_LINE_BYTES", out var dcacheSym64) &&
+           dcacheSym64.Value == "64",
+        $"64B chip must derive OS_DCACHE_LINE_BYTES=64, got '{dcacheSym64?.Value ?? "<missing>"}'.");
+
+    var usbDev64 = profile64.MainPlatform.Devices.OfType<TestRealUsbDevNode>().Single();
+    var usbBulk64 = profile64.MainPlatform.Devices.OfType<UsbBulkFunction>().Single();
+    var usbMsc64 = profile64.MainPlatform.Devices.OfType<UsbMscFunction>().Single();
+    var usbNet64 = profile64.MainPlatform.Devices.OfType<UsbNetFunction>().Single();
+    var usbSer64 = profile64.MainPlatform.Devices.OfType<UsbSerialFunction>().Single();
+    var adcStream64 = profile64.MainPlatform.Devices.OfType<SyntheticAdcStreamNode>().Single();
+
+    Assert(usbDev64.CacheLineBytes == 64u && usbDev64.EffectiveSetupDmaBufBytes == 64u,
+        $"64B USB dev must resolve CacheLineBytes=64 & SetupDmaBufBytes=64, got {usbDev64.CacheLineBytes}/{usbDev64.EffectiveSetupDmaBufBytes}.");
+    Assert(usbDev64.Storage.All(s => s.Align == 64u), "64B USB dev storage requests must align to 64u.");
+    Assert(usbBulk64.Storage.All(s => s.Align == 64u), "64B USB bulk storage requests must align to 64u.");
+    Assert(usbMsc64.Storage.All(s => s.Align == 64u), "64B USB MSC storage requests must align to 64u.");
+    Assert(usbNet64.NotifyBufBytes == 64u && usbNet64.Storage.All(s => s.Align == 64u),
+        $"64B USB NET must resolve NotifyBufBytes=64 and 64u align, got {usbNet64.NotifyBufBytes}.");
+    Assert(usbSer64.Storage.All(s => s.Align == 64u), "64B USB serial storage requests must align to 64u.");
+    Assert(adcStream64.EffectiveCacheLineBytes == 64u && adcStream64.Storage.Single().Align == 64u,
+        "64B AdcStream must align ring storage to 64u.");
+
+    byte[] fp64 = FirmwareFingerprintEmitter.ComputeBytes(profile64);
+    byte[] dtb64 = PlatformDtbWriter.Write(profile64.MainPlatform, fp64);
+    string fw64 = TypedFirmwareEmitter.Emit(profile64, dtb64, fp64);
+
+    Assert(fw64.Contains("_Alignas(64u) static uint8_t g_os_usb_dev_storage_pool[320u];", StringComparison.Ordinal) &&
+           fw64.Contains("_Alignas(64u) static uint8_t g_os_usb_bulk_storage_pool[", StringComparison.Ordinal) &&
+           fw64.Contains("_Alignas(64u) static uint8_t g_os_usb_msc_storage_pool[", StringComparison.Ordinal) &&
+           fw64.Contains("_Alignas(64u) static uint8_t g_os_usb_net_storage_pool[4160u];", StringComparison.Ordinal) &&
+           fw64.Contains("_Alignas(64u) static uint8_t g_os_usb_serial_storage_pool[", StringComparison.Ordinal) &&
+           fw64.Contains("_Alignas(64u) static uint8_t g_os_adc_stream_ring_pool[", StringComparison.Ordinal) &&
+           !fw64.Contains("_Alignas(32u)", StringComparison.Ordinal),
+        "64B chip typed_firmware.c must emit _Alignas(64u) for all USB & AdcStream storage pools with zero _Alignas(32u) leak.");
+
+    // Negative on 64B chip: AdcStream half-ring = 96 B (48 frames * 1 ch * 2 B = 96 B: multiple of 32, NOT 64!) must fail OSCFG_DMA_DOMAIN
+    bool badHalfRingRejected = false;
+    try
+    {
+        _ = HardwareProfile.From(new Synthetic64BPortabilityBoard(chip64, adcRingFrames: 96u), mainSourceFile: "board_64b_bad.cs");
+    }
+    catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_DMA_DOMAIN", StringComparison.Ordinal) &&
+                                          ex.Message.Contains("64-byte cache line", StringComparison.Ordinal))
+    {
+        badHalfRingRejected = true;
+    }
+    Assert(badHalfRingRejected, "64B chip must reject 96B AdcStream half-ring (not a multiple of 64B).");
+
+    // 2. Synthetic uncached chip (CacheLineBytes == 0 -> floor to 4u)
+    var chip4 = new SyntheticCacheLineChip("SYNTH_M4_UNCACHED", 0u);
+    var board4 = new Synthetic64BPortabilityBoard(chip4, adcRingFrames: 96u); // 96B half-ring is valid on 4B uncached chip!
+    var profile4 = HardwareProfile.From(board4, mainSourceFile: "board_4b.cs");
+    profile4.Validate();
+    Assert(profile4.ConfigSymbols.TryGetValue("OS_DCACHE_LINE_BYTES", out var dcacheSym4) &&
+           dcacheSym4.Value == "4",
+        $"Uncached chip must derive OS_DCACHE_LINE_BYTES=4, got '{dcacheSym4?.Value ?? "<missing>"}'.");
+    byte[] fp4 = FirmwareFingerprintEmitter.ComputeBytes(profile4);
+    byte[] dtb4 = PlatformDtbWriter.Write(profile4.MainPlatform, fp4);
+    string fw4 = TypedFirmwareEmitter.Emit(profile4, dtb4, fp4);
+    Assert(fw4.Contains("_Alignas(4u) static uint8_t g_os_usb_dev_storage_pool[288u];", StringComparison.Ordinal) &&
+           fw4.Contains("_Alignas(4u) static uint8_t g_os_adc_stream_ring_pool[", StringComparison.Ordinal) &&
+           !fw4.Contains("_Alignas(32u)", StringComparison.Ordinal),
+        "Uncached chip typed_firmware.c must emit _Alignas(4u) pools with zero _Alignas(32u) leak.");
+}
 
 static void TestUsbNetAndFourInOneCompositeEndToEnd()
 {
@@ -465,8 +539,8 @@ static void TestCBytesArenaBudgetRegressions()
         byte[] dtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
         string fwC = TypedFirmwareEmitter.Emit(profile, dtb, fp);
         uint arena = ExtractArenaBytes(fwC);
-        Assert(arena >= 8192u + 2048u,
-            $"[A1-1](a) Schema-only CBytes MaxBytes=8192 must reserve arena >= 10240, got {arena}.");
+        Assert(arena >= 8192u + 512u,
+            $"[A1-1](a) Schema-only CBytes MaxBytes=8192 must reserve arena >= 8704, got {arena}.");
     }
 
     // [A1-1](b): Main board has b0(16) + b1(8192); derived board populates BOTH b0 and b1 with 8192 B (16384 B total).
@@ -478,8 +552,8 @@ static void TestCBytesArenaBudgetRegressions()
         byte[] dtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
         string fwC = TypedFirmwareEmitter.Emit(profile, dtb, fp);
         uint arena = ExtractArenaBytes(fwC);
-        Assert(arena >= 16384u + 2048u,
-            $"[A1-1](b) Merged dual-device 8192B schema must reserve arena >= 18432, got {arena}.");
+        Assert(arena >= 16384u + 512u,
+            $"[A1-1](b) Merged dual-device 8192B schema must reserve arena >= 16896, got {arena}.");
     }
 
     // [A1-1](c): Main board has NO large-CBytes device, only AlsoSupport reserving it; derived board instantiates it with 8192 B!
@@ -491,8 +565,8 @@ static void TestCBytesArenaBudgetRegressions()
         byte[] dtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
         string fwC = TypedFirmwareEmitter.Emit(profile, dtb, fp);
         uint arena = ExtractArenaBytes(fwC);
-        Assert(arena >= 8192u + 2048u,
-            $"[A1-1](c) AlsoSupport CBytes driver must reserve arena >= 10240, got {arena}.");
+        Assert(arena >= 8192u + 512u,
+            $"[A1-1](c) AlsoSupport CBytes driver must reserve arena >= 8704, got {arena}.");
     }
 }
 
@@ -1960,6 +2034,89 @@ sealed class BadUsbNetConfigBoard : BoardDefinition
                     ntbInMaxBytes: ntbInMaxBytes,
                     ntbOutMaxBytes: 2048u,
                     netifPrefix: netifPrefix)
+            ];
+        }
+    }
+    public override FirmwareDecl Firmware => new()
+    {
+        Dtb = DtbPartition.Flash(0x080F0000, 16384)
+    };
+}
+
+sealed class SyntheticCacheLineChip(string name, uint cacheLineBytes) : IChip
+{
+    public string Name => name;
+    public string Architecture => "arm";
+    public IReadOnlyDictionary<string, string> Identity { get; } = new Dictionary<string, string>
+    {
+        ["flash_base"] = "0x08000000",
+        ["flash_bytes"] = "1048576",
+        ["ram_base"] = "0x24000000",
+        ["ram_bytes"] = "327680"
+    };
+    public IReadOnlyList<MemoryWindow> MemoryWindows { get; } =
+    [
+        new MemoryWindow(
+            "MAIN_RAM", 0x24000000UL, 0x24000000UL, 327680UL, 0xFFUL,
+            MemoryAccess.ReadWrite,
+            cacheLineBytes > 0u ? CachePolicy.WriteBack : CachePolicy.None,
+            cacheLineBytes)
+    ];
+    public IReadOnlyList<IProviderNode> Providers { get; } = [new StubProv()];
+}
+
+sealed class SyntheticAdcStreamNode(string name, IChip chip, uint ringFrames) : AdcStreamNodeBase(
+    name: name,
+    resolutionBits: 16,
+    channelCount: 1,
+    inputMode: AdcInputMode.SingleEnded,
+    fullScaleCode: 65535u,
+    vrefUv: 3_300_000u,
+    actualSampleHz: 20_000u,
+    ringFrames: ringFrames,
+    source: new SourceRef("board_64b.cs", name))
+{
+    private static readonly DriverRef SynthAdcStreamDrv = new(
+        "synth_adc_stream_driver", "synth,adc-stream", "<synth_adc_stream.h>", "SYNTH_ADC_STREAM",
+        AdcStreamFamily.Ref,
+        ConfigSchema: new CStruct(new CType("synth_adc_stream_driver_config_t", "<synth_adc_stream.h>"),
+        [
+            new CField("ring_buf", new CRefStorage(new StorageRequest("proto_ring", 1024u, ChipCacheGeometry.MinDmaAlignBytes))),
+            new CField("ring_bytes", new CInt(1024u, CIntKind.U32))
+        ]),
+        SupportsPoll: false, SupportsIrq: false, SupportsDma: true);
+
+    public override DriverRef Driver => SynthAdcStreamDrv;
+    protected override IChip Chip => chip;
+    public override IEnumerable<ResourceUse> Resources => [new ResourceUse(chip.Providers[0], CNull.Value, [])];
+    public override CValue HwConfig => new CStruct(SynthAdcStreamDrv.ConfigType,
+    [
+        new CField("ring_buf", new CRefStorage(RingStorage!)),
+        new CField("ring_bytes", new CInt(EffectiveRingBytes, CIntKind.U32))
+    ]);
+}
+
+sealed class Synthetic64BPortabilityBoard(IChip chip, uint adcRingFrames) : BoardDefinition
+{
+    private static readonly StubClock Clk = new();
+    private static readonly UsbDeviceIdentity Id = new(0x1209, 0x7264, 0x0100, "ICS", "64B Test", "ICS-64B");
+
+    public override string Name => "synth-" + chip.Name.ToLowerInvariant();
+    public override IChip Chip => chip;
+    public override IClockPlan Clock => Clk;
+    public override IEnumerable<IDeviceNode> Devices
+    {
+        get
+        {
+            var usb0 = new TestRealUsbDevNode("usb0", chip, UsbPhyKind.EmbeddedFs, TransportMode.Dma, Id);
+            return
+            [
+                usb0,
+                UsbSerialFunction.Create("usb_cdc0", parent: usb0),
+                UsbBulkFunction.Create("usb_bulk0", parent: usb0),
+                UsbNetFunction.CreateNcm("usb_net0", parent: usb0),
+                UsbMscFunction.Create("usb_msc0", parent: usb0),
+                new SyntheticAdcStreamNode("adc_s0", chip, adcRingFrames)
             ];
         }
     }

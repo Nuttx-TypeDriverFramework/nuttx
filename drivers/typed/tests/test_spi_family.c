@@ -4,6 +4,7 @@
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 #include <Windows.h>
 
+#include <nuttx/irq.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/typed/backend/mtd.h>
 #include <nuttx/typed/backend/mtd_storage.h>
@@ -296,6 +297,10 @@ static os_result mock_spi_xfer_poll(os_spi_backend *b,
         {
           miso = (uint8_t)(mosi ^ 0x5Au);
         }
+      else if (cs >= 0x1000u && cs < 0x1020u)
+        {
+          miso = (uint8_t)(mosi ^ (uint8_t)(cs & 0xFFu));
+        }
 
       if (rx_buf != NULL)
         {
@@ -337,6 +342,10 @@ static os_result mock_spi_xfer_irq(os_spi_backend *b,
       else if (cs == CS_SENSOR)
         {
           miso = (uint8_t)(mosi ^ 0x5Au);
+        }
+      else if (cs >= 0x1000u && cs < 0x1020u)
+        {
+          miso = (uint8_t)(mosi ^ (uint8_t)(cs & 0xFFu));
         }
 
       if (rx_buf != NULL)
@@ -939,10 +948,14 @@ static int test_w25qxx_mtd_and_two_board_storage_alias(void)
       .dev_capacity = 1u
     }
   };
+  static w25qxx_priv_storage w25qxx_priv_pool[1];
   const os_driver_entry drivers[2] =
   {
-    { "st,stm32h7-spi", &g_mock_spi_driver, g_spi_hw_fields, 1u },
-    { "winbond,w25qxx", &w25qxx_driver, g_w25qxx_hw_fields, 5u }
+    { "st,stm32h7-spi", &g_mock_spi_driver, g_spi_hw_fields, 1u, 0u, 0u, 0u },
+    {
+      "winbond,w25qxx", &w25qxx_driver, g_w25qxx_hw_fields, 5u,
+      (uintptr_t)w25qxx_priv_pool, 1u, (uint32_t)sizeof(w25qxx_priv_storage)
+    }
   };
   const os_provider_entry providers[1] =
   {
@@ -1148,8 +1161,12 @@ typedef struct mock_spi_dma_hw
   os_spi_bus *bus;
   uint32_t dma_step_calls;
   uint32_t poll_calls;
+  uint32_t abort_calls;
   uint32_t cs_assert_count;
   uint32_t cs_deassert_count;
+  uint32_t fail_on_step;
+  bool complete_in_isr;
+  bool hold_step;
   bool last_tx_inc;
   bool last_rx_inc;
   bool saw_bad_bus_addr;
@@ -1250,6 +1267,11 @@ static os_result mock_spi_xfer_dma(os_spi_backend *b,
       return (os_result){ OS_DMA_UNREACHABLE, OS_DOMAIN_SPI, 0u, 0u };
     }
 
+  if (hw->hold_step)
+    {
+      return OS_RESULT_OK;
+    }
+
   for (i = 0u; i < len; i++)
     {
       uint8_t mosi = ((const uint8_t *)tx_bus_addr)[tx_inc ? i : 0u];
@@ -1266,13 +1288,30 @@ static os_result mock_spi_xfer_dma(os_spi_backend *b,
       ((uint8_t *)rx_bus_addr)[rx_inc ? i : 0u] = miso;
     }
 
-  os_spi_backend_transfer_done(hw->bus, OS_RESULT_OK);
+  {
+    os_result cb_res = (hw->fail_on_step > 0u &&
+                        hw->dma_step_calls == hw->fail_on_step)
+                         ? ((os_result){ OS_IO_ERROR, OS_DOMAIN_SPI, 0u, 0u })
+                         : OS_RESULT_OK;
+    if (hw->complete_in_isr)
+      {
+        bool prev_isr = g_host_in_isr;
+        g_host_in_isr = true;
+        os_spi_backend_transfer_done(hw->bus, cb_res);
+        g_host_in_isr = prev_isr;
+      }
+    else
+      {
+        os_spi_backend_transfer_done(hw->bus, cb_res);
+      }
+  }
   return OS_RESULT_OK;
 }
 
 static void mock_spi_dma_abort(os_spi_backend *b)
 {
-  (void)b;
+  mock_spi_dma_hw *hw = OS_CONTAINER_OF(b, mock_spi_dma_hw, base);
+  hw->abort_calls++;
 }
 
 static os_result mock_spi_dma_shutdown(os_spi_backend *b)
@@ -1306,7 +1345,7 @@ static const os_spi_backend_ops g_hybrid_spi_ops =
 static int test_spi_dma_ioc_split_ops_and_canaries(void)
 {
   os_memory_window wins[4];
-  os_dma_bounce_pool pool;
+  os_dma_heap_desc heap;
   os_memory_topology topo;
   _Alignas(32) uint8_t tx7[7] = { 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u };
   _Alignas(32) uint8_t rx7[7] = { 0u };
@@ -1378,16 +1417,20 @@ static int test_spi_dma_ioc_split_ops_and_canaries(void)
   wins[3].cache_policy = OS_CACHE_POLICY_NONE;
   wins[3].cache_line_bytes = 0u;
 
-  pool.buffer = g_spi_cpu_cache.bounce_pool;
-  pool.block_bytes = 128u;
-  pool.block_count = 4u;
-  pool.master_mask = (UINT64_C(1) << 1);
+  memset(&heap, 0, sizeof(heap));
+  heap.name = "axi_dma_heap";
+  heap.cpu_base = (uintptr_t)g_spi_cpu_cache.bounce_pool;
+  heap.size = sizeof(g_spi_cpu_cache.bounce_pool);
+  heap.master_mask = (UINT64_C(1) << 1);
+  heap.preference = 0u;
+  heap.use_krn_heap = false;
 
+  memset(&topo, 0, sizeof(topo));
   topo.windows = wins;
   topo.window_count = 4u;
   topo.cache_ops = &g_spi_sim_cache_ops;
-  topo.bounce_pools = &pool;
-  topo.bounce_pool_count = 1u;
+  topo.heaps = &heap;
+  topo.heap_count = 1u;
   TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
 
   memset(&bus_dev, 0, sizeof(bus_dev));
@@ -1445,8 +1488,8 @@ static int test_spi_dma_ioc_split_ops_and_canaries(void)
     }
 
   /* 4. Half-duplex os_spi_send of 400B from non-DMA DTCM:
-   *    Framework MUST stream 4 bounce chunks (128+128+128+16) and sink RX
-   *    into dummy_rx (rx_inc=false)!
+   *    Framework streams 2 bounce chunks (256+144, capped by tx_max_step_bytes=256)
+   *    using dynamic DMA heap and sinks RX into dummy_rx (rx_inc=false)!
    */
   for (i = 0u; i < 400u; i++)
     {
@@ -1456,7 +1499,7 @@ static int test_spi_dma_ioc_split_ops_and_canaries(void)
   g_mock_spi_dma.captured_mosi_len = 0u;
   TEST_CHECK(os_spi_send(h, g_spi_dtcm, 400u, OS_DEADLINE_MS(200)).code == OS_OK);
   TEST_CHECK(!g_mock_spi_dma.saw_bad_bus_addr);
-  TEST_CHECK(g_mock_spi_dma.dma_step_calls == 4u);
+  TEST_CHECK(g_mock_spi_dma.dma_step_calls == 2u);
   TEST_CHECK(g_mock_spi_dma.last_tx_inc);
   TEST_CHECK(!g_mock_spi_dma.last_rx_inc);
   TEST_CHECK(g_mock_spi_dma.captured_mosi_len == 400u);
@@ -1515,7 +1558,7 @@ static _Alignas(32) uint8_t g_spi_ro_flash[128];
 static int test_spi_poll_tier_and_dma_micro_fastpath(void)
 {
   os_memory_window wins[3];
-  os_dma_bounce_pool pool;
+  os_dma_heap_desc heap;
   os_memory_topology topo;
   os_spi_dev poll_dev;
   os_device_desc bus_dev;
@@ -1655,16 +1698,20 @@ static int test_spi_poll_tier_and_dma_micro_fastpath(void)
     wins[2].cache_policy = OS_CACHE_POLICY_NONE;
     wins[2].cache_line_bytes = 0u;
 
-    pool.buffer = g_spi_cpu_cache.bounce_pool;
-    pool.block_bytes = 128u;
-    pool.block_count = 4u;
-    pool.master_mask = (UINT64_C(1) << 1);
+    memset(&heap, 0, sizeof(heap));
+    heap.name = "axi_dma_heap";
+    heap.cpu_base = (uintptr_t)g_spi_cpu_cache.bounce_pool;
+    heap.size = sizeof(g_spi_cpu_cache.bounce_pool);
+    heap.master_mask = (UINT64_C(1) << 1);
+    heap.preference = 0u;
+    heap.use_krn_heap = false;
 
+    memset(&topo, 0, sizeof(topo));
     topo.windows = wins;
     topo.window_count = 3u;
     topo.cache_ops = &g_spi_sim_cache_ops;
-    topo.bounce_pools = &pool;
-    topo.bounce_pool_count = 1u;
+    topo.heaps = &heap;
+    topo.heap_count = 1u;
     TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
 
     memset(&bus_dev, 0, sizeof(bus_dev));
@@ -1758,6 +1805,399 @@ static int test_spi_poll_tier_and_dma_micro_fastpath(void)
   return 0;
 }
 
+static int test_spi_dma_isr_bounced_and_abort(void)
+{
+  os_memory_window wins[2];
+  os_dma_heap_desc heap;
+  os_memory_topology topo;
+  os_dma_heap_info hinfo;
+  os_spi_family_config_t dma_cfg =
+  {
+    .max_hz = 25000000u,
+    .max_sessions = 2u,
+    .dma = { OS_TRANSPORT_DMA, 1u, 1u, 96u, OS_TRANSPORT_DMA, 1u, 1u, 96u }
+  };
+  os_device_desc bus_dev;
+  os_spi_slave_config slv = { CS_SENSOR, 10000000u, OS_SPI_MODE_0, 8u, false };
+  os_spi h = { 0u };
+  uint32_t i;
+
+  os_spi_family_reset();
+  os_dma_reset();
+  memset(&g_spi_cpu_cache, 0, sizeof(g_spi_cpu_cache));
+  memset(g_spi_phys_ram, 0x77, sizeof(g_spi_phys_ram));
+  memset(&g_mock_spi_dma, 0, sizeof(g_mock_spi_dma));
+  g_mock_spi_dma.complete_in_isr = true;
+
+  wins[0].name = "axi_sram_wb";
+  wins[0].cpu_base = (uintptr_t)&g_spi_cpu_cache;
+  wins[0].dma_base = (uintptr_t)g_spi_phys_ram;
+  wins[0].size = sizeof(g_spi_cpu_cache);
+  wins[0].master_mask = (UINT64_C(1) << 1);
+  wins[0].access = OS_MEMORY_ACCESS_RW;
+  wins[0].cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+  wins[0].cache_line_bytes = SPI_TEST_CACHE_LINE;
+
+  wins[1].name = "dtcm";
+  wins[1].cpu_base = (uintptr_t)g_spi_dtcm;
+  wins[1].dma_base = (uintptr_t)g_spi_dtcm;
+  wins[1].size = sizeof(g_spi_dtcm);
+  wins[1].master_mask = 0ULL;
+  wins[1].access = OS_MEMORY_ACCESS_RW;
+  wins[1].cache_policy = OS_CACHE_POLICY_NONE;
+  wins[1].cache_line_bytes = 0u;
+
+  memset(&heap, 0, sizeof(heap));
+  heap.name = "axi_dma_heap";
+  heap.cpu_base = (uintptr_t)g_spi_cpu_cache.bounce_pool;
+  heap.size = sizeof(g_spi_cpu_cache.bounce_pool);
+  heap.master_mask = (UINT64_C(1) << 1);
+  heap.preference = 0u;
+  heap.use_krn_heap = false;
+
+  memset(&topo, 0, sizeof(topo));
+  topo.windows = wins;
+  topo.window_count = 2u;
+  topo.cache_ops = &g_spi_sim_cache_ops;
+  topo.heaps = &heap;
+  topo.heap_count = 1u;
+  TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+
+  memset(&bus_dev, 0, sizeof(bus_dev));
+  bus_dev.name = "spi_dma_isr0";
+  bus_dev.family = OS_FAMILY_SPI;
+  bus_dev.init_level = OS_INIT_LEVEL_BUS;
+  bus_dev.driver = &g_mock_spi_driver;
+  bus_dev.runtime = (uint8_t *)&g_spi_cpu_cache.spi_dev;
+  bus_dev.family_config = (uint8_t *)&dma_cfg;
+  bus_dev.state = OS_DEVICE_STATE_READY;
+
+  g_mock_spi_dma.base.ops = &g_dma_only_spi_ops;
+  g_mock_spi_dma.bus = os_spi_backend_register(&bus_dev, &g_mock_spi_dma.base);
+  TEST_CHECK(g_mock_spi_dma.bus != NULL);
+  TEST_CHECK(os_spi_open_device(&bus_dev, &slv, &h).code == OS_OK);
+
+  /* Case 1: Single-step bounced SPI DMA with g_host_in_isr = true during callback */
+  for (i = 0u; i < 64u; i++)
+    {
+      g_spi_dtcm[i] = (uint8_t)(0x41u + i);
+    }
+  g_mock_spi_dma.dma_step_calls = 0u;
+  g_mock_spi_dma.captured_mosi_len = 0u;
+  TEST_CHECK(os_spi_send(h, g_spi_dtcm, 64u, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(g_mock_spi_dma.dma_step_calls == 1u);
+  TEST_CHECK(g_mock_spi_dma.captured_mosi_len == 64u);
+  TEST_CHECK(memcmp(g_mock_spi_dma.captured_mosi, g_spi_dtcm, 64u) == 0);
+  TEST_CHECK(os_dma_get_heap_info(0u, &hinfo, NULL, 0u).code == OS_OK && hinfo.alloc_count == 0u);
+  /* Re-applying topology succeeds only when g_active_mappings == 0 */
+  TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+
+  /* Case 2: Multi-step unaligned WB RX (head 27B bounce + body 64B ZC + tail 15B bounce)
+   *         completing in ISR context; canaries & payload verified, zero leaks.
+   */
+  memset(g_spi_cpu_cache.wb_rx, 0xD4, sizeof(g_spi_cpu_cache.wb_rx));
+  g_mock_spi_dma.dma_step_calls = 0u;
+  TEST_CHECK(os_spi_recv(h, &g_spi_cpu_cache.wb_rx[5], 106u,
+                         OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(g_mock_spi_dma.dma_step_calls == 3u);
+  for (i = 0u; i < 5u; i++)
+    {
+      TEST_CHECK(g_spi_cpu_cache.wb_rx[i] == 0xD4u);
+    }
+  for (i = 5u; i < 111u; i++)
+    {
+      TEST_CHECK(g_spi_cpu_cache.wb_rx[i] == (uint8_t)(0xFFu ^ 0x5Au));
+    }
+  for (i = 111u; i < 128u; i++)
+    {
+      TEST_CHECK(g_spi_cpu_cache.wb_rx[i] == 0xD4u);
+    }
+  TEST_CHECK(os_dma_get_heap_info(0u, &hinfo, NULL, 0u).code == OS_OK && hinfo.alloc_count == 0u);
+  TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+
+  /* Case 3: Multi-step full-duplex DTCM->DTCM (250B = 96+96+58, 3 bounced steps in ISR) */
+  for (i = 0u; i < 250u; i++)
+    {
+      g_spi_dtcm[i] = (uint8_t)((i * 13u + 7u) & 0xFFu);
+      g_spi_dtcm[256u + i] = 0x00u;
+    }
+  g_mock_spi_dma.dma_step_calls = 0u;
+  g_mock_spi_dma.captured_mosi_len = 0u;
+  TEST_CHECK(os_spi_transfer(h, g_spi_dtcm, g_spi_dtcm + 256u, 250u,
+                             OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(g_mock_spi_dma.dma_step_calls == 3u);
+  for (i = 0u; i < 250u; i++)
+    {
+      TEST_CHECK(g_spi_dtcm[256u + i] == (uint8_t)(g_spi_dtcm[i] ^ 0x5Au));
+    }
+  TEST_CHECK(os_dma_get_heap_info(0u, &hinfo, NULL, 0u).code == OS_OK && hinfo.alloc_count == 0u);
+  TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+
+  /* Case 4: Mid-stream DMA error reported from ISR on step 2 -> OS_IO_ERROR, zero leaks */
+  g_mock_spi_dma.dma_step_calls = 0u;
+  g_mock_spi_dma.fail_on_step = 2u;
+  TEST_CHECK(os_spi_transfer(h, g_spi_dtcm, g_spi_dtcm + 256u, 250u,
+                             OS_DEADLINE_MS(200)).code == OS_IO_ERROR);
+  g_mock_spi_dma.fail_on_step = 0u;
+  TEST_CHECK(g_mock_spi_dma.dma_step_calls == 2u);
+  TEST_CHECK(os_dma_get_heap_info(0u, &hinfo, NULL, 0u).code == OS_OK && hinfo.alloc_count == 0u);
+  TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+
+  /* Case 5: Stalled bounced DMA step -> deadline timeout aborts HW & frees all mappings */
+  g_mock_spi_dma.hold_step = true;
+  g_mock_spi_dma.abort_calls = 0u;
+  TEST_CHECK(os_spi_transfer(h, g_spi_dtcm, g_spi_dtcm + 256u, 64u,
+                             OS_DEADLINE_MS(15)).code == OS_TIMEOUT);
+  g_mock_spi_dma.hold_step = false;
+  TEST_CHECK(g_mock_spi_dma.abort_calls == 1u);
+  TEST_CHECK(os_dma_get_heap_info(0u, &hinfo, NULL, 0u).code == OS_OK && hinfo.alloc_count == 0u);
+  TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+
+  TEST_CHECK(os_spi_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+  os_spi_family_reset();
+  os_dma_reset();
+  return 0;
+}
+
+typedef struct spi_16_worker_ctx
+{
+  os_spi h;
+  uint32_t cs_id;
+  uint32_t rounds;
+  bool ok;
+} spi_16_worker_ctx;
+
+static DWORD WINAPI spi_16_worker_thread(LPVOID arg)
+{
+  spi_16_worker_ctx *ctx = (spi_16_worker_ctx *)arg;
+  uint8_t tx[8];
+  uint8_t rx[8];
+  uint32_t r;
+  uint32_t i;
+
+  ctx->ok = true;
+  for (r = 0u; r < ctx->rounds; r++)
+    {
+      for (i = 0u; i < sizeof(tx); i++)
+        {
+          tx[i] = (uint8_t)((ctx->cs_id * 7u + r * 13u + i) & 0xFFu);
+          rx[i] = 0u;
+        }
+      if (os_spi_transfer(ctx->h, tx, rx, sizeof(tx),
+                          OS_DEADLINE_MS(1000)).code != OS_OK)
+        {
+          ctx->ok = false;
+          return 1u;
+        }
+      for (i = 0u; i < sizeof(tx); i++)
+        {
+          if (rx[i] != (uint8_t)(tx[i] ^ (uint8_t)(ctx->cs_id & 0xFFu)))
+            {
+              ctx->ok = false;
+              return 1u;
+            }
+        }
+    }
+  return 0u;
+}
+
+static int test_spi_unlimited_16_slaves_stress(void)
+{
+  enum { SLAVE_COUNT = 16 };
+  os_spi_dev spi_storage;
+  os_spi_family_config_t fam_cfg =
+  {
+    .max_hz = 25000000u,
+    .max_sessions = 0u, /* Unlimited dynamic intrusive session list */
+    .dma =
+    {
+      .tx_mode = OS_TRANSPORT_IRQ,
+      .tx_master_id = 0u,
+      .tx_align_bytes = 1u,
+      .tx_max_step_bytes = 0u,
+      .rx_mode = OS_TRANSPORT_IRQ,
+      .rx_master_id = 0u,
+      .rx_align_bytes = 1u,
+      .rx_max_step_bytes = 0u
+    }
+  };
+  struct mock_clk_cfg clk_cfg = { 7u };
+  os_resource clk_res =
+  {
+    .kind        = OS_RESOURCE_CLOCK,
+    .provider    = &g_mock_clk_prov.base,
+    .config      = (const uint8_t *)&clk_cfg,
+    .config_size = sizeof(clk_cfg)
+  };
+  os_device_desc bus_dev;
+  os_spi handles[SLAVE_COUNT];
+  os_spi stale[SLAVE_COUNT];
+  spi_16_worker_ctx workers[SLAVE_COUNT];
+  HANDLE threads[SLAVE_COUNT];
+  uint8_t tx[4];
+  uint8_t rx[4];
+  uint32_t i;
+  uint32_t j;
+
+  os_spi_family_reset();
+  memset(&g_mock_spi, 0, sizeof(g_mock_spi));
+  g_mock_spi.base.ops = &g_mock_spi_ops;
+  g_mock_spi.lock = SP_UNLOCKED;
+  g_mock_spi.active_cs = OS_SPI_CS_NONE;
+  g_bus_clk_enables = 0u;
+  g_bus_clk_disables = 0u;
+
+  memset(&spi_storage, 0, sizeof(spi_storage));
+  memset(&bus_dev, 0, sizeof(bus_dev));
+  bus_dev.name = "spi_unlimited";
+  bus_dev.family = OS_FAMILY_SPI;
+  bus_dev.init_level = OS_INIT_LEVEL_BUS;
+  bus_dev.driver = &g_mock_spi_driver;
+  bus_dev.family_config = (uint8_t *)&fam_cfg;
+  bus_dev.runtime = (uint8_t *)&spi_storage;
+  bus_dev.resources = &clk_res;
+  bus_dev.resource_count = 1u;
+  bus_dev.state = OS_DEVICE_STATE_READY;
+
+  g_mock_spi.bus = os_spi_backend_register(&bus_dev, &g_mock_spi.base);
+  TEST_CHECK(g_mock_spi.bus != NULL);
+
+  /* Open 16 slave sessions simultaneously on the same SPI bus */
+  for (i = 0u; i < SLAVE_COUNT; i++)
+    {
+      os_spi_slave_config cfg =
+      {
+        .cs_id = 0x1001u + i,
+        .max_hz = 1000000u + i * 500000u,
+        .mode = (os_spi_mode)(i & 3u),
+        .bits_per_word = 8u,
+        .lsb_first = false
+      };
+      handles[i].v = 0u;
+      TEST_CHECK(os_spi_open_device(&bus_dev, &cfg, &handles[i]).code == OS_OK);
+      TEST_CHECK(handles[i].v != 0u);
+      stale[i] = handles[i];
+      for (j = 0u; j < i; j++)
+        {
+          TEST_CHECK(handles[i].v != handles[j].v);
+        }
+    }
+  TEST_CHECK(g_bus_clk_enables == 1u);
+
+  /* Duplicate CS on an open slave must still be rejected with OS_BUSY */
+  {
+    os_spi_slave_config dup_cfg =
+    {
+      .cs_id = 0x1009u,
+      .max_hz = 4000000u,
+      .mode = OS_SPI_MODE_0,
+      .bits_per_word = 8u,
+      .lsb_first = false
+    };
+    os_spi dup_h = { 0u };
+    TEST_CHECK(os_spi_open_device(&bus_dev, &dup_cfg, &dup_h).code == OS_BUSY);
+    TEST_CHECK(dup_h.v == 0u);
+  }
+
+  /* Concurrent interleaved transfers from 16 worker threads */
+  for (i = 0u; i < SLAVE_COUNT; i++)
+    {
+      workers[i].h = handles[i];
+      workers[i].cs_id = 0x1001u + i;
+      workers[i].rounds = 8u;
+      workers[i].ok = false;
+      threads[i] = CreateThread(NULL, 0u, spi_16_worker_thread,
+                                &workers[i], 0u, NULL);
+      TEST_CHECK(threads[i] != NULL);
+    }
+
+  for (i = 0u; i < SLAVE_COUNT; i++)
+    {
+      TEST_CHECK(WaitForSingleObject(threads[i], 5000u) == WAIT_OBJECT_0);
+      CloseHandle(threads[i]);
+      TEST_CHECK(workers[i].ok);
+    }
+
+  /* Out-of-order close: close even indices first */
+  for (i = 0u; i < SLAVE_COUNT; i += 2u)
+    {
+      TEST_CHECK(os_spi_close(handles[i], OS_DEADLINE_MS(200)).code == OS_OK);
+      TEST_CHECK(g_mock_spi.shutdown_calls == 0u);
+      TEST_CHECK(g_bus_clk_disables == 0u);
+    }
+
+  /* Closed handles must be rejected by transfer/abort/close */
+  for (i = 0u; i < SLAVE_COUNT; i += 2u)
+    {
+      tx[0] = 0x55u;
+      TEST_CHECK(os_spi_transfer(stale[i], tx, rx, 1u,
+                                 OS_DEADLINE_MS(50)).code == OS_NOT_FOUND);
+      TEST_CHECK(os_spi_abort(stale[i]).code == OS_NOT_FOUND);
+      TEST_CHECK(os_spi_close(stale[i], OS_DEADLINE_MS(50)).code == OS_NOT_FOUND);
+    }
+
+  /* Remaining odd handles still transfer cleanly */
+  for (i = 1u; i < SLAVE_COUNT; i += 2u)
+    {
+      uint32_t cs = 0x1001u + i;
+      for (j = 0u; j < sizeof(tx); j++)
+        {
+          tx[j] = (uint8_t)(0x30u + i + j);
+          rx[j] = 0u;
+        }
+      TEST_CHECK(os_spi_transfer(handles[i], tx, rx, sizeof(tx),
+                                 OS_DEADLINE_MS(200)).code == OS_OK);
+      for (j = 0u; j < sizeof(tx); j++)
+        {
+          TEST_CHECK(rx[j] == (uint8_t)(tx[j] ^ (uint8_t)(cs & 0xFFu)));
+        }
+    }
+
+  /* Re-open a previously closed CS: handle value must differ, stale still fails */
+  {
+    os_spi_slave_config reopen_cfg =
+    {
+      .cs_id = 0x1001u,
+      .max_hz = 2000000u,
+      .mode = OS_SPI_MODE_0,
+      .bits_per_word = 8u,
+      .lsb_first = false
+    };
+    os_spi reopened = { 0u };
+    TEST_CHECK(os_spi_open_device(&bus_dev, &reopen_cfg, &reopened).code == OS_OK);
+    TEST_CHECK(reopened.v != 0u && reopened.v != stale[0].v);
+    TEST_CHECK(os_spi_transfer(stale[0], tx, rx, 1u,
+                               OS_DEADLINE_MS(50)).code == OS_NOT_FOUND);
+    TEST_CHECK(os_spi_transfer(reopened, tx, rx, sizeof(tx),
+                               OS_DEADLINE_MS(200)).code == OS_OK);
+    TEST_CHECK(os_spi_close(reopened, OS_DEADLINE_MS(200)).code == OS_OK);
+  }
+
+  /* Close remaining odd handles in reverse order -> last close shuts down bus */
+  for (i = SLAVE_COUNT - 1u; i < SLAVE_COUNT; i -= 2u)
+    {
+      TEST_CHECK(os_spi_close(handles[i], OS_DEADLINE_MS(200)).code == OS_OK);
+    }
+  TEST_CHECK(g_mock_spi.shutdown_calls == 1u);
+  TEST_CHECK(g_bus_clk_disables == 1u);
+
+  /* Open 4 handles and reset without closing to verify ASan zero-leak teardown */
+  for (i = 0u; i < 4u; i++)
+    {
+      os_spi_slave_config cfg =
+      {
+        .cs_id = 0x1001u + i,
+        .max_hz = 2000000u,
+        .mode = OS_SPI_MODE_0,
+        .bits_per_word = 8u,
+        .lsb_first = false
+      };
+      TEST_CHECK(os_spi_open_device(&bus_dev, &cfg, &handles[i]).code == OS_OK);
+    }
+  os_spi_family_reset();
+  return 0;
+}
+
 int main(void)
 {
   if (test_spi_multi_slave_arbitration_and_abort() != 0)
@@ -1776,6 +2216,16 @@ int main(void)
     }
 
   if (test_spi_poll_tier_and_dma_micro_fastpath() != 0)
+    {
+      return 1;
+    }
+
+  if (test_spi_dma_isr_bounced_and_abort() != 0)
+    {
+      return 1;
+    }
+
+  if (test_spi_unlimited_16_slaves_stress() != 0)
     {
       return 1;
     }

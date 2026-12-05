@@ -45,7 +45,7 @@ class WorkspaceTest(unittest.TestCase):
             self.assertEqual(
                 sorted(p.name for p in (build / "generated/typed").iterdir()),
                 ["board-dtb.hex", "board.dtb", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld",
-                 "ics-stm32h723zg-b-dtb.hex", "ics-stm32h723zg-b.dtb", "typed_firmware.c"],
+                 "ics-stm32h723zg-b-dtb.hex", "ics-stm32h723zg-b.dtb", "onchip_heap_spec.json", "typed_firmware.c"],
             )
             self.assertEqual(list(build.rglob("*.dts")), [])
             self.assertFalse(header.exists())

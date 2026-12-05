@@ -29,13 +29,20 @@ foreach (var (sym, expectedSource) in new (string, string)[]
     ("OS_DMA", "nuttx/drivers/typed/CSConfig.cs"),
     ("OS_UART", "nuttx/drivers/typed/uart/CSConfig.cs"),
     ("OS_SPI", "nuttx/drivers/typed/spi/CSConfig.cs"),
+    ("OS_I2C", "nuttx/drivers/typed/i2c/CSConfig.cs"),
     ("OS_MTD", "nuttx/drivers/typed/mtd/CSConfig.cs"),
     ("OS_BLOCK", "nuttx/drivers/typed/block/CSConfig.cs"),
     ("OS_SDMMC", "nuttx/drivers/typed/sdmmc/CSConfig.cs"),
+    ("OS_GPIO", "nuttx/drivers/typed/gpio/CSConfig.cs"),
+    ("OS_PWM", "nuttx/drivers/typed/pwm/CSConfig.cs"),
     ("STM32H7_UART", "modules/ST/soc/stm32/h7/CSConfig.cs"),
     ("STM32H7_SPI", "modules/ST/soc/stm32/h7/CSConfig.cs"),
+    ("STM32H7_I2C", "modules/ST/soc/stm32/h7/CSConfig.cs"),
     ("STM32H7_SDMMC", "modules/ST/soc/stm32/h7/CSConfig.cs"),
     ("STM32H7_FMC_SDRAM", "modules/ST/soc/stm32/h7/CSConfig.cs"),
+    ("STM32H7_GPIO_DRIVER", "modules/ST/soc/stm32/h7/CSConfig.cs"),
+    ("STM32H7_TIM", "modules/ST/soc/stm32/h7/CSConfig.cs"),
+    ("STM32H7_PWM", "modules/ST/soc/stm32/h7/CSConfig.cs"),
 })
 {
     Check(discoveredPromptless.TryGetValue(sym, out string? actualSrc) &&
@@ -59,7 +66,7 @@ foreach (var (sym, expectedSource) in new (string, string)[]
     Check(cfgA.Find("STM32H7_UART").ReadOnlyReason.Contains("uart0", StringComparison.Ordinal),
         $"Scenario A: STM32H7_UART ReadOnlyReason must cite uart0, got '{cfgA.Find("STM32H7_UART").ReadOnlyReason}'");
 
-    foreach (string disabledSym in new[] { "OS_SPI", "STM32H7_SPI", "STM32H7_SDMMC", "OS_MTD", "OS_BLOCK", "OS_SDMMC" })
+    foreach (string disabledSym in new[] { "OS_SPI", "STM32H7_SPI", "OS_I2C", "STM32H7_I2C", "STM32H7_SDMMC", "OS_MTD", "OS_BLOCK", "OS_SDMMC", "OS_GPIO", "STM32H7_GPIO_DRIVER", "OS_PWM", "STM32H7_TIM", "STM32H7_PWM" })
     {
         var node = cfgA.Find(disabledSym);
         Check(node.Value == "n" && !node.Editable &&
@@ -142,6 +149,18 @@ foreach (var (sym, expectedSource) in new (string, string)[]
           headerB.Contains("#define CONFIG_W25QXX 1", StringComparison.Ordinal) &&
           !headerB.Contains("CONFIG_OS_DMA", StringComparison.Ordinal),
         "Scenario B: config.h must define UART + reserved SPI + W25QXX and omit OS_DMA");
+
+    // Verify exact driver private pool sizing: real Stm32H7UartNode emits priv pool [1u],
+    // while synthetic mock DriverRefs with PrivStateType == null emit 0u/0u/0u.
+    byte[] fpB = FirmwareFingerprintEmitter.ComputeBytes(profileB);
+    byte[] dtbB = PlatformDtbWriter.Write(profileB.MainPlatform, fpB);
+    string fwB = TypedFirmwareEmitter.Emit(profileB, dtbB, fpB);
+    Check(fwB.Contains("static stm32h7_uart_priv_storage g_os_drv_priv_stm32h7_uart_driver[1u];", StringComparison.Ordinal) &&
+          fwB.Contains(".priv_pool = (uintptr_t)g_os_drv_priv_stm32h7_uart_driver,\n    .priv_pool_cap = 1u,\n    .priv_stride = (uint32_t)sizeof(stm32h7_uart_priv_storage)", StringComparison.Ordinal) &&
+          fwB.Contains(".priv_pool = 0u,\n    .priv_pool_cap = 0u,\n    .priv_stride = 0u", StringComparison.Ordinal) &&
+          !fwB.Contains("g_os_drv_priv_stm32h7_spi_driver", StringComparison.Ordinal) &&
+          !fwB.Contains("g_os_drv_priv_w25qxx_driver", StringComparison.Ordinal),
+        "Scenario B: typed_firmware.c must emit priv pool for real Stm32H7Uart and 0u for PrivStateType==null mocks.");
 }
 
 // 4. Scenario C: Neither Devices nor AlsoSupport has UART/SPI/W25Qxx -> all driver/family symbols are 'n' and uncompiled!
@@ -149,7 +168,7 @@ foreach (var (sym, expectedSource) in new (string, string)[]
     var profileC = HardwareProfile.From(new EmptyPeripheralsBoard(), mainSourceFile: "devicetree/board.cs");
     var cfgC = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profileC);
 
-    foreach (string sym in new[] { "OS_UART", "STM32H7_UART", "OS_SPI", "STM32H7_SPI", "STM32H7_SDMMC", "OS_MTD", "OS_BLOCK", "OS_SDMMC", "OS_DMA" })
+    foreach (string sym in new[] { "OS_UART", "STM32H7_UART", "OS_SPI", "STM32H7_SPI", "OS_I2C", "STM32H7_I2C", "STM32H7_SDMMC", "OS_MTD", "OS_BLOCK", "OS_SDMMC", "OS_GPIO", "STM32H7_GPIO_DRIVER", "OS_DMA" })
     {
         var node = cfgC.Find(sym);
         Check(node.Value == "n" && !node.Editable,
@@ -158,7 +177,7 @@ foreach (var (sym, expectedSource) in new (string, string)[]
     }
 
     string headerC = ExportHeaderText(host, cfgC);
-    foreach (string macro in new[] { "CONFIG_OS_UART", "CONFIG_STM32H7_UART", "CONFIG_OS_SPI", "CONFIG_STM32H7_SPI", "CONFIG_STM32H7_SDMMC", "CONFIG_OS_MTD", "CONFIG_OS_BLOCK", "CONFIG_OS_SDMMC", "CONFIG_W25QXX", "CONFIG_OS_DMA" })
+    foreach (string macro in new[] { "CONFIG_OS_UART", "CONFIG_STM32H7_UART", "CONFIG_OS_SPI", "CONFIG_STM32H7_SPI", "CONFIG_OS_I2C", "CONFIG_STM32H7_I2C", "CONFIG_STM32H7_SDMMC", "CONFIG_OS_MTD", "CONFIG_OS_BLOCK", "CONFIG_OS_SDMMC", "CONFIG_OS_GPIO", "CONFIG_STM32H7_GPIO_DRIVER", "CONFIG_W25QXX", "CONFIG_OS_DMA" })
     {
         Check(!headerC.Contains(macro, StringComparison.Ordinal),
             $"Scenario C: unused driver symbol {macro} must not be defined in config.h");

@@ -84,7 +84,13 @@ typedef enum os_family_kind
   OS_FAMILY_USB_SERIAL = 7u,
   OS_FAMILY_USB_BULK   = 8u,
   OS_FAMILY_USB_MSC    = 9u,
-  OS_FAMILY_USB_NET    = 10u
+  OS_FAMILY_USB_NET    = 10u,
+  OS_FAMILY_GPIO       = 11u,
+  OS_FAMILY_PWM        = 12u,
+  OS_FAMILY_ADC        = 13u,
+  OS_FAMILY_ADC_STREAM = 14u,
+  OS_FAMILY_CAN        = 15u,
+  OS_FAMILY_ETH        = 16u
 } os_family_kind;
 
 typedef struct os_result

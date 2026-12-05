@@ -1,6 +1,10 @@
 #ifndef __INCLUDE_NUTTX_TYPED_BLOCK_H
 #define __INCLUDE_NUTTX_TYPED_BLOCK_H
 
+#ifdef __NuttX__
+#  include <nuttx/config.h>
+#endif
+
 #include <nuttx/typed/types.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -76,19 +80,25 @@ typedef struct os_block_media_state
   const char *vfs_path;
 } os_block_media_state;
 
+#ifndef CONFIG_OS_BLOCK_AUTOMOUNT_PATH_MAX
+#  define CONFIG_OS_BLOCK_AUTOMOUNT_PATH_MAX 64
+#endif
+
+#define OS_BLOCK_AUTOMOUNT_PATH_MAX ((uint32_t)CONFIG_OS_BLOCK_AUTOMOUNT_PATH_MAX)
+
 typedef struct os_block_automount_info
 {
-  bool        running;
-  bool        present;
-  bool        mounted;
-  bool        suspended;
-  uint32_t    insert_count;
-  uint32_t    remove_count;
-  uint32_t    mount_ok_count;
-  uint32_t    mount_fail_count;
-  int         last_mount_errno;
-  const char *dev_path;
-  const char *mount_point;
+  bool     running;
+  bool     present;
+  bool     mounted;
+  bool     suspended;
+  uint32_t insert_count;
+  uint32_t remove_count;
+  uint32_t mount_ok_count;
+  uint32_t mount_fail_count;
+  int      last_mount_errno;
+  char     dev_path[OS_BLOCK_AUTOMOUNT_PATH_MAX];
+  char     mount_point[OS_BLOCK_AUTOMOUNT_PATH_MAX];
 } os_block_automount_info;
 
 os_result os_block_open(const os_block_alias *alias, os_block *out);
@@ -142,7 +152,15 @@ os_result os_block_automount_start(const os_block_alias *alias,
                                    const char *mount_point,
                                    const char *fstype);
 
+os_result os_block_automount_start_path(const char *path,
+                                        const char *mount_point,
+                                        const char *fstype);
+
 os_result os_block_automount_stop(void);
+
+os_result os_block_automount_stop_alias(const os_block_alias *alias);
+
+os_result os_block_automount_stop_path(const char *path);
 
 os_result os_block_automount_suspend(const os_block_alias *alias, bool force);
 
@@ -153,6 +171,17 @@ os_result os_block_automount_suspend_path(const char *path, bool force);
 os_result os_block_automount_resume_path(const char *path);
 
 os_result os_block_automount_get_info(os_block_automount_info *out);
+
+os_result os_block_automount_get_info_alias(const os_block_alias *alias,
+                                            os_block_automount_info *out);
+
+os_result os_block_automount_get_info_path(const char *path,
+                                           os_block_automount_info *out);
+
+uint32_t os_block_automount_count(void);
+
+os_result os_block_automount_get_info_at(uint32_t index,
+                                         os_block_automount_info *out);
 
 #ifdef __cplusplus
 }

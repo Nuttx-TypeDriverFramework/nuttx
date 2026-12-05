@@ -13,10 +13,16 @@ config OS_DMA
 	default n
 
 source "drivers/typed/uart/Kconfig"
+source "drivers/typed/gpio/Kconfig"
+source "drivers/typed/pwm/Kconfig"
+source "drivers/typed/adc/Kconfig"
 source "drivers/typed/spi/Kconfig"
+source "drivers/typed/i2c/Kconfig"
+source "drivers/typed/can/Kconfig"
 source "drivers/typed/mtd/Kconfig"
 source "drivers/typed/block/Kconfig"
 source "drivers/typed/sdmmc/Kconfig"
+source "drivers/typed/net/Kconfig"
 source "drivers/typed/console/Kconfig"
 
 endif # TYPED_DRIVER_FRAMEWORK

@@ -216,16 +216,17 @@ static void TestChipMetadataPinAfAndDmaMaster9(PartSelection chip)
     var byName = chip.MemoryWindows.ToDictionary(w => w.Name, StringComparer.Ordinal);
     Assert((byName["FLASH"].MasterMask & m9) != 0UL, "Master 9 must reach FLASH.");
     Assert((byName["AXI_SRAM"].MasterMask & m9) != 0UL, "Master 9 must reach AXI_SRAM.");
-    Assert((byName["D2_SRAM1"].MasterMask & m9) != 0UL, "Master 9 must reach D2_SRAM1.");
-    Assert((byName["D2_SRAM2"].MasterMask & m9) != 0UL, "Master 9 must reach D2_SRAM2.");
+    Assert((byName["D2_SRAM"].MasterMask & m9) != 0UL, "Master 9 must reach D2_SRAM.");
+    Assert(byName["D2_SRAM"].Size == 32UL * 1024UL, "D2_SRAM must be contiguous 32 KB.");
     Assert((byName["ITCM"].MasterMask & m9) == 0UL, "Master 9 must NOT reach ITCM.");
     Assert((byName["DTCM"].MasterMask & m9) == 0UL, "Master 9 must NOT reach DTCM.");
     Assert((byName["D3_SRAM4"].MasterMask & m9) == 0UL, "Master 9 must NOT reach D3_SRAM4.");
 
-    // GPIO provider schema expanded to 16 entries
+    // GPIO provider schema expanded to 64 packed pin specs
     var gpioSchema = (CStruct)Stm32H7Providers.Gpio.ConfigSchema!;
-    var entriesArr = (CArray)gpioSchema.Fields.Single(f => f.Name == "entries").Value;
-    Assert(entriesArr.Items.Count == 16, $"GpioSchema must support 16 entries, got {entriesArr.Items.Count}.");
+    var pinsArr = (CArray)gpioSchema.Fields.Single(f => f.Name == "pins").Value;
+    Assert(pinsArr.Items.Count == Stm32H7Providers.MaxPinsPerResource,
+        $"GpioSchema must support {Stm32H7Providers.MaxPinsPerResource} pin specs, got {pinsArr.Items.Count}.");
 }
 
 static void TestStm32H7UsbDevFsNodeAndConflicts(PartSelection chip)
@@ -378,29 +379,22 @@ static void TestStm32H7UsbDevUlpiHsNodeAndDualRcc(PartSelection chip)
     Assert(((CInt)rcc1.Fields.Single(f => f.Name == "hal_periph_clk").Value).Value == 0UL,
         "ULPI RCC[1] hal_periph_clk must be 0.");
 
-    // Verify 12 GPIO entries with PC2_C (port 2, pin 2) and PC3_C (port 2, pin 3) analog_switch = true
+    // Verify 12 GPIO pin specs with PC2_C (port 2, pin 2) and PC3_C (port 2, pin 3) analog_switch = true
     var gpioUse = compiledUsb.Resources.Single(r => ReferenceEquals(r.Provider, Stm32H7Providers.Gpio));
     var gpioCfg = (CStruct)gpioUse.Config;
-    var entries = ((CArray)gpioCfg.Fields.Single(f => f.Name == "entries").Value).Items.Cast<CStruct>().ToArray();
-    Assert(entries.Length == 12, $"ULPI GPIO must emit 12 entries, got {entries.Length}.");
+    var pinSpecs = ((CArray)gpioCfg.Fields.Single(f => f.Name == "pins").Value).Items
+        .Select(x => (uint)((CInt)x).Value)
+        .ToArray();
+    Assert(pinSpecs.Length == 12, $"ULPI GPIO must emit 12 pin specs, got {pinSpecs.Length}.");
 
-    var pc2Entry = entries.Single(e =>
-        ((CInt)e.Fields.Single(f => f.Name == "port_index").Value).Value == 2UL &&
-        ((CIdent)e.Fields.Single(f => f.Name == "pin_mask").Value).Name == "GPIO_PIN_2");
-    var pc3Entry = entries.Single(e =>
-        ((CInt)e.Fields.Single(f => f.Name == "port_index").Value).Value == 2UL &&
-        ((CIdent)e.Fields.Single(f => f.Name == "pin_mask").Value).Name == "GPIO_PIN_3");
-    Assert(((CBool)pc2Entry.Fields.Single(f => f.Name == "analog_switch").Value).Value,
-        "ULPI PC2_C must set analog_switch = true.");
-    Assert(((CBool)pc3Entry.Fields.Single(f => f.Name == "analog_switch").Value).Value,
-        "ULPI PC3_C must set analog_switch = true.");
+    uint pc2Spec = pinSpecs.Single(s => Stm32H7PinSpec.PortIndex(s) == 2u && Stm32H7PinSpec.Line(s) == 2u);
+    uint pc3Spec = pinSpecs.Single(s => Stm32H7PinSpec.PortIndex(s) == 2u && Stm32H7PinSpec.Line(s) == 3u);
+    Assert(Stm32H7PinSpec.AnalogSwitch(pc2Spec), "ULPI PC2_C must set analog_switch = true.");
+    Assert(Stm32H7PinSpec.AnalogSwitch(pc3Spec), "ULPI PC3_C must set analog_switch = true.");
 
     // Non-analog pins must have analog_switch = false
-    var pa5Entry = entries.Single(e =>
-        ((CInt)e.Fields.Single(f => f.Name == "port_index").Value).Value == 0UL &&
-        ((CIdent)e.Fields.Single(f => f.Name == "pin_mask").Value).Name == "GPIO_PIN_5");
-    Assert(!((CBool)pa5Entry.Fields.Single(f => f.Name == "analog_switch").Value).Value,
-        "ULPI PA5 must set analog_switch = false.");
+    uint pa5Spec = pinSpecs.Single(s => Stm32H7PinSpec.PortIndex(s) == 0u && Stm32H7PinSpec.Line(s) == 5u);
+    Assert(!Stm32H7PinSpec.AnalogSwitch(pa5Spec), "ULPI PA5 must set analog_switch = false.");
 
     // Emit typed_firmware.c & DTB cleanly
     byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
@@ -494,6 +488,17 @@ static void TestAlsoSupportClockValidationAndGate1(PartSelection chip)
 
 static void TestArmCrossCompileAndSymbolGuards(string repoRoot)
 {
+    // Source-level multi-OTG guard: stm32h7_usb_device.c must contain ZERO single-instance
+    // USB1_OTG_HS / USB_OTG_HS / OTG_HS_IRQn hardcoding and must validate via IS_PCD_ALL_INSTANCE.
+    string usbSrcPath = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "native", "chip", "typed", "stm32h7_usb_device.c");
+    string usbSrc = File.ReadAllText(usbSrcPath);
+    Assert(!usbSrc.Contains("USB1_OTG_HS", StringComparison.Ordinal) &&
+           !usbSrc.Contains("USB_OTG_HS", StringComparison.Ordinal) &&
+           !usbSrc.Contains("OTG_HS_IRQn", StringComparison.Ordinal),
+        "stm32h7_usb_device.c must contain zero hardcoded USB1_OTG_HS / USB_OTG_HS / OTG_HS_IRQn single-instance coupling.");
+    Assert(usbSrc.Contains("IS_PCD_ALL_INSTANCE", StringComparison.Ordinal),
+        "stm32h7_usb_device.c must validate cfg->instance via IS_PCD_ALL_INSTANCE for multi-OTG support.");
+
     var mainFs = new H7UsbGate1MainBoard();
     var derivedHs = new H7UsbGate1UlpiDerivedBoard();
     var profile = HardwareProfile.From(mainFs, [(derivedHs, "derived_ulpi.cs")], mainSourceFile: "board_main.cs");
@@ -540,6 +545,9 @@ static void TestArmCrossCompileAndSymbolGuards(string repoRoot)
             #define CONFIG_LIBC_MAX_EXITFUNS 1
             #define CONFIG_LIBC_OPEN_MAX 256
             #define CONFIG_LIBC_MUTEX_BACKTRACE 0
+            #define CONFIG_MM_BACKTRACE -1
+            #define CONFIG_MM_HEAP_MEMPOOL_THRESHOLD 0
+            #define CONFIG_MM_DEFAULT_ALIGNMENT 8
             #define CONFIG_FORTIFY_SOURCE 0
             #define CONFIG_TLS_NCLEANUP 0
             #define CONFIG_TLS_TASK_NELEM 0
@@ -584,7 +592,6 @@ static void TestArmCrossCompileAndSymbolGuards(string repoRoot)
 
         string usbDevObj = Path.Combine(ccTemp.FullName, "stm32h7_usb_device.o");
         string llUsbObj = Path.Combine(ccTemp.FullName, "stm32h7xx_ll_usb.o");
-        string pcdExObj = Path.Combine(ccTemp.FullName, "stm32h7xx_hal_pcd_ex.o");
 
         RunToolCapture("arm-none-eabi-gcc", [..ownFlags, fwCPath, "-o", Path.Combine(ccTemp.FullName, "typed_firmware.o")]);
         RunToolCapture("arm-none-eabi-gcc", [..ownFlags, Path.Combine(h7Root, "native", "chip", "typed", "stm32h7_usb_device.c"), "-o", usbDevObj]);
@@ -593,7 +600,6 @@ static void TestArmCrossCompileAndSymbolGuards(string repoRoot)
         RunToolCapture("arm-none-eabi-gcc", [..ownFlags, Path.Combine(repoRoot, "nuttx", "drivers", "typed", "usb", "usb_dev.c"), "-o", Path.Combine(ccTemp.FullName, "usb_dev.o")]);
         RunToolCapture("arm-none-eabi-gcc", [..ownFlags, Path.Combine(repoRoot, "nuttx", "drivers", "typed", "usb", "usb_ep0.c"), "-o", Path.Combine(ccTemp.FullName, "usb_ep0.o")]);
         RunToolCapture("arm-none-eabi-gcc", [..vendorFlags, Path.Combine(halSrc, "stm32h7xx_ll_usb.c"), "-o", llUsbObj]);
-        RunToolCapture("arm-none-eabi-gcc", [..vendorFlags, Path.Combine(halSrc, "stm32h7xx_hal_pcd_ex.c"), "-o", pcdExObj]);
 
         // Verify ST LL Plan A symbol invariants on compiled object files
         string nmOut = RunToolCapture("arm-none-eabi-nm", [usbDevObj]);
@@ -607,13 +613,13 @@ static void TestArmCrossCompileAndSymbolGuards(string repoRoot)
             "stm32h7_usb_device.o must call HAL_PWREx_EnableUSBVoltageDetector().");
         Assert(nmOut.Contains("USB_CoreInit", StringComparison.Ordinal) &&
                nmOut.Contains("USB_EPStartXfer", StringComparison.Ordinal) &&
-               nmOut.Contains("HAL_PCDEx_SetRxFiFo", StringComparison.Ordinal) &&
-               nmOut.Contains("HAL_PCDEx_SetTxFiFo", StringComparison.Ordinal),
-            "stm32h7_usb_device.o must use official ST LL USB & HAL_PCDEx FIFO primitives.");
+               !nmOut.Contains("HAL_PCDEx_", StringComparison.Ordinal) &&
+               !nmOut.Contains("g_usb_fifo_stub", StringComparison.Ordinal),
+            "stm32h7_usb_device.o must use official ST LL USB primitives without HAL_PCDEx / 1.25 KB g_usb_fifo_stub.");
 
-        // Partial relocatable link check: stm32h7_usb_device.o + ll_usb.o + hal_pcd_ex.o must resolve all LL/PCDEx symbols without hal_pcd.o
+        // Partial relocatable link check: stm32h7_usb_device.o + ll_usb.o must resolve all LL symbols without hal_pcd.o / hal_pcd_ex.o
         string linkedObj = Path.Combine(ccTemp.FullName, "usb_backend_linked.o");
-        RunToolCapture("arm-none-eabi-ld", ["-r", usbDevObj, llUsbObj, pcdExObj, "-o", linkedObj]);
+        RunToolCapture("arm-none-eabi-ld", ["-r", usbDevObj, llUsbObj, "-o", linkedObj]);
         string linkedUndef = RunToolCapture("arm-none-eabi-nm", ["-u", linkedObj]);
         Assert(!linkedUndef.Contains("USB_", StringComparison.Ordinal) &&
                !linkedUndef.Contains("HAL_PCD", StringComparison.Ordinal),
@@ -645,8 +651,9 @@ static string RunToolCapture(string exe, string[] toolArgs)
     foreach (string a in toolArgs)
         psi.ArgumentList.Add(a);
     using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to launch '{exe}'.");
+    var stderrTask = proc.StandardError.ReadToEndAsync();
     string stdout = proc.StandardOutput.ReadToEnd();
-    string stderr = proc.StandardError.ReadToEnd();
+    string stderr = stderrTask.GetAwaiter().GetResult();
     proc.WaitForExit();
     if (proc.ExitCode != 0)
         throw new InvalidOperationException($"'{exe}' exited with code {proc.ExitCode}:\n{stdout}\n{stderr}");

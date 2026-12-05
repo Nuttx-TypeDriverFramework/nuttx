@@ -539,7 +539,8 @@ public static class FdtDecoder
             or "phandle" or "parent" or "console-phandle" or "count"
             or "init-level" or "is-derived" or "provider" or "kind"
             or "bytes" or "align" or "access" or "cache-policy"
-            or "cache-line-bytes" or "cpu-base" or "dma-base" or "size" or "master-mask";
+            or "cache-line-bytes" or "cpu-base" or "dma-base" or "size" or "master-mask"
+            or "pins" or "tx_fifo_words";
 
     private static bool IsKnownStringProperty(string name) =>
         name is "compatible" or "model" or "status" or "device_type" or "name" or "label"

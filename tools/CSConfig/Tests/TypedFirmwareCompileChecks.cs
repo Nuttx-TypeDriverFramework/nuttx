@@ -88,26 +88,24 @@ try
            realFwC.Contains("HAL constant mismatch: DMA_REQUEST_SPI4_TX", StringComparison.Ordinal) &&
            realFwC.Contains("HAL constant mismatch: LL_APB2_GRP1_PERIPH_SPI4", StringComparison.Ordinal) &&
            realFwC.Contains("HAL constant mismatch: SPI4_IRQn", StringComparison.Ordinal) &&
-           realFwC.Contains("HAL constant mismatch: GPIOE_BASE", StringComparison.Ordinal) &&
+           realFwC.Contains("HAL constant mismatch: SPI4_BASE", StringComparison.Ordinal) &&
            realFwC.Contains("HAL constant mismatch: SDMMC2_BASE", StringComparison.Ordinal) &&
            realFwC.Contains("HAL constant mismatch: LL_AHB2_GRP1_PERIPH_SDMMC2", StringComparison.Ordinal) &&
            realFwC.Contains("HAL constant mismatch: SDMMC2_IRQn", StringComparison.Ordinal) &&
            realFwC.Contains("g_os_block_devs[1u]", StringComparison.Ordinal) &&
            realFwC.Contains("g_os_block_bounce_pool[4096u]", StringComparison.Ordinal) &&
-           realFwC.Contains(".name = \"cmd_pin\"", StringComparison.Ordinal) &&
            realFwC.Contains(".name = \"cd_pin\"", StringComparison.Ordinal) &&
            realFwC.Contains(".name = \"wp_pin\"", StringComparison.Ordinal) &&
+           !realFwC.Contains(".name = \"cmd_pin\"", StringComparison.Ordinal) &&
            !realFwC.Contains(".name = \"ck_pin\"", StringComparison.Ordinal) &&
            !realFwC.Contains(".name = \"d0_pin\"", StringComparison.Ordinal) &&
            !realFwC.Contains(".name = \"d1_pin\"", StringComparison.Ordinal) &&
            !realFwC.Contains(".name = \"d7_pin\"", StringComparison.Ordinal),
-        "Real ics-stm32h723zg typed_firmware.c must emit _Static_assert checks, slimmed SDMMC pin fields (cmd_pin/cd_pin/wp_pin only), and pools for SDMMC2 and derived board_b.cs SPI4.");
-    Assert(dmaSupFwC.Contains("g_os_fields_type_stm32h7_dma_route_hw_config", StringComparison.Ordinal),
-        "IrqMainWithDmaSupportBoard must emit stm32h7_dma_route_hw_config decode table for rx_dma/tx_dma.");
+        "Real ics-stm32h723zg typed_firmware.c must emit _Static_assert checks, slimmed SDMMC pin fields (cd_pin/wp_pin only), and pools for SDMMC2 and derived board_b.cs SPI4.");
+    Assert(dmaSupFwC.Contains("g_os_fields_prov_stm32h7_dma", StringComparison.Ordinal),
+        "IrqMainWithDmaSupportBoard must emit g_os_fields_prov_stm32h7_dma decode table for stm32h7_dma provider.");
     Assert(dmaSupFwC.Contains("g_os_fields_type_os_family_dma_caps", StringComparison.Ordinal),
         "ADR-005 typed_firmware.c must emit os_family_dma_caps decode table.");
-    Assert(!dmaSupFwC.Contains("\"rx_dma\",\n    .kind = OS_DTB_FIELD_PTR_OR_NULL", StringComparison.Ordinal),
-        "rx_dma must emit _Generic struct/ptr decode entry, not bare OS_DTB_FIELD_PTR_OR_NULL with subfields=NULL.");
     Assert(!dmaSupFwC.Contains(".symbol = \"stm32h7_dma\",\n    .provider = &stm32h7_dma.base,\n    .cfg_fields = NULL", StringComparison.Ordinal),
         "stm32h7_dma provider must emit non-NULL cfg_fields.");
     Assert(dmaSupFwC.Contains("g_os_uart_devs[2u]", StringComparison.Ordinal) &&
@@ -169,8 +167,8 @@ try
     VerifyNegativeDeletedField(
         armGcc, repoRoot, realHeaderRoot, realDirA, work.FullName, "neg9-sdmmc-drv-field",
         Path.Combine("arch", "chip", "stm32h7_sdmmc.h"),
-        "  stm32h7_pin_hw_entry        cmd_pin;\n",
-        "cmd_pin");
+        "  stm32h7_pin_spec cd_pin;              /* STM32H7_PIN_SPEC_NONE when absent */\n",
+        "cd_pin");
     VerifyNegativeDeletedField(
         armGcc, repoRoot, realHeaderRoot, realDirA, work.FullName, "neg10-block-fam-field",
         Path.Combine("nuttx", "typed", "backend", "block.h"),
@@ -199,7 +197,7 @@ try
     VerifyNegativeDeletedField(
         armGcc, repoRoot, realHeaderRoot, dmaSupDir, work.FullName, "neg5-dma-route-field",
         Path.Combine("arch", "chip", "stm32h7_dma.h"),
-        "  uint32_t request;\n",
+        "  uint32_t  request;\n",
         "request");
     VerifyNegativeDeletedField(
         armGcc, repoRoot, realHeaderRoot, multiDirA, work.FullName, "neg6-dma-caps-field",
@@ -324,6 +322,7 @@ static void VerifyArtifactsAndDeterminism(
         "devices.h",
         "firmware_fingerprint.h",
         "firmware_layout.ld",
+        "onchip_heap_spec.json",
         "typed_firmware.c"
     };
     foreach (var derived in profile.DerivedBoards)
@@ -403,6 +402,14 @@ static (int ExitCode, string Stdout, string Stderr) RunArmGccCompile(
         "-Werror",
         "-DUSE_HAL_DRIVER",
         "-DSTM32H723xx",
+        "-DCONFIG_STM32H7_I2C=1",
+        "-DCONFIG_STM32H7_USB_DEVICE=1",
+        "-DCONFIG_STM32H7_FMC_SDRAM=1",
+        "-DCONFIG_STM32H7_ADC=1",
+        "-DCONFIG_STM32H7_ADC_STREAM=1",
+        "-DCONFIG_STM32H7_FDCAN=1",
+        "-DCONFIG_STM32H7_ETH=1",
+        "-DCONFIG_STM32H7_OSPI_FLASH=1",
         "-I", v2IncludeDir,
         "-I", outDir,
         "-I", halInc,
@@ -498,6 +505,9 @@ static string StageRealHeaders(string repoRoot, string dstDir)
     string w25Inc = Path.Combine(repoRoot, "modules", "Winbond", "devices", "w25qxx", "native", "include");
     if (Directory.Exists(w25Inc))
         CopyDirectory(w25Inc, dstDir);
+    string yt8512hInc = Path.Combine(repoRoot, "modules", "Motorcomm", "devices", "yt8512h", "native", "include");
+    if (Directory.Exists(yt8512hInc))
+        CopyDirectory(yt8512hInc, dstDir);
     File.Copy(
         Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "native", "chip", "stm32h7xx_hal_conf.h"),
         Path.Combine(dstDir, "stm32h7xx_hal_conf.h"),

@@ -1,0 +1,14 @@
+config OS_ETH
+	bool
+	default n
+	depends on NET && NET_ETHERNET && MM_IOB && SCHED_LPWORK
+
+config OS_NETDEV_BRIDGE_MAX_TX_SLOTS
+	int "Maximum in-flight TX slots in typed netdev bridge"
+	depends on NET && NET_ETHERNET && MM_IOB && SCHED_LPWORK
+	depends on OS_ETH || OS_USB_NET
+	default 16
+	range 2 128
+	help
+	  Maximum number of in-flight TX packet slots tracked by the typed
+	  netdev lower-half bridge.

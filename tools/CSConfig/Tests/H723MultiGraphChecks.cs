@@ -1132,12 +1132,16 @@ static void RunRoslynTest7DerivedBoardMatching(string boardManifestTemplate, str
         },
         "devicetree/derived/extra_alias.cs", "Aliases", "OSCFG_CONFIG_MISSING", "extra");
 
-    // 7.5b Missing Chosen.Console
-    ExpectRoslynBoardError("7.5b missing Chosen.Console", boardManifestTemplate, socManifest,
-        new()
+    // 7.5b Headless Derived Board (Chosen.Console = null) is allowed (v2 Spec §6.4 Step 4) & omits chosen/console from DTB
+    {
+        var headlessDir = Directory.CreateTempSubdirectory("csconfig-headless-derived-");
+        try
         {
-            ["devicetree/board.cs"] = mainCs,
-            ["devicetree/derived/no_chosen.cs"] = """
+            string mPath = Path.Combine(headlessDir.FullName, "module.json");
+            File.Copy(boardManifestTemplate, mPath);
+            Directory.CreateDirectory(Path.Combine(headlessDir.FullName, "devicetree", "derived"));
+            File.WriteAllText(Path.Combine(headlessDir.FullName, "devicetree", "board.cs"), mainCs);
+            File.WriteAllText(Path.Combine(headlessDir.FullName, "devicetree", "derived", "no_chosen.cs"), """
                 using System.Collections.Generic;
                 using CSConfig.Hardware;
 
@@ -1148,9 +1152,53 @@ static void RunRoslynTest7DerivedBoardMatching(string boardManifestTemplate, str
                     public override string Name => "no-chosen";
                     public override Chosen Chosen => new() { Console = null };
                 }
+                """);
+
+            var hp = BoardTreeLoader.Load(mPath, socManifest);
+            hp.Validate();
+            var dHeadless = hp.DerivedBoards.Single(d => d.Platform.BoardName == "no-chosen");
+            if (!string.IsNullOrWhiteSpace(dHeadless.Platform.Chosen.Console))
+                throw new Exception("7.5b headless derived board must preserve Chosen.Console == null.");
+
+            byte[] hFp = FirmwareFingerprintEmitter.ComputeBytes(hp);
+            byte[] hMainDtb = PlatformDtbWriter.Write(hp.MainPlatform, hFp);
+            byte[] hDerivedDtb = PlatformDtbWriter.Write(dHeadless.Platform, hFp);
+            using var hMainDoc = System.Text.Json.JsonDocument.Parse(FdtDecoder.DecodeToJson(hMainDtb));
+            using var hDerivedDoc = System.Text.Json.JsonDocument.Parse(FdtDecoder.DecodeToJson(hDerivedDtb));
+            var mainChosenProps = hMainDoc.RootElement.GetProperty("root").GetProperty("nodes").GetProperty("chosen").GetProperty("properties");
+            var derivedChosenProps = hDerivedDoc.RootElement.GetProperty("root").GetProperty("nodes").GetProperty("chosen").GetProperty("properties");
+            if (!mainChosenProps.TryGetProperty("console", out _) ||
+                derivedChosenProps.TryGetProperty("console", out _) ||
+                derivedChosenProps.TryGetProperty("console-phandle", out _))
+            {
+                throw new Exception("7.5b headless derived DTB must omit chosen/console and chosen/console-phandle while main DTB retains console.");
+            }
+        }
+        finally
+        {
+            try { headlessDir.Delete(true); } catch { }
+        }
+    }
+
+    // 7.5c Derived Chosen.Console pointing to missing device still rejected
+    ExpectRoslynBoardError("7.5c invalid Chosen.Console target", boardManifestTemplate, socManifest,
+        new()
+        {
+            ["devicetree/board.cs"] = mainCs,
+            ["devicetree/derived/bad_chosen.cs"] = """
+                using System.Collections.Generic;
+                using CSConfig.Hardware;
+
+                namespace ICS.Boards;
+
+                public sealed class BadChosenBoard : DerivedBoard<Test7MainBoard>
+                {
+                    public override string Name => "bad-chosen";
+                    public override Chosen Chosen => new() { Console = "nonexistent_uart" };
+                }
                 """
         },
-        "devicetree/derived/no_chosen.cs", "Chosen", "OSCFG_CONFIG_MISSING");
+        "devicetree/derived/bad_chosen.cs", "Chosen", "OSCFG_TOPOLOGY", "nonexistent_uart");
 
     // 7.6a Derived DMA stream missing error where reused Base.Device sorts after derived device
     ExpectRoslynBoardError("7.6a derived DMA error with Base.Device sorting last", boardManifestTemplate, socManifest,
@@ -1836,7 +1884,7 @@ static void RunSdmmcGraphAndCrossCompileChecks(
             if (sd0.GetProperty("properties").GetProperty("compatible").GetProperty("value").GetString() != "st,stm32h7-sdmmc" ||
                 sd0.GetProperty("properties").GetProperty("family").GetProperty("value").GetString() != "block" ||
                 sd0.GetProperty("nodes").GetProperty("family-config").GetProperty("properties").GetProperty("vfs_path").GetProperty("value").GetString() != "/dev/sd0" ||
-                emmc0.GetProperty("nodes").GetProperty("resources").GetProperty("nodes").GetProperty("item-1").GetProperty("nodes").GetProperty("config").GetProperty("properties").GetProperty("entry_count").GetProperty("value").GetUInt32() != 12u)
+                emmc0.GetProperty("nodes").GetProperty("resources").GetProperty("nodes").GetProperty("item-1").GetProperty("nodes").GetProperty("config").GetProperty("properties").GetProperty("pin_count").GetProperty("value").GetUInt32() != 12u)
             {
                 throw new Exception("Decoded board.dtb did not preserve sd0 / 12-pin emmc0 SDMMC structure.");
             }
@@ -2108,29 +2156,29 @@ static void RunSdmmcGraphAndCrossCompileChecks(
         "devicetree/board.cs", "Devices", "OSCFG_IRQ_CONFLICT", "8..15");
 
     // 2h. Bus-matrix IDMA unreachable bounce window:
-    //     SDMMC1 (D1 AXI master 6) cannot reach D2_SRAM1 ("not reachable"), whereas SDMMC2 (D2 master 7) reaches D2_SRAM1
+    //     SDMMC1 (D1 AXI master 6) cannot reach D2_SRAM ("not reachable"), whereas SDMMC2 (D2 master 7) reaches D2_SRAM
     //     and hits default .bss placement check; neither reaches DTCM ("not reachable") -> OSCFG_DMA_DOMAIN
-    ExpectRoslynBoardError("SDMMC1 bounce in unreachable D2_SRAM1", boardManifestTemplate, socManifest,
+    ExpectRoslynBoardError("SDMMC1 bounce in unreachable D2_SRAM", boardManifestTemplate, socManifest,
         new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
             sdmmcExpr: """
                 Stm32H7Sdmmc.Create4Bit(
                     "sd1", H723, clk, H723.SDMMC1,
                     ck: H723.PC12, cmd: H723.PD2,
                     d0: H723.PC8, d1: H723.PC9, d2: H723.PC10, d3: H723.PC11,
-                    bounceSectors: 8, bounceMemoryDomain: "D2_SRAM1")
+                    bounceSectors: 8, bounceMemoryDomain: "D2_SRAM")
                 """) },
-        "devicetree/board.cs", "Devices", "OSCFG_DMA_DOMAIN", "D2_SRAM1", "cannot reach bounce memory domain");
+        "devicetree/board.cs", "Devices", "OSCFG_DMA_DOMAIN", "D2_SRAM", "cannot reach bounce memory domain");
 
-    ExpectRoslynBoardError("SDMMC2 reaches D2_SRAM1 (hits .bss placement check)", boardManifestTemplate, socManifest,
+    ExpectRoslynBoardError("SDMMC2 reaches D2_SRAM (hits .bss placement check)", boardManifestTemplate, socManifest,
         new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(
             sdmmcExpr: """
                 Stm32H7Sdmmc.Create4Bit(
                     "sd0", H723, clk, H723.SDMMC2,
                     ck: H723.PD6, cmd: H723.PA0,
                     d0: H723.PB14, d1: H723.PB15, d2: H723.PG11, d3: H723.PG12,
-                    bounceSectors: 8, bounceMemoryDomain: "D2_SRAM1")
+                    bounceSectors: 8, bounceMemoryDomain: "D2_SRAM")
                 """) },
-        "devicetree/board.cs", "Devices", "OSCFG_DMA_DOMAIN", "D2_SRAM1", "default .bss RAM window 'AXI_SRAM'");
+        "devicetree/board.cs", "Devices", "OSCFG_DMA_DOMAIN", "D2_SRAM", "default .bss RAM window 'AXI_SRAM'");
 
     ExpectRoslynBoardError("SDMMC2 bounce in unreachable DTCM", boardManifestTemplate, socManifest,
         new() { ["devicetree/board.cs"] = MakeSdmmcBoardCs(

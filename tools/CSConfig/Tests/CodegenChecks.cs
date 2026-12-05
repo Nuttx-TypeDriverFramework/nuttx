@@ -236,6 +236,31 @@ static void TestIncludeCollector()
     bytesOnlyCollector.Add(new CBytes([0xAA, 0xBB], 16u));
     Assert(bytesOnlyCollector.FormatDirectives() == "#include <stdint.h>\n",
         $"IncludeCollector.Add(CBytes) must emit only <stdint.h>, got:\n{bytesOnlyCollector.FormatDirectives()}");
+
+    // DriverRef.PrivStateType header is collected only when includeStorageHeader is true.
+    var testFam = new FamilyRef(
+        "testfam",
+        "TEST_FAM",
+        new CType("test_fam_dev", "<test/fam_storage.h>"),
+        new CType("test_fam_cfg", "<test/fam.h>"),
+        "<test/fam.h>",
+        "<test/fam_storage.h>");
+    var testDrvWithPriv = new DriverRef(
+        "test_drv",
+        "vendor,test-drv",
+        "<test/drv.h>",
+        "TEST_DRV",
+        testFam,
+        PrivStateType: new CType("test_drv_priv_storage", "<test/drv_priv.h>"));
+    var drvPubOnly = new IncludeCollector();
+    drvPubOnly.Add(testDrvWithPriv, includeStorageHeader: false);
+    Assert(!drvPubOnly.FormatDirectives().Contains("<test/drv_priv.h>", StringComparison.Ordinal),
+        "IncludeCollector must not emit PrivStateType header when includeStorageHeader is false.");
+    var drvWithPriv = new IncludeCollector();
+    drvWithPriv.Add(testDrvWithPriv, includeStorageHeader: true);
+    Assert(drvWithPriv.FormatDirectives().Contains("<test/drv_priv.h>", StringComparison.Ordinal),
+        "IncludeCollector must emit PrivStateType header when includeStorageHeader is true.");
+
     AssertThrows<InvalidDataException>(() => collector.Add("<unclosed.h"), "Malformed angle include must throw.");
     AssertThrows<InvalidDataException>(() => collector.Add("bad\nline.h"), "Newline in include must throw.");
 }
@@ -298,14 +323,17 @@ static void TestRealBoardDtbRoundtrip(string repoRoot, string workDir, string cl
 
     // Also emit CValue initializers + includes for every H723 device to verify zero function bodies & valid C
     var collector = new IncludeCollector();
+    var emitCtx = new CValueEmitContext
+    {
+        ResolveNodeRef = n => $"&g_dev_{n.Name}",
+        ResolveProviderRef = p => $"&{p.Symbol}.base",
+        ResolveStorageRef = s => s.Name
+    };
     foreach (var dev in platform.Devices)
     {
         collector.Add(dev, includeStorageHeader: true);
-        string hwC = CValueEmitter.EmitInitializer(dev.HwConfig);
-        string famC = CValueEmitter.EmitInitializer(dev.FamilyConfig, new CValueEmitContext
-        {
-            ResolveStorageRef = s => s.Name
-        });
+        string hwC = CValueEmitter.EmitInitializer(dev.HwConfig, emitCtx);
+        string famC = CValueEmitter.EmitInitializer(dev.FamilyConfig, emitCtx);
         Assert(!hwC.Contains("return ", StringComparison.Ordinal) && !famC.Contains("return ", StringComparison.Ordinal),
             "Emitted CValue must contain zero function bodies.");
     }
@@ -582,19 +610,43 @@ static void TestPlatformDtbWriterValidation()
     AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(badIdentPlatform, fp),
         "PlatformDtbWriter must reject invalid CIdent.");
 
-    var emptyArrayDev = new CustomHwConfigDevice("empty_arr_dev", new CStruct(
-        new CType("bad_cfg_t", "<bad.h>"),
+    // Empty scalar CArray emits a standard 0-byte FDT cell-array property.
+    var emptyScalarArrayDev = new CustomHwConfigDevice("empty_scalar_arr_dev", new CStruct(
+        new CType("ok_cfg_t", "<ok.h>"),
         [new CField("items", new CArray(new CType("uint32_t", "<stdint.h>"), []))]));
-    var emptyArrayPlatform = new TestTopoPlatform(
-        "empty-carray",
+    var emptyScalarArrayPlatform = new TestTopoPlatform(
+        "empty-scalar-carray",
         new TestChip(),
         new TestClockPlan(),
-        [emptyArrayDev],
+        [emptyScalarArrayDev],
         [],
         new Aliases(),
         new Chosen());
-    AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(emptyArrayPlatform, fp),
-        "PlatformDtbWriter must reject empty CArray.");
+    byte[] emptyScalarDtb = PlatformDtbWriter.Write(emptyScalarArrayPlatform, fp);
+    using (var emptyDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(emptyScalarDtb)))
+    {
+        var itemsProp = emptyDoc.RootElement.GetProperty("root").GetProperty("nodes")
+            .GetProperty("devices").GetProperty("nodes").GetProperty("empty_scalar_arr_dev")
+            .GetProperty("nodes").GetProperty("hw-config").GetProperty("properties")
+            .GetProperty("items");
+        Assert(itemsProp.GetProperty("length").GetInt32() == 0,
+            "Empty scalar CArray must emit a 0-byte standard FDT property.");
+    }
+
+    // Empty struct CArray (unknown struct element schema) must still be rejected.
+    var emptyStructArrayDev = new CustomHwConfigDevice("empty_struct_arr_dev", new CStruct(
+        new CType("bad_cfg_t", "<bad.h>"),
+        [new CField("items", new CArray(new CType("struct custom_elem", "<bad.h>"), []))]));
+    var emptyStructArrayPlatform = new TestTopoPlatform(
+        "empty-struct-carray",
+        new TestChip(),
+        new TestClockPlan(),
+        [emptyStructArrayDev],
+        [],
+        new Aliases(),
+        new Chosen());
+    AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(emptyStructArrayPlatform, fp),
+        "PlatformDtbWriter must reject empty struct CArray.");
 }
 
 static void TestUartFamilyConfigClangCompile(string repoRoot, string workDir)

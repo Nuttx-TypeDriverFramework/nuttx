@@ -9,12 +9,16 @@ public sealed class UsbDevFamily : IFamilyPackage
     public const string DevicesBudgetKey = "devices";
     public const string StorageBytesBudgetKey = "storageBytes";
 
-    public const uint CacheLineAlignBytes = 32u;
-    public const uint SetupDmaBufBytes = 32u;
+    public const uint MinSetupDmaBufBytes = 32u;
     public const uint DefaultEp0BufBytes = 256u;
     public const uint MinEp0BufBytes = 64u;
     public const uint MaxEp0BufBytes = 1024u;
-    public const uint DefaultStorageBytesPerDevice = SetupDmaBufBytes + DefaultEp0BufBytes;
+
+    public static uint ComputeSetupDmaBufBytes(uint cacheLineBytes) =>
+        Math.Max(MinSetupDmaBufBytes, Math.Max(ChipCacheGeometry.MinDmaAlignBytes, cacheLineBytes));
+
+    public static uint ComputeDefaultStorageBytesPerDevice(uint cacheLineBytes) =>
+        checked(ComputeSetupDmaBufBytes(cacheLineBytes) + DefaultEp0BufBytes);
 
     private static readonly CType U8Type = new("uint8_t", "<stdint.h>");
     private static readonly CType FamilyConfigStructType =
@@ -30,10 +34,10 @@ public sealed class UsbDevFamily : IFamilyPackage
             new CField("bos_desc", new CBytes([], UsbDescriptorLimits.BosDescMaxBytes)),
             new CField("msos20_desc", new CBytes([], UsbDescriptorLimits.MsOs20DescMaxBytes)),
             new CField("string_table", new CBytes([], UsbDescriptorLimits.StringTableMaxBytes)),
-            new CField("ep0_buf", new CRefStorage(new StorageRequest("proto_usb_ep0", DefaultEp0BufBytes, CacheLineAlignBytes))),
+            new CField("ep0_buf", new CRefStorage(new StorageRequest("proto_usb_ep0", DefaultEp0BufBytes, ChipCacheGeometry.MinDmaAlignBytes))),
             new CField("ep0_buf_bytes", new CInt(DefaultEp0BufBytes, CIntKind.U32)),
-            new CField("setup_dma_buf", new CRefStorage(new StorageRequest("proto_usb_setup_dma", SetupDmaBufBytes, CacheLineAlignBytes))),
-            new CField("setup_dma_buf_bytes", new CInt(SetupDmaBufBytes, CIntKind.U32)),
+            new CField("setup_dma_buf", new CRefStorage(new StorageRequest("proto_usb_setup_dma", MinSetupDmaBufBytes, ChipCacheGeometry.MinDmaAlignBytes))),
+            new CField("setup_dma_buf_bytes", new CInt(MinSetupDmaBufBytes, CIntKind.U32)),
             new CField("dma", FamilyDmaCaps.SchemaPrototype),
             new CField("msos20_vendor_code", new CInt(UsbDescriptorLimits.DefaultMsOs20VendorCode, CIntKind.U8)),
             new CField("max_endpoints", new CInt(9u, CIntKind.U8)),
@@ -105,21 +109,12 @@ public sealed class UsbDevFamily : IFamilyPackage
                 "OSCFG_CONFIG_MISSING: USB device transport must be TransportMode.Irq or TransportMode.Dma.");
         }
 
-        ulong effectiveBytes64 = storageBytes is uint sb
-            ? sb
-            : (ulong)maxDevices * DefaultStorageBytesPerDevice;
-        if (effectiveBytes64 > uint.MaxValue)
-        {
-            throw new ArgumentOutOfRangeException(
-                storageBytes.HasValue ? nameof(storageBytes) : nameof(maxDevices),
-                $"OSCFG_DMA_DOMAIN: Computed USB device storage size ({effectiveBytes64} bytes) exceeds 32-bit pool limit.");
-        }
-
         var budgets = new Dictionary<string, uint>(StringComparer.Ordinal)
         {
-            [DevicesBudgetKey] = maxDevices,
-            [StorageBytesBudgetKey] = (uint)effectiveBytes64
+            [DevicesBudgetKey] = maxDevices
         };
+        if (storageBytes is uint sb)
+            budgets[StorageBytesBudgetKey] = sb;
 
         List<string>? resolvedExtras = extraConfigSymbols is { Count: > 0 }
             ? new List<string>(extraConfigSymbols)
@@ -166,10 +161,13 @@ public sealed class UsbDevFamily : IFamilyPackage
         };
     }
 
-    private static (ulong Devices, ulong StorageBytes) AggregateUsage64(IEnumerable<IDeviceNode> devices)
+    private static (ulong Devices, ulong StorageBytes) AggregateUsage64(
+        IEnumerable<IDeviceNode> devices,
+        uint cacheLineBytes = 0u)
     {
         ulong count = 0UL;
         ulong storageBytes = 0UL;
+        ulong minAlign = Math.Max(ChipCacheGeometry.MinDmaAlignBytes, cacheLineBytes);
 
         foreach (var device in devices)
         {
@@ -180,7 +178,7 @@ public sealed class UsbDevFamily : IFamilyPackage
             foreach (var st in device.Storage)
             {
                 if (st is not null && string.IsNullOrWhiteSpace(st.MemoryDomain))
-                    storageBytes += AlignUp(st.Bytes, CacheLineAlignBytes);
+                    storageBytes += AlignUp(st.Bytes, Math.Max(minAlign, st.Align));
             }
         }
 
@@ -192,15 +190,28 @@ public sealed class UsbDevFamily : IFamilyPackage
         IEnumerable<DriverSupport> alsoSupport,
         IEnumerable<FamilyCapacity> explicitCapacities,
         ValidationContext ctx,
-        SourceRef? defaultCapacitySource = null)
+        SourceRef? defaultCapacitySource = null) =>
+        MergeCapacity(mainDevices, alsoSupport, explicitCapacities, ctx, defaultCapacitySource, cacheLineBytes: 0u);
+
+    public IReadOnlyDictionary<string, uint> MergeCapacity(
+        IEnumerable<IDeviceNode> mainDevices,
+        IEnumerable<DriverSupport> alsoSupport,
+        IEnumerable<FamilyCapacity> explicitCapacities,
+        ValidationContext ctx,
+        SourceRef? defaultCapacitySource,
+        uint cacheLineBytes)
     {
         ArgumentNullException.ThrowIfNull(mainDevices);
         ArgumentNullException.ThrowIfNull(alsoSupport);
         ArgumentNullException.ThrowIfNull(explicitCapacities);
         ArgumentNullException.ThrowIfNull(ctx);
 
+        var mainDeviceList = mainDevices as IReadOnlyList<IDeviceNode> ?? mainDevices.ToArray();
+        uint effectiveCacheLine = FamilyDmaValidation.ResolveFamilyCacheLineBytes(cacheLineBytes, mainDeviceList);
+        uint defaultStoragePerDevice = ComputeDefaultStorageBytesPerDevice(effectiveCacheLine);
+
         var defaultSrc = defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-        var (minDevices64, minStorageBytes64) = AggregateUsage64(mainDevices);
+        var (minDevices64, minStorageBytes64) = AggregateUsage64(mainDeviceList, effectiveCacheLine);
 
         foreach (var sup in alsoSupport)
         {
@@ -228,17 +239,17 @@ public sealed class UsbDevFamily : IFamilyPackage
 
             ulong supStorage64 = sup.Budgets is not null && sup.Budgets.TryGetValue(StorageBytesBudgetKey, out uint sb)
                 ? sb
-                : supDevices64 * DefaultStorageBytesPerDevice;
+                : supDevices64 * defaultStoragePerDevice;
 
             if (supStorage64 > uint.MaxValue)
             {
                 ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
                     $"USB device Firmware.AlsoSupport storageBytes ({supStorage64}) exceeds 32-bit pool limit.");
             }
-            else if (supStorage64 > 0UL && (supStorage64 % CacheLineAlignBytes) != 0UL)
+            else if (supStorage64 > 0UL && (supStorage64 % effectiveCacheLine) != 0UL)
             {
                 ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
-                    $"USB device Firmware.AlsoSupport storageBytes ({supStorage64}) must be a multiple of {CacheLineAlignBytes} bytes.");
+                    $"USB device Firmware.AlsoSupport storageBytes ({supStorage64}) must be a multiple of {effectiveCacheLine} bytes.");
             }
             minStorageBytes64 += supStorage64;
 
@@ -284,10 +295,10 @@ public sealed class UsbDevFamily : IFamilyPackage
                 else if (key == StorageBytesBudgetKey)
                 {
                     hasExplicitStorage = true;
-                    if (value > 0u && (value % CacheLineAlignBytes) != 0u)
+                    if (value > 0u && (value % effectiveCacheLine) != 0u)
                     {
                         ctx.Error(src, "OSCFG_DMA_DOMAIN",
-                            $"USB device Firmware.Capacity storageBytes ({value}) must be a multiple of {CacheLineAlignBytes} bytes.");
+                            $"USB device Firmware.Capacity storageBytes ({value}) must be a multiple of {effectiveCacheLine} bytes.");
                     }
                     else if (value < minStorageBytes)
                     {
@@ -310,7 +321,7 @@ public sealed class UsbDevFamily : IFamilyPackage
         if (!hasExplicitStorage && finalDevices > minDevices)
         {
             ulong scaled64 = (ulong)finalStorageBytes +
-                (ulong)(finalDevices - minDevices) * DefaultStorageBytesPerDevice;
+                (ulong)(finalDevices - minDevices) * defaultStoragePerDevice;
             if (scaled64 > uint.MaxValue)
             {
                 ctx.Error(defaultSrc, "OSCFG_DMA_DOMAIN",
@@ -340,14 +351,22 @@ public sealed class UsbDevFamily : IFamilyPackage
         IEnumerable<IDeviceNode> boardDevices,
         IReadOnlyDictionary<string, uint> firmwareCapacity,
         ValidationContext ctx,
-        SourceRef boardSource)
+        SourceRef boardSource) =>
+        CheckSubset(boardDevices, firmwareCapacity, ctx, boardSource, cacheLineBytes: 0u);
+
+    public bool CheckSubset(
+        IEnumerable<IDeviceNode> boardDevices,
+        IReadOnlyDictionary<string, uint> firmwareCapacity,
+        ValidationContext ctx,
+        SourceRef boardSource,
+        uint cacheLineBytes)
     {
         ArgumentNullException.ThrowIfNull(boardDevices);
         ArgumentNullException.ThrowIfNull(firmwareCapacity);
         ArgumentNullException.ThrowIfNull(ctx);
         ArgumentNullException.ThrowIfNull(boardSource);
 
-        var (usedDevices64, usedStorageBytes64) = AggregateUsage64(boardDevices);
+        var (usedDevices64, usedStorageBytes64) = AggregateUsage64(boardDevices, cacheLineBytes);
         uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
         uint maxStorageBytes = firmwareCapacity.GetValueOrDefault(StorageBytesBudgetKey, 0u);
         bool ok = true;
@@ -371,17 +390,26 @@ public sealed class UsbDevFamily : IFamilyPackage
 
     public IReadOnlyList<FamilyStoragePool> BuildStoragePools(
         IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices)
+        IEnumerable<IDeviceNode> devices) =>
+        BuildStoragePools(firmwareCapacity, devices, cacheLineBytes: 0u);
+
+    public IReadOnlyList<FamilyStoragePool> BuildStoragePools(
+        IReadOnlyDictionary<string, uint> firmwareCapacity,
+        IEnumerable<IDeviceNode> devices,
+        uint cacheLineBytes)
     {
         ArgumentNullException.ThrowIfNull(firmwareCapacity);
         ArgumentNullException.ThrowIfNull(devices);
+
+        var deviceList = devices as IReadOnlyList<IDeviceNode> ?? devices.ToArray();
+        uint effectiveCacheLine = FamilyDmaValidation.ResolveFamilyCacheLineBytes(cacheLineBytes, deviceList);
 
         var pools = new List<FamilyStoragePool>();
         uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
         if (maxDevices == 0u)
             return pools;
 
-        var devType = devices.FirstOrDefault(d => IsUsbDevFamily(d.Family))?.Family.DeviceType ?? Ref.DeviceType;
+        var devType = deviceList.FirstOrDefault(d => IsUsbDevFamily(d.Family))?.Family.DeviceType ?? Ref.DeviceType;
         pools.Add(new FamilyStoragePool(
             Symbol: "g_os_usb_dev_devs",
             ElementType: devType,
@@ -397,7 +425,7 @@ public sealed class UsbDevFamily : IFamilyPackage
                 Symbol: "g_os_usb_dev_storage_pool",
                 ElementType: U8Type,
                 Count: maxStorageBytes,
-                Align: CacheLineAlignBytes,
+                Align: effectiveCacheLine,
                 MemoryDomain: null,
                 IsDevicePool: false,
                 FamilyName: Ref.Name,
@@ -406,11 +434,11 @@ public sealed class UsbDevFamily : IFamilyPackage
 
         EmitterHelpers.AppendMergedNamedDomainPools(
             pools,
-            devices,
+            deviceList,
             IsUsbDevFamily,
             baseSymbol: "g_os_usb_dev_storage",
             elementType: U8Type,
-            minPoolAlign: CacheLineAlignBytes,
+            minPoolAlign: effectiveCacheLine,
             familyName: Ref.Name,
             cFamilyEnumMacro: CFamilyEnumMacro);
 
@@ -483,19 +511,31 @@ public abstract class UsbDevNodeBase : IUsbDeviceNode, IDmaTransportNode
     protected virtual uint TxDmaMaxStepBytes => 0;
     protected virtual uint RxDmaMaxStepBytes => 0;
 
-    protected StorageRequest SetupDmaStorage =>
-        setupDmaStorage ??= new StorageRequest(
-            $"{Name}_setup_dma",
-            UsbDevFamily.SetupDmaBufBytes,
-            UsbDevFamily.CacheLineAlignBytes,
-            BufferMemoryDomain);
+    public uint CacheLineBytes => FamilyDmaValidation.ResolveDcacheLineBytes(Chip, MemoryWindows);
+    public uint EffectiveSetupDmaBufBytes => UsbDevFamily.ComputeSetupDmaBufBytes(CacheLineBytes);
 
-    protected StorageRequest Ep0Storage =>
-        ep0Storage ??= new StorageRequest(
-            $"{Name}_ep0_buf",
-            Ep0BufBytes,
-            UsbDevFamily.CacheLineAlignBytes,
-            BufferMemoryDomain);
+    protected StorageRequest SetupDmaStorage
+    {
+        get
+        {
+            uint bytes = EffectiveSetupDmaBufBytes;
+            uint align = CacheLineBytes;
+            if (setupDmaStorage is null || setupDmaStorage.Bytes != bytes || setupDmaStorage.Align != align)
+                setupDmaStorage = new StorageRequest($"{Name}_setup_dma", bytes, align, BufferMemoryDomain);
+            return setupDmaStorage;
+        }
+    }
+
+    protected StorageRequest Ep0Storage
+    {
+        get
+        {
+            uint align = CacheLineBytes;
+            if (ep0Storage is null || ep0Storage.Align != align)
+                ep0Storage = new StorageRequest($"{Name}_ep0_buf", Ep0BufBytes, align, BufferMemoryDomain);
+            return ep0Storage;
+        }
+    }
 
     public virtual IEnumerable<StorageRequest> Storage => [SetupDmaStorage, Ep0Storage];
 
@@ -535,7 +575,7 @@ public abstract class UsbDevNodeBase : IUsbDeviceNode, IDmaTransportNode
                     new CField("ep0_buf", new CRefStorage(Ep0Storage)),
                     new CField("ep0_buf_bytes", new CInt(Ep0BufBytes, CIntKind.U32)),
                     new CField("setup_dma_buf", new CRefStorage(SetupDmaStorage)),
-                    new CField("setup_dma_buf_bytes", new CInt(UsbDevFamily.SetupDmaBufBytes, CIntKind.U32)),
+                    new CField("setup_dma_buf_bytes", new CInt(EffectiveSetupDmaBufBytes, CIntKind.U32)),
                     new CField("dma", DmaCaps.ToCStruct()),
                     new CField("msos20_vendor_code", new CInt(topo?.MsOs20VendorCode ?? MsOs20VendorCode, CIntKind.U8)),
                     new CField("max_endpoints", new CInt(MaxDeviceEndpoints, CIntKind.U8)),
@@ -561,12 +601,13 @@ public abstract class UsbDevNodeBase : IUsbDeviceNode, IDmaTransportNode
                 $"USB device '{Name}' requests TransportMode.{Transport}, which is not supported by driver '{Driver.Symbol}'.");
         }
 
+        uint cacheLine = CacheLineBytes;
         if (Ep0BufBytes < UsbDevFamily.MinEp0BufBytes ||
             Ep0BufBytes > UsbDevFamily.MaxEp0BufBytes ||
-            (Ep0BufBytes % UsbDevFamily.CacheLineAlignBytes) != 0u)
+            (Ep0BufBytes % cacheLine) != 0u)
         {
             ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"USB device '{Name}' Ep0BufBytes ({Ep0BufBytes}) must be a multiple of {UsbDevFamily.CacheLineAlignBytes} within [{UsbDevFamily.MinEp0BufBytes}, {UsbDevFamily.MaxEp0BufBytes}].");
+                $"USB device '{Name}' Ep0BufBytes ({Ep0BufBytes}) must be a multiple of {cacheLine} within [{UsbDevFamily.MinEp0BufBytes}, {UsbDevFamily.MaxEp0BufBytes}].");
         }
 
         if (MaxDeviceEndpoints < 2 || MaxDeviceEndpoints > 16)
@@ -597,7 +638,7 @@ public abstract class UsbDevNodeBase : IUsbDeviceNode, IDmaTransportNode
                     ctx, Source, $"USB device '{Name}'", "EP0/Setup DMA buffer",
                     Chip, MemoryWindows, BufferMemoryDomain, masterMask,
                     $"USB DMA master(s) ({TxDmaMasterId.Value}/{RxDmaMasterId.Value})",
-                    (ulong)Ep0BufBytes + UsbDevFamily.SetupDmaBufBytes);
+                    (ulong)Ep0BufBytes + EffectiveSetupDmaBufBytes);
             }
         }
 

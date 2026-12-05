@@ -84,6 +84,7 @@ public interface IUsbDeviceNode : IDeviceNode
     ushort TotalFifoWords { get; }
     UsbDeviceIdentity Identity { get; }
     byte MsOs20VendorCode => UsbDescriptorLimits.DefaultMsOs20VendorCode;
+    uint CacheLineBytes => ChipCacheGeometry.MinDmaAlignBytes;
     CompiledUsbTopology? CompiledTopology { get; }
 
     IUsbDeviceNode WithCompiledTopology(CompiledUsbTopology topology);

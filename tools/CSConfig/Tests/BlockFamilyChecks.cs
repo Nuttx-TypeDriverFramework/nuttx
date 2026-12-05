@@ -58,12 +58,18 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
 // 1. Single-Source Family Registry (SSOT) & [ARCH-B2-3] Contract Parity
 // ============================================================================
 {
-    string[] expectedPackages = ["uart", "spi", "mtd", "block", "usb_dev", "usb_serial", "usb_bulk", "usb_msc", "usb_net"];
+    string[] expectedPackages =
+    [
+        "uart", "spi", "i2c", "mtd", "block",
+        "usb_dev", "usb_serial", "usb_bulk", "usb_msc", "usb_net",
+        "gpio", "pwm", "adc", "adc_stream", "can", "eth"
+    ];
     Assert(NuttXFamilyRegistry.All.Select(p => p.Family.Name).SequenceEqual(expectedPackages, StringComparer.Ordinal),
-        "NuttXFamilyRegistry.All must contain exact ordered packages [uart, spi, mtd, block, usb_dev, usb_serial, usb_bulk, usb_msc, usb_net].");
+        "NuttXFamilyRegistry.All must contain exact ordered packages [uart, spi, i2c, mtd, block, usb_dev, usb_serial, usb_bulk, usb_msc, usb_net, gpio, pwm, adc, adc_stream, can, eth].");
 
     foreach (var (key, macro) in new (string, string)[]
     {
+        ("none", "OS_FAMILY_NONE"),
         ("uart", "OS_FAMILY_UART"),
         ("spi", "OS_FAMILY_SPI"),
         ("i2c", "OS_FAMILY_I2C"),
@@ -74,6 +80,12 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
         ("usb_bulk", "OS_FAMILY_USB_BULK"),
         ("usb_msc", "OS_FAMILY_USB_MSC"),
         ("usb_net", "OS_FAMILY_USB_NET"),
+        ("gpio", "OS_FAMILY_GPIO"),
+        ("pwm", "OS_FAMILY_PWM"),
+        ("adc", "OS_FAMILY_ADC"),
+        ("adc_stream", "OS_FAMILY_ADC_STREAM"),
+        ("can", "OS_FAMILY_CAN"),
+        ("eth", "OS_FAMILY_ETH"),
     })
     {
         Assert(NuttXFamilyRegistry.IsSupported(key) &&

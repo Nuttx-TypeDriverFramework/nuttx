@@ -67,7 +67,13 @@ add_library(typed_firmware_core STATIC
   "${NUTTX_DIR}/drivers/typed/platform/boot.c"
   "${NUTTX_DIR}/drivers/typed/platform/dma.c"
   "${NUTTX_DIR}/drivers/typed/uart/uart.c"
+  "${NUTTX_DIR}/drivers/typed/gpio/gpio.c"
+  "${NUTTX_DIR}/drivers/typed/pwm/pwm.c"
+  "${NUTTX_DIR}/drivers/typed/adc/adc.c"
+  "${NUTTX_DIR}/drivers/typed/adc/adc_stream.c"
   "${NUTTX_DIR}/drivers/typed/spi/spi.c"
+  "${NUTTX_DIR}/drivers/typed/i2c/i2c.c"
+  "${NUTTX_DIR}/drivers/typed/can/can.c"
   "${NUTTX_DIR}/drivers/typed/mtd/mtd.c"
   "${NUTTX_DIR}/drivers/typed/block/block.c"
   "${NUTTX_DIR}/drivers/typed/block/block_vfs.c"
@@ -81,9 +87,10 @@ add_library(typed_firmware_core STATIC
   "${NUTTX_DIR}/drivers/typed/usb/usb_bulk.c"
   "${NUTTX_DIR}/drivers/typed/usb/usb_msc.c"
   "${NUTTX_DIR}/drivers/typed/usb/usb_net.c"
-  "${NUTTX_DIR}/drivers/typed/usb/usb_net_netdev.c"
+  "${NUTTX_DIR}/drivers/typed/net/netdev_bridge.c"
+  "${NUTTX_DIR}/drivers/typed/net/eth.c"
 )
-target_compile_definitions(typed_firmware_core PUBLIC OS_USB_NET_HOST_TEST=1)
+target_compile_definitions(typed_firmware_core PUBLIC OS_NETDEV_BRIDGE_HOST_TEST=1)
 target_link_libraries(typed_firmware_core PUBLIC typed_host_base)
 if(TYPED_HOST_ENABLE_FUZZER)
   target_compile_options(typed_firmware_core PRIVATE -fsanitize=fuzzer-no-link)
@@ -175,6 +182,24 @@ typed_add_host_test(
 )
 
 typed_add_host_test(
+  NAME typed_gpio_family
+  SOURCES test_gpio_family.c
+  LIBS typed_firmware_core
+)
+
+typed_add_host_test(
+  NAME typed_pwm_family
+  SOURCES test_pwm_family.c
+  LIBS typed_firmware_core
+)
+
+typed_add_host_test(
+  NAME typed_adc_family
+  SOURCES test_adc_family.c
+  LIBS typed_firmware_core
+)
+
+typed_add_host_test(
   NAME typed_spi_family
   SOURCES
     test_spi_family.c
@@ -183,6 +208,24 @@ typed_add_host_test(
 )
 target_include_directories(typed_spi_family PRIVATE
   "${REPO_ROOT}/modules/Winbond/devices/w25qxx/native/include"
+)
+
+typed_add_host_test(
+  NAME typed_mtd_xip
+  SOURCES test_mtd_xip.c
+  LIBS typed_firmware_core
+)
+
+typed_add_host_test(
+  NAME typed_i2c_family
+  SOURCES test_i2c_family.c
+  LIBS typed_firmware_core
+)
+
+typed_add_host_test(
+  NAME typed_can_family
+  SOURCES test_can_family.c
+  LIBS typed_firmware_core
 )
 
 typed_add_host_test(
@@ -222,6 +265,12 @@ typed_add_host_test(
 )
 
 typed_add_host_test(
+  NAME test_eth_family
+  SOURCES test_eth_family.c
+  LIBS typed_firmware_core
+)
+
+typed_add_host_test(
   NAME typed_block_automount
   SOURCES
     test_block_automount.c
@@ -230,7 +279,13 @@ typed_add_host_test(
     "${NUTTX_DIR}/drivers/typed/platform/boot.c"
     "${NUTTX_DIR}/drivers/typed/platform/dma.c"
     "${NUTTX_DIR}/drivers/typed/uart/uart.c"
+    "${NUTTX_DIR}/drivers/typed/gpio/gpio.c"
+    "${NUTTX_DIR}/drivers/typed/pwm/pwm.c"
+  "${NUTTX_DIR}/drivers/typed/adc/adc.c"
+  "${NUTTX_DIR}/drivers/typed/adc/adc_stream.c"
     "${NUTTX_DIR}/drivers/typed/spi/spi.c"
+  "${NUTTX_DIR}/drivers/typed/i2c/i2c.c"
+    "${NUTTX_DIR}/drivers/typed/can/can.c"
     "${NUTTX_DIR}/drivers/typed/mtd/mtd.c"
     "${NUTTX_DIR}/drivers/typed/block/block.c"
     "${NUTTX_DIR}/drivers/typed/block/block_vfs.c"
@@ -244,12 +299,13 @@ typed_add_host_test(
     "${NUTTX_DIR}/drivers/typed/usb/usb_bulk.c"
     "${NUTTX_DIR}/drivers/typed/usb/usb_msc.c"
     "${NUTTX_DIR}/drivers/typed/usb/usb_net.c"
-    "${NUTTX_DIR}/drivers/typed/usb/usb_net_netdev.c"
+    "${NUTTX_DIR}/drivers/typed/net/netdev_bridge.c"
+    "${NUTTX_DIR}/drivers/typed/net/eth.c"
 )
 target_compile_definitions(typed_block_automount PRIVATE
   CONFIG_OS_BLOCK_AUTOMOUNT=1
   OS_BLOCK_AUTOMOUNT_HOST_TEST=1
-  OS_USB_NET_HOST_TEST=1
+  OS_NETDEV_BRIDGE_HOST_TEST=1
 )
 
 typed_add_host_fuzzer(

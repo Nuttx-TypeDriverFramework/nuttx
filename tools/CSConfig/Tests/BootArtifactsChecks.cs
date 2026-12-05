@@ -32,6 +32,7 @@ try
         "firmware_layout.ld",
         "ics-stm32h723zg-b-dtb.hex",
         "ics-stm32h723zg-b.dtb",
+        "onchip_heap_spec.json",
         "typed_firmware.c");
     var dtbBytes = File.ReadAllBytes(Path.Combine(boot, "board.dtb"));
 
@@ -74,8 +75,8 @@ try
             aliasProps.GetProperty("sdcard").GetProperty("value").GetString() != "sd0")
             throw new Exception("FdtDecoder did not decode aliases (debug, modbus, sdcard).");
         var devicesNode = rootNode.GetProperty("nodes").GetProperty("devices");
-        if (devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() != 9)
-            throw new Exception("FdtDecoder did not decode 9 device nodes (sdram0, uart0, uart1, sd0, usb0, usb_cdc0, usb_bulk0, usb_net0, usb_msc0).");
+        if (devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() != 33)
+            throw new Exception("FdtDecoder did not decode 33 device nodes (sdram0, ospi0, uart0, uart1, sd0, 4-in-1 USB, 7 GPIO lines, i2c3, tim3+pwm0/1, tim4+pwm2, adc3+3ch, tim6+adc1_wave, can0/1, eth0+phy0).");
         var sdram0 = devicesNode.GetProperty("nodes").GetProperty("sdram0");
         var sdram0HwProps = sdram0.GetProperty("nodes").GetProperty("hw-config").GetProperty("properties");
         if (sdram0.GetProperty("properties").GetProperty("compatible").GetProperty("value").GetString() != "st,stm32h7-fmc-sdram" ||
@@ -83,7 +84,7 @@ try
             sdram0.GetProperty("properties").GetProperty("init-level").GetProperty("value").GetUInt32() != (uint)InitLevel.SocCore ||
             sdram0HwProps.GetProperty("cpu_base").GetProperty("value").GetUInt32() != 0xC0000000u ||
             sdram0HwProps.GetProperty("size_bytes").GetProperty("value").GetUInt32() != 32u * 1024u * 1024u ||
-            sdram0HwProps.GetProperty("refresh_count").GetProperty("value").GetUInt32() != 761u)
+            sdram0HwProps.GetProperty("refresh_count").GetProperty("value").GetUInt32() != 696u)
             throw new Exception("FdtDecoder did not decode sdram0 compatible/family/hw-config.");
         var uart0 = devicesNode.GetProperty("nodes").GetProperty("uart0");
         var uart0Dma = uart0.GetProperty("nodes").GetProperty("family-config").GetProperty("nodes").GetProperty("dma").GetProperty("properties");
@@ -104,11 +105,27 @@ try
         var memWinNames = memWinsNode.GetProperty("nodes").EnumerateObject()
             .Select(p => p.Value.GetProperty("properties").GetProperty("name").GetProperty("value").GetString())
             .ToHashSet(StringComparer.Ordinal);
-        if (memWinsNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() != 9u ||
+        if (memWinsNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() != 8u ||
+            !memWinNames.Contains("D2_SRAM") ||
             !memWinNames.Contains("OCTOSPI1") ||
             !memWinNames.Contains("FMC_SDRAM1") ||
             memWinNames.Contains("FMC_SDRAM2"))
-            throw new Exception("FdtDecoder did not decode 9 merged /memory-windows including OCTOSPI1 and FMC_SDRAM1 (without DNP FMC_SDRAM2).");
+            throw new Exception("FdtDecoder did not decode 8 merged /memory-windows including D2_SRAM, OCTOSPI1 and FMC_SDRAM1 (without DNP FMC_SDRAM2).");
+
+        if (rootNode.GetProperty("nodes").TryGetProperty("memory-heaps", out _))
+            throw new Exception("FdtDecoder must not contain deprecated /memory-heaps node in board.dtb.");
+    }
+
+    using (var heapSpecDoc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(boot, "onchip_heap_spec.json"))))
+    {
+        var specRoot = heapSpecDoc.RootElement;
+        if (specRoot.GetProperty("version").GetUInt32() != 1u ||
+            specRoot.GetProperty("krn_heap_range").GetProperty("cpu_base").GetUInt64() != 0x2400_0000UL ||
+            specRoot.GetProperty("krn_heap_range").GetProperty("size").GetUInt64() != 320UL * 1024UL ||
+            specRoot.GetProperty("onchip_windows").GetArrayLength() != 6 ||
+            specRoot.GetProperty("manual_heap_windows").GetArrayLength() != 0 ||
+            specRoot.GetProperty("board_budgets").GetArrayLength() != 2)
+            throw new Exception("onchip_heap_spec.json does not match expected STM32H723ZG schema.");
     }
 
     string typedFwMainCheck = File.ReadAllText(Path.Combine(boot, "typed_firmware.c"));
@@ -119,6 +136,9 @@ try
         !typedFwMainCheck.Contains("SDMMC2_BASE", StringComparison.Ordinal) ||
         !typedFwMainCheck.Contains("SDMMC2_IRQn", StringComparison.Ordinal) ||
         !typedFwMainCheck.Contains("g_os_block_devs[1u]", StringComparison.Ordinal) ||
+        !typedFwMainCheck.Contains("g_os_gpio_devs[7u]", StringComparison.Ordinal) ||
+        !typedFwMainCheck.Contains("g_os_i2c_devs[1u]", StringComparison.Ordinal) ||
+        !typedFwMainCheck.Contains("g_os_pwm_devs[3u]", StringComparison.Ordinal) ||
         !typedFwMainCheck.Contains("g_os_block_bounce_pool[4096u]", StringComparison.Ordinal) ||
         !typedFwMainCheck.Contains("g_os_uart_rx_pool[1024u]", StringComparison.Ordinal))
         throw new Exception("typed_firmware.c missing SPI4/SDMMC2 CIdent _Static_asserts or static pools.");
@@ -142,12 +162,48 @@ try
         !typedFwC.Contains("g_os_default_dtb", StringComparison.Ordinal) ||
         !typedFwC.Contains("g_os_platform_boot_desc", StringComparison.Ordinal) ||
         !typedFwC.Contains("g_os_memory_windows", StringComparison.Ordinal) ||
+        !typedFwC.Contains("os_generated_onchip_heap_table", StringComparison.Ordinal) ||
+        !typedFwC.Contains("g_os_onchip_heaps", StringComparison.Ordinal) ||
+        !typedFwC.Contains(".onchip_heaps = &g_os_onchip_heaps.hdr,", StringComparison.Ordinal) ||
+        !typedFwC.Contains("OS_ONCHIP_HEAP_TABLE_MAGIC", StringComparison.Ordinal) ||
+        typedFwC.Contains("g_os_memory_heaps", StringComparison.Ordinal) ||
         !typedFwC.Contains("const stm32h7_clock_config_t g_stm32h7_clock_config", StringComparison.Ordinal) ||
         !typedFwC.Contains("const stm32h7_early_uart_config_t g_stm32h7_early_uart_config", StringComparison.Ordinal) ||
         !typedFwC.Contains("_Static_assert", StringComparison.Ordinal) ||
         typedFwC.Contains("dma_nc_", StringComparison.Ordinal) ||
         typedFwC.Contains("return ", StringComparison.Ordinal))
         throw new Exception("typed_firmware.c missing expected v2 firmware tables/C clock structs, contains dma_nc_ section, or contains function body.");
+
+    // Verify exact CSConfig driver private state pools & g_os_drivers[] bindings (Wave 2B)
+    foreach (string expectedPrivDecl in new[]
+    {
+        "static stm32h7_uart_priv_storage g_os_drv_priv_stm32h7_uart_driver[2u];",
+        "static stm32h7_spi_priv_storage g_os_drv_priv_stm32h7_spi_driver[1u];",
+        "static stm32h7_i2c_priv_storage g_os_drv_priv_stm32h7_i2c_driver[1u];",
+        "static stm32h7_gpio_priv_storage g_os_drv_priv_stm32h7_gpio_driver[7u];",
+        "static stm32h7_tim_priv_storage g_os_drv_priv_stm32h7_tim_driver[3u];",
+        "static stm32h7_pwm_priv_storage g_os_drv_priv_stm32h7_pwm_driver[3u];",
+        "static stm32h7_adc_priv_storage g_os_drv_priv_stm32h7_adc_driver[1u];",
+        "static stm32h7_adc_ch_priv_storage g_os_drv_priv_stm32h7_adc_ch_driver[3u];",
+        "static stm32h7_adc_stream_priv_storage g_os_drv_priv_stm32h7_adc_stream_driver[1u];",
+        "static stm32h7_fdcan_priv_storage g_os_drv_priv_stm32h7_fdcan_driver[2u];",
+        "static stm32h7_sdmmc_priv_storage g_os_drv_priv_stm32h7_sdmmc_driver[1u];",
+        "static stm32h7_eth_priv_storage g_os_drv_priv_stm32h7_eth_driver[1u];",
+        "static stm32h7_ospi_flash_priv_storage g_os_drv_priv_stm32h7_ospi_flash_driver[1u];",
+        "static stm32h7_usb_device_priv_storage g_os_drv_priv_stm32h7_usb_device_driver[1u];",
+        "static w25qxx_priv_storage g_os_drv_priv_w25qxx_driver[1u];",
+        "static yt8512h_priv_storage g_os_drv_priv_yt8512h_driver[1u];",
+    })
+    {
+        if (!typedFwC.Contains(expectedPrivDecl, StringComparison.Ordinal))
+            throw new Exception($"typed_firmware.c missing exact driver private state pool: {expectedPrivDecl}");
+    }
+
+    if (!typedFwC.Contains(".priv_pool = (uintptr_t)g_os_drv_priv_stm32h7_uart_driver,\n    .priv_pool_cap = 2u,\n    .priv_stride = (uint32_t)sizeof(stm32h7_uart_priv_storage)", StringComparison.Ordinal) ||
+        !typedFwC.Contains(".priv_pool = (uintptr_t)g_os_drv_priv_stm32h7_gpio_driver,\n    .priv_pool_cap = 7u,\n    .priv_stride = (uint32_t)sizeof(stm32h7_gpio_priv_storage)", StringComparison.Ordinal) ||
+        !typedFwC.Contains(".priv_pool = 0u,\n    .priv_pool_cap = 0u,\n    .priv_stride = 0u", StringComparison.Ordinal) ||
+        typedFwC.Contains("g_os_drv_priv_stm32h7_fmc_sdram_driver", StringComparison.Ordinal))
+        throw new Exception("typed_firmware.c g_os_drivers[] priv_pool/priv_pool_cap/priv_stride binding mismatch.");
 
     string boardHex = File.ReadAllText(Path.Combine(boot, "board-dtb.hex"));
     if (!boardHex.Contains(":02000004080E", StringComparison.Ordinal) ||
@@ -340,6 +396,211 @@ try
 
         var sharedGateProfile = HardwareProfile.From(new SharedClockGateBoard());
         sharedGateProfile.Validate();
+
+        // Step 0 checks: slimmed DTB, schema-accurate config_arena & resource_pool, 16-lightweight-device board,
+        // analog_switch/initial_high pin semantics, IStm32H7ClockConsumer, and Pll2P/Pll2Q.
+        {
+            byte[] mainDtbBytes = File.ReadAllBytes(Path.Combine(boot, "board.dtb"));
+            if (mainDtbBytes.Length >= 48_000)
+                throw new Exception($"Expected slimmed 30-device ics-stm32h723zg board.dtb < 48000 B, got {mainDtbBytes.Length} B.");
+
+            static uint ExtractBracketUInt(string src, string prefix)
+            {
+                int i = src.IndexOf(prefix, StringComparison.Ordinal);
+                if (i < 0)
+                    throw new Exception($"Missing '{prefix}' in typed_firmware.c.");
+                int start = i + prefix.Length;
+                int end = src.IndexOf("u];", start, StringComparison.Ordinal);
+                if (end <= start)
+                    throw new Exception($"Malformed size for '{prefix}'.");
+                return uint.Parse(src.AsSpan(start, end - start), System.Globalization.CultureInfo.InvariantCulture);
+            }
+
+            uint realResPool = ExtractBracketUInt(typedFwMainCheck, "static os_resource g_os_resource_pool[");
+            uint realArena = ExtractBracketUInt(typedFwMainCheck, "static uint8_t g_os_config_arena[");
+            byte[] derivedBDtbBytes = File.ReadAllBytes(Path.Combine(boot, "ics-stm32h723zg-b.dtb"));
+            Console.WriteLine($"[INFO] 33-device ics-stm32h723zg: board.dtb={mainDtbBytes.Length} B, board_b.dtb={derivedBDtbBytes.Length} B, g_os_resource_pool={realResPool}, g_os_config_arena={realArena} B.");
+            if (mainDtbBytes.Length != 30_284)
+                throw new Exception($"Expected Wave C slimmed standard FDT board.dtb == 30284 B (was 45420 B), got {mainDtbBytes.Length} B.");
+            if (derivedBDtbBytes.Length != 8_044)
+                throw new Exception($"Expected Wave C slimmed standard FDT ics-stm32h723zg-b.dtb == 8044 B (was 12906 B), got {derivedBDtbBytes.Length} B.");
+            if (realResPool > 78u)
+                throw new Exception($"Expected slimmed 33-device ics-stm32h723zg g_os_resource_pool <= 78, got {realResPool}.");
+            if (realArena > 12_200u)
+                throw new Exception($"Expected exact-sized Wave C 33-device ics-stm32h723zg g_os_config_arena <= 12200 B (was 12408 B), got {realArena} B.");
+
+            // Wave B / I39: Real 33-device main board without DerivedBoards MUST emit identical fingerprint & g_os_config_arena.
+            var realMainOnlyProfile = HardwareProfile.From(profile.MainBoard, mainSourceFile: "devicetree/board.cs");
+            byte[] realMainOnlyFp = FirmwareFingerprintEmitter.ComputeBytes(realMainOnlyProfile);
+            byte[] realWithDerivedFp = FirmwareFingerprintEmitter.ComputeBytes(profile);
+            if (!realMainOnlyFp.SequenceEqual(realWithDerivedFp))
+                throw new Exception("I39 violation: real ics-stm32h723zg firmware fingerprint changed when DerivedBoards were removed.");
+            byte[] realMainOnlyDtb = PlatformDtbWriter.Write(realMainOnlyProfile.MainPlatform, realMainOnlyFp);
+            string realMainOnlyFwC = TypedFirmwareEmitter.Emit(realMainOnlyProfile, realMainOnlyDtb, realMainOnlyFp);
+            uint realMainOnlyArena = ExtractBracketUInt(realMainOnlyFwC, "static uint8_t g_os_config_arena[");
+            if (realMainOnlyArena != realArena)
+                throw new Exception($"I39 violation: real ics-stm32h723zg g_os_config_arena differed without DerivedBoards ({realMainOnlyArena} vs {realArena}).");
+
+            // Wave B / Gate 1 Host Guard: a derived board exceeding g_os_config_arena must be rejected at Host build time
+            // with OSCFG_CONFIG_MISSING pointing to Firmware.Capacity (never silent runtime OOM).
+            bool caughtArenaOverflow = false;
+            try
+            {
+                _ = HardwareProfile.From(
+                    new ArenaCapTestMainBoard(),
+                    [(new ArenaCapTestOverflowDerivedBoard(), "devicetree/derived/arena_overflow.cs")]);
+            }
+            catch (InvalidDataException ex) when (
+                ex.Message.Contains("OSCFG_CONFIG_MISSING", StringComparison.Ordinal) &&
+                ex.Message.Contains("g_os_config_arena", StringComparison.Ordinal) &&
+                ex.Message.Contains("Firmware.Capacity", StringComparison.Ordinal))
+            {
+                caughtArenaOverflow = true;
+            }
+            if (!caughtArenaOverflow)
+                throw new Exception("Derived board exceeding g_os_config_arena must fail Host validation with OSCFG_CONFIG_MISSING and Firmware.Capacity guidance.");
+
+            // 16 lightweight single-pin devices must NOT trigger 3 KB/device arena bloat (< 8 KB) or 12x resource bloat.
+            var light16Profile = HardwareProfile.From(new SixteenLightweightPinBoard());
+            byte[] light16Fp = FirmwareFingerprintEmitter.ComputeBytes(light16Profile);
+            byte[] light16Dtb = PlatformDtbWriter.Write(light16Profile.MainPlatform, light16Fp);
+            string light16FwC = TypedFirmwareEmitter.Emit(light16Profile, light16Dtb, light16Fp);
+            uint light16Res = ExtractBracketUInt(light16FwC, "static os_resource g_os_resource_pool[");
+            uint light16Arena = ExtractBracketUInt(light16FwC, "static uint8_t g_os_config_arena[");
+            if (light16Res > 32u)
+                throw new Exception($"16 lightweight devices expected g_os_resource_pool <= 32, got {light16Res}.");
+            if (light16Arena >= 8_192u)
+                throw new Exception($"16 lightweight devices expected g_os_config_arena < 8192 B, got {light16Arena} B.");
+
+            // P1-2: Swapping OS_FAMILY_NONE driver instance counts (2A+1B vs 1A+2B, same total devices/resources)
+            // MUST produce distinct firmware fingerprints because priv_pool_cap differs, while staying Gate-1 invariant to DerivedBoards.
+            var swapProfAB = HardwareProfile.From(new SwappedNonePrivBoard(countA: 2, countB: 1));
+            var swapProfBA = HardwareProfile.From(new SwappedNonePrivBoard(countA: 1, countB: 2));
+            var swapProfABWithDerived = HardwareProfile.From(
+                new SwappedNonePrivBoard(countA: 2, countB: 1),
+                [(new SwappedNonePrivDerivedBoard(), "devicetree/derived/swap_derived.cs")]);
+            string fpSwapAB = FirmwareFingerprintEmitter.ComputeHex(swapProfAB);
+            string fpSwapBA = FirmwareFingerprintEmitter.ComputeHex(swapProfBA);
+            string fpSwapABDerived = FirmwareFingerprintEmitter.ComputeHex(swapProfABWithDerived);
+            if (fpSwapAB == fpSwapBA)
+                throw new Exception("P1-2: FirmwareFingerprintEmitter must hash effective priv_pool_cap so 2A+1B vs 1A+2B OS_FAMILY_NONE boards never collide.");
+            if (fpSwapAB != fpSwapABDerived)
+                throw new Exception("P1-2 / Gate 1: driver_priv_caps_v1 hash must remain invariant when DerivedBoards are added.");
+
+            // Pin entry semantics: Analog mode keeps *_C analog_switch OPEN (false); digital closes it (true);
+            // active-low SPI CS pre-latches initial_high=true, active-high pre-latches initial_high=false.
+            var h7 = STM32H723ZGT6.Chip;
+            var spiBus = Stm32H7Spi.Create("spi4", h7, CreateClockPlan(), h7.SPI4, h7.PE2, h7.PE5, h7.PE6);
+            var csActiveLowCfg = (CStruct)spiBus.BuildCsPinResource(h7.PE4, activeLow: true, new SourceRef("board.cs", "cs")).Config;
+            uint csActiveLowSpec = (uint)((CInt)((CArray)csActiveLowCfg.Fields.Single(f => f.Name == "pins").Value).Items[0]).Value;
+            if (!Stm32H7PinSpec.InitialHigh(csActiveLowSpec))
+                throw new Exception("Active-low SPI CS must set initial_high = true.");
+            var csActiveHighCfg = (CStruct)spiBus.BuildCsPinResource(h7.PE4, activeLow: false, new SourceRef("board.cs", "cs")).Config;
+            uint csActiveHighSpec = (uint)((CInt)((CArray)csActiveHighCfg.Fields.Single(f => f.Name == "pins").Value).Items[0]).Value;
+            if (Stm32H7PinSpec.InitialHigh(csActiveHighSpec))
+                throw new Exception("Active-high SPI CS must set initial_high = false.");
+
+            // Pll2P / Pll2Q positive cases
+            var pll2PqPlan = new H723ClockPlan
+            {
+                HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+                Pll1M = 4, Pll1N = 275, Pll1P = 1,
+                Pll2M = 4, Pll2N = 200, Pll2P = 4, Pll2Q = 5,
+                SystemSource = SystemClockSource.Pll1P,
+                CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+            };
+            pll2PqPlan.Validate();
+            if (pll2PqPlan.Pll2PHz != 100_000_000u || pll2PqPlan.Pll2QHz != 80_000_000u)
+                throw new Exception($"Unexpected PLL2P/Q Hz: P={pll2PqPlan.Pll2PHz}, Q={pll2PqPlan.Pll2QHz}.");
+            var pll2PqStruct = (CStruct)Stm32H7Clock.From(pll2PqPlan).BuildFirmwareObject([])!.Value;
+            if (((CInt)pll2PqStruct.Fields.Single(f => f.Name == "pll2_p").Value).Value != 4UL ||
+                ((CInt)pll2PqStruct.Fields.Single(f => f.Name == "pll2_q").Value).Value != 5UL)
+                throw new Exception("g_stm32h7_clock_config must emit pll2_p=4 and pll2_q=5.");
+
+            // Unspecified Pll2P/Pll2Q must stay gated off (0 Hz and pll2_p=0 / pll2_q=0) when only PLL2R is active
+            var pll2RDefaultPlan = new H723ClockPlan
+            {
+                HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+                Pll1M = 4, Pll1N = 275, Pll1P = 1,
+                Pll2M = 4, Pll2N = 200, Pll2R = 2, SdmmcSource = SdmmcClockSource.Pll2R,
+                SystemSource = SystemClockSource.Pll1P,
+                CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+            };
+            pll2RDefaultPlan.Validate();
+            if (pll2RDefaultPlan.Pll2PHz != 0u || pll2RDefaultPlan.Pll2QHz != 0u)
+                throw new Exception("Unspecified Pll2P/Pll2Q must report 0 Hz to match hardware DIVP2EN/DIVQ2EN gate.");
+            var pll2RDefaultStruct = (CStruct)Stm32H7Clock.From(pll2RDefaultPlan).BuildFirmwareObject([])!.Value;
+            if (((CInt)pll2RDefaultStruct.Fields.Single(f => f.Name == "pll2_p").Value).Value != 0UL ||
+                ((CInt)pll2RDefaultStruct.Fields.Single(f => f.Name == "pll2_q").Value).Value != 0UL)
+                throw new Exception("Unspecified Pll2P/Pll2Q must emit pll2_p=0 and pll2_q=0 in g_stm32h7_clock_config.");
+
+            // Pll2P / Pll2Q negative cases
+            static void ExpectBadClock(H723ClockPlan bad, string label)
+            {
+                try
+                {
+                    bad.Validate();
+                    throw new Exception($"Expected OSCFG_CLOCK failure for {label}.");
+                }
+                catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_CLOCK", StringComparison.Ordinal))
+                {
+                }
+            }
+            ExpectBadClock(new H723ClockPlan
+            {
+                HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+                Pll1M = 4, Pll1N = 275, Pll1P = 1, Pll2M = 4, Pll2N = 200, Pll2P = 0,
+                SystemSource = SystemClockSource.Pll1P,
+                CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+            }, "Pll2P=0");
+            ExpectBadClock(new H723ClockPlan
+            {
+                HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+                Pll1M = 4, Pll1N = 275, Pll1P = 1, Pll2M = 4, Pll2N = 200, Pll2P = 129,
+                SystemSource = SystemClockSource.Pll1P,
+                CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+            }, "Pll2P=129");
+            ExpectBadClock(new H723ClockPlan
+            {
+                HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+                Pll1M = 4, Pll1N = 275, Pll1P = 1, Pll2M = 4, Pll2N = 200, Pll2Q = 0,
+                SystemSource = SystemClockSource.Pll1P,
+                CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+            }, "Pll2Q=0");
+            ExpectBadClock(new H723ClockPlan
+            {
+                HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+                Pll1M = 4, Pll1N = 275, Pll1P = 1, Pll2M = 0, Pll2N = 200, Pll2Q = 4,
+                SystemSource = SystemClockSource.Pll1P,
+                CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+            }, "Pll2Q=4 with Pll2M=0");
+            ExpectBadClock(new H723ClockPlan
+            {
+                HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+                Pll1M = 4, Pll1N = 275, Pll1P = 1, Pll2M = 4, Pll2N = 300, Pll2P = 1,
+                SystemSource = SystemClockSource.Pll1P,
+                CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+            }, "Pll2P > 550 MHz ceiling (600 MHz)");
+            ExpectBadClock(new H723ClockPlan
+            {
+                HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+                Pll1M = 4, Pll1N = 275, Pll1P = 1, Pll2M = 4, Pll2N = 300, Pll2Q = 1,
+                SystemSource = SystemClockSource.Pll1P,
+                CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+            }, "Pll2Q > 550 MHz ceiling (600 MHz)");
+
+            // IStm32H7ClockConsumer direct check: SPI node detects mismatched firmware clock plan
+            var altSpiClk = Stm32H7Clock.From(new H723ClockPlan
+            {
+                HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+                Pll1M = 4, Pll1N = 200, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
+                CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+            });
+            var spiMismatchCtx = new ValidationContext();
+            ((IStm32H7ClockConsumer)spiBus).ValidateAgainstClockPlan(altSpiClk.Plan, spiMismatchCtx);
+            if (!spiMismatchCtx.Errors.Any(e => e.Category == "OSCFG_CLOCK_CONFLICT"))
+                throw new Exception("IStm32H7ClockConsumer on Stm32H7SpiNode must report OSCFG_CLOCK_CONFLICT when firmware SPI kernel clock differs.");
+        }
     }
 
     Console.WriteLine("In-process BootArtifactsChecks passed.");
@@ -613,4 +874,221 @@ sealed class TopBoundExtWindowBoard(ulong cpuBase, ulong size) : BoardDefinition
     ];
     public override IEnumerable<IDeviceNode> Devices => [];
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+}
+
+sealed class LightweightPinNode(string name, ChipPin pin) : IDeviceNode
+{
+    private static readonly CStruct HwSchema = new(
+        new CType("struct fake_light_pin_cfg", "<arch/chip/stm32h7_gpio.h>"),
+        [
+            new CField("port_index", new CInt(0, CIntKind.U8)),
+            new CField("line", new CInt(0, CIntKind.U8))
+        ]);
+
+    public static readonly DriverRef DriverDef = new(
+        Symbol: "fake_light_pin_driver",
+        Compatible: "test,fake-light-pin",
+        Header: "<arch/chip/stm32h7_gpio.h>",
+        ConfigSymbol: "STM32H7_UART",
+        Family: NoneFamily.Ref,
+        ConfigSchema: HwSchema);
+
+    public string Name => name;
+    public IDeviceNode? Parent => null;
+    public FamilyRef Family => NoneFamily.Ref;
+    public DriverRef Driver => DriverDef;
+    public SourceRef Source => new("board.cs", name);
+    public InitLevel Level => InitLevel.Bus;
+    public IEnumerable<ResourceUse> Resources
+    {
+        get
+        {
+            var cfg = Stm32H7Providers.BuildGpioConfig(
+            [
+                Stm32H7Providers.BuildPinSpec(pin, 0u, Stm32H7GpioPinMode.OutputPushPull, 0, 0, initialHigh: false)
+            ]);
+            yield return new ResourceUse(Stm32H7Providers.Gpio, cfg, [new ResourceKey("pin", pin.GpioName)]);
+        }
+    }
+    public CValue FamilyConfig => CNull.Value;
+    public CValue HwConfig => new CStruct(
+        HwSchema.Type,
+        [
+            new CField("port_index", new CInt(pin.PortIndex, CIntKind.U8)),
+            new CField("line", new CInt(pin.Line, CIntKind.U8))
+        ]);
+    public IEnumerable<StorageRequest> Storage => [];
+    public void Validate(ValidationContext ctx) { }
+}
+
+sealed class SixteenLightweightPinBoard : BoardDefinition
+{
+    private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
+    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    {
+        HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+        Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
+        CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+    });
+    public override string Name => "sixteen-lightweight-pins";
+    public override IChip Chip => H723;
+    public override IClockPlan Clock => Clk;
+    public override IEnumerable<IDeviceNode> Devices =>
+    [
+        new LightweightPinNode("gpio0", H723.PA0),
+        new LightweightPinNode("gpio1", H723.PA1),
+        new LightweightPinNode("gpio2", H723.PA2),
+        new LightweightPinNode("gpio3", H723.PA3),
+        new LightweightPinNode("gpio4", H723.PA4),
+        new LightweightPinNode("gpio5", H723.PA5),
+        new LightweightPinNode("gpio6", H723.PA6),
+        new LightweightPinNode("gpio7", H723.PA7),
+        new LightweightPinNode("gpio8", H723.PB0),
+        new LightweightPinNode("gpio9", H723.PB1),
+        new LightweightPinNode("gpio10", H723.PB2),
+        new LightweightPinNode("gpio11", H723.PB3),
+        new LightweightPinNode("gpio12", H723.PB4),
+        new LightweightPinNode("gpio13", H723.PB5),
+        new LightweightPinNode("gpio14", H723.PB6),
+        new LightweightPinNode("gpio15", H723.PB7)
+    ];
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024) };
+}
+
+sealed class TaggedNonePrivNode(string name, ChipPin pin, DriverRef driverRef) : IDeviceNode
+{
+    public static readonly CStruct HwSchema = new(
+        new CType("struct fake_light_pin_cfg", "<arch/chip/stm32h7_gpio.h>"),
+        [
+            new CField("port_index", new CInt(0, CIntKind.U8)),
+            new CField("line", new CInt(0, CIntKind.U8))
+        ]);
+
+    public static readonly DriverRef DriverA = new(
+        Symbol: "fake_none_priv_a_driver",
+        Compatible: "test,fake-none-priv-a",
+        Header: "<arch/chip/stm32h7_gpio.h>",
+        ConfigSymbol: "STM32H7_UART",
+        Family: NoneFamily.Ref,
+        ConfigSchema: HwSchema,
+        PrivStateType: new CType("stm32h7_gpio_priv_storage", "<arch/chip/stm32h7_gpio_driver.h>"));
+
+    public static readonly DriverRef DriverB = new(
+        Symbol: "fake_none_priv_b_driver",
+        Compatible: "test,fake-none-priv-b",
+        Header: "<arch/chip/stm32h7_gpio.h>",
+        ConfigSymbol: "STM32H7_UART",
+        Family: NoneFamily.Ref,
+        ConfigSchema: HwSchema,
+        PrivStateType: new CType("stm32h7_gpio_priv_storage", "<arch/chip/stm32h7_gpio_driver.h>"));
+
+    public string Name => name;
+    public IDeviceNode? Parent => null;
+    public FamilyRef Family => NoneFamily.Ref;
+    public DriverRef Driver => driverRef;
+    public SourceRef Source => new("board.cs", name);
+    public InitLevel Level => InitLevel.Bus;
+    public IEnumerable<ResourceUse> Resources
+    {
+        get
+        {
+            var cfg = Stm32H7Providers.BuildGpioConfig(
+            [
+                Stm32H7Providers.BuildPinSpec(pin, 0u, Stm32H7GpioPinMode.OutputPushPull, 0, 0, initialHigh: false)
+            ]);
+            yield return new ResourceUse(Stm32H7Providers.Gpio, cfg, [new ResourceKey("pin", pin.GpioName)]);
+        }
+    }
+    public CValue FamilyConfig => CNull.Value;
+    public CValue HwConfig => new CStruct(
+        HwSchema.Type,
+        [
+            new CField("port_index", new CInt(pin.PortIndex, CIntKind.U8)),
+            new CField("line", new CInt(pin.Line, CIntKind.U8))
+        ]);
+    public IEnumerable<StorageRequest> Storage => [];
+    public void Validate(ValidationContext ctx) { }
+}
+
+sealed class SwappedNonePrivBoard(int countA, int countB) : BoardDefinition
+{
+    internal static readonly PartSelection H723 = STM32H723ZGT6.Chip;
+    internal static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    {
+        HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+        Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
+        CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+    });
+    private static readonly ChipPin[] Pins = [H723.PA0, H723.PA1, H723.PA2, H723.PA3];
+
+    public override string Name => "swapped-none-priv-board";
+    public override IChip Chip => H723;
+    public override IClockPlan Clock => Clk;
+    public override IEnumerable<IDeviceNode> Devices
+    {
+        get
+        {
+            int pinIdx = 0;
+            for (int i = 0; i < countA; i++)
+                yield return new TaggedNonePrivNode($"dev_a{i}", Pins[pinIdx++], TaggedNonePrivNode.DriverA);
+            for (int i = 0; i < countB; i++)
+                yield return new TaggedNonePrivNode($"dev_b{i}", Pins[pinIdx++], TaggedNonePrivNode.DriverB);
+        }
+    }
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024) };
+}
+
+sealed class SwappedNonePrivDerivedBoard : BoardDefinition
+{
+    public override string Name => "swapped-none-priv-derived";
+    public override IChip Chip => SwappedNonePrivBoard.H723;
+    public override IClockPlan Clock => SwappedNonePrivBoard.Clk;
+    public override IEnumerable<IDeviceNode> Devices =>
+    [
+        new TaggedNonePrivNode("dev_a0", SwappedNonePrivBoard.H723.PA0, TaggedNonePrivNode.DriverA),
+        new TaggedNonePrivNode("dev_b0", SwappedNonePrivBoard.H723.PA1, TaggedNonePrivNode.DriverB)
+    ];
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024) };
+}
+
+sealed class ArenaCapStringNode(string name, string payload) : IDeviceNode
+{
+    public static readonly CStruct HwSchema = new(
+        new CType("struct fake_arena_str_cfg", "<arch/chip/stm32h7_gpio.h>"),
+        [new CField("tag", new CStr("ok"))]);
+
+    public static readonly DriverRef DriverDef = new(
+        Symbol: "fake_arena_str_driver",
+        Compatible: "test,fake-arena-str",
+        Header: "<arch/chip/stm32h7_gpio.h>",
+        ConfigSymbol: "STM32H7_UART",
+        Family: NoneFamily.Ref,
+        ConfigSchema: HwSchema);
+
+    public string Name => name;
+    public IDeviceNode? Parent => null;
+    public FamilyRef Family => NoneFamily.Ref;
+    public DriverRef Driver => DriverDef;
+    public SourceRef Source => new("board.cs", name);
+    public InitLevel Level => InitLevel.Bus;
+    public IEnumerable<ResourceUse> Resources => [];
+    public CValue FamilyConfig => CNull.Value;
+    public CValue HwConfig => new CStruct(HwSchema.Type, [new CField("tag", new CStr(payload))]);
+    public IEnumerable<StorageRequest> Storage => [];
+    public void Validate(ValidationContext ctx) { }
+}
+
+sealed class ArenaCapTestMainBoard : BoardDefinition
+{
+    public override string Name => "arena-cap-main";
+    public override IChip Chip => SwappedNonePrivBoard.H723;
+    public override IClockPlan Clock => SwappedNonePrivBoard.Clk;
+    public override IEnumerable<IDeviceNode> Devices => [new ArenaCapStringNode("n0", "short")];
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024) };
+}
+
+sealed class ArenaCapTestOverflowDerivedBoard : DerivedBoard<ArenaCapTestMainBoard>
+{
+    public override string Name => "arena-cap-overflow-derived";
+    public override IEnumerable<IDeviceNode> Devices => [new ArenaCapStringNode("n0", new string('A', 4096))];
 }

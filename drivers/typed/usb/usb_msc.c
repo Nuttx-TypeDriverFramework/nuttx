@@ -5,12 +5,25 @@
 #include <nuttx/typed/backend/usb_dev.h>
 #include <nuttx/typed/backend/usb_msc_storage.h>
 #include <nuttx/typed/block.h>
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+#  include <nuttx/typed/dma.h>
+#endif
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/usb_msc.h>
 #include <nuttx/typed/usb_spec.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static inline uint32_t usb_msc_dma_align_bytes(void)
+{
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+  uint32_t line = os_dma_cache_line_bytes();
+  return line > 4u ? line : 4u;
+#else
+  return 4u;
+#endif
+}
 
 #ifdef __NuttX__
 #  include <nuttx/kthread.h>
@@ -2223,12 +2236,13 @@ static os_result msc_recv_write_chunk(struct os_usb_msc_port *port,
         }
       else
         {
-          bool aligned_32 = ((chunk_rx % 32u) == 0u) &&
-                            (active_mps > 0u) &&
-                            (rem >= (uint32_t)active_mps) &&
-                            ((rem % (uint32_t)active_mps) == 0u);
+          uint32_t dma_align = usb_msc_dma_align_bytes();
+          bool aligned_dma = ((chunk_rx % dma_align) == 0u) &&
+                             (active_mps > 0u) &&
+                             (rem >= (uint32_t)active_mps) &&
+                             ((rem % (uint32_t)active_mps) == 0u);
 
-          if (aligned_32)
+          if (aligned_dma)
             {
               wres = msc_wait_data_out(port, dst_buf + chunk_rx, rem,
                                        start_abort, start_conn_gen,
@@ -2390,7 +2404,7 @@ static os_result msc_exec_read10_locked(struct os_usb_msc_port *port,
                  (blocks > half_secs) &&
                  (active_mps > 0u) &&
                  (sec_bytes >= (uint32_t)active_mps) &&
-                 ((sec_bytes % 32u) == 0u);
+                 ((sec_bytes % usb_msc_dma_align_bytes()) == 0u);
 
   if (!use_pingpong)
     {
@@ -2671,7 +2685,7 @@ static os_result msc_exec_write10_locked(struct os_usb_msc_port *port,
                  (blocks > half_secs) &&
                  (active_mps > 0u) &&
                  (sec_bytes >= (uint32_t)active_mps) &&
-                 ((sec_bytes % 32u) == 0u);
+                 ((sec_bytes % usb_msc_dma_align_bytes()) == 0u);
 
   if (!use_pingpong)
     {
@@ -2773,7 +2787,7 @@ static os_result msc_exec_write10_locked(struct os_usb_msc_port *port,
               uint32_t rem_next = blocks - next_done;
               next_secs = (rem_next > half_secs) ? half_secs : rem_next;
               next_bytes = next_secs * sec_bytes;
-              if ((next_bytes % 32u) == 0u &&
+              if ((next_bytes % usb_msc_dma_align_bytes()) == 0u &&
                   next_bytes >= (uint32_t)active_mps &&
                   (next_bytes % (uint32_t)active_mps) == 0u)
                 {
@@ -3492,26 +3506,30 @@ static bool validate_msc_config(const os_usb_msc_family_config_t *cfg)
       return false;
     }
 
-  max_mps = cfg->hs_mps > cfg->fs_mps ? cfg->hs_mps : cfg->fs_mps;
-  min_cbw_align = max_mps > 32u ? max_mps : 32u;
+  {
+    uint32_t dma_align = usb_msc_dma_align_bytes();
 
-  if (cfg->io_buf == NULL ||
-      ((uintptr_t)cfg->io_buf % 32u) != 0u ||
-      cfg->io_buf_bytes < OS_USB_MSC_SECTOR_BYTES ||
-      (cfg->io_buf_bytes % OS_USB_MSC_SECTOR_BYTES) != 0u ||
-      cfg->io_buf_bytes < max_mps)
-    {
-      return false;
-    }
+    max_mps = cfg->hs_mps > cfg->fs_mps ? cfg->hs_mps : cfg->fs_mps;
+    min_cbw_align = max_mps > dma_align ? max_mps : dma_align;
 
-  if (cfg->cbw_csw_buf == NULL ||
-      ((uintptr_t)cfg->cbw_csw_buf % 32u) != 0u ||
-      cfg->cbw_csw_bytes < max_mps ||
-      cfg->cbw_csw_bytes < OS_USB_FS_BULK_MPS ||
-      (cfg->cbw_csw_bytes % min_cbw_align) != 0u)
-    {
-      return false;
-    }
+    if (cfg->io_buf == NULL ||
+        ((uintptr_t)cfg->io_buf % dma_align) != 0u ||
+        cfg->io_buf_bytes < OS_USB_MSC_SECTOR_BYTES ||
+        (cfg->io_buf_bytes % OS_USB_MSC_SECTOR_BYTES) != 0u ||
+        cfg->io_buf_bytes < max_mps)
+      {
+        return false;
+      }
+
+    if (cfg->cbw_csw_buf == NULL ||
+        ((uintptr_t)cfg->cbw_csw_buf % dma_align) != 0u ||
+        cfg->cbw_csw_bytes < max_mps ||
+        cfg->cbw_csw_bytes < OS_USB_FS_BULK_MPS ||
+        (cfg->cbw_csw_bytes % min_cbw_align) != 0u)
+      {
+        return false;
+      }
+  }
 
   return true;
 }

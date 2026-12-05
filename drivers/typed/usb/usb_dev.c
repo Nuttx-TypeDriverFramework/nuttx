@@ -4,7 +4,20 @@
 #include <drivers/typed/usb/usb_internal.h>
 
 #include <nuttx/typed/platform.h>
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+#  include <nuttx/typed/dma.h>
+#endif
 #include <string.h>
+
+static inline uint32_t usb_dev_dma_align_bytes(void)
+{
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+  uint32_t line = os_dma_cache_line_bytes();
+  return line > 4u ? line : 4u;
+#else
+  return 4u;
+#endif
+}
 
 _Static_assert(sizeof(os_usb_dev) == 4u,
                "os_usb_dev handle must be 4 bytes");
@@ -129,36 +142,40 @@ static bool validate_family_config(const os_usb_dev_family_config_t *cfg,
     }
 
   use_dma = (cfg->dma.tx_mode == OS_TRANSPORT_DMA);
-  if (use_dma)
-    {
-      if (ops->ep_tx_dma == NULL || ops->ep_rx_dma == NULL)
-        {
-          return false;
-        }
+  {
+    uint32_t dma_align = usb_dev_dma_align_bytes();
 
-      if (cfg->setup_dma_buf == NULL ||
-          cfg->setup_dma_buf_bytes < OS_USB_DEV_SETUP_DMA_BYTES ||
-          ((uintptr_t)cfg->setup_dma_buf % 32u) != 0u ||
-          (cfg->setup_dma_buf_bytes % 32u) != 0u)
-        {
-          return false;
-        }
-    }
-  else
-    {
-      if (ops->ep_tx_irq == NULL || ops->ep_rx_irq == NULL)
-        {
-          return false;
-        }
-    }
+    if (use_dma)
+      {
+        if (ops->ep_tx_dma == NULL || ops->ep_rx_dma == NULL)
+          {
+            return false;
+          }
 
-  if (cfg->ep0_buf == NULL ||
-      cfg->ep0_buf_bytes < OS_USB_EP0_MPS ||
-      ((uintptr_t)cfg->ep0_buf % 32u) != 0u ||
-      (cfg->ep0_buf_bytes % 32u) != 0u)
-    {
-      return false;
-    }
+        if (cfg->setup_dma_buf == NULL ||
+            cfg->setup_dma_buf_bytes < OS_USB_DEV_SETUP_DMA_BYTES ||
+            ((uintptr_t)cfg->setup_dma_buf % dma_align) != 0u ||
+            (cfg->setup_dma_buf_bytes % dma_align) != 0u)
+          {
+            return false;
+          }
+      }
+    else
+      {
+        if (ops->ep_tx_irq == NULL || ops->ep_rx_irq == NULL)
+          {
+            return false;
+          }
+      }
+
+    if (cfg->ep0_buf == NULL ||
+        cfg->ep0_buf_bytes < OS_USB_EP0_MPS ||
+        ((uintptr_t)cfg->ep0_buf % dma_align) != 0u ||
+        (cfg->ep0_buf_bytes % dma_align) != 0u)
+      {
+        return false;
+      }
+  }
 
   if (cfg->max_endpoints < 2u || cfg->max_endpoints > OS_USB_DEV_MAX_ENDPOINTS)
     {
@@ -471,7 +488,7 @@ static os_result usb_dev_prepare_setup_dma(os_usb_dev_port *port,
       return OS_RESULT_OK;
     }
 
-  if (port->setup_dma_active && port->setup_dma_map.v != 0u)
+  if (port->setup_dma_active && os_dma_mapping_is_active(&port->setup_dma_map))
     {
       *out_dma_addr = port->setup_dma_addr;
       return OS_RESULT_OK;
@@ -480,21 +497,24 @@ static os_result usb_dev_prepare_setup_dma(os_usb_dev_port *port,
   align = port->config.dma.rx_align_bytes > 0u
             ? port->config.dma.rx_align_bytes
             : 1u;
+  /* USB UDC completion/reset/disconnect releases run in USB OTG ISR context,
+   * so all USB DMA mappings MUST be zero-copy (allow_bounce = false).
+   */
   res = os_dma_prepare_rx(port->config.dma.rx_master_id,
                           port->config.setup_dma_buf,
                           OS_USB_DEV_SETUP_DMA_BYTES,
                           align,
-                          true,
+                          false,
                           &map);
   if (res.code != OS_OK)
     {
       return usb_dev_norm_res(res);
     }
 
-  res = os_dma_mapping_get_info(map, &info);
+  res = os_dma_mapping_get_info(&map, &info);
   if (res.code != OS_OK)
     {
-      (void)os_dma_mapping_release(map);
+      (void)os_dma_mapping_release(&map);
       return usb_dev_norm_res(res);
     }
 
@@ -512,13 +532,13 @@ void usb_dev_release_setup_dma(os_usb_dev_port *port)
       return;
     }
 
-  if (port->setup_dma_active && port->setup_dma_map.v != 0u)
+  if (port->setup_dma_active && os_dma_mapping_is_active(&port->setup_dma_map))
     {
       os_dma_mapping map = port->setup_dma_map;
       port->setup_dma_map = OS_DMA_MAPPING_NONE;
       port->setup_dma_addr = 0u;
       port->setup_dma_active = false;
-      (void)os_dma_mapping_release(map);
+      (void)os_dma_mapping_release(&map);
     }
 }
 
@@ -577,17 +597,17 @@ void usb_dev_release_ep_dma(os_usb_dev_port *port,
     }
   spin_unlock_irqrestore(&priv->lock, flags);
 
-  if (map.v == 0u)
+  if (!os_dma_mapping_is_active(&map))
     {
       return;
     }
 
   if (hardware_quiesced)
     {
-      (void)os_dma_mapping_complete(map, valid_bytes, true);
+      (void)os_dma_mapping_complete(&map, valid_bytes, true);
     }
 
-  (void)os_dma_mapping_release(map);
+  (void)os_dma_mapping_release(&map);
 }
 
 void usb_dev_close_all_non_ep0(os_usb_dev_port *port)
@@ -608,7 +628,7 @@ void usb_dev_close_all_non_ep0(os_usb_dev_port *port)
       os_dma_mapping out_map = OS_DMA_MAPPING_NONE;
       irqstate_t flags = spin_lock_irqsave(&priv->lock);
 
-      if (port->ep_in_open[ep] || port->ep_in_dma[ep].v != 0u)
+      if (port->ep_in_open[ep] || os_dma_mapping_is_active(&port->ep_in_dma[ep]))
         {
           port->ep_in_open[ep] = false;
           port->ep_in_owner[ep] = NULL;
@@ -618,7 +638,7 @@ void usb_dev_close_all_non_ep0(os_usb_dev_port *port)
           port->ep_in_dma[ep] = OS_DMA_MAPPING_NONE;
         }
 
-      if (port->ep_out_open[ep] || port->ep_out_dma[ep].v != 0u)
+      if (port->ep_out_open[ep] || os_dma_mapping_is_active(&port->ep_out_dma[ep]))
         {
           port->ep_out_open[ep] = false;
           port->ep_out_owner[ep] = NULL;
@@ -630,13 +650,13 @@ void usb_dev_close_all_non_ep0(os_usb_dev_port *port)
 
       spin_unlock_irqrestore(&priv->lock, flags);
 
-      if (in_map.v != 0u)
+      if (os_dma_mapping_is_active(&in_map))
         {
-          (void)os_dma_mapping_release(in_map);
+          (void)os_dma_mapping_release(&in_map);
         }
-      if (out_map.v != 0u)
+      if (os_dma_mapping_is_active(&out_map))
         {
-          (void)os_dma_mapping_release(out_map);
+          (void)os_dma_mapping_release(&out_map);
         }
     }
 }
@@ -731,8 +751,8 @@ static void usb_dev_do_disconnect(os_usb_dev_port *port, bool notify_watchers)
       return;
     }
 
-  port->hw->ops->stop(port->hw);
   os_device_irq_disable(port->dev);
+  port->hw->ops->stop(port->hw);
 
   /* Clean up EP0 and non-EP0 DMA mappings and endpoints */
   port->hw->ops->ep_abort(port->hw, os_usb_ep_addr_in(0u));
@@ -1128,18 +1148,9 @@ os_result os_usb_dev_connect(os_usb_dev dev)
       return usb_dev_norm_res(res);
     }
 
-  res = os_device_irq_enable(port->dev);
-  if (res.code != OS_OK)
-    {
-      os_device_clock_disable(port->dev);
-      (void)nxmutex_unlock(&priv->lifecycle_lock);
-      return usb_dev_norm_res(res);
-    }
-
   res = usb_dev_prepare_setup_dma(port, &setup_dma_addr);
   if (res.code != OS_OK)
     {
-      os_device_irq_disable(port->dev);
       os_device_clock_disable(port->dev);
       (void)nxmutex_unlock(&priv->lifecycle_lock);
       return res;
@@ -1164,7 +1175,22 @@ os_result os_usb_dev_connect(os_usb_dev dev)
       spin_unlock_irqrestore(&priv->lock, flags);
 
       usb_dev_release_setup_dma(port);
-      os_device_irq_disable(port->dev);
+      os_device_clock_disable(port->dev);
+      (void)nxmutex_unlock(&priv->lifecycle_lock);
+      return usb_dev_norm_res(res);
+    }
+
+  res = os_device_irq_enable(port->dev);
+  if (res.code != OS_OK)
+    {
+      port->hw->ops->stop(port->hw);
+
+      flags = spin_lock_irqsave(&priv->lock);
+      port->soft_connected = false;
+      port->state = OS_USB_STATE_DETACHED;
+      spin_unlock_irqrestore(&priv->lock, flags);
+
+      usb_dev_release_setup_dma(port);
       os_device_clock_disable(port->dev);
       (void)nxmutex_unlock(&priv->lifecycle_lock);
       return usb_dev_norm_res(res);
@@ -2007,9 +2033,9 @@ void os_usb_dev_ep_close(os_usb_dev_port *port, uint8_t ep_addr)
     }
   spin_unlock_irqrestore(&priv->lock, flags);
 
-  if (map.v != 0u)
+  if (os_dma_mapping_is_active(&map))
     {
-      (void)os_dma_mapping_release(map);
+      (void)os_dma_mapping_release(&map);
     }
 }
 
@@ -2062,7 +2088,7 @@ os_result os_usb_dev_ep_tx(os_usb_dev_port *port,
           spin_unlock_irqrestore(&priv->lock, flags);
           return usb_dev_res(OS_DISCONNECTED);
         }
-      if (port->ep_in_dma[ep_num].v != 0u)
+      if (os_dma_mapping_is_active(&port->ep_in_dma[ep_num]))
         {
           spin_unlock_irqrestore(&priv->lock, flags);
           return usb_dev_res(OS_BUSY);
@@ -2079,7 +2105,7 @@ os_result os_usb_dev_ep_tx(os_usb_dev_port *port,
       spin_unlock_irqrestore(&priv->lock, flags);
       return usb_dev_res(OS_DISCONNECTED);
     }
-  if (port->ep_in_dma[ep_num].v != 0u)
+  if (os_dma_mapping_is_active(&port->ep_in_dma[ep_num]))
     {
       spin_unlock_irqrestore(&priv->lock, flags);
       return usb_dev_res(OS_BUSY);
@@ -2095,17 +2121,17 @@ os_result os_usb_dev_ep_tx(os_usb_dev_port *port,
                           buf,
                           len,
                           eff_align,
-                          true,
+                          false,
                           &map);
   if (res.code != OS_OK)
     {
       return usb_dev_norm_res(res);
     }
 
-  res = os_dma_mapping_get_info(map, &info);
+  res = os_dma_mapping_get_info(&map, &info);
   if (res.code != OS_OK)
     {
-      (void)os_dma_mapping_release(map);
+      (void)os_dma_mapping_release(&map);
       return usb_dev_norm_res(res);
     }
 
@@ -2114,13 +2140,13 @@ os_result os_usb_dev_ep_tx(os_usb_dev_port *port,
   if (ep_num != 0u && !port->ep_in_open[ep_num])
     {
       spin_unlock_irqrestore(&priv->lock, flags);
-      (void)os_dma_mapping_release(map);
+      (void)os_dma_mapping_release(&map);
       return usb_dev_res(OS_DISCONNECTED);
     }
-  if (port->ep_in_dma[ep_num].v != 0u)
+  if (os_dma_mapping_is_active(&port->ep_in_dma[ep_num]))
     {
       spin_unlock_irqrestore(&priv->lock, flags);
-      (void)os_dma_mapping_release(map);
+      (void)os_dma_mapping_release(&map);
       return usb_dev_res(OS_BUSY);
     }
 
@@ -2130,7 +2156,7 @@ os_result os_usb_dev_ep_tx(os_usb_dev_port *port,
     {
       port->ep_in_dma[ep_num] = OS_DMA_MAPPING_NONE;
       spin_unlock_irqrestore(&priv->lock, flags);
-      (void)os_dma_mapping_release(map);
+      (void)os_dma_mapping_release(&map);
       return usb_dev_norm_res(res);
     }
   spin_unlock_irqrestore(&priv->lock, flags);
@@ -2186,7 +2212,7 @@ os_result os_usb_dev_ep_rx(os_usb_dev_port *port,
           spin_unlock_irqrestore(&priv->lock, flags);
           return usb_dev_res(OS_DISCONNECTED);
         }
-      if (port->ep_out_dma[ep_num].v != 0u)
+      if (os_dma_mapping_is_active(&port->ep_out_dma[ep_num]))
         {
           spin_unlock_irqrestore(&priv->lock, flags);
           return usb_dev_res(OS_BUSY);
@@ -2203,7 +2229,7 @@ os_result os_usb_dev_ep_rx(os_usb_dev_port *port,
       spin_unlock_irqrestore(&priv->lock, flags);
       return usb_dev_res(OS_DISCONNECTED);
     }
-  if (port->ep_out_dma[ep_num].v != 0u)
+  if (os_dma_mapping_is_active(&port->ep_out_dma[ep_num]))
     {
       spin_unlock_irqrestore(&priv->lock, flags);
       return usb_dev_res(OS_BUSY);
@@ -2218,17 +2244,17 @@ os_result os_usb_dev_ep_rx(os_usb_dev_port *port,
                           buf,
                           max_len,
                           hw_align,
-                          true,
+                          false,
                           &map);
   if (res.code != OS_OK)
     {
       return usb_dev_norm_res(res);
     }
 
-  res = os_dma_mapping_get_info(map, &info);
+  res = os_dma_mapping_get_info(&map, &info);
   if (res.code != OS_OK)
     {
-      (void)os_dma_mapping_release(map);
+      (void)os_dma_mapping_release(&map);
       return usb_dev_norm_res(res);
     }
 
@@ -2237,13 +2263,13 @@ os_result os_usb_dev_ep_rx(os_usb_dev_port *port,
   if (ep_num != 0u && !port->ep_out_open[ep_num])
     {
       spin_unlock_irqrestore(&priv->lock, flags);
-      (void)os_dma_mapping_release(map);
+      (void)os_dma_mapping_release(&map);
       return usb_dev_res(OS_DISCONNECTED);
     }
-  if (port->ep_out_dma[ep_num].v != 0u)
+  if (os_dma_mapping_is_active(&port->ep_out_dma[ep_num]))
     {
       spin_unlock_irqrestore(&priv->lock, flags);
-      (void)os_dma_mapping_release(map);
+      (void)os_dma_mapping_release(&map);
       return usb_dev_res(OS_BUSY);
     }
 
@@ -2253,7 +2279,7 @@ os_result os_usb_dev_ep_rx(os_usb_dev_port *port,
     {
       port->ep_out_dma[ep_num] = OS_DMA_MAPPING_NONE;
       spin_unlock_irqrestore(&priv->lock, flags);
-      (void)os_dma_mapping_release(map);
+      (void)os_dma_mapping_release(&map);
       return usb_dev_norm_res(res);
     }
   spin_unlock_irqrestore(&priv->lock, flags);
@@ -2305,9 +2331,9 @@ void os_usb_dev_ep_abort(os_usb_dev_port *port, uint8_t ep_addr)
     }
   spin_unlock_irqrestore(&priv->lock, flags);
 
-  if (map.v != 0u)
+  if (os_dma_mapping_is_active(&map))
     {
-      (void)os_dma_mapping_release(map);
+      (void)os_dma_mapping_release(&map);
     }
 }
 
@@ -2497,13 +2523,13 @@ void os_usb_udc_on_setup(os_usb_dev_port *port, const uint8_t *setup_8b)
       uint32_t ep0_bus_len = 0u;
       const uint8_t *ep0_rx_cpu = port->config.ep0_buf;
 
-      if (port->setup_dma_active && port->setup_dma_map.v != 0u)
+      if (port->setup_dma_active && os_dma_mapping_is_active(&port->setup_dma_map))
         {
           os_dma_mapping map = port->setup_dma_map;
           os_dma_mapping_info setup_info;
           setup_bus_addr = port->setup_dma_addr;
           setup_bus_len = OS_USB_DEV_SETUP_DMA_BYTES;
-          if (os_dma_mapping_get_info(map, &setup_info).code == OS_OK)
+          if (os_dma_mapping_get_info(&map, &setup_info).code == OS_OK)
             {
               setup_bus_addr = setup_info.bus_addr;
               if (setup_info.length > 0u)
@@ -2514,8 +2540,8 @@ void os_usb_udc_on_setup(os_usb_dev_port *port, const uint8_t *setup_8b)
           port->setup_dma_map = OS_DMA_MAPPING_NONE;
           port->setup_dma_addr = 0u;
           port->setup_dma_active = false;
-          (void)os_dma_mapping_complete(map, OS_USB_DEV_SETUP_DMA_BYTES, true);
-          (void)os_dma_mapping_release(map);
+          (void)os_dma_mapping_complete(&map, OS_USB_DEV_SETUP_DMA_BYTES, true);
+          (void)os_dma_mapping_release(&map);
         }
 
       /* If Host preempted an active EP0 DATA_OUT or STATUS_OUT with a new
@@ -2528,11 +2554,11 @@ void os_usb_udc_on_setup(os_usb_dev_port *port, const uint8_t *setup_8b)
       port->ep_out_dma[0] = OS_DMA_MAPPING_NONE;
       spin_unlock_irqrestore(&priv->lock, flags);
 
-      if (ep0_out_map.v != 0u)
+      if (os_dma_mapping_is_active(&ep0_out_map))
         {
           os_dma_mapping_info ep0_info;
           uint32_t valid_len = OS_USB_EP0_MPS;
-          if (os_dma_mapping_get_info(ep0_out_map, &ep0_info).code == OS_OK)
+          if (os_dma_mapping_get_info(&ep0_out_map, &ep0_info).code == OS_OK)
             {
               ep0_bus_addr = ep0_info.bus_addr;
               if (ep0_info.length > 0u)
@@ -2550,8 +2576,8 @@ void os_usb_udc_on_setup(os_usb_dev_port *port, const uint8_t *setup_8b)
                   ep0_rx_cpu = port->config.ep0_buf + port->ep0_out_received;
                 }
             }
-          (void)os_dma_mapping_complete(ep0_out_map, valid_len, true);
-          (void)os_dma_mapping_release(ep0_out_map);
+          (void)os_dma_mapping_complete(&ep0_out_map, valid_len, true);
+          (void)os_dma_mapping_release(&ep0_out_map);
         }
 
       src = port->config.setup_dma_buf;

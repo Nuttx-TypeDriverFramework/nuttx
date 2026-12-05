@@ -1,6 +1,7 @@
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 #include <drivers/typed/core/internal.h>
 #include <drivers/typed/usb/usb_net_internal.h>
+#include <nuttx/typed/backend/netdev_bridge.h>
 #include <nuttx/typed/backend/usb_bulk_storage.h>
 #include <nuttx/typed/backend/usb_dev.h>
 #include <nuttx/typed/backend/usb_dev_storage.h>
@@ -635,11 +636,11 @@ static int run_speed_suite(os_usb_speed speed)
   uint32_t exp_bps = is_hs ? OS_USB_NCM_HS_LINK_BPS : OS_USB_NCM_FS_LINK_BPS;
   os_usb_net_info info;
   os_usb_net_stats stats;
-  os_usb_net_host_bridge_stats bstats;
+  os_netdev_host_bridge_stats bstats;
   test_net_cb_ctx cb_ctx;
-  os_usb_net_host_pkt pkt1;
-  os_usb_net_host_pkt pkt2;
-  os_usb_net_host_pkt rx_out;
+  os_netdev_host_pkt pkt1;
+  os_netdev_host_pkt pkt2;
+  os_netdev_host_pkt rx_out;
   uint8_t ntb_buf[2048];
   uint32_t ntb_len;
   uint8_t size_le[4];
@@ -652,7 +653,7 @@ static int run_speed_suite(os_usb_speed speed)
   /* Verify bridge registered with "%s%%d" -> "usb0" and distinct DEVICE MAC
    * (Host MAC = k_valid_mac via iMACAddress, Device MAC = Host MAC ^ 0x01).
    */
-  TEST_CHECK(os_usb_net_host_get_bridge_stats(&g_devs[1], &bstats));
+  TEST_CHECK(os_netdev_bridge_host_get_stats(&g_usb_net_inst.port.bridge, &bstats));
   TEST_CHECK(bstats.registered);
   TEST_CHECK(!bstats.carrier_on);
   TEST_CHECK(strcmp(bstats.ifname, "usb0") == 0);
@@ -750,7 +751,7 @@ static int run_speed_suite(os_usb_speed speed)
   memset(&pkt1, 0, sizeof(pkt1));
   pkt1.len = 60u;
   pkt1.freed = false;
-  TEST_CHECK(os_usb_net_host_transmit(&g_devs[1], &pkt1) == -EBUSY);
+  TEST_CHECK(os_netdev_bridge_host_transmit(&g_usb_net_inst.port.bridge, &pkt1) == -EBUSY);
   TEST_CHECK(!pkt1.freed);
 
   /* 2. Switch Data IF to Alt 1 -> Bulk EPs opened, CONNECTION_SPEED_CHANGE -> NETWORK_CONNECTION(1) */
@@ -762,7 +763,7 @@ static int run_speed_suite(os_usb_speed speed)
   TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
   TEST_CHECK(g_udc.ep_out_max[NCM_EP_BULK_NUM] == exp_mps);
   TEST_CHECK(cb_ctx.up_count == 1u && cb_ctx.down_count == 0u);
-  TEST_CHECK(os_usb_net_host_get_bridge_stats(&g_devs[1], &bstats));
+  TEST_CHECK(os_netdev_bridge_host_get_stats(&g_usb_net_inst.port.bridge, &bstats));
   TEST_CHECK(bstats.carrier_on && bstats.carrier_on_count == 1u);
 
   /* GET_INTERFACE confirms Alt 1 */
@@ -799,16 +800,16 @@ static int run_speed_suite(os_usb_speed speed)
       pkt1.data[i] = (uint8_t)(0xA0u + (i & 0x1Fu));
     }
 
-  TEST_CHECK(os_usb_net_host_get_bridge_stats(&g_devs[1], &bstats));
+  TEST_CHECK(os_netdev_bridge_host_get_stats(&g_usb_net_inst.port.bridge, &bstats));
   TEST_CHECK(bstats.tx_quota == 1);
 
-  TEST_CHECK(os_usb_net_host_transmit(&g_devs[1], &pkt1) == 0);
+  TEST_CHECK(os_netdev_bridge_host_transmit(&g_usb_net_inst.port.bridge, &pkt1) == 0);
   /* P1 #3: Packet stays owned by lower half (quota=0, !freed) until Bulk IN completes */
   TEST_CHECK(!pkt1.freed);
-  TEST_CHECK(os_usb_net_host_get_bridge_stats(&g_devs[1], &bstats));
-  TEST_CHECK(bstats.tx_inflight && !bstats.tx_reclaim_ready && bstats.tx_quota == 0);
+  TEST_CHECK(os_netdev_bridge_host_get_stats(&g_usb_net_inst.port.bridge, &bstats));
+  TEST_CHECK(bstats.tx_inflight_count == 1u && bstats.tx_reclaim_pending == 0u && bstats.tx_quota == 0);
   /* Premature reclaim while Bulk IN still in flight MUST NOT free pkt1 */
-  os_usb_net_host_reclaim(&g_devs[1]);
+  os_netdev_bridge_host_reclaim(&g_usb_net_inst.port.bridge);
   TEST_CHECK(!pkt1.freed);
   TEST_CHECK(g_udc.tx_log_count == 1u);
   TEST_CHECK(g_udc.tx_log[0].ep_in == NCM_EP_IN_ADDR);
@@ -829,19 +830,19 @@ static int run_speed_suite(os_usb_speed speed)
     {
       pkt2.data[i] = (uint8_t)(0x55u ^ (i & 0xFFu));
     }
-  TEST_CHECK(os_usb_net_host_transmit(&g_devs[1], &pkt2) == -EBUSY);
+  TEST_CHECK(os_netdev_bridge_host_transmit(&g_usb_net_inst.port.bridge, &pkt2) == -EBUSY);
   TEST_CHECK(!pkt2.freed);
 
   /* Complete pkt1 -> fires txdone & marks reclaim ready -> reclaim frees pkt1 & restores quota=1! */
   complete_ep_in(NCM_EP_IN_ADDR);
-  TEST_CHECK(os_usb_net_host_get_bridge_stats(&g_devs[1], &bstats));
-  TEST_CHECK(bstats.txdone_count == 1u && bstats.tx_reclaim_ready && !pkt1.freed);
-  os_usb_net_host_reclaim(&g_devs[1]);
+  TEST_CHECK(os_netdev_bridge_host_get_stats(&g_usb_net_inst.port.bridge, &bstats));
+  TEST_CHECK(bstats.txdone_count == 1u && bstats.tx_reclaim_pending == 1u && !pkt1.freed);
+  os_netdev_bridge_host_reclaim(&g_usb_net_inst.port.bridge);
   TEST_CHECK(pkt1.freed);
-  TEST_CHECK(os_usb_net_host_get_bridge_stats(&g_devs[1], &bstats));
-  TEST_CHECK(!bstats.tx_inflight && bstats.tx_quota == 1 && bstats.tx_reclaim_count == 1u);
+  TEST_CHECK(os_netdev_bridge_host_get_stats(&g_usb_net_inst.port.bridge, &bstats));
+  TEST_CHECK(bstats.tx_inflight_count == 0u && bstats.tx_quota == 1 && bstats.tx_reclaim_count == 1u);
 
-  TEST_CHECK(os_usb_net_host_transmit(&g_devs[1], &pkt2) == 0);
+  TEST_CHECK(os_netdev_bridge_host_transmit(&g_usb_net_inst.port.bridge, &pkt2) == 0);
   TEST_CHECK(!pkt2.freed);
   TEST_CHECK(g_udc.tx_log_count == 2u);
   TEST_CHECK(g_udc.tx_log[1].len == exp_mps);
@@ -850,15 +851,15 @@ static int run_speed_suite(os_usb_speed speed)
   complete_ep_in(NCM_EP_IN_ADDR);
   TEST_CHECK(g_udc.bulk_zlp_count == 1u);
   TEST_CHECK(g_udc.ep_in_busy[NCM_EP_BULK_NUM]);
-  os_usb_net_host_reclaim(&g_devs[1]);
+  os_netdev_bridge_host_reclaim(&g_usb_net_inst.port.bridge);
   TEST_CHECK(!pkt2.freed);
   /* Complete ZLP -> fires txdone #2 -> reclaim frees pkt2! */
   complete_ep_in(NCM_EP_IN_ADDR);
-  TEST_CHECK(os_usb_net_host_get_bridge_stats(&g_devs[1], &bstats));
-  TEST_CHECK(bstats.txdone_count == 2u && bstats.tx_reclaim_ready);
-  os_usb_net_host_reclaim(&g_devs[1]);
+  TEST_CHECK(os_netdev_bridge_host_get_stats(&g_usb_net_inst.port.bridge, &bstats));
+  TEST_CHECK(bstats.txdone_count == 2u && bstats.tx_reclaim_pending == 1u);
+  os_netdev_bridge_host_reclaim(&g_usb_net_inst.port.bridge);
   TEST_CHECK(pkt2.freed);
-  TEST_CHECK(os_usb_net_host_get_bridge_stats(&g_devs[1], &bstats));
+  TEST_CHECK(os_netdev_bridge_host_get_stats(&g_usb_net_inst.port.bridge, &bstats));
   TEST_CHECK(bstats.tx_quota == 1 && bstats.tx_reclaim_count == 2u);
 
   /* 4. RX NTB-16 multi-frame unpacking (3 frames in 1 NTB) */
@@ -877,22 +878,22 @@ static int run_speed_suite(os_usb_speed speed)
 
     /* Bulk OUT stays paused (backpressure) until all 3 frames are consumed */
     TEST_CHECK(!g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
-    TEST_CHECK(os_usb_net_host_get_bridge_stats(&g_devs[1], &bstats));
+    TEST_CHECK(os_netdev_bridge_host_get_stats(&g_usb_net_inst.port.bridge, &bstats));
     TEST_CHECK(bstats.rxready_count == 1u);
 
-    TEST_CHECK(os_usb_net_host_receive(&g_devs[1], &rx_out));
+    TEST_CHECK(os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
     TEST_CHECK(rx_out.len == sizeof(f0) && memcmp(rx_out.data, f0, sizeof(f0)) == 0);
     TEST_CHECK(!g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
 
-    TEST_CHECK(os_usb_net_host_receive(&g_devs[1], &rx_out));
+    TEST_CHECK(os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
     TEST_CHECK(rx_out.len == sizeof(f1) && memcmp(rx_out.data, f1, sizeof(f1)) == 0);
     TEST_CHECK(!g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
 
-    TEST_CHECK(os_usb_net_host_receive(&g_devs[1], &rx_out));
+    TEST_CHECK(os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
     TEST_CHECK(rx_out.len == sizeof(f2) && memcmp(rx_out.data, f2, sizeof(f2)) == 0);
     /* All 3 consumed -> Bulk OUT immediately re-armed! */
     TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
-    TEST_CHECK(!os_usb_net_host_receive(&g_devs[1], &rx_out));
+    TEST_CHECK(!os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
 
     /* 4b. P1 #4 regression: RX alloc failure in multi-frame NTB MUST keep
      * draining remaining datagrams and NEVER wedge Bulk OUT!
@@ -902,11 +903,11 @@ static int run_speed_suite(os_usb_speed speed)
     inject_bulk_out(ntb_buf, ntb_len);
     TEST_CHECK(!g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
     /* Fail alloc on frame 0 only -> receive() MUST skip f0 and immediately return f1! */
-    os_usb_net_host_fail_next_rx_alloc(&g_devs[1], 1u);
-    TEST_CHECK(os_usb_net_host_receive(&g_devs[1], &rx_out));
+    os_netdev_bridge_host_fail_next_rx_alloc(&g_usb_net_inst.port.bridge, 1u);
+    TEST_CHECK(os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
     TEST_CHECK(rx_out.len == sizeof(f1) && memcmp(rx_out.data, f1, sizeof(f1)) == 0);
     TEST_CHECK(!g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
-    TEST_CHECK(os_usb_net_host_receive(&g_devs[1], &rx_out));
+    TEST_CHECK(os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
     TEST_CHECK(rx_out.len == sizeof(f2) && memcmp(rx_out.data, f2, sizeof(f2)) == 0);
     TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
 
@@ -915,8 +916,8 @@ static int run_speed_suite(os_usb_speed speed)
                                       frames, flens, 3u);
     inject_bulk_out(ntb_buf, ntb_len);
     TEST_CHECK(!g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
-    os_usb_net_host_fail_next_rx_alloc(&g_devs[1], 3u);
-    TEST_CHECK(!os_usb_net_host_receive(&g_devs[1], &rx_out));
+    os_netdev_bridge_host_fail_next_rx_alloc(&g_usb_net_inst.port.bridge, 3u);
+    TEST_CHECK(!os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
     TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
   }
 
@@ -1019,7 +1020,7 @@ static int run_speed_suite(os_usb_speed speed)
     expected_malformed++;
     TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
 
-    TEST_CHECK(!os_usb_net_host_receive(&g_devs[1], &rx_out));
+    TEST_CHECK(!os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
 
     res = os_usb_net_get_stats(net_h, &stats);
     TEST_CHECK(res.code == OS_OK);
@@ -1037,7 +1038,7 @@ static int run_speed_suite(os_usb_speed speed)
   memset(&pkt1, 0, sizeof(pkt1));
   pkt1.len = 60u;
   pkt1.freed = false;
-  TEST_CHECK(os_usb_net_host_transmit(&g_devs[1], &pkt1) == 0);
+  TEST_CHECK(os_netdev_bridge_host_transmit(&g_usb_net_inst.port.bridge, &pkt1) == 0);
   TEST_CHECK(!pkt1.freed);
 
   send_ep0_out_setup(0x01u, OS_USB_REQ_SET_INTERFACE, 0u, NCM_DATA_IF, NULL, 0u);
@@ -1045,13 +1046,13 @@ static int run_speed_suite(os_usb_speed speed)
   TEST_CHECK(!g_udc.ep_in_open[NCM_EP_BULK_NUM]);
   TEST_CHECK(!g_udc.ep_out_open[NCM_EP_BULK_NUM]);
   TEST_CHECK(cb_ctx.down_count == 1u);
-  TEST_CHECK(os_usb_net_host_get_bridge_stats(&g_devs[1], &bstats));
+  TEST_CHECK(os_netdev_bridge_host_get_stats(&g_usb_net_inst.port.bridge, &bstats));
   TEST_CHECK(!bstats.carrier_on && bstats.carrier_off_count == 1u);
-  TEST_CHECK(bstats.tx_reclaim_ready);
-  os_usb_net_host_reclaim(&g_devs[1]);
+  TEST_CHECK(bstats.tx_reclaim_pending == 1u);
+  os_netdev_bridge_host_reclaim(&g_usb_net_inst.port.bridge);
   TEST_CHECK(pkt1.freed);
-  TEST_CHECK(os_usb_net_host_get_bridge_stats(&g_devs[1], &bstats));
-  TEST_CHECK(bstats.tx_quota == 1 && !bstats.tx_inflight);
+  TEST_CHECK(os_netdev_bridge_host_get_stats(&g_usb_net_inst.port.bridge, &bstats));
+  TEST_CHECK(bstats.tx_quota == 1 && bstats.tx_inflight_count == 0u);
 
   res = os_usb_net_get_info(net_h, &info);
   TEST_CHECK(res.code == OS_OK);
@@ -1061,7 +1062,7 @@ static int run_speed_suite(os_usb_speed speed)
 
   /* Observational close keeps netdev registered */
   TEST_CHECK(os_usb_net_close(net_h).code == OS_OK);
-  TEST_CHECK(os_usb_net_host_get_bridge_stats(&g_devs[1], &bstats));
+  TEST_CHECK(os_netdev_bridge_host_get_stats(&g_usb_net_inst.port.bridge, &bstats));
   TEST_CHECK(bstats.registered);
   /* Stale handle rejected */
   TEST_CHECK(os_usb_net_get_info(net_h, &info).code == OS_NOT_FOUND);
@@ -1186,7 +1187,7 @@ static int test_two_stage_rx_fs(void)
 {
   os_usb_net net_h = OS_USB_NET_INVALID;
   os_usb_net_stats stats;
-  os_usb_net_host_pkt rx_out;
+  os_netdev_host_pkt rx_out;
   uint8_t ntb_buf[2048];
   uint8_t frame_buf[OS_USB_NET_ETH_MAX_LEN];
   const uint8_t *frame_ptr = frame_buf;
@@ -1217,12 +1218,12 @@ static int test_two_stage_rx_fs(void)
   TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
   TEST_CHECK(g_udc.ep_out_buf[NCM_EP_BULK_NUM] == g_ntb_rx_buf + 64u);
   TEST_CHECK(g_udc.ep_out_max[NCM_EP_BULK_NUM] == 64u);
-  TEST_CHECK(!os_usb_net_host_receive(&g_devs[1], &rx_out));
+  TEST_CHECK(!os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
 
   inject_bulk_out_chunk(ntb_buf + 64u, 64u);
   /* Immediately delivered without waiting for a trailing ZLP */
   TEST_CHECK(!g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
-  TEST_CHECK(os_usb_net_host_receive(&g_devs[1], &rx_out));
+  TEST_CHECK(os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
   TEST_CHECK(rx_out.len == frame_len &&
              memcmp(rx_out.data, frame_buf, frame_len) == 0);
   TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
@@ -1243,7 +1244,7 @@ static int test_two_stage_rx_fs(void)
   TEST_CHECK(g_udc.ep_out_max[NCM_EP_BULK_NUM] == 128u);
 
   inject_bulk_out_chunk(ntb_buf + 64u, 128u);
-  TEST_CHECK(os_usb_net_host_receive(&g_devs[1], &rx_out));
+  TEST_CHECK(os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
   TEST_CHECK(rx_out.len == frame_len &&
              memcmp(rx_out.data, frame_buf, frame_len) == 0);
   TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
@@ -1265,7 +1266,7 @@ static int test_two_stage_rx_fs(void)
   TEST_CHECK(g_udc.ep_out_max[NCM_EP_BULK_NUM] == 64u);
 
   inject_bulk_out_chunk(ntb_buf + 64u, 40u);
-  TEST_CHECK(os_usb_net_host_receive(&g_devs[1], &rx_out));
+  TEST_CHECK(os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
   TEST_CHECK(rx_out.len == frame_len &&
              memcmp(rx_out.data, frame_buf, frame_len) == 0);
   TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM] &&
@@ -1276,7 +1277,7 @@ static int test_two_stage_rx_fs(void)
   TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM] &&
              g_udc.ep_out_buf[NCM_EP_BULK_NUM] == g_ntb_rx_buf &&
              g_udc.ep_out_max[NCM_EP_BULK_NUM] == 64u);
-  TEST_CHECK(!os_usb_net_host_receive(&g_devs[1], &rx_out));
+  TEST_CHECK(!os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
 
   /* (b2) Full-MTU 1544B NTB-16 (1514B Eth + 28B hdr + 2B pad) + stray ZLP + next pkt */
   frame_len = OS_USB_NET_ETH_MAX_LEN; /* 1514B */
@@ -1294,7 +1295,7 @@ static int test_two_stage_rx_fs(void)
   TEST_CHECK(g_udc.ep_out_max[NCM_EP_BULK_NUM] == 1536u);
 
   inject_bulk_out_chunk(ntb_buf + 64u, 1480u);
-  TEST_CHECK(os_usb_net_host_receive(&g_devs[1], &rx_out));
+  TEST_CHECK(os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
   TEST_CHECK(rx_out.len == OS_USB_NET_ETH_MAX_LEN &&
              memcmp(rx_out.data, frame_buf, OS_USB_NET_ETH_MAX_LEN) == 0);
   TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM] &&
@@ -1310,7 +1311,7 @@ static int test_two_stage_rx_fs(void)
   ntb_len = build_valid_ntb16_multi(ntb_buf, sizeof(ntb_buf), 5u,
                                     &frame_ptr, &frame_len, 1u);
   inject_bulk_out(ntb_buf, ntb_len);
-  TEST_CHECK(os_usb_net_host_receive(&g_devs[1], &rx_out));
+  TEST_CHECK(os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
   TEST_CHECK(rx_out.len == frame_len &&
              memcmp(rx_out.data, frame_buf, frame_len) == 0);
 
@@ -1325,7 +1326,7 @@ static int test_two_stage_rx_fs(void)
   TEST_CHECK(g_udc.ep_out_buf[NCM_EP_BULK_NUM] == g_ntb_rx_buf + 64u);
   TEST_CHECK(g_udc.ep_out_max[NCM_EP_BULK_NUM] == 2048u - 64u);
   inject_bulk_out_chunk(ntb_buf + 64u, 40u);
-  TEST_CHECK(os_usb_net_host_receive(&g_devs[1], &rx_out));
+  TEST_CHECK(os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
   TEST_CHECK(rx_out.len == frame_len &&
              memcmp(rx_out.data, frame_buf, frame_len) == 0);
 
@@ -1345,7 +1346,7 @@ static int test_two_stage_rx_fs(void)
 
   /* Deliver truncated Stage 2 chunk (only 40B -> 104B < 300B) */
   inject_bulk_out_chunk(ntb_buf, 40u);
-  TEST_CHECK(!os_usb_net_host_receive(&g_devs[1], &rx_out));
+  TEST_CHECK(!os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
   TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
   TEST_CHECK(g_udc.ep_out_buf[NCM_EP_BULK_NUM] == g_ntb_rx_buf);
   TEST_CHECK(g_udc.ep_out_max[NCM_EP_BULK_NUM] == 64u);
@@ -1356,7 +1357,7 @@ static int test_two_stage_rx_fs(void)
   TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM] &&
              g_udc.ep_out_max[NCM_EP_BULK_NUM] == 128u);
   inject_bulk_out_chunk(NULL, 0u);
-  TEST_CHECK(!os_usb_net_host_receive(&g_devs[1], &rx_out));
+  TEST_CHECK(!os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
   TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM] &&
              g_udc.ep_out_buf[NCM_EP_BULK_NUM] == g_ntb_rx_buf &&
              g_udc.ep_out_max[NCM_EP_BULK_NUM] == 64u);
@@ -1370,7 +1371,7 @@ static int test_two_stage_rx_fs(void)
   ntb_len = build_valid_ntb16_multi(ntb_buf, sizeof(ntb_buf), 7u,
                                     &frame_ptr, &frame_len, 1u);
   inject_bulk_out(ntb_buf, ntb_len);
-  TEST_CHECK(os_usb_net_host_receive(&g_devs[1], &rx_out));
+  TEST_CHECK(os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
   TEST_CHECK(rx_out.len == frame_len &&
              memcmp(rx_out.data, frame_buf, frame_len) == 0);
   TEST_CHECK(os_usb_net_get_stats(net_h, &stats).code == OS_OK);
@@ -1385,7 +1386,7 @@ static int test_two_stage_rx_hs(void)
 {
   os_usb_net net_h = OS_USB_NET_INVALID;
   os_usb_net_stats stats;
-  os_usb_net_host_pkt rx_out;
+  os_netdev_host_pkt rx_out;
   uint8_t ntb_buf[2048];
   uint8_t frame_buf[OS_USB_NET_ETH_MAX_LEN];
   const uint8_t *frame_ptr = frame_buf;
@@ -1414,10 +1415,10 @@ static int test_two_stage_rx_hs(void)
   TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
   TEST_CHECK(g_udc.ep_out_buf[NCM_EP_BULK_NUM] == g_ntb_rx_buf + 512u);
   TEST_CHECK(g_udc.ep_out_max[NCM_EP_BULK_NUM] == 512u);
-  TEST_CHECK(!os_usb_net_host_receive(&g_devs[1], &rx_out));
+  TEST_CHECK(!os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
 
   inject_bulk_out_chunk(ntb_buf + 512u, 512u);
-  TEST_CHECK(os_usb_net_host_receive(&g_devs[1], &rx_out));
+  TEST_CHECK(os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
   TEST_CHECK(rx_out.len == frame_len &&
              memcmp(rx_out.data, frame_buf, frame_len) == 0);
   TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM] &&
@@ -1434,7 +1435,7 @@ static int test_two_stage_rx_hs(void)
   TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM] &&
              g_udc.ep_out_max[NCM_EP_BULK_NUM] == 512u);
   inject_bulk_out_chunk(ntb_buf, 100u);
-  TEST_CHECK(!os_usb_net_host_receive(&g_devs[1], &rx_out));
+  TEST_CHECK(!os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
   TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM] &&
              g_udc.ep_out_buf[NCM_EP_BULK_NUM] == g_ntb_rx_buf &&
              g_udc.ep_out_max[NCM_EP_BULK_NUM] == 512u);
@@ -1519,7 +1520,7 @@ static int test_two_stage_rx_unaligned_ntb_max_hs(void)
   static uint8_t ntb_buf[2560];
   os_usb_net net_h = OS_USB_NET_INVALID;
   os_usb_net_stats stats;
-  os_usb_net_host_pkt rx_out;
+  os_netdev_host_pkt rx_out;
   uint8_t frame_buf[1514];
   const uint8_t *frame_ptr = frame_buf;
   uint16_t frame_len = 1514u;
@@ -1573,7 +1574,7 @@ static int test_two_stage_rx_unaligned_ntb_max_hs(void)
   TEST_CHECK((g_udc.ep_out_max[NCM_EP_BULK_NUM] % 512u) == 0u);
 
   inject_bulk_out_chunk(ntb_buf + 512u, 2050u - 512u);
-  TEST_CHECK(os_usb_net_host_receive(&g_devs[1], &rx_out));
+  TEST_CHECK(os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
   TEST_CHECK(rx_out.len == frame_len &&
              memcmp(rx_out.data, frame_buf, frame_len) == 0);
 
@@ -1583,7 +1584,7 @@ static int test_two_stage_rx_unaligned_ntb_max_hs(void)
   TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
   TEST_CHECK(g_udc.ep_out_max[NCM_EP_BULK_NUM] == 2048u);
   inject_bulk_out_chunk(ntb_buf + 512u, 2052u - 512u);
-  TEST_CHECK(!os_usb_net_host_receive(&g_devs[1], &rx_out));
+  TEST_CHECK(!os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
   TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM] &&
              g_udc.ep_out_buf[NCM_EP_BULK_NUM] == rx_buf_2560 &&
              g_udc.ep_out_max[NCM_EP_BULK_NUM] == 512u);

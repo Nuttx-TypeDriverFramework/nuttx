@@ -23,6 +23,7 @@ struct os_mtd_port
   uint16_t generation;
   bool open;
   bool closing;
+  bool xip_active;
   bool initialized;
   bool registered;
   _Alignas(uintptr_t) uintptr_t sync_storage[64];

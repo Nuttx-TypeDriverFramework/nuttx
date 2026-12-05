@@ -28,7 +28,8 @@ internal sealed record FieldSchemaEntry(
     StructSchema? NestedStruct,
     string? ElementCType,
     StructSchema? ArrayElementStruct,
-    uint MaxCount);
+    uint MaxCount,
+    bool ArrayElementIsBool = false);
 
 internal enum FieldSchemaKind
 {
@@ -119,9 +120,11 @@ internal static class EmitterHelpers
             case "OSCFG_DMA_EXHAUSTED":
             case "OSCFG_DMA_DOMAIN":
             case "OSCFG_CONFIG_MISSING":
+            case "OSCFG_CONFIG_CONFLICT":
             case "OSCFG_TOPOLOGY":
             case "OSCFG_VALUE_RANGE":
             case "OSCFG_RESOURCE_CONFLICT":
+            case "OSCFG_MEMORY_BUDGET":
             case "OSCFG_USB_EMPTY_CONFIG":
             case "OSCFG_USB_FIFO_OVERFLOW":
                 return rawCategory;
@@ -685,6 +688,12 @@ internal static class EmitterHelpers
                 ctx.Error(source, "OSCFG_CONFIG_MISSING",
                     $"{subjectLabel} array field '{parentStructName}.{expected.Name}' contains CStruct elements, but firmware schema expects scalar elements '{expected.ElementCType}'.");
             }
+            else if (expected.ArrayElementIsBool != actual.ArrayElementIsBool ||
+                     (!expected.ArrayElementIsBool && expected.IntKind != actual.IntKind))
+            {
+                ctx.Error(source, "OSCFG_CONFIG_MISSING",
+                    $"{subjectLabel} array field '{parentStructName}.{expected.Name}' scalar element kind mismatch: expected {(expected.ArrayElementIsBool ? "Bool" : expected.IntKind.ToString())}, got {(actual.ArrayElementIsBool ? "Bool" : actual.IntKind.ToString())}.");
+            }
         }
     }
 
@@ -800,20 +809,74 @@ internal static class EmitterHelpers
             case CArray arr:
             {
                 if (arr.Items.Count == 0)
+                {
+                    if (TryInferScalarArrayElement(arr.Element.Name, out var inferredKind, out var inferredBool))
+                    {
+                        return new FieldSchemaEntry(
+                            name,
+                            FieldSchemaKind.Array,
+                            inferredKind,
+                            null,
+                            arr.Element.Name,
+                            null,
+                            0u,
+                            inferredBool);
+                    }
                     throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Empty CArray for field '{name}' is forbidden.");
+                }
 
-                StructSchema? elemSchema = null;
                 if (arr.Items.All(it => it is CStruct))
-                    elemSchema = MergeSchemas(arr.Items, arr.Element.Name);
+                {
+                    StructSchema? elemSchema = MergeSchemas(arr.Items, arr.Element.Name);
+                    return new FieldSchemaEntry(
+                        name,
+                        FieldSchemaKind.Array,
+                        CIntKind.U32,
+                        null,
+                        arr.Element.Name,
+                        elemSchema,
+                        checked((uint)arr.Items.Count));
+                }
+
+                if (arr.Items.All(it => it is CBool))
+                {
+                    return new FieldSchemaEntry(
+                        name,
+                        FieldSchemaKind.Array,
+                        CIntKind.U8,
+                        null,
+                        arr.Element.Name,
+                        null,
+                        checked((uint)arr.Items.Count),
+                        ArrayElementIsBool: true);
+                }
+
+                CIntKind? scalarKind = null;
+                foreach (var it in arr.Items)
+                {
+                    CIntKind itemKind;
+                    if (it is CInt ci)
+                        itemKind = NormalizeIntKind(ci.Kind);
+                    else if (it is CIdent cid && cid.NumericValue.HasValue)
+                        itemKind = NormalizeIntKind(cid.NumericKind);
+                    else
+                        throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Unsupported or mixed element '{it.GetType().Name}' in CArray field '{name}'.");
+
+                    if (scalarKind is null)
+                        scalarKind = itemKind;
+                    else if (scalarKind.Value != itemKind)
+                        throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Mixed scalar integer kinds ({scalarKind.Value} vs {itemKind}) in CArray field '{name}'.");
+                }
 
                 return new FieldSchemaEntry(
                     name,
                     FieldSchemaKind.Array,
-                    CIntKind.U32,
+                    scalarKind!.Value,
                     null,
                     arr.Element.Name,
-                    elemSchema,
-                    checked((uint)arr.Items.Count));
+                    null,
+                    checked((uint)arr.Items.Count),
+                    ArrayElementIsBool: false);
             }
 
             default:
@@ -889,6 +952,17 @@ internal static class EmitterHelpers
                         throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Array '{parentStructName}.{existing.Name}' element mismatch.");
                     MergeIntoStructSchema(existing.ArrayElementStruct, stItem);
                 }
+            }
+            else if (next.ArrayElementStruct != null)
+            {
+                throw new InvalidDataException(
+                    $"OSCFG_CONFIG_MISSING: Array '{parentStructName}.{existing.Name}' cannot merge scalar and struct elements.");
+            }
+            else if (existing.ArrayElementIsBool != next.ArrayElementIsBool ||
+                     (!existing.ArrayElementIsBool && existing.IntKind != next.IntKind))
+            {
+                throw new InvalidDataException(
+                    $"OSCFG_CONFIG_MISSING: Array '{parentStructName}.{existing.Name}' scalar element kind mismatch.");
             }
 
             return existing with { MaxCount = Math.Max(existing.MaxCount, checked((uint)arrIncoming.Items.Count)) };
@@ -1023,7 +1097,7 @@ internal static class EmitterHelpers
                 break;
 
             case CArray arr:
-                if (arr.Items.Count == 0)
+                if (arr.Items.Count == 0 && !TryInferScalarArrayElement(arr.Element.Name, out _, out _))
                 {
                     ctx.Error(source, "OSCFG_CONFIG_MISSING",
                         $"{subjectLabel}: empty CArray for element '{arr.Element.Name}' is forbidden in ISO C11.");
@@ -1185,6 +1259,7 @@ internal static class EmitterHelpers
         var devicePoolsByFamily = new Dictionary<FamilyRef, FamilyStoragePool>();
         var globalStoragePools = new List<FamilyStoragePool>();
 
+        uint dcacheLineBytes = ChipCacheGeometry.ResolveDcacheLineBytes(mainPlatform.Chip, mainPlatform.MemoryWindows);
         foreach (var pkg in NuttXFamilyRegistry.All)
         {
             var includedFam = mainPlatform.IncludedFamilies.FirstOrDefault(
@@ -1192,7 +1267,7 @@ internal static class EmitterHelpers
             if (includedFam is null)
                 continue;
 
-            var rawPools = pkg.BuildStoragePools(getCapacity(pkg.Family), mainPlatform.Devices);
+            var rawPools = pkg.BuildStoragePools(getCapacity(pkg.Family), mainPlatform.Devices, dcacheLineBytes);
             var normalized = new List<FamilyStoragePool>(rawPools.Count);
             foreach (var raw in rawPools)
             {
@@ -1260,17 +1335,33 @@ internal static class EmitterHelpers
             }
         }
 
+        var unpackagedCounts = new Dictionary<string, ulong>(StringComparer.Ordinal);
         foreach (var dev in mainPlatform.Devices)
         {
             if (!NuttXFamilyRegistry.TryGetPackage(dev.Family, out _))
-                total += 1UL;
+                unpackagedCounts[dev.Driver.Symbol] = unpackagedCounts.GetValueOrDefault(dev.Driver.Symbol) + 1UL;
         }
 
         foreach (var sup in mainPlatform.Firmware.AlsoSupport)
         {
             if (!NuttXFamilyRegistry.TryGetPackage(sup.Driver.Family, out _))
-                total += sup.MaxDevices;
+                unpackagedCounts[sup.Driver.Symbol] = unpackagedCounts.GetValueOrDefault(sup.Driver.Symbol) + sup.MaxDevices;
         }
+
+        foreach (var dc in mainPlatform.Firmware.DriverCapacity)
+        {
+            if (dc?.Driver is not null &&
+                dc.MaxDevices > 0 &&
+                !NuttXFamilyRegistry.TryGetPackage(dc.Driver.Family, out _))
+            {
+                ulong cur = unpackagedCounts.GetValueOrDefault(dc.Driver.Symbol);
+                if ((ulong)dc.MaxDevices > cur)
+                    unpackagedCounts[dc.Driver.Symbol] = (ulong)dc.MaxDevices;
+            }
+        }
+
+        foreach (var count in unpackagedCounts.Values)
+            total += count;
 
         ulong mainCount = (ulong)mainPlatform.Devices.Count;
         ulong effective = Math.Max(total, mainCount);
@@ -1284,13 +1375,48 @@ internal static class EmitterHelpers
             return 0u;
 
         ulong mainResources = 0UL;
+        ulong maxMainResPerDev = 0UL;
+        bool firmwareSupportsDma = false;
         foreach (var dev in mainPlatform.Devices)
         {
-            mainResources += (ulong)dev.Resources.Count();
+            ulong count = 0UL;
+            foreach (var res in dev.Resources)
+            {
+                count++;
+                if (res?.Provider?.Kind == ResourceKind.Dma)
+                    firmwareSupportsDma = true;
+            }
+            if (!firmwareSupportsDma &&
+                (dev is IDmaTransportNode { UsesDmaTransport: true } ||
+                 (dev is IExtraConfigNode extra && extra.ExtraConfigSymbols?.Contains("OS_DMA", StringComparer.Ordinal) == true)))
+            {
+                firmwareSupportsDma = true;
+            }
+            mainResources += count;
+            if (count > maxMainResPerDev)
+                maxMainResPerDev = count;
         }
 
-        ulong perDeviceHeadroom = (ulong)deviceCapacity * 12UL;
-        return (uint)Math.Min(Math.Max(mainResources, perDeviceHeadroom), uint.MaxValue);
+        if (!firmwareSupportsDma)
+        {
+            foreach (var sup in mainPlatform.Firmware.AlsoSupport)
+            {
+                if (sup.ExtraConfigSymbols?.Contains("OS_DMA", StringComparer.Ordinal) == true ||
+                    sup.RequestedTransports?.Contains(TransportMode.Dma) == true)
+                {
+                    firmwareSupportsDma = true;
+                    break;
+                }
+            }
+        }
+
+        ulong extraSlots = deviceCapacity > (uint)mainPlatform.Devices.Count
+            ? (ulong)(deviceCapacity - (uint)mainPlatform.Devices.Count)
+            : 0UL;
+        ulong minPerExtraSlot = firmwareSupportsDma ? 5UL : 4UL;
+        ulong perExtraSlot = Math.Max(minPerExtraSlot, Math.Min(maxMainResPerDev, 6UL));
+        ulong target = mainResources + extraSlots * perExtraSlot + 8UL;
+        return (uint)Math.Min(target, uint.MaxValue);
     }
 
     public static uint ComputeFirmwareConfigArenaBytes(
@@ -1303,52 +1429,16 @@ internal static class EmitterHelpers
         if (deviceCapacity == 0u && mainPlatform.MemoryWindows.Count == 0)
             return 0u;
 
-        ulong mainEst = EstimatePlatformConfigArenaBytes(mainPlatform);
-        ulong schemaBytesBudget = ComputeFirmwareSchemaBytesBudget(mainPlatform, getCapacity);
-        ulong extraSlots = deviceCapacity > (uint)mainPlatform.Devices.Count
-            ? (ulong)(deviceCapacity - (uint)mainPlatform.Devices.Count)
-            : 0UL;
-        ulong memWinHeadroom = (ulong)mainPlatform.MemoryWindows.Count * 128UL + 512UL;
-        ulong capHeadroom = (ulong)deviceCapacity * 1536UL + (ulong)resourceCapacity * 128UL + memWinHeadroom + schemaBytesBudget;
-        ulong target = Math.Max(8192UL, Math.Max(mainEst + schemaBytesBudget + extraSlots * 3072UL + 2048UL, capHeadroom));
-        return (uint)Math.Min(target, uint.MaxValue);
-    }
+        ulong ptrSize = ResolvePointerSize(mainPlatform.Chip);
+        ulong boardNameBudget = Math.Max(64UL, (ulong)Encoding.UTF8.GetByteCount(mainPlatform.BoardName ?? string.Empty) + 1UL);
+        ulong mainEst = EstimatePlatformConfigArenaBytes(mainPlatform, fixedBoardNameBudgetBytes: boardNameBudget);
+        ulong mainResources = 0UL;
+        foreach (var dev in mainPlatform.Devices)
+            mainResources += (ulong)dev.Resources.Count();
 
-    private static ulong SumSchemaBytesBudget(StructSchema? schema)
-    {
-        if (schema is null)
-            return 0UL;
-
-        static ulong AlignUp4(ulong n) => (n + 3UL) & ~3UL;
-
-        ulong sum = 0UL;
-        foreach (var f in schema.Fields)
-        {
-            switch (f.Kind)
-            {
-                case FieldSchemaKind.Bytes:
-                    // Each non-empty os_dtb_bytes allocates AlignUp(len, 4) with 4B alignment in config_arena.
-                    // Add 4B worst-case inter-field alignment slack on top of AlignUp(MaxCount, 4).
-                    sum += AlignUp4(f.MaxCount) + 4UL;
-                    break;
-                case FieldSchemaKind.Struct:
-                    sum += SumSchemaBytesBudget(f.NestedStruct);
-                    break;
-                case FieldSchemaKind.Array when f.ArrayElementStruct is not null:
-                    sum += (ulong)f.MaxCount * SumSchemaBytesBudget(f.ArrayElementStruct);
-                    break;
-            }
-        }
-        return sum;
-    }
-
-    private static ulong ComputeFirmwareSchemaBytesBudget(
-        IPlatform mainPlatform,
-        Func<FamilyRef, IReadOnlyDictionary<string, uint>>? getCapacity)
-    {
-        Dictionary<DriverRef, StructSchema?> driverSchemas;
-        Dictionary<FamilyRef, StructSchema?> familySchemas;
-        Dictionary<string, StructSchema?> providerSchemas;
+        Dictionary<DriverRef, StructSchema?>? driverSchemas = null;
+        Dictionary<FamilyRef, StructSchema?>? familySchemas = null;
+        Dictionary<string, StructSchema?>? providerSchemas = null;
         try
         {
             driverSchemas = BuildFirmwareDriverSchemas(mainPlatform);
@@ -1358,91 +1448,467 @@ internal static class EmitterHelpers
         catch (InvalidDataException)
         {
             // Schema diagnostics are already reported by HardwareProfile.From.
-            return 0UL;
         }
 
-        ulong total = 0UL;
-        var accountedSlotsByFamily = new Dictionary<FamilyRef, ulong>();
-
-        // 1. Main board devices: budget every CBytes field using the merged firmware StructSchema MaxCount.
-        foreach (var dev in mainPlatform.Devices)
+        ulong extraBudget = 0UL;
+        if (driverSchemas is not null && familySchemas is not null && providerSchemas is not null)
         {
-            if (driverSchemas.TryGetValue(dev.Driver, out var drvSchema))
-                total += SumSchemaBytesBudget(drvSchema);
-            if (familySchemas.TryGetValue(dev.Family, out var famSchema))
-                total += SumSchemaBytesBudget(famSchema);
-            foreach (var res in dev.Resources)
+            var accountedSlotsByFamily = new Dictionary<FamilyRef, ulong>();
+            var accountedSlotsByDriver = new Dictionary<string, ulong>(StringComparer.Ordinal);
+            var providerArrayDeltas = new Dictionary<string, List<ulong>>(StringComparer.Ordinal);
+
+            // 1. Main board devices: cover any schema ceiling above actual main-board values
+            //    (e.g. empty/small CBytes or CNull optional nested structs upgraded by derived boards).
+            foreach (var dev in mainPlatform.Devices)
             {
-                if (res?.Provider is not null &&
-                    providerSchemas.TryGetValue(res.Provider.Symbol, out var provSchema))
+                if (driverSchemas.TryGetValue(dev.Driver, out var drvSchema))
                 {
-                    total += SumSchemaBytesBudget(provSchema);
+                    ulong schemaEst = EstimateTopStructSchemaArenaBytes(drvSchema, ptrSize);
+                    ulong actualEst = EstimateSingleStructArenaBytes(dev.HwConfig, ptrSize);
+                    if (schemaEst > actualEst)
+                        extraBudget += schemaEst - actualEst;
+                }
+                if (familySchemas.TryGetValue(dev.Family, out var famSchema))
+                {
+                    ulong schemaEst = EstimateTopStructSchemaArenaBytes(famSchema, ptrSize);
+                    ulong actualEst = EstimateSingleStructArenaBytes(dev.FamilyConfig, ptrSize);
+                    if (schemaEst > actualEst)
+                        extraBudget += schemaEst - actualEst;
+                }
+                foreach (var res in dev.Resources)
+                {
+                    if (res?.Provider is not null &&
+                        providerSchemas.TryGetValue(res.Provider.Symbol, out var provSchema))
+                    {
+                        ulong fullSchemaEst = EstimateTopStructSchemaArenaBytes(provSchema, ptrSize, includeArrays: true);
+                        ulong nonArraySchemaEst = EstimateTopStructSchemaArenaBytes(provSchema, ptrSize, includeArrays: false);
+                        ulong actualEst = EstimateSingleStructArenaBytes(res.Config, ptrSize);
+
+                        if (nonArraySchemaEst > actualEst)
+                            extraBudget += nonArraySchemaEst - actualEst;
+
+                        ulong arrayBaseline = Math.Max(actualEst, nonArraySchemaEst);
+                        if (fullSchemaEst > arrayBaseline)
+                        {
+                            if (!providerArrayDeltas.TryGetValue(res.Provider.Symbol, out var deltas))
+                            {
+                                deltas = [];
+                                providerArrayDeltas[res.Provider.Symbol] = deltas;
+                            }
+                            deltas.Add(fullSchemaEst - arrayBaseline);
+                        }
+                    }
+                }
+
+                accountedSlotsByFamily[dev.Family] =
+                    accountedSlotsByFamily.GetValueOrDefault(dev.Family, 0UL) + 1UL;
+                accountedSlotsByDriver[dev.Driver.Symbol] =
+                    accountedSlotsByDriver.GetValueOrDefault(dev.Driver.Symbol, 0UL) + 1UL;
+            }
+
+            // Cap shared-provider array expansion delta on existing main-board resources to the top 2
+            // largest deltas per provider (e.g. up to +128 pins across upgraded peripherals like USB ULPI,
+            // 8-bit eMMC, Octo-SPI, or MII) instead of multiplying the merged max_count (64 pins) across
+            // every single-pin GPIO/LED/button/PWM resource. ValidatePlatformFitsFirmwarePools enforces
+            // exact derived-board arena fit at Host build time.
+            const int MaxProviderArrayExpansionResources = 2;
+            foreach (var deltas in providerArrayDeltas.Values)
+            {
+                if (deltas.Count > MaxProviderArrayExpansionResources)
+                {
+                    deltas.Sort(static (a, b) => b.CompareTo(a));
+                    for (int i = 0; i < MaxProviderArrayExpansionResources; i++)
+                        extraBudget += deltas[i];
+                }
+                else
+                {
+                    for (int i = 0; i < deltas.Count; i++)
+                        extraBudget += deltas[i];
                 }
             }
 
-            accountedSlotsByFamily[dev.Family] = accountedSlotsByFamily.GetValueOrDefault(dev.Family, 0UL) + 1UL;
-        }
-
-        // 2. AlsoSupport reserved drivers: budget MaxDevices slots from DriverRef.ConfigSchema + FamilyRef.ConfigSchema.
-        foreach (var sup in mainPlatform.Firmware.AlsoSupport)
-        {
-            ulong perSlot = 0UL;
-            if (driverSchemas.TryGetValue(sup.Driver, out var drvSchema))
-                perSlot += SumSchemaBytesBudget(drvSchema);
-            if (familySchemas.TryGetValue(sup.Driver.Family, out var famSchema))
-                perSlot += SumSchemaBytesBudget(famSchema);
-            total += (ulong)sup.MaxDevices * perSlot;
-
-            accountedSlotsByFamily[sup.Driver.Family] =
-                accountedSlotsByFamily.GetValueOrDefault(sup.Driver.Family, 0UL) + sup.MaxDevices;
-        }
-
-        // 3. Extra Firmware.Capacity slots above main + AlsoSupport: reserve worst-case CBytes budget per family.
-        if (getCapacity is not null)
-        {
-            foreach (var fam in mainPlatform.IncludedFamilies)
+            // 2. AlsoSupport reserved drivers: budget MaxDevices slots from merged Driver + Family schemas.
+            foreach (var sup in mainPlatform.Firmware.AlsoSupport)
             {
-                ulong capSlots = getCapacity(fam).GetValueOrDefault("devices", 0u);
-                ulong accounted = accountedSlotsByFamily.GetValueOrDefault(fam, 0UL);
+                ulong perSlot = 64UL;
+                if (driverSchemas.TryGetValue(sup.Driver, out var drvSchema))
+                    perSlot += EstimateTopStructSchemaArenaBytes(drvSchema, ptrSize);
+                if (familySchemas.TryGetValue(sup.Driver.Family, out var famSchema))
+                    perSlot += EstimateTopStructSchemaArenaBytes(famSchema, ptrSize);
+                extraBudget += (ulong)sup.MaxDevices * perSlot;
+
+                accountedSlotsByFamily[sup.Driver.Family] =
+                    accountedSlotsByFamily.GetValueOrDefault(sup.Driver.Family, 0UL) + sup.MaxDevices;
+                accountedSlotsByDriver[sup.Driver.Symbol] =
+                    accountedSlotsByDriver.GetValueOrDefault(sup.Driver.Symbol, 0UL) + sup.MaxDevices;
+            }
+
+            // 3. Extra Firmware.Capacity slots above main + AlsoSupport per packaged family.
+            if (getCapacity is not null)
+            {
+                foreach (var fam in mainPlatform.IncludedFamilies)
+                {
+                    ulong capSlots = getCapacity(fam).GetValueOrDefault("devices", 0u);
+                    ulong accounted = accountedSlotsByFamily.GetValueOrDefault(fam, 0UL);
+                    if (capSlots <= accounted)
+                        continue;
+
+                    ulong extraFamSlots = capSlots - accounted;
+                    ulong maxDrvArena = 0UL;
+                    foreach (var drv in mainPlatform.IncludedDrivers)
+                    {
+                        if (drv.Family == fam && driverSchemas.TryGetValue(drv, out var dSchema))
+                        {
+                            ulong b = EstimateTopStructSchemaArenaBytes(dSchema, ptrSize);
+                            if (b > maxDrvArena)
+                                maxDrvArena = b;
+                        }
+                    }
+                    ulong famArena = familySchemas.TryGetValue(fam, out var fSchema)
+                        ? EstimateTopStructSchemaArenaBytes(fSchema, ptrSize)
+                        : 0UL;
+                    extraBudget += extraFamSlots * (maxDrvArena + famArena + 64UL);
+                }
+            }
+
+            // 4. Extra Firmware.DriverCapacity slots above main + AlsoSupport for unpackaged drivers.
+            foreach (var dc in mainPlatform.Firmware.DriverCapacity)
+            {
+                if (dc?.Driver is null || dc.MaxDevices <= 0 || NuttXFamilyRegistry.TryGetPackage(dc.Driver.Family, out _))
+                    continue;
+
+                ulong capSlots = (ulong)dc.MaxDevices;
+                ulong accounted = accountedSlotsByDriver.GetValueOrDefault(dc.Driver.Symbol, 0UL);
                 if (capSlots <= accounted)
                     continue;
 
-                ulong extraSlots = capSlots - accounted;
-                ulong maxDrvBytes = 0UL;
-                foreach (var drv in mainPlatform.IncludedDrivers)
+                ulong extraDrvSlots = capSlots - accounted;
+                ulong drvArena = driverSchemas.TryGetValue(dc.Driver, out var dSchema)
+                    ? EstimateTopStructSchemaArenaBytes(dSchema, ptrSize)
+                    : 0UL;
+                extraBudget += extraDrvSlots * (drvArena + 64UL);
+            }
+
+            // 5. Extra resource pool slots above mainResources using two-tier provider mix:
+            //    reserve max-tier provider schema size for up to max(1, extraDeviceSlots) slots
+            //    (covering a unified wide pin bus such as 39-pin SDRAM or 1 wide pin block per extra
+            //    device), and average provider schema size for the remaining RCC/IRQ/DMA/small-pin mix.
+            ulong extraResources = resourceCapacity > mainResources ? (ulong)resourceCapacity - mainResources : 0UL;
+            if (extraResources > 0UL)
+            {
+                ulong maxProvArena = 0UL;
+                ulong sumProvArena = 0UL;
+                ulong provCount = 0UL;
+                foreach (var provSchema in providerSchemas.Values)
                 {
-                    if (drv.Family == fam && driverSchemas.TryGetValue(drv, out var dSchema))
+                    ulong b = EstimateTopStructSchemaArenaBytes(provSchema, ptrSize);
+                    if (b > maxProvArena)
+                        maxProvArena = b;
+                    if (b > 0UL)
                     {
-                        ulong b = SumSchemaBytesBudget(dSchema);
-                        if (b > maxDrvBytes)
-                            maxDrvBytes = b;
+                        sumProvArena += b;
+                        provCount++;
                     }
                 }
-                ulong famBytes = familySchemas.TryGetValue(fam, out var fSchema)
-                    ? SumSchemaBytesBudget(fSchema)
+                if (maxProvArena == 0UL)
+                    maxProvArena = 64UL;
+                ulong avgProvArena = provCount > 0UL ? (sumProvArena + provCount - 1UL) / provCount : maxProvArena;
+                ulong extraDeviceSlots = deviceCapacity > (uint)mainPlatform.Devices.Count
+                    ? (ulong)(deviceCapacity - (uint)mainPlatform.Devices.Count)
                     : 0UL;
-                total += extraSlots * (maxDrvBytes + famBytes);
+                ulong maxTierSlots = Math.Min(extraResources, Math.Max(1UL, extraDeviceSlots));
+                ulong avgTierSlots = extraResources - maxTierSlots;
+                extraBudget += maxTierSlots * maxProvArena + avgTierSlots * avgProvArena;
             }
         }
 
-        return total;
+        // 6. Safety headroom (512 B covers extra derived memory windows, board names, and alignment slack).
+        ulong target = ((mainEst + extraBudget + 512UL) + 7UL) & ~7UL;
+        return (uint)Math.Min(target, uint.MaxValue);
     }
 
-    public static ulong EstimatePlatformConfigArenaBytes(IPlatform platform)
+    private static ulong ResolvePointerSize(IChip? chip)
+    {
+        string arch = chip?.Architecture?.Trim() ?? string.Empty;
+        if (arch.Equals("arm", StringComparison.OrdinalIgnoreCase) ||
+            arch.StartsWith("armv7", StringComparison.OrdinalIgnoreCase) ||
+            arch.StartsWith("armv8-m", StringComparison.OrdinalIgnoreCase) ||
+            arch.Equals("riscv32", StringComparison.OrdinalIgnoreCase) ||
+            arch.Equals("xtensa", StringComparison.OrdinalIgnoreCase) ||
+            arch.Equals("avr", StringComparison.OrdinalIgnoreCase))
+        {
+            return 4UL;
+        }
+        return 8UL;
+    }
+
+    private static ulong AlignUpArena(ulong off, ulong align) =>
+        align <= 1UL ? off : ((off + align - 1UL) / align) * align;
+
+    // Proven mathematical upper bound on C sizeof(struct) over ANY field declaration permutation
+    // (for fields with natural alignment <= 8 and no over-aligned _Alignas(>8) config members).
+    private static (ulong Size, ulong Align) CalcWorstCaseStructLayout(
+        IReadOnlyList<(ulong Size, ulong Align)> fields)
+    {
+        if (fields.Count == 0)
+            return (1UL, 1UL);
+
+        ulong maxAlign = 1UL;
+        ulong rawSum = 0UL;
+        ulong k8 = 0UL, k4 = 0UL, k2 = 0UL;
+        ulong m4 = 0UL, m2 = 0UL, m1 = 0UL;
+        for (int i = 0; i < fields.Count; i++)
+        {
+            var (s, a) = fields[i];
+            if (a > maxAlign)
+                maxAlign = a;
+            rawSum += s;
+            if (a >= 8UL)
+                k8++;
+            else if (a == 4UL)
+                k4++;
+            else if (a == 2UL)
+                k2++;
+
+            if (s % 8UL != 0UL)
+                m4++;
+            if (s % 4UL != 0UL)
+                m2++;
+            if (s % 2UL != 0UL)
+                m1++;
+        }
+
+        ulong pad8 = Math.Min(k8, m4) * (m1 > 0UL ? 7UL : m2 > 0UL ? 6UL : 4UL);
+        ulong pad4 = Math.Min(k4, m2) * (m1 > 0UL ? 3UL : 2UL);
+        ulong pad2 = Math.Min(k2, m1);
+        return (AlignUpArena(Math.Max(1UL, rawSum + pad8 + pad4 + pad2), maxAlign), maxAlign);
+    }
+
+    private static (ulong Size, ulong Align) CalcIntSlot(CIntKind kind, ulong ptrSize) => kind switch
+    {
+        CIntKind.U8 or CIntKind.I8 => (1UL, 1UL),
+        CIntKind.U16 or CIntKind.I16 => (2UL, 2UL),
+        CIntKind.U32 or CIntKind.I32 or CIntKind.Hex32 => (4UL, 4UL),
+        CIntKind.Size or CIntKind.UIntPtr => (ptrSize, ptrSize),
+        _ => (8UL, 8UL)
+    };
+
+    private static bool TryInferScalarArrayElement(string? cType, out CIntKind kind, out bool isBool)
+    {
+        isBool = false;
+        switch (cType?.Trim())
+        {
+            case "uint8_t":   kind = CIntKind.U8;      return true;
+            case "int8_t":    kind = CIntKind.I8;      return true;
+            case "uint16_t":  kind = CIntKind.U16;     return true;
+            case "int16_t":   kind = CIntKind.I16;     return true;
+            case "uint32_t":  kind = CIntKind.U32;     return true;
+            case "int32_t":   kind = CIntKind.I32;     return true;
+            case "uint64_t":  kind = CIntKind.U64;     return true;
+            case "int64_t":   kind = CIntKind.I64;     return true;
+            case "size_t":    kind = CIntKind.Size;    return true;
+            case "uintptr_t": kind = CIntKind.UIntPtr; return true;
+            case "bool":      kind = CIntKind.U8;      isBool = true; return true;
+            default:          kind = CIntKind.U32;     return false;
+        }
+    }
+
+    private static ulong ResolveScalarElementSize(FieldSchemaEntry f, ulong ptrSize) =>
+        f.ArrayElementIsBool ? 1UL : CalcIntSlot(f.IntKind, ptrSize).Size;
+
+    private static (ulong Size, ulong Align) CalcSchemaFieldSlot(FieldSchemaEntry f, ulong ptrSize) => f.Kind switch
+    {
+        FieldSchemaKind.Bool => (1UL, 1UL),
+        FieldSchemaKind.Int => CalcIntSlot(f.IntKind, ptrSize),
+        FieldSchemaKind.Bytes => (ptrSize == 4UL ? 8UL : 16UL, ptrSize),
+        FieldSchemaKind.Struct when f.NestedStruct is not null =>
+            CalcSchemaStructLayout(f.NestedStruct, ptrSize) is var (ns, na)
+                ? (Math.Max(ns, ptrSize), Math.Max(na, ptrSize))
+                : (ptrSize, ptrSize),
+        _ => (ptrSize, ptrSize)
+    };
+
+    private static (ulong Size, ulong Align) CalcSchemaStructLayout(StructSchema? schema, ulong ptrSize)
+    {
+        if (schema is null)
+            return (0UL, 1UL);
+
+        var slots = new (ulong Size, ulong Align)[schema.Fields.Count];
+        for (int i = 0; i < schema.Fields.Count; i++)
+            slots[i] = CalcSchemaFieldSlot(schema.Fields[i], ptrSize);
+        return CalcWorstCaseStructLayout(slots);
+    }
+
+    private static ulong EstimateSchemaDynamicBytes(
+        StructSchema? schema,
+        ulong ptrSize,
+        bool includeArrays = true)
+    {
+        if (schema is null)
+            return 0UL;
+
+        static ulong AlignUp4(ulong n) => (n + 3UL) & ~3UL;
+
+        ulong dyn = 0UL;
+        foreach (var f in schema.Fields)
+        {
+            switch (f.Kind)
+            {
+                case FieldSchemaKind.Bytes:
+                    // Each non-empty os_dtb_bytes allocates AlignUp(len, 4) + up to 3B alignment slack.
+                    dyn += AlignUp4(f.MaxCount) + 4UL;
+                    break;
+                case FieldSchemaKind.Str:
+                    dyn += 64UL;
+                    break;
+                case FieldSchemaKind.Struct when f.NestedStruct is not null:
+                    // Nested struct size is already accounted once in parent's layout; add ptrSize + 4B + 7B align
+                    // slack to cover PTR_OR_NULL heap-like arena allocation without double-counting the struct body.
+                    dyn += ptrSize + 11UL + EstimateSchemaDynamicBytes(f.NestedStruct, ptrSize, includeArrays);
+                    break;
+                case FieldSchemaKind.Array when includeArrays:
+                    if (f.ArrayElementStruct is not null)
+                    {
+                        var (elemSz, _) = CalcSchemaStructLayout(f.ArrayElementStruct, ptrSize);
+                        dyn += 7UL + (ulong)f.MaxCount * (elemSz + EstimateSchemaDynamicBytes(f.ArrayElementStruct, ptrSize, includeArrays));
+                    }
+                    else
+                    {
+                        dyn += 7UL + (ulong)f.MaxCount * ResolveScalarElementSize(f, ptrSize);
+                    }
+                    break;
+            }
+        }
+        return dyn;
+    }
+
+    private static ulong EstimateTopStructSchemaArenaBytes(
+        StructSchema? schema,
+        ulong ptrSize,
+        bool includeArrays = true)
+    {
+        if (schema is null)
+            return 0UL;
+        var (sz, _) = CalcSchemaStructLayout(schema, ptrSize);
+        return AlignUpArena(sz, 8UL) + EstimateSchemaDynamicBytes(schema, ptrSize, includeArrays);
+    }
+
+    private static (ulong Size, ulong Align) CalcValueStructLayout(CStruct st, ulong ptrSize)
+    {
+        var slots = new (ulong Size, ulong Align)[st.Fields.Count];
+        for (int i = 0; i < st.Fields.Count; i++)
+            slots[i] = CalcValueFieldSlot(st.Fields[i].Value, ptrSize);
+        return CalcWorstCaseStructLayout(slots);
+    }
+
+    private static (ulong Size, ulong Align) CalcValueFieldSlot(CValue? v, ulong ptrSize) => v switch
+    {
+        CBool => (1UL, 1UL),
+        CInt ci => CalcIntSlot(ci.Kind, ptrSize),
+        CIdent id => id.NumericValue.HasValue ? CalcIntSlot(id.NumericKind, ptrSize) : (ptrSize, ptrSize),
+        CBytes => (ptrSize == 4UL ? 8UL : 16UL, ptrSize),
+        CStruct nested => CalcValueStructLayout(nested, ptrSize) is var (ns, na)
+            ? (Math.Max(ns, ptrSize), Math.Max(na, ptrSize))
+            : (ptrSize, ptrSize),
+        // Pointers (CStr, CArray, CRefNode, CRefProvider, CRefStorage, CNull / PTR_OR_NULL)
+        _ => (ptrSize, ptrSize)
+    };
+
+    private static void AllocValueDynamicInArena(
+        ref ulong used,
+        CValue? val,
+        bool isNestedStructField,
+        ulong ptrSize)
+    {
+        static void Alloc(ref ulong u, ulong size, ulong align)
+        {
+            if (size == 0UL)
+                return;
+            u = AlignUpArena(u, align) + size;
+        }
+
+        static void AllocStr(ref ulong u, string? s)
+        {
+            if (string.IsNullOrEmpty(s))
+                Alloc(ref u, 1UL, 1UL);
+            else
+                Alloc(ref u, (ulong)Encoding.UTF8.GetByteCount(s) + 1UL, 1UL);
+        }
+
+        switch (val)
+        {
+            case CStr cs:
+                AllocStr(ref used, cs.Value);
+                break;
+
+            case CBytes cb:
+                if (cb.Data.Length > 0)
+                    Alloc(ref used, AlignUpArena((ulong)cb.Data.Length, 4UL), 4UL);
+                break;
+
+            case CIdent id when !id.NumericValue.HasValue:
+                AllocStr(ref used, id.Name);
+                break;
+
+            case CStruct sub:
+                if (isNestedStructField)
+                {
+                    // Struct body is already counted once in parent's layout; aligning to 8 and adding
+                    // (ptrSize + 4) guarantees upper bound for PTR_OR_NULL allocation by induction.
+                    Alloc(ref used, ptrSize + 4UL, 8UL);
+                }
+                foreach (var sf in sub.Fields)
+                    AllocValueDynamicInArena(ref used, sf.Value, isNestedStructField: true, ptrSize);
+                break;
+
+            case CArray arr when arr.Items.Count > 0:
+            {
+                ulong maxElemSz = 0UL;
+                foreach (var it in arr.Items)
+                {
+                    ulong eSz = it is CStruct elemSt
+                        ? CalcValueStructLayout(elemSt, ptrSize).Size
+                        : CalcValueFieldSlot(it, ptrSize).Size;
+                    if (eSz > maxElemSz)
+                        maxElemSz = eSz;
+                }
+                Alloc(ref used, (ulong)arr.Items.Count * Math.Max(1UL, maxElemSz), 8UL);
+                foreach (var it in arr.Items)
+                    AllocValueDynamicInArena(ref used, it, isNestedStructField: false, ptrSize);
+                break;
+            }
+        }
+    }
+
+    private static ulong EstimateSingleStructArenaBytes(CValue? value, ulong ptrSize)
+    {
+        if (value is not CStruct root)
+            return 0UL;
+
+        var (sz, align) = CalcValueStructLayout(root, ptrSize);
+        ulong used = AlignUpArena(0UL, align) + sz;
+        foreach (var f in root.Fields)
+            AllocValueDynamicInArena(ref used, f.Value, isNestedStructField: true, ptrSize);
+        return used;
+    }
+
+    public static ulong EstimatePlatformConfigArenaBytes(
+        IPlatform platform,
+        ulong? fixedBoardNameBudgetBytes = null)
     {
         ArgumentNullException.ThrowIfNull(platform);
         if (platform.Devices.Count == 0 && platform.MemoryWindows.Count == 0)
             return 0UL;
-        ulong used = 0UL;
 
-        static ulong AlignUp(ulong off, ulong align) =>
-            align <= 1UL ? off : ((off + align - 1UL) / align) * align;
+        ulong ptrSize = ResolvePointerSize(platform.Chip);
+        ulong memWinSize = ptrSize == 4UL ? 32UL : 48UL;
+        ulong used = 0UL;
 
         void Alloc(ulong size, ulong align)
         {
             if (size == 0UL)
                 return;
-            used = AlignUp(used, align) + size;
+            used = AlignUpArena(used, align) + size;
         }
 
         void AllocStr(string? s)
@@ -1453,100 +1919,22 @@ internal static class EmitterHelpers
                 Alloc((ulong)Encoding.UTF8.GetByteCount(s) + 1UL, 1UL);
         }
 
-        ulong CalcInlineStructSize(CStruct st)
-        {
-            ulong sz = 0UL;
-            foreach (var f in st.Fields)
-            {
-                var (fSz, fAl) = CalcFieldSlot(f.Value);
-                sz = AlignUp(sz, fAl) + fSz;
-            }
-            return AlignUp(Math.Max(1UL, sz), 8UL);
-        }
-
-        (ulong Size, ulong Align) CalcFieldSlot(CValue? v) => v switch
-        {
-            CBool => (1UL, 1UL),
-            CInt ci => ci.Kind switch
-            {
-                CIntKind.U8 or CIntKind.I8 => (1UL, 1UL),
-                CIntKind.U16 or CIntKind.I16 => (2UL, 2UL),
-                CIntKind.U32 or CIntKind.I32 or CIntKind.Hex32 => (4UL, 4UL),
-                _ => (8UL, 8UL)
-            },
-            CIdent id => id.NumericValue.HasValue
-                ? id.NumericKind switch
-                {
-                    CIntKind.U8 or CIntKind.I8 => (1UL, 1UL),
-                    CIntKind.U16 or CIntKind.I16 => (2UL, 2UL),
-                    CIntKind.U32 or CIntKind.I32 or CIntKind.Hex32 => (4UL, 4UL),
-                    _ => (8UL, 8UL)
-                }
-                : (8UL, 8UL),
-            CBytes => (16UL, 8UL),
-            CStruct nested => (CalcInlineStructSize(nested), 8UL),
-            // Pointers (CStr, CArray, CRefNode, CRefProvider, CRefStorage, CNull / PTR_OR_NULL)
-            _ => (8UL, 8UL)
-        };
-
-        void AllocValueDynamic(CValue? val, bool isNestedStructField)
-        {
-            switch (val)
-            {
-                case CStr cs:
-                    AllocStr(cs.Value);
-                    break;
-
-                case CBytes cb:
-                    if (cb.Data.Length > 0)
-                        Alloc(AlignUp((ulong)cb.Data.Length, 4UL), 4UL);
-                    break;
-
-                case CIdent id when !id.NumericValue.HasValue:
-                    AllocStr(id.Name);
-                    break;
-
-                case CStruct sub:
-                    if (isNestedStructField)
-                    {
-                        // Conservatively account for PTR_OR_NULL heap-like arena allocation too!
-                        Alloc(CalcInlineStructSize(sub), 8UL);
-                    }
-                    foreach (var sf in sub.Fields)
-                        AllocValueDynamic(sf.Value, isNestedStructField: true);
-                    break;
-
-                case CArray arr when arr.Items.Count > 0:
-                {
-                    ulong maxElemSz = 8UL;
-                    foreach (var it in arr.Items)
-                    {
-                        var (eSz, _) = CalcFieldSlot(it);
-                        if (eSz > maxElemSz)
-                            maxElemSz = eSz;
-                    }
-                    Alloc((ulong)arr.Items.Count * AlignUp(maxElemSz, 8UL), 8UL);
-                    foreach (var it in arr.Items)
-                        AllocValueDynamic(it, isNestedStructField: false);
-                    break;
-                }
-            }
-        }
-
         void AllocTopStruct(CStruct st)
         {
-            // Include 64-byte conservative headroom for C _Alignas(<=64) / struct tail padding.
-            Alloc(CalcInlineStructSize(st) + 64UL, 8UL);
+            var (sz, align) = CalcValueStructLayout(st, ptrSize);
+            Alloc(sz, align);
             foreach (var f in st.Fields)
-                AllocValueDynamic(f.Value, isNestedStructField: true);
+                AllocValueDynamicInArena(ref used, f.Value, isNestedStructField: true, ptrSize);
         }
 
-        AllocStr(platform.BoardName);
+        if (fixedBoardNameBudgetBytes is ulong fixedBoardName)
+            Alloc(fixedBoardName, 1UL);
+        else
+            AllocStr(platform.BoardName);
 
         if (platform.MemoryWindows.Count > 0)
         {
-            // sizeof(os_memory_window) <= 48 bytes on 64-bit
-            Alloc((ulong)platform.MemoryWindows.Count * 48UL, 8UL);
+            Alloc((ulong)platform.MemoryWindows.Count * memWinSize, 8UL);
             foreach (var w in platform.MemoryWindows)
                 AllocStr(w.Name);
         }

@@ -1,0 +1,3 @@
+config OS_CAN
+	bool
+	default n

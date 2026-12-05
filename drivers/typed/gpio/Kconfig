@@ -1,0 +1,3 @@
+config OS_GPIO
+	bool
+	default n

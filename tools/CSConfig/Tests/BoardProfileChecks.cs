@@ -1,7 +1,9 @@
 #:project ../Config/CSConfig.Config.csproj
 #:project ../Hosting/CSConfig.Hosting.csproj
 #:project ../Hosts/NuttX/CSConfig.NuttX.csproj
+using System.Text.Json;
 using CSConfig.Config;
+using CSConfig.Hardware;
 using CSConfig.Hosting;
 using CSConfig.NuttX;
 using CSConfig.Runtime;
@@ -62,14 +64,27 @@ foreach (string neutralDir in new[]
           summary.MainBoardName == "ics-stm32h723zg" &&
           summary.ChipName == "STM32H723ZGT6" &&
           summary.ConsoleDevice == "uart0" &&
-          summary.Devices.Count == 9 &&
+          summary.Devices.Count == 33 &&
           summary.Aliases.Count(a => !a.IsOptional) == 3 &&
           summary.Aliases.Count(a => a.IsOptional && a.Alias == "storage") == 1 &&
           summary.Aliases.Count(a => a.IsOptional && a.Alias == "usb0") == 1 &&
           summary.Aliases.Count(a => a.IsOptional && a.Alias == "usb_net0") == 1 &&
+          summary.Aliases.Count(a => a.IsOptional && a.Alias == "led0") == 1 &&
+          summary.Aliases.Count(a => a.IsOptional && a.Alias == "key0") == 1 &&
+          summary.Aliases.Count(a => a.IsOptional && a.Alias == "phy_rst") == 1 &&
+          summary.Aliases.Count(a => a.IsOptional && a.Alias == "i2c3") == 1 &&
+          summary.Aliases.Count(a => a.IsOptional && a.Alias == "pwm0") == 1 &&
+          summary.Aliases.Count(a => a.IsOptional && a.Alias == "pwm1") == 1 &&
+          summary.Aliases.Count(a => a.IsOptional && a.Alias == "pwm2") == 1 &&
+          summary.Aliases.Count(a => a.IsOptional && a.Alias == "vrefint") == 1 &&
+          summary.Aliases.Count(a => a.IsOptional && a.Alias == "chip_temp") == 1 &&
+          summary.Aliases.Count(a => a.IsOptional && a.Alias == "vbat_div4") == 1 &&
+          summary.Aliases.Count(a => a.IsOptional && a.Alias == "wave_in") == 1 &&
+          summary.Aliases.Count(a => a.IsOptional && a.Alias == "can0") == 1 &&
+          summary.Aliases.Count(a => a.IsOptional && a.Alias == "can1") == 1 &&
           summary.DerivedBoards.Count == 1 &&
           summary.AlsoSupportedDrivers.Count == 2,
-        "HardwareViewSummary must reflect v2 BoardDefinition devices (sdram0, uart0, uart1, sd0 + 4-in-1 USB), aliases, derived board B, and AlsoSupport");
+        "HardwareViewSummary must reflect v2 BoardDefinition devices (30 devices incl. SDRAM, UART, SDMMC, USB, GPIO, I2C, TIM/PWM, ADC/ADC_STREAM, dual FDCAN), aliases, derived board B, and AlsoSupport");
 
     var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, defconfig: baseDefconfig);
     var realDiags = cfg.Diagnostics.Where(d => !d.Contains("optional C# module mount ", StringComparison.Ordinal)).ToArray();
@@ -83,6 +98,13 @@ foreach (string neutralDir in new[]
           cfg.Find("OS_USB_DEV").Value == "y" &&
           cfg.Find("STM32H7_USB_DEVICE").Value == "y" &&
           cfg.Find("STM32H7_FMC_SDRAM").Value == "y" &&
+          cfg.Find("OS_GPIO").Value == "y" &&
+          cfg.Find("STM32H7_GPIO_DRIVER").Value == "y" &&
+          cfg.Find("OS_I2C").Value == "y" &&
+          cfg.Find("STM32H7_I2C").Value == "y" &&
+          cfg.Find("OS_PWM").Value == "y" &&
+          cfg.Find("STM32H7_TIM").Value == "y" &&
+          cfg.Find("STM32H7_PWM").Value == "y" &&
           cfg.Find("OS_USB_SERIAL").Value == "y" &&
           cfg.Find("OS_USB_BULK").Value == "y" &&
           cfg.Find("OS_USB_MSC").Value == "y" &&
@@ -97,7 +119,10 @@ foreach (string neutralDir in new[]
           cfg.Find("SYSTEM_DD_STACKSIZE").Value == "8192" &&
           cfg.Find("TESTING_TYPED_SDMMC_TEST").Value == "y" &&
           cfg.Find("TESTING_TYPED_SDMMC_TEST_STACKSIZE").Value == "8192" &&
-          cfg.Find("TESTING_TYPED_USB_TEST").Value == "y",
+          cfg.Find("TESTING_TYPED_USB_TEST").Value == "y" &&
+          cfg.Find("TESTING_TYPED_GPIO_TEST").Value == "y" &&
+          cfg.Find("TESTING_TYPED_I2C_TEST").Value == "y" &&
+          cfg.Find("TESTING_TYPED_PWM_TEST").Value == "y",
         "Board device tree and defconfig must require UART, SDMMC, 4-in-1 USB, NET, OS_DMA, FAT, and typed test apps");
     Check(cfg.Find("ARCH_CHIP_STM32H723ZG").Value == "y" && cfg.Find("ARCH_CHIP_STM32H7").Value == "y" &&
         cfg.Find("ARMV7M_SYSTICK").Value == "y" && cfg.Find("TIMER").Value == "y" &&
@@ -262,6 +287,7 @@ foreach (string neutralDir in new[]
         ("RAM_SIZE", "327680"),
         ("FLASH_START", "0x08000000"),
         ("FLASH_SIZE", "1048576"),
+        ("OS_DCACHE_LINE_BYTES", "32"),
     })
     {
         var node = cfg.Find(lockedSym);
@@ -306,6 +332,7 @@ foreach (string neutralDir in new[]
             header.Contains("#define CONFIG_STM32H7_SDMMC 1") &&
             header.Contains("#define CONFIG_OS_DMA 1") &&
             header.Contains("#define CONFIG_OS_CONSOLE 1") &&
+            header.Contains("#define CONFIG_OS_DCACHE_LINE_BYTES 32") &&
             header.Contains("#define CONFIG_INIT_ENTRYPOINT nsh_main") &&
             header.Contains("#define CONFIG_FS_FAT 1") &&
             header.Contains("#define CONFIG_FS_LARGEFILE 1") &&
@@ -378,6 +405,39 @@ foreach (string neutralDir in new[]
             }
             """);
         ExpectInvalidData(() => BoardTreeLoader.Load(negManifest, socManifest), "devicetree/derived/shadow_field.cs:Firmware OSCFG_TOPOLOGY:");
+        File.Delete(badFieldPath);
+
+        // 4. [P1-6 / v2 Spec §6.4 Step 4] Headless derived board (Chosen.Console = null) passes Gate 1 & omits chosen/console from DTB
+        string headlessPath = Path.Combine(negDerivedDir, "headless_prod.cs");
+        File.WriteAllText(headlessPath, """
+            using CSConfig.Hardware;
+            namespace ICS.Boards;
+            public sealed class HeadlessProdBoard : DerivedBoard<IcsStm32H723ZgBoard>
+            {
+                public override string Name => "ics-stm32h723zg-headless";
+                public override Chosen Chosen => new() { Console = null };
+            }
+            """);
+        var headlessProfile = BoardTreeLoader.Load(negManifest, socManifest);
+        headlessProfile.Validate();
+        var headlessDerived = headlessProfile.DerivedBoards.Single(d => d.Platform.BoardName == "ics-stm32h723zg-headless");
+        Check(string.IsNullOrWhiteSpace(headlessDerived.Platform.Chosen.Console),
+            "Headless derived board must keep Chosen.Console == null.");
+        byte[] fpMain = FirmwareFingerprintEmitter.ComputeBytes(profile);
+        byte[] fpWithHeadless = FirmwareFingerprintEmitter.ComputeBytes(headlessProfile);
+        Check(fpMain.SequenceEqual(fpWithHeadless),
+            "Gate 1: adding a headless derived board (Chosen.Console = null) must not change firmware fingerprint.");
+        byte[] mainDtbBytes = PlatformDtbWriter.Write(headlessProfile.MainPlatform, fpWithHeadless);
+        byte[] headlessDtbBytes = PlatformDtbWriter.Write(headlessDerived.Platform, fpWithHeadless);
+        string headlessFwC = TypedFirmwareEmitter.Emit(headlessProfile, mainDtbBytes, fpWithHeadless);
+        Check(headlessFwC.Contains("g_stm32h7_early_uart_config", StringComparison.Ordinal),
+            "Main firmware must still include Stage-0 early console config when a derived board is headless.");
+        using var headlessDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(headlessDtbBytes));
+        var headlessChosenProps = headlessDoc.RootElement
+            .GetProperty("root").GetProperty("nodes").GetProperty("chosen").GetProperty("properties");
+        Check(!headlessChosenProps.TryGetProperty("console", out _) &&
+              !headlessChosenProps.TryGetProperty("console-phandle", out _),
+            "Headless derived board DTB must omit chosen/console and chosen/console-phandle.");
     }
     finally { negBoardDir.Delete(true); }
 

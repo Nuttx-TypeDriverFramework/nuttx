@@ -22,6 +22,57 @@ internal static class FamilyDmaValidation
 
     public static bool IsInsidePlatformValidation => PlatformValidationScope.Value.Active;
 
+    public static uint ResolveDcacheLineBytes(IChip? chip, IReadOnlyList<MemoryWindow>? nodeWindows = null)
+    {
+        var (_, platChip, platWins) = PlatformValidationScope.Value;
+        uint maxLine = 0u;
+
+        static void Scan(IReadOnlyList<MemoryWindow>? wins, ref uint currentMax)
+        {
+            if (wins is null)
+                return;
+            for (int i = 0; i < wins.Count; i++)
+            {
+                uint line = wins[i].CacheLineBytes;
+                if (line > currentMax)
+                    currentMax = line;
+            }
+        }
+
+        Scan(chip?.MemoryWindows, ref maxLine);
+        Scan(nodeWindows, ref maxLine);
+        Scan(platChip?.MemoryWindows, ref maxLine);
+        Scan(platWins, ref maxLine);
+        return Math.Max(ChipCacheGeometry.MinDmaAlignBytes, maxLine);
+    }
+
+    public static uint ResolveFamilyCacheLineBytes(uint explicitCacheLineBytes, IEnumerable<IDeviceNode>? devices)
+    {
+        if (explicitCacheLineBytes > 0u)
+            return Math.Max(ChipCacheGeometry.MinDmaAlignBytes, explicitCacheLineBytes);
+
+        var (active, platChip, platWins) = PlatformValidationScope.Value;
+        if (active && (platChip is not null || platWins is { Count: > 0 }))
+            return ChipCacheGeometry.ResolveDcacheLineBytes(platChip, platWins);
+
+        uint maxAlign = 0u;
+        if (devices is not null)
+        {
+            foreach (var dev in devices)
+            {
+                if (dev is null)
+                    continue;
+                foreach (var st in dev.Storage)
+                {
+                    if (st is not null && st.Align > maxAlign)
+                        maxAlign = st.Align;
+                }
+            }
+        }
+
+        return Math.Max(ChipCacheGeometry.MinDmaAlignBytes, maxAlign);
+    }
+
     public static void ValidateStandaloneDeviceName(
         ValidationContext ctx,
         SourceRef source,

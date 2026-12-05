@@ -38,6 +38,10 @@ typedef struct os_mtd_backend_ops
                      uint64_t offset,
                      uint64_t len,
                      os_deadline deadline);
+  os_result (*xip_enter)(os_mtd_backend *hw,
+                         os_mtd_xip_view *out,
+                         os_deadline deadline);
+  os_result (*xip_exit)(os_mtd_backend *hw);
 } os_mtd_backend_ops;
 
 struct os_mtd_backend

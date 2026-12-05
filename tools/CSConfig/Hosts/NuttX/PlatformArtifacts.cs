@@ -39,6 +39,10 @@ public static class PlatformArtifacts
                 Path.Combine(staging, "typed_firmware.c"),
                 TypedFirmwareEmitter.Emit(profile, mainDtb, fingerprint),
                 Utf8NoBom);
+            File.WriteAllText(
+                Path.Combine(staging, "onchip_heap_spec.json"),
+                OnChipHeapSpecEmitter.Emit(profile),
+                Utf8NoBom);
             File.WriteAllBytes(Path.Combine(staging, "board.dtb"), mainDtb);
             File.WriteAllText(Path.Combine(staging, "board-dtb.hex"), mainHex, Utf8NoBom);
 

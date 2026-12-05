@@ -969,10 +969,10 @@ os_result sdmmc_ctrl_read(os_sdmmc_slot *slot,
                               &map);
       OS_TRY(res);
 
-      res = os_dma_mapping_get_info(map, &map_info);
+      res = os_dma_mapping_get_info(&map, &map_info);
       if (res.code != OS_OK)
         {
-          (void)os_dma_mapping_release(map);
+          (void)os_dma_mapping_release(&map);
           return res;
         }
 
@@ -989,12 +989,12 @@ os_result sdmmc_ctrl_read(os_sdmmc_slot *slot,
                                  deadline);
       if (res.code != OS_OK)
         {
-          (void)os_dma_mapping_release(map);
+          (void)os_dma_mapping_release(&map);
           return res;
         }
 
-      comp_res = os_dma_mapping_complete(map, byte_len, true);
-      (void)os_dma_mapping_release(map);
+      comp_res = os_dma_mapping_complete(&map, byte_len, true);
+      (void)os_dma_mapping_release(&map);
       OS_TRY(comp_res);
 #else
       return sdmmc_res(OS_UNSUPPORTED);
@@ -1772,10 +1772,10 @@ static os_result sdmmc_xfer_sectors_dma(os_sdmmc_slot *slot,
 
       if (prep_res.code == OS_OK)
         {
-          chunk_res = os_dma_mapping_get_info(map, &map_info);
+          chunk_res = os_dma_mapping_get_info(&map, &map_info);
           if (chunk_res.code != OS_OK)
             {
-              (void)os_dma_mapping_release(map);
+              (void)os_dma_mapping_release(&map);
               return chunk_res;
             }
 
@@ -1791,12 +1791,12 @@ static os_result sdmmc_xfer_sectors_dma(os_sdmmc_slot *slot,
                                                    &need_cmd12);
           if (chunk_res.code != OS_OK)
             {
-              (void)os_dma_mapping_release(map);
+              (void)os_dma_mapping_release(&map);
               return sdmmc_recover_after_xfer_error(slot, chunk_res);
             }
 
-          comp_res = os_dma_mapping_complete(map, batch_bytes, true);
-          (void)os_dma_mapping_release(map);
+          comp_res = os_dma_mapping_complete(&map, batch_bytes, true);
+          (void)os_dma_mapping_release(&map);
           OS_TRY(comp_res);
 
           OS_TRY(sdmmc_finish_sector_tail(
@@ -1855,10 +1855,10 @@ static os_result sdmmc_xfer_sectors_dma(os_sdmmc_slot *slot,
             }
           OS_TRY(prep_res);
 
-          chunk_res = os_dma_mapping_get_info(map, &map_info);
+          chunk_res = os_dma_mapping_get_info(&map, &map_info);
           if (chunk_res.code != OS_OK)
             {
-              (void)os_dma_mapping_release(map);
+              (void)os_dma_mapping_release(&map);
               return chunk_res;
             }
 
@@ -1874,12 +1874,12 @@ static os_result sdmmc_xfer_sectors_dma(os_sdmmc_slot *slot,
                                                    &need_cmd12);
           if (chunk_res.code != OS_OK)
             {
-              (void)os_dma_mapping_release(map);
+              (void)os_dma_mapping_release(&map);
               return sdmmc_recover_after_xfer_error(slot, chunk_res);
             }
 
-          comp_res = os_dma_mapping_complete(map, step_bytes, true);
-          (void)os_dma_mapping_release(map);
+          comp_res = os_dma_mapping_complete(&map, step_bytes, true);
+          (void)os_dma_mapping_release(&map);
           OS_TRY(comp_res);
 
           if (!is_write)
@@ -1964,10 +1964,10 @@ static os_result sdmmc_xfer_sectors_dma(os_sdmmc_slot *slot,
           }
         OS_TRY(prep_res);
 
-        chunk_res = os_dma_mapping_get_info(map, &map_info);
+        chunk_res = os_dma_mapping_get_info(&map, &map_info);
         if (chunk_res.code != OS_OK)
           {
-            (void)os_dma_mapping_release(map);
+            (void)os_dma_mapping_release(&map);
             return chunk_res;
           }
 
@@ -1983,12 +1983,12 @@ static os_result sdmmc_xfer_sectors_dma(os_sdmmc_slot *slot,
                                                  &need_cmd12);
         if (chunk_res.code != OS_OK)
           {
-            (void)os_dma_mapping_release(map);
+            (void)os_dma_mapping_release(&map);
             return sdmmc_recover_after_xfer_error(slot, chunk_res);
           }
 
-        comp_res = os_dma_mapping_complete(map, step_bytes, true);
-        (void)os_dma_mapping_release(map);
+        comp_res = os_dma_mapping_complete(&map, step_bytes, true);
+        (void)os_dma_mapping_release(&map);
         OS_TRY(comp_res);
 
         OS_TRY(sdmmc_finish_sector_tail(

@@ -17,7 +17,7 @@ extern "C" {
 typedef struct os_spi_family_config_t
 {
   uint32_t max_hz;
-  uint32_t max_sessions;
+  uint32_t max_sessions; /* 0 = unlimited; non-zero = optional soft cap */
   os_family_dma_caps dma;
 } os_spi_family_config_t;
 

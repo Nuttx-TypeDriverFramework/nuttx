@@ -28,7 +28,17 @@ internal sealed class TypedMenu : Menu
 
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Uart.UartMenu>();
 
+            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Gpio.GpioMenu>();
+
+            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Pwm.PwmMenu>();
+
+            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Adc.AdcMenu>();
+
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Spi.SpiMenu>();
+
+            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.I2c.I2cMenu>();
+
+            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Can.CanMenu>();
 
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Mtd.MtdMenu>();
 
@@ -37,6 +47,8 @@ internal sealed class TypedMenu : Menu
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Sdmmc.SdmmcMenu>();
 
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Usb.UsbMenu>();
+
+            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Net.NetMenu>();
 
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Console.ConsoleMenu>();
         }

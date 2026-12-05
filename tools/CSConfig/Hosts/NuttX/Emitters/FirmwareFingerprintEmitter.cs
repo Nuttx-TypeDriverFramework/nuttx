@@ -18,6 +18,7 @@ public static class FirmwareFingerprintEmitter
         return ComputeBytes(
             profile.MainPlatform,
             profile.FamilyCapacities,
+            profile.DriverCapacities,
             profile.RequiresDma,
             profile.ExtraFirmwareSymbols);
     }
@@ -25,11 +26,13 @@ public static class FirmwareFingerprintEmitter
     internal static byte[] ComputeBytes(
         IPlatform mainPlatform,
         IReadOnlyDictionary<string, IReadOnlyDictionary<string, uint>> familyCapacities,
+        IReadOnlyDictionary<string, uint> driverCapacities,
         bool requiresDma,
         IReadOnlyList<string>? extraFirmwareSymbols = null)
     {
         ArgumentNullException.ThrowIfNull(mainPlatform);
         ArgumentNullException.ThrowIfNull(familyCapacities);
+        ArgumentNullException.ThrowIfNull(driverCapacities);
 
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
@@ -73,6 +76,7 @@ public static class FirmwareFingerprintEmitter
                 AppendU32((uint)field.Kind);
                 AppendU32((uint)field.IntKind);
                 AppendStr(field.ElementCType ?? string.Empty);
+                AppendBool(field.ArrayElementIsBool);
                 AppendU32(field.MaxCount);
                 AppendSchema(field.NestedStruct);
                 AppendSchema(field.ArrayElementStruct);
@@ -187,6 +191,15 @@ public static class FirmwareFingerprintEmitter
             AppendU32(w.CacheLineBytes);
         }
 
+        var sortedManualHeapWindows = mainPlatform.Firmware.ManualHeapWindows
+            .Select(w => w.Trim())
+            .OrderBy(w => w, StringComparer.Ordinal)
+            .ToArray();
+        AppendStr("manual_heap_windows_v1");
+        AppendU32(checked((uint)sortedManualHeapWindows.Length));
+        foreach (var wName in sortedManualHeapWindows)
+            AppendStr(wName);
+
         // 3. Providers & extracted config schema.
         var providerSchemas = EmitterHelpers.BuildFirmwareProviderSchemas(mainPlatform);
         var sortedProviders = mainPlatform.Providers
@@ -222,6 +235,12 @@ public static class FirmwareFingerprintEmitter
             AppendBool(drv.SupportsPoll);
             AppendBool(drv.SupportsIrq);
             AppendBool(drv.SupportsDma);
+            if (drv.PrivStateType is { } privType)
+            {
+                AppendStr("priv_state_v1");
+                AppendStr(privType.Name);
+                AppendStr(privType.Header);
+            }
             AppendSchema(driverSchemas[drv]);
         }
 
@@ -334,6 +353,41 @@ public static class FirmwareFingerprintEmitter
             AppendU32(checked((uint)reqModes.Length));
             foreach (var m in reqModes)
                 AppendU32((uint)m);
+        }
+
+        if (mainPlatform.Firmware.DriverCapacity.Count > 0)
+        {
+            var sortedDriverCaps = mainPlatform.Firmware.DriverCapacity
+                .OrderBy(dc => dc.Driver.Symbol, StringComparer.Ordinal)
+                .ThenBy(dc => dc.Driver.Compatible, StringComparer.Ordinal)
+                .ToArray();
+            AppendStr("driver_capacity_v1");
+            AppendU32(checked((uint)sortedDriverCaps.Length));
+            foreach (var dc in sortedDriverCaps)
+            {
+                AppendStr(dc.Driver.Symbol);
+                AppendStr(dc.Driver.Compatible);
+                AppendU32(checked((uint)Math.Max(0, dc.MaxDevices)));
+            }
+        }
+
+        // Effective priv_pool_cap for every included driver with PrivStateType != null
+        // (derived strictly from MainPlatform + MainBoard.Firmware per Gate 1 / I39).
+        var privDrivers = mainPlatform.IncludedDrivers
+            .Where(d => d.PrivStateType is not null)
+            .OrderBy(d => d.Symbol, StringComparer.Ordinal)
+            .ThenBy(d => d.Compatible, StringComparer.Ordinal)
+            .ToArray();
+        if (privDrivers.Length > 0)
+        {
+            AppendStr("driver_priv_caps_v1");
+            AppendU32(checked((uint)privDrivers.Length));
+            foreach (var drv in privDrivers)
+            {
+                uint privCap = driverCapacities.TryGetValue(drv.Symbol, out uint cap) ? cap : 0u;
+                AppendStr(drv.Symbol);
+                AppendU32(privCap);
+            }
         }
 
         // 6. Firmware alias contract (alias name, family name, optional flag; zero target device name coupling).

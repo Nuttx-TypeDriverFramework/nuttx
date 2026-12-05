@@ -12,6 +12,13 @@ public enum MemoryAccess
     ReadWriteExecute = Read | Write | Execute
 }
 
+public readonly record struct DmaRegionBudget(uint MasterId, uint Bytes, uint AlignBytes, string Purpose);
+
+public interface IDmaRegionConsumer
+{
+    IReadOnlyList<DmaRegionBudget> DmaRegionBudgets { get; }
+}
+
 public enum CachePolicy
 {
     None = 0,
@@ -41,6 +48,8 @@ public interface IChip
     IReadOnlyDictionary<string, string> Identity { get; }
     IReadOnlyList<MemoryWindow> MemoryWindows { get; }
     IReadOnlyList<IProviderNode> Providers { get; }
+    IReadOnlyList<DmaRegionBudget> PlatformDmaBudgets => [];
+    void CompileBoardDevices(IPlatform platform, ValidationContext ctx) { }
     IReadOnlyList<CObjectDecl> BuildFirmwareObjects(IPlatform mainPlatform, IReadOnlyList<IDeviceNode> firmwareDevices)
     {
         if (mainPlatform.Clock.BuildFirmwareObject(firmwareDevices) is { } clkObj)
@@ -74,4 +83,49 @@ public interface IPlatform
     IReadOnlyList<DriverRef> IncludedDrivers { get; }
     IReadOnlyList<FamilyRef> IncludedFamilies { get; }
     void Validate(ValidationContext ctx);
+}
+
+public static class ChipCacheGeometry
+{
+    public const uint MinDmaAlignBytes = 4u;
+
+    public static uint ResolveDcacheLineBytes(IChip? chip) =>
+        ResolveDcacheLineBytes(chip?.MemoryWindows);
+
+    public static uint ResolveDcacheLineBytes(IReadOnlyList<MemoryWindow>? windows)
+    {
+        uint maxLine = 0u;
+        if (windows is not null)
+        {
+            for (int i = 0; i < windows.Count; i++)
+            {
+                uint line = windows[i].CacheLineBytes;
+                if (line > maxLine)
+                    maxLine = line;
+            }
+        }
+        return Math.Max(MinDmaAlignBytes, maxLine);
+    }
+
+    public static uint ResolveDcacheLineBytes(IChip? chip, IReadOnlyList<MemoryWindow>? extraWindows)
+    {
+        uint maxLine = 0u;
+        if (chip?.MemoryWindows is { Count: > 0 } chipWins)
+        {
+            for (int i = 0; i < chipWins.Count; i++)
+            {
+                if (chipWins[i].CacheLineBytes > maxLine)
+                    maxLine = chipWins[i].CacheLineBytes;
+            }
+        }
+        if (extraWindows is { Count: > 0 })
+        {
+            for (int i = 0; i < extraWindows.Count; i++)
+            {
+                if (extraWindows[i].CacheLineBytes > maxLine)
+                    maxLine = extraWindows[i].CacheLineBytes;
+            }
+        }
+        return Math.Max(MinDmaAlignBytes, maxLine);
+    }
 }

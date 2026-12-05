@@ -250,11 +250,18 @@ public static class TypedFirmwareEmitter
                     }
 
                     case FieldSchemaKind.Array:
-                        kindExpr = "OS_DTB_FIELD_ARRAY";
-                        if (childTableByField.TryGetValue(fieldName, out string? arrSym))
+                        if (field.ArrayElementStruct != null)
                         {
-                            subfieldsExpr = arrSym;
-                            subfieldCountExpr = $"(uint16_t)(sizeof({arrSym}) / sizeof({arrSym}[0]))";
+                            kindExpr = "OS_DTB_FIELD_ARRAY";
+                            if (childTableByField.TryGetValue(fieldName, out string? arrSym))
+                            {
+                                subfieldsExpr = arrSym;
+                                subfieldCountExpr = $"(uint16_t)(sizeof({arrSym}) / sizeof({arrSym}[0]))";
+                            }
+                        }
+                        else
+                        {
+                            kindExpr = MapScalarArrayKindExpr(parentType, fieldName, field.IntKind, field.ArrayElementIsBool);
                         }
                         if (!string.IsNullOrWhiteSpace(field.ElementCType))
                             elemSizeExpr = $"(uint16_t)sizeof({field.ElementCType})";
@@ -438,9 +445,61 @@ public static class TypedFirmwareEmitter
             sb.Append("};\n\n");
         }
 
-        // 5. Driver table (included drivers only).
+        // 4b. Post-Link patched on-chip SRAM heap table placeholder (filled by patch_onchip_heaps.py).
+        int onchipRwCount = main.Chip.MemoryWindows.Count(
+            w => (w.Access & MemoryAccess.ReadWrite) == MemoryAccess.ReadWrite && w.MasterMask != 0UL);
+        int onchipHeapCapacity = Math.Max(8, onchipRwCount * 2);
+
+        sb.Append("#if defined(__GNUC__) && !defined(__clang__)\n");
+        sb.Append("#  define OS_ONCHIP_HEAPS_ATTR __attribute__((used, externally_visible))\n");
+        sb.Append("#else\n");
+        sb.Append("#  define OS_ONCHIP_HEAPS_ATTR __attribute__((used))\n");
+        sb.Append("#endif\n");
+        sb.Append("typedef struct os_generated_onchip_heap_table\n");
+        sb.Append("{\n");
+        sb.Append("  os_onchip_heap_table_header hdr;\n");
+        sb.Append($"  os_onchip_heap_entry        entries[{onchipHeapCapacity}u];\n");
+        sb.Append("} os_generated_onchip_heap_table;\n\n");
+        sb.Append("_Static_assert(sizeof(os_generated_onchip_heap_table) ==\n");
+        sb.Append("               sizeof(os_onchip_heap_table_header) +\n");
+        sb.Append($"               ({onchipHeapCapacity}u * sizeof(os_onchip_heap_entry)),\n");
+        sb.Append("               \"generated onchip heap table layout mismatch\");\n\n");
+        sb.Append("const os_generated_onchip_heap_table g_os_onchip_heaps OS_ONCHIP_HEAPS_ATTR =\n");
+        sb.Append("{\n");
+        sb.Append("  .hdr =\n");
+        sb.Append("  {\n");
+        sb.Append("    .magic = OS_ONCHIP_HEAP_TABLE_MAGIC,\n");
+        sb.Append("    .version = OS_ONCHIP_HEAP_TABLE_VERSION,\n");
+        sb.Append("    .crc32 = 0u,\n");
+        sb.Append($"    .capacity = {onchipHeapCapacity}u,\n");
+        sb.Append("    .count = 0u,\n");
+        sb.Append("    .reserved = 0u\n");
+        sb.Append("  },\n");
+        sb.Append("  .entries = { { 0u, 0u, 0u, 0u, 0u, { 0 } } }\n");
+        sb.Append("};\n\n");
+
+        // 5. Driver private state pools + driver table (included drivers only).
         if (main.IncludedDrivers.Count > 0)
         {
+            var emittedPrivPools = new Dictionary<DriverRef, (string PoolSymbol, uint Cap, CType PrivType)>();
+            foreach (var drv in main.IncludedDrivers)
+            {
+                if (drv.PrivStateType is { } privType)
+                {
+                    uint cap = profile.DriverCapacities.TryGetValue(drv.Symbol, out uint drvCap)
+                        ? drvCap
+                        : 0u;
+                    if (cap > 0u)
+                    {
+                        string poolSym = $"g_os_drv_priv_{drv.Symbol}";
+                        sb.Append($"static {privType.Name} {poolSym}[{cap}u];\n");
+                        emittedPrivPools[drv] = (poolSym, cap, privType);
+                    }
+                }
+            }
+            if (emittedPrivPools.Count > 0)
+                sb.Append('\n');
+
             sb.Append("static const os_driver_entry g_os_drivers[] =\n");
             sb.Append("{\n");
             for (int i = 0; i < main.IncludedDrivers.Count; i++)
@@ -451,7 +510,19 @@ public static class TypedFirmwareEmitter
                 sb.Append($"    .compatible = {CValueEmitter.EscapeStringLiteral(drv.Compatible)},\n");
                 sb.Append($"    .driver = &{drv.Symbol},\n");
                 sb.Append($"    .hw_fields = {hwTbl},\n");
-                sb.Append($"    .hw_field_count = {hwCount}\n");
+                sb.Append($"    .hw_field_count = {hwCount},\n");
+                if (emittedPrivPools.TryGetValue(drv, out var privPool))
+                {
+                    sb.Append($"    .priv_pool = (uintptr_t){privPool.PoolSymbol},\n");
+                    sb.Append($"    .priv_pool_cap = {privPool.Cap}u,\n");
+                    sb.Append($"    .priv_stride = (uint32_t)sizeof({privPool.PrivType.Name})\n");
+                }
+                else
+                {
+                    sb.Append("    .priv_pool = 0u,\n");
+                    sb.Append("    .priv_pool_cap = 0u,\n");
+                    sb.Append("    .priv_stride = 0u\n");
+                }
                 sb.Append(i + 1 < main.IncludedDrivers.Count ? "  },\n" : "  }\n");
             }
             sb.Append("};\n\n");
@@ -551,6 +622,7 @@ public static class TypedFirmwareEmitter
         sb.Append(main.MemoryWindows.Count > 0
             ? "  .memory_windows = g_os_memory_windows,\n  .memory_window_count = (uint32_t)(sizeof(g_os_memory_windows) / sizeof(g_os_memory_windows[0])),\n"
             : "  .memory_windows = NULL,\n  .memory_window_count = 0u,\n");
+        sb.Append("  .onchip_heaps = &g_os_onchip_heaps.hdr,\n");
         sb.Append(deviceCapacity > 0u
             ? $"  .devices = g_os_device_descs,\n  .device_capacity = {deviceCapacity}u,\n"
             : "  .devices = NULL,\n  .device_capacity = 0u,\n");
@@ -620,6 +692,8 @@ public static class TypedFirmwareEmitter
             sb.Append(':');
             sb.Append((int)f.IntKind);
             sb.Append(':');
+            sb.Append(f.ArrayElementIsBool ? 'B' : 'I');
+            sb.Append(':');
             sb.Append(f.ElementCType ?? "");
             sb.Append(':');
             sb.Append(f.MaxCount);
@@ -655,6 +729,30 @@ public static class TypedFirmwareEmitter
 
     private static bool IsSignedIntKind(CIntKind kind) =>
         kind is CIntKind.I8 or CIntKind.I16 or CIntKind.I32 or CIntKind.I64;
+
+    private static string MapScalarArrayKindExpr(string parentType, string fieldName, CIntKind kind, bool isBool)
+    {
+        (string cElemType, string fieldKind) = isBool
+            ? ("bool", "OS_DTB_FIELD_ARRAY_BOOL")
+            : kind switch
+            {
+                CIntKind.U8 => ("uint8_t", "OS_DTB_FIELD_ARRAY_U8"),
+                CIntKind.I8 => ("int8_t", "OS_DTB_FIELD_ARRAY_I8"),
+                CIntKind.U16 => ("uint16_t", "OS_DTB_FIELD_ARRAY_U16"),
+                CIntKind.I16 => ("int16_t", "OS_DTB_FIELD_ARRAY_I16"),
+                CIntKind.U32 or CIntKind.Hex32 => ("uint32_t", "OS_DTB_FIELD_ARRAY_U32"),
+                CIntKind.I32 => ("int32_t", "OS_DTB_FIELD_ARRAY_I32"),
+                CIntKind.U64 or CIntKind.Hex64 => ("uint64_t", "OS_DTB_FIELD_ARRAY_U64"),
+                CIntKind.I64 => ("int64_t", "OS_DTB_FIELD_ARRAY_I64"),
+                CIntKind.Size => ("size_t", "OS_DTB_FIELD_ARRAY_SIZE"),
+                CIntKind.UIntPtr => ("uintptr_t", "OS_DTB_FIELD_ARRAY_UINTPTR"),
+                _ => throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Unsupported scalar array CIntKind '{kind}'.")
+            };
+
+        return $"_Generic(((({parentType} *)0)->{fieldName}), " +
+               $"const {cElemType} *: {fieldKind}, " +
+               $"{cElemType} *: {fieldKind})";
+    }
 
     private static string MapFieldIntKind(CIntKind kind) => kind switch
     {

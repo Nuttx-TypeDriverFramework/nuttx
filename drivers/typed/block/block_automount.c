@@ -3,10 +3,21 @@
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 #include <drivers/typed/block/block_internal.h>
 #include <drivers/typed/core/internal.h>
+#include <string.h>
 
 static inline os_result am_res(uint16_t code)
 {
   return os_typed_res(code, OS_DOMAIN_STORAGE, 0u, 0u);
+}
+
+static void am_zero_info(os_block_automount_info *out)
+{
+  if (out == NULL)
+    {
+      return;
+    }
+
+  memset(out, 0, sizeof(*out));
 }
 
 #if (defined(__NuttX__) || defined(OS_BLOCK_AUTOMOUNT_HOST_TEST)) && \
@@ -18,13 +29,15 @@ static inline os_result am_res(uint16_t code)
 #include <nuttx/mutex.h>
 #include <nuttx/semaphore.h>
 #include <nuttx/spinlock.h>
-#include <string.h>
+#include <stdio.h>
 
 #ifdef __NuttX__
+#  include <nuttx/kmalloc.h>
 #  include <nuttx/kthread.h>
 #  include <sys/mount.h>
 #  include <syslog.h>
 #else
+#  include <stdlib.h>
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
 #  endif
@@ -37,51 +50,62 @@ int os_block_am_host_mount(const char *source, const char *target,
 int os_block_am_host_umount2(const char *target, unsigned int flags);
 #endif
 
-#define OS_BLOCK_AM_PATH_CAP   64u
-#define OS_BLOCK_AM_FSTYPE_CAP 16u
-#define OS_BLOCK_AM_STACK_SIZE 4096
-#define OS_BLOCK_AM_PRIORITY   100
-
-#define AM_EV_INSERTED (1u << 0)
-#define AM_EV_REMOVED  (1u << 1)
-
-typedef struct block_automount_state
-{
-  spinlock_t        ev_lock;
-  mutex_t           ctrl_lock;
-  mutex_t           mount_lock;
-  sem_t             ev_sem;
-  sem_t             started_sem;
-  sem_t             stopped_sem;
-  os_block_listener listener;
-  os_block_port    *port;
-#ifdef __NuttX__
-  pid_t             tid;
-#else
-  HANDLE            thread_handle;
+#ifndef CONFIG_OS_BLOCK_AUTOMOUNT_STACKSIZE
+#  define CONFIG_OS_BLOCK_AUTOMOUNT_STACKSIZE 4096
 #endif
-  os_result         start_res;
-  uint32_t          pending_events;
-  uint32_t          insert_count;
-  uint32_t          remove_count;
-  uint32_t          mount_ok_count;
-  uint32_t          mount_fail_count;
-  int               last_mount_errno;
-  bool              locks_inited;
-  bool              sync_inited;
-  bool              running;
-  bool              start_ok;
-  bool              present;
-  bool              mounted;
-  bool              suspended;
-  bool              stop_req;
-  char              dev_path[OS_BLOCK_AM_PATH_CAP];
-  char              mount_point[OS_BLOCK_AM_PATH_CAP];
-  char              fstype[OS_BLOCK_AM_FSTYPE_CAP];
-  os_block_info     geo_scratch;
-} block_automount_state;
+#ifndef CONFIG_OS_BLOCK_AUTOMOUNT_PRIORITY
+#  define CONFIG_OS_BLOCK_AUTOMOUNT_PRIORITY 100
+#endif
 
-static block_automount_state g_am =
+#define OS_BLOCK_AM_PATH_CAP   OS_BLOCK_AUTOMOUNT_PATH_MAX
+
+#define AM_EV_INSERTED   (1u << 0)
+#define AM_EV_REMOVED    (1u << 1)
+#define AM_EV_BOOT_MOUNT (1u << 2)
+
+typedef struct block_automount_slot
+{
+  struct block_automount_slot *next;
+  os_block_listener            listener;
+  os_block_port               *port;
+  uint32_t                     pending_events;
+  uint32_t                     insert_count;
+  uint32_t                     remove_count;
+  uint32_t                     mount_ok_count;
+  uint32_t                     mount_fail_count;
+  int                          last_mount_errno;
+  bool                         running;
+  bool                         present;
+  bool                         mounted;
+  bool                         suspended;
+  char                         dev_path[OS_BLOCK_AM_PATH_CAP];
+  char                         mount_point[OS_BLOCK_AM_PATH_CAP];
+  char                         fstype[];
+} block_automount_slot;
+
+typedef struct block_automount_mgr
+{
+  spinlock_t ev_lock;
+  mutex_t    ctrl_lock;
+  mutex_t    mount_lock;
+  sem_t      ev_sem;
+  sem_t      stopped_sem;
+#ifdef __NuttX__
+  pid_t      tid;
+#else
+  HANDLE     thread_handle;
+#endif
+  uint32_t   slot_count;
+  uint32_t   worker_spawn_count;
+  bool       locks_inited;
+  bool       sync_inited;
+  bool       worker_running;
+  bool       worker_stop_req;
+} block_automount_mgr;
+
+static block_automount_slot *g_am_head;
+
+static block_automount_mgr g_am_mgr =
 {
   .ev_lock    = SP_UNLOCKED,
 #ifdef __NuttX__
@@ -95,28 +119,50 @@ static block_automount_state g_am =
 #endif
 };
 
+#ifdef __NuttX__
+static inline void *am_zalloc(size_t bytes)
+{
+  return kmm_zalloc(bytes);
+}
+
+static inline void am_free(void *ptr)
+{
+  kmm_free(ptr);
+}
+#else
+static inline void *am_zalloc(size_t bytes)
+{
+  return calloc(1u, bytes);
+}
+
+static inline void am_free(void *ptr)
+{
+  free(ptr);
+}
+#endif
+
 static int am_ensure_locks(void)
 {
 #ifdef __NuttX__
   return 0;
 #else
-  irqstate_t flags = spin_lock_irqsave(&g_am.ev_lock);
-  if (!g_am.locks_inited)
+  irqstate_t flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+  if (!g_am_mgr.locks_inited)
     {
-      if (nxmutex_init(&g_am.ctrl_lock) != 0)
+      if (nxmutex_init(&g_am_mgr.ctrl_lock) != 0)
         {
-          spin_unlock_irqrestore(&g_am.ev_lock, flags);
+          spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
           return -ENOMEM;
         }
-      if (nxmutex_init(&g_am.mount_lock) != 0)
+      if (nxmutex_init(&g_am_mgr.mount_lock) != 0)
         {
-          (void)nxmutex_destroy(&g_am.ctrl_lock);
-          spin_unlock_irqrestore(&g_am.ev_lock, flags);
+          (void)nxmutex_destroy(&g_am_mgr.ctrl_lock);
+          spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
           return -ENOMEM;
         }
-      g_am.locks_inited = true;
+      g_am_mgr.locks_inited = true;
     }
-  spin_unlock_irqrestore(&g_am.ev_lock, flags);
+  spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
   return 0;
 #endif
 }
@@ -141,10 +187,52 @@ static int am_fs_umount2(const char *mount_point, unsigned int flags)
 #endif
 }
 
+/* Caller MUST hold g_am_mgr.ev_lock */
+static block_automount_slot *am_find_slot_by_port_locked(const os_block_port *port)
+{
+  block_automount_slot *cur = g_am_head;
+
+  while (cur != NULL)
+    {
+      if (cur->port == port)
+        {
+          return cur;
+        }
+      cur = cur->next;
+    }
+
+  return NULL;
+}
+
+/* Caller MUST hold g_am_mgr.ev_lock */
+static void am_fill_info_locked(const block_automount_slot *slot,
+                                os_block_automount_info *out)
+{
+  if (slot == NULL || !slot->running)
+    {
+      am_zero_info(out);
+      return;
+    }
+
+  out->running          = slot->running;
+  out->present          = slot->present;
+  out->mounted          = slot->mounted;
+  out->suspended        = slot->suspended;
+  out->insert_count     = slot->insert_count;
+  out->remove_count     = slot->remove_count;
+  out->mount_ok_count   = slot->mount_ok_count;
+  out->mount_fail_count = slot->mount_fail_count;
+  out->last_mount_errno = slot->last_mount_errno;
+  memcpy(out->dev_path, slot->dev_path, sizeof(out->dev_path));
+  out->dev_path[OS_BLOCK_AUTOMOUNT_PATH_MAX - 1u] = '\0';
+  memcpy(out->mount_point, slot->mount_point, sizeof(out->mount_point));
+  out->mount_point[OS_BLOCK_AUTOMOUNT_PATH_MAX - 1u] = '\0';
+}
+
 static void automount_on_event(os_block_listener *self, uint32_t events)
 {
-  block_automount_state *am =
-    OS_CONTAINER_OF(self, block_automount_state, listener);
+  block_automount_slot *slot =
+    OS_CONTAINER_OF(self, block_automount_slot, listener);
   uint32_t bits = 0u;
   irqstate_t flags;
 
@@ -161,89 +249,92 @@ static void automount_on_event(os_block_listener *self, uint32_t events)
       return;
     }
 
-  flags = spin_lock_irqsave(&am->ev_lock);
-  am->pending_events |= bits;
-  spin_unlock_irqrestore(&am->ev_lock, flags);
+  flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+  slot->pending_events |= bits;
+  spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
 
-  (void)nxsem_post(&am->ev_sem);
+  (void)nxsem_post(&g_am_mgr.ev_sem);
 }
 
-/* Caller MUST hold g_am.mount_lock */
-static int automount_do_unmount_locked(bool force)
+/* Caller MUST hold g_am_mgr.mount_lock */
+static int automount_do_unmount_slot_locked(block_automount_slot *slot,
+                                            bool force)
 {
-  int rc = am_fs_umount2(g_am.mount_point, force ? MNT_FORCE : 0u);
+  int rc = am_fs_umount2(slot->mount_point, force ? MNT_FORCE : 0u);
   irqstate_t flags;
 
   if (rc == 0 || (force && (rc == -ENOENT || rc == -EINVAL)))
     {
-      flags = spin_lock_irqsave(&g_am.ev_lock);
-      g_am.mounted = false;
-      spin_unlock_irqrestore(&g_am.ev_lock, flags);
+      flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+      slot->mounted = false;
+      spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
       return 0;
     }
 
   return rc;
 }
 
-/* Caller MUST hold g_am.mount_lock */
-static void automount_try_mount_locked(bool at_boot)
+/* Caller MUST hold g_am_mgr.mount_lock */
+static void automount_try_mount_slot_locked(block_automount_slot *slot,
+                                            bool at_boot)
 {
   int rc;
   irqstate_t flags;
   bool skip;
 
-  flags = spin_lock_irqsave(&g_am.ev_lock);
-  skip = g_am.suspended || g_am.stop_req || g_am.mounted;
-  spin_unlock_irqrestore(&g_am.ev_lock, flags);
+  flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+  skip = slot->suspended || !slot->running || slot->mounted ||
+         g_am_mgr.worker_stop_req;
+  spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
   if (skip)
     {
       return;
     }
 
-  rc = am_fs_mount(g_am.dev_path, g_am.mount_point, g_am.fstype);
+  rc = am_fs_mount(slot->dev_path, slot->mount_point, slot->fstype);
   if (rc == 0)
     {
+      os_block_info geo;
       bool avail = false;
       bool changed = false;
       bool writable = false;
       uint64_t mib = 0u;
 
-      memset(&g_am.geo_scratch, 0, sizeof(g_am.geo_scratch));
-      if (os_block_vfs_probe_geometry(g_am.port,
-                                      &g_am.geo_scratch,
+      memset(&geo, 0, sizeof(geo));
+      if (os_block_vfs_probe_geometry(slot->port,
+                                      &geo,
                                       &avail,
                                       &changed,
                                       &writable).code == OS_OK && avail)
         {
-          uint64_t bytes = g_am.geo_scratch.sector_count *
-                           (uint64_t)g_am.geo_scratch.sector_bytes;
+          uint64_t bytes = geo.sector_count * (uint64_t)geo.sector_bytes;
           mib = bytes >> 20;
         }
       (void)mib;
 
-      flags = spin_lock_irqsave(&g_am.ev_lock);
-      g_am.mounted = true;
-      g_am.mount_ok_count++;
-      g_am.last_mount_errno = 0;
-      spin_unlock_irqrestore(&g_am.ev_lock, flags);
+      flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+      slot->mounted = true;
+      slot->mount_ok_count++;
+      slot->last_mount_errno = 0;
+      spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
 
 #ifdef __NuttX__
       if (at_boot)
         {
           syslog(LOG_NOTICE,
                  "[SD-AUTO] Card present at boot (%s) -> mounted at %s (%s, %" PRIu64 " MiB)\n",
-                 g_am.dev_path,
-                 g_am.mount_point,
-                 g_am.fstype,
+                 slot->dev_path,
+                 slot->mount_point,
+                 slot->fstype,
                  mib);
         }
       else
         {
           syslog(LOG_NOTICE,
                  "[SD-AUTO] Card INSERTED (%s) -> mounted at %s (%s, %" PRIu64 " MiB)\n",
-                 g_am.dev_path,
-                 g_am.mount_point,
-                 g_am.fstype,
+                 slot->dev_path,
+                 slot->mount_point,
+                 slot->fstype,
                  mib);
         }
 #else
@@ -254,11 +345,11 @@ static void automount_try_mount_locked(bool at_boot)
     {
       int err = (rc < 0) ? -rc : rc;
 
-      flags = spin_lock_irqsave(&g_am.ev_lock);
-      g_am.mounted = false;
-      g_am.mount_fail_count++;
-      g_am.last_mount_errno = err;
-      spin_unlock_irqrestore(&g_am.ev_lock, flags);
+      flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+      slot->mounted = false;
+      slot->mount_fail_count++;
+      slot->last_mount_errno = err;
+      spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
 
 #ifdef __NuttX__
       if (at_boot)
@@ -266,220 +357,206 @@ static void automount_try_mount_locked(bool at_boot)
           syslog(LOG_NOTICE,
                  "[SD-AUTO] Card present at boot (%s), mount at %s failed "
                  "(errno=%d; if unformatted run 'mkfatfs %s')\n",
-                 g_am.dev_path,
-                 g_am.mount_point,
+                 slot->dev_path,
+                 slot->mount_point,
                  err,
-                 g_am.dev_path);
+                 slot->dev_path);
         }
       else
         {
           syslog(LOG_NOTICE,
                  "[SD-AUTO] Card INSERTED (%s), mount at %s failed "
                  "(errno=%d; if unformatted run 'mkfatfs %s')\n",
-                 g_am.dev_path,
-                 g_am.mount_point,
+                 slot->dev_path,
+                 slot->mount_point,
                  err,
-                 g_am.dev_path);
+                 slot->dev_path);
         }
 #endif
     }
 }
 
-static void automount_worker_body(void)
+/* Caller MUST hold g_am_mgr.mount_lock */
+static void automount_process_slot_events_locked(block_automount_slot *slot,
+                                                 uint32_t ev)
 {
-  os_block_media_state init_state;
-  os_result res;
   irqstate_t flags;
   bool was_mounted;
 
-  memset(&init_state, 0, sizeof(init_state));
-  memset(&g_am.listener, 0, sizeof(g_am.listener));
-  g_am.listener.on_event = automount_on_event;
-
-  res = os_block_watch_media_port(g_am.port,
-                                  &g_am.listener,
-                                  OS_BLOCK_EV_MEDIA_INSERTED |
-                                  OS_BLOCK_EV_MEDIA_REMOVED,
-                                  &init_state);
-  if (res.code != OS_OK)
+  /* Always process REMOVED before INSERTED so any stale mount is torn down
+   * prior to mounting a newly inserted card on rapid hot-swap.
+   */
+  if ((ev & AM_EV_REMOVED) != 0u)
     {
-      flags = spin_lock_irqsave(&g_am.ev_lock);
-      g_am.start_res = res;
-      g_am.start_ok = false;
-      g_am.running = false;
-#ifdef __NuttX__
-      g_am.tid = -1;
-#endif
-      g_am.port = NULL;
-      spin_unlock_irqrestore(&g_am.ev_lock, flags);
+      flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+      slot->remove_count++;
+      slot->present = false;
+      was_mounted = slot->mounted;
+      spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
 
-      (void)nxsem_post(&g_am.started_sem);
-      (void)nxsem_post(&g_am.stopped_sem);
-      return;
-    }
-
-  flags = spin_lock_irqsave(&g_am.ev_lock);
-  g_am.present = init_state.present;
-  g_am.mounted = false;
-  g_am.suspended = false;
-  g_am.start_res = OS_RESULT_OK;
-  g_am.start_ok = true;
-  g_am.running = true;
-  spin_unlock_irqrestore(&g_am.ev_lock, flags);
-
-  (void)nxsem_post(&g_am.started_sem);
-
-  if (init_state.present)
-    {
-      if (nxmutex_lock(&g_am.mount_lock) == 0)
+      if (was_mounted)
         {
-          automount_try_mount_locked(true);
-          (void)nxmutex_unlock(&g_am.mount_lock);
+          int um_rc = automount_do_unmount_slot_locked(slot, true);
+#ifdef __NuttX__
+          syslog(LOG_NOTICE,
+                 "[SD-AUTO] Card REMOVED (%s) -> unmounted %s (rc=%d)\n",
+                 slot->dev_path,
+                 slot->mount_point,
+                 um_rc);
+#else
+          (void)um_rc;
+#endif
+        }
+      else
+        {
+#ifdef __NuttX__
+          syslog(LOG_NOTICE,
+                 "[SD-AUTO] Card REMOVED (%s)\n",
+                 slot->dev_path);
+#endif
         }
     }
-  else
-    {
-#ifdef __NuttX__
-      syslog(LOG_NOTICE,
-             "[SD-AUTO] Watching %s -> %s (no card inserted, interrupt-driven)\n",
-             g_am.dev_path,
-             g_am.mount_point);
-#endif
-    }
 
-  /* Pure event-driven wait loop: ZERO polling! Sleeps indefinitely on ev_sem
-   * until woken by interrupt-driven hot-plug events or an explicit stop.
+  if ((ev & AM_EV_INSERTED) != 0u)
+    {
+      bool live_present = true;
+      bool is_suspended;
+
+      if ((ev & AM_EV_REMOVED) != 0u)
+        {
+          (void)os_block_query_port_presence(slot->port, &live_present);
+        }
+
+      flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+      slot->insert_count++;
+      slot->present = live_present;
+      was_mounted = slot->mounted;
+      is_suspended = slot->suspended;
+      spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
+
+      if (!is_suspended)
+        {
+          if (was_mounted)
+            {
+              (void)automount_do_unmount_slot_locked(slot, true);
+            }
+
+          if (live_present)
+            {
+              automount_try_mount_slot_locked(slot, false);
+            }
+        }
+    }
+  else if ((ev & AM_EV_BOOT_MOUNT) != 0u && (ev & AM_EV_REMOVED) == 0u)
+    {
+      bool boot_present;
+      bool is_suspended;
+
+      flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+      boot_present = slot->present;
+      is_suspended = slot->suspended;
+      spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
+
+      if (boot_present && !is_suspended)
+        {
+          automount_try_mount_slot_locked(slot, true);
+        }
+    }
+}
+
+static void automount_worker_body(void)
+{
+  /* Pure event-driven shared worker loop for ALL active block slots:
+   * ZERO polling, ONE thread stack shared across 1..N cards!
    */
   for (;;)
     {
-      uint32_t ev;
-      bool stop_now;
+      block_automount_slot *target = NULL;
+      uint32_t ev = 0u;
+      bool stop_now = false;
+      irqstate_t flags;
 
-      flags = spin_lock_irqsave(&g_am.ev_lock);
-      ev = g_am.pending_events;
-      g_am.pending_events = 0u;
-      stop_now = g_am.stop_req;
-      spin_unlock_irqrestore(&g_am.ev_lock, flags);
+      flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+      stop_now = g_am_mgr.worker_stop_req;
+      if (!stop_now)
+        {
+          block_automount_slot *cur = g_am_head;
+          while (cur != NULL)
+            {
+              if (cur->pending_events != 0u)
+                {
+                  target = cur;
+                  break;
+                }
+              cur = cur->next;
+            }
+        }
+      spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
 
       if (stop_now)
         {
           break;
         }
 
-      if (ev == 0u)
+      if (target == NULL)
         {
-          (void)nxsem_wait_uninterruptible(&g_am.ev_sem);
+          (void)nxsem_wait_uninterruptible(&g_am_mgr.ev_sem);
           continue;
         }
 
-      if (nxmutex_lock(&g_am.mount_lock) < 0)
+      if (nxmutex_lock(&g_am_mgr.mount_lock) < 0)
         {
           continue;
         }
 
-      /* Always process REMOVED before INSERTED so any stale mount is torn down
-       * prior to mounting a newly inserted card on rapid hot-swap.
+      /* Re-scan under mount_lock + ev_lock so target cannot be unlinked or
+       * freed while mount_lock is held.
        */
-      if ((ev & AM_EV_REMOVED) != 0u)
+      target = NULL;
+      ev = 0u;
+      flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+      stop_now = g_am_mgr.worker_stop_req;
+      if (!stop_now)
         {
-          flags = spin_lock_irqsave(&g_am.ev_lock);
-          g_am.remove_count++;
-          g_am.present = false;
-          was_mounted = g_am.mounted;
-          spin_unlock_irqrestore(&g_am.ev_lock, flags);
-
-          if (was_mounted)
+          block_automount_slot *cur = g_am_head;
+          while (cur != NULL)
             {
-              int um_rc = automount_do_unmount_locked(true);
-#ifdef __NuttX__
-              syslog(LOG_NOTICE,
-                     "[SD-AUTO] Card REMOVED (%s) -> unmounted %s (rc=%d)\n",
-                     g_am.dev_path,
-                     g_am.mount_point,
-                     um_rc);
-#else
-              (void)um_rc;
-#endif
-            }
-          else
-            {
-#ifdef __NuttX__
-              syslog(LOG_NOTICE,
-                     "[SD-AUTO] Card REMOVED (%s)\n",
-                     g_am.dev_path);
-#endif
+              if (cur->pending_events != 0u)
+                {
+                  target = cur;
+                  ev = cur->pending_events;
+                  cur->pending_events = 0u;
+                  break;
+                }
+              cur = cur->next;
             }
         }
+      spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
 
-      if ((ev & AM_EV_INSERTED) != 0u)
+      if (stop_now)
         {
-          bool live_present = true;
-          bool is_suspended;
-
-          if ((ev & AM_EV_REMOVED) != 0u)
-            {
-              (void)os_block_query_port_presence(g_am.port, &live_present);
-            }
-
-          flags = spin_lock_irqsave(&g_am.ev_lock);
-          g_am.insert_count++;
-          g_am.present = live_present;
-          was_mounted = g_am.mounted;
-          is_suspended = g_am.suspended;
-          spin_unlock_irqrestore(&g_am.ev_lock, flags);
-
-          if (!is_suspended)
-            {
-              if (was_mounted)
-                {
-                  (void)automount_do_unmount_locked(true);
-                }
-
-              if (live_present)
-                {
-                  automount_try_mount_locked(false);
-                }
-            }
+          (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+          break;
         }
 
-      (void)nxmutex_unlock(&g_am.mount_lock);
+      if (target != NULL && ev != 0u)
+        {
+          automount_process_slot_events_locked(target, ev);
+        }
+
+      (void)nxmutex_unlock(&g_am_mgr.mount_lock);
     }
 
-  (void)os_block_unwatch_media_port(g_am.port, &g_am.listener);
-
-  if (nxmutex_lock(&g_am.mount_lock) == 0)
-    {
-      flags = spin_lock_irqsave(&g_am.ev_lock);
-      was_mounted = g_am.mounted;
-      spin_unlock_irqrestore(&g_am.ev_lock, flags);
-
-      if (was_mounted)
-        {
-          int um_rc = automount_do_unmount_locked(true);
+  {
+    irqstate_t flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
 #ifdef __NuttX__
-          syslog(LOG_NOTICE,
-                 "[SD-AUTO] Stopped (unmounted %s, rc=%d)\n",
-                 g_am.mount_point,
-                 um_rc);
-#else
-          (void)um_rc;
+    g_am_mgr.tid = -1;
 #endif
-        }
+    g_am_mgr.worker_stop_req = false;
+    spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
+  }
 
-      (void)nxmutex_unlock(&g_am.mount_lock);
-    }
-
-  flags = spin_lock_irqsave(&g_am.ev_lock);
-  g_am.running = false;
-  g_am.suspended = false;
-  g_am.stop_req = false;
-#ifdef __NuttX__
-  g_am.tid = -1;
-#endif
-  g_am.port = NULL;
-  spin_unlock_irqrestore(&g_am.ev_lock, flags);
-
-  (void)nxsem_post(&g_am.stopped_sem);
+  (void)nxsem_post(&g_am_mgr.stopped_sem);
 }
 
 #ifdef __NuttX__
@@ -499,16 +576,57 @@ static DWORD WINAPI automount_host_thread(LPVOID arg)
 }
 #endif
 
+/* Caller MUST hold g_am_mgr.ctrl_lock and MUST NOT hold g_am_mgr.mount_lock */
+static void automount_stop_worker_locked(void)
+{
+  irqstate_t flags;
+  bool running;
+
+  flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+  running = g_am_mgr.worker_running;
+  if (running)
+    {
+      g_am_mgr.worker_stop_req = true;
+    }
+  spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
+
+  if (!running)
+    {
+      return;
+    }
+
+  (void)nxsem_post(&g_am_mgr.ev_sem);
+  (void)nxsem_wait_uninterruptible(&g_am_mgr.stopped_sem);
+
+#ifndef __NuttX__
+  if (g_am_mgr.thread_handle != NULL)
+    {
+      (void)WaitForSingleObject(g_am_mgr.thread_handle, 2000u);
+      CloseHandle(g_am_mgr.thread_handle);
+      g_am_mgr.thread_handle = NULL;
+    }
+#endif
+
+  flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+  g_am_mgr.worker_running = false;
+  g_am_mgr.worker_stop_req = false;
+  spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
+}
+
 static os_result automount_start_port(os_block_port *port,
                                       const char *mount_point,
                                       const char *fstype)
 {
+  os_block_info info;
+  os_block_media_state init_state;
+  block_automount_slot *slot;
+  block_automount_slot *cur;
   size_t dev_len;
   size_t mp_len;
   size_t fs_len;
   irqstate_t flags;
   os_result res;
-  bool ok;
+  bool need_spawn;
 
   if (port == NULL || mount_point == NULL || mount_point[0] != '/' ||
       fstype == NULL || fstype[0] == '\0')
@@ -527,10 +645,14 @@ static os_result automount_start_port(os_block_port *port,
   mp_len = strlen(mount_point);
   fs_len = strlen(fstype);
   if (dev_len >= OS_BLOCK_AM_PATH_CAP ||
-      mp_len >= OS_BLOCK_AM_PATH_CAP ||
-      fs_len >= OS_BLOCK_AM_FSTYPE_CAP)
+      mp_len >= OS_BLOCK_AM_PATH_CAP)
     {
       return am_res(OS_INVALID_ARGUMENT);
+    }
+
+  if (fs_len >= SIZE_MAX - sizeof(block_automount_slot))
+    {
+      return am_res(OS_NO_MEMORY);
     }
 
   if (am_ensure_locks() != 0)
@@ -538,157 +660,324 @@ static os_result automount_start_port(os_block_port *port,
       return am_res(OS_NO_MEMORY);
     }
 
-  if (nxmutex_lock(&g_am.ctrl_lock) < 0)
+  if (nxmutex_lock(&g_am_mgr.ctrl_lock) < 0)
     {
       return am_res(OS_IO_ERROR);
     }
 
-  flags = spin_lock_irqsave(&g_am.ev_lock);
-  if (g_am.running)
+  if (nxmutex_lock(&g_am_mgr.mount_lock) < 0)
     {
-      spin_unlock_irqrestore(&g_am.ev_lock, flags);
-      (void)nxmutex_unlock(&g_am.ctrl_lock);
-      return am_res(OS_BUSY);
+      (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
+      return am_res(OS_IO_ERROR);
     }
-  spin_unlock_irqrestore(&g_am.ev_lock, flags);
 
-  memset(&g_am.geo_scratch, 0, sizeof(g_am.geo_scratch));
-  res = port->hw->ops->get_info(port->hw, &g_am.geo_scratch);
+  /* Reject duplicate block port or duplicate mount point ONLY; different
+   * cards mount concurrently on the shared worker thread!
+   */
+  flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+  cur = g_am_head;
+  while (cur != NULL)
+    {
+      if (cur->port == port || strcmp(cur->mount_point, mount_point) == 0)
+        {
+          spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
+          (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+          (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
+          return am_res(OS_BUSY);
+        }
+      cur = cur->next;
+    }
+  spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
+
+  memset(&info, 0, sizeof(info));
+  res = port->hw->ops->get_info(port->hw, &info);
   if (res.code != OS_OK)
     {
-      (void)nxmutex_unlock(&g_am.ctrl_lock);
+      (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+      (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
       return res;
     }
-  if ((g_am.geo_scratch.flags & OS_BLOCK_FLAG_REMOVABLE) == 0u)
+  if ((info.flags & OS_BLOCK_FLAG_REMOVABLE) == 0u)
     {
-      (void)nxmutex_unlock(&g_am.ctrl_lock);
+      (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+      (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
       return am_res(OS_UNSUPPORTED);
     }
 
-  if (!g_am.sync_inited)
+  if (!g_am_mgr.sync_inited)
     {
-      if (nxsem_init(&g_am.ev_sem, 0, 0) != 0)
+      if (nxsem_init(&g_am_mgr.ev_sem, 0, 0) != 0)
         {
-          (void)nxmutex_unlock(&g_am.ctrl_lock);
+          (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+          (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
           return am_res(OS_NO_MEMORY);
         }
-      if (nxsem_init(&g_am.started_sem, 0, 0) != 0)
+      if (nxsem_init(&g_am_mgr.stopped_sem, 0, 0) != 0)
         {
-          (void)nxsem_destroy(&g_am.ev_sem);
-          (void)nxmutex_unlock(&g_am.ctrl_lock);
+          (void)nxsem_destroy(&g_am_mgr.ev_sem);
+          (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+          (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
           return am_res(OS_NO_MEMORY);
         }
-      if (nxsem_init(&g_am.stopped_sem, 0, 0) != 0)
-        {
-          (void)nxsem_destroy(&g_am.started_sem);
-          (void)nxsem_destroy(&g_am.ev_sem);
-          (void)nxmutex_unlock(&g_am.ctrl_lock);
-          return am_res(OS_NO_MEMORY);
-        }
-      (void)nxsem_set_protocol(&g_am.ev_sem, SEM_PRIO_NONE);
-      (void)nxsem_set_protocol(&g_am.started_sem, SEM_PRIO_NONE);
-      (void)nxsem_set_protocol(&g_am.stopped_sem, SEM_PRIO_NONE);
-      g_am.sync_inited = true;
+      (void)nxsem_set_protocol(&g_am_mgr.ev_sem, SEM_PRIO_NONE);
+      (void)nxsem_set_protocol(&g_am_mgr.stopped_sem, SEM_PRIO_NONE);
+      g_am_mgr.sync_inited = true;
     }
 
-  os_typed_sem_drain(&g_am.ev_sem);
-  os_typed_sem_drain(&g_am.started_sem);
-  os_typed_sem_drain(&g_am.stopped_sem);
-
-  flags = spin_lock_irqsave(&g_am.ev_lock);
-  g_am.port = port;
-  g_am.pending_events = 0u;
-  g_am.insert_count = 0u;
-  g_am.remove_count = 0u;
-  g_am.mount_ok_count = 0u;
-  g_am.mount_fail_count = 0u;
-  g_am.last_mount_errno = 0;
-  g_am.start_ok = false;
-  g_am.start_res = OS_RESULT_OK;
-  g_am.present = false;
-  g_am.mounted = false;
-  g_am.suspended = false;
-  g_am.stop_req = false;
-  memcpy(g_am.dev_path, port->config.vfs_path, dev_len + 1u);
-  memcpy(g_am.mount_point, mount_point, mp_len + 1u);
-  memcpy(g_am.fstype, fstype, fs_len + 1u);
-  spin_unlock_irqrestore(&g_am.ev_lock, flags);
-
-#ifdef __NuttX__
-  {
-    pid_t tid = kthread_create("sd_automount",
-                               OS_BLOCK_AM_PRIORITY,
-                               OS_BLOCK_AM_STACK_SIZE,
-                               automount_thread,
-                               NULL);
-    if (tid < 0)
-      {
-        flags = spin_lock_irqsave(&g_am.ev_lock);
-        g_am.port = NULL;
-        g_am.tid = -1;
-        spin_unlock_irqrestore(&g_am.ev_lock, flags);
-        (void)nxmutex_unlock(&g_am.ctrl_lock);
-        return am_res(OS_NO_MEMORY);
-      }
-
-    flags = spin_lock_irqsave(&g_am.ev_lock);
-    g_am.tid = tid;
-    spin_unlock_irqrestore(&g_am.ev_lock, flags);
-  }
-#else
-  {
-    HANDLE th = CreateThread(NULL, 0, automount_host_thread, NULL, 0, NULL);
-    if (th == NULL)
-      {
-        flags = spin_lock_irqsave(&g_am.ev_lock);
-        g_am.port = NULL;
-        g_am.thread_handle = NULL;
-        spin_unlock_irqrestore(&g_am.ev_lock, flags);
-        (void)nxmutex_unlock(&g_am.ctrl_lock);
-        return am_res(OS_NO_MEMORY);
-      }
-
-    flags = spin_lock_irqsave(&g_am.ev_lock);
-    g_am.thread_handle = th;
-    spin_unlock_irqrestore(&g_am.ev_lock, flags);
-  }
-#endif
-
-  (void)nxsem_wait_uninterruptible(&g_am.started_sem);
-
-  flags = spin_lock_irqsave(&g_am.ev_lock);
-  ok = g_am.start_ok;
-  res = g_am.start_res;
-  spin_unlock_irqrestore(&g_am.ev_lock, flags);
-
-  if (!ok)
+  slot = (block_automount_slot *)am_zalloc(sizeof(block_automount_slot) +
+                                           fs_len + 1u);
+  if (slot == NULL)
     {
-      (void)nxsem_wait_uninterruptible(&g_am.stopped_sem);
-#ifdef __NuttX__
-      flags = spin_lock_irqsave(&g_am.ev_lock);
-      g_am.tid = -1;
-      spin_unlock_irqrestore(&g_am.ev_lock, flags);
-#else
-      if (g_am.thread_handle != NULL)
-        {
-          (void)WaitForSingleObject(g_am.thread_handle, 2000u);
-          CloseHandle(g_am.thread_handle);
-          g_am.thread_handle = NULL;
-        }
-#endif
-      (void)nxmutex_unlock(&g_am.ctrl_lock);
-      return res.code != OS_OK ? res : am_res(OS_IO_ERROR);
+      (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+      (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
+      return am_res(OS_NO_MEMORY);
     }
 
-  (void)nxmutex_unlock(&g_am.ctrl_lock);
+  slot->port = port;
+  slot->listener.on_event = automount_on_event;
+  slot->running = true;
+  memcpy(slot->dev_path, port->config.vfs_path, dev_len + 1u);
+  memcpy(slot->mount_point, mount_point, mp_len + 1u);
+  memcpy(slot->fstype, fstype, fs_len + 1u);
+
+  flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+  need_spawn = !g_am_mgr.worker_running;
+  if (need_spawn)
+    {
+      g_am_mgr.worker_stop_req = false;
+    }
+  spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
+
+  if (need_spawn)
+    {
+      os_typed_sem_drain(&g_am_mgr.ev_sem);
+      os_typed_sem_drain(&g_am_mgr.stopped_sem);
+    }
+
+  memset(&init_state, 0, sizeof(init_state));
+  res = os_block_watch_media_port(port,
+                                  &slot->listener,
+                                  OS_BLOCK_EV_MEDIA_INSERTED |
+                                  OS_BLOCK_EV_MEDIA_REMOVED,
+                                  &init_state);
+  if (res.code != OS_OK)
+    {
+      am_free(slot);
+      (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+      (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
+      return res;
+    }
+
+  /* Append slot to tail of intrusive list preserving start order */
+  flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+  slot->present = init_state.present;
+  if (init_state.present)
+    {
+      slot->pending_events |= AM_EV_BOOT_MOUNT;
+    }
+  slot->next = NULL;
+  if (g_am_head == NULL)
+    {
+      g_am_head = slot;
+    }
+  else
+    {
+      block_automount_slot *tail = g_am_head;
+      while (tail->next != NULL)
+        {
+          tail = tail->next;
+        }
+      tail->next = slot;
+    }
+  g_am_mgr.slot_count++;
+  spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
+
+  if (need_spawn)
+    {
+#ifdef __NuttX__
+      pid_t tid = kthread_create("sd_automount",
+                                 CONFIG_OS_BLOCK_AUTOMOUNT_PRIORITY,
+                                 CONFIG_OS_BLOCK_AUTOMOUNT_STACKSIZE,
+                                 automount_thread,
+                                 NULL);
+      if (tid < 0)
+        {
+          flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+          {
+            block_automount_slot **pp = &g_am_head;
+            while (*pp != NULL)
+              {
+                if (*pp == slot)
+                  {
+                    *pp = slot->next;
+                    g_am_mgr.slot_count--;
+                    break;
+                  }
+                pp = &(*pp)->next;
+              }
+            g_am_mgr.tid = -1;
+          }
+          spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
+
+          (void)os_block_unwatch_media_port(port, &slot->listener);
+          am_free(slot);
+          (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+          (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
+          return am_res(OS_NO_MEMORY);
+        }
+
+      flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+      g_am_mgr.tid = tid;
+      g_am_mgr.worker_running = true;
+      g_am_mgr.worker_spawn_count++;
+      spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
+#else
+      HANDLE th = CreateThread(NULL, 0, automount_host_thread, NULL, 0, NULL);
+      if (th == NULL)
+        {
+          flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+          {
+            block_automount_slot **pp = &g_am_head;
+            while (*pp != NULL)
+              {
+                if (*pp == slot)
+                  {
+                    *pp = slot->next;
+                    g_am_mgr.slot_count--;
+                    break;
+                  }
+                pp = &(*pp)->next;
+              }
+            g_am_mgr.thread_handle = NULL;
+          }
+          spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
+
+          (void)os_block_unwatch_media_port(port, &slot->listener);
+          am_free(slot);
+          (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+          (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
+          return am_res(OS_NO_MEMORY);
+        }
+
+      flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+      g_am_mgr.thread_handle = th;
+      g_am_mgr.worker_running = true;
+      g_am_mgr.worker_spawn_count++;
+      spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
+#endif
+    }
+
+#ifdef __NuttX__
+  if (!init_state.present)
+    {
+      syslog(LOG_NOTICE,
+             "[SD-AUTO] Watching %s -> %s (no card inserted, interrupt-driven)\n",
+             slot->dev_path,
+             slot->mount_point);
+    }
+#endif
+
+  (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+  (void)nxsem_post(&g_am_mgr.ev_sem);
+  (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
+  return OS_RESULT_OK;
+}
+
+static os_result automount_stop_port(os_block_port *port)
+{
+  block_automount_slot *slot = NULL;
+  irqstate_t flags;
+  bool was_mounted = false;
+  bool list_empty = false;
+
+  if (up_interrupt_context())
+    {
+      return am_res(OS_INVALID_CONTEXT);
+    }
+  if (port == NULL)
+    {
+      return am_res(OS_INVALID_ARGUMENT);
+    }
+  if (am_ensure_locks() != 0)
+    {
+      return am_res(OS_NO_MEMORY);
+    }
+
+  if (nxmutex_lock(&g_am_mgr.ctrl_lock) < 0)
+    {
+      return am_res(OS_IO_ERROR);
+    }
+
+  if (nxmutex_lock(&g_am_mgr.mount_lock) < 0)
+    {
+      (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
+      return am_res(OS_IO_ERROR);
+    }
+
+  flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+  {
+    block_automount_slot **pp = &g_am_head;
+    while (*pp != NULL)
+      {
+        if ((*pp)->port == port)
+          {
+            slot = *pp;
+            *pp = slot->next;
+            slot->next = NULL;
+            slot->running = false;
+            was_mounted = slot->mounted;
+            if (g_am_mgr.slot_count > 0u)
+              {
+                g_am_mgr.slot_count--;
+              }
+            break;
+          }
+        pp = &(*pp)->next;
+      }
+    list_empty = (g_am_head == NULL);
+  }
+  spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
+
+  if (slot == NULL)
+    {
+      (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+      (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
+      return am_res(OS_NOT_FOUND);
+    }
+
+  (void)os_block_unwatch_media_port(slot->port, &slot->listener);
+
+  if (was_mounted)
+    {
+      int um_rc = automount_do_unmount_slot_locked(slot, true);
+#ifdef __NuttX__
+      syslog(LOG_NOTICE,
+             "[SD-AUTO] Stopped %s (unmounted %s, rc=%d)\n",
+             slot->dev_path,
+             slot->mount_point,
+             um_rc);
+#else
+      (void)um_rc;
+#endif
+    }
+
+  (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+  am_free(slot);
+
+  if (list_empty)
+    {
+      automount_stop_worker_locked();
+    }
+
+  (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
   return OS_RESULT_OK;
 }
 
 static os_result automount_suspend_port(os_block_port *port, bool force)
 {
+  block_automount_slot *slot;
   irqstate_t flags;
-  bool is_running;
-  bool matches;
+  bool any_running;
   bool was_suspended;
   bool was_mounted;
 
@@ -705,68 +994,53 @@ static os_result automount_suspend_port(os_block_port *port, bool force)
       return am_res(OS_NO_MEMORY);
     }
 
-  if (nxmutex_lock(&g_am.ctrl_lock) < 0)
+  if (nxmutex_lock(&g_am_mgr.ctrl_lock) < 0)
     {
       return am_res(OS_IO_ERROR);
     }
 
-  flags = spin_lock_irqsave(&g_am.ev_lock);
-  is_running = g_am.running;
-  matches = (g_am.port == port);
-  spin_unlock_irqrestore(&g_am.ev_lock, flags);
-
-  if (!is_running)
+  if (nxmutex_lock(&g_am_mgr.mount_lock) < 0)
     {
-      (void)nxmutex_unlock(&g_am.ctrl_lock);
-      return OS_RESULT_OK;
-    }
-
-  if (!matches)
-    {
-      (void)nxmutex_unlock(&g_am.ctrl_lock);
-      return am_res(OS_NOT_FOUND);
-    }
-
-  if (nxmutex_lock(&g_am.mount_lock) < 0)
-    {
-      (void)nxmutex_unlock(&g_am.ctrl_lock);
+      (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
       return am_res(OS_IO_ERROR);
     }
 
-  flags = spin_lock_irqsave(&g_am.ev_lock);
-  is_running = g_am.running;
-  matches = (g_am.port == port);
-  was_suspended = g_am.suspended;
-  was_mounted = g_am.mounted;
-  spin_unlock_irqrestore(&g_am.ev_lock, flags);
+  flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+  any_running = (g_am_head != NULL);
+  slot = am_find_slot_by_port_locked(port);
+  was_suspended = (slot != NULL) ? slot->suspended : false;
+  was_mounted = (slot != NULL) ? slot->mounted : false;
+  spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
 
-  if (!is_running)
+  if (!any_running)
     {
-      (void)nxmutex_unlock(&g_am.mount_lock);
-      (void)nxmutex_unlock(&g_am.ctrl_lock);
+      (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+      (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
       return OS_RESULT_OK;
     }
-  if (!matches)
+
+  if (slot == NULL)
     {
-      (void)nxmutex_unlock(&g_am.mount_lock);
-      (void)nxmutex_unlock(&g_am.ctrl_lock);
+      (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+      (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
       return am_res(OS_NOT_FOUND);
     }
+
   if (was_suspended && !was_mounted)
     {
-      (void)nxmutex_unlock(&g_am.mount_lock);
-      (void)nxmutex_unlock(&g_am.ctrl_lock);
+      (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+      (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
       return OS_RESULT_OK;
     }
 
   if (was_mounted)
     {
-      int rc = automount_do_unmount_locked(force);
+      int rc = automount_do_unmount_slot_locked(slot, force);
       if (rc < 0)
         {
           /* NEVER set suspended=true when graceful unmount fails with -EBUSY! */
-          (void)nxmutex_unlock(&g_am.mount_lock);
-          (void)nxmutex_unlock(&g_am.ctrl_lock);
+          (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+          (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
           if (!force && rc == -EBUSY)
             {
               return am_res(OS_BUSY);
@@ -775,20 +1049,20 @@ static os_result automount_suspend_port(os_block_port *port, bool force)
         }
     }
 
-  flags = spin_lock_irqsave(&g_am.ev_lock);
-  g_am.suspended = true;
-  spin_unlock_irqrestore(&g_am.ev_lock, flags);
+  flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+  slot->suspended = true;
+  spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
 
-  (void)nxmutex_unlock(&g_am.mount_lock);
-  (void)nxmutex_unlock(&g_am.ctrl_lock);
+  (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+  (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
   return OS_RESULT_OK;
 }
 
 static os_result automount_resume_port(os_block_port *port)
 {
+  block_automount_slot *slot;
   irqstate_t flags;
-  bool is_running;
-  bool matches;
+  bool any_running;
   bool live_present = false;
 
   if (up_interrupt_context())
@@ -804,71 +1078,76 @@ static os_result automount_resume_port(os_block_port *port)
       return am_res(OS_NO_MEMORY);
     }
 
-  if (nxmutex_lock(&g_am.ctrl_lock) < 0)
+  if (nxmutex_lock(&g_am_mgr.ctrl_lock) < 0)
     {
       return am_res(OS_IO_ERROR);
     }
 
-  flags = spin_lock_irqsave(&g_am.ev_lock);
-  is_running = g_am.running;
-  matches = (g_am.port == port);
-  spin_unlock_irqrestore(&g_am.ev_lock, flags);
-
-  if (!is_running)
+  if (nxmutex_lock(&g_am_mgr.mount_lock) < 0)
     {
-      (void)nxmutex_unlock(&g_am.ctrl_lock);
-      return OS_RESULT_OK;
-    }
-  if (!matches)
-    {
-      (void)nxmutex_unlock(&g_am.ctrl_lock);
-      return am_res(OS_NOT_FOUND);
-    }
-
-  if (nxmutex_lock(&g_am.mount_lock) < 0)
-    {
-      (void)nxmutex_unlock(&g_am.ctrl_lock);
+      (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
       return am_res(OS_IO_ERROR);
     }
 
-  flags = spin_lock_irqsave(&g_am.ev_lock);
-  is_running = g_am.running;
-  matches = (g_am.port == port);
-  if (is_running && matches)
+  flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+  any_running = (g_am_head != NULL);
+  slot = am_find_slot_by_port_locked(port);
+  if (slot != NULL)
     {
-      g_am.suspended = false;
-      live_present = g_am.present;
+      slot->suspended = false;
+      live_present = slot->present;
     }
-  spin_unlock_irqrestore(&g_am.ev_lock, flags);
+  spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
 
-  if (!is_running)
+  if (!any_running)
     {
-      (void)nxmutex_unlock(&g_am.mount_lock);
-      (void)nxmutex_unlock(&g_am.ctrl_lock);
+      (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+      (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
       return OS_RESULT_OK;
     }
-  if (!matches)
+
+  if (slot == NULL)
     {
-      (void)nxmutex_unlock(&g_am.mount_lock);
-      (void)nxmutex_unlock(&g_am.ctrl_lock);
+      (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+      (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
       return am_res(OS_NOT_FOUND);
     }
 
   if (os_block_query_port_presence(port, &live_present).code == OS_OK)
     {
-      flags = spin_lock_irqsave(&g_am.ev_lock);
-      g_am.present = live_present;
-      spin_unlock_irqrestore(&g_am.ev_lock, flags);
+      flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+      slot->present = live_present;
+      spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
     }
 
   if (live_present)
     {
-      automount_try_mount_locked(false);
+      automount_try_mount_slot_locked(slot, false);
     }
 
-  (void)nxmutex_unlock(&g_am.mount_lock);
-  (void)nxmutex_unlock(&g_am.ctrl_lock);
+  (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+  (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
   return OS_RESULT_OK;
+}
+
+static os_result automount_get_info_port(os_block_port *port,
+                                         os_block_automount_info *out)
+{
+  block_automount_slot *slot;
+  irqstate_t flags;
+
+  if (port == NULL || out == NULL)
+    {
+      am_zero_info(out);
+      return am_res(OS_INVALID_ARGUMENT);
+    }
+
+  flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+  slot = am_find_slot_by_port_locked(port);
+  am_fill_info_locked(slot, out);
+  spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
+
+  return (slot != NULL) ? OS_RESULT_OK : am_res(OS_NOT_FOUND);
 }
 
 os_result os_block_automount_start(const os_block_alias *alias,
@@ -898,10 +1177,37 @@ os_result os_block_automount_start(const os_block_alias *alias,
   return automount_start_port(port, mount_point, fstype);
 }
 
+os_result os_block_automount_start_path(const char *path,
+                                        const char *mount_point,
+                                        const char *fstype)
+{
+  os_block_port *port = NULL;
+  os_result res;
+
+  if (up_interrupt_context())
+    {
+      return am_res(OS_INVALID_CONTEXT);
+    }
+  if (path == NULL ||
+      mount_point == NULL || mount_point[0] != '/' ||
+      fstype == NULL || fstype[0] == '\0')
+    {
+      return am_res(OS_INVALID_ARGUMENT);
+    }
+
+  res = os_block_resolve_port_by_path(path, &port);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  return automount_start_port(port, mount_point, fstype);
+}
+
 os_result os_block_automount_stop(void)
 {
+  block_automount_slot *detached;
   irqstate_t flags;
-  bool is_running;
 
   if (up_interrupt_context())
     {
@@ -913,39 +1219,106 @@ os_result os_block_automount_stop(void)
       return am_res(OS_NO_MEMORY);
     }
 
-  if (nxmutex_lock(&g_am.ctrl_lock) < 0)
+  if (nxmutex_lock(&g_am_mgr.ctrl_lock) < 0)
     {
       return am_res(OS_IO_ERROR);
     }
 
-  flags = spin_lock_irqsave(&g_am.ev_lock);
-  is_running = g_am.running;
-  if (is_running)
+  if (nxmutex_lock(&g_am_mgr.mount_lock) < 0)
     {
-      g_am.stop_req = true;
-    }
-  spin_unlock_irqrestore(&g_am.ev_lock, flags);
-
-  if (!is_running)
-    {
-      (void)nxmutex_unlock(&g_am.ctrl_lock);
-      return OS_RESULT_OK;
+      (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
+      return am_res(OS_IO_ERROR);
     }
 
-  (void)nxsem_post(&g_am.ev_sem);
-  (void)nxsem_wait_uninterruptible(&g_am.stopped_sem);
+  flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+  detached = g_am_head;
+  g_am_head = NULL;
+  g_am_mgr.slot_count = 0u;
+  spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
 
-#ifndef __NuttX__
-  if (g_am.thread_handle != NULL)
+  while (detached != NULL)
     {
-      (void)WaitForSingleObject(g_am.thread_handle, 2000u);
-      CloseHandle(g_am.thread_handle);
-      g_am.thread_handle = NULL;
-    }
+      block_automount_slot *slot = detached;
+      bool was_mounted;
+
+      detached = slot->next;
+      slot->next = NULL;
+
+      flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+      slot->running = false;
+      was_mounted = slot->mounted;
+      spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
+
+      (void)os_block_unwatch_media_port(slot->port, &slot->listener);
+
+      if (was_mounted)
+        {
+          int um_rc = automount_do_unmount_slot_locked(slot, true);
+#ifdef __NuttX__
+          syslog(LOG_NOTICE,
+                 "[SD-AUTO] Stopped (unmounted %s, rc=%d)\n",
+                 slot->mount_point,
+                 um_rc);
+#else
+          (void)um_rc;
 #endif
+        }
 
-  (void)nxmutex_unlock(&g_am.ctrl_lock);
+      am_free(slot);
+    }
+
+  (void)nxmutex_unlock(&g_am_mgr.mount_lock);
+
+  automount_stop_worker_locked();
+
+  (void)nxmutex_unlock(&g_am_mgr.ctrl_lock);
   return OS_RESULT_OK;
+}
+
+os_result os_block_automount_stop_alias(const os_block_alias *alias)
+{
+  os_block_port *port = NULL;
+  os_result res;
+
+  if (up_interrupt_context())
+    {
+      return am_res(OS_INVALID_CONTEXT);
+    }
+  if (alias == NULL || alias->name == NULL)
+    {
+      return am_res(OS_INVALID_ARGUMENT);
+    }
+
+  res = os_block_resolve_port_by_alias(alias, &port);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  return automount_stop_port(port);
+}
+
+os_result os_block_automount_stop_path(const char *path)
+{
+  os_block_port *port = NULL;
+  os_result res;
+
+  if (up_interrupt_context())
+    {
+      return am_res(OS_INVALID_CONTEXT);
+    }
+  if (path == NULL)
+    {
+      return am_res(OS_INVALID_ARGUMENT);
+    }
+
+  res = os_block_resolve_port_by_path(path, &port);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  return automount_stop_port(port);
 }
 
 os_result os_block_automount_suspend(const os_block_alias *alias, bool force)
@@ -1049,41 +1422,159 @@ os_result os_block_automount_get_info(os_block_automount_info *out)
       return am_res(OS_INVALID_ARGUMENT);
     }
 
-  flags = spin_lock_irqsave(&g_am.ev_lock);
-  out->running          = g_am.running;
-  out->present          = g_am.present;
-  out->mounted          = g_am.mounted;
-  out->suspended        = g_am.suspended;
-  out->insert_count     = g_am.insert_count;
-  out->remove_count     = g_am.remove_count;
-  out->mount_ok_count   = g_am.mount_ok_count;
-  out->mount_fail_count = g_am.mount_fail_count;
-  out->last_mount_errno = g_am.last_mount_errno;
-  out->dev_path         = g_am.running ? g_am.dev_path : "";
-  out->mount_point      = g_am.running ? g_am.mount_point : "";
-  spin_unlock_irqrestore(&g_am.ev_lock, flags);
+  flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+  am_fill_info_locked(g_am_head, out);
+  spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
 
   return OS_RESULT_OK;
 }
 
+os_result os_block_automount_get_info_alias(const os_block_alias *alias,
+                                            os_block_automount_info *out)
+{
+  os_block_port *port = NULL;
+  os_result res;
+
+  if (out == NULL)
+    {
+      return am_res(OS_INVALID_ARGUMENT);
+    }
+  am_zero_info(out);
+
+  if (alias == NULL || alias->name == NULL)
+    {
+      return am_res(OS_INVALID_ARGUMENT);
+    }
+
+  res = os_block_resolve_port_by_alias(alias, &port);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  return automount_get_info_port(port, out);
+}
+
+os_result os_block_automount_get_info_path(const char *path,
+                                           os_block_automount_info *out)
+{
+  os_block_port *port = NULL;
+  os_result res;
+
+  if (out == NULL)
+    {
+      return am_res(OS_INVALID_ARGUMENT);
+    }
+  am_zero_info(out);
+
+  if (path == NULL)
+    {
+      return am_res(OS_INVALID_ARGUMENT);
+    }
+
+  res = os_block_resolve_port_by_path(path, &port);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  return automount_get_info_port(port, out);
+}
+
+uint32_t os_block_automount_count(void)
+{
+  irqstate_t flags;
+  uint32_t count;
+
+  flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+  count = g_am_mgr.slot_count;
+  spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
+  return count;
+}
+
+os_result os_block_automount_get_info_at(uint32_t index,
+                                         os_block_automount_info *out)
+{
+  block_automount_slot *cur;
+  irqstate_t flags;
+  uint32_t i = 0u;
+
+  if (out == NULL)
+    {
+      return am_res(OS_INVALID_ARGUMENT);
+    }
+
+  flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+  cur = g_am_head;
+  while (cur != NULL && i < index)
+    {
+      cur = cur->next;
+      i++;
+    }
+  am_fill_info_locked(cur, out);
+  spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
+
+  return (cur != NULL) ? OS_RESULT_OK : am_res(OS_NOT_FOUND);
+}
+
+uint32_t os_block_automount_worker_spawn_count(void)
+{
+  irqstate_t flags;
+  uint32_t count;
+
+  flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+  count = g_am_mgr.worker_spawn_count;
+  spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
+  return count;
+}
+
 void os_block_automount_boot(void)
 {
-  os_block_port *port = os_block_find_automount_port();
+  uint32_t count = os_block_count_automount_ports();
+  uint32_t i;
 
   /* Zero runtime footprint when the active DTB has no removable VFS block port:
    * no kthread, no mount point, and no syslog noise.
    */
-  if (port == NULL)
+  if (count == 0u)
     {
       return;
     }
 
-  (void)automount_start_port(port, "/mnt/sd", "vfat");
+  if (count == 1u)
+    {
+      os_block_port *port = os_block_get_automount_port_at(0u);
+      if (port != NULL)
+        {
+          (void)automount_start_port(port, "/mnt/sd", "vfat");
+        }
+      return;
+    }
+
+  for (i = 0u; i < count; i++)
+    {
+      os_block_port *port = os_block_get_automount_port_at(i);
+      char mp[OS_BLOCK_AM_PATH_CAP];
+
+      if (port == NULL)
+        {
+          continue;
+        }
+
+      snprintf(mp, sizeof(mp), "/mnt/sd%u", (unsigned)i);
+      (void)automount_start_port(port, mp, "vfat");
+    }
 }
 
 void os_block_automount_reset(void)
 {
+  irqstate_t flags;
+
   (void)os_block_automount_stop();
+
+  flags = spin_lock_irqsave(&g_am_mgr.ev_lock);
+  g_am_mgr.worker_spawn_count = 0u;
+  spin_unlock_irqrestore(&g_am_mgr.ev_lock, flags);
 }
 
 #else /* !(__NuttX__ || OS_BLOCK_AUTOMOUNT_HOST_TEST) || !CONFIG_OS_BLOCK_AUTOMOUNT || CONFIG_DISABLE_MOUNTPOINT */
@@ -1098,8 +1589,30 @@ os_result os_block_automount_start(const os_block_alias *alias,
   return am_res(OS_UNSUPPORTED);
 }
 
+os_result os_block_automount_start_path(const char *path,
+                                        const char *mount_point,
+                                        const char *fstype)
+{
+  (void)path;
+  (void)mount_point;
+  (void)fstype;
+  return am_res(OS_UNSUPPORTED);
+}
+
 os_result os_block_automount_stop(void)
 {
+  return am_res(OS_UNSUPPORTED);
+}
+
+os_result os_block_automount_stop_alias(const os_block_alias *alias)
+{
+  (void)alias;
+  return am_res(OS_UNSUPPORTED);
+}
+
+os_result os_block_automount_stop_path(const char *path)
+{
+  (void)path;
   return am_res(OS_UNSUPPORTED);
 }
 
@@ -1131,21 +1644,42 @@ os_result os_block_automount_resume_path(const char *path)
 
 os_result os_block_automount_get_info(os_block_automount_info *out)
 {
-  if (out != NULL)
-    {
-      out->running          = false;
-      out->present          = false;
-      out->mounted          = false;
-      out->suspended        = false;
-      out->insert_count     = 0u;
-      out->remove_count     = 0u;
-      out->mount_ok_count   = 0u;
-      out->mount_fail_count = 0u;
-      out->last_mount_errno = 0;
-      out->dev_path         = "";
-      out->mount_point      = "";
-    }
+  am_zero_info(out);
   return am_res(OS_UNSUPPORTED);
+}
+
+os_result os_block_automount_get_info_alias(const os_block_alias *alias,
+                                            os_block_automount_info *out)
+{
+  (void)alias;
+  am_zero_info(out);
+  return am_res(OS_UNSUPPORTED);
+}
+
+os_result os_block_automount_get_info_path(const char *path,
+                                           os_block_automount_info *out)
+{
+  (void)path;
+  am_zero_info(out);
+  return am_res(OS_UNSUPPORTED);
+}
+
+uint32_t os_block_automount_count(void)
+{
+  return 0u;
+}
+
+os_result os_block_automount_get_info_at(uint32_t index,
+                                         os_block_automount_info *out)
+{
+  (void)index;
+  am_zero_info(out);
+  return am_res(OS_UNSUPPORTED);
+}
+
+uint32_t os_block_automount_worker_spawn_count(void)
+{
+  return 0u;
 }
 
 void os_block_automount_boot(void)

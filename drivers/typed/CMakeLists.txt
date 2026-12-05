@@ -12,8 +12,32 @@ if(CONFIG_TYPED_DRIVER_FRAMEWORK)
     list(APPEND SRCS uart/uart.c)
   endif()
 
+  if(CONFIG_OS_GPIO)
+    list(APPEND SRCS gpio/gpio.c)
+  endif()
+
+  if(CONFIG_OS_PWM)
+    list(APPEND SRCS pwm/pwm.c)
+  endif()
+
+  if(CONFIG_OS_ADC)
+    list(APPEND SRCS adc/adc.c)
+  endif()
+
+  if(CONFIG_OS_ADC_STREAM)
+    list(APPEND SRCS adc/adc_stream.c)
+  endif()
+
   if(CONFIG_OS_SPI)
     list(APPEND SRCS spi/spi.c)
+  endif()
+
+  if(CONFIG_OS_I2C)
+    list(APPEND SRCS i2c/i2c.c)
+  endif()
+
+  if(CONFIG_OS_CAN)
+    list(APPEND SRCS can/can.c)
   endif()
 
   if(CONFIG_OS_MTD)
@@ -49,8 +73,16 @@ if(CONFIG_TYPED_DRIVER_FRAMEWORK)
     list(APPEND SRCS usb/usb_msc.c)
   endif()
 
+  if(CONFIG_OS_USB_NET OR CONFIG_OS_ETH)
+    list(APPEND SRCS net/netdev_bridge.c)
+  endif()
+
   if(CONFIG_OS_USB_NET)
-    list(APPEND SRCS usb/usb_net.c usb/usb_net_netdev.c)
+    list(APPEND SRCS usb/usb_net.c)
+  endif()
+
+  if(CONFIG_OS_ETH)
+    list(APPEND SRCS net/eth.c)
   endif()
 
   if((CONFIG_OS_UART AND CONFIG_OS_CONSOLE) OR CONFIG_DEV_CONSOLE)

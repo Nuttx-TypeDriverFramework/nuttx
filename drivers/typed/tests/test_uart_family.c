@@ -521,8 +521,8 @@ static os_result dummy_probe(const os_device_desc *d, const uint8_t *c)
          (os_result){ OS_INVALID_ARGUMENT, OS_DOMAIN_UART, 0u, 0u };
 }
 
-static const os_driver g_dummy_drv = { "dummy_uart", dummy_probe, 0u, 1u };
-static const os_driver_entry g_drv_entries[1] = { { "test,uart", &g_dummy_drv, NULL, 0u } };
+static const os_driver g_dummy_drv = { "dummy_uart", dummy_probe, 0u, 1u, 0u, 0u };
+static const os_driver_entry g_drv_entries[1] = { { "test,uart", &g_dummy_drv, NULL, 0u, 0u, 0u, 0u } };
 static const os_family_entry g_fam_entries[1] =
 {
   { OS_FAMILY_UART, 0u, 1u, NULL, 0u, (uint8_t *)g_uart_devs, sizeof(os_uart_dev), 2u }
@@ -766,7 +766,7 @@ static int test_dma_ioc_single_ring_and_split_ops(void)
 {
   const os_uart_alias k_debug_alias = { "debug", false };
   os_memory_window wins[4];
-  os_dma_bounce_pool pool;
+  os_dma_heap_desc heap;
   os_memory_topology topo;
   os_uart u = { 0u };
   os_uart_rx_info info;
@@ -823,12 +823,15 @@ static int test_dma_ioc_single_ring_and_split_ops(void)
     .cache_line_bytes = 0u
   };
 
-  pool = (os_dma_bounce_pool)
+  heap = (os_dma_heap_desc)
   {
-    .buffer = g_sim_wb_cpu + SIM_BOUNCE_OFF,
-    .block_bytes = 128u,
-    .block_count = 4u,
-    .master_mask = UINT64_C(1) << SIM_MASTER_DMA1
+    .name = "axi_dma_heap",
+    .cpu_base = (uintptr_t)(g_sim_wb_cpu + SIM_BOUNCE_OFF),
+    .dma_base = 0u,
+    .size = 160u, /* 32B hdr + 128B usable -> tests 4-chunk streaming (128+128+128+16) */
+    .master_mask = UINT64_C(1) << SIM_MASTER_DMA1,
+    .preference = 0u,
+    .use_krn_heap = false
   };
 
   topo = (os_memory_topology)
@@ -836,8 +839,8 @@ static int test_dma_ioc_single_ring_and_split_ops(void)
     .windows = wins,
     .window_count = 4u,
     .cache_ops = &g_sim_uart_cache_ops,
-    .bounce_pools = &pool,
-    .bounce_pool_count = 1u
+    .heaps = &heap,
+    .heap_count = 1u
   };
 
   os_dma_reset();

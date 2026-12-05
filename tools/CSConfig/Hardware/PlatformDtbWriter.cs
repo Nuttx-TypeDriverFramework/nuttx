@@ -59,6 +59,10 @@ public static class PlatformDtbWriter
         if (firmwareFingerprint.Length != FingerprintSize)
             throw new ArgumentException($"Firmware fingerprint must be exactly {FingerprintSize} bytes.", nameof(firmwareFingerprint));
 
+        var compileCtx = new ValidationContext();
+        platform.Chip.CompileBoardDevices(platform, compileCtx);
+        compileCtx.ThrowIfErrors();
+
         SourceRef boardSrc = platform.Source ?? new SourceRef(platform.BoardName, "BoardDefinition");
         SourceRef aliasSrc = new(boardSrc.File, nameof(BoardDefinition.Aliases));
         SourceRef chosenSrc = platform.Chosen.Source ?? new SourceRef(boardSrc.File, nameof(BoardDefinition.Chosen));
@@ -125,18 +129,25 @@ public static class PlatformDtbWriter
 
         if (platform.MemoryWindows.Count > 0)
         {
+            const uint validAccessMask = (uint)MemoryAccess.ReadWriteExecute;
             dtb.BeginNode("memory-windows");
             dtb.PropertyU32("count", checked((uint)platform.MemoryWindows.Count));
             for (int i = 0; i < platform.MemoryWindows.Count; i++)
             {
                 var w = platform.MemoryWindows[i];
+                uint accessBits = (uint)w.Access;
+                if (w.Access == MemoryAccess.None || (accessBits & ~validAccessMask) != 0u)
+                {
+                    throw new InvalidDataException(
+                        $"{boardSrc.File}:{nameof(IPlatform.MemoryWindows)} OSCFG_DMA_DOMAIN: Memory window '{w.Name}' has invalid MemoryAccess flags (0x{accessBits:X}).");
+                }
                 dtb.BeginNode("item-" + i.ToString(CultureInfo.InvariantCulture));
                 dtb.PropertyString("name", w.Name);
                 dtb.PropertyU64("cpu-base", w.CpuBase);
                 dtb.PropertyU64("dma-base", w.DmaBase);
                 dtb.PropertyU64("size", w.Size);
                 dtb.PropertyU64("master-mask", w.MasterMask);
-                dtb.PropertyU32("access", (uint)w.Access);
+                dtb.PropertyU32("access", accessBits);
                 dtb.PropertyU32("cache-policy", (uint)w.CachePolicy);
                 dtb.PropertyU32("cache-line-bytes", w.CacheLineBytes);
                 dtb.EndNode();
@@ -548,7 +559,18 @@ public static class PlatformDtbWriter
 
             case CArray arr:
                 if (arr.Items.Count == 0)
+                {
+                    if (IsScalarArrayElementTypeName(arr.Element.Name))
+                    {
+                        dtb.PropertyEmpty(propName);
+                        break;
+                    }
                     throw new InvalidDataException($"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: Empty CArray for property '{name}' is forbidden in ISO C11.");
+                }
+                if (TryEmitScalarCellArray(dtb, propName, name, arr, ownerSource))
+                {
+                    break;
+                }
                 dtb.BeginNode(propName);
                 dtb.PropertyU32("count", checked((uint)arr.Items.Count));
                 for (int i = 0; i < arr.Items.Count; i++)
@@ -585,6 +607,104 @@ public static class PlatformDtbWriter
 
     private static bool Is64Bit(CIntKind kind) =>
         kind is CIntKind.U64 or CIntKind.I64 or CIntKind.Hex64 or CIntKind.Size or CIntKind.UIntPtr;
+
+    private static bool IsScalarArrayElementTypeName(string? cTypeName) => cTypeName?.Trim() switch
+    {
+        "uint8_t" or "int8_t" or "uint16_t" or "int16_t"
+            or "uint32_t" or "int32_t" or "uint64_t" or "int64_t"
+            or "bool" or "size_t" or "uintptr_t" => true,
+        _ => false
+    };
+
+    private static bool TryExtractScalarItem(
+        CValue item,
+        string propName,
+        SourceRef ownerSource,
+        out ulong value,
+        out bool is64Bit)
+    {
+        switch (item)
+        {
+            case CInt ci:
+                ValidateCIntRange(ci.Value, ci.Kind, ownerSource);
+                value = ci.Value;
+                is64Bit = Is64Bit(ci.Kind);
+                return true;
+
+            case CBool cb:
+                value = cb.Value ? 1UL : 0UL;
+                is64Bit = false;
+                return true;
+
+            case CIdent id when id.NumericValue is ulong num:
+                if (!IsValidCIdentifier(id.Name))
+                    throw new InvalidDataException($"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: Invalid C identifier '{id.Name}' for property '{propName}'.");
+                ValidateCIntRange(num, id.NumericKind, ownerSource);
+                value = num;
+                is64Bit = Is64Bit(id.NumericKind);
+                return true;
+
+            default:
+                value = 0UL;
+                is64Bit = false;
+                return false;
+        }
+    }
+
+    private static bool TryEmitScalarCellArray(
+        DtbWriter dtb,
+        string propName,
+        string originalName,
+        CArray arr,
+        SourceRef ownerSource)
+    {
+        if (!TryExtractScalarItem(arr.Items[0], originalName, ownerSource, out ulong firstVal, out bool firstIs64))
+            return false;
+
+        int count = arr.Items.Count;
+        if (firstIs64)
+        {
+            byte[] buf = new byte[checked(count * 8)];
+            BinaryPrimitives.WriteUInt64BigEndian(buf.AsSpan(0, 8), firstVal);
+            for (int i = 1; i < count; i++)
+            {
+                if (!TryExtractScalarItem(arr.Items[i], originalName, ownerSource, out ulong val, out bool is64))
+                {
+                    throw new InvalidDataException(
+                        $"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: CArray '{originalName}' mixes scalar and non-scalar elements.");
+                }
+                if (!is64)
+                {
+                    throw new InvalidDataException(
+                        $"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: CArray '{originalName}' mixes 64-bit and 32-bit scalar elements.");
+                }
+                BinaryPrimitives.WriteUInt64BigEndian(buf.AsSpan(i * 8, 8), val);
+            }
+            dtb.Property(propName, buf);
+            return true;
+        }
+        else
+        {
+            uint[] cells = new uint[count];
+            cells[0] = unchecked((uint)firstVal);
+            for (int i = 1; i < count; i++)
+            {
+                if (!TryExtractScalarItem(arr.Items[i], originalName, ownerSource, out ulong val, out bool is64))
+                {
+                    throw new InvalidDataException(
+                        $"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: CArray '{originalName}' mixes scalar and non-scalar elements.");
+                }
+                if (is64)
+                {
+                    throw new InvalidDataException(
+                        $"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: CArray '{originalName}' mixes 32-bit and 64-bit scalar elements.");
+                }
+                cells[i] = unchecked((uint)val);
+            }
+            dtb.PropertyCells(propName, cells);
+            return true;
+        }
+    }
 
     private static void ValidateCIntRange(ulong val, CIntKind kind, SourceRef ownerSource)
     {

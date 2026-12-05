@@ -23,10 +23,11 @@ var chip = STM32H723ZGT6.Chip;
 TestFmcClockSourcesAndPll2Relaxation(chip);
 TestValid16BitBank1AndCodegen(chip, nuttxRoot);
 TestRealIcsBoardAndDerivedBoardB(repoRoot, nuttxRoot);
-TestWriteProtectionReadOnlyWindowAndHeapGuard(chip);
+TestPureHardwareWindowPermissionsAndZeroHeapPolicy(chip);
 TestDualBankParentTopologyAndConsistency(chip);
 TestHeavyMainBoardAlsoSupportWithSdramDerivedBoard(chip);
 TestStandaloneNoneFamilyOnlyBoard(chip);
+TestDriverCapacityForNoneFamily(chip);
 TestNegativeValidationGates(chip);
 
 Console.WriteLine("All H723FmcSdramChecks passed.");
@@ -110,8 +111,7 @@ static Stm32H7FmcSdramNode CreateIcsV13Sdram(
     uint refreshPeriodMs = 64,
     ushort? refreshCount = null,
     bool writeProtection = false,
-    bool allowExecute = false,
-    bool addToHeap = true)
+    bool allowExecute = false)
 {
     ChipPin[] fullAddr =
     [
@@ -155,8 +155,7 @@ static Stm32H7FmcSdramNode CreateIcsV13Sdram(
         autoRefreshNum: 8,
         cachePolicy: CachePolicy.WriteBack,
         writeProtection: writeProtection,
-        allowExecute: allowExecute,
-        addToHeap: addToHeap);
+        allowExecute: allowExecute);
 }
 
 static void TestFmcClockSourcesAndPll2Relaxation(PartSelection chip)
@@ -232,9 +231,9 @@ static void TestValid16BitBank1AndCodegen(PartSelection chip, string nuttxRoot)
     Assert(sdram.SizeBytes == 32UL * 1024UL * 1024UL, $"sdram0 SizeBytes expected 32 MB, got {sdram.SizeBytes}.");
     Assert(sdram.EffectiveRefreshCount == 761, $"sdram0 refresh_count expected 761, got {sdram.EffectiveRefreshCount}.");
 
-    // Verify HwConfig 24 fields exact names & values
+    // Verify HwConfig 23 pure-hardware fields (zero heap policy fields!)
     var hwCfg = (CStruct)sdram.HwConfig;
-    Assert(hwCfg.Fields.Count == 24, $"stm32h7_fmc_sdram_hw_config expected 24 fields, got {hwCfg.Fields.Count}.");
+    Assert(hwCfg.Fields.Count == 23, $"stm32h7_fmc_sdram_hw_config expected 23 pure-hardware fields, got {hwCfg.Fields.Count}.");
     Assert(((CInt)hwCfg.Fields.Single(f => f.Name == "cpu_base").Value).Value == 0xC0000000UL, "cpu_base mismatch.");
     Assert(((CInt)hwCfg.Fields.Single(f => f.Name == "size_bytes").Value).Value == 32UL * 1024UL * 1024UL, "size_bytes mismatch.");
     Assert(((CInt)hwCfg.Fields.Single(f => f.Name == "refresh_count").Value).Value == 761UL, "refresh_count mismatch.");
@@ -243,46 +242,39 @@ static void TestValid16BitBank1AndCodegen(PartSelection chip, string nuttxRoot)
     Assert(((CBool)hwCfg.Fields.Single(f => f.Name == "read_burst").Value).Value, "read_burst mismatch.");
     Assert(!((CBool)hwCfg.Fields.Single(f => f.Name == "write_protection").Value).Value, "write_protection mismatch.");
     Assert(!((CBool)hwCfg.Fields.Single(f => f.Name == "allow_execute").Value).Value, "allow_execute mismatch.");
-    Assert(((CBool)hwCfg.Fields.Single(f => f.Name == "add_to_heap").Value).Value, "add_to_heap mismatch.");
+    Assert(!hwCfg.Fields.Any(f => f.Name.StartsWith("heap_", StringComparison.Ordinal)),
+        "Pure-hardware sdram0 HwConfig must contain zero heap_* policy fields.");
 
-    // Verify resources: 1 RCC + 3 GPIO chunks (each <= 16 entries, total 39 pins)
+    // Verify resources: 1 RCC + 1 unified GPIO resource (39 packed pin specs in one standard FDT cell array)
     var resources = sdram.Resources.ToArray();
     var rccUses = resources.Where(r => ReferenceEquals(r.Provider, Stm32H7Providers.Rcc)).ToArray();
     var gpioUses = resources.Where(r => ReferenceEquals(r.Provider, Stm32H7Providers.Gpio)).ToArray();
     Assert(rccUses.Length == 1, $"Expected 1 RCC resource, got {rccUses.Length}.");
-    Assert(gpioUses.Length == 3, $"Expected 3 GPIO resource chunks (<=16 pins each), got {gpioUses.Length}.");
+    Assert(gpioUses.Length == 1, $"Expected 1 unified GPIO resource (<=64 pins), got {gpioUses.Length}.");
 
-    var allPinEntries = new List<CStruct>();
-    foreach (var g in gpioUses)
-    {
-        var gCfg = (CStruct)g.Config;
-        var entries = ((CArray)gCfg.Fields.Single(f => f.Name == "entries").Value).Items.Cast<CStruct>().ToArray();
-        Assert(entries.Length is > 0 and <= 16, $"GPIO chunk size {entries.Length} exceeds GpioSchema limit 16.");
-        allPinEntries.AddRange(entries);
-    }
-    Assert(allPinEntries.Count == 39, $"Expected 39 total 16-bit SDRAM pins, got {allPinEntries.Count}.");
+    var gCfg = (CStruct)gpioUses[0].Config;
+    var allPinSpecs = ((CArray)gCfg.Fields.Single(f => f.Name == "pins").Value).Items
+        .Select(x => (uint)((CInt)x).Value)
+        .ToList();
+    Assert(allPinSpecs.Count == 39, $"Expected 39 total 16-bit SDRAM pins, got {allPinSpecs.Count}.");
+    Assert(((CInt)gCfg.Fields.Single(f => f.Name == "pin_count").Value).Value == 39UL,
+        "SDRAM GPIO resource pin_count must be 39.");
 
     // Verify PA4/PA5 (AF12, analog_switch=false) and PC2_C/PC3_C (AF12, analog_switch=true)
-    static CStruct FindPin(List<CStruct> entries, uint portIndex, string pinMaskMacro) =>
-        entries.Single(e =>
-            ((CInt)e.Fields.Single(f => f.Name == "port_index").Value).Value == portIndex &&
-            ((CIdent)e.Fields.Single(f => f.Name == "pin_mask").Value).Name == pinMaskMacro);
+    static uint FindPin(List<uint> specs, uint portIndex, uint line) =>
+        specs.Single(s => Stm32H7PinSpec.PortIndex(s) == portIndex && Stm32H7PinSpec.Line(s) == line);
 
-    var pa4 = FindPin(allPinEntries, 0, "GPIO_PIN_4");
-    var pa5 = FindPin(allPinEntries, 0, "GPIO_PIN_5");
-    var pc2c = FindPin(allPinEntries, 2, "GPIO_PIN_2");
-    var pc3c = FindPin(allPinEntries, 2, "GPIO_PIN_3");
-    Assert(((CInt)pa4.Fields.Single(f => f.Name == "alternate").Value).Value == 12UL &&
-           !((CBool)pa4.Fields.Single(f => f.Name == "analog_switch").Value).Value,
+    uint pa4 = FindPin(allPinSpecs, 0, 4);
+    uint pa5 = FindPin(allPinSpecs, 0, 5);
+    uint pc2c = FindPin(allPinSpecs, 2, 2);
+    uint pc3c = FindPin(allPinSpecs, 2, 3);
+    Assert(Stm32H7PinSpec.Alternate(pa4) == 12u && !Stm32H7PinSpec.AnalogSwitch(pa4),
         "PA4 (FMC_D8) must be AF12 with analog_switch=false.");
-    Assert(((CInt)pa5.Fields.Single(f => f.Name == "alternate").Value).Value == 12UL &&
-           !((CBool)pa5.Fields.Single(f => f.Name == "analog_switch").Value).Value,
+    Assert(Stm32H7PinSpec.Alternate(pa5) == 12u && !Stm32H7PinSpec.AnalogSwitch(pa5),
         "PA5 (FMC_D9) must be AF12 with analog_switch=false.");
-    Assert(((CInt)pc2c.Fields.Single(f => f.Name == "alternate").Value).Value == 12UL &&
-           ((CBool)pc2c.Fields.Single(f => f.Name == "analog_switch").Value).Value,
+    Assert(Stm32H7PinSpec.Alternate(pc2c) == 12u && Stm32H7PinSpec.AnalogSwitch(pc2c),
         "PC2_C (FMC_SDNE0) must be AF12 with analog_switch=true.");
-    Assert(((CInt)pc3c.Fields.Single(f => f.Name == "alternate").Value).Value == 12UL &&
-           ((CBool)pc3c.Fields.Single(f => f.Name == "analog_switch").Value).Value,
+    Assert(Stm32H7PinSpec.Alternate(pc3c) == 12u && Stm32H7PinSpec.AnalogSwitch(pc3c),
         "PC3_C (FMC_SDCKE0) must be AF12 with analog_switch=true.");
 
     // Verify automatically contributed FMC_SDRAM1 memory window & master mask
@@ -303,6 +295,11 @@ static void TestValid16BitBank1AndCodegen(PartSelection chip, string nuttxRoot)
     // Verify typed_firmware.c skips OS_FAMILY_NONE in g_os_families (no sizeof(void)) and emits driver + _Static_asserts
     byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
     byte[] dtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
+    using (var dtbDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(dtb)))
+    {
+        Assert(!dtbDoc.RootElement.GetProperty("root").GetProperty("nodes").TryGetProperty("memory-heaps", out _),
+            "Pure-hardware SDRAM DTB must contain zero /memory-heaps nodes.");
+    }
     string fwC = TypedFirmwareEmitter.Emit(profile, dtb, fp);
     Assert(!fwC.Contains("sizeof(void)", StringComparison.Ordinal) &&
            !fwC.Contains("_Alignof(void)", StringComparison.Ordinal) &&
@@ -313,8 +310,11 @@ static void TestValid16BitBank1AndCodegen(PartSelection chip, string nuttxRoot)
            fwC.Contains("STM32H7_FMC_CLK_PLL2R", StringComparison.Ordinal) &&
            fwC.Contains("LL_AHB3_GRP1_PERIPH_FMC", StringComparison.Ordinal) &&
            fwC.Contains("RCC_PERIPHCLK_FMC", StringComparison.Ordinal) &&
-           fwC.Contains("OS_CACHE_POLICY_WRITE_BACK", StringComparison.Ordinal),
-        "typed_firmware.c missing FMC SDRAM driver, clock source, or HAL constant checks.");
+           fwC.Contains("OS_CACHE_POLICY_WRITE_BACK", StringComparison.Ordinal) &&
+           fwC.Contains("g_os_onchip_heaps", StringComparison.Ordinal) &&
+           !fwC.Contains("STM32H7_SDRAM_HEAP_", StringComparison.Ordinal) &&
+           !fwC.Contains("g_os_memory_heaps", StringComparison.Ordinal),
+        "typed_firmware.c missing FMC SDRAM driver / g_os_onchip_heaps or contains deprecated heap symbols.");
 
     // Verify CSConfig promptless symbol STM32H7_FMC_SDRAM=y (read-only) when present
     var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile);
@@ -339,8 +339,10 @@ static void TestRealIcsBoardAndDerivedBoardB(string repoRoot, string nuttxRoot)
 
     var sdram0 = profile.MainPlatform.Devices.OfType<Stm32H7FmcSdramNode>().Single(d => d.Name == "sdram0");
     Assert(sdram0.ReadPipeDelay == 1, $"ics-stm32h723zg sdram0 ReadPipeDelay must be 1 for 100 MHz margin, got {sdram0.ReadPipeDelay}.");
-    Assert(profile.MainPlatform.MemoryWindows.Any(w => w.Name == "FMC_SDRAM1"),
-        "ics-stm32h723zg main board must include FMC_SDRAM1 memory window.");
+    Assert(sdram0.AllowExecute, "ics-stm32h723zg sdram0 must enable allowExecute=true for Path B NativeAOT.");
+    var sdram0Win = profile.MainPlatform.MemoryWindows.Single(w => w.Name == "FMC_SDRAM1");
+    Assert(sdram0Win.Access == MemoryAccess.ReadWriteExecute && sdram0Win.Size == 32UL * 1024UL * 1024UL,
+        "ics-stm32h723zg main board FMC_SDRAM1 must be 32 MB ReadWriteExecute.");
     Assert(!profile.MainPlatform.MemoryWindows.Any(w => w.Name == "FMC_SDRAM2"),
         "ics-stm32h723zg main board must not include DNP FMC_SDRAM2 memory window.");
 
@@ -349,8 +351,8 @@ static void TestRealIcsBoardAndDerivedBoardB(string repoRoot, string nuttxRoot)
         "derived board_b must not declare sdram0.");
     Assert(!boardB.Platform.MemoryWindows.Any(w => w.Name == "FMC_SDRAM1" || w.Name == "FMC_SDRAM2"),
         "derived board_b must not contain FMC_SDRAM1 or FMC_SDRAM2 in its MemoryWindows.");
-    Assert(boardB.Platform.MemoryWindows.Any(w => w.Name == "OCTOSPI1"),
-        "derived board_b must still inherit OCTOSPI1 from ExternalMemoryWindows.");
+    Assert(!boardB.Platform.MemoryWindows.Any(w => w.Name == "OCTOSPI1"),
+        "derived board_b must not contain OCTOSPI1 (contributed strictly by ospi0 via IMemoryWindowContributor).");
 
     byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
     byte[] boardBDtb = PlatformDtbWriter.Write(boardB.Platform, fp);
@@ -359,29 +361,22 @@ static void TestRealIcsBoardAndDerivedBoardB(string repoRoot, string nuttxRoot)
         .GetProperty("nodes").EnumerateObject()
         .Select(p => p.Value.GetProperty("properties").GetProperty("name").GetProperty("value").GetString())
         .ToHashSet(StringComparer.Ordinal);
-    Assert(!bWins.Contains("FMC_SDRAM1") && bWins.Contains("OCTOSPI1"),
-        "board_b.dtb /memory-windows must exclude FMC_SDRAM1 and retain OCTOSPI1.");
+    Assert(!bWins.Contains("FMC_SDRAM1") && !bWins.Contains("OCTOSPI1"),
+        "board_b.dtb /memory-windows must exclude both FMC_SDRAM1 and OCTOSPI1.");
 
     string baseDefconfig = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs", "nsh", "defconfig");
     var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, defconfig: baseDefconfig);
     Assert(cfg.Find("STM32H7_FMC_SDRAM").Value == "y", "ics-stm32h723zg:nsh must derive STM32H7_FMC_SDRAM=y.");
 }
 
-static void TestWriteProtectionReadOnlyWindowAndHeapGuard(PartSelection chip)
+static void TestPureHardwareWindowPermissionsAndZeroHeapPolicy(PartSelection chip)
 {
     var clk = Stm32H7Clock.From(MakeClockPlan(FmcClockSource.Pll2R, SdmmcClockSource.None));
 
-    // Negative: WriteProtection=true + AddToHeap=true must be rejected at Host build time ([ARCH-P1-1])
-    ExpectProfileError("WriteProtection && AddToHeap", new FmcTestBoard(chip, clk, () =>
-    [
-        CreateIcsV13Sdram(chip, clk, writeProtection: true, addToHeap: true),
-        Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
-    ]), "WriteProtection");
-
-    // Positive: WriteProtection=true + AddToHeap=false + AllowExecute=false -> MemoryAccess.Read (no Write bit!)
+    // 1. Positive: WriteProtection=true + AllowExecute=false -> MemoryAccess.Read (no Write bit!)
     var roBoard = new FmcTestBoard(chip, clk, () =>
     [
-        CreateIcsV13Sdram(chip, clk, writeProtection: true, allowExecute: false, addToHeap: false),
+        CreateIcsV13Sdram(chip, clk, writeProtection: true, allowExecute: false),
         Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
     ]);
     var roProfile = HardwareProfile.From(roBoard, mainSourceFile: "board.cs");
@@ -390,10 +385,10 @@ static void TestWriteProtectionReadOnlyWindowAndHeapGuard(PartSelection chip)
     Assert(roWin.Access == MemoryAccess.Read && (roWin.Access & MemoryAccess.Write) == 0,
         $"Write-protected non-exec SDRAM window must be MemoryAccess.Read, got {roWin.Access}.");
 
-    // Positive: WriteProtection=true + AddToHeap=false + AllowExecute=true -> MemoryAccess.ReadExecute (no Write bit!)
+    // 2. Positive: WriteProtection=true + AllowExecute=true -> MemoryAccess.ReadExecute (no Write bit!)
     var rxBoard = new FmcTestBoard(chip, clk, () =>
     [
-        CreateIcsV13Sdram(chip, clk, writeProtection: true, allowExecute: true, addToHeap: false),
+        CreateIcsV13Sdram(chip, clk, writeProtection: true, allowExecute: true),
         Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
     ]);
     var rxProfile = HardwareProfile.From(rxBoard, mainSourceFile: "board.cs");
@@ -401,6 +396,35 @@ static void TestWriteProtectionReadOnlyWindowAndHeapGuard(PartSelection chip)
     var rxWin = rxProfile.MainPlatform.MemoryWindows.Single(w => w.Name == "FMC_SDRAM1");
     Assert(rxWin.Access == MemoryAccess.ReadExecute && (rxWin.Access & MemoryAccess.Write) == 0,
         $"Write-protected exec SDRAM window must be MemoryAccess.ReadExecute, got {rxWin.Access}.");
+
+    // 3. Positive: WriteProtection=false + AllowExecute=true -> full 32 MB ReadWriteExecute, DTB has zero /memory-heaps & zero heap_* hw-config fields
+    var rwxBoard = new FmcTestBoard(chip, clk, () =>
+    [
+        CreateIcsV13Sdram(chip, clk, writeProtection: false, allowExecute: true),
+        Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+    ]);
+    var rwxProfile = HardwareProfile.From(rwxBoard, mainSourceFile: "board.cs");
+    rwxProfile.Validate();
+    var rwxWin = rwxProfile.MainPlatform.MemoryWindows.Single(w => w.Name == "FMC_SDRAM1");
+    Assert(rwxWin.CpuBase == 0xC000_0000UL &&
+           rwxWin.Size == 32UL * 1024UL * 1024UL &&
+           rwxWin.Access == MemoryAccess.ReadWriteExecute,
+        "Executable RW SDRAM window FMC_SDRAM1 must be full 32 MB ReadWriteExecute.");
+
+    byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(rwxProfile);
+    byte[] dtb = PlatformDtbWriter.Write(rwxProfile.MainPlatform, fp);
+    using var doc = JsonDocument.Parse(FdtDecoder.DecodeToJson(dtb));
+    var rootNodes = doc.RootElement.GetProperty("root").GetProperty("nodes");
+    Assert(!rootNodes.TryGetProperty("memory-heaps", out _),
+        "DTB must never emit /memory-heaps.");
+    var hwProps = rootNodes.GetProperty("devices").GetProperty("nodes").GetProperty("sdram0")
+        .GetProperty("nodes").GetProperty("hw-config").GetProperty("properties");
+    Assert(hwProps.GetProperty("allow_execute").GetProperty("value").GetUInt32() == 1u &&
+           !hwProps.TryGetProperty("heap_mode", out _) &&
+           !hwProps.TryGetProperty("heap_name", out _) &&
+           !hwProps.TryGetProperty("heap_offset_bytes", out _) &&
+           !hwProps.TryGetProperty("heap_size_bytes", out _),
+        "DTB sdram0 hw-config must be 100% pure hardware with zero heap_* fields.");
 }
 
 static void TestDualBankParentTopologyAndConsistency(PartSelection chip)
@@ -745,6 +769,91 @@ static void TestNegativeValidationGates(PartSelection chip)
     ]), "OSCFG_VALUE_RANGE");
 }
 
+static void TestDriverCapacityForNoneFamily(PartSelection chip)
+{
+    // Positive: Main board has 1 SDRAM Bank 1 + DriverCapacity(Stm32H7FmcSdram.Max(2)) -> Derived board with 2 banks passes!
+    var mainWithCap2 = new SingleSdramMainBoardWithDriverCap2();
+    var derivedDualBank = new DualSdramDerivedBoardWithCap();
+    var profileCap2 = HardwareProfile.From(
+        mainWithCap2,
+        derivedBoards: [(derivedDualBank, "devicetree/derived/dual_sdram.cs")]);
+    Assert(profileCap2.DriverCapacities.TryGetValue("stm32h7_fmc_sdram_driver", out uint sdramCap) && sdramCap == 2u,
+        "DriverCapacities must expose effective limit 2 for stm32h7_fmc_sdram_driver.");
+
+    // Fingerprint changes when DriverCapacity changes
+    var mainNoCap = new SingleSdramMainBoardNoDriverCap();
+    var profileNoCap = HardwareProfile.From(mainNoCap);
+    Assert(FirmwareFingerprintEmitter.ComputeHex(profileCap2) != FirmwareFingerprintEmitter.ComputeHex(profileNoCap),
+        "Adding Firmware.DriverCapacity must change firmware fingerprint.");
+
+    // Negative 1: Main board has 1 SDRAM Bank 1 WITHOUT DriverCapacity -> Derived board with 2 banks MUST fail OSCFG_CONFIG_MISSING!
+    var derivedExceeding = new DualSdramDerivedBoardNoCap();
+    ExpectProfileError(
+        "OS_FAMILY_NONE derived exceeds default main count without DriverCapacity",
+        mainNoCap,
+        "exceeding firmware capacity (1)",
+        [(derivedExceeding, "devicetree/derived/dual_sdram_exceed.cs")]);
+
+    // Negative 2: DriverCapacity references driver not included in firmware -> OSCFG_CONFIG_MISSING
+    var clk = SingleSdramMainBoardBase.Clk;
+    ExpectProfileError(
+        "DriverCapacity driver not included",
+        new FmcTestBoard(
+            chip, clk,
+            () => [Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())],
+            driverCapacity: [Stm32H7FmcSdram.Max(2)]),
+        "is not included in main board");
+
+    // Negative 3: DriverCapacity MaxDevices < main board instance count -> OSCFG_CONFIG_MISSING
+    ExpectProfileError(
+        "DriverCapacity < main board count",
+        new FmcTestBoard(
+            chip, clk,
+            () =>
+            {
+                var bank1 = SingleSdramMainBoardBase.CreateBank1();
+                var bank2 = Stm32H7FmcSdram.CreateSecondaryBank(
+                    "sdram1", bank1, FmcSdramBank.Bank2, 16,
+                    sdcke: chip.PB5, sdne: chip.PB6,
+                    columnBits: 9, rowBits: 13, internalBanks: 4,
+                    timing: new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
+                    sdClockDivider: 2, casLatency: 2, readBurst: true, readPipeDelay: 1);
+                return
+                [
+                    bank1, bank2,
+                    Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+                ];
+            },
+            driverCapacity: [Stm32H7FmcSdram.Max(1)]),
+        "cannot be less than main board instance count (2)");
+
+    // Negative 4: DriverCapacity MaxDevices <= 0 -> OSCFG_CONFIG_MISSING
+    ExpectProfileError(
+        "DriverCapacity MaxDevices == 0",
+        new FmcTestBoard(
+            chip, clk,
+            () =>
+            [
+                SingleSdramMainBoardBase.CreateBank1(),
+                Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+            ],
+            driverCapacity: [Stm32H7FmcSdram.Max(0)]),
+        "must be greater than 0");
+
+    // Negative 5 [P2-3]: DriverCapacity targeting a packaged family (UART) -> OSCFG_TOPOLOGY directing to Firmware.Capacity
+    ExpectProfileError(
+        "DriverCapacity rejects packaged family driver",
+        new FmcTestBoard(
+            chip, clk,
+            () =>
+            [
+                SingleSdramMainBoardBase.CreateBank1(),
+                Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+            ],
+            driverCapacity: [new DriverCapacity(Stm32H7UartNode.DriverRef, 2)]),
+        "use Firmware.Capacity instead");
+}
+
 sealed class SyntheticHighFmcClockPlan(uint fmcKerHz) : Stm32H7ClockPlan
 {
     public override uint HseCrystalHz { get; init; } = 8_000_000;
@@ -771,7 +880,8 @@ sealed class FmcTestBoard(
     string? console = "uart0",
     IReadOnlyList<(string Alias, FamilyRef Family)>? optionalAliases = null,
     IReadOnlyList<MemoryWindow>? extWindows = null,
-    IReadOnlyList<DriverSupport>? alsoSupport = null) : BoardDefinition
+    IReadOnlyList<DriverSupport>? alsoSupport = null,
+    IReadOnlyList<DriverCapacity>? driverCapacity = null) : BoardDefinition
 {
     public override string Name => "ics-stm32h723zg";
     public override IChip Chip => chip;
@@ -784,7 +894,8 @@ sealed class FmcTestBoard(
     {
         Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
         AlsoSupport = alsoSupport ?? [],
-        OptionalAliases = optionalAliases ?? []
+        OptionalAliases = optionalAliases ?? [],
+        DriverCapacity = driverCapacity ?? []
     };
 }
 
@@ -895,6 +1006,108 @@ sealed class HeavyDerivedBoardWithSdram : DerivedBoard<HeavyMainBoardReservingSd
                 sdClockDivider: 2, casLatency: 2, readBurst: true, readPipeDelay: 1);
 
             return [sdram0, ..Base.Devices];
+        }
+    }
+}
+
+class SingleSdramMainBoardBase : BoardDefinition
+{
+    internal static readonly PartSelection H723 = STM32H723ZGT6.Chip;
+    internal static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    {
+        HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+        Pll1M = 4, Pll1N = 275, Pll1P = 1,
+        Pll2M = 4, Pll2N = 200, Pll2R = 2,
+        FmcSource = FmcClockSource.Pll2R,
+        SystemSource = SystemClockSource.Pll1P,
+        CpuDivider = 1, AhbDivider = 2,
+        Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+    });
+
+    internal static Stm32H7FmcSdramNode CreateBank1() => Stm32H7FmcSdram.Create16Bit(
+        "sdram0", H723, Clk, H723.FMC,
+        bank: FmcSdramBank.Bank1,
+        address:
+        [
+            H723.PF0,  H723.PF1,  H723.PF2,  H723.PF3,  H723.PF4,  H723.PF5,
+            H723.PF12, H723.PF13, H723.PF14, H723.PF15, H723.PG0,  H723.PG1,
+            H723.PG2
+        ],
+        bankAddress: [H723.PG4, H723.PG5],
+        data:
+        [
+            H723.PD14, H723.PD15, H723.PD0,  H723.PD1,
+            H723.PE7,  H723.PE8,  H723.PE9,  H723.PE10,
+            H723.PA4,  H723.PA5,  H723.PE13, H723.PE14,
+            H723.PE15, H723.PD8,  H723.PD9,  H723.PD10
+        ],
+        byteMasks: [H723.PE0, H723.PE1],
+        sdclk: H723.PG8, sdcke: H723.PC3_C, sdne: H723.PC2_C,
+        sdnras: H723.PF11, sdncas: H723.PG15, sdnwe: H723.PC0,
+        columnBits: 9, rowBits: 13, internalBanks: 4,
+        timing: new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
+        sdClockDivider: 2, casLatency: 2, readBurst: true, readPipeDelay: 1);
+
+    public override string Name => "sdram-main-single";
+    public override IChip Chip => H723;
+    public override IClockPlan Clock => Clk;
+    public override IEnumerable<IDeviceNode> Devices =>
+    [
+        CreateBank1(),
+        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw())
+    ];
+    public override Aliases Aliases => new() { ["debug"] = "uart0" };
+    public override Chosen Chosen => new() { Console = "uart0" };
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024) };
+}
+
+sealed class SingleSdramMainBoardNoDriverCap : SingleSdramMainBoardBase
+{
+}
+
+sealed class SingleSdramMainBoardWithDriverCap2 : SingleSdramMainBoardBase
+{
+    public override FirmwareDecl Firmware => new()
+    {
+        Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
+        DriverCapacity = [Stm32H7FmcSdram.Max(2)]
+    };
+}
+
+sealed class DualSdramDerivedBoardWithCap : DerivedBoard<SingleSdramMainBoardWithDriverCap2>
+{
+    public override string Name => "sdram-derived-dual-ok";
+    public override IEnumerable<IDeviceNode> Devices
+    {
+        get
+        {
+            var bank1 = SingleSdramMainBoardBase.CreateBank1();
+            var bank2 = Stm32H7FmcSdram.CreateSecondaryBank(
+                "sdram1", bank1, FmcSdramBank.Bank2, 16,
+                sdcke: SingleSdramMainBoardBase.H723.PB5, sdne: SingleSdramMainBoardBase.H723.PB6,
+                columnBits: 9, rowBits: 13, internalBanks: 4,
+                timing: new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
+                sdClockDivider: 2, casLatency: 2, readBurst: true, readPipeDelay: 1);
+            return [bank1, bank2, Base.Device("uart0")];
+        }
+    }
+}
+
+sealed class DualSdramDerivedBoardNoCap : DerivedBoard<SingleSdramMainBoardNoDriverCap>
+{
+    public override string Name => "sdram-derived-dual-exceed";
+    public override IEnumerable<IDeviceNode> Devices
+    {
+        get
+        {
+            var bank1 = SingleSdramMainBoardBase.CreateBank1();
+            var bank2 = Stm32H7FmcSdram.CreateSecondaryBank(
+                "sdram1", bank1, FmcSdramBank.Bank2, 16,
+                sdcke: SingleSdramMainBoardBase.H723.PB5, sdne: SingleSdramMainBoardBase.H723.PB6,
+                columnBits: 9, rowBits: 13, internalBanks: 4,
+                timing: new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
+                sdClockDivider: 2, casLatency: 2, readBurst: true, readPipeDelay: 1);
+            return [bank1, bank2, Base.Device("uart0")];
         }
     }
 }

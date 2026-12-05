@@ -701,9 +701,9 @@ OS_DRIVER(test_wrap_bulk_driver, os_usb_bulk_hw_config, wrap_bulk_probe);
 
 static const os_driver_entry g_drv_entries[3] =
 {
-  { "test,usb-udc", &test_udc_driver, NULL, 0u },
-  { "typed,usb-cdc-acm", &test_wrap_serial_driver, NULL, 0u },
-  { "typed,usb-vendor-bulk", &test_wrap_bulk_driver, NULL, 0u }
+  { "test,usb-udc", &test_udc_driver, NULL, 0u, 0u, 0u, 0u },
+  { "typed,usb-cdc-acm", &test_wrap_serial_driver, NULL, 0u, 0u, 0u, 0u },
+  { "typed,usb-vendor-bulk", &test_wrap_bulk_driver, NULL, 0u, 0u, 0u, 0u }
 };
 
 static const os_provider_entry g_prov_entries[2] =

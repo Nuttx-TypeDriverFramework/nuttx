@@ -14,18 +14,9 @@
 extern "C" {
 #endif
 
-#define OS_SPI_MAX_SLAVE_SESSIONS 8u
 #define OS_SPI_DMA_DUMMY_BYTES    64u
 
-typedef struct os_spi_session_slot
-{
-  os_spi_slave_config slave;
-  uint32_t active_ops;
-  uint32_t abort_seq;
-  uint16_t generation;
-  bool open;
-  bool closing;
-} os_spi_session_slot;
+typedef struct os_spi_slave_session os_spi_slave_session;
 
 struct os_spi_bus
 {
@@ -35,8 +26,8 @@ struct os_spi_bus
   os_spi_slave_config applied_slave;
   uint32_t actual_hz;
   uint32_t open_count;
-  uint16_t active_session_idx;
-  uint16_t bus_index;
+  os_spi_slave_session *sessions_head;
+  os_spi_slave_session *active_session;
   bool has_applied_slave;
   bool xfer_active;
   bool xfer_dma_mode;
@@ -66,7 +57,6 @@ struct os_spi_bus
   uintptr_t dummy_tx_bus_addr;
   uintptr_t dummy_rx_bus_addr;
 
-  os_spi_session_slot sessions[OS_SPI_MAX_SLAVE_SESSIONS];
   _Alignas(uintptr_t) uintptr_t sync_storage[64];
   _Alignas(64) uint8_t dma_dummy_tx[OS_SPI_DMA_DUMMY_BYTES];
   _Alignas(64) uint8_t dma_dummy_rx[OS_SPI_DMA_DUMMY_BYTES];

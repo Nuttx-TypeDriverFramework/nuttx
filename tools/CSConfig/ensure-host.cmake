@@ -194,6 +194,9 @@ function(csconfig_ensure_in_tree_packages _repo_root)
     "${_repo_abs}/modules/Winbond/devices/w25qxx/CMakeLists.txt"
     "${_repo_abs}/modules/Winbond/devices/w25qxx/module.json"
     "${_repo_abs}/modules/Winbond/devices/w25qxx/cmake/*.in"
+    "${_repo_abs}/modules/Motorcomm/devices/yt8512h/CMakeLists.txt"
+    "${_repo_abs}/modules/Motorcomm/devices/yt8512h/module.json"
+    "${_repo_abs}/modules/Motorcomm/devices/yt8512h/cmake/*.in"
     "${_repo_abs}/modules/ICS/boards/ics-stm32h723zg/module.json"
     "${_repo_abs}/modules/ICS/boards/ics-stm32h723zg/package/CMakeLists.txt"
     "${_repo_abs}/modules/ICS/boards/ics-stm32h723zg/package/*.in")
@@ -248,6 +251,12 @@ function(csconfig_ensure_in_tree_packages _repo_root)
         OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
       execute_process(
         COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}"
+                -S "${_repo_abs}/modules/Motorcomm/devices/yt8512h"
+                -B "${_pkg_dir}/yt8512h"
+                "-DNuttxSDK_DIR:PATH=${_pkg_dir}/sdk" -Wno-dev
+        OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}"
                 -S "${_repo_abs}/modules/ICS/boards/ics-stm32h723zg/package"
                 -B "${_pkg_dir}/board"
                 "-DNuttxSDK_DIR:PATH=${_pkg_dir}/sdk" -Wno-dev
@@ -259,5 +268,6 @@ function(csconfig_ensure_in_tree_packages _repo_root)
   set(CSCONFIG_INTREE_SDK_DIR "${_pkg_dir}/sdk" PARENT_SCOPE)
   set(CSCONFIG_INTREE_SOC_DIR "${_pkg_dir}/soc" PARENT_SCOPE)
   set(CSCONFIG_INTREE_W25QXX_DIR "${_pkg_dir}/w25qxx" PARENT_SCOPE)
+  set(CSCONFIG_INTREE_YT8512H_DIR "${_pkg_dir}/yt8512h" PARENT_SCOPE)
   set(CSCONFIG_INTREE_BOARD_DIR "${_pkg_dir}/board" PARENT_SCOPE)
 endfunction()

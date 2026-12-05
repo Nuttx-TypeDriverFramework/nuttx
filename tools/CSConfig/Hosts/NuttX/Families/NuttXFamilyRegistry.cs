@@ -20,14 +20,20 @@ public static class NuttXFamilyRegistry
         (NoneFamily.Ref.Name, "OS_FAMILY_NONE", null),
         (UartFamily.Ref.Name, UartFamily.Package.CFamilyEnumMacro, UartFamily.Package),
         (SpiFamily.Ref.Name, SpiFamily.Package.CFamilyEnumMacro, SpiFamily.Package),
-        ("i2c", "OS_FAMILY_I2C", null),
+        (I2cFamily.Ref.Name, I2cFamily.Package.CFamilyEnumMacro, I2cFamily.Package),
         (MtdFamily.Ref.Name, MtdFamily.Package.CFamilyEnumMacro, MtdFamily.Package),
         (BlockFamily.Ref.Name, BlockFamily.Package.CFamilyEnumMacro, BlockFamily.Package),
         (UsbDevFamily.Ref.Name, UsbDevFamily.Package.CFamilyEnumMacro, UsbDevFamily.Package),
         (UsbSerialFamily.Ref.Name, UsbSerialFamily.Package.CFamilyEnumMacro, UsbSerialFamily.Package),
         (UsbBulkFamily.Ref.Name, UsbBulkFamily.Package.CFamilyEnumMacro, UsbBulkFamily.Package),
         (UsbMscFamily.Ref.Name, UsbMscFamily.Package.CFamilyEnumMacro, UsbMscFamily.Package),
-        (UsbNetFamily.Ref.Name, UsbNetFamily.Package.CFamilyEnumMacro, UsbNetFamily.Package)
+        (UsbNetFamily.Ref.Name, UsbNetFamily.Package.CFamilyEnumMacro, UsbNetFamily.Package),
+        (GpioFamily.Ref.Name, GpioFamily.Package.CFamilyEnumMacro, GpioFamily.Package),
+        (PwmFamily.Ref.Name, PwmFamily.Package.CFamilyEnumMacro, PwmFamily.Package),
+        (AdcFamily.Ref.Name, AdcFamily.Package.CFamilyEnumMacro, AdcFamily.Package),
+        (AdcStreamFamily.Ref.Name, AdcStreamFamily.Package.CFamilyEnumMacro, AdcStreamFamily.Package),
+        (CanFamily.Ref.Name, CanFamily.Package.CFamilyEnumMacro, CanFamily.Package),
+        (EthFamily.Ref.Name, EthFamily.Package.CFamilyEnumMacro, EthFamily.Package)
     ];
 
     private static readonly Dictionary<string, (string Key, string CFamilyEnumMacro, IFamilyPackage? Package)> EntryByKey =
@@ -37,13 +43,20 @@ public static class NuttXFamilyRegistry
     [
         UartFamily.Package,
         SpiFamily.Package,
+        I2cFamily.Package,
         MtdFamily.Package,
         BlockFamily.Package,
         UsbDevFamily.Package,
         UsbSerialFamily.Package,
         UsbBulkFamily.Package,
         UsbMscFamily.Package,
-        UsbNetFamily.Package
+        UsbNetFamily.Package,
+        GpioFamily.Package,
+        PwmFamily.Package,
+        AdcFamily.Package,
+        AdcStreamFamily.Package,
+        CanFamily.Package,
+        EthFamily.Package
     ];
 
     public static bool TryGetPackage(FamilyRef? family, out IFamilyPackage package)

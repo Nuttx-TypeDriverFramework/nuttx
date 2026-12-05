@@ -1,6 +1,10 @@
 #ifndef __INCLUDE_NUTTX_TYPED_BACKEND_USB_DEV_H
 #define __INCLUDE_NUTTX_TYPED_BACKEND_USB_DEV_H
 
+#ifdef __NuttX__
+#  include <nuttx/config.h>
+#endif
+
 #include <nuttx/typed/dma.h>
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/types.h>
@@ -13,10 +17,20 @@
 extern "C" {
 #endif
 
+#ifndef CONFIG_OS_USB_DEV_MAX_FUNCTIONS
+#  define CONFIG_OS_USB_DEV_MAX_FUNCTIONS 8
+#endif
+#ifndef CONFIG_OS_USB_DEV_MAX_WATCHERS
+#  define CONFIG_OS_USB_DEV_MAX_WATCHERS 8
+#endif
+#ifndef CONFIG_OS_USB_DEV_MAX_SERIAL_LEN
+#  define CONFIG_OS_USB_DEV_MAX_SERIAL_LEN 32
+#endif
+
 #define OS_USB_DEV_MAX_ENDPOINTS   16u
-#define OS_USB_DEV_MAX_FUNCTIONS   8u
-#define OS_USB_DEV_MAX_WATCHERS    8u
-#define OS_USB_DEV_MAX_SERIAL_LEN  32u
+#define OS_USB_DEV_MAX_FUNCTIONS   ((uint32_t)CONFIG_OS_USB_DEV_MAX_FUNCTIONS)
+#define OS_USB_DEV_MAX_WATCHERS    ((uint32_t)CONFIG_OS_USB_DEV_MAX_WATCHERS)
+#define OS_USB_DEV_MAX_SERIAL_LEN  ((uint32_t)CONFIG_OS_USB_DEV_MAX_SERIAL_LEN)
 #define OS_USB_DEV_SETUP_DMA_BYTES 32u
 
 typedef struct os_usb_dev_family_config_t

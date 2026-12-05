@@ -145,7 +145,7 @@ static uint8_t                    g_dtb_blob[8192];
 static os_platform_boot_desc      g_boot_desc;
 
 static os_memory_window           g_mem_windows[3];
-static os_dma_bounce_pool         g_shared_pools[1];
+static os_dma_heap_desc           g_shared_heaps[1];
 static os_memory_topology         g_mem_topo;
 
 static int32_t  g_clk_active_count;
@@ -518,13 +518,13 @@ static void mock_hc_abort_halt(os_sdmmc_hc_backend *b)
                                              4u,
                                              true,
                                              &probe);
-          if (pres.code == OS_BUSY)
+          if (pres.code == OS_BUSY || pres.code == OS_NO_MEMORY)
             {
               hc->bounce_still_held_at_abort_halt = true;
             }
           else if (pres.code == OS_OK)
             {
-              (void)os_dma_mapping_release(probe);
+              (void)os_dma_mapping_release(&probe);
             }
         }
     }
@@ -1021,7 +1021,7 @@ static os_result mock_hc_exec_cmd(os_sdmmc_hc_backend *b,
                 if (pres.code == OS_OK)
                   {
                     hc->bounce_released_before_cmd12 = true;
-                    (void)os_dma_mapping_release(probe);
+                    (void)os_dma_mapping_release(&probe);
                   }
               }
             hc->fault_triggered = false;
@@ -1987,7 +1987,7 @@ static const os_provider_entry g_providers[] =
 
 static const os_driver_entry g_drivers[] =
 {
-  { "test,mock-sdmmc", &g_mock_sdmmc_driver, g_sdmmc_hw_fields, 1u }
+  { "test,mock-sdmmc", &g_mock_sdmmc_driver, g_sdmmc_hw_fields, 1u, 0u, 0u, 0u }
 };
 
 static const os_storage_pool_desc g_spools[] =
@@ -2065,18 +2065,21 @@ static void setup_memory_topology(void)
   g_mem_windows[2].cache_policy = OS_CACHE_POLICY_NONE;
   g_mem_windows[2].cache_line_bytes = 0u;
 
-  /* Chip-shared 512B x 4 WB Cacheable bounce pool for Tier-2B */
-  g_shared_pools[0].buffer = g_axi_cpu_cache + AXI_SHARED_POOL_OFF;
-  g_shared_pools[0].block_bytes = 512u;
-  g_shared_pools[0].block_count = 4u;
-  g_shared_pools[0].master_mask = UINT64_C(1) << MASTER_SDMMC2;
+  /* Chip-shared 2048B WB Cacheable dynamic DMA heap for Tier-2B */
+  memset(&g_shared_heaps[0], 0, sizeof(g_shared_heaps[0]));
+  g_shared_heaps[0].name = "axi_sdmmc_heap";
+  g_shared_heaps[0].cpu_base = (uintptr_t)(g_axi_cpu_cache + AXI_SHARED_POOL_OFF);
+  g_shared_heaps[0].size = 2048u;
+  g_shared_heaps[0].master_mask = UINT64_C(1) << MASTER_SDMMC2;
+  g_shared_heaps[0].preference = 0u;
+  g_shared_heaps[0].use_krn_heap = false;
 
   memset(&g_mem_topo, 0, sizeof(g_mem_topo));
   g_mem_topo.windows = g_mem_windows;
   g_mem_topo.window_count = 3u;
   g_mem_topo.cache_ops = &k_sim_cache_ops;
-  g_mem_topo.bounce_pools = g_shared_pools;
-  g_mem_topo.bounce_pool_count = 1u;
+  g_mem_topo.heaps = g_shared_heaps;
+  g_mem_topo.heap_count = 1u;
 
   /* Also map g_sdmmc_slot into a fourth coherent window when pure-DMA maps ctrl_scratch */
 }
@@ -2725,8 +2728,8 @@ static int test_transport_modes_and_ctrl_fastpath(void)
                             50000000u,
                             2048u,
                             &k_hc_ops_pure_dma).code == OS_OK);
-  g_mem_topo.bounce_pools = NULL;
-  g_mem_topo.bounce_pool_count = 0u;
+  g_mem_topo.heaps = NULL;
+  g_mem_topo.heap_count = 0u;
   os_dma_reset();
   TEST_CHECK(os_dma_set_memory_topology(&g_mem_topo).code == OS_OK);
 
@@ -2824,7 +2827,7 @@ static int test_fault_recovery_d12_abort_and_hotplug(void)
   TEST_CHECK(os_block_write(blk, 4u, tx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
 
   /* 3A. DCRCFAIL / DTIMEOUT / IDMATE -> abort_halt -> release DMA -> CMD12 recovery */
-  g_shared_pools[0].block_count = 1u;
+  g_shared_heaps[0].size = 544u; /* 1 x 512B + 32B hdr: second 512B probe returns OS_NO_MEMORY while held */
   os_dma_reset();
   TEST_CHECK(os_dma_set_memory_topology(&g_mem_topo).code == OS_OK);
   for (f = 0u; f < 3u; f++)
@@ -2851,7 +2854,7 @@ static int test_fault_recovery_d12_abort_and_hotplug(void)
       TEST_CHECK(os_block_read(blk, 4u, rx, 2u, OS_DEADLINE_MS(500)).code == OS_OK);
       TEST_CHECK(memcmp(tx, rx, 2u * 512u) == 0);
     }
-  g_shared_pools[0].block_count = 4u;
+  g_shared_heaps[0].size = 2048u;
   os_dma_reset();
   TEST_CHECK(os_dma_set_memory_topology(&g_mem_topo).code == OS_OK);
   TEST_CHECK((sink.events & OS_BLOCK_EV_IO_ERROR) != 0);
@@ -3142,7 +3145,7 @@ static int test_adr005_sector_atomicity_and_canaries(void)
                             NULL).code == OS_OK);
   TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
 
-  /* B1. +3B WB AXI_SRAM TX & +4B WB AXI_SRAM RX (3 sectors -> 3 x 512B single-sector shared bounce!) */
+  /* B1. +3B WB AXI_SRAM TX & +4B WB AXI_SRAM RX (3 sectors -> 1 x 1536B unfragmented heap bounce!) */
   fill_pattern(g_expected_pat, 3u * 512u, 0xE7u);
   prepare_canary_slice(g_axi_cpu_cache, g_axi_bus_ram, base_off + 3u, 3u * 512u, 0u);
   memcpy(g_axi_cpu_cache + base_off + 3u, g_expected_pat, 3u * 512u);
@@ -3150,12 +3153,12 @@ static int test_adr005_sector_atomicity_and_canaries(void)
   g_hc.tier2a_dedic_hits = 0u;
   g_hc.tier2b_shared_hits = 0u;
   TEST_CHECK(os_block_write(blk, 70u, g_axi_cpu_cache + base_off + 3u, 3u, OS_DEADLINE_MS(500)).code == OS_OK);
-  TEST_CHECK(g_hc.tier2b_shared_hits == 3u && g_hc.tier2a_dedic_hits == 0u);
+  TEST_CHECK(g_hc.tier2b_shared_hits == 1u && g_hc.tier2a_dedic_hits == 0u);
   TEST_CHECK(verify_canaries_intact(g_axi_cpu_cache, base_off + 3u, 3u * 512u));
 
   prepare_canary_slice(g_axi_cpu_cache, g_axi_bus_ram, base_off + 4096u + 4u, 3u * 512u, 0x44u);
   TEST_CHECK(os_block_read(blk, 70u, g_axi_cpu_cache + base_off + 4096u + 4u, 3u, OS_DEADLINE_MS(500)).code == OS_OK);
-  TEST_CHECK(g_hc.tier2b_shared_hits == 6u && g_hc.tier2a_dedic_hits == 0u);
+  TEST_CHECK(g_hc.tier2b_shared_hits == 2u && g_hc.tier2a_dedic_hits == 0u);
   TEST_CHECK(memcmp(g_axi_cpu_cache + base_off + 4096u + 4u, g_expected_pat, 3u * 512u) == 0);
   TEST_CHECK(verify_canaries_intact(g_axi_cpu_cache, base_off + 4096u + 4u, 3u * 512u));
 
@@ -3627,8 +3630,8 @@ static int test_b2_red_probes(void)
   TEST_CHECK(memcmp(g_adj_sram + 512u, g_expected_pat, 2u * 512u) == 0);
   TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
 
-  /* 7C-4: Same 2-sector cross-seam RW under Tier-2B with 1024B shared bounce blocks
-   * (forces step_sectors=2 -> OS_DMA_UNREACHABLE -> fallback step_sectors=1!)
+  /* 7C-4: Same 2-sector cross-seam RW under Tier-2B with 2048B shared DMA heap
+   * (max_bounce_block >= 1024 -> step_sectors=2 -> OS_DMA_UNREACHABLE -> fallback step_sectors=1!)
    */
   TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G,
                             true,
@@ -3638,8 +3641,6 @@ static int test_b2_red_probes(void)
                             50000000u,
                             0u /* Tier-2B */,
                             NULL).code == OS_OK);
-  g_shared_pools[0].block_bytes = 1024u;
-  g_shared_pools[0].block_count = 2u;
   os_dma_reset();
   TEST_CHECK(os_dma_set_memory_topology(&g_mem_topo).code == OS_OK);
 

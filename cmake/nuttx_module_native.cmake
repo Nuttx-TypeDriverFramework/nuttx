@@ -211,14 +211,15 @@ function(nuttx_module_load_native)
   set(_fingerprint_header "${_generated}/firmware_fingerprint.h")
   set(_firmware_layout "${_generated}/firmware_layout.ld")
   set(_board_dtb "${_generated}/board.dtb")
-  foreach(_required IN ITEMS "${_typed_firmware}" "${_devices_header}" "${_fingerprint_header}" "${_firmware_layout}" "${_board_dtb}")
+  set(_onchip_heap_spec "${_generated}/onchip_heap_spec.json")
+  foreach(_required IN ITEMS "${_typed_firmware}" "${_devices_header}" "${_fingerprint_header}" "${_firmware_layout}" "${_board_dtb}" "${_onchip_heap_spec}")
     if(NOT EXISTS "${_required}")
       message(FATAL_ERROR "NuttxSDK generated typed artifact is missing: ${_required}")
     endif()
   endforeach()
   file(GLOB _all_generated_headers "${_generated}/*.h")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${_typed_firmware}" "${_devices_header}" "${_fingerprint_header}" "${_firmware_layout}" "${_board_dtb}" ${_all_generated_headers})
+    "${_typed_firmware}" "${_devices_header}" "${_fingerprint_header}" "${_firmware_layout}" "${_board_dtb}" "${_onchip_heap_spec}" ${_all_generated_headers})
 
   if(NUTTX_HARDWARE_CMSIS_PART_DEFINE)
     if(TARGET arch)
@@ -270,9 +271,28 @@ function(nuttx_module_load_native)
       COMPILE_OPTIONS "-Wall;-Wextra;-Werror")
   endif()
 
-  # Force static-archive extraction of g_os_platform_boot_desc from typed_firmware.c
-  # and expose generated firmware_layout.ld to the board linker script.
+  # Force static-archive extraction of g_os_platform_boot_desc and
+  # g_os_onchip_heaps from typed_firmware.c, and expose generated
+  # firmware_layout.ld to the board linker script.
   target_link_options(nuttx PRIVATE
     "-L${CMAKE_BINARY_DIR}/include/generated/typed"
-    "-Wl,-u,g_os_platform_boot_desc")
+    "-Wl,-u,g_os_platform_boot_desc"
+    "-Wl,-u,g_os_onchip_heaps")
+
+  # Relink & re-patch nuttx whenever the heap spec or post-link patcher changes.
+  set_property(TARGET nuttx APPEND PROPERTY LINK_DEPENDS
+    "${_onchip_heap_spec}"
+    "${NUTTX_DIR}/tools/patch_onchip_heaps.py")
+
+  # Patch g_os_onchip_heaps in-place right after linking nuttx and strictly
+  # before nuttx_generate_outputs() produces nuttx.hex / nuttx.bin / nuttx.elf.
+  add_custom_command(
+    TARGET nuttx POST_BUILD
+    COMMAND "${Python3_EXECUTABLE}"
+            "${NUTTX_DIR}/tools/patch_onchip_heaps.py"
+            --elf "$<TARGET_FILE:nuttx>"
+            --spec "${_onchip_heap_spec}"
+            --unlink-on-error
+    COMMENT "Deriving post-link on-chip free RAM heaps from ELF SHF_ALLOC sections"
+    VERBATIM)
 endfunction()

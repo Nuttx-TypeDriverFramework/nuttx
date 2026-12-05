@@ -2,6 +2,15 @@ config OS_BLOCK
 	bool
 	default n
 
+config OS_BLOCK_MAX_MEDIA_WATCHERS
+	int "Maximum concurrent block media watchers"
+	depends on OS_BLOCK
+	default 8
+	range 1 64
+	help
+	  Maximum number of media hot-plug listeners that may be registered
+	  concurrently per block device.
+
 config OS_BLOCK_AUTOMOUNT
 	bool "Event-driven block device auto-mount service"
 	depends on OS_BLOCK && !DISABLE_MOUNTPOINT
@@ -9,3 +18,29 @@ config OS_BLOCK_AUTOMOUNT
 	help
 	  Automatically mount and unmount removable VFS-exported block
 	  devices on interrupt-driven media hot-plug events.
+
+if OS_BLOCK_AUTOMOUNT
+
+config OS_BLOCK_AUTOMOUNT_PATH_MAX
+	int "Maximum auto-mount path buffer size (bytes)"
+	default 64
+	range 16 256
+	help
+	  Maximum buffer capacity in bytes (including NUL terminator) for
+	  block device and mount point paths.
+
+config OS_BLOCK_AUTOMOUNT_STACKSIZE
+	int "Auto-mount worker thread stack size (bytes)"
+	default 4096
+	range 2048 16384
+	help
+	  Stack size in bytes for the block auto-mount kernel worker thread.
+
+config OS_BLOCK_AUTOMOUNT_PRIORITY
+	int "Auto-mount worker thread priority"
+	default 100
+	range 1 255
+	help
+	  Scheduling priority for the block auto-mount kernel worker thread.
+
+endif # OS_BLOCK_AUTOMOUNT

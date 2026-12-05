@@ -19,10 +19,10 @@ typedef enum os_dma_dir
 typedef enum os_memory_access
 {
   OS_MEMORY_ACCESS_NONE    = 0u,
-  OS_MEMORY_ACCESS_READ    = 1u,
-  OS_MEMORY_ACCESS_WRITE   = 2u,
+  OS_MEMORY_ACCESS_READ    = 1u << 0,
+  OS_MEMORY_ACCESS_WRITE   = 1u << 1,
   OS_MEMORY_ACCESS_RW      = 3u,
-  OS_MEMORY_ACCESS_EXECUTE = 4u
+  OS_MEMORY_ACCESS_EXECUTE = 1u << 2
 } os_memory_access;
 
 typedef enum os_cache_policy
@@ -72,29 +72,89 @@ typedef struct os_family_dma_caps
   uint32_t rx_max_step_bytes;
 } os_family_dma_caps;
 
-typedef struct os_dma_bounce_pool
+typedef struct os_dma_heap_desc
 {
-  uint8_t *buffer;
-  uint32_t block_bytes;
-  uint32_t block_count;
-  uint64_t master_mask;
-} os_dma_bounce_pool;
+  const char *name;
+  uintptr_t   cpu_base;
+  uintptr_t   dma_base;
+  size_t      size;
+  uint64_t    master_mask;
+  /* Lower value = higher priority:
+   *   0 = primary fast on-chip heap (e.g. axi_heap / KRN_HEAP)
+   *   1 = large external RAM heap (e.g. sdram_heap)
+   *   2 = dedicated small on-chip heap (e.g. D2_SRAM / D3_SRAM4)
+   * Selection order: preference ASC -> popcount(master_mask) ASC -> size DESC.
+   */
+  uint8_t     preference;
+  bool        use_krn_heap;
+} os_dma_heap_desc;
+
+#define OS_ONCHIP_HEAP_TABLE_MAGIC   UINT32_C(0x48454150) /* "HEAP" */
+#define OS_ONCHIP_HEAP_TABLE_VERSION UINT32_C(3)
+
+typedef struct os_onchip_heap_entry
+{
+  uint64_t cpu_base;    /*  0.. 7 (8 B) */
+  uint64_t dma_base;    /*  8..15 (8 B) */
+  uint64_t size;        /* 16..23 (8 B) */
+  uint64_t master_mask; /* 24..31 (8 B) */
+  uint8_t  preference;  /* 32     (1 B) */
+  uint8_t  reserved[7]; /* 33..39 (7 B) */
+} os_onchip_heap_entry;
+
+_Static_assert(sizeof(os_onchip_heap_entry) == 40u,
+               "os_onchip_heap_entry ABI size mismatch");
+
+typedef struct os_onchip_heap_table_header
+{
+  uint32_t magic;       /* 0..3   */
+  uint32_t version;     /* 4..7   */
+  uint32_t crc32;       /* 8..11  CRC-32 over bytes [12 .. 24 + capacity*40 - 1] */
+  uint32_t capacity;    /* 12..15 CSConfig-sized max entries for this chip */
+  uint32_t count;       /* 16..19 */
+  uint32_t reserved;    /* 20..23 keeps entries[] 8-byte aligned */
+} os_onchip_heap_table_header;
+
+_Static_assert(sizeof(os_onchip_heap_table_header) == 24u,
+               "os_onchip_heap_table_header ABI size mismatch");
+
+static inline const os_onchip_heap_entry *
+os_onchip_heap_table_entries(const os_onchip_heap_table_header *hdr)
+{
+  return (const os_onchip_heap_entry *)(uintptr_t)((const uint8_t *)hdr +
+                                                   sizeof(*hdr));
+}
 
 typedef struct os_memory_topology
 {
   const os_memory_window *windows;
-  uint32_t window_count;
-  const os_cache_ops *cache_ops;
-  const os_dma_bounce_pool *bounce_pools;
-  uint32_t bounce_pool_count;
+  uint32_t                window_count;
+  const os_cache_ops     *cache_ops;
+  const os_dma_heap_desc *heaps;
+  uint32_t                heap_count;
 } os_memory_topology;
 
 typedef struct os_dma_mapping
 {
-  uint32_t v;
+  uint8_t   *caller_buf;
+  uint8_t   *dma_buf;
+  uintptr_t  bus_addr;
+  uint32_t   length;
+  uint32_t   dma_span;
+  uint32_t   state_magic;
+  uint16_t   cache_line_bytes;
+  uint8_t    cache_policy;
+  uint8_t    direction;
+  uint8_t    master_id;
+  uint8_t    flags;
 } os_dma_mapping;
 
-#define OS_DMA_MAPPING_NONE ((os_dma_mapping){ 0u })
+#define OS_DMA_MAPPING_NONE ((os_dma_mapping){ 0 })
+
+static inline bool os_dma_mapping_is_active(const os_dma_mapping *mapping)
+{
+  return mapping != NULL && mapping->state_magic != 0u;
+}
 
 typedef struct os_dma_mapping_info
 {
@@ -124,10 +184,97 @@ typedef struct os_dma_stream
   os_dma_mapping active_mapping;
 } os_dma_stream;
 
+typedef struct os_dma_heap_info
+{
+  const char *window_name;
+  size_t      name_len;
+  uintptr_t   cpu_base;
+  size_t      total_bytes;
+  size_t      used_bytes;
+  size_t      free_bytes;
+  size_t      largest_free_bytes;
+  uint64_t    master_mask;
+  uint32_t    alloc_count;
+  uint8_t     preference;
+} os_dma_heap_info;
+
 void os_dma_reset(void);
 os_result os_dma_set_memory_topology(const os_memory_topology *topo);
+/* Returns immutable boot-installed windows & cache_ops view only
+ * (heaps == NULL, heap_count == 0u); query dynamic heaps via
+ * os_dma_heap_count() + os_dma_get_heap_info().
+ */
 const os_memory_topology *os_dma_get_memory_topology(void);
+uint32_t os_dma_cache_line_bytes(void);
 uint32_t os_dma_max_bounce_block(uint8_t master_id);
+
+/* Validate a post-link ELF-patched on-chip free RAM heap table
+ * (magic, version 3, capacity, IEEE 802.3 CRC-32 over bytes
+ * [12 .. 24 + capacity*40 - 1], and entry bounds).
+ */
+os_result os_dma_validate_onchip_heap_table(
+    const os_onchip_heap_table_header *hdr);
+
+/* Validate a post-link ELF-patched v3 on-chip free RAM heap table and
+ * register each slice as an independent DMA heap whose name is derived
+ * directly from its enclosing /memory-windows Resource Tree window
+ * ("<window>" for fragment 0, "<window>_<idx>" for split fragments).
+ */
+os_result os_dma_apply_onchip_heaps(
+    const os_onchip_heap_table_header *hdr);
+
+/* Dynamically mount/unmount an independent domain heap at runtime
+ * (e.g. a sub-range sdram_heap after Stage 10 FMC SDRAM initialization).
+ */
+os_result os_dma_register_heap(const os_dma_heap_desc *desc);
+os_result os_dma_unregister_heap(const char *heap_name);
+
+/* Allocate cache-line-isolated memory from the highest-priority reachable
+ * domain heap for master_id.
+ */
+os_result os_dma_alloc(uint8_t master_id,
+                       size_t bytes,
+                       size_t align,
+                       uint8_t **out_cpu_addr,
+                       uintptr_t *out_dma_addr);
+
+/* Allocate cache-line-isolated memory from a specific named heap
+ * (e.g. "sdram_heap" / "axi_heap" / "D2_SRAM"); release via os_dma_free().
+ */
+os_result os_dma_alloc_from_heap(const char *heap_name,
+                                 size_t bytes,
+                                 size_t align,
+                                 uint8_t **out_cpu_addr,
+                                 uintptr_t *out_dma_addr);
+
+/* Return memory allocated by os_dma_alloc / os_dma_alloc_from_heap to its
+ * owning domain heap.
+ */
+os_result os_dma_free(uint8_t *cpu_addr);
+
+/* Atomically update a single memory window's live access & cache policy in
+ * place without returning OS_BUSY or invalidating existing pointers.
+ */
+os_result os_dma_update_window_policy(uintptr_t cpu_base,
+                                      size_t size,
+                                      uint8_t access,
+                                      uint8_t cache_policy,
+                                      uint16_t cache_line_bytes);
+
+/* Query live usage statistics for registered independent DMA heaps.
+ * Copies the heap name into caller-supplied name_buf (NUL-terminated if
+ * name_buf != NULL && name_buf_size > 0u) and sets out->window_name to
+ * name_buf (or NULL when omitted), recording the untruncated length in
+ * out->name_len so callers never hold a dangling pointer into internal nodes.
+ */
+uint32_t os_dma_heap_count(void);
+os_result os_dma_get_heap_info(uint32_t index,
+                               os_dma_heap_info *out,
+                               char *name_buf,
+                               size_t name_buf_size);
+
+/* Destroy/reset all registered independent DMA heaps (boot teardown / Host tests). */
+void os_dma_reset_heaps(void);
 
 os_result os_dma_prepare_tx(uint8_t master_id,
                             const uint8_t *buf,
@@ -141,12 +288,12 @@ os_result os_dma_prepare_rx(uint8_t master_id,
                             uint16_t align_bytes,
                             bool allow_bounce,
                             os_dma_mapping *out_mapping);
-os_result os_dma_mapping_get_info(os_dma_mapping mapping,
+os_result os_dma_mapping_get_info(const os_dma_mapping *mapping,
                                   os_dma_mapping_info *out);
-os_result os_dma_mapping_complete(os_dma_mapping mapping,
+os_result os_dma_mapping_complete(os_dma_mapping *mapping,
                                   uint32_t valid_bytes,
                                   bool hardware_quiesced);
-os_result os_dma_mapping_release(os_dma_mapping mapping);
+os_result os_dma_mapping_release(os_dma_mapping *mapping);
 
 os_result os_dma_stream_init_tx(os_dma_stream *stream,
                                 uint8_t master_id,

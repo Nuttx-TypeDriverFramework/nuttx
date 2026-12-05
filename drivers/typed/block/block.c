@@ -7,9 +7,13 @@
 #include <nuttx/typed/platform.h>
 #include <string.h>
 
+#ifndef CONFIG_OS_BLOCK_MAX_MEDIA_WATCHERS
+#  define CONFIG_OS_BLOCK_MAX_MEDIA_WATCHERS 8
+#endif
+
 #define OS_BLOCK_OPEN_TIMEOUT_MS    2000u
 #define OS_BLOCK_VFS_IO_TIMEOUT_MS  5000u
-#define OS_BLOCK_MAX_MEDIA_WATCHERS 8u
+#define OS_BLOCK_MAX_MEDIA_WATCHERS ((uint32_t)CONFIG_OS_BLOCK_MAX_MEDIA_WATCHERS)
 
 typedef struct block_io_waiter
 {
@@ -3044,11 +3048,9 @@ static bool is_port_automount_eligible(os_block_port *port)
   return (info.flags & OS_BLOCK_FLAG_REMOVABLE) != 0u;
 }
 
-os_block_port *os_block_find_automount_port(void)
+static os_block_port *resolve_primary_sdcard_automount_port(void)
 {
   const os_device_desc *dev = NULL;
-  uint32_t count;
-  uint32_t i;
 
   if (os_platform_resolve_alias("sdcard", true, OS_FAMILY_BLOCK, &dev).code == OS_OK &&
       dev != NULL && dev->state == OS_DEVICE_STATE_READY && dev->runtime != NULL)
@@ -3058,6 +3060,51 @@ os_block_port *os_block_find_automount_port(void)
         {
           return port;
         }
+    }
+
+  return NULL;
+}
+
+uint32_t os_block_count_automount_ports(void)
+{
+  os_block_port *primary = resolve_primary_sdcard_automount_port();
+  uint32_t found = (primary != NULL) ? 1u : 0u;
+  uint32_t count = os_platform_device_count();
+  uint32_t i;
+
+  for (i = 0u; i < count; i++)
+    {
+      const os_device_desc *d = os_platform_device_at(i);
+      if (d != NULL &&
+          d->family == OS_FAMILY_BLOCK &&
+          d->state == OS_DEVICE_STATE_READY &&
+          d->runtime != NULL)
+        {
+          os_block_port *port = &((os_block_dev *)(uintptr_t)d->runtime)->port;
+          if (port != primary && is_port_automount_eligible(port))
+            {
+              found++;
+            }
+        }
+    }
+
+  return found;
+}
+
+os_block_port *os_block_get_automount_port_at(uint32_t index)
+{
+  os_block_port *primary = resolve_primary_sdcard_automount_port();
+  uint32_t seen = 0u;
+  uint32_t count;
+  uint32_t i;
+
+  if (primary != NULL)
+    {
+      if (index == 0u)
+        {
+          return primary;
+        }
+      seen = 1u;
     }
 
   count = os_platform_device_count();
@@ -3070,9 +3117,13 @@ os_block_port *os_block_find_automount_port(void)
           d->runtime != NULL)
         {
           os_block_port *port = &((os_block_dev *)(uintptr_t)d->runtime)->port;
-          if (is_port_automount_eligible(port))
+          if (port != primary && is_port_automount_eligible(port))
             {
-              return port;
+              if (seen == index)
+                {
+                  return port;
+                }
+              seen++;
             }
         }
     }

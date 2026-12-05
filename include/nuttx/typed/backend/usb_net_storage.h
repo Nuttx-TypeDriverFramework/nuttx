@@ -5,6 +5,11 @@
 #  error "<nuttx/typed/backend/usb_net_storage.h> may only be included by generated firmware code or the kernel USB_NET family runtime."
 #endif
 
+#ifdef __NuttX__
+#  include <nuttx/config.h>
+#endif
+
+#include <nuttx/typed/backend/netdev_bridge.h>
 #include <nuttx/typed/backend/usb_dev.h>
 #include <nuttx/typed/driver.h>
 #include <nuttx/typed/platform.h>
@@ -16,7 +21,11 @@
 extern "C" {
 #endif
 
-#define OS_USB_NET_MAX_RX_DATAGRAMS 16u
+#ifndef CONFIG_OS_USB_NET_MAX_RX_DATAGRAMS
+#  define CONFIG_OS_USB_NET_MAX_RX_DATAGRAMS 16
+#endif
+
+#define OS_USB_NET_MAX_RX_DATAGRAMS ((uint32_t)CONFIG_OS_USB_NET_MAX_RX_DATAGRAMS)
 
 typedef struct os_usb_net_hw_config
 {
@@ -86,6 +95,8 @@ struct os_usb_net_port
   /* Bulk TX state */
   bool                        tx_busy;
   bool                        tx_need_zlp;
+  uint16_t                    tx_pending_mps;
+  uint32_t                    tx_pending_max_in;
   uint32_t                    tx_frame_bytes;
 
   /* Bulk RX NTB assembly & parsed datagrams */
@@ -118,8 +129,8 @@ struct os_usb_net_port
   os_usb_net_listener        *listener;
   uint32_t                    listener_mask;
 
+  os_netdev_bridge            bridge;
   _Alignas(uintptr_t) uintptr_t sync_storage[48];
-  _Alignas(8) uint64_t          bridge_storage[96];
 };
 
 typedef struct os_usb_net_instance

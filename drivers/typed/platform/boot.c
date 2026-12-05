@@ -4,6 +4,9 @@
 #include <drivers/typed/platform/dtb_decode.h>
 
 #include <nuttx/typed/platform.h>
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+#  include <nuttx/typed/dma.h>
+#endif
 #ifdef CONFIG_OS_BLOCK
 #  include <nuttx/typed/backend/block.h>
 #endif
@@ -16,8 +19,29 @@
 #ifdef CONFIG_OS_SPI
 #  include <nuttx/typed/backend/spi.h>
 #endif
+#ifdef CONFIG_OS_I2C
+#  include <nuttx/typed/backend/i2c.h>
+#endif
 #ifdef CONFIG_OS_UART
 #  include <nuttx/typed/backend/uart.h>
+#endif
+#ifdef CONFIG_OS_GPIO
+#  include <nuttx/typed/backend/gpio.h>
+#endif
+#ifdef CONFIG_OS_PWM
+#  include <nuttx/typed/backend/pwm.h>
+#endif
+#ifdef CONFIG_OS_ADC
+#  include <nuttx/typed/backend/adc.h>
+#endif
+#ifdef CONFIG_OS_ADC_STREAM
+#  include <nuttx/typed/backend/adc_stream.h>
+#endif
+#ifdef CONFIG_OS_CAN
+#  include <nuttx/typed/backend/can.h>
+#endif
+#ifdef CONFIG_OS_ETH
+#  include <nuttx/typed/backend/eth.h>
 #endif
 #if defined(CONFIG_OS_USB_DEV) || defined(CONFIG_OS_USB_SERIAL) || \
     defined(CONFIG_OS_USB_BULK) || defined(CONFIG_OS_USB_MSC) || \
@@ -30,6 +54,7 @@
 #ifdef __NuttX__
 #  include <assert.h>
 #  include <nuttx/board.h>
+#  include <nuttx/kmalloc.h>
 #  include <syslog.h>
 #  ifdef CONFIG_DEV_CONSOLE
 #    include <nuttx/typed/console.h>
@@ -38,9 +63,31 @@
 #    include <errno.h>
 #    include <nuttx/fs/fs.h>
 #  endif
+#else
+#  include <stdlib.h>
 #endif
 
-#define OS_BOOT_MAX_DMA_SLOTS 64u
+#ifdef __NuttX__
+static inline void *boot_meta_zalloc(size_t bytes)
+{
+  return kmm_zalloc(bytes);
+}
+
+static inline void boot_meta_free(void *ptr)
+{
+  kmm_free(ptr);
+}
+#else
+static inline void *boot_meta_zalloc(size_t bytes)
+{
+  return calloc(1u, bytes);
+}
+
+static inline void boot_meta_free(void *ptr)
+{
+  free(ptr);
+}
+#endif
 
 typedef struct dev_dma_binding
 {
@@ -87,7 +134,8 @@ static const os_platform_boot_desc *g_active_boot_desc;
 static os_dtb_decoded_meta g_active_meta;
 static char g_last_boot_error[160];
 static char g_boot_err_scratch[160];
-static dev_dma_binding g_dma_bindings[OS_BOOT_MAX_DMA_SLOTS];
+static dev_dma_binding *g_dma_bindings;
+static uint32_t g_dma_binding_cap;
 
 void os_platform_set_console_boot_clock_hold(bool enable)
 {
@@ -184,7 +232,8 @@ static bool is_session_parked_family(os_family_kind family)
          family == OS_FAMILY_SPI ||
          family == OS_FAMILY_I2C ||
          family == OS_FAMILY_BLOCK ||
-         family == OS_FAMILY_USB_DEV;
+         family == OS_FAMILY_USB_DEV ||
+         family == OS_FAMILY_CAN;
 }
 
 void os_platform_note_boot_flags(uint32_t flags)
@@ -709,19 +758,22 @@ os_result os_device_dma_reserve(const os_device_desc *dev)
           uint32_t s;
 
           irq = spin_lock_irqsave(&g_boot_lock);
-          for (s = 0u; s < OS_BOOT_MAX_DMA_SLOTS; s++)
+          if (g_dma_bindings != NULL)
             {
-              if (g_dma_bindings[s].active &&
-                  g_dma_bindings[s].dev == dev &&
-                  g_dma_bindings[s].dma_index == dma_idx)
+              for (s = 0u; s < g_dma_binding_cap; s++)
                 {
-                  g_dma_bindings[s].refcount++;
-                  free_slot = UINT32_MAX - 1u;
-                  break;
-                }
-              if (!g_dma_bindings[s].active && free_slot == UINT32_MAX)
-                {
-                  free_slot = s;
+                  if (g_dma_bindings[s].active &&
+                      g_dma_bindings[s].dev == dev &&
+                      g_dma_bindings[s].dma_index == dma_idx)
+                    {
+                      g_dma_bindings[s].refcount++;
+                      free_slot = UINT32_MAX - 1u;
+                      break;
+                    }
+                  if (!g_dma_bindings[s].active && free_slot == UINT32_MAX)
+                    {
+                      free_slot = s;
+                    }
                 }
             }
           spin_unlock_irqrestore(&g_boot_lock, irq);
@@ -753,12 +805,41 @@ os_result os_device_dma_reserve(const os_device_desc *dev)
             }
 
           irq = spin_lock_irqsave(&g_boot_lock);
-          g_dma_bindings[free_slot].dev = dev;
-          g_dma_bindings[free_slot].dma_index = dma_idx;
-          g_dma_bindings[free_slot].refcount = 1u;
-          g_dma_bindings[free_slot].token = tok;
-          g_dma_bindings[free_slot].active = true;
+          if (g_dma_bindings == NULL || free_slot >= g_dma_binding_cap ||
+              g_dma_bindings[free_slot].active)
+            {
+              free_slot = UINT32_MAX;
+              if (g_dma_bindings != NULL)
+                {
+                  for (s = 0u; s < g_dma_binding_cap; s++)
+                    {
+                      if (!g_dma_bindings[s].active)
+                        {
+                          free_slot = s;
+                          break;
+                        }
+                    }
+                }
+            }
+          if (free_slot != UINT32_MAX)
+            {
+              g_dma_bindings[free_slot].dev = dev;
+              g_dma_bindings[free_slot].dma_index = dma_idx;
+              g_dma_bindings[free_slot].refcount = 1u;
+              g_dma_bindings[free_slot].token = tok;
+              g_dma_bindings[free_slot].active = true;
+            }
           spin_unlock_irqrestore(&g_boot_lock, irq);
+
+          if (free_slot == UINT32_MAX)
+            {
+              if (dp->release != NULL && tok.provider != NULL)
+                {
+                  (void)dp->release(dp, &tok);
+                }
+              os_device_dma_release(dev);
+              return os_plat_res(OS_NO_MEMORY);
+            }
 
           dma_idx++;
         }
@@ -769,6 +850,7 @@ os_result os_device_dma_reserve(const os_device_desc *dev)
 
 void os_device_dma_release(const os_device_desc *dev)
 {
+  irqstate_t irq;
   uint32_t s;
 
   if (dev == NULL)
@@ -776,16 +858,19 @@ void os_device_dma_release(const os_device_desc *dev)
       return;
     }
 
-  s = OS_BOOT_MAX_DMA_SLOTS;
+  irq = spin_lock_irqsave(&g_boot_lock);
+  s = g_dma_binding_cap;
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+
   while (s > 0u)
     {
       os_dma_token tok = { NULL, 0u };
       bool do_rel = false;
-      irqstate_t irq;
 
       s--;
       irq = spin_lock_irqsave(&g_boot_lock);
-      if (g_dma_bindings[s].active && g_dma_bindings[s].dev == dev)
+      if (g_dma_bindings != NULL && s < g_dma_binding_cap &&
+          g_dma_bindings[s].active && g_dma_bindings[s].dev == dev)
         {
           if (g_dma_bindings[s].refcount > 1u)
             {
@@ -826,15 +911,18 @@ os_result os_device_dma_token(const os_device_desc *dev,
 
   memset(out_token, 0, sizeof(*out_token));
   irq = spin_lock_irqsave(&g_boot_lock);
-  for (s = 0u; s < OS_BOOT_MAX_DMA_SLOTS; s++)
+  if (g_dma_bindings != NULL)
     {
-      if (g_dma_bindings[s].active &&
-          g_dma_bindings[s].dev == dev &&
-          g_dma_bindings[s].dma_index == index)
+      for (s = 0u; s < g_dma_binding_cap; s++)
         {
-          *out_token = g_dma_bindings[s].token;
-          spin_unlock_irqrestore(&g_boot_lock, irq);
-          return OS_RESULT_OK;
+          if (g_dma_bindings[s].active &&
+              g_dma_bindings[s].dev == dev &&
+              g_dma_bindings[s].dma_index == index)
+            {
+              *out_token = g_dma_bindings[s].token;
+              spin_unlock_irqrestore(&g_boot_lock, irq);
+              return OS_RESULT_OK;
+            }
         }
     }
   spin_unlock_irqrestore(&g_boot_lock, irq);
@@ -999,17 +1087,22 @@ static void park_session_dma_reservations(const os_platform_boot_desc *boot_desc
 
 static void force_release_device_dma_bindings(const os_device_desc *dev)
 {
-  uint32_t s = OS_BOOT_MAX_DMA_SLOTS;
+  irqstate_t irq;
+  uint32_t s;
+
+  irq = spin_lock_irqsave(&g_boot_lock);
+  s = g_dma_binding_cap;
+  spin_unlock_irqrestore(&g_boot_lock, irq);
 
   while (s > 0u)
     {
       os_dma_token tok = { NULL, 0u };
       bool do_rel = false;
-      irqstate_t irq;
 
       s--;
       irq = spin_lock_irqsave(&g_boot_lock);
-      if (g_dma_bindings[s].active &&
+      if (g_dma_bindings != NULL && s < g_dma_binding_cap &&
+          g_dma_bindings[s].active &&
           (dev == NULL || g_dma_bindings[s].dev == dev))
         {
           tok = g_dma_bindings[s].token;
@@ -1035,7 +1128,7 @@ static void force_release_device_dma_bindings(const os_device_desc *dev)
  * non-parked clocks in reverse probe order before clearing g_dma_bindings or
  * overwriting static device/resource/config pools.
  */
-static void teardown_active_boot_resources(void)
+static void teardown_active_boot_resources(bool reset_dma_heaps)
 {
   os_device_desc *active_devs = NULL;
   uint32_t active_count = 0u;
@@ -1045,6 +1138,9 @@ static void teardown_active_boot_resources(void)
 
 #ifdef CONFIG_OS_USB_NET
   os_usb_net_family_reset();
+#endif
+#ifdef CONFIG_OS_ETH
+  os_eth_family_reset();
 #endif
 #ifdef CONFIG_OS_USB_MSC
   os_usb_msc_family_reset();
@@ -1070,8 +1166,26 @@ static void teardown_active_boot_resources(void)
 #ifdef CONFIG_OS_SPI
   os_spi_family_reset();
 #endif
+#ifdef CONFIG_OS_I2C
+  os_i2c_family_reset();
+#endif
 #ifdef CONFIG_OS_UART
   os_uart_family_reset();
+#endif
+#ifdef CONFIG_OS_GPIO
+  os_gpio_family_reset();
+#endif
+#ifdef CONFIG_OS_PWM
+  os_pwm_family_reset();
+#endif
+#ifdef CONFIG_OS_ADC
+  os_adc_family_reset();
+#endif
+#ifdef CONFIG_OS_ADC_STREAM
+  os_adc_stream_family_reset();
+#endif
+#ifdef CONFIG_OS_CAN
+  os_can_family_reset();
 #endif
 
   irq = spin_lock_irqsave(&g_boot_lock);
@@ -1114,6 +1228,28 @@ static void teardown_active_boot_resources(void)
     }
 
   force_release_device_dma_bindings(NULL);
+  {
+    dev_dma_binding *old_bindings;
+
+    irq = spin_lock_irqsave(&g_boot_lock);
+    old_bindings = g_dma_bindings;
+    g_dma_bindings = NULL;
+    g_dma_binding_cap = 0u;
+    spin_unlock_irqrestore(&g_boot_lock, irq);
+
+    if (old_bindings != NULL)
+      {
+        boot_meta_free(old_bindings);
+      }
+  }
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+  if (reset_dma_heaps)
+    {
+      os_dma_reset_heaps();
+    }
+#else
+  (void)reset_dma_heaps;
+#endif
 }
 
 void os_platform_reset(void)
@@ -1134,24 +1270,76 @@ void os_platform_reset(void)
   g_boot_running = true;
   spin_unlock_irqrestore(&g_boot_lock, irq);
 
-  teardown_active_boot_resources();
+  teardown_active_boot_resources(true);
 
   irq = spin_lock_irqsave(&g_boot_lock);
-  memset(g_dma_bindings, 0, sizeof(g_dma_bindings));
   g_boot_running = false;
   spin_unlock_irqrestore(&g_boot_lock, irq);
+}
+
+static bool memory_windows_equal(const os_memory_window *a,
+                                 uint32_t a_count,
+                                 const os_memory_window *b,
+                                 uint32_t b_count)
+{
+  uint32_t i;
+
+  if (a_count != b_count)
+    {
+      return false;
+    }
+
+  if (a == b || a_count == 0u)
+    {
+      return true;
+    }
+
+  if (a == NULL || b == NULL)
+    {
+      return false;
+    }
+
+  for (i = 0u; i < a_count; i++)
+    {
+      if (a[i].cpu_base != b[i].cpu_base ||
+          a[i].dma_base != b[i].dma_base ||
+          a[i].size != b[i].size ||
+          a[i].master_mask != b[i].master_mask ||
+          a[i].access != b[i].access ||
+          a[i].cache_policy != b[i].cache_policy ||
+          a[i].cache_line_bytes != b[i].cache_line_bytes)
+        {
+          return false;
+        }
+
+      if (a[i].name != b[i].name)
+        {
+          if (a[i].name == NULL || b[i].name == NULL ||
+              strcmp(a[i].name, b[i].name) != 0)
+            {
+              return false;
+            }
+        }
+    }
+
+  return true;
 }
 
 static os_result boot_from_blob(const uint8_t *blob,
                                 uint32_t blob_bytes,
                                 const os_platform_boot_desc *boot_desc,
-                                bool *out_decode_failed)
+                                bool *out_decode_failed,
+                                bool force_teardown,
+                                bool cold_mem_inited)
 {
   irqstate_t irq;
   os_platform_memory_sync_fn mem_sync_fn;
+  bool had_active_boot;
+  bool did_teardown = false;
   os_result res;
   os_dtb_decoded_meta meta;
   char *err_msg = g_boot_err_scratch;
+  uint32_t dma_total = 0u;
   uint32_t s;
   uint32_t i;
 
@@ -1174,13 +1362,16 @@ static os_result boot_from_blob(const uint8_t *blob,
   g_boot_running = true;
   g_last_boot_error[0] = '\0';
   mem_sync_fn = g_memory_sync_fn;
+  had_active_boot = g_has_active_boot ||
+                    g_dma_bindings != NULL ||
+                    g_console_boot_clock_dev != NULL;
   spin_unlock_irqrestore(&g_boot_lock, irq);
 
-  teardown_active_boot_resources();
-
-  irq = spin_lock_irqsave(&g_boot_lock);
-  memset(g_dma_bindings, 0, sizeof(g_dma_bindings));
-  spin_unlock_irqrestore(&g_boot_lock, irq);
+  if (had_active_boot || force_teardown)
+    {
+      teardown_active_boot_resources(mem_sync_fn != NULL);
+      did_teardown = true;
+    }
 
   err_msg[0] = '\0';
   res = os_dtb_decode_into_pools(blob, blob_bytes, boot_desc,
@@ -1198,11 +1389,17 @@ static os_result boot_from_blob(const uint8_t *blob,
   g_active_boot_copy = *boot_desc;
   g_active_boot_copy.memory_windows = meta.memory_windows;
   g_active_boot_copy.memory_window_count = meta.memory_window_count;
+  g_active_boot_copy.onchip_heaps = boot_desc->onchip_heaps;
   g_has_active_boot = true;
   g_active_boot_desc = &g_active_boot_copy;
   g_active_meta = meta;
 
-  if (mem_sync_fn != NULL)
+  if (mem_sync_fn != NULL &&
+      !(cold_mem_inited && !did_teardown &&
+        memory_windows_equal(boot_desc->memory_windows,
+                             boot_desc->memory_window_count,
+                             g_active_boot_copy.memory_windows,
+                             g_active_boot_copy.memory_window_count)))
     {
       res = mem_sync_fn(g_active_boot_copy.memory_windows,
                         g_active_boot_copy.memory_window_count);
@@ -1221,6 +1418,54 @@ static os_result boot_from_blob(const uint8_t *blob,
           record_boot_error(err_msg);
           goto out;
         }
+    }
+
+  /* Dynamically allocate exact DMA binding table sized to decoded OS_RESOURCE_DMA count */
+  for (i = 0u; i < meta.device_count; i++)
+    {
+      const os_device_desc *d = &boot_desc->devices[i];
+      uint32_t r;
+
+      for (r = 0u; r < d->resource_count; r++)
+        {
+          if (d->resources[r].kind == OS_RESOURCE_DMA &&
+              d->resources[r].provider != NULL)
+            {
+              dma_total++;
+            }
+        }
+    }
+
+  if (dma_total > 0u)
+    {
+      dev_dma_binding *bindings;
+
+      if ((size_t)dma_total > SIZE_MAX / sizeof(dev_dma_binding))
+        {
+          g_has_active_boot = false;
+          g_active_boot_desc = NULL;
+          memset(&g_active_meta, 0, sizeof(g_active_meta));
+          record_boot_error("DMA binding table size overflow");
+          res = os_plat_res(OS_NO_MEMORY);
+          goto out;
+        }
+
+      bindings = (dev_dma_binding *)boot_meta_zalloc(
+          (size_t)dma_total * sizeof(dev_dma_binding));
+      if (bindings == NULL)
+        {
+          g_has_active_boot = false;
+          g_active_boot_desc = NULL;
+          memset(&g_active_meta, 0, sizeof(g_active_meta));
+          record_boot_error("out of memory allocating DMA binding table");
+          res = os_plat_res(OS_NO_MEMORY);
+          goto out;
+        }
+
+      irq = spin_lock_irqsave(&g_boot_lock);
+      g_dma_bindings = bindings;
+      g_dma_binding_cap = dma_total;
+      spin_unlock_irqrestore(&g_boot_lock, irq);
     }
 
   for (s = 0u; s < 6u; s++)
@@ -1295,15 +1540,17 @@ os_result os_platform_boot(const uint8_t *blob,
                            uint32_t blob_bytes,
                            const os_platform_boot_desc *boot_desc)
 {
-  return boot_from_blob(blob, blob_bytes, boot_desc, NULL);
+  return boot_from_blob(blob, blob_bytes, boot_desc, NULL, false, false);
 }
 
-os_result os_platform_boot_partition(const uint8_t *partition_blob,
-                                     uint32_t partition_bytes,
-                                     const os_platform_boot_desc *boot_desc)
+static os_result boot_partition_internal(const uint8_t *partition_blob,
+                                         uint32_t partition_bytes,
+                                         const os_platform_boot_desc *boot_desc,
+                                         bool cold_mem_inited)
 {
   irqstate_t irq;
   uint32_t part_flags = OS_BOOT_FLAG_FALLBACK_DTB;
+  bool fallback_needs_teardown = false;
 
   if (up_interrupt_context())
     {
@@ -1331,13 +1578,15 @@ os_result os_platform_boot_partition(const uint8_t *partition_blob,
         {
           bool decode_failed = false;
           os_result ext_res = boot_from_blob(partition_blob, partition_bytes,
-                                             boot_desc, &decode_failed);
+                                             boot_desc, &decode_failed,
+                                             false, cold_mem_inited);
           if (ext_res.code == OS_OK || !decode_failed)
             {
               return ext_res;
             }
 
           part_flags = OS_BOOT_FLAG_FALLBACK_DTB;
+          fallback_needs_teardown = true;
         }
     }
 
@@ -1352,7 +1601,17 @@ os_result os_platform_boot_partition(const uint8_t *partition_blob,
   return boot_from_blob(boot_desc->default_dtb,
                         boot_desc->default_dtb_size,
                         boot_desc,
-                        NULL);
+                        NULL,
+                        fallback_needs_teardown,
+                        cold_mem_inited && !fallback_needs_teardown);
+}
+
+os_result os_platform_boot_partition(const uint8_t *partition_blob,
+                                     uint32_t partition_bytes,
+                                     const os_platform_boot_desc *boot_desc)
+{
+  return boot_partition_internal(partition_blob, partition_bytes,
+                                 boot_desc, false);
 }
 
 os_result os_platform_boot_late(const uint8_t *partition_blob,
@@ -1364,6 +1623,7 @@ os_result os_platform_boot_late(const uint8_t *partition_blob,
   os_platform_early_retire_fn retire_fn;
   os_platform_board_late_fn board_fn;
   char err_msg[80];
+  bool cold_mem_inited = false;
   irqstate_t irq;
   os_result res;
 
@@ -1403,12 +1663,14 @@ os_result os_platform_boot_late(const uint8_t *partition_blob,
           os_platform_release_console_boot_clock();
           return res;
         }
+      cold_mem_inited = true;
     }
 
   /* Step 2: External Flash FDT check/fallback -> decode -> live memory_sync
    * -> multi-stage topological device probe (Stages 10..60).
    */
-  res = os_platform_boot_partition(partition_blob, partition_bytes, boot_desc);
+  res = boot_partition_internal(partition_blob, partition_bytes,
+                                boot_desc, cold_mem_inited);
   if (res.code != OS_OK)
     {
       os_platform_release_console_boot_clock();

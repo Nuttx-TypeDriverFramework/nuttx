@@ -25,8 +25,9 @@ class ModuleCatalogChecks(unittest.TestCase):
         self.board = modules / "ICS/boards/ics-stm32h723zg"
         self.soc = modules / "ST/soc/stm32/h7"
         self.driver = modules / "Winbond/devices/w25qxx"
+        self.phy = modules / "Motorcomm/devices/yt8512h"
         self.feature = self.extra / "software/any/vendor/crypto"
-        self.roots = [self.board, self.soc, self.driver, self.extra / "software"]
+        self.roots = [self.board, self.soc, self.driver, self.phy, self.extra / "software"]
         self.feature.mkdir(parents=True)
         self.feature_data = {"formatVersion": 1, "target": "Feature::Crypto", "kind": "SERVICE",
                              "version": "1.2.0", "sdkAbi": 1, "sourceDir": ".",
@@ -45,13 +46,13 @@ class ModuleCatalogChecks(unittest.TestCase):
         catalog = self.catalog()
         board, modules = catalog.resolve("ics-stm32h723zg:nsh")
         self.assertEqual(board.key, "NuttxModule::IcsH723Board:nsh")
-        self.assertEqual([m.kind for m in modules], ["SOC", "DRIVER", "BOARD"])
+        self.assertEqual([m.kind for m in modules], ["SOC", "DRIVER", "DRIVER", "BOARD"])
         self.assertEqual(catalog.resolve("sim:nsh")[1], [])
         self.assertEqual([m.kind for m in catalog.resolve(board.key, ["Feature::Crypto"])[1]],
-                         ["SOC", "DRIVER", "BOARD", "SERVICE"])
+                         ["SOC", "DRIVER", "DRIVER", "BOARD", "SERVICE"])
         relocated = self.extra / "relocated-board"
         shutil.copytree(self.board, relocated)
-        other = self.catalog([relocated, self.soc, self.driver])
+        other = self.catalog([relocated, self.soc, self.driver, self.phy])
         self.assertEqual(other.resolve(board.key)[0].module.root, relocated.resolve())
 
     def test_registration_conflict_and_isolation(self):
@@ -60,7 +61,7 @@ class ModuleCatalogChecks(unittest.TestCase):
         copied = self.extra / "copy"
         shutil.copytree(self.board, copied)
         a = self.catalog([self.board])
-        b = self.catalog([copied, self.soc, self.driver])
+        b = self.catalog([copied, self.soc, self.driver, self.phy])
         with self.assertRaisesRegex(ValueError, "already exists"):
             self.catalog([self.board, copied])
         with self.assertRaisesRegex(ValueError, "No matching dependency.*Stm32H7Soc"):
@@ -73,7 +74,7 @@ class ModuleCatalogChecks(unittest.TestCase):
         shutil.copytree(self.board, other)
         data = json.loads((other / "module.json").read_text())
         self.write(other, dict(data, target="Other::Board", nativeTarget="Other::NativeBoard"))
-        catalog = self.catalog([self.board, self.soc, self.driver, other])
+        catalog = self.catalog([self.board, self.soc, self.driver, self.phy, other])
         with self.assertRaisesRegex(ValueError, "Ambiguous board"):
             catalog.resolve("ics-stm32h723zg:nsh")
         self.assertEqual(catalog.resolve("Other::Board:nsh")[0].module.root, other.resolve())

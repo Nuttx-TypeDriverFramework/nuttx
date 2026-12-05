@@ -56,7 +56,18 @@ typedef enum os_dtb_field_kind
   OS_DTB_FIELD_REF_PROVIDER,
   OS_DTB_FIELD_REF_STORAGE,
   OS_DTB_FIELD_PTR_OR_NULL,
-  OS_DTB_FIELD_BYTES = 19u
+  OS_DTB_FIELD_BYTES = 19u,
+  OS_DTB_FIELD_ARRAY_U8 = 20u,
+  OS_DTB_FIELD_ARRAY_I8,
+  OS_DTB_FIELD_ARRAY_U16,
+  OS_DTB_FIELD_ARRAY_I16,
+  OS_DTB_FIELD_ARRAY_U32,
+  OS_DTB_FIELD_ARRAY_I32,
+  OS_DTB_FIELD_ARRAY_U64,
+  OS_DTB_FIELD_ARRAY_I64,
+  OS_DTB_FIELD_ARRAY_BOOL,
+  OS_DTB_FIELD_ARRAY_SIZE,
+  OS_DTB_FIELD_ARRAY_UINTPTR
 } os_dtb_field_kind;
 
 typedef struct os_dtb_field_desc
@@ -100,6 +111,9 @@ typedef struct os_driver_entry
   const os_driver *driver;
   const os_dtb_field_desc *hw_fields;
   uint16_t hw_field_count;
+  uintptr_t priv_pool;
+  uint32_t  priv_pool_cap;
+  uint32_t  priv_stride;
 } os_driver_entry;
 
 typedef struct os_provider_entry
@@ -131,6 +145,7 @@ typedef struct os_device_desc
   uint8_t *hw_config;
   uint8_t *family_config;
   uint8_t *runtime;
+  uintptr_t drv_priv;
 } os_device_desc;
 
 typedef struct os_alias_entry
@@ -153,6 +168,7 @@ typedef struct os_platform_boot_desc
   uint32_t storage_pool_count;
   const os_memory_window *memory_windows;
   uint32_t memory_window_count;
+  const os_onchip_heap_table_header *onchip_heaps;
   os_device_desc *devices;
   uint32_t device_capacity;
   os_resource *resource_pool;

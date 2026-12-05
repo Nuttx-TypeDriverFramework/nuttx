@@ -61,8 +61,10 @@ class SelectedBoardTest(unittest.TestCase):
             board_dir = install_lab_board(boards)
             soc = work / "chip checkout"
             driver = work / "driver checkout"
+            phy = work / "phy checkout"
             shutil.copytree(MODULES / "ST", soc, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
             shutil.copytree(MODULES / "Winbond", driver, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
+            shutil.copytree(MODULES / "Motorcomm", phy, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
             author = soc / "soc/stm32/h7/source-check/CSConfig.cs"
             author.parent.mkdir()
             author.write_text("""using CSConfig.Runtime;
@@ -83,7 +85,7 @@ internal sealed class NativeRule : Menu
             env = dict(os.environ, CSCONFIG_REGISTRY_ROOT=str(work / "registry"))
             project = work / "product"
             build = work / "build"
-            subprocess.run([*cli, "register", sdk / "nuttx", sdk / "apps", boards, soc, driver],
+            subprocess.run([*cli, "register", sdk / "nuttx", sdk / "apps", boards, soc, driver, phy],
                            env=env, check=True)
             subprocess.run([*cli, "init", project, "--kernel", "NuttX-ICS", "--apps", "NuttX-Apps",
                             "--board", "LabBoards/lab-h723", "--config", "nsh"], env=env, check=True)
@@ -125,7 +127,7 @@ internal sealed class NativeRule : Menu
             self.assertEqual(len(hw_vars["NUTTX_HARDWARE_FINGERPRINT"]), 64)
             self.assertEqual(
                 sorted(p.name for p in published.iterdir()),
-                ["board-dtb.hex", "board.dtb", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld", "typed_firmware.c"],
+                ["board-dtb.hex", "board.dtb", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld", "onchip_heap_spec.json", "typed_firmware.c"],
             )
 
             decoded_file = work / "decoded-dtb.json"
@@ -223,7 +225,7 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             self.assertEqual(
                 sorted(p.name for p in published.iterdir()),
                 ["board-dtb.hex", "board.dtb", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld",
-                 "lab-h723-b-dtb.hex", "lab-h723-b.dtb", "typed_firmware.c"],
+                 "lab-h723-b-dtb.hex", "lab-h723-b.dtb", "onchip_heap_spec.json", "typed_firmware.c"],
             )
             decoded_b = work / "decoded-b.json"
             subprocess.run([str(runtime), "decode-dtb", str(published / "lab-h723-b.dtb"),
@@ -244,13 +246,15 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             board_pkg = work / "board checkout"
             soc_pkg = work / "soc checkout"
             driver_pkg = work / "driver checkout"
+            phy_pkg = work / "phy checkout"
             shutil.copytree(MODULES / "ICS", board_pkg, ignore=shutil.ignore_patterns("bin", "obj"))
             shutil.copytree(MODULES / "ST", soc_pkg, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
             shutil.copytree(MODULES / "Winbond", driver_pkg, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
+            shutil.copytree(MODULES / "Motorcomm", phy_pkg, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
             env = dict(os.environ, CSCONFIG_REGISTRY_ROOT=str(work / "registry"))
             project = work / "product"
             build = work / "product build"
-            subprocess.run([*cli, "register", sdk / "nuttx", sdk / "apps", board_pkg, soc_pkg, driver_pkg],
+            subprocess.run([*cli, "register", sdk / "nuttx", sdk / "apps", board_pkg, soc_pkg, driver_pkg, phy_pkg],
                            env=env, check=True)
             subprocess.run([*cli, "init", project, "--kernel", "NuttX-ICS", "--apps", "NuttX-Apps",
                             "--board", "ICS/ics-stm32h723zg", "--config", "nsh"], env=env, check=True)
@@ -272,7 +276,7 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             self.assertEqual(
                 sorted(p.name for p in gen.iterdir()),
                 ["board-dtb.hex", "board.dtb", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld",
-                 "ics-stm32h723zg-b-dtb.hex", "ics-stm32h723zg-b.dtb", "typed_firmware.c"],
+                 "ics-stm32h723zg-b-dtb.hex", "ics-stm32h723zg-b.dtb", "onchip_heap_spec.json", "typed_firmware.c"],
             )
 
             decoded_path = work / "decoded.json"
@@ -302,8 +306,8 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             valid = author.read_text(encoding="utf-8")
             author.write_text(
                 valid.replace("rx: H723.PA10", "rx: H723.PB7")
-                .replace("line: UartFamily.Line(115200), rxMode: UartRx.Raw(),\n            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n            rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
-                         "line: UartFamily.Line(460800), rxMode: UartRx.Raw(),\n            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n            rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3"),
+                .replace("line: UartFamily.Line(115200), rxMode: UartRx.Raw(),\n                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n                    rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
+                         "line: UartFamily.Line(460800), rxMode: UartRx.Raw(),\n                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n                    rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3"),
                 encoding="utf-8",
             )
             subprocess.run(["cmake", "--build", str(build), "--target", "devicetree"], env=env, check=True)
@@ -317,12 +321,12 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
 
             for replacement, diagnostic in (
                 (('Console = "uart0"', 'Console = "missing_uart"'), "devicetree/board.cs:Chosen OSCFG_TOPOLOGY"),
-                (("line: UartFamily.Line(115200), rxMode: UartRx.Raw(),\n            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n            rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
-                  "line: UartFamily.Line(8300000), rxMode: UartRx.Raw(),\n            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n            rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3"), "OSCFG_CLOCK_CONFLICT: UART 'uart1' baudrate error for 8300000 bps exceeds 2%"),
-                (("rxMode: UartRx.Raw(),\n            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n            rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
-                  "rxMode: UartRx.Delimited(0),\n            txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq"), "devicetree/board.cs:Devices OSCFG_CONFIG_MISSING"),
-                (("rxMode: UartRx.Raw(),\n            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n            rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
-                  "rxMode: UartRx.Raw(),\n            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n            rxDma: null, txDma: null"), "devicetree/board.cs:Devices OSCFG_DMA_DOMAIN"),
+                (("line: UartFamily.Line(115200), rxMode: UartRx.Raw(),\n                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n                    rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
+                  "line: UartFamily.Line(8300000), rxMode: UartRx.Raw(),\n                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n                    rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3"), "OSCFG_CLOCK_CONFLICT: UART 'uart1' baudrate error for 8300000 bps exceeds 2%"),
+                (("rxMode: UartRx.Raw(),\n                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n                    rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
+                  "rxMode: UartRx.Delimited(0),\n                    txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq"), "devicetree/board.cs:Devices OSCFG_CONFIG_MISSING"),
+                (("rxMode: UartRx.Raw(),\n                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n                    rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
+                  "rxMode: UartRx.Raw(),\n                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n                    rxDma: null, txDma: null"), "devicetree/board.cs:Devices OSCFG_DMA_DOMAIN"),
                 (('Name => "ics-stm32h723zg";', 'Name => "ics-stm32h723zg"; public string ConfigName => "x";'), "devicetree/board.cs:ConfigName OSCFG_TOPOLOGY: ConfigName branching is forbidden"),
             ):
                 mutated = valid.replace(*replacement)
@@ -333,7 +337,7 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
                 self.assertNotEqual(failed.returncode, 0, f"Expected failure for {diagnostic}, output: {failed.stdout}{failed.stderr}")
                 self.assertIn(diagnostic, failed.stdout + failed.stderr)
 
-            for source_dir in ("board checkout", "soc checkout", "driver checkout"):
+            for source_dir in ("board checkout", "soc checkout", "driver checkout", "phy checkout"):
                 for folder in ("bin", "obj"):
                     self.assertFalse(any((work / source_dir).rglob(folder)))
 
@@ -345,15 +349,17 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             board_pkg = work / "board checkout"
             soc_pkg = work / "soc checkout"
             driver_pkg = work / "driver checkout"
+            phy_pkg = work / "phy checkout"
             shutil.copytree(MODULES / "ICS", board_pkg, ignore=shutil.ignore_patterns("bin", "obj"))
             shutil.copytree(MODULES / "ST", soc_pkg, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
             shutil.copytree(MODULES / "Winbond", driver_pkg, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
+            shutil.copytree(MODULES / "Motorcomm", phy_pkg, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
             env = dict(os.environ, CSCONFIG_REGISTRY_ROOT=str(work / "registry"))
             project = work / "product"
             ext_ws = work / "ext-ws"
             fw_build = work / "fw-build"
 
-            subprocess.run([*cli, "register", sdk / "nuttx", sdk / "apps", board_pkg, soc_pkg, driver_pkg],
+            subprocess.run([*cli, "register", sdk / "nuttx", sdk / "apps", board_pkg, soc_pkg, driver_pkg, phy_pkg],
                            env=env, check=True)
             subprocess.run([*cli, "init", project, "--kernel", "NuttX-ICS", "--apps", "NuttX-Apps",
                             "--board", "ICS/ics-stm32h723zg", "--config", "nsh"], env=env, check=True)
@@ -391,6 +397,7 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             self.assertTrue((ext_ws / "generated/typed/devices.h").is_file())
             self.assertTrue((ext_ws / "generated/typed/firmware_fingerprint.h").is_file())
             self.assertTrue((ext_ws / "generated/typed/firmware_layout.ld").is_file())
+            self.assertTrue((ext_ws / "generated/typed/onchip_heap_spec.json").is_file())
             self.assertTrue((ext_ws / "include/nuttx/config.h").is_file())
             self.assertTrue((fw_build / "dtb/ics-stm32h723zg.dtb").is_file())
             self.assertTrue((fw_build / "ics-h723-typed-uart-inputs.stamp").is_file())

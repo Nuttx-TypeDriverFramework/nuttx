@@ -4,6 +4,11 @@
 
 #include <stdio.h>
 #include <string.h>
+#ifdef __NuttX__
+#  include <nuttx/kmalloc.h>
+#else
+#  include <stdlib.h>
+#endif
 
 #define FDT_MAGIC                  UINT32_C(0xd00dfeed)
 #define FDT_BEGIN_NODE             UINT32_C(1)
@@ -13,14 +18,31 @@
 #define FDT_END                    UINT32_C(9)
 
 #define OS_FDT_MAX_DEPTH           16u
-#define OS_FDT_MAX_NODES           1024u
+#define OS_FDT_MAX_NODES           4096u
 #define OS_FDT_MAX_PROPS_PER_NODE  128u
 #define OS_DTB_MAX_SCHEMA_DEPTH    8u
-#define OS_DTB_MAX_PROVIDERS       64u
-#define OS_DTB_MAX_DEVICES         128u
-#define OS_DTB_MAX_FAMILIES        32u
-#define OS_DTB_MAX_STORAGE_POOLS   32u
-#define OS_DTB_MAX_MEMORY_WINDOWS  64u
+
+#ifdef __NuttX__
+static inline void *dtb_tmp_zalloc(size_t bytes)
+{
+  return kmm_zalloc(bytes);
+}
+
+static inline void dtb_tmp_free(void *ptr)
+{
+  kmm_free(ptr);
+}
+#else
+static inline void *dtb_tmp_zalloc(size_t bytes)
+{
+  return calloc(1u, bytes);
+}
+
+static inline void dtb_tmp_free(void *ptr)
+{
+  free(ptr);
+}
+#endif
 
 typedef struct fdt_view
 {
@@ -61,18 +83,19 @@ typedef struct decode_ctx
   uint32_t arena_cap;
   uint32_t arena_used;
   uint32_t res_used;
-  uint32_t fam_dev_used[OS_DTB_MAX_FAMILIES];
-  uint32_t storage_used[OS_DTB_MAX_STORAGE_POOLS];
-  decoded_provider_slot providers[OS_DTB_MAX_PROVIDERS];
+  uint32_t *fam_dev_used;
+  uint32_t *drv_priv_used;
+  uint32_t *storage_used;
+  decoded_provider_slot *providers;
   uint32_t provider_count;
-  decoded_device_slot devices[OS_DTB_MAX_DEVICES];
+  uint32_t provider_cap;
+  decoded_device_slot *devices;
   uint32_t device_count;
+  uint32_t device_cap;
   os_family_kind cur_dev_family;
   char *err_buf;
   size_t err_cap;
 } decode_ctx;
-
-static decode_ctx g_decode_ctx;
 
 static uint32_t read_be32(const uint8_t *p)
 {
@@ -1186,6 +1209,36 @@ static bool parse_family_name(const char *s, os_family_kind *out_kind)
       *out_kind = OS_FAMILY_USB_NET;
       return true;
     }
+  if (strcmp(s, "gpio") == 0)
+    {
+      *out_kind = OS_FAMILY_GPIO;
+      return true;
+    }
+  if (strcmp(s, "pwm") == 0)
+    {
+      *out_kind = OS_FAMILY_PWM;
+      return true;
+    }
+  if (strcmp(s, "adc") == 0)
+    {
+      *out_kind = OS_FAMILY_ADC;
+      return true;
+    }
+  if (strcmp(s, "adc_stream") == 0)
+    {
+      *out_kind = OS_FAMILY_ADC_STREAM;
+      return true;
+    }
+  if (strcmp(s, "can") == 0)
+    {
+      *out_kind = OS_FAMILY_CAN;
+      return true;
+    }
+  if (strcmp(s, "eth") == 0)
+    {
+      *out_kind = OS_FAMILY_ETH;
+      return true;
+    }
   return false;
 }
 
@@ -1622,6 +1675,114 @@ static const os_dtb_field_desc *find_field_desc(const os_dtb_field_desc *fields,
   return NULL;
 }
 
+static bool is_companion_count_field(const char *name)
+{
+  size_t len;
+
+  if (name == NULL)
+    {
+      return false;
+    }
+
+  if (strcmp(name, "count") == 0)
+    {
+      return true;
+    }
+
+  len = strlen(name);
+  return len > 6u && strcmp(name + (len - 6u), "_count") == 0;
+}
+
+static bool map_scalar_array_kind(os_dtb_field_kind kind,
+                                  os_dtb_field_kind *out_scalar_kind,
+                                  uint16_t *out_elem_size,
+                                  size_t *out_elem_align,
+                                  uint32_t *out_cell_bytes)
+{
+  switch (kind)
+    {
+      case OS_DTB_FIELD_ARRAY_U8:
+        *out_scalar_kind = OS_DTB_FIELD_U8;
+        *out_elem_size   = 1u;
+        *out_elem_align  = 1u;
+        *out_cell_bytes  = 4u;
+        return true;
+
+      case OS_DTB_FIELD_ARRAY_I8:
+        *out_scalar_kind = OS_DTB_FIELD_I8;
+        *out_elem_size   = 1u;
+        *out_elem_align  = 1u;
+        *out_cell_bytes  = 4u;
+        return true;
+
+      case OS_DTB_FIELD_ARRAY_U16:
+        *out_scalar_kind = OS_DTB_FIELD_U16;
+        *out_elem_size   = 2u;
+        *out_elem_align  = _Alignof(uint16_t);
+        *out_cell_bytes  = 4u;
+        return true;
+
+      case OS_DTB_FIELD_ARRAY_I16:
+        *out_scalar_kind = OS_DTB_FIELD_I16;
+        *out_elem_size   = 2u;
+        *out_elem_align  = _Alignof(int16_t);
+        *out_cell_bytes  = 4u;
+        return true;
+
+      case OS_DTB_FIELD_ARRAY_U32:
+        *out_scalar_kind = OS_DTB_FIELD_U32;
+        *out_elem_size   = 4u;
+        *out_elem_align  = _Alignof(uint32_t);
+        *out_cell_bytes  = 4u;
+        return true;
+
+      case OS_DTB_FIELD_ARRAY_I32:
+        *out_scalar_kind = OS_DTB_FIELD_I32;
+        *out_elem_size   = 4u;
+        *out_elem_align  = _Alignof(int32_t);
+        *out_cell_bytes  = 4u;
+        return true;
+
+      case OS_DTB_FIELD_ARRAY_BOOL:
+        *out_scalar_kind = OS_DTB_FIELD_BOOL;
+        *out_elem_size   = (uint16_t)sizeof(bool);
+        *out_elem_align  = _Alignof(bool);
+        *out_cell_bytes  = 4u;
+        return true;
+
+      case OS_DTB_FIELD_ARRAY_U64:
+        *out_scalar_kind = OS_DTB_FIELD_U64;
+        *out_elem_size   = 8u;
+        *out_elem_align  = _Alignof(uint64_t);
+        *out_cell_bytes  = 8u;
+        return true;
+
+      case OS_DTB_FIELD_ARRAY_I64:
+        *out_scalar_kind = OS_DTB_FIELD_I64;
+        *out_elem_size   = 8u;
+        *out_elem_align  = _Alignof(int64_t);
+        *out_cell_bytes  = 8u;
+        return true;
+
+      case OS_DTB_FIELD_ARRAY_SIZE:
+        *out_scalar_kind = OS_DTB_FIELD_SIZE;
+        *out_elem_size   = (uint16_t)sizeof(size_t);
+        *out_elem_align  = _Alignof(size_t);
+        *out_cell_bytes  = 8u;
+        return true;
+
+      case OS_DTB_FIELD_ARRAY_UINTPTR:
+        *out_scalar_kind = OS_DTB_FIELD_UINTPTR;
+        *out_elem_size   = (uint16_t)sizeof(uintptr_t);
+        *out_elem_align  = _Alignof(uintptr_t);
+        *out_cell_bytes  = 8u;
+        return true;
+
+      default:
+        return false;
+    }
+}
+
 static os_result decode_struct_fields(decode_ctx *ctx,
                                       const fdt_node_ref *struct_node,
                                       const os_dtb_field_desc *fields,
@@ -1633,6 +1794,8 @@ static os_result decode_struct_fields(decode_ctx *ctx,
   uint32_t cursor;
   const char *item_name = NULL;
   uint16_t i;
+  bool has_prev_arr_count = false;
+  uint32_t prev_arr_count = 0u;
 
   if (depth > OS_DTB_MAX_SCHEMA_DEPTH)
     {
@@ -1703,6 +1866,7 @@ static os_result decode_struct_fields(decode_ctx *ctx,
       switch (f->kind)
         {
           case OS_DTB_FIELD_STRUCT:
+            has_prev_arr_count = false;
             if (!has_subnode || f->subfields == NULL || f->elem_size != f->size)
               {
                 return fail_decode(ctx, OS_TYPE_MISMATCH, "missing or invalid nested CStruct subnode");
@@ -1712,6 +1876,7 @@ static os_result decode_struct_fields(decode_ctx *ctx,
             break;
 
           case OS_DTB_FIELD_PTR_OR_NULL:
+            has_prev_arr_count = false;
             if (f->size != sizeof(uintptr_t))
               {
                 return fail_decode(ctx, OS_CONFIG_CONFLICT, "PTR_OR_NULL field is not pointer-sized");
@@ -1746,6 +1911,7 @@ static os_result decode_struct_fields(decode_ctx *ctx,
           case OS_DTB_FIELD_REF_STORAGE:
             {
               uint8_t *slice_ptr = NULL;
+              has_prev_arr_count = false;
               if (f->size != sizeof(uint8_t *))
                 {
                   return fail_decode(ctx, OS_CONFIG_CONFLICT, "REF_STORAGE field is not pointer-sized");
@@ -1776,10 +1942,12 @@ static os_result decode_struct_fields(decode_ctx *ctx,
               uint8_t *arr_buf;
               uint32_t idx;
 
+              has_prev_arr_count = false;
               if (!has_subnode || f->size != sizeof(uint8_t *) ||
+                  f->subfields == NULL || f->subfield_count == 0u ||
                   f->elem_size == 0u || f->max_count == 0u)
                 {
-                  return fail_decode(ctx, OS_TYPE_MISMATCH, "missing or invalid ARRAY subnode");
+                  return fail_decode(ctx, OS_TYPE_MISMATCH, "missing or invalid struct ARRAY subnode");
                 }
               if (!fdt_read_u32_prop(&subnode, "count", &arr_count) ||
                   arr_count == 0u || arr_count > f->max_count ||
@@ -1811,52 +1979,99 @@ static os_result decode_struct_fields(decode_ctx *ctx,
                       return fail_decode(ctx, OS_TYPE_MISMATCH, "missing ARRAY item-i subnode");
                     }
 
-                  if (f->subfields != NULL && f->subfield_count > 0u)
+                  OS_TRY(decode_struct_fields(ctx, &item_node, f->subfields,
+                                              f->subfield_count, elem_dst,
+                                              f->elem_size, depth + 1u));
+                }
+
+              memcpy(dst, &arr_buf, sizeof(uint8_t *));
+              has_prev_arr_count = true;
+              prev_arr_count = arr_count;
+              break;
+            }
+
+          case OS_DTB_FIELD_ARRAY_U8:
+          case OS_DTB_FIELD_ARRAY_I8:
+          case OS_DTB_FIELD_ARRAY_U16:
+          case OS_DTB_FIELD_ARRAY_I16:
+          case OS_DTB_FIELD_ARRAY_U32:
+          case OS_DTB_FIELD_ARRAY_I32:
+          case OS_DTB_FIELD_ARRAY_U64:
+          case OS_DTB_FIELD_ARRAY_I64:
+          case OS_DTB_FIELD_ARRAY_BOOL:
+          case OS_DTB_FIELD_ARRAY_SIZE:
+          case OS_DTB_FIELD_ARRAY_UINTPTR:
+            {
+              os_dtb_field_kind scalar_kind = OS_DTB_FIELD_U32;
+              uint16_t expected_elem_size = 0u;
+              size_t elem_align = 1u;
+              uint32_t cell_bytes = 4u;
+              uint32_t arr_count;
+              uint8_t *arr_buf = NULL;
+              uint32_t idx;
+
+              has_prev_arr_count = false;
+              if (!map_scalar_array_kind(f->kind, &scalar_kind,
+                                         &expected_elem_size, &elem_align,
+                                         &cell_bytes))
+                {
+                  return fail_decode(ctx, OS_CONFIG_CONFLICT, "unsupported scalar ARRAY kind");
+                }
+
+              if (!has_prop || f->size != sizeof(uint8_t *) ||
+                  f->subfields != NULL || f->subfield_count != 0u ||
+                  f->elem_size != expected_elem_size)
+                {
+                  return fail_decode(ctx, OS_TYPE_MISMATCH, "missing or invalid scalar ARRAY property");
+                }
+
+              if ((plen % cell_bytes) != 0u)
+                {
+                  return fail_decode(ctx, OS_TYPE_MISMATCH, "scalar ARRAY byte length misaligned");
+                }
+
+              arr_count = plen / cell_bytes;
+              if (arr_count > (uint32_t)f->max_count)
+                {
+                  return fail_decode(ctx, OS_NO_MEMORY, "scalar ARRAY count exceeds max_count");
+                }
+
+              if (arr_count > 0u)
+                {
+                  if ((size_t)arr_count > SIZE_MAX / (size_t)expected_elem_size)
                     {
-                      OS_TRY(decode_struct_fields(ctx, &item_node, f->subfields,
-                                                  f->subfield_count, elem_dst,
-                                                  f->elem_size, depth + 1u));
+                      return fail_decode(ctx, OS_NO_MEMORY, "scalar ARRAY byte size overflow");
                     }
-                  else
+
+                  arr_buf = arena_alloc(ctx, (size_t)arr_count * (size_t)expected_elem_size,
+                                        elem_align);
+                  if (arr_buf == NULL)
                     {
-                      const uint8_t *vdata = NULL;
-                      uint32_t vlen = 0u;
-                      os_dtb_field_kind skind;
-                      if (!fdt_get_prop(&item_node, "value", &vdata, &vlen))
-                        {
-                          return fail_decode(ctx, OS_TYPE_MISMATCH, "missing ARRAY scalar value");
-                        }
-                      if (f->elem_size == 1u)
-                        {
-                          skind = OS_DTB_FIELD_U8;
-                        }
-                      else if (f->elem_size == 2u)
-                        {
-                          skind = OS_DTB_FIELD_U16;
-                        }
-                      else if (f->elem_size == 4u)
-                        {
-                          skind = OS_DTB_FIELD_U32;
-                        }
-                      else if (f->elem_size == 8u)
-                        {
-                          skind = OS_DTB_FIELD_U64;
-                        }
-                      else
-                        {
-                          return fail_decode(ctx, OS_TYPE_MISMATCH, "unsupported ARRAY scalar elem_size");
-                        }
-                      OS_TRY(decode_scalar_value(ctx, skind, f->elem_size, vdata, vlen, elem_dst));
+                      return fail_decode(ctx, OS_NO_MEMORY, "config_arena exhausted on scalar ARRAY");
+                    }
+
+                  for (idx = 0u; idx < arr_count; idx++)
+                    {
+                      OS_TRY(decode_scalar_value(
+                          ctx,
+                          scalar_kind,
+                          expected_elem_size,
+                          pdata + (size_t)idx * (size_t)cell_bytes,
+                          cell_bytes,
+                          arr_buf + (size_t)idx * (size_t)expected_elem_size));
                     }
                 }
 
               memcpy(dst, &arr_buf, sizeof(uint8_t *));
+              has_prev_arr_count = true;
+              prev_arr_count = arr_count;
               break;
             }
 
           case OS_DTB_FIELD_BYTES:
             {
               os_dtb_bytes out_bytes;
+              has_prev_arr_count = false;
               if (!has_prop)
                 {
                   return fail_decode(ctx, OS_TYPE_MISMATCH, "missing BYTES property in struct");
@@ -1899,6 +2114,20 @@ static os_result decode_struct_fields(decode_ctx *ctx,
                 return fail_decode(ctx, OS_TYPE_MISMATCH, "missing scalar property in struct");
               }
             OS_TRY(decode_scalar_value(ctx, f->kind, f->size, pdata, plen, dst));
+            if (has_prev_arr_count &&
+                f->kind == OS_DTB_FIELD_U32 &&
+                f->size == sizeof(uint32_t) &&
+                is_companion_count_field(f->name))
+              {
+                uint32_t declared_count = 0u;
+                memcpy(&declared_count, dst, sizeof(uint32_t));
+                if (declared_count != prev_arr_count)
+                  {
+                    return fail_decode(ctx, OS_CONFIG_CONFLICT,
+                                       "ARRAY count field does not match decoded element count");
+                  }
+              }
+            has_prev_arr_count = false;
             break;
         }
     }
@@ -2022,14 +2251,17 @@ static os_result decode_memory_windows_node(decode_ctx *ctx,
                          "missing or invalid /memory-windows count");
     }
 
-  if (win_count > OS_DTB_MAX_MEMORY_WINDOWS ||
-      fdt_count_children(&mw_node) != win_count)
+  if (fdt_count_children(&mw_node) != win_count)
     {
       return fail_decode(ctx,
-                         win_count > OS_DTB_MAX_MEMORY_WINDOWS
-                           ? OS_NO_MEMORY
-                           : OS_INVALID_ARGUMENT,
+                         OS_INVALID_ARGUMENT,
                          "/memory-windows count mismatch");
+    }
+
+  if ((size_t)win_count > SIZE_MAX / sizeof(os_memory_window))
+    {
+      return fail_decode(ctx, OS_NO_MEMORY,
+                         "/memory-windows byte size overflow");
     }
 
   if (win_count == 0u)
@@ -2117,7 +2349,8 @@ static os_result decode_memory_windows_node(decode_ctx *ctx,
           dma_u64 > (uint64_t)UINTPTR_MAX ||
           (size_u64 - 1u) > (uint64_t)UINTPTR_MAX - dma_u64 ||
           access == 0u ||
-          (access & ~(uint32_t)(OS_MEMORY_ACCESS_RW | OS_MEMORY_ACCESS_EXECUTE)) != 0u ||
+          (access & ~(uint32_t)(OS_MEMORY_ACCESS_RW |
+                                OS_MEMORY_ACCESS_EXECUTE)) != 0u ||
           (cache_policy != OS_CACHE_POLICY_NONE &&
            cache_policy != OS_CACHE_POLICY_WRITE_THROUGH &&
            cache_policy != OS_CACHE_POLICY_WRITE_BACK) ||
@@ -2193,14 +2426,12 @@ static os_result decode_memory_windows_node(decode_ctx *ctx,
   return OS_RESULT_OK;
 }
 
-os_result os_dtb_decode_into_pools(const uint8_t *blob,
-                                   uint32_t blob_bytes,
-                                   const os_platform_boot_desc *boot_desc,
-                                   os_dtb_decoded_meta *out_meta,
-                                   char *err_buf,
-                                   size_t err_cap)
+static os_result dtb_decode_into_pools_impl(decode_ctx *ctx,
+                                            const uint8_t *blob,
+                                            uint32_t blob_bytes,
+                                            const os_platform_boot_desc *boot_desc,
+                                            os_dtb_decoded_meta *out_meta)
 {
-  decode_ctx *ctx = &g_decode_ctx;
   fdt_view view;
   fdt_node_ref root;
   fdt_node_ref providers_node;
@@ -2215,32 +2446,14 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
   const char *raw_board = NULL;
   uint32_t i;
 
-  if (err_buf != NULL && err_cap > 0u)
-    {
-      err_buf[0] = '\0';
-    }
-
-  if (out_meta != NULL)
-    {
-      memset(out_meta, 0, sizeof(*out_meta));
-    }
-
-  memset(ctx, 0, sizeof(*ctx));
-  ctx->boot_desc = boot_desc;
-  ctx->err_buf = err_buf;
-  ctx->err_cap = err_cap;
-
-  if (blob == NULL || boot_desc == NULL)
-    {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "NULL blob or boot_desc");
-    }
-
   if ((boot_desc->device_capacity > 0u && boot_desc->devices == NULL) ||
       (boot_desc->resource_capacity > 0u && boot_desc->resource_pool == NULL) ||
       (boot_desc->config_arena_bytes > 0u && boot_desc->config_arena == NULL) ||
       (boot_desc->alias_count > 0u && boot_desc->aliases == NULL) ||
-      boot_desc->family_count > OS_DTB_MAX_FAMILIES ||
-      boot_desc->storage_pool_count > OS_DTB_MAX_STORAGE_POOLS)
+      (boot_desc->driver_count > 0u && boot_desc->drivers == NULL) ||
+      (boot_desc->provider_count > 0u && boot_desc->providers == NULL) ||
+      (boot_desc->family_count > 0u && boot_desc->families == NULL) ||
+      (boot_desc->storage_pool_count > 0u && boot_desc->storage_pools == NULL))
     {
       return fail_decode(ctx, OS_INVALID_ARGUMENT, "invalid boot_desc pool pointers");
     }
@@ -2248,6 +2461,48 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
   OS_TRY(dtb_check_and_open(ctx, blob, blob_bytes,
                             boot_desc->expected_fingerprint, NULL,
                             &view, &root));
+
+  if (boot_desc->family_count > 0u)
+    {
+      if ((size_t)boot_desc->family_count > SIZE_MAX / sizeof(uint32_t))
+        {
+          return fail_decode(ctx, OS_NO_MEMORY, "family_count overflow");
+        }
+      ctx->fam_dev_used = (uint32_t *)dtb_tmp_zalloc(
+          (size_t)boot_desc->family_count * sizeof(uint32_t));
+      if (ctx->fam_dev_used == NULL)
+        {
+          return fail_decode(ctx, OS_NO_MEMORY, "out of memory allocating fam_dev_used");
+        }
+    }
+
+  if (boot_desc->driver_count > 0u)
+    {
+      if ((size_t)boot_desc->driver_count > SIZE_MAX / sizeof(uint32_t))
+        {
+          return fail_decode(ctx, OS_NO_MEMORY, "driver_count overflow");
+        }
+      ctx->drv_priv_used = (uint32_t *)dtb_tmp_zalloc(
+          (size_t)boot_desc->driver_count * sizeof(uint32_t));
+      if (ctx->drv_priv_used == NULL)
+        {
+          return fail_decode(ctx, OS_NO_MEMORY, "out of memory allocating drv_priv_used");
+        }
+    }
+
+  if (boot_desc->storage_pool_count > 0u)
+    {
+      if ((size_t)boot_desc->storage_pool_count > SIZE_MAX / sizeof(uint32_t))
+        {
+          return fail_decode(ctx, OS_NO_MEMORY, "storage_pool_count overflow");
+        }
+      ctx->storage_used = (uint32_t *)dtb_tmp_zalloc(
+          (size_t)boot_desc->storage_pool_count * sizeof(uint32_t));
+      if (ctx->storage_used == NULL)
+        {
+          return fail_decode(ctx, OS_NO_MEMORY, "out of memory allocating storage_used");
+        }
+    }
 
   ctx->arena_base = boot_desc->config_arena;
   ctx->arena_cap = boot_desc->config_arena_bytes;
@@ -2295,12 +2550,24 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
       return fail_decode(ctx, OS_INVALID_ARGUMENT, "missing /providers or count");
     }
 
-  if (declared_providers > OS_DTB_MAX_PROVIDERS ||
-      fdt_count_children(&providers_node) != declared_providers)
+  if (fdt_count_children(&providers_node) != declared_providers)
     {
-      return fail_decode(ctx,
-                         declared_providers > OS_DTB_MAX_PROVIDERS ? OS_NO_MEMORY : OS_INVALID_ARGUMENT,
-                         "/providers count mismatch");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "/providers count mismatch");
+    }
+
+  if (declared_providers > 0u)
+    {
+      if ((size_t)declared_providers > SIZE_MAX / sizeof(decoded_provider_slot))
+        {
+          return fail_decode(ctx, OS_NO_MEMORY, "/providers table size overflow");
+        }
+      ctx->providers = (decoded_provider_slot *)dtb_tmp_zalloc(
+          (size_t)declared_providers * sizeof(decoded_provider_slot));
+      if (ctx->providers == NULL)
+        {
+          return fail_decode(ctx, OS_NO_MEMORY, "out of memory allocating providers table");
+        }
+      ctx->provider_cap = declared_providers;
     }
 
   cursor = 0u;
@@ -2349,7 +2616,7 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
       ctx->provider_count++;
     }
 
-  /* 2. Decode /devices (Pass 1: identity, phandle, driver, family & runtime slot) */
+  /* 2. Decode /devices (Pass 1: identity, phandle, driver, priv, family & runtime slot) */
   if (!fdt_find_child(&root, "devices", &devices_node) ||
       !fdt_read_u32_prop(&devices_node, "count", &declared_devices))
     {
@@ -2361,10 +2628,24 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
       return fail_decode(ctx, OS_INVALID_ARGUMENT, "/devices child count != count property");
     }
 
-  if (declared_devices > boot_desc->device_capacity ||
-      declared_devices > OS_DTB_MAX_DEVICES)
+  if (declared_devices > boot_desc->device_capacity)
     {
       return fail_decode(ctx, OS_NO_MEMORY, "DTB device count exceeds firmware device_capacity");
+    }
+
+  if (declared_devices > 0u)
+    {
+      if ((size_t)declared_devices > SIZE_MAX / sizeof(decoded_device_slot))
+        {
+          return fail_decode(ctx, OS_NO_MEMORY, "/devices table size overflow");
+        }
+      ctx->devices = (decoded_device_slot *)dtb_tmp_zalloc(
+          (size_t)declared_devices * sizeof(decoded_device_slot));
+      if (ctx->devices == NULL)
+        {
+          return fail_decode(ctx, OS_NO_MEMORY, "out of memory allocating devices table");
+        }
+      ctx->device_cap = declared_devices;
     }
 
   cursor = 0u;
@@ -2379,6 +2660,7 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
       uint32_t init_lvl = 0u;
       os_family_kind fam_kind = OS_FAMILY_NONE;
       const os_driver_entry *matched_drv = NULL;
+      uint32_t d_idx = UINT32_MAX;
       const os_family_entry *matched_fam = NULL;
       uint32_t d;
 
@@ -2404,6 +2686,7 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
               strcmp(boot_desc->drivers[d].compatible, compat) == 0)
             {
               matched_drv = &boot_desc->drivers[d];
+              d_idx = d;
               break;
             }
         }
@@ -2422,6 +2705,57 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
             {
               return fail_decode(ctx, OS_TYPE_MISMATCH, "device driver-symbol mismatch");
             }
+        }
+
+      if (matched_drv->driver->priv_size > 0u)
+        {
+          size_t psize = matched_drv->driver->priv_size;
+          size_t palign = matched_drv->driver->priv_align;
+          uint32_t pslot;
+          size_t poff;
+          uintptr_t paddr;
+
+          if (palign == 0u || (palign & (palign - 1u)) != 0u)
+            {
+              return fail_decode(ctx, OS_ALIGNMENT_ERROR,
+                                 "driver priv_align is zero or not power of two");
+            }
+          if (matched_drv->priv_pool == 0u)
+            {
+              return fail_decode(ctx, OS_NO_MEMORY,
+                                 "driver priv_pool missing for non-zero priv_size");
+            }
+          if (matched_drv->priv_stride < psize)
+            {
+              return fail_decode(ctx, OS_CONFIG_CONFLICT,
+                                 "driver priv_stride smaller than priv_size");
+            }
+          if ((matched_drv->priv_pool % (uintptr_t)palign) != 0u ||
+              (matched_drv->priv_stride % palign) != 0u)
+            {
+              return fail_decode(ctx, OS_ALIGNMENT_ERROR,
+                                 "driver priv_pool or priv_stride misaligned");
+            }
+          if (ctx->drv_priv_used[d_idx] >= matched_drv->priv_pool_cap)
+            {
+              return fail_decode(ctx, OS_NO_MEMORY,
+                                 "driver priv_pool capacity exceeded");
+            }
+
+          pslot = ctx->drv_priv_used[d_idx]++;
+          if ((size_t)pslot > SIZE_MAX / (size_t)matched_drv->priv_stride)
+            {
+              return fail_decode(ctx, OS_NO_MEMORY,
+                                 "driver priv_pool offset overflow");
+            }
+          poff = (size_t)pslot * (size_t)matched_drv->priv_stride;
+          paddr = matched_drv->priv_pool + (uintptr_t)poff;
+          memset((uint8_t *)paddr, 0, psize);
+          dev->drv_priv = paddr;
+        }
+      else
+        {
+          dev->drv_priv = 0u;
         }
 
       if (fam_kind != OS_FAMILY_NONE)
@@ -2758,4 +3092,59 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob,
     }
 
   return OS_RESULT_OK;
+}
+
+os_result os_dtb_decode_into_pools(const uint8_t *blob,
+                                   uint32_t blob_bytes,
+                                   const os_platform_boot_desc *boot_desc,
+                                   os_dtb_decoded_meta *out_meta,
+                                   char *err_buf,
+                                   size_t err_cap)
+{
+  decode_ctx *ctx;
+  os_result res;
+
+  if (err_buf != NULL && err_cap > 0u)
+    {
+      err_buf[0] = '\0';
+    }
+
+  if (out_meta != NULL)
+    {
+      memset(out_meta, 0, sizeof(*out_meta));
+    }
+
+  if (blob == NULL || boot_desc == NULL)
+    {
+      if (err_buf != NULL && err_cap > 0u)
+        {
+          snprintf(err_buf, err_cap, "NULL blob or boot_desc");
+        }
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+
+  ctx = (decode_ctx *)dtb_tmp_zalloc(sizeof(decode_ctx));
+  if (ctx == NULL)
+    {
+      if (err_buf != NULL && err_cap > 0u)
+        {
+          snprintf(err_buf, err_cap, "out of memory allocating decode_ctx");
+        }
+      return os_plat_res(OS_NO_MEMORY);
+    }
+
+  ctx->boot_desc = boot_desc;
+  ctx->err_buf = err_buf;
+  ctx->err_cap = err_cap;
+
+  res = dtb_decode_into_pools_impl(ctx, blob, blob_bytes, boot_desc, out_meta);
+
+  dtb_tmp_free(ctx->devices);
+  dtb_tmp_free(ctx->providers);
+  dtb_tmp_free(ctx->storage_used);
+  dtb_tmp_free(ctx->drv_priv_used);
+  dtb_tmp_free(ctx->fam_dev_used);
+  dtb_tmp_free(ctx);
+
+  return res;
 }

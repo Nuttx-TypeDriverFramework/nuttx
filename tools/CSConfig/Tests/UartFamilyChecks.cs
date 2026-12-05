@@ -6,6 +6,7 @@ using CSConfig.NuttX.Families;
 
 TestUartFamilyRefAndPackageContract();
 TestUartNodeBaseFamilyConfigAndDmaCaps();
+TestDynamicCacheLinePortability64BAndUncached();
 TestLineAndDelimitedValidationMatrix();
 TestDmaDirectionMasterReachabilityAndDriverCaps();
 TestCapacityAggregationAndDerivedBoardSubset();
@@ -76,8 +77,11 @@ static void TestUartFamilyRefAndPackageContract()
         "UartRx.Delimited mismatch.");
 
     var delimLarge = UartRx.Delimited(600, delimiter: UartRxDelimiter.Lf);
-    Assert(delimLarge.RingBytes == 608,
-        "UartRx.Delimited(>512) must align default RingBytes up to 32B cache line.");
+    Assert(delimLarge.RingBytes == 600 && !delimLarge.HasExplicitRingBytes,
+        "UartRx.Delimited(>512) must defer cache-line rounding to the target chip.");
+    var delimLarge32 = new StubUartNode("uart_delim_32", UartFamily.Line(115200), delimLarge);
+    Assert(delimLarge32.EffectiveRxRingBytes == 608 && delimLarge32.Storage.Single().Align == 32u,
+        "UartNodeBase on 32B chip must align auto-sized delimited ring up to 608 (32B multiple).");
 
     var uartDriver = new DriverRef("stub_uart_driver", "stub,uart", "<stub_uart.h>", "STUB_UART", UartFamily.Ref);
     var supDma = UartFamily.Support(uartDriver, maxDevices: 2, txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma);
@@ -201,6 +205,43 @@ static void TestUartNodeBaseFamilyConfigAndDmaCaps()
            pollRxFields["rx_ring"] is CNull &&
            pollRxFields["rx_ring_bytes"] is CInt { Value: 0 },
         "Poll RX UART must keep OS_UART_RX_RAW while emitting rx_ring=CNull and rx_ring_bytes=0.");
+}
+
+static void TestDynamicCacheLinePortability64BAndUncached()
+{
+    IReadOnlyList<MemoryWindow> windows64B =
+    [
+        new MemoryWindow("DRAM", 0x80000000UL, 0x80000000UL, 64UL * 1024 * 1024, 0b0011UL, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 64u)
+    ];
+    IReadOnlyList<MemoryWindow> windowsUncached =
+    [
+        new MemoryWindow("SRAM", 0x20000000UL, 0x20000000UL, 128UL * 1024, 0b0011UL, MemoryAccess.ReadWrite, CachePolicy.None, 0u)
+    ];
+
+    Assert(ChipCacheGeometry.ResolveDcacheLineBytes(windows64B) == 64u, "64B windows must resolve to 64u.");
+    Assert(ChipCacheGeometry.ResolveDcacheLineBytes(windowsUncached) == 4u, "Uncached windows must floor to 4u.");
+
+    // 64B Cortex-A / RISC-V chip: auto-delimited ring rounds 600 -> 640, Storage align == 64u
+    var delim64 = new StubUartNode("u64_delim", UartFamily.Line(115200), UartRx.Delimited(600, UartRxDelimiter.Lf), windows: windows64B);
+    Assert(delim64.EffectiveCacheLineBytes == 64u &&
+           delim64.EffectiveRxRingBytes == 640u &&
+           delim64.Storage.Single().Align == 64u,
+        $"Expected 64B chip delim ring=640 align=64, got ring={delim64.EffectiveRxRingBytes} align={delim64.Storage.Single().Align}.");
+    AssertValid(delim64);
+
+    // 64B chip rejects 544 (multiple of 32, NOT 64) and accepts 576 (multiple of 64)
+    AssertError(new StubUartNode("u64_bad32", UartFamily.Line(115200), UartRx.Raw(ringBytes: 544), windows: windows64B), "OSCFG_DMA_DOMAIN:");
+    AssertValid(new StubUartNode("u64_ok64", UartFamily.Line(115200), UartRx.Raw(ringBytes: 576), windows: windows64B));
+
+    // Uncached M4 chip (4B floor): auto-delimited 600 stays 600, align=4u, and 520 (not multiple of 32) is valid
+    var delim4 = new StubUartNode("u4_delim", UartFamily.Line(115200), UartRx.Delimited(600, UartRxDelimiter.Lf), windows: windowsUncached);
+    Assert(delim4.EffectiveCacheLineBytes == 4u &&
+           delim4.EffectiveRxRingBytes == 600u &&
+           delim4.Storage.Single().Align == 4u,
+        $"Expected uncached 4B chip delim ring=600 align=4, got ring={delim4.EffectiveRxRingBytes} align={delim4.Storage.Single().Align}.");
+    AssertValid(delim4);
+    AssertValid(new StubUartNode("u4_ok520", UartFamily.Line(115200), UartRx.Raw(ringBytes: 520), windows: windowsUncached));
+    AssertError(new StubUartNode("u4_bad522", UartFamily.Line(115200), UartRx.Raw(ringBytes: 522), windows: windowsUncached), "OSCFG_DMA_DOMAIN:");
 }
 
 static void TestLineAndDelimitedValidationMatrix()

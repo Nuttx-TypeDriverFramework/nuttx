@@ -374,7 +374,18 @@ public static class BoardTreeLoader
                 continue;
             string modRoot = Path.GetDirectoryName(mf)!;
             string hostDir = Path.GetDirectoryName(Path.GetFullPath(Path.Combine(modRoot, hostRel)))!;
-            loaded.Add(GetOrLoadDeviceAssembly(modRoot, mf, hostDir));
+            string devAssemblyName = Path.GetFileNameWithoutExtension(hostRel);
+            string preloadedDevDll = Path.Combine(AppContext.BaseDirectory, devAssemblyName + ".dll");
+            if (File.Exists(preloadedDevDll))
+            {
+                var preloadedAsm = HostAlc.LoadFromAssemblyPath(Path.GetFullPath(preloadedDevDll));
+                SocByAssemblySimpleName[preloadedAsm.GetName().Name!] = preloadedAsm;
+                loaded.Add((preloadedAsm, preloadedDevDll));
+            }
+            else
+            {
+                loaded.Add(GetOrLoadDeviceAssembly(modRoot, mf, hostDir));
+            }
         }
         return loaded;
     }
