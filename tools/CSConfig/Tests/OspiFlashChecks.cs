@@ -1,3 +1,4 @@
+#:property PublishAot=false
 #:project ../Config/CSConfig.Config.csproj
 #:project ../Hardware/CSConfig.Hardware.csproj
 #:project ../Hosting/CSConfig.Hosting.csproj
@@ -23,21 +24,21 @@ string baseBaseline = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-st
 var h723 = STM32H723ZGT6.Chip;
 
 // 0. Vendor orthogonality: ST OSPI host node must have zero Winbond/W25Q coupling,
-//    and Winbond NOR spec in modules/Winbond must have zero ST/stm32/HAL_ coupling.
+//    and Winbond W25qxx host file in modules/Winbond must have zero ST/stm32/HAL_ coupling.
 {
-    string stOspiHost = File.ReadAllText(Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "host", "Stm32H7OspiFlashNode.cs"));
+    string stOspiHost = File.ReadAllText(Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "host", "OspiFlash.cs"));
     Check(!stOspiHost.Contains("W25Q", StringComparison.OrdinalIgnoreCase) &&
           !stOspiHost.Contains("Winbond", StringComparison.OrdinalIgnoreCase) &&
           !stOspiHost.Contains("0x00EF4020", StringComparison.OrdinalIgnoreCase),
-        "Stm32H7OspiFlashNode.cs must be vendor-neutral and contain no Winbond/W25Q512JV preset or JEDEC ID.");
+        "OspiFlash.cs must be vendor-neutral and contain no Winbond/W25Q512JV preset or JEDEC ID.");
 
-    string w25SpecPath = Path.Combine(repoRoot, "modules", "Winbond", "devices", "w25qxx", "host", "W25qxxNorSpec.cs");
-    Check(File.Exists(w25SpecPath), $"Missing Winbond NOR spec file: {w25SpecPath}");
-    string w25Spec = File.ReadAllText(w25SpecPath);
-    Check(!w25Spec.Contains("ST.", StringComparison.Ordinal) &&
-          !w25Spec.Contains("stm32", StringComparison.OrdinalIgnoreCase) &&
-          !w25Spec.Contains("HAL_", StringComparison.OrdinalIgnoreCase),
-        "W25qxxNorSpec.cs must contain zero ST/stm32/HAL references.");
+    string w25HostPath = Path.Combine(repoRoot, "modules", "Winbond", "devices", "w25qxx", "host", "W25qxx.cs");
+    Check(File.Exists(w25HostPath), $"Missing Winbond host file: {w25HostPath}");
+    string w25Host = File.ReadAllText(w25HostPath);
+    Check(!w25Host.Contains("ST.", StringComparison.Ordinal) &&
+          !w25Host.Contains("stm32", StringComparison.OrdinalIgnoreCase) &&
+          !w25Host.Contains("HAL_", StringComparison.OrdinalIgnoreCase),
+        "W25qxx.cs must contain zero ST/stm32/HAL references.");
 }
 
 // 1. Positive: Real ICS V1.3 board (33 devices: +ospi0 Stage 30) & board_b identical fingerprint
@@ -185,33 +186,36 @@ var h723 = STM32H723ZGT6.Chip;
 
     ExpectError("PinConflict-DuplicatePin", new OspiTestBoard(h723, clk, () =>
     [
-        Stm32H7OspiFlash.CreateQuad(
-            "ospi0", h723, clk, h723.OCTOSPI1,
-            ncs: h723.PG6, clk: h723.PB2,
-            io0: h723.PF8, io1: h723.PF8, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000),
-        MakeConsoleUart(h723, clk)
+        new OspiFlash("ospi0", h723.OCTOSPI1)
+        {
+            Ncs = h723.PG6, Clk = h723.PB2,
+            Data = [h723.PF8, h723.PF8, h723.PF7, h723.PF6],
+            Profile = OspiFixtures.TestNor64Mb, MaxHz = 100_000_000
+        },
+        MakeConsoleUart(h723)
     ]), "OSCFG_PIN_CONFLICT");
 
     ExpectError("PinConflict-WrongSignalPin", new OspiTestBoard(h723, clk, () =>
     [
-        Stm32H7OspiFlash.CreateQuad(
-            "ospi0", h723, clk, h723.OCTOSPI1,
-            ncs: h723.PG6, clk: h723.PA0, // PA0 does not carry OCTOSPIM_P1_CLK
-            io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000),
-        MakeConsoleUart(h723, clk)
+        new OspiFlash("ospi0", h723.OCTOSPI1)
+        {
+            Ncs = h723.PG6, Clk = h723.PA0, // PA0 does not carry OCTOSPIM_P1_CLK
+            Data = [h723.PF8, h723.PF9, h723.PF7, h723.PF6],
+            Profile = OspiFixtures.TestNor64Mb, MaxHz = 100_000_000
+        },
+        MakeConsoleUart(h723)
     ]), "OSCFG_PIN_CONFLICT");
 
     ExpectError("PinConflict-CrossDeviceCollision", new OspiTestBoard(h723, clk, () =>
     [
-        Stm32H7OspiFlash.CreateQuad(
-            "ospi0", h723, clk, h723.OCTOSPI1,
-            ncs: h723.PG6, clk: h723.PB2,
-            io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000),
-        Stm32H7Gpio.Output("clash", h723, h723.PF8),
-        MakeConsoleUart(h723, clk)
+        new OspiFlash("ospi0", h723.OCTOSPI1)
+        {
+            Ncs = h723.PG6, Clk = h723.PB2,
+            Data = [h723.PF8, h723.PF9, h723.PF7, h723.PF6],
+            Profile = OspiFixtures.TestNor64Mb, MaxHz = 100_000_000
+        },
+        new Gpio("clash", h723.PF8.ActiveHigh(), GpioMode.Output()),
+        MakeConsoleUart(h723)
     ]), "OSCFG_PIN_CONFLICT");
 }
 
@@ -221,82 +225,77 @@ var h723 = STM32H723ZGT6.Chip;
 
     ExpectError("Prescaler-Zero", new OspiTestBoard(h723, clk, () =>
     [
-        Stm32H7OspiFlash.CreateQuad(
-            "ospi0", h723, clk, h723.OCTOSPI1,
-            ncs: h723.PG6, clk: h723.PB2,
-            io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000,
-            clockPrescalerOverride: 0),
-        MakeConsoleUart(h723, clk)
+        new OspiFlash("ospi0", h723.OCTOSPI1)
+        {
+            Ncs = h723.PG6, Clk = h723.PB2,
+            Data = [h723.PF8, h723.PF9, h723.PF7, h723.PF6],
+            Profile = OspiFixtures.TestNor64Mb, MaxHz = 100_000_000,
+            ClockPrescaler = 0
+        },
+        MakeConsoleUart(h723)
     ]), "OSCFG_CLOCK_CONFLICT");
 
     ExpectError("Prescaler-Over256", new OspiTestBoard(h723, clk, () =>
     [
-        Stm32H7OspiFlash.CreateQuad(
-            "ospi0", h723, clk, h723.OCTOSPI1,
-            ncs: h723.PG6, clk: h723.PB2,
-            io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000,
-            clockPrescalerOverride: 257),
-        MakeConsoleUart(h723, clk)
+        new OspiFlash("ospi0", h723.OCTOSPI1)
+        {
+            Ncs = h723.PG6, Clk = h723.PB2,
+            Data = [h723.PF8, h723.PF9, h723.PF7, h723.PF6],
+            Profile = OspiFixtures.TestNor64Mb, MaxHz = 100_000_000,
+            ClockPrescaler = 257
+        },
+        MakeConsoleUart(h723)
     ]), "OSCFG_CLOCK_CONFLICT");
 
     ExpectError("Prescaler-AutoExceeds256", new OspiTestBoard(h723, clk, () =>
     [
-        Stm32H7OspiFlash.CreateQuad(
-            "ospi0", h723, clk, h723.OCTOSPI1,
-            ncs: h723.PG6, clk: h723.PB2,
-            io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiFixtures.TestNor64Mb, maxHz: 500_000), // 200M/256 = 781.25 kHz > 500 kHz
-        MakeConsoleUart(h723, clk)
+        new OspiFlash("ospi0", h723.OCTOSPI1)
+        {
+            Ncs = h723.PG6, Clk = h723.PB2,
+            Data = [h723.PF8, h723.PF9, h723.PF7, h723.PF6],
+            Profile = OspiFixtures.TestNor64Mb, MaxHz = 500_000 // 200M/256 = 781.25 kHz > 500 kHz
+        },
+        MakeConsoleUart(h723)
     ]), "OSCFG_CLOCK_CONFLICT");
 
     ExpectError("MaxHz-ExceedsProfile", new OspiTestBoard(h723, clk, () =>
     [
-        Stm32H7OspiFlash.CreateQuad(
-            "ospi0", h723, clk, h723.OCTOSPI1,
-            ncs: h723.PG6, clk: h723.PB2,
-            io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiFixtures.TestNor64Mb, maxHz: 120_000_000), // W25Q512JV ceiling is 104 MHz
-        MakeConsoleUart(h723, clk)
+        new OspiFlash("ospi0", h723.OCTOSPI1)
+        {
+            Ncs = h723.PG6, Clk = h723.PB2,
+            Data = [h723.PF8, h723.PF9, h723.PF7, h723.PF6],
+            Profile = OspiFixtures.TestNor64Mb, MaxHz = 120_000_000 // W25Q512JV ceiling is 104 MHz
+        },
+        MakeConsoleUart(h723)
     ]), "OSCFG_CLOCK_CONFLICT");
 
     ExpectError("Prescaler-ManualExceedsTarget", new OspiTestBoard(h723, clk, () =>
     [
-        Stm32H7OspiFlash.CreateQuad(
-            "ospi0", h723, clk, h723.OCTOSPI1,
-            ncs: h723.PG6, clk: h723.PB2,
-            io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000,
-            clockPrescalerOverride: 1), // 200 MHz / 1 = 200 MHz > 100 MHz
-        MakeConsoleUart(h723, clk)
+        new OspiFlash("ospi0", h723.OCTOSPI1)
+        {
+            Ncs = h723.PG6, Clk = h723.PB2,
+            Data = [h723.PF8, h723.PF9, h723.PF7, h723.PF6],
+            Profile = OspiFixtures.TestNor64Mb, MaxHz = 100_000_000,
+            ClockPrescaler = 1 // 200 MHz / 1 = 200 MHz > 100 MHz
+        },
+        MakeConsoleUart(h723)
     ]), "OSCFG_CLOCK_CONFLICT");
 }
 
-// 4. Negative: TransportMode.Dma & illegal NVIC priority
+// 4. Negative: Illegal NVIC priority (TransportMode.Dma is now unrepresentable at compile time via PollOrIrq)
 {
     var clk = MakeClockPlan(OspiClockSource.Pll2R);
 
-    ExpectError("Transport-DmaUnsupported", new OspiTestBoard(h723, clk, () =>
-    [
-        Stm32H7OspiFlash.CreateQuad(
-            "ospi0", h723, clk, h723.OCTOSPI1,
-            ncs: h723.PG6, clk: h723.PB2,
-            io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000,
-            transport: TransportMode.Dma),
-        MakeConsoleUart(h723, clk)
-    ]), "OSCFG_DMA_DOMAIN");
-
     ExpectError("IrqPriority-TooLow", new OspiTestBoard(h723, clk, () =>
     [
-        Stm32H7OspiFlash.CreateQuad(
-            "ospi0", h723, clk, h723.OCTOSPI1,
-            ncs: h723.PG6, clk: h723.PB2,
-            io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000,
-            nvicPriority: 7),
-        MakeConsoleUart(h723, clk)
+        new OspiFlash("ospi0", h723.OCTOSPI1)
+        {
+            Ncs = h723.PG6, Clk = h723.PB2,
+            Data = [h723.PF8, h723.PF9, h723.PF7, h723.PF6],
+            Profile = OspiFixtures.TestNor64Mb, MaxHz = 100_000_000,
+            NvicPriority = 7
+        },
+        MakeConsoleUart(h723)
     ]), "OSCFG_IRQ_CONFLICT");
 }
 
@@ -305,19 +304,20 @@ var h723 = STM32H723ZGT6.Chip;
     var clk = MakeClockPlan(OspiClockSource.D1Hclk); // 275 MHz HCLK -> prescaler 3 -> 91.67 MHz
     var board = new OspiTestBoard(h723, clk, () =>
     [
-        Stm32H7OspiFlash.CreateQuad(
-            "ospi0", h723, clk, h723.OCTOSPI1,
-            ncs: h723.PG6, clk: h723.PB2,
-            io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000,
-            allowXipExecute: false,
-            transport: TransportMode.Poll),
-        MakeConsoleUart(h723, clk)
+        new OspiFlash("ospi0", h723.OCTOSPI1)
+        {
+            Ncs = h723.PG6, Clk = h723.PB2,
+            Data = [h723.PF8, h723.PF9, h723.PF7, h723.PF6],
+            Profile = OspiFixtures.TestNor64Mb, MaxHz = 100_000_000,
+            AllowXipExecute = false,
+            Transfer = Io.Poll
+        },
+        MakeConsoleUart(h723)
     ]);
     var profile = HardwareProfile.From(board, mainSourceFile: "board.cs");
     profile.Validate();
 
-    var node = profile.MainPlatform.Devices.OfType<Stm32H7OspiFlashNode>().Single();
+    var node = profile.MainPlatform.Devices.OfType<OspiFlash>().Single();
     Check(node.EffectiveClockPrescaler == 3u, $"D1Hclk 275 MHz / 100 MHz must solve prescaler=3, got {node.EffectiveClockPrescaler}.");
     Check(node.Resources.Count() == 3, "Poll mode ospi0 must emit 3 resources (OSPI1 RCC + OCTOSPIM RCC + GPIO, no IRQ).");
 
@@ -348,40 +348,44 @@ var h723 = STM32H723ZGT6.Chip;
     // Negative: OCTOSPI2 rejects OCTOSPIM_P1 pins
     ExpectError("Ospi2-WrongPort1Pins", new DualOspiTestBoard(h723, clk, () =>
     [
-        Stm32H7OspiFlash.CreateQuad(
-            "ospi0", h723, clk, h723.OCTOSPI1,
-            ncs: h723.PG6, clk: h723.PB2,
-            io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000),
-        Stm32H7OspiFlash.CreateQuad(
-            "ospi1", h723, clk, h723.OCTOSPI2,
-            ncs: h723.PB6, clk: h723.PF10, // Port 1 pins, NOT Port 2!
-            io0: h723.PD11, io1: h723.PD12, io2: h723.PE2, io3: h723.PD13,
-            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000),
-        MakeConsoleUart(h723, clk)
+        new OspiFlash("ospi0", h723.OCTOSPI1)
+        {
+            Ncs = h723.PG6, Clk = h723.PB2,
+            Data = [h723.PF8, h723.PF9, h723.PF7, h723.PF6],
+            Profile = OspiFixtures.TestNor64Mb, MaxHz = 100_000_000
+        },
+        new OspiFlash("ospi1", h723.OCTOSPI2)
+        {
+            Ncs = h723.PB6, Clk = h723.PF10, // Port 1 pins, NOT Port 2!
+            Data = [h723.PD11, h723.PD12, h723.PE2, h723.PD13],
+            Profile = OspiFixtures.TestNor64Mb, MaxHz = 100_000_000
+        },
+        MakeConsoleUart(h723)
     ]), "OSCFG_PIN_CONFLICT");
 
     // Positive: Dual OCTOSPI1 + OCTOSPI2 board
     var dualBoard = new DualOspiTestBoard(h723, clk, () =>
     [
-        Stm32H7OspiFlash.CreateQuad(
-            "ospi0", h723, clk, h723.OCTOSPI1,
-            ncs: h723.PG6, clk: h723.PB2,
-            io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000),
-        Stm32H7OspiFlash.CreateQuad(
-            "ospi1", h723, clk, h723.OCTOSPI2,
-            ncs: h723.PG12, clk: h723.PF4,
-            io0: h723.PF0, io1: h723.PF1, io2: h723.PF2, io3: h723.PF3,
-            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000),
-        MakeConsoleUart(h723, clk)
+        new OspiFlash("ospi0", h723.OCTOSPI1)
+        {
+            Ncs = h723.PG6, Clk = h723.PB2,
+            Data = [h723.PF8, h723.PF9, h723.PF7, h723.PF6],
+            Profile = OspiFixtures.TestNor64Mb, MaxHz = 100_000_000
+        },
+        new OspiFlash("ospi1", h723.OCTOSPI2)
+        {
+            Ncs = h723.PG12, Clk = h723.PF4,
+            Data = [h723.PF0, h723.PF1, h723.PF2, h723.PF3],
+            Profile = OspiFixtures.TestNor64Mb, MaxHz = 100_000_000
+        },
+        MakeConsoleUart(h723)
     ]);
 
     var dualProfile = HardwareProfile.From(dualBoard, mainSourceFile: "dual_ospi_board.cs");
     dualProfile.Validate();
 
-    var ospiNodes = dualProfile.MainPlatform.Devices.OfType<Stm32H7OspiFlashNode>().ToDictionary(d => d.Name, StringComparer.Ordinal);
-    Check(ospiNodes.Count == 2, "Dual OSPI board must have exactly 2 Stm32H7OspiFlashNode instances.");
+    var ospiNodes = dualProfile.MainPlatform.Devices.OfType<OspiFlash>().ToDictionary(d => d.Name, StringComparer.Ordinal);
+    Check(ospiNodes.Count == 2, "Dual OSPI board must have exactly 2 OspiFlash instances.");
     Check(ospiNodes["ospi0"].IoPort == 1 && ospiNodes["ospi0"].MpuRegion == 12, "ospi0 must map to io_port=1, mpu_region=12.");
     Check(ospiNodes["ospi1"].IoPort == 2 && ospiNodes["ospi1"].MpuRegion == 13, "ospi1 must map to io_port=2, mpu_region=13.");
 
@@ -635,7 +639,7 @@ static void ExpectError(string label, BoardDefinition board, string expectedTag)
     throw new InvalidOperationException($"[{label}] expected validation error '{expectedTag}', but succeeded.");
 }
 
-static Stm32H7ClockPlanAdapter MakeClockPlan(OspiClockSource ospiSrc) => Stm32H7Clock.From(new H723ClockPlan
+static H723ClockPlan MakeClockPlan(OspiClockSource ospiSrc) => new()
 {
     HseCrystalHz = 8_000_000,
     Pll1Source = Pll1ClockSource.HseCrystal,
@@ -653,14 +657,14 @@ static Stm32H7ClockPlanAdapter MakeClockPlan(OspiClockSource ospiSrc) => Stm32H7
     Apb2Divider = 2,
     Apb3Divider = 2,
     Apb4Divider = 2
-});
+};
 
-static Stm32H7UartNode MakeConsoleUart(PartSelection chip, Stm32H7ClockPlanAdapter clk) =>
-    Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw());
+static Uart MakeConsoleUart(PartSelection chip) =>
+    new("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 };
 
 static class OspiFixtures
 {
-    public static OspiNorProfile TestNor64Mb { get; } = new(
+    public static QuadNorSpec TestNor64Mb { get; } = new(
         Name: "TestNor64Mb",
         ExpectedJedecId: 0x00EF4020u,
         TotalBytes: 64u * 1024u * 1024u,
@@ -676,13 +680,13 @@ static class OspiFixtures
         MaxHz: 104_000_000u);
 }
 
-sealed class OspiTestBoard(PartSelection chip, Stm32H7ClockPlanAdapter clk, Func<IEnumerable<IDeviceNode>> devicesFactory) : BoardDefinition
+sealed class OspiTestBoard(PartSelection chip, H723ClockPlan clk, Func<IEnumerable<IDeviceNode>> devicesFactory) : BoardDefinition
 {
     public override string Name => "ospi-test";
     public override IChip Chip => chip;
     public override IClockPlan Clock => clk;
     public override IEnumerable<IDeviceNode> Devices => devicesFactory();
-    public override Aliases Aliases => new() { ["debug"] = "uart0", ["ospi0"] = "ospi0" };
+    public override Aliases Aliases => [Alias.Required("debug", "uart0"), Alias.Required("ospi0", "ospi0")];
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
@@ -690,13 +694,13 @@ sealed class OspiTestBoard(PartSelection chip, Stm32H7ClockPlanAdapter clk, Func
     };
 }
 
-sealed class DualOspiTestBoard(PartSelection chip, Stm32H7ClockPlanAdapter clk, Func<IEnumerable<IDeviceNode>> devicesFactory) : BoardDefinition
+sealed class DualOspiTestBoard(PartSelection chip, H723ClockPlan clk, Func<IEnumerable<IDeviceNode>> devicesFactory) : BoardDefinition
 {
     public override string Name => "dual-ospi-test";
     public override IChip Chip => chip;
     public override IClockPlan Clock => clk;
     public override IEnumerable<IDeviceNode> Devices => devicesFactory();
-    public override Aliases Aliases => new() { ["debug"] = "uart0", ["ospi0"] = "ospi0", ["ospi1"] = "ospi1" };
+    public override Aliases Aliases => [Alias.Required("debug", "uart0"), Alias.Required("ospi0", "ospi0"), Alias.Required("ospi1", "ospi1")];
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
@@ -707,7 +711,7 @@ sealed class DualOspiTestBoard(PartSelection chip, Stm32H7ClockPlanAdapter clk, 
 sealed class SingleOspiPlusW25qSupportBoard : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    internal static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    internal static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000,
         Pll1Source = Pll1ClockSource.HseCrystal,
@@ -716,7 +720,7 @@ sealed class SingleOspiPlusW25qSupportBoard : BoardDefinition
         OspiSource = OspiClockSource.Pll2R,
         SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
 
     internal static readonly DriverRef SyntheticW25qxxDriver = new(
         Symbol: "w25qxx_driver",
@@ -732,15 +736,15 @@ sealed class SingleOspiPlusW25qSupportBoard : BoardDefinition
     public override IClockPlan Clock => Clk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-            UartFamily.Line(115200), UartRx.Raw()),
-        Stm32H7OspiFlash.CreateQuad(
-            "ospi0", H723, Clk, H723.OCTOSPI1,
-            ncs: H723.PG6, clk: H723.PB2,
-            io0: H723.PF8, io1: H723.PF9, io2: H723.PF7, io3: H723.PF6,
-            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000)
+        new Uart("uart0", H723.USART1) { Tx = H723.PA9, Rx = H723.PA10 },
+        new OspiFlash("ospi0", H723.OCTOSPI1)
+        {
+            Ncs = H723.PG6, Clk = H723.PB2,
+            Data = [H723.PF8, H723.PF9, H723.PF7, H723.PF6],
+            Profile = OspiFixtures.TestNor64Mb, MaxHz = 100_000_000
+        }
     ];
-    public override Aliases Aliases => new() { ["debug"] = "uart0" };
+    public override Aliases Aliases => [Alias.Required("debug", "uart0")];
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
@@ -757,23 +761,24 @@ sealed class DerivedDualOspiOverQuotaBoard : DerivedBoard<SingleOspiPlusW25qSupp
         get
         {
             var h7 = (PartSelection)Chip;
-            var clk = (Stm32H7ClockPlanAdapter)Clock;
             return
             [
                 Base.Device("uart0"),
-                Stm32H7OspiFlash.CreateQuad(
-                    "ospi0", h7, clk, h7.OCTOSPI1,
-                    ncs: h7.PG6, clk: h7.PB2,
-                    io0: h7.PF8, io1: h7.PF9, io2: h7.PF7, io3: h7.PF6,
-                    profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000),
-                Stm32H7OspiFlash.CreateQuad(
-                    "ospi1", h7, clk, h7.OCTOSPI2,
-                    ncs: h7.PG12, clk: h7.PF4,
-                    io0: h7.PF0, io1: h7.PF1, io2: h7.PF2, io3: h7.PF3,
-                    profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000)
+                new OspiFlash("ospi0", h7.OCTOSPI1)
+                {
+                    Ncs = h7.PG6, Clk = h7.PB2,
+                    Data = [h7.PF8, h7.PF9, h7.PF7, h7.PF6],
+                    Profile = OspiFixtures.TestNor64Mb, MaxHz = 100_000_000
+                },
+                new OspiFlash("ospi1", h7.OCTOSPI2)
+                {
+                    Ncs = h7.PG12, Clk = h7.PF4,
+                    Data = [h7.PF0, h7.PF1, h7.PF2, h7.PF3],
+                    Profile = OspiFixtures.TestNor64Mb, MaxHz = 100_000_000
+                }
             ];
         }
     }
-    public override Aliases Aliases => new() { ["debug"] = "uart0" };
+    public override Aliases Aliases => [Alias.Bind("debug", "uart0")];
     public override Chosen Chosen => new() { Console = "uart0" };
 }

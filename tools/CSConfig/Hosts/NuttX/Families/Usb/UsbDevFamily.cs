@@ -71,10 +71,14 @@ public sealed class UsbDevFamily : IFamilyPackage
 
     public IReadOnlyList<IDeviceNode> CompilePlatformDevices(
         IReadOnlyList<IDeviceNode> devices,
-        ValidationContext ctx,
-        string boardSourceFile,
-        string? sourceRootDirectory) =>
-        UsbCompositeCompiler.CompilePlatform(devices, ctx, boardSourceFile, sourceRootDirectory);
+        PlatformCompileContext compileCtx,
+        ValidationContext ctx) =>
+        UsbCompositeCompiler.CompilePlatform(
+            devices,
+            ctx,
+            compileCtx.BoardSourceFile,
+            compileCtx.SourceRootDirectory,
+            compileCtx);
 
     public string? DescribeDevice(IDeviceNode node)
     {
@@ -465,58 +469,50 @@ public sealed class UsbDevFamily : IFamilyPackage
         ((value + align - 1UL) / align) * align;
 }
 
-public abstract class UsbDevNodeBase : IUsbDeviceNode, IDmaTransportNode
+public abstract record UsbDevNodeBase : DeviceNode, IUsbDeviceNode, IBindableDeviceNode, IDmaTransportNode
 {
     private StorageRequest? setupDmaStorage;
     private StorageRequest? ep0Storage;
 
     protected UsbDevNodeBase(
         string name,
-        UsbPhyKind phy,
-        TransportMode transport,
-        UsbDeviceIdentity identity,
-        uint ep0BufBytes = UsbDevFamily.DefaultEp0BufBytes,
-        byte msOs20VendorCode = UsbDescriptorLimits.DefaultMsOs20VendorCode,
-        CompiledUsbTopology? compiledTopology = null,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
+        : base(name, callerFile, callerMember, source)
     {
-        Name = name;
-        Phy = phy;
-        Transport = transport;
-        Identity = identity;
-        Ep0BufBytes = ep0BufBytes;
-        MsOs20VendorCode = msOs20VendorCode;
-        CompiledTopology = compiledTopology;
-        Source = source ?? new SourceRef(callerFile, callerMember);
     }
 
-    public string Name { get; }
-    public virtual IDeviceNode? Parent => null;
-    public FamilyRef Family => UsbDevFamily.Ref;
-    public abstract DriverRef Driver { get; }
-    public SourceRef Source { get; }
-    public virtual InitLevel Level => InitLevel.Bus;
-    public abstract IEnumerable<ResourceUse> Resources { get; }
-    public abstract CValue HwConfig { get; }
+    public override FamilyRef Family => UsbDevFamily.Ref;
 
-    public UsbPhyKind Phy { get; }
-    public TransportMode Transport { get; }
-    public UsbDeviceIdentity Identity { get; }
-    public uint Ep0BufBytes { get; }
-    public byte MsOs20VendorCode { get; }
-    public CompiledUsbTopology? CompiledTopology { get; }
+    public abstract UsbPhyKind PhyKind { get; }
+    UsbPhyKind IUsbDeviceNode.Phy => PhyKind;
+
+    public abstract TransportMode Transport { get; }
+    public required UsbDeviceIdentity Identity { get; init; }
+    public uint Ep0BufBytes { get; init; } = UsbDevFamily.DefaultEp0BufBytes;
+    public byte MsOs20VendorCode { get; init; } = UsbDescriptorLimits.DefaultMsOs20VendorCode;
+    public CompiledUsbTopology? CompiledTopology { get; init; }
 
     public abstract byte MaxDeviceEndpoints { get; }
     public abstract ushort TotalFifoWords { get; }
-    public abstract IUsbDeviceNode WithCompiledTopology(CompiledUsbTopology topology);
+
+    public virtual IUsbDeviceNode WithCompiledTopology(CompiledUsbTopology topology)
+    {
+        ArgumentNullException.ThrowIfNull(topology);
+        return this with { CompiledTopology = topology };
+    }
+
+    public virtual IDeviceNode Bind(NodeBindContext ctx) =>
+        ctx.IsRemapOnly ? this with { } : this with { CompiledTopology = null };
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
     public bool UsesDmaTransport => Transport == TransportMode.Dma;
 
     protected virtual IChip? Chip => null;
     protected virtual IReadOnlyList<MemoryWindow> MemoryWindows => Chip?.MemoryWindows ?? [];
-    protected virtual string? BufferMemoryDomain => null;
+    public virtual string? BufferMemoryDomain { get; init; }
     protected virtual uint? TxDmaMasterId => null;
     protected virtual uint? RxDmaMasterId => null;
     protected virtual ushort TxDmaAlignBytes => 4;
@@ -527,30 +523,23 @@ public abstract class UsbDevNodeBase : IUsbDeviceNode, IDmaTransportNode
     public uint CacheLineBytes => FamilyDmaValidation.ResolveDcacheLineBytes(Chip, MemoryWindows);
     public uint EffectiveSetupDmaBufBytes => UsbDevFamily.ComputeSetupDmaBufBytes(CacheLineBytes);
 
-    protected StorageRequest SetupDmaStorage
-    {
-        get
-        {
-            uint bytes = EffectiveSetupDmaBufBytes;
-            uint align = CacheLineBytes;
-            if (setupDmaStorage is null || setupDmaStorage.Bytes != bytes || setupDmaStorage.Align != align)
-                setupDmaStorage = new StorageRequest($"{Name}_setup_dma", bytes, align, BufferMemoryDomain);
-            return setupDmaStorage;
-        }
-    }
+    protected StorageRequest SetupDmaStorage =>
+        StorageRequest.GetOrRebuild(
+            ref setupDmaStorage,
+            $"{Name}_setup_dma",
+            EffectiveSetupDmaBufBytes,
+            CacheLineBytes,
+            BufferMemoryDomain);
 
-    protected StorageRequest Ep0Storage
-    {
-        get
-        {
-            uint align = CacheLineBytes;
-            if (ep0Storage is null || ep0Storage.Align != align)
-                ep0Storage = new StorageRequest($"{Name}_ep0_buf", Ep0BufBytes, align, BufferMemoryDomain);
-            return ep0Storage;
-        }
-    }
+    protected StorageRequest Ep0Storage =>
+        StorageRequest.GetOrRebuild(
+            ref ep0Storage,
+            $"{Name}_ep0_buf",
+            Ep0BufBytes,
+            CacheLineBytes,
+            BufferMemoryDomain);
 
-    public virtual IEnumerable<StorageRequest> Storage => [SetupDmaStorage, Ep0Storage];
+    public override IEnumerable<StorageRequest> Storage => [SetupDmaStorage, Ep0Storage];
 
     public FamilyDmaCaps DmaCaps
     {
@@ -570,7 +559,7 @@ public abstract class UsbDevNodeBase : IUsbDeviceNode, IDmaTransportNode
         }
     }
 
-    public CValue FamilyConfig
+    public override CValue FamilyConfig
     {
         get
         {
@@ -592,12 +581,12 @@ public abstract class UsbDevNodeBase : IUsbDeviceNode, IDmaTransportNode
                     new CField("dma", DmaCaps.ToCStruct()),
                     new CField("msos20_vendor_code", new CInt(topo?.MsOs20VendorCode ?? MsOs20VendorCode, CIntKind.U8)),
                     new CField("max_endpoints", new CInt(MaxDeviceEndpoints, CIntKind.U8)),
-                    new CField("hs_capable", new CBool(topo?.HsCapable ?? (Phy == UsbPhyKind.ExternalUlpiHs)))
+                    new CField("hs_capable", new CBool(topo?.HsCapable ?? (PhyKind == UsbPhyKind.ExternalUlpiHs)))
                 ]);
         }
     }
 
-    public virtual void Validate(ValidationContext ctx)
+    public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
 

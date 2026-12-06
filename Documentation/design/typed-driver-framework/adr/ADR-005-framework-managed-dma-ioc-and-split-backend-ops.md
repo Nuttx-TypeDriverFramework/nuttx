@@ -17,10 +17,12 @@
 public enum TransportMode { Poll = 0, Irq = 1, Dma = 2 }
 
 // 场景 A（中高端芯片 STM32H7）：收发全走 Dma，分配 512B 内核循环接收环
-Stm32H7Uart.Create("uart0", H723, ClockPlan, H723.USART1, tx: H723.PA9, rx: H723.PA10,
-    line: UartFamily.Line(115200), rxMode: UartRx.Raw(ringBytes: 512),
-    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
-    rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1);
+new Uart("uart0", H723.USART1)
+{
+    Tx = H723.PA9, Rx = H723.PA10,
+    Line = UartFamily.Line(115200), RxMode = UartRx.Raw(ringBytes: 512),
+    RxIo = Io.Dma(H723.DMA1.Stream0), TxIo = Io.Dma(H723.DMA1.Stream1),
+};
 
 // 场景 B（无硬件 FIFO、无空闲 DMA 的低端芯片跑高波特率）：
 // TX 走 Poll（0 中断开销直推寄存器），RX 走 Irq（后台极简入环防丢包）
@@ -34,7 +36,7 @@ LowEndUart.Create("uart2", F103, ClockPlan, F103.USART3, tx: F103.PB10, rx: F103
     txTransport: TransportMode.Poll, rxTransport: TransportMode.Poll);
 
 // 场景 D（SPI 总线）：小芯片无 DMA 直接选 Poll（比字节中断快且极简）；大芯片选 Dma（微包自动借道 Poll）
-Stm32H7Spi.Create("spi4", H723, ClockPlan, H723.SPI4, ..., transport: TransportMode.Dma);
+new Spi("spi4", H723.SPI4) { Sck = H723.PE2, Miso = H723.PE5, Mosi = H723.PE6, Transfer = Io.Dma(rx: H723.DMA1.Stream4, tx: H723.DMA1.Stream5) };
 ```
 
 ```c

@@ -6,6 +6,7 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -364,7 +365,7 @@ static void TestMultiDeviceTopologyDtbRoundtrip(string workDir, string cliDll, s
         new TestClockPlan(),
         [childDev, busParent],
         [dmaProvider, clkProvider],
-        new Aliases { ["storage"] = "flash0", ["bus"] = "spi1" },
+        [Alias.Bind("storage", "flash0"), Alias.Bind("bus", "spi1")],
         new Chosen { Console = "spi1" });
 
     byte[] dtb = PlatformDtbWriter.Write(platform, fp);
@@ -444,7 +445,7 @@ static void VerifyCrossDecoderParity(
     }
 
     var cAliasProps = cNodes.GetProperty("aliases").GetProperty("properties");
-    foreach (var (alias, target) in platform.Aliases)
+    foreach (var (alias, target) in platform.Aliases.Pairs)
         Assert(cAliasProps.GetProperty(alias).GetProperty("string").GetString() == target, $"C alias '{alias}' mismatch.");
 
     var cDevices = cNodes.GetProperty("devices").GetProperty("nodes");
@@ -569,7 +570,7 @@ static void TestPlatformDtbWriterValidation()
         new TestClockPlan(),
         [baseDev],
         [],
-        new Aliases { ["my/alias"] = "uart0" },
+        [Alias.Bind("my/alias", "uart0")],
         new Chosen());
     AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(slashAliasPlatform, fp),
         "PlatformDtbWriter must reject alias containing '/'.");
@@ -591,7 +592,7 @@ static void TestPlatformDtbWriterValidation()
         new TestClockPlan(),
         [baseDev],
         [],
-        new Aliases { ["my alias"] = "uart0" },
+        [Alias.Bind("my alias", "uart0")],
         new Chosen());
     AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(spaceAliasPlatform, fp),
         "PlatformDtbWriter must reject alias containing space.");
@@ -605,7 +606,7 @@ static void TestPlatformDtbWriterValidation()
         new TestClockPlan(),
         [badIdentDev],
         [],
-        new Aliases(),
+        Aliases.Empty,
         new Chosen());
     AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(badIdentPlatform, fp),
         "PlatformDtbWriter must reject invalid CIdent.");
@@ -620,7 +621,7 @@ static void TestPlatformDtbWriterValidation()
         new TestClockPlan(),
         [emptyScalarArrayDev],
         [],
-        new Aliases(),
+        Aliases.Empty,
         new Chosen());
     byte[] emptyScalarDtb = PlatformDtbWriter.Write(emptyScalarArrayPlatform, fp);
     using (var emptyDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(emptyScalarDtb)))
@@ -643,7 +644,7 @@ static void TestPlatformDtbWriterValidation()
         new TestClockPlan(),
         [emptyStructArrayDev],
         [],
-        new Aliases(),
+        Aliases.Empty,
         new Chosen());
     AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(emptyStructArrayPlatform, fp),
         "PlatformDtbWriter must reject empty struct CArray.");
@@ -938,8 +939,7 @@ sealed class CustomHwConfigDevice(string name, CValue hwConfig) : IDeviceNode
     public void Validate(ValidationContext ctx) { }
 }
 
-sealed class SmokeUartNode(string name, UartLineConfig line, UartRxMode rxMode)
-    : UartNodeBase(name, line, rxMode)
+sealed record SmokeUartNode : UartNodeBase
 {
     private static readonly DriverRef Drv = new(
         "smoke_uart_drv",
@@ -948,7 +948,16 @@ sealed class SmokeUartNode(string name, UartLineConfig line, UartRxMode rxMode)
         "SMOKE_UART",
         UartFamily.Ref);
 
+    public SmokeUartNode(string name, UartLineConfig line, UartRxMode rxMode) : base(name)
+    {
+        Line = line;
+        RxMode = rxMode;
+    }
+
+    public override TransportMode TxTransport => TransportMode.Irq;
+    public override TransportMode RxTransport => TransportMode.Irq;
     public override DriverRef Driver => Drv;
     public override IEnumerable<ResourceUse> Resources => [];
     public override CValue HwConfig => CNull.Value;
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }

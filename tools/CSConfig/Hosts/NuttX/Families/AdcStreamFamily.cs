@@ -77,7 +77,7 @@ public sealed class AdcStreamFamily : IFamilyPackage
 
     public static DriverSupport Support(
         DriverRef driver,
-        int maxDevices = 1,
+        uint maxDevices = 1,
         uint? ringBytes = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
@@ -89,17 +89,17 @@ public sealed class AdcStreamFamily : IFamilyPackage
                 $"Driver '{driver.Symbol}' belongs to family '{driver.Family.Name}', expected '{Ref.Name}'.",
                 nameof(driver));
         }
-        if (maxDevices <= 0)
+        if (maxDevices == 0u)
         {
             throw new ArgumentOutOfRangeException(
                 nameof(maxDevices),
                 "ADC stream DriverSupport maxDevices must be greater than 0.");
         }
 
-        uint effectiveRingBytes = ringBytes ?? checked((uint)maxDevices * DefaultRingBytes);
+        uint effectiveRingBytes = ringBytes ?? checked(maxDevices * DefaultRingBytes);
         return new DriverSupport(
             driver,
-            (uint)maxDevices,
+            maxDevices,
             new Dictionary<string, uint>(StringComparer.Ordinal) { [RingBytesBudgetKey] = effectiveRingBytes },
             ["OS_DMA"],
             new SourceRef(file, member),
@@ -357,54 +357,30 @@ public sealed class AdcStreamFamily : IFamilyPackage
         f is not null && string.Equals(f.Name, "adc_stream", StringComparison.OrdinalIgnoreCase);
 }
 
-public abstract class AdcStreamNodeBase : IAdcStreamNode, IDmaTransportNode
+public abstract record AdcStreamNodeBase : DeviceNode, IAdcStreamNode, IBindableDeviceNode, IDmaTransportNode
 {
     private StorageRequest? ringStorage;
 
     protected AdcStreamNodeBase(
         string name,
-        byte resolutionBits,
-        byte channelCount,
-        AdcInputMode inputMode,
-        uint fullScaleCode,
-        uint vrefUv,
-        uint actualSampleHz,
-        uint ringFrames,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
+        : base(name, callerFile, callerMember, source)
     {
-        Name = name;
-        ResolutionBits = resolutionBits;
-        ChannelCount = channelCount;
-        InputMode = inputMode;
-        FullScaleCode = fullScaleCode;
-        VrefUv = vrefUv;
-        ActualSampleHz = actualSampleHz;
-        RingFrames = ringFrames;
-        Source = source ?? new SourceRef(
-            string.IsNullOrWhiteSpace(callerFile) ? "board.cs" : callerFile,
-            string.IsNullOrWhiteSpace(callerMember) ? name : callerMember);
     }
 
-    public string Name { get; }
-    public virtual IDeviceNode? Parent => null;
-    public FamilyRef Family => AdcStreamFamily.Ref;
-    public abstract DriverRef Driver { get; }
-    public SourceRef Source { get; }
-    public virtual InitLevel Level => InitLevel.Bus;
-    public abstract IEnumerable<ResourceUse> Resources { get; }
-    public abstract CValue HwConfig { get; }
-    public virtual IEnumerable<StorageRequest> Storage =>
+    public override FamilyRef Family => AdcStreamFamily.Ref;
+    public override IEnumerable<StorageRequest> Storage =>
         RingStorage is { } s ? [s] : [];
 
-    public byte ResolutionBits { get; }
-    public byte ChannelCount { get; }
-    public AdcInputMode InputMode { get; }
-    public uint FullScaleCode { get; }
-    public uint VrefUv { get; }
-    public uint ActualSampleHz { get; }
-    public uint RingFrames { get; }
+    public abstract byte ResolutionBits { get; }
+    public abstract byte ChannelCount { get; }
+    public abstract AdcInputMode InputMode { get; }
+    public abstract uint FullScaleCode { get; }
+    public abstract uint VrefUv { get; }
+    public abstract uint ActualSampleHz { get; }
+    public required uint RingFrames { get; init; }
 
     public bool UsesDmaTransport => true;
 
@@ -430,14 +406,15 @@ public abstract class AdcStreamNodeBase : IAdcStreamNode, IDmaTransportNode
             uint bytes = EffectiveRingBytes;
             if (bytes == 0u)
                 return null;
-            uint align = EffectiveCacheLineBytes;
-            if (ringStorage is null || ringStorage.Bytes != bytes || ringStorage.Align != align)
-                ringStorage = new StorageRequest($"{Name}_ring", bytes, align, RingMemoryDomain);
-            return ringStorage;
+            return StorageRequest.GetOrRebuild(ref ringStorage, $"{Name}_ring", bytes, EffectiveCacheLineBytes, RingMemoryDomain);
         }
     }
 
-    public CValue FamilyConfig => new CStruct(
+    public virtual IDeviceNode Bind(NodeBindContext ctx) => this with { };
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
+
+    public override CValue FamilyConfig => new CStruct(
         AdcStreamFamily.Ref.FamilyConfigType,
         [
             new CField("resolution_bits", new CInt(ResolutionBits, CIntKind.U8)),
@@ -449,7 +426,7 @@ public abstract class AdcStreamNodeBase : IAdcStreamNode, IDmaTransportNode
             new CField("ring_frames", new CInt(RingFrames, CIntKind.U32))
         ]);
 
-    public virtual void Validate(ValidationContext ctx)
+    public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
 

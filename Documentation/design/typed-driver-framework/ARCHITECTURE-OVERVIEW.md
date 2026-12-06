@@ -11,7 +11,7 @@
    - `Hosts/NuttX` 插件实现 NuttX 专有的设备树加载（`BoardTreeLoader`）、外设族注册表与契约（`NuttXFamilyRegistry`、`UartFamily`、`SpiFamily`、`MtdFamily`、`BlockFamily`）、纯标准 FDT（`0xd00dfeed`）DTB 生成（`NuttXDtbEmitter`）、固件静态池（含基于 `os_storage_pool_desc.family` 的跨族正交存储池隔离）与编译期时钟/早期串口 C 结构体生成（`TypedFirmwareEmitter`、`DevicesHeaderEmitter`、`FirmwareLayoutEmitter`、`FirmwareFingerprintEmitter`）与 DEC-8 驱动符号推导（`BoardProfiles`）。
 2. **单固件多板、编译期时钟 C 结构体与纯标准 FDT `.dtb` 引导（DEC-1、DEC-6～8、DEC-13～15）**
    - 一份固件由主板 `BoardDefinition`（`IcsStm32H723ZgBoard`）定义系统时钟方案 `Clock`、基线设备、DTB Flash 分区、`Firmware.AlsoSupport` 预留驱动及 `Firmware.OptionalAliases`。
-   - 衍生板通过 `DerivedBoard<T>`（`IcsStm32H723ZgBoardB`）继承主板的 `Firmware` 与 `Clock`，声明设备拓扑差异（如交换 `debug`/`modbus` 别名、挂载 `Stm32H7Spi` 与片外 `W25qxx`），共享同一份固件镜像并各自产出独立的 `<board>.dtb` 与 `<board>-dtb.hex`。
+   - 衍生板通过 `DerivedBoard<T>`（`IcsStm32H723ZgBoardB`）继承主板的 `Firmware` 与 `Clock`，声明设备拓扑差异（如交换 `debug`/`modbus` 别名、挂载 `Spi` 与片外 `W25qxx`），共享同一份固件镜像并各自产出独立的 `<board>.dtb` 与 `<board>-dtb.hex`。
    - 每个 `.dtb` 均为 **100% 纯标准大端 FDT（`0xd00dfeed`）**，仅描述设备拓扑、总线资源、别名、`chosen` 与内存窗口（根节点含 `format-version`、`crc32`、`firmware-fingerprint`），绝不嵌入定长引导头或 PLL 时钟树参数。
    - PLL/系统时钟参数（`g_stm32h7_clock_config`）与可选的早期轮询串口参数（`g_stm32h7_early_uart_config`）由 `TypedFirmwareEmitter` 直接生成为强类型 `const` C 结构体编入 `typed_firmware.c`。Stage 0（`stm32h7_start.c`）直接读取上述编译期 C 结构体完成配 PLL、开 MPU/Cache、点亮早期串口并向平台框架注册芯片生命周期钩子（`os_platform_set_memory_init_hook`、`os_platform_set_early_retire_hook`），零早期 Flash DTB 访问；进入内核后由框架统一提供的 `board_late_initialize`（`boot.c` → `os_platform_boot_late`）按严格因果顺序执行：先完成 SoC 内存与 MPU/SCB 实况核验（`stm32h7_memory_initialize`），再调用 `os_platform_boot_partition` 完整校验外部 Flash 分区标准 FDT（若分区为空、CRC 损坏、固件指纹不匹配或内存窗口核验失败则自动回退至固件内嵌 `g_os_default_dtb` 并置 `OS_BOOT_FLAG_FALLBACK_DTB`）、同步解码窗口并按 `os_init_level` 六级父先子后顺序完成 probe，随后执行 `os_console_late_initialize` 控制台平滑交接、退役未认领早期串口资源（`stm32h7_early_uart_retire_unclaimed`）、输出启动诊断横幅并调用可选弱扩展钩子 `os_board_late_hook`。
 3. **零 `void*` 强类型 C11 驱动与外设族契约（`nuttx/include/nuttx/typed/`、`nuttx/drivers/typed/`）**
@@ -31,7 +31,7 @@
 | 模块路径 | 类型 | 职责与边界 |
 |---|---|---|
 | `modules/ST/soc/stm32/h7/` | `SOC` | 三层芯片与引脚/时钟物理模型（`PartSelection`、`ChipPin`、`H723ClockPlan`，含独立 `PLL2R` SDMMC 内核时钟）、4 个共享 Provider（`stm32h7_rcc`、`stm32h7_gpio`、`stm32h7_irq`、`stm32h7_dma`）及芯片外设驱动（`stm32h7_uart_driver`、`stm32h7_spi_driver`、`stm32h7_sdmmc_driver`）。Host 节点只返回结构化 `CValue`。 |
-| `modules/Winbond/devices/w25qxx/` | `DRIVER` | 与芯片完全解耦的片外 NOR Flash 器件包（`W25qxxNode`、`w25qxx_driver`）。仅依赖 `IPin`、`ISpiBus`、`<nuttx/typed/spi.h>` 与 `<nuttx/typed/backend/mtd.h>`，零芯片头文件或 HAL 依赖。 |
+| `modules/Winbond/devices/w25qxx/` | `DRIVER` | 与芯片完全解耦的片外 NOR Flash 器件包（`W25qxx`、`w25qxx_driver`）。仅依赖 `IPin`、`ISpiBus`、`<nuttx/typed/spi.h>` 与 `<nuttx/typed/backend/mtd.h>`，零芯片头文件或 HAL 依赖。 |
 | `modules/ICS/boards/ics-stm32h723zg/` | `BOARD` | 主板 `devicetree/board.cs`（含 `USART1`/`USART2`、独立 `PLL2R = 200 MHz` 驱动的 `SDMMC2` `sd0` / `OS_ALIAS_SDCARD` / `/dev/sd0` 及预留 `SPI`/`W25Qxx`）、衍生板 `devicetree/derived/board_b.cs`、原生 JSON 基线 `configs/nsh.csconfig` 与多域链接脚本 `native/scripts/flash.ld`（纯声明式标准单板包零 `CMakeLists.txt`、零手写 `.c` 源文件、零芯片头文件引用）。 |
 
 ---

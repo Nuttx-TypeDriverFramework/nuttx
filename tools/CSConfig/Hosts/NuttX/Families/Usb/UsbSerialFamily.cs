@@ -83,7 +83,7 @@ public sealed class UsbSerialFamily : IFamilyPackage
 
     public string? DescribeDevice(IDeviceNode node)
     {
-        if (node is UsbSerialFunction ser)
+        if (node is UsbSerial ser)
         {
             string epInfo = ser.CompiledAllocation is { } a
                 ? $"IF {a.FirstInterface}+{a.InterfaceCount - 1}, Int EP{a.EpIntIn} IN, Bulk EP{a.EpBulkIn} IN / EP{a.EpBulkOut} OUT"
@@ -468,114 +468,77 @@ public sealed class UsbSerialFamily : IFamilyPackage
         ((value + align - 1UL) / align) * align;
 }
 
-public sealed class UsbSerialFunction : IUsbFunctionNode
+public sealed record UsbSerial : DeviceNode, IUsbFunctionNode, IBindableDeviceNode
 {
-    private readonly StorageRequest rxRingStorage;
-    private readonly StorageRequest rxPktStorage;
-    private readonly StorageRequest txBufStorage;
+    private StorageRequest? rxRingStorage;
+    private StorageRequest? rxPktStorage;
+    private StorageRequest? txBufStorage;
 
-    private UsbSerialFunction(
+    public UsbSerial(
         string name,
-        IDeviceNode parent,
-        string interfaceName,
-        uint rxRingBytes,
-        uint txBufBytes,
-        bool requireDtr,
-        byte? intInEp,
-        byte? bulkInEp,
-        byte? bulkOutEp,
-        CompiledUsbFunctionAllocation? compiledAllocation,
-        SourceRef source)
-    {
-        Name = name;
-        Parent = parent;
-        InterfaceName = interfaceName;
-        RxRingBytes = rxRingBytes;
-        TxBufBytes = txBufBytes;
-        RequireDtr = requireDtr;
-        ManualIntInEp = intInEp;
-        ManualBulkInEp = bulkInEp;
-        ManualBulkOutEp = bulkOutEp;
-        CompiledAllocation = compiledAllocation;
-        Source = source;
-
-        uint cacheLine = ResolveCacheLineBytes(parent);
-        uint maxMps = ResolveMaxMps(parent, compiledAllocation);
-        RxPktBytes = Math.Max(maxMps, cacheLine);
-
-        rxRingStorage = new StorageRequest($"{name}_rx_ring", rxRingBytes, cacheLine);
-        rxPktStorage = new StorageRequest($"{name}_rx_pkt", RxPktBytes, cacheLine);
-        txBufStorage = new StorageRequest($"{name}_tx_buf", txBufBytes, cacheLine);
-    }
-
-    public static UsbSerialFunction Create(
-        string name,
-        IUsbDeviceNode parent,
-        string interfaceName = "USB Serial",
-        uint rxRingBytes = UsbSerialFamily.DefaultRxRingBytes,
-        uint txBufBytes = UsbSerialFamily.DefaultTxBufBytes,
-        bool requireDtr = false,
-        byte? intInEp = null,
-        byte? bulkInEp = null,
-        byte? bulkOutEp = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
+        : base(name, callerFile, callerMember)
     {
-        ArgumentNullException.ThrowIfNull(parent);
-        return new UsbSerialFunction(
-            name,
-            parent,
-            interfaceName ?? string.Empty,
-            rxRingBytes,
-            txBufBytes,
-            requireDtr,
-            intInEp,
-            bulkInEp,
-            bulkOutEp,
-            compiledAllocation: null,
-            new SourceRef(callerFile, callerMember));
     }
 
-    public string Name { get; }
-    public IDeviceNode Parent { get; }
-    public FamilyRef Family => UsbSerialFamily.Ref;
-    public DriverRef Driver => UsbSerialFamily.BuiltInDriver;
-    public SourceRef Source { get; }
-    public InitLevel Level => InitLevel.External;
-    public IEnumerable<ResourceUse> Resources => [];
-    public IEnumerable<StorageRequest> Storage => [rxRingStorage, rxPktStorage, txBufStorage];
-    public CValue HwConfig => UsbSerialFamily.DriverConfigValue;
+    public IUsbDeviceNode? Parent { get; init; }
+    protected override IDeviceNode? ParentNode => Parent;
+    public override FamilyRef Family => UsbSerialFamily.Ref;
+    public override DriverRef Driver => UsbSerialFamily.BuiltInDriver;
+    public override InitLevel Level => InitLevel.External;
+    public override IEnumerable<ResourceUse> Resources => [];
+    public override CValue HwConfig => UsbSerialFamily.DriverConfigValue;
 
     public UsbFunctionKind FunctionKind => UsbFunctionKind.CdcAcm;
-    public string InterfaceName { get; }
-    public uint RxRingBytes { get; }
-    public uint RxPktBytes { get; }
-    public uint TxBufBytes { get; }
-    public bool RequireDtr { get; }
-    public byte? ManualIntInEp { get; }
-    public byte? ManualBulkInEp { get; }
-    public byte? ManualBulkOutEp { get; }
-    public CompiledUsbFunctionAllocation? CompiledAllocation { get; }
+    public string InterfaceName { get; init; } = "USB Serial";
+    public uint RxRingBytes { get; init; } = UsbSerialFamily.DefaultRxRingBytes;
+    public uint TxBufBytes { get; init; } = UsbSerialFamily.DefaultTxBufBytes;
+    public bool RequireDtr { get; init; }
+    public byte? ManualIntInEp { get; init; }
+    public byte? ManualBulkInEp { get; init; }
+    public byte? ManualBulkOutEp { get; init; }
+    public CompiledUsbFunctionAllocation? CompiledAllocation { get; init; }
 
-    public IUsbFunctionNode WithCompiledAllocation(IDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation)
+    public uint RxPktBytes => Math.Max(ResolveMaxMps(Parent, CompiledAllocation), ResolveCacheLineBytes(Parent));
+
+    private StorageRequest RxRingStorage =>
+        StorageRequest.GetOrRebuild(ref rxRingStorage, $"{Name}_rx_ring", RxRingBytes, ResolveCacheLineBytes(Parent));
+
+    private StorageRequest RxPktStorage =>
+        StorageRequest.GetOrRebuild(ref rxPktStorage, $"{Name}_rx_pkt", RxPktBytes, ResolveCacheLineBytes(Parent));
+
+    private StorageRequest TxBufStorage =>
+        StorageRequest.GetOrRebuild(ref txBufStorage, $"{Name}_tx_buf", TxBufBytes, ResolveCacheLineBytes(Parent));
+
+    public override IEnumerable<StorageRequest> Storage => [RxRingStorage, RxPktStorage, TxBufStorage];
+
+    public IUsbFunctionNode WithCompiledAllocation(IUsbDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation)
     {
         ArgumentNullException.ThrowIfNull(compiledParent);
         ArgumentNullException.ThrowIfNull(allocation);
-        return new UsbSerialFunction(
-            Name,
-            compiledParent,
-            InterfaceName,
-            RxRingBytes,
-            TxBufBytes,
-            RequireDtr,
-            ManualIntInEp,
-            ManualBulkInEp,
-            ManualBulkOutEp,
-            allocation,
-            Source);
+        return this with { Parent = compiledParent, CompiledAllocation = allocation };
     }
 
-    public CValue FamilyConfig
+    public IDeviceNode Bind(NodeBindContext ctx)
+    {
+        IDeviceNode? effectiveParent = ctx.AssignedParent ?? ctx.ResolveOrNull(Parent);
+        if (ctx.IsRemapOnly)
+            return this with { Parent = effectiveParent as IUsbDeviceNode ?? Parent };
+
+        if (effectiveParent is not IUsbDeviceNode usbParent)
+        {
+            ctx.Error(Source, "OSCFG_TOPOLOGY",
+                $"USB serial function '{Name}' parent must be an IUsbDeviceNode.");
+            return this with { Parent = null, CompiledAllocation = null };
+        }
+
+        return this with { Parent = usbParent, CompiledAllocation = null };
+    }
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
+
+    public override CValue FamilyConfig
     {
         get
         {
@@ -585,11 +548,11 @@ public sealed class UsbSerialFunction : IUsbFunctionNode
             return new CStruct(
                 UsbSerialFamily.Ref.FamilyConfigType,
                 [
-                    new CField("rx_ring_buf", new CRefStorage(rxRingStorage)),
+                    new CField("rx_ring_buf", new CRefStorage(RxRingStorage)),
                     new CField("rx_ring_bytes", new CInt(RxRingBytes, CIntKind.U32)),
-                    new CField("rx_pkt_buf", new CRefStorage(rxPktStorage)),
+                    new CField("rx_pkt_buf", new CRefStorage(RxPktStorage)),
                     new CField("rx_pkt_bytes", new CInt(RxPktBytes, CIntKind.U32)),
-                    new CField("tx_buf", new CRefStorage(txBufStorage)),
+                    new CField("tx_buf", new CRefStorage(TxBufStorage)),
                     new CField("tx_buf_bytes", new CInt(TxBufBytes, CIntKind.U32)),
                     new CField("fs_mps", new CInt(fsMps, CIntKind.U16)),
                     new CField("hs_mps", new CInt(hsMps, CIntKind.U16)),
@@ -603,31 +566,32 @@ public sealed class UsbSerialFunction : IUsbFunctionNode
         }
     }
 
-    public void Validate(ValidationContext ctx)
+    public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
 
         FamilyDmaValidation.ValidateStandaloneDeviceName(ctx, Source, Name);
 
-        if (Parent is not IUsbDeviceNode)
+        if (Parent is null)
         {
             ctx.Error(Source, "OSCFG_TOPOLOGY",
                 $"USB serial function '{Name}' parent must be an IUsbDeviceNode.");
         }
 
         uint cacheLine = ResolveCacheLineBytes(Parent);
-        if (RxRingBytes < RxPktBytes || RxRingBytes > UsbSerialFamily.MaxBufBytes ||
+        uint rxPktBytes = RxPktBytes;
+        if (RxRingBytes < rxPktBytes || RxRingBytes > UsbSerialFamily.MaxBufBytes ||
             (RxRingBytes % cacheLine) != 0u)
         {
             ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"USB serial function '{Name}' RxRingBytes ({RxRingBytes}) must be a multiple of {cacheLine} within [{RxPktBytes}, {UsbSerialFamily.MaxBufBytes}].");
+                $"USB serial function '{Name}' RxRingBytes ({RxRingBytes}) must be a multiple of {cacheLine} within [{rxPktBytes}, {UsbSerialFamily.MaxBufBytes}].");
         }
 
-        if (TxBufBytes < RxPktBytes || TxBufBytes > UsbSerialFamily.MaxBufBytes ||
+        if (TxBufBytes < rxPktBytes || TxBufBytes > UsbSerialFamily.MaxBufBytes ||
             (TxBufBytes % cacheLine) != 0u)
         {
             ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"USB serial function '{Name}' TxBufBytes ({TxBufBytes}) must be a multiple of {cacheLine} within [{RxPktBytes}, {UsbSerialFamily.MaxBufBytes}].");
+                $"USB serial function '{Name}' TxBufBytes ({TxBufBytes}) must be a multiple of {cacheLine} within [{rxPktBytes}, {UsbSerialFamily.MaxBufBytes}].");
         }
 
         if (CompiledAllocation is null)
@@ -637,17 +601,17 @@ public sealed class UsbSerialFunction : IUsbFunctionNode
         }
     }
 
-    private static uint ResolveCacheLineBytes(IDeviceNode parent) =>
-        parent is IUsbDeviceNode usb
-            ? usb.CacheLineBytes
+    private static uint ResolveCacheLineBytes(IUsbDeviceNode? parent) =>
+        parent is not null
+            ? parent.CacheLineBytes
             : FamilyDmaValidation.ResolveDcacheLineBytes(null);
 
-    private static uint ResolveMaxMps(IDeviceNode parent, CompiledUsbFunctionAllocation? alloc)
+    private static uint ResolveMaxMps(IUsbDeviceNode? parent, CompiledUsbFunctionAllocation? alloc)
     {
         if (alloc is not null)
             return Math.Max((uint)alloc.HsMps, (uint)alloc.FsMps);
 
-        return parent is IUsbDeviceNode usb && usb.Phy == UsbPhyKind.ExternalUlpiHs
+        return parent is not null && parent.Phy == UsbPhyKind.ExternalUlpiHs
             ? UsbDescriptorLimits.HsMaxPacketSize
             : UsbDescriptorLimits.FsMaxPacketSize;
     }

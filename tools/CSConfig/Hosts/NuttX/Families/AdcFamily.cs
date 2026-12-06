@@ -93,7 +93,7 @@ public sealed class AdcFamily : IFamilyPackage
 
     public static DriverSupport Support(
         DriverRef driver,
-        int maxDevices = 1,
+        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
     {
@@ -104,14 +104,14 @@ public sealed class AdcFamily : IFamilyPackage
                 $"Driver '{driver.Symbol}' belongs to family '{driver.Family.Name}', expected '{Ref.Name}'.",
                 nameof(driver));
         }
-        if (maxDevices <= 0)
+        if (maxDevices == 0u)
         {
             throw new ArgumentOutOfRangeException(
                 nameof(maxDevices),
                 "ADC DriverSupport maxDevices must be greater than 0.");
         }
 
-        return new DriverSupport(driver, (uint)maxDevices, null, null, new SourceRef(file, member));
+        return new DriverSupport(driver, maxDevices, null, null, new SourceRef(file, member));
     }
 
     public static FamilyCapacity Max(
@@ -263,52 +263,32 @@ public sealed class AdcFamily : IFamilyPackage
     };
 }
 
-public abstract class AdcChannelNodeBase : IAdcChannelNode
+public abstract record AdcChannelNodeBase : DeviceNode, IAdcChannelNode, IBindableDeviceNode
 {
     protected AdcChannelNodeBase(
         string name,
-        IDeviceNode? parent,
-        byte resolutionBits,
-        byte groupChannelCount,
-        AdcInputMode inputMode,
-        AdcInternalKind internalKind,
-        uint fullScaleCode,
-        uint vrefUv,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
+        : base(name, callerFile, callerMember, source)
     {
-        Name = name;
-        Parent = parent;
-        ResolutionBits = resolutionBits;
-        GroupChannelCount = groupChannelCount;
-        InputMode = inputMode;
-        InternalKind = internalKind;
-        FullScaleCode = fullScaleCode;
-        VrefUv = vrefUv;
-        Source = source ?? new SourceRef(
-            string.IsNullOrWhiteSpace(callerFile) ? "board.cs" : callerFile,
-            string.IsNullOrWhiteSpace(callerMember) ? name : callerMember);
     }
 
-    public string Name { get; }
-    public IDeviceNode? Parent { get; }
-    public FamilyRef Family => AdcFamily.Ref;
-    public abstract DriverRef Driver { get; }
-    public SourceRef Source { get; }
-    public virtual InitLevel Level => InitLevel.External;
-    public abstract IEnumerable<ResourceUse> Resources { get; }
-    public abstract CValue HwConfig { get; }
-    public virtual IEnumerable<StorageRequest> Storage => [];
+    public override FamilyRef Family => AdcFamily.Ref;
+    public override InitLevel Level => InitLevel.External;
 
-    public byte ResolutionBits { get; }
-    public byte GroupChannelCount { get; }
-    public AdcInputMode InputMode { get; }
-    public AdcInternalKind InternalKind { get; }
-    public uint FullScaleCode { get; }
-    public uint VrefUv { get; }
+    public abstract byte ResolutionBits { get; }
+    public abstract byte GroupChannelCount { get; }
+    public abstract AdcInputMode InputMode { get; }
+    public abstract AdcInternalKind InternalKind { get; }
+    public abstract uint FullScaleCode { get; }
+    public abstract uint VrefUv { get; }
 
-    public CValue FamilyConfig => new CStruct(
+    public virtual IDeviceNode Bind(NodeBindContext ctx) => this with { };
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
+
+    public override CValue FamilyConfig => new CStruct(
         AdcFamily.Ref.FamilyConfigType,
         [
             new CField("resolution_bits", new CInt(ResolutionBits, CIntKind.U8)),
@@ -319,7 +299,7 @@ public abstract class AdcChannelNodeBase : IAdcChannelNode
             new CField("vref_uv", new CInt(VrefUv, CIntKind.U32))
         ]);
 
-    public virtual void Validate(ValidationContext ctx)
+    public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
 

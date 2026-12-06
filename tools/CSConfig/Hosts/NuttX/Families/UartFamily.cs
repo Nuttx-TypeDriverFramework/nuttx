@@ -416,47 +416,30 @@ public sealed class UartFamily : IFamilyPackage
         f is not null && string.Equals(f.Name, "uart", StringComparison.OrdinalIgnoreCase);
 }
 
-public abstract class UartNodeBase : IDeviceNode, IDmaTransportNode, IValidatedStorageNode
+public abstract record UartNodeBase : DeviceNode, IBindableDeviceNode, IDmaTransportNode, IValidatedStorageNode
 {
     private static readonly CType LineStructType = new("os_uart_line", "<nuttx/typed/uart.h>");
     private StorageRequest? rxRingStorage;
+    private (DeviceNode Owner, StorageRequest Request)? lastValidatedStorage;
 
     protected UartNodeBase(
         string name,
-        UartLineConfig line,
-        UartRxMode? rxMode = null,
-        TransportMode txTransport = TransportMode.Irq,
-        TransportMode rxTransport = TransportMode.Irq,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
+        : base(name, callerFile, callerMember, source)
     {
-        ArgumentNullException.ThrowIfNull(line);
-
-        Name = name;
-        Line = line;
-        RxMode = rxMode ?? UartRx.Raw();
-        TxTransport = txTransport;
-        RxTransport = rxTransport;
-        Source = source ?? new SourceRef(callerFile, callerMember);
     }
 
-    public string Name { get; }
-    public virtual IDeviceNode? Parent => null;
-    public FamilyRef Family => UartFamily.Ref;
-    public abstract DriverRef Driver { get; }
-    public SourceRef Source { get; }
-    public virtual InitLevel Level => InitLevel.Bus;
-    public abstract IEnumerable<ResourceUse> Resources { get; }
-    public abstract CValue HwConfig { get; }
-    public virtual IEnumerable<StorageRequest> Storage =>
+    public override FamilyRef Family => UartFamily.Ref;
+    public override IEnumerable<StorageRequest> Storage =>
         RxRingStorage is { } s ? [s] : [];
 
-    public UartLineConfig Line { get; }
-    public UartRxMode RxMode { get; }
-    public TransportMode TxTransport { get; }
-    public TransportMode RxTransport { get; }
-    public bool IsRxEnabled => RxMode.Kind != UartRxKind.Disabled;
+    public UartLineConfig Line { get; init; } = UartFamily.Line(115200);
+    public UartRxMode RxMode { get; init; } = UartRx.Raw();
+    public abstract TransportMode TxTransport { get; }
+    public abstract TransportMode RxTransport { get; }
+    public bool IsRxEnabled => RxMode is not null && RxMode.Kind != UartRxKind.Disabled;
     public bool UsesDmaTransport =>
         TxTransport == TransportMode.Dma || (IsRxEnabled && RxTransport == TransportMode.Dma);
     public uint EffectiveCacheLineBytes => FamilyDmaValidation.ResolveDcacheLineBytes(Chip, MemoryWindows);
@@ -465,7 +448,7 @@ public abstract class UartNodeBase : IDeviceNode, IDmaTransportNode, IValidatedS
     {
         get
         {
-            if (!IsRxEnabled || RxTransport == TransportMode.Poll)
+            if (!IsRxEnabled || RxTransport == TransportMode.Poll || RxMode is null)
                 return 0u;
             if (!RxMode.HasExplicitRingBytes && RxMode.Kind == UartRxKind.Delimited && RxMode.MaxPacketBytes > 0u)
             {
@@ -487,8 +470,6 @@ public abstract class UartNodeBase : IDeviceNode, IDmaTransportNode, IValidatedS
     protected virtual uint TxDmaMaxStepBytes => 0;
     protected virtual uint RxDmaMaxStepBytes => 0;
 
-    private StorageRequest? lastValidatedStorage;
-
     private StorageRequest? RxRingStorage
     {
         get
@@ -496,15 +477,22 @@ public abstract class UartNodeBase : IDeviceNode, IDmaTransportNode, IValidatedS
             uint bytes = EffectiveRxRingBytes;
             if (bytes == 0u)
                 return null;
-            uint align = EffectiveCacheLineBytes;
-            if (rxRingStorage is null || rxRingStorage.Bytes != bytes || rxRingStorage.Align != align)
-                rxRingStorage = new StorageRequest($"{Name}_rx_ring", bytes, align, RxRingMemoryDomain);
-            return rxRingStorage;
+            return StorageRequest.GetOrRebuild(ref rxRingStorage, $"{Name}_rx_ring", bytes, EffectiveCacheLineBytes, RxRingMemoryDomain);
         }
     }
 
     public bool IsStorageValidated(StorageRequest request) =>
-        ReferenceEquals(request, lastValidatedStorage);
+        lastValidatedStorage is { } s && ReferenceEquals(s.Owner, this) && ReferenceEquals(s.Request, request);
+
+    public virtual IDeviceNode Bind(NodeBindContext ctx)
+    {
+        var clone = this with { };
+        if (!ctx.IsRemapOnly)
+            clone.lastValidatedStorage = null;
+        return clone;
+    }
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
     public FamilyDmaCaps DmaCaps
     {
@@ -525,30 +513,41 @@ public abstract class UartNodeBase : IDeviceNode, IDmaTransportNode, IValidatedS
         }
     }
 
-    public CValue FamilyConfig => new CStruct(
+    public override CValue FamilyConfig => new CStruct(
         UartFamily.Ref.FamilyConfigType,
         [
             new CField("initial_line", new CStruct(LineStructType,
             [
-                new CField("baudrate", new CInt(Line.Baudrate, CIntKind.U32)),
-                new CField("data_bits", new CInt(Line.DataBits, CIntKind.U8)),
-                new CField("parity", MapParity(Line.Parity)),
-                new CField("stop_half_bits", new CInt(Line.StopHalfBits, CIntKind.U8))
+                new CField("baudrate", new CInt((Line ?? UartFamily.Line(115200)).Baudrate, CIntKind.U32)),
+                new CField("data_bits", new CInt((Line ?? UartFamily.Line(115200)).DataBits, CIntKind.U8)),
+                new CField("parity", MapParity((Line ?? UartFamily.Line(115200)).Parity)),
+                new CField("stop_half_bits", new CInt((Line ?? UartFamily.Line(115200)).StopHalfBits, CIntKind.U8))
             ])),
             new CField("rx_ring", RxRingStorage is { } s ? new CRefStorage(s) : CNull.Value),
             new CField("rx_ring_bytes", new CInt(EffectiveRxRingBytes, CIntKind.U32)),
-            new CField("rx_mode", MapRxKind(RxMode.Kind)),
-            new CField("delimiter", MapDelimiter(RxMode.Delimiter)),
-            new CField("max_packet_bytes", new CInt(RxMode.MaxPacketBytes, CIntKind.U32)),
+            new CField("rx_mode", MapRxKind((RxMode ?? UartRx.Disabled).Kind)),
+            new CField("delimiter", MapDelimiter((RxMode ?? UartRx.Disabled).Delimiter)),
+            new CField("max_packet_bytes", new CInt((RxMode ?? UartRx.Disabled).MaxPacketBytes, CIntKind.U32)),
             new CField("dma", DmaCaps.ToCStruct())
         ]);
 
-    public virtual void Validate(ValidationContext ctx)
+    public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
         lastValidatedStorage = null;
 
         FamilyDmaValidation.ValidateStandaloneDeviceName(ctx, Source, Name);
+
+        if (Line is null)
+        {
+            ctx.Error(Source, "OSCFG_CONFIG_MISSING", $"UART '{Name}' Line must not be null.");
+            return;
+        }
+        if (RxMode is null)
+        {
+            ctx.Error(Source, "OSCFG_CONFIG_MISSING", $"UART '{Name}' RxMode must not be null.");
+            return;
+        }
 
         if (Line.Baudrate == 0)
         {
@@ -687,7 +686,7 @@ public abstract class UartNodeBase : IDeviceNode, IDmaTransportNode, IValidatedS
                     FamilyDmaValidation.ValidateDirectionMaster(ctx, Source, devLabel, "RX", Driver, MemoryWindows, rxMid, RxDmaAlignBytes);
                     if (EffectiveRxRingBytes > 0u && rxMid < 64u)
                     {
-                        lastValidatedStorage = RxRingStorage;
+                        lastValidatedStorage = RxRingStorage is { } req ? (this, req) : null;
                         FamilyDmaValidation.ValidateBufferPoolReachability(
                             ctx, Source, devLabel, "RX ring", Chip, MemoryWindows, RxRingMemoryDomain, 1UL << (int)rxMid, $"RX DMA master ID {rxMid}", EffectiveRxRingBytes);
                     }
@@ -702,7 +701,7 @@ public abstract class UartNodeBase : IDeviceNode, IDmaTransportNode, IValidatedS
                 }
                 if (EffectiveRxRingBytes > 0u)
                 {
-                    lastValidatedStorage = RxRingStorage;
+                    lastValidatedStorage = RxRingStorage is { } req ? (this, req) : null;
                     FamilyDmaValidation.ValidateBufferPoolReachability(
                         ctx, Source, $"UART '{Name}'", "RX ring", Chip, MemoryWindows, RxRingMemoryDomain, 0UL, "CPU", EffectiveRxRingBytes);
                 }

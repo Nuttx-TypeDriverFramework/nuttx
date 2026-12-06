@@ -220,7 +220,7 @@ public static class BoardTreeLoader
             .ToArray();
 
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        AppendText(sha, "CSConfig.SocHost.v6");
+        AppendText(sha, "CSConfig.SocHost.v7");
         AppendText(sha, typeof(IChip).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendText(sha, typeof(NuttXFamilyRegistry).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendFile(sha, "module.json", socManifest);
@@ -271,7 +271,7 @@ public static class BoardTreeLoader
     private static string ComputeSocStatPath(string socRoot, string socManifest)
     {
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        AppendText(sha, "CSConfig.SocStat.v5");
+        AppendText(sha, "CSConfig.SocStat.v6");
         AppendText(sha, typeof(IChip).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendText(sha, typeof(NuttXFamilyRegistry).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendText(sha, Path.GetFullPath(socRoot));
@@ -442,7 +442,7 @@ public static class BoardTreeLoader
             .ToArray();
 
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        AppendText(sha, "CSConfig.DeviceHost.v2");
+        AppendText(sha, "CSConfig.DeviceHost.v3");
         AppendText(sha, typeof(IChip).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendText(sha, typeof(NuttXFamilyRegistry).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendFile(sha, "module.json", manifestPath);
@@ -483,7 +483,7 @@ public static class BoardTreeLoader
         IReadOnlyList<(Assembly Assembly, string DllPath)> deviceAssemblies)
     {
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        AppendText(sha, "CSConfig.BoardAuthor.v5");
+        AppendText(sha, "CSConfig.BoardAuthor.v6");
         AppendText(sha, typeof(IChip).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendText(sha, typeof(NuttXFamilyRegistry).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendText(sha, socAssembly.ManifestModule.ModuleVersionId.ToString("N"));

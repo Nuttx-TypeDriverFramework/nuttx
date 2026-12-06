@@ -1,6 +1,7 @@
 #:project ../Hardware/CSConfig.Hardware.csproj
 #:project ../Hosts/NuttX/CSConfig.NuttX.csproj
 #:property PublishAot=false
+using System.Runtime.CompilerServices;
 using CSConfig.Hardware;
 using CSConfig.NuttX.Families;
 
@@ -533,7 +534,7 @@ static void AssertError(UartNodeBase node, string expectedPrefixOrCategory)
         $"Expected diagnostic containing '{expectedPrefixOrCategory}', got: {string.Join("; ", ctx.Errors)}");
 }
 
-sealed class StubUartNode : UartNodeBase
+sealed record StubUartNode : UartNodeBase
 {
     private static readonly DriverRef StubDriver = new(
         "stub_uart_driver", "stub,uart", "<stub_uart.h>", "STUB_UART", UartFamily.Ref);
@@ -548,6 +549,8 @@ sealed class StubUartNode : UartNodeBase
 
     private readonly DriverRef driver;
     private readonly IReadOnlyList<MemoryWindow> windows;
+    private readonly TransportMode txTransport;
+    private readonly TransportMode rxTransport;
     private readonly uint? txDmaMasterId;
     private readonly uint? rxDmaMasterId;
     private readonly ushort txAlignBytes;
@@ -570,10 +573,14 @@ sealed class StubUartNode : UartNodeBase
         IReadOnlyList<MemoryWindow>? windows = null,
         DriverRef? driverOverride = null,
         SourceRef? source = null)
-        : base(name, line, rxMode, txTransport, rxTransport, source ?? new SourceRef("stub_board.cs", name))
+        : base(name, source ?? new SourceRef("stub_board.cs", name))
     {
+        Line = line;
+        RxMode = rxMode;
         this.driver = driverOverride ?? StubDriver;
         this.windows = windows ?? DefaultWindows;
+        this.txTransport = txTransport;
+        this.rxTransport = rxTransport;
         this.txDmaMasterId = txDmaMasterId;
         this.rxDmaMasterId = rxDmaMasterId;
         this.txAlignBytes = txAlignBytes;
@@ -582,6 +589,8 @@ sealed class StubUartNode : UartNodeBase
         this.rxMaxStepBytes = rxMaxStepBytes;
     }
 
+    public override TransportMode TxTransport => txTransport;
+    public override TransportMode RxTransport => rxTransport;
     public override DriverRef Driver => driver;
     public override IEnumerable<ResourceUse> Resources => [];
     public override CValue HwConfig => new CStruct(Driver.ConfigType, []);
@@ -592,4 +601,5 @@ sealed class StubUartNode : UartNodeBase
     protected override ushort RxDmaAlignBytes => rxAlignBytes;
     protected override uint TxDmaMaxStepBytes => txMaxStepBytes;
     protected override uint RxDmaMaxStepBytes => rxMaxStepBytes;
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }

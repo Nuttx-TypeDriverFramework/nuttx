@@ -95,9 +95,8 @@ static H723ClockPlan MakeClockPlan(
     Apb4Divider = 2
 };
 
-static Stm32H7FmcSdramNode CreateIcsV13Sdram(
+static FmcSdram CreateIcsV13Sdram(
     PartSelection chip,
-    Stm32H7ClockPlanAdapter clk,
     string name = "sdram0",
     FmcSdramBank bank = FmcSdramBank.Bank1,
     ChipPin? d8Override = null,
@@ -121,41 +120,39 @@ static Stm32H7FmcSdramNode CreateIcsV13Sdram(
     ];
     ChipPin[] fullBa = [chip.PG4, chip.PG5];
 
-    return Stm32H7FmcSdram.Create16Bit(
-        name, chip, clk, chip.FMC,
-        bank: bank,
-        address: fullAddr[..rowBits],
-        bankAddress: internalBanks == 2 ? fullBa[..1] : fullBa,
-        data:
+    return new FmcSdram(name, chip.FMC, bank)
+    {
+        Address = fullAddr[..rowBits],
+        BankAddress = internalBanks == 2 ? fullBa[..1] : fullBa,
+        Data =
         [
             chip.PD14, chip.PD15, chip.PD0,  chip.PD1,
             chip.PE7,  chip.PE8,  chip.PE9,  chip.PE10,
             d8Override ?? chip.PA4, chip.PA5, chip.PE13, chip.PE14,
             chip.PE15, chip.PD8,  chip.PD9,  chip.PD10
         ],
-        byteMasks: [chip.PE0, chip.PE1],
-        sdclk: chip.PG8,
-        sdcke: sdckeOverride ?? chip.PC3_C,
-        sdne: sdneOverride ?? chip.PC2_C,
-        sdnras: chip.PF11,
-        sdncas: chip.PG15,
-        sdnwe: chip.PC0,
-        columnBits: 9,
-        rowBits: rowBits,
-        internalBanks: internalBanks,
-        timing: timingOverride ?? new FmcSdramTiming(
+        ByteMasks = [chip.PE0, chip.PE1],
+        Sdclk = chip.PG8,
+        Sdcke = sdckeOverride ?? chip.PC3_C,
+        Sdne = sdneOverride ?? chip.PC2_C,
+        Sdnras = chip.PF11,
+        Sdncas = chip.PG15,
+        Sdnwe = chip.PC0,
+        ColumnBits = 9,
+        Timing = timingOverride ?? new FmcSdramTiming(
             LoadToActive: 2, ExitSelfRefresh: 8, SelfRefresh: 5,
             RowCycle: 7, WriteRecovery: 3, RpDelay: 2, RcdDelay: 2),
-        sdClockDivider: sdClockDivider,
-        casLatency: 2,
-        readBurst: true,
-        readPipeDelay: readPipeDelay,
-        refreshPeriodMs: refreshPeriodMs,
-        refreshCount: refreshCount,
-        autoRefreshNum: 8,
-        cachePolicy: CachePolicy.WriteBack,
-        writeProtection: writeProtection,
-        allowExecute: allowExecute);
+        SdClockDivider = sdClockDivider,
+        CasLatency = 2,
+        ReadBurst = true,
+        ReadPipeDelay = readPipeDelay,
+        RefreshPeriodMs = refreshPeriodMs,
+        RefreshCount = refreshCount,
+        AutoRefreshNum = 8,
+        CachePolicy = CachePolicy.WriteBack,
+        WriteProtection = writeProtection,
+        AllowExecute = allowExecute
+    };
 }
 
 static void TestFmcClockSourcesAndPll2Relaxation(PartSelection chip)
@@ -165,7 +162,7 @@ static void TestFmcClockSourcesAndPll2Relaxation(PartSelection chip)
     d1Plan.Validate();
     Assert(d1Plan.FmcKerHz == 275_000_000u, $"D1Hclk FmcKerHz expected 275 MHz, got {d1Plan.FmcKerHz}.");
     Assert(d1Plan.FmcKernelHz(chip.FMC) == 275_000_000u, "FmcKernelHz(FMC) mismatch for D1Hclk.");
-    var d1Struct = (CStruct)Stm32H7Clock.From(d1Plan).Config;
+    var d1Struct = (CStruct)d1Plan.Config;
     Assert(((CIdent)d1Struct.Fields.Single(f => f.Name == "fmc_source").Value).Name == "STM32H7_FMC_CLK_D1HCLK",
         "D1Hclk must emit STM32H7_FMC_CLK_D1HCLK.");
     int usbIdx = d1Struct.Fields.ToList().FindIndex(f => f.Name == "usb_source");
@@ -176,7 +173,7 @@ static void TestFmcClockSourcesAndPll2Relaxation(PartSelection chip)
     var pll2OnlyPlan = MakeClockPlan(FmcClockSource.Pll2R, SdmmcClockSource.None, pll2M: 4, pll2N: 200, pll2R: 2);
     pll2OnlyPlan.Validate();
     Assert(pll2OnlyPlan.FmcKerHz == 200_000_000u, $"PLL2R FmcKerHz expected 200 MHz, got {pll2OnlyPlan.FmcKerHz}.");
-    var pll2Struct = (CStruct)Stm32H7Clock.From(pll2OnlyPlan).Config;
+    var pll2Struct = (CStruct)pll2OnlyPlan.Config;
     Assert(((CIdent)pll2Struct.Fields.Single(f => f.Name == "fmc_source").Value).Name == "STM32H7_FMC_CLK_PLL2R",
         "Pll2R must emit STM32H7_FMC_CLK_PLL2R.");
 
@@ -184,7 +181,7 @@ static void TestFmcClockSourcesAndPll2Relaxation(PartSelection chip)
     var pll1qPlan = MakeClockPlan(FmcClockSource.Pll1Q, SdmmcClockSource.None, pll2M: 0, pll2N: 0, pll2R: 0, pll1Q: 4);
     pll1qPlan.Validate();
     Assert(pll1qPlan.FmcKerHz == 137_500_000u, $"PLL1Q FmcKerHz expected 137.5 MHz, got {pll1qPlan.FmcKerHz}.");
-    var pll1qStruct = (CStruct)Stm32H7Clock.From(pll1qPlan).Config;
+    var pll1qStruct = (CStruct)pll1qPlan.Config;
     Assert(((CIdent)pll1qStruct.Fields.Single(f => f.Name == "fmc_source").Value).Name == "STM32H7_FMC_CLK_PLL1Q",
         "Pll1Q must emit STM32H7_FMC_CLK_PLL1Q.");
 
@@ -192,7 +189,7 @@ static void TestFmcClockSourcesAndPll2Relaxation(PartSelection chip)
     var clkpPlan = MakeClockPlan(FmcClockSource.Clkp, SdmmcClockSource.None, pll2M: 0, pll2N: 0, pll2R: 0);
     clkpPlan.Validate();
     Assert(clkpPlan.FmcKerHz == 64_000_000u, $"Clkp FmcKerHz expected 64 MHz, got {clkpPlan.FmcKerHz}.");
-    var clkpStruct = (CStruct)Stm32H7Clock.From(clkpPlan).Config;
+    var clkpStruct = (CStruct)clkpPlan.Config;
     Assert(((CIdent)clkpStruct.Fields.Single(f => f.Name == "fmc_source").Value).Name == "STM32H7_FMC_CLK_CLKP",
         "Clkp must emit STM32H7_FMC_CLK_CLKP.");
 
@@ -211,17 +208,17 @@ static void TestFmcClockSourcesAndPll2Relaxation(PartSelection chip)
 
 static void TestValid16BitBank1AndCodegen(PartSelection chip, string nuttxRoot)
 {
-    var clk = Stm32H7Clock.From(MakeClockPlan(FmcClockSource.Pll2R, SdmmcClockSource.Pll2R));
+    var clk = MakeClockPlan(FmcClockSource.Pll2R, SdmmcClockSource.Pll2R);
     var board = new FmcTestBoard(chip, clk, () =>
     [
-        CreateIcsV13Sdram(chip, clk),
-        Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+        CreateIcsV13Sdram(chip),
+        new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
     ]);
 
     var profile = HardwareProfile.From(board, mainSourceFile: "board.cs");
     profile.Validate();
 
-    var sdram = profile.MainPlatform.Devices.OfType<Stm32H7FmcSdramNode>().Single();
+    var sdram = profile.MainPlatform.Devices.OfType<FmcSdram>().Single();
     Assert(sdram.Family == NoneFamily.Ref, "sdram0 Family must be NoneFamily.Ref.");
     Assert(sdram.Level == InitLevel.SocCore, "sdram0 InitLevel must be SocCore (10).");
     Assert(sdram.Driver.Compatible == "st,stm32h7-fmc-sdram", "sdram0 compatible mismatch.");
@@ -323,7 +320,7 @@ static void TestValid16BitBank1AndCodegen(PartSelection chip, string nuttxRoot)
 
     // And 'n' (read-only) when absent
     var noSdramBoard = new FmcTestBoard(chip, clk, () =>
-        [Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())]);
+        [new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }]);
     var noSdramProfile = HardwareProfile.From(noSdramBoard, mainSourceFile: "board.cs");
     var noSdramCfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", noSdramProfile);
     var symOff = noSdramCfg.Find("STM32H7_FMC_SDRAM");
@@ -371,13 +368,13 @@ static void TestRealIcsBoardAndDerivedBoardB(string repoRoot, string nuttxRoot)
 
 static void TestPureHardwareWindowPermissionsAndZeroHeapPolicy(PartSelection chip)
 {
-    var clk = Stm32H7Clock.From(MakeClockPlan(FmcClockSource.Pll2R, SdmmcClockSource.None));
+    var clk = MakeClockPlan(FmcClockSource.Pll2R, SdmmcClockSource.None);
 
     // 1. Positive: WriteProtection=true + AllowExecute=false -> MemoryAccess.Read (no Write bit!)
     var roBoard = new FmcTestBoard(chip, clk, () =>
     [
-        CreateIcsV13Sdram(chip, clk, writeProtection: true, allowExecute: false),
-        Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+        CreateIcsV13Sdram(chip, writeProtection: true, allowExecute: false),
+        new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
     ]);
     var roProfile = HardwareProfile.From(roBoard, mainSourceFile: "board.cs");
     roProfile.Validate();
@@ -388,8 +385,8 @@ static void TestPureHardwareWindowPermissionsAndZeroHeapPolicy(PartSelection chi
     // 2. Positive: WriteProtection=true + AllowExecute=true -> MemoryAccess.ReadExecute (no Write bit!)
     var rxBoard = new FmcTestBoard(chip, clk, () =>
     [
-        CreateIcsV13Sdram(chip, clk, writeProtection: true, allowExecute: true),
-        Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+        CreateIcsV13Sdram(chip, writeProtection: true, allowExecute: true),
+        new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
     ]);
     var rxProfile = HardwareProfile.From(rxBoard, mainSourceFile: "board.cs");
     rxProfile.Validate();
@@ -400,8 +397,8 @@ static void TestPureHardwareWindowPermissionsAndZeroHeapPolicy(PartSelection chi
     // 3. Positive: WriteProtection=false + AllowExecute=true -> full 32 MB ReadWriteExecute, DTB has zero /memory-heaps & zero heap_* hw-config fields
     var rwxBoard = new FmcTestBoard(chip, clk, () =>
     [
-        CreateIcsV13Sdram(chip, clk, writeProtection: false, allowExecute: true),
-        Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+        CreateIcsV13Sdram(chip, writeProtection: false, allowExecute: true),
+        new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
     ]);
     var rwxProfile = HardwareProfile.From(rwxBoard, mainSourceFile: "board.cs");
     rwxProfile.Validate();
@@ -429,25 +426,34 @@ static void TestPureHardwareWindowPermissionsAndZeroHeapPolicy(PartSelection chi
 
 static void TestDualBankParentTopologyAndConsistency(PartSelection chip)
 {
-    var clk = Stm32H7Clock.From(MakeClockPlan(FmcClockSource.Pll2R, SdmmcClockSource.None));
+    var clk = MakeClockPlan(FmcClockSource.Pll2R, SdmmcClockSource.None);
     var sharedTiming = new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2);
 
     // Positive: Bank 1 + secondary Bank 2 bound via Parent; even if declared out-of-order (sdram1 before sdram0),
     // framework topological sort MUST place primary bank (sdram0) strictly before secondary bank (sdram1)!
     var dualOk = new FmcTestBoard(chip, clk, () =>
     {
-        var sdram0 = CreateIcsV13Sdram(chip, clk, name: "sdram0", bank: FmcSdramBank.Bank1, timingOverride: sharedTiming, readPipeDelay: 1);
-        var sdram1 = Stm32H7FmcSdram.CreateSecondaryBank(
-            "sdram1", primaryBank: sdram0,
-            bank: FmcSdramBank.Bank2, busWidth: 16,
-            sdcke: chip.PB5, sdne: chip.PB6,
-            columnBits: 9, rowBits: 13, internalBanks: 4,
-            timing: sharedTiming, sdClockDivider: 2, casLatency: 2, readBurst: true, readPipeDelay: 1);
+        var sdram0 = CreateIcsV13Sdram(chip, name: "sdram0", bank: FmcSdramBank.Bank1, timingOverride: sharedTiming, readPipeDelay: 1);
+        var sdram1 = new FmcSdramSecondary("sdram1", FmcSdramBank.Bank2)
+        {
+            Parent = sdram0,
+            BusWidth = 16,
+            Sdcke = chip.PB5,
+            Sdne = chip.PB6,
+            ColumnBits = 9,
+            RowBits = 13,
+            InternalBanks = 4,
+            Timing = sharedTiming,
+            SdClockDivider = 2,
+            CasLatency = 2,
+            ReadBurst = true,
+            ReadPipeDelay = 1
+        };
         return
         [
             sdram1,
             sdram0,
-            Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+            new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
         ];
     });
     var dualProfile = HardwareProfile.From(dualOk, mainSourceFile: "board.cs");
@@ -465,90 +471,135 @@ static void TestDualBankParentTopologyAndConsistency(PartSelection chip)
     // Negative: Orphan secondary bank (primaryBank not included in board.Devices) -> OSCFG_TOPOLOGY
     ExpectProfileError("orphan secondary bank without primary", new FmcTestBoard(chip, clk, () =>
     {
-        var missingPrimary = CreateIcsV13Sdram(chip, clk, name: "sdram0", bank: FmcSdramBank.Bank1, timingOverride: sharedTiming, readPipeDelay: 1);
-        var orphanSecondary = Stm32H7FmcSdram.CreateSecondaryBank(
-            "sdram1", primaryBank: missingPrimary,
-            bank: FmcSdramBank.Bank2, busWidth: 16,
-            sdcke: chip.PB5, sdne: chip.PB6,
-            columnBits: 9, rowBits: 13, internalBanks: 4,
-            timing: sharedTiming, sdClockDivider: 2, casLatency: 2, readBurst: true, readPipeDelay: 1);
+        var missingPrimary = CreateIcsV13Sdram(chip, name: "sdram0", bank: FmcSdramBank.Bank1, timingOverride: sharedTiming, readPipeDelay: 1);
+        var orphanSecondary = new FmcSdramSecondary("sdram1", FmcSdramBank.Bank2)
+        {
+            Parent = missingPrimary,
+            BusWidth = 16,
+            Sdcke = chip.PB5,
+            Sdne = chip.PB6,
+            ColumnBits = 9,
+            RowBits = 13,
+            InternalBanks = 4,
+            Timing = sharedTiming,
+            SdClockDivider = 2,
+            CasLatency = 2,
+            ReadBurst = true,
+            ReadPipeDelay = 1
+        };
         return
         [
             orphanSecondary,
-            Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+            new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
         ];
     }), "OSCFG_TOPOLOGY");
 
     // Negative: Secondary bank targeting same bank (Bank1) as primary -> OSCFG_RESOURCE_CONFLICT
     ExpectProfileError("secondary bank same as primary Bank1", new FmcTestBoard(chip, clk, () =>
     {
-        var sdram0 = CreateIcsV13Sdram(chip, clk, name: "sdram0", bank: FmcSdramBank.Bank1, timingOverride: sharedTiming, readPipeDelay: 1);
-        var dupBank = Stm32H7FmcSdram.CreateSecondaryBank(
-            "sdram_dup", primaryBank: sdram0,
-            bank: FmcSdramBank.Bank1, busWidth: 16,
-            sdcke: chip.PC5, sdne: chip.PC4,
-            columnBits: 9, rowBits: 13, internalBanks: 4,
-            timing: sharedTiming, sdClockDivider: 2, casLatency: 2, readBurst: true, readPipeDelay: 1);
+        var sdram0 = CreateIcsV13Sdram(chip, name: "sdram0", bank: FmcSdramBank.Bank1, timingOverride: sharedTiming, readPipeDelay: 1);
+        var dupBank = new FmcSdramSecondary("sdram_dup", FmcSdramBank.Bank1)
+        {
+            Parent = sdram0,
+            BusWidth = 16,
+            Sdcke = chip.PC5,
+            Sdne = chip.PC4,
+            ColumnBits = 9,
+            RowBits = 13,
+            InternalBanks = 4,
+            Timing = sharedTiming,
+            SdClockDivider = 2,
+            CasLatency = 2,
+            ReadBurst = true,
+            ReadPipeDelay = 1
+        };
         return
         [
             sdram0,
             dupBank,
-            Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+            new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
         ];
     }), "OSCFG_RESOURCE_CONFLICT");
 
     // Negative: Secondary bank BusWidth (32) exceeds primary bank BusWidth (16) -> OSCFG_VALUE_RANGE
     ExpectProfileError("secondary busWidth > primary busWidth", new FmcTestBoard(chip, clk, () =>
     {
-        var sdram0 = CreateIcsV13Sdram(chip, clk, name: "sdram0", bank: FmcSdramBank.Bank1, timingOverride: sharedTiming, readPipeDelay: 1);
-        var wider = Stm32H7FmcSdram.CreateSecondaryBank(
-            "sdram1", primaryBank: sdram0,
-            bank: FmcSdramBank.Bank2, busWidth: 32,
-            sdcke: chip.PB5, sdne: chip.PB6,
-            columnBits: 9, rowBits: 13, internalBanks: 4,
-            timing: sharedTiming, sdClockDivider: 2, casLatency: 2, readBurst: true, readPipeDelay: 1);
+        var sdram0 = CreateIcsV13Sdram(chip, name: "sdram0", bank: FmcSdramBank.Bank1, timingOverride: sharedTiming, readPipeDelay: 1);
+        var wider = new FmcSdramSecondary("sdram1", FmcSdramBank.Bank2)
+        {
+            Parent = sdram0,
+            BusWidth = 32,
+            Sdcke = chip.PB5,
+            Sdne = chip.PB6,
+            ColumnBits = 9,
+            RowBits = 13,
+            InternalBanks = 4,
+            Timing = sharedTiming,
+            SdClockDivider = 2,
+            CasLatency = 2,
+            ReadBurst = true,
+            ReadPipeDelay = 1
+        };
         return
         [
             sdram0,
             wider,
-            Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+            new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
         ];
     }), "OSCFG_VALUE_RANGE");
 
     // Negative: Secondary bank RowBits (13) exceeds primary bank RowBits (12) -> OSCFG_VALUE_RANGE
     ExpectProfileError("secondary rowBits > primary rowBits", new FmcTestBoard(chip, clk, () =>
     {
-        var sdram0 = CreateIcsV13Sdram(chip, clk, name: "sdram0", bank: FmcSdramBank.Bank1, rowBits: 12, timingOverride: sharedTiming, readPipeDelay: 1);
-        var taller = Stm32H7FmcSdram.CreateSecondaryBank(
-            "sdram1", primaryBank: sdram0,
-            bank: FmcSdramBank.Bank2, busWidth: 16,
-            sdcke: chip.PB5, sdne: chip.PB6,
-            columnBits: 9, rowBits: 13, internalBanks: 4,
-            timing: sharedTiming, sdClockDivider: 2, casLatency: 2, readBurst: true, readPipeDelay: 1,
-            refreshCount: sdram0.EffectiveRefreshCount);
+        var sdram0 = CreateIcsV13Sdram(chip, name: "sdram0", bank: FmcSdramBank.Bank1, rowBits: 12, timingOverride: sharedTiming, readPipeDelay: 1);
+        var taller = new FmcSdramSecondary("sdram1", FmcSdramBank.Bank2)
+        {
+            Parent = sdram0,
+            BusWidth = 16,
+            Sdcke = chip.PB5,
+            Sdne = chip.PB6,
+            ColumnBits = 9,
+            RowBits = 13,
+            InternalBanks = 4,
+            Timing = sharedTiming,
+            SdClockDivider = 2,
+            CasLatency = 2,
+            ReadBurst = true,
+            ReadPipeDelay = 1,
+            RefreshCount = sdram0.Bind(chip, clk).EffectiveRefreshCount
+        };
         return
         [
             sdram0,
             taller,
-            Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+            new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
         ];
     }), "OSCFG_VALUE_RANGE");
 
     // Negative: Secondary bank InternalBanks (4) exceeds primary bank InternalBanks (2) -> OSCFG_VALUE_RANGE
     ExpectProfileError("secondary internalBanks > primary internalBanks", new FmcTestBoard(chip, clk, () =>
     {
-        var sdram0 = CreateIcsV13Sdram(chip, clk, name: "sdram0", bank: FmcSdramBank.Bank1, internalBanks: 2, timingOverride: sharedTiming, readPipeDelay: 1);
-        var moreBanks = Stm32H7FmcSdram.CreateSecondaryBank(
-            "sdram1", primaryBank: sdram0,
-            bank: FmcSdramBank.Bank2, busWidth: 16,
-            sdcke: chip.PB5, sdne: chip.PB6,
-            columnBits: 9, rowBits: 13, internalBanks: 4,
-            timing: sharedTiming, sdClockDivider: 2, casLatency: 2, readBurst: true, readPipeDelay: 1);
+        var sdram0 = CreateIcsV13Sdram(chip, name: "sdram0", bank: FmcSdramBank.Bank1, internalBanks: 2, timingOverride: sharedTiming, readPipeDelay: 1);
+        var moreBanks = new FmcSdramSecondary("sdram1", FmcSdramBank.Bank2)
+        {
+            Parent = sdram0,
+            BusWidth = 16,
+            Sdcke = chip.PB5,
+            Sdne = chip.PB6,
+            ColumnBits = 9,
+            RowBits = 13,
+            InternalBanks = 4,
+            Timing = sharedTiming,
+            SdClockDivider = 2,
+            CasLatency = 2,
+            ReadBurst = true,
+            ReadPipeDelay = 1
+        };
         return
         [
             sdram0,
             moreBanks,
-            Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+            new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
         ];
     }), "OSCFG_VALUE_RANGE");
 
@@ -556,37 +607,55 @@ static void TestDualBankParentTopologyAndConsistency(PartSelection chip)
     var mismatchedTiming = new FmcSdramTiming(2, 8, 5, 8, 3, 2, 2);
     ExpectProfileError("dual-bank mismatched tRC", new FmcTestBoard(chip, clk, () =>
     {
-        var sdram0 = CreateIcsV13Sdram(chip, clk, name: "sdram0", bank: FmcSdramBank.Bank1, timingOverride: sharedTiming, readPipeDelay: 1);
-        var sdram1 = Stm32H7FmcSdram.CreateSecondaryBank(
-            "sdram1", primaryBank: sdram0,
-            bank: FmcSdramBank.Bank2, busWidth: 16,
-            sdcke: chip.PB5, sdne: chip.PB6,
-            columnBits: 9, rowBits: 13, internalBanks: 4,
-            timing: mismatchedTiming, sdClockDivider: 2, casLatency: 2, readBurst: true, readPipeDelay: 1);
+        var sdram0 = CreateIcsV13Sdram(chip, name: "sdram0", bank: FmcSdramBank.Bank1, timingOverride: sharedTiming, readPipeDelay: 1);
+        var sdram1 = new FmcSdramSecondary("sdram1", FmcSdramBank.Bank2)
+        {
+            Parent = sdram0,
+            BusWidth = 16,
+            Sdcke = chip.PB5,
+            Sdne = chip.PB6,
+            ColumnBits = 9,
+            RowBits = 13,
+            InternalBanks = 4,
+            Timing = mismatchedTiming,
+            SdClockDivider = 2,
+            CasLatency = 2,
+            ReadBurst = true,
+            ReadPipeDelay = 1
+        };
         return
         [
             sdram0,
             sdram1,
-            Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+            new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
         ];
     }), "OSCFG_RESOURCE_CONFLICT");
 
     // Negative: Mismatched FMC_SDRTR refresh_count between Bank 1 and Bank 2 -> OSCFG_RESOURCE_CONFLICT
     ExpectProfileError("dual-bank mismatched refresh_count", new FmcTestBoard(chip, clk, () =>
     {
-        var sdram0 = CreateIcsV13Sdram(chip, clk, name: "sdram0", bank: FmcSdramBank.Bank1, timingOverride: sharedTiming, readPipeDelay: 1);
-        var sdram1 = Stm32H7FmcSdram.CreateSecondaryBank(
-            "sdram1", primaryBank: sdram0,
-            bank: FmcSdramBank.Bank2, busWidth: 16,
-            sdcke: chip.PB5, sdne: chip.PB6,
-            columnBits: 9, rowBits: 13, internalBanks: 4,
-            timing: sharedTiming, sdClockDivider: 2, casLatency: 2, readBurst: true, readPipeDelay: 1,
-            refreshCount: 700);
+        var sdram0 = CreateIcsV13Sdram(chip, name: "sdram0", bank: FmcSdramBank.Bank1, timingOverride: sharedTiming, readPipeDelay: 1);
+        var sdram1 = new FmcSdramSecondary("sdram1", FmcSdramBank.Bank2)
+        {
+            Parent = sdram0,
+            BusWidth = 16,
+            Sdcke = chip.PB5,
+            Sdne = chip.PB6,
+            ColumnBits = 9,
+            RowBits = 13,
+            InternalBanks = 4,
+            Timing = sharedTiming,
+            SdClockDivider = 2,
+            CasLatency = 2,
+            ReadBurst = true,
+            ReadPipeDelay = 1,
+            RefreshCount = 700
+        };
         return
         [
             sdram0,
             sdram1,
-            Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+            new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
         ];
     }), "OSCFG_RESOURCE_CONFLICT");
 }
@@ -616,21 +685,21 @@ static void TestHeavyMainBoardAlsoSupportWithSdramDerivedBoard(PartSelection chi
         "Heavy AlsoSupport firmware must emit stm32h7_fmc_sdram_driver and fit derived 39-pin SDRAM in config_arena.");
 
     // [ARCH-P2-3] Negative: AlsoSupport STM32H7_FMC_SDRAM with 0 Hz FMC kernel clock must fail OSCFG_CLOCK_CONFLICT
-    var zeroFmcClk = Stm32H7Clock.From(new SyntheticHighFmcClockPlan(fmcKerHz: 0u));
+    var zeroFmcClk = new SyntheticHighFmcClockPlan(fmcKerHz: 0u);
     ExpectProfileError("AlsoSupport STM32H7_FMC_SDRAM with 0 Hz FmcKerHz", new FmcTestBoard(
         chip, zeroFmcClk,
-        () => [Stm32H7Uart.Create("uart0", chip, zeroFmcClk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())],
-        alsoSupport: [Stm32H7FmcSdram.Support(maxDevices: 1)]),
+        () => [new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }],
+        alsoSupport: [FmcSdram.Support(maxDevices: 1)]),
         "OSCFG_CLOCK_CONFLICT");
 }
 
 static void TestStandaloneNoneFamilyOnlyBoard(PartSelection chip)
 {
-    var clk = Stm32H7Clock.From(MakeClockPlan(FmcClockSource.Pll2R, SdmmcClockSource.None));
+    var clk = MakeClockPlan(FmcClockSource.Pll2R, SdmmcClockSource.None);
     var noneOnly = new FmcTestBoard(
         chip, clk,
-        () => [CreateIcsV13Sdram(chip, clk)],
-        aliases: new(),
+        () => [CreateIcsV13Sdram(chip)],
+        aliases: Aliases.Empty,
         console: null);
     var profile = HardwareProfile.From(noneOnly, mainSourceFile: "board.cs");
     profile.Validate();
@@ -644,38 +713,38 @@ static void TestStandaloneNoneFamilyOnlyBoard(PartSelection chip)
 
 static void TestNegativeValidationGates(PartSelection chip)
 {
-    var clk = Stm32H7Clock.From(MakeClockPlan(FmcClockSource.Pll2R, SdmmcClockSource.Pll2R));
+    var clk = MakeClockPlan(FmcClockSource.Pll2R, SdmmcClockSource.Pll2R);
 
     // 1. tWR < tRAS - tRCD (2 < 5 - 2 = 3)
     ExpectProfileError("tWR < tRAS - tRCD", new FmcTestBoard(chip, clk, () =>
     [
-        CreateIcsV13Sdram(chip, clk, timingOverride: new FmcSdramTiming(
+        CreateIcsV13Sdram(chip, timingOverride: new FmcSdramTiming(
             LoadToActive: 2, ExitSelfRefresh: 8, SelfRefresh: 5,
             RowCycle: 6, WriteRecovery: 2, RpDelay: 2, RcdDelay: 2)),
-        Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+        new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
     ]), "tWR >= tRAS - tRCD");
 
     // 2. tWR < tRC - tRCD - tRP (2 < 7 - 2 - 2 = 3)
     ExpectProfileError("tWR < tRC - tRCD - tRP", new FmcTestBoard(chip, clk, () =>
     [
-        CreateIcsV13Sdram(chip, clk, timingOverride: new FmcSdramTiming(
+        CreateIcsV13Sdram(chip, timingOverride: new FmcSdramTiming(
             LoadToActive: 2, ExitSelfRefresh: 8, SelfRefresh: 4,
             RowCycle: 7, WriteRecovery: 2, RpDelay: 2, RcdDelay: 2)),
-        Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+        new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
     ]), "tWR >= tRC - tRCD - tRP");
 
     // 3. Invalid pin alternate function (PA9 does not carry FMC_D8)
     ExpectProfileError("invalid AF pin PA9 for FMC_D8", new FmcTestBoard(chip, clk, () =>
     [
-        CreateIcsV13Sdram(chip, clk, d8Override: chip.PA9),
-        Stm32H7Uart.Create("uart0", chip, clk, chip.USART2, chip.PD5, chip.PA3, UartFamily.Line(115200), UartRx.Raw())
+        CreateIcsV13Sdram(chip, d8Override: chip.PA9),
+        new Uart("uart0", chip.USART2) { Tx = chip.PD5, Rx = chip.PA3 }
     ]), "OSCFG_PIN_CONFLICT");
 
     // 4. Wrong bank control signal (PB6 = FMC_SDNE1 used on Bank1 which requires FMC_SDNE0)
     ExpectProfileError("Bank1 with PB6 FMC_SDNE1", new FmcTestBoard(chip, clk, () =>
     [
-        CreateIcsV13Sdram(chip, clk, sdneOverride: chip.PB6),
-        Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+        CreateIcsV13Sdram(chip, sdneOverride: chip.PB6),
+        new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
     ]), "OSCFG_PIN_CONFLICT");
 
     // 5. Binding alias in Board.Aliases to "none" family device must fail
@@ -683,10 +752,10 @@ static void TestNegativeValidationGates(PartSelection chip)
         chip, clk,
         () =>
         [
-            CreateIcsV13Sdram(chip, clk),
-            Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+            CreateIcsV13Sdram(chip),
+            new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
         ],
-        aliases: new() { ["debug"] = "uart0", ["ram"] = "sdram0" }),
+        aliases: [Alias.Required("debug", "uart0"), Alias.Required("ram", "sdram0")]),
         "OS_FAMILY_NONE");
 
     // 6. OptionalAliases using NoneFamily.Ref must fail
@@ -694,57 +763,58 @@ static void TestNegativeValidationGates(PartSelection chip)
         chip, clk,
         () =>
         [
-            CreateIcsV13Sdram(chip, clk),
-            Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+            CreateIcsV13Sdram(chip),
+            new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
         ],
         optionalAliases: [("ram", NoneFamily.Ref)]),
         "OS_FAMILY_NONE");
 
     // 7. Exceeding 137.5 MHz SDCLK (300 MHz FMC kernel / 2 = 150 MHz > 137.5 MHz)
-    var fastClk = Stm32H7Clock.From(new SyntheticHighFmcClockPlan(fmcKerHz: 300_000_000u));
+    var fastClk = new SyntheticHighFmcClockPlan(fmcKerHz: 300_000_000u);
     ExpectProfileError("SDCLK > 137.5 MHz", new FmcTestBoard(chip, fastClk, () =>
     [
-        CreateIcsV13Sdram(chip, fastClk, sdClockDivider: 2)
-    ], aliases: new(), console: null), "137500000");
+        CreateIcsV13Sdram(chip, sdClockDivider: 2)
+    ], aliases: Aliases.Empty, console: null), "137500000");
 
     // 8. Pin conflict with UART (USART3 PD8/PD9 collides with FMC_D13/FMC_D14)
     ExpectProfileError("pin conflict with USART3 PD8/PD9", new FmcTestBoard(chip, clk, () =>
     [
-        CreateIcsV13Sdram(chip, clk),
-        Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw()),
-        Stm32H7Uart.Create("uart3", chip, clk, chip.USART3, chip.PD8, chip.PD9, UartFamily.Line(115200), UartRx.Raw())
+        CreateIcsV13Sdram(chip),
+        new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 },
+        new Uart("uart3", chip.USART3) { Tx = chip.PD8, Rx = chip.PD9 }
     ]), "OSCFG_PIN_CONFLICT");
 
     // 9. Pin conflict with SDMMC (SDMMC2 using PB14/PB15 while FMC uses PB14/PB15)
     ExpectProfileError("pin conflict with SDMMC2 PB14/PB15", new FmcTestBoard(chip, clk, () =>
     [
-        Stm32H7FmcSdram.Create16Bit(
-            "sdram0", chip, clk, chip.FMC,
-            bank: FmcSdramBank.Bank1,
-            address:
+        new FmcSdram("sdram0", chip.FMC, FmcSdramBank.Bank1)
+        {
+            Address =
             [
                 chip.PF0,  chip.PF1,  chip.PF2,  chip.PF3,  chip.PF4,  chip.PF5,
                 chip.PF12, chip.PF13, chip.PF14, chip.PF15, chip.PG0,  chip.PG1,
                 chip.PG2
             ],
-            bankAddress: [chip.PG4, chip.PG5],
-            data:
+            BankAddress = [chip.PG4, chip.PG5],
+            Data =
             [
                 chip.PD14, chip.PD15, chip.PD0,  chip.PD1,
                 chip.PE7,  chip.PE8,  chip.PE9,  chip.PE10,
                 chip.PA4,  chip.PA5,  chip.PB14, chip.PB15,
                 chip.PE15, chip.PD8,  chip.PD9,  chip.PD10
             ],
-            byteMasks: [chip.PE0, chip.PE1],
-            sdclk: chip.PG8, sdcke: chip.PC3_C, sdne: chip.PC2_C,
-            sdnras: chip.PF11, sdncas: chip.PG15, sdnwe: chip.PC0,
-            columnBits: 9, rowBits: 13, internalBanks: 4,
-            timing: new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2)),
-        Stm32H7Sdmmc.Create4Bit(
-            "sd0", chip, clk, chip.SDMMC2,
-            ck: chip.PD6, cmd: chip.PA0,
-            d0: chip.PB14, d1: chip.PB15, d2: chip.PG11, d3: chip.PG12),
-        Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+            ByteMasks = [chip.PE0, chip.PE1],
+            Sdclk = chip.PG8, Sdcke = chip.PC3_C, Sdne = chip.PC2_C,
+            Sdnras = chip.PF11, Sdncas = chip.PG15, Sdnwe = chip.PC0,
+            ColumnBits = 9,
+            Timing = new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2)
+        },
+        new Sdmmc("sd0", chip.SDMMC2)
+        {
+            Ck = chip.PD6, Cmd = chip.PA0,
+            Data = [chip.PB14, chip.PB15, chip.PG11, chip.PG12]
+        },
+        new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
     ]), "OSCFG_PIN_CONFLICT");
 
     // 10. Duplicate/overlapping manual FMC_SDRAM1 in ExternalMemoryWindows
@@ -752,8 +822,8 @@ static void TestNegativeValidationGates(PartSelection chip)
         chip, clk,
         () =>
         [
-            CreateIcsV13Sdram(chip, clk),
-            Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+            CreateIcsV13Sdram(chip),
+            new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
         ],
         extWindows:
         [
@@ -764,14 +834,14 @@ static void TestNegativeValidationGates(PartSelection chip)
     // 11. Manual refresh_count out of bounds [41, 8191]
     ExpectProfileError("refresh_count < 41", new FmcTestBoard(chip, clk, () =>
     [
-        CreateIcsV13Sdram(chip, clk, refreshCount: 40),
-        Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+        CreateIcsV13Sdram(chip, refreshCount: 40),
+        new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
     ]), "OSCFG_VALUE_RANGE");
 }
 
 static void TestDriverCapacityForNoneFamily(PartSelection chip)
 {
-    // Positive: Main board has 1 SDRAM Bank 1 + DriverCapacity(Stm32H7FmcSdram.Max(2)) -> Derived board with 2 banks passes!
+    // Positive: Main board has 1 SDRAM Bank 1 + DriverCapacity(FmcSdram.Max(2)) -> Derived board with 2 banks passes!
     var mainWithCap2 = new SingleSdramMainBoardWithDriverCap2();
     var derivedDualBank = new DualSdramDerivedBoardWithCap();
     var profileCap2 = HardwareProfile.From(
@@ -800,8 +870,8 @@ static void TestDriverCapacityForNoneFamily(PartSelection chip)
         "DriverCapacity driver not included",
         new FmcTestBoard(
             chip, clk,
-            () => [Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())],
-            driverCapacity: [Stm32H7FmcSdram.Max(2)]),
+            () => [new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }],
+            driverCapacity: [FmcSdram.Max(2)]),
         "is not included in main board");
 
     // Negative 3: DriverCapacity MaxDevices < main board instance count -> OSCFG_CONFIG_MISSING
@@ -812,19 +882,28 @@ static void TestDriverCapacityForNoneFamily(PartSelection chip)
             () =>
             {
                 var bank1 = SingleSdramMainBoardBase.CreateBank1();
-                var bank2 = Stm32H7FmcSdram.CreateSecondaryBank(
-                    "sdram1", bank1, FmcSdramBank.Bank2, 16,
-                    sdcke: chip.PB5, sdne: chip.PB6,
-                    columnBits: 9, rowBits: 13, internalBanks: 4,
-                    timing: new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
-                    sdClockDivider: 2, casLatency: 2, readBurst: true, readPipeDelay: 1);
+                var bank2 = new FmcSdramSecondary("sdram1", FmcSdramBank.Bank2)
+                {
+                    Parent = bank1,
+                    BusWidth = 16,
+                    Sdcke = chip.PB5,
+                    Sdne = chip.PB6,
+                    ColumnBits = 9,
+                    RowBits = 13,
+                    InternalBanks = 4,
+                    Timing = new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
+                    SdClockDivider = 2,
+                    CasLatency = 2,
+                    ReadBurst = true,
+                    ReadPipeDelay = 1
+                };
                 return
                 [
                     bank1, bank2,
-                    Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+                    new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
                 ];
             },
-            driverCapacity: [Stm32H7FmcSdram.Max(1)]),
+            driverCapacity: [FmcSdram.Max(1)]),
         "cannot be less than main board instance count (2)");
 
     // Negative 4: DriverCapacity MaxDevices <= 0 -> OSCFG_CONFIG_MISSING
@@ -835,9 +914,9 @@ static void TestDriverCapacityForNoneFamily(PartSelection chip)
             () =>
             [
                 SingleSdramMainBoardBase.CreateBank1(),
-                Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+                new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
             ],
-            driverCapacity: [Stm32H7FmcSdram.Max(0)]),
+            driverCapacity: [FmcSdram.Max(0)]),
         "must be greater than 0");
 
     // Negative 5 [P2-3]: DriverCapacity targeting a packaged family (UART) -> OSCFG_TOPOLOGY directing to Firmware.Capacity
@@ -848,9 +927,9 @@ static void TestDriverCapacityForNoneFamily(PartSelection chip)
             () =>
             [
                 SingleSdramMainBoardBase.CreateBank1(),
-                Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())
+                new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }
             ],
-            driverCapacity: [new DriverCapacity(Stm32H7UartNode.DriverRef, 2)]),
+            driverCapacity: [new DriverCapacity(Uart.DriverRef, 2)]),
         "use Firmware.Capacity instead");
 }
 
@@ -871,7 +950,7 @@ sealed class SyntheticHighFmcClockPlan(uint fmcKerHz) : Stm32H7ClockPlan
 
 sealed class FmcTestBoard(
     PartSelection chip,
-    Stm32H7ClockPlanAdapter clock,
+    IClockPlan clock,
     Func<IEnumerable<IDeviceNode>> devicesFactory,
     Aliases? aliases = null,
     string? console = "uart0",
@@ -885,7 +964,7 @@ sealed class FmcTestBoard(
     public override IClockPlan Clock => clock;
     public override IReadOnlyList<MemoryWindow> ExternalMemoryWindows => extWindows ?? [];
     public override IEnumerable<IDeviceNode> Devices => devicesFactory();
-    public override Aliases Aliases => aliases ?? new() { ["debug"] = "uart0" };
+    public override Aliases Aliases => aliases ?? [Alias.Required("debug", "uart0")];
     public override Chosen Chosen => new() { Console = console };
     public override FirmwareDecl Firmware => new()
     {
@@ -899,7 +978,7 @@ sealed class FmcTestBoard(
 sealed class HeavyMainBoardReservingSdram : BoardDefinition
 {
     internal static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    internal static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    internal static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000,
         Pll1Source = Pll1ClockSource.HseCrystal,
@@ -911,7 +990,7 @@ sealed class HeavyMainBoardReservingSdram : BoardDefinition
         SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2,
         Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
 
     public override string Name => "ics-heavy-main";
     public override IChip Chip => H723;
@@ -920,52 +999,59 @@ sealed class HeavyMainBoardReservingSdram : BoardDefinition
     {
         get
         {
-            var usb0 = Stm32H7UsbDev.CreateFs(
-                "usb0", H723, Clk, H723.USB1_OTG_HS,
-                dm: H723.PA11, dp: H723.PA12,
-                vbusSensing: false,
-                transport: TransportMode.Dma,
-                identity: new UsbDeviceIdentity(0x1209, 0x7230, 0x0101, "ICS", "ICS Heavy", "ICS-HEAVY"));
+            var usb0 = new UsbDev("usb0", H723.USB1_OTG_HS)
+            {
+                Phy = UsbPhy.EmbeddedFs(dm: H723.PA11, dp: H723.PA12, transfer: Io.Dma()),
+                Identity = new UsbDeviceIdentity(0x1209, 0x7230, 0x0101, "ICS", "ICS Heavy", "ICS-HEAVY")
+            };
             return
             [
-                Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-                    UartFamily.Line(115200), UartRx.Raw(),
-                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
-                    rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1),
-                Stm32H7Uart.Create("uart1", H723, Clk, H723.USART2, H723.PD5, H723.PA3,
-                    UartFamily.Line(115200), UartRx.Raw(),
-                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
-                    rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3),
-                Stm32H7Sdmmc.Create4Bit("sd0", H723, Clk, H723.SDMMC2,
-                    ck: H723.PD6, cmd: H723.PA0,
-                    d0: H723.PB14, d1: H723.PB15, d2: H723.PG11, d3: H723.PG12,
-                    cd: H723.PD12, cdActiveLow: true, maxHz: 50_000_000u,
-                    media: SdmmcMediaPolicy.SdOnly, transport: TransportMode.Dma,
-                    bounceSectors: 8u, vfsPath: "/dev/sd0"),
+                new Uart("uart0", H723.USART1)
+                {
+                    Tx = H723.PA9, Rx = H723.PA10,
+                    TxIo = Io.Dma(H723.DMA1.Stream1),
+                    RxIo = Io.Dma(H723.DMA1.Stream0)
+                },
+                new Uart("uart1", H723.USART2)
+                {
+                    Tx = H723.PD5, Rx = H723.PA3,
+                    TxIo = Io.Dma(H723.DMA1.Stream3),
+                    RxIo = Io.Dma(H723.DMA1.Stream2)
+                },
+                new Sdmmc("sd0", H723.SDMMC2)
+                {
+                    Ck = H723.PD6, Cmd = H723.PA0,
+                    Data = [H723.PB14, H723.PB15, H723.PG11, H723.PG12],
+                    CardDetect = H723.PD12.ActiveLow(),
+                    MaxHz = 50_000_000u,
+                    Media = SdmmcMediaPolicy.SdOnly,
+                    Transfer = Io.Dma(),
+                    BounceSectors = 8u
+                },
                 usb0,
-                UsbSerialFunction.Create("usb_cdc0", parent: usb0, interfaceName: "VCOM", rxRingBytes: 2048, txBufBytes: 512),
-                UsbBulkFunction.Create("usb_bulk0", parent: usb0, interfaceName: "Bulk", winUsbInterfaceGuid: "{7B8F4C10-5E21-4A92-9D17-8B3F2201C723}", rxBufBytes: 2048, txBufBytes: 2048),
-                UsbNetFunction.CreateNcm("usb_net0", parent: usb0, interfaceName: "NCM", macAddress: "02:49:43:53:72:30", ntbInMaxBytes: 2048, ntbOutMaxBytes: 2048, netifPrefix: "usb"),
-                UsbMscFunction.Create("usb_msc0", parent: usb0, interfaceName: "MSC", vendorStr: "ICS     ", productStr: "SD Card Reader  ", revisionStr: "1.00", ioBufSectors: 64)
+                new UsbSerial("usb_cdc0") { Parent = usb0, InterfaceName = "VCOM", RxRingBytes = 2048, TxBufBytes = 512 },
+                new UsbBulk("usb_bulk0") { Parent = usb0, InterfaceName = "Bulk", WinUsbInterfaceGuid = "{7B8F4C10-5E21-4A92-9D17-8B3F2201C723}", RxBufBytes = 2048, TxBufBytes = 2048 },
+                new UsbNet("usb_net0") { Parent = usb0, InterfaceName = "NCM", MacAddress = "02:49:43:53:72:30", NtbInMaxBytes = 2048, NtbOutMaxBytes = 2048, NetifPrefix = "usb" },
+                new UsbMsc("usb_msc0") { Parent = usb0, InterfaceName = "MSC", VendorStr = "ICS     ", ProductStr = "SD Card Reader  ", RevisionStr = "1.00", IoBufSectors = 64 }
             ];
         }
     }
-    public override Aliases Aliases => new()
+    public override Aliases Aliases =>
+    [
+        Alias.Required("debug", "uart0"),
+        Alias.Required("modbus", "uart1"),
+        Alias.Required("sdcard", "sd0"),
+        ..Alias.RequiredSelf("usb0", "usb_cdc0", "usb_bulk0", "usb_net0", "usb_msc0")
+    ];
+    public override Chosen Chosen => new()
     {
-        ["debug"] = "uart0",
-        ["modbus"] = "uart1",
-        ["sdcard"] = "sd0",
-        ["usb0"] = "usb0",
-        ["usb_cdc0"] = "usb_cdc0",
-        ["usb_bulk0"] = "usb_bulk0",
-        ["usb_net0"] = "usb_net0",
-        ["usb_msc0"] = "usb_msc0"
+        Console = "uart0",
+        Policies = [PosixVfs.Block("sd0")]
     };
-    public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
-        AlsoSupport = [Stm32H7FmcSdram.Support(maxDevices: 1)]
+        AlsoSupport = [FmcSdram.Support(maxDevices: 1)]
     };
 }
 
@@ -977,30 +1063,29 @@ sealed class HeavyDerivedBoardWithSdram : DerivedBoard<HeavyMainBoardReservingSd
         get
         {
             var h723 = HeavyMainBoardReservingSdram.H723;
-            var clk = HeavyMainBoardReservingSdram.Clk;
-            var sdram0 = Stm32H7FmcSdram.Create16Bit(
-                "sdram0", h723, clk, h723.FMC,
-                bank: FmcSdramBank.Bank1,
-                address:
+            var sdram0 = new FmcSdram("sdram0", h723.FMC, FmcSdramBank.Bank1)
+            {
+                Address =
                 [
                     h723.PF0,  h723.PF1,  h723.PF2,  h723.PF3,  h723.PF4,  h723.PF5,
                     h723.PF12, h723.PF13, h723.PF14, h723.PF15, h723.PG0,  h723.PG1,
                     h723.PG2
                 ],
-                bankAddress: [h723.PG4, h723.PG5],
-                data:
+                BankAddress = [h723.PG4, h723.PG5],
+                Data =
                 [
                     h723.PD14, h723.PD15, h723.PD0,  h723.PD1,
                     h723.PE7,  h723.PE8,  h723.PE9,  h723.PE10,
                     h723.PA4,  h723.PA5,  h723.PE13, h723.PE14,
                     h723.PE15, h723.PD8,  h723.PD9,  h723.PD10
                 ],
-                byteMasks: [h723.PE0, h723.PE1],
-                sdclk: h723.PG8, sdcke: h723.PC3_C, sdne: h723.PC2_C,
-                sdnras: h723.PF11, sdncas: h723.PG15, sdnwe: h723.PC0,
-                columnBits: 9, rowBits: 13, internalBanks: 4,
-                timing: new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
-                sdClockDivider: 2, casLatency: 2, readBurst: true, readPipeDelay: 1);
+                ByteMasks = [h723.PE0, h723.PE1],
+                Sdclk = h723.PG8, Sdcke = h723.PC3_C, Sdne = h723.PC2_C,
+                Sdnras = h723.PF11, Sdncas = h723.PG15, Sdnwe = h723.PC0,
+                ColumnBits = 9,
+                Timing = new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
+                SdClockDivider = 2, CasLatency = 2, ReadBurst = true, ReadPipeDelay = 1
+            };
 
             return [sdram0, ..Base.Devices];
         }
@@ -1010,7 +1095,7 @@ sealed class HeavyDerivedBoardWithSdram : DerivedBoard<HeavyMainBoardReservingSd
 class SingleSdramMainBoardBase : BoardDefinition
 {
     internal static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    internal static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    internal static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
         Pll1M = 4, Pll1N = 275, Pll1P = 1,
@@ -1019,31 +1104,31 @@ class SingleSdramMainBoardBase : BoardDefinition
         SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2,
         Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
 
-    internal static Stm32H7FmcSdramNode CreateBank1() => Stm32H7FmcSdram.Create16Bit(
-        "sdram0", H723, Clk, H723.FMC,
-        bank: FmcSdramBank.Bank1,
-        address:
+    internal static FmcSdram CreateBank1() => new("sdram0", H723.FMC, FmcSdramBank.Bank1)
+    {
+        Address =
         [
             H723.PF0,  H723.PF1,  H723.PF2,  H723.PF3,  H723.PF4,  H723.PF5,
             H723.PF12, H723.PF13, H723.PF14, H723.PF15, H723.PG0,  H723.PG1,
             H723.PG2
         ],
-        bankAddress: [H723.PG4, H723.PG5],
-        data:
+        BankAddress = [H723.PG4, H723.PG5],
+        Data =
         [
             H723.PD14, H723.PD15, H723.PD0,  H723.PD1,
             H723.PE7,  H723.PE8,  H723.PE9,  H723.PE10,
             H723.PA4,  H723.PA5,  H723.PE13, H723.PE14,
             H723.PE15, H723.PD8,  H723.PD9,  H723.PD10
         ],
-        byteMasks: [H723.PE0, H723.PE1],
-        sdclk: H723.PG8, sdcke: H723.PC3_C, sdne: H723.PC2_C,
-        sdnras: H723.PF11, sdncas: H723.PG15, sdnwe: H723.PC0,
-        columnBits: 9, rowBits: 13, internalBanks: 4,
-        timing: new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
-        sdClockDivider: 2, casLatency: 2, readBurst: true, readPipeDelay: 1);
+        ByteMasks = [H723.PE0, H723.PE1],
+        Sdclk = H723.PG8, Sdcke = H723.PC3_C, Sdne = H723.PC2_C,
+        Sdnras = H723.PF11, Sdncas = H723.PG15, Sdnwe = H723.PC0,
+        ColumnBits = 9,
+        Timing = new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
+        SdClockDivider = 2, CasLatency = 2, ReadBurst = true, ReadPipeDelay = 1
+    };
 
     public override string Name => "sdram-main-single";
     public override IChip Chip => H723;
@@ -1051,9 +1136,9 @@ class SingleSdramMainBoardBase : BoardDefinition
     public override IEnumerable<IDeviceNode> Devices =>
     [
         CreateBank1(),
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw())
+        new Uart("uart0", H723.USART1) { Tx = H723.PA9, Rx = H723.PA10 }
     ];
-    public override Aliases Aliases => new() { ["debug"] = "uart0" };
+    public override Aliases Aliases => [Alias.Required("debug", "uart0")];
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024) };
 }
@@ -1067,7 +1152,7 @@ sealed class SingleSdramMainBoardWithDriverCap2 : SingleSdramMainBoardBase
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
-        DriverCapacity = [Stm32H7FmcSdram.Max(2)]
+        DriverCapacity = [FmcSdram.Max(2)]
     };
 }
 
@@ -1079,12 +1164,21 @@ sealed class DualSdramDerivedBoardWithCap : DerivedBoard<SingleSdramMainBoardWit
         get
         {
             var bank1 = SingleSdramMainBoardBase.CreateBank1();
-            var bank2 = Stm32H7FmcSdram.CreateSecondaryBank(
-                "sdram1", bank1, FmcSdramBank.Bank2, 16,
-                sdcke: SingleSdramMainBoardBase.H723.PB5, sdne: SingleSdramMainBoardBase.H723.PB6,
-                columnBits: 9, rowBits: 13, internalBanks: 4,
-                timing: new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
-                sdClockDivider: 2, casLatency: 2, readBurst: true, readPipeDelay: 1);
+            var bank2 = new FmcSdramSecondary("sdram1", FmcSdramBank.Bank2)
+            {
+                Parent = bank1,
+                BusWidth = 16,
+                Sdcke = SingleSdramMainBoardBase.H723.PB5,
+                Sdne = SingleSdramMainBoardBase.H723.PB6,
+                ColumnBits = 9,
+                RowBits = 13,
+                InternalBanks = 4,
+                Timing = new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
+                SdClockDivider = 2,
+                CasLatency = 2,
+                ReadBurst = true,
+                ReadPipeDelay = 1
+            };
             return [bank1, bank2, Base.Device("uart0")];
         }
     }
@@ -1098,12 +1192,21 @@ sealed class DualSdramDerivedBoardNoCap : DerivedBoard<SingleSdramMainBoardNoDri
         get
         {
             var bank1 = SingleSdramMainBoardBase.CreateBank1();
-            var bank2 = Stm32H7FmcSdram.CreateSecondaryBank(
-                "sdram1", bank1, FmcSdramBank.Bank2, 16,
-                sdcke: SingleSdramMainBoardBase.H723.PB5, sdne: SingleSdramMainBoardBase.H723.PB6,
-                columnBits: 9, rowBits: 13, internalBanks: 4,
-                timing: new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
-                sdClockDivider: 2, casLatency: 2, readBurst: true, readPipeDelay: 1);
+            var bank2 = new FmcSdramSecondary("sdram1", FmcSdramBank.Bank2)
+            {
+                Parent = bank1,
+                BusWidth = 16,
+                Sdcke = SingleSdramMainBoardBase.H723.PB5,
+                Sdne = SingleSdramMainBoardBase.H723.PB6,
+                ColumnBits = 9,
+                RowBits = 13,
+                InternalBanks = 4,
+                Timing = new FmcSdramTiming(2, 8, 5, 7, 3, 2, 2),
+                SdClockDivider = 2,
+                CasLatency = 2,
+                ReadBurst = true,
+                ReadPipeDelay = 1
+            };
             return [bank1, bank2, Base.Device("uart0")];
         }
     }

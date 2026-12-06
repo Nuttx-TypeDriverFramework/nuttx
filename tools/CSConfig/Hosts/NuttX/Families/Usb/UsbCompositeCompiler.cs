@@ -43,7 +43,8 @@ public static class UsbCompositeCompiler
         IReadOnlyList<IDeviceNode> rawDevices,
         ValidationContext ctx,
         string fallbackSourceFile = "board.cs",
-        string? sourceRootDirectory = null)
+        string? sourceRootDirectory = null,
+        PlatformCompileContext? compileCtx = null)
     {
         ArgumentNullException.ThrowIfNull(rawDevices);
         ArgumentNullException.ThrowIfNull(ctx);
@@ -128,6 +129,7 @@ public static class UsbCompositeCompiler
             }
 
             replacements[usbDev] = clonedDev;
+            compileCtx?.RecordReplacement(usbDev, clonedDev);
             foreach (var (origFn, alloc) in compiledFunctions)
             {
                 var clonedFn = origFn.WithCompiledAllocation(clonedDev, alloc);
@@ -139,6 +141,7 @@ public static class UsbCompositeCompiler
                     continue;
                 }
                 replacements[origFn] = clonedFn;
+                compileCtx?.RecordReplacement(origFn, clonedFn);
             }
         }
 

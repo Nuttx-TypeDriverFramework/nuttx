@@ -224,6 +224,7 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
 
     var fakeProf = LoadYtTestBoard("""
         using System.Collections.Generic;
+        using System.Runtime.CompilerServices;
         using CSConfig.Hardware;
         using CSConfig.NuttX.Families;
         using Motorcomm.Devices.Yt8512h;
@@ -231,7 +232,7 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
         using ST.STM32.STM32H7.Host;
         using ST.STM32.STM32H7.STM32H723;
 
-        sealed class FakeEthMacNode(string name) : EthMacNodeBase(name, macAddress: "02:AA:BB:CC:DD:EE")
+        sealed record FakeEthMacNode : EthMacNodeBase
         {
             private static readonly CStruct Schema = new(
                 new CType("fake_eth_driver_config_t", "<fake_eth.h>"),
@@ -246,19 +247,25 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
                 ConfigSchema: Schema,
                 SupportsDma: true);
 
+            public FakeEthMacNode(string name) : base(name)
+            {
+                MacAddress = "02:AA:BB:CC:DD:EE";
+            }
+
             public override DriverRef Driver => FakeDriver;
             public override IEnumerable<ResourceUse> Resources => [];
             public override CValue HwConfig => Schema;
+            public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
         }
 
         public sealed class FakeMacYtBoard : BoardDefinition
         {
-            private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+            private static readonly H723ClockPlan Clk = new()
             {
                 HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal, Pll1M = 4, Pll1N = 275, Pll1P = 1,
                 SystemSource = SystemClockSource.Pll1P, CpuDivider = 1, AhbDivider = 2,
                 Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-            });
+            };
 
             public override string Name => "eth-test-board";
             public override IChip Chip => STM32H723ZGT6.Chip;
@@ -268,7 +275,7 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
                 get
                 {
                     var fakeMac = new FakeEthMacNode("fake_eth0");
-                    var standalonePhy = Yt8512h.Create("fake_phy0", parent: fakeMac, phyAddress: 3, resetPin: null, autoNegotiate: false, pollIntervalMs: 250);
+                    var standalonePhy = new Yt8512h("fake_phy0") { Parent = fakeMac, PhyAddress = 3, ResetPin = null, AutoNegotiate = false, PollIntervalMs = 250 };
                     return [fakeMac, standalonePhy];
                 }
             }
@@ -293,7 +300,7 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
     // (16 + 16) * (32 + 1536) = 50,176 B > 32,768 B D2_SRAM
     ExpectProfileError("ETH descriptors exceeding 32 KB D2_SRAM", new CustomEthBoard(clk,
     [
-        CreateValidV13Eth("eth_huge", clk, rxDesc: 16, txDesc: 16)
+        CreateValidV13Eth("eth_huge", rxDesc: 16, txDesc: 16)
     ]), "OSCFG_MEMORY_BUDGET");
 }
 
@@ -302,10 +309,11 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
     var clk = CreateH723EthClockPlan();
     ExpectProfileError("ETH illegal MDC pin PA9", new CustomEthBoard(clk,
     [
-        Stm32H7Eth.CreateRmii(
-            "eth_bad_pin", h723, clk, h723.ETH,
-            mdc: h723.PA9, mdio: h723.PA2, refClk: h723.PA1, crsDv: h723.PA7,
-            rxd0: h723.PC4, rxd1: h723.PC5, txEn: h723.PB11, txd0: h723.PG13, txd1: h723.PG14)
+        new Eth("eth_bad_pin", h723.ETH)
+        {
+            Mdc = h723.PA9, Mdio = h723.PA2, RefClk = h723.PA1, CrsDv = h723.PA7,
+            Rxd0 = h723.PC4, Rxd1 = h723.PC5, TxEn = h723.PB11, Txd0 = h723.PG13, Txd1 = h723.PG14
+        }
     ]), "OSCFG_PIN_CONFLICT");
 }
 
@@ -314,11 +322,12 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
     var clk = CreateH723EthClockPlan();
     ExpectProfileError("Duplicate ETH instance", new CustomEthBoard(clk,
     [
-        CreateValidV13Eth("eth0", clk),
-        Stm32H7Eth.CreateRmii(
-            "eth1", h723, clk, h723.ETH,
-            mdc: h723.PC1, mdio: h723.PA2, refClk: h723.PA1, crsDv: h723.PA7,
-            rxd0: h723.PC4, rxd1: h723.PC5, txEn: h723.PG11, txd0: h723.PB12, txd1: h723.PB13)
+        CreateValidV13Eth("eth0"),
+        new Eth("eth1", h723.ETH)
+        {
+            Mdc = h723.PC1, Mdio = h723.PA2, RefClk = h723.PA1, CrsDv = h723.PA7,
+            Rxd0 = h723.PC4, Rxd1 = h723.PC5, TxEn = h723.PG11, Txd0 = h723.PB12, Txd1 = h723.PB13
+        }
     ]), "OSCFG_RESOURCE_CONFLICT");
 }
 
@@ -339,27 +348,25 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
             public sealed class BadPhyAddrBoard : BoardDefinition
             {
                 private static readonly PartSelection H7 = STM32H723ZGT6.Chip;
-                private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+                private static readonly H723ClockPlan Clk = new()
                 {
                     HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal, Pll1M = 4, Pll1N = 275, Pll1P = 1,
                     SystemSource = SystemClockSource.Pll1P, CpuDivider = 1, AhbDivider = 2,
                     Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-                });
+                };
 
                 public override string Name => "eth-bad-phy";
                 public override IChip Chip => H7;
                 public override IClockPlan Clock => Clk;
-                public override IEnumerable<IDeviceNode> Devices
-                {
-                    get
+                public override IEnumerable<IDeviceNode> Devices =>
+                [
+                    new Eth("eth0", H7.ETH)
                     {
-                        var eth = Stm32H7Eth.CreateRmii(
-                            "eth0", H7, Clk, H7.ETH,
-                            mdc: H7.PC1, mdio: H7.PA2, refClk: H7.PA1, crsDv: H7.PA7,
-                            rxd0: H7.PC4, rxd1: H7.PC5, txEn: H7.PB11, txd0: H7.PG13, txd1: H7.PG14);
-                        return [eth, Yt8512h.Create("phy_bad", parent: eth, phyAddress: 32)];
+                        Mdc = H7.PC1, Mdio = H7.PA2, RefClk = H7.PA1, CrsDv = H7.PA7,
+                        Rxd0 = H7.PC4, Rxd1 = H7.PC5, TxEn = H7.PB11, Txd0 = H7.PG13, Txd1 = H7.PG14,
+                        Phy = new Yt8512h("phy_bad") { PhyAddress = 32 }
                     }
-                }
+                ];
                 public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024) };
             }
             """);
@@ -373,16 +380,16 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
     var clk = CreateH723EthClockPlan();
     ExpectProfileError("Multicast MAC address", new CustomEthBoard(clk,
     [
-        CreateValidV13Eth("eth_mcast", clk, macAddress: "01:00:5E:00:00:01")
+        CreateValidV13Eth("eth_mcast", macAddress: "01:00:5E:00:00:01")
     ]), "OSCFG_VALUE_RANGE");
 
     ExpectProfileError("Descriptor count < 2", new CustomEthBoard(clk,
     [
-        CreateValidV13Eth("eth_desc1", clk, rxDesc: 1, txDesc: 4)
+        CreateValidV13Eth("eth_desc1", rxDesc: 1, txDesc: 4)
     ]), "OSCFG_VALUE_RANGE");
 }
 
-// 7. Positive: Firmware.AlsoSupport(Stm32H7Eth.Support() + Yt8512h.Support()) + Derived board adding eth0/phy0
+// 7. Positive: Firmware.AlsoSupport(Eth.Support() + Yt8512h.Support()) + Derived board adding eth0/phy0
 {
     const string reservedMainCs = """
         using System.Collections.Generic;
@@ -396,7 +403,7 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
         public class ReservedEthMainBoard : BoardDefinition
         {
             internal static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-            internal static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+            internal static readonly H723ClockPlan Clk = new()
             {
                 HseCrystalHz = 8_000_000,
                 Pll1Source = Pll1ClockSource.HseCrystal,
@@ -404,24 +411,24 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
                 SystemSource = SystemClockSource.Pll1P,
                 CpuDivider = 1, AhbDivider = 2,
                 Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-            });
+            };
 
             public override string Name => "ics-stm32h723zg";
             public override IChip Chip => H723;
             public override IClockPlan Clock => Clk;
             public override IEnumerable<IDeviceNode> Devices =>
             [
-                Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw())
+                new Uart("uart0", H723.USART1) { Tx = H723.PA9, Rx = H723.PA10 }
             ];
-            public override Aliases Aliases => new() { ["debug"] = "uart0" };
+            public override Aliases Aliases => [Alias.Required("debug", "uart0")];
             public override Chosen Chosen => new() { Console = "uart0" };
             public override FirmwareDecl Firmware => new()
             {
                 Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
                 AlsoSupport =
                 [
-                    Stm32H7Gpio.Support(maxDevices: 1),
-                    Stm32H7Eth.Support(maxDevices: 1),
+                    Gpio.Support(maxDevices: 1),
+                    Eth.Support(maxDevices: 1),
                     Yt8512h.Support(maxDevices: 1)
                 ],
                 OptionalAliases =
@@ -448,22 +455,22 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
                 get
                 {
                     var h7 = ReservedEthMainBoard.H723;
-                    var clk = ReservedEthMainBoard.Clk;
-                    var phyRst = Stm32H7Gpio.ResetPin("phy_rst", h7, h7.PF10, activeLow: true, assertedInitially: false);
-                    var eth0 = Stm32H7Eth.CreateRmii(
-                        "eth0", h7, clk, h7.ETH,
-                        mdc: h7.PC1, mdio: h7.PA2, refClk: h7.PA1, crsDv: h7.PA7,
-                        rxd0: h7.PC4, rxd1: h7.PC5, txEn: h7.PB11, txd0: h7.PG13, txd1: h7.PG14);
-                    var phy0 = Yt8512h.Create("phy0", parent: eth0, phyAddress: 1, resetPin: phyRst);
-                    return [Base.Device("uart0"), phyRst, eth0, phy0];
+                    var phyRst = Gpio.Reset("phy_rst", h7.PF10.ActiveLow());
+                    var eth0 = new Eth("eth0", h7.ETH)
+                    {
+                        Mdc = h7.PC1, Mdio = h7.PA2, RefClk = h7.PA1, CrsDv = h7.PA7,
+                        Rxd0 = h7.PC4, Rxd1 = h7.PC5, TxEn = h7.PB11, Txd0 = h7.PG13, Txd1 = h7.PG14,
+                        Phy = new Yt8512h("phy0") { PhyAddress = 1, ResetPin = phyRst }
+                    };
+                    return [Base.Device("uart0"), phyRst, eth0];
                 }
             }
 
-            public override Aliases Aliases => new()
-            {
-                ["debug"] = "uart0",
-                ["eth0"] = "eth0"
-            };
+            public override Aliases Aliases =>
+            [
+                Alias.Bind("debug", "uart0"),
+                Alias.Bind("eth0", "eth0")
+            ];
         }
         """;
 
@@ -484,7 +491,7 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
 
 Console.WriteLine("EthFamilyChecks passed.");
 
-static Stm32H7ClockPlanAdapter CreateH723EthClockPlan() => Stm32H7Clock.From(new H723ClockPlan
+static H723ClockPlan CreateH723EthClockPlan() => new()
 {
     HseCrystalHz = 8_000_000,
     Pll1Source = Pll1ClockSource.HseCrystal,
@@ -492,21 +499,21 @@ static Stm32H7ClockPlanAdapter CreateH723EthClockPlan() => Stm32H7Clock.From(new
     SystemSource = SystemClockSource.Pll1P,
     CpuDivider = 1, AhbDivider = 2,
     Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-});
+};
 
-static Stm32H7EthNode CreateValidV13Eth(
+static Eth CreateValidV13Eth(
     string name,
-    Stm32H7ClockPlanAdapter clk,
     byte rxDesc = 8,
     byte txDesc = 4,
     string? macAddress = null)
 {
     var h7 = STM32H723ZGT6.Chip;
-    return Stm32H7Eth.CreateRmii(
-        name, h7, clk, h7.ETH,
-        mdc: h7.PC1, mdio: h7.PA2, refClk: h7.PA1, crsDv: h7.PA7,
-        rxd0: h7.PC4, rxd1: h7.PC5, txEn: h7.PB11, txd0: h7.PG13, txd1: h7.PG14,
-        rxDescriptors: rxDesc, txDescriptors: txDesc, macAddress: macAddress);
+    return new Eth(name, h7.ETH)
+    {
+        Mdc = h7.PC1, Mdio = h7.PA2, RefClk = h7.PA1, CrsDv = h7.PA7,
+        Rxd0 = h7.PC4, Rxd1 = h7.PC5, TxEn = h7.PB11, Txd0 = h7.PG13, Txd1 = h7.PG14,
+        RxDescriptors = rxDesc, TxDescriptors = txDesc, MacAddress = macAddress
+    };
 }
 
 static void ExpectProfileError(string label, BoardDefinition board, string expectedCategory)
@@ -528,7 +535,7 @@ static void Check(bool condition, string message)
         throw new InvalidDataException(message);
 }
 
-sealed class CustomEthBoard(Stm32H7ClockPlanAdapter clock, IReadOnlyList<IDeviceNode> devices) : BoardDefinition
+sealed class CustomEthBoard(H723ClockPlan clock, IReadOnlyList<IDeviceNode> devices) : BoardDefinition
 {
     public override string Name => "eth-test-board";
     public override IChip Chip => STM32H723ZGT6.Chip;

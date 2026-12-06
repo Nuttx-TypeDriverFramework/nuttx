@@ -126,18 +126,18 @@ var h723 = STM32H723ZGT6.Chip;
 // 3. Positive: Dual-instance I2C3 + I2C5 concurrent board
 {
     var clk = CreateI2cHsiClockPlan();
-    var i2c3 = Stm32H7I2c.Create(
-        "i2c3", h723, clk, h723.I2C3,
-        scl: h723.PA8, sda: h723.PC9,
-        speedHz: 400_000, pullUp: I2cPullUp.External,
-        transport: TransportMode.Dma,
-        rxDma: h723.DMA1.Stream4, txDma: h723.DMA1.Stream5);
-    var i2c5 = Stm32H7I2c.Create(
-        "i2c5", h723, clk, h723.I2C5,
-        scl: h723.PC11, sda: h723.PC10,
-        speedHz: 100_000, pullUp: I2cPullUp.External,
-        transport: TransportMode.Dma,
-        rxDma: h723.DMA1.Stream6, txDma: h723.DMA1.Stream7);
+    var i2c3 = new I2c("i2c3", h723.I2C3)
+    {
+        Scl = h723.PA8, Sda = h723.PC9,
+        SpeedHz = 400_000, PullUp = I2cPullUp.External,
+        Transfer = Io.Dma(rx: h723.DMA1.Stream4, tx: h723.DMA1.Stream5)
+    };
+    var i2c5 = new I2c("i2c5", h723.I2C5)
+    {
+        Scl = h723.PC11, Sda = h723.PC10,
+        SpeedHz = 100_000, PullUp = I2cPullUp.External,
+        Transfer = Io.Dma(rx: h723.DMA1.Stream6, tx: h723.DMA1.Stream7)
+    };
 
     var dualProfile = HardwareProfile.From(new CustomI2cBoard("dual-i2c-h723", clk, [i2c3, i2c5]));
     dualProfile.Validate();
@@ -156,29 +156,32 @@ var h723 = STM32H723ZGT6.Chip;
 // 4. Negative & Positive: I2C4 + DMA1 rejected with OSCFG_DMA_DOMAIN; I2C4 + BDMA and I2C4 + Irq pass
 {
     var clk = CreateI2cHsiClockPlan();
-    var badI2c4Dma = Stm32H7I2c.Create(
-        "i2c4_bad", h723, clk, h723.I2C4,
-        scl: h723.PD12, sda: h723.PD13,
-        speedHz: 400_000, transport: TransportMode.Dma,
-        rxDma: h723.DMA1.Stream4, txDma: h723.DMA1.Stream5);
+    var badI2c4Dma = new I2c("i2c4_bad", h723.I2C4)
+    {
+        Scl = h723.PD12, Sda = h723.PD13,
+        SpeedHz = 400_000,
+        Transfer = Io.Dma(rx: h723.DMA1.Stream4, tx: h723.DMA1.Stream5)
+    }.Bind(h723, clk);
     var badCtx = new ValidationContext();
     badI2c4Dma.Validate(badCtx);
     Check(badCtx.Errors.Any(e => e.Category == "OSCFG_DMA_DOMAIN"),
         $"I2C4 + DMA1 TransportMode.Dma must fail OSCFG_DMA_DOMAIN, got: {string.Join("; ", badCtx.Errors)}");
 
-    var okI2c4Bdma = Stm32H7I2c.Create(
-        "i2c4_bdma", h723, clk, h723.I2C4,
-        scl: h723.PD12, sda: h723.PD13,
-        speedHz: 400_000, transport: TransportMode.Dma,
-        rxDma: h723.BDMA.Channel0, txDma: h723.BDMA.Channel1);
+    var okI2c4Bdma = new I2c("i2c4_bdma", h723.I2C4)
+    {
+        Scl = h723.PD12, Sda = h723.PD13,
+        SpeedHz = 400_000,
+        Transfer = Io.Dma(rx: h723.BDMA.Channel0, tx: h723.BDMA.Channel1)
+    }.Bind(h723, clk);
     var bdmaCtx = new ValidationContext();
     okI2c4Bdma.Validate(bdmaCtx);
     Check(!bdmaCtx.HasErrors, $"I2C4 + BDMA TransportMode.Dma must pass, got: {string.Join("; ", bdmaCtx.Errors)}");
 
-    var okI2c4Irq = Stm32H7I2c.Create(
-        "i2c4_ok", h723, clk, h723.I2C4,
-        scl: h723.PD12, sda: h723.PD13,
-        speedHz: 400_000, transport: TransportMode.Irq);
+    var okI2c4Irq = new I2c("i2c4_ok", h723.I2C4)
+    {
+        Scl = h723.PD12, Sda = h723.PD13,
+        SpeedHz = 400_000, Transfer = Io.Irq
+    }.Bind(h723, clk);
     var okCtx = new ValidationContext();
     okI2c4Irq.Validate(okCtx);
     Check(!okCtx.HasErrors, $"I2C4 + TransportMode.Irq must pass, got: {string.Join("; ", okCtx.Errors)}");
@@ -187,21 +190,23 @@ var h723 = STM32H723ZGT6.Chip;
 // 5. Negative & Positive: InternalWeak pull-up forbidden above 100 kHz, permitted at 100 kHz
 {
     var clk = CreateI2cHsiClockPlan();
-    var badWeakFast = Stm32H7I2c.Create(
-        "i2c_weak_400k", h723, clk, h723.I2C3,
-        scl: h723.PA8, sda: h723.PC9,
-        speedHz: 400_000, pullUp: I2cPullUp.InternalWeak,
-        transport: TransportMode.Irq);
+    var badWeakFast = new I2c("i2c_weak_400k", h723.I2C3)
+    {
+        Scl = h723.PA8, Sda = h723.PC9,
+        SpeedHz = 400_000, PullUp = I2cPullUp.InternalWeak,
+        Transfer = Io.Irq
+    }.Bind(h723, clk);
     var badCtx = new ValidationContext();
     badWeakFast.Validate(badCtx);
     Check(badCtx.Errors.Any(e => e.Category == "OSCFG_PIN_CONFLICT"),
         "I2cPullUp.InternalWeak at 400 kHz must fail OSCFG_PIN_CONFLICT.");
 
-    var okWeak100k = Stm32H7I2c.Create(
-        "i2c_weak_100k", h723, clk, h723.I2C3,
-        scl: h723.PA8, sda: h723.PC9,
-        speedHz: 100_000, pullUp: I2cPullUp.InternalWeak,
-        transport: TransportMode.Irq);
+    var okWeak100k = new I2c("i2c_weak_100k", h723.I2C3)
+    {
+        Scl = h723.PA8, Sda = h723.PC9,
+        SpeedHz = 100_000, PullUp = I2cPullUp.InternalWeak,
+        Transfer = Io.Irq
+    }.Bind(h723, clk);
     var okCtx = new ValidationContext();
     okWeak100k.Validate(okCtx);
     Check(!okCtx.HasErrors, $"I2cPullUp.InternalWeak at 100 kHz must pass, got: {string.Join("; ", okCtx.Errors)}");
@@ -210,10 +215,11 @@ var h723 = STM32H723ZGT6.Chip;
 // 6. Reserved / duplicate 7-bit slave address & slave maxHz < bus SpeedHz checks via II2cBus
 {
     var clk = CreateI2cHsiClockPlan();
-    II2cBus bus = Stm32H7I2c.Create(
-        "i2c3", h723, clk, h723.I2C3,
-        scl: h723.PA8, sda: h723.PC9,
-        speedHz: 400_000, transport: TransportMode.Irq);
+    II2cBus bus = new I2c("i2c3", h723.I2C3)
+    {
+        Scl = h723.PA8, Sda = h723.PC9,
+        SpeedHz = 400_000, Transfer = Io.Irq
+    }.Bind(h723, clk);
 
     // Valid distinct slaves
     var okCtx = new ValidationContext();
@@ -244,10 +250,10 @@ var h723 = STM32H723ZGT6.Chip;
         "Slave maxHz=100kHz < bus SpeedHz=400kHz must fail OSCFG_CLOCK_CONFLICT.");
 }
 
-// 7. Firmware.AlsoSupport(Stm32H7I2c.Support) + cross-board IStm32H7ClockConsumer mismatch
+// 7. Firmware.AlsoSupport(I2c.Support) + cross-board IStm32H7ClockConsumer mismatch
 {
     var clkHsi = CreateI2cHsiClockPlan();
-    var clkPclk = Stm32H7Clock.From(new H723ClockPlan
+    var clkPclk = new H723ClockPlan
     {
         HseCrystalHz = 8_000_000,
         Pll1Source = Pll1ClockSource.HseCrystal,
@@ -256,17 +262,17 @@ var h723 = STM32H723ZGT6.Chip;
         SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2,
         Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
-    var i2c3 = Stm32H7I2c.Create("i2c3", h723, clkHsi, h723.I2C3, h723.PA8, h723.PC9, speedHz: 400_000);
+    };
+    var i2c3 = new I2c("i2c3", h723.I2C3) { Scl = h723.PA8, Sda = h723.PC9, SpeedHz = 400_000 }.Bind(h723, clkHsi);
     var mismatchCtx = new ValidationContext();
-    ((IStm32H7ClockConsumer)i2c3).ValidateAgainstClockPlan(clkPclk.Plan, mismatchCtx);
+    ((IStm32H7ClockConsumer)i2c3).ValidateAgainstClockPlan(clkPclk, mismatchCtx);
     Check(mismatchCtx.Errors.Any(e => e.Category == "OSCFG_CLOCK_CONFLICT"),
-        "IStm32H7ClockConsumer on Stm32H7I2cNode must detect firmware I2C kernel clock mismatch.");
+        "IStm32H7ClockConsumer on I2c must detect firmware I2C kernel clock mismatch.");
 }
 
 Console.WriteLine("I2cFamilyChecks passed.");
 
-static Stm32H7ClockPlanAdapter CreateI2cHsiClockPlan() => Stm32H7Clock.From(new H723ClockPlan
+static H723ClockPlan CreateI2cHsiClockPlan() => new()
 {
     HseCrystalHz = 8_000_000,
     Pll1Source = Pll1ClockSource.HseCrystal,
@@ -276,7 +282,7 @@ static Stm32H7ClockPlanAdapter CreateI2cHsiClockPlan() => Stm32H7Clock.From(new 
     SystemSource = SystemClockSource.Pll1P,
     CpuDivider = 1, AhbDivider = 2,
     Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-});
+};
 
 static void Check(bool condition, string message)
 {
@@ -284,7 +290,7 @@ static void Check(bool condition, string message)
         throw new InvalidDataException(message);
 }
 
-sealed class CustomI2cBoard(string name, Stm32H7ClockPlanAdapter clock, IReadOnlyList<IDeviceNode> devices) : BoardDefinition
+sealed class CustomI2cBoard(string name, H723ClockPlan clock, IReadOnlyList<IDeviceNode> devices) : BoardDefinition
 {
     public override string Name => name;
     public override IChip Chip => STM32H723ZGT6.Chip;

@@ -244,7 +244,7 @@ internal sealed class NuttXPlatform : IPlatform
             }
             else
             {
-                aliases = new Aliases(rawAliases);
+                aliases = rawAliases;
             }
         }
         catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
@@ -261,6 +261,16 @@ internal sealed class NuttXPlatform : IPlatform
             if (chosen is null)
             {
                 ctx.Error(chosenSrc, "OSCFG_TOPOLOGY", "BoardDefinition.Chosen must not be null.");
+                hasFatalError = true;
+            }
+            else if (chosen.Policies is null)
+            {
+                ctx.Error(chosenSrc, "OSCFG_TOPOLOGY", "BoardDefinition.Chosen.Policies must not be null.");
+                hasFatalError = true;
+            }
+            else if (chosen.Policies.Any(static p => p is null))
+            {
+                ctx.Error(chosenSrc, "OSCFG_TOPOLOGY", "BoardDefinition.Chosen.Policies must not contain null entries.");
                 hasFatalError = true;
             }
         }
@@ -291,11 +301,12 @@ internal sealed class NuttXPlatform : IPlatform
             hasFatalError = true;
         }
 
+        IReadOnlyList<IDeviceNode>? declaredDevices = null;
         IDeviceNode[]? devices = null;
         var devicesSrc = new SourceRef(effectiveSourceFile, nameof(BoardDefinition.Devices));
         try
         {
-            var rawDevices = board.Devices;
+            var rawDevices = board.GetDeclaredDevices();
             if (rawDevices is null)
             {
                 ctx.Error(devicesSrc, "OSCFG_TOPOLOGY", "BoardDefinition.Devices must not be null.");
@@ -303,7 +314,7 @@ internal sealed class NuttXPlatform : IPlatform
             }
             else
             {
-                devices = rawDevices.ToArray();
+                declaredDevices = rawDevices;
             }
         }
         catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
@@ -312,89 +323,45 @@ internal sealed class NuttXPlatform : IPlatform
             hasFatalError = true;
         }
 
-        if (devices is not null)
+        if (declaredDevices is not null && chip is not null)
         {
-            // Pass 1: validate device identity & family/driver metadata before running immutable USB compilation.
-            foreach (var dev in devices)
+            // Phase B2: flatten nested children, validate metadata, and bind immutable per-board clones in Kahn order.
+            int errorsBeforeBind = ctx.Errors.Count;
+            IReadOnlyList<IDeviceNode>? boundDevices = PlatformGraphBinder.Bind(
+                declaredDevices,
+                chip,
+                clock,
+                effectiveSourceFile,
+                sourceRootDirectory,
+                ctx);
+            if (boundDevices is null || ctx.Errors.Count > errorsBeforeBind)
             {
-                if (dev is null)
-                {
-                    ctx.Error(devicesSrc, "OSCFG_TOPOLOGY", $"Board '{boardName}' Devices must not contain null entries.");
-                    hasFatalError = true;
-                    continue;
-                }
-
-                SourceRef devErrSrc = devicesSrc;
-                try
-                {
-                    if (dev.Source is null)
-                    {
-                        ctx.Error(devicesSrc, "OSCFG_TOPOLOGY",
-                            $"Device '{dev.Name ?? "<null>"}' Source must not be null.");
-                        hasFatalError = true;
-                    }
-                    else
-                    {
-                        devErrSrc = EmitterHelpers.NormalizeSourceRef(dev.Source, sourceRootDirectory);
-                    }
-
-                    string? devName = dev.Name;
-                    if (devName is null)
-                    {
-                        ctx.Error(devErrSrc, "OSCFG_TOPOLOGY", "Device Name must not be null.");
-                        hasFatalError = true;
-                    }
-
-                    string label = string.IsNullOrWhiteSpace(devName) ? "<unnamed>" : devName;
-                    if (dev.Driver is null)
-                    {
-                        ctx.Error(devErrSrc, "OSCFG_TOPOLOGY", $"Device '{label}' Driver must not be null.");
-                        hasFatalError = true;
-                    }
-                    else
-                    {
-                        if (dev.Driver.Family is null)
-                        {
-                            ctx.Error(devErrSrc, "OSCFG_TOPOLOGY", $"Device '{label}' Driver.Family must not be null.");
-                            hasFatalError = true;
-                        }
-                        if (dev.Driver.ConfigType is null)
-                        {
-                            ctx.Error(devErrSrc, "OSCFG_CONFIG_MISSING", $"Device '{label}' Driver.ConfigType must not be null.");
-                            hasFatalError = true;
-                        }
-                    }
-
-                    if (dev.Family is null)
-                    {
-                        ctx.Error(devErrSrc, "OSCFG_TOPOLOGY", $"Device '{label}' Family must not be null.");
-                        hasFatalError = true;
-                    }
-                    else if (dev.Family.FamilyConfigType is null)
-                    {
-                        ctx.Error(devErrSrc, "OSCFG_CONFIG_MISSING", $"Device '{label}' Family.FamilyConfigType must not be null.");
-                        hasFatalError = true;
-                    }
-                }
-                catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
-                {
-                    EmitterHelpers.NormalizeDiagnosticException(ex, devErrSrc, sourceRootDirectory, ctx);
-                    hasFatalError = true;
-                }
+                hasFatalError = true;
+            }
+            else
+            {
+                devices = boundDevices.ToArray();
             }
 
-            // Immutable per-board family-level compilation hooks (e.g. USB composite compilation;
+            // Phase B3: immutable per-board family-level compilation hooks (e.g. Block VFS bridge, USB composite;
             // zero mutation of shared Base.Device(...) nodes; zero-overhead pass-through otherwise).
-            if (!hasFatalError)
+            if (!hasFatalError && devices is not null && aliases is not null && chosen is not null)
             {
+                var compileCtx = new PlatformCompileContext(
+                    chosen,
+                    aliases,
+                    boardName,
+                    isDerived,
+                    effectiveSourceFile,
+                    sourceRootDirectory);
+
                 foreach (var pkg in NuttXFamilyRegistry.All)
                 {
                     int errorsBefore = ctx.Errors.Count;
                     IReadOnlyList<IDeviceNode> compiledDevices = pkg.CompilePlatformDevices(
                         devices,
-                        ctx,
-                        effectiveSourceFile,
-                        sourceRootDirectory);
+                        compileCtx,
+                        ctx);
                     if (!ReferenceEquals(compiledDevices, devices))
                         devices = compiledDevices.ToArray();
                     if (ctx.Errors.Count > errorsBefore)
@@ -402,11 +369,44 @@ internal sealed class NuttXPlatform : IPlatform
                         hasFatalError = true;
                         break;
                     }
+                    if (compileCtx.HasPendingReplacements)
+                    {
+                        var replacements = compileCtx.ConsumeReplacements();
+                        IReadOnlyList<IDeviceNode> remapped = PlatformGraphBinder.RemapOnly(
+                            devices,
+                            replacements,
+                            chip,
+                            clock,
+                            ctx);
+                        if (!ReferenceEquals(remapped, devices))
+                            devices = remapped.ToArray();
+                        if (ctx.Errors.Count > errorsBefore)
+                        {
+                            hasFatalError = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (!hasFatalError && chosen.Policies is not null)
+                {
+                    foreach (var policy in chosen.Policies)
+                    {
+                        if (!compileCtx.IsPolicyHandled(policy))
+                        {
+                            SourceRef polSrc = policy.Source is { File.Length: > 0 }
+                                ? EmitterHelpers.NormalizeSourceRef(policy.Source, sourceRootDirectory)
+                                : chosenSrc;
+                            ctx.Error(polSrc, "OSCFG_TOPOLOGY",
+                                $"Unrecognized Chosen policy of type '{policy.GetType().Name}'.");
+                            hasFatalError = true;
+                        }
+                    }
                 }
             }
 
-            // Pass 2: validate compiled Resources, Storage, HwConfig, and FamilyConfig.
-            if (!hasFatalError)
+            // Phase B4 (Pass 2): validate compiled Resources, Storage, HwConfig, and FamilyConfig.
+            if (!hasFatalError && devices is not null)
             {
                 var contributedWindows = new List<MemoryWindow>();
                 foreach (var dev in devices)
@@ -801,17 +801,47 @@ internal sealed class NuttXPlatform : IPlatform
         ValidateDmaRegionBudgets(ctx, chipSource);
 
         var aliasSource = new SourceRef(SourceFile, nameof(BoardDefinition.Aliases));
+        var seenRawAliases = new HashSet<string>(StringComparer.Ordinal);
         var seenSnakeAliases = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var (alias, target) in Aliases.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+        foreach (var entry in Aliases)
         {
-            if (string.IsNullOrWhiteSpace(alias))
+            if (entry is null)
             {
-                ctx.Error(aliasSource, "OSCFG_TOPOLOGY", "Alias name must not be empty.");
+                ctx.Error(aliasSource, "OSCFG_TOPOLOGY", $"Alias entry on board '{BoardName}' must not be null.");
                 continue;
             }
+
+            SourceRef entrySrc = entry.Source is { File.Length: > 0 } ? NormalizeSource(entry.Source) : aliasSource;
+            string alias = entry.Name;
+            string target = entry.Target;
+
+            if (IsDerived && entry.Optionality != AliasOptionality.Unspecified)
+            {
+                ctx.Error(entrySrc, "OSCFG_TOPOLOGY",
+                    $"Derived board '{BoardName}' must not alter optionality of alias '{alias}'; use Alias.Bind.");
+            }
+            else if (!IsDerived && entry.Optionality == AliasOptionality.Unspecified)
+            {
+                ctx.Error(entrySrc, "OSCFG_TOPOLOGY",
+                    $"Main board alias '{alias}' must use Alias.Required or Alias.Optional.");
+            }
+
+            if (string.IsNullOrWhiteSpace(alias))
+            {
+                ctx.Error(entrySrc, "OSCFG_TOPOLOGY", "Alias name must not be empty.");
+                continue;
+            }
+
+            if (!seenRawAliases.Add(alias))
+            {
+                ctx.Error(entrySrc, "OSCFG_TOPOLOGY",
+                    $"Duplicate alias '{alias}' on board '{BoardName}'.");
+                continue;
+            }
+
             if (!EmitterHelpers.IsValidAliasName(alias))
             {
-                ctx.Error(aliasSource, "OSCFG_TOPOLOGY",
+                ctx.Error(entrySrc, "OSCFG_TOPOLOGY",
                     $"Alias name '{alias}' must be non-empty printable ASCII without whitespace or '/'.");
             }
             else
@@ -819,19 +849,19 @@ internal sealed class NuttXPlatform : IPlatform
                 string snake = EmitterHelpers.ToSnakeIdentifier(alias);
                 if (!CValueEmitter.IsValidIdentifier(snake))
                 {
-                    ctx.Error(aliasSource, "OSCFG_TOPOLOGY",
+                    ctx.Error(entrySrc, "OSCFG_TOPOLOGY",
                         $"Alias '{alias}' produces invalid C identifier '{snake}'.");
                 }
                 else if (!seenSnakeAliases.TryAdd(snake, alias))
                 {
-                    ctx.Error(aliasSource, "OSCFG_TOPOLOGY",
+                    ctx.Error(entrySrc, "OSCFG_TOPOLOGY",
                         $"Alias '{alias}' collides with alias '{seenSnakeAliases[snake]}' on C identifier 'g_os_alias_{snake}'.");
                 }
             }
 
             if (string.IsNullOrWhiteSpace(target) || !byName.TryGetValue(target, out var aliasTargetDev))
             {
-                ctx.Error(aliasSource, "OSCFG_TOPOLOGY",
+                ctx.Error(entrySrc, "OSCFG_TOPOLOGY",
                     $"Alias '{alias}' points to missing device '{target}' on board '{BoardName}'.");
             }
             else if (!aliasTargetDev.SupportsAlias)
@@ -839,7 +869,7 @@ internal sealed class NuttXPlatform : IPlatform
                 string famNote = NoneFamily.IsNoneFamily(aliasTargetDev.Family)
                     ? $"family '{NoneFamily.Ref.Name}' (OS_FAMILY_NONE, SupportsAlias=false)"
                     : $"family '{aliasTargetDev.Family.Name}' (SupportsAlias=false)";
-                ctx.Error(aliasSource, "OSCFG_ALIAS",
+                ctx.Error(entrySrc, "OSCFG_ALIAS",
                     $"Alias '{alias}' cannot bind to device '{target}' with {famNote}.");
             }
         }
@@ -935,17 +965,8 @@ internal sealed class NuttXPlatform : IPlatform
                 }
                 else if (NoneFamily.IsNoneFamily(optFamily))
                 {
-                    bool backedByAliasableMainDev =
-                        Aliases.TryGetValue(optAlias, out var mainOptTarget) &&
-                        !string.IsNullOrWhiteSpace(mainOptTarget) &&
-                        byName.TryGetValue(mainOptTarget, out var mainOptDev) &&
-                        NoneFamily.IsNoneFamily(mainOptDev.Family) &&
-                        mainOptDev.SupportsAlias;
-                    if (!backedByAliasableMainDev)
-                    {
-                        ctx.Error(optSrc, "OSCFG_ALIAS",
-                            $"Optional alias '{optAlias}' cannot use family '{NoneFamily.Ref.Name}' (OS_FAMILY_NONE) without a main-board alias targeting a SupportsAlias=true device.");
-                    }
+                    ctx.Error(optSrc, "OSCFG_ALIAS",
+                        $"Optional alias '{optAlias}' cannot bind to family '{NoneFamily.Ref.Name}' (OS_FAMILY_NONE, SupportsAlias=false).");
                 }
                 else if (!EmitterHelpers.IsSupportedFamilyName(optFamily.Name))
                 {
@@ -956,15 +977,10 @@ internal sealed class NuttXPlatform : IPlatform
                 {
                     ctx.Error(optSrc, "OSCFG_TOPOLOGY", $"Duplicate optional alias '{optAlias}' in Firmware.OptionalAliases.");
                 }
-                if (Aliases.TryGetValue(optAlias, out var mainTargetName) &&
-                    !string.IsNullOrWhiteSpace(mainTargetName) &&
-                    byName.TryGetValue(mainTargetName, out var mainAliasDev) &&
-                    optFamily is not null &&
-                    mainAliasDev.Family != optFamily)
+                if (Aliases.TryGetEntry(optAlias, out var mainAliasEntry))
                 {
-                    ctx.Error(optSrc,
-                        "OSCFG_TOPOLOGY",
-                        $"Optional alias '{optAlias}' family '{optFamily.Name}' does not match main board alias target '{mainTargetName}' ({mainAliasDev.Family.Name}).");
+                    ctx.Error(optSrc, "OSCFG_TOPOLOGY",
+                        $"Alias '{optAlias}' is already bound on main board; use Alias.Optional(\"{optAlias}\", \"{mainAliasEntry.Target}\") in Aliases instead of repeating it in Firmware.OptionalAliases.");
                 }
                 string optSnake = EmitterHelpers.ToSnakeIdentifier(optAlias);
                 if (!CValueEmitter.IsValidIdentifier(optSnake))
@@ -1498,9 +1514,10 @@ public sealed class HardwareProfile
                 "OSCFG_CONFIG_MISSING");
         }
 
+        IReadOnlyList<FirmwareAliasSpec>? fwAliases = null;
         try
         {
-            _ = EmitterHelpers.CollectFirmwareAliases(
+            fwAliases = EmitterHelpers.CollectFirmwareAliases(
                 mainPlatform,
                 new SourceRef(effectiveMainSourceFile, nameof(BoardDefinition.Aliases)),
                 new SourceRef(effectiveMainSourceFile, nameof(FirmwareDecl.OptionalAliases)));
@@ -1561,7 +1578,6 @@ public sealed class HardwareProfile
             ctx);
 
         var loadedDerived = new List<LoadedDerivedBoard>();
-        var mainDevicesByName = BuildSafeDeviceMap(mainPlatform.Devices);
         var dtbNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "board" };
 
         if (derivedBoards != null)
@@ -1582,6 +1598,28 @@ public sealed class HardwareProfile
                 var dType = dBoard.GetType();
                 BoardDefinition.ValidateDerivedContract(dType, ctx, new SourceRef(dSource, nameof(BoardDefinition)));
 
+                IChip? preCheckedDerivedChip = null;
+                string preCheckedDerivedName = dType.Name;
+                try
+                {
+                    preCheckedDerivedChip = dBoard.Chip;
+                    if (!string.IsNullOrWhiteSpace(dBoard.Name))
+                        preCheckedDerivedName = dBoard.Name;
+                }
+                catch
+                {
+                    // Let NuttXPlatform.TryCreate normalize malformed Chip/Name getter exceptions.
+                }
+
+                if (preCheckedDerivedChip is not null &&
+                    !string.Equals(preCheckedDerivedChip.Name, mainPlatform.Chip.Name, StringComparison.Ordinal))
+                {
+                    ctx.Error(new SourceRef(dSource, nameof(BoardDefinition.Chip)),
+                        "OSCFG_TOPOLOGY",
+                        $"Derived board '{preCheckedDerivedName}' chip '{preCheckedDerivedChip.Name}' does not match main board '{mainPlatform.BoardName}' chip '{mainPlatform.Chip.Name}'.");
+                    continue;
+                }
+
                 var dPlatform = NuttXPlatform.TryCreate(
                     dBoard,
                     isDerived: true,
@@ -1590,13 +1628,6 @@ public sealed class HardwareProfile
                     ctx);
                 if (dPlatform is null)
                     continue;
-
-                if (!string.Equals(dPlatform.Chip.Name, mainPlatform.Chip.Name, StringComparison.Ordinal))
-                {
-                    ctx.Error(new SourceRef(dSource, nameof(BoardDefinition.Chip)),
-                        "OSCFG_TOPOLOGY",
-                        $"Derived board '{dPlatform.BoardName}' chip '{dPlatform.Chip.Name}' does not match main board '{mainPlatform.BoardName}' chip '{mainPlatform.Chip.Name}'.");
-                }
 
                 dPlatform.Validate(ctx);
 
@@ -1745,69 +1776,48 @@ public sealed class HardwareProfile
                 var dDevicesByName = BuildSafeDeviceMap(dPlatform.Devices);
                 var dAliasSrc = new SourceRef(dSource, nameof(BoardDefinition.Aliases));
 
-                var optionalAliasNames = new HashSet<string>(
-                    mainPlatform.Firmware.OptionalAliases.Select(static o => o.Alias),
-                    StringComparer.Ordinal);
-
-                foreach (var (reqAlias, mainTarget) in mainPlatform.Aliases.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                if (fwAliases is not null)
                 {
-                    if (optionalAliasNames.Contains(reqAlias))
-                        continue;
-
-                    if (!dPlatform.Aliases.TryGetValue(reqAlias, out var dTarget))
+                    var allowedDerivedAliases = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var spec in fwAliases)
                     {
-                        ctx.Error(dAliasSrc, "OSCFG_CONFIG_MISSING",
-                            $"Derived board '{dPlatform.BoardName}' is missing required alias '{reqAlias}' defined by main board '{mainPlatform.BoardName}'.");
-                        continue;
-                    }
-
-                    if (mainDevicesByName.TryGetValue(mainTarget, out var mainDev) &&
-                        dDevicesByName.TryGetValue(dTarget, out var dDev))
-                    {
-                        if (dDev.Family != mainDev.Family)
+                        allowedDerivedAliases.Add(spec.AliasName);
+                        bool hasDerived = dPlatform.Aliases.TryGetValue(spec.AliasName, out var dTarget);
+                        if (!spec.Optional && !hasDerived)
                         {
                             ctx.Error(dAliasSrc, "OSCFG_CONFIG_MISSING",
-                                $"Derived board '{dPlatform.BoardName}' alias '{reqAlias}' maps to '{dTarget}' ({dDev.Family.Name}), expected family '{mainDev.Family.Name}'.");
+                                $"Derived board '{dPlatform.BoardName}' is missing required alias '{spec.AliasName}' defined by main board '{mainPlatform.BoardName}'.");
+                            continue;
                         }
-                        else if (NoneFamily.IsNoneFamily(mainDev.Family) &&
-                                 !string.Equals(dDev.Driver.Compatible, mainDev.Driver.Compatible, StringComparison.Ordinal))
+                        if (hasDerived && dDevicesByName.TryGetValue(dTarget!, out var dDev))
                         {
-                            ctx.Error(dAliasSrc, "OSCFG_ALIAS",
-                                $"Derived board '{dPlatform.BoardName}' alias '{reqAlias}' maps to '{dTarget}' (compatible '{dDev.Driver.Compatible}'), expected compatible '{mainDev.Driver.Compatible}'.");
+                            string kind = spec.Optional ? "optional alias" : "alias";
+                            if (dDev.Family != spec.Family)
+                            {
+                                ctx.Error(dAliasSrc, "OSCFG_CONFIG_MISSING",
+                                    $"Derived board '{dPlatform.BoardName}' {kind} '{spec.AliasName}' maps to '{dTarget}' ({dDev.Family.Name}), expected family '{spec.Family.Name}'.");
+                            }
+                            else if (NoneFamily.IsNoneFamily(spec.Family) &&
+                                     !string.IsNullOrWhiteSpace(spec.Compatible) &&
+                                     !string.Equals(dDev.Driver.Compatible, spec.Compatible, StringComparison.Ordinal))
+                            {
+                                ctx.Error(dAliasSrc, "OSCFG_ALIAS",
+                                    $"Derived board '{dPlatform.BoardName}' {kind} '{spec.AliasName}' maps to '{dTarget}' (compatible '{dDev.Driver.Compatible}'), expected compatible '{spec.Compatible}'.");
+                            }
                         }
                     }
-                }
 
-                foreach (var (optAlias, optFamily) in mainPlatform.Firmware.OptionalAliases)
-                {
-                    if (dPlatform.Aliases.TryGetValue(optAlias, out var dTarget) &&
-                        dDevicesByName.TryGetValue(dTarget, out var dDev))
+                    foreach (var dAlias in dPlatform.Aliases.Pairs
+                                 .Where(static kv => !string.IsNullOrWhiteSpace(kv.Key))
+                                 .Select(static kv => kv.Key)
+                                 .Distinct(StringComparer.Ordinal)
+                                 .OrderBy(static k => k, StringComparer.Ordinal))
                     {
-                        if (dDev.Family != optFamily)
+                        if (!allowedDerivedAliases.Contains(dAlias))
                         {
                             ctx.Error(dAliasSrc, "OSCFG_CONFIG_MISSING",
-                                $"Derived board '{dPlatform.BoardName}' optional alias '{optAlias}' maps to '{dTarget}' ({dDev.Family.Name}), expected family '{optFamily.Name}'.");
+                                $"Derived board '{dPlatform.BoardName}' declares extra alias '{dAlias}' that is not present in main board Aliases or Firmware.OptionalAliases.");
                         }
-                        else if (NoneFamily.IsNoneFamily(optFamily) &&
-                                 mainPlatform.Aliases.TryGetValue(optAlias, out var mainOptTarget) &&
-                                 mainDevicesByName.TryGetValue(mainOptTarget, out var mainOptDev) &&
-                                 !string.Equals(dDev.Driver.Compatible, mainOptDev.Driver.Compatible, StringComparison.Ordinal))
-                        {
-                            ctx.Error(dAliasSrc, "OSCFG_ALIAS",
-                                $"Derived board '{dPlatform.BoardName}' optional alias '{optAlias}' maps to '{dTarget}' (compatible '{dDev.Driver.Compatible}'), expected compatible '{mainOptDev.Driver.Compatible}'.");
-                        }
-                    }
-                }
-
-                var allowedDerivedAliases = new HashSet<string>(mainPlatform.Aliases.Keys, StringComparer.Ordinal);
-                foreach (var (optAlias, _) in mainPlatform.Firmware.OptionalAliases)
-                    allowedDerivedAliases.Add(optAlias);
-                foreach (var (dAlias, _) in dPlatform.Aliases.OrderBy(kv => kv.Key, StringComparer.Ordinal))
-                {
-                    if (!allowedDerivedAliases.Contains(dAlias))
-                    {
-                        ctx.Error(dAliasSrc, "OSCFG_CONFIG_MISSING",
-                            $"Derived board '{dPlatform.BoardName}' declares extra alias '{dAlias}' that is not present in main board Aliases or Firmware.OptionalAliases.");
                     }
                 }
 
@@ -2148,7 +2158,7 @@ public sealed class HardwareProfile
             h.AppendData([0]);
         }
 
-        AppendText(sha, "CSConfig.HardwareProfile.v2");
+        AppendText(sha, "CSConfig.HardwareProfile.v3");
         AppendText(sha, BoardId);
         AppendText(sha, LinkerScript ?? "");
         AppendText(sha, BoardHeaderFile ?? "");
@@ -2191,9 +2201,9 @@ public sealed class HardwareProfile
             AppendText(sha, $"drv-cap:{dcap.Driver.Symbol}:{dcap.Driver.Compatible}:{dcap.MaxDevices}");
         }
 
-        foreach (var (optAlias, optFamily) in MainBoard.Firmware.OptionalAliases)
+        foreach (var optSpec in EmitterHelpers.CollectFirmwareAliases(MainPlatform).Where(static a => a.Optional))
         {
-            AppendText(sha, $"opt-alias:{optAlias}:{optFamily.Name}");
+            AppendText(sha, $"opt-alias:{optSpec.AliasName}:{optSpec.Family.Name}");
         }
 
         foreach (var sym in ConfigSymbols.Values.OrderBy(s => s.Name, StringComparer.Ordinal))
@@ -2265,7 +2275,7 @@ public sealed class HardwareProfile
 
         try
         {
-            var firstDev = mainBoard.Devices.FirstOrDefault();
+            var firstDev = mainBoard.GetDeclaredDevices()?.FirstOrDefault();
             if (firstDev?.Source is { File.Length: > 0 } devSrc)
                 return EmitterHelpers.NormalizeSourceRef(devSrc, sourceRootDirectory).File;
         }

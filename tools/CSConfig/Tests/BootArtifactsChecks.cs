@@ -282,22 +282,25 @@ try
     if (File.GetLastWriteTimeUtc(Path.Combine(boot, "board.dtb")) != beforeMtime)
         throw new Exception("PlatformArtifacts.Write rewrote an unchanged board.dtb and altered its mtime.");
 
-    // Verify Stm32H7UartNode ADR-005 validation (pass + fail).
+    // Verify Uart ADR-005 validation (pass + fail).
     {
         var chip = STM32H723ZGT6.Chip;
         var clk = CreateClockPlan();
-        var passNode = Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10,
-            UartFamily.Line(115200), UartRx.Raw(),
-            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
-            rxDma: chip.DMA1.Stream0, txDma: chip.DMA1.Stream1);
+        var passNode = new Uart("uart0", chip.USART1)
+        {
+            Tx = chip.PA9, Rx = chip.PA10,
+            RxIo = Io.Dma(chip.DMA1.Stream0), TxIo = Io.Dma(chip.DMA1.Stream1)
+        }.Bind(chip, clk);
         var passCtx = new ValidationContext();
         passNode.Validate(passCtx);
         if (passCtx.HasErrors)
             throw new Exception($"Valid DMA UART node should pass validation, got: {string.Join("; ", passCtx.Errors)}");
 
-        var failNode = Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10,
-            UartFamily.Line(115200), UartRx.Delimited(0, UartRxDelimiter.Lf),
-            txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq);
+        var failNode = new Uart("uart0", chip.USART1)
+        {
+            Tx = chip.PA9, Rx = chip.PA10,
+            RxMode = UartRx.Delimited(0, UartRxDelimiter.Lf)
+        }.Bind(chip, clk);
         var failCtx = new ValidationContext();
         failNode.Validate(failCtx);
         if (!failCtx.Errors.Any(e => e.Category == "OSCFG_CONFIG_MISSING"))
@@ -347,18 +350,15 @@ try
     {
         var chip = STM32H723ZGT6.Chip;
         var clk = CreateClockPlan();
-        var u1Hsi = Stm32H7Uart.Create("u1", chip, clk, chip.USART1, chip.PA9, chip.PA10,
-            UartFamily.Line(115200), UartRx.Raw(), kernelSource: UartClockSource.Hsi);
-        var u2Hsi = Stm32H7Uart.Create("u2", chip, clk, chip.USART2, chip.PD5, chip.PA3,
-            UartFamily.Line(115200), UartRx.Raw(), kernelSource: UartClockSource.Hsi);
+        var u1Hsi = new Uart("u1", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10, KernelSource = UartClockSource.Hsi }.Bind(chip, clk);
+        var u2Hsi = new Uart("u2", chip.USART2) { Tx = chip.PD5, Rx = chip.PA3, KernelSource = UartClockSource.Hsi }.Bind(chip, clk);
         var clkObjBoth = clk.BuildFirmwareObject([u1Hsi, u2Hsi]);
         if (clkObjBoth is null ||
             clkObjBoth.Symbol != "g_stm32h7_clock_config" ||
             clkObjBoth.Value.Fields.FirstOrDefault(f => f.Name == "mux_flags")?.Value is not CInt { Value: 3UL })
             throw new Exception("BuildFirmwareObject did not emit mux_flags=3 for USART1(HSI)+USART2(HSI).");
 
-        var u6Pclk = Stm32H7Uart.Create("u6", chip, clk, chip.USART6, chip.PC6, chip.PC7,
-            UartFamily.Line(115200), UartRx.Raw(), kernelSource: UartClockSource.Pclk2);
+        var u6Pclk = new Uart("u6", chip.USART6) { Tx = chip.PC6, Rx = chip.PC7, KernelSource = UartClockSource.Pclk2 }.Bind(chip, clk);
         bool muxConflict = false;
         try { _ = clk.BuildFirmwareObject([u1Hsi, u6Pclk]); }
         catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_CLOCK_CONFLICT", StringComparison.Ordinal)) { muxConflict = true; }
@@ -378,7 +378,7 @@ try
         if (!crossBoardConflict)
             throw new Exception("DerivedBoard requesting HSI UART mux when MainBoard compiled PCLK2 must fail OSCFG_CLOCK_CONFLICT.");
 
-        var spiTooSlow = Stm32H7Spi.Create("spi4", chip, clk, chip.SPI4, chip.PE2, chip.PE5, chip.PE6, maxHz: 100_000);
+        var spiTooSlow = new Spi("spi4", chip.SPI4) { Sck = chip.PE2, Miso = chip.PE5, Mosi = chip.PE6, MaxHz = 100_000 }.Bind(chip, clk);
         var spiCtx = new ValidationContext();
         spiTooSlow.Validate(spiCtx);
         if (!spiCtx.Errors.Any(e => e.Category == "OSCFG_CLOCK_CONFLICT"))
@@ -497,7 +497,7 @@ try
             // Pin entry semantics: Analog mode keeps *_C analog_switch OPEN (false); digital closes it (true);
             // active-low SPI CS pre-latches initial_high=true, active-high pre-latches initial_high=false.
             var h7 = STM32H723ZGT6.Chip;
-            var spiBus = Stm32H7Spi.Create("spi4", h7, CreateClockPlan(), h7.SPI4, h7.PE2, h7.PE5, h7.PE6);
+            var spiBus = new Spi("spi4", h7.SPI4) { Sck = h7.PE2, Miso = h7.PE5, Mosi = h7.PE6 }.Bind(h7, CreateClockPlan());
             var csActiveLowCfg = (CStruct)spiBus.BuildCsPinResource(h7.PE4, activeLow: true, new SourceRef("board.cs", "cs")).Config;
             uint csActiveLowSpec = (uint)((CInt)((CArray)csActiveLowCfg.Fields.Single(f => f.Name == "pins").Value).Items[0]).Value;
             if (!Stm32H7PinSpec.InitialHigh(csActiveLowSpec))
@@ -519,7 +519,7 @@ try
             pll2PqPlan.Validate();
             if (pll2PqPlan.Pll2PHz != 100_000_000u || pll2PqPlan.Pll2QHz != 80_000_000u)
                 throw new Exception($"Unexpected PLL2P/Q Hz: P={pll2PqPlan.Pll2PHz}, Q={pll2PqPlan.Pll2QHz}.");
-            var pll2PqStruct = (CStruct)Stm32H7Clock.From(pll2PqPlan).BuildFirmwareObject([])!.Value;
+            var pll2PqStruct = (CStruct)pll2PqPlan.BuildFirmwareObject([])!.Value;
             if (((CInt)pll2PqStruct.Fields.Single(f => f.Name == "pll2_p").Value).Value != 4UL ||
                 ((CInt)pll2PqStruct.Fields.Single(f => f.Name == "pll2_q").Value).Value != 5UL)
                 throw new Exception("g_stm32h7_clock_config must emit pll2_p=4 and pll2_q=5.");
@@ -536,7 +536,7 @@ try
             pll2RDefaultPlan.Validate();
             if (pll2RDefaultPlan.Pll2PHz != 0u || pll2RDefaultPlan.Pll2QHz != 0u)
                 throw new Exception("Unspecified Pll2P/Pll2Q must report 0 Hz to match hardware DIVP2EN/DIVQ2EN gate.");
-            var pll2RDefaultStruct = (CStruct)Stm32H7Clock.From(pll2RDefaultPlan).BuildFirmwareObject([])!.Value;
+            var pll2RDefaultStruct = (CStruct)pll2RDefaultPlan.BuildFirmwareObject([])!.Value;
             if (((CInt)pll2RDefaultStruct.Fields.Single(f => f.Name == "pll2_p").Value).Value != 0UL ||
                 ((CInt)pll2RDefaultStruct.Fields.Single(f => f.Name == "pll2_q").Value).Value != 0UL)
                 throw new Exception("Unspecified Pll2P/Pll2Q must emit pll2_p=0 and pll2_q=0 in g_stm32h7_clock_config.");
@@ -597,16 +597,16 @@ try
             }, "Pll2Q > 550 MHz ceiling (600 MHz)");
 
             // IStm32H7ClockConsumer direct check: SPI node detects mismatched firmware clock plan
-            var altSpiClk = Stm32H7Clock.From(new H723ClockPlan
+            var altSpiClk = new H723ClockPlan
             {
                 HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
                 Pll1M = 4, Pll1N = 200, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
                 CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-            });
+            };
             var spiMismatchCtx = new ValidationContext();
-            ((IStm32H7ClockConsumer)spiBus).ValidateAgainstClockPlan(altSpiClk.Plan, spiMismatchCtx);
+            ((IStm32H7ClockConsumer)spiBus).ValidateAgainstClockPlan(altSpiClk, spiMismatchCtx);
             if (!spiMismatchCtx.Errors.Any(e => e.Category == "OSCFG_CLOCK_CONFLICT"))
-                throw new Exception("IStm32H7ClockConsumer on Stm32H7SpiNode must report OSCFG_CLOCK_CONFLICT when firmware SPI kernel clock differs.");
+                throw new Exception("IStm32H7ClockConsumer on Spi must report OSCFG_CLOCK_CONFLICT when firmware SPI kernel clock differs.");
         }
     }
 
@@ -620,7 +620,7 @@ void Expect(params string[] names)
         throw new Exception("Published files do not match expected v2 firmware and DTB artifacts.");
 }
 
-static Stm32H7ClockPlanAdapter CreateClockPlan() => Stm32H7Clock.From(new H723ClockPlan
+static H723ClockPlan CreateClockPlan() => new()
 {
     HseCrystalHz = 8_000_000,
     Pll1Source = Pll1ClockSource.HseCrystal,
@@ -628,7 +628,7 @@ static Stm32H7ClockPlanAdapter CreateClockPlan() => Stm32H7Clock.From(new H723Cl
     SystemSource = SystemClockSource.Pll1P,
     CpuDivider = 1, AhbDivider = 2,
     Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-});
+};
 
 static byte[] MutateU32(byte[] source, int offset, uint value)
 {
@@ -690,12 +690,12 @@ static void ExpectInvalidRawDtb(byte[] malformed, string label)
 sealed class HeadlessH723Board : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    private static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
         Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
     public override string Name => "headless-h723-test";
     public override IChip Chip => H723;
     public override IClockPlan Clock => Clk;
@@ -706,23 +706,23 @@ sealed class HeadlessH723Board : BoardDefinition
 sealed class HeterogeneousH723Board : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    private static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
         Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
     public override string Name => "heterogeneous-h723-test";
     public override IChip Chip => H723;
     public override IClockPlan Clock => Clk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq),
-        Stm32H7Uart.Create("uart1", H723, Clk, H723.USART2, H723.PD5, H723.PA3, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1),
-        Stm32H7Uart.Create("uart2", H723, Clk, H723.USART3, H723.PD8, H723.PD9, UartFamily.Line(9600, UartParity.Even), UartRx.Delimited(256, UartRxDelimiter.CrLf), txTransport: TransportMode.Irq, rxTransport: TransportMode.Dma, rxDma: H723.DMA1.Stream2),
-        Stm32H7Uart.Create("uart3", H723, Clk, H723.UART4, H723.PD1, H723.PD0, UartFamily.Line(4800), UartRx.Raw(), txTransport: TransportMode.Poll, rxTransport: TransportMode.Poll),
+        new Uart("uart0", H723.USART1) { Tx = H723.PA9, Rx = H723.PA10 },
+        new Uart("uart1", H723.USART2) { Tx = H723.PD5, Rx = H723.PA3, RxIo = Io.Dma(H723.DMA1.Stream0), TxIo = Io.Dma(H723.DMA1.Stream1) },
+        new Uart("uart2", H723.USART3) { Tx = H723.PD8, Rx = H723.PD9, Line = UartFamily.Line(9600, UartParity.Even), RxMode = UartRx.Delimited(256, UartRxDelimiter.CrLf), RxIo = Io.Dma(H723.DMA1.Stream2), TxIo = Io.Irq },
+        new Uart("uart3", H723.UART4) { Tx = H723.PD1, Rx = H723.PD0, Line = UartFamily.Line(4800), RxIo = Io.Poll, TxIo = Io.Poll },
     ];
-    public override Aliases Aliases => new() { ["debug"] = "uart0", ["modbus"] = "uart2" };
+    public override Aliases Aliases => [Alias.Required("debug", "uart0"), Alias.Required("modbus", "uart2")];
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
 }
@@ -730,18 +730,18 @@ sealed class HeterogeneousH723Board : BoardDefinition
 sealed class IrqOnlyH723Board : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    private static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
         Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
     public override string Name => "irq-only-h723-test";
     public override IChip Chip => H723;
     public override IClockPlan Clock => Clk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
+        new Uart("uart0", H723.USART1) { Tx = H723.PA9, Rx = H723.PA10 }
     ];
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
@@ -759,14 +759,10 @@ sealed class ConflictingHsiDerivedBoard : DerivedBoard<IrqOnlyH723Board>
         get
         {
             var h7 = (PartSelection)Chip;
-            var clk = (Stm32H7ClockPlanAdapter)Clock;
             return
             [
                 Base.Device("uart0"),
-                Stm32H7Uart.Create("uart6", h7, clk, h7.USART6, h7.PC6, h7.PC7,
-                    UartFamily.Line(115200), UartRx.Raw(),
-                    txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq,
-                    kernelSource: UartClockSource.Hsi)
+                new Uart("uart6", h7.USART6) { Tx = h7.PC6, Rx = h7.PC7, KernelSource = UartClockSource.Hsi }
             ];
         }
     }
@@ -775,19 +771,19 @@ sealed class ConflictingHsiDerivedBoard : DerivedBoard<IrqOnlyH723Board>
 sealed class PollOnlyH723Board : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    private static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
         Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
     public override string Name => "poll-only-h723-test";
     public override IChip Chip => H723;
     public override IClockPlan Clock => Clk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw(), txTransport: TransportMode.Poll, rxTransport: TransportMode.Poll),
-        Stm32H7Spi.Create("spi4", H723, Clk, H723.SPI4, H723.PE2, H723.PE5, H723.PE6, maxHz: 20_000_000, transport: TransportMode.Poll)
+        new Uart("uart0", H723.USART1) { Tx = H723.PA9, Rx = H723.PA10, RxIo = Io.Poll, TxIo = Io.Poll },
+        new Spi("spi4", H723.SPI4) { Sck = H723.PE2, Miso = H723.PE5, Mosi = H723.PE6, MaxHz = 20_000_000, Transfer = Io.Poll }
     ];
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
@@ -796,12 +792,12 @@ sealed class PollOnlyH723Board : BoardDefinition
 sealed class OverlappingExtWindowBoard : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    private static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
         Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
     public override string Name => "overlap-ext-win-test";
     public override IChip Chip => H723;
     public override IClockPlan Clock => Clk;
@@ -819,12 +815,12 @@ sealed class DummySharedGateNode(string name, ResourceUse sharedClockGate) : IDe
     public string Name => name;
     public IDeviceNode? Parent => null;
     public FamilyRef Family => SpiFamily.Ref;
-    public DriverRef Driver => Stm32H7SpiNode.DriverRef;
+    public DriverRef Driver => Spi.DriverRef;
     public SourceRef Source => new("board.cs", name);
     public InitLevel Level => InitLevel.Bus;
     public IEnumerable<ResourceUse> Resources => [sharedClockGate];
     public CValue FamilyConfig => SpiFamily.Ref.ConfigSchema!;
-    public CValue HwConfig => Stm32H7SpiNode.DriverRef.ConfigSchema!;
+    public CValue HwConfig => Spi.DriverRef.ConfigSchema!;
     public IEnumerable<StorageRequest> Storage => [];
     public void Validate(ValidationContext ctx) { }
 }
@@ -832,12 +828,12 @@ sealed class DummySharedGateNode(string name, ResourceUse sharedClockGate) : IDe
 sealed class SharedClockGateBoard : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    private static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
         Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
     public override string Name => "shared-clock-gate-test";
     public override IChip Chip => H723;
     public override IClockPlan Clock => Clk;
@@ -866,12 +862,12 @@ sealed class SharedClockGateBoard : BoardDefinition
 sealed class TopBoundExtWindowBoard(ulong cpuBase, ulong size) : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    private static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
         Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
     public override string Name => "top-bound-ext-win-test";
     public override IChip Chip => H723;
     public override IClockPlan Clock => Clk;
@@ -931,12 +927,12 @@ sealed class LightweightPinNode(string name, ChipPin pin) : IDeviceNode
 sealed class SixteenLightweightPinBoard : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    private static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
         Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
     public override string Name => "sixteen-lightweight-pins";
     public override IChip Chip => H723;
     public override IClockPlan Clock => Clk;
@@ -1020,12 +1016,12 @@ sealed class TaggedNonePrivNode(string name, ChipPin pin, DriverRef driverRef) :
 sealed class SwappedNonePrivBoard(int countA, int countB) : BoardDefinition
 {
     internal static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    internal static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    internal static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
         Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
     private static readonly ChipPin[] Pins = [H723.PA0, H723.PA1, H723.PA2, H723.PA3];
 
     public override string Name => "swapped-none-priv-board";

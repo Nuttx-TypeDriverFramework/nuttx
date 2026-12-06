@@ -20,6 +20,10 @@ public interface ISpiBus : IDeviceNode
     void ValidateCsPin(IPin csPin, SourceRef ownerSource, ValidationContext ctx);
 }
 
+public interface ISpiDeviceNode : IDeviceNode
+{
+}
+
 public sealed class SpiFamily : IFamilyPackage
 {
     public const string DevicesBudgetKey = "devices";
@@ -210,38 +214,27 @@ public sealed class SpiFamily : IFamilyPackage
         f is not null && string.Equals(f.Name, "spi", StringComparison.OrdinalIgnoreCase);
 }
 
-public abstract class SpiBusNodeBase : ISpiBus, IDmaTransportNode
+public abstract record SpiBusNodeBase : DeviceNode, ISpiBus, IBindableDeviceNode, IDmaTransportNode
 {
     protected SpiBusNodeBase(
         string name,
-        uint maxHz,
-        TransportMode transport = TransportMode.Irq,
-        uint maxSessions = 8,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
+        : base(name, callerFile, callerMember, source)
     {
-        Name = name;
-        MaxHz = maxHz;
-        Transport = transport;
-        MaxSessions = maxSessions;
-        Source = source ?? new SourceRef(callerFile, callerMember);
     }
 
-    public string Name { get; }
-    public virtual IDeviceNode? Parent => null;
-    public FamilyRef Family => SpiFamily.Ref;
-    public abstract DriverRef Driver { get; }
-    public SourceRef Source { get; }
-    public virtual InitLevel Level => InitLevel.Bus;
-    public abstract IEnumerable<ResourceUse> Resources { get; }
-    public abstract CValue HwConfig { get; }
-    public virtual IEnumerable<StorageRequest> Storage => [];
+    public override FamilyRef Family => SpiFamily.Ref;
 
-    public uint MaxHz { get; }
-    public TransportMode Transport { get; }
-    public uint MaxSessions { get; }
+    public uint MaxHz { get; init; } = 20_000_000u;
+    public abstract TransportMode Transport { get; }
+    public uint MaxSessions { get; init; } = 8u;
     public bool UsesDmaTransport => Transport == TransportMode.Dma;
+
+    public virtual IDeviceNode Bind(NodeBindContext ctx) => this with { };
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
     protected virtual IChip? Chip => null;
     protected virtual IReadOnlyList<MemoryWindow> MemoryWindows => Chip?.MemoryWindows ?? [];
@@ -270,7 +263,7 @@ public abstract class SpiBusNodeBase : ISpiBus, IDmaTransportNode
         }
     }
 
-    public CValue FamilyConfig => new CStruct(
+    public override CValue FamilyConfig => new CStruct(
         SpiFamily.Ref.FamilyConfigType,
         [
             new CField("max_hz", new CInt(MaxHz, CIntKind.U32)),
@@ -282,7 +275,7 @@ public abstract class SpiBusNodeBase : ISpiBus, IDmaTransportNode
     public abstract uint GetCsPinHandle(IPin csPin, bool activeLow, SourceRef ownerSource);
     public abstract void ValidateCsPin(IPin csPin, SourceRef ownerSource, ValidationContext ctx);
 
-    public virtual void Validate(ValidationContext ctx)
+    public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
         FamilyDmaValidation.ValidateStandaloneDeviceName(ctx, Source, Name);

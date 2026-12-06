@@ -611,7 +611,7 @@ static void VerifyDtbAndHexRoundtrip(
             "chosen.console mismatch.");
     }
     var cAliases = cNodes.GetProperty("aliases").GetProperty("properties");
-    foreach (var (alias, target) in platform.Aliases)
+    foreach (var (alias, target) in platform.Aliases.Pairs)
         Assert(cAliases.GetProperty(alias).GetProperty("string").GetString() == target, $"Alias '{alias}' mismatch.");
     var cDevices = cNodes.GetProperty("devices").GetProperty("nodes");
     Assert(cNodes.GetProperty("devices").GetProperty("properties").GetProperty("count").GetProperty("u32").GetUInt32() == (uint)platform.Devices.Count,
@@ -947,7 +947,7 @@ static void VerifyFirmwareLayoutLinkerChecks(string armLd, string armGcc, string
 sealed class MultiInstanceUartTestBoard : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    private static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000,
         Pll1Source = Pll1ClockSource.HseCrystal,
@@ -955,7 +955,7 @@ sealed class MultiInstanceUartTestBoard : BoardDefinition
         SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2,
         Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
 
     public override string Name => "multi-uart-main";
     public override IChip Chip => H723;
@@ -963,28 +963,36 @@ sealed class MultiInstanceUartTestBoard : BoardDefinition
 
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-            UartFamily.Line(115200), UartRx.Raw(),
-            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
-            rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1),
-        Stm32H7Uart.Create("uart1", H723, Clk, H723.USART2, H723.PD5, H723.PA3,
-            UartFamily.Line(9600, UartParity.Even), UartRx.Delimited(256, UartRxDelimiter.CrLf),
-            txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq),
-        Stm32H7Uart.Create("uart2", H723, Clk, H723.USART3, H723.PB10, H723.PB11,
-            UartFamily.Line(460800, UartParity.Odd), UartRx.Delimited(512, UartRxDelimiter.Cr),
-            txTransport: TransportMode.Irq, rxTransport: TransportMode.Dma,
-            rxDma: H723.DMA1.Stream2, txDma: null),
-        Stm32H7Uart.Create("uart3", H723, Clk, H723.UART4, H723.PD1, H723.PD0,
-            UartFamily.Line(115200), UartRx.Raw(),
-            txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
+        new Uart("uart0", H723.USART1)
+        {
+            Tx = H723.PA9, Rx = H723.PA10,
+            RxIo = Io.Dma(H723.DMA1.Stream0), TxIo = Io.Dma(H723.DMA1.Stream1)
+        },
+        new Uart("uart1", H723.USART2)
+        {
+            Tx = H723.PD5, Rx = H723.PA3,
+            Line = UartFamily.Line(9600, UartParity.Even),
+            RxMode = UartRx.Delimited(256, UartRxDelimiter.CrLf)
+        },
+        new Uart("uart2", H723.USART3)
+        {
+            Tx = H723.PB10, Rx = H723.PB11,
+            Line = UartFamily.Line(460800, UartParity.Odd),
+            RxMode = UartRx.Delimited(512, UartRxDelimiter.Cr),
+            RxIo = Io.Dma(H723.DMA1.Stream2), TxIo = Io.Irq
+        },
+        new Uart("uart3", H723.UART4)
+        {
+            Tx = H723.PD1, Rx = H723.PD0
+        }
     ];
 
-    public override Aliases Aliases => new()
-    {
-        ["debug"] = "uart0",
-        ["modbus"] = "uart1",
-        ["aux-link"] = "uart2"
-    };
+    public override Aliases Aliases =>
+    [
+        Alias.Required("debug", "uart0"),
+        Alias.Required("modbus", "uart1"),
+        Alias.Required("aux-link", "uart2")
+    ];
 
     public override Chosen Chosen => new() { Console = "uart0" };
 
@@ -1005,13 +1013,13 @@ sealed class MultiInstanceUartDerivedBoard : DerivedBoard<MultiInstanceUartTestB
         Base.Device("uart2"),
         Base.Device("uart3")
     ];
-    public override Aliases Aliases => new()
-    {
-        ["debug"] = "uart0",
-        ["modbus"] = "uart2",
-        ["aux-link"] = "uart3",
-        ["spare_uart"] = "uart3"
-    };
+    public override Aliases Aliases =>
+    [
+        Alias.Bind("debug", "uart0"),
+        Alias.Bind("modbus", "uart2"),
+        Alias.Bind("aux-link", "uart3"),
+        Alias.Bind("spare_uart", "uart3")
+    ];
 }
 
 sealed class RenamedMultiInstanceUartTestBoard : BoardDefinition
@@ -1029,7 +1037,7 @@ sealed class RenamedMultiInstanceUartTestBoard : BoardDefinition
 sealed class IrqMainWithDmaSupportTestBoard : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    private static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000,
         Pll1Source = Pll1ClockSource.HseCrystal,
@@ -1037,25 +1045,23 @@ sealed class IrqMainWithDmaSupportTestBoard : BoardDefinition
         SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2,
         Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
 
     public override string Name => "irq-main-dma-support-compile";
     public override IChip Chip => H723;
     public override IClockPlan Clock => Clk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-            UartFamily.Line(115200), UartRx.Raw(),
-            txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
+        new Uart("uart0", H723.USART1) { Tx = H723.PA9, Rx = H723.PA10 }
     ];
-    public override Aliases Aliases => new() { ["debug"] = "uart0" };
+    public override Aliases Aliases => [Alias.Required("debug", "uart0")];
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
         AlsoSupport =
         [
-            UartFamily.Support(Stm32H7UartNode.DriverRef, maxDevices: 1,
+            UartFamily.Support(Uart.DriverRef, maxDevices: 1,
                 txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma)
         ]
     };
@@ -1069,28 +1075,28 @@ sealed class DmaDerivedWithSupportTestBoard : DerivedBoard<IrqMainWithDmaSupport
         get
         {
             var h7 = (PartSelection)Chip;
-            var clk = (Stm32H7ClockPlanAdapter)Clock;
             return
             [
-                Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10,
-                    UartFamily.Line(115200), UartRx.Raw(),
-                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
-                    rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1)
+                new Uart("uart0", h7.USART1)
+                {
+                    Tx = h7.PA9, Rx = h7.PA10,
+                    RxIo = Io.Dma(h7.DMA1.Stream0), TxIo = Io.Dma(h7.DMA1.Stream1)
+                }
             ];
         }
     }
-    public override Aliases Aliases => new() { ["debug"] = "uart0" };
+    public override Aliases Aliases => [Alias.Bind("debug", "uart0")];
 }
 
 sealed class DriverCapFingerprintTestBoard(bool supportsPoll, bool supportsIrq, bool supportsDma) : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    private static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
         Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
 
     private readonly DriverRef customDriver = new(
         "cap_fp_uart_driver", "test,cap-fp-uart", "<cap_fp_uart.h>", "CAP_FP_UART", UartFamily.Ref,
@@ -1104,12 +1110,13 @@ sealed class DriverCapFingerprintTestBoard(bool supportsPoll, bool supportsIrq, 
     public override IClockPlan Clock => Clk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-            UartFamily.Line(115200), UartRx.Raw(),
-            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
-            rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1)
+        new Uart("uart0", H723.USART1)
+        {
+            Tx = H723.PA9, Rx = H723.PA10,
+            RxIo = Io.Dma(H723.DMA1.Stream0), TxIo = Io.Dma(H723.DMA1.Stream1)
+        }
     ];
-    public override Aliases Aliases => new() { ["debug"] = "uart0" };
+    public override Aliases Aliases => [Alias.Required("debug", "uart0")];
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
@@ -1128,12 +1135,12 @@ sealed class DriverCapFingerprintTestBoard(bool supportsPoll, bool supportsIrq, 
 sealed class CpuOnlyDriverBadDmaAlsoSupportTestBoard : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    private static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
         Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
     private static readonly DriverRef CpuOnlyDriver = new(
         "cpu_only_also_driver", "test,cpu-only-uart", "<cpu_only_uart.h>", "CPU_ONLY_UART", UartFamily.Ref,
         SupportsPoll: true, SupportsIrq: true, SupportsDma: false);
@@ -1143,11 +1150,9 @@ sealed class CpuOnlyDriverBadDmaAlsoSupportTestBoard : BoardDefinition
     public override IClockPlan Clock => Clk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-            UartFamily.Line(115200), UartRx.Raw(),
-            txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq)
+        new Uart("uart0", H723.USART1) { Tx = H723.PA9, Rx = H723.PA10 }
     ];
-    public override Aliases Aliases => new() { ["debug"] = "uart0" };
+    public override Aliases Aliases => [Alias.Required("debug", "uart0")];
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
@@ -1159,28 +1164,23 @@ sealed class CpuOnlyDriverBadDmaAlsoSupportTestBoard : BoardDefinition
 sealed class PurePollAndTxOnlyTestBoard : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    private static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
         Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
 
     public override string Name => "pure-poll-txonly-board";
     public override IChip Chip => H723;
     public override IClockPlan Clock => Clk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10,
-            UartFamily.Line(115200), UartRx.Raw(),
-            txTransport: TransportMode.Poll, rxTransport: TransportMode.Poll),
-        Stm32H7Uart.Create("uart1", H723, Clk, H723.USART2, H723.PD5, H723.PA3,
-            UartFamily.Line(115200), UartRx.Disabled,
-            txTransport: TransportMode.Poll, rxTransport: TransportMode.Poll),
-        Stm32H7Spi.Create("spi4", H723, Clk, H723.SPI4, H723.PE2, H723.PE5, H723.PE6,
-            maxHz: 20_000_000, transport: TransportMode.Poll)
+        new Uart("uart0", H723.USART1) { Tx = H723.PA9, Rx = H723.PA10, RxIo = Io.Poll, TxIo = Io.Poll },
+        new Uart("uart1", H723.USART2) { Tx = H723.PD5, Rx = H723.PA3, RxMode = UartRx.Disabled, RxIo = Io.Poll, TxIo = Io.Poll },
+        new Spi("spi4", H723.SPI4) { Sck = H723.PE2, Miso = H723.PE5, Mosi = H723.PE6, MaxHz = 20_000_000, Transfer = Io.Poll }
     ];
-    public override Aliases Aliases => new() { ["debug"] = "uart0", ["tx_log"] = "uart1" };
+    public override Aliases Aliases => [Alias.Required("debug", "uart0"), Alias.Required("tx_log", "uart1")];
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
 }

@@ -130,7 +130,7 @@ static void TestClockPlan4SourceMatrix(PartSelection chip)
     Assert(hsi48.UsbKerHz == 48_000_000u, "HSI48 UsbKerHz must be 48 MHz.");
     Assert(hsi48.UsbCrsSync, "HSI48 must set UsbCrsSync = true.");
     Assert(hsi48.UsbKernelHz(chip.USB1_OTG_HS) == 48_000_000u, "UsbKernelHz(USB1_OTG_HS) mismatch.");
-    var hsi48Struct = (CStruct)Stm32H7Clock.From(hsi48).Config;
+    var hsi48Struct = (CStruct)hsi48.Config;
     Assert(((CIdent)hsi48Struct.Fields.Single(f => f.Name == "usb_source").Value).Name == "STM32H7_USB_CLK_HSI48",
         "HSI48 clock struct must emit STM32H7_USB_CLK_HSI48.");
     Assert(((CBool)hsi48Struct.Fields.Single(f => f.Name == "usb_crs_sync").Value).Value,
@@ -141,7 +141,7 @@ static void TestClockPlan4SourceMatrix(PartSelection chip)
     pll3.Validate();
     Assert(pll3.UsbKerHz == 48_000_000u, "PLL3Q UsbKerHz must be 48 MHz.");
     Assert(!pll3.UsbCrsSync, "PLL3Q must set UsbCrsSync = false.");
-    var pll3Struct = (CStruct)Stm32H7Clock.From(pll3).Config;
+    var pll3Struct = (CStruct)pll3.Config;
     Assert(((CIdent)pll3Struct.Fields.Single(f => f.Name == "usb_source").Value).Name == "STM32H7_USB_CLK_PLL3Q",
         "PLL3Q clock struct must emit STM32H7_USB_CLK_PLL3Q.");
 
@@ -156,7 +156,7 @@ static void TestClockPlan4SourceMatrix(PartSelection chip)
     pll1q.Validate();
     Assert(pll1q.UsbKerHz == 48_000_000u, "PLL1Q=48MHz UsbKerHz mismatch.");
     Assert(pll1q.EffectivePll1Q == 10u, "EffectivePll1Q mismatch.");
-    var pll1qStruct = (CStruct)Stm32H7Clock.From(pll1q).Config;
+    var pll1qStruct = (CStruct)pll1q.Config;
     Assert(((CInt)pll1qStruct.Fields.Single(f => f.Name == "pll1_q").Value).Value == 10UL,
         "PLL1Q clock struct must emit pll1_q = 10.");
     Assert(((CIdent)pll1qStruct.Fields.Single(f => f.Name == "usb_source").Value).Name == "STM32H7_USB_CLK_PLL1Q",
@@ -231,15 +231,19 @@ static void TestChipMetadataPinAfAndDmaMaster9(PartSelection chip)
 
 static void TestStm32H7UsbDevFsNodeAndConflicts(PartSelection chip)
 {
-    var clk = Stm32H7Clock.From(MakeBaseClock(UsbClockSource.Hsi48));
+    var clk = MakeBaseClock(UsbClockSource.Hsi48);
     var id = new UsbDeviceIdentity(0x1209, 0x7230, 0x0100, "ICS", "ICS H723 FS", "ICS-FS01");
 
     var board = new H7UsbTestBoard(chip, clk, () =>
     {
-        var usb0 = Stm32H7UsbDev.CreateFs("usb0", chip, clk, chip.USB1_OTG_HS, chip.PA11, chip.PA12, id);
+        var usb0 = new UsbDev("usb0", chip.USB1_OTG_HS)
+        {
+            Phy = UsbPhy.EmbeddedFs(dm: chip.PA11, dp: chip.PA12),
+            Identity = id
+        };
         return
         [
-            Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw()),
+            new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 },
             usb0,
             new StubH7UsbBulkChild("bulk0", usb0, "ICS WinUSB Bulk", "{7B8F4C10-5E21-4A92-9D17-8B3F2201C723}")
         ];
@@ -248,7 +252,7 @@ static void TestStm32H7UsbDevFsNodeAndConflicts(PartSelection chip)
     var profile = HardwareProfile.From(board, mainSourceFile: "board_fs.cs");
     profile.Validate();
 
-    var compiledUsb = profile.MainPlatform.Devices.OfType<Stm32H7UsbDevNode>().Single();
+    var compiledUsb = profile.MainPlatform.Devices.OfType<UsbDev>().Single();
     Assert(compiledUsb.CompiledTopology is not null, "FS USB node must be compiled.");
     Assert(!compiledUsb.CompiledTopology!.HsCapable, "FS USB node must not be HS capable.");
 
@@ -272,13 +276,17 @@ static void TestStm32H7UsbDevFsNodeAndConflicts(PartSelection chip)
     Assert(fwC.Contains("STM32H7_USB_CLK_HSI48", StringComparison.Ordinal), "typed_firmware.c must emit STM32H7_USB_CLK_HSI48.");
 
     // Negative: FS with UsbSource = None rejected
-    var noUsbClk = Stm32H7Clock.From(MakeBaseClock(UsbClockSource.None));
+    var noUsbClk = MakeBaseClock(UsbClockSource.None);
     ExpectProfileError("FS with UsbSource=None", new H7UsbTestBoard(chip, noUsbClk, () =>
     {
-        var usb0 = Stm32H7UsbDev.CreateFs("usb0", chip, noUsbClk, chip.USB1_OTG_HS, chip.PA11, chip.PA12, id);
+        var usb0 = new UsbDev("usb0", chip.USB1_OTG_HS)
+        {
+            Phy = UsbPhy.EmbeddedFs(dm: chip.PA11, dp: chip.PA12),
+            Identity = id
+        };
         return
         [
-            Stm32H7Uart.Create("uart0", chip, noUsbClk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw()),
+            new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 },
             usb0,
             new StubH7UsbBulkChild("bulk0", usb0, "Bulk", null)
         ];
@@ -288,10 +296,14 @@ static void TestStm32H7UsbDevFsNodeAndConflicts(PartSelection chip)
     {
         var fsDmaBoard = new H7UsbTestBoard(chip, clk, () =>
         {
-            var usb0 = Stm32H7UsbDev.CreateFs("usb0", chip, clk, chip.USB1_OTG_HS, chip.PA11, chip.PA12, id, transport: TransportMode.Dma);
+            var usb0 = new UsbDev("usb0", chip.USB1_OTG_HS)
+            {
+                Phy = UsbPhy.EmbeddedFs(dm: chip.PA11, dp: chip.PA12, transfer: Io.Dma()),
+                Identity = id
+            };
             return
             [
-                Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw()),
+                new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 },
                 usb0,
                 new StubH7UsbBulkChild("bulk0", usb0, "Bulk", null)
             ];
@@ -300,7 +312,7 @@ static void TestStm32H7UsbDevFsNodeAndConflicts(PartSelection chip)
         fsDmaProfile.Validate();
         Assert(fsDmaProfile.RequiresDma, "FS DMA board must set HardwareProfile.RequiresDma.");
 
-        var compiledFsDma = fsDmaProfile.MainPlatform.Devices.OfType<Stm32H7UsbDevNode>().Single();
+        var compiledFsDma = fsDmaProfile.MainPlatform.Devices.OfType<UsbDev>().Single();
         var hwCfg = (CStruct)compiledFsDma.HwConfig;
         Assert(((CBool)hwCfg.Fields.Single(f => f.Name == "dma_enable").Value).Value,
             "FS DMA HwConfig must emit dma_enable = true.");
@@ -317,11 +329,15 @@ static void TestStm32H7UsbDevFsNodeAndConflicts(PartSelection chip)
     // Negative: Pin conflict between UART4 (PA11/PA12) and USB FS (PA11/PA12)
     ExpectProfileError("FS PA11/PA12 pin conflict", new H7UsbTestBoard(chip, clk, () =>
     {
-        var usb0 = Stm32H7UsbDev.CreateFs("usb0", chip, clk, chip.USB1_OTG_HS, chip.PA11, chip.PA12, id);
+        var usb0 = new UsbDev("usb0", chip.USB1_OTG_HS)
+        {
+            Phy = UsbPhy.EmbeddedFs(dm: chip.PA11, dp: chip.PA12),
+            Identity = id
+        };
         return
         [
-            Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw()),
-            Stm32H7Uart.Create("uart4", chip, clk, chip.UART4, chip.PA12, chip.PA11, UartFamily.Line(115200), UartRx.Raw()),
+            new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 },
+            new Uart("uart4", chip.UART4) { Tx = chip.PA12, Rx = chip.PA11 },
             usb0,
             new StubH7UsbBulkChild("bulk0", usb0, "Bulk", null)
         ];
@@ -331,21 +347,21 @@ static void TestStm32H7UsbDevFsNodeAndConflicts(PartSelection chip)
 static void TestStm32H7UsbDevUlpiHsNodeAndDualRcc(PartSelection chip)
 {
     // External ULPI HS works even with UsbSource = None (external 60 MHz ULPI_CK)!
-    var clkNone = Stm32H7Clock.From(MakeBaseClock(UsbClockSource.None));
+    var clkNone = MakeBaseClock(UsbClockSource.None);
     var id = new UsbDeviceIdentity(0x1209, 0x7231, 0x0100, "ICS", "ICS H723 ULPI HS", "ICS-HS01");
 
     var board = new H7UsbTestBoard(chip, clkNone, () =>
     {
-        var usb0 = Stm32H7UsbDev.CreateUlpiHs(
-            "usb0", chip, clkNone, chip.USB1_OTG_HS,
-            ck: chip.PA5, stp: chip.PC0, dir: chip.PC2_C, nxt: chip.PC3_C,
-            d0: chip.PA3, d1: chip.PB0, d2: chip.PB1, d3: chip.PB10,
-            d4: chip.PB11, d5: chip.PB12, d6: chip.PB13, d7: chip.PB5,
-            identity: id,
-            transport: TransportMode.Dma);
+        var usb0 = new UsbDev("usb0", chip.USB1_OTG_HS)
+        {
+            Phy = UsbPhy.UlpiHs(
+                ck: chip.PA5, stp: chip.PC0, dir: chip.PC2_C, nxt: chip.PC3_C,
+                data: [chip.PA3, chip.PB0, chip.PB1, chip.PB10, chip.PB11, chip.PB12, chip.PB13, chip.PB5]),
+            Identity = id
+        };
         return
         [
-            Stm32H7Uart.Create("uart0", chip, clkNone, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw()),
+            new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 },
             usb0,
             new StubH7UsbBulkChild("bulk0", usb0, "ICS HS WinUSB", "{7B8F4C10-5E21-4A92-9D17-8B3F2201C723}")
         ];
@@ -355,7 +371,7 @@ static void TestStm32H7UsbDevUlpiHsNodeAndDualRcc(PartSelection chip)
     profile.Validate();
     Assert(profile.RequiresDma, "ULPI HS DMA board must set HardwareProfile.RequiresDma.");
 
-    var compiledUsb = profile.MainPlatform.Devices.OfType<Stm32H7UsbDevNode>().Single();
+    var compiledUsb = profile.MainPlatform.Devices.OfType<UsbDev>().Single();
     Assert(compiledUsb.CompiledTopology is not null && compiledUsb.CompiledTopology.HsCapable,
         "ULPI HS node must compile with HsCapable = true.");
     Assert(compiledUsb.CompiledTopology!.HsConfigDesc.Length > 0 &&
@@ -405,44 +421,31 @@ static void TestStm32H7UsbDevUlpiHsNodeAndDualRcc(PartSelection chip)
     Assert(fwC.Contains("USB_OTG_ULPI_PHY", StringComparison.Ordinal) &&
            fwC.Contains("USBD_HS_SPEED", StringComparison.Ordinal),
         "typed_firmware.c must check USB_OTG_ULPI_PHY and USBD_HS_SPEED.");
-
-    // Negative: ULPI HS with TransportMode.Irq rejected
-    ExpectProfileError("ULPI HS with TransportMode.Irq", new H7UsbTestBoard(chip, clkNone, () =>
-    {
-        var usb0 = Stm32H7UsbDev.CreateUlpiHs(
-            "usb0", chip, clkNone, chip.USB1_OTG_HS,
-            ck: chip.PA5, stp: chip.PC0, dir: chip.PC2_C, nxt: chip.PC3_C,
-            d0: chip.PA3, d1: chip.PB0, d2: chip.PB1, d3: chip.PB10,
-            d4: chip.PB11, d5: chip.PB12, d6: chip.PB13, d7: chip.PB5,
-            identity: id,
-            transport: TransportMode.Irq);
-        return
-        [
-            Stm32H7Uart.Create("uart0", chip, clkNone, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw()),
-            usb0,
-            new StubH7UsbBulkChild("bulk0", usb0, "ICS HS WinUSB", null)
-        ];
-    }), "OSCFG_CONFIG_MISSING");
 }
 
 static void TestDuplicateControllerConflictKey(PartSelection chip)
 {
-    var clk = Stm32H7Clock.From(MakeBaseClock(UsbClockSource.Hsi48));
+    var clk = MakeBaseClock(UsbClockSource.Hsi48);
     var id = new UsbDeviceIdentity(0x1209, 0x7230, 0x0100, "ICS", "ICS Dup", "ICS-DUP");
 
-    // Two Stm32H7UsbDevNode instances targeting USB1_OTG_HS must collide on ResourceKey("usb-controller", "USB1_OTG_HS")
+    // Two UsbDev instances targeting USB1_OTG_HS must collide on ResourceKey("usb-controller", "USB1_OTG_HS")
     ExpectProfileError("duplicate USB1_OTG_HS controller", new H7UsbTestBoard(chip, clk, () =>
     {
-        var usb0 = Stm32H7UsbDev.CreateFs("usb0", chip, clk, chip.USB1_OTG_HS, chip.PA11, chip.PA12, id);
-        var usb1 = Stm32H7UsbDev.CreateUlpiHs(
-            "usb1", chip, clk, chip.USB1_OTG_HS,
-            ck: chip.PA5, stp: chip.PC0, dir: chip.PC2_C, nxt: chip.PC3_C,
-            d0: chip.PA3, d1: chip.PB0, d2: chip.PB1, d3: chip.PB10,
-            d4: chip.PB11, d5: chip.PB12, d6: chip.PB13, d7: chip.PB5,
-            identity: id, transport: TransportMode.Dma);
+        var usb0 = new UsbDev("usb0", chip.USB1_OTG_HS)
+        {
+            Phy = UsbPhy.EmbeddedFs(dm: chip.PA11, dp: chip.PA12),
+            Identity = id
+        };
+        var usb1 = new UsbDev("usb1", chip.USB1_OTG_HS)
+        {
+            Phy = UsbPhy.UlpiHs(
+                ck: chip.PA5, stp: chip.PC0, dir: chip.PC2_C, nxt: chip.PC3_C,
+                data: [chip.PA3, chip.PB0, chip.PB1, chip.PB10, chip.PB11, chip.PB12, chip.PB13, chip.PB5]),
+            Identity = id
+        };
         return
         [
-            Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw()),
+            new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 },
             usb0,
             usb1,
             new StubH7UsbBulkChild("bulk0", usb0, "Bulk0", null),
@@ -453,22 +456,22 @@ static void TestDuplicateControllerConflictKey(PartSelection chip)
 
 static void TestAlsoSupportClockValidationAndGate1(PartSelection chip)
 {
-    // 1. Open-ended AlsoSupport(Stm32H7UsbDev.Support()) with UsbSource = None must be rejected
-    var clkNone = Stm32H7Clock.From(MakeBaseClock(UsbClockSource.None));
+    // 1. Open-ended AlsoSupport(UsbDev.Support()) with UsbSource = None must be rejected
+    var clkNone = MakeBaseClock(UsbClockSource.None);
     ExpectProfileError("AlsoSupport FS USB with UsbSource=None", new H7UsbTestBoard(
         chip, clkNone,
-        () => [Stm32H7Uart.Create("uart0", chip, clkNone, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())],
-        alsoSupport: [Stm32H7UsbDev.Support()],
-        aliases: new() { ["debug"] = "uart0" }),
+        () => [new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }],
+        alsoSupport: [UsbDev.Support()],
+        aliases: [Alias.Required("debug", "uart0")]),
         "OSCFG_CLOCK_CONFLICT");
 
     // 2. Same AlsoSupport with UsbSource = Hsi48 passes cleanly
-    var clkHsi48 = Stm32H7Clock.From(MakeBaseClock(UsbClockSource.Hsi48));
+    var clkHsi48 = MakeBaseClock(UsbClockSource.Hsi48);
     var reservedBoard = new H7UsbTestBoard(
         chip, clkHsi48,
-        () => [Stm32H7Uart.Create("uart0", chip, clkHsi48, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw())],
-        alsoSupport: [Stm32H7UsbDev.Support()],
-        aliases: new() { ["debug"] = "uart0" });
+        () => [new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }],
+        alsoSupport: [UsbDev.Support()],
+        aliases: [Alias.Required("debug", "uart0")]);
     var reservedProfile = HardwareProfile.From(reservedBoard, mainSourceFile: "board_reserved.cs");
     reservedProfile.Validate();
     _ = chip.BuildFirmwareObjects(reservedProfile.MainPlatform, CollectAllProfileDevices(reservedProfile));
@@ -665,7 +668,7 @@ sealed class StubH7UsbBulkChild(
     IDeviceNode parent,
     string interfaceName,
     string? winUsbGuid,
-    CompiledUsbFunctionAllocation? compiled = null) : IUsbBulkFunctionNode
+    CompiledUsbFunctionAllocation? compiled = null) : IUsbBulkFunctionNode, IBindableDeviceNode
 {
     private static readonly DriverRef Drv = new(
         "test_h7_usb_child_drv", "test,h7-usb-child", "<test_h7_usb.h>", "TEST_H7_USB_CHILD", UartFamily.Ref);
@@ -696,13 +699,21 @@ sealed class StubH7UsbBulkChild(
     public byte? ManualBulkOutEp => null;
     public CompiledUsbFunctionAllocation? CompiledAllocation => compiled;
 
-    public IUsbFunctionNode WithCompiledAllocation(IDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation) =>
+    public IUsbFunctionNode WithCompiledAllocation(IUsbDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation) =>
         new StubH7UsbBulkChild(Name, compiledParent, InterfaceName, WinUsbInterfaceGuid, allocation);
+
+    public IDeviceNode Bind(NodeBindContext ctx)
+    {
+        IDeviceNode? resolved = ctx.AssignedParent ?? ctx.ResolveOrNull(parent);
+        return resolved is not null && !ReferenceEquals(resolved, parent)
+            ? new StubH7UsbBulkChild(Name, resolved, InterfaceName, WinUsbInterfaceGuid, compiled)
+            : this;
+    }
 }
 
 sealed class H7UsbTestBoard(
     PartSelection chip,
-    Stm32H7ClockPlanAdapter clock,
+    H723ClockPlan clock,
     Func<IEnumerable<IDeviceNode>> devicesFactory,
     IReadOnlyList<DriverSupport>? alsoSupport = null,
     Aliases? aliases = null) : BoardDefinition
@@ -710,7 +721,7 @@ sealed class H7UsbTestBoard(
     public override IChip Chip => chip;
     public override IClockPlan Clock => clock;
     public override IEnumerable<IDeviceNode> Devices => devicesFactory();
-    public override Aliases Aliases => aliases ?? new() { ["debug"] = "uart0", ["usb_main"] = "usb0" };
+    public override Aliases Aliases => aliases ?? [Alias.Required("debug", "uart0"), Alias.Required("usb_main", "usb0")];
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
@@ -722,7 +733,7 @@ sealed class H7UsbTestBoard(
 sealed class H7UsbGate1MainBoard : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    private static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000,
         Pll1Source = Pll1ClockSource.HseCrystal,
@@ -731,7 +742,7 @@ sealed class H7UsbGate1MainBoard : BoardDefinition
         SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2,
         Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
     private static readonly UsbDeviceIdentity Id = new(0x1209, 0x7230, 0x0100, "ICS", "ICS Gate1 FS", "ICS-G1-FS");
 
     public override IChip Chip => H723;
@@ -740,16 +751,20 @@ sealed class H7UsbGate1MainBoard : BoardDefinition
     {
         get
         {
-            var usb0 = Stm32H7UsbDev.CreateFs("usb0", H723, Clk, H723.USB1_OTG_HS, H723.PA11, H723.PA12, Id, transport: TransportMode.Dma);
+            var usb0 = new UsbDev("usb0", H723.USB1_OTG_HS)
+            {
+                Phy = UsbPhy.EmbeddedFs(dm: H723.PA11, dp: H723.PA12, transfer: Io.Dma()),
+                Identity = Id
+            };
             return
             [
-                Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw()),
+                new Uart("uart0", H723.USART1) { Tx = H723.PA9, Rx = H723.PA10 },
                 usb0,
                 new StubH7UsbBulkChild("bulk0", usb0, "ICS FS Bulk", "{7B8F4C10-5E21-4A92-9D17-8B3F2201C723}")
             ];
         }
     }
-    public override Aliases Aliases => new() { ["debug"] = "uart0", ["usb_main"] = "usb0" };
+    public override Aliases Aliases => [Alias.Required("debug", "uart0"), Alias.Required("usb_main", "usb0")];
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
@@ -766,14 +781,13 @@ sealed class H7UsbGate1UlpiDerivedBoard : DerivedBoard<H7UsbGate1MainBoard>
         get
         {
             var h723 = (PartSelection)Chip;
-            var clk = (Stm32H7ClockPlanAdapter)Clock;
-            var usb0 = Stm32H7UsbDev.CreateUlpiHs(
-                "usb0", h723, clk, h723.USB1_OTG_HS,
-                ck: h723.PA5, stp: h723.PC0, dir: h723.PC2_C, nxt: h723.PC3_C,
-                d0: h723.PA3, d1: h723.PB0, d2: h723.PB1, d3: h723.PB10,
-                d4: h723.PB11, d5: h723.PB12, d6: h723.PB13, d7: h723.PB5,
-                identity: Id,
-                transport: TransportMode.Dma);
+            var usb0 = new UsbDev("usb0", h723.USB1_OTG_HS)
+            {
+                Phy = UsbPhy.UlpiHs(
+                    ck: h723.PA5, stp: h723.PC0, dir: h723.PC2_C, nxt: h723.PC3_C,
+                    data: [h723.PA3, h723.PB0, h723.PB1, h723.PB10, h723.PB11, h723.PB12, h723.PB13, h723.PB5]),
+                Identity = Id
+            };
             return
             [
                 Base.Device("uart0"),
@@ -782,6 +796,6 @@ sealed class H7UsbGate1UlpiDerivedBoard : DerivedBoard<H7UsbGate1MainBoard>
             ];
         }
     }
-    public override Aliases Aliases => new() { ["debug"] = "uart0", ["usb_main"] = "usb0" };
+    public override Aliases Aliases => [Alias.Bind("debug", "uart0"), Alias.Bind("usb_main", "usb0")];
     public override Chosen Chosen => new() { Console = "uart0" };
 }

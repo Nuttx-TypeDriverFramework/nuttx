@@ -8,10 +8,14 @@ public interface IEthMacNode : IDeviceNode
 {
     bool Rmii { get; }
     ushort Mtu { get; }
-    byte TxDescCount { get; }
-    byte RxDescCount { get; }
+    byte TxDescriptors { get; }
+    byte RxDescriptors { get; }
     string NetifPrefix { get; }
     string? MacAddress { get; }
+}
+
+public interface IEthPhyNode : IDeviceNode
+{
 }
 
 public sealed class EthFamily : IFamilyPackage
@@ -80,7 +84,7 @@ public sealed class EthFamily : IFamilyPackage
         string macInfo = string.IsNullOrWhiteSpace(eth.MacAddress) ? "MAC=UID-LAA" : $"MAC={eth.MacAddress}";
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"{phyMode}, prefix '{eth.NetifPrefix}', {macInfo}, MTU {eth.Mtu}, RX={eth.RxDescCount}/TX={eth.TxDescCount}");
+            $"{phyMode}, prefix '{eth.NetifPrefix}', {macInfo}, MTU {eth.Mtu}, RX={eth.RxDescriptors}/TX={eth.TxDescriptors}");
     }
 
     public static DriverSupport Support(
@@ -306,52 +310,33 @@ public sealed class EthFamily : IFamilyPackage
     }
 }
 
-public abstract class EthMacNodeBase : IEthMacNode, IDmaTransportNode
+public abstract record EthMacNodeBase : DeviceNode, IEthMacNode, IBindableDeviceNode, IDmaTransportNode
 {
     protected EthMacNodeBase(
         string name,
-        bool rmii = true,
-        ushort mtu = EthFamily.DefaultMtu,
-        byte txDescCount = EthFamily.DefaultTxDescCount,
-        byte rxDescCount = EthFamily.DefaultRxDescCount,
-        string? macAddress = null,
-        string netifPrefix = "eth",
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
+        : base(name, callerFile, callerMember, source)
     {
-        Name = name;
-        Rmii = rmii;
-        Mtu = mtu;
-        TxDescCount = txDescCount;
-        RxDescCount = rxDescCount;
-        MacAddress = macAddress;
-        NetifPrefix = netifPrefix ?? string.Empty;
-        Source = source ?? new SourceRef(
-            string.IsNullOrWhiteSpace(callerFile) ? "board.cs" : callerFile,
-            string.IsNullOrWhiteSpace(callerMember) ? name : callerMember);
     }
 
-    public string Name { get; }
-    public virtual IDeviceNode? Parent => null;
-    public FamilyRef Family => EthFamily.Ref;
-    public abstract DriverRef Driver { get; }
-    public SourceRef Source { get; }
-    public virtual InitLevel Level => InitLevel.Bus;
-    public abstract IEnumerable<ResourceUse> Resources { get; }
-    public abstract CValue HwConfig { get; }
-    public virtual IEnumerable<StorageRequest> Storage => [];
+    public override FamilyRef Family => EthFamily.Ref;
 
-    public bool Rmii { get; }
-    public ushort Mtu { get; }
-    public byte TxDescCount { get; }
-    public byte RxDescCount { get; }
-    public string NetifPrefix { get; }
-    public string? MacAddress { get; }
+    public bool Rmii { get; init; } = true;
+    public ushort Mtu { get; init; } = EthFamily.DefaultMtu;
+    public byte TxDescriptors { get; init; } = EthFamily.DefaultTxDescCount;
+    public byte RxDescriptors { get; init; } = EthFamily.DefaultRxDescCount;
+    public string NetifPrefix { get; init; } = "eth";
+    public string? MacAddress { get; init; }
 
     public virtual bool UsesDmaTransport => true;
 
-    public CValue FamilyConfig
+    public virtual IDeviceNode Bind(NodeBindContext ctx) => this with { };
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
+
+    public override CValue FamilyConfig
     {
         get
         {
@@ -366,18 +351,18 @@ public abstract class EthMacNodeBase : IEthMacNode, IDmaTransportNode
             return new CStruct(
                 EthFamily.Ref.FamilyConfigType,
                 [
-                    new CField("netif_prefix", new CStr(NetifPrefix)),
+                    new CField("netif_prefix", new CStr(NetifPrefix ?? string.Empty)),
                     new CField("mac", new CBytes(macBytes, MaxBytes: EthFamily.MacBytesLength)),
                     new CField("has_mac", new CBool(hasMac)),
                     new CField("rmii", new CBool(Rmii)),
                     new CField("mtu", new CInt(Mtu, CIntKind.U16)),
-                    new CField("tx_desc_count", new CInt(TxDescCount, CIntKind.U8)),
-                    new CField("rx_desc_count", new CInt(RxDescCount, CIntKind.U8))
+                    new CField("tx_desc_count", new CInt(TxDescriptors, CIntKind.U8)),
+                    new CField("rx_desc_count", new CInt(RxDescriptors, CIntKind.U8))
                 ]);
         }
     }
 
-    public virtual void Validate(ValidationContext ctx)
+    public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
 
@@ -396,16 +381,16 @@ public abstract class EthMacNodeBase : IEthMacNode, IDmaTransportNode
                 $"ETH '{Name}' mtu ({Mtu}) must be within [{EthFamily.MinMtu}, {EthFamily.MaxMtu}].");
         }
 
-        if (TxDescCount < EthFamily.MinDescCount || TxDescCount > EthFamily.MaxDescCount)
+        if (TxDescriptors < EthFamily.MinDescCount || TxDescriptors > EthFamily.MaxDescCount)
         {
             ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"ETH '{Name}' txDescCount ({TxDescCount}) must be within [{EthFamily.MinDescCount}, {EthFamily.MaxDescCount}].");
+                $"ETH '{Name}' txDescCount ({TxDescriptors}) must be within [{EthFamily.MinDescCount}, {EthFamily.MaxDescCount}].");
         }
 
-        if (RxDescCount < EthFamily.MinDescCount || RxDescCount > EthFamily.MaxDescCount)
+        if (RxDescriptors < EthFamily.MinDescCount || RxDescriptors > EthFamily.MaxDescCount)
         {
             ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"ETH '{Name}' rxDescCount ({RxDescCount}) must be within [{EthFamily.MinDescCount}, {EthFamily.MaxDescCount}].");
+                $"ETH '{Name}' rxDescCount ({RxDescriptors}) must be within [{EthFamily.MinDescCount}, {EthFamily.MaxDescCount}].");
         }
 
         if (MacAddress is not null && !EthFamily.TryParseUnicastMac(MacAddress, out _, out string macErr))

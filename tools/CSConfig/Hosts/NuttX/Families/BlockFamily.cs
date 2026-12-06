@@ -18,6 +18,26 @@ public enum SdmmcMediaPolicy : byte
     EmmcOnly = 2
 }
 
+public sealed record BlockVfsBridge(
+    string Target,
+    string? Path = null,
+    SourceRef? Source = null) : IChosenPolicy;
+
+public static class PosixVfs
+{
+    /// <summary>
+    /// Exposes a typed block device through the NuttX POSIX VFS bridge.
+    /// <paramref name="target"/> accepts either a device name (e.g. "sd0") or board alias (e.g. "sdcard").
+    /// When <paramref name="path"/> is null, defaults to <c>"/dev/" + device.Name</c>.
+    /// </summary>
+    public static BlockVfsBridge Block(
+        string target,
+        string? path = null,
+        [CallerFilePath] string file = "",
+        [CallerMemberName] string member = "") =>
+        new(target, path, new SourceRef(file, member));
+}
+
 public sealed class BlockFamily : IFamilyPackage
 {
     public const string DevicesBudgetKey = "devices";
@@ -505,63 +525,226 @@ public sealed class BlockFamily : IFamilyPackage
         return pools;
     }
 
+    public IReadOnlyList<IDeviceNode> CompilePlatformDevices(
+        IReadOnlyList<IDeviceNode> devices,
+        PlatformCompileContext compileCtx,
+        ValidationContext ctx)
+    {
+        ArgumentNullException.ThrowIfNull(devices);
+        ArgumentNullException.ThrowIfNull(compileCtx);
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        var policies = compileCtx.Chosen.Policies;
+        if (policies is null || policies.Count == 0)
+            return devices;
+
+        var bridges = new List<BlockVfsBridge>();
+        foreach (var policy in policies)
+        {
+            if (policy is BlockVfsBridge bridge)
+                bridges.Add(bridge);
+        }
+
+        if (bridges.Count == 0)
+            return devices;
+
+        var indexByName = new Dictionary<string, int>(StringComparer.Ordinal);
+        var ambiguousNames = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < devices.Count; i++)
+        {
+            if (devices[i]?.Name is { Length: > 0 } devName && !indexByName.TryAdd(devName, i))
+                ambiguousNames.Add(devName);
+        }
+
+        var aliasToTarget = new Dictionary<string, string>(StringComparer.Ordinal);
+        var ambiguousAliases = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var e in compileCtx.Aliases)
+        {
+            if (e is null || string.IsNullOrEmpty(e.Name) || e.Target is null)
+                continue;
+            if (!aliasToTarget.TryAdd(e.Name, e.Target))
+                ambiguousAliases.Add(e.Name);
+        }
+
+        var bridgedIndices = new HashSet<int>();
+        var boardVfsCtx = new ValidationContext();
+        var result = devices.ToArray();
+        var fallbackSrc = new SourceRef(compileCtx.BoardSourceFile, nameof(BoardDefinition.Chosen));
+        var pathCmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+        foreach (var bridge in bridges)
+        {
+            compileCtx.MarkPolicyHandled(bridge);
+
+            SourceRef diagSrc;
+            if (bridge.Source is null || string.IsNullOrWhiteSpace(bridge.Source.File))
+            {
+                diagSrc = fallbackSrc;
+            }
+            else
+            {
+                var normalized = EmitterHelpers.NormalizeSourceRef(bridge.Source, compileCtx.SourceRootDirectory);
+                if (compileCtx.IsDerived && !string.Equals(normalized.File, compileCtx.BoardSourceFile, pathCmp))
+                    diagSrc = fallbackSrc;
+                else
+                    diagSrc = normalized;
+            }
+
+            if (string.IsNullOrWhiteSpace(bridge.Target))
+            {
+                boardVfsCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
+                    $"Block VFS bridge target on board '{compileCtx.BoardName}' must not be empty.");
+                continue;
+            }
+
+            string target = bridge.Target;
+            if (ambiguousNames.Contains(target))
+            {
+                boardVfsCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
+                    $"Block VFS bridge target '{target}' is ambiguous (duplicate device name) on board '{compileCtx.BoardName}'.");
+                continue;
+            }
+
+            if (ambiguousAliases.Contains(target))
+            {
+                boardVfsCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
+                    $"Block VFS bridge target '{target}' is ambiguous (duplicate alias) on board '{compileCtx.BoardName}'.");
+                continue;
+            }
+
+            bool hasName = indexByName.TryGetValue(target, out int nameIdx);
+            bool hasAlias = aliasToTarget.TryGetValue(target, out string? aliasTarget);
+            if (hasName && hasAlias && !string.Equals(aliasTarget, devices[nameIdx].Name, StringComparison.Ordinal))
+            {
+                boardVfsCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
+                    $"Block VFS bridge target '{target}' is ambiguous on board '{compileCtx.BoardName}': matches both device '{devices[nameIdx].Name}' and alias '{target}' -> '{aliasTarget}'.");
+                continue;
+            }
+
+            int targetIndex;
+            if (hasName)
+            {
+                targetIndex = nameIdx;
+            }
+            else if (hasAlias)
+            {
+                if (ambiguousNames.Contains(aliasTarget!))
+                {
+                    boardVfsCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
+                        $"Block VFS bridge alias '{target}' resolves to ambiguous device name '{aliasTarget}' on board '{compileCtx.BoardName}'.");
+                    continue;
+                }
+                if (!indexByName.TryGetValue(aliasTarget!, out targetIndex))
+                {
+                    string hint = compileCtx.IsDerived
+                        ? " If this derived board intentionally removes the device, override Chosen to update Policies."
+                        : string.Empty;
+                    boardVfsCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
+                        $"Block VFS bridge target '{target}' was not found on board '{compileCtx.BoardName}'.{hint}");
+                    continue;
+                }
+            }
+            else
+            {
+                string hint = compileCtx.IsDerived
+                    ? " If this derived board intentionally removes the device, override Chosen to update Policies."
+                    : string.Empty;
+                boardVfsCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
+                    $"Block VFS bridge target '{target}' was not found on board '{compileCtx.BoardName}'.{hint}");
+                continue;
+            }
+
+            if (devices[targetIndex] is not BlockNodeBase blockDev)
+            {
+                boardVfsCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
+                    $"Block VFS bridge target '{target}' (device '{devices[targetIndex].Name}', family '{devices[targetIndex].Family.Name}') is not a block device.");
+                continue;
+            }
+
+            if (!bridgedIndices.Add(targetIndex))
+            {
+                boardVfsCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
+                    $"Block device '{blockDev.Name}' is bridged to POSIX VFS more than once.");
+                continue;
+            }
+
+            if (bridge.Path is not null && bridge.Path.Length == 0)
+            {
+                boardVfsCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
+                    $"Block VFS bridge path on '{blockDev.Name}' must not be empty; omit PosixVfs.Block(...) to leave it as raw /dev/typed/{blockDev.Name}.");
+                continue;
+            }
+
+            string resolvedPath = bridge.Path ?? $"/dev/{blockDev.Name}";
+            int errsBefore = boardVfsCtx.Errors.Count;
+            BlockNodeBase.ValidateVfsPath(resolvedPath, blockDev.Name, diagSrc, boardVfsCtx);
+            if (boardVfsCtx.Errors.Count > errsBefore)
+                continue;
+
+            var updated = blockDev.WithCompiledVfsPath(resolvedPath);
+            compileCtx.RecordReplacement(blockDev, updated);
+            result[targetIndex] = updated;
+        }
+
+        foreach (var d in boardVfsCtx.Diagnostics)
+        {
+            if (d.Severity == DiagnosticSeverity.Error)
+                ctx.Error(d.Source, d.Category, d.Description);
+            else
+                ctx.Warning(d.Source, d.Category, d.Description);
+        }
+
+        return result;
+    }
+
     public static bool IsBlockFamily(FamilyRef? f) =>
         f is not null && string.Equals(f.Name, "block", StringComparison.OrdinalIgnoreCase);
 }
 
-public abstract class BlockNodeBase : IDeviceNode, IDmaTransportNode, IValidatedStorageNode
+public abstract record BlockNodeBase : DeviceNode, IBindableDeviceNode, IDmaTransportNode, IValidatedStorageNode
 {
     // Per-segment inode name ceiling matching NuttX default CONFIG_NAME_MAX (32 chars).
     private const int MaxVfsSegmentChars = 31;
     private StorageRequest? bounceStorage;
+    private (DeviceNode Owner, StorageRequest Request)? lastValidatedStorage;
 
     protected BlockNodeBase(
         string name,
-        uint maxHz,
-        TransportMode transport = TransportMode.Dma,
-        uint bounceSectors = 0,
-        string? vfsPath = null,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
+        : base(name, callerFile, callerMember, source)
     {
-        Name = name;
-        MaxHz = maxHz;
-        Transport = transport;
-        BounceSectors = bounceSectors;
-        VfsPath = vfsPath;
-        Source = source ?? new SourceRef(callerFile, callerMember);
     }
 
-    public string Name { get; }
-    public virtual IDeviceNode? Parent => null;
-    public FamilyRef Family => BlockFamily.Ref;
-    public abstract DriverRef Driver { get; }
-    public SourceRef Source { get; }
-    public virtual InitLevel Level => InitLevel.Bus;
-    public abstract IEnumerable<ResourceUse> Resources { get; }
-    public abstract CValue HwConfig { get; }
-    public virtual IEnumerable<StorageRequest> Storage =>
+    public override FamilyRef Family => BlockFamily.Ref;
+    public override IEnumerable<StorageRequest> Storage =>
         BounceStorage is { } s ? [s] : [];
 
-    public uint MaxHz { get; }
-    public TransportMode Transport { get; }
-    public uint BounceSectors { get; }
-    public string? VfsPath { get; }
-    public string EffectiveVfsPath => string.IsNullOrEmpty(VfsPath) ? string.Empty : VfsPath;
+    public uint MaxHz { get; init; } = 50_000_000u;
+    public abstract TransportMode Transport { get; }
+    public uint? BounceSectors { get; init; }
+    protected virtual uint DefaultBounceSectorsForTransport => 0u;
+    public uint EffectiveBounceSectors => BounceSectors ?? DefaultBounceSectorsForTransport;
+
+    internal string? CompiledVfsPath { get; init; }
+    public string EffectiveVfsPath => string.IsNullOrEmpty(CompiledVfsPath) ? string.Empty : CompiledVfsPath;
+
+    internal BlockNodeBase WithCompiledVfsPath(string? vfsPath) =>
+        this with { CompiledVfsPath = vfsPath };
 
     public bool UsesDmaTransport => Transport == TransportMode.Dma;
 
     public uint EffectiveBounceBytes =>
         Transport == TransportMode.Dma &&
-        BounceSectors >= BlockFamily.MinBounceSectors &&
-        BounceSectors <= BlockFamily.MaxBounceSectors
-            ? checked(BounceSectors * BlockFamily.SectorBytes)
+        EffectiveBounceSectors >= BlockFamily.MinBounceSectors &&
+        EffectiveBounceSectors <= BlockFamily.MaxBounceSectors
+            ? checked(EffectiveBounceSectors * BlockFamily.SectorBytes)
             : 0u;
 
     protected virtual IChip? Chip => null;
     protected virtual IReadOnlyList<MemoryWindow> MemoryWindows => Chip?.MemoryWindows ?? [];
-    protected virtual string? BounceMemoryDomain => null;
+    public virtual string? BounceMemoryDomain { get; init; }
     protected virtual uint? TxDmaMasterId => null;
     protected virtual uint? RxDmaMasterId => null;
     protected virtual ushort TxDmaAlignBytes => 4;
@@ -569,15 +752,34 @@ public abstract class BlockNodeBase : IDeviceNode, IDmaTransportNode, IValidated
     protected virtual uint TxDmaMaxStepBytes => 0;
     protected virtual uint RxDmaMaxStepBytes => 0;
 
-    private StorageRequest? lastValidatedStorage;
-
-    private StorageRequest? BounceStorage =>
-        EffectiveBounceBytes > 0u
-            ? (bounceStorage ??= new StorageRequest($"{Name}_bounce", EffectiveBounceBytes, BlockFamily.BouncePoolAlignBytes, BounceMemoryDomain))
-            : null;
+    private StorageRequest? BounceStorage
+    {
+        get
+        {
+            uint bytes = EffectiveBounceBytes;
+            if (bytes == 0u)
+                return null;
+            return StorageRequest.GetOrRebuild(
+                ref bounceStorage,
+                $"{Name}_bounce",
+                bytes,
+                BlockFamily.BouncePoolAlignBytes,
+                BounceMemoryDomain);
+        }
+    }
 
     public bool IsStorageValidated(StorageRequest request) =>
-        ReferenceEquals(request, lastValidatedStorage);
+        lastValidatedStorage is { } s && ReferenceEquals(s.Owner, this) && ReferenceEquals(s.Request, request);
+
+    public virtual IDeviceNode Bind(NodeBindContext ctx)
+    {
+        var clone = ctx.IsRemapOnly ? this with { } : this with { CompiledVfsPath = null };
+        if (!ctx.IsRemapOnly)
+            clone.lastValidatedStorage = null;
+        return clone;
+    }
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
     public FamilyDmaCaps DmaCaps
     {
@@ -597,7 +799,7 @@ public abstract class BlockNodeBase : IDeviceNode, IDmaTransportNode, IValidated
         }
     }
 
-    public CValue FamilyConfig => new CStruct(
+    public override CValue FamilyConfig => new CStruct(
         BlockFamily.Ref.FamilyConfigType,
         [
             new CField("vfs_path", new CStr(EffectiveVfsPath)),
@@ -607,7 +809,7 @@ public abstract class BlockNodeBase : IDeviceNode, IDmaTransportNode, IValidated
             new CField("dma", DmaCaps.ToCStruct())
         ]);
 
-    public virtual void Validate(ValidationContext ctx)
+    public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
         lastValidatedStorage = null;
@@ -620,7 +822,7 @@ public abstract class BlockNodeBase : IDeviceNode, IDmaTransportNode, IValidated
                 $"Block device '{Name}' MaxHz must be greater than 0.");
         }
 
-        ValidateVfsPath(VfsPath, ctx);
+        ValidateVfsPath(CompiledVfsPath, Name, Source, ctx);
 
         if (!Enum.IsDefined(Transport))
         {
@@ -635,13 +837,14 @@ public abstract class BlockNodeBase : IDeviceNode, IDmaTransportNode, IValidated
                 $"Block device '{Name}' requests TransportMode.{Transport}, which is not supported by driver '{Driver.Symbol}' (Supports{Transport}=false).");
         }
 
+        uint effectiveBounceSectors = EffectiveBounceSectors;
         if (Transport == TransportMode.Dma)
         {
-            if (BounceSectors != 0u &&
-                (BounceSectors < BlockFamily.MinBounceSectors || BounceSectors > BlockFamily.MaxBounceSectors))
+            if (effectiveBounceSectors != 0u &&
+                (effectiveBounceSectors < BlockFamily.MinBounceSectors || effectiveBounceSectors > BlockFamily.MaxBounceSectors))
             {
                 ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                    $"Block device '{Name}' BounceSectors ({BounceSectors}) in DMA mode must be 0 or within {BlockFamily.MinBounceSectors}..{BlockFamily.MaxBounceSectors} sectors.");
+                    $"Block device '{Name}' BounceSectors ({effectiveBounceSectors}) in DMA mode must be 0 or within {BlockFamily.MinBounceSectors}..{BlockFamily.MaxBounceSectors} sectors.");
             }
 
             if (TxDmaMaxStepBytes > 0u && TxDmaMaxStepBytes < BlockFamily.SectorBytes)
@@ -672,7 +875,7 @@ public abstract class BlockNodeBase : IDeviceNode, IDmaTransportNode, IValidated
                 {
                     ulong mask = (1UL << (int)txMid) | (1UL << (int)rxMid);
                     string masterDesc = txMid == rxMid ? $"DMA master ID {txMid}" : $"DMA master mask 0x{mask:X}";
-                    lastValidatedStorage = BounceStorage;
+                    lastValidatedStorage = BounceStorage is { } req ? (this, req) : null;
                     FamilyDmaValidation.ValidateBufferPoolReachability(
                         ctx, Source, devLabel, "bounce", Chip, MemoryWindows, BounceMemoryDomain, mask, masterDesc, EffectiveBounceBytes);
                 }
@@ -680,10 +883,10 @@ public abstract class BlockNodeBase : IDeviceNode, IDmaTransportNode, IValidated
         }
         else
         {
-            if (BounceSectors != 0u)
+            if (effectiveBounceSectors != 0u)
             {
                 ctx.Error(Source, "OSCFG_DMA_DOMAIN",
-                    $"Block device '{Name}' uses TransportMode.{Transport} and must have BounceSectors=0 (got {BounceSectors}).");
+                    $"Block device '{Name}' uses TransportMode.{Transport} and must have BounceSectors=0 (got {effectiveBounceSectors}).");
             }
 
             if (TxDmaMasterId is not null || RxDmaMasterId is not null)
@@ -700,37 +903,37 @@ public abstract class BlockNodeBase : IDeviceNode, IDmaTransportNode, IValidated
     /// no '.' or '..' traversal segments) plus safe ASCII device-name characters [A-Za-z0-9._-] and NuttX
     /// per-inode component length <= 31 (default CONFIG_NAME_MAX = 32).
     /// </summary>
-    private void ValidateVfsPath(string? vfsPath, ValidationContext ctx)
+    internal static void ValidateVfsPath(string? vfsPath, string deviceName, SourceRef source, ValidationContext ctx)
     {
         if (string.IsNullOrEmpty(vfsPath))
             return;
 
         if (!vfsPath.StartsWith("/dev/", StringComparison.Ordinal))
         {
-            ctx.Error(Source, "OSCFG_TOPOLOGY",
-                $"Block VFS path '{vfsPath}' on '{Name}' must start with '/dev/'.");
+            ctx.Error(source, "OSCFG_TOPOLOGY",
+                $"Block VFS path '{vfsPath}' on '{deviceName}' must start with '/dev/'.");
             return;
         }
 
         if (vfsPath.Length == "/dev/".Length)
         {
-            ctx.Error(Source, "OSCFG_TOPOLOGY",
-                $"Block VFS path '{vfsPath}' on '{Name}' must specify a non-empty path after '/dev/'.");
+            ctx.Error(source, "OSCFG_TOPOLOGY",
+                $"Block VFS path '{vfsPath}' on '{deviceName}' must specify a non-empty path after '/dev/'.");
             return;
         }
 
         if (string.Equals(vfsPath, "/dev/typed", StringComparison.Ordinal) ||
             vfsPath.StartsWith("/dev/typed/", StringComparison.Ordinal))
         {
-            ctx.Error(Source, "OSCFG_TOPOLOGY",
-                $"Block VFS path '{vfsPath}' on '{Name}' must not reside under reserved '/dev/typed' namespace.");
+            ctx.Error(source, "OSCFG_TOPOLOGY",
+                $"Block VFS path '{vfsPath}' on '{deviceName}' must not reside under reserved '/dev/typed' namespace.");
             return;
         }
 
         if (vfsPath.EndsWith('/'))
         {
-            ctx.Error(Source, "OSCFG_TOPOLOGY",
-                $"Block VFS path '{vfsPath}' on '{Name}' must not end with '/'.");
+            ctx.Error(source, "OSCFG_TOPOLOGY",
+                $"Block VFS path '{vfsPath}' on '{deviceName}' must not end with '/'.");
             return;
         }
 
@@ -739,44 +942,44 @@ public abstract class BlockNodeBase : IDeviceNode, IDmaTransportNode, IValidated
         {
             if (seg.Length == 0)
             {
-                ctx.Error(Source, "OSCFG_TOPOLOGY",
-                    $"Block VFS path '{vfsPath}' on '{Name}' must not contain empty '//' path segments.");
+                ctx.Error(source, "OSCFG_TOPOLOGY",
+                    $"Block VFS path '{vfsPath}' on '{deviceName}' must not contain empty '//' path segments.");
                 return;
             }
 
             if (seg is "." or "..")
             {
-                ctx.Error(Source, "OSCFG_TOPOLOGY",
-                    $"Block VFS path '{vfsPath}' on '{Name}' must not contain '.' or '..' segments.");
+                ctx.Error(source, "OSCFG_TOPOLOGY",
+                    $"Block VFS path '{vfsPath}' on '{deviceName}' must not contain '.' or '..' segments.");
                 return;
             }
 
             if (seg.Length > MaxVfsSegmentChars)
             {
-                ctx.Error(Source, "OSCFG_TOPOLOGY",
-                    $"Block VFS path segment '{seg}' on '{Name}' ({seg.Length} chars) exceeds NuttX per-inode component limit ({MaxVfsSegmentChars} chars).");
+                ctx.Error(source, "OSCFG_TOPOLOGY",
+                    $"Block VFS path segment '{seg}' on '{deviceName}' ({seg.Length} chars) exceeds NuttX per-inode component limit ({MaxVfsSegmentChars} chars).");
                 return;
             }
 
             if (!seg.All(static c => char.IsAsciiLetterOrDigit(c) || c is '_' or '.' or '-'))
             {
-                ctx.Error(Source, "OSCFG_TOPOLOGY",
-                    $"Block VFS path '{vfsPath}' on '{Name}' contains invalid character(s) in segment '{seg}'; only [A-Za-z0-9_.-] are permitted.");
+                ctx.Error(source, "OSCFG_TOPOLOGY",
+                    $"Block VFS path '{vfsPath}' on '{deviceName}' contains invalid character(s) in segment '{seg}'; only [A-Za-z0-9_.-] are permitted.");
                 return;
             }
         }
 
-        ctx.Claim(new ResourceKey("vfs-path", vfsPath), Source, Name, "OSCFG_TOPOLOGY");
+        ctx.Claim(new ResourceKey("vfs-path", vfsPath), source, deviceName, "OSCFG_TOPOLOGY");
         for (int i = 1; i < segments.Length; i++)
         {
             string prefix = "/dev/" + string.Join('/', segments[..i]);
-            ctx.CheckConsistentValue(new ResourceKey("vfs-inode-kind", prefix), "dir", Source, Name, "OSCFG_TOPOLOGY");
+            ctx.CheckConsistentValue(new ResourceKey("vfs-inode-kind", prefix), "dir", source, deviceName, "OSCFG_TOPOLOGY");
         }
-        ctx.CheckConsistentValue(new ResourceKey("vfs-inode-kind", vfsPath), "block", Source, Name, "OSCFG_TOPOLOGY");
+        ctx.CheckConsistentValue(new ResourceKey("vfs-inode-kind", vfsPath), "block", source, deviceName, "OSCFG_TOPOLOGY");
     }
 }
 
-public abstract class SdmmcSlotNodeBase : BlockNodeBase, IExtraConfigNode
+public abstract record SdmmcSlotNodeBase : BlockNodeBase, IExtraConfigNode
 {
     public const uint MaxSd3v3HighSpeedHz = 50_000_000u;
     public const uint MaxEmmc3v3HighSpeedHz = 52_000_000u;
@@ -787,37 +990,22 @@ public abstract class SdmmcSlotNodeBase : BlockNodeBase, IExtraConfigNode
 
     protected SdmmcSlotNodeBase(
         string name,
-        uint maxHz,
-        SdmmcBusWidth busWidth = SdmmcBusWidth.Width4Bit,
-        SdmmcMediaPolicy media = SdmmcMediaPolicy.Auto,
-        bool removable = true,
-        bool supports1v8Signaling = false,
-        TransportMode transport = TransportMode.Dma,
-        uint? bounceSectors = null,
-        string? vfsPath = null,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
-        : base(
-            name,
-            maxHz,
-            transport,
-            bounceSectors ?? (transport == TransportMode.Dma ? BlockFamily.DefaultBounceSectors : 0u),
-            vfsPath,
-            source,
-            callerFile,
-            callerMember)
+        : base(name, source, callerFile, callerMember)
     {
-        BusWidth = busWidth;
-        Media = media;
-        Removable = removable;
-        Supports1v8Signaling = supports1v8Signaling;
     }
 
-    public SdmmcBusWidth BusWidth { get; }
-    public SdmmcMediaPolicy Media { get; }
-    public bool Removable { get; }
-    public bool Supports1v8Signaling { get; }
+    public abstract SdmmcBusWidth BusWidth { get; }
+    public SdmmcMediaPolicy Media { get; init; } = SdmmcMediaPolicy.Auto;
+    public bool Removable { get; init; } = true;
+    public bool Supports1v8Signaling { get; init; } = false;
+
+    protected override uint DefaultBounceSectorsForTransport =>
+        Transport == TransportMode.Dma ? BlockFamily.DefaultBounceSectors : 0u;
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
     protected abstract uint? IdmaMasterId { get; }
 

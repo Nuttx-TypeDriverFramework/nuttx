@@ -74,9 +74,20 @@ public static class PlatformDtbWriter
         foreach (var d in sortedDevices)
             devicesByName.Add(d.Name, d);
 
+        var seenRawAliases = new HashSet<string>(StringComparer.Ordinal);
         var seenAliasProps = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var (alias, target) in platform.Aliases.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+        var validatedAliases = new List<AliasEntry>(platform.Aliases.Count);
+        foreach (var entry in platform.Aliases)
         {
+            if (entry is null)
+            {
+                throw new InvalidDataException(
+                    $"{aliasSrc.File}:{aliasSrc.Member} OSCFG_TOPOLOGY: Alias entry on board '{platform.BoardName}' must not be null.");
+            }
+
+            string alias = entry.Name;
+            string target = entry.Target;
+
             if (string.IsNullOrEmpty(alias) ||
                 alias.Contains('/') ||
                 alias.Contains('\0') ||
@@ -84,6 +95,12 @@ public static class PlatformDtbWriter
             {
                 throw new InvalidDataException(
                     $"{aliasSrc.File}:{aliasSrc.Member} OSCFG_TOPOLOGY: Alias name '{alias}' on board '{platform.BoardName}' must be non-empty printable ASCII without whitespace or '/'.");
+            }
+
+            if (!seenRawAliases.Add(alias))
+            {
+                throw new InvalidDataException(
+                    $"{aliasSrc.File}:{aliasSrc.Member} OSCFG_TOPOLOGY: Duplicate alias '{alias}' on board '{platform.BoardName}'.");
             }
 
             string sanitizedAlias = SanitizePropertyName(alias);
@@ -98,7 +115,11 @@ public static class PlatformDtbWriter
 
             if (!devicesByName.ContainsKey(target))
                 throw new InvalidDataException($"{aliasSrc.File}:{aliasSrc.Member} OSCFG_TOPOLOGY: Alias '{alias}' points to missing device '{target}' on board '{platform.BoardName}'.");
+
+            validatedAliases.Add(entry);
         }
+
+        validatedAliases.Sort((a, b) => StringComparer.Ordinal.Compare(a.Name, b.Name));
 
         IDeviceNode? consoleDevice = null;
         if (!string.IsNullOrWhiteSpace(platform.Chosen.Console))
@@ -164,8 +185,8 @@ public static class PlatformDtbWriter
         dtb.EndNode();
 
         dtb.BeginNode("aliases");
-        foreach (var (alias, target) in platform.Aliases.OrderBy(kv => kv.Key, StringComparer.Ordinal))
-            dtb.PropertyString(alias, target);
+        foreach (var entry in validatedAliases)
+            dtb.PropertyString(entry.Name, entry.Target);
         dtb.EndNode();
 
         dtb.BeginNode("providers");

@@ -29,6 +29,34 @@ public enum GpioLevel : uint
     Active = 1
 }
 
+// Deliberately a reference type (`sealed record`, NOT `record struct`) per T14 / ECMA-334 §12.8.17.2.4:
+// on `GpioIrq? irq = null`, `irq: new()` yields non-null `new GpioIrq(0)` and `irq: new(20)` yields
+// non-null `new GpioIrq(20)` (a `Nullable<struct>` would silently evaluate `new()` to `null`!).
+public sealed record GpioIrq(uint DebounceMs = 0);
+
+public abstract record GpioMode
+{
+    private GpioMode() { }
+
+    public sealed record OutputMode(
+        bool InitialActive = false,
+        GpioDrive Drive = GpioDrive.PushPull,
+        GpioPull Pull = GpioPull.None) : GpioMode;
+
+    public sealed record InputMode(
+        GpioPull Pull = GpioPull.None,
+        GpioIrq? Irq = null) : GpioMode;
+
+    public static GpioMode Output(bool initialActive = false, GpioPull pull = GpioPull.None) =>
+        new OutputMode(initialActive, GpioDrive.PushPull, pull);
+
+    public static GpioMode OpenDrain(bool initialActive = false, GpioPull pull = GpioPull.None) =>
+        new OutputMode(initialActive, GpioDrive.OpenDrain, pull);
+
+    public static GpioMode Input(GpioPull pull = GpioPull.None, GpioIrq? irq = null) =>
+        new InputMode(pull, irq);
+}
+
 public interface IGpioNode : IDeviceNode
 {
     GpioDirection Direction { get; }
@@ -281,51 +309,31 @@ public sealed class GpioFamily : IFamilyPackage
     };
 }
 
-public abstract class GpioNodeBase : IGpioNode
+public abstract record GpioNodeBase : DeviceNode, IGpioNode, IBindableDeviceNode
 {
     protected GpioNodeBase(
         string name,
-        GpioDirection direction,
-        GpioDrive drive = GpioDrive.PushPull,
-        GpioPull pull = GpioPull.None,
-        GpioLevel initialLevel = GpioLevel.Inactive,
-        bool activeLow = false,
-        bool enableIrq = false,
-        uint debounceMs = 0,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
+        : base(name, callerFile, callerMember, source)
     {
-        Name = name;
-        Direction = direction;
-        Drive = drive;
-        Pull = pull;
-        InitialLevel = initialLevel;
-        ActiveLow = activeLow;
-        EnableIrq = enableIrq;
-        DebounceMs = debounceMs;
-        Source = source ?? new SourceRef(
-            string.IsNullOrWhiteSpace(callerFile) ? "board.cs" : callerFile,
-            string.IsNullOrWhiteSpace(callerMember) ? name : callerMember);
     }
 
-    public string Name { get; }
-    public virtual IDeviceNode? Parent => null;
-    public FamilyRef Family => GpioFamily.Ref;
-    public abstract DriverRef Driver { get; }
-    public SourceRef Source { get; }
-    public virtual InitLevel Level => InitLevel.SocInfra;
-    public abstract IEnumerable<ResourceUse> Resources { get; }
-    public abstract CValue HwConfig { get; }
-    public virtual IEnumerable<StorageRequest> Storage => [];
+    public override FamilyRef Family => GpioFamily.Ref;
+    public override InitLevel Level => InitLevel.SocInfra;
 
-    public GpioDirection Direction { get; }
-    public GpioDrive Drive { get; }
-    public GpioPull Pull { get; }
-    public GpioLevel InitialLevel { get; }
-    public bool ActiveLow { get; }
-    public bool EnableIrq { get; }
-    public uint DebounceMs { get; }
+    public abstract GpioDirection Direction { get; }
+    public abstract GpioDrive Drive { get; }
+    public abstract GpioPull Pull { get; }
+    public abstract GpioLevel InitialLevel { get; }
+    public abstract bool ActiveLow { get; }
+    public abstract bool EnableIrq { get; }
+    public abstract uint DebounceMs { get; }
+
+    public virtual IDeviceNode Bind(NodeBindContext ctx) => this with { };
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
     public uint EffectiveCaps
     {
@@ -343,7 +351,7 @@ public abstract class GpioNodeBase : IGpioNode
     public bool InitialPhysicalHigh =>
         (InitialLevel == GpioLevel.Active) ^ ActiveLow;
 
-    public CValue FamilyConfig => new CStruct(
+    public override CValue FamilyConfig => new CStruct(
         GpioFamily.Ref.FamilyConfigType,
         [
             new CField("caps", new CInt(EffectiveCaps, CIntKind.U32)),
@@ -355,7 +363,7 @@ public abstract class GpioNodeBase : IGpioNode
             new CField("active_low", new CBool(ActiveLow))
         ]);
 
-    public virtual void Validate(ValidationContext ctx)
+    public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
 

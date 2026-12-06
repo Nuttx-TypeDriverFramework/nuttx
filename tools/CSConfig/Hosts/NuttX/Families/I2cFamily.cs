@@ -18,6 +18,10 @@ public interface II2cBus : IDeviceNode
     void ValidateSlave(ushort addr, uint maxHz, SourceRef owner, ValidationContext ctx);
 }
 
+public interface II2cDeviceNode : IDeviceNode
+{
+}
+
 public sealed class I2cFamily : IFamilyPackage
 {
     public const string DevicesBudgetKey = "devices";
@@ -230,43 +234,28 @@ public sealed class I2cFamily : IFamilyPackage
         f is not null && string.Equals(f.Name, "i2c", StringComparison.OrdinalIgnoreCase);
 }
 
-public abstract class I2cBusNodeBase : II2cBus, IDmaTransportNode
+public abstract record I2cBusNodeBase : DeviceNode, II2cBus, IBindableDeviceNode, IDmaTransportNode
 {
     protected I2cBusNodeBase(
         string name,
-        uint speedHz = I2cFamily.StandardModeMaxHz,
-        TransportMode transport = TransportMode.Irq,
-        uint maxSessions = 8,
-        bool autoRecover = true,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
+        : base(name, callerFile, callerMember, source)
     {
-        Name = name;
-        SpeedHz = speedHz;
-        Transport = transport;
-        MaxSessions = maxSessions;
-        AutoRecover = autoRecover;
-        Source = source ?? new SourceRef(
-            string.IsNullOrWhiteSpace(callerFile) ? "board.cs" : callerFile,
-            string.IsNullOrWhiteSpace(callerMember) ? name : callerMember);
     }
 
-    public string Name { get; }
-    public virtual IDeviceNode? Parent => null;
-    public FamilyRef Family => I2cFamily.Ref;
-    public abstract DriverRef Driver { get; }
-    public SourceRef Source { get; }
-    public virtual InitLevel Level => InitLevel.Bus;
-    public abstract IEnumerable<ResourceUse> Resources { get; }
-    public abstract CValue HwConfig { get; }
-    public virtual IEnumerable<StorageRequest> Storage => [];
+    public override FamilyRef Family => I2cFamily.Ref;
 
-    public uint SpeedHz { get; }
-    public TransportMode Transport { get; }
-    public uint MaxSessions { get; }
-    public bool AutoRecover { get; }
+    public uint SpeedHz { get; init; } = I2cFamily.StandardModeMaxHz;
+    public abstract TransportMode Transport { get; }
+    public uint MaxSessions { get; init; } = 8u;
+    public bool AutoRecover { get; init; } = true;
     public bool UsesDmaTransport => Transport == TransportMode.Dma;
+
+    public virtual IDeviceNode Bind(NodeBindContext ctx) => this with { };
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
     protected virtual IChip? Chip => null;
     protected virtual IReadOnlyList<MemoryWindow> MemoryWindows => Chip?.MemoryWindows ?? [];
@@ -295,7 +284,7 @@ public abstract class I2cBusNodeBase : II2cBus, IDmaTransportNode
         }
     }
 
-    public CValue FamilyConfig => new CStruct(
+    public override CValue FamilyConfig => new CStruct(
         I2cFamily.Ref.FamilyConfigType,
         [
             new CField("speed_hz", new CInt(SpeedHz, CIntKind.U32)),
@@ -336,7 +325,7 @@ public abstract class I2cBusNodeBase : II2cBus, IDmaTransportNode
         }
     }
 
-    public virtual void Validate(ValidationContext ctx)
+    public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
         FamilyDmaValidation.ValidateStandaloneDeviceName(ctx, Source, Name);

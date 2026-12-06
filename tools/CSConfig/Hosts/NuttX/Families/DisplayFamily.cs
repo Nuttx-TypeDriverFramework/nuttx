@@ -143,7 +143,7 @@ public interface IDisplayNode : IDeviceNode
     DisplayPixelFormat DefaultFormat { get; }
     bool UsesHardwareScanout { get; }
     DisplayBacklight Backlight { get; }
-    IGpioNode? ResetGpio { get; }
+    IGpioNode? ResetPin { get; }
     uint DefaultBrightnessPpm { get; }
     uint DefaultBackgroundRgb888 { get; }
     ushort ResetPulseMs { get; }
@@ -229,16 +229,16 @@ public sealed class DisplayFamily : IFamilyPackage
         if (node is not IDisplayNode disp)
             return null;
 
-        string bl = disp.Backlight.Kind switch
+        string bl = disp.Backlight?.Kind switch
         {
-            DisplayBacklightKind.Pwm => $"PWM:{disp.Backlight.PwmChannel!.Name}",
-            DisplayBacklightKind.Gpio => $"GPIO:{disp.Backlight.GpioPin!.Name}",
+            DisplayBacklightKind.Pwm when disp.Backlight.PwmChannel is not null => $"PWM:{disp.Backlight.PwmChannel.Name}",
+            DisplayBacklightKind.Gpio when disp.Backlight.GpioPin is not null => $"GPIO:{disp.Backlight.GpioPin.Name}",
             _ => "no-bl"
         };
         string pclk = disp.PixelClockHz > 0u
             ? string.Create(CultureInfo.InvariantCulture, $" @ {disp.PixelClockHz / 1_000_000.0:F2} MHz")
             : string.Empty;
-        string rst = disp.ResetGpio is not null ? $", rst:{disp.ResetGpio.Name}" : string.Empty;
+        string rst = disp.ResetPin is not null ? $", rst:{disp.ResetPin.Name}" : string.Empty;
         return string.Create(
             CultureInfo.InvariantCulture,
             $"{disp.Width}x{disp.Height} {disp.DefaultFormat}{pclk}, {bl}{rst}");
@@ -498,77 +498,78 @@ public sealed class DisplayFamily : IFamilyPackage
         f is not null && string.Equals(f.Name, "display", StringComparison.OrdinalIgnoreCase);
 }
 
-public abstract class DisplayNodeBase : IDisplayNode, IDmaTransportNode
+public abstract record DisplayNodeBase : DeviceNode, IDisplayNode, IBindableDeviceNode, IDmaTransportNode
 {
     protected DisplayNodeBase(
         string name,
-        IDeviceNode? parent,
-        ushort width,
-        ushort height,
-        uint pixelClockHz = 0u,
-        DisplayPixelFormat defaultFormat = DisplayPixelFormat.Rgb888,
-        bool usesHardwareScanout = true,
-        DisplayBacklight? backlight = null,
-        IGpioNode? resetGpio = null,
-        uint defaultBrightnessPpm = DisplayFamily.DefaultBrightnessPpm,
-        uint defaultBackgroundRgb888 = 0x000000u,
-        ushort resetPulseMs = 10,
-        ushort resetSettleMs = 120,
-        byte powerOnBlankFrames = 2,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
+        : base(name, callerFile, callerMember, source)
     {
-        Name = name;
-        Parent = parent;
-        Width = width;
-        Height = height;
-        PixelClockHz = pixelClockHz;
-        DefaultFormat = defaultFormat;
-        UsesHardwareScanout = usesHardwareScanout;
-        Backlight = backlight ?? DisplayBacklight.None;
-        ResetGpio = resetGpio;
-        DefaultBrightnessPpm = defaultBrightnessPpm;
-        DefaultBackgroundRgb888 = defaultBackgroundRgb888;
-        ResetPulseMs = resetPulseMs;
-        ResetSettleMs = resetSettleMs;
-        PowerOnBlankFrames = powerOnBlankFrames;
-        Source = source ?? new SourceRef(
-            string.IsNullOrWhiteSpace(callerFile) ? "board.cs" : callerFile,
-            string.IsNullOrWhiteSpace(callerMember) ? name : callerMember);
     }
 
-    public string Name { get; }
-    public IDeviceNode? Parent { get; }
-    public FamilyRef Family => DisplayFamily.Ref;
-    public abstract DriverRef Driver { get; }
-    public SourceRef Source { get; }
-    public virtual InitLevel Level => InitLevel.Bus;
+    public IDeviceNode? Parent { get; init; }
+    protected override IDeviceNode? ParentNode => Parent;
+    public override FamilyRef Family => DisplayFamily.Ref;
 
-    public ushort Width { get; }
-    public ushort Height { get; }
-    public virtual uint PixelClockHz { get; }
-    public DisplayPixelFormat DefaultFormat { get; }
-    public bool UsesHardwareScanout { get; }
-    public DisplayBacklight Backlight { get; }
-    public IGpioNode? ResetGpio { get; }
-    public uint DefaultBrightnessPpm { get; }
-    public uint DefaultBackgroundRgb888 { get; }
-    public ushort ResetPulseMs { get; }
-    public ushort ResetSettleMs { get; }
-    public byte PowerOnBlankFrames { get; }
+    public virtual ushort Width { get; init; }
+    public virtual ushort Height { get; init; }
+    public virtual uint PixelClockHz { get; init; }
+    public virtual DisplayPixelFormat DefaultFormat { get; init; } = DisplayPixelFormat.Rgb888;
+    public virtual bool UsesHardwareScanout { get; init; } = true;
+    public DisplayBacklight Backlight { get; init; } = DisplayBacklight.None;
+    public IGpioNode? ResetPin { get; init; }
+    public uint DefaultBrightnessPpm { get; init; } = DisplayFamily.DefaultBrightnessPpm;
+    public uint DefaultBackgroundRgb888 { get; init; } = 0x000000u;
+    public virtual ushort ResetPulseMs { get; init; } = 10;
+    public virtual ushort ResetSettleMs { get; init; } = 120;
+    public virtual byte PowerOnBlankFrames { get; init; } = 2;
 
     public virtual bool UsesDmaTransport => UsesHardwareScanout;
 
-    public abstract IEnumerable<ResourceUse> Resources { get; }
-    public abstract CValue HwConfig { get; }
-    public virtual IEnumerable<StorageRequest> Storage => [];
+    public virtual IEnumerable<IDeviceNode> DeclaredReferences
+    {
+        get
+        {
+            if (ResetPin is not null)
+                yield return ResetPin;
+            if (Backlight?.Device is { } blDev)
+                yield return blDev;
+        }
+    }
 
-    public virtual CValue FamilyConfig => new CStruct(
+    protected static DisplayBacklight RemapBacklight(DisplayBacklight? backlight, NodeBindContext ctx)
+    {
+        if (backlight is null)
+            return DisplayBacklight.None;
+
+        return backlight.Kind switch
+        {
+            DisplayBacklightKind.Pwm when backlight.PwmChannel is { } pwm => DisplayBacklight.Pwm(ctx.Resolve(pwm)),
+            DisplayBacklightKind.Gpio when backlight.GpioPin is { } gpio => DisplayBacklight.Gpio(ctx.Resolve(gpio)),
+            _ => backlight
+        };
+    }
+
+    public virtual IDeviceNode Bind(NodeBindContext ctx)
+    {
+        var effectiveParent = ctx.AssignedParent ?? ctx.ResolveOrNull(Parent);
+        return this with
+        {
+            Parent = effectiveParent,
+            ResetPin = ctx.ResolveOrNull(ResetPin),
+            Backlight = RemapBacklight(Backlight, ctx)
+        };
+    }
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
+
+    public override CValue FamilyConfig => new CStruct(
         DisplayFamily.Ref.FamilyConfigType,
         [
-            new CField("reset_gpio_dev", ResetGpio is not null ? new CRefNode(ResetGpio) : CNull.Value),
-            new CField("backlight_dev", Backlight.Device is { } blDev ? new CRefNode(blDev) : CNull.Value),
+            new CField("reset_gpio_dev", ResetPin is not null ? new CRefNode(ResetPin) : CNull.Value),
+            new CField("backlight_dev", Backlight?.Device is { } blDev ? new CRefNode(blDev) : CNull.Value),
             new CField("default_brightness_ppm", new CInt(DefaultBrightnessPpm, CIntKind.U32)),
             new CField("default_bg_rgb888", new CInt(DefaultBackgroundRgb888 & 0x00FFFFFFu, CIntKind.Hex32)),
             new CField("reset_pulse_ms", new CInt(ResetPulseMs, CIntKind.U16)),
@@ -576,7 +577,7 @@ public abstract class DisplayNodeBase : IDisplayNode, IDmaTransportNode
             new CField("power_on_blank_frames", new CInt(PowerOnBlankFrames, CIntKind.U8))
         ]);
 
-    public virtual void Validate(ValidationContext ctx)
+    public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
 

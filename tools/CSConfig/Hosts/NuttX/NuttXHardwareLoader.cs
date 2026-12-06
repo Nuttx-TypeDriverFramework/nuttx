@@ -191,10 +191,10 @@ public sealed class NuttXHardwareLoader : IHardwareLoader
                 ? null
                 : new HashSet<string>(optionalAliases.Select(static o => o.Alias), StringComparer.Ordinal);
             var list = new List<HardwareAliasSummary>();
-            foreach (var (alias, target) in p.Aliases.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+            foreach (var (alias, target) in p.Aliases.Pairs.OrderBy(kv => kv.Key, StringComparer.Ordinal))
             {
                 string family = deviceMap.TryGetValue(target, out var dev) ? dev.Family.Name : "";
-                bool isOptional = optionalSet is not null && optionalSet.Contains(alias);
+                bool isOptional = p.Aliases.IsOptional(alias) || (optionalSet is not null && optionalSet.Contains(alias));
                 list.Add(new HardwareAliasSummary(alias, family, target, IsOptional: isOptional));
             }
             if (optionalAliases != null)

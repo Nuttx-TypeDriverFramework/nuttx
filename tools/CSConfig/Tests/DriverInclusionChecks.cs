@@ -150,7 +150,7 @@ foreach (var (sym, expectedSource) in new (string, string)[]
           !headerB.Contains("CONFIG_OS_DMA", StringComparison.Ordinal),
         "Scenario B: config.h must define UART + reserved SPI + W25QXX and omit OS_DMA");
 
-    // Verify exact driver private pool sizing: real Stm32H7UartNode emits priv pool [1u],
+    // Verify exact driver private pool sizing: real Uart emits priv pool [1u],
     // while synthetic mock DriverRefs with PrivStateType == null emit 0u/0u/0u.
     byte[] fpB = FirmwareFingerprintEmitter.ComputeBytes(profileB);
     byte[] dtbB = PlatformDtbWriter.Write(profileB.MainPlatform, fpB);
@@ -364,7 +364,7 @@ internal static class TestSpiAndMtdRefs
 internal abstract class TestH723BoardBase : BoardDefinition
 {
     protected static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    protected static readonly Stm32H7ClockPlanAdapter ClockPlan = Stm32H7Clock.From(new H723ClockPlan
+    protected static readonly H723ClockPlan ClockPlan = new()
     {
         HseCrystalHz = 8_000_000,
         Pll1Source = Pll1ClockSource.HseCrystal,
@@ -378,7 +378,7 @@ internal abstract class TestH723BoardBase : BoardDefinition
         Apb2Divider = 2,
         Apb3Divider = 2,
         Apb4Divider = 2
-    });
+    };
 
     public override string Name => "ics-stm32h723zg";
     public override IChip Chip => H723;
@@ -389,14 +389,14 @@ internal sealed class UartOnlyBoard : TestH723BoardBase
 {
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create(
-            "uart0", H723, ClockPlan, H723.USART1, tx: H723.PA9, rx: H723.PA10,
-            line: UartFamily.Line(115200), rxMode: UartRx.Raw(),
-            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,
-            rxDma: H723.DMA1.Stream0, txDma: H723.DMA1.Stream1),
+        new Uart("uart0", H723.USART1)
+        {
+            Tx = H723.PA9, Rx = H723.PA10,
+            RxIo = Io.Dma(H723.DMA1.Stream0), TxIo = Io.Dma(H723.DMA1.Stream1)
+        },
     ];
 
-    public override Aliases Aliases => new() { ["debug"] = "uart0" };
+    public override Aliases Aliases => [Alias.Required("debug", "uart0")];
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
@@ -408,13 +408,10 @@ internal sealed class UartPlusReservedSpiW25qBoard : TestH723BoardBase
 {
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create(
-            "uart0", H723, ClockPlan, H723.USART1, tx: H723.PA9, rx: H723.PA10,
-            line: UartFamily.Line(115200), rxMode: UartRx.Raw(),
-            txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq),
+        new Uart("uart0", H723.USART1) { Tx = H723.PA9, Rx = H723.PA10 },
     ];
 
-    public override Aliases Aliases => new() { ["debug"] = "uart0" };
+    public override Aliases Aliases => [Alias.Required("debug", "uart0")];
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
@@ -439,7 +436,7 @@ internal sealed class EmptyPeripheralsBoard : TestH723BoardBase
 
 internal sealed class RealSdmmcBoard(TransportMode transport) : TestH723BoardBase
 {
-    private static readonly Stm32H7ClockPlanAdapter SdmmcClockPlan = Stm32H7Clock.From(new H723ClockPlan
+    private static readonly H723ClockPlan SdmmcClockPlan = new()
     {
         HseCrystalHz = 8_000_000,
         Pll1Source = Pll1ClockSource.HseCrystal,
@@ -457,25 +454,31 @@ internal sealed class RealSdmmcBoard(TransportMode transport) : TestH723BoardBas
         Apb2Divider = 2,
         Apb3Divider = 2,
         Apb4Divider = 2
-    });
+    };
 
     public override IClockPlan Clock => SdmmcClockPlan;
 
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Sdmmc.Create4Bit(
-            "sd0", H723, SdmmcClockPlan, H723.SDMMC2,
-            ck: H723.PD6, cmd: H723.PA0,
-            d0: H723.PB14, d1: H723.PB15, d2: H723.PG11, d3: H723.PG12,
-            cd: H723.PD12, cdActiveLow: true,
-            maxHz: 50_000_000,
-            media: SdmmcMediaPolicy.SdOnly,
-            transport: transport,
-            bounceSectors: transport == TransportMode.Dma ? 8u : 0u,
-            vfsPath: "/dev/sd0")
+        new Sdmmc("sd0", H723.SDMMC2)
+        {
+            Ck = H723.PD6, Cmd = H723.PA0,
+            Data = [H723.PB14, H723.PB15, H723.PG11, H723.PG12],
+            CardDetect = H723.PD12.ActiveLow(),
+            MaxHz = 50_000_000,
+            Media = SdmmcMediaPolicy.SdOnly,
+            Transfer = transport switch
+            {
+                TransportMode.Poll => Io.Poll,
+                TransportMode.Irq => Io.Irq,
+                _ => Io.Dma()
+            },
+            BounceSectors = transport == TransportMode.Dma ? 8u : 0u
+        }
     ];
 
-    public override Aliases Aliases => new() { ["sdcard"] = "sd0" };
+    public override Aliases Aliases => [Alias.Required("sdcard", "sd0")];
+    public override Chosen Chosen => new() { Policies = [PosixVfs.Block("sd0")] };
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024)
@@ -484,7 +487,7 @@ internal sealed class RealSdmmcBoard(TransportMode transport) : TestH723BoardBas
 
 internal sealed class ReservedSdmmcOnlyBoard(TransportMode transport) : TestH723BoardBase
 {
-    private static readonly Stm32H7ClockPlanAdapter SdmmcClockPlan = Stm32H7Clock.From(new H723ClockPlan
+    private static readonly H723ClockPlan SdmmcClockPlan = new()
     {
         HseCrystalHz = 8_000_000,
         Pll1Source = Pll1ClockSource.HseCrystal,
@@ -502,7 +505,7 @@ internal sealed class ReservedSdmmcOnlyBoard(TransportMode transport) : TestH723
         Apb2Divider = 2,
         Apb3Divider = 2,
         Apb4Divider = 2
-    });
+    };
 
     public override IClockPlan Clock => SdmmcClockPlan;
     public override IEnumerable<IDeviceNode> Devices => [];
@@ -511,7 +514,7 @@ internal sealed class ReservedSdmmcOnlyBoard(TransportMode transport) : TestH723
         Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
         AlsoSupport =
         [
-            Stm32H7Sdmmc.Support(maxDevices: 1, transport: transport, bounceSectors: transport == TransportMode.Dma ? 8u : 0u)
+            Sdmmc.Support(maxDevices: 1, transport: transport, bounceSectors: transport == TransportMode.Dma ? 8u : 0u)
         ],
         OptionalAliases = [("sdcard", BlockFamily.Ref)]
     };

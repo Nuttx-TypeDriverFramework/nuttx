@@ -245,15 +245,35 @@ internal static class EmitterHelpers
         var optionalFamilyByAlias = new Dictionary<string, FamilyRef>(StringComparer.Ordinal);
         foreach (var (optAlias, optFamily) in mainPlatform.Firmware.OptionalAliases)
         {
+            if (string.IsNullOrWhiteSpace(optAlias))
+                throw new InvalidDataException($"{optSrc.File}:{optSrc.Member} OSCFG_TOPOLOGY: Alias name must not be empty.");
             if (optFamily is null)
                 throw new InvalidDataException($"{optSrc.File}:{optSrc.Member} OSCFG_TOPOLOGY: Optional alias '{optAlias}' must specify a FamilyRef.");
             if (!optionalFamilyByAlias.TryAdd(optAlias, optFamily))
                 throw new InvalidDataException($"{optSrc.File}:{optSrc.Member} OSCFG_TOPOLOGY: Duplicate firmware alias '{optAlias}'.");
         }
 
-        foreach (var (alias, target) in mainPlatform.Aliases.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+        foreach (var entry in mainPlatform.Aliases)
         {
-            if (!devicesByName.TryGetValue(target, out var dev))
+            if (entry is null)
+            {
+                throw new InvalidDataException(
+                    $"{reqSrc.File}:{reqSrc.Member} OSCFG_TOPOLOGY: Alias entry on main board '{mainPlatform.BoardName}' must not be null.");
+            }
+
+            string alias = entry.Name;
+            string target = entry.Target;
+
+            if (string.IsNullOrWhiteSpace(alias))
+                throw new InvalidDataException($"{reqSrc.File}:{reqSrc.Member} OSCFG_TOPOLOGY: Alias name must not be empty.");
+
+            if (entry.Optionality == AliasOptionality.Unspecified)
+            {
+                throw new InvalidDataException(
+                    $"{reqSrc.File}:{reqSrc.Member} OSCFG_TOPOLOGY: Main board alias '{alias}' must use Alias.Required or Alias.Optional.");
+            }
+
+            if (string.IsNullOrWhiteSpace(target) || !devicesByName.TryGetValue(target, out var dev))
             {
                 throw new InvalidDataException(
                     $"{reqSrc.File}:{reqSrc.Member} OSCFG_TOPOLOGY: Main board alias '{alias}' points to missing device '{target}'.");
@@ -266,24 +286,18 @@ internal static class EmitterHelpers
                 throw new InvalidDataException(
                     $"{reqSrc.File}:{reqSrc.Member} OSCFG_ALIAS: Alias '{alias}' cannot bind to device '{target}' with {famNote}.");
             }
-            bool isOptional = false;
-            if (optionalFamilyByAlias.TryGetValue(alias, out var optFam))
+            if (optionalFamilyByAlias.ContainsKey(alias))
             {
-                if (optFam != dev.Family)
-                {
-                    throw new InvalidDataException(
-                        $"{optSrc.File}:{optSrc.Member} OSCFG_TOPOLOGY: Optional alias '{alias}' family '{optFam.Name}' does not match main board device '{target}' ({dev.Family.Name}).");
-                }
-                isOptional = true;
+                throw new InvalidDataException(
+                    $"{optSrc.File}:{optSrc.Member} OSCFG_TOPOLOGY: Alias '{alias}' is already bound on main board; use Alias.Optional(\"{alias}\", \"{target}\") in Aliases instead of repeating it in Firmware.OptionalAliases.");
             }
+            bool isOptional = entry.Optionality == AliasOptionality.Optional;
             string? aliasCompat = NoneFamily.IsNoneFamily(dev.Family) ? dev.Driver.Compatible : null;
             AddAlias(alias, dev.Family, optional: isOptional, reqSrc, aliasCompat);
         }
 
         foreach (var (optAlias, optFamily) in mainPlatform.Firmware.OptionalAliases)
         {
-            if (mainPlatform.Aliases.ContainsKey(optAlias))
-                continue;
             AddAlias(optAlias, optFamily, optional: true, optSrc);
         }
 

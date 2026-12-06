@@ -99,7 +99,7 @@ public interface IUsbFunctionNode : IDeviceNode
     byte? ManualBulkOutEp { get; }
     CompiledUsbFunctionAllocation? CompiledAllocation { get; }
 
-    IUsbFunctionNode WithCompiledAllocation(IDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation);
+    IUsbFunctionNode WithCompiledAllocation(IUsbDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation);
 }
 
 public interface IUsbBulkFunctionNode : IUsbFunctionNode

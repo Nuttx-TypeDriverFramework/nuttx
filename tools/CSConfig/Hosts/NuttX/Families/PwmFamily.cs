@@ -102,7 +102,7 @@ public sealed class PwmFamily : IFamilyPackage
 
     public static DriverSupport Support(
         DriverRef driver,
-        int maxDevices = 1,
+        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
     {
@@ -113,14 +113,14 @@ public sealed class PwmFamily : IFamilyPackage
                 $"Driver '{driver.Symbol}' belongs to family '{driver.Family.Name}', expected '{Ref.Name}'.",
                 nameof(driver));
         }
-        if (maxDevices <= 0)
+        if (maxDevices == 0u)
         {
             throw new ArgumentOutOfRangeException(
                 nameof(maxDevices),
                 "PWM DriverSupport maxDevices must be greater than 0.");
         }
 
-        return new DriverSupport(driver, (uint)maxDevices, null, null, new SourceRef(file, member));
+        return new DriverSupport(driver, maxDevices, null, null, new SourceRef(file, member));
     }
 
     public static FamilyCapacity Max(
@@ -270,49 +270,30 @@ public sealed class PwmFamily : IFamilyPackage
     };
 }
 
-public abstract class PwmChannelNodeBase : IPwmChannelNode
+public abstract record PwmChannelNodeBase : DeviceNode, IPwmChannelNode, IBindableDeviceNode
 {
     protected PwmChannelNodeBase(
         string name,
-        IDeviceNode? parent,
-        ulong initialPeriodNs,
-        uint initialDutyPpm = 0,
-        PwmPolarity polarity = PwmPolarity.ActiveHigh,
-        PwmIdleLevel idleLevel = PwmIdleLevel.Low,
-        PwmPeriodPolicy periodPolicy = PwmPeriodPolicy.Fixed,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
+        : base(name, callerFile, callerMember, source)
     {
-        Name = name;
-        Parent = parent;
-        InitialPeriodNs = initialPeriodNs;
-        InitialDutyPpm = initialDutyPpm;
-        Polarity = polarity;
-        IdleLevel = idleLevel;
-        PeriodPolicy = periodPolicy;
-        Source = source ?? new SourceRef(
-            string.IsNullOrWhiteSpace(callerFile) ? "board.cs" : callerFile,
-            string.IsNullOrWhiteSpace(callerMember) ? name : callerMember);
     }
 
-    public string Name { get; }
-    public IDeviceNode? Parent { get; }
-    public FamilyRef Family => PwmFamily.Ref;
-    public abstract DriverRef Driver { get; }
-    public SourceRef Source { get; }
-    public virtual InitLevel Level => InitLevel.Bus;
-    public abstract IEnumerable<ResourceUse> Resources { get; }
-    public abstract CValue HwConfig { get; }
-    public virtual IEnumerable<StorageRequest> Storage => [];
+    public override FamilyRef Family => PwmFamily.Ref;
 
-    public ulong InitialPeriodNs { get; }
-    public uint InitialDutyPpm { get; }
-    public PwmPolarity Polarity { get; }
-    public PwmIdleLevel IdleLevel { get; }
-    public PwmPeriodPolicy PeriodPolicy { get; }
+    public abstract ulong InitialPeriodNs { get; }
+    public uint InitialDutyPpm { get; init; }
+    public PwmPolarity Polarity { get; init; } = PwmPolarity.ActiveHigh;
+    public PwmIdleLevel IdleLevel { get; init; } = PwmIdleLevel.Low;
+    public abstract PwmPeriodPolicy PeriodPolicy { get; }
 
-    public CValue FamilyConfig => new CStruct(
+    public virtual IDeviceNode Bind(NodeBindContext ctx) => this with { };
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
+
+    public override CValue FamilyConfig => new CStruct(
         PwmFamily.Ref.FamilyConfigType,
         [
             new CField("initial_period_ns", new CInt(InitialPeriodNs, CIntKind.U64)),
@@ -322,7 +303,7 @@ public abstract class PwmChannelNodeBase : IPwmChannelNode
             new CField("period_mutable", new CBool(PeriodPolicy == PwmPeriodPolicy.Mutable))
         ]);
 
-    public virtual void Validate(ValidationContext ctx)
+    public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
 

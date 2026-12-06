@@ -215,18 +215,19 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
         get
         {
             var h7 = (PartSelection)Chip;
-            var clk = (Stm32H7ClockPlanAdapter)Clock;
             return
             [
                 Base.Device("uart0"),
                 Base.Device("sd0"),
-                Stm32H7Uart.Create("uart2", h7, clk, h7.USART3, h7.PB10, h7.PB11,
-                    UartFamily.Line(9600, UartParity.Even), UartRx.Raw(),
-                    txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq),
+                new Uart("uart2", h7.USART3)
+                {
+                    Tx = h7.PB10, Rx = h7.PB11,
+                    Line = UartFamily.Line(9600, UartParity.Even),
+                },
             ];
         }
     }
-    public override Aliases Aliases => new() { ["debug"] = "uart0", ["modbus"] = "uart2", ["sdcard"] = "sd0" };
+    public override Aliases Aliases => [Alias.Bind("debug", "uart0"), Alias.Bind("modbus", "uart2"), Alias.Bind("sdcard", "sd0")];
 }
 """, encoding="utf-8")
             subprocess.run(["cmake", "-S", project, "-B", build, "-G", "Ninja"], env=env, check=True)
@@ -316,10 +317,20 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             # Mutating board.cs updates board.dtb cleanly.
             author = board_pkg / "boards/ics-stm32h723zg/devicetree/board.cs"
             valid = author.read_text(encoding="utf-8")
+            uart1_body = (
+                "Tx = H723.PD5, Rx = H723.PA3,\n"
+                "                    RxIo = Io.Dma(H723.DMA1.Stream2), TxIo = Io.Dma(H723.DMA1.Stream3),"
+            )
+            self.assertIn("Rx = H723.PA10", valid)
+            self.assertIn(uart1_body, valid)
             author.write_text(
-                valid.replace("rx: H723.PA10", "rx: H723.PB7")
-                .replace("line: UartFamily.Line(115200), rxMode: UartRx.Raw(),\n                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n                    rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
-                         "line: UartFamily.Line(460800), rxMode: UartRx.Raw(),\n                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n                    rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3"),
+                valid.replace("Rx = H723.PA10", "Rx = H723.PB7")
+                .replace(
+                    uart1_body,
+                    "Tx = H723.PD5, Rx = H723.PA3,\n"
+                    "                    Line = UartFamily.Line(460800),\n"
+                    "                    RxIo = Io.Dma(H723.DMA1.Stream2), TxIo = Io.Dma(H723.DMA1.Stream3),",
+                ),
                 encoding="utf-8",
             )
             subprocess.run(["cmake", "--build", str(build), "--target", "devicetree"], env=env, check=True)
@@ -333,12 +344,23 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
 
             for replacement, diagnostic in (
                 (('Console = "uart0"', 'Console = "missing_uart"'), "devicetree/board.cs:Chosen OSCFG_TOPOLOGY"),
-                (("line: UartFamily.Line(115200), rxMode: UartRx.Raw(),\n                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n                    rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
-                  "line: UartFamily.Line(8300000), rxMode: UartRx.Raw(),\n                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n                    rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3"), "OSCFG_CLOCK_CONFLICT: UART 'uart1' baudrate error for 8300000 bps exceeds 2%"),
-                (("rxMode: UartRx.Raw(),\n                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n                    rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
-                  "rxMode: UartRx.Delimited(0),\n                    txTransport: TransportMode.Irq, rxTransport: TransportMode.Irq"), "devicetree/board.cs:Devices OSCFG_CONFIG_MISSING"),
-                (("rxMode: UartRx.Raw(),\n                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n                    rxDma: H723.DMA1.Stream2, txDma: H723.DMA1.Stream3",
-                  "rxMode: UartRx.Raw(),\n                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma,\n                    rxDma: null, txDma: null"), "devicetree/board.cs:Devices OSCFG_DMA_DOMAIN"),
+                ((uart1_body,
+                  "Tx = H723.PD5, Rx = H723.PA3,\n"
+                  "                    Line = UartFamily.Line(8300000),\n"
+                  "                    RxIo = Io.Dma(H723.DMA1.Stream2), TxIo = Io.Dma(H723.DMA1.Stream3),"),
+                 "OSCFG_CLOCK_CONFLICT: UART 'uart1' baudrate error for 8300000 bps exceeds 2%"),
+                ((uart1_body,
+                  "Tx = H723.PD5, Rx = H723.PA3,\n"
+                  "                    RxMode = UartRx.Delimited(0), RxIo = Io.Irq, TxIo = Io.Irq,"),
+                 "devicetree/board.cs:Devices OSCFG_CONFIG_MISSING"),
+                ((uart1_body,
+                  "Tx = H723.PD5, Rx = H723.PA3,\n"
+                  "                    RxIo = Io.Dma(H723.BDMA.Channel0), TxIo = Io.Dma(H723.BDMA.Channel1),"),
+                 "devicetree/board.cs:Devices OSCFG_DMA_DOMAIN"),
+                ((uart1_body,
+                  "Tx = H723.PD5, Rx = H723.PA3,\n"
+                  "                    RxIo = Io.Dma(null), TxIo = Io.Dma(null),"),
+                 "error CS"),
                 (('Name => "ics-stm32h723zg";', 'Name => "ics-stm32h723zg"; public string ConfigName => "x";'), "devicetree/board.cs:ConfigName OSCFG_TOPOLOGY: ConfigName branching is forbidden"),
             ):
                 mutated = valid.replace(*replacement)

@@ -168,7 +168,7 @@ public sealed class IcsH723Board : BoardDefinition
              line: Line(9600, Parity.Even), rx_mode: UartRx.Delimited(maxPacket: 256, packets: 4)),
     ];
 
-    public override Aliases Aliases => new() { ["debug"] = "uart0", ["modbus"] = "uart1" };
+    public override Aliases Aliases => [Alias.Required("debug", "uart0"), Alias.Required("modbus", "uart1")];
     public override Chosen Chosen => new() { Console = "uart0" };
 
     // ===== 固件级声明：只写“除主板设备隐含需要之外”的内容 =====
@@ -179,11 +179,11 @@ public sealed class IcsH723Board : BoardDefinition
         // 主板上没有用到、但要预留的驱动。主板上已用到的驱动（这里是 UART）自动编入，不要重复写
         AlsoSupport =
         [
-            Stm32H7Spi.Support(maxBuses: 2),
+            Spi.Support(maxDevices: 2),
             W25qxx.Support(maxDevices: 1),
         ],
 
-        // 主板上没有、但衍生板可能有的别名（应用代码会使用它们）
+        // 仅用于主板上未绑定设备、但衍生板可能有的预留可选别名（主板已绑定的可选别名直接在 Aliases 写 Alias.Optional）
         OptionalAliases = [ ("storage", MtdFamily.Ref) ],
 
         // 可选：上调某个外设族的容量上限（默认等于主板实际用量）
@@ -201,7 +201,7 @@ public sealed class IcsH723Board : BoardDefinition
 | B1 | **驱动收录 = 主板设备隐含需要的驱动 ∪ `AlsoSupport`**。在 `AlsoSupport` 中重复列出主板已经用到的驱动，Host 给出警告。 |
 | B2 | 每个驱动通过 `DriverRef` 声明自己对应的 CSConfig 符号（如 `OS_SPI`、`W25QXX`）及其依赖的族符号。作者不需要手写任何配置符号名。 |
 | B3 | **容量上限**：每个外设族的上限默认等于“主板实际用量”与 `AlsoSupport` 中声明量之和；`Capacity` 只用于再上调。容量决定固件中静态池的大小。 |
-| B4 | **别名**：主板上的别名（`Aliases`）和 `OptionalAliases` 一起构成固件的别名清单，名字和外设族在编译期固定。主板上的别名对所有衍生板都是**必需**的；`OptionalAliases` 中的别名衍生板可以不提供。 |
+| B4 | **别名**：主板 `Aliases`（`Alias.Required` 必选、`Alias.Optional` 可选，由目标设备自动推导 `FamilyRef`）和 `Firmware.OptionalAliases`（仅用于主板未绑定设备的预留可选别名）共同构成固件的别名清单，名字和外设族在编译期固定。主板 `Alias.Required` 对所有衍生板都是**必需**的；`Alias.Optional` 与 `OptionalAliases` 中的别名衍生板可以不提供。 |
 | B5 | 禁止出现：`ConfigName` 判断、会话或请求数量、任何 C 代码字符串。 |
 | B6 | 只有一个主板文件时，固件只有默认 DTB 一份设备描述，不需要任何其它文件。 |
 
@@ -222,7 +222,7 @@ public sealed class IcsH723BoardB : DerivedBoard<IcsH723Board>
         Spi("spi1", Chip.SPI1, sck: Chip.PA5, miso: Chip.PA6, mosi: Chip.PA7),
         W25qxx("flash0", parent: "spi1", cs: Chip.PB6, maxHz: 50_000_000),
     ];
-    public override Aliases Aliases => new() { ["debug"] = "uart0", ["modbus"] = "uart3", ["storage"] = "flash0" };
+    public override Aliases Aliases => [Alias.Bind("debug", "uart0"), Alias.Bind("modbus", "uart3"), Alias.Bind("storage", "flash0")];
 }
 ```
 

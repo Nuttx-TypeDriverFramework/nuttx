@@ -1,15 +1,31 @@
 #:project ../Hardware/CSConfig.Hardware.csproj
 #:project ../Config/CSConfig.Config.csproj
+#:project ../Hosting/CSConfig.Hosting.csproj
+#:project ../Hosts/NuttX/CSConfig.NuttX.csproj
+#:project ../../../../modules/ST/soc/stm32/h7/host/Stm32H7Host.csproj
 #:package Microsoft.CodeAnalysis.CSharp@5.6.0
 #:property PublishAot=false
 using System.Buffers.Binary;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using CSConfig.Hardware;
+using CSConfig.Hosting;
+using CSConfig.NuttX;
+using CSConfig.NuttX.Families;
+using CSConfig.NuttX.Families.Usb;
 using CSConfig.Runtime;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using ST.STM32.STM32H7;
+using ST.STM32.STM32H7.Host;
+using ST.STM32.STM32H7.STM32H723;
+
+string nuttxRoot = args.Length > 0 && Directory.Exists(Path.Combine(args[0], "drivers"))
+    ? Path.GetFullPath(args[0])
+    : Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "nuttx"));
+string repoRoot = Path.GetFullPath(Path.Combine(nuttxRoot, ".."));
 
 var hardwareDll = Path.Combine(AppContext.BaseDirectory, "CSConfig.Hardware.dll");
 if (!File.Exists(hardwareDll))
@@ -22,6 +38,10 @@ TestBoardDefinitionAndDerivedImmutability(hardwareRef);
 TestValidationContextAndResourceClaims();
 TestDtbWriterAndFdtDecoderRoundTrip();
 TestPlatformDtbWriterAndDecoder();
+TestDeviceNodeGetHashCodeInvariant(repoRoot);
+TestBoardDefinitionEnsureSnapshot();
+TestPlatformGraphBinderEdgeCases();
+TestRoslynCompileTimeNegatives();
 
 Console.WriteLine("All HardwareContractsChecks passed.");
 return 0;
@@ -170,7 +190,7 @@ static void TestBoardDefinitionAndDerivedImmutability(MetadataReference hardware
     Assert(derived.Firmware.Dtb.Source is { Member: "get_Firmware" } || derived.Firmware.Dtb.Source is not null,
         "DtbPartition.Flash must capture SourceRef.");
     Assert(derived.Device("serial0").Name == "serial0", "Base.Device lookup via DerivedBoard failed.");
-    Assert(derived.Aliases["console"] == "serial1", "Derived Aliases override failed.");
+    Assert(derived.Aliases.TryGetValue("console", out var derivedConsole) && derivedConsole == "serial1", "Derived Aliases override failed.");
     Assert(derived.Chosen.Console == "serial1", "Derived Chosen override failed.");
     Assert(main.Chip.MemoryWindows[0].Access == MemoryAccess.ReadWrite &&
            main.Chip.MemoryWindows[0].CachePolicy == CachePolicy.WriteBack,
@@ -368,7 +388,7 @@ static void TestPlatformDtbWriterAndDecoder()
         new StubClockPlan(),
         [childDev, busParent],
         [clkProvider],
-        new Aliases { ["log"] = "z_bus", ["flash"] = "a_child" },
+        [Alias.Bind("log", "z_bus"), Alias.Bind("flash", "a_child")],
         new Chosen { Console = "z_bus" });
 
     byte[] dtb = PlatformDtbWriter.Write(platform, fingerprint);
@@ -438,11 +458,11 @@ static void TestPlatformDtbWriterAndDecoder()
     var cycB = new MutableParentDeviceNode("cyc_b");
     cycA.MutableParent = cycB;
     cycB.MutableParent = cycA;
-    var cycPlatform = new StubPlatform("cyc", new StubChip(), new StubClockPlan(), [cycA, cycB], [clkProvider], new Aliases(), new Chosen());
+    var cycPlatform = new StubPlatform("cyc", new StubChip(), new StubClockPlan(), [cycA, cycB], [clkProvider], Aliases.Empty, new Chosen());
     AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(cycPlatform, fingerprint), "Cycle in device parents must throw OSCFG_TOPOLOGY.");
 
     var orphan = new TopologyDeviceNode("orphan", InitLevel.Bus, parent: busParent, provider: clkProvider);
-    var missingParentPlatform = new StubPlatform("missing-p", new StubChip(), new StubClockPlan(), [orphan], [clkProvider], new Aliases(), new Chosen());
+    var missingParentPlatform = new StubPlatform("missing-p", new StubChip(), new StubClockPlan(), [orphan], [clkProvider], Aliases.Empty, new Chosen());
     AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(missingParentPlatform, fingerprint), "Missing parent must throw OSCFG_TOPOLOGY.");
 }
 
@@ -457,6 +477,309 @@ static void AssertThrows<TException>(Action action, string message) where TExcep
         return;
     }
     throw new InvalidOperationException("Expected exception not thrown: " + message);
+}
+
+static void TestDeviceNodeGetHashCodeInvariant(string repoRoot)
+{
+    // Load the real ICS board so Winbond + Motorcomm Roslyn-compiled host assemblies are loaded too.
+    string boardManifest = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "module.json");
+    string socManifest = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "module.json");
+    var profile = BoardTreeLoader.Load(boardManifest, socManifest);
+
+    var assemblies = new HashSet<Assembly>(AppDomain.CurrentDomain.GetAssemblies())
+    {
+        typeof(DeviceNode).Assembly,
+        typeof(UartNodeBase).Assembly,
+        typeof(Uart).Assembly
+    };
+    foreach (var dev in profile.MainPlatform.Devices)
+        assemblies.Add(dev.GetType().Assembly);
+
+    // Verify DeviceNode itself overrides GetHashCode() with reference identity.
+    var baseGhc = typeof(DeviceNode).GetMethod(
+        nameof(object.GetHashCode),
+        BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly,
+        binder: null,
+        types: Type.EmptyTypes,
+        modifiers: null);
+    Assert(baseGhc is not null, "DeviceNode must declare override int GetHashCode().");
+
+    var discoveredTypes = new List<Type>();
+    var missingOverride = new List<string>();
+    foreach (var asm in assemblies)
+    {
+        Type[] types;
+        try
+        {
+            types = asm.GetTypes();
+        }
+        catch (ReflectionTypeLoadException ex)
+        {
+            types = ex.Types.Where(t => t is not null).Cast<Type>().ToArray();
+        }
+
+        foreach (var t in types)
+        {
+            if (t == typeof(DeviceNode) || !typeof(DeviceNode).IsAssignableFrom(t))
+                continue;
+
+            discoveredTypes.Add(t);
+            var declaredGhc = t.GetMethod(
+                nameof(object.GetHashCode),
+                BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly,
+                binder: null,
+                types: Type.EmptyTypes,
+                modifiers: null);
+            if (declaredGhc is null || declaredGhc.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false))
+                missingOverride.Add($"{asm.GetName().Name}:{t.FullName}");
+        }
+    }
+
+    Assert(discoveredTypes.Count >= 20,
+        $"Expected >= 20 DeviceNode subtypes across Hardware/NuttX/Stm32H7/Winbond/Motorcomm, found {discoveredTypes.Count}.");
+    Assert(discoveredTypes.Any(t => t.Name == "W25qxx"),
+        "Reflection invariant must inspect Winbond W25qxx.");
+    Assert(discoveredTypes.Any(t => t.Name == "Yt8512h"),
+        "Reflection invariant must inspect Motorcomm Yt8512h.");
+    Assert(missingOverride.Count == 0,
+        "Every DeviceNode subtype (C# record) must explicitly declare `public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);`. Missing: " +
+        string.Join(", ", missingOverride));
+
+    // Verify hash stability before/after Storage access, Bind(), and Validate() on a concrete record DeviceNode.
+    var h723 = STM32H723ZGT6.Chip;
+    var clk = new H723ClockPlan
+    {
+        HseCrystalHz = 8_000_000,
+        Pll1Source = Pll1ClockSource.HseCrystal,
+        Pll1M = 4, Pll1N = 275, Pll1P = 1,
+        SystemSource = SystemClockSource.Pll1P,
+        CpuDivider = 1, AhbDivider = 2,
+        Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+    };
+    var rawUart = new Uart("uart0", h723.USART1) { Tx = h723.PA9, Rx = h723.PA10 };
+    int hBefore = rawUart.GetHashCode();
+    Assert(hBefore == RuntimeHelpers.GetHashCode(rawUart), "DeviceNode.GetHashCode must use RuntimeHelpers.GetHashCode.");
+    _ = rawUart.Storage.ToArray();
+    Assert(rawUart.GetHashCode() == hBefore, "GetHashCode must remain stable after Storage access.");
+    var bindCtx = new ValidationContext();
+    var bound = PlatformGraphBinder.Bind([rawUart], h723, clk, "board.cs", null, bindCtx);
+    Assert(bound is { Count: 1 } && bindCtx.Errors.Count == 0, "Single UART bind must succeed.");
+    var boundUart = bound![0];
+    int hBoundBefore = boundUart.GetHashCode();
+    Assert(hBoundBefore == RuntimeHelpers.GetHashCode(boundUart), "Bound DeviceNode.GetHashCode must use reference hash.");
+    boundUart.Validate(bindCtx);
+    _ = boundUart.Storage.ToArray();
+    Assert(boundUart.GetHashCode() == hBoundBefore && rawUart.GetHashCode() == hBefore,
+        "GetHashCode must remain stable across Bind() and Validate().");
+}
+
+static void TestBoardDefinitionEnsureSnapshot()
+{
+    // 1. Devices => null! rejected with canonical message.
+    var nullBoard = new NullDevicesBoard();
+    Assert(nullBoard.GetDeclaredDevices() is null, "GetDeclaredDevices() must return null when Devices => null!.");
+    var nullCtx = new ValidationContext();
+    var nullBound = PlatformGraphBinder.Bind(nullBoard.GetDeclaredDevices(), nullBoard.Chip, nullBoard.Clock, "null_board.cs", null, nullCtx);
+    Assert(nullBound is null &&
+           nullCtx.Errors.Any(e => e.Category == "OSCFG_TOPOLOGY" &&
+                                   e.Format().Contains("BoardDefinition.Devices must not be null.", StringComparison.Ordinal)),
+        $"Devices => null! must fail with 'BoardDefinition.Devices must not be null.', got [{string.Join("; ", nullCtx.Errors.Select(e => e.Format()))}].");
+
+    // 2. Duplicate device name ambiguity -> InvalidDataException with OSCFG_TOPOLOGY (not ArgumentException).
+    var dupBoard = new DuplicateNameBoard();
+    bool dupThrew = false;
+    try
+    {
+        _ = dupBoard.Device("dup");
+    }
+    catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_TOPOLOGY", StringComparison.Ordinal) &&
+                                          ex.Message.Contains("ambiguous", StringComparison.OrdinalIgnoreCase))
+    {
+        dupThrew = true;
+    }
+    Assert(dupThrew, "Duplicate device name lookup via BoardDefinition.Device must throw InvalidDataException(OSCFG_TOPOLOGY).");
+
+    // 3. Cyclic IHasChildDevices graph must not StackOverflow in EnsureSnapshot() and must diagnose cleanly in Bind().
+    var cycA = new CyclicContainerNode("cyc_a");
+    var cycB = new CyclicContainerNode("cyc_b");
+    cycA.Children.Add(cycB);
+    cycB.Children.Add(cycA);
+    var cycBoard = new CyclicContainerBoard([cycA]);
+    Assert(cycBoard.GetDeclaredDevices()?.Count == 1 && ReferenceEquals(cycBoard.Device("cyc_b"), cycB),
+        "EnsureSnapshot() must survive cyclic IHasChildDevices graphs without StackOverflowException.");
+    var cycCtx = new ValidationContext();
+    var cycBound = PlatformGraphBinder.Bind(cycBoard.GetDeclaredDevices(), cycBoard.Chip, cycBoard.Clock, "cyc.cs", null, cycCtx);
+    Assert(cycBound is null &&
+           cycCtx.Errors.Any(e => e.Category == "OSCFG_TOPOLOGY" &&
+                                  e.Format().Contains("Cyclic nested child device declaration", StringComparison.Ordinal)),
+        $"Cyclic IHasChildDevices must fail with OSCFG_TOPOLOGY, got [{string.Join("; ", cycCtx.Errors.Select(e => e.Format()))}].");
+
+    // 4. Single-eval snapshot: Devices getter evaluated at most once and returns identical node references.
+    var countingBoard = new CountingDevicesBoard();
+    var d1 = countingBoard.Device("s0");
+    var d2 = countingBoard.Device("s0");
+    var roots = countingBoard.GetDeclaredDevices();
+    Assert(countingBoard.EvalCount == 1 && ReferenceEquals(d1, d2) && roots?.Count == 1 && ReferenceEquals(roots[0], d1),
+        $"BoardDefinition.EnsureSnapshot must evaluate Devices exactly once (got {countingBoard.EvalCount}).");
+
+    // 5. Null alias key in Aliases or Firmware.OptionalAliases must fail cleanly with InvalidDataException (OSCFG_TOPOLOGY), never ArgumentNullException.
+    bool nullAliasThrew = false;
+    try
+    {
+        _ = HardwareProfile.From(new NullAliasKeyBoard(), mainSourceFile: "null_alias.cs");
+    }
+    catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_TOPOLOGY", StringComparison.Ordinal))
+    {
+        nullAliasThrew = true;
+    }
+    Assert(nullAliasThrew, "Null alias key in Aliases must fail with InvalidDataException (OSCFG_TOPOLOGY), not ArgumentNullException.");
+
+    bool nullOptAliasThrew = false;
+    try
+    {
+        _ = HardwareProfile.From(new NullOptionalAliasKeyBoard(), mainSourceFile: "null_opt_alias.cs");
+    }
+    catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_TOPOLOGY", StringComparison.Ordinal))
+    {
+        nullOptAliasThrew = true;
+    }
+    Assert(nullOptAliasThrew, "Null alias key in Firmware.OptionalAliases must fail with InvalidDataException (OSCFG_TOPOLOGY), not ArgumentNullException.");
+}
+
+static void TestPlatformGraphBinderEdgeCases()
+{
+    var chip = new StubChip();
+    var clk = new StubClockPlan();
+
+    // Branch (a): Pure non-IBindableDeviceNode cycle passes through Bind() unchanged (for downstream OrderDevices).
+    var p1 = new MutableParentDeviceNode("plain_a");
+    var p2 = new MutableParentDeviceNode("plain_b");
+    p1.MutableParent = p2;
+    p2.MutableParent = p1;
+    var ctxPlain = new ValidationContext();
+    var boundPlain = PlatformGraphBinder.Bind([p1, p2], chip, clk, "plain_cycle.cs", null, ctxPlain);
+    Assert(boundPlain is { Count: 2 } &&
+           ctxPlain.Errors.Count == 0 &&
+           ReferenceEquals(boundPlain[0], p1) &&
+           ReferenceEquals(boundPlain[1], p2),
+        "Pure non-IBindableDeviceNode cycle must pass through PlatformGraphBinder.Bind() untouched.");
+
+    // Branch (b): Cycle involving IBindableDeviceNode emits canonical OSCFG_TOPOLOGY and returns null.
+    var b1 = new BindablePeerNode("bind_a");
+    var b2 = new BindablePeerNode("bind_b");
+    b1.Peer = b2;
+    b2.Peer = b1;
+    var ctxBind = new ValidationContext();
+    var boundCycle = PlatformGraphBinder.Bind([b1, b2], chip, clk, "bind_cycle.cs", null, ctxBind);
+    Assert(boundCycle is null &&
+           ctxBind.Errors.Any(e => e.Category == "OSCFG_TOPOLOGY" &&
+                                   e.Format().Contains("Cyclic device dependency detected involving: bind_a, bind_b", StringComparison.Ordinal)),
+        $"IBindableDeviceNode cycle must emit canonical OSCFG_TOPOLOGY, got [{string.Join("; ", ctxBind.Errors.Select(e => e.Format()))}].");
+
+    // External/null Parent on IBindableDeviceNode must not throw NRE/IOE during Bind().
+    var externalParent = new StubDeviceNode("external_unregistered_parent");
+    var childWithExtParent = new BindablePeerNode("child_ext") { Parent = externalParent };
+    var childWithNullParent = new BindablePeerNode("child_null") { Parent = null };
+    var ctxExt = new ValidationContext();
+    var boundExt = PlatformGraphBinder.Bind([childWithExtParent, childWithNullParent], chip, clk, "ext_parent.cs", null, ctxExt);
+    Assert(boundExt is { Count: 2 } &&
+           ctxExt.Errors.Count == 0 &&
+           ReferenceEquals(boundExt[0].Parent, externalParent) &&
+           boundExt[1].Parent is null,
+        "IBindableDeviceNode with external or null Parent must bind cleanly without NRE/IOE.");
+}
+
+static void TestRoslynCompileTimeNegatives()
+{
+    var refs = new List<MetadataReference>();
+    var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    void AddAsm(Assembly asm)
+    {
+        if (!string.IsNullOrEmpty(asm.Location) && seenPaths.Add(asm.Location))
+            refs.Add(MetadataReference.CreateFromFile(asm.Location));
+    }
+
+    AddAsm(typeof(object).Assembly);
+    AddAsm(typeof(Enumerable).Assembly);
+    AddAsm(typeof(DeviceNode).Assembly);
+    AddAsm(typeof(UartNodeBase).Assembly);
+    AddAsm(typeof(Uart).Assembly);
+    foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+    {
+        if (!asm.IsDynamic && !string.IsNullOrEmpty(asm.Location) &&
+            (asm.GetName().Name?.StartsWith("System.", StringComparison.Ordinal) == true ||
+             asm.GetName().Name == "netstandard"))
+        {
+            AddAsm(asm);
+        }
+    }
+
+    void AssertCompileFails(string caseName, string snippet, params string[] expectedDiagnosticIds)
+    {
+        string code = $$"""
+            using CSConfig.Hardware;
+            using CSConfig.NuttX.Families;
+            using CSConfig.NuttX.Families.Usb;
+            using ST.STM32.STM32H7;
+            using ST.STM32.STM32H7.Host;
+            using ST.STM32.STM32H7.STM32H723;
+
+            public static class NegativeCase
+            {
+                public static void Test()
+                {
+                    var h7 = STM32H723ZGT6.Chip;
+                    {{snippet}}
+                }
+            }
+            """;
+        var tree = CSharpSyntaxTree.ParseText(code, RoslynCompiler.ParseOptions, path: $"{caseName}.cs");
+        var comp = RoslynCompiler.CreateCompilation($"Neg_{caseName}", [tree], refs);
+        var errs = comp.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error).ToArray();
+        Assert(errs.Length > 0, $"Roslyn negative case '{caseName}' unexpectedly compiled with 0 errors.");
+        if (expectedDiagnosticIds.Length > 0)
+        {
+            Assert(errs.Any(e => expectedDiagnosticIds.Contains(e.Id, StringComparer.Ordinal)),
+                $"Roslyn negative case '{caseName}' expected one of [{string.Join(", ", expectedDiagnosticIds)}], got [{string.Join(", ", errs.Select(e => $"{e.Id}: {e.GetMessage()}"))}].");
+        }
+    }
+
+    AssertCompileFails("OspiFlash_Transfer_IoDma",
+        """
+        _ = new OspiFlash("ospi0", h7.OCTOSPI1)
+        {
+            Ncs = h7.PG6, Clk = h7.PB2, Data = [h7.PF8],
+            Profile = default(QuadNorSpec)!,
+            Transfer = Io.Dma()
+        };
+        """,
+        "CS0029");
+
+    AssertCompileFails("UsbPhy_UlpiHs_WithIrq",
+        """
+        _ = UsbPhy.UlpiHs(h7.PA5, h7.PC0, h7.PC2_C, h7.PC3_C, [h7.PA3], transfer: Io.Irq);
+        """,
+        "CS1739", "CS1501");
+
+    AssertCompileFails("BarePin_To_PinSignal",
+        """
+        PinSignal<ChipPin> s = h7.PE3;
+        _ = s;
+        """,
+        "CS0029");
+
+    AssertCompileFails("UsbSerial_WrongParentType",
+        """
+        var u = new Uart("u0", h7.USART1) { Tx = h7.PA9, Rx = h7.PA10 };
+        _ = new UsbSerial("cdc0") { Parent = u };
+        """,
+        "CS0029");
+
+    AssertCompileFails("IoDma_NullUnqualified",
+        """
+        _ = Io.Dma(null);
+        """,
+        "CS0411", "CS0121", "CS1503");
 }
 
 sealed record StubProvider(string Symbol, string Header, ResourceKind Kind) : IProviderNode;
@@ -553,7 +876,7 @@ sealed class SampleMainBoard : BoardDefinition
     public override IChip Chip => SharedChip;
     public override IClockPlan Clock => SharedClock;
     public override IEnumerable<IDeviceNode> Devices => MainDevices;
-    public override Aliases Aliases => new() { ["console"] = "serial0" };
+    public override Aliases Aliases => [Alias.Required("console", "serial0")];
     public override Chosen Chosen => new() { Console = "serial0", Source = new SourceRef("board.cs", nameof(Chosen)) };
     public override FirmwareDecl Firmware => SharedFirmware;
 }
@@ -561,7 +884,7 @@ sealed class SampleMainBoard : BoardDefinition
 sealed class GoodDerivedBoard : DerivedBoard<SampleMainBoard>
 {
     public override IEnumerable<IDeviceNode> Devices => [Base.Device("serial0"), new StubDeviceNode("serial1")];
-    public override Aliases Aliases => new() { ["console"] = "serial1" };
+    public override Aliases Aliases => [Alias.Bind("console", "serial1")];
     public override Chosen Chosen => new() { Console = "serial1", Source = new SourceRef("derived.cs", nameof(Chosen)) };
 }
 
@@ -678,4 +1001,119 @@ sealed class StubPlatform(
     public IReadOnlyList<DriverRef> IncludedDrivers => devices.Select(d => d.Driver).Distinct().ToArray();
     public IReadOnlyList<FamilyRef> IncludedFamilies => devices.Select(d => d.Family).Distinct().ToArray();
     public void Validate(ValidationContext ctx) { }
+}
+
+sealed class NullDevicesBoard : BoardDefinition
+{
+    public override IChip Chip => new StubChip();
+    public override IClockPlan Clock => new StubClockPlan();
+    public override IEnumerable<IDeviceNode> Devices => null!;
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+}
+
+sealed class DuplicateNameBoard : BoardDefinition
+{
+    public override IChip Chip => new StubChip();
+    public override IClockPlan Clock => new StubClockPlan();
+    public override IEnumerable<IDeviceNode> Devices => [new StubDeviceNode("dup"), new StubDeviceNode("dup")];
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+}
+
+sealed class CyclicContainerNode(string name) : IDeviceNode, IHasChildDevices
+{
+    private static readonly FamilyRef SerialFamily = new(
+        "serial", "OS_SERIAL",
+        new CType("serial_dev_t", "<serial.h>"),
+        new CType("serial_cfg_t", "<serial_cfg.h>"),
+        "<serial.h>", "<serial_storage.h>");
+    private static readonly DriverRef SerialDriver = new(
+        "vendor_serial", "vendor,serial-v1", "<vendor_serial.h>", "VENDOR_SERIAL", SerialFamily);
+
+    public List<IDeviceNode> Children { get; } = [];
+    public string Name => name;
+    public IDeviceNode? Parent => null;
+    public FamilyRef Family => SerialFamily;
+    public DriverRef Driver => SerialDriver;
+    public SourceRef Source => new("cyc.cs", name);
+    public InitLevel Level => InitLevel.Bus;
+    public IEnumerable<ResourceUse> Resources => [];
+    public CValue HwConfig => CNull.Value;
+    public CValue FamilyConfig => CNull.Value;
+    public IEnumerable<StorageRequest> Storage => [];
+    public IEnumerable<IDeviceNode> ChildDevices => Children;
+    public void Validate(ValidationContext ctx) { }
+}
+
+sealed class CyclicContainerBoard(IReadOnlyList<IDeviceNode> roots) : BoardDefinition
+{
+    public override IChip Chip => new StubChip();
+    public override IClockPlan Clock => new StubClockPlan();
+    public override IEnumerable<IDeviceNode> Devices => roots;
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+}
+
+sealed class CountingDevicesBoard : BoardDefinition
+{
+    public int EvalCount { get; private set; }
+    public override IChip Chip => new StubChip();
+    public override IClockPlan Clock => new StubClockPlan();
+    public override IEnumerable<IDeviceNode> Devices
+    {
+        get
+        {
+            EvalCount++;
+            return [new StubDeviceNode("s0")];
+        }
+    }
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+}
+
+sealed class NullAliasKeyBoard : BoardDefinition
+{
+    public override IChip Chip => new StubChip();
+    public override IClockPlan Clock => new StubClockPlan();
+    public override IEnumerable<IDeviceNode> Devices => [new StubDeviceNode("s0")];
+    public override Aliases Aliases => [Alias.Required(null!, "s0")];
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+}
+
+sealed class NullOptionalAliasKeyBoard : BoardDefinition
+{
+    public override IChip Chip => new StubChip();
+    public override IClockPlan Clock => new StubClockPlan();
+    public override IEnumerable<IDeviceNode> Devices => [new StubDeviceNode("s0")];
+    public override FirmwareDecl Firmware => new()
+    {
+        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
+        OptionalAliases = [(null!, UartFamily.Ref)]
+    };
+}
+
+sealed record BindablePeerNode : DeviceNode, IBindableDeviceNode
+{
+    private static readonly FamilyRef SerialFamily = new(
+        "serial", "OS_SERIAL",
+        new CType("serial_dev_t", "<serial.h>"),
+        new CType("serial_cfg_t", "<serial_cfg.h>"),
+        "<serial.h>", "<serial_storage.h>");
+    private static readonly DriverRef SerialDriver = new(
+        "vendor_serial", "vendor,serial-v1", "<vendor_serial.h>", "VENDOR_SERIAL", SerialFamily);
+
+    public BindablePeerNode(string name) : base(name, "bind_peer.cs", name) { }
+
+    public IDeviceNode? Parent { get; init; }
+    protected override IDeviceNode? ParentNode => Parent;
+    public IDeviceNode? Peer { get; set; }
+    public override FamilyRef Family => SerialFamily;
+    public override DriverRef Driver => SerialDriver;
+    public override InitLevel Level => InitLevel.Bus;
+    public override IEnumerable<ResourceUse> Resources => [];
+    public override CValue HwConfig => CNull.Value;
+    public override CValue FamilyConfig => CNull.Value;
+    public override IEnumerable<StorageRequest> Storage => [];
+    public IEnumerable<IDeviceNode> DeclaredReferences => Peer is null ? [] : [Peer];
+    public IDeviceNode Bind(NodeBindContext ctx) =>
+        this with { Parent = ctx.AssignedParent ?? ctx.ResolveOrNull(Parent), Peer = ctx.ResolveOrNull(Peer) };
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
+    public override void Validate(ValidationContext ctx) { }
 }

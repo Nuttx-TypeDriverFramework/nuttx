@@ -25,8 +25,8 @@ public sealed class UsbMscFamily : IFamilyPackage
     private static readonly CValue FamilyConfigSchemaPrototype = new CStruct(
         FamilyConfigStructType,
         [
-            new CField("vendor_str", new CStr("ICS     ")),
-            new CField("product_str", new CStr("SD Card Reader  ")),
+            new CField("vendor_str", new CStr("NuttX   ")),
+            new CField("product_str", new CStr("Mass Storage    ")),
             new CField("revision_str", new CStr("1.00")),
             new CField("io_buf", new CRefStorage(new StorageRequest("proto_usb_msc_io", DefaultIoBufBytes, ChipCacheGeometry.MinDmaAlignBytes))),
             new CField("io_buf_bytes", new CInt(DefaultIoBufBytes, CIntKind.U32)),
@@ -78,7 +78,7 @@ public sealed class UsbMscFamily : IFamilyPackage
 
     public string? DescribeDevice(IDeviceNode node)
     {
-        if (node is UsbMscFunction msc)
+        if (node is UsbMsc msc)
         {
             string epInfo = msc.CompiledAllocation is { } a
                 ? $"IF {a.FirstInterface}, Bulk EP{a.EpBulkIn} IN / EP{a.EpBulkOut} OUT"
@@ -473,118 +473,89 @@ public sealed class UsbMscFamily : IFamilyPackage
         ((value + align - 1UL) / align) * align;
 }
 
-public sealed class UsbMscFunction : IUsbFunctionNode, IExtraConfigNode
+public sealed record UsbMsc : DeviceNode, IUsbFunctionNode, IExtraConfigNode, IBindableDeviceNode
 {
     private static readonly IReadOnlyList<string> RequiredExtraSymbols = [BlockFamily.Ref.ConfigSymbol];
 
-    private readonly StorageRequest ioBufStorage;
-    private readonly StorageRequest cbwCswStorage;
+    private StorageRequest? ioBufStorage;
+    private StorageRequest? cbwCswStorage;
 
-    private UsbMscFunction(
+    public UsbMsc(
         string name,
-        IDeviceNode parent,
-        string interfaceName,
-        string vendorStr,
-        string productStr,
-        string revisionStr,
-        uint ioBufSectors,
-        byte? bulkInEp,
-        byte? bulkOutEp,
-        CompiledUsbFunctionAllocation? compiledAllocation,
-        SourceRef source)
-    {
-        Name = name;
-        Parent = parent;
-        InterfaceName = interfaceName;
-        VendorStr = vendorStr;
-        ProductStr = productStr;
-        RevisionStr = revisionStr;
-        IoBufSectors = ioBufSectors;
-        ManualBulkInEp = bulkInEp;
-        ManualBulkOutEp = bulkOutEp;
-        CompiledAllocation = compiledAllocation;
-        Source = source;
-
-        uint cacheLine = ResolveCacheLineBytes(parent);
-        IoBufBytes = checked(ioBufSectors * UsbMscFamily.SectorBytes);
-        uint maxMps = ResolveMaxMps(parent, compiledAllocation);
-        CbwCswBytes = Math.Max(maxMps, Math.Max(UsbDescriptorLimits.FsMaxPacketSize, cacheLine));
-
-        ioBufStorage = new StorageRequest($"{name}_io_buf", IoBufBytes, cacheLine);
-        cbwCswStorage = new StorageRequest($"{name}_cbw_csw_buf", CbwCswBytes, cacheLine);
-    }
-
-    public static UsbMscFunction Create(
-        string name,
-        IUsbDeviceNode parent,
-        string interfaceName = "USB Mass Storage",
-        string vendorStr = "ICS     ",
-        string productStr = "SD Card Reader  ",
-        string revisionStr = "1.00",
-        uint ioBufSectors = UsbMscFamily.DefaultIoBufSectors,
-        byte? bulkInEp = null,
-        byte? bulkOutEp = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
+        : base(name, callerFile, callerMember)
     {
-        ArgumentNullException.ThrowIfNull(parent);
-        return new UsbMscFunction(
-            name,
-            parent,
-            interfaceName ?? string.Empty,
-            vendorStr ?? string.Empty,
-            productStr ?? string.Empty,
-            revisionStr ?? string.Empty,
-            ioBufSectors,
-            bulkInEp,
-            bulkOutEp,
-            compiledAllocation: null,
-            new SourceRef(callerFile, callerMember));
     }
 
-    public string Name { get; }
-    public IDeviceNode Parent { get; }
-    public FamilyRef Family => UsbMscFamily.Ref;
-    public DriverRef Driver => UsbMscFamily.BuiltInDriver;
-    public SourceRef Source { get; }
-    public InitLevel Level => InitLevel.External;
-    public IEnumerable<ResourceUse> Resources => [];
-    public IEnumerable<StorageRequest> Storage => [ioBufStorage, cbwCswStorage];
-    public CValue HwConfig => UsbMscFamily.DriverConfigValue;
+    public IUsbDeviceNode? Parent { get; init; }
+    protected override IDeviceNode? ParentNode => Parent;
+    public override FamilyRef Family => UsbMscFamily.Ref;
+    public override DriverRef Driver => UsbMscFamily.BuiltInDriver;
+    public override InitLevel Level => InitLevel.External;
+    public override IEnumerable<ResourceUse> Resources => [];
+    public override CValue HwConfig => UsbMscFamily.DriverConfigValue;
     public IReadOnlyList<string> ExtraConfigSymbols => RequiredExtraSymbols;
 
     public UsbFunctionKind FunctionKind => UsbFunctionKind.MscBot;
-    public string InterfaceName { get; }
-    public string VendorStr { get; }
-    public string ProductStr { get; }
-    public string RevisionStr { get; }
-    public uint IoBufSectors { get; }
-    public uint IoBufBytes { get; }
-    public uint CbwCswBytes { get; }
+    public string InterfaceName { get; init; } = "USB Mass Storage";
+    public string VendorStr { get; init; } = "NuttX   ";
+    public string ProductStr { get; init; } = "Mass Storage    ";
+    public string RevisionStr { get; init; } = "1.00";
+    public uint IoBufSectors { get; init; } = UsbMscFamily.DefaultIoBufSectors;
     public byte? ManualIntInEp => null;
-    public byte? ManualBulkInEp { get; }
-    public byte? ManualBulkOutEp { get; }
-    public CompiledUsbFunctionAllocation? CompiledAllocation { get; }
+    public byte? ManualBulkInEp { get; init; }
+    public byte? ManualBulkOutEp { get; init; }
+    public CompiledUsbFunctionAllocation? CompiledAllocation { get; init; }
 
-    public IUsbFunctionNode WithCompiledAllocation(IDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation)
+    public uint IoBufBytes
+    {
+        get
+        {
+            ulong bytes64 = (ulong)IoBufSectors * UsbMscFamily.SectorBytes;
+            return bytes64 <= uint.MaxValue ? (uint)bytes64 : 0u;
+        }
+    }
+
+    public uint CbwCswBytes =>
+        Math.Max(
+            ResolveMaxMps(Parent, CompiledAllocation),
+            Math.Max(UsbDescriptorLimits.FsMaxPacketSize, ResolveCacheLineBytes(Parent)));
+
+    private StorageRequest IoBufStorage =>
+        StorageRequest.GetOrRebuild(ref ioBufStorage, $"{Name}_io_buf", IoBufBytes, ResolveCacheLineBytes(Parent));
+
+    private StorageRequest CbwCswStorage =>
+        StorageRequest.GetOrRebuild(ref cbwCswStorage, $"{Name}_cbw_csw_buf", CbwCswBytes, ResolveCacheLineBytes(Parent));
+
+    public override IEnumerable<StorageRequest> Storage => [IoBufStorage, CbwCswStorage];
+
+    public IUsbFunctionNode WithCompiledAllocation(IUsbDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation)
     {
         ArgumentNullException.ThrowIfNull(compiledParent);
         ArgumentNullException.ThrowIfNull(allocation);
-        return new UsbMscFunction(
-            Name,
-            compiledParent,
-            InterfaceName,
-            VendorStr,
-            ProductStr,
-            RevisionStr,
-            IoBufSectors,
-            ManualBulkInEp,
-            ManualBulkOutEp,
-            allocation,
-            Source);
+        return this with { Parent = compiledParent, CompiledAllocation = allocation };
     }
 
-    public CValue FamilyConfig
+    public IDeviceNode Bind(NodeBindContext ctx)
+    {
+        IDeviceNode? effectiveParent = ctx.AssignedParent ?? ctx.ResolveOrNull(Parent);
+        if (ctx.IsRemapOnly)
+            return this with { Parent = effectiveParent as IUsbDeviceNode ?? Parent };
+
+        if (effectiveParent is not IUsbDeviceNode usbParent)
+        {
+            ctx.Error(Source, "OSCFG_TOPOLOGY",
+                $"USB MSC function '{Name}' parent must be an IUsbDeviceNode.");
+            return this with { Parent = null, CompiledAllocation = null };
+        }
+
+        return this with { Parent = usbParent, CompiledAllocation = null };
+    }
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
+
+    public override CValue FamilyConfig
     {
         get
         {
@@ -594,12 +565,12 @@ public sealed class UsbMscFunction : IUsbFunctionNode, IExtraConfigNode
             return new CStruct(
                 UsbMscFamily.Ref.FamilyConfigType,
                 [
-                    new CField("vendor_str", new CStr(VendorStr)),
-                    new CField("product_str", new CStr(ProductStr)),
-                    new CField("revision_str", new CStr(RevisionStr)),
-                    new CField("io_buf", new CRefStorage(ioBufStorage)),
+                    new CField("vendor_str", new CStr(VendorStr ?? string.Empty)),
+                    new CField("product_str", new CStr(ProductStr ?? string.Empty)),
+                    new CField("revision_str", new CStr(RevisionStr ?? string.Empty)),
+                    new CField("io_buf", new CRefStorage(IoBufStorage)),
                     new CField("io_buf_bytes", new CInt(IoBufBytes, CIntKind.U32)),
-                    new CField("cbw_csw_buf", new CRefStorage(cbwCswStorage)),
+                    new CField("cbw_csw_buf", new CRefStorage(CbwCswStorage)),
                     new CField("cbw_csw_bytes", new CInt(CbwCswBytes, CIntKind.U32)),
                     new CField("fs_mps", new CInt(fsMps, CIntKind.U16)),
                     new CField("hs_mps", new CInt(hsMps, CIntKind.U16)),
@@ -610,13 +581,13 @@ public sealed class UsbMscFunction : IUsbFunctionNode, IExtraConfigNode
         }
     }
 
-    public void Validate(ValidationContext ctx)
+    public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
 
         FamilyDmaValidation.ValidateStandaloneDeviceName(ctx, Source, Name);
 
-        if (Parent is not IUsbDeviceNode)
+        if (Parent is null)
         {
             ctx.Error(Source, "OSCFG_TOPOLOGY",
                 $"USB MSC function '{Name}' parent must be an IUsbDeviceNode.");
@@ -635,11 +606,12 @@ public sealed class UsbMscFunction : IUsbFunctionNode, IExtraConfigNode
         uint cacheLine = ResolveCacheLineBytes(Parent);
         uint maxMps = ResolveMaxMps(Parent, CompiledAllocation);
         uint minCbwAlign = Math.Max(maxMps, cacheLine);
-        if (CbwCswBytes < maxMps || CbwCswBytes < UsbDescriptorLimits.FsMaxPacketSize ||
-            (CbwCswBytes % minCbwAlign) != 0u)
+        uint cbwCswBytes = CbwCswBytes;
+        if (cbwCswBytes < maxMps || cbwCswBytes < UsbDescriptorLimits.FsMaxPacketSize ||
+            (cbwCswBytes % minCbwAlign) != 0u)
         {
             ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"USB MSC function '{Name}' CbwCswBytes ({CbwCswBytes}) must be a multiple of {minCbwAlign} and >= {maxMps}.");
+                $"USB MSC function '{Name}' CbwCswBytes ({cbwCswBytes}) must be a multiple of {minCbwAlign} and >= {maxMps}.");
         }
 
         if (CompiledAllocation is null)
@@ -649,9 +621,9 @@ public sealed class UsbMscFunction : IUsbFunctionNode, IExtraConfigNode
         }
     }
 
-    private static uint ResolveCacheLineBytes(IDeviceNode parent) =>
-        parent is IUsbDeviceNode usb
-            ? usb.CacheLineBytes
+    private static uint ResolveCacheLineBytes(IUsbDeviceNode? parent) =>
+        parent is not null
+            ? parent.CacheLineBytes
             : FamilyDmaValidation.ResolveDcacheLineBytes(null);
 
     private static void ValidateInquiryAscii(
@@ -659,7 +631,7 @@ public sealed class UsbMscFunction : IUsbFunctionNode, IExtraConfigNode
         SourceRef source,
         string devName,
         string fieldName,
-        string value,
+        string? value,
         int maxLen)
     {
         if (string.IsNullOrEmpty(value) || value.Length > maxLen)
@@ -680,12 +652,12 @@ public sealed class UsbMscFunction : IUsbFunctionNode, IExtraConfigNode
         }
     }
 
-    private static uint ResolveMaxMps(IDeviceNode parent, CompiledUsbFunctionAllocation? alloc)
+    private static uint ResolveMaxMps(IUsbDeviceNode? parent, CompiledUsbFunctionAllocation? alloc)
     {
         if (alloc is not null)
             return Math.Max((uint)alloc.HsMps, (uint)alloc.FsMps);
 
-        return parent is IUsbDeviceNode usb && usb.Phy == UsbPhyKind.ExternalUlpiHs
+        return parent is not null && parent.Phy == UsbPhyKind.ExternalUlpiHs
             ? UsbDescriptorLimits.HsMaxPacketSize
             : UsbDescriptorLimits.FsMaxPacketSize;
     }

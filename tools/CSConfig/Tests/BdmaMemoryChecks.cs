@@ -231,25 +231,27 @@ var h723 = STM32H723ZGT6.Chip;
 // 4. Positive: ADC3 stream (BDMA dynamic os_dma_alloc ring) + I2C4 (BDMA) + SPI6 (BDMA)
 {
     var clk = CreateBdmaClockPlan();
-    var tim6 = Stm32H7Tim.CreateTrigger("tim6", h723, clk, h723.TIM6, sampleHz: 10_000);
-    var adc3Stream = Stm32H7AdcStream.Create(
-        "adc3_wave", h723, clk, h723.ADC3,
-        resolution: AdcResolution.Bits12,
-        vref: AdcVref.External(3300),
-        trigger: AdcTrigger.TimTrgo(tim6),
-        dma: h723.BDMA.Channel1,
-        ringFrames: 128,
-        channels: [AdcStreamChannel.SingleEnded(h723.PC2_C)]);
-    var i2c4 = Stm32H7I2c.Create(
-        "i2c4", h723, clk, h723.I2C4,
-        scl: h723.PD12, sda: h723.PD13,
-        speedHz: 400_000, transport: TransportMode.Dma,
-        rxDma: h723.BDMA.Channel2, txDma: h723.BDMA.Channel3);
-    var spi6 = Stm32H7Spi.Create(
-        "spi6", h723, clk, h723.SPI6,
-        sck: h723.PG13, miso: h723.PG12, mosi: h723.PG14,
-        maxHz: 10_000_000, transport: TransportMode.Dma,
-        rxDma: h723.BDMA.Channel4, txDma: h723.BDMA.Channel5);
+    var tim6 = Tim.Trigger("tim6", h723.TIM6, sampleHz: 10_000);
+    var adc3Stream = new AdcStream("adc3_wave", h723.ADC3)
+    {
+        Resolution = AdcResolution.Bits12,
+        Trigger = AdcTrigger.TimTrgo(tim6),
+        Dma = h723.BDMA.Channel1,
+        RingFrames = 128,
+        Channels = [AdcChannelSpec.SingleEnded(h723.PC2_C)]
+    };
+    var i2c4 = new I2c("i2c4", h723.I2C4)
+    {
+        Scl = h723.PD12, Sda = h723.PD13,
+        SpeedHz = 400_000,
+        Transfer = Io.Dma(rx: h723.BDMA.Channel2, tx: h723.BDMA.Channel3)
+    };
+    var spi6 = new Spi("spi6", h723.SPI6)
+    {
+        Sck = h723.PG13, Miso = h723.PG12, Mosi = h723.PG14,
+        MaxHz = 10_000_000,
+        Transfer = Io.Dma(rx: h723.BDMA.Channel4, tx: h723.BDMA.Channel5)
+    };
 
     Check(!adc3Stream.Storage.Any(), "ADC3 BDMA stream must not allocate a static AXI ring storage pool.");
     Check(adc3Stream.DmaRegionBudgets.Count == 1 &&
@@ -312,52 +314,62 @@ var h723 = STM32H723ZGT6.Chip;
 // 5. Negative cross-domain checks -> OSCFG_DMA_DOMAIN
 {
     var clk = CreateBdmaClockPlan();
-    var tim6 = Stm32H7Tim.CreateTrigger("tim6", h723, clk, h723.TIM6, sampleHz: 10_000);
+    var tim6 = Tim.Trigger("tim6", h723.TIM6, sampleHz: 10_000).Bind(h723, clk);
 
     ExpectDeviceError(
-        Stm32H7Adc.Create("adc3_bad", h723, clk, h723.ADC3,
-            resolution: AdcResolution.Bits12, transport: TransportMode.Dma, dma: h723.DMA1.Stream0),
+        new Adc("adc3_bad", h723.ADC3) { Resolution = AdcResolution.Bits12, Transfer = Io.Dma(h723.DMA1.Stream0) }.Bind(h723, clk),
         "OSCFG_DMA_DOMAIN", "ADC3 + DMA1");
 
     ExpectDeviceError(
-        Stm32H7AdcStream.Create("adc3_stream_bad", h723, clk, h723.ADC3,
-            AdcResolution.Bits12, AdcVref.External(3300), AdcTrigger.TimTrgo(tim6),
-            h723.DMA1.Stream0, ringFrames: 64, [AdcStreamChannel.SingleEnded(h723.PC2_C)]),
+        new AdcStream("adc3_stream_bad", h723.ADC3)
+        {
+            Resolution = AdcResolution.Bits12, Trigger = AdcTrigger.TimTrgo(tim6),
+            Dma = h723.DMA1.Stream0, RingFrames = 64, Channels = [AdcChannelSpec.SingleEnded(h723.PC2_C)]
+        }.Bind(h723, clk),
         "OSCFG_DMA_DOMAIN", "ADC3 Stream + DMA1");
 
     ExpectDeviceError(
-        Stm32H7Adc.Create("adc1_bad", h723, clk, h723.ADC1,
-            resolution: AdcResolution.Bits16, transport: TransportMode.Dma, dma: h723.BDMA.Channel0),
+        new Adc("adc1_bad", h723.ADC1) { Resolution = AdcResolution.Bits16, Transfer = Io.Dma(h723.BDMA.Channel0) }.Bind(h723, clk),
         "OSCFG_DMA_DOMAIN", "ADC1 + BDMA");
 
     ExpectDeviceError(
-        Stm32H7AdcStream.Create("adc1_stream_bad", h723, clk, h723.ADC1,
-            AdcResolution.Bits16, AdcVref.External(3300), AdcTrigger.TimTrgo(tim6),
-            h723.BDMA.Channel0, ringFrames: 64, [AdcStreamChannel.SingleEnded(h723.PA6)]),
+        new AdcStream("adc1_stream_bad", h723.ADC1)
+        {
+            Resolution = AdcResolution.Bits16, Trigger = AdcTrigger.TimTrgo(tim6),
+            Dma = h723.BDMA.Channel0, RingFrames = 64, Channels = [AdcChannelSpec.SingleEnded(h723.PA6)]
+        }.Bind(h723, clk),
         "OSCFG_DMA_DOMAIN", "ADC1 Stream + BDMA");
 
     ExpectDeviceError(
-        Stm32H7I2c.Create("i2c3_bad", h723, clk, h723.I2C3,
-            scl: h723.PA8, sda: h723.PC9, speedHz: 400_000,
-            transport: TransportMode.Dma, rxDma: h723.BDMA.Channel0, txDma: h723.BDMA.Channel1),
+        new I2c("i2c3_bad", h723.I2C3)
+        {
+            Scl = h723.PA8, Sda = h723.PC9, SpeedHz = 400_000,
+            Transfer = Io.Dma(rx: h723.BDMA.Channel0, tx: h723.BDMA.Channel1)
+        }.Bind(h723, clk),
         "OSCFG_DMA_DOMAIN", "I2C3 + BDMA");
 
     ExpectDeviceError(
-        Stm32H7I2c.Create("i2c4_bad", h723, clk, h723.I2C4,
-            scl: h723.PD12, sda: h723.PD13, speedHz: 400_000,
-            transport: TransportMode.Dma, rxDma: h723.DMA1.Stream0, txDma: h723.DMA1.Stream1),
+        new I2c("i2c4_bad", h723.I2C4)
+        {
+            Scl = h723.PD12, Sda = h723.PD13, SpeedHz = 400_000,
+            Transfer = Io.Dma(rx: h723.DMA1.Stream0, tx: h723.DMA1.Stream1)
+        }.Bind(h723, clk),
         "OSCFG_DMA_DOMAIN", "I2C4 + DMA1");
 
     ExpectDeviceError(
-        Stm32H7Spi.Create("spi1_bad", h723, clk, h723.SPI1,
-            sck: h723.PA5, miso: h723.PA6, mosi: h723.PA7,
-            transport: TransportMode.Dma, rxDma: h723.BDMA.Channel0, txDma: h723.BDMA.Channel1),
+        new Spi("spi1_bad", h723.SPI1)
+        {
+            Sck = h723.PA5, Miso = h723.PA6, Mosi = h723.PA7,
+            Transfer = Io.Dma(rx: h723.BDMA.Channel0, tx: h723.BDMA.Channel1)
+        }.Bind(h723, clk),
         "OSCFG_DMA_DOMAIN", "SPI1 + BDMA");
 
     ExpectDeviceError(
-        Stm32H7Spi.Create("spi6_bad", h723, clk, h723.SPI6,
-            sck: h723.PG13, miso: h723.PG12, mosi: h723.PG14,
-            transport: TransportMode.Dma, rxDma: h723.DMA1.Stream0, txDma: h723.DMA1.Stream1),
+        new Spi("spi6_bad", h723.SPI6)
+        {
+            Sck = h723.PG13, Miso = h723.PG12, Mosi = h723.PG14,
+            Transfer = Io.Dma(rx: h723.DMA1.Stream0, tx: h723.DMA1.Stream1)
+        }.Bind(h723, clk),
         "OSCFG_DMA_DOMAIN", "SPI6 + DMA1");
 }
 
@@ -434,22 +446,30 @@ var h723 = STM32H723ZGT6.Chip;
 // 7. Negative & Positive: Build-time DMA memory budget validation -> OSCFG_MEMORY_BUDGET
 {
     var clk = CreateBdmaClockPlan();
-    var tim6 = Stm32H7Tim.CreateTrigger("tim6", h723, clk, h723.TIM6, sampleHz: 10_000);
+    var tim6 = Tim.Trigger("tim6", h723.TIM6, sampleHz: 10_000);
 
     // 7a. ADC3 BDMA stream requesting > 14 KB (14336 B + 32 B + 2 KB platform reserve > 16 KB D3_SRAM4) -> OSCFG_MEMORY_BUDGET
-    var hugeAdc3 = Stm32H7AdcStream.Create(
-        "adc3_huge", h723, clk, h723.ADC3,
-        AdcResolution.Bits12, AdcVref.External(3300), AdcTrigger.TimTrgo(tim6),
-        h723.BDMA.Channel0, ringFrames: 7168, [AdcStreamChannel.SingleEnded(h723.PC2_C)]);
+    var hugeAdc3 = new AdcStream("adc3_huge", h723.ADC3)
+    {
+        Resolution = AdcResolution.Bits12,
+        Trigger = AdcTrigger.TimTrgo(tim6),
+        Dma = h723.BDMA.Channel0,
+        RingFrames = 7168,
+        Channels = [AdcChannelSpec.SingleEnded(h723.PC2_C)]
+    };
     ExpectProfileError("ADC3 14 KB ring + 2 KB BDMA bounce reserve on 16 KB D3_SRAM4",
         new CustomBoard("budget-d3-overflow", clk, [tim6, hugeAdc3]),
         "OSCFG_MEMORY_BUDGET");
 
     // 7a-pos. ADC3 BDMA stream requesting 12 KB (12288 B + 32 B + 2080 B = 14400 B <= 16 KB D3_SRAM4) must pass
-    var fitAdc3 = Stm32H7AdcStream.Create(
-        "adc3_fit", h723, clk, h723.ADC3,
-        AdcResolution.Bits12, AdcVref.External(3300), AdcTrigger.TimTrgo(tim6),
-        h723.BDMA.Channel0, ringFrames: 6144, [AdcStreamChannel.SingleEnded(h723.PC2_C)]);
+    var fitAdc3 = new AdcStream("adc3_fit", h723.ADC3)
+    {
+        Resolution = AdcResolution.Bits12,
+        Trigger = AdcTrigger.TimTrgo(tim6),
+        Dma = h723.BDMA.Channel0,
+        RingFrames = 6144,
+        Channels = [AdcChannelSpec.SingleEnded(h723.PC2_C)]
+    };
     var okAdc3Fit = HardwareProfile.From(new CustomBoard("budget-d3-fits", clk, [tim6, fitAdc3]));
     okAdc3Fit.Validate();
 
@@ -535,7 +555,7 @@ var h723 = STM32H723ZGT6.Chip;
 
 Console.WriteLine("BdmaMemoryChecks passed.");
 
-static Stm32H7ClockPlanAdapter CreateBdmaClockPlan() => Stm32H7Clock.From(new H723ClockPlan
+static H723ClockPlan CreateBdmaClockPlan() => new()
 {
     HseCrystalHz = 8_000_000,
     Pll1Source = Pll1ClockSource.HseCrystal,
@@ -547,7 +567,7 @@ static Stm32H7ClockPlanAdapter CreateBdmaClockPlan() => Stm32H7Clock.From(new H7
     SystemSource = SystemClockSource.Pll1P,
     CpuDivider = 1, AhbDivider = 2,
     Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-});
+};
 
 static void ExpectDeviceError(IDeviceNode node, string category, string label)
 {
@@ -580,7 +600,7 @@ static void Check(bool condition, string message)
 
 sealed class CustomBoard(
     string name,
-    Stm32H7ClockPlanAdapter clock,
+    H723ClockPlan clock,
     IReadOnlyList<IDeviceNode> devices,
     IReadOnlyList<string>? manualHeapWindows = null,
     bool allowNullManualHeapWindows = false) : BoardDefinition

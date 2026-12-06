@@ -39,7 +39,7 @@ Check(!File.Exists(Path.Combine(w25Root, "native", "CMakeLists.txt")),
 foreach (string relPath in new[]
 {
     "module.json",
-    Path.Combine("host", "W25qxxNode.cs"),
+    Path.Combine("host", "W25qxx.cs"),
     Path.Combine("native", "include", "w25qxx", "w25qxx.h"),
     Path.Combine("native", "w25qxx.c"),
     "CMakeLists.txt",
@@ -100,7 +100,7 @@ HardwareProfile LoadW25TestBoard(string boardCs, string? derivedCs = null)
 
 const string ClockSnippet = """
     static readonly PartSelection H7 = STM32H723ZGT6.Chip;
-    static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000,
         Pll1Source = Pll1ClockSource.HseCrystal,
@@ -114,7 +114,7 @@ const string ClockSnippet = """
         Apb2Divider = 2,
         Apb3Divider = 2,
         Apb4Divider = 2
-    });
+    };
     """;
 
 // 2a. Two W25Qxx slaves claiming the same CS pin PE4
@@ -134,9 +134,9 @@ const string ClockSnippet = """
             public sealed class DuplicateCsPinBoard : BoardDefinition
             {
                 {{ClockSnippet}}
-                private Stm32H7SpiNode SpiBus => Stm32H7Spi.Create("spi4", H7, Clk, H7.SPI4, H7.PE2, H7.PE5, H7.PE6);
-                private W25qxxNode FlashPrimary(ISpiBus bus) => W25qxx.Create("flash0", bus, cs: H7.PE4);
-                private W25qxxNode FlashSecondary(ISpiBus bus) => W25qxx.Create("flash1", bus, cs: H7.PE4);
+                private Spi SpiBus => new("spi4", H7.SPI4) { Sck = H7.PE2, Miso = H7.PE5, Mosi = H7.PE6 };
+                private W25qxx FlashPrimary(ISpiBus bus) => new("flash0") { Parent = bus, Cs = H7.PE4.ActiveLow() };
+                private W25qxx FlashSecondary(ISpiBus bus) => new("flash1") { Parent = bus, Cs = H7.PE4.ActiveLow() };
 
                 public override string Name => "dup-cs-board";
                 public override IChip Chip => H7;
@@ -148,14 +148,14 @@ const string ClockSnippet = """
                         var bus = SpiBus;
                         return
                         [
-                            Stm32H7Uart.Create("uart0", H7, Clk, H7.USART1, H7.PA9, H7.PA10, UartFamily.Line(115200), UartRx.Raw()),
+                            new Uart("uart0", H7.USART1) { Tx = H7.PA9, Rx = H7.PA10 },
                             bus,
                             FlashPrimary(bus),
                             FlashSecondary(bus)
                         ];
                     }
                 }
-                public override Aliases Aliases => new() { ["debug"] = "uart0" };
+                public override Aliases Aliases => [Alias.Required("debug", "uart0")];
                 public override Chosen Chosen => new() { Console = "uart0" };
                 public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
             }
@@ -192,9 +192,9 @@ const string ClockSnippet = """
             public sealed class CsConflictsWithUartBoard : BoardDefinition
             {
                 {{ClockSnippet}}
-                private Stm32H7UartNode ConsoleUart =>
-                    Stm32H7Uart.Create("uart0", H7, Clk, H7.USART1, H7.PA9, H7.PA10, UartFamily.Line(115200), UartRx.Raw());
-                private W25qxxNode FlashBadCs(ISpiBus bus) => W25qxx.Create("flash0", bus, cs: H7.PA9);
+                private Uart ConsoleUart =>
+                    new("uart0", H7.USART1) { Tx = H7.PA9, Rx = H7.PA10 };
+                private W25qxx FlashBadCs(ISpiBus bus) => new("flash0") { Parent = bus, Cs = H7.PA9.ActiveLow() };
 
                 public override string Name => "uart-cs-conflict-board";
                 public override IChip Chip => H7;
@@ -203,11 +203,11 @@ const string ClockSnippet = """
                 {
                     get
                     {
-                        var bus = Stm32H7Spi.Create("spi4", H7, Clk, H7.SPI4, H7.PE2, H7.PE5, H7.PE6);
+                        var bus = new Spi("spi4", H7.SPI4) { Sck = H7.PE2, Miso = H7.PE5, Mosi = H7.PE6 };
                         return [ConsoleUart, bus, FlashBadCs(bus)];
                     }
                 }
-                public override Aliases Aliases => new() { ["debug"] = "uart0" };
+                public override Aliases Aliases => [Alias.Required("debug", "uart0")];
                 public override Chosen Chosen => new() { Console = "uart0" };
                 public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
             }
@@ -242,22 +242,21 @@ const string ClockSnippet = """
             public override string Name => "valid-dual-slave";
             public override IChip Chip => H7;
             public override IClockPlan Clock => Clk;
-            public override IEnumerable<IDeviceNode> Devices
-            {
-                get
+            public override IEnumerable<IDeviceNode> Devices =>
+            [
+                new Uart("uart0", H7.USART1) { Tx = H7.PA9, Rx = H7.PA10 },
+                new Spi("spi4", H7.SPI4)
                 {
-                    var bus = Stm32H7Spi.Create("spi4", H7, Clk, H7.SPI4, H7.PE2, H7.PE5, H7.PE6,
-                        transport: TransportMode.Dma, rxDma: H7.DMA1.Stream4, txDma: H7.DMA1.Stream5);
-                    return
+                    Sck = H7.PE2, Miso = H7.PE5, Mosi = H7.PE6,
+                    Transfer = Io.Dma(rx: H7.DMA1.Stream4, tx: H7.DMA1.Stream5),
+                    Devices =
                     [
-                        Stm32H7Uart.Create("uart0", H7, Clk, H7.USART1, H7.PA9, H7.PA10, UartFamily.Line(115200), UartRx.Raw()),
-                        bus,
-                        W25qxx.Create("flash0", bus, cs: H7.PE4),
-                        W25qxx.Create("flash1", bus, cs: H7.PE3)
-                    ];
+                        new W25qxx("flash0") { Cs = H7.PE4.ActiveLow() },
+                        new W25qxx("flash1") { Cs = H7.PE3.ActiveLow() }
+                    ]
                 }
-            }
-            public override Aliases Aliases => new() { ["debug"] = "uart0", ["storage"] = "flash0" };
+            ];
+            public override Aliases Aliases => [Alias.Required("debug", "uart0"), Alias.Required("storage", "flash0")];
             public override Chosen Chosen => new() { Console = "uart0" };
             public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
         }
@@ -266,7 +265,7 @@ const string ClockSnippet = """
     Check(dualSlaveProfile.MainPlatform.Devices.Count == 4, "ValidDualSlaveBoard must contain uart0, spi4, flash0, flash1.");
 
     var h7 = STM32H723ZGT6.Chip;
-    var clk = Stm32H7Clock.From(new H723ClockPlan
+    var clk = new H723ClockPlan
     {
         HseCrystalHz = 8_000_000,
         Pll1Source = Pll1ClockSource.HseCrystal,
@@ -274,24 +273,30 @@ const string ClockSnippet = """
         SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2,
         Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
 
     // Pure-Poll SPI4 bus omits IRQ and DMA resources cleanly
-    var pollSpi = Stm32H7Spi.Create("spi4_poll", h7, clk, h7.SPI4, h7.PE2, h7.PE5, h7.PE6,
-        maxHz: 20_000_000, transport: TransportMode.Poll);
+    var pollSpi = new Spi("spi4_poll", h7.SPI4)
+    {
+        Sck = h7.PE2, Miso = h7.PE5, Mosi = h7.PE6,
+        MaxHz = 20_000_000, Transfer = Io.Poll
+    }.Bind(h7, clk);
     var pollCtx = new ValidationContext();
     pollSpi.Validate(pollCtx);
     Check(!pollCtx.HasErrors, $"Poll SPI4 must validate cleanly, got: {string.Join("; ", pollCtx.Errors)}");
     Check(!pollSpi.Resources.Any(r => Equals(r.Provider, Stm32H7Providers.Irq) || Equals(r.Provider, Stm32H7Providers.Dma)),
         "Poll SPI4 must emit zero IRQ and zero DMA resources.");
 
-    // Invalid DMA priority enum value on Stm32H7Spi must be rejected with OSCFG_DMA_EXHAUSTED
-    var badPrioSpi = Stm32H7Spi.Create("spi4_bad_prio", h7, clk, h7.SPI4, h7.PE2, h7.PE5, h7.PE6,
-        maxHz: 20_000_000, transport: TransportMode.Irq, rxDmaPriority: (Stm32H7DmaPriority)99);
+    // Invalid DMA priority enum value on Spi must be rejected with OSCFG_DMA_EXHAUSTED
+    var badPrioSpi = new Spi("spi4_bad_prio", h7.SPI4)
+    {
+        Sck = h7.PE2, Miso = h7.PE5, Mosi = h7.PE6,
+        MaxHz = 20_000_000, Transfer = Io.Irq, RxDmaPriority = (Stm32H7DmaPriority)99
+    }.Bind(h7, clk);
     var badPrioCtx = new ValidationContext();
     badPrioSpi.Validate(badPrioCtx);
     Check(badPrioCtx.Errors.Any(e => e.Category == "OSCFG_DMA_EXHAUSTED"),
-        "Invalid Stm32H7Spi DMA priority must emit OSCFG_DMA_EXHAUSTED.");
+        "Invalid Spi DMA priority must emit OSCFG_DMA_EXHAUSTED.");
 }
 
 // 3. DEC-8 Driver Inclusion & Promptless W25QXX discovery
@@ -316,31 +321,29 @@ var multiProfile = LoadW25TestBoard(
     public class ReservedSpiW25qMainBoard : BoardDefinition
     {
         internal static readonly PartSelection H7 = STM32H723ZGT6.Chip;
-        internal static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+        internal static readonly H723ClockPlan Clk = new()
         {
             HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal, Pll1M = 4, Pll1N = 275, Pll1P = 1,
             SystemSource = SystemClockSource.Pll1P, CpuDivider = 1, AhbDivider = 2,
             Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-        });
+        };
 
         public override string Name => "ics-stm32h723zg";
         public override IChip Chip => H7;
         public override IClockPlan Clock => Clk;
         public override IEnumerable<IDeviceNode> Devices =>
         [
-            Stm32H7Uart.Create("uart0", H7, Clk, H7.USART1, H7.PA9, H7.PA10, UartFamily.Line(115200), UartRx.Raw(),
-                txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: H7.DMA1.Stream0, txDma: H7.DMA1.Stream1),
-            Stm32H7Uart.Create("uart1", H7, Clk, H7.USART2, H7.PD5, H7.PA3, UartFamily.Line(115200), UartRx.Raw(),
-                txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: H7.DMA1.Stream2, txDma: H7.DMA1.Stream3)
+            new Uart("uart0", H7.USART1) { Tx = H7.PA9, Rx = H7.PA10, RxIo = Io.Dma(H7.DMA1.Stream0), TxIo = Io.Dma(H7.DMA1.Stream1) },
+            new Uart("uart1", H7.USART2) { Tx = H7.PD5, Rx = H7.PA3, RxIo = Io.Dma(H7.DMA1.Stream2), TxIo = Io.Dma(H7.DMA1.Stream3) }
         ];
-        public override Aliases Aliases => new() { ["debug"] = "uart0", ["modbus"] = "uart1" };
+        public override Aliases Aliases => [Alias.Required("debug", "uart0"), Alias.Required("modbus", "uart1")];
         public override Chosen Chosen => new() { Console = "uart0" };
         public override FirmwareDecl Firmware => new()
         {
             Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
             AlsoSupport =
             [
-                Stm32H7Spi.Support(maxDevices: 1, transport: TransportMode.Dma),
+                Spi.Support(maxDevices: 1, transport: TransportMode.Dma),
                 W25qxx.Support(maxDevices: 1)
             ],
             OptionalAliases = [("storage", MtdFamily.Ref)]
@@ -363,26 +366,26 @@ var multiProfile = LoadW25TestBoard(
             get
             {
                 var h7 = ReservedSpiW25qMainBoard.H7;
-                var clk = ReservedSpiW25qMainBoard.Clk;
-                var spi4 = Stm32H7Spi.Create("spi4", h7, clk, h7.SPI4, h7.PE2, h7.PE5, h7.PE6,
-                    maxHz: 20_000_000, transport: TransportMode.Dma, rxDma: h7.DMA1.Stream4, txDma: h7.DMA1.Stream5);
                 return
                 [
-                    Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw(),
-                        txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1),
-                    Stm32H7Uart.Create("uart1", h7, clk, h7.USART2, h7.PD5, h7.PA3, UartFamily.Line(115200), UartRx.Raw(),
-                        txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream2, txDma: h7.DMA1.Stream3),
-                    spi4,
-                    W25qxx.Create("flash0", spi4, cs: h7.PE4, maxHz: 20_000_000)
+                    Base.Device("uart0"),
+                    Base.Device("uart1"),
+                    new Spi("spi4", h7.SPI4)
+                    {
+                        Sck = h7.PE2, Miso = h7.PE5, Mosi = h7.PE6,
+                        MaxHz = 20_000_000,
+                        Transfer = Io.Dma(rx: h7.DMA1.Stream4, tx: h7.DMA1.Stream5),
+                        Devices = [new W25qxx("flash0") { Cs = h7.PE4.ActiveLow(), MaxHz = 20_000_000 }]
+                    }
                 ];
             }
         }
-        public override Aliases Aliases => new()
-        {
-            ["debug"] = "uart1",
-            ["modbus"] = "uart0",
-            ["storage"] = "flash0"
-        };
+        public override Aliases Aliases =>
+        [
+            Alias.Bind("debug", "uart1"),
+            Alias.Bind("modbus", "uart0"),
+            Alias.Bind("storage", "flash0")
+        ];
         public override Chosen Chosen => new() { Console = "uart0" };
     }
     """);

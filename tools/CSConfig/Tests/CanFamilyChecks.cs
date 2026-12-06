@@ -187,17 +187,29 @@ var h723 = STM32H723ZGT6.Chip;
 {
     var clk = CreateH723FdcanClockPlan();
 
-    // Positive: Declared in reverse order (FDCAN3, FDCAN1, FDCAN2); each 800 words (total 2400 <= 2559)
-    // 16*1 + 8*2 + 24*(2+16) + 16*(2+16) = 16 + 16 + 432 + 288 = 752 words each -> total 2256 <= 2559
-    var can2 = Stm32H7Fdcan.Create("can2", h723, clk, h723.FDCAN3, tx: h723.PF7, rx: h723.PF6,
-        nominalBps: 500_000, dataBps: 2_000_000, maxPayloadBytes: 64,
-        stdFilters: 16, extFilters: 8, hwRxFifo0Depth: 24, hwTxFifoDepth: 16);
-    var can0 = Stm32H7Fdcan.Create("can0", h723, clk, h723.FDCAN1, tx: h723.PB9, rx: h723.PB8,
-        nominalBps: 500_000, dataBps: 2_000_000, maxPayloadBytes: 64,
-        stdFilters: 16, extFilters: 8, hwRxFifo0Depth: 24, hwTxFifoDepth: 16);
-    var can1 = Stm32H7Fdcan.Create("can1", h723, clk, h723.FDCAN2, tx: h723.PB13, rx: h723.PB12,
-        nominalBps: 500_000, dataBps: 2_000_000, maxPayloadBytes: 64,
-        stdFilters: 16, extFilters: 8, hwRxFifo0Depth: 24, hwTxFifoDepth: 16);
+    // Positive: Declared in reverse order (FDCAN3, FDCAN1, FDCAN2); each 752 words (total 2256 <= 2559)
+    var can2 = new Fdcan("can2", h723.FDCAN3)
+    {
+        Tx = h723.PF7, Rx = h723.PF6,
+        BitRate = CanBitRate.FdBrs(500_000, dataBps: 2_000_000, maxPayloadBytes: 64),
+        StdFilters = 16, ExtFilters = 8, HwRxFifo0Depth = 24, HwTxFifoDepth = 16
+    };
+    // Verify uncompiled EffectiveMessageRamWords fallback returns computed 752 words (never 0!)
+    Check(can2.EffectiveMessageRamWords == 752u && can2.MessageRamWords == 752u,
+        $"Uncompiled Fdcan.EffectiveMessageRamWords must return computed 752 words, got {can2.EffectiveMessageRamWords}.");
+
+    var can0 = new Fdcan("can0", h723.FDCAN1)
+    {
+        Tx = h723.PB9, Rx = h723.PB8,
+        BitRate = CanBitRate.FdBrs(500_000, dataBps: 2_000_000, maxPayloadBytes: 64),
+        StdFilters = 16, ExtFilters = 8, HwRxFifo0Depth = 24, HwTxFifoDepth = 16
+    };
+    var can1 = new Fdcan("can1", h723.FDCAN2)
+    {
+        Tx = h723.PB13, Rx = h723.PB12,
+        BitRate = CanBitRate.FdBrs(500_000, dataBps: 2_000_000, maxPayloadBytes: 64),
+        StdFilters = 16, ExtFilters = 8, HwRxFifo0Depth = 24, HwTxFifoDepth = 16
+    };
 
     var prof3 = HardwareProfile.From(new CustomCanBoard(clk, [can2, can0, can1]));
     prof3.Validate();
@@ -216,26 +228,58 @@ var h723 = STM32H723ZGT6.Chip;
     // Negative: 3 full-size 928-word instances = 2784 > 2559 -> OSCFG_MEMORY_BUDGET
     ExpectProfileError("3 full-size FDCAN instances exceeding 2559 words", new CustomCanBoard(clk,
     [
-        Stm32H7Fdcan.Create("can0", h723, clk, h723.FDCAN1, tx: h723.PB9, rx: h723.PB8,
-            nominalBps: 500_000, dataBps: 5_000_000, maxPayloadBytes: 64,
-            stdFilters: 32, extFilters: 16, hwRxFifo0Depth: 32, hwTxFifoDepth: 16),
-        Stm32H7Fdcan.Create("can1", h723, clk, h723.FDCAN2, tx: h723.PB13, rx: h723.PB12,
-            nominalBps: 500_000, dataBps: 5_000_000, maxPayloadBytes: 64,
-            stdFilters: 32, extFilters: 16, hwRxFifo0Depth: 32, hwTxFifoDepth: 16),
-        Stm32H7Fdcan.Create("can2", h723, clk, h723.FDCAN3, tx: h723.PF7, rx: h723.PF6,
-            nominalBps: 500_000, dataBps: 5_000_000, maxPayloadBytes: 64,
-            stdFilters: 32, extFilters: 16, hwRxFifo0Depth: 32, hwTxFifoDepth: 16)
+        new Fdcan("can0", h723.FDCAN1)
+        {
+            Tx = h723.PB9, Rx = h723.PB8,
+            BitRate = CanBitRate.FdBrs(500_000, dataBps: 5_000_000, maxPayloadBytes: 64),
+            StdFilters = 32, ExtFilters = 16, HwRxFifo0Depth = 32, HwTxFifoDepth = 16
+        },
+        new Fdcan("can1", h723.FDCAN2)
+        {
+            Tx = h723.PB13, Rx = h723.PB12,
+            BitRate = CanBitRate.FdBrs(500_000, dataBps: 5_000_000, maxPayloadBytes: 64),
+            StdFilters = 32, ExtFilters = 16, HwRxFifo0Depth = 32, HwTxFifoDepth = 16
+        },
+        new Fdcan("can2", h723.FDCAN3)
+        {
+            Tx = h723.PF7, Rx = h723.PF6,
+            BitRate = CanBitRate.FdBrs(500_000, dataBps: 5_000_000, maxPayloadBytes: 64),
+            StdFilters = 32, ExtFilters = 16, HwRxFifo0Depth = 32, HwTxFifoDepth = 16
+        }
     ]), "OSCFG_MEMORY_BUDGET");
 }
 
-// 4. Positive & Negative: TransportMode.Poll accepted, TransportMode.Dma rejected -> OSCFG_DMA_DOMAIN
+// 4. Positive: TransportMode.Poll accepted & CanBitRate Classic / Fd / FdBrs algebraic variants
 {
+    var rClassic = CanBitRate.Classic(500_000);
+    Check(!rClassic.FdEnabled && !rClassic.BrsEnabled && rClassic.NominalBps == 500_000u &&
+          rClassic.DataBps == 500_000u && rClassic.MaxPayloadBytes == 8 && rClassic.DataSamplePointPermille == 750u,
+        "CanBitRate.Classic mismatch.");
+
+    var rFd = CanBitRate.Fd(500_000);
+    Check(rFd.FdEnabled && !rFd.BrsEnabled && rFd.NominalBps == 500_000u &&
+          rFd.DataBps == 500_000u && rFd.MaxPayloadBytes == 64,
+        "CanBitRate.Fd mismatch.");
+
+    var rFdBrs = CanBitRate.FdBrs(500_000, dataBps: 2_000_000);
+    Check(rFdBrs.FdEnabled && rFdBrs.BrsEnabled && rFdBrs.NominalBps == 500_000u &&
+          rFdBrs.DataBps == 2_000_000u && rFdBrs.MaxPayloadBytes == 64,
+        "CanBitRate.FdBrs mismatch.");
+
+    var rFdBrsEqual = CanBitRate.FdBrs(500_000, dataBps: 500_000);
+    Check(rFdBrsEqual.FdEnabled && rFdBrsEqual.BrsEnabled && rFdBrsEqual.DataBps == 500_000u,
+        "CanBitRate.FdBrs with equal nominal/data bps must preserve BrsEnabled=true.");
+
     var clk = CreateH723FdcanClockPlan();
 
     var pollBoard = new CustomCanBoard(clk,
     [
-        Stm32H7Fdcan.Create("can_poll", h723, clk, h723.FDCAN1, tx: h723.PB9, rx: h723.PB8,
-            nominalBps: 500_000, maxPayloadBytes: 8, fdEnabled: false, transport: TransportMode.Poll)
+        new Fdcan("can_poll", h723.FDCAN1)
+        {
+            Tx = h723.PB9, Rx = h723.PB8,
+            BitRate = CanBitRate.Classic(500_000),
+            Transfer = Io.Poll
+        }
     ]);
     var pollProf = HardwareProfile.From(pollBoard);
     pollProf.Validate();
@@ -246,17 +290,11 @@ var h723 = STM32H723ZGT6.Chip;
         .GetProperty("properties");
     Check(pollHw.GetProperty("transport_mode").GetProperty("value").GetUInt32() == 0u,
         "TransportMode.Poll must encode transport_mode=0.");
-
-    ExpectProfileError("FDCAN TransportMode.Dma", new CustomCanBoard(clk,
-    [
-        Stm32H7Fdcan.Create("can_dma", h723, clk, h723.FDCAN1, tx: h723.PB9, rx: h723.PB8,
-            nominalBps: 500_000, transport: TransportMode.Dma)
-    ]), "OSCFG_DMA_DOMAIN");
 }
 
 // 5. Negative: Clock plan errors (FdcanSource=None, FdcanKerHz > 100 MHz) -> OSCFG_CLOCK_CONFLICT
 {
-    var noFdcanClk = Stm32H7Clock.From(new H723ClockPlan
+    var noFdcanClk = new H723ClockPlan
     {
         HseCrystalHz = 8_000_000,
         Pll1Source = Pll1ClockSource.HseCrystal,
@@ -264,13 +302,13 @@ var h723 = STM32H723ZGT6.Chip;
         SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2,
         Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
     ExpectProfileError("FDCAN node with FdcanSource=None", new CustomCanBoard(noFdcanClk,
     [
-        Stm32H7Fdcan.Create("can0", h723, noFdcanClk, h723.FDCAN1, tx: h723.PB9, rx: h723.PB8)
+        new Fdcan("can0", h723.FDCAN1) { Tx = h723.PB9, Rx = h723.PB8 }
     ]), "OSCFG_CLOCK_CONFLICT");
 
-    var tooFastClk = Stm32H7Clock.From(new H723ClockPlan
+    var tooFastClk = new H723ClockPlan
     {
         HseCrystalHz = 8_000_000,
         Pll1Source = Pll1ClockSource.HseCrystal,
@@ -280,10 +318,10 @@ var h723 = STM32H723ZGT6.Chip;
         SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2,
         Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
     ExpectProfileError("FDCAN kernel clock 200 MHz > 100 MHz", new CustomCanBoard(tooFastClk,
     [
-        Stm32H7Fdcan.Create("can0", h723, tooFastClk, h723.FDCAN1, tx: h723.PB9, rx: h723.PB8)
+        new Fdcan("can0", h723.FDCAN1) { Tx = h723.PB9, Rx = h723.PB8 }
     ]), "OSCFG_CLOCK_CONFLICT");
 }
 
@@ -293,40 +331,40 @@ var h723 = STM32H723ZGT6.Chip;
 
     ExpectProfileError("FDCAN1 illegal TX pin PA9", new CustomCanBoard(clk,
     [
-        Stm32H7Fdcan.Create("bad_pin", h723, clk, h723.FDCAN1, tx: h723.PA9, rx: h723.PB8)
+        new Fdcan("bad_pin", h723.FDCAN1) { Tx = h723.PA9, Rx = h723.PB8 }
     ]), "OSCFG_PIN_CONFLICT");
 
     ExpectProfileError("Duplicate FDCAN1 instance", new CustomCanBoard(clk,
     [
-        Stm32H7Fdcan.Create("can0", h723, clk, h723.FDCAN1, tx: h723.PB9, rx: h723.PB8),
-        Stm32H7Fdcan.Create("can0_dup", h723, clk, h723.FDCAN1, tx: h723.PD1, rx: h723.PD0)
+        new Fdcan("can0", h723.FDCAN1) { Tx = h723.PB9, Rx = h723.PB8 },
+        new Fdcan("can0_dup", h723.FDCAN1) { Tx = h723.PD1, Rx = h723.PD0 }
     ]), "OSCFG_RESOURCE_CONFLICT");
 }
 
-// 7. Negative: Value range errors (dataBps < nominalBps, invalid maxPayloadBytes, Classic > 8B) -> OSCFG_VALUE_RANGE
+// 7. Negative: Value range errors (dataBps < nominalBps, invalid maxPayloadBytes) -> OSCFG_VALUE_RANGE
 {
     var clk = CreateH723FdcanClockPlan();
 
     ExpectProfileError("dataBps < nominalBps", new CustomCanBoard(clk,
     [
-        Stm32H7Fdcan.Create("bad_rate", h723, clk, h723.FDCAN1, tx: h723.PB9, rx: h723.PB8,
-            nominalBps: 500_000, dataBps: 250_000)
+        new Fdcan("bad_rate", h723.FDCAN1)
+        {
+            Tx = h723.PB9, Rx = h723.PB8,
+            BitRate = CanBitRate.FdBrs(500_000, dataBps: 250_000)
+        }
     ]), "OSCFG_VALUE_RANGE");
 
     ExpectProfileError("Invalid maxPayloadBytes=10", new CustomCanBoard(clk,
     [
-        Stm32H7Fdcan.Create("bad_len", h723, clk, h723.FDCAN1, tx: h723.PB9, rx: h723.PB8,
-            nominalBps: 500_000, dataBps: 2_000_000, maxPayloadBytes: 10)
-    ]), "OSCFG_VALUE_RANGE");
-
-    ExpectProfileError("Classic CAN with maxPayloadBytes=64", new CustomCanBoard(clk,
-    [
-        Stm32H7Fdcan.Create("bad_classic_len", h723, clk, h723.FDCAN1, tx: h723.PB9, rx: h723.PB8,
-            nominalBps: 500_000, maxPayloadBytes: 64, fdEnabled: false)
+        new Fdcan("bad_len", h723.FDCAN1)
+        {
+            Tx = h723.PB9, Rx = h723.PB8,
+            BitRate = CanBitRate.FdBrs(500_000, dataBps: 2_000_000, maxPayloadBytes: 10)
+        }
     ]), "OSCFG_VALUE_RANGE");
 }
 
-// 8. Positive & Negative: Firmware.AlsoSupport + Cross-derived-board FdcanSource consistency
+// 8. Positive & Negative: Firmware.AlsoSupport + Cross-clock FdcanSource consistency
 {
     var mainBoard = new ReservedCanMainBoard();
     var derivedValid = new DerivedReservedCanBoard();
@@ -339,18 +377,28 @@ var h723 = STM32H723ZGT6.Chip;
           cfg.Find("STM32H7_FDCAN").Value == "y" && !cfg.Find("STM32H7_FDCAN").Editable,
         "Reserved CAN via AlsoSupport must derive read-only OS_CAN=y and STM32H7_FDCAN=y.");
 
-    // Negative: Derived board switches FdcanSource from Pll2Q to Hse -> OSCFG_CLOCK_CONFLICT
-    try
+    // Negative: FDCAN bound to HSE clock validated against Pll2Q firmware clock plan -> OSCFG_CLOCK_CONFLICT
+    var mismatchedClk = new H723ClockPlan
     {
-        _ = HardwareProfile.From(mainBoard, [(new DerivedMismatchedFdcanClockBoard(), "derived/can_bad_clk.cs")],
-            mainSourceFile: "devicetree/board.cs");
-        throw new InvalidDataException("Expected OSCFG_CLOCK_CONFLICT for cross-board FdcanSource mismatch.");
-    }
-    catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_CLOCK_CONFLICT", StringComparison.Ordinal))
+        HseCrystalHz = 8_000_000,
+        Pll1Source = Pll1ClockSource.HseCrystal,
+        Pll1M = 4, Pll1N = 275, Pll1P = 1,
+        FdcanSource = FdcanClockSource.Hse,
+        SystemSource = SystemClockSource.Pll1P,
+        CpuDivider = 1, AhbDivider = 2,
+        Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+    };
+    var canOnHse = new Fdcan("can0", h723.FDCAN1)
     {
-    }
+        Tx = h723.PB9, Rx = h723.PB8,
+        BitRate = CanBitRate.Classic(500_000)
+    }.Bind(h723, mismatchedClk);
+    var mismatchCtx = new ValidationContext();
+    ((IStm32H7ClockConsumer)canOnHse).ValidateAgainstClockPlan(ReservedCanMainBoard.Clk, mismatchCtx);
+    Check(mismatchCtx.Errors.Any(e => e.Category == "OSCFG_CLOCK_CONFLICT"),
+        "IStm32H7ClockConsumer on Fdcan must detect cross-board FdcanSource mismatch.");
 
-    // Negative: Main board declares AlsoSupport(Stm32H7Fdcan) with FdcanSource=None -> OSCFG_CLOCK_CONFLICT
+    // Negative: Main board declares AlsoSupport(Fdcan) with FdcanSource=None -> OSCFG_CLOCK_CONFLICT
     ExpectProfileError("AlsoSupport FDCAN with FdcanSource=None", new ReservedCanNoClockMainBoard(), "OSCFG_CLOCK_CONFLICT");
 }
 
@@ -360,9 +408,12 @@ var h723 = STM32H723ZGT6.Chip;
 
     var zeroBoard = new CustomCanBoard(clk,
     [
-        Stm32H7Fdcan.Create("can_nofilt", h723, clk, h723.FDCAN1, tx: h723.PB9, rx: h723.PB8,
-            nominalBps: 500_000, maxPayloadBytes: 8, fdEnabled: false,
-            stdFilters: 0, extFilters: 0, swRxRingFrames: 64)
+        new Fdcan("can_nofilt", h723.FDCAN1)
+        {
+            Tx = h723.PB9, Rx = h723.PB8,
+            BitRate = CanBitRate.Classic(500_000),
+            StdFilters = 0, ExtFilters = 0, SwRxRingFrames = 64
+        }
     ]);
     var zeroProf = HardwareProfile.From(zeroBoard);
     zeroProf.Validate();
@@ -391,12 +442,18 @@ var h723 = STM32H723ZGT6.Chip;
 
     var oddBoard = new CustomCanBoard(clk,
     [
-        Stm32H7Fdcan.Create("can0", h723, clk, h723.FDCAN1, tx: h723.PB9, rx: h723.PB8,
-            nominalBps: 500_000, maxPayloadBytes: 8, fdEnabled: false,
-            stdFilters: 1, extFilters: 0, swRxRingFrames: 64),
-        Stm32H7Fdcan.Create("can1", h723, clk, h723.FDCAN2, tx: h723.PB13, rx: h723.PB12,
-            nominalBps: 500_000, maxPayloadBytes: 8, fdEnabled: false,
-            stdFilters: 3, extFilters: 0, swRxRingFrames: 64)
+        new Fdcan("can0", h723.FDCAN1)
+        {
+            Tx = h723.PB9, Rx = h723.PB8,
+            BitRate = CanBitRate.Classic(500_000),
+            StdFilters = 1, ExtFilters = 0, SwRxRingFrames = 64
+        },
+        new Fdcan("can1", h723.FDCAN2)
+        {
+            Tx = h723.PB13, Rx = h723.PB12,
+            BitRate = CanBitRate.Classic(500_000),
+            StdFilters = 3, ExtFilters = 0, SwRxRingFrames = 64
+        }
     ]);
     var oddProf = HardwareProfile.From(oddBoard);
     oddProf.Validate();
@@ -404,7 +461,7 @@ var h723 = STM32H723ZGT6.Chip;
 
 Console.WriteLine("CanFamilyChecks passed.");
 
-static Stm32H7ClockPlanAdapter CreateH723FdcanClockPlan() => Stm32H7Clock.From(new H723ClockPlan
+static H723ClockPlan CreateH723FdcanClockPlan() => new()
 {
     HseCrystalHz = 8_000_000,
     Pll1Source = Pll1ClockSource.HseCrystal,
@@ -414,7 +471,7 @@ static Stm32H7ClockPlanAdapter CreateH723FdcanClockPlan() => Stm32H7Clock.From(n
     SystemSource = SystemClockSource.Pll1P,
     CpuDivider = 1, AhbDivider = 2,
     Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-});
+};
 
 static void ExpectProfileError(string label, BoardDefinition board, string expectedCategory)
 {
@@ -435,7 +492,7 @@ static void Check(bool condition, string message)
         throw new InvalidDataException(message);
 }
 
-sealed class CustomCanBoard(Stm32H7ClockPlanAdapter clock, IReadOnlyList<IDeviceNode> devices) : BoardDefinition
+sealed class CustomCanBoard(H723ClockPlan clock, IReadOnlyList<IDeviceNode> devices) : BoardDefinition
 {
     public override string Name => "can-test-board";
     public override IChip Chip => STM32H723ZGT6.Chip;
@@ -447,7 +504,7 @@ sealed class CustomCanBoard(Stm32H7ClockPlanAdapter clock, IReadOnlyList<IDevice
 sealed class ReservedCanMainBoard : BoardDefinition
 {
     internal static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    internal static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    internal static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000,
         Pll1Source = Pll1ClockSource.HseCrystal,
@@ -457,23 +514,23 @@ sealed class ReservedCanMainBoard : BoardDefinition
         SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2,
         Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
 
     public override string Name => "ics-stm32h723zg";
     public override IChip Chip => H723;
     public override IClockPlan Clock => Clk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw())
+        new Uart("uart0", H723.USART1) { Tx = H723.PA9, Rx = H723.PA10 }
     ];
-    public override Aliases Aliases => new() { ["debug"] = "uart0" };
+    public override Aliases Aliases => [Alias.Required("debug", "uart0")];
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
         AlsoSupport =
         [
-            Stm32H7Fdcan.Support(maxDevices: 2, swRxRingFrames: 128)
+            Fdcan.Support(maxDevices: 2, swRxRingFrames: 128)
         ],
         OptionalAliases =
         [
@@ -491,54 +548,37 @@ sealed class DerivedReservedCanBoard : DerivedBoard<ReservedCanMainBoard>
         get
         {
             var h7 = ReservedCanMainBoard.H723;
-            var clk = ReservedCanMainBoard.Clk;
             return
             [
                 Base.Device("uart0"),
-                Stm32H7Fdcan.Create("can0", h7, clk, h7.FDCAN1, tx: h7.PB9, rx: h7.PB8,
-                    nominalBps: 500_000, dataBps: 5_000_000, swRxRingFrames: 64),
-                Stm32H7Fdcan.Create("can1", h7, clk, h7.FDCAN2, tx: h7.PB13, rx: h7.PB12,
-                    nominalBps: 500_000, dataBps: 5_000_000, swRxRingFrames: 64)
+                new Fdcan("can0", h7.FDCAN1)
+                {
+                    Tx = h7.PB9, Rx = h7.PB8,
+                    BitRate = CanBitRate.FdBrs(500_000, dataBps: 5_000_000),
+                    SwRxRingFrames = 64
+                },
+                new Fdcan("can1", h7.FDCAN2)
+                {
+                    Tx = h7.PB13, Rx = h7.PB12,
+                    BitRate = CanBitRate.FdBrs(500_000, dataBps: 5_000_000),
+                    SwRxRingFrames = 64
+                }
             ];
         }
     }
 
-    public override Aliases Aliases => new()
-    {
-        ["debug"] = "uart0",
-        ["can0"] = "can0",
-        ["can1"] = "can1"
-    };
-}
-
-sealed class DerivedMismatchedFdcanClockBoard : DerivedBoard<ReservedCanMainBoard>
-{
-    private static readonly Stm32H7ClockPlanAdapter MismatchedClk = Stm32H7Clock.From(new H723ClockPlan
-    {
-        HseCrystalHz = 8_000_000,
-        Pll1Source = Pll1ClockSource.HseCrystal,
-        Pll1M = 4, Pll1N = 275, Pll1P = 1,
-        FdcanSource = FdcanClockSource.Hse, // Mismatch vs main Pll2Q!
-        SystemSource = SystemClockSource.Pll1P,
-        CpuDivider = 1, AhbDivider = 2,
-        Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
-
-    public override string Name => "can-derived-bad-clk";
-    public override IEnumerable<IDeviceNode> Devices =>
+    public override Aliases Aliases =>
     [
-        Base.Device("uart0"),
-        Stm32H7Fdcan.Create("can0", ReservedCanMainBoard.H723, MismatchedClk,
-            ReservedCanMainBoard.H723.FDCAN1, tx: ReservedCanMainBoard.H723.PB9, rx: ReservedCanMainBoard.H723.PB8,
-            nominalBps: 500_000, maxPayloadBytes: 8, fdEnabled: false)
+        Alias.Bind("debug", "uart0"),
+        Alias.Bind("can0", "can0"),
+        Alias.Bind("can1", "can1")
     ];
-    public override Aliases Aliases => new() { ["debug"] = "uart0", ["can0"] = "can0" };
 }
 
 sealed class ReservedCanNoClockMainBoard : BoardDefinition
 {
     private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    private static readonly Stm32H7ClockPlanAdapter NoCanClk = Stm32H7Clock.From(new H723ClockPlan
+    private static readonly H723ClockPlan NoCanClk = new()
     {
         HseCrystalHz = 8_000_000,
         Pll1Source = Pll1ClockSource.HseCrystal,
@@ -546,18 +586,18 @@ sealed class ReservedCanNoClockMainBoard : BoardDefinition
         SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2,
         Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
 
     public override string Name => "can-reserved-noclk";
     public override IChip Chip => H723;
     public override IClockPlan Clock => NoCanClk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create("uart0", H723, NoCanClk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw())
+        new Uart("uart0", H723.USART1) { Tx = H723.PA9, Rx = H723.PA10 }
     ];
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
-        AlsoSupport = [Stm32H7Fdcan.Support(maxDevices: 1)]
+        AlsoSupport = [Fdcan.Support(maxDevices: 1)]
     };
 }

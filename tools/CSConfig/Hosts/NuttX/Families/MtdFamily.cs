@@ -3,6 +3,21 @@ using CSConfig.Hardware;
 
 namespace CSConfig.NuttX.Families;
 
+public sealed record QuadNorSpec(
+    string Name,
+    uint ExpectedJedecId,
+    uint TotalBytes,
+    uint EraseSize,
+    uint BlockEraseSize,
+    uint PageSize,
+    byte QuadReadCmd,
+    byte QuadReadDummy,
+    byte QuadProgCmd,
+    byte SectorEraseCmd,
+    byte BlockEraseCmd,
+    bool VolatileQeWrite,
+    uint MaxHz);
+
 public sealed class MtdFamily : IFamilyPackage
 {
     public const string DevicesBudgetKey = "devices";

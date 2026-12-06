@@ -58,6 +58,60 @@ public sealed record FamilyDmaCaps(
     };
 }
 
+public sealed class PlatformCompileContext
+{
+    private readonly Dictionary<IDeviceNode, IDeviceNode> replacements = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<IChosenPolicy> handledPolicies = new(ReferenceEqualityComparer.Instance);
+
+    public PlatformCompileContext(
+        Chosen chosen,
+        Aliases aliases,
+        string boardName,
+        bool isDerived,
+        string boardSourceFile,
+        string? sourceRootDirectory)
+    {
+        Chosen = chosen ?? throw new ArgumentNullException(nameof(chosen));
+        Aliases = aliases ?? throw new ArgumentNullException(nameof(aliases));
+        BoardName = boardName ?? throw new ArgumentNullException(nameof(boardName));
+        IsDerived = isDerived;
+        BoardSourceFile = boardSourceFile ?? throw new ArgumentNullException(nameof(boardSourceFile));
+        SourceRootDirectory = sourceRootDirectory;
+    }
+
+    public Chosen Chosen { get; }
+    public Aliases Aliases { get; }
+    public string BoardName { get; }
+    public bool IsDerived { get; }
+    public string BoardSourceFile { get; }
+    public string? SourceRootDirectory { get; }
+
+    public void RecordReplacement(IDeviceNode original, IDeviceNode replacement)
+    {
+        ArgumentNullException.ThrowIfNull(original);
+        ArgumentNullException.ThrowIfNull(replacement);
+        if (!ReferenceEquals(original, replacement))
+            replacements[original] = replacement;
+    }
+
+    public void MarkPolicyHandled(IChosenPolicy policy)
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+        handledPolicies.Add(policy);
+    }
+
+    internal bool HasPendingReplacements => replacements.Count > 0;
+
+    internal IReadOnlyDictionary<IDeviceNode, IDeviceNode> ConsumeReplacements()
+    {
+        var snapshot = new Dictionary<IDeviceNode, IDeviceNode>(replacements, ReferenceEqualityComparer.Instance);
+        replacements.Clear();
+        return snapshot;
+    }
+
+    internal bool IsPolicyHandled(IChosenPolicy policy) => handledPolicies.Contains(policy);
+}
+
 public interface IFamilyPackage
 {
     FamilyRef Family { get; }
@@ -128,9 +182,8 @@ public interface IFamilyPackage
 
     IReadOnlyList<IDeviceNode> CompilePlatformDevices(
         IReadOnlyList<IDeviceNode> devices,
-        ValidationContext ctx,
-        string boardSourceFile,
-        string? sourceRootDirectory) =>
+        PlatformCompileContext compileCtx,
+        ValidationContext ctx) =>
         devices;
 
     void ValidateBoard(IPlatform platform, ValidationContext ctx) { }

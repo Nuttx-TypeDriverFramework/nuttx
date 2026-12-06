@@ -4,6 +4,7 @@
 #:project ../Hosting/CSConfig.Hosting.csproj
 #:project ../Hosts/NuttX/CSConfig.NuttX.csproj
 #:property PublishAot=false
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using CSConfig.Hardware;
 using CSConfig.NuttX;
@@ -325,8 +326,7 @@ sealed class FakeGfx2dClockPlan : IClockPlan
     public void Validate(ValidationContext ctx, IChip chip) { }
 }
 
-sealed class FakeGfx2dNode(string name, uint instanceId = 0u, uint flags = 0u)
-    : Gfx2dNodeBase(name, parent: null, flags: flags)
+sealed record FakeGfx2dNode : Gfx2dNodeBase
 {
     public static readonly IProviderNode PeripheralProvider = new FakeGfx2dProvider();
 
@@ -340,6 +340,14 @@ sealed class FakeGfx2dNode(string name, uint instanceId = 0u, uint flags = 0u)
         ConfigSchema: new CStruct(
             new CType("fake_gfx2d_driver_config_t", "<stdint.h>"),
             [new CField("instance_id", new CInt(0UL, CIntKind.U32))]));
+
+    private readonly uint instanceId;
+
+    public FakeGfx2dNode(string name, uint instanceId = 0u, uint flags = 0u) : base(name)
+    {
+        this.instanceId = instanceId;
+        Flags = flags;
+    }
 
     public override DriverRef Driver => GfxDriver;
 
@@ -356,10 +364,11 @@ sealed class FakeGfx2dNode(string name, uint instanceId = 0u, uint flags = 0u)
     public override CValue HwConfig => new CStruct(
         GfxDriver.ConfigType,
         [new CField("instance_id", new CInt(instanceId, CIntKind.U32))]);
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
 
-sealed class FakeNonGfxDisplayNode(string name)
-    : DisplayNodeBase(name, null, width: 128, height: 64, usesHardwareScanout: false)
+sealed record FakeNonGfxDisplayNode : DisplayNodeBase
 {
     public static readonly DriverRef DisplayDriver = new(
         "fake_disp_driver",
@@ -371,11 +380,19 @@ sealed class FakeNonGfxDisplayNode(string name)
             new CType("fake_disp_driver_config_t", "<stdint.h>"),
             [new CField("width", new CInt(128UL, CIntKind.U16))]));
 
+    public FakeNonGfxDisplayNode(string name) : base(name)
+    {
+        Width = 128;
+        Height = 64;
+        UsesHardwareScanout = false;
+    }
+
     public override DriverRef Driver => DisplayDriver;
     public override IEnumerable<ResourceUse> Resources => [];
     public override CValue HwConfig => new CStruct(
         DisplayDriver.ConfigType,
         [new CField("width", new CInt(Width, CIntKind.U16))]);
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
 
 sealed class HeadlessGfx2dMainBoard : BoardDefinition
@@ -383,18 +400,17 @@ sealed class HeadlessGfx2dMainBoard : BoardDefinition
     public override IChip Chip => FakeGfx2dChip.Instance;
     public override IClockPlan Clock => new FakeGfx2dClockPlan();
     public override IEnumerable<IDeviceNode> Devices => [new FakeGfx2dNode("gfx0")];
-    public override Aliases Aliases => new() { ["gfx2d"] = "gfx0" };
+    public override Aliases Aliases => [Alias.Optional("gfx2d", "gfx0")];
     public override FirmwareDecl Firmware => new()
     {
-        Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL),
-        OptionalAliases = [("gfx2d", Gfx2dFamily.Ref)]
+        Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL)
     };
 }
 
 sealed class HeadlessGfx2dDerivedOmittedBoard : DerivedBoard<HeadlessGfx2dMainBoard>
 {
     public override IEnumerable<IDeviceNode> Devices => [];
-    public override Aliases Aliases => new();
+    public override Aliases Aliases => Aliases.Empty;
 }
 
 sealed class TwoGfx2dDerivedBoard : DerivedBoard<HeadlessGfx2dMainBoard>
@@ -415,7 +431,7 @@ sealed class DisplayAndGfx2dBoard : BoardDefinition
         new FakeGfx2dNode("gfx0"),
         new FakeNonGfxDisplayNode("lcd0")
     ];
-    public override Aliases Aliases => new() { ["gfx2d"] = "gfx0", ["display"] = "lcd0" };
+    public override Aliases Aliases => [Alias.Required("gfx2d", "gfx0"), Alias.Required("display", "lcd0")];
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL)
@@ -438,7 +454,7 @@ sealed class AlsoSupportGfx2dMainBoard : BoardDefinition
 sealed class AlsoSupportGfx2dDerivedBoard : DerivedBoard<AlsoSupportGfx2dMainBoard>
 {
     public override IEnumerable<IDeviceNode> Devices => [new FakeGfx2dNode("gfx0")];
-    public override Aliases Aliases => new() { ["gfx2d"] = "gfx0" };
+    public override Aliases Aliases => [Alias.Bind("gfx2d", "gfx0")];
 }
 
 sealed class CustomGfx2dBoard(

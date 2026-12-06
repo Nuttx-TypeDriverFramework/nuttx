@@ -3,6 +3,7 @@
 #:project ../Hosts/NuttX/CSConfig.NuttX.csproj
 #:property PublishAot=false
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using CSConfig.Codegen;
@@ -29,6 +30,7 @@ TestUsbMscFamilyEndToEnd();
 TestUsbNetAndFourInOneCompositeEndToEnd();
 TestSynthetic64ByteAndUncachedChipCacheLinePortability();
 TestTransportAgnosticConsoleAndExternalDeviceAliases();
+TestUser2NeutralUsbDefaults();
 
 Console.WriteLine("All UsbCompilerChecks (Batch 1 + Batch 2A + Batch 3 + Batch 4 + Batch 5 4-in-1 UsbNet + 64B CacheLine + Console/ExternalAliases) passed.");
 return 0;
@@ -152,10 +154,10 @@ static void TestSynthetic64ByteAndUncachedChipCacheLinePortability()
         $"64B chip must derive OS_DCACHE_LINE_BYTES=64, got '{dcacheSym64?.Value ?? "<missing>"}'.");
 
     var usbDev64 = profile64.MainPlatform.Devices.OfType<TestRealUsbDevNode>().Single();
-    var usbBulk64 = profile64.MainPlatform.Devices.OfType<UsbBulkFunction>().Single();
-    var usbMsc64 = profile64.MainPlatform.Devices.OfType<UsbMscFunction>().Single();
-    var usbNet64 = profile64.MainPlatform.Devices.OfType<UsbNetFunction>().Single();
-    var usbSer64 = profile64.MainPlatform.Devices.OfType<UsbSerialFunction>().Single();
+    var usbBulk64 = profile64.MainPlatform.Devices.OfType<UsbBulk>().Single();
+    var usbMsc64 = profile64.MainPlatform.Devices.OfType<UsbMsc>().Single();
+    var usbNet64 = profile64.MainPlatform.Devices.OfType<UsbNet>().Single();
+    var usbSer64 = profile64.MainPlatform.Devices.OfType<UsbSerial>().Single();
     var adcStream64 = profile64.MainPlatform.Devices.OfType<SyntheticAdcStreamNode>().Single();
 
     Assert(usbDev64.CacheLineBytes == 64u && usbDev64.EffectiveSetupDmaBufBytes == 64u,
@@ -221,7 +223,7 @@ static void TestUsbNetAndFourInOneCompositeEndToEnd()
            ReferenceEquals(netPkg, UsbNetFamily.Package),
         "TryGetPackage(UsbNetFamily.Ref) failed.");
 
-    // Real 4-in-1 composite (UsbSerialFunction + UsbBulkFunction + UsbNetFunction + UsbMscFunction)
+    // Real 4-in-1 composite (UsbSerial + UsbBulk + UsbNet + UsbMsc)
     // FS main board + HS derived board + no-USB derived board sharing ONE firmware (Gate 1)!
     var main = new FourInOneFsMainBoard();
     var derivedHs = new FourInOneHsDerivedBoard();
@@ -232,10 +234,10 @@ static void TestUsbNetAndFourInOneCompositeEndToEnd()
         mainSourceFile: "board_4in1_fs.cs");
 
     var mainDev = profile.MainPlatform.Devices.OfType<IUsbDeviceNode>().Single();
-    var mainBulk = profile.MainPlatform.Devices.OfType<UsbBulkFunction>().Single();
-    var mainSer = profile.MainPlatform.Devices.OfType<UsbSerialFunction>().Single();
-    var mainMsc = profile.MainPlatform.Devices.OfType<UsbMscFunction>().Single();
-    var mainNet = profile.MainPlatform.Devices.OfType<UsbNetFunction>().Single();
+    var mainBulk = profile.MainPlatform.Devices.OfType<UsbBulk>().Single();
+    var mainSer = profile.MainPlatform.Devices.OfType<UsbSerial>().Single();
+    var mainMsc = profile.MainPlatform.Devices.OfType<UsbMsc>().Single();
+    var mainNet = profile.MainPlatform.Devices.OfType<UsbNet>().Single();
 
     Assert(mainDev.CompiledTopology is { TotalAllocatedFifoWords: <= 1024 } &&
            mainDev.CompiledTopology.MsOs20Desc.Length > 0 &&
@@ -259,14 +261,14 @@ static void TestUsbNetAndFourInOneCompositeEndToEnd()
         expectedNcmIf: mainNet.CompiledAllocation!.FirstInterface);
 
     var hsDev = profile.DerivedBoards[0].Platform.Devices.OfType<IUsbDeviceNode>().Single();
-    var hsBulk = profile.DerivedBoards[0].Platform.Devices.OfType<UsbBulkFunction>().Single();
-    var hsNet = profile.DerivedBoards[0].Platform.Devices.OfType<UsbNetFunction>().Single();
+    var hsBulk = profile.DerivedBoards[0].Platform.Devices.OfType<UsbBulk>().Single();
+    var hsNet = profile.DerivedBoards[0].Platform.Devices.OfType<UsbNet>().Single();
     Assert(hsDev.CompiledTopology is { HsCapable: true, TotalAllocatedFifoWords: <= 1024 } &&
            hsDev.CompiledTopology.HsConfigDesc.Length > 0 &&
            hsDev.CompiledTopology.DeviceQualifierDesc.Length == 10,
         "4-in-1 HS derived board must compile dual-speed descriptors and fit FIFO budget.");
     Assert(hsNet.CompiledAllocation is { FsMps: 64, HsMps: 512, MacBytes: [0x02, 0x49, 0x43, 0x53, 0x72, 0x31] },
-        "4-in-1 HS derived UsbNetFunction must have HsMps=512 and single-source compiled MAC bytes.");
+        "4-in-1 HS derived UsbNet must have HsMps=512 and single-source compiled MAC bytes.");
     VerifyBosAndMsOs20(
         hsDev.CompiledTopology!,
         expectedBulkIf: hsBulk.CompiledAllocation!.FirstInterface,
@@ -305,7 +307,7 @@ static void TestUsbNetAndFourInOneCompositeEndToEnd()
         {
             rejected = true;
         }
-        Assert(rejected, $"UsbNetFunction with invalid netifPrefix '{badPrefix}' must be rejected.");
+        Assert(rejected, $"UsbNet with invalid netifPrefix '{badPrefix}' must be rejected.");
     }
 
     bool badNtbRejected = false;
@@ -317,7 +319,7 @@ static void TestUsbNetAndFourInOneCompositeEndToEnd()
     {
         badNtbRejected = true;
     }
-    Assert(badNtbRejected, "UsbNetFunction with ntbInMaxBytes < 2048 must be rejected.");
+    Assert(badNtbRejected, "UsbNet with ntbInMaxBytes < 2048 must be rejected.");
 }
 
 static void TestUsbMscFamilyEndToEnd()
@@ -334,19 +336,19 @@ static void TestUsbMscFamilyEndToEnd()
     var derived = new UsbMscHsDerivedBoard();
     var profile = HardwareProfile.From(main, derivedBoards: [(derived, "derived_msc_hs.cs")], mainSourceFile: "board_msc_fs.cs");
 
-    var mainMsc = profile.MainPlatform.Devices.OfType<UsbMscFunction>().Single();
+    var mainMsc = profile.MainPlatform.Devices.OfType<UsbMsc>().Single();
     Assert(mainMsc.CompiledAllocation is { FirstInterface: 0, InterfaceCount: 1, EpBulkIn: 1, EpBulkOut: 1, FsMps: 64, HsMps: 64 },
-        $"Unexpected FS UsbMscFunction auto EP allocation: {mainMsc.CompiledAllocation}");
+        $"Unexpected FS UsbMsc auto EP allocation: {mainMsc.CompiledAllocation}");
     Assert(mainMsc.IoBufBytes == 4096u && mainMsc.CbwCswBytes == 64u,
-        $"FS UsbMscFunction expected IoBufBytes=4096 & CbwCswBytes=64, got IO={mainMsc.IoBufBytes} CBW={mainMsc.CbwCswBytes}.");
+        $"FS UsbMsc expected IoBufBytes=4096 & CbwCswBytes=64, got IO={mainMsc.IoBufBytes} CBW={mainMsc.CbwCswBytes}.");
     Assert(((IExtraConfigNode)mainMsc).ExtraConfigSymbols.Contains("OS_BLOCK", StringComparer.Ordinal),
-        "UsbMscFunction must declare OS_BLOCK in ExtraConfigSymbols.");
+        "UsbMsc must declare OS_BLOCK in ExtraConfigSymbols.");
 
-    var hsMsc = profile.DerivedBoards[0].Platform.Devices.OfType<UsbMscFunction>().Single();
+    var hsMsc = profile.DerivedBoards[0].Platform.Devices.OfType<UsbMsc>().Single();
     Assert(hsMsc.CompiledAllocation is { FirstInterface: 0, InterfaceCount: 1, EpBulkIn: 5, EpBulkOut: 5, FsMps: 64, HsMps: 512 },
-        $"Unexpected HS UsbMscFunction manual EP allocation: {hsMsc.CompiledAllocation}");
+        $"Unexpected HS UsbMsc manual EP allocation: {hsMsc.CompiledAllocation}");
     Assert(hsMsc.CbwCswBytes == 512u,
-        $"HS UsbMscFunction MUST allocate 512B CbwCswBytes (got {hsMsc.CbwCswBytes}).");
+        $"HS UsbMsc MUST allocate 512B CbwCswBytes (got {hsMsc.CbwCswBytes}).");
 
     byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
     byte[] mainDtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
@@ -375,7 +377,7 @@ static void TestUsbMscFamilyEndToEnd()
     {
         badVendorRejected = true;
     }
-    Assert(badVendorRejected, "UsbMscFunction with >8B vendorStr must be rejected.");
+    Assert(badVendorRejected, "UsbMsc with >8B vendorStr must be rejected.");
 }
 
 static void TestUsbSerialAndBulkFamiliesEndToEnd()
@@ -393,27 +395,27 @@ static void TestUsbSerialAndBulkFamiliesEndToEnd()
            ReferenceEquals(bulkPkg, UsbBulkFamily.Package),
         "TryGetPackage(UsbBulkFamily.Ref) failed.");
 
-    // Gate 1: FS main board with real UsbSerialFunction (auto EP) + UsbBulkFunction (manual EP 4)
+    // Gate 1: FS main board with real UsbSerial (auto EP) + UsbBulk (manual EP 4)
     // plus HS derived board sharing the same firmware!
     var main = new UsbSerialBulkFsMainBoard();
     var derived = new UsbSerialBulkHsDerivedBoard();
     var profile = HardwareProfile.From(main, derivedBoards: [(derived, "derived_sb_hs.cs")], mainSourceFile: "board_sb_fs.cs");
 
-    var mainSer = profile.MainPlatform.Devices.OfType<UsbSerialFunction>().Single();
-    var mainBulk = profile.MainPlatform.Devices.OfType<UsbBulkFunction>().Single();
+    var mainSer = profile.MainPlatform.Devices.OfType<UsbSerial>().Single();
+    var mainBulk = profile.MainPlatform.Devices.OfType<UsbBulk>().Single();
     // Deterministic Name lexicographical order: "usb_bulk0" (IF 0, manual EP4) then "usb_cdc0" (IF 1..2, auto EP1/2)
     Assert(mainBulk.CompiledAllocation is { FirstInterface: 0, InterfaceCount: 1, EpBulkIn: 4, EpBulkOut: 4, FsMps: 64, HsMps: 64 },
-        $"Unexpected FS UsbBulkFunction manual EP allocation: {mainBulk.CompiledAllocation}");
+        $"Unexpected FS UsbBulk manual EP allocation: {mainBulk.CompiledAllocation}");
     Assert(mainSer.CompiledAllocation is { FirstInterface: 1, InterfaceCount: 2, EpIntIn: 1, EpBulkIn: 2, EpBulkOut: 2, FsMps: 64, HsMps: 64 },
-        $"Unexpected FS UsbSerialFunction allocation: {mainSer.CompiledAllocation}");
-    Assert(mainSer.RxPktBytes == 64u, $"FS UsbSerialFunction RxPktBytes expected 64, got {mainSer.RxPktBytes}.");
+        $"Unexpected FS UsbSerial allocation: {mainSer.CompiledAllocation}");
+    Assert(mainSer.RxPktBytes == 64u, $"FS UsbSerial RxPktBytes expected 64, got {mainSer.RxPktBytes}.");
 
-    var hsSer = profile.DerivedBoards[0].Platform.Devices.OfType<UsbSerialFunction>().Single();
-    var hsBulk = profile.DerivedBoards[0].Platform.Devices.OfType<UsbBulkFunction>().Single();
+    var hsSer = profile.DerivedBoards[0].Platform.Devices.OfType<UsbSerial>().Single();
+    var hsBulk = profile.DerivedBoards[0].Platform.Devices.OfType<UsbBulk>().Single();
     Assert(hsSer.CompiledAllocation is { FsMps: 64, HsMps: 512 } && hsSer.RxPktBytes == 512u,
-        $"HS UsbSerialFunction must use 512B RxPktBytes and HsMps=512 (got RxPktBytes={hsSer.RxPktBytes}).");
+        $"HS UsbSerial must use 512B RxPktBytes and HsMps=512 (got RxPktBytes={hsSer.RxPktBytes}).");
     Assert(hsBulk.CompiledAllocation is { FsMps: 64, HsMps: 512, EpBulkIn: 4, EpBulkOut: 4 },
-        "HS UsbBulkFunction must preserve manual EP 4 and HsMps=512.");
+        "HS UsbBulk must preserve manual EP 4 and HsMps=512.");
 
     byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
     byte[] mainDtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
@@ -440,7 +442,7 @@ static void TestUsbSerialAndBulkFamiliesEndToEnd()
            devH.Contains("#define OS_ALIAS_USB_PIPE", StringComparison.Ordinal),
         "devices.h must emit typed os_usb_serial_alias and os_usb_bulk_alias.");
 
-    // Negative check: HS UsbBulkFunction with RxBufBytes not a multiple of 512 must fail validation
+    // Negative check: HS UsbBulk with RxBufBytes not a multiple of 512 must fail validation
     bool badRxRejected = false;
     try
     {
@@ -450,7 +452,7 @@ static void TestUsbSerialAndBulkFamiliesEndToEnd()
     {
         badRxRejected = true;
     }
-    Assert(badRxRejected, "HS UsbBulkFunction with non-512-multiple RxBufBytes must be rejected.");
+    Assert(badRxRejected, "HS UsbBulk with non-512-multiple RxBufBytes must be rejected.");
 }
 
 static void TestUsbDevFamilyRegistrationAndCodegen()
@@ -503,6 +505,23 @@ static void TestUsbDevFamilyRegistrationAndCodegen()
     Assert(devH.Contains("os_usb_dev_alias g_os_alias_usb_main", StringComparison.Ordinal) &&
            devH.Contains("#define OS_ALIAS_USB_MAIN", StringComparison.Ordinal),
         "devices.h must emit typed os_usb_dev_alias and OS_ALIAS_USB_MAIN.");
+}
+
+static void TestUser2NeutralUsbDefaults()
+{
+    var defaultMsc = new UsbMsc("usb_msc_default");
+    Assert(defaultMsc.VendorStr == "NuttX   " && defaultMsc.VendorStr.Length == 8,
+        $"USER-2: UsbMsc default VendorStr must be 8-byte 'NuttX   ', got '{defaultMsc.VendorStr}' (len={defaultMsc.VendorStr.Length}).");
+    Assert(defaultMsc.ProductStr == "Mass Storage    " && defaultMsc.ProductStr.Length == 16,
+        $"USER-2: UsbMsc default ProductStr must be 16-byte 'Mass Storage    ', got '{defaultMsc.ProductStr}' (len={defaultMsc.ProductStr.Length}).");
+    Assert(defaultMsc.RevisionStr == "1.00" && defaultMsc.RevisionStr.Length == 4,
+        $"USER-2: UsbMsc default RevisionStr must be '1.00', got '{defaultMsc.RevisionStr}'.");
+
+    var defaultNet = new UsbNet("usb_net_default");
+    Assert(defaultNet.MacAddress == "02:00:00:00:00:01",
+        $"USER-2: UsbNet default MacAddress must be '02:00:00:00:00:01', got '{defaultNet.MacAddress}'.");
+    Assert(defaultNet.NetifPrefix == "usb",
+        $"USER-2: UsbNet default NetifPrefix must be 'usb', got '{defaultNet.NetifPrefix}'.");
 }
 
 static void Assert(bool condition, string message)
@@ -1259,7 +1278,7 @@ sealed class SimplePlatform(string boardName, IReadOnlyList<IDeviceNode> devices
     public IReadOnlyList<IDeviceNode> Devices => devices;
     public IReadOnlyList<IProviderNode> Providers => providers;
     public IReadOnlyList<MemoryWindow> MemoryWindows => Chip.MemoryWindows;
-    public Aliases Aliases { get; } = new();
+    public Aliases Aliases { get; } = Aliases.Empty;
     public Chosen Chosen { get; } = new();
     public IReadOnlyList<DriverRef> IncludedDrivers => devices.Select(d => d.Driver).Distinct().ToArray();
     public IReadOnlyList<FamilyRef> IncludedFamilies => devices.Select(d => d.Family).Distinct().ToArray();
@@ -1334,7 +1353,7 @@ sealed class BytesMainBoard : BoardDefinition
     public override IChip Chip => SharedChip;
     public override IClockPlan Clock => SharedClock;
     public override IEnumerable<IDeviceNode> Devices => devices;
-    public override Aliases Aliases => new() { ["main_blob"] = "b0" };
+    public override Aliases Aliases => [Alias.Required("main_blob", "b0")];
     public override FirmwareDecl Firmware => SharedFw;
 }
 
@@ -1344,7 +1363,7 @@ sealed class BytesGoodDerivedBoard : DerivedBoard<BytesMainBoard>
     [
         new StubBytesDevice("b0", Chip.Providers[0], new byte[64], new byte[128], maxPayload: 64u, maxOpt: 128u)
     ];
-    public override Aliases Aliases => new() { ["main_blob"] = "b0" };
+    public override Aliases Aliases => [Alias.Bind("main_blob", "b0")];
 }
 
 sealed class BytesOverflowDerivedBoard : DerivedBoard<BytesMainBoard>
@@ -1353,7 +1372,7 @@ sealed class BytesOverflowDerivedBoard : DerivedBoard<BytesMainBoard>
     [
         new StubBytesDevice("b0", Chip.Providers[0], new byte[65], [], maxPayload: 65u, maxOpt: 128u)
     ];
-    public override Aliases Aliases => new() { ["main_blob"] = "b0" };
+    public override Aliases Aliases => [Alias.Bind("main_blob", "b0")];
 }
 
 sealed class SchemaProtoBytesDevice(string name, IProviderNode prov, byte[] blob, uint maxBytes = 0u) : IDeviceNode
@@ -1418,7 +1437,7 @@ sealed class SchemaProtoMainBoard : BoardDefinition
     public override IChip Chip => SharedChip;
     public override IClockPlan Clock => SharedClock;
     public override IEnumerable<IDeviceNode> Devices => devices;
-    public override Aliases Aliases => new() { ["proto_alias"] = "p0" };
+    public override Aliases Aliases => [Alias.Required("proto_alias", "p0")];
     public override FirmwareDecl Firmware => SharedFw;
 }
 
@@ -1426,7 +1445,7 @@ sealed class SchemaProtoDerivedFullBoard : DerivedBoard<SchemaProtoMainBoard>
 {
     public override IEnumerable<IDeviceNode> Devices =>
         [new SchemaProtoBytesDevice("p0", Chip.Providers[0], new byte[8192], 8192u)];
-    public override Aliases Aliases => new() { ["proto_alias"] = "p0" };
+    public override Aliases Aliases => [Alias.Bind("proto_alias", "p0")];
 }
 
 sealed class AsymmetricDualMainBoard : BoardDefinition
@@ -1442,7 +1461,7 @@ sealed class AsymmetricDualMainBoard : BoardDefinition
     public override IChip Chip => SharedChip;
     public override IClockPlan Clock => SharedClock;
     public override IEnumerable<IDeviceNode> Devices => devices;
-    public override Aliases Aliases => new() { ["dual_a"] = "b0" };
+    public override Aliases Aliases => [Alias.Required("dual_a", "b0")];
     public override FirmwareDecl Firmware => SharedFw;
 }
 
@@ -1453,7 +1472,7 @@ sealed class DualFullDerivedBoard : DerivedBoard<AsymmetricDualMainBoard>
         new StubBytesDevice("b0", Chip.Providers[0], new byte[8192], [], maxPayload: 8192u, maxOpt: 1u),
         new StubBytesDevice("b1", Chip.Providers[0], new byte[8192], [], maxPayload: 8192u, maxOpt: 1u)
     ];
-    public override Aliases Aliases => new() { ["dual_a"] = "b0" };
+    public override Aliases Aliases => [Alias.Bind("dual_a", "b0")];
 }
 
 sealed class AlsoSupportMainBoard : BoardDefinition
@@ -1469,7 +1488,7 @@ sealed class AlsoSupportMainBoard : BoardDefinition
     public override IChip Chip => SharedChip;
     public override IClockPlan Clock => SharedClock;
     public override IEnumerable<IDeviceNode> Devices => devices;
-    public override Aliases Aliases => new() { ["dbg"] = "u0" };
+    public override Aliases Aliases => [Alias.Required("dbg", "u0")];
     public override FirmwareDecl Firmware => SharedFw;
 }
 
@@ -1480,7 +1499,7 @@ sealed class AlsoSupportDerivedBoard : DerivedBoard<AlsoSupportMainBoard>
         new PlainUartStubDevice("u0", Chip.Providers[0]),
         new SchemaProtoBytesDevice("p0", Chip.Providers[0], new byte[8192], 8192u)
     ];
-    public override Aliases Aliases => new() { ["dbg"] = "u0" };
+    public override Aliases Aliases => [Alias.Bind("dbg", "u0")];
 }
 
 sealed class MockUsbDevNode : IUsbDeviceNode
@@ -1579,7 +1598,7 @@ abstract class MockUsbFuncNodeBase(
     public byte? ManualBulkOutEp => manualBulkOut;
     public CompiledUsbFunctionAllocation? CompiledAllocation => compiled;
 
-    public abstract IUsbFunctionNode WithCompiledAllocation(IDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation);
+    public abstract IUsbFunctionNode WithCompiledAllocation(IUsbDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation);
 }
 
 sealed class MockUsbSerialNode(
@@ -1592,7 +1611,7 @@ sealed class MockUsbSerialNode(
     CompiledUsbFunctionAllocation? compiled = null)
     : MockUsbFuncNodeBase(name, parent, UsbFunctionKind.CdcAcm, interfaceName, manualIntInEp, manualBulkInEp, manualBulkOutEp, compiled)
 {
-    public override IUsbFunctionNode WithCompiledAllocation(IDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation) =>
+    public override IUsbFunctionNode WithCompiledAllocation(IUsbDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation) =>
         new MockUsbSerialNode(Name, compiledParent, InterfaceName, ManualIntInEp, ManualBulkInEp, ManualBulkOutEp, allocation);
 }
 
@@ -1609,7 +1628,7 @@ sealed class MockUsbBulkNode(
 {
     public string? WinUsbInterfaceGuid => winUsbGuid;
 
-    public override IUsbFunctionNode WithCompiledAllocation(IDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation) =>
+    public override IUsbFunctionNode WithCompiledAllocation(IUsbDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation) =>
         new MockUsbBulkNode(Name, compiledParent, InterfaceName, WinUsbInterfaceGuid, ManualBulkInEp, ManualBulkOutEp, allocation);
 }
 
@@ -1628,7 +1647,7 @@ sealed class MockUsbNetNode(
     public string MacAddress => macAddress;
     public ushort MaxSegmentSize => 1514;
 
-    public override IUsbFunctionNode WithCompiledAllocation(IDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation) =>
+    public override IUsbFunctionNode WithCompiledAllocation(IUsbDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation) =>
         new MockUsbNetNode(Name, compiledParent, InterfaceName, MacAddress, ManualIntInEp, ManualBulkInEp, ManualBulkOutEp, allocation);
 }
 
@@ -1641,11 +1660,11 @@ sealed class MockUsbMscNode(
     CompiledUsbFunctionAllocation? compiled = null)
     : MockUsbFuncNodeBase(name, parent, UsbFunctionKind.MscBot, interfaceName, null, manualBulkInEp, manualBulkOutEp, compiled)
 {
-    public override IUsbFunctionNode WithCompiledAllocation(IDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation) =>
+    public override IUsbFunctionNode WithCompiledAllocation(IUsbDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation) =>
         new MockUsbMscNode(Name, compiledParent, InterfaceName, ManualBulkInEp, ManualBulkOutEp, allocation);
 }
 
-sealed class TestRealUsbDevNode : UsbDevNodeBase
+sealed record TestRealUsbDevNode : UsbDevNodeBase
 {
     public static readonly DriverRef TestUsbDrv = new(
         "test_usb_dev_driver", "test,usb-dev", "<test_usb_dev.h>", "TEST_USB_DEV", UsbDevFamily.Ref,
@@ -1659,7 +1678,10 @@ sealed class TestRealUsbDevNode : UsbDevNodeBase
         SupportedMasterMask: 1UL << 3);
 
     private readonly IChip chip;
+    private readonly UsbPhyKind phyKind;
+    private readonly TransportMode transport;
 
+    [System.Diagnostics.CodeAnalysis.SetsRequiredMembers]
     public TestRealUsbDevNode(
         string name,
         IChip chip,
@@ -1667,12 +1689,18 @@ sealed class TestRealUsbDevNode : UsbDevNodeBase
         TransportMode transport,
         UsbDeviceIdentity identity,
         CompiledUsbTopology? compiled = null)
-        : base(name, phy, transport, identity, compiledTopology: compiled)
+        : base(name)
     {
         this.chip = chip;
+        this.phyKind = phy;
+        this.transport = transport;
+        Identity = identity;
+        CompiledTopology = compiled;
     }
 
     public override DriverRef Driver => TestUsbDrv;
+    public override UsbPhyKind PhyKind => phyKind;
+    public override TransportMode Transport => transport;
     public override byte MaxDeviceEndpoints => 9;
     public override ushort TotalFifoWords => 1024;
     protected override IChip? Chip => chip;
@@ -1684,8 +1712,7 @@ sealed class TestRealUsbDevNode : UsbDevNodeBase
         new CField("instance_base", new CInt(0x40040000u, CIntKind.UIntPtr))
     ]);
 
-    public override IUsbDeviceNode WithCompiledTopology(CompiledUsbTopology topology) =>
-        new TestRealUsbDevNode(Name, chip, Phy, Transport, Identity, topology);
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
 
 sealed class TestNoneFamilyUsbBulkChild(
@@ -1693,7 +1720,7 @@ sealed class TestNoneFamilyUsbBulkChild(
     IDeviceNode parent,
     string interfaceName,
     string? winUsbGuid,
-    CompiledUsbFunctionAllocation? compiled = null) : IUsbBulkFunctionNode
+    CompiledUsbFunctionAllocation? compiled = null) : IUsbBulkFunctionNode, IBindableDeviceNode
 {
     private static readonly DriverRef Drv = new(
         "test_usb_child_drv", "test,usb-child", "<test_usb_dev.h>", "TEST_USB_CHILD", UartFamily.Ref);
@@ -1724,8 +1751,16 @@ sealed class TestNoneFamilyUsbBulkChild(
     public byte? ManualBulkOutEp => null;
     public CompiledUsbFunctionAllocation? CompiledAllocation => compiled;
 
-    public IUsbFunctionNode WithCompiledAllocation(IDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation) =>
+    public IUsbFunctionNode WithCompiledAllocation(IUsbDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation) =>
         new TestNoneFamilyUsbBulkChild(Name, compiledParent, InterfaceName, WinUsbInterfaceGuid, allocation);
+
+    public IDeviceNode Bind(NodeBindContext ctx)
+    {
+        IDeviceNode? resolved = ctx.AssignedParent ?? ctx.ResolveOrNull(parent);
+        return resolved is not null && !ReferenceEquals(resolved, parent)
+            ? new TestNoneFamilyUsbBulkChild(Name, resolved, InterfaceName, WinUsbInterfaceGuid, compiled)
+            : this;
+    }
 }
 
 sealed class UsbDevFsMainBoard : BoardDefinition
@@ -1748,7 +1783,7 @@ sealed class UsbDevFsMainBoard : BoardDefinition
             ];
         }
     }
-    public override Aliases Aliases => new() { ["usb_main"] = "usb0" };
+    public override Aliases Aliases => [Alias.Required("usb_main", "usb0")];
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080F0000, 16384)
@@ -1772,7 +1807,7 @@ sealed class UsbDevHsDerivedBoard : DerivedBoard<UsbDevFsMainBoard>
             ];
         }
     }
-    public override Aliases Aliases => new() { ["usb_main"] = "usb0" };
+    public override Aliases Aliases => [Alias.Bind("usb_main", "usb0")];
 }
 
 sealed class UsbDevHsDmaDerivedBoard : DerivedBoard<UsbDevFsMainBoard>
@@ -1791,7 +1826,7 @@ sealed class UsbDevHsDmaDerivedBoard : DerivedBoard<UsbDevFsMainBoard>
             ];
         }
     }
-    public override Aliases Aliases => new() { ["usb_main"] = "usb0" };
+    public override Aliases Aliases => [Alias.Bind("usb_main", "usb0")];
 }
 
 sealed class UsbDevHsDmaMainBoard : BoardDefinition
@@ -1814,7 +1849,7 @@ sealed class UsbDevHsDmaMainBoard : BoardDefinition
             ];
         }
     }
-    public override Aliases Aliases => new() { ["usb_main"] = "usb0" };
+    public override Aliases Aliases => [Alias.Required("usb_main", "usb0")];
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080F0000, 16384)
@@ -1838,25 +1873,33 @@ sealed class UsbSerialBulkFsMainBoard : BoardDefinition
             return
             [
                 usb0,
-                UsbSerialFunction.Create(
-                    "usb_cdc0", parent: usb0,
-                    interfaceName: "ICS Debug VCOM",
-                    rxRingBytes: 2048, txBufBytes: 512, requireDtr: false),
-                UsbBulkFunction.Create(
-                    "usb_bulk0", parent: usb0,
-                    interfaceName: "ICS WinUSB Bulk",
-                    winUsbInterfaceGuid: "{7B8F4C10-5E21-4A92-9D17-8B3F2201C723}",
-                    rxBufBytes: 2048, txBufBytes: 2048,
-                    bulkInEp: 4, bulkOutEp: 4)
+                new UsbSerial("usb_cdc0")
+                {
+                    Parent = usb0,
+                    InterfaceName = "ICS Debug VCOM",
+                    RxRingBytes = 2048,
+                    TxBufBytes = 512,
+                    RequireDtr = false
+                },
+                new UsbBulk("usb_bulk0")
+                {
+                    Parent = usb0,
+                    InterfaceName = "ICS WinUSB Bulk",
+                    WinUsbInterfaceGuid = "{7B8F4C10-5E21-4A92-9D17-8B3F2201C723}",
+                    RxBufBytes = 2048,
+                    TxBufBytes = 2048,
+                    ManualBulkInEp = 4,
+                    ManualBulkOutEp = 4
+                }
             ];
         }
     }
-    public override Aliases Aliases => new()
-    {
-        ["usb_main"] = "usb0",
-        ["usb_vcom"] = "usb_cdc0",
-        ["usb_pipe"] = "usb_bulk0"
-    };
+    public override Aliases Aliases =>
+    [
+        Alias.Required("usb_main", "usb0"),
+        Alias.Required("usb_vcom", "usb_cdc0"),
+        Alias.Required("usb_pipe", "usb_bulk0")
+    ];
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080F0000, 16384),
@@ -1876,25 +1919,33 @@ sealed class UsbSerialBulkHsDerivedBoard : DerivedBoard<UsbSerialBulkFsMainBoard
             return
             [
                 usb0,
-                UsbSerialFunction.Create(
-                    "usb_cdc0", parent: usb0,
-                    interfaceName: "ICS Debug VCOM HS",
-                    rxRingBytes: 2048, txBufBytes: 512, requireDtr: true),
-                UsbBulkFunction.Create(
-                    "usb_bulk0", parent: usb0,
-                    interfaceName: "ICS WinUSB Bulk HS",
-                    winUsbInterfaceGuid: "{7B8F4C10-5E21-4A92-9D17-8B3F2201C723}",
-                    rxBufBytes: 2048, txBufBytes: 2048,
-                    bulkInEp: 4, bulkOutEp: 4)
+                new UsbSerial("usb_cdc0")
+                {
+                    Parent = usb0,
+                    InterfaceName = "ICS Debug VCOM HS",
+                    RxRingBytes = 2048,
+                    TxBufBytes = 512,
+                    RequireDtr = true
+                },
+                new UsbBulk("usb_bulk0")
+                {
+                    Parent = usb0,
+                    InterfaceName = "ICS WinUSB Bulk HS",
+                    WinUsbInterfaceGuid = "{7B8F4C10-5E21-4A92-9D17-8B3F2201C723}",
+                    RxBufBytes = 2048,
+                    TxBufBytes = 2048,
+                    ManualBulkInEp = 4,
+                    ManualBulkOutEp = 4
+                }
             ];
         }
     }
-    public override Aliases Aliases => new()
-    {
-        ["usb_main"] = "usb0",
-        ["usb_vcom"] = "usb_cdc0",
-        ["usb_pipe"] = "usb_bulk0"
-    };
+    public override Aliases Aliases =>
+    [
+        Alias.Bind("usb_main", "usb0"),
+        Alias.Bind("usb_vcom", "usb_cdc0"),
+        Alias.Bind("usb_pipe", "usb_bulk0")
+    ];
 }
 
 sealed class BadHsBulkRxAlignBoard : BoardDefinition
@@ -1913,10 +1964,13 @@ sealed class BadHsBulkRxAlignBoard : BoardDefinition
             return
             [
                 usb0,
-                UsbBulkFunction.Create(
-                    "usb_bulk0", parent: usb0,
-                    interfaceName: "Bad Align",
-                    rxBufBytes: 576, txBufBytes: 1024)
+                new UsbBulk("usb_bulk0")
+                {
+                    Parent = usb0,
+                    InterfaceName = "Bad Align",
+                    RxBufBytes = 576,
+                    TxBufBytes = 1024
+                }
             ];
         }
     }
@@ -1943,21 +1997,23 @@ sealed class UsbMscFsMainBoard : BoardDefinition
             return
             [
                 usb0,
-                UsbMscFunction.Create(
-                    "usb_msc0", parent: usb0,
-                    interfaceName: "ICS Card Reader",
-                    vendorStr: "ICS     ",
-                    productStr: "SD Card Reader  ",
-                    revisionStr: "1.00",
-                    ioBufSectors: 8)
+                new UsbMsc("usb_msc0")
+                {
+                    Parent = usb0,
+                    InterfaceName = "ICS Card Reader",
+                    VendorStr = "ICS     ",
+                    ProductStr = "SD Card Reader  ",
+                    RevisionStr = "1.00",
+                    IoBufSectors = 8
+                }
             ];
         }
     }
-    public override Aliases Aliases => new()
-    {
-        ["usb_main"] = "usb0",
-        ["usb_reader"] = "usb_msc0"
-    };
+    public override Aliases Aliases =>
+    [
+        Alias.Required("usb_main", "usb0"),
+        Alias.Required("usb_reader", "usb_msc0")
+    ];
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080F0000, 16384),
@@ -1977,23 +2033,25 @@ sealed class UsbMscHsDerivedBoard : DerivedBoard<UsbMscFsMainBoard>
             return
             [
                 usb0,
-                UsbMscFunction.Create(
-                    "usb_msc0", parent: usb0,
-                    interfaceName: "ICS Card Reader HS",
-                    vendorStr: "ICS     ",
-                    productStr: "SD Card Reader  ",
-                    revisionStr: "1.00",
-                    ioBufSectors: 8,
-                    bulkInEp: 5,
-                    bulkOutEp: 5)
+                new UsbMsc("usb_msc0")
+                {
+                    Parent = usb0,
+                    InterfaceName = "ICS Card Reader HS",
+                    VendorStr = "ICS     ",
+                    ProductStr = "SD Card Reader  ",
+                    RevisionStr = "1.00",
+                    IoBufSectors = 8,
+                    ManualBulkInEp = 5,
+                    ManualBulkOutEp = 5
+                }
             ];
         }
     }
-    public override Aliases Aliases => new()
-    {
-        ["usb_main"] = "usb0",
-        ["usb_reader"] = "usb_msc0"
-    };
+    public override Aliases Aliases =>
+    [
+        Alias.Bind("usb_main", "usb0"),
+        Alias.Bind("usb_reader", "usb_msc0")
+    ];
 }
 
 sealed class BadMscInquiryBoard : BoardDefinition
@@ -2012,9 +2070,11 @@ sealed class BadMscInquiryBoard : BoardDefinition
             return
             [
                 usb0,
-                UsbMscFunction.Create(
-                    "usb_msc0", parent: usb0,
-                    vendorStr: "TOO_LONG_VENDOR_NAME")
+                new UsbMsc("usb_msc0")
+                {
+                    Parent = usb0,
+                    VendorStr = "TOO_LONG_VENDOR_NAME"
+                }
             ];
         }
     }
@@ -2041,24 +2101,40 @@ sealed class FourInOneFsMainBoard : BoardDefinition
             return
             [
                 usb0,
-                UsbSerialFunction.Create("usb_cdc0", parent: usb0, interfaceName: "ICS Debug VCOM", rxRingBytes: 2048, txBufBytes: 512),
-                UsbBulkFunction.Create("usb_bulk0", parent: usb0, interfaceName: "ICS HighSpeed Bulk",
-                    winUsbInterfaceGuid: "{7B8F4C10-5E21-4A92-9D17-8B3F2201C723}", rxBufBytes: 2048, txBufBytes: 2048),
-                UsbNetFunction.CreateNcm("usb_net0", parent: usb0, interfaceName: "ICS USB Ethernet (NCM)",
-                    macAddress: "02:49:43:53:72:30", ntbInMaxBytes: 2048, ntbOutMaxBytes: 2048, netifPrefix: "usb"),
-                UsbMscFunction.Create("usb_msc0", parent: usb0, interfaceName: "ICS Card Reader",
-                    vendorStr: "ICS     ", productStr: "SD Card Reader  ", revisionStr: "1.00", ioBufSectors: 8)
+                new UsbSerial("usb_cdc0") { Parent = usb0, InterfaceName = "ICS Debug VCOM", RxRingBytes = 2048, TxBufBytes = 512 },
+                new UsbBulk("usb_bulk0")
+                {
+                    Parent = usb0,
+                    InterfaceName = "ICS HighSpeed Bulk",
+                    WinUsbInterfaceGuid = "{7B8F4C10-5E21-4A92-9D17-8B3F2201C723}",
+                    RxBufBytes = 2048,
+                    TxBufBytes = 2048
+                },
+                new UsbNet("usb_net0")
+                {
+                    Parent = usb0,
+                    InterfaceName = "ICS USB Ethernet (NCM)",
+                    MacAddress = "02:49:43:53:72:30",
+                    NtbInMaxBytes = 2048,
+                    NtbOutMaxBytes = 2048,
+                    NetifPrefix = "usb"
+                },
+                new UsbMsc("usb_msc0")
+                {
+                    Parent = usb0,
+                    InterfaceName = "ICS Card Reader",
+                    VendorStr = "ICS     ",
+                    ProductStr = "SD Card Reader  ",
+                    RevisionStr = "1.00",
+                    IoBufSectors = 8
+                }
             ];
         }
     }
-    public override Aliases Aliases => new()
-    {
-        ["usb0"] = "usb0",
-        ["usb_cdc0"] = "usb_cdc0",
-        ["usb_bulk0"] = "usb_bulk0",
-        ["usb_net0"] = "usb_net0",
-        ["usb_msc0"] = "usb_msc0"
-    };
+    public override Aliases Aliases =>
+    [
+        ..Alias.OptionalSelf("usb0", "usb_cdc0", "usb_bulk0", "usb_net0", "usb_msc0")
+    ];
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080F0000, 16384),
@@ -2066,14 +2142,6 @@ sealed class FourInOneFsMainBoard : BoardDefinition
         [
             UsbSerialFamily.Max(devices: 1, storageBytes: 3072),
             UsbMscFamily.Max(devices: 1, storageBytes: 4608)
-        ],
-        OptionalAliases =
-        [
-            ("usb0", UsbDevFamily.Ref),
-            ("usb_cdc0", UsbSerialFamily.Ref),
-            ("usb_bulk0", UsbBulkFamily.Ref),
-            ("usb_net0", UsbNetFamily.Ref),
-            ("usb_msc0", UsbMscFamily.Ref)
         ]
     };
 }
@@ -2090,30 +2158,46 @@ sealed class FourInOneHsDerivedBoard : DerivedBoard<FourInOneFsMainBoard>
             return
             [
                 usb0,
-                UsbSerialFunction.Create("usb_cdc0", parent: usb0, interfaceName: "ICS Debug VCOM HS", rxRingBytes: 2048, txBufBytes: 512),
-                UsbBulkFunction.Create("usb_bulk0", parent: usb0, interfaceName: "ICS HighSpeed Bulk HS",
-                    winUsbInterfaceGuid: "{7B8F4C10-5E21-4A92-9D17-8B3F2201C723}", rxBufBytes: 2048, txBufBytes: 2048),
-                UsbNetFunction.CreateNcm("usb_net0", parent: usb0, interfaceName: "ICS USB Ethernet HS",
-                    macAddress: "02:49:43:53:72:31", ntbInMaxBytes: 2048, ntbOutMaxBytes: 2048, netifPrefix: "usb"),
-                UsbMscFunction.Create("usb_msc0", parent: usb0, interfaceName: "ICS Card Reader HS",
-                    vendorStr: "ICS     ", productStr: "SD Card Reader  ", revisionStr: "1.00", ioBufSectors: 8)
+                new UsbSerial("usb_cdc0") { Parent = usb0, InterfaceName = "ICS Debug VCOM HS", RxRingBytes = 2048, TxBufBytes = 512 },
+                new UsbBulk("usb_bulk0")
+                {
+                    Parent = usb0,
+                    InterfaceName = "ICS HighSpeed Bulk HS",
+                    WinUsbInterfaceGuid = "{7B8F4C10-5E21-4A92-9D17-8B3F2201C723}",
+                    RxBufBytes = 2048,
+                    TxBufBytes = 2048
+                },
+                new UsbNet("usb_net0")
+                {
+                    Parent = usb0,
+                    InterfaceName = "ICS USB Ethernet HS",
+                    MacAddress = "02:49:43:53:72:31",
+                    NtbInMaxBytes = 2048,
+                    NtbOutMaxBytes = 2048,
+                    NetifPrefix = "usb"
+                },
+                new UsbMsc("usb_msc0")
+                {
+                    Parent = usb0,
+                    InterfaceName = "ICS Card Reader HS",
+                    VendorStr = "ICS     ",
+                    ProductStr = "SD Card Reader  ",
+                    RevisionStr = "1.00",
+                    IoBufSectors = 8
+                }
             ];
         }
     }
-    public override Aliases Aliases => new()
-    {
-        ["usb0"] = "usb0",
-        ["usb_cdc0"] = "usb_cdc0",
-        ["usb_bulk0"] = "usb_bulk0",
-        ["usb_net0"] = "usb_net0",
-        ["usb_msc0"] = "usb_msc0"
-    };
+    public override Aliases Aliases =>
+    [
+        ..Alias.BindSelf("usb0", "usb_cdc0", "usb_bulk0", "usb_net0", "usb_msc0")
+    ];
 }
 
 sealed class FourInOneNoUsbDerivedBoard : DerivedBoard<FourInOneFsMainBoard>
 {
     public override IEnumerable<IDeviceNode> Devices => [];
-    public override Aliases Aliases => new();
+    public override Aliases Aliases => Aliases.Empty;
 }
 
 sealed class BadUsbNetConfigBoard : BoardDefinition
@@ -2140,11 +2224,14 @@ sealed class BadUsbNetConfigBoard : BoardDefinition
             return
             [
                 usb0,
-                UsbNetFunction.CreateNcm("usb_net0", parent: usb0,
-                    macAddress: "02:49:43:53:72:30",
-                    ntbInMaxBytes: ntbInMaxBytes,
-                    ntbOutMaxBytes: 2048u,
-                    netifPrefix: netifPrefix)
+                new UsbNet("usb_net0")
+                {
+                    Parent = usb0,
+                    MacAddress = "02:49:43:53:72:30",
+                    NtbInMaxBytes = ntbInMaxBytes,
+                    NtbOutMaxBytes = 2048u,
+                    NetifPrefix = netifPrefix
+                }
             ];
         }
     }
@@ -2177,16 +2264,7 @@ sealed class SyntheticCacheLineChip(string name, uint cacheLineBytes) : IChip
     public IReadOnlyList<IProviderNode> Providers { get; } = [new StubProv()];
 }
 
-sealed class SyntheticAdcStreamNode(string name, IChip chip, uint ringFrames) : AdcStreamNodeBase(
-    name: name,
-    resolutionBits: 16,
-    channelCount: 1,
-    inputMode: AdcInputMode.SingleEnded,
-    fullScaleCode: 65535u,
-    vrefUv: 3_300_000u,
-    actualSampleHz: 20_000u,
-    ringFrames: ringFrames,
-    source: new SourceRef("board_64b.cs", name))
+sealed record SyntheticAdcStreamNode : AdcStreamNodeBase
 {
     private static readonly DriverRef SynthAdcStreamDrv = new(
         "synth_adc_stream_driver", "synth,adc-stream", "<synth_adc_stream.h>", "SYNTH_ADC_STREAM",
@@ -2198,7 +2276,23 @@ sealed class SyntheticAdcStreamNode(string name, IChip chip, uint ringFrames) : 
         ]),
         SupportsPoll: false, SupportsIrq: false, SupportsDma: true);
 
+    private readonly IChip chip;
+
+    [System.Diagnostics.CodeAnalysis.SetsRequiredMembers]
+    public SyntheticAdcStreamNode(string name, IChip chip, uint ringFrames)
+        : base(name, new SourceRef("board_64b.cs", name))
+    {
+        this.chip = chip;
+        RingFrames = ringFrames;
+    }
+
     public override DriverRef Driver => SynthAdcStreamDrv;
+    public override byte ResolutionBits => 16;
+    public override byte ChannelCount => 1;
+    public override AdcInputMode InputMode => AdcInputMode.SingleEnded;
+    public override uint FullScaleCode => 65535u;
+    public override uint VrefUv => 3_300_000u;
+    public override uint ActualSampleHz => 20_000u;
     protected override IChip Chip => chip;
     public override IEnumerable<ResourceUse> Resources => [new ResourceUse(chip.Providers[0], CNull.Value, [])];
     public override CValue HwConfig => new CStruct(SynthAdcStreamDrv.ConfigType,
@@ -2206,6 +2300,8 @@ sealed class SyntheticAdcStreamNode(string name, IChip chip, uint ringFrames) : 
         new CField("ring_buf", new CRefStorage(RingStorage!)),
         new CField("ring_bytes", new CInt(EffectiveRingBytes, CIntKind.U32))
     ]);
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
 
 sealed class Synthetic64BPortabilityBoard(IChip chip, uint adcRingFrames) : BoardDefinition
@@ -2224,10 +2320,10 @@ sealed class Synthetic64BPortabilityBoard(IChip chip, uint adcRingFrames) : Boar
             return
             [
                 usb0,
-                UsbSerialFunction.Create("usb_cdc0", parent: usb0),
-                UsbBulkFunction.Create("usb_bulk0", parent: usb0),
-                UsbNetFunction.CreateNcm("usb_net0", parent: usb0),
-                UsbMscFunction.Create("usb_msc0", parent: usb0),
+                new UsbSerial("usb_cdc0") { Parent = usb0 },
+                new UsbBulk("usb_bulk0") { Parent = usb0 },
+                new UsbNet("usb_net0") { Parent = usb0 },
+                new UsbMsc("usb_msc0") { Parent = usb0 },
                 new SyntheticAdcStreamNode("adc_s0", chip, adcRingFrames)
             ];
         }
@@ -2294,7 +2390,7 @@ class UsbConsoleAndExternalAliasBoard : BoardDefinition
             return
             [
                 usb0,
-                UsbSerialFunction.Create("usb_cdc0", parent: usb0),
+                new UsbSerial("usb_cdc0") { Parent = usb0 },
                 new SyntheticExternalTouchNode("ft5446u0"),
                 new SyntheticExternalTouchNode("ft5446u1"),
                 new SyntheticInternalSubNode("internal_sub0")
@@ -2302,15 +2398,14 @@ class UsbConsoleAndExternalAliasBoard : BoardDefinition
         }
     }
     public override Chosen Chosen => new() { Console = "usb_cdc0" };
-    public override Aliases Aliases => new()
-    {
-        ["touch0"] = "ft5446u0",
-        ["touch_opt"] = "ft5446u1"
-    };
+    public override Aliases Aliases =>
+    [
+        Alias.Required("touch0", "ft5446u0"),
+        Alias.Optional("touch_opt", "ft5446u1")
+    ];
     public override FirmwareDecl Firmware => new()
     {
-        Dtb = DtbPartition.Flash(0x080F0000, 16384),
-        OptionalAliases = [("touch_opt", NoneFamily.Ref)]
+        Dtb = DtbPartition.Flash(0x080F0000, 16384)
     };
 }
 
@@ -2326,16 +2421,16 @@ sealed class UsbConsoleNoOptTouchDerivedBoard : DerivedBoard<UsbConsoleAndExtern
             return
             [
                 usb0,
-                UsbSerialFunction.Create("usb_cdc0", parent: usb0),
+                new UsbSerial("usb_cdc0") { Parent = usb0 },
                 new SyntheticExternalTouchNode("ft5446u0")
             ];
         }
     }
     public override Chosen Chosen => new() { Console = "usb_cdc0" };
-    public override Aliases Aliases => new()
-    {
-        ["touch0"] = "ft5446u0"
-    };
+    public override Aliases Aliases =>
+    [
+        Alias.Bind("touch0", "ft5446u0")
+    ];
 }
 
 sealed class UsbConsoleWrongCompatTouchDerivedBoard : DerivedBoard<UsbConsoleAndExternalAliasBoard>
@@ -2350,16 +2445,16 @@ sealed class UsbConsoleWrongCompatTouchDerivedBoard : DerivedBoard<UsbConsoleAnd
             return
             [
                 usb0,
-                UsbSerialFunction.Create("usb_cdc0", parent: usb0),
+                new UsbSerial("usb_cdc0") { Parent = usb0 },
                 new SyntheticExternalTouchNode("gt911_0", compatible: "goodix,gt911")
             ];
         }
     }
     public override Chosen Chosen => new() { Console = "usb_cdc0" };
-    public override Aliases Aliases => new()
-    {
-        ["touch0"] = "gt911_0"
-    };
+    public override Aliases Aliases =>
+    [
+        Alias.Bind("touch0", "gt911_0")
+    ];
 }
 
 sealed class BadInternalSubAliasBoard : BoardDefinition
@@ -2370,7 +2465,7 @@ sealed class BadInternalSubAliasBoard : BoardDefinition
     public override IChip Chip => UsbChip;
     public override IClockPlan Clock => UsbClock;
     public override IEnumerable<IDeviceNode> Devices => [new SyntheticInternalSubNode("internal_sub0")];
-    public override Aliases Aliases => new() { ["bad_sub"] = "internal_sub0" };
+    public override Aliases Aliases => [Alias.Required("bad_sub", "internal_sub0")];
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080F0000, 16384) };
 }
 
@@ -2405,7 +2500,7 @@ sealed class BadBulkConsoleBoard : BoardDefinition
             return
             [
                 usb0,
-                UsbBulkFunction.Create("usb_bulk0", parent: usb0)
+                new UsbBulk("usb_bulk0") { Parent = usb0 }
             ];
         }
     }

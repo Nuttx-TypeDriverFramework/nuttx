@@ -76,7 +76,7 @@ var h723 = STM32H723ZGT6.Chip;
 
         // Verify phy_rst (PF10, activeLow=true, assertedInitially=false) has initial_high=true in pin resource!
         var phyRstNode = profile.MainPlatform.Devices.Single(d => d.Name == "phy_rst");
-        Check(phyRstNode is IGpioNode, "Stm32H7GpioNode must implement chip-neutral IGpioNode.");
+        Check(phyRstNode is IGpioNode, "Gpio must implement chip-neutral IGpioNode.");
         uint phyPinSpec = ExtractSinglePinSpec(phyRstNode);
         Check(Stm32H7PinSpec.InitialHigh(phyPinSpec),
             "Active-low ResetPin(assertedInitially: false) must emit initial_high = true for glitch-free boot.");
@@ -110,70 +110,95 @@ var h723 = STM32H723ZGT6.Chip;
     }
 }
 
-// 2. ResetPin polarity matrix (glitch-free initial_high truth table)
+// 2. Reset polarity matrix (glitch-free initial_high truth table)
 {
-    var rActiveLowReleased = Stm32H7Gpio.ResetPin("r0", h723, h723.PF10, activeLow: true, assertedInitially: false);
+    var rActiveLowReleased = Gpio.Reset("r0", h723.PF10.ActiveLow(), assertedInitially: false);
     Check(Stm32H7PinSpec.InitialHigh(ExtractSinglePinSpec(rActiveLowReleased)),
-        "ResetPin(activeLow: true, assertedInitially: false) must set initial_high=true.");
+        "Gpio.Reset(ActiveLow, assertedInitially: false) must set initial_high=true.");
 
-    var rActiveLowAsserted = Stm32H7Gpio.ResetPin("r1", h723, h723.PF10, activeLow: true, assertedInitially: true);
+    var rActiveLowAsserted = Gpio.Reset("r1", h723.PF10.ActiveLow(), assertedInitially: true);
     Check(!Stm32H7PinSpec.InitialHigh(ExtractSinglePinSpec(rActiveLowAsserted)),
-        "ResetPin(activeLow: true, assertedInitially: true) must set initial_high=false.");
+        "Gpio.Reset(ActiveLow, assertedInitially: true) must set initial_high=false.");
 
-    var rActiveHighReleased = Stm32H7Gpio.ResetPin("r2", h723, h723.PF10, activeLow: false, assertedInitially: false);
+    var rActiveHighReleased = Gpio.Reset("r2", h723.PF10.ActiveHigh(), assertedInitially: false);
     Check(!Stm32H7PinSpec.InitialHigh(ExtractSinglePinSpec(rActiveHighReleased)),
-        "ResetPin(activeLow: false, assertedInitially: false) must set initial_high=false.");
+        "Gpio.Reset(ActiveHigh, assertedInitially: false) must set initial_high=false.");
 
-    var rActiveHighAsserted = Stm32H7Gpio.ResetPin("r3", h723, h723.PF10, activeLow: false, assertedInitially: true);
+    var rActiveHighAsserted = Gpio.Reset("r3", h723.PF10.ActiveHigh(), assertedInitially: true);
     Check(Stm32H7PinSpec.InitialHigh(ExtractSinglePinSpec(rActiveHighAsserted)),
-        "ResetPin(activeLow: false, assertedInitially: true) must set initial_high=true.");
+        "Gpio.Reset(ActiveHigh, assertedInitially: true) must set initial_high=true.");
+}
+
+// 2b. GpioIrq reference-record semantics (T14) & Gpio.Button 'with' Mode switch
+{
+    var modeDefaultIrq = (GpioMode.InputMode)GpioMode.Input(GpioPull.Down, irq: new());
+    Check(modeDefaultIrq.Irq is not null && modeDefaultIrq.Irq.DebounceMs == 0u,
+        "GpioMode.Input(GpioPull.Down, irq: new()) must yield non-null Irq with DebounceMs == 0.");
+
+    var modeDebounceIrq = (GpioMode.InputMode)GpioMode.Input(GpioPull.Down, irq: new(20));
+    Check(modeDebounceIrq.Irq is not null && modeDebounceIrq.Irq.DebounceMs == 20u,
+        "GpioMode.Input(GpioPull.Down, irq: new(20)) must yield non-null Irq with DebounceMs == 20.");
+
+    var modeNoIrqOmitted = (GpioMode.InputMode)GpioMode.Input(GpioPull.Down);
+    var modeNoIrqNull = (GpioMode.InputMode)GpioMode.Input(GpioPull.Down, irq: null);
+    Check(modeNoIrqOmitted.Irq is null && modeNoIrqNull.Irq is null,
+        "GpioMode.Input with omitted or null irq must yield Irq == null.");
+
+    var btnPolled = Gpio.Button("btn_polled", h723.PE2.ActiveLow()) with { Mode = GpioMode.Input() };
+    Check(!btnPolled.EnableIrq && btnPolled.IrqPriority is null && btnPolled.EffectiveIrqPriority == 0,
+        "Gpio.Button with { Mode = GpioMode.Input() } must have EnableIrq=false and IrqPriority=null.");
+    var btnCtx = new ValidationContext();
+    btnPolled.Validate(btnCtx);
+    Check(!btnCtx.HasErrors,
+        $"Gpio.Button(...) with {{ Mode = GpioMode.Input() }} must pass validation cleanly, got: {string.Join("; ", btnCtx.Errors)}");
 }
 
 // 3. Negative & Positive EXTI12 cross-port conflict vs sd0 CD (PD12)
 {
     var clk = CreateSdmmcClockPlan();
-    var sd0 = Stm32H7Sdmmc.Create4Bit(
-        "sd0", h723, clk, h723.SDMMC2,
-        ck: h723.PD6, cmd: h723.PA0,
-        d0: h723.PB14, d1: h723.PB15, d2: h723.PG11, d3: h723.PG12,
-        cd: h723.PD12, cdActiveLow: true,
-        maxHz: 50_000_000u, media: SdmmcMediaPolicy.SdOnly, transport: TransportMode.Dma, bounceSectors: 8u);
+    var sd0 = new Sdmmc("sd0", h723.SDMMC2)
+    {
+        Ck = h723.PD6, Cmd = h723.PA0,
+        Data = [h723.PB14, h723.PB15, h723.PG11, h723.PG12],
+        CardDetect = h723.PD12.ActiveLow(),
+        MaxHz = 50_000_000u, Media = SdmmcMediaPolicy.SdOnly, Transfer = Io.Dma(), BounceSectors = 8u
+    };
 
-    // PE12 with enableIrq: true conflicts with PD12 (EXTI12)
+    // PE12 with IRQ enabled conflicts with PD12 (EXTI12)
     ExpectProfileError("EXTI12 conflict (PE12 vs PD12)", new CustomGpioBoard(clk,
-        [sd0, Stm32H7Gpio.Input("bad_irq12", h723, h723.PE12, enableIrq: true, irqPriority: 10)]),
+        [sd0, new Gpio("bad_irq12", h723.PE12.ActiveHigh(), GpioMode.Input(irq: new())) { IrqPriority = 10 }]),
         "OSCFG_PIN_CONFLICT");
 
-    // PE12 with enableIrq: false does NOT claim EXTI12 -> must pass!
+    // PE12 without IRQ does NOT claim EXTI12 -> must pass!
     var okNoIrq = HardwareProfile.From(new CustomGpioBoard(clk,
-        [sd0, Stm32H7Gpio.Input("ok_poll12", h723, h723.PE12, enableIrq: false)]));
+        [sd0, new Gpio("ok_poll12", h723.PE12.ActiveHigh(), GpioMode.Input())]));
     okNoIrq.Validate();
 }
 
-// 4. Negative: Output GPIO must not enable IRQ
+// 4. Negative: Non-IRQ GPIO must not specify IrqPriority
 {
-    var badOutIrq = new Stm32H7GpioNode("bad_out_irq", h723, h723.PE3, GpioDirection.Output, enableIrq: true, irqPriority: 10);
+    var badOutPrio = new Gpio("bad_out_prio", h723.PE3.ActiveHigh(), GpioMode.Output()) { IrqPriority = 10 };
     var ctx = new ValidationContext();
-    badOutIrq.Validate(ctx);
+    badOutPrio.Validate(ctx);
     Check(ctx.Errors.Any(e => e.Category == "OSCFG_CONFIG_MISSING"),
-        "Output GPIO with enableIrq=true must fail OSCFG_CONFIG_MISSING.");
+        "Output GPIO with IrqPriority must fail OSCFG_CONFIG_MISSING.");
+
+    var badInPrio = new Gpio("bad_in_prio", h723.PE3.ActiveHigh(), GpioMode.Input()) { IrqPriority = 10 };
+    var ctxIn = new ValidationContext();
+    badInPrio.Validate(ctxIn);
+    Check(ctxIn.Errors.Any(e => e.Category == "OSCFG_CONFIG_MISSING"),
+        "Non-IRQ input GPIO with IrqPriority must fail OSCFG_CONFIG_MISSING.");
 }
 
-// 5. Negative: Non-IRQ GPIO must not configure debounceMs > 0, and debounceMs > 60000 must fail OSCFG_VALUE_RANGE
+// 5. Negative & Positive: debounceMs > 60000 fails OSCFG_VALUE_RANGE, debounceMs == 60000 passes
 {
-    var badDebounce = Stm32H7Gpio.Input("bad_deb", h723, h723.PE3, enableIrq: false, debounceMs: 20);
-    var ctx = new ValidationContext();
-    badDebounce.Validate(ctx);
-    Check(ctx.Errors.Any(e => e.Category == "OSCFG_CONFIG_MISSING"),
-        "GPIO with enableIrq=false and debounceMs>0 must fail OSCFG_CONFIG_MISSING.");
-
-    var overMaxDebounce = Stm32H7Gpio.Input("bad_deb_max", h723, h723.PE3, enableIrq: true, debounceMs: 60_001, irqPriority: 10);
+    var overMaxDebounce = new Gpio("bad_deb_max", h723.PE3.ActiveHigh(), GpioMode.Input(irq: new(60_001))) { IrqPriority = 10 };
     var ctxMax = new ValidationContext();
     overMaxDebounce.Validate(ctxMax);
     Check(ctxMax.Errors.Any(e => e.Category == "OSCFG_VALUE_RANGE"),
         "GPIO with debounceMs > 60000 must fail OSCFG_VALUE_RANGE.");
 
-    var okMaxDebounce = Stm32H7Gpio.Input("ok_deb_max", h723, h723.PE3, enableIrq: true, debounceMs: 60_000, irqPriority: 10);
+    var okMaxDebounce = new Gpio("ok_deb_max", h723.PE3.ActiveHigh(), GpioMode.Input(irq: new(60_000))) { IrqPriority = 10 };
     var ctxOk = new ValidationContext();
     okMaxDebounce.Validate(ctxOk);
     Check(!ctxOk.HasErrors, "GPIO with debounceMs == 60000 must pass validation.");
@@ -183,7 +208,7 @@ var h723 = STM32H723ZGT6.Chip;
 {
     foreach (byte badPrio in new byte[] { 0, 7, 16 })
     {
-        var badIrqPrio = Stm32H7Gpio.Input("bad_prio", h723, h723.PE3, enableIrq: true, irqPriority: badPrio);
+        var badIrqPrio = new Gpio("bad_prio", h723.PE3.ActiveHigh(), GpioMode.Input(irq: new())) { IrqPriority = badPrio };
         var ctx = new ValidationContext();
         badIrqPrio.Validate(ctx);
         Check(ctx.Errors.Any(e => e.Category == "OSCFG_IRQ_CONFLICT"),
@@ -196,13 +221,13 @@ var h723 = STM32H723ZGT6.Chip;
     var clk = CreateSdmmcClockPlan();
     ExpectProfileError("Duplicate pin PE3", new CustomGpioBoard(clk,
         [
-            Stm32H7Gpio.Led("led_a", h723, h723.PE3),
-            Stm32H7Gpio.Led("led_b", h723, h723.PE3)
+            Gpio.Led("led_a", h723.PE3.ActiveHigh()),
+            Gpio.Led("led_b", h723.PE3.ActiveHigh())
         ]),
         "OSCFG_PIN_CONFLICT");
 }
 
-// 8. Positive + Negative: Firmware.AlsoSupport(Stm32H7Gpio.Support(maxDevices: 2)) for derived boards
+// 8. Positive + Negative: Firmware.AlsoSupport(Gpio.Support(maxDevices: 2)) for derived boards
 {
     var mainBoard = new ReservedGpioMainBoard();
     var derivedOk = new DerivedGpioBoard(count: 2);
@@ -214,7 +239,7 @@ var h723 = STM32H723ZGT6.Chip;
     var fwC = TypedFirmwareEmitter.Emit(profileOk, dtbMain, fpMain);
     Check(fwC.Contains("g_os_gpio_devs[2u]", StringComparison.Ordinal) &&
           fwC.Contains("stm32h7_gpio_driver", StringComparison.Ordinal),
-        "AlsoSupport(Stm32H7Gpio.Support(maxDevices: 2)) must allocate g_os_gpio_devs[2u] and include stm32h7_gpio_driver.");
+        "AlsoSupport(Gpio.Support(maxDevices: 2)) must allocate g_os_gpio_devs[2u] and include stm32h7_gpio_driver.");
 
     var cfgAlso = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profileOk, baseline: baseBaseline);
     Check(cfgAlso.Find("OS_GPIO").Value == "y" &&
@@ -247,7 +272,7 @@ static uint ExtractSinglePinSpec(IDeviceNode node)
     return (uint)((CInt)pins.Items[0]).Value;
 }
 
-static Stm32H7ClockPlanAdapter CreateSdmmcClockPlan() => Stm32H7Clock.From(new H723ClockPlan
+static H723ClockPlan CreateSdmmcClockPlan() => new()
 {
     HseCrystalHz = 8_000_000,
     Pll1Source = Pll1ClockSource.HseCrystal,
@@ -257,7 +282,7 @@ static Stm32H7ClockPlanAdapter CreateSdmmcClockPlan() => Stm32H7Clock.From(new H
     SystemSource = SystemClockSource.Pll1P,
     CpuDivider = 1, AhbDivider = 2,
     Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-});
+};
 
 static void ExpectProfileError(string label, BoardDefinition board, string expectedCategory)
 {
@@ -278,7 +303,7 @@ static void Check(bool condition, string message)
         throw new InvalidDataException(message);
 }
 
-sealed class CustomGpioBoard(Stm32H7ClockPlanAdapter clock, IReadOnlyList<IDeviceNode> devices) : BoardDefinition
+sealed class CustomGpioBoard(H723ClockPlan clock, IReadOnlyList<IDeviceNode> devices) : BoardDefinition
 {
     public override string Name => "gpio-test-board";
     public override IChip Chip => STM32H723ZGT6.Chip;
@@ -290,7 +315,7 @@ sealed class CustomGpioBoard(Stm32H7ClockPlanAdapter clock, IReadOnlyList<IDevic
 sealed class ReservedGpioMainBoard : BoardDefinition
 {
     internal static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    internal static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    internal static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000,
         Pll1Source = Pll1ClockSource.HseCrystal,
@@ -298,21 +323,21 @@ sealed class ReservedGpioMainBoard : BoardDefinition
         SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2,
         Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
 
     public override string Name => "ics-stm32h723zg";
     public override IChip Chip => H723;
     public override IClockPlan Clock => Clk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw())
+        new Uart("uart0", H723.USART1) { Tx = H723.PA9, Rx = H723.PA10 }
     ];
-    public override Aliases Aliases => new() { ["debug"] = "uart0" };
+    public override Aliases Aliases => [Alias.Required("debug", "uart0")];
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
-        AlsoSupport = [Stm32H7Gpio.Support(maxDevices: 2)],
+        AlsoSupport = [Gpio.Support(maxDevices: 2)],
         OptionalAliases = [("status_led", GpioFamily.Ref)]
     };
 }
@@ -329,14 +354,14 @@ sealed class DerivedGpioBoard(int count) : DerivedBoard<ReservedGpioMainBoard>
             var list = new List<IDeviceNode> { Base.Device("uart0") };
             ChipPin[] pins = [h7.PE3, h7.PE4, h7.PE5];
             for (int i = 0; i < count; i++)
-                list.Add(Stm32H7Gpio.Led($"led{i}", h7, pins[i]));
+                list.Add(Gpio.Led($"led{i}", pins[i].ActiveHigh()));
             return list;
         }
     }
 
-    public override Aliases Aliases => new()
-    {
-        ["debug"] = "uart0",
-        ["status_led"] = "led0"
-    };
+    public override Aliases Aliases =>
+    [
+        Alias.Bind("debug", "uart0"),
+        Alias.Bind("status_led", "led0")
+    ];
 }

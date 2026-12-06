@@ -224,44 +224,32 @@ public sealed class Gfx2dFamily : IFamilyPackage
         f is not null && string.Equals(f.Name, FamilyKind, StringComparison.OrdinalIgnoreCase);
 }
 
-public abstract class Gfx2dNodeBase : IGfx2dNode, IDmaTransportNode
+public abstract record Gfx2dNodeBase : DeviceNode, IGfx2dNode, IBindableDeviceNode, IDmaTransportNode
 {
     protected Gfx2dNodeBase(
         string name,
-        IDeviceNode? parent = null,
-        uint flags = 0u,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
+        : base(name, callerFile, callerMember, source)
     {
-        Name = name;
-        Parent = parent;
-        Flags = flags;
-        Source = source ?? new SourceRef(
-            string.IsNullOrWhiteSpace(callerFile) ? "board.cs" : callerFile,
-            string.IsNullOrWhiteSpace(callerMember) ? name : callerMember);
     }
 
-    public string Name { get; }
-    public IDeviceNode? Parent { get; }
-    public FamilyRef Family => Gfx2dFamily.Ref;
-    public abstract DriverRef Driver { get; }
-    public SourceRef Source { get; }
-    public virtual InitLevel Level => InitLevel.Bus;
-    public uint Flags { get; }
+    public override FamilyRef Family => Gfx2dFamily.Ref;
+    public uint Flags { get; init; }
     public virtual bool UsesDmaTransport => true;
 
-    public abstract IEnumerable<ResourceUse> Resources { get; }
-    public abstract CValue HwConfig { get; }
-    public virtual IEnumerable<StorageRequest> Storage => [];
+    public virtual IDeviceNode Bind(NodeBindContext ctx) => this with { };
 
-    public virtual CValue FamilyConfig => new CStruct(
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
+
+    public override CValue FamilyConfig => new CStruct(
         Gfx2dFamily.Ref.FamilyConfigType,
         [
             new CField("flags", new CInt(Flags, CIntKind.U32))
         ]);
 
-    public virtual void Validate(ValidationContext ctx)
+    public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
 

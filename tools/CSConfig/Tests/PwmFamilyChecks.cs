@@ -134,24 +134,24 @@ var h723 = STM32H723ZGT6.Chip;
 // 2. ARR_MAX = 65534 (0xFFFE) boundary for glitch-free 100% duty (CCR = ARR + 1 <= 65535)
 {
     // Exact 65535 ticks at 65.535 MHz with 1 ms period -> PSC=0, ARR=65534 (== ARR_MAX)
-    Check(Stm32H7TimNode.TrySolveTiming(65_535_000u, 1_000_000UL, is32Bit: false, trgoUpdate: false,
+    Check(Tim.TrySolveTiming(65_535_000u, 1_000_000UL, is32Bit: false, trgoUpdate: false,
           out uint psc1, out uint arr1, out _, out _, out _),
         "65535 ticks on 16-bit TIM must solve cleanly.");
     Check(psc1 == 0u && arr1 == 65_534u,
         $"Expected PSC=0, ARR=65534 for 65535 ticks on 16-bit TIM, got PSC={psc1}, ARR={arr1}.");
 
     // 65536 ticks -> must bump PSC to 1 (div=2) so ARR = 32767 <= 65534 (never 65535!)
-    Check(Stm32H7TimNode.TrySolveTiming(65_536_000u, 1_000_000UL, is32Bit: false, trgoUpdate: false,
+    Check(Tim.TrySolveTiming(65_536_000u, 1_000_000UL, is32Bit: false, trgoUpdate: false,
           out uint psc2, out uint arr2, out _, out _, out _),
         "65536 ticks on 16-bit TIM must solve cleanly.");
-    Check(psc2 == 1u && arr2 == 32_767u && arr2 <= Stm32H7TimNode.ArrMax16Bit,
+    Check(psc2 == 1u && arr2 == 32_767u && arr2 <= Tim.ArrMax16Bit,
         $"Expected PSC=1, ARR=32767 for 65536 ticks on 16-bit TIM, got PSC={psc2}, ARR={arr2}.");
 
     // Resolution < 100 steps rejected for PWM, accepted for TRGO trigger
-    Check(!Stm32H7TimNode.TrySolveTiming(275_000_000u, 100UL, is32Bit: false, trgoUpdate: false,
+    Check(!Tim.TrySolveTiming(275_000_000u, 100UL, is32Bit: false, trgoUpdate: false,
           out _, out _, out _, out _, out _),
         "PWM with < 100 resolution steps must fail timing solver.");
-    Check(Stm32H7TimNode.TrySolveTiming(275_000_000u, 200UL, is32Bit: false, trgoUpdate: true,
+    Check(Tim.TrySolveTiming(275_000_000u, 200UL, is32Bit: false, trgoUpdate: true,
           out uint pscTrgo, out uint arrTrgo, out _, out _, out _) && pscTrgo == 0u && arrTrgo == 54u,
         "TRGO trigger timer with 55 ticks (5 MHz) must pass timing solver.");
 }
@@ -159,58 +159,66 @@ var h723 = STM32H723ZGT6.Chip;
 // 3. Positive: 4-channel shared Fixed TIM3 (PC6/PC7/PC8/PC9)
 {
     var clk = CreateH723ClockPlan();
-    var tim3 = Stm32H7Tim.Create("tim3", h723, clk, h723.TIM3, PwmFamily.FreqHz(20_000), PwmPeriodPolicy.Fixed);
-    var p = HardwareProfile.From(new CustomPwmBoard(clk,
-    [
-        tim3,
-        Stm32H7Pwm.Create("pwm_ch1", tim3, TimChannel.Ch1, h723.PC6),
-        Stm32H7Pwm.Create("pwm_ch2", tim3, TimChannel.Ch2, h723.PC7),
-        Stm32H7Pwm.Create("pwm_ch3", tim3, TimChannel.Ch3, h723.PC8),
-        Stm32H7Pwm.Create("pwm_ch4", tim3, TimChannel.Ch4, h723.PC9),
-    ]));
+    var tim3 = new Tim("tim3", h723.TIM3)
+    {
+        PeriodNs = PwmFamily.FreqHz(20_000),
+        PeriodPolicy = PwmPeriodPolicy.Fixed,
+        Channels =
+        [
+            new Pwm("pwm_ch1", TimChannel.Ch1, h723.PC6),
+            new Pwm("pwm_ch2", TimChannel.Ch2, h723.PC7),
+            new Pwm("pwm_ch3", TimChannel.Ch3, h723.PC8),
+            new Pwm("pwm_ch4", TimChannel.Ch4, h723.PC9),
+        ]
+    };
+    var p = HardwareProfile.From(new CustomPwmBoard(clk, [tim3]));
     p.Validate();
 }
 
 // 4. Negative: Multi-channel sharing PeriodPolicy.Mutable TIM -> OSCFG_RESOURCE_CONFLICT
 {
     var clk = CreateH723ClockPlan();
-    var tim4 = Stm32H7Tim.Create("tim4", h723, clk, h723.TIM4, PwmFamily.FreqHz(1_000), PwmPeriodPolicy.Mutable);
-    ExpectProfileError("Multi-channel on Mutable TIM4", new CustomPwmBoard(clk,
-    [
-        tim4,
-        Stm32H7Pwm.Create("pwm_a", tim4, TimChannel.Ch1, h723.PD12),
-        Stm32H7Pwm.Create("pwm_b", tim4, TimChannel.Ch2, h723.PD13),
-    ]), "OSCFG_RESOURCE_CONFLICT");
+    var tim4 = new Tim("tim4", h723.TIM4)
+    {
+        PeriodNs = PwmFamily.FreqHz(1_000),
+        PeriodPolicy = PwmPeriodPolicy.Mutable,
+        Channels =
+        [
+            new Pwm("pwm_a", TimChannel.Ch1, h723.PD12),
+            new Pwm("pwm_b", TimChannel.Ch2, h723.PD13),
+        ]
+    };
+    ExpectProfileError("Multi-channel on Mutable TIM4", new CustomPwmBoard(clk, [tim4]), "OSCFG_RESOURCE_CONFLICT");
 }
 
-// 5. Negative: Basic timer TIM6/TIM7 forbidden for PWM; CreateTrigger TIM6 valid alone, forbidden for PWM
+// 5. Negative: Basic timer TIM6/TIM7 forbidden for PWM; Tim.Trigger TIM6 valid alone, forbidden for PWM
 {
     var clk = CreateH723ClockPlan();
-    var tim6Pwm = Stm32H7Tim.Create("tim6", h723, clk, h723.TIM6, PwmFamily.FreqHz(10_000));
+    var tim6Pwm = new Tim("tim6", h723.TIM6) { PeriodNs = PwmFamily.FreqHz(10_000) };
     ExpectProfileError("PWM on basic timer TIM6", new CustomPwmBoard(clk,
     [
         tim6Pwm,
-        Stm32H7Pwm.Create("bad_tim6_pwm", tim6Pwm, TimChannel.Ch1, h723.PC6)
+        new Pwm("bad_tim6_pwm", TimChannel.Ch1, h723.PC6) { Parent = tim6Pwm }
     ]), "OSCFG_TOPOLOGY");
 
-    var tim6Trgo = Stm32H7Tim.CreateTrigger("tim6", h723, clk, h723.TIM6, sampleHz: 20_000);
+    var tim6Trgo = Tim.Trigger("tim6", h723.TIM6, sampleHz: 20_000);
     var trgoProfile = HardwareProfile.From(new CustomPwmBoard(clk, [tim6Trgo]));
     trgoProfile.Validate();
 
-    var tim3Trgo = Stm32H7Tim.CreateTrigger("tim3_trgo", h723, clk, h723.TIM3, sampleHz: 20_000);
-    ExpectProfileError("PWM on CreateTrigger TIM3", new CustomPwmBoard(clk,
+    var tim3Trgo = Tim.Trigger("tim3_trgo", h723.TIM3, sampleHz: 20_000);
+    ExpectProfileError("PWM on Tim.Trigger TIM3", new CustomPwmBoard(clk,
     [
         tim3Trgo,
-        Stm32H7Pwm.Create("bad_trgo_pwm", tim3Trgo, TimChannel.Ch1, h723.PC6)
+        new Pwm("bad_trgo_pwm", TimChannel.Ch1, h723.PC6) { Parent = tim3Trgo }
     ]), "OSCFG_TOPOLOGY");
 
     // TIM13/14/16/17 lack TRGO master mode (IS_TIM_MASTER_INSTANCE == false) -> must fail OSCFG_TOPOLOGY
     foreach (var noTrgoTim in new[] { h723.TIM13, h723.TIM14, h723.TIM16, h723.TIM17 })
     {
         Check(!noTrgoTim.HasTrgo, $"{noTrgoTim.Name} must report HasTrgo == false on STM32H723.");
-        ExpectProfileError($"CreateTrigger on non-TRGO {noTrgoTim.Name}", new CustomPwmBoard(clk,
+        ExpectProfileError($"Tim.Trigger on non-TRGO {noTrgoTim.Name}", new CustomPwmBoard(clk,
         [
-            Stm32H7Tim.CreateTrigger($"trgo_{noTrgoTim.Name.ToLowerInvariant()}", h723, clk, noTrgoTim, sampleHz: 10_000)
+            Tim.Trigger($"trgo_{noTrgoTim.Name.ToLowerInvariant()}", noTrgoTim, sampleHz: 10_000)
         ]), "OSCFG_TOPOLOGY");
     }
 
@@ -223,37 +231,45 @@ var h723 = STM32H723ZGT6.Chip;
 // 6. Negative: Same TIM same channel conflict + channel out of range + duplicate TIM host
 {
     var clk = CreateH723ClockPlan();
-    var tim3 = Stm32H7Tim.Create("tim3", h723, clk, h723.TIM3, PwmFamily.FreqHz(20_000), PwmPeriodPolicy.Fixed);
+    var tim3 = new Tim("tim3", h723.TIM3) { PeriodNs = PwmFamily.FreqHz(20_000), PeriodPolicy = PwmPeriodPolicy.Fixed };
     ExpectProfileError("Duplicate TIM3.CH1 on PC6 and PA6", new CustomPwmBoard(clk,
     [
         tim3,
-        Stm32H7Pwm.Create("pwm_a", tim3, TimChannel.Ch1, h723.PC6),
-        Stm32H7Pwm.Create("pwm_b", tim3, TimChannel.Ch1, h723.PA6),
+        new Pwm("pwm_a", TimChannel.Ch1, h723.PC6) { Parent = tim3 },
+        new Pwm("pwm_b", TimChannel.Ch1, h723.PA6) { Parent = tim3 },
     ]), "OSCFG_RESOURCE_CONFLICT");
 
-    var tim15 = Stm32H7Tim.Create("tim15", h723, clk, h723.TIM15, PwmFamily.FreqHz(1_000), PwmPeriodPolicy.Fixed);
+    var tim15 = new Tim("tim15", h723.TIM15) { PeriodNs = PwmFamily.FreqHz(1_000), PeriodPolicy = PwmPeriodPolicy.Fixed };
     ExpectProfileError("TIM15 CH3 out of range (max 2)", new CustomPwmBoard(clk,
     [
         tim15,
-        Stm32H7Pwm.Create("bad_ch3", tim15, TimChannel.Ch3, h723.PE5)
+        new Pwm("bad_ch3", TimChannel.Ch3, h723.PE5) { Parent = tim15 }
     ]), "OSCFG_VALUE_RANGE");
 
     ExpectProfileError("Duplicate TIM3 host", new CustomPwmBoard(clk,
     [
-        Stm32H7Tim.Create("tim3_a", h723, clk, h723.TIM3, PwmFamily.FreqHz(20_000)),
-        Stm32H7Tim.Create("tim3_b", h723, clk, h723.TIM3, PwmFamily.FreqHz(10_000)),
+        new Tim("tim3_a", h723.TIM3) { PeriodNs = PwmFamily.FreqHz(20_000) },
+        new Tim("tim3_b", h723.TIM3) { PeriodNs = PwmFamily.FreqHz(10_000) },
     ]), "OSCFG_RESOURCE_CONFLICT");
 }
 
 // 7. Positive: TIM23 & TIM24 32-bit APB1_GRP2 (RCC_APB1HENR) with AF13 / AF14
 {
     var clk = CreateH723ClockPlan();
-    var tim23 = Stm32H7Tim.Create("tim23", h723, clk, h723.TIM23, periodNs: 1_000_000_000UL, PwmPeriodPolicy.Fixed);
-    var tim24 = Stm32H7Tim.Create("tim24", h723, clk, h723.TIM24, periodNs: 1_000_000_000UL, PwmPeriodPolicy.Mutable);
-    var pwm23 = Stm32H7Pwm.Create("pwm23", tim23, TimChannel.Ch1, h723.PF0);
-    var pwm24 = Stm32H7Pwm.Create("pwm24", tim24, TimChannel.Ch1, h723.PF11);
+    var tim23 = new Tim("tim23", h723.TIM23)
+    {
+        PeriodNs = 1_000_000_000UL,
+        PeriodPolicy = PwmPeriodPolicy.Fixed,
+        Channels = [new Pwm("pwm23", TimChannel.Ch1, h723.PF0)]
+    };
+    var tim24 = new Tim("tim24", h723.TIM24)
+    {
+        PeriodNs = 1_000_000_000UL,
+        PeriodPolicy = PwmPeriodPolicy.Mutable,
+        Channels = [new Pwm("pwm24", TimChannel.Ch1, h723.PF11)]
+    };
 
-    var profile = HardwareProfile.From(new CustomPwmBoard(clk, [tim23, pwm23, tim24, pwm24]));
+    var profile = HardwareProfile.From(new CustomPwmBoard(clk, [tim23, tim24]));
     profile.Validate();
 
     var fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
@@ -282,7 +298,7 @@ var h723 = STM32H723ZGT6.Chip;
         "TIM23/TIM24/TIM15 AF lookup mismatch.");
 }
 
-// 8. Positive + Negative: Stm32H7Tim.Max (DriverCapacity) + PwmFamily.Max for derived board expansion
+// 8. Positive + Negative: Tim.Max (DriverCapacity) + PwmFamily.Max for derived board expansion
 {
     var mainWithCap = new ExpandableTimMainBoard(timCap: 2, pwmCap: 2);
     var derived2 = new DerivedTwoTimBoard();
@@ -300,10 +316,10 @@ var h723 = STM32H723ZGT6.Chip;
     {
         failedNoDriverCap = true;
     }
-    Check(failedNoDriverCap, "Derived board adding second TIM without Stm32H7Tim.Max(2) DriverCapacity must fail OSCFG_CONFIG_MISSING.");
+    Check(failedNoDriverCap, "Derived board adding second TIM without Tim.Max(2) DriverCapacity must fail OSCFG_CONFIG_MISSING.");
 }
 
-// 9. Positive: Firmware.AlsoSupport(Stm32H7Tim.Support(1), Stm32H7Pwm.Support(2)) CSConfig derivation & provenance
+// 9. Positive: Firmware.AlsoSupport(Tim.Support(1), Pwm.Support(2)) CSConfig derivation & provenance
 {
     var mainReserved = new ReservedPwmMainBoard();
     var derivedPwm = new DerivedReservedPwmBoard();
@@ -320,9 +336,41 @@ var h723 = STM32H723ZGT6.Chip;
         "Reserved TIM + PWM via AlsoSupport must derive OS_PWM=y, STM32H7_TIM=y, STM32H7_PWM=y with provenance.");
 }
 
+// 10. v3 Invariant: Tim.Bind preserves HadNestedChannels across RemapOnly so TRGO-only TIM with Channels is still rejected
+{
+    var clk = CreateH723ClockPlan();
+    var badTrgoTim = Tim.Trigger("tim3", h723.TIM3, sampleHz: 20_000) with
+    {
+        Channels = [new Pwm("pwm0", TimChannel.Ch1, h723.PC6)]
+    };
+
+    // (a) Direct Bind + RemapOnly check
+    var bindCtx = new ValidationContext();
+    var bound = PlatformGraphBinder.Bind([badTrgoTim], h723, clk, "board.cs", null, bindCtx);
+    Check(bound is { Count: 2 } && bindCtx.Errors.Count == 0,
+        "Initial Bind of TRGO TIM with nested Channels must succeed before Validate().");
+    var boundTim = (Tim)bound![0];
+    var remapCtx = new NodeBindContext(h723, clk, null, new Dictionary<IDeviceNode, IDeviceNode>(ReferenceEqualityComparer.Instance), bindCtx, isRemapOnly: true);
+    var remappedTim = (Tim)boundTim.Bind(remapCtx);
+    var valCtx = new ValidationContext();
+    remappedTim.Validate(valCtx);
+    Check(valCtx.Errors.Any(e => e.Category == "OSCFG_TOPOLOGY" &&
+                                 e.Format().Contains("TRGO-only trigger timer must not declare PWM Channels", StringComparison.Ordinal)),
+        $"Tim.Bind(RemapOnly) must preserve HadNestedChannels and still reject TRGO timer with Channels; got [{string.Join("; ", valCtx.Errors.Select(e => e.Format()))}].");
+
+    // (b) Full HardwareProfile.From pipeline (including PosixVfs.Block RemapOnly)
+    ExpectProfileError("TRGO TIM with nested PWM Channels across full pipeline", new CustomPwmBoard(clk,
+    [
+        Tim.Trigger("tim3", h723.TIM3, sampleHz: 20_000) with
+        {
+            Channels = [new Pwm("pwm0", TimChannel.Ch1, h723.PC6)]
+        }
+    ]), "OSCFG_TOPOLOGY");
+}
+
 Console.WriteLine("PwmFamilyChecks passed.");
 
-static Stm32H7ClockPlanAdapter CreateH723ClockPlan() => Stm32H7Clock.From(new H723ClockPlan
+static H723ClockPlan CreateH723ClockPlan() => new()
 {
     HseCrystalHz = 8_000_000,
     Pll1Source = Pll1ClockSource.HseCrystal,
@@ -330,7 +378,7 @@ static Stm32H7ClockPlanAdapter CreateH723ClockPlan() => Stm32H7Clock.From(new H7
     SystemSource = SystemClockSource.Pll1P,
     CpuDivider = 1, AhbDivider = 2,
     Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-});
+};
 
 static void ExpectProfileError(string label, BoardDefinition board, string expectedCategory)
 {
@@ -351,7 +399,7 @@ static void Check(bool condition, string message)
         throw new InvalidDataException(message);
 }
 
-sealed class CustomPwmBoard(Stm32H7ClockPlanAdapter clock, IReadOnlyList<IDeviceNode> devices) : BoardDefinition
+sealed class CustomPwmBoard(H723ClockPlan clock, IReadOnlyList<IDeviceNode> devices) : BoardDefinition
 {
     public override string Name => "pwm-test-board";
     public override IChip Chip => STM32H723ZGT6.Chip;
@@ -366,7 +414,7 @@ sealed class ExpandableTimMainBoard : BoardDefinition
     private readonly int pwmCap;
 
     internal static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    internal static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    internal static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000,
         Pll1Source = Pll1ClockSource.HseCrystal,
@@ -374,7 +422,7 @@ sealed class ExpandableTimMainBoard : BoardDefinition
         SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2,
         Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
 
     public ExpandableTimMainBoard() : this(timCap: 2, pwmCap: 2) { }
 
@@ -387,27 +435,23 @@ sealed class ExpandableTimMainBoard : BoardDefinition
     public override string Name => "ics-stm32h723zg";
     public override IChip Chip => H723;
     public override IClockPlan Clock => Clk;
-    public override IEnumerable<IDeviceNode> Devices
-    {
-        get
+    public override IEnumerable<IDeviceNode> Devices =>
+    [
+        new Uart("uart0", H723.USART1) { Tx = H723.PA9, Rx = H723.PA10 },
+        new Tim("tim3", H723.TIM3)
         {
-            var tim3 = Stm32H7Tim.Create("tim3", H723, Clk, H723.TIM3, PwmFamily.FreqHz(20_000));
-            return
-            [
-                Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw()),
-                tim3,
-                Stm32H7Pwm.Create("pwm0", tim3, TimChannel.Ch1, H723.PC6)
-            ];
+            PeriodNs = PwmFamily.FreqHz(20_000),
+            Channels = [new Pwm("pwm0", TimChannel.Ch1, H723.PC6)]
         }
-    }
+    ];
 
-    public override Aliases Aliases => new() { ["debug"] = "uart0", ["pwm0"] = "pwm0" };
+    public override Aliases Aliases => [Alias.Required("debug", "uart0"), Alias.Required("pwm0", "pwm0")];
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
         Capacity = [PwmFamily.Max(pwmCap)],
-        DriverCapacity = timCap.HasValue ? [Stm32H7Tim.Max(timCap.Value)] : [],
+        DriverCapacity = timCap.HasValue ? [Tim.Max(timCap.Value)] : [],
         OptionalAliases = [("pwm1", PwmFamily.Ref)]
     };
 }
@@ -421,32 +465,36 @@ sealed class DerivedTwoTimBoard : DerivedBoard<ExpandableTimMainBoard>
         get
         {
             var h7 = ExpandableTimMainBoard.H723;
-            var clk = ExpandableTimMainBoard.Clk;
-            var tim3 = Stm32H7Tim.Create("tim3", h7, clk, h7.TIM3, PwmFamily.FreqHz(20_000));
-            var tim4 = Stm32H7Tim.Create("tim4", h7, clk, h7.TIM4, PwmFamily.FreqHz(1_000), PwmPeriodPolicy.Mutable);
             return
             [
                 Base.Device("uart0"),
-                tim3,
-                Stm32H7Pwm.Create("pwm0", tim3, TimChannel.Ch1, h7.PC6),
-                tim4,
-                Stm32H7Pwm.Create("pwm1", tim4, TimChannel.Ch2, h7.PD13)
+                new Tim("tim3", h7.TIM3)
+                {
+                    PeriodNs = PwmFamily.FreqHz(20_000),
+                    Channels = [new Pwm("pwm0", TimChannel.Ch1, h7.PC6)]
+                },
+                new Tim("tim4", h7.TIM4)
+                {
+                    PeriodNs = PwmFamily.FreqHz(1_000),
+                    PeriodPolicy = PwmPeriodPolicy.Mutable,
+                    Channels = [new Pwm("pwm1", TimChannel.Ch2, h7.PD13)]
+                }
             ];
         }
     }
 
-    public override Aliases Aliases => new()
-    {
-        ["debug"] = "uart0",
-        ["pwm0"] = "pwm0",
-        ["pwm1"] = "pwm1"
-    };
+    public override Aliases Aliases =>
+    [
+        Alias.Bind("debug", "uart0"),
+        Alias.Bind("pwm0", "pwm0"),
+        Alias.Bind("pwm1", "pwm1")
+    ];
 }
 
 sealed class ReservedPwmMainBoard : BoardDefinition
 {
     internal static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    internal static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    internal static readonly H723ClockPlan Clk = new()
     {
         HseCrystalHz = 8_000_000,
         Pll1Source = Pll1ClockSource.HseCrystal,
@@ -454,21 +502,21 @@ sealed class ReservedPwmMainBoard : BoardDefinition
         SystemSource = SystemClockSource.Pll1P,
         CpuDivider = 1, AhbDivider = 2,
         Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
+    };
 
     public override string Name => "ics-stm32h723zg";
     public override IChip Chip => H723;
     public override IClockPlan Clock => Clk;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw())
+        new Uart("uart0", H723.USART1) { Tx = H723.PA9, Rx = H723.PA10 }
     ];
-    public override Aliases Aliases => new() { ["debug"] = "uart0" };
+    public override Aliases Aliases => [Alias.Required("debug", "uart0")];
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
-        AlsoSupport = [Stm32H7Tim.Support(1), Stm32H7Pwm.Support(2)],
+        AlsoSupport = [Tim.Support(1), Pwm.Support(2)],
         OptionalAliases = [("pwm0", PwmFamily.Ref)]
     };
 }
@@ -481,16 +529,20 @@ sealed class DerivedReservedPwmBoard : DerivedBoard<ReservedPwmMainBoard>
         get
         {
             var h7 = ReservedPwmMainBoard.H723;
-            var clk = ReservedPwmMainBoard.Clk;
-            var tim3 = Stm32H7Tim.Create("tim3", h7, clk, h7.TIM3, PwmFamily.FreqHz(20_000));
             return
             [
                 Base.Device("uart0"),
-                tim3,
-                Stm32H7Pwm.Create("pwm0", tim3, TimChannel.Ch1, h7.PC6),
-                Stm32H7Pwm.Create("pwm1", tim3, TimChannel.Ch2, h7.PC7)
+                new Tim("tim3", h7.TIM3)
+                {
+                    PeriodNs = PwmFamily.FreqHz(20_000),
+                    Channels =
+                    [
+                        new Pwm("pwm0", TimChannel.Ch1, h7.PC6),
+                        new Pwm("pwm1", TimChannel.Ch2, h7.PC7)
+                    ]
+                }
             ];
         }
     }
-    public override Aliases Aliases => new() { ["debug"] = "uart0", ["pwm0"] = "pwm0" };
+    public override Aliases Aliases => [Alias.Bind("debug", "uart0"), Alias.Bind("pwm0", "pwm0")];
 }

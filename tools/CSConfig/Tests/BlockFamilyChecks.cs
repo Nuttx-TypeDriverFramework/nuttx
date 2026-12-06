@@ -5,6 +5,7 @@
 #:project ../Hosts/NuttX/CSConfig.NuttX.csproj
 #:property PublishAot=false
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using CSConfig.Hardware;
@@ -168,57 +169,61 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
         "BounceSectors=0",
         "Irq-NonZero-BounceSectors");
 
-    // 2.5 VfsPath aligned with block.c:is_valid_vfs_path + NuttX per-inode segment ceiling ([ARCH-B3-4] & [B3-2].1):
+    // 2.5 VfsPath (via Chosen.Policies = [PosixVfs.Block(...)]) aligned with block.c:is_valid_vfs_path + NuttX per-inode segment ceiling ([ARCH-B3-4] & [B3-2].1):
     //     - Positive: "/dev/sd0", "/dev/storage/sd0", sibling "/dev/storage/sd0" + "/dev/storage/sd1", and 31-char segment
     {
         var nestedSiblingsOk = HardwareProfile.From(new MultiDeviceTestBoard(chip,
         [
-            new FakeSdmmcSlotNode("sd0", chip, instanceId: 1u, vfsPath: "/dev/storage/sd0"),
-            new FakeSdmmcSlotNode("sd1", chip, instanceId: 2u, vfsPath: "/dev/storage/sd1")
-        ]));
+            new FakeSdmmcSlotNode("sd0", chip, instanceId: 1u),
+            new FakeSdmmcSlotNode("sd1", chip, instanceId: 2u)
+        ],
+        chosen: new() { Policies = [PosixVfs.Block("sd0", "/dev/storage/sd0"), PosixVfs.Block("sd1", "/dev/storage/sd1")] }));
         nestedSiblingsOk.Validate();
 
         string seg31 = new string('a', 31);
-        var seg31Ok = HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip, vfsPath: $"/dev/storage/{seg31}")));
+        var seg31Ok = HardwareProfile.From(new SingleDeviceTestBoard(
+            chip,
+            new FakeSdmmcSlotNode("sd0", chip),
+            chosen: new() { Policies = [PosixVfs.Block("sd0", $"/dev/storage/{seg31}")] }));
         seg31Ok.Validate();
     }
 
     // 2.6 VfsPath format & reserved namespace rejections
     ExpectOscfgError(
-        () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip, vfsPath: "sd0"))),
+        () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip), chosen: new() { Policies = [PosixVfs.Block("sd0", "sd0")] })),
         "OSCFG_TOPOLOGY",
         "must start with '/dev/'",
         "VfsPath-NoDevPrefix");
 
     ExpectOscfgError(
-        () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip, vfsPath: "/dev/"))),
+        () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip), chosen: new() { Policies = [PosixVfs.Block("sd0", "/dev/")] })),
         "OSCFG_TOPOLOGY",
         "non-empty path",
         "VfsPath-EmptySuffix");
 
     ExpectOscfgError(
-        () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip, vfsPath: "/dev/typed"))),
+        () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip), chosen: new() { Policies = [PosixVfs.Block("sd0", "/dev/typed")] })),
         "OSCFG_TOPOLOGY",
         "/dev/typed",
         "VfsPath-ReservedTypedRoot");
     ExpectOscfgError(
-        () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip, vfsPath: "/dev/typed/sd0"))),
+        () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip), chosen: new() { Policies = [PosixVfs.Block("sd0", "/dev/typed/sd0")] })),
         "OSCFG_TOPOLOGY",
         "/dev/typed",
         "VfsPath-ReservedTypedSubpath");
 
     ExpectOscfgError(
-        () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip, vfsPath: "/dev/a//b"))),
+        () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip), chosen: new() { Policies = [PosixVfs.Block("sd0", "/dev/a//b")] })),
         "OSCFG_TOPOLOGY",
         "empty '//'",
         "VfsPath-DoubleSlash");
     ExpectOscfgError(
-        () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip, vfsPath: "/dev//sd0"))),
+        () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip), chosen: new() { Policies = [PosixVfs.Block("sd0", "/dev//sd0")] })),
         "OSCFG_TOPOLOGY",
         "empty '//'",
         "VfsPath-LeadingDoubleSlash");
     ExpectOscfgError(
-        () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip, vfsPath: "/dev/sd0/"))),
+        () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip), chosen: new() { Policies = [PosixVfs.Block("sd0", "/dev/sd0/")] })),
         "OSCFG_TOPOLOGY",
         "end with '/'",
         "VfsPath-TrailingSlash");
@@ -226,7 +231,7 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
     foreach (string badTraversal in new[] { "/dev/.", "/dev/..", "/dev/a/..", "/dev/./sd0" })
     {
         ExpectOscfgError(
-            () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip, vfsPath: badTraversal))),
+            () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip), chosen: new() { Policies = [PosixVfs.Block("sd0", badTraversal)] })),
             "OSCFG_TOPOLOGY",
             "'.' or '..'",
             $"VfsPath-Traversal({badTraversal})");
@@ -235,24 +240,24 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
     {
         string seg32 = new string('a', 32);
         ExpectOscfgError(
-            () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip, vfsPath: "/dev/" + seg32))),
+            () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip), chosen: new() { Policies = [PosixVfs.Block("sd0", "/dev/" + seg32)] })),
             "OSCFG_TOPOLOGY",
             "component limit",
             "VfsPath-SegmentLength32");
         ExpectOscfgError(
-            () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip, vfsPath: "/dev/storage/" + seg32))),
+            () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip), chosen: new() { Policies = [PosixVfs.Block("sd0", "/dev/storage/" + seg32)] })),
             "OSCFG_TOPOLOGY",
             "component limit",
             "VfsPath-NestedSegmentLength32");
     }
 
     ExpectOscfgError(
-        () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip, vfsPath: "/dev/sd$0"))),
+        () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip), chosen: new() { Policies = [PosixVfs.Block("sd0", "/dev/sd$0")] })),
         "OSCFG_TOPOLOGY",
         "invalid character",
         "VfsPath-InvalidChars");
     ExpectOscfgError(
-        () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip, vfsPath: "/dev/sd\x01"))),
+        () => HardwareProfile.From(new SingleDeviceTestBoard(chip, new FakeSdmmcSlotNode("sd0", chip), chosen: new() { Policies = [PosixVfs.Block("sd0", "/dev/sd\x01")] })),
         "OSCFG_TOPOLOGY",
         "invalid character",
         "VfsPath-ControlChar");
@@ -261,9 +266,10 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
     ExpectOscfgError(
         () => HardwareProfile.From(new MultiDeviceTestBoard(chip,
         [
-            new FakeSdmmcSlotNode("sd0", chip, instanceId: 1u, vfsPath: "/dev/sd0"),
-            new FakeSdmmcSlotNode("sd1", chip, instanceId: 2u, vfsPath: "/dev/sd0")
-        ])),
+            new FakeSdmmcSlotNode("sd0", chip, instanceId: 1u),
+            new FakeSdmmcSlotNode("sd1", chip, instanceId: 2u)
+        ],
+        chosen: new() { Policies = [PosixVfs.Block("sd0", "/dev/sd0"), PosixVfs.Block("sd1", "/dev/sd0")] })),
         "OSCFG_TOPOLOGY",
         "/dev/sd0",
         "VfsPath-DuplicateAcrossDevices");
@@ -271,9 +277,10 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
     ExpectOscfgError(
         () => HardwareProfile.From(new MultiDeviceTestBoard(chip,
         [
-            new FakeSdmmcSlotNode("sd0", chip, instanceId: 1u, vfsPath: "/dev/sd0"),
-            new FakeSdmmcSlotNode("sd1", chip, instanceId: 2u, vfsPath: "/dev/sd0/part0")
-        ])),
+            new FakeSdmmcSlotNode("sd0", chip, instanceId: 1u),
+            new FakeSdmmcSlotNode("sd1", chip, instanceId: 2u)
+        ],
+        chosen: new() { Policies = [PosixVfs.Block("sd0", "/dev/sd0"), PosixVfs.Block("sd1", "/dev/sd0/part0")] })),
         "OSCFG_TOPOLOGY",
         "vfs-inode-kind",
         "VfsPath-PrefixCollision-ParentBeforeChild");
@@ -281,9 +288,10 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
     ExpectOscfgError(
         () => HardwareProfile.From(new MultiDeviceTestBoard(chip,
         [
-            new FakeSdmmcSlotNode("sd0", chip, instanceId: 1u, vfsPath: "/dev/sd0/part0"),
-            new FakeSdmmcSlotNode("sd1", chip, instanceId: 2u, vfsPath: "/dev/sd0")
-        ])),
+            new FakeSdmmcSlotNode("sd0", chip, instanceId: 1u),
+            new FakeSdmmcSlotNode("sd1", chip, instanceId: 2u)
+        ],
+        chosen: new() { Policies = [PosixVfs.Block("sd0", "/dev/sd0/part0"), PosixVfs.Block("sd1", "/dev/sd0")] })),
         "OSCFG_TOPOLOGY",
         "vfs-inode-kind",
         "VfsPath-PrefixCollision-ChildBeforeParent");
@@ -901,9 +909,10 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
                 new MultiDeviceTestBoard(
                     TinyRamChip.Instance,
                     [
-                        new FakeSdmmcSlotNode("sd_def", TinyRamChip.Instance, instanceId: 1u, bounceSectors: 6u, vfsPath: "/dev/sd0"),
-                        new FakeSdmmcSlotNode("sd_exp", TinyRamChip.Instance, instanceId: 2u, bounceSectors: 6u, vfsPath: "/dev/sd1", bounceMemoryDomain: "AXI_SRAM")
-                    ])),
+                        new FakeSdmmcSlotNode("sd_def", TinyRamChip.Instance, instanceId: 1u, bounceSectors: 6u),
+                        new FakeSdmmcSlotNode("sd_exp", TinyRamChip.Instance, instanceId: 2u, bounceSectors: 6u, bounceMemoryDomain: "AXI_SRAM")
+                    ],
+                    chosen: new() { Policies = [PosixVfs.Block("sd_def", "/dev/sd0"), PosixVfs.Block("sd_exp", "/dev/sd1")] })),
             "OSCFG_DMA_DOMAIN",
             "exceeds window size",
             "EXP06-CombinedUnpinnedAndExplicitDefaultRamOverflow");
@@ -996,6 +1005,183 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
                 "OSCFG_DMA_DOMAIN",
                 "is not read-write",
                 "R204-OverriddenValidateWithoutBaseStillChecked");
+        }
+    }
+
+    // 2.14 DSL v3 USER-1: PosixVfs.Block & IChosenPolicy matrix
+    {
+        // Default path "/dev/" + dev.Name
+        var defProfile = HardwareProfile.From(new SingleDeviceTestBoard(
+            chip,
+            new FakeSdmmcSlotNode("sd0", chip),
+            chosen: new() { Policies = [PosixVfs.Block("sd0")] }));
+        Assert(defProfile.MainPlatform.Devices.OfType<BlockNodeBase>().Single().EffectiveVfsPath == "/dev/sd0",
+            "PosixVfs.Block('sd0') must default to '/dev/sd0'.");
+
+        // Custom path
+        var customProfile = HardwareProfile.From(new SingleDeviceTestBoard(
+            chip,
+            new FakeSdmmcSlotNode("sd0", chip),
+            chosen: new() { Policies = [PosixVfs.Block("sd0", "/dev/storage/card0")] }));
+        Assert(customProfile.MainPlatform.Devices.OfType<BlockNodeBase>().Single().EffectiveVfsPath == "/dev/storage/card0",
+            "PosixVfs.Block('sd0', '/dev/storage/card0') must set custom path.");
+
+        // Alias target (default path uses resolved device name "/dev/" + dev.Name, AND custom path works)
+        var aliasDefaultProfile = HardwareProfile.From(new SingleDeviceTestBoard(
+            chip,
+            new FakeSdmmcSlotNode("sd0", chip),
+            aliases: [Alias.Required("sdcard", "sd0")],
+            chosen: new() { Policies = [PosixVfs.Block("sdcard")] }));
+        Assert(aliasDefaultProfile.MainPlatform.Devices.OfType<BlockNodeBase>().Single().EffectiveVfsPath == "/dev/sd0",
+            "PosixVfs.Block('sdcard') via alias must default to '/dev/' + dev.Name ('/dev/sd0').");
+
+        var aliasCustomProfile = HardwareProfile.From(new SingleDeviceTestBoard(
+            chip,
+            new FakeSdmmcSlotNode("sd0", chip),
+            aliases: [Alias.Required("sdcard", "sd0")],
+            chosen: new() { Policies = [PosixVfs.Block("sdcard", "/dev/mmc0")] }));
+        Assert(aliasCustomProfile.MainPlatform.Devices.OfType<BlockNodeBase>().Single().EffectiveVfsPath == "/dev/mmc0",
+            "PosixVfs.Block('sdcard', '/dev/mmc0') via alias must apply custom path.");
+
+        // Raw-only unbridged SDMMC (empty Policies -> vfs_path == "")
+        var rawOnlyProfile = HardwareProfile.From(new SingleDeviceTestBoard(
+            chip,
+            new FakeSdmmcSlotNode("sd0", chip)));
+        Assert(rawOnlyProfile.MainPlatform.Devices.OfType<BlockNodeBase>().Single().EffectiveVfsPath == "",
+            "Unbridged block device must have empty EffectiveVfsPath.");
+
+        // Explicit empty path rejected
+        ExpectOscfgError(
+            () => HardwareProfile.From(new SingleDeviceTestBoard(
+                chip,
+                new FakeSdmmcSlotNode("sd0", chip),
+                chosen: new() { Policies = [PosixVfs.Block("sd0", "")] })),
+            "OSCFG_TOPOLOGY",
+            "must not be empty",
+            "PosixVfs-ExplicitEmptyPath");
+
+        // Duplicate target via device name + alias rejected
+        ExpectOscfgError(
+            () => HardwareProfile.From(new SingleDeviceTestBoard(
+                chip,
+                new FakeSdmmcSlotNode("sd0", chip),
+                aliases: [Alias.Required("sdcard", "sd0")],
+                chosen: new() { Policies = [PosixVfs.Block("sd0"), PosixVfs.Block("sdcard", "/dev/sd1")] })),
+            "OSCFG_TOPOLOGY",
+            "more than once",
+            "PosixVfs-DuplicateTargetViaNameAndAlias");
+
+        // Non-block target rejected
+        ExpectOscfgError(
+            () => HardwareProfile.From(new SingleDeviceTestBoard(
+                chip,
+                new FakeUartDeviceNode("uart0", chip, instanceId: 1u, rxBytes: 256u),
+                chosen: new() { Policies = [PosixVfs.Block("uart0")] })),
+            "OSCFG_TOPOLOGY",
+            "not a block device",
+            "PosixVfs-NonBlockTarget");
+
+        // Missing target rejected
+        ExpectOscfgError(
+            () => HardwareProfile.From(new SingleDeviceTestBoard(
+                chip,
+                new FakeSdmmcSlotNode("sd0", chip),
+                chosen: new() { Policies = [PosixVfs.Block("no_such_sd")] })),
+            "OSCFG_TOPOLOGY",
+            "no_such_sd",
+            "PosixVfs-MissingTarget");
+
+        // Ambiguous target: duplicate device name
+        ExpectOscfgError(
+            () => HardwareProfile.From(new MultiDeviceTestBoard(
+                chip,
+                [
+                    new FakeSdmmcSlotNode("sd0", chip, instanceId: 1u),
+                    new FakeSdmmcSlotNode("sd0", chip, instanceId: 2u)
+                ],
+                chosen: new() { Policies = [PosixVfs.Block("sd0")] })),
+            "OSCFG_TOPOLOGY",
+            "ambiguous",
+            "PosixVfs-AmbiguousDuplicateDeviceName");
+
+        // Ambiguous target: duplicate alias
+        ExpectOscfgError(
+            () => HardwareProfile.From(new MultiDeviceTestBoard(
+                chip,
+                [
+                    new FakeSdmmcSlotNode("sd0", chip, instanceId: 1u),
+                    new FakeSdmmcSlotNode("sd1", chip, instanceId: 2u)
+                ],
+                aliases: [Alias.Required("dup", "sd0"), Alias.Required("dup", "sd1")],
+                chosen: new() { Policies = [PosixVfs.Block("dup")] })),
+            "OSCFG_TOPOLOGY",
+            "ambiguous",
+            "PosixVfs-AmbiguousDuplicateAlias");
+
+        // Ambiguous target: name matches device AND alias pointing to a DIFFERENT device
+        ExpectOscfgError(
+            () => HardwareProfile.From(new MultiDeviceTestBoard(
+                chip,
+                [
+                    new FakeSdmmcSlotNode("sd0", chip, instanceId: 1u),
+                    new FakeSdmmcSlotNode("sd1", chip, instanceId: 2u)
+                ],
+                aliases: [Alias.Required("sd0", "sd1")],
+                chosen: new() { Policies = [PosixVfs.Block("sd0")] })),
+            "OSCFG_TOPOLOGY",
+            "ambiguous",
+            "PosixVfs-AmbiguousNameVsAlias");
+
+        // R3-P3-1: Alias.Bind("sd", null!) + PosixVfs.Block("sd") must NOT crash with NRE/ANE
+        ExpectOscfgError(
+            () => HardwareProfile.From(new SingleDeviceTestBoard(
+                chip,
+                new FakeSdmmcSlotNode("sd0", chip),
+                aliases: [Alias.Bind("sd", null!)],
+                chosen: new() { Policies = [PosixVfs.Block("sd")] })),
+            "OSCFG_TOPOLOGY",
+            "sd",
+            "PosixVfs-NullAliasTargetNonCrash");
+
+        // Unhandled custom IChosenPolicy rejected with OSCFG_TOPOLOGY
+        ExpectOscfgError(
+            () => HardwareProfile.From(new SingleDeviceTestBoard(
+                chip,
+                new FakeSdmmcSlotNode("sd0", chip),
+                chosen: new() { Policies = [new UnhandledTestChosenPolicy()] })),
+            "OSCFG_TOPOLOGY",
+            "UnhandledTestChosenPolicy",
+            "ChosenPolicy-UnhandledRejected");
+
+        // Unhandled custom IChosenPolicy NOT spuriously emitted when an earlier phase had a fatal error (Devices => null!)
+        {
+            bool caught = false;
+            try
+            {
+                _ = HardwareProfile.From(new FatalDevicesWithUnhandledPolicyBoard());
+            }
+            catch (InvalidDataException ex)
+            {
+                caught = true;
+                Assert(ex.Message.Contains("BoardDefinition.Devices must not be null", StringComparison.Ordinal) &&
+                       !ex.Message.Contains("UnhandledTestChosenPolicy", StringComparison.Ordinal),
+                    $"Unhandled IChosenPolicy must NOT be spuriously emitted after fatal Devices error:\n{ex.Message}");
+            }
+            Assert(caught, "FatalDevicesWithUnhandledPolicyBoard must fail.");
+        }
+
+        // Derived board inheriting Base.Chosen with "/dev/sd0" succeeds with zero cross-board ValidationContext collision!
+        {
+            var mainWithVfs = new InheritedChosenVfsMainBoard();
+            var derivedInherit = new InheritedChosenVfsDerivedBoard();
+            var inhProfile = HardwareProfile.From(
+                mainWithVfs,
+                [(derivedInherit, "devicetree/derived/inh_vfs.cs")],
+                mainSourceFile: "devicetree/board.cs");
+            inhProfile.Validate();
+            Assert(inhProfile.MainPlatform.Devices.OfType<BlockNodeBase>().Single().EffectiveVfsPath == "/dev/sd0" &&
+                   inhProfile.DerivedBoards[0].Platform.Devices.OfType<BlockNodeBase>().Single().EffectiveVfsPath == "/dev/sd0",
+                "Main and derived boards inheriting Base.Chosen with '/dev/sd0' must both resolve '/dev/sd0' with zero cross-board collision.");
         }
     }
 }
@@ -2222,7 +2408,7 @@ internal sealed class FakeClockPlan : IClockPlan
     public void Validate(ValidationContext ctx, IChip chip) { }
 }
 
-internal sealed class FakeSdmmcSlotNode : SdmmcSlotNodeBase
+internal sealed record FakeSdmmcSlotNode : SdmmcSlotNodeBase
 {
     public static readonly CType ConfigStructType = new("fake_sdmmc_driver_config_t", "<fake_sdmmc.h>");
 
@@ -2250,6 +2436,8 @@ internal sealed class FakeSdmmcSlotNode : SdmmcSlotNodeBase
     private readonly IChip chip;
     private readonly uint instanceId;
     private readonly uint idmaMaster;
+    private readonly SdmmcBusWidth busWidth;
+    private readonly TransportMode transport;
     private readonly string? bounceDomain;
 
     public FakeSdmmcSlotNode(
@@ -2264,28 +2452,27 @@ internal sealed class FakeSdmmcSlotNode : SdmmcSlotNodeBase
         bool supports1v8Signaling = false,
         TransportMode transport = TransportMode.Dma,
         uint? bounceSectors = null,
-        string? vfsPath = "/dev/sd0",
         string? bounceMemoryDomain = null)
-        : base(
-            name,
-            maxHz,
-            busWidth,
-            media,
-            removable,
-            supports1v8Signaling,
-            transport,
-            bounceSectors,
-            vfsPath)
+        : base(name)
     {
         this.chip = chip;
         this.instanceId = instanceId;
         this.idmaMaster = idmaMasterId;
+        this.busWidth = busWidth;
+        this.transport = transport;
         this.bounceDomain = bounceMemoryDomain;
+        MaxHz = maxHz;
+        Media = media;
+        Removable = removable;
+        Supports1v8Signaling = supports1v8Signaling;
+        BounceSectors = bounceSectors;
     }
 
     public override DriverRef Driver => DriverDef;
+    public override TransportMode Transport => transport;
+    public override SdmmcBusWidth BusWidth => busWidth;
     protected override IChip? Chip => chip;
-    protected override string? BounceMemoryDomain => bounceDomain;
+    public override string? BounceMemoryDomain => bounceDomain;
     protected override uint? IdmaMasterId => idmaMaster;
     public override IEnumerable<ResourceUse> Resources => [];
 
@@ -2297,10 +2484,11 @@ internal sealed class FakeSdmmcSlotNode : SdmmcSlotNodeBase
             new CField("media_policy", MapMediaPolicy(Media)),
             new CField("removable", new CBool(Removable))
         ]);
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
 
-internal sealed class NoDmaCapBlockNode(string name, IChip chip, TransportMode transport)
-    : BlockNodeBase(name, maxHz: 25_000_000u, transport: transport, bounceSectors: 0u, vfsPath: "/dev/sd0")
+internal sealed record NoDmaCapBlockNode : BlockNodeBase
 {
     private static readonly DriverRef CpuOnlyDriver = new(
         Symbol: "cpu_only_blk_driver",
@@ -2312,26 +2500,64 @@ internal sealed class NoDmaCapBlockNode(string name, IChip chip, TransportMode t
         SupportsIrq: true,
         SupportsDma: false);
 
+    private readonly IChip chip;
+    private readonly TransportMode transport;
+
+    public NoDmaCapBlockNode(string name, IChip chip, TransportMode transport)
+        : base(name)
+    {
+        this.chip = chip;
+        this.transport = transport;
+        MaxHz = 25_000_000u;
+        BounceSectors = 0u;
+    }
+
     public override DriverRef Driver => CpuOnlyDriver;
+    public override TransportMode Transport => transport;
     protected override IChip? Chip => chip;
     public override IEnumerable<ResourceUse> Resources => [];
     public override CValue HwConfig => CNull.Value;
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
 
-internal sealed class CustomDmaParamsBlockNode(
-    string name,
-    IChip chip,
-    TransportMode transport,
-    uint? txMaster,
-    uint? rxMaster,
-    ushort txAlign = 4,
-    ushort rxAlign = 4,
-    uint txMaxStep = 0x01FFFE00u,
-    uint rxMaxStep = 0x01FFFE00u,
-    uint bounceSectors = 8u)
-    : BlockNodeBase(name, maxHz: 25_000_000u, transport: transport, bounceSectors: bounceSectors, vfsPath: "/dev/sd0")
+internal sealed record CustomDmaParamsBlockNode : BlockNodeBase
 {
+    private readonly IChip chip;
+    private readonly TransportMode transport;
+    private readonly uint? txMaster;
+    private readonly uint? rxMaster;
+    private readonly ushort txAlign;
+    private readonly ushort rxAlign;
+    private readonly uint txMaxStep;
+    private readonly uint rxMaxStep;
+
+    public CustomDmaParamsBlockNode(
+        string name,
+        IChip chip,
+        TransportMode transport,
+        uint? txMaster,
+        uint? rxMaster,
+        ushort txAlign = 4,
+        ushort rxAlign = 4,
+        uint txMaxStep = 0x01FFFE00u,
+        uint rxMaxStep = 0x01FFFE00u,
+        uint bounceSectors = 8u)
+        : base(name)
+    {
+        this.chip = chip;
+        this.transport = transport;
+        this.txMaster = txMaster;
+        this.rxMaster = rxMaster;
+        this.txAlign = txAlign;
+        this.rxAlign = rxAlign;
+        this.txMaxStep = txMaxStep;
+        this.rxMaxStep = rxMaxStep;
+        MaxHz = 25_000_000u;
+        BounceSectors = bounceSectors;
+    }
+
     public override DriverRef Driver => FakeSdmmcSlotNode.DriverDef;
+    public override TransportMode Transport => transport;
     protected override IChip? Chip => chip;
     protected override uint? TxDmaMasterId => txMaster;
     protected override uint? RxDmaMasterId => rxMaster;
@@ -2341,12 +2567,23 @@ internal sealed class CustomDmaParamsBlockNode(
     protected override uint RxDmaMaxStepBytes => rxMaxStep;
     public override IEnumerable<ResourceUse> Resources => [];
     public override CValue HwConfig => FakeSdmmcSlotNode.ConfigPrototype;
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
 
-internal sealed class PlainBlockNodeWithoutExtraSym(string name, IChip chip)
-    : BlockNodeBase(name, maxHz: 50_000_000u, transport: TransportMode.Dma, bounceSectors: 8u, vfsPath: "/dev/sd0")
+internal sealed record PlainBlockNodeWithoutExtraSym : BlockNodeBase
 {
+    private readonly IChip chip;
+
+    public PlainBlockNodeWithoutExtraSym(string name, IChip chip)
+        : base(name)
+    {
+        this.chip = chip;
+        MaxHz = 50_000_000u;
+        BounceSectors = 8u;
+    }
+
     public override DriverRef Driver => FakeSdmmcSlotNode.DriverDef;
+    public override TransportMode Transport => TransportMode.Dma;
     protected override IChip? Chip => chip;
     protected override uint? TxDmaMasterId => 7u;
     protected override uint? RxDmaMasterId => 7u;
@@ -2361,24 +2598,67 @@ internal sealed class PlainBlockNodeWithoutExtraSym(string name, IChip chip)
             new CField("media_policy", SdmmcSlotNodeBase.MapMediaPolicy(SdmmcMediaPolicy.SdOnly)),
             new CField("removable", new CBool(true))
         ]);
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
 
-internal sealed class SingleDeviceTestBoard(IChip chip, IDeviceNode device) : BoardDefinition
+internal sealed class SingleDeviceTestBoard(
+    IChip chip,
+    IDeviceNode device,
+    Aliases? aliases = null,
+    Chosen? chosen = null) : BoardDefinition
 {
     public override string Name => "ics-stm32h723zg";
     public override IChip Chip => chip;
     public override IClockPlan Clock => FakeClockPlan.Instance;
     public override IEnumerable<IDeviceNode> Devices => [device];
+    public override Aliases Aliases => aliases ?? Aliases.Empty;
+    public override Chosen Chosen => chosen ?? new();
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
 }
 
-internal sealed class MultiDeviceTestBoard(IChip chip, IReadOnlyList<IDeviceNode> devices) : BoardDefinition
+internal sealed class MultiDeviceTestBoard(
+    IChip chip,
+    IReadOnlyList<IDeviceNode> devices,
+    Aliases? aliases = null,
+    Chosen? chosen = null) : BoardDefinition
 {
     public override string Name => "ics-stm32h723zg";
     public override IChip Chip => chip;
     public override IClockPlan Clock => FakeClockPlan.Instance;
     public override IEnumerable<IDeviceNode> Devices => devices;
+    public override Aliases Aliases => aliases ?? Aliases.Empty;
+    public override Chosen Chosen => chosen ?? new();
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+}
+
+internal sealed record UnhandledTestChosenPolicy(SourceRef? Source = null) : IChosenPolicy;
+
+internal sealed class FatalDevicesWithUnhandledPolicyBoard : BoardDefinition
+{
+    public override string Name => "fatal-devices-unhandled-policy";
+    public override IChip Chip => FakeBlockChip.Instance;
+    public override IClockPlan Clock => FakeClockPlan.Instance;
+    public override IEnumerable<IDeviceNode> Devices => null!;
+    public override Chosen Chosen => new() { Policies = [new UnhandledTestChosenPolicy()] };
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+}
+
+internal class InheritedChosenVfsMainBoard : BoardDefinition
+{
+    public override string Name => "inh-vfs-main";
+    public override IChip Chip => FakeBlockChip.Instance;
+    public override IClockPlan Clock => FakeClockPlan.Instance;
+    public override IEnumerable<IDeviceNode> Devices =>
+        [new FakeSdmmcSlotNode("sd0", FakeBlockChip.Instance, transport: TransportMode.Dma, bounceSectors: 8u)];
+    public override Aliases Aliases => [Alias.Required("sdcard", "sd0")];
+    public override Chosen Chosen => new() { Policies = [PosixVfs.Block("sd0")] };
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+}
+
+internal sealed class InheritedChosenVfsDerivedBoard : DerivedBoard<InheritedChosenVfsMainBoard>
+{
+    public override string Name => "inh-vfs-derived";
+    public override IEnumerable<IDeviceNode> Devices => [Base.Device("sd0")];
 }
 
 internal sealed class CustomFirmwareBoard(FirmwareDecl firmware, IReadOnlyList<IDeviceNode>? devices = null) : BoardDefinition
@@ -2488,9 +2768,10 @@ internal sealed class ExcessDevicesDerivedBoard : DerivedBoard<SmallBounceReserv
     public override string Name => "excess-devices";
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        new FakeSdmmcSlotNode("sd0", FakeBlockChip.Instance, instanceId: 1u, transport: TransportMode.Dma, bounceSectors: 2, vfsPath: "/dev/sd0"),
-        new FakeSdmmcSlotNode("sd1", FakeBlockChip.Instance, instanceId: 2u, transport: TransportMode.Dma, bounceSectors: 2, vfsPath: "/dev/sd1")
+        new FakeSdmmcSlotNode("sd0", FakeBlockChip.Instance, instanceId: 1u, transport: TransportMode.Dma, bounceSectors: 2),
+        new FakeSdmmcSlotNode("sd1", FakeBlockChip.Instance, instanceId: 2u, transport: TransportMode.Dma, bounceSectors: 2)
     ];
+    public override Chosen Chosen => new() { Policies = [PosixVfs.Block("sd0"), PosixVfs.Block("sd1")] };
 }
 
 internal sealed class NamedDomainDerivedOnUnpinnedMainBoard : DerivedBoard<SmallBounceReservedSdmmcMainBoard>
@@ -2539,13 +2820,17 @@ internal class PositiveMainSdmmcBoard : BoardDefinition
             media: SdmmcMediaPolicy.SdOnly,
             removable: true,
             transport: TransportMode.Dma,
-            bounceSectors: 8u,
-            vfsPath: "/dev/sd0")
+            bounceSectors: 8u)
     ];
 
-    public override Aliases Aliases => new()
+    public override Aliases Aliases =>
+    [
+        Alias.Required("sdcard", "sd0")
+    ];
+
+    public override Chosen Chosen => new()
     {
-        ["sdcard"] = "sd0"
+        Policies = [PosixVfs.Block("sd0")]
     };
 
     public override FirmwareDecl Firmware => new()
@@ -2587,13 +2872,18 @@ internal sealed class PositiveDerivedDualSdmmcBoard : DerivedBoard<PositiveMainS
             media: SdmmcMediaPolicy.EmmcOnly,
             removable: false,
             transport: TransportMode.Dma,
-            bounceSectors: 16u,
-            vfsPath: "/dev/storage/mmc0")
+            bounceSectors: 16u)
     ];
 
-    public override Aliases Aliases => new(Base.Aliases)
+    public override Aliases Aliases =>
+    [
+        ..Base.Aliases.ToBindings(),
+        Alias.Bind("emmc_boot", "emmc0")
+    ];
+
+    public override Chosen Chosen => new()
     {
-        ["emmc_boot"] = "emmc0"
+        Policies = [..Base.Chosen.Policies, PosixVfs.Block("emmc0", "/dev/storage/mmc0")]
     };
 }
 
@@ -2609,16 +2899,14 @@ internal sealed class NullVfsPathBlockBoard : BoardDefinition
             "sd0",
             FakeBlockChip.Instance,
             transport: TransportMode.Dma,
-            bounceSectors: 8u,
-            vfsPath: null)
+            bounceSectors: 8u)
     ];
 
-    public override Aliases Aliases => new() { ["sdcard"] = "sd0" };
+    public override Aliases Aliases => [Alias.Required("sdcard", "sd0")];
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
 }
 
-internal sealed class FakeSpiBusDeviceNode(string name, IChip chip)
-    : SpiBusNodeBase(name, maxHz: 20_000_000u, transport: TransportMode.Irq, maxSessions: 4u)
+internal sealed record FakeSpiBusDeviceNode : SpiBusNodeBase
 {
     private static readonly DriverRef SpiDriverDef = new(
         Symbol: "fake_spi_driver",
@@ -2630,7 +2918,18 @@ internal sealed class FakeSpiBusDeviceNode(string name, IChip chip)
         SupportsIrq: true,
         SupportsDma: true);
 
+    private readonly IChip chip;
+
+    public FakeSpiBusDeviceNode(string name, IChip chip)
+        : base(name)
+    {
+        this.chip = chip;
+        MaxHz = 20_000_000u;
+        MaxSessions = 4u;
+    }
+
     public override DriverRef Driver => SpiDriverDef;
+    public override TransportMode Transport => TransportMode.Irq;
     protected override IChip? Chip => chip;
     public override IEnumerable<ResourceUse> Resources => [];
     public override CValue HwConfig => CNull.Value;
@@ -2638,6 +2937,7 @@ internal sealed class FakeSpiBusDeviceNode(string name, IChip chip)
         throw new NotSupportedException();
     public override uint GetCsPinHandle(IPin csPin, bool activeLow, SourceRef ownerSource) => 0u;
     public override void ValidateCsPin(IPin csPin, SourceRef ownerSource, ValidationContext ctx) { }
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
 
 internal class ExtWindowMainTestBoard(bool includeExtWindow, bool useMaster15) : BoardDefinition
@@ -2658,9 +2958,9 @@ internal class ExtWindowMainTestBoard(bool includeExtWindow, bool useMaster15) :
             FakeBlockChip.Instance,
             idmaMasterId: useMaster15 ? 15u : 7u,
             transport: TransportMode.Dma,
-            bounceSectors: 0u /* Tier-2B */,
-            vfsPath: "/dev/sd0")
+            bounceSectors: 0u /* Tier-2B */)
     ];
+    public override Chosen Chosen => new() { Policies = [PosixVfs.Block("sd0")] };
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
 }
 
@@ -2679,8 +2979,7 @@ internal sealed class ExtWindowDerivedTestBoard : DerivedBoard<ExtWindowMainTest
             FakeBlockChip.Instance,
             idmaMasterId: 15u,
             transport: TransportMode.Dma,
-            bounceSectors: 0u,
-            vfsPath: "/dev/sd0")
+            bounceSectors: 0u)
     ];
 }
 
@@ -2706,28 +3005,37 @@ internal sealed class FakeChipWithProvider : IChip
     public IReadOnlyList<IProviderNode> Providers => [FakeMockProviderNode.Instance];
 }
 
-internal sealed class ConfigurableBlockBudgetNode(
-    string name,
-    IChip chip,
-    int resourceCount,
-    string vfsPath)
-    : BlockNodeBase(name, maxHz: 25_000_000u, transport: TransportMode.Poll, bounceSectors: 0u, vfsPath: vfsPath)
+internal sealed record ConfigurableBlockBudgetNode : BlockNodeBase
 {
     public static readonly CType PayloadStructType = new("struct fake_budget_cfg", "<fake_sdmmc.h>");
-    private readonly ResourceUse[] resources = Enumerable.Range(0, resourceCount)
-        .Select(i => new ResourceUse(
-            FakeMockProviderNode.Instance,
-            new CStruct(FakeMockProviderNode.CfgType, [new CField("id", new CInt((ulong)i, CIntKind.U32))]),
-            []))
-        .ToArray();
+    private readonly IChip chip;
+    private readonly int resourceCount;
+    private readonly ResourceUse[] resources;
+
+    public ConfigurableBlockBudgetNode(string name, IChip chip, int resourceCount)
+        : base(name)
+    {
+        this.chip = chip;
+        this.resourceCount = resourceCount;
+        MaxHz = 25_000_000u;
+        BounceSectors = 0u;
+        resources = Enumerable.Range(0, resourceCount)
+            .Select(i => new ResourceUse(
+                FakeMockProviderNode.Instance,
+                new CStruct(FakeMockProviderNode.CfgType, [new CField("id", new CInt((ulong)i, CIntKind.U32))]),
+                []))
+            .ToArray();
+    }
 
     public override DriverRef Driver => BudgetDriverDef;
+    public override TransportMode Transport => TransportMode.Poll;
     protected override IChip? Chip => chip;
     public override IEnumerable<ResourceUse> Resources => resources;
     public override CValue HwConfig => new CStruct(PayloadStructType,
     [
         new CField("label", new CStr(resourceCount == 0 ? new string('x', 10000) : "ok"))
     ]);
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
     public static readonly DriverRef BudgetDriverDef = new(
         Symbol: "fake_budget_blk_driver",
@@ -2747,7 +3055,8 @@ internal class ResourceBudgetMainBoard : BoardDefinition
     public override IChip Chip => FakeChipWithProvider.Instance;
     public override IClockPlan Clock => FakeClockPlan.Instance;
     public override IEnumerable<IDeviceNode> Devices =>
-        [new ConfigurableBlockBudgetNode("sd0", FakeChipWithProvider.Instance, resourceCount: 1, vfsPath: "/dev/sd0")];
+        [new ConfigurableBlockBudgetNode("sd0", FakeChipWithProvider.Instance, resourceCount: 1)];
+    public override Chosen Chosen => new() { Policies = [PosixVfs.Block("sd0")] };
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024) };
 }
 
@@ -2756,7 +3065,7 @@ internal sealed class ExcessResourcesDerivedBoard : DerivedBoard<ResourceBudgetM
     public override string Name => "excess-res-derived";
     public override IEnumerable<IDeviceNode> Devices =>
         // fwDeviceCapacity == 1 -> fwResourceCapacity == 12; 13 resources must fail OSCFG_CONFIG_MISSING!
-        [new ConfigurableBlockBudgetNode("sd0", FakeChipWithProvider.Instance, resourceCount: 13, vfsPath: "/dev/sd0")];
+        [new ConfigurableBlockBudgetNode("sd0", FakeChipWithProvider.Instance, resourceCount: 13)];
 }
 
 internal sealed class ExcessArenaDerivedBoard : DerivedBoard<ResourceBudgetMainBoard>
@@ -2764,16 +3073,10 @@ internal sealed class ExcessArenaDerivedBoard : DerivedBoard<ResourceBudgetMainB
     public override string Name => "excess-arena-derived";
     public override IEnumerable<IDeviceNode> Devices =>
         // 3000-byte CStr in HwConfig exceeds 1-device config_arena_bytes (~2752B) while staying < 32KB DTB!
-        [new ConfigurableBlockBudgetNode("sd0", FakeChipWithProvider.Instance, resourceCount: 0, vfsPath: "/dev/sd0")];
+        [new ConfigurableBlockBudgetNode("sd0", FakeChipWithProvider.Instance, resourceCount: 0)];
 }
 
-internal sealed class FakeUartDeviceNode(string name, IChip chip, uint instanceId, uint rxBytes)
-    : UartNodeBase(
-        name,
-        UartFamily.Line(115200),
-        UartRx.Raw(ringBytes: rxBytes),
-        txTransport: TransportMode.Irq,
-        rxTransport: TransportMode.Irq)
+internal sealed record FakeUartDeviceNode : UartNodeBase
 {
     public static readonly CType ConfigStructType = new("struct fake_uart_hw_config", "<fake_uart.h>");
     public static readonly CValue ConfigPrototype = new CStruct(
@@ -2791,12 +3094,27 @@ internal sealed class FakeUartDeviceNode(string name, IChip chip, uint instanceI
         SupportsIrq: true,
         SupportsDma: true);
 
+    private readonly IChip chip;
+    private readonly uint instanceId;
+
+    public FakeUartDeviceNode(string name, IChip chip, uint instanceId, uint rxBytes)
+        : base(name)
+    {
+        this.chip = chip;
+        this.instanceId = instanceId;
+        Line = UartFamily.Line(115200);
+        RxMode = UartRx.Raw(ringBytes: rxBytes);
+    }
+
     public override DriverRef Driver => DriverDef;
+    public override TransportMode TxTransport => TransportMode.Irq;
+    public override TransportMode RxTransport => TransportMode.Irq;
     protected override IChip? Chip => chip;
     public override IEnumerable<ResourceUse> Resources => [];
     public override CValue HwConfig => new CStruct(
         ConfigStructType,
         [new CField("instance_id", new CInt(instanceId, CIntKind.U32))]);
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
 
 internal sealed class CustomAlignedUartStorageNode(
@@ -2889,8 +3207,9 @@ internal class CrossFamilyUartAndBlockMainBoard : BoardDefinition
     [
         new FakeUartDeviceNode("uart0", FakeBlockChip.Instance, instanceId: 1u, rxBytes: 1024u),
         new FakeUartDeviceNode("uart1", FakeBlockChip.Instance, instanceId: 2u, rxBytes: 3072u),
-        new FakeSdmmcSlotNode("sd0", FakeBlockChip.Instance, bounceSectors: 4u, vfsPath: "/dev/sd0")
+        new FakeSdmmcSlotNode("sd0", FakeBlockChip.Instance, bounceSectors: 4u)
     ];
+    public override Chosen Chosen => new() { Policies = [PosixVfs.Block("sd0")] };
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
 }
 
@@ -2901,8 +3220,9 @@ internal sealed class CrossFamilyUartAndBlockDerivedBoard : DerivedBoard<CrossFa
     [
         new FakeUartDeviceNode("uart0", FakeBlockChip.Instance, instanceId: 1u, rxBytes: 3072u),
         new FakeUartDeviceNode("uart1", FakeBlockChip.Instance, instanceId: 2u, rxBytes: 1024u),
-        new FakeSdmmcSlotNode("sd0", FakeBlockChip.Instance, bounceSectors: 4u, vfsPath: "/dev/sd1")
+        new FakeSdmmcSlotNode("sd0", FakeBlockChip.Instance, bounceSectors: 4u)
     ];
+    public override Chosen Chosen => new() { Policies = [PosixVfs.Block("sd0", "/dev/sd1")] };
 }
 
 internal class ReverseLexNamedDomainMainBoard : BoardDefinition
@@ -2912,9 +3232,10 @@ internal class ReverseLexNamedDomainMainBoard : BoardDefinition
     public override IClockPlan Clock => FakeClockPlan.Instance;
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        new FakeSdmmcSlotNode("sd_z", FakeBlockChip.Instance, instanceId: 2u, bounceSectors: 8u, vfsPath: "/dev/sdz", bounceMemoryDomain: "AXI_SRAM"),
-        new FakeSdmmcSlotNode("sd_a", FakeBlockChip.Instance, instanceId: 1u, bounceSectors: 4u, vfsPath: "/dev/sda", bounceMemoryDomain: "AXI_SRAM")
+        new FakeSdmmcSlotNode("sd_z", FakeBlockChip.Instance, instanceId: 2u, bounceSectors: 8u, bounceMemoryDomain: "AXI_SRAM"),
+        new FakeSdmmcSlotNode("sd_a", FakeBlockChip.Instance, instanceId: 1u, bounceSectors: 4u, bounceMemoryDomain: "AXI_SRAM")
     ];
+    public override Chosen Chosen => new() { Policies = [PosixVfs.Block("sd_z", "/dev/sdz"), PosixVfs.Block("sd_a", "/dev/sda")] };
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
 }
 
@@ -2923,8 +3244,8 @@ internal sealed class ReverseLexNamedDomainDerivedBoard : DerivedBoard<ReverseLe
     public override string Name => "derived-rev-lex";
     public override IEnumerable<IDeviceNode> Devices =>
     [
-        new FakeSdmmcSlotNode("sd_z", FakeBlockChip.Instance, instanceId: 2u, bounceSectors: 4u, vfsPath: "/dev/sdz", bounceMemoryDomain: "AXI_SRAM"),
-        new FakeSdmmcSlotNode("sd_a", FakeBlockChip.Instance, instanceId: 1u, bounceSectors: 8u, vfsPath: "/dev/sda", bounceMemoryDomain: "AXI_SRAM")
+        new FakeSdmmcSlotNode("sd_z", FakeBlockChip.Instance, instanceId: 2u, bounceSectors: 4u, bounceMemoryDomain: "AXI_SRAM"),
+        new FakeSdmmcSlotNode("sd_a", FakeBlockChip.Instance, instanceId: 1u, bounceSectors: 8u, bounceMemoryDomain: "AXI_SRAM")
     ];
 }
 
@@ -2939,27 +3260,36 @@ internal sealed class PollZeroBounceBlockBoard : BoardDefinition
         new FakeSdmmcSlotNode(
             "sd0",
             FakeBlockChip.Instance,
-            transport: TransportMode.Poll,
-            vfsPath: "/dev/sd0")
+            transport: TransportMode.Poll)
     ];
 
-    public override Aliases Aliases => new() { ["sdcard"] = "sd0" };
+    public override Aliases Aliases => [Alias.Required("sdcard", "sd0")];
+    public override Chosen Chosen => new() { Policies = [PosixVfs.Block("sd0")] };
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
 }
 
-internal sealed class FakeUartDomainNode(string name, IChip chip, string? rxDomain)
-    : UartNodeBase(
-        name,
-        UartFamily.Line(115200),
-        UartRx.Raw(ringBytes: 512u),
-        txTransport: TransportMode.Irq,
-        rxTransport: TransportMode.Irq)
+internal sealed record FakeUartDomainNode : UartNodeBase
 {
+    private readonly IChip chip;
+    private readonly string? rxDomain;
+
+    public FakeUartDomainNode(string name, IChip chip, string? rxDomain)
+        : base(name)
+    {
+        this.chip = chip;
+        this.rxDomain = rxDomain;
+        Line = UartFamily.Line(115200);
+        RxMode = UartRx.Raw(ringBytes: 512u);
+    }
+
     public override DriverRef Driver => FakeUartDeviceNode.DriverDef;
+    public override TransportMode TxTransport => TransportMode.Irq;
+    public override TransportMode RxTransport => TransportMode.Irq;
     protected override IChip? Chip => chip;
     protected override string? RxRingMemoryDomain => rxDomain;
     public override IEnumerable<ResourceUse> Resources => [];
     public override CValue HwConfig => FakeUartDeviceNode.ConfigPrototype;
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
 
 internal sealed class TinyRamChip : IChip
@@ -2993,8 +3323,7 @@ internal sealed class TinyRamChip : IChip
     public IReadOnlyList<IProviderNode> Providers => [];
 }
 
-internal sealed class NonNumericIdentArenaNode(string name, IChip chip, string symIdent)
-    : BlockNodeBase(name, maxHz: 25_000_000u, transport: TransportMode.Poll, bounceSectors: 0u, vfsPath: "/dev/sd0")
+internal sealed record NonNumericIdentArenaNode : BlockNodeBase
 {
     public static readonly CType PayloadStructType = new("struct fake_ident_arena_cfg", "<fake_sdmmc.h>");
     public static readonly DriverRef IdentDriverDef = new(
@@ -3008,13 +3337,27 @@ internal sealed class NonNumericIdentArenaNode(string name, IChip chip, string s
         SupportsIrq: true,
         SupportsDma: false);
 
+    private readonly IChip chip;
+    private readonly string symIdent;
+
+    public NonNumericIdentArenaNode(string name, IChip chip, string symIdent)
+        : base(name)
+    {
+        this.chip = chip;
+        this.symIdent = symIdent;
+        MaxHz = 25_000_000u;
+        BounceSectors = 0u;
+    }
+
     public override DriverRef Driver => IdentDriverDef;
+    public override TransportMode Transport => TransportMode.Poll;
     protected override IChip? Chip => chip;
     public override IEnumerable<ResourceUse> Resources => [];
     public override CValue HwConfig => new CStruct(PayloadStructType,
     [
         new CField("sym", new CIdent(symIdent, "<fake_sdmmc.h>"))
     ]);
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
 
 internal class NonNumericIdentArenaMainBoard : BoardDefinition
@@ -3024,6 +3367,7 @@ internal class NonNumericIdentArenaMainBoard : BoardDefinition
     public override IClockPlan Clock => FakeClockPlan.Instance;
     public override IEnumerable<IDeviceNode> Devices =>
         [new NonNumericIdentArenaNode("sd0", FakeBlockChip.Instance, "SHORT_IDENT")];
+    public override Chosen Chosen => new() { Policies = [PosixVfs.Block("sd0")] };
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024) };
 }
 
@@ -3072,22 +3416,32 @@ internal sealed class SecondWindowBssChip : IChip
     public IReadOnlyList<IProviderNode> Providers => [];
 }
 
-internal sealed class NullChipBlockNode(string name, string? bounceMemoryDomain)
-    : BlockNodeBase(name, maxHz: 25_000_000u, transport: TransportMode.Dma, bounceSectors: 8u, vfsPath: "/dev/sd0")
+internal sealed record NullChipBlockNode : BlockNodeBase
 {
+    private readonly string? bounceMemoryDomain;
+
+    public NullChipBlockNode(string name, string? bounceMemoryDomain)
+        : base(name)
+    {
+        this.bounceMemoryDomain = bounceMemoryDomain;
+        MaxHz = 25_000_000u;
+        BounceSectors = 8u;
+    }
+
     public override DriverRef Driver => FakeSdmmcSlotNode.DriverDef;
+    public override TransportMode Transport => TransportMode.Dma;
     protected override IChip? Chip => null;
-    protected override string? BounceMemoryDomain => bounceMemoryDomain;
+    public override string? BounceMemoryDomain => bounceMemoryDomain;
     protected override uint? TxDmaMasterId => 7u;
     protected override uint? RxDmaMasterId => 7u;
     protected override uint TxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
     protected override uint RxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
     public override IEnumerable<ResourceUse> Resources => [];
     public override CValue HwConfig => FakeSdmmcSlotNode.ConfigPrototype;
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
 
-internal sealed class SpiWithCustomStorageNode(string name, IChip chip, string? memoryDomain)
-    : SpiBusNodeBase(name, maxHz: 20_000_000u, transport: TransportMode.Irq, maxSessions: 4u)
+internal sealed record SpiWithCustomStorageNode : SpiBusNodeBase
 {
     private static readonly CType ScratchCfgType = new("struct fake_spi_scratch_cfg", "<fake_spi.h>");
     private static readonly DriverRef SpiScratchDriverDef = new(
@@ -3102,9 +3456,20 @@ internal sealed class SpiWithCustomStorageNode(string name, IChip chip, string? 
         SupportsIrq: true,
         SupportsDma: true);
 
-    private readonly StorageRequest req = new("spi_scratch", 256u, 32u, memoryDomain);
+    private readonly IChip chip;
+    private readonly StorageRequest req;
+
+    public SpiWithCustomStorageNode(string name, IChip chip, string? memoryDomain)
+        : base(name)
+    {
+        this.chip = chip;
+        req = new StorageRequest("spi_scratch", 256u, 32u, memoryDomain);
+        MaxHz = 20_000_000u;
+        MaxSessions = 4u;
+    }
 
     public override DriverRef Driver => SpiScratchDriverDef;
+    public override TransportMode Transport => TransportMode.Irq;
     protected override IChip? Chip => chip;
     public override IEnumerable<ResourceUse> Resources => [];
     public override CValue HwConfig => new CStruct(ScratchCfgType, [new CField("scratch", new CRefStorage(req))]);
@@ -3112,10 +3477,10 @@ internal sealed class SpiWithCustomStorageNode(string name, IChip chip, string? 
         throw new NotSupportedException();
     public override uint GetCsPinHandle(IPin csPin, bool activeLow, SourceRef ownerSource) => 0u;
     public override void ValidateCsPin(IPin csPin, SourceRef ownerSource, ValidationContext ctx) { }
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
 
-internal sealed class BlockWithExtraHwStorageNode(string name, IChip chip, string? extraDomain)
-    : BlockNodeBase(name, maxHz: 50_000_000u, transport: TransportMode.Dma, bounceSectors: 8u, vfsPath: "/dev/sd0")
+internal sealed record BlockWithExtraHwStorageNode : BlockNodeBase
 {
     private static readonly CType ExtraCfgType = new("struct fake_blk_extra_cfg", "<fake_sdmmc.h>");
     private static readonly DriverRef ExtraDriverDef = new(
@@ -3130,9 +3495,20 @@ internal sealed class BlockWithExtraHwStorageNode(string name, IChip chip, strin
         SupportsIrq: true,
         SupportsDma: true);
 
-    private readonly StorageRequest extraReq = new("extra_meta", 512u, 64u, extraDomain);
+    private readonly IChip chip;
+    private readonly StorageRequest extraReq;
+
+    public BlockWithExtraHwStorageNode(string name, IChip chip, string? extraDomain)
+        : base(name)
+    {
+        this.chip = chip;
+        extraReq = new StorageRequest("extra_meta", 512u, 64u, extraDomain);
+        MaxHz = 50_000_000u;
+        BounceSectors = 8u;
+    }
 
     public override DriverRef Driver => ExtraDriverDef;
+    public override TransportMode Transport => TransportMode.Dma;
     protected override IChip? Chip => chip;
     protected override uint? TxDmaMasterId => 7u;
     protected override uint? RxDmaMasterId => 7u;
@@ -3140,20 +3516,34 @@ internal sealed class BlockWithExtraHwStorageNode(string name, IChip chip, strin
     protected override uint RxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
     public override IEnumerable<ResourceUse> Resources => [];
     public override CValue HwConfig => new CStruct(ExtraCfgType, [new CField("extra", new CRefStorage(extraReq))]);
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
 
-internal sealed class OverridesValidateWithoutBaseBlockNode(string name, IChip chip, string? bounceMemoryDomain)
-    : BlockNodeBase(name, maxHz: 25_000_000u, transport: TransportMode.Dma, bounceSectors: 8u, vfsPath: "/dev/sd0")
+internal sealed record OverridesValidateWithoutBaseBlockNode : BlockNodeBase
 {
+    private readonly IChip chip;
+    private readonly string? bounceMemoryDomain;
+
+    public OverridesValidateWithoutBaseBlockNode(string name, IChip chip, string? bounceMemoryDomain)
+        : base(name)
+    {
+        this.chip = chip;
+        this.bounceMemoryDomain = bounceMemoryDomain;
+        MaxHz = 25_000_000u;
+        BounceSectors = 8u;
+    }
+
     public override DriverRef Driver => FakeSdmmcSlotNode.DriverDef;
+    public override TransportMode Transport => TransportMode.Dma;
     protected override IChip? Chip => chip;
-    protected override string? BounceMemoryDomain => bounceMemoryDomain;
+    public override string? BounceMemoryDomain => bounceMemoryDomain;
     protected override uint? TxDmaMasterId => 7u;
     protected override uint? RxDmaMasterId => 7u;
     protected override uint TxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
     protected override uint RxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
     public override IEnumerable<ResourceUse> Resources => [];
     public override CValue HwConfig => FakeSdmmcSlotNode.ConfigPrototype;
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
     public override void Validate(ValidationContext ctx)
     {
@@ -3187,10 +3577,17 @@ internal sealed class FakeChipWithAllFourProviders : IChip
     public IReadOnlyList<IProviderNode> Providers => [Clk, Pin, Irq, Dma];
 }
 
-internal sealed class AllFourProvidersBlockNode()
-    : BlockNodeBase("sd0", maxHz: 25_000_000u, transport: TransportMode.Dma, bounceSectors: 8u, vfsPath: "/dev/sd0")
+internal sealed record AllFourProvidersBlockNode : BlockNodeBase
 {
+    public AllFourProvidersBlockNode()
+        : base("sd0")
+    {
+        MaxHz = 25_000_000u;
+        BounceSectors = 8u;
+    }
+
     public override DriverRef Driver => FakeSdmmcSlotNode.DriverDef;
+    public override TransportMode Transport => TransportMode.Dma;
     protected override IChip? Chip => FakeChipWithAllFourProviders.Instance;
     protected override uint? TxDmaMasterId => 7u;
     protected override uint? RxDmaMasterId => 7u;
@@ -3204,6 +3601,7 @@ internal sealed class AllFourProvidersBlockNode()
         new ResourceUse(FakeChipWithAllFourProviders.Dma, new CStruct(FakeChipWithAllFourProviders.Dma.CfgType, [new CField("ch", new CInt(404u, CIntKind.U32))]), []),
     ];
     public override CValue HwConfig => FakeSdmmcSlotNode.ConfigPrototype;
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
 
 internal sealed class AllFourProvidersMainBoard : BoardDefinition
@@ -3212,5 +3610,6 @@ internal sealed class AllFourProvidersMainBoard : BoardDefinition
     public override IChip Chip => FakeChipWithAllFourProviders.Instance;
     public override IClockPlan Clock => FakeClockPlan.Instance;
     public override IEnumerable<IDeviceNode> Devices => [new AllFourProvidersBlockNode()];
+    public override Chosen Chosen => new() { Policies = [PosixVfs.Block("sd0")] };
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024) };
 }

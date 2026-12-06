@@ -4,6 +4,7 @@
 #:project ../Hosting/CSConfig.Hosting.csproj
 #:project ../Hosts/NuttX/CSConfig.NuttX.csproj
 #:property PublishAot=false
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using CSConfig.Hardware;
 using CSConfig.NuttX;
@@ -324,55 +325,74 @@ sealed class FakeSdramNode(string name, uint busWidthBits, ulong clockHz)
     public void Validate(ValidationContext ctx) { }
 }
 
-sealed class FakePwmChannelNode(string name) : PwmChannelNodeBase(name, null, PwmFamily.FreqHz(20_000))
+sealed record FakePwmChannelNode : PwmChannelNodeBase
 {
     public static readonly DriverRef PwmDriver = new(
         "fake_pwm_driver", "test,fake-pwm", "<stdint.h>", "FAKE_PWM", PwmFamily.Ref,
         ConfigSchema: new CStruct(new CType("fake_pwm_driver_config_t", "<stdint.h>"), [new CField("ch", new CInt(3u, CIntKind.U32))]));
 
+    public FakePwmChannelNode(string name) : base(name) { }
+
+    public override ulong InitialPeriodNs => PwmFamily.FreqHz(20_000);
+    public override PwmPeriodPolicy PeriodPolicy => PwmPeriodPolicy.Fixed;
     public override DriverRef Driver => PwmDriver;
     public override IEnumerable<ResourceUse> Resources => [];
     public override CValue HwConfig => new CStruct(PwmDriver.ConfigType, [new CField("ch", new CInt(3u, CIntKind.U32))]);
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
 
-sealed class FakeGpioPinNode(string name) : GpioNodeBase(name, GpioDirection.Output, activeLow: true)
+sealed record FakeGpioPinNode : GpioNodeBase
 {
     public static readonly DriverRef GpioDriver = new(
         "fake_gpio_driver", "test,fake-gpio", "<stdint.h>", "FAKE_GPIO", GpioFamily.Ref,
         ConfigSchema: new CStruct(new CType("fake_gpio_driver_config_t", "<stdint.h>"), [new CField("pin", new CInt(5u, CIntKind.U32))]));
 
+    public FakeGpioPinNode(string name) : base(name) { }
+
+    public override GpioDirection Direction => GpioDirection.Output;
+    public override GpioDrive Drive => GpioDrive.PushPull;
+    public override GpioPull Pull => GpioPull.None;
+    public override GpioLevel InitialLevel => GpioLevel.Inactive;
+    public override bool ActiveLow => true;
+    public override bool EnableIrq => false;
+    public override uint DebounceMs => 0u;
     public override DriverRef Driver => GpioDriver;
     public override IEnumerable<ResourceUse> Resources => [];
     public override CValue HwConfig => new CStruct(GpioDriver.ConfigType, [new CField("pin", new CInt(5u, CIntKind.U32))]);
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
 
-sealed class FakeLtdcNode(
-    string name,
-    RgbPanel panel,
-    DisplayBacklight backlight,
-    IGpioNode? resetGpio = null)
-    : DisplayNodeBase(
-        name: name,
-        parent: null,
-        width: panel.Width,
-        height: panel.Height,
-        pixelClockHz: panel.PclkTypHz,
-        defaultFormat: panel.DefaultFormat,
-        usesHardwareScanout: true,
-        backlight: backlight,
-        resetGpio: resetGpio,
-        resetPulseMs: panel.ResetPulseMs,
-        resetSettleMs: panel.ResetSettleMs,
-        powerOnBlankFrames: panel.PowerOnBlankFrames)
+sealed record FakeLtdcNode : DisplayNodeBase
 {
     public static readonly DriverRef LtdcDriver = new(
         "fake_ltdc_driver", "test,fake-ltdc", "<stdint.h>", "FAKE_LTDC", DisplayFamily.Ref,
         ConfigSchema: new CStruct(new CType("fake_ltdc_driver_config_t", "<stdint.h>"), [new CField("width", new CInt(1024u, CIntKind.U16))]));
 
-    public RgbPanel Panel { get; } = panel;
+    public FakeLtdcNode(
+        string name,
+        RgbPanel panel,
+        DisplayBacklight backlight,
+        IGpioNode? resetPin = null)
+        : base(name)
+    {
+        Panel = panel;
+        Width = panel.Width;
+        Height = panel.Height;
+        PixelClockHz = panel.PclkTypHz;
+        DefaultFormat = panel.DefaultFormat;
+        UsesHardwareScanout = true;
+        Backlight = backlight;
+        ResetPin = resetPin;
+        ResetPulseMs = panel.ResetPulseMs;
+        ResetSettleMs = panel.ResetSettleMs;
+        PowerOnBlankFrames = panel.PowerOnBlankFrames;
+    }
+
+    public RgbPanel Panel { get; init; }
     public override DriverRef Driver => LtdcDriver;
     public override IEnumerable<ResourceUse> Resources => [];
     public override CValue HwConfig => new CStruct(LtdcDriver.ConfigType, [new CField("width", new CInt(Panel.Width, CIntKind.U16))]);
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
     public override void Validate(ValidationContext ctx)
     {
         base.Validate(ctx);
@@ -380,23 +400,25 @@ sealed class FakeLtdcNode(
     }
 }
 
-sealed class FakeSpiLcdNode(string name)
-    : DisplayNodeBase(
-        name: name,
-        parent: null,
-        width: 128,
-        height: 64,
-        pixelClockHz: 0u,
-        defaultFormat: DisplayPixelFormat.Rgb565,
-        usesHardwareScanout: false)
+sealed record FakeSpiLcdNode : DisplayNodeBase
 {
     public static readonly DriverRef SpiLcdDriver = new(
         "fake_spilcd_driver", "test,fake-spilcd", "<stdint.h>", "FAKE_SPILCD", DisplayFamily.Ref,
         ConfigSchema: new CStruct(new CType("fake_spilcd_driver_config_t", "<stdint.h>"), [new CField("width", new CInt(128u, CIntKind.U16))]));
 
+    public FakeSpiLcdNode(string name) : base(name)
+    {
+        Width = 128;
+        Height = 64;
+        PixelClockHz = 0u;
+        DefaultFormat = DisplayPixelFormat.Rgb565;
+        UsesHardwareScanout = false;
+    }
+
     public override DriverRef Driver => SpiLcdDriver;
     public override IEnumerable<ResourceUse> Resources => [];
     public override CValue HwConfig => new CStruct(SpiLcdDriver.ConfigType, [new CField("width", new CInt(Width, CIntKind.U16))]);
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
 
 static class TestPanels
@@ -488,7 +510,7 @@ sealed class DisplayMainBoard(uint sdramWidthBits, ulong sdramClockHz, RgbPanel 
         }
     }
 
-    public override Aliases Aliases => new() { ["display"] = "lcd0" };
+    public override Aliases Aliases => [Alias.Required("display", "lcd0")];
 
     public override FirmwareDecl Firmware => new()
     {
@@ -506,7 +528,7 @@ sealed class DisplayDerivedBoardWithReset : DerivedBoard<DisplayMainBoard>
             var sdram = new FakeSdramNode("sdram0", 32u, 100_000_000UL);
             var bl = new FakePwmChannelNode("bl0");
             var rst = new FakeGpioPinNode("lcd_rst");
-            var lcd = new FakeLtdcNode("lcd0", TestPanels.Panel480x272, DisplayBacklight.Pwm(bl), resetGpio: rst);
+            var lcd = new FakeLtdcNode("lcd0", TestPanels.Panel480x272, DisplayBacklight.Pwm(bl), resetPin: rst);
             yield return sdram;
             yield return bl;
             yield return rst;

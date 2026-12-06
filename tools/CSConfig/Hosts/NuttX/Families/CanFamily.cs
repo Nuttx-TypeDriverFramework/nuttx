@@ -18,15 +18,81 @@ public enum CanTxMode : uint
     PriorityQueue = 1
 }
 
+public abstract record CanBitRate
+{
+    private CanBitRate(
+        uint nominalBps,
+        uint dataBps,
+        uint nominalSamplePointPermille,
+        uint dataSamplePointPermille,
+        byte maxPayloadBytes,
+        bool fdEnabled,
+        bool brsEnabled)
+    {
+        NominalBps = nominalBps;
+        DataBps = dataBps;
+        NominalSamplePointPermille = nominalSamplePointPermille;
+        DataSamplePointPermille = dataSamplePointPermille;
+        MaxPayloadBytes = maxPayloadBytes;
+        FdEnabled = fdEnabled;
+        BrsEnabled = brsEnabled;
+    }
+
+    public uint NominalBps { get; }
+    public uint DataBps { get; }
+    public uint NominalSamplePointPermille { get; }
+    public uint DataSamplePointPermille { get; }
+    public byte MaxPayloadBytes { get; }
+    public bool FdEnabled { get; }
+    public bool BrsEnabled { get; }
+
+    public sealed record ClassicRate : CanBitRate
+    {
+        public ClassicRate(uint nominalBps, uint samplePointPermille = 800)
+            : base(nominalBps, nominalBps, samplePointPermille, 750, 8, fdEnabled: false, brsEnabled: false) { }
+    }
+
+    public sealed record FdRate : CanBitRate
+    {
+        public FdRate(uint nominalBps, byte maxPayloadBytes = 64, uint samplePointPermille = 800)
+            : base(nominalBps, nominalBps, samplePointPermille, 750, maxPayloadBytes, fdEnabled: true, brsEnabled: false) { }
+    }
+
+    public sealed record FdBrsRate : CanBitRate
+    {
+        public FdBrsRate(
+            uint nominalBps,
+            uint dataBps,
+            byte maxPayloadBytes = 64,
+            uint nominalSamplePointPermille = 800,
+            uint dataSamplePointPermille = 750)
+            : base(nominalBps, dataBps, nominalSamplePointPermille, dataSamplePointPermille, maxPayloadBytes, fdEnabled: true, brsEnabled: true) { }
+    }
+
+    public static CanBitRate Classic(uint bps, uint samplePointPermille = 800) =>
+        new ClassicRate(bps, samplePointPermille);
+
+    public static CanBitRate Fd(uint nominalBps, byte maxPayloadBytes = 64, uint samplePointPermille = 800) =>
+        new FdRate(nominalBps, maxPayloadBytes, samplePointPermille);
+
+    public static CanBitRate FdBrs(
+        uint nominalBps,
+        uint dataBps,
+        byte maxPayloadBytes = 64,
+        uint nominalSamplePointPermille = 800,
+        uint dataSamplePointPermille = 750) =>
+        new FdBrsRate(nominalBps, dataBps, maxPayloadBytes, nominalSamplePointPermille, dataSamplePointPermille);
+}
+
 public interface ICanBusNode : IDeviceNode
 {
     uint NominalBps { get; }
     uint DataBps { get; }
-    ushort StdFilterCapacity { get; }
-    ushort ExtFilterCapacity { get; }
+    ushort StdFilters { get; }
+    ushort ExtFilters { get; }
     ushort SwRxRingFrames { get; }
     byte MaxPayloadBytes { get; }
-    CanMode InitialMode { get; }
+    CanMode Mode { get; }
     CanTxMode TxMode { get; }
     bool FdEnabled { get; }
     bool BrsEnabled { get; }
@@ -102,12 +168,12 @@ public sealed class CanFamily : IFamilyPackage
 
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"{rate} ({can.MaxPayloadBytes}B), {can.InitialMode}, {can.Transport}, sw_rx={can.SwRxRingFrames}");
+            $"{rate} ({can.MaxPayloadBytes}B), {can.Mode}, {can.Transport}, sw_rx={can.SwRxRingFrames}");
     }
 
     public static DriverSupport Support(
         DriverRef driver,
-        int maxDevices = 1,
+        uint maxDevices = 1,
         uint? swRxRingFrames = null,
         TransportMode transport = TransportMode.Irq,
         [CallerFilePath] string file = "",
@@ -121,18 +187,18 @@ public sealed class CanFamily : IFamilyPackage
                 nameof(driver));
         }
 
-        if (maxDevices <= 0)
+        if (maxDevices == 0u)
         {
             throw new ArgumentOutOfRangeException(
                 nameof(maxDevices),
                 "CAN DriverSupport maxDevices must be greater than 0.");
         }
 
-        uint effectiveFrames = swRxRingFrames ?? checked((uint)maxDevices * DefaultSwRxRingFrames);
+        uint effectiveFrames = swRxRingFrames ?? checked(maxDevices * DefaultSwRxRingFrames);
         uint effectiveRingBytes = checked(effectiveFrames * FrameBytes);
         return new DriverSupport(
             driver,
-            (uint)maxDevices,
+            maxDevices,
             new Dictionary<string, uint>(StringComparer.Ordinal) { [RxRingBytesBudgetKey] = effectiveRingBytes },
             transport == TransportMode.Dma ? ["OS_DMA"] : null,
             new SourceRef(file, member),
@@ -399,66 +465,34 @@ public sealed class CanFamily : IFamilyPackage
     }
 }
 
-public abstract class CanBusNodeBase : ICanBusNode, IDmaTransportNode
+public abstract record CanBusNodeBase : DeviceNode, ICanBusNode, IBindableDeviceNode, IDmaTransportNode
 {
     private StorageRequest? rxRingStorage;
 
     protected CanBusNodeBase(
         string name,
-        uint nominalBps,
-        uint dataBps,
-        ushort stdFilterCapacity,
-        ushort extFilterCapacity,
-        ushort swRxRingFrames,
-        byte maxPayloadBytes,
-        CanMode initialMode,
-        CanTxMode txMode,
-        bool fdEnabled,
-        bool brsEnabled,
-        TransportMode transport = TransportMode.Irq,
         SourceRef? source = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
+        : base(name, callerFile, callerMember, source)
     {
-        Name = name;
-        NominalBps = nominalBps;
-        DataBps = dataBps;
-        StdFilterCapacity = stdFilterCapacity;
-        ExtFilterCapacity = extFilterCapacity;
-        SwRxRingFrames = swRxRingFrames;
-        MaxPayloadBytes = maxPayloadBytes;
-        InitialMode = initialMode;
-        TxMode = txMode;
-        FdEnabled = fdEnabled;
-        BrsEnabled = brsEnabled;
-        Transport = transport;
-        Source = source ?? new SourceRef(
-            string.IsNullOrWhiteSpace(callerFile) ? "board.cs" : callerFile,
-            string.IsNullOrWhiteSpace(callerMember) ? name : callerMember);
     }
 
-    public string Name { get; }
-    public virtual IDeviceNode? Parent => null;
-    public FamilyRef Family => CanFamily.Ref;
-    public abstract DriverRef Driver { get; }
-    public SourceRef Source { get; }
-    public virtual InitLevel Level => InitLevel.Bus;
-    public abstract IEnumerable<ResourceUse> Resources { get; }
-    public abstract CValue HwConfig { get; }
-    public virtual IEnumerable<StorageRequest> Storage =>
+    public override FamilyRef Family => CanFamily.Ref;
+    public override IEnumerable<StorageRequest> Storage =>
         RxRingStorage is { } s ? [s] : [];
 
-    public uint NominalBps { get; }
-    public uint DataBps { get; }
-    public ushort StdFilterCapacity { get; }
-    public ushort ExtFilterCapacity { get; }
-    public ushort SwRxRingFrames { get; }
-    public byte MaxPayloadBytes { get; }
-    public CanMode InitialMode { get; }
-    public CanTxMode TxMode { get; }
-    public bool FdEnabled { get; }
-    public bool BrsEnabled { get; }
-    public TransportMode Transport { get; }
+    public abstract uint NominalBps { get; }
+    public abstract uint DataBps { get; }
+    public ushort StdFilters { get; init; } = 32;
+    public ushort ExtFilters { get; init; } = 16;
+    public ushort SwRxRingFrames { get; init; } = CanFamily.DefaultSwRxRingFrames;
+    public abstract byte MaxPayloadBytes { get; }
+    public CanMode Mode { get; init; } = CanMode.Normal;
+    public CanTxMode TxMode { get; init; } = CanTxMode.Fifo;
+    public abstract bool FdEnabled { get; }
+    public abstract bool BrsEnabled { get; }
+    public abstract TransportMode Transport { get; }
 
     public bool UsesDmaTransport => Transport == TransportMode.Dma;
 
@@ -467,26 +501,36 @@ public abstract class CanBusNodeBase : ICanBusNode, IDmaTransportNode
     public uint EffectiveRxRingBytes =>
         checked((uint)SwRxRingFrames * CanFamily.FrameBytes);
 
-    protected StorageRequest? RxRingStorage =>
-        EffectiveRxRingBytes > 0u
-            ? (rxRingStorage ??= new StorageRequest($"{Name}_rx_ring", EffectiveRxRingBytes, CanFamily.FrameAlign, RxRingMemoryDomain))
-            : null;
+    protected StorageRequest? RxRingStorage
+    {
+        get
+        {
+            uint bytes = EffectiveRxRingBytes;
+            if (bytes == 0u)
+                return null;
+            return StorageRequest.GetOrRebuild(ref rxRingStorage, $"{Name}_rx_ring", bytes, CanFamily.FrameAlign, RxRingMemoryDomain);
+        }
+    }
 
-    public CValue FamilyConfig => new CStruct(
+    public virtual IDeviceNode Bind(NodeBindContext ctx) => this with { };
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
+
+    public override CValue FamilyConfig => new CStruct(
         CanFamily.Ref.FamilyConfigType,
         [
             new CField("nominal_bps", new CInt(NominalBps, CIntKind.U32)),
             new CField("data_bps", new CInt(DataBps, CIntKind.U32)),
-            new CField("std_filter_capacity", new CInt(StdFilterCapacity, CIntKind.U16)),
-            new CField("ext_filter_capacity", new CInt(ExtFilterCapacity, CIntKind.U16)),
+            new CField("std_filter_capacity", new CInt(StdFilters, CIntKind.U16)),
+            new CField("ext_filter_capacity", new CInt(ExtFilters, CIntKind.U16)),
             new CField("sw_rx_ring_frames", new CInt(SwRxRingFrames, CIntKind.U16)),
             new CField("max_payload_bytes", new CInt(MaxPayloadBytes, CIntKind.U8)),
-            new CField("initial_mode", CanFamily.MapCanMode(InitialMode)),
+            new CField("initial_mode", CanFamily.MapCanMode(Mode)),
             new CField("fd_enabled", new CBool(FdEnabled)),
             new CField("brs_enabled", new CBool(BrsEnabled))
         ]);
 
-    public virtual void Validate(ValidationContext ctx)
+    public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
 
@@ -547,10 +591,10 @@ public abstract class CanBusNodeBase : ICanBusNode, IDmaTransportNode
                 $"CAN '{Name}' swRxRingFrames ({SwRxRingFrames}) must be >= 2.");
         }
 
-        if (!Enum.IsDefined(InitialMode))
+        if (!Enum.IsDefined(Mode))
         {
             ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"CAN '{Name}' initialMode ({InitialMode}) is not a valid CanMode value.");
+                $"CAN '{Name}' initialMode ({Mode}) is not a valid CanMode value.");
         }
 
         if (!Enum.IsDefined(TxMode))

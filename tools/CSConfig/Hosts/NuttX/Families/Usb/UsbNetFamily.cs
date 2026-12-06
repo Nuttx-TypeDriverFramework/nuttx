@@ -90,7 +90,7 @@ public sealed class UsbNetFamily : IFamilyPackage
 
     public string? DescribeDevice(IDeviceNode node)
     {
-        if (node is UsbNetFunction net)
+        if (node is UsbNet net)
         {
             string epInfo = net.CompiledAllocation is { } a
                 ? $"IF {a.FirstInterface}+{a.InterfaceCount - 1}, Int EP{a.EpIntIn} IN, Bulk EP{a.EpBulkIn} IN / EP{a.EpBulkOut} OUT"
@@ -473,135 +473,101 @@ public sealed class UsbNetFamily : IFamilyPackage
         ((value + align - 1UL) / align) * align;
 }
 
-public sealed class UsbNetFunction : IUsbNetFunctionNode
+public sealed record UsbNet : DeviceNode, IUsbNetFunctionNode, IBindableDeviceNode
 {
-    private readonly StorageRequest ntbRxStorage;
-    private readonly StorageRequest ntbTxStorage;
-    private readonly StorageRequest notifyStorage;
+    private StorageRequest? ntbRxStorage;
+    private StorageRequest? ntbTxStorage;
+    private StorageRequest? notifyStorage;
 
-    private UsbNetFunction(
+    public UsbNet(
         string name,
-        IDeviceNode parent,
-        string interfaceName,
-        string macAddress,
-        uint ntbInMaxBytes,
-        uint ntbOutMaxBytes,
-        string netifPrefix,
-        byte? intInEp,
-        byte? bulkInEp,
-        byte? bulkOutEp,
-        CompiledUsbFunctionAllocation? compiledAllocation,
-        SourceRef source)
-    {
-        Name = name;
-        Parent = parent;
-        InterfaceName = interfaceName;
-        MacAddress = macAddress;
-        NtbInMaxBytes = ntbInMaxBytes;
-        NtbOutMaxBytes = ntbOutMaxBytes;
-        NetifPrefix = netifPrefix;
-        ManualIntInEp = intInEp;
-        ManualBulkInEp = bulkInEp;
-        ManualBulkOutEp = bulkOutEp;
-        CompiledAllocation = compiledAllocation;
-        Source = source;
-
-        uint cacheLine = ResolveCacheLineBytes(parent);
-        uint maxMps = ResolveMaxMps(parent, compiledAllocation);
-        uint alignUnit = Math.Max(maxMps, cacheLine);
-        NtbRxBytes = ntbOutMaxBytes >= UsbNetFamily.MinNtbBytes && ntbOutMaxBytes <= UsbNetFamily.MaxNtbBytes
-            ? UsbNetFamily.AlignUpU32(ntbOutMaxBytes, alignUnit)
-            : UsbNetFamily.DefaultNtbOutMaxBytes;
-        NtbTxBytes = ntbInMaxBytes >= UsbNetFamily.MinNtbBytes && ntbInMaxBytes <= UsbNetFamily.MaxNtbBytes
-            ? UsbNetFamily.AlignUpU32(ntbInMaxBytes, alignUnit)
-            : UsbNetFamily.DefaultNtbInMaxBytes;
-        NotifyBufBytes = UsbNetFamily.ComputeNotifyBufBytes(cacheLine);
-
-        ntbRxStorage = new StorageRequest($"{name}_ntb_rx_buf", NtbRxBytes, cacheLine);
-        ntbTxStorage = new StorageRequest($"{name}_ntb_tx_buf", NtbTxBytes, cacheLine);
-        notifyStorage = new StorageRequest($"{name}_notify_buf", NotifyBufBytes, cacheLine);
-    }
-
-    private static uint ResolveCacheLineBytes(IDeviceNode parent) =>
-        parent is IUsbDeviceNode usb
-            ? usb.CacheLineBytes
-            : FamilyDmaValidation.ResolveDcacheLineBytes(null);
-
-    public static UsbNetFunction CreateNcm(
-        string name,
-        IUsbDeviceNode parent,
-        string interfaceName = "USB Ethernet (NCM)",
-        string macAddress = "02:49:43:53:72:30",
-        uint ntbInMaxBytes = UsbNetFamily.DefaultNtbInMaxBytes,
-        uint ntbOutMaxBytes = UsbNetFamily.DefaultNtbOutMaxBytes,
-        string netifPrefix = "usb",
-        byte? intInEp = null,
-        byte? bulkInEp = null,
-        byte? bulkOutEp = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
+        : base(name, callerFile, callerMember)
     {
-        ArgumentNullException.ThrowIfNull(parent);
-        return new UsbNetFunction(
-            name,
-            parent,
-            interfaceName ?? string.Empty,
-            macAddress ?? string.Empty,
-            ntbInMaxBytes,
-            ntbOutMaxBytes,
-            netifPrefix ?? string.Empty,
-            intInEp,
-            bulkInEp,
-            bulkOutEp,
-            compiledAllocation: null,
-            new SourceRef(callerFile, callerMember));
     }
 
-    public string Name { get; }
-    public IDeviceNode Parent { get; }
-    public FamilyRef Family => UsbNetFamily.Ref;
-    public DriverRef Driver => UsbNetFamily.BuiltInDriver;
-    public SourceRef Source { get; }
-    public InitLevel Level => InitLevel.External;
-    public IEnumerable<ResourceUse> Resources => [];
-    public IEnumerable<StorageRequest> Storage => [ntbRxStorage, ntbTxStorage, notifyStorage];
-    public CValue HwConfig => UsbNetFamily.DriverConfigValue;
+    public IUsbDeviceNode? Parent { get; init; }
+    protected override IDeviceNode? ParentNode => Parent;
+    public override FamilyRef Family => UsbNetFamily.Ref;
+    public override DriverRef Driver => UsbNetFamily.BuiltInDriver;
+    public override InitLevel Level => InitLevel.External;
+    public override IEnumerable<ResourceUse> Resources => [];
+    public override CValue HwConfig => UsbNetFamily.DriverConfigValue;
 
     public UsbFunctionKind FunctionKind => UsbFunctionKind.CdcNcm;
-    public string InterfaceName { get; }
-    public string MacAddress { get; }
+    public string InterfaceName { get; init; } = "USB Ethernet (NCM)";
+    public string MacAddress { get; init; } = "02:00:00:00:00:01";
     public ushort MaxSegmentSize => UsbNetFamily.DefaultMaxSegmentSize;
-    public string NetifPrefix { get; }
-    public uint NtbInMaxBytes { get; }
-    public uint NtbOutMaxBytes { get; }
-    public uint NtbRxBytes { get; }
-    public uint NtbTxBytes { get; }
-    public uint NotifyBufBytes { get; }
-    public byte? ManualIntInEp { get; }
-    public byte? ManualBulkInEp { get; }
-    public byte? ManualBulkOutEp { get; }
-    public CompiledUsbFunctionAllocation? CompiledAllocation { get; }
+    public string NetifPrefix { get; init; } = "usb";
+    public uint NtbInMaxBytes { get; init; } = UsbNetFamily.DefaultNtbInMaxBytes;
+    public uint NtbOutMaxBytes { get; init; } = UsbNetFamily.DefaultNtbOutMaxBytes;
+    public byte? ManualIntInEp { get; init; }
+    public byte? ManualBulkInEp { get; init; }
+    public byte? ManualBulkOutEp { get; init; }
+    public CompiledUsbFunctionAllocation? CompiledAllocation { get; init; }
 
-    public IUsbFunctionNode WithCompiledAllocation(IDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation)
+    public uint NtbRxBytes
+    {
+        get
+        {
+            uint alignUnit = Math.Max(ResolveMaxMps(Parent, CompiledAllocation), ResolveCacheLineBytes(Parent));
+            return NtbOutMaxBytes >= UsbNetFamily.MinNtbBytes && NtbOutMaxBytes <= UsbNetFamily.MaxNtbBytes
+                ? UsbNetFamily.AlignUpU32(NtbOutMaxBytes, alignUnit)
+                : UsbNetFamily.DefaultNtbOutMaxBytes;
+        }
+    }
+
+    public uint NtbTxBytes
+    {
+        get
+        {
+            uint alignUnit = Math.Max(ResolveMaxMps(Parent, CompiledAllocation), ResolveCacheLineBytes(Parent));
+            return NtbInMaxBytes >= UsbNetFamily.MinNtbBytes && NtbInMaxBytes <= UsbNetFamily.MaxNtbBytes
+                ? UsbNetFamily.AlignUpU32(NtbInMaxBytes, alignUnit)
+                : UsbNetFamily.DefaultNtbInMaxBytes;
+        }
+    }
+
+    public uint NotifyBufBytes => UsbNetFamily.ComputeNotifyBufBytes(ResolveCacheLineBytes(Parent));
+
+    private StorageRequest NtbRxStorage =>
+        StorageRequest.GetOrRebuild(ref ntbRxStorage, $"{Name}_ntb_rx_buf", NtbRxBytes, ResolveCacheLineBytes(Parent));
+
+    private StorageRequest NtbTxStorage =>
+        StorageRequest.GetOrRebuild(ref ntbTxStorage, $"{Name}_ntb_tx_buf", NtbTxBytes, ResolveCacheLineBytes(Parent));
+
+    private StorageRequest NotifyStorage =>
+        StorageRequest.GetOrRebuild(ref notifyStorage, $"{Name}_notify_buf", NotifyBufBytes, ResolveCacheLineBytes(Parent));
+
+    public override IEnumerable<StorageRequest> Storage => [NtbRxStorage, NtbTxStorage, NotifyStorage];
+
+    public IUsbFunctionNode WithCompiledAllocation(IUsbDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation)
     {
         ArgumentNullException.ThrowIfNull(compiledParent);
         ArgumentNullException.ThrowIfNull(allocation);
-        return new UsbNetFunction(
-            Name,
-            compiledParent,
-            InterfaceName,
-            MacAddress,
-            NtbInMaxBytes,
-            NtbOutMaxBytes,
-            NetifPrefix,
-            ManualIntInEp,
-            ManualBulkInEp,
-            ManualBulkOutEp,
-            allocation,
-            Source);
+        return this with { Parent = compiledParent, CompiledAllocation = allocation };
     }
 
-    public CValue FamilyConfig
+    public IDeviceNode Bind(NodeBindContext ctx)
+    {
+        IDeviceNode? effectiveParent = ctx.AssignedParent ?? ctx.ResolveOrNull(Parent);
+        if (ctx.IsRemapOnly)
+            return this with { Parent = effectiveParent as IUsbDeviceNode ?? Parent };
+
+        if (effectiveParent is not IUsbDeviceNode usbParent)
+        {
+            ctx.Error(Source, "OSCFG_TOPOLOGY",
+                $"USB NET function '{Name}' parent must be an IUsbDeviceNode.");
+            return this with { Parent = null, CompiledAllocation = null };
+        }
+
+        return this with { Parent = usbParent, CompiledAllocation = null };
+    }
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
+
+    public override CValue FamilyConfig
     {
         get
         {
@@ -613,13 +579,13 @@ public sealed class UsbNetFunction : IUsbNetFunctionNode
             return new CStruct(
                 UsbNetFamily.Ref.FamilyConfigType,
                 [
-                    new CField("netif_prefix", new CStr(NetifPrefix)),
+                    new CField("netif_prefix", new CStr(NetifPrefix ?? string.Empty)),
                     new CField("mac", new CBytes(macBytes, MaxBytes: UsbNetFamily.MacBytesLength)),
-                    new CField("ntb_rx_buf", new CRefStorage(ntbRxStorage)),
+                    new CField("ntb_rx_buf", new CRefStorage(NtbRxStorage)),
                     new CField("ntb_rx_bytes", new CInt(NtbRxBytes, CIntKind.U32)),
-                    new CField("ntb_tx_buf", new CRefStorage(ntbTxStorage)),
+                    new CField("ntb_tx_buf", new CRefStorage(NtbTxStorage)),
                     new CField("ntb_tx_bytes", new CInt(NtbTxBytes, CIntKind.U32)),
-                    new CField("notify_buf", new CRefStorage(notifyStorage)),
+                    new CField("notify_buf", new CRefStorage(NotifyStorage)),
                     new CField("notify_buf_bytes", new CInt(NotifyBufBytes, CIntKind.U32)),
                     new CField("ntb_in_max_bytes", new CInt(NtbInMaxBytes, CIntKind.U32)),
                     new CField("ntb_out_max_bytes", new CInt(NtbOutMaxBytes, CIntKind.U32)),
@@ -634,13 +600,13 @@ public sealed class UsbNetFunction : IUsbNetFunctionNode
         }
     }
 
-    public void Validate(ValidationContext ctx)
+    public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
 
         FamilyDmaValidation.ValidateStandaloneDeviceName(ctx, Source, Name);
 
-        if (Parent is not IUsbDeviceNode)
+        if (Parent is null)
         {
             ctx.Error(Source, "OSCFG_TOPOLOGY",
                 $"USB NET function '{Name}' parent must be an IUsbDeviceNode.");
@@ -677,12 +643,17 @@ public sealed class UsbNetFunction : IUsbNetFunctionNode
         }
     }
 
-    private static uint ResolveMaxMps(IDeviceNode parent, CompiledUsbFunctionAllocation? alloc)
+    private static uint ResolveCacheLineBytes(IUsbDeviceNode? parent) =>
+        parent is not null
+            ? parent.CacheLineBytes
+            : FamilyDmaValidation.ResolveDcacheLineBytes(null);
+
+    private static uint ResolveMaxMps(IUsbDeviceNode? parent, CompiledUsbFunctionAllocation? alloc)
     {
         if (alloc is not null)
             return Math.Max((uint)alloc.HsMps, (uint)alloc.FsMps);
 
-        return parent is IUsbDeviceNode usb && usb.Phy == UsbPhyKind.ExternalUlpiHs
+        return parent is not null && parent.Phy == UsbPhyKind.ExternalUlpiHs
             ? UsbDescriptorLimits.HsMaxPacketSize
             : UsbDescriptorLimits.FsMaxPacketSize;
     }

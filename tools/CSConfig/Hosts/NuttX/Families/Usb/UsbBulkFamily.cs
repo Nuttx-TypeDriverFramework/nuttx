@@ -73,7 +73,7 @@ public sealed class UsbBulkFamily : IFamilyPackage
 
     public string? DescribeDevice(IDeviceNode node)
     {
-        if (node is UsbBulkFunction bulk)
+        if (node is UsbBulk bulk)
         {
             string epInfo = bulk.CompiledAllocation is { } a
                 ? $"IF {a.FirstInterface}, Bulk EP{a.EpBulkIn} IN / EP{a.EpBulkOut} OUT"
@@ -459,103 +459,71 @@ public sealed class UsbBulkFamily : IFamilyPackage
         ((value + align - 1UL) / align) * align;
 }
 
-public sealed class UsbBulkFunction : IUsbBulkFunctionNode
+public sealed record UsbBulk : DeviceNode, IUsbBulkFunctionNode, IBindableDeviceNode
 {
-    private readonly StorageRequest rxBufStorage;
-    private readonly StorageRequest txBufStorage;
+    private StorageRequest? rxBufStorage;
+    private StorageRequest? txBufStorage;
 
-    private UsbBulkFunction(
+    public UsbBulk(
         string name,
-        IDeviceNode parent,
-        string interfaceName,
-        string? winUsbInterfaceGuid,
-        uint rxBufBytes,
-        uint txBufBytes,
-        byte? bulkInEp,
-        byte? bulkOutEp,
-        CompiledUsbFunctionAllocation? compiledAllocation,
-        SourceRef source)
-    {
-        Name = name;
-        Parent = parent;
-        InterfaceName = interfaceName;
-        WinUsbInterfaceGuid = winUsbInterfaceGuid;
-        RxBufBytes = rxBufBytes;
-        TxBufBytes = txBufBytes;
-        ManualBulkInEp = bulkInEp;
-        ManualBulkOutEp = bulkOutEp;
-        CompiledAllocation = compiledAllocation;
-        Source = source;
-
-        uint cacheLine = ResolveCacheLineBytes(parent);
-        rxBufStorage = new StorageRequest($"{name}_rx_buf", rxBufBytes, cacheLine);
-        txBufStorage = new StorageRequest($"{name}_tx_buf", txBufBytes, cacheLine);
-    }
-
-    public static UsbBulkFunction Create(
-        string name,
-        IUsbDeviceNode parent,
-        string interfaceName = "USB Vendor Bulk",
-        string? winUsbInterfaceGuid = null,
-        uint rxBufBytes = UsbBulkFamily.DefaultRxBufBytes,
-        uint txBufBytes = UsbBulkFamily.DefaultTxBufBytes,
-        byte? bulkInEp = null,
-        byte? bulkOutEp = null,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
+        : base(name, callerFile, callerMember)
     {
-        ArgumentNullException.ThrowIfNull(parent);
-        return new UsbBulkFunction(
-            name,
-            parent,
-            interfaceName ?? string.Empty,
-            winUsbInterfaceGuid,
-            rxBufBytes,
-            txBufBytes,
-            bulkInEp,
-            bulkOutEp,
-            compiledAllocation: null,
-            new SourceRef(callerFile, callerMember));
     }
 
-    public string Name { get; }
-    public IDeviceNode Parent { get; }
-    public FamilyRef Family => UsbBulkFamily.Ref;
-    public DriverRef Driver => UsbBulkFamily.BuiltInDriver;
-    public SourceRef Source { get; }
-    public InitLevel Level => InitLevel.External;
-    public IEnumerable<ResourceUse> Resources => [];
-    public IEnumerable<StorageRequest> Storage => [rxBufStorage, txBufStorage];
-    public CValue HwConfig => UsbBulkFamily.DriverConfigValue;
+    public IUsbDeviceNode? Parent { get; init; }
+    protected override IDeviceNode? ParentNode => Parent;
+    public override FamilyRef Family => UsbBulkFamily.Ref;
+    public override DriverRef Driver => UsbBulkFamily.BuiltInDriver;
+    public override InitLevel Level => InitLevel.External;
+    public override IEnumerable<ResourceUse> Resources => [];
+    public override CValue HwConfig => UsbBulkFamily.DriverConfigValue;
 
     public UsbFunctionKind FunctionKind => UsbFunctionKind.VendorBulk;
-    public string InterfaceName { get; }
-    public string? WinUsbInterfaceGuid { get; }
-    public uint RxBufBytes { get; }
-    public uint TxBufBytes { get; }
+    public string InterfaceName { get; init; } = "USB Vendor Bulk";
+    public string? WinUsbInterfaceGuid { get; init; }
+    public uint RxBufBytes { get; init; } = UsbBulkFamily.DefaultRxBufBytes;
+    public uint TxBufBytes { get; init; } = UsbBulkFamily.DefaultTxBufBytes;
     public byte? ManualIntInEp => null;
-    public byte? ManualBulkInEp { get; }
-    public byte? ManualBulkOutEp { get; }
-    public CompiledUsbFunctionAllocation? CompiledAllocation { get; }
+    public byte? ManualBulkInEp { get; init; }
+    public byte? ManualBulkOutEp { get; init; }
+    public CompiledUsbFunctionAllocation? CompiledAllocation { get; init; }
 
-    public IUsbFunctionNode WithCompiledAllocation(IDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation)
+    private StorageRequest RxBufStorage =>
+        StorageRequest.GetOrRebuild(ref rxBufStorage, $"{Name}_rx_buf", RxBufBytes, ResolveCacheLineBytes(Parent));
+
+    private StorageRequest TxBufStorage =>
+        StorageRequest.GetOrRebuild(ref txBufStorage, $"{Name}_tx_buf", TxBufBytes, ResolveCacheLineBytes(Parent));
+
+    public override IEnumerable<StorageRequest> Storage => [RxBufStorage, TxBufStorage];
+
+    public IUsbFunctionNode WithCompiledAllocation(IUsbDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation)
     {
         ArgumentNullException.ThrowIfNull(compiledParent);
         ArgumentNullException.ThrowIfNull(allocation);
-        return new UsbBulkFunction(
-            Name,
-            compiledParent,
-            InterfaceName,
-            WinUsbInterfaceGuid,
-            RxBufBytes,
-            TxBufBytes,
-            ManualBulkInEp,
-            ManualBulkOutEp,
-            allocation,
-            Source);
+        return this with { Parent = compiledParent, CompiledAllocation = allocation };
     }
 
-    public CValue FamilyConfig
+    public IDeviceNode Bind(NodeBindContext ctx)
+    {
+        IDeviceNode? effectiveParent = ctx.AssignedParent ?? ctx.ResolveOrNull(Parent);
+        if (ctx.IsRemapOnly)
+            return this with { Parent = effectiveParent as IUsbDeviceNode ?? Parent };
+
+        if (effectiveParent is not IUsbDeviceNode usbParent)
+        {
+            ctx.Error(Source, "OSCFG_TOPOLOGY",
+                $"USB bulk function '{Name}' parent must be an IUsbDeviceNode.");
+            return this with { Parent = null, CompiledAllocation = null };
+        }
+
+        return this with { Parent = usbParent, CompiledAllocation = null };
+    }
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
+
+    public override CValue FamilyConfig
     {
         get
         {
@@ -565,9 +533,9 @@ public sealed class UsbBulkFunction : IUsbBulkFunctionNode
             return new CStruct(
                 UsbBulkFamily.Ref.FamilyConfigType,
                 [
-                    new CField("rx_buf", new CRefStorage(rxBufStorage)),
+                    new CField("rx_buf", new CRefStorage(RxBufStorage)),
                     new CField("rx_buf_bytes", new CInt(RxBufBytes, CIntKind.U32)),
-                    new CField("tx_buf", new CRefStorage(txBufStorage)),
+                    new CField("tx_buf", new CRefStorage(TxBufStorage)),
                     new CField("tx_buf_bytes", new CInt(TxBufBytes, CIntKind.U32)),
                     new CField("fs_mps", new CInt(fsMps, CIntKind.U16)),
                     new CField("hs_mps", new CInt(hsMps, CIntKind.U16)),
@@ -578,13 +546,13 @@ public sealed class UsbBulkFunction : IUsbBulkFunctionNode
         }
     }
 
-    public void Validate(ValidationContext ctx)
+    public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
 
         FamilyDmaValidation.ValidateStandaloneDeviceName(ctx, Source, Name);
 
-        if (Parent is not IUsbDeviceNode)
+        if (Parent is null)
         {
             ctx.Error(Source, "OSCFG_TOPOLOGY",
                 $"USB bulk function '{Name}' parent must be an IUsbDeviceNode.");
@@ -615,17 +583,17 @@ public sealed class UsbBulkFunction : IUsbBulkFunctionNode
         }
     }
 
-    private static uint ResolveCacheLineBytes(IDeviceNode parent) =>
-        parent is IUsbDeviceNode usb
-            ? usb.CacheLineBytes
+    private static uint ResolveCacheLineBytes(IUsbDeviceNode? parent) =>
+        parent is not null
+            ? parent.CacheLineBytes
             : FamilyDmaValidation.ResolveDcacheLineBytes(null);
 
-    private static uint ResolveMaxMps(IDeviceNode parent, CompiledUsbFunctionAllocation? alloc)
+    private static uint ResolveMaxMps(IUsbDeviceNode? parent, CompiledUsbFunctionAllocation? alloc)
     {
         if (alloc is not null)
             return Math.Max((uint)alloc.HsMps, (uint)alloc.FsMps);
 
-        return parent is IUsbDeviceNode usb && usb.Phy == UsbPhyKind.ExternalUlpiHs
+        return parent is not null && parent.Phy == UsbPhyKind.ExternalUlpiHs
             ? UsbDescriptorLimits.HsMaxPacketSize
             : UsbDescriptorLimits.FsMaxPacketSize;
     }
