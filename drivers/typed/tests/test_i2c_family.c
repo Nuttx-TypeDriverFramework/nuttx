@@ -4,6 +4,7 @@
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 #include <Windows.h>
 
+#include <nuttx/irq.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/typed/backend/i2c.h>
 #include <nuttx/typed/backend/i2c_storage.h>
@@ -192,6 +193,8 @@ typedef struct mock_i2c_hw
   /* Fault injection */
   bool inject_error;
   bool stick_bus_on_inject;
+  bool complete_in_isr;
+  uint32_t fail_on_dma_call;
   os_result injected_res;
 
   /* Recorded steps */
@@ -488,14 +491,31 @@ static os_result mock_i2c_step_dma(os_i2c_backend *b,
       return (os_result){ OS_DMA_UNREACHABLE, OS_DOMAIN_I2C, 0u, OS_I2C_ERR_DMA };
     }
 
-  res = mock_i2c_exec_wire_locked(
-      hw,
-      step,
-      step->dir == OS_I2C_DIR_WRITE ? (const uint8_t *)safe_dma_addr : NULL,
-      step->dir == OS_I2C_DIR_READ ? (uint8_t *)safe_dma_addr : NULL);
+  if (hw->fail_on_dma_call > 0u && hw->dma_calls == hw->fail_on_dma_call)
+    {
+      res = hw->injected_res;
+    }
+  else
+    {
+      res = mock_i2c_exec_wire_locked(
+          hw,
+          step,
+          step->dir == OS_I2C_DIR_WRITE ? (const uint8_t *)safe_dma_addr : NULL,
+          step->dir == OS_I2C_DIR_READ ? (uint8_t *)safe_dma_addr : NULL);
+    }
   spin_unlock_irqrestore(&hw->lock, flags);
 
-  os_i2c_backend_step_done(hw->bus, res);
+  if (hw->complete_in_isr)
+    {
+      bool prev_isr = g_host_in_isr;
+      g_host_in_isr = true;
+      os_i2c_backend_step_done(hw->bus, res);
+      g_host_in_isr = prev_isr;
+    }
+  else
+    {
+      os_i2c_backend_step_done(hw->bus, res);
+    }
   return OS_RESULT_OK;
 }
 
@@ -1152,6 +1172,72 @@ static int test_i2c_dma_tiers_bounce_reload_and_canaries(void)
                                OS_DEADLINE_MS(100)).code == OS_PERMISSION_DENIED);
   TEST_CHECK(g_mock_i2c.log_len == 0u);
 
+  /* 6b. ISR-context multi-step bounced DMA TX & RX regression:
+   *     Every DMA step completion runs with up_interrupt_context() == true.
+   *     Verifies zero OS_INVALID_CONTEXT, exact data/canaries, zero bounce-heap
+   *     leaks, and zero active DMA mappings afterward.
+   */
+  {
+    os_dma_heap_info hinfo;
+    os_result isr_res;
+
+    g_mock_i2c.complete_in_isr = true;
+
+    /* Multi-step bounced DTCM TX (200B -> 64+64+64+8 RELOAD) in ISR context */
+    for (i = 0u; i < 200u; i++)
+      {
+        g_i2c_dtcm[i] = (uint8_t)((i * 23u + 0x3Du) & 0xFFu);
+      }
+    g_mock_i2c.log_len = 0u;
+    g_mock_i2c.captured_tx_len = 0u;
+    g_mock_i2c.dma_calls = 0u;
+    TEST_CHECK(os_i2c_write(h_sen, g_i2c_dtcm, 200u, OS_DEADLINE_MS(200)).code == OS_OK);
+    TEST_CHECK(!g_mock_i2c.saw_bad_dma_addr);
+    TEST_CHECK(g_mock_i2c.dma_calls == 4u && g_mock_i2c.log_len == 4u);
+    TEST_CHECK(g_mock_i2c.captured_tx_len == 200u);
+    TEST_CHECK(memcmp(g_mock_i2c.captured_tx, g_i2c_dtcm, 200u) == 0);
+    TEST_CHECK(os_dma_get_heap_info(0u, &hinfo, NULL, 0u).code == OS_OK && hinfo.alloc_count == 0u);
+    /* Re-applying topology succeeds only when g_active_mappings == 0 */
+    TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+
+    /* Multi-step unaligned WB RX [12..112) (head 20B bounce + 64B ZC + tail 16B bounce) in ISR */
+    memset(g_i2c_cpu_cache.wb_rx, 0xC3, 160u);
+    g_mock_i2c.log_len = 0u;
+    g_mock_i2c.dma_calls = 0u;
+    TEST_CHECK(os_i2c_write_read(h_eep, word_addr, 2u,
+                                 &g_i2c_cpu_cache.wb_rx[12], 100u,
+                                 OS_DEADLINE_MS(200)).code == OS_OK);
+    TEST_CHECK(!g_mock_i2c.saw_bad_dma_addr);
+    TEST_CHECK(g_mock_i2c.dma_calls == 3u && g_mock_i2c.log_len == 4u);
+    for (i = 0u; i < 12u; i++)
+      {
+        TEST_CHECK(g_i2c_cpu_cache.wb_rx[i] == 0xC3u);
+      }
+    for (i = 0u; i < 100u; i++)
+      {
+        TEST_CHECK(g_i2c_cpu_cache.wb_rx[12u + i] == (uint8_t)((i * 11u + 0x07u) & 0xFFu));
+      }
+    for (i = 112u; i < 160u; i++)
+      {
+        TEST_CHECK(g_i2c_cpu_cache.wb_rx[i] == 0xC3u);
+      }
+    TEST_CHECK(os_dma_get_heap_info(0u, &hinfo, NULL, 0u).code == OS_OK && hinfo.alloc_count == 0u);
+    TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+
+    /* Mid-stream bounced DMA error from ISR on step 2 -> OS_IO_ERROR, zero leaks */
+    g_mock_i2c.dma_calls = 0u;
+    g_mock_i2c.fail_on_dma_call = 2u;
+    g_mock_i2c.injected_res = (os_result){ OS_IO_ERROR, OS_DOMAIN_I2C, 0u, OS_I2C_ERR_NACK_DATA };
+    isr_res = os_i2c_write(h_sen, g_i2c_dtcm, 200u, OS_DEADLINE_MS(200));
+    TEST_CHECK(isr_res.code == OS_IO_ERROR &&
+               os_i2c_result_detail(isr_res) == OS_I2C_ERR_NACK_DATA &&
+               g_mock_i2c.dma_calls == 2u);
+    g_mock_i2c.fail_on_dma_call = 0u;
+    g_mock_i2c.complete_in_isr = false;
+    TEST_CHECK(os_dma_get_heap_info(0u, &hinfo, NULL, 0u).code == OS_OK && hinfo.alloc_count == 0u);
+    TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+  }
+
   TEST_CHECK(os_i2c_close(h_sen, OS_DEADLINE_MS(100)).code == OS_OK);
   TEST_CHECK(os_i2c_close(h_eep, OS_DEADLINE_MS(100)).code == OS_OK);
   os_i2c_family_reset();
@@ -1742,6 +1828,7 @@ static int test_i2c_dtb_boot_alias_and_path(void)
   const os_family_entry families[] =
   {
     {
+      .name = "i2c",
       .family = OS_FAMILY_I2C,
       .family_config_size = sizeof(os_i2c_family_config_t),
       .family_config_align = _Alignof(os_i2c_family_config_t),

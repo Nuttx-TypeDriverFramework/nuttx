@@ -24,15 +24,10 @@ struct os_eth_dev
   os_phy_info             phy_info;
   os_netdev_bridge        bridge;
 
-  uint16_t                slot_index;
-  uint16_t                generation;
-
   uint8_t                 mac[6];
   bool                    initialized;
   bool                    registered;
   bool                    phy_attached;
-  bool                    open;
-  bool                    closing;
   bool                    resetting;
 
   /* Dynamic link & interface state */
@@ -54,11 +49,6 @@ struct os_eth_dev
   uint32_t                rx_drops;
   uint32_t                tx_errors;
   uint32_t                link_changes;
-
-  /* Lifecycle & callback drain */
-  uint32_t                active_ops;
-  uint32_t                active_callbacks;
-  uint32_t                quiesce_waiters;
 
   os_eth_listener        *listener;
   uint32_t                listener_mask;

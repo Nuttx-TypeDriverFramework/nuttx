@@ -67,6 +67,10 @@ public sealed class UsbBulkFamily : IFamilyPackage
 
     public string? FingerprintCapTag => "usb_bulk_cap";
 
+    public string? ResetFunction => "os_usb_bulk_family_reset";
+
+    public int TeardownOrder => 42;
+
     public string? DescribeDevice(IDeviceNode node)
     {
         if (node is UsbBulkFunction bulk)

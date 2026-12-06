@@ -9,10 +9,8 @@ using CSConfig.Hardware;
 using CSConfig.NuttX;
 using CSConfig.NuttX.Families;
 
-// 1. Registry SSOT, IDs, session-parked flag, reset hook, RgbPanel presets, and DisplayBacklight union
+// 1. Registry SSOT, session-parked flag, reset hook, RgbPanel presets, and DisplayBacklight union
 {
-    Assert(DisplayFamily.FamilyId == 17u && DisplayFamily.DomainId == 19u,
-        "DisplayFamily IDs must match OS_FAMILY_DISPLAY=17 and OS_DOMAIN_DISPLAY=19.");
     Assert(NuttXFamilyRegistry.IsSupported("display") &&
            NuttXFamilyRegistry.MapCFamilyEnumMacro("display") == "OS_FAMILY_DISPLAY" &&
            NuttXFamilyRegistry.IsSessionParked("display") &&
@@ -55,8 +53,12 @@ using CSConfig.NuttX.Families;
         byte[] mainDtb = File.ReadAllBytes(Path.Combine(genDir, "board.dtb"));
         byte[] derivedDtb = File.ReadAllBytes(Path.Combine(genDir, "displayderivedboardwithreset.dtb"));
 
-        // Verify typed_firmware.c emits OS_FAMILY_DISPLAY with OS_FAMILY_FLAG_SESSION_PARKED, reset, dev_pool, and REF_NODE fields!
-        Assert(fwC.Contains("OS_FAMILY_DISPLAY", StringComparison.Ordinal) &&
+        // Verify typed_firmware.c emits .name + OS_FAMILY_DISPLAY with OS_FAMILY_FLAG_SESSION_PARKED, reset, dev_pool, REF_NODE fields,
+        // and teardown-safe ordering (GPIO -> PWM -> DISPLAY in g_os_families[] so reverse-order teardown resets DISPLAY first)!
+        Assert(fwC.Contains(".name = \"gpio\"", StringComparison.Ordinal) &&
+               fwC.Contains(".name = \"pwm\"", StringComparison.Ordinal) &&
+               fwC.Contains(".name = \"display\"", StringComparison.Ordinal) &&
+               fwC.Contains("OS_FAMILY_DISPLAY", StringComparison.Ordinal) &&
                fwC.Contains("OS_FAMILY_FLAG_SESSION_PARKED", StringComparison.Ordinal) &&
                fwC.Contains("os_display_family_reset", StringComparison.Ordinal) &&
                fwC.Contains("g_os_display_devs[1u]", StringComparison.Ordinal) &&
@@ -64,6 +66,13 @@ using CSConfig.NuttX.Families;
                fwC.Contains(".name = \"backlight_dev\"", StringComparison.Ordinal) &&
                fwC.Contains("OS_DTB_FIELD_REF_NODE", StringComparison.Ordinal),
             "typed_firmware.c missing expected OS_FAMILY_DISPLAY emission.");
+
+        int famTblStart = fwC.IndexOf("g_os_families[]", StringComparison.Ordinal);
+        int idxGpioFam = fwC.IndexOf(".name = \"gpio\"", famTblStart, StringComparison.Ordinal);
+        int idxPwmFam = fwC.IndexOf(".name = \"pwm\"", famTblStart, StringComparison.Ordinal);
+        int idxDispFam = fwC.IndexOf(".name = \"display\"", famTblStart, StringComparison.Ordinal);
+        Assert(famTblStart >= 0 && idxGpioFam > famTblStart && idxPwmFam > idxGpioFam && idxDispFam > idxPwmFam,
+            "g_os_families[] must order gpio < pwm < display so reverse-order boot.c teardown resets display before pwm/gpio.");
 
         Assert(devH.Contains("OS_ALIAS_DISPLAY", StringComparison.Ordinal) &&
                devH.Contains("os_display_alias", StringComparison.Ordinal) &&
@@ -158,6 +167,70 @@ using CSConfig.NuttX.Families;
     Assert(threwVfp, "Panel with VFP == 0 must be rejected.");
 }
 
+// 5. DAG Topological Probe Ordering for CRefNode ("z_pwm_bl0" MUST be emitted BEFORE "a_lcd0" in DTB!)
+{
+    var dagProfile = HardwareProfile.From(new ReverseAlphaBacklightBoard());
+    var orderedNames = dagProfile.MainPlatform.Devices.Select(d => d.Name).ToArray();
+    int idxBlPlatform = Array.IndexOf(orderedNames, "z_pwm_bl0");
+    int idxLcdPlatform = Array.IndexOf(orderedNames, "a_lcd0");
+    Assert(idxBlPlatform >= 0 && idxLcdPlatform > idxBlPlatform,
+        $"MainPlatform.Devices must order CRefNode target 'z_pwm_bl0' before consumer 'a_lcd0', got [{string.Join(", ", orderedNames)}].");
+
+    byte[] dtb = PlatformDtbWriter.Write(dagProfile.MainPlatform, new byte[PlatformDtbWriter.FingerprintSize]);
+    using var doc = JsonDocument.Parse(FdtDecoder.DecodeToJson(dtb));
+    var dtbDeviceNames = doc.RootElement.GetProperty("root").GetProperty("nodes")
+        .GetProperty("devices").GetProperty("nodes").EnumerateObject()
+        .Select(p => p.Name)
+        .ToArray();
+    int idxBlDtb = Array.IndexOf(dtbDeviceNames, "z_pwm_bl0");
+    int idxLcdDtb = Array.IndexOf(dtbDeviceNames, "a_lcd0");
+    Assert(idxBlDtb >= 0 && idxLcdDtb > idxBlDtb,
+        $"DTB /devices must emit 'z_pwm_bl0' BEFORE 'a_lcd0', got [{string.Join(", ", dtbDeviceNames)}].");
+}
+
+// 6. Negative DAG checks: CRefNode cycle detection & CRefNode InitLevel inversion (OSCFG_TOPOLOGY)
+{
+    bool cycleThrew = false;
+    try
+    {
+        _ = HardwareProfile.From(new CyclicCRefBoard());
+    }
+    catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_TOPOLOGY", StringComparison.Ordinal) &&
+                                          ex.Message.Contains("Cyclic", StringComparison.OrdinalIgnoreCase))
+    {
+        cycleThrew = true;
+    }
+    Assert(cycleThrew, "Cyclic CRefNode dependency must fail with OSCFG_TOPOLOGY.");
+
+    bool levelThrew = false;
+    try
+    {
+        _ = HardwareProfile.From(new InvertedInitLevelCRefBoard());
+    }
+    catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_TOPOLOGY", StringComparison.Ordinal) &&
+                                          ex.Message.Contains("cannot precede referenced device", StringComparison.Ordinal))
+    {
+        levelThrew = true;
+    }
+    Assert(levelThrew, "CRefNode targeting higher InitLevel must fail with OSCFG_TOPOLOGY.");
+}
+
+// 7. DisplayFamily.Support() must derive OS_DMA from driver.SupportsDma (unblocking non-DMA SPI LCDs)
+{
+    var nonDmaSpiLcdDriver = new DriverRef(
+        "fake_nodma_spilcd", "test,fake-nodma-spilcd", "<stdint.h>", "FAKE_NODMA_SPILCD", DisplayFamily.Ref,
+        SupportsDma: false);
+    var nonDmaSupport = DisplayFamily.Support(nonDmaSpiLcdDriver);
+    Assert(nonDmaSupport.ExtraConfigSymbols is null or { Count: 0 } &&
+           nonDmaSupport.RequestedTransports is null,
+        "DisplayFamily.Support() must not force OS_DMA when driver.SupportsDma == false.");
+
+    var dmaSupport = DisplayFamily.Support(FakeLtdcNode.LtdcDriver);
+    Assert(dmaSupport.ExtraConfigSymbols is not null &&
+           dmaSupport.ExtraConfigSymbols.Contains("OS_DMA", StringComparer.Ordinal),
+        "DisplayFamily.Support() must default to OS_DMA when driver.SupportsDma == true.");
+}
+
 Console.WriteLine("All DisplayFamilyChecks passed.");
 return 0;
 
@@ -182,7 +255,6 @@ sealed class FakeDisplayChip : IChip
         ["chip_id"] = "fake",
         ["isa"] = "thumb2",
         ["cpu_flags"] = "-mcpu=cortex-m7",
-        ["cmsis_part_define"] = "FAKE_DISPLAY_SOC",
         ["flash_bytes"] = "2097152"
     };
     public IReadOnlyList<MemoryWindow> MemoryWindows { get; } =
@@ -440,6 +512,91 @@ sealed class CustomCompileBoardDevicesBandwidthBoard : BoardDefinition
     [
         new FakeLtdcNode("lcd0", TestPanels.Panel1024x600, DisplayBacklight.None)
     ];
+    public override FirmwareDecl Firmware => new()
+    {
+        Dtb = DtbPartition.Flash(0x081E0000UL, 0x20000UL)
+    };
+}
+
+sealed class ReverseAlphaBacklightBoard : BoardDefinition
+{
+    public override IChip Chip => FakeDisplayChip.Instance;
+    public override IClockPlan Clock => new FakeClockPlan();
+    public override IEnumerable<IDeviceNode> Devices
+    {
+        get
+        {
+            var sdram = new FakeSdramNode("sdram0", 32u, 100_000_000UL);
+            var bl = new FakePwmChannelNode("z_pwm_bl0");
+            var lcd = new FakeLtdcNode("a_lcd0", TestPanels.Panel480x272, DisplayBacklight.Pwm(bl));
+            // Deliberately yield consumer ("a_lcd0") BEFORE dependency ("z_pwm_bl0"), both InitLevel.Bus!
+            yield return sdram;
+            yield return lcd;
+            yield return bl;
+        }
+    }
+    public override FirmwareDecl Firmware => new()
+    {
+        Dtb = DtbPartition.Flash(0x081E0000UL, 0x20000UL)
+    };
+}
+
+sealed class MutableCRefNode(string name, InitLevel level = InitLevel.Bus) : IDeviceNode
+{
+    private static readonly DriverRef PeerDriver = new(
+        "fake_peer_driver", "test,fake-peer", "<stdint.h>", "FAKE_PEER", NoneFamily.Ref,
+        ConfigSchema: new CStruct(new CType("fake_peer_driver_config_t", "<stdint.h>"),
+            [new CField("peer", CNull.Value)]));
+
+    public IDeviceNode? Peer { get; set; }
+    public string Name => name;
+    public IDeviceNode? Parent => null;
+    public FamilyRef Family => NoneFamily.Ref;
+    public DriverRef Driver => PeerDriver;
+    public SourceRef Source => new("board.cs", nameof(BoardDefinition.Devices));
+    public InitLevel Level => level;
+    public IEnumerable<ResourceUse> Resources => [];
+    public CValue HwConfig => new CStruct(PeerDriver.ConfigType,
+        [new CField("peer", Peer is not null ? new CRefNode(Peer) : CNull.Value)]);
+    public CValue FamilyConfig => CNull.Value;
+    public IEnumerable<StorageRequest> Storage => [];
+    public void Validate(ValidationContext ctx) { }
+}
+
+sealed class CyclicCRefBoard : BoardDefinition
+{
+    public override IChip Chip => FakeDisplayChip.Instance;
+    public override IClockPlan Clock => new FakeClockPlan();
+    public override IEnumerable<IDeviceNode> Devices
+    {
+        get
+        {
+            var a = new MutableCRefNode("a_node");
+            var b = new MutableCRefNode("b_node");
+            a.Peer = b;
+            b.Peer = a;
+            return [a, b];
+        }
+    }
+    public override FirmwareDecl Firmware => new()
+    {
+        Dtb = DtbPartition.Flash(0x081E0000UL, 0x20000UL)
+    };
+}
+
+sealed class InvertedInitLevelCRefBoard : BoardDefinition
+{
+    public override IChip Chip => FakeDisplayChip.Instance;
+    public override IClockPlan Clock => new FakeClockPlan();
+    public override IEnumerable<IDeviceNode> Devices
+    {
+        get
+        {
+            var busDep = new MutableCRefNode("bus_dep", InitLevel.Bus);
+            var earlyConsumer = new MutableCRefNode("early_consumer", InitLevel.SocInfra) { Peer = busDep };
+            return [earlyConsumer, busDep];
+        }
+    }
     public override FirmwareDecl Firmware => new()
     {
         Dtb = DtbPartition.Flash(0x081E0000UL, 0x20000UL)

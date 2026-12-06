@@ -9,6 +9,8 @@
 extern "C" {
 #endif
 
+struct os_device_desc;
+
 typedef struct os_usb_net
 {
   uint32_t v;
@@ -34,21 +36,26 @@ typedef enum os_usb_net_event_mask
 #define OS_USB_NET_EV_ALL \
   (OS_USB_NET_EV_LINK_UP | OS_USB_NET_EV_LINK_DOWN)
 
+/* Static interface and USB NCM configuration snapshot */
+
 typedef struct os_usb_net_info
 {
   char     ifname[16];
   uint8_t  mac[6];
   uint16_t mtu;
-  uint16_t active_mps;
   uint32_t ntb_in_max_bytes;
   uint32_t ntb_out_max_bytes;
+} os_usb_net_info;
+
+/* Dynamic link status, negotiated transfer parameters, and traffic counters */
+
+typedef struct os_usb_net_state
+{
   bool     configured;
   bool     link_up;
   bool     netdev_registered;
-} os_usb_net_info;
-
-typedef struct os_usb_net_stats
-{
+  uint16_t active_mps;
+  uint32_t active_ntb_in_max;
   uint64_t rx_frames;
   uint64_t rx_bytes;
   uint64_t tx_frames;
@@ -60,7 +67,7 @@ typedef struct os_usb_net_stats
   uint32_t tx_dropped_frames;
   uint32_t tx_busy_count;
   uint32_t link_changes;
-} os_usb_net_stats;
+} os_usb_net_state;
 
 typedef struct os_usb_net_listener
 {
@@ -69,10 +76,12 @@ typedef struct os_usb_net_listener
 
 os_result os_usb_net_open(const os_usb_net_alias *alias, os_usb_net *out);
 os_result os_usb_net_open_path(const char *path, os_usb_net *out);
-os_result os_usb_net_close(os_usb_net net);
+os_result os_usb_net_open_device(const struct os_device_desc *dev,
+                                 os_usb_net *out);
+os_result os_usb_net_close(os_usb_net net, os_deadline deadline);
 
 os_result os_usb_net_get_info(os_usb_net net, os_usb_net_info *out);
-os_result os_usb_net_get_stats(os_usb_net net, os_usb_net_stats *out);
+os_result os_usb_net_get_state(os_usb_net net, os_usb_net_state *out);
 os_result os_usb_net_set_listener(os_usb_net net,
                                   os_usb_net_listener *listener,
                                   uint32_t event_mask);

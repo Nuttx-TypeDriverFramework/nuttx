@@ -201,6 +201,7 @@ static const os_driver_entry g_drv_entries[1] =
 static const os_family_entry g_fam_entries[1] =
 {
   {
+    .name = "gpio",
     .family = OS_FAMILY_GPIO,
     .family_config_size = 0u,
     .family_config_align = 1u,
@@ -960,7 +961,9 @@ static int test_listener_drain_no_uaf(void)
   CloseHandle(bl->allow_exit);
   free(bl);
 
-  /* Case B: os_gpio_close must also drain in-flight callback before returning */
+  /* Case B: os_gpio_close timeout MUST roll back & re-arm EXTI preserving listener,
+   * and subsequent os_gpio_close must drain in-flight callback before returning.
+   */
   bl = (blocking_listener *)calloc(1u, sizeof(*bl));
   TEST_CHECK(bl != NULL);
   bl->base.on_edge = blocking_on_edge;
@@ -968,11 +971,15 @@ static int test_listener_drain_no_uaf(void)
   bl->allow_exit = CreateEventW(NULL, TRUE, FALSE, NULL);
   bl->canary = UINT32_C(0xA55A1234);
 
-  TEST_CHECK(os_gpio_set_listener(ah, &bl->base, OS_GPIO_EDGE_ACTIVATE).code == OS_OK);
+  TEST_CHECK(os_gpio_set_listener(ah, &bl->base, OS_GPIO_EV_ALL).code == OS_OK);
 
   isr_th = CreateThread(NULL, 0u, isr_fire_thread_fn, &farg, 0u, NULL);
   TEST_CHECK(isr_th != NULL);
   TEST_CHECK(WaitForSingleObject(bl->entered, 2000u) == WAIT_OBJECT_0);
+
+  /* Short-deadline close times out while callback is active -> rollback re-arms EXTI */
+  TEST_CHECK(os_gpio_close(ah, OS_DEADLINE_MS(25)).code == OS_TIMEOUT);
+  TEST_CHECK(g_hw[4].irq_edge_mask == OS_GPIO_PHYS_EDGE_BOTH);
 
   uarg.gpio = ah;
   uarg.res = OS_RESULT_OK;

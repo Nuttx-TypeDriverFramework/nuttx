@@ -19,11 +19,11 @@ static inline uint32_t usb_bulk_dma_align_bytes(void)
 
 typedef struct usb_bulk_sync_priv
 {
-  spinlock_t               lock;
-  sem_t                    rx_sem;
-  sem_t                    tx_done_sem;
-  sem_t                    quiesce_sem;
-  struct os_usb_bulk_port *next_port;
+  os_typed_reg_node      reg_node;
+  os_typed_session       session;
+  os_typed_listener_slot listener_slot;
+  sem_t                  rx_sem;
+  sem_t                  tx_done_sem;
 } usb_bulk_sync_priv;
 
 _Static_assert(sizeof(os_usb_bulk) == 4u,
@@ -34,9 +34,7 @@ _Static_assert(sizeof(usb_bulk_sync_priv) <=
 _Static_assert(_Alignof(usb_bulk_sync_priv) <= _Alignof(uint64_t),
                "os_usb_bulk_port.sync_storage alignment mismatch");
 
-static spinlock_t g_bulk_list_lock = SP_UNLOCKED;
-static struct os_usb_bulk_port *g_bulk_ports_head;
-static uint16_t g_next_bulk_slot;
+static os_typed_registry g_bulk_registry = OS_TYPED_REGISTRY_INIT;
 
 static inline os_result usb_bulk_res(uint16_t code)
 {
@@ -53,6 +51,13 @@ static inline usb_bulk_sync_priv *bulk_priv(struct os_usb_bulk_port *port)
   return (usb_bulk_sync_priv *)(uintptr_t)port->sync_storage;
 }
 
+static inline struct os_usb_bulk_port *bulk_port_from_priv(
+    usb_bulk_sync_priv *priv)
+{
+  return (struct os_usb_bulk_port *)(
+    (uintptr_t)priv - offsetof(struct os_usb_bulk_port, sync_storage));
+}
+
 static inline bool is_bulk_port_ready(const struct os_usb_bulk_port *port)
 {
   return port != NULL &&
@@ -65,21 +70,14 @@ static inline bool is_bulk_port_ready(const struct os_usb_bulk_port *port)
 
 static struct os_usb_bulk_port *find_bulk_port_by_slot(uint16_t slot)
 {
-  irqstate_t flags = spin_lock_irqsave(&g_bulk_list_lock);
-  struct os_usb_bulk_port *cur = g_bulk_ports_head;
-
-  while (cur != NULL)
+  os_typed_reg_node *node = os_typed_reg_find(&g_bulk_registry, slot);
+  if (node == NULL)
     {
-      if (cur->slot_index == slot)
-        {
-          spin_unlock_irqrestore(&g_bulk_list_lock, flags);
-          return cur;
-        }
-      cur = bulk_priv(cur)->next_port;
+      return NULL;
     }
 
-  spin_unlock_irqrestore(&g_bulk_list_lock, flags);
-  return NULL;
+  return bulk_port_from_priv(
+    OS_CONTAINER_OF(node, usb_bulk_sync_priv, reg_node));
 }
 
 static struct os_usb_bulk_port *bulk_port_from_device(
@@ -117,7 +115,8 @@ static void bulk_notify_event(struct os_usb_bulk_port *port, uint32_t events)
   usb_bulk_sync_priv *priv;
   os_usb_bulk_listener *cb = NULL;
   uint32_t hit = 0u;
-  uint32_t wake_quiesce = 0u;
+  uint32_t wake_session = 0u;
+  uint32_t wake_listener = 0u;
   irqstate_t flags;
 
   if (port == NULL || !port->initialized || events == 0u)
@@ -126,18 +125,25 @@ static void bulk_notify_event(struct os_usb_bulk_port *port, uint32_t events)
     }
 
   priv = bulk_priv(port);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (port->open && !port->closing && !port->resetting &&
+  flags = spin_lock_irqsave(&priv->session.lock);
+  if (!port->resetting &&
       port->listener != NULL && port->listener->on_event != NULL)
     {
       hit = port->listener_mask & events;
-      if (hit != 0u)
+      if (hit != 0u && os_typed_session_try_enter_op_locked(&priv->session))
         {
-          cb = port->listener;
-          port->callback_running++;
+          if (os_typed_listener_slot_enter_locked(&priv->listener_slot))
+            {
+              cb = port->listener;
+            }
+          else
+            {
+              wake_session = os_typed_session_leave_op_locked(&priv->session);
+            }
         }
     }
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
+  os_typed_session_notify_quiesce(&priv->session, wake_session);
 
   if (cb == NULL)
     {
@@ -146,22 +152,16 @@ static void bulk_notify_event(struct os_usb_bulk_port *port, uint32_t events)
 
   cb->on_event(cb, hit);
 
-  flags = spin_lock_irqsave(&priv->lock);
-  if (port->callback_running > 0u)
-    {
-      port->callback_running--;
-    }
-  if (port->callback_running == 0u && port->quiesce_waiters > 0u)
-    {
-      wake_quiesce = port->quiesce_waiters;
-      port->quiesce_waiters = 0u;
-    }
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  post_sem_n(&priv->quiesce_sem, wake_quiesce);
+  flags = spin_lock_irqsave(&priv->session.lock);
+  wake_listener = os_typed_listener_slot_leave_locked(&priv->listener_slot);
+  wake_session = os_typed_session_leave_op_locked(&priv->session);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
+  os_typed_listener_slot_notify_quiesce(&priv->listener_slot, wake_listener);
+  os_typed_session_notify_quiesce(&priv->session, wake_session);
 }
 
 static os_result bulk_acquire_op(os_usb_bulk handle,
+                                 bool allow_isr,
                                  struct os_usb_bulk_port **out_port,
                                  uint32_t *out_abort_seq)
 {
@@ -169,7 +169,7 @@ static os_result bulk_acquire_op(os_usb_bulk handle,
   uint16_t gen = 0u;
   struct os_usb_bulk_port *port;
   usb_bulk_sync_priv *priv;
-  irqstate_t flags;
+  os_result res;
 
   *out_port = NULL;
   if (!os_handle_unpack(handle.v, &slot, &gen))
@@ -184,20 +184,12 @@ static os_result bulk_acquire_op(os_usb_bulk handle,
     }
 
   priv = bulk_priv(port);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!port->open || port->closing || port->resetting ||
-      port->generation != gen)
+  res = os_typed_session_acquire_op(&priv->session, handle.v,
+                                    OS_DOMAIN_USB, allow_isr, out_abort_seq);
+  if (res.code != OS_OK)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return usb_bulk_res(OS_NOT_FOUND);
+      return res;
     }
-
-  port->active_ops++;
-  if (out_abort_seq != NULL)
-    {
-      *out_abort_seq = port->abort_seq;
-    }
-  spin_unlock_irqrestore(&priv->lock, flags);
 
   *out_port = port;
   return OS_RESULT_OK;
@@ -206,26 +198,11 @@ static os_result bulk_acquire_op(os_usb_bulk handle,
 static void bulk_release_op(struct os_usb_bulk_port *port)
 {
   usb_bulk_sync_priv *priv = bulk_priv(port);
-  uint32_t wake_quiesce = 0u;
-  irqstate_t flags;
-
-  flags = spin_lock_irqsave(&priv->lock);
-  if (port->active_ops > 0u)
-    {
-      port->active_ops--;
-    }
-  if (port->active_ops == 0u && port->quiesce_waiters > 0u)
-    {
-      wake_quiesce = port->quiesce_waiters;
-      port->quiesce_waiters = 0u;
-    }
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  post_sem_n(&priv->quiesce_sem, wake_quiesce);
+  os_typed_session_release_op(&priv->session);
 }
 
 /* =========================================================================
- * RX Pre-Arm Helper (1 active_mps packet at a time in _Alignas(32) rx_buf)
+ * RX Pre-Arm Helper (1 active_mps packet in os_typed_dma_align_bytes()-aligned rx_buf)
  * ========================================================================= */
 
 static os_result bulk_arm_rx(struct os_usb_bulk_port *port)
@@ -236,7 +213,7 @@ static os_result bulk_arm_rx(struct os_usb_bulk_port *port)
   uint32_t arm_gen = 0u;
   irqstate_t flags;
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   if (port->configured && !port->resetting && !port->rx_armed &&
       !port->rx_pkt_ready && port->active_mps > 0u)
     {
@@ -245,7 +222,7 @@ static os_result bulk_arm_rx(struct os_usb_bulk_port *port)
       arm_gen = port->conn_gen;
       should_arm = true;
     }
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (!should_arm)
     {
@@ -260,12 +237,12 @@ static os_result bulk_arm_rx(struct os_usb_bulk_port *port)
       (uint32_t)arm_mps);
     if (res.code != OS_OK)
       {
-        flags = spin_lock_irqsave(&priv->lock);
+        flags = spin_lock_irqsave(&priv->session.lock);
         if (port->conn_gen == arm_gen)
           {
             port->rx_armed = false;
           }
-        spin_unlock_irqrestore(&priv->lock, flags);
+        spin_unlock_irqrestore(&priv->session.lock, flags);
         return usb_bulk_norm_res(res);
       }
   }
@@ -285,7 +262,7 @@ static void bulk_handle_disconnect_or_reset(struct os_usb_bulk_port *port)
   uint32_t wake_tx;
   irqstate_t flags;
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   was_configured = port->configured;
   port->configured = false;
   port->active_mps = 0u;
@@ -297,7 +274,7 @@ static void bulk_handle_disconnect_or_reset(struct os_usb_bulk_port *port)
   port->conn_gen++;
   wake_rx = port->rx_waiters;
   wake_tx = port->tx_waiters;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   post_sem_n(&priv->rx_sem, wake_rx);
   post_sem_n(&priv->tx_done_sem, wake_tx);
@@ -354,7 +331,7 @@ static os_result bulk_fn_set_config(os_usb_function *fn,
       return usb_bulk_norm_res(res);
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   port->configured = true;
   port->active_mps = active_mps;
   port->rx_armed = false;
@@ -364,7 +341,7 @@ static os_result bulk_fn_set_config(os_usb_function *fn,
   port->tx_completed = false;
   port->tx_disconnected = false;
   port->conn_gen++;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   /* Pre-arm ep_out immediately so EV_RX_READY fires before recv_packet() */
   (void)bulk_arm_rx(port);
@@ -387,13 +364,13 @@ static void bulk_fn_on_ep_in_done(os_usb_function *fn,
       return;
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   port->tx_ep_busy = false;
   port->tx_completed = true;
   port->tx_last_xferred = xferred;
   port->tx_bytes += xferred;
   wake_tx = port->tx_waiters;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   post_sem_n(&priv->tx_done_sem, wake_tx);
 }
@@ -413,11 +390,11 @@ static void bulk_fn_on_ep_out_done(os_usb_function *fn,
       return;
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   port->rx_armed = false;
   if (!port->configured || port->resetting)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       return;
     }
 
@@ -430,7 +407,7 @@ static void bulk_fn_on_ep_out_done(os_usb_function *fn,
   port->rx_pkt_ready = true;
   port->rx_bytes += xferred;
   wake_rx = port->rx_waiters;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   post_sem_n(&priv->rx_sem, wake_rx);
   bulk_notify_event(port, OS_USB_BULK_EV_RX_READY);
@@ -547,7 +524,6 @@ static os_result usb_bulk_probe(const os_device_desc *dev,
   port->dev = dev;
   port->parent = parent;
   port->config = *cfg;
-  port->generation = 1u;
 
   port->fn.ops = &g_usb_bulk_fn_ops;
   port->fn.parent = parent;
@@ -555,7 +531,6 @@ static os_result usb_bulk_probe(const os_device_desc *dev,
   port->fn.interface_count = 1u;
 
   priv = bulk_priv(port);
-  spin_lock_init(&priv->lock);
   if (nxsem_init(&priv->rx_sem, 0, 0) != 0)
     {
       return usb_bulk_res(OS_NO_MEMORY);
@@ -565,7 +540,7 @@ static os_result usb_bulk_probe(const os_device_desc *dev,
       (void)nxsem_destroy(&priv->rx_sem);
       return usb_bulk_res(OS_NO_MEMORY);
     }
-  if (nxsem_init(&priv->quiesce_sem, 0, 0) != 0)
+  if (os_typed_listener_slot_init(&priv->listener_slot).code != OS_OK)
     {
       (void)nxsem_destroy(&priv->tx_done_sem);
       (void)nxsem_destroy(&priv->rx_sem);
@@ -573,27 +548,41 @@ static os_result usb_bulk_probe(const os_device_desc *dev,
     }
   (void)nxsem_set_protocol(&priv->rx_sem, SEM_PRIO_NONE);
   (void)nxsem_set_protocol(&priv->tx_done_sem, SEM_PRIO_NONE);
-  (void)nxsem_set_protocol(&priv->quiesce_sem, SEM_PRIO_NONE);
 
-  port->initialized = true;
-  port->registered = true;
-
-  res = os_usb_dev_register_function(parent, &port->fn);
+  res = os_typed_reg_add(&g_bulk_registry, &priv->reg_node);
   if (res.code != OS_OK)
     {
-      port->initialized = false;
-      port->registered = false;
-      (void)nxsem_destroy(&priv->quiesce_sem);
+      os_typed_listener_slot_destroy(&priv->listener_slot);
       (void)nxsem_destroy(&priv->tx_done_sem);
       (void)nxsem_destroy(&priv->rx_sem);
       return usb_bulk_norm_res(res);
     }
 
-  flags = spin_lock_irqsave(&g_bulk_list_lock);
-  port->slot_index = g_next_bulk_slot++;
-  priv->next_port = g_bulk_ports_head;
-  g_bulk_ports_head = port;
-  spin_unlock_irqrestore(&g_bulk_list_lock, flags);
+  res = os_typed_session_init(&priv->session, priv->reg_node.slot);
+  if (res.code != OS_OK)
+    {
+      os_typed_listener_slot_destroy(&priv->listener_slot);
+      (void)nxsem_destroy(&priv->tx_done_sem);
+      (void)nxsem_destroy(&priv->rx_sem);
+      return usb_bulk_norm_res(res);
+    }
+
+  port->initialized = true;
+
+  res = os_usb_dev_register_function(parent, &port->fn);
+  if (res.code != OS_OK)
+    {
+      port->initialized = false;
+      os_typed_session_destroy(&priv->session);
+      os_typed_listener_slot_destroy(&priv->listener_slot);
+      (void)nxsem_destroy(&priv->tx_done_sem);
+      (void)nxsem_destroy(&priv->rx_sem);
+      return usb_bulk_norm_res(res);
+    }
+
+  flags = spin_lock_irqsave(&priv->session.lock);
+  port->registered = true;
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   return OS_RESULT_OK;
 }
@@ -602,35 +591,37 @@ OS_DRIVER(os_usb_bulk_driver, os_usb_bulk_hw_config, usb_bulk_probe);
 
 void os_usb_bulk_family_reset(void)
 {
-  struct os_usb_bulk_port *head;
-  struct os_usb_bulk_port *cur;
+  os_typed_reg_node *node;
   irqstate_t flags;
 
-  flags = spin_lock_irqsave(&g_bulk_list_lock);
-  head = g_bulk_ports_head;
-  g_bulk_ports_head = NULL;
-  g_next_bulk_slot = 0u;
-  spin_unlock_irqrestore(&g_bulk_list_lock, flags);
-
-  cur = head;
-  while (cur != NULL)
+  node = os_typed_reg_reset(&g_bulk_registry);
+  while (node != NULL)
     {
-      usb_bulk_sync_priv *priv = bulk_priv(cur);
-      struct os_usb_bulk_port *next = priv->next_port;
+      os_typed_reg_node *next = node->next;
+      usb_bulk_sync_priv *priv =
+        OS_CONTAINER_OF(node, usb_bulk_sync_priv, reg_node);
+      struct os_usb_bulk_port *cur = bulk_port_from_priv(priv);
       uint32_t wake_rx;
       uint32_t wake_tx;
 
-      priv->next_port = NULL;
+      node->next = NULL;
+      node->slot = 0u;
 
-      flags = spin_lock_irqsave(&priv->lock);
+      if (!cur->initialized)
+        {
+          node = next;
+          continue;
+        }
+
+      flags = spin_lock_irqsave(&priv->session.lock);
       cur->resetting = true;
-      cur->closing = true;
+      priv->session.closing = true;
       cur->registered = false;
       cur->configured = false;
-      cur->abort_seq++;
+      priv->session.abort_seq++;
       wake_rx = cur->rx_waiters;
       wake_tx = cur->tx_waiters;
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
 
       if (cur->parent != NULL)
         {
@@ -643,19 +634,16 @@ void os_usb_bulk_family_reset(void)
       post_sem_n(&priv->rx_sem, wake_rx);
       post_sem_n(&priv->tx_done_sem, wake_tx);
 
-      flags = spin_lock_irqsave(&priv->lock);
-      while (cur->active_ops > 0u || cur->callback_running > 0u)
-        {
-          cur->quiesce_waiters++;
-          spin_unlock_irqrestore(&priv->lock, flags);
-          (void)nxsem_wait_uninterruptible(&priv->quiesce_sem);
-          flags = spin_lock_irqsave(&priv->lock);
-        }
-      cur->open = false;
+      /* Pattern A: wait_quiesce drains both active task ops and callbacks */
+      (void)os_typed_session_wait_quiesce(&priv->session,
+                                          OS_DEADLINE_INFINITE,
+                                          OS_DOMAIN_USB);
+
+      flags = spin_lock_irqsave(&priv->session.lock);
       cur->listener = NULL;
       cur->listener_mask = 0u;
-      cur->generation = os_handle_next_gen(cur->generation);
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
+      os_typed_session_finish_close(&priv->session);
 
       if (cur->parent != NULL)
         {
@@ -664,11 +652,12 @@ void os_usb_bulk_family_reset(void)
         }
 
       cur->initialized = false;
-      (void)nxsem_destroy(&priv->quiesce_sem);
+      os_typed_listener_slot_destroy(&priv->listener_slot);
+      os_typed_session_destroy(&priv->session);
       (void)nxsem_destroy(&priv->tx_done_sem);
       (void)nxsem_destroy(&priv->rx_sem);
 
-      cur = next;
+      node = next;
     }
 }
 
@@ -680,37 +669,81 @@ static os_result bulk_open_port(struct os_usb_bulk_port *port,
                                 os_usb_bulk *out)
 {
   usb_bulk_sync_priv *priv = bulk_priv(port);
-  uint16_t gen;
+  uint32_t handle_u32 = 0u;
+  os_result res;
   irqstate_t flags;
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   if (!port->registered || port->resetting)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       return usb_bulk_res(OS_UNAVAILABLE);
     }
-  if (port->open || port->closing)
+  spin_unlock_irqrestore(&priv->session.lock, flags);
+
+  res = os_typed_session_try_open(&priv->session, &handle_u32, OS_DOMAIN_USB);
+  if (res.code != OS_OK)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return usb_bulk_res(OS_BUSY);
+      return res;
     }
 
-  port->open = true;
-  port->closing = false;
+  flags = spin_lock_irqsave(&priv->session.lock);
+  if (!port->registered || port->resetting)
+    {
+      spin_unlock_irqrestore(&priv->session.lock, flags);
+      os_typed_session_finish_close(&priv->session);
+      return usb_bulk_res(OS_UNAVAILABLE);
+    }
   port->listener = NULL;
   port->listener_mask = 0u;
-  port->generation = os_handle_next_gen(port->generation);
-  gen = port->generation;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
-  out->v = os_handle_pack(port->slot_index, gen);
+  out->v = handle_u32;
   return OS_RESULT_OK;
+}
+
+os_result os_usb_bulk_open_device(const struct os_device_desc *dev,
+                                  os_usb_bulk *out)
+{
+  struct os_usb_bulk_port *port;
+
+  if (out != NULL)
+    {
+      *out = OS_USB_BULK_INVALID;
+    }
+
+  if (up_interrupt_context())
+    {
+      return usb_bulk_res(OS_INVALID_CONTEXT);
+    }
+
+  if (dev == NULL || out == NULL)
+    {
+      return usb_bulk_res(OS_INVALID_ARGUMENT);
+    }
+
+  if (dev->family != OS_FAMILY_USB_BULK)
+    {
+      return usb_bulk_res(OS_TYPE_MISMATCH);
+    }
+
+  if (dev->state != OS_DEVICE_STATE_READY || dev->runtime == NULL)
+    {
+      return usb_bulk_res(OS_UNAVAILABLE);
+    }
+
+  port = bulk_port_from_device(dev);
+  if (!is_bulk_port_ready(port))
+    {
+      return usb_bulk_res(OS_UNAVAILABLE);
+    }
+
+  return bulk_open_port(port, out);
 }
 
 os_result os_usb_bulk_open(const os_usb_bulk_alias *alias, os_usb_bulk *out)
 {
   const os_device_desc *dev = NULL;
-  struct os_usb_bulk_port *port;
   os_result res;
 
   if (out != NULL)
@@ -736,19 +769,12 @@ os_result os_usb_bulk_open(const os_usb_bulk_alias *alias, os_usb_bulk *out)
       return usb_bulk_norm_res(res);
     }
 
-  port = bulk_port_from_device(dev);
-  if (!is_bulk_port_ready(port))
-    {
-      return usb_bulk_res(OS_UNAVAILABLE);
-    }
-
-  return bulk_open_port(port, out);
+  return os_usb_bulk_open_device(dev, out);
 }
 
 os_result os_usb_bulk_open_path(const char *path, os_usb_bulk *out)
 {
   const os_device_desc *dev = NULL;
-  struct os_usb_bulk_port *port;
   os_result res;
 
   if (out != NULL)
@@ -772,13 +798,7 @@ os_result os_usb_bulk_open_path(const char *path, os_usb_bulk *out)
       return usb_bulk_norm_res(res);
     }
 
-  port = bulk_port_from_device(dev);
-  if (!is_bulk_port_ready(port))
-    {
-      return usb_bulk_res(OS_UNAVAILABLE);
-    }
-
-  return bulk_open_port(port, out);
+  return os_usb_bulk_open_device(dev, out);
 }
 
 os_result os_usb_bulk_close(os_usb_bulk bulk, os_deadline deadline)
@@ -789,6 +809,7 @@ os_result os_usb_bulk_close(os_usb_bulk bulk, os_deadline deadline)
   usb_bulk_sync_priv *priv;
   uint32_t wake_rx;
   uint32_t wake_tx;
+  os_result res;
   irqstate_t flags;
 
   if (up_interrupt_context())
@@ -808,69 +829,34 @@ os_result os_usb_bulk_close(os_usb_bulk bulk, os_deadline deadline)
     }
 
   priv = bulk_priv(port);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!port->open || port->closing || port->generation != gen)
+  res = os_typed_session_begin_close(&priv->session, bulk.v, OS_DOMAIN_USB);
+  if (res.code != OS_OK)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return usb_bulk_res(OS_NOT_FOUND);
+      return res;
     }
 
-  /* Signal closing & abort all blocked send/recv calls */
-  port->closing = true;
-  port->abort_seq++;
+  /* Wake all blocked send/recv calls */
+  flags = spin_lock_irqsave(&priv->session.lock);
   wake_rx = port->rx_waiters;
   wake_tx = port->tx_waiters;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   post_sem_n(&priv->rx_sem, wake_rx);
   post_sem_n(&priv->tx_done_sem, wake_tx);
 
-  /* Wait up to deadline for active ops to exit, then wait for full quiesce */
-  flags = spin_lock_irqsave(&priv->lock);
-  while (port->active_ops > 0u || port->callback_running > 0u)
+  /* Pattern A: one quiesce drains both active task ops and listener callbacks */
+  res = os_typed_session_wait_quiesce(&priv->session, deadline, OS_DOMAIN_USB);
+  if (res.code != OS_OK)
     {
-      os_result wres;
-      port->quiesce_waiters++;
-      spin_unlock_irqrestore(&priv->lock, flags);
-      wres = os_typed_sem_wait_deadline(&priv->quiesce_sem, deadline,
-                                        OS_DOMAIN_USB);
-      flags = spin_lock_irqsave(&priv->lock);
-      if (wres.code != OS_OK)
-        {
-          if (port->quiesce_waiters > 0u)
-            {
-              port->quiesce_waiters--;
-            }
-          if (port->tx_ep_busy)
-            {
-              spin_unlock_irqrestore(&priv->lock, flags);
-              os_usb_dev_ep_abort(port->parent,
-                                  os_usb_ep_addr_in(port->config.ep_bulk_in));
-              flags = spin_lock_irqsave(&priv->lock);
-              port->tx_ep_busy = false;
-              wake_tx = port->tx_waiters;
-              spin_unlock_irqrestore(&priv->lock, flags);
-              post_sem_n(&priv->tx_done_sem, wake_tx);
-              flags = spin_lock_irqsave(&priv->lock);
-            }
-          while (port->active_ops > 0u || port->callback_running > 0u)
-            {
-              port->quiesce_waiters++;
-              spin_unlock_irqrestore(&priv->lock, flags);
-              (void)nxsem_wait_uninterruptible(&priv->quiesce_sem);
-              flags = spin_lock_irqsave(&priv->lock);
-            }
-          break;
-        }
+      return res;
     }
 
+  flags = spin_lock_irqsave(&priv->session.lock);
   port->listener = NULL;
   port->listener_mask = 0u;
-  port->open = false;
-  port->closing = false;
-  port->generation = os_handle_next_gen(port->generation);
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
+  os_typed_session_finish_close(&priv->session);
   return OS_RESULT_OK;
 }
 
@@ -886,29 +872,30 @@ static os_result bulk_submit_tx_wait(struct os_usb_bulk_port *port,
   os_result res;
   irqstate_t flags;
 
-  flags = spin_lock_irqsave(&priv->lock);
-  if (port->closing || port->resetting || port->abort_seq != start_abort)
+  flags = spin_lock_irqsave(&priv->session.lock);
+  if (port->resetting ||
+      os_typed_session_is_aborted_locked(&priv->session, start_abort))
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       return usb_bulk_res(OS_CANCELLED);
     }
   if (!port->configured || port->conn_gen != start_conn_gen)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       return usb_bulk_res(OS_DISCONNECTED);
     }
 
   port->tx_ep_busy = true;
   port->tx_completed = false;
   port->tx_disconnected = false;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   res = os_usb_dev_ep_tx(port->parent, ep_in, tx_ptr, tx_len);
   if (res.code != OS_OK)
     {
-      flags = spin_lock_irqsave(&priv->lock);
+      flags = spin_lock_irqsave(&priv->session.lock);
       port->tx_ep_busy = false;
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       return usb_bulk_norm_res(res);
     }
 
@@ -916,34 +903,35 @@ static os_result bulk_submit_tx_wait(struct os_usb_bulk_port *port,
     {
       os_result wres;
 
-      flags = spin_lock_irqsave(&priv->lock);
+      flags = spin_lock_irqsave(&priv->session.lock);
       if (port->tx_completed)
         {
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
           return OS_RESULT_OK;
         }
       if (!port->configured || port->tx_disconnected ||
           port->conn_gen != start_conn_gen)
         {
           port->tx_ep_busy = false;
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
           return usb_bulk_res(OS_DISCONNECTED);
         }
-      if (port->closing || port->resetting || port->abort_seq != start_abort)
+      if (port->resetting ||
+      os_typed_session_is_aborted_locked(&priv->session, start_abort))
         {
           port->tx_ep_busy = false;
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
           os_usb_dev_ep_abort(port->parent, ep_in);
           return usb_bulk_res(OS_CANCELLED);
         }
 
       port->tx_waiters++;
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
 
       wres = os_typed_sem_wait_deadline(&priv->tx_done_sem, deadline,
                                         OS_DOMAIN_USB);
 
-      flags = spin_lock_irqsave(&priv->lock);
+      flags = spin_lock_irqsave(&priv->session.lock);
       if (port->tx_waiters > 0u)
         {
           port->tx_waiters--;
@@ -953,13 +941,14 @@ static os_result bulk_submit_tx_wait(struct os_usb_bulk_port *port,
           bool done = port->tx_completed;
           bool disc = !port->configured || port->tx_disconnected ||
                       port->conn_gen != start_conn_gen;
-          bool canc = port->closing || port->resetting ||
-                      port->abort_seq != start_abort;
+          bool canc = port->resetting ||
+                      os_typed_session_is_aborted_locked(&priv->session,
+                                                         start_abort);
           if (!done)
             {
               port->tx_ep_busy = false;
             }
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
 
           if (done)
             {
@@ -972,7 +961,7 @@ static os_result bulk_submit_tx_wait(struct os_usb_bulk_port *port,
           os_usb_dev_ep_abort(port->parent, ep_in);
           return canc ? usb_bulk_res(OS_CANCELLED) : wres;
         }
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
     }
 }
 
@@ -1009,7 +998,7 @@ os_result os_usb_bulk_send_packet(os_usb_bulk bulk,
       return usb_bulk_res(OS_INVALID_ARGUMENT);
     }
 
-  res = bulk_acquire_op(bulk, &port, &start_abort);
+  res = bulk_acquire_op(bulk, false, &port, &start_abort);
   if (res.code != OS_OK)
     {
       return res;
@@ -1021,16 +1010,17 @@ os_result os_usb_bulk_send_packet(os_usb_bulk bulk,
     {
       os_result wres;
 
-      flags = spin_lock_irqsave(&priv->lock);
-      if (port->closing || port->resetting || port->abort_seq != start_abort)
+      flags = spin_lock_irqsave(&priv->session.lock);
+      if (port->resetting ||
+      os_typed_session_is_aborted_locked(&priv->session, start_abort))
         {
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
           bulk_release_op(port);
           return usb_bulk_res(OS_CANCELLED);
         }
       if (!port->configured)
         {
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
           bulk_release_op(port);
           return usb_bulk_res(OS_DISCONNECTED);
         }
@@ -1039,27 +1029,28 @@ os_result os_usb_bulk_send_packet(os_usb_bulk bulk,
           port->tx_in_progress = true;
           start_conn_gen = port->conn_gen;
           active_mps = port->active_mps;
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
           break;
         }
 
       port->tx_waiters++;
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
 
       wres = os_typed_sem_wait_deadline(&priv->tx_done_sem, deadline,
                                         OS_DOMAIN_USB);
 
-      flags = spin_lock_irqsave(&priv->lock);
+      flags = spin_lock_irqsave(&priv->session.lock);
       if (port->tx_waiters > 0u)
         {
           port->tx_waiters--;
         }
       if (wres.code != OS_OK)
         {
-          bool canc = port->closing || port->resetting ||
-                      port->abort_seq != start_abort;
+          bool canc = port->resetting ||
+                      os_typed_session_is_aborted_locked(&priv->session,
+                                                         start_abort);
           bool disc = !port->configured;
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
           bulk_release_op(port);
           if (canc)
             {
@@ -1067,7 +1058,7 @@ os_result os_usb_bulk_send_packet(os_usb_bulk bulk,
             }
           return disc ? usb_bulk_res(OS_DISCONNECTED) : wres;
         }
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
     }
 
   if (len == 0u)
@@ -1110,10 +1101,10 @@ os_result os_usb_bulk_send_packet(os_usb_bulk bulk,
         }
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   port->tx_in_progress = false;
   wake_tx = port->tx_waiters;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   post_sem_n(&priv->tx_done_sem, wake_tx);
 
@@ -1163,7 +1154,7 @@ os_result os_usb_bulk_recv_packet(os_usb_bulk bulk,
       return usb_bulk_res(OS_INVALID_ARGUMENT);
     }
 
-  res = bulk_acquire_op(bulk, &port, &start_abort);
+  res = bulk_acquire_op(bulk, false, &port, &start_abort);
   if (res.code != OS_OK)
     {
       return res;
@@ -1176,16 +1167,17 @@ os_result os_usb_bulk_recv_packet(os_usb_bulk bulk,
     {
       os_result wres;
 
-      flags = spin_lock_irqsave(&priv->lock);
-      if (port->closing || port->resetting || port->abort_seq != start_abort)
+      flags = spin_lock_irqsave(&priv->session.lock);
+      if (port->resetting ||
+      os_typed_session_is_aborted_locked(&priv->session, start_abort))
         {
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
           bulk_release_op(port);
           return usb_bulk_res(OS_CANCELLED);
         }
       if (!port->configured)
         {
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
           bulk_release_op(port);
           return usb_bulk_res(OS_DISCONNECTED);
         }
@@ -1194,27 +1186,28 @@ os_result os_usb_bulk_recv_packet(os_usb_bulk bulk,
           port->rx_in_progress = true;
           start_conn_gen = port->conn_gen;
           active_mps = port->active_mps;
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
           break;
         }
 
       port->rx_waiters++;
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
 
       wres = os_typed_sem_wait_deadline(&priv->rx_sem, deadline,
                                         OS_DOMAIN_USB);
 
-      flags = spin_lock_irqsave(&priv->lock);
+      flags = spin_lock_irqsave(&priv->session.lock);
       if (port->rx_waiters > 0u)
         {
           port->rx_waiters--;
         }
       if (wres.code != OS_OK)
         {
-          bool canc = port->closing || port->resetting ||
-                      port->abort_seq != start_abort;
+          bool canc = port->resetting ||
+                      os_typed_session_is_aborted_locked(&priv->session,
+                                                         start_abort);
           bool disc = !port->configured;
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
           bulk_release_op(port);
           if (canc)
             {
@@ -1222,7 +1215,7 @@ os_result os_usb_bulk_recv_packet(os_usb_bulk bulk,
             }
           return disc ? usb_bulk_res(OS_DISCONNECTED) : wres;
         }
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
     }
 
   /* Ensure ep_out is armed if no pre-received packet is waiting */
@@ -1240,17 +1233,18 @@ os_result os_usb_bulk_recv_packet(os_usb_bulk bulk,
       uint32_t pkt_len;
       bool is_short;
 
-      flags = spin_lock_irqsave(&priv->lock);
-      if (port->closing || port->resetting || port->abort_seq != start_abort)
+      flags = spin_lock_irqsave(&priv->session.lock);
+      if (port->resetting ||
+      os_typed_session_is_aborted_locked(&priv->session, start_abort))
         {
           res = usb_bulk_res(OS_CANCELLED);
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
           break;
         }
       if (!port->configured || port->conn_gen != start_conn_gen)
         {
           res = usb_bulk_res(OS_DISCONNECTED);
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
           break;
         }
 
@@ -1275,7 +1269,7 @@ os_result os_usb_bulk_recv_packet(os_usb_bulk bulk,
 
           port->rx_pkt_ready = false;
           port->rx_pkt_len = 0u;
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
 
           is_short = (pkt_len < (uint32_t)active_mps);
 
@@ -1302,23 +1296,24 @@ os_result os_usb_bulk_recv_packet(os_usb_bulk bulk,
         }
 
       port->rx_waiters++;
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
 
       wres = os_typed_sem_wait_deadline(&priv->rx_sem, deadline,
                                         OS_DOMAIN_USB);
 
-      flags = spin_lock_irqsave(&priv->lock);
+      flags = spin_lock_irqsave(&priv->session.lock);
       if (port->rx_waiters > 0u)
         {
           port->rx_waiters--;
         }
       if (wres.code != OS_OK)
         {
-          bool canc = port->closing || port->resetting ||
-                      port->abort_seq != start_abort;
+          bool canc = port->resetting ||
+                      os_typed_session_is_aborted_locked(&priv->session,
+                                                         start_abort);
           bool disc = !port->configured || port->conn_gen != start_conn_gen;
           bool ready = port->rx_pkt_ready;
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
 
           if (canc)
             {
@@ -1337,13 +1332,13 @@ os_result os_usb_bulk_recv_packet(os_usb_bulk bulk,
           res = wres;
           break;
         }
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   port->rx_in_progress = false;
   wake_rx = port->rx_waiters;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   post_sem_n(&priv->rx_sem, wake_rx);
 
@@ -1370,18 +1365,24 @@ os_result os_usb_bulk_abort(os_usb_bulk bulk)
       return usb_bulk_res(OS_INVALID_CONTEXT);
     }
 
-  res = bulk_acquire_op(bulk, &port, NULL);
+  res = bulk_acquire_op(bulk, false, &port, NULL);
   if (res.code != OS_OK)
     {
       return res;
     }
 
   priv = bulk_priv(port);
-  flags = spin_lock_irqsave(&priv->lock);
-  port->abort_seq++;
+  res = os_typed_session_abort(&priv->session, bulk.v, OS_DOMAIN_USB);
+  if (res.code != OS_OK)
+    {
+      bulk_release_op(port);
+      return res;
+    }
+
+  flags = spin_lock_irqsave(&priv->session.lock);
   wake_rx = port->rx_waiters;
   wake_tx = port->tx_waiters;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   post_sem_n(&priv->rx_sem, wake_rx);
   post_sem_n(&priv->tx_done_sem, wake_tx);
@@ -1390,28 +1391,69 @@ os_result os_usb_bulk_abort(os_usb_bulk bulk)
   return OS_RESULT_OK;
 }
 
-os_result os_usb_bulk_is_connected(os_usb_bulk bulk, bool *out_connected)
+os_result os_usb_bulk_get_info(os_usb_bulk bulk, os_usb_bulk_info *out)
 {
   struct os_usb_bulk_port *port = NULL;
   usb_bulk_sync_priv *priv;
   os_result res;
   irqstate_t flags;
 
-  if (out_connected == NULL)
+  if (out == NULL)
     {
       return usb_bulk_res(OS_INVALID_ARGUMENT);
     }
 
-  res = bulk_acquire_op(bulk, &port, NULL);
+  res = bulk_acquire_op(bulk, true, &port, NULL);
   if (res.code != OS_OK)
     {
       return res;
     }
 
   priv = bulk_priv(port);
-  flags = spin_lock_irqsave(&priv->lock);
-  *out_connected = port->configured;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  memset(out, 0, sizeof(*out));
+  flags = spin_lock_irqsave(&priv->session.lock);
+  out->rx_buf_bytes = port->config.rx_buf_bytes;
+  out->tx_buf_bytes = port->config.tx_buf_bytes;
+  out->max_packet_size = port->config.hs_mps > port->config.fs_mps
+                           ? port->config.hs_mps
+                           : port->config.fs_mps;
+  out->interface_number = port->config.first_interface;
+  out->in_ep = os_usb_ep_addr_in(port->config.ep_bulk_in);
+  out->out_ep = os_usb_ep_addr_out(port->config.ep_bulk_out);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
+
+  bulk_release_op(port);
+  return OS_RESULT_OK;
+}
+
+os_result os_usb_bulk_get_state(os_usb_bulk bulk, os_usb_bulk_state *out)
+{
+  struct os_usb_bulk_port *port = NULL;
+  usb_bulk_sync_priv *priv;
+  os_result res;
+  irqstate_t flags;
+
+  if (out == NULL)
+    {
+      return usb_bulk_res(OS_INVALID_ARGUMENT);
+    }
+
+  res = bulk_acquire_op(bulk, true, &port, NULL);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  priv = bulk_priv(port);
+  memset(out, 0, sizeof(*out));
+  flags = spin_lock_irqsave(&priv->session.lock);
+  out->configured = port->configured;
+  out->rx_packet_ready = port->rx_pkt_ready;
+  out->active_mps = port->active_mps;
+  out->rx_packet_len = port->rx_pkt_ready ? port->rx_pkt_len : 0u;
+  out->rx_bytes = port->rx_bytes;
+  out->tx_bytes = port->tx_bytes;
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   bulk_release_op(port);
   return OS_RESULT_OK;
@@ -1436,34 +1478,48 @@ os_result os_usb_bulk_set_listener(os_usb_bulk bulk,
       return usb_bulk_res(OS_INVALID_ARGUMENT);
     }
 
-  res = bulk_acquire_op(bulk, &port, NULL);
+  res = bulk_acquire_op(bulk, false, &port, NULL);
   if (res.code != OS_OK)
     {
       return res;
     }
 
   priv = bulk_priv(port);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (listener == NULL || event_mask == 0u)
+  if (!os_typed_listener_slot_begin_update(&priv->listener_slot,
+                                           &priv->session.lock,
+                                           &priv->session.closing,
+                                           &port->resetting,
+                                           &flags))
     {
-      port->listener = NULL;
-      port->listener_mask = 0u;
+      bulk_release_op(port);
+      return usb_bulk_res(OS_CANCELLED);
+    }
+
+  port->listener = NULL;
+  port->listener_mask = 0u;
+
+  os_typed_listener_slot_drain_locked(&priv->listener_slot,
+                                      &priv->session.lock,
+                                      &flags);
+
+  if (!priv->session.closing && !port->resetting)
+    {
+      if (listener != NULL && event_mask != 0u)
+        {
+          port->listener = listener;
+          port->listener_mask = event_mask;
+        }
+      res = OS_RESULT_OK;
     }
   else
     {
-      port->listener = listener;
-      port->listener_mask = event_mask;
+      res = usb_bulk_res(OS_CANCELLED);
     }
 
-  while (port->callback_running > 0u)
-    {
-      port->quiesce_waiters++;
-      spin_unlock_irqrestore(&priv->lock, flags);
-      (void)nxsem_wait_uninterruptible(&priv->quiesce_sem);
-      flags = spin_lock_irqsave(&priv->lock);
-    }
-  spin_unlock_irqrestore(&priv->lock, flags);
+  os_typed_listener_slot_end_update(&priv->listener_slot,
+                                    &priv->session.lock,
+                                    flags);
 
   bulk_release_op(port);
-  return OS_RESULT_OK;
+  return res;
 }

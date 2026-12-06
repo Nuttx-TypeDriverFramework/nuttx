@@ -356,6 +356,7 @@ static const os_driver_entry k_drv_tbl[] =
 static const os_family_entry k_fam_tbl[] =
 {
   {
+    .name = "block",
     .family = OS_FAMILY_BLOCK,
     .family_config_size = (uint32_t)sizeof(os_block_family_config_t),
     .family_config_align = (uint32_t)_Alignof(os_block_family_config_t),

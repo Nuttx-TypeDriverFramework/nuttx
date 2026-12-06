@@ -9,6 +9,8 @@
 extern "C" {
 #endif
 
+struct os_device_desc;
+
 typedef struct os_eth
 {
   uint32_t v;
@@ -71,9 +73,10 @@ typedef struct os_eth_state
 
 os_result os_eth_open(const os_eth_alias *alias, os_eth *out);
 os_result os_eth_open_path(const char *path, os_eth *out);
-os_result os_eth_close(os_eth eth);
+os_result os_eth_open_device(const struct os_device_desc *dev, os_eth *out);
+os_result os_eth_close(os_eth eth, os_deadline deadline);
 
-/* Queries, event listener, and bounded MDIO diagnostics (no os_deadline) */
+/* Queries, event listener, and bounded MDIO diagnostics */
 
 os_result os_eth_get_info(os_eth eth, os_eth_info *out);
 os_result os_eth_get_state(os_eth eth, os_eth_state *out);

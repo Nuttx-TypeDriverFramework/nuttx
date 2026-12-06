@@ -10,6 +10,8 @@
 extern "C" {
 #endif
 
+struct os_device_desc;
+
 #define OS_CAN_MAX_DATA_LEN     64u
 #define OS_CAN_CLASSIC_MAX_LEN   8u
 #define OS_CAN_STD_ID_MAX       UINT32_C(0x7FF)
@@ -182,6 +184,13 @@ typedef enum os_can_error_detail
   OS_CAN_ERR_RX_OVERRUN      = 7u
 } os_can_error_detail;
 
+static inline os_can_error_detail os_can_result_detail(os_result res)
+{
+  return res.domain == OS_DOMAIN_CAN
+             ? (os_can_error_detail)res.detail
+             : OS_CAN_ERR_NONE;
+}
+
 /* Static capability and configuration snapshot */
 typedef struct os_can_info
 {
@@ -224,6 +233,11 @@ typedef enum os_can_event_mask
   OS_CAN_EV_RX_OVERRUN    = 1u << 5
 } os_can_event_mask;
 
+#define OS_CAN_EV_ALL \
+  (OS_CAN_EV_RX_READY | OS_CAN_EV_TX_COMPLETE | \
+   OS_CAN_EV_ERROR_WARNING | OS_CAN_EV_ERROR_PASSIVE | \
+   OS_CAN_EV_BUS_OFF | OS_CAN_EV_RX_OVERRUN)
+
 typedef struct os_can_listener
 {
   void (*on_event)(struct os_can_listener *self, uint32_t events);
@@ -232,6 +246,7 @@ typedef struct os_can_listener
 /* Lifecycle */
 os_result os_can_open(const os_can_alias *alias, os_can *out);
 os_result os_can_open_path(const char *path, os_can *out);
+os_result os_can_open_device(const struct os_device_desc *dev, os_can *out);
 os_result os_can_close(os_can can, os_deadline deadline);
 
 /* Transmit, drain, receive and abort */

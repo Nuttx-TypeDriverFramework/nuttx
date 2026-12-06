@@ -54,6 +54,28 @@ typedef struct os_spi_transfer_desc
   bool keep_cs_active;
 } os_spi_transfer_desc;
 
+typedef struct os_spi_info
+{
+  uint32_t bus_max_hz;
+  uint32_t max_hz;
+  uint32_t cs_id;
+  os_spi_mode mode;
+  uint8_t bits_per_word;
+  bool lsb_first;
+} os_spi_info;
+
+typedef struct os_spi_state
+{
+  uint64_t tx_bytes;
+  uint64_t rx_bytes;
+  uint32_t transfers;
+  uint32_t error_count;
+  uint32_t actual_hz;
+  uint32_t active_sessions;
+  bool busy;
+  bool open;
+} os_spi_state;
+
 os_result os_spi_open(const os_spi_alias *alias,
                       const os_spi_slave_config *slave,
                       os_spi *out);
@@ -64,6 +86,8 @@ os_result os_spi_open_device(const struct os_device_desc *bus_dev,
                              const os_spi_slave_config *slave,
                              os_spi *out);
 os_result os_spi_close(os_spi spi, os_deadline deadline);
+os_result os_spi_get_info(os_spi spi, os_spi_info *out);
+os_result os_spi_get_state(os_spi spi, os_spi_state *out);
 
 os_result os_spi_transfer(os_spi spi,
                           const uint8_t *tx_buf,

@@ -23,13 +23,8 @@ struct os_display_dev
   os_display_family_config_t  config;
   os_display_info             info;
 
-  uint16_t                    slot_index;
-  uint16_t                    generation;
-
   bool                        initialized;
   bool                        registered;
-  bool                        open;
-  bool                        closing;
   bool                        faulted;
 
   os_display_power_state      power;
@@ -60,8 +55,6 @@ struct os_display_dev
   uint32_t                    underrun_count;
   uint32_t                    tx_error_count;
   uint32_t                    present_drops;
-  uint32_t                    active_ops;
-  uint32_t                    quiesce_waiters;
 
   os_display_listener        *listener;
   uint32_t                    listener_mask;

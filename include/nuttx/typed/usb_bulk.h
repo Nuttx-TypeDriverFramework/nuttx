@@ -9,6 +9,8 @@
 extern "C" {
 #endif
 
+struct os_device_desc;
+
 typedef struct os_usb_bulk
 {
   uint32_t v;
@@ -43,6 +45,28 @@ typedef enum os_usb_bulk_event_mask
   (OS_USB_BULK_EV_RX_READY | OS_USB_BULK_EV_TX_DONE | \
    OS_USB_BULK_EV_CONNECTED | OS_USB_BULK_EV_DISCONNECTED)
 
+/* Static USB Vendor Bulk endpoint and buffer configuration snapshot */
+
+typedef struct os_usb_bulk_info
+{
+  uint32_t rx_buf_bytes;
+  uint32_t tx_buf_bytes;
+  uint16_t max_packet_size;
+  uint8_t  interface_number;
+  uint8_t  in_ep;  /* Bulk IN bEndpointAddress (0x80 | ep_num) */
+  uint8_t  out_ep; /* Bulk OUT bEndpointAddress (ep_num) */
+} os_usb_bulk_info;
+
+typedef struct os_usb_bulk_state
+{
+  bool     configured;
+  bool     rx_packet_ready;
+  uint16_t active_mps;
+  uint32_t rx_packet_len;
+  uint64_t rx_bytes;
+  uint64_t tx_bytes;
+} os_usb_bulk_state;
+
 typedef struct os_usb_bulk_listener
 {
   void (*on_event)(struct os_usb_bulk_listener *self, uint32_t events);
@@ -50,6 +74,8 @@ typedef struct os_usb_bulk_listener
 
 os_result os_usb_bulk_open(const os_usb_bulk_alias *alias, os_usb_bulk *out);
 os_result os_usb_bulk_open_path(const char *path, os_usb_bulk *out);
+os_result os_usb_bulk_open_device(const struct os_device_desc *dev,
+                                  os_usb_bulk *out);
 os_result os_usb_bulk_close(os_usb_bulk bulk, os_deadline deadline);
 
 os_result os_usb_bulk_send_packet(os_usb_bulk bulk,
@@ -64,7 +90,8 @@ os_result os_usb_bulk_recv_packet(os_usb_bulk bulk,
                                   os_deadline deadline,
                                   uint32_t *out_len);
 os_result os_usb_bulk_abort(os_usb_bulk bulk);
-os_result os_usb_bulk_is_connected(os_usb_bulk bulk, bool *out_connected);
+os_result os_usb_bulk_get_info(os_usb_bulk bulk, os_usb_bulk_info *out);
+os_result os_usb_bulk_get_state(os_usb_bulk bulk, os_usb_bulk_state *out);
 os_result os_usb_bulk_set_listener(os_usb_bulk bulk,
                                    os_usb_bulk_listener *listener,
                                    uint32_t event_mask);

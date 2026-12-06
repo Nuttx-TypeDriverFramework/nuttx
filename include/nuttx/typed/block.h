@@ -68,6 +68,23 @@ typedef enum os_block_event_mask
   OS_BLOCK_EV_IO_ERROR       = 1u << 2
 } os_block_event_mask;
 
+#define OS_BLOCK_EV_ALL \
+  (OS_BLOCK_EV_MEDIA_INSERTED | OS_BLOCK_EV_MEDIA_REMOVED | \
+   OS_BLOCK_EV_IO_ERROR)
+
+typedef struct os_block_state
+{
+  uint64_t read_sectors;
+  uint64_t write_sectors;
+  uint64_t trim_sectors;
+  uint32_t error_count;
+  uint32_t media_generation;
+  bool     open;
+  bool     media_stale;
+  bool     read_only;
+  bool     vfs_mounted;
+} os_block_state;
+
 typedef struct os_block_listener
 {
   void (*on_event)(struct os_block_listener *self, uint32_t events);
@@ -106,6 +123,7 @@ os_result os_block_open_device(const struct os_device_desc *dev, os_block *out);
 os_result os_block_close(os_block blk, os_deadline deadline);
 
 os_result os_block_get_info(os_block blk, os_block_info *out);
+os_result os_block_get_state(os_block blk, os_block_state *out);
 
 os_result os_block_read(os_block blk,
                         uint64_t start_lba,

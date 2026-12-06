@@ -89,5 +89,12 @@ public interface IDeviceNode
     CValue HwConfig { get; }
     CValue FamilyConfig { get; }
     IEnumerable<StorageRequest> Storage { get; }
+    bool SupportsAlias => Family is not null &&
+        !string.Equals(Family.Name, "none", StringComparison.OrdinalIgnoreCase);
     void Validate(ValidationContext ctx);
+}
+
+public interface IValidatedStorageNode
+{
+    bool IsStorageValidated(StorageRequest request);
 }

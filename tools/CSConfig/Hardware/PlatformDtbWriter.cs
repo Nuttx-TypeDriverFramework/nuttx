@@ -362,6 +362,139 @@ public static class PlatformDtbWriter
         return list;
     }
 
+    public static IReadOnlyList<IDeviceNode> CollectReferencedDevices(IDeviceNode device)
+    {
+        ArgumentNullException.ThrowIfNull(device);
+        var refs = new List<IDeviceNode>();
+        var seen = new HashSet<IDeviceNode>(ReferenceEqualityComparer.Instance);
+
+        void Walk(CValue? value)
+        {
+            switch (value)
+            {
+                case null:
+                    return;
+                case CRefNode rn:
+                    if (rn.Node is not null && seen.Add(rn.Node))
+                        refs.Add(rn.Node);
+                    return;
+                case CStruct st:
+                    foreach (var field in st.Fields)
+                        Walk(field.Value);
+                    return;
+                case CArray arr:
+                    foreach (var item in arr.Items)
+                        Walk(item);
+                    return;
+            }
+        }
+
+        if (device.Resources is not null)
+        {
+            foreach (var res in device.Resources)
+            {
+                if (res is not null)
+                    Walk(res.Config);
+            }
+        }
+
+        Walk(device.FamilyConfig);
+        Walk(device.HwConfig);
+        return refs;
+    }
+
+    public static IReadOnlyList<IDeviceNode> OrderDevices(
+        IEnumerable<IDeviceNode> rawDevices,
+        out IReadOnlyList<IDeviceNode> cyclicDevices)
+    {
+        ArgumentNullException.ThrowIfNull(rawDevices);
+        IReadOnlyList<IDeviceNode> devices = rawDevices as IReadOnlyList<IDeviceNode> ?? rawDevices.ToArray();
+        int count = devices.Count;
+        if (count == 0)
+        {
+            cyclicDevices = [];
+            return devices;
+        }
+
+        var firstIndexByNode = new Dictionary<IDeviceNode, int>(ReferenceEqualityComparer.Instance);
+        for (int i = 0; i < count; i++)
+            firstIndexByNode.TryAdd(devices[i], i);
+
+        var dependents = new List<int>[count];
+        var inDegree = new int[count];
+        for (int i = 0; i < count; i++)
+            dependents[i] = [];
+
+        var addedPrereqs = new HashSet<int>();
+        for (int i = 0; i < count; i++)
+        {
+            addedPrereqs.Clear();
+            var d = devices[i];
+
+            void AddPrereq(IDeviceNode? dep)
+            {
+                if (dep is null)
+                    return;
+                if (firstIndexByNode.TryGetValue(dep, out int depIdx) && addedPrereqs.Add(depIdx))
+                {
+                    dependents[depIdx].Add(i);
+                    inDegree[i]++;
+                }
+            }
+
+            AddPrereq(d.Parent);
+            foreach (var refDev in CollectReferencedDevices(d))
+                AddPrereq(refDev);
+        }
+
+        var ready = new SortedSet<(int Level, string Name, int Index)>(DeviceOrderComparer.Instance);
+        var visited = new bool[count];
+        for (int i = 0; i < count; i++)
+        {
+            if (inDegree[i] == 0)
+                ready.Add(((int)devices[i].Level, devices[i].Name ?? string.Empty, i));
+        }
+
+        var ordered = new List<IDeviceNode>(count);
+        while (ready.Count > 0)
+        {
+            var min = ready.Min;
+            ready.Remove(min);
+            visited[min.Index] = true;
+            ordered.Add(devices[min.Index]);
+
+            foreach (int depConsumer in dependents[min.Index])
+            {
+                int next = --inDegree[depConsumer];
+                if (next == 0)
+                    ready.Add(((int)devices[depConsumer].Level, devices[depConsumer].Name ?? string.Empty, depConsumer));
+            }
+        }
+
+        if (ordered.Count < count)
+        {
+            var rem = new List<(int Level, string Name, int Index)>(count - ordered.Count);
+            for (int i = 0; i < count; i++)
+            {
+                if (!visited[i])
+                    rem.Add(((int)devices[i].Level, devices[i].Name ?? string.Empty, i));
+            }
+            rem.Sort(DeviceOrderComparer.Instance);
+            var cycles = new List<IDeviceNode>(rem.Count);
+            foreach (var item in rem)
+            {
+                var node = devices[item.Index];
+                cycles.Add(node);
+                ordered.Add(node);
+            }
+            cyclicDevices = cycles;
+            return ordered;
+        }
+
+        cyclicDevices = [];
+        return ordered;
+    }
+
     private static IReadOnlyList<IDeviceNode> SortAndValidateDevices(IReadOnlyList<IDeviceNode> devices, string boardName, SourceRef boardSrc)
     {
         var seenNames = new HashSet<string>(StringComparer.Ordinal);
@@ -377,65 +510,34 @@ public static class PlatformDtbWriter
                 throw new InvalidDataException($"{d.Source.File}:{d.Source.Member} OSCFG_TOPOLOGY: Duplicate device node reference '{d.Name}' on board '{boardName}'.");
         }
 
-        var children = new Dictionary<IDeviceNode, List<IDeviceNode>>(ReferenceEqualityComparer.Instance);
-        var inDegree = new Dictionary<IDeviceNode, int>(ReferenceEqualityComparer.Instance);
-        var indexOf = new Dictionary<IDeviceNode, int>(ReferenceEqualityComparer.Instance);
-
-        for (int i = 0; i < devices.Count; i++)
-        {
-            var d = devices[i];
-            children[d] = [];
-            inDegree[d] = 0;
-            indexOf[d] = i;
-        }
-
         foreach (var d in devices)
         {
-            if (d.Parent is null)
-                continue;
-            if (ReferenceEquals(d.Parent, d))
-                throw new InvalidDataException($"{d.Source.File}:{d.Source.Member} OSCFG_TOPOLOGY: Device '{d.Name}' cannot be its own parent.");
-            if (!nodeSet.Contains(d.Parent))
-                throw new InvalidDataException($"{d.Source.File}:{d.Source.Member} OSCFG_TOPOLOGY: Device '{d.Name}' references missing parent '{d.Parent.Name}' on board '{boardName}'.");
-
-            children[d.Parent].Add(d);
-            inDegree[d] = inDegree[d] + 1;
-        }
-
-        var ready = new SortedSet<(int Level, string Name, int Index)>(DeviceOrderComparer.Instance);
-        for (int i = 0; i < devices.Count; i++)
-        {
-            if (inDegree[devices[i]] == 0)
-                ready.Add(((int)devices[i].Level, devices[i].Name, i));
-        }
-
-        var ordered = new List<IDeviceNode>(devices.Count);
-        while (ready.Count > 0)
-        {
-            var min = ready.Min;
-            ready.Remove(min);
-            var node = devices[min.Index];
-            ordered.Add(node);
-
-            foreach (var child in children[node])
+            if (d.Parent is { } parent)
             {
-                int next = inDegree[child] - 1;
-                inDegree[child] = next;
-                if (next == 0)
-                    ready.Add(((int)child.Level, child.Name, indexOf[child]));
+                if (ReferenceEquals(parent, d))
+                    throw new InvalidDataException($"{d.Source.File}:{d.Source.Member} OSCFG_TOPOLOGY: Device '{d.Name}' cannot be its own parent.");
+                if (!nodeSet.Contains(parent))
+                    throw new InvalidDataException($"{d.Source.File}:{d.Source.Member} OSCFG_TOPOLOGY: Device '{d.Name}' references missing parent '{parent.Name}' on board '{boardName}'.");
+            }
+
+            foreach (var refDev in CollectReferencedDevices(d))
+            {
+                if (ReferenceEquals(refDev, d))
+                    throw new InvalidDataException($"{d.Source.File}:{d.Source.Member} OSCFG_TOPOLOGY: Device '{d.Name}' cannot reference itself via CRefNode.");
+                if (!nodeSet.Contains(refDev))
+                    throw new InvalidDataException($"{d.Source.File}:{d.Source.Member} OSCFG_TOPOLOGY: Device '{d.Name}' CRefNode references unknown device '{refDev.Name}' on board '{boardName}'.");
             }
         }
 
-        if (ordered.Count < devices.Count)
+        IReadOnlyList<IDeviceNode> ordered = OrderDevices(devices, out IReadOnlyList<IDeviceNode> cycleDevices);
+        if (cycleDevices.Count > 0)
         {
-            var orderedSet = new HashSet<IDeviceNode>(ordered, ReferenceEqualityComparer.Instance);
-            var cycleDevices = devices.Where(d => !orderedSet.Contains(d)).ToArray();
-            var cycleSrc = cycleDevices.Length > 0 ? cycleDevices[0].Source : boardSrc;
+            var cycleSrc = cycleDevices[0].Source ?? boardSrc;
             var cycleNames = cycleDevices
                 .Select(d => d.Name)
                 .OrderBy(n => n, StringComparer.Ordinal);
             throw new InvalidDataException(
-                $"{cycleSrc.File}:{cycleSrc.Member} OSCFG_TOPOLOGY: Cycle detected in device parent hierarchy involving: {string.Join(", ", cycleNames)}.");
+                $"{cycleSrc.File}:{cycleSrc.Member} OSCFG_TOPOLOGY: Cyclic device dependency detected involving: {string.Join(", ", cycleNames)}.");
         }
 
         return ordered;

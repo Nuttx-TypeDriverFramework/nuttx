@@ -24,8 +24,6 @@ struct os_can_dev
   uint32_t                rx_head;
   uint32_t                rx_tail;
   uint32_t                rx_count;
-  uint16_t                slot_index;
-  uint16_t                generation;
   uint64_t                rx_frames;
   uint64_t                tx_frames;
   uint32_t                rx_hw_overrun_count;
@@ -34,10 +32,6 @@ struct os_can_dev
   uint32_t                error_warning_count;
   uint32_t                error_passive_count;
   uint32_t                bus_off_count;
-  uint32_t                active_ops;
-  uint32_t                active_callbacks;
-  uint32_t                listener_drain_waiters;
-  uint32_t                abort_seq;
   uint32_t                tx_space_seq;
   os_can_listener        *listener;
   uint32_t                listener_mask;
@@ -46,17 +40,14 @@ struct os_can_dev
   bool                    reader_busy;
   bool                    reader_waiting;
   bool                    tx_waiting;
-  bool                    active;
   bool                    initialized;
   bool                    registered;
-  bool                    open;
-  bool                    closing;
-  _Alignas(uint64_t) uint64_t sync_storage[24];
+  _Alignas(uint64_t) uint64_t sync_storage[32];
 };
 
 _Static_assert(sizeof(((struct os_can_dev *)0)->sync_storage) ==
-                 24u * sizeof(uint64_t),
-               "os_can_dev.sync_storage must be 192 bytes");
+                 32u * sizeof(uint64_t),
+               "os_can_dev.sync_storage must be 256 bytes");
 _Static_assert((offsetof(struct os_can_dev, sync_storage) %
                  _Alignof(uint64_t)) == 0u,
                "os_can_dev.sync_storage must be 8-byte aligned");

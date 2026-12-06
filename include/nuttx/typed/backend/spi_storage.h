@@ -24,6 +24,10 @@ struct os_spi_bus
   os_spi_slave_config applied_slave;
   uint32_t actual_hz;
   uint32_t open_count;
+  uint64_t tx_bytes;
+  uint64_t rx_bytes;
+  uint32_t transfers;
+  uint32_t error_count;
   os_spi_slave_session *sessions_head;
   os_spi_slave_session *active_session;
   bool has_applied_slave;

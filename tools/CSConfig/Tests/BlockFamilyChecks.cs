@@ -60,12 +60,13 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
 {
     string[] expectedPackages =
     [
-        "uart", "spi", "i2c", "mtd", "block",
-        "usb_dev", "usb_serial", "usb_bulk", "usb_msc", "usb_net",
-        "gpio", "pwm", "adc", "adc_stream", "can", "eth", "display"
+        "gpio", "pwm",
+        "uart", "spi", "i2c", "can", "adc", "adc_stream", "eth",
+        "mtd", "block", "usb_dev",
+        "display", "usb_serial", "usb_bulk", "usb_msc", "usb_net"
     ];
     Assert(NuttXFamilyRegistry.All.Select(p => p.Family.Name).SequenceEqual(expectedPackages, StringComparer.Ordinal),
-        "NuttXFamilyRegistry.All must contain exact ordered packages [uart, spi, i2c, mtd, block, usb_dev, usb_serial, usb_bulk, usb_msc, usb_net, gpio, pwm, adc, adc_stream, can, eth, display].");
+        "NuttXFamilyRegistry.All must contain exact teardown-ordered packages [gpio, pwm, uart, spi, i2c, can, adc, adc_stream, eth, mtd, block, usb_dev, display, usb_serial, usb_bulk, usb_msc, usb_net].");
 
     foreach (var (key, macro) in new (string, string)[]
     {
@@ -454,8 +455,9 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
             Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
             AlsoSupport = [SdmmcSlotNodeBase.Support(FakeSdmmcSlotNode.DriverDef, maxDevices: 100_000u, transport: TransportMode.Dma)]
         }));
-        Assert(largeSupProfile.BlockCapacity[BlockFamily.DevicesBudgetKey] == 100_000u &&
-               largeSupProfile.BlockCapacity[BlockFamily.BounceBytesBudgetKey] == 100_000u * 4096u,
+        var largeSupCap = largeSupProfile.GetFamilyCapacity(BlockFamily.Ref);
+        Assert(largeSupCap[BlockFamily.DevicesBudgetKey] == 100_000u &&
+               largeSupCap[BlockFamily.BounceBytesBudgetKey] == 100_000u * 4096u,
             "maxDevices=100_000u Support must validate without OverflowException.");
     }
 
@@ -782,9 +784,10 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
                 Capacity = [BlockFamily.Max(devices: 3u)]
             },
             devices: [new FakeSdmmcSlotNode("sd0", FakeBlockChip.Instance, transport: TransportMode.Dma, bounceSectors: 8u)]));
-        Assert(dmaScaledProfile.BlockCapacity[BlockFamily.DevicesBudgetKey] == 3u &&
-               dmaScaledProfile.BlockCapacity[BlockFamily.BounceBytesBudgetKey] == 12_288u,
-            $"[EXP-08] Expected DMA-scaled BlockCapacity {{devices:3, bounceBytes:12288}}, got {dmaScaledProfile.BlockCapacity[BlockFamily.BounceBytesBudgetKey]}.");
+        var dmaScaledCap = dmaScaledProfile.GetFamilyCapacity(BlockFamily.Ref);
+        Assert(dmaScaledCap[BlockFamily.DevicesBudgetKey] == 3u &&
+               dmaScaledCap[BlockFamily.BounceBytesBudgetKey] == 12_288u,
+            $"[EXP-08] Expected DMA-scaled BlockCapacity {{devices:3, bounceBytes:12288}}, got {dmaScaledCap[BlockFamily.BounceBytesBudgetKey]}.");
 
         var pollUnscaledProfile = HardwareProfile.From(new CustomFirmwareBoard(
             new FirmwareDecl
@@ -793,10 +796,11 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
                 Capacity = [BlockFamily.Max(devices: 3u)]
             },
             devices: [new FakeSdmmcSlotNode("sd0", FakeBlockChip.Instance, transport: TransportMode.Poll)]));
-        Assert(pollUnscaledProfile.BlockCapacity[BlockFamily.DevicesBudgetKey] == 3u &&
-               pollUnscaledProfile.BlockCapacity[BlockFamily.BounceBytesBudgetKey] == 0u &&
+        var pollUnscaledCap = pollUnscaledProfile.GetFamilyCapacity(BlockFamily.Ref);
+        Assert(pollUnscaledCap[BlockFamily.DevicesBudgetKey] == 3u &&
+               pollUnscaledCap[BlockFamily.BounceBytesBudgetKey] == 0u &&
                !pollUnscaledProfile.RequiresDma,
-            $"[EXP-08] Expected Poll-only BlockCapacity {{devices:3, bounceBytes:0}}, got {pollUnscaledProfile.BlockCapacity[BlockFamily.BounceBytesBudgetKey]}.");
+            $"[EXP-08] Expected Poll-only BlockCapacity {{devices:3, bounceBytes:0}}, got {pollUnscaledCap[BlockFamily.BounceBytesBudgetKey]}.");
 
         // [EXP-06]:
         //   1) ExternalMemoryWindows on MainBoard enables Tier-2B DMA master 15 validation AND alters fingerprint;
@@ -1020,10 +1024,11 @@ try
         [(derivedBoard, "devicetree/derived/dual_emmc.cs")],
         mainSourceFile: "devicetree/board.cs");
 
-    Assert(fullProfile.BlockCapacity.Count == 2 &&
-           fullProfile.BlockCapacity[BlockFamily.DevicesBudgetKey] == 2u &&
-           fullProfile.BlockCapacity[BlockFamily.BounceBytesBudgetKey] == 12_288u,
-        $"Expected BlockCapacity == {{devices:2, bounceBytes:12288}}, got [{string.Join(", ", fullProfile.BlockCapacity.Select(kv => $"{kv.Key}:{kv.Value}"))}].");
+    var fullBlockCap = fullProfile.GetFamilyCapacity(BlockFamily.Ref);
+    Assert(fullBlockCap.Count == 2 &&
+           fullBlockCap[BlockFamily.DevicesBudgetKey] == 2u &&
+           fullBlockCap[BlockFamily.BounceBytesBudgetKey] == 12_288u,
+        $"Expected BlockCapacity == {{devices:2, bounceBytes:12288}}, got [{string.Join(", ", fullBlockCap.Select(kv => $"{kv.Key}:{kv.Value}"))}].");
     Assert(fullProfile.RequiresDma, "PositiveMainSdmmcBoard must require OS_DMA via built-in IDMA.");
 
     var reqSyms = fullProfile.ConfigRequirements.Where(r => r.Required).Select(r => r.Symbol).ToHashSet(StringComparer.Ordinal);
@@ -1159,9 +1164,10 @@ try
 
     // Also test Tier-2B / Poll mode (zero bounceSectors): zero g_os_block_bounce_pool emitted, compiles cleanly
     var pollZeroBounceProfile = HardwareProfile.From(new PollZeroBounceBlockBoard(), mainSourceFile: "devicetree/board.cs");
+    var pollZeroBounceCap = pollZeroBounceProfile.GetFamilyCapacity(BlockFamily.Ref);
     Assert(!pollZeroBounceProfile.RequiresDma &&
-           pollZeroBounceProfile.BlockCapacity[BlockFamily.DevicesBudgetKey] == 1u &&
-           pollZeroBounceProfile.BlockCapacity[BlockFamily.BounceBytesBudgetKey] == 0u,
+           pollZeroBounceCap[BlockFamily.DevicesBudgetKey] == 1u &&
+           pollZeroBounceCap[BlockFamily.BounceBytesBudgetKey] == 0u,
         "PollZeroBounceBlockBoard must have 0 bounceBytes and RequiresDma==false.");
     string outPollDir = Path.Combine(work.FullName, "out-poll");
     PlatformArtifacts.Write(outPollDir, pollZeroBounceProfile);
@@ -2149,7 +2155,6 @@ internal sealed class FakeBlockChip : IChip
         ["core"] = "cortex-m7",
         ["isa"] = "thumb",
         ["cpu_flags"] = "-mcpu=cortex-m7 -mthumb",
-        ["cmsis_part_define"] = "STM32H723xx",
         ["flash_base"] = "0x08000000",
         ["flash_bytes"] = "1048576",
         ["ram_base"] = "0x24000000",

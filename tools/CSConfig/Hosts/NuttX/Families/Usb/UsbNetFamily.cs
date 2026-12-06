@@ -84,6 +84,10 @@ public sealed class UsbNetFamily : IFamilyPackage
 
     public string? FingerprintCapTag => "usb_net_cap";
 
+    public string? ResetFunction => "os_usb_net_family_reset";
+
+    public int TeardownOrder => 44;
+
     public string? DescribeDevice(IDeviceNode node)
     {
         if (node is UsbNetFunction net)

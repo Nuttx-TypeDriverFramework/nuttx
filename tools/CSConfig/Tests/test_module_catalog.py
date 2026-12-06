@@ -57,6 +57,9 @@ class ModuleCatalogChecks(unittest.TestCase):
         self.assertEqual(modules[1].paths.native_dir, self.driver.resolve())
         self.assertEqual(modules[2].paths.native_dir, self.phy.resolve())
         self.assertIsNone(modules[3].paths.native_dir)
+        # SoC owns the shared flash.ld by default; boards omit flash.ld unless overriding.
+        self.assertEqual(modules[0].paths.linker_script, (self.soc / "native/scripts/flash.ld").resolve())
+        self.assertIsNone(modules[3].paths.linker_script)
 
         self.assertEqual(catalog.resolve("stm32h723zg:nsh")[0].key, "ICS.stm32h723zg:nsh")
         self.assertEqual(catalog.resolve("sim:nsh")[1], [])
@@ -67,8 +70,13 @@ class ModuleCatalogChecks(unittest.TestCase):
 
         relocated = self.extra / "relocated-board"
         shutil.copytree(self.board, relocated)
+        override_ld = relocated / "native/scripts/flash.ld"
+        override_ld.parent.mkdir(parents=True, exist_ok=True)
+        override_ld.write_text("/* board override */\n", encoding="utf-8")
         other = self.catalog([relocated, self.soc, self.driver, self.phy])
-        self.assertEqual(other.resolve(board.key)[0].module.root, relocated.resolve())
+        relocated_board, _ = other.resolve(board.key)
+        self.assertEqual(relocated_board.module.root, relocated.resolve())
+        self.assertEqual(relocated_board.module.paths.linker_script, override_ld.resolve())
 
     def test_registration_conflict_and_isolation(self):
         # Overlapping paths identify one physical manifest.

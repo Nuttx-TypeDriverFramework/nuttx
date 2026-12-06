@@ -69,15 +69,11 @@ struct os_usb_net_port
   os_usb_function             fn;
   os_usb_net_family_config_t  config;
 
-  uint16_t                    slot_index;
-  uint16_t                    generation;
   uint16_t                    active_mps;
   os_usb_speed                speed;
 
   bool                        initialized;
   bool                        registered;
-  bool                        open;
-  bool                        closing;
   bool                        resetting;
   bool                        configured;
   bool                        link_up;
@@ -120,11 +116,8 @@ struct os_usb_net_port
   uint32_t                    tx_busy_count;
   uint32_t                    link_changes;
 
-  /* Lifecycle & callback synchronization */
+  /* Connection epoch */
   uint32_t                    conn_gen;
-  uint32_t                    active_ops;
-  uint32_t                    callback_running;
-  uint32_t                    quiesce_waiters;
 
   os_usb_net_listener        *listener;
   uint32_t                    listener_mask;

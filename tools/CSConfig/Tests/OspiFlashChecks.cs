@@ -22,6 +22,24 @@ string socManifest = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7
 string baseBaseline = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs", "nsh.csconfig");
 var h723 = STM32H723ZGT6.Chip;
 
+// 0. Vendor orthogonality: ST OSPI host node must have zero Winbond/W25Q coupling,
+//    and Winbond NOR spec in modules/Winbond must have zero ST/stm32/HAL_ coupling.
+{
+    string stOspiHost = File.ReadAllText(Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "host", "Stm32H7OspiFlashNode.cs"));
+    Check(!stOspiHost.Contains("W25Q", StringComparison.OrdinalIgnoreCase) &&
+          !stOspiHost.Contains("Winbond", StringComparison.OrdinalIgnoreCase) &&
+          !stOspiHost.Contains("0x00EF4020", StringComparison.OrdinalIgnoreCase),
+        "Stm32H7OspiFlashNode.cs must be vendor-neutral and contain no Winbond/W25Q512JV preset or JEDEC ID.");
+
+    string w25SpecPath = Path.Combine(repoRoot, "modules", "Winbond", "devices", "w25qxx", "host", "W25qxxNorSpec.cs");
+    Check(File.Exists(w25SpecPath), $"Missing Winbond NOR spec file: {w25SpecPath}");
+    string w25Spec = File.ReadAllText(w25SpecPath);
+    Check(!w25Spec.Contains("ST.", StringComparison.Ordinal) &&
+          !w25Spec.Contains("stm32", StringComparison.OrdinalIgnoreCase) &&
+          !w25Spec.Contains("HAL_", StringComparison.OrdinalIgnoreCase),
+        "W25qxxNorSpec.cs must contain zero ST/stm32/HAL references.");
+}
+
 // 1. Positive: Real ICS V1.3 board (33 devices: +ospi0 Stage 30) & board_b identical fingerprint
 {
     var profile = BoardTreeLoader.Load(boardManifest, socManifest);
@@ -171,7 +189,7 @@ var h723 = STM32H723ZGT6.Chip;
             "ospi0", h723, clk, h723.OCTOSPI1,
             ncs: h723.PG6, clk: h723.PB2,
             io0: h723.PF8, io1: h723.PF8, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiNorProfile.W25Q512JV, maxHz: 100_000_000),
+            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000),
         MakeConsoleUart(h723, clk)
     ]), "OSCFG_PIN_CONFLICT");
 
@@ -181,7 +199,7 @@ var h723 = STM32H723ZGT6.Chip;
             "ospi0", h723, clk, h723.OCTOSPI1,
             ncs: h723.PG6, clk: h723.PA0, // PA0 does not carry OCTOSPIM_P1_CLK
             io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiNorProfile.W25Q512JV, maxHz: 100_000_000),
+            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000),
         MakeConsoleUart(h723, clk)
     ]), "OSCFG_PIN_CONFLICT");
 
@@ -191,7 +209,7 @@ var h723 = STM32H723ZGT6.Chip;
             "ospi0", h723, clk, h723.OCTOSPI1,
             ncs: h723.PG6, clk: h723.PB2,
             io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiNorProfile.W25Q512JV, maxHz: 100_000_000),
+            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000),
         Stm32H7Gpio.Output("clash", h723, h723.PF8),
         MakeConsoleUart(h723, clk)
     ]), "OSCFG_PIN_CONFLICT");
@@ -207,7 +225,7 @@ var h723 = STM32H723ZGT6.Chip;
             "ospi0", h723, clk, h723.OCTOSPI1,
             ncs: h723.PG6, clk: h723.PB2,
             io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiNorProfile.W25Q512JV, maxHz: 100_000_000,
+            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000,
             clockPrescalerOverride: 0),
         MakeConsoleUart(h723, clk)
     ]), "OSCFG_CLOCK_CONFLICT");
@@ -218,7 +236,7 @@ var h723 = STM32H723ZGT6.Chip;
             "ospi0", h723, clk, h723.OCTOSPI1,
             ncs: h723.PG6, clk: h723.PB2,
             io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiNorProfile.W25Q512JV, maxHz: 100_000_000,
+            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000,
             clockPrescalerOverride: 257),
         MakeConsoleUart(h723, clk)
     ]), "OSCFG_CLOCK_CONFLICT");
@@ -229,7 +247,7 @@ var h723 = STM32H723ZGT6.Chip;
             "ospi0", h723, clk, h723.OCTOSPI1,
             ncs: h723.PG6, clk: h723.PB2,
             io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiNorProfile.W25Q512JV, maxHz: 500_000), // 200M/256 = 781.25 kHz > 500 kHz
+            profile: OspiFixtures.TestNor64Mb, maxHz: 500_000), // 200M/256 = 781.25 kHz > 500 kHz
         MakeConsoleUart(h723, clk)
     ]), "OSCFG_CLOCK_CONFLICT");
 
@@ -239,7 +257,7 @@ var h723 = STM32H723ZGT6.Chip;
             "ospi0", h723, clk, h723.OCTOSPI1,
             ncs: h723.PG6, clk: h723.PB2,
             io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiNorProfile.W25Q512JV, maxHz: 120_000_000), // W25Q512JV ceiling is 104 MHz
+            profile: OspiFixtures.TestNor64Mb, maxHz: 120_000_000), // W25Q512JV ceiling is 104 MHz
         MakeConsoleUart(h723, clk)
     ]), "OSCFG_CLOCK_CONFLICT");
 
@@ -249,7 +267,7 @@ var h723 = STM32H723ZGT6.Chip;
             "ospi0", h723, clk, h723.OCTOSPI1,
             ncs: h723.PG6, clk: h723.PB2,
             io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiNorProfile.W25Q512JV, maxHz: 100_000_000,
+            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000,
             clockPrescalerOverride: 1), // 200 MHz / 1 = 200 MHz > 100 MHz
         MakeConsoleUart(h723, clk)
     ]), "OSCFG_CLOCK_CONFLICT");
@@ -265,7 +283,7 @@ var h723 = STM32H723ZGT6.Chip;
             "ospi0", h723, clk, h723.OCTOSPI1,
             ncs: h723.PG6, clk: h723.PB2,
             io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiNorProfile.W25Q512JV, maxHz: 100_000_000,
+            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000,
             transport: TransportMode.Dma),
         MakeConsoleUart(h723, clk)
     ]), "OSCFG_DMA_DOMAIN");
@@ -276,10 +294,10 @@ var h723 = STM32H723ZGT6.Chip;
             "ospi0", h723, clk, h723.OCTOSPI1,
             ncs: h723.PG6, clk: h723.PB2,
             io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiNorProfile.W25Q512JV, maxHz: 100_000_000,
+            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000,
             nvicPriority: 7),
         MakeConsoleUart(h723, clk)
-    ]), "OSCFG_TOPOLOGY");
+    ]), "OSCFG_IRQ_CONFLICT");
 }
 
 // 5. Positive: Poll transport mode + AllowXipExecute=false -> Read-only MemoryWindow & 3 resources (no IRQ)
@@ -291,7 +309,7 @@ var h723 = STM32H723ZGT6.Chip;
             "ospi0", h723, clk, h723.OCTOSPI1,
             ncs: h723.PG6, clk: h723.PB2,
             io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiNorProfile.W25Q512JV, maxHz: 100_000_000,
+            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000,
             allowXipExecute: false,
             transport: TransportMode.Poll),
         MakeConsoleUart(h723, clk)
@@ -334,12 +352,12 @@ var h723 = STM32H723ZGT6.Chip;
             "ospi0", h723, clk, h723.OCTOSPI1,
             ncs: h723.PG6, clk: h723.PB2,
             io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiNorProfile.W25Q512JV, maxHz: 100_000_000),
+            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000),
         Stm32H7OspiFlash.CreateQuad(
             "ospi1", h723, clk, h723.OCTOSPI2,
             ncs: h723.PB6, clk: h723.PF10, // Port 1 pins, NOT Port 2!
             io0: h723.PD11, io1: h723.PD12, io2: h723.PE2, io3: h723.PD13,
-            profile: OspiNorProfile.W25Q512JV, maxHz: 100_000_000),
+            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000),
         MakeConsoleUart(h723, clk)
     ]), "OSCFG_PIN_CONFLICT");
 
@@ -350,12 +368,12 @@ var h723 = STM32H723ZGT6.Chip;
             "ospi0", h723, clk, h723.OCTOSPI1,
             ncs: h723.PG6, clk: h723.PB2,
             io0: h723.PF8, io1: h723.PF9, io2: h723.PF7, io3: h723.PF6,
-            profile: OspiNorProfile.W25Q512JV, maxHz: 100_000_000),
+            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000),
         Stm32H7OspiFlash.CreateQuad(
             "ospi1", h723, clk, h723.OCTOSPI2,
             ncs: h723.PG12, clk: h723.PF4,
             io0: h723.PF0, io1: h723.PF1, io2: h723.PF2, io3: h723.PF3,
-            profile: OspiNorProfile.W25Q512JV, maxHz: 100_000_000),
+            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000),
         MakeConsoleUart(h723, clk)
     ]);
 
@@ -640,6 +658,24 @@ static Stm32H7ClockPlanAdapter MakeClockPlan(OspiClockSource ospiSrc) => Stm32H7
 static Stm32H7UartNode MakeConsoleUart(PartSelection chip, Stm32H7ClockPlanAdapter clk) =>
     Stm32H7Uart.Create("uart0", chip, clk, chip.USART1, chip.PA9, chip.PA10, UartFamily.Line(115200), UartRx.Raw());
 
+static class OspiFixtures
+{
+    public static OspiNorProfile TestNor64Mb { get; } = new(
+        Name: "TestNor64Mb",
+        ExpectedJedecId: 0x00EF4020u,
+        TotalBytes: 64u * 1024u * 1024u,
+        EraseSize: 4096u,
+        BlockEraseSize: 65536u,
+        PageSize: 256u,
+        QuadReadCmd: 0x6C,
+        QuadReadDummy: 8,
+        QuadProgCmd: 0x34,
+        SectorEraseCmd: 0x21,
+        BlockEraseCmd: 0xDC,
+        VolatileQeWrite: true,
+        MaxHz: 104_000_000u);
+}
+
 sealed class OspiTestBoard(PartSelection chip, Stm32H7ClockPlanAdapter clk, Func<IEnumerable<IDeviceNode>> devicesFactory) : BoardDefinition
 {
     public override string Name => "ospi-test";
@@ -702,7 +738,7 @@ sealed class SingleOspiPlusW25qSupportBoard : BoardDefinition
             "ospi0", H723, Clk, H723.OCTOSPI1,
             ncs: H723.PG6, clk: H723.PB2,
             io0: H723.PF8, io1: H723.PF9, io2: H723.PF7, io3: H723.PF6,
-            profile: OspiNorProfile.W25Q512JV, maxHz: 100_000_000)
+            profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000)
     ];
     public override Aliases Aliases => new() { ["debug"] = "uart0" };
     public override Chosen Chosen => new() { Console = "uart0" };
@@ -729,12 +765,12 @@ sealed class DerivedDualOspiOverQuotaBoard : DerivedBoard<SingleOspiPlusW25qSupp
                     "ospi0", h7, clk, h7.OCTOSPI1,
                     ncs: h7.PG6, clk: h7.PB2,
                     io0: h7.PF8, io1: h7.PF9, io2: h7.PF7, io3: h7.PF6,
-                    profile: OspiNorProfile.W25Q512JV, maxHz: 100_000_000),
+                    profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000),
                 Stm32H7OspiFlash.CreateQuad(
                     "ospi1", h7, clk, h7.OCTOSPI2,
                     ncs: h7.PG12, clk: h7.PF4,
                     io0: h7.PF0, io1: h7.PF1, io2: h7.PF2, io3: h7.PF3,
-                    profile: OspiNorProfile.W25Q512JV, maxHz: 100_000_000)
+                    profile: OspiFixtures.TestNor64Mb, maxHz: 100_000_000)
             ];
         }
     }

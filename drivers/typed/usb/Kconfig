@@ -1,0 +1,53 @@
+config OS_USB_DEV
+	bool
+	default n
+
+if OS_USB_DEV
+
+config OS_USB_DEV_MAX_FUNCTIONS
+	int "Maximum composite USB device functions"
+	default 8
+	range 1 16
+	help
+	  Maximum number of USB class functions bound to a single composite
+	  USB device controller.
+
+config OS_USB_DEV_MAX_SERIAL_LEN
+	int "Maximum USB serial number string length (characters)"
+	default 32
+	range 8 126
+	help
+	  Maximum ASCII character length for dynamic USB serial number string
+	  descriptor overrides.
+
+config OS_USB_SERIAL
+	bool
+	default n
+
+config OS_USB_BULK
+	bool
+	default n
+
+config OS_USB_MSC
+	bool
+	default n
+	depends on OS_BLOCK
+
+config OS_USB_NET
+	bool
+	default n
+	depends on NET && NET_ETHERNET && MM_IOB && SCHED_LPWORK
+
+if OS_USB_NET
+
+config OS_USB_NET_MAX_RX_DATAGRAMS
+	int "Maximum RX datagrams per USB NCM NTB"
+	default 16
+	range 2 64
+	help
+	  Maximum number of Ethernet datagrams parsed from a single received
+	  USB CDC-NCM NTB.
+
+endif # OS_USB_NET
+
+endif # OS_USB_DEV

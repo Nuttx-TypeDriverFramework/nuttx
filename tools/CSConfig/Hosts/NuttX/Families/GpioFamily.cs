@@ -87,6 +87,10 @@ public sealed class GpioFamily : IFamilyPackage
 
     public string? FingerprintCapTag => "gpio_cap";
 
+    public string? ResetFunction => "os_gpio_family_reset";
+
+    public int TeardownOrder => 10;
+
     public string? DescribeDevice(IDeviceNode node)
     {
         if (node is not IGpioNode gpio)

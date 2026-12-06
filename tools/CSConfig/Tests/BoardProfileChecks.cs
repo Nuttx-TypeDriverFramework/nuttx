@@ -593,7 +593,91 @@ foreach (string neutralDir in new[]
         catch (UnauthorizedAccessException) { }
     }
 
-    Console.WriteLine("sim board identity, 100% peripheral-neutral contracts, locked hardware choices, Roslyn ConfigName/Firmware guards, fast-stat reload, and H723 board profile passed.");
+    // Multi-Arch / Synthetic 32-bit RISC-V SoC check: zero nuttx/ edits needed for non-ST, non-ARM SoCs!
+    {
+        var rvBoard = new SyntheticRiscv32Board();
+        var rvProfile = HardwareProfile.From(rvBoard, mainSourceFile: "devicetree/board.cs");
+        Check(rvProfile.ArchKconfigSymbol == "ARCH_RISCV",
+            $"RISC-V ArchKconfigSymbol must be ARCH_RISCV, got '{rvProfile.ArchKconfigSymbol}'");
+        Check(rvProfile.AddressBits == 32, $"RISC-V AddressBits must be 32, got {rvProfile.AddressBits}");
+        Check(rvProfile.SocCompileDefinitions.SequenceEqual(["ESP32P4"]),
+            "RISC-V SocCompileDefinitions must equal [ESP32P4]");
+        Check(rvProfile.LinkerEntrySymbol == "__start",
+            $"RISC-V LinkerEntrySymbol must be '__start', got '{rvProfile.LinkerEntrySymbol}'");
+        Check(rvProfile.LinkerFlashEndSymbol == "_etext",
+            $"RISC-V LinkerFlashEndSymbol must be '_etext', got '{rvProfile.LinkerFlashEndSymbol}'");
+        Check(rvProfile.ConfigSymbols["ARCH"].Value == "risc-v" &&
+              rvProfile.ConfigSymbols["ARCH_RISCV"].Value == "y" &&
+              !rvProfile.ConfigSymbols.ContainsKey("ARCH_RISC-V"),
+            "RISC-V ConfigSymbols must emit ARCH=risc-v and ARCH_RISCV=y (never ARCH_RISC-V)");
+
+        var rvFacts = NuttXHardwareLoader.CreateFacts(rvProfile);
+        Check(rvFacts.ModuleFilter is not null &&
+              rvFacts.ModuleFilter("nuttx/arch/CSConfig.cs") &&
+              rvFacts.ModuleFilter("nuttx/arch/risc-v/CSConfig.cs") &&
+              rvFacts.ModuleFilter("nuttx/arch/risc-v/src/common/CSConfig.cs") &&
+              rvFacts.ModuleFilter("nuttx/arch/risc-v/src/rv32imafc/CSConfig.cs") &&
+              !rvFacts.ModuleFilter("nuttx/arch/arm/CSConfig.cs") &&
+              !rvFacts.ModuleFilter("nuttx/arch/arm/src/armv7-m/CSConfig.cs"),
+            "NuttXHardwareLoader ModuleFilter must allow nuttx/arch/risc-v/src/common/** and hide arm");
+
+        string rvMemoryLd = FirmwareLayoutEmitter.EmitMemory(rvProfile);
+        Check(rvMemoryLd.Contains("flash", StringComparison.Ordinal) &&
+              rvMemoryLd.Contains("ORIGIN = 0x40000000, LENGTH = 0x01000000", StringComparison.Ordinal) &&
+              rvMemoryLd.Contains("sram", StringComparison.Ordinal) &&
+              rvMemoryLd.Contains("ORIGIN = 0x4ff00000, LENGTH = 0x000c0000", StringComparison.Ordinal) &&
+              rvMemoryLd.Contains("lp_sram", StringComparison.Ordinal),
+            $"RISC-V firmware_memory.ld mismatch:\n{rvMemoryLd}");
+
+        string rvLayoutLd = FirmwareLayoutEmitter.Emit(rvProfile);
+        Check(rvLayoutLd.Contains("MAX(_etext,", StringComparison.Ordinal) &&
+              !rvLayoutLd.Contains("_eronly", StringComparison.Ordinal),
+            $"RISC-V firmware_layout.ld must use LinkerFlashEndSymbol '_etext':\n{rvLayoutLd}");
+
+        // Transport-agnostic /dev/console: OS_CONSOLE must be enabled by TYPED_DRIVER_FRAMEWORK + DEV_CONSOLE WITHOUT OS_UART!
+        var rvCfg = BoardProfiles.LoadBoard(nuttxRoot, "esp32p4-eval:nsh", rvProfile);
+        Check(rvCfg.Find("OS_UART").Value == "n" &&
+              rvCfg.Find("OS_CONSOLE").Value == "y",
+            $"OS_CONSOLE must default to 'y' without OS_UART (got OS_UART='{rvCfg.Find("OS_UART").Value}', OS_CONSOLE='{rvCfg.Find("OS_CONSOLE").Value}')");
+
+        // 32-bit AddressBits overflow enforcement on non-ARM (RV32) external memory window
+        ExpectInvalidData(() => HardwareProfile.From(new SyntheticRiscv32OverflowBoard()), "exceeds addressable space");
+        // Invalid AddressBits (e.g. 16) rejected
+        ExpectInvalidData(() => HardwareProfile.From(new SyntheticBadAddressBitsBoard()), "AddressBits must be 32 or 64");
+
+        // Scoped DiscoverPromptlessDriverSymbols must ignore unselected vendor repos under modules/
+        var scopeDir = Directory.CreateTempSubdirectory("csconfig-promptless-scope-");
+        try
+        {
+            string selMod = Path.Combine(scopeDir.FullName, "modules", "SelectedVendor", "soc");
+            string unselMod = Path.Combine(scopeDir.FullName, "modules", "UnselectedVendor", "soc");
+            Directory.CreateDirectory(selMod);
+            Directory.CreateDirectory(unselMod);
+            File.WriteAllText(Path.Combine(selMod, "CSConfig.cs"), """
+                using CSConfig.Runtime;
+                internal sealed class SelMenu : Menu
+                {
+                    internal SelMenu() { this.Config<bool>("SELECTED_VENDOR_DRV").Default(false); }
+                }
+                """);
+            File.WriteAllText(Path.Combine(unselMod, "CSConfig.cs"), """
+                using CSConfig.Runtime;
+                internal sealed class UnselMenu : Menu
+                {
+                    internal UnselMenu() { this.Config<bool>("UNSELECTED_VENDOR_DRV").Default(false); }
+                }
+                """);
+            var scoped = BoardProfiles.DiscoverPromptlessDriverSymbols(
+                scopeDir.FullName,
+                [("modules/SelectedVendor.soc", selMod)]);
+            Check(scoped.Any(s => s.Symbol == "SELECTED_VENDOR_DRV") &&
+                  !scoped.Any(s => s.Symbol == "UNSELECTED_VENDOR_DRV"),
+                "Scoped DiscoverPromptlessDriverSymbols must NOT scan unselected vendor repos under modules/");
+        }
+        finally { scopeDir.Delete(true); }
+    }
+
+    Console.WriteLine("sim board identity, 100% peripheral-neutral contracts, locked hardware choices, Roslyn ConfigName/Firmware guards, fast-stat reload, synthetic 32-bit RISC-V SoC, and H723 board profile passed.");
 }
 
 static IEnumerable<ConfigNode> Flatten(ConfigNode node) =>
@@ -616,4 +700,70 @@ static void ExpectInvalidData(Action action, string expectedSubstring)
     try { action(); }
     catch (InvalidDataException ex) when (ex.Message.Contains(expectedSubstring, StringComparison.Ordinal)) { return; }
     throw new InvalidDataException($"Expected InvalidDataException containing '{expectedSubstring}'.");
+}
+
+sealed record SyntheticRiscvClockPlan : IClockPlan
+{
+    public ulong SystemClockHz => 400_000_000UL;
+    public CValue Config => new CInt(SystemClockHz, CIntKind.U32);
+    public void Validate(ValidationContext ctx, IChip chip) { }
+}
+
+sealed class SyntheticRiscv32Chip(int addressBits = 32) : IChip
+{
+    public string Name => "ESP32P4";
+    public string Architecture => "risc-v";
+    public string ArchConfigSymbol => "ARCH_RISCV";
+    public int AddressBits => addressBits;
+    public IReadOnlyList<string> SocCompileDefinitions { get; } = ["ESP32P4"];
+    public string? LinkerEntrySymbol => "__start";
+    public string LinkerFlashEndSymbol => "_etext";
+    public IReadOnlyDictionary<string, string> Identity { get; } = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["chip_id"] = "esp32p4",
+        ["nuttx_part"] = "ESP32P4",
+        ["arch_family"] = "rv32imafc",
+        ["flash_base"] = "0x40000000",
+        ["flash_bytes"] = "16777216",
+        ["ram_base"] = "0x4ff00000",
+        ["ram_bytes"] = "786432"
+    };
+    public IReadOnlyList<MemoryWindow> MemoryWindows { get; } =
+    [
+        new MemoryWindow("FLASH", 0x40000000UL, 0x40000000UL, 16UL * 1024UL * 1024UL, 0x01UL, MemoryAccess.ReadExecute, CachePolicy.WriteThrough, 64),
+        new MemoryWindow("HP_SRAM", 0x4FF00000UL, 0x4FF00000UL, 768UL * 1024UL, 0x03UL, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 64),
+        new MemoryWindow("LP_SRAM", 0x50108000UL, 0x50108000UL, 32UL * 1024UL, 0x01UL, MemoryAccess.ReadWrite, CachePolicy.None, 0)
+    ];
+    public IReadOnlyList<IProviderNode> Providers => [];
+}
+
+sealed class SyntheticRiscv32Board : BoardDefinition
+{
+    public override string Name => "esp32p4-eval";
+    public override IChip Chip { get; } = new SyntheticRiscv32Chip();
+    public override IClockPlan Clock { get; } = new SyntheticRiscvClockPlan();
+    public override IEnumerable<IDeviceNode> Devices => [];
+    public override FirmwareDecl Firmware { get; } = new() { Dtb = DtbPartition.Flash(0x40F00000UL, 64 * 1024) };
+}
+
+sealed class SyntheticRiscv32OverflowBoard : BoardDefinition
+{
+    public override string Name => "esp32p4-overflow";
+    public override IChip Chip { get; } = new SyntheticRiscv32Chip();
+    public override IClockPlan Clock { get; } = new SyntheticRiscvClockPlan();
+    public override IEnumerable<IDeviceNode> Devices => [];
+    public override IReadOnlyList<MemoryWindow> ExternalMemoryWindows =>
+    [
+        new MemoryWindow("TOO_HIGH", 0xFFFF_FF00UL, 0xFFFF_FF00UL, 0x200UL, 0x01UL, MemoryAccess.ReadWrite, CachePolicy.None, 0)
+    ];
+    public override FirmwareDecl Firmware { get; } = new() { Dtb = DtbPartition.Flash(0x40F00000UL, 64 * 1024) };
+}
+
+sealed class SyntheticBadAddressBitsBoard : BoardDefinition
+{
+    public override string Name => "esp32p4-badbits";
+    public override IChip Chip { get; } = new SyntheticRiscv32Chip(addressBits: 16);
+    public override IClockPlan Clock { get; } = new SyntheticRiscvClockPlan();
+    public override IEnumerable<IDeviceNode> Devices => [];
+    public override FirmwareDecl Firmware { get; } = new() { Dtb = DtbPartition.Flash(0x40F00000UL, 64 * 1024) };
 }

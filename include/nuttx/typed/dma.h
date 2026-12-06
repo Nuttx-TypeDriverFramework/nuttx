@@ -272,6 +272,14 @@ os_result os_dma_resolve_range(uint8_t master_id,
                                uint8_t req_access,
                                uintptr_t *out_dma_addr);
 
+/* Lock-safe validation that [addr, addr + len) does not overlap any
+ * /memory-windows entry lacking req_access (e.g. OS_MEMORY_ACCESS_READ for TX
+ * or OS_MEMORY_ACCESS_WRITE for RX).
+ */
+os_result os_dma_check_cpu_access(uintptr_t addr,
+                                  size_t len,
+                                  uint8_t req_access);
+
 /* Window-validated, barrier-included cache synchronization primitive.
  * Raw OS_DMA_SYNC_INVALIDATE requires cache-line alignment on both cpu_addr
  * and len (returns OS_ALIGNMENT_ERROR if unaligned); CLEAN and CLEAN_INVALIDATE

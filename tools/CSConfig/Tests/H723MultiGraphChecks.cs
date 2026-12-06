@@ -116,7 +116,7 @@ try
     string mainDtb = Path.Combine(genDir, "board.dtb");
     string derivedDtb = Path.Combine(genDir, "ics-stm32h723zg-b.dtb");
     string derivedHex = Path.Combine(genDir, "ics-stm32h723zg-b-dtb.hex");
-    foreach (string reqFile in new[] { mainDtb, Path.Combine(genDir, "board-dtb.hex"), derivedDtb, derivedHex, Path.Combine(genDir, "typed_firmware.c"), Path.Combine(genDir, "devices.h"), Path.Combine(genDir, "firmware_fingerprint.h"), Path.Combine(genDir, "firmware_layout.ld") })
+    foreach (string reqFile in new[] { mainDtb, Path.Combine(genDir, "board-dtb.hex"), derivedDtb, derivedHex, Path.Combine(genDir, "typed_firmware.c"), Path.Combine(genDir, "devices.h"), Path.Combine(genDir, "firmware_fingerprint.h"), Path.Combine(genDir, "firmware_layout.ld"), Path.Combine(genDir, "firmware_memory.ld") })
     {
         if (!File.Exists(reqFile))
             throw new Exception($"Expected emitted artifact missing: {reqFile}");
@@ -1634,7 +1634,7 @@ static void AssertDiagnostic(
     params string[] extraSubstrings)
 {
     var lineRegex = new Regex(
-        @"^(?![A-Za-z]:)(?![/\\])[^:\\\r\n]+:[^:\s]+\sOSCFG_(PIN_CONFLICT|CLOCK_CONFLICT|IRQ_CONFLICT|DMA_EXHAUSTED|DMA_DOMAIN|CONFIG_MISSING|TOPOLOGY):\s+\S",
+        @"^(?![A-Za-z]:)(?![/\\])[^:\\\r\n]+:[^:\s]+\sOSCFG_[A-Z0-9_]+:\s+\S",
         RegexOptions.CultureInvariant);
     string[] lines = message.Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
     if (lines.Length == 0)

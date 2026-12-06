@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace CSConfig.Hardware;
 
 [Flags]
@@ -51,6 +53,11 @@ public interface IChip
 {
     string Name { get; }
     string Architecture { get; }
+    string ArchConfigSymbol => DeriveArchConfigSymbol(Architecture);
+    int AddressBits => 32;
+    IReadOnlyList<string> SocCompileDefinitions => [];
+    string? LinkerEntrySymbol => null;
+    string LinkerFlashEndSymbol => "_eronly";
     IReadOnlyDictionary<string, string> Identity { get; }
     IReadOnlyList<MemoryWindow> MemoryWindows { get; }
     IReadOnlyList<IProviderNode> Providers { get; }
@@ -61,6 +68,19 @@ public interface IChip
         if (mainPlatform.Clock.BuildFirmwareObject(firmwareDevices) is { } clkObj)
             return [clkObj];
         return [];
+    }
+
+    static string DeriveArchConfigSymbol(string architecture)
+    {
+        if (string.IsNullOrWhiteSpace(architecture))
+            return "ARCH_UNKNOWN";
+        var sb = new StringBuilder("ARCH_", architecture.Length + 5);
+        foreach (char c in architecture.Trim())
+        {
+            if (char.IsAsciiLetterOrDigit(c) || c == '_')
+                sb.Append(char.ToUpperInvariant(c));
+        }
+        return sb.Length > 5 ? sb.ToString() : "ARCH_UNKNOWN";
     }
 }
 

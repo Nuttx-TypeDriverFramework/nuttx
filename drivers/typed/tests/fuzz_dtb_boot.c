@@ -200,18 +200,21 @@ static const os_storage_pool_desc g_fz_spools[] =
 static const os_family_entry g_fz_fams[] =
 {
   {
+    .name = "uart",
     .family = OS_FAMILY_UART,
     .family_config_size = sizeof(os_uart_family_config_t),
     .family_config_align = _Alignof(os_uart_family_config_t),
     .family_fields = g_fz_ufam_f,
     .family_field_count = 7u,
-    .flags = OS_FAMILY_FLAG_SESSION_PARKED,
+    .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
     .dev_pool = (uint8_t *)g_fz_udevs,
     .dev_stride = sizeof(os_uart_dev),
     .dev_capacity = 4u,
-    .reset = os_uart_family_reset
+    .reset = os_uart_family_reset,
+    .console_ops = &g_os_uart_console_ops
   },
   {
+    .name = "block",
     .family = OS_FAMILY_BLOCK,
     .family_config_size = sizeof(os_block_family_config_t),
     .family_config_align = _Alignof(os_block_family_config_t),
@@ -224,6 +227,7 @@ static const os_family_entry g_fz_fams[] =
     .reset = os_block_family_reset
   },
   {
+    .name = "spi",
     .family = OS_FAMILY_SPI,
     .family_config_size = 0u,
     .family_config_align = 1u,

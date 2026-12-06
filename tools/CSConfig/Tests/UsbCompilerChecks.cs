@@ -28,9 +28,116 @@ TestUsbSerialAndBulkFamiliesEndToEnd();
 TestUsbMscFamilyEndToEnd();
 TestUsbNetAndFourInOneCompositeEndToEnd();
 TestSynthetic64ByteAndUncachedChipCacheLinePortability();
+TestTransportAgnosticConsoleAndExternalDeviceAliases();
 
-Console.WriteLine("All UsbCompilerChecks (Batch 1 + Batch 2A + Batch 3 + Batch 4 + Batch 5 4-in-1 UsbNet + 64B CacheLine) passed.");
+Console.WriteLine("All UsbCompilerChecks (Batch 1 + Batch 2A + Batch 3 + Batch 4 + Batch 5 4-in-1 UsbNet + 64B CacheLine + Console/ExternalAliases) passed.");
 return 0;
+
+static void TestTransportAgnosticConsoleAndExternalDeviceAliases()
+{
+    Assert(UartFamily.Package.SupportsConsole &&
+           UartFamily.Package.ConsoleOpsSymbol == "g_os_uart_console_ops",
+        "UartFamily must declare SupportsConsole=true and g_os_uart_console_ops.");
+    Assert(UsbSerialFamily.Package.SupportsConsole &&
+           UsbSerialFamily.Package.ConsoleOpsSymbol == "g_os_usb_serial_console_ops",
+        "UsbSerialFamily must declare SupportsConsole=true and g_os_usb_serial_console_ops.");
+    Assert(!((IFamilyPackage)UsbBulkFamily.Package).SupportsConsole &&
+           ((IFamilyPackage)UsbBulkFamily.Package).ConsoleOpsSymbol is null,
+        "UsbBulkFamily must not advertise console capability.");
+
+    var main = new UsbConsoleAndExternalAliasBoard();
+    var derivedNoOptTouch = new UsbConsoleNoOptTouchDerivedBoard();
+    var profile = HardwareProfile.From(
+        main,
+        derivedBoards: [(derivedNoOptTouch, "derived_no_opt_touch.cs")],
+        mainSourceFile: "board_usb_console.cs");
+    profile.Validate();
+
+    Assert(profile.MainPlatform.Chosen.Console == "usb_cdc0",
+        $"Expected Chosen.Console='usb_cdc0', got '{profile.MainPlatform.Chosen.Console}'.");
+    Assert(!profile.ConfigRequirements.Any(r => r.Symbol == "OS_UART"),
+        "USB-CDC console board must not require OS_UART.");
+    Assert(profile.ConfigRequirements.Any(r => r.Symbol == "OS_USB_SERIAL" && r.Required),
+        "USB-CDC console board must derive OS_USB_SERIAL requirement.");
+
+    byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
+    byte[] dtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
+    string devH = DevicesHeaderEmitter.Emit(profile);
+    string fwC = TypedFirmwareEmitter.Emit(profile, dtb, fp);
+
+    Assert(devH.Contains("#include <nuttx/typed/platform.h>", StringComparison.Ordinal) &&
+           devH.Contains("extern const os_device_alias g_os_alias_touch0;", StringComparison.Ordinal) &&
+           devH.Contains("#define OS_ALIAS_TOUCH0 (&g_os_alias_touch0)", StringComparison.Ordinal) &&
+           devH.Contains("extern const os_device_alias g_os_alias_touch_opt;", StringComparison.Ordinal) &&
+           devH.Contains("#define OS_ALIAS_TOUCH_OPT (&g_os_alias_touch_opt)", StringComparison.Ordinal),
+        $"devices.h must emit typed os_device_alias declarations for external OS_FAMILY_NONE SupportsAlias=true devices:\n{devH}");
+
+    Assert(fwC.Contains("#include <nuttx/typed/backend/console_transport.h>", StringComparison.Ordinal) &&
+           fwC.Contains("extern const os_console_transport_ops g_os_usb_serial_console_ops;", StringComparison.Ordinal) &&
+           fwC.Contains("OS_FAMILY_FLAG_CONSOLE_CAPABLE", StringComparison.Ordinal) &&
+           fwC.Contains(".console_ops = &g_os_usb_serial_console_ops", StringComparison.Ordinal) &&
+           !fwC.Contains("g_os_uart_console_ops", StringComparison.Ordinal) &&
+           fwC.Contains("const os_device_alias g_os_alias_touch0 = { .name = \"touch0\", .compatible = \"focaltech,ft5446u\", .optional = false };", StringComparison.Ordinal) &&
+           fwC.Contains("const os_device_alias g_os_alias_touch_opt = { .name = \"touch_opt\", .compatible = \"focaltech,ft5446u\", .optional = true };", StringComparison.Ordinal),
+        $"typed_firmware.c must wire g_os_usb_serial_console_ops and os_device_alias definitions without UART:\n{fwC}");
+
+    // Derived board omitting optional external alias must serialize cleanly with the same fingerprint.
+    byte[] derivedDtb = PlatformDtbWriter.Write(profile.DerivedBoards[0].Platform, fp);
+    Assert(derivedDtb.Length > 0, "Derived board omitting optional OS_FAMILY_NONE alias must emit valid DTB.");
+
+    // Negative 1: Derived board binding external OS_FAMILY_NONE alias to mismatched compatible must fail OSCFG_ALIAS.
+    bool compatMismatchRejected = false;
+    try
+    {
+        _ = HardwareProfile.From(
+            main,
+            derivedBoards: [(new UsbConsoleWrongCompatTouchDerivedBoard(), "derived_bad_compat.cs")],
+            mainSourceFile: "board_usb_console.cs");
+    }
+    catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_ALIAS", StringComparison.Ordinal))
+    {
+        compatMismatchRejected = true;
+    }
+    Assert(compatMismatchRejected, "Derived board binding OS_FAMILY_NONE alias to a different compatible must be rejected with OSCFG_ALIAS.");
+
+    // Negative 2: OS_FAMILY_NONE node with default SupportsAlias == false must be rejected with OSCFG_ALIAS.
+    bool internalSubRejected = false;
+    try
+    {
+        _ = HardwareProfile.From(new BadInternalSubAliasBoard(), mainSourceFile: "board_bad_sub_alias.cs");
+    }
+    catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_ALIAS", StringComparison.Ordinal) &&
+                                          ex.Message.Contains("OS_FAMILY_NONE", StringComparison.Ordinal))
+    {
+        internalSubRejected = true;
+    }
+    Assert(internalSubRejected, "Binding Aliases to an internal OS_FAMILY_NONE node (SupportsAlias=false) must fail with OSCFG_ALIAS.");
+
+    // Negative 3: OptionalAliases targeting NoneFamily.Ref without a SupportsAlias=true main target must fail OSCFG_ALIAS.
+    bool orphanNoneOptRejected = false;
+    try
+    {
+        _ = HardwareProfile.From(new BadOrphanNoneOptionalAliasBoard(), mainSourceFile: "board_bad_none_opt.cs");
+    }
+    catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_ALIAS", StringComparison.Ordinal) &&
+                                          ex.Message.Contains("OS_FAMILY_NONE", StringComparison.Ordinal))
+    {
+        orphanNoneOptRejected = true;
+    }
+    Assert(orphanNoneOptRejected, "Orphan OptionalAliases[NoneFamily.Ref] must be rejected with OSCFG_ALIAS.");
+
+    // Negative 4: Chosen.Console targeting a non-console-capable family (UsbBulk) must fail OSCFG_TOPOLOGY.
+    bool bulkConsoleRejected = false;
+    try
+    {
+        _ = HardwareProfile.From(new BadBulkConsoleBoard(), mainSourceFile: "board_bad_bulk_console.cs");
+    }
+    catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_TOPOLOGY", StringComparison.Ordinal))
+    {
+        bulkConsoleRejected = true;
+    }
+    Assert(bulkConsoleRejected, "Chosen.Console targeting non-console-capable usb_bulk must fail with OSCFG_TOPOLOGY.");
+}
 
 static void TestSynthetic64ByteAndUncachedChipCacheLinePortability()
 {
@@ -1648,6 +1755,7 @@ sealed class UsbDevFsMainBoard : BoardDefinition
     };
 }
 
+
 sealed class UsbDevHsDerivedBoard : DerivedBoard<UsbDevFsMainBoard>
 {
     private static readonly UsbDeviceIdentity Id = new(0x1209, 0x7231, 0x0100, "ICS", "ICS USB HS", "ICS-HS01");
@@ -1712,6 +1820,7 @@ sealed class UsbDevHsDmaMainBoard : BoardDefinition
         Dtb = DtbPartition.Flash(0x080F0000, 16384)
     };
 }
+
 
 sealed class UsbSerialBulkFsMainBoard : BoardDefinition
 {
@@ -1817,6 +1926,7 @@ sealed class BadHsBulkRxAlignBoard : BoardDefinition
     };
 }
 
+
 sealed class UsbMscFsMainBoard : BoardDefinition
 {
     private static readonly StubChip UsbChip = new();
@@ -1913,6 +2023,7 @@ sealed class BadMscInquiryBoard : BoardDefinition
         Dtb = DtbPartition.Flash(0x080F0000, 16384)
     };
 }
+
 
 sealed class FourInOneFsMainBoard : BoardDefinition
 {
@@ -2043,6 +2154,7 @@ sealed class BadUsbNetConfigBoard : BoardDefinition
     };
 }
 
+
 sealed class SyntheticCacheLineChip(string name, uint cacheLineBytes) : IChip
 {
     public string Name => name;
@@ -2124,4 +2236,179 @@ sealed class Synthetic64BPortabilityBoard(IChip chip, uint adcRingFrames) : Boar
     {
         Dtb = DtbPartition.Flash(0x080F0000, 16384)
     };
+}
+
+sealed class SyntheticExternalTouchNode(string name, string compatible = "focaltech,ft5446u") : IDeviceNode
+{
+    public string Name => name;
+    public DriverRef Driver { get; } = new(
+        "ft5446u_driver", compatible, "<ft5446u.h>", "EXT_FT5446U",
+        NoneFamily.Ref,
+        ConfigSchema: new CStruct(new CType("ft5446u_cfg_t", "<ft5446u.h>"), []),
+        SupportsPoll: true, SupportsIrq: true, SupportsDma: false);
+    public FamilyRef Family => NoneFamily.Ref;
+    public bool SupportsAlias => true;
+    public InitLevel Level => InitLevel.External;
+    public IDeviceNode? Parent => null;
+    public IEnumerable<ResourceUse> Resources => [];
+    public IEnumerable<StorageRequest> Storage => [];
+    public CValue HwConfig => new CStruct(Driver.ConfigType, []);
+    public CValue FamilyConfig => CNull.Value;
+    public SourceRef Source => new("board_usb_console.cs", name);
+    public void Validate(ValidationContext ctx) { }
+}
+
+sealed class SyntheticInternalSubNode(string name) : IDeviceNode
+{
+    public string Name => name;
+    public DriverRef Driver { get; } = new(
+        "internal_phy_driver", "vendor,internal-phy", "<internal_phy.h>", "INT_PHY",
+        NoneFamily.Ref,
+        ConfigSchema: new CStruct(new CType("internal_phy_cfg_t", "<internal_phy.h>"), []),
+        SupportsPoll: true, SupportsIrq: false, SupportsDma: false);
+    public FamilyRef Family => NoneFamily.Ref;
+    public InitLevel Level => InitLevel.SocInfra;
+    public IDeviceNode? Parent => null;
+    public IEnumerable<ResourceUse> Resources => [];
+    public IEnumerable<StorageRequest> Storage => [];
+    public CValue HwConfig => new CStruct(Driver.ConfigType, []);
+    public CValue FamilyConfig => CNull.Value;
+    public SourceRef Source => new("board_bad_sub_alias.cs", name);
+    public void Validate(ValidationContext ctx) { }
+}
+
+class UsbConsoleAndExternalAliasBoard : BoardDefinition
+{
+    private static readonly StubChip UsbChip = new();
+    private static readonly StubClock UsbClock = new();
+    private static readonly UsbDeviceIdentity Id = new(0x1209, 0x72C0, 0x0100, "ICS", "USB Console", "ICS-CON0");
+
+    public override string Name => "synth-usb-console";
+    public override IChip Chip => UsbChip;
+    public override IClockPlan Clock => UsbClock;
+    public override IEnumerable<IDeviceNode> Devices
+    {
+        get
+        {
+            var usb0 = new TestRealUsbDevNode("usb0", UsbChip, UsbPhyKind.EmbeddedFs, TransportMode.Irq, Id);
+            return
+            [
+                usb0,
+                UsbSerialFunction.Create("usb_cdc0", parent: usb0),
+                new SyntheticExternalTouchNode("ft5446u0"),
+                new SyntheticExternalTouchNode("ft5446u1"),
+                new SyntheticInternalSubNode("internal_sub0")
+            ];
+        }
+    }
+    public override Chosen Chosen => new() { Console = "usb_cdc0" };
+    public override Aliases Aliases => new()
+    {
+        ["touch0"] = "ft5446u0",
+        ["touch_opt"] = "ft5446u1"
+    };
+    public override FirmwareDecl Firmware => new()
+    {
+        Dtb = DtbPartition.Flash(0x080F0000, 16384),
+        OptionalAliases = [("touch_opt", NoneFamily.Ref)]
+    };
+}
+
+sealed class UsbConsoleNoOptTouchDerivedBoard : DerivedBoard<UsbConsoleAndExternalAliasBoard>
+{
+    private static readonly UsbDeviceIdentity Id = new(0x1209, 0x72C0, 0x0100, "ICS", "USB Console B", "ICS-CONB");
+
+    public override IEnumerable<IDeviceNode> Devices
+    {
+        get
+        {
+            var usb0 = new TestRealUsbDevNode("usb0", Chip, UsbPhyKind.EmbeddedFs, TransportMode.Irq, Id);
+            return
+            [
+                usb0,
+                UsbSerialFunction.Create("usb_cdc0", parent: usb0),
+                new SyntheticExternalTouchNode("ft5446u0")
+            ];
+        }
+    }
+    public override Chosen Chosen => new() { Console = "usb_cdc0" };
+    public override Aliases Aliases => new()
+    {
+        ["touch0"] = "ft5446u0"
+    };
+}
+
+sealed class UsbConsoleWrongCompatTouchDerivedBoard : DerivedBoard<UsbConsoleAndExternalAliasBoard>
+{
+    private static readonly UsbDeviceIdentity Id = new(0x1209, 0x72C0, 0x0100, "ICS", "USB Console Bad", "ICS-CONX");
+
+    public override IEnumerable<IDeviceNode> Devices
+    {
+        get
+        {
+            var usb0 = new TestRealUsbDevNode("usb0", Chip, UsbPhyKind.EmbeddedFs, TransportMode.Irq, Id);
+            return
+            [
+                usb0,
+                UsbSerialFunction.Create("usb_cdc0", parent: usb0),
+                new SyntheticExternalTouchNode("gt911_0", compatible: "goodix,gt911")
+            ];
+        }
+    }
+    public override Chosen Chosen => new() { Console = "usb_cdc0" };
+    public override Aliases Aliases => new()
+    {
+        ["touch0"] = "gt911_0"
+    };
+}
+
+sealed class BadInternalSubAliasBoard : BoardDefinition
+{
+    private static readonly StubChip UsbChip = new();
+    private static readonly StubClock UsbClock = new();
+
+    public override IChip Chip => UsbChip;
+    public override IClockPlan Clock => UsbClock;
+    public override IEnumerable<IDeviceNode> Devices => [new SyntheticInternalSubNode("internal_sub0")];
+    public override Aliases Aliases => new() { ["bad_sub"] = "internal_sub0" };
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080F0000, 16384) };
+}
+
+sealed class BadOrphanNoneOptionalAliasBoard : BoardDefinition
+{
+    private static readonly StubChip UsbChip = new();
+    private static readonly StubClock UsbClock = new();
+
+    public override IChip Chip => UsbChip;
+    public override IClockPlan Clock => UsbClock;
+    public override IEnumerable<IDeviceNode> Devices => [];
+    public override FirmwareDecl Firmware => new()
+    {
+        Dtb = DtbPartition.Flash(0x080F0000, 16384),
+        OptionalAliases = [("bad_opt", NoneFamily.Ref)]
+    };
+}
+
+sealed class BadBulkConsoleBoard : BoardDefinition
+{
+    private static readonly StubChip UsbChip = new();
+    private static readonly StubClock UsbClock = new();
+    private static readonly UsbDeviceIdentity Id = new(0x1209, 0x72C1, 0x0100, "ICS", "Bad Console", "ICS-BCON");
+
+    public override IChip Chip => UsbChip;
+    public override IClockPlan Clock => UsbClock;
+    public override IEnumerable<IDeviceNode> Devices
+    {
+        get
+        {
+            var usb0 = new TestRealUsbDevNode("usb0", UsbChip, UsbPhyKind.EmbeddedFs, TransportMode.Irq, Id);
+            return
+            [
+                usb0,
+                UsbBulkFunction.Create("usb_bulk0", parent: usb0)
+            ];
+        }
+    }
+    public override Chosen Chosen => new() { Console = "usb_bulk0" };
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080F0000, 16384) };
 }

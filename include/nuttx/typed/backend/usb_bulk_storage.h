@@ -44,14 +44,10 @@ struct os_usb_bulk_port
   os_usb_function              fn;
   os_usb_bulk_family_config_t  config;
 
-  uint16_t                     slot_index;
-  uint16_t                     generation;
   uint16_t                     active_mps;
 
   bool                         initialized;
   bool                         registered;
-  bool                         open;
-  bool                         closing;
   bool                         resetting;
   bool                         configured;
 
@@ -70,14 +66,10 @@ struct os_usb_bulk_port
   uint32_t                     tx_last_xferred;
   uint64_t                     tx_bytes;
 
-  /* Synchronization & lifecycle tracking */
+  /* Synchronization & waiter tracking */
   uint32_t                     conn_gen;
-  uint32_t                     abort_seq;
-  uint32_t                     active_ops;
   uint32_t                     rx_waiters;
   uint32_t                     tx_waiters;
-  uint32_t                     callback_running;
-  uint32_t                     quiesce_waiters;
 
   os_usb_bulk_listener        *listener;
   uint32_t                     listener_mask;

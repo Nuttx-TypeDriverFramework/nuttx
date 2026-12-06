@@ -1,12 +1,23 @@
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 
 #include <drivers/typed/core/internal.h>
+#include <drivers/typed/tests/host_runtime.h>
+#include <nuttx/semaphore.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/typed/backend/pwm.h>
 #include <nuttx/typed/backend/pwm_storage.h>
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/pwm.h>
 #include <nuttx/typed/types.h>
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <Windows.h>
+#else
+#  include <pthread.h>
+#endif
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -39,6 +50,9 @@ typedef struct mock_pwm_hw
   bool           is_open;
   bool           is_running;
   bool           fail_next_open;
+  bool           block_next_set_duty;
+  sem_t          duty_entered_sem;
+  sem_t          duty_release_sem;
   uint32_t       open_calls;
   uint32_t       close_calls;
   uint32_t       start_calls;
@@ -129,8 +143,23 @@ static os_result mock_pwm_stop(os_pwm_backend *b)
 static os_result mock_pwm_set_duty_ppm(os_pwm_backend *b, uint32_t duty_ppm)
 {
   mock_pwm_hw *hw = OS_CONTAINER_OF(b, mock_pwm_hw, base);
+  bool should_block = false;
   irqstate_t flags = spin_lock_irqsave(&hw->lock);
 
+  if (hw->block_next_set_duty)
+    {
+      hw->block_next_set_duty = false;
+      should_block = true;
+    }
+  spin_unlock_irqrestore(&hw->lock, flags);
+
+  if (should_block)
+    {
+      (void)nxsem_post(&hw->duty_entered_sem);
+      (void)nxsem_wait_uninterruptible(&hw->duty_release_sem);
+    }
+
+  flags = spin_lock_irqsave(&hw->lock);
   hw->set_duty_calls++;
   hw->duty_ppm = duty_ppm;
   hw->pulse_ns = (hw->period_ns * (uint64_t)duty_ppm) /
@@ -318,6 +347,7 @@ static const os_driver_entry g_drv_entries[1] =
 static const os_family_entry g_fam_entries[1] =
 {
   {
+    .name = "pwm",
     .family = OS_FAMILY_PWM,
     .family_config_size = 0u,
     .family_config_align = 1u,
@@ -565,7 +595,7 @@ static int test_lifecycle_and_handles(void)
   TEST_CHECK(os_pwm_set_period_pulse(OS_PWM_INVALID, 1000u, 500u).code == OS_NOT_FOUND);
   TEST_CHECK(os_pwm_get_info(OS_PWM_INVALID, &info).code == OS_NOT_FOUND);
   TEST_CHECK(os_pwm_get_state(OS_PWM_INVALID, &state).code == OS_NOT_FOUND);
-  TEST_CHECK(os_pwm_close(OS_PWM_INVALID).code == OS_NOT_FOUND);
+  TEST_CHECK(os_pwm_close(OS_PWM_INVALID, OS_DEADLINE_IMMEDIATE).code == OS_NOT_FOUND);
 
   /* Missing optional vs required alias */
   TEST_CHECK(os_pwm_open(&k_opt, &h1).code == OS_NOT_FOUND);
@@ -589,7 +619,7 @@ static int test_lifecycle_and_handles(void)
   TEST_CHECK(os_pwm_open_path("/dev/typed/pwm_led", &h2).code == OS_BUSY);
 
   /* Close and verify stale handle rejection across all APIs */
-  TEST_CHECK(os_pwm_close(h1).code == OS_OK);
+  TEST_CHECK(os_pwm_close(h1, OS_DEADLINE_MS(500)).code == OS_OK);
   TEST_CHECK(!g_hw[0].is_open);
   TEST_CHECK(g_hw[0].close_calls == 1u);
   TEST_CHECK(os_pwm_start(h1).code == OS_NOT_FOUND);
@@ -600,17 +630,17 @@ static int test_lifecycle_and_handles(void)
   TEST_CHECK(os_pwm_set_period_pulse(h1, 100000u, 50000u).code == OS_NOT_FOUND);
   TEST_CHECK(os_pwm_get_info(h1, &info).code == OS_NOT_FOUND);
   TEST_CHECK(os_pwm_get_state(h1, &state).code == OS_NOT_FOUND);
-  TEST_CHECK(os_pwm_close(h1).code == OS_NOT_FOUND);
+  TEST_CHECK(os_pwm_close(h1, OS_DEADLINE_IMMEDIATE).code == OS_NOT_FOUND);
 
   /* Reopen via open_path (alias) and confirm generation incremented */
   TEST_CHECK(os_pwm_open_path("/dev/typed/led_pwm", &h2).code == OS_OK);
   TEST_CHECK(h2.v != 0u && h2.v != h1.v);
   TEST_CHECK(os_pwm_start(h1).code == OS_NOT_FOUND);
-  TEST_CHECK(os_pwm_close(h2).code == OS_OK);
+  TEST_CHECK(os_pwm_close(h2, OS_DEADLINE_MS(500)).code == OS_OK);
 
   /* Reopen via open_path (physical device name) */
   TEST_CHECK(os_pwm_open_path("/dev/typed/pwm_led", &h2).code == OS_OK);
-  TEST_CHECK(os_pwm_close(h2).code == OS_OK);
+  TEST_CHECK(os_pwm_close(h2, OS_DEADLINE_MS(500)).code == OS_OK);
 
   return 0;
 }
@@ -648,7 +678,7 @@ static int test_start_stop_and_auto_stop_on_close(void)
   TEST_CHECK(os_pwm_get_state(h, &st).code == OS_OK && !st.running);
 
   /* Closing already-stopped channel calls close without extra stop */
-  TEST_CHECK(os_pwm_close(h).code == OS_OK);
+  TEST_CHECK(os_pwm_close(h, OS_DEADLINE_MS(500)).code == OS_OK);
   TEST_CHECK(g_hw[0].stop_calls == 1u);
   TEST_CHECK(g_hw[0].close_calls == 1u);
 
@@ -656,7 +686,7 @@ static int test_start_stop_and_auto_stop_on_close(void)
   TEST_CHECK(os_pwm_open(&k_led, &h).code == OS_OK);
   TEST_CHECK(os_pwm_start(h).code == OS_OK);
   TEST_CHECK(g_hw[0].is_running);
-  TEST_CHECK(os_pwm_close(h).code == OS_OK);
+  TEST_CHECK(os_pwm_close(h, OS_DEADLINE_MS(500)).code == OS_OK);
   TEST_CHECK(!g_hw[0].is_running);
   TEST_CHECK(!g_hw[0].is_open);
   TEST_CHECK(g_hw[0].stop_calls == 2u);
@@ -676,7 +706,7 @@ static int test_start_stop_and_auto_stop_on_close(void)
       TEST_CHECK(os_pwm_get_state(h, &st).code == OS_OK && st.running);
       TEST_CHECK(os_pwm_stop(h).code == OS_OK);
       TEST_CHECK(os_pwm_get_state(h, &st).code == OS_OK && !st.running);
-      TEST_CHECK(os_pwm_close(h).code == OS_OK);
+      TEST_CHECK(os_pwm_close(h, OS_DEADLINE_MS(500)).code == OS_OK);
       prev = h;
     }
 
@@ -750,7 +780,7 @@ static int test_duty_ppm_and_pulse_ns(void)
     TEST_CHECK(g_hw[1].set_pulse_calls == before);
   }
 
-  TEST_CHECK(os_pwm_close(fan).code == OS_OK);
+  TEST_CHECK(os_pwm_close(fan, OS_DEADLINE_MS(500)).code == OS_OK);
   return 0;
 }
 
@@ -826,12 +856,12 @@ static int test_period_policy_and_updates(void)
   /* Multi-instance isolation: closing fan does not affect led or aux */
   TEST_CHECK(os_pwm_start(led).code == OS_OK);
   TEST_CHECK(os_pwm_start(aux).code == OS_OK);
-  TEST_CHECK(os_pwm_close(fan).code == OS_OK);
+  TEST_CHECK(os_pwm_close(fan, OS_DEADLINE_MS(500)).code == OS_OK);
   TEST_CHECK(os_pwm_get_state(led, &st).code == OS_OK && st.running);
   TEST_CHECK(os_pwm_get_state(aux, &st).code == OS_OK && st.running);
 
-  TEST_CHECK(os_pwm_close(led).code == OS_OK);
-  TEST_CHECK(os_pwm_close(aux).code == OS_OK);
+  TEST_CHECK(os_pwm_close(led, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(os_pwm_close(aux, OS_DEADLINE_MS(500)).code == OS_OK);
   return 0;
 }
 
@@ -881,8 +911,8 @@ static int test_get_info_and_get_state(void)
   TEST_CHECK(os_pwm_get_state(aux, &st).code == OS_OK);
   TEST_CHECK(st.running);
 
-  TEST_CHECK(os_pwm_close(led).code == OS_OK);
-  TEST_CHECK(os_pwm_close(aux).code == OS_OK);
+  TEST_CHECK(os_pwm_close(led, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(os_pwm_close(aux, OS_DEADLINE_MS(500)).code == OS_OK);
   return 0;
 }
 
@@ -991,12 +1021,12 @@ static int test_untrusted_dtb_and_family_reset(void)
 
     /* Old handle is rejected after reset */
     TEST_CHECK(os_pwm_start(h1).code == OS_NOT_FOUND);
-    TEST_CHECK(os_pwm_close(h1).code == OS_NOT_FOUND);
+    TEST_CHECK(os_pwm_close(h1, OS_DEADLINE_IMMEDIATE).code == OS_NOT_FOUND);
 
     /* Rebooting fresh platform succeeds cleanly */
     TEST_CHECK(setup_mock_pwm_platform() == 0);
     TEST_CHECK(os_pwm_open(&k_led, &h2).code == OS_OK);
-    TEST_CHECK(os_pwm_close(h2).code == OS_OK);
+    TEST_CHECK(os_pwm_close(h2, OS_DEADLINE_MS(500)).code == OS_OK);
     os_platform_reset();
   }
 
@@ -1023,7 +1053,7 @@ static int test_reopen_resets_mutable_period_bounds(void)
              OS_OK);
   TEST_CHECK(os_pwm_set_pulse_ns(led, UINT64_C(500000)).code ==
              OS_INVALID_ARGUMENT);
-  TEST_CHECK(os_pwm_close(led).code == OS_OK);
+  TEST_CHECK(os_pwm_close(led, OS_DEADLINE_MS(500)).code == OS_OK);
 
   TEST_CHECK(os_pwm_open(&k_led, &led).code == OS_OK);
   TEST_CHECK(os_pwm_set_pulse_ns(led, UINT64_C(500000)).code == OS_OK);
@@ -1039,7 +1069,7 @@ static int test_reopen_resets_mutable_period_bounds(void)
   TEST_CHECK(os_pwm_set_period_duty(led, UINT64_C(4000000), UINT32_C(500000)).code ==
              OS_OK);
   TEST_CHECK(os_pwm_set_pulse_ns(led, UINT64_C(2000000)).code == OS_OK);
-  TEST_CHECK(os_pwm_close(led).code == OS_OK);
+  TEST_CHECK(os_pwm_close(led, OS_DEADLINE_MS(500)).code == OS_OK);
 
   TEST_CHECK(os_pwm_open(&k_led, &led).code == OS_OK);
   before_pulse_calls = g_hw[0].set_pulse_calls;
@@ -1054,7 +1084,108 @@ static int test_reopen_resets_mutable_period_bounds(void)
   TEST_CHECK(st.actual_pulse_ns == UINT64_C(1000000));
   TEST_CHECK(st.actual_duty_ppm == OS_PWM_DUTY_PPM_MAX);
 
-  TEST_CHECK(os_pwm_close(led).code == OS_OK);
+  TEST_CHECK(os_pwm_close(led, OS_DEADLINE_MS(500)).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+/* ------------------------------------------------------------------------
+ * Test 8: os_pwm_open_device & rollback-safe os_pwm_close(pwm, deadline)
+ * ------------------------------------------------------------------------ */
+typedef struct pwm_duty_worker_arg
+{
+  os_pwm    h;
+  uint32_t  duty_ppm;
+  os_result res;
+} pwm_duty_worker_arg;
+
+#ifdef _WIN32
+static DWORD WINAPI pwm_duty_worker_fn(LPVOID param)
+{
+  pwm_duty_worker_arg *arg = (pwm_duty_worker_arg *)param;
+  arg->res = os_pwm_set_duty_ppm(arg->h, arg->duty_ppm);
+  return 0u;
+}
+#else
+static void *pwm_duty_worker_fn(void *param)
+{
+  pwm_duty_worker_arg *arg = (pwm_duty_worker_arg *)param;
+  arg->res = os_pwm_set_duty_ppm(arg->h, arg->duty_ppm);
+  return NULL;
+}
+#endif
+
+static int test_open_device_and_close_deadline(void)
+{
+  os_pwm h = OS_PWM_INVALID;
+  os_pwm dup = OS_PWM_INVALID;
+  os_pwm_state st;
+  pwm_duty_worker_arg arg;
+  os_device_desc wrong_fam;
+
+  TEST_CHECK(setup_mock_pwm_platform() == 0);
+
+  /* Invalid & ISR open_device checks */
+  TEST_CHECK(os_pwm_open_device(NULL, &h).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_pwm_open_device(&g_devs[0], NULL).code == OS_INVALID_ARGUMENT);
+  wrong_fam = g_devs[0];
+  wrong_fam.family = OS_FAMILY_GPIO;
+  TEST_CHECK(os_pwm_open_device(&wrong_fam, &h).code == OS_TYPE_MISMATCH);
+
+  g_host_in_isr = true;
+  TEST_CHECK(os_pwm_open_device(&g_devs[0], &h).code == OS_INVALID_CONTEXT);
+  g_host_in_isr = false;
+
+  /* Valid open_device + exclusivity + ISR close rejection */
+  TEST_CHECK(os_pwm_open_device(&g_devs[0], &h).code == OS_OK && h.v != 0u);
+  TEST_CHECK(os_pwm_open_device(&g_devs[0], &dup).code == OS_BUSY && dup.v == 0u);
+
+  g_host_in_isr = true;
+  TEST_CHECK(os_pwm_close(h, OS_DEADLINE_IMMEDIATE).code == OS_INVALID_CONTEXT);
+  g_host_in_isr = false;
+
+  /* Rollback-safe os_pwm_close(h, deadline) timeout while an op is in flight */
+  TEST_CHECK(nxsem_init(&g_hw[0].duty_entered_sem, 0, 0) == 0);
+  TEST_CHECK(nxsem_init(&g_hw[0].duty_release_sem, 0, 0) == 0);
+  g_hw[0].block_next_set_duty = true;
+
+  memset(&arg, 0, sizeof(arg));
+  arg.h = h;
+  arg.duty_ppm = UINT32_C(333333);
+  {
+#ifdef _WIN32
+    HANDLE th = CreateThread(NULL, 0u, pwm_duty_worker_fn, &arg, 0u, NULL);
+    TEST_CHECK(th != NULL);
+#else
+    pthread_t th;
+    TEST_CHECK(pthread_create(&th, NULL, pwm_duty_worker_fn, &arg) == 0);
+#endif
+    TEST_CHECK(os_typed_sem_wait_deadline(&g_hw[0].duty_entered_sem,
+                                          OS_DEADLINE_MS(1000),
+                                          OS_DOMAIN_PWM).code == OS_OK);
+
+    /* Close with short deadline MUST time out and roll back cleanly */
+    TEST_CHECK(os_pwm_close(h, OS_DEADLINE_MS(25)).code == OS_TIMEOUT);
+
+    /* Unblock worker -> handle must remain 100% usable after rollback */
+    (void)nxsem_post(&g_hw[0].duty_release_sem);
+#ifdef _WIN32
+    TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+#else
+    TEST_CHECK(pthread_join(th, NULL) == 0);
+#endif
+  }
+  (void)nxsem_destroy(&g_hw[0].duty_entered_sem);
+  (void)nxsem_destroy(&g_hw[0].duty_release_sem);
+
+  TEST_CHECK(arg.res.code == OS_OK);
+  TEST_CHECK(os_pwm_get_state(h, &st).code == OS_OK);
+  TEST_CHECK(st.actual_duty_ppm == UINT32_C(333333));
+
+  /* Now real close succeeds cleanly */
+  TEST_CHECK(os_pwm_close(h, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(os_pwm_get_state(h, &st).code == OS_NOT_FOUND);
   os_platform_reset();
   return 0;
 }
@@ -1086,6 +1217,10 @@ int main(void)
       return 1;
     }
   if (test_reopen_resets_mutable_period_bounds() != 0)
+    {
+      return 1;
+    }
+  if (test_open_device_and_close_deadline() != 0)
     {
       return 1;
     }

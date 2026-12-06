@@ -30,6 +30,7 @@ try
         "devices.h",
         "firmware_fingerprint.h",
         "firmware_layout.ld",
+        "firmware_memory.ld",
         "ics-stm32h723zg-b-dtb.hex",
         "ics-stm32h723zg-b.dtb",
         "onchip_heap_spec.json",
@@ -148,6 +149,12 @@ try
         !devicesHeader.Contains("OS_ALIAS_MODBUS (&g_os_alias_modbus)", StringComparison.Ordinal) ||
         !devicesHeader.Contains("OS_ALIAS_SDCARD (&g_os_alias_sdcard)", StringComparison.Ordinal))
         throw new Exception("devices.h did not declare expected OS_ALIAS_DEBUG/OS_ALIAS_MODBUS/OS_ALIAS_SDCARD symbols.");
+
+    string memoryLd = File.ReadAllText(Path.Combine(boot, "firmware_memory.ld"));
+    if (!memoryLd.Contains("ORIGIN = 0x08000000, LENGTH = 0x00100000", StringComparison.Ordinal) ||
+        !memoryLd.Contains("ORIGIN = 0x20000000, LENGTH = 0x00020000", StringComparison.Ordinal) ||
+        !memoryLd.Contains("ORIGIN = 0x24000000, LENGTH = 0x00050000", StringComparison.Ordinal))
+        throw new Exception("firmware_memory.ld did not emit expected STM32H723ZG Flash/DTCM/AXI-SRAM MEMORY regions.");
 
     string layoutLd = File.ReadAllText(Path.Combine(boot, "firmware_layout.ld"));
     if (!layoutLd.Contains("__os_dtb_start", StringComparison.Ordinal) ||
@@ -540,9 +547,9 @@ try
                 try
                 {
                     bad.Validate();
-                    throw new Exception($"Expected OSCFG_CLOCK failure for {label}.");
+                    throw new Exception($"Expected OSCFG_CLOCK_CONFLICT failure for {label}.");
                 }
-                catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_CLOCK", StringComparison.Ordinal))
+                catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_CLOCK_CONFLICT", StringComparison.Ordinal))
                 {
                 }
             }
@@ -905,7 +912,7 @@ sealed class LightweightPinNode(string name, ChipPin pin) : IDeviceNode
         {
             var cfg = Stm32H7Providers.BuildGpioConfig(
             [
-                Stm32H7Providers.BuildPinSpec(pin, 0u, Stm32H7GpioPinMode.OutputPushPull, 0, 0, initialHigh: false)
+                Stm32H7Providers.BuildPinSpec(pin, 0u, Stm32H7GpioPinMode.OutputPushPull, PinPull.None, PinSpeed.Low, initialHigh: false)
             ]);
             yield return new ResourceUse(Stm32H7Providers.Gpio, cfg, [new ResourceKey("pin", pin.GpioName)]);
         }
@@ -994,7 +1001,7 @@ sealed class TaggedNonePrivNode(string name, ChipPin pin, DriverRef driverRef) :
         {
             var cfg = Stm32H7Providers.BuildGpioConfig(
             [
-                Stm32H7Providers.BuildPinSpec(pin, 0u, Stm32H7GpioPinMode.OutputPushPull, 0, 0, initialHigh: false)
+                Stm32H7Providers.BuildPinSpec(pin, 0u, Stm32H7GpioPinMode.OutputPushPull, PinPull.None, PinSpeed.Low, initialHigh: false)
             ]);
             yield return new ResourceUse(Stm32H7Providers.Gpio, cfg, [new ResourceKey("pin", pin.GpioName)]);
         }

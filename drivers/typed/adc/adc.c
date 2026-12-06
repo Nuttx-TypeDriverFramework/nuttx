@@ -12,17 +12,11 @@
 #include <nuttx/typed/platform.h>
 #include <string.h>
 
-typedef struct adc_close_waiter
-{
-  sem_t sem;
-  bool  poster_claiming;
-} adc_close_waiter;
-
 typedef struct adc_sync_priv
 {
-  spinlock_t        lock;
-  adc_close_waiter *close_waiter;
-  os_adc_dev       *next_dev;
+  os_typed_reg_node reg_node;
+  os_typed_session  session;
+  os_typed_pi_lock  op_lock;
 } adc_sync_priv;
 
 _Static_assert(sizeof(adc_sync_priv) <=
@@ -31,9 +25,7 @@ _Static_assert(sizeof(adc_sync_priv) <=
 _Static_assert(_Alignof(adc_sync_priv) <= _Alignof(uint64_t),
                "os_adc_dev.sync_storage alignment mismatch");
 
-static spinlock_t g_adc_list_lock = SP_UNLOCKED;
-static os_adc_dev *g_adc_devs_head;
-static uint16_t g_next_adc_slot;
+static os_typed_registry g_adc_reg = OS_TYPED_REGISTRY_INIT;
 
 static inline os_result adc_res(uint16_t code)
 {
@@ -45,33 +37,35 @@ static inline adc_sync_priv *dev_priv(os_adc_dev *ch)
   return (adc_sync_priv *)(uintptr_t)ch->sync_storage;
 }
 
-static os_adc_dev *find_dev_by_slot(uint16_t slot)
+static inline os_adc_dev *adc_from_reg_node(os_typed_reg_node *node)
 {
-  irqstate_t flags = spin_lock_irqsave(&g_adc_list_lock);
-  os_adc_dev *cur = g_adc_devs_head;
-
-  while (cur != NULL)
-    {
-      if (cur->slot_index == slot)
-        {
-          break;
-        }
-      cur = dev_priv(cur)->next_dev;
-    }
-
-  spin_unlock_irqrestore(&g_adc_list_lock, flags);
-  return cur;
+  adc_sync_priv *priv = OS_CONTAINER_OF(node, adc_sync_priv, reg_node);
+  return (os_adc_dev *)(uintptr_t)((uintptr_t)priv -
+                                   offsetof(os_adc_dev, sync_storage));
 }
 
-static os_result acquire_session_op(os_adc handle, os_adc_dev **out_ch)
+static os_adc_dev *find_dev_by_slot(uint16_t slot)
+{
+  os_typed_reg_node *node = os_typed_reg_find(&g_adc_reg, slot);
+  return node != NULL ? adc_from_reg_node(node) : NULL;
+}
+
+static os_result acquire_session_op(os_adc handle,
+                                    bool allow_isr,
+                                    uint32_t *out_abort_seq,
+                                    os_adc_dev **out_ch)
 {
   uint16_t slot = 0u;
   uint16_t gen = 0u;
   os_adc_dev *ch;
-  adc_sync_priv *priv;
-  irqstate_t flags;
+  os_result res;
 
   *out_ch = NULL;
+  if (!allow_isr && up_interrupt_context())
+    {
+      return adc_res(OS_INVALID_CONTEXT);
+    }
+
   if (!os_handle_unpack(handle.v, &slot, &gen))
     {
       return adc_res(OS_NOT_FOUND);
@@ -83,85 +77,59 @@ static os_result acquire_session_op(os_adc handle, os_adc_dev **out_ch)
       return adc_res(OS_NOT_FOUND);
     }
 
-  priv = dev_priv(ch);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!ch->open || ch->closing || ch->generation != gen)
+  res = os_typed_session_acquire_op(&dev_priv(ch)->session,
+                                    handle.v,
+                                    OS_DOMAIN_ADC,
+                                    allow_isr,
+                                    out_abort_seq);
+  if (res.code != OS_OK)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return adc_res(OS_NOT_FOUND);
+      return res;
     }
 
-  ch->active_ops++;
-  spin_unlock_irqrestore(&priv->lock, flags);
   *out_ch = ch;
   return OS_RESULT_OK;
 }
 
 static void release_session_op(os_adc_dev *ch)
 {
-  adc_sync_priv *priv = dev_priv(ch);
-  adc_close_waiter *wake_cw = NULL;
-  irqstate_t flags = spin_lock_irqsave(&priv->lock);
-
-  if (ch->active_ops > 0u)
-    {
-      ch->active_ops--;
-    }
-
-  if (ch->closing && ch->active_ops == 0u && priv->close_waiter != NULL)
-    {
-      wake_cw = priv->close_waiter;
-      priv->close_waiter = NULL;
-      wake_cw->poster_claiming = true;
-    }
-
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  if (wake_cw != NULL)
-    {
-      (void)nxsem_post(&wake_cw->sem);
-    }
+  os_typed_session_release_op(&dev_priv(ch)->session);
 }
 
 void os_adc_family_reset(void)
 {
-  irqstate_t flags = spin_lock_irqsave(&g_adc_list_lock);
-  os_adc_dev *cur = g_adc_devs_head;
-
-  g_adc_devs_head = NULL;
-  g_next_adc_slot = 0u;
-  spin_unlock_irqrestore(&g_adc_list_lock, flags);
+  os_typed_reg_node *cur = os_typed_reg_reset(&g_adc_reg);
 
   while (cur != NULL)
     {
-      adc_sync_priv *priv = dev_priv(cur);
-      os_adc_dev *next = priv->next_dev;
+      os_typed_reg_node *next = cur->next;
+      os_adc_dev *ch = adc_from_reg_node(cur);
+      adc_sync_priv *priv = dev_priv(ch);
 
-      if (cur->initialized)
+      cur->next = NULL;
+      cur->slot = 0u;
+
+      if (ch->initialized)
         {
-          if (cur->hw != NULL && cur->hw->ops != NULL)
+          if (ch->hw != NULL && ch->hw->ops != NULL)
             {
-              if (cur->open && cur->hw->ops->close != NULL)
+              if (priv->session.open && ch->hw->ops->close != NULL)
                 {
-                  (void)cur->hw->ops->close(cur->hw, OS_DEADLINE_IMMEDIATE);
+                  (void)ch->hw->ops->close(ch->hw, OS_DEADLINE_IMMEDIATE);
                 }
 
-              if (cur->hw->ops->shutdown != NULL)
+              if (ch->hw->ops->shutdown != NULL)
                 {
-                  (void)cur->hw->ops->shutdown(cur->hw);
+                  (void)ch->hw->ops->shutdown(ch->hw);
                 }
             }
 
-          priv->close_waiter = NULL;
-          priv->next_dev = NULL;
-          cur->initialized = false;
-          cur->registered = false;
-          cur->open = false;
-          cur->closing = false;
-          cur->active_ops = 0u;
-          cur->abort_seq = 0u;
-          cur->sample_count = 0u;
-          cur->error_count = 0u;
+          os_typed_pi_lock_destroy(&priv->op_lock);
+          os_typed_session_destroy(&priv->session);
+          ch->initialized = false;
+          ch->registered = false;
+          ch->sample_count = 0u;
+          ch->error_count = 0u;
         }
 
       cur = next;
@@ -175,7 +143,7 @@ os_adc_dev *os_adc_backend_register(const os_device_desc *dev,
   const os_adc_family_config_t *fcfg;
   const os_adc_backend_ops *ops;
   adc_sync_priv *priv;
-  irqstate_t flags;
+  bool newly_init = false;
 
   if (dev == NULL || dev->runtime == NULL || dev->family_config == NULL ||
       dev->family != OS_FAMILY_ADC || hw == NULL || hw->ops == NULL)
@@ -215,50 +183,59 @@ os_adc_dev *os_adc_backend_register(const os_device_desc *dev,
   if (!ch->initialized)
     {
       memset(ch, 0, sizeof(*ch));
-      spin_lock_init(&priv->lock);
-      ch->generation = 1u;
+      if (os_typed_session_init(&priv->session, 1u).code != OS_OK)
+        {
+          return NULL;
+        }
+      if (os_typed_pi_lock_init(&priv->op_lock).code != OS_OK)
+        {
+          os_typed_session_destroy(&priv->session);
+          return NULL;
+        }
       ch->initialized = true;
+      newly_init = true;
     }
 
   ch->dev = dev;
   ch->hw = hw;
   ch->config = *fcfg;
 
-  flags = spin_lock_irqsave(&g_adc_list_lock);
   if (!ch->registered)
     {
-      os_adc_dev *it = g_adc_devs_head;
-      bool already_linked = false;
+      irqstate_t flags;
 
-      while (it != NULL)
+      if (os_typed_reg_add(&g_adc_reg, &priv->reg_node).code != OS_OK)
         {
-          if (it == ch)
+          if (newly_init)
             {
-              already_linked = true;
-              break;
+              os_typed_pi_lock_destroy(&priv->op_lock);
+              os_typed_session_destroy(&priv->session);
+              ch->initialized = false;
             }
-          it = dev_priv(it)->next_dev;
+          return NULL;
         }
 
-      if (!already_linked)
-        {
-          ch->slot_index = g_next_adc_slot++;
-          priv->next_dev = g_adc_devs_head;
-          g_adc_devs_head = ch;
-        }
+      flags = spin_lock_irqsave(&priv->session.lock);
+      priv->session.slot = priv->reg_node.slot;
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       ch->registered = true;
     }
-  spin_unlock_irqrestore(&g_adc_list_lock, flags);
 
   return ch;
 }
 
-static os_result adc_open_device(const os_device_desc *dev, os_adc *out)
+os_result os_adc_open_device(const struct os_device_desc *dev, os_adc *out)
 {
   os_adc_dev *ch;
   adc_sync_priv *priv;
+  uint32_t handle_u32 = 0u;
   irqstate_t flags;
   os_result res;
+
+  if (out != NULL)
+    {
+      *out = OS_ADC_INVALID;
+    }
 
   if (dev == NULL || out == NULL)
     {
@@ -288,44 +265,29 @@ static os_result adc_open_device(const os_device_desc *dev, os_adc *out)
     }
 
   priv = dev_priv(ch);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (ch->open || ch->closing)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return adc_res(OS_BUSY);
-    }
+  OS_TRY(os_typed_session_try_open(&priv->session, &handle_u32, OS_DOMAIN_ADC));
 
-  ch->open = true;
-  ch->closing = true;
-  ch->active_ops = 0u;
-  ch->abort_seq = 0u;
+  flags = spin_lock_irqsave(&priv->session.lock);
+  priv->session.closing = true;
   ch->sample_count = 0u;
   ch->error_count = 0u;
-  priv->close_waiter = NULL;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (ch->hw->ops->open != NULL)
     {
       res = ch->hw->ops->open(ch->hw);
       if (res.code != OS_OK)
         {
-          flags = spin_lock_irqsave(&priv->lock);
-          ch->open = false;
-          ch->closing = false;
-          spin_unlock_irqrestore(&priv->lock, flags);
+          os_typed_session_finish_close(&priv->session);
           return res;
         }
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
-  ch->closing = false;
-  if (ch->generation == 0u)
-    {
-      ch->generation = 1u;
-    }
-  out->v = os_handle_pack(ch->slot_index, ch->generation);
-  spin_unlock_irqrestore(&priv->lock, flags);
+  flags = spin_lock_irqsave(&priv->session.lock);
+  priv->session.closing = false;
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
+  out->v = handle_u32;
   return OS_RESULT_OK;
 }
 
@@ -356,7 +318,7 @@ os_result os_adc_open(const os_adc_alias *alias, os_adc *out)
       return adc_res(res.code);
     }
 
-  return adc_open_device(dev, out);
+  return os_adc_open_device(dev, out);
 }
 
 os_result os_adc_open_path(const char *path, os_adc *out)
@@ -385,7 +347,7 @@ os_result os_adc_open_path(const char *path, os_adc *out)
       return adc_res(res.code);
     }
 
-  return adc_open_device(dev, out);
+  return os_adc_open_device(dev, out);
 }
 
 os_result os_adc_close(os_adc adc, os_deadline deadline)
@@ -394,9 +356,7 @@ os_result os_adc_close(os_adc adc, os_deadline deadline)
   uint16_t gen = 0u;
   os_adc_dev *ch;
   adc_sync_priv *priv;
-  adc_close_waiter cw;
-  bool cw_armed = false;
-  bool need_wait = false;
+  bool has_active_ops;
   irqstate_t flags;
   os_result close_res = OS_RESULT_OK;
 
@@ -417,92 +377,26 @@ os_result os_adc_close(os_adc adc, os_deadline deadline)
     }
 
   priv = dev_priv(ch);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!ch->open || ch->closing || ch->generation != gen)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return adc_res(OS_NOT_FOUND);
-    }
+  OS_TRY(os_typed_session_begin_close(&priv->session, adc.v, OS_DOMAIN_ADC));
 
-  ch->closing = true;
-  ch->abort_seq++;
-  need_wait = (ch->active_ops > 0u);
-  if (need_wait)
-    {
-      memset(&cw, 0, sizeof(cw));
-      (void)nxsem_init(&cw.sem, 0, 0);
-      priv->close_waiter = &cw;
-      cw_armed = true;
-    }
-  spin_unlock_irqrestore(&priv->lock, flags);
+  flags = spin_lock_irqsave(&priv->session.lock);
+  has_active_ops = (priv->session.active_ops > 0u);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
-  if (need_wait && ch->hw->ops->abort != NULL)
+  if (has_active_ops && ch->hw->ops->abort != NULL)
     {
       (void)ch->hw->ops->abort(ch->hw);
     }
 
-  if (cw_armed)
-    {
-      for (;;)
-        {
-          os_result wres = os_typed_sem_wait_deadline(&cw.sem,
-                                                      deadline,
-                                                      OS_DOMAIN_ADC);
-          bool claimed;
-
-          flags = spin_lock_irqsave(&priv->lock);
-          claimed = cw.poster_claiming;
-          if (!claimed)
-            {
-              need_wait = (ch->active_ops > 0u);
-              if (need_wait && wres.code == OS_OK)
-                {
-                  spin_unlock_irqrestore(&priv->lock, flags);
-                  continue;
-                }
-              if (priv->close_waiter == &cw)
-                {
-                  priv->close_waiter = NULL;
-                }
-              if (need_wait)
-                {
-                  ch->closing = false;
-                }
-              spin_unlock_irqrestore(&priv->lock, flags);
-              (void)nxsem_destroy(&cw.sem);
-              if (need_wait)
-                {
-                  return adc_res(wres.code != OS_OK ? wres.code : OS_TIMEOUT);
-                }
-              break;
-            }
-          spin_unlock_irqrestore(&priv->lock, flags);
-
-          /* Poster already detached cw and will post cw.sem outside the lock:
-           * drain that post before destroying stack-resident cw.sem.
-           */
-          if (wres.code != OS_OK)
-            {
-              (void)os_typed_sem_wait_deadline(&cw.sem,
-                                               OS_DEADLINE_INFINITE,
-                                               OS_DOMAIN_ADC);
-            }
-          (void)nxsem_destroy(&cw.sem);
-          break;
-        }
-    }
+  OS_TRY(os_typed_session_wait_quiesce(&priv->session, deadline,
+                                       OS_DOMAIN_ADC));
 
   if (ch->hw->ops->close != NULL)
     {
       close_res = ch->hw->ops->close(ch->hw, deadline);
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
-  ch->open = false;
-  ch->closing = false;
-  ch->generation = os_handle_next_gen(ch->generation);
-  spin_unlock_irqrestore(&priv->lock, flags);
-
+  os_typed_session_finish_close(&priv->session);
   return close_res;
 }
 
@@ -516,7 +410,7 @@ os_result os_adc_get_info(os_adc adc, os_adc_info *out)
     }
 
   memset(out, 0, sizeof(*out));
-  OS_TRY(acquire_session_op(adc, &ch));
+  OS_TRY(acquire_session_op(adc, true, NULL, &ch));
 
   out->resolution_bits     = ch->config.resolution_bits;
   out->group_channel_count = ch->config.group_channel_count;
@@ -543,13 +437,13 @@ os_result os_adc_get_state(os_adc adc, os_adc_state *out)
     }
 
   memset(out, 0, sizeof(*out));
-  OS_TRY(acquire_session_op(adc, &ch));
+  OS_TRY(acquire_session_op(adc, true, NULL, &ch));
   priv = dev_priv(ch);
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   out->sample_count = ch->sample_count;
   out->error_count  = ch->error_count;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (ch->hw->ops->get_calibrated != NULL)
     {
@@ -566,35 +460,17 @@ os_result os_adc_get_state(os_adc adc, os_adc_state *out)
 
 os_result os_adc_abort(os_adc adc)
 {
-  uint16_t slot = 0u;
-  uint16_t gen = 0u;
-  os_adc_dev *ch;
+  os_adc_dev *ch = NULL;
   adc_sync_priv *priv;
   irqstate_t flags;
   os_result res = OS_RESULT_OK;
 
-  if (!os_handle_unpack(adc.v, &slot, &gen))
-    {
-      return adc_res(OS_NOT_FOUND);
-    }
-
-  ch = find_dev_by_slot(slot);
-  if (ch == NULL || !ch->initialized)
-    {
-      return adc_res(OS_NOT_FOUND);
-    }
-
+  OS_TRY(acquire_session_op(adc, true, NULL, &ch));
   priv = dev_priv(ch);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!ch->open || ch->closing || ch->generation != gen)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return adc_res(OS_NOT_FOUND);
-    }
 
-  ch->abort_seq++;
-  ch->active_ops++;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  flags = spin_lock_irqsave(&priv->session.lock);
+  priv->session.abort_seq++;
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (ch->hw->ops->abort != NULL)
     {
@@ -608,38 +484,52 @@ os_result os_adc_abort(os_adc adc)
 static os_result adc_do_sample(os_adc_dev *ch,
                                int32_t *out_raw,
                                uint32_t count,
+                               uint32_t start_abort_seq,
                                os_deadline deadline)
 {
   adc_sync_priv *priv = dev_priv(ch);
-  uint32_t start_abort_seq;
   irqstate_t flags;
   os_result res;
 
-  flags = spin_lock_irqsave(&priv->lock);
-  if (ch->closing)
+  res = os_typed_pi_lock_acquire(&priv->op_lock, deadline, OS_DOMAIN_ADC);
+  if (res.code != OS_OK)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
+      flags = spin_lock_irqsave(&priv->session.lock);
+      if (os_typed_session_is_aborted_locked(&priv->session, start_abort_seq))
+        {
+          res = adc_res(OS_CANCELLED);
+        }
+      ch->error_count++;
+      spin_unlock_irqrestore(&priv->session.lock, flags);
+      return res;
+    }
+
+  flags = spin_lock_irqsave(&priv->session.lock);
+  if (os_typed_session_is_aborted_locked(&priv->session, start_abort_seq))
+    {
+      spin_unlock_irqrestore(&priv->session.lock, flags);
+      os_typed_pi_lock_release(&priv->op_lock);
       return adc_res(OS_CANCELLED);
     }
-  start_abort_seq = ch->abort_seq;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   res = ch->hw->ops->sample(ch->hw, out_raw, count, deadline);
+  os_typed_pi_lock_release(&priv->op_lock);
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   if (res.code == OS_OK)
     {
       ch->sample_count++;
     }
   else
     {
-      if (ch->closing || ch->abort_seq != start_abort_seq)
+      if (os_typed_session_is_aborted_locked(&priv->session, start_abort_seq))
         {
           res = adc_res(OS_CANCELLED);
         }
       ch->error_count++;
     }
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   return res;
 }
@@ -647,6 +537,7 @@ static os_result adc_do_sample(os_adc_dev *ch,
 os_result os_adc_read_raw(os_adc adc, int32_t *out_raw, os_deadline deadline)
 {
   os_adc_dev *ch = NULL;
+  uint32_t start_abort_seq = 0u;
   os_result res;
 
   if (up_interrupt_context())
@@ -659,14 +550,14 @@ os_result os_adc_read_raw(os_adc adc, int32_t *out_raw, os_deadline deadline)
       return adc_res(OS_INVALID_ARGUMENT);
     }
 
-  OS_TRY(acquire_session_op(adc, &ch));
+  OS_TRY(acquire_session_op(adc, false, &start_abort_seq, &ch));
   if (ch->config.group_channel_count != 1u)
     {
       release_session_op(ch);
       return adc_res(OS_INVALID_ARGUMENT);
     }
 
-  res = adc_do_sample(ch, out_raw, 1u, deadline);
+  res = adc_do_sample(ch, out_raw, 1u, start_abort_seq, deadline);
   release_session_op(ch);
   return res;
 }
@@ -674,6 +565,7 @@ os_result os_adc_read_raw(os_adc adc, int32_t *out_raw, os_deadline deadline)
 os_result os_adc_read_uv(os_adc adc, int32_t *out_uv, os_deadline deadline)
 {
   os_adc_dev *ch = NULL;
+  uint32_t start_abort_seq = 0u;
   int32_t raw = 0;
   os_result res;
 
@@ -687,7 +579,7 @@ os_result os_adc_read_uv(os_adc adc, int32_t *out_uv, os_deadline deadline)
       return adc_res(OS_INVALID_ARGUMENT);
     }
 
-  OS_TRY(acquire_session_op(adc, &ch));
+  OS_TRY(acquire_session_op(adc, false, &start_abort_seq, &ch));
   if (ch->config.group_channel_count != 1u)
     {
       release_session_op(ch);
@@ -700,7 +592,7 @@ os_result os_adc_read_uv(os_adc adc, int32_t *out_uv, os_deadline deadline)
       return adc_res(OS_CONFIG_CONFLICT);
     }
 
-  res = adc_do_sample(ch, &raw, 1u, deadline);
+  res = adc_do_sample(ch, &raw, 1u, start_abort_seq, deadline);
   if (res.code == OS_OK)
     {
       int64_t num = (int64_t)raw * (int64_t)ch->config.vref_uv;
@@ -734,6 +626,7 @@ os_result os_adc_sample_group_raw(os_adc adc,
                                   os_deadline deadline)
 {
   os_adc_dev *ch = NULL;
+  uint32_t start_abort_seq = 0u;
   os_result res;
 
   if (up_interrupt_context())
@@ -746,14 +639,14 @@ os_result os_adc_sample_group_raw(os_adc adc,
       return adc_res(OS_INVALID_ARGUMENT);
     }
 
-  OS_TRY(acquire_session_op(adc, &ch));
+  OS_TRY(acquire_session_op(adc, false, &start_abort_seq, &ch));
   if (count != (uint32_t)ch->config.group_channel_count)
     {
       release_session_op(ch);
       return adc_res(OS_INVALID_ARGUMENT);
     }
 
-  res = adc_do_sample(ch, out_raw, count, deadline);
+  res = adc_do_sample(ch, out_raw, count, start_abort_seq, deadline);
   release_session_op(ch);
   return res;
 }
@@ -764,6 +657,7 @@ os_result os_adc_read_vref_uv(os_adc vrefint_adc,
 {
   os_adc_dev *ch = NULL;
   adc_sync_priv *priv;
+  uint32_t start_abort_seq = 0u;
   int32_t raw = 0;
   os_result res;
 
@@ -777,7 +671,7 @@ os_result os_adc_read_vref_uv(os_adc vrefint_adc,
       return adc_res(OS_INVALID_ARGUMENT);
     }
 
-  OS_TRY(acquire_session_op(vrefint_adc, &ch));
+  OS_TRY(acquire_session_op(vrefint_adc, false, &start_abort_seq, &ch));
   if (ch->config.internal_kind != OS_ADC_INTERNAL_VREFINT ||
       ch->hw->ops->calc_vref_uv == NULL)
     {
@@ -791,7 +685,7 @@ os_result os_adc_read_vref_uv(os_adc vrefint_adc,
       return adc_res(OS_INVALID_ARGUMENT);
     }
 
-  res = adc_do_sample(ch, &raw, 1u, deadline);
+  res = adc_do_sample(ch, &raw, 1u, start_abort_seq, deadline);
   if (res.code == OS_OK)
     {
       res = ch->hw->ops->calc_vref_uv(ch->hw, raw, out_vref_uv);
@@ -799,9 +693,9 @@ os_result os_adc_read_vref_uv(os_adc vrefint_adc,
         {
           irqstate_t flags;
           priv = dev_priv(ch);
-          flags = spin_lock_irqsave(&priv->lock);
+          flags = spin_lock_irqsave(&priv->session.lock);
           ch->error_count++;
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
         }
     }
 
@@ -816,6 +710,7 @@ os_result os_adc_read_temp_mc(os_adc temp_adc,
 {
   os_adc_dev *ch = NULL;
   adc_sync_priv *priv;
+  uint32_t start_abort_seq = 0u;
   int32_t raw = 0;
   os_result res;
 
@@ -829,7 +724,7 @@ os_result os_adc_read_temp_mc(os_adc temp_adc,
       return adc_res(OS_INVALID_ARGUMENT);
     }
 
-  OS_TRY(acquire_session_op(temp_adc, &ch));
+  OS_TRY(acquire_session_op(temp_adc, false, &start_abort_seq, &ch));
   if (ch->config.internal_kind != OS_ADC_INTERNAL_TEMP_SENSOR ||
       ch->hw->ops->calc_temp_mc == NULL)
     {
@@ -843,7 +738,7 @@ os_result os_adc_read_temp_mc(os_adc temp_adc,
       return adc_res(OS_INVALID_ARGUMENT);
     }
 
-  res = adc_do_sample(ch, &raw, 1u, deadline);
+  res = adc_do_sample(ch, &raw, 1u, start_abort_seq, deadline);
   if (res.code == OS_OK)
     {
       res = ch->hw->ops->calc_temp_mc(ch->hw, raw, vref_uv, out_mc);
@@ -851,9 +746,9 @@ os_result os_adc_read_temp_mc(os_adc temp_adc,
         {
           irqstate_t flags;
           priv = dev_priv(ch);
-          flags = spin_lock_irqsave(&priv->lock);
+          flags = spin_lock_irqsave(&priv->session.lock);
           ch->error_count++;
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
         }
     }
 
@@ -865,7 +760,7 @@ os_result os_adc_calibrate(os_adc adc, os_deadline deadline)
 {
   os_adc_dev *ch = NULL;
   adc_sync_priv *priv;
-  uint32_t start_abort_seq;
+  uint32_t start_abort_seq = 0u;
   irqstate_t flags;
   os_result res;
 
@@ -874,7 +769,7 @@ os_result os_adc_calibrate(os_adc adc, os_deadline deadline)
       return adc_res(OS_INVALID_CONTEXT);
     }
 
-  OS_TRY(acquire_session_op(adc, &ch));
+  OS_TRY(acquire_session_op(adc, false, &start_abort_seq, &ch));
   if (ch->hw->ops->calibrate == NULL)
     {
       release_session_op(ch);
@@ -882,26 +777,42 @@ os_result os_adc_calibrate(os_adc adc, os_deadline deadline)
     }
 
   priv = dev_priv(ch);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (ch->closing)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      release_session_op(ch);
-      return adc_res(OS_CANCELLED);
-    }
-  start_abort_seq = ch->abort_seq;
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  res = ch->hw->ops->calibrate(ch->hw, deadline);
+  res = os_typed_pi_lock_acquire(&priv->op_lock, deadline, OS_DOMAIN_ADC);
   if (res.code != OS_OK)
     {
-      flags = spin_lock_irqsave(&priv->lock);
-      if (ch->closing || ch->abort_seq != start_abort_seq)
+      flags = spin_lock_irqsave(&priv->session.lock);
+      if (os_typed_session_is_aborted_locked(&priv->session, start_abort_seq))
         {
           res = adc_res(OS_CANCELLED);
         }
       ch->error_count++;
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
+      release_session_op(ch);
+      return res;
+    }
+
+  flags = spin_lock_irqsave(&priv->session.lock);
+  if (os_typed_session_is_aborted_locked(&priv->session, start_abort_seq))
+    {
+      spin_unlock_irqrestore(&priv->session.lock, flags);
+      os_typed_pi_lock_release(&priv->op_lock);
+      release_session_op(ch);
+      return adc_res(OS_CANCELLED);
+    }
+  spin_unlock_irqrestore(&priv->session.lock, flags);
+
+  res = ch->hw->ops->calibrate(ch->hw, deadline);
+  os_typed_pi_lock_release(&priv->op_lock);
+
+  if (res.code != OS_OK)
+    {
+      flags = spin_lock_irqsave(&priv->session.lock);
+      if (os_typed_session_is_aborted_locked(&priv->session, start_abort_seq))
+        {
+          res = adc_res(OS_CANCELLED);
+        }
+      ch->error_count++;
+      spin_unlock_irqrestore(&priv->session.lock, flags);
     }
 
   release_session_op(ch);

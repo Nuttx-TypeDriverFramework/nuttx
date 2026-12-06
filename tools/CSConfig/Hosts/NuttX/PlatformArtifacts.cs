@@ -32,6 +32,10 @@ public static class PlatformArtifacts
                 DevicesHeaderEmitter.Emit(profile),
                 Utf8NoBom);
             File.WriteAllText(
+                Path.Combine(staging, "firmware_memory.ld"),
+                FirmwareLayoutEmitter.EmitMemory(profile),
+                Utf8NoBom);
+            File.WriteAllText(
                 Path.Combine(staging, "firmware_layout.ld"),
                 FirmwareLayoutEmitter.Emit(profile),
                 Utf8NoBom);

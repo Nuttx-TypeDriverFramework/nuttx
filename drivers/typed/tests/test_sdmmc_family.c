@@ -2006,6 +2006,7 @@ static const os_storage_pool_desc g_spools[] =
 static const os_family_entry g_families[] =
 {
   {
+    .name                = "block",
     .family              = OS_FAMILY_BLOCK,
     .family_config_size  = sizeof(os_block_family_config_t),
     .family_config_align = _Alignof(os_block_family_config_t),

@@ -10,6 +10,8 @@
 extern "C" {
 #endif
 
+struct os_device_desc;
+
 typedef struct os_adc_stream
 {
   uint32_t v;
@@ -48,6 +50,10 @@ typedef enum os_adc_stream_event_mask
   OS_ADC_STREAM_EV_ERROR      = 1u << 2
 } os_adc_stream_event_mask;
 
+#define OS_ADC_STREAM_EV_ALL \
+  (OS_ADC_STREAM_EV_DATA_READY | OS_ADC_STREAM_EV_OVERRUN | \
+   OS_ADC_STREAM_EV_ERROR)
+
 typedef struct os_adc_stream_listener
 {
   void (*on_event)(struct os_adc_stream_listener *self, uint32_t events);
@@ -78,6 +84,8 @@ typedef struct os_adc_stream_state
 os_result os_adc_stream_open(const os_adc_stream_alias *alias,
                              os_adc_stream *out);
 os_result os_adc_stream_open_path(const char *path, os_adc_stream *out);
+os_result os_adc_stream_open_device(const struct os_device_desc *dev,
+                                    os_adc_stream *out);
 os_result os_adc_stream_close(os_adc_stream stream, os_deadline deadline);
 os_result os_adc_stream_get_info(os_adc_stream stream,
                                  os_adc_stream_info *out);

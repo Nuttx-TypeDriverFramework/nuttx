@@ -47,6 +47,12 @@ public static class TypedFirmwareEmitter
             includes.Add(fam, includeStorageHeader: true);
             if (fam.ConfigSchema is { } famProto)
                 includes.Add(famProto);
+            if (NuttXFamilyRegistry.TryGetPackage(fam, out var pkg) &&
+                pkg.SupportsConsole &&
+                !string.IsNullOrWhiteSpace(pkg.ConsoleOpsSymbol))
+            {
+                includes.Add("<nuttx/typed/backend/console_transport.h>");
+            }
         }
         foreach (var drv in main.IncludedDrivers)
         {
@@ -396,6 +402,22 @@ public static class TypedFirmwareEmitter
 
         if (emittedFamilies.Length > 0)
         {
+            var consoleOpsSymbols = emittedFamilies
+                .Select(f => NuttXFamilyRegistry.TryGetPackage(f, out var pkg) && pkg.SupportsConsole
+                    ? pkg.ConsoleOpsSymbol
+                    : null)
+                .OfType<string>()
+                .Where(s => !string.IsNullOrWhiteSpace(s))
+                .Distinct(StringComparer.Ordinal)
+                .OrderBy(s => s, StringComparer.Ordinal)
+                .ToArray();
+            foreach (string sym in consoleOpsSymbols)
+            {
+                sb.Append($"extern const os_console_transport_ops {sym};\n");
+            }
+            if (consoleOpsSymbols.Length > 0)
+                sb.Append('\n');
+
             sb.Append("static const os_family_entry g_os_families[] =\n");
             sb.Append("{\n");
             for (int i = 0; i < emittedFamilies.Length; i++)
@@ -410,13 +432,18 @@ public static class TypedFirmwareEmitter
                     devPoolExpr = $"(uint8_t *){devPool.Symbol}";
                     devCapExpr = $"{devPool.Count}u";
                 }
-                string flagsExpr = NuttXFamilyRegistry.IsSessionParked(fam.Name)
-                    ? "OS_FAMILY_FLAG_SESSION_PARKED"
-                    : "0u";
+                var flagList = new List<string>(2);
+                if (NuttXFamilyRegistry.IsSessionParked(fam.Name))
+                    flagList.Add("OS_FAMILY_FLAG_SESSION_PARKED");
+                if (NuttXFamilyRegistry.SupportsConsole(fam.Name))
+                    flagList.Add("OS_FAMILY_FLAG_CONSOLE_CAPABLE");
+                string flagsExpr = flagList.Count > 0 ? string.Join(" | ", flagList) : "0u";
                 string resetExpr = NuttXFamilyRegistry.MapResetFunction(fam.Name);
                 string postBootExpr = NuttXFamilyRegistry.MapPostBootFunction(fam.Name);
+                string consoleOpsExpr = NuttXFamilyRegistry.MapConsoleOps(fam.Name);
 
                 sb.Append("  {\n");
+                sb.Append($"    .name = {CValueEmitter.EscapeStringLiteral(fam.Name)},\n");
                 sb.Append($"    .family = {MapFamilyKind(fam.Name)},\n");
                 sb.Append($"    .family_config_size = (uint32_t)sizeof({fam.FamilyConfigType.Name}),\n");
                 sb.Append($"    .family_config_align = (uint32_t)_Alignof({fam.FamilyConfigType.Name}),\n");
@@ -427,7 +454,8 @@ public static class TypedFirmwareEmitter
                 sb.Append($"    .dev_stride = {devStrideExpr},\n");
                 sb.Append($"    .dev_capacity = {devCapExpr},\n");
                 sb.Append($"    .reset = {resetExpr},\n");
-                sb.Append($"    .post_boot = {postBootExpr}\n");
+                sb.Append($"    .post_boot = {postBootExpr},\n");
+                sb.Append($"    .console_ops = {consoleOpsExpr}\n");
                 sb.Append(i + 1 < emittedFamilies.Length ? "  },\n" : "  }\n");
             }
             sb.Append("};\n\n");
@@ -563,10 +591,20 @@ public static class TypedFirmwareEmitter
         {
             foreach (var alias in aliases)
             {
-                string famLower = EmitterHelpers.SanitizeSymbolFragment(alias.Family.Name);
                 string optExpr = alias.Optional ? "true" : "false";
-                sb.Append($"const os_{famLower}_alias g_os_alias_{alias.SnakeName} = ");
-                sb.Append($"{{ .name = {CValueEmitter.EscapeStringLiteral(alias.AliasName)}, .optional = {optExpr} }};\n");
+                if (NoneFamily.IsNoneFamily(alias.Family))
+                {
+                    sb.Append($"const os_device_alias g_os_alias_{alias.SnakeName} = ");
+                    sb.Append($"{{ .name = {CValueEmitter.EscapeStringLiteral(alias.AliasName)}, ");
+                    sb.Append($".compatible = {CValueEmitter.EscapeStringLiteral(alias.Compatible!)}, ");
+                    sb.Append($".optional = {optExpr} }};\n");
+                }
+                else
+                {
+                    string famLower = EmitterHelpers.SanitizeSymbolFragment(alias.Family.Name);
+                    sb.Append($"const os_{famLower}_alias g_os_alias_{alias.SnakeName} = ");
+                    sb.Append($"{{ .name = {CValueEmitter.EscapeStringLiteral(alias.AliasName)}, .optional = {optExpr} }};\n");
+                }
             }
             sb.Append('\n');
 

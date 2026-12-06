@@ -154,8 +154,6 @@ public interface IDisplayNode : IDeviceNode
 public sealed class DisplayFamily : IFamilyPackage
 {
     public const string DevicesBudgetKey = "devices";
-    public const uint FamilyId = 17u;
-    public const uint DomainId = 19u;
     public const uint BrightnessPpmMax = 1_000_000u;
     public const uint DefaultBrightnessPpm = 800_000u;
 
@@ -200,6 +198,12 @@ public sealed class DisplayFamily : IFamilyPackage
     public string CFamilyEnumMacro => "OS_FAMILY_DISPLAY";
 
     public string? FingerprintCapTag => "display_cap";
+
+    public bool IsSessionParked => true;
+
+    public string? ResetFunction => "os_display_family_reset";
+
+    public int TeardownOrder => 40;
 
     public static uint BytesPerPixel(DisplayPixelFormat format) => format switch
     {
@@ -266,7 +270,7 @@ public sealed class DisplayFamily : IFamilyPackage
             driver,
             maxDevices,
             new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = maxDevices },
-            extraConfigSymbols ?? ["OS_DMA"],
+            extraConfigSymbols ?? (driver.SupportsDma ? ["OS_DMA"] : null),
             new SourceRef(file, member),
             driver.SupportsDma ? [TransportMode.Dma] : null);
     }

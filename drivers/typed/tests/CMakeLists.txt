@@ -61,36 +61,22 @@ add_library(typed_host_time_stub STATIC
 )
 target_link_libraries(typed_host_time_stub PUBLIC typed_host_runtime)
 
-add_library(typed_firmware_core STATIC
+set(TYPED_HOST_ALL_FAMILIES ON)
+set(TYPED_FAMILY_SRCS
   "${NUTTX_DIR}/drivers/typed/core/core.c"
   "${NUTTX_DIR}/drivers/typed/platform/dtb_decode.c"
   "${NUTTX_DIR}/drivers/typed/platform/boot.c"
-  "${NUTTX_DIR}/drivers/typed/platform/dma.c"
-  "${NUTTX_DIR}/drivers/typed/uart/uart.c"
-  "${NUTTX_DIR}/drivers/typed/gpio/gpio.c"
-  "${NUTTX_DIR}/drivers/typed/pwm/pwm.c"
-  "${NUTTX_DIR}/drivers/typed/adc/adc.c"
-  "${NUTTX_DIR}/drivers/typed/adc/adc_stream.c"
-  "${NUTTX_DIR}/drivers/typed/spi/spi.c"
-  "${NUTTX_DIR}/drivers/typed/i2c/i2c.c"
-  "${NUTTX_DIR}/drivers/typed/can/can.c"
-  "${NUTTX_DIR}/drivers/typed/mtd/mtd.c"
-  "${NUTTX_DIR}/drivers/typed/block/block.c"
-  "${NUTTX_DIR}/drivers/typed/block/block_vfs.c"
-  "${NUTTX_DIR}/drivers/typed/block/block_automount.c"
-  "${NUTTX_DIR}/drivers/typed/sdmmc/sdmmc_core.c"
-  "${NUTTX_DIR}/drivers/typed/sdmmc/sdmmc_sd.c"
-  "${NUTTX_DIR}/drivers/typed/sdmmc/sdmmc_mmc.c"
-  "${NUTTX_DIR}/drivers/typed/usb/usb_dev.c"
-  "${NUTTX_DIR}/drivers/typed/usb/usb_ep0.c"
-  "${NUTTX_DIR}/drivers/typed/usb/usb_serial.c"
-  "${NUTTX_DIR}/drivers/typed/usb/usb_bulk.c"
-  "${NUTTX_DIR}/drivers/typed/usb/usb_msc.c"
-  "${NUTTX_DIR}/drivers/typed/usb/usb_net.c"
-  "${NUTTX_DIR}/drivers/typed/net/netdev_bridge.c"
-  "${NUTTX_DIR}/drivers/typed/net/eth.c"
-  "${NUTTX_DIR}/drivers/typed/display/display.c"
+  "${NUTTX_DIR}/drivers/typed/platform/dma_topology.c"
+  "${NUTTX_DIR}/drivers/typed/platform/dma_heap.c"
+  "${NUTTX_DIR}/drivers/typed/platform/dma_map.c"
 )
+file(GLOB _typed_family_manifests CONFIGURE_DEPENDS "${NUTTX_DIR}/drivers/typed/*/family.cmake")
+list(SORT _typed_family_manifests)
+foreach(_fam_cmake IN LISTS _typed_family_manifests)
+  include("${_fam_cmake}")
+endforeach()
+
+add_library(typed_firmware_core STATIC ${TYPED_FAMILY_SRCS})
 target_compile_definitions(typed_firmware_core PUBLIC OS_NETDEV_BRIDGE_HOST_TEST=1)
 target_link_libraries(typed_firmware_core PUBLIC typed_host_base)
 if(TYPED_HOST_ENABLE_FUZZER)
@@ -156,6 +142,12 @@ typed_add_host_test(
   NAME typed_host_runtime_test
   SOURCES test_host_runtime.c
   NO_TIME_STUB
+)
+
+typed_add_host_test(
+  NAME typed_core_gravity
+  SOURCES test_core_gravity.c
+  LIBS typed_firmware_core
 )
 
 typed_add_host_test(
@@ -281,39 +273,25 @@ typed_add_host_test(
   NAME typed_block_automount
   SOURCES
     test_block_automount.c
-    "${NUTTX_DIR}/drivers/typed/core/core.c"
-    "${NUTTX_DIR}/drivers/typed/platform/dtb_decode.c"
-    "${NUTTX_DIR}/drivers/typed/platform/boot.c"
-    "${NUTTX_DIR}/drivers/typed/platform/dma.c"
-    "${NUTTX_DIR}/drivers/typed/uart/uart.c"
-    "${NUTTX_DIR}/drivers/typed/gpio/gpio.c"
-    "${NUTTX_DIR}/drivers/typed/pwm/pwm.c"
-  "${NUTTX_DIR}/drivers/typed/adc/adc.c"
-  "${NUTTX_DIR}/drivers/typed/adc/adc_stream.c"
-    "${NUTTX_DIR}/drivers/typed/spi/spi.c"
-  "${NUTTX_DIR}/drivers/typed/i2c/i2c.c"
-    "${NUTTX_DIR}/drivers/typed/can/can.c"
-    "${NUTTX_DIR}/drivers/typed/mtd/mtd.c"
-    "${NUTTX_DIR}/drivers/typed/block/block.c"
-    "${NUTTX_DIR}/drivers/typed/block/block_vfs.c"
-    "${NUTTX_DIR}/drivers/typed/block/block_automount.c"
-    "${NUTTX_DIR}/drivers/typed/sdmmc/sdmmc_core.c"
-    "${NUTTX_DIR}/drivers/typed/sdmmc/sdmmc_sd.c"
-    "${NUTTX_DIR}/drivers/typed/sdmmc/sdmmc_mmc.c"
-    "${NUTTX_DIR}/drivers/typed/usb/usb_dev.c"
-    "${NUTTX_DIR}/drivers/typed/usb/usb_ep0.c"
-    "${NUTTX_DIR}/drivers/typed/usb/usb_serial.c"
-    "${NUTTX_DIR}/drivers/typed/usb/usb_bulk.c"
-    "${NUTTX_DIR}/drivers/typed/usb/usb_msc.c"
-    "${NUTTX_DIR}/drivers/typed/usb/usb_net.c"
-    "${NUTTX_DIR}/drivers/typed/net/netdev_bridge.c"
-    "${NUTTX_DIR}/drivers/typed/net/eth.c"
-    "${NUTTX_DIR}/drivers/typed/display/display.c"
+    ${TYPED_FAMILY_SRCS}
 )
 target_compile_definitions(typed_block_automount PRIVATE
   CONFIG_OS_BLOCK_AUTOMOUNT=1
   OS_BLOCK_AUTOMOUNT_HOST_TEST=1
   OS_NETDEV_BRIDGE_HOST_TEST=1
+)
+
+typed_add_host_test(
+  NAME typed_console_transport
+  SOURCES
+    test_console_transport.c
+    "${NUTTX_DIR}/drivers/typed/console/console.c"
+  LIBS typed_firmware_core
+)
+target_compile_definitions(typed_console_transport PRIVATE
+  OS_CONSOLE_HOST_TEST=1
+  CONFIG_OS_CONSOLE=1
+  CONFIG_DEV_CONSOLE=1
 )
 
 typed_add_host_fuzzer(

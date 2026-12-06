@@ -60,6 +60,10 @@ public sealed class AdcStreamFamily : IFamilyPackage
 
     public string? FingerprintCapTag => "adc_stream_cap";
 
+    public string? ResetFunction => "os_adc_stream_family_reset";
+
+    public int TeardownOrder => 25;
+
     public string? DescribeDevice(IDeviceNode node)
     {
         if (node is not IAdcStreamNode s)

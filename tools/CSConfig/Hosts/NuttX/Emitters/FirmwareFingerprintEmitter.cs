@@ -398,6 +398,11 @@ public static class FirmwareFingerprintEmitter
             AppendStr(a.AliasName);
             AppendStr(a.Family.Name);
             AppendBool(a.Optional);
+            if (!string.IsNullOrEmpty(a.Compatible))
+            {
+                AppendStr("alias_compat_v1");
+                AppendStr(a.Compatible);
+            }
         }
 
         // 7. DTB partition contract.

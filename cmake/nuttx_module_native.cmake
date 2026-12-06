@@ -1,12 +1,32 @@
 include(CMakeParseArguments)
 
 function(nuttx_module_native_setup)
-  add_library(nuttx_build_config INTERFACE)
-  add_library(NuttxBuild::Config ALIAS nuttx_build_config)
-  target_include_directories(nuttx_build_config INTERFACE
-    "${CMAKE_BINARY_DIR}/include" "${NUTTX_DIR}/include")
-  target_compile_definitions(nuttx_build_config INTERFACE __NuttX__)
-  target_link_libraries(nuttx PRIVATE nuttx_build_config)
+  # Public arch-neutral interface for external kind=="driver" / "service" modules:
+  # ONLY public NuttX headers + arch-neutral flags; ZERO SoC defines, ZERO SoC/board include roots!
+  add_library(nuttx_driver_public INTERFACE)
+  add_library(NuttxBuild::DriverPublic ALIAS nuttx_driver_public)
+  target_include_directories(nuttx_driver_public INTERFACE
+    "${CMAKE_BINARY_DIR}/include"
+    "${NUTTX_DIR}/include")
+  target_compile_definitions(nuttx_driver_public INTERFACE __NuttX__)
+  target_compile_options(nuttx_driver_public INTERFACE
+    -ffunction-sections -fdata-sections)
+
+  # Internal SoC/Board interface: inherits DriverPublic + SoC compile defines + SoC/board include roots.
+  add_library(nuttx_soc_internal INTERFACE)
+  add_library(NuttxBuild::SocInternal ALIAS nuttx_soc_internal)
+  target_link_libraries(nuttx_soc_internal INTERFACE nuttx_driver_public)
+  if(NUTTX_HARDWARE_SOC_DEFINES)
+    target_compile_definitions(nuttx_soc_internal INTERFACE ${NUTTX_HARDWARE_SOC_DEFINES})
+  endif()
+  target_include_directories(nuttx_soc_internal INTERFACE
+    "${NUTTX_MODULE_SOC_INCLUDE_ROOT}")
+  if(NUTTX_MODULE_BOARD_INCLUDE_ROOT AND IS_DIRECTORY "${NUTTX_MODULE_BOARD_INCLUDE_ROOT}")
+    target_include_directories(nuttx_soc_internal INTERFACE
+      "${NUTTX_MODULE_BOARD_INCLUDE_ROOT}")
+  endif()
+
+  target_link_libraries(nuttx PRIVATE nuttx_driver_public)
 endfunction()
 
 # Declarative helper for out-of-tree driver/service modules (3-line root CMakeLists.txt).
@@ -39,9 +59,9 @@ function(nuttx_add_driver)
   if(D_INCLUDE_DIRS)
     target_include_directories("${_lib_name}" PUBLIC ${D_INCLUDE_DIRS})
   endif()
-  target_link_libraries("${_lib_name}" PRIVATE NuttxBuild::Config)
+  target_link_libraries("${_lib_name}" PRIVATE NuttxBuild::DriverPublic)
   target_compile_options("${_lib_name}" PRIVATE
-    -ffunction-sections -fdata-sections -Wall -Wextra -Werror)
+    -Wall -Wextra -Werror)
   add_library("${_NUTTX_LOADING_MODULE_TARGET}" ALIAS "${_lib_name}")
 endfunction()
 
@@ -123,17 +143,20 @@ function(nuttx_module_load_native)
     elseif(_kind STREQUAL "board")
       set(_native "board")
       if(NOT CONFIG_ARCH_SIM)
-        # Strip upstream -Wl,--entry=__start so the board linker script ENTRY(start) governs.
-        get_target_property(_nuttx_link_opts nuttx LINK_OPTIONS)
-        if(_nuttx_link_opts AND NOT _nuttx_link_opts STREQUAL "_nuttx_link_opts-NOTFOUND")
-          list(REMOVE_ITEM _nuttx_link_opts "-Wl,--entry=__start")
-          set_property(TARGET nuttx PROPERTY LINK_OPTIONS "${_nuttx_link_opts}")
+        # Strip upstream -Wl,--entry=__start ONLY when the selected SoC explicitly specifies
+        # a different linker entry symbol (e.g. "start" on ARM Cortex-M), preserving RISC-V "__start".
+        if(NUTTX_HARDWARE_LINKER_ENTRY_SYMBOL AND NOT NUTTX_HARDWARE_LINKER_ENTRY_SYMBOL STREQUAL "__start")
+          get_target_property(_nuttx_link_opts nuttx LINK_OPTIONS)
+          if(_nuttx_link_opts AND NOT _nuttx_link_opts STREQUAL "_nuttx_link_opts-NOTFOUND")
+            list(REMOVE_ITEM _nuttx_link_opts "-Wl,--entry=__start")
+            set_property(TARGET nuttx PROPERTY LINK_OPTIONS "${_nuttx_link_opts}")
+          endif()
         endif()
-        # Apply default board linker script only if a custom board CMakeLists.txt did not override it.
+        # Apply default SoC/board linker script only if a custom board CMakeLists.txt did not override it.
         get_property(_existing_ld GLOBAL PROPERTY LD_SCRIPT)
         if(NOT _existing_ld)
           if(NOT IS_ABSOLUTE "${NUTTX_MODULE_LINKER_SCRIPT}" OR NOT EXISTS "${NUTTX_MODULE_LINKER_SCRIPT}")
-            message(FATAL_ERROR "Selected board linker script is missing: ${NUTTX_MODULE_LINKER_SCRIPT}")
+            message(FATAL_ERROR "Selected linker script is missing: ${NUTTX_MODULE_LINKER_SCRIPT}")
           endif()
           set_property(GLOBAL PROPERTY LD_SCRIPT "${NUTTX_MODULE_LINKER_SCRIPT}")
         endif()
@@ -155,6 +178,13 @@ function(nuttx_module_load_native)
       if(NOT TARGET "${_native}")
         continue()
       endif()
+      get_target_property(_ext_alias "${_native}" ALIASED_TARGET)
+      if(_ext_alias AND NOT _ext_alias STREQUAL "_ext_alias-NOTFOUND")
+        set(_ext_real "${_ext_alias}")
+      else()
+        set(_ext_real "${_native}")
+      endif()
+      target_link_libraries("${_ext_real}" PRIVATE NuttxBuild::DriverPublic)
     endif()
 
     if(NOT TARGET "${_native}")
@@ -278,47 +308,35 @@ function(nuttx_module_load_native)
   set(_typed_firmware "${_generated}/typed_firmware.c")
   set(_devices_header "${_generated}/devices.h")
   set(_fingerprint_header "${_generated}/firmware_fingerprint.h")
+  set(_firmware_memory "${_generated}/firmware_memory.ld")
   set(_firmware_layout "${_generated}/firmware_layout.ld")
   set(_board_dtb "${_generated}/board.dtb")
   set(_onchip_heap_spec "${_generated}/onchip_heap_spec.json")
-  foreach(_required IN ITEMS "${_typed_firmware}" "${_devices_header}" "${_fingerprint_header}" "${_firmware_layout}" "${_board_dtb}" "${_onchip_heap_spec}")
+  foreach(_required IN ITEMS "${_typed_firmware}" "${_devices_header}" "${_fingerprint_header}" "${_firmware_memory}" "${_firmware_layout}" "${_board_dtb}" "${_onchip_heap_spec}")
     if(NOT EXISTS "${_required}")
       message(FATAL_ERROR "Generated typed artifact is missing: ${_required}")
     endif()
   endforeach()
   file(GLOB _all_generated_headers "${_generated}/*.h")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${_typed_firmware}" "${_devices_header}" "${_fingerprint_header}" "${_firmware_layout}" "${_board_dtb}" "${_onchip_heap_spec}" ${_all_generated_headers})
+    "${_typed_firmware}" "${_devices_header}" "${_fingerprint_header}" "${_firmware_memory}" "${_firmware_layout}" "${_board_dtb}" "${_onchip_heap_spec}" ${_all_generated_headers})
 
-  if(NUTTX_HARDWARE_CMSIS_PART_DEFINE)
-    if(TARGET arch)
-      target_compile_definitions(arch PRIVATE "${NUTTX_HARDWARE_CMSIS_PART_DEFINE}")
-    endif()
-    foreach(_native IN LISTS _selected_native_targets)
-      target_compile_definitions("${_native}" PRIVATE "${NUTTX_HARDWARE_CMSIS_PART_DEFINE}")
-    endforeach()
-  endif()
-
-  # Gate 4 Enforcement: out-of-tree modules and generated platform tables
-  # receive ONLY public NuttX/Typed SDK headers and resolved module includeDirs
-  # — never private ${NUTTX_DIR}, drivers/, or fs/!
-  set(_module_include_dirs "${NUTTX_MODULE_SOC_INCLUDE_ROOT}")
-  if(NUTTX_MODULE_BOARD_INCLUDE_ROOT AND IS_DIRECTORY "${NUTTX_MODULE_BOARD_INCLUDE_ROOT}")
-    list(APPEND _module_include_dirs "${NUTTX_MODULE_BOARD_INCLUDE_ROOT}")
-  endif()
-  list(APPEND _module_include_dirs ${_extra_module_includes})
-  list(REMOVE_DUPLICATES _module_include_dirs)
-
-  target_include_directories(nuttx_build_config INTERFACE ${_module_include_dirs})
-  set(_public_module_includes
-    "${CMAKE_BINARY_DIR}/include"
-    "${NUTTX_DIR}/include"
-    ${_module_include_dirs})
-  foreach(_compiled_owner IN ITEMS arch board nuttx ${_selected_native_targets})
-    if(TARGET "${_compiled_owner}")
-      target_include_directories("${_compiled_owner}" PRIVATE ${_public_module_includes})
+  # Strict C-Header & Macro Isolation:
+  #   - External kind=="driver"/"service" targets receive ONLY NuttxBuild::DriverPublic (no SoC defines, no SoC/board include roots).
+  #   - kind=="soc" (arch) and kind=="board" (board) receive NuttxBuild::SocInternal + external driver public include dirs.
+  #   - nuttx receives NuttxBuild::DriverPublic + external driver public include dirs.
+  list(REMOVE_DUPLICATES _extra_module_includes)
+  foreach(_soc_owner IN ITEMS arch board)
+    if(TARGET "${_soc_owner}")
+      target_link_libraries("${_soc_owner}" PRIVATE NuttxBuild::SocInternal)
+      if(_extra_module_includes)
+        target_include_directories("${_soc_owner}" PRIVATE ${_extra_module_includes})
+      endif()
     endif()
   endforeach()
+  if(TARGET nuttx AND _extra_module_includes)
+    target_include_directories(nuttx PRIVATE ${_extra_module_includes})
+  endif()
   if(TARGET drivers)
     target_include_directories(drivers PRIVATE
       "${CMAKE_BINARY_DIR}/include"
@@ -332,14 +350,16 @@ function(nuttx_module_load_native)
 
   # Force static-archive extraction of g_os_platform_boot_desc and
   # g_os_onchip_heaps from typed_firmware.c, and expose generated
-  # firmware_layout.ld to the board linker script.
+  # firmware_memory.ld / firmware_layout.ld to the linker script.
   target_link_options(nuttx PRIVATE
     "-L${CMAKE_BINARY_DIR}/include/generated/typed"
     "-Wl,-u,g_os_platform_boot_desc"
     "-Wl,-u,g_os_onchip_heaps")
 
-  # Relink & re-patch nuttx whenever the heap spec or post-link patcher changes.
+  # Relink & re-patch nuttx whenever linker fragments, heap spec, or post-link patcher change.
   set_property(TARGET nuttx APPEND PROPERTY LINK_DEPENDS
+    "${_firmware_memory}"
+    "${_firmware_layout}"
     "${_onchip_heap_spec}"
     "${NUTTX_DIR}/tools/patch_onchip_heaps.py")
 

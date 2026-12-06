@@ -1088,93 +1088,34 @@ static os_device_desc *resolve_device_phandle(const decode_ctx *ctx,
   return NULL;
 }
 
-static bool parse_family_name(const char *s, os_family_kind *out_kind)
+static bool lookup_family_entry(const os_platform_boot_desc *boot_desc,
+                                const char *name,
+                                os_family_kind *out_kind,
+                                const os_family_entry **out_entry,
+                                uint32_t *out_index)
 {
-  if (strcmp(s, "none") == 0)
+  uint32_t f;
+
+  if (strcmp(name, "none") == 0)
     {
       *out_kind = OS_FAMILY_NONE;
+      *out_entry = NULL;
+      *out_index = UINT32_MAX;
       return true;
     }
-  if (strcmp(s, "uart") == 0)
+
+  for (f = 0u; f < boot_desc->family_count; f++)
     {
-      *out_kind = OS_FAMILY_UART;
-      return true;
+      if (boot_desc->families[f].name != NULL &&
+          strcmp(boot_desc->families[f].name, name) == 0)
+        {
+          *out_kind = boot_desc->families[f].family;
+          *out_entry = &boot_desc->families[f];
+          *out_index = f;
+          return true;
+        }
     }
-  if (strcmp(s, "spi") == 0)
-    {
-      *out_kind = OS_FAMILY_SPI;
-      return true;
-    }
-  if (strcmp(s, "i2c") == 0)
-    {
-      *out_kind = OS_FAMILY_I2C;
-      return true;
-    }
-  if (strcmp(s, "mtd") == 0)
-    {
-      *out_kind = OS_FAMILY_MTD;
-      return true;
-    }
-  if (strcmp(s, "block") == 0)
-    {
-      *out_kind = OS_FAMILY_BLOCK;
-      return true;
-    }
-  if (strcmp(s, "usb_dev") == 0)
-    {
-      *out_kind = OS_FAMILY_USB_DEV;
-      return true;
-    }
-  if (strcmp(s, "usb_serial") == 0)
-    {
-      *out_kind = OS_FAMILY_USB_SERIAL;
-      return true;
-    }
-  if (strcmp(s, "usb_bulk") == 0)
-    {
-      *out_kind = OS_FAMILY_USB_BULK;
-      return true;
-    }
-  if (strcmp(s, "usb_msc") == 0)
-    {
-      *out_kind = OS_FAMILY_USB_MSC;
-      return true;
-    }
-  if (strcmp(s, "usb_net") == 0)
-    {
-      *out_kind = OS_FAMILY_USB_NET;
-      return true;
-    }
-  if (strcmp(s, "gpio") == 0)
-    {
-      *out_kind = OS_FAMILY_GPIO;
-      return true;
-    }
-  if (strcmp(s, "pwm") == 0)
-    {
-      *out_kind = OS_FAMILY_PWM;
-      return true;
-    }
-  if (strcmp(s, "adc") == 0)
-    {
-      *out_kind = OS_FAMILY_ADC;
-      return true;
-    }
-  if (strcmp(s, "adc_stream") == 0)
-    {
-      *out_kind = OS_FAMILY_ADC_STREAM;
-      return true;
-    }
-  if (strcmp(s, "can") == 0)
-    {
-      *out_kind = OS_FAMILY_CAN;
-      return true;
-    }
-  if (strcmp(s, "eth") == 0)
-    {
-      *out_kind = OS_FAMILY_ETH;
-      return true;
-    }
+
   return false;
 }
 
@@ -2612,8 +2553,7 @@ static os_result dtb_decode_into_pools_impl(decode_ctx *ctx,
       if (!is_valid_c_ident(child_name) ||
           !fdt_read_u32_prop(&child, "phandle", &ph) || ph == 0u ||
           !fdt_read_str_prop(&child, "compatible", &compat) || compat[0] == '\0' ||
-          !fdt_read_str_prop(&child, "family", &fam_str) ||
-          !parse_family_name(fam_str, &fam_kind) ||
+          !fdt_read_str_prop(&child, "family", &fam_str) || fam_str[0] == '\0' ||
           !fdt_read_u32_prop(&child, "init-level", &init_lvl) ||
           !valid_init_level(init_lvl))
         {
@@ -2703,38 +2643,26 @@ static os_result dtb_decode_into_pools_impl(decode_ctx *ctx,
           dev->drv_priv = 0u;
         }
 
-      if (fam_kind != OS_FAMILY_NONE)
-        {
-          uint32_t f_idx = UINT32_MAX;
-          uint32_t f;
-          for (f = 0u; f < boot_desc->family_count; f++)
-            {
-              if (boot_desc->families[f].family == fam_kind)
+      {
+        uint32_t f_idx = UINT32_MAX;
+        if (!lookup_family_entry(boot_desc, fam_str, &fam_kind, &matched_fam, &f_idx))
+          {
+            return fail_decode(ctx, OS_NOT_FOUND, "device family not included in firmware");
+          }
+
+        if (matched_fam != NULL && matched_fam->dev_stride > 0u)
+          {
+            uint32_t slot;
+            if (matched_fam->dev_pool == NULL ||
+                ctx->fam_dev_used[f_idx] >= matched_fam->dev_capacity)
               {
-                matched_fam = &boot_desc->families[f];
-                f_idx = f;
-                break;
+                return fail_decode(ctx, OS_NO_MEMORY, "family dev_pool capacity exceeded");
               }
-            }
-
-          if (matched_fam == NULL)
-            {
-              return fail_decode(ctx, OS_NOT_FOUND, "device family not included in firmware");
-            }
-
-          if (matched_fam->dev_stride > 0u)
-            {
-              uint32_t slot;
-              if (matched_fam->dev_pool == NULL ||
-                  ctx->fam_dev_used[f_idx] >= matched_fam->dev_capacity)
-                {
-                  return fail_decode(ctx, OS_NO_MEMORY, "family dev_pool capacity exceeded");
-                }
-              slot = ctx->fam_dev_used[f_idx]++;
-              dev->runtime = matched_fam->dev_pool + (size_t)slot * (size_t)matched_fam->dev_stride;
-              memset(dev->runtime, 0, matched_fam->dev_stride);
-            }
-        }
+            slot = ctx->fam_dev_used[f_idx]++;
+            dev->runtime = matched_fam->dev_pool + (size_t)slot * (size_t)matched_fam->dev_stride;
+            memset(dev->runtime, 0, matched_fam->dev_stride);
+          }
+      }
 
       dev->name = arena_strdup(ctx, child_name);
       dev->compatible = arena_strdup(ctx, compat);
@@ -2987,6 +2915,7 @@ static os_result dtb_decode_into_pools_impl(decode_ctx *ctx,
     {
       const char *console_name = NULL;
       const os_device_desc *console_dev = NULL;
+      const os_family_entry *console_fam = NULL;
       uint32_t d;
 
       if (!fdt_read_str_prop(&chosen_node, "console", &console_name))
@@ -2998,6 +2927,7 @@ static os_result dtb_decode_into_pools_impl(decode_ctx *ctx,
           if (strcmp(boot_desc->devices[d].name, console_name) == 0)
             {
               console_dev = &boot_desc->devices[d];
+              console_fam = ctx->devices[d].fam_entry;
               if (fdt_get_prop(&chosen_node, "console-phandle", NULL, NULL))
                 {
                   uint32_t cph = 0u;
@@ -3015,10 +2945,12 @@ static os_result dtb_decode_into_pools_impl(decode_ctx *ctx,
         {
           return fail_decode(ctx, OS_NOT_FOUND, "chosen.console target device missing");
         }
-      if (console_dev->family != OS_FAMILY_UART)
+      if (console_fam == NULL ||
+          (console_fam->flags & OS_FAMILY_FLAG_CONSOLE_CAPABLE) == 0u ||
+          console_fam->console_ops == NULL)
         {
           return fail_decode(ctx, OS_TYPE_MISMATCH,
-                             "chosen.console target device is not a UART");
+                             "chosen.console target device family is not console-capable");
         }
       if (out_meta != NULL)
         {

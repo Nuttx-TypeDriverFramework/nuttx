@@ -19,11 +19,10 @@ struct os_mtd_port
   const os_device_desc *dev;
   os_mtd_backend *hw;
   os_mtd_family_config_t config;
-  uint32_t active_ops;
-  uint16_t slot_index;
-  uint16_t generation;
-  bool open;
-  bool closing;
+  uint64_t read_bytes;
+  uint64_t write_bytes;
+  uint64_t erase_bytes;
+  uint32_t error_count;
   bool xip_active;
   bool initialized;
   bool registered;

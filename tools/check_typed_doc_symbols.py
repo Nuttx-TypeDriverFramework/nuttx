@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 import sys
@@ -17,8 +18,7 @@ CODE_DIRS = [
     REPO_ROOT / "nuttx" / "fs" / "inode",
     REPO_ROOT / "nuttx" / "tools" / "CSConfig",
     REPO_ROOT / "modules",
-    REPO_ROOT / "apps" / "testing" / "typed_uart_test",
-    REPO_ROOT / "apps" / "testing" / "typed_sdmmc_test",
+    REPO_ROOT / "apps" / "testing",
 ]
 
 FORBIDDEN_ACTIVE_V1_SYMBOLS = {
@@ -118,20 +118,46 @@ def should_check_symbol(token: str) -> str | None:
     return None
 
 
-def verify_header_include(inc: str) -> bool:
+def discover_module_include_roots() -> list[pathlib.Path]:
+    roots: list[pathlib.Path] = []
+    modules_dir = REPO_ROOT / "modules"
+    if not modules_dir.is_dir():
+        return roots
+    for manifest in sorted(modules_dir.rglob("module.json")):
+        if any(part.lower() in ("bin", "obj", "__pycache__") for part in manifest.parts):
+            continue
+        mod_root = manifest.parent
+        inc_dir = mod_root / "native" / "include"
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict) and isinstance(data.get("includeDir"), str) and data["includeDir"]:
+                inc_dir = mod_root / data["includeDir"]
+        except (OSError, ValueError):
+            pass
+        if inc_dir.is_dir():
+            roots.append(inc_dir)
+    return roots
+
+
+def verify_header_include(inc: str, module_include_roots: list[pathlib.Path]) -> bool:
     rel = inc[1:-1]
-    candidates = [
-        REPO_ROOT / "nuttx" / "include" / rel,
-        REPO_ROOT / "modules" / "ST" / "soc" / "stm32" / "h7" / "native" / "include" / pathlib.PurePosixPath(rel).name,
-        REPO_ROOT / "modules" / "Winbond" / "devices" / "w25qxx" / "native" / "include" / rel,
-    ]
     if rel.startswith("generated/typed/"):
         return pathlib.PurePosixPath(rel).name in {"devices.h", "firmware_fingerprint.h"}
-    return any(c.exists() for c in candidates)
+    if (REPO_ROOT / "nuttx" / "include" / rel).exists():
+        return True
+    basename = pathlib.PurePosixPath(rel).name
+    is_arch_header = rel.startswith(("arch/chip/", "arch/board/"))
+    for inc_root in module_include_roots:
+        if (inc_root / rel).exists():
+            return True
+        if is_arch_header and (inc_root / basename).exists():
+            return True
+    return False
 
 
 def main() -> int:
     code_symbols = build_code_index()
+    module_include_roots = discover_module_include_roots()
     docs = [
         DOC_ROOT / "ARCHITECTURE-OVERVIEW.md",
         DOC_ROOT / "API-INDEX.md",
@@ -159,7 +185,7 @@ def main() -> int:
                 continue
             checked_count += 1
             if target.startswith("<") and target.endswith(">"):
-                if not verify_header_include(target):
+                if not verify_header_include(target, module_include_roots):
                     missing.append(f"{doc.relative_to(REPO_ROOT).as_posix()}: missing header `{target}`")
             elif target not in code_symbols:
                 missing.append(f"{doc.relative_to(REPO_ROOT).as_posix()}: unknown code symbol `{raw}` (resolved `{target}`)")

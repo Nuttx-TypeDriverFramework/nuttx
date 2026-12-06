@@ -67,6 +67,10 @@ public sealed class EthFamily : IFamilyPackage
 
     public string? FingerprintCapTag => "eth_cap";
 
+    public string? ResetFunction => "os_eth_family_reset";
+
+    public int TeardownOrder => 26;
+
     public string? DescribeDevice(IDeviceNode node)
     {
         if (node is not IEthMacNode eth)

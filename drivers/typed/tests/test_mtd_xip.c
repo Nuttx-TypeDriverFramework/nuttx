@@ -606,6 +606,7 @@ static const os_driver_entry g_drivers[] =
 static const os_family_entry g_families[] =
 {
   {
+    .name = "mtd",
     .family = OS_FAMILY_MTD,
     .family_config_size = sizeof(os_mtd_family_config_t),
     .family_config_align = _Alignof(os_mtd_family_config_t),
@@ -975,10 +976,15 @@ static bool wait_active_ops_at_least(os_mtd_port *port,
                                      uint32_t target,
                                      uint32_t timeout_ms)
 {
+  os_typed_session *session =
+    (os_typed_session *)(uintptr_t)port->sync_storage;
   uint32_t elapsed = 0u;
   while (elapsed < timeout_ms)
     {
-      if (port->active_ops >= target)
+      irqstate_t flags = spin_lock_irqsave(&session->lock);
+      uint32_t cur = session->active_ops;
+      spin_unlock_irqrestore(&session->lock, flags);
+      if (cur >= target)
         {
           return true;
         }
@@ -1480,6 +1486,88 @@ static int test_close_while_xip_exit_in_flight_drains_without_double_exit(void)
   return 0;
 }
 
+/* Test 11: os_mtd_open_device & os_mtd_get_state */
+static int test_mtd_open_device_and_get_state(void)
+{
+  const os_device_desc *ospi_dev;
+  os_device_desc wrong_dev;
+  os_mtd mtd = OS_MTD_INVALID;
+  os_mtd mtd2 = OS_MTD_INVALID;
+  os_mtd_state st;
+  os_mtd_xip_view view;
+  uint8_t wr[32];
+  uint8_t rd[32];
+
+  TEST_CHECK(boot_test_platform() == 0);
+  ospi_dev = g_ospi_mtd_hw.port->dev;
+  TEST_CHECK(ospi_dev != NULL);
+
+  TEST_CHECK(os_mtd_open_device(NULL, &mtd).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(mtd.v == 0u);
+  TEST_CHECK(os_mtd_open_device(ospi_dev, NULL).code == OS_INVALID_ARGUMENT);
+  memset(&wrong_dev, 0, sizeof(wrong_dev));
+  wrong_dev.family = OS_FAMILY_SPI;
+  wrong_dev.state = OS_DEVICE_STATE_READY;
+  TEST_CHECK(os_mtd_open_device(&wrong_dev, &mtd).code == OS_TYPE_MISMATCH);
+  TEST_CHECK(mtd.v == 0u);
+  TEST_CHECK(os_mtd_get_state(OS_MTD_INVALID, &st).code == OS_NOT_FOUND);
+
+  TEST_CHECK(os_mtd_open_device(ospi_dev, &mtd).code == OS_OK);
+  TEST_CHECK(mtd.v != 0u);
+  TEST_CHECK(os_mtd_open_device(ospi_dev, &mtd2).code == OS_BUSY);
+  TEST_CHECK(mtd2.v == 0u);
+  TEST_CHECK(os_mtd_get_state(mtd, NULL).code == OS_INVALID_ARGUMENT);
+
+  TEST_CHECK(os_mtd_get_state(mtd, &st).code == OS_OK);
+  TEST_CHECK(st.open && !st.xip_active);
+  TEST_CHECK(st.read_bytes == 0u && st.write_bytes == 0u &&
+             st.erase_bytes == 0u && st.error_count == 0u);
+
+  memset(wr, 0x3Cu, sizeof(wr));
+  TEST_CHECK(os_mtd_erase(mtd, 0u, MOCK_SECTOR_SIZE,
+                          OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_mtd_write(mtd, 0u, wr, sizeof(wr),
+                          OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_mtd_read(mtd, 0u, rd, sizeof(rd),
+                         OS_DEADLINE_MS(200)).code == OS_OK);
+
+  TEST_CHECK(os_mtd_get_state(mtd, &st).code == OS_OK);
+  TEST_CHECK(st.open && !st.xip_active);
+  TEST_CHECK(st.erase_bytes == MOCK_SECTOR_SIZE);
+  TEST_CHECK(st.write_bytes == sizeof(wr));
+  TEST_CHECK(st.read_bytes == sizeof(rd));
+  TEST_CHECK(st.error_count == 0u);
+
+  /* Failed xip_enter increments error_count */
+  g_ospi_mtd_hw.fail_next_xip_enter = true;
+  TEST_CHECK(os_mtd_xip_enter(mtd, &view, OS_DEADLINE_MS(100)).code ==
+             OS_IO_ERROR);
+  TEST_CHECK(os_mtd_get_state(mtd, &st).code == OS_OK);
+  TEST_CHECK(!st.xip_active && st.error_count == 1u);
+
+  /* Successful xip_enter sets xip_active=true; exit clears it */
+  TEST_CHECK(os_mtd_xip_enter(mtd, &view, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_mtd_get_state(mtd, &st).code == OS_OK);
+  TEST_CHECK(st.open && st.xip_active);
+  TEST_CHECK(os_mtd_xip_exit(mtd).code == OS_OK);
+  TEST_CHECK(os_mtd_get_state(mtd, &st).code == OS_OK);
+  TEST_CHECK(st.open && !st.xip_active);
+
+  TEST_CHECK(os_mtd_close(mtd, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_mtd_get_state(mtd, &st).code == OS_NOT_FOUND);
+
+  /* Re-open resets counters cleanly */
+  TEST_CHECK(os_mtd_open_device(ospi_dev, &mtd2).code == OS_OK);
+  TEST_CHECK(os_mtd_get_state(mtd2, &st).code == OS_OK);
+  TEST_CHECK(st.open && !st.xip_active);
+  TEST_CHECK(st.read_bytes == 0u && st.write_bytes == 0u &&
+             st.erase_bytes == 0u && st.error_count == 0u);
+  TEST_CHECK(os_mtd_close(mtd2, OS_DEADLINE_MS(200)).code == OS_OK);
+
+  teardown_test_platform();
+  return 0;
+}
+
 int main(void)
 {
   if (test_non_xip_backend_unsupported() != 0)
@@ -1532,6 +1620,11 @@ int main(void)
       return 1;
     }
 
-  printf("typed_mtd_xip: ALL 10 TESTS PASSED\n");
+  if (test_mtd_open_device_and_get_state() != 0)
+    {
+      return 1;
+    }
+
+  printf("typed_mtd_xip: ALL 11 TESTS PASSED\n");
   return 0;
 }

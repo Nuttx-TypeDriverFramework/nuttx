@@ -16,14 +16,13 @@
 typedef struct gpio_sync_state
 {
 #ifdef __NuttX__
-  struct wdog_s debounce_wdog;
+  struct wdog_s          debounce_wdog;
 #endif
-  sem_t wait_sem;
-  sem_t quiesce_sem;
-  mutex_t irq_cfg_lock;
-  mutex_t listener_lock;
-  os_gpio_dev *next_dev;
-  spinlock_t lock;
+  os_typed_reg_node      reg_node;
+  os_typed_session       session;
+  os_typed_listener_slot listener_slot;
+  os_typed_pi_lock       irq_cfg_lock;
+  sem_t                  wait_sem;
 } gpio_sync_state;
 
 _Static_assert(sizeof(gpio_sync_state) <=
@@ -32,9 +31,7 @@ _Static_assert(sizeof(gpio_sync_state) <=
 _Static_assert(_Alignof(gpio_sync_state) <= _Alignof(uint64_t),
                "os_gpio_dev.sync_storage alignment mismatch");
 
-static spinlock_t g_gpio_list_lock = SP_UNLOCKED;
-static os_gpio_dev *g_gpio_devs_head;
-static uint16_t g_next_gpio_slot;
+static os_typed_registry g_gpio_reg = OS_TYPED_REGISTRY_INIT;
 
 static inline os_result gpio_res(uint16_t code)
 {
@@ -44,6 +41,18 @@ static inline os_result gpio_res(uint16_t code)
 static inline gpio_sync_state *dev_priv(os_gpio_dev *line)
 {
   return (gpio_sync_state *)(uintptr_t)line->sync_storage;
+}
+
+static inline const gpio_sync_state *dev_priv_const(const os_gpio_dev *line)
+{
+  return (const gpio_sync_state *)(uintptr_t)line->sync_storage;
+}
+
+static inline os_gpio_dev *gpio_from_reg_node(os_typed_reg_node *node)
+{
+  gpio_sync_state *priv = OS_CONTAINER_OF(node, gpio_sync_state, reg_node);
+  return (os_gpio_dev *)(uintptr_t)((uintptr_t)priv -
+                                    offsetof(os_gpio_dev, sync_storage));
 }
 
 static inline os_gpio_level phys_to_logical(bool phys_high, bool active_low)
@@ -87,9 +96,10 @@ static uint32_t logical_edge_mask_to_phys(uint32_t logical_mask,
 
 static uint32_t compute_desired_phys_edge_locked(const os_gpio_dev *line)
 {
+  const gpio_sync_state *priv = dev_priv_const(line);
   uint32_t effective_logical;
 
-  if (!line->open || line->closing ||
+  if (!priv->session.open || priv->session.closing ||
       (line->config.caps & OS_GPIO_CAP_IRQ) == 0u)
     {
       return OS_GPIO_PHYS_EDGE_NONE;
@@ -121,15 +131,15 @@ static void cancel_debounce_timer(os_gpio_dev *line)
   (void)wd_cancel(&priv->debounce_wdog);
 #endif
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   line->debounce_pending = false;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 }
 
 static os_result sync_hw_irq_edge(os_gpio_dev *line)
 {
   gpio_sync_state *priv = dev_priv(line);
-  os_result res = OS_RESULT_OK;
+  os_result res;
 
   if ((line->config.caps & OS_GPIO_CAP_IRQ) == 0u ||
       line->hw == NULL || line->hw->ops == NULL ||
@@ -138,24 +148,28 @@ static os_result sync_hw_irq_edge(os_gpio_dev *line)
       return OS_RESULT_OK;
     }
 
-  if (nxmutex_lock(&priv->irq_cfg_lock) != 0)
+  res = os_typed_pi_lock_acquire(&priv->irq_cfg_lock,
+                                 OS_DEADLINE_INFINITE,
+                                 OS_DOMAIN_GPIO);
+  if (res.code != OS_OK)
     {
-      return gpio_res(OS_IO_ERROR);
+      return res;
     }
 
   for (; ; )
     {
-      irqstate_t flags = spin_lock_irqsave(&priv->lock);
+      irqstate_t flags = spin_lock_irqsave(&priv->session.lock);
       uint32_t desired_phys = compute_desired_phys_edge_locked(line);
       uint32_t prev_phys = line->hw_phys_edge_mask;
       uint32_t seq = line->irq_cfg_seq;
+      bool is_closing = priv->session.closing;
 
       if (desired_phys == prev_phys)
         {
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
           break;
         }
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
 
       if (prev_phys == OS_GPIO_PHYS_EDGE_NONE &&
           desired_phys != OS_GPIO_PHYS_EDGE_NONE &&
@@ -164,9 +178,9 @@ static os_result sync_hw_irq_edge(os_gpio_dev *line)
           bool cur_high = false;
           if (line->hw->ops->read_phys(line->hw, &cur_high).code == OS_OK)
             {
-              flags = spin_lock_irqsave(&priv->lock);
+              flags = spin_lock_irqsave(&priv->session.lock);
               line->stable_phys_high = cur_high;
-              spin_unlock_irqrestore(&priv->lock, flags);
+              spin_unlock_irqrestore(&priv->session.lock, flags);
             }
         }
 
@@ -176,52 +190,47 @@ static os_result sync_hw_irq_edge(os_gpio_dev *line)
           break;
         }
 
-      if (desired_phys == OS_GPIO_PHYS_EDGE_NONE)
+      if (desired_phys == OS_GPIO_PHYS_EDGE_NONE && !is_closing)
         {
           cancel_debounce_timer(line);
         }
 
-      flags = spin_lock_irqsave(&priv->lock);
+      flags = spin_lock_irqsave(&priv->session.lock);
       line->hw_phys_edge_mask = desired_phys;
       if (line->irq_cfg_seq == seq)
         {
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
           break;
         }
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
     }
 
-  (void)nxmutex_unlock(&priv->irq_cfg_lock);
+  os_typed_pi_lock_release(&priv->irq_cfg_lock);
   return res;
 }
 
 static os_gpio_dev *find_dev_by_slot(uint16_t slot)
 {
-  irqstate_t flags = spin_lock_irqsave(&g_gpio_list_lock);
-  os_gpio_dev *cur = g_gpio_devs_head;
-
-  while (cur != NULL)
-    {
-      if (cur->slot_index == slot)
-        {
-          break;
-        }
-      cur = dev_priv(cur)->next_dev;
-    }
-
-  spin_unlock_irqrestore(&g_gpio_list_lock, flags);
-  return cur;
+  os_typed_reg_node *node = os_typed_reg_find(&g_gpio_reg, slot);
+  return node != NULL ? gpio_from_reg_node(node) : NULL;
 }
 
-static os_result acquire_session_op(os_gpio handle, os_gpio_dev **out_line)
+static os_result acquire_session_op(os_gpio handle,
+                                    bool allow_isr,
+                                    uint32_t *out_abort_seq,
+                                    os_gpio_dev **out_line)
 {
   uint16_t slot = 0u;
   uint16_t gen = 0u;
   os_gpio_dev *line;
-  gpio_sync_state *priv;
-  irqstate_t flags;
+  os_result res;
 
   *out_line = NULL;
+  if (!allow_isr && up_interrupt_context())
+    {
+      return gpio_res(OS_INVALID_CONTEXT);
+    }
+
   if (!os_handle_unpack(handle.v, &slot, &gen))
     {
       return gpio_res(OS_NOT_FOUND);
@@ -233,68 +242,23 @@ static os_result acquire_session_op(os_gpio handle, os_gpio_dev **out_line)
       return gpio_res(OS_NOT_FOUND);
     }
 
-  priv = dev_priv(line);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!line->open || line->closing || line->generation != gen)
+  res = os_typed_session_acquire_op(&dev_priv(line)->session,
+                                    handle.v,
+                                    OS_DOMAIN_GPIO,
+                                    allow_isr,
+                                    out_abort_seq);
+  if (res.code != OS_OK)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return gpio_res(OS_NOT_FOUND);
+      return res;
     }
 
-  line->active_ops++;
-  spin_unlock_irqrestore(&priv->lock, flags);
   *out_line = line;
   return OS_RESULT_OK;
 }
 
 static void release_session_op(os_gpio_dev *line)
 {
-  gpio_sync_state *priv = dev_priv(line);
-  bool notify_close = false;
-  irqstate_t flags = spin_lock_irqsave(&priv->lock);
-
-  if (line->active_ops > 0u)
-    {
-      line->active_ops--;
-    }
-  if (line->closing && line->active_ops == 0u && line->active_callbacks == 0u)
-    {
-      notify_close = true;
-    }
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  if (notify_close)
-    {
-      (void)nxsem_post(&priv->quiesce_sem);
-    }
-}
-
-static void notify_callback_done(os_gpio_dev *line)
-{
-  gpio_sync_state *priv = dev_priv(line);
-  uint32_t posts = 0u;
-  irqstate_t flags;
-
-  flags = spin_lock_irqsave(&priv->lock);
-  if (line->active_callbacks > 0u)
-    {
-      line->active_callbacks--;
-    }
-  if (line->active_callbacks == 0u)
-    {
-      posts = line->listener_drain_waiters;
-      if (line->closing && line->active_ops == 0u)
-        {
-          posts++;
-        }
-    }
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  while (posts > 0u)
-    {
-      (void)nxsem_post(&priv->quiesce_sem);
-      posts--;
-    }
+  os_typed_session_release_op(&dev_priv(line)->session);
 }
 
 static void dispatch_confirmed_edge(os_gpio_dev *line,
@@ -312,10 +276,10 @@ static void dispatch_confirmed_edge(os_gpio_dev *line,
   level = phys_to_logical(phys_high, line->config.active_low);
   edge = level_to_edge(level);
 
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!line->open || line->closing)
+  flags = spin_lock_irqsave(&priv->session.lock);
+  if (!priv->session.open || priv->session.closing)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       return;
     }
 
@@ -323,7 +287,7 @@ static void dispatch_confirmed_edge(os_gpio_dev *line,
 
   if (((line->listener_mask | line->wait_mask) & (uint32_t)edge) == 0u)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       return;
     }
 
@@ -345,12 +309,14 @@ static void dispatch_confirmed_edge(os_gpio_dev *line,
 
   if (line->listener != NULL &&
       line->listener->on_edge != NULL &&
-      (line->listener_mask & (uint32_t)edge) != 0u)
+      (line->listener_mask & (uint32_t)edge) != 0u &&
+      priv->session.active_ops < UINT32_MAX &&
+      os_typed_listener_slot_enter_locked(&priv->listener_slot))
     {
       cb = line->listener;
-      line->active_callbacks++;
+      priv->session.active_ops++;
     }
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (wake_waiter)
     {
@@ -360,7 +326,8 @@ static void dispatch_confirmed_edge(os_gpio_dev *line,
   if (cb != NULL)
     {
       cb->on_edge(cb, &ev);
-      notify_callback_done(line);
+      os_typed_listener_slot_leave(&priv->listener_slot, &priv->session.lock);
+      os_typed_session_release_op(&priv->session);
     }
 }
 
@@ -381,16 +348,17 @@ static void gpio_debounce_wdog_cb(wdparm_t arg)
     }
 
   priv = dev_priv(line);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!line->open || line->closing || !line->debounce_pending)
+  flags = spin_lock_irqsave(&priv->session.lock);
+  if (!priv->session.open || priv->session.closing || !line->debounce_pending ||
+      priv->session.active_ops == UINT32_MAX)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       return;
     }
   line->debounce_pending = false;
   prev_stable = line->stable_phys_high;
-  line->active_callbacks++;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  priv->session.active_ops++;
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (line->hw->ops->read_phys(line->hw, &cur_high).code == OS_OK &&
       cur_high != prev_stable)
@@ -398,60 +366,58 @@ static void gpio_debounce_wdog_cb(wdparm_t arg)
       dispatch_confirmed_edge(line, cur_high, os_typed_now_ns());
     }
 
-  notify_callback_done(line);
+  os_typed_session_release_op(&priv->session);
 }
 #endif
 
 void os_gpio_family_reset(void)
 {
-  irqstate_t flags = spin_lock_irqsave(&g_gpio_list_lock);
-  os_gpio_dev *cur = g_gpio_devs_head;
-
-  g_gpio_devs_head = NULL;
-  g_next_gpio_slot = 0u;
-  spin_unlock_irqrestore(&g_gpio_list_lock, flags);
+  os_typed_reg_node *cur = os_typed_reg_reset(&g_gpio_reg);
 
   while (cur != NULL)
     {
-      gpio_sync_state *priv = dev_priv(cur);
-      os_gpio_dev *next = priv->next_dev;
+      os_typed_reg_node *next = cur->next;
+      os_gpio_dev *line = gpio_from_reg_node(cur);
+      gpio_sync_state *priv = dev_priv(line);
 
-      if (cur->initialized)
+      cur->next = NULL;
+      cur->slot = 0u;
+
+      if (line->initialized)
         {
-          if ((cur->config.caps & OS_GPIO_CAP_IRQ) != 0u &&
-              cur->hw != NULL && cur->hw->ops != NULL &&
-              cur->hw->ops->set_irq_edge != NULL)
+          if ((line->config.caps & OS_GPIO_CAP_IRQ) != 0u &&
+              line->hw != NULL && line->hw->ops != NULL &&
+              line->hw->ops->set_irq_edge != NULL)
             {
-              (void)cur->hw->ops->set_irq_edge(cur->hw, OS_GPIO_PHYS_EDGE_NONE);
+              (void)line->hw->ops->set_irq_edge(line->hw,
+                                                OS_GPIO_PHYS_EDGE_NONE);
             }
 
 #ifdef __NuttX__
           (void)wd_cancel(&priv->debounce_wdog);
 #endif
 
-          if (cur->open && cur->hw != NULL && cur->hw->ops != NULL &&
-              cur->hw->ops->shutdown != NULL)
+          if (priv->session.open && line->hw != NULL &&
+              line->hw->ops != NULL && line->hw->ops->shutdown != NULL)
             {
-              (void)cur->hw->ops->shutdown(cur->hw);
+              (void)line->hw->ops->shutdown(line->hw);
             }
 
-          (void)nxmutex_destroy(&priv->listener_lock);
-          (void)nxmutex_destroy(&priv->irq_cfg_lock);
           (void)nxsem_destroy(&priv->wait_sem);
-          (void)nxsem_destroy(&priv->quiesce_sem);
+          os_typed_pi_lock_destroy(&priv->irq_cfg_lock);
+          os_typed_listener_slot_destroy(&priv->listener_slot);
+          os_typed_session_destroy(&priv->session);
 
-          cur->initialized = false;
-          cur->registered = false;
-          cur->open = false;
-          cur->closing = false;
-          cur->listener = NULL;
-          cur->listener_mask = 0u;
-          cur->wait_mask = 0u;
-          cur->wait_busy = false;
-          cur->wait_event_ready = false;
-          cur->hw_phys_edge_mask = OS_GPIO_PHYS_EDGE_NONE;
-          cur->debounce_pending = false;
-          cur->has_last_debounce = false;
+          line->initialized = false;
+          line->registered = false;
+          line->listener = NULL;
+          line->listener_mask = 0u;
+          line->wait_mask = 0u;
+          line->wait_busy = false;
+          line->wait_event_ready = false;
+          line->hw_phys_edge_mask = OS_GPIO_PHYS_EDGE_NONE;
+          line->debounce_pending = false;
+          line->has_last_debounce = false;
         }
 
       cur = next;
@@ -465,7 +431,7 @@ os_gpio_dev *os_gpio_backend_register(const os_device_desc *dev,
   const os_gpio_family_config_t *fcfg;
   const os_gpio_backend_ops *ops;
   gpio_sync_state *priv;
-  irqstate_t flags;
+  bool newly_init = false;
 
   if (dev == NULL || dev->runtime == NULL || dev->family_config == NULL ||
       dev->family != OS_FAMILY_GPIO || hw == NULL || hw->ops == NULL)
@@ -480,7 +446,8 @@ os_gpio_dev *os_gpio_backend_register(const os_device_desc *dev,
     }
 
   fcfg = (const os_gpio_family_config_t *)(uintptr_t)dev->family_config;
-  if ((fcfg->caps & ~(OS_GPIO_CAP_INPUT | OS_GPIO_CAP_OUTPUT | OS_GPIO_CAP_IRQ)) != 0u)
+  if ((fcfg->caps & ~(OS_GPIO_CAP_INPUT | OS_GPIO_CAP_OUTPUT |
+                      OS_GPIO_CAP_IRQ)) != 0u)
     {
       return NULL;
     }
@@ -524,69 +491,61 @@ os_gpio_dev *os_gpio_backend_register(const os_device_desc *dev,
   if (!line->initialized)
     {
       memset(line, 0, sizeof(*line));
-      spin_lock_init(&priv->lock);
+      if (os_typed_session_init(&priv->session, 1u).code != OS_OK)
+        {
+          return NULL;
+        }
+      if (os_typed_listener_slot_init(&priv->listener_slot).code != OS_OK)
+        {
+          os_typed_session_destroy(&priv->session);
+          return NULL;
+        }
+      if (os_typed_pi_lock_init(&priv->irq_cfg_lock).code != OS_OK)
+        {
+          os_typed_listener_slot_destroy(&priv->listener_slot);
+          os_typed_session_destroy(&priv->session);
+          return NULL;
+        }
       if (nxsem_init(&priv->wait_sem, 0, 0) != 0)
         {
+          os_typed_pi_lock_destroy(&priv->irq_cfg_lock);
+          os_typed_listener_slot_destroy(&priv->listener_slot);
+          os_typed_session_destroy(&priv->session);
           return NULL;
         }
       (void)nxsem_set_protocol(&priv->wait_sem, SEM_PRIO_NONE);
-
-      if (nxsem_init(&priv->quiesce_sem, 0, 0) != 0)
-        {
-          (void)nxsem_destroy(&priv->wait_sem);
-          return NULL;
-        }
-      (void)nxsem_set_protocol(&priv->quiesce_sem, SEM_PRIO_NONE);
-
-      if (nxmutex_init(&priv->irq_cfg_lock) != 0)
-        {
-          (void)nxsem_destroy(&priv->quiesce_sem);
-          (void)nxsem_destroy(&priv->wait_sem);
-          return NULL;
-        }
-
-      if (nxmutex_init(&priv->listener_lock) != 0)
-        {
-          (void)nxmutex_destroy(&priv->irq_cfg_lock);
-          (void)nxsem_destroy(&priv->quiesce_sem);
-          (void)nxsem_destroy(&priv->wait_sem);
-          return NULL;
-        }
-
-      line->generation = 1u;
       line->initialized = true;
+      newly_init = true;
     }
 
   line->dev = dev;
   line->hw = hw;
   line->config = *fcfg;
-  line->stable_phys_high = logical_to_phys(fcfg->initial_level, fcfg->active_low);
+  line->stable_phys_high = logical_to_phys(fcfg->initial_level,
+                                           fcfg->active_low);
 
-  flags = spin_lock_irqsave(&g_gpio_list_lock);
   if (!line->registered)
     {
-      os_gpio_dev *it = g_gpio_devs_head;
-      bool already_linked = false;
+      irqstate_t flags;
 
-      while (it != NULL)
+      if (os_typed_reg_add(&g_gpio_reg, &priv->reg_node).code != OS_OK)
         {
-          if (it == line)
+          if (newly_init)
             {
-              already_linked = true;
-              break;
+              (void)nxsem_destroy(&priv->wait_sem);
+              os_typed_pi_lock_destroy(&priv->irq_cfg_lock);
+              os_typed_listener_slot_destroy(&priv->listener_slot);
+              os_typed_session_destroy(&priv->session);
+              line->initialized = false;
             }
-          it = dev_priv(it)->next_dev;
+          return NULL;
         }
 
-      if (!already_linked)
-        {
-          line->slot_index = g_next_gpio_slot++;
-          priv->next_dev = g_gpio_devs_head;
-          g_gpio_devs_head = line;
-        }
+      flags = spin_lock_irqsave(&priv->session.lock);
+      priv->session.slot = priv->reg_node.slot;
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       line->registered = true;
     }
-  spin_unlock_irqrestore(&g_gpio_list_lock, flags);
 
   return line;
 }
@@ -613,15 +572,16 @@ void os_gpio_backend_irq_event(os_gpio_dev *line, bool current_phys_high)
     irqstate_t flags;
     bool start_wdog = false;
 
-    flags = spin_lock_irqsave(&priv->lock);
-    if (line->open && !line->closing &&
-        (line->listener_mask | line->wait_mask) != 0u)
+    flags = spin_lock_irqsave(&priv->session.lock);
+    if (priv->session.open && !priv->session.closing &&
+        (line->listener_mask | line->wait_mask) != 0u &&
+        priv->session.active_ops < UINT32_MAX)
       {
         line->debounce_pending = true;
-        line->active_callbacks++;
+        priv->session.active_ops++;
         start_wdog = true;
       }
-    spin_unlock_irqrestore(&priv->lock, flags);
+    spin_unlock_irqrestore(&priv->session.lock, flags);
 
     if (start_wdog)
       {
@@ -641,20 +601,20 @@ void os_gpio_backend_irq_event(os_gpio_dev *line, bool current_phys_high)
         wd_ret = wd_start(&priv->debounce_wdog, ticks,
                           gpio_debounce_wdog_cb, (wdparm_t)(uintptr_t)line);
 
-        flags = spin_lock_irqsave(&priv->lock);
-        if (wd_ret < 0 || line->closing || !line->debounce_pending)
+        flags = spin_lock_irqsave(&priv->session.lock);
+        if (wd_ret < 0 || priv->session.closing || !line->debounce_pending)
           {
             line->debounce_pending = false;
             need_cancel = true;
           }
-        spin_unlock_irqrestore(&priv->lock, flags);
+        spin_unlock_irqrestore(&priv->session.lock, flags);
 
         if (need_cancel)
           {
             (void)wd_cancel(&priv->debounce_wdog);
           }
 
-        notify_callback_done(line);
+        os_typed_session_release_op(&priv->session);
       }
 
     (void)current_phys_high;
@@ -665,13 +625,14 @@ void os_gpio_backend_irq_event(os_gpio_dev *line, bool current_phys_high)
    */
   {
     uint64_t now_ns = os_typed_now_ns();
-    uint64_t debounce_ns = (uint64_t)line->config.debounce_ms * UINT64_C(1000000);
-    irqstate_t flags = spin_lock_irqsave(&priv->lock);
+    uint64_t debounce_ns =
+      (uint64_t)line->config.debounce_ms * UINT64_C(1000000);
+    irqstate_t flags = spin_lock_irqsave(&priv->session.lock);
 
-    if (!line->open || line->closing ||
+    if (!priv->session.open || priv->session.closing ||
         (line->listener_mask | line->wait_mask) == 0u)
       {
-        spin_unlock_irqrestore(&priv->lock, flags);
+        spin_unlock_irqrestore(&priv->session.lock, flags);
         return;
       }
 
@@ -679,19 +640,19 @@ void os_gpio_backend_irq_event(os_gpio_dev *line, bool current_phys_high)
         now_ns >= line->last_debounce_ns &&
         (now_ns - line->last_debounce_ns) < debounce_ns)
       {
-        spin_unlock_irqrestore(&priv->lock, flags);
+        spin_unlock_irqrestore(&priv->session.lock, flags);
         return;
       }
 
     if (current_phys_high == line->stable_phys_high)
       {
-        spin_unlock_irqrestore(&priv->lock, flags);
+        spin_unlock_irqrestore(&priv->session.lock, flags);
         return;
       }
 
     line->last_debounce_ns = now_ns;
     line->has_last_debounce = true;
-    spin_unlock_irqrestore(&priv->lock, flags);
+    spin_unlock_irqrestore(&priv->session.lock, flags);
 
     dispatch_confirmed_edge(line, current_phys_high, now_ns);
   }
@@ -702,13 +663,14 @@ os_result os_gpio_open_device(const struct os_device_desc *dev, os_gpio *out)
 {
   os_gpio_dev *line;
   gpio_sync_state *priv;
+  uint32_t handle_u32 = 0u;
   bool init_high;
   irqstate_t flags;
   os_result res;
 
   if (out != NULL)
     {
-      out->v = 0u;
+      *out = OS_GPIO_INVALID;
     }
 
   if (dev == NULL || out == NULL)
@@ -739,15 +701,10 @@ os_result os_gpio_open_device(const struct os_device_desc *dev, os_gpio *out)
     }
 
   priv = dev_priv(line);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (line->open || line->closing)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return gpio_res(OS_BUSY);
-    }
+  OS_TRY(os_typed_session_try_open(&priv->session, &handle_u32, OS_DOMAIN_GPIO));
 
-  line->open = true;
-  line->closing = false;
+  flags = spin_lock_irqsave(&priv->session.lock);
+  priv->session.closing = true;
   line->listener = NULL;
   line->listener_mask = 0u;
   line->wait_mask = 0u;
@@ -755,22 +712,18 @@ os_result os_gpio_open_device(const struct os_device_desc *dev, os_gpio *out)
   line->irq_cfg_seq = 0u;
   line->edge_count = 0u;
   line->event_seq = 0u;
-  line->abort_seq = 0u;
-  line->active_ops = 0u;
-  line->active_callbacks = 0u;
-  line->listener_drain_waiters = 0u;
   line->wait_busy = false;
   line->wait_event_ready = false;
   line->debounce_pending = false;
   line->has_last_debounce = false;
   line->last_debounce_ns = 0u;
   memset(&line->pending_wait_event, 0, sizeof(line->pending_wait_event));
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   os_typed_sem_drain(&priv->wait_sem);
-  os_typed_sem_drain(&priv->quiesce_sem);
 
-  init_high = logical_to_phys(line->config.initial_level, line->config.active_low);
+  init_high = logical_to_phys(line->config.initial_level,
+                              line->config.active_low);
   if (line->hw->ops->read_phys != NULL)
     {
       bool hw_high = init_high;
@@ -786,22 +739,17 @@ os_result os_gpio_open_device(const struct os_device_desc *dev, os_gpio *out)
       res = line->hw->ops->set_irq_edge(line->hw, OS_GPIO_PHYS_EDGE_NONE);
       if (res.code != OS_OK)
         {
-          flags = spin_lock_irqsave(&priv->lock);
-          line->open = false;
-          spin_unlock_irqrestore(&priv->lock, flags);
+          os_typed_session_finish_close(&priv->session);
           return res;
         }
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   line->stable_phys_high = init_high;
-  if (line->generation == 0u)
-    {
-      line->generation = 1u;
-    }
-  out->v = os_handle_pack(line->slot_index, line->generation);
-  spin_unlock_irqrestore(&priv->lock, flags);
+  priv->session.closing = false;
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
+  out->v = handle_u32;
   return OS_RESULT_OK;
 }
 
@@ -812,7 +760,7 @@ os_result os_gpio_open(const os_gpio_alias *alias, os_gpio *out)
 
   if (out != NULL)
     {
-      out->v = 0u;
+      *out = OS_GPIO_INVALID;
     }
 
   if (alias == NULL || alias->name == NULL || out == NULL)
@@ -820,11 +768,16 @@ os_result os_gpio_open(const os_gpio_alias *alias, os_gpio *out)
       return gpio_res(OS_INVALID_ARGUMENT);
     }
 
+  if (up_interrupt_context())
+    {
+      return gpio_res(OS_INVALID_CONTEXT);
+    }
+
   res = os_platform_resolve_alias(alias->name, alias->optional,
                                   OS_FAMILY_GPIO, &dev);
   if (res.code != OS_OK)
     {
-      return os_typed_res(res.code, OS_DOMAIN_GPIO, 0u, 0u);
+      return gpio_res(res.code);
     }
 
   return os_gpio_open_device(dev, out);
@@ -837,7 +790,7 @@ os_result os_gpio_open_path(const char *path, os_gpio *out)
 
   if (out != NULL)
     {
-      out->v = 0u;
+      *out = OS_GPIO_INVALID;
     }
 
   if (path == NULL || out == NULL)
@@ -845,10 +798,15 @@ os_result os_gpio_open_path(const char *path, os_gpio *out)
       return gpio_res(OS_INVALID_ARGUMENT);
     }
 
+  if (up_interrupt_context())
+    {
+      return gpio_res(OS_INVALID_CONTEXT);
+    }
+
   res = os_platform_resolve_path(path, OS_FAMILY_GPIO, &dev);
   if (res.code != OS_OK)
     {
-      return os_typed_res(res.code, OS_DOMAIN_GPIO, 0u, 0u);
+      return gpio_res(res.code);
     }
 
   return os_gpio_open_device(dev, out);
@@ -861,8 +819,8 @@ os_result os_gpio_close(os_gpio gpio, os_deadline deadline)
   os_gpio_dev *line;
   gpio_sync_state *priv;
   bool wake_waiter;
-  bool need_wait;
   irqstate_t flags;
+  os_result wres;
 
   if (up_interrupt_context())
     {
@@ -881,79 +839,44 @@ os_result os_gpio_close(os_gpio gpio, os_deadline deadline)
     }
 
   priv = dev_priv(line);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!line->open || line->closing || line->generation != gen)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return gpio_res(OS_NOT_FOUND);
-    }
+  OS_TRY(os_typed_session_begin_close(&priv->session, gpio.v, OS_DOMAIN_GPIO));
 
-  line->closing = true;
-  line->abort_seq++;
-  line->listener = NULL;
-  line->listener_mask = 0u;
+  flags = spin_lock_irqsave(&priv->session.lock);
   line->irq_cfg_seq++;
   wake_waiter = line->wait_busy;
-  need_wait = (line->active_ops > 0u || line->active_callbacks > 0u);
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
-  /* Disarm hardware EXTI and cancel debounce timer first so no new callbacks start */
+  /* Temporarily mask EXTI while draining in-flight ops/callbacks without
+   * clearing listener/listener_mask or cancelling debounce watchdog yet, so
+   * OS_TIMEOUT can cleanly roll back closing=false and re-arm EXTI intact.
+   */
   (void)sync_hw_irq_edge(line);
-  cancel_debounce_timer(line);
 
   if (wake_waiter)
     {
       (void)nxsem_post(&priv->wait_sem);
     }
 
-  while (need_wait)
+  wres = os_typed_session_wait_quiesce(&priv->session, deadline,
+                                       OS_DOMAIN_GPIO);
+  if (wres.code != OS_OK)
     {
-      os_result wres;
-
-      flags = spin_lock_irqsave(&priv->lock);
-      need_wait = (line->active_ops > 0u || line->active_callbacks > 0u);
-      if (!need_wait)
-        {
-          spin_unlock_irqrestore(&priv->lock, flags);
-          break;
-        }
-      if (line->listener_drain_waiters > 0u && line->active_callbacks == 0u)
-        {
-          spin_unlock_irqrestore(&priv->lock, flags);
-          if (deadline.monotonic_ns == 0u ||
-              (deadline.monotonic_ns != UINT64_MAX &&
-               os_typed_now_ns() >= deadline.monotonic_ns))
-            {
-              flags = spin_lock_irqsave(&priv->lock);
-              need_wait = (line->active_ops > 0u || line->active_callbacks > 0u);
-              if (need_wait)
-                {
-                  line->closing = false;
-                  spin_unlock_irqrestore(&priv->lock, flags);
-                  return gpio_res(OS_TIMEOUT);
-                }
-              spin_unlock_irqrestore(&priv->lock, flags);
-              break;
-            }
-          (void)nxsem_post(&priv->quiesce_sem);
-          os_typed_sleep_us(100u);
-          continue;
-        }
-      spin_unlock_irqrestore(&priv->lock, flags);
-
-      wres = os_typed_sem_wait_deadline(&priv->quiesce_sem,
-                                        deadline,
-                                        OS_DOMAIN_GPIO);
-      flags = spin_lock_irqsave(&priv->lock);
-      need_wait = (line->active_ops > 0u || line->active_callbacks > 0u);
-      if (need_wait && wres.code != OS_OK)
-        {
-          line->closing = false;
-          spin_unlock_irqrestore(&priv->lock, flags);
-          return wres;
-        }
-      spin_unlock_irqrestore(&priv->lock, flags);
+      flags = spin_lock_irqsave(&priv->session.lock);
+      line->irq_cfg_seq++;
+      spin_unlock_irqrestore(&priv->session.lock, flags);
+      (void)sync_hw_irq_edge(line);
+      return wres;
     }
+
+  /* Quiesced: now detach listener and cancel debounce watchdog permanently */
+  flags = spin_lock_irqsave(&priv->session.lock);
+  line->listener = NULL;
+  line->listener_mask = 0u;
+  line->irq_cfg_seq++;
+  spin_unlock_irqrestore(&priv->session.lock, flags);
+
+  (void)sync_hw_irq_edge(line);
+  cancel_debounce_timer(line);
 
   if (line->hw != NULL && line->hw->ops != NULL &&
       line->hw->ops->shutdown != NULL)
@@ -961,7 +884,7 @@ os_result os_gpio_close(os_gpio gpio, os_deadline deadline)
       (void)line->hw->ops->shutdown(line->hw);
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   line->listener = NULL;
   line->listener_mask = 0u;
   line->wait_mask = 0u;
@@ -970,11 +893,9 @@ os_result os_gpio_close(os_gpio gpio, os_deadline deadline)
   line->hw_phys_edge_mask = OS_GPIO_PHYS_EDGE_NONE;
   line->debounce_pending = false;
   line->has_last_debounce = false;
-  line->open = false;
-  line->closing = false;
-  line->generation = os_handle_next_gen(line->generation);
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
+  os_typed_session_finish_close(&priv->session);
   return OS_RESULT_OK;
 }
 
@@ -990,7 +911,7 @@ os_result os_gpio_read(os_gpio gpio, os_gpio_level *out_level)
     }
 
   *out_level = OS_GPIO_INACTIVE;
-  OS_TRY(acquire_session_op(gpio, &line));
+  OS_TRY(acquire_session_op(gpio, true, NULL, &line));
 
   res = line->hw->ops->read_phys(line->hw, &phys_high);
   if (res.code == OS_OK)
@@ -1013,7 +934,7 @@ os_result os_gpio_write(os_gpio gpio, os_gpio_level level)
       return gpio_res(OS_INVALID_ARGUMENT);
     }
 
-  OS_TRY(acquire_session_op(gpio, &line));
+  OS_TRY(acquire_session_op(gpio, true, NULL, &line));
 
   if ((line->config.caps & OS_GPIO_CAP_OUTPUT) == 0u)
     {
@@ -1033,7 +954,7 @@ os_result os_gpio_toggle(os_gpio gpio)
   os_gpio_dev *line = NULL;
   os_result res;
 
-  OS_TRY(acquire_session_op(gpio, &line));
+  OS_TRY(acquire_session_op(gpio, true, NULL, &line));
 
   if ((line->config.caps & OS_GPIO_CAP_OUTPUT) == 0u)
     {
@@ -1069,7 +990,7 @@ os_result os_gpio_get_info(os_gpio gpio, os_gpio_info *out)
     }
 
   memset(out, 0, sizeof(*out));
-  OS_TRY(acquire_session_op(gpio, &line));
+  OS_TRY(acquire_session_op(gpio, true, NULL, &line));
 
   out->direction   = line->config.initial_direction;
   out->drive       = line->config.initial_drive;
@@ -1094,12 +1015,12 @@ os_result os_gpio_get_state(os_gpio gpio, os_gpio_state *out)
     }
 
   memset(out, 0, sizeof(*out));
-  OS_TRY(acquire_session_op(gpio, &line));
+  OS_TRY(acquire_session_op(gpio, true, NULL, &line));
   priv = dev_priv(line);
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   out->edge_count = line->edge_count;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   release_session_op(line);
   return OS_RESULT_OK;
@@ -1111,9 +1032,8 @@ os_result os_gpio_set_listener(os_gpio gpio,
 {
   os_gpio_dev *line = NULL;
   gpio_sync_state *priv;
-  os_gpio_listener *old_listener;
   uint32_t new_mask;
-  irqstate_t flags;
+  irqstate_t flags = 0u;
   os_result res = OS_RESULT_OK;
 
   if (up_interrupt_context())
@@ -1126,12 +1046,12 @@ os_result os_gpio_set_listener(os_gpio gpio,
       return gpio_res(OS_INVALID_ARGUMENT);
     }
 
-  if ((edge_mask & ~OS_GPIO_EDGE_BOTH) != 0u)
+  if ((edge_mask & ~(uint32_t)OS_GPIO_EV_ALL) != 0u)
     {
       return gpio_res(OS_INVALID_ARGUMENT);
     }
 
-  OS_TRY(acquire_session_op(gpio, &line));
+  OS_TRY(acquire_session_op(gpio, false, NULL, &line));
 
   if ((line->config.caps & OS_GPIO_CAP_IRQ) == 0u)
     {
@@ -1142,82 +1062,58 @@ os_result os_gpio_set_listener(os_gpio gpio,
   priv = dev_priv(line);
   new_mask = (listener != NULL) ? edge_mask : OS_GPIO_EDGE_NONE;
 
-  if (nxmutex_lock(&priv->listener_lock) != 0)
+  if (!os_typed_listener_slot_begin_update(&priv->listener_slot,
+                                           &priv->session.lock,
+                                           &priv->session.closing,
+                                           NULL,
+                                           &flags))
     {
-      release_session_op(line);
-      return gpio_res(OS_IO_ERROR);
-    }
-
-  /* Step 1: Detach old listener so no new callbacks can enter, disarm HW if idle */
-  flags = spin_lock_irqsave(&priv->lock);
-  if (line->closing)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      (void)nxmutex_unlock(&priv->listener_lock);
       release_session_op(line);
       return gpio_res(OS_CANCELLED);
     }
-  old_listener = line->listener;
+
+  /* Step 1: Detach old listener so no new callbacks can enter, disarm HW if idle */
   line->listener = NULL;
   line->listener_mask = OS_GPIO_EDGE_NONE;
   line->irq_cfg_seq++;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   (void)sync_hw_irq_edge(line);
 
   /* Step 2: Drain any in-flight callback referencing the old listener (zero UAF) */
-  if (old_listener != NULL)
+  flags = spin_lock_irqsave(&priv->session.lock);
+  os_typed_listener_slot_drain_locked(&priv->listener_slot,
+                                      &priv->session.lock,
+                                      &flags);
+
+  /* Step 3: Install new listener (if not closing) and synchronize HW EXTI */
+  if (priv->session.closing)
     {
-      for (; ; )
+      res = gpio_res(OS_CANCELLED);
+    }
+  else
+    {
+      line->listener = listener;
+      line->listener_mask = new_mask;
+      line->irq_cfg_seq++;
+      spin_unlock_irqrestore(&priv->session.lock, flags);
+
+      res = sync_hw_irq_edge(line);
+      flags = spin_lock_irqsave(&priv->session.lock);
+      if (res.code != OS_OK)
         {
-          flags = spin_lock_irqsave(&priv->lock);
-          if (line->active_callbacks == 0u)
-            {
-              spin_unlock_irqrestore(&priv->lock, flags);
-              break;
-            }
-          line->listener_drain_waiters++;
-          spin_unlock_irqrestore(&priv->lock, flags);
-
-          (void)os_typed_sem_wait_deadline(&priv->quiesce_sem,
-                                           OS_DEADLINE_INFINITE,
-                                           OS_DOMAIN_GPIO);
-
-          flags = spin_lock_irqsave(&priv->lock);
-          if (line->listener_drain_waiters > 0u)
-            {
-              line->listener_drain_waiters--;
-            }
-          spin_unlock_irqrestore(&priv->lock, flags);
+          line->listener = NULL;
+          line->listener_mask = OS_GPIO_EDGE_NONE;
+          line->irq_cfg_seq++;
+          spin_unlock_irqrestore(&priv->session.lock, flags);
+          (void)sync_hw_irq_edge(line);
+          flags = spin_lock_irqsave(&priv->session.lock);
         }
     }
 
-  /* Step 3: Install new listener (if not closing) and synchronize HW EXTI */
-  flags = spin_lock_irqsave(&priv->lock);
-  if (line->closing)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      (void)nxmutex_unlock(&priv->listener_lock);
-      release_session_op(line);
-      return gpio_res(OS_CANCELLED);
-    }
-  line->listener = listener;
-  line->listener_mask = new_mask;
-  line->irq_cfg_seq++;
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  res = sync_hw_irq_edge(line);
-  if (res.code != OS_OK)
-    {
-      flags = spin_lock_irqsave(&priv->lock);
-      line->listener = NULL;
-      line->listener_mask = OS_GPIO_EDGE_NONE;
-      line->irq_cfg_seq++;
-      spin_unlock_irqrestore(&priv->lock, flags);
-      (void)sync_hw_irq_edge(line);
-    }
-
-  (void)nxmutex_unlock(&priv->listener_lock);
+  os_typed_listener_slot_end_update(&priv->listener_slot,
+                                    &priv->session.lock,
+                                    flags);
   release_session_op(line);
   return res;
 }
@@ -1229,7 +1125,7 @@ os_result os_gpio_wait_edge(os_gpio gpio,
 {
   os_gpio_dev *line = NULL;
   gpio_sync_state *priv;
-  uint32_t start_abort_seq;
+  uint32_t start_abort_seq = 0u;
   irqstate_t flags;
   os_result res;
 
@@ -1245,12 +1141,12 @@ os_result os_gpio_wait_edge(os_gpio gpio,
 
   if (out_event == NULL ||
       edge_mask == OS_GPIO_EDGE_NONE ||
-      (edge_mask & ~OS_GPIO_EDGE_BOTH) != 0u)
+      (edge_mask & ~(uint32_t)OS_GPIO_EV_ALL) != 0u)
     {
       return gpio_res(OS_INVALID_ARGUMENT);
     }
 
-  OS_TRY(acquire_session_op(gpio, &line));
+  OS_TRY(acquire_session_op(gpio, false, &start_abort_seq, &line));
 
   if ((line->config.caps & OS_GPIO_CAP_IRQ) == 0u)
     {
@@ -1259,49 +1155,48 @@ os_result os_gpio_wait_edge(os_gpio gpio,
     }
 
   priv = dev_priv(line);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (line->closing)
+  flags = spin_lock_irqsave(&priv->session.lock);
+  if (os_typed_session_is_aborted_locked(&priv->session, start_abort_seq))
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       release_session_op(line);
       return gpio_res(OS_CANCELLED);
     }
   if (line->wait_busy)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       release_session_op(line);
       return gpio_res(OS_BUSY);
     }
-  start_abort_seq = line->abort_seq;
   line->wait_busy = true;
   line->wait_event_ready = false;
   line->wait_mask = OS_GPIO_EDGE_NONE;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   /* Drain stale semaphore tokens before arming wait_mask */
   os_typed_sem_drain(&priv->wait_sem);
 
-  flags = spin_lock_irqsave(&priv->lock);
-  if (line->closing || line->abort_seq != start_abort_seq)
+  flags = spin_lock_irqsave(&priv->session.lock);
+  if (os_typed_session_is_aborted_locked(&priv->session, start_abort_seq))
     {
       line->wait_busy = false;
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       release_session_op(line);
       return gpio_res(OS_CANCELLED);
     }
   line->wait_mask = edge_mask;
   line->irq_cfg_seq++;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   res = sync_hw_irq_edge(line);
   if (res.code != OS_OK)
     {
-      flags = spin_lock_irqsave(&priv->lock);
+      flags = spin_lock_irqsave(&priv->session.lock);
       line->wait_mask = OS_GPIO_EDGE_NONE;
       line->wait_busy = false;
       line->wait_event_ready = false;
       line->irq_cfg_seq++;
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       (void)sync_hw_irq_edge(line);
       release_session_op(line);
       return res;
@@ -1309,49 +1204,50 @@ os_result os_gpio_wait_edge(os_gpio gpio,
 
   for (; ; )
     {
-      flags = spin_lock_irqsave(&priv->lock);
+      flags = spin_lock_irqsave(&priv->session.lock);
       if (line->wait_event_ready)
         {
           *out_event = line->pending_wait_event;
           line->wait_event_ready = false;
           res = OS_RESULT_OK;
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
           break;
         }
-      if (line->closing || line->abort_seq != start_abort_seq)
+      if (os_typed_session_is_aborted_locked(&priv->session, start_abort_seq))
         {
           res = gpio_res(OS_CANCELLED);
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
           break;
         }
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
 
       res = os_typed_sem_wait_deadline(&priv->wait_sem, deadline,
                                        OS_DOMAIN_GPIO);
       if (res.code != OS_OK)
         {
-          flags = spin_lock_irqsave(&priv->lock);
+          flags = spin_lock_irqsave(&priv->session.lock);
           if (line->wait_event_ready)
             {
               *out_event = line->pending_wait_event;
               line->wait_event_ready = false;
               res = OS_RESULT_OK;
             }
-          else if (line->closing || line->abort_seq != start_abort_seq)
+          else if (os_typed_session_is_aborted_locked(&priv->session,
+                                                      start_abort_seq))
             {
               res = gpio_res(OS_CANCELLED);
             }
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
           break;
         }
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   line->wait_mask = OS_GPIO_EDGE_NONE;
   line->wait_busy = false;
   line->wait_event_ready = false;
   line->irq_cfg_seq++;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   (void)sync_hw_irq_edge(line);
   release_session_op(line);
@@ -1379,16 +1275,11 @@ os_result os_gpio_abort(os_gpio gpio)
     }
 
   priv = dev_priv(line);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!line->open || line->closing || line->generation != gen)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return gpio_res(OS_NOT_FOUND);
-    }
+  OS_TRY(os_typed_session_abort(&priv->session, gpio.v, OS_DOMAIN_GPIO));
 
-  line->abort_seq++;
+  flags = spin_lock_irqsave(&priv->session.lock);
   wake_waiter = line->wait_busy;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (wake_waiter)
     {

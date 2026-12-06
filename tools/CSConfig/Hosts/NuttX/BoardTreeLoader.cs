@@ -44,7 +44,7 @@ public static class BoardTreeLoader
     [
         MetadataReference.CreateFromFile(typeof(CSConfig.Config.IHardwareFacts).Assembly.Location),
         MetadataReference.CreateFromFile(typeof(IChip).Assembly.Location),
-        MetadataReference.CreateFromFile(typeof(UartFamily).Assembly.Location)
+        MetadataReference.CreateFromFile(typeof(NuttXFamilyRegistry).Assembly.Location)
     ];
 
     private static string? TryGetNonEmptyString(JsonElement obj, string propertyName) =>
@@ -121,7 +121,15 @@ public static class BoardTreeLoader
         RequireModuleKind(socJson, "soc", socManifest);
 
         string authorRel = TryGetNonEmptyString(boardJson, "deviceTreeAuthor") ?? "devicetree/board.cs";
-        string linkerScript = TryGetNonEmptyString(boardJson, "linkerScript") ?? "native/scripts/flash.ld";
+        string? linkerScript = null;
+        if (TryGetNonEmptyString(boardJson, "linkerScript") is { } boardLd)
+            linkerScript = boardLd;
+        else if (File.Exists(Path.Combine(boardRoot, "native", "scripts", "flash.ld")))
+            linkerScript = "native/scripts/flash.ld";
+        else if (TryGetNonEmptyString(socJson, "linkerScript") is { } socLd)
+            linkerScript = socLd;
+        else if (File.Exists(Path.Combine(socRoot, "native", "scripts", "flash.ld")))
+            linkerScript = "native/scripts/flash.ld";
         string? boardHostDir = ResolveOptionalDir(boardRoot, boardJson, "hostDir", "host");
 
         string socTreeRel = TryGetNonEmptyString(socJson, "deviceTreeRoot") ?? "devicetree";
@@ -214,7 +222,7 @@ public static class BoardTreeLoader
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         AppendText(sha, "CSConfig.SocHost.v6");
         AppendText(sha, typeof(IChip).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
-        AppendText(sha, typeof(UartFamily).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
+        AppendText(sha, typeof(NuttXFamilyRegistry).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendFile(sha, "module.json", socManifest);
         foreach (string f in socCsFiles)
             AppendFile(sha, Path.GetRelativePath(socRoot, f).Replace('\\', '/'), f);
@@ -249,7 +257,7 @@ public static class BoardTreeLoader
                 }).ToArray();
 
                 RoslynCompiler.EmitAssembly($"SocHost_{hash[..12]}", trees, bridgeRefs, resources, peStream, systemReferencesOnly: true);
-            }, enableReadyToRun: true, extraR2RReferences: [typeof(IChip).Assembly.Location, typeof(UartFamily).Assembly.Location]);
+            }, enableReadyToRun: true, extraR2RReferences: [typeof(IChip).Assembly.Location, typeof(NuttXFamilyRegistry).Assembly.Location]);
 
             var asm = HostAlc.LoadFromAssemblyPath(Path.GetFullPath(dllPath));
             SocByAssemblySimpleName[asm.GetName().Name!] = asm;
@@ -265,7 +273,7 @@ public static class BoardTreeLoader
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         AppendText(sha, "CSConfig.SocStat.v5");
         AppendText(sha, typeof(IChip).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
-        AppendText(sha, typeof(UartFamily).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
+        AppendText(sha, typeof(NuttXFamilyRegistry).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendText(sha, Path.GetFullPath(socRoot));
         AppendText(sha, Path.GetFullPath(socManifest));
         string key = Convert.ToHexStringLower(sha.GetHashAndReset());
@@ -377,7 +385,7 @@ public static class BoardTreeLoader
             if (neededIds.Count > 0)
             {
                 var searchRoots = new List<string>();
-                string? socModulesParent = Directory.GetParent(socManifest)?.Parent?.Parent?.Parent?.Parent?.FullName;
+                string? socModulesParent = TryResolveModulesRoot(socManifest);
                 if (socModulesParent != null && Directory.Exists(socModulesParent))
                     searchRoots.Add(socModulesParent);
                 string defaultModulesDir = Path.Combine(NuttXSidecarProvider.DefaultRepoRoot, "modules");
@@ -436,7 +444,7 @@ public static class BoardTreeLoader
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         AppendText(sha, "CSConfig.DeviceHost.v2");
         AppendText(sha, typeof(IChip).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
-        AppendText(sha, typeof(UartFamily).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
+        AppendText(sha, typeof(NuttXFamilyRegistry).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendFile(sha, "module.json", manifestPath);
         foreach (string f in csFiles)
             AppendFile(sha, Path.GetRelativePath(modRoot, f).Replace('\\', '/'), f);
@@ -477,7 +485,7 @@ public static class BoardTreeLoader
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         AppendText(sha, "CSConfig.BoardAuthor.v5");
         AppendText(sha, typeof(IChip).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
-        AppendText(sha, typeof(UartFamily).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
+        AppendText(sha, typeof(NuttXFamilyRegistry).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendText(sha, socAssembly.ManifestModule.ModuleVersionId.ToString("N"));
         foreach (var (devAsm, _) in deviceAssemblies)
             AppendText(sha, devAsm.ManifestModule.ModuleVersionId.ToString("N"));
@@ -671,6 +679,27 @@ public static class BoardTreeLoader
 
         string typePart = string.Join("+", nested);
         return nsParts.Count > 0 ? $"{string.Join(".", nsParts)}.{typePart}" : typePart;
+    }
+
+    private static string? TryResolveModulesRoot(string manifestPath)
+    {
+        if (string.IsNullOrWhiteSpace(manifestPath))
+            return null;
+
+        for (DirectoryInfo? cur = Directory.GetParent(Path.GetFullPath(manifestPath)); cur != null; cur = cur.Parent)
+        {
+            if (File.Exists(Path.Combine(cur.FullName, "csconfig-package.json")) && cur.Parent != null)
+                return cur.Parent.FullName;
+
+            if (string.Equals(cur.Name, "modules", StringComparison.OrdinalIgnoreCase))
+                return cur.FullName;
+
+            string candidateModules = Path.Combine(cur.FullName, "modules");
+            if (Directory.Exists(candidateModules) && File.Exists(Path.Combine(cur.FullName, "nuttx", "CSConfig.cs")))
+                return candidateModules;
+        }
+
+        return null;
     }
 
     private static IEnumerable<string> CollectFiles(string directory, string pattern, string? excludeSubdir = null)

@@ -199,14 +199,14 @@ static void TestFmcClockSourcesAndPll2Relaxation(PartSelection chip)
     // 5. Pll2R with unconfigured PLL2 (0 dividers) must fail
     bool badPll2 = false;
     try { MakeClockPlan(FmcClockSource.Pll2R, SdmmcClockSource.None, pll2M: 0, pll2N: 0, pll2R: 0).Validate(); }
-    catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_CLOCK", StringComparison.Ordinal)) { badPll2 = true; }
-    Assert(badPll2, "FmcSource=Pll2R with zero PLL2 dividers must fail OSCFG_CLOCK.");
+    catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_CLOCK_CONFLICT", StringComparison.Ordinal)) { badPll2 = true; }
+    Assert(badPll2, "FmcSource=Pll2R with zero PLL2 dividers must fail OSCFG_CLOCK_CONFLICT.");
 
     // 6. Pll1Q with SystemSource=Hsi must fail
     bool badPll1q = false;
     try { MakeClockPlan(FmcClockSource.Pll1Q, SdmmcClockSource.None, pll2M: 0, pll2N: 0, pll2R: 0, sysSource: SystemClockSource.Hsi).Validate(); }
-    catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_CLOCK", StringComparison.Ordinal)) { badPll1q = true; }
-    Assert(badPll1q, "FmcSource=Pll1Q with SystemSource=Hsi must fail OSCFG_CLOCK.");
+    catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_CLOCK_CONFLICT", StringComparison.Ordinal)) { badPll1q = true; }
+    Assert(badPll1q, "FmcSource=Pll1Q with SystemSource=Hsi must fail OSCFG_CLOCK_CONFLICT.");
 }
 
 static void TestValid16BitBank1AndCodegen(PartSelection chip, string nuttxRoot)
@@ -286,7 +286,7 @@ static void TestValid16BitBank1AndCodegen(PartSelection chip, string nuttxRoot)
            (sdramWin.MasterMask & (1UL << (int)PartSelection.Dma1MasterId)) != 0UL &&
            (sdramWin.MasterMask & (1UL << (int)PartSelection.MdmaMasterId)) != 0UL &&
            (sdramWin.MasterMask & (1UL << (int)PartSelection.Sdmmc2IdmaMasterId)) != 0UL &&
-           (sdramWin.MasterMask & (1UL << (int)PartSelection.Usb1OtgHsDmaMasterId)) != 0UL &&
+           (sdramWin.MasterMask & (1UL << (int)PartSelection.UsbOtgDmaMasterId)) != 0UL &&
            sdramWin.Access == MemoryAccess.ReadWrite &&
            sdramWin.CachePolicy == CachePolicy.WriteBack &&
            sdramWin.CacheLineBytes == 32u,
@@ -867,9 +867,6 @@ sealed class SyntheticHighFmcClockPlan(uint fmcKerHz) : Stm32H7ClockPlan
     public override void Validate() { }
     public override uint UartKernelHz(UartPeripheral instance, UartClockSource source) => 64_000_000u;
     public override uint FmcKernelHz(FMCPeripheral instance) => fmcKerHz;
-    public override IReadOnlyDictionary<string, string> HalFields(
-        IEnumerable<(UartPeripheral Instance, UartClockSource Source)> selection) =>
-        new Dictionary<string, string>(StringComparer.Ordinal);
 }
 
 sealed class FmcTestBoard(

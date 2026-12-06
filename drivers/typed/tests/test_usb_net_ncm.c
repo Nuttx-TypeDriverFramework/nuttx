@@ -1,6 +1,18 @@
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <Windows.h>
+#else
+#  include <pthread.h>
+#  include <unistd.h>
+#endif
+
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 #include <drivers/typed/core/internal.h>
 #include <drivers/typed/usb/usb_net_internal.h>
+#include <nuttx/irq.h>
+#include <nuttx/semaphore.h>
 #include <nuttx/typed/backend/netdev_bridge.h>
 #ifdef OS_NETDEV_BRIDGE_HOST_TEST
 #  include <drivers/typed/net/netdev_bridge_test.h>
@@ -638,7 +650,7 @@ static int run_speed_suite(os_usb_speed speed)
   uint16_t exp_mps = is_hs ? OS_USB_HS_BULK_MPS : OS_USB_FS_BULK_MPS;
   uint32_t exp_bps = is_hs ? OS_USB_NCM_HS_LINK_BPS : OS_USB_NCM_FS_LINK_BPS;
   os_usb_net_info info;
-  os_usb_net_stats stats;
+  os_usb_net_state state;
   os_netdev_host_bridge_stats bstats;
   test_net_cb_ctx cb_ctx;
   os_netdev_host_pkt pkt1;
@@ -668,10 +680,9 @@ static int run_speed_suite(os_usb_speed speed)
     TEST_CHECK(memcmp(bstats.mac, k_valid_mac, 6u) != 0);
   }
 
-  /* Open public observational handle via device runtime (without boot table) */
-  g_usb_net_inst.port.open = true;
-  g_usb_net_inst.port.generation = 1u;
-  os_usb_net net_h = { os_handle_pack(g_usb_net_inst.port.slot_index, 1u) };
+  /* Open public observational handle via os_usb_net_open_device() */
+  os_usb_net net_h = OS_USB_NET_INVALID;
+  TEST_CHECK(os_usb_net_open_device(&g_devs[1], &net_h).code == OS_OK);
 
   memset(&cb_ctx, 0, sizeof(cb_ctx));
   cb_ctx.listener.on_event = on_net_ev;
@@ -679,12 +690,11 @@ static int run_speed_suite(os_usb_speed speed)
                                      OS_USB_NET_EV_ALL).code == OS_OK);
 
   /* Explicit connect (USB-DEC-3: starts soft-disconnected after probe) */
-  g_usb_dev_inst.port.open = true;
-  g_usb_dev_inst.port.generation = 1u;
   {
-    os_usb_dev dev_h = { os_handle_pack(g_usb_dev_inst.port.slot_index, 1u) };
+    os_usb_dev dev_h = OS_USB_DEV_INVALID;
+    TEST_CHECK(os_usb_dev_open_device(&g_devs[0], &dev_h).code == OS_OK);
     TEST_CHECK(os_usb_dev_connect(dev_h).code == OS_OK);
-    TEST_CHECK(os_usb_dev_close(dev_h).code == OS_OK);
+    TEST_CHECK(os_usb_dev_close(dev_h, OS_DEADLINE_MS(500u)).code == OS_OK);
   }
   TEST_CHECK(g_udc.started);
 
@@ -1025,14 +1035,16 @@ static int run_speed_suite(os_usb_speed speed)
 
     TEST_CHECK(!os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
 
-    res = os_usb_net_get_stats(net_h, &stats);
+    res = os_usb_net_get_state(net_h, &state);
     TEST_CHECK(res.code == OS_OK);
-    TEST_CHECK(stats.rx_malformed_ntb == expected_malformed);
-    TEST_CHECK(stats.rx_frames == 5u);
-    TEST_CHECK(stats.rx_dropped_frames == 4u);
-    TEST_CHECK(stats.tx_frames == 2u);
-    TEST_CHECK(stats.tx_ntb_count == 2u);
-    TEST_CHECK(stats.tx_busy_count >= 1u);
+    TEST_CHECK(state.configured && state.link_up && state.netdev_registered);
+    TEST_CHECK(state.active_mps == exp_mps && state.active_ntb_in_max == 2048u);
+    TEST_CHECK(state.rx_malformed_ntb == expected_malformed);
+    TEST_CHECK(state.rx_frames == 5u);
+    TEST_CHECK(state.rx_dropped_frames == 4u);
+    TEST_CHECK(state.tx_frames == 2u);
+    TEST_CHECK(state.tx_ntb_count == 2u);
+    TEST_CHECK(state.tx_busy_count >= 1u);
   }
 
   /* 6. Switch back to Alt 0 WHILE a TX packet is in flight -> MUST signal
@@ -1060,11 +1072,16 @@ static int run_speed_suite(os_usb_speed speed)
   res = os_usb_net_get_info(net_h, &info);
   TEST_CHECK(res.code == OS_OK);
   TEST_CHECK(strcmp(info.ifname, "usb0") == 0);
-  TEST_CHECK(info.mtu == 1500u && info.active_mps == exp_mps);
-  TEST_CHECK(info.configured && !info.link_up && info.netdev_registered);
+  TEST_CHECK(info.mtu == 1500u && info.ntb_in_max_bytes == 2048u &&
+             info.ntb_out_max_bytes == 2048u);
+
+  res = os_usb_net_get_state(net_h, &state);
+  TEST_CHECK(res.code == OS_OK);
+  TEST_CHECK(state.active_mps == exp_mps);
+  TEST_CHECK(state.configured && !state.link_up && state.netdev_registered);
 
   /* Observational close keeps netdev registered */
-  TEST_CHECK(os_usb_net_close(net_h).code == OS_OK);
+  TEST_CHECK(os_usb_net_close(net_h, OS_DEADLINE_MS(500u)).code == OS_OK);
   TEST_CHECK(os_netdev_bridge_host_get_stats(&g_usb_net_inst.port.bridge, &bstats));
   TEST_CHECK(bstats.registered);
   /* Stale handle rejected */
@@ -1157,16 +1174,13 @@ static int bring_up_ncm_link(os_usb_speed speed, os_usb_net *out_handle)
   TEST_CHECK(mock_udc_probe(&g_devs[0]).code == OS_OK);
   TEST_CHECK(os_usb_net_driver.probe(&g_devs[1], g_devs[1].hw_config).code == OS_OK);
 
-  g_usb_net_inst.port.open = true;
-  g_usb_net_inst.port.generation = 1u;
-  out_handle->v = os_handle_pack(g_usb_net_inst.port.slot_index, 1u);
+  TEST_CHECK(os_usb_net_open_device(&g_devs[1], out_handle).code == OS_OK);
 
-  g_usb_dev_inst.port.open = true;
-  g_usb_dev_inst.port.generation = 1u;
   {
-    os_usb_dev dev_h = { os_handle_pack(g_usb_dev_inst.port.slot_index, 1u) };
+    os_usb_dev dev_h = OS_USB_DEV_INVALID;
+    TEST_CHECK(os_usb_dev_open_device(&g_devs[0], &dev_h).code == OS_OK);
     TEST_CHECK(os_usb_dev_connect(dev_h).code == OS_OK);
-    TEST_CHECK(os_usb_dev_close(dev_h).code == OS_OK);
+    TEST_CHECK(os_usb_dev_close(dev_h, OS_DEADLINE_MS(500u)).code == OS_OK);
   }
 
   os_usb_udc_on_reset(g_udc.port, speed);
@@ -1193,7 +1207,7 @@ static void fill_pattern(uint8_t *buf, uint32_t len, uint8_t seed)
 static int test_two_stage_rx_fs(void)
 {
   os_usb_net net_h = OS_USB_NET_INVALID;
-  os_usb_net_stats stats;
+  os_usb_net_state state;
   os_netdev_host_pkt rx_out;
   uint8_t ntb_buf[2048];
   uint8_t frame_buf[OS_USB_NET_ETH_MAX_LEN];
@@ -1257,8 +1271,8 @@ static int test_two_stage_rx_fs(void)
   TEST_CHECK(g_udc.ep_out_armed[NCM_EP_BULK_NUM]);
   TEST_CHECK(g_udc.ep_out_max[NCM_EP_BULK_NUM] == 64u);
 
-  TEST_CHECK(os_usb_net_get_stats(net_h, &stats).code == OS_OK);
-  TEST_CHECK(stats.rx_malformed_ntb == 0u && stats.rx_frames == 2u);
+  TEST_CHECK(os_usb_net_get_state(net_h, &state).code == OS_OK);
+  TEST_CHECK(state.rx_malformed_ntb == 0u && state.rx_frames == 2u);
 
   /* (b1) Non-64B multiple (104B) two-stage RX + trailing stray ZLP absorption */
   frame_len = 76u; /* 28B + 76B = 104B */
@@ -1337,8 +1351,8 @@ static int test_two_stage_rx_fs(void)
   TEST_CHECK(rx_out.len == frame_len &&
              memcmp(rx_out.data, frame_buf, frame_len) == 0);
 
-  TEST_CHECK(os_usb_net_get_stats(net_h, &stats).code == OS_OK);
-  TEST_CHECK(stats.rx_malformed_ntb == 0u && stats.rx_frames == 6u);
+  TEST_CHECK(os_usb_net_get_state(net_h, &state).code == OS_OK);
+  TEST_CHECK(state.rx_malformed_ntb == 0u && state.rx_frames == 6u);
 
   /* (d) Truncated Stage 2 NTB recovery (short packet & premature ZLP) */
   memset(ntb_buf, 0, 64u);
@@ -1369,8 +1383,8 @@ static int test_two_stage_rx_fs(void)
              g_udc.ep_out_buf[NCM_EP_BULK_NUM] == g_ntb_rx_buf &&
              g_udc.ep_out_max[NCM_EP_BULK_NUM] == 64u);
 
-  TEST_CHECK(os_usb_net_get_stats(net_h, &stats).code == OS_OK);
-  TEST_CHECK(stats.rx_malformed_ntb == 2u);
+  TEST_CHECK(os_usb_net_get_state(net_h, &state).code == OS_OK);
+  TEST_CHECK(state.rx_malformed_ntb == 2u);
 
   /* Confirm clean recovery by receiving a valid 128B NTB right afterward */
   frame_len = 100u;
@@ -1381,10 +1395,10 @@ static int test_two_stage_rx_fs(void)
   TEST_CHECK(os_netdev_bridge_host_receive(&g_usb_net_inst.port.bridge, &rx_out));
   TEST_CHECK(rx_out.len == frame_len &&
              memcmp(rx_out.data, frame_buf, frame_len) == 0);
-  TEST_CHECK(os_usb_net_get_stats(net_h, &stats).code == OS_OK);
-  TEST_CHECK(stats.rx_malformed_ntb == 2u && stats.rx_frames == 7u);
+  TEST_CHECK(os_usb_net_get_state(net_h, &state).code == OS_OK);
+  TEST_CHECK(state.rx_malformed_ntb == 2u && state.rx_frames == 7u);
 
-  TEST_CHECK(os_usb_net_close(net_h).code == OS_OK);
+  TEST_CHECK(os_usb_net_close(net_h, OS_DEADLINE_MS(500u)).code == OS_OK);
   os_usb_net_family_reset();
   os_usb_dev_family_reset();
   os_platform_reset();
@@ -1394,7 +1408,7 @@ static int test_two_stage_rx_fs(void)
 static int test_two_stage_rx_hs(void)
 {
   os_usb_net net_h = OS_USB_NET_INVALID;
-  os_usb_net_stats stats;
+  os_usb_net_state state;
   os_netdev_host_pkt rx_out;
   uint8_t ntb_buf[2048];
   uint8_t frame_buf[OS_USB_NET_ETH_MAX_LEN];
@@ -1449,10 +1463,10 @@ static int test_two_stage_rx_hs(void)
              g_udc.ep_out_buf[NCM_EP_BULK_NUM] == g_ntb_rx_buf &&
              g_udc.ep_out_max[NCM_EP_BULK_NUM] == 512u);
 
-  TEST_CHECK(os_usb_net_get_stats(net_h, &stats).code == OS_OK);
-  TEST_CHECK(stats.rx_malformed_ntb == 1u && stats.rx_frames == 1u);
+  TEST_CHECK(os_usb_net_get_state(net_h, &state).code == OS_OK);
+  TEST_CHECK(state.rx_malformed_ntb == 1u && state.rx_frames == 1u);
 
-  TEST_CHECK(os_usb_net_close(net_h).code == OS_OK);
+  TEST_CHECK(os_usb_net_close(net_h, OS_DEADLINE_MS(500u)).code == OS_OK);
   os_usb_net_family_reset();
   os_usb_dev_family_reset();
   os_platform_reset();
@@ -1520,7 +1534,7 @@ static int test_int_in_abort_on_alt_switch(void)
   TEST_CHECK(os_usb_get_le16(&g_udc.tx_log[1].data[2]) == 1u);
   complete_ep_in(NCM_EP_INT_ADDR);
 
-  TEST_CHECK(os_usb_net_close(net_h).code == OS_OK);
+  TEST_CHECK(os_usb_net_close(net_h, OS_DEADLINE_MS(500u)).code == OS_OK);
   os_usb_net_family_reset();
   os_usb_dev_family_reset();
   os_platform_reset();
@@ -1532,7 +1546,7 @@ static int test_two_stage_rx_unaligned_ntb_max_hs(void)
   static _Alignas(32) uint8_t rx_buf_2560[2560];
   static uint8_t ntb_buf[2560];
   os_usb_net net_h = OS_USB_NET_INVALID;
-  os_usb_net_stats stats;
+  os_usb_net_state state;
   os_netdev_host_pkt rx_out;
   uint8_t frame_buf[1514];
   const uint8_t *frame_ptr = frame_buf;
@@ -1550,16 +1564,13 @@ static int test_two_stage_rx_unaligned_ntb_max_hs(void)
   TEST_CHECK(mock_udc_probe(&g_devs[0]).code == OS_OK);
   TEST_CHECK(os_usb_net_driver.probe(&g_devs[1], g_devs[1].hw_config).code == OS_OK);
 
-  g_usb_net_inst.port.open = true;
-  g_usb_net_inst.port.generation = 1u;
-  net_h.v = os_handle_pack(g_usb_net_inst.port.slot_index, 1u);
+  TEST_CHECK(os_usb_net_open_device(&g_devs[1], &net_h).code == OS_OK);
 
-  g_usb_dev_inst.port.open = true;
-  g_usb_dev_inst.port.generation = 1u;
   {
-    os_usb_dev dev_h = { os_handle_pack(g_usb_dev_inst.port.slot_index, 1u) };
+    os_usb_dev dev_h = OS_USB_DEV_INVALID;
+    TEST_CHECK(os_usb_dev_open_device(&g_devs[0], &dev_h).code == OS_OK);
     TEST_CHECK(os_usb_dev_connect(dev_h).code == OS_OK);
-    TEST_CHECK(os_usb_dev_close(dev_h).code == OS_OK);
+    TEST_CHECK(os_usb_dev_close(dev_h, OS_DEADLINE_MS(500u)).code == OS_OK);
   }
 
   os_usb_udc_on_reset(g_udc.port, OS_USB_SPEED_HIGH);
@@ -1602,10 +1613,165 @@ static int test_two_stage_rx_unaligned_ntb_max_hs(void)
              g_udc.ep_out_buf[NCM_EP_BULK_NUM] == rx_buf_2560 &&
              g_udc.ep_out_max[NCM_EP_BULK_NUM] == 512u);
 
-  TEST_CHECK(os_usb_net_get_stats(net_h, &stats).code == OS_OK);
-  TEST_CHECK(stats.rx_frames == 1u && stats.rx_malformed_ntb == 1u);
+  TEST_CHECK(os_usb_net_get_state(net_h, &state).code == OS_OK);
+  TEST_CHECK(state.rx_frames == 1u && state.rx_malformed_ntb == 1u);
 
-  TEST_CHECK(os_usb_net_close(net_h).code == OS_OK);
+  TEST_CHECK(os_usb_net_close(net_h, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_usb_net_family_reset();
+  os_usb_dev_family_reset();
+  os_platform_reset();
+  return 0;
+}
+
+/* =========================================================================
+ * open_device() & close(deadline) Quiesce/Rollback Tests for usb_net
+ * ========================================================================= */
+
+typedef struct net_block_cb_ctx
+{
+  os_usb_net_listener listener;
+  sem_t               entered_sem;
+  sem_t               release_sem;
+  volatile uint32_t   calls;
+} net_block_cb_ctx;
+
+static void net_blocking_ev_cb(os_usb_net_listener *self, uint32_t events)
+{
+  net_block_cb_ctx *ctx = OS_CONTAINER_OF(self, net_block_cb_ctx, listener);
+  (void)events;
+  ctx->calls++;
+  (void)nxsem_post(&ctx->entered_sem);
+  (void)nxsem_wait_uninterruptible(&ctx->release_sem);
+}
+
+#ifdef _WIN32
+typedef HANDLE net_test_thread_t;
+static DWORD WINAPI net_fire_link_down_fn(LPVOID arg)
+{
+  (void)arg;
+  send_ep0_out_setup(0x01u, OS_USB_REQ_SET_INTERFACE, 0u, NCM_DATA_IF, NULL, 0u);
+  return 0u;
+}
+static DWORD WINAPI net_delayed_release_fn(LPVOID arg)
+{
+  sem_t *sem = (sem_t *)arg;
+  Sleep(25u);
+  (void)nxsem_post(sem);
+  return 0u;
+}
+#else
+typedef pthread_t net_test_thread_t;
+static void *net_fire_link_down_fn(void *arg)
+{
+  (void)arg;
+  send_ep0_out_setup(0x01u, OS_USB_REQ_SET_INTERFACE, 0u, NCM_DATA_IF, NULL, 0u);
+  return NULL;
+}
+static void *net_delayed_release_fn(void *arg)
+{
+  sem_t *sem = (sem_t *)arg;
+  usleep(25000u);
+  (void)nxsem_post(sem);
+  return NULL;
+}
+#endif
+
+static int test_open_device_and_close_deadline(void)
+{
+  os_usb_net net_h = OS_USB_NET_INVALID;
+  os_usb_net net_h2 = OS_USB_NET_INVALID;
+  os_usb_net_state state;
+  os_device_desc bad_dev;
+  net_block_cb_ctx bctx;
+  net_test_thread_t ev_th;
+  net_test_thread_t rel_th;
+
+  if (bring_up_ncm_link(OS_USB_SPEED_FULL, &net_h) != 0)
+    {
+      return 1;
+    }
+  complete_ep_in(NCM_EP_INT_ADDR);
+  complete_ep_in(NCM_EP_INT_ADDR);
+
+  /* Double open rejected; negative contract checks */
+  TEST_CHECK(os_usb_net_open_device(&g_devs[1], &net_h2).code == OS_BUSY);
+  TEST_CHECK(os_usb_net_open_device(NULL, &net_h2).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_usb_net_open_device(&g_devs[1], NULL).code ==
+             OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_usb_net_open_device(&g_devs[0], &net_h2).code ==
+             OS_TYPE_MISMATCH);
+
+  memset(&bad_dev, 0, sizeof(bad_dev));
+  bad_dev.family = OS_FAMILY_USB_NET;
+  bad_dev.state = OS_DEVICE_STATE_FAILED;
+  TEST_CHECK(os_usb_net_open_device(&bad_dev, &net_h2).code == OS_UNAVAILABLE);
+
+  g_host_in_isr = true;
+  TEST_CHECK(os_usb_net_open_device(&g_devs[1], &net_h2).code ==
+             OS_INVALID_CONTEXT);
+  {
+    os_usb_net_info ninfo;
+    TEST_CHECK(os_usb_net_get_info(net_h, &ninfo).code == OS_OK);
+  }
+  g_host_in_isr = false;
+  {
+    os_usb_net_info ninfo;
+    TEST_CHECK(os_usb_net_get_info(net_h, NULL).code == OS_INVALID_ARGUMENT);
+    TEST_CHECK(os_usb_net_get_info(OS_USB_NET_INVALID, &ninfo).code ==
+               OS_NOT_FOUND);
+  }
+
+  /* Timed close quiesce while listener callback is blocked */
+  memset(&bctx, 0, sizeof(bctx));
+  bctx.listener.on_event = net_blocking_ev_cb;
+  TEST_CHECK(nxsem_init(&bctx.entered_sem, 0, 0) == 0);
+  TEST_CHECK(nxsem_init(&bctx.release_sem, 0, 0) == 0);
+  TEST_CHECK(os_usb_net_set_listener(net_h, &bctx.listener,
+                                     OS_USB_NET_EV_LINK_DOWN).code == OS_OK);
+
+#ifdef _WIN32
+  ev_th = CreateThread(NULL, 0u, net_fire_link_down_fn, NULL, 0u, NULL);
+  TEST_CHECK(ev_th != NULL);
+#else
+  TEST_CHECK(pthread_create(&ev_th, NULL, net_fire_link_down_fn, NULL) == 0);
+#endif
+  TEST_CHECK(nxsem_wait_uninterruptible(&bctx.entered_sem) == 0);
+
+  /* Immediate & short deadlines return OS_TIMEOUT and roll back closing=false */
+  TEST_CHECK(os_usb_net_close(net_h, OS_DEADLINE_IMMEDIATE).code == OS_TIMEOUT);
+  TEST_CHECK(os_usb_net_close(net_h, OS_DEADLINE_MS(25u)).code == OS_TIMEOUT);
+  TEST_CHECK(os_usb_net_get_state(net_h, &state).code == OS_OK);
+
+  /* Release callback mid-close -> close(500ms) succeeds cleanly */
+#ifdef _WIN32
+  rel_th = CreateThread(NULL, 0u, net_delayed_release_fn,
+                        &bctx.release_sem, 0u, NULL);
+  TEST_CHECK(rel_th != NULL);
+#else
+  TEST_CHECK(pthread_create(&rel_th, NULL, net_delayed_release_fn,
+                            &bctx.release_sem) == 0);
+#endif
+
+  TEST_CHECK(os_usb_net_close(net_h, OS_DEADLINE_MS(500u)).code == OS_OK);
+#ifdef _WIN32
+  TEST_CHECK(WaitForSingleObject(ev_th, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(rel_th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(ev_th);
+  CloseHandle(rel_th);
+#else
+  TEST_CHECK(pthread_join(ev_th, NULL) == 0);
+  TEST_CHECK(pthread_join(rel_th, NULL) == 0);
+#endif
+
+  (void)nxsem_destroy(&bctx.entered_sem);
+  (void)nxsem_destroy(&bctx.release_sem);
+
+  /* Stale handle rejected; re-open produces a fresh generation */
+  TEST_CHECK(os_usb_net_get_state(net_h, &state).code == OS_NOT_FOUND);
+  TEST_CHECK(os_usb_net_open_device(&g_devs[1], &net_h2).code == OS_OK);
+  TEST_CHECK(net_h2.v != net_h.v);
+  TEST_CHECK(os_usb_net_close(net_h2, OS_DEADLINE_MS(500u)).code == OS_OK);
+
   os_usb_net_family_reset();
   os_usb_dev_family_reset();
   os_platform_reset();
@@ -1652,6 +1818,12 @@ int main(void)
 
   printf("Running test_usb_net_ncm (Gate 6 negatives)...\n");
   if (test_gate6_probe_negatives() != 0)
+    {
+      return 1;
+    }
+
+  printf("Running test_usb_net_ncm (open_device + close deadline)...\n");
+  if (test_open_device_and_close_deadline() != 0)
     {
       return 1;
     }

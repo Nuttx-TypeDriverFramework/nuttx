@@ -73,6 +73,14 @@ public sealed class UsbSerialFamily : IFamilyPackage
 
     public string? FingerprintCapTag => "usb_serial_cap";
 
+    public bool SupportsConsole => true;
+
+    public string? ConsoleOpsSymbol => "g_os_usb_serial_console_ops";
+
+    public string? ResetFunction => "os_usb_serial_family_reset";
+
+    public int TeardownOrder => 41;
+
     public string? DescribeDevice(IDeviceNode node)
     {
         if (node is UsbSerialFunction ser)

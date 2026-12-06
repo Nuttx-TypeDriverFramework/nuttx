@@ -573,10 +573,9 @@ static int test_eth_full_lifecycle(void)
   TEST_CHECK(os_eth_mdio_read(eth_dev, 1u, 3u, &id2).code == OS_OK);
   TEST_CHECK((((uint32_t)id1 << 16) | (uint32_t)id2) == 0x00000128u);
 
-  /* Open observational handle manually (bypassing DTB boot table) before attach */
-  g_eth_storage.open = true;
-  g_eth_storage.generation = 1u;
-  h.v = os_handle_pack(g_eth_storage.slot_index, 1u);
+  /* Open observational handle via public os_eth_open_device before attach */
+  TEST_CHECK(os_eth_open_device(&g_eth_dev_desc, &h).code == OS_OK);
+  TEST_CHECK(h.v != 0u);
 
   /* Public phy_read before attach_phy MUST return OS_UNAVAILABLE */
   TEST_CHECK(os_eth_phy_read(h, 2u, &reg_val).code == OS_UNAVAILABLE);
@@ -829,12 +828,12 @@ static int test_eth_full_lifecycle(void)
   TEST_CHECK(tx_pkts[0].freed);
 
   /* Observational close keeps netdev online and invalidates stale handle */
-  TEST_CHECK(os_eth_close(h).code == OS_OK);
+  TEST_CHECK(os_eth_close(h, OS_DEADLINE_MS(500)).code == OS_OK);
   TEST_CHECK(os_eth_get_info(h, &info).code == OS_NOT_FOUND);
   TEST_CHECK(os_eth_get_state(h, &state).code == OS_NOT_FOUND);
   TEST_CHECK(os_eth_phy_read(h, 0u, &reg_val).code == OS_NOT_FOUND);
   TEST_CHECK(os_eth_phy_write(h, 0u, 0u).code == OS_NOT_FOUND);
-  TEST_CHECK(os_eth_close(h).code == OS_NOT_FOUND);
+  TEST_CHECK(os_eth_close(h, OS_DEADLINE_IMMEDIATE).code == OS_NOT_FOUND);
   TEST_CHECK(eth_dev->bridge.registered);
 
   /* Family reset tears down bridge, calls phy->shutdown BEFORE hw->shutdown */
@@ -884,10 +883,26 @@ static int test_eth_open_close_and_listener_drain(void)
   TEST_CHECK(os_eth_open_path("/dev/typed/eth0", &h1).code == OS_UNAVAILABLE);
   TEST_CHECK(h1.v == 0u);
 
-  /* Open handle directly for generation & listener drain tests */
-  g_eth_storage.open = true;
-  g_eth_storage.generation = 1u;
-  h1.v = os_handle_pack(g_eth_storage.slot_index, 1u);
+  /* Invalid open_device checks */
+  {
+    os_device_desc bad_desc = g_eth_dev_desc;
+    TEST_CHECK(os_eth_open_device(NULL, &h1).code == OS_INVALID_ARGUMENT);
+    TEST_CHECK(os_eth_open_device(&g_eth_dev_desc, NULL).code == OS_INVALID_ARGUMENT);
+    bad_desc.family = OS_FAMILY_GPIO;
+    TEST_CHECK(os_eth_open_device(&bad_desc, &h1).code == OS_TYPE_MISMATCH);
+    bad_desc = g_eth_dev_desc;
+    bad_desc.state = OS_DEVICE_STATE_FAILED;
+    TEST_CHECK(os_eth_open_device(&bad_desc, &h1).code == OS_UNAVAILABLE);
+    g_host_in_isr = true;
+    TEST_CHECK(os_eth_open_device(&g_eth_dev_desc, &h1).code == OS_INVALID_CONTEXT);
+    g_host_in_isr = false;
+  }
+
+  /* Open handle directly via os_eth_open_device + verify single-session OS_BUSY */
+  TEST_CHECK(os_eth_open_device(&g_eth_dev_desc, &h1).code == OS_OK);
+  TEST_CHECK(h1.v != 0u);
+  TEST_CHECK(os_eth_open_device(&g_eth_dev_desc, &h2).code == OS_BUSY);
+  TEST_CHECK(h2.v == 0u);
 
   /* Verify explicit MAC and default prefix */
   TEST_CHECK(os_eth_get_info(h1, &info).code == OS_OK);
@@ -896,7 +911,7 @@ static int test_eth_open_close_and_listener_drain(void)
 
   /* Test ISR context rejection */
   g_host_in_isr = true;
-  TEST_CHECK(os_eth_close(h1).code == OS_INVALID_CONTEXT);
+  TEST_CHECK(os_eth_close(h1, OS_DEADLINE_IMMEDIATE).code == OS_INVALID_CONTEXT);
   TEST_CHECK(os_eth_set_listener(h1, NULL, 0u).code == OS_INVALID_CONTEXT);
   {
     uint16_t val = 0u;
@@ -912,10 +927,11 @@ static int test_eth_open_close_and_listener_drain(void)
              OS_INVALID_ARGUMENT);
 
 #ifdef _WIN32
-  /* Multi-threaded listener drain protection test:
-   * Worker thread enters on_event and holds for 25ms; main thread calls
-   * os_eth_set_listener(h1, NULL, 0) while callback is active, proving it
-   * blocks until cb_exited == true and active_callbacks == 0.
+  /* Multi-threaded listener drain + rollback-safe close(h, deadline) test:
+   * 1) Worker enters on_event and holds 25ms -> os_eth_close(h1, 5ms) MUST
+   *    return OS_TIMEOUT and roll back cleanly preserving listener intact!
+   * 2) Second trigger -> os_eth_set_listener(h1, NULL, 0) MUST block until
+   *    cb_exited == true.
    */
   TEST_CHECK(os_netdev_bridge_host_ifup(&eth_dev->bridge) == 0);
   nxsem_init(&lctx.entered_sem, 0, 0);
@@ -936,29 +952,65 @@ static int test_eth_open_close_and_listener_drain(void)
     /* Wait until callback is actively executing */
     TEST_CHECK(nxsem_wait_uninterruptible(&lctx.entered_sem) == 0);
     TEST_CHECK(!lctx.cb_exited);
-    TEST_CHECK(eth_dev->active_callbacks == 1u);
 
-    /* MUST block until callback exits and decrements active_callbacks to 0 */
+    /* Immediate close deadline while callback is running MUST time out & roll back */
+    TEST_CHECK(os_eth_close(h1, OS_DEADLINE_IMMEDIATE).code == OS_TIMEOUT);
+
+    /* MUST block until callback exits cleanly */
     TEST_CHECK(os_eth_set_listener(h1, NULL, 0u).code == OS_OK);
     TEST_CHECK(lctx.cb_exited);
-    TEST_CHECK(eth_dev->active_callbacks == 0u);
 
     WaitForSingleObject(th, INFINITE);
     CloseHandle(th);
   }
   TEST_CHECK(lctx.up_count == 1u);
   nxsem_destroy(&lctx.entered_sem);
+
+  /* Bounded close(h, deadline) while an MDIO op is blocked on mdio_lock */
+  os_netdev_bridge_host_ifdown(&eth_dev->bridge);
+  nxsem_init(&g_mac.ifup_entered_sem, 0, 0);
+  nxsem_init(&g_mac.ifup_release_sem, 0, 0);
+  g_mac.hold_in_ifup = true;
+  {
+    ifup_thread_arg ifup_arg = { &eth_dev->bridge, -1 };
+    mdio_race_arg mdio_arg = { h1, false, 0u, OS_RESULT_OK };
+    HANDLE th_ifup = CreateThread(NULL, 0, ifup_thread_proc, &ifup_arg, 0, NULL);
+    HANDLE th_mdio;
+
+    TEST_CHECK(th_ifup != NULL);
+    TEST_CHECK(nxsem_wait_uninterruptible(&g_mac.ifup_entered_sem) == 0);
+
+    th_mdio = CreateThread(NULL, 0, mdio_read_thread_proc, &mdio_arg, 0, NULL);
+    TEST_CHECK(th_mdio != NULL);
+    Sleep(20u);
+    TEST_CHECK(!mdio_arg.done);
+
+    /* os_eth_close(h1, 20ms) MUST NOT block forever on in-flight MDIO op! */
+    TEST_CHECK(os_eth_close(h1, OS_DEADLINE_MS(20)).code == OS_TIMEOUT);
+
+    /* Unblock ifup -> MDIO completes -> handle remains usable after rollback */
+    (void)nxsem_post(&g_mac.ifup_release_sem);
+    WaitForSingleObject(th_ifup, INFINITE);
+    WaitForSingleObject(th_mdio, INFINITE);
+    CloseHandle(th_ifup);
+    CloseHandle(th_mdio);
+
+    TEST_CHECK(ifup_arg.ret == 0);
+    TEST_CHECK(mdio_arg.done && mdio_arg.res.code == OS_OK &&
+               mdio_arg.val == 0x0128u);
+    TEST_CHECK(os_eth_get_info(h1, &info).code == OS_OK);
+  }
+  nxsem_destroy(&g_mac.ifup_entered_sem);
+  nxsem_destroy(&g_mac.ifup_release_sem);
 #endif
 
   /* Close and re-open generation bump */
-  TEST_CHECK(os_eth_close(h1).code == OS_OK);
-  TEST_CHECK(g_eth_storage.generation == 2u);
-  g_eth_storage.open = true;
-  h2.v = os_handle_pack(g_eth_storage.slot_index, g_eth_storage.generation);
-  TEST_CHECK(h2.v != h1.v);
+  TEST_CHECK(os_eth_close(h1, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(os_eth_open_device(&g_eth_dev_desc, &h2).code == OS_OK);
+  TEST_CHECK(h2.v != 0u && h2.v != h1.v);
   TEST_CHECK(os_eth_get_info(h1, &info).code == OS_NOT_FOUND);
   TEST_CHECK(os_eth_get_info(h2, &info).code == OS_OK);
-  TEST_CHECK(os_eth_close(h2).code == OS_OK);
+  TEST_CHECK(os_eth_close(h2, OS_DEADLINE_MS(500)).code == OS_OK);
 
   os_eth_family_reset();
   return 0;
@@ -1471,6 +1523,7 @@ static int test_eth_boot_integration(void)
   s_aliases[0].family = OS_FAMILY_ETH;
   s_aliases[0].optional = false;
 
+  s_families[0].name = "eth";
   s_families[0].family = OS_FAMILY_ETH;
   s_families[0].family_config_size = sizeof(os_eth_family_config_t);
   s_families[0].family_config_align = _Alignof(os_eth_family_config_t);
@@ -1522,13 +1575,13 @@ static int test_eth_boot_integration(void)
   TEST_CHECK(os_eth_get_info(h, &info).code == OS_OK);
   TEST_CHECK(strcmp(info.ifname, "eth0") == 0);
   TEST_CHECK(info.phy_id == 0x00000128u);
-  TEST_CHECK(os_eth_close(h).code == OS_OK);
+  TEST_CHECK(os_eth_close(h, OS_DEADLINE_MS(500)).code == OS_OK);
 
   /* Open via physical path and alias path */
   TEST_CHECK(os_eth_open_path("/dev/typed/eth0", &h).code == OS_OK);
-  TEST_CHECK(os_eth_close(h).code == OS_OK);
+  TEST_CHECK(os_eth_close(h, OS_DEADLINE_MS(500)).code == OS_OK);
   TEST_CHECK(os_eth_open_path("/dev/typed/lan", &h).code == OS_OK);
-  TEST_CHECK(os_eth_close(h).code == OS_OK);
+  TEST_CHECK(os_eth_close(h, OS_DEADLINE_MS(500)).code == OS_OK);
 
   /* Teardown disables non-parked clock and IRQ cleanly */
   os_platform_reset();

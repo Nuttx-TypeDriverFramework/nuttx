@@ -86,6 +86,145 @@ void *os_typed_zalloc(size_t size);
 void os_typed_free(void *ptr);
 uint32_t os_typed_dma_align_bytes(void);
 void os_typed_sem_post_n(sem_t *sem, uint32_t count);
+
+/* Intrusive device registry */
+
+typedef struct os_typed_reg_node
+{
+  struct os_typed_reg_node *next;
+  uint16_t                  slot;
+} os_typed_reg_node;
+
+typedef struct os_typed_registry
+{
+  spinlock_t         lock;
+  os_typed_reg_node *head;
+  uint16_t           next_slot;
+} os_typed_registry;
+
+#ifdef __NuttX__
+#  define OS_TYPED_REGISTRY_INIT { SP_UNLOCKED, NULL, 0u }
+#else
+#  define OS_TYPED_REGISTRY_INIT { { 0u }, NULL, 0u }
+#endif
+
+os_result os_typed_reg_add(os_typed_registry *reg, os_typed_reg_node *node);
+os_typed_reg_node *os_typed_reg_find_locked(const os_typed_registry *reg,
+                                            uint16_t slot);
+os_typed_reg_node *os_typed_reg_find(os_typed_registry *reg, uint16_t slot);
+os_typed_reg_node *os_typed_reg_reset(os_typed_registry *reg);
+
+/* Universal exclusive session lifecycle with rollback-safe close */
+
+typedef struct os_typed_session
+{
+  spinlock_t lock;
+  sem_t      quiesce_sem;
+  uint32_t   active_ops;
+  uint32_t   abort_seq;
+  uint16_t   slot;
+  uint16_t   generation;
+  uint16_t   quiesce_waiters;
+  bool       open;
+  bool       closing;
+} os_typed_session;
+
+os_result os_typed_session_init(os_typed_session *s, uint16_t slot);
+void os_typed_session_destroy(os_typed_session *s);
+os_result os_typed_session_try_open(os_typed_session *s,
+                                    uint32_t *out_handle_u32,
+                                    uint8_t domain);
+os_result os_typed_session_acquire_op(os_typed_session *s,
+                                      uint32_t handle_u32,
+                                      uint8_t domain,
+                                      bool allow_isr,
+                                      uint32_t *out_abort_seq);
+void os_typed_session_release_op(os_typed_session *s);
+bool os_typed_session_try_enter_op_locked(os_typed_session *s);
+uint32_t os_typed_session_leave_op_locked(os_typed_session *s);
+void os_typed_session_notify_quiesce(os_typed_session *s,
+                                     uint32_t wake_count);
+bool os_typed_session_is_idle_locked(const os_typed_session *s);
+os_result os_typed_session_abort(os_typed_session *s,
+                                 uint32_t handle_u32,
+                                 uint8_t domain);
+os_result os_typed_session_begin_close(os_typed_session *s,
+                                       uint32_t handle_u32,
+                                       uint8_t domain);
+os_result os_typed_session_wait_quiesce(os_typed_session *s,
+                                        os_deadline deadline,
+                                        uint8_t domain);
+void os_typed_session_finish_close(os_typed_session *s);
+
+static inline bool os_typed_session_is_aborted_locked(
+  const os_typed_session *s,
+  uint32_t start_abort_seq)
+{
+  return s->closing || s->abort_seq != start_abort_seq;
+}
+
+/* Priority-inheritance timed mutual-exclusion lock (task-context owned).
+ * Uses a binary sem_t (value=1, SEM_PRIO_INHERIT on NuttX) instead of mutex_t
+ * because upstream NuttX sem_waitirq/sem_post leaves NXSEM_MBLOCKING_BIT
+ * latched after a mutex_t timeout.
+ */
+
+typedef struct os_typed_pi_lock
+{
+  sem_t sem;
+} os_typed_pi_lock;
+
+os_result os_typed_pi_lock_init(os_typed_pi_lock *l);
+void os_typed_pi_lock_destroy(os_typed_pi_lock *l);
+os_result os_typed_pi_lock_acquire(os_typed_pi_lock *l,
+                                   os_deadline deadline,
+                                   uint8_t domain);
+void os_typed_pi_lock_release(os_typed_pi_lock *l);
+
+/* Self-contained UAF-proof listener slot (Detach -> Drain -> Install).
+ * quiesce_sem is dedicated solely to callback drain; contending updaters
+ * serialize on stack-local update_waiters to prevent wakeup token theft.
+ */
+
+typedef struct os_typed_listener_waiter os_typed_listener_waiter;
+
+typedef struct os_typed_listener_slot
+{
+  sem_t                     quiesce_sem;
+  os_typed_listener_waiter *update_waiters;
+  uint16_t                  active_callbacks;
+  uint16_t                  quiesce_waiters;
+  bool                      updating;
+} os_typed_listener_slot;
+
+os_result os_typed_listener_slot_init(os_typed_listener_slot *slot);
+void os_typed_listener_slot_destroy(os_typed_listener_slot *slot);
+bool os_typed_listener_slot_enter_locked(os_typed_listener_slot *slot);
+uint32_t os_typed_listener_slot_leave_locked(os_typed_listener_slot *slot);
+void os_typed_listener_slot_notify_quiesce(os_typed_listener_slot *slot,
+                                           uint32_t wake_count);
+void os_typed_listener_slot_leave(os_typed_listener_slot *slot,
+                                  spinlock_t *lock);
+bool os_typed_listener_slot_is_idle_locked(
+  const os_typed_listener_slot *slot);
+os_result os_typed_listener_slot_wait_quiesce_locked(
+  os_typed_listener_slot *slot,
+  spinlock_t *lock,
+  irqstate_t *flags_io,
+  os_deadline deadline,
+  uint8_t domain);
+bool os_typed_listener_slot_begin_update(os_typed_listener_slot *slot,
+                                         spinlock_t *lock,
+                                         const bool *closing,
+                                         const bool *resetting,
+                                         irqstate_t *out_flags);
+void os_typed_listener_slot_drain_locked(os_typed_listener_slot *slot,
+                                         spinlock_t *lock,
+                                         irqstate_t *io_flags);
+void os_typed_listener_slot_end_update(os_typed_listener_slot *slot,
+                                       spinlock_t *lock,
+                                       irqstate_t flags);
+
 bool os_typed_ascii_ieq(const char *a, const char *b);
 uint32_t os_typed_crc32_ieee_update(uint32_t crc,
                                     const uint8_t *data,

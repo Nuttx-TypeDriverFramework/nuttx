@@ -942,6 +942,7 @@ static const os_storage_pool_desc g_test_spools[] =
 static const os_family_entry g_test_families[] =
 {
   {
+    .name                = "block",
     .family              = OS_FAMILY_BLOCK,
     .family_config_size  = sizeof(os_block_family_config_t),
     .family_config_align = _Alignof(os_block_family_config_t),
@@ -3409,6 +3410,73 @@ static int test_device_media_watch_and_automount_helpers(void)
   return 0;
 }
 
+static int test_block_get_state_and_ev_all(void)
+{
+  os_block blk = OS_BLOCK_INVALID;
+  os_block_state bst;
+  media_watch_sink sink;
+  uint32_t dtb_len;
+
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  dtb_len = build_block_dtb("/dev/sd0", 1024u, g_dtb_blob, sizeof(g_dtb_blob));
+  TEST_CHECK(dtb_len > 0u);
+  init_boot_desc(g_dtb_blob, dtb_len);
+  TEST_CHECK(os_platform_boot(g_dtb_blob, dtb_len, &g_boot_desc).code == OS_OK);
+
+  g_mock_hw.card_present = true;
+  g_mock_hw.read_only = false;
+  g_mock_hw.supports_trim = true;
+
+  TEST_CHECK(os_block_get_state(OS_BLOCK_INVALID, &bst).code == OS_NOT_FOUND);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(os_block_get_state(blk, NULL).code == OS_INVALID_ARGUMENT);
+
+  TEST_CHECK(os_block_get_state(blk, &bst).code == OS_OK);
+  TEST_CHECK(bst.open && !bst.media_stale && !bst.read_only && !bst.vfs_mounted);
+  TEST_CHECK(bst.media_generation == g_mock_hw.media_gen);
+  TEST_CHECK(bst.read_sectors == 0u && bst.write_sectors == 0u &&
+             bst.trim_sectors == 0u && bst.error_count == 0u);
+
+  memset(g_tx_buf, 0x7Au, MOCK_SECTOR_BYTES * 2u);
+  TEST_CHECK(os_block_write(blk, 0u, g_tx_buf, 2u,
+                            OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(os_block_read(blk, 0u, g_rx_buf, 3u,
+                           OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(os_block_trim(blk, 4u, 5u, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  TEST_CHECK(os_block_get_state(blk, &bst).code == OS_OK);
+  TEST_CHECK(bst.write_sectors == 2u);
+  TEST_CHECK(bst.read_sectors == 3u);
+  TEST_CHECK(bst.trim_sectors == 5u);
+  TEST_CHECK(bst.error_count == 0u);
+
+  /* OS_BLOCK_EV_ALL accepted; unknown bit rejected; IO_ERROR increments error_count */
+  memset(&sink, 0, sizeof(sink));
+  sink.base.on_event = media_watch_on_event;
+  TEST_CHECK(os_block_set_listener(blk, &sink.base, OS_BLOCK_EV_ALL).code == OS_OK);
+  TEST_CHECK(os_block_set_listener(blk, &sink.base,
+                                   (uint32_t)OS_BLOCK_EV_ALL | (1u << 12)).code ==
+             OS_INVALID_ARGUMENT);
+  os_block_backend_notify_event(g_mock_hw.port, OS_BLOCK_EV_IO_ERROR);
+  TEST_CHECK(sink.count == 1 && sink.events == (LONG)OS_BLOCK_EV_IO_ERROR);
+  TEST_CHECK(os_block_get_state(blk, &bst).code == OS_OK);
+  TEST_CHECK(bst.error_count == 1u);
+
+  /* Hot-removal marks media_stale=true in os_block_get_state */
+  mock_simulate_card_remove();
+  TEST_CHECK(os_block_get_state(blk, &bst).code == OS_OK);
+  TEST_CHECK(bst.open && bst.media_stale);
+
+  TEST_CHECK(os_block_set_listener(blk, NULL, 0u).code == OS_OK);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(os_block_get_state(blk, &bst).code == OS_NOT_FOUND);
+
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  return 0;
+}
+
 int main(void)
 {
   int rc = 0;
@@ -3461,6 +3529,10 @@ int main(void)
   if (rc == 0)
     {
       rc = test_device_media_watch_and_automount_helpers();
+    }
+  if (rc == 0)
+    {
+      rc = test_block_get_state_and_ev_all();
     }
 
   CloseHandle(g_mock_hw.read_entered_event);

@@ -17,6 +17,7 @@ if (!File.Exists(hardwareDll))
 var hardwareRef = MetadataReference.CreateFromFile(hardwareDll);
 
 TestCValueClosednessAndContracts(hardwareRef);
+TestArchNeutralChipContracts();
 TestBoardDefinitionAndDerivedImmutability(hardwareRef);
 TestValidationContextAndResourceClaims();
 TestDtbWriterAndFdtDecoderRoundTrip();
@@ -124,6 +125,29 @@ static void TestCValueClosednessAndContracts(MetadataReference hardwareRef)
         new CField("items", new CArray(new CType("uint32_t", "<stdint.h>"), [new CInt(1, CIntKind.Size), new CInt(2, CIntKind.UIntPtr)]))
     ]);
     Assert(structVal.Fields.Count == 8, "CStruct fields mismatch.");
+}
+
+static void TestArchNeutralChipContracts()
+{
+    Assert(IChip.DeriveArchConfigSymbol("arm") == "ARCH_ARM", "DeriveArchConfigSymbol(arm) mismatch.");
+    Assert(IChip.DeriveArchConfigSymbol("risc-v") == "ARCH_RISCV", "DeriveArchConfigSymbol(risc-v) must strip hyphen.");
+    Assert(IChip.DeriveArchConfigSymbol("sim") == "ARCH_SIM", "DeriveArchConfigSymbol(sim) mismatch.");
+    Assert(IChip.DeriveArchConfigSymbol("x86_64") == "ARCH_X86_64", "DeriveArchConfigSymbol(x86_64) must preserve underscore.");
+
+    IChip defaultChip = new StubChip();
+    Assert(defaultChip.AddressBits == 32, "Default IChip.AddressBits must be 32.");
+    Assert(defaultChip.SocCompileDefinitions.Count == 0, "Default IChip.SocCompileDefinitions must be empty.");
+    Assert(defaultChip.LinkerEntrySymbol is null, "Default IChip.LinkerEntrySymbol must be null.");
+    Assert(defaultChip.LinkerFlashEndSymbol == "_eronly", "Default IChip.LinkerFlashEndSymbol must be _eronly.");
+
+    IChip rv32Chip = new SyntheticRiscv32ContractChip();
+    Assert(rv32Chip.Architecture == "risc-v" &&
+           rv32Chip.ArchConfigSymbol == "ARCH_RISCV" &&
+           rv32Chip.AddressBits == 32 &&
+           rv32Chip.SocCompileDefinitions.SequenceEqual(["ESP32P4"]) &&
+           rv32Chip.LinkerEntrySymbol == "__start" &&
+           rv32Chip.LinkerFlashEndSymbol == "_etext",
+        "Synthetic 32-bit RISC-V IChip contract properties mismatch.");
 }
 
 static void TestBoardDefinitionAndDerivedImmutability(MetadataReference hardwareRef)
@@ -451,6 +475,32 @@ sealed class StubChip : IChip
         new MemoryWindow("SRAM0", 0x20000000, 0x20000000, 0x20000, 0b11, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 32)
     ];
     public IReadOnlyList<IProviderNode> Providers { get; } = [new StubProvider("vendor_clk", "<vendor_clk.h>", ResourceKind.Clock)];
+}
+
+sealed class SyntheticRiscv32ContractChip : IChip
+{
+    public string Name => "ESP32P4";
+    public string Architecture => "risc-v";
+    public string ArchConfigSymbol => "ARCH_RISCV";
+    public int AddressBits => 32;
+    public IReadOnlyList<string> SocCompileDefinitions { get; } = ["ESP32P4"];
+    public string? LinkerEntrySymbol => "__start";
+    public string LinkerFlashEndSymbol => "_etext";
+    public IReadOnlyDictionary<string, string> Identity { get; } = new Dictionary<string, string>
+    {
+        ["chip_id"] = "esp32p4",
+        ["arch_family"] = "rv32imafc",
+        ["flash_base"] = "0x40000000",
+        ["flash_bytes"] = "16777216",
+        ["ram_base"] = "0x4ff00000",
+        ["ram_bytes"] = "786432"
+    };
+    public IReadOnlyList<MemoryWindow> MemoryWindows { get; } =
+    [
+        new MemoryWindow("FLASH", 0x40000000UL, 0x40000000UL, 16UL * 1024UL * 1024UL, 0x01UL, MemoryAccess.ReadExecute, CachePolicy.WriteThrough, 64),
+        new MemoryWindow("HP_SRAM", 0x4FF00000UL, 0x4FF00000UL, 768UL * 1024UL, 0x03UL, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 64)
+    ];
+    public IReadOnlyList<IProviderNode> Providers { get; } = [new StubProvider("esp32p4_clk", "<esp32p4_clk.h>", ResourceKind.Clock)];
 }
 
 sealed class StubClockPlan : IClockPlan

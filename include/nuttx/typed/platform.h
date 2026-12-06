@@ -79,10 +79,14 @@ typedef struct os_dtb_field_desc
   uint16_t max_count;
 } os_dtb_field_desc;
 
-#define OS_FAMILY_FLAG_SESSION_PARKED UINT8_C(1u << 0)
+#define OS_FAMILY_FLAG_SESSION_PARKED  UINT8_C(1u << 0)
+#define OS_FAMILY_FLAG_CONSOLE_CAPABLE UINT8_C(1u << 1)
+
+struct os_console_transport_ops;
 
 typedef struct os_family_entry
 {
+  const char *name;
   os_family_kind family;
   uint32_t family_config_size;
   uint32_t family_config_align;
@@ -94,6 +98,7 @@ typedef struct os_family_entry
   uint32_t dev_capacity;
   void (*reset)(void);
   void (*post_boot)(void);
+  const struct os_console_transport_ops *console_ops;
 } os_family_entry;
 
 typedef struct os_storage_pool_desc
@@ -149,6 +154,13 @@ typedef struct os_device_desc
   uint8_t *runtime;
   uintptr_t drv_priv;
 } os_device_desc;
+
+typedef struct os_device_alias
+{
+  const char *name;
+  const char *compatible;
+  bool optional;
+} os_device_alias;
 
 typedef struct os_alias_entry
 {
@@ -234,7 +246,9 @@ const os_platform_boot_desc *os_platform_current_boot_desc(void);
 uint32_t os_platform_device_count(void);
 const os_device_desc *os_platform_device_at(uint32_t index);
 const os_device_desc *os_platform_find_by_name(const char *name);
+const os_family_entry *os_platform_find_family(os_family_kind family);
 const os_device_desc *os_platform_chosen_console(void);
+const struct os_console_transport_ops *os_platform_chosen_console_ops(void);
 const char *os_platform_last_boot_error(void);
 
 os_result os_platform_resolve_alias(const char *alias_name,
@@ -244,6 +258,12 @@ os_result os_platform_resolve_alias(const char *alias_name,
 os_result os_platform_resolve_path(const char *path,
                                    os_family_kind expected_family,
                                    const os_device_desc **out_dev);
+os_result os_platform_resolve_device_alias(const os_device_alias *alias,
+                                           const char *expected_compatible,
+                                           const os_device_desc **out_dev);
+os_result os_platform_resolve_device_path(const char *path,
+                                          const char *expected_compatible,
+                                          const os_device_desc **out_dev);
 
 /* Device resource helpers */
 

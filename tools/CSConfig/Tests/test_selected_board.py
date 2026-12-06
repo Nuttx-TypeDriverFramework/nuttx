@@ -130,14 +130,16 @@ internal sealed class NativeRule : Menu
             self.assertEqual(hw_vars["NUTTX_HARDWARE_BOARD"], "lab-h723")
             self.assertEqual(hw_vars["NUTTX_HARDWARE_ARCH"], "arm")
             self.assertEqual(hw_vars["NUTTX_HARDWARE_ARCH_FAMILY"], "armv7-m")
-            self.assertEqual(hw_vars["NUTTX_HARDWARE_CMSIS_PART_DEFINE"], "STM32H723xx")
+            self.assertEqual(hw_vars["NUTTX_HARDWARE_SOC_DEFINES"], "STM32H723xx")
+            self.assertNotIn("NUTTX_HARDWARE_CMSIS_PART_DEFINE", hw_vars)
+            self.assertEqual(hw_vars["NUTTX_HARDWARE_LINKER_ENTRY_SYMBOL"], "start")
             self.assertEqual(hw_vars["NUTTX_HARDWARE_CPU_FLAGS"], "-mcpu=cortex-m7 -mthumb")
             self.assertEqual(hw_vars["NUTTX_HARDWARE_LINKER_SCRIPT"], "native/scripts/flash.ld")
             self.assertEqual(hw_vars["NUTTX_HARDWARE_BOARD_HEADER"], "")
             self.assertEqual(len(hw_vars["NUTTX_HARDWARE_FINGERPRINT"]), 64)
             self.assertEqual(
                 sorted(p.name for p in published.iterdir()),
-                ["board-dtb.hex", "board.dtb", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld", "onchip_heap_spec.json", "typed_firmware.c"],
+                ["board-dtb.hex", "board.dtb", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld", "firmware_memory.ld", "onchip_heap_spec.json", "typed_firmware.c"],
             )
 
             decoded_file = work / "decoded-dtb.json"
@@ -234,7 +236,7 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             subprocess.run(dt_export, env=env, check=True)
             self.assertEqual(
                 sorted(p.name for p in published.iterdir()),
-                ["board-dtb.hex", "board.dtb", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld",
+                ["board-dtb.hex", "board.dtb", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld", "firmware_memory.ld",
                  "lab-h723-b-dtb.hex", "lab-h723-b.dtb", "onchip_heap_spec.json", "typed_firmware.c"],
             )
             decoded_b = work / "decoded-b.json"
@@ -285,7 +287,7 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             gen = build / "generated/typed"
             self.assertEqual(
                 sorted(p.name for p in gen.iterdir()),
-                ["board-dtb.hex", "board.dtb", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld",
+                ["board-dtb.hex", "board.dtb", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld", "firmware_memory.ld",
                  "ics-stm32h723zg-b-dtb.hex", "ics-stm32h723zg-b.dtb", "onchip_heap_spec.json", "typed_firmware.c"],
             )
 
@@ -407,6 +409,7 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             self.assertTrue((ext_ws / "generated/typed/devices.h").is_file())
             self.assertTrue((ext_ws / "generated/typed/firmware_fingerprint.h").is_file())
             self.assertTrue((ext_ws / "generated/typed/firmware_layout.ld").is_file())
+            self.assertTrue((ext_ws / "generated/typed/firmware_memory.ld").is_file())
             self.assertTrue((ext_ws / "generated/typed/onchip_heap_spec.json").is_file())
             self.assertTrue((ext_ws / "include/nuttx/config.h").is_file())
             self.assertTrue((fw_build / "dtb/ics-stm32h723zg.dtb").is_file())

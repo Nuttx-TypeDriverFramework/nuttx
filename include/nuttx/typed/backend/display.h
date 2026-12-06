@@ -63,7 +63,7 @@ struct os_display_backend
 {
   const os_display_backend_ops *ops;
   os_display_info               info;
-  uint8_t                       dma_master_id; /* Private: LTDC=10u, SPI LCD=OS_DMA_MASTER_CPU(0u) */
+  uint8_t                       dma_master_id; /* Driver-private DMA master ID (OS_DMA_MASTER_CPU if CPU-driven) */
   struct os_display_dev        *owner;         /* Bound by os_display_register_device() */
 };
 

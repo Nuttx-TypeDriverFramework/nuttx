@@ -19,18 +19,27 @@ typedef struct usb_dev_event_waiter
   bool                         reset_aborted;
 } usb_dev_event_waiter;
 
+typedef struct usb_dev_drain_waiter
+{
+  struct usb_dev_drain_waiter *next;
+  os_usb_dev_listener         *target; /* NULL = wait for priv->callback_running == 0 */
+  sem_t                        sem;
+} usb_dev_drain_waiter;
+
 typedef struct usb_dev_sync_priv
 {
   spinlock_t            lock;
-  mutex_t               lifecycle_lock;
-  sem_t                 unwatch_quiesce_sem;
+  os_typed_session      session;
+  os_typed_pi_lock      lifecycle_lock;
   sem_t                 reset_quiesce_sem;
+  os_typed_reg_node     reg_node;
   os_usb_dev_listener  *watchers_head;
   usb_dev_event_waiter *waiters_head;
-  os_usb_dev_port      *next_port;
+  usb_dev_drain_waiter *drain_waiters;
   uint32_t              last_event_mask;
   uint32_t              active_waiters;
   uint32_t              watcher_count;
+  uint32_t              callback_running;
   bool                  reset_waiting;
 } usb_dev_sync_priv;
 
@@ -47,6 +56,12 @@ static inline os_result usb_dev_norm_res(os_result res)
 static inline usb_dev_sync_priv *usb_dev_priv(os_usb_dev_port *port)
 {
   return (usb_dev_sync_priv *)(uintptr_t)port->sync_storage;
+}
+
+static inline os_usb_dev_port *usb_dev_port_from_priv(usb_dev_sync_priv *priv)
+{
+  return (os_usb_dev_port *)(uintptr_t)(
+    (uintptr_t)priv - offsetof(struct os_usb_dev_port, sync_storage));
 }
 
 /* Internal helpers shared between usb_dev.c and usb_ep0.c */

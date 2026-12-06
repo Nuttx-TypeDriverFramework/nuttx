@@ -7,7 +7,6 @@ using CSConfig.Codegen;
 using CSConfig.Config;
 using CSConfig.Hardware;
 using CSConfig.NuttX.Families;
-using CSConfig.NuttX.Families.Usb;
 using CSConfig.Runtime;
 
 namespace CSConfig.NuttX;
@@ -42,6 +41,7 @@ public sealed record LoadedDerivedBoard(BoardDefinition Board, IPlatform Platfor
 internal sealed class NuttXPlatform : IPlatform
 {
     private readonly IReadOnlyList<DriverRef> usedDrivers;
+    private readonly IReadOnlyList<IDeviceNode> cyclicDevices;
     private readonly string? sourceRootDirectory;
     private readonly Dictionary<string, IProviderNode> chipProvidersBySymbol;
     private readonly List<string> chipProviderErrors = [];
@@ -105,10 +105,16 @@ internal sealed class NuttXPlatform : IPlatform
                     ctx.Error(chipSrc, "OSCFG_TOPOLOGY", "Chip.Name must not be null or empty.");
                     hasFatalError = true;
                 }
-                if (chip.Architecture is null || chip.Identity is null || chip.MemoryWindows is null || chip.Providers is null)
+                if (chip.Architecture is null || chip.Identity is null || chip.MemoryWindows is null || chip.Providers is null || chip.SocCompileDefinitions is null)
                 {
                     ctx.Error(chipSrc, "OSCFG_TOPOLOGY",
-                        $"Chip '{chip.Name ?? "<null>"}' must not have null Architecture, Identity, MemoryWindows, or Providers.");
+                        $"Chip '{chip.Name ?? "<null>"}' must not have null Architecture, Identity, MemoryWindows, Providers, or SocCompileDefinitions.");
+                    hasFatalError = true;
+                }
+                if (chip.AddressBits is not (32 or 64))
+                {
+                    ctx.Error(chipSrc, "OSCFG_TOPOLOGY",
+                        $"Chip '{chip.Name ?? "<null>"}' AddressBits must be 32 or 64, got {chip.AddressBits}.");
                     hasFatalError = true;
                 }
             }
@@ -377,20 +383,26 @@ internal sealed class NuttXPlatform : IPlatform
                 }
             }
 
-            // Immutable per-board USB composite compilation (zero mutation of shared Base.Device(...) nodes;
-            // zero-overhead pass-through when board has no USB nodes).
+            // Immutable per-board family-level compilation hooks (e.g. USB composite compilation;
+            // zero mutation of shared Base.Device(...) nodes; zero-overhead pass-through otherwise).
             if (!hasFatalError)
             {
-                int usbErrorsBefore = ctx.Errors.Count;
-                IReadOnlyList<IDeviceNode> compiledDevices = UsbCompositeCompiler.CompilePlatform(
-                    devices,
-                    ctx,
-                    effectiveSourceFile,
-                    sourceRootDirectory);
-                if (!ReferenceEquals(compiledDevices, devices))
-                    devices = compiledDevices.ToArray();
-                if (ctx.Errors.Count > usbErrorsBefore)
-                    hasFatalError = true;
+                foreach (var pkg in NuttXFamilyRegistry.All)
+                {
+                    int errorsBefore = ctx.Errors.Count;
+                    IReadOnlyList<IDeviceNode> compiledDevices = pkg.CompilePlatformDevices(
+                        devices,
+                        ctx,
+                        effectiveSourceFile,
+                        sourceRootDirectory);
+                    if (!ReferenceEquals(compiledDevices, devices))
+                        devices = compiledDevices.ToArray();
+                    if (ctx.Errors.Count > errorsBefore)
+                    {
+                        hasFatalError = true;
+                        break;
+                    }
+                }
             }
 
             // Pass 2: validate compiled Resources, Storage, HwConfig, and FamilyConfig.
@@ -511,7 +523,7 @@ internal sealed class NuttXPlatform : IPlatform
         Chosen = chosen;
         MemoryWindows = BuildMergedMemoryWindows(chip, externalMemoryWindows, externalMemoryWindowErrors);
 
-        Devices = EmitterHelpers.OrderDevicesForDtb(rawDevices).ToArray();
+        Devices = EmitterHelpers.OrderDevicesForDtb(rawDevices, out cyclicDevices).ToArray();
 
         chipProvidersBySymbol = new Dictionary<string, IProviderNode>(StringComparer.Ordinal);
         foreach (var p in Chip.Providers)
@@ -673,26 +685,24 @@ internal sealed class NuttXPlatform : IPlatform
                     localCtx.Error(devSrc, "OSCFG_TOPOLOGY",
                         $"Device '{d.Name}' references parent '{parent.Name}' which is not present on board '{BoardName}'.");
                 }
-                else
+                else if ((int)d.Level < (int)parent.Level)
                 {
-                    if ((int)d.Level < (int)parent.Level)
-                    {
-                        localCtx.Error(devSrc, "OSCFG_TOPOLOGY",
-                            $"Device '{d.Name}' InitLevel '{d.Level}' cannot precede parent '{parent.Name}' InitLevel '{parent.Level}'.");
-                    }
+                    localCtx.Error(devSrc, "OSCFG_TOPOLOGY",
+                        $"Device '{d.Name}' InitLevel '{d.Level}' cannot precede parent '{parent.Name}' InitLevel '{parent.Level}'.");
+                }
+            }
 
-                    var visited = new HashSet<IDeviceNode>(ReferenceEqualityComparer.Instance) { d };
-                    IDeviceNode? cur = parent;
-                    while (cur != null)
-                    {
-                        if (!visited.Add(cur))
-                        {
-                            localCtx.Error(devSrc, "OSCFG_TOPOLOGY",
-                                $"Cyclic parent relationship detected at device '{d.Name}'.");
-                            break;
-                        }
-                        cur = cur.Parent;
-                    }
+            foreach (var refDev in PlatformDtbWriter.CollectReferencedDevices(d))
+            {
+                if (!validSet.Contains(refDev))
+                {
+                    localCtx.Error(devSrc, "OSCFG_TOPOLOGY",
+                        $"Device '{d.Name}' CRefNode references unknown device '{refDev.Name}' on board '{BoardName}'.");
+                }
+                else if ((int)d.Level < (int)refDev.Level)
+                {
+                    localCtx.Error(devSrc, "OSCFG_TOPOLOGY",
+                        $"Device '{d.Name}' InitLevel '{d.Level}' cannot precede referenced device '{refDev.Name}' InitLevel '{refDev.Level}'.");
                 }
             }
 
@@ -756,6 +766,14 @@ internal sealed class NuttXPlatform : IPlatform
             }
         }
 
+        if (cyclicDevices.Count > 0)
+        {
+            SourceRef cycleSrc = NormalizeDeviceSource(cyclicDevices[0]);
+            string cycleNames = string.Join(", ", cyclicDevices.Select(d => d.Name).OrderBy(n => n, StringComparer.Ordinal));
+            localCtx.Error(cycleSrc, "OSCFG_TOPOLOGY",
+                $"Cyclic device dependency detected involving: {cycleNames}.");
+        }
+
         try
         {
             Chip.CompileBoardDevices(this, localCtx);
@@ -773,7 +791,7 @@ internal sealed class NuttXPlatform : IPlatform
         {
             SourceRef normSrc = NormalizeSource(diag.Source);
             string cleanDesc = EmitterHelpers.StripOscfgPrefix(diag.Description);
-            string cat = EmitterHelpers.MapLegacyCategory(diag.Category, cleanDesc);
+            string cat = EmitterHelpers.NormalizeDiagnosticCategory(diag.Category);
             if (diag.Severity == DiagnosticSeverity.Error)
                 ctx.Error(normSrc, cat, cleanDesc);
             else
@@ -816,10 +834,13 @@ internal sealed class NuttXPlatform : IPlatform
                 ctx.Error(aliasSource, "OSCFG_TOPOLOGY",
                     $"Alias '{alias}' points to missing device '{target}' on board '{BoardName}'.");
             }
-            else if (NoneFamily.IsNoneFamily(aliasTargetDev.Family))
+            else if (!aliasTargetDev.SupportsAlias)
             {
-                ctx.Error(aliasSource, "OSCFG_TOPOLOGY",
-                    $"Alias '{alias}' cannot bind to device '{target}' with family '{NoneFamily.Ref.Name}' (OS_FAMILY_NONE).");
+                string famNote = NoneFamily.IsNoneFamily(aliasTargetDev.Family)
+                    ? $"family '{NoneFamily.Ref.Name}' (OS_FAMILY_NONE, SupportsAlias=false)"
+                    : $"family '{aliasTargetDev.Family.Name}' (SupportsAlias=false)";
+                ctx.Error(aliasSource, "OSCFG_ALIAS",
+                    $"Alias '{alias}' cannot bind to device '{target}' with {famNote}.");
             }
         }
 
@@ -831,10 +852,12 @@ internal sealed class NuttXPlatform : IPlatform
                 ctx.Error(chosenSource, "OSCFG_TOPOLOGY",
                     $"Chosen console device '{Chosen.Console}' was not found on board '{BoardName}'.");
             }
-            else if (!string.Equals(consoleDev.Family.Name, UartFamily.Ref.Name, StringComparison.OrdinalIgnoreCase))
+            else if (!NuttXFamilyRegistry.TryGetPackage(consoleDev.Family, out var consolePkg) ||
+                     !consolePkg.SupportsConsole ||
+                     string.IsNullOrWhiteSpace(consolePkg.ConsoleOpsSymbol))
             {
                 ctx.Error(chosenSource, "OSCFG_TOPOLOGY",
-                    $"Chosen console device '{Chosen.Console}' on board '{BoardName}' has family '{consoleDev.Family.Name}', expected '{UartFamily.Ref.Name}'.");
+                    $"Chosen console device '{Chosen.Console}' on board '{BoardName}' has family '{consoleDev.Family.Name}', which does not support /dev/console transport.");
             }
         }
 
@@ -912,8 +935,17 @@ internal sealed class NuttXPlatform : IPlatform
                 }
                 else if (NoneFamily.IsNoneFamily(optFamily))
                 {
-                    ctx.Error(optSrc, "OSCFG_TOPOLOGY",
-                        $"Optional alias '{optAlias}' cannot use family '{NoneFamily.Ref.Name}' (OS_FAMILY_NONE).");
+                    bool backedByAliasableMainDev =
+                        Aliases.TryGetValue(optAlias, out var mainOptTarget) &&
+                        !string.IsNullOrWhiteSpace(mainOptTarget) &&
+                        byName.TryGetValue(mainOptTarget, out var mainOptDev) &&
+                        NoneFamily.IsNoneFamily(mainOptDev.Family) &&
+                        mainOptDev.SupportsAlias;
+                    if (!backedByAliasableMainDev)
+                    {
+                        ctx.Error(optSrc, "OSCFG_ALIAS",
+                            $"Optional alias '{optAlias}' cannot use family '{NoneFamily.Ref.Name}' (OS_FAMILY_NONE) without a main-board alias targeting a SupportsAlias=true device.");
+                    }
                 }
                 else if (!EmitterHelpers.IsSupportedFamilyName(optFamily.Name))
                 {
@@ -1124,7 +1156,7 @@ internal sealed class NuttXPlatform : IPlatform
         if (externalMemoryWindows.Length == 0)
             return chip.MemoryWindows;
 
-        bool is32Bit = chip.Architecture.Equals("arm", StringComparison.OrdinalIgnoreCase);
+        bool is32Bit = chip.AddressBits == 32;
         ulong maxAddr = is32Bit ? uint.MaxValue : ulong.MaxValue;
         var merged = new List<MemoryWindow>(chip.MemoryWindows.Count + externalMemoryWindows.Length);
         merged.AddRange(chip.MemoryWindows);
@@ -1232,10 +1264,6 @@ public sealed class HardwareProfile
     public IReadOnlyList<LoadedDerivedBoard> DerivedBoards { get; }
     public IReadOnlyDictionary<string, IReadOnlyDictionary<string, uint>> FamilyCapacities { get; }
     public IReadOnlyDictionary<string, uint> DriverCapacities { get; }
-    public IReadOnlyDictionary<string, uint> UartCapacity => GetFamilyCapacity(UartFamily.Ref);
-    public IReadOnlyDictionary<string, uint> SpiCapacity => GetFamilyCapacity(SpiFamily.Ref);
-    public IReadOnlyDictionary<string, uint> MtdCapacity => GetFamilyCapacity(MtdFamily.Ref);
-    public IReadOnlyDictionary<string, uint> BlockCapacity => GetFamilyCapacity(BlockFamily.Ref);
     public string BoardId { get; }
     public string? LinkerScript { get; }
     public string? BoardHeaderFile { get; }
@@ -1246,6 +1274,8 @@ public sealed class HardwareProfile
     public IReadOnlyList<ValidationDiagnostic> Warnings { get; }
 
     public bool RequiresDma => ConfigRequirements.Any(r => r.Symbol == "OS_DMA" && r.Required);
+    public string ArchKconfigSymbol => MainPlatform.Chip.ArchConfigSymbol;
+    public int AddressBits => MainPlatform.Chip.AddressBits;
     public string ArchFamily => IdentityValue("arch_family");
     public string ChipId => IdentityValue("chip_id");
     public string Part => IdentityValue("part", MainPlatform.Chip.Name);
@@ -1254,7 +1284,9 @@ public sealed class HardwareProfile
     public string Cpu => IdentityValue("core");
     public string Isa => IdentityValue("isa");
     public string CpuFlags => IdentityValue("cpu_flags");
-    public string CmsisPartDefine => IdentityValue("cmsis_part_define");
+    public IReadOnlyList<string> SocCompileDefinitions => MainPlatform.Chip.SocCompileDefinitions;
+    public string? LinkerEntrySymbol => MainPlatform.Chip.LinkerEntrySymbol;
+    public string LinkerFlashEndSymbol => MainPlatform.Chip.LinkerFlashEndSymbol;
     public uint FlashBytes => uint.TryParse(IdentityValue("flash_bytes"), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint fb) ? fb : 0u;
 
     public IReadOnlyDictionary<string, uint> GetFamilyCapacity(FamilyRef family)
@@ -1730,22 +1762,40 @@ public sealed class HardwareProfile
                     }
 
                     if (mainDevicesByName.TryGetValue(mainTarget, out var mainDev) &&
-                        dDevicesByName.TryGetValue(dTarget, out var dDev) &&
-                        dDev.Family != mainDev.Family)
+                        dDevicesByName.TryGetValue(dTarget, out var dDev))
                     {
-                        ctx.Error(dAliasSrc, "OSCFG_CONFIG_MISSING",
-                            $"Derived board '{dPlatform.BoardName}' alias '{reqAlias}' maps to '{dTarget}' ({dDev.Family.Name}), expected family '{mainDev.Family.Name}'.");
+                        if (dDev.Family != mainDev.Family)
+                        {
+                            ctx.Error(dAliasSrc, "OSCFG_CONFIG_MISSING",
+                                $"Derived board '{dPlatform.BoardName}' alias '{reqAlias}' maps to '{dTarget}' ({dDev.Family.Name}), expected family '{mainDev.Family.Name}'.");
+                        }
+                        else if (NoneFamily.IsNoneFamily(mainDev.Family) &&
+                                 !string.Equals(dDev.Driver.Compatible, mainDev.Driver.Compatible, StringComparison.Ordinal))
+                        {
+                            ctx.Error(dAliasSrc, "OSCFG_ALIAS",
+                                $"Derived board '{dPlatform.BoardName}' alias '{reqAlias}' maps to '{dTarget}' (compatible '{dDev.Driver.Compatible}'), expected compatible '{mainDev.Driver.Compatible}'.");
+                        }
                     }
                 }
 
                 foreach (var (optAlias, optFamily) in mainPlatform.Firmware.OptionalAliases)
                 {
                     if (dPlatform.Aliases.TryGetValue(optAlias, out var dTarget) &&
-                        dDevicesByName.TryGetValue(dTarget, out var dDev) &&
-                        dDev.Family != optFamily)
+                        dDevicesByName.TryGetValue(dTarget, out var dDev))
                     {
-                        ctx.Error(dAliasSrc, "OSCFG_CONFIG_MISSING",
-                            $"Derived board '{dPlatform.BoardName}' optional alias '{optAlias}' maps to '{dTarget}' ({dDev.Family.Name}), expected family '{optFamily.Name}'.");
+                        if (dDev.Family != optFamily)
+                        {
+                            ctx.Error(dAliasSrc, "OSCFG_CONFIG_MISSING",
+                                $"Derived board '{dPlatform.BoardName}' optional alias '{optAlias}' maps to '{dTarget}' ({dDev.Family.Name}), expected family '{optFamily.Name}'.");
+                        }
+                        else if (NoneFamily.IsNoneFamily(optFamily) &&
+                                 mainPlatform.Aliases.TryGetValue(optAlias, out var mainOptTarget) &&
+                                 mainDevicesByName.TryGetValue(mainOptTarget, out var mainOptDev) &&
+                                 !string.Equals(dDev.Driver.Compatible, mainOptDev.Driver.Compatible, StringComparison.Ordinal))
+                        {
+                            ctx.Error(dAliasSrc, "OSCFG_ALIAS",
+                                $"Derived board '{dPlatform.BoardName}' optional alias '{optAlias}' maps to '{dTarget}' (compatible '{dDev.Driver.Compatible}'), expected compatible '{mainOptDev.Driver.Compatible}'.");
+                        }
                     }
                 }
 
@@ -1912,7 +1962,7 @@ public sealed class HardwareProfile
 
         bool isDerived = !ReferenceEquals(boardPlatform, mainPlatform);
 
-        foreach (var dev in EmitterHelpers.OrderDevicesForDtb(boardPlatform.Devices))
+        foreach (var dev in EmitterHelpers.OrderDevicesForDtb(boardPlatform.Devices, out _))
         {
             SourceRef devSrc = boardPlatform.NormalizeSource(dev.Source);
             string devFamilyName = dev.Family?.Name ?? string.Empty;
@@ -1942,12 +1992,7 @@ public sealed class HardwareProfile
                 string? reqDomain = hasDomain ? st.MemoryDomain!.Trim() : null;
                 if (boardPlatform.MemoryWindows.Count > 0)
                 {
-                    bool validatedByBase = dev switch
-                    {
-                        Families.UartNodeBase uart => ReferenceEquals(st, uart.PrimaryValidatedStorage),
-                        Families.BlockNodeBase blk => ReferenceEquals(st, blk.PrimaryValidatedStorage),
-                        _ => false
-                    };
+                    bool validatedByBase = dev is IValidatedStorageNode validatedNode && validatedNode.IsStorageValidated(st);
                     var defaultRamWin = EmitterHelpers.ResolveDefaultRamWindow(boardPlatform.Chip, boardPlatform.MemoryWindows);
                     if (hasDomain)
                     {
@@ -2409,7 +2454,7 @@ public sealed class HardwareProfile
         else
         {
             string arch = platform.Chip.Architecture;
-            string archUpper = arch.ToUpperInvariant();
+            string archSym = platform.Chip.ArchConfigSymbol;
             string boardSym = "ARCH_BOARD_" + platform.BoardName.ToUpperInvariant().Replace('-', '_');
             uint cpuHz = (uint)Math.Min(uint.MaxValue, platform.Clock.SystemClockHz);
             uint cpuKhz = Math.Max(1u, cpuHz / 1000u);
@@ -2418,7 +2463,7 @@ public sealed class HardwareProfile
             list =
             [
                 new("ARCH", NuttXSymbolType.String, arch, "board.cs"),
-                new("ARCH_" + archUpper, NuttXSymbolType.Bool, "y", "board.cs"),
+                new(archSym, NuttXSymbolType.Bool, "y", "board.cs"),
                 new("ARCH_BOARD", NuttXSymbolType.String, platform.BoardName, "board.cs"),
                 new(boardSym, NuttXSymbolType.Bool, "y", "board.cs"),
                 new("ARCH_CPUINFO_FREQ_KHZ", NuttXSymbolType.Int, cpuKhz.ToString(CultureInfo.InvariantCulture), "board.cs"),
@@ -2536,8 +2581,10 @@ public static class BoardProfiles
     private const string BoardSummarySource = "nuttx/tools/CSConfig/Hosts/NuttX/BoardProfiles.cs";
     private const string HardwareSymbolsSource = "nuttx/tools/CSConfig/Hosts/NuttX/DeviceTreeSymbols.cs";
 
-    public static IReadOnlyList<(string Symbol, string LogicalSource)> DiscoverPromptlessDriverSymbols(string? repoRoot) =>
-        NuttXSidecarProvider.DiscoverPromptlessDriverSymbols(repoRoot);
+    public static IReadOnlyList<(string Symbol, string LogicalSource)> DiscoverPromptlessDriverSymbols(
+        string? repoRoot,
+        IEnumerable<(string LogicalPrefix, string DirectoryPath)>? selectedModuleRoots = null) =>
+        NuttXSidecarProvider.DiscoverPromptlessDriverSymbols(repoRoot, selectedModuleRoots);
 
     public static ConvertedConfig LoadBoard(
         string sourceRoot,

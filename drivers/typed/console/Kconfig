@@ -1,9 +1,9 @@
 config OS_CONSOLE
-	bool "Typed UART /dev/console adapter"
-	depends on OS_UART && DEV_CONSOLE
+	bool "Typed /dev/console transport adapter"
+	depends on TYPED_DRIVER_FRAMEWORK && DEV_CONSOLE
 	default y
 	help
-	  Bind /dev/console to the chosen typed UART device.
+	  Bind /dev/console to the chosen console-capable typed device (e.g. UART or USB CDC-ACM).
 
 config OS_CONSOLE_MAX_POLLWAITERS
 	int "Maximum concurrent /dev/console poll waiters"

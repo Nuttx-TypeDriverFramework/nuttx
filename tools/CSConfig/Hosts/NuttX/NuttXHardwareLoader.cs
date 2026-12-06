@@ -49,7 +49,9 @@ public sealed class NuttXHardwareLoader : IHardwareLoader
             request.SocManifestPath,
             selectedProject,
             request.ExtraModuleManifestPaths);
-        return new NuttXLoadedHardware(profile, request.ConfigName);
+        var selectedModuleRoots = BuildSelectedModuleRoots(request);
+        var promptless = NuttXSidecarProvider.DiscoverPromptlessDriverSymbols(null, selectedModuleRoots);
+        return new NuttXLoadedHardware(profile, request.ConfigName, promptless);
     }
 
     public ILoadedHardware? LoadFromWorkspace(IWorkspaceSession session)
@@ -58,10 +60,64 @@ public sealed class NuttXHardwareLoader : IHardwareLoader
         if (session is not ConfigWorkspace ws)
             throw new ArgumentException("Expected a NuttX ConfigWorkspace session.", nameof(session));
         var profile = ws.LoadBoardProfileInProcess();
-        return profile == null ? null : new NuttXLoadedHardware(profile, ws.Profile);
+        return profile == null
+            ? null
+            : new NuttXLoadedHardware(
+                profile,
+                ws.Profile,
+                NuttXSidecarProvider.DiscoverPromptlessDriverSymbols(null, ws.GetModuleSidecarRoots()));
     }
 
-    internal static HardwareFactsModel CreateFacts(
+    private static IReadOnlyList<(string LogicalPrefix, string DirectoryPath)> BuildSelectedModuleRoots(
+        HardwareLoadRequest request)
+    {
+        var roots = new List<(string LogicalPrefix, string DirectoryPath)>();
+        string typedDir = Path.Combine(NuttXSidecarProvider.DefaultRepoRoot, "nuttx", "drivers", "typed");
+        if (Directory.Exists(typedDir))
+            roots.Add(("nuttx/drivers/typed", typedDir));
+
+        var seenDirs = new HashSet<string>(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+        void AddManifest(string? manifestPath)
+        {
+            if (string.IsNullOrWhiteSpace(manifestPath))
+                return;
+            string full = Path.GetFullPath(manifestPath);
+            string? dir = Path.GetDirectoryName(full);
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir) || !seenDirs.Add(dir))
+                return;
+            string prefix = "modules/" + Path.GetFileName(dir);
+            if (File.Exists(full))
+            {
+                try
+                {
+                    using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(full));
+                    if (doc.RootElement.TryGetProperty("id", out var idProp) &&
+                        idProp.ValueKind == System.Text.Json.JsonValueKind.String &&
+                        idProp.GetString() is { Length: > 0 } modId)
+                    {
+                        prefix = "modules/" + modId;
+                    }
+                }
+                catch
+                {
+                }
+            }
+            roots.Add((prefix, dir));
+        }
+
+        AddManifest(request.SocManifestPath);
+        AddManifest(request.BoardManifestPath);
+        if (request.ExtraModuleManifestPaths != null)
+        {
+            foreach (string extra in request.ExtraModuleManifestPaths)
+                AddManifest(extra);
+        }
+        return roots;
+    }
+
+    public static HardwareFactsModel CreateFacts(
         HardwareProfile profile,
         IReadOnlyList<(string Symbol, string LogicalSource)>? promptlessDriverSymbols = null)
     {
@@ -107,6 +163,7 @@ public sealed class NuttXHardwareLoader : IHardwareLoader
             if (source.StartsWith("nuttx/arch/", StringComparison.Ordinal) &&
                 source != "nuttx/arch/CSConfig.cs" &&
                 source != $"nuttx/arch/{arch}/CSConfig.cs" &&
+                !source.StartsWith($"nuttx/arch/{arch}/src/common/", StringComparison.Ordinal) &&
                 (archFamily.Length == 0 ||
                  !source.StartsWith($"nuttx/arch/{arch}/src/{archFamily}/", StringComparison.Ordinal)))
                 return false;

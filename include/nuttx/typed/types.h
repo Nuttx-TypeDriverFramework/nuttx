@@ -126,8 +126,7 @@ typedef struct os_deadline
 
 #define OS_DEADLINE_INFINITE  ((os_deadline){ UINT64_MAX })
 #define OS_DEADLINE_IMMEDIATE ((os_deadline){ 0u })
-#define OS_DEADLINE_MS(ms) \
-  ((os_deadline){ os_typed_now_ns() + (uint64_t)(ms) * UINT64_C(1000000) })
+#define OS_DEADLINE_MS(ms)    os_typed_deadline_after_ms((uint32_t)(ms))
 
 /* Type-checked intrusive container recovery without GNU typeof */
 
@@ -136,6 +135,7 @@ typedef struct os_deadline
 
 uint64_t os_typed_now_ns(void);
 void os_typed_sleep_us(uint32_t us);
+os_deadline os_deadline_after_ms(uint32_t ms);
 
 static inline os_deadline os_typed_deadline_after_ms(uint32_t ms)
 {

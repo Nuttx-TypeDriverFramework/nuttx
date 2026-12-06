@@ -62,6 +62,12 @@ public sealed class I2cFamily : IFamilyPackage
 
     public string? FingerprintCapTag => "i2c_cap";
 
+    public bool IsSessionParked => true;
+
+    public string? ResetFunction => "os_i2c_family_reset";
+
+    public int TeardownOrder => 22;
+
     public string? DescribeDevice(IDeviceNode node) =>
         node is I2cBusNodeBase i2c
             ? string.Create(CultureInfo.InvariantCulture, $"{i2c.SpeedHz / 1_000.0:0.##} kHz, {i2c.Transport}")

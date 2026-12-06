@@ -59,6 +59,8 @@ typedef enum os_gpio_edge
   OS_GPIO_EDGE_BOTH       = (1u << 0) | (1u << 1)
 } os_gpio_edge;
 
+#define OS_GPIO_EV_ALL (OS_GPIO_EDGE_ACTIVATE | OS_GPIO_EDGE_DEACTIVATE)
+
 typedef enum os_gpio_caps
 {
   OS_GPIO_CAP_NONE   = 0u,

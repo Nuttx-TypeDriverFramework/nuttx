@@ -72,6 +72,10 @@ public sealed class PwmFamily : IFamilyPackage
 
     public string? FingerprintCapTag => "pwm_cap";
 
+    public string? ResetFunction => "os_pwm_family_reset";
+
+    public int TeardownOrder => 15;
+
     public static ulong FreqHz(uint hz)
     {
         if (hz == 0u)

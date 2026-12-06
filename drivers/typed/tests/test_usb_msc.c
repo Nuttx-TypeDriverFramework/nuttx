@@ -5,6 +5,7 @@
 #include <Windows.h>
 
 #include <drivers/typed/core/internal.h>
+#include <nuttx/irq.h>
 #include <nuttx/typed/backend/block.h>
 #include <nuttx/typed/backend/block_storage.h>
 #include <nuttx/typed/backend/usb_dev.h>
@@ -1022,6 +1023,7 @@ static const os_driver_entry k_drv_tbl[] =
 static const os_family_entry k_fam_tbl[] =
 {
   {
+    .name = "block",
     .family = OS_FAMILY_BLOCK,
     .family_config_size = (uint32_t)sizeof(os_block_family_config_t),
     .family_config_align = (uint32_t)_Alignof(os_block_family_config_t),
@@ -1035,6 +1037,7 @@ static const os_family_entry k_fam_tbl[] =
     .reset = os_block_family_reset
   },
   {
+    .name = "usb_dev",
     .family = OS_FAMILY_USB_DEV,
     .family_config_size = (uint32_t)sizeof(os_usb_dev_family_config_t),
     .family_config_align = (uint32_t)_Alignof(os_usb_dev_family_config_t),
@@ -1048,6 +1051,7 @@ static const os_family_entry k_fam_tbl[] =
     .reset = os_usb_dev_family_reset
   },
   {
+    .name = "usb_msc",
     .family = OS_FAMILY_USB_MSC,
     .family_config_size = (uint32_t)sizeof(os_usb_msc_family_config_t),
     .family_config_align = (uint32_t)_Alignof(os_usb_msc_family_config_t),
@@ -2014,7 +2018,7 @@ static int run_scsi_suite_for_speed(os_usb_speed speed, bool hs_capable)
   }
 
   TEST_CHECK(os_usb_msc_close(msc, OS_DEADLINE_MS(500u)).code == OS_OK);
-  TEST_CHECK(os_usb_dev_close(udev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
   os_platform_reset();
   return 0;
 }
@@ -2210,7 +2214,7 @@ static int test_hotswap_1g_to_2g_and_eject_events(void)
     TEST_CHECK(w.res.code == OS_CANCELLED);
   }
 
-  TEST_CHECK(os_usb_dev_close(udev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
   os_platform_reset();
   return 0;
 }
@@ -2319,7 +2323,7 @@ static int test_bot_13_cases_and_reset_recovery(void)
   }
 
   TEST_CHECK(os_usb_msc_close(msc, OS_DEADLINE_MS(500u)).code == OS_OK);
-  TEST_CHECK(os_usb_dev_close(udev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
   os_platform_reset();
   return 0;
 }
@@ -2662,7 +2666,6 @@ static int test_idle_empty_slot_full_bot_and_scsi(void)
   bool out_st = false;
 
   TEST_CHECK(boot_and_enumerate_closed(OS_USB_SPEED_HIGH, true, 512u, &udev));
-  TEST_CHECK(!g_usb_msc_inst.port.open);
 
   /* 1) INQUIRY with 16-bit alloc_len=256 (cdb[3]=0x01, cdb[4]=0x00) [P2-2] */
   {
@@ -2827,7 +2830,7 @@ static int test_idle_empty_slot_full_bot_and_scsi(void)
     TEST_CHECK(!in_st && csw_st == OS_USB_MSC_CSW_STATUS_PASSED && in_len == 36u);
   }
 
-  TEST_CHECK(os_usb_dev_close(udev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
   os_platform_reset();
   return 0;
 }
@@ -2874,7 +2877,6 @@ static int test_idle_100_turs_open_handoff_and_report_luns(void)
 
     open_res = os_usb_msc_open(&k_msc, &msc);
     TEST_CHECK(open_res.code == OS_BUSY && msc.v == 0u);
-    TEST_CHECK(!g_usb_msc_inst.port.open);
 
     udc_set_tx_hold(false);
     TEST_CHECK(udc_wait_in_capture_len(OS_USB_MSC_CSW_LEN, 1000u));
@@ -2927,7 +2929,7 @@ static int test_idle_100_turs_open_handoff_and_report_luns(void)
   }
 
   TEST_CHECK(os_usb_msc_close(msc, OS_DEADLINE_MS(500u)).code == OS_OK);
-  TEST_CHECK(os_usb_dev_close(udev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
   os_platform_reset();
   return 0;
 }
@@ -2975,7 +2977,10 @@ static int test_close_tail_cbw_flush_and_midstage_need_reset(void)
     TEST_CHECK(g_usb_msc_inst.port.cbw_ready);
 
     TEST_CHECK(os_usb_msc_close(msc, OS_DEADLINE_MS(1000u)).code == OS_OK);
-    TEST_CHECK(!g_usb_msc_inst.port.open && !g_usb_msc_inst.port.closing);
+    {
+      os_usb_msc_state closed_st;
+      TEST_CHECK(os_usb_msc_get_state(msc, &closed_st).code == OS_NOT_FOUND);
+    }
 
     TEST_CHECK(udc_wait_in_capture_len(36u + OS_USB_MSC_CSW_LEN, 1000u));
     TEST_CHECK(udc_wait_out_armed(1000u));
@@ -3072,7 +3077,7 @@ static int test_close_tail_cbw_flush_and_midstage_need_reset(void)
     TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && in_len == 36u);
   }
 
-  TEST_CHECK(os_usb_dev_close(udev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
   os_platform_reset();
   return 0;
 }
@@ -3213,7 +3218,7 @@ static int test_pingpong_read10_24_sectors(void)
   }
 
   TEST_CHECK(os_usb_msc_close(msc, OS_DEADLINE_MS(500u)).code == OS_OK);
-  TEST_CHECK(os_usb_dev_close(udev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
   os_platform_reset();
   return 0;
 }
@@ -3352,7 +3357,7 @@ static int test_pingpong_write10_24_and_13_sectors(void)
   }
 
   TEST_CHECK(os_usb_msc_close(msc, OS_DEADLINE_MS(500u)).code == OS_OK);
-  TEST_CHECK(os_usb_dev_close(udev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
   os_platform_reset();
   return 0;
 }
@@ -3705,7 +3710,7 @@ static int test_pingpong_media_pull_and_abort_safety(void)
   }
 
   TEST_CHECK(os_usb_msc_close(msc, OS_DEADLINE_MS(500u)).code == OS_OK);
-  TEST_CHECK(os_usb_dev_close(udev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
   os_platform_reset();
   return 0;
 }
@@ -4309,7 +4314,161 @@ static int test_pingpong_regression_p1_p2(void)
   }
 
   TEST_CHECK(os_usb_msc_close(msc, OS_DEADLINE_MS(500u)).code == OS_OK);
-  TEST_CHECK(os_usb_dev_close(udev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+static int test_msc_open_device_contract(void)
+{
+  os_usb_dev udev = OS_USB_DEV_INVALID;
+  os_usb_msc msc = OS_USB_MSC_INVALID;
+  os_usb_msc msc2 = OS_USB_MSC_INVALID;
+  const os_device_desc *msc_dev = NULL;
+  const os_device_desc *usb_dev = NULL;
+  os_device_desc bad_dev;
+  uint32_t i;
+
+  TEST_CHECK(boot_and_enumerate_closed(OS_USB_SPEED_FULL, false, 64u, &udev));
+
+  for (i = 0u; i < 3u; i++)
+    {
+      if (g_devs[i].family == OS_FAMILY_USB_MSC)
+        {
+          msc_dev = &g_devs[i];
+        }
+      else if (g_devs[i].family == OS_FAMILY_USB_DEV)
+        {
+          usb_dev = &g_devs[i];
+        }
+    }
+  TEST_CHECK(msc_dev != NULL && usb_dev != NULL);
+
+  TEST_CHECK(os_usb_msc_open_device(NULL, &msc).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_usb_msc_open_device(msc_dev, NULL).code ==
+             OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_usb_msc_open_device(usb_dev, &msc).code == OS_TYPE_MISMATCH);
+
+  memset(&bad_dev, 0, sizeof(bad_dev));
+  bad_dev.family = OS_FAMILY_USB_MSC;
+  bad_dev.state = OS_DEVICE_STATE_FAILED;
+  TEST_CHECK(os_usb_msc_open_device(&bad_dev, &msc).code == OS_UNAVAILABLE);
+
+  g_host_in_isr = true;
+  TEST_CHECK(os_usb_msc_open_device(msc_dev, &msc).code == OS_INVALID_CONTEXT);
+  g_host_in_isr = false;
+
+  TEST_CHECK(os_usb_msc_open_device(msc_dev, &msc).code == OS_OK);
+  TEST_CHECK(os_usb_msc_open_device(msc_dev, &msc2).code == OS_BUSY);
+  TEST_CHECK(os_usb_msc_close(msc, OS_DEADLINE_MS(500u)).code == OS_OK);
+  TEST_CHECK(os_usb_msc_open_device(msc_dev, &msc2).code == OS_OK);
+  TEST_CHECK(msc2.v != msc.v);
+  TEST_CHECK(os_usb_msc_close(msc2, OS_DEADLINE_MS(500u)).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+typedef struct msc_block_cb_ctx
+{
+  os_usb_msc_listener base;
+  HANDLE              entered_ev;
+  HANDLE              release_ev;
+  volatile LONG       calls;
+} msc_block_cb_ctx;
+
+static void msc_blocking_cb(os_usb_msc_listener *self, uint32_t events)
+{
+  msc_block_cb_ctx *ctx = OS_CONTAINER_OF(self, msc_block_cb_ctx, base);
+  (void)events;
+  InterlockedIncrement(&ctx->calls);
+  SetEvent(ctx->entered_ev);
+  (void)WaitForSingleObject(ctx->release_ev, 5000u);
+}
+
+static DWORD WINAPI fire_msc_reset_thread(LPVOID arg)
+{
+  (void)arg;
+  os_usb_udc_on_reset(g_udc.port, OS_USB_SPEED_HIGH);
+  return 0u;
+}
+
+static DWORD WINAPI msc_delayed_set_ev_thread(LPVOID arg)
+{
+  HANDLE ev = (HANDLE)arg;
+  Sleep(25u);
+  SetEvent(ev);
+  return 0u;
+}
+
+static int test_msc_get_info_and_session_close_quiesce(void)
+{
+  static const os_usb_msc_alias k_msc = { "usb_reader", false };
+  os_usb_dev udev = OS_USB_DEV_INVALID;
+  os_usb_msc msc = OS_USB_MSC_INVALID;
+  os_usb_msc msc2 = OS_USB_MSC_INVALID;
+  os_usb_msc_info info;
+  os_usb_msc_state st;
+  msc_block_cb_ctx bctx;
+  HANDLE ev_th;
+  HANDLE rel_th;
+
+  TEST_CHECK(boot_and_enumerate(OS_USB_SPEED_HIGH, true, 512u, &udev, &msc));
+
+  /* 1. os_usb_msc_get_info valid + negative + ISR-safe checks */
+  TEST_CHECK(os_usb_msc_get_info(msc, NULL).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_usb_msc_get_info(OS_USB_MSC_INVALID, &info).code ==
+             OS_NOT_FOUND);
+  memset(&info, 0, sizeof(info));
+  TEST_CHECK(os_usb_msc_get_info(msc, &info).code == OS_OK);
+  TEST_CHECK(info.io_buf_bytes == sizeof(g_msc_io_buf) &&
+             info.bot_buf_bytes == sizeof(g_msc_cbw_buf) &&
+             info.max_packet_size == 512u &&
+             info.interface_number == 0u &&
+             info.in_ep == MSC_EP_IN_ADDR &&
+             info.out_ep == MSC_EP_OUT_ADDR &&
+             info.lun_count == 1u &&
+             strcmp(info.vendor, "ICS     ") == 0 &&
+             strcmp(info.product, "SD Card Reader  ") == 0 &&
+             strcmp(info.revision, "1.00") == 0);
+  g_host_in_isr = true;
+  TEST_CHECK(os_usb_msc_get_info(msc, &info).code == OS_OK);
+  g_host_in_isr = false;
+
+  /* 2. Pattern A timed close timeout/rollback & active-callback quiesce */
+  memset(&bctx, 0, sizeof(bctx));
+  bctx.base.on_event = msc_blocking_cb;
+  bctx.entered_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  bctx.release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(bctx.entered_ev != NULL && bctx.release_ev != NULL);
+  TEST_CHECK(os_usb_msc_set_listener(msc, &bctx.base,
+                                     OS_USB_MSC_EV_DISCONNECTED).code == OS_OK);
+
+  ev_th = CreateThread(NULL, 0, fire_msc_reset_thread, NULL, 0, NULL);
+  TEST_CHECK(ev_th != NULL);
+  TEST_CHECK(WaitForSingleObject(bctx.entered_ev, 2000u) == WAIT_OBJECT_0);
+
+  TEST_CHECK(os_usb_msc_close(msc, OS_DEADLINE_IMMEDIATE).code == OS_TIMEOUT);
+  TEST_CHECK(os_usb_msc_close(msc, OS_DEADLINE_MS(25u)).code == OS_TIMEOUT);
+  /* Closing rolled back cleanly -> handle remains valid */
+  TEST_CHECK(os_usb_msc_get_state(msc, &st).code == OS_OK);
+
+  rel_th = CreateThread(NULL, 0, msc_delayed_set_ev_thread,
+                        bctx.release_ev, 0, NULL);
+  TEST_CHECK(rel_th != NULL);
+  TEST_CHECK(os_usb_msc_close(msc, OS_DEADLINE_MS(500u)).code == OS_OK);
+  TEST_CHECK(WaitForSingleObject(ev_th, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(rel_th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(ev_th);
+  CloseHandle(rel_th);
+  CloseHandle(bctx.entered_ev);
+  CloseHandle(bctx.release_ev);
+
+  TEST_CHECK(os_usb_msc_get_info(msc, &info).code == OS_NOT_FOUND);
+  TEST_CHECK(os_usb_msc_open(&k_msc, &msc2).code == OS_OK);
+  TEST_CHECK(msc2.v != msc.v);
+  TEST_CHECK(os_usb_msc_close(msc2, OS_DEADLINE_MS(500u)).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
   os_platform_reset();
   return 0;
 }
@@ -4366,6 +4525,14 @@ int main(void)
       return 1;
     }
   if (test_pingpong_regression_p1_p2() != 0)
+    {
+      return 1;
+    }
+  if (test_msc_open_device_contract() != 0)
+    {
+      return 1;
+    }
+  if (test_msc_get_info_and_session_close_quiesce() != 0)
     {
       return 1;
     }

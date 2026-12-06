@@ -5,6 +5,7 @@
 #include <Windows.h>
 
 #include <drivers/typed/core/internal.h>
+#include <nuttx/irq.h>
 #include <nuttx/typed/backend/usb_bulk_storage.h>
 #include <nuttx/typed/backend/usb_dev.h>
 #include <nuttx/typed/backend/usb_dev_storage.h>
@@ -715,6 +716,7 @@ static const os_provider_entry g_prov_entries[2] =
 static const os_family_entry g_fam_entries[3] =
 {
   {
+    .name = "usb_dev",
     .family = OS_FAMILY_USB_DEV,
     .family_config_size = 0u,
     .family_config_align = 1u,
@@ -727,18 +729,21 @@ static const os_family_entry g_fam_entries[3] =
     .reset = os_usb_dev_family_reset
   },
   {
+    .name = "usb_serial",
     .family = OS_FAMILY_USB_SERIAL,
     .family_config_size = 0u,
     .family_config_align = 1u,
     .family_fields = NULL,
     .family_field_count = 0u,
-    .flags = 0u,
+    .flags = OS_FAMILY_FLAG_CONSOLE_CAPABLE,
     .dev_pool = (uint8_t *)g_ser_inst,
     .dev_stride = (uint32_t)sizeof(os_usb_serial_instance),
     .dev_capacity = 1u,
-    .reset = os_usb_serial_family_reset
+    .reset = os_usb_serial_family_reset,
+    .console_ops = &g_os_usb_serial_console_ops
   },
   {
+    .name = "usb_bulk",
     .family = OS_FAMILY_USB_BULK,
     .family_config_size = 0u,
     .family_config_align = 1u,
@@ -962,10 +967,10 @@ static bool connect_and_configure(os_usb_speed speed)
     }
   if (os_usb_dev_connect(udev).code != OS_OK)
     {
-      (void)os_usb_dev_close(udev);
+      (void)os_usb_dev_close(udev, OS_DEADLINE_MS(500u));
       return false;
     }
-  (void)os_usb_dev_close(udev);
+  (void)os_usb_dev_close(udev, OS_DEADLINE_MS(500u));
 
   os_usb_udc_on_reset(g_udc.port, speed);
   return host_ep0_out_request(&g_udc, k_set_cfg1, NULL, 0u);
@@ -1291,7 +1296,7 @@ static int run_bulk_suite(bool hs)
   os_usb_bulk bulk = OS_USB_BULK_INVALID;
   os_usb_bulk bulk2 = OS_USB_BULK_INVALID;
   bulk_ev_capture ev;
-  bool connected = false;
+  os_usb_bulk_state bst;
   uint8_t pkt[512];
   uint8_t rx_buf[2048];
   uint8_t tx_buf[1024];
@@ -1311,7 +1316,11 @@ static int run_bulk_suite(bool hs)
 
   TEST_CHECK(os_usb_bulk_open(&k_alias_bulk, &bulk).code == OS_OK);
   TEST_CHECK(os_usb_bulk_open(&k_alias_bulk, &bulk2).code == OS_BUSY);
-  TEST_CHECK(os_usb_bulk_is_connected(bulk, &connected).code == OS_OK && connected);
+  TEST_CHECK(os_usb_bulk_get_state(bulk, NULL).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_usb_bulk_get_state(bulk, &bst).code == OS_OK &&
+             bst.configured && !bst.rx_packet_ready &&
+             bst.active_mps == mps && bst.rx_packet_len == 0u &&
+             bst.rx_bytes == 0u && bst.tx_bytes == 0u);
 
   memset(&ev, 0, sizeof(ev));
   ev.base.on_event = on_bulk_event;
@@ -1327,6 +1336,9 @@ static int run_bulk_suite(bool hs)
       }
     TEST_CHECK(host_inject_out_packet(&g_udc, 3u, pkt, short_len));
     TEST_CHECK((ev.events & OS_USB_BULK_EV_RX_READY) != 0u);
+    TEST_CHECK(os_usb_bulk_get_state(bulk, &bst).code == OS_OK &&
+               bst.configured && bst.rx_packet_ready &&
+               bst.rx_packet_len == short_len && bst.active_mps == mps);
 
     TEST_CHECK(os_usb_bulk_recv_packet(bulk, rx_buf, sizeof(rx_buf),
                                        OS_DEADLINE_MS(500u), &out_len).code == OS_OK);
@@ -1474,6 +1486,10 @@ static int run_bulk_suite(bool hs)
                                        OS_USB_BULK_TX_AUTO_ZLP,
                                        OS_DEADLINE_MS(500u), &out_sent).code == OS_OK);
     TEST_CHECK(out_sent == mps + 11u && g_udc.in[3].zlp_count == 0u);
+
+    TEST_CHECK(os_usb_bulk_get_state(bulk, &bst).code == OS_OK &&
+               bst.configured && bst.active_mps == mps &&
+               bst.rx_bytes > 0u && bst.tx_bytes == (3u * mps + 11u));
   }
 
   /* 6. Concurrent recv_packet + abort() -> OS_CANCELLED & Bus Reset -> OS_DISCONNECTED */
@@ -1514,12 +1530,12 @@ static int run_bulk_suite(bool hs)
     CloseHandle(th);
     TEST_CHECK(rctx.res.code == OS_DISCONNECTED);
 
-    TEST_CHECK(os_usb_bulk_is_connected(bulk, &connected).code == OS_OK && !connected);
+    TEST_CHECK(os_usb_bulk_get_state(bulk, &bst).code == OS_OK && !bst.configured);
   }
 
   TEST_CHECK(os_usb_bulk_set_listener(bulk, NULL, 0u).code == OS_OK);
   TEST_CHECK(os_usb_bulk_close(bulk, OS_DEADLINE_MS(500u)).code == OS_OK);
-  TEST_CHECK(os_usb_bulk_is_connected(bulk, &connected).code == OS_NOT_FOUND);
+  TEST_CHECK(os_usb_bulk_get_state(bulk, &bst).code == OS_NOT_FOUND);
 
   os_platform_reset();
   return 0;
@@ -1552,12 +1568,272 @@ static int run_reverse_reset_stress(void)
       /* Stale handles must be rejected after reset */
       {
         os_usb_serial_state st;
-        bool conn = false;
+        os_usb_bulk_state bst;
         TEST_CHECK(os_usb_serial_get_state(ser, &st).code == OS_NOT_FOUND);
-        TEST_CHECK(os_usb_bulk_is_connected(bulk, &conn).code == OS_NOT_FOUND);
+        TEST_CHECK(os_usb_bulk_get_state(bulk, &bst).code == OS_NOT_FOUND);
       }
     }
 
+  return 0;
+}
+
+/* =========================================================================
+ * open_device() Contract Tests for usb_serial & usb_bulk
+ * ========================================================================= */
+
+static int run_open_device_tests(void)
+{
+  const os_device_desc *ser_dev = NULL;
+  const os_device_desc *bulk_dev = NULL;
+  os_device_desc bad_dev;
+  os_usb_serial ser = OS_USB_SERIAL_INVALID;
+  os_usb_serial ser2 = OS_USB_SERIAL_INVALID;
+  os_usb_bulk bulk = OS_USB_BULK_INVALID;
+  os_usb_bulk bulk2 = OS_USB_BULK_INVALID;
+  uint32_t i;
+
+  printf("[test] usb_serial / usb_bulk open_device() contracts...\n");
+  TEST_CHECK(boot_usb_composite(false, 128u, false).code == OS_OK);
+
+  for (i = 0u; i < 3u; i++)
+    {
+      if (g_devs[i].family == OS_FAMILY_USB_SERIAL)
+        {
+          ser_dev = &g_devs[i];
+        }
+      else if (g_devs[i].family == OS_FAMILY_USB_BULK)
+        {
+          bulk_dev = &g_devs[i];
+        }
+    }
+  TEST_CHECK(ser_dev != NULL && bulk_dev != NULL);
+
+  /* usb_serial open_device negatives */
+  TEST_CHECK(os_usb_serial_open_device(NULL, &ser).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_usb_serial_open_device(ser_dev, NULL).code ==
+             OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_usb_serial_open_device(bulk_dev, &ser).code ==
+             OS_TYPE_MISMATCH);
+  memset(&bad_dev, 0, sizeof(bad_dev));
+  bad_dev.family = OS_FAMILY_USB_SERIAL;
+  bad_dev.state = OS_DEVICE_STATE_FAILED;
+  TEST_CHECK(os_usb_serial_open_device(&bad_dev, &ser).code == OS_UNAVAILABLE);
+  g_host_in_isr = true;
+  TEST_CHECK(os_usb_serial_open_device(ser_dev, &ser).code ==
+             OS_INVALID_CONTEXT);
+  g_host_in_isr = false;
+
+  TEST_CHECK(os_usb_serial_open_device(ser_dev, &ser).code == OS_OK);
+  TEST_CHECK(os_usb_serial_open_device(ser_dev, &ser2).code == OS_BUSY);
+  TEST_CHECK(os_usb_serial_close(ser, OS_DEADLINE_MS(500u)).code == OS_OK);
+
+  /* usb_bulk open_device negatives */
+  TEST_CHECK(os_usb_bulk_open_device(NULL, &bulk).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_usb_bulk_open_device(bulk_dev, NULL).code ==
+             OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_usb_bulk_open_device(ser_dev, &bulk).code == OS_TYPE_MISMATCH);
+  bad_dev.family = OS_FAMILY_USB_BULK;
+  bad_dev.state = OS_DEVICE_STATE_FAILED;
+  TEST_CHECK(os_usb_bulk_open_device(&bad_dev, &bulk).code == OS_UNAVAILABLE);
+  g_host_in_isr = true;
+  TEST_CHECK(os_usb_bulk_open_device(bulk_dev, &bulk).code ==
+             OS_INVALID_CONTEXT);
+  g_host_in_isr = false;
+
+  TEST_CHECK(os_usb_bulk_open_device(bulk_dev, &bulk).code == OS_OK);
+  TEST_CHECK(os_usb_bulk_open_device(bulk_dev, &bulk2).code == OS_BUSY);
+  TEST_CHECK(os_usb_bulk_close(bulk, OS_DEADLINE_MS(500u)).code == OS_OK);
+
+  os_platform_reset();
+  return 0;
+}
+
+/* =========================================================================
+ * get_info() & Pattern A os_typed_session Timed Close Rollback/Quiesce Tests
+ * ========================================================================= */
+
+typedef struct ser_block_cb_ctx
+{
+  os_usb_serial_listener base;
+  HANDLE                 entered_ev;
+  HANDLE                 release_ev;
+  volatile LONG          calls;
+} ser_block_cb_ctx;
+
+static void ser_blocking_cb(os_usb_serial_listener *self, uint32_t events)
+{
+  ser_block_cb_ctx *ctx = OS_CONTAINER_OF(self, ser_block_cb_ctx, base);
+  (void)events;
+  InterlockedIncrement(&ctx->calls);
+  SetEvent(ctx->entered_ev);
+  (void)WaitForSingleObject(ctx->release_ev, 5000u);
+}
+
+static DWORD WINAPI fire_ser_dtr_thread(LPVOID arg)
+{
+  const uint8_t set_cls_on[8] = { 0x21u, 0x22u, 0x03u, 0u, 0u, 0u, 0u, 0u };
+  (void)arg;
+  (void)host_ep0_out_request(&g_udc, set_cls_on, NULL, 0u);
+  return 0u;
+}
+
+typedef struct bulk_block_cb_ctx
+{
+  os_usb_bulk_listener base;
+  HANDLE               entered_ev;
+  HANDLE               release_ev;
+  volatile LONG        calls;
+} bulk_block_cb_ctx;
+
+static void bulk_blocking_cb(os_usb_bulk_listener *self, uint32_t events)
+{
+  bulk_block_cb_ctx *ctx = OS_CONTAINER_OF(self, bulk_block_cb_ctx, base);
+  (void)events;
+  InterlockedIncrement(&ctx->calls);
+  SetEvent(ctx->entered_ev);
+  (void)WaitForSingleObject(ctx->release_ev, 5000u);
+}
+
+static DWORD WINAPI fire_bulk_rx_thread(LPVOID arg)
+{
+  static const uint8_t k_msg[4] = { 0xDEu, 0xADu, 0xBEu, 0xEFu };
+  (void)arg;
+  (void)host_inject_out_packet(&g_udc, 3u, k_msg, sizeof(k_msg));
+  return 0u;
+}
+
+static DWORD WINAPI sb_delayed_set_ev_thread(LPVOID arg)
+{
+  HANDLE ev = (HANDLE)arg;
+  Sleep(25u);
+  SetEvent(ev);
+  return 0u;
+}
+
+static int run_get_info_and_session_close_tests(void)
+{
+  os_usb_serial ser = OS_USB_SERIAL_INVALID;
+  os_usb_serial ser2 = OS_USB_SERIAL_INVALID;
+  os_usb_bulk bulk = OS_USB_BULK_INVALID;
+  os_usb_bulk bulk2 = OS_USB_BULK_INVALID;
+  os_usb_serial_info sinfo;
+  os_usb_serial_state sst;
+  os_usb_bulk_info binfo;
+  os_usb_bulk_state bst;
+  ser_block_cb_ctx sctx;
+  bulk_block_cb_ctx bctx;
+  HANDLE ev_th;
+  HANDLE rel_th;
+
+  printf("[test] usb_serial / usb_bulk get_info() & session close quiesce...\n");
+  TEST_CHECK(boot_usb_composite(true, 1024u, true).code == OS_OK);
+  TEST_CHECK(connect_and_configure(OS_USB_SPEED_HIGH));
+
+  TEST_CHECK(os_usb_serial_open(&k_alias_cdc, &ser).code == OS_OK);
+  TEST_CHECK(os_usb_bulk_open(&k_alias_bulk, &bulk).code == OS_OK);
+
+  /* 1. usb_serial get_info valid + negative + ISR-safe checks */
+  TEST_CHECK(os_usb_serial_get_info(ser, NULL).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_usb_serial_get_info(OS_USB_SERIAL_INVALID, &sinfo).code ==
+             OS_NOT_FOUND);
+  memset(&sinfo, 0, sizeof(sinfo));
+  TEST_CHECK(os_usb_serial_get_info(ser, &sinfo).code == OS_OK);
+  TEST_CHECK(sinfo.rx_ring_bytes == 1024u &&
+             sinfo.tx_buf_bytes == sizeof(g_ser_tx_buf) &&
+             sinfo.max_packet_size == 512u &&
+             sinfo.interface_number == 0u &&
+             sinfo.in_ep == 0x82u && sinfo.out_ep == 0x02u &&
+             sinfo.int_ep == 0x81u && sinfo.require_dtr);
+  g_host_in_isr = true;
+  TEST_CHECK(os_usb_serial_get_info(ser, &sinfo).code == OS_OK);
+  g_host_in_isr = false;
+
+  /* 2. usb_bulk get_info valid + negative + ISR-safe checks */
+  TEST_CHECK(os_usb_bulk_get_info(bulk, NULL).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_usb_bulk_get_info(OS_USB_BULK_INVALID, &binfo).code ==
+             OS_NOT_FOUND);
+  memset(&binfo, 0, sizeof(binfo));
+  TEST_CHECK(os_usb_bulk_get_info(bulk, &binfo).code == OS_OK);
+  TEST_CHECK(binfo.rx_buf_bytes == sizeof(g_bulk_rx_buf) &&
+             binfo.tx_buf_bytes == sizeof(g_bulk_tx_buf) &&
+             binfo.max_packet_size == 512u &&
+             binfo.interface_number == 2u &&
+             binfo.in_ep == 0x83u && binfo.out_ep == 0x03u);
+  g_host_in_isr = true;
+  TEST_CHECK(os_usb_bulk_get_info(bulk, &binfo).code == OS_OK);
+  g_host_in_isr = false;
+
+  /* 3. usb_serial Pattern A timed close timeout/rollback & callback quiesce */
+  memset(&sctx, 0, sizeof(sctx));
+  sctx.base.on_event = ser_blocking_cb;
+  sctx.entered_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  sctx.release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(sctx.entered_ev != NULL && sctx.release_ev != NULL);
+  TEST_CHECK(os_usb_serial_set_listener(ser, &sctx.base,
+                                        OS_USB_SERIAL_EV_LINE_STATE).code ==
+             OS_OK);
+
+  ev_th = CreateThread(NULL, 0, fire_ser_dtr_thread, NULL, 0, NULL);
+  TEST_CHECK(ev_th != NULL);
+  TEST_CHECK(WaitForSingleObject(sctx.entered_ev, 2000u) == WAIT_OBJECT_0);
+
+  TEST_CHECK(os_usb_serial_close(ser, OS_DEADLINE_IMMEDIATE).code ==
+             OS_TIMEOUT);
+  TEST_CHECK(os_usb_serial_close(ser, OS_DEADLINE_MS(25u)).code == OS_TIMEOUT);
+  /* Closing rolled back -> handle remains usable */
+  TEST_CHECK(os_usb_serial_get_state(ser, &sst).code == OS_OK);
+
+  rel_th = CreateThread(NULL, 0, sb_delayed_set_ev_thread,
+                        sctx.release_ev, 0, NULL);
+  TEST_CHECK(rel_th != NULL);
+  TEST_CHECK(os_usb_serial_close(ser, OS_DEADLINE_MS(500u)).code == OS_OK);
+  TEST_CHECK(WaitForSingleObject(ev_th, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(rel_th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(ev_th);
+  CloseHandle(rel_th);
+  CloseHandle(sctx.entered_ev);
+  CloseHandle(sctx.release_ev);
+
+  TEST_CHECK(os_usb_serial_get_info(ser, &sinfo).code == OS_NOT_FOUND);
+  TEST_CHECK(os_usb_serial_open(&k_alias_cdc, &ser2).code == OS_OK);
+  TEST_CHECK(ser2.v != ser.v);
+  TEST_CHECK(os_usb_serial_close(ser2, OS_DEADLINE_MS(500u)).code == OS_OK);
+
+  /* 4. usb_bulk Pattern A timed close timeout/rollback & callback quiesce */
+  memset(&bctx, 0, sizeof(bctx));
+  bctx.base.on_event = bulk_blocking_cb;
+  bctx.entered_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  bctx.release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(bctx.entered_ev != NULL && bctx.release_ev != NULL);
+  TEST_CHECK(os_usb_bulk_set_listener(bulk, &bctx.base,
+                                      OS_USB_BULK_EV_RX_READY).code == OS_OK);
+  TEST_CHECK(host_wait_out_armed(&g_udc, 3u, 500u));
+
+  ev_th = CreateThread(NULL, 0, fire_bulk_rx_thread, NULL, 0, NULL);
+  TEST_CHECK(ev_th != NULL);
+  TEST_CHECK(WaitForSingleObject(bctx.entered_ev, 2000u) == WAIT_OBJECT_0);
+
+  TEST_CHECK(os_usb_bulk_close(bulk, OS_DEADLINE_IMMEDIATE).code == OS_TIMEOUT);
+  TEST_CHECK(os_usb_bulk_close(bulk, OS_DEADLINE_MS(25u)).code == OS_TIMEOUT);
+  TEST_CHECK(os_usb_bulk_get_state(bulk, &bst).code == OS_OK);
+
+  rel_th = CreateThread(NULL, 0, sb_delayed_set_ev_thread,
+                        bctx.release_ev, 0, NULL);
+  TEST_CHECK(rel_th != NULL);
+  TEST_CHECK(os_usb_bulk_close(bulk, OS_DEADLINE_MS(500u)).code == OS_OK);
+  TEST_CHECK(WaitForSingleObject(ev_th, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(rel_th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(ev_th);
+  CloseHandle(rel_th);
+  CloseHandle(bctx.entered_ev);
+  CloseHandle(bctx.release_ev);
+
+  TEST_CHECK(os_usb_bulk_get_info(bulk, &binfo).code == OS_NOT_FOUND);
+  TEST_CHECK(os_usb_bulk_open(&k_alias_bulk, &bulk2).code == OS_OK);
+  TEST_CHECK(bulk2.v != bulk.v);
+  TEST_CHECK(os_usb_bulk_close(bulk2, OS_DEADLINE_MS(500u)).code == OS_OK);
+
+  os_platform_reset();
   return 0;
 }
 
@@ -1580,6 +1856,14 @@ int main(void)
       return 1;
     }
   if (run_reverse_reset_stress() != 0)
+    {
+      return 1;
+    }
+  if (run_open_device_tests() != 0)
+    {
+      return 1;
+    }
+  if (run_get_info_and_session_close_tests() != 0)
     {
       return 1;
     }

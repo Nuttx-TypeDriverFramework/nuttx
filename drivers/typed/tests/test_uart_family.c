@@ -5,6 +5,7 @@
 #include <Windows.h>
 
 #include <drivers/typed/core/internal.h>
+#include <nuttx/irq.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/typed/backend/uart.h>
 #include <nuttx/typed/backend/uart_storage.h>
@@ -105,6 +106,7 @@ typedef struct mock_uart_hw
   uint8_t sneak_byte;
   bool sneak_armed;
   bool auto_complete_tx;
+  bool complete_in_isr;
   bool rx_started;
   bool rx_is_dma;
   uint32_t shutdown_calls;
@@ -373,13 +375,33 @@ static os_result mock_tx_dma(os_uart_backend *b,
 
   if (hw->fail_on_chunk_idx > 0u && hw->tx_dma_chunks == hw->fail_on_chunk_idx)
     {
-      os_uart_backend_tx_error(hw->port, hw->fail_partial_sent);
+      if (hw->complete_in_isr)
+        {
+          bool prev_isr = g_host_in_isr;
+          g_host_in_isr = true;
+          os_uart_backend_tx_error(hw->port, hw->fail_partial_sent);
+          g_host_in_isr = prev_isr;
+        }
+      else
+        {
+          os_uart_backend_tx_error(hw->port, hw->fail_partial_sent);
+        }
       return OS_RESULT_OK;
     }
 
   if (hw->auto_complete_tx)
     {
-      os_uart_backend_tx_done(hw->port);
+      if (hw->complete_in_isr)
+        {
+          bool prev_isr = g_host_in_isr;
+          g_host_in_isr = true;
+          os_uart_backend_tx_done(hw->port);
+          g_host_in_isr = prev_isr;
+        }
+      else
+        {
+          os_uart_backend_tx_done(hw->port);
+        }
     }
   return OS_RESULT_OK;
 }
@@ -527,16 +549,18 @@ static const os_driver_entry g_drv_entries[1] = { { "test,uart", &g_dummy_drv, N
 static const os_family_entry g_fam_entries[1] =
 {
   {
+    .name = "uart",
     .family = OS_FAMILY_UART,
     .family_config_size = 0u,
     .family_config_align = 1u,
     .family_fields = NULL,
     .family_field_count = 0u,
-    .flags = OS_FAMILY_FLAG_SESSION_PARKED,
+    .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
     .dev_pool = (uint8_t *)g_uart_devs,
     .dev_stride = sizeof(os_uart_dev),
     .dev_capacity = 2u,
-    .reset = os_uart_family_reset
+    .reset = os_uart_family_reset,
+    .console_ops = &g_os_uart_console_ops
   }
 };
 
@@ -1129,6 +1153,56 @@ static int test_dma_ioc_single_ring_and_split_ops(void)
     TEST_CHECK(os_uart_close(ud, OS_DEADLINE_MS(1000)).code == OS_OK);
   }
 
+  /* 7. ISR-context multi-step bounced DMA TX regression:
+   *    Every DMA completion callback runs with up_interrupt_context() == true.
+   *    Verifies zero OS_INVALID_CONTEXT, exact multi-chunk bounce payload,
+   *    zero leaked bounce-heap blocks, and zero active DMA mappings afterward.
+   */
+  {
+    os_dma_heap_info hinfo;
+
+    for (i = 0u; i < 400u; i++)
+      {
+        g_sim_dtcm[i] = (uint8_t)(0x55u ^ (i & 0xFFu));
+      }
+
+    g_hw_raw.complete_in_isr = true;
+
+    /* 7a. 4-chunk bounced DTCM TX (128+128+128+16) completing inside ISR */
+    g_hw_raw.tx_len = 0u;
+    g_hw_raw.tx_dma_chunks = 0u;
+    TEST_CHECK(os_uart_send(u, g_sim_dtcm, 400u, OS_DEADLINE_MS(500), &sent).code == OS_OK);
+    TEST_CHECK(sent == 400u && g_hw_raw.tx_len == 400u && g_hw_raw.tx_dma_chunks == 4u);
+    TEST_CHECK(memcmp(g_hw_raw.tx_capture, g_sim_dtcm, 400u) == 0);
+    TEST_CHECK(os_dma_get_heap_info(0u, &hinfo, NULL, 0u).code == OS_OK && hinfo.alloc_count == 0u);
+    /* Re-applying topology succeeds only when g_active_mappings == 0 */
+    TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+
+    /* 7b. Mid-stream bounced DMA TX error reported from ISR -> OS_IO_ERROR, zero leaks */
+    g_hw_raw.tx_len = 0u;
+    g_hw_raw.tx_dma_chunks = 0u;
+    g_hw_raw.fail_on_chunk_idx = 2u;
+    g_hw_raw.fail_partial_sent = 5u;
+    TEST_CHECK(os_uart_send(u, g_sim_dtcm, 200u, OS_DEADLINE_MS(500), &sent).code == OS_IO_ERROR);
+    TEST_CHECK(sent == 133u);
+    g_hw_raw.fail_on_chunk_idx = 0u;
+    TEST_CHECK(os_dma_get_heap_info(0u, &hinfo, NULL, 0u).code == OS_OK && hinfo.alloc_count == 0u);
+    TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+
+    /* 7c. Stalled bounced DMA TX timeout -> aborts cleanly with zero leaks */
+    g_hw_raw.tx_len = 0u;
+    g_hw_raw.tx_dma_chunks = 0u;
+    g_hw_raw.auto_complete_tx = false;
+    g_hw_raw.tx_partial_on_stop = 11u;
+    TEST_CHECK(os_uart_send(u, g_sim_dtcm, 200u, OS_DEADLINE_MS(15), &sent).code == OS_TIMEOUT);
+    TEST_CHECK(sent == 11u);
+    g_hw_raw.auto_complete_tx = true;
+    g_hw_raw.tx_partial_on_stop = 0u;
+    g_hw_raw.complete_in_isr = false;
+    TEST_CHECK(os_dma_get_heap_info(0u, &hinfo, NULL, 0u).code == OS_OK && hinfo.alloc_count == 0u);
+    TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+  }
+
   TEST_CHECK(os_uart_close(u, OS_DEADLINE_MS(1000)).code == OS_OK);
   os_dma_reset();
   return 0;
@@ -1639,15 +1713,19 @@ int main(void)
     TEST_CHECK(uinfo.rx_ring_bytes == (uint32_t)sizeof(g_ring_raw));
     TEST_CHECK(uinfo.max_packet_bytes == 0u);
     TEST_CHECK(uinfo.rx_enabled);
-    TEST_CHECK(!uinfo.rx_delimited);
-    TEST_CHECK(!uinfo.rx_poll_mode);
+    TEST_CHECK(OS_UART_EV_ALL ==
+               (OS_UART_EV_RX_READY | OS_UART_EV_TX_DONE | OS_UART_EV_ERROR));
+    TEST_CHECK(os_uart_set_listener(u, NULL, OS_UART_EV_ALL).code == OS_OK);
+    TEST_CHECK(os_uart_set_listener(u, NULL,
+                                    (uint32_t)OS_UART_EV_ALL | (1u << 12)).code ==
+               OS_INVALID_ARGUMENT);
     TEST_CHECK(os_uart_close(u, OS_DEADLINE_MS(500)).code == OS_OK);
     TEST_CHECK(os_uart_get_info(u, &uinfo).code == OS_NOT_FOUND);
 
     /* Open Delimited IRQ port directly by device descriptor */
     TEST_CHECK(os_uart_open_device(&g_devs[1], &u).code == OS_OK);
     TEST_CHECK(os_uart_get_info(u, &uinfo).code == OS_OK);
-    TEST_CHECK(uinfo.rx_enabled && uinfo.rx_delimited && !uinfo.rx_poll_mode);
+    TEST_CHECK(uinfo.rx_enabled);
     TEST_CHECK(uinfo.max_packet_bytes == 16u);
     TEST_CHECK(os_uart_close(u, OS_DEADLINE_MS(500)).code == OS_OK);
 
@@ -1668,13 +1746,13 @@ int main(void)
 
     TEST_CHECK(os_uart_open_device(&g_devs[0], &u).code == OS_OK);
     TEST_CHECK(os_uart_get_info(u, &uinfo).code == OS_OK);
-    TEST_CHECK(uinfo.rx_enabled && uinfo.rx_delimited && uinfo.rx_poll_mode);
+    TEST_CHECK(uinfo.rx_enabled);
     TEST_CHECK(uinfo.rx_ring_bytes == 0u && uinfo.max_packet_bytes == 24u);
     TEST_CHECK(os_uart_close(u, OS_DEADLINE_MS(500)).code == OS_OK);
 
     TEST_CHECK(os_uart_open_device(&g_devs[1], &u).code == OS_OK);
     TEST_CHECK(os_uart_get_info(u, &uinfo).code == OS_OK);
-    TEST_CHECK(!uinfo.rx_enabled && !uinfo.rx_delimited && !uinfo.rx_poll_mode);
+    TEST_CHECK(!uinfo.rx_enabled);
     TEST_CHECK(uinfo.rx_ring_bytes == 0u);
     TEST_CHECK(os_uart_close(u, OS_DEADLINE_MS(500)).code == OS_OK);
   }

@@ -20,40 +20,79 @@ DEFAULT_OUT = (
     / "API-INDEX.md"
 )
 
-HEADER_DESCRIPTIONS: dict[str, str] = {
-    "types.h": "Status codes, error domains, init levels, deadlines, and intrusive container recovery.",
-    "driver.h": "Typed driver descriptor and `OS_DRIVER` / `OS_DRIVER_DECLARE` registration macros.",
-    "provider.h": "Shared infrastructure resource providers (`CLOCK`, `PIN`, `IRQ`, `DMA`) and declaration macros.",
-    "platform.h": "Standard FDT (`0xd00dfeed`) validation, `os_device_desc`, `os_platform_boot` / `os_platform_boot_partition` / `os_platform_boot_late`, SoC lifecycle hooks, `os_board_late_hook`, alias/path resolution, and resource helpers.",
-    "dma.h": "Multi-master memory topology, D-Cache maintenance hooks (`clean`/`invalidate`/`clean_invalidate`), `os_transport_mode` (`Poll`/`Irq`/`Dma`), `os_family_dma_caps`, Cache-Line-aligned bounce pools, circular RX helpers, and segmented `os_dma_stream` API.",
-    "uart.h": "Point-to-point exclusive UART session API (`open -> send / read -> close`), single kernel RX ring, `os_uart_listener`, and diagnostics.",
-    "spi.h": "Multi-slave SPI bus session API with per-transaction bus arbitration and `keep_cs_active` sequences.",
-    "mtd.h": "NOR/NAND flash MTD storage session API (`os_mtd_get_info`, `os_mtd_read`, `os_mtd_write`, `os_mtd_erase`).",
-    "block.h": "Managed block storage session API (`os_block`, `os_block_get_info`, `os_block_read`, `os_block_write`, `os_block_sync`, `os_block_trim`, `os_block_abort`, `os_block_watch_media`, `os_block_unwatch_media`, `os_block_automount_suspend`, `os_block_automount_resume`).",
-    "console.h": "Early-to-late `/dev/console` handoff lifecycle hooks.",
-    "usb_spec.h": "Shared USB 2.0 / CDC-ACM / CDC-NCM / MSC BOT / SCSI / MS OS 2.0 protocol constants, setup packet layout, and alignment-safe endianness helpers.",
-    "usb_dev.h": "Typed USB Device controller API (`os_usb_dev_open`, `connect`, `disconnect`, `set_serial_string`, `get_state`, multi-observer `watch`/`unwatch`, cursor-based `wait_event`).",
-    "usb_serial.h": "Typed USB CDC-ACM virtual serial API (`os_usb_serial_open`, `read`, `write`, `drain`, `abort`, `get_state`, `set_listener`).",
-    "usb_bulk.h": "Typed USB Vendor Bulk (WinUSB) packet API (`os_usb_bulk_open`, `send_packet`, `recv_packet`, `abort`, `is_connected`, `set_listener`).",
-    "usb_msc.h": "Typed USB Mass Storage (BOT + SCSI) card reader mechanism API (`os_usb_msc_open`, `attach_media`, `detach_media`, `poll_step`, `service_start`/`stop`, `wait_event`, `get_state`).",
-    "usb_net.h": "Typed USB CDC-NCM virtual Ethernet observation API (`os_usb_net_open`, `close`, `get_info`, `get_stats`, `set_listener`).",
-    "backend/uart.h": "Intrusive `os_uart_backend` contract with split `tx_poll`/`tx_irq`/`tx_dma` and `rx_poll`/`rx_start_irq`/`rx_start_dma` primitive slots plus ISR callbacks.",
-    "backend/uart_storage.h": "Static storage definition `os_uart_dev` (restricted to generated `typed_firmware.c` and UART family runtime).",
-    "backend/spi.h": "Intrusive `os_spi_backend` contract with split `xfer_poll`/`xfer_irq`/`xfer_dma` primitive slots, `OS_SPI_POLL_FASTPATH_BYTES`, and ISR completion callback.",
-    "backend/spi_storage.h": "Static storage definition `os_spi_dev` (restricted to generated `typed_firmware.c` and SPI family runtime).",
-    "backend/mtd.h": "Intrusive `os_mtd_backend` contract for flash/storage device drivers.",
-    "backend/mtd_storage.h": "Static storage definition `os_mtd_dev` (restricted to generated `typed_firmware.c` and MTD family runtime).",
-    "backend/block.h": "Intrusive `os_block_backend` contract, `os_block_family_config_t` (`vfs_path`, sector bounce slice, `os_family_dma_caps`), and media event notification helpers.",
-    "backend/block_storage.h": "Static storage definition `os_block_dev` (restricted to generated `typed_firmware.c` and block family runtime).",
-    "backend/sdmmc.h": "Chip-independent SD v2.0 / eMMC v4.51/v5.1 protocol core (`os_sdmmc_slot`, `os_sdmmc_cmd`, `os_sdmmc_bus_config`, `os_sdmmc_slot_caps`, `os_sdmmc_hc_backend_ops`, ISR callbacks).",
-    "backend/sync.h": "Kernel/backend semaphore deadline helpers (`os_typed_sem_wait_deadline`, `os_typed_sem_drain`, restricted to kernel families/protocols and SoC drivers).",
-    "backend/usb_dev.h": "Intrusive `os_usb_udc_backend` (split IRQ/DMA slots) and `os_usb_function` composite contracts, plus kernel-managed endpoint transport and family reset declarations.",
-    "backend/usb_dev_storage.h": "Static storage definition `os_usb_dev_instance` (restricted to generated `typed_firmware.c` and USB_DEV family runtime).",
-    "backend/usb_serial_storage.h": "Static storage definition `os_usb_serial_instance` (restricted to generated `typed_firmware.c` and USB_SERIAL family runtime).",
-    "backend/usb_bulk_storage.h": "Static storage definition `os_usb_bulk_instance` (restricted to generated `typed_firmware.c` and USB_BULK family runtime).",
-    "backend/usb_msc_storage.h": "Static storage definition `os_usb_msc_instance` (restricted to generated `typed_firmware.c` and USB_MSC family runtime).",
-    "backend/usb_net_storage.h": "Static storage definition `os_usb_net_instance` (restricted to generated `typed_firmware.c` and USB_NET family runtime).",
-}
+def extract_header_description(
+    path: pathlib.Path,
+    rel: str,
+    types: list[str],
+    macros: list[str],
+    functions: list[str],
+) -> str:
+    raw = path.read_text(encoding="utf-8")
+    lines = raw.splitlines()
+
+    def parse_comment_at(start_idx: int) -> str | None:
+        idx = start_idx
+        while idx < len(lines) and not lines[idx].strip():
+            idx += 1
+        if idx >= len(lines):
+            return None
+        line = lines[idx].strip()
+        if line.startswith("/*"):
+            block: list[str] = []
+            while idx < len(lines):
+                part = lines[idx].strip()
+                block.append(part)
+                if "*/" in part:
+                    break
+                idx += 1
+            joined = "\n".join(block)
+            joined = re.sub(r"^/\*+\s*", "", joined)
+            joined = re.sub(r"\s*\*+/$", "", joined)
+            for bl in joined.splitlines():
+                cleaned = re.sub(r"^\*+\s*", "", bl).strip()
+                cleaned = re.sub(r"^@(?:brief|file)\s+", "", cleaned).strip()
+                if cleaned and not cleaned.startswith(("-", "=", "*")):
+                    return cleaned
+        elif line.startswith("//"):
+            cleaned = re.sub(r"^//+\s*", "", line).strip()
+            cleaned = re.sub(r"^@(?:brief|file)\s+", "", cleaned).strip()
+            if cleaned:
+                return cleaned
+        return None
+
+    # 1. Leading file comment before include guard
+    desc = parse_comment_at(0)
+    if desc:
+        return desc
+
+    # 2. Comment immediately after the include guard (#ifndef ... / #define __INCLUDE_...)
+    for i, ln in enumerate(lines[:6]):
+        if re.match(r"^\s*#\s*define\s+__INCLUDE_[A-Z0-9_]+", ln):
+            desc = parse_comment_at(i + 1)
+            if desc:
+                return desc
+            break
+
+    # 3. Deterministic fallback derived from header path and live exported symbols
+    stem = path.stem
+    highlights = [f"`{t}`" for t in types[:3]]
+    if not highlights:
+        highlights = [f"`{fn.split('(', 1)[0]}`" for fn in functions[:3]]
+    if not highlights:
+        highlights = [f"`{m}`" for m in macros[:3]]
+    summary_suffix = f" ({', '.join(highlights)})" if highlights else ""
+
+    if rel.startswith("backend/") and stem.endswith("_storage"):
+        fam = stem.removesuffix("_storage").upper()
+        if types:
+            return (
+                f"Static storage definition `{types[0]}` "
+                f"(restricted to generated `typed_firmware.c` and {fam} family runtime)."
+            )
+        return f"Static storage definition for {fam} family runtime."
+    if rel.startswith("backend/"):
+        return f"Backend contract for {stem.replace('_', ' ')}{summary_suffix}."
+    return f"Public typed {stem.replace('_', ' ')} API{summary_suffix}."
 
 
 def strip_comments_and_continuations(text: str) -> str:
@@ -163,20 +202,23 @@ def render_markdown() -> str:
         "|---|---|",
     ]
 
+    parsed: list[tuple[str, str, list[str], list[str], list[str]]] = []
     for hdr in headers:
         rel = hdr.relative_to(INCLUDE_ROOT).as_posix()
-        desc = HEADER_DESCRIPTIONS.get(rel, "Public typed driver framework header.")
+        types, macros, functions = parse_header(hdr)
+        desc = extract_header_description(hdr, rel, types, macros, functions)
+        parsed.append((rel, desc, types, macros, functions))
+
+    for rel, desc, _types, _macros, _functions in parsed:
         lines.append(f"| `<nuttx/typed/{rel}>` | {desc} |")
 
     lines.append("")
 
-    for hdr in headers:
-        rel = hdr.relative_to(INCLUDE_ROOT).as_posix()
-        types, macros, functions = parse_header(hdr)
+    for rel, desc, types, macros, functions in parsed:
         lines.append(f"## `<nuttx/typed/{rel}>`")
         lines.append("")
-        if rel in HEADER_DESCRIPTIONS:
-            lines.append(HEADER_DESCRIPTIONS[rel])
+        if desc:
+            lines.append(desc)
             lines.append("")
         if types:
             lines.append("- **Types**: " + ", ".join(f"`{t}`" for t in types))

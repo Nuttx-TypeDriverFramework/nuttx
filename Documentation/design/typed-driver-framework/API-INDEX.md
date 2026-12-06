@@ -7,71 +7,75 @@
 
 | Include Path | Role |
 |---|---|
-| `<nuttx/typed/adc.h>` | Public typed driver framework header. |
-| `<nuttx/typed/adc_stream.h>` | Public typed driver framework header. |
-| `<nuttx/typed/block.h>` | Managed block storage session API (`os_block`, `os_block_get_info`, `os_block_read`, `os_block_write`, `os_block_sync`, `os_block_trim`, `os_block_abort`, `os_block_watch_media`, `os_block_unwatch_media`, `os_block_automount_suspend`, `os_block_automount_resume`). |
-| `<nuttx/typed/can.h>` | Public typed driver framework header. |
-| `<nuttx/typed/console.h>` | Early-to-late `/dev/console` handoff lifecycle hooks. |
-| `<nuttx/typed/display.h>` | Public typed driver framework header. |
-| `<nuttx/typed/dma.h>` | Multi-master memory topology, D-Cache maintenance hooks (`clean`/`invalidate`/`clean_invalidate`), `os_transport_mode` (`Poll`/`Irq`/`Dma`), `os_family_dma_caps`, Cache-Line-aligned bounce pools, circular RX helpers, and segmented `os_dma_stream` API. |
-| `<nuttx/typed/driver.h>` | Typed driver descriptor and `OS_DRIVER` / `OS_DRIVER_DECLARE` registration macros. |
-| `<nuttx/typed/eth.h>` | Public typed driver framework header. |
-| `<nuttx/typed/gpio.h>` | Public typed driver framework header. |
-| `<nuttx/typed/i2c.h>` | Public typed driver framework header. |
-| `<nuttx/typed/mtd.h>` | NOR/NAND flash MTD storage session API (`os_mtd_get_info`, `os_mtd_read`, `os_mtd_write`, `os_mtd_erase`). |
-| `<nuttx/typed/platform.h>` | Standard FDT (`0xd00dfeed`) validation, `os_device_desc`, `os_platform_boot` / `os_platform_boot_partition` / `os_platform_boot_late`, SoC lifecycle hooks, `os_board_late_hook`, alias/path resolution, and resource helpers. |
-| `<nuttx/typed/provider.h>` | Shared infrastructure resource providers (`CLOCK`, `PIN`, `IRQ`, `DMA`) and declaration macros. |
-| `<nuttx/typed/pwm.h>` | Public typed driver framework header. |
-| `<nuttx/typed/spi.h>` | Multi-slave SPI bus session API with per-transaction bus arbitration and `keep_cs_active` sequences. |
-| `<nuttx/typed/types.h>` | Status codes, error domains, init levels, deadlines, and intrusive container recovery. |
-| `<nuttx/typed/uart.h>` | Point-to-point exclusive UART session API (`open -> send / read -> close`), single kernel RX ring, `os_uart_listener`, and diagnostics. |
-| `<nuttx/typed/usb_bulk.h>` | Typed USB Vendor Bulk (WinUSB) packet API (`os_usb_bulk_open`, `send_packet`, `recv_packet`, `abort`, `is_connected`, `set_listener`). |
-| `<nuttx/typed/usb_dev.h>` | Typed USB Device controller API (`os_usb_dev_open`, `connect`, `disconnect`, `set_serial_string`, `get_state`, multi-observer `watch`/`unwatch`, cursor-based `wait_event`). |
-| `<nuttx/typed/usb_msc.h>` | Typed USB Mass Storage (BOT + SCSI) card reader mechanism API (`os_usb_msc_open`, `attach_media`, `detach_media`, `poll_step`, `service_start`/`stop`, `wait_event`, `get_state`). |
-| `<nuttx/typed/usb_net.h>` | Typed USB CDC-NCM virtual Ethernet observation API (`os_usb_net_open`, `close`, `get_info`, `get_stats`, `set_listener`). |
-| `<nuttx/typed/usb_serial.h>` | Typed USB CDC-ACM virtual serial API (`os_usb_serial_open`, `read`, `write`, `drain`, `abort`, `get_state`, `set_listener`). |
-| `<nuttx/typed/usb_spec.h>` | Shared USB 2.0 / CDC-ACM / CDC-NCM / MSC BOT / SCSI / MS OS 2.0 protocol constants, setup packet layout, and alignment-safe endianness helpers. |
-| `<nuttx/typed/backend/adc.h>` | Public typed driver framework header. |
-| `<nuttx/typed/backend/adc_stream.h>` | Public typed driver framework header. |
-| `<nuttx/typed/backend/block.h>` | Intrusive `os_block_backend` contract, `os_block_family_config_t` (`vfs_path`, sector bounce slice, `os_family_dma_caps`), and media event notification helpers. |
-| `<nuttx/typed/backend/can.h>` | Public typed driver framework header. |
-| `<nuttx/typed/backend/display.h>` | Public typed driver framework header. |
-| `<nuttx/typed/backend/eth.h>` | Public typed driver framework header. |
-| `<nuttx/typed/backend/gpio.h>` | Public typed driver framework header. |
-| `<nuttx/typed/backend/i2c.h>` | Public typed driver framework header. |
-| `<nuttx/typed/backend/mtd.h>` | Intrusive `os_mtd_backend` contract for flash/storage device drivers. |
-| `<nuttx/typed/backend/netdev_bridge.h>` | Public typed driver framework header. |
-| `<nuttx/typed/backend/pwm.h>` | Public typed driver framework header. |
-| `<nuttx/typed/backend/sdmmc.h>` | Chip-independent SD v2.0 / eMMC v4.51/v5.1 protocol core (`os_sdmmc_slot`, `os_sdmmc_cmd`, `os_sdmmc_bus_config`, `os_sdmmc_slot_caps`, `os_sdmmc_hc_backend_ops`, ISR callbacks). |
-| `<nuttx/typed/backend/spi.h>` | Intrusive `os_spi_backend` contract with split `xfer_poll`/`xfer_irq`/`xfer_dma` primitive slots, `OS_SPI_POLL_FASTPATH_BYTES`, and ISR completion callback. |
-| `<nuttx/typed/backend/sync.h>` | Kernel/backend semaphore deadline helpers (`os_typed_sem_wait_deadline`, `os_typed_sem_drain`, restricted to kernel families/protocols and SoC drivers). |
-| `<nuttx/typed/backend/uart.h>` | Intrusive `os_uart_backend` contract with split `tx_poll`/`tx_irq`/`tx_dma` and `rx_poll`/`rx_start_irq`/`rx_start_dma` primitive slots plus ISR callbacks. |
-| `<nuttx/typed/backend/usb_dev.h>` | Intrusive `os_usb_udc_backend` (split IRQ/DMA slots) and `os_usb_function` composite contracts, plus kernel-managed endpoint transport and family reset declarations. |
-| `<nuttx/typed/backend/adc_storage.h>` | Public typed driver framework header. |
-| `<nuttx/typed/backend/adc_stream_storage.h>` | Public typed driver framework header. |
-| `<nuttx/typed/backend/block_storage.h>` | Static storage definition `os_block_dev` (restricted to generated `typed_firmware.c` and block family runtime). |
-| `<nuttx/typed/backend/can_storage.h>` | Public typed driver framework header. |
-| `<nuttx/typed/backend/display_storage.h>` | Public typed driver framework header. |
-| `<nuttx/typed/backend/eth_storage.h>` | Public typed driver framework header. |
-| `<nuttx/typed/backend/gpio_storage.h>` | Public typed driver framework header. |
-| `<nuttx/typed/backend/i2c_storage.h>` | Public typed driver framework header. |
-| `<nuttx/typed/backend/mtd_storage.h>` | Static storage definition `os_mtd_dev` (restricted to generated `typed_firmware.c` and MTD family runtime). |
-| `<nuttx/typed/backend/pwm_storage.h>` | Public typed driver framework header. |
-| `<nuttx/typed/backend/spi_storage.h>` | Static storage definition `os_spi_dev` (restricted to generated `typed_firmware.c` and SPI family runtime). |
-| `<nuttx/typed/backend/uart_storage.h>` | Static storage definition `os_uart_dev` (restricted to generated `typed_firmware.c` and UART family runtime). |
-| `<nuttx/typed/backend/usb_bulk_storage.h>` | Static storage definition `os_usb_bulk_instance` (restricted to generated `typed_firmware.c` and USB_BULK family runtime). |
-| `<nuttx/typed/backend/usb_dev_storage.h>` | Static storage definition `os_usb_dev_instance` (restricted to generated `typed_firmware.c` and USB_DEV family runtime). |
-| `<nuttx/typed/backend/usb_msc_storage.h>` | Static storage definition `os_usb_msc_instance` (restricted to generated `typed_firmware.c` and USB_MSC family runtime). |
-| `<nuttx/typed/backend/usb_net_storage.h>` | Static storage definition `os_usb_net_instance` (restricted to generated `typed_firmware.c` and USB_NET family runtime). |
-| `<nuttx/typed/backend/usb_serial_storage.h>` | Static storage definition `os_usb_serial_instance` (restricted to generated `typed_firmware.c` and USB_SERIAL family runtime). |
+| `<nuttx/typed/adc.h>` | Public typed adc API (`os_adc`, `os_adc_alias`, `os_adc_input_mode`). |
+| `<nuttx/typed/adc_stream.h>` | Public typed adc stream API (`os_adc_stream`, `os_adc_stream_alias`, `os_adc_stream_flags`). |
+| `<nuttx/typed/block.h>` | Public typed block API (`os_block`, `os_block_alias`, `os_block_media_kind`). |
+| `<nuttx/typed/can.h>` | Public typed can API (`os_can`, `os_can_alias`, `os_can_frame_flags`). |
+| `<nuttx/typed/console.h>` | Public typed console API (`os_console_early_initialize`, `os_console_late_initialize`). |
+| `<nuttx/typed/display.h>` | Public typed display API (`os_display`, `os_display_alias`, `os_display_pixel_format`). |
+| `<nuttx/typed/dma.h>` | Public typed dma API (`os_dma_dir`, `os_dma_heap_tier`, `os_dma_alloc_policy`). |
+| `<nuttx/typed/driver.h>` | Public typed driver API (`os_driver`). |
+| `<nuttx/typed/eth.h>` | Public typed eth API (`os_eth`, `os_eth_alias`, `os_eth_event_mask`). |
+| `<nuttx/typed/gpio.h>` | Public typed gpio API (`os_gpio`, `os_gpio_alias`, `os_gpio_level`). |
+| `<nuttx/typed/i2c.h>` | Public typed i2c API (`os_i2c`, `os_i2c_alias`, `os_i2c_slave_config`). |
+| `<nuttx/typed/mtd.h>` | Public typed mtd API (`os_mtd`, `os_mtd_alias`, `os_mtd_caps`). |
+| `<nuttx/typed/platform.h>` | Public typed platform API (`os_dtb_bytes`, `os_boot_flags`, `os_dtb_field_kind`). |
+| `<nuttx/typed/provider.h>` | Public typed provider API (`os_resource_kind`, `os_provider`, `os_resource`). |
+| `<nuttx/typed/pwm.h>` | Public typed pwm API (`os_pwm`, `os_pwm_alias`, `os_pwm_polarity`). |
+| `<nuttx/typed/spi.h>` | Public typed spi API (`os_spi`, `os_spi_alias`, `os_spi_mode`). |
+| `<nuttx/typed/types.h>` | Public typed types API (`os_status_code`, `os_error_domain`, `os_init_level`). |
+| `<nuttx/typed/uart.h>` | Public typed uart API (`os_uart`, `os_uart_alias`, `os_uart_parity`). |
+| `<nuttx/typed/usb_bulk.h>` | Public typed usb bulk API (`os_usb_bulk`, `os_usb_bulk_alias`, `os_usb_bulk_tx_flags`). |
+| `<nuttx/typed/usb_dev.h>` | Public typed usb dev API (`os_usb_dev`, `os_usb_dev_alias`, `os_usb_dev_event_mask`). |
+| `<nuttx/typed/usb_msc.h>` | Public typed usb msc API (`os_usb_msc`, `os_usb_msc_alias`, `os_usb_msc_event_mask`). |
+| `<nuttx/typed/usb_net.h>` | Public typed usb net API (`os_usb_net`, `os_usb_net_alias`, `os_usb_net_event_mask`). |
+| `<nuttx/typed/usb_serial.h>` | Public typed usb serial API (`os_usb_serial`, `os_usb_serial_alias`, `os_usb_serial_parity`). |
+| `<nuttx/typed/usb_spec.h>` | Public typed usb spec API (`os_usb_speed`, `os_usb_ep_type`, `os_usb_dir`). |
+| `<nuttx/typed/backend/adc.h>` | Backend contract for adc (`os_adc_family_config_t`, `os_adc_dev`, `os_adc_backend`). |
+| `<nuttx/typed/backend/adc_stream.h>` | Backend contract for adc stream (`os_adc_stream_family_config_t`, `os_adc_stream_dev`, `os_adc_stream_backend`). |
+| `<nuttx/typed/backend/block.h>` | Backend contract for block (`os_block_family_config_t`, `os_block_port`, `os_block_backend`). |
+| `<nuttx/typed/backend/can.h>` | Backend contract for can (`os_can_family_config_t`, `os_can_dev`, `os_can_backend`). |
+| `<nuttx/typed/backend/console_transport.h>` | Transport-agnostic byte-stream contract for /dev/console (zero void*). |
+| `<nuttx/typed/backend/display.h>` | Backend contract for display (`os_display_dev`, `os_display_backend`, `os_display_family_config_t`). |
+| `<nuttx/typed/backend/eth.h>` | Backend contract for eth (`os_eth_family_config_t`, `os_eth_dev`, `os_eth_backend`). |
+| `<nuttx/typed/backend/gpio.h>` | Backend contract for gpio (`os_gpio_phys_edge`, `os_gpio_family_config_t`, `os_gpio_dev`). |
+| `<nuttx/typed/backend/i2c.h>` | Backend contract for i2c (`os_i2c_family_config_t`, `os_i2c_step_flags`, `os_i2c_step_desc`). |
+| `<nuttx/typed/backend/mtd.h>` | Backend contract for mtd (`os_mtd_family_config_t`, `os_mtd_port`, `os_mtd_backend`). |
+| `<nuttx/typed/backend/netdev_bridge.h>` | Backend contract for netdev bridge (`os_netdev_bridge`, `os_netdev_bridge_ops`, `os_netdev_bridge_config`). |
+| `<nuttx/typed/backend/pwm.h>` | Backend contract for pwm (`os_pwm_family_config_t`, `os_pwm_dev`, `os_pwm_backend`). |
+| `<nuttx/typed/backend/sdmmc.h>` | Backend contract for sdmmc (`os_sdmmc_bus_width`, `os_sdmmc_timing`, `os_sdmmc_media_policy`). |
+| `<nuttx/typed/backend/spi.h>` | Backend contract for spi (`os_spi_family_config_t`, `os_spi_bus`, `os_spi_backend`). |
+| `<nuttx/typed/backend/sync.h>` | Backend contract for sync (`os_typed_sem_wait_deadline`, `os_typed_sem_drain`). |
+| `<nuttx/typed/backend/uart.h>` | Backend contract for uart (`os_uart_rx_mode`, `os_uart_delimiter`, `os_uart_family_config_t`). |
+| `<nuttx/typed/backend/usb_dev.h>` | Backend contract for usb dev (`os_usb_dev_family_config_t`, `os_usb_dev_port`, `os_usb_udc_backend`). |
+| `<nuttx/typed/backend/adc_storage.h>` | Static storage definition `struct os_adc_dev` (restricted to generated `typed_firmware.c` and ADC family runtime). |
+| `<nuttx/typed/backend/adc_stream_storage.h>` | Static storage definition `struct os_adc_stream_dev` (restricted to generated `typed_firmware.c` and ADC_STREAM family runtime). |
+| `<nuttx/typed/backend/block_storage.h>` | Static storage definition `struct os_block_port` (restricted to generated `typed_firmware.c` and BLOCK family runtime). |
+| `<nuttx/typed/backend/can_storage.h>` | Static storage definition `struct os_can_dev` (restricted to generated `typed_firmware.c` and CAN family runtime). |
+| `<nuttx/typed/backend/display_storage.h>` | Static storage definition `struct os_display_dev` (restricted to generated `typed_firmware.c` and DISPLAY family runtime). |
+| `<nuttx/typed/backend/eth_storage.h>` | Static storage definition `struct os_eth_dev` (restricted to generated `typed_firmware.c` and ETH family runtime). |
+| `<nuttx/typed/backend/gpio_storage.h>` | Static storage definition `struct os_gpio_dev` (restricted to generated `typed_firmware.c` and GPIO family runtime). |
+| `<nuttx/typed/backend/i2c_storage.h>` | Static storage definition `os_i2c_slave_session` (restricted to generated `typed_firmware.c` and I2C family runtime). |
+| `<nuttx/typed/backend/mtd_storage.h>` | Static storage definition `struct os_mtd_port` (restricted to generated `typed_firmware.c` and MTD family runtime). |
+| `<nuttx/typed/backend/pwm_storage.h>` | Static storage definition `struct os_pwm_dev` (restricted to generated `typed_firmware.c` and PWM family runtime). |
+| `<nuttx/typed/backend/spi_storage.h>` | Static storage definition `os_spi_slave_session` (restricted to generated `typed_firmware.c` and SPI family runtime). |
+| `<nuttx/typed/backend/uart_storage.h>` | Static storage definition `struct os_uart_port` (restricted to generated `typed_firmware.c` and UART family runtime). |
+| `<nuttx/typed/backend/usb_bulk_storage.h>` | Static storage definition `os_usb_bulk_hw_config` (restricted to generated `typed_firmware.c` and USB_BULK family runtime). |
+| `<nuttx/typed/backend/usb_dev_storage.h>` | Static storage definition `os_usb_ep0_stage` (restricted to generated `typed_firmware.c` and USB_DEV family runtime). |
+| `<nuttx/typed/backend/usb_msc_storage.h>` | Static storage definition `os_usb_msc_hw_config` (restricted to generated `typed_firmware.c` and USB_MSC family runtime). |
+| `<nuttx/typed/backend/usb_net_storage.h>` | Static storage definition `os_usb_net_hw_config` (restricted to generated `typed_firmware.c` and USB_NET family runtime). |
+| `<nuttx/typed/backend/usb_serial_storage.h>` | Static storage definition `os_usb_serial_hw_config` (restricted to generated `typed_firmware.c` and USB_SERIAL family runtime). |
 
 ## `<nuttx/typed/adc.h>`
+
+Public typed adc API (`os_adc`, `os_adc_alias`, `os_adc_input_mode`).
 
 - **Types**: `os_adc`, `os_adc_alias`, `os_adc_input_mode`, `os_adc_internal_kind`, `os_adc_info`, `os_adc_state`
 - **Macros**: `OS_ADC_INVALID`
 - **Functions**:
   - `os_adc_open(const os_adc_alias *alias, os_adc *out)`
   - `os_adc_open_path(const char *path, os_adc *out)`
+  - `os_adc_open_device(const struct os_device_desc *dev, os_adc *out)`
   - `os_adc_close(os_adc adc, os_deadline deadline)`
   - `os_adc_get_info(os_adc adc, os_adc_info *out)`
   - `os_adc_get_state(os_adc adc, os_adc_state *out)`
@@ -85,11 +89,14 @@
 
 ## `<nuttx/typed/adc_stream.h>`
 
+Public typed adc stream API (`os_adc_stream`, `os_adc_stream_alias`, `os_adc_stream_flags`).
+
 - **Types**: `os_adc_stream`, `os_adc_stream_alias`, `os_adc_stream_flags`, `os_adc_stream_rx_info`, `os_adc_stream_event_mask`, `os_adc_stream_listener`, `os_adc_stream_info`, `os_adc_stream_state`
-- **Macros**: `OS_ADC_STREAM_INVALID`
+- **Macros**: `OS_ADC_STREAM_INVALID`, `OS_ADC_STREAM_EV_ALL`
 - **Functions**:
   - `os_adc_stream_open(const os_adc_stream_alias *alias, os_adc_stream *out)`
   - `os_adc_stream_open_path(const char *path, os_adc_stream *out)`
+  - `os_adc_stream_open_device(const struct os_device_desc *dev, os_adc_stream *out)`
   - `os_adc_stream_close(os_adc_stream stream, os_deadline deadline)`
   - `os_adc_stream_get_info(os_adc_stream stream, os_adc_stream_info *out)`
   - `os_adc_stream_get_state(os_adc_stream stream, os_adc_stream_state *out)`
@@ -99,16 +106,17 @@
 
 ## `<nuttx/typed/block.h>`
 
-Managed block storage session API (`os_block`, `os_block_get_info`, `os_block_read`, `os_block_write`, `os_block_sync`, `os_block_trim`, `os_block_abort`, `os_block_watch_media`, `os_block_unwatch_media`, `os_block_automount_suspend`, `os_block_automount_resume`).
+Public typed block API (`os_block`, `os_block_alias`, `os_block_media_kind`).
 
-- **Types**: `os_block`, `os_block_alias`, `os_block_media_kind`, `os_block_flags`, `os_block_info`, `os_block_event_mask`, `os_block_listener`, `os_block_media_state`, `os_block_automount_info`
-- **Macros**: `OS_BLOCK_INVALID`
+- **Types**: `os_block`, `os_block_alias`, `os_block_media_kind`, `os_block_flags`, `os_block_info`, `os_block_event_mask`, `os_block_state`, `os_block_listener`, `os_block_media_state`, `os_block_automount_info`
+- **Macros**: `OS_BLOCK_INVALID`, `OS_BLOCK_EV_ALL`
 - **Functions**:
   - `os_block_open(const os_block_alias *alias, os_block *out)`
   - `os_block_open_path(const char *path, os_block *out)`
   - `os_block_open_device(const struct os_device_desc *dev, os_block *out)`
   - `os_block_close(os_block blk, os_deadline deadline)`
   - `os_block_get_info(os_block blk, os_block_info *out)`
+  - `os_block_get_state(os_block blk, os_block_state *out)`
   - `os_block_read(os_block blk, uint64_t start_lba, uint8_t *buf, uint32_t sector_count, os_deadline deadline)`
   - `os_block_write(os_block blk, uint64_t start_lba, const uint8_t *buf, uint32_t sector_count, os_deadline deadline)`
   - `os_block_sync(os_block blk, os_deadline deadline)`
@@ -137,11 +145,14 @@ Managed block storage session API (`os_block`, `os_block_get_info`, `os_block_re
 
 ## `<nuttx/typed/can.h>`
 
-- **Types**: `os_can`, `os_can_alias`, `os_can_frame_flags`, `os_can_frame`, `os_can_id_type`, `os_can_filter_kind`, `os_can_filter_action`, `os_can_filter`, `os_can_non_match_policy`, `os_can_global_filter`, `os_can_bus_state`, `os_can_lec`, `os_can_error_detail`, `os_can_info`, `os_can_state`, `os_can_event_mask`, `os_can_listener`
-- **Macros**: `OS_CAN_MAX_DATA_LEN`, `OS_CAN_CLASSIC_MAX_LEN`, `OS_CAN_STD_ID_MAX`, `OS_CAN_EXT_ID_MAX`, `OS_CAN_FILTER_IDX_NONE`, `OS_CAN_INVALID`
+Public typed can API (`os_can`, `os_can_alias`, `os_can_frame_flags`).
+
+- **Types**: `os_can`, `os_can_alias`, `os_can_frame_flags`, `os_can_frame`, `os_can_id_type`, `os_can_filter_kind`, `os_can_filter_action`, `os_can_filter`, `os_can_non_match_policy`, `os_can_global_filter`, `os_can_bus_state`, `os_can_lec`, `os_can_error_detail`, `os_can_state`, `os_can_event_mask`, `os_can_listener`
+- **Macros**: `OS_CAN_MAX_DATA_LEN`, `OS_CAN_CLASSIC_MAX_LEN`, `OS_CAN_STD_ID_MAX`, `OS_CAN_EXT_ID_MAX`, `OS_CAN_FILTER_IDX_NONE`, `OS_CAN_INVALID`, `OS_CAN_EV_ALL`
 - **Functions**:
   - `os_can_open(const os_can_alias *alias, os_can *out)`
   - `os_can_open_path(const char *path, os_can *out)`
+  - `os_can_open_device(const struct os_device_desc *dev, os_can *out)`
   - `os_can_close(os_can can, os_deadline deadline)`
   - `os_can_send(os_can can, const os_can_frame *frame, os_deadline deadline)`
   - `os_can_drain(os_can can, os_deadline deadline)`
@@ -157,13 +168,15 @@ Managed block storage session API (`os_block`, `os_block_get_info`, `os_block_re
 
 ## `<nuttx/typed/console.h>`
 
-Early-to-late `/dev/console` handoff lifecycle hooks.
+Public typed console API (`os_console_early_initialize`, `os_console_late_initialize`).
 
 - **Functions**:
   - `os_console_early_initialize(void)`
   - `os_console_late_initialize(void)`
 
 ## `<nuttx/typed/display.h>`
+
+Public typed display API (`os_display`, `os_display_alias`, `os_display_pixel_format`).
 
 - **Types**: `os_display`, `os_display_alias`, `os_display_pixel_format`, `os_display_caps`, `os_display_present_mode`, `os_display_map_mode`, `os_display_fb_flags`, `os_display_event_mask`, `os_display_listener`, `os_display_rect`, `os_display_fb_spec`, `os_display_fb`, `os_display_info`, `os_display_state`
 - **Macros**: `OS_DISPLAY_INVALID`, `OS_DISPLAY_FMT_BIT(fmt)`, `OS_DISPLAY_EV_ALL`, `OS_DISPLAY_BRIGHTNESS_MAX_PPM`
@@ -189,7 +202,7 @@ Early-to-late `/dev/console` handoff lifecycle hooks.
 
 ## `<nuttx/typed/dma.h>`
 
-Multi-master memory topology, D-Cache maintenance hooks (`clean`/`invalidate`/`clean_invalidate`), `os_transport_mode` (`Poll`/`Irq`/`Dma`), `os_family_dma_caps`, Cache-Line-aligned bounce pools, circular RX helpers, and segmented `os_dma_stream` API.
+Public typed dma API (`os_dma_dir`, `os_dma_heap_tier`, `os_dma_alloc_policy`).
 
 - **Types**: `os_dma_dir`, `os_dma_heap_tier`, `os_dma_alloc_policy`, `os_dma_sync_op`, `os_memory_access`, `os_cache_policy`, `os_memory_window`, `os_cache_ops`, `os_transport_mode`, `os_family_dma_caps`, `os_dma_heap_desc`, `os_onchip_heap_entry`, `os_onchip_heap_table_header`, `os_dma_mapping`, `os_dma_stream`, `os_dma_heap_info`
 - **Macros**: `OS_DMA_MASTER_CPU`, `OS_CACHE_ALIGNED(n)`, `OS_ONCHIP_HEAP_TABLE_MAGIC`, `OS_ONCHIP_HEAP_TABLE_VERSION`, `OS_DMA_MAPPING_NONE`
@@ -205,6 +218,7 @@ Multi-master memory topology, D-Cache maintenance hooks (`clean`/`invalidate`/`c
   - `os_dma_unregister_heap(const char *heap_name)`
   - `os_dma_alloc(uint8_t master_id, os_dma_alloc_policy policy, size_t bytes, size_t align, uint8_t **out_cpu_addr, uintptr_t *out_dma_addr)`
   - `os_dma_resolve_range(uint8_t master_id, uintptr_t cpu_addr, size_t len, uint8_t req_access, uintptr_t *out_dma_addr)`
+  - `os_dma_check_cpu_access(uintptr_t addr, size_t len, uint8_t req_access)`
   - `os_dma_sync_range(uintptr_t cpu_addr, size_t len, os_dma_sync_op op)`
   - `os_dma_alloc_from_heap(const char *heap_name, size_t bytes, size_t align, uint8_t **out_cpu_addr, uintptr_t *out_dma_addr)`
   - `os_dma_free(uint8_t *cpu_addr)`
@@ -229,19 +243,22 @@ Multi-master memory topology, D-Cache maintenance hooks (`clean`/`invalidate`/`c
 
 ## `<nuttx/typed/driver.h>`
 
-Typed driver descriptor and `OS_DRIVER` / `OS_DRIVER_DECLARE` registration macros.
+Public typed driver API (`os_driver`).
 
 - **Types**: `os_driver`
 - **Macros**: `OS_DRIVER_CONFIG_TYPE(sym, cfg_type)`, `OS_DRIVER_DECLARE(sym, cfg_type)`, `OS_DRIVER(sym, cfg_type, probe_fn)`, `OS_DRIVER_WITH_PRIV(sym, cfg_type, priv_type, probe_fn)`
 
 ## `<nuttx/typed/eth.h>`
 
+Public typed eth API (`os_eth`, `os_eth_alias`, `os_eth_event_mask`).
+
 - **Types**: `os_eth`, `os_eth_alias`, `os_eth_event_mask`, `os_eth_listener`, `os_eth_info`, `os_eth_state`
 - **Macros**: `OS_ETH_INVALID`, `OS_ETH_EV_ALL`
 - **Functions**:
   - `os_eth_open(const os_eth_alias *alias, os_eth *out)`
   - `os_eth_open_path(const char *path, os_eth *out)`
-  - `os_eth_close(os_eth eth)`
+  - `os_eth_open_device(const struct os_device_desc *dev, os_eth *out)`
+  - `os_eth_close(os_eth eth, os_deadline deadline)`
   - `os_eth_get_info(os_eth eth, os_eth_info *out)`
   - `os_eth_get_state(os_eth eth, os_eth_state *out)`
   - `os_eth_set_listener(os_eth eth, os_eth_listener *listener, uint32_t event_mask)`
@@ -250,8 +267,10 @@ Typed driver descriptor and `OS_DRIVER` / `OS_DRIVER_DECLARE` registration macro
 
 ## `<nuttx/typed/gpio.h>`
 
+Public typed gpio API (`os_gpio`, `os_gpio_alias`, `os_gpio_level`).
+
 - **Types**: `os_gpio`, `os_gpio_alias`, `os_gpio_level`, `os_gpio_direction`, `os_gpio_drive`, `os_gpio_pull`, `os_gpio_edge`, `os_gpio_caps`, `os_gpio_event`, `os_gpio_listener`, `os_gpio_info`, `os_gpio_state`
-- **Macros**: `OS_GPIO_INVALID`
+- **Macros**: `OS_GPIO_INVALID`, `OS_GPIO_EV_ALL`
 - **Functions**:
   - `os_gpio_open(const os_gpio_alias *alias, os_gpio *out)`
   - `os_gpio_open_path(const char *path, os_gpio *out)`
@@ -267,6 +286,8 @@ Typed driver descriptor and `OS_DRIVER` / `OS_DRIVER_DECLARE` registration macro
   - `os_gpio_abort(os_gpio gpio)`
 
 ## `<nuttx/typed/i2c.h>`
+
+Public typed i2c API (`os_i2c`, `os_i2c_alias`, `os_i2c_slave_config`).
 
 - **Types**: `os_i2c`, `os_i2c_alias`, `os_i2c_slave_config`, `os_i2c_msg_dir`, `os_i2c_msg_flags`, `os_i2c_msg`, `os_i2c_error_detail`, `os_i2c_state`
 - **Macros**: `OS_I2C_INVALID`
@@ -287,15 +308,17 @@ Typed driver descriptor and `OS_DRIVER` / `OS_DRIVER_DECLARE` registration macro
 
 ## `<nuttx/typed/mtd.h>`
 
-NOR/NAND flash MTD storage session API (`os_mtd_get_info`, `os_mtd_read`, `os_mtd_write`, `os_mtd_erase`).
+Public typed mtd API (`os_mtd`, `os_mtd_alias`, `os_mtd_caps`).
 
-- **Types**: `os_mtd`, `os_mtd_alias`, `os_mtd_caps`, `os_mtd_info`, `os_mtd_xip_view`
+- **Types**: `os_mtd`, `os_mtd_alias`, `os_mtd_caps`, `os_mtd_info`, `os_mtd_xip_view`, `os_mtd_state`
 - **Macros**: `OS_MTD_INVALID`
 - **Functions**:
   - `os_mtd_open(const os_mtd_alias *alias, os_mtd *out)`
   - `os_mtd_open_path(const char *path, os_mtd *out)`
+  - `os_mtd_open_device(const struct os_device_desc *dev, os_mtd *out)`
   - `os_mtd_close(os_mtd mtd, os_deadline deadline)`
   - `os_mtd_get_info(os_mtd mtd, os_mtd_info *out)`
+  - `os_mtd_get_state(os_mtd mtd, os_mtd_state *out)`
   - `os_mtd_read(os_mtd mtd, uint64_t offset, uint8_t *buf, uint32_t len, os_deadline deadline)`
   - `os_mtd_write(os_mtd mtd, uint64_t offset, const uint8_t *buf, uint32_t len, os_deadline deadline)`
   - `os_mtd_erase(os_mtd mtd, uint64_t offset, uint64_t len, os_deadline deadline)`
@@ -304,10 +327,10 @@ NOR/NAND flash MTD storage session API (`os_mtd_get_info`, `os_mtd_read`, `os_mt
 
 ## `<nuttx/typed/platform.h>`
 
-Standard FDT (`0xd00dfeed`) validation, `os_device_desc`, `os_platform_boot` / `os_platform_boot_partition` / `os_platform_boot_late`, SoC lifecycle hooks, `os_board_late_hook`, alias/path resolution, and resource helpers.
+Public typed platform API (`os_dtb_bytes`, `os_boot_flags`, `os_dtb_field_kind`).
 
-- **Types**: `os_dtb_bytes`, `os_boot_flags`, `os_dtb_field_kind`, `os_dtb_field_desc`, `os_family_entry`, `os_storage_pool_desc`, `os_driver_entry`, `os_provider_entry`, `os_device_state`, `os_device_desc`, `os_alias_entry`, `os_platform_boot_desc`
-- **Macros**: `OS_DTB_FDT_MAGIC`, `OS_DTB_FORMAT_VERSION`, `OS_DTB_FINGERPRINT_BYTES`, `OS_DTB_BYTES_MAX_LEN`, `OS_FAMILY_FLAG_SESSION_PARKED`
+- **Types**: `os_dtb_bytes`, `os_boot_flags`, `os_dtb_field_kind`, `os_dtb_field_desc`, `os_family_entry`, `os_storage_pool_desc`, `os_driver_entry`, `os_provider_entry`, `os_device_state`, `os_device_desc`, `os_device_alias`, `os_alias_entry`, `os_platform_boot_desc`
+- **Macros**: `OS_DTB_FDT_MAGIC`, `OS_DTB_FORMAT_VERSION`, `OS_DTB_FINGERPRINT_BYTES`, `OS_DTB_BYTES_MAX_LEN`, `OS_FAMILY_FLAG_SESSION_PARKED`, `OS_FAMILY_FLAG_CONSOLE_CAPABLE`
 - **Functions**:
   - `os_dtb_valid(const uint8_t *blob, uint32_t max_bytes, const uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES])`
   - `os_dtb_check(const uint8_t *blob, uint32_t max_bytes, const uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES], uint32_t *out_boot_flags)`
@@ -329,10 +352,14 @@ Standard FDT (`0xd00dfeed`) validation, `os_device_desc`, `os_platform_boot` / `
   - `os_platform_device_count(void)`
   - `os_platform_device_at(uint32_t index)`
   - `os_platform_find_by_name(const char *name)`
+  - `os_platform_find_family(os_family_kind family)`
   - `os_platform_chosen_console(void)`
+  - `os_platform_chosen_console_ops(void)`
   - `os_platform_last_boot_error(void)`
   - `os_platform_resolve_alias(const char *alias_name, bool optional, os_family_kind expected_family, const os_device_desc **out_dev)`
   - `os_platform_resolve_path(const char *path, os_family_kind expected_family, const os_device_desc **out_dev)`
+  - `os_platform_resolve_device_alias(const os_device_alias *alias, const char *expected_compatible, const os_device_desc **out_dev)`
+  - `os_platform_resolve_device_path(const char *path, const char *expected_compatible, const os_device_desc **out_dev)`
   - `os_device_clock_enable(const os_device_desc *dev)`
   - `os_device_clock_disable(const os_device_desc *dev)`
   - `os_device_clock_rate_hz(const os_device_desc *dev, uint32_t index, uint64_t *out_hz)`
@@ -348,12 +375,14 @@ Standard FDT (`0xd00dfeed`) validation, `os_device_desc`, `os_platform_boot` / `
 
 ## `<nuttx/typed/provider.h>`
 
-Shared infrastructure resource providers (`CLOCK`, `PIN`, `IRQ`, `DMA`) and declaration macros.
+Public typed provider API (`os_resource_kind`, `os_provider`, `os_resource`).
 
 - **Types**: `os_resource_kind`, `os_provider`, `os_resource`, `os_clock_provider`, `os_pin_provider`, `os_irq_listener`, `os_irq_provider`, `os_dma_token`, `os_dma_provider`
 - **Macros**: `OS_PROVIDER_CONFIG_TYPE(sym, cfg_type)`, `OS_CLOCK_PROVIDER_DECLARE(sym, cfg_type)`, `OS_PIN_PROVIDER_DECLARE(sym, cfg_type)`, `OS_IRQ_PROVIDER_DECLARE(sym, cfg_type)`, `OS_DMA_PROVIDER_DECLARE(sym, cfg_type)`, `OS_CLOCK_PROVIDER(sym, cfg_type, enable_fn, disable_fn, rate_fn)`, `OS_PIN_PROVIDER(sym, cfg_type, apply_fn, release_fn)`, `OS_IRQ_PROVIDER(sym, cfg_type, enable_fn, disable_fn, attach_fn)`, `OS_DMA_PROVIDER(sym, cfg_type, reserve_fn, release_fn)`
 
 ## `<nuttx/typed/pwm.h>`
+
+Public typed pwm API (`os_pwm`, `os_pwm_alias`, `os_pwm_polarity`).
 
 - **Types**: `os_pwm`, `os_pwm_alias`, `os_pwm_polarity`, `os_pwm_idle_level`, `os_pwm_info`, `os_pwm_state`
 - **Macros**: `OS_PWM_DUTY_PPM_MAX`, `OS_PWM_FREQ_HZ(hz)`, `OS_PWM_INVALID`
@@ -361,7 +390,7 @@ Shared infrastructure resource providers (`CLOCK`, `PIN`, `IRQ`, `DMA`) and decl
   - `os_pwm_open(const os_pwm_alias *alias, os_pwm *out)`
   - `os_pwm_open_path(const char *path, os_pwm *out)`
   - `os_pwm_open_device(const struct os_device_desc *dev, os_pwm *out)`
-  - `os_pwm_close(os_pwm pwm)`
+  - `os_pwm_close(os_pwm pwm, os_deadline deadline)`
   - `os_pwm_start(os_pwm pwm)`
   - `os_pwm_stop(os_pwm pwm)`
   - `os_pwm_set_duty_ppm(os_pwm pwm, uint32_t duty_ppm)`
@@ -373,15 +402,17 @@ Shared infrastructure resource providers (`CLOCK`, `PIN`, `IRQ`, `DMA`) and decl
 
 ## `<nuttx/typed/spi.h>`
 
-Multi-slave SPI bus session API with per-transaction bus arbitration and `keep_cs_active` sequences.
+Public typed spi API (`os_spi`, `os_spi_alias`, `os_spi_mode`).
 
-- **Types**: `os_spi`, `os_spi_alias`, `os_spi_mode`, `os_spi_slave_config`, `os_spi_transfer_desc`
+- **Types**: `os_spi`, `os_spi_alias`, `os_spi_mode`, `os_spi_slave_config`, `os_spi_transfer_desc`, `os_spi_info`, `os_spi_state`
 - **Macros**: `OS_SPI_INVALID`, `OS_SPI_CS_NONE`
 - **Functions**:
   - `os_spi_open(const os_spi_alias *alias, const os_spi_slave_config *slave, os_spi *out)`
   - `os_spi_open_path(const char *path, const os_spi_slave_config *slave, os_spi *out)`
   - `os_spi_open_device(const struct os_device_desc *bus_dev, const os_spi_slave_config *slave, os_spi *out)`
   - `os_spi_close(os_spi spi, os_deadline deadline)`
+  - `os_spi_get_info(os_spi spi, os_spi_info *out)`
+  - `os_spi_get_state(os_spi spi, os_spi_state *out)`
   - `os_spi_transfer(os_spi spi, const uint8_t *tx_buf, uint8_t *rx_buf, uint32_t len, os_deadline deadline)`
   - `os_spi_transfer_seq(os_spi spi, const os_spi_transfer_desc *segs, uint32_t seg_count, os_deadline deadline)`
   - `os_spi_send(os_spi spi, const uint8_t *tx_buf, uint32_t len, os_deadline deadline)`
@@ -390,20 +421,21 @@ Multi-slave SPI bus session API with per-transaction bus arbitration and `keep_c
 
 ## `<nuttx/typed/types.h>`
 
-Status codes, error domains, init levels, deadlines, and intrusive container recovery.
+Public typed types API (`os_status_code`, `os_error_domain`, `os_init_level`).
 
 - **Types**: `os_status_code`, `os_error_domain`, `os_init_level`, `os_family_kind`, `os_result`, `os_deadline`
 - **Macros**: `OS_RESULT_OK`, `OS_TRY(expr)`, `OS_DEADLINE_INFINITE`, `OS_DEADLINE_IMMEDIATE`, `OS_DEADLINE_MS(ms)`, `OS_CONTAINER_OF(ptr, type, member)`
 - **Functions**:
   - `os_typed_now_ns(void)`
   - `os_typed_sleep_us(uint32_t us)`
+  - `os_deadline_after_ms(uint32_t ms)`
 
 ## `<nuttx/typed/uart.h>`
 
-Point-to-point exclusive UART session API (`open -> send / read -> close`), single kernel RX ring, `os_uart_listener`, and diagnostics.
+Public typed uart API (`os_uart`, `os_uart_alias`, `os_uart_parity`).
 
 - **Types**: `os_uart`, `os_uart_alias`, `os_uart_parity`, `os_uart_line`, `os_uart_rx_flags`, `os_uart_rx_info`, `os_uart_event_mask`, `os_uart_listener`, `os_uart_info`, `os_uart_state`
-- **Macros**: `OS_UART_INVALID`
+- **Macros**: `OS_UART_INVALID`, `OS_UART_EV_ALL`
 - **Functions**:
   - `os_uart_open(const os_uart_alias *alias, os_uart *out)`
   - `os_uart_open_path(const char *path, os_uart *out)`
@@ -420,51 +452,60 @@ Point-to-point exclusive UART session API (`open -> send / read -> close`), sing
 
 ## `<nuttx/typed/usb_bulk.h>`
 
-Typed USB Vendor Bulk (WinUSB) packet API (`os_usb_bulk_open`, `send_packet`, `recv_packet`, `abort`, `is_connected`, `set_listener`).
+Public typed usb bulk API (`os_usb_bulk`, `os_usb_bulk_alias`, `os_usb_bulk_tx_flags`).
 
-- **Types**: `os_usb_bulk`, `os_usb_bulk_alias`, `os_usb_bulk_tx_flags`, `os_usb_bulk_event_mask`, `os_usb_bulk_listener`
+- **Types**: `os_usb_bulk`, `os_usb_bulk_alias`, `os_usb_bulk_tx_flags`, `os_usb_bulk_event_mask`, `os_usb_bulk_info`, `os_usb_bulk_state`, `os_usb_bulk_listener`
 - **Macros**: `OS_USB_BULK_INVALID`, `OS_USB_BULK_EV_ALL`
 - **Functions**:
   - `os_usb_bulk_open(const os_usb_bulk_alias *alias, os_usb_bulk *out)`
   - `os_usb_bulk_open_path(const char *path, os_usb_bulk *out)`
+  - `os_usb_bulk_open_device(const struct os_device_desc *dev, os_usb_bulk *out)`
   - `os_usb_bulk_close(os_usb_bulk bulk, os_deadline deadline)`
   - `os_usb_bulk_send_packet(os_usb_bulk bulk, const uint8_t *buf, uint32_t len, uint32_t flags, os_deadline deadline, uint32_t *out_sent)`
   - `os_usb_bulk_recv_packet(os_usb_bulk bulk, uint8_t *buf, uint32_t cap, os_deadline deadline, uint32_t *out_len)`
   - `os_usb_bulk_abort(os_usb_bulk bulk)`
-  - `os_usb_bulk_is_connected(os_usb_bulk bulk, bool *out_connected)`
+  - `os_usb_bulk_get_info(os_usb_bulk bulk, os_usb_bulk_info *out)`
+  - `os_usb_bulk_get_state(os_usb_bulk bulk, os_usb_bulk_state *out)`
   - `os_usb_bulk_set_listener(os_usb_bulk bulk, os_usb_bulk_listener *listener, uint32_t event_mask)`
 
 ## `<nuttx/typed/usb_dev.h>`
 
-Typed USB Device controller API (`os_usb_dev_open`, `connect`, `disconnect`, `set_serial_string`, `get_state`, multi-observer `watch`/`unwatch`, cursor-based `wait_event`).
+Public typed usb dev API (`os_usb_dev`, `os_usb_dev_alias`, `os_usb_dev_event_mask`).
 
-- **Types**: `os_usb_dev`, `os_usb_dev_alias`, `os_usb_dev_event_mask`, `os_usb_dev_state_info`, `os_usb_dev_listener`
+- **Types**: `os_usb_dev`, `os_usb_dev_alias`, `os_usb_dev_event_mask`, `os_usb_dev_info`, `os_usb_dev_state_info`, `os_usb_dev_listener`
 - **Macros**: `OS_USB_DEV_INVALID`, `OS_USB_DEV_EV_ALL`
 - **Functions**:
   - `os_usb_dev_open(const os_usb_dev_alias *alias, os_usb_dev *out)`
   - `os_usb_dev_open_path(const char *path, os_usb_dev *out)`
-  - `os_usb_dev_close(os_usb_dev dev)`
+  - `os_usb_dev_open_device(const struct os_device_desc *dev, os_usb_dev *out)`
+  - `os_usb_dev_close(os_usb_dev dev, os_deadline deadline)`
+  - `os_usb_dev_get_info(os_usb_dev dev, os_usb_dev_info *out)`
   - `os_usb_dev_connect(os_usb_dev dev)`
   - `os_usb_dev_disconnect(os_usb_dev dev)`
   - `os_usb_dev_set_serial_string(os_usb_dev dev, const char *ascii_serial)`
   - `os_usb_dev_get_state(const os_usb_dev_alias *alias, os_usb_dev_state_info *out)`
   - `os_usb_dev_get_state_path(const char *path, os_usb_dev_state_info *out)`
+  - `os_usb_dev_get_state_device(const struct os_device_desc *dev, os_usb_dev_state_info *out)`
   - `os_usb_dev_watch(const os_usb_dev_alias *alias, os_usb_dev_listener *listener, uint32_t event_mask, os_usb_dev_state_info *out_initial)`
   - `os_usb_dev_watch_path(const char *path, os_usb_dev_listener *listener, uint32_t event_mask, os_usb_dev_state_info *out_initial)`
+  - `os_usb_dev_watch_device(const struct os_device_desc *dev, os_usb_dev_listener *listener, uint32_t event_mask, os_usb_dev_state_info *out_initial)`
   - `os_usb_dev_unwatch(const os_usb_dev_alias *alias, os_usb_dev_listener *listener)`
   - `os_usb_dev_unwatch_path(const char *path, os_usb_dev_listener *listener)`
+  - `os_usb_dev_unwatch_device(const struct os_device_desc *dev, os_usb_dev_listener *listener)`
   - `os_usb_dev_wait_event(const os_usb_dev_alias *alias, uint32_t event_mask, uint32_t *inout_seq, os_deadline deadline, uint32_t *out_events)`
   - `os_usb_dev_wait_event_path(const char *path, uint32_t event_mask, uint32_t *inout_seq, os_deadline deadline, uint32_t *out_events)`
+  - `os_usb_dev_wait_event_device(const struct os_device_desc *dev, uint32_t event_mask, uint32_t *inout_seq, os_deadline deadline, uint32_t *out_events)`
 
 ## `<nuttx/typed/usb_msc.h>`
 
-Typed USB Mass Storage (BOT + SCSI) card reader mechanism API (`os_usb_msc_open`, `attach_media`, `detach_media`, `poll_step`, `service_start`/`stop`, `wait_event`, `get_state`).
+Public typed usb msc API (`os_usb_msc`, `os_usb_msc_alias`, `os_usb_msc_event_mask`).
 
-- **Types**: `os_usb_msc`, `os_usb_msc_alias`, `os_usb_msc_event_mask`, `os_usb_msc_state`, `os_usb_msc_listener`, `os_usb_msc_service_config`
+- **Types**: `os_usb_msc`, `os_usb_msc_alias`, `os_usb_msc_event_mask`, `os_usb_msc_info`, `os_usb_msc_state`, `os_usb_msc_listener`, `os_usb_msc_service_config`
 - **Macros**: `OS_USB_MSC_INVALID`, `OS_USB_MSC_EV_ALL`
 - **Functions**:
   - `os_usb_msc_open(const os_usb_msc_alias *alias, os_usb_msc *out)`
   - `os_usb_msc_open_path(const char *path, os_usb_msc *out)`
+  - `os_usb_msc_open_device(const struct os_device_desc *dev, os_usb_msc *out)`
   - `os_usb_msc_close(os_usb_msc msc, os_deadline deadline)`
   - `os_usb_msc_attach_media(os_usb_msc msc, const os_block_alias *block_alias, bool read_only)`
   - `os_usb_msc_attach_media_path(os_usb_msc msc, const char *block_path, bool read_only)`
@@ -473,49 +514,55 @@ Typed USB Mass Storage (BOT + SCSI) card reader mechanism API (`os_usb_msc_open`
   - `os_usb_msc_abort(os_usb_msc msc)`
   - `os_usb_msc_service_start(os_usb_msc msc, const os_usb_msc_service_config *cfg)`
   - `os_usb_msc_service_stop(os_usb_msc msc, os_deadline deadline)`
+  - `os_usb_msc_get_info(os_usb_msc msc, os_usb_msc_info *out)`
   - `os_usb_msc_get_state(os_usb_msc msc, os_usb_msc_state *out)`
   - `os_usb_msc_set_listener(os_usb_msc msc, os_usb_msc_listener *listener, uint32_t event_mask)`
   - `os_usb_msc_wait_event(os_usb_msc msc, uint32_t event_mask, os_deadline deadline, uint32_t *out_events)`
 
 ## `<nuttx/typed/usb_net.h>`
 
-Typed USB CDC-NCM virtual Ethernet observation API (`os_usb_net_open`, `close`, `get_info`, `get_stats`, `set_listener`).
+Public typed usb net API (`os_usb_net`, `os_usb_net_alias`, `os_usb_net_event_mask`).
 
-- **Types**: `os_usb_net`, `os_usb_net_alias`, `os_usb_net_event_mask`, `os_usb_net_info`, `os_usb_net_stats`, `os_usb_net_listener`
+- **Types**: `os_usb_net`, `os_usb_net_alias`, `os_usb_net_event_mask`, `os_usb_net_info`, `os_usb_net_state`, `os_usb_net_listener`
 - **Macros**: `OS_USB_NET_INVALID`, `OS_USB_NET_EV_ALL`
 - **Functions**:
   - `os_usb_net_open(const os_usb_net_alias *alias, os_usb_net *out)`
   - `os_usb_net_open_path(const char *path, os_usb_net *out)`
-  - `os_usb_net_close(os_usb_net net)`
+  - `os_usb_net_open_device(const struct os_device_desc *dev, os_usb_net *out)`
+  - `os_usb_net_close(os_usb_net net, os_deadline deadline)`
   - `os_usb_net_get_info(os_usb_net net, os_usb_net_info *out)`
-  - `os_usb_net_get_stats(os_usb_net net, os_usb_net_stats *out)`
+  - `os_usb_net_get_state(os_usb_net net, os_usb_net_state *out)`
   - `os_usb_net_set_listener(os_usb_net net, os_usb_net_listener *listener, uint32_t event_mask)`
 
 ## `<nuttx/typed/usb_serial.h>`
 
-Typed USB CDC-ACM virtual serial API (`os_usb_serial_open`, `read`, `write`, `drain`, `abort`, `get_state`, `set_listener`).
+Public typed usb serial API (`os_usb_serial`, `os_usb_serial_alias`, `os_usb_serial_parity`).
 
-- **Types**: `os_usb_serial`, `os_usb_serial_alias`, `os_usb_serial_parity`, `os_usb_serial_line_coding`, `os_usb_serial_event_mask`, `os_usb_serial_state`, `os_usb_serial_listener`
+- **Types**: `os_usb_serial`, `os_usb_serial_alias`, `os_usb_serial_parity`, `os_usb_serial_line_coding`, `os_usb_serial_event_mask`, `os_usb_serial_info`, `os_usb_serial_state`, `os_usb_serial_listener`
 - **Macros**: `OS_USB_SERIAL_INVALID`, `OS_USB_SERIAL_EV_ALL`
 - **Functions**:
   - `os_usb_serial_open(const os_usb_serial_alias *alias, os_usb_serial *out)`
   - `os_usb_serial_open_path(const char *path, os_usb_serial *out)`
+  - `os_usb_serial_open_device(const struct os_device_desc *dev, os_usb_serial *out)`
   - `os_usb_serial_close(os_usb_serial ser, os_deadline deadline)`
   - `os_usb_serial_read(os_usb_serial ser, uint8_t *buf, uint32_t cap, os_deadline deadline, uint32_t *out_read)`
   - `os_usb_serial_write(os_usb_serial ser, const uint8_t *buf, uint32_t len, os_deadline deadline, uint32_t *out_written)`
   - `os_usb_serial_drain(os_usb_serial ser, os_deadline deadline)`
   - `os_usb_serial_abort(os_usb_serial ser)`
+  - `os_usb_serial_get_info(os_usb_serial ser, os_usb_serial_info *out)`
   - `os_usb_serial_get_state(os_usb_serial ser, os_usb_serial_state *out)`
   - `os_usb_serial_set_listener(os_usb_serial ser, os_usb_serial_listener *listener, uint32_t event_mask)`
 
 ## `<nuttx/typed/usb_spec.h>`
 
-Shared USB 2.0 / CDC-ACM / CDC-NCM / MSC BOT / SCSI / MS OS 2.0 protocol constants, setup packet layout, and alignment-safe endianness helpers.
+Public typed usb spec API (`os_usb_speed`, `os_usb_ep_type`, `os_usb_dir`).
 
 - **Types**: `os_usb_speed`, `os_usb_ep_type`, `os_usb_dir`, `os_usb_device_state`, `os_usb_setup_packet`
 - **Macros**: `OS_USB_REQ_DIR_MASK`, `OS_USB_REQ_DIR_OUT`, `OS_USB_REQ_DIR_IN`, `OS_USB_REQ_TYPE_MASK`, `OS_USB_REQ_TYPE_STANDARD`, `OS_USB_REQ_TYPE_CLASS`, `OS_USB_REQ_TYPE_VENDOR`, `OS_USB_REQ_RECIP_MASK`, `OS_USB_REQ_RECIP_DEVICE`, `OS_USB_REQ_RECIP_INTERFACE`, `OS_USB_REQ_RECIP_ENDPOINT`, `OS_USB_REQ_RECIP_OTHER`, `OS_USB_REQ_GET_STATUS`, `OS_USB_REQ_CLEAR_FEATURE`, `OS_USB_REQ_SET_FEATURE`, `OS_USB_REQ_SET_ADDRESS`, `OS_USB_REQ_GET_DESCRIPTOR`, `OS_USB_REQ_SET_DESCRIPTOR`, `OS_USB_REQ_GET_CONFIGURATION`, `OS_USB_REQ_SET_CONFIGURATION`, `OS_USB_REQ_GET_INTERFACE`, `OS_USB_REQ_SET_INTERFACE`, `OS_USB_REQ_SYNCH_FRAME`, `OS_USB_FEAT_ENDPOINT_HALT`, `OS_USB_FEAT_DEVICE_REMOTE_WAKEUP`, `OS_USB_FEAT_TEST_MODE`, `OS_USB_DESC_DEVICE`, `OS_USB_DESC_CONFIGURATION`, `OS_USB_DESC_STRING`, `OS_USB_DESC_INTERFACE`, `OS_USB_DESC_ENDPOINT`, `OS_USB_DESC_DEVICE_QUALIFIER`, `OS_USB_DESC_OTHER_SPEED_CONFIGURATION`, `OS_USB_DESC_INTERFACE_POWER`, `OS_USB_DESC_OTG`, `OS_USB_DESC_DEBUG`, `OS_USB_DESC_IAD`, `OS_USB_DESC_BOS`, `OS_USB_DESC_DEVICE_CAPABILITY`, `OS_USB_DESC_CS_INTERFACE`, `OS_USB_DESC_CS_ENDPOINT`, `OS_USB_DESC_OFF_LENGTH`, `OS_USB_DESC_OFF_TYPE`, `OS_USB_DEV_DESC_LEN`, `OS_USB_DEV_DESC_OFF_ISERIAL`, `OS_USB_DEV_QUAL_DESC_LEN`, `OS_USB_CFG_DESC_LEN`, `OS_USB_CFG_DESC_OFF_TOTLEN`, `OS_USB_IF_DESC_LEN`, `OS_USB_EP_DESC_LEN`, `OS_USB_IAD_DESC_LEN`, `OS_USB_BOS_DESC_HDR_LEN`, `OS_USB_EP0_MPS`, `OS_USB_FS_BULK_MPS`, `OS_USB_HS_BULK_MPS`, `OS_USB_INT_DEFAULT_MPS`, `OS_USB_CLASS_CDC`, `OS_USB_CLASS_MSC`, `OS_USB_CLASS_CDC_DATA`, `OS_USB_CLASS_MISC`, `OS_USB_CLASS_VENDOR`, `OS_USB_SUBCLASS_ACM`, `OS_USB_SUBCLASS_NCM`, `OS_USB_SUBCLASS_SCSI`, `OS_USB_PROTOCOL_BOT`, `OS_USB_PROTOCOL_NTB`, `OS_USB_CDC_REQ_SET_LINE_CODING`, `OS_USB_CDC_REQ_GET_LINE_CODING`, `OS_USB_CDC_REQ_SET_CONTROL_LINE_STATE`, `OS_USB_CDC_REQ_SEND_BREAK`, `OS_USB_CDC_REQ_SET_ETH_PACKET_FILTER`, `OS_USB_CDC_REQ_GET_NTB_PARAMETERS`, `OS_USB_CDC_REQ_GET_NET_ADDRESS`, `OS_USB_CDC_REQ_SET_NET_ADDRESS`, `OS_USB_CDC_REQ_GET_NTB_FORMAT`, `OS_USB_CDC_REQ_SET_NTB_FORMAT`, `OS_USB_CDC_REQ_GET_NTB_INPUT_SIZE`, `OS_USB_CDC_REQ_SET_NTB_INPUT_SIZE`, `OS_USB_CDC_REQ_GET_MAX_DATAGRAM_SIZE`, `OS_USB_CDC_REQ_SET_MAX_DATAGRAM_SIZE`, `OS_USB_CDC_NOTIF_NETWORK_CONNECTION`, `OS_USB_CDC_NOTIF_SERIAL_STATE`, `OS_USB_CDC_NOTIF_CONN_SPEED_CHANGE`, `OS_USB_CDC_CLS_DTR`, `OS_USB_CDC_CLS_RTS`, `OS_USB_NCM_NTH16_SIG`, `OS_USB_NCM_NDP16_NOCRC_SIG`, `OS_USB_NCM_NDP16_CRC_SIG`, `OS_USB_NCM_NTH16_LEN`, `OS_USB_NCM_NDP16_MIN_LEN`, `OS_USB_NCM_NTB_PARAMS_LEN`, `OS_USB_NCM_FS_LINK_BPS`, `OS_USB_NCM_HS_LINK_BPS`, `OS_USB_MSC_REQ_GET_MAX_LUN`, `OS_USB_MSC_REQ_BOT_RESET`, `OS_USB_MSC_CBW_SIG`, `OS_USB_MSC_CSW_SIG`, `OS_USB_MSC_CBW_LEN`, `OS_USB_MSC_CSW_LEN`, `OS_USB_MSC_CBW_FLAG_DATA_IN`, `OS_USB_MSC_CSW_STATUS_PASSED`, `OS_USB_MSC_CSW_STATUS_FAILED`, `OS_USB_MSC_CSW_STATUS_PHASE_ERROR`, `OS_USB_SCSI_TEST_UNIT_READY`, `OS_USB_SCSI_REQUEST_SENSE`, `OS_USB_SCSI_INQUIRY`, `OS_USB_SCSI_MODE_SENSE_6`, `OS_USB_SCSI_START_STOP_UNIT`, `OS_USB_SCSI_PREVENT_ALLOW_REMOVAL`, `OS_USB_SCSI_READ_FORMAT_CAPACITIES`, `OS_USB_SCSI_READ_CAPACITY_10`, `OS_USB_SCSI_READ_10`, `OS_USB_SCSI_WRITE_10`, `OS_USB_SCSI_VERIFY_10`, `OS_USB_SCSI_SYNCHRONIZE_CACHE_10`, `OS_USB_SCSI_MODE_SENSE_10`, `OS_USB_SCSI_REPORT_LUNS`, `OS_USB_SCSI_SENSE_NO_SENSE`, `OS_USB_SCSI_SENSE_NOT_READY`, `OS_USB_SCSI_SENSE_MEDIUM_ERROR`, `OS_USB_SCSI_SENSE_HARDWARE_ERROR`, `OS_USB_SCSI_SENSE_ILLEGAL_REQUEST`, `OS_USB_SCSI_SENSE_UNIT_ATTENTION`, `OS_USB_SCSI_SENSE_DATA_PROTECT`, `OS_USB_SCSI_ASC_WRITE_ERROR`, `OS_USB_SCSI_ASC_UNRECOVERED_READ`, `OS_USB_SCSI_ASC_INVALID_CMD`, `OS_USB_SCSI_ASC_LBA_OUT_OF_RANGE`, `OS_USB_SCSI_ASC_INVALID_FIELD_IN_CDB`, `OS_USB_SCSI_ASC_WRITE_PROTECTED`, `OS_USB_SCSI_ASC_MEDIUM_CHANGED`, `OS_USB_SCSI_ASC_MEDIUM_NOT_PRESENT`, `OS_USB_MSOS20_INDEX_GET_DESC_SET`, `OS_USB_MSOS20_INDEX_SET_ALT_ENUM`, `OS_USB_MSOS20_SET_HEADER_DESC`, `OS_USB_MSOS20_SUBSET_HEADER_CONFIG`, `OS_USB_MSOS20_SUBSET_HEADER_FUNCTION`, `OS_USB_MSOS20_FEATURE_COMPATIBLE_ID`, `OS_USB_MSOS20_FEATURE_REG_PROPERTY`, `OS_USB_MSOS20_REG_MULTI_SZ`, `OS_USB_MSOS20_WIN_VER_BLUE`
 
 ## `<nuttx/typed/backend/adc.h>`
+
+Backend contract for adc (`os_adc_family_config_t`, `os_adc_dev`, `os_adc_backend`).
 
 - **Types**: `os_adc_family_config_t`, `os_adc_dev`, `os_adc_backend`, `os_adc_backend_ops`
 - **Functions**:
@@ -523,6 +570,8 @@ Shared USB 2.0 / CDC-ACM / CDC-NCM / MSC BOT / SCSI / MS OS 2.0 protocol constan
   - `os_adc_family_reset(void)`
 
 ## `<nuttx/typed/backend/adc_stream.h>`
+
+Backend contract for adc stream (`os_adc_stream_family_config_t`, `os_adc_stream_dev`, `os_adc_stream_backend`).
 
 - **Types**: `os_adc_stream_family_config_t`, `os_adc_stream_dev`, `os_adc_stream_backend`, `os_adc_stream_backend_ops`
 - **Functions**:
@@ -533,7 +582,7 @@ Shared USB 2.0 / CDC-ACM / CDC-NCM / MSC BOT / SCSI / MS OS 2.0 protocol constan
 
 ## `<nuttx/typed/backend/block.h>`
 
-Intrusive `os_block_backend` contract, `os_block_family_config_t` (`vfs_path`, sector bounce slice, `os_family_dma_caps`), and media event notification helpers.
+Backend contract for block (`os_block_family_config_t`, `os_block_port`, `os_block_backend`).
 
 - **Types**: `os_block_family_config_t`, `os_block_port`, `os_block_backend`, `os_block_backend_ops`
 - **Functions**:
@@ -544,6 +593,8 @@ Intrusive `os_block_backend` contract, `os_block_family_config_t` (`vfs_path`, s
 
 ## `<nuttx/typed/backend/can.h>`
 
+Backend contract for can (`os_can_family_config_t`, `os_can_dev`, `os_can_backend`).
+
 - **Types**: `os_can_family_config_t`, `os_can_dev`, `os_can_backend`, `os_can_hw_state`, `os_can_backend_ops`
 - **Functions**:
   - `os_can_backend_register(const os_device_desc *dev, os_can_backend *hw)`
@@ -552,7 +603,15 @@ Intrusive `os_block_backend` contract, `os_block_family_config_t` (`vfs_path`, s
   - `os_can_backend_notify_tx_space(os_can_dev *dev, uint32_t completed_count)`
   - `os_can_backend_notify_event(os_can_dev *dev, uint32_t events)`
 
+## `<nuttx/typed/backend/console_transport.h>`
+
+Transport-agnostic byte-stream contract for /dev/console (zero void*).
+
+- **Types**: `os_console_rx_listener`, `os_console_transport_caps`, `os_console_transport_ops`
+
 ## `<nuttx/typed/backend/display.h>`
+
+Backend contract for display (`os_display_dev`, `os_display_backend`, `os_display_family_config_t`).
 
 - **Types**: `os_display_dev`, `os_display_backend`, `os_display_family_config_t`, `os_display_backend_ops`
 - **Macros**: `OS_DISPLAY_FB_DOMAIN_CLEAN`, `OS_DISPLAY_FB_DOMAIN_CPU_DIRTY`, `OS_DISPLAY_FB_DOMAIN_HW_DIRTY`
@@ -566,6 +625,8 @@ Intrusive `os_block_backend` contract, `os_block_family_config_t` (`vfs_path`, s
   - `os_display_backend_on_error(os_display_backend *backend, bool underrun, bool transfer_error)`
 
 ## `<nuttx/typed/backend/eth.h>`
+
+Backend contract for eth (`os_eth_family_config_t`, `os_eth_dev`, `os_eth_backend`).
 
 - **Types**: `os_eth_family_config_t`, `os_eth_dev`, `os_eth_backend`, `os_phy_backend`, `os_phy_link_status`, `os_phy_info`, `os_phy_backend_ops`, `os_eth_backend_ops`
 - **Functions**:
@@ -582,6 +643,8 @@ Intrusive `os_block_backend` contract, `os_block_family_config_t` (`vfs_path`, s
 
 ## `<nuttx/typed/backend/gpio.h>`
 
+Backend contract for gpio (`os_gpio_phys_edge`, `os_gpio_family_config_t`, `os_gpio_dev`).
+
 - **Types**: `os_gpio_phys_edge`, `os_gpio_family_config_t`, `os_gpio_dev`, `os_gpio_backend`, `os_gpio_backend_ops`
 - **Functions**:
   - `os_gpio_backend_register(const os_device_desc *dev, os_gpio_backend *hw)`
@@ -589,6 +652,8 @@ Intrusive `os_block_backend` contract, `os_block_family_config_t` (`vfs_path`, s
   - `os_gpio_family_reset(void)`
 
 ## `<nuttx/typed/backend/i2c.h>`
+
+Backend contract for i2c (`os_i2c_family_config_t`, `os_i2c_step_flags`, `os_i2c_step_desc`).
 
 - **Types**: `os_i2c_family_config_t`, `os_i2c_step_flags`, `os_i2c_step_desc`, `os_i2c_bus`, `os_i2c_backend`, `os_i2c_backend_ops`
 - **Macros**: `OS_I2C_DMA_MIN_BYTES`
@@ -599,7 +664,7 @@ Intrusive `os_block_backend` contract, `os_block_family_config_t` (`vfs_path`, s
 
 ## `<nuttx/typed/backend/mtd.h>`
 
-Intrusive `os_mtd_backend` contract for flash/storage device drivers.
+Backend contract for mtd (`os_mtd_family_config_t`, `os_mtd_port`, `os_mtd_backend`).
 
 - **Types**: `os_mtd_family_config_t`, `os_mtd_port`, `os_mtd_backend`, `os_mtd_backend_ops`
 - **Functions**:
@@ -607,6 +672,8 @@ Intrusive `os_mtd_backend` contract for flash/storage device drivers.
   - `os_mtd_family_reset(void)`
 
 ## `<nuttx/typed/backend/netdev_bridge.h>`
+
+Backend contract for netdev bridge (`os_netdev_bridge`, `os_netdev_bridge_ops`, `os_netdev_bridge_config`).
 
 - **Types**: `os_netdev_bridge`, `os_netdev_bridge_ops`, `os_netdev_bridge_config`
 - **Macros**: `CONFIG_OS_NETDEV_BRIDGE_MAX_TX_SLOTS`, `OS_NETDEV_BRIDGE_MAX_TX_SLOTS`
@@ -620,6 +687,8 @@ Intrusive `os_mtd_backend` contract for flash/storage device drivers.
 
 ## `<nuttx/typed/backend/pwm.h>`
 
+Backend contract for pwm (`os_pwm_family_config_t`, `os_pwm_dev`, `os_pwm_backend`).
+
 - **Types**: `os_pwm_family_config_t`, `os_pwm_dev`, `os_pwm_backend`, `os_pwm_backend_ops`
 - **Functions**:
   - `os_pwm_backend_register(const os_device_desc *dev, os_pwm_backend *hw)`
@@ -627,7 +696,7 @@ Intrusive `os_mtd_backend` contract for flash/storage device drivers.
 
 ## `<nuttx/typed/backend/sdmmc.h>`
 
-Chip-independent SD v2.0 / eMMC v4.51/v5.1 protocol core (`os_sdmmc_slot`, `os_sdmmc_cmd`, `os_sdmmc_bus_config`, `os_sdmmc_slot_caps`, `os_sdmmc_hc_backend_ops`, ISR callbacks).
+Backend contract for sdmmc (`os_sdmmc_bus_width`, `os_sdmmc_timing`, `os_sdmmc_media_policy`).
 
 - **Types**: `os_sdmmc_bus_width`, `os_sdmmc_timing`, `os_sdmmc_media_policy`, `os_sdmmc_resp_kind`, `os_sdmmc_cmd_flags`, `os_sdmmc_cmd`, `os_sdmmc_bus_config`, `os_sdmmc_slot_caps`, `os_sdmmc_slot`, `os_sdmmc_hc_backend`, `os_sdmmc_hc_backend_ops`
 - **Macros**: `OS_SDMMC_SECTOR_BYTES`
@@ -639,7 +708,7 @@ Chip-independent SD v2.0 / eMMC v4.51/v5.1 protocol core (`os_sdmmc_slot`, `os_s
 
 ## `<nuttx/typed/backend/spi.h>`
 
-Intrusive `os_spi_backend` contract with split `xfer_poll`/`xfer_irq`/`xfer_dma` primitive slots, `OS_SPI_POLL_FASTPATH_BYTES`, and ISR completion callback.
+Backend contract for spi (`os_spi_family_config_t`, `os_spi_bus`, `os_spi_backend`).
 
 - **Types**: `os_spi_family_config_t`, `os_spi_bus`, `os_spi_backend`, `os_spi_backend_ops`
 - **Macros**: `OS_SPI_POLL_FASTPATH_BYTES`
@@ -650,7 +719,7 @@ Intrusive `os_spi_backend` contract with split `xfer_poll`/`xfer_irq`/`xfer_dma`
 
 ## `<nuttx/typed/backend/sync.h>`
 
-Kernel/backend semaphore deadline helpers (`os_typed_sem_wait_deadline`, `os_typed_sem_drain`, restricted to kernel families/protocols and SoC drivers).
+Backend contract for sync (`os_typed_sem_wait_deadline`, `os_typed_sem_drain`).
 
 - **Functions**:
   - `os_typed_sem_wait_deadline(sem_t *sem, os_deadline deadline, uint8_t domain)`
@@ -658,7 +727,7 @@ Kernel/backend semaphore deadline helpers (`os_typed_sem_wait_deadline`, `os_typ
 
 ## `<nuttx/typed/backend/uart.h>`
 
-Intrusive `os_uart_backend` contract with split `tx_poll`/`tx_irq`/`tx_dma` and `rx_poll`/`rx_start_irq`/`rx_start_dma` primitive slots plus ISR callbacks.
+Backend contract for uart (`os_uart_rx_mode`, `os_uart_delimiter`, `os_uart_family_config_t`).
 
 - **Types**: `os_uart_rx_mode`, `os_uart_delimiter`, `os_uart_family_config_t`, `os_uart_port`, `os_uart_backend`, `os_uart_backend_ops`
 - **Functions**:
@@ -673,7 +742,7 @@ Intrusive `os_uart_backend` contract with split `tx_poll`/`tx_irq`/`tx_dma` and 
 
 ## `<nuttx/typed/backend/usb_dev.h>`
 
-Intrusive `os_usb_udc_backend` (split IRQ/DMA slots) and `os_usb_function` composite contracts, plus kernel-managed endpoint transport and family reset declarations.
+Backend contract for usb dev (`os_usb_dev_family_config_t`, `os_usb_dev_port`, `os_usb_udc_backend`).
 
 - **Types**: `os_usb_dev_family_config_t`, `os_usb_dev_port`, `os_usb_udc_backend`, `os_usb_function`, `os_usb_udc_backend_ops`, `os_usb_function_ops`
 - **Macros**: `CONFIG_OS_USB_DEV_MAX_FUNCTIONS`, `CONFIG_OS_USB_DEV_MAX_SERIAL_LEN`, `OS_USB_DEV_MAX_ENDPOINTS`, `OS_USB_DEV_MAX_FUNCTIONS`, `OS_USB_DEV_MAX_SERIAL_LEN`, `OS_USB_SETUP_PKT_BYTES`
@@ -705,87 +774,103 @@ Intrusive `os_usb_udc_backend` (split IRQ/DMA slots) and `os_usb_function` compo
 
 ## `<nuttx/typed/backend/adc_storage.h>`
 
+Static storage definition `struct os_adc_dev` (restricted to generated `typed_firmware.c` and ADC family runtime).
+
 - **Types**: `struct os_adc_dev`
 
 ## `<nuttx/typed/backend/adc_stream_storage.h>`
+
+Static storage definition `struct os_adc_stream_dev` (restricted to generated `typed_firmware.c` and ADC_STREAM family runtime).
 
 - **Types**: `struct os_adc_stream_dev`
 
 ## `<nuttx/typed/backend/block_storage.h>`
 
-Static storage definition `os_block_dev` (restricted to generated `typed_firmware.c` and block family runtime).
+Static storage definition `struct os_block_port` (restricted to generated `typed_firmware.c` and BLOCK family runtime).
 
 - **Types**: `struct os_block_port`, `os_block_dev`
 
 ## `<nuttx/typed/backend/can_storage.h>`
 
+Static storage definition `struct os_can_dev` (restricted to generated `typed_firmware.c` and CAN family runtime).
+
 - **Types**: `struct os_can_dev`
 
 ## `<nuttx/typed/backend/display_storage.h>`
+
+Static storage definition `struct os_display_dev` (restricted to generated `typed_firmware.c` and DISPLAY family runtime).
 
 - **Types**: `struct os_display_dev`
 
 ## `<nuttx/typed/backend/eth_storage.h>`
 
+Static storage definition `struct os_eth_dev` (restricted to generated `typed_firmware.c` and ETH family runtime).
+
 - **Types**: `struct os_eth_dev`
 
 ## `<nuttx/typed/backend/gpio_storage.h>`
+
+Static storage definition `struct os_gpio_dev` (restricted to generated `typed_firmware.c` and GPIO family runtime).
 
 - **Types**: `struct os_gpio_dev`
 
 ## `<nuttx/typed/backend/i2c_storage.h>`
 
+Static storage definition `os_i2c_slave_session` (restricted to generated `typed_firmware.c` and I2C family runtime).
+
 - **Types**: `os_i2c_slave_session`, `struct os_i2c_bus`, `os_i2c_dev`
 
 ## `<nuttx/typed/backend/mtd_storage.h>`
 
-Static storage definition `os_mtd_dev` (restricted to generated `typed_firmware.c` and MTD family runtime).
+Static storage definition `struct os_mtd_port` (restricted to generated `typed_firmware.c` and MTD family runtime).
 
 - **Types**: `struct os_mtd_port`, `os_mtd_dev`
 
 ## `<nuttx/typed/backend/pwm_storage.h>`
 
+Static storage definition `struct os_pwm_dev` (restricted to generated `typed_firmware.c` and PWM family runtime).
+
 - **Types**: `struct os_pwm_dev`
 
 ## `<nuttx/typed/backend/spi_storage.h>`
 
-Static storage definition `os_spi_dev` (restricted to generated `typed_firmware.c` and SPI family runtime).
+Static storage definition `os_spi_slave_session` (restricted to generated `typed_firmware.c` and SPI family runtime).
 
 - **Types**: `os_spi_slave_session`, `struct os_spi_bus`, `os_spi_dev`
 
 ## `<nuttx/typed/backend/uart_storage.h>`
 
-Static storage definition `os_uart_dev` (restricted to generated `typed_firmware.c` and UART family runtime).
+Static storage definition `struct os_uart_port` (restricted to generated `typed_firmware.c` and UART family runtime).
 
 - **Types**: `struct os_uart_port`, `os_uart_dev`
 
 ## `<nuttx/typed/backend/usb_bulk_storage.h>`
 
-Static storage definition `os_usb_bulk_instance` (restricted to generated `typed_firmware.c` and USB_BULK family runtime).
+Static storage definition `os_usb_bulk_hw_config` (restricted to generated `typed_firmware.c` and USB_BULK family runtime).
 
 - **Types**: `os_usb_bulk_hw_config`, `os_usb_bulk_family_config_t`, `struct os_usb_bulk_port`, `os_usb_bulk_instance`
 
 ## `<nuttx/typed/backend/usb_dev_storage.h>`
 
-Static storage definition `os_usb_dev_instance` (restricted to generated `typed_firmware.c` and USB_DEV family runtime).
+Static storage definition `os_usb_ep0_stage` (restricted to generated `typed_firmware.c` and USB_DEV family runtime).
 
 - **Types**: `os_usb_ep0_stage`, `struct os_usb_dev_port`, `os_usb_dev_instance`
 
 ## `<nuttx/typed/backend/usb_msc_storage.h>`
 
-Static storage definition `os_usb_msc_instance` (restricted to generated `typed_firmware.c` and USB_MSC family runtime).
+Static storage definition `os_usb_msc_hw_config` (restricted to generated `typed_firmware.c` and USB_MSC family runtime).
 
 - **Types**: `os_usb_msc_hw_config`, `os_usb_msc_family_config_t`, `struct os_usb_msc_port`, `os_usb_msc_instance`
 
 ## `<nuttx/typed/backend/usb_net_storage.h>`
 
-Static storage definition `os_usb_net_instance` (restricted to generated `typed_firmware.c` and USB_NET family runtime).
+Static storage definition `os_usb_net_hw_config` (restricted to generated `typed_firmware.c` and USB_NET family runtime).
 
 - **Types**: `os_usb_net_hw_config`, `os_usb_net_family_config_t`, `os_usb_net_rx_dgram`, `struct os_usb_net_port`, `os_usb_net_instance`
 - **Macros**: `CONFIG_OS_USB_NET_MAX_RX_DATAGRAMS`, `OS_USB_NET_MAX_RX_DATAGRAMS`
 
 ## `<nuttx/typed/backend/usb_serial_storage.h>`
 
-Static storage definition `os_usb_serial_instance` (restricted to generated `typed_firmware.c` and USB_SERIAL family runtime).
+Static storage definition `os_usb_serial_hw_config` (restricted to generated `typed_firmware.c` and USB_SERIAL family runtime).
 
 - **Types**: `os_usb_serial_hw_config`, `os_usb_serial_family_config_t`, `struct os_usb_serial_port`, `os_usb_serial_instance`

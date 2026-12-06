@@ -23,8 +23,6 @@ struct os_uart_port
   os_uart_line actual_line;
   os_uart_listener *listener;
   uint32_t listener_mask;
-  uint16_t slot_index;
-  uint16_t generation;
 
   /* Single kernel-managed circular RX ring & family-managed DMA state */
   uintptr_t rx_ring_bus_addr;
@@ -49,13 +47,8 @@ struct os_uart_port
   uint32_t error_count;
   uint64_t rx_total;
   uint64_t tx_total;
-  uint32_t active_ops;
-  uint32_t active_callbacks;
-  uint32_t abort_seq;
   bool initialized;
   bool registered;
-  bool open;
-  bool closing;
   bool reader_busy;
   bool reader_waiting;
   bool rx_active;

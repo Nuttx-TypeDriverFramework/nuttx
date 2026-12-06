@@ -6,6 +6,7 @@
 #endif
 
 #include <nuttx/typed/dma.h>
+#include <nuttx/typed/backend/console_transport.h>
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/types.h>
 #include <nuttx/typed/usb_dev.h>
@@ -142,6 +143,8 @@ void os_usb_serial_family_reset(void);
 void os_usb_bulk_family_reset(void);
 void os_usb_msc_family_reset(void);
 void os_usb_net_family_reset(void);
+
+extern const os_console_transport_ops g_os_usb_serial_console_ops;
 
 /* Composite function attachment and kernel-managed endpoint transport */
 

@@ -28,8 +28,6 @@ struct os_usb_dev_port
   const os_device_desc *dev;
   os_usb_udc_backend *hw;
   os_usb_dev_family_config_t config;
-  uint16_t slot_index;
-  uint16_t generation;
 
   /* Device & connection state */
   os_usb_device_state state;
@@ -41,7 +39,6 @@ struct os_usb_dev_port
   uint8_t function_count;
   bool initialized;
   bool registered;
-  bool open;
   bool soft_connected;
   bool use_dma;
   bool remote_wakeup_enabled;
@@ -51,14 +48,12 @@ struct os_usb_dev_port
   os_dma_mapping setup_dma_map;
   uintptr_t setup_dma_addr;
 
-  /* Diagnostics & synchronization counters */
+  /* Diagnostics counters */
   uint32_t event_seq;
   uint32_t conn_generation;
   uint32_t reset_count;
   uint32_t ep0_setup_count;
   uint32_t ep0_stall_count;
-  uint32_t callback_running;
-  uint32_t unwatch_waiters;
 
   /* Composite functions and endpoint ownership / DMA mapping slots */
   os_usb_function *functions[OS_USB_DEV_MAX_FUNCTIONS];

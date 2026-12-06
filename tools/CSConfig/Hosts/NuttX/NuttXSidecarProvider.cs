@@ -71,44 +71,72 @@ namespace CSConfig.NuttX
 
         public static IReadOnlyList<(string Symbol, string LogicalSource)> DiscoverPromptlessDriverSymbols(
             string? repoRoot,
-            IEnumerable<(string LogicalPrefix, string DirectoryPath)>? extraModuleRoots = null)
+            IEnumerable<(string LogicalPrefix, string DirectoryPath)>? selectedModuleRoots = null)
         {
             var found = new Dictionary<string, string>(StringComparer.Ordinal);
-            void ScanDirectory(string rootDir, string logicalPrefix)
+            void ScanDirectory(string rootDir, string logicalPrefix, bool stopAtNestedModule)
             {
                 if (!Directory.Exists(rootDir))
                     return;
-                foreach (string file in Directory.EnumerateFiles(rootDir, "CSConfig*.cs", SearchOption.AllDirectories))
+                string fullRoot = Path.GetFullPath(rootDir);
+                var pending = new Stack<string>();
+                pending.Push(fullRoot);
+                while (pending.Count > 0)
                 {
-                    string rel = Path.GetRelativePath(rootDir, file).Replace('\\', '/');
-                    var parts = rel.Split('/');
-                    if (parts.Any(p => p.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
-                                       p.Equals("obj", StringComparison.OrdinalIgnoreCase) ||
-                                       p.Equals("build", StringComparison.OrdinalIgnoreCase)))
-                        continue;
-                    string logical = $"{logicalPrefix}/{rel}";
-                    string text = File.ReadAllText(file, Encoding.UTF8);
-                    foreach (Match m in PromptlessBoolConfigRegex.Matches(text))
-                        found.TryAdd(m.Groups[1].Value, logical);
+                    string curDir = pending.Pop();
+                    foreach (string file in Directory.EnumerateFiles(curDir, "CSConfig*.cs", SearchOption.TopDirectoryOnly))
+                    {
+                        string rel = Path.GetRelativePath(fullRoot, file).Replace('\\', '/');
+                        string logical = $"{logicalPrefix}/{rel}";
+                        string text = File.ReadAllText(file, Encoding.UTF8);
+                        foreach (Match m in PromptlessBoolConfigRegex.Matches(text))
+                            found.TryAdd(m.Groups[1].Value, logical);
+                    }
+
+                    foreach (string subDir in Directory.EnumerateDirectories(curDir))
+                    {
+                        string name = Path.GetFileName(subDir);
+                        if (name.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
+                            name.Equals("obj", StringComparison.OrdinalIgnoreCase) ||
+                            name.Equals("build", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        if (stopAtNestedModule && File.Exists(Path.Combine(subDir, "module.json")))
+                            continue;
+                        pending.Push(subDir);
+                    }
                 }
             }
 
-            if (!string.IsNullOrWhiteSpace(repoRoot))
+            if (selectedModuleRoots != null)
+            {
+                bool scannedTyped = false;
+                foreach (var (prefix, dir) in selectedModuleRoots)
+                {
+                    bool isTyped = string.Equals(prefix, "nuttx/drivers/typed", StringComparison.Ordinal);
+                    if (isTyped)
+                        scannedTyped = true;
+                    ScanDirectory(dir, prefix, stopAtNestedModule: prefix.StartsWith("modules/", StringComparison.Ordinal));
+                }
+
+                if (!scannedTyped && !string.IsNullOrWhiteSpace(repoRoot))
+                {
+                    string fullRepo = Path.GetFullPath(repoRoot);
+                    string typedDir = Directory.Exists(Path.Combine(fullRepo, "nuttx"))
+                        ? Path.Combine(fullRepo, "nuttx", "drivers", "typed")
+                        : Path.Combine(fullRepo, "drivers", "typed");
+                    ScanDirectory(typedDir, "nuttx/drivers/typed", stopAtNestedModule: false);
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(repoRoot))
             {
                 string fullRepo = Path.GetFullPath(repoRoot);
                 string typedDir = Directory.Exists(Path.Combine(fullRepo, "nuttx"))
                     ? Path.Combine(fullRepo, "nuttx", "drivers", "typed")
                     : Path.Combine(fullRepo, "drivers", "typed");
-                ScanDirectory(typedDir, "nuttx/drivers/typed");
+                ScanDirectory(typedDir, "nuttx/drivers/typed", stopAtNestedModule: false);
 
                 string modulesDir = Path.Combine(fullRepo, "modules");
-                ScanDirectory(modulesDir, "modules");
-            }
-
-            if (extraModuleRoots != null)
-            {
-                foreach (var (prefix, dir) in extraModuleRoots)
-                    ScanDirectory(dir, prefix);
+                ScanDirectory(modulesDir, "modules", stopAtNestedModule: false);
             }
 
             return found.OrderBy(kv => kv.Key, StringComparer.Ordinal)

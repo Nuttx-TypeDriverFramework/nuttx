@@ -146,9 +146,9 @@ static void TestClockPlan4SourceMatrix(PartSelection chip)
         "PLL3Q clock struct must emit STM32H7_USB_CLK_PLL3Q.");
 
     // 3. PLL3P=0 / PLL3R=0 / PLL3P=1 underflow protection ([D-5])
-    ExpectClockError("PLL3P=0 underflow", MakeBaseClock(UsbClockSource.Pll3Q, pll3M: 4, pll3N: 192, pll3P: 0, pll3Q: 8, pll3R: 2), "OSCFG_CLOCK");
-    ExpectClockError("PLL3R=0 underflow", MakeBaseClock(UsbClockSource.Pll3Q, pll3M: 4, pll3N: 192, pll3P: 2, pll3Q: 8, pll3R: 0), "OSCFG_CLOCK");
-    ExpectClockError("PLL3P=1 rejected", MakeBaseClock(UsbClockSource.Pll3Q, pll3M: 4, pll3N: 192, pll3P: 1, pll3Q: 8, pll3R: 2), "OSCFG_CLOCK");
+    ExpectClockError("PLL3P=0 underflow", MakeBaseClock(UsbClockSource.Pll3Q, pll3M: 4, pll3N: 192, pll3P: 0, pll3Q: 8, pll3R: 2), "OSCFG_CLOCK_CONFLICT");
+    ExpectClockError("PLL3R=0 underflow", MakeBaseClock(UsbClockSource.Pll3Q, pll3M: 4, pll3N: 192, pll3P: 2, pll3Q: 8, pll3R: 0), "OSCFG_CLOCK_CONFLICT");
+    ExpectClockError("PLL3P=1 rejected", MakeBaseClock(UsbClockSource.Pll3Q, pll3M: 4, pll3N: 192, pll3P: 1, pll3Q: 8, pll3R: 2), "OSCFG_CLOCK_CONFLICT");
     ExpectClockError("PLL3Q off-freq 64MHz", MakeBaseClock(UsbClockSource.Pll3Q, pll3M: 4, pll3N: 192, pll3P: 2, pll3Q: 6, pll3R: 2), "48 MHz");
 
     // 4. PLL1Q = 48 MHz valid (8 MHz / 4 * 240 = 480 MHz VCO; / 10 = 48 MHz)
@@ -211,7 +211,7 @@ static void TestChipMetadataPinAfAndDmaMaster9(PartSelection chip)
     Assert(chip.PB5.AlternateFunction("USB_OTG_HS_ULPI_D7") == 10u, "PB5 ULPI_D7 AF10.");
 
     // DMA Master 9 reachability topology
-    Assert(PartSelection.Usb1OtgHsDmaMasterId == 9u, "Usb1OtgHsDmaMasterId must be 9.");
+    Assert(PartSelection.UsbOtgDmaMasterId == 9u, "UsbOtgDmaMasterId must be 9.");
     ulong m9 = 1UL << 9;
     var byName = chip.MemoryWindows.ToDictionary(w => w.Name, StringComparer.Ordinal);
     Assert((byName["FLASH"].MasterMask & m9) != 0UL, "Master 9 must reach FLASH.");

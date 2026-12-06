@@ -9,6 +9,8 @@
 extern "C" {
 #endif
 
+struct os_device_desc;
+
 typedef struct os_usb_serial
 {
   uint32_t v;
@@ -57,6 +59,20 @@ typedef enum os_usb_serial_event_mask
    OS_USB_SERIAL_EV_LINE_STATE | OS_USB_SERIAL_EV_LINE_CODING | \
    OS_USB_SERIAL_EV_CONNECTED | OS_USB_SERIAL_EV_DISCONNECTED)
 
+/* Static USB CDC-ACM endpoint and buffer configuration snapshot */
+
+typedef struct os_usb_serial_info
+{
+  uint32_t rx_ring_bytes;
+  uint32_t tx_buf_bytes;
+  uint16_t max_packet_size;
+  uint8_t  interface_number;
+  uint8_t  in_ep;   /* Bulk IN bEndpointAddress (0x80 | ep_num) */
+  uint8_t  out_ep;  /* Bulk OUT bEndpointAddress (ep_num) */
+  uint8_t  int_ep;  /* Interrupt IN bEndpointAddress (0x80 | ep_num) */
+  bool     require_dtr;
+} os_usb_serial_info;
+
 typedef struct os_usb_serial_state
 {
   bool                      configured;
@@ -77,6 +93,8 @@ typedef struct os_usb_serial_listener
 os_result os_usb_serial_open(const os_usb_serial_alias *alias,
                              os_usb_serial *out);
 os_result os_usb_serial_open_path(const char *path, os_usb_serial *out);
+os_result os_usb_serial_open_device(const struct os_device_desc *dev,
+                                    os_usb_serial *out);
 os_result os_usb_serial_close(os_usb_serial ser, os_deadline deadline);
 
 os_result os_usb_serial_read(os_usb_serial ser,
@@ -91,6 +109,8 @@ os_result os_usb_serial_write(os_usb_serial ser,
                               uint32_t *out_written);
 os_result os_usb_serial_drain(os_usb_serial ser, os_deadline deadline);
 os_result os_usb_serial_abort(os_usb_serial ser);
+os_result os_usb_serial_get_info(os_usb_serial ser,
+                                 os_usb_serial_info *out);
 os_result os_usb_serial_get_state(os_usb_serial ser,
                                   os_usb_serial_state *out);
 os_result os_usb_serial_set_listener(os_usb_serial ser,

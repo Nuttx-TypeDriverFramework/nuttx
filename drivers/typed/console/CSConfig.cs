@@ -9,12 +9,12 @@ internal sealed class ConsoleMenu : Menu
 
     internal ConsoleMenu()
     {
-        if (Symbols.OsUart.Value && Symbols.DevConsole.Value)
+        if (Symbols.TypedDriverFramework.Value && Symbols.DevConsole.Value)
         {
             OsConsole = this.Config<bool>("OS_CONSOLE")
-                .Prompt("Typed UART /dev/console adapter")
+                .Prompt("Typed /dev/console transport adapter")
                 .Default(true)
-                .Help("Bind /dev/console to the chosen typed UART device.");
+                .Help("Bind /dev/console to the chosen console-capable typed device (e.g. UART or USB CDC-ACM).");
 
             if (OsConsole.Value)
             {

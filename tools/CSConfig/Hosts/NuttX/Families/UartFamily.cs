@@ -4,117 +4,6 @@ using CSConfig.Hardware;
 
 namespace CSConfig.NuttX.Families;
 
-public sealed record FamilyStoragePool(
-    string Symbol,
-    CType ElementType,
-    uint Count,
-    uint Align = 0,
-    string? MemoryDomain = null,
-    bool IsDevicePool = false,
-    string? FamilyName = null,
-    string? CFamilyEnumMacro = null);
-
-public sealed record FamilyDmaCaps(
-    TransportMode TxMode = TransportMode.Irq,
-    byte TxMasterId = 0,
-    ushort TxAlignBytes = 1,
-    uint TxMaxStepBytes = 0,
-    TransportMode RxMode = TransportMode.Irq,
-    byte RxMasterId = 0,
-    ushort RxAlignBytes = 1,
-    uint RxMaxStepBytes = 0)
-{
-    public static readonly CType CStructType = new("os_family_dma_caps", "<nuttx/typed/dma.h>");
-
-    public static readonly CStruct SchemaPrototype = new(
-        CStructType,
-        [
-            new CField("tx_mode", MapTransportMode(TransportMode.Irq)),
-            new CField("tx_master_id", new CInt(0, CIntKind.U8)),
-            new CField("tx_align_bytes", new CInt(1, CIntKind.U16)),
-            new CField("tx_max_step_bytes", new CInt(0, CIntKind.U32)),
-            new CField("rx_mode", MapTransportMode(TransportMode.Irq)),
-            new CField("rx_master_id", new CInt(0, CIntKind.U8)),
-            new CField("rx_align_bytes", new CInt(1, CIntKind.U16)),
-            new CField("rx_max_step_bytes", new CInt(0, CIntKind.U32))
-        ]);
-
-    public CStruct ToCStruct() => new(
-        CStructType,
-        [
-            new CField("tx_mode", MapTransportMode(TxMode)),
-            new CField("tx_master_id", new CInt(TxMasterId, CIntKind.U8)),
-            new CField("tx_align_bytes", new CInt(TxAlignBytes > 0 ? TxAlignBytes : 1u, CIntKind.U16)),
-            new CField("tx_max_step_bytes", new CInt(TxMaxStepBytes, CIntKind.U32)),
-            new CField("rx_mode", MapTransportMode(RxMode)),
-            new CField("rx_master_id", new CInt(RxMasterId, CIntKind.U8)),
-            new CField("rx_align_bytes", new CInt(RxAlignBytes > 0 ? RxAlignBytes : 1u, CIntKind.U16)),
-            new CField("rx_max_step_bytes", new CInt(RxMaxStepBytes, CIntKind.U32))
-        ]);
-
-    public static CIdent MapTransportMode(TransportMode mode) => mode switch
-    {
-        TransportMode.Poll => new CIdent("OS_TRANSPORT_POLL", "<nuttx/typed/dma.h>", 0UL, CIntKind.U8),
-        TransportMode.Dma => new CIdent("OS_TRANSPORT_DMA", "<nuttx/typed/dma.h>", 2UL, CIntKind.U8),
-        _ => new CIdent("OS_TRANSPORT_IRQ", "<nuttx/typed/dma.h>", 1UL, CIntKind.U8)
-    };
-}
-
-public interface IFamilyPackage
-{
-    FamilyRef Family { get; }
-
-    string CFamilyEnumMacro { get; }
-
-    string? FingerprintCapTag { get; }
-
-    string? DescribeDevice(IDeviceNode node);
-
-    IReadOnlyDictionary<string, uint> AggregateUsage(IEnumerable<IDeviceNode> devices);
-
-    IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource = null);
-
-    IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource,
-        uint cacheLineBytes) =>
-        MergeCapacity(mainDevices, alsoSupport, explicitCapacities, ctx, defaultCapacitySource);
-
-    bool CheckSubset(
-        IEnumerable<IDeviceNode> boardDevices,
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        ValidationContext ctx,
-        SourceRef boardSource);
-
-    bool CheckSubset(
-        IEnumerable<IDeviceNode> boardDevices,
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        ValidationContext ctx,
-        SourceRef boardSource,
-        uint cacheLineBytes) =>
-        CheckSubset(boardDevices, firmwareCapacity, ctx, boardSource);
-
-    IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices);
-
-    IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices,
-        uint cacheLineBytes) =>
-        BuildStoragePools(firmwareCapacity, devices);
-
-    void ValidateBoard(IPlatform platform, ValidationContext ctx) { }
-}
-
 public enum UartParity
 {
     None = 0,
@@ -227,6 +116,16 @@ public sealed class UartFamily : IFamilyPackage
     public string CFamilyEnumMacro => "OS_FAMILY_UART";
 
     public string? FingerprintCapTag => null;
+
+    public bool IsSessionParked => true;
+
+    public bool SupportsConsole => true;
+
+    public string? ConsoleOpsSymbol => "g_os_uart_console_ops";
+
+    public string? ResetFunction => "os_uart_family_reset";
+
+    public int TeardownOrder => 20;
 
     public string? DescribeDevice(IDeviceNode node) => node switch
     {
@@ -517,7 +416,7 @@ public sealed class UartFamily : IFamilyPackage
         f is not null && string.Equals(f.Name, "uart", StringComparison.OrdinalIgnoreCase);
 }
 
-public abstract class UartNodeBase : IDeviceNode, IDmaTransportNode
+public abstract class UartNodeBase : IDeviceNode, IDmaTransportNode, IValidatedStorageNode
 {
     private static readonly CType LineStructType = new("os_uart_line", "<nuttx/typed/uart.h>");
     private StorageRequest? rxRingStorage;
@@ -604,7 +503,8 @@ public abstract class UartNodeBase : IDeviceNode, IDmaTransportNode
         }
     }
 
-    internal StorageRequest? PrimaryValidatedStorage => lastValidatedStorage;
+    public bool IsStorageValidated(StorageRequest request) =>
+        ReferenceEquals(request, lastValidatedStorage);
 
     public FamilyDmaCaps DmaCaps
     {

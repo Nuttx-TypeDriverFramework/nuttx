@@ -21,7 +21,7 @@ DEPENDENCY_RE = re.compile(
 VALID_KINDS = ("soc", "board", "driver", "service")
 COMMON_REQUIRED = {"id", "kind"}
 COMMON_OPTIONAL = {"depends", "nativeDir", "includeDir", "hostDir"}
-SOC_OPTIONAL = {"deviceTreeRoot"}
+SOC_OPTIONAL = {"deviceTreeRoot", "linkerScript"}
 BOARD_OPTIONAL = {"deviceTreeAuthor", "configsDir", "linkerScript", "toolchainFile"}
 
 
@@ -47,6 +47,18 @@ def _optional_convention_dir(root: Path, data: dict, key: str, default_rel: str)
         return _checked_rel_path(root, data[key], "dir", key)
     candidate = root / default_rel
     if candidate.is_dir():
+        resolved = candidate.resolve(strict=True)
+        if not resolved.is_relative_to(root):
+            _fail(f"{key} escapes module root: {default_rel}")
+        return resolved
+    return None
+
+
+def _optional_convention_file(root: Path, data: dict, key: str, default_rel: str) -> Path | None:
+    if key in data:
+        return _checked_rel_path(root, data[key], "file", key)
+    candidate = root / default_rel
+    if candidate.is_file():
         resolved = candidate.resolve(strict=True)
         if not resolved.is_relative_to(root):
             _fail(f"{key} escapes module root: {default_rel}")
@@ -147,11 +159,13 @@ def read_metadata(path: Path) -> tuple[dict, tuple[Dependency, ...], ResolvedPat
         include_dir = _checked_rel_path(root, data.get("includeDir", "native/include"), "dir", "includeDir")
         host_dir = _checked_rel_path(root, data.get("hostDir", "host"), "dir", "hostDir")
         dt_root = _checked_rel_path(root, data.get("deviceTreeRoot", "devicetree"), "dir", "deviceTreeRoot")
+        linker_script = _optional_convention_file(root, data, "linkerScript", "native/scripts/flash.ld")
         paths = ResolvedPaths(
             native_dir=native_dir,
             include_dir=include_dir,
             host_dir=host_dir,
             device_tree_root=dt_root,
+            linker_script=linker_script,
             csconfig=csconfig_path,
         )
     elif kind == "driver":
@@ -189,7 +203,7 @@ def read_metadata(path: Path) -> tuple[dict, tuple[Dependency, ...], ResolvedPat
         configs_dir = _checked_rel_path(root, data.get("configsDir", "configs"), "dir", "configsDir")
         if not any(configs_dir.glob("*.csconfig")):
             _fail(f"board configsDir must contain at least one *.csconfig baseline: {configs_dir}")
-        linker_script = _checked_rel_path(root, data.get("linkerScript", "native/scripts/flash.ld"), "file", "linkerScript")
+        linker_script = _optional_convention_file(root, data, "linkerScript", "native/scripts/flash.ld")
         toolchain_file = (
             _checked_rel_path(root, data["toolchainFile"], "file", "toolchainFile")
             if "toolchainFile" in data

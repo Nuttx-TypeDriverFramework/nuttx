@@ -59,11 +59,11 @@ typedef struct os_pwm_state
   bool     running;
 } os_pwm_state;
 
-/* Lifecycle (pure non-blocking register control; no abort, no deadline) */
+/* Lifecycle (exclusive single session; close takes deadline for safe op drain) */
 os_result os_pwm_open(const os_pwm_alias *alias, os_pwm *out);
 os_result os_pwm_open_path(const char *path, os_pwm *out);
 os_result os_pwm_open_device(const struct os_device_desc *dev, os_pwm *out);
-os_result os_pwm_close(os_pwm pwm);
+os_result os_pwm_close(os_pwm pwm, os_deadline deadline);
 
 /* Start/stop and duty control */
 os_result os_pwm_start(os_pwm pwm);

@@ -9,6 +9,8 @@
 extern "C" {
 #endif
 
+struct os_device_desc;
+
 typedef struct os_mtd
 {
   uint32_t v;
@@ -47,10 +49,22 @@ typedef struct os_mtd_xip_view
   bool           executable;
 } os_mtd_xip_view;
 
+typedef struct os_mtd_state
+{
+  uint64_t read_bytes;
+  uint64_t write_bytes;
+  uint64_t erase_bytes;
+  uint32_t error_count;
+  bool     open;
+  bool     xip_active;
+} os_mtd_state;
+
 os_result os_mtd_open(const os_mtd_alias *alias, os_mtd *out);
 os_result os_mtd_open_path(const char *path, os_mtd *out);
+os_result os_mtd_open_device(const struct os_device_desc *dev, os_mtd *out);
 os_result os_mtd_close(os_mtd mtd, os_deadline deadline);
 os_result os_mtd_get_info(os_mtd mtd, os_mtd_info *out);
+os_result os_mtd_get_state(os_mtd mtd, os_mtd_state *out);
 os_result os_mtd_read(os_mtd mtd,
                       uint64_t offset,
                       uint8_t *buf,

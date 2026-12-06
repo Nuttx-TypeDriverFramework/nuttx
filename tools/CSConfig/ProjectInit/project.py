@@ -116,7 +116,7 @@ def pin_packages(owners: list[registry.Package], kernel: registry.Package) -> di
     return pins
 
 
-def _board_input_dict(board) -> dict:
+def _board_input_dict(board, closure=()) -> dict:
     entry: dict = {
         "id": board.id,
         "profile": board.profile,
@@ -129,8 +129,10 @@ def _board_input_dict(board) -> dict:
             entry["deviceTreeAuthor"] = str(p.device_tree_author)
         if p.configs_dir is not None:
             entry["configsDir"] = str(p.configs_dir)
-        if p.linker_script is not None:
-            entry["linkerScript"] = str(p.linker_script)
+        soc_ld = next((m.paths.linker_script for m in closure if m.kind == "soc" and m.paths.linker_script is not None), None)
+        effective_ld = p.linker_script or soc_ld
+        if effective_ld is not None:
+            entry["linkerScript"] = str(effective_ld)
         entry["toolchainFile"] = str(p.toolchain_file) if p.toolchain_file is not None else None
     return entry
 
@@ -168,7 +170,7 @@ def resolve_graph(
         "project": project,
         "nuttxRoot": str(kernel.path),
         "appsRoot": str(apps.path),
-        "board": _board_input_dict(board),
+        "board": _board_input_dict(board, closure),
         "modules": [m.to_input_dict() for m in closure],
     }
 
@@ -274,7 +276,7 @@ def _resolve_in_tree(repo_root: Path, board_spec: str, output_path: Path) -> Non
         "project": None,
         "nuttxRoot": str(nuttx_root),
         "appsRoot": str(apps_root),
-        "board": _board_input_dict(board),
+        "board": _board_input_dict(board, closure),
         "modules": [m.to_input_dict() for m in closure],
     }
     if output_path.name != "csconfig-inputs.json":

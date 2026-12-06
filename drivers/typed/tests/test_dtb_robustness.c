@@ -772,18 +772,21 @@ static const os_storage_pool_desc g_test_storage_pools[] =
 static const os_family_entry g_test_families[] =
 {
   {
+    .name = "uart",
     .family = OS_FAMILY_UART,
     .family_config_size = sizeof(os_uart_family_config_t),
     .family_config_align = _Alignof(os_uart_family_config_t),
     .family_fields = g_uart_fam_fields,
     .family_field_count = 7u,
-    .flags = OS_FAMILY_FLAG_SESSION_PARKED,
+    .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
     .dev_pool = (uint8_t *)g_test_uart_devs,
     .dev_stride = sizeof(os_uart_dev),
     .dev_capacity = 2u,
-    .reset = os_uart_family_reset
+    .reset = os_uart_family_reset,
+    .console_ops = &g_os_uart_console_ops
   },
   {
+    .name = "block",
     .family = OS_FAMILY_BLOCK,
     .family_config_size = sizeof(os_block_family_config_t),
     .family_config_align = _Alignof(os_block_family_config_t),
@@ -796,6 +799,7 @@ static const os_family_entry g_test_families[] =
     .reset = os_block_family_reset
   },
   {
+    .name = "spi",
     .family = OS_FAMILY_SPI,
     .family_config_size = 0u,
     .family_config_align = 1u,
@@ -808,6 +812,7 @@ static const os_family_entry g_test_families[] =
     .reset = NULL
   },
   {
+    .name = "mtd",
     .family = OS_FAMILY_MTD,
     .family_config_size = 0u,
     .family_config_align = 1u,
@@ -1940,15 +1945,20 @@ static int test_dtb_bytes_and_families_capacity(void)
              os_usb_ep_is_in(os_usb_ep_addr_in(3u)) &&
              !os_usb_ep_is_in(os_usb_ep_addr_out(3u)));
 
-  /* Prepare 33 family entries (first 5 are the 5 USB families, rest are valid kinds) */
+  /* Prepare 33 family entries (first 5 are the 5 USB families, index 5 is display, rest are valid kinds) */
   memset(fam33, 0, sizeof(fam33));
   for (i = 0u; i < 5u; i++)
     {
+      fam33[i].name = usb_fam_names[i];
       fam33[i].family = usb_fam_kinds[i];
       fam33[i].family_config_align = 1u;
     }
-  for (i = 5u; i < 33u; i++)
+  fam33[5].name = "display";
+  fam33[5].family = OS_FAMILY_DISPLAY;
+  fam33[5].family_config_align = 1u;
+  for (i = 6u; i < 33u; i++)
     {
+      fam33[i].name = "spi";
       fam33[i].family = OS_FAMILY_SPI;
       fam33[i].family_config_align = 1u;
     }
@@ -2018,6 +2028,24 @@ static int test_dtb_bytes_and_families_capacity(void)
   dtb_len = build_bytes_test_dtb("usb_dev", NULL, 0u, g_big_payload, OS_DTB_BYTES_MAX_LEN + 1u);
   TEST_CHECK(dtb_len > 0u);
   TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_INVALID_ARGUMENT);
+
+  /* 7. Data-driven family table lookup: "display" and "none" succeed; unregistered fails */
+  memset(&g_captured_bytes_cfg, 0, sizeof(g_captured_bytes_cfg));
+  dtb_len = build_bytes_test_dtb("display", sample_desc, sizeof(sample_desc), NULL, 0u);
+  TEST_CHECK(dtb_len > 0u);
+  TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_OK);
+  TEST_CHECK(os_platform_find_by_name("usb0") != NULL &&
+             os_platform_find_by_name("usb0")->family == OS_FAMILY_DISPLAY);
+
+  dtb_len = build_bytes_test_dtb("none", sample_desc, sizeof(sample_desc), NULL, 0u);
+  TEST_CHECK(dtb_len > 0u);
+  TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_OK);
+  TEST_CHECK(os_platform_find_by_name("usb0") != NULL &&
+             os_platform_find_by_name("usb0")->family == OS_FAMILY_NONE);
+
+  dtb_len = build_bytes_test_dtb("unregistered_family", sample_desc, sizeof(sample_desc), NULL, 0u);
+  TEST_CHECK(dtb_len > 0u);
+  TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_NOT_FOUND);
 
   os_platform_reset();
   return 0;

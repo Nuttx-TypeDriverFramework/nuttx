@@ -21,19 +21,12 @@ static inline uint32_t adc_stream_dma_align_bytes(void)
   return os_typed_dma_align_bytes();
 }
 
-typedef struct adc_stream_close_waiter
-{
-  sem_t sem;
-  bool  poster_claiming;
-} adc_stream_close_waiter;
-
 typedef struct adc_stream_sync_priv
 {
-  spinlock_t               lock;
-  sem_t                    data_sem;
-  sem_t                    listener_drain_sem;
-  adc_stream_close_waiter *close_waiter;
-  os_adc_stream_dev       *next_dev;
+  os_typed_reg_node      reg_node;
+  os_typed_session       session;
+  os_typed_listener_slot listener_slot;
+  sem_t                  data_sem;
 } adc_stream_sync_priv;
 
 _Static_assert(sizeof(adc_stream_sync_priv) <=
@@ -42,9 +35,7 @@ _Static_assert(sizeof(adc_stream_sync_priv) <=
 _Static_assert(_Alignof(adc_stream_sync_priv) <= _Alignof(uint64_t),
                "os_adc_stream_dev.sync_storage alignment mismatch");
 
-static spinlock_t g_adc_stream_list_lock = SP_UNLOCKED;
-static os_adc_stream_dev *g_adc_stream_devs_head;
-static uint16_t g_next_adc_stream_slot;
+static os_typed_registry g_adc_stream_reg = OS_TYPED_REGISTRY_INIT;
 
 static inline os_result adc_stream_res(uint16_t code)
 {
@@ -54,6 +45,14 @@ static inline os_result adc_stream_res(uint16_t code)
 static inline adc_stream_sync_priv *dev_priv(os_adc_stream_dev *st)
 {
   return (adc_stream_sync_priv *)(uintptr_t)st->sync_storage;
+}
+
+static inline os_adc_stream_dev *stream_from_reg_node(os_typed_reg_node *node)
+{
+  adc_stream_sync_priv *priv =
+    OS_CONTAINER_OF(node, adc_stream_sync_priv, reg_node);
+  return (os_adc_stream_dev *)(uintptr_t)(
+    (uintptr_t)priv - offsetof(os_adc_stream_dev, sync_storage));
 }
 
 static inline uint32_t sat_add_u32(uint32_t a, uint64_t b)
@@ -74,32 +73,26 @@ static inline uint64_t align_up_frame(uint64_t sample_idx, uint32_t ch_cnt)
 
 static os_adc_stream_dev *find_dev_by_slot(uint16_t slot)
 {
-  irqstate_t flags = spin_lock_irqsave(&g_adc_stream_list_lock);
-  os_adc_stream_dev *cur = g_adc_stream_devs_head;
-
-  while (cur != NULL)
-    {
-      if (cur->slot_index == slot)
-        {
-          break;
-        }
-      cur = dev_priv(cur)->next_dev;
-    }
-
-  spin_unlock_irqrestore(&g_adc_stream_list_lock, flags);
-  return cur;
+  os_typed_reg_node *node = os_typed_reg_find(&g_adc_stream_reg, slot);
+  return node != NULL ? stream_from_reg_node(node) : NULL;
 }
 
 static os_result acquire_session_op(os_adc_stream handle,
+                                    bool allow_isr,
+                                    uint32_t *out_abort_seq,
                                     os_adc_stream_dev **out_st)
 {
   uint16_t slot = 0u;
   uint16_t gen = 0u;
   os_adc_stream_dev *st;
-  adc_stream_sync_priv *priv;
-  irqstate_t flags;
+  os_result res;
 
   *out_st = NULL;
+  if (!allow_isr && up_interrupt_context())
+    {
+      return adc_stream_res(OS_INVALID_CONTEXT);
+    }
+
   if (!os_handle_unpack(handle.v, &slot, &gen))
     {
       return adc_stream_res(OS_NOT_FOUND);
@@ -111,47 +104,23 @@ static os_result acquire_session_op(os_adc_stream handle,
       return adc_stream_res(OS_NOT_FOUND);
     }
 
-  priv = dev_priv(st);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!st->open || st->closing || st->generation != gen)
+  res = os_typed_session_acquire_op(&dev_priv(st)->session,
+                                    handle.v,
+                                    OS_DOMAIN_ADC,
+                                    allow_isr,
+                                    out_abort_seq);
+  if (res.code != OS_OK)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return adc_stream_res(OS_NOT_FOUND);
+      return res;
     }
 
-  st->active_ops++;
-  spin_unlock_irqrestore(&priv->lock, flags);
   *out_st = st;
   return OS_RESULT_OK;
 }
 
 static void release_session_op(os_adc_stream_dev *st)
 {
-  adc_stream_sync_priv *priv = dev_priv(st);
-  adc_stream_close_waiter *wake_cw = NULL;
-  irqstate_t flags = spin_lock_irqsave(&priv->lock);
-
-  if (st->active_ops > 0u)
-    {
-      st->active_ops--;
-    }
-
-  if (st->closing &&
-      st->active_ops == 0u &&
-      st->active_callbacks == 0u &&
-      priv->close_waiter != NULL)
-    {
-      wake_cw = priv->close_waiter;
-      priv->close_waiter = NULL;
-      wake_cw->poster_claiming = true;
-    }
-
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  if (wake_cw != NULL)
-    {
-      (void)nxsem_post(&wake_cw->sem);
-    }
+  os_typed_session_release_op(&dev_priv(st)->session);
 }
 
 static void invoke_listener_unlocked(os_adc_stream_dev *st,
@@ -160,8 +129,6 @@ static void invoke_listener_unlocked(os_adc_stream_dev *st,
   adc_stream_sync_priv *priv = dev_priv(st);
   os_adc_stream_listener *cb = NULL;
   uint32_t matched = 0u;
-  uint32_t drain_posts = 0u;
-  adc_stream_close_waiter *wake_cw = NULL;
   irqstate_t flags;
 
   if (raw_events == 0u)
@@ -169,18 +136,20 @@ static void invoke_listener_unlocked(os_adc_stream_dev *st,
       return;
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
-  if (st->open && !st->closing &&
+  flags = spin_lock_irqsave(&priv->session.lock);
+  if (priv->session.open && !priv->session.closing &&
       st->listener != NULL && st->listener->on_event != NULL)
     {
       matched = raw_events & st->listener_mask;
-      if (matched != 0u)
+      if (matched != 0u &&
+          priv->session.active_ops < UINT32_MAX &&
+          os_typed_listener_slot_enter_locked(&priv->listener_slot))
         {
           cb = st->listener;
-          st->active_callbacks++;
+          priv->session.active_ops++;
         }
     }
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (cb == NULL)
     {
@@ -188,79 +157,48 @@ static void invoke_listener_unlocked(os_adc_stream_dev *st,
     }
 
   cb->on_event(cb, matched);
-
-  flags = spin_lock_irqsave(&priv->lock);
-  if (st->active_callbacks > 0u)
-    {
-      st->active_callbacks--;
-    }
-
-  if (st->active_callbacks == 0u)
-    {
-      drain_posts = st->listener_drain_waiters;
-      if (st->closing &&
-          st->active_ops == 0u &&
-          priv->close_waiter != NULL)
-        {
-          wake_cw = priv->close_waiter;
-          priv->close_waiter = NULL;
-          wake_cw->poster_claiming = true;
-        }
-    }
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  while (drain_posts > 0u)
-    {
-      (void)nxsem_post(&priv->listener_drain_sem);
-      drain_posts--;
-    }
-
-  if (wake_cw != NULL)
-    {
-      (void)nxsem_post(&wake_cw->sem);
-    }
+  os_typed_listener_slot_leave(&priv->listener_slot, &priv->session.lock);
+  os_typed_session_release_op(&priv->session);
 }
 
 void os_adc_stream_family_reset(void)
 {
-  irqstate_t flags = spin_lock_irqsave(&g_adc_stream_list_lock);
-  os_adc_stream_dev *cur = g_adc_stream_devs_head;
-
-  g_adc_stream_devs_head = NULL;
-  g_next_adc_stream_slot = 0u;
-  spin_unlock_irqrestore(&g_adc_stream_list_lock, flags);
+  os_typed_reg_node *cur = os_typed_reg_reset(&g_adc_stream_reg);
 
   while (cur != NULL)
     {
-      adc_stream_sync_priv *priv = dev_priv(cur);
-      os_adc_stream_dev *next = priv->next_dev;
+      os_typed_reg_node *next = cur->next;
+      os_adc_stream_dev *st = stream_from_reg_node(cur);
+      adc_stream_sync_priv *priv = dev_priv(st);
 
-      if (cur->initialized)
+      cur->next = NULL;
+      cur->slot = 0u;
+
+      if (st->initialized)
         {
-          if (cur->hw != NULL && cur->hw->ops != NULL)
+          if (st->hw != NULL && st->hw->ops != NULL)
             {
-              if (cur->open && cur->hw->ops->close != NULL)
+              if (priv->session.open && st->hw->ops->close != NULL)
                 {
-                  (void)cur->hw->ops->close(cur->hw, OS_DEADLINE_IMMEDIATE);
+                  (void)st->hw->ops->close(st->hw, OS_DEADLINE_IMMEDIATE);
                 }
 
-              if (cur->hw->ops->shutdown != NULL)
+              if (st->hw->ops->shutdown != NULL)
                 {
-                  (void)cur->hw->ops->shutdown(cur->hw);
+                  (void)st->hw->ops->shutdown(st->hw);
                 }
             }
 
-          (void)nxsem_destroy(&priv->listener_drain_sem);
           (void)nxsem_destroy(&priv->data_sem);
-          priv->close_waiter = NULL;
-          priv->next_dev = NULL;
-          cur->initialized = false;
-          cur->registered = false;
-          cur->open = false;
-          cur->closing = false;
-          cur->stream_active = false;
-          cur->ring_buf = NULL;
-          cur->ring_samples = 0u;
+          os_typed_listener_slot_destroy(&priv->listener_slot);
+          os_typed_session_destroy(&priv->session);
+          st->initialized = false;
+          st->registered = false;
+          st->stream_active = false;
+          st->listener = NULL;
+          st->listener_mask = 0u;
+          st->ring_buf = NULL;
+          st->ring_samples = 0u;
         }
 
       cur = next;
@@ -277,7 +215,7 @@ os_adc_stream_dev *os_adc_stream_backend_register(
   adc_stream_sync_priv *priv;
   uint64_t total_samples;
   uint64_t half_bytes;
-  irqstate_t flags;
+  bool newly_init = false;
 
   if (dev == NULL || dev->runtime == NULL || dev->family_config == NULL ||
       dev->family != OS_FAMILY_ADC_STREAM || hw == NULL || hw->ops == NULL)
@@ -331,50 +269,51 @@ os_adc_stream_dev *os_adc_stream_backend_register(
   if (!st->initialized)
     {
       memset(st, 0, sizeof(*st));
-      spin_lock_init(&priv->lock);
+      if (os_typed_session_init(&priv->session, 1u).code != OS_OK)
+        {
+          return NULL;
+        }
+      if (os_typed_listener_slot_init(&priv->listener_slot).code != OS_OK)
+        {
+          os_typed_session_destroy(&priv->session);
+          return NULL;
+        }
       if (nxsem_init(&priv->data_sem, 0, 0) != 0)
         {
+          os_typed_listener_slot_destroy(&priv->listener_slot);
+          os_typed_session_destroy(&priv->session);
           return NULL;
         }
-      if (nxsem_init(&priv->listener_drain_sem, 0, 0) != 0)
-        {
-          (void)nxsem_destroy(&priv->data_sem);
-          return NULL;
-        }
-
-      st->generation = 1u;
+      (void)nxsem_set_protocol(&priv->data_sem, SEM_PRIO_NONE);
       st->initialized = true;
+      newly_init = true;
     }
 
   st->dev = dev;
   st->hw = hw;
   st->config = *fcfg;
 
-  flags = spin_lock_irqsave(&g_adc_stream_list_lock);
   if (!st->registered)
     {
-      os_adc_stream_dev *it = g_adc_stream_devs_head;
-      bool already_linked = false;
+      irqstate_t flags;
 
-      while (it != NULL)
+      if (os_typed_reg_add(&g_adc_stream_reg, &priv->reg_node).code != OS_OK)
         {
-          if (it == st)
+          if (newly_init)
             {
-              already_linked = true;
-              break;
+              (void)nxsem_destroy(&priv->data_sem);
+              os_typed_listener_slot_destroy(&priv->listener_slot);
+              os_typed_session_destroy(&priv->session);
+              st->initialized = false;
             }
-          it = dev_priv(it)->next_dev;
+          return NULL;
         }
 
-      if (!already_linked)
-        {
-          st->slot_index = g_next_adc_stream_slot++;
-          priv->next_dev = g_adc_stream_devs_head;
-          g_adc_stream_devs_head = st;
-        }
+      flags = spin_lock_irqsave(&priv->session.lock);
+      priv->session.slot = priv->reg_node.slot;
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       st->registered = true;
     }
-  spin_unlock_irqrestore(&g_adc_stream_list_lock, flags);
 
   return st;
 }
@@ -393,11 +332,11 @@ void os_adc_stream_backend_notify_half(os_adc_stream_dev *dev,
     }
 
   priv = dev_priv(dev);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!dev->open || dev->closing || !dev->stream_active ||
+  flags = spin_lock_irqsave(&priv->session.lock);
+  if (!priv->session.open || priv->session.closing || !dev->stream_active ||
       dev->ring_samples < 2u || dev->config.channel_count == 0u)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       return;
     }
 
@@ -464,7 +403,7 @@ void os_adc_stream_backend_notify_half(os_adc_stream_dev *dev,
         wake_reader = true;
       }
   }
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (wake_reader)
     {
@@ -488,10 +427,10 @@ void os_adc_stream_backend_notify_error(os_adc_stream_dev *dev,
     }
 
   priv = dev_priv(dev);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!dev->open || dev->closing || !dev->stream_active)
+  flags = spin_lock_irqsave(&priv->session.lock);
+  if (!priv->session.open || priv->session.closing || !dev->stream_active)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       return;
     }
 
@@ -514,7 +453,7 @@ void os_adc_stream_backend_notify_error(os_adc_stream_dev *dev,
       dev->reader_waiting = false;
       wake_reader = true;
     }
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (wake_reader)
     {
@@ -524,17 +463,23 @@ void os_adc_stream_backend_notify_error(os_adc_stream_dev *dev,
   invoke_listener_unlocked(dev, ev);
 }
 
-static os_result adc_stream_open_device(const os_device_desc *dev,
-                                        os_adc_stream *out)
+os_result os_adc_stream_open_device(const struct os_device_desc *dev,
+                                    os_adc_stream *out)
 {
   os_adc_stream_dev *st;
   adc_stream_sync_priv *priv;
   uint16_t *ring_buf = NULL;
   uint32_t ring_samples = 0u;
   uint32_t expected_samples;
+  uint32_t handle_u32 = 0u;
   uint64_t half_bytes;
   irqstate_t flags;
   os_result res;
+
+  if (out != NULL)
+    {
+      *out = OS_ADC_STREAM_INVALID;
+    }
 
   if (dev == NULL || out == NULL)
     {
@@ -564,15 +509,10 @@ static os_result adc_stream_open_device(const os_device_desc *dev,
     }
 
   priv = dev_priv(st);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (st->open || st->closing)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return adc_stream_res(OS_BUSY);
-    }
+  OS_TRY(os_typed_session_try_open(&priv->session, &handle_u32, OS_DOMAIN_ADC));
 
-  st->open = true;
-  st->closing = true;
+  flags = spin_lock_irqsave(&priv->session.lock);
+  priv->session.closing = true;
   st->stream_active = false;
   st->ring_buf = NULL;
   st->ring_samples = 0u;
@@ -583,28 +523,19 @@ static os_result adc_stream_open_device(const os_device_desc *dev,
   st->error_count = 0u;
   st->pending_dropped_frames = 0u;
   st->pending_flags = 0u;
-  st->active_ops = 0u;
-  st->active_callbacks = 0u;
-  st->listener_drain_waiters = 0u;
-  st->abort_seq = 0u;
   st->listener = NULL;
   st->listener_mask = 0u;
   st->expected_second_half = false;
   st->reader_busy = false;
   st->reader_waiting = false;
-  priv->close_waiter = NULL;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   os_typed_sem_drain(&priv->data_sem);
-  os_typed_sem_drain(&priv->listener_drain_sem);
 
   res = st->hw->ops->open(st->hw, &ring_buf, &ring_samples);
   if (res.code != OS_OK)
     {
-      flags = spin_lock_irqsave(&priv->lock);
-      st->open = false;
-      st->closing = false;
-      spin_unlock_irqrestore(&priv->lock, flags);
+      os_typed_session_finish_close(&priv->session);
       return res;
     }
 
@@ -622,10 +553,7 @@ static os_result adc_stream_open_device(const os_device_desc *dev,
       (ring_samples % 2u) != 0u)
     {
       (void)st->hw->ops->close(st->hw, OS_DEADLINE_IMMEDIATE);
-      flags = spin_lock_irqsave(&priv->lock);
-      st->open = false;
-      st->closing = false;
-      spin_unlock_irqrestore(&priv->lock, flags);
+      os_typed_session_finish_close(&priv->session);
       return adc_stream_res(OS_INVALID_ARGUMENT);
     }
 
@@ -636,10 +564,7 @@ static os_result adc_stream_open_device(const os_device_desc *dev,
         (half_bytes % dma_align) != 0u)
       {
         (void)st->hw->ops->close(st->hw, OS_DEADLINE_IMMEDIATE);
-        flags = spin_lock_irqsave(&priv->lock);
-        st->open = false;
-        st->closing = false;
-        spin_unlock_irqrestore(&priv->lock, flags);
+        os_typed_session_finish_close(&priv->session);
         return adc_stream_res(OS_ALIGNMENT_ERROR);
       }
   }
@@ -650,15 +575,15 @@ static os_result adc_stream_open_device(const os_device_desc *dev,
                            ring_samples * (uint32_t)sizeof(uint16_t));
 #endif
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   st->ring_buf = ring_buf;
   st->ring_samples = ring_samples;
   st->produced_samples = 0u;
   st->consumed_samples = 0u;
   st->expected_second_half = false;
   st->stream_active = true;
-  st->closing = false;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  priv->session.closing = false;
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   /* Stream state is now 100% ready to receive the very first HT interrupt
    * before hardware DMA/TIM trigger starts.
@@ -666,16 +591,14 @@ static os_result adc_stream_open_device(const os_device_desc *dev,
   res = st->hw->ops->start(st->hw);
   if (res.code != OS_OK)
     {
-      flags = spin_lock_irqsave(&priv->lock);
-      st->closing = true;
+      flags = spin_lock_irqsave(&priv->session.lock);
+      priv->session.closing = true;
       st->stream_active = false;
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
 
       (void)st->hw->ops->close(st->hw, OS_DEADLINE_IMMEDIATE);
 
-      flags = spin_lock_irqsave(&priv->lock);
-      st->open = false;
-      st->closing = false;
+      flags = spin_lock_irqsave(&priv->session.lock);
       st->ring_buf = NULL;
       st->ring_samples = 0u;
       st->produced_samples = 0u;
@@ -684,18 +607,13 @@ static os_result adc_stream_open_device(const os_device_desc *dev,
       st->pending_flags = 0u;
       st->overrun_count = 0u;
       st->error_count = 0u;
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
+
+      os_typed_session_finish_close(&priv->session);
       return res;
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
-  if (st->generation == 0u)
-    {
-      st->generation = 1u;
-    }
-  out->v = os_handle_pack(st->slot_index, st->generation);
-  spin_unlock_irqrestore(&priv->lock, flags);
-
+  out->v = handle_u32;
   return OS_RESULT_OK;
 }
 
@@ -727,7 +645,7 @@ os_result os_adc_stream_open(const os_adc_stream_alias *alias,
       return adc_stream_res(res.code);
     }
 
-  return adc_stream_open_device(dev, out);
+  return os_adc_stream_open_device(dev, out);
 }
 
 os_result os_adc_stream_open_path(const char *path, os_adc_stream *out)
@@ -756,7 +674,7 @@ os_result os_adc_stream_open_path(const char *path, os_adc_stream *out)
       return adc_stream_res(res.code);
     }
 
-  return adc_stream_open_device(dev, out);
+  return os_adc_stream_open_device(dev, out);
 }
 
 os_result os_adc_stream_close(os_adc_stream stream, os_deadline deadline)
@@ -765,14 +683,10 @@ os_result os_adc_stream_close(os_adc_stream stream, os_deadline deadline)
   uint16_t gen = 0u;
   os_adc_stream_dev *st;
   adc_stream_sync_priv *priv;
-  adc_stream_close_waiter cw;
-  os_adc_stream_listener *saved_listener = NULL;
-  uint32_t saved_listener_mask = 0u;
-  bool cw_armed = false;
-  bool wake_reader = false;
-  bool need_wait = false;
+  bool wake_reader;
   irqstate_t flags;
-  os_result close_res = OS_RESULT_OK;
+  os_result wres;
+  os_result close_res;
 
   if (up_interrupt_context())
     {
@@ -791,105 +705,47 @@ os_result os_adc_stream_close(os_adc_stream stream, os_deadline deadline)
     }
 
   priv = dev_priv(st);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!st->open || st->closing || st->generation != gen)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return adc_stream_res(OS_NOT_FOUND);
-    }
+  OS_TRY(os_typed_session_begin_close(&priv->session, stream.v, OS_DOMAIN_ADC));
 
-  saved_listener = st->listener;
-  saved_listener_mask = st->listener_mask;
-  st->closing = true;
+  /* Pause stream delivery and wake any blocked reader without clearing
+   * listener/listener_mask yet so OS_TIMEOUT rolls back completely intact.
+   */
+  flags = spin_lock_irqsave(&priv->session.lock);
   st->stream_active = false;
-  st->abort_seq++;
-  st->listener = NULL;
-  st->listener_mask = 0u;
   wake_reader = st->reader_waiting;
   st->reader_waiting = false;
-  need_wait = (st->active_ops > 0u || st->active_callbacks > 0u);
-  if (need_wait)
-    {
-      memset(&cw, 0, sizeof(cw));
-      (void)nxsem_init(&cw.sem, 0, 0);
-      priv->close_waiter = &cw;
-      cw_armed = true;
-    }
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (wake_reader)
     {
       (void)nxsem_post(&priv->data_sem);
     }
 
-  if (cw_armed)
+  wres = os_typed_session_wait_quiesce(&priv->session, deadline, OS_DOMAIN_ADC);
+  if (wres.code != OS_OK)
     {
-      for (;;)
-        {
-          os_result wres = os_typed_sem_wait_deadline(&cw.sem,
-                                                      deadline,
-                                                      OS_DOMAIN_ADC);
-          bool claimed;
-
-          flags = spin_lock_irqsave(&priv->lock);
-          claimed = cw.poster_claiming;
-          if (!claimed)
-            {
-              need_wait = (st->active_ops > 0u || st->active_callbacks > 0u);
-              if (need_wait && wres.code == OS_OK)
-                {
-                  spin_unlock_irqrestore(&priv->lock, flags);
-                  continue;
-                }
-              if (priv->close_waiter == &cw)
-                {
-                  priv->close_waiter = NULL;
-                }
-              if (need_wait)
-                {
-                  st->closing = false;
-                  st->stream_active = true;
-                  st->listener = saved_listener;
-                  st->listener_mask = saved_listener_mask;
-                }
-              spin_unlock_irqrestore(&priv->lock, flags);
-              (void)nxsem_destroy(&cw.sem);
-              if (need_wait)
-                {
-                  return adc_stream_res(
-                      wres.code != OS_OK ? wres.code : OS_TIMEOUT);
-                }
-              break;
-            }
-          spin_unlock_irqrestore(&priv->lock, flags);
-
-          /* Poster already detached cw and will post cw.sem outside the lock:
-           * drain that post before destroying stack-resident cw.sem.
-           */
-          if (wres.code != OS_OK)
-            {
-              (void)os_typed_sem_wait_deadline(&cw.sem,
-                                               OS_DEADLINE_INFINITE,
-                                               OS_DOMAIN_ADC);
-            }
-          (void)nxsem_destroy(&cw.sem);
-          break;
-        }
+      flags = spin_lock_irqsave(&priv->session.lock);
+      st->stream_active = true;
+      spin_unlock_irqrestore(&priv->session.lock, flags);
+      return wres;
     }
+
+  flags = spin_lock_irqsave(&priv->session.lock);
+  st->listener = NULL;
+  st->listener_mask = 0u;
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   close_res = st->hw->ops->close(st->hw, deadline);
 
-  flags = spin_lock_irqsave(&priv->lock);
-  st->open = false;
-  st->closing = false;
+  flags = spin_lock_irqsave(&priv->session.lock);
   st->stream_active = false;
   st->ring_buf = NULL;
   st->ring_samples = 0u;
   st->reader_busy = false;
   st->reader_waiting = false;
-  st->generation = os_handle_next_gen(st->generation);
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
+  os_typed_session_finish_close(&priv->session);
   return close_res;
 }
 
@@ -904,7 +760,7 @@ os_result os_adc_stream_get_info(os_adc_stream stream,
     }
 
   memset(out, 0, sizeof(*out));
-  OS_TRY(acquire_session_op(stream, &st));
+  OS_TRY(acquire_session_op(stream, true, NULL, &st));
 
   out->resolution_bits  = st->config.resolution_bits;
   out->channel_count    = st->config.channel_count;
@@ -933,14 +789,14 @@ os_result os_adc_stream_get_state(os_adc_stream stream,
     }
 
   memset(out, 0, sizeof(*out));
-  OS_TRY(acquire_session_op(stream, &st));
+  OS_TRY(acquire_session_op(stream, true, NULL, &st));
   priv = dev_priv(st);
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   out->total_frames  = st->total_frames;
   out->overrun_count = st->overrun_count;
   out->error_count   = st->error_count;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (st->hw->ops->get_calibrated != NULL)
     {
@@ -959,19 +815,17 @@ os_result os_adc_stream_set_listener(os_adc_stream stream,
                                      os_adc_stream_listener *listener,
                                      uint32_t event_mask)
 {
-  const uint32_t known_mask = (uint32_t)(OS_ADC_STREAM_EV_DATA_READY |
-                                         OS_ADC_STREAM_EV_OVERRUN |
-                                         OS_ADC_STREAM_EV_ERROR);
   os_adc_stream_dev *st = NULL;
   adc_stream_sync_priv *priv;
-  irqstate_t flags;
+  irqstate_t flags = 0u;
+  os_result res;
 
   if (up_interrupt_context())
     {
       return adc_stream_res(OS_INVALID_CONTEXT);
     }
 
-  if ((event_mask & ~known_mask) != 0u)
+  if ((event_mask & ~(uint32_t)OS_ADC_STREAM_EV_ALL) != 0u)
     {
       return adc_stream_res(OS_INVALID_ARGUMENT);
     }
@@ -981,31 +835,42 @@ os_result os_adc_stream_set_listener(os_adc_stream stream,
       return adc_stream_res(OS_INVALID_ARGUMENT);
     }
 
-  OS_TRY(acquire_session_op(stream, &st));
+  OS_TRY(acquire_session_op(stream, false, NULL, &st));
   priv = dev_priv(st);
 
-  flags = spin_lock_irqsave(&priv->lock);
-  st->listener = listener;
-  st->listener_mask = (listener != NULL) ? event_mask : 0u;
-  while (st->active_callbacks > 0u)
+  if (!os_typed_listener_slot_begin_update(&priv->listener_slot,
+                                           &priv->session.lock,
+                                           &priv->session.closing,
+                                           NULL,
+                                           &flags))
     {
-      st->listener_drain_waiters++;
-      spin_unlock_irqrestore(&priv->lock, flags);
-
-      (void)os_typed_sem_wait_deadline(&priv->listener_drain_sem,
-                                       OS_DEADLINE_INFINITE,
-                                       OS_DOMAIN_ADC);
-
-      flags = spin_lock_irqsave(&priv->lock);
-      if (st->listener_drain_waiters > 0u)
-        {
-          st->listener_drain_waiters--;
-        }
+      release_session_op(st);
+      return adc_stream_res(OS_CANCELLED);
     }
-  spin_unlock_irqrestore(&priv->lock, flags);
 
+  st->listener = NULL;
+  st->listener_mask = 0u;
+
+  os_typed_listener_slot_drain_locked(&priv->listener_slot,
+                                      &priv->session.lock,
+                                      &flags);
+
+  if (!priv->session.closing)
+    {
+      st->listener = listener;
+      st->listener_mask = (listener != NULL) ? event_mask : 0u;
+      res = OS_RESULT_OK;
+    }
+  else
+    {
+      res = adc_stream_res(OS_CANCELLED);
+    }
+
+  os_typed_listener_slot_end_update(&priv->listener_slot,
+                                    &priv->session.lock,
+                                    flags);
   release_session_op(st);
-  return OS_RESULT_OK;
+  return res;
 }
 
 os_result os_adc_stream_read(os_adc_stream stream,
@@ -1018,7 +883,7 @@ os_result os_adc_stream_read(os_adc_stream stream,
   adc_stream_sync_priv *priv;
   uint32_t ch_cnt;
   uint32_t max_samples_cap;
-  uint32_t start_abort_seq;
+  uint32_t start_abort_seq = 0u;
   uint32_t retries = 0u;
   irqstate_t flags;
   os_result res;
@@ -1038,7 +903,7 @@ os_result os_adc_stream_read(os_adc_stream stream,
       return adc_stream_res(OS_INVALID_ARGUMENT);
     }
 
-  OS_TRY(acquire_session_op(stream, &st));
+  OS_TRY(acquire_session_op(stream, false, &start_abort_seq, &st));
   priv = dev_priv(st);
   ch_cnt = (uint32_t)st->config.channel_count;
 
@@ -1050,16 +915,15 @@ os_result os_adc_stream_read(os_adc_stream stream,
 
   max_samples_cap = (sample_cap / ch_cnt) * ch_cnt;
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   if (st->reader_busy)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       release_session_op(st);
       return adc_stream_res(OS_BUSY);
     }
   st->reader_busy = true;
-  start_abort_seq = st->abort_seq;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   for (;;)
     {
@@ -1070,12 +934,12 @@ os_result os_adc_stream_read(os_adc_stream stream,
       uint32_t start_idx;
       uint32_t first_part;
 
-      flags = spin_lock_irqsave(&priv->lock);
-      if (st->closing || st->abort_seq != start_abort_seq)
+      flags = spin_lock_irqsave(&priv->session.lock);
+      if (os_typed_session_is_aborted_locked(&priv->session, start_abort_seq))
         {
           st->reader_busy = false;
           st->reader_waiting = false;
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
           release_session_op(st);
           return adc_stream_res(OS_CANCELLED);
         }
@@ -1095,7 +959,7 @@ os_result os_adc_stream_read(os_adc_stream stream,
                 st->pending_dropped_frames = 0u;
                 st->pending_flags = 0u;
                 st->reader_busy = false;
-                spin_unlock_irqrestore(&priv->lock, flags);
+                spin_unlock_irqrestore(&priv->session.lock, flags);
                 if (out_info != NULL)
                   {
                     out_info->dropped_frames = dropped;
@@ -1108,24 +972,25 @@ os_result os_adc_stream_read(os_adc_stream stream,
             if (deadline.monotonic_ns == 0u)
               {
                 st->reader_busy = false;
-                spin_unlock_irqrestore(&priv->lock, flags);
+                spin_unlock_irqrestore(&priv->session.lock, flags);
                 release_session_op(st);
                 return adc_stream_res(OS_TIMEOUT);
               }
 
             st->reader_waiting = true;
-            spin_unlock_irqrestore(&priv->lock, flags);
+            spin_unlock_irqrestore(&priv->session.lock, flags);
 
             res = os_typed_sem_wait_deadline(&priv->data_sem,
                                              deadline,
                                              OS_DOMAIN_ADC);
 
-            flags = spin_lock_irqsave(&priv->lock);
+            flags = spin_lock_irqsave(&priv->session.lock);
             st->reader_waiting = false;
-            if (st->closing || st->abort_seq != start_abort_seq)
+            if (os_typed_session_is_aborted_locked(&priv->session,
+                                                   start_abort_seq))
               {
                 st->reader_busy = false;
-                spin_unlock_irqrestore(&priv->lock, flags);
+                spin_unlock_irqrestore(&priv->session.lock, flags);
                 release_session_op(st);
                 return adc_stream_res(OS_CANCELLED);
               }
@@ -1135,11 +1000,11 @@ os_result os_adc_stream_read(os_adc_stream stream,
                 (st->pending_flags & OS_ADC_STREAM_HW_ERROR) == 0u)
               {
                 st->reader_busy = false;
-                spin_unlock_irqrestore(&priv->lock, flags);
+                spin_unlock_irqrestore(&priv->session.lock, flags);
                 release_session_op(st);
                 return res;
               }
-            spin_unlock_irqrestore(&priv->lock, flags);
+            spin_unlock_irqrestore(&priv->session.lock, flags);
             continue;
           }
 
@@ -1150,7 +1015,7 @@ os_result os_adc_stream_read(os_adc_stream stream,
         ring_samples = st->ring_samples;
         ring_buf = st->ring_buf;
       }
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
 
       /* Invalidate D-Cache and copy complete frames strictly outside spinlock */
       start_idx = (uint32_t)(copy_start % (uint64_t)ring_samples);
@@ -1183,11 +1048,11 @@ os_result os_adc_stream_read(os_adc_stream stream,
        * half transition past half_samples means DMA has begun overwriting the
        * half we just copied from. Discard and retry to guarantee untorn frames.
        */
-      flags = spin_lock_irqsave(&priv->lock);
-      if (st->closing || st->abort_seq != start_abort_seq)
+      flags = spin_lock_irqsave(&priv->session.lock);
+      if (os_typed_session_is_aborted_locked(&priv->session, start_abort_seq))
         {
           st->reader_busy = false;
-          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
           release_session_op(st);
           return adc_stream_res(OS_CANCELLED);
         }
@@ -1221,12 +1086,12 @@ os_result os_adc_stream_read(os_adc_stream stream,
                 os_typed_now_ns() >= deadline.monotonic_ns)
               {
                 st->reader_busy = false;
-                spin_unlock_irqrestore(&priv->lock, flags);
+                spin_unlock_irqrestore(&priv->session.lock, flags);
                 release_session_op(st);
                 return adc_stream_res(OS_TIMEOUT);
               }
 
-            spin_unlock_irqrestore(&priv->lock, flags);
+            spin_unlock_irqrestore(&priv->session.lock, flags);
             continue;
           }
       }
@@ -1241,7 +1106,7 @@ os_result os_adc_stream_read(os_adc_stream stream,
         st->pending_dropped_frames = 0u;
         st->pending_flags = 0u;
         st->reader_busy = false;
-        spin_unlock_irqrestore(&priv->lock, flags);
+        spin_unlock_irqrestore(&priv->session.lock, flags);
 
         if (out_info != NULL)
           {
@@ -1263,7 +1128,7 @@ os_result os_adc_stream_abort(os_adc_stream stream)
   uint16_t gen = 0u;
   os_adc_stream_dev *st;
   adc_stream_sync_priv *priv;
-  bool wake_reader = false;
+  bool wake_reader;
   irqstate_t flags;
 
   if (!os_handle_unpack(stream.v, &slot, &gen))
@@ -1278,17 +1143,12 @@ os_result os_adc_stream_abort(os_adc_stream stream)
     }
 
   priv = dev_priv(st);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!st->open || st->closing || st->generation != gen)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return adc_stream_res(OS_NOT_FOUND);
-    }
+  OS_TRY(os_typed_session_abort(&priv->session, stream.v, OS_DOMAIN_ADC));
 
-  st->abort_seq++;
+  flags = spin_lock_irqsave(&priv->session.lock);
   wake_reader = st->reader_waiting;
   st->reader_waiting = false;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (wake_reader)
     {

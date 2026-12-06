@@ -64,6 +64,14 @@ public sealed class BlockFamily : IFamilyPackage
 
     public string? FingerprintCapTag => "block_cap";
 
+    public bool IsSessionParked => true;
+
+    public string? ResetFunction => "os_block_family_reset";
+
+    public string? PostBootFunction => "os_block_automount_boot";
+
+    public int TeardownOrder => 31;
+
     public string? DescribeDevice(IDeviceNode node)
     {
         if (node is SdmmcSlotNodeBase sdmmc)
@@ -501,7 +509,7 @@ public sealed class BlockFamily : IFamilyPackage
         f is not null && string.Equals(f.Name, "block", StringComparison.OrdinalIgnoreCase);
 }
 
-public abstract class BlockNodeBase : IDeviceNode, IDmaTransportNode
+public abstract class BlockNodeBase : IDeviceNode, IDmaTransportNode, IValidatedStorageNode
 {
     // Per-segment inode name ceiling matching NuttX default CONFIG_NAME_MAX (32 chars).
     private const int MaxVfsSegmentChars = 31;
@@ -568,7 +576,8 @@ public abstract class BlockNodeBase : IDeviceNode, IDmaTransportNode
             ? (bounceStorage ??= new StorageRequest($"{Name}_bounce", EffectiveBounceBytes, BlockFamily.BouncePoolAlignBytes, BounceMemoryDomain))
             : null;
 
-    internal StorageRequest? PrimaryValidatedStorage => lastValidatedStorage;
+    public bool IsStorageValidated(StorageRequest request) =>
+        ReferenceEquals(request, lastValidatedStorage);
 
     public FamilyDmaCaps DmaCaps
     {

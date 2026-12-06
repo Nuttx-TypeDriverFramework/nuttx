@@ -10,6 +10,8 @@
 extern "C" {
 #endif
 
+struct os_device_desc;
+
 typedef struct os_usb_dev
 {
   uint32_t v;
@@ -41,6 +43,22 @@ typedef enum os_usb_dev_event_mask
    OS_USB_DEV_EV_CONFIGURED | OS_USB_DEV_EV_DISCONNECTED | \
    OS_USB_DEV_EV_SUSPENDED | OS_USB_DEV_EV_RESUMED)
 
+/* Static USB device descriptor and controller capability snapshot */
+
+typedef struct os_usb_dev_info
+{
+  uint16_t     vid;
+  uint16_t     pid;
+  uint16_t     bcd_device;
+  uint16_t     ep0_mps;
+  os_usb_speed max_speed;
+  uint8_t      max_endpoints;
+  uint8_t      num_functions;
+  bool         self_powered;
+  bool         remote_wakeup_capable;
+  bool         dma_enabled;
+} os_usb_dev_info;
+
 typedef struct os_usb_dev_state_info
 {
   os_usb_device_state state;
@@ -57,13 +75,18 @@ typedef struct os_usb_dev_state_info
 typedef struct os_usb_dev_listener
 {
   void (*on_event)(struct os_usb_dev_listener *self, uint32_t events);
-  struct os_usb_dev_listener *next;
-  uint32_t mask;
+  struct os_usb_dev_listener *next;             /* Framework-managed */
+  uint32_t                    mask;             /* Framework-managed */
+  uint32_t                    callback_running; /* Framework-managed */
 } os_usb_dev_listener;
 
 os_result os_usb_dev_open(const os_usb_dev_alias *alias, os_usb_dev *out);
 os_result os_usb_dev_open_path(const char *path, os_usb_dev *out);
-os_result os_usb_dev_close(os_usb_dev dev);
+os_result os_usb_dev_open_device(const struct os_device_desc *dev,
+                                 os_usb_dev *out);
+os_result os_usb_dev_close(os_usb_dev dev, os_deadline deadline);
+
+os_result os_usb_dev_get_info(os_usb_dev dev, os_usb_dev_info *out);
 
 os_result os_usb_dev_connect(os_usb_dev dev);
 os_result os_usb_dev_disconnect(os_usb_dev dev);
@@ -80,6 +103,8 @@ os_result os_usb_dev_get_state(const os_usb_dev_alias *alias,
                                os_usb_dev_state_info *out);
 os_result os_usb_dev_get_state_path(const char *path,
                                     os_usb_dev_state_info *out);
+os_result os_usb_dev_get_state_device(const struct os_device_desc *dev,
+                                      os_usb_dev_state_info *out);
 
 os_result os_usb_dev_watch(const os_usb_dev_alias *alias,
                            os_usb_dev_listener *listener,
@@ -89,10 +114,16 @@ os_result os_usb_dev_watch_path(const char *path,
                                 os_usb_dev_listener *listener,
                                 uint32_t event_mask,
                                 os_usb_dev_state_info *out_initial);
+os_result os_usb_dev_watch_device(const struct os_device_desc *dev,
+                                  os_usb_dev_listener *listener,
+                                  uint32_t event_mask,
+                                  os_usb_dev_state_info *out_initial);
 os_result os_usb_dev_unwatch(const os_usb_dev_alias *alias,
                              os_usb_dev_listener *listener);
 os_result os_usb_dev_unwatch_path(const char *path,
                                   os_usb_dev_listener *listener);
+os_result os_usb_dev_unwatch_device(const struct os_device_desc *dev,
+                                    os_usb_dev_listener *listener);
 
 os_result os_usb_dev_wait_event(const os_usb_dev_alias *alias,
                                 uint32_t event_mask,
@@ -104,6 +135,11 @@ os_result os_usb_dev_wait_event_path(const char *path,
                                      uint32_t *inout_seq,
                                      os_deadline deadline,
                                      uint32_t *out_events);
+os_result os_usb_dev_wait_event_device(const struct os_device_desc *dev,
+                                       uint32_t event_mask,
+                                       uint32_t *inout_seq,
+                                       os_deadline deadline,
+                                       uint32_t *out_events);
 
 #ifdef __cplusplus
 }

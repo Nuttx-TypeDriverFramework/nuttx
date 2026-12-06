@@ -9,6 +9,8 @@
 extern "C" {
 #endif
 
+struct os_device_desc;
+
 typedef struct os_adc
 {
   uint32_t v;
@@ -59,6 +61,7 @@ typedef struct os_adc_state
 /* Lifecycle and control */
 os_result os_adc_open(const os_adc_alias *alias, os_adc *out);
 os_result os_adc_open_path(const char *path, os_adc *out);
+os_result os_adc_open_device(const struct os_device_desc *dev, os_adc *out);
 os_result os_adc_close(os_adc adc, os_deadline deadline);
 os_result os_adc_get_info(os_adc adc, os_adc_info *out);
 os_result os_adc_get_state(os_adc adc, os_adc_state *out);

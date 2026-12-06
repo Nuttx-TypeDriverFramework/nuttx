@@ -63,6 +63,19 @@ public sealed class UsbDevFamily : IFamilyPackage
 
     public string? FingerprintCapTag => "usb_dev_cap";
 
+    public bool IsSessionParked => true;
+
+    public string? ResetFunction => "os_usb_dev_family_reset";
+
+    public int TeardownOrder => 32;
+
+    public IReadOnlyList<IDeviceNode> CompilePlatformDevices(
+        IReadOnlyList<IDeviceNode> devices,
+        ValidationContext ctx,
+        string boardSourceFile,
+        string? sourceRootDirectory) =>
+        UsbCompositeCompiler.CompilePlatform(devices, ctx, boardSourceFile, sourceRootDirectory);
+
     public string? DescribeDevice(IDeviceNode node)
     {
         if (node is IUsbDeviceNode usb)

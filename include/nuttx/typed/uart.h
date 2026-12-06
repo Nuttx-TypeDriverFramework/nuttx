@@ -62,6 +62,9 @@ typedef enum os_uart_event_mask
   OS_UART_EV_ERROR    = 1u << 2
 } os_uart_event_mask;
 
+#define OS_UART_EV_ALL \
+  (OS_UART_EV_RX_READY | OS_UART_EV_TX_DONE | OS_UART_EV_ERROR)
+
 typedef struct os_uart_listener
 {
   void (*on_event)(struct os_uart_listener *self, uint32_t events);
@@ -73,8 +76,6 @@ typedef struct os_uart_info
   uint32_t     rx_ring_bytes;
   uint32_t     max_packet_bytes;
   bool         rx_enabled;
-  bool         rx_delimited;
-  bool         rx_poll_mode;
 } os_uart_info;
 
 typedef struct os_uart_state

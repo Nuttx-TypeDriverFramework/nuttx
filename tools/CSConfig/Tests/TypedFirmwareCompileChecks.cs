@@ -322,6 +322,7 @@ static void VerifyArtifactsAndDeterminism(
         "devices.h",
         "firmware_fingerprint.h",
         "firmware_layout.ld",
+        "firmware_memory.ld",
         "onchip_heap_spec.json",
         "typed_firmware.c"
     };

@@ -1569,6 +1569,223 @@ static int test_r1a_regressions_and_shared_primitives(void)
   return 0;
 }
 
+typedef struct blocking_disp_listener
+{
+  os_display_listener base;
+  HANDLE              entered_ev;
+  HANDLE              release_ev;
+  volatile LONG       entered_count;
+  volatile LONG       completed_count;
+  volatile uint32_t   last_events;
+} blocking_disp_listener;
+
+static void on_blocking_disp_event(os_display_listener *self, uint32_t events)
+{
+  blocking_disp_listener *l = OS_CONTAINER_OF(self, blocking_disp_listener, base);
+  l->last_events = events;
+  InterlockedIncrement(&l->entered_count);
+  if (l->entered_ev != NULL)
+    {
+      SetEvent(l->entered_ev);
+    }
+  if (l->release_ev != NULL)
+    {
+      (void)WaitForSingleObject(l->release_ev, 2000u);
+    }
+  InterlockedIncrement(&l->completed_count);
+}
+
+typedef struct vsync_fire_args
+{
+  os_display_backend *backend;
+} vsync_fire_args;
+
+static DWORD WINAPI vsync_fire_thread_entry(LPVOID arg)
+{
+  vsync_fire_args *a = (vsync_fire_args *)arg;
+  os_display_backend_on_vsync(a->backend);
+  return 0u;
+}
+
+typedef struct set_listener_thread_args
+{
+  os_display           disp;
+  os_display_listener *listener;
+  uint32_t             mask;
+  HANDLE               done_ev;
+  os_result            res;
+} set_listener_thread_args;
+
+static DWORD WINAPI set_listener_thread_entry(LPVOID arg)
+{
+  set_listener_thread_args *a = (set_listener_thread_args *)arg;
+  a->res = os_display_set_listener(a->disp, a->listener, a->mask);
+  SetEvent(a->done_ev);
+  return 0u;
+}
+
+static int test_listener_drain_and_close_timeout_preserves_listener(void)
+{
+  os_display_dev disp_storage;
+  os_display_family_config_t fcfg;
+  os_device_desc disp_desc;
+  mock_display_hw hw;
+  os_display disp = OS_DISPLAY_INVALID;
+  blocking_disp_listener listener_a;
+  blocking_disp_listener listener_b;
+  vsync_fire_args vargs;
+  set_listener_thread_args sl_args;
+  HANDLE th_vsync;
+  HANDLE th_set;
+
+  TEST_CHECK(setup_dma_topology(false) == 0);
+  os_display_family_reset();
+  memset(&disp_storage, 0, sizeof(disp_storage));
+  memset(&fcfg, 0, sizeof(fcfg));
+  memset(&disp_desc, 0, sizeof(disp_desc));
+  memset(&hw, 0, sizeof(hw));
+
+  disp_desc.name = "ltdc_listener_test";
+  disp_desc.compatible = "test,ltdc";
+  disp_desc.family = OS_FAMILY_DISPLAY;
+  disp_desc.init_level = OS_INIT_LEVEL_BUS;
+  disp_desc.state = OS_DEVICE_STATE_READY;
+  disp_desc.family_config = (uint8_t *)&fcfg;
+  disp_desc.runtime = (uint8_t *)&disp_storage;
+
+  hw.base.ops = &g_mock_disp_ops;
+  hw.base.dma_master_id = MASTER_LTDC;
+  hw.base.info.width = 64u;
+  hw.base.info.height = 32u;
+  hw.base.info.default_format = OS_DISPLAY_FMT_RGB565;
+  hw.base.info.supported_formats = OS_DISPLAY_FMT_BIT(OS_DISPLAY_FMT_RGB565);
+  hw.base.info.caps = OS_DISPLAY_CAP_HW_SCANOUT | OS_DISPLAY_CAP_VSYNC;
+  hw.base.info.fb_align_bytes = 64u;
+  hw.base.info.max_layers = 1u;
+
+  TEST_CHECK(os_display_register_device(&disp_desc, &hw.base).code == OS_OK);
+  TEST_CHECK(os_display_open_device(&disp_desc, &disp).code == OS_OK);
+
+  memset(&listener_a, 0, sizeof(listener_a));
+  listener_a.base.on_event = on_blocking_disp_event;
+  listener_a.entered_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  listener_a.release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+
+  memset(&listener_b, 0, sizeof(listener_b));
+  listener_b.base.on_event = on_blocking_disp_event;
+  listener_b.entered_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  listener_b.release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+
+  TEST_CHECK(listener_a.entered_ev != NULL && listener_a.release_ev != NULL);
+  TEST_CHECK(listener_b.entered_ev != NULL && listener_b.release_ev != NULL);
+
+  /* 1. Clear (A -> NULL): os_display_set_listener MUST block until in-flight A finishes */
+  TEST_CHECK(os_display_set_listener(disp, &listener_a.base, OS_DISPLAY_EV_VSYNC).code == OS_OK);
+
+  vargs.backend = &hw.base;
+  th_vsync = CreateThread(NULL, 0u, vsync_fire_thread_entry, &vargs, 0u, NULL);
+  TEST_CHECK(th_vsync != NULL);
+  TEST_CHECK(WaitForSingleObject(listener_a.entered_ev, 1000u) == WAIT_OBJECT_0);
+  TEST_CHECK(listener_a.entered_count == 1 && listener_a.completed_count == 0);
+
+  memset(&sl_args, 0, sizeof(sl_args));
+  sl_args.disp = disp;
+  sl_args.listener = NULL;
+  sl_args.mask = 0u;
+  sl_args.done_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(sl_args.done_ev != NULL);
+
+  th_set = CreateThread(NULL, 0u, set_listener_thread_entry, &sl_args, 0u, NULL);
+  TEST_CHECK(th_set != NULL);
+  /* Must remain blocked while listener_a is in-flight */
+  TEST_CHECK(WaitForSingleObject(sl_args.done_ev, 30u) == WAIT_TIMEOUT);
+  TEST_CHECK(listener_a.completed_count == 0);
+
+  /* Release listener_a -> both callback and set_listener(NULL) complete cleanly */
+  SetEvent(listener_a.release_ev);
+  TEST_CHECK(WaitForSingleObject(th_vsync, 1000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(th_set, 1000u) == WAIT_OBJECT_0);
+  CloseHandle(th_vsync);
+  CloseHandle(th_set);
+  TEST_CHECK(sl_args.res.code == OS_OK);
+  TEST_CHECK(listener_a.completed_count == 1);
+
+  /* Subsequent VSYNC MUST NOT invoke cleared listener A */
+  os_display_backend_on_vsync(&hw.base);
+  TEST_CHECK(listener_a.entered_count == 1 && listener_a.completed_count == 1);
+
+  /* 2. Replace (A -> B): os_display_set_listener MUST drain in-flight A before returning */
+  ResetEvent(listener_a.entered_ev);
+  ResetEvent(listener_a.release_ev);
+  ResetEvent(sl_args.done_ev);
+  TEST_CHECK(os_display_set_listener(disp, &listener_a.base, OS_DISPLAY_EV_VSYNC).code == OS_OK);
+
+  th_vsync = CreateThread(NULL, 0u, vsync_fire_thread_entry, &vargs, 0u, NULL);
+  TEST_CHECK(th_vsync != NULL);
+  TEST_CHECK(WaitForSingleObject(listener_a.entered_ev, 1000u) == WAIT_OBJECT_0);
+  TEST_CHECK(listener_a.entered_count == 2 && listener_a.completed_count == 1);
+
+  sl_args.listener = &listener_b.base;
+  sl_args.mask = OS_DISPLAY_EV_VSYNC;
+  th_set = CreateThread(NULL, 0u, set_listener_thread_entry, &sl_args, 0u, NULL);
+  TEST_CHECK(th_set != NULL);
+  /* Replace MUST block draining in-flight A */
+  TEST_CHECK(WaitForSingleObject(sl_args.done_ev, 30u) == WAIT_TIMEOUT);
+  TEST_CHECK(listener_a.completed_count == 1);
+
+  SetEvent(listener_a.release_ev);
+  TEST_CHECK(WaitForSingleObject(th_vsync, 1000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(th_set, 1000u) == WAIT_OBJECT_0);
+  CloseHandle(th_vsync);
+  CloseHandle(th_set);
+  CloseHandle(sl_args.done_ev);
+  TEST_CHECK(sl_args.res.code == OS_OK);
+  TEST_CHECK(listener_a.completed_count == 2);
+
+  /* Verify listener B is now installed (and A is NOT called) */
+  SetEvent(listener_b.release_ev);
+  os_display_backend_on_vsync(&hw.base);
+  TEST_CHECK(listener_a.entered_count == 2);
+  TEST_CHECK(listener_b.entered_count == 1 && listener_b.completed_count == 1);
+  TEST_CHECK(listener_b.last_events == OS_DISPLAY_EV_VSYNC);
+
+  /* 3. os_display_close() timeout MUST roll back and preserve active listener B intact */
+  ResetEvent(listener_b.entered_ev);
+  ResetEvent(listener_b.release_ev);
+
+  th_vsync = CreateThread(NULL, 0u, vsync_fire_thread_entry, &vargs, 0u, NULL);
+  TEST_CHECK(th_vsync != NULL);
+  TEST_CHECK(WaitForSingleObject(listener_b.entered_ev, 1000u) == WAIT_OBJECT_0);
+  TEST_CHECK(listener_b.entered_count == 2 && listener_b.completed_count == 1);
+
+  /* Close times out while listener B callback is running */
+  TEST_CHECK(os_display_close(disp, OS_DEADLINE_MS(25)).code == OS_TIMEOUT);
+
+  /* Release the in-flight callback B */
+  SetEvent(listener_b.release_ev);
+  TEST_CHECK(WaitForSingleObject(th_vsync, 1000u) == WAIT_OBJECT_0);
+  CloseHandle(th_vsync);
+  TEST_CHECK(listener_b.completed_count == 2);
+
+  /* Listener B MUST still be active and receive the next VSYNC event! */
+  os_display_backend_on_vsync(&hw.base);
+  TEST_CHECK(listener_b.entered_count == 3 && listener_b.completed_count == 3);
+
+  /* Now a real close succeeds cleanly and detaches listener B */
+  TEST_CHECK(os_display_close(disp, OS_DEADLINE_MS(200)).code == OS_OK);
+  os_display_backend_on_vsync(&hw.base);
+  TEST_CHECK(listener_b.entered_count == 3 && listener_b.completed_count == 3);
+
+  CloseHandle(listener_a.entered_ev);
+  CloseHandle(listener_a.release_ev);
+  CloseHandle(listener_b.entered_ev);
+  CloseHandle(listener_b.release_ev);
+
+  os_display_family_reset();
+  os_dma_reset();
+  return 0;
+}
+
 int main(void)
 {
   if (test_write_domains_and_dirty_coalescing() != 0)
@@ -1587,6 +1804,11 @@ int main(void)
     }
 
   if (test_r1a_regressions_and_shared_primitives() != 0)
+    {
+      return 1;
+    }
+
+  if (test_listener_drain_and_close_timeout_preserves_listener() != 0)
     {
       return 1;
     }

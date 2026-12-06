@@ -48,7 +48,7 @@ static bool g_boot_running;
 static bool g_has_active_boot;
 static uint32_t g_boot_flags;
 #if defined(__NuttX__) && defined(CONFIG_OS_CONSOLE) && \
-    defined(CONFIG_OS_UART) && defined(CONFIG_DEV_CONSOLE)
+    defined(CONFIG_DEV_CONSOLE)
 static bool g_hold_console_boot_clock = true;
 #else
 static bool g_hold_console_boot_clock = false;
@@ -256,9 +256,48 @@ const os_device_desc *os_platform_find_by_name(const char *name)
   return NULL;
 }
 
+const os_family_entry *os_platform_find_family(os_family_kind family)
+{
+  uint32_t i;
+
+  if (g_active_boot_desc == NULL || g_active_boot_desc->families == NULL)
+    {
+      return NULL;
+    }
+
+  for (i = 0u; i < g_active_boot_desc->family_count; i++)
+    {
+      if (g_active_boot_desc->families[i].family == family)
+        {
+          return &g_active_boot_desc->families[i];
+        }
+    }
+
+  return NULL;
+}
+
 const os_device_desc *os_platform_chosen_console(void)
 {
   return g_active_meta.chosen_console;
+}
+
+const struct os_console_transport_ops *os_platform_chosen_console_ops(void)
+{
+  const os_device_desc *dev = g_active_meta.chosen_console;
+  const os_family_entry *fam;
+
+  if (dev == NULL)
+    {
+      return NULL;
+    }
+
+  fam = os_platform_find_family(dev->family);
+  if (fam == NULL || (fam->flags & OS_FAMILY_FLAG_CONSOLE_CAPABLE) == 0u)
+    {
+      return NULL;
+    }
+
+  return fam->console_ops;
 }
 
 const char *os_platform_last_boot_error(void)
@@ -383,6 +422,83 @@ os_result os_platform_resolve_path(const char *path,
   if (dev->state != OS_DEVICE_STATE_READY)
     {
       return os_plat_res(OS_UNAVAILABLE);
+    }
+
+  *out_dev = dev;
+  return OS_RESULT_OK;
+}
+
+os_result os_platform_resolve_device_alias(const os_device_alias *alias,
+                                           const char *expected_compatible,
+                                           const os_device_desc **out_dev)
+{
+  const os_device_desc *dev = NULL;
+  os_result res;
+
+  if (out_dev != NULL)
+    {
+      *out_dev = NULL;
+    }
+
+  if (alias == NULL || alias->name == NULL || alias->name[0] == '\0' ||
+      expected_compatible == NULL || expected_compatible[0] == '\0' ||
+      out_dev == NULL)
+    {
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+
+  if (alias->compatible != NULL && alias->compatible[0] != '\0' &&
+      strcmp(alias->compatible, expected_compatible) != 0)
+    {
+      return os_plat_res(OS_TYPE_MISMATCH);
+    }
+
+  res = os_platform_resolve_alias(alias->name, alias->optional,
+                                  OS_FAMILY_NONE, &dev);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  if (dev->compatible == NULL ||
+      strcmp(dev->compatible, expected_compatible) != 0)
+    {
+      return os_plat_res(OS_TYPE_MISMATCH);
+    }
+
+  *out_dev = dev;
+  return OS_RESULT_OK;
+}
+
+os_result os_platform_resolve_device_path(const char *path,
+                                          const char *expected_compatible,
+                                          const os_device_desc **out_dev)
+{
+  const os_device_desc *dev = NULL;
+  os_result res;
+
+  if (out_dev != NULL)
+    {
+      *out_dev = NULL;
+    }
+
+  if (path == NULL ||
+      expected_compatible == NULL || expected_compatible[0] == '\0' ||
+      out_dev == NULL)
+    {
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+
+  res = os_platform_resolve_path(path, OS_FAMILY_NONE, &dev);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  if (dev->compatible == NULL ||
+      strcmp(dev->compatible, expected_compatible) != 0)
+    {
+      return os_plat_res(OS_TYPE_MISMATCH);
     }
 
   *out_dev = dev;
@@ -986,7 +1102,6 @@ static void probe_one_device(const os_platform_boot_desc *boot_desc,
       bool keep_console_clock = false;
       irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
       if (g_hold_console_boot_clock &&
-          dev->family == OS_FAMILY_UART &&
           g_active_meta.chosen_console == dev &&
           g_console_boot_clock_dev == NULL)
         {
@@ -1657,9 +1772,9 @@ os_result os_platform_boot_late(const uint8_t *partition_blob,
       return res;
     }
 
-  /* Step 3: Late console handoff AFTER Stage 30 UART probe (balancing the
-   * boot-held +1 console clock reference) and strictly BEFORE retiring
-   * unclaimed Stage-0 early UART resources!
+  /* Step 3: Late console handoff AFTER device probes (balancing any boot-held
+   * +1 console clock reference for session-parked transports) and strictly
+   * BEFORE retiring unclaimed Stage-0 early UART resources!
    */
   irq = spin_lock_irqsave(&g_boot_lock);
   console_fn = g_console_handoff_fn;

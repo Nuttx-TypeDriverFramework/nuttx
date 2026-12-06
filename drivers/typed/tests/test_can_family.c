@@ -511,6 +511,7 @@ static const os_driver_entry g_drv_entries[1] =
 static const os_family_entry g_fam_entries[1] =
 {
   {
+    .name = "can",
     .family = OS_FAMILY_CAN,
     .family_config_size = 0u,
     .family_config_align = 1u,
@@ -1595,6 +1596,66 @@ static int test_poll_tx_drain_and_bus_off(void)
   return 0;
 }
 
+/* =========================================================================
+ * Test 9: os_can_open_device, os_can_result_detail & OS_CAN_EV_ALL
+ * ========================================================================= */
+static void can_ev_all_cb(os_can_listener *self, uint32_t events)
+{
+  (void)self;
+  (void)events;
+}
+
+static int test_open_device_detail_and_ev_all(void)
+{
+  const os_device_desc *can0_dev;
+  os_device_desc wrong_dev;
+  os_can h = OS_CAN_INVALID;
+  os_can h2 = OS_CAN_INVALID;
+  os_can_listener cb = { can_ev_all_cb };
+  os_can_info info;
+  os_result can_err_res;
+  os_result other_res;
+
+  TEST_CHECK(setup_mock_can_platform() == 0);
+  can0_dev = g_can_hw[0].dev->dev;
+  TEST_CHECK(can0_dev != NULL);
+
+  /* os_can_result_detail: extracts detail only for OS_DOMAIN_CAN */
+  can_err_res = (os_result){ OS_IO_ERROR, OS_DOMAIN_CAN, 0u,
+                             (uint32_t)OS_CAN_ERR_BUS_OFF };
+  other_res   = (os_result){ OS_IO_ERROR, OS_DOMAIN_SPI, 0u,
+                             (uint32_t)OS_CAN_ERR_BUS_OFF };
+  TEST_CHECK(os_can_result_detail(can_err_res) == OS_CAN_ERR_BUS_OFF);
+  TEST_CHECK(os_can_result_detail(other_res) == OS_CAN_ERR_NONE);
+  TEST_CHECK(os_can_result_detail(OS_RESULT_OK) == OS_CAN_ERR_NONE);
+
+  /* os_can_open_device error paths */
+  TEST_CHECK(os_can_open_device(NULL, &h).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(h.v == 0u);
+  TEST_CHECK(os_can_open_device(can0_dev, NULL).code == OS_INVALID_ARGUMENT);
+  memset(&wrong_dev, 0, sizeof(wrong_dev));
+  wrong_dev.family = OS_FAMILY_UART;
+  wrong_dev.state = OS_DEVICE_STATE_READY;
+  TEST_CHECK(os_can_open_device(&wrong_dev, &h).code == OS_TYPE_MISMATCH);
+  TEST_CHECK(h.v == 0u);
+
+  /* Valid direct device open, duplicate busy rejection, OS_CAN_EV_ALL mask */
+  TEST_CHECK(os_can_open_device(can0_dev, &h).code == OS_OK);
+  TEST_CHECK(h.v != 0u);
+  TEST_CHECK(os_can_open_device(can0_dev, &h2).code == OS_BUSY);
+  TEST_CHECK(h2.v == 0u);
+  TEST_CHECK(os_can_get_info(h, &info).code == OS_OK);
+  TEST_CHECK(info.nominal_bps == UINT32_C(500000));
+  TEST_CHECK(info.fd_enabled && info.brs_enabled);
+
+  TEST_CHECK(os_can_set_listener(h, &cb, OS_CAN_EV_ALL).code == OS_OK);
+  TEST_CHECK(os_can_set_listener(h, &cb, (uint32_t)OS_CAN_EV_ALL | (1u << 16))
+               .code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_can_set_listener(h, NULL, 0u).code == OS_OK);
+  TEST_CHECK(os_can_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+  return 0;
+}
+
 int main(void)
 {
   TEST_CHECK(test_dlc_helpers() == 0);
@@ -1605,6 +1666,7 @@ int main(void)
   TEST_CHECK(test_bus_off_and_recovery() == 0);
   TEST_CHECK(test_listener_abort_and_close_rollback() == 0);
   TEST_CHECK(test_poll_tx_drain_and_bus_off() == 0);
+  TEST_CHECK(test_open_device_detail_and_ev_all() == 0);
 
   os_platform_reset();
   printf("typed_can_family: ALL TESTS PASSED\n");

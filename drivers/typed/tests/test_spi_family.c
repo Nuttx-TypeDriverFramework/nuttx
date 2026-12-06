@@ -928,6 +928,7 @@ static int test_w25qxx_mtd_and_two_board_storage_alias(void)
   os_family_entry families[2] =
   {
     {
+      .name = "spi",
       .family = OS_FAMILY_SPI,
       .family_config_size = sizeof(os_spi_family_config_t),
       .family_config_align = _Alignof(os_spi_family_config_t),
@@ -940,6 +941,7 @@ static int test_w25qxx_mtd_and_two_board_storage_alias(void)
       .reset = os_spi_family_reset
     },
     {
+      .name = "mtd",
       .family = OS_FAMILY_MTD,
       .family_config_size = sizeof(os_mtd_family_config_t),
       .family_config_align = _Alignof(os_mtd_family_config_t),
@@ -2167,14 +2169,49 @@ static int test_spi_unlimited_16_slaves_stress(void)
       .bits_per_word = 8u,
       .lsb_first = false
     };
+    os_spi_slave_config clamped_cfg =
+    {
+      .cs_id = 0x1003u,
+      .max_hz = 100000000u, /* exceeds bus max_hz -> clamped */
+      .mode = OS_SPI_MODE_3,
+      .bits_per_word = 0u,  /* normalized to 8u */
+      .lsb_first = true
+    };
     os_spi reopened = { 0u };
+    os_spi clamped = { 0u };
+    os_spi_info info;
+
+    TEST_CHECK(os_spi_get_info(OS_SPI_INVALID, &info).code == OS_NOT_FOUND);
+    TEST_CHECK(os_spi_get_info(stale[0], &info).code == OS_NOT_FOUND);
+
     TEST_CHECK(os_spi_open_device(&bus_dev, &reopen_cfg, &reopened).code == OS_OK);
     TEST_CHECK(reopened.v != 0u && reopened.v != stale[0].v);
+    TEST_CHECK(os_spi_get_info(reopened, NULL).code == OS_INVALID_ARGUMENT);
+    TEST_CHECK(os_spi_get_info(reopened, &info).code == OS_OK);
+    TEST_CHECK(info.bus_max_hz == fam_cfg.max_hz);
+    TEST_CHECK(info.max_hz == 2000000u);
+    TEST_CHECK(info.cs_id == 0x1001u);
+    TEST_CHECK(info.mode == OS_SPI_MODE_0);
+    TEST_CHECK(info.bits_per_word == 8u);
+    TEST_CHECK(!info.lsb_first);
+
+    TEST_CHECK(os_spi_open_device(&bus_dev, &clamped_cfg, &clamped).code == OS_OK);
+    TEST_CHECK(os_spi_get_info(clamped, &info).code == OS_OK);
+    TEST_CHECK(info.bus_max_hz == fam_cfg.max_hz);
+    TEST_CHECK(info.max_hz == fam_cfg.max_hz);
+    TEST_CHECK(info.cs_id == 0x1003u);
+    TEST_CHECK(info.mode == OS_SPI_MODE_3);
+    TEST_CHECK(info.bits_per_word == 8u);
+    TEST_CHECK(info.lsb_first);
+    TEST_CHECK(os_spi_close(clamped, OS_DEADLINE_MS(200)).code == OS_OK);
+    TEST_CHECK(os_spi_get_info(clamped, &info).code == OS_NOT_FOUND);
+
     TEST_CHECK(os_spi_transfer(stale[0], tx, rx, 1u,
                                OS_DEADLINE_MS(50)).code == OS_NOT_FOUND);
     TEST_CHECK(os_spi_transfer(reopened, tx, rx, sizeof(tx),
                                OS_DEADLINE_MS(200)).code == OS_OK);
     TEST_CHECK(os_spi_close(reopened, OS_DEADLINE_MS(200)).code == OS_OK);
+    TEST_CHECK(os_spi_get_info(reopened, &info).code == OS_NOT_FOUND);
   }
 
   /* Close remaining odd handles in reverse order -> last close shuts down bus */
@@ -2198,6 +2235,204 @@ static int test_spi_unlimited_16_slaves_stress(void)
       };
       TEST_CHECK(os_spi_open_device(&bus_dev, &cfg, &handles[i]).code == OS_OK);
     }
+  os_spi_family_reset();
+  return 0;
+}
+
+typedef struct spi_state_busy_ctx
+{
+  os_spi h;
+  uint8_t tx[4];
+  uint8_t rx[4];
+  os_result res;
+} spi_state_busy_ctx;
+
+static DWORD WINAPI spi_state_stalled_xfer_thread(LPVOID param)
+{
+  spi_state_busy_ctx *ctx = (spi_state_busy_ctx *)param;
+  ctx->res = os_spi_transfer(ctx->h, ctx->tx, ctx->rx,
+                             (uint32_t)sizeof(ctx->tx),
+                             OS_DEADLINE_MS(2000));
+  return 0u;
+}
+
+static int test_spi_get_state(void)
+{
+  static os_spi_dev bus_storage;
+  static os_spi_family_config_t fam_cfg =
+  {
+    .max_hz = 20000000u,
+    .max_sessions = 4u,
+    .dma =
+    {
+      .tx_mode = OS_TRANSPORT_POLL,
+      .rx_mode = OS_TRANSPORT_POLL
+    }
+  };
+  os_device_desc bus_dev;
+  os_resource clk_res;
+  struct mock_clk_cfg clk_cfg = { .id = 1u };
+  os_spi_slave_config cfg0 =
+  {
+    .cs_id = CS_SENSOR,
+    .max_hz = 4000000u,
+    .mode = OS_SPI_MODE_0,
+    .bits_per_word = 8u,
+    .lsb_first = false
+  };
+  os_spi_slave_config cfg1 =
+  {
+    .cs_id = CS_FLASH,
+    .max_hz = 8000000u,
+    .mode = OS_SPI_MODE_3,
+    .bits_per_word = 8u,
+    .lsb_first = false
+  };
+  os_spi h0 = OS_SPI_INVALID;
+  os_spi h1 = OS_SPI_INVALID;
+  os_spi_state st;
+  uint8_t tx[8] = { 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u };
+  uint8_t rx[8] = { 0u };
+  os_spi_transfer_desc seq[2];
+  spi_state_busy_ctx busy_ctx;
+  HANDLE th;
+
+  os_spi_family_reset();
+  memset(&g_mock_spi, 0, sizeof(g_mock_spi));
+  memset(&bus_storage, 0, sizeof(bus_storage));
+  memset(&bus_dev, 0, sizeof(bus_dev));
+  memset(&clk_res, 0, sizeof(clk_res));
+  spin_lock_init(&g_mock_spi.lock);
+  g_mock_spi.active_cs = OS_SPI_CS_NONE;
+  g_mock_spi.base.ops = &g_mock_spi_ops;
+
+  clk_res.provider = &g_mock_clk_prov.base;
+  clk_res.kind = OS_RESOURCE_CLOCK;
+  clk_res.config = (const uint8_t *)&clk_cfg;
+  clk_res.config_size = sizeof(clk_cfg);
+
+  bus_dev.name = "spi_state_test";
+  bus_dev.family = OS_FAMILY_SPI;
+  bus_dev.state = OS_DEVICE_STATE_READY;
+  bus_dev.runtime = (uint8_t *)&bus_storage;
+  bus_dev.family_config = (uint8_t *)&fam_cfg;
+  bus_dev.resources = &clk_res;
+  bus_dev.resource_count = 1u;
+
+  g_mock_spi.bus = os_spi_backend_register(&bus_dev, &g_mock_spi.base);
+  TEST_CHECK(g_mock_spi.bus != NULL);
+
+  /* Invalid handle and NULL out-pointer guards */
+  TEST_CHECK(os_spi_get_state(OS_SPI_INVALID, NULL).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_spi_get_state(OS_SPI_INVALID, &st).code == OS_NOT_FOUND);
+
+  TEST_CHECK(os_spi_open_device(&bus_dev, &cfg0, &h0).code == OS_OK);
+  TEST_CHECK(os_spi_get_state(h0, NULL).code == OS_INVALID_ARGUMENT);
+
+  /* Initial clean state after first open */
+  TEST_CHECK(os_spi_get_state(h0, &st).code == OS_OK);
+  TEST_CHECK(st.tx_bytes == 0u);
+  TEST_CHECK(st.rx_bytes == 0u);
+  TEST_CHECK(st.transfers == 0u);
+  TEST_CHECK(st.error_count == 0u);
+  TEST_CHECK(st.actual_hz == 4000000u);
+  TEST_CHECK(st.active_sessions == 1u);
+  TEST_CHECK(!st.busy);
+  TEST_CHECK(st.open);
+
+  /* Second session increments active_sessions */
+  TEST_CHECK(os_spi_open_device(&bus_dev, &cfg1, &h1).code == OS_OK);
+  TEST_CHECK(os_spi_get_state(h0, &st).code == OS_OK);
+  TEST_CHECK(st.active_sessions == 2u);
+
+  /* Full-duplex transfer (4 TX + 4 RX, 1 transfer) */
+  TEST_CHECK(os_spi_transfer(h0, tx, rx, 4u, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_spi_get_state(h0, &st).code == OS_OK);
+  TEST_CHECK(st.tx_bytes == 4u);
+  TEST_CHECK(st.rx_bytes == 4u);
+  TEST_CHECK(st.transfers == 1u);
+  TEST_CHECK(st.error_count == 0u);
+
+  /* TX-only send (5 TX, 0 RX) & RX-only recv (0 TX, 6 RX) */
+  TEST_CHECK(os_spi_send(h0, tx, 5u, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_spi_recv(h0, rx, 6u, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_spi_get_state(h0, &st).code == OS_OK);
+  TEST_CHECK(st.tx_bytes == 9u);
+  TEST_CHECK(st.rx_bytes == 10u);
+  TEST_CHECK(st.transfers == 3u);
+
+  /* Multi-segment sequence on second slave updates actual_hz and sums segments */
+  seq[0].tx_buf = tx;
+  seq[0].rx_buf = NULL;
+  seq[0].len = 3u;
+  seq[0].keep_cs_active = true;
+  seq[1].tx_buf = NULL;
+  seq[1].rx_buf = rx;
+  seq[1].len = 7u;
+  seq[1].keep_cs_active = false;
+  TEST_CHECK(os_spi_transfer_seq(h1, seq, 2u, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_spi_get_state(h1, &st).code == OS_OK);
+  TEST_CHECK(st.tx_bytes == 12u);
+  TEST_CHECK(st.rx_bytes == 17u);
+  TEST_CHECK(st.transfers == 4u);
+  TEST_CHECK(st.actual_hz == 8000000u);
+  TEST_CHECK(st.error_count == 0u);
+
+  /* Timeout increments error_count */
+  g_mock_spi.stall_poll_transfer = true;
+  TEST_CHECK(os_spi_transfer(h0, tx, rx, 2u, OS_DEADLINE_MS(15)).code == OS_TIMEOUT);
+  g_mock_spi.stall_poll_transfer = false;
+  TEST_CHECK(os_spi_get_state(h0, &st).code == OS_OK);
+  TEST_CHECK(st.transfers == 4u);
+  TEST_CHECK(st.error_count == 1u);
+
+  /* Live busy observation + explicit abort (OS_CANCELLED does NOT bump error_count) */
+  g_mock_spi.poll_enter_event = CreateEventA(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(g_mock_spi.poll_enter_event != NULL);
+  g_mock_spi.stall_poll_transfer = true;
+  memset(&busy_ctx, 0, sizeof(busy_ctx));
+  busy_ctx.h = h0;
+  th = CreateThread(NULL, 0u, spi_state_stalled_xfer_thread, &busy_ctx, 0u, NULL);
+  TEST_CHECK(th != NULL);
+  TEST_CHECK(WaitForSingleObject(g_mock_spi.poll_enter_event, 2000u) == WAIT_OBJECT_0);
+
+  TEST_CHECK(os_spi_get_state(h1, &st).code == OS_OK);
+  TEST_CHECK(st.busy);
+  TEST_CHECK(st.open);
+
+  TEST_CHECK(os_spi_abort(h0).code == OS_OK);
+  TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th);
+  CloseHandle(g_mock_spi.poll_enter_event);
+  g_mock_spi.poll_enter_event = NULL;
+  g_mock_spi.stall_poll_transfer = false;
+  TEST_CHECK(busy_ctx.res.code == OS_CANCELLED);
+
+  TEST_CHECK(os_spi_get_state(h0, &st).code == OS_OK);
+  TEST_CHECK(!st.busy);
+  TEST_CHECK(st.error_count == 1u);
+
+  /* Close h1 -> active_sessions drops to 1, stale h1 returns OS_NOT_FOUND */
+  TEST_CHECK(os_spi_close(h1, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_spi_get_state(h1, &st).code == OS_NOT_FOUND);
+  TEST_CHECK(os_spi_get_state(h0, &st).code == OS_OK);
+  TEST_CHECK(st.active_sessions == 1u);
+
+  /* Last close + fresh reopen resets counters cleanly */
+  TEST_CHECK(os_spi_close(h0, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_spi_get_state(h0, &st).code == OS_NOT_FOUND);
+
+  TEST_CHECK(os_spi_open_device(&bus_dev, &cfg0, &h0).code == OS_OK);
+  TEST_CHECK(os_spi_get_state(h0, &st).code == OS_OK);
+  TEST_CHECK(st.tx_bytes == 0u);
+  TEST_CHECK(st.rx_bytes == 0u);
+  TEST_CHECK(st.transfers == 0u);
+  TEST_CHECK(st.error_count == 0u);
+  TEST_CHECK(st.active_sessions == 1u);
+  TEST_CHECK(!st.busy);
+  TEST_CHECK(st.open);
+
+  TEST_CHECK(os_spi_close(h0, OS_DEADLINE_MS(200)).code == OS_OK);
   os_spi_family_reset();
   return 0;
 }
@@ -2230,6 +2465,11 @@ int main(void)
     }
 
   if (test_spi_unlimited_16_slaves_stress() != 0)
+    {
+      return 1;
+    }
+
+  if (test_spi_get_state() != 0)
     {
       return 1;
     }

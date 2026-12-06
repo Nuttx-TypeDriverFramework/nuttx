@@ -83,6 +83,12 @@ public sealed class CanFamily : IFamilyPackage
 
     public string? FingerprintCapTag => "can_cap";
 
+    public bool IsSessionParked => true;
+
+    public string? ResetFunction => "os_can_family_reset";
+
+    public int TeardownOrder => 23;
+
     public string? DescribeDevice(IDeviceNode node)
     {
         if (node is not ICanBusNode can)

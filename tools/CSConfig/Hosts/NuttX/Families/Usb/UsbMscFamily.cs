@@ -72,6 +72,10 @@ public sealed class UsbMscFamily : IFamilyPackage
 
     public string? FingerprintCapTag => "usb_msc_cap";
 
+    public string? ResetFunction => "os_usb_msc_family_reset";
+
+    public int TeardownOrder => 43;
+
     public string? DescribeDevice(IDeviceNode node)
     {
         if (node is UsbMscFunction msc)

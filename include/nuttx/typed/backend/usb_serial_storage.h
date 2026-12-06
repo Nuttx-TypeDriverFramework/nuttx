@@ -49,14 +49,10 @@ struct os_usb_serial_port
   os_usb_function                fn;
   os_usb_serial_family_config_t  config;
 
-  uint16_t                       slot_index;
-  uint16_t                       generation;
   uint16_t                       active_mps;
 
   bool                           initialized;
   bool                           registered;
-  bool                           open;
-  bool                           closing;
   bool                           resetting;
   bool                           configured;
   bool                           dtr;
@@ -81,25 +77,22 @@ struct os_usb_serial_port
   uint32_t                       tx_last_xferred;
   uint64_t                       tx_bytes;
 
-  /* Synchronization & lifecycle tracking */
+  /* Synchronization & waiter tracking */
   uint32_t                       conn_gen;
-  uint32_t                       abort_seq;
-  uint32_t                       active_ops;
   uint32_t                       rx_waiters;
   uint32_t                       tx_waiters;
   uint32_t                       drain_waiters;
-  uint32_t                       callback_running;
-  uint32_t                       quiesce_waiters;
 
   os_usb_serial_listener        *listener;
   uint32_t                       listener_mask;
+  os_usb_serial_listener         console_usb_listener;
 
-  _Alignas(uint64_t) uint64_t    sync_storage[24];
+  _Alignas(uint64_t) uint64_t    sync_storage[32];
 };
 
 _Static_assert(sizeof(((struct os_usb_serial_port *)0)->sync_storage) ==
-                 24u * sizeof(uint64_t),
-               "os_usb_serial_port.sync_storage must be 192 bytes");
+                 32u * sizeof(uint64_t),
+               "os_usb_serial_port.sync_storage must be 256 bytes");
 _Static_assert((offsetof(struct os_usb_serial_port, sync_storage) %
                  _Alignof(uint64_t)) == 0u,
                "os_usb_serial_port.sync_storage must be 8-byte aligned");

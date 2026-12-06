@@ -69,6 +69,10 @@ public sealed class AdcFamily : IFamilyPackage
 
     public string? FingerprintCapTag => "adc_cap";
 
+    public string? ResetFunction => "os_adc_family_reset";
+
+    public int TeardownOrder => 24;
+
     public string? DescribeDevice(IDeviceNode node)
     {
         if (node is not IAdcChannelNode ch)

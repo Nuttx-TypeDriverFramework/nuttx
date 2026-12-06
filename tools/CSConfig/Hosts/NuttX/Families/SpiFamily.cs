@@ -54,6 +54,12 @@ public sealed class SpiFamily : IFamilyPackage
 
     public string? FingerprintCapTag => "spi_cap";
 
+    public bool IsSessionParked => true;
+
+    public string? ResetFunction => "os_spi_family_reset";
+
+    public int TeardownOrder => 21;
+
     public string? DescribeDevice(IDeviceNode node) =>
         node is SpiBusNodeBase spi
             ? string.Create(CultureInfo.InvariantCulture, $"{spi.MaxHz / 1_000_000.0:0.##} MHz, {spi.Transport}")

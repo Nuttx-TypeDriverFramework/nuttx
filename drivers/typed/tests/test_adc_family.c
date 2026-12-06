@@ -569,6 +569,7 @@ static const os_driver_entry g_drv_entries[2] =
 static const os_family_entry g_fam_entries[2] =
 {
   {
+    .name = "adc",
     .family = OS_FAMILY_ADC,
     .family_config_size = 0u,
     .family_config_align = 1u,
@@ -581,6 +582,7 @@ static const os_family_entry g_fam_entries[2] =
     .reset = os_adc_family_reset
   },
   {
+    .name = "adc_stream",
     .family = OS_FAMILY_ADC_STREAM,
     .family_config_size = 0u,
     .family_config_align = 1u,
@@ -978,6 +980,14 @@ static int test_adc_lifecycle_and_info(void)
   TEST_CHECK(os_adc_open_path("/dev/typed/adc_se12", &h2).code == OS_OK);
   TEST_CHECK(h2.v != 0u && h2.v != h1.v);
   TEST_CHECK(os_adc_read_raw(h1, &raw, OS_DEADLINE_MS(100)).code == OS_NOT_FOUND);
+  TEST_CHECK(os_adc_close(h2, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* Public os_adc_open_device checks (valid, wrong family, NULL, busy) */
+  TEST_CHECK(os_adc_open_device(NULL, &h2).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_adc_open_device(&g_devs[0], NULL).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_adc_open_device(&g_devs[MOCK_ADC_COUNT], &h2).code == OS_TYPE_MISMATCH);
+  TEST_CHECK(os_adc_open_device(&g_devs[0], &h2).code == OS_OK && h2.v != 0u);
+  TEST_CHECK(os_adc_open_device(&g_devs[0], &h1).code == OS_BUSY && h1.v == 0u);
   TEST_CHECK(os_adc_close(h2, OS_DEADLINE_MS(100)).code == OS_OK);
 
   return 0;
@@ -1623,10 +1633,7 @@ static int test_adc_stream_listener_error_abort_close(void)
              OS_INVALID_ARGUMENT);
 
   TEST_CHECK(os_adc_stream_set_listener(
-                 h, &listener.base,
-                 OS_ADC_STREAM_EV_DATA_READY |
-                 OS_ADC_STREAM_EV_OVERRUN |
-                 OS_ADC_STREAM_EV_ERROR).code == OS_OK);
+                 h, &listener.base, OS_ADC_STREAM_EV_ALL).code == OS_OK);
 
   fill_half(g_stream_hw.ring, false, 100u);
   os_adc_stream_backend_notify_half(g_stream_hw.dev, false);
@@ -1712,6 +1719,17 @@ static int test_adc_stream_listener_error_abort_close(void)
                                 OS_DEADLINE_IMMEDIATE, &rx).code == OS_NOT_FOUND);
   TEST_CHECK(os_adc_stream_open(&k_wave, &h2).code == OS_OK);
   TEST_CHECK(h2.v != 0u && h2.v != h.v);
+  TEST_CHECK(os_adc_stream_close(h2, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* Public os_adc_stream_open_device checks (valid, wrong family, NULL, busy) */
+  TEST_CHECK(os_adc_stream_open_device(NULL, &h2).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_adc_stream_open_device(&g_devs[MOCK_ADC_COUNT], NULL).code ==
+             OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_adc_stream_open_device(&g_devs[0], &h2).code == OS_TYPE_MISMATCH);
+  TEST_CHECK(os_adc_stream_open_device(&g_devs[MOCK_ADC_COUNT], &h2).code == OS_OK &&
+             h2.v != 0u);
+  TEST_CHECK(os_adc_stream_open_device(&g_devs[MOCK_ADC_COUNT], &h).code == OS_BUSY &&
+             h.v == 0u);
   TEST_CHECK(os_adc_stream_close(h2, OS_DEADLINE_MS(100)).code == OS_OK);
 
   return 0;

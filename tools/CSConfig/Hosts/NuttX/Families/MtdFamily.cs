@@ -35,6 +35,10 @@ public sealed class MtdFamily : IFamilyPackage
 
     public string? FingerprintCapTag => "mtd_cap";
 
+    public string? ResetFunction => "os_mtd_family_reset";
+
+    public int TeardownOrder => 30;
+
     public string? DescribeDevice(IDeviceNode node) => null;
 
     public static DriverSupport Support(

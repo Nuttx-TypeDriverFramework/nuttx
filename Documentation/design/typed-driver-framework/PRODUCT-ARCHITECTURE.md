@@ -158,7 +158,7 @@ flowchart TB
 6. **句柄**。所有对外句柄都是带代际号的值类型，旧句柄必定被拒绝。
 7. **全可缓存内存、内核全托管 DMA 与 `Poll / Irq / Dma` 三态传输契约（[ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md)）**。全片保持标准可缓存内存布局，**不在链接脚本中强制划分 Non-Cacheable 专区**，统一通过 32B Cache Line 独占对齐与显式 D-Cache `Clean` / `Invalidate` 保证一致性；传输模式（`Poll` 线程态开中断轮询、`Irq` 硬件中断、`Dma` 总线搬运）**一律在 `board.cs` 设备树中静态声明**（流式外设支持收发独立选择），应用层 `open / send / read / transfer` 保持硬件无关，严禁在应用 API 中暴露轮询/中断切换开关。`Dma` 模式下由内核外设族层全权托管可达性、对齐检查与 `_Alignas(cache_line)` Bounce 兜底（主控外设极短微包允许自动借道 `Poll` 快径），数据面在显式禁 Bounce 时严禁静默降级；选用 `Poll`（尤其是异步 `UART RX Poll`）时须向开发者明确披露无后台蓄水池与等待期占用当前线程 CPU 的物理边界。
 8. **配置归属**。设备级参数（波特率、接收模式、缓冲区大小、是否使用 DMA）写在 `board.cs` 的设备声明上，随 DTB 下发；内核软件配置属于 CSConfig。设备树只向 CSConfig 推导客观物理事实（`ARCH_*`、`*_HAVE_*`、频率、Flash/RAM 边界）和驱动符号，绝不锁死编译 ABI、勘误开关或硬件单元启用策略。
-9. **静态内存与跨族池隔离**。框架与外设族不使用堆；所有池的大小由固件级声明中的容量上限决定，静态存储池通过 `os_storage_pool_desc.family`（`<nuttx/typed/platform.h>`）按外设族正交隔离，杜绝跨族切片混用或对齐污染。
+9. **I/O 热路径零堆分配、有界元数据动态化与跨族池隔离**。外设族 I/O 数据热路径与 ISR 上下文严禁使用堆分配；仅在启动解码、设备/堆/内存窗口注册及共享总线多会话 `open` 等低频控制面路径允许使用有界、纯元数据的动态分配（`os_typed_zalloc` / `os_typed_malloc`），以彻底消除 C 代码中硬编码的 `MAX_N` 静态数组上限（遵循“资源树 + CSConfig 优先”原则）；驱动私有对象池与大块数据缓冲静态池仍按固件级声明推导精确容量，并通过 `os_storage_pool_desc.family`（`<nuttx/typed/platform.h>`）按外设族正交隔离，杜绝跨族切片混用或对齐污染。
 10. **单一驱动框架**。全系统只有强类型驱动框架；上游旧的物理驱动框架及其示例由 `convert.py` 剔除。除 `/dev/console` 字符终端适配器及 `OS_FAMILY_BLOCK` 为对接标准文件系统（如 `fs/fat`）按 `vfs_path` 可选导出的标准块设备节点（如 `/dev/sd0`）外，不提供任何 POSIX 字符设备 `ioctl` 形式的硬件外设访问，也不提供 poll/select 式的多路等待。
 
 ---

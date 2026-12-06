@@ -27,13 +27,13 @@
 
 typedef struct eth_sync_priv
 {
-  spinlock_t     lock;
-  mutex_t        mdio_lock;
-  sem_t          quiesce_sem;
+  os_typed_reg_node      reg_node;
+  os_typed_session       session;
+  os_typed_listener_slot listener_slot;
+  os_typed_pi_lock       mdio_lock;
 #ifdef __NuttX__
-  struct work_s  link_work;
+  struct work_s          link_work;
 #endif
-  os_eth_dev    *next_dev;
 } eth_sync_priv;
 
 _Static_assert(sizeof(os_eth) == 4u, "os_eth handle must be 4 bytes");
@@ -43,9 +43,7 @@ _Static_assert(sizeof(eth_sync_priv) <=
 _Static_assert(_Alignof(eth_sync_priv) <= _Alignof(uint64_t),
                "os_eth_dev.sync_storage alignment mismatch");
 
-static spinlock_t g_eth_list_lock = SP_UNLOCKED;
-static os_eth_dev *g_eth_devs_head;
-static uint16_t g_next_eth_slot;
+static os_typed_registry g_eth_reg = OS_TYPED_REGISTRY_INIT;
 
 static inline os_result eth_res(uint16_t code)
 {
@@ -62,6 +60,13 @@ static inline eth_sync_priv *eth_priv(os_eth_dev *port)
   return (eth_sync_priv *)(uintptr_t)port->sync_storage;
 }
 
+static inline os_eth_dev *eth_from_reg_node(os_typed_reg_node *node)
+{
+  eth_sync_priv *priv = OS_CONTAINER_OF(node, eth_sync_priv, reg_node);
+  return (os_eth_dev *)(uintptr_t)((uintptr_t)priv -
+                                   offsetof(os_eth_dev, sync_storage));
+}
+
 static inline bool is_eth_port_ready(const os_eth_dev *port)
 {
   return port != NULL &&
@@ -70,11 +75,6 @@ static inline bool is_eth_port_ready(const os_eth_dev *port)
          !port->resetting &&
          port->dev != NULL &&
          port->dev->state == OS_DEVICE_STATE_READY;
-}
-
-static inline void eth_post_sem_n(sem_t *sem, uint32_t count)
-{
-  os_typed_sem_post_n(sem, count);
 }
 
 static bool is_valid_eth_prefix(const char *prefix)
@@ -121,21 +121,8 @@ static bool is_valid_unicast_mac(const uint8_t mac[6])
 
 static os_eth_dev *find_eth_port_by_slot(uint16_t slot)
 {
-  irqstate_t flags = spin_lock_irqsave(&g_eth_list_lock);
-  os_eth_dev *cur = g_eth_devs_head;
-
-  while (cur != NULL)
-    {
-      if (cur->slot_index == slot)
-        {
-          spin_unlock_irqrestore(&g_eth_list_lock, flags);
-          return cur;
-        }
-      cur = eth_priv(cur)->next_dev;
-    }
-
-  spin_unlock_irqrestore(&g_eth_list_lock, flags);
-  return NULL;
+  os_typed_reg_node *node = os_typed_reg_find(&g_eth_reg, slot);
+  return node != NULL ? eth_from_reg_node(node) : NULL;
 }
 
 /* =========================================================================
@@ -147,7 +134,6 @@ static void eth_notify_event(os_eth_dev *port, uint32_t events)
   eth_sync_priv *priv;
   os_eth_listener *cb = NULL;
   uint32_t hit = 0u;
-  uint32_t wake_quiesce = 0u;
   irqstate_t flags;
 
   if (port == NULL || !port->initialized || events == 0u)
@@ -156,18 +142,20 @@ static void eth_notify_event(os_eth_dev *port, uint32_t events)
     }
 
   priv = eth_priv(port);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (port->open && !port->closing && !port->resetting &&
+  flags = spin_lock_irqsave(&priv->session.lock);
+  if (priv->session.open && !priv->session.closing && !port->resetting &&
       port->listener != NULL && port->listener->on_event != NULL)
     {
       hit = port->listener_mask & events;
-      if (hit != 0u)
+      if (hit != 0u &&
+          priv->session.active_ops < UINT32_MAX &&
+          os_typed_listener_slot_enter_locked(&priv->listener_slot))
         {
           cb = port->listener;
-          port->active_callbacks++;
+          priv->session.active_ops++;
         }
     }
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (cb == NULL)
     {
@@ -175,31 +163,27 @@ static void eth_notify_event(os_eth_dev *port, uint32_t events)
     }
 
   cb->on_event(cb, hit);
-
-  flags = spin_lock_irqsave(&priv->lock);
-  if (port->active_callbacks > 0u)
-    {
-      port->active_callbacks--;
-    }
-  if (port->active_callbacks == 0u && port->quiesce_waiters > 0u)
-    {
-      wake_quiesce = port->quiesce_waiters;
-      port->quiesce_waiters = 0u;
-    }
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  eth_post_sem_n(&priv->quiesce_sem, wake_quiesce);
+  os_typed_listener_slot_leave(&priv->listener_slot, &priv->session.lock);
+  os_typed_session_release_op(&priv->session);
 }
 
-static os_result eth_acquire_op(os_eth handle, os_eth_dev **out_port)
+static os_result eth_acquire_op(os_eth handle,
+                                bool allow_isr,
+                                os_eth_dev **out_port)
 {
   uint16_t slot = 0u;
   uint16_t gen = 0u;
   os_eth_dev *port;
   eth_sync_priv *priv;
+  os_result res;
   irqstate_t flags;
 
   *out_port = NULL;
+  if (!allow_isr && up_interrupt_context())
+    {
+      return eth_res(OS_INVALID_CONTEXT);
+    }
+
   if (!os_handle_unpack(handle.v, &slot, &gen))
     {
       return eth_res(OS_NOT_FOUND);
@@ -212,16 +196,24 @@ static os_result eth_acquire_op(os_eth handle, os_eth_dev **out_port)
     }
 
   priv = eth_priv(port);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!port->open || port->closing || port->resetting ||
-      port->generation != gen)
+  res = os_typed_session_acquire_op(&priv->session,
+                                    handle.v,
+                                    OS_DOMAIN_NET,
+                                    allow_isr,
+                                    NULL);
+  if (res.code != OS_OK)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return eth_res(OS_NOT_FOUND);
+      return res;
     }
 
-  port->active_ops++;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  flags = spin_lock_irqsave(&priv->session.lock);
+  if (port->resetting)
+    {
+      spin_unlock_irqrestore(&priv->session.lock, flags);
+      os_typed_session_release_op(&priv->session);
+      return eth_res(OS_NOT_FOUND);
+    }
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   *out_port = port;
   return OS_RESULT_OK;
@@ -229,23 +221,7 @@ static os_result eth_acquire_op(os_eth handle, os_eth_dev **out_port)
 
 static void eth_release_op(os_eth_dev *port)
 {
-  eth_sync_priv *priv = eth_priv(port);
-  uint32_t wake_quiesce = 0u;
-  irqstate_t flags;
-
-  flags = spin_lock_irqsave(&priv->lock);
-  if (port->active_ops > 0u)
-    {
-      port->active_ops--;
-    }
-  if (port->active_ops == 0u && port->quiesce_waiters > 0u)
-    {
-      wake_quiesce = port->quiesce_waiters;
-      port->quiesce_waiters = 0u;
-    }
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  eth_post_sem_n(&priv->quiesce_sem, wake_quiesce);
+  os_typed_session_release_op(&eth_priv(port)->session);
 }
 
 /* =========================================================================
@@ -274,12 +250,12 @@ static void eth_poll_link_step(os_eth_dev *port)
     }
 
   priv = eth_priv(port);
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   if (port->resetting || !port->ifup || !port->phy_attached ||
       port->phy == NULL || port->phy->ops == NULL ||
       port->phy->ops->poll_link == NULL || port->hw == NULL)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       return;
     }
   phy = port->phy;
@@ -287,7 +263,7 @@ static void eth_poll_link_step(os_eth_dev *port)
   prev_up = port->link_up;
   prev_duplex = port->full_duplex;
   prev_speed = port->speed_mbps;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   memset(&status, 0, sizeof(status));
   res = phy->ops->poll_link(phy, &status);
@@ -321,7 +297,7 @@ static void eth_poll_link_step(os_eth_dev *port)
         }
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   if (!port->resetting && port->ifup)
     {
       bool actual_toggle = (status.link_up != port->link_up);
@@ -335,7 +311,7 @@ static void eth_poll_link_step(os_eth_dev *port)
           notify_up = status.link_up;
         }
     }
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (should_notify)
     {
@@ -361,7 +337,7 @@ static void eth_link_worker(FAR void *arg)
   eth_poll_link_step(port);
 
   priv = eth_priv(port);
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   if (port->initialized && !port->resetting && port->ifup && port->phy_attached)
     {
       reschedule = true;
@@ -370,7 +346,7 @@ static void eth_link_worker(FAR void *arg)
           interval_ms = port->phy_info.poll_interval_ms;
         }
     }
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (reschedule)
     {
@@ -404,38 +380,40 @@ static os_result eth_bridge_ifup(os_netdev_bridge *bridge)
 
   /* Serialize hw->ops->ifup() (which may reset heth / DMAMR.SWR) against
    * concurrent os_eth_phy_read/write() MDIO accesses via priv->mdio_lock.
-   * Lock order is strictly monotonic: netdev_lock -> mdio_lock -> priv->lock
+   * Lock order is strictly monotonic: netdev_lock -> mdio_lock -> session.lock
    * (os_eth_mdio_read/write never acquire netdev_lock).
    */
-  (void)nxmutex_lock(&priv->mdio_lock);
+  OS_TRY(os_typed_pi_lock_acquire(&priv->mdio_lock,
+                                  OS_DEADLINE_INFINITE,
+                                  OS_DOMAIN_NET));
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   if (!port->initialized || port->resetting || !port->phy_attached ||
       port->hw == NULL || port->hw->ops == NULL || port->hw->ops->ifup == NULL)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      (void)nxmutex_unlock(&priv->mdio_lock);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
+      os_typed_pi_lock_release(&priv->mdio_lock);
       return eth_res(OS_UNAVAILABLE);
     }
   if (port->ifup)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      (void)nxmutex_unlock(&priv->mdio_lock);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
+      os_typed_pi_lock_release(&priv->mdio_lock);
       return OS_RESULT_OK;
     }
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   res = port->hw->ops->ifup(port->hw);
-  (void)nxmutex_unlock(&priv->mdio_lock);
+  os_typed_pi_lock_release(&priv->mdio_lock);
   if (res.code != OS_OK)
     {
       return eth_norm_res(res);
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   if (port->resetting)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       if (port->hw->ops->ifdown != NULL)
         {
           port->hw->ops->ifdown(port->hw);
@@ -447,7 +425,7 @@ static os_result eth_bridge_ifup(os_netdev_bridge *bridge)
   port->full_duplex = false;
   port->speed_mbps = 0u;
   port->rx_pending_valid = false;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
 #ifdef __NuttX__
   (void)work_queue(LPWORK, &priv->link_work, eth_link_worker, port, 0);
@@ -464,7 +442,7 @@ static void eth_bridge_ifdown(os_netdev_bridge *bridge)
   bool resetting = false;
   irqstate_t flags;
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   resetting = port->resetting;
   port->ifup = false;
   was_link_up = port->link_up;
@@ -476,7 +454,7 @@ static void eth_bridge_ifdown(os_netdev_bridge *bridge)
     {
       port->link_changes++;
     }
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
 #ifdef __NuttX__
   (void)work_cancel_sync(LPWORK, &priv->link_work);
@@ -508,10 +486,10 @@ static os_result eth_bridge_tx_begin(os_netdev_bridge *bridge,
   uint32_t max_frame;
   irqstate_t flags;
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   can_tx = port->initialized && !port->resetting && port->ifup && port->link_up;
   max_frame = (uint32_t)port->config.mtu + OS_ETH_MAX_VLAN_OVERHEAD;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (!can_tx)
     {
@@ -520,9 +498,9 @@ static os_result eth_bridge_tx_begin(os_netdev_bridge *bridge,
 
   if (frame_len < OS_ETH_MIN_FRAME_LEN || frame_len > max_frame)
     {
-      flags = spin_lock_irqsave(&priv->lock);
+      flags = spin_lock_irqsave(&priv->session.lock);
       port->tx_errors++;
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       return eth_res(OS_INVALID_ARGUMENT);
     }
 
@@ -541,7 +519,7 @@ static os_result eth_bridge_tx_commit(os_netdev_bridge *bridge,
 
   res = port->hw->ops->tx_commit(port->hw, frame_len, token);
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   if (res.code == OS_OK)
     {
       port->tx_frames++;
@@ -551,7 +529,7 @@ static os_result eth_bridge_tx_commit(os_netdev_bridge *bridge,
     {
       port->tx_errors++;
     }
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   return eth_norm_res(res);
 }
@@ -591,9 +569,9 @@ static bool eth_bridge_rx_peek(os_netdev_bridge *bridge,
   bool got;
   irqstate_t flags;
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   active = port->initialized && !port->resetting && port->ifup;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (!active || port->hw == NULL || port->hw->ops == NULL ||
       port->hw->ops->rx_peek == NULL)
@@ -604,11 +582,11 @@ static bool eth_bridge_rx_peek(os_netdev_bridge *bridge,
   got = port->hw->ops->rx_peek(port->hw, out_frame, out_len, out_token);
   if (got)
     {
-      flags = spin_lock_irqsave(&priv->lock);
+      flags = spin_lock_irqsave(&priv->session.lock);
       port->rx_pending_valid = true;
       port->rx_pending_len = *out_len;
       port->rx_pending_token = *out_token;
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
     }
 
   return got;
@@ -628,7 +606,7 @@ static void eth_bridge_rx_consume(os_netdev_bridge *bridge,
       port->hw->ops->rx_consume(port->hw, token, delivered);
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   if (delivered)
     {
       port->rx_frames++;
@@ -642,7 +620,7 @@ static void eth_bridge_rx_consume(os_netdev_bridge *bridge,
       port->rx_drops++;
     }
   port->rx_pending_valid = false;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 }
 
 #ifdef CONFIG_NET_MCASTGROUP
@@ -699,6 +677,7 @@ os_eth_dev *os_eth_backend_register(const os_device_desc *dev,
                                     os_eth_backend *hw)
 {
   const os_eth_family_config_t *cfg;
+  const char *prefix;
   os_eth_dev *port;
   eth_sync_priv *priv;
   uint8_t mac[6];
@@ -721,8 +700,6 @@ os_eth_dev *os_eth_backend_register(const os_device_desc *dev,
     {
       return NULL;
     }
-
-  const char *prefix;
 
   cfg = (const os_eth_family_config_t *)dev->family_config;
   prefix = (cfg->netif_prefix != NULL && cfg->netif_prefix[0] != '\0')
@@ -762,9 +739,33 @@ os_eth_dev *os_eth_backend_register(const os_device_desc *dev,
   memset(port, 0, sizeof(*port));
 
   priv = eth_priv(port);
-  spin_lock_init(&priv->lock);
-  nxmutex_init(&priv->mdio_lock);
-  nxsem_init(&priv->quiesce_sem, 0, 0);
+  if (os_typed_session_init(&priv->session, 1u).code != OS_OK)
+    {
+      return NULL;
+    }
+  if (os_typed_listener_slot_init(&priv->listener_slot).code != OS_OK)
+    {
+      os_typed_session_destroy(&priv->session);
+      return NULL;
+    }
+  if (os_typed_pi_lock_init(&priv->mdio_lock).code != OS_OK)
+    {
+      os_typed_listener_slot_destroy(&priv->listener_slot);
+      os_typed_session_destroy(&priv->session);
+      return NULL;
+    }
+
+  if (os_typed_reg_add(&g_eth_reg, &priv->reg_node).code != OS_OK)
+    {
+      os_typed_pi_lock_destroy(&priv->mdio_lock);
+      os_typed_listener_slot_destroy(&priv->listener_slot);
+      os_typed_session_destroy(&priv->session);
+      return NULL;
+    }
+
+  flags = spin_lock_irqsave(&priv->session.lock);
+  priv->session.slot = priv->reg_node.slot;
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   port->dev = dev;
   port->hw = hw;
@@ -775,15 +776,8 @@ os_eth_dev *os_eth_backend_register(const os_device_desc *dev,
       port->config.mtu = OS_ETH_DEFAULT_MTU;
     }
   memcpy(port->mac, mac, 6u);
-  port->generation = 1u;
   port->initialized = true;
-
-  flags = spin_lock_irqsave(&g_eth_list_lock);
-  port->slot_index = g_next_eth_slot++;
-  priv->next_dev = g_eth_devs_head;
-  g_eth_devs_head = port;
   port->registered = true;
-  spin_unlock_irqrestore(&g_eth_list_lock, flags);
 
   /* Stage 30: Do NOT register netdev or start link_work yet; wait for Stage 40
    * PHY driver to complete hardware reset + PHYID check and call
@@ -831,16 +825,18 @@ os_result os_eth_mdio_read(os_eth_dev *eth_dev,
     }
 
   priv = eth_priv(eth_dev);
-  (void)nxmutex_lock(&priv->mdio_lock);
+  OS_TRY(os_typed_pi_lock_acquire(&priv->mdio_lock,
+                                  OS_DEADLINE_INFINITE,
+                                  OS_DOMAIN_NET));
   if (eth_dev->resetting || eth_dev->hw == NULL || eth_dev->hw->ops == NULL ||
       eth_dev->hw->ops->mdio_read == NULL)
     {
-      (void)nxmutex_unlock(&priv->mdio_lock);
+      os_typed_pi_lock_release(&priv->mdio_lock);
       return eth_res(OS_UNAVAILABLE);
     }
 
   res = eth_dev->hw->ops->mdio_read(eth_dev->hw, phy_addr, reg, out_val);
-  (void)nxmutex_unlock(&priv->mdio_lock);
+  os_typed_pi_lock_release(&priv->mdio_lock);
   return eth_norm_res(res);
 }
 
@@ -865,16 +861,18 @@ os_result os_eth_mdio_write(os_eth_dev *eth_dev,
     }
 
   priv = eth_priv(eth_dev);
-  (void)nxmutex_lock(&priv->mdio_lock);
+  OS_TRY(os_typed_pi_lock_acquire(&priv->mdio_lock,
+                                  OS_DEADLINE_INFINITE,
+                                  OS_DOMAIN_NET));
   if (eth_dev->resetting || eth_dev->hw == NULL || eth_dev->hw->ops == NULL ||
       eth_dev->hw->ops->mdio_write == NULL)
     {
-      (void)nxmutex_unlock(&priv->mdio_lock);
+      os_typed_pi_lock_release(&priv->mdio_lock);
       return eth_res(OS_UNAVAILABLE);
     }
 
   res = eth_dev->hw->ops->mdio_write(eth_dev->hw, phy_addr, reg, val);
-  (void)nxmutex_unlock(&priv->mdio_lock);
+  os_typed_pi_lock_release(&priv->mdio_lock);
   return eth_norm_res(res);
 }
 
@@ -901,10 +899,10 @@ os_result os_eth_attach_phy(os_eth_dev *eth_dev,
     }
 
   priv = eth_priv(eth_dev);
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   if (eth_dev->phy_attached)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       return eth_res(OS_ALREADY_EXISTS);
     }
   eth_dev->phy = phy;
@@ -914,7 +912,7 @@ os_result os_eth_attach_phy(os_eth_dev *eth_dev,
       eth_dev->phy_info.poll_interval_ms = OS_ETH_DEFAULT_POLL_MS;
     }
   eth_dev->phy_attached = true;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   memset(&bcfg, 0, sizeof(bcfg));
   bcfg.ifname_prefix = eth_dev->config.netif_prefix;
@@ -931,11 +929,11 @@ os_result os_eth_attach_phy(os_eth_dev *eth_dev,
   res = os_netdev_bridge_register(&eth_dev->bridge, &g_eth_bridge_ops, &bcfg);
   if (res.code != OS_OK)
     {
-      flags = spin_lock_irqsave(&priv->lock);
+      flags = spin_lock_irqsave(&priv->session.lock);
       eth_dev->phy_attached = false;
       eth_dev->phy = NULL;
       memset(&eth_dev->phy_info, 0, sizeof(eth_dev->phy_info));
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       return eth_norm_res(res);
     }
 
@@ -944,39 +942,33 @@ os_result os_eth_attach_phy(os_eth_dev *eth_dev,
 
 void os_eth_family_reset(void)
 {
-  os_eth_dev *list;
-  os_eth_dev *cur;
-  irqstate_t flags;
+  os_typed_reg_node *cur = os_typed_reg_reset(&g_eth_reg);
 
-  flags = spin_lock_irqsave(&g_eth_list_lock);
-  list = g_eth_devs_head;
-  g_eth_devs_head = NULL;
-  g_next_eth_slot = 0u;
-  spin_unlock_irqrestore(&g_eth_list_lock, flags);
-
-  cur = list;
   while (cur != NULL)
     {
-      eth_sync_priv *priv = eth_priv(cur);
-      os_eth_dev *next = priv->next_dev;
+      os_typed_reg_node *next = cur->next;
+      os_eth_dev *port = eth_from_reg_node(cur);
+      eth_sync_priv *priv = eth_priv(port);
       os_phy_backend *phy;
       os_eth_backend *hw;
+      irqstate_t flags;
 
-      flags = spin_lock_irqsave(&priv->lock);
-      cur->resetting = true;
-      cur->registered = false;
-      cur->ifup = false;
-      cur->link_up = false;
-      cur->full_duplex = false;
-      cur->speed_mbps = 0u;
-      cur->open = false;
-      cur->closing = false;
-      cur->listener = NULL;
-      cur->listener_mask = 0u;
-      cur->rx_pending_valid = false;
-      phy = cur->phy;
-      hw = cur->hw;
-      spin_unlock_irqrestore(&priv->lock, flags);
+      cur->next = NULL;
+      cur->slot = 0u;
+
+      flags = spin_lock_irqsave(&priv->session.lock);
+      port->resetting = true;
+      port->registered = false;
+      port->ifup = false;
+      port->link_up = false;
+      port->full_duplex = false;
+      port->speed_mbps = 0u;
+      port->listener = NULL;
+      port->listener_mask = 0u;
+      port->rx_pending_valid = false;
+      phy = port->phy;
+      hw = port->hw;
+      spin_unlock_irqrestore(&priv->session.lock, flags);
 
       /* FIRST cancel link_work and shut down child PHY (while MDIO is live)
        * then stop MAC hardware & IRQs so zero new ISR or LPWORK callbacks can
@@ -997,14 +989,15 @@ void os_eth_family_reset(void)
           (void)hw->ops->shutdown(hw);
         }
 
-      os_netdev_bridge_unregister(&cur->bridge);
+      os_netdev_bridge_unregister(&port->bridge);
 
-      (void)nxmutex_destroy(&priv->mdio_lock);
-      (void)nxsem_destroy(&priv->quiesce_sem);
-      cur->phy_attached = false;
-      cur->phy = NULL;
-      cur->hw = NULL;
-      cur->initialized = false;
+      os_typed_pi_lock_destroy(&priv->mdio_lock);
+      os_typed_listener_slot_destroy(&priv->listener_slot);
+      os_typed_session_destroy(&priv->session);
+      port->phy_attached = false;
+      port->phy = NULL;
+      port->hw = NULL;
+      port->initialized = false;
       cur = next;
     }
 }
@@ -1038,9 +1031,9 @@ void os_eth_backend_record_rx_drop(os_eth_dev *dev)
     }
 
   priv = eth_priv(dev);
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   dev->rx_drops++;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 }
 
 void os_eth_backend_record_tx_error(os_eth_dev *dev)
@@ -1054,56 +1047,74 @@ void os_eth_backend_record_tx_error(os_eth_dev *dev)
     }
 
   priv = eth_priv(dev);
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   dev->tx_errors++;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 }
 
 /* =========================================================================
- * Public Typed API (8 Functions, Zero os_deadline, Zero void*)
+ * Public Typed API (Uniform open_device & close(eth, deadline), Zero void*)
  * ========================================================================= */
 
-static os_result eth_open_port(os_eth_dev *port, os_eth *out)
+os_result os_eth_open_device(const struct os_device_desc *dev, os_eth *out)
 {
+  os_eth_dev *port;
   eth_sync_priv *priv;
-  uint16_t slot;
-  uint16_t gen;
+  uint32_t handle_u32 = 0u;
   irqstate_t flags;
 
-  if (port == NULL || out == NULL)
+  if (out != NULL)
+    {
+      *out = OS_ETH_INVALID;
+    }
+
+  if (up_interrupt_context())
+    {
+      return eth_res(OS_INVALID_CONTEXT);
+    }
+
+  if (dev == NULL || out == NULL)
     {
       return eth_res(OS_INVALID_ARGUMENT);
     }
 
-  priv = eth_priv(port);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!is_eth_port_ready(port))
+  if (dev->family != OS_FAMILY_ETH)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
+      return eth_res(OS_TYPE_MISMATCH);
+    }
+
+  if (dev->state != OS_DEVICE_STATE_READY || dev->runtime == NULL)
+    {
       return eth_res(OS_UNAVAILABLE);
     }
-  if (port->open || port->closing)
+
+  port = os_eth_find_by_device(dev);
+  if (!is_eth_port_ready(port))
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return eth_res(OS_BUSY);
+      return eth_res(OS_UNAVAILABLE);
     }
 
-  port->open = true;
-  port->closing = false;
+  priv = eth_priv(port);
+  OS_TRY(os_typed_session_try_open(&priv->session, &handle_u32, OS_DOMAIN_NET));
+
+  flags = spin_lock_irqsave(&priv->session.lock);
+  if (!is_eth_port_ready(port))
+    {
+      spin_unlock_irqrestore(&priv->session.lock, flags);
+      os_typed_session_finish_close(&priv->session);
+      return eth_res(OS_UNAVAILABLE);
+    }
   port->listener = NULL;
   port->listener_mask = 0u;
-  slot = port->slot_index;
-  gen = port->generation;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
-  out->v = os_handle_pack(slot, gen);
+  out->v = handle_u32;
   return OS_RESULT_OK;
 }
 
 os_result os_eth_open(const os_eth_alias *alias, os_eth *out)
 {
   const os_device_desc *dev = NULL;
-  os_eth_dev *port;
   os_result res;
 
   if (out != NULL)
@@ -1128,19 +1139,12 @@ os_result os_eth_open(const os_eth_alias *alias, os_eth *out)
       return eth_norm_res(res);
     }
 
-  port = os_eth_find_by_device(dev);
-  if (port == NULL)
-    {
-      return eth_res(OS_UNAVAILABLE);
-    }
-
-  return eth_open_port(port, out);
+  return os_eth_open_device(dev, out);
 }
 
 os_result os_eth_open_path(const char *path, os_eth *out)
 {
   const os_device_desc *dev = NULL;
-  os_eth_dev *port;
   os_result res;
 
   if (out != NULL)
@@ -1164,16 +1168,10 @@ os_result os_eth_open_path(const char *path, os_eth *out)
       return eth_norm_res(res);
     }
 
-  port = os_eth_find_by_device(dev);
-  if (port == NULL)
-    {
-      return eth_res(OS_UNAVAILABLE);
-    }
-
-  return eth_open_port(port, out);
+  return os_eth_open_device(dev, out);
 }
 
-os_result os_eth_close(os_eth eth)
+os_result os_eth_close(os_eth eth, os_deadline deadline)
 {
   uint16_t slot = 0u;
   uint16_t gen = 0u;
@@ -1198,29 +1196,20 @@ os_result os_eth_close(os_eth eth)
     }
 
   priv = eth_priv(port);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!port->open || port->closing || port->generation != gen)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return eth_res(OS_NOT_FOUND);
-    }
+  OS_TRY(os_typed_session_begin_close(&priv->session, eth.v, OS_DOMAIN_NET));
 
-  port->closing = true;
+  /* Drain active ops (including bounded MDIO diagnostics) and in-flight
+   * listener callbacks up to deadline; on OS_TIMEOUT, listener stays intact.
+   */
+  OS_TRY(os_typed_session_wait_quiesce(&priv->session, deadline,
+                                       OS_DOMAIN_NET));
+
+  flags = spin_lock_irqsave(&priv->session.lock);
   port->listener = NULL;
   port->listener_mask = 0u;
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
-  while (port->active_ops > 0u || port->active_callbacks > 0u)
-    {
-      port->quiesce_waiters++;
-      spin_unlock_irqrestore(&priv->lock, flags);
-      (void)nxsem_wait_uninterruptible(&priv->quiesce_sem);
-      flags = spin_lock_irqsave(&priv->lock);
-    }
-
-  port->open = false;
-  port->closing = false;
-  port->generation = os_handle_next_gen(port->generation);
-  spin_unlock_irqrestore(&priv->lock, flags);
+  os_typed_session_finish_close(&priv->session);
 
   /* Closing the observational/control handle keeps netdev online */
   return OS_RESULT_OK;
@@ -1238,7 +1227,7 @@ os_result os_eth_get_info(os_eth eth, os_eth_info *out)
       return eth_res(OS_INVALID_ARGUMENT);
     }
 
-  res = eth_acquire_op(eth, &port);
+  res = eth_acquire_op(eth, true, &port);
   if (res.code != OS_OK)
     {
       return res;
@@ -1246,7 +1235,7 @@ os_result os_eth_get_info(os_eth eth, os_eth_info *out)
 
   priv = eth_priv(port);
   memset(out, 0, sizeof(*out));
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   memcpy(out->ifname, port->bridge.ifname, sizeof(out->ifname));
   out->ifname[sizeof(out->ifname) - 1u] = '\0';
   memcpy(out->mac, port->mac, 6u);
@@ -1256,7 +1245,7 @@ os_result os_eth_get_info(os_eth eth, os_eth_info *out)
   out->mtu = port->config.mtu;
   out->tx_desc_count = port->config.tx_desc_count;
   out->rx_desc_count = port->config.rx_desc_count;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   eth_release_op(port);
   return OS_RESULT_OK;
@@ -1274,7 +1263,7 @@ os_result os_eth_get_state(os_eth eth, os_eth_state *out)
       return eth_res(OS_INVALID_ARGUMENT);
     }
 
-  res = eth_acquire_op(eth, &port);
+  res = eth_acquire_op(eth, true, &port);
   if (res.code != OS_OK)
     {
       return res;
@@ -1282,7 +1271,7 @@ os_result os_eth_get_state(os_eth eth, os_eth_state *out)
 
   priv = eth_priv(port);
   memset(out, 0, sizeof(*out));
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   out->ifup = port->ifup;
   out->link_up = port->link_up;
   out->full_duplex = port->full_duplex;
@@ -1294,7 +1283,7 @@ os_result os_eth_get_state(os_eth eth, os_eth_state *out)
   out->rx_drops = port->rx_drops;
   out->tx_errors = port->tx_errors;
   out->link_changes = port->link_changes;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   eth_release_op(port);
   return OS_RESULT_OK;
@@ -1307,7 +1296,7 @@ os_result os_eth_set_listener(os_eth eth,
   os_eth_dev *port = NULL;
   eth_sync_priv *priv;
   os_result res;
-  irqstate_t flags;
+  irqstate_t flags = 0u;
 
   if (up_interrupt_context())
     {
@@ -1319,30 +1308,47 @@ os_result os_eth_set_listener(os_eth eth,
       return eth_res(OS_INVALID_ARGUMENT);
     }
 
-  res = eth_acquire_op(eth, &port);
+  res = eth_acquire_op(eth, false, &port);
   if (res.code != OS_OK)
     {
       return res;
     }
 
   priv = eth_priv(port);
-  flags = spin_lock_irqsave(&priv->lock);
-  port->listener = listener;
-  port->listener_mask = listener != NULL ? (event_mask & OS_ETH_EV_ALL) : 0u;
-  if (listener == NULL)
+  if (!os_typed_listener_slot_begin_update(&priv->listener_slot,
+                                           &priv->session.lock,
+                                           &priv->session.closing,
+                                           &port->resetting,
+                                           &flags))
     {
-      while (port->active_callbacks > 0u)
-        {
-          port->quiesce_waiters++;
-          spin_unlock_irqrestore(&priv->lock, flags);
-          (void)nxsem_wait_uninterruptible(&priv->quiesce_sem);
-          flags = spin_lock_irqsave(&priv->lock);
-        }
+      eth_release_op(port);
+      return eth_res(OS_CANCELLED);
     }
-  spin_unlock_irqrestore(&priv->lock, flags);
+
+  port->listener = NULL;
+  port->listener_mask = 0u;
+
+  os_typed_listener_slot_drain_locked(&priv->listener_slot,
+                                      &priv->session.lock,
+                                      &flags);
+
+  if (!priv->session.closing && !port->resetting)
+    {
+      port->listener = listener;
+      port->listener_mask = listener != NULL ? (event_mask & OS_ETH_EV_ALL) : 0u;
+      res = OS_RESULT_OK;
+    }
+  else
+    {
+      res = eth_res(OS_CANCELLED);
+    }
+
+  os_typed_listener_slot_end_update(&priv->listener_slot,
+                                    &priv->session.lock,
+                                    flags);
 
   eth_release_op(port);
-  return OS_RESULT_OK;
+  return res;
 }
 
 os_result os_eth_phy_read(os_eth eth, uint8_t reg, uint16_t *out_val)
@@ -1364,17 +1370,17 @@ os_result os_eth_phy_read(os_eth eth, uint8_t reg, uint16_t *out_val)
       return eth_res(OS_INVALID_ARGUMENT);
     }
 
-  res = eth_acquire_op(eth, &port);
+  res = eth_acquire_op(eth, false, &port);
   if (res.code != OS_OK)
     {
       return res;
     }
 
   priv = eth_priv(port);
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   attached = port->phy_attached;
   phy_addr = port->phy_info.phy_addr;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (!attached)
     {
@@ -1406,17 +1412,17 @@ os_result os_eth_phy_write(os_eth eth, uint8_t reg, uint16_t val)
       return eth_res(OS_INVALID_ARGUMENT);
     }
 
-  res = eth_acquire_op(eth, &port);
+  res = eth_acquire_op(eth, false, &port);
   if (res.code != OS_OK)
     {
       return res;
     }
 
   priv = eth_priv(port);
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->session.lock);
   attached = port->phy_attached;
   phy_addr = port->phy_info.phy_addr;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (!attached)
     {

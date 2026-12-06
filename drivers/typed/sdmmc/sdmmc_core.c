@@ -3,6 +3,7 @@
 #endif
 
 #include <drivers/typed/sdmmc/sdmmc_internal.h>
+#include <nuttx/typed/dma.h>
 #include <string.h>
 
 static spinlock_t g_sdmmc_list_lock = SP_UNLOCKED;
@@ -526,101 +527,6 @@ os_result sdmmc_cmd_set_blocklen_512(os_sdmmc_slot *slot, os_deadline deadline)
   cmd.arg = OS_SDMMC_SECTOR_BYTES;
   OS_TRY(sdmmc_exec_cmd(slot, &cmd, deadline));
   return sdmmc_decode_r1_error(cmd.resp[0], false);
-}
-
-static os_result check_cpu_window_access(const uint8_t *tx_buf,
-                                         const uint8_t *rx_buf,
-                                         uint32_t len)
-{
-  const os_memory_window *windows = NULL;
-  uint32_t window_count = 0u;
-  uint32_t i;
-
-  if (len == 0u)
-    {
-      return OS_RESULT_OK;
-    }
-
-  if (tx_buf != NULL &&
-      (uintptr_t)tx_buf > UINTPTR_MAX - ((uintptr_t)len - 1u))
-    {
-      return os_typed_res(OS_INVALID_ARGUMENT, OS_DOMAIN_MEMORY, 0u, 0u);
-    }
-  if (rx_buf != NULL &&
-      (uintptr_t)rx_buf > UINTPTR_MAX - ((uintptr_t)len - 1u))
-    {
-      return os_typed_res(OS_INVALID_ARGUMENT, OS_DOMAIN_MEMORY, 0u, 0u);
-    }
-
-#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
-  {
-    const os_memory_topology *topo = os_dma_get_memory_topology();
-    if (topo != NULL && topo->windows != NULL && topo->window_count > 0u)
-      {
-        windows = topo->windows;
-        window_count = topo->window_count;
-      }
-  }
-#endif
-  if (windows == NULL)
-    {
-      windows = os_platform_memory_windows(&window_count);
-    }
-
-  if (windows == NULL || window_count == 0u)
-    {
-      return OS_RESULT_OK;
-    }
-
-  if (tx_buf != NULL)
-    {
-      uintptr_t t_start = (uintptr_t)tx_buf;
-      uintptr_t t_last = t_start + ((uintptr_t)len - 1u);
-
-      for (i = 0u; i < window_count; i++)
-        {
-          const os_memory_window *w = &windows[i];
-          uintptr_t w_last;
-
-          if (w->size == 0u || w->cpu_base > UINTPTR_MAX - (w->size - 1u))
-            {
-              continue;
-            }
-          w_last = w->cpu_base + (w->size - 1u);
-          if (t_start <= w_last && w->cpu_base <= t_last &&
-              (w->access & OS_MEMORY_ACCESS_READ) == 0u)
-            {
-              return os_typed_res(OS_PERMISSION_DENIED,
-                                  OS_DOMAIN_MEMORY, 0u, 0u);
-            }
-        }
-    }
-
-  if (rx_buf != NULL)
-    {
-      uintptr_t r_start = (uintptr_t)rx_buf;
-      uintptr_t r_last = r_start + ((uintptr_t)len - 1u);
-
-      for (i = 0u; i < window_count; i++)
-        {
-          const os_memory_window *w = &windows[i];
-          uintptr_t w_last;
-
-          if (w->size == 0u || w->cpu_base > UINTPTR_MAX - (w->size - 1u))
-            {
-              continue;
-            }
-          w_last = w->cpu_base + (w->size - 1u);
-          if (r_start <= w_last && w->cpu_base <= r_last &&
-              (w->access & OS_MEMORY_ACCESS_WRITE) == 0u)
-            {
-              return os_typed_res(OS_PERMISSION_DENIED,
-                                  OS_DOMAIN_MEMORY, 0u, 0u);
-            }
-        }
-    }
-
-  return OS_RESULT_OK;
 }
 
 #if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
@@ -2040,9 +1946,11 @@ static os_result sdmmc_xfer_sectors_cpu(os_sdmmc_slot *slot,
       os_result chunk_res;
 
       OS_TRY(sdmmc_check_deadline(slot, deadline));
-      OS_TRY(check_cpu_window_access(is_write ? (tx_buf + byte_off) : NULL,
-                                     !is_write ? (rx_buf + byte_off) : NULL,
-                                     batch_bytes));
+      OS_TRY(os_dma_check_cpu_access(
+          is_write ? (uintptr_t)(tx_buf + byte_off)
+                   : (uintptr_t)(rx_buf + byte_off),
+          (size_t)batch_bytes,
+          is_write ? OS_MEMORY_ACCESS_READ : OS_MEMORY_ACCESS_WRITE));
 
       chunk_res = sdmmc_exec_sector_data_phase(
           slot,

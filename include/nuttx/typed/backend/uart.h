@@ -1,6 +1,7 @@
 #ifndef __INCLUDE_NUTTX_TYPED_BACKEND_UART_H
 #define __INCLUDE_NUTTX_TYPED_BACKEND_UART_H
 
+#include <nuttx/typed/backend/console_transport.h>
 #include <nuttx/typed/dma.h>
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/types.h>
@@ -97,6 +98,8 @@ void os_uart_backend_rx_drop(os_uart_port *port, uint32_t dropped_bytes);
 void os_uart_backend_tx_done(os_uart_port *port);
 void os_uart_backend_tx_error(os_uart_port *port, uint32_t sent_bytes);
 void os_uart_family_reset(void);
+
+extern const os_console_transport_ops g_os_uart_console_ops;
 
 #ifdef __cplusplus
 }

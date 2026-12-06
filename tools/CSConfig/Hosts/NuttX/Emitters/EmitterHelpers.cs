@@ -19,7 +19,8 @@ internal sealed record FirmwareAliasSpec(
     FamilyRef Family,
     bool Optional,
     string SnakeName,
-    string UpperSnakeName);
+    string UpperSnakeName,
+    string? Compatible = null);
 
 internal sealed record FieldSchemaEntry(
     string Name,
@@ -59,6 +60,9 @@ internal static class EmitterHelpers
         RegexOptions.CultureInvariant);
     private static readonly Regex LeadingOscfgRegex = new(
         @"^(?<cat>OSCFG_[A-Z0-9_]+):\s*(?<desc>.*)$",
+        RegexOptions.CultureInvariant);
+    private static readonly Regex CanonicalCategoryRegex = new(
+        @"^OSCFG_[A-Z0-9_]+$",
         RegexOptions.CultureInvariant);
 
     public static bool IsSupportedFamilyName(string? familyName) =>
@@ -110,67 +114,16 @@ internal static class EmitterHelpers
         return current;
     }
 
-    public static string MapLegacyCategory(string rawCategory, string description, string defaultCategory = "OSCFG_TOPOLOGY")
+    public static string NormalizeDiagnosticCategory(string? rawCategory, string defaultCategory = "OSCFG_TOPOLOGY")
     {
-        switch (rawCategory)
+        if (!string.IsNullOrWhiteSpace(rawCategory))
         {
-            case "OSCFG_PIN_CONFLICT":
-            case "OSCFG_CLOCK_CONFLICT":
-            case "OSCFG_IRQ_CONFLICT":
-            case "OSCFG_DMA_EXHAUSTED":
-            case "OSCFG_DMA_DOMAIN":
-            case "OSCFG_CONFIG_MISSING":
-            case "OSCFG_CONFIG_CONFLICT":
-            case "OSCFG_TOPOLOGY":
-            case "OSCFG_VALUE_RANGE":
-            case "OSCFG_RESOURCE_CONFLICT":
-            case "OSCFG_MEMORY_BUDGET":
-            case "OSCFG_USB_EMPTY_CONFIG":
-            case "OSCFG_USB_FIFO_OVERFLOW":
-            case "OSCFG_DISPLAY_BANDWIDTH":
-                return rawCategory;
-
-            case "OSCFG_CLOCK":
-                return "OSCFG_CLOCK_CONFLICT";
-
-            case "OSCFG_SCHEMA_VERSION":
-            case "OSCFG_RANGE":
-                return "OSCFG_CONFIG_MISSING";
-
-            case "OSCFG_BUDGET":
-                return description.Contains("DMA", StringComparison.OrdinalIgnoreCase) ||
-                       description.Contains("domain", StringComparison.OrdinalIgnoreCase) ||
-                       description.Contains("cache line", StringComparison.OrdinalIgnoreCase) ||
-                       description.Contains("memory window", StringComparison.OrdinalIgnoreCase)
-                    ? "OSCFG_DMA_DOMAIN"
-                    : "OSCFG_CONFIG_MISSING";
-
-            case "OSCFG_REFERENCE":
-                if (description.Contains("DMA1/2", StringComparison.OrdinalIgnoreCase) ||
-                    description.Contains("DMA stream", StringComparison.OrdinalIgnoreCase))
-                {
-                    return "OSCFG_DMA_EXHAUSTED";
-                }
-                if (description.Contains("pin is not bonded", StringComparison.OrdinalIgnoreCase) ||
-                    description.Contains("does not carry", StringComparison.OrdinalIgnoreCase) ||
-                    description.Contains("AF", StringComparison.Ordinal) ||
-                    description.Contains("UART pins", StringComparison.OrdinalIgnoreCase) ||
-                    description.Contains("flow control", StringComparison.OrdinalIgnoreCase) ||
-                    description.Contains("GPIO", StringComparison.OrdinalIgnoreCase))
-                {
-                    return "OSCFG_PIN_CONFLICT";
-                }
-                if (description.Contains("peripheral unavailable", StringComparison.OrdinalIgnoreCase) ||
-                    description.Contains("LPUART1", StringComparison.OrdinalIgnoreCase) ||
-                    description.Contains("mixed chip instances", StringComparison.OrdinalIgnoreCase))
-                {
-                    return "OSCFG_TOPOLOGY";
-                }
-                return defaultCategory;
-
-            default:
-                return defaultCategory;
+            string trimmed = rawCategory.Trim();
+            if (CanonicalCategoryRegex.IsMatch(trimmed))
+                return trimmed;
         }
+
+        return defaultCategory;
     }
 
     public static void NormalizeDiagnosticException(
@@ -207,7 +160,7 @@ internal static class EmitterHelpers
                     new SourceRef(formatted.Groups["file"].Value, formatted.Groups["member"].Value),
                     sourceRootDirectory);
                 string cleanDesc = StripOscfgPrefix(formatted.Groups["desc"].Value);
-                string cat = MapLegacyCategory(formatted.Groups["cat"].Value, cleanDesc, fallbackCat);
+                string cat = NormalizeDiagnosticCategory(formatted.Groups["cat"].Value, fallbackCat);
                 ctx.Error(src, cat, string.IsNullOrWhiteSpace(cleanDesc) ? line : cleanDesc);
                 continue;
             }
@@ -216,7 +169,7 @@ internal static class EmitterHelpers
             if (oscfgOnly.Success)
             {
                 string cleanDesc = StripOscfgPrefix(oscfgOnly.Groups["desc"].Value);
-                string cat = MapLegacyCategory(oscfgOnly.Groups["cat"].Value, cleanDesc, fallbackCat);
+                string cat = NormalizeDiagnosticCategory(oscfgOnly.Groups["cat"].Value, fallbackCat);
                 ctx.Error(normFallback, cat, string.IsNullOrWhiteSpace(cleanDesc) ? line : cleanDesc);
                 continue;
             }
@@ -257,7 +210,7 @@ internal static class EmitterHelpers
         var seenRaw = new HashSet<string>(StringComparer.Ordinal);
         var seenSnake = new HashSet<string>(StringComparer.Ordinal);
 
-        void AddAlias(string rawAlias, FamilyRef family, bool optional, SourceRef src)
+        void AddAlias(string rawAlias, FamilyRef family, bool optional, SourceRef src, string? compatible = null)
         {
             if (string.IsNullOrWhiteSpace(rawAlias))
                 throw new InvalidDataException($"{src.File}:{src.Member} OSCFG_TOPOLOGY: Alias name must not be empty.");
@@ -266,10 +219,10 @@ internal static class EmitterHelpers
                 throw new InvalidDataException(
                     $"{src.File}:{src.Member} OSCFG_TOPOLOGY: Alias name '{rawAlias}' must be non-empty printable ASCII without whitespace or '/'.");
             }
-            if (NoneFamily.IsNoneFamily(family))
+            if (NoneFamily.IsNoneFamily(family) && string.IsNullOrWhiteSpace(compatible))
             {
                 throw new InvalidDataException(
-                    $"{src.File}:{src.Member} OSCFG_TOPOLOGY: Alias '{rawAlias}' cannot bind to family '{NoneFamily.Ref.Name}' (OS_FAMILY_NONE).");
+                    $"{src.File}:{src.Member} OSCFG_ALIAS: Alias '{rawAlias}' cannot bind to family '{NoneFamily.Ref.Name}' (OS_FAMILY_NONE, SupportsAlias=false).");
             }
             if (!seenRaw.Add(rawAlias))
                 throw new InvalidDataException($"{src.File}:{src.Member} OSCFG_TOPOLOGY: Duplicate firmware alias '{rawAlias}'.");
@@ -286,7 +239,7 @@ internal static class EmitterHelpers
                     $"{src.File}:{src.Member} OSCFG_TOPOLOGY: Alias '{rawAlias}' collides with another alias C identifier 'g_os_alias_{snake}'.");
             }
 
-            specs.Add(new FirmwareAliasSpec(rawAlias, family, optional, snake, snake.ToUpperInvariant()));
+            specs.Add(new FirmwareAliasSpec(rawAlias, family, optional, snake, snake.ToUpperInvariant(), compatible));
         }
 
         var optionalFamilyByAlias = new Dictionary<string, FamilyRef>(StringComparer.Ordinal);
@@ -305,6 +258,14 @@ internal static class EmitterHelpers
                 throw new InvalidDataException(
                     $"{reqSrc.File}:{reqSrc.Member} OSCFG_TOPOLOGY: Main board alias '{alias}' points to missing device '{target}'.");
             }
+            if (!dev.SupportsAlias)
+            {
+                string famNote = NoneFamily.IsNoneFamily(dev.Family)
+                    ? $"family '{NoneFamily.Ref.Name}' (OS_FAMILY_NONE, SupportsAlias=false)"
+                    : $"family '{dev.Family.Name}' (SupportsAlias=false)";
+                throw new InvalidDataException(
+                    $"{reqSrc.File}:{reqSrc.Member} OSCFG_ALIAS: Alias '{alias}' cannot bind to device '{target}' with {famNote}.");
+            }
             bool isOptional = false;
             if (optionalFamilyByAlias.TryGetValue(alias, out var optFam))
             {
@@ -315,7 +276,8 @@ internal static class EmitterHelpers
                 }
                 isOptional = true;
             }
-            AddAlias(alias, dev.Family, optional: isOptional, reqSrc);
+            string? aliasCompat = NoneFamily.IsNoneFamily(dev.Family) ? dev.Driver.Compatible : null;
+            AddAlias(alias, dev.Family, optional: isOptional, reqSrc, aliasCompat);
         }
 
         foreach (var (optAlias, optFamily) in mainPlatform.Firmware.OptionalAliases)
@@ -1630,20 +1592,8 @@ internal static class EmitterHelpers
         return (uint)Math.Min(target, uint.MaxValue);
     }
 
-    private static ulong ResolvePointerSize(IChip? chip)
-    {
-        string arch = chip?.Architecture?.Trim() ?? string.Empty;
-        if (arch.Equals("arm", StringComparison.OrdinalIgnoreCase) ||
-            arch.StartsWith("armv7", StringComparison.OrdinalIgnoreCase) ||
-            arch.StartsWith("armv8-m", StringComparison.OrdinalIgnoreCase) ||
-            arch.Equals("riscv32", StringComparison.OrdinalIgnoreCase) ||
-            arch.Equals("xtensa", StringComparison.OrdinalIgnoreCase) ||
-            arch.Equals("avr", StringComparison.OrdinalIgnoreCase))
-        {
-            return 4UL;
-        }
-        return 8UL;
-    }
+    private static ulong ResolvePointerSize(IChip? chip) =>
+        chip is null ? 8UL : (chip.AddressBits <= 32 ? 4UL : 8UL);
 
     private static ulong AlignUpArena(ulong off, ulong align) =>
         align <= 1UL ? off : ((off + align - 1UL) / align) * align;
@@ -1942,7 +1892,7 @@ internal static class EmitterHelpers
                 AllocStr(w.Name);
         }
 
-        var orderedDevs = OrderDevicesForDtb(platform.Devices);
+        var orderedDevs = OrderDevicesForDtb(platform.Devices, out _);
 
         // Pass 1 (matches dtb_decode.c): device Name and Compatible strings
         foreach (var dev in orderedDevs)
@@ -1975,70 +1925,22 @@ internal static class EmitterHelpers
         return used;
     }
 
+    public static IReadOnlyList<IDeviceNode> OrderDevicesForDtb(
+        IEnumerable<IDeviceNode> rawDevices,
+        out IReadOnlyList<IDeviceNode> cyclicDevices) =>
+        PlatformDtbWriter.OrderDevices(rawDevices, out cyclicDevices);
+
     public static IReadOnlyList<IDeviceNode> OrderDevicesForDtb(IEnumerable<IDeviceNode> rawDevices)
     {
-        ArgumentNullException.ThrowIfNull(rawDevices);
-        IReadOnlyList<IDeviceNode> devices = rawDevices as IReadOnlyList<IDeviceNode> ?? rawDevices.ToArray();
-        int count = devices.Count;
-        if (count <= 1)
-            return devices;
-
-        var firstIndexByNode = new Dictionary<IDeviceNode, int>(ReferenceEqualityComparer.Instance);
-        for (int i = 0; i < count; i++)
-            firstIndexByNode.TryAdd(devices[i], i);
-
-        var children = new List<int>[count];
-        var inDegree = new int[count];
-        for (int i = 0; i < count; i++)
-            children[i] = [];
-
-        for (int i = 0; i < count; i++)
+        IReadOnlyList<IDeviceNode> ordered = PlatformDtbWriter.OrderDevices(rawDevices, out var cyclicDevices);
+        if (cyclicDevices.Count > 0)
         {
-            var parent = devices[i].Parent;
-            if (parent is null || ReferenceEquals(parent, devices[i]))
-                continue;
-            if (firstIndexByNode.TryGetValue(parent, out int parentIdx) && parentIdx != i)
-            {
-                children[parentIdx].Add(i);
-                inDegree[i]++;
-            }
-        }
-
-        var ready = new SortedSet<(int Level, string Name, int Index)>(DtbDeviceOrderComparer.Instance);
-        var visited = new bool[count];
-        for (int i = 0; i < count; i++)
-        {
-            if (inDegree[i] == 0)
-                ready.Add(((int)devices[i].Level, devices[i].Name ?? string.Empty, i));
-        }
-
-        var ordered = new List<IDeviceNode>(count);
-        while (ready.Count > 0)
-        {
-            var min = ready.Min;
-            ready.Remove(min);
-            visited[min.Index] = true;
-            ordered.Add(devices[min.Index]);
-
-            foreach (int childIdx in children[min.Index])
-            {
-                int next = --inDegree[childIdx];
-                if (next == 0)
-                    ready.Add(((int)devices[childIdx].Level, devices[childIdx].Name ?? string.Empty, childIdx));
-            }
-        }
-
-        if (ordered.Count < count)
-        {
-            var rem = new List<(int Level, string Name, int Index)>(count - ordered.Count);
-            for (int i = 0; i < count; i++)
-            {
-                if (!visited[i])
-                    rem.Add(((int)devices[i].Level, devices[i].Name ?? string.Empty, i));
-            }
-            rem.Sort(DtbDeviceOrderComparer.Instance);
-            foreach (var item in rem)
-                ordered.Add(devices[item.Index]);
+            var cycleSrc = cyclicDevices[0].Source ?? new SourceRef("board.cs", nameof(BoardDefinition.Devices));
+            var cycleNames = cyclicDevices
+                .Select(d => d.Name)
+                .OrderBy(n => n, StringComparer.Ordinal);
+            throw new InvalidDataException(
+                $"{cycleSrc.File}:{cycleSrc.Member} OSCFG_TOPOLOGY: Cyclic device dependency detected involving: {string.Join(", ", cycleNames)}.");
         }
 
         return ordered;
@@ -2084,7 +1986,7 @@ internal static class EmitterHelpers
         ArgumentNullException.ThrowIfNull(devices);
         ArgumentNullException.ThrowIfNull(isMatchingFamily);
 
-        var orderedDevices = OrderDevicesForDtb(devices);
+        var orderedDevices = OrderDevicesForDtb(devices, out _);
         var domainGroups = new List<(string CanonicalDomain, uint MaxReqAlign, List<StorageRequest> Requests)>();
         var groupIndexByDomain = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
@@ -2167,22 +2069,6 @@ internal static class EmitterHelpers
                 foreach (var item in arr.Items)
                     AppendCRefStorages(item, target);
                 break;
-        }
-    }
-
-    private sealed class DtbDeviceOrderComparer : IComparer<(int Level, string Name, int Index)>
-    {
-        public static DtbDeviceOrderComparer Instance { get; } = new();
-
-        public int Compare((int Level, string Name, int Index) x, (int Level, string Name, int Index) y)
-        {
-            int cmp = x.Level.CompareTo(y.Level);
-            if (cmp != 0)
-                return cmp;
-            cmp = StringComparer.Ordinal.Compare(x.Name, y.Name);
-            if (cmp != 0)
-                return cmp;
-            return x.Index.CompareTo(y.Index);
         }
     }
 }
