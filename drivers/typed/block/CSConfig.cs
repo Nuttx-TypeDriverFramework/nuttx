@@ -5,9 +5,7 @@ namespace Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Block;
 internal sealed class BlockMenu : Menu
 {
     public Config<bool> OsBlock { get; private set; } = null!;
-    public Config<int> OsBlockMaxMediaWatchers { get; private set; } = null!;
     public Config<bool> OsBlockAutomount { get; private set; } = null!;
-    public Config<int> OsBlockAutomountPathMax { get; private set; } = null!;
     public Config<int> OsBlockAutomountStacksize { get; private set; } = null!;
     public Config<int> OsBlockAutomountPriority { get; private set; } = null!;
 
@@ -15,15 +13,6 @@ internal sealed class BlockMenu : Menu
     {
         OsBlock = this.Config<bool>("OS_BLOCK")
             .Default(false);
-
-        if (OsBlock.Value)
-        {
-            OsBlockMaxMediaWatchers = this.Config<int>("OS_BLOCK_MAX_MEDIA_WATCHERS")
-                .Prompt("Maximum concurrent block media watchers")
-                .Default(8)
-                .Range(static () => RuleValue.From("1"), static () => RuleValue.From("64"))
-                .Help("Maximum number of media hot-plug listeners that may be registered concurrently per block device.");
-        }
 
         if (OsBlock.Value && !Symbols.DisableMountpoint.Value)
         {
@@ -34,12 +23,6 @@ internal sealed class BlockMenu : Menu
 
             if (OsBlockAutomount.Value)
             {
-                OsBlockAutomountPathMax = this.Config<int>("OS_BLOCK_AUTOMOUNT_PATH_MAX")
-                    .Prompt("Maximum auto-mount path buffer size (bytes)")
-                    .Default(64)
-                    .Range(static () => RuleValue.From("16"), static () => RuleValue.From("256"))
-                    .Help("Maximum buffer capacity in bytes (including NUL terminator) for block device and mount point paths.");
-
                 OsBlockAutomountStacksize = this.Config<int>("OS_BLOCK_AUTOMOUNT_STACKSIZE")
                     .Prompt("Auto-mount worker thread stack size (bytes)")
                     .Default(4096)

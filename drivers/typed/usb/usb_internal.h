@@ -41,12 +41,7 @@ static inline os_result usb_dev_res(uint16_t code)
 
 static inline os_result usb_dev_norm_res(os_result res)
 {
-  if (res.code != OS_OK && res.domain == 0u)
-    {
-      res.domain = OS_DOMAIN_USB;
-    }
-
-  return res;
+  return os_typed_norm_res(res, OS_DOMAIN_USB);
 }
 
 static inline usb_dev_sync_priv *usb_dev_priv(os_usb_dev_port *port)

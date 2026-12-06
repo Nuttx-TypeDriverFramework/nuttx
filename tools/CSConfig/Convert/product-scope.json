@@ -413,6 +413,7 @@
       "NSH_USBKBD"
     ],
     "nuttx/Kconfig": [
+      "APPS_DIR",
       "DEBUG_ANALOG",
       "DEBUG_AUDIO",
       "DEBUG_BATTERY",

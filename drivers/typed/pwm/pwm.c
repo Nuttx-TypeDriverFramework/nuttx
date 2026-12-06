@@ -364,6 +364,16 @@ os_result os_pwm_open_path(const char *path, os_pwm *out)
   return pwm_open_device(dev, out);
 }
 
+os_result os_pwm_open_device(const struct os_device_desc *dev, os_pwm *out)
+{
+  if (out != NULL)
+    {
+      out->v = 0u;
+    }
+
+  return pwm_open_device(dev, out);
+}
+
 os_result os_pwm_close(os_pwm pwm)
 {
   uint16_t slot = 0u;

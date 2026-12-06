@@ -410,19 +410,19 @@ int main(void)
     d3_init_free = d3_info.free_bytes;
 
     /* Invalid argument & overflow checks */
-    TEST_CHECK(os_dma_alloc(0u, 64u, 32u, &p_dma1, &dma_addr).code == OS_INVALID_ARGUMENT);
-    TEST_CHECK(os_dma_alloc(64u, 64u, 32u, &p_dma1, &dma_addr).code == OS_INVALID_ARGUMENT);
-    TEST_CHECK(os_dma_alloc(MASTER_DMA1, 0u, 32u, &p_dma1, &dma_addr).code == OS_INVALID_ARGUMENT);
-    TEST_CHECK(os_dma_alloc(MASTER_DMA1, 64u, 32u, NULL, &dma_addr).code == OS_INVALID_ARGUMENT);
-    TEST_CHECK(os_dma_alloc(MASTER_DMA1, 64u, 24u, &p_dma1, &dma_addr).code == OS_INVALID_ARGUMENT);
-    TEST_CHECK(os_dma_alloc(MASTER_DMA1, SIZE_MAX, 32u, &p_dma1, &dma_addr).code == OS_NO_MEMORY);
-    TEST_CHECK(os_dma_alloc(30u, 64u, 32u, &p_dma1, &dma_addr).code == OS_DMA_UNREACHABLE);
+    TEST_CHECK(os_dma_alloc(64u, OS_DMA_ALLOC_FAST, 64u, 32u, &p_dma1, &dma_addr).code == OS_INVALID_ARGUMENT);
+    TEST_CHECK(os_dma_alloc(MASTER_DMA1, (os_dma_alloc_policy)99u, 64u, 32u, &p_dma1, &dma_addr).code == OS_INVALID_ARGUMENT);
+    TEST_CHECK(os_dma_alloc(MASTER_DMA1, OS_DMA_ALLOC_FAST, 0u, 32u, &p_dma1, &dma_addr).code == OS_INVALID_ARGUMENT);
+    TEST_CHECK(os_dma_alloc(MASTER_DMA1, OS_DMA_ALLOC_FAST, 64u, 32u, NULL, &dma_addr).code == OS_INVALID_ARGUMENT);
+    TEST_CHECK(os_dma_alloc(MASTER_DMA1, OS_DMA_ALLOC_FAST, 64u, 24u, &p_dma1, &dma_addr).code == OS_INVALID_ARGUMENT);
+    TEST_CHECK(os_dma_alloc(MASTER_DMA1, OS_DMA_ALLOC_FAST, SIZE_MAX, 32u, &p_dma1, &dma_addr).code == OS_NO_MEMORY);
+    TEST_CHECK(os_dma_alloc(30u, OS_DMA_ALLOC_FAST, 64u, 32u, &p_dma1, &dma_addr).code == OS_DMA_UNREACHABLE);
     TEST_CHECK(os_dma_free(NULL).code == OS_INVALID_ARGUMENT);
     TEST_CHECK(os_dma_free(g_dtcm_cpu).code == OS_NOT_FOUND);
 
     /* Priority routing: DMA1 prefers KRN_HEAP (pref=0) over D2_SRAM (pref=1)! */
     g_clean_calls = 0u;
-    TEST_CHECK(os_dma_alloc(MASTER_DMA1, 50u, 0u, &p_dma1, &dma_addr).code == OS_OK);
+    TEST_CHECK(os_dma_alloc(MASTER_DMA1, OS_DMA_ALLOC_FAST, 50u, 0u, &p_dma1, &dma_addr).code == OS_OK);
     TEST_CHECK(p_dma1 >= g_axi_cpu_cache + AXI_HEAP_OFFSET &&
                p_dma1 < g_axi_cpu_cache + AXI_SIZE);
     TEST_CHECK(((uintptr_t)p_dma1 % CACHE_LINE) == 0u);
@@ -431,7 +431,7 @@ int main(void)
 
     /* Dedicated routing: ETH_DMA -> D2_SRAM (WB 32B aligned + +0x20000000 offset) */
     g_clean_calls = 0u;
-    TEST_CHECK(os_dma_alloc(MASTER_ETH_DMA, 100u, 0u, &p_eth, &dma_addr).code == OS_OK);
+    TEST_CHECK(os_dma_alloc(MASTER_ETH_DMA, OS_DMA_ALLOC_FAST, 100u, 0u, &p_eth, &dma_addr).code == OS_OK);
     TEST_CHECK(p_eth >= g_d2_sram_cpu_cache &&
                p_eth < g_d2_sram_cpu_cache + D2_HEAP_SIZE);
     TEST_CHECK(((uintptr_t)p_eth % CACHE_LINE) == 0u);
@@ -439,17 +439,17 @@ int main(void)
     TEST_CHECK(g_clean_calls >= 1u);
 
     /* Dedicated routing: BDMA -> D3_SRAM4 (with optional out_dma_addr == NULL) */
-    TEST_CHECK(os_dma_alloc(MASTER_BDMA, 200u, 32u, &p_bdma, NULL).code == OS_OK);
+    TEST_CHECK(os_dma_alloc(MASTER_BDMA, OS_DMA_ALLOC_FAST, 200u, 32u, &p_bdma, NULL).code == OS_OK);
     TEST_CHECK(p_bdma >= g_d3_sram4_ram && p_bdma < g_d3_sram4_ram + D3_HEAP_SIZE);
     TEST_CHECK(((uintptr_t)p_bdma % 32u) == 0u);
 
     /* Adjacent allocation + OOM + double-free detection + full coalescing reuse */
-    TEST_CHECK(os_dma_alloc(MASTER_BDMA, 512u, 64u, &p_bdma2, &dma_addr).code == OS_OK);
+    TEST_CHECK(os_dma_alloc(MASTER_BDMA, OS_DMA_ALLOC_FAST, 512u, 64u, &p_bdma2, &dma_addr).code == OS_OK);
     TEST_CHECK(((uintptr_t)p_bdma2 % 64u) == 0u);
     TEST_CHECK(dma_addr == (uintptr_t)p_bdma2);
     {
       uint8_t *oom_ptr = NULL;
-      TEST_CHECK(os_dma_alloc(MASTER_BDMA, D3_HEAP_SIZE, 32u, &oom_ptr, NULL).code == OS_NO_MEMORY);
+      TEST_CHECK(os_dma_alloc(MASTER_BDMA, OS_DMA_ALLOC_FAST, D3_HEAP_SIZE, 32u, &oom_ptr, NULL).code == OS_NO_MEMORY);
       TEST_CHECK(oom_ptr == NULL);
     }
 
@@ -462,17 +462,17 @@ int main(void)
     TEST_CHECK(d3_info.largest_free_bytes == d3_init_free);
 
     /* Allocate a single large block spanning almost the entire coalesced D3_SRAM4 */
-    TEST_CHECK(os_dma_alloc(MASTER_BDMA, d3_init_free, 32u, &p_bdma, NULL).code == OS_OK);
+    TEST_CHECK(os_dma_alloc(MASTER_BDMA, OS_DMA_ALLOC_FAST, d3_init_free, 32u, &p_bdma, NULL).code == OS_OK);
     TEST_CHECK(os_dma_free(p_bdma).code == OS_OK);
 
     /* Spillover test: exhaust KRN_HEAP -> DMA1 automatically falls back to D2_SRAM! */
     {
       uint8_t *p_fill = NULL;
       uint8_t *p_spill = NULL;
-      TEST_CHECK(os_dma_alloc(MASTER_DMA1, 1600u, 32u, &p_fill, NULL).code == OS_OK);
+      TEST_CHECK(os_dma_alloc(MASTER_DMA1, OS_DMA_ALLOC_FAST, 1600u, 32u, &p_fill, NULL).code == OS_OK);
       TEST_CHECK(p_fill >= g_axi_cpu_cache + AXI_HEAP_OFFSET &&
                  p_fill < g_axi_cpu_cache + AXI_SIZE);
-      TEST_CHECK(os_dma_alloc(MASTER_DMA1, 512u, 32u, &p_spill, &dma_addr).code == OS_OK);
+      TEST_CHECK(os_dma_alloc(MASTER_DMA1, OS_DMA_ALLOC_FAST, 512u, 32u, &p_spill, &dma_addr).code == OS_OK);
       TEST_CHECK(p_spill >= g_d2_sram_cpu_cache &&
                  p_spill < g_d2_sram_cpu_cache + D2_HEAP_SIZE);
       TEST_CHECK(dma_addr == (uintptr_t)p_spill + (uintptr_t)0x20000000u);
@@ -498,12 +498,12 @@ int main(void)
       os_dma_mapping isr_bounced_map = OS_DMA_MAPPING_NONE;
       os_dma_mapping isr_zc_map = OS_DMA_MAPPING_NONE;
 
-      TEST_CHECK(os_dma_alloc(MASTER_DMA1, 64u, 32u, &isr_alloc_ptr, NULL).code == OS_OK);
+      TEST_CHECK(os_dma_alloc(MASTER_DMA1, OS_DMA_ALLOC_FAST, 64u, 32u, &isr_alloc_ptr, NULL).code == OS_OK);
       TEST_CHECK(os_dma_prepare_tx(MASTER_DMA1, g_dtcm_cpu, 64u, 1u, true, &isr_bounced_map).code == OS_OK);
       TEST_CHECK(os_dma_prepare_tx(MASTER_DMA1, g_flash_ro, 32u, 4u, false, &isr_zc_map).code == OS_OK);
 
       g_host_in_isr = true;
-      TEST_CHECK(os_dma_alloc(MASTER_DMA1, 64u, 32u, &p_dma1, NULL).code == OS_INVALID_CONTEXT);
+      TEST_CHECK(os_dma_alloc(MASTER_DMA1, OS_DMA_ALLOC_FAST, 64u, 32u, &p_dma1, NULL).code == OS_INVALID_CONTEXT);
       TEST_CHECK(os_dma_free(isr_alloc_ptr).code == OS_INVALID_CONTEXT);
       TEST_CHECK(os_dma_prepare_tx(MASTER_DMA1, g_dtcm_cpu, 64u, 1u, true, &map).code == OS_INVALID_CONTEXT);
       TEST_CHECK(os_dma_mapping_release(&isr_bounced_map).code == OS_INVALID_CONTEXT);
@@ -948,7 +948,7 @@ int main(void)
     TEST_CHECK(os_dma_set_memory_topology(&ext_topo).code == OS_OK);
 
     /* Hold BOTH an active bounced DMA mapping AND an active D2_SRAM heap block */
-    TEST_CHECK(os_dma_alloc(MASTER_ETH_DMA, 128u, 32u, &held_eth_buf, NULL).code == OS_OK);
+    TEST_CHECK(os_dma_alloc(MASTER_ETH_DMA, OS_DMA_ALLOC_FAST, 128u, 32u, &held_eth_buf, NULL).code == OS_OK);
     memset(held_eth_buf, 0x5Eu, 128u);
     TEST_CHECK(os_dma_prepare_rx(MASTER_DMA1, g_dtcm_cpu, 64u, 1u, true, &held_map).code == OS_OK);
     TEST_CHECK(os_dma_mapping_get_info(&held_map, &held_info).code == OS_OK && held_info.bounced);
@@ -1057,7 +1057,7 @@ int main(void)
       tie_topo.heaps = tie_heaps;
       tie_topo.heap_count = 2u;
       TEST_CHECK(os_dma_set_memory_topology(&tie_topo).code == OS_OK);
-      TEST_CHECK(os_dma_alloc(MASTER_BDMA, 64u, 32u, &p_tie, NULL).code == OS_OK);
+      TEST_CHECK(os_dma_alloc(MASTER_BDMA, OS_DMA_ALLOC_FAST, 64u, 32u, &p_tie, NULL).code == OS_OK);
       TEST_CHECK(p_tie >= s_tie_large && p_tie < s_tie_large + sizeof(s_tie_large));
       TEST_CHECK(os_dma_free(p_tie).code == OS_OK);
 
@@ -1581,28 +1581,28 @@ int main(void)
      *   Tier 1: sdram_heap (pref=1, 10240B)
      *   Tier 2: D2_SRAM   (pref=2, 4096B) / D3_SRAM4 (pref=2, 2048B)
      */
-    TEST_CHECK(os_dma_alloc(MASTER_DMA1, 1600u, 32u, &p_tier0, NULL).code == OS_OK);
+    TEST_CHECK(os_dma_alloc(MASTER_DMA1, OS_DMA_ALLOC_FAST, 1600u, 32u, &p_tier0, NULL).code == OS_OK);
     TEST_CHECK(p_tier0 >= g_axi_cpu_cache + AXI_HEAP_OFFSET &&
                p_tier0 < g_axi_cpu_cache + AXI_SIZE);
 
     /* Exhaust Tier 0 -> spills to Tier 1 (sdram_heap, NOT D2_SRAM)! */
-    TEST_CHECK(os_dma_alloc(MASTER_DMA1, 4096u, 32u, &p_tier1_a, NULL).code == OS_OK);
+    TEST_CHECK(os_dma_alloc(MASTER_DMA1, OS_DMA_ALLOC_FAST, 4096u, 32u, &p_tier1_a, NULL).code == OS_OK);
     TEST_CHECK(p_tier1_a >= g_sdram_cpu_cache + SDRAM_AOT_RESERVE &&
                p_tier1_a < g_sdram_cpu_cache + SDRAM_TOTAL_SIZE);
-    TEST_CHECK(os_dma_alloc(MASTER_DMA1, 4096u, 32u, &p_tier1_b, NULL).code == OS_OK);
+    TEST_CHECK(os_dma_alloc(MASTER_DMA1, OS_DMA_ALLOC_FAST, 4096u, 32u, &p_tier1_b, NULL).code == OS_OK);
     TEST_CHECK(p_tier1_b >= g_sdram_cpu_cache + SDRAM_AOT_RESERVE &&
                p_tier1_b < g_sdram_cpu_cache + SDRAM_TOTAL_SIZE);
 
     /* Exhaust Tier 1 too -> spills to Tier 2 (D2_SRAM)! */
-    TEST_CHECK(os_dma_alloc(MASTER_DMA1, 2048u, 32u, &p_tier2, NULL).code == OS_OK);
+    TEST_CHECK(os_dma_alloc(MASTER_DMA1, OS_DMA_ALLOC_FAST, 2048u, 32u, &p_tier2, NULL).code == OS_OK);
     TEST_CHECK(p_tier2 >= g_d2_sram_cpu_cache &&
                p_tier2 < g_d2_sram_cpu_cache + D2_HEAP_SIZE);
 
     /* ETH_DMA and BDMA still route deterministically to D2_SRAM and D3_SRAM4 */
-    TEST_CHECK(os_dma_alloc(MASTER_ETH_DMA, 256u, 32u, &p_eth, NULL).code == OS_OK);
+    TEST_CHECK(os_dma_alloc(MASTER_ETH_DMA, OS_DMA_ALLOC_FAST, 256u, 32u, &p_eth, NULL).code == OS_OK);
     TEST_CHECK(p_eth >= g_d2_sram_cpu_cache &&
                p_eth < g_d2_sram_cpu_cache + D2_HEAP_SIZE);
-    TEST_CHECK(os_dma_alloc(MASTER_BDMA, 256u, 32u, &p_bdma, NULL).code == OS_OK);
+    TEST_CHECK(os_dma_alloc(MASTER_BDMA, OS_DMA_ALLOC_FAST, 256u, 32u, &p_bdma, NULL).code == OS_OK);
     TEST_CHECK(p_bdma >= g_d3_sram4_ram && p_bdma < g_d3_sram4_ram + D3_HEAP_SIZE);
 
     TEST_CHECK(os_dma_free(p_bdma).code == OS_OK);
@@ -1642,7 +1642,7 @@ int main(void)
 
       TEST_CHECK(os_dma_unregister_heap("D3_SRAM4").code == OS_OK);
       TEST_CHECK(os_dma_heap_count() == 2u);
-      TEST_CHECK(os_dma_alloc(MASTER_BDMA, 128u, 32u, &p_d3_custom, NULL).code == OS_DMA_UNREACHABLE);
+      TEST_CHECK(os_dma_alloc(MASTER_BDMA, OS_DMA_ALLOC_FAST, 128u, 32u, &p_d3_custom, NULL).code == OS_DMA_UNREACHABLE);
 
       memset(g_d3_sram4_ram, 0x5Au, d3_mailbox_bytes);
       memset(&d3_custom, 0, sizeof(d3_custom));
@@ -1657,7 +1657,7 @@ int main(void)
       TEST_CHECK(os_dma_register_heap(&d3_custom).code == OS_OK);
       TEST_CHECK(os_dma_heap_count() == 3u);
 
-      TEST_CHECK(os_dma_alloc(MASTER_BDMA, 256u, 32u, &p_d3_custom, &dma_addr).code == OS_OK);
+      TEST_CHECK(os_dma_alloc(MASTER_BDMA, OS_DMA_ALLOC_FAST, 256u, 32u, &p_d3_custom, &dma_addr).code == OS_OK);
       TEST_CHECK(p_d3_custom >= g_d3_sram4_ram + d3_mailbox_bytes &&
                  p_d3_custom + 256u <= g_d3_sram4_ram + D3_HEAP_SIZE);
       TEST_CHECK(dma_addr == (uintptr_t)p_d3_custom);
@@ -1812,13 +1812,13 @@ int main(void)
     TEST_CHECK(os_dma_max_bounce_block(MASTER_DMA1) >= 256u);
     for (i = 0u; i < STRESS_HEAPS + 1u; i++)
       {
-        TEST_CHECK(os_dma_alloc(MASTER_DMA1, 320u, 32u, &spill_ptrs[i], NULL).code == OS_OK);
+        TEST_CHECK(os_dma_alloc(MASTER_DMA1, OS_DMA_ALLOC_FAST, 320u, 32u, &spill_ptrs[i], NULL).code == OS_OK);
         TEST_CHECK(spill_ptrs[i] != NULL);
       }
     /* All 21 heaps now have < 320B free -> next 320B alloc MUST return OS_NO_MEMORY */
     {
       uint8_t *oom = NULL;
-      TEST_CHECK(os_dma_alloc(MASTER_DMA1, 320u, 32u, &oom, NULL).code == OS_NO_MEMORY);
+      TEST_CHECK(os_dma_alloc(MASTER_DMA1, OS_DMA_ALLOC_FAST, 320u, 32u, &oom, NULL).code == OS_NO_MEMORY);
     }
     for (i = 0u; i < STRESS_HEAPS + 1u; i++)
       {
@@ -2291,6 +2291,197 @@ int main(void)
     TEST_CHECK(g_clean_invalidate_calls == 1u);
     TEST_CHECK(os_dma_mapping_complete(&zc_map, 64u, true).code == OS_OK);
     TEST_CHECK(os_dma_mapping_release(&zc_map).code == OS_OK);
+  }
+
+  /* =========================================================================
+   * Row 17: Pure Domain-Agnostic dma.h Primitives (Elevation 2 + Reminder #1):
+   *   - OS_DMA_ALLOC_LARGE (1 -> 0 -> 2) vs OS_DMA_ALLOC_FAST (0 -> 1 -> 2)
+   *   - OS_DMA_MASTER_CPU (0u) skips master_mask filter while obeying policy
+   *   - os_dma_resolve_range() window + access + master_id validation
+   *   - os_dma_sync_range(): raw INVALIDATE rejects unaligned addr/len with
+   *     OS_ALIGNMENT_ERROR; CLEAN / CLEAN_INVALIDATE round outward safely;
+   *     NON_CACHEABLE / WRITE_THROUGH clean / RO clean are instant no-ops!
+   * =========================================================================
+   */
+  {
+    static _Alignas(64) uint8_t s_fast_ram[2048];
+    static _Alignas(64) uint8_t s_bulk_ram[4096];
+    static _Alignas(64) uint8_t s_ded_ram[1024];
+    static _Alignas(64) uint8_t s_wt_ram[1024];
+    static _Alignas(64) uint8_t s_nc_ram[1024];
+    static _Alignas(64) uint8_t s_ro_flash[1024];
+    os_memory_window p_wins[6];
+    os_dma_heap_desc p_heaps[3];
+    os_memory_topology p_topo;
+    uint8_t *p1 = NULL;
+    uint8_t *p2 = NULL;
+    uint8_t *p3 = NULL;
+    uintptr_t bus = 0u;
+    const uint8_t MASTER_LTDC = 10u;
+
+    memset(p_wins, 0, sizeof(p_wins));
+    memset(p_heaps, 0, sizeof(p_heaps));
+    memset(&p_topo, 0, sizeof(p_topo));
+
+    p_wins[0].name = "AXI_FAST";
+    p_wins[0].cpu_base = (uintptr_t)s_fast_ram;
+    p_wins[0].dma_base = (uintptr_t)s_fast_ram;
+    p_wins[0].size = sizeof(s_fast_ram);
+    p_wins[0].master_mask = (UINT64_C(1) << MASTER_DMA1) | (UINT64_C(1) << MASTER_LTDC);
+    p_wins[0].access = OS_MEMORY_ACCESS_RW;
+    p_wins[0].cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+    p_wins[0].cache_line_bytes = CACHE_LINE;
+
+    p_wins[1].name = "SDRAM_BULK";
+    p_wins[1].cpu_base = (uintptr_t)s_bulk_ram;
+    p_wins[1].dma_base = (uintptr_t)s_bulk_ram + (uintptr_t)0x30000000u;
+    p_wins[1].size = sizeof(s_bulk_ram);
+    p_wins[1].master_mask = (UINT64_C(1) << MASTER_DMA1) | (UINT64_C(1) << MASTER_LTDC);
+    p_wins[1].access = OS_MEMORY_ACCESS_RW;
+    p_wins[1].cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+    p_wins[1].cache_line_bytes = CACHE_LINE;
+
+    p_wins[2].name = "DED_SRAM";
+    p_wins[2].cpu_base = (uintptr_t)s_ded_ram;
+    p_wins[2].dma_base = (uintptr_t)s_ded_ram;
+    p_wins[2].size = sizeof(s_ded_ram);
+    p_wins[2].master_mask = (UINT64_C(1) << MASTER_BDMA);
+    p_wins[2].access = OS_MEMORY_ACCESS_RW;
+    p_wins[2].cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+    p_wins[2].cache_line_bytes = CACHE_LINE;
+
+    p_wins[3].name = "WT_RAM";
+    p_wins[3].cpu_base = (uintptr_t)s_wt_ram;
+    p_wins[3].dma_base = (uintptr_t)s_wt_ram;
+    p_wins[3].size = sizeof(s_wt_ram);
+    p_wins[3].master_mask = (UINT64_C(1) << MASTER_LTDC);
+    p_wins[3].access = OS_MEMORY_ACCESS_RW;
+    p_wins[3].cache_policy = OS_CACHE_POLICY_WRITE_THROUGH;
+    p_wins[3].cache_line_bytes = CACHE_LINE;
+
+    p_wins[4].name = "NC_RAM";
+    p_wins[4].cpu_base = (uintptr_t)s_nc_ram;
+    p_wins[4].dma_base = (uintptr_t)s_nc_ram;
+    p_wins[4].size = sizeof(s_nc_ram);
+    p_wins[4].master_mask = (UINT64_C(1) << MASTER_LTDC);
+    p_wins[4].access = OS_MEMORY_ACCESS_RW;
+    p_wins[4].cache_policy = OS_CACHE_POLICY_NONE;
+    p_wins[4].cache_line_bytes = 0u;
+
+    p_wins[5].name = "RO_FLASH";
+    p_wins[5].cpu_base = (uintptr_t)s_ro_flash;
+    p_wins[5].dma_base = (uintptr_t)s_ro_flash;
+    p_wins[5].size = sizeof(s_ro_flash);
+    p_wins[5].master_mask = (UINT64_C(1) << MASTER_LTDC);
+    p_wins[5].access = OS_MEMORY_ACCESS_READ | OS_MEMORY_ACCESS_EXECUTE;
+    p_wins[5].cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+    p_wins[5].cache_line_bytes = CACHE_LINE;
+
+    p_heaps[0].name = "AXI_FAST";
+    p_heaps[0].cpu_base = (uintptr_t)s_fast_ram;
+    p_heaps[0].dma_base = (uintptr_t)s_fast_ram;
+    p_heaps[0].size = sizeof(s_fast_ram);
+    p_heaps[0].master_mask = p_wins[0].master_mask;
+    p_heaps[0].preference = (uint8_t)OS_DMA_HEAP_ONCHIP_FAST;
+
+    p_heaps[1].name = "SDRAM_BULK";
+    p_heaps[1].cpu_base = (uintptr_t)s_bulk_ram;
+    p_heaps[1].dma_base = p_wins[1].dma_base;
+    p_heaps[1].size = sizeof(s_bulk_ram);
+    p_heaps[1].master_mask = p_wins[1].master_mask;
+    p_heaps[1].preference = (uint8_t)OS_DMA_HEAP_EXTERNAL_BULK;
+
+    p_heaps[2].name = "DED_SRAM";
+    p_heaps[2].cpu_base = (uintptr_t)s_ded_ram;
+    p_heaps[2].dma_base = (uintptr_t)s_ded_ram;
+    p_heaps[2].size = sizeof(s_ded_ram);
+    p_heaps[2].master_mask = p_wins[2].master_mask;
+    p_heaps[2].preference = (uint8_t)OS_DMA_HEAP_ONCHIP_DEDICATED;
+
+    p_topo.windows = p_wins;
+    p_topo.window_count = 6u;
+    p_topo.cache_ops = &g_sim_cache_ops;
+    p_topo.heaps = p_heaps;
+    p_topo.heap_count = 3u;
+    TEST_CHECK(os_dma_set_memory_topology(&p_topo).code == OS_OK);
+
+    /* FAST prefers tier 0 (AXI_FAST); LARGE prefers tier 1 (SDRAM_BULK)! */
+    TEST_CHECK(os_dma_alloc(MASTER_LTDC, OS_DMA_ALLOC_FAST, 256u, 64u, &p1, &bus).code == OS_OK);
+    TEST_CHECK(p1 >= s_fast_ram && p1 < s_fast_ram + sizeof(s_fast_ram));
+    TEST_CHECK(((uintptr_t)p1 % 64u) == 0u);
+    TEST_CHECK(bus == (uintptr_t)p1);
+
+    TEST_CHECK(os_dma_alloc(MASTER_LTDC, OS_DMA_ALLOC_LARGE, 256u, 64u, &p2, &bus).code == OS_OK);
+    TEST_CHECK(p2 >= s_bulk_ram && p2 < s_bulk_ram + sizeof(s_bulk_ram));
+    TEST_CHECK(((uintptr_t)p2 % 64u) == 0u);
+    TEST_CHECK(bus == (uintptr_t)p2 + (uintptr_t)0x30000000u);
+
+    /* OS_DMA_MASTER_CPU (0u): skips master_mask filter, still obeys LARGE -> EXTERNAL_BULK */
+    TEST_CHECK(os_dma_alloc(OS_DMA_MASTER_CPU, OS_DMA_ALLOC_LARGE, 256u, 32u, &p3, &bus).code == OS_OK);
+    TEST_CHECK(p3 >= s_bulk_ram && p3 < s_bulk_ram + sizeof(s_bulk_ram));
+    TEST_CHECK(os_dma_free(p3).code == OS_OK);
+    TEST_CHECK(os_dma_free(p2).code == OS_OK);
+    TEST_CHECK(os_dma_free(p1).code == OS_OK);
+
+    /* LARGE falls back seamlessly to ONCHIP_FAST when EXTERNAL_BULK is unregistered */
+    TEST_CHECK(os_dma_unregister_heap("SDRAM_BULK").code == OS_OK);
+    TEST_CHECK(os_dma_alloc(MASTER_LTDC, OS_DMA_ALLOC_LARGE, 256u, 64u, &p1, &bus).code == OS_OK);
+    TEST_CHECK(p1 >= s_fast_ram && p1 < s_fast_ram + sizeof(s_fast_ram));
+    TEST_CHECK(os_dma_free(p1).code == OS_OK);
+
+    /* os_dma_resolve_range checks */
+    TEST_CHECK(os_dma_resolve_range(MASTER_LTDC, (uintptr_t)s_bulk_ram + 64u, 128u,
+                                    OS_MEMORY_ACCESS_READ, &bus).code == OS_OK);
+    TEST_CHECK(bus == (uintptr_t)s_bulk_ram + 64u + (uintptr_t)0x30000000u);
+    TEST_CHECK(os_dma_resolve_range(MASTER_LTDC, (uintptr_t)s_ded_ram, 64u,
+                                    OS_MEMORY_ACCESS_READ, &bus).code == OS_DMA_UNREACHABLE);
+    TEST_CHECK(os_dma_resolve_range(OS_DMA_MASTER_CPU, (uintptr_t)s_ded_ram, 64u,
+                                    OS_MEMORY_ACCESS_RW, &bus).code == OS_OK);
+    TEST_CHECK(os_dma_resolve_range(MASTER_LTDC, (uintptr_t)s_ro_flash, 64u,
+                                    OS_MEMORY_ACCESS_READ, &bus).code == OS_OK);
+    TEST_CHECK(os_dma_resolve_range(MASTER_LTDC, (uintptr_t)s_ro_flash, 64u,
+                                    OS_MEMORY_ACCESS_WRITE, &bus).code == OS_PERMISSION_DENIED);
+    TEST_CHECK(os_dma_resolve_range(64u, (uintptr_t)s_fast_ram, 64u,
+                                    OS_MEMORY_ACCESS_READ, &bus).code == OS_INVALID_ARGUMENT);
+    TEST_CHECK(os_dma_resolve_range(MASTER_LTDC, (uintptr_t)s_fast_ram, 0u,
+                                    OS_MEMORY_ACCESS_READ, &bus).code == OS_INVALID_ARGUMENT);
+
+    /* os_dma_sync_range checks (including Reviewer Reminder #1!) */
+    g_clean_calls = 0u;
+    g_invalidate_calls = 0u;
+    g_clean_invalidate_calls = 0u;
+
+    /* Invalid args */
+    TEST_CHECK(os_dma_sync_range((uintptr_t)s_fast_ram, 0u, OS_DMA_SYNC_CLEAN).code == OS_INVALID_ARGUMENT);
+    TEST_CHECK(os_dma_sync_range((uintptr_t)s_fast_ram, 32u, (os_dma_sync_op)99u).code == OS_INVALID_ARGUMENT);
+
+    /* Instant no-ops: NON_CACHEABLE, WRITE_THROUGH clean, RO Flash clean */
+    TEST_CHECK(os_dma_sync_range((uintptr_t)s_nc_ram + 3u, 17u, OS_DMA_SYNC_CLEAN).code == OS_OK);
+    TEST_CHECK(os_dma_sync_range((uintptr_t)s_nc_ram + 3u, 17u, OS_DMA_SYNC_INVALIDATE).code == OS_OK);
+    TEST_CHECK(os_dma_sync_range((uintptr_t)s_wt_ram + 5u, 11u, OS_DMA_SYNC_CLEAN).code == OS_OK);
+    TEST_CHECK(os_dma_sync_range((uintptr_t)s_ro_flash + 5u, 11u, OS_DMA_SYNC_CLEAN).code == OS_OK);
+    TEST_CHECK(g_clean_calls == 0u && g_invalidate_calls == 0u && g_clean_invalidate_calls == 0u);
+
+    /* Reminder #1: raw OS_DMA_SYNC_INVALIDATE MUST reject unaligned addr or len! */
+    TEST_CHECK(os_dma_sync_range((uintptr_t)s_fast_ram + 4u, 32u, OS_DMA_SYNC_INVALIDATE).code == OS_ALIGNMENT_ERROR);
+    TEST_CHECK(os_dma_sync_range((uintptr_t)s_fast_ram, 48u, OS_DMA_SYNC_INVALIDATE).code == OS_ALIGNMENT_ERROR);
+    TEST_CHECK(os_dma_sync_range((uintptr_t)s_wt_ram + 4u, 32u, OS_DMA_SYNC_INVALIDATE).code == OS_ALIGNMENT_ERROR);
+    TEST_CHECK(g_invalidate_calls == 0u);
+
+    /* Aligned INVALIDATE succeeds */
+    TEST_CHECK(os_dma_sync_range((uintptr_t)s_fast_ram + 32u, 64u, OS_DMA_SYNC_INVALIDATE).code == OS_OK);
+    TEST_CHECK(g_invalidate_calls == 1u);
+
+    /* Unaligned CLEAN and CLEAN_INVALIDATE round outward safely */
+    TEST_CHECK(os_dma_sync_range((uintptr_t)s_fast_ram + 5u, 20u, OS_DMA_SYNC_CLEAN).code == OS_OK);
+    TEST_CHECK(g_clean_calls == 1u);
+    TEST_CHECK(os_dma_sync_range((uintptr_t)s_fast_ram + 5u, 20u, OS_DMA_SYNC_CLEAN_INVALIDATE).code == OS_OK);
+    TEST_CHECK(g_clean_invalidate_calls == 1u);
+
+    /* CLEAN_INVALIDATE on WRITE_THROUGH invokes invalidate (rounded outward) */
+    g_invalidate_calls = 0u;
+    TEST_CHECK(os_dma_sync_range((uintptr_t)s_wt_ram + 5u, 20u, OS_DMA_SYNC_CLEAN_INVALIDATE).code == OS_OK);
+    TEST_CHECK(g_invalidate_calls == 1u);
   }
 
   os_dma_reset();

@@ -1,4 +1,4 @@
-# Build CSConfig host binaries and in-tree CMake package configs directly inside ${CMAKE_BINARY_DIR}/tools.
+# Build CSConfig host binaries directly inside ${CMAKE_BINARY_DIR}/tools.
 
 function(csconfig_ensure_host)
   find_program(_dotnet dotnet REQUIRED)
@@ -27,7 +27,6 @@ function(csconfig_ensure_host)
     "${_csconfig_root}/Hosts/NuttX/*.csproj"
     "${_csconfig_root}/Convert/ApplicationMenus.cs"
     "${_csconfig_root}/Convert/SidecarSourceMap.cs"
-    "${_csconfig_root}/ProjectInit/Project.cmake.in"
     "${_csconfig_root}/Wpf/*.cs"
     "${_csconfig_root}/Wpf/*.csproj"
     "${_csconfig_root}/Wpf/*.xaml")
@@ -179,95 +178,4 @@ function(csconfig_ensure_host)
   set(CSCONFIG_WPF_EXE "${_wpf_exe}" PARENT_SCOPE)
   set(CSCONFIG_WPF_DLL "${_wpf_bin}/CSConfig.Wpf.dll" PARENT_SCOPE)
   set(CSCONFIG_NUTTX_DLL "${_nuttx_dll}" PARENT_SCOPE)
-endfunction()
-
-function(csconfig_ensure_in_tree_packages _repo_root)
-  get_filename_component(_repo_abs "${_repo_root}" REALPATH)
-
-  file(GLOB _pkg_inputs CONFIGURE_DEPENDS
-    "${_repo_abs}/nuttx/tools/ModuleSdk/CMakeLists.txt"
-    "${_repo_abs}/nuttx/tools/ModuleSdk/*.cmake"
-    "${_repo_abs}/nuttx/tools/ModuleSdk/*.in"
-    "${_repo_abs}/modules/ST/soc/stm32/h7/CMakeLists.txt"
-    "${_repo_abs}/modules/ST/soc/stm32/h7/module.json"
-    "${_repo_abs}/modules/ST/soc/stm32/h7/cmake/*.in"
-    "${_repo_abs}/modules/Winbond/devices/w25qxx/CMakeLists.txt"
-    "${_repo_abs}/modules/Winbond/devices/w25qxx/module.json"
-    "${_repo_abs}/modules/Winbond/devices/w25qxx/cmake/*.in"
-    "${_repo_abs}/modules/Motorcomm/devices/yt8512h/CMakeLists.txt"
-    "${_repo_abs}/modules/Motorcomm/devices/yt8512h/module.json"
-    "${_repo_abs}/modules/Motorcomm/devices/yt8512h/cmake/*.in"
-    "${_repo_abs}/modules/ICS/boards/ics-stm32h723zg/module.json"
-    "${_repo_abs}/modules/ICS/boards/ics-stm32h723zg/package/CMakeLists.txt"
-    "${_repo_abs}/modules/ICS/boards/ics-stm32h723zg/package/*.in")
-  list(SORT _pkg_inputs)
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_pkg_inputs})
-
-  set(_pkg_hash_in "InTreePkgsLocalV2\n${_repo_abs}\n${CMAKE_GENERATOR}\n")
-  foreach(_pi IN LISTS _pkg_inputs)
-    file(SHA256 "${_pi}" _pi_sha)
-    file(RELATIVE_PATH _pi_rel "${_repo_abs}" "${_pi}")
-    string(APPEND _pkg_hash_in "${_pi_rel}:${_pi_sha}\n")
-  endforeach()
-  string(SHA256 _pkg_sha "${_pkg_hash_in}")
-
-  set(_pkg_dir "${CMAKE_BINARY_DIR}/tools/packages")
-  set(_pkg_stamp "${_pkg_dir}/stamp.ok")
-
-  set(_saved_pkg_sha "")
-  if(EXISTS "${_pkg_stamp}")
-    file(READ "${_pkg_stamp}" _saved_pkg_sha)
-    string(STRIP "${_saved_pkg_sha}" _saved_pkg_sha)
-  endif()
-
-  if(NOT _saved_pkg_sha STREQUAL _pkg_sha)
-    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/tools")
-    file(LOCK "${CMAKE_BINARY_DIR}/tools/.in-tree-pkgs.lock" GUARD FUNCTION TIMEOUT 180)
-    set(_saved_pkg_sha "")
-    if(EXISTS "${_pkg_stamp}")
-      file(READ "${_pkg_stamp}" _saved_pkg_sha)
-      string(STRIP "${_saved_pkg_sha}" _saved_pkg_sha)
-    endif()
-    if(NOT _saved_pkg_sha STREQUAL _pkg_sha)
-      if(EXISTS "${_pkg_dir}")
-        file(REMOVE_RECURSE "${_pkg_dir}")
-      endif()
-      execute_process(
-        COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}"
-                -S "${_repo_abs}/nuttx/tools/ModuleSdk"
-                -B "${_pkg_dir}/sdk" -Wno-dev
-        OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
-      execute_process(
-        COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}"
-                -S "${_repo_abs}/modules/ST/soc/stm32/h7"
-                -B "${_pkg_dir}/soc"
-                "-DNuttxSDK_DIR:PATH=${_pkg_dir}/sdk" -Wno-dev
-        OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
-      execute_process(
-        COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}"
-                -S "${_repo_abs}/modules/Winbond/devices/w25qxx"
-                -B "${_pkg_dir}/w25qxx"
-                "-DNuttxSDK_DIR:PATH=${_pkg_dir}/sdk" -Wno-dev
-        OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
-      execute_process(
-        COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}"
-                -S "${_repo_abs}/modules/Motorcomm/devices/yt8512h"
-                -B "${_pkg_dir}/yt8512h"
-                "-DNuttxSDK_DIR:PATH=${_pkg_dir}/sdk" -Wno-dev
-        OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
-      execute_process(
-        COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}"
-                -S "${_repo_abs}/modules/ICS/boards/ics-stm32h723zg/package"
-                -B "${_pkg_dir}/board"
-                "-DNuttxSDK_DIR:PATH=${_pkg_dir}/sdk" -Wno-dev
-        OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
-      file(WRITE "${_pkg_stamp}" "${_pkg_sha}\n")
-    endif()
-  endif()
-
-  set(CSCONFIG_INTREE_SDK_DIR "${_pkg_dir}/sdk" PARENT_SCOPE)
-  set(CSCONFIG_INTREE_SOC_DIR "${_pkg_dir}/soc" PARENT_SCOPE)
-  set(CSCONFIG_INTREE_W25QXX_DIR "${_pkg_dir}/w25qxx" PARENT_SCOPE)
-  set(CSCONFIG_INTREE_YT8512H_DIR "${_pkg_dir}/yt8512h" PARENT_SCOPE)
-  set(CSCONFIG_INTREE_BOARD_DIR "${_pkg_dir}/board" PARENT_SCOPE)
 endfunction()

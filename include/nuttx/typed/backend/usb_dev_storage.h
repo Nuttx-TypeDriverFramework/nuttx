@@ -81,12 +81,12 @@ struct os_usb_dev_port
   uint32_t ep0_out_received;
   os_usb_function *ep0_out_fn;
 
-  /* Dynamic UTF-16LE serial string descriptor override (2 + 32*2 = 66B) */
+  /* Dynamic UTF-16LE serial string descriptor override */
   _Alignas(4) uint8_t serial_desc[2u + OS_USB_DEV_MAX_SERIAL_LEN * 2u];
   uint8_t serial_desc_len;
 
   /* Private kernel synchronization primitives (spinlock, mutex, semaphores, lists) */
-  _Alignas(uintptr_t) uintptr_t sync_storage[64];
+  _Alignas(uint64_t) uint64_t sync_storage[32];
 };
 
 typedef struct os_usb_dev_instance

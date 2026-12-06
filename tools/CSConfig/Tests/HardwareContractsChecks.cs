@@ -143,7 +143,6 @@ static void TestBoardDefinitionAndDerivedImmutability(MetadataReference hardware
         "GoodDerivedBoard must inherit Firmware from MainBoard.");
     Assert(ReferenceEquals(derived.Clock, main.Clock) || derived.Clock.SystemClockHz == main.Clock.SystemClockHz,
         "GoodDerivedBoard must inherit Clock from MainBoard.");
-    Assert(derived.Firmware.Baseline == "configs/sample/baseline", "FirmwareDecl.Baseline mismatch.");
     Assert(derived.Firmware.Dtb.Source is { Member: "get_Firmware" } || derived.Firmware.Dtb.Source is not null,
         "DtbPartition.Flash must capture SourceRef.");
     Assert(derived.Device("serial0").Name == "serial0", "Base.Device lookup via DerivedBoard failed.");
@@ -498,8 +497,7 @@ sealed class SampleMainBoard : BoardDefinition
     private static readonly IDeviceNode[] MainDevices = [new StubDeviceNode("serial0")];
     private static readonly FirmwareDecl SharedFirmware = new()
     {
-        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        Baseline = "configs/sample/baseline"
+        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024)
     };
 
     public override IChip Chip => SharedChip;

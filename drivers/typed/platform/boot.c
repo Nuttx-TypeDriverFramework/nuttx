@@ -7,54 +7,13 @@
 #if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
 #  include <nuttx/typed/dma.h>
 #endif
-#ifdef CONFIG_OS_BLOCK
-#  include <nuttx/typed/backend/block.h>
-#endif
-#ifdef CONFIG_OS_SDMMC
-#  include <nuttx/typed/backend/sdmmc.h>
-#endif
-#ifdef CONFIG_OS_MTD
-#  include <nuttx/typed/backend/mtd.h>
-#endif
-#ifdef CONFIG_OS_SPI
-#  include <nuttx/typed/backend/spi.h>
-#endif
-#ifdef CONFIG_OS_I2C
-#  include <nuttx/typed/backend/i2c.h>
-#endif
-#ifdef CONFIG_OS_UART
-#  include <nuttx/typed/backend/uart.h>
-#endif
-#ifdef CONFIG_OS_GPIO
-#  include <nuttx/typed/backend/gpio.h>
-#endif
-#ifdef CONFIG_OS_PWM
-#  include <nuttx/typed/backend/pwm.h>
-#endif
-#ifdef CONFIG_OS_ADC
-#  include <nuttx/typed/backend/adc.h>
-#endif
-#ifdef CONFIG_OS_ADC_STREAM
-#  include <nuttx/typed/backend/adc_stream.h>
-#endif
-#ifdef CONFIG_OS_CAN
-#  include <nuttx/typed/backend/can.h>
-#endif
-#ifdef CONFIG_OS_ETH
-#  include <nuttx/typed/backend/eth.h>
-#endif
-#if defined(CONFIG_OS_USB_DEV) || defined(CONFIG_OS_USB_SERIAL) || \
-    defined(CONFIG_OS_USB_BULK) || defined(CONFIG_OS_USB_MSC) || \
-    defined(CONFIG_OS_USB_NET)
-#  include <nuttx/typed/backend/usb_dev.h>
-#endif
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
 #ifdef __NuttX__
 #  include <assert.h>
 #  include <nuttx/board.h>
-#  include <nuttx/kmalloc.h>
 #  include <syslog.h>
 #  ifdef CONFIG_DEV_CONSOLE
 #    include <nuttx/typed/console.h>
@@ -63,30 +22,6 @@
 #    include <errno.h>
 #    include <nuttx/fs/fs.h>
 #  endif
-#else
-#  include <stdlib.h>
-#endif
-
-#ifdef __NuttX__
-static inline void *boot_meta_zalloc(size_t bytes)
-{
-  return kmm_zalloc(bytes);
-}
-
-static inline void boot_meta_free(void *ptr)
-{
-  kmm_free(ptr);
-}
-#else
-static inline void *boot_meta_zalloc(size_t bytes)
-{
-  return calloc(1u, bytes);
-}
-
-static inline void boot_meta_free(void *ptr)
-{
-  free(ptr);
-}
 #endif
 
 typedef struct dev_dma_binding
@@ -133,7 +68,6 @@ static os_platform_boot_desc g_active_boot_copy;
 static const os_platform_boot_desc *g_active_boot_desc;
 static os_dtb_decoded_meta g_active_meta;
 static char g_last_boot_error[160];
-static char g_boot_err_scratch[160];
 static dev_dma_binding *g_dma_bindings;
 static uint32_t g_dma_binding_cap;
 
@@ -215,25 +149,43 @@ const os_memory_window *os_platform_memory_windows(uint32_t *out_count)
   return g_active_boot_desc != NULL ? g_active_boot_desc->memory_windows : NULL;
 }
 
-static void record_boot_error(const char *msg)
+static void record_boot_errorf(const char *fmt, ...)
 {
-  if (msg != NULL && msg[0] != '\0')
+  va_list ap;
+
+  if (fmt == NULL || fmt[0] == '\0')
     {
-      snprintf(g_last_boot_error, sizeof(g_last_boot_error), "%s", msg);
-#ifdef __NuttX__
-      syslog(LOG_ERR, "typed boot error: %s\n", g_last_boot_error);
-#endif
+      return;
     }
+
+  va_start(ap, fmt);
+  vsnprintf(g_last_boot_error, sizeof(g_last_boot_error), fmt, ap);
+  va_end(ap);
+#ifdef __NuttX__
+  syslog(LOG_ERR, "typed boot error: %s\n", g_last_boot_error);
+#endif
 }
 
-static bool is_session_parked_family(os_family_kind family)
+static bool is_session_parked_family(const os_family_entry *families,
+                                     uint32_t family_count,
+                                     os_family_kind family)
 {
-  return family == OS_FAMILY_UART ||
-         family == OS_FAMILY_SPI ||
-         family == OS_FAMILY_I2C ||
-         family == OS_FAMILY_BLOCK ||
-         family == OS_FAMILY_USB_DEV ||
-         family == OS_FAMILY_CAN;
+  uint32_t i;
+
+  if (families == NULL)
+    {
+      return false;
+    }
+
+  for (i = 0u; i < family_count; i++)
+    {
+      if (families[i].family == family)
+        {
+          return (families[i].flags & OS_FAMILY_FLAG_SESSION_PARKED) != 0u;
+        }
+    }
+
+  return false;
 }
 
 void os_platform_note_boot_flags(uint32_t flags)
@@ -621,9 +573,9 @@ void os_device_pin_release(const os_device_desc *dev)
     }
 }
 
-os_result os_device_irq_attach(const os_device_desc *dev,
-                               uint32_t index,
-                               os_irq_listener *listener)
+static os_result find_irq_resource(const os_device_desc *dev,
+                                   uint32_t index,
+                                   const os_resource **out_res)
 {
   uint32_t seen = 0u;
   uint32_t i;
@@ -644,19 +596,64 @@ os_result os_device_irq_attach(const os_device_desc *dev,
         {
           if (seen == index)
             {
-              const os_irq_provider *ip =
-                OS_CONTAINER_OF(r->provider, const os_irq_provider, base);
-              if (ip->attach == NULL)
-                {
-                  return os_plat_res(OS_UNSUPPORTED);
-                }
-              return ip->attach(ip, r->config, listener);
+              *out_res = r;
+              return OS_RESULT_OK;
             }
           seen++;
         }
     }
 
   return os_plat_res(OS_NOT_FOUND);
+}
+
+os_result os_device_irq_attach(const os_device_desc *dev,
+                               uint32_t index,
+                               os_irq_listener *listener)
+{
+  const os_resource *r = NULL;
+  const os_irq_provider *ip;
+  os_result res;
+
+  if (listener == NULL || listener->on_irq == NULL)
+    {
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+
+  res = find_irq_resource(dev, index, &r);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  ip = OS_CONTAINER_OF(r->provider, const os_irq_provider, base);
+  if (ip->attach == NULL)
+    {
+      return os_plat_res(OS_UNSUPPORTED);
+    }
+  return ip->attach(ip, r->config, listener);
+}
+
+os_result os_device_irq_detach(const os_device_desc *dev, uint32_t index)
+{
+  const os_resource *r = NULL;
+  const os_irq_provider *ip;
+  os_result res = find_irq_resource(dev, index, &r);
+
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  ip = OS_CONTAINER_OF(r->provider, const os_irq_provider, base);
+  if (ip->disable != NULL)
+    {
+      (void)ip->disable(ip, r->config);
+    }
+  if (ip->attach == NULL)
+    {
+      return os_plat_res(OS_UNSUPPORTED);
+    }
+  return ip->attach(ip, r->config, NULL);
 }
 
 os_result os_device_irq_enable(const os_device_desc *dev)
@@ -929,7 +926,8 @@ os_result os_device_dma_token(const os_device_desc *dev,
   return os_plat_res(OS_NOT_FOUND);
 }
 
-static void probe_one_device(os_device_desc *dev)
+static void probe_one_device(const os_platform_boot_desc *boot_desc,
+                             os_device_desc *dev)
 {
   os_result res;
 
@@ -981,7 +979,9 @@ static void probe_one_device(os_device_desc *dev)
    * cross-device DMA stream conflicts in untrusted DTBs are guaranteed to fail
    * probe, and are parked once all probe stages complete.
    */
-  if (is_session_parked_family(dev->family))
+  if (is_session_parked_family(boot_desc->families,
+                               boot_desc->family_count,
+                               dev->family))
     {
       bool keep_console_clock = false;
       irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
@@ -1048,7 +1048,7 @@ static void run_probe_stage(const os_platform_boot_desc *boot_desc,
                 }
             }
 
-          probe_one_device(dev);
+          probe_one_device(boot_desc, dev);
           progressed = true;
         }
     }
@@ -1078,7 +1078,9 @@ static void park_session_dma_reservations(const os_platform_boot_desc *boot_desc
     {
       const os_device_desc *dev = &boot_desc->devices[i];
       if (dev->state == OS_DEVICE_STATE_READY &&
-          is_session_parked_family(dev->family))
+          is_session_parked_family(boot_desc->families,
+                                   boot_desc->family_count,
+                                   dev->family))
         {
           os_device_dma_release(dev);
         }
@@ -1123,70 +1125,53 @@ static void force_release_device_dma_bindings(const os_device_desc *dev)
     }
 }
 
-/* [EXP-14] Tear down active family sessions (block VFS nodes BEFORE SDMMC HC
- * backends) and release all READY devices' claimed IRQs, DMAs, pins, and
- * non-parked clocks in reverse probe order before clearing g_dma_bindings or
- * overwriting static device/resource/config pools.
+/* [EXP-14] Tear down active family sessions in reverse init order (child
+ * families before parent bus/controller families) and release all READY
+ * devices' claimed IRQs, DMAs, pins, and non-parked clocks in reverse probe
+ * order before clearing g_dma_bindings or overwriting static pools.
  */
-static void teardown_active_boot_resources(bool reset_dma_heaps)
+static void teardown_active_boot_resources(
+    bool reset_dma_heaps,
+    const os_platform_boot_desc *fallback_desc)
 {
   os_device_desc *active_devs = NULL;
   uint32_t active_count = 0u;
+  const os_family_entry *active_fams = NULL;
+  uint32_t active_fam_count = 0u;
+  const os_family_entry *reset_fams = NULL;
+  uint32_t reset_fam_count = 0u;
   irqstate_t irq;
 
   os_platform_release_console_boot_clock();
 
-#ifdef CONFIG_OS_USB_NET
-  os_usb_net_family_reset();
-#endif
-#ifdef CONFIG_OS_ETH
-  os_eth_family_reset();
-#endif
-#ifdef CONFIG_OS_USB_MSC
-  os_usb_msc_family_reset();
-#endif
-#ifdef CONFIG_OS_USB_BULK
-  os_usb_bulk_family_reset();
-#endif
-#ifdef CONFIG_OS_USB_SERIAL
-  os_usb_serial_family_reset();
-#endif
-#ifdef CONFIG_OS_USB_DEV
-  os_usb_dev_family_reset();
-#endif
-#ifdef CONFIG_OS_BLOCK
-  os_block_family_reset();
-#endif
-#ifdef CONFIG_OS_SDMMC
-  os_sdmmc_reset_all();
-#endif
-#ifdef CONFIG_OS_MTD
-  os_mtd_family_reset();
-#endif
-#ifdef CONFIG_OS_SPI
-  os_spi_family_reset();
-#endif
-#ifdef CONFIG_OS_I2C
-  os_i2c_family_reset();
-#endif
-#ifdef CONFIG_OS_UART
-  os_uart_family_reset();
-#endif
-#ifdef CONFIG_OS_GPIO
-  os_gpio_family_reset();
-#endif
-#ifdef CONFIG_OS_PWM
-  os_pwm_family_reset();
-#endif
-#ifdef CONFIG_OS_ADC
-  os_adc_family_reset();
-#endif
-#ifdef CONFIG_OS_ADC_STREAM
-  os_adc_stream_family_reset();
-#endif
-#ifdef CONFIG_OS_CAN
-  os_can_family_reset();
-#endif
+  irq = spin_lock_irqsave(&g_boot_lock);
+  if (g_has_active_boot)
+    {
+      active_fams = g_active_boot_copy.families;
+      active_fam_count = g_active_boot_copy.family_count;
+      reset_fams = active_fams;
+      reset_fam_count = active_fam_count;
+    }
+  else if (fallback_desc != NULL)
+    {
+      reset_fams = fallback_desc->families;
+      reset_fam_count = fallback_desc->family_count;
+    }
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+
+  if (reset_fams != NULL)
+    {
+      uint32_t f = reset_fam_count;
+
+      while (f > 0u)
+        {
+          f--;
+          if (reset_fams[f].reset != NULL)
+            {
+              reset_fams[f].reset();
+            }
+        }
+    }
 
   irq = spin_lock_irqsave(&g_boot_lock);
   if (g_has_active_boot && g_active_boot_copy.devices != NULL)
@@ -1211,7 +1196,9 @@ static void teardown_active_boot_resources(bool reset_dma_heaps)
       dev = &active_devs[active_count];
       if (dev->state == OS_DEVICE_STATE_READY)
         {
-          bool parked = is_session_parked_family(dev->family);
+          bool parked = is_session_parked_family(active_fams,
+                                                 active_fam_count,
+                                                 dev->family);
 
           if (!parked)
             {
@@ -1239,7 +1226,7 @@ static void teardown_active_boot_resources(bool reset_dma_heaps)
 
     if (old_bindings != NULL)
       {
-        boot_meta_free(old_bindings);
+        os_typed_free(old_bindings);
       }
   }
 #if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
@@ -1270,7 +1257,7 @@ void os_platform_reset(void)
   g_boot_running = true;
   spin_unlock_irqrestore(&g_boot_lock, irq);
 
-  teardown_active_boot_resources(true);
+  teardown_active_boot_resources(true, NULL);
 
   irq = spin_lock_irqsave(&g_boot_lock);
   g_boot_running = false;
@@ -1338,7 +1325,6 @@ static os_result boot_from_blob(const uint8_t *blob,
   bool did_teardown = false;
   os_result res;
   os_dtb_decoded_meta meta;
-  char *err_msg = g_boot_err_scratch;
   uint32_t dma_total = 0u;
   uint32_t s;
   uint32_t i;
@@ -1369,20 +1355,25 @@ static os_result boot_from_blob(const uint8_t *blob,
 
   if (had_active_boot || force_teardown)
     {
-      teardown_active_boot_resources(mem_sync_fn != NULL);
+      teardown_active_boot_resources(mem_sync_fn != NULL, boot_desc);
       did_teardown = true;
     }
 
-  err_msg[0] = '\0';
   res = os_dtb_decode_into_pools(blob, blob_bytes, boot_desc,
-                                 &meta, err_msg, sizeof(g_boot_err_scratch));
+                                 &meta, g_last_boot_error,
+                                 sizeof(g_last_boot_error));
   if (res.code != OS_OK)
     {
       if (out_decode_failed != NULL)
         {
           *out_decode_failed = true;
         }
-      record_boot_error(err_msg);
+#ifdef __NuttX__
+      if (g_last_boot_error[0] != '\0')
+        {
+          syslog(LOG_ERR, "typed boot error: %s\n", g_last_boot_error);
+        }
+#endif
       goto out;
     }
 
@@ -1412,10 +1403,8 @@ static os_result boot_from_blob(const uint8_t *blob,
             {
               *out_decode_failed = true;
             }
-          snprintf(err_msg, sizeof(g_boot_err_scratch),
-                   "platform memory window sync failed (code=%u)",
-                   (unsigned int)res.code);
-          record_boot_error(err_msg);
+          record_boot_errorf("platform memory window sync failed (code=%u)",
+                             (unsigned int)res.code);
           goto out;
         }
     }
@@ -1445,19 +1434,19 @@ static os_result boot_from_blob(const uint8_t *blob,
           g_has_active_boot = false;
           g_active_boot_desc = NULL;
           memset(&g_active_meta, 0, sizeof(g_active_meta));
-          record_boot_error("DMA binding table size overflow");
+          record_boot_errorf("DMA binding table size overflow");
           res = os_plat_res(OS_NO_MEMORY);
           goto out;
         }
 
-      bindings = (dev_dma_binding *)boot_meta_zalloc(
+      bindings = (dev_dma_binding *)os_typed_zalloc(
           (size_t)dma_total * sizeof(dev_dma_binding));
       if (bindings == NULL)
         {
           g_has_active_boot = false;
           g_active_boot_desc = NULL;
           memset(&g_active_meta, 0, sizeof(g_active_meta));
-          record_boot_error("out of memory allocating DMA binding table");
+          record_boot_errorf("out of memory allocating DMA binding table");
           res = os_plat_res(OS_NO_MEMORY);
           goto out;
         }
@@ -1484,10 +1473,8 @@ static os_result boot_from_blob(const uint8_t *blob,
           if (mret < 0 && mret != -EEXIST)
             {
               park_session_dma_reservations(boot_desc, meta.device_count);
-              snprintf(err_msg, sizeof(g_boot_err_scratch),
-                       "procfs auto-mount at '%s' failed (%d)",
-                       mountpoint, mret);
-              record_boot_error(err_msg);
+              record_boot_errorf("procfs auto-mount at '%s' failed (%d)",
+                                 mountpoint, mret);
               res = os_plat_res(OS_IO_ERROR);
               goto out;
             }
@@ -1507,10 +1494,8 @@ static os_result boot_from_blob(const uint8_t *blob,
       if (!ae->optional &&
           (ae->target == NULL || ae->target->state != OS_DEVICE_STATE_READY))
         {
-          snprintf(err_msg, sizeof(g_boot_err_scratch),
-                   "required alias '%s' target device failed to probe",
-                   ae->alias != NULL ? ae->alias : "<null>");
-          record_boot_error(err_msg);
+          record_boot_errorf("required alias '%s' target device failed to probe",
+                             ae->alias != NULL ? ae->alias : "<null>");
           res = os_plat_res(OS_DEPENDENCY_FAILED);
           goto out;
         }
@@ -1519,10 +1504,8 @@ static os_result boot_from_blob(const uint8_t *blob,
   if (meta.chosen_console != NULL &&
       meta.chosen_console->state != OS_DEVICE_STATE_READY)
     {
-      snprintf(err_msg, sizeof(g_boot_err_scratch),
-               "chosen.console '%s' failed to probe",
-               meta.chosen_console->name != NULL ? meta.chosen_console->name : "<null>");
-      record_boot_error(err_msg);
+      record_boot_errorf("chosen.console '%s' failed to probe",
+                         meta.chosen_console->name != NULL ? meta.chosen_console->name : "<null>");
       res = os_plat_res(OS_DEPENDENCY_FAILED);
       goto out;
     }
@@ -1594,7 +1577,7 @@ static os_result boot_partition_internal(const uint8_t *partition_blob,
 
   if (boot_desc->default_dtb == NULL || boot_desc->default_dtb_size == 0u)
     {
-      record_boot_error("embedded default DTB missing");
+      record_boot_errorf("embedded default DTB missing");
       return os_plat_res(OS_CONFIG_CONFLICT);
     }
 
@@ -1622,7 +1605,6 @@ os_result os_platform_boot_late(const uint8_t *partition_blob,
   os_platform_console_handoff_fn console_fn;
   os_platform_early_retire_fn retire_fn;
   os_platform_board_late_fn board_fn;
-  char err_msg[80];
   bool cold_mem_inited = false;
   irqstate_t irq;
   os_result res;
@@ -1656,10 +1638,8 @@ os_result os_platform_boot_late(const uint8_t *partition_blob,
       res = mem_init_fn(boot_desc);
       if (res.code != OS_OK)
         {
-          snprintf(err_msg, sizeof(err_msg),
-                   "memory/MPU verification failed (code=%u domain=%u)",
-                   (unsigned int)res.code, (unsigned int)res.domain);
-          record_boot_error(err_msg);
+          record_boot_errorf("memory/MPU verification failed (code=%u domain=%u)",
+                             (unsigned int)res.code, (unsigned int)res.domain);
           os_platform_release_console_boot_clock();
           return res;
         }
@@ -1690,10 +1670,8 @@ os_result os_platform_boot_late(const uint8_t *partition_blob,
       res = console_fn();
       if (res.code != OS_OK)
         {
-          snprintf(err_msg, sizeof(err_msg),
-                   "console handoff failed (code=%u domain=%u)",
-                   (unsigned int)res.code, (unsigned int)res.domain);
-          record_boot_error(err_msg);
+          record_boot_errorf("console handoff failed (code=%u domain=%u)",
+                             (unsigned int)res.code, (unsigned int)res.domain);
           os_platform_release_console_boot_clock();
           return res;
         }
@@ -1748,10 +1726,18 @@ os_result os_platform_boot_late(const uint8_t *partition_blob,
     }
 #endif
 
-#if defined(__NuttX__) && defined(CONFIG_OS_BLOCK) && \
-    defined(CONFIG_OS_BLOCK_AUTOMOUNT) && !defined(CONFIG_DISABLE_MOUNTPOINT)
-  os_block_automount_boot();
-#endif
+  if (boot_desc->families != NULL)
+    {
+      uint32_t i;
+
+      for (i = 0u; i < boot_desc->family_count; i++)
+        {
+          if (boot_desc->families[i].post_boot != NULL)
+            {
+              boot_desc->families[i].post_boot();
+            }
+        }
+    }
 
   irq = spin_lock_irqsave(&g_boot_lock);
   board_fn = g_board_late_fn;
@@ -1760,10 +1746,8 @@ os_result os_platform_boot_late(const uint8_t *partition_blob,
   res = board_fn != NULL ? board_fn() : os_board_late_hook();
   if (res.code != OS_OK)
     {
-      snprintf(err_msg, sizeof(err_msg),
-               "board late hook failed (code=%u domain=%u)",
-               (unsigned int)res.code, (unsigned int)res.domain);
-      record_boot_error(err_msg);
+      record_boot_errorf("board late hook failed (code=%u domain=%u)",
+                         (unsigned int)res.code, (unsigned int)res.domain);
       return res;
     }
 

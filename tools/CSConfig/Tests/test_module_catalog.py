@@ -9,11 +9,7 @@ import unittest
 TOOLS = Path(__file__).resolve().parents[1]
 NUTTX = TOOLS.parents[1]
 sys.path.insert(0, str(TOOLS / "ProjectInit"))
-from module_catalog import Catalog, scan_modules
-
-
-def dependency(target, package, version="1.0.0"):
-    return {"target": target, "package": package, "version": version}
+from module_catalog import Catalog, read_metadata, scan_modules
 
 
 class ModuleCatalogChecks(unittest.TestCase):
@@ -26,17 +22,21 @@ class ModuleCatalogChecks(unittest.TestCase):
         self.soc = modules / "ST/soc/stm32/h7"
         self.driver = modules / "Winbond/devices/w25qxx"
         self.phy = modules / "Motorcomm/devices/yt8512h"
-        self.feature = self.extra / "software/any/vendor/crypto"
+        self.feature_pkg = self.extra / "software/FeaturePkg"
+        self.feature = self.feature_pkg / "crypto"
         self.roots = [self.board, self.soc, self.driver, self.phy, self.extra / "software"]
         self.feature.mkdir(parents=True)
-        self.feature_data = {"formatVersion": 1, "target": "Feature::Crypto", "kind": "SERVICE",
-                             "version": "1.2.0", "sdkAbi": 1, "sourceDir": ".",
-                             "nativeTarget": "Feature::NativeCrypto", "depends": []}
+        (self.feature / "CMakeLists.txt").write_text("# test service\n", encoding="utf-8")
+        (self.feature_pkg / "csconfig-package.json").write_text(
+            json.dumps({"id": "Feature", "kind": "modules", "version": "1.2.0", "modules": ["crypto"]}) + "\n",
+            encoding="utf-8",
+        )
+        self.feature_data = {"id": "Feature.crypto", "kind": "service"}
         self.write(self.feature, self.feature_data)
 
     @staticmethod
     def write(root, data):
-        (root / "module.json").write_text(json.dumps(data), encoding="utf-8")
+        (root / "module.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
     def catalog(self, roots=None):
         manifests = [m.manifest for m in scan_modules(self.roots if roots is None else roots)]
@@ -45,11 +45,26 @@ class ModuleCatalogChecks(unittest.TestCase):
     def test_independent_directories_and_only_selected_dependencies(self):
         catalog = self.catalog()
         board, modules = catalog.resolve("ics-stm32h723zg:nsh")
-        self.assertEqual(board.key, "NuttxModule::IcsH723Board:nsh")
-        self.assertEqual([m.kind for m in modules], ["SOC", "DRIVER", "DRIVER", "BOARD"])
+        self.assertEqual(board.key, "ICS.stm32h723zg:nsh")
+        self.assertEqual([m.id for m in modules], ["ST.stm32h7", "Winbond.w25qxx", "Motorcomm.yt8512h", "ICS.stm32h723zg"])
+        self.assertEqual([m.kind for m in modules], ["soc", "driver", "driver", "board"])
+        self.assertEqual([m.cmake_target for m in modules], ["arch", "Winbond::w25qxx", "Motorcomm::yt8512h", "board"])
+        # Driver host directories are resolved by convention with zero .csproj files
+        self.assertFalse((self.driver / "host/WinbondW25qxxHost.csproj").exists())
+        self.assertFalse((self.phy / "host/MotorcommYt8512hHost.csproj").exists())
+        self.assertEqual(modules[1].paths.host_dir, (self.driver / "host").resolve())
+        self.assertEqual(modules[2].paths.host_dir, (self.phy / "host").resolve())
+        self.assertEqual(modules[1].paths.native_dir, self.driver.resolve())
+        self.assertEqual(modules[2].paths.native_dir, self.phy.resolve())
+        self.assertIsNone(modules[3].paths.native_dir)
+
+        self.assertEqual(catalog.resolve("stm32h723zg:nsh")[0].key, "ICS.stm32h723zg:nsh")
         self.assertEqual(catalog.resolve("sim:nsh")[1], [])
-        self.assertEqual([m.kind for m in catalog.resolve(board.key, ["Feature::Crypto"])[1]],
-                         ["SOC", "DRIVER", "DRIVER", "BOARD", "SERVICE"])
+        self.assertEqual(
+            [m.kind for m in catalog.resolve(board.key, ["Feature.crypto"])[1]],
+            ["soc", "driver", "driver", "board", "service"],
+        )
+
         relocated = self.extra / "relocated-board"
         shutil.copytree(self.board, relocated)
         other = self.catalog([relocated, self.soc, self.driver, self.phy])
@@ -64,35 +79,73 @@ class ModuleCatalogChecks(unittest.TestCase):
         b = self.catalog([copied, self.soc, self.driver, self.phy])
         with self.assertRaisesRegex(ValueError, "already exists"):
             self.catalog([self.board, copied])
-        with self.assertRaisesRegex(ValueError, "No matching dependency.*Stm32H7Soc"):
-            a.resolve("NuttxModule::IcsH723Board:nsh")
-        self.assertEqual(b.resolve("NuttxModule::IcsH723Board:nsh")[0].module.root, copied.resolve())
+        with self.assertRaisesRegex(ValueError, "No matching dependency.*ST\\.stm32h7"):
+            a.resolve("ICS.stm32h723zg:nsh")
+        self.assertEqual(b.resolve("ICS.stm32h723zg:nsh")[0].module.root, copied.resolve())
         self.assertEqual(a.modules[0].root, self.board.resolve())
 
     def test_equal_board_directory_names_are_only_display_aliases(self):
         other = self.extra / "other-vendor" / self.board.name
         shutil.copytree(self.board, other)
-        data = json.loads((other / "module.json").read_text())
-        self.write(other, dict(data, target="Other::Board", nativeTarget="Other::NativeBoard"))
+        data = json.loads((other / "module.json").read_text(encoding="utf-8"))
+        self.write(other, dict(data, id="Other.stm32h723zg"))
         catalog = self.catalog([self.board, self.soc, self.driver, self.phy, other])
         with self.assertRaisesRegex(ValueError, "Ambiguous board"):
             catalog.resolve("ics-stm32h723zg:nsh")
-        self.assertEqual(catalog.resolve("Other::Board:nsh")[0].module.root, other.resolve())
-        self.assertEqual(catalog.resolve("NuttxModule::IcsH723Board:nsh")[0].module.root, self.board.resolve())
-    def test_cycle_missing_version_and_package(self):
-        other = self.extra / "software/helper"
-        other.mkdir()
-        data = dict(self.feature_data, target="Feature::Helper", nativeTarget="Feature::NativeHelper",
-                    depends=[dependency("Feature::Crypto", "Crypto")])
-        self.write(other, data)
-        for dep, error in [(dependency("Feature::Helper", "Helper"), "dependency cycle"),
-                           (dependency("Feature::Absent", "Missing"), "No matching dependency"),
-                           (dependency("NuttxModule::Stm32H7Soc", "Stm32H7Soc", "3.0.0"), "No compatible"),
-                           (dependency("NuttxModule::Stm32H7Soc", "OtherPackage"), "exports")]:
+        with self.assertRaisesRegex(ValueError, "Ambiguous board"):
+            catalog.resolve("stm32h723zg:nsh")
+        self.assertEqual(catalog.resolve("Other.stm32h723zg:nsh")[0].module.root, other.resolve())
+        self.assertEqual(catalog.resolve("ICS.stm32h723zg:nsh")[0].module.root, self.board.resolve())
+
+    def test_cycle_missing_and_minimum_version(self):
+        other = self.feature_pkg / "helper"
+        other.mkdir(parents=True)
+        (other / "CMakeLists.txt").write_text("# helper\n", encoding="utf-8")
+        self.write(other, {"id": "Feature.helper", "kind": "service", "depends": ["Feature.crypto"]})
+        for dep, error in [
+            ("Feature.helper", "dependency cycle"),
+            ("Feature.absent", "No matching dependency"),
+            ("ST.stm32h7 >=3.0.0", "No compatible"),
+        ]:
             with self.subTest(dep=dep):
                 self.write(self.feature, dict(self.feature_data, depends=[dep]))
                 with self.assertRaisesRegex(ValueError, error):
-                    self.catalog().resolve("sim:nsh", ["Feature::Crypto"])
+                    self.catalog().resolve("sim:nsh", ["Feature.crypto"])
+        # Satisfied minimum version succeeds
+        self.write(self.feature, dict(self.feature_data, depends=["ST.stm32h7 >=1.0.0"]))
+        _, mods = self.catalog().resolve("sim:nsh", ["Feature.crypto"])
+        self.assertEqual([m.id for m in mods], ["ST.stm32h7", "Feature.crypto"])
+
+        # SemVer prerelease 1.0.0-alpha.1 must NOT satisfy >=1.0.0, but satisfies >=1.0.0-alpha.1
+        pre_pkg = self.extra / "software/PrePkg"
+        pre_mod = pre_pkg / "pre"
+        pre_mod.mkdir(parents=True)
+        (pre_mod / "CMakeLists.txt").write_text("# pre\n", encoding="utf-8")
+        (pre_pkg / "csconfig-package.json").write_text(
+            json.dumps({"id": "Pre", "kind": "modules", "version": "1.0.0-alpha.1", "modules": ["pre"]}) + "\n",
+            encoding="utf-8",
+        )
+        self.write(pre_mod, {"id": "Pre.pre", "kind": "service"})
+        self.write(self.feature, dict(self.feature_data, depends=["Pre.pre >=1.0.0"]))
+        with self.assertRaisesRegex(ValueError, "No compatible"):
+            self.catalog().resolve("sim:nsh", ["Feature.crypto"])
+        self.write(self.feature, dict(self.feature_data, depends=["Pre.pre >=1.0.0-alpha.1"]))
+        _, pre_mods = self.catalog().resolve("sim:nsh", ["Feature.crypto"])
+        self.assertEqual([m.id for m in pre_mods], ["Pre.pre", "Feature.crypto"])
+
+    def test_rejects_legacy_fields_in_module_json(self):
+        for bad_name, bad_payload in [
+            ("formatVersion", {"formatVersion": 2, "id": "Feature.crypto", "kind": "service"}),
+            ("version", {"id": "Feature.crypto", "kind": "service", "version": "1.0.0"}),
+            ("legacy-v1", {"formatVersion": 1, "target": "Feature::Crypto", "kind": "SERVICE", "version": "1.0.0", "sdkAbi": 1}),
+            ("uppercase-kind", {"id": "Feature.crypto", "kind": "SERVICE"}),
+            ("requires", {"id": "Feature.crypto", "kind": "service", "requires": {}}),
+            ("hostProject", {"id": "Feature.crypto", "kind": "service", "hostProject": "host/Foo.csproj"}),
+        ]:
+            with self.subTest(case=bad_name):
+                self.write(self.feature, bad_payload)
+                with self.assertRaises(ValueError):
+                    read_metadata(self.feature / "module.json")
 
 
 if __name__ == "__main__":

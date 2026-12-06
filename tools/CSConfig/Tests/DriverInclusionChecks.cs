@@ -18,7 +18,7 @@ string nuttxRoot = args.Length > 0
     ? Path.GetFullPath(args[0])
     : Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "nuttx"));
 string repoRoot = Path.GetFullPath(Path.Combine(nuttxRoot, ".."));
-string baseDefconfig = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs", "nsh", "defconfig");
+string baseBaseline = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs", "nsh.csconfig");
 var host = new NuttXHostAdapter();
 
 // 1. Promptless driver & family symbol placement check (§5.7)
@@ -54,7 +54,7 @@ foreach (var (sym, expectedSource) in new (string, string)[]
 //    OS_UART=y, STM32H7_UART=y, OS_DMA=y; OS_SPI=n, STM32H7_SPI=n, OS_MTD=n, W25QXX=n; all read-only with provenance!
 {
     var profileA = HardwareProfile.From(new UartOnlyBoard(), mainSourceFile: "devicetree/board.cs");
-    var cfgA = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profileA, defconfig: baseDefconfig);
+    var cfgA = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profileA, baseline: baseBaseline);
 
     Check(cfgA.Find("BOARD_LATE_INITIALIZE").Value == "y" && !cfgA.Find("BOARD_LATE_INITIALIZE").Editable,
         "Scenario A: BOARD_LATE_INITIALIZE must be automatically selected and locked by TYPED_DRIVER_FRAMEWORK");
@@ -107,7 +107,7 @@ foreach (var (sym, expectedSource) in new (string, string)[]
 //    OS_UART=y, STM32H7_UART=y, OS_SPI=y, STM32H7_SPI=y, OS_MTD=y, W25QXX=y, OS_DMA=n; menuconfig shows AlsoSupport[i] provenance!
 {
     var profileB = HardwareProfile.From(new UartPlusReservedSpiW25qBoard(), mainSourceFile: "devicetree/board.cs");
-    var cfgB = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profileB, defconfig: baseDefconfig);
+    var cfgB = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profileB, baseline: baseBaseline);
 
     foreach (var (sym, expectedProv) in new (string, string)[]
     {
@@ -188,7 +188,7 @@ foreach (var (sym, expectedSource) in new (string, string)[]
 //     derives STM32H7_SDMMC=y, OS_BLOCK=y, OS_SDMMC=y, and conditionally OS_DMA=y only when TransportMode.Dma is selected.
 {
     var profileDma = HardwareProfile.From(new RealSdmmcBoard(TransportMode.Dma), mainSourceFile: "devicetree/board.cs");
-    var cfgDma = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profileDma, defconfig: baseDefconfig);
+    var cfgDma = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profileDma, baseline: baseBaseline);
     foreach (string sym in new[] { "STM32H7_SDMMC", "OS_BLOCK", "OS_SDMMC", "OS_DMA" })
     {
         var node = cfgDma.Find(sym);
@@ -207,7 +207,7 @@ foreach (var (sym, expectedSource) in new (string, string)[]
         "Scenario D1 (IDMA): config.h must define CONFIG_STM32H7_SDMMC, CONFIG_OS_BLOCK, CONFIG_OS_SDMMC, and CONFIG_OS_DMA");
 
     var profilePoll = HardwareProfile.From(new RealSdmmcBoard(TransportMode.Poll), mainSourceFile: "devicetree/board.cs");
-    var cfgPoll = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profilePoll, defconfig: baseDefconfig);
+    var cfgPoll = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profilePoll, baseline: baseBaseline);
     Check(cfgPoll.Find("STM32H7_SDMMC").Value == "y" && !cfgPoll.Find("STM32H7_SDMMC").Editable, "Scenario D2 (Poll): STM32H7_SDMMC=y");
     Check(cfgPoll.Find("OS_BLOCK").Value == "y" && !cfgPoll.Find("OS_BLOCK").Editable, "Scenario D2 (Poll): OS_BLOCK=y");
     Check(cfgPoll.Find("OS_SDMMC").Value == "y" && !cfgPoll.Find("OS_SDMMC").Editable, "Scenario D2 (Poll): OS_SDMMC=y");
@@ -221,7 +221,7 @@ foreach (var (sym, expectedSource) in new (string, string)[]
         "Scenario D2 (Poll): config.h must omit CONFIG_OS_DMA");
 
     var profileAlsoDma = HardwareProfile.From(new ReservedSdmmcOnlyBoard(TransportMode.Dma), mainSourceFile: "devicetree/board.cs");
-    var cfgAlsoDma = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profileAlsoDma, defconfig: baseDefconfig);
+    var cfgAlsoDma = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profileAlsoDma, baseline: baseBaseline);
     foreach (string sym in new[] { "STM32H7_SDMMC", "OS_BLOCK", "OS_SDMMC", "OS_DMA" })
     {
         var node = cfgAlsoDma.Find(sym);
@@ -231,7 +231,7 @@ foreach (var (sym, expectedSource) in new (string, string)[]
     }
 
     var profileAlsoIrq = HardwareProfile.From(new ReservedSdmmcOnlyBoard(TransportMode.Irq), mainSourceFile: "devicetree/board.cs");
-    var cfgAlsoIrq = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profileAlsoIrq, defconfig: baseDefconfig);
+    var cfgAlsoIrq = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profileAlsoIrq, baseline: baseBaseline);
     Check(cfgAlsoIrq.Find("STM32H7_SDMMC").Value == "y" &&
           cfgAlsoIrq.Find("OS_BLOCK").Value == "y" && cfgAlsoIrq.Find("OS_SDMMC").Value == "y" &&
           cfgAlsoIrq.Find("OS_DMA").Value == "n",
@@ -245,14 +245,28 @@ foreach (var (sym, expectedSource) in new (string, string)[]
     {
         string boardManifest = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "module.json");
         string socManifest = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "module.json");
-        var session = host.Workspace.Configure(new WorkspaceConfigureOptions(
-            tempWs.FullName,
-            repoRoot,
-            "ics-stm32h723zg:nsh",
-            baseDefconfig,
-            boardManifest,
-            socManifest,
-            ResetOnProfileChange: true));
+        string w25Manifest = Path.Combine(repoRoot, "modules", "Winbond", "devices", "w25qxx", "module.json");
+        string ytManifest = Path.Combine(repoRoot, "modules", "Motorcomm", "devices", "yt8512h", "module.json");
+        string inputsPath = Path.Combine(tempWs.FullName, "csconfig-inputs.json");
+        var inputsObj = new System.Text.Json.Nodes.JsonObject
+        {
+            ["nuttxRoot"] = nuttxRoot,
+            ["appsRoot"] = Path.Combine(repoRoot, "apps"),
+            ["board"] = new System.Text.Json.Nodes.JsonObject
+            {
+                ["id"] = "ICS.stm32h723zg",
+                ["profile"] = "nsh",
+                ["baseline"] = baseBaseline,
+                ["module"] = "ICS.stm32h723zg"
+            },
+            ["modules"] = new System.Text.Json.Nodes.JsonArray(
+                new System.Text.Json.Nodes.JsonObject { ["id"] = "ST.stm32h7", ["kind"] = "soc", ["version"] = "1.0.0", ["root"] = Path.GetDirectoryName(socManifest)!, ["manifest"] = socManifest, ["cmakeTarget"] = "arch" },
+                new System.Text.Json.Nodes.JsonObject { ["id"] = "Winbond.w25qxx", ["kind"] = "driver", ["version"] = "1.0.0", ["root"] = Path.GetDirectoryName(w25Manifest)!, ["manifest"] = w25Manifest, ["cmakeTarget"] = "Winbond::w25qxx" },
+                new System.Text.Json.Nodes.JsonObject { ["id"] = "Motorcomm.yt8512h", ["kind"] = "driver", ["version"] = "1.0.0", ["root"] = Path.GetDirectoryName(ytManifest)!, ["manifest"] = ytManifest, ["cmakeTarget"] = "Motorcomm::yt8512h" },
+                new System.Text.Json.Nodes.JsonObject { ["id"] = "ICS.stm32h723zg", ["kind"] = "board", ["version"] = "1.0.0", ["root"] = Path.GetDirectoryName(boardManifest)!, ["manifest"] = boardManifest, ["cmakeTarget"] = "board" })
+        };
+        File.WriteAllText(inputsPath, inputsObj.ToJsonString());
+        var session = host.Workspace.ConfigureSelected(tempWs.FullName, inputsPath, resetOnProfileChange: true);
 
         string descPath = Path.Combine(tempWs.FullName, "csconfig-workspace.json");
         using var doc = JsonDocument.Parse(File.ReadAllBytes(descPath));
@@ -273,7 +287,9 @@ foreach (var (sym, expectedSource) in new (string, string)[]
     }
     finally
     {
-        tempWs.Delete(true);
+        try { tempWs.Delete(true); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 }
 
@@ -384,8 +400,7 @@ internal sealed class UartOnlyBoard : TestH723BoardBase
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
-        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        Baseline = "configs/nsh/defconfig"
+        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024)
     };
 }
 
@@ -409,8 +424,7 @@ internal sealed class UartPlusReservedSpiW25qBoard : TestH723BoardBase
             new DriverSupport(TestSpiAndMtdRefs.Stm32H7SpiDriver, MaxDevices: 2),
             new DriverSupport(TestSpiAndMtdRefs.W25qxxDriver, MaxDevices: 1),
         ],
-        OptionalAliases = [("storage", TestSpiAndMtdRefs.MtdFamilyRef)],
-        Baseline = "configs/nsh/defconfig"
+        OptionalAliases = [("storage", TestSpiAndMtdRefs.MtdFamilyRef)]
     };
 }
 
@@ -464,8 +478,7 @@ internal sealed class RealSdmmcBoard(TransportMode transport) : TestH723BoardBas
     public override Aliases Aliases => new() { ["sdcard"] = "sd0" };
     public override FirmwareDecl Firmware => new()
     {
-        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        Baseline = "configs/nsh/defconfig"
+        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024)
     };
 }
 
@@ -500,7 +513,6 @@ internal sealed class ReservedSdmmcOnlyBoard(TransportMode transport) : TestH723
         [
             Stm32H7Sdmmc.Support(maxDevices: 1, transport: transport, bounceSectors: transport == TransportMode.Dma ? 8u : 0u)
         ],
-        OptionalAliases = [("sdcard", BlockFamily.Ref)],
-        Baseline = "configs/nsh/defconfig"
+        OptionalAliases = [("sdcard", BlockFamily.Ref)]
     };
 }

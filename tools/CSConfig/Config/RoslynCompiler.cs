@@ -36,17 +36,37 @@ public static class RoslynCompiler
         return paths.Select(p => MetadataReference.CreateFromFile(p)).ToArray();
     });
 
+    private static readonly Lazy<PortableExecutableReference[]> CachedSystemReferences = new(() =>
+    {
+        var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        string runtimeDir = Path.GetFullPath(Path.GetDirectoryName(typeof(object).Assembly.Location)!);
+        string tpa = (string?)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") ?? "";
+        var paths = tpa.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Where(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p))
+            .Select(Path.GetFullPath)
+            .Where(p => cmp.Equals(Path.GetDirectoryName(p), runtimeDir))
+            .Append(Path.GetFullPath(typeof(BigInteger).Assembly.Location))
+            .Append(Path.GetFullPath(typeof(XDocument).Assembly.Location))
+            .Distinct(cmp)
+            .OrderBy(p => p, StringComparer.Ordinal)
+            .ToArray();
+        return paths.Select(p => MetadataReference.CreateFromFile(p)).ToArray();
+    });
+
     public static IReadOnlyList<PortableExecutableReference> BaseReferences => CachedBaseReferences.Value;
+    public static IReadOnlyList<PortableExecutableReference> SystemReferences => CachedSystemReferences.Value;
 
     public static CSharpCompilation CreateCompilation(
         string assemblyName,
         IEnumerable<SyntaxTree> syntaxTrees,
         IEnumerable<MetadataReference>? extraReferences = null,
-        OptimizationLevel optimizationLevel = OptimizationLevel.Release)
+        OptimizationLevel optimizationLevel = OptimizationLevel.Release,
+        bool systemReferencesOnly = false)
     {
+        IReadOnlyList<PortableExecutableReference> baseRefs = systemReferencesOnly ? SystemReferences : BaseReferences;
         IEnumerable<MetadataReference> refs = extraReferences == null
-            ? BaseReferences
-            : BaseReferences.Concat(extraReferences);
+            ? baseRefs
+            : baseRefs.Concat(extraReferences);
 
         var options = new CSharpCompilationOptions(
             OutputKind.DynamicallyLinkedLibrary,
@@ -68,9 +88,10 @@ public static class RoslynCompiler
         IEnumerable<MetadataReference>? extraReferences,
         IEnumerable<ResourceDescription>? manifestResources,
         Stream peStream,
-        Func<string, string>? mapDiagnosticPath = null)
+        Func<string, string>? mapDiagnosticPath = null,
+        bool systemReferencesOnly = false)
     {
-        var compilation = CreateCompilation(assemblyName, syntaxTrees, extraReferences, OptimizationLevel.Release);
+        var compilation = CreateCompilation(assemblyName, syntaxTrees, extraReferences, OptimizationLevel.Release, systemReferencesOnly);
         var emitResult = compilation.Emit(peStream, manifestResources: manifestResources);
         if (!emitResult.Success)
         {

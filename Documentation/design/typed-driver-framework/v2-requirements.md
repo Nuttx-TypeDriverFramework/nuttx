@@ -135,7 +135,7 @@ CSConfig（单进程）
 | `CSConfig.Hardware` | `nuttx/tools/CSConfig/Hardware/` | 设备树通用契约（5.3）、`CValue`、`ValidationContext`、FDT 编解码、实现 `IHardwareFacts` 的推导逻辑 | **是** |
 | `CSConfig.Codegen` | `nuttx/tools/CSConfig/Codegen/` | `CValue` → C、头文件收集、staging 与 Write-If-Changed | **是** |
 | `CSConfig.Cli`、`CSConfig.Wpf` | `nuttx/tools/CSConfig/Cli/`、`Wpf/` | 命令行与 menuconfig（menuconfig 同时展示硬件视图：主板、衍生板、设备、别名，以及每个被锁定配置项的来源） | **是**，通过插件加载宿主适配层 |
-| `CSConfig.NuttX` | `nuttx/tools/CSConfig/Hosts/NuttX/` | NuttX 宿主适配层：`config.h`/`.config`/defconfig 格式、强类型驱动框架的族包（5.4）、驱动表/解码表/`os_device_desc`/别名表生成器、`hardware.cmake` | 否（随 NuttX 工作区维护） |
+| `CSConfig.NuttX` | `nuttx/tools/CSConfig/Hosts/NuttX/` | NuttX 宿主适配层：`config.h`/`.config` 导出（及上游 `sim` 遗留基线加载）、原生 JSON `.csconfig` 宿主规则、强类型驱动框架的族包（5.4）、驱动表/解码表/`os_device_desc`/别名表生成器、`hardware.cmake` | 否（随 NuttX 工作区维护） |
 | `convert.py` | `nuttx/tools/CSConfig/Convert/` | 上游 Kconfig → `CSConfig.cs` 的同步转换 | 否（NuttX 专用） |
 
 **依赖规则（必须用自动化检查保证）**：
@@ -188,11 +188,11 @@ public sealed class IcsH723Board : BoardDefinition
 
         // 可选：上调某个外设族的容量上限（默认等于主板实际用量）
         Capacity = [ UartFamily.Max(devices: 4, rxBytes: 4096) ],
-
-        Defconfig = "configs/nsh/defconfig",
     };
 }
 ```
+
+> **板包目录约定**：标准纯声明式板包位于 `modules/<Vendor>/boards/<board>/`，仅需 5 个核心文件——`module.json`（声明规范 `id`、`"kind": "board"` 及字符串数组 `depends`）、`devicetree/board.cs`（加可选 `devicetree/derived/*.cs`）、`configs/<profile>.csconfig`（原生 JSON `baseline`，如 `configs/nsh.csconfig`）、`native/scripts/flash.ld` 与 `native/include/board.h`；**零 `CMakeLists.txt`**，默认复用上游架构工具链。
 
 **规则**：
 
@@ -350,7 +350,7 @@ public interface IDeviceNode
 4. **衍生板与固件的匹配**（对每个衍生板文件）：禁止遮蔽或修改 `Firmware` 与 `Clock`；跨主板与衍生板共享的外设时钟源复用无冲突（否则报 `OSCFG_CLOCK_CONFLICT`）；用到的驱动都已收录（`board-b.cs: flash0 需要驱动 W25QXX，但主板文件 IcsH723Board 没有收录它，请加入 Firmware.AlsoSupport`）；各族用量不超过容量上限；主板上的每个别名都已提供；可选 `chosen.console` 若设置则必须指向已声明的 UART 节点；
 5. DTB 大小不超过分区大小。
 
-### 5.7 配置求解（`CSConfig.Config` 与 NuttX 适配层）
+### 5.7 配置求解、包清单与统一构建（`CSConfig.Config`、`ProjectInit` 与 NuttX 适配层）
 
 - 配置求解负责**内核软件配置**，由 NuttX 适配层输出 `config.h` 和 `.config`。`config.h` 中的驱动符号决定 CMake 编译哪些驱动源文件。
 - 设备树向配置求解注入的内容（通过 `IHardwareFacts`）只有两类：
@@ -358,20 +358,37 @@ public interface IDeviceNode
   - 驱动与外设族符号：按 DEC-8 推导（如 `OS_UART`、`OS_SPI`、`W25QXX`），以及它们的依赖（如 `OS_DMA`）。
 - 被注入的符号在 menuconfig 中只读，并显示来源（例如“`board.cs: Firmware.AlsoSupport[1]`”）；依赖其它架构的菜单分支自动隐藏。设备树绝不锁死编译 ABI、勘误开关和硬件单元启用策略。
 - 驱动符号必须在驱动所在目录的 `CSConfig.cs` 中声明为**无提示（promptless）**的布尔符号：框架和外设族在 `nuttx/drivers/typed/**/CSConfig.cs`，芯片驱动在芯片包中，片外器件驱动在器件包中。驱动自己的调优选项（如调试开关）可以是普通的可编辑选项，只在驱动被收录时显示。
+- **原生 JSON `.csconfig` 配置统一**：自研板级默认基线统一使用扁平路径 `configs/<profile>.csconfig`（如 `configs/nsh.csconfig`，`kind: "baseline"`），用户产品覆盖文件为 `build/product.csconfig`（`kind: "product"`，其 `project` 对象与 `csconfig-project.json` 100% 同构）；二者均采用原生 JSON 值类型（`true`/`false`/整数/字符串，无 Kconfig `"y"`/`"n"` 字符串，无内嵌全量求值快照），完整诊断快照分离至临时构建产物 `build/config-snapshot.json`。宿主 OS 符号与硬件锁定符号禁止写入板级基线；`APPS_DIR` 已由 `product-scope.json` 在 `convert.py --sync-upstream` 源头剔除。
+- **包清单与模块元数据统一**：
+  - `csconfig-package.json` 为纯目录索引（`id`、`kind`、`version`、可选 `displayName`、`modules` 相对目录路径数组），模块版本直接继承所属包版本；
+  - `module.json` 极简自包含：规范发布者命名空间 `id`（`<PackageId>.<slug>`，如 `ST.stm32h7`、`Winbond.w25qxx`、`ICS.stm32h723zg`）、`kind`（`soc`/`board`/`driver`/`service`）与字符串数组 `depends`；路径遵循零配置目录约定（`host/` 由 `BoardTreeLoader` 直接 Roslyn 编译，片外驱动根部仅 3 行 `CMakeLists.txt` 调用 `nuttx_add_driver()`，纯声明式板包 0 `CMakeLists.txt` 并默认复用上游架构工具链）；
+  - 便携工程与 Monorepo 共用 `project.py resolve` → `csconfig-inputs.json` 与 `nuttx/cmake/nuttx_module_sdk.cmake`（`nuttx_add_firmware()` / `csconfig_project()`），无手写 CMake 打包样板。
 - **完整保留**现有的 `if (Symbols.X.Value)` 编写语法、`AuthorCompiler/BranchBinder.cs` 编译转换机制以及全仓已有的 `CSConfig.cs` 文件，禁止在配置语法上推倒重来。
-- **只保留一种工作区格式**，删除另一种和“重定位校验”分支。
+- **只保留一种工作区格式**，删除双轨格式和“重定位校验”分支。
 - 删除 `ics-stm32h723zg` 的 `typed-base`/`typed-dma` 两个按配置名区分的配置；是否使用 DMA 改为设备声明上的参数。
 
 ### 5.8 构建命令
 
-实施完成后，以下命令必须可用：
+实施完成后，Monorepo 与独立便携工程均支持以下命令：
 
 ```powershell
-cmake -S . -B build -G Ninja -DBOARD=ics-stm32h723zg   # 配置
-cmake --build build -t menuconfig                        # 编辑内核软件配置
+# 1. Monorepo 根工程（-DBOARD 支持简写 ics-stm32h723zg 或规范 ID ICS.stm32h723zg）
+cmake -S . -B build -G Ninja -DBOARD=ics-stm32h723zg   # 配置（不依赖交叉编译器）
+cmake --build build -t menuconfig                        # 编辑内核软件配置（写入 build/csconfig/product.csconfig）
 cmake --build build -t dtb                               # 生成默认 DTB 与所有衍生板 DTB：build/dtb/<board>.dtb 和 -dtb.hex
+cmake --build build -t config-header                     # 导出 config.h / .config 与 build/csconfig/config-snapshot.json
 cmake --build build                                      # 同步生成物并编译固件（含内嵌默认 DTB）
-<host>/csconfig decode-dtb build/dtb/<board>.dtb         # 把 DTB 解码成 JSON 供检视
+
+# 2. 独立便携工程（跨机器/树外目录，零 SQLite 泄漏）
+python -B nuttx/tools/CSConfig/ProjectInit/project.py register nuttx apps modules/ST modules/Winbond modules/Motorcomm modules/ICS
+python -B nuttx/tools/CSConfig/ProjectInit/project.py init <product-dir> --kernel NuttX-ICS@1.0.0 --apps NuttX-Apps@1.0.0 --board ICS.stm32h723zg --config nsh
+cmake -S <product-dir> -B <product-dir>/build -G Ninja
+cmake --build <product-dir>/build                        # 直接编译完整固件（也支持 menuconfig / dtb / config-header）
+
+# 3. 检视与维护 CLI（路径记录在 build/csconfig-host.txt）
+$hostCli = (Get-Content build/csconfig-host.txt -Raw).Trim()
+& $hostCli --host nuttx decode-dtb build/dtb/<board>.dtb # 把标准 FDT 解码成 JSON 供检视
+& $hostCli --host nuttx save-baseline --workspace build/csconfig  # 导出最小确定性原生 JSON 基线
 ```
 
 ---
@@ -666,7 +683,7 @@ void os_uart_backend_tx_done(os_uart_port *port);                     /* ISR：�
 | 范围 | 允许 |
 |---|---|
 | `nuttx/include/nuttx/typed/**`、`nuttx/drivers/typed/**` | 可以任意重写 |
-| `nuttx/tools/CSConfig/**`（含新建的 `Config/`、`Hardware/`、`Codegen/`、`Hosts/NuttX/`）、`nuttx/tools/ModuleSdk/**`、`nuttx/cmake/nuttx_module_*.cmake`；删除 `nuttx/tools/DeviceTree/`（内容迁入 `CSConfig/Hardware/`） | 可以任意重写 |
+| `nuttx/tools/CSConfig/**`（含 `Config/`、`Hardware/`、`Codegen/`、`Hosting/`、`Cli/`、`Wpf/`、`Hosts/NuttX/`、`ProjectInit/`）、`nuttx/cmake/nuttx_module_*.cmake`；删除 `nuttx/tools/DeviceTree/`（内容迁入 `CSConfig/Hardware/`）与旧打包脚手架 | 可以任意重写 |
 | `modules/**`、根 `CMakeLists.txt` | 可以任意重写 |
 | `nuttx/fs/inode/fs_typed_namespace.*`、`fs_inodereserve.c` 中的一处挂接、`nuttx/drivers/drivers_initialize.c` 中的 console 注册 | 只允许按 6.7、6.8 简化，不得新增其它上游改动点 |
 | 其它上游目录（`sched/`、`fs/` 其余部分、`mm/`、`net/`、`libs/`、公共 `arch/` 等） | **禁止修改** |
@@ -701,7 +718,7 @@ void os_uart_backend_tx_done(os_uart_port *port);                     /* ISR：�
 | **WP5** H7 适配 | 第 7 节 H1–H9；复用 9.1 节列出的芯片模型、启动供电时钟与 4 个共享 Provider 内部硬件逻辑；SoC Host 节点改为只返回 `CValue` | WP4 | `Stm32H7PlatformDescriptionEmitter.cs`、`Stm32H7ConfigEmitter.cs` 的字符串拼接、`Stm32H7PlatformExporter.cs`、`variant_memory_map` 手写 C 表、`stm32h7_uart.c` 中逐 chunk 单次发 DMA 与 HPWORK 收尾逻辑 | SoC 包中找不到生成 C 语法的字符串；固件编译通过 |
 | **WP6** 主板与衍生板 | 按 5.1 改写 `modules/ICS/boards/ics-stm32h723zg/devicetree/board.cs`（含固件级声明）；按 5.2 新建衍生板 B（8.2 第一项）；DTB 分区与 Flash 布局；5.8 中的构建命令 | WP5 | `typed-base`/`typed-dma` 配置、`board.cs` 中的 `ConfigName` 分支 | 5.8 的命令全部可用；两份 DTB 生成成功且 `decode-dtb` 结果正确；**8.2 板上测试全部通过（由用户执行）** |
 | **WP7** Console | 6.7：保留现有 `console.c` 的 TTY 行规程与 panic 回退逻辑，将底层收发替换为 `os_uart_read` + `os_uart_listener` | WP6 | console 中对 `os_subscription` 和 `os_uart_rx_lease` 的调用 | 板上 nsh（含 `poll` 交互）可正常使用；发送失败时 `write` 返回值正确 |
-| **WP8** CSConfig 收敛 | 5.7：保留 `if (Symbols.X.Value)` 与 `BranchBinder`，收敛为单一工作区格式，将驱动符号就近声明为无提示符号 | WP2（可以与 WP3–WP7 并行） | FormatVersion 1 或 2 中的一种、重定位校验分支 | 单一工作区格式测试通过；`convert.py --sync-upstream --check` 通过；`menuconfig` 正常 |
+| **WP8** CSConfig 收敛 | 5.7：保留 `if (Symbols.X.Value)` 与 `BranchBinder`，收敛为单一工作区格式与原生 JSON `.csconfig` 基线，将驱动符号就近声明为无提示符号 | WP2（可以与 WP3–WP7 并行） | 旧双轨工作区格式、重定位校验分支 | 单一工作区格式测试通过；`convert.py --sync-upstream --check` 通过；`menuconfig` 正常 |
 | **WP9** SPI（多从机总线）+ W25Qxx | 实现支持多从机并发会话与事务互斥仲裁的 SPI 总线族及 H7 SPI 驱动，加上与芯片无关的 W25Qxx 器件包（仅依赖 `CSConfig.Hardware` 的 `IPin` 与 `ISpiBus`）；主板文件 `AlsoSupport` 中预留 SPI 和 W25Qxx，`storage` 为可选别名；衍生板 B 上在同一条 SPI 总线下挂载 W25Qxx 并验证多从机会话能力 | WP6 | 无 | (1) 全程未修改 `CSConfig` 通用模块、已有 `Stm32H7UartNode` 和 4 个 Provider；(2) `W25qxxNode.cs` 与 `w25qxx.c` 中零 `ST.`/`stm32`/`HAL_` 引用；(3) 片选脚冲突在 Host 报错并定位双方来源；(4) 同一条 SPI 总线可同时打开两个从机会话按事务互斥收发，`flash0` 在父总线就绪后 probe；(5) **同一固件**配合主板 DTB（不带 W25Qxx，打开 `OS_ALIAS_STORAGE` 返回 `OS_NOT_FOUND`）与衍生板 B 的 DTB（带 W25Qxx，正常读出 JEDEC ID）均正常运行 |
 | **WP10** 文档收尾 | 把专题文档压缩为一份架构概要和一组 ADR；删除已失效的专题文档；`API-INDEX.md` 由头文件生成 | WP9 | 失效的专题文档 | 文档中引用的符号都存在（用脚本检查） |
 

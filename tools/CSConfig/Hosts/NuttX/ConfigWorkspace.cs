@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using CSConfig.Codegen;
@@ -20,26 +21,43 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         Inputs Selection,
         string Catalog,
         ProjectIdentity? Project = null,
-        string? CatalogDefinition = null);
+        string? CatalogDefinition = null,
+        string? DefinitionId = null);
 
     internal sealed record Inputs(
         string NuttxRoot,
         string AppsRoot,
-        string BoardConfig,
         Board Board,
         Module[] Modules,
         ProjectIdentity? Project = null);
 
-    internal sealed record Board(string Defconfig, string? Module, string? Config = null);
-    internal sealed record Module(string Key, string Root, string Manifest, string Target, string? Kind = null, string? Version = null);
+    internal sealed record Board(
+        string Id,
+        string Profile,
+        string Baseline,
+        string? Module = null,
+        string? DeviceTreeAuthor = null,
+        string? ConfigsDir = null,
+        string? LinkerScript = null,
+        string? ToolchainFile = null);
 
-    internal sealed record PortableProjectFile(
-        int FormatVersion,
-        PackageIdentity Kernel,
-        PackageIdentity Apps,
-        PackageIdentity[] Modules,
-        BoardSelection Board,
-        FeatureSelection[]? Features = null);
+    internal sealed record Module(
+        string Id,
+        string Kind,
+        string Version,
+        string Root,
+        string Manifest,
+        string CmakeTarget,
+        PackageIdentity? Package = null,
+        string? NativeDir = null,
+        string? IncludeDir = null,
+        string? HostDir = null,
+        string? DeviceTreeRoot = null,
+        string? DeviceTreeAuthor = null,
+        string? ConfigsDir = null,
+        string? LinkerScript = null,
+        string? ToolchainFile = null,
+        string? Csconfig = null);
 
     [JsonSourceGenerationOptions(
         PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
@@ -48,70 +66,64 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonSerializable(typeof(Descriptor))]
     [JsonSerializable(typeof(Inputs))]
-    [JsonSerializable(typeof(PortableProjectFile))]
+    [JsonSerializable(typeof(ProjectIdentity))]
     internal partial class WorkspaceJsonContext : JsonSerializerContext { }
+
+    internal static readonly WorkspaceJsonContext FormattedJson = new(new JsonSerializerOptions
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+        WriteIndented = true,
+        NewLine = "\n",
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    });
 
     public ProjectIdentity? Project { get; }
     private readonly Inputs selection;
     private string catalog;
     private string? catalogDefinition;
+    private readonly string? definitionId;
 
     private static (string BoardManifest, string SocManifest, string[] ExtraManifests)? ResolveBoardManifests(Inputs selected)
     {
-        if (selected.Board.Module == null)
+        if (string.IsNullOrWhiteSpace(selected.Board.Module))
             return null;
-        var board = selected.Modules.Single(m => m.Key == selected.Board.Module);
-        using var boardDoc = JsonDocument.Parse(File.ReadAllBytes(board.Manifest));
-        if (!boardDoc.RootElement.TryGetProperty("deviceTreeAuthor", out _))
-            return null;
+        var board = selected.Modules.SingleOrDefault(m => string.Equals(m.Id, selected.Board.Module, StringComparison.Ordinal))
+            ?? throw new InvalidDataException($"Missing selected board module '{selected.Board.Module}'.");
 
-        string? socManifest = null;
-        var extraManifests = new List<string>();
-        if (boardDoc.RootElement.TryGetProperty("depends", out var deps))
-        {
-            foreach (var dep in deps.EnumerateArray())
-            {
-                string target = dep.GetProperty("target").GetString()
-                    ?? throw new InvalidDataException($"Missing dependency target in {board.Manifest}.");
-                var candidate = selected.Modules.SingleOrDefault(m => m.Target == target)
-                    ?? throw new InvalidDataException($"Missing selected module with target '{target}'.");
-                using var candidateDoc = JsonDocument.Parse(File.ReadAllBytes(candidate.Manifest));
-                string? kind = candidateDoc.RootElement.GetProperty("kind").GetString();
-                if (kind == "SOC")
-                {
-                    if (socManifest != null)
-                        throw new InvalidDataException($"Multiple SoC providers for board {selected.Board.Module}.");
-                    socManifest = candidate.Manifest;
-                }
-                else
-                {
-                    extraManifests.Add(candidate.Manifest);
-                }
-            }
-        }
+        var socs = selected.Modules
+            .Where(m => string.Equals(m.Kind, "soc", StringComparison.Ordinal))
+            .ToArray();
+        if (socs.Length != 1)
+            throw new InvalidDataException($"Expected exactly one SoC provider for board {selected.Board.Module}, found {socs.Length}.");
+        var soc = socs[0];
 
-        foreach (var mod in selected.Modules)
-        {
-            if (mod.Key != board.Key && mod.Manifest != socManifest && !extraManifests.Contains(mod.Manifest, StringComparer.Ordinal))
-                extraManifests.Add(mod.Manifest);
-        }
+        var extraManifests = selected.Modules
+            .Where(m => !string.Equals(m.Id, board.Id, StringComparison.Ordinal) &&
+                        !string.Equals(m.Id, soc.Id, StringComparison.Ordinal))
+            .Select(m => m.Manifest)
+            .ToArray();
 
-        if (socManifest == null)
-            throw new InvalidDataException($"No SoC provider for board {selected.Board.Module}.");
-        return (board.Manifest, socManifest, extraManifests.ToArray());
+        return (board.Manifest, soc.Manifest, extraManifests);
     }
 
     private static SelectedProject? BuildSelectedProject(Inputs selected)
     {
         if (selected.Project == null)
             return null;
-        var packages = selected.Project.Modules
-            .Append(selected.Project.Kernel)
-            .Append(selected.Project.Apps)
+        var packages = selected.Project.AllPackages()
             .Select(p => new PackageVersion(p.Id, p.Version))
             .OrderBy(p => p.Id, StringComparer.Ordinal)
             .ToArray();
-        return new SelectedProject(selected.Project.Board.Module, selected.BoardConfig, packages);
+        return new SelectedProject(selected.Project.Board.Id, selected.Project.Board.Profile, packages);
+    }
+
+    private static string DeriveBuiltinBoardConfig(Board board)
+    {
+        int dot = board.Id.IndexOf('.');
+        string shortName = dot >= 0 && dot + 1 < board.Id.Length ? board.Id[(dot + 1)..] : board.Id;
+        return $"{shortName}:{board.Profile}";
     }
 
     internal HardwareProfile? LoadBoardProfileInProcess()
@@ -123,7 +135,7 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
 
     internal IReadOnlyList<(string LogicalPrefix, string DirectoryPath)> GetModuleSidecarRoots() =>
         selection.Modules
-            .Select(m => ("modules/" + m.Key, m.Root))
+            .Select(m => ("modules/" + m.Id, m.Root))
             .Prepend(("nuttx/drivers/typed", Path.Combine(selection.NuttxRoot, "drivers", "typed")))
             .ToArray();
 
@@ -135,7 +147,7 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         ? SourceRoot
         : string.Join(Environment.NewLine,
             new[] { $"{Project.Kernel}  {selection.NuttxRoot}", $"{Project.Apps}  {selection.AppsRoot}" }
-            .Concat(selection.Modules.Select(module => $"{module.Key}  {module.Root}")));
+            .Concat(selection.Modules.Select(module => $"{module.Id}  {module.Root}")));
 
     public string? ResolveSource(string key)
     {
@@ -147,7 +159,7 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
             return Path.Combine(selection.AppsRoot, key[5..]);
         foreach (var module in selection.Modules)
         {
-            string prefix = "modules/" + module.Key + "/";
+            string prefix = "modules/" + module.Id + "/";
             if (key.StartsWith(prefix, StringComparison.Ordinal))
                 return Path.Combine(module.Root, key[prefix.Length..]);
         }
@@ -155,11 +167,6 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         return File.Exists(direct) ? direct : null;
     }
 
-    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
-    {
-        WriteIndented = true,
-        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
-    };
     private const string DescriptorName = "csconfig-workspace.json";
 
     public string WorkspaceDirectory { get; }
@@ -168,6 +175,8 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
     public string Profile => BoardConfig;
     public string UserFile => Path.Combine(WorkspaceDirectory, "product.csconfig");
     public string UserConfigFile => UserFile;
+    public string? SnapshotFile => Path.Combine(WorkspaceDirectory, ConvertedConfig.DiagnosticSnapshotFileName);
+    public string? BaselineFile => selection.Board.Baseline;
     public string HeaderFile => Path.Combine(WorkspaceDirectory, "include", "nuttx", "config.h");
     public string? ResolvedConfigFile => Path.Combine(WorkspaceDirectory, ".config");
     public string HardwareCmakeFile => Path.Combine(WorkspaceDirectory, "hardware.cmake");
@@ -187,7 +196,8 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         Inputs selection,
         string catalog,
         ProjectIdentity? project = null,
-        string? catalogDefinition = null)
+        string? catalogDefinition = null,
+        string? definitionId = null)
     {
         WorkspaceDirectory = Path.GetFullPath(directory);
         SourceRoot = sourceRoot;
@@ -196,6 +206,7 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         this.selection = selection;
         this.catalog = catalog;
         this.catalogDefinition = catalogDefinition;
+        this.definitionId = definitionId;
         CSConfigCache.ActiveWorkspaceCacheDir = Path.Combine(WorkspaceDirectory, ".cache");
     }
 
@@ -206,17 +217,19 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
 
         var data = JsonSerializer.Deserialize(
             File.ReadAllBytes(Path.Combine(directory, DescriptorName)),
-            WorkspaceJsonContext.Default.Descriptor);
+            FormattedJson.Descriptor);
         if (data is not { FormatVersion: CurrentFormatVersion, Selection: { } selected, Catalog: { Length: > 0 } catalogRel } ||
             string.IsNullOrWhiteSpace(data.SourceRoot) ||
-            string.IsNullOrWhiteSpace(data.BoardConfig))
+            string.IsNullOrWhiteSpace(data.BoardConfig) ||
+            selected.Board == null ||
+            string.IsNullOrWhiteSpace(selected.Board.Baseline))
         {
             throw new InvalidDataException("Invalid CSConfig workspace descriptor: " + directory);
         }
 
         if (!File.Exists(Path.Combine(selected.NuttxRoot, "CSConfig.cs")) ||
             !Directory.Exists(selected.AppsRoot) ||
-            !File.Exists(selected.Board.Defconfig) ||
+            !File.Exists(selected.Board.Baseline) ||
             selected.Modules.Any(module => !File.Exists(module.Manifest)))
         {
             throw new DirectoryNotFoundException("A selected repository, board configuration or module is unavailable. Reconfigure this project.");
@@ -232,127 +245,24 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
             selected,
             catalogRel,
             data.Project,
-            data.CatalogDefinition);
+            data.CatalogDefinition,
+            data.DefinitionId);
     }
 
-    internal static ConfigWorkspace Configure(
-        string directory,
-        string root,
-        string board,
-        string? defconfig = null,
-        string? boardManifest = null,
-        string? socManifest = null,
-        bool resetOnBoardChange = false)
+    internal static ConfigWorkspace ConfigureSelected(string directory, string inputFile, bool resetOnBoardChange = false)
     {
-        string fullRoot = Path.GetFullPath(root);
-        string nuttxRoot = Path.Combine(fullRoot, "nuttx");
-        string appsRoot = Path.Combine(fullRoot, "apps");
-        if (!File.Exists(Path.Combine(nuttxRoot, "CSConfig.cs")) || !Directory.Exists(appsRoot))
-            throw new DirectoryNotFoundException("Workspace source tree is unavailable: " + fullRoot);
-
-        Inputs selected = BuildInTreeInputs(fullRoot, nuttxRoot, appsRoot, board, defconfig, boardManifest, socManifest);
-        return ConfigureFromInputs(directory, fullRoot, selected, resetOnBoardChange);
-    }
-
-    internal static ConfigWorkspace ConfigureSelected(string directory, string inputFile)
-    {
-        var selected = JsonSerializer.Deserialize(File.ReadAllBytes(inputFile), WorkspaceJsonContext.Default.Inputs)
+        var selected = JsonSerializer.Deserialize(File.ReadAllBytes(inputFile), FormattedJson.Inputs)
             ?? throw new InvalidDataException("Missing selected repositories.");
-        return ConfigureFromInputs(directory, selected.NuttxRoot, selected, resetOnBoardChange: false);
-    }
-
-    private static Inputs BuildInTreeInputs(
-        string fullRoot,
-        string nuttxRoot,
-        string appsRoot,
-        string boardConfig,
-        string? defconfig,
-        string? boardManifest,
-        string? socManifest)
-    {
-        string[] parts = boardConfig.Split(':');
-        if (parts.Length != 2 || parts[0].Length == 0 || parts[1].Length == 0)
-            throw new ArgumentException($"Invalid board configuration '{boardConfig}'. Expected <board>:<config>.");
-
-        string boardPart = parts[0];
-        string configPart = parts[1];
-
-        if (boardPart == "sim" && string.IsNullOrWhiteSpace(boardManifest))
+        if (string.IsNullOrWhiteSpace(selected.NuttxRoot) ||
+            string.IsNullOrWhiteSpace(selected.AppsRoot) ||
+            selected.Board == null ||
+            string.IsNullOrWhiteSpace(selected.Board.Id) ||
+            string.IsNullOrWhiteSpace(selected.Board.Profile) ||
+            string.IsNullOrWhiteSpace(selected.Board.Baseline))
         {
-            string simDefconfig = !string.IsNullOrWhiteSpace(defconfig)
-                ? Path.GetFullPath(defconfig)
-                : Path.Combine(nuttxRoot, "boards", "sim", "sim", "sim", "configs", configPart, "defconfig");
-            if (!File.Exists(simDefconfig))
-                throw new FileNotFoundException($"No defconfig for {boardConfig}: {simDefconfig}", simDefconfig);
-            return new Inputs(nuttxRoot, appsRoot, boardConfig, new Board(simDefconfig, null, configPart), [], Project: null);
+            throw new InvalidDataException("Incomplete csconfig-inputs.json: missing nuttxRoot, appsRoot, or board fields.");
         }
-
-        var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        string modulesRoot = Path.Combine(fullRoot, "modules");
-        var discoveredManifests = new List<string>();
-        if (Directory.Exists(modulesRoot))
-        {
-            foreach (string mf in Directory.EnumerateFiles(modulesRoot, "module.json", SearchOption.AllDirectories))
-            {
-                var relParts = Path.GetRelativePath(modulesRoot, mf).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                if (relParts.Any(s => s.Equals("bin", StringComparison.OrdinalIgnoreCase) || s.Equals("obj", StringComparison.OrdinalIgnoreCase)))
-                    continue;
-                discoveredManifests.Add(Path.GetFullPath(mf));
-            }
-        }
-        if (!string.IsNullOrWhiteSpace(socManifest))
-            discoveredManifests.Add(Path.GetFullPath(socManifest));
-        if (!string.IsNullOrWhiteSpace(boardManifest))
-            discoveredManifests.Add(Path.GetFullPath(boardManifest));
-
-        var allModules = new List<Module>();
-        foreach (string mf in discoveredManifests.Distinct(cmp).OrderBy(p => p, StringComparer.Ordinal))
-        {
-            if (!File.Exists(mf))
-                throw new FileNotFoundException("Workspace module manifest is unavailable: " + mf, mf);
-            using var doc = JsonDocument.Parse(File.ReadAllBytes(mf));
-            var rootElem = doc.RootElement;
-            string modRoot = Path.GetDirectoryName(mf)!;
-            string target = rootElem.GetProperty("target").GetString()!;
-            string? kind = rootElem.TryGetProperty("kind", out var kp) ? kp.GetString() : null;
-            string? version = rootElem.TryGetProperty("version", out var vp) ? vp.GetString() : null;
-            var pathCmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            string key = Directory.Exists(modulesRoot) && modRoot.StartsWith(modulesRoot, pathCmp)
-                ? Path.GetRelativePath(modulesRoot, modRoot).Replace('\\', '/')
-                : target.Replace("::", "/");
-            allModules.Add(new Module(key, modRoot, mf, target, kind, version));
-        }
-
-        Module? targetBoardMod = !string.IsNullOrWhiteSpace(boardManifest)
-            ? allModules.FirstOrDefault(m => cmp.Equals(m.Manifest, Path.GetFullPath(boardManifest)))
-            : allModules.FirstOrDefault(m => m.Kind == "BOARD" &&
-                (string.Equals(Path.GetFileName(m.Root), boardPart, StringComparison.Ordinal) ||
-                 string.Equals(m.Target, boardPart, StringComparison.Ordinal)));
-
-        if (targetBoardMod == null)
-            throw new InvalidDataException($"Unsupported board configuration '{boardConfig}'.");
-
-        string resolvedDefconfig;
-        if (!string.IsNullOrWhiteSpace(defconfig))
-        {
-            resolvedDefconfig = Path.GetFullPath(defconfig);
-        }
-        else
-        {
-            using var bDoc = JsonDocument.Parse(File.ReadAllBytes(targetBoardMod.Manifest));
-            string cfgRootRel = bDoc.RootElement.GetProperty("boardConfigRoot").GetString()!;
-            resolvedDefconfig = Path.GetFullPath(Path.Combine(targetBoardMod.Root, cfgRootRel, configPart, "defconfig"));
-        }
-        if (!File.Exists(resolvedDefconfig))
-            throw new FileNotFoundException("Workspace board defconfig is unavailable: " + resolvedDefconfig, resolvedDefconfig);
-
-        return new Inputs(
-            nuttxRoot,
-            appsRoot,
-            boardConfig,
-            new Board(resolvedDefconfig, targetBoardMod.Key, configPart),
-            allModules.ToArray(),
-            Project: null);
+        return ConfigureFromInputs(directory, selected.NuttxRoot, selected, resetOnBoardChange);
     }
 
     private static ConfigWorkspace ConfigureFromInputs(
@@ -362,21 +272,38 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         bool resetOnBoardChange)
     {
         string fullDir = Path.GetFullPath(directory);
-        string profile = selected.BoardConfig;
+        Directory.CreateDirectory(fullDir);
+        CSConfigCache.ActiveWorkspaceCacheDir = Path.Combine(fullDir, ".cache");
+
+        HardwareProfile? hardware = null;
+        if (ResolveBoardManifests(selected) is var (selBoard, selSoc, extraManifests))
+        {
+            hardware = BoardTreeLoader.Load(selBoard, selSoc, BuildSelectedProject(selected), extraManifests);
+        }
+
+        // Derive BoardConfig strictly from BoardDefinition.Name (hardware.BoardId) after loading board.cs,
+        // never by guessing from local directory names.
+        string profile = hardware != null
+            ? $"{hardware.BoardId}:{selected.Board.Profile}"
+            : DeriveBuiltinBoardConfig(selected.Board);
+
         string path = Path.Combine(fullDir, DescriptorName);
         var previous = File.Exists(path)
-            ? JsonSerializer.Deserialize(File.ReadAllBytes(path), WorkspaceJsonContext.Default.Descriptor)
+            ? JsonSerializer.Deserialize(File.ReadAllBytes(path), FormattedJson.Descriptor)
             : null;
         if (previous != null)
         {
             var prior = previous.Selection;
+            bool sameProject = prior != null &&
+                ((prior.Project == null && selected.Project == null) ||
+                 (prior.Project != null && prior.Project.Matches(selected.Project)));
             bool incompatible = prior == null ||
+                prior.Board == null ||
                 previous.BoardConfig != profile ||
-                prior.Project?.Kernel != selected.Project?.Kernel ||
+                !sameProject ||
                 !SamePath(prior.NuttxRoot, selected.NuttxRoot) ||
-                prior.Project?.Apps != selected.Project?.Apps ||
                 !SamePath(prior.AppsRoot, selected.AppsRoot) ||
-                !SamePath(prior.Board.Defconfig, selected.Board.Defconfig);
+                !SamePath(prior.Board.Baseline, selected.Board.Baseline);
 
             if (incompatible)
             {
@@ -385,10 +312,12 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
 
                 File.Delete(path);
                 string prevUser = Path.Combine(fullDir, "product.csconfig");
+                string prevSnapshot = Path.Combine(fullDir, ConvertedConfig.DiagnosticSnapshotFileName);
                 string prevHeader = Path.Combine(fullDir, "include", "nuttx", "config.h");
                 string prevDotConfig = Path.Combine(fullDir, ".config");
                 string prevHwCmake = Path.Combine(fullDir, "hardware.cmake");
                 if (File.Exists(prevUser)) File.Delete(prevUser);
+                if (File.Exists(prevSnapshot)) File.Delete(prevSnapshot);
                 if (File.Exists(prevHeader)) File.Delete(prevHeader);
                 if (File.Exists(prevDotConfig)) File.Delete(prevDotConfig);
                 if (File.Exists(prevHwCmake)) File.Delete(prevHwCmake);
@@ -402,7 +331,7 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         var roots = BuildSidecarRoots(selected);
         string externalSymbolsFile = ResolveExternalSymbolsFile(selected);
 
-        var builtCatalog = NuttXSidecarProvider.BuildSelectedCatalog(roots, externalSymbolsFile, selected.Board.Defconfig);
+        var builtCatalog = NuttXSidecarProvider.BuildSelectedCatalog(roots, externalSymbolsFile, selected.Board.Baseline);
         string catalogDir = Path.Combine(fullDir, "catalog");
         Directory.CreateDirectory(catalogDir);
         File.WriteAllLines(Path.Combine(catalogDir, "software-inputs.txt"), builtCatalog.SoftwareInputPaths, new UTF8Encoding(false));
@@ -412,27 +341,20 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         string dll = Path.Combine("catalog", builtCatalog.RulesId[..16] + ".dll");
         string destination = Path.Combine(fullDir, dll);
         string rulesId = builtCatalog.RulesId;
-        HardwareProfile? hardware = null;
-        if (ResolveBoardManifests(selected) is var (selBoard, selSoc, extraManifests))
-        {
-            hardware = BoardTreeLoader.Load(selBoard, selSoc, BuildSelectedProject(selected), extraManifests);
-        }
 
-        var identity = selected.Project == null ? null : selected.Project with
-        {
-            DefinitionId = DefinitionId(rulesId, hardware)
-        };
+        var identity = selected.Project;
         identity?.Validate();
+        string defId = DefinitionId(rulesId, hardware);
         if (!File.Exists(destination))
             File.Copy(builtCatalog.CachedDllPath, destination, overwrite: true);
 
-        var workspace = new ConfigWorkspace(fullDir, sourceRoot, profile, selected, dll, identity, rulesId);
+        var workspace = new ConfigWorkspace(fullDir, sourceRoot, profile, selected, dll, identity, rulesId, defId);
         workspace.LoadModel(out var warnings, null, false, hardware, builtCatalog.Modules);
         foreach (string warning in warnings)
             Console.Error.WriteLine("Warning: " + warning);
 
-        var descriptor = new Descriptor(CurrentFormatVersion, sourceRoot, profile, selected, dll, identity, rulesId);
-        ArtifactStaging.WriteIfChanged(path, JsonSerializer.Serialize(descriptor, WorkspaceJsonContext.Default.Descriptor) + "\n");
+        var descriptor = new Descriptor(CurrentFormatVersion, sourceRoot, profile, selected, dll, identity, rulesId, defId);
+        ArtifactStaging.WriteIfChanged(path, JsonSerializer.Serialize(descriptor, FormattedJson.Descriptor) + "\n");
 
         if (previous?.Catalog != null && !string.Equals(previous.Catalog, dll, StringComparison.Ordinal))
         {
@@ -451,7 +373,7 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
             ("nuttx", selected.NuttxRoot, false)
         };
         foreach (var module in selected.Modules)
-            roots.Add(("modules/" + module.Key, module.Root, true));
+            roots.Add(("modules/" + module.Id, module.Root, true));
         return roots;
     }
 
@@ -468,7 +390,7 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         var builtCatalog = NuttXSidecarProvider.BuildSelectedCatalog(
             BuildSidecarRoots(selection),
             ResolveExternalSymbolsFile(selection),
-            selection.Board.Defconfig);
+            selection.Board.Baseline);
 
         string newCatalogRel = Path.Combine("catalog", builtCatalog.RulesId[..16] + ".dll");
         string destination = Path.Combine(WorkspaceDirectory, newCatalogRel);
@@ -516,10 +438,11 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
             selection,
             catalog,
             Project,
-            catalogDefinition);
+            catalogDefinition,
+            definitionId);
         ArtifactStaging.WriteIfChanged(
             Path.Combine(WorkspaceDirectory, DescriptorName),
-            JsonSerializer.Serialize(descriptor, WorkspaceJsonContext.Default.Descriptor) + "\n");
+            JsonSerializer.Serialize(descriptor, FormattedJson.Descriptor) + "\n");
 
         if (!string.Equals(previousCatalog, catalog, StringComparison.Ordinal))
         {
@@ -560,6 +483,43 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         if (current.BoardConfig != BoardConfig || current.catalog != catalog)
             throw new InvalidOperationException("The build directory was reconfigured. Reopen it before saving.");
         model.SaveUserConfig(path ?? UserFile);
+        if (SnapshotFile != null)
+            model.SaveDiagnosticSnapshot(SnapshotFile);
+    }
+
+    public void SaveBaseline(ConvertedConfig model, string? path = null)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        string targetPath = Path.GetFullPath(path ?? selection.Board.Baseline);
+
+        ConfigModule[] modules;
+        if (Project == null)
+        {
+            modules = RefreshSourceCatalogIfNeeded();
+        }
+        else
+        {
+            string workspaceCatalogDll = Path.Combine(WorkspaceDirectory, catalog);
+            string pointerFile = Path.Combine(WorkspaceDirectory, "catalog", "cached-sidecar-dll.txt");
+            string? cachedDll = File.Exists(pointerFile) ? File.ReadAllText(pointerFile, Encoding.UTF8).Trim() : null;
+            if (!File.Exists(workspaceCatalogDll))
+                throw new FileNotFoundException("The compiled configuration catalog is missing. Reconfigure this project.");
+            modules = NuttXSidecarProvider.LoadModulesFromDllPath(workspaceCatalogDll, cachedDll);
+        }
+
+        var profile = LoadBoardProfileInProcess();
+        var sidecarRoots = GetModuleSidecarRoots();
+        model.SaveBaseline(
+            targetPath,
+            (values, choices) => BoardProfiles.LoadBoardWithInMemoryBaseline(
+                selection.NuttxRoot,
+                BoardConfig,
+                modules,
+                profile,
+                sidecarRoots,
+                values,
+                choices),
+            NuttXConfigExporter.HostOsSymbols);
     }
 
     public ConvertedConfig LoadModel(out IReadOnlyList<string> warnings, string? userFile = null, bool loadDefaultUserFile = true) =>
@@ -594,12 +554,11 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         if (profile != null && Project != null)
         {
             var selected = profile.Project;
-            var packages = Project.Modules.Append(Project.Kernel).Append(Project.Apps)
-                .Select(p => (p.Id, p.Version)).Order();
-            if (selected == null || selected.BoardConfig != BoardConfig || selected.BoardModule != Project.Board.Module ||
+            var packages = Project.AllPackages().Order();
+            if (selected == null || selected.BoardId != Project.Board.Id || selected.Profile != Project.Board.Profile ||
                 !selected.Packages.Select(p => (p.Id, p.Version)).Order().SequenceEqual(packages))
                 throw new InvalidDataException("The platform hardware does not match the registered board or package versions.");
-            if (catalogDefinition == null || DefinitionId(catalogDefinition, profile) != Project.DefinitionId)
+            if (catalogDefinition == null || definitionId == null || DefinitionId(catalogDefinition, profile) != definitionId)
                 throw new InvalidDataException("The hardware device tree has changed. Reconfigure this workspace.");
         }
 
@@ -607,7 +566,7 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
             selection.NuttxRoot,
             BoardConfig,
             modules,
-            selection.Board.Defconfig,
+            selection.Board.Baseline,
             profile,
             GetModuleSidecarRoots());
         model.ProjectIdentity = Project;
@@ -625,21 +584,8 @@ public sealed class NuttXWorkspaceService : IWorkspaceService
     public IWorkspaceSession Open(string workspaceDirectory) =>
         ConfigWorkspace.Open(workspaceDirectory);
 
-    public IWorkspaceSession Configure(WorkspaceConfigureOptions options)
-    {
-        ArgumentNullException.ThrowIfNull(options);
-        return ConfigWorkspace.Configure(
-            options.WorkspaceDirectory,
-            options.SourceRoot,
-            options.Profile,
-            options.BaselinePath,
-            options.BoardManifestPath,
-            options.SocManifestPath,
-            options.ResetOnProfileChange);
-    }
-
-    public IWorkspaceSession ConfigureSelected(string workspaceDirectory, string inputsJsonPath) =>
-        ConfigWorkspace.ConfigureSelected(workspaceDirectory, inputsJsonPath);
+    public IWorkspaceSession ConfigureSelected(string workspaceDirectory, string inputsJsonPath, bool resetOnProfileChange = false) =>
+        ConfigWorkspace.ConfigureSelected(workspaceDirectory, inputsJsonPath, resetOnProfileChange);
 
     public IWorkspaceSession OpenForUserFile(string userConfigPath) =>
         ConfigWorkspace.OpenForUserFile(userConfigPath);
@@ -647,24 +593,21 @@ public sealed class NuttXWorkspaceService : IWorkspaceService
     public ConvertedConfig LoadCatalog(string? sourceRoot = null, string? baselinePath = null)
     {
         string resolvedRoot = NuttXSidecarProvider.ResolveRepoRoot(sourceRoot);
-        IReadOnlyDictionary<string, string>? baselineSettings = null;
-        IReadOnlyDictionary<string, string>? baselineRawSettings = null;
-        if (!string.IsNullOrWhiteSpace(baselinePath))
-        {
-            baselineSettings = NuttXConfigExporter.Instance.ReadBaseline(
-                baselinePath,
-                normalizeHostBaseline: false,
-                out baselineRawSettings);
-        }
+        LoadedBaseline? loadedBaseline = !string.IsNullOrWhiteSpace(baselinePath)
+            ? NuttXConfigExporter.Instance.ReadBaseline(baselinePath, normalizeHostBaseline: false)
+            : null;
 
         return ConvertedConfig.Load(new SidecarLoadOptions
         {
             EntrySource = "nuttx/CSConfig.cs",
             Roots = NuttXSidecarProvider.CreateRepoRoots(resolvedRoot),
             ExternalSymbolsPath = NuttXSidecarProvider.GetExternalSymbolsPath(resolvedRoot),
-            BaselineSettings = baselineSettings,
-            BaselineRawSettings = baselineRawSettings,
-            UserProfileName = "compiled",
+            BaselineSettings = loadedBaseline?.Values,
+            BaselineRawSettings = loadedBaseline?.RawSettings,
+            BaselineJsonValues = loadedBaseline?.JsonValues,
+            BaselineChoices = loadedBaseline?.Choices,
+            BaselineValuesAreDecoded = loadedBaseline?.ValuesAreDecoded ?? false,
+            EnforceHardwareLocksOnBaseline = false,
             SymbolFormat = NuttXSymbolFormat.Instance,
             OriginResolver = NuttXSourceOriginMapper.Instance,
             SourceRootForOriginMapping = !string.IsNullOrWhiteSpace(sourceRoot) ? Path.GetFullPath(sourceRoot) : null,
@@ -689,9 +632,9 @@ public sealed class NuttXWorkspaceService : IWorkspaceService
     public string FormatMissingProjectMessage(ProjectIdentity project, string issue)
     {
         ArgumentNullException.ThrowIfNull(project);
-        return $"{issue}\n所需内核 {project.Kernel}，apps {project.Apps}，板配置 {project.Board.Module}/{project.Board.Name}:{project.Board.Config}" +
-               string.Concat(project.Modules.Select(module => $"\n模块包 {module}")) +
-               string.Concat((project.Features ?? []).Select(feature => $"\n功能 {feature.Module}/{feature.Name}")) +
+        return $"{issue}\n所需内核 {project.Kernel}，apps {project.Apps}，板配置 {project.Board}" +
+               string.Concat((project.Packages ?? []).Select(kv => $"\n模块包 {kv.Key}@{kv.Value}")) +
+               string.Concat((project.Features ?? []).Select(feature => $"\n功能 {feature}")) +
                "\n请用 ProjectInit/project.py register <包根目录> 注册所需版本，然后点击“重试自动恢复”。";
     }
 }

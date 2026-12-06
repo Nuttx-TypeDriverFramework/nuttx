@@ -8,6 +8,7 @@
 #include <nuttx/typed/backend/i2c.h>
 #include <nuttx/typed/dma.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -52,8 +53,15 @@ struct os_i2c_bus
   os_dma_stream dma_stream;
   os_dma_mapping_info dma_seg;
 
-  _Alignas(uint64_t) uintptr_t sync_storage[48];
+  _Alignas(uint64_t) uint64_t sync_storage[24];
 };
+
+_Static_assert(sizeof(((struct os_i2c_bus *)0)->sync_storage) ==
+                 24u * sizeof(uint64_t),
+               "os_i2c_bus.sync_storage must be 192 bytes");
+_Static_assert((offsetof(struct os_i2c_bus, sync_storage) %
+                 _Alignof(uint64_t)) == 0u,
+               "os_i2c_bus.sync_storage must be 8-byte aligned");
 
 typedef struct os_i2c_dev
 {

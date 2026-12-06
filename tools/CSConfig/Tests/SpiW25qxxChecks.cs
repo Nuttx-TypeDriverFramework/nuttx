@@ -4,7 +4,6 @@
 #:project ../Hosting/CSConfig.Hosting.csproj
 #:project ../Hosts/NuttX/CSConfig.NuttX.csproj
 #:project ../../../../modules/ST/soc/stm32/h7/host/Stm32H7Host.csproj
-#:project ../../../../modules/Winbond/devices/w25qxx/host/WinbondW25qxxHost.csproj
 #:property PublishAot=false
 using System.Diagnostics;
 using System.Text;
@@ -15,13 +14,14 @@ using CSConfig.NuttX.Families;
 using ST.STM32.STM32H7;
 using ST.STM32.STM32H7.Host;
 using ST.STM32.STM32H7.STM32H723;
-using Winbond.Devices.W25qxx;
 
 string nuttxRoot = args.Length > 0 && Directory.Exists(Path.Combine(args[0], "drivers"))
     ? Path.GetFullPath(args[0])
     : Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "nuttx"));
 string repoRoot = Path.GetFullPath(Path.Combine(nuttxRoot, ".."));
 string w25Root = Path.Combine(repoRoot, "modules", "Winbond", "devices", "w25qxx");
+string w25Manifest = Path.Combine(w25Root, "module.json");
+string socManifest = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "module.json");
 
 static void Check(bool cond, string msg)
 {
@@ -29,14 +29,20 @@ static void Check(bool cond, string msg)
         throw new InvalidOperationException("SPI/W25Qxx check failed: " + msg);
 }
 
-// 1. WP9 Criterion (2): Zero ST./stm32/HAL_ references in W25Qxx package (C#, C, headers, csproj, and PE metadata)
+// 1. WP9 Criterion (2): Zero .csproj boilerplate & zero ST./stm32/HAL_ references in W25Qxx package
+Check(!File.Exists(Path.Combine(w25Root, "host", "WinbondW25qxxHost.csproj")),
+    "WinbondW25qxxHost.csproj must be deleted (BoardTreeLoader compiles host/*.cs directly via Roslyn).");
+
+Check(!File.Exists(Path.Combine(w25Root, "native", "CMakeLists.txt")),
+    "native/CMakeLists.txt must be deleted (unified into 3-line root CMakeLists.txt).");
+
 foreach (string relPath in new[]
 {
-    Path.Combine("host", "WinbondW25qxxHost.csproj"),
+    "module.json",
     Path.Combine("host", "W25qxxNode.cs"),
     Path.Combine("native", "include", "w25qxx", "w25qxx.h"),
     Path.Combine("native", "w25qxx.c"),
-    Path.Combine("native", "CMakeLists.txt"),
+    "CMakeLists.txt",
     "CSConfig.cs"
 })
 {
@@ -48,34 +54,112 @@ foreach (string relPath in new[]
     Check(!content.Contains("HAL_", StringComparison.OrdinalIgnoreCase), $"{relPath} must not reference 'HAL_'");
 }
 
-var w25AsmRefs = typeof(W25qxxNode).Assembly.GetReferencedAssemblies().Select(a => a.Name ?? "").ToArray();
+// Compile Winbond.w25qxx via BoardTreeLoader (Roslyn) without any .csproj and verify zero SoC coupling
+var w25Asm = BoardTreeLoader.LoadDeviceAssembly(w25Manifest);
+var w25AsmRefs = w25Asm.GetReferencedAssemblies().Select(a => a.Name ?? "").ToArray();
 Check(!w25AsmRefs.Any(n => n.Contains("Stm32", StringComparison.OrdinalIgnoreCase) || n.Contains("Soc", StringComparison.OrdinalIgnoreCase)),
-    $"WinbondW25qxxHost assembly must not reference any SoC assembly, got [{string.Join(", ", w25AsmRefs)}]");
+    $"Winbond.w25qxx Roslyn assembly must not reference any SoC assembly, got [{string.Join(", ", w25AsmRefs)}]");
 
-// 2. WP9 Criterion (3): CS pin conflict detection with exact dual-owner SourceRef reporting
-var h7 = STM32H723ZGT6.Chip;
-var clk = Stm32H7Clock.From(new H723ClockPlan
+// 2. WP9 Criterion (3): CS pin conflict detection with exact dual-owner SourceRef reporting (via BoardTreeLoader)
+HardwareProfile LoadW25TestBoard(string boardCs, string? derivedCs = null)
 {
-    HseCrystalHz = 8_000_000,
-    Pll1Source = Pll1ClockSource.HseCrystal,
-    Pll1M = 4,
-    Pll1N = 275,
-    Pll1P = 1,
-    SystemSource = SystemClockSource.Pll1P,
-    CpuDivider = 1,
-    AhbDivider = 2,
-    Apb1Divider = 2,
-    Apb2Divider = 2,
-    Apb3Divider = 2,
-    Apb4Divider = 2
-});
+    var dir = Directory.CreateTempSubdirectory("csconfig-w25-board-");
+    try
+    {
+        Directory.CreateDirectory(Path.Combine(dir.FullName, "devicetree"));
+        Directory.CreateDirectory(Path.Combine(dir.FullName, "configs"));
+        Directory.CreateDirectory(Path.Combine(dir.FullName, "native", "scripts"));
+        File.WriteAllText(Path.Combine(dir.FullName, "module.json"), """
+            {
+              "id": "Test.w25qxx-board",
+              "kind": "board",
+              "depends": [
+                "ST.stm32h7",
+                "Winbond.w25qxx"
+              ]
+            }
+            """);
+        File.WriteAllText(Path.Combine(dir.FullName, "configs", "nsh.csconfig"), "{}");
+        File.WriteAllText(Path.Combine(dir.FullName, "native", "scripts", "flash.ld"), "/* test */\n");
+        File.WriteAllText(Path.Combine(dir.FullName, "devicetree", "board.cs"), boardCs);
+        if (derivedCs != null)
+        {
+            Directory.CreateDirectory(Path.Combine(dir.FullName, "devicetree", "derived"));
+            File.WriteAllText(Path.Combine(dir.FullName, "devicetree", "derived", "board_b.cs"), derivedCs);
+        }
+        return BoardTreeLoader.Load(
+            Path.Combine(dir.FullName, "module.json"),
+            socManifest,
+            extraModuleManifests: [w25Manifest]);
+    }
+    finally
+    {
+        dir.Delete(recursive: true);
+    }
+}
+
+const string ClockSnippet = """
+    static readonly PartSelection H7 = STM32H723ZGT6.Chip;
+    static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+    {
+        HseCrystalHz = 8_000_000,
+        Pll1Source = Pll1ClockSource.HseCrystal,
+        Pll1M = 4,
+        Pll1N = 275,
+        Pll1P = 1,
+        SystemSource = SystemClockSource.Pll1P,
+        CpuDivider = 1,
+        AhbDivider = 2,
+        Apb1Divider = 2,
+        Apb2Divider = 2,
+        Apb3Divider = 2,
+        Apb4Divider = 2
+    });
+    """;
 
 // 2a. Two W25Qxx slaves claiming the same CS pin PE4
 {
     bool caught = false;
     try
     {
-        var _ = HardwareProfile.From(new DuplicateCsPinBoard(h7, clk));
+        _ = LoadW25TestBoard($$"""
+            using System.Collections.Generic;
+            using CSConfig.Hardware;
+            using CSConfig.NuttX.Families;
+            using ST.STM32.STM32H7;
+            using ST.STM32.STM32H7.Host;
+            using ST.STM32.STM32H7.STM32H723;
+            using Winbond.Devices.W25qxx;
+
+            public sealed class DuplicateCsPinBoard : BoardDefinition
+            {
+                {{ClockSnippet}}
+                private Stm32H7SpiNode SpiBus => Stm32H7Spi.Create("spi4", H7, Clk, H7.SPI4, H7.PE2, H7.PE5, H7.PE6);
+                private W25qxxNode FlashPrimary(ISpiBus bus) => W25qxx.Create("flash0", bus, cs: H7.PE4);
+                private W25qxxNode FlashSecondary(ISpiBus bus) => W25qxx.Create("flash1", bus, cs: H7.PE4);
+
+                public override string Name => "dup-cs-board";
+                public override IChip Chip => H7;
+                public override IClockPlan Clock => Clk;
+                public override IEnumerable<IDeviceNode> Devices
+                {
+                    get
+                    {
+                        var bus = SpiBus;
+                        return
+                        [
+                            Stm32H7Uart.Create("uart0", H7, Clk, H7.USART1, H7.PA9, H7.PA10, UartFamily.Line(115200), UartRx.Raw()),
+                            bus,
+                            FlashPrimary(bus),
+                            FlashSecondary(bus)
+                        ];
+                    }
+                }
+                public override Aliases Aliases => new() { ["debug"] = "uart0" };
+                public override Chosen Chosen => new() { Console = "uart0" };
+                public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+            }
+            """);
     }
     catch (InvalidDataException ex)
     {
@@ -96,7 +180,38 @@ var clk = Stm32H7Clock.From(new H723ClockPlan
     bool caught = false;
     try
     {
-        var _ = HardwareProfile.From(new CsConflictsWithUartBoard(h7, clk));
+        _ = LoadW25TestBoard($$"""
+            using System.Collections.Generic;
+            using CSConfig.Hardware;
+            using CSConfig.NuttX.Families;
+            using ST.STM32.STM32H7;
+            using ST.STM32.STM32H7.Host;
+            using ST.STM32.STM32H7.STM32H723;
+            using Winbond.Devices.W25qxx;
+
+            public sealed class CsConflictsWithUartBoard : BoardDefinition
+            {
+                {{ClockSnippet}}
+                private Stm32H7UartNode ConsoleUart =>
+                    Stm32H7Uart.Create("uart0", H7, Clk, H7.USART1, H7.PA9, H7.PA10, UartFamily.Line(115200), UartRx.Raw());
+                private W25qxxNode FlashBadCs(ISpiBus bus) => W25qxx.Create("flash0", bus, cs: H7.PA9);
+
+                public override string Name => "uart-cs-conflict-board";
+                public override IChip Chip => H7;
+                public override IClockPlan Clock => Clk;
+                public override IEnumerable<IDeviceNode> Devices
+                {
+                    get
+                    {
+                        var bus = Stm32H7Spi.Create("spi4", H7, Clk, H7.SPI4, H7.PE2, H7.PE5, H7.PE6);
+                        return [ConsoleUart, bus, FlashBadCs(bus)];
+                    }
+                }
+                public override Aliases Aliases => new() { ["debug"] = "uart0" };
+                public override Chosen Chosen => new() { Console = "uart0" };
+                public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+            }
+            """);
     }
     catch (InvalidDataException ex)
     {
@@ -112,9 +227,54 @@ var clk = Stm32H7Clock.From(new H723ClockPlan
 
 // 2c. Two W25Qxx slaves on the SAME SPI4 bus with distinct CS pins (PE4 & PE3) must validate cleanly!
 {
-    var dualSlaveProfile = HardwareProfile.From(new ValidDualSlaveBoard(h7, clk));
+    var dualSlaveProfile = LoadW25TestBoard($$"""
+        using System.Collections.Generic;
+        using CSConfig.Hardware;
+        using CSConfig.NuttX.Families;
+        using ST.STM32.STM32H7;
+        using ST.STM32.STM32H7.Host;
+        using ST.STM32.STM32H7.STM32H723;
+        using Winbond.Devices.W25qxx;
+
+        public sealed class ValidDualSlaveBoard : BoardDefinition
+        {
+            {{ClockSnippet}}
+            public override string Name => "valid-dual-slave";
+            public override IChip Chip => H7;
+            public override IClockPlan Clock => Clk;
+            public override IEnumerable<IDeviceNode> Devices
+            {
+                get
+                {
+                    var bus = Stm32H7Spi.Create("spi4", H7, Clk, H7.SPI4, H7.PE2, H7.PE5, H7.PE6,
+                        transport: TransportMode.Dma, rxDma: H7.DMA1.Stream4, txDma: H7.DMA1.Stream5);
+                    return
+                    [
+                        Stm32H7Uart.Create("uart0", H7, Clk, H7.USART1, H7.PA9, H7.PA10, UartFamily.Line(115200), UartRx.Raw()),
+                        bus,
+                        W25qxx.Create("flash0", bus, cs: H7.PE4),
+                        W25qxx.Create("flash1", bus, cs: H7.PE3)
+                    ];
+                }
+            }
+            public override Aliases Aliases => new() { ["debug"] = "uart0", ["storage"] = "flash0" };
+            public override Chosen Chosen => new() { Console = "uart0" };
+            public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+        }
+        """);
     dualSlaveProfile.Validate();
     Check(dualSlaveProfile.MainPlatform.Devices.Count == 4, "ValidDualSlaveBoard must contain uart0, spi4, flash0, flash1.");
+
+    var h7 = STM32H723ZGT6.Chip;
+    var clk = Stm32H7Clock.From(new H723ClockPlan
+    {
+        HseCrystalHz = 8_000_000,
+        Pll1Source = Pll1ClockSource.HseCrystal,
+        Pll1M = 4, Pll1N = 275, Pll1P = 1,
+        SystemSource = SystemClockSource.Pll1P,
+        CpuDivider = 1, AhbDivider = 2,
+        Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+    });
 
     // Pure-Poll SPI4 bus omits IRQ and DMA resources cleanly
     var pollSpi = Stm32H7Spi.Create("spi4_poll", h7, clk, h7.SPI4, h7.PE2, h7.PE5, h7.PE6,
@@ -141,22 +301,93 @@ Check(discovered.TryGetValue("W25QXX", out string? w25Src) &&
       w25Src == "modules/Winbond/devices/w25qxx/CSConfig.cs",
     $"Expected promptless W25QXX in modules/Winbond/devices/w25qxx/CSConfig.cs, got '{w25Src ?? "<missing>"}'");
 
-string baseDefconfig = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs", "nsh", "defconfig");
-var moduleRoots = new (string, string)[]
-{
-    ("nuttx/drivers/typed", Path.Combine(nuttxRoot, "drivers", "typed")),
-    ("modules/ST/soc/stm32/h7", Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7")),
-    ("modules/Winbond/devices/w25qxx", w25Root)
-};
+string baseBaseline = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs", "nsh.csconfig");
 
-var mainBoard = new ReservedSpiW25qMainBoard(h7, clk);
-var derivedBoardB = new DerivedSpiW25qBoardB(h7, clk);
-var multiProfile = HardwareProfile.From(
-    mainBoard,
-    [(derivedBoardB, "devicetree/derived/board_b.cs")],
-    mainSourceFile: "devicetree/board.cs");
+var multiProfile = LoadW25TestBoard(
+    $$"""
+    using System.Collections.Generic;
+    using CSConfig.Hardware;
+    using CSConfig.NuttX.Families;
+    using ST.STM32.STM32H7;
+    using ST.STM32.STM32H7.Host;
+    using ST.STM32.STM32H7.STM32H723;
+    using Winbond.Devices.W25qxx;
 
-var cfgModel = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", multiProfile, defconfig: baseDefconfig);
+    public class ReservedSpiW25qMainBoard : BoardDefinition
+    {
+        internal static readonly PartSelection H7 = STM32H723ZGT6.Chip;
+        internal static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+        {
+            HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal, Pll1M = 4, Pll1N = 275, Pll1P = 1,
+            SystemSource = SystemClockSource.Pll1P, CpuDivider = 1, AhbDivider = 2,
+            Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+        });
+
+        public override string Name => "ics-stm32h723zg";
+        public override IChip Chip => H7;
+        public override IClockPlan Clock => Clk;
+        public override IEnumerable<IDeviceNode> Devices =>
+        [
+            Stm32H7Uart.Create("uart0", H7, Clk, H7.USART1, H7.PA9, H7.PA10, UartFamily.Line(115200), UartRx.Raw(),
+                txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: H7.DMA1.Stream0, txDma: H7.DMA1.Stream1),
+            Stm32H7Uart.Create("uart1", H7, Clk, H7.USART2, H7.PD5, H7.PA3, UartFamily.Line(115200), UartRx.Raw(),
+                txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: H7.DMA1.Stream2, txDma: H7.DMA1.Stream3)
+        ];
+        public override Aliases Aliases => new() { ["debug"] = "uart0", ["modbus"] = "uart1" };
+        public override Chosen Chosen => new() { Console = "uart0" };
+        public override FirmwareDecl Firmware => new()
+        {
+            Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
+            AlsoSupport =
+            [
+                Stm32H7Spi.Support(maxDevices: 1, transport: TransportMode.Dma),
+                W25qxx.Support(maxDevices: 1)
+            ],
+            OptionalAliases = [("storage", MtdFamily.Ref)]
+        };
+    }
+    """,
+    """
+    using System.Collections.Generic;
+    using CSConfig.Hardware;
+    using CSConfig.NuttX.Families;
+    using ST.STM32.STM32H7;
+    using ST.STM32.STM32H7.Host;
+    using Winbond.Devices.W25qxx;
+
+    public sealed class DerivedSpiW25qBoardB : DerivedBoard<ReservedSpiW25qMainBoard>
+    {
+        public override string Name => "spi-test-board-b";
+        public override IEnumerable<IDeviceNode> Devices
+        {
+            get
+            {
+                var h7 = ReservedSpiW25qMainBoard.H7;
+                var clk = ReservedSpiW25qMainBoard.Clk;
+                var spi4 = Stm32H7Spi.Create("spi4", h7, clk, h7.SPI4, h7.PE2, h7.PE5, h7.PE6,
+                    maxHz: 20_000_000, transport: TransportMode.Dma, rxDma: h7.DMA1.Stream4, txDma: h7.DMA1.Stream5);
+                return
+                [
+                    Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw(),
+                        txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1),
+                    Stm32H7Uart.Create("uart1", h7, clk, h7.USART2, h7.PD5, h7.PA3, UartFamily.Line(115200), UartRx.Raw(),
+                        txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream2, txDma: h7.DMA1.Stream3),
+                    spi4,
+                    W25qxx.Create("flash0", spi4, cs: h7.PE4, maxHz: 20_000_000)
+                ];
+            }
+        }
+        public override Aliases Aliases => new()
+        {
+            ["debug"] = "uart1",
+            ["modbus"] = "uart0",
+            ["storage"] = "flash0"
+        };
+        public override Chosen Chosen => new() { Console = "uart0" };
+    }
+    """);
+
+var cfgModel = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", multiProfile, baseline: baseBaseline);
 Check(cfgModel.Find("W25QXX").Value == "y" && !cfgModel.Find("W25QXX").Editable,
     "DEC-8: W25QXX must be 'y' and read-only when included in Firmware.AlsoSupport");
 Check(cfgModel.Find("OS_SPI").Value == "y" && cfgModel.Find("STM32H7_SPI").Value == "y" && cfgModel.Find("OS_MTD").Value == "y",
@@ -253,140 +484,4 @@ static void RunChecked(string exe, IReadOnlyList<string> argv)
     string se = p.StandardError.ReadToEnd();
     p.WaitForExit();
     Check(p.ExitCode == 0 && string.IsNullOrWhiteSpace(se), $"{exe} failed (rc={p.ExitCode}):\n{so}\n{se}");
-}
-
-sealed class DuplicateCsPinBoard(PartSelection h7, Stm32H7ClockPlanAdapter clk) : BoardDefinition
-{
-    private Stm32H7SpiNode SpiBus => Stm32H7Spi.Create("spi4", h7, clk, h7.SPI4, h7.PE2, h7.PE5, h7.PE6);
-    private W25qxxNode FlashPrimary(ISpiBus bus) => W25qxx.Create("flash0", bus, cs: h7.PE4);
-    private W25qxxNode FlashSecondary(ISpiBus bus) => W25qxx.Create("flash1", bus, cs: h7.PE4);
-
-    public override string Name => "dup-cs-board";
-    public override IChip Chip => h7;
-    public override IClockPlan Clock => clk;
-    public override IEnumerable<IDeviceNode> Devices
-    {
-        get
-        {
-            var bus = SpiBus;
-            return
-            [
-                Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw()),
-                bus,
-                FlashPrimary(bus),
-                FlashSecondary(bus)
-            ];
-        }
-    }
-    public override Aliases Aliases => new() { ["debug"] = "uart0" };
-    public override Chosen Chosen => new() { Console = "uart0" };
-    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
-}
-
-sealed class CsConflictsWithUartBoard(PartSelection h7, Stm32H7ClockPlanAdapter clk) : BoardDefinition
-{
-    private Stm32H7UartNode ConsoleUart =>
-        Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw());
-    private W25qxxNode FlashBadCs(ISpiBus bus) => W25qxx.Create("flash0", bus, cs: h7.PA9);
-
-    public override string Name => "uart-cs-conflict-board";
-    public override IChip Chip => h7;
-    public override IClockPlan Clock => clk;
-    public override IEnumerable<IDeviceNode> Devices
-    {
-        get
-        {
-            var bus = Stm32H7Spi.Create("spi4", h7, clk, h7.SPI4, h7.PE2, h7.PE5, h7.PE6);
-            return [ConsoleUart, bus, FlashBadCs(bus)];
-        }
-    }
-    public override Aliases Aliases => new() { ["debug"] = "uart0" };
-    public override Chosen Chosen => new() { Console = "uart0" };
-    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
-}
-
-sealed class ValidDualSlaveBoard(PartSelection h7, Stm32H7ClockPlanAdapter clk) : BoardDefinition
-{
-    public override string Name => "valid-dual-slave";
-    public override IChip Chip => h7;
-    public override IClockPlan Clock => clk;
-    public override IEnumerable<IDeviceNode> Devices
-    {
-        get
-        {
-            var bus = Stm32H7Spi.Create("spi4", h7, clk, h7.SPI4, h7.PE2, h7.PE5, h7.PE6,
-                transport: TransportMode.Dma, rxDma: h7.DMA1.Stream4, txDma: h7.DMA1.Stream5);
-            return
-            [
-                Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw()),
-                bus,
-                W25qxx.Create("flash0", bus, cs: h7.PE4),
-                W25qxx.Create("flash1", bus, cs: h7.PE3)
-            ];
-        }
-    }
-    public override Aliases Aliases => new() { ["debug"] = "uart0", ["storage"] = "flash0" };
-    public override Chosen Chosen => new() { Console = "uart0" };
-    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
-}
-
-class ReservedSpiW25qMainBoard(PartSelection h7, Stm32H7ClockPlanAdapter clk) : BoardDefinition
-{
-    public ReservedSpiW25qMainBoard() : this(STM32H723ZGT6.Chip, Stm32H7Clock.From(new H723ClockPlan
-    {
-        HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal, Pll1M = 4, Pll1N = 275, Pll1P = 1,
-        SystemSource = SystemClockSource.Pll1P, CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    })) { }
-
-    public override string Name => "ics-stm32h723zg";
-    public override IChip Chip => h7;
-    public override IClockPlan Clock => clk;
-    public override IEnumerable<IDeviceNode> Devices =>
-    [
-        Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw(),
-            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1),
-        Stm32H7Uart.Create("uart1", h7, clk, h7.USART2, h7.PD5, h7.PA3, UartFamily.Line(115200), UartRx.Raw(),
-            txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream2, txDma: h7.DMA1.Stream3)
-    ];
-    public override Aliases Aliases => new() { ["debug"] = "uart0", ["modbus"] = "uart1" };
-    public override Chosen Chosen => new() { Console = "uart0" };
-    public override FirmwareDecl Firmware => new()
-    {
-        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        AlsoSupport =
-        [
-            Stm32H7Spi.Support(maxDevices: 1, transport: TransportMode.Dma),
-            W25qxx.Support(maxDevices: 1)
-        ],
-        OptionalAliases = [("storage", MtdFamily.Ref)]
-    };
-}
-
-sealed class DerivedSpiW25qBoardB(PartSelection h7, Stm32H7ClockPlanAdapter clk) : DerivedBoard<ReservedSpiW25qMainBoard>
-{
-    public override string Name => "spi-test-board-b";
-    public override IEnumerable<IDeviceNode> Devices
-    {
-        get
-        {
-            var spi4 = Stm32H7Spi.Create("spi4", h7, clk, h7.SPI4, h7.PE2, h7.PE5, h7.PE6,
-                maxHz: 20_000_000, transport: TransportMode.Dma, rxDma: h7.DMA1.Stream4, txDma: h7.DMA1.Stream5);
-            return
-            [
-                Stm32H7Uart.Create("uart0", h7, clk, h7.USART1, h7.PA9, h7.PA10, UartFamily.Line(115200), UartRx.Raw(),
-                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream0, txDma: h7.DMA1.Stream1),
-                Stm32H7Uart.Create("uart1", h7, clk, h7.USART2, h7.PD5, h7.PA3, UartFamily.Line(115200), UartRx.Raw(),
-                    txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma, rxDma: h7.DMA1.Stream2, txDma: h7.DMA1.Stream3),
-                spi4,
-                W25qxx.Create("flash0", spi4, cs: h7.PE4, maxHz: 20_000_000)
-            ];
-        }
-    }
-    public override Aliases Aliases => new()
-    {
-        ["debug"] = "uart1",
-        ["modbus"] = "uart0",
-        ["storage"] = "flash0"
-    };
-    public override Chosen Chosen => new() { Console = "uart0" };
 }

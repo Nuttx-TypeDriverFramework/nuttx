@@ -26,7 +26,7 @@ typedef struct uart_sync_priv
 _Static_assert(sizeof(uart_sync_priv) <=
                sizeof(((struct os_uart_port *)0)->sync_storage),
                "os_uart_port.sync_storage too small for uart_sync_priv");
-_Static_assert(_Alignof(uart_sync_priv) <= _Alignof(uintptr_t),
+_Static_assert(_Alignof(uart_sync_priv) <= _Alignof(uint64_t),
                "os_uart_port.sync_storage alignment mismatch");
 
 static spinlock_t g_uart_list_lock = SP_UNLOCKED;
@@ -386,13 +386,9 @@ static void release_session_op(os_uart_port *port)
 static void wake_all_waiters(os_uart_port *port)
 {
   uart_sync_priv *priv = port_priv(port);
-  int i;
 
   (void)nxsem_post(&priv->rx_sem);
-  for (i = 0; i < 4; i++)
-    {
-      (void)nxsem_post(&priv->tx_done_sem);
-    }
+  os_typed_sem_post_n(&priv->tx_done_sem, 4u);
 }
 
 void os_uart_family_reset(void)
@@ -1233,7 +1229,7 @@ static os_result start_port_rx(os_uart_port *port, bool clear_pending_errors)
   return OS_RESULT_OK;
 }
 
-static os_result open_port_device(const os_device_desc *dev, os_uart *out)
+os_result os_uart_open_device(const struct os_device_desc *dev, os_uart *out)
 {
   os_uart_dev *udev;
   os_uart_port *port;
@@ -1244,7 +1240,7 @@ static os_result open_port_device(const os_device_desc *dev, os_uart *out)
 
   if (out != NULL)
     {
-      out->v = 0u;
+      *out = OS_UART_INVALID;
     }
 
   if (dev == NULL || out == NULL)
@@ -1407,7 +1403,7 @@ os_result os_uart_open(const os_uart_alias *alias, os_uart *out)
 
   if (out != NULL)
     {
-      out->v = 0u;
+      *out = OS_UART_INVALID;
     }
 
   if (alias == NULL || alias->name == NULL || out == NULL)
@@ -1422,7 +1418,7 @@ os_result os_uart_open(const os_uart_alias *alias, os_uart *out)
       return os_typed_res(res.code, OS_DOMAIN_UART, 0u, 0u);
     }
 
-  return open_port_device(dev, out);
+  return os_uart_open_device(dev, out);
 }
 
 os_result os_uart_open_path(const char *path, os_uart *out)
@@ -1432,7 +1428,7 @@ os_result os_uart_open_path(const char *path, os_uart *out)
 
   if (out != NULL)
     {
-      out->v = 0u;
+      *out = OS_UART_INVALID;
     }
 
   if (path == NULL || out == NULL)
@@ -1446,7 +1442,7 @@ os_result os_uart_open_path(const char *path, os_uart *out)
       return os_typed_res(res.code, OS_DOMAIN_UART, 0u, 0u);
     }
 
-  return open_port_device(dev, out);
+  return os_uart_open_device(dev, out);
 }
 
 os_result os_uart_close(os_uart uart, os_deadline deadline)
@@ -3173,6 +3169,35 @@ os_result os_uart_abort(os_uart uart)
   spin_unlock_irqrestore(&priv->lock, flags);
 
   wake_all_waiters(port);
+  return OS_RESULT_OK;
+}
+
+os_result os_uart_get_info(os_uart uart, os_uart_info *out)
+{
+  os_uart_port *port = NULL;
+  uart_sync_priv *priv;
+  irqstate_t flags;
+
+  if (out == NULL)
+    {
+      return uart_res(OS_INVALID_ARGUMENT);
+    }
+
+  memset(out, 0, sizeof(*out));
+  OS_TRY(acquire_session_op(uart, &port));
+  priv = port_priv(port);
+
+  flags = spin_lock_irqsave(&priv->lock);
+  out->initial_line = port->config.initial_line;
+  out->rx_ring_bytes = port->config.rx_ring_bytes;
+  out->max_packet_bytes = port->config.max_packet_bytes;
+  out->rx_enabled = (port->config.rx_mode != OS_UART_RX_DISABLED);
+  out->rx_delimited = (port->config.rx_mode == OS_UART_RX_DELIMITED);
+  out->rx_poll_mode = (out->rx_enabled &&
+                       port->config.dma.rx_mode == OS_TRANSPORT_POLL);
+  spin_unlock_irqrestore(&priv->lock, flags);
+
+  release_session_op(port);
   return OS_RESULT_OK;
 }
 

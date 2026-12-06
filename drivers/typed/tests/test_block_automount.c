@@ -47,8 +47,8 @@ typedef struct vfs_sim_mount_slot
   bool     used;
   bool     mounted;
   bool     files_open;
-  char     target[64];
-  char     source[64];
+  char     target[256];
+  char     source[256];
   uint32_t mount_calls;
   uint32_t umount_calls;
   uint32_t umount_force_calls;
@@ -361,9 +361,11 @@ static const os_family_entry k_fam_tbl[] =
     .family_config_align = (uint32_t)_Alignof(os_block_family_config_t),
     .family_fields = k_fam_fields,
     .family_field_count = 3u,
+    .flags = OS_FAMILY_FLAG_SESSION_PARKED,
     .dev_pool = (uint8_t *)g_bdevs,
     .dev_stride = (uint32_t)sizeof(os_block_dev),
-    .dev_capacity = 2u
+    .dev_capacity = 2u,
+    .reset = os_block_family_reset
   }
 };
 
@@ -572,21 +574,28 @@ static bool wait_condition_ms(bool (*pred)(void), uint32_t timeout_ms)
 
 static bool pred_mounted(void)
 {
+  static const os_block_alias k_sd = { "sdcard", false };
   os_block_automount_info info;
-  return os_block_automount_get_info(&info).code == OS_OK && info.mounted;
+  return os_block_automount_get_info_alias(&k_sd, &info,
+                                           NULL, 0u, NULL, 0u).code == OS_OK &&
+         info.mounted;
 }
 
 static bool pred_removed_once(void)
 {
+  static const os_block_alias k_sd = { "sdcard", false };
   os_block_automount_info info;
-  return os_block_automount_get_info(&info).code == OS_OK &&
+  return os_block_automount_get_info_alias(&k_sd, &info,
+                                           NULL, 0u, NULL, 0u).code == OS_OK &&
          info.remove_count >= 1u && !info.present;
 }
 
 static bool pred_inserted_once(void)
 {
+  static const os_block_alias k_sd = { "sdcard", false };
   os_block_automount_info info;
-  return os_block_automount_get_info(&info).code == OS_OK &&
+  return os_block_automount_get_info_alias(&k_sd, &info,
+                                           NULL, 0u, NULL, 0u).code == OS_OK &&
          info.insert_count >= 1u && info.present;
 }
 
@@ -597,8 +606,10 @@ static bool pred_both_cards_mounted(void)
   os_block_automount_info i0;
   os_block_automount_info i1;
 
-  return os_block_automount_get_info_alias(&k_sd, &i0).code == OS_OK &&
-         os_block_automount_get_info_alias(&k_aux, &i1).code == OS_OK &&
+  return os_block_automount_get_info_alias(&k_sd, &i0,
+                                           NULL, 0u, NULL, 0u).code == OS_OK &&
+         os_block_automount_get_info_alias(&k_aux, &i1,
+                                           NULL, 0u, NULL, 0u).code == OS_OK &&
          i0.mounted && i1.mounted;
 }
 
@@ -607,7 +618,8 @@ static bool pred_aux_removed_once(void)
   static const os_block_alias k_aux = { "auxcard", false };
   os_block_automount_info i1;
 
-  return os_block_automount_get_info_alias(&k_aux, &i1).code == OS_OK &&
+  return os_block_automount_get_info_alias(&k_aux, &i1,
+                                           NULL, 0u, NULL, 0u).code == OS_OK &&
          i1.remove_count >= 1u && !i1.present && !i1.mounted;
 }
 
@@ -616,7 +628,8 @@ static bool pred_aux_remounted_twice(void)
   static const os_block_alias k_aux = { "auxcard", false };
   os_block_automount_info i1;
 
-  return os_block_automount_get_info_alias(&k_aux, &i1).code == OS_OK &&
+  return os_block_automount_get_info_alias(&k_aux, &i1,
+                                           NULL, 0u, NULL, 0u).code == OS_OK &&
          i1.insert_count >= 1u && i1.present && i1.mounted &&
          i1.mount_ok_count == 2u;
 }
@@ -626,7 +639,8 @@ static bool pred_aux_suspended_hotplug_seen(void)
   static const os_block_alias k_aux = { "auxcard", false };
   os_block_automount_info i1;
 
-  return os_block_automount_get_info_alias(&k_aux, &i1).code == OS_OK &&
+  return os_block_automount_get_info_alias(&k_aux, &i1,
+                                           NULL, 0u, NULL, 0u).code == OS_OK &&
          i1.remove_count >= 2u && i1.insert_count >= 2u && i1.present;
 }
 
@@ -635,7 +649,8 @@ static bool pred_sd_remounted_twice(void)
   static const os_block_alias k_sd = { "sdcard", false };
   os_block_automount_info i0;
 
-  return os_block_automount_get_info_alias(&k_sd, &i0).code == OS_OK &&
+  return os_block_automount_get_info_alias(&k_sd, &i0,
+                                           NULL, 0u, NULL, 0u).code == OS_OK &&
          i0.remove_count >= 1u && i0.insert_count >= 1u &&
          i0.present && i0.mounted && i0.mount_ok_count == 2u;
 }
@@ -645,7 +660,8 @@ static bool pred_aux_removed_three(void)
   static const os_block_alias k_aux = { "auxcard", false };
   os_block_automount_info i1;
 
-  return os_block_automount_get_info_alias(&k_aux, &i1).code == OS_OK &&
+  return os_block_automount_get_info_alias(&k_aux, &i1,
+                                           NULL, 0u, NULL, 0u).code == OS_OK &&
          i1.remove_count >= 3u && !i1.present && !i1.mounted;
 }
 
@@ -700,9 +716,20 @@ int main(void)
   /* 2) Start automount -> initial card present mounts immediately */
   TEST_CHECK(os_block_automount_start(&k_sd, "/mnt/sd", "vfat").code == OS_OK);
   TEST_CHECK(wait_condition_ms(pred_mounted, 1000u));
-  TEST_CHECK(os_block_automount_get_info(&info).code == OS_OK);
+  TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &info,
+                                               NULL, 0u, NULL, 0u).code == OS_OK);
   TEST_CHECK(info.running && info.present && info.mounted && !info.suspended);
   TEST_CHECK(info.mount_ok_count == 1u);
+  TEST_CHECK(info.dev_path == NULL && info.dev_path_len == strlen("/dev/sd0"));
+  TEST_CHECK(info.mount_point == NULL && info.mount_point_len == strlen("/mnt/sd"));
+
+  /* Invalid buffer arguments rejected cleanly */
+  TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &info,
+                                               NULL, 8u, NULL, 0u).code ==
+             OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_block_automount_get_info_at(0u, &info,
+                                            NULL, 0u, NULL, 8u).code ==
+             OS_INVALID_ARGUMENT);
 
   /* 3) Wrong alias returns OS_NOT_FOUND */
   TEST_CHECK(os_block_automount_suspend(&k_aux, false).code == OS_NOT_FOUND);
@@ -713,12 +740,14 @@ int main(void)
    */
   vfs_sim_set_files_open("/mnt/sd", true);
   TEST_CHECK(os_block_automount_suspend(&k_sd, false).code == OS_BUSY);
-  TEST_CHECK(os_block_automount_get_info(&info).code == OS_OK);
+  TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &info,
+                                               NULL, 0u, NULL, 0u).code == OS_OK);
   TEST_CHECK(info.mounted && !info.suspended);
 
   /* 5) force=true succeeds even when files are open, sets suspended=true */
   TEST_CHECK(os_block_automount_suspend(&k_sd, true).code == OS_OK);
-  TEST_CHECK(os_block_automount_get_info(&info).code == OS_OK);
+  TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &info,
+                                               NULL, 0u, NULL, 0u).code == OS_OK);
   TEST_CHECK(!info.mounted && info.suspended);
   TEST_CHECK(g_vfs_umount_force_calls >= 1u);
 
@@ -739,31 +768,37 @@ int main(void)
   TEST_CHECK(wait_condition_ms(pred_inserted_once, 1000u));
   Sleep(25);
 
-  TEST_CHECK(os_block_automount_get_info(&info).code == OS_OK);
+  TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &info,
+                                               NULL, 0u, NULL, 0u).code == OS_OK);
   TEST_CHECK(info.suspended && info.present && !info.mounted);
   TEST_CHECK(info.mount_ok_count == 1u);
 
   /* 7) Resume clears suspended=false and immediately remounts present card */
   TEST_CHECK(os_block_automount_resume(&k_sd).code == OS_OK);
-  TEST_CHECK(os_block_automount_get_info(&info).code == OS_OK);
+  TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &info,
+                                               NULL, 0u, NULL, 0u).code == OS_OK);
   TEST_CHECK(!info.suspended && info.present && info.mounted);
   TEST_CHECK(info.mount_ok_count == 2u);
 
   /* 8) Graceful suspend (force=false) succeeds when no open files */
   TEST_CHECK(os_block_automount_suspend_path("/dev/typed/sdcard", false).code ==
              OS_OK);
-  TEST_CHECK(os_block_automount_get_info(&info).code == OS_OK);
+  TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &info,
+                                               NULL, 0u, NULL, 0u).code == OS_OK);
   TEST_CHECK(info.suspended && !info.mounted);
 
   /* Resume via path */
   TEST_CHECK(os_block_automount_resume_path("/dev/typed/sdcard").code == OS_OK);
-  TEST_CHECK(os_block_automount_get_info(&info).code == OS_OK);
+  TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &info,
+                                               NULL, 0u, NULL, 0u).code == OS_OK);
   TEST_CHECK(!info.suspended && info.mounted);
   TEST_CHECK(info.mount_ok_count == 3u);
 
   /* 9) Stop & reset cleanly unwatch and unmount */
-  TEST_CHECK(os_block_automount_stop().code == OS_OK);
-  TEST_CHECK(os_block_automount_get_info(&info).code == OS_OK);
+  TEST_CHECK(os_block_automount_stop_all().code == OS_OK);
+  TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &info,
+                                               NULL, 0u, NULL, 0u).code ==
+             OS_NOT_FOUND);
   TEST_CHECK(!info.running && !info.mounted && !info.suspended);
   TEST_CHECK(os_block_automount_count() == 0u);
   TEST_CHECK(!vfs_sim_is_mounted("/mnt/sd"));
@@ -785,22 +820,38 @@ int main(void)
     os_block_automount_info i0;
     os_block_automount_info i1;
     os_block_automount_info i2;
+    char dev0[32];
+    char mp0[32];
+    char dev1[32];
+    char mp1[32];
 
-    TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &i0).code == OS_OK);
-    TEST_CHECK(os_block_automount_get_info_alias(&k_aux, &i1).code == OS_OK);
+    TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &i0,
+                                                 dev0, sizeof(dev0),
+                                                 mp0, sizeof(mp0)).code == OS_OK);
+    TEST_CHECK(os_block_automount_get_info_alias(&k_aux, &i1,
+                                                 dev1, sizeof(dev1),
+                                                 mp1, sizeof(mp1)).code == OS_OK);
     TEST_CHECK(i0.running && i0.present && i0.mounted && !i0.suspended);
-    TEST_CHECK(strcmp(i0.dev_path, "/dev/sd0") == 0);
-    TEST_CHECK(strcmp(i0.mount_point, "/mnt/sd0") == 0);
+    TEST_CHECK(i0.dev_path == dev0 && strcmp(i0.dev_path, "/dev/sd0") == 0);
+    TEST_CHECK(i0.mount_point == mp0 && strcmp(i0.mount_point, "/mnt/sd0") == 0);
     TEST_CHECK(i1.running && i1.present && i1.mounted && !i1.suspended);
-    TEST_CHECK(strcmp(i1.dev_path, "/dev/sd1") == 0);
-    TEST_CHECK(strcmp(i1.mount_point, "/mnt/sd1") == 0);
+    TEST_CHECK(i1.dev_path == dev1 && strcmp(i1.dev_path, "/dev/sd1") == 0);
+    TEST_CHECK(i1.mount_point == mp1 && strcmp(i1.mount_point, "/mnt/sd1") == 0);
     TEST_CHECK(vfs_sim_is_mounted("/mnt/sd0") && vfs_sim_is_mounted("/mnt/sd1"));
 
     /* Enumerate via index */
-    TEST_CHECK(os_block_automount_get_info_at(0u, &i0).code == OS_OK);
-    TEST_CHECK(os_block_automount_get_info_at(1u, &i1).code == OS_OK);
-    TEST_CHECK(os_block_automount_get_info_at(2u, &i2).code == OS_NOT_FOUND);
-    TEST_CHECK(!i2.running);
+    TEST_CHECK(os_block_automount_get_info_at(0u, &i0,
+                                              dev0, sizeof(dev0),
+                                              mp0, sizeof(mp0)).code == OS_OK);
+    TEST_CHECK(os_block_automount_get_info_at(1u, &i1,
+                                              dev1, sizeof(dev1),
+                                              mp1, sizeof(mp1)).code == OS_OK);
+    TEST_CHECK(os_block_automount_get_info_at(2u, &i2,
+                                              dev0, sizeof(dev0),
+                                              mp0, sizeof(mp0)).code ==
+               OS_NOT_FOUND);
+    TEST_CHECK(!i2.running && i2.dev_path == NULL && i2.mount_point == NULL);
+    TEST_CHECK(dev0[0] == '\0' && mp0[0] == '\0');
 
     /* Duplicate port or duplicate mount point MUST return OS_BUSY */
     TEST_CHECK(os_block_automount_start(&k_sd, "/mnt/other", "vfat").code ==
@@ -818,7 +869,8 @@ int main(void)
 
   {
     os_block_automount_info i0;
-    TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &i0).code == OS_OK);
+    TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &i0,
+                                                 NULL, 0u, NULL, 0u).code == OS_OK);
     TEST_CHECK(i0.mounted && i0.present && i0.remove_count == 0u &&
                i0.mount_ok_count == 1u);
   }
@@ -839,9 +891,11 @@ int main(void)
   {
     os_block_automount_info i0;
     os_block_automount_info i1;
-    TEST_CHECK(os_block_automount_get_info_path("/dev/typed/sdcard", &i0).code ==
+    TEST_CHECK(os_block_automount_get_info_path("/dev/typed/sdcard", &i0,
+                                                NULL, 0u, NULL, 0u).code ==
                OS_OK);
-    TEST_CHECK(os_block_automount_get_info_path("/dev/typed/auxcard", &i1).code ==
+    TEST_CHECK(os_block_automount_get_info_path("/dev/typed/auxcard", &i1,
+                                                NULL, 0u, NULL, 0u).code ==
                OS_OK);
     TEST_CHECK(!i0.suspended && i0.mounted);
     TEST_CHECK(i1.suspended && !i1.mounted);
@@ -877,15 +931,28 @@ int main(void)
    */
   {
     os_block_automount_info snap0;
-    TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &snap0).code == OS_OK);
+    char snap_dev0[32];
+    char snap_mp0[32];
+    TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &snap0,
+                                                 snap_dev0, sizeof(snap_dev0),
+                                                 snap_mp0, sizeof(snap_mp0)).code ==
+               OS_OK);
     TEST_CHECK(os_block_automount_stop_alias(&k_sd).code == OS_OK);
     TEST_CHECK(strcmp(snap0.dev_path, "/dev/sd0") == 0);
     TEST_CHECK(strcmp(snap0.mount_point, "/mnt/sd0") == 0);
   }
   TEST_CHECK(os_block_automount_count() == 1u);
   TEST_CHECK(!vfs_sim_is_mounted("/mnt/sd0") && vfs_sim_is_mounted("/mnt/sd1"));
-  TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &info).code == OS_NOT_FOUND);
-  TEST_CHECK(info.dev_path[0] == '\0' && info.mount_point[0] == '\0');
+  {
+    char dev_buf[32] = "dirty";
+    char mp_buf[32] = "dirty";
+    TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &info,
+                                                 dev_buf, sizeof(dev_buf),
+                                                 mp_buf, sizeof(mp_buf)).code ==
+               OS_NOT_FOUND);
+    TEST_CHECK(info.dev_path == NULL && info.mount_point == NULL);
+    TEST_CHECK(dev_buf[0] == '\0' && mp_buf[0] == '\0');
+  }
   TEST_CHECK(os_block_automount_stop_alias(&k_sd).code == OS_NOT_FOUND);
 
   g_hw1.present = false;
@@ -913,9 +980,17 @@ int main(void)
   {
     os_block_automount_info snap0;
     os_block_automount_info snap1;
-    TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &snap0).code == OS_OK);
-    TEST_CHECK(os_block_automount_get_info_alias(&k_aux, &snap1).code == OS_OK);
-    TEST_CHECK(os_block_automount_stop().code == OS_OK);
+    char dev0[32];
+    char mp0[32];
+    char dev1[32];
+    char mp1[32];
+    TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &snap0,
+                                                 dev0, sizeof(dev0),
+                                                 mp0, sizeof(mp0)).code == OS_OK);
+    TEST_CHECK(os_block_automount_get_info_alias(&k_aux, &snap1,
+                                                 dev1, sizeof(dev1),
+                                                 mp1, sizeof(mp1)).code == OS_OK);
+    TEST_CHECK(os_block_automount_stop_all().code == OS_OK);
     TEST_CHECK(strcmp(snap0.dev_path, "/dev/sd0") == 0);
     TEST_CHECK(strcmp(snap0.mount_point, "/mnt/sd0") == 0);
     TEST_CHECK(strcmp(snap1.dev_path, "/dev/sd1") == 0);
@@ -924,13 +999,42 @@ int main(void)
   TEST_CHECK(os_block_automount_count() == 0u);
   TEST_CHECK(!vfs_sim_is_mounted("/mnt/sd0") && !vfs_sim_is_mounted("/mnt/sd1"));
 
-  /* 15) Long fstype (> 32 chars) via C99 flexible array succeeds cleanly (ASan) */
+  /* 15) Long mount_point (> 64 chars) & long fstype (> 32 chars) via packed
+   *     C99 flexible array succeeds cleanly with zero fixed path cap!
+   */
   {
+    const char *long_mp =
+      "/mnt/removable/storage/department_alpha/sub_slot_0/very_long_mount_point_over_64_chars";
     const char *long_fs = "custom_long_filesystem_type_name_40chars";
-    TEST_CHECK(os_block_automount_start(&k_sd, "/mnt/sd0", long_fs).code == OS_OK);
+    char small_mp[16];
+    char full_mp[128];
+    char full_dev[32];
+
+    TEST_CHECK(strlen(long_mp) > 64u);
+    TEST_CHECK(os_block_automount_start(&k_sd, long_mp, long_fs).code == OS_OK);
     TEST_CHECK(wait_condition_ms(pred_mounted, 1000u));
-    TEST_CHECK(os_block_automount_stop().code == OS_OK);
+
+    /* Small caller buffer truncates safely & reports exact untruncated length */
+    TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &info,
+                                                 full_dev, sizeof(full_dev),
+                                                 small_mp, sizeof(small_mp)).code ==
+               OS_OK);
+    TEST_CHECK(info.mount_point_len == strlen(long_mp));
+    TEST_CHECK(strlen(small_mp) == sizeof(small_mp) - 1u);
+    TEST_CHECK(strncmp(small_mp, long_mp, sizeof(small_mp) - 1u) == 0);
+
+    /* Full caller buffer retrieves exact untruncated mount_point & dev_path */
+    TEST_CHECK(os_block_automount_get_info_alias(&k_sd, &info,
+                                                 full_dev, sizeof(full_dev),
+                                                 full_mp, sizeof(full_mp)).code ==
+               OS_OK);
+    TEST_CHECK(strcmp(info.dev_path, "/dev/sd0") == 0);
+    TEST_CHECK(strcmp(info.mount_point, long_mp) == 0);
+    TEST_CHECK(vfs_sim_is_mounted(long_mp));
+
+    TEST_CHECK(os_block_automount_stop_all().code == OS_OK);
     TEST_CHECK(os_block_automount_count() == 0u);
+    TEST_CHECK(!vfs_sim_is_mounted(long_mp));
   }
 
   os_platform_reset();

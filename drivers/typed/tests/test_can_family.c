@@ -511,14 +511,16 @@ static const os_driver_entry g_drv_entries[1] =
 static const os_family_entry g_fam_entries[1] =
 {
   {
-    OS_FAMILY_CAN,
-    0u,
-    1u,
-    NULL,
-    0u,
-    (uint8_t *)g_can_devs,
-    sizeof(os_can_dev),
-    MOCK_CAN_COUNT
+    .family = OS_FAMILY_CAN,
+    .family_config_size = 0u,
+    .family_config_align = 1u,
+    .family_fields = NULL,
+    .family_field_count = 0u,
+    .flags = OS_FAMILY_FLAG_SESSION_PARKED,
+    .dev_pool = (uint8_t *)g_can_devs,
+    .dev_stride = sizeof(os_can_dev),
+    .dev_capacity = MOCK_CAN_COUNT,
+    .reset = os_can_family_reset
   }
 };
 

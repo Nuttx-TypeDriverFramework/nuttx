@@ -51,12 +51,7 @@ class WorkspaceTest(unittest.TestCase):
             self.assertFalse(header.exists())
             self.assertFalse((build / ".config").exists())
 
-            content = {"formatVersion": 4, "profile": "ics-stm32h723zg:nsh", "symbols": {
-                "CONFIG_OS_UART": {"type": "bool", "effectiveValue": "y", "origin": "rule"},
-                "CONFIG_OS_DMA": {"type": "bool", "effectiveValue": "y", "origin": "rule"},
-                "CONFIG_SYSTEM_DD": {"type": "tristate", "effectiveValue": "y", "userValue": "y", "origin": "user"},
-                "CONFIG_BASE_DEFCONFIG": {"type": "string", "effectiveValue": "ics-stm32h723zg:nsh-dirty",
-                                          "origin": "identity"}}}
+            content = {"kind": "product", "values": {"CONFIG_SYSTEM_DD": True}}
             choices = json.dumps(content).encode()
             legacy = build / "csconfig-user.json"
             legacy.write_bytes(b'invalid legacy data')
@@ -89,8 +84,7 @@ class WorkspaceTest(unittest.TestCase):
 
             export = [str(runtime), "export-header", "--workspace", str(build), "--user-config"]
             alternate = build.parent / "alternate.csconfig"
-            content["symbols"]["CONFIG_SYSTEM_DD"].update(userValue="n", effectiveValue="n")
-            content["symbols"]["CONFIG_BASE_DEFCONFIG"]["effectiveValue"] = content["profile"]
+            content["values"]["CONFIG_SYSTEM_DD"] = False
             alternate.write_text(json.dumps(content))
             unregistered = subprocess.run([*export, str(alternate)], capture_output=True, text=True)
             self.assertNotEqual(unregistered.returncode, 0)
@@ -99,12 +93,17 @@ class WorkspaceTest(unittest.TestCase):
             self.assertEqual(selections.read_bytes(), choices)
             self.assertEqual(json.loads(alternate.read_bytes()), content)
 
-            content["profile"] = "sim:nsh"
-            selections.write_text(json.dumps(content))
+            mismatched = dict(content, project={
+                "kernel": {"id": "NuttX-ICS", "version": "1.0.0"},
+                "apps": {"id": "NuttX-Apps", "version": "1.0.0"},
+                "packages": {},
+                "board": {"id": "NuttX-ICS.sim", "profile": "nsh"},
+            })
+            selections.write_text(json.dumps(mismatched))
             default_export = [str(runtime), "export-header", "--workspace", str(build)]
             mismatch = subprocess.run(default_export, capture_output=True, text=True)
             self.assertNotEqual(mismatch.returncode, 0)
-            self.assertIn("sim:nsh", mismatch.stderr)
+            self.assertIn("NuttX-ICS.sim:nsh", mismatch.stderr)
             self.assertEqual(header.read_text(), uart)
             selections.write_bytes(alternate.read_bytes())
             subprocess.run(default_export, check=True)

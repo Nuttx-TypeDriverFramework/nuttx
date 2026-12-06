@@ -41,6 +41,12 @@ public interface IMemoryWindowContributor
     IEnumerable<MemoryWindow> MemoryWindows { get; }
 }
 
+public interface IExternalRamBandwidthProvider
+{
+    uint RamBusWidthBits { get; }
+    ulong RamClockHz { get; }
+}
+
 public interface IChip
 {
     string Name { get; }

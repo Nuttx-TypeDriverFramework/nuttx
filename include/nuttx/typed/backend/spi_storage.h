@@ -14,8 +14,6 @@
 extern "C" {
 #endif
 
-#define OS_SPI_DMA_DUMMY_BYTES    64u
-
 typedef struct os_spi_slave_session os_spi_slave_session;
 
 struct os_spi_bus
@@ -57,9 +55,7 @@ struct os_spi_bus
   uintptr_t dummy_tx_bus_addr;
   uintptr_t dummy_rx_bus_addr;
 
-  _Alignas(uintptr_t) uintptr_t sync_storage[64];
-  _Alignas(64) uint8_t dma_dummy_tx[OS_SPI_DMA_DUMMY_BYTES];
-  _Alignas(64) uint8_t dma_dummy_rx[OS_SPI_DMA_DUMMY_BYTES];
+  _Alignas(uint64_t) uint64_t sync_storage[32];
 };
 
 typedef struct os_spi_dev

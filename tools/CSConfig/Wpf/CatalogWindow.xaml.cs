@@ -334,6 +334,7 @@ public partial class CatalogWindow : Window
             ExampleButton.Visibility = demo && host != null ? Visibility.Visible : Visibility.Collapsed;
             BaselineButton.Visibility = demo && host != null ? Visibility.Visible : Visibility.Collapsed;
             WorkspaceButton.Visibility = WorkspaceSaveButton.Visibility = WorkspaceSaveAsButton.Visibility = workspace == null ? Visibility.Collapsed : Visibility.Visible;
+            WorkspaceSaveBaselineButton.Visibility = workspace is { BaselineFile.Length: > 0 } ? Visibility.Visible : Visibility.Collapsed;
             lastExport = null;
             modified = false;
             ExportButton.IsEnabled = workspace == null;
@@ -355,8 +356,24 @@ public partial class CatalogWindow : Window
             {
                 try
                 {
-                    var snapshot = await Task.Run(() => ConvertedConfig.ReadSnapshot(userFile, host?.ConfigExporter.SymbolFormat));
-                    ShowSnapshot(userFile, snapshot, ex.Message);
+                    var format = host?.ConfigExporter.SymbolFormat;
+                    var (product, diagSnapshot) = await Task.Run(() =>
+                    {
+                        var prod = ConvertedConfig.ReadProductFile(userFile, format);
+                        ConvertedConfig.DiagnosticSnapshotFile? diag = null;
+                        string? dir = Path.GetDirectoryName(userFile);
+                        if (!string.IsNullOrEmpty(dir))
+                        {
+                            string candidate = Path.Combine(dir, ConvertedConfig.DiagnosticSnapshotFileName);
+                            if (File.Exists(candidate))
+                            {
+                                try { diag = ConvertedConfig.ReadDiagnosticSnapshot(candidate, format); }
+                                catch { }
+                            }
+                        }
+                        return (prod, diag);
+                    });
+                    ShowSnapshot(userFile, product, diagSnapshot, ex.Message);
                 }
                 catch (Exception readError) { ReportLoadError(readError.Message); }
             }
@@ -384,8 +401,7 @@ public partial class CatalogWindow : Window
         return ConvertedConfig.Load(new SidecarLoadOptions
         {
             EntrySource = module.Source,
-            PrecompiledModules = [module],
-            UserProfileName = "authoring-example"
+            PrecompiledModules = [module]
         });
     }
 
@@ -498,7 +514,11 @@ public partial class CatalogWindow : Window
 
     private sealed record SnapshotRow(string Name, string? UserValue, string? EffectiveValue, string Origin, string Reasons);
 
-    private void ShowSnapshot(string path, ConvertedConfig.SnapshotFile snapshot, string issue)
+    private void ShowSnapshot(
+        string path,
+        ConvertedConfig.ProductFile product,
+        ConvertedConfig.DiagnosticSnapshotFile? diagnosticSnapshot,
+        string issue)
     {
         if (config != null) config.Session.Changed -= ModelChanged;
         config = null;
@@ -511,21 +531,57 @@ public partial class CatalogWindow : Window
         UpdateHardwareView(null);
         selectionPath = path;
         Welcome.Visibility = WorkspaceTabs.Visibility = Editor.Visibility = ExportButton.Visibility = Visibility.Collapsed;
-        WorkspaceSaveButton.Visibility = WorkspaceSaveAsButton.Visibility = RestorePanel.Visibility = Visibility.Collapsed;
+        WorkspaceSaveButton.Visibility = WorkspaceSaveAsButton.Visibility = WorkspaceSaveBaselineButton.Visibility = RestorePanel.Visibility = Visibility.Collapsed;
         WorkspaceButton.Visibility = SnapshotPanel.Visibility = Visibility.Visible;
-        SnapshotIssue.Text = snapshot.Project is { } project
+        SnapshotIssue.Text = product.Project is { } project
             ? (host != null
                 ? host.Workspace.FormatMissingProjectMessage(project, issue)
-                : $"{issue}\n所需内核 {project.Kernel}，应用 {project.Apps}，板配置 {project.Board.Module}/{project.Board.Name}:{project.Board.Config}")
-            : "此快照未记录项目身份。请在原注册项目中重新生成带身份的配置文件。";
+                : $"{issue}\n所需内核 {project.Kernel}，应用 {project.Apps}，板配置 {project.Board}")
+            : "此配置文件未记录项目身份。请在原注册项目中重新生成带身份的配置文件。";
         Status.Foreground = Brushes.DarkSlateGray;
-        Status.Text = $"只读快照    ·    {snapshot.Profile}    ·    {path}";
+        string boardLabel = product.Project?.Board.ToString() ?? "未绑定项目";
+        Status.Text = $"只读配置    ·    {boardLabel}    ·    {path}";
         SnapshotSearch.Clear();
-        var rows = snapshot.Symbols.Select(pair => new SnapshotRow(pair.Key, pair.Value.UserValue ?? "（未指定）",
-            pair.Value.EffectiveValue, pair.Value.Origin, string.Join(Environment.NewLine,
-                (pair.Value.Reasons ?? []).Select(reason => $"{string.Join(", ", reason.Inputs)}  {reason.Location}"))));
-        SnapshotGrid.ItemsSource = rows.ToArray();
-        RuntimeUpdate.Text = $"已保存 {snapshot.Symbols.Count:N0} 个配置项";
+        SnapshotRow[] rows;
+        if (diagnosticSnapshot != null)
+        {
+            rows = diagnosticSnapshot.Symbols.Select(pair => new SnapshotRow(
+                pair.Key,
+                pair.Value.UserValue ?? "（未指定）",
+                pair.Value.EffectiveValue,
+                pair.Value.Origin,
+                string.Join(Environment.NewLine,
+                    (pair.Value.Reasons ?? []).Select(reason => $"{string.Join(", ", reason.Inputs)}  {reason.Location}")))).ToArray();
+            RuntimeUpdate.Text = $"已保存 {diagnosticSnapshot.Symbols.Count:N0} 个诊断快照项";
+        }
+        else
+        {
+            var list = new List<SnapshotRow>(product.Values.Count + (product.Choices?.Count ?? 0));
+            foreach (var (key, val) in product.Values)
+            {
+                list.Add(new SnapshotRow(
+                    key,
+                    ConvertedConfig.FormatJsonValueForDisplay(val),
+                    "（需恢复项目后求值）",
+                    "user",
+                    ""));
+            }
+            if (product.Choices != null)
+            {
+                foreach (var (groupKey, selected) in product.Choices)
+                {
+                    list.Add(new SnapshotRow(
+                        groupKey,
+                        selected,
+                        "（需恢复项目后求值）",
+                        "choice",
+                        ""));
+                }
+            }
+            rows = list.ToArray();
+            RuntimeUpdate.Text = $"已保存 {rows.Length:N0} 个用户配置项";
+        }
+        SnapshotGrid.ItemsSource = rows;
         RuntimeUpdate.ToolTip = null;
     }
 
@@ -1377,6 +1433,33 @@ public partial class CatalogWindow : Window
         var dialog = new SaveFileDialog { Filter = ChoicesFilter, DefaultExt = ".csconfig", FileName = name + ".csconfig",
             Title = "另存配置选择", InitialDirectory = Path.GetDirectoryName(selectionPath) ?? workspace?.WorkspaceDirectory ?? "" };
         if (dialog.ShowDialog(this) == true) SaveDocument(dialog.FileName);
+    }
+
+    private void SaveBaselineClick(object sender, RoutedEventArgs e)
+    {
+        if (config is null || workspace is null || !Fields.Valid) return;
+        string? defaultPath = workspace.BaselineFile;
+        string defaultName = !string.IsNullOrEmpty(defaultPath)
+            ? Path.GetFileNameWithoutExtension(defaultPath) + ".csconfig"
+            : "baseline.csconfig";
+        var dialog = new SaveFileDialog
+        {
+            Filter = ChoicesFilter,
+            DefaultExt = ".csconfig",
+            FileName = defaultName,
+            Title = "保存为板级默认基线",
+            InitialDirectory = !string.IsNullOrEmpty(defaultPath)
+                ? Path.GetDirectoryName(defaultPath) ?? workspace.WorkspaceDirectory
+                : workspace.WorkspaceDirectory
+        };
+        if (dialog.ShowDialog(this) != true) return;
+        try
+        {
+            workspace.SaveBaseline(config, dialog.FileName);
+            Status.Foreground = Brushes.DarkSlateGray;
+            Status.Text = $"已保存板级默认基线  {dialog.FileName}";
+        }
+        catch (Exception ex) { MessageBox.Show(this, ex.Message, "保存基线失败", MessageBoxButton.OK, MessageBoxImage.Error); }
     }
 
     private void SaveDocument(string path)

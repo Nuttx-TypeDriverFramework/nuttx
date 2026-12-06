@@ -112,8 +112,9 @@ public sealed partial class ConvertedConfig
             {
                 var n = Find(name);
                 if (restoring && !n.Visible && InDormantOption(n)) continue;
-                if (maskedDuringRestore != null && maskedDuringRestore.TryGetValue(name, out var effective) &&
-                    (effective == null ? !n.Visible : n.Value == effective)) continue;
+                if (restoring && n.Visible && EffectiveSymbol(name).Origin == "rule" &&
+                    !(HardwareFacts?.Requirements.TryGetValue(name, out var req) == true && req.Required))
+                    continue;
                 if (!n.Visible || value != n.Value)
                     throw new ArgumentException($"Cannot apply {name}={value} ({n.Reason}; effective value {n.Value})");
             }

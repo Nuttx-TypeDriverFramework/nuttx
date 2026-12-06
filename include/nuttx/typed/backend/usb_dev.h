@@ -20,18 +20,14 @@ extern "C" {
 #ifndef CONFIG_OS_USB_DEV_MAX_FUNCTIONS
 #  define CONFIG_OS_USB_DEV_MAX_FUNCTIONS 8
 #endif
-#ifndef CONFIG_OS_USB_DEV_MAX_WATCHERS
-#  define CONFIG_OS_USB_DEV_MAX_WATCHERS 8
-#endif
 #ifndef CONFIG_OS_USB_DEV_MAX_SERIAL_LEN
 #  define CONFIG_OS_USB_DEV_MAX_SERIAL_LEN 32
 #endif
 
 #define OS_USB_DEV_MAX_ENDPOINTS   16u
 #define OS_USB_DEV_MAX_FUNCTIONS   ((uint32_t)CONFIG_OS_USB_DEV_MAX_FUNCTIONS)
-#define OS_USB_DEV_MAX_WATCHERS    ((uint32_t)CONFIG_OS_USB_DEV_MAX_WATCHERS)
 #define OS_USB_DEV_MAX_SERIAL_LEN  ((uint32_t)CONFIG_OS_USB_DEV_MAX_SERIAL_LEN)
-#define OS_USB_DEV_SETUP_DMA_BYTES 32u
+#define OS_USB_SETUP_PKT_BYTES     8u
 
 typedef struct os_usb_dev_family_config_t
 {
@@ -42,9 +38,9 @@ typedef struct os_usb_dev_family_config_t
   os_dtb_bytes       bos_desc;               /* MaxBytes = 256 */
   os_dtb_bytes       msos20_desc;            /* MaxBytes = 512 */
   os_dtb_bytes       string_table;           /* MaxBytes = 512 */
-  uint8_t           *ep0_buf;                /* CRefStorage: _Alignas(32) */
+  uint8_t           *ep0_buf;                /* CRefStorage: cache-line aligned */
   uint32_t           ep0_buf_bytes;
-  uint8_t           *setup_dma_buf;          /* CRefStorage: _Alignas(32) 32B */
+  uint8_t           *setup_dma_buf;          /* CRefStorage: cache-line aligned */
   uint32_t           setup_dma_buf_bytes;
   os_family_dma_caps dma;                    /* Kernel-managed DMA / IRQ caps */
   uint8_t            msos20_vendor_code;     /* Single-source from Host */

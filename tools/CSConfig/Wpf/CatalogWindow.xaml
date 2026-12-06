@@ -282,6 +282,7 @@
                     <Button x:Name="WorkspaceButton" Style="{StaticResource HeaderButtonStyle}" Visibility="Collapsed" Content="打开配置…" ToolTip="Ctrl+O" Command="ApplicationCommands.Open"/>
                     <Button x:Name="WorkspaceSaveButton" Style="{StaticResource HeaderSaveButtonStyle}" Content="保存" ToolTip="Ctrl+S" Command="ApplicationCommands.Save" Visibility="Collapsed"/>
                     <Button x:Name="WorkspaceSaveAsButton" Style="{StaticResource HeaderButtonStyle}" Content="另存为…" ToolTip="Ctrl+Shift+S" Command="ApplicationCommands.SaveAs" Visibility="Collapsed"/>
+                    <Button x:Name="WorkspaceSaveBaselineButton" Style="{StaticResource HeaderButtonStyle}" Content="保存基线…" ToolTip="保存当前配置为板级默认基线 (.csconfig)" Click="SaveBaselineClick" Visibility="Collapsed"/>
                     <Menu x:Name="ExampleFiles" Visibility="Collapsed" VerticalAlignment="Center" Margin="0,0,4,0" Padding="4,3" Background="#214848" Foreground="#EFF7F5">
                         <MenuItem Header="选择文件" Foreground="#EFF7F5" AutomationProperties.Name="选择文件">
                             <MenuItem x:Name="OpenChoicesButton" Foreground="#17302E" Header="打开选择…" Click="OpenChoices"/>

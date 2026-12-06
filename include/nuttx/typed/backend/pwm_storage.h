@@ -7,6 +7,7 @@
 
 #include <nuttx/typed/backend/pwm.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -25,8 +26,15 @@ struct os_pwm_dev
   bool                    open;
   bool                    closing;
   bool                    running;
-  _Alignas(uint64_t) uintptr_t sync_storage[16];
+  _Alignas(uint64_t) uint64_t sync_storage[8];
 };
+
+_Static_assert(sizeof(((struct os_pwm_dev *)0)->sync_storage) ==
+                 8u * sizeof(uint64_t),
+               "os_pwm_dev.sync_storage must be 64 bytes");
+_Static_assert((offsetof(struct os_pwm_dev, sync_storage) %
+                 _Alignof(uint64_t)) == 0u,
+               "os_pwm_dev.sync_storage must be 8-byte aligned");
 
 #ifdef __cplusplus
 }

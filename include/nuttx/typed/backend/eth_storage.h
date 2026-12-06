@@ -8,6 +8,7 @@
 #include <nuttx/typed/backend/eth.h>
 #include <nuttx/typed/backend/netdev_bridge.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -62,8 +63,15 @@ struct os_eth_dev
   os_eth_listener        *listener;
   uint32_t                listener_mask;
 
-  _Alignas(8) uint64_t    sync_storage[32];
+  _Alignas(uint64_t) uint64_t sync_storage[32];
 };
+
+_Static_assert(sizeof(((struct os_eth_dev *)0)->sync_storage) ==
+                 32u * sizeof(uint64_t),
+               "os_eth_dev.sync_storage must be 256 bytes");
+_Static_assert((offsetof(struct os_eth_dev, sync_storage) %
+                 _Alignof(uint64_t)) == 0u,
+               "os_eth_dev.sync_storage must be 8-byte aligned");
 
 #ifdef __cplusplus
 }

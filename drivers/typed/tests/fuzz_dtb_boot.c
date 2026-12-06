@@ -199,11 +199,42 @@ static const os_storage_pool_desc g_fz_spools[] =
 
 static const os_family_entry g_fz_fams[] =
 {
-  { OS_FAMILY_UART, sizeof(os_uart_family_config_t), _Alignof(os_uart_family_config_t),
-    g_fz_ufam_f, 7u, (uint8_t *)g_fz_udevs, sizeof(os_uart_dev), 4u },
-  { OS_FAMILY_BLOCK, sizeof(os_block_family_config_t), _Alignof(os_block_family_config_t),
-    g_fz_bfam_f, 5u, (uint8_t *)g_fz_bdevs, sizeof(os_block_dev), 2u },
-  { OS_FAMILY_SPI, 0u, 1u, NULL, 0u, NULL, 0u, 0u }
+  {
+    .family = OS_FAMILY_UART,
+    .family_config_size = sizeof(os_uart_family_config_t),
+    .family_config_align = _Alignof(os_uart_family_config_t),
+    .family_fields = g_fz_ufam_f,
+    .family_field_count = 7u,
+    .flags = OS_FAMILY_FLAG_SESSION_PARKED,
+    .dev_pool = (uint8_t *)g_fz_udevs,
+    .dev_stride = sizeof(os_uart_dev),
+    .dev_capacity = 4u,
+    .reset = os_uart_family_reset
+  },
+  {
+    .family = OS_FAMILY_BLOCK,
+    .family_config_size = sizeof(os_block_family_config_t),
+    .family_config_align = _Alignof(os_block_family_config_t),
+    .family_fields = g_fz_bfam_f,
+    .family_field_count = 5u,
+    .flags = OS_FAMILY_FLAG_SESSION_PARKED,
+    .dev_pool = (uint8_t *)g_fz_bdevs,
+    .dev_stride = sizeof(os_block_dev),
+    .dev_capacity = 2u,
+    .reset = os_block_family_reset
+  },
+  {
+    .family = OS_FAMILY_SPI,
+    .family_config_size = 0u,
+    .family_config_align = 1u,
+    .family_fields = NULL,
+    .family_field_count = 0u,
+    .flags = OS_FAMILY_FLAG_SESSION_PARKED,
+    .dev_pool = NULL,
+    .dev_stride = 0u,
+    .dev_capacity = 0u,
+    .reset = NULL
+  }
 };
 
 static const os_driver_entry g_fz_drvs[] =

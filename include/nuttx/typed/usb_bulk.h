@@ -67,7 +67,7 @@ os_result os_usb_bulk_abort(os_usb_bulk bulk);
 os_result os_usb_bulk_is_connected(os_usb_bulk bulk, bool *out_connected);
 os_result os_usb_bulk_set_listener(os_usb_bulk bulk,
                                    os_usb_bulk_listener *listener,
-                                   uint32_t mask);
+                                   uint32_t event_mask);
 
 #ifdef __cplusplus
 }

@@ -27,27 +27,31 @@ def install_lab_board(boards):
     shutil.copytree(MODULES / "ICS", boards, ignore=shutil.ignore_patterns("bin", "obj"))
     board = boards / "boards/laboratory-product"
     (boards / "boards/ics-stm32h723zg").rename(board)
+    shutil.rmtree(boards / "boards/ics-stm32h743xi", ignore_errors=True)
     package = boards / "csconfig-package.json"
-    spec = json.loads(package.read_text())
-    spec.update(id="LabBoards", displayName="Laboratory boards")
-    spec["modules"][0].update(id="lab-h723", manifest="boards/laboratory-product/module.json")
-    package.write_text(json.dumps(spec))
+    package.write_text(
+        json.dumps({
+            "id": "LabBoards",
+            "kind": "modules",
+            "version": "1.0.0",
+            "displayName": "Laboratory boards",
+            "modules": ["boards/laboratory-product"],
+        }, indent=2) + "\n",
+        encoding="utf-8",
+    )
     manifest = board / "module.json"
-    spec = json.loads(manifest.read_text())
-    spec.update(target="LabModules::ReferenceBoard", deviceTreeAuthor="devicetree/lab.cs")
-    manifest.write_text(json.dumps(spec))
+    spec = json.loads(manifest.read_text(encoding="utf-8"))
+    spec.update(id="LabBoards.lab-h723", deviceTreeAuthor="devicetree/lab.cs")
+    manifest.write_text(json.dumps(spec, indent=2) + "\n", encoding="utf-8")
     entry = board / "devicetree/lab.cs"
     shutil.rmtree(board / "devicetree/derived", ignore_errors=True)
     (board / "devicetree/board.cs").rename(entry)
     entry.write_text(
-        entry.read_text()
+        entry.read_text(encoding="utf-8")
         .replace('Name => "ics-stm32h723zg"', 'Name => "lab-h723"')
         .replace('"uart1"', '"lab_uart"'),
         encoding="utf-8",
     )
-    baseline = board / "configs/nsh/defconfig"
-    baseline.write_text(baseline.read_text().replace("ICS_STM32H723ZG", "LAB_H723")
-                        .replace("ics-stm32h723zg", "lab-h723"))
     return board
 
 
@@ -88,7 +92,7 @@ internal sealed class NativeRule : Menu
             subprocess.run([*cli, "register", sdk / "nuttx", sdk / "apps", boards, soc, driver, phy],
                            env=env, check=True)
             subprocess.run([*cli, "init", project, "--kernel", "NuttX-ICS", "--apps", "NuttX-Apps",
-                            "--board", "LabBoards/lab-h723", "--config", "nsh"], env=env, check=True)
+                            "--board", "LabBoards.lab-h723", "--config", "nsh"], env=env, check=True)
             subprocess.run(["cmake", "-S", project, "-B", build, "-G", "Ninja"], env=env, check=True)
 
             runtime = Path((build / "csconfig-host.txt").read_text(encoding="utf-8").strip())
@@ -103,9 +107,15 @@ internal sealed class NativeRule : Menu
             subprocess.run([str(runtime), "save-user", "--workspace", str(build), "--output", str(snapshot)],
                            env=env, check=True)
             saved_doc = json.loads(snapshot.read_text(encoding="utf-8"))
-            rule = saved_doc["symbols"]["CONFIG_SOURCE_REQUIRED"]
-            self.assertEqual(rule["reasons"][0]["location"], "modules/ST/stm32h7/source-check/CSConfig.cs:11")
-            self.assertEqual(saved_doc["project"]["board"]["module"], "LabBoards")
+            self.assertEqual(saved_doc["kind"], "product")
+            self.assertNotIn("formatVersion", saved_doc)
+            self.assertNotIn("profile", saved_doc)
+            self.assertNotIn("snapshot", saved_doc)
+            self.assertNotIn("definitionId", saved_doc["project"])
+            self.assertEqual(saved_doc["project"]["board"], {"id": "LabBoards.lab-h723", "profile": "nsh"})
+            diag_doc = json.loads((build / "config-snapshot.json").read_text(encoding="utf-8"))
+            rule = diag_doc["symbols"]["CONFIG_SOURCE_REQUIRED"]
+            self.assertEqual(rule["reasons"][0]["location"], "modules/ST.stm32h7/source-check/CSConfig.cs:11")
 
             published = build / "generated/typed"
             dt_export = ["cmake", "--build", str(build), "--target", "devicetree"]
@@ -257,7 +267,7 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             subprocess.run([*cli, "register", sdk / "nuttx", sdk / "apps", board_pkg, soc_pkg, driver_pkg, phy_pkg],
                            env=env, check=True)
             subprocess.run([*cli, "init", project, "--kernel", "NuttX-ICS", "--apps", "NuttX-Apps",
-                            "--board", "ICS/ics-stm32h723zg", "--config", "nsh"], env=env, check=True)
+                            "--board", "ICS.stm32h723zg", "--config", "nsh"], env=env, check=True)
             subprocess.run(["cmake", "-G", "Ninja", "-S", str(project), "-B", str(build)], env=env, check=True)
 
             self.assertFalse((build / "board-tree").exists())
@@ -362,7 +372,7 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             subprocess.run([*cli, "register", sdk / "nuttx", sdk / "apps", board_pkg, soc_pkg, driver_pkg, phy_pkg],
                            env=env, check=True)
             subprocess.run([*cli, "init", project, "--kernel", "NuttX-ICS", "--apps", "NuttX-Apps",
-                            "--board", "ICS/ics-stm32h723zg", "--config", "nsh"], env=env, check=True)
+                            "--board", "ICS.stm32h723zg", "--config", "nsh"], env=env, check=True)
             subprocess.run(["cmake", "-G", "Ninja", "-S", str(project), "-B", str(ext_ws)], env=env, check=True)
 
             runtime = Path((ext_ws / "csconfig-host.txt").read_text(encoding="utf-8").strip())
@@ -382,11 +392,11 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
                 ["ninja", "-C", str(fw_build), "-t", "targets", "all"],
                 env=env, check=True, capture_output=True, text=True
             ).stdout
-            for required_target in ("menuconfig:", "dtb:", "devicetree:", "config-header:", "ics-h723-typed-uart-sync:"):
+            for required_target in ("menuconfig:", "dtb:", "devicetree:", "config-header:", "firmware-sync:"):
                 self.assertIn(required_target, targets_out)
 
             sync_out = subprocess.run(
-                ["cmake", "--build", str(fw_build), "--target", "ics-h723-typed-uart-sync"],
+                ["cmake", "--build", str(fw_build), "--target", "firmware-sync"],
                 env=env, check=True, capture_output=True, text=True
             )
             self.assertNotIn("Re-running CMake", sync_out.stdout + sync_out.stderr)
@@ -400,7 +410,7 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             self.assertTrue((ext_ws / "generated/typed/onchip_heap_spec.json").is_file())
             self.assertTrue((ext_ws / "include/nuttx/config.h").is_file())
             self.assertTrue((fw_build / "dtb/ics-stm32h723zg.dtb").is_file())
-            self.assertTrue((fw_build / "ics-h723-typed-uart-inputs.stamp").is_file())
+            self.assertTrue((fw_build / "firmware-inputs.stamp").is_file())
 
             edits = work / "edits.json"
             edits.write_text(json.dumps({"CONFIG_ARMV7M_DCACHE_WRITETHROUGH": "y"}), encoding="utf-8")

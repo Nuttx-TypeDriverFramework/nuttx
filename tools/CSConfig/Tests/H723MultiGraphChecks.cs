@@ -25,7 +25,15 @@ try
         throw new ArgumentException("This fixture requires two UARTs and one SDMMC block device on main board.");
 
     var chip = STM32H723ZGT6.Chip;
-    var clk = (Stm32H7ClockPlanAdapter)baseProfile.MainPlatform.Clock;
+    var clk = Stm32H7Clock.From(new H723ClockPlan
+    {
+        HseCrystalHz = 8_000_000,
+        Pll1Source = Pll1ClockSource.HseCrystal,
+        Pll1M = 4, Pll1N = 275, Pll1P = 1,
+        SystemSource = SystemClockSource.Pll1P,
+        CpuDivider = 1, AhbDivider = 2,
+        Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+    });
 
     // 1. Conflicting selections must be rejected by HardwareProfile.From / IPlatform.Validate.
     ExpectError("duplicate device name", new CustomH7Board(
@@ -1551,11 +1559,11 @@ static HardwareProfile LoadRoslynBoard(
     var dir = Directory.CreateTempSubdirectory("csconfig-roslyn-graph-");
     try
     {
-        string manifestText = File.ReadAllText(boardManifestTemplate);
+        var manifestObj = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(boardManifestTemplate))!.AsObject();
         if (authorRelPath != "devicetree/board.cs")
-            manifestText = manifestText.Replace("devicetree/board.cs", authorRelPath, StringComparison.Ordinal);
+            manifestObj["deviceTreeAuthor"] = authorRelPath;
         string manifestPath = Path.Combine(dir.FullName, "module.json");
-        File.WriteAllText(manifestPath, manifestText);
+        File.WriteAllText(manifestPath, manifestObj.ToJsonString());
 
         foreach (var (relPath, content) in filesMap)
         {
@@ -1870,9 +1878,9 @@ static void RunSdmmcGraphAndCrossCompileChecks(
             !fwC.Contains(".pll2_m = 4u", StringComparison.Ordinal) ||
             !fwC.Contains(".pll2_n = 200u", StringComparison.Ordinal) ||
             !fwC.Contains(".pll2_r = 2u", StringComparison.Ordinal) ||
-            !fwC.Contains("0x00000000000002ecULL", StringComparison.Ordinal))
+            !fwC.Contains("0x00000000000006ecULL", StringComparison.Ordinal))
         {
-            throw new Exception("Generated typed_firmware.c is missing expected SDMMC driver, PLL2R clock fields, or FlashMastersMask (0x2ecULL = DMA1|DMA2|MDMA|SDMMC1|SDMMC2|USB1_OTG_HS).");
+            throw new Exception("Generated typed_firmware.c is missing expected SDMMC driver, PLL2R clock fields, or FlashMastersMask (0x6ecULL = DMA1|DMA2|MDMA|SDMMC1|SDMMC2|USB1_OTG_HS|LTDC).");
         }
 
         byte[] mainDtbBytes = File.ReadAllBytes(Path.Combine(genTyped, "board.dtb"));
@@ -2363,8 +2371,7 @@ sealed class MainH723TestBoard : BoardDefinition
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
-        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        Baseline = "configs/nsh/defconfig"
+        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024)
     };
 }
 
@@ -2525,8 +2532,7 @@ sealed class IrqOnlyMainBoard : BoardDefinition
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
-        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024),
-        Baseline = "configs/nsh/defconfig"
+        Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024)
     };
 }
 
@@ -2556,8 +2562,7 @@ sealed class IrqMainWithDmaSupportBoard : BoardDefinition
         AlsoSupport =
         [
             UartFamily.Support(Stm32H7UartNode.DriverRef, maxDevices: 2, txTransport: TransportMode.Dma, rxTransport: TransportMode.Dma)
-        ],
-        Baseline = "configs/nsh/defconfig"
+        ]
     };
 }
 

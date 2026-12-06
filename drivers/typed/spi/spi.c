@@ -10,11 +10,6 @@
 #include <nuttx/typed/dma.h>
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/spi.h>
-#ifdef __NuttX__
-#  include <nuttx/kmalloc.h>
-#else
-#  include <stdlib.h>
-#endif
 #include <string.h>
 
 typedef struct spi_close_waiter
@@ -61,7 +56,7 @@ _Static_assert(sizeof(os_spi) == 4u,
 _Static_assert(sizeof(spi_sync_priv) <=
                sizeof(((struct os_spi_bus *)0)->sync_storage),
                "os_spi_bus.sync_storage too small for spi_sync_priv");
-_Static_assert(_Alignof(spi_sync_priv) <= _Alignof(uintptr_t),
+_Static_assert(_Alignof(spi_sync_priv) <= _Alignof(uint64_t),
                "os_spi_bus.sync_storage alignment mismatch");
 
 static spinlock_t g_spi_list_lock = SP_UNLOCKED;
@@ -69,27 +64,15 @@ static os_spi_bus *g_spi_buses_head;
 static uint16_t g_spi_next_session_id;
 static uint16_t g_spi_next_session_gen;
 
-#ifdef __NuttX__
 static inline os_spi_slave_session *spi_session_zalloc(void)
 {
-  return (os_spi_slave_session *)kmm_zalloc(sizeof(os_spi_slave_session));
+  return (os_spi_slave_session *)os_typed_zalloc(sizeof(os_spi_slave_session));
 }
 
 static inline void spi_session_free(os_spi_slave_session *s)
 {
-  kmm_free(s);
+  os_typed_free(s);
 }
-#else
-static inline os_spi_slave_session *spi_session_zalloc(void)
-{
-  return (os_spi_slave_session *)calloc(1u, sizeof(os_spi_slave_session));
-}
-
-static inline void spi_session_free(os_spi_slave_session *s)
-{
-  free(s);
-}
-#endif
 
 static inline os_result spi_res(uint16_t code)
 {
@@ -1381,8 +1364,8 @@ static os_result setup_spi_dma_streams(os_spi_bus *bus,
         {
           res = os_dma_prepare_fixed_byte(bus->config.dma.tx_master_id,
                                           OS_DMA_DIR_TX,
-                                          bus->dma_dummy_tx,
-                                          sizeof(bus->dma_dummy_tx),
+                                          NULL,
+                                          0u,
                                           0xFFu,
                                           bus->config.dma.tx_align_bytes,
                                           &bus->dummy_tx_bus_addr,
@@ -1412,8 +1395,8 @@ static os_result setup_spi_dma_streams(os_spi_bus *bus,
 
   res = os_dma_prepare_fixed_byte(bus->config.dma.rx_master_id,
                                   OS_DMA_DIR_RX,
-                                  bus->dma_dummy_rx,
-                                  sizeof(bus->dma_dummy_rx),
+                                  NULL,
+                                  0u,
                                   0x00u,
                                   bus->config.dma.rx_align_bytes,
                                   &bus->dummy_rx_bus_addr,

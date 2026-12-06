@@ -50,8 +50,8 @@ typedef enum os_sdmmc_resp_kind
 typedef enum os_sdmmc_cmd_flags
 {
   OS_SDMMC_CMD_FLAG_NONE       = 0u,
-  OS_SDMMC_CMD_FLAG_DATA_XFER  = 1u << 0, /* 带数据阶段命令（H7 v2 原子置位 CMDTRANS） */
-  OS_SDMMC_CMD_FLAG_ABORT_XFER = 1u << 1  /* 中止传输命令 CMD12（H7 v2 原子置位 CMDSTOP） */
+  OS_SDMMC_CMD_FLAG_DATA_XFER  = 1u << 0, /* 带数据阶段命令（硬件控制器随命令原子置位数据启动标志） */
+  OS_SDMMC_CMD_FLAG_ABORT_XFER = 1u << 1  /* 中止传输命令 CMD12（硬件控制器随命令原子置位传输中止标志） */
 } os_sdmmc_cmd_flags;
 
 typedef struct os_sdmmc_cmd
@@ -76,7 +76,7 @@ typedef struct os_sdmmc_slot_caps
 {
   os_sdmmc_bus_width    max_bus_width;          /* 硬件布线最大位宽：1、4 或 8 */
   os_sdmmc_media_policy media_policy;           /* AUTO / SD_ONLY / EMMC_ONLY */
-  uint32_t              max_data_bytes;         /* 单次硬件 DLEN 上限，必须严格为 512B 整数倍（如 H7 为 0x01FFFE00u = 65535u * 512u） */
+  uint32_t              max_data_bytes;         /* 单次硬件数据长度上限，必须严格为 512B 整数倍（例如 0x01FFFE00u = 65535u * 512u） */
   bool                  removable;              /* 是否为可插拔卡槽 */
   bool                  has_card_detect;        /* 是否具备硬件 CD 电平检测脚 */
   bool                  has_card_detect_irq;    /* CD 脚是否已挂接双边沿异步中断（无中断轮询脚为 false，需配 CMD13 活体换卡复核） */
@@ -165,7 +165,7 @@ struct os_sdmmc_slot
   bool                  supports_cmd23;     /* SCR CMD23 位或 eMMC 原生支持 */
   bool                  emmc_supports_trim; /* EXT_CSD SEC_FEATURE_SUPPORT bit 4 */
   volatile bool         abort_requested;
-  _Alignas(uintptr_t) uintptr_t sync_storage[32];
+  _Alignas(uint64_t) uint64_t sync_storage[16];
   _Alignas(64) uint8_t  ctrl_scratch[512];  /* 64B 对齐控制面缓冲（SCR 8B / CMD6 64B / EXT_CSD 512B） */
 };
 
@@ -177,11 +177,11 @@ _Static_assert(_Alignof(struct os_sdmmc_slot) >= 64u,
 _Static_assert((offsetof(struct os_sdmmc_slot, ctrl_scratch) % 64u) == 0u,
                "os_sdmmc_slot.ctrl_scratch must be 64-byte aligned");
 _Static_assert(sizeof(((struct os_sdmmc_slot *)0)->sync_storage) ==
-               32u * sizeof(uintptr_t),
-               "os_sdmmc_slot.sync_storage must be 32 uintptr_t words");
+               16u * sizeof(uint64_t),
+               "os_sdmmc_slot.sync_storage must be 16 uint64_t words");
 _Static_assert((offsetof(struct os_sdmmc_slot, sync_storage) %
-                _Alignof(uintptr_t)) == 0u,
-               "os_sdmmc_slot.sync_storage must be uintptr_t aligned");
+                _Alignof(uint64_t)) == 0u,
+               "os_sdmmc_slot.sync_storage must be uint64_t aligned");
 
 os_result os_sdmmc_slot_init(os_sdmmc_slot *slot,
                              const os_device_desc *dev,

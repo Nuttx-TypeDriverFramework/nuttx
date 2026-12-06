@@ -18,7 +18,7 @@ string nuttxRoot = args.Length > 0
 string repoRoot = Path.GetFullPath(Path.Combine(nuttxRoot, ".."));
 string boardManifest = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "module.json");
 string socManifest = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "module.json");
-string baseDefconfig = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs", "nsh", "defconfig");
+string baseBaseline = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs", "nsh.csconfig");
 var h723 = STM32H723ZGT6.Chip;
 
 // 1. Positive: Real ICS V1.3 board + derived board_b sharing exact firmware fingerprint
@@ -75,7 +75,7 @@ var h723 = STM32H723ZGT6.Chip;
             "key0 DTB encoding mismatch.");
 
         // Verify phy_rst (PF10, activeLow=true, assertedInitially=false) has initial_high=true in pin resource!
-        var phyRstNode = (Stm32H7GpioNode)profile.MainPlatform.Devices.Single(d => d.Name == "phy_rst");
+        var phyRstNode = profile.MainPlatform.Devices.Single(d => d.Name == "phy_rst");
         Check(phyRstNode is IGpioNode, "Stm32H7GpioNode must implement chip-neutral IGpioNode.");
         uint phyPinSpec = ExtractSinglePinSpec(phyRstNode);
         Check(Stm32H7PinSpec.InitialHigh(phyPinSpec),
@@ -96,7 +96,7 @@ var h723 = STM32H723ZGT6.Chip;
         }
 
         // Verify CSConfig derivation on V1.3
-        var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, defconfig: baseDefconfig);
+        var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, baseline: baseBaseline);
         Check(cfg.Find("OS_GPIO").Value == "y" && !cfg.Find("OS_GPIO").Editable &&
               cfg.Find("STM32H7_GPIO_DRIVER").Value == "y" && !cfg.Find("STM32H7_GPIO_DRIVER").Editable &&
               cfg.Find("TESTING_TYPED_GPIO_TEST").Value == "y",
@@ -216,7 +216,7 @@ var h723 = STM32H723ZGT6.Chip;
           fwC.Contains("stm32h7_gpio_driver", StringComparison.Ordinal),
         "AlsoSupport(Stm32H7Gpio.Support(maxDevices: 2)) must allocate g_os_gpio_devs[2u] and include stm32h7_gpio_driver.");
 
-    var cfgAlso = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profileOk, defconfig: baseDefconfig);
+    var cfgAlso = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profileOk, baseline: baseBaseline);
     Check(cfgAlso.Find("OS_GPIO").Value == "y" &&
           cfgAlso.Find("OS_GPIO").ReadOnlyReason.Contains("Firmware.AlsoSupport[0] (STM32H7_GPIO_DRIVER)", StringComparison.Ordinal) &&
           cfgAlso.Find("STM32H7_GPIO_DRIVER").Value == "y" &&
@@ -238,7 +238,7 @@ var h723 = STM32H723ZGT6.Chip;
 
 Console.WriteLine("GpioFamilyChecks passed.");
 
-static uint ExtractSinglePinSpec(Stm32H7GpioNode node)
+static uint ExtractSinglePinSpec(IDeviceNode node)
 {
     var pinRes = node.Resources.Single(r => r.Provider.Kind == ResourceKind.Pin);
     var pinCfg = (CStruct)pinRes.Config;

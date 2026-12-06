@@ -12,6 +12,7 @@
 | `<nuttx/typed/block.h>` | Managed block storage session API (`os_block`, `os_block_get_info`, `os_block_read`, `os_block_write`, `os_block_sync`, `os_block_trim`, `os_block_abort`, `os_block_watch_media`, `os_block_unwatch_media`, `os_block_automount_suspend`, `os_block_automount_resume`). |
 | `<nuttx/typed/can.h>` | Public typed driver framework header. |
 | `<nuttx/typed/console.h>` | Early-to-late `/dev/console` handoff lifecycle hooks. |
+| `<nuttx/typed/display.h>` | Public typed driver framework header. |
 | `<nuttx/typed/dma.h>` | Multi-master memory topology, D-Cache maintenance hooks (`clean`/`invalidate`/`clean_invalidate`), `os_transport_mode` (`Poll`/`Irq`/`Dma`), `os_family_dma_caps`, Cache-Line-aligned bounce pools, circular RX helpers, and segmented `os_dma_stream` API. |
 | `<nuttx/typed/driver.h>` | Typed driver descriptor and `OS_DRIVER` / `OS_DRIVER_DECLARE` registration macros. |
 | `<nuttx/typed/eth.h>` | Public typed driver framework header. |
@@ -34,6 +35,7 @@
 | `<nuttx/typed/backend/adc_stream.h>` | Public typed driver framework header. |
 | `<nuttx/typed/backend/block.h>` | Intrusive `os_block_backend` contract, `os_block_family_config_t` (`vfs_path`, sector bounce slice, `os_family_dma_caps`), and media event notification helpers. |
 | `<nuttx/typed/backend/can.h>` | Public typed driver framework header. |
+| `<nuttx/typed/backend/display.h>` | Public typed driver framework header. |
 | `<nuttx/typed/backend/eth.h>` | Public typed driver framework header. |
 | `<nuttx/typed/backend/gpio.h>` | Public typed driver framework header. |
 | `<nuttx/typed/backend/i2c.h>` | Public typed driver framework header. |
@@ -49,6 +51,7 @@
 | `<nuttx/typed/backend/adc_stream_storage.h>` | Public typed driver framework header. |
 | `<nuttx/typed/backend/block_storage.h>` | Static storage definition `os_block_dev` (restricted to generated `typed_firmware.c` and block family runtime). |
 | `<nuttx/typed/backend/can_storage.h>` | Public typed driver framework header. |
+| `<nuttx/typed/backend/display_storage.h>` | Public typed driver framework header. |
 | `<nuttx/typed/backend/eth_storage.h>` | Public typed driver framework header. |
 | `<nuttx/typed/backend/gpio_storage.h>` | Public typed driver framework header. |
 | `<nuttx/typed/backend/i2c_storage.h>` | Public typed driver framework header. |
@@ -99,10 +102,11 @@
 Managed block storage session API (`os_block`, `os_block_get_info`, `os_block_read`, `os_block_write`, `os_block_sync`, `os_block_trim`, `os_block_abort`, `os_block_watch_media`, `os_block_unwatch_media`, `os_block_automount_suspend`, `os_block_automount_resume`).
 
 - **Types**: `os_block`, `os_block_alias`, `os_block_media_kind`, `os_block_flags`, `os_block_info`, `os_block_event_mask`, `os_block_listener`, `os_block_media_state`, `os_block_automount_info`
-- **Macros**: `CONFIG_OS_BLOCK_AUTOMOUNT_PATH_MAX`, `OS_BLOCK_AUTOMOUNT_PATH_MAX`
+- **Macros**: `OS_BLOCK_INVALID`
 - **Functions**:
   - `os_block_open(const os_block_alias *alias, os_block *out)`
   - `os_block_open_path(const char *path, os_block *out)`
+  - `os_block_open_device(const struct os_device_desc *dev, os_block *out)`
   - `os_block_close(os_block blk, os_deadline deadline)`
   - `os_block_get_info(os_block blk, os_block_info *out)`
   - `os_block_read(os_block blk, uint64_t start_lba, uint8_t *buf, uint32_t sector_count, os_deadline deadline)`
@@ -113,22 +117,23 @@ Managed block storage session API (`os_block`, `os_block_get_info`, `os_block_re
   - `os_block_set_listener(os_block blk, os_block_listener *listener, uint32_t event_mask)`
   - `os_block_watch_media(const os_block_alias *alias, os_block_listener *listener, uint32_t event_mask, os_block_media_state *out_initial_state)`
   - `os_block_watch_media_path(const char *path, os_block_listener *listener, uint32_t event_mask, os_block_media_state *out_initial_state)`
+  - `os_block_watch_media_device(const struct os_device_desc *dev, os_block_listener *listener, uint32_t event_mask)`
   - `os_block_unwatch_media(const os_block_alias *alias, os_block_listener *listener)`
   - `os_block_unwatch_media_path(const char *path, os_block_listener *listener)`
+  - `os_block_unwatch_media_device(const struct os_device_desc *dev, os_block_listener *listener)`
   - `os_block_automount_start(const os_block_alias *alias, const char *mount_point, const char *fstype)`
   - `os_block_automount_start_path(const char *path, const char *mount_point, const char *fstype)`
-  - `os_block_automount_stop(void)`
+  - `os_block_automount_stop_all(void)`
   - `os_block_automount_stop_alias(const os_block_alias *alias)`
   - `os_block_automount_stop_path(const char *path)`
   - `os_block_automount_suspend(const os_block_alias *alias, bool force)`
   - `os_block_automount_resume(const os_block_alias *alias)`
   - `os_block_automount_suspend_path(const char *path, bool force)`
   - `os_block_automount_resume_path(const char *path)`
-  - `os_block_automount_get_info(os_block_automount_info *out)`
-  - `os_block_automount_get_info_alias(const os_block_alias *alias, os_block_automount_info *out)`
-  - `os_block_automount_get_info_path(const char *path, os_block_automount_info *out)`
+  - `os_block_automount_get_info_alias(const os_block_alias *alias, os_block_automount_info *out, char *dev_path_buf, size_t dev_path_buf_size, char *mount_point_buf, size_t mount_point_buf_size)`
+  - `os_block_automount_get_info_path(const char *path, os_block_automount_info *out, char *dev_path_buf, size_t dev_path_buf_size, char *mount_point_buf, size_t mount_point_buf_size)`
   - `os_block_automount_count(void)`
-  - `os_block_automount_get_info_at(uint32_t index, os_block_automount_info *out)`
+  - `os_block_automount_get_info_at(uint32_t index, os_block_automount_info *out, char *dev_path_buf, size_t dev_path_buf_size, char *mount_point_buf, size_t mount_point_buf_size)`
 
 ## `<nuttx/typed/can.h>`
 
@@ -158,12 +163,36 @@ Early-to-late `/dev/console` handoff lifecycle hooks.
   - `os_console_early_initialize(void)`
   - `os_console_late_initialize(void)`
 
+## `<nuttx/typed/display.h>`
+
+- **Types**: `os_display`, `os_display_alias`, `os_display_pixel_format`, `os_display_caps`, `os_display_present_mode`, `os_display_map_mode`, `os_display_fb_flags`, `os_display_event_mask`, `os_display_listener`, `os_display_rect`, `os_display_fb_spec`, `os_display_fb`, `os_display_info`, `os_display_state`
+- **Macros**: `OS_DISPLAY_INVALID`, `OS_DISPLAY_FMT_BIT(fmt)`, `OS_DISPLAY_EV_ALL`, `OS_DISPLAY_BRIGHTNESS_MAX_PPM`
+- **Functions**:
+  - `os_display_open(const os_display_alias *alias, os_display *out)`
+  - `os_display_open_path(const char *path, os_display *out)`
+  - `os_display_open_device(const struct os_device_desc *dev, os_display *out)`
+  - `os_display_close(os_display disp, os_deadline deadline)`
+  - `os_display_abort(os_display disp)`
+  - `os_display_get_info(os_display disp, os_display_info *out)`
+  - `os_display_get_state(os_display disp, os_display_state *out)`
+  - `os_display_set_power(os_display disp, os_display_power_state state, os_deadline deadline)`
+  - `os_display_set_brightness(os_display disp, uint32_t brightness_ppm)`
+  - `os_display_fb_alloc(os_display disp, const os_display_fb_spec *spec, os_display_fb *out_fb)`
+  - `os_display_fb_free(os_display disp, os_display_fb *fb)`
+  - `os_display_fb_wrap(os_display disp, uint8_t *cpu_addr, uint32_t size_bytes, uint32_t stride_bytes, const os_display_fb_spec *spec, os_display_fb *out_fb)`
+  - `os_display_fb_in_use(os_display disp, const os_display_fb *fb)`
+  - `os_display_fb_map_cpu(os_display_fb *fb, os_display_map_mode mode, uint8_t **out_ptr)`
+  - `os_display_fb_unmap_cpu(os_display_fb *fb)`
+  - `os_display_present(os_display disp, os_display_fb *fb, const os_display_rect *dirty_rects, uint32_t dirty_count, os_display_present_mode mode, os_deadline deadline)`
+  - `os_display_wait_vsync(os_display disp, uint64_t *out_vsync_seq, os_deadline deadline)`
+  - `os_display_set_listener(os_display disp, os_display_listener *listener, uint32_t event_mask)`
+
 ## `<nuttx/typed/dma.h>`
 
 Multi-master memory topology, D-Cache maintenance hooks (`clean`/`invalidate`/`clean_invalidate`), `os_transport_mode` (`Poll`/`Irq`/`Dma`), `os_family_dma_caps`, Cache-Line-aligned bounce pools, circular RX helpers, and segmented `os_dma_stream` API.
 
-- **Types**: `os_dma_dir`, `os_memory_access`, `os_cache_policy`, `os_memory_window`, `os_cache_ops`, `os_transport_mode`, `os_family_dma_caps`, `os_dma_heap_desc`, `os_onchip_heap_entry`, `os_onchip_heap_table_header`, `os_dma_mapping`, `os_dma_stream`, `os_dma_heap_info`
-- **Macros**: `OS_CACHE_ALIGNED(n)`, `OS_ONCHIP_HEAP_TABLE_MAGIC`, `OS_ONCHIP_HEAP_TABLE_VERSION`, `OS_DMA_MAPPING_NONE`
+- **Types**: `os_dma_dir`, `os_dma_heap_tier`, `os_dma_alloc_policy`, `os_dma_sync_op`, `os_memory_access`, `os_cache_policy`, `os_memory_window`, `os_cache_ops`, `os_transport_mode`, `os_family_dma_caps`, `os_dma_heap_desc`, `os_onchip_heap_entry`, `os_onchip_heap_table_header`, `os_dma_mapping`, `os_dma_stream`, `os_dma_heap_info`
+- **Macros**: `OS_DMA_MASTER_CPU`, `OS_CACHE_ALIGNED(n)`, `OS_ONCHIP_HEAP_TABLE_MAGIC`, `OS_ONCHIP_HEAP_TABLE_VERSION`, `OS_DMA_MAPPING_NONE`
 - **Functions**:
   - `os_dma_reset(void)`
   - `os_dma_set_memory_topology(const os_memory_topology *topo)`
@@ -174,7 +203,9 @@ Multi-master memory topology, D-Cache maintenance hooks (`clean`/`invalidate`/`c
   - `os_dma_apply_onchip_heaps(const os_onchip_heap_table_header *hdr)`
   - `os_dma_register_heap(const os_dma_heap_desc *desc)`
   - `os_dma_unregister_heap(const char *heap_name)`
-  - `os_dma_alloc(uint8_t master_id, size_t bytes, size_t align, uint8_t **out_cpu_addr, uintptr_t *out_dma_addr)`
+  - `os_dma_alloc(uint8_t master_id, os_dma_alloc_policy policy, size_t bytes, size_t align, uint8_t **out_cpu_addr, uintptr_t *out_dma_addr)`
+  - `os_dma_resolve_range(uint8_t master_id, uintptr_t cpu_addr, size_t len, uint8_t req_access, uintptr_t *out_dma_addr)`
+  - `os_dma_sync_range(uintptr_t cpu_addr, size_t len, os_dma_sync_op op)`
   - `os_dma_alloc_from_heap(const char *heap_name, size_t bytes, size_t align, uint8_t **out_cpu_addr, uintptr_t *out_dma_addr)`
   - `os_dma_free(uint8_t *cpu_addr)`
   - `os_dma_update_window_policy(uintptr_t cpu_base, size_t size, uint8_t access, uint8_t cache_policy, uint16_t cache_line_bytes)`
@@ -276,7 +307,7 @@ NOR/NAND flash MTD storage session API (`os_mtd_get_info`, `os_mtd_read`, `os_mt
 Standard FDT (`0xd00dfeed`) validation, `os_device_desc`, `os_platform_boot` / `os_platform_boot_partition` / `os_platform_boot_late`, SoC lifecycle hooks, `os_board_late_hook`, alias/path resolution, and resource helpers.
 
 - **Types**: `os_dtb_bytes`, `os_boot_flags`, `os_dtb_field_kind`, `os_dtb_field_desc`, `os_family_entry`, `os_storage_pool_desc`, `os_driver_entry`, `os_provider_entry`, `os_device_state`, `os_device_desc`, `os_alias_entry`, `os_platform_boot_desc`
-- **Macros**: `OS_DTB_FDT_MAGIC`, `OS_DTB_FORMAT_VERSION`, `OS_DTB_FINGERPRINT_BYTES`, `OS_DTB_BYTES_MAX_LEN`, `OS_BOOT_FALLBACK_DTB`, `OS_BOOT_FINGERPRINT_MISMATCH`
+- **Macros**: `OS_DTB_FDT_MAGIC`, `OS_DTB_FORMAT_VERSION`, `OS_DTB_FINGERPRINT_BYTES`, `OS_DTB_BYTES_MAX_LEN`, `OS_FAMILY_FLAG_SESSION_PARKED`
 - **Functions**:
   - `os_dtb_valid(const uint8_t *blob, uint32_t max_bytes, const uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES])`
   - `os_dtb_check(const uint8_t *blob, uint32_t max_bytes, const uint8_t expected_fingerprint[OS_DTB_FINGERPRINT_BYTES], uint32_t *out_boot_flags)`
@@ -308,6 +339,7 @@ Standard FDT (`0xd00dfeed`) validation, `os_device_desc`, `os_platform_boot` / `
   - `os_device_pin_apply(const os_device_desc *dev)`
   - `os_device_pin_release(const os_device_desc *dev)`
   - `os_device_irq_attach(const os_device_desc *dev, uint32_t index, os_irq_listener *listener)`
+  - `os_device_irq_detach(const os_device_desc *dev, uint32_t index)`
   - `os_device_irq_enable(const os_device_desc *dev)`
   - `os_device_irq_disable(const os_device_desc *dev)`
   - `os_device_dma_reserve(const os_device_desc *dev)`
@@ -328,6 +360,7 @@ Shared infrastructure resource providers (`CLOCK`, `PIN`, `IRQ`, `DMA`) and decl
 - **Functions**:
   - `os_pwm_open(const os_pwm_alias *alias, os_pwm *out)`
   - `os_pwm_open_path(const char *path, os_pwm *out)`
+  - `os_pwm_open_device(const struct os_device_desc *dev, os_pwm *out)`
   - `os_pwm_close(os_pwm pwm)`
   - `os_pwm_start(os_pwm pwm)`
   - `os_pwm_stop(os_pwm pwm)`
@@ -343,7 +376,7 @@ Shared infrastructure resource providers (`CLOCK`, `PIN`, `IRQ`, `DMA`) and decl
 Multi-slave SPI bus session API with per-transaction bus arbitration and `keep_cs_active` sequences.
 
 - **Types**: `os_spi`, `os_spi_alias`, `os_spi_mode`, `os_spi_slave_config`, `os_spi_transfer_desc`
-- **Macros**: `OS_SPI_CS_NONE`
+- **Macros**: `OS_SPI_INVALID`, `OS_SPI_CS_NONE`
 - **Functions**:
   - `os_spi_open(const os_spi_alias *alias, const os_spi_slave_config *slave, os_spi *out)`
   - `os_spi_open_path(const char *path, const os_spi_slave_config *slave, os_spi *out)`
@@ -369,10 +402,12 @@ Status codes, error domains, init levels, deadlines, and intrusive container rec
 
 Point-to-point exclusive UART session API (`open -> send / read -> close`), single kernel RX ring, `os_uart_listener`, and diagnostics.
 
-- **Types**: `os_uart`, `os_uart_alias`, `os_uart_parity`, `os_uart_line`, `os_uart_rx_flags`, `os_uart_rx_info`, `os_uart_event_mask`, `os_uart_listener`, `os_uart_state`
+- **Types**: `os_uart`, `os_uart_alias`, `os_uart_parity`, `os_uart_line`, `os_uart_rx_flags`, `os_uart_rx_info`, `os_uart_event_mask`, `os_uart_listener`, `os_uart_info`, `os_uart_state`
+- **Macros**: `OS_UART_INVALID`
 - **Functions**:
   - `os_uart_open(const os_uart_alias *alias, os_uart *out)`
   - `os_uart_open_path(const char *path, os_uart *out)`
+  - `os_uart_open_device(const struct os_device_desc *dev, os_uart *out)`
   - `os_uart_close(os_uart uart, os_deadline deadline)`
   - `os_uart_configure(os_uart uart, const os_uart_line *line)`
   - `os_uart_set_listener(os_uart uart, os_uart_listener *listener, uint32_t event_mask)`
@@ -380,6 +415,7 @@ Point-to-point exclusive UART session API (`open -> send / read -> close`), sing
   - `os_uart_drain(os_uart uart, os_deadline deadline)`
   - `os_uart_read(os_uart uart, uint8_t *buf, uint32_t cap, os_deadline deadline, os_uart_rx_info *out)`
   - `os_uart_abort(os_uart uart)`
+  - `os_uart_get_info(os_uart uart, os_uart_info *out)`
   - `os_uart_get_state(os_uart uart, os_uart_state *out)`
 
 ## `<nuttx/typed/usb_bulk.h>`
@@ -396,7 +432,7 @@ Typed USB Vendor Bulk (WinUSB) packet API (`os_usb_bulk_open`, `send_packet`, `r
   - `os_usb_bulk_recv_packet(os_usb_bulk bulk, uint8_t *buf, uint32_t cap, os_deadline deadline, uint32_t *out_len)`
   - `os_usb_bulk_abort(os_usb_bulk bulk)`
   - `os_usb_bulk_is_connected(os_usb_bulk bulk, bool *out_connected)`
-  - `os_usb_bulk_set_listener(os_usb_bulk bulk, os_usb_bulk_listener *listener, uint32_t mask)`
+  - `os_usb_bulk_set_listener(os_usb_bulk bulk, os_usb_bulk_listener *listener, uint32_t event_mask)`
 
 ## `<nuttx/typed/usb_dev.h>`
 
@@ -470,7 +506,7 @@ Typed USB CDC-ACM virtual serial API (`os_usb_serial_open`, `read`, `write`, `dr
   - `os_usb_serial_drain(os_usb_serial ser, os_deadline deadline)`
   - `os_usb_serial_abort(os_usb_serial ser)`
   - `os_usb_serial_get_state(os_usb_serial ser, os_usb_serial_state *out)`
-  - `os_usb_serial_set_listener(os_usb_serial ser, os_usb_serial_listener *listener, uint32_t mask)`
+  - `os_usb_serial_set_listener(os_usb_serial ser, os_usb_serial_listener *listener, uint32_t event_mask)`
 
 ## `<nuttx/typed/usb_spec.h>`
 
@@ -516,6 +552,19 @@ Intrusive `os_block_backend` contract, `os_block_family_config_t` (`vfs_path`, s
   - `os_can_backend_notify_tx_space(os_can_dev *dev, uint32_t completed_count)`
   - `os_can_backend_notify_event(os_can_dev *dev, uint32_t events)`
 
+## `<nuttx/typed/backend/display.h>`
+
+- **Types**: `os_display_dev`, `os_display_backend`, `os_display_family_config_t`, `os_display_backend_ops`
+- **Macros**: `OS_DISPLAY_FB_DOMAIN_CLEAN`, `OS_DISPLAY_FB_DOMAIN_CPU_DIRTY`, `OS_DISPLAY_FB_DOMAIN_HW_DIRTY`
+- **Functions**:
+  - `os_display_register_device(const os_device_desc *dev, os_display_backend *backend)`
+  - `os_display_family_reset(void)`
+  - `os_display_fb_begin_hw_write(os_display_fb *fb)`
+  - `os_display_fb_end_hw_write(os_display_fb *fb)`
+  - `os_display_backend_on_vsync(os_display_backend *backend)`
+  - `os_display_backend_on_reload_done(os_display_backend *backend)`
+  - `os_display_backend_on_error(os_display_backend *backend, bool underrun, bool transfer_error)`
+
 ## `<nuttx/typed/backend/eth.h>`
 
 - **Types**: `os_eth_family_config_t`, `os_eth_dev`, `os_eth_backend`, `os_phy_backend`, `os_phy_link_status`, `os_phy_info`, `os_phy_backend_ops`, `os_eth_backend_ops`
@@ -530,7 +579,6 @@ Intrusive `os_block_backend` contract, `os_block_family_config_t` (`vfs_path`, s
   - `os_eth_backend_notify_tx_done(os_eth_dev *dev, uint32_t completed_count)`
   - `os_eth_backend_record_rx_drop(os_eth_dev *dev)`
   - `os_eth_backend_record_tx_error(os_eth_dev *dev)`
-  - `os_eth_host_poll_link_once(os_eth_dev *eth_dev)`
 
 ## `<nuttx/typed/backend/gpio.h>`
 
@@ -560,7 +608,7 @@ Intrusive `os_mtd_backend` contract for flash/storage device drivers.
 
 ## `<nuttx/typed/backend/netdev_bridge.h>`
 
-- **Types**: `os_netdev_bridge`, `os_netdev_bridge_ops`, `os_netdev_bridge_config`, `os_netdev_host_pkt`, `os_netdev_host_bridge_stats`
+- **Types**: `os_netdev_bridge`, `os_netdev_bridge_ops`, `os_netdev_bridge_config`
 - **Macros**: `CONFIG_OS_NETDEV_BRIDGE_MAX_TX_SLOTS`, `OS_NETDEV_BRIDGE_MAX_TX_SLOTS`
 - **Functions**:
   - `os_netdev_bridge_register(os_netdev_bridge *bridge, const os_netdev_bridge_ops *ops, const os_netdev_bridge_config *cfg)`
@@ -569,15 +617,6 @@ Intrusive `os_mtd_backend` contract for flash/storage device drivers.
   - `os_netdev_bridge_rxready(os_netdev_bridge *bridge)`
   - `os_netdev_bridge_txdone(os_netdev_bridge *bridge)`
   - `os_netdev_bridge_txdone_n(os_netdev_bridge *bridge, uint32_t count)`
-  - `os_netdev_bridge_host_ifup(os_netdev_bridge *bridge)`
-  - `os_netdev_bridge_host_ifdown(os_netdev_bridge *bridge)`
-  - `os_netdev_bridge_host_transmit(os_netdev_bridge *bridge, os_netdev_host_pkt *pkt)`
-  - `os_netdev_bridge_host_reclaim(os_netdev_bridge *bridge)`
-  - `os_netdev_bridge_host_receive(os_netdev_bridge *bridge, os_netdev_host_pkt *out_pkt)`
-  - `os_netdev_bridge_host_fail_next_rx_alloc(os_netdev_bridge *bridge, uint32_t count)`
-  - `os_netdev_bridge_host_get_stats(os_netdev_bridge *bridge, os_netdev_host_bridge_stats *out)`
-  - `os_netdev_bridge_host_addmac(os_netdev_bridge *bridge, const uint8_t mac[6])`
-  - `os_netdev_bridge_host_rmmac(os_netdev_bridge *bridge, const uint8_t mac[6])`
 
 ## `<nuttx/typed/backend/pwm.h>`
 
@@ -637,7 +676,7 @@ Intrusive `os_uart_backend` contract with split `tx_poll`/`tx_irq`/`tx_dma` and 
 Intrusive `os_usb_udc_backend` (split IRQ/DMA slots) and `os_usb_function` composite contracts, plus kernel-managed endpoint transport and family reset declarations.
 
 - **Types**: `os_usb_dev_family_config_t`, `os_usb_dev_port`, `os_usb_udc_backend`, `os_usb_function`, `os_usb_udc_backend_ops`, `os_usb_function_ops`
-- **Macros**: `CONFIG_OS_USB_DEV_MAX_FUNCTIONS`, `CONFIG_OS_USB_DEV_MAX_WATCHERS`, `CONFIG_OS_USB_DEV_MAX_SERIAL_LEN`, `OS_USB_DEV_MAX_ENDPOINTS`, `OS_USB_DEV_MAX_FUNCTIONS`, `OS_USB_DEV_MAX_WATCHERS`, `OS_USB_DEV_MAX_SERIAL_LEN`, `OS_USB_DEV_SETUP_DMA_BYTES`
+- **Macros**: `CONFIG_OS_USB_DEV_MAX_FUNCTIONS`, `CONFIG_OS_USB_DEV_MAX_SERIAL_LEN`, `OS_USB_DEV_MAX_ENDPOINTS`, `OS_USB_DEV_MAX_FUNCTIONS`, `OS_USB_DEV_MAX_SERIAL_LEN`, `OS_USB_SETUP_PKT_BYTES`
 - **Functions**:
   - `os_usb_udc_register(const os_device_desc *dev, os_usb_udc_backend *hw)`
   - `os_usb_udc_on_reset(os_usb_dev_port *port, os_usb_speed speed)`
@@ -682,6 +721,10 @@ Static storage definition `os_block_dev` (restricted to generated `typed_firmwar
 
 - **Types**: `struct os_can_dev`
 
+## `<nuttx/typed/backend/display_storage.h>`
+
+- **Types**: `struct os_display_dev`
+
 ## `<nuttx/typed/backend/eth_storage.h>`
 
 - **Types**: `struct os_eth_dev`
@@ -709,7 +752,6 @@ Static storage definition `os_mtd_dev` (restricted to generated `typed_firmware.
 Static storage definition `os_spi_dev` (restricted to generated `typed_firmware.c` and SPI family runtime).
 
 - **Types**: `os_spi_slave_session`, `struct os_spi_bus`, `os_spi_dev`
-- **Macros**: `OS_SPI_DMA_DUMMY_BYTES`
 
 ## `<nuttx/typed/backend/uart_storage.h>`
 

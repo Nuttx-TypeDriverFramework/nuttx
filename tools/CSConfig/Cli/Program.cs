@@ -33,51 +33,23 @@ internal static class Program
                 : HostPluginLoader.DiscoverRequired(selector);
         }
 
-        // 1. configure-workspace
-        {
-            var workspaceOpt = new Option<string>("--workspace", "-w") { Description = "Workspace build directory to initialize.", Required = true };
-            var sourceRootOpt = new Option<string>("--source-root") { Description = "Repository root directory containing configuration sources.", Required = true };
-            var profileOpt = new Option<string>("--profile", "--board") { Description = "Target profile or board configuration identifier.", Required = true };
-            var baselineOpt = new Option<string?>("--baseline") { Description = "Optional baseline configuration file path." };
-            var boardManifestOpt = new Option<string?>("--board-manifest") { Description = "Optional board module.json path." };
-            var socManifestOpt = new Option<string?>("--soc-manifest") { Description = "Optional SoC module.json path." };
-            var resetOpt = new Option<bool>("--reset-on-profile-change", "--reset-on-board-change") { Description = "Reset workspace artifacts if previously configured for a different profile." };
-
-            var cmd = new Command("configure-workspace", "Initialize a lightweight CSConfig workspace without generating build outputs.")
-            {
-                workspaceOpt, sourceRootOpt, profileOpt, baselineOpt, boardManifestOpt, socManifestOpt, resetOpt
-            };
-            cmd.SetAction(RunSafely(parseResult =>
-            {
-                var host = RequireHost(parseResult);
-                var session = host.Workspace.Configure(new WorkspaceConfigureOptions(
-                    parseResult.GetValue(workspaceOpt)!,
-                    parseResult.GetValue(sourceRootOpt)!,
-                    parseResult.GetValue(profileOpt)!,
-                    parseResult.GetValue(baselineOpt),
-                    parseResult.GetValue(boardManifestOpt),
-                    parseResult.GetValue(socManifestOpt),
-                    parseResult.GetValue(resetOpt)));
-                Console.WriteLine($"CSConfig {session.Profile} in {session.WorkspaceDirectory}");
-            }));
-            rootCommand.Add(cmd);
-        }
-
-        // 2. configure-selected
+        // 1. configure-selected
         {
             var workspaceOpt = new Option<string>("--workspace", "-w") { Description = "Workspace build directory to initialize.", Required = true };
             var inputsOpt = new Option<string>("--inputs") { Description = "Resolved package inputs JSON file path.", Required = true };
+            var resetOpt = new Option<bool>("--reset-on-profile-change", "--reset-on-board-change") { Description = "Reset workspace artifacts if previously configured for a different profile." };
 
-            var cmd = new Command("configure-selected", "Initialize a CSConfig workspace from locked registered packages.")
+            var cmd = new Command("configure-selected", "Initialize a CSConfig workspace from resolved inputs.")
             {
-                workspaceOpt, inputsOpt
+                workspaceOpt, inputsOpt, resetOpt
             };
             cmd.SetAction(RunSafely(parseResult =>
             {
                 var host = RequireHost(parseResult);
                 var session = host.Workspace.ConfigureSelected(
                     parseResult.GetValue(workspaceOpt)!,
-                    parseResult.GetValue(inputsOpt)!);
+                    parseResult.GetValue(inputsOpt)!,
+                    parseResult.GetValue(resetOpt));
                 Console.WriteLine($"CSConfig {session.Profile} in {session.WorkspaceDirectory}");
             }));
             rootCommand.Add(cmd);
@@ -149,6 +121,8 @@ internal static class Program
                     foreach (var warning in warnings)
                         Console.Error.WriteLine("Warning: " + warning);
                     host.ConfigExporter.Export(config, new ConfigExportOptions(session.HeaderFile, session.ResolvedConfigFile));
+                    if (session.SnapshotFile != null)
+                        config.SaveDiagnosticSnapshot(session.SnapshotFile);
                 }
                 catch when (registeredHardware)
                 {
@@ -192,12 +166,17 @@ internal static class Program
                 foreach (var warning in warnings)
                     Console.Error.WriteLine("Warning: " + warning);
 
-                var hardware = host.Hardware.LoadFromWorkspace(session)
-                    ?? throw new InvalidOperationException("Firmware artifact sync requires a workspace with a C# hardware description.");
+                if (session.HasHardware)
+                {
+                    var hardware = host.Hardware.LoadFromWorkspace(session)
+                        ?? throw new InvalidOperationException("Firmware artifact sync requires a workspace with a C# hardware description.");
 
-                host.FirmwareGenerator.Generate(new FirmwareGenerationRequest(
-                    session, model, hardware, dtbOut));
+                    host.FirmwareGenerator.Generate(new FirmwareGenerationRequest(
+                        session, model, hardware, dtbOut));
+                }
                 host.ConfigExporter.Export(model, new ConfigExportOptions(session.HeaderFile, session.ResolvedConfigFile));
+                if (session.SnapshotFile != null)
+                    model.SaveDiagnosticSnapshot(session.SnapshotFile);
 
                 string digest = host.FirmwareGenerator.ComputeInputsDigest(session);
                 ArtifactStaging.WriteIfChanged(stampFile, digest + "\n");
@@ -377,8 +356,7 @@ internal static class Program
                         model = ConvertedConfig.Load(new SidecarLoadOptions
                         {
                             EntrySource = "CSConfig.cs",
-                            Roots = [new SidecarRootSpec("", fullRoot)],
-                            UserProfileName = "standalone"
+                            Roots = [new SidecarRootSpec("", fullRoot)]
                         });
                     }
                     else
@@ -401,6 +379,43 @@ internal static class Program
             rootCommand.Add(cmd);
         }
 
+        // 10. save-baseline
+        {
+            var workspaceOpt = new Option<string>("--workspace", "-w") { Description = "Initialized CSConfig workspace directory.", Required = true };
+            var outputOpt = new Option<string?>("--output", "-o") { Description = "Destination baseline .csconfig file path (defaults to the workspace board baseline)." };
+            var userConfigOpt = new Option<string?>("--user-config") { Description = "Optional .csconfig user selections file to include in the saved baseline." };
+            var editsOpt = new Option<string?>("--edits") { Description = "Optional JSON file of symbol overrides." };
+
+            var cmd = new Command("save-baseline", "Export the current configuration as a minimal deterministic native-JSON .csconfig baseline.")
+            {
+                workspaceOpt, outputOpt, userConfigOpt, editsOpt
+            };
+            cmd.SetAction(RunSafely(parseResult =>
+            {
+                var host = RequireHost(parseResult);
+                var session = host.Workspace.Open(parseResult.GetValue(workspaceOpt)!);
+                string target = parseResult.GetValue(outputOpt)
+                    ?? session.BaselineFile
+                    ?? throw new ArgumentException("Specify --output for a workspace without a default baseline path.");
+                string? loadFile = parseResult.GetValue(userConfigOpt);
+                string? edits = parseResult.GetValue(editsOpt);
+                ConvertedConfig.ValidateUserFilePath(target);
+                var config = session.LoadModel(out var warnings, loadFile, loadDefaultUserFile: loadFile == null);
+                foreach (string warning in warnings)
+                    Console.Error.WriteLine("Warning: " + warning);
+                if (edits != null)
+                {
+                    if (Path.GetFullPath(edits).Equals(Path.GetFullPath(target),
+                        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                        throw new ArgumentException("Choose separate paths for edits and the saved baseline.");
+                    config.SetValues(ConvertedConfig.ReadSelections(edits));
+                }
+                session.SaveBaseline(config, target);
+                Console.WriteLine(Path.GetFullPath(target));
+            }));
+            rootCommand.Add(cmd);
+        }
+
         return rootCommand.Parse(args).Invoke();
     }
 
@@ -419,8 +434,7 @@ internal static class Program
         return ConvertedConfig.Load(new SidecarLoadOptions
         {
             EntrySource = module.Source,
-            PrecompiledModules = [module],
-            UserProfileName = "authoring-example"
+            PrecompiledModules = [module]
         });
     }
 

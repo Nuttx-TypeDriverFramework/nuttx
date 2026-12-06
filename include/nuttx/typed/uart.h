@@ -9,10 +9,15 @@
 extern "C" {
 #endif
 
+struct os_device_desc;
+
 typedef struct os_uart
 {
   uint32_t v;
 } os_uart;
+
+_Static_assert(sizeof(os_uart) == 4u, "os_uart must be 4 bytes");
+#define OS_UART_INVALID ((os_uart){ 0u })
 
 typedef struct os_uart_alias
 {
@@ -62,6 +67,16 @@ typedef struct os_uart_listener
   void (*on_event)(struct os_uart_listener *self, uint32_t events);
 } os_uart_listener;
 
+typedef struct os_uart_info
+{
+  os_uart_line initial_line;
+  uint32_t     rx_ring_bytes;
+  uint32_t     max_packet_bytes;
+  bool         rx_enabled;
+  bool         rx_delimited;
+  bool         rx_poll_mode;
+} os_uart_info;
+
 typedef struct os_uart_state
 {
   os_uart_line actual_line;
@@ -74,6 +89,7 @@ typedef struct os_uart_state
 
 os_result os_uart_open(const os_uart_alias *alias, os_uart *out);
 os_result os_uart_open_path(const char *path, os_uart *out);
+os_result os_uart_open_device(const struct os_device_desc *dev, os_uart *out);
 os_result os_uart_close(os_uart uart, os_deadline deadline);
 os_result os_uart_configure(os_uart uart, const os_uart_line *line);
 os_result os_uart_set_listener(os_uart uart,
@@ -91,6 +107,7 @@ os_result os_uart_read(os_uart uart,
                        os_deadline deadline,
                        os_uart_rx_info *out);
 os_result os_uart_abort(os_uart uart);
+os_result os_uart_get_info(os_uart uart, os_uart_info *out);
 os_result os_uart_get_state(os_uart uart, os_uart_state *out);
 
 #ifdef __cplusplus

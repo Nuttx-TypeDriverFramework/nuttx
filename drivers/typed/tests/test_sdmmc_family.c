@@ -2011,9 +2011,11 @@ static const os_family_entry g_families[] =
     .family_config_align = _Alignof(os_block_family_config_t),
     .family_fields       = g_block_fam_fields,
     .family_field_count  = 5u,
+    .flags               = OS_FAMILY_FLAG_SESSION_PARKED,
     .dev_pool            = (uint8_t *)g_block_devs,
     .dev_stride          = sizeof(os_block_dev),
-    .dev_capacity        = 2u
+    .dev_capacity        = 2u,
+    .reset               = os_block_family_reset
   }
 };
 

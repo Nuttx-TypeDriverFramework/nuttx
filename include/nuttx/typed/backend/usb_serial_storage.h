@@ -10,6 +10,7 @@
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/usb_serial.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -25,11 +26,11 @@ OS_DRIVER_DECLARE(os_usb_serial_driver, os_usb_serial_hw_config);
 
 typedef struct os_usb_serial_family_config_t
 {
-  uint8_t *rx_ring_buf;     /* CRefStorage: _Alignas(32) AXI-SRAM */
+  uint8_t *rx_ring_buf;     /* CRefStorage: cache-line-aligned DMA-reachable SRAM */
   uint32_t rx_ring_bytes;
-  uint8_t *rx_pkt_buf;      /* CRefStorage: _Alignas(32), max(hs_mps,32) multiple */
+  uint8_t *rx_pkt_buf;      /* CRefStorage: cache-line-aligned, max(hs_mps, cache_line) multiple */
   uint32_t rx_pkt_bytes;
-  uint8_t *tx_buf;          /* CRefStorage: _Alignas(32) */
+  uint8_t *tx_buf;          /* CRefStorage: cache-line-aligned */
   uint32_t tx_buf_bytes;
   uint16_t fs_mps;
   uint16_t hs_mps;
@@ -93,8 +94,15 @@ struct os_usb_serial_port
   os_usb_serial_listener        *listener;
   uint32_t                       listener_mask;
 
-  _Alignas(uintptr_t) uintptr_t  sync_storage[48];
+  _Alignas(uint64_t) uint64_t    sync_storage[24];
 };
+
+_Static_assert(sizeof(((struct os_usb_serial_port *)0)->sync_storage) ==
+                 24u * sizeof(uint64_t),
+               "os_usb_serial_port.sync_storage must be 192 bytes");
+_Static_assert((offsetof(struct os_usb_serial_port, sync_storage) %
+                 _Alignof(uint64_t)) == 0u,
+               "os_usb_serial_port.sync_storage must be 8-byte aligned");
 
 typedef struct os_usb_serial_instance
 {

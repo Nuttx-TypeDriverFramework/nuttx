@@ -59,7 +59,8 @@ typedef enum os_error_domain
   OS_DOMAIN_WDT      = 15u,
   OS_DOMAIN_CRC      = 16u,
   OS_DOMAIN_MEMORY   = 17u,
-  OS_DOMAIN_PLATFORM = 18u
+  OS_DOMAIN_PLATFORM = 18u,
+  OS_DOMAIN_DISPLAY  = 19u
 } os_error_domain;
 
 typedef enum os_init_level
@@ -90,7 +91,8 @@ typedef enum os_family_kind
   OS_FAMILY_ADC        = 13u,
   OS_FAMILY_ADC_STREAM = 14u,
   OS_FAMILY_CAN        = 15u,
-  OS_FAMILY_ETH        = 16u
+  OS_FAMILY_ETH        = 16u,
+  OS_FAMILY_DISPLAY    = 17u
 } os_family_kind;
 
 typedef struct os_result
@@ -134,6 +136,40 @@ typedef struct os_deadline
 
 uint64_t os_typed_now_ns(void);
 void os_typed_sleep_us(uint32_t us);
+
+static inline os_deadline os_typed_deadline_after_ms(uint32_t ms)
+{
+  uint64_t now_ns;
+  uint64_t add_ns;
+  os_deadline dl;
+
+  if (ms == 0u)
+    {
+      return OS_DEADLINE_IMMEDIATE;
+    }
+
+  now_ns = os_typed_now_ns();
+  add_ns = (uint64_t)ms * UINT64_C(1000000);
+  dl.monotonic_ns = (now_ns < (UINT64_MAX - UINT64_C(1)) - add_ns)
+                      ? (now_ns + add_ns)
+                      : (UINT64_MAX - UINT64_C(1));
+  return dl;
+}
+
+static inline bool os_typed_deadline_expired(os_deadline dl)
+{
+  if (dl.monotonic_ns == 0u)
+    {
+      return true;
+    }
+
+  if (dl.monotonic_ns == UINT64_MAX)
+    {
+      return false;
+    }
+
+  return os_typed_now_ns() >= dl.monotonic_ns;
+}
 
 #ifdef __cplusplus
 }

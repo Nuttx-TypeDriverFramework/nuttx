@@ -175,9 +175,11 @@ internal static class WorkspaceChecks
         check(grid.IsReadOnly && grid.Items.Count > 0 && ui<TextBox>("SnapshotIssue").Text.Contains("项目身份") &&
             !System.Windows.Input.ApplicationCommands.Save.CanExecute(null, window) &&
             !System.Windows.Input.ApplicationCommands.SaveAs.CanExecute(null, window), "Missing identity shows read-only values and no save commands.");
-        int allRows = grid.Items.Count;
         ui<TextBox>("SnapshotSearch").Text = "CONFIG_SYSTEM_DD";
-        check(grid.Items.Count > 0 && grid.Items.Count < allRows, "Snapshot search finds the saved SYSTEM_DD setting.");
+        check(grid.Items.Count == 1, "Snapshot search finds the saved SYSTEM_DD setting.");
+        ui<TextBox>("SnapshotSearch").Text = "NONEXISTENT_SYMBOL_XYZ";
+        check(grid.Items.Count == 0, "Snapshot search filters out non-matching symbols.");
+        ui<TextBox>("SnapshotSearch").Clear();
         snap("external-readonly-snapshot");
         window.Dispatcher.Invoke(DispatcherPriority.Normal, () => ui<Button>("SnapshotRetryButton").RaiseEvent(new RoutedEventArgs(Button.ClickEvent)));
         wait(() => window.IsEnabled && ui<DockPanel>("SnapshotPanel").IsVisible);

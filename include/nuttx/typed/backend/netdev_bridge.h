@@ -6,6 +6,7 @@
 #endif
 #include <nuttx/typed/types.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -54,8 +55,15 @@ struct os_netdev_bridge
   const os_netdev_bridge_ops *ops;
   char                        ifname[16];
   bool                        registered;
-  _Alignas(8) uint64_t        priv_storage[104u + OS_NETDEV_BRIDGE_MAX_TX_SLOTS]; /* _Static_assert verified */
+  _Alignas(uint64_t) uint64_t priv_storage[104u + OS_NETDEV_BRIDGE_MAX_TX_SLOTS]; /* _Static_assert verified */
 };
+
+_Static_assert(sizeof(((struct os_netdev_bridge *)0)->priv_storage) ==
+                 (104u + OS_NETDEV_BRIDGE_MAX_TX_SLOTS) * sizeof(uint64_t),
+               "os_netdev_bridge.priv_storage size mismatch");
+_Static_assert((offsetof(struct os_netdev_bridge, priv_storage) %
+                 _Alignof(uint64_t)) == 0u,
+               "os_netdev_bridge.priv_storage must be uint64_t aligned");
 
 os_result os_netdev_bridge_register(os_netdev_bridge *bridge,
                                     const os_netdev_bridge_ops *ops,
@@ -65,56 +73,6 @@ void      os_netdev_bridge_set_carrier(os_netdev_bridge *bridge, bool up);
 void      os_netdev_bridge_rxready(os_netdev_bridge *bridge);
 void      os_netdev_bridge_txdone(os_netdev_bridge *bridge);
 void      os_netdev_bridge_txdone_n(os_netdev_bridge *bridge, uint32_t count);
-
-#ifdef OS_NETDEV_BRIDGE_HOST_TEST
-
-typedef struct os_netdev_host_pkt
-{
-  uint8_t  data[1600];
-  uint32_t len;
-  bool     freed;
-} os_netdev_host_pkt;
-
-typedef struct os_netdev_host_bridge_stats
-{
-  bool     registered;
-  bool     carrier_on;
-  bool     ifup;
-  uint32_t tx_inflight_count;
-  uint32_t tx_reclaim_pending;
-  int      tx_quota;
-  uint8_t  tx_quota_max;
-  uint8_t  rx_quota_max;
-  uint8_t  work_queue;
-  char     ifname[16];
-  uint8_t  mac[6];
-  uint32_t carrier_on_count;
-  uint32_t carrier_off_count;
-  uint32_t rxready_count;
-  uint32_t txdone_count;
-  uint32_t tx_pkt_freed_count;
-  uint32_t tx_reclaim_count;
-} os_netdev_host_bridge_stats;
-
-int  os_netdev_bridge_host_ifup(os_netdev_bridge *bridge);
-void os_netdev_bridge_host_ifdown(os_netdev_bridge *bridge);
-int  os_netdev_bridge_host_transmit(os_netdev_bridge *bridge,
-                                    os_netdev_host_pkt *pkt);
-void os_netdev_bridge_host_reclaim(os_netdev_bridge *bridge);
-bool os_netdev_bridge_host_receive(os_netdev_bridge *bridge,
-                                   os_netdev_host_pkt *out_pkt);
-void os_netdev_bridge_host_fail_next_rx_alloc(os_netdev_bridge *bridge,
-                                              uint32_t count);
-bool os_netdev_bridge_host_get_stats(os_netdev_bridge *bridge,
-                                     os_netdev_host_bridge_stats *out);
-#ifdef CONFIG_NET_MCASTGROUP
-int  os_netdev_bridge_host_addmac(os_netdev_bridge *bridge,
-                                  const uint8_t mac[6]);
-int  os_netdev_bridge_host_rmmac(os_netdev_bridge *bridge,
-                                 const uint8_t mac[6]);
-#endif
-
-#endif /* OS_NETDEV_BRIDGE_HOST_TEST */
 
 #ifdef __cplusplus
 }

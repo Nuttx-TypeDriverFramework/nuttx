@@ -119,7 +119,7 @@ public sealed class Choice<T> : MenuScope, IObjectMember where T : notnull
         if (!typeof(T).IsEnum && typeof(T) != typeof(bool))
             throw new ArgumentException("A choice needs an enum value or bool/tristate members.");
         binding = new(declaration, this);
-        if (IsEnumChoice) declaration.Start = declaration.Start! with { ChoiceKey = declaration.Start.Text ?? typeof(T).FullName! };
+        if (IsEnumChoice) declaration.Start = declaration.Start! with { ChoiceKey = declaration.Start.Text ?? "" };
     }
     static bool IsEnumChoice => typeof(T).IsEnum && typeof(T) != typeof(Tristate);
     readonly Dictionary<T, string> symbols = [];

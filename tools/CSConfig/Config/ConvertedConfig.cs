@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using CSConfig.Config;
 
 namespace CSConfig.Runtime;
@@ -39,7 +40,6 @@ public sealed partial class ConvertedConfig
         ArgumentNullException.ThrowIfNull(options);
         var model = new ConvertedConfig
         {
-            userProfile = options.UserProfileName,
             profileIdentity = options.ProfileIdentity,
             HardwareFacts = options.HardwareFacts,
             SymbolFormat = options.SymbolFormat,
@@ -109,8 +109,15 @@ public sealed partial class ConvertedConfig
             }
         }
 
-        model.Finish(options.BaselineSettings, options.BaselineRawSettings);
-        if (options.CaptureDefaultsAsBaselineIfEmpty && options.BaselineSettings == null)
+        model.Finish(
+            options.BaselineSettings,
+            options.BaselineRawSettings,
+            options.BaselineJsonValues,
+            options.BaselineChoices,
+            options.BaselineValuesAreDecoded,
+            options.EnforceHardwareLocksOnBaseline);
+        if (options.CaptureDefaultsAsBaselineIfEmpty && options.BaselineSettings == null &&
+            options.BaselineJsonValues == null && options.BaselineChoices == null)
             model.CaptureDefaultsAsBaseline();
         return model;
     }
@@ -145,8 +152,13 @@ public sealed partial class ConvertedConfig
         }
     }
 
-    void Finish(IReadOnlyDictionary<string, string>? baselineSettings = null,
-        IReadOnlyDictionary<string, string>? baselineRawSettings = null)
+    void Finish(
+        IReadOnlyDictionary<string, string>? baselineSettings = null,
+        IReadOnlyDictionary<string, string>? baselineRawSettings = null,
+        IReadOnlyDictionary<string, JsonElement>? baselineJsonValues = null,
+        IReadOnlyDictionary<string, string>? baselineChoices = null,
+        bool baselineValuesAreDecoded = false,
+        bool enforceHardwareLocksOnBaseline = false)
     {
         foreach (var n in all)
             if (n.Type is "int" or "hex" or "string") n.Choice = null;
@@ -154,13 +166,15 @@ public sealed partial class ConvertedConfig
         ReadUnreachable();
         AttachChoiceContent();
         CreateSession();
-        if (baselineSettings != null) ApplyBaseline(baselineSettings, baselineRawSettings);
+        bool hasBaseline = baselineSettings != null || baselineJsonValues != null || baselineChoices != null;
+        if (hasBaseline)
+            ApplyBaseline(baselineSettings, baselineRawSettings, baselineJsonValues, baselineChoices, baselineValuesAreDecoded, enforceHardwareLocksOnBaseline);
         foreach (var n in all) if (n.GraphItem != null) n.BindAuthor?.Invoke(n.GraphItem);
         Session.InitializeGraph(InitializeRules);
-        if (baselineSettings != null)
+        if (hasBaseline)
         {
             CheckBaseline();
-            if (profileIdentity != null) CaptureDefaultsAsBaseline();
+            if (profileIdentity != null || baselineValuesAreDecoded || baselineJsonValues != null) CaptureDefaultsAsBaseline();
         }
         foreach (var (name, value) in requested) initialRequested.Add(name, value);
         foreach (var (choice, member) in picked) initialPicked.Add(choice, member);
@@ -210,13 +224,24 @@ public sealed partial class ConvertedConfig
             }
             return null;
         }
-        foreach (var duplicates in choices.Where(c => c.IsValueChoice).GroupBy(c => c.ChoiceKey).Where(g => g.Count() > 1))
+        foreach (var group in choices)
+        {
+            if (string.IsNullOrEmpty(group.ChoiceKey))
+            {
+                group.ChoiceKey = !string.IsNullOrEmpty(group.Name)
+                    ? group.Name
+                    : !string.IsNullOrEmpty(group.Prompt)
+                        ? $"{group.Source}:{group.Prompt}"
+                        : $"{group.Source}:{group.CsLine}";
+            }
+        }
+        foreach (var duplicates in choices.GroupBy(c => c.ChoiceKey).Where(g => g.Count() > 1))
             foreach (var group in duplicates)
                 group.ChoiceKey += "/" + (group.Candidates.Select(c => c.Name).Order(StringComparer.Ordinal).FirstOrDefault() ?? group.Source);
-        foreach (var duplicates in choices.Where(c => c.IsValueChoice).GroupBy(c => c.ChoiceKey)
+        foreach (var duplicates in choices.GroupBy(c => c.ChoiceKey)
             .Where(g => g.Select(c => c.Source).Distinct(StringComparer.Ordinal).Skip(1).Any()))
             foreach (var group in duplicates) group.ChoiceKey += "/" + group.Source;
-        foreach (var duplicates in choices.Where(c => c.IsValueChoice).GroupBy(c => c.ChoiceKey)
+        foreach (var duplicates in choices.GroupBy(c => c.ChoiceKey)
             .Where(g => g.Select(c => c.CsLine).Distinct().Skip(1).Any()))
             foreach (var group in duplicates) group.ChoiceKey += "/" + group.CsLine;
         foreach (var node in all)
@@ -278,6 +303,7 @@ public sealed partial class ConvertedConfig
                     current.BindAuthor = s.BindItem;
                     current.AuthorState = s.AuthorState;
                     current.ChoiceKey = s.ChoiceKey;
+                    current.IsValueChoice = s.ChoiceKey != null;
                     if (s.Keyword == "if") { current.Dependencies.Add(s); current.OptionOwner = s.OptionOwner?.Invoke(); }
                     break;
                 case "endmenu": case "endif": case "endchoice":

@@ -16,6 +16,29 @@ typedef enum os_dma_dir
   OS_DMA_DIR_TX = 2u
 } os_dma_dir;
 
+/* master_id == 0 means CPU-RW reachable (skip DMA master_mask filter, still obey policy) */
+#define OS_DMA_MASTER_CPU UINT8_C(0)
+
+typedef enum os_dma_heap_tier
+{
+  OS_DMA_HEAP_ONCHIP_FAST      = 0u, /* Primary fast on-chip heap (e.g. axi_heap / KRN_HEAP) */
+  OS_DMA_HEAP_EXTERNAL_BULK    = 1u, /* Large external bulk RAM heap (e.g. Path B sdram_heap) */
+  OS_DMA_HEAP_ONCHIP_DEDICATED = 2u  /* Dedicated small on-chip heap (e.g. peripheral-local SRAM) */
+} os_dma_heap_tier;
+
+typedef enum os_dma_alloc_policy
+{
+  OS_DMA_ALLOC_FAST  = 0u, /* Tier order: ONCHIP_FAST(0) -> EXTERNAL_BULK(1) -> ONCHIP_DEDICATED(2) */
+  OS_DMA_ALLOC_LARGE = 1u  /* Tier order: EXTERNAL_BULK(1) -> ONCHIP_FAST(0) -> ONCHIP_DEDICATED(2) */
+} os_dma_alloc_policy;
+
+typedef enum os_dma_sync_op
+{
+  OS_DMA_SYNC_CLEAN            = 1u,
+  OS_DMA_SYNC_INVALIDATE       = 2u,
+  OS_DMA_SYNC_CLEAN_INVALIDATE = 3u
+} os_dma_sync_op;
+
 typedef enum os_memory_access
 {
   OS_MEMORY_ACCESS_NONE    = 0u,
@@ -82,7 +105,7 @@ typedef struct os_dma_heap_desc
   /* Lower value = higher priority:
    *   0 = primary fast on-chip heap (e.g. axi_heap / KRN_HEAP)
    *   1 = large external RAM heap (e.g. sdram_heap)
-   *   2 = dedicated small on-chip heap (e.g. D2_SRAM / D3_SRAM4)
+   *   2 = dedicated small on-chip heap (e.g. peripheral-local SRAM)
    * Selection order: preference ASC -> popcount(master_mask) ASC -> size DESC.
    */
   uint8_t     preference;
@@ -230,16 +253,37 @@ os_result os_dma_register_heap(const os_dma_heap_desc *desc);
 os_result os_dma_unregister_heap(const char *heap_name);
 
 /* Allocate cache-line-isolated memory from the highest-priority reachable
- * domain heap for master_id.
+ * domain heap for master_id under the requested tier routing policy.
+ * Pass master_id == OS_DMA_MASTER_CPU (0) for CPU-only/non-DMA-scanout buffers.
  */
 os_result os_dma_alloc(uint8_t master_id,
+                       os_dma_alloc_policy policy,
                        size_t bytes,
                        size_t align,
                        uint8_t **out_cpu_addr,
                        uintptr_t *out_dma_addr);
 
+/* Lock-safe validation of [cpu_addr, cpu_addr + len) against /memory-windows
+ * permissions and master_id reachability, resolving bus/DMA address.
+ */
+os_result os_dma_resolve_range(uint8_t master_id,
+                               uintptr_t cpu_addr,
+                               size_t len,
+                               uint8_t req_access,
+                               uintptr_t *out_dma_addr);
+
+/* Window-validated, barrier-included cache synchronization primitive.
+ * Raw OS_DMA_SYNC_INVALIDATE requires cache-line alignment on both cpu_addr
+ * and len (returns OS_ALIGNMENT_ERROR if unaligned); CLEAN and CLEAN_INVALIDATE
+ * round outward safely to cache-line boundaries. No-op on NON_CACHEABLE /
+ * WRITE_THROUGH clean / RO clean windows.
+ */
+os_result os_dma_sync_range(uintptr_t cpu_addr,
+                            size_t len,
+                            os_dma_sync_op op);
+
 /* Allocate cache-line-isolated memory from a specific named heap
- * (e.g. "sdram_heap" / "axi_heap" / "D2_SRAM"); release via os_dma_free().
+ * (e.g. "sdram_heap" / "main_heap" / "local_sram"); release via os_dma_free().
  */
 os_result os_dma_alloc_from_heap(const char *heap_name,
                                  size_t bytes,

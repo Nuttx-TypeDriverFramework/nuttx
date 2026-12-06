@@ -200,15 +200,8 @@ function(nuttx_generate_kconfig)
 endfunction()
 
 function(nuttx_olddefconfig)
-  if(NUTTX_MODULE_KCONFIG_ROOT)
-    set(_olddefconfig_args "${NUTTX_MODULE_KCONFIG_ROOT}")
-    set(_save_args --kconfig "${NUTTX_MODULE_KCONFIG_ROOT}")
-  else()
-    set(_olddefconfig_args "")
-    set(_save_args "")
-  endif()
   execute_process(
-    COMMAND olddefconfig ${_olddefconfig_args}
+    COMMAND olddefconfig
     ERROR_VARIABLE KCONFIG_ERROR
     OUTPUT_VARIABLE KCONFIG_OUTPUT
     RESULT_VARIABLE KCONFIG_STATUS
@@ -226,7 +219,7 @@ function(nuttx_olddefconfig)
   endif()
 
   # save the orig compressed formatted defconfig at the very beginning
-  execute_process(COMMAND savedefconfig ${_save_args} --out ${CMAKE_BINARY_DIR}/defconfig.tmp
+  execute_process(COMMAND savedefconfig --out ${CMAKE_BINARY_DIR}/defconfig.tmp
                   WORKING_DIRECTORY ${NUTTX_DIR})
 
   execute_process(
@@ -255,14 +248,9 @@ function(nuttx_setconfig)
     set(SETCONFIG_CONFIG_FILE ${CMAKE_BINARY_DIR}/.config)
   endif()
 
-  if(NUTTX_MODULE_KCONFIG_ROOT)
-    set(_setconfig_kconfig "${NUTTX_MODULE_KCONFIG_ROOT}")
-  else()
-    set(_setconfig_kconfig "${NUTTX_DIR}/Kconfig")
-  endif()
   set(ENV{KCONFIG_CONFIG} ${SETCONFIG_CONFIG_FILE})
   execute_process(
-    COMMAND setconfig ${SETCONFIG_SETTINGS} --kconfig ${_setconfig_kconfig}
+    COMMAND setconfig ${SETCONFIG_SETTINGS} --kconfig ${NUTTX_DIR}/Kconfig
     ERROR_VARIABLE KCONFIG_ERROR
     OUTPUT_VARIABLE KCONFIG_OUTPUT
     RESULT_VARIABLE KCONFIG_STATUS

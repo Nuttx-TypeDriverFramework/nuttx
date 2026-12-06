@@ -1078,9 +1078,11 @@ static const os_family_entry g_fam_entries[1] =
     .family_config_align = 1u,
     .family_fields = NULL,
     .family_field_count = 0u,
+    .flags = OS_FAMILY_FLAG_SESSION_PARKED,
     .dev_pool = (uint8_t *)g_usb_instances,
     .dev_stride = (uint32_t)sizeof(os_usb_dev_instance),
-    .dev_capacity = 1u
+    .dev_capacity = 1u,
+    .reset = os_usb_dev_family_reset
   }
 };
 
@@ -1780,6 +1782,39 @@ static int test_watchers_and_wait_event(void)
     CloseHandle(w1.release_ev);
     CloseHandle(w2.entered_ev);
     CloseHandle(w2.release_ev);
+  }
+
+  /* 4b2. Chunked dispatch supports >8 concurrent watchers with zero cap */
+  {
+    blocking_watcher_ctx many[12];
+    uint32_t k;
+
+    memset(many, 0, sizeof(many));
+    for (k = 0u; k < 12u; k++)
+      {
+        many[k].base.on_event = blocking_watcher_cb;
+        many[k].entered_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        many[k].release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        SetEvent(many[k].release_ev);
+        TEST_CHECK(os_usb_dev_watch(&k_alias, &many[k].base,
+                                    OS_USB_DEV_EV_SUSPENDED,
+                                    NULL).code == OS_OK);
+      }
+
+    os_usb_udc_on_suspend(g_udc.port);
+    for (k = 0u; k < 12u; k++)
+      {
+        TEST_CHECK(many[k].call_count == 1u &&
+                   (many[k].seen_events & OS_USB_DEV_EV_SUSPENDED) != 0u);
+      }
+    os_usb_udc_on_resume(g_udc.port);
+
+    for (k = 0u; k < 12u; k++)
+      {
+        TEST_CHECK(os_usb_dev_unwatch(&k_alias, &many[k].base).code == OS_OK);
+        CloseHandle(many[k].entered_ev);
+        CloseHandle(many[k].release_ev);
+      }
   }
 
   /* 4c. os_usb_dev_family_reset() wakes blocked wait_event with OS_UNAVAILABLE */

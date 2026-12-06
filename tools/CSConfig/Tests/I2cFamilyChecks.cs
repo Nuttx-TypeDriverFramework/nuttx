@@ -18,7 +18,7 @@ string nuttxRoot = args.Length > 0
 string repoRoot = Path.GetFullPath(Path.Combine(nuttxRoot, ".."));
 string boardManifest = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "module.json");
 string socManifest = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "module.json");
-string baseDefconfig = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs", "nsh", "defconfig");
+string baseBaseline = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs", "nsh.csconfig");
 var h723 = STM32H723ZGT6.Chip;
 
 // 1. TIMINGR solver @ 64 MHz HSI for 100 kHz / 400 kHz / 1 MHz + negative cases
@@ -109,7 +109,7 @@ var h723 = STM32H723ZGT6.Chip;
               layoutLd.Contains("__os_dtb_end   = 0x080f0000;", StringComparison.OrdinalIgnoreCase),
             "firmware_layout.ld must reflect 64 KB DTB partition size (0x080E0000..0x080F0000).");
 
-        var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, defconfig: baseDefconfig);
+        var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, baseline: baseBaseline);
         Check(cfg.Find("OS_I2C").Value == "y" && !cfg.Find("OS_I2C").Editable &&
               cfg.Find("STM32H7_I2C").Value == "y" && !cfg.Find("STM32H7_I2C").Editable &&
               cfg.Find("TESTING_TYPED_I2C_TEST").Value == "y",

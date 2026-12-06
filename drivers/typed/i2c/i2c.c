@@ -10,11 +10,6 @@
 #include <nuttx/typed/dma.h>
 #include <nuttx/typed/i2c.h>
 #include <nuttx/typed/platform.h>
-#ifdef __NuttX__
-#  include <nuttx/kmalloc.h>
-#else
-#  include <stdlib.h>
-#endif
 #include <string.h>
 
 typedef struct i2c_close_waiter
@@ -76,27 +71,15 @@ static os_i2c_bus *g_i2c_buses_head;
 static uint16_t g_i2c_next_session_id;
 static uint16_t g_i2c_next_session_gen;
 
-#ifdef __NuttX__
 static inline os_i2c_slave_session *i2c_session_zalloc(void)
 {
-  return (os_i2c_slave_session *)kmm_zalloc(sizeof(os_i2c_slave_session));
+  return (os_i2c_slave_session *)os_typed_zalloc(sizeof(os_i2c_slave_session));
 }
 
 static inline void i2c_session_free(os_i2c_slave_session *s)
 {
-  kmm_free(s);
+  os_typed_free(s);
 }
-#else
-static inline os_i2c_slave_session *i2c_session_zalloc(void)
-{
-  return (os_i2c_slave_session *)calloc(1u, sizeof(os_i2c_slave_session));
-}
-
-static inline void i2c_session_free(os_i2c_slave_session *s)
-{
-  free(s);
-}
-#endif
 
 static inline os_result i2c_res(uint16_t code)
 {

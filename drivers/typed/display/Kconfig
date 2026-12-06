@@ -1,0 +1,15 @@
+config OS_DISPLAY
+	bool
+	default n
+
+if OS_DISPLAY
+
+config OS_DISPLAY_MAX_DIRTY_RECTS
+	int "Display dirty-rect full-frame coalescing threshold"
+	default 16
+	range 1 64
+	help
+	  Dirty rectangle count above which OS_FAMILY_DISPLAY automatically
+	  coalesces cache maintenance into a single full-frame clean.
+
+endif # OS_DISPLAY

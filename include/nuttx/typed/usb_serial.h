@@ -95,7 +95,7 @@ os_result os_usb_serial_get_state(os_usb_serial ser,
                                   os_usb_serial_state *out);
 os_result os_usb_serial_set_listener(os_usb_serial ser,
                                      os_usb_serial_listener *listener,
-                                     uint32_t mask);
+                                     uint32_t event_mask);
 
 #ifdef __cplusplus
 }

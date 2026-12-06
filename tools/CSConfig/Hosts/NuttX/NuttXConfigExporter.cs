@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using CSConfig.Codegen;
 using CSConfig.Config;
@@ -43,18 +44,45 @@ public sealed class NuttXConfigExporter : IConfigExporter
         "CONFIG_NSH_SYMTAB_COUNTNAME"
     };
 
-    public ISymbolFormat SymbolFormat => NuttXSymbolFormat.Instance;
-
-    public IReadOnlyDictionary<string, string> ReadBaseline(
-        string baselinePath,
-        out IReadOnlyDictionary<string, string> rawSettings) =>
-        ReadBaseline(baselinePath, normalizeHostBaseline: false, out rawSettings);
-
-    internal IReadOnlyDictionary<string, string> ReadBaseline(
-        string baselinePath,
-        bool normalizeHostBaseline,
-        out IReadOnlyDictionary<string, string> rawSettings)
+    public static IReadOnlySet<string> HostOsSymbols { get; } = new HashSet<string>(StringComparer.Ordinal)
     {
+        "HOST_LINUX",
+        "HOST_MACOS",
+        "HOST_WINDOWS",
+        "HOST_OTHER",
+        "TOOLCHAIN_WINDOWS",
+        "WINDOWS_NATIVE",
+        "WINDOWS_CYGWIN",
+        "WINDOWS_MSYS",
+        "WINDOWS_OTHER",
+        "WINDOWS_MKLINK"
+    };
+
+    public ISymbolFormat SymbolFormat => NuttXSymbolFormat.Instance;
+    public IReadOnlySet<string> BaselineExcludedSymbols => HostOsSymbols;
+
+    public LoadedBaseline ReadBaseline(string baselinePath) =>
+        ReadBaseline(baselinePath, normalizeHostBaseline: false);
+
+    internal LoadedBaseline ReadBaseline(string baselinePath, bool normalizeHostBaseline)
+    {
+        if (string.Equals(Path.GetExtension(baselinePath), ".csconfig", StringComparison.OrdinalIgnoreCase))
+        {
+            var file = ConvertedConfig.ReadBaselineFile(baselinePath, SymbolFormat);
+            var jsonValues = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+            foreach (var (key, val) in file.Values)
+                jsonValues.Add(SymbolFormat.StripPrefix(key), val);
+            if (normalizeHostBaseline)
+                NormalizeHostBaselineJson(jsonValues);
+            return new LoadedBaseline(
+                Values: null,
+                RawSettings: null,
+                Choices: file.Choices,
+                JsonValues: jsonValues,
+                ValuesAreDecoded: true,
+                EnforceHardwareLocks: true);
+        }
+
         string rootFile = Path.GetFullPath(baselinePath);
         string rootDir = Path.GetDirectoryName(rootFile)!;
         var active = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal) { rootFile };
@@ -117,8 +145,13 @@ public sealed class NuttXConfigExporter : IConfigExporter
             }
         }
 
-        rawSettings = rawMap;
-        return decoded;
+        return new LoadedBaseline(
+            Values: decoded,
+            RawSettings: rawMap,
+            Choices: null,
+            JsonValues: null,
+            ValuesAreDecoded: false,
+            EnforceHardwareLocks: false);
     }
 
     public void Export(ConvertedConfig model, ConfigExportOptions options)
@@ -233,13 +266,46 @@ public sealed class NuttXConfigExporter : IConfigExporter
         return false;
     }
 
-    private static void NormalizeHostBaseline(Dictionary<string, string> baseline)
+    private static readonly JsonElement JsonTrue = JsonDocument.Parse("true").RootElement.Clone();
+    private static readonly JsonElement JsonFalse = JsonDocument.Parse("false").RootElement.Clone();
+
+    internal static void NormalizeHostBaselineJson(Dictionary<string, JsonElement> baseline)
     {
-        foreach (string key in new[]
+        foreach (string key in HostOsSymbols)
+            baseline.Remove(key);
+
+        if (OperatingSystem.IsWindows())
         {
-            "HOST_LINUX", "HOST_MACOS", "HOST_WINDOWS", "HOST_OTHER",
-            "TOOLCHAIN_WINDOWS", "WINDOWS_NATIVE", "WINDOWS_CYGWIN", "WINDOWS_MSYS", "WINDOWS_OTHER", "WINDOWS_MKLINK"
-        })
+            baseline["HOST_LINUX"] = JsonFalse;
+            baseline["HOST_MACOS"] = JsonFalse;
+            baseline["HOST_WINDOWS"] = JsonTrue;
+            baseline["HOST_OTHER"] = JsonFalse;
+            baseline["TOOLCHAIN_WINDOWS"] = JsonTrue;
+            baseline["WINDOWS_NATIVE"] = JsonTrue;
+            baseline["WINDOWS_CYGWIN"] = JsonFalse;
+            baseline["WINDOWS_MSYS"] = JsonFalse;
+            baseline["WINDOWS_OTHER"] = JsonFalse;
+            baseline["WINDOWS_MKLINK"] = JsonFalse;
+        }
+        else if (OperatingSystem.IsMacOS())
+        {
+            baseline["HOST_LINUX"] = JsonFalse;
+            baseline["HOST_MACOS"] = JsonTrue;
+            baseline["HOST_WINDOWS"] = JsonFalse;
+            baseline["HOST_OTHER"] = JsonFalse;
+        }
+        else
+        {
+            baseline["HOST_LINUX"] = JsonTrue;
+            baseline["HOST_MACOS"] = JsonFalse;
+            baseline["HOST_WINDOWS"] = JsonFalse;
+            baseline["HOST_OTHER"] = JsonFalse;
+        }
+    }
+
+    internal static void NormalizeHostBaseline(Dictionary<string, string> baseline)
+    {
+        foreach (string key in HostOsSymbols)
             baseline.Remove(key);
 
         if (OperatingSystem.IsWindows())
@@ -248,7 +314,6 @@ public sealed class NuttXConfigExporter : IConfigExporter
             baseline["HOST_MACOS"] = "n";
             baseline["HOST_WINDOWS"] = "y";
             baseline["HOST_OTHER"] = "n";
-            baseline["EXPERIMENTAL"] = "y";
             baseline["TOOLCHAIN_WINDOWS"] = "y";
             baseline["WINDOWS_NATIVE"] = "y";
             baseline["WINDOWS_CYGWIN"] = "n";

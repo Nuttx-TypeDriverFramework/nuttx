@@ -23,21 +23,14 @@ public sealed record HostMetadata(
     string BaselineDialogFilter,
     string HeaderDialogFilter);
 
-public sealed record WorkspaceConfigureOptions(
-    string WorkspaceDirectory,
-    string SourceRoot,
-    string Profile,
-    string? BaselinePath = null,
-    string? BoardManifestPath = null,
-    string? SocManifestPath = null,
-    bool ResetOnProfileChange = false);
-
 public interface IWorkspaceSession
 {
     string WorkspaceDirectory { get; }
     string SourceRoot { get; }
     string Profile { get; }
     string UserConfigFile { get; }
+    string? SnapshotFile { get; }
+    string? BaselineFile { get; }
     string HeaderFile { get; }
     string? ResolvedConfigFile { get; }
     string? HardwareMetadataFile { get; }
@@ -54,13 +47,13 @@ public interface IWorkspaceSession
         string? userFile = null,
         bool loadDefaultUserFile = true);
     void SaveUserConfig(ConvertedConfig model, string? path = null);
+    void SaveBaseline(ConvertedConfig model, string? path = null);
 }
 
 public interface IWorkspaceService
 {
     IWorkspaceSession Open(string workspaceDirectory);
-    IWorkspaceSession Configure(WorkspaceConfigureOptions options);
-    IWorkspaceSession ConfigureSelected(string workspaceDirectory, string inputsJsonPath);
+    IWorkspaceSession ConfigureSelected(string workspaceDirectory, string inputsJsonPath, bool resetOnProfileChange = false);
     IWorkspaceSession OpenForUserFile(string userConfigPath);
     ConvertedConfig LoadCatalog(string? sourceRoot = null, string? baselinePath = null);
     IDisposable LockPublication(string workspaceDirectory);
@@ -95,10 +88,9 @@ public sealed record ConfigExportOptions(
 public interface IConfigExporter
 {
     ISymbolFormat SymbolFormat { get; }
+    IReadOnlySet<string> BaselineExcludedSymbols { get; }
     void Export(ConvertedConfig model, ConfigExportOptions options);
-    IReadOnlyDictionary<string, string> ReadBaseline(
-        string baselinePath,
-        out IReadOnlyDictionary<string, string> rawSettings);
+    LoadedBaseline ReadBaseline(string baselinePath);
 }
 
 public sealed record FirmwareGenerationRequest(

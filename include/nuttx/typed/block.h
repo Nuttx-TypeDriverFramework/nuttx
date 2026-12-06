@@ -1,22 +1,25 @@
 #ifndef __INCLUDE_NUTTX_TYPED_BLOCK_H
 #define __INCLUDE_NUTTX_TYPED_BLOCK_H
 
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
-
 #include <nuttx/typed/types.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+struct os_device_desc;
+
 typedef struct os_block
 {
   uint32_t v;  /* (generation << 16) | slot_index */
 } os_block;
+
+_Static_assert(sizeof(os_block) == 4u, "os_block must be 4 bytes");
+
+#define OS_BLOCK_INVALID ((os_block){ 0u })
 
 typedef struct os_block_alias
 {
@@ -80,29 +83,26 @@ typedef struct os_block_media_state
   const char *vfs_path;
 } os_block_media_state;
 
-#ifndef CONFIG_OS_BLOCK_AUTOMOUNT_PATH_MAX
-#  define CONFIG_OS_BLOCK_AUTOMOUNT_PATH_MAX 64
-#endif
-
-#define OS_BLOCK_AUTOMOUNT_PATH_MAX ((uint32_t)CONFIG_OS_BLOCK_AUTOMOUNT_PATH_MAX)
-
 typedef struct os_block_automount_info
 {
-  bool     running;
-  bool     present;
-  bool     mounted;
-  bool     suspended;
-  uint32_t insert_count;
-  uint32_t remove_count;
-  uint32_t mount_ok_count;
-  uint32_t mount_fail_count;
-  int      last_mount_errno;
-  char     dev_path[OS_BLOCK_AUTOMOUNT_PATH_MAX];
-  char     mount_point[OS_BLOCK_AUTOMOUNT_PATH_MAX];
+  const char *dev_path;
+  size_t      dev_path_len;
+  const char *mount_point;
+  size_t      mount_point_len;
+  bool        running;
+  bool        present;
+  bool        mounted;
+  bool        suspended;
+  uint32_t    insert_count;
+  uint32_t    remove_count;
+  uint32_t    mount_ok_count;
+  uint32_t    mount_fail_count;
+  int         last_mount_errno;
 } os_block_automount_info;
 
 os_result os_block_open(const os_block_alias *alias, os_block *out);
 os_result os_block_open_path(const char *path, os_block *out);
+os_result os_block_open_device(const struct os_device_desc *dev, os_block *out);
 os_result os_block_close(os_block blk, os_deadline deadline);
 
 os_result os_block_get_info(os_block blk, os_block_info *out);
@@ -142,11 +142,18 @@ os_result os_block_watch_media_path(const char *path,
                                     uint32_t event_mask,
                                     os_block_media_state *out_initial_state);
 
+os_result os_block_watch_media_device(const struct os_device_desc *dev,
+                                      os_block_listener *listener,
+                                      uint32_t event_mask);
+
 os_result os_block_unwatch_media(const os_block_alias *alias,
                                  os_block_listener *listener);
 
 os_result os_block_unwatch_media_path(const char *path,
                                       os_block_listener *listener);
+
+os_result os_block_unwatch_media_device(const struct os_device_desc *dev,
+                                        os_block_listener *listener);
 
 os_result os_block_automount_start(const os_block_alias *alias,
                                    const char *mount_point,
@@ -156,7 +163,7 @@ os_result os_block_automount_start_path(const char *path,
                                         const char *mount_point,
                                         const char *fstype);
 
-os_result os_block_automount_stop(void);
+os_result os_block_automount_stop_all(void);
 
 os_result os_block_automount_stop_alias(const os_block_alias *alias);
 
@@ -170,18 +177,33 @@ os_result os_block_automount_suspend_path(const char *path, bool force);
 
 os_result os_block_automount_resume_path(const char *path);
 
-os_result os_block_automount_get_info(os_block_automount_info *out);
-
+/* Snapshot automount slot state. Copies NUL-terminated dev_path and
+ * mount_point into caller-provided buffers (when non-NULL and size > 0),
+ * setting out->dev_path / out->mount_point to those buffers (or NULL when
+ * omitted) and recording untruncated lengths in dev_path_len / mount_point_len.
+ */
 os_result os_block_automount_get_info_alias(const os_block_alias *alias,
-                                            os_block_automount_info *out);
+                                            os_block_automount_info *out,
+                                            char *dev_path_buf,
+                                            size_t dev_path_buf_size,
+                                            char *mount_point_buf,
+                                            size_t mount_point_buf_size);
 
 os_result os_block_automount_get_info_path(const char *path,
-                                           os_block_automount_info *out);
+                                           os_block_automount_info *out,
+                                           char *dev_path_buf,
+                                           size_t dev_path_buf_size,
+                                           char *mount_point_buf,
+                                           size_t mount_point_buf_size);
 
 uint32_t os_block_automount_count(void);
 
 os_result os_block_automount_get_info_at(uint32_t index,
-                                         os_block_automount_info *out);
+                                         os_block_automount_info *out,
+                                         char *dev_path_buf,
+                                         size_t dev_path_buf_size,
+                                         char *mount_point_buf,
+                                         size_t mount_point_buf_size);
 
 #ifdef __cplusplus
 }

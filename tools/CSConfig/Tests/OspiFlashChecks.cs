@@ -19,7 +19,7 @@ string nuttxRoot = args.Length > 0
 string repoRoot = Path.GetFullPath(Path.Combine(nuttxRoot, ".."));
 string boardManifest = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "module.json");
 string socManifest = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "module.json");
-string baseDefconfig = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs", "nsh", "defconfig");
+string baseBaseline = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs", "nsh.csconfig");
 var h723 = STM32H723ZGT6.Chip;
 
 // 1. Positive: Real ICS V1.3 board (33 devices: +ospi0 Stage 30) & board_b identical fingerprint
@@ -27,10 +27,10 @@ var h723 = STM32H723ZGT6.Chip;
     var profile = BoardTreeLoader.Load(boardManifest, socManifest);
     profile.Validate();
 
-    var ospi0Node = profile.MainPlatform.Devices.OfType<Stm32H7OspiFlashNode>().Single(d => d.Name == "ospi0");
-    Check(ospi0Node.EffectiveClockPrescaler == 2u, $"V1.3 ospi0 ClockPrescaler expected 2, got {ospi0Node.EffectiveClockPrescaler}.");
-    Check(ospi0Node.ActualClockHz == 100_000_000u, $"V1.3 ospi0 ActualClockHz expected 100 MHz, got {ospi0Node.ActualClockHz} Hz.");
-    Check(ospi0Node.DeviceSizePow2 == 26, $"V1.3 ospi0 DeviceSizePow2 expected 26 (64 MB), got {ospi0Node.DeviceSizePow2}.");
+    dynamic ospi0Node = profile.MainPlatform.Devices.Single(d => d.Name == "ospi0");
+    Check((uint)ospi0Node.EffectiveClockPrescaler == 2u, $"V1.3 ospi0 ClockPrescaler expected 2, got {ospi0Node.EffectiveClockPrescaler}.");
+    Check((uint)ospi0Node.ActualClockHz == 100_000_000u, $"V1.3 ospi0 ActualClockHz expected 100 MHz, got {ospi0Node.ActualClockHz} Hz.");
+    Check((byte)ospi0Node.DeviceSizePow2 == 26, $"V1.3 ospi0 DeviceSizePow2 expected 26 (64 MB), got {ospi0Node.DeviceSizePow2}.");
 
     // Automatic IMemoryWindowContributor check: OCTOSPI1 present on main board, absent on board_b
     var mainOspiWin = profile.MainPlatform.MemoryWindows.Single(w => w.Name == "OCTOSPI1");
@@ -44,7 +44,7 @@ var h723 = STM32H723ZGT6.Chip;
         "V1.3 ospi0 must automatically contribute OCTOSPI1 0x90000000 64 MB MDMA ReadExecute WT 32B memory window.");
 
     var boardB = profile.DerivedBoards.Single(d => d.Platform.BoardName == "ics-stm32h723zg-b");
-    Check(!boardB.Platform.Devices.Any(d => d is Stm32H7OspiFlashNode),
+    Check(!boardB.Platform.Devices.Any(d => d.Driver.Compatible == "st,stm32h7-ospi-flash"),
         "derived board_b must not declare ospi0.");
     Check(!boardB.Platform.MemoryWindows.Any(w => w.Name == "OCTOSPI1"),
         "derived board_b must NOT contain OCTOSPI1 after deleting manual ExternalMemoryWindows['OCTOSPI1'].");
@@ -145,7 +145,7 @@ var h723 = STM32H723ZGT6.Chip;
             "devices.h must emit OS_ALIAS_OSPI0.");
 
         // Verify CSConfig derivation
-        var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, defconfig: baseDefconfig);
+        var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, baseline: baseBaseline);
         Check(cfg.Find("OS_MTD").Value == "y" && !cfg.Find("OS_MTD").Editable,
             "OS_MTD must be derived 'y' and read-only.");
         Check(cfg.Find("STM32H7_OSPI_FLASH").Value == "y" && !cfg.Find("STM32H7_OSPI_FLASH").Editable,
@@ -650,8 +650,7 @@ sealed class OspiTestBoard(PartSelection chip, Stm32H7ClockPlanAdapter clk, Func
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
-        Dtb = DtbPartition.Flash(0x080E0000, 64 * 1024),
-        Baseline = "configs/nsh/defconfig"
+        Dtb = DtbPartition.Flash(0x080E0000, 64 * 1024)
     };
 }
 
@@ -665,8 +664,7 @@ sealed class DualOspiTestBoard(PartSelection chip, Stm32H7ClockPlanAdapter clk, 
     public override Chosen Chosen => new() { Console = "uart0" };
     public override FirmwareDecl Firmware => new()
     {
-        Dtb = DtbPartition.Flash(0x080E0000, 64 * 1024),
-        Baseline = "configs/nsh/defconfig"
+        Dtb = DtbPartition.Flash(0x080E0000, 64 * 1024)
     };
 }
 

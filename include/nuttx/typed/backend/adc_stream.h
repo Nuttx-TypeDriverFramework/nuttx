@@ -32,9 +32,6 @@ typedef struct os_adc_stream_backend_ops
                     uint32_t *out_ring_samples);
   os_result (*start)(os_adc_stream_backend *hw);
   os_result (*close)(os_adc_stream_backend *hw, os_deadline deadline);
-  void      (*invalidate_ring)(os_adc_stream_backend *hw,
-                               uint32_t start_sample,
-                               uint32_t sample_count);
   os_result (*get_calibrated)(os_adc_stream_backend *hw,
                               bool *out_calibrated);
   os_result (*shutdown)(os_adc_stream_backend *hw);

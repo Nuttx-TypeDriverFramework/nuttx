@@ -127,6 +127,7 @@ internal static class EmitterHelpers
             case "OSCFG_MEMORY_BUDGET":
             case "OSCFG_USB_EMPTY_CONFIG":
             case "OSCFG_USB_FIFO_OVERFLOW":
+            case "OSCFG_DISPLAY_BANDWIDTH":
                 return rawCategory;
 
             case "OSCFG_CLOCK":
@@ -894,13 +895,15 @@ internal static class EmitterHelpers
                 return BuildFieldSchema(existing.Name, st);
             if (incoming is CRefStorage rs)
                 return BuildFieldSchema(existing.Name, rs);
+            if (incoming is CRefNode rn)
+                return BuildFieldSchema(existing.Name, rn);
             throw new InvalidDataException(
                 $"OSCFG_CONFIG_MISSING: Field '{parentStructName}.{existing.Name}' cannot merge CNull with '{incoming.GetType().Name}'.");
         }
 
         if (incoming is CNull)
         {
-            if (existing.Kind is FieldSchemaKind.Struct or FieldSchemaKind.RefStorage)
+            if (existing.Kind is FieldSchemaKind.Struct or FieldSchemaKind.RefStorage or FieldSchemaKind.RefNode)
                 return existing;
             throw new InvalidDataException(
                 $"OSCFG_CONFIG_MISSING: Field '{parentStructName}.{existing.Name}' ({existing.Kind}) cannot merge with CNull.");

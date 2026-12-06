@@ -4,6 +4,7 @@
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 #include <Windows.h>
 
+#include <drivers/typed/core/internal.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/typed/backend/uart.h>
 #include <nuttx/typed/backend/uart_storage.h>
@@ -525,7 +526,18 @@ static const os_driver g_dummy_drv = { "dummy_uart", dummy_probe, 0u, 1u, 0u, 0u
 static const os_driver_entry g_drv_entries[1] = { { "test,uart", &g_dummy_drv, NULL, 0u, 0u, 0u, 0u } };
 static const os_family_entry g_fam_entries[1] =
 {
-  { OS_FAMILY_UART, 0u, 1u, NULL, 0u, (uint8_t *)g_uart_devs, sizeof(os_uart_dev), 2u }
+  {
+    .family = OS_FAMILY_UART,
+    .family_config_size = 0u,
+    .family_config_align = 1u,
+    .family_fields = NULL,
+    .family_field_count = 0u,
+    .flags = OS_FAMILY_FLAG_SESSION_PARKED,
+    .dev_pool = (uint8_t *)g_uart_devs,
+    .dev_stride = sizeof(os_uart_dev),
+    .dev_capacity = 2u,
+    .reset = os_uart_family_reset
+  }
 };
 
 typedef struct blocked_read_arg
@@ -1528,6 +1540,142 @@ int main(void)
     TEST_CHECK(info.bytes_read == 0u);
     TEST_CHECK((info.flags & OS_UART_RX_DROPPED) != 0u && info.dropped_bytes == 13u);
 
+    TEST_CHECK(os_uart_close(u, OS_DEADLINE_MS(500)).code == OS_OK);
+  }
+
+  /* 9. Core shared helpers + os_uart_open_device + os_uart_get_info */
+  {
+    os_uart u = OS_UART_INVALID;
+    os_uart u2 = OS_UART_INVALID;
+    os_uart_info uinfo;
+    sem_t sem;
+    uint8_t *p1;
+    uint8_t *p2;
+    os_result r;
+    os_deadline dl;
+
+    TEST_CHECK(sizeof(os_uart) == 4u);
+    TEST_CHECK(OS_UART_INVALID.v == 0u);
+    TEST_CHECK(!os_typed_irqs_disabled());
+
+    p1 = (uint8_t *)os_typed_malloc(32u);
+    TEST_CHECK(p1 != NULL);
+    os_typed_free(p1);
+
+    p2 = (uint8_t *)os_typed_zalloc(32u);
+    TEST_CHECK(p2 != NULL);
+    {
+      size_t zi;
+      for (zi = 0u; zi < 32u; zi++)
+        {
+          TEST_CHECK(p2[zi] == 0u);
+        }
+    }
+    os_typed_free(p2);
+
+    TEST_CHECK(os_typed_dma_align_bytes() >= 1u);
+
+    r = os_typed_norm_res((os_result){ OS_IO_ERROR, 0u, 0u, 7u }, OS_DOMAIN_UART);
+    TEST_CHECK(r.code == OS_IO_ERROR && r.domain == OS_DOMAIN_UART && r.detail == 7u);
+    r = os_typed_norm_res((os_result){ OS_IO_ERROR, OS_DOMAIN_SPI, 0u, 0u }, OS_DOMAIN_UART);
+    TEST_CHECK(r.code == OS_IO_ERROR && r.domain == OS_DOMAIN_SPI);
+    r = os_typed_norm_res(OS_RESULT_OK, OS_DOMAIN_UART);
+    TEST_CHECK(r.code == OS_OK && r.domain == 0u);
+
+    TEST_CHECK(nxsem_init(&sem, 0, 0) == 0);
+    os_typed_sem_post_n(NULL, 3u);
+    os_typed_sem_post_n(&sem, 0u);
+    TEST_CHECK(nxsem_trywait(&sem) != 0);
+    os_typed_sem_post_n(&sem, 3u);
+    TEST_CHECK(nxsem_trywait(&sem) == 0);
+    TEST_CHECK(nxsem_trywait(&sem) == 0);
+    TEST_CHECK(nxsem_trywait(&sem) == 0);
+    TEST_CHECK(nxsem_trywait(&sem) != 0);
+    (void)nxsem_destroy(&sem);
+
+    TEST_CHECK(os_typed_sat_add_u32(10u, 20u) == 30u);
+    TEST_CHECK(os_typed_sat_add_u32(UINT32_MAX - 5u, 5u) == UINT32_MAX);
+    TEST_CHECK(os_typed_sat_add_u32(UINT32_MAX - 5u, 6u) == UINT32_MAX);
+    TEST_CHECK(os_typed_sat_add_u32(UINT32_MAX, UINT32_MAX) == UINT32_MAX);
+
+    TEST_CHECK(!os_typed_ascii_ieq(NULL, "abc"));
+    TEST_CHECK(!os_typed_ascii_ieq("abc", NULL));
+    TEST_CHECK(os_typed_ascii_ieq("AXI_SRAM", "axi_sram"));
+    TEST_CHECK(os_typed_ascii_ieq("D2_Sram_0", "d2_sram_0"));
+    TEST_CHECK(!os_typed_ascii_ieq("uart0", "uart1"));
+    TEST_CHECK(!os_typed_ascii_ieq("uart", "uart0"));
+
+    TEST_CHECK(os_typed_crc32_ieee((const uint8_t *)"", 0u) == 0u);
+    TEST_CHECK(os_typed_crc32_ieee((const uint8_t *)"123456789", 9u) ==
+               UINT32_C(0xCBF43926));
+    {
+      uint32_t c = UINT32_C(0xFFFFFFFF);
+      c = os_typed_crc32_ieee_update(c, (const uint8_t *)"1234", 4u);
+      c = os_typed_crc32_ieee_update(c, (const uint8_t *)"56789", 5u);
+      TEST_CHECK((c ^ UINT32_C(0xFFFFFFFF)) == UINT32_C(0xCBF43926));
+    }
+
+    TEST_CHECK(os_typed_deadline_after_ms(0u).monotonic_ns == 0u);
+    TEST_CHECK(os_typed_deadline_expired(OS_DEADLINE_IMMEDIATE));
+    TEST_CHECK(!os_typed_deadline_expired(OS_DEADLINE_INFINITE));
+    dl = os_typed_deadline_after_ms(500u);
+    TEST_CHECK(dl.monotonic_ns != 0u && dl.monotonic_ns != UINT64_MAX);
+    TEST_CHECK(!os_typed_deadline_expired(dl));
+
+    /* os_uart_open_device & os_uart_get_info */
+    setup_mock_platform(OS_UART_DELIMITER_CRLF, 16u, false);
+
+    TEST_CHECK(os_uart_open_device(NULL, &u).code == OS_INVALID_ARGUMENT);
+    TEST_CHECK(os_uart_open_device(&g_devs[0], NULL).code == OS_INVALID_ARGUMENT);
+    TEST_CHECK(os_uart_get_info(OS_UART_INVALID, &uinfo).code == OS_NOT_FOUND);
+
+    /* Open RAW IRQ port directly by device descriptor */
+    TEST_CHECK(os_uart_open_device(&g_devs[0], &u).code == OS_OK);
+    TEST_CHECK(os_uart_open_device(&g_devs[0], &u2).code == OS_BUSY);
+    TEST_CHECK(u2.v == 0u);
+    TEST_CHECK(os_uart_get_info(u, NULL).code == OS_INVALID_ARGUMENT);
+    TEST_CHECK(os_uart_get_info(u, &uinfo).code == OS_OK);
+    TEST_CHECK(uinfo.initial_line.baudrate == 115200u);
+    TEST_CHECK(uinfo.rx_ring_bytes == (uint32_t)sizeof(g_ring_raw));
+    TEST_CHECK(uinfo.max_packet_bytes == 0u);
+    TEST_CHECK(uinfo.rx_enabled);
+    TEST_CHECK(!uinfo.rx_delimited);
+    TEST_CHECK(!uinfo.rx_poll_mode);
+    TEST_CHECK(os_uart_close(u, OS_DEADLINE_MS(500)).code == OS_OK);
+    TEST_CHECK(os_uart_get_info(u, &uinfo).code == OS_NOT_FOUND);
+
+    /* Open Delimited IRQ port directly by device descriptor */
+    TEST_CHECK(os_uart_open_device(&g_devs[1], &u).code == OS_OK);
+    TEST_CHECK(os_uart_get_info(u, &uinfo).code == OS_OK);
+    TEST_CHECK(uinfo.rx_enabled && uinfo.rx_delimited && !uinfo.rx_poll_mode);
+    TEST_CHECK(uinfo.max_packet_bytes == 16u);
+    TEST_CHECK(os_uart_close(u, OS_DEADLINE_MS(500)).code == OS_OK);
+
+    /* Reconfigure g_devs[0] as Poll Delimited and g_devs[1] as RX Disabled */
+    g_fcfg_raw.rx_ring = NULL;
+    g_fcfg_raw.rx_ring_bytes = 0u;
+    g_fcfg_raw.rx_mode = OS_UART_RX_DELIMITED;
+    g_fcfg_raw.delimiter = OS_UART_DELIMITER_LF;
+    g_fcfg_raw.max_packet_bytes = 24u;
+    g_fcfg_raw.dma.rx_mode = OS_TRANSPORT_POLL;
+    TEST_CHECK(os_uart_backend_register(&g_devs[0], &g_hw_raw.base) != NULL);
+
+    g_fcfg_delim.rx_ring = NULL;
+    g_fcfg_delim.rx_ring_bytes = 0u;
+    g_fcfg_delim.rx_mode = OS_UART_RX_DISABLED;
+    g_fcfg_delim.dma.rx_mode = OS_TRANSPORT_POLL;
+    TEST_CHECK(os_uart_backend_register(&g_devs[1], &g_hw_delim.base) != NULL);
+
+    TEST_CHECK(os_uart_open_device(&g_devs[0], &u).code == OS_OK);
+    TEST_CHECK(os_uart_get_info(u, &uinfo).code == OS_OK);
+    TEST_CHECK(uinfo.rx_enabled && uinfo.rx_delimited && uinfo.rx_poll_mode);
+    TEST_CHECK(uinfo.rx_ring_bytes == 0u && uinfo.max_packet_bytes == 24u);
+    TEST_CHECK(os_uart_close(u, OS_DEADLINE_MS(500)).code == OS_OK);
+
+    TEST_CHECK(os_uart_open_device(&g_devs[1], &u).code == OS_OK);
+    TEST_CHECK(os_uart_get_info(u, &uinfo).code == OS_OK);
+    TEST_CHECK(!uinfo.rx_enabled && !uinfo.rx_delimited && !uinfo.rx_poll_mode);
+    TEST_CHECK(uinfo.rx_ring_bytes == 0u);
     TEST_CHECK(os_uart_close(u, OS_DEADLINE_MS(500)).code == OS_OK);
   }
 

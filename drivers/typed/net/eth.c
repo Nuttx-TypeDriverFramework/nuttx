@@ -4,6 +4,9 @@
 #include <drivers/typed/core/internal.h>
 #include <nuttx/typed/backend/eth.h>
 #include <nuttx/typed/backend/eth_storage.h>
+#ifdef OS_NETDEV_BRIDGE_HOST_TEST
+#  include <drivers/typed/net/netdev_bridge_test.h>
+#endif
 #include <nuttx/typed/eth.h>
 #include <nuttx/typed/platform.h>
 #include <string.h>
@@ -37,7 +40,7 @@ _Static_assert(sizeof(os_eth) == 4u, "os_eth handle must be 4 bytes");
 _Static_assert(sizeof(eth_sync_priv) <=
                sizeof(((os_eth_dev *)0)->sync_storage),
                "os_eth_dev.sync_storage too small");
-_Static_assert(_Alignof(eth_sync_priv) <= 8u,
+_Static_assert(_Alignof(eth_sync_priv) <= _Alignof(uint64_t),
                "os_eth_dev.sync_storage alignment mismatch");
 
 static spinlock_t g_eth_list_lock = SP_UNLOCKED;
@@ -51,12 +54,7 @@ static inline os_result eth_res(uint16_t code)
 
 static inline os_result eth_norm_res(os_result res)
 {
-  if (res.code != OS_OK && res.domain == 0u)
-    {
-      res.domain = OS_DOMAIN_NET;
-    }
-
-  return res;
+  return os_typed_norm_res(res, OS_DOMAIN_NET);
 }
 
 static inline eth_sync_priv *eth_priv(os_eth_dev *port)
@@ -74,13 +72,9 @@ static inline bool is_eth_port_ready(const os_eth_dev *port)
          port->dev->state == OS_DEVICE_STATE_READY;
 }
 
-static void eth_post_sem_n(sem_t *sem, uint32_t count)
+static inline void eth_post_sem_n(sem_t *sem, uint32_t count)
 {
-  while (count > 0u)
-    {
-      (void)nxsem_post(sem);
-      count--;
-    }
+  os_typed_sem_post_n(sem, count);
 }
 
 static bool is_valid_eth_prefix(const char *prefix)

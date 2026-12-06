@@ -36,7 +36,7 @@ typedef enum os_usb_net_event_mask
 
 typedef struct os_usb_net_info
 {
-  char     netif_name[16];
+  char     ifname[16];
   uint8_t  mac[6];
   uint16_t mtu;
   uint16_t active_mps;

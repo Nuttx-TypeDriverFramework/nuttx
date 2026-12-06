@@ -1747,9 +1747,11 @@ static int test_i2c_dtb_boot_alias_and_path(void)
       .family_config_align = _Alignof(os_i2c_family_config_t),
       .family_fields = g_i2c_fam_fields,
       .family_field_count = 4u,
+      .flags = OS_FAMILY_FLAG_SESSION_PARKED,
       .dev_pool = (uint8_t *)i2c_pool,
       .dev_stride = sizeof(os_i2c_bus),
-      .dev_capacity = 2u
+      .dev_capacity = 2u,
+      .reset = os_i2c_family_reset
     }
   };
   os_alias_entry aliases[] =

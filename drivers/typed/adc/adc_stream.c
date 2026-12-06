@@ -18,12 +18,7 @@
 
 static inline uint32_t adc_stream_dma_align_bytes(void)
 {
-#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
-  uint32_t line = os_dma_cache_line_bytes();
-  return line > 4u ? line : 4u;
-#else
-  return 4u;
-#endif
+  return os_typed_dma_align_bytes();
 }
 
 typedef struct adc_stream_close_waiter
@@ -63,8 +58,8 @@ static inline adc_stream_sync_priv *dev_priv(os_adc_stream_dev *st)
 
 static inline uint32_t sat_add_u32(uint32_t a, uint64_t b)
 {
-  uint64_t sum = (uint64_t)a + b;
-  return sum > (uint64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)sum;
+  return os_typed_sat_add_u32(
+      a, b > (uint64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)b);
 }
 
 static inline uint64_t align_up_frame(uint64_t sample_idx, uint32_t ch_cnt)
@@ -649,6 +644,12 @@ static os_result adc_stream_open_device(const os_device_desc *dev,
       }
   }
 
+  /* Clean/invalidate circular ring cache lines before hardware DMA starts */
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+  os_dma_rearm_circular_rx((const uint8_t *)ring_buf,
+                           ring_samples * (uint32_t)sizeof(uint16_t));
+#endif
+
   flags = spin_lock_irqsave(&priv->lock);
   st->ring_buf = ring_buf;
   st->ring_samples = ring_samples;
@@ -1153,13 +1154,16 @@ os_result os_adc_stream_read(os_adc_stream stream,
 
       /* Invalidate D-Cache and copy complete frames strictly outside spinlock */
       start_idx = (uint32_t)(copy_start % (uint64_t)ring_samples);
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+      os_dma_invalidate_circular_range(
+        (const uint8_t *)ring_buf,
+        ring_samples * (uint32_t)sizeof(uint16_t),
+        start_idx * (uint32_t)sizeof(uint16_t),
+        to_copy * (uint32_t)sizeof(uint16_t));
+#endif
       first_part = ring_samples - start_idx;
       if (first_part >= to_copy)
         {
-          if (st->hw->ops->invalidate_ring != NULL)
-            {
-              st->hw->ops->invalidate_ring(st->hw, start_idx, to_copy);
-            }
           memcpy(samples,
                  ring_buf + start_idx,
                  (size_t)to_copy * sizeof(uint16_t));
@@ -1167,18 +1171,9 @@ os_result os_adc_stream_read(os_adc_stream stream,
       else
         {
           uint32_t second_part = to_copy - first_part;
-          if (st->hw->ops->invalidate_ring != NULL)
-            {
-              st->hw->ops->invalidate_ring(st->hw, start_idx, first_part);
-            }
           memcpy(samples,
                  ring_buf + start_idx,
                  (size_t)first_part * sizeof(uint16_t));
-
-          if (st->hw->ops->invalidate_ring != NULL)
-            {
-              st->hw->ops->invalidate_ring(st->hw, 0u, second_part);
-            }
           memcpy(samples + first_part,
                  ring_buf,
                  (size_t)second_part * sizeof(uint16_t));

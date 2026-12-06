@@ -17,12 +17,7 @@
 
 static inline uint32_t usb_msc_dma_align_bytes(void)
 {
-#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
-  uint32_t line = os_dma_cache_line_bytes();
-  return line > 4u ? line : 4u;
-#else
-  return 4u;
-#endif
+  return os_typed_dma_align_bytes();
 }
 
 #ifdef __NuttX__
@@ -80,7 +75,7 @@ _Static_assert(sizeof(os_usb_msc) == 4u,
 _Static_assert(sizeof(usb_msc_sync_priv) <=
                sizeof(((struct os_usb_msc_port *)0)->sync_storage),
                "os_usb_msc_port.sync_storage too small");
-_Static_assert(_Alignof(usb_msc_sync_priv) <= _Alignof(uintptr_t),
+_Static_assert(_Alignof(usb_msc_sync_priv) <= _Alignof(uint64_t),
                "os_usb_msc_port.sync_storage alignment mismatch");
 
 static spinlock_t g_msc_list_lock = SP_UNLOCKED;
@@ -94,12 +89,7 @@ static inline os_result usb_msc_res(uint16_t code)
 
 static inline os_result usb_msc_norm_res(os_result res)
 {
-  if (res.code != OS_OK && res.domain == 0u)
-    {
-      res.domain = OS_DOMAIN_USB;
-    }
-
-  return res;
+  return os_typed_norm_res(res, OS_DOMAIN_USB);
 }
 
 static inline usb_msc_sync_priv *msc_priv(struct os_usb_msc_port *port)
@@ -138,13 +128,9 @@ static void msc_copy_padded_ascii(uint8_t *dst,
     }
 }
 
-static void post_sem_n(sem_t *sem, uint32_t count)
+static inline void post_sem_n(sem_t *sem, uint32_t count)
 {
-  while (count > 0u)
-    {
-      (void)nxsem_post(sem);
-      count--;
-    }
+  os_typed_sem_post_n(sem, count);
 }
 
 static struct os_usb_msc_port *find_msc_port_by_slot(uint16_t slot)
@@ -708,26 +694,14 @@ static void msc_unwatch_block_locked(struct os_usb_msc_port *port)
 {
   usb_msc_sync_priv *priv = msc_priv(port);
 
-  if (!port->block_watched)
+  if (port->block_watch_dev == NULL)
     {
       return;
     }
 
-  if (port->block_watch_is_alias)
-    {
-      os_block_alias al;
-      al.name = port->block_target_name;
-      al.optional = port->block_watch_optional;
-      (void)os_block_unwatch_media(&al, &priv->block_listener);
-    }
-  else
-    {
-      (void)os_block_unwatch_media_path(port->block_target_name,
-                                        &priv->block_listener);
-    }
-
-  port->block_watched = false;
-  port->block_target_name[0] = '\0';
+  (void)os_block_unwatch_media_device(port->block_watch_dev,
+                                      &priv->block_listener);
+  port->block_watch_dev = NULL;
 }
 
 /* Caller MUST hold priv->media_lock */
@@ -4121,10 +4095,9 @@ static os_result msc_attach_media_common(os_usb_msc msc,
 {
   struct os_usb_msc_port *port = NULL;
   usb_msc_sync_priv *priv;
-  os_block blk = { 0u };
+  const os_device_desc *block_dev = NULL;
+  os_block blk = OS_BLOCK_INVALID;
   os_block_info binfo;
-  const char *target_name;
-  size_t name_len;
   bool is_alias = (block_alias != NULL);
   bool effective_ro;
   os_result res;
@@ -4141,7 +4114,6 @@ static os_result msc_attach_media_common(os_usb_msc msc,
         {
           return usb_msc_res(OS_INVALID_ARGUMENT);
         }
-      target_name = block_alias->name;
     }
   else
     {
@@ -4149,13 +4121,6 @@ static os_result msc_attach_media_common(os_usb_msc msc,
         {
           return usb_msc_res(OS_INVALID_ARGUMENT);
         }
-      target_name = block_path;
-    }
-
-  name_len = strlen(target_name);
-  if (name_len >= sizeof(port->block_target_name))
-    {
-      return usb_msc_res(OS_INVALID_ARGUMENT);
     }
 
   res = msc_acquire_op(msc, &port, NULL);
@@ -4183,19 +4148,31 @@ static os_result msc_attach_media_common(os_usb_msc msc,
       return usb_msc_res(OS_BUSY);
     }
 
-  /* Watch physical removal BEFORE opening block device to close hot-pull race */
-  memset(&priv->block_listener, 0, sizeof(priv->block_listener));
-  priv->block_listener.on_event = msc_block_on_event;
+  /* Resolve the block device descriptor once; watch and open use it directly */
   if (is_alias)
     {
-      res = os_block_watch_media(block_alias, &priv->block_listener,
-                                 OS_BLOCK_EV_MEDIA_REMOVED, NULL);
+      res = os_platform_resolve_alias(block_alias->name,
+                                      block_alias->optional,
+                                      OS_FAMILY_BLOCK,
+                                      &block_dev);
     }
   else
     {
-      res = os_block_watch_media_path(block_path, &priv->block_listener,
-                                      OS_BLOCK_EV_MEDIA_REMOVED, NULL);
+      res = os_platform_resolve_path(block_path, OS_FAMILY_BLOCK, &block_dev);
     }
+  if (res.code != OS_OK)
+    {
+      (void)nxmutex_unlock(&priv->media_lock);
+      msc_release_op(port);
+      return os_typed_res(res.code, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+
+  /* Watch physical removal BEFORE opening block device to close hot-pull race */
+  memset(&priv->block_listener, 0, sizeof(priv->block_listener));
+  priv->block_listener.on_event = msc_block_on_event;
+  res = os_block_watch_media_device(block_dev,
+                                    &priv->block_listener,
+                                    OS_BLOCK_EV_MEDIA_REMOVED);
   if (res.code != OS_OK)
     {
       (void)nxmutex_unlock(&priv->media_lock);
@@ -4203,19 +4180,9 @@ static os_result msc_attach_media_common(os_usb_msc msc,
       return res;
     }
 
-  port->block_watched = true;
-  port->block_watch_is_alias = is_alias;
-  port->block_watch_optional = is_alias ? block_alias->optional : false;
-  memcpy(port->block_target_name, target_name, name_len + 1u);
+  port->block_watch_dev = block_dev;
 
-  if (is_alias)
-    {
-      res = os_block_open(block_alias, &blk);
-    }
-  else
-    {
-      res = os_block_open_path(block_path, &blk);
-    }
+  res = os_block_open_device(block_dev, &blk);
   if (res.code != OS_OK)
     {
       msc_unwatch_block_locked(port);

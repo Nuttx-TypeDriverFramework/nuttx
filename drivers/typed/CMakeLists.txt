@@ -85,6 +85,10 @@ if(CONFIG_TYPED_DRIVER_FRAMEWORK)
     list(APPEND SRCS net/eth.c)
   endif()
 
+  if(CONFIG_OS_DISPLAY)
+    list(APPEND SRCS display/display.c)
+  endif()
+
   if((CONFIG_OS_UART AND CONFIG_OS_CONSOLE) OR CONFIG_DEV_CONSOLE)
     list(APPEND SRCS console/console.c)
   endif()

@@ -390,6 +390,8 @@ public static class TypedFirmwareEmitter
 
         var emittedFamilies = main.IncludedFamilies
             .Where(fam => !NoneFamily.IsNoneFamily(fam))
+            .OrderBy(fam => NuttXFamilyRegistry.GetInitOrder(fam.Name))
+            .ThenBy(fam => fam.Name, StringComparer.Ordinal)
             .ToArray();
 
         if (emittedFamilies.Length > 0)
@@ -408,6 +410,11 @@ public static class TypedFirmwareEmitter
                     devPoolExpr = $"(uint8_t *){devPool.Symbol}";
                     devCapExpr = $"{devPool.Count}u";
                 }
+                string flagsExpr = NuttXFamilyRegistry.IsSessionParked(fam.Name)
+                    ? "OS_FAMILY_FLAG_SESSION_PARKED"
+                    : "0u";
+                string resetExpr = NuttXFamilyRegistry.MapResetFunction(fam.Name);
+                string postBootExpr = NuttXFamilyRegistry.MapPostBootFunction(fam.Name);
 
                 sb.Append("  {\n");
                 sb.Append($"    .family = {MapFamilyKind(fam.Name)},\n");
@@ -415,9 +422,12 @@ public static class TypedFirmwareEmitter
                 sb.Append($"    .family_config_align = (uint32_t)_Alignof({fam.FamilyConfigType.Name}),\n");
                 sb.Append($"    .family_fields = {famTbl},\n");
                 sb.Append($"    .family_field_count = {famCount},\n");
+                sb.Append($"    .flags = {flagsExpr},\n");
                 sb.Append($"    .dev_pool = {devPoolExpr},\n");
                 sb.Append($"    .dev_stride = {devStrideExpr},\n");
-                sb.Append($"    .dev_capacity = {devCapExpr}\n");
+                sb.Append($"    .dev_capacity = {devCapExpr},\n");
+                sb.Append($"    .reset = {resetExpr},\n");
+                sb.Append($"    .post_boot = {postBootExpr}\n");
                 sb.Append(i + 1 < emittedFamilies.Length ? "  },\n" : "  }\n");
             }
             sb.Append("};\n\n");

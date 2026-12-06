@@ -1,0 +1,1596 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+#endif
+#define OS_TYPED_ALLOW_STORAGE_HEADERS 1
+#include <Windows.h>
+
+#include <drivers/typed/core/internal.h>
+#include <nuttx/spinlock.h>
+#include <nuttx/typed/backend/display.h>
+#include <nuttx/typed/backend/display_storage.h>
+#include <nuttx/typed/backend/gpio.h>
+#include <nuttx/typed/backend/gpio_storage.h>
+#include <nuttx/typed/backend/pwm.h>
+#include <nuttx/typed/backend/pwm_storage.h>
+#include <nuttx/typed/display.h>
+#include <nuttx/typed/dma.h>
+#include <nuttx/typed/gpio.h>
+#include <nuttx/typed/platform.h>
+#include <nuttx/typed/pwm.h>
+#include <nuttx/typed/types.h>
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define TEST_CHECK(cond) \
+  do \
+    { \
+      if (!(cond)) \
+        { \
+          fprintf(stderr, "FAIL: %s (%s:%d)\n", #cond, __FILE__, __LINE__); \
+          return 1; \
+        } \
+    } \
+  while (0)
+
+#define MASTER_LTDC 10u
+#define CACHE_LINE  32u
+
+/* Simulated memory arenas */
+static _Alignas(64) uint8_t g_axi_ram[32768];
+static _Alignas(64) uint8_t g_sdram_ram[131072];
+static _Alignas(64) uint8_t g_dtcm_ram[4096];
+static _Alignas(64) uint8_t g_flash_ro[16384];
+
+/* Cache op telemetry */
+static uint32_t g_clean_calls;
+static size_t   g_clean_bytes;
+static uintptr_t g_last_clean_addr;
+static size_t   g_last_clean_len;
+static uint32_t g_inv_calls;
+static size_t   g_inv_bytes;
+static uint32_t g_ci_calls;
+static size_t   g_ci_bytes;
+
+static void reset_cache_stats(void)
+{
+  g_clean_calls = 0u;
+  g_clean_bytes = 0u;
+  g_last_clean_addr = 0u;
+  g_last_clean_len = 0u;
+  g_inv_calls = 0u;
+  g_inv_bytes = 0u;
+  g_ci_calls = 0u;
+  g_ci_bytes = 0u;
+}
+
+static void sim_clean(uintptr_t addr, size_t len)
+{
+  g_clean_calls++;
+  g_clean_bytes += len;
+  g_last_clean_addr = addr;
+  g_last_clean_len = len;
+}
+
+static void sim_inv(uintptr_t addr, size_t len)
+{
+  (void)addr;
+  g_inv_calls++;
+  g_inv_bytes += len;
+}
+
+static void sim_ci(uintptr_t addr, size_t len)
+{
+  (void)addr;
+  g_ci_calls++;
+  g_ci_bytes += len;
+}
+
+static const os_cache_ops g_cache_ops =
+{
+  .clean = sim_clean,
+  .invalidate = sim_inv,
+  .clean_invalidate = sim_ci
+};
+
+static int setup_dma_topology(bool with_sdram)
+{
+  static os_memory_window wins[4];
+  static os_dma_heap_desc heaps[2];
+  os_memory_topology topo;
+
+  os_dma_reset();
+  memset(wins, 0, sizeof(wins));
+  memset(heaps, 0, sizeof(heaps));
+  memset(&topo, 0, sizeof(topo));
+
+  wins[0].name = "AXI_SRAM";
+  wins[0].cpu_base = (uintptr_t)g_axi_ram;
+  wins[0].dma_base = (uintptr_t)g_axi_ram;
+  wins[0].size = sizeof(g_axi_ram);
+  wins[0].master_mask = UINT64_C(1) << MASTER_LTDC;
+  wins[0].access = OS_MEMORY_ACCESS_RW;
+  wins[0].cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+  wins[0].cache_line_bytes = CACHE_LINE;
+
+  wins[1].name = "FMC_SDRAM2";
+  wins[1].cpu_base = (uintptr_t)g_sdram_ram;
+  wins[1].dma_base = (uintptr_t)g_sdram_ram + (uintptr_t)0x10000000u;
+  wins[1].size = sizeof(g_sdram_ram);
+  wins[1].master_mask = UINT64_C(1) << MASTER_LTDC;
+  wins[1].access = OS_MEMORY_ACCESS_RW;
+  wins[1].cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+  wins[1].cache_line_bytes = CACHE_LINE;
+
+  wins[2].name = "DTCM";
+  wins[2].cpu_base = (uintptr_t)g_dtcm_ram;
+  wins[2].dma_base = (uintptr_t)g_dtcm_ram;
+  wins[2].size = sizeof(g_dtcm_ram);
+  wins[2].master_mask = 0ULL; /* LTDC unreachable */
+  wins[2].access = OS_MEMORY_ACCESS_RW;
+  wins[2].cache_policy = OS_CACHE_POLICY_NONE;
+  wins[2].cache_line_bytes = 0u;
+
+  wins[3].name = "FLASH_RO";
+  wins[3].cpu_base = (uintptr_t)g_flash_ro;
+  wins[3].dma_base = (uintptr_t)g_flash_ro;
+  wins[3].size = sizeof(g_flash_ro);
+  wins[3].master_mask = UINT64_C(1) << MASTER_LTDC;
+  wins[3].access = OS_MEMORY_ACCESS_READ | OS_MEMORY_ACCESS_EXECUTE;
+  wins[3].cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+  wins[3].cache_line_bytes = CACHE_LINE;
+
+  heaps[0].name = "axi_heap";
+  heaps[0].cpu_base = (uintptr_t)g_axi_ram;
+  heaps[0].dma_base = (uintptr_t)g_axi_ram;
+  heaps[0].size = sizeof(g_axi_ram);
+  heaps[0].master_mask = wins[0].master_mask;
+  heaps[0].preference = (uint8_t)OS_DMA_HEAP_ONCHIP_FAST;
+
+  heaps[1].name = "sdram_heap";
+  heaps[1].cpu_base = (uintptr_t)g_sdram_ram;
+  heaps[1].dma_base = wins[1].dma_base;
+  heaps[1].size = sizeof(g_sdram_ram);
+  heaps[1].master_mask = wins[1].master_mask;
+  heaps[1].preference = (uint8_t)OS_DMA_HEAP_EXTERNAL_BULK;
+
+  topo.windows = wins;
+  topo.window_count = 4u;
+  topo.cache_ops = &g_cache_ops;
+  topo.heaps = heaps;
+  topo.heap_count = with_sdram ? 2u : 1u;
+
+  TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+  return 0;
+}
+
+/* =========================================================================
+ * Mock PWM Backlight & GPIO Reset/Backlight Backends
+ * =========================================================================
+ */
+
+typedef struct mock_pwm_hw
+{
+  os_pwm_backend base;
+  bool           is_open;
+  bool           is_running;
+  uint32_t       duty_ppm;
+  uint32_t       open_calls;
+  uint32_t       close_calls;
+  uint32_t       start_calls;
+  uint32_t       stop_calls;
+} mock_pwm_hw;
+
+static os_result mpwm_open(os_pwm_backend *b)
+{
+  mock_pwm_hw *hw = OS_CONTAINER_OF(b, mock_pwm_hw, base);
+  hw->open_calls++;
+  hw->is_open = true;
+  return OS_RESULT_OK;
+}
+
+static os_result mpwm_close(os_pwm_backend *b)
+{
+  mock_pwm_hw *hw = OS_CONTAINER_OF(b, mock_pwm_hw, base);
+  hw->close_calls++;
+  hw->is_open = false;
+  hw->is_running = false;
+  return OS_RESULT_OK;
+}
+
+static os_result mpwm_start(os_pwm_backend *b)
+{
+  mock_pwm_hw *hw = OS_CONTAINER_OF(b, mock_pwm_hw, base);
+  hw->start_calls++;
+  hw->is_running = true;
+  return OS_RESULT_OK;
+}
+
+static os_result mpwm_stop(os_pwm_backend *b)
+{
+  mock_pwm_hw *hw = OS_CONTAINER_OF(b, mock_pwm_hw, base);
+  hw->stop_calls++;
+  hw->is_running = false;
+  return OS_RESULT_OK;
+}
+
+static os_result mpwm_set_duty(os_pwm_backend *b, uint32_t duty_ppm)
+{
+  mock_pwm_hw *hw = OS_CONTAINER_OF(b, mock_pwm_hw, base);
+  hw->duty_ppm = duty_ppm;
+  return OS_RESULT_OK;
+}
+
+static os_result mpwm_set_pulse(os_pwm_backend *b, uint64_t pulse_ns)
+{
+  (void)b;
+  (void)pulse_ns;
+  return OS_RESULT_OK;
+}
+
+static os_result mpwm_get_info(os_pwm_backend *b, os_pwm_info *out)
+{
+  (void)b;
+  memset(out, 0, sizeof(*out));
+  out->timer_clk_hz = 100000000u;
+  return OS_RESULT_OK;
+}
+
+static os_result mpwm_get_state(os_pwm_backend *b, os_pwm_state *out)
+{
+  mock_pwm_hw *hw = OS_CONTAINER_OF(b, mock_pwm_hw, base);
+  memset(out, 0, sizeof(*out));
+  out->actual_duty_ppm = hw->duty_ppm;
+  out->running = hw->is_running;
+  return OS_RESULT_OK;
+}
+
+static const os_pwm_backend_ops g_mock_pwm_ops =
+{
+  .open = mpwm_open,
+  .close = mpwm_close,
+  .start = mpwm_start,
+  .stop = mpwm_stop,
+  .set_duty_ppm = mpwm_set_duty,
+  .set_pulse_ns = mpwm_set_pulse,
+  .get_info = mpwm_get_info,
+  .get_state = mpwm_get_state
+};
+
+typedef struct mock_gpio_hw
+{
+  os_gpio_backend base;
+  bool            phys_high;
+  uint32_t        write_calls;
+  uint32_t        active_pulses;
+} mock_gpio_hw;
+
+static os_result mgpio_read(os_gpio_backend *b, bool *out_high)
+{
+  mock_gpio_hw *hw = OS_CONTAINER_OF(b, mock_gpio_hw, base);
+  *out_high = hw->phys_high;
+  return OS_RESULT_OK;
+}
+
+static os_result mgpio_write(os_gpio_backend *b, bool high)
+{
+  mock_gpio_hw *hw = OS_CONTAINER_OF(b, mock_gpio_hw, base);
+  hw->write_calls++;
+  hw->phys_high = high;
+  if (!high)
+    {
+      hw->active_pulses++;
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result mgpio_toggle(os_gpio_backend *b)
+{
+  mock_gpio_hw *hw = OS_CONTAINER_OF(b, mock_gpio_hw, base);
+  hw->phys_high = !hw->phys_high;
+  return OS_RESULT_OK;
+}
+
+static const os_gpio_backend_ops g_mock_gpio_ops =
+{
+  .read_phys = mgpio_read,
+  .write_phys = mgpio_write,
+  .toggle_phys = mgpio_toggle
+};
+
+/* =========================================================================
+ * Mock Display Backend (supports both HW_SCANOUT LTDC and SPI LCD)
+ * =========================================================================
+ */
+
+typedef struct mock_display_hw
+{
+  os_display_backend base;
+  uint32_t           open_calls;
+  uint32_t           close_calls;
+  uint32_t           start_calls;
+  uint32_t           stop_calls;
+  uint32_t           submit_calls;
+  uint32_t           push_calls;
+  bool               scanning;
+  bool               had_initial_fb;
+  uintptr_t          last_submitted_dma;
+  uint32_t           last_dirty_count;
+  HANDLE             push_entered_ev;
+  HANDLE             push_release_ev;
+} mock_display_hw;
+
+static os_result mdisp_open(os_display_backend *b)
+{
+  mock_display_hw *hw = OS_CONTAINER_OF(b, mock_display_hw, base);
+  hw->open_calls++;
+  return OS_RESULT_OK;
+}
+
+static void mdisp_close(os_display_backend *b)
+{
+  mock_display_hw *hw = OS_CONTAINER_OF(b, mock_display_hw, base);
+  hw->close_calls++;
+}
+
+static os_result mdisp_start(os_display_backend *b,
+                             const os_display_fb *initial_fb,
+                             uint32_t default_bg_rgb888)
+{
+  mock_display_hw *hw = OS_CONTAINER_OF(b, mock_display_hw, base);
+  (void)default_bg_rgb888;
+  hw->start_calls++;
+  hw->scanning = true;
+  hw->had_initial_fb = (initial_fb != NULL);
+  if (initial_fb != NULL)
+    {
+      hw->last_submitted_dma = initial_fb->_dma_addr;
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result mdisp_stop(os_display_backend *b, os_deadline deadline)
+{
+  mock_display_hw *hw = OS_CONTAINER_OF(b, mock_display_hw, base);
+  (void)deadline;
+  hw->stop_calls++;
+  hw->scanning = false;
+  return OS_RESULT_OK;
+}
+
+static os_result mdisp_submit_scanout(os_display_backend *b,
+                                      const os_display_fb *fb)
+{
+  mock_display_hw *hw = OS_CONTAINER_OF(b, mock_display_hw, base);
+  hw->submit_calls++;
+  hw->last_submitted_dma = fb->_dma_addr;
+  return OS_RESULT_OK;
+}
+
+static os_result mdisp_push_frame(os_display_backend *b,
+                                  const os_display_fb *fb,
+                                  const os_display_rect *dirty_rects,
+                                  uint32_t dirty_count,
+                                  os_deadline deadline)
+{
+  mock_display_hw *hw = OS_CONTAINER_OF(b, mock_display_hw, base);
+  (void)dirty_rects;
+  (void)deadline;
+  hw->push_calls++;
+  hw->last_submitted_dma = fb->_dma_addr;
+  hw->last_dirty_count = dirty_count;
+  if (hw->push_entered_ev != NULL)
+    {
+      SetEvent(hw->push_entered_ev);
+    }
+  if (hw->push_release_ev != NULL)
+    {
+      WaitForSingleObject(hw->push_release_ev, 2000u);
+    }
+  return OS_RESULT_OK;
+}
+
+static const os_display_backend_ops g_mock_disp_ops =
+{
+  .session_open = mdisp_open,
+  .session_close = mdisp_close,
+  .start_scanout = mdisp_start,
+  .stop_scanout = mdisp_stop,
+  .submit_scanout = mdisp_submit_scanout
+};
+
+static const os_display_backend_ops g_mock_push_ops =
+{
+  .session_open = mdisp_open,
+  .session_close = mdisp_close,
+  .start_scanout = mdisp_start,
+  .stop_scanout = mdisp_stop,
+  .push_frame = mdisp_push_frame
+};
+
+/* Listener helper */
+typedef struct test_listener_ctx
+{
+  os_display_listener listener;
+  uint32_t            vsync_ev;
+  uint32_t            reload_ev;
+  uint32_t            underrun_ev;
+  uint32_t            error_ev;
+} test_listener_ctx;
+
+static void on_disp_event(os_display_listener *self, uint32_t events)
+{
+  test_listener_ctx *ctx = OS_CONTAINER_OF(self, test_listener_ctx, listener);
+  if ((events & OS_DISPLAY_EV_VSYNC) != 0u)
+    {
+      ctx->vsync_ev++;
+    }
+  if ((events & OS_DISPLAY_EV_RELOAD_DONE) != 0u)
+    {
+      ctx->reload_ev++;
+    }
+  if ((events & OS_DISPLAY_EV_UNDERRUN) != 0u)
+    {
+      ctx->underrun_ev++;
+    }
+  if ((events & OS_DISPLAY_EV_ERROR) != 0u)
+    {
+      ctx->error_ev++;
+    }
+}
+
+/* Async thread helper to deliver delayed VSYNC / RRIF / abort */
+typedef struct async_isr_args
+{
+  os_display_backend *backend;
+  os_display          disp;
+  DWORD               delay_ms;
+  uint32_t            vsync_pulses;
+  bool                fire_reload;
+  bool                fire_abort;
+  bool                fire_power_off;
+} async_isr_args;
+
+static DWORD WINAPI async_isr_thread(LPVOID param)
+{
+  async_isr_args *a = (async_isr_args *)param;
+  uint32_t i;
+
+  if (a->delay_ms > 0u)
+    {
+      Sleep(a->delay_ms);
+    }
+  for (i = 0u; i < a->vsync_pulses; i++)
+    {
+      os_display_backend_on_vsync(a->backend);
+      Sleep(5u);
+    }
+  if (a->fire_reload)
+    {
+      os_display_backend_on_reload_done(a->backend);
+    }
+  if (a->fire_abort)
+    {
+      (void)os_display_abort(a->disp);
+    }
+  if (a->fire_power_off)
+    {
+      (void)os_display_set_power(a->disp, OS_DISPLAY_POWER_OFF, OS_DEADLINE_MS(200));
+    }
+  return 0u;
+}
+
+/* =========================================================================
+ * Test 1: All 8 Write-Domain Ownership Scenarios + Dirty-Rect Coalescing
+ * =========================================================================
+ */
+
+static int test_write_domains_and_dirty_coalescing(void)
+{
+  os_display_dev disp_storage;
+  os_display_family_config_t fcfg;
+  os_device_desc disp_desc;
+  mock_display_hw hw;
+  os_display disp = OS_DISPLAY_INVALID;
+  os_display_fb fb0;
+  os_display_fb fb_wrap;
+  os_display_fb fb_flash;
+  os_display_fb_spec spec;
+  uint8_t *px = NULL;
+  os_display_rect rects[17];
+  uint32_t i;
+
+  TEST_CHECK(setup_dma_topology(true) == 0);
+  os_display_family_reset();
+  memset(&disp_storage, 0, sizeof(disp_storage));
+  memset(&fcfg, 0, sizeof(fcfg));
+  memset(&disp_desc, 0, sizeof(disp_desc));
+  memset(&hw, 0, sizeof(hw));
+
+  fcfg.default_brightness_ppm = 800000u;
+  fcfg.power_on_blank_frames = 0u;
+
+  disp_desc.name = "lcd0";
+  disp_desc.compatible = "test,ltdc";
+  disp_desc.family = OS_FAMILY_DISPLAY;
+  disp_desc.init_level = OS_INIT_LEVEL_BUS;
+  disp_desc.state = OS_DEVICE_STATE_READY;
+  disp_desc.family_config = (uint8_t *)&fcfg;
+  disp_desc.runtime = (uint8_t *)&disp_storage;
+
+  hw.base.ops = &g_mock_disp_ops;
+  hw.base.dma_master_id = MASTER_LTDC;
+  hw.base.info.width = 128u;
+  hw.base.info.height = 64u;
+  hw.base.info.refresh_mhz = 60000u;
+  hw.base.info.pixel_clock_hz = 51200000u;
+  hw.base.info.default_format = OS_DISPLAY_FMT_RGB565;
+  hw.base.info.supported_formats =
+      OS_DISPLAY_FMT_BIT(OS_DISPLAY_FMT_RGB565) |
+      OS_DISPLAY_FMT_BIT(OS_DISPLAY_FMT_RGB888) |
+      OS_DISPLAY_FMT_BIT(OS_DISPLAY_FMT_XRGB8888);
+  hw.base.info.caps =
+      OS_DISPLAY_CAP_HW_SCANOUT | OS_DISPLAY_CAP_VSYNC | OS_DISPLAY_CAP_DIRTY_RECT;
+  hw.base.info.fb_align_bytes = 64u;
+  hw.base.info.max_layers = 2u;
+
+  TEST_CHECK(os_display_register_device(&disp_desc, &hw.base).code == OS_OK);
+  TEST_CHECK(os_display_open_device(&disp_desc, &disp).code == OS_OK);
+
+  /* Scenario 1: fb_alloc(NULL) -> native spec, EXTERNAL_BULK sdram_heap, CLEAN domain */
+  TEST_CHECK(os_display_fb_alloc(disp, NULL, &fb0).code == OS_OK);
+  TEST_CHECK(fb0.width == 128u && fb0.height == 64u &&
+             fb0.format == OS_DISPLAY_FMT_RGB565);
+  TEST_CHECK(fb0.stride_bytes == 256u && fb0.size_bytes == 256u * 64u);
+  TEST_CHECK(fb0._cpu_addr >= g_sdram_ram &&
+             fb0._cpu_addr < g_sdram_ram + sizeof(g_sdram_ram));
+  TEST_CHECK(((uintptr_t)fb0._cpu_addr % 64u) == 0u);
+  TEST_CHECK(fb0._dma_addr == (uintptr_t)fb0._cpu_addr + (uintptr_t)0x10000000u);
+  TEST_CHECK(fb0._domain == OS_DISPLAY_FB_DOMAIN_CLEAN && !fb0._cpu_mapped);
+
+  /* Power ON without preload (background only), then verify Scenario 1 CLEAN skip */
+  TEST_CHECK(os_display_set_power(disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(hw.start_calls == 1u && !hw.had_initial_fb);
+
+  reset_cache_stats();
+  TEST_CHECK(os_display_present(disp, &fb0, NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(g_clean_calls == 0u); /* Already CLEAN! */
+  os_display_backend_on_reload_done(&hw.base);
+
+  /* Scenario 2: fb_wrap rejects DTCM / unaligned, accepts SDRAM (initial CPU_DIRTY) and Flash RO */
+  spec.width = 64u;
+  spec.height = 32u;
+  spec.format = OS_DISPLAY_FMT_RGB565;
+  TEST_CHECK(os_display_fb_wrap(disp, g_dtcm_ram, 128u * 32u, 128u, &spec,
+                                &fb_wrap).code == OS_DMA_UNREACHABLE);
+  TEST_CHECK(os_display_fb_wrap(disp, g_axi_ram + 32u, 128u * 32u, 128u, &spec,
+                                &fb_wrap).code == OS_ALIGNMENT_ERROR);
+  TEST_CHECK(os_display_fb_wrap(disp, g_axi_ram, 160u * 32u, 160u, &spec,
+                                &fb_wrap).code == OS_ALIGNMENT_ERROR);
+
+  /* Wrap full-size external buffer in AXI_SRAM: initial full-frame clean runs at wrap time -> CLEAN */
+  spec.width = 128u;
+  spec.height = 64u;
+  spec.format = OS_DISPLAY_FMT_RGB565;
+  reset_cache_stats();
+  TEST_CHECK(os_display_fb_wrap(disp, g_axi_ram, 256u * 64u, 256u, &spec,
+                                &fb_wrap).code == OS_OK);
+  TEST_CHECK(g_clean_calls == 1u && g_clean_bytes == 256u * 64u);
+  TEST_CHECK(fb_wrap._domain == OS_DISPLAY_FB_DOMAIN_CLEAN && !fb_wrap._cpu_mapped);
+
+  reset_cache_stats();
+  TEST_CHECK(os_display_present(disp, &fb_wrap, NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(g_clean_calls == 0u);
+  TEST_CHECK(fb_wrap._domain == OS_DISPLAY_FB_DOMAIN_CLEAN);
+  os_display_backend_on_reload_done(&hw.base);
+
+  /* Flash RO splash screen wrap: clean is instant no-op (0 cache ops at wrap & present)! */
+  reset_cache_stats();
+  TEST_CHECK(os_display_fb_wrap(disp, g_flash_ro, 256u * 64u, 256u, &spec,
+                                &fb_flash).code == OS_OK);
+  TEST_CHECK(g_clean_calls == 0u);
+  TEST_CHECK(os_display_present(disp, &fb_flash, NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(g_clean_calls == 0u);
+  os_display_backend_on_reload_done(&hw.base);
+
+  /* Scenario 3: Scoped CPU render (map_cpu(WRITE_DISCARD) -> unmap_cpu -> present(dirty)) */
+  reset_cache_stats();
+  TEST_CHECK(os_display_fb_map_cpu(&fb0, OS_DISPLAY_MAP_WRITE_DISCARD, &px).code == OS_OK);
+  TEST_CHECK(px == fb0._cpu_addr && fb0._cpu_mapped && fb0._domain == OS_DISPLAY_FB_DOMAIN_CPU_DIRTY);
+  {
+    uint8_t *px_dup = NULL;
+    TEST_CHECK(os_display_fb_map_cpu(&fb0, OS_DISPLAY_MAP_READ_WRITE, &px_dup).code == OS_BUSY);
+    TEST_CHECK(px_dup == NULL);
+  }
+  memset(px, 0x55, 256u * 4u);
+  TEST_CHECK(os_display_fb_unmap_cpu(&fb0).code == OS_OK);
+  TEST_CHECK(!fb0._cpu_mapped && fb0._domain == OS_DISPLAY_FB_DOMAIN_CPU_DIRTY);
+  TEST_CHECK(g_clean_calls == 0u && g_inv_calls == 0u); /* Deferred clean! */
+
+  rects[0] = (os_display_rect){ .x = 10u, .y = 4u, .width = 20u, .height = 6u };
+  TEST_CHECK(os_display_present(disp, &fb0, rects, 1u,
+                                OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(g_clean_calls == 1u);
+  TEST_CHECK(g_last_clean_addr == (uintptr_t)fb0._cpu_addr + 4u * 256u);
+  TEST_CHECK(g_last_clean_len == 6u * 256u);
+  TEST_CHECK(fb0._domain == OS_DISPLAY_FB_DOMAIN_CLEAN);
+  os_display_backend_on_reload_done(&hw.base);
+
+  /* Scenario 4: LVGL persistent map (stays mapped across repeated present(dirty)) */
+  TEST_CHECK(os_display_fb_map_cpu(&fb0, OS_DISPLAY_MAP_WRITE_DISCARD, &px).code == OS_OK);
+  reset_cache_stats();
+  TEST_CHECK(os_display_present(disp, &fb0, rects, 1u,
+                                OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(g_clean_calls == 1u && g_last_clean_len == 6u * 256u);
+  TEST_CHECK(fb0._cpu_mapped && fb0._domain == OS_DISPLAY_FB_DOMAIN_CPU_DIRTY);
+  os_display_backend_on_reload_done(&hw.base);
+
+  /* Second LVGL flush while still mapped MUST clean again! */
+  reset_cache_stats();
+  TEST_CHECK(os_display_present(disp, &fb0, rects, 1u,
+                                OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(g_clean_calls == 1u && fb0._cpu_mapped);
+  os_display_backend_on_reload_done(&hw.base);
+
+  /* Scenario 6: CPU -> HW while _cpu_mapped == true MUST return OS_BUSY! */
+  TEST_CHECK(os_display_fb_begin_hw_write(&fb0).code == OS_BUSY);
+  /* Also cannot free while CPU mapped */
+  TEST_CHECK(os_display_fb_free(disp, &fb_wrap).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(disp, &fb0).code == OS_BUSY);
+
+  /* Scenario 7: CPU -> HW after unmap_cpu auto-runs CLEAN_INVALIDATE, end sets HW_DIRTY */
+  TEST_CHECK(os_display_fb_unmap_cpu(&fb0).code == OS_OK);
+  reset_cache_stats();
+  TEST_CHECK(os_display_fb_begin_hw_write(&fb0).code == OS_OK);
+  TEST_CHECK(g_ci_calls == 1u && g_ci_bytes == fb0.size_bytes);
+  TEST_CHECK(fb0._domain == OS_DISPLAY_FB_DOMAIN_CLEAN);
+  os_display_fb_end_hw_write(&fb0);
+  TEST_CHECK(fb0._domain == OS_DISPLAY_FB_DOMAIN_HW_DIRTY);
+
+  /* Scenario 8: Pure HW -> LTDC present() asserts ZERO CPU D-Cache Clean! */
+  reset_cache_stats();
+  TEST_CHECK(os_display_present(disp, &fb0, NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(g_clean_calls == 0u && g_inv_calls == 0u && g_ci_calls == 0u);
+  TEST_CHECK(fb0._domain == OS_DISPLAY_FB_DOMAIN_HW_DIRTY && !fb0._cpu_mapped);
+  os_display_backend_on_reload_done(&hw.base);
+
+  /* Scenario 5: Mixed HW -> CPU: map_cpu(READ_WRITE) auto-runs INVALIDATE! */
+  reset_cache_stats();
+  TEST_CHECK(os_display_fb_map_cpu(&fb0, OS_DISPLAY_MAP_READ_WRITE, &px).code == OS_OK);
+  TEST_CHECK(g_inv_calls == 1u && g_inv_bytes == fb0.size_bytes);
+  TEST_CHECK(fb0._domain == OS_DISPLAY_FB_DOMAIN_CPU_DIRTY && fb0._cpu_mapped);
+
+  /* Dirty-rect coalescing above CONFIG_OS_DISPLAY_MAX_DIRTY_RECTS (16):
+   * - 16 rects -> 16 individual band cleans
+   * - 17 rects -> gracefully coalesced into 1 single full-frame clean (NEVER rejected!)
+   * - out-of-bounds rect -> OS_INVALID_ARGUMENT
+   */
+  for (i = 0u; i < 17u; i++)
+    {
+      rects[i] = (os_display_rect){ .x = 0u, .y = (uint16_t)(i * 2u), .width = 16u, .height = 2u };
+    }
+
+  reset_cache_stats();
+  TEST_CHECK(os_display_present(disp, &fb0, rects, 16u,
+                                OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(g_clean_calls == 16u && g_clean_bytes == 16u * 2u * 256u);
+  os_display_backend_on_reload_done(&hw.base);
+
+  reset_cache_stats();
+  TEST_CHECK(os_display_present(disp, &fb0, rects, 17u,
+                                OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(g_clean_calls == 1u && g_clean_bytes == fb0.size_bytes);
+  os_display_backend_on_reload_done(&hw.base);
+
+  rects[0] = (os_display_rect){ .x = 120u, .y = 0u, .width = 16u, .height = 4u };
+  TEST_CHECK(os_display_present(disp, &fb0, rects, 1u,
+                                OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_INVALID_ARGUMENT);
+
+  TEST_CHECK(os_display_fb_unmap_cpu(&fb0).code == OS_OK);
+  TEST_CHECK(os_display_close(disp, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(hw.stop_calls == 1u);
+
+  /* Re-open to free fb0 cleanly */
+  TEST_CHECK(os_display_open_device(&disp_desc, &disp).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(disp, &fb0).code == OS_OK);
+  TEST_CHECK(os_display_close(disp, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_display_family_reset();
+  return 0;
+}
+
+/* =========================================================================
+ * Test 2: 3-Slot Mailbox + fb_preloaded Guard (Reminder #2) + Format Latch +
+ *         SYNC Timeout/Abort + PWM/GPIO Backlight Deferred Open/Close
+ * =========================================================================
+ */
+
+static int test_mailbox_preloaded_backlight_and_lifecycle(void)
+{
+  os_pwm_dev pwm_storage;
+  os_pwm_family_config_t pwm_fcfg;
+  os_device_desc pwm_desc;
+  mock_pwm_hw pwm_hw;
+
+  os_gpio_dev rst_storage;
+  os_gpio_family_config_t rst_fcfg;
+  os_device_desc rst_desc;
+  mock_gpio_hw rst_hw;
+
+  os_gpio_dev bl_gpio_storage;
+  os_gpio_family_config_t bl_gpio_fcfg;
+  os_device_desc bl_gpio_desc;
+  mock_gpio_hw bl_gpio_hw;
+
+  os_display_dev disp_storage;
+  os_display_family_config_t disp_fcfg;
+  os_device_desc disp_desc;
+  mock_display_hw disp_hw;
+
+  os_display disp = OS_DISPLAY_INVALID;
+  os_display_info info;
+  os_display_state st;
+  os_display_fb fb[4];
+  os_display_fb fb_rgb888;
+  os_display_fb_spec rgb888_spec = { 128u, 64u, OS_DISPLAY_FMT_RGB888 };
+  test_listener_ctx lctx;
+  async_isr_args isr_args;
+  HANDLE th;
+  uint64_t vsync_seq = 0u;
+
+  TEST_CHECK(setup_dma_topology(true) == 0);
+  os_pwm_family_reset();
+  os_gpio_family_reset();
+  os_display_family_reset();
+
+  /* Register PWM backlight (bl0) */
+  memset(&pwm_storage, 0, sizeof(pwm_storage));
+  memset(&pwm_fcfg, 0, sizeof(pwm_fcfg));
+  memset(&pwm_desc, 0, sizeof(pwm_desc));
+  memset(&pwm_hw, 0, sizeof(pwm_hw));
+  pwm_fcfg.initial_period_ns = 50000u;
+  pwm_fcfg.initial_duty_ppm = 0u;
+  pwm_fcfg.polarity = OS_PWM_POLARITY_ACTIVE_HIGH;
+  pwm_fcfg.idle_level = OS_PWM_IDLE_LOW;
+  pwm_desc.name = "bl0";
+  pwm_desc.family = OS_FAMILY_PWM;
+  pwm_desc.state = OS_DEVICE_STATE_READY;
+  pwm_desc.family_config = (uint8_t *)&pwm_fcfg;
+  pwm_desc.runtime = (uint8_t *)&pwm_storage;
+  pwm_hw.base.ops = &g_mock_pwm_ops;
+  TEST_CHECK(os_pwm_backend_register(&pwm_desc, &pwm_hw.base) != NULL);
+
+  /* Register GPIO reset pin (lcd_rst) */
+  memset(&rst_storage, 0, sizeof(rst_storage));
+  memset(&rst_fcfg, 0, sizeof(rst_fcfg));
+  memset(&rst_desc, 0, sizeof(rst_desc));
+  memset(&rst_hw, 0, sizeof(rst_hw));
+  rst_fcfg.caps = OS_GPIO_CAP_OUTPUT;
+  rst_fcfg.initial_direction = OS_GPIO_DIR_OUTPUT;
+  rst_fcfg.active_low = true;
+  rst_desc.name = "lcd_rst";
+  rst_desc.family = OS_FAMILY_GPIO;
+  rst_desc.state = OS_DEVICE_STATE_READY;
+  rst_desc.family_config = (uint8_t *)&rst_fcfg;
+  rst_desc.runtime = (uint8_t *)&rst_storage;
+  rst_hw.base.ops = &g_mock_gpio_ops;
+  TEST_CHECK(os_gpio_backend_register(&rst_desc, &rst_hw.base) != NULL);
+
+  /* Register Display with PWM backlight + Reset GPIO */
+  memset(&disp_storage, 0, sizeof(disp_storage));
+  memset(&disp_fcfg, 0, sizeof(disp_fcfg));
+  memset(&disp_desc, 0, sizeof(disp_desc));
+  memset(&disp_hw, 0, sizeof(disp_hw));
+
+  disp_fcfg.reset_gpio_dev = &rst_desc;
+  disp_fcfg.backlight_dev = &pwm_desc;
+  disp_fcfg.default_brightness_ppm = 750000u;
+  disp_fcfg.default_bg_rgb888 = 0x000000u;
+  disp_fcfg.reset_pulse_ms = 1u;
+  disp_fcfg.reset_settle_ms = 1u;
+  disp_fcfg.power_on_blank_frames = 2u;
+
+  disp_desc.name = "lcd0";
+  disp_desc.family = OS_FAMILY_DISPLAY;
+  disp_desc.state = OS_DEVICE_STATE_READY;
+  disp_desc.family_config = (uint8_t *)&disp_fcfg;
+  disp_desc.runtime = (uint8_t *)&disp_storage;
+
+  disp_hw.base.ops = &g_mock_disp_ops;
+  disp_hw.base.dma_master_id = MASTER_LTDC;
+  disp_hw.base.info.width = 128u;
+  disp_hw.base.info.height = 64u;
+  disp_hw.base.info.refresh_mhz = 60200u;
+  disp_hw.base.info.pixel_clock_hz = 51428571u;
+  disp_hw.base.info.default_format = OS_DISPLAY_FMT_RGB565;
+  disp_hw.base.info.supported_formats =
+      OS_DISPLAY_FMT_BIT(OS_DISPLAY_FMT_RGB565) |
+      OS_DISPLAY_FMT_BIT(OS_DISPLAY_FMT_RGB888);
+  disp_hw.base.info.caps = OS_DISPLAY_CAP_HW_SCANOUT | OS_DISPLAY_CAP_VSYNC;
+  disp_hw.base.info.fb_align_bytes = 64u;
+  disp_hw.base.info.max_layers = 2u;
+
+  TEST_CHECK(os_display_register_device(&disp_desc, &disp_hw.base).code == OS_OK);
+
+  /* Deferred open check: PWM backlight MUST NOT be open after register_device()! */
+  TEST_CHECK(pwm_hw.open_calls == 0u && !pwm_hw.is_open);
+
+  /* Open display -> PWM backlight & reset GPIO are opened, backlight starts OFF! */
+  TEST_CHECK(os_display_open_device(&disp_desc, &disp).code == OS_OK);
+  TEST_CHECK(pwm_hw.open_calls == 1u && pwm_hw.is_open && !pwm_hw.is_running);
+  {
+    os_display disp_dup = OS_DISPLAY_INVALID;
+    TEST_CHECK(os_display_open_device(&disp_desc, &disp_dup).code == OS_BUSY); /* Exclusive */
+    TEST_CHECK(disp_dup.v == 0u);
+  }
+
+  TEST_CHECK(os_display_get_info(disp, &info).code == OS_OK);
+  TEST_CHECK((info.caps & OS_DISPLAY_CAP_BACKLIGHT) != 0u &&
+             (info.caps & OS_DISPLAY_CAP_BL_DIMMING) != 0u);
+
+  /* Allocate 4 framebuffers */
+  for (uint32_t i = 0u; i < 4u; i++)
+    {
+      TEST_CHECK(os_display_fb_alloc(disp, NULL, &fb[i]).code == OS_OK);
+    }
+
+  /* Reviewer Reminder #2: fb_preloaded guard while powered OFF! */
+  TEST_CHECK(os_display_present(disp, &fb[0], NULL, 0u,
+                                OS_DISPLAY_PRESENT_SYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_display_fb_in_use(disp, &fb[0]));
+  TEST_CHECK(os_display_fb_free(disp, &fb[0]).code == OS_BUSY);
+  TEST_CHECK(!os_display_fb_in_use(disp, &fb[1]));
+
+  /* Power ON with 2 blank frames: spawn async VSync ticker */
+  memset(&isr_args, 0, sizeof(isr_args));
+  isr_args.backend = &disp_hw.base;
+  isr_args.delay_ms = 10u;
+  isr_args.vsync_pulses = 3u;
+  th = CreateThread(NULL, 0u, async_isr_thread, &isr_args, 0u, NULL);
+  TEST_CHECK(th != NULL);
+
+  TEST_CHECK(os_display_set_power(disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(500)).code == OS_OK);
+  WaitForSingleObject(th, INFINITE);
+  CloseHandle(th);
+
+  TEST_CHECK(disp_hw.start_calls == 1u && disp_hw.had_initial_fb);
+  TEST_CHECK(rst_hw.active_pulses >= 1u);
+  TEST_CHECK(pwm_hw.is_running && pwm_hw.duty_ppm == 750000u);
+  TEST_CHECK(os_display_fb_in_use(disp, &fb[0])); /* Promoted to fb_front */
+
+  /* Brightness adjustment while ON */
+  TEST_CHECK(os_display_set_brightness(disp, 500000u).code == OS_OK);
+  TEST_CHECK(pwm_hw.duty_ppm == 500000u);
+  TEST_CHECK(os_display_set_brightness(disp, OS_DISPLAY_BRIGHTNESS_MAX_PPM + 1u).code == OS_INVALID_ARGUMENT);
+
+  /* Format latch enforcement while ON -> OS_CONFIG_CONFLICT */
+  TEST_CHECK(os_display_fb_alloc(disp, &rgb888_spec, &fb_rgb888).code == OS_OK);
+  TEST_CHECK(os_display_present(disp, &fb_rgb888, NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_CONFIG_CONFLICT);
+  TEST_CHECK(os_display_fb_free(disp, &fb_rgb888).code == OS_OK);
+
+  /* Register intrusive listener */
+  memset(&lctx, 0, sizeof(lctx));
+  lctx.listener.on_event = on_disp_event;
+  TEST_CHECK(os_display_set_listener(disp, &lctx.listener, OS_DISPLAY_EV_ALL).code == OS_OK);
+
+  /* 3-slot software mailbox test (ASYNC):
+   * - fb[0] = fb_front
+   * - present(fb[1]) -> arms hardware (submit_calls == 1), fb_pending = fb[1]
+   * - present(fb[2]) -> queues software slot fb_queued = fb[2] (submit_calls STILL 1!)
+   * - present(fb[3]) -> overwrites fb_queued = fb[3] (present_drops == 1, submit_calls STILL 1!)
+   */
+  TEST_CHECK(disp_hw.submit_calls == 0u);
+  TEST_CHECK(os_display_present(disp, &fb[1], NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(disp_hw.submit_calls == 1u && disp_hw.last_submitted_dma == fb[1]._dma_addr);
+
+  TEST_CHECK(os_display_present(disp, &fb[2], NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(disp_hw.submit_calls == 1u); /* NEVER overwrote hardware CFBAR! */
+
+  TEST_CHECK(os_display_present(disp, &fb[3], NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(disp_hw.submit_calls == 1u);
+
+  /* Verify exact in-use & free protection across all 3 slots! */
+  TEST_CHECK(os_display_fb_in_use(disp, &fb[0]));  /* fb_front */
+  TEST_CHECK(os_display_fb_in_use(disp, &fb[1]));  /* fb_pending */
+  TEST_CHECK(!os_display_fb_in_use(disp, &fb[2])); /* dropped from fb_queued! */
+  TEST_CHECK(os_display_fb_in_use(disp, &fb[3]));  /* fb_queued */
+  TEST_CHECK(os_display_fb_free(disp, &fb[0]).code == OS_BUSY);
+  TEST_CHECK(os_display_fb_free(disp, &fb[1]).code == OS_BUSY);
+  TEST_CHECK(os_display_fb_free(disp, &fb[3]).code == OS_BUSY);
+
+  TEST_CHECK(os_display_get_state(disp, &st).code == OS_OK);
+  TEST_CHECK(st.flip_pending && st.present_drops == 1u);
+
+  /* SYNC present while ASYNC pending/queued MUST return OS_BUSY */
+  TEST_CHECK(os_display_present(disp, &fb[2], NULL, 0u,
+                                OS_DISPLAY_PRESENT_SYNC, OS_DEADLINE_MS(100)).code == OS_BUSY);
+
+  /* First RRIF: fb[1] -> fb_front, fb[3] auto-promoted -> fb_pending (submit_calls == 2), fb[0] freed! */
+  os_display_backend_on_reload_done(&disp_hw.base);
+  TEST_CHECK(disp_hw.submit_calls == 2u && disp_hw.last_submitted_dma == fb[3]._dma_addr);
+  TEST_CHECK(!os_display_fb_in_use(disp, &fb[0]));
+  TEST_CHECK(os_display_fb_in_use(disp, &fb[1]));
+  TEST_CHECK(os_display_fb_in_use(disp, &fb[3]));
+  TEST_CHECK(lctx.reload_ev == 1u);
+
+  /* Second RRIF: fb[3] -> fb_front, flip_pending == false, fb[1] freed! */
+  os_display_backend_on_reload_done(&disp_hw.base);
+  TEST_CHECK(!os_display_fb_in_use(disp, &fb[1]));
+  TEST_CHECK(os_display_fb_in_use(disp, &fb[3]));
+  TEST_CHECK(os_display_get_state(disp, &st).code == OS_OK);
+  TEST_CHECK(!st.flip_pending && st.frame_count == 2u);
+
+  /* SYNC timeout + late RRIF safety + abort() */
+  TEST_CHECK(os_display_present(disp, &fb[1], NULL, 0u,
+                                OS_DISPLAY_PRESENT_SYNC, OS_DEADLINE_MS(20)).code == OS_TIMEOUT);
+  TEST_CHECK(os_display_fb_in_use(disp, &fb[1])); /* Still pending in HW! */
+  TEST_CHECK(os_display_fb_free(disp, &fb[1]).code == OS_BUSY);
+  os_display_backend_on_reload_done(&disp_hw.base); /* Late RRIF retires fb[1] -> fb_front */
+  TEST_CHECK(!os_display_fb_in_use(disp, &fb[3]));
+
+  /* SYNC wait_vsync + abort() */
+  memset(&isr_args, 0, sizeof(isr_args));
+  isr_args.backend = &disp_hw.base;
+  isr_args.disp = disp;
+  isr_args.delay_ms = 15u;
+  isr_args.fire_abort = true;
+  th = CreateThread(NULL, 0u, async_isr_thread, &isr_args, 0u, NULL);
+  TEST_CHECK(th != NULL);
+  TEST_CHECK(os_display_wait_vsync(disp, &vsync_seq, OS_DEADLINE_MS(500)).code == OS_CANCELLED);
+  WaitForSingleObject(th, INFINITE);
+  CloseHandle(th);
+
+  /* Subsequent wait_vsync after abort works cleanly! */
+  memset(&isr_args, 0, sizeof(isr_args));
+  isr_args.backend = &disp_hw.base;
+  isr_args.delay_ms = 10u;
+  isr_args.vsync_pulses = 1u;
+  th = CreateThread(NULL, 0u, async_isr_thread, &isr_args, 0u, NULL);
+  TEST_CHECK(th != NULL);
+  TEST_CHECK(os_display_wait_vsync(disp, &vsync_seq, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(vsync_seq > 0u);
+  WaitForSingleObject(th, INFINITE);
+  CloseHandle(th);
+
+  /* STANDBY extinguishes backlight; FAULT + close(deadline) safely stops scanout & closes PWM/GPIO */
+  TEST_CHECK(os_display_set_power(disp, OS_DISPLAY_POWER_STANDBY, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(!pwm_hw.is_running);
+
+  os_display_backend_on_error(&disp_hw.base, true, false);
+  os_display_backend_on_error(&disp_hw.base, false, true);
+  TEST_CHECK(os_display_get_state(disp, &st).code == OS_OK);
+  TEST_CHECK(st.underrun_count == 1u && st.tx_error_count == 1u);
+  TEST_CHECK(lctx.underrun_ev == 1u && lctx.error_ev == 1u);
+
+  /* Close from FAULT state MUST stop scanout and close PWM + reset GPIO! */
+  TEST_CHECK(os_display_close(disp, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(disp_hw.stop_calls == 1u);
+  TEST_CHECK(pwm_hw.close_calls == 1u && !pwm_hw.is_open);
+
+  /* Re-open to verify clean release & free all 4 buffers */
+  TEST_CHECK(os_display_open_device(&disp_desc, &disp).code == OS_OK);
+  TEST_CHECK(pwm_hw.open_calls == 2u && pwm_hw.is_open);
+  for (uint32_t i = 0u; i < 4u; i++)
+    {
+      TEST_CHECK(os_display_fb_free(disp, &fb[i]).code == OS_OK);
+    }
+  TEST_CHECK(os_display_close(disp, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* GPIO Backlight + Non-HW_SCANOUT SPI LCD (OS_DMA_MASTER_CPU) test! */
+  memset(&bl_gpio_storage, 0, sizeof(bl_gpio_storage));
+  memset(&bl_gpio_fcfg, 0, sizeof(bl_gpio_fcfg));
+  memset(&bl_gpio_desc, 0, sizeof(bl_gpio_desc));
+  memset(&bl_gpio_hw, 0, sizeof(bl_gpio_hw));
+  bl_gpio_fcfg.caps = OS_GPIO_CAP_OUTPUT;
+  bl_gpio_fcfg.initial_direction = OS_GPIO_DIR_OUTPUT;
+  bl_gpio_fcfg.active_low = false;
+  bl_gpio_desc.name = "bl_gpio";
+  bl_gpio_desc.family = OS_FAMILY_GPIO;
+  bl_gpio_desc.state = OS_DEVICE_STATE_READY;
+  bl_gpio_desc.family_config = (uint8_t *)&bl_gpio_fcfg;
+  bl_gpio_desc.runtime = (uint8_t *)&bl_gpio_storage;
+  bl_gpio_hw.base.ops = &g_mock_gpio_ops;
+  TEST_CHECK(os_gpio_backend_register(&bl_gpio_desc, &bl_gpio_hw.base) != NULL);
+
+  os_display_family_reset();
+  memset(&disp_storage, 0, sizeof(disp_storage));
+  memset(&disp_fcfg, 0, sizeof(disp_fcfg));
+  memset(&disp_hw, 0, sizeof(disp_hw));
+  disp_fcfg.backlight_dev = &bl_gpio_desc;
+  disp_fcfg.default_brightness_ppm = 1000000u;
+  disp_fcfg.power_on_blank_frames = 0u;
+
+  disp_hw.base.ops = &g_mock_push_ops;
+  disp_hw.base.dma_master_id = OS_DMA_MASTER_CPU; /* SPI LCD! */
+  disp_hw.base.info.width = 64u;
+  disp_hw.base.info.height = 32u;
+  disp_hw.base.info.default_format = OS_DISPLAY_FMT_RGB565;
+  disp_hw.base.info.supported_formats = OS_DISPLAY_FMT_BIT(OS_DISPLAY_FMT_RGB565);
+  disp_hw.base.info.caps = OS_DISPLAY_CAP_DIRTY_RECT; /* No HW_SCANOUT, no VSYNC */
+  disp_hw.base.info.fb_align_bytes = 32u;
+  disp_hw.base.info.max_layers = 1u;
+
+  TEST_CHECK(os_display_register_device(&disp_desc, &disp_hw.base).code == OS_OK);
+  TEST_CHECK(os_display_open_device(&disp_desc, &disp).code == OS_OK);
+  TEST_CHECK(os_display_get_info(disp, &info).code == OS_OK);
+  TEST_CHECK((info.caps & OS_DISPLAY_CAP_BACKLIGHT) != 0u &&
+             (info.caps & OS_DISPLAY_CAP_BL_DIMMING) == 0u);
+  TEST_CHECK(!bl_gpio_hw.phys_high);
+
+  TEST_CHECK(os_display_fb_alloc(disp, NULL, &fb[0]).code == OS_OK);
+  TEST_CHECK(os_display_set_power(disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(bl_gpio_hw.phys_high); /* GPIO backlight ON! */
+
+  {
+    os_display_rect r = { 0u, 0u, 32u, 16u };
+    TEST_CHECK(os_display_present(disp, &fb[0], &r, 1u,
+                                  OS_DISPLAY_PRESENT_SYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+    TEST_CHECK(disp_hw.push_calls == 1u && disp_hw.last_dirty_count == 1u);
+  }
+  TEST_CHECK(os_display_wait_vsync(disp, &vsync_seq, OS_DEADLINE_MS(10)).code == OS_UNSUPPORTED);
+  TEST_CHECK(os_display_set_brightness(disp, 0u).code == OS_OK);
+  TEST_CHECK(!bl_gpio_hw.phys_high);
+  TEST_CHECK(os_display_close(disp, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  TEST_CHECK(os_display_open_device(&disp_desc, &disp).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(disp, &fb[0]).code == OS_OK);
+  TEST_CHECK(os_display_close(disp, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  os_display_family_reset();
+  os_pwm_family_reset();
+  os_gpio_family_reset();
+  os_dma_reset();
+  return 0;
+}
+
+/* =========================================================================
+ * Test 3: P1-1 & P1-3 Regressions:
+ *  (a) fb_wrap with non-cacheline-multiple size_bytes (frame_bytes + 3) +
+ *      partial dirty_rects + begin_hw_write + map_cpu(READ_WRITE)
+ *  (b) set_power(OFF) wakes all blocked wait_vsync / present(SYNC) waiters
+ *      and blocks subsequent submit_fb calls cleanly
+ * =========================================================================
+ */
+
+typedef struct waiter_thread_args
+{
+  os_display     disp;
+  os_display_fb *fb;
+  bool           do_present_sync;
+  os_result      res;
+} waiter_thread_args;
+
+static DWORD WINAPI waiter_thread_entry(LPVOID param)
+{
+  waiter_thread_args *a = (waiter_thread_args *)param;
+
+  if (a->do_present_sync)
+    {
+      a->res = os_display_present(a->disp, a->fb, NULL, 0u,
+                                  OS_DISPLAY_PRESENT_SYNC,
+                                  OS_DEADLINE_MS(1000));
+    }
+  else
+    {
+      uint64_t seq = 0u;
+      a->res = os_display_wait_vsync(a->disp, &seq, OS_DEADLINE_MS(1000));
+    }
+  return 0u;
+}
+
+static int test_wrap_nonmultiple_size_and_poweroff_wakeup(void)
+{
+  os_display_dev disp_storage;
+  os_display_family_config_t fcfg;
+  os_device_desc disp_desc;
+  mock_display_hw hw;
+  os_display disp = OS_DISPLAY_INVALID;
+  os_display_fb fb_wrap;
+  os_display_fb fb_sync;
+  os_display_fb_spec spec = { 128u, 64u, OS_DISPLAY_FMT_RGB565 };
+  uint32_t frame_bytes = 256u * 64u;
+  uint8_t *px = NULL;
+  os_display_rect dirty = { .x = 0u, .y = 8u, .width = 64u, .height = 4u };
+  waiter_thread_args w_vsync1;
+  waiter_thread_args w_vsync2;
+  waiter_thread_args w_present;
+  HANDLE th_v1;
+  HANDLE th_v2;
+  HANDLE th_p;
+  uint32_t submits_before_off;
+
+  TEST_CHECK(setup_dma_topology(true) == 0);
+  os_display_family_reset();
+  memset(&disp_storage, 0, sizeof(disp_storage));
+  memset(&fcfg, 0, sizeof(fcfg));
+  memset(&disp_desc, 0, sizeof(disp_desc));
+  memset(&hw, 0, sizeof(hw));
+
+  fcfg.default_brightness_ppm = 800000u;
+  fcfg.power_on_blank_frames = 0u;
+
+  disp_desc.name = "lcd0";
+  disp_desc.compatible = "test,ltdc";
+  disp_desc.family = OS_FAMILY_DISPLAY;
+  disp_desc.init_level = OS_INIT_LEVEL_BUS;
+  disp_desc.state = OS_DEVICE_STATE_READY;
+  disp_desc.family_config = (uint8_t *)&fcfg;
+  disp_desc.runtime = (uint8_t *)&disp_storage;
+
+  hw.base.ops = &g_mock_disp_ops;
+  hw.base.dma_master_id = MASTER_LTDC;
+  hw.base.info.width = 128u;
+  hw.base.info.height = 64u;
+  hw.base.info.refresh_mhz = 60000u;
+  hw.base.info.pixel_clock_hz = 51200000u;
+  hw.base.info.default_format = OS_DISPLAY_FMT_RGB565;
+  hw.base.info.supported_formats = OS_DISPLAY_FMT_BIT(OS_DISPLAY_FMT_RGB565);
+  hw.base.info.caps =
+      OS_DISPLAY_CAP_HW_SCANOUT | OS_DISPLAY_CAP_VSYNC | OS_DISPLAY_CAP_DIRTY_RECT;
+  hw.base.info.fb_align_bytes = 64u;
+  hw.base.info.max_layers = 2u;
+
+  TEST_CHECK(os_display_register_device(&disp_desc, &hw.base).code == OS_OK);
+  TEST_CHECK(os_display_open_device(&disp_desc, &disp).code == OS_OK);
+  TEST_CHECK(os_display_set_power(disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* (a) P1-3: Wrap external buffer with non-cacheline-multiple size_bytes (frame_bytes + 3) */
+  reset_cache_stats();
+  TEST_CHECK(os_display_fb_wrap(disp, g_axi_ram, frame_bytes + 3u, 256u, &spec,
+                                &fb_wrap).code == OS_OK);
+  /* Initial wrap clean synced exact frame_bytes (16384), NOT frame_bytes + 3! */
+  TEST_CHECK(g_clean_calls == 1u && g_clean_bytes == frame_bytes);
+  TEST_CHECK(fb_wrap._domain == OS_DISPLAY_FB_DOMAIN_CLEAN && !fb_wrap._cpu_mapped);
+
+  /* CPU partial update + present(partial dirty rect) cleans only dirty band */
+  TEST_CHECK(os_display_fb_map_cpu(&fb_wrap, OS_DISPLAY_MAP_WRITE_DISCARD, &px).code == OS_OK);
+  memset(px + (size_t)dirty.y * 256u, 0xAA, (size_t)dirty.height * 256u);
+  TEST_CHECK(os_display_fb_unmap_cpu(&fb_wrap).code == OS_OK);
+
+  reset_cache_stats();
+  TEST_CHECK(os_display_present(disp, &fb_wrap, &dirty, 1u,
+                                OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(g_clean_calls == 1u && g_clean_bytes == 4u * 256u);
+  TEST_CHECK(fb_wrap._domain == OS_DISPLAY_FB_DOMAIN_CLEAN);
+  os_display_backend_on_reload_done(&hw.base);
+
+  /* CPU dirty -> begin_hw_write must CLEAN_INVALIDATE exact frame_bytes (not +3!) */
+  TEST_CHECK(os_display_fb_map_cpu(&fb_wrap, OS_DISPLAY_MAP_READ_WRITE, &px).code == OS_OK);
+  TEST_CHECK(os_display_fb_unmap_cpu(&fb_wrap).code == OS_OK);
+  reset_cache_stats();
+  TEST_CHECK(os_display_fb_begin_hw_write(&fb_wrap).code == OS_OK);
+  TEST_CHECK(g_ci_calls == 1u && g_ci_bytes == frame_bytes);
+  os_display_fb_end_hw_write(&fb_wrap);
+  TEST_CHECK(fb_wrap._domain == OS_DISPLAY_FB_DOMAIN_HW_DIRTY);
+
+  /* HW dirty -> map_cpu(READ_WRITE) must INVALIDATE exact frame_bytes (never OS_ALIGNMENT_ERROR!) */
+  reset_cache_stats();
+  TEST_CHECK(os_display_fb_map_cpu(&fb_wrap, OS_DISPLAY_MAP_READ_WRITE, &px).code == OS_OK);
+  TEST_CHECK(g_inv_calls == 1u && g_inv_bytes == frame_bytes);
+  TEST_CHECK(os_display_fb_unmap_cpu(&fb_wrap).code == OS_OK);
+
+  /* (b) P1-1 & P2-1: set_power(OFF) wakes ALL blocked wait_vsync & present(SYNC) waiters
+   * and prevents any further submit_fb() calls!
+   */
+  TEST_CHECK(os_display_fb_alloc(disp, NULL, &fb_sync).code == OS_OK);
+
+  memset(&w_vsync1, 0, sizeof(w_vsync1));
+  memset(&w_vsync2, 0, sizeof(w_vsync2));
+  memset(&w_present, 0, sizeof(w_present));
+  w_vsync1.disp = disp;
+  w_vsync2.disp = disp;
+  w_present.disp = disp;
+  w_present.fb = &fb_sync;
+  w_present.do_present_sync = true;
+
+  th_v1 = CreateThread(NULL, 0u, waiter_thread_entry, &w_vsync1, 0u, NULL);
+  th_v2 = CreateThread(NULL, 0u, waiter_thread_entry, &w_vsync2, 0u, NULL);
+  th_p  = CreateThread(NULL, 0u, waiter_thread_entry, &w_present, 0u, NULL);
+  TEST_CHECK(th_v1 != NULL && th_v2 != NULL && th_p != NULL);
+
+  Sleep(25u); /* Let all 3 threads enter their blocked waits */
+  TEST_CHECK(os_display_set_power(disp, OS_DISPLAY_POWER_OFF, OS_DEADLINE_MS(200)).code == OS_OK);
+
+  WaitForSingleObject(th_v1, INFINITE);
+  WaitForSingleObject(th_v2, INFINITE);
+  WaitForSingleObject(th_p, INFINITE);
+  CloseHandle(th_v1);
+  CloseHandle(th_v2);
+  CloseHandle(th_p);
+
+  TEST_CHECK(w_vsync1.res.code == OS_CANCELLED);
+  TEST_CHECK(w_vsync2.res.code == OS_CANCELLED);
+  TEST_CHECK(w_present.res.code == OS_CANCELLED);
+
+  /* Subsequent present() while powered OFF preloads only and MUST NOT call submit_fb() */
+  submits_before_off = hw.submit_calls;
+  TEST_CHECK(os_display_present(disp, &fb_sync, NULL, 0u,
+                                OS_DISPLAY_PRESENT_SYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(hw.submit_calls == submits_before_off);
+  /* Clear preloaded slot by setting OFF again before freeing */
+  TEST_CHECK(os_display_set_power(disp, OS_DISPLAY_POWER_OFF, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(disp, &fb_sync).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(disp, &fb_wrap).code == OS_OK);
+  TEST_CHECK(os_display_close(disp, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  os_display_family_reset();
+  os_dma_reset();
+  return 0;
+}
+
+/* =========================================================================
+ * Test 4: R1A Regressions:
+ *  (a) Registration op-contract validation (HW_SCANOUT vs !HW_SCANOUT)
+ *  (b) !hw_scanout HW_DIRTY auto-invalidate before push_frame, ASYNC ->
+ *      OS_UNSUPPORTED, and zero-TOCTOU rejection after set_power(OFF) / rollback
+ *  (c) set_power(ON) blank-frame timeout rollback waking concurrent
+ *      wait_vsync & present(SYNC) waiters (P0-2)
+ *  (d) Unified validate_fb_geometry enforcing display_effective_align()
+ *  (e) P2 shared primitives: os_display_format_bpp, os_typed_deadline_expired,
+ *      os_device_irq_attach + os_device_irq_detach
+ * =========================================================================
+ */
+
+typedef struct power_on_thread_args
+{
+  os_display disp;
+  uint32_t   timeout_ms;
+  os_result  res;
+} power_on_thread_args;
+
+static DWORD WINAPI power_on_thread_entry(LPVOID param)
+{
+  power_on_thread_args *a = (power_on_thread_args *)param;
+  a->res = os_display_set_power(a->disp, OS_DISPLAY_POWER_ON,
+                                OS_DEADLINE_MS(a->timeout_ms));
+  return 0u;
+}
+
+typedef struct mock_irq_cfg
+{
+  uint32_t irqn;
+} mock_irq_cfg;
+
+static uint32_t g_mock_irq_attach_calls;
+static uint32_t g_mock_irq_detach_calls;
+static uint32_t g_mock_irq_disable_calls;
+static os_irq_listener *g_mock_irq_last_listener;
+
+static os_result mock_irq_en(const mock_irq_cfg *cfg)
+{
+  (void)cfg;
+  return OS_RESULT_OK;
+}
+
+static os_result mock_irq_dis(const mock_irq_cfg *cfg)
+{
+  (void)cfg;
+  g_mock_irq_disable_calls++;
+  return OS_RESULT_OK;
+}
+
+static os_result mock_irq_att(const mock_irq_cfg *cfg, os_irq_listener *l)
+{
+  (void)cfg;
+  g_mock_irq_last_listener = l;
+  if (l == NULL)
+    {
+      g_mock_irq_detach_calls++;
+    }
+  else
+    {
+      g_mock_irq_attach_calls++;
+    }
+  return OS_RESULT_OK;
+}
+
+OS_IRQ_PROVIDER(g_r1a_mock_irq, mock_irq_cfg,
+                mock_irq_en, mock_irq_dis, mock_irq_att);
+
+static void dummy_on_irq(os_irq_listener *self)
+{
+  (void)self;
+}
+
+static int test_r1a_regressions_and_shared_primitives(void)
+{
+  os_display_dev disp_storage;
+  os_display_family_config_t fcfg;
+  os_device_desc disp_desc;
+  mock_display_hw hw;
+  os_display disp = OS_DISPLAY_INVALID;
+  os_display_fb fb;
+  os_display_rect r = { 0u, 0u, 32u, 16u };
+  power_on_thread_args pon;
+  waiter_thread_args w_vsync;
+  waiter_thread_args w_present;
+  HANDLE th_pon;
+  HANDLE th_v;
+  HANDLE th_p;
+
+  /* (e1) os_display_format_bpp & os_typed_deadline_expired */
+  TEST_CHECK(os_display_format_bpp(OS_DISPLAY_FMT_RGB565) == 2u);
+  TEST_CHECK(os_display_format_bpp(OS_DISPLAY_FMT_RGB888) == 3u);
+  TEST_CHECK(os_display_format_bpp(OS_DISPLAY_FMT_XRGB8888) == 4u);
+  TEST_CHECK(os_display_format_bpp(OS_DISPLAY_FMT_ARGB8888) == 4u);
+  TEST_CHECK(os_display_format_bpp((os_display_pixel_format)99u) == 0u);
+  TEST_CHECK(os_typed_deadline_expired(OS_DEADLINE_IMMEDIATE));
+  TEST_CHECK(!os_typed_deadline_expired(OS_DEADLINE_INFINITE));
+  TEST_CHECK(!os_typed_deadline_expired(os_typed_deadline_after_ms(500u)));
+
+  /* (e2) os_device_irq_attach + os_device_irq_detach */
+  {
+    mock_irq_cfg icfg = { .irqn = 42u };
+    os_resource ires =
+    {
+      .kind = OS_RESOURCE_IRQ,
+      .provider = &g_r1a_mock_irq.base,
+      .config = (const uint8_t *)&icfg,
+      .config_size = sizeof(icfg)
+    };
+    os_device_desc idev;
+    os_irq_listener ilist = { .on_irq = dummy_on_irq };
+
+    memset(&idev, 0, sizeof(idev));
+    idev.resources = &ires;
+    idev.resource_count = 1u;
+
+    g_mock_irq_attach_calls = 0u;
+    g_mock_irq_detach_calls = 0u;
+    g_mock_irq_disable_calls = 0u;
+    g_mock_irq_last_listener = NULL;
+
+    TEST_CHECK(os_device_irq_attach(&idev, 0u, NULL).code == OS_INVALID_ARGUMENT);
+    TEST_CHECK(os_device_irq_attach(&idev, 0u, &ilist).code == OS_OK);
+    TEST_CHECK(g_mock_irq_attach_calls == 1u && g_mock_irq_last_listener == &ilist);
+    TEST_CHECK(os_device_irq_detach(&idev, 1u).code == OS_NOT_FOUND);
+    TEST_CHECK(os_device_irq_detach(&idev, 0u).code == OS_OK);
+    TEST_CHECK(g_mock_irq_disable_calls == 1u &&
+               g_mock_irq_detach_calls == 1u &&
+               g_mock_irq_last_listener == NULL);
+  }
+
+  TEST_CHECK(setup_dma_topology(true) == 0);
+  os_display_family_reset();
+  memset(&disp_storage, 0, sizeof(disp_storage));
+  memset(&fcfg, 0, sizeof(fcfg));
+  memset(&disp_desc, 0, sizeof(disp_desc));
+  memset(&hw, 0, sizeof(hw));
+
+  fcfg.default_brightness_ppm = 800000u;
+  fcfg.power_on_blank_frames = 0u;
+
+  disp_desc.name = "spi_lcd0";
+  disp_desc.compatible = "test,spilcd";
+  disp_desc.family = OS_FAMILY_DISPLAY;
+  disp_desc.init_level = OS_INIT_LEVEL_BUS;
+  disp_desc.state = OS_DEVICE_STATE_READY;
+  disp_desc.family_config = (uint8_t *)&fcfg;
+  disp_desc.runtime = (uint8_t *)&disp_storage;
+
+  /* (a) Registration rejects mismatched ops (HW_SCANOUT with push_ops, !HW_SCANOUT with scanout_ops) */
+  hw.base.dma_master_id = OS_DMA_MASTER_CPU;
+  hw.base.info.width = 64u;
+  hw.base.info.height = 32u;
+  hw.base.info.default_format = OS_DISPLAY_FMT_RGB565;
+  hw.base.info.supported_formats = OS_DISPLAY_FMT_BIT(OS_DISPLAY_FMT_RGB565);
+  hw.base.info.fb_align_bytes = 1u;
+  hw.base.info.max_layers = 1u;
+
+  hw.base.info.caps = OS_DISPLAY_CAP_HW_SCANOUT;
+  hw.base.ops = &g_mock_push_ops;
+  TEST_CHECK(os_display_register_device(&disp_desc, &hw.base).code == OS_INVALID_ARGUMENT);
+
+  hw.base.info.caps = OS_DISPLAY_CAP_DIRTY_RECT;
+  hw.base.ops = &g_mock_disp_ops;
+  TEST_CHECK(os_display_register_device(&disp_desc, &hw.base).code == OS_INVALID_ARGUMENT);
+
+  /* (b) !hw_scanout: HW_DIRTY auto-invalidate before push_frame + ASYNC -> OS_UNSUPPORTED */
+  hw.base.ops = &g_mock_push_ops;
+  hw.base.info.caps = OS_DISPLAY_CAP_DIRTY_RECT | OS_DISPLAY_CAP_VSYNC;
+  TEST_CHECK(os_display_register_device(&disp_desc, &hw.base).code == OS_OK);
+  TEST_CHECK(os_display_open_device(&disp_desc, &disp).code == OS_OK);
+  TEST_CHECK(os_display_fb_alloc(disp, NULL, &fb).code == OS_OK);
+  TEST_CHECK(os_display_set_power(disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* ASYNC on !hw_scanout MUST return OS_UNSUPPORTED (never silently block!) */
+  TEST_CHECK(os_display_present(disp, &fb, &r, 1u,
+                                OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_UNSUPPORTED);
+  TEST_CHECK(hw.push_calls == 0u);
+
+  /* HW_DIRTY on !hw_scanout MUST invalidate D-Cache BEFORE push_frame() */
+  TEST_CHECK(os_display_fb_begin_hw_write(&fb).code == OS_OK);
+  os_display_fb_end_hw_write(&fb);
+  TEST_CHECK(fb._domain == OS_DISPLAY_FB_DOMAIN_HW_DIRTY);
+
+  reset_cache_stats();
+  TEST_CHECK(os_display_present(disp, &fb, &r, 1u,
+                                OS_DISPLAY_PRESENT_SYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(g_inv_calls == 1u && g_inv_bytes == (size_t)fb.stride_bytes * (size_t)fb.height);
+  TEST_CHECK(fb._domain == OS_DISPLAY_FB_DOMAIN_CLEAN);
+  TEST_CHECK(hw.push_calls == 1u);
+
+  /* (d) Unified validate_fb_geometry enforces display_effective_align (32B DMA align even when fb_align_bytes==1) */
+  {
+    os_display_fb bad_fb = fb;
+    bad_fb._cpu_addr = g_axi_ram + 16u; /* Misaligned vs 32B cache line! */
+    TEST_CHECK(os_display_present(disp, &bad_fb, NULL, 0u,
+                                  OS_DISPLAY_PRESENT_SYNC, OS_DEADLINE_MS(100)).code == OS_ALIGNMENT_ERROR);
+  }
+
+  /* (b2) !hw_scanout rejecting push_frame after set_power(OFF) / rollback (zero TOCTOU!)
+   * First: direct set_power(OFF) -> subsequent present() preloads without calling push_frame.
+   * Second: deterministic TOCTOU test where present() enters while power==ON, waits on
+   * op_mutex held by set_power(ON) waiting for blank frames, set_power(ON) times out and
+   * rolls back power->OFF, then present() acquires op_mutex, re-checks power==OFF, and
+   * returns OS_CANCELLED WITHOUT calling push_frame()!
+   */
+  TEST_CHECK(os_display_set_power(disp, OS_DISPLAY_POWER_OFF, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_display_fb_begin_hw_write(&fb).code == OS_OK);
+  os_display_fb_end_hw_write(&fb);
+  TEST_CHECK(fb._domain == OS_DISPLAY_FB_DOMAIN_HW_DIRTY);
+  TEST_CHECK(os_display_present(disp, &fb, &r, 1u,
+                                OS_DISPLAY_PRESENT_SYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(hw.push_calls == 1u); /* Did NOT call push_frame while OFF */
+
+  /* !hw_scanout with start_scanout != NULL MUST also invalidate preloaded HW_DIRTY initial_fb */
+  reset_cache_stats();
+  TEST_CHECK(os_display_set_power(disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(g_inv_calls == 1u && g_inv_bytes == (size_t)fb.stride_bytes * (size_t)fb.height);
+  TEST_CHECK(os_display_set_power(disp, OS_DISPLAY_POWER_OFF, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(disp, &fb).code == OS_OK);
+  TEST_CHECK(os_display_close(disp, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* Re-register !hw_scanout with power_on_blank_frames=1 to trigger deterministic op_mutex TOCTOU */
+  os_display_family_reset();
+  memset(&disp_storage, 0, sizeof(disp_storage));
+  memset(&hw, 0, sizeof(hw));
+  fcfg.power_on_blank_frames = 1u;
+  hw.base.ops = &g_mock_push_ops;
+  hw.base.dma_master_id = OS_DMA_MASTER_CPU;
+  hw.base.info.width = 64u;
+  hw.base.info.height = 32u;
+  hw.base.info.default_format = OS_DISPLAY_FMT_RGB565;
+  hw.base.info.supported_formats = OS_DISPLAY_FMT_BIT(OS_DISPLAY_FMT_RGB565);
+  hw.base.info.caps = OS_DISPLAY_CAP_DIRTY_RECT | OS_DISPLAY_CAP_VSYNC;
+  hw.base.info.fb_align_bytes = 32u;
+  hw.base.info.max_layers = 1u;
+  TEST_CHECK(os_display_register_device(&disp_desc, &hw.base).code == OS_OK);
+  TEST_CHECK(os_display_open_device(&disp_desc, &disp).code == OS_OK);
+  TEST_CHECK(os_display_fb_alloc(disp, NULL, &fb).code == OS_OK);
+
+  memset(&pon, 0, sizeof(pon));
+  pon.disp = disp;
+  pon.timeout_ms = 60u;
+  th_pon = CreateThread(NULL, 0u, power_on_thread_entry, &pon, 0u, NULL);
+  TEST_CHECK(th_pon != NULL);
+
+  /* Wait until start_scanout has completed and power==ON while op_mutex is still held by set_power(ON) */
+  for (uint32_t tries = 0u;
+       tries < 50u && *(const volatile os_display_power_state *)&disp_storage.power != OS_DISPLAY_POWER_ON;
+       tries++)
+    {
+      Sleep(2u);
+    }
+  TEST_CHECK(hw.start_calls == 1u && disp_storage.power == OS_DISPLAY_POWER_ON);
+
+  memset(&w_present, 0, sizeof(w_present));
+  w_present.disp = disp;
+  w_present.fb = &fb;
+  w_present.do_present_sync = true;
+  th_p = CreateThread(NULL, 0u, waiter_thread_entry, &w_present, 0u, NULL);
+  TEST_CHECK(th_p != NULL);
+
+  TEST_CHECK(WaitForSingleObject(th_pon, 500u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(th_p, 500u) == WAIT_OBJECT_0);
+  CloseHandle(th_pon);
+  CloseHandle(th_p);
+
+  TEST_CHECK(pon.res.code == OS_TIMEOUT);
+  TEST_CHECK(w_present.res.code == OS_CANCELLED);
+  TEST_CHECK(hw.push_calls == 0u); /* Rejected AFTER op_mutex re-check! */
+
+  TEST_CHECK(os_display_fb_free(disp, &fb).code == OS_OK);
+  TEST_CHECK(os_display_close(disp, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* (c) P0-2: HW_SCANOUT set_power(ON) blank-frame timeout rollback MUST wake
+   * concurrent wait_vsync & present(SYNC) waiters immediately with OS_CANCELLED!
+   */
+  os_display_family_reset();
+  memset(&disp_storage, 0, sizeof(disp_storage));
+  memset(&hw, 0, sizeof(hw));
+  fcfg.power_on_blank_frames = 2u;
+  hw.base.ops = &g_mock_disp_ops;
+  hw.base.dma_master_id = MASTER_LTDC;
+  hw.base.info.width = 64u;
+  hw.base.info.height = 32u;
+  hw.base.info.default_format = OS_DISPLAY_FMT_RGB565;
+  hw.base.info.supported_formats = OS_DISPLAY_FMT_BIT(OS_DISPLAY_FMT_RGB565);
+  hw.base.info.caps = OS_DISPLAY_CAP_HW_SCANOUT | OS_DISPLAY_CAP_VSYNC;
+  hw.base.info.fb_align_bytes = 64u;
+  hw.base.info.max_layers = 1u;
+
+  TEST_CHECK(os_display_register_device(&disp_desc, &hw.base).code == OS_OK);
+  TEST_CHECK(os_display_open_device(&disp_desc, &disp).code == OS_OK);
+  TEST_CHECK(os_display_fb_alloc(disp, NULL, &fb).code == OS_OK);
+
+  memset(&pon, 0, sizeof(pon));
+  pon.disp = disp;
+  pon.timeout_ms = 60u;
+  th_pon = CreateThread(NULL, 0u, power_on_thread_entry, &pon, 0u, NULL);
+  TEST_CHECK(th_pon != NULL);
+
+  for (uint32_t tries = 0u;
+       tries < 50u && *(const volatile os_display_power_state *)&disp_storage.power != OS_DISPLAY_POWER_ON;
+       tries++)
+    {
+      Sleep(2u);
+    }
+  TEST_CHECK(hw.start_calls == 1u && disp_storage.power == OS_DISPLAY_POWER_ON);
+
+  memset(&w_vsync, 0, sizeof(w_vsync));
+  memset(&w_present, 0, sizeof(w_present));
+  w_vsync.disp = disp;
+  w_present.disp = disp;
+  w_present.fb = &fb;
+  w_present.do_present_sync = true;
+
+  th_v = CreateThread(NULL, 0u, waiter_thread_entry, &w_vsync, 0u, NULL);
+  th_p = CreateThread(NULL, 0u, waiter_thread_entry, &w_present, 0u, NULL);
+  TEST_CHECK(th_v != NULL && th_p != NULL);
+
+  /* Both waiters have 1000ms deadlines, so waking within 400ms proves rollback woke them! */
+  TEST_CHECK(WaitForSingleObject(th_pon, 400u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(th_v, 400u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(th_p, 400u) == WAIT_OBJECT_0);
+  CloseHandle(th_pon);
+  CloseHandle(th_v);
+  CloseHandle(th_p);
+
+  TEST_CHECK(pon.res.code == OS_TIMEOUT && hw.stop_calls == 1u);
+  TEST_CHECK(w_vsync.res.code == OS_CANCELLED);
+  TEST_CHECK(w_present.res.code == OS_CANCELLED);
+
+  TEST_CHECK(os_display_fb_free(disp, &fb).code == OS_OK);
+  TEST_CHECK(os_display_close(disp, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_display_family_reset();
+  os_dma_reset();
+  return 0;
+}
+
+int main(void)
+{
+  if (test_write_domains_and_dirty_coalescing() != 0)
+    {
+      return 1;
+    }
+
+  if (test_mailbox_preloaded_backlight_and_lifecycle() != 0)
+    {
+      return 1;
+    }
+
+  if (test_wrap_nonmultiple_size_and_poweroff_wakeup() != 0)
+    {
+      return 1;
+    }
+
+  if (test_r1a_regressions_and_shared_primitives() != 0)
+    {
+      return 1;
+    }
+
+  printf("typed_display_family: PASS\n");
+  return 0;
+}

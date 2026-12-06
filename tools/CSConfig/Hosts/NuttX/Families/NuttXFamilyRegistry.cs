@@ -15,29 +15,32 @@ public interface IExtraConfigNode
 
 public static class NuttXFamilyRegistry
 {
-    private static readonly (string Key, string CFamilyEnumMacro, IFamilyPackage? Package)[] Entries =
+    private static readonly (string Key, string CFamilyEnumMacro, IFamilyPackage? Package, bool SessionParked, string? ResetFn, string? PostBootFn)[] Entries =
     [
-        (NoneFamily.Ref.Name, "OS_FAMILY_NONE", null),
-        (UartFamily.Ref.Name, UartFamily.Package.CFamilyEnumMacro, UartFamily.Package),
-        (SpiFamily.Ref.Name, SpiFamily.Package.CFamilyEnumMacro, SpiFamily.Package),
-        (I2cFamily.Ref.Name, I2cFamily.Package.CFamilyEnumMacro, I2cFamily.Package),
-        (MtdFamily.Ref.Name, MtdFamily.Package.CFamilyEnumMacro, MtdFamily.Package),
-        (BlockFamily.Ref.Name, BlockFamily.Package.CFamilyEnumMacro, BlockFamily.Package),
-        (UsbDevFamily.Ref.Name, UsbDevFamily.Package.CFamilyEnumMacro, UsbDevFamily.Package),
-        (UsbSerialFamily.Ref.Name, UsbSerialFamily.Package.CFamilyEnumMacro, UsbSerialFamily.Package),
-        (UsbBulkFamily.Ref.Name, UsbBulkFamily.Package.CFamilyEnumMacro, UsbBulkFamily.Package),
-        (UsbMscFamily.Ref.Name, UsbMscFamily.Package.CFamilyEnumMacro, UsbMscFamily.Package),
-        (UsbNetFamily.Ref.Name, UsbNetFamily.Package.CFamilyEnumMacro, UsbNetFamily.Package),
-        (GpioFamily.Ref.Name, GpioFamily.Package.CFamilyEnumMacro, GpioFamily.Package),
-        (PwmFamily.Ref.Name, PwmFamily.Package.CFamilyEnumMacro, PwmFamily.Package),
-        (AdcFamily.Ref.Name, AdcFamily.Package.CFamilyEnumMacro, AdcFamily.Package),
-        (AdcStreamFamily.Ref.Name, AdcStreamFamily.Package.CFamilyEnumMacro, AdcStreamFamily.Package),
-        (CanFamily.Ref.Name, CanFamily.Package.CFamilyEnumMacro, CanFamily.Package),
-        (EthFamily.Ref.Name, EthFamily.Package.CFamilyEnumMacro, EthFamily.Package)
+        (NoneFamily.Ref.Name, "OS_FAMILY_NONE", null, false, null, null),
+        (UartFamily.Ref.Name, UartFamily.Package.CFamilyEnumMacro, UartFamily.Package, true, "os_uart_family_reset", null),
+        (SpiFamily.Ref.Name, SpiFamily.Package.CFamilyEnumMacro, SpiFamily.Package, true, "os_spi_family_reset", null),
+        (I2cFamily.Ref.Name, I2cFamily.Package.CFamilyEnumMacro, I2cFamily.Package, true, "os_i2c_family_reset", null),
+        (MtdFamily.Ref.Name, MtdFamily.Package.CFamilyEnumMacro, MtdFamily.Package, false, "os_mtd_family_reset", null),
+        (BlockFamily.Ref.Name, BlockFamily.Package.CFamilyEnumMacro, BlockFamily.Package, true, "os_block_family_reset", "os_block_automount_boot"),
+        (UsbDevFamily.Ref.Name, UsbDevFamily.Package.CFamilyEnumMacro, UsbDevFamily.Package, true, "os_usb_dev_family_reset", null),
+        (UsbSerialFamily.Ref.Name, UsbSerialFamily.Package.CFamilyEnumMacro, UsbSerialFamily.Package, false, "os_usb_serial_family_reset", null),
+        (UsbBulkFamily.Ref.Name, UsbBulkFamily.Package.CFamilyEnumMacro, UsbBulkFamily.Package, false, "os_usb_bulk_family_reset", null),
+        (UsbMscFamily.Ref.Name, UsbMscFamily.Package.CFamilyEnumMacro, UsbMscFamily.Package, false, "os_usb_msc_family_reset", null),
+        (UsbNetFamily.Ref.Name, UsbNetFamily.Package.CFamilyEnumMacro, UsbNetFamily.Package, false, "os_usb_net_family_reset", null),
+        (GpioFamily.Ref.Name, GpioFamily.Package.CFamilyEnumMacro, GpioFamily.Package, false, "os_gpio_family_reset", null),
+        (PwmFamily.Ref.Name, PwmFamily.Package.CFamilyEnumMacro, PwmFamily.Package, false, "os_pwm_family_reset", null),
+        (AdcFamily.Ref.Name, AdcFamily.Package.CFamilyEnumMacro, AdcFamily.Package, false, "os_adc_family_reset", null),
+        (AdcStreamFamily.Ref.Name, AdcStreamFamily.Package.CFamilyEnumMacro, AdcStreamFamily.Package, false, "os_adc_stream_family_reset", null),
+        (CanFamily.Ref.Name, CanFamily.Package.CFamilyEnumMacro, CanFamily.Package, true, "os_can_family_reset", null),
+        (EthFamily.Ref.Name, EthFamily.Package.CFamilyEnumMacro, EthFamily.Package, false, "os_eth_family_reset", null),
+        (DisplayFamily.Ref.Name, DisplayFamily.Package.CFamilyEnumMacro, DisplayFamily.Package, true, "os_display_family_reset", null)
     ];
 
-    private static readonly Dictionary<string, (string Key, string CFamilyEnumMacro, IFamilyPackage? Package)> EntryByKey =
-        Entries.ToDictionary(e => e.Key, StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, (int Order, string Key, string CFamilyEnumMacro, IFamilyPackage? Package, bool SessionParked, string? ResetFn, string? PostBootFn)> EntryByKey =
+        Entries
+            .Select((e, idx) => (Order: idx, e.Key, e.CFamilyEnumMacro, e.Package, e.SessionParked, e.ResetFn, e.PostBootFn))
+            .ToDictionary(e => e.Key, StringComparer.OrdinalIgnoreCase);
 
     public static IReadOnlyList<IFamilyPackage> All { get; } =
     [
@@ -56,7 +59,8 @@ public static class NuttXFamilyRegistry
         AdcFamily.Package,
         AdcStreamFamily.Package,
         CanFamily.Package,
-        EthFamily.Package
+        EthFamily.Package,
+        DisplayFamily.Package
     ];
 
     public static bool TryGetPackage(FamilyRef? family, out IFamilyPackage package)
@@ -84,6 +88,33 @@ public static class NuttXFamilyRegistry
 
         throw new InvalidDataException($"OSCFG_TOPOLOGY: Unsupported family '{familyName}' in TypedFirmwareEmitter.");
     }
+
+    public static int GetInitOrder(string? familyName)
+    {
+        if (!string.IsNullOrWhiteSpace(familyName) && EntryByKey.TryGetValue(familyName, out var entry))
+            return entry.Order;
+
+        return int.MaxValue;
+    }
+
+    public static bool IsSessionParked(string? familyName) =>
+        !string.IsNullOrWhiteSpace(familyName) &&
+        EntryByKey.TryGetValue(familyName, out var entry) &&
+        entry.SessionParked;
+
+    public static string MapResetFunction(string? familyName) =>
+        !string.IsNullOrWhiteSpace(familyName) &&
+        EntryByKey.TryGetValue(familyName, out var entry) &&
+        !string.IsNullOrWhiteSpace(entry.ResetFn)
+            ? entry.ResetFn
+            : "NULL";
+
+    public static string MapPostBootFunction(string? familyName) =>
+        !string.IsNullOrWhiteSpace(familyName) &&
+        EntryByKey.TryGetValue(familyName, out var entry) &&
+        !string.IsNullOrWhiteSpace(entry.PostBootFn)
+            ? entry.PostBootFn
+            : "NULL";
 
     public static string DescribeDevice(IDeviceNode node)
     {

@@ -2,6 +2,9 @@
 
 #include <drivers/typed/core/internal.h>
 #include <nuttx/typed/backend/netdev_bridge.h>
+#ifdef OS_NETDEV_BRIDGE_HOST_TEST
+#  include <drivers/typed/net/netdev_bridge_test.h>
+#endif
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>

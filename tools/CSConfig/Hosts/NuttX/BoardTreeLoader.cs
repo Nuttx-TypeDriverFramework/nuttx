@@ -42,9 +42,62 @@ public static class BoardTreeLoader
 
     private static MetadataReference[] HostBridgeReferences() =>
     [
+        MetadataReference.CreateFromFile(typeof(CSConfig.Config.IHardwareFacts).Assembly.Location),
         MetadataReference.CreateFromFile(typeof(IChip).Assembly.Location),
         MetadataReference.CreateFromFile(typeof(UartFamily).Assembly.Location)
     ];
+
+    private static string? TryGetNonEmptyString(JsonElement obj, string propertyName) =>
+        obj.TryGetProperty(propertyName, out var prop) && prop.ValueKind == JsonValueKind.String
+            ? prop.GetString() is { Length: > 0 } value ? value : null
+            : null;
+
+    private static void RequireModuleKind(JsonElement obj, string expectedKind, string manifestPath)
+    {
+        if (obj.TryGetProperty("formatVersion", out _) || obj.TryGetProperty("version", out _))
+            throw new InvalidDataException($"Manifest {manifestPath} must not contain legacy 'formatVersion' or redundant 'version'.");
+        if (TryGetNonEmptyString(obj, "id") == null)
+            throw new InvalidDataException($"Manifest {manifestPath} is missing canonical 'id'.");
+        string? kind = TryGetNonEmptyString(obj, "kind");
+        if (!string.Equals(kind, expectedKind, StringComparison.Ordinal))
+            throw new InvalidDataException($"Manifest {manifestPath} expected kind '{expectedKind}', found '{kind ?? "<missing>"}'.");
+    }
+
+    private static string? ResolveOptionalDir(string modRoot, JsonElement obj, string propertyName, string defaultRel)
+    {
+        if (TryGetNonEmptyString(obj, propertyName) is { } explicitRel)
+        {
+            string resolved = Path.GetFullPath(Path.Combine(modRoot, explicitRel));
+            if (!Directory.Exists(resolved))
+                throw new DirectoryNotFoundException($"Missing {propertyName} directory: {resolved}");
+            return resolved;
+        }
+        string convention = Path.GetFullPath(Path.Combine(modRoot, defaultRel));
+        return Directory.Exists(convention) ? convention : null;
+    }
+
+    private static string ParseDependencyId(string raw)
+    {
+        string trimmed = raw.Trim();
+        int space = trimmed.IndexOf(' ');
+        return space > 0 ? trimmed[..space] : trimmed;
+    }
+
+    public static Assembly LoadDeviceAssembly(string moduleManifestPath)
+    {
+        string manifest = Path.GetFullPath(moduleManifestPath);
+        string modRoot = Path.GetDirectoryName(manifest)
+            ?? throw new InvalidDataException($"Invalid device manifest path: {manifest}");
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(manifest));
+        var root = doc.RootElement;
+        if (root.TryGetProperty("formatVersion", out _) || root.TryGetProperty("version", out _))
+            throw new InvalidDataException($"Manifest {manifest} must not contain legacy 'formatVersion' or redundant 'version'.");
+        if (TryGetNonEmptyString(root, "id") == null)
+            throw new InvalidDataException($"Manifest {manifest} is missing canonical 'id'.");
+        string? hostDir = ResolveOptionalDir(modRoot, root, "hostDir", "host")
+            ?? throw new DirectoryNotFoundException($"Device module {manifest} has no host directory.");
+        return GetOrLoadDeviceAssembly(modRoot, manifest, hostDir).Assembly;
+    }
 
     public static HardwareProfile Load(
         string boardManifestPath,
@@ -64,35 +117,26 @@ public static class BoardTreeLoader
         var boardJson = boardDoc.RootElement;
         var socJson = socDoc.RootElement;
 
-        string authorRel = (boardJson.TryGetProperty("deviceTreeAuthor", out var authorProp) ? authorProp.GetString() : null)
-            ?? throw new InvalidDataException($"Board manifest {boardManifest} has no deviceTreeAuthor.");
-        string? boardHeader = (boardJson.TryGetProperty("boardHeader", out var boardHeaderProp) ? boardHeaderProp.GetString() : null)
-            ?? (socJson.TryGetProperty("boardHeader", out var socHeaderProp) ? socHeaderProp.GetString() : null);
-        string? linkerScript = boardJson.TryGetProperty("linkerScript", out var linkerProp) ? linkerProp.GetString() : null;
-        string? boardHostRel = boardJson.TryGetProperty("hostProject", out var boardHostProp) ? boardHostProp.GetString() : null;
+        RequireModuleKind(boardJson, "board", boardManifest);
+        RequireModuleKind(socJson, "soc", socManifest);
 
-        string socTreeRel = (socJson.TryGetProperty("deviceTreeRoot", out var treeProp) ? treeProp.GetString() : null)
-            ?? throw new InvalidDataException($"SoC manifest {socManifest} has no deviceTreeRoot.");
-        string socHostProjectRel = (socJson.TryGetProperty("hostProject", out var hostProp) ? hostProp.GetString() : null)
-            ?? throw new InvalidDataException($"SoC manifest {socManifest} has no hostProject.");
+        string authorRel = TryGetNonEmptyString(boardJson, "deviceTreeAuthor") ?? "devicetree/board.cs";
+        string linkerScript = TryGetNonEmptyString(boardJson, "linkerScript") ?? "native/scripts/flash.ld";
+        string? boardHostDir = ResolveOptionalDir(boardRoot, boardJson, "hostDir", "host");
+
+        string socTreeRel = TryGetNonEmptyString(socJson, "deviceTreeRoot") ?? "devicetree";
+        string socHostRel = TryGetNonEmptyString(socJson, "hostDir") ?? "host";
 
         string authorFile = Path.GetFullPath(Path.Combine(boardRoot, authorRel));
         if (!File.Exists(authorFile))
             throw new FileNotFoundException($"Missing board DeviceTree author {authorFile}.", authorFile);
         string authorDir = Path.GetDirectoryName(authorFile)!;
-        string? boardHostDir = string.IsNullOrWhiteSpace(boardHostRel)
-            ? null
-            : Path.GetDirectoryName(Path.GetFullPath(Path.Combine(boardRoot, boardHostRel)));
         string socTreeDir = Path.GetFullPath(Path.Combine(socRoot, socTreeRel));
-        string socHostDir = Path.GetDirectoryName(Path.GetFullPath(Path.Combine(socRoot, socHostProjectRel)))!;
+        string socHostDir = Path.GetFullPath(Path.Combine(socRoot, socHostRel));
 
-        string socAssemblyName = Path.GetFileNameWithoutExtension(socHostProjectRel);
-        string preloadedSocDll = Path.Combine(AppContext.BaseDirectory, socAssemblyName + ".dll");
-        var (socAssembly, socDllPath) = File.Exists(preloadedSocDll)
-            ? (HostAlc.LoadFromAssemblyPath(Path.GetFullPath(preloadedSocDll)), preloadedSocDll)
-            : GetOrLoadSocAssembly(socRoot, socManifest, socTreeDir, socHostDir);
+        var (socAssembly, socDllPath) = GetOrLoadSocAssembly(socRoot, socManifest, socTreeDir, socHostDir);
 
-        var deviceAssemblies = LoadDependentDeviceAssemblies(boardManifest, socManifest, boardJson, extraModuleManifests);
+        var deviceAssemblies = LoadDependentDeviceAssemblies(boardManifest, socManifest, boardJson, socJson, extraModuleManifests);
 
         IEnumerable<string> boardCsSources = CollectFiles(authorDir, "*.cs").Append(authorFile);
         if (boardHostDir != null)
@@ -117,7 +161,7 @@ public static class BoardTreeLoader
             derivedBoards,
             boardId: null,
             linkerScript: linkerScript,
-            boardHeaderFile: boardHeader,
+            boardHeaderFile: null,
             project: project,
             mainSourceFile: loadedTypes.MainSourceFile,
             sourceRootDirectory: boardRoot);
@@ -168,7 +212,7 @@ public static class BoardTreeLoader
             .ToArray();
 
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        AppendText(sha, "CSConfig.SocHost.v5");
+        AppendText(sha, "CSConfig.SocHost.v6");
         AppendText(sha, typeof(IChip).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendText(sha, typeof(UartFamily).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendFile(sha, "module.json", socManifest);
@@ -204,7 +248,7 @@ public static class BoardTreeLoader
                         isPublic: true);
                 }).ToArray();
 
-                RoslynCompiler.EmitAssembly($"SocHost_{hash[..12]}", trees, bridgeRefs, resources, peStream);
+                RoslynCompiler.EmitAssembly($"SocHost_{hash[..12]}", trees, bridgeRefs, resources, peStream, systemReferencesOnly: true);
             }, enableReadyToRun: true, extraR2RReferences: [typeof(IChip).Assembly.Location, typeof(UartFamily).Assembly.Location]);
 
             var asm = HostAlc.LoadFromAssemblyPath(Path.GetFullPath(dllPath));
@@ -219,7 +263,7 @@ public static class BoardTreeLoader
     private static string ComputeSocStatPath(string socRoot, string socManifest)
     {
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        AppendText(sha, "CSConfig.SocStat.v4");
+        AppendText(sha, "CSConfig.SocStat.v5");
         AppendText(sha, typeof(IChip).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendText(sha, typeof(UartFamily).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendText(sha, Path.GetFullPath(socRoot));
@@ -303,6 +347,7 @@ public static class BoardTreeLoader
         string boardManifest,
         string socManifest,
         JsonElement boardJson,
+        JsonElement socJson,
         IReadOnlyList<string>? extraModuleManifests)
     {
         var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
@@ -317,19 +362,22 @@ public static class BoardTreeLoader
         }
         else if (boardJson.TryGetProperty("depends", out var deps) && deps.ValueKind == JsonValueKind.Array && deps.GetArrayLength() > 1)
         {
-            var neededTargets = new HashSet<string>(StringComparer.Ordinal);
-            using var socDoc = JsonDocument.Parse(File.ReadAllBytes(socManifest));
-            string? socTarget = socDoc.RootElement.TryGetProperty("target", out var st) ? st.GetString() : null;
+            var neededIds = new HashSet<string>(StringComparer.Ordinal);
+            string? socId = TryGetNonEmptyString(socJson, "id");
             foreach (var dep in deps.EnumerateArray())
             {
-                if (dep.TryGetProperty("target", out var tp) && tp.GetString() is { Length: > 0 } t && t != socTarget)
-                    neededTargets.Add(t);
+                if (dep.ValueKind == JsonValueKind.String && dep.GetString() is { Length: > 0 } raw)
+                {
+                    string depId = ParseDependencyId(raw);
+                    if (depId != socId)
+                        neededIds.Add(depId);
+                }
             }
 
-            if (neededTargets.Count > 0)
+            if (neededIds.Count > 0)
             {
                 var searchRoots = new List<string>();
-                string? socModulesParent = Directory.GetParent(socManifest)?.Parent?.Parent?.Parent?.FullName;
+                string? socModulesParent = Directory.GetParent(socManifest)?.Parent?.Parent?.Parent?.Parent?.FullName;
                 if (socModulesParent != null && Directory.Exists(socModulesParent))
                     searchRoots.Add(socModulesParent);
                 string defaultModulesDir = Path.Combine(NuttXSidecarProvider.DefaultRepoRoot, "modules");
@@ -343,16 +391,14 @@ public static class BoardTreeLoader
                         try
                         {
                             using var doc = JsonDocument.Parse(File.ReadAllBytes(mf));
-                            if (doc.RootElement.TryGetProperty("target", out var tp) &&
-                                tp.GetString() is { } t &&
-                                neededTargets.Remove(t))
+                            if (TryGetNonEmptyString(doc.RootElement, "id") is { } id && neededIds.Remove(id))
                             {
                                 candidateManifests.Add(Path.GetFullPath(mf));
                             }
                         }
                         catch { }
                     }
-                    if (neededTargets.Count == 0)
+                    if (neededIds.Count == 0)
                         break;
                 }
             }
@@ -366,26 +412,14 @@ public static class BoardTreeLoader
         {
             using var doc = JsonDocument.Parse(File.ReadAllBytes(mf));
             var root = doc.RootElement;
-            string? kind = root.TryGetProperty("kind", out var kp) ? kp.GetString() : null;
-            if (kind is "BOARD" or "SOC")
-                continue;
-            string? hostRel = root.TryGetProperty("hostProject", out var hp) ? hp.GetString() : null;
-            if (string.IsNullOrWhiteSpace(hostRel))
+            string? kind = TryGetNonEmptyString(root, "kind");
+            if (kind is "board" or "soc")
                 continue;
             string modRoot = Path.GetDirectoryName(mf)!;
-            string hostDir = Path.GetDirectoryName(Path.GetFullPath(Path.Combine(modRoot, hostRel)))!;
-            string devAssemblyName = Path.GetFileNameWithoutExtension(hostRel);
-            string preloadedDevDll = Path.Combine(AppContext.BaseDirectory, devAssemblyName + ".dll");
-            if (File.Exists(preloadedDevDll))
-            {
-                var preloadedAsm = HostAlc.LoadFromAssemblyPath(Path.GetFullPath(preloadedDevDll));
-                SocByAssemblySimpleName[preloadedAsm.GetName().Name!] = preloadedAsm;
-                loaded.Add((preloadedAsm, preloadedDevDll));
-            }
-            else
-            {
-                loaded.Add(GetOrLoadDeviceAssembly(modRoot, mf, hostDir));
-            }
+            string? hostDir = ResolveOptionalDir(modRoot, root, "hostDir", "host");
+            if (hostDir == null || !CollectFiles(hostDir, "*.cs", excludeSubdir: "tools").Any())
+                continue;
+            loaded.Add(GetOrLoadDeviceAssembly(modRoot, mf, hostDir));
         }
         return loaded;
     }
@@ -400,7 +434,7 @@ public static class BoardTreeLoader
             .ToArray();
 
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        AppendText(sha, "CSConfig.DeviceHost.v1");
+        AppendText(sha, "CSConfig.DeviceHost.v2");
         AppendText(sha, typeof(IChip).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendText(sha, typeof(UartFamily).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendFile(sha, "module.json", manifestPath);
@@ -423,7 +457,7 @@ public static class BoardTreeLoader
                         RoslynCompiler.ParseOptions,
                         path: relPath);
                 }).ToArray();
-                RoslynCompiler.EmitAssembly($"DeviceHost_{hash[..12]}", trees, bridgeRefs, null, peStream);
+                RoslynCompiler.EmitAssembly($"DeviceHost_{hash[..12]}", trees, bridgeRefs, null, peStream, systemReferencesOnly: true);
             });
             var asm = HostAlc.LoadFromAssemblyPath(Path.GetFullPath(dllPath));
             SocByAssemblySimpleName[asm.GetName().Name!] = asm;
@@ -441,7 +475,7 @@ public static class BoardTreeLoader
         IReadOnlyList<(Assembly Assembly, string DllPath)> deviceAssemblies)
     {
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        AppendText(sha, "CSConfig.BoardAuthor.v4");
+        AppendText(sha, "CSConfig.BoardAuthor.v5");
         AppendText(sha, typeof(IChip).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendText(sha, typeof(UartFamily).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendText(sha, socAssembly.ManifestModule.ModuleVersionId.ToString("N"));
@@ -475,7 +509,7 @@ public static class BoardTreeLoader
                 var socRef = MetadataReference.CreateFromFile(socDllPath);
                 var devRefs = deviceAssemblies.Select(d => MetadataReference.CreateFromFile(d.DllPath));
                 MetadataReference[] extraRefs = [socRef, .. devRefs, .. HostBridgeReferences()];
-                RoslynCompiler.EmitAssembly($"BoardAuthor_{hash[..12]}", trees, extraRefs, null, peStream);
+                RoslynCompiler.EmitAssembly($"BoardAuthor_{hash[..12]}", trees, extraRefs, null, peStream, systemReferencesOnly: true);
             });
 
             SocByAssemblySimpleName[socAssembly.GetName().Name!] = socAssembly;

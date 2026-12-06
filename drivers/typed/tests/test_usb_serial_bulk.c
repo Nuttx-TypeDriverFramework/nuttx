@@ -720,9 +720,11 @@ static const os_family_entry g_fam_entries[3] =
     .family_config_align = 1u,
     .family_fields = NULL,
     .family_field_count = 0u,
+    .flags = OS_FAMILY_FLAG_SESSION_PARKED,
     .dev_pool = (uint8_t *)g_usb_inst,
     .dev_stride = (uint32_t)sizeof(os_usb_dev_instance),
-    .dev_capacity = 1u
+    .dev_capacity = 1u,
+    .reset = os_usb_dev_family_reset
   },
   {
     .family = OS_FAMILY_USB_SERIAL,
@@ -730,9 +732,11 @@ static const os_family_entry g_fam_entries[3] =
     .family_config_align = 1u,
     .family_fields = NULL,
     .family_field_count = 0u,
+    .flags = 0u,
     .dev_pool = (uint8_t *)g_ser_inst,
     .dev_stride = (uint32_t)sizeof(os_usb_serial_instance),
-    .dev_capacity = 1u
+    .dev_capacity = 1u,
+    .reset = os_usb_serial_family_reset
   },
   {
     .family = OS_FAMILY_USB_BULK,
@@ -740,9 +744,11 @@ static const os_family_entry g_fam_entries[3] =
     .family_config_align = 1u,
     .family_fields = NULL,
     .family_field_count = 0u,
+    .flags = 0u,
     .dev_pool = (uint8_t *)g_bulk_inst,
     .dev_stride = (uint32_t)sizeof(os_usb_bulk_instance),
-    .dev_capacity = 1u
+    .dev_capacity = 1u,
+    .reset = os_usb_bulk_family_reset
   }
 };
 

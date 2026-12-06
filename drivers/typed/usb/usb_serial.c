@@ -14,12 +14,7 @@
 
 static inline uint32_t usb_serial_dma_align_bytes(void)
 {
-#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
-  uint32_t line = os_dma_cache_line_bytes();
-  return line > 4u ? line : 4u;
-#else
-  return 4u;
-#endif
+  return os_typed_dma_align_bytes();
 }
 
 typedef struct usb_serial_sync_priv
@@ -37,7 +32,7 @@ _Static_assert(sizeof(os_usb_serial) == 4u,
 _Static_assert(sizeof(usb_serial_sync_priv) <=
                sizeof(((struct os_usb_serial_port *)0)->sync_storage),
                "os_usb_serial_port.sync_storage too small");
-_Static_assert(_Alignof(usb_serial_sync_priv) <= _Alignof(uintptr_t),
+_Static_assert(_Alignof(usb_serial_sync_priv) <= _Alignof(uint64_t),
                "os_usb_serial_port.sync_storage alignment mismatch");
 
 static spinlock_t g_serial_list_lock = SP_UNLOCKED;
@@ -51,12 +46,7 @@ static inline os_result usb_serial_res(uint16_t code)
 
 static inline os_result usb_serial_norm_res(os_result res)
 {
-  if (res.code != OS_OK && res.domain == 0u)
-    {
-      res.domain = OS_DOMAIN_USB;
-    }
-
-  return res;
+  return os_typed_norm_res(res, OS_DOMAIN_USB);
 }
 
 static inline usb_serial_sync_priv *serial_priv(
@@ -173,13 +163,9 @@ static void serial_notify_event(struct os_usb_serial_port *port,
     }
 }
 
-static void post_sem_n(sem_t *sem, uint32_t count)
+static inline void post_sem_n(sem_t *sem, uint32_t count)
 {
-  while (count > 0u)
-    {
-      (void)nxsem_post(sem);
-      count--;
-    }
+  os_typed_sem_post_n(sem, count);
 }
 
 /* =========================================================================
@@ -1730,7 +1716,7 @@ os_result os_usb_serial_get_state(os_usb_serial ser, os_usb_serial_state *out)
 
 os_result os_usb_serial_set_listener(os_usb_serial ser,
                                      os_usb_serial_listener *listener,
-                                     uint32_t mask)
+                                     uint32_t event_mask)
 {
   struct os_usb_serial_port *port = NULL;
   usb_serial_sync_priv *priv;
@@ -1742,7 +1728,7 @@ os_result os_usb_serial_set_listener(os_usb_serial ser,
       return usb_serial_res(OS_INVALID_CONTEXT);
     }
 
-  if (listener != NULL && mask != 0u && listener->on_event == NULL)
+  if (listener != NULL && event_mask != 0u && listener->on_event == NULL)
     {
       return usb_serial_res(OS_INVALID_ARGUMENT);
     }
@@ -1755,7 +1741,7 @@ os_result os_usb_serial_set_listener(os_usb_serial ser,
 
   priv = serial_priv(port);
   flags = spin_lock_irqsave(&priv->lock);
-  if (listener == NULL || mask == 0u)
+  if (listener == NULL || event_mask == 0u)
     {
       port->listener = NULL;
       port->listener_mask = 0u;
@@ -1763,7 +1749,7 @@ os_result os_usb_serial_set_listener(os_usb_serial ser,
   else
     {
       port->listener = listener;
-      port->listener_mask = mask;
+      port->listener_mask = event_mask;
     }
 
   while (port->callback_running > 0u)

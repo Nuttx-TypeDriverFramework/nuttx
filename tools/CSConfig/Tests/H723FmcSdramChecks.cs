@@ -337,9 +337,9 @@ static void TestRealIcsBoardAndDerivedBoardB(string repoRoot, string nuttxRoot)
     var profile = BoardTreeLoader.Load(boardManifest, socManifest);
     profile.Validate();
 
-    var sdram0 = profile.MainPlatform.Devices.OfType<Stm32H7FmcSdramNode>().Single(d => d.Name == "sdram0");
-    Assert(sdram0.ReadPipeDelay == 1, $"ics-stm32h723zg sdram0 ReadPipeDelay must be 1 for 100 MHz margin, got {sdram0.ReadPipeDelay}.");
-    Assert(sdram0.AllowExecute, "ics-stm32h723zg sdram0 must enable allowExecute=true for Path B NativeAOT.");
+    dynamic sdram0 = profile.MainPlatform.Devices.Single(d => d.Name == "sdram0");
+    Assert((int)sdram0.ReadPipeDelay == 1, $"ics-stm32h723zg sdram0 ReadPipeDelay must be 1 for 100 MHz margin, got {sdram0.ReadPipeDelay}.");
+    Assert((bool)sdram0.AllowExecute, "ics-stm32h723zg sdram0 must enable allowExecute=true for Path B NativeAOT.");
     var sdram0Win = profile.MainPlatform.MemoryWindows.Single(w => w.Name == "FMC_SDRAM1");
     Assert(sdram0Win.Access == MemoryAccess.ReadWriteExecute && sdram0Win.Size == 32UL * 1024UL * 1024UL,
         "ics-stm32h723zg main board FMC_SDRAM1 must be 32 MB ReadWriteExecute.");
@@ -347,7 +347,7 @@ static void TestRealIcsBoardAndDerivedBoardB(string repoRoot, string nuttxRoot)
         "ics-stm32h723zg main board must not include DNP FMC_SDRAM2 memory window.");
 
     var boardB = profile.DerivedBoards.Single(d => d.Platform.BoardName == "ics-stm32h723zg-b");
-    Assert(!boardB.Platform.Devices.Any(d => d is Stm32H7FmcSdramNode),
+    Assert(!boardB.Platform.Devices.Any(d => d.Driver.Compatible == "st,stm32h7-fmc-sdram"),
         "derived board_b must not declare sdram0.");
     Assert(!boardB.Platform.MemoryWindows.Any(w => w.Name == "FMC_SDRAM1" || w.Name == "FMC_SDRAM2"),
         "derived board_b must not contain FMC_SDRAM1 or FMC_SDRAM2 in its MemoryWindows.");
@@ -364,8 +364,8 @@ static void TestRealIcsBoardAndDerivedBoardB(string repoRoot, string nuttxRoot)
     Assert(!bWins.Contains("FMC_SDRAM1") && !bWins.Contains("OCTOSPI1"),
         "board_b.dtb /memory-windows must exclude both FMC_SDRAM1 and OCTOSPI1.");
 
-    string baseDefconfig = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs", "nsh", "defconfig");
-    var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, defconfig: baseDefconfig);
+    string baseBaseline = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs", "nsh.csconfig");
+    var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, baseline: baseBaseline);
     Assert(cfg.Find("STM32H7_FMC_SDRAM").Value == "y", "ics-stm32h723zg:nsh must derive STM32H7_FMC_SDRAM=y.");
 }
 

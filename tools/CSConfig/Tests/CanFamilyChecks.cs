@@ -18,7 +18,7 @@ string nuttxRoot = args.Length > 0
 string repoRoot = Path.GetFullPath(Path.Combine(nuttxRoot, ".."));
 string boardManifest = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "module.json");
 string socManifest = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "module.json");
-string baseDefconfig = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs", "nsh", "defconfig");
+string baseBaseline = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs", "nsh.csconfig");
 var h723 = STM32H723ZGT6.Chip;
 
 // 1. Positive: Real ICS V1.3 board (dual can0/can1 @ 80 MHz PLL2Q, 500k/5M FD+BRS, shared 10 KB Message RAM)
@@ -107,7 +107,7 @@ var h723 = STM32H723ZGT6.Chip;
         foreach (string macro in new[] { "OS_ALIAS_CAN0", "OS_ALIAS_CAN1" })
             Check(devH.Contains(macro, StringComparison.Ordinal), $"devices.h missing {macro}.");
 
-        var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, defconfig: baseDefconfig);
+        var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, baseline: baseBaseline);
         Check(cfg.Find("OS_CAN").Value == "y" && !cfg.Find("OS_CAN").Editable &&
               cfg.Find("STM32H7_FDCAN").Value == "y" && !cfg.Find("STM32H7_FDCAN").Editable &&
               cfg.Find("TESTING_TYPED_CAN_TEST").Value == "y",
@@ -321,7 +321,7 @@ var h723 = STM32H723ZGT6.Chip;
         mainSourceFile: "devicetree/board.cs");
     prof.Validate();
 
-    var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", prof, defconfig: baseDefconfig);
+    var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", prof, baseline: baseBaseline);
     Check(cfg.Find("OS_CAN").Value == "y" && !cfg.Find("OS_CAN").Editable &&
           cfg.Find("STM32H7_FDCAN").Value == "y" && !cfg.Find("STM32H7_FDCAN").Editable,
         "Reserved CAN via AlsoSupport must derive read-only OS_CAN=y and STM32H7_FDCAN=y.");

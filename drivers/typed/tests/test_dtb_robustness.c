@@ -777,9 +777,11 @@ static const os_family_entry g_test_families[] =
     .family_config_align = _Alignof(os_uart_family_config_t),
     .family_fields = g_uart_fam_fields,
     .family_field_count = 7u,
+    .flags = OS_FAMILY_FLAG_SESSION_PARKED,
     .dev_pool = (uint8_t *)g_test_uart_devs,
     .dev_stride = sizeof(os_uart_dev),
-    .dev_capacity = 2u
+    .dev_capacity = 2u,
+    .reset = os_uart_family_reset
   },
   {
     .family = OS_FAMILY_BLOCK,
@@ -787,9 +789,11 @@ static const os_family_entry g_test_families[] =
     .family_config_align = _Alignof(os_block_family_config_t),
     .family_fields = g_block_fam_fields,
     .family_field_count = 5u,
+    .flags = OS_FAMILY_FLAG_SESSION_PARKED,
     .dev_pool = (uint8_t *)g_test_block_devs,
     .dev_stride = sizeof(os_block_dev),
-    .dev_capacity = 2u
+    .dev_capacity = 2u,
+    .reset = os_block_family_reset
   },
   {
     .family = OS_FAMILY_SPI,
@@ -797,9 +801,11 @@ static const os_family_entry g_test_families[] =
     .family_config_align = 1u,
     .family_fields = NULL,
     .family_field_count = 0u,
+    .flags = OS_FAMILY_FLAG_SESSION_PARKED,
     .dev_pool = NULL,
     .dev_stride = 0u,
-    .dev_capacity = 0u
+    .dev_capacity = 0u,
+    .reset = NULL
   },
   {
     .family = OS_FAMILY_MTD,
@@ -807,9 +813,11 @@ static const os_family_entry g_test_families[] =
     .family_config_align = 1u,
     .family_fields = NULL,
     .family_field_count = 0u,
+    .flags = 0u,
     .dev_pool = NULL,
     .dev_stride = 0u,
-    .dev_capacity = 0u
+    .dev_capacity = 0u,
+    .reset = NULL
   }
 };
 

@@ -15,6 +15,7 @@
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/usb_net.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -38,11 +39,11 @@ typedef struct os_usb_net_family_config_t
 {
   const char  *netif_prefix;     /* 1..10 ASCII letters [A-Za-z], e.g. "usb" */
   os_dtb_bytes mac;              /* CBytes (MaxBytes=6), locally administered unicast */
-  uint8_t     *ntb_rx_buf;       /* CRefStorage: _Alignas(32), >= AlignUp(ntb_out_max_bytes, max_mps) */
+  uint8_t     *ntb_rx_buf;       /* CRefStorage: cache-line-aligned, >= AlignUp(ntb_out_max_bytes, max_mps) */
   uint32_t     ntb_rx_bytes;
-  uint8_t     *ntb_tx_buf;       /* CRefStorage: _Alignas(32), >= AlignUp(ntb_in_max_bytes, max_mps) */
+  uint8_t     *ntb_tx_buf;       /* CRefStorage: cache-line-aligned, >= AlignUp(ntb_in_max_bytes, max_mps) */
   uint32_t     ntb_tx_bytes;
-  uint8_t     *notify_buf;       /* CRefStorage: _Alignas(32), >= 32B for Interrupt IN notifications */
+  uint8_t     *notify_buf;       /* CRefStorage: cache-line-aligned, >= cache_line for Interrupt IN notifications */
   uint32_t     notify_buf_bytes;
   uint32_t     ntb_in_max_bytes;
   uint32_t     ntb_out_max_bytes;
@@ -89,7 +90,6 @@ struct os_usb_net_port
   uint16_t                    packet_filter;
   uint32_t                    active_ntb_in_max;
 
-  char                        netif_name[16];
   uint8_t                     mac[6];
 
   /* Bulk TX state */
@@ -130,8 +130,15 @@ struct os_usb_net_port
   uint32_t                    listener_mask;
 
   os_netdev_bridge            bridge;
-  _Alignas(uintptr_t) uintptr_t sync_storage[48];
+  _Alignas(uint64_t) uint64_t sync_storage[24];
 };
+
+_Static_assert(sizeof(((struct os_usb_net_port *)0)->sync_storage) ==
+                 24u * sizeof(uint64_t),
+               "os_usb_net_port.sync_storage must be 192 bytes");
+_Static_assert((offsetof(struct os_usb_net_port, sync_storage) %
+                 _Alignof(uint64_t)) == 0u,
+               "os_usb_net_port.sync_storage must be 8-byte aligned");
 
 typedef struct os_usb_net_instance
 {

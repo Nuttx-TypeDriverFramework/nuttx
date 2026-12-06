@@ -70,7 +70,8 @@ os_result os_usb_dev_disconnect(os_usb_dev dev);
 
 /* Override USB serial string descriptor while disconnected (otherwise OS_BUSY).
  * Pass NULL to restore the DTB DefaultSerial. Printable ASCII (0x20..0x7E),
- * 1..32 bytes; invalid characters or length return OS_INVALID_ARGUMENT.
+ * 1..CONFIG_OS_USB_DEV_MAX_SERIAL_LEN bytes; invalid characters or length
+ * return OS_INVALID_ARGUMENT.
  */
 os_result os_usb_dev_set_serial_string(os_usb_dev dev,
                                        const char *ascii_serial);

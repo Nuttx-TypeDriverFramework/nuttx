@@ -65,6 +65,33 @@ static inline bool os_handle_unpack(uint32_t raw,
   return true;
 }
 
+static inline os_result os_typed_norm_res(os_result res, uint8_t domain)
+{
+  if (res.code != OS_OK && res.domain == 0u)
+    {
+      res.domain = domain;
+    }
+
+  return res;
+}
+
+static inline uint32_t os_typed_sat_add_u32(uint32_t a, uint32_t b)
+{
+  return (b > UINT32_MAX - a) ? UINT32_MAX : (a + b);
+}
+
+bool os_typed_irqs_disabled(void);
+void *os_typed_malloc(size_t size);
+void *os_typed_zalloc(size_t size);
+void os_typed_free(void *ptr);
+uint32_t os_typed_dma_align_bytes(void);
+void os_typed_sem_post_n(sem_t *sem, uint32_t count);
+bool os_typed_ascii_ieq(const char *a, const char *b);
+uint32_t os_typed_crc32_ieee_update(uint32_t crc,
+                                    const uint8_t *data,
+                                    size_t len);
+uint32_t os_typed_crc32_ieee(const uint8_t *data, size_t len);
+
 void os_platform_set_console_boot_clock_hold(bool enable);
 void os_platform_release_console_boot_clock(void);
 void os_platform_reset(void);

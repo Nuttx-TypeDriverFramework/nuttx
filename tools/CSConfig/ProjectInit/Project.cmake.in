@@ -1,42 +1,16 @@
 cmake_minimum_required(VERSION 3.20)
-project(NuttxConfiguration LANGUAGES NONE)
+project(NuttxFirmware LANGUAGES NONE)
 
-if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
-  message(FATAL_ERROR "Choose a separate build directory using cmake -S . -B build")
+set(_csconfig_reg "${CSCONFIG_REGISTRY_ROOT}")
+if(NOT _csconfig_reg AND NOT "$ENV{CSCONFIG_REGISTRY_ROOT}" STREQUAL "")
+  set(_csconfig_reg "$ENV{CSCONFIG_REGISTRY_ROOT}")
+elseif(NOT _csconfig_reg AND WIN32 AND NOT "$ENV{LOCALAPPDATA}" STREQUAL "")
+  set(_csconfig_reg "$ENV{LOCALAPPDATA}/NuttX/cmake-packages")
+elseif(NOT _csconfig_reg AND NOT "$ENV{XDG_DATA_HOME}" STREQUAL "")
+  set(_csconfig_reg "$ENV{XDG_DATA_HOME}/nuttx/cmake-packages")
+elseif(NOT _csconfig_reg)
+  set(_csconfig_reg "$ENV{HOME}/.local/share/nuttx/cmake-packages")
 endif()
-set(_selection "${CMAKE_CURRENT_SOURCE_DIR}/csconfig-project.json")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_selection}")
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
-
-# Locate the selected kernel before its ProjectInit resolver is available.
-execute_process(COMMAND "${Python3_EXECUTABLE}" -B -c [=[
-import json, os, sqlite3, sys
-from pathlib import Path
-env = os.environ
-if env.get("CSCONFIG_REGISTRY_ROOT"):
-    root = Path(env["CSCONFIG_REGISTRY_ROOT"]).expanduser()
-elif os.name == "nt" and env.get("LOCALAPPDATA"):
-    root = Path(env["LOCALAPPDATA"]) / "NuttX/cmake-packages"
-else:
-    root = Path(env.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "nuttx/cmake-packages"
-kernel = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8-sig"))["kernel"]
-if not isinstance(kernel, dict) or set(kernel) != {"id", "version"}:
-    sys.exit("Expected a publisher kernel id and version")
-database = root / "csconfig-packages.sqlite3"
-if not database.is_file():
-    sys.exit(f"Unregistered kernel package {kernel['id']}@{kernel['version']} (registry {root})")
-with sqlite3.connect(database) as db:
-    entry = db.execute("SELECT path FROM packages WHERE kind='kernel' AND id=? AND version=?",
-                       (kernel["id"], kernel["version"])).fetchone()
-if not entry:
-    sys.exit(f"Unregistered kernel package {kernel['id']}@{kernel['version']}")
-sys.stdout.buffer.write(entry[0].encode("utf-8"))
-]=] "${_selection}" OUTPUT_VARIABLE NUTTX_BASE ENCODING UTF-8 COMMAND_ERROR_IS_FATAL ANY)
-file(TO_CMAKE_PATH "${NUTTX_BASE}" NUTTX_BASE)
-set(CSCONFIG_PROJECT_INPUTS "${CMAKE_CURRENT_BINARY_DIR}/csconfig-inputs.json")
-execute_process(
-  COMMAND "${Python3_EXECUTABLE}" -B "${NUTTX_BASE}/tools/CSConfig/ProjectInit/project.py"
-          resolve "${CMAKE_CURRENT_SOURCE_DIR}" --output "${CSCONFIG_PROJECT_INPUTS}"
-          --bootstrap-nuttx "${NUTTX_BASE}"
-  ENCODING UTF-8 COMMAND_ERROR_IS_FATAL ANY)
-include("${NUTTX_BASE}/tools/CSConfig/workspace.cmake")
+file(TO_CMAKE_PATH "${_csconfig_reg}" _csconfig_reg)
+include("${_csconfig_reg}/csconfig-bootstrap.cmake")
+csconfig_project()

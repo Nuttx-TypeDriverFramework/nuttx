@@ -14,7 +14,7 @@ namespace CSConfig.NuttX;
 
 public sealed record PackageVersion(string Id, string Version);
 
-public sealed record SelectedProject(string BoardModule, string BoardConfig, PackageVersion[] Packages);
+public sealed record SelectedProject(string BoardId, string Profile, PackageVersion[] Packages);
 
 public sealed record ConfigRequirement(string Symbol, bool DefaultValue, bool Required, string[] Sources)
 {
@@ -759,6 +759,10 @@ internal sealed class NuttXPlatform : IPlatform
         try
         {
             Chip.CompileBoardDevices(this, localCtx);
+            foreach (var pkg in NuttXFamilyRegistry.All)
+            {
+                pkg.ValidateBoard(this, localCtx);
+            }
         }
         catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
         {
@@ -2105,7 +2109,6 @@ public sealed class HardwareProfile
         AppendText(sha, BoardHeaderFile ?? "");
         AppendText(sha, MainBoard.Firmware.Dtb.Address.ToString("X", CultureInfo.InvariantCulture));
         AppendText(sha, MainBoard.Firmware.Dtb.Size.ToString("X", CultureInfo.InvariantCulture));
-        AppendText(sha, MainBoard.Firmware.Baseline ?? "");
 
         byte[] firmwareFp = FirmwareFingerprintEmitter.ComputeBytes(this);
         byte[] mainDtb = NuttXDtbEmitter.EmitDtb(MainPlatform, firmwareFp);
@@ -2541,16 +2544,75 @@ public static class BoardProfiles
         string boardConfig,
         HardwareProfile? hardware = null,
         ConfigModule[]? selected = null,
-        string? defconfig = null) =>
-        LoadBoard(sourceRoot, boardConfig, selected, defconfig, hardware, extraModuleRoots: null);
+        string? baseline = null) =>
+        LoadBoard(sourceRoot, boardConfig, selected, baseline, hardware, extraModuleRoots: null);
 
     internal static ConvertedConfig LoadBoard(
         string sourceRoot,
         string boardConfig,
         ConfigModule[]? selected,
-        string? defconfig,
+        string? baselinePath,
         HardwareProfile? profile,
         IEnumerable<(string LogicalPrefix, string DirectoryPath)>? extraModuleRoots = null)
+    {
+        if (profile != null)
+        {
+            LoadedBaseline? loadedBaseline = null;
+            if (baselinePath != null)
+            {
+                ConvertedConfig.ValidateUserFilePath(baselinePath);
+                loadedBaseline = NuttXConfigExporter.Instance.ReadBaseline(baselinePath, normalizeHostBaseline: true);
+            }
+            return LoadBoardCore(sourceRoot, boardConfig, selected, profile, extraModuleRoots, loadedBaseline);
+        }
+
+        // sim configs share the same compiled architecture and board declarations.
+        string[] parts = boardConfig.Split(':');
+        if (parts.Length != 2 || parts[0] != "sim" || parts[1].Length == 0 ||
+            !parts[1].All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+            throw new ArgumentException($"Unsupported board configuration '{boardConfig}'. Select a board with a device-tree author or sim:<config>.");
+        string path = baselinePath ?? Path.Combine(sourceRoot, "boards", "sim", "sim", "sim", "configs", parts[1], "defconfig");
+        if (!File.Exists(path)) throw new FileNotFoundException($"No defconfig for {boardConfig}: {path}");
+
+        var simBaseline = NuttXConfigExporter.Instance.ReadBaseline(path, normalizeHostBaseline: false);
+        return LoadBoardCore(sourceRoot, boardConfig, selected, profile: null, extraModuleRoots, simBaseline);
+    }
+
+    internal static ConvertedConfig LoadBoardWithInMemoryBaseline(
+        string sourceRoot,
+        string boardConfig,
+        ConfigModule[]? selected,
+        HardwareProfile? profile,
+        IEnumerable<(string LogicalPrefix, string DirectoryPath)>? extraModuleRoots,
+        IReadOnlyDictionary<string, System.Text.Json.JsonElement>? baselineValues,
+        IReadOnlyDictionary<string, string>? baselineChoices)
+    {
+        var values = new Dictionary<string, System.Text.Json.JsonElement>(StringComparer.Ordinal);
+        if (baselineValues != null)
+        {
+            foreach (var (k, v) in baselineValues)
+                values[k] = v;
+        }
+        if (profile != null)
+            NuttXConfigExporter.NormalizeHostBaselineJson(values);
+
+        var loaded = new LoadedBaseline(
+            Values: null,
+            RawSettings: null,
+            Choices: baselineChoices,
+            JsonValues: values,
+            ValuesAreDecoded: true,
+            EnforceHardwareLocks: profile != null);
+        return LoadBoardCore(sourceRoot, boardConfig, selected, profile, extraModuleRoots, loaded);
+    }
+
+    private static ConvertedConfig LoadBoardCore(
+        string sourceRoot,
+        string boardConfig,
+        ConfigModule[]? selected,
+        HardwareProfile? profile,
+        IEnumerable<(string LogicalPrefix, string DirectoryPath)>? extraModuleRoots,
+        LoadedBaseline? loadedBaseline)
     {
         var mountPrefixes = new Dictionary<ConfigMount, string>
         {
@@ -2574,25 +2636,20 @@ public static class BoardProfiles
             var promptlessDrivers = NuttXSidecarProvider.DiscoverPromptlessDriverSymbols(scanRepoRoot, extraModuleRoots);
             var facts = NuttXHardwareLoader.CreateFacts(profile, promptlessDrivers);
 
-            IReadOnlyDictionary<string, string>? baselineSettings = null;
-            IReadOnlyDictionary<string, string>? baselineRawSettings = null;
-            if (defconfig != null)
-            {
-                baselineSettings = NuttXConfigExporter.Instance.ReadBaseline(
-                    defconfig, normalizeHostBaseline: true, out baselineRawSettings);
-            }
-
             if (selected != null)
             {
                 return ConvertedConfig.Load(new SidecarLoadOptions
                 {
                     EntrySource = "nuttx/CSConfig.cs",
                     PrecompiledModules = selected,
-                    BaselineSettings = baselineSettings,
-                    BaselineRawSettings = baselineRawSettings,
+                    BaselineSettings = loadedBaseline?.Values,
+                    BaselineRawSettings = loadedBaseline?.RawSettings,
+                    BaselineJsonValues = loadedBaseline?.JsonValues,
+                    BaselineChoices = loadedBaseline?.Choices,
+                    BaselineValuesAreDecoded = loadedBaseline?.ValuesAreDecoded ?? false,
+                    EnforceHardwareLocksOnBaseline = loadedBaseline?.EnforceHardwareLocks ?? false,
                     ProfileIdentity = boardIdentity,
-                    UserProfileName = boardConfig,
-                    CaptureDefaultsAsBaselineIfEmpty = defconfig == null,
+                    CaptureDefaultsAsBaselineIfEmpty = loadedBaseline == null,
                     HardwareFacts = facts,
                     SymbolFormat = NuttXSymbolFormat.Instance,
                     OriginResolver = NuttXSourceOriginMapper.Instance,
@@ -2612,11 +2669,14 @@ public static class BoardProfiles
                 EntrySource = "nuttx/CSConfig.cs",
                 Roots = NuttXSidecarProvider.CreateRepoRoots(repoRoot),
                 ExternalSymbolsPath = NuttXSidecarProvider.GetExternalSymbolsPath(repoRoot),
-                BaselineSettings = baselineSettings,
-                BaselineRawSettings = baselineRawSettings,
+                BaselineSettings = loadedBaseline?.Values,
+                BaselineRawSettings = loadedBaseline?.RawSettings,
+                BaselineJsonValues = loadedBaseline?.JsonValues,
+                BaselineChoices = loadedBaseline?.Choices,
+                BaselineValuesAreDecoded = loadedBaseline?.ValuesAreDecoded ?? false,
+                EnforceHardwareLocksOnBaseline = loadedBaseline?.EnforceHardwareLocks ?? false,
                 ProfileIdentity = boardIdentity,
-                UserProfileName = boardConfig,
-                CaptureDefaultsAsBaselineIfEmpty = defconfig == null,
+                CaptureDefaultsAsBaselineIfEmpty = loadedBaseline == null,
                 HardwareFacts = facts,
                 SymbolFormat = NuttXSymbolFormat.Instance,
                 OriginResolver = NuttXSourceOriginMapper.Instance,
@@ -2632,15 +2692,11 @@ public static class BoardProfiles
             });
         }
 
-        // sim configs share the same compiled architecture and board declarations.
         string[] parts = boardConfig.Split(':');
         if (parts.Length != 2 || parts[0] != "sim" || parts[1].Length == 0 ||
             !parts[1].All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
             throw new ArgumentException($"Unsupported board configuration '{boardConfig}'. Select a board with a device-tree author or sim:<config>.");
-        string path = defconfig ?? Path.Combine(sourceRoot, "boards", "sim", "sim", "sim", "configs", parts[1], "defconfig");
-        if (!File.Exists(path)) throw new FileNotFoundException($"No defconfig for {boardConfig}: {path}");
 
-        var simBaseline = NuttXConfigExporter.Instance.ReadBaseline(path, normalizeHostBaseline: false, out var simRaw);
         string simIdentity = "sim/" + parts[1];
         void ValidateSimInvariants(Func<string, string> readSymbol)
         {
@@ -2655,10 +2711,13 @@ public static class BoardProfiles
             {
                 EntrySource = "nuttx/CSConfig.cs",
                 PrecompiledModules = selected,
-                BaselineSettings = simBaseline,
-                BaselineRawSettings = simRaw,
+                BaselineSettings = loadedBaseline?.Values,
+                BaselineRawSettings = loadedBaseline?.RawSettings,
+                BaselineJsonValues = loadedBaseline?.JsonValues,
+                BaselineChoices = loadedBaseline?.Choices,
+                BaselineValuesAreDecoded = loadedBaseline?.ValuesAreDecoded ?? false,
+                EnforceHardwareLocksOnBaseline = false,
                 ProfileIdentity = simIdentity,
-                UserProfileName = boardConfig,
                 SymbolFormat = NuttXSymbolFormat.Instance,
                 OriginResolver = NuttXSourceOriginMapper.Instance,
                 MountPrefixes = mountPrefixes,
@@ -2674,10 +2733,13 @@ public static class BoardProfiles
             EntrySource = "nuttx/CSConfig.cs",
             Roots = NuttXSidecarProvider.CreateRepoRoots(simRepoRoot),
             ExternalSymbolsPath = NuttXSidecarProvider.GetExternalSymbolsPath(simRepoRoot),
-            BaselineSettings = simBaseline,
-            BaselineRawSettings = simRaw,
+            BaselineSettings = loadedBaseline?.Values,
+            BaselineRawSettings = loadedBaseline?.RawSettings,
+            BaselineJsonValues = loadedBaseline?.JsonValues,
+            BaselineChoices = loadedBaseline?.Choices,
+            BaselineValuesAreDecoded = loadedBaseline?.ValuesAreDecoded ?? false,
+            EnforceHardwareLocksOnBaseline = false,
             ProfileIdentity = simIdentity,
-            UserProfileName = boardConfig,
             SymbolFormat = NuttXSymbolFormat.Instance,
             OriginResolver = NuttXSourceOriginMapper.Instance,
             MountPrefixes = mountPrefixes,

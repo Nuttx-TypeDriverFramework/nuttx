@@ -1,3 +1,4 @@
+using System.Text.Json;
 using CSConfig.Runtime;
 
 namespace CSConfig.Config;
@@ -16,6 +17,14 @@ public interface ISourceOriginResolver
     int OriginalLine(string logicalSource, int generatedLine);
 }
 
+public sealed record LoadedBaseline(
+    IReadOnlyDictionary<string, string>? Values = null,
+    IReadOnlyDictionary<string, string>? RawSettings = null,
+    IReadOnlyDictionary<string, string>? Choices = null,
+    IReadOnlyDictionary<string, JsonElement>? JsonValues = null,
+    bool ValuesAreDecoded = false,
+    bool EnforceHardwareLocks = false);
+
 public sealed record SidecarLoadOptions
 {
     public required string EntrySource { get; init; }
@@ -25,8 +34,11 @@ public sealed record SidecarLoadOptions
 
     public IReadOnlyDictionary<string, string>? BaselineSettings { get; init; }
     public IReadOnlyDictionary<string, string>? BaselineRawSettings { get; init; }
+    public IReadOnlyDictionary<string, JsonElement>? BaselineJsonValues { get; init; }
+    public IReadOnlyDictionary<string, string>? BaselineChoices { get; init; }
+    public bool BaselineValuesAreDecoded { get; init; }
+    public bool EnforceHardwareLocksOnBaseline { get; init; }
     public string? ProfileIdentity { get; init; }
-    public string? UserProfileName { get; init; }
     public bool CaptureDefaultsAsBaselineIfEmpty { get; init; }
 
     public IHardwareFacts? HardwareFacts { get; init; }

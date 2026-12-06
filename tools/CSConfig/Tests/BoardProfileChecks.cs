@@ -15,7 +15,7 @@ string repoRoot = Path.GetFullPath(Path.Combine(nuttxRoot, ".."));
 string boardManifest = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "module.json");
 string socManifest = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "module.json");
 string boardRoot = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs");
-string baseDefconfig = Path.Combine(boardRoot, "nsh", "defconfig");
+string baseBaseline = Path.Combine(boardRoot, "nsh.csconfig");
 
 var sim = BoardProfiles.LoadBoard(nuttxRoot, "sim:nsh");
 Check(sim.Find("ARCH_BOARD").Value == "sim" && sim.Find("BASE_DEFCONFIG").Value == "sim/nsh" &&
@@ -86,10 +86,30 @@ foreach (string neutralDir in new[]
           summary.AlsoSupportedDrivers.Count == 2,
         "HardwareViewSummary must reflect v2 BoardDefinition devices (30 devices incl. SDRAM, UART, SDMMC, USB, GPIO, I2C, TIM/PWM, ADC/ADC_STREAM, dual FDCAN), aliases, derived board B, and AlsoSupport");
 
-    var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, defconfig: baseDefconfig);
+    var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, baseline: baseBaseline);
     var realDiags = cfg.Diagnostics.Where(d => !d.Contains("optional C# module mount ", StringComparison.Ordinal)).ToArray();
     Check(realDiags.Length == 0,
-        $"Expected zero warnings/conflicts loading ics-stm32h723zg:nsh defconfig, got: {string.Join("; ", realDiags)}");
+        $"Expected zero warnings/conflicts loading ics-stm32h723zg:nsh baseline, got: {string.Join("; ", realDiags)}");
+
+    // Self-developed hardware boards reject legacy text defconfig and hardware-locked baseline overrides
+    string legacyDefconfigPath = Path.Combine(Path.GetTempPath(), $"csconfig-legacy-{Guid.NewGuid():N}.defconfig");
+    string badHwBaselinePath = Path.Combine(Path.GetTempPath(), $"csconfig-badhw-{Guid.NewGuid():N}.csconfig");
+    try
+    {
+        File.WriteAllText(legacyDefconfigPath, "CONFIG_EXPERIMENTAL=y\n");
+        ExpectInvalidData(() => BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, baseline: legacyDefconfigPath), ".csconfig");
+        File.WriteAllText(badHwBaselinePath, """{"kind":"baseline","values":{"CONFIG_ARCH_ARM":true}}""");
+        ExpectInvalidData(() => BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, baseline: badHwBaselinePath), "hardware-locked");
+        File.WriteAllText(badHwBaselinePath, """{"kind":"baseline","values":{"CONFIG_OS_UART":true}}""");
+        ExpectInvalidData(() => BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, baseline: badHwBaselinePath), "hardware-locked");
+        File.WriteAllText(badHwBaselinePath, """{"kind":"baseline","values":{"CONFIG_ARCH_RISCV":true}}""");
+        ExpectInvalidData(() => BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, baseline: badHwBaselinePath), "hardware-locked");
+    }
+    finally
+    {
+        if (File.Exists(legacyDefconfigPath)) File.Delete(legacyDefconfigPath);
+        if (File.Exists(badHwBaselinePath)) File.Delete(badHwBaselinePath);
+    }
     Check(cfg.Find("OS_UART").Value == "y" &&
           cfg.Find("STM32H7_UART").Value == "y" &&
           cfg.Find("OS_BLOCK").Value == "y" &&
@@ -499,8 +519,23 @@ foreach (string neutralDir in new[]
         Directory.CreateDirectory(Path.GetDirectoryName(miniDefconfig)!);
         File.WriteAllText(miniDefconfig, "CONFIG_MINI_ENABLED=y\n");
         string miniWsDir = Path.Combine(miniRepo.FullName, "ws");
-        host.Workspace.Configure(new CSConfig.Hosting.WorkspaceConfigureOptions(
-            miniWsDir, miniRepo.FullName, "sim:nsh", miniDefconfig, null, null, ResetOnProfileChange: true));
+        Directory.CreateDirectory(miniWsDir);
+        string miniInputs = Path.Combine(miniWsDir, "csconfig-inputs.json");
+        var miniInputsJson = new System.Text.Json.Nodes.JsonObject
+        {
+            ["nuttxRoot"] = miniNuttx,
+            ["appsRoot"] = Path.Combine(miniRepo.FullName, "apps"),
+            ["board"] = new System.Text.Json.Nodes.JsonObject
+            {
+                ["id"] = "sim",
+                ["profile"] = "nsh",
+                ["baseline"] = miniDefconfig,
+                ["module"] = null
+            },
+            ["modules"] = new System.Text.Json.Nodes.JsonArray()
+        };
+        File.WriteAllText(miniInputs, miniInputsJson.ToJsonString());
+        host.Workspace.ConfigureSelected(miniWsDir, miniInputs, resetOnProfileChange: true);
 
         File.WriteAllText(appSidecar, """
             using CSConfig.Runtime;

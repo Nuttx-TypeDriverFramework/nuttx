@@ -606,14 +606,16 @@ static const os_driver_entry g_drivers[] =
 static const os_family_entry g_families[] =
 {
   {
-    OS_FAMILY_MTD,
-    sizeof(os_mtd_family_config_t),
-    _Alignof(os_mtd_family_config_t),
-    g_mtd_fam_fields,
-    1u,
-    (uint8_t *)g_mtd_devs,
-    sizeof(os_mtd_dev),
-    2u
+    .family = OS_FAMILY_MTD,
+    .family_config_size = sizeof(os_mtd_family_config_t),
+    .family_config_align = _Alignof(os_mtd_family_config_t),
+    .family_fields = g_mtd_fam_fields,
+    .family_field_count = 1u,
+    .flags = 0u,
+    .dev_pool = (uint8_t *)g_mtd_devs,
+    .dev_stride = sizeof(os_mtd_dev),
+    .dev_capacity = 2u,
+    .reset = os_mtd_family_reset
   }
 };
 

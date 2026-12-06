@@ -37,13 +37,11 @@ public sealed class NuttXHardwareLoader : IHardwareLoader
         SelectedProject? selectedProject = null;
         if (request.Project is { } proj)
         {
-            var packages = proj.Modules
-                .Append(proj.Kernel)
-                .Append(proj.Apps)
+            var packages = proj.AllPackages()
                 .Select(p => new PackageVersion(p.Id, p.Version))
                 .OrderBy(p => p.Id, StringComparer.Ordinal)
                 .ToArray();
-            selectedProject = new SelectedProject(proj.Board.Module, $"{proj.Board.Name}:{request.ConfigName}", packages);
+            selectedProject = new SelectedProject(proj.Board.Id, proj.Board.Profile, packages);
         }
 
         var profile = BoardTreeLoader.Load(

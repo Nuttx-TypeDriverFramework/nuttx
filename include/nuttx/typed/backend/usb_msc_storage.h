@@ -11,6 +11,7 @@
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/usb_msc.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -29,9 +30,9 @@ typedef struct os_usb_msc_family_config_t
   const char *vendor_str;   /* 8B ASCII Inquiry Vendor */
   const char *product_str;  /* 16B ASCII Inquiry Product */
   const char *revision_str; /* 4B ASCII Inquiry Revision */
-  uint8_t    *io_buf;       /* CRefStorage: _Alignas(32), N * 512 (default 4096B) */
+  uint8_t    *io_buf;       /* CRefStorage: cache-line-aligned, N * 512 (default 4096B) */
   uint32_t    io_buf_bytes;
-  uint8_t    *cbw_csw_buf;  /* CRefStorage: _Alignas(32), >= max(hs_mps, 64) */
+  uint8_t    *cbw_csw_buf;  /* CRefStorage: cache-line-aligned, >= max(hs_mps, 64) */
   uint32_t    cbw_csw_bytes;
   uint16_t    fs_mps;
   uint16_t    hs_mps;
@@ -66,10 +67,7 @@ struct os_usb_msc_port
   bool                        ua_pending;
   bool                        prevent_removal;
   bool                        media_removed_pending;
-  bool                        block_watched;
-  bool                        block_watch_is_alias;
-  bool                        block_watch_optional;
-  char                        block_target_name[64];
+  const struct os_device_desc *block_watch_dev;
   uint64_t                    sector_count;
   uint32_t                    sector_bytes;
 
@@ -124,8 +122,15 @@ struct os_usb_msc_port
   os_usb_msc_listener        *listener;
   uint32_t                    listener_mask;
 
-  _Alignas(uintptr_t) uintptr_t sync_storage[96];
+  _Alignas(uint64_t) uint64_t sync_storage[48];
 };
+
+_Static_assert(sizeof(((struct os_usb_msc_port *)0)->sync_storage) ==
+                 48u * sizeof(uint64_t),
+               "os_usb_msc_port.sync_storage must be 384 bytes");
+_Static_assert((offsetof(struct os_usb_msc_port, sync_storage) %
+                 _Alignof(uint64_t)) == 0u,
+               "os_usb_msc_port.sync_storage must be 8-byte aligned");
 
 typedef struct os_usb_msc_instance
 {

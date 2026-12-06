@@ -87,7 +87,7 @@ typedef struct sdmmc_sync_priv
 _Static_assert(sizeof(sdmmc_sync_priv) <=
                sizeof(((struct os_sdmmc_slot *)0)->sync_storage),
                "os_sdmmc_slot.sync_storage too small for sdmmc_sync_priv");
-_Static_assert(_Alignof(sdmmc_sync_priv) <= _Alignof(uintptr_t),
+_Static_assert(_Alignof(sdmmc_sync_priv) <= _Alignof(uint64_t),
                "os_sdmmc_slot.sync_storage alignment mismatch");
 
 static inline sdmmc_sync_priv *sdmmc_slot_priv(os_sdmmc_slot *slot)
@@ -113,12 +113,7 @@ static inline os_result sdmmc_res_detail(uint16_t code, uint32_t detail)
 
 static inline os_result sdmmc_norm_res(os_result res)
 {
-  if (res.code != OS_OK && res.domain == 0u)
-    {
-      res.domain = OS_DOMAIN_STORAGE;
-    }
-
-  return res;
+  return os_typed_norm_res(res, OS_DOMAIN_STORAGE);
 }
 
 static inline uint32_t sdmmc_r1_current_state(uint32_t r1)

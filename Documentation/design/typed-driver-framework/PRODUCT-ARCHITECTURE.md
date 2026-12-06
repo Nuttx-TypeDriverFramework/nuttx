@@ -137,7 +137,7 @@ flowchart TB
 | 层 | 位置 | 允许依赖 | 禁止 |
 |---|---|---|---|
 | 应用 | `apps/`、客户应用 | `<nuttx/typed/*.h>`、`<generated/typed/devices.h>`、POSIX | 直接操作 HAL 或寄存器；对硬件外设使用 `ioctl` |
-| 板包 | `modules/<V>/boards/<b>/`（`devicetree/board.cs`、可选 `derived/*.cs`、`configs/` 与链接脚本；标准单板零手写 `.c`） | 芯片包、器件包公开模型 | 手写板级启动胶水 `.c` 或引用 `<arch/chip/...>`；会话数量；`ConfigName` 分支；Host 生成器；C 代码字符串；衍生板修改固件级声明或系统时钟方案 |
+| 板包 | `modules/<V>/boards/<b>/`（`module.json`、`devicetree/board.cs`、可选 `derived/*.cs`、`configs/<profile>.csconfig`、`native/include/board.h` 与链接脚本；纯声明式标准单板零 `CMakeLists.txt` 且零手写 `.c`） | 芯片包、器件包公开模型 | 手写板级启动胶水 `.c` 或引用 `<arch/chip/...>`；会话数量；`ConfigName` 分支；Host 生成器；C 代码字符串；衍生板修改固件级声明或系统时钟方案 |
 | 芯片包 | `modules/<V>/soc/<family>/` | 通用契约、族包；`<nuttx/typed/*.h>`、`<nuttx/typed/backend/*.h>`；原厂 HAL/LL/SPL；公共 `arch/` 原语 | 拼接 C 代码字符串；include 内核私有头；引用板包；在系列公共代码中写死某个型号 |
 | 片外器件包 | `modules/<V>/devices/<dev>/` | 通用契约、族包；公开头文件 | 引用任何芯片类型 |
 | 驱动框架 | `nuttx/include/nuttx/typed/`、`nuttx/drivers/typed/` | 上游内核基础原语 | 厂商类型；后台框架线程；重型异步请求队列；公开与后端契约中的裸 `void*` |

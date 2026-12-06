@@ -949,17 +949,28 @@ os_result sdmmc_ctrl_read(os_sdmmc_slot *slot,
   else
     {
 #if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
-      /* [D-6] Pure-DMA fallback: map 64B-aligned span in ctrl_scratch[512]
+      /* [D-6] Pure-DMA fallback: map cache-line-aligned span in ctrl_scratch[512]
        * so reachable WB SRAM hits zero-copy without consuming a bounce slot,
        * while passing exact protocol byte_len (8 / 64 / 512) to hardware DLEN.
        */
-      uint32_t dma_map_len = (byte_len + 63u) & ~63u;
+      uint32_t line = os_dma_cache_line_bytes();
+      uint32_t dma_map_len;
       uint16_t align = fcfg->dma.rx_align_bytes > 0u
                          ? fcfg->dma.rx_align_bytes
                          : 4u;
       os_dma_mapping map = OS_DMA_MAPPING_NONE;
       os_dma_mapping_info map_info;
       os_result comp_res;
+
+      if (line < 4u)
+        {
+          line = 4u;
+        }
+      dma_map_len = ((byte_len + line - 1u) / line) * line;
+      if (dma_map_len > sizeof(slot->ctrl_scratch))
+        {
+          dma_map_len = (uint32_t)sizeof(slot->ctrl_scratch);
+        }
 
       res = os_dma_prepare_rx(fcfg->dma.rx_master_id,
                               slot->ctrl_scratch,

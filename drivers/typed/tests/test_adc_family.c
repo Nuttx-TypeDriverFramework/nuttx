@@ -445,25 +445,6 @@ static os_result mock_stream_close(os_adc_stream_backend *b,
   return OS_RESULT_OK;
 }
 
-static void mock_stream_invalidate_ring(os_adc_stream_backend *b,
-                                        uint32_t start_sample,
-                                        uint32_t sample_count)
-{
-  mock_stream_hw *hw = OS_CONTAINER_OF(b, mock_stream_hw, base);
-  mock_invalidate_hook_fn hook;
-  irqstate_t flags = spin_lock_irqsave(&hw->lock);
-
-  hw->invalidate_calls++;
-  hw->invalidate_total_samples += sample_count;
-  hook = hw->invalidate_hook;
-  spin_unlock_irqrestore(&hw->lock, flags);
-
-  if (hook != NULL)
-    {
-      hook(hw, start_sample, sample_count);
-    }
-}
-
 static os_result mock_stream_get_calibrated(os_adc_stream_backend *b,
                                             bool *out_cal)
 {
@@ -491,7 +472,6 @@ static const os_adc_stream_backend_ops g_mock_stream_ops =
   .open            = mock_stream_open,
   .start           = mock_stream_start,
   .close           = mock_stream_close,
-  .invalidate_ring = mock_stream_invalidate_ring,
   .get_calibrated  = mock_stream_get_calibrated,
   .shutdown        = mock_stream_shutdown
 };
@@ -501,7 +481,6 @@ static const os_adc_stream_backend_ops g_mock_stream_ops_no_start =
   .open            = mock_stream_open,
   .start           = NULL,
   .close           = mock_stream_close,
-  .invalidate_ring = mock_stream_invalidate_ring,
   .get_calibrated  = mock_stream_get_calibrated,
   .shutdown        = mock_stream_shutdown
 };
@@ -590,24 +569,28 @@ static const os_driver_entry g_drv_entries[2] =
 static const os_family_entry g_fam_entries[2] =
 {
   {
-    OS_FAMILY_ADC,
-    0u,
-    1u,
-    NULL,
-    0u,
-    (uint8_t *)g_adc_devs,
-    sizeof(os_adc_dev),
-    MOCK_ADC_COUNT
+    .family = OS_FAMILY_ADC,
+    .family_config_size = 0u,
+    .family_config_align = 1u,
+    .family_fields = NULL,
+    .family_field_count = 0u,
+    .flags = 0u,
+    .dev_pool = (uint8_t *)g_adc_devs,
+    .dev_stride = sizeof(os_adc_dev),
+    .dev_capacity = MOCK_ADC_COUNT,
+    .reset = os_adc_family_reset
   },
   {
-    OS_FAMILY_ADC_STREAM,
-    0u,
-    1u,
-    NULL,
-    0u,
-    (uint8_t *)g_stream_devs,
-    sizeof(os_adc_stream_dev),
-    1u
+    .family = OS_FAMILY_ADC_STREAM,
+    .family_config_size = 0u,
+    .family_config_align = 1u,
+    .family_fields = NULL,
+    .family_field_count = 0u,
+    .flags = 0u,
+    .dev_pool = (uint8_t *)g_stream_devs,
+    .dev_stride = sizeof(os_adc_stream_dev),
+    .dev_capacity = 1u,
+    .reset = os_adc_stream_family_reset
   }
 };
 
@@ -624,6 +607,36 @@ static void destroy_mock_adc_sems(void)
           g_adc_hw[i].sems_init = false;
         }
     }
+}
+
+static void mock_adc_cache_inv(uintptr_t addr, size_t len)
+{
+  uintptr_t ring_base = (uintptr_t)g_stream_hw.ring;
+  uintptr_t ring_end  = ring_base + sizeof(g_stream_hw.ring);
+  mock_invalidate_hook_fn hook = NULL;
+  uint32_t start_sample = 0u;
+  uint32_t sample_count = (uint32_t)(len / sizeof(uint16_t));
+  irqstate_t flags;
+
+  if (addr >= ring_base && addr < ring_end)
+    {
+      start_sample = (uint32_t)((addr - ring_base) / sizeof(uint16_t));
+      flags = spin_lock_irqsave(&g_stream_hw.lock);
+      g_stream_hw.invalidate_calls++;
+      g_stream_hw.invalidate_total_samples += sample_count;
+      hook = g_stream_hw.invalidate_hook;
+      spin_unlock_irqrestore(&g_stream_hw.lock, flags);
+      if (hook != NULL)
+        {
+          hook(&g_stream_hw, start_sample, sample_count);
+        }
+    }
+}
+
+static void mock_adc_cache_clean_inv(uintptr_t addr, size_t len)
+{
+  (void)addr;
+  (void)len;
 }
 
 static int setup_mock_adc_platform(void)
@@ -862,6 +875,34 @@ static int setup_mock_adc_platform(void)
 
     boot_res = os_platform_boot(blob, tot, &bd);
     TEST_CHECK(boot_res.code == OS_OK);
+  }
+
+  /* Install a 32B D-Cache topology covering g_stream_hw.ring so
+   * os_dma_invalidate_circular_range() exercises framework cache invalidation.
+   */
+  {
+    static os_memory_window s_stream_win;
+    static os_cache_ops s_stream_cache_ops;
+    static os_memory_topology s_stream_topo;
+
+    os_dma_reset();
+    memset(&s_stream_win, 0, sizeof(s_stream_win));
+    memset(&s_stream_cache_ops, 0, sizeof(s_stream_cache_ops));
+    memset(&s_stream_topo, 0, sizeof(s_stream_topo));
+    s_stream_win.name             = "ADC_STREAM_RING";
+    s_stream_win.cpu_base         = (uintptr_t)g_stream_hw.ring;
+    s_stream_win.dma_base         = (uintptr_t)g_stream_hw.ring;
+    s_stream_win.size             = sizeof(g_stream_hw.ring);
+    s_stream_win.master_mask      = UINT64_C(1);
+    s_stream_win.access           = OS_MEMORY_ACCESS_RW;
+    s_stream_win.cache_policy     = OS_CACHE_POLICY_WRITE_BACK;
+    s_stream_win.cache_line_bytes = 32u;
+    s_stream_cache_ops.invalidate       = mock_adc_cache_inv;
+    s_stream_cache_ops.clean_invalidate = mock_adc_cache_clean_inv;
+    s_stream_topo.windows      = &s_stream_win;
+    s_stream_topo.window_count = 1u;
+    s_stream_topo.cache_ops    = &s_stream_cache_ops;
+    TEST_CHECK(os_dma_set_memory_topology(&s_stream_topo).code == OS_OK);
   }
 
   return 0;
@@ -1151,12 +1192,6 @@ static int test_adc_concurrent_abort_and_close(void)
 /* =========================================================================
  * Test 4: OS_FAMILY_ADC_STREAM 32B cache-line & geometry enforcement
  * ========================================================================= */
-static void mock_adc_cache_inv(uintptr_t addr, size_t len)
-{
-  (void)addr;
-  (void)len;
-}
-
 static int test_adc_stream_alignment_and_registration(void)
 {
   static const os_adc_stream_alias k_wave = { "wave_in", false };
@@ -1172,6 +1207,7 @@ static int test_adc_stream_alignment_and_registration(void)
   TEST_CHECK(setup_mock_adc_platform() == 0);
 
   /* Install a 32B D-Cache topology so runtime cache-line checks enforce 32B */
+  os_dma_reset();
   memset(&noop_cache, 0, sizeof(noop_cache));
   memset(&win, 0, sizeof(win));
   win.name = "ADC_TEST_SRAM";

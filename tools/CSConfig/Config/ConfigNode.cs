@@ -19,7 +19,7 @@ public sealed class ConfigNode
         => (Kind, Name, Prompt, Source, Line, Parent) = (kind, name, prompt, source, line, parent);
     public string SessionKey { get; internal set; } = "";
     public string? ChoiceKey { get; internal set; }
-    public bool IsValueChoice => ChoiceKey != null;
+    public bool IsValueChoice { get; internal set; }
     public ConfigNode? ChoiceGroup => Choice ?? OwnerChoice;
     internal ConfigNode? OwnerChoice;
     public string? OptionOwner { get; internal set; }

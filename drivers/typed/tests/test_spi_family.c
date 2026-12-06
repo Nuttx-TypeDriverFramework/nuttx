@@ -933,9 +933,11 @@ static int test_w25qxx_mtd_and_two_board_storage_alias(void)
       .family_config_align = _Alignof(os_spi_family_config_t),
       .family_fields = g_spi_fam_fields,
       .family_field_count = 3u,
+      .flags = OS_FAMILY_FLAG_SESSION_PARKED,
       .dev_pool = (uint8_t *)spi_devs,
       .dev_stride = sizeof(os_spi_dev),
-      .dev_capacity = 1u
+      .dev_capacity = 1u,
+      .reset = os_spi_family_reset
     },
     {
       .family = OS_FAMILY_MTD,
@@ -943,9 +945,11 @@ static int test_w25qxx_mtd_and_two_board_storage_alias(void)
       .family_config_align = _Alignof(os_mtd_family_config_t),
       .family_fields = g_mtd_fam_fields,
       .family_field_count = 1u,
+      .flags = 0u,
       .dev_pool = (uint8_t *)mtd_devs,
       .dev_stride = sizeof(os_mtd_dev),
-      .dev_capacity = 1u
+      .dev_capacity = 1u,
+      .reset = os_mtd_family_reset
     }
   };
   static w25qxx_priv_storage w25qxx_priv_pool[1];

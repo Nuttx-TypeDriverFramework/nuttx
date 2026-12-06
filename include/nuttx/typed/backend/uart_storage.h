@@ -72,7 +72,7 @@ struct os_uart_port
   volatile bool rx_poll_abort;
   bool discard_until_delim;
   uint8_t prev_delim_cr;
-  _Alignas(uintptr_t) uintptr_t sync_storage[64];
+  _Alignas(uint64_t) uint64_t sync_storage[32];
 };
 
 typedef struct os_uart_dev

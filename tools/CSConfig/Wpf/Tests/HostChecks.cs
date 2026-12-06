@@ -123,13 +123,11 @@ internal static class HostChecks
     sealed class StubExporter : IConfigExporter
     {
         public ISymbolFormat SymbolFormat => StubSymbolFormat.Instance;
+        public IReadOnlySet<string> BaselineExcludedSymbols { get; } = new HashSet<string>(StringComparer.Ordinal);
         public void Export(ConvertedConfig model, ConfigExportOptions options) =>
             model.ExportHeader(options.HeaderPath);
-        public IReadOnlyDictionary<string, string> ReadBaseline(string baselinePath, out IReadOnlyDictionary<string, string> rawSettings)
-        {
-            rawSettings = new Dictionary<string, string>();
-            return rawSettings;
-        }
+        public LoadedBaseline ReadBaseline(string baselinePath) =>
+            new(new Dictionary<string, string>(StringComparer.Ordinal));
     }
 
     sealed class StubHardwareLoader : IHardwareLoader
@@ -150,8 +148,7 @@ internal static class HostChecks
     sealed class StubWorkspaceService(string sourceRoot) : IWorkspaceService
     {
         public IWorkspaceSession Open(string workspaceDirectory) => throw new NotSupportedException();
-        public IWorkspaceSession Configure(WorkspaceConfigureOptions options) => throw new NotSupportedException();
-        public IWorkspaceSession ConfigureSelected(string workspaceDirectory, string inputsJsonPath) => throw new NotSupportedException();
+        public IWorkspaceSession ConfigureSelected(string workspaceDirectory, string inputsJsonPath, bool resetOnProfileChange = false) => throw new NotSupportedException();
         public IWorkspaceSession OpenForUserFile(string userConfigPath) => throw new NotSupportedException();
         public IDisposable LockPublication(string workspaceDirectory) => new NoopDisposable();
         public string FormatMissingProjectMessage(ProjectIdentity project, string issue) => issue;
@@ -274,8 +271,7 @@ internal static class HostChecks
                 MountPrefixes = new Dictionary<ConfigMount, string> { [ConfigMount.Applications] = "sub/" },
                 HardwareFacts = facts,
                 SymbolFormat = StubSymbolFormat.Instance,
-                SourceRootForOriginMapping = activeRoot,
-                UserProfileName = "sample-profile"
+                SourceRootForOriginMapping = activeRoot
             });
         }
 
@@ -625,12 +621,14 @@ internal static class HostChecks
             FileDialogChecks.Choose(save, "另存配置选择", saved);
             check(File.Exists(saved), "Native Save As dialog wrote selections");
             const string previous = """
-                {"formatVersion":4,"profile":"authoring-example","symbols":{
-                  "SUM_FIRST":{"type":"int","effectiveValue":"6","userValue":"6","origin":"user"},
-                  "SUM_REMOVED_INPUT":{"type":"int","effectiveValue":"27","userValue":"27","origin":"user"},
-                  "SUM_OLD_OPERATION":{"type":"bool","effectiveValue":"y","userValue":"y","origin":"user","choice":"ARITHMETIC_OPERATION"},
-                  "BASE_IDENTITY":{"type":"string","effectiveValue":"csconfig/converted","origin":"identity"}
-                }}
+                {"kind":"product",
+                 "values":{
+                   "SUM_FIRST":6,
+                   "SUM_REMOVED_INPUT":27
+                 },
+                 "choices":{
+                   "ARITHMETIC_OPERATION":"SUM_OLD_OPERATION"
+                 }}
                 """;
             File.WriteAllText(old, previous);
             FileDialogChecks.Choose(open, "打开配置选择", old);

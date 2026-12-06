@@ -3,13 +3,12 @@
 #:project ../Hosting/CSConfig.Hosting.csproj
 #:project ../Hosts/NuttX/CSConfig.NuttX.csproj
 #:project ../../../../modules/ST/soc/stm32/h7/host/Stm32H7Host.csproj
-#:project ../../../../modules/Motorcomm/devices/yt8512h/host/MotorcommYt8512hHost.csproj
+#:property PublishAot=false
 using System.Text.Json;
 using CSConfig.Hardware;
 using CSConfig.Hosting;
 using CSConfig.NuttX;
 using CSConfig.NuttX.Families;
-using Motorcomm.Devices.Yt8512h;
 using ST.STM32.STM32H7;
 using ST.STM32.STM32H7.Host;
 using ST.STM32.STM32H7.STM32H723;
@@ -20,10 +19,57 @@ string nuttxRoot = args.Length > 0
 string repoRoot = Path.GetFullPath(Path.Combine(nuttxRoot, ".."));
 string boardManifest = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "module.json");
 string socManifest = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "module.json");
-string baseDefconfig = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs", "nsh", "defconfig");
+string ytRoot = Path.Combine(repoRoot, "modules", "Motorcomm", "devices", "yt8512h");
+string ytManifest = Path.Combine(ytRoot, "module.json");
+string baseBaseline = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs", "nsh.csconfig");
 var h723 = STM32H723ZGT6.Chip;
 
-// 1. Positive: Real ICS V1.3 board (32 devices: +eth0 Stage 30 + phy0 Stage 40) & board_b identical fingerprint
+// 0. Zero .csproj boilerplate in Motorcomm.yt8512h & zero SoC assembly coupling via Roslyn BoardTreeLoader
+Check(!File.Exists(Path.Combine(ytRoot, "host", "MotorcommYt8512hHost.csproj")),
+    "MotorcommYt8512hHost.csproj must be deleted (BoardTreeLoader compiles host/*.cs directly via Roslyn).");
+var ytAsm = BoardTreeLoader.LoadDeviceAssembly(ytManifest);
+var ytAsmRefs = ytAsm.GetReferencedAssemblies().Select(a => a.Name ?? "").ToArray();
+Check(!ytAsmRefs.Any(n => n.Contains("Stm32", StringComparison.OrdinalIgnoreCase) || n.Contains("Soc", StringComparison.OrdinalIgnoreCase)),
+    $"Motorcomm.yt8512h Roslyn assembly must not reference any SoC assembly, got [{string.Join(", ", ytAsmRefs)}]");
+
+HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
+{
+    var dir = Directory.CreateTempSubdirectory("csconfig-eth-board-");
+    try
+    {
+        Directory.CreateDirectory(Path.Combine(dir.FullName, "devicetree"));
+        Directory.CreateDirectory(Path.Combine(dir.FullName, "configs"));
+        Directory.CreateDirectory(Path.Combine(dir.FullName, "native", "scripts"));
+        File.WriteAllText(Path.Combine(dir.FullName, "module.json"), """
+            {
+              "id": "Test.eth-board",
+              "kind": "board",
+              "depends": [
+                "ST.stm32h7",
+                "Motorcomm.yt8512h"
+              ]
+            }
+            """);
+        File.WriteAllText(Path.Combine(dir.FullName, "configs", "nsh.csconfig"), "{}");
+        File.WriteAllText(Path.Combine(dir.FullName, "native", "scripts", "flash.ld"), "/* test */\n");
+        File.WriteAllText(Path.Combine(dir.FullName, "devicetree", "board.cs"), boardCs);
+        if (derivedCs != null)
+        {
+            Directory.CreateDirectory(Path.Combine(dir.FullName, "devicetree", "derived"));
+            File.WriteAllText(Path.Combine(dir.FullName, "devicetree", "derived", "eth_derived.cs"), derivedCs);
+        }
+        return BoardTreeLoader.Load(
+            Path.Combine(dir.FullName, "module.json"),
+            socManifest,
+            extraModuleManifests: [ytManifest]);
+    }
+    finally
+    {
+        dir.Delete(recursive: true);
+    }
+}
+
+// 1. Positive: Real ICS V1.3 board (33 devices: +eth0 Stage 30 + phy0 Stage 40 + ospi0) & board_b identical fingerprint
 {
     var profile = BoardTreeLoader.Load(boardManifest, socManifest);
     var temp = Directory.CreateTempSubdirectory("csconfig-eth-v13-");
@@ -98,8 +144,8 @@ var h723 = STM32H723ZGT6.Chip;
         Check(foundEthIrq, "V1.3 eth0 must claim ETH_IRQn (61).");
 
         // Verify D2_SRAM budget = (8 + 4) * (32 + 1536) = 18,816 B
-        var ethDeviceObj = profile.MainPlatform.Devices.OfType<Stm32H7EthNode>().Single();
-        Check(ethDeviceObj.DmaBudgetBytes == 18_816u &&
+        var ethDeviceObj = (IDmaRegionConsumer)profile.MainPlatform.Devices.Single(d => d.Name == "eth0");
+        Check((uint)((dynamic)ethDeviceObj).DmaBudgetBytes == 18_816u &&
               ethDeviceObj.DmaRegionBudgets.Count == 1 &&
               ethDeviceObj.DmaRegionBudgets[0].MasterId == PartSelection.EthDmaMasterId &&
               ethDeviceObj.DmaRegionBudgets[0].Bytes == 18_816u &&
@@ -143,8 +189,8 @@ var h723 = STM32H723ZGT6.Chip;
 
         Check(devH.Contains("OS_ALIAS_ETH0", StringComparison.Ordinal), "devices.h missing OS_ALIAS_ETH0.");
 
-        // Verify CSConfig derivation and defconfig IOB/test symbols
-        var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, defconfig: baseDefconfig);
+        // Verify CSConfig derivation and baseline IOB/test symbols
+        var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, baseline: baseBaseline);
         Check(cfg.Find("OS_ETH").Value == "y" && !cfg.Find("OS_ETH").Editable &&
               cfg.Find("STM32H7_ETH").Value == "y" && !cfg.Find("STM32H7_ETH").Editable &&
               cfg.Find("YT8512H").Value == "y" && !cfg.Find("YT8512H").Editable &&
@@ -163,7 +209,6 @@ var h723 = STM32H723ZGT6.Chip;
 
 // 2. Positive: Chip-independence of YT8512H (zero ST/STM32 references in source & works with non-ST IEthMacNode + null resetPin)
 {
-    string ytRoot = Path.Combine(repoRoot, "modules", "Motorcomm", "devices", "yt8512h");
     foreach (string file in Directory.EnumerateFiles(ytRoot, "*.*", SearchOption.AllDirectories))
     {
         if (file.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) ||
@@ -177,9 +222,59 @@ var h723 = STM32H723ZGT6.Chip;
             $"Chip-independent YT8512H file '{file}' must not reference STM32/ST.");
     }
 
-    var fakeMac = new FakeEthMacNode("fake_eth0");
-    var standalonePhy = Yt8512h.Create("fake_phy0", parent: fakeMac, phyAddress: 3, resetPin: null, autoNegotiate: false, pollIntervalMs: 250);
-    var fakeProf = HardwareProfile.From(new CustomEthBoard(CreateH723EthClockPlan(), [fakeMac, standalonePhy]));
+    var fakeProf = LoadYtTestBoard("""
+        using System.Collections.Generic;
+        using CSConfig.Hardware;
+        using CSConfig.NuttX.Families;
+        using Motorcomm.Devices.Yt8512h;
+        using ST.STM32.STM32H7;
+        using ST.STM32.STM32H7.Host;
+        using ST.STM32.STM32H7.STM32H723;
+
+        sealed class FakeEthMacNode(string name) : EthMacNodeBase(name, macAddress: "02:AA:BB:CC:DD:EE")
+        {
+            private static readonly CStruct Schema = new(
+                new CType("fake_eth_driver_config_t", "<fake_eth.h>"),
+                [new CField("dummy", new CInt(0u, CIntKind.U32))]);
+
+            private static readonly DriverRef FakeDriver = new(
+                Symbol: "fake_eth_driver",
+                Compatible: "vendor,fake-eth",
+                Header: "<fake_eth.h>",
+                ConfigSymbol: "FAKE_ETH",
+                Family: EthFamily.Ref,
+                ConfigSchema: Schema,
+                SupportsDma: true);
+
+            public override DriverRef Driver => FakeDriver;
+            public override IEnumerable<ResourceUse> Resources => [];
+            public override CValue HwConfig => Schema;
+        }
+
+        public sealed class FakeMacYtBoard : BoardDefinition
+        {
+            private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+            {
+                HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal, Pll1M = 4, Pll1N = 275, Pll1P = 1,
+                SystemSource = SystemClockSource.Pll1P, CpuDivider = 1, AhbDivider = 2,
+                Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+            });
+
+            public override string Name => "eth-test-board";
+            public override IChip Chip => STM32H723ZGT6.Chip;
+            public override IClockPlan Clock => Clk;
+            public override IEnumerable<IDeviceNode> Devices
+            {
+                get
+                {
+                    var fakeMac = new FakeEthMacNode("fake_eth0");
+                    var standalonePhy = Yt8512h.Create("fake_phy0", parent: fakeMac, phyAddress: 3, resetPin: null, autoNegotiate: false, pollIntervalMs: 250);
+                    return [fakeMac, standalonePhy];
+                }
+            }
+            public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024) };
+        }
+        """);
     fakeProf.Validate();
     byte[] dtb = PlatformDtbWriter.Write(fakeProf.MainPlatform, FirmwareFingerprintEmitter.ComputeBytes(fakeProf));
     using var doc = JsonDocument.Parse(FdtDecoder.DecodeToJson(dtb));
@@ -229,15 +324,53 @@ var h723 = STM32H723ZGT6.Chip;
 
 // 6. Negative: phyAddress > 31 and invalid MAC / descriptor counts -> OSCFG_VALUE_RANGE
 {
+    bool caughtBadPhy = false;
+    try
+    {
+        _ = LoadYtTestBoard("""
+            using System.Collections.Generic;
+            using CSConfig.Hardware;
+            using CSConfig.NuttX.Families;
+            using Motorcomm.Devices.Yt8512h;
+            using ST.STM32.STM32H7;
+            using ST.STM32.STM32H7.Host;
+            using ST.STM32.STM32H7.STM32H723;
+
+            public sealed class BadPhyAddrBoard : BoardDefinition
+            {
+                private static readonly PartSelection H7 = STM32H723ZGT6.Chip;
+                private static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+                {
+                    HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal, Pll1M = 4, Pll1N = 275, Pll1P = 1,
+                    SystemSource = SystemClockSource.Pll1P, CpuDivider = 1, AhbDivider = 2,
+                    Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+                });
+
+                public override string Name => "eth-bad-phy";
+                public override IChip Chip => H7;
+                public override IClockPlan Clock => Clk;
+                public override IEnumerable<IDeviceNode> Devices
+                {
+                    get
+                    {
+                        var eth = Stm32H7Eth.CreateRmii(
+                            "eth0", H7, Clk, H7.ETH,
+                            mdc: H7.PC1, mdio: H7.PA2, refClk: H7.PA1, crsDv: H7.PA7,
+                            rxd0: H7.PC4, rxd1: H7.PC5, txEn: H7.PB11, txd0: H7.PG13, txd1: H7.PG14);
+                        return [eth, Yt8512h.Create("phy_bad", parent: eth, phyAddress: 32)];
+                    }
+                }
+                public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024) };
+            }
+            """);
+    }
+    catch (InvalidDataException ex) when (ex.Message.Contains("OSCFG_VALUE_RANGE", StringComparison.Ordinal))
+    {
+        caughtBadPhy = true;
+    }
+    Check(caughtBadPhy, "Expected OSCFG_VALUE_RANGE for YT8512H phyAddress=32 > 31.");
+
     var clk = CreateH723EthClockPlan();
-    var eth = CreateValidV13Eth("eth0", clk);
-
-    ExpectProfileError("YT8512H phyAddress=32 > 31", new CustomEthBoard(clk,
-    [
-        eth,
-        Yt8512h.Create("phy_bad", parent: eth, phyAddress: 32)
-    ]), "OSCFG_VALUE_RANGE");
-
     ExpectProfileError("Multicast MAC address", new CustomEthBoard(clk,
     [
         CreateValidV13Eth("eth_mcast", clk, macAddress: "01:00:5E:00:00:01")
@@ -251,17 +384,97 @@ var h723 = STM32H723ZGT6.Chip;
 
 // 7. Positive: Firmware.AlsoSupport(Stm32H7Eth.Support() + Yt8512h.Support()) + Derived board adding eth0/phy0
 {
-    var mainBoard = new ReservedEthMainBoard();
-    var derivedWithEth = new DerivedReservedEthBoard();
-    var mainOnlyProf = HardwareProfile.From(mainBoard, mainSourceFile: "devicetree/board.cs");
-    var fullProf = HardwareProfile.From(mainBoard, [(derivedWithEth, "derived/eth_derived.cs")],
-        mainSourceFile: "devicetree/board.cs");
+    const string reservedMainCs = """
+        using System.Collections.Generic;
+        using CSConfig.Hardware;
+        using CSConfig.NuttX.Families;
+        using Motorcomm.Devices.Yt8512h;
+        using ST.STM32.STM32H7;
+        using ST.STM32.STM32H7.Host;
+        using ST.STM32.STM32H7.STM32H723;
+
+        public class ReservedEthMainBoard : BoardDefinition
+        {
+            internal static readonly PartSelection H723 = STM32H723ZGT6.Chip;
+            internal static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
+            {
+                HseCrystalHz = 8_000_000,
+                Pll1Source = Pll1ClockSource.HseCrystal,
+                Pll1M = 4, Pll1N = 275, Pll1P = 1,
+                SystemSource = SystemClockSource.Pll1P,
+                CpuDivider = 1, AhbDivider = 2,
+                Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+            });
+
+            public override string Name => "ics-stm32h723zg";
+            public override IChip Chip => H723;
+            public override IClockPlan Clock => Clk;
+            public override IEnumerable<IDeviceNode> Devices =>
+            [
+                Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw())
+            ];
+            public override Aliases Aliases => new() { ["debug"] = "uart0" };
+            public override Chosen Chosen => new() { Console = "uart0" };
+            public override FirmwareDecl Firmware => new()
+            {
+                Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
+                AlsoSupport =
+                [
+                    Stm32H7Gpio.Support(maxDevices: 1),
+                    Stm32H7Eth.Support(maxDevices: 1),
+                    Yt8512h.Support(maxDevices: 1)
+                ],
+                OptionalAliases =
+                [
+                    ("eth0", EthFamily.Ref)
+                ]
+            };
+        }
+        """;
+
+    const string reservedDerivedCs = """
+        using System.Collections.Generic;
+        using CSConfig.Hardware;
+        using CSConfig.NuttX.Families;
+        using Motorcomm.Devices.Yt8512h;
+        using ST.STM32.STM32H7;
+        using ST.STM32.STM32H7.Host;
+
+        public sealed class DerivedReservedEthBoard : DerivedBoard<ReservedEthMainBoard>
+        {
+            public override string Name => "eth-derived-reserved";
+            public override IEnumerable<IDeviceNode> Devices
+            {
+                get
+                {
+                    var h7 = ReservedEthMainBoard.H723;
+                    var clk = ReservedEthMainBoard.Clk;
+                    var phyRst = Stm32H7Gpio.ResetPin("phy_rst", h7, h7.PF10, activeLow: true, assertedInitially: false);
+                    var eth0 = Stm32H7Eth.CreateRmii(
+                        "eth0", h7, clk, h7.ETH,
+                        mdc: h7.PC1, mdio: h7.PA2, refClk: h7.PA1, crsDv: h7.PA7,
+                        rxd0: h7.PC4, rxd1: h7.PC5, txEn: h7.PB11, txd0: h7.PG13, txd1: h7.PG14);
+                    var phy0 = Yt8512h.Create("phy0", parent: eth0, phyAddress: 1, resetPin: phyRst);
+                    return [Base.Device("uart0"), phyRst, eth0, phy0];
+                }
+            }
+
+            public override Aliases Aliases => new()
+            {
+                ["debug"] = "uart0",
+                ["eth0"] = "eth0"
+            };
+        }
+        """;
+
+    var mainOnlyProf = LoadYtTestBoard(reservedMainCs);
+    var fullProf = LoadYtTestBoard(reservedMainCs, reservedDerivedCs);
     fullProf.Validate();
 
     Check(FirmwareFingerprintEmitter.ComputeHex(mainOnlyProf) == FirmwareFingerprintEmitter.ComputeHex(fullProf),
         "AlsoSupport reserved ETH firmware fingerprint must be invariant when derived board adds eth0 + phy0.");
 
-    var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", fullProf, defconfig: baseDefconfig);
+    var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", fullProf, baseline: baseBaseline);
     Check(cfg.Find("OS_ETH").Value == "y" && !cfg.Find("OS_ETH").Editable &&
           cfg.Find("STM32H7_ETH").Value == "y" && !cfg.Find("STM32H7_ETH").Editable &&
           cfg.Find("YT8512H").Value == "y" && !cfg.Find("YT8512H").Editable &&
@@ -315,26 +528,6 @@ static void Check(bool condition, string message)
         throw new InvalidDataException(message);
 }
 
-sealed class FakeEthMacNode(string name) : EthMacNodeBase(name, macAddress: "02:AA:BB:CC:DD:EE")
-{
-    private static readonly CStruct Schema = new(
-        new CType("fake_eth_driver_config_t", "<fake_eth.h>"),
-        [new CField("dummy", new CInt(0u, CIntKind.U32))]);
-
-    private static readonly DriverRef FakeDriver = new(
-        Symbol: "fake_eth_driver",
-        Compatible: "vendor,fake-eth",
-        Header: "<fake_eth.h>",
-        ConfigSymbol: "FAKE_ETH",
-        Family: EthFamily.Ref,
-        ConfigSchema: Schema,
-        SupportsDma: true);
-
-    public override DriverRef Driver => FakeDriver;
-    public override IEnumerable<ResourceUse> Resources => [];
-    public override CValue HwConfig => Schema;
-}
-
 sealed class CustomEthBoard(Stm32H7ClockPlanAdapter clock, IReadOnlyList<IDeviceNode> devices) : BoardDefinition
 {
     public override string Name => "eth-test-board";
@@ -342,68 +535,4 @@ sealed class CustomEthBoard(Stm32H7ClockPlanAdapter clock, IReadOnlyList<IDevice
     public override IClockPlan Clock => clock;
     public override IEnumerable<IDeviceNode> Devices => devices;
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024) };
-}
-
-sealed class ReservedEthMainBoard : BoardDefinition
-{
-    internal static readonly PartSelection H723 = STM32H723ZGT6.Chip;
-    internal static readonly Stm32H7ClockPlanAdapter Clk = Stm32H7Clock.From(new H723ClockPlan
-    {
-        HseCrystalHz = 8_000_000,
-        Pll1Source = Pll1ClockSource.HseCrystal,
-        Pll1M = 4, Pll1N = 275, Pll1P = 1,
-        SystemSource = SystemClockSource.Pll1P,
-        CpuDivider = 1, AhbDivider = 2,
-        Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
-    });
-
-    public override string Name => "ics-stm32h723zg";
-    public override IChip Chip => H723;
-    public override IClockPlan Clock => Clk;
-    public override IEnumerable<IDeviceNode> Devices =>
-    [
-        Stm32H7Uart.Create("uart0", H723, Clk, H723.USART1, H723.PA9, H723.PA10, UartFamily.Line(115200), UartRx.Raw())
-    ];
-    public override Aliases Aliases => new() { ["debug"] = "uart0" };
-    public override Chosen Chosen => new() { Console = "uart0" };
-    public override FirmwareDecl Firmware => new()
-    {
-        Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
-        AlsoSupport =
-        [
-            Stm32H7Gpio.Support(maxDevices: 1),
-            Stm32H7Eth.Support(maxDevices: 1),
-            Yt8512h.Support(maxDevices: 1)
-        ],
-        OptionalAliases =
-        [
-            ("eth0", EthFamily.Ref)
-        ]
-    };
-}
-
-sealed class DerivedReservedEthBoard : DerivedBoard<ReservedEthMainBoard>
-{
-    public override string Name => "eth-derived-reserved";
-    public override IEnumerable<IDeviceNode> Devices
-    {
-        get
-        {
-            var h7 = ReservedEthMainBoard.H723;
-            var clk = ReservedEthMainBoard.Clk;
-            var phyRst = Stm32H7Gpio.ResetPin("phy_rst", h7, h7.PF10, activeLow: true, assertedInitially: false);
-            var eth0 = Stm32H7Eth.CreateRmii(
-                "eth0", h7, clk, h7.ETH,
-                mdc: h7.PC1, mdio: h7.PA2, refClk: h7.PA1, crsDv: h7.PA7,
-                rxd0: h7.PC4, rxd1: h7.PC5, txEn: h7.PB11, txd0: h7.PG13, txd1: h7.PG14);
-            var phy0 = Yt8512h.Create("phy0", parent: eth0, phyAddress: 1, resetPin: phyRst);
-            return [Base.Device("uart0"), phyRst, eth0, phy0];
-        }
-    }
-
-    public override Aliases Aliases => new()
-    {
-        ["debug"] = "uart0",
-        ["eth0"] = "eth0"
-    };
 }

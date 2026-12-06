@@ -111,6 +111,8 @@ public interface IFamilyPackage
         IEnumerable<IDeviceNode> devices,
         uint cacheLineBytes) =>
         BuildStoragePools(firmwareCapacity, devices);
+
+    void ValidateBoard(IPlatform platform, ValidationContext ctx) { }
 }
 
 public enum UartParity

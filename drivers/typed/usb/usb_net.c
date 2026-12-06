@@ -22,12 +22,7 @@
 
 static inline uint32_t usb_net_dma_align_bytes(void)
 {
-#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
-  uint32_t line = os_dma_cache_line_bytes();
-  return line > 4u ? line : 4u;
-#else
-  return 4u;
-#endif
+  return os_typed_dma_align_bytes();
 }
 
 typedef struct usb_net_sync_priv
@@ -42,7 +37,7 @@ _Static_assert(sizeof(os_usb_net) == 4u,
 _Static_assert(sizeof(usb_net_sync_priv) <=
                sizeof(((struct os_usb_net_port *)0)->sync_storage),
                "os_usb_net_port.sync_storage too small");
-_Static_assert(_Alignof(usb_net_sync_priv) <= _Alignof(uintptr_t),
+_Static_assert(_Alignof(usb_net_sync_priv) <= _Alignof(uint64_t),
                "os_usb_net_port.sync_storage alignment mismatch");
 
 static spinlock_t g_net_list_lock = SP_UNLOCKED;
@@ -56,12 +51,7 @@ static inline os_result usb_net_res(uint16_t code)
 
 static inline os_result usb_net_norm_res(os_result res)
 {
-  if (res.code != OS_OK && res.domain == 0u)
-    {
-      res.domain = OS_DOMAIN_USB;
-    }
-
-  return res;
+  return os_typed_norm_res(res, OS_DOMAIN_USB);
 }
 
 static inline usb_net_sync_priv *net_priv(struct os_usb_net_port *port)
@@ -79,13 +69,9 @@ static inline bool is_net_port_ready(const struct os_usb_net_port *port)
          port->dev->state == OS_DEVICE_STATE_READY;
 }
 
-static void post_sem_n(sem_t *sem, uint32_t count)
+static inline void post_sem_n(sem_t *sem, uint32_t count)
 {
-  while (count > 0u)
-    {
-      (void)nxsem_post(sem);
-      count--;
-    }
+  os_typed_sem_post_n(sem, count);
 }
 
 static struct os_usb_net_port *find_net_port_by_slot(uint16_t slot)
@@ -1765,7 +1751,6 @@ static os_result usb_net_probe(const os_device_desc *dev,
     }
 
   port->netdev_registered = port->bridge.registered;
-  snprintf(port->netif_name, sizeof(port->netif_name), "%s", port->bridge.ifname);
 
   flags = spin_lock_irqsave(&g_net_list_lock);
   port->slot_index = g_next_net_slot++;
@@ -1820,7 +1805,6 @@ void os_usb_net_family_reset(void)
       /* Unregister netdev bridge BEFORE tearing down USB function & sync */
       os_netdev_bridge_unregister(&cur->bridge);
       cur->netdev_registered = false;
-      cur->netif_name[0] = '\0';
 
       if (cur->parent != NULL)
         {
@@ -2022,8 +2006,8 @@ os_result os_usb_net_get_info(os_usb_net net, os_usb_net_info *out)
   priv = net_priv(port);
   memset(out, 0, sizeof(*out));
   flags = spin_lock_irqsave(&priv->lock);
-  memcpy(out->netif_name, port->netif_name, sizeof(out->netif_name));
-  out->netif_name[sizeof(out->netif_name) - 1u] = '\0';
+  memcpy(out->ifname, port->bridge.ifname, sizeof(out->ifname));
+  out->ifname[sizeof(out->ifname) - 1u] = '\0';
   memcpy(out->mac, port->mac, 6u);
   out->mtu = OS_USB_NET_ETH_MTU;
   out->active_mps = port->active_mps;

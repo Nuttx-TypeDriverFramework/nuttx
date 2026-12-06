@@ -33,9 +33,6 @@ typedef enum os_boot_flags
   OS_BOOT_FLAG_FINGERPRINT_MISMATCH = 1u << 1
 } os_boot_flags;
 
-#define OS_BOOT_FALLBACK_DTB         OS_BOOT_FLAG_FALLBACK_DTB
-#define OS_BOOT_FINGERPRINT_MISMATCH OS_BOOT_FLAG_FINGERPRINT_MISMATCH
-
 typedef enum os_dtb_field_kind
 {
   OS_DTB_FIELD_U8 = 1u,
@@ -82,6 +79,8 @@ typedef struct os_dtb_field_desc
   uint16_t max_count;
 } os_dtb_field_desc;
 
+#define OS_FAMILY_FLAG_SESSION_PARKED UINT8_C(1u << 0)
+
 typedef struct os_family_entry
 {
   os_family_kind family;
@@ -89,9 +88,12 @@ typedef struct os_family_entry
   uint32_t family_config_align;
   const os_dtb_field_desc *family_fields;
   uint16_t family_field_count;
+  uint8_t flags;
   uint8_t *dev_pool;
   uint32_t dev_stride;
   uint32_t dev_capacity;
+  void (*reset)(void);
+  void (*post_boot)(void);
 } os_family_entry;
 
 typedef struct os_storage_pool_desc
@@ -255,6 +257,7 @@ void os_device_pin_release(const os_device_desc *dev);
 os_result os_device_irq_attach(const os_device_desc *dev,
                                uint32_t index,
                                os_irq_listener *listener);
+os_result os_device_irq_detach(const os_device_desc *dev, uint32_t index);
 os_result os_device_irq_enable(const os_device_desc *dev);
 void os_device_irq_disable(const os_device_desc *dev);
 os_result os_device_dma_reserve(const os_device_desc *dev);

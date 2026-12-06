@@ -39,7 +39,6 @@ public sealed record FirmwareDecl
     public IReadOnlyList<FamilyCapacity> Capacity { get; init; } = [];
     public IReadOnlyList<DriverCapacity> DriverCapacity { get; init; } = [];
     public IReadOnlyList<string> ManualHeapWindows { get; init; } = [];
-    public string? Baseline { get; init; }
 }
 
 public sealed class Aliases : Dictionary<string, string>

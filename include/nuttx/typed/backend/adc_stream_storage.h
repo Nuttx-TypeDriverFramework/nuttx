@@ -7,6 +7,7 @@
 
 #include <nuttx/typed/backend/adc_stream.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -43,8 +44,15 @@ struct os_adc_stream_dev
   bool                           registered;
   bool                           open;
   bool                           closing;
-  _Alignas(uint64_t) uintptr_t   sync_storage[32];
+  _Alignas(uint64_t) uint64_t    sync_storage[16];
 };
+
+_Static_assert(sizeof(((struct os_adc_stream_dev *)0)->sync_storage) ==
+                 16u * sizeof(uint64_t),
+               "os_adc_stream_dev.sync_storage must be 128 bytes");
+_Static_assert((offsetof(struct os_adc_stream_dev, sync_storage) %
+                 _Alignof(uint64_t)) == 0u,
+               "os_adc_stream_dev.sync_storage must be 8-byte aligned");
 
 #ifdef __cplusplus
 }

@@ -2,6 +2,9 @@
 #include <drivers/typed/core/internal.h>
 #include <drivers/typed/usb/usb_net_internal.h>
 #include <nuttx/typed/backend/netdev_bridge.h>
+#ifdef OS_NETDEV_BRIDGE_HOST_TEST
+#  include <drivers/typed/net/netdev_bridge_test.h>
+#endif
 #include <nuttx/typed/backend/usb_bulk_storage.h>
 #include <nuttx/typed/backend/usb_dev.h>
 #include <nuttx/typed/backend/usb_dev_storage.h>
@@ -1056,7 +1059,7 @@ static int run_speed_suite(os_usb_speed speed)
 
   res = os_usb_net_get_info(net_h, &info);
   TEST_CHECK(res.code == OS_OK);
-  TEST_CHECK(strcmp(info.netif_name, "usb0") == 0);
+  TEST_CHECK(strcmp(info.ifname, "usb0") == 0);
   TEST_CHECK(info.mtu == 1500u && info.active_mps == exp_mps);
   TEST_CHECK(info.configured && !info.link_up && info.netdev_registered);
 
@@ -1067,7 +1070,9 @@ static int run_speed_suite(os_usb_speed speed)
   /* Stale handle rejected */
   TEST_CHECK(os_usb_net_get_info(net_h, &info).code == OS_NOT_FOUND);
 
-  /* 7. Full 5-family reverse reset order via os_platform_reset() */
+  /* 7. Reverse family reset order (child USB_NET before parent USB_DEV) */
+  os_usb_net_family_reset();
+  os_usb_dev_family_reset();
   os_platform_reset();
   TEST_CHECK(!g_usb_net_inst.port.initialized);
   TEST_CHECK(!g_usb_net_inst.port.netdev_registered);
@@ -1134,6 +1139,8 @@ static int test_gate6_probe_negatives(void)
   g_usb_net_cfg.ntb_rx_buf = g_ntb_rx_buf + 1u;
   TEST_CHECK(os_usb_net_driver.probe(&g_devs[1], g_devs[1].hw_config).code == OS_INVALID_ARGUMENT);
 
+  os_usb_net_family_reset();
+  os_usb_dev_family_reset();
   os_platform_reset();
   return 0;
 }
@@ -1378,6 +1385,8 @@ static int test_two_stage_rx_fs(void)
   TEST_CHECK(stats.rx_malformed_ntb == 2u && stats.rx_frames == 7u);
 
   TEST_CHECK(os_usb_net_close(net_h).code == OS_OK);
+  os_usb_net_family_reset();
+  os_usb_dev_family_reset();
   os_platform_reset();
   return 0;
 }
@@ -1444,6 +1453,8 @@ static int test_two_stage_rx_hs(void)
   TEST_CHECK(stats.rx_malformed_ntb == 1u && stats.rx_frames == 1u);
 
   TEST_CHECK(os_usb_net_close(net_h).code == OS_OK);
+  os_usb_net_family_reset();
+  os_usb_dev_family_reset();
   os_platform_reset();
   return 0;
 }
@@ -1510,6 +1521,8 @@ static int test_int_in_abort_on_alt_switch(void)
   complete_ep_in(NCM_EP_INT_ADDR);
 
   TEST_CHECK(os_usb_net_close(net_h).code == OS_OK);
+  os_usb_net_family_reset();
+  os_usb_dev_family_reset();
   os_platform_reset();
   return 0;
 }
@@ -1593,6 +1606,8 @@ static int test_two_stage_rx_unaligned_ntb_max_hs(void)
   TEST_CHECK(stats.rx_frames == 1u && stats.rx_malformed_ntb == 1u);
 
   TEST_CHECK(os_usb_net_close(net_h).code == OS_OK);
+  os_usb_net_family_reset();
+  os_usb_dev_family_reset();
   os_platform_reset();
   return 0;
 }

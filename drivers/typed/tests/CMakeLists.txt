@@ -89,6 +89,7 @@ add_library(typed_firmware_core STATIC
   "${NUTTX_DIR}/drivers/typed/usb/usb_net.c"
   "${NUTTX_DIR}/drivers/typed/net/netdev_bridge.c"
   "${NUTTX_DIR}/drivers/typed/net/eth.c"
+  "${NUTTX_DIR}/drivers/typed/display/display.c"
 )
 target_compile_definitions(typed_firmware_core PUBLIC OS_NETDEV_BRIDGE_HOST_TEST=1)
 target_link_libraries(typed_firmware_core PUBLIC typed_host_base)
@@ -271,6 +272,12 @@ typed_add_host_test(
 )
 
 typed_add_host_test(
+  NAME typed_display_family
+  SOURCES test_display_family.c
+  LIBS typed_firmware_core
+)
+
+typed_add_host_test(
   NAME typed_block_automount
   SOURCES
     test_block_automount.c
@@ -301,6 +308,7 @@ typed_add_host_test(
     "${NUTTX_DIR}/drivers/typed/usb/usb_net.c"
     "${NUTTX_DIR}/drivers/typed/net/netdev_bridge.c"
     "${NUTTX_DIR}/drivers/typed/net/eth.c"
+    "${NUTTX_DIR}/drivers/typed/display/display.c"
 )
 target_compile_definitions(typed_block_automount PRIVATE
   CONFIG_OS_BLOCK_AUTOMOUNT=1

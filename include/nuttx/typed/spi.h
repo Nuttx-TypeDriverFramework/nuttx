@@ -16,6 +16,11 @@ typedef struct os_spi
   uint32_t v;
 } os_spi;
 
+_Static_assert(sizeof(os_spi) == 4u,
+               "os_spi handle must be 4 bytes");
+
+#define OS_SPI_INVALID ((os_spi){ 0u })
+
 typedef struct os_spi_alias
 {
   const char *name;

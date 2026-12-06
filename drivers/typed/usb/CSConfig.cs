@@ -6,7 +6,6 @@ internal sealed class UsbMenu : Menu
 {
     public Config<bool> OsUsbDev { get; private set; } = null!;
     public Config<int> OsUsbDevMaxFunctions { get; private set; } = null!;
-    public Config<int> OsUsbDevMaxWatchers { get; private set; } = null!;
     public Config<int> OsUsbDevMaxSerialLen { get; private set; } = null!;
     public Config<bool> OsUsbSerial { get; private set; } = null!;
     public Config<bool> OsUsbBulk { get; private set; } = null!;
@@ -26,12 +25,6 @@ internal sealed class UsbMenu : Menu
                 .Default(8)
                 .Range(static () => RuleValue.From("1"), static () => RuleValue.From("16"))
                 .Help("Maximum number of USB class functions bound to a single composite USB device controller.");
-
-            OsUsbDevMaxWatchers = this.Config<int>("OS_USB_DEV_MAX_WATCHERS")
-                .Prompt("Maximum concurrent USB device event watchers")
-                .Default(8)
-                .Range(static () => RuleValue.From("1"), static () => RuleValue.From("32"))
-                .Help("Maximum number of event listeners or waiters registered concurrently per USB device controller.");
 
             OsUsbDevMaxSerialLen = this.Config<int>("OS_USB_DEV_MAX_SERIAL_LEN")
                 .Prompt("Maximum USB serial number string length (characters)")

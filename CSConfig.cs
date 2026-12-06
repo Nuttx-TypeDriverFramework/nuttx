@@ -501,7 +501,6 @@ internal sealed class NuttxApplicationConfigurationMenu : Menu
 internal sealed class NuttxBuildConfigurationMenu : Menu
 {
     public enum MemoryOrganization { Flat, Protected, Kernel }
-    public Config<string> AppsDir { get; private set; } = null!;
     public Config<string> BaseDefconfig { get; private set; } = null!;
     public Config<bool> Modules { get; private set; } = null!;
     public Choice<MemoryOrganization> SelectedMemoryOrganization { get; private set; } = null!;
@@ -514,12 +513,6 @@ internal sealed class NuttxBuildConfigurationMenu : Menu
 
     internal NuttxBuildConfigurationMenu() : base("Build Configuration")
     {
-        AppsDir = this.Config<string>("APPS_DIR")
-            .Prompt("Application directory")
-            .Default("../apps", when: static () => !Symbols.WindowsNative.Value)
-            .Default("..apps", when: static () => Symbols.WindowsNative.Value)
-            .Help("Identifies the directory that builds the\napplication to link with NuttX.  Default: ../apps This symbol must\nbe assigned to the path to the application build directory\n*relative* to the NuttX top build directory. If you had an\napplication directory and the NuttX directory each in separate\ndirectory trees like this:\n\n        build\n        |-nuttx\n        |  |\n        |  `- Makefile\n        `-application\n        |\n        `- Makefile\n\nThen you would set APPS_DIR=../application.\n\nThe application direction must contain Makefile and this make\nfile must support the following targets:\n\n1)libapps$(LIBEXT) (usually libapps.a). libapps.a is a static\nlibrary ( an archive) that contains all of application object\nfiles.\n\n2)clean. Do whatever is appropriate to clean the application\ndirectories for a fresh build.\n\n3)distclean. Clean everything -- auto-generated files, symbolic\nlinks etc. -- so that the directory contents are the same as\nthe contents in your configuration management system.\nThis is only done when you change the NuttX configuration.\n\n4)depend. Make or update the application build dependencies.\n\nWhen this application is invoked it will receive the setting TOPDIR like:\n\n$(MAKE) -C $(CONFIG_APPS_DIR) TOPDIR=\"$(TOPDIR)\" <target>\n\nTOPDIR is the full path to the NuttX directory. It can be used, for\nexample, to include makefile fragments (e.g., .config or Make.defs)\nor to set up include file paths.");
-
         BaseDefconfig = this.Config<string>("BASE_DEFCONFIG")
             .Prompt("Base Configuration")
             .Default("")

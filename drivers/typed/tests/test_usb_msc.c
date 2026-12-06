@@ -1022,15 +1022,30 @@ static const os_driver_entry k_drv_tbl[] =
 static const os_family_entry k_fam_tbl[] =
 {
   {
+    .family = OS_FAMILY_BLOCK,
+    .family_config_size = (uint32_t)sizeof(os_block_family_config_t),
+    .family_config_align = (uint32_t)_Alignof(os_block_family_config_t),
+    .family_fields = k_blk_f_fields,
+    .family_field_count = (uint16_t)(sizeof(k_blk_f_fields) /
+                                     sizeof(k_blk_f_fields[0])),
+    .flags = OS_FAMILY_FLAG_SESSION_PARKED,
+    .dev_pool = (uint8_t *)&g_blk_inst,
+    .dev_stride = (uint32_t)sizeof(os_block_dev),
+    .dev_capacity = 1u,
+    .reset = os_block_family_reset
+  },
+  {
     .family = OS_FAMILY_USB_DEV,
     .family_config_size = (uint32_t)sizeof(os_usb_dev_family_config_t),
     .family_config_align = (uint32_t)_Alignof(os_usb_dev_family_config_t),
     .family_fields = k_usb_dev_f_fields,
     .family_field_count = (uint16_t)(sizeof(k_usb_dev_f_fields) /
                                      sizeof(k_usb_dev_f_fields[0])),
+    .flags = OS_FAMILY_FLAG_SESSION_PARKED,
     .dev_pool = (uint8_t *)&g_usb_dev_inst,
     .dev_stride = (uint32_t)sizeof(os_usb_dev_instance),
-    .dev_capacity = 1u
+    .dev_capacity = 1u,
+    .reset = os_usb_dev_family_reset
   },
   {
     .family = OS_FAMILY_USB_MSC,
@@ -1039,20 +1054,11 @@ static const os_family_entry k_fam_tbl[] =
     .family_fields = k_usb_msc_f_fields,
     .family_field_count = (uint16_t)(sizeof(k_usb_msc_f_fields) /
                                      sizeof(k_usb_msc_f_fields[0])),
+    .flags = 0u,
     .dev_pool = (uint8_t *)&g_usb_msc_inst,
     .dev_stride = (uint32_t)sizeof(os_usb_msc_instance),
-    .dev_capacity = 1u
-  },
-  {
-    .family = OS_FAMILY_BLOCK,
-    .family_config_size = (uint32_t)sizeof(os_block_family_config_t),
-    .family_config_align = (uint32_t)_Alignof(os_block_family_config_t),
-    .family_fields = k_blk_f_fields,
-    .family_field_count = (uint16_t)(sizeof(k_blk_f_fields) /
-                                     sizeof(k_blk_f_fields[0])),
-    .dev_pool = (uint8_t *)&g_blk_inst,
-    .dev_stride = (uint32_t)sizeof(os_block_dev),
-    .dev_capacity = 1u
+    .dev_capacity = 1u,
+    .reset = os_usb_msc_family_reset
   }
 };
 

@@ -7,6 +7,7 @@
 
 #include <nuttx/typed/backend/adc.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -28,8 +29,15 @@ struct os_adc_dev
   bool                    registered;
   bool                    open;
   bool                    closing;
-  _Alignas(uint64_t) uintptr_t sync_storage[24];
+  _Alignas(uint64_t) uint64_t sync_storage[12];
 };
+
+_Static_assert(sizeof(((struct os_adc_dev *)0)->sync_storage) ==
+                 12u * sizeof(uint64_t),
+               "os_adc_dev.sync_storage must be 96 bytes");
+_Static_assert((offsetof(struct os_adc_dev, sync_storage) %
+                 _Alignof(uint64_t)) == 0u,
+               "os_adc_dev.sync_storage must be 8-byte aligned");
 
 #ifdef __cplusplus
 }

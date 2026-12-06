@@ -4,11 +4,6 @@
 
 #include <stdio.h>
 #include <string.h>
-#ifdef __NuttX__
-#  include <nuttx/kmalloc.h>
-#else
-#  include <stdlib.h>
-#endif
 
 #define FDT_MAGIC                  UINT32_C(0xd00dfeed)
 #define FDT_BEGIN_NODE             UINT32_C(1)
@@ -22,27 +17,15 @@
 #define OS_FDT_MAX_PROPS_PER_NODE  128u
 #define OS_DTB_MAX_SCHEMA_DEPTH    8u
 
-#ifdef __NuttX__
 static inline void *dtb_tmp_zalloc(size_t bytes)
 {
-  return kmm_zalloc(bytes);
+  return os_typed_zalloc(bytes);
 }
 
 static inline void dtb_tmp_free(void *ptr)
 {
-  kmm_free(ptr);
+  os_typed_free(ptr);
 }
-#else
-static inline void *dtb_tmp_zalloc(size_t bytes)
-{
-  return calloc(1u, bytes);
-}
-
-static inline void dtb_tmp_free(void *ptr)
-{
-  free(ptr);
-}
-#endif
 
 typedef struct fdt_view
 {
@@ -110,31 +93,6 @@ static uint64_t read_be64(const uint8_t *p)
   return ((uint64_t)read_be32(p) << 32) | (uint64_t)read_be32(p + 4u);
 }
 
-static uint32_t crc32_ieee_update(uint32_t crc, const uint8_t *data, size_t len)
-{
-  size_t i;
-
-  for (i = 0u; i < len; i++)
-    {
-      uint32_t b = (uint32_t)data[i];
-      int bit;
-      crc ^= b;
-      for (bit = 0; bit < 8; bit++)
-        {
-          if ((crc & 1u) != 0u)
-            {
-              crc = (crc >> 1) ^ UINT32_C(0xEDB88320);
-            }
-          else
-            {
-              crc >>= 1;
-            }
-        }
-    }
-
-  return crc;
-}
-
 static uint32_t crc32_fdt_slot(const uint8_t *blob,
                                uint32_t total_size,
                                uint32_t crc_offset)
@@ -142,10 +100,10 @@ static uint32_t crc32_fdt_slot(const uint8_t *blob,
   static const uint8_t zeros[4] = { 0u, 0u, 0u, 0u };
   uint32_t crc = UINT32_C(0xFFFFFFFF);
 
-  crc = crc32_ieee_update(crc, blob, (size_t)crc_offset);
-  crc = crc32_ieee_update(crc, zeros, 4u);
-  crc = crc32_ieee_update(crc, blob + crc_offset + 4u,
-                          (size_t)(total_size - crc_offset - 4u));
+  crc = os_typed_crc32_ieee_update(crc, blob, (size_t)crc_offset);
+  crc = os_typed_crc32_ieee_update(crc, zeros, 4u);
+  crc = os_typed_crc32_ieee_update(crc, blob + crc_offset + 4u,
+                                   (size_t)(total_size - crc_offset - 4u));
   return crc ^ UINT32_C(0xFFFFFFFF);
 }
 
@@ -266,28 +224,6 @@ static bool is_valid_c_ident(const char *s)
     }
 
   return true;
-}
-
-static bool ascii_ieq(const char *a, const char *b)
-{
-  if (a == NULL || b == NULL)
-    {
-      return false;
-    }
-
-  while (*a != '\0' && *b != '\0')
-    {
-      char ca = *a >= 'A' && *a <= 'Z' ? (char)(*a - 'A' + 'a') : *a;
-      char cb = *b >= 'A' && *b <= 'Z' ? (char)(*b - 'A' + 'a') : *b;
-      if (ca != cb)
-        {
-          return false;
-        }
-      a++;
-      b++;
-    }
-
-  return *a == '\0' && *b == '\0';
 }
 
 static bool ranges_overlap(uint64_t a_start, uint64_t a_end,
@@ -1317,7 +1253,7 @@ static os_result allocate_storage_slice(decode_ctx *ctx,
       for (w = 0u; w < ctx->memory_window_count; w++)
         {
           const os_memory_window *win = &ctx->memory_windows[w];
-          if (win->name != NULL && ascii_ieq(win->name, req_domain))
+          if (win->name != NULL && os_typed_ascii_ieq(win->name, req_domain))
             {
               if ((win->access & OS_MEMORY_ACCESS_RW) != OS_MEMORY_ACCESS_RW)
                 {
@@ -1358,7 +1294,7 @@ static os_result allocate_storage_slice(decode_ctx *ctx,
 
           if (has_domain)
             {
-              if (pool->memory_domain == NULL || !ascii_ieq(pool->memory_domain, req_domain))
+              if (pool->memory_domain == NULL || !os_typed_ascii_ieq(pool->memory_domain, req_domain))
                 {
                   continue;
                 }
@@ -1618,8 +1554,17 @@ static os_result decode_scalar_value(decode_ctx *ctx,
       case OS_DTB_FIELD_REF_NODE:
         {
           uint32_t ph;
-          const os_device_desc *target;
-          if (len != 4u || dst_size != sizeof(const os_device_desc *))
+          const os_device_desc *target = NULL;
+          if (dst_size != sizeof(const os_device_desc *))
+            {
+              return fail_decode(ctx, OS_TYPE_MISMATCH, "REF_NODE field size mismatch");
+            }
+          if (len == 0u)
+            {
+              memcpy(dst, &target, sizeof(const os_device_desc *));
+              return OS_RESULT_OK;
+            }
+          if (len != 4u)
             {
               return fail_decode(ctx, OS_TYPE_MISMATCH, "REF_NODE size/length mismatch");
             }
@@ -2386,7 +2331,7 @@ static os_result decode_memory_windows_node(decode_ctx *ctx,
         {
           uint64_t prev_start = (uint64_t)wins[prev].cpu_base;
           uint64_t prev_end = prev_start + ((uint64_t)wins[prev].size - 1u);
-          if (ascii_ieq(wins[prev].name, raw_name))
+          if (os_typed_ascii_ieq(wins[prev].name, raw_name))
             {
               return fail_decode(ctx, OS_CONFIG_CONFLICT,
                                  "duplicate /memory-windows name");

@@ -4,6 +4,9 @@
 #include <nuttx/typed/backend/eth.h>
 #include <nuttx/typed/backend/eth_storage.h>
 #include <nuttx/typed/backend/netdev_bridge.h>
+#ifdef OS_NETDEV_BRIDGE_HOST_TEST
+#  include <drivers/typed/net/netdev_bridge_test.h>
+#endif
 #include <nuttx/typed/eth.h>
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/types.h>
@@ -834,8 +837,8 @@ static int test_eth_full_lifecycle(void)
   TEST_CHECK(os_eth_close(h).code == OS_NOT_FOUND);
   TEST_CHECK(eth_dev->bridge.registered);
 
-  /* Platform reset tears down bridge, calls phy->shutdown BEFORE hw->shutdown */
-  os_platform_reset();
+  /* Family reset tears down bridge, calls phy->shutdown BEFORE hw->shutdown */
+  os_eth_family_reset();
   TEST_CHECK(!g_eth_storage.initialized);
   TEST_CHECK(!g_eth_storage.bridge.registered);
   TEST_CHECK(g_phy.shutdown_order > 0u && g_mac.shutdown_order > g_phy.shutdown_order);
@@ -957,7 +960,7 @@ static int test_eth_open_close_and_listener_drain(void)
   TEST_CHECK(os_eth_get_info(h2, &info).code == OS_OK);
   TEST_CHECK(os_eth_close(h2).code == OS_OK);
 
-  os_platform_reset();
+  os_eth_family_reset();
   return 0;
 }
 
@@ -1042,7 +1045,7 @@ static int test_eth_gate6_negatives(void)
     TEST_CHECK(os_eth_mdio_write(eth_dev, 1u, 32u, 0u).code == OS_INVALID_ARGUMENT);
   }
 
-  os_platform_reset();
+  os_eth_family_reset();
   return 0;
 }
 
@@ -1474,9 +1477,11 @@ static int test_eth_boot_integration(void)
   s_families[0].family_fields = k_eth_fam_fields;
   s_families[0].family_field_count =
     (uint16_t)(sizeof(k_eth_fam_fields) / sizeof(k_eth_fam_fields[0]));
+  s_families[0].flags = 0u;
   s_families[0].dev_pool = (uint8_t *)s_eth_pool;
   s_families[0].dev_stride = sizeof(os_eth_dev);
   s_families[0].dev_capacity = 1u;
+  s_families[0].reset = os_eth_family_reset;
 
   memcpy(s_boot.expected_fingerprint, k_fp, sizeof(k_fp));
   s_boot.drivers = k_drivers;

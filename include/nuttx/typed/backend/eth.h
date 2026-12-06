@@ -1,7 +1,9 @@
 #ifndef __INCLUDE_NUTTX_TYPED_BACKEND_ETH_H
 #define __INCLUDE_NUTTX_TYPED_BACKEND_ETH_H
 
-#include <nuttx/config.h>
+#ifdef __NuttX__
+#  include <nuttx/config.h>
+#endif
 #include <nuttx/typed/eth.h>
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/types.h>
@@ -99,10 +101,6 @@ void os_eth_backend_notify_rx(os_eth_dev *dev);
 void os_eth_backend_notify_tx_done(os_eth_dev *dev, uint32_t completed_count);
 void os_eth_backend_record_rx_drop(os_eth_dev *dev);
 void os_eth_backend_record_tx_error(os_eth_dev *dev);
-
-#ifdef OS_NETDEV_BRIDGE_HOST_TEST
-void os_eth_host_poll_link_once(os_eth_dev *eth_dev);
-#endif
 
 #ifdef __cplusplus
 }

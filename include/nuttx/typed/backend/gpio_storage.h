@@ -7,6 +7,7 @@
 
 #include <nuttx/typed/backend/gpio.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -42,8 +43,15 @@ struct os_gpio_dev
   bool                     stable_phys_high;
   bool                     debounce_pending;
   bool                     has_last_debounce;
-  _Alignas(uint64_t) uintptr_t sync_storage[48];
+  _Alignas(uint64_t) uint64_t sync_storage[24];
 };
+
+_Static_assert(sizeof(((struct os_gpio_dev *)0)->sync_storage) ==
+                 24u * sizeof(uint64_t),
+               "os_gpio_dev.sync_storage must be 192 bytes");
+_Static_assert((offsetof(struct os_gpio_dev, sync_storage) %
+                 _Alignof(uint64_t)) == 0u,
+               "os_gpio_dev.sync_storage must be 8-byte aligned");
 
 #ifdef __cplusplus
 }

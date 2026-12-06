@@ -1,7 +1,6 @@
 {
-  "formatVersion": 1,
-  "kind": "kernel",
   "id": "NuttX-ICS",
+  "kind": "kernel",
   "version": "1.0.0",
   "displayName": "NuttX ICS"
 }

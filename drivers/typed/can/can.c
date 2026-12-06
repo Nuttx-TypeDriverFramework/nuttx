@@ -67,25 +67,14 @@ static inline can_sync_priv *dev_priv(os_can_dev *st)
   return (can_sync_priv *)(uintptr_t)st->sync_storage;
 }
 
-static inline uint32_t sat_add_u32(uint32_t a, uint64_t b)
+static inline uint32_t sat_add_u32(uint32_t a, uint32_t b)
 {
-  uint64_t sum = (uint64_t)a + b;
-  return sum > (uint64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)sum;
+  return os_typed_sat_add_u32(a, b);
 }
 
 static inline bool deadline_expired(os_deadline deadline)
 {
-  if (deadline.monotonic_ns == 0u)
-    {
-      return true;
-    }
-
-  if (deadline.monotonic_ns == UINT64_MAX)
-    {
-      return false;
-    }
-
-  return os_typed_now_ns() >= deadline.monotonic_ns;
+  return os_typed_deadline_expired(deadline);
 }
 
 static inline os_deadline bounded_poll_deadline(os_deadline deadline)

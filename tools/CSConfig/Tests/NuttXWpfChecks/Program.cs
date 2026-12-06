@@ -289,10 +289,21 @@ internal static class Program
             void compareSnapshot(string saved, string stage)
             {
                 var live = (ConvertedConfig)typeof(CatalogWindow).GetField("config", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(window)!;
+                using (var prodDoc = JsonDocument.Parse(File.ReadAllText(saved)))
+                {
+                    var root = prodDoc.RootElement;
+                    check(root.GetProperty("kind").GetString() == "product" &&
+                          !root.TryGetProperty("formatVersion", out _) &&
+                          !root.TryGetProperty("profile", out _) &&
+                          !root.TryGetProperty("snapshot", out _),
+                        $"{stage}: saved .csconfig is pure without formatVersion, profile, or snapshot.");
+                }
                 string reference = Path.Combine(captures, stage + ".config");
+                string snapFile = Path.Combine(captures, stage + "-snapshot.json");
                 host.ConfigExporter.Export(live, new ConfigExportOptions(Path.Combine(captures, stage + ".h"), reference));
+                live.SaveDiagnosticSnapshot(snapFile);
                 var expected = File.ReadAllLines(reference);
-                using var doc = JsonDocument.Parse(File.ReadAllText(saved));
+                using var doc = JsonDocument.Parse(File.ReadAllText(snapFile));
                 var body = doc.RootElement.GetProperty("symbols");
                 foreach (var line in expected)
                 {
@@ -341,9 +352,11 @@ internal static class Program
                 check(ui<TextBlock>("State").Text.Contains("只读 · 由板级设备树 (board.cs) 硬件参数决定", StringComparison.Ordinal) &&
                     !ui<WrapPanel>("SelectorLinks").IsVisible,
                     "Hardware-locked RAM_START displays DeviceTree provenance.");
-                select("OS_UART");
-                check(ui<TextBlock>("State").Text.Contains("只读 · 当前板级设备树外设运行依赖", StringComparison.Ordinal),
+                check(window.JumpToLockedSymbol("OS_UART") &&
+                    ui<TextBlock>("State").Text.Contains("只读 · 当前板级设备树外设运行依赖", StringComparison.Ordinal),
                     "Required OS_UART displays DeviceTree peripheral dependency provenance.");
+                ui<CheckBox>("ShowHidden").IsChecked = false;
+                window.UpdateLayout();
 
                 // Verify HardwareTab in real NuttX H723 workspace.
                 var hwTab = ui<TabItem>("HardwareTab");
@@ -397,12 +410,12 @@ internal static class Program
             check(select("/dev/urandom algorithm", n => n.Kind == "choice").Visible, "GPT utility wakes up /dev/urandom algorithm choice.");
             ApplicationCommands.Save.Execute(null, window);
             compareSnapshot(userFile, "mkgpt");
-            using (var doc = JsonDocument.Parse(File.ReadAllText(userFile)))
+            using (var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(captures, "mkgpt-snapshot.json"))))
             {
                 var urandom = doc.RootElement.GetProperty("symbols").GetProperty("CONFIG_DEV_URANDOM");
                 check(urandom.GetProperty("userValue").GetString() == "n" && urandom.GetProperty("effectiveValue").GetString() == "y" &&
                     urandom.GetProperty("reasons").EnumerateArray().Any(r => r.GetProperty("inputs").EnumerateArray().Any(i => i.GetString() == "CONFIG_FSUTILS_MKGPT")),
-                    "MKGPT snapshot records the explicit n, effective y and FSUTILS_MKGPT source together.");
+                    "MKGPT diagnostic snapshot records the explicit n, effective y and FSUTILS_MKGPT source together.");
             }
             reopen(userFile);
             alternate = Path.Combine(workspace, "kernel-apps.csconfig");
@@ -449,7 +462,10 @@ internal static class Program
             compareSnapshot(multiple, "two-sources");
             void checkSources(string saved, string value, params string[] inputs)
             {
-                using var doc = JsonDocument.Parse(File.ReadAllText(saved));
+                var live = (ConvertedConfig)typeof(CatalogWindow).GetField("config", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(window)!;
+                string diag = Path.Combine(captures, Path.GetFileNameWithoutExtension(saved) + "-diag.json");
+                live.SaveDiagnosticSnapshot(diag);
+                using var doc = JsonDocument.Parse(File.ReadAllText(diag));
                 var fp = doc.RootElement.GetProperty("symbols").GetProperty("CONFIG_LIBC_FLOATINGPOINT");
                 var reasons = fp.TryGetProperty("reasons", out var list) ? list.EnumerateArray().ToArray() : [];
                 check(fp.GetProperty("userValue").GetString() == "n" && fp.GetProperty("effectiveValue").GetString() == value &&

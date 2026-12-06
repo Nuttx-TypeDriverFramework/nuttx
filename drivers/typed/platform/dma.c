@@ -7,10 +7,7 @@
 #include <nuttx/typed/dma.h>
 #ifdef __NuttX__
 #  include <assert.h>
-#  include <nuttx/kmalloc.h>
 #  include <nuttx/mm/mm.h>
-#else
-#  include <stdlib.h>
 #endif
 #include <stdio.h>
 #include <string.h>
@@ -25,37 +22,20 @@
 
 #define DMA_SMALL_CAND_CAP          16u
 
-#ifdef __NuttX__
 static inline void *dma_meta_zalloc(size_t bytes)
 {
-  return kmm_zalloc(bytes);
+  return os_typed_zalloc(bytes);
 }
 
 static inline void *dma_meta_malloc(size_t bytes)
 {
-  return kmm_malloc(bytes);
+  return os_typed_malloc(bytes);
 }
 
 static inline void dma_meta_free(void *ptr)
 {
-  kmm_free(ptr);
+  os_typed_free(ptr);
 }
-#else
-static inline void *dma_meta_zalloc(size_t bytes)
-{
-  return calloc(1u, bytes);
-}
-
-static inline void *dma_meta_malloc(size_t bytes)
-{
-  return malloc(bytes);
-}
-
-static inline void dma_meta_free(void *ptr)
-{
-  free(ptr);
-}
-#endif
 
 #ifdef __NuttX__
 typedef struct dma_heap_backend
@@ -230,34 +210,6 @@ static dma_heap_slot *alloc_heap_slot_with_name(const char *name)
 
   memcpy(node->name, name, name_len + 1u);
   return node;
-}
-
-static bool ascii_ieq(const char *a, const char *b)
-{
-  if (a == NULL || b == NULL)
-    {
-      return false;
-    }
-
-  while (*a != '\0' && *b != '\0')
-    {
-      char ca = *a++;
-      char cb = *b++;
-      if (ca >= 'A' && ca <= 'Z')
-        {
-          ca = (char)(ca + ('a' - 'A'));
-        }
-      if (cb >= 'A' && cb <= 'Z')
-        {
-          cb = (char)(cb + ('a' - 'A'));
-        }
-      if (ca != cb)
-        {
-          return false;
-        }
-    }
-
-  return (*a == '\0' && *b == '\0');
 }
 
 static bool any_heap_op_active_locked(void)
@@ -1043,7 +995,7 @@ static os_result build_topology_plan(const os_memory_topology *topo,
 
       for (j = 0u; j < plan_count; j++)
         {
-          if (ascii_ieq(plan[j].name, hd->name))
+          if (os_typed_ascii_ieq(plan[j].name, hd->name))
             {
               return dma_res(OS_CONFIG_CONFLICT);
             }
@@ -1608,7 +1560,7 @@ os_result os_dma_register_heap(const os_dma_heap_desc *desc)
         {
           continue;
         }
-      if (ascii_ieq(h->name, desc->name) ||
+      if (os_typed_ascii_ieq(h->name, desc->name) ||
           (h->size > 0u &&
            ranges_overlap(h->cpu_base, h->size,
                           desc->cpu_base, desc->size)))
@@ -1739,7 +1691,7 @@ os_result os_dma_unregister_heap(const char *heap_name)
 
   for (h = g_dma_heaps_head; h != NULL; h = h->next)
     {
-      if (h->active && ascii_ieq(h->name, heap_name))
+      if (h->active && os_typed_ascii_ieq(h->name, heap_name))
         {
           target = h;
           break;
@@ -2042,12 +1994,33 @@ os_result os_dma_get_heap_info(uint32_t index,
   return OS_RESULT_OK;
 }
 
-static bool cand_should_precede(const dma_heap_cand_key *a,
-                                const dma_heap_cand_key *b)
+static uint8_t heap_tier_rank(uint8_t preference, os_dma_alloc_policy policy)
 {
-  if (a->preference != b->preference)
+  if (policy == OS_DMA_ALLOC_LARGE)
     {
-      return a->preference < b->preference;
+      if (preference == (uint8_t)OS_DMA_HEAP_EXTERNAL_BULK)
+        {
+          return 0u;
+        }
+      if (preference == (uint8_t)OS_DMA_HEAP_ONCHIP_FAST)
+        {
+          return 1u;
+        }
+    }
+
+  return preference;
+}
+
+static bool cand_should_precede(const dma_heap_cand_key *a,
+                                const dma_heap_cand_key *b,
+                                os_dma_alloc_policy policy)
+{
+  uint8_t rank_a = heap_tier_rank(a->preference, policy);
+  uint8_t rank_b = heap_tier_rank(b->preference, policy);
+
+  if (rank_a != rank_b)
+    {
+      return rank_a < rank_b;
     }
   if (a->specificity != b->specificity)
     {
@@ -2060,7 +2033,9 @@ static bool cand_should_precede(const dma_heap_cand_key *a,
   return a->order_idx < b->order_idx;
 }
 
-static void sort_heap_candidates(dma_heap_cand_key *cands, uint32_t count)
+static void sort_heap_candidates(dma_heap_cand_key *cands,
+                                 uint32_t count,
+                                 os_dma_alloc_policy policy)
 {
   uint32_t i;
   uint32_t j;
@@ -2069,7 +2044,7 @@ static void sort_heap_candidates(dma_heap_cand_key *cands, uint32_t count)
     {
       dma_heap_cand_key key = cands[i];
       j = i;
-      while (j > 0u && cand_should_precede(&key, &cands[j - 1u]))
+      while (j > 0u && cand_should_precede(&key, &cands[j - 1u], policy))
         {
           cands[j] = cands[j - 1u];
           j--;
@@ -2078,8 +2053,9 @@ static void sort_heap_candidates(dma_heap_cand_key *cands, uint32_t count)
     }
 }
 
-/* Collect all active heaps reachable by master_id and pin active_ops++ on
- * every collected slot while holding g_dma_lock (prevents concurrent free).
+/* Collect all active heaps reachable by master_id (or all active CPU-RW heaps
+ * when master_id == OS_DMA_MASTER_CPU) and pin active_ops++ on every collected
+ * slot while holding g_dma_lock (prevents concurrent free).
  * Fastpath (<= 16 candidates): zero heap allocation using small_buf on stack.
  * Slowpath (> 16 candidates): temporary KRN_HEAP buffer freed by caller.
  */
@@ -2092,7 +2068,8 @@ static os_result acquire_heap_candidates(
     uint16_t *out_max_line,
     bool *out_has_topo)
 {
-  uint64_t master_bit = UINT64_C(1) << master_id;
+  bool any_cpu_heap = (master_id == OS_DMA_MASTER_CPU);
+  uint64_t master_bit = any_cpu_heap ? 0ULL : (UINT64_C(1) << master_id);
   dma_heap_cand_key *buf = small_buf;
   uint32_t cap = DMA_SMALL_CAND_CAP;
   bool is_heap = false;
@@ -2126,7 +2103,8 @@ static os_result acquire_heap_candidates(
 
       for (h = g_dma_heaps_head; h != NULL; h = h->next)
         {
-          if (h->active && (h->master_mask & master_bit) != 0ULL)
+          if (h->active &&
+              (any_cpu_heap || (h->master_mask & master_bit) != 0ULL))
             {
               match_count++;
             }
@@ -2163,7 +2141,7 @@ static os_result acquire_heap_candidates(
         {
           const os_memory_window *w = &g_windows[i];
           if ((w->access & OS_MEMORY_ACCESS_RW) == OS_MEMORY_ACCESS_RW &&
-              (w->master_mask & master_bit) != 0ULL &&
+              (any_cpu_heap || (w->master_mask & master_bit) != 0ULL) &&
               w->cache_line_bytes > max_line)
             {
               max_line = w->cache_line_bytes;
@@ -2177,7 +2155,7 @@ static os_result acquire_heap_candidates(
             {
               continue;
             }
-          if ((h->master_mask & master_bit) != 0ULL)
+          if (any_cpu_heap || (h->master_mask & master_bit) != 0ULL)
             {
               h->active_ops++;
               buf[match_count].slot = h;
@@ -2210,6 +2188,7 @@ static os_result acquire_heap_candidates(
 }
 
 os_result os_dma_alloc(uint8_t master_id,
+                       os_dma_alloc_policy policy,
                        size_t bytes,
                        size_t align,
                        uint8_t **out_cpu_addr,
@@ -2221,6 +2200,7 @@ os_result os_dma_alloc(uint8_t master_id,
   uint32_t cand_count = 0u;
   uint16_t max_master_line = 0u;
   bool has_topo = false;
+  bool any_cpu_heap;
   uint64_t master_bit;
   irqstate_t flags;
   os_result res;
@@ -2240,8 +2220,9 @@ os_result os_dma_alloc(uint8_t master_id,
       return dma_res(OS_INVALID_CONTEXT);
     }
 
-  if (master_id == 0u || master_id >= 64u || bytes == 0u ||
-      out_cpu_addr == NULL)
+  if (master_id >= 64u ||
+      (policy != OS_DMA_ALLOC_FAST && policy != OS_DMA_ALLOC_LARGE) ||
+      bytes == 0u || out_cpu_addr == NULL)
     {
       return dma_res(OS_INVALID_ARGUMENT);
     }
@@ -2252,7 +2233,8 @@ os_result os_dma_alloc(uint8_t master_id,
       return dma_res(OS_INVALID_ARGUMENT);
     }
 
-  master_bit = UINT64_C(1) << master_id;
+  any_cpu_heap = (master_id == OS_DMA_MASTER_CPU);
+  master_bit = any_cpu_heap ? 0ULL : (UINT64_C(1) << master_id);
 
   res = acquire_heap_candidates(master_id, small_cands, &cands,
                                 &cands_on_heap, &cand_count,
@@ -2267,7 +2249,7 @@ os_result os_dma_alloc(uint8_t master_id,
       return dma_res(has_topo ? OS_DMA_UNREACHABLE : OS_UNAVAILABLE);
     }
 
-  sort_heap_candidates(cands, cand_count);
+  sort_heap_candidates(cands, cand_count, policy);
 
   /* Try each candidate heap outside g_dma_lock (active_ops already pinned!) */
   for (i = 0u; i < cand_count; i++)
@@ -2293,7 +2275,8 @@ os_result os_dma_alloc(uint8_t master_id,
       bool size_overflow = false;
 
       flags = spin_lock_irqsave(&g_dma_lock);
-      if (!slot->active || (slot->master_mask & master_bit) == 0ULL)
+      if (!slot->active ||
+          (!any_cpu_heap && (slot->master_mask & master_bit) == 0ULL))
         {
           if (slot->active_ops > 0u)
             {
@@ -2366,7 +2349,7 @@ os_result os_dma_alloc(uint8_t master_id,
               if (lookup_live_window_snapshot((uintptr_t)ptr, aligned_bytes,
                                               &win, &cache_ops, NULL) &&
                   (win.access & OS_MEMORY_ACCESS_RW) == OS_MEMORY_ACCESS_RW &&
-                  (win.master_mask & master_bit) != 0ULL)
+                  (any_cpu_heap || (win.master_mask & master_bit) != 0ULL))
                 {
                   bool line_ok = true;
                   if (win.cache_policy != OS_CACHE_POLICY_NONE)
@@ -2470,6 +2453,170 @@ os_result os_dma_alloc(uint8_t master_id,
   return dma_res(OS_NO_MEMORY);
 }
 
+os_result os_dma_resolve_range(uint8_t master_id,
+                               uintptr_t cpu_addr,
+                               size_t len,
+                               uint8_t req_access,
+                               uintptr_t *out_dma_addr)
+{
+  os_memory_window win;
+  bool has_topo = false;
+
+  if (out_dma_addr != NULL)
+    {
+      *out_dma_addr = 0u;
+    }
+
+  if (master_id >= 64u || len == 0u ||
+      (req_access & ~OS_DMA_VALID_ACCESS_MASK) != 0u ||
+      cpu_addr > UINTPTR_MAX - (len - 1u))
+    {
+      return dma_res(OS_INVALID_ARGUMENT);
+    }
+
+  memset(&win, 0, sizeof(win));
+  if (!lookup_live_window_snapshot(cpu_addr, len, &win, NULL, &has_topo))
+    {
+      return dma_res(has_topo ? OS_DMA_UNREACHABLE : OS_UNAVAILABLE);
+    }
+
+  if ((win.access & req_access) != req_access)
+    {
+      return dma_res(OS_PERMISSION_DENIED);
+    }
+
+  if (master_id != OS_DMA_MASTER_CPU)
+    {
+      uint64_t master_bit = UINT64_C(1) << master_id;
+      if ((win.master_mask & master_bit) == 0ULL)
+        {
+          return dma_res(OS_DMA_UNREACHABLE);
+        }
+    }
+
+  if (out_dma_addr != NULL)
+    {
+      *out_dma_addr = win.dma_base + (cpu_addr - win.cpu_base);
+    }
+
+  return OS_RESULT_OK;
+}
+
+os_result os_dma_sync_range(uintptr_t cpu_addr,
+                            size_t len,
+                            os_dma_sync_op op)
+{
+  os_memory_window win;
+  const os_cache_ops *cache_ops = NULL;
+  bool has_topo = false;
+  uintptr_t c_start = 0u;
+  size_t c_len = 0u;
+
+  if (len == 0u || cpu_addr > UINTPTR_MAX - (len - 1u) ||
+      (op != OS_DMA_SYNC_CLEAN &&
+       op != OS_DMA_SYNC_INVALIDATE &&
+       op != OS_DMA_SYNC_CLEAN_INVALIDATE))
+    {
+      return dma_res(OS_INVALID_ARGUMENT);
+    }
+
+  memset(&win, 0, sizeof(win));
+  if (!lookup_live_window_snapshot(cpu_addr, len, &win, &cache_ops, &has_topo))
+    {
+      return dma_res(has_topo ? OS_DMA_UNREACHABLE : OS_UNAVAILABLE);
+    }
+
+  if (win.cache_policy == OS_CACHE_POLICY_NONE)
+    {
+      return OS_RESULT_OK;
+    }
+
+  if (op == OS_DMA_SYNC_CLEAN &&
+      (win.cache_policy == OS_CACHE_POLICY_WRITE_THROUGH ||
+       (win.access & OS_MEMORY_ACCESS_WRITE) == 0u))
+    {
+      return OS_RESULT_OK;
+    }
+
+  if (win.cache_line_bytes == 0u ||
+      (win.cache_line_bytes & (win.cache_line_bytes - 1u)) != 0u)
+    {
+      return dma_res(OS_CONFIG_CONFLICT);
+    }
+
+  if (op == OS_DMA_SYNC_INVALIDATE)
+    {
+      /* Raw INVALIDATE must never round outward across unaligned boundaries
+       * (could discard unrelated dirty neighbor data sharing the cache line).
+       */
+      if ((cpu_addr % (uintptr_t)win.cache_line_bytes) != 0u ||
+          (len % (size_t)win.cache_line_bytes) != 0u)
+        {
+          return dma_res(OS_ALIGNMENT_ERROR);
+        }
+
+      if (cache_ops == NULL || cache_ops->invalidate == NULL)
+        {
+          return dma_res(OS_CONFIG_CONFLICT);
+        }
+
+      cache_ops->invalidate(cpu_addr, len);
+      return OS_RESULT_OK;
+    }
+
+  if (!cache_align_range(cpu_addr, len, win.cache_line_bytes,
+                         &c_start, &c_len))
+    {
+      return dma_res(OS_CONFIG_CONFLICT);
+    }
+
+  if (cache_ops == NULL)
+    {
+      return dma_res(OS_CONFIG_CONFLICT);
+    }
+
+  if (op == OS_DMA_SYNC_CLEAN)
+    {
+      if (cache_ops->clean != NULL)
+        {
+          cache_ops->clean(c_start, c_len);
+          return OS_RESULT_OK;
+        }
+      if (cache_ops->clean_invalidate != NULL)
+        {
+          cache_ops->clean_invalidate(c_start, c_len);
+          return OS_RESULT_OK;
+        }
+      return dma_res(OS_CONFIG_CONFLICT);
+    }
+
+  /* OS_DMA_SYNC_CLEAN_INVALIDATE */
+  if (win.cache_policy == OS_CACHE_POLICY_WRITE_BACK &&
+      (win.access & OS_MEMORY_ACCESS_WRITE) != 0u)
+    {
+      if (cache_ops->clean_invalidate != NULL)
+        {
+          cache_ops->clean_invalidate(c_start, c_len);
+          return OS_RESULT_OK;
+        }
+      if (cache_ops->clean != NULL && cache_ops->invalidate != NULL)
+        {
+          cache_ops->clean(c_start, c_len);
+          cache_ops->invalidate(c_start, c_len);
+          return OS_RESULT_OK;
+        }
+      return dma_res(OS_CONFIG_CONFLICT);
+    }
+
+  if (cache_ops->invalidate == NULL)
+    {
+      return dma_res(OS_CONFIG_CONFLICT);
+    }
+
+  cache_ops->invalidate(c_start, c_len);
+  return OS_RESULT_OK;
+}
+
 os_result os_dma_alloc_from_heap(const char *heap_name,
                                  size_t bytes,
                                  size_t align,
@@ -2529,7 +2676,7 @@ os_result os_dma_alloc_from_heap(const char *heap_name,
     {
       for (h = g_dma_heaps_head; h != NULL; h = h->next)
         {
-          if (h->active && ascii_ieq(h->name, heap_name))
+          if (h->active && os_typed_ascii_ieq(h->name, heap_name))
             {
               target = h;
               target->active_ops++;
@@ -2832,7 +2979,7 @@ uint32_t os_dma_max_bounce_block(uint8_t master_id)
       return 0u;
     }
 
-  sort_heap_candidates(cands, cand_count);
+  sort_heap_candidates(cands, cand_count, OS_DMA_ALLOC_FAST);
 
   for (i = 0u; i < cand_count; i++)
     {
@@ -3098,6 +3245,7 @@ static os_result prepare_internal(uint8_t dir,
 
       /* Sole bounce path: borrow cache-line-isolated memory from heaps[] */
       alloc_res = os_dma_alloc(master_id,
+                               OS_DMA_ALLOC_FAST,
                                (size_t)rounded_len,
                                (size_t)align,
                                &dma_buf,
@@ -3846,8 +3994,8 @@ static os_result alloc_internal_bounce_block(uint8_t master_id,
       req = max_bytes;
     }
 
-  alloc_res = os_dma_alloc(master_id, (size_t)req, (size_t)align,
-                           &dma_buf, &bus_addr);
+  alloc_res = os_dma_alloc(master_id, OS_DMA_ALLOC_FAST, (size_t)req,
+                           (size_t)align, &dma_buf, &bus_addr);
   if (alloc_res.code != OS_OK)
     {
       return alloc_res;
@@ -4223,23 +4371,21 @@ os_result os_dma_prepare_fixed_byte(uint8_t master_id,
 static uint32_t dma_crc32_ieee_volatile(const volatile uint8_t *data, size_t len)
 {
   uint32_t crc = UINT32_C(0xFFFFFFFF);
-  size_t i;
+  uint8_t chunk[32];
+  size_t off = 0u;
 
-  for (i = 0u; i < len; i++)
+  while (off < len)
     {
-      int bit;
-      crc ^= (uint32_t)data[i];
-      for (bit = 0; bit < 8; bit++)
+      size_t n = (len - off) > sizeof(chunk) ? sizeof(chunk) : (len - off);
+      size_t i;
+
+      for (i = 0u; i < n; i++)
         {
-          if ((crc & 1u) != 0u)
-            {
-              crc = (crc >> 1) ^ UINT32_C(0xEDB88320);
-            }
-          else
-            {
-              crc >>= 1;
-            }
+          chunk[i] = data[off + i];
         }
+
+      crc = os_typed_crc32_ieee_update(crc, chunk, n);
+      off += n;
     }
 
   return crc ^ UINT32_C(0xFFFFFFFF);
@@ -4580,7 +4726,7 @@ os_result os_dma_apply_onchip_heaps(
             {
               continue;
             }
-          if (ascii_ieq(h->name, node->name) ||
+          if (os_typed_ascii_ieq(h->name, node->name) ||
               (h->size > 0u &&
                ranges_overlap(h->cpu_base, h->size,
                               node->cpu_base, node->size)))
@@ -4593,7 +4739,7 @@ os_result os_dma_apply_onchip_heaps(
 
       for (j = 0u; j < allocated; j++)
         {
-          if (ascii_ieq(nodes[j]->name, node->name) ||
+          if (os_typed_ascii_ieq(nodes[j]->name, node->name) ||
               ranges_overlap(nodes[j]->cpu_base, nodes[j]->size,
                              node->cpu_base, node->size))
             {

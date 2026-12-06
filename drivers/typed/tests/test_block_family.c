@@ -947,9 +947,11 @@ static const os_family_entry g_test_families[] =
     .family_config_align = _Alignof(os_block_family_config_t),
     .family_fields       = g_block_fam_fields,
     .family_field_count  = 5u,
+    .flags               = OS_FAMILY_FLAG_SESSION_PARKED,
     .dev_pool            = (uint8_t *)g_block_devs,
     .dev_stride          = sizeof(os_block_dev),
-    .dev_capacity        = 2u
+    .dev_capacity        = 2u,
+    .reset               = os_block_family_reset
   }
 };
 
@@ -3078,11 +3080,12 @@ static int test_device_media_watch_and_automount_helpers(void)
                                   OS_BLOCK_EV_MEDIA_INSERTED,
                                   NULL).code == OS_OK);
 
-  /* Capacity limit check (8 concurrent watchers max -> 9th returns OS_NO_MEMORY) */
+  /* Unlimited concurrent watchers (> 8 batch size, multi-chunk ISR-safe dispatch!) */
   {
-    media_watch_sink extra_sinks[7];
+    media_watch_sink extra_sinks[20];
     uint32_t k;
-    for (k = 0u; k < 6u; k++)
+
+    for (k = 0u; k < 20u; k++)
       {
         memset(&extra_sinks[k], 0, sizeof(extra_sinks[k]));
         extra_sinks[k].base.on_event = media_watch_on_event;
@@ -3091,19 +3094,120 @@ static int test_device_media_watch_and_automount_helpers(void)
                                         OS_BLOCK_EV_MEDIA_REMOVED,
                                         NULL).code == OS_OK);
       }
-    memset(&extra_sinks[6], 0, sizeof(extra_sinks[6]));
-    extra_sinks[6].base.on_event = media_watch_on_event;
-    TEST_CHECK(os_block_watch_media(&k_alias_sdcard,
-                                    &extra_sinks[6].base,
-                                    OS_BLOCK_EV_MEDIA_REMOVED,
-                                    NULL).code == OS_NO_MEMORY);
-    for (k = 0u; k < 6u; k++)
+
+    /* Fire REMOVED -> all 20 extra watchers + media_sink receive it across 3 chunks */
+    InterlockedExchange(&media_sink.count, 0);
+    InterlockedExchange(&media_sink.events, 0);
+    os_block_backend_notify_event(g_mock_hw.port, OS_BLOCK_EV_MEDIA_REMOVED);
+    TEST_CHECK(media_sink.count == 1 &&
+               media_sink.events == (LONG)OS_BLOCK_EV_MEDIA_REMOVED);
+    for (k = 0u; k < 20u; k++)
       {
-        TEST_CHECK(os_block_unwatch_media(&k_alias_sdcard,
-                                          &extra_sinks[k].base).code == OS_OK);
+        TEST_CHECK(extra_sinks[k].count == 1 &&
+                   extra_sinks[k].events == (LONG)OS_BLOCK_EV_MEDIA_REMOVED);
+      }
+    InterlockedExchange(&media_sink.count, 0);
+    InterlockedExchange(&media_sink.events, 0);
+
+    /* Concurrent unwatch of a chunk-1+ watcher while chunk-0 callback blocks!
+     * Watchers are prepended at head, so extra_sinks[19] is at head (chunk 0)
+     * and extra_sinks[0..11] sit in later chunks!
+     */
+    {
+      HANDLE cb_entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+      HANDLE cb_release = CreateEventW(NULL, TRUE, FALSE, NULL);
+      media_notify_worker_ctx nctx;
+      unwatch_worker_ctx uctx;
+      HANDLE th_notify;
+      HANDLE th_unwatch;
+
+      TEST_CHECK(cb_entered != NULL && cb_release != NULL);
+      for (k = 0u; k < 20u; k++)
+        {
+          InterlockedExchange(&extra_sinks[k].count, 0);
+          InterlockedExchange(&extra_sinks[k].events, 0);
+        }
+      extra_sinks[19].entered_ev = cb_entered;
+      extra_sinks[19].release_ev = cb_release;
+
+      nctx.port = g_mock_hw.port;
+      nctx.events = OS_BLOCK_EV_MEDIA_REMOVED;
+      th_notify = CreateThread(NULL, 0, media_notify_worker_proc, &nctx, 0, NULL);
+      TEST_CHECK(th_notify != NULL);
+      TEST_CHECK(WaitForSingleObject(cb_entered, 2000u) == WAIT_OBJECT_0);
+
+      /* Unwatch extra_sinks[5] (in a later chunk) while chunk 0 is blocked */
+      memset(&uctx, 0, sizeof(uctx));
+      uctx.alias = &k_alias_sdcard;
+      uctx.listener = &extra_sinks[5].base;
+      th_unwatch = CreateThread(NULL, 0, unwatch_worker_proc, &uctx, 0, NULL);
+      TEST_CHECK(th_unwatch != NULL);
+
+      Sleep(25);
+      TEST_CHECK(InterlockedCompareExchange(&uctx.done, 0, 0) == 0);
+
+      SetEvent(cb_release);
+      TEST_CHECK(WaitForSingleObject(th_notify, 2000u) == WAIT_OBJECT_0);
+      TEST_CHECK(WaitForSingleObject(th_unwatch, 2000u) == WAIT_OBJECT_0);
+      CloseHandle(th_notify);
+      CloseHandle(th_unwatch);
+      CloseHandle(cb_entered);
+      CloseHandle(cb_release);
+
+      extra_sinks[19].entered_ev = NULL;
+      extra_sinks[19].release_ev = NULL;
+      TEST_CHECK(uctx.res.code == OS_OK);
+      /* Unwatched chunk-1 watcher was skipped; all other 19 received event! */
+      TEST_CHECK(extra_sinks[5].count == 0);
+      for (k = 0u; k < 20u; k++)
+        {
+          if (k != 5u)
+            {
+              TEST_CHECK(extra_sinks[k].count == 1);
+            }
+        }
+      TEST_CHECK(os_block_unwatch_media(&k_alias_sdcard,
+                                        &extra_sinks[5].base).code == OS_NOT_FOUND);
+    }
+
+    for (k = 0u; k < 20u; k++)
+      {
+        if (k != 5u)
+          {
+            TEST_CHECK(os_block_unwatch_media(&k_alias_sdcard,
+                                              &extra_sinks[k].base).code == OS_OK);
+          }
       }
     TEST_CHECK(os_block_unwatch_media(&k_alias_sdcard,
                                       &extra_sinks[0].base).code == OS_NOT_FOUND);
+    InterlockedExchange(&media_sink.count, 0);
+    InterlockedExchange(&media_sink.events, 0);
+  }
+
+  /* Direct device-descriptor APIs: os_block_watch_media_device / unwatch / open_device */
+  {
+    media_watch_sink dev_sink;
+    const os_device_desc *blk_dev = g_mock_hw.port->dev;
+
+    memset(&dev_sink, 0, sizeof(dev_sink));
+    dev_sink.base.on_event = media_watch_on_event;
+    TEST_CHECK(os_block_watch_media_device(NULL, &dev_sink.base,
+                                           OS_BLOCK_EV_MEDIA_INSERTED).code ==
+               OS_INVALID_ARGUMENT);
+    TEST_CHECK(os_block_watch_media_device(blk_dev, &dev_sink.base,
+                                           OS_BLOCK_EV_MEDIA_INSERTED).code ==
+               OS_OK);
+    os_block_backend_notify_event(g_mock_hw.port, OS_BLOCK_EV_MEDIA_INSERTED);
+    TEST_CHECK(dev_sink.count == 1 &&
+               dev_sink.events == (LONG)OS_BLOCK_EV_MEDIA_INSERTED);
+    TEST_CHECK(os_block_unwatch_media_device(blk_dev, &dev_sink.base).code ==
+               OS_OK);
+    TEST_CHECK(os_block_unwatch_media_device(blk_dev, &dev_sink.base).code ==
+               OS_NOT_FOUND);
+    InterlockedExchange(&media_sink.count, 0);
+    InterlockedExchange(&media_sink.events, 0);
+    InterlockedExchange(&second_sink.count, 0);
+    InterlockedExchange(&second_sink.events, 0);
   }
 
   /* Invalid mask rejected */
@@ -3167,7 +3271,8 @@ static int test_device_media_watch_and_automount_helpers(void)
   InterlockedExchange(&media_sink.count, 0);
   InterlockedExchange(&media_sink.events, 0);
 
-  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(os_block_open_device(g_mock_hw.port->dev, &blk).code == OS_OK);
+  TEST_CHECK(blk.v != OS_BLOCK_INVALID.v);
   memset(&raw_sink, 0, sizeof(raw_sink));
   raw_sink.base.on_event = media_watch_on_event;
   TEST_CHECK(os_block_set_listener(blk,
@@ -3255,15 +3360,24 @@ static int test_device_media_watch_and_automount_helpers(void)
 
   TEST_CHECK(os_block_automount_start(&k_alias_opt_sdcard, "/mnt/sd", "vfat").code ==
              OS_UNSUPPORTED);
-  TEST_CHECK(os_block_automount_stop().code == OS_UNSUPPORTED);
+  TEST_CHECK(os_block_automount_stop_all().code == OS_UNSUPPORTED);
   TEST_CHECK(os_block_automount_suspend(&k_alias_opt_sdcard, false).code == OS_OK);
   TEST_CHECK(os_block_automount_resume(&k_alias_opt_sdcard).code == OS_OK);
   TEST_CHECK(os_block_automount_suspend_path("/dev/typed/sdcard", true).code == OS_OK);
   TEST_CHECK(os_block_automount_resume_path("/dev/typed/sdcard").code == OS_OK);
-  memset(&am_info, 0xFF, sizeof(am_info));
-  TEST_CHECK(os_block_automount_get_info(&am_info).code == OS_UNSUPPORTED);
-  TEST_CHECK(!am_info.running && !am_info.mounted && !am_info.suspended);
-  TEST_CHECK(am_info.dev_path[0] == '\0' && am_info.mount_point[0] == '\0');
+  {
+    char dev_buf[32] = "dirty";
+    char mp_buf[32] = "dirty";
+    memset(&am_info, 0xFF, sizeof(am_info));
+    TEST_CHECK(os_block_automount_get_info_alias(&k_alias_opt_sdcard,
+                                                 &am_info,
+                                                 dev_buf, sizeof(dev_buf),
+                                                 mp_buf, sizeof(mp_buf)).code ==
+               OS_UNSUPPORTED);
+    TEST_CHECK(!am_info.running && !am_info.mounted && !am_info.suspended);
+    TEST_CHECK(am_info.dev_path == NULL && am_info.mount_point == NULL);
+    TEST_CHECK(dev_buf[0] == '\0' && mp_buf[0] == '\0');
+  }
   os_block_automount_boot();
 
   /* 6) DerivedBoard without TF card (0 block devices in DTB):

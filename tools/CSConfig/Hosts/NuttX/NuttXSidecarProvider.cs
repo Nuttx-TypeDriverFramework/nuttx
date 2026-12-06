@@ -17,9 +17,6 @@ namespace CSConfig.NuttX
 {
     internal static class NuttXSidecarProvider
     {
-        private static readonly Regex DefconfigIncludeRegex =
-            new(@"^#include\s+(?:""([^""]+)""|<([^>]+)>)\s*$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
         public static string DefaultRepoRoot { get; } = ResolveDefaultRepoRoot();
 
         private static string ResolveDefaultRepoRoot()
@@ -137,7 +134,7 @@ namespace CSConfig.NuttX
         public static CatalogBuildResult BuildSelectedCatalog(
             IReadOnlyList<(string Prefix, string RootDir, bool IsModule)> roots,
             string externalSymbolsPath,
-            string rootDefconfigPath)
+            string rootBaselinePath)
         {
             var specs = roots.Select(r => new SidecarRootSpec(
                 r.Prefix,
@@ -146,55 +143,11 @@ namespace CSConfig.NuttX
                 MarkerFileName: r.IsModule ? "module.json" : null,
                 ExcludedRelativeSubpaths: r.Prefix == "nuttx" ? ["tools/CSConfig"] : null)).ToArray();
 
-            var extraInputs = CollectDefconfigChain(Path.GetFullPath(rootDefconfigPath));
+            ExtraRuleInput[] extraInputs = [new ExtraRuleInput("baseline", Path.GetFullPath(rootBaselinePath))];
             return SidecarCompiler.BuildCatalog(specs, externalSymbolsPath, extraInputs);
         }
 
         public static ConfigModule[] LoadModulesFromDllPath(string dllPath, string? immutableCacheDllPath = null) =>
             SidecarCompiler.LoadModulesFromDllPath(dllPath, immutableCacheDllPath);
-
-        private static IReadOnlyList<ExtraRuleInput> CollectDefconfigChain(string rootDefconfig)
-        {
-            var results = new List<ExtraRuleInput>();
-            string rootFile = Path.GetFullPath(rootDefconfig);
-            string rootDir = Path.GetDirectoryName(rootFile)!;
-            var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-            var visited = new HashSet<string>(cmp);
-
-            void Walk(string current, string label)
-            {
-                string full = Path.GetFullPath(current);
-                if (!visited.Add(full)) return;
-                results.Add(new ExtraRuleInput(label, full));
-                string text = File.ReadAllText(full, Encoding.UTF8);
-                string curDir = Path.GetDirectoryName(full)!;
-                foreach (string line in text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'))
-                {
-                    var m = DefconfigIncludeRegex.Match(line.Trim());
-                    if (!m.Success) continue;
-                    string target = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value;
-                    string parent1 = Directory.GetParent(rootDir)?.FullName ?? rootDir;
-                    string parent2 = Directory.GetParent(parent1)?.FullName ?? parent1;
-                    string[] candidates =
-                    [
-                        Path.Combine(curDir, target),
-                        Path.Combine(parent2, "common", "configs", target),
-                        Path.Combine(parent1, "common", target),
-                        Path.Combine(rootDir, target)
-                    ];
-                    foreach (string candidate in candidates)
-                    {
-                        if (File.Exists(candidate))
-                        {
-                            Walk(candidate, "defconfig:" + target);
-                            break;
-                        }
-                    }
-                }
-            }
-
-            Walk(rootFile, "defconfig");
-            return results;
-        }
     }
 }

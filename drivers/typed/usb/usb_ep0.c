@@ -96,8 +96,8 @@ static void ep0_send_next_in_chunk(os_usb_dev_port *port)
   tx_ptr = port->ep0_in_ptr;
 
   /* OTHER_SPEED_CONFIGURATION: patch only byte 1 (bDescriptorType = 0x07)
-   * inside the first 64B packet via ep0_buf; all subsequent chunks stream
-   * zero-copy directly from the original config descriptor with zero 512B cap.
+   * inside the first 64B packet via ep0_buf; subsequent chunks stream
+   * packet-by-packet from the original config descriptor with zero 512B cap.
    */
   if (port->ep0_in_other_speed && port->ep0_in_sent == 0u)
     {
@@ -109,16 +109,14 @@ static void ep0_send_next_in_chunk(os_usb_dev_port *port)
         }
       tx_ptr = port->config.ep0_buf;
     }
-  else if (port->use_dma && chunk > 0u &&
-           ((((uintptr_t)tx_ptr) & 3u) != 0u ||
-            (tx_ptr >= port->serial_desc &&
-             tx_ptr < port->serial_desc + sizeof(port->serial_desc))))
+  else if (port->use_dma && chunk > 0u && tx_ptr != port->config.ep0_buf)
     {
-      /* Copy unaligned source (e.g. 2B-aligned string_table frame) or port-resident
-       * serial_desc (which may live outside USB DMA windows such as DTCM) into
-       * 32B-aligned DMA-reachable ep0_buf.
+      /* Stage EP0 IN chunk (<= OS_USB_EP0_MPS) through the cache-line-aligned,
+       * DMA-reachable ep0_buf so arbitrary descriptor/string/runtime sources
+       * (e.g. unaligned string_table frames or DTCM-resident buffers) never
+       * violate USB DMA alignment or reachability constraints.
        */
-      memcpy(port->config.ep0_buf, tx_ptr, chunk);
+      memmove(port->config.ep0_buf, tx_ptr, chunk);
       tx_ptr = port->config.ep0_buf;
     }
 
@@ -183,9 +181,10 @@ static void ep0_arm_next_out_chunk(os_usb_dev_port *port)
 
   if (port->use_dma)
     {
-      /* DWC2 stm32h7xx_ll_usb.c forces DOEPTSIZ0.XFRSIZ = 64 for EP0 OUT
-       * (xfer_len > 0). Always arm a full 64B packet and verify bounds so
-       * the entire 64B span fits in ep0_buf and is D-Cache invalidated.
+      /* Some UDC DMA engines always arm a full max-packet-size EP0 OUT
+       * transfer (OS_USB_EP0_MPS) for any non-zero OUT chunk. Always arm a
+       * full 64B packet and verify bounds so the entire span fits in ep0_buf
+       * and is D-Cache invalidated.
        */
       arm_len = OS_USB_EP0_MPS;
       if (port->ep0_out_received + OS_USB_EP0_MPS > port->config.ep0_buf_bytes)

@@ -7,6 +7,7 @@
 
 #include <nuttx/typed/backend/block.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -42,8 +43,15 @@ struct os_block_port
   bool vfs_transient_busy;
   bool initialized;
   bool registered;
-  _Alignas(uintptr_t) uintptr_t sync_storage[64];
+  _Alignas(uint64_t) uint64_t sync_storage[32];
 };
+
+_Static_assert(sizeof(((struct os_block_port *)0)->sync_storage) ==
+                 32u * sizeof(uint64_t),
+               "os_block_port.sync_storage must be 256 bytes");
+_Static_assert((offsetof(struct os_block_port, sync_storage) %
+                 _Alignof(uint64_t)) == 0u,
+               "os_block_port.sync_storage must be 8-byte aligned");
 
 typedef struct os_block_dev
 {
