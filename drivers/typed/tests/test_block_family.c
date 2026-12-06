@@ -3137,19 +3137,24 @@ static int test_device_media_watch_and_automount_helpers(void)
       TEST_CHECK(th_notify != NULL);
       TEST_CHECK(WaitForSingleObject(cb_entered, 2000u) == WAIT_OBJECT_0);
 
-      /* Unwatch extra_sinks[5] (in a later chunk) while chunk 0 is blocked */
+      /* Unwatch extra_sinks[5] (idle, in a later chunk) while chunk 0 is
+       * blocked: strict per-node Detach->Drain completes immediately with zero
+       * starvation and safe immediate memory poison (sentinel cursor)!
+       */
       memset(&uctx, 0, sizeof(uctx));
       uctx.alias = &k_alias_sdcard;
       uctx.listener = &extra_sinks[5].base;
       th_unwatch = CreateThread(NULL, 0, unwatch_worker_proc, &uctx, 0, NULL);
       TEST_CHECK(th_unwatch != NULL);
 
-      Sleep(25);
-      TEST_CHECK(InterlockedCompareExchange(&uctx.done, 0, 0) == 0);
+      TEST_CHECK(WaitForSingleObject(th_unwatch, 2000u) == WAIT_OBJECT_0);
+      TEST_CHECK(InterlockedCompareExchange(&uctx.done, 0, 0) == 1);
+      TEST_CHECK(uctx.res.code == OS_OK);
+      TEST_CHECK(extra_sinks[5].count == 0);
+      memset(&extra_sinks[5], 0xDD, sizeof(extra_sinks[5]));
 
       SetEvent(cb_release);
       TEST_CHECK(WaitForSingleObject(th_notify, 2000u) == WAIT_OBJECT_0);
-      TEST_CHECK(WaitForSingleObject(th_unwatch, 2000u) == WAIT_OBJECT_0);
       CloseHandle(th_notify);
       CloseHandle(th_unwatch);
       CloseHandle(cb_entered);
@@ -3157,9 +3162,15 @@ static int test_device_media_watch_and_automount_helpers(void)
 
       extra_sinks[19].entered_ev = NULL;
       extra_sinks[19].release_ev = NULL;
-      TEST_CHECK(uctx.res.code == OS_OK);
-      /* Unwatched chunk-1 watcher was skipped; all other 19 received event! */
-      TEST_CHECK(extra_sinks[5].count == 0);
+      /* Unwatched & poisoned chunk-1 watcher was never touched; all other 19 fired! */
+      {
+        const uint8_t *raw = (const uint8_t *)&extra_sinks[5];
+        size_t bi;
+        for (bi = 0u; bi < sizeof(extra_sinks[5]); bi++)
+          {
+            TEST_CHECK(raw[bi] == 0xDDu);
+          }
+      }
       for (k = 0u; k < 20u; k++)
         {
           if (k != 5u)

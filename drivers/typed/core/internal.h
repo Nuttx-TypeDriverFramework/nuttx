@@ -151,6 +151,8 @@ os_result os_typed_session_abort(os_typed_session *s,
 os_result os_typed_session_begin_close(os_typed_session *s,
                                        uint32_t handle_u32,
                                        uint8_t domain);
+void os_typed_session_cancel_close_locked(os_typed_session *s);
+void os_typed_session_cancel_close(os_typed_session *s);
 os_result os_typed_session_wait_quiesce(os_typed_session *s,
                                         os_deadline deadline,
                                         uint8_t domain);
@@ -224,6 +226,75 @@ void os_typed_listener_slot_drain_locked(os_typed_listener_slot *slot,
 void os_typed_listener_slot_end_update(os_typed_listener_slot *slot,
                                        spinlock_t *lock,
                                        irqstate_t flags);
+
+/* Self-contained ISR-safe intrusive multi-watcher list with strict
+ * Detach -> Drain (per-node callback_running, zero unrelated-watcher
+ * starvation) and stack-local sentinel cursor batch iteration (uncapped
+ * watcher count, zero void* callback context).
+ */
+
+#define OS_TYPED_WATCHER_BATCH 8u
+
+typedef os_watcher_node os_typed_watcher_node;
+typedef struct os_typed_watcher_waiter os_typed_watcher_waiter;
+
+typedef struct os_typed_watcher_list
+{
+  os_typed_watcher_node   *head;
+  os_typed_watcher_waiter *drain_waiters;
+  uint32_t                 active_dispatches;
+} os_typed_watcher_list;
+
+typedef struct os_typed_watcher_cursor
+{
+  os_typed_watcher_node  sentinel;
+  os_typed_watcher_node *batch[OS_TYPED_WATCHER_BATCH];
+  uint32_t               hits[OS_TYPED_WATCHER_BATCH];
+  uint32_t               count;
+  uint32_t               events;
+  bool                   active;
+  bool                   sentinel_linked;
+} os_typed_watcher_cursor;
+
+void os_typed_watcher_list_init(os_typed_watcher_list *list);
+void os_typed_watcher_list_destroy(os_typed_watcher_list *list);
+os_result os_typed_watcher_list_add_locked(os_typed_watcher_list *list,
+                                           os_typed_watcher_node *node,
+                                           uint32_t event_mask,
+                                           uint8_t domain);
+bool os_typed_watcher_list_detach_locked(os_typed_watcher_list *list,
+                                         os_typed_watcher_node *node);
+void os_typed_watcher_list_drain_node_locked(os_typed_watcher_list *list,
+                                             os_typed_watcher_node *node,
+                                             spinlock_t *lock,
+                                             irqstate_t *flags_io);
+bool os_typed_watcher_list_detach_and_drain_locked(
+  os_typed_watcher_list *list,
+  os_typed_watcher_node *node,
+  spinlock_t *lock,
+  irqstate_t *flags_io);
+void os_typed_watcher_list_drain_all_locked(os_typed_watcher_list *list,
+                                            spinlock_t *lock,
+                                            irqstate_t *flags_io);
+bool os_typed_watcher_list_pin_locked(os_typed_watcher_list *list,
+                                      os_typed_watcher_node *node);
+void os_typed_watcher_list_unpin_batch_unlock(
+  os_typed_watcher_list *list,
+  os_typed_watcher_node *const *nodes,
+  uint32_t count,
+  spinlock_t *lock,
+  irqstate_t flags);
+bool os_typed_watcher_cursor_begin_locked(os_typed_watcher_list *list,
+                                          os_typed_watcher_cursor *cursor,
+                                          uint32_t events);
+bool os_typed_watcher_cursor_next_unlock(os_typed_watcher_list *list,
+                                         os_typed_watcher_cursor *cursor,
+                                         spinlock_t *lock,
+                                         irqstate_t flags);
+void os_typed_watcher_cursor_end_unlock(os_typed_watcher_list *list,
+                                        os_typed_watcher_cursor *cursor,
+                                        spinlock_t *lock,
+                                        irqstate_t flags);
 
 bool os_typed_ascii_ieq(const char *a, const char *b);
 uint32_t os_typed_crc32_ieee_update(uint32_t crc,

@@ -4010,7 +4010,10 @@ os_result os_usb_msc_close(os_usb_msc msc, os_deadline deadline)
   if (svc_res.code != OS_OK)
     {
       flags = spin_lock_irqsave(&priv->session.lock);
-      priv->session.closing = false;
+      if (!port->resetting)
+        {
+          os_typed_session_cancel_close_locked(&priv->session);
+        }
       spin_unlock_irqrestore(&priv->session.lock, flags);
       return svc_res;
     }

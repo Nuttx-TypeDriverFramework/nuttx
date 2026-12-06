@@ -133,6 +133,16 @@ typedef struct os_deadline
 #define OS_CONTAINER_OF(ptr, type, member) \
   ((type *)((uintptr_t)(1 ? (ptr) : &((type *)0)->member) - offsetof(type, member)))
 
+/* Opaque intrusive multi-watcher node storage (framework-managed).
+ * Zero-initialize before first watch; never access fields directly.
+ */
+
+typedef struct os_watcher_node
+{
+  uintptr_t priv_ptr;
+  uint32_t  priv_state[2];
+} os_watcher_node;
+
 uint64_t os_typed_now_ns(void);
 void os_typed_sleep_us(uint32_t us);
 os_deadline os_deadline_after_ms(uint32_t ms);

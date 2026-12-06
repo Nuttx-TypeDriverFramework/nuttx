@@ -19,13 +19,6 @@ typedef struct usb_dev_event_waiter
   bool                         reset_aborted;
 } usb_dev_event_waiter;
 
-typedef struct usb_dev_drain_waiter
-{
-  struct usb_dev_drain_waiter *next;
-  os_usb_dev_listener         *target; /* NULL = wait for priv->callback_running == 0 */
-  sem_t                        sem;
-} usb_dev_drain_waiter;
-
 typedef struct usb_dev_sync_priv
 {
   spinlock_t            lock;
@@ -33,13 +26,10 @@ typedef struct usb_dev_sync_priv
   os_typed_pi_lock      lifecycle_lock;
   sem_t                 reset_quiesce_sem;
   os_typed_reg_node     reg_node;
-  os_usb_dev_listener  *watchers_head;
+  os_typed_watcher_list watchers;
   usb_dev_event_waiter *waiters_head;
-  usb_dev_drain_waiter *drain_waiters;
   uint32_t              last_event_mask;
   uint32_t              active_waiters;
-  uint32_t              watcher_count;
-  uint32_t              callback_running;
   bool                  reset_waiting;
 } usb_dev_sync_priv;
 

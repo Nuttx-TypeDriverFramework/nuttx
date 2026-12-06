@@ -88,8 +88,7 @@ typedef struct os_block_state
 typedef struct os_block_listener
 {
   void (*on_event)(struct os_block_listener *self, uint32_t events);
-  struct os_block_listener *next; /* Framework-managed; zero-init before watch */
-  uint32_t                  mask; /* Framework-managed */
+  os_watcher_node node; /* Framework-managed; zero-init before watch */
 } os_block_listener;
 
 typedef struct os_block_media_state

@@ -75,9 +75,7 @@ typedef struct os_usb_dev_state_info
 typedef struct os_usb_dev_listener
 {
   void (*on_event)(struct os_usb_dev_listener *self, uint32_t events);
-  struct os_usb_dev_listener *next;             /* Framework-managed */
-  uint32_t                    mask;             /* Framework-managed */
-  uint32_t                    callback_running; /* Framework-managed */
+  os_watcher_node node; /* Framework-managed; zero-init before watch */
 } os_usb_dev_listener;
 
 os_result os_usb_dev_open(const os_usb_dev_alias *alias, os_usb_dev *out);

@@ -513,6 +513,30 @@ os_result os_typed_session_begin_close(os_typed_session *s,
   return OS_RESULT_OK;
 }
 
+void os_typed_session_cancel_close_locked(os_typed_session *s)
+{
+  if (s == NULL || !s->open)
+    {
+      return;
+    }
+
+  s->closing = false;
+}
+
+void os_typed_session_cancel_close(os_typed_session *s)
+{
+  irqstate_t flags;
+
+  if (s == NULL)
+    {
+      return;
+    }
+
+  flags = spin_lock_irqsave(&s->lock);
+  os_typed_session_cancel_close_locked(s);
+  spin_unlock_irqrestore(&s->lock, flags);
+}
+
 os_result os_typed_session_wait_quiesce(os_typed_session *s,
                                         os_deadline deadline,
                                         uint8_t domain)
@@ -542,7 +566,7 @@ os_result os_typed_session_wait_quiesce(os_typed_session *s,
 
       if (s->quiesce_waiters == UINT16_MAX)
         {
-          s->closing = false;
+          os_typed_session_cancel_close_locked(s);
           spin_unlock_irqrestore(&s->lock, flags);
           return os_typed_res(OS_NO_MEMORY, domain, 0u, 0u);
         }
@@ -566,7 +590,7 @@ os_result os_typed_session_wait_quiesce(os_typed_session *s,
 
       if (wres.code != OS_OK)
         {
-          s->closing = false;
+          os_typed_session_cancel_close_locked(s);
           spin_unlock_irqrestore(&s->lock, flags);
           return wres;
         }
@@ -923,6 +947,531 @@ void os_typed_listener_slot_end_update(os_typed_listener_slot *slot,
       (void)nxsem_post(&wake_head->sem);
       wake_head = next;
     }
+}
+
+/* =========================================================================
+ * Self-Contained ISR-Safe Intrusive Multi-Watcher List
+ * =========================================================================
+ */
+
+_Static_assert(sizeof(uintptr_t) >= sizeof(os_typed_watcher_node *),
+               "os_watcher_node.priv_ptr must hold a watcher node pointer");
+
+struct os_typed_watcher_waiter
+{
+  struct os_typed_watcher_waiter *next;
+  const os_typed_watcher_node    *target; /* NULL = drain all dispatches */
+  sem_t                           sem;
+};
+
+static inline os_typed_watcher_node *wn_next(const os_typed_watcher_node *n)
+{
+  return (os_typed_watcher_node *)n->priv_ptr;
+}
+
+static inline void wn_set_next(os_typed_watcher_node *n,
+                               os_typed_watcher_node *next)
+{
+  n->priv_ptr = (uintptr_t)next;
+}
+
+static inline uint32_t wn_mask(const os_typed_watcher_node *n)
+{
+  return n->priv_state[0];
+}
+
+static inline void wn_set_mask(os_typed_watcher_node *n, uint32_t mask)
+{
+  n->priv_state[0] = mask;
+}
+
+static inline uint32_t wn_running(const os_typed_watcher_node *n)
+{
+  return n->priv_state[1];
+}
+
+static inline void wn_set_running(os_typed_watcher_node *n, uint32_t running)
+{
+  n->priv_state[1] = running;
+}
+
+static void watcher_harvest_waiters_locked(
+  os_typed_watcher_list *list,
+  const os_typed_watcher_node *target,
+  os_typed_watcher_waiter **ready_head)
+{
+  os_typed_watcher_waiter **pp = &list->drain_waiters;
+
+  while (*pp != NULL)
+    {
+      os_typed_watcher_waiter *dw = *pp;
+      if (dw->target == target)
+        {
+          *pp = dw->next;
+          dw->next = *ready_head;
+          *ready_head = dw;
+        }
+      else
+        {
+          pp = &dw->next;
+        }
+    }
+}
+
+static void watcher_post_waiters(os_typed_watcher_waiter *ready)
+{
+  while (ready != NULL)
+    {
+      os_typed_watcher_waiter *next = ready->next;
+      ready->next = NULL;
+      (void)nxsem_post(&ready->sem);
+      ready = next;
+    }
+}
+
+static bool watcher_unlink_locked(os_typed_watcher_list *list,
+                                  os_typed_watcher_node *target,
+                                  os_typed_watcher_node **out_next)
+{
+  os_typed_watcher_node *prev = NULL;
+  os_typed_watcher_node *cur = list->head;
+
+  if (out_next != NULL)
+    {
+      *out_next = NULL;
+    }
+
+  while (cur != NULL)
+    {
+      if (cur == target)
+        {
+          os_typed_watcher_node *next = wn_next(target);
+          if (prev == NULL)
+            {
+              list->head = next;
+            }
+          else
+            {
+              wn_set_next(prev, next);
+            }
+          wn_set_next(target, NULL);
+          if (out_next != NULL)
+            {
+              *out_next = next;
+            }
+          return true;
+        }
+      prev = cur;
+      cur = wn_next(cur);
+    }
+
+  return false;
+}
+
+static void watcher_wait_drain_locked(os_typed_watcher_list *list,
+                                      const os_typed_watcher_node *target,
+                                      spinlock_t *lock,
+                                      irqstate_t *flags_io)
+{
+  if (list == NULL || lock == NULL || flags_io == NULL ||
+      up_interrupt_context())
+    {
+      return;
+    }
+
+  while (target != NULL ? (wn_running(target) > 0u)
+                        : (list->active_dispatches > 0u))
+    {
+      os_typed_watcher_waiter dw;
+
+      spin_unlock_irqrestore(lock, *flags_io);
+      memset(&dw, 0, sizeof(dw));
+      dw.target = target;
+      if (nxsem_init(&dw.sem, 0, 0) != 0)
+        {
+          *flags_io = spin_lock_irqsave(lock);
+          continue;
+        }
+      (void)nxsem_set_protocol(&dw.sem, SEM_PRIO_NONE);
+
+      *flags_io = spin_lock_irqsave(lock);
+      if (target != NULL ? (wn_running(target) == 0u)
+                         : (list->active_dispatches == 0u))
+        {
+          spin_unlock_irqrestore(lock, *flags_io);
+          (void)nxsem_destroy(&dw.sem);
+          *flags_io = spin_lock_irqsave(lock);
+          break;
+        }
+
+      dw.next = list->drain_waiters;
+      list->drain_waiters = &dw;
+      spin_unlock_irqrestore(lock, *flags_io);
+
+      (void)nxsem_wait_uninterruptible(&dw.sem);
+      (void)nxsem_destroy(&dw.sem);
+      *flags_io = spin_lock_irqsave(lock);
+    }
+}
+
+static void watcher_release_batch_locked(os_typed_watcher_list *list,
+                                         os_typed_watcher_node *const *nodes,
+                                         uint32_t count,
+                                         os_typed_watcher_waiter **ready_head)
+{
+  uint32_t i;
+
+  for (i = 0u; i < count; i++)
+    {
+      os_typed_watcher_node *node = nodes[i];
+      uint32_t running;
+
+      if (node == NULL)
+        {
+          continue;
+        }
+
+      running = wn_running(node);
+      if (running > 0u)
+        {
+          running--;
+          wn_set_running(node, running);
+        }
+
+      if (running == 0u && list->drain_waiters != NULL)
+        {
+          watcher_harvest_waiters_locked(list, node, ready_head);
+        }
+    }
+}
+
+static bool watcher_collect_batch_locked(os_typed_watcher_cursor *cursor,
+                                         os_typed_watcher_node *start)
+{
+  os_typed_watcher_node *prev = NULL;
+  os_typed_watcher_node *cur = start;
+  uint32_t count = 0u;
+
+  while (cur != NULL && count < OS_TYPED_WATCHER_BATCH)
+    {
+      uint32_t matched = wn_mask(cur) & cursor->events;
+      uint32_t running = wn_running(cur);
+      if (matched != 0u && running < UINT32_MAX)
+        {
+          wn_set_running(cur, running + 1u);
+          cursor->batch[count] = cur;
+          cursor->hits[count] = matched;
+          count++;
+        }
+      prev = cur;
+      cur = wn_next(cur);
+    }
+
+  cursor->count = count;
+  cursor->sentinel_linked = false;
+  if (count == 0u)
+    {
+      return false;
+    }
+
+  /* Skip trailing unmatched nodes and foreign sentinels (mask == 0) so we
+   * avoid an extra sentinel link + lock cycle when nothing else matches.
+   */
+  while (cur != NULL && (wn_mask(cur) & cursor->events) == 0u)
+    {
+      prev = cur;
+      cur = wn_next(cur);
+    }
+
+  if (cur != NULL && prev != NULL)
+    {
+      /* Splice stack-local sentinel (mask == 0) before `cur` in O(1) so
+       * concurrent detach of `cur` transparently advances sentinel->next.
+       */
+      wn_set_mask(&cursor->sentinel, 0u);
+      wn_set_running(&cursor->sentinel, 0u);
+      wn_set_next(&cursor->sentinel, cur);
+      wn_set_next(prev, &cursor->sentinel);
+      cursor->sentinel_linked = true;
+    }
+
+  return true;
+}
+
+void os_typed_watcher_list_init(os_typed_watcher_list *list)
+{
+  if (list == NULL)
+    {
+      return;
+    }
+
+  list->head = NULL;
+  list->drain_waiters = NULL;
+  list->active_dispatches = 0u;
+}
+
+void os_typed_watcher_list_destroy(os_typed_watcher_list *list)
+{
+  if (list == NULL)
+    {
+      return;
+    }
+
+  list->head = NULL;
+  list->drain_waiters = NULL;
+  list->active_dispatches = 0u;
+}
+
+os_result os_typed_watcher_list_add_locked(os_typed_watcher_list *list,
+                                           os_typed_watcher_node *node,
+                                           uint32_t event_mask,
+                                           uint8_t domain)
+{
+  os_typed_watcher_node *cur;
+
+  if (list == NULL || node == NULL)
+    {
+      return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
+    }
+
+  cur = list->head;
+  while (cur != NULL)
+    {
+      if (cur == node)
+        {
+          return os_typed_res(OS_ALREADY_EXISTS, domain, 0u, 0u);
+        }
+      cur = wn_next(cur);
+    }
+
+  wn_set_mask(node, event_mask);
+  wn_set_running(node, 0u);
+  wn_set_next(node, list->head);
+  list->head = node;
+  return OS_RESULT_OK;
+}
+
+bool os_typed_watcher_list_detach_locked(os_typed_watcher_list *list,
+                                         os_typed_watcher_node *node)
+{
+  if (list == NULL || node == NULL)
+    {
+      return false;
+    }
+
+  if (!watcher_unlink_locked(list, node, NULL))
+    {
+      return false;
+    }
+
+  wn_set_mask(node, 0u);
+  return true;
+}
+
+void os_typed_watcher_list_drain_node_locked(os_typed_watcher_list *list,
+                                             os_typed_watcher_node *node,
+                                             spinlock_t *lock,
+                                             irqstate_t *flags_io)
+{
+  if (list == NULL || node == NULL)
+    {
+      return;
+    }
+
+  watcher_wait_drain_locked(list, node, lock, flags_io);
+}
+
+bool os_typed_watcher_list_detach_and_drain_locked(
+  os_typed_watcher_list *list,
+  os_typed_watcher_node *node,
+  spinlock_t *lock,
+  irqstate_t *flags_io)
+{
+  if (!os_typed_watcher_list_detach_locked(list, node))
+    {
+      return false;
+    }
+
+  os_typed_watcher_list_drain_node_locked(list, node, lock, flags_io);
+  return true;
+}
+
+void os_typed_watcher_list_drain_all_locked(os_typed_watcher_list *list,
+                                            spinlock_t *lock,
+                                            irqstate_t *flags_io)
+{
+  os_typed_watcher_node *cur;
+
+  if (list == NULL || lock == NULL || flags_io == NULL)
+    {
+      return;
+    }
+
+  watcher_wait_drain_locked(list, NULL, lock, flags_io);
+  if (list->active_dispatches > 0u)
+    {
+      return;
+    }
+
+  cur = list->head;
+  while (cur != NULL)
+    {
+      os_typed_watcher_node *next = wn_next(cur);
+      wn_set_next(cur, NULL);
+      wn_set_mask(cur, 0u);
+      wn_set_running(cur, 0u);
+      cur = next;
+    }
+  list->head = NULL;
+}
+
+bool os_typed_watcher_list_pin_locked(os_typed_watcher_list *list,
+                                      os_typed_watcher_node *node)
+{
+  uint32_t running;
+
+  if (list == NULL || node == NULL || list->active_dispatches == UINT32_MAX)
+    {
+      return false;
+    }
+
+  running = wn_running(node);
+  if (running == UINT32_MAX)
+    {
+      return false;
+    }
+
+  wn_set_running(node, running + 1u);
+  list->active_dispatches++;
+  return true;
+}
+
+void os_typed_watcher_list_unpin_batch_unlock(
+  os_typed_watcher_list *list,
+  os_typed_watcher_node *const *nodes,
+  uint32_t count,
+  spinlock_t *lock,
+  irqstate_t flags)
+{
+  os_typed_watcher_waiter *ready = NULL;
+
+  if (list != NULL && nodes != NULL && count > 0u)
+    {
+      watcher_release_batch_locked(list, nodes, count, &ready);
+      list->active_dispatches =
+        (list->active_dispatches >= count)
+          ? (list->active_dispatches - count)
+          : 0u;
+      if (list->active_dispatches == 0u && list->drain_waiters != NULL)
+        {
+          watcher_harvest_waiters_locked(list, NULL, &ready);
+        }
+    }
+
+  if (lock != NULL)
+    {
+      spin_unlock_irqrestore(lock, flags);
+    }
+
+  watcher_post_waiters(ready);
+}
+
+bool os_typed_watcher_cursor_begin_locked(os_typed_watcher_list *list,
+                                          os_typed_watcher_cursor *cursor,
+                                          uint32_t events)
+{
+  if (cursor == NULL)
+    {
+      return false;
+    }
+
+  wn_set_next(&cursor->sentinel, NULL);
+  wn_set_mask(&cursor->sentinel, 0u);
+  wn_set_running(&cursor->sentinel, 0u);
+  cursor->count = 0u;
+  cursor->events = events;
+  cursor->active = false;
+  cursor->sentinel_linked = false;
+
+  if (list == NULL || events == 0u || list->head == NULL ||
+      list->active_dispatches == UINT32_MAX)
+    {
+      return false;
+    }
+
+  if (!watcher_collect_batch_locked(cursor, list->head))
+    {
+      return false;
+    }
+
+  list->active_dispatches++;
+  cursor->active = true;
+  return true;
+}
+
+static bool watcher_cursor_step_unlock(os_typed_watcher_list *list,
+                                       os_typed_watcher_cursor *cursor,
+                                       bool advance,
+                                       spinlock_t *lock,
+                                       irqstate_t flags)
+{
+  os_typed_watcher_waiter *ready = NULL;
+  bool has_more = false;
+
+  if (list != NULL && cursor != NULL && cursor->active)
+    {
+      watcher_release_batch_locked(list, cursor->batch, cursor->count, &ready);
+      cursor->count = 0u;
+
+      if (cursor->sentinel_linked)
+        {
+          os_typed_watcher_node *resume = NULL;
+          (void)watcher_unlink_locked(list, &cursor->sentinel,
+                                      advance ? &resume : NULL);
+          cursor->sentinel_linked = false;
+          if (advance)
+            {
+              has_more = watcher_collect_batch_locked(cursor, resume);
+            }
+        }
+
+      if (!has_more)
+        {
+          if (list->active_dispatches > 0u)
+            {
+              list->active_dispatches--;
+            }
+          if (list->active_dispatches == 0u && list->drain_waiters != NULL)
+            {
+              watcher_harvest_waiters_locked(list, NULL, &ready);
+            }
+          cursor->active = false;
+        }
+    }
+
+  if (lock != NULL)
+    {
+      spin_unlock_irqrestore(lock, flags);
+    }
+
+  watcher_post_waiters(ready);
+  return has_more;
+}
+
+bool os_typed_watcher_cursor_next_unlock(os_typed_watcher_list *list,
+                                         os_typed_watcher_cursor *cursor,
+                                         spinlock_t *lock,
+                                         irqstate_t flags)
+{
+  return watcher_cursor_step_unlock(list, cursor, true, lock, flags);
+}
+
+void os_typed_watcher_cursor_end_unlock(os_typed_watcher_list *list,
+                                        os_typed_watcher_cursor *cursor,
+                                        spinlock_t *lock,
+                                        irqstate_t flags)
+{
+  (void)watcher_cursor_step_unlock(list, cursor, false, lock, flags);
 }
 
 bool os_typed_irqs_disabled(void)

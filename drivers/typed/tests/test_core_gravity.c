@@ -502,6 +502,46 @@ static int test_session_lifecycle(void)
     TEST_CHECK(os_typed_session_wait_quiesce(&s, OS_DEADLINE_IMMEDIATE,
                                              OS_DOMAIN_UART).code == OS_OK);
     os_typed_session_finish_close(&s);
+
+    /* os_typed_session_cancel_close{_locked} rollback semantics */
+    os_typed_session_cancel_close_locked(NULL);
+    os_typed_session_cancel_close(NULL);
+
+    /* Closed session marked closing (e.g. family_reset) stays closing */
+    flags = spin_lock_irqsave(&s.lock);
+    TEST_CHECK(!s.open);
+    s.closing = true;
+    os_typed_session_cancel_close_locked(&s);
+    TEST_CHECK(s.closing);
+    s.closing = false;
+    spin_unlock_irqrestore(&s.lock, flags);
+
+    TEST_CHECK(os_typed_session_try_open(&s, &h3, OS_DOMAIN_UART).code == OS_OK);
+    TEST_CHECK(os_typed_session_begin_close(&s, h3, OS_DOMAIN_UART).code ==
+               OS_OK);
+    TEST_CHECK(s.closing);
+    TEST_CHECK(os_typed_session_acquire_op(&s, h3, OS_DOMAIN_UART, false,
+                                           NULL).code == OS_NOT_FOUND);
+    flags = spin_lock_irqsave(&s.lock);
+    os_typed_session_cancel_close_locked(&s);
+    spin_unlock_irqrestore(&s.lock, flags);
+    TEST_CHECK(s.open && !s.closing);
+    TEST_CHECK(os_typed_session_acquire_op(&s, h3, OS_DOMAIN_UART, false,
+                                           NULL).code == OS_OK);
+    os_typed_session_release_op(&s);
+
+    /* Unlocked wrapper also rolls back begin_close cleanly */
+    TEST_CHECK(os_typed_session_begin_close(&s, h3, OS_DOMAIN_UART).code ==
+               OS_OK);
+    TEST_CHECK(s.closing);
+    os_typed_session_cancel_close(&s);
+    TEST_CHECK(s.open && !s.closing);
+    TEST_CHECK(os_typed_session_acquire_op(&s, h3, OS_DOMAIN_UART, false,
+                                           NULL).code == OS_OK);
+    os_typed_session_release_op(&s);
+    TEST_CHECK(os_typed_session_begin_close(&s, h3, OS_DOMAIN_UART).code ==
+               OS_OK);
+    os_typed_session_finish_close(&s);
   }
 
   os_typed_session_destroy(&s);
@@ -1028,6 +1068,587 @@ static int test_listener_slot(void)
   return 0;
 }
 
+/* =========================================================================
+ * 6. ISR-Safe Intrusive Multi-Watcher List (os_typed_watcher_list)
+ * =========================================================================
+ */
+
+typedef struct mock_watcher
+{
+  void (*on_event)(struct mock_watcher *self, uint32_t events);
+  os_typed_watcher_node node;
+  uint32_t              magic;
+#ifdef _WIN32
+  volatile LONG         calls;
+  volatile LONG         seen_events;
+#else
+  uint32_t              calls;
+  uint32_t              seen_events;
+#endif
+  uint32_t              observed_magic;
+  uint32_t              block_on_event;
+  sem_t                *entered_sem;
+  sem_t                *release_sem;
+} mock_watcher;
+
+static uint32_t mw_calls(const mock_watcher *w)
+{
+#ifdef _WIN32
+  return (uint32_t)InterlockedCompareExchange((volatile LONG *)&w->calls, 0, 0);
+#else
+  return __atomic_load_n(&w->calls, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static uint32_t mw_events(const mock_watcher *w)
+{
+#ifdef _WIN32
+  return (uint32_t)InterlockedCompareExchange((volatile LONG *)&w->seen_events,
+                                              0, 0);
+#else
+  return __atomic_load_n(&w->seen_events, __ATOMIC_ACQUIRE);
+#endif
+}
+
+typedef struct mock_watcher_dev
+{
+  spinlock_t            lock;
+  os_typed_watcher_list list;
+  bool                  stop_after_first;
+} mock_watcher_dev;
+
+static void mock_watcher_cb(mock_watcher *self, uint32_t events)
+{
+  uint32_t m = self->magic;
+  self->observed_magic = m;
+#ifdef _WIN32
+  InterlockedOr(&self->seen_events, (LONG)events);
+  InterlockedIncrement(&self->calls);
+#else
+  __atomic_fetch_or(&self->seen_events, events, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&self->calls, 1u, __ATOMIC_RELAXED);
+#endif
+  if (self->block_on_event != 0u && (events & self->block_on_event) != 0u)
+    {
+      if (self->entered_sem != NULL)
+        {
+          (void)nxsem_post(self->entered_sem);
+        }
+      if (self->release_sem != NULL)
+        {
+          (void)nxsem_wait_uninterruptible(self->release_sem);
+        }
+      /* Re-read magic right before exiting callback so ASan traps any UAF */
+      self->observed_magic = self->magic;
+    }
+}
+
+static void mock_watcher_dispatch(mock_watcher_dev *dev, uint32_t events)
+{
+  os_typed_watcher_cursor cursor;
+  irqstate_t flags;
+  bool has_batch;
+
+  flags = spin_lock_irqsave(&dev->lock);
+  has_batch = os_typed_watcher_cursor_begin_locked(&dev->list, &cursor, events);
+  spin_unlock_irqrestore(&dev->lock, flags);
+
+  while (has_batch)
+    {
+      uint32_t i;
+
+      for (i = 0u; i < cursor.count; i++)
+        {
+          mock_watcher *w = OS_CONTAINER_OF(cursor.batch[i], mock_watcher, node);
+          w->on_event(w, cursor.hits[i]);
+        }
+
+      flags = spin_lock_irqsave(&dev->lock);
+      if (dev->stop_after_first)
+        {
+          os_typed_watcher_cursor_end_unlock(&dev->list, &cursor,
+                                             &dev->lock, flags);
+          break;
+        }
+      has_batch = os_typed_watcher_cursor_next_unlock(&dev->list, &cursor,
+                                                      &dev->lock, flags);
+    }
+}
+
+typedef struct watcher_dispatch_ctx
+{
+  mock_watcher_dev *dev;
+  uint32_t          events;
+} watcher_dispatch_ctx;
+
+static test_thread_ret_t TEST_THREAD_CALL watcher_dispatch_worker(void *arg)
+{
+  watcher_dispatch_ctx *ctx = (watcher_dispatch_ctx *)arg;
+  mock_watcher_dispatch(ctx->dev, ctx->events);
+  return TEST_THREAD_RET_ZERO;
+}
+
+typedef struct watcher_unwatch_ctx
+{
+  mock_watcher_dev *dev;
+  mock_watcher     *target;
+  bool              detach_first;
+  bool              removed;
+  volatile int      done;
+} watcher_unwatch_ctx;
+
+static test_thread_ret_t TEST_THREAD_CALL watcher_unwatch_worker(void *arg)
+{
+  watcher_unwatch_ctx *ctx = (watcher_unwatch_ctx *)arg;
+  irqstate_t flags = spin_lock_irqsave(&ctx->dev->lock);
+
+  if (ctx->detach_first)
+    {
+      ctx->removed = os_typed_watcher_list_detach_and_drain_locked(
+        &ctx->dev->list, &ctx->target->node, &ctx->dev->lock, &flags);
+    }
+  else
+    {
+      os_typed_watcher_list_drain_node_locked(
+        &ctx->dev->list, &ctx->target->node, &ctx->dev->lock, &flags);
+      ctx->removed = true;
+    }
+  spin_unlock_irqrestore(&ctx->dev->lock, flags);
+  ctx->done = 1;
+  return TEST_THREAD_RET_ZERO;
+}
+
+typedef struct watcher_drain_all_ctx
+{
+  mock_watcher_dev *dev;
+  volatile int      done;
+} watcher_drain_all_ctx;
+
+static test_thread_ret_t TEST_THREAD_CALL watcher_drain_all_worker(void *arg)
+{
+  watcher_drain_all_ctx *ctx = (watcher_drain_all_ctx *)arg;
+  irqstate_t flags = spin_lock_irqsave(&ctx->dev->lock);
+
+  os_typed_watcher_list_drain_all_locked(&ctx->dev->list, &ctx->dev->lock,
+                                         &flags);
+  os_typed_watcher_list_destroy(&ctx->dev->list);
+  spin_unlock_irqrestore(&ctx->dev->lock, flags);
+  ctx->done = 1;
+  return TEST_THREAD_RET_ZERO;
+}
+
+static int test_watcher_list(void)
+{
+  mock_watcher_dev dev;
+  mock_watcher w1;
+  mock_watcher w2;
+  mock_watcher w0;
+  os_typed_watcher_cursor dummy_cursor;
+  irqstate_t flags;
+  os_result res;
+
+  memset(&dev, 0, sizeof(dev));
+  spin_lock_init(&dev.lock);
+
+  /* Defensive NULL checks */
+  os_typed_watcher_list_init(NULL);
+  os_typed_watcher_list_destroy(NULL);
+  os_typed_watcher_list_init(&dev.list);
+  TEST_CHECK(os_typed_watcher_list_add_locked(NULL, &w1.node, 1u,
+                                              OS_DOMAIN_USB).code ==
+             OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_typed_watcher_list_add_locked(&dev.list, NULL, 1u,
+                                              OS_DOMAIN_USB).code ==
+             OS_INVALID_ARGUMENT);
+  TEST_CHECK(!os_typed_watcher_list_detach_locked(NULL, &w1.node));
+  TEST_CHECK(!os_typed_watcher_list_detach_locked(&dev.list, NULL));
+  TEST_CHECK(!os_typed_watcher_list_pin_locked(NULL, &w1.node));
+  TEST_CHECK(!os_typed_watcher_list_pin_locked(&dev.list, NULL));
+  TEST_CHECK(!os_typed_watcher_cursor_begin_locked(NULL, &dummy_cursor, 1u));
+  TEST_CHECK(!os_typed_watcher_cursor_begin_locked(&dev.list, NULL, 1u));
+  TEST_CHECK(!os_typed_watcher_cursor_begin_locked(&dev.list, &dummy_cursor, 0u));
+  TEST_CHECK(!os_typed_watcher_cursor_begin_locked(&dev.list, &dummy_cursor, 1u));
+
+  /* 6a. Add, duplicate reject, event_mask == 0 allowed, exact mask filtering */
+  memset(&w1, 0, sizeof(w1));
+  memset(&w2, 0, sizeof(w2));
+  memset(&w0, 0, sizeof(w0));
+  w1.on_event = mock_watcher_cb;
+  w1.magic = UINT32_C(0x11110001);
+  w2.on_event = mock_watcher_cb;
+  w2.magic = UINT32_C(0x22220002);
+  w0.on_event = mock_watcher_cb;
+  w0.magic = UINT32_C(0x00000000);
+
+  flags = spin_lock_irqsave(&dev.lock);
+  TEST_CHECK(os_typed_watcher_list_add_locked(&dev.list, &w1.node,
+                                              0x01u | 0x04u,
+                                              OS_DOMAIN_USB).code == OS_OK);
+  res = os_typed_watcher_list_add_locked(&dev.list, &w1.node, 0x02u,
+                                         OS_DOMAIN_USB);
+  TEST_CHECK(res.code == OS_ALREADY_EXISTS && res.domain == OS_DOMAIN_USB);
+  TEST_CHECK(os_typed_watcher_list_add_locked(&dev.list, &w2.node,
+                                              0x02u | 0x04u,
+                                              OS_DOMAIN_STORAGE).code == OS_OK);
+  TEST_CHECK(os_typed_watcher_list_add_locked(&dev.list, &w0.node,
+                                              0u,
+                                              OS_DOMAIN_STORAGE).code == OS_OK);
+  spin_unlock_irqrestore(&dev.lock, flags);
+
+  mock_watcher_dispatch(&dev, 0u);
+  mock_watcher_dispatch(&dev, 0x08u);
+  TEST_CHECK(mw_calls(&w1) == 0u && mw_calls(&w2) == 0u && mw_calls(&w0) == 0u);
+  TEST_CHECK(dev.list.active_dispatches == 0u);
+
+  mock_watcher_dispatch(&dev, 0x01u | 0x08u);
+  TEST_CHECK(mw_calls(&w1) == 1u && mw_events(&w1) == 0x01u);
+  TEST_CHECK(mw_calls(&w2) == 0u && mw_calls(&w0) == 0u);
+
+  mock_watcher_dispatch(&dev, 0x06u);
+  TEST_CHECK(mw_calls(&w1) == 2u && mw_events(&w1) == (0x01u | 0x04u));
+  TEST_CHECK(mw_calls(&w2) == 1u && mw_events(&w2) == 0x06u);
+  TEST_CHECK(mw_calls(&w0) == 0u);
+
+  flags = spin_lock_irqsave(&dev.lock);
+  TEST_CHECK(os_typed_watcher_list_detach_and_drain_locked(
+               &dev.list, &w1.node, &dev.lock, &flags));
+  TEST_CHECK(!os_typed_watcher_list_detach_and_drain_locked(
+               &dev.list, &w1.node, &dev.lock, &flags));
+  TEST_CHECK(os_typed_watcher_list_detach_and_drain_locked(
+               &dev.list, &w2.node, &dev.lock, &flags));
+  TEST_CHECK(os_typed_watcher_list_detach_and_drain_locked(
+               &dev.list, &w0.node, &dev.lock, &flags));
+  spin_unlock_irqrestore(&dev.lock, flags);
+  TEST_CHECK(dev.list.head == NULL && dev.list.active_dispatches == 0u);
+
+  /* 6b. Strict Detach->Drain non-starvation + self-drain UAF-proof poison */
+  {
+    mock_watcher *w_storm = (mock_watcher *)calloc(1u, sizeof(mock_watcher));
+    mock_watcher *w_self = (mock_watcher *)calloc(1u, sizeof(mock_watcher));
+    mock_watcher *w_idle = (mock_watcher *)calloc(1u, sizeof(mock_watcher));
+    sem_t storm_in;
+    sem_t storm_rel;
+    sem_t self_in;
+    sem_t self_rel;
+    watcher_dispatch_ctx d_storm;
+    watcher_dispatch_ctx d_self;
+    watcher_unwatch_ctx u_self;
+    test_thread_t th_storm;
+    test_thread_t th_self;
+    test_thread_t th_unwatch;
+
+    TEST_CHECK(w_storm != NULL && w_self != NULL && w_idle != NULL);
+    TEST_CHECK(nxsem_init(&storm_in, 0, 0) == 0);
+    TEST_CHECK(nxsem_init(&storm_rel, 0, 0) == 0);
+    TEST_CHECK(nxsem_init(&self_in, 0, 0) == 0);
+    TEST_CHECK(nxsem_init(&self_rel, 0, 0) == 0);
+
+    w_storm->on_event = mock_watcher_cb;
+    w_storm->magic = UINT32_C(0x5700A001);
+    w_storm->block_on_event = 0x01u;
+    w_storm->entered_sem = &storm_in;
+    w_storm->release_sem = &storm_rel;
+
+    w_self->on_event = mock_watcher_cb;
+    w_self->magic = UINT32_C(0x5E1F0002);
+    w_self->block_on_event = 0x02u;
+    w_self->entered_sem = &self_in;
+    w_self->release_sem = &self_rel;
+
+    w_idle->on_event = mock_watcher_cb;
+    w_idle->magic = UINT32_C(0x1D1E0003);
+
+    flags = spin_lock_irqsave(&dev.lock);
+    TEST_CHECK(os_typed_watcher_list_add_locked(&dev.list, &w_storm->node,
+                                                0x01u, OS_DOMAIN_CORE).code ==
+               OS_OK);
+    TEST_CHECK(os_typed_watcher_list_add_locked(&dev.list, &w_self->node,
+                                                0x02u, OS_DOMAIN_CORE).code ==
+               OS_OK);
+    TEST_CHECK(os_typed_watcher_list_add_locked(&dev.list, &w_idle->node,
+                                                0x04u, OS_DOMAIN_CORE).code ==
+               OS_OK);
+    spin_unlock_irqrestore(&dev.lock, flags);
+
+    d_storm.dev = &dev;
+    d_storm.events = 0x01u;
+    TEST_CHECK(test_thread_start(&th_storm, watcher_dispatch_worker, &d_storm));
+    TEST_CHECK(nxsem_wait_uninterruptible(&storm_in) == 0);
+
+    /* Unwatching unrelated w_idle MUST complete immediately + safe poison/free */
+    flags = spin_lock_irqsave(&dev.lock);
+    TEST_CHECK(os_typed_watcher_list_detach_and_drain_locked(
+                 &dev.list, &w_idle->node, &dev.lock, &flags));
+    spin_unlock_irqrestore(&dev.lock, flags);
+    memset(w_idle, 0xDD, sizeof(*w_idle));
+    free(w_idle);
+
+    /* Block w_self in its own callback, launch unwatch(w_self) -> MUST wait */
+    d_self.dev = &dev;
+    d_self.events = 0x02u;
+    TEST_CHECK(test_thread_start(&th_self, watcher_dispatch_worker, &d_self));
+    TEST_CHECK(nxsem_wait_uninterruptible(&self_in) == 0);
+
+    memset(&u_self, 0, sizeof(u_self));
+    u_self.dev = &dev;
+    u_self.target = w_self;
+    u_self.detach_first = true;
+    TEST_CHECK(test_thread_start(&th_unwatch, watcher_unwatch_worker, &u_self));
+    test_sleep_ms(30u);
+    TEST_CHECK(u_self.done == 0);
+
+    /* Release ONLY w_self while w_storm stays blocked: unwatch finishes */
+    (void)nxsem_post(&self_rel);
+    TEST_CHECK(test_thread_join(th_unwatch));
+    TEST_CHECK(u_self.removed && u_self.done == 1);
+    TEST_CHECK(mw_calls(w_self) == 1u &&
+               w_self->observed_magic == UINT32_C(0x5E1F0002));
+    memset(w_self, 0xDD, sizeof(*w_self));
+    free(w_self);
+    TEST_CHECK(test_thread_join(th_self));
+
+    /* Release w_storm and clean up */
+    (void)nxsem_post(&storm_rel);
+    TEST_CHECK(test_thread_join(th_storm));
+    TEST_CHECK(mw_calls(w_storm) == 1u &&
+               w_storm->observed_magic == UINT32_C(0x5700A001));
+    flags = spin_lock_irqsave(&dev.lock);
+    TEST_CHECK(os_typed_watcher_list_detach_and_drain_locked(
+                 &dev.list, &w_storm->node, &dev.lock, &flags));
+    spin_unlock_irqrestore(&dev.lock, flags);
+    free(w_storm);
+
+    (void)nxsem_destroy(&storm_in);
+    (void)nxsem_destroy(&storm_rel);
+    (void)nxsem_destroy(&self_in);
+    (void)nxsem_destroy(&self_rel);
+  }
+
+  /* 6c. >8 watchers (12): concurrent nested dual-sentinel dispatch + mid-batch
+   *     unwatch & 0xDD poison/free of exact batch-2 head nodes + late add.
+   */
+  {
+    mock_watcher *many[12];
+    mock_watcher w_late;
+    sem_t in_a;
+    sem_t rel_a;
+    sem_t in_b;
+    sem_t rel_b;
+    watcher_dispatch_ctx da;
+    watcher_dispatch_ctx db;
+    test_thread_t tha;
+    test_thread_t thb;
+    uint32_t i;
+
+    TEST_CHECK(nxsem_init(&in_a, 0, 0) == 0);
+    TEST_CHECK(nxsem_init(&rel_a, 0, 0) == 0);
+    TEST_CHECK(nxsem_init(&in_b, 0, 0) == 0);
+    TEST_CHECK(nxsem_init(&rel_b, 0, 0) == 0);
+
+    flags = spin_lock_irqsave(&dev.lock);
+    for (i = 0u; i < 12u; i++)
+      {
+        many[i] = (mock_watcher *)calloc(1u, sizeof(mock_watcher));
+        TEST_CHECK(many[i] != NULL);
+        many[i]->on_event = mock_watcher_cb;
+        many[i]->magic = UINT32_C(0xC0DE0000) + i;
+        TEST_CHECK(os_typed_watcher_list_add_locked(&dev.list, &many[i]->node,
+                                                    0x01u | 0x02u,
+                                                    OS_DOMAIN_CORE).code ==
+                   OS_OK);
+      }
+    spin_unlock_irqrestore(&dev.lock, flags);
+
+    /* LIFO order: head is many[11]; batch 1 = many[11..4], batch 2 = many[3..0].
+     * Dispatch A pauses inside many[11]; Dispatch B pauses inside many[10].
+     * Both splice stack-local sentinels right before many[3]!
+     */
+    many[11]->block_on_event = 0x01u;
+    many[11]->entered_sem = &in_a;
+    many[11]->release_sem = &rel_a;
+
+    many[10]->block_on_event = 0x02u;
+    many[10]->entered_sem = &in_b;
+    many[10]->release_sem = &rel_b;
+
+    da.dev = &dev;
+    da.events = 0x01u;
+    db.dev = &dev;
+    db.events = 0x02u;
+    TEST_CHECK(test_thread_start(&tha, watcher_dispatch_worker, &da));
+    TEST_CHECK(nxsem_wait_uninterruptible(&in_a) == 0);
+    TEST_CHECK(test_thread_start(&thb, watcher_dispatch_worker, &db));
+    TEST_CHECK(nxsem_wait_uninterruptible(&in_b) == 0);
+
+    /* Detach, 0xDD-poison, and free exact batch-2 head nodes many[3] & many[2]
+     * while BOTH sentinels are live right before many[3]! Also prepend w_late.
+     */
+    memset(&w_late, 0, sizeof(w_late));
+    w_late.on_event = mock_watcher_cb;
+    w_late.magic = UINT32_C(0x1A7E0001);
+
+    flags = spin_lock_irqsave(&dev.lock);
+    TEST_CHECK(os_typed_watcher_list_detach_and_drain_locked(
+                 &dev.list, &many[3]->node, &dev.lock, &flags));
+    TEST_CHECK(os_typed_watcher_list_detach_and_drain_locked(
+                 &dev.list, &many[2]->node, &dev.lock, &flags));
+    TEST_CHECK(os_typed_watcher_list_add_locked(&dev.list, &w_late.node,
+                                                0x01u | 0x02u,
+                                                OS_DOMAIN_CORE).code == OS_OK);
+    spin_unlock_irqrestore(&dev.lock, flags);
+
+    memset(many[3], 0xDD, sizeof(*many[3]));
+    free(many[3]);
+    many[3] = NULL;
+    memset(many[2], 0xDD, sizeof(*many[2]));
+    free(many[2]);
+    many[2] = NULL;
+
+    /* Release B first (inner sentinel) then A (outer sentinel) */
+    (void)nxsem_post(&rel_b);
+    (void)nxsem_post(&rel_a);
+    TEST_CHECK(test_thread_join(thb));
+    TEST_CHECK(test_thread_join(tha));
+
+    TEST_CHECK(dev.list.active_dispatches == 0u);
+    TEST_CHECK(mw_calls(&w_late) == 0u);
+    for (i = 0u; i < 12u; i++)
+      {
+        if (i == 2u || i == 3u)
+          {
+            continue;
+          }
+        TEST_CHECK(mw_calls(many[i]) == 2u);
+        TEST_CHECK(mw_events(many[i]) == (0x01u | 0x02u));
+        TEST_CHECK(many[i]->observed_magic == UINT32_C(0xC0DE0000) + i);
+      }
+
+    /* Early abort after batch 1 via cursor_end_unlock unlinks sentinel cleanly */
+    many[11]->block_on_event = 0u;
+    many[10]->block_on_event = 0u;
+    dev.stop_after_first = true;
+    mock_watcher_dispatch(&dev, 0x01u);
+    dev.stop_after_first = false;
+    TEST_CHECK(dev.list.active_dispatches == 0u);
+    /* w_late is at head so it ran in batch 1; many[0] is in batch 2 so skipped */
+    TEST_CHECK(mw_calls(&w_late) == 1u);
+    TEST_CHECK(mw_calls(many[0]) == 2u);
+
+    /* Clean all via drain_all_locked */
+    flags = spin_lock_irqsave(&dev.lock);
+    os_typed_watcher_list_drain_all_locked(&dev.list, &dev.lock, &flags);
+    spin_unlock_irqrestore(&dev.lock, flags);
+    TEST_CHECK(dev.list.head == NULL && dev.list.active_dispatches == 0u);
+
+    for (i = 0u; i < 12u; i++)
+      {
+        free(many[i]);
+      }
+    (void)nxsem_destroy(&in_a);
+    (void)nxsem_destroy(&rel_a);
+    (void)nxsem_destroy(&in_b);
+    (void)nxsem_destroy(&rel_b);
+  }
+
+  /* 6d. pin_locked / unpin_batch_unlock + drain_node_locked on detached node */
+  {
+    mock_watcher wp;
+    os_typed_watcher_node *pin_arr[1];
+    watcher_unwatch_ctx u_pin;
+    test_thread_t th_pin;
+
+    memset(&wp, 0, sizeof(wp));
+    flags = spin_lock_irqsave(&dev.lock);
+    TEST_CHECK(os_typed_watcher_list_pin_locked(&dev.list, &wp.node));
+    TEST_CHECK(dev.list.active_dispatches == 1u);
+    spin_unlock_irqrestore(&dev.lock, flags);
+
+    memset(&u_pin, 0, sizeof(u_pin));
+    u_pin.dev = &dev;
+    u_pin.target = &wp;
+    u_pin.detach_first = false;
+    TEST_CHECK(test_thread_start(&th_pin, watcher_unwatch_worker, &u_pin));
+    test_sleep_ms(25u);
+    TEST_CHECK(u_pin.done == 0);
+
+    pin_arr[0] = &wp.node;
+    flags = spin_lock_irqsave(&dev.lock);
+    os_typed_watcher_list_unpin_batch_unlock(&dev.list, pin_arr, 1u,
+                                             &dev.lock, flags);
+    TEST_CHECK(test_thread_join(th_pin));
+    TEST_CHECK(u_pin.done == 1 && dev.list.active_dispatches == 0u);
+  }
+
+  /* 6e. drain_all_locked + immediate poison/free of heap device under ASan */
+  {
+    mock_watcher_dev *hdev =
+      (mock_watcher_dev *)calloc(1u, sizeof(mock_watcher_dev));
+    mock_watcher wa;
+    mock_watcher wb;
+    sem_t in_sem;
+    sem_t rel_sem;
+    watcher_dispatch_ctx dctx;
+    watcher_drain_all_ctx drctx;
+    test_thread_t th_disp;
+    test_thread_t th_drain;
+
+    TEST_CHECK(hdev != NULL);
+    spin_lock_init(&hdev->lock);
+    os_typed_watcher_list_init(&hdev->list);
+    TEST_CHECK(nxsem_init(&in_sem, 0, 0) == 0);
+    TEST_CHECK(nxsem_init(&rel_sem, 0, 0) == 0);
+
+    memset(&wa, 0, sizeof(wa));
+    memset(&wb, 0, sizeof(wb));
+    wa.on_event = mock_watcher_cb;
+    wa.magic = UINT32_C(0xAAAA0001);
+    wa.block_on_event = 0x01u;
+    wa.entered_sem = &in_sem;
+    wa.release_sem = &rel_sem;
+    wb.on_event = mock_watcher_cb;
+    wb.magic = UINT32_C(0xBBBB0002);
+
+    flags = spin_lock_irqsave(&hdev->lock);
+    TEST_CHECK(os_typed_watcher_list_add_locked(&hdev->list, &wa.node,
+                                                0x01u, OS_DOMAIN_CORE).code ==
+               OS_OK);
+    TEST_CHECK(os_typed_watcher_list_add_locked(&hdev->list, &wb.node,
+                                                0x02u, OS_DOMAIN_CORE).code ==
+               OS_OK);
+    spin_unlock_irqrestore(&hdev->lock, flags);
+
+    dctx.dev = hdev;
+    dctx.events = 0x01u;
+    TEST_CHECK(test_thread_start(&th_disp, watcher_dispatch_worker, &dctx));
+    TEST_CHECK(nxsem_wait_uninterruptible(&in_sem) == 0);
+
+    drctx.dev = hdev;
+    drctx.done = 0;
+    TEST_CHECK(test_thread_start(&th_drain, watcher_drain_all_worker, &drctx));
+    test_sleep_ms(30u);
+    TEST_CHECK(drctx.done == 0);
+
+    (void)nxsem_post(&rel_sem);
+    TEST_CHECK(test_thread_join(th_drain));
+    TEST_CHECK(drctx.done == 1);
+    TEST_CHECK(hdev->list.head == NULL && hdev->list.active_dispatches == 0u);
+
+    /* Free heap device immediately while th_disp may still be returning from
+     * watcher_post_waiters — ASan traps any post-wake lock/list touch!
+     */
+    memset(hdev, 0xDD, sizeof(*hdev));
+    free(hdev);
+
+    TEST_CHECK(test_thread_join(th_disp));
+    TEST_CHECK(mw_calls(&wa) == 1u && wa.observed_magic == UINT32_C(0xAAAA0001));
+    (void)nxsem_destroy(&in_sem);
+    (void)nxsem_destroy(&rel_sem);
+  }
+
+  os_typed_watcher_list_destroy(&dev.list);
+  return 0;
+}
+
 int main(void)
 {
   if (test_deadlines() != 0)
@@ -1051,6 +1672,11 @@ int main(void)
     }
 
   if (test_listener_slot() != 0)
+    {
+      return 1;
+    }
+
+  if (test_watcher_list() != 0)
     {
       return 1;
     }

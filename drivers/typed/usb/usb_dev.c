@@ -22,8 +22,6 @@ _Static_assert(sizeof(usb_dev_sync_priv) <=
 _Static_assert(_Alignof(usb_dev_sync_priv) <= _Alignof(uint64_t),
                "os_usb_dev_port.sync_storage alignment mismatch");
 
-#define USB_DEV_WATCHER_BATCH 8u
-
 static os_typed_registry g_usb_dev_registry = OS_TYPED_REGISTRY_INIT;
 
 /* =========================================================================
@@ -357,12 +355,8 @@ static os_result resolve_port_from_device(const struct os_device_desc *dev,
   return OS_RESULT_OK;
 }
 
-static void usb_dev_release_waiter_ref(os_usb_dev_port *port)
+static inline bool usb_dev_leave_waiter_ref_locked(usb_dev_sync_priv *priv)
 {
-  usb_dev_sync_priv *priv = usb_dev_priv(port);
-  bool wake_reset = false;
-  irqstate_t flags = spin_lock_irqsave(&priv->lock);
-
   if (priv->active_waiters > 0u)
     {
       priv->active_waiters--;
@@ -370,8 +364,18 @@ static void usb_dev_release_waiter_ref(os_usb_dev_port *port)
   if (priv->reset_waiting && priv->active_waiters == 0u)
     {
       priv->reset_waiting = false;
-      wake_reset = true;
+      return true;
     }
+
+  return false;
+}
+
+static void usb_dev_release_waiter_ref(os_usb_dev_port *port)
+{
+  usb_dev_sync_priv *priv = usb_dev_priv(port);
+  irqstate_t flags = spin_lock_irqsave(&priv->lock);
+  bool wake_reset = usb_dev_leave_waiter_ref_locked(priv);
+
   spin_unlock_irqrestore(&priv->lock, flags);
 
   if (wake_reset)
@@ -705,89 +709,11 @@ void usb_dev_close_all_non_ep0(os_usb_dev_port *port)
  * Multi-Observer Detach-Drain Snapshot Dispatch
  * ========================================================================= */
 
-static void usb_dev_harvest_drain_waiters_locked(
-  usb_dev_sync_priv *priv,
-  const os_usb_dev_listener *target,
-  usb_dev_drain_waiter **ready_head)
-{
-  usb_dev_drain_waiter **pp = &priv->drain_waiters;
-
-  while (*pp != NULL)
-    {
-      usb_dev_drain_waiter *dw = *pp;
-      if (dw->target == target)
-        {
-          *pp = dw->next;
-          dw->next = *ready_head;
-          *ready_head = dw;
-        }
-      else
-        {
-          pp = &dw->next;
-        }
-    }
-}
-
-static void usb_dev_post_drain_waiters(usb_dev_drain_waiter *ready)
-{
-  while (ready != NULL)
-    {
-      usb_dev_drain_waiter *next = ready->next;
-      ready->next = NULL;
-      (void)nxsem_post(&ready->sem);
-      ready = next;
-    }
-}
-
-static void usb_dev_wait_callback_drain_locked(
-  usb_dev_sync_priv *priv,
-  os_usb_dev_listener *target,
-  irqstate_t *io_flags)
-{
-  while (target != NULL ? (target->callback_running > 0u)
-                        : (priv->callback_running > 0u))
-    {
-      usb_dev_drain_waiter dw;
-
-      spin_unlock_irqrestore(&priv->lock, *io_flags);
-      memset(&dw, 0, sizeof(dw));
-      dw.target = target;
-      if (nxsem_init(&dw.sem, 0, 0) != 0)
-        {
-          *io_flags = spin_lock_irqsave(&priv->lock);
-          continue;
-        }
-      (void)nxsem_set_protocol(&dw.sem, SEM_PRIO_NONE);
-
-      *io_flags = spin_lock_irqsave(&priv->lock);
-      if (target != NULL ? (target->callback_running == 0u)
-                         : (priv->callback_running == 0u))
-        {
-          spin_unlock_irqrestore(&priv->lock, *io_flags);
-          (void)nxsem_destroy(&dw.sem);
-          *io_flags = spin_lock_irqsave(&priv->lock);
-          break;
-        }
-
-      dw.next = priv->drain_waiters;
-      priv->drain_waiters = &dw;
-      spin_unlock_irqrestore(&priv->lock, *io_flags);
-
-      (void)nxsem_wait_uninterruptible(&dw.sem);
-      (void)nxsem_destroy(&dw.sem);
-      *io_flags = spin_lock_irqsave(&priv->lock);
-    }
-}
-
 void usb_dev_notify_events(os_usb_dev_port *port, uint32_t events)
 {
   usb_dev_sync_priv *priv;
-  os_usb_dev_listener *cbs[USB_DEV_WATCHER_BATCH];
-  uint32_t hits[USB_DEV_WATCHER_BATCH];
-  os_usb_dev_listener cursor;
-  os_usb_dev_listener *cur;
-  usb_dev_drain_waiter *ready = NULL;
-  bool cursor_linked = false;
+  os_typed_watcher_cursor cursor;
+  bool has_batch;
   irqstate_t flags;
 
   if (port == NULL || !port->initialized || events == 0u)
@@ -799,124 +725,41 @@ void usb_dev_notify_events(os_usb_dev_port *port, uint32_t events)
   flags = spin_lock_irqsave(&priv->lock);
   port->event_seq++;
   priv->last_event_mask = events;
+  has_batch = !port->resetting &&
+              os_typed_watcher_cursor_begin_locked(&priv->watchers,
+                                                   &cursor,
+                                                   events);
+  spin_unlock_irqrestore(&priv->lock, flags);
 
-  cur = priv->watchers_head;
-  if (port->resetting || cur == NULL)
+  while (has_batch)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return;
-    }
-
-  memset(&cursor, 0, sizeof(cursor));
-  priv->callback_running++;
-
-  for (; ; )
-    {
-      uint32_t count = 0u;
       uint32_t i;
 
-      while (cur != NULL && count < USB_DEV_WATCHER_BATCH)
+      for (i = 0u; i < cursor.count; i++)
         {
-          uint32_t matched = cur->mask & events;
-          if (cur->on_event != NULL && matched != 0u)
+          os_usb_dev_listener *l =
+            OS_CONTAINER_OF(cursor.batch[i], os_usb_dev_listener, node);
+          if (l->on_event != NULL)
             {
-              cur->callback_running++;
-              cbs[count] = cur;
-              hits[count] = matched;
-              count++;
+              l->on_event(l, cursor.hits[i]);
             }
-          cur = cur->next;
-        }
-
-      if (count == 0u)
-        {
-          break;
-        }
-
-      cursor_linked = false;
-      if (cur != NULL)
-        {
-          /* Insert a stack-local sentinel (on_event == NULL) immediately
-           * before `cur` so concurrent unwatch of `cur` safely advances
-           * `cursor.next` without blocking on unrelated watchers.
-           */
-          os_usb_dev_listener **pp = &priv->watchers_head;
-          while (*pp != NULL)
-            {
-              if (*pp == cur)
-                {
-                  cursor.next = cur;
-                  *pp = &cursor;
-                  cursor_linked = true;
-                  break;
-                }
-              pp = &(*pp)->next;
-            }
-        }
-
-      spin_unlock_irqrestore(&priv->lock, flags);
-
-      for (i = 0u; i < count; i++)
-        {
-          cbs[i]->on_event(cbs[i], hits[i]);
         }
 
       flags = spin_lock_irqsave(&priv->lock);
-      for (i = 0u; i < count; i++)
+      if (port->resetting)
         {
-          if (cbs[i]->callback_running > 0u)
-            {
-              cbs[i]->callback_running--;
-            }
-          if (cbs[i]->callback_running == 0u)
-            {
-              usb_dev_harvest_drain_waiters_locked(priv, cbs[i], &ready);
-            }
-        }
-
-      if (!cursor_linked)
-        {
+          os_typed_watcher_cursor_end_unlock(&priv->watchers,
+                                             &cursor,
+                                             &priv->lock,
+                                             flags);
           break;
         }
 
-      if (ready != NULL)
-        {
-          usb_dev_drain_waiter *batch_ready = ready;
-          ready = NULL;
-          spin_unlock_irqrestore(&priv->lock, flags);
-          usb_dev_post_drain_waiters(batch_ready);
-          flags = spin_lock_irqsave(&priv->lock);
-        }
-
-      {
-        os_usb_dev_listener **pp = &priv->watchers_head;
-        cur = NULL;
-        while (*pp != NULL)
-          {
-            if (*pp == &cursor)
-              {
-                cur = cursor.next;
-                *pp = cur;
-                cursor.next = NULL;
-                break;
-              }
-            pp = &(*pp)->next;
-          }
-        cursor_linked = false;
-      }
+      has_batch = os_typed_watcher_cursor_next_unlock(&priv->watchers,
+                                                      &cursor,
+                                                      &priv->lock,
+                                                      flags);
     }
-
-  if (priv->callback_running > 0u)
-    {
-      priv->callback_running--;
-    }
-  if (priv->callback_running == 0u)
-    {
-      usb_dev_harvest_drain_waiters_locked(priv, NULL, &ready);
-    }
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  usb_dev_post_drain_waiters(ready);
 }
 
 /* =========================================================================
@@ -1022,6 +865,7 @@ os_usb_dev_port *os_usb_udc_register(const os_device_desc *dev,
 
   priv = usb_dev_priv(port);
   spin_lock_init(&priv->lock);
+  os_typed_watcher_list_init(&priv->watchers);
   if (os_typed_pi_lock_init(&priv->lifecycle_lock).code != OS_OK)
     {
       return NULL;
@@ -1069,7 +913,7 @@ void os_usb_dev_family_reset(void)
       usb_dev_sync_priv *priv =
         OS_CONTAINER_OF(node, usb_dev_sync_priv, reg_node);
       os_usb_dev_port *cur = usb_dev_port_from_priv(priv);
-      usb_dev_event_waiter *wake_list[USB_DEV_WATCHER_BATCH];
+      usb_dev_event_waiter *wake_list[OS_TYPED_WATCHER_BATCH];
 
       node->next = NULL;
       node->slot = 0u;
@@ -1093,26 +937,29 @@ void os_usb_dev_family_reset(void)
       cur->resetting = true;
       cur->registered = false;
 
-      usb_dev_wait_callback_drain_locked(priv, NULL, &flags);
-
-      priv->watchers_head = NULL;
-      priv->watcher_count = 0u;
+      os_typed_watcher_list_drain_all_locked(&priv->watchers,
+                                             &priv->lock,
+                                             &flags);
 
       while (priv->waiters_head != NULL)
         {
+          os_typed_watcher_node *pin_nodes[OS_TYPED_WATCHER_BATCH];
           uint32_t wake_count = 0u;
+          uint32_t pin_count = 0u;
           uint32_t i;
-          usb_dev_drain_waiter *ready = NULL;
 
           while (priv->waiters_head != NULL &&
-                 wake_count < USB_DEV_WATCHER_BATCH)
+                 wake_count < OS_TYPED_WATCHER_BATCH)
             {
               usb_dev_event_waiter *w = priv->waiters_head;
               priv->waiters_head = w->next_waiter;
               w->next_waiter = NULL;
               w->reset_aborted = true;
-              w->listener.callback_running++;
-              priv->callback_running++;
+              if (os_typed_watcher_list_pin_locked(&priv->watchers,
+                                                   &w->listener.node))
+                {
+                  pin_nodes[pin_count++] = &w->listener.node;
+                }
               wake_list[wake_count++] = w;
             }
           spin_unlock_irqrestore(&priv->lock, flags);
@@ -1123,29 +970,11 @@ void os_usb_dev_family_reset(void)
             }
 
           flags = spin_lock_irqsave(&priv->lock);
-          for (i = 0u; i < wake_count; i++)
-            {
-              if (wake_list[i]->listener.callback_running > 0u)
-                {
-                  wake_list[i]->listener.callback_running--;
-                }
-              if (wake_list[i]->listener.callback_running == 0u)
-                {
-                  usb_dev_harvest_drain_waiters_locked(
-                    priv, &wake_list[i]->listener, &ready);
-                }
-              if (priv->callback_running > 0u)
-                {
-                  priv->callback_running--;
-                }
-            }
-          if (priv->callback_running == 0u)
-            {
-              usb_dev_harvest_drain_waiters_locked(priv, NULL, &ready);
-            }
-          spin_unlock_irqrestore(&priv->lock, flags);
-
-          usb_dev_post_drain_waiters(ready);
+          os_typed_watcher_list_unpin_batch_unlock(&priv->watchers,
+                                                   pin_nodes,
+                                                   pin_count,
+                                                   &priv->lock,
+                                                   flags);
           flags = spin_lock_irqsave(&priv->lock);
         }
 
@@ -1158,7 +987,9 @@ void os_usb_dev_family_reset(void)
           flags = spin_lock_irqsave(&priv->lock);
         }
       priv->reset_waiting = false;
-      usb_dev_wait_callback_drain_locked(priv, NULL, &flags);
+      os_typed_watcher_list_drain_all_locked(&priv->watchers,
+                                             &priv->lock,
+                                             &flags);
       spin_unlock_irqrestore(&priv->lock, flags);
 
       /* Quiesce & finish session before tearing down primitives */
@@ -1175,6 +1006,7 @@ void os_usb_dev_family_reset(void)
       os_typed_pi_lock_release(&priv->lifecycle_lock);
 
       cur->initialized = false;
+      os_typed_watcher_list_destroy(&priv->watchers);
       os_typed_session_destroy(&priv->session);
       (void)nxsem_destroy(&priv->reset_quiesce_sem);
       os_typed_pi_lock_destroy(&priv->lifecycle_lock);
@@ -1375,9 +1207,7 @@ os_result os_usb_dev_close(os_usb_dev dev, os_deadline deadline)
 
       if (!resetting)
         {
-          flags = spin_lock_irqsave(&priv->session.lock);
-          priv->session.closing = false;
-          spin_unlock_irqrestore(&priv->session.lock, flags);
+          os_typed_session_cancel_close(&priv->session);
         }
       usb_dev_release_waiter_ref(port);
       return res.code == OS_BUSY ? usb_dev_res(OS_TIMEOUT)
@@ -1764,7 +1594,7 @@ static os_result usb_dev_watch_port(os_usb_dev_port *port,
                                     os_usb_dev_state_info *out_initial)
 {
   usb_dev_sync_priv *priv = usb_dev_priv(port);
-  os_usb_dev_listener *cur;
+  os_result res;
   irqstate_t flags;
 
   if (listener == NULL || listener->on_event == NULL || event_mask == 0u)
@@ -1779,29 +1609,16 @@ static os_result usb_dev_watch_port(os_usb_dev_port *port,
       return usb_dev_res(OS_UNAVAILABLE);
     }
 
-  cur = priv->watchers_head;
-  while (cur != NULL)
-    {
-      if (cur == listener)
-        {
-          spin_unlock_irqrestore(&priv->lock, flags);
-          return usb_dev_res(OS_ALREADY_EXISTS);
-        }
-      cur = cur->next;
-    }
-
-  listener->mask = event_mask;
-  listener->callback_running = 0u;
-  listener->next = priv->watchers_head;
-  priv->watchers_head = listener;
-  priv->watcher_count++;
-
-  if (out_initial != NULL)
+  res = os_typed_watcher_list_add_locked(&priv->watchers,
+                                         &listener->node,
+                                         event_mask,
+                                         OS_DOMAIN_USB);
+  if (res.code == OS_OK && out_initial != NULL)
     {
       fill_state_info_locked(port, out_initial);
     }
   spin_unlock_irqrestore(&priv->lock, flags);
-  return OS_RESULT_OK;
+  return res;
 }
 
 os_result os_usb_dev_watch_device(const struct os_device_desc *dev,
@@ -1885,8 +1702,8 @@ static os_result usb_dev_unwatch_port(os_usb_dev_port *port,
                                       os_usb_dev_listener *listener)
 {
   usb_dev_sync_priv *priv = usb_dev_priv(port);
-  os_usb_dev_listener **pp;
-  bool found = false;
+  bool found;
+  bool wake_reset;
   irqstate_t flags;
 
   if (listener == NULL)
@@ -1894,11 +1711,8 @@ static os_result usb_dev_unwatch_port(os_usb_dev_port *port,
       return usb_dev_res(OS_INVALID_ARGUMENT);
     }
 
-  /* Strict Detach -> Drain:
-   * 1. Unlink the listener FIRST under priv->lock so no future ISR/notify can
-   *    dispatch a new callback on it.
-   * 2. Drain ONLY this listener's in-flight callback_running count to 0 so
-   *    continuous ISR storms on unrelated watchers never starve unwatch().
+  /* Strict Detach -> Drain via os_typed_watcher_list, pinned by
+   * active_waiters while the drain may release priv->lock.
    */
   flags = spin_lock_irqsave(&priv->lock);
   if (port->resetting)
@@ -1907,41 +1721,20 @@ static os_result usb_dev_unwatch_port(os_usb_dev_port *port,
       return usb_dev_res(OS_UNAVAILABLE);
     }
 
-  pp = &priv->watchers_head;
-  while (*pp != NULL)
-    {
-      if (*pp == listener)
-        {
-          *pp = listener->next;
-          listener->next = NULL;
-          listener->mask = 0u;
-          if (priv->watcher_count > 0u)
-            {
-              priv->watcher_count--;
-            }
-          found = true;
-          break;
-        }
-      pp = &(*pp)->next;
-    }
-
-  if (!found)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return usb_dev_res(OS_NOT_FOUND);
-    }
-
-  if (listener->callback_running > 0u)
-    {
-      priv->active_waiters++;
-      usb_dev_wait_callback_drain_locked(priv, listener, &flags);
-      spin_unlock_irqrestore(&priv->lock, flags);
-      usb_dev_release_waiter_ref(port);
-      return OS_RESULT_OK;
-    }
-
+  priv->active_waiters++;
+  found = os_typed_watcher_list_detach_and_drain_locked(&priv->watchers,
+                                                        &listener->node,
+                                                        &priv->lock,
+                                                        &flags);
+  wake_reset = usb_dev_leave_waiter_ref_locked(priv);
   spin_unlock_irqrestore(&priv->lock, flags);
-  return OS_RESULT_OK;
+
+  if (wake_reset)
+    {
+      (void)nxsem_post(&priv->reset_quiesce_sem);
+    }
+
+  return found ? OS_RESULT_OK : usb_dev_res(OS_NOT_FOUND);
 }
 
 os_result os_usb_dev_unwatch_device(const struct os_device_desc *dev,
@@ -2049,11 +1842,11 @@ static os_result usb_dev_wait_event_port(os_usb_dev_port *port,
   usb_dev_sync_priv *priv = usb_dev_priv(port);
   usb_dev_event_waiter waiter;
   os_result wait_res;
-  os_usb_dev_listener **lpp;
+  os_result add_res;
   usb_dev_event_waiter **wpp;
   bool aborted;
   bool got;
-  bool wake_reset = false;
+  bool wake_reset;
   uint32_t captured_ev;
   uint32_t captured_seq;
   irqstate_t flags;
@@ -2098,11 +1891,16 @@ static os_result usb_dev_wait_event_port(os_usb_dev_port *port,
         }
     }
 
-  waiter.listener.mask = event_mask;
-  waiter.listener.callback_running = 0u;
-  waiter.listener.next = priv->watchers_head;
-  priv->watchers_head = &waiter.listener;
-  priv->watcher_count++;
+  add_res = os_typed_watcher_list_add_locked(&priv->watchers,
+                                             &waiter.listener.node,
+                                             event_mask,
+                                             OS_DOMAIN_USB);
+  if (add_res.code != OS_OK)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      (void)nxsem_destroy(&waiter.sem);
+      return add_res;
+    }
 
   waiter.next_waiter = priv->waiters_head;
   priv->waiters_head = &waiter;
@@ -2111,25 +1909,11 @@ static os_result usb_dev_wait_event_port(os_usb_dev_port *port,
 
   wait_res = os_typed_sem_wait_deadline(&waiter.sem, deadline, OS_DOMAIN_USB);
 
-  /* Strict Detach -> Drain BEFORE destroying stack-allocated waiter */
+  /* Strict Detach -> Drain BEFORE destroying stack-allocated waiter.
+   * Unlink from waiters_head first while lock is held so family_reset
+   * cannot claim waiter while drain_node_locked temporarily drops priv->lock.
+   */
   flags = spin_lock_irqsave(&priv->lock);
-
-  lpp = &priv->watchers_head;
-  while (*lpp != NULL)
-    {
-      if (*lpp == &waiter.listener)
-        {
-          *lpp = waiter.listener.next;
-          waiter.listener.next = NULL;
-          waiter.listener.mask = 0u;
-          if (priv->watcher_count > 0u)
-            {
-              priv->watcher_count--;
-            }
-          break;
-        }
-      lpp = &(*lpp)->next;
-    }
 
   wpp = &priv->waiters_head;
   while (*wpp != NULL)
@@ -2143,22 +1927,19 @@ static os_result usb_dev_wait_event_port(os_usb_dev_port *port,
       wpp = &(*wpp)->next_waiter;
     }
 
-  usb_dev_wait_callback_drain_locked(priv, &waiter.listener, &flags);
+  (void)os_typed_watcher_list_detach_locked(&priv->watchers,
+                                            &waiter.listener.node);
+  os_typed_watcher_list_drain_node_locked(&priv->watchers,
+                                          &waiter.listener.node,
+                                          &priv->lock,
+                                          &flags);
 
   aborted = waiter.reset_aborted;
   got = waiter.signaled;
   captured_ev = waiter.captured_events;
   captured_seq = waiter.captured_seq;
 
-  if (priv->active_waiters > 0u)
-    {
-      priv->active_waiters--;
-    }
-  if (priv->reset_waiting && priv->active_waiters == 0u)
-    {
-      priv->reset_waiting = false;
-      wake_reset = true;
-    }
+  wake_reset = usb_dev_leave_waiter_ref_locked(priv);
   spin_unlock_irqrestore(&priv->lock, flags);
 
   (void)nxsem_destroy(&waiter.sem);

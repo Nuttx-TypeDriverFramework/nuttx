@@ -64,7 +64,19 @@ var h723 = STM32H723ZGT6.Chip;
             var canNode = nodes.GetProperty(devName);
             var props = canNode.GetProperty("properties");
             var fam = canNode.GetProperty("nodes").GetProperty("family-config").GetProperty("properties");
-            var hw = canNode.GetProperty("nodes").GetProperty("hw-config").GetProperty("properties");
+            var hwNode = canNode.GetProperty("nodes").GetProperty("hw-config");
+            var hw = hwNode.GetProperty("properties");
+            var hwSub = hwNode.GetProperty("nodes");
+            var stdShadow = hwSub.GetProperty("std_filter_shadow").GetProperty("properties");
+            var extShadow = hwSub.GetProperty("ext_filter_shadow").GetProperty("properties");
+
+            Check(stdShadow.GetProperty("storage-name").GetProperty("value").GetString() == $"{devName}_std_filters" &&
+                  stdShadow.GetProperty("bytes").GetProperty("value").GetUInt32() == 128u &&
+                  stdShadow.GetProperty("align").GetProperty("value").GetUInt32() == 4u &&
+                  extShadow.GetProperty("storage-name").GetProperty("value").GetString() == $"{devName}_ext_filters" &&
+                  extShadow.GetProperty("bytes").GetProperty("value").GetUInt32() == 128u &&
+                  extShadow.GetProperty("align").GetProperty("value").GetUInt32() == 4u,
+                $"V1.3 '{devName}' DTB filter shadow StorageRequest mismatch.");
 
             Check(props.GetProperty("compatible").GetProperty("value").GetString() == "st,stm32h7-fdcan" &&
                   props.GetProperty("family").GetProperty("value").GetString() == "can" &&
@@ -95,9 +107,10 @@ var h723 = STM32H723ZGT6.Chip;
                 $"V1.3 '{devName}' DTB encoding mismatch.");
         }
 
-        // Verify typed_firmware.c static device array & zero-malloc SW RX ring pool ((64+64)*88 = 11264 B)
+        // Verify typed_firmware.c static device array & zero-malloc CAN storage pool
+        // ((64+64)*88 RX rings + 2*(32*4 std + 16*8 ext filter shadow) = 11264 + 512 = 11776 B)
         Check(fwC.Contains("g_os_can_devs[2u]", StringComparison.Ordinal) &&
-              fwC.Contains("g_os_can_rx_ring_pool[11264u]", StringComparison.Ordinal) &&
+              fwC.Contains("g_os_can_rx_ring_pool[11776u]", StringComparison.Ordinal) &&
               fwC.Contains("OS_FAMILY_CAN", StringComparison.Ordinal) &&
               fwC.Contains("stm32h7_fdcan_driver", StringComparison.Ordinal) &&
               fwC.Contains("FDCAN1_BASE", StringComparison.Ordinal) &&
@@ -339,6 +352,54 @@ var h723 = STM32H723ZGT6.Chip;
 
     // Negative: Main board declares AlsoSupport(Stm32H7Fdcan) with FdcanSource=None -> OSCFG_CLOCK_CONFLICT
     ExpectProfileError("AlsoSupport FDCAN with FdcanSource=None", new ReservedCanNoClockMainBoard(), "OSCFG_CLOCK_CONFLICT");
+}
+
+// 9. Positive: Zero-filter FDCAN allocates 0 shadow bytes (CNull), and odd stdFilters keeps dual-instance pool aligned
+{
+    var clk = CreateH723FdcanClockPlan();
+
+    var zeroBoard = new CustomCanBoard(clk,
+    [
+        Stm32H7Fdcan.Create("can_nofilt", h723, clk, h723.FDCAN1, tx: h723.PB9, rx: h723.PB8,
+            nominalBps: 500_000, maxPayloadBytes: 8, fdEnabled: false,
+            stdFilters: 0, extFilters: 0, swRxRingFrames: 64)
+    ]);
+    var zeroProf = HardwareProfile.From(zeroBoard);
+    zeroProf.Validate();
+    var tempZero = Directory.CreateTempSubdirectory("csconfig-can-nofilt-");
+    try
+    {
+        PlatformArtifacts.Write(tempZero.FullName, zeroProf);
+        string zeroFwC = File.ReadAllText(Path.Combine(tempZero.FullName, "generated", "typed", "typed_firmware.c"));
+        byte[] zeroDtb = File.ReadAllBytes(Path.Combine(tempZero.FullName, "generated", "typed", "board.dtb"));
+        Check(zeroFwC.Contains("g_os_can_rx_ring_pool[5632u]", StringComparison.Ordinal),
+            "Zero-filter FDCAN must allocate 0 filter shadow bytes (exact 64*88 = 5632 B).");
+        using var zeroDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(zeroDtb));
+        var zeroHwNode = zeroDoc.RootElement.GetProperty("root").GetProperty("nodes").GetProperty("devices")
+            .GetProperty("nodes").GetProperty("can_nofilt").GetProperty("nodes").GetProperty("hw-config");
+        var zeroHwSub = zeroHwNode.GetProperty("nodes");
+        Check(!zeroHwSub.TryGetProperty("std_filter_shadow", out _) &&
+              !zeroHwSub.TryGetProperty("ext_filter_shadow", out _) &&
+              zeroHwNode.GetProperty("properties").TryGetProperty("std_filter_shadow", out _) &&
+              zeroHwNode.GetProperty("properties").TryGetProperty("ext_filter_shadow", out _),
+            "Zero-filter FDCAN must emit empty DTB properties (CNull) rather than StorageRequest subnodes.");
+    }
+    finally
+    {
+        tempZero.Delete(true);
+    }
+
+    var oddBoard = new CustomCanBoard(clk,
+    [
+        Stm32H7Fdcan.Create("can0", h723, clk, h723.FDCAN1, tx: h723.PB9, rx: h723.PB8,
+            nominalBps: 500_000, maxPayloadBytes: 8, fdEnabled: false,
+            stdFilters: 1, extFilters: 0, swRxRingFrames: 64),
+        Stm32H7Fdcan.Create("can1", h723, clk, h723.FDCAN2, tx: h723.PB13, rx: h723.PB12,
+            nominalBps: 500_000, maxPayloadBytes: 8, fdEnabled: false,
+            stdFilters: 3, extFilters: 0, swRxRingFrames: 64)
+    ]);
+    var oddProf = HardwareProfile.From(oddBoard);
+    oddProf.Validate();
 }
 
 Console.WriteLine("CanFamilyChecks passed.");

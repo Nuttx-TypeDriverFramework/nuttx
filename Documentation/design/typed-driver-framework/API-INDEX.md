@@ -423,7 +423,7 @@ Public typed spi API (`os_spi`, `os_spi_alias`, `os_spi_mode`).
 
 Public typed types API (`os_status_code`, `os_error_domain`, `os_init_level`).
 
-- **Types**: `os_status_code`, `os_error_domain`, `os_init_level`, `os_family_kind`, `os_result`, `os_deadline`
+- **Types**: `os_status_code`, `os_error_domain`, `os_init_level`, `os_family_kind`, `os_result`, `os_deadline`, `os_watcher_node`
 - **Macros**: `OS_RESULT_OK`, `OS_TRY(expr)`, `OS_DEADLINE_INFINITE`, `OS_DEADLINE_IMMEDIATE`, `OS_DEADLINE_MS(ms)`, `OS_CONTAINER_OF(ptr, type, member)`
 - **Functions**:
   - `os_typed_now_ns(void)`

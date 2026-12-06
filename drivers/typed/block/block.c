@@ -12,8 +12,6 @@
 
 #define OS_BLOCK_OPEN_TIMEOUT_MS      2000u
 #define OS_BLOCK_VFS_IO_TIMEOUT_MS    5000u
-#define OS_BLOCK_MEDIA_DISPATCH_BATCH 8u
-#define OS_BLOCK_LISTENER_UNLINKING   (1u << 31)
 
 typedef struct block_io_waiter
 {
@@ -30,14 +28,10 @@ typedef struct block_sync_priv
   os_typed_pi_lock lifecycle_lock;
   sem_t close_quiesce_sem;
   sem_t abort_done_sem;
-  sem_t media_quiesce_sem;
   os_typed_listener_slot listener_slot;
   os_typed_reg_node reg_node;
   block_io_waiter *wait_head;
-  os_block_listener *media_watchers_head;
-  uint32_t media_callback_running;
-  uint32_t media_unwatch_waiters;
-  bool media_unwatch_pending;
+  os_typed_watcher_list media_watchers;
   bool io_locked;
 } block_sync_priv;
 
@@ -1176,28 +1170,6 @@ static os_result execute_session_sync(os_block_port *port,
   return finish_backend_io_and_release(port, start_abort_seq, res);
 }
 
-static void sweep_unlinking_watchers_locked(block_sync_priv *priv)
-{
-  os_block_listener **pp = &priv->media_watchers_head;
-
-  while (*pp != NULL)
-    {
-      os_block_listener *node = *pp;
-      if ((node->mask & OS_BLOCK_LISTENER_UNLINKING) != 0u)
-        {
-          *pp = node->next;
-          node->next = NULL;
-          node->mask = 0u;
-        }
-      else
-        {
-          pp = &node->next;
-        }
-    }
-
-  priv->media_unwatch_pending = false;
-}
-
 void os_block_family_reset(void)
 {
   irqstate_t flags;
@@ -1216,8 +1188,6 @@ void os_block_family_reset(void)
       node->next = NULL;
       if (cur->initialized)
         {
-          bool wait_media = false;
-
           if (cur->vfs_registered)
             {
               os_block_vfs_unregister(cur);
@@ -1225,64 +1195,13 @@ void os_block_family_reset(void)
 
           flags = spin_lock_irqsave(&priv->lock);
           cur->initialized = false;
+          cur->registered = false;
           cur->closing = true;
           cur->listener = NULL;
           cur->listener_mask = 0u;
-          if (priv->media_callback_running > 0u)
-            {
-              os_block_listener *w = priv->media_watchers_head;
-              while (w != NULL)
-                {
-                  w->mask = OS_BLOCK_LISTENER_UNLINKING;
-                  w = w->next;
-                }
-              priv->media_unwatch_pending = true;
-              priv->media_unwatch_waiters++;
-              wait_media = true;
-            }
-          else
-            {
-              os_block_listener *w = priv->media_watchers_head;
-              while (w != NULL)
-                {
-                  os_block_listener *wn = w->next;
-                  w->next = NULL;
-                  w->mask = 0u;
-                  w = wn;
-                }
-              priv->media_watchers_head = NULL;
-              priv->media_unwatch_pending = false;
-            }
-          spin_unlock_irqrestore(&priv->lock, flags);
-
-          while (wait_media)
-            {
-              (void)os_typed_sem_wait_deadline(&priv->media_quiesce_sem,
-                                               OS_DEADLINE_INFINITE,
-                                               OS_DOMAIN_STORAGE);
-              flags = spin_lock_irqsave(&priv->lock);
-              if (priv->media_callback_running == 0u)
-                {
-                  os_block_listener *w = priv->media_watchers_head;
-                  while (w != NULL)
-                    {
-                      os_block_listener *wn = w->next;
-                      w->next = NULL;
-                      w->mask = 0u;
-                      w = wn;
-                    }
-                  priv->media_watchers_head = NULL;
-                  priv->media_unwatch_pending = false;
-                  wait_media = false;
-                }
-              else
-                {
-                  priv->media_unwatch_waiters++;
-                }
-              spin_unlock_irqrestore(&priv->lock, flags);
-            }
-
-          flags = spin_lock_irqsave(&priv->lock);
+          os_typed_watcher_list_drain_all_locked(&priv->media_watchers,
+                                                 &priv->lock,
+                                                 &flags);
           if (!os_typed_listener_slot_is_idle_locked(&priv->listener_slot))
             {
               (void)os_typed_listener_slot_wait_quiesce_locked(
@@ -1291,17 +1210,14 @@ void os_block_family_reset(void)
             }
           spin_unlock_irqrestore(&priv->lock, flags);
 
+          os_typed_watcher_list_destroy(&priv->media_watchers);
           os_typed_listener_slot_destroy(&priv->listener_slot);
-          (void)nxsem_destroy(&priv->media_quiesce_sem);
           (void)nxsem_destroy(&priv->abort_done_sem);
           (void)nxsem_destroy(&priv->close_quiesce_sem);
           os_typed_pi_lock_destroy(&priv->lifecycle_lock);
           priv->wait_head = NULL;
           priv->io_locked = false;
-          priv->media_callback_running = 0u;
-          priv->media_unwatch_waiters = 0u;
           clear_session_info_locked(cur);
-          cur->registered = false;
           cur->raw_open = false;
           cur->raw_opening = false;
           cur->closing = false;
@@ -1383,16 +1299,8 @@ os_block_port *os_block_backend_register(const os_device_desc *dev,
       os_typed_pi_lock_destroy(&priv->lifecycle_lock);
       return NULL;
     }
-  if (nxsem_init(&priv->media_quiesce_sem, 0, 0) != 0)
-    {
-      (void)nxsem_destroy(&priv->abort_done_sem);
-      (void)nxsem_destroy(&priv->close_quiesce_sem);
-      os_typed_pi_lock_destroy(&priv->lifecycle_lock);
-      return NULL;
-    }
   if (os_typed_listener_slot_init(&priv->listener_slot).code != OS_OK)
     {
-      (void)nxsem_destroy(&priv->media_quiesce_sem);
       (void)nxsem_destroy(&priv->abort_done_sem);
       (void)nxsem_destroy(&priv->close_quiesce_sem);
       os_typed_pi_lock_destroy(&priv->lifecycle_lock);
@@ -1400,14 +1308,10 @@ os_block_port *os_block_backend_register(const os_device_desc *dev,
     }
   (void)nxsem_set_protocol(&priv->close_quiesce_sem, SEM_PRIO_NONE);
   (void)nxsem_set_protocol(&priv->abort_done_sem, SEM_PRIO_NONE);
-  (void)nxsem_set_protocol(&priv->media_quiesce_sem, SEM_PRIO_NONE);
 
+  os_typed_watcher_list_init(&priv->media_watchers);
   priv->wait_head = NULL;
   priv->io_locked = false;
-  priv->media_watchers_head = NULL;
-  priv->media_callback_running = 0u;
-  priv->media_unwatch_waiters = 0u;
-  priv->media_unwatch_pending = false;
   port->generation = 1u;
   port->dev = dev;
   port->hw = hw;
@@ -1418,8 +1322,8 @@ os_block_port *os_block_backend_register(const os_device_desc *dev,
     {
       if (os_block_vfs_register(port) != 0)
         {
+          os_typed_watcher_list_destroy(&priv->media_watchers);
           os_typed_listener_slot_destroy(&priv->listener_slot);
-          (void)nxsem_destroy(&priv->media_quiesce_sem);
           (void)nxsem_destroy(&priv->abort_done_sem);
           (void)nxsem_destroy(&priv->close_quiesce_sem);
           os_typed_pi_lock_destroy(&priv->lifecycle_lock);
@@ -1436,8 +1340,8 @@ os_block_port *os_block_backend_register(const os_device_desc *dev,
         {
           os_block_vfs_unregister(port);
         }
+      os_typed_watcher_list_destroy(&priv->media_watchers);
       os_typed_listener_slot_destroy(&priv->listener_slot);
-      (void)nxsem_destroy(&priv->media_quiesce_sem);
       (void)nxsem_destroy(&priv->abort_done_sem);
       (void)nxsem_destroy(&priv->close_quiesce_sem);
       os_typed_pi_lock_destroy(&priv->lifecycle_lock);
@@ -1453,11 +1357,8 @@ void os_block_backend_notify_event(os_block_port *port, uint32_t events)
   block_sync_priv *priv;
   os_block_listener *cb = NULL;
   uint32_t matched = 0u;
-  os_block_listener *media_cbs[OS_BLOCK_MEDIA_DISPATCH_BATCH];
-  uint32_t media_hits[OS_BLOCK_MEDIA_DISPATCH_BATCH];
-  os_block_listener *cursor = NULL;
-  uint32_t media_count = 0u;
-  bool media_cb_active = false;
+  os_typed_watcher_cursor media_cursor;
+  bool has_media_batch;
   uint32_t i;
   irqstate_t flags;
 
@@ -1500,29 +1401,9 @@ void os_block_backend_notify_event(os_block_port *port, uint32_t events)
         }
     }
 
-  cursor = priv->media_watchers_head;
-  while (cursor != NULL && media_count < OS_BLOCK_MEDIA_DISPATCH_BATCH)
-    {
-      os_block_listener *cur = cursor;
-      cursor = cur->next;
-      if ((cur->mask & OS_BLOCK_LISTENER_UNLINKING) == 0u &&
-          cur->on_event != NULL)
-        {
-          uint32_t hit = events & cur->mask;
-          if (hit != 0u)
-            {
-              media_cbs[media_count] = cur;
-              media_hits[media_count] = hit;
-              media_count++;
-            }
-        }
-    }
-  if (media_count > 0u)
-    {
-      priv->media_callback_running++;
-      media_cb_active = true;
-    }
-
+  has_media_batch = os_typed_watcher_cursor_begin_locked(&priv->media_watchers,
+                                                         &media_cursor,
+                                                         events);
   spin_unlock_irqrestore(&priv->lock, flags);
 
   if (cb != NULL)
@@ -1531,73 +1412,33 @@ void os_block_backend_notify_event(os_block_port *port, uint32_t events)
       os_typed_listener_slot_leave(&priv->listener_slot, &priv->lock);
     }
 
-  if (media_cb_active)
+  while (has_media_batch)
     {
-      uint32_t wake_count = 0u;
-
-      for (;;)
+      for (i = 0u; i < media_cursor.count; i++)
         {
-          for (i = 0u; i < media_count; i++)
+          os_block_listener *l =
+            OS_CONTAINER_OF(media_cursor.batch[i], os_block_listener, node);
+          if (l->on_event != NULL)
             {
-              media_cbs[i]->on_event(media_cbs[i], media_hits[i]);
+              l->on_event(l, media_cursor.hits[i]);
             }
-
-          if (cursor == NULL)
-            {
-              break;
-            }
-
-          media_count = 0u;
-          flags = spin_lock_irqsave(&priv->lock);
-          if (!port->initialized)
-            {
-              spin_unlock_irqrestore(&priv->lock, flags);
-              break;
-            }
-
-          while (cursor != NULL && media_count < OS_BLOCK_MEDIA_DISPATCH_BATCH)
-            {
-              os_block_listener *cur = cursor;
-              cursor = cur->next;
-              if ((cur->mask & OS_BLOCK_LISTENER_UNLINKING) == 0u &&
-                  cur->on_event != NULL)
-                {
-                  uint32_t hit = events & cur->mask;
-                  if (hit != 0u)
-                    {
-                      media_cbs[media_count] = cur;
-                      media_hits[media_count] = hit;
-                      media_count++;
-                    }
-                }
-            }
-          spin_unlock_irqrestore(&priv->lock, flags);
         }
 
       flags = spin_lock_irqsave(&priv->lock);
-      if (priv->media_callback_running > 0u)
+      if (!port->initialized)
         {
-          priv->media_callback_running--;
+          os_typed_watcher_cursor_end_unlock(&priv->media_watchers,
+                                             &media_cursor,
+                                             &priv->lock,
+                                             flags);
+          break;
         }
-      if (priv->media_callback_running == 0u)
-        {
-          if (priv->media_unwatch_pending)
-            {
-              sweep_unlinking_watchers_locked(priv);
-            }
-          if (priv->media_unwatch_waiters > 0u)
-            {
-              wake_count = priv->media_unwatch_waiters;
-              priv->media_unwatch_waiters = 0u;
-            }
-        }
-      spin_unlock_irqrestore(&priv->lock, flags);
 
-      while (wake_count > 0u)
-        {
-          (void)nxsem_post(&priv->media_quiesce_sem);
-          wake_count--;
-        }
+      has_media_batch = os_typed_watcher_cursor_next_unlock(
+                          &priv->media_watchers,
+                          &media_cursor,
+                          &priv->lock,
+                          flags);
     }
 }
 
@@ -2947,27 +2788,6 @@ os_result os_block_query_port_presence(os_block_port *port, bool *out_present)
   }
 }
 
-static void wait_media_callback_quiesce(os_block_port *port)
-{
-  block_sync_priv *priv = port_priv(port);
-
-  for (;;)
-    {
-      irqstate_t flags = spin_lock_irqsave(&priv->lock);
-      if (priv->media_callback_running == 0u)
-        {
-          spin_unlock_irqrestore(&priv->lock, flags);
-          break;
-        }
-      priv->media_unwatch_waiters++;
-      spin_unlock_irqrestore(&priv->lock, flags);
-
-      (void)os_typed_sem_wait_deadline(&priv->media_quiesce_sem,
-                                       OS_DEADLINE_INFINITE,
-                                       OS_DOMAIN_STORAGE);
-    }
-}
-
 static os_result fill_media_state(os_block_port *port,
                                   os_block_media_state *out)
 {
@@ -3004,45 +2824,13 @@ static os_result fill_media_state(os_block_port *port,
   return OS_RESULT_OK;
 }
 
-static bool unlink_media_watcher_locked(block_sync_priv *priv,
-                                        os_block_listener *listener)
-{
-  os_block_listener **pp = &priv->media_watchers_head;
-
-  while (*pp != NULL)
-    {
-      if (*pp == listener)
-        {
-          if ((listener->mask & OS_BLOCK_LISTENER_UNLINKING) != 0u)
-            {
-              return false;
-            }
-          if (priv->media_callback_running > 0u)
-            {
-              listener->mask = OS_BLOCK_LISTENER_UNLINKING;
-              priv->media_unwatch_pending = true;
-            }
-          else
-            {
-              *pp = listener->next;
-              listener->next = NULL;
-              listener->mask = 0u;
-            }
-          return true;
-        }
-      pp = &(*pp)->next;
-    }
-
-  return false;
-}
-
 os_result os_block_watch_media_port(os_block_port *port,
                                     os_block_listener *listener,
                                     uint32_t event_mask,
                                     os_block_media_state *out_initial_state)
 {
   block_sync_priv *priv;
-  os_block_listener *cur;
+  os_result res;
   irqstate_t flags;
 
   if (out_initial_state != NULL)
@@ -3073,31 +2861,33 @@ os_result os_block_watch_media_port(os_block_port *port,
    * occurring concurrently with registration can ever be lost.
    */
   flags = spin_lock_irqsave(&priv->lock);
-  cur = priv->media_watchers_head;
-  while (cur != NULL)
+  if (!port->initialized || !port->registered)
     {
-      if (cur == listener)
-        {
-          spin_unlock_irqrestore(&priv->lock, flags);
-          return block_res(OS_ALREADY_EXISTS);
-        }
-      cur = cur->next;
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_UNAVAILABLE);
     }
-
-  listener->mask = event_mask;
-  listener->next = priv->media_watchers_head;
-  priv->media_watchers_head = listener;
+  res = os_typed_watcher_list_add_locked(&priv->media_watchers,
+                                         &listener->node,
+                                         event_mask,
+                                         OS_DOMAIN_STORAGE);
   spin_unlock_irqrestore(&priv->lock, flags);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
 
   if (out_initial_state != NULL)
     {
-      os_result res = fill_media_state(port, out_initial_state);
+      res = fill_media_state(port, out_initial_state);
       if (res.code != OS_OK)
         {
           flags = spin_lock_irqsave(&priv->lock);
-          (void)unlink_media_watcher_locked(priv, listener);
+          (void)os_typed_watcher_list_detach_and_drain_locked(
+                  &priv->media_watchers,
+                  &listener->node,
+                  &priv->lock,
+                  &flags);
           spin_unlock_irqrestore(&priv->lock, flags);
-          wait_media_callback_quiesce(port);
           return res;
         }
     }
@@ -3127,16 +2917,19 @@ os_result os_block_unwatch_media_port(os_block_port *port,
 
   priv = port_priv(port);
   flags = spin_lock_irqsave(&priv->lock);
-  removed = unlink_media_watcher_locked(priv, listener);
+  if (!port->initialized || !port->registered)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return block_res(OS_UNAVAILABLE);
+    }
+  removed = os_typed_watcher_list_detach_and_drain_locked(
+              &priv->media_watchers,
+              &listener->node,
+              &priv->lock,
+              &flags);
   spin_unlock_irqrestore(&priv->lock, flags);
 
-  if (!removed)
-    {
-      return block_res(OS_NOT_FOUND);
-    }
-
-  wait_media_callback_quiesce(port);
-  return OS_RESULT_OK;
+  return removed ? OS_RESULT_OK : block_res(OS_NOT_FOUND);
 }
 
 static os_result resolve_device_to_port(const os_device_desc *dev,
