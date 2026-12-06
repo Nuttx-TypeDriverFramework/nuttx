@@ -19,8 +19,6 @@ public sealed class UsbMscFamily : IFamilyPackage
     private static readonly CType U8Type = new("uint8_t", "<stdint.h>");
     private static readonly CType FamilyConfigStructType =
         new("os_usb_msc_family_config_t", "<nuttx/typed/backend/usb_msc_storage.h>");
-    internal static readonly CType DriverConfigStructType =
-        new("os_usb_msc_driver_config_t", "<nuttx/typed/backend/usb_msc_storage.h>");
 
     private static readonly CValue FamilyConfigSchemaPrototype = new CStruct(
         FamilyConfigStructType,
@@ -39,12 +37,6 @@ public sealed class UsbMscFamily : IFamilyPackage
             new CField("ep_bulk_out", new CInt(1u, CIntKind.U8))
         ]);
 
-    internal static readonly CValue DriverConfigValue = new CStruct(
-        DriverConfigStructType,
-        [
-            new CField("reserved", new CInt(0u, CIntKind.U8))
-        ]);
-
     public static FamilyRef Ref { get; } = new(
         Name: "usb_msc",
         ConfigSymbol: "OS_USB_MSC",
@@ -60,7 +52,7 @@ public sealed class UsbMscFamily : IFamilyPackage
         Header: "<nuttx/typed/backend/usb_msc_storage.h>",
         ConfigSymbol: "OS_USB_MSC",
         Family: Ref,
-        ConfigSchema: DriverConfigValue);
+        ConfigSchema: null);
 
     public static UsbMscFamily Package { get; } = new();
 
@@ -69,8 +61,6 @@ public sealed class UsbMscFamily : IFamilyPackage
     public FamilyRef Family => Ref;
 
     public string CFamilyEnumMacro => "OS_FAMILY_USB_MSC";
-
-    public string? FingerprintCapTag => "usb_msc_cap";
 
     public string? ResetFunction => "os_usb_msc_family_reset";
 
@@ -453,7 +443,7 @@ public sealed class UsbMscFamily : IFamilyPackage
                 CFamilyEnumMacro: CFamilyEnumMacro));
         }
 
-        EmitterHelpers.AppendMergedNamedDomainPools(
+        StorageLayoutBuilder.AppendMergedNamedDomainPools(
             pools,
             deviceList,
             IsUsbMscFamily,
@@ -494,7 +484,7 @@ public sealed record UsbMsc : DeviceNode, IUsbFunctionNode, IExtraConfigNode, IB
     public override DriverRef Driver => UsbMscFamily.BuiltInDriver;
     public override InitLevel Level => InitLevel.External;
     public override IEnumerable<ResourceUse> Resources => [];
-    public override CValue HwConfig => UsbMscFamily.DriverConfigValue;
+    public override CValue HwConfig => CNull.Value;
     public IReadOnlyList<string> ExtraConfigSymbols => RequiredExtraSymbols;
 
     public UsbFunctionKind FunctionKind => UsbFunctionKind.MscBot;

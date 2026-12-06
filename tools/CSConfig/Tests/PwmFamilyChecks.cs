@@ -274,7 +274,7 @@ var h723 = STM32H723ZGT6.Chip;
 
     var fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
     var dtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
-    string fwC = TypedFirmwareEmitter.Emit(profile, dtb, fp);
+    string fwC = TypedFirmwareEmitter.Emit(profile, (uint)dtb.Length);
     using var doc = JsonDocument.Parse(FdtDecoder.DecodeToJson(dtb));
     var nodes = doc.RootElement.GetProperty("root").GetProperty("nodes").GetProperty("devices").GetProperty("nodes");
 

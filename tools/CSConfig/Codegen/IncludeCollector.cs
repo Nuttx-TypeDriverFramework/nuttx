@@ -69,8 +69,10 @@ public sealed class IncludeCollector
                     Add("<stddef.h>");
                 break;
 
-            case CBytes:
+            case CBytes b:
                 Add("<stdint.h>");
+                if (b.Data.Length == 0)
+                    Add("<stddef.h>");
                 break;
 
             case CBool:
@@ -158,18 +160,51 @@ public sealed class IncludeCollector
         return result;
     }
 
-    public string FormatDirectives()
+    public string FormatDirectives() => FormatDirectives(tierClassifier: null);
+
+    public string FormatDirectives(Func<string, int>? tierClassifier)
     {
-        var headers = GetOrderedHeaders();
-        if (headers.Count == 0)
+        if (angleIncludes.Count == 0 && quoteIncludes.Count == 0)
             return string.Empty;
 
         var sb = new StringBuilder();
-        foreach (string header in headers)
+        if (tierClassifier is null)
         {
+            foreach (string header in GetOrderedHeaders())
+            {
+                sb.Append("#include ");
+                sb.Append(header);
+                sb.Append('\n');
+            }
+            return sb.ToString();
+        }
+
+        var entries = new List<(int Tier, int QuoteRank, string Header)>(angleIncludes.Count + quoteIncludes.Count);
+        foreach (string header in angleIncludes)
+            entries.Add((tierClassifier(header), 0, header));
+        foreach (string header in quoteIncludes)
+            entries.Add((tierClassifier(header), 1, header));
+
+        entries.Sort(static (a, b) =>
+        {
+            int cmp = a.Tier.CompareTo(b.Tier);
+            if (cmp != 0)
+                return cmp;
+            cmp = a.QuoteRank.CompareTo(b.QuoteRank);
+            if (cmp != 0)
+                return cmp;
+            return StringComparer.Ordinal.Compare(a.Header, b.Header);
+        });
+
+        int? previousTier = null;
+        foreach (var entry in entries)
+        {
+            if (previousTier.HasValue && entry.Tier != previousTier.Value)
+                sb.Append('\n');
             sb.Append("#include ");
-            sb.Append(header);
+            sb.Append(entry.Header);
             sb.Append('\n');
+            previousTier = entry.Tier;
         }
         return sb.ToString();
     }

@@ -27,6 +27,8 @@ try
     Expect(
         "board-dtb.hex",
         "board.dtb",
+        "default_dtb.c",
+        "derived_constants_check.c",
         "devices.h",
         "firmware_fingerprint.h",
         "firmware_layout.ld",
@@ -130,11 +132,18 @@ try
     }
 
     string typedFwMainCheck = File.ReadAllText(Path.Combine(boot, "typed_firmware.c"));
-    if (!typedFwMainCheck.Contains("SPI4_BASE", StringComparison.Ordinal) ||
-        !typedFwMainCheck.Contains("RCC_PERIPHCLK_SPI4", StringComparison.Ordinal) ||
-        !typedFwMainCheck.Contains("DMA_REQUEST_SPI4_RX", StringComparison.Ordinal) ||
-        !typedFwMainCheck.Contains("SPI4_IRQn", StringComparison.Ordinal) ||
-        !typedFwMainCheck.Contains("SDMMC2_BASE", StringComparison.Ordinal) ||
+    string derivedChecksC = File.ReadAllText(Path.Combine(boot, "derived_constants_check.c"));
+    if (typedFwMainCheck.Contains("SPI4_BASE", StringComparison.Ordinal) ||
+        typedFwMainCheck.Contains("RCC_PERIPHCLK_SPI4", StringComparison.Ordinal) ||
+        typedFwMainCheck.Contains("DMA_REQUEST_SPI4_RX", StringComparison.Ordinal) ||
+        typedFwMainCheck.Contains("SPI4_IRQn", StringComparison.Ordinal))
+        throw new Exception("I39 violation: derived board SPI4 constants must not leak into typed_firmware.c.");
+    if (!derivedChecksC.Contains("SPI4_BASE", StringComparison.Ordinal) ||
+        !derivedChecksC.Contains("RCC_PERIPHCLK_SPI4", StringComparison.Ordinal) ||
+        !derivedChecksC.Contains("DMA_REQUEST_SPI4_RX", StringComparison.Ordinal) ||
+        !derivedChecksC.Contains("SPI4_IRQn", StringComparison.Ordinal))
+        throw new Exception("derived_constants_check.c missing SPI4 CIdent _Static_asserts.");
+    if (!typedFwMainCheck.Contains("SDMMC2_BASE", StringComparison.Ordinal) ||
         !typedFwMainCheck.Contains("SDMMC2_IRQn", StringComparison.Ordinal) ||
         !typedFwMainCheck.Contains("g_os_block_devs[1u]", StringComparison.Ordinal) ||
         !typedFwMainCheck.Contains("g_os_gpio_devs[7u]", StringComparison.Ordinal) ||
@@ -142,7 +151,7 @@ try
         !typedFwMainCheck.Contains("g_os_pwm_devs[3u]", StringComparison.Ordinal) ||
         !typedFwMainCheck.Contains("g_os_block_bounce_pool[4096u]", StringComparison.Ordinal) ||
         !typedFwMainCheck.Contains("g_os_uart_rx_pool[1024u]", StringComparison.Ordinal))
-        throw new Exception("typed_firmware.c missing SPI4/SDMMC2 CIdent _Static_asserts or static pools.");
+        throw new Exception("typed_firmware.c missing SDMMC2 CIdent _Static_asserts or static pools.");
 
     string devicesHeader = File.ReadAllText(Path.Combine(boot, "devices.h"));
     if (!devicesHeader.Contains("OS_ALIAS_DEBUG (&g_os_alias_debug)", StringComparison.Ordinal) ||
@@ -206,9 +215,9 @@ try
             throw new Exception($"typed_firmware.c missing exact driver private state pool: {expectedPrivDecl}");
     }
 
-    if (!typedFwC.Contains(".priv_pool = (uintptr_t)g_os_drv_priv_stm32h7_uart_driver,\n    .priv_pool_cap = 2u,\n    .priv_stride = (uint32_t)sizeof(stm32h7_uart_priv_storage)", StringComparison.Ordinal) ||
-        !typedFwC.Contains(".priv_pool = (uintptr_t)g_os_drv_priv_stm32h7_gpio_driver,\n    .priv_pool_cap = 7u,\n    .priv_stride = (uint32_t)sizeof(stm32h7_gpio_priv_storage)", StringComparison.Ordinal) ||
-        !typedFwC.Contains(".priv_pool = 0u,\n    .priv_pool_cap = 0u,\n    .priv_stride = 0u", StringComparison.Ordinal) ||
+    if (!typedFwC.Contains(".priv_pool = (uint8_t *)g_os_drv_priv_stm32h7_uart_driver,\n    .priv_pool_cap = 2u,\n    .priv_stride = (uint32_t)sizeof(stm32h7_uart_priv_storage)", StringComparison.Ordinal) ||
+        !typedFwC.Contains(".priv_pool = (uint8_t *)g_os_drv_priv_stm32h7_gpio_driver,\n    .priv_pool_cap = 7u,\n    .priv_stride = (uint32_t)sizeof(stm32h7_gpio_priv_storage)", StringComparison.Ordinal) ||
+        !typedFwC.Contains(".priv_pool = NULL,\n    .priv_pool_cap = 0u,\n    .priv_stride = 0u", StringComparison.Ordinal) ||
         typedFwC.Contains("g_os_drv_priv_stm32h7_fmc_sdram_driver", StringComparison.Ordinal))
         throw new Exception("typed_firmware.c g_os_drivers[] priv_pool/priv_pool_cap/priv_stride binding mismatch.");
 
@@ -427,8 +436,8 @@ try
             uint realArena = ExtractBracketUInt(typedFwMainCheck, "static uint8_t g_os_config_arena[");
             byte[] derivedBDtbBytes = File.ReadAllBytes(Path.Combine(boot, "ics-stm32h723zg-b.dtb"));
             Console.WriteLine($"[INFO] 34-device ics-stm32h723zg: board.dtb={mainDtbBytes.Length} B, board_b.dtb={derivedBDtbBytes.Length} B, g_os_resource_pool={realResPool}, g_os_config_arena={realArena} B.");
-            if (mainDtbBytes.Length != 31_191)
-                throw new Exception($"Expected Wave C slimmed standard FDT board.dtb == 31191 B (+gfx0 over 30284 B), got {mainDtbBytes.Length} B.");
+            if (mainDtbBytes.Length != 31_096)
+                throw new Exception($"Expected emitter v3 4B-aligned standard FDT board.dtb == 31096 B, got {mainDtbBytes.Length} B.");
             if (derivedBDtbBytes.Length != 8_044)
                 throw new Exception($"Expected Wave C slimmed standard FDT ics-stm32h723zg-b.dtb == 8044 B (was 12906 B), got {derivedBDtbBytes.Length} B.");
             if (realResPool > 80u)
@@ -443,7 +452,7 @@ try
             if (!realMainOnlyFp.SequenceEqual(realWithDerivedFp))
                 throw new Exception("I39 violation: real ics-stm32h723zg firmware fingerprint changed when DerivedBoards were removed.");
             byte[] realMainOnlyDtb = PlatformDtbWriter.Write(realMainOnlyProfile.MainPlatform, realMainOnlyFp);
-            string realMainOnlyFwC = TypedFirmwareEmitter.Emit(realMainOnlyProfile, realMainOnlyDtb, realMainOnlyFp);
+            string realMainOnlyFwC = TypedFirmwareEmitter.Emit(realMainOnlyProfile, (uint)realMainOnlyDtb.Length);
             uint realMainOnlyArena = ExtractBracketUInt(realMainOnlyFwC, "static uint8_t g_os_config_arena[");
             if (realMainOnlyArena != realArena)
                 throw new Exception($"I39 violation: real ics-stm32h723zg g_os_config_arena differed without DerivedBoards ({realMainOnlyArena} vs {realArena}).");
@@ -471,7 +480,7 @@ try
             var light16Profile = HardwareProfile.From(new SixteenLightweightPinBoard());
             byte[] light16Fp = FirmwareFingerprintEmitter.ComputeBytes(light16Profile);
             byte[] light16Dtb = PlatformDtbWriter.Write(light16Profile.MainPlatform, light16Fp);
-            string light16FwC = TypedFirmwareEmitter.Emit(light16Profile, light16Dtb, light16Fp);
+            string light16FwC = TypedFirmwareEmitter.Emit(light16Profile, (uint)light16Dtb.Length);
             uint light16Res = ExtractBracketUInt(light16FwC, "static os_resource g_os_resource_pool[");
             uint light16Arena = ExtractBracketUInt(light16FwC, "static uint8_t g_os_config_arena[");
             if (light16Res > 32u)
@@ -608,6 +617,171 @@ try
             if (!spiMismatchCtx.Errors.Any(e => e.Category == "OSCFG_CLOCK_CONFLICT"))
                 throw new Exception("IStm32H7ClockConsumer on Spi must report OSCFG_CLOCK_CONFLICT when firmware SPI kernel clock differs.");
         }
+    }
+
+    // Emitter v3 Regression Gate: H743 + H723 formatting/column/purity/alignment/linker/fingerprint/culture checks
+    {
+        static void AssertGeneratedTextClean(string path)
+        {
+            string text = File.ReadAllText(path);
+            if (text.Contains('\r'))
+                throw new Exception($"CRLF detected in {path}.");
+            string[] lines = text.Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i];
+                if (line.Length > 120)
+                    throw new Exception($"Line {i + 1} in {Path.GetFileName(path)} exceeds 120 cols ({line.Length}): {line}");
+                if (line.EndsWith(' ') || line.EndsWith('\t'))
+                    throw new Exception($"Line {i + 1} in {Path.GetFileName(path)} has trailing whitespace.");
+            }
+        }
+
+        string h743Manifest = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h743xi", "module.json");
+        var h743Profile = BoardTreeLoader.Load(h743Manifest, socManifest);
+        string h743Dir = Path.Combine(temp.FullName, "h743-v3");
+        string h743DtbBundleDir = Path.Combine(temp.FullName, "h743-dtb-bundle");
+        var h743Bundle = PlatformArtifacts.BuildBundle(h743Profile);
+        PlatformArtifacts.Write(h743Dir, h743Bundle);
+        PlatformArtifacts.WriteDtbBundle(h743DtbBundleDir, h743Bundle);
+
+        string h723DtbBundleDir = Path.Combine(temp.FullName, "h723-dtb-bundle");
+        PlatformArtifacts.WriteDtbBundle(h723DtbBundleDir, profile);
+
+        // dtb/board.{dtb,hex} must NOT be written in DTB bundle directories
+        if (File.Exists(Path.Combine(h743DtbBundleDir, "board.dtb")) ||
+            File.Exists(Path.Combine(h743DtbBundleDir, "board-dtb.hex")) ||
+            !File.Exists(Path.Combine(h743DtbBundleDir, "ics-stm32h743xi.dtb")) ||
+            File.Exists(Path.Combine(h723DtbBundleDir, "board.dtb")) ||
+            File.Exists(Path.Combine(h723DtbBundleDir, "board-dtb.hex")) ||
+            !File.Exists(Path.Combine(h723DtbBundleDir, "ics-stm32h723zg.dtb")))
+            throw new Exception("PlatformArtifacts.WriteDtbBundle must emit <board>.{dtb,hex} and must NOT write redundant board.{dtb,hex}.");
+
+        // Exact 4-byte-aligned DTB sizes
+        byte[] h743Dtb = File.ReadAllBytes(Path.Combine(h743Dir, "generated", "typed", "board.dtb"));
+        byte[] h723Dtb = File.ReadAllBytes(Path.Combine(boot, "board.dtb"));
+        byte[] h723DerivedDtb = File.ReadAllBytes(Path.Combine(boot, "ics-stm32h723zg-b.dtb"));
+        if (h743Dtb.Length != 17_656 || h743Dtb.Length % 4 != 0)
+            throw new Exception($"Expected H743 board.dtb == 17656 B (%4==0), got {h743Dtb.Length} B.");
+        if (h723Dtb.Length != 31_096 || h723Dtb.Length % 4 != 0)
+            throw new Exception($"Expected H723 board.dtb == 31096 B (%4==0), got {h723Dtb.Length} B.");
+        if (h723DerivedDtb.Length != 8_044 || h723DerivedDtb.Length % 4 != 0)
+            throw new Exception($"Expected H723-B DTB == 8044 B (%4==0), got {h723DerivedDtb.Length} B.");
+
+        // H743 has 0 derived boards -> no derived_constants_check.c
+        string h743Gen = Path.Combine(h743Dir, "generated", "typed");
+        if (File.Exists(Path.Combine(h743Gen, "derived_constants_check.c")))
+            throw new Exception("H743 (0 derived boards) must not emit derived_constants_check.c.");
+
+        // Formatting & 120-col & zero-trailing-whitespace gate across ALL generated text files for H743 & H723
+        foreach (string dir in new[] { boot, h743Gen })
+        {
+            foreach (string file in Directory.GetFiles(dir))
+            {
+                if (file.EndsWith(".dtb", StringComparison.Ordinal))
+                    continue;
+                AssertGeneratedTextClean(file);
+            }
+        }
+
+        // Artifact purity gate for H743 & H723
+        foreach (string dir in new[] { boot, h743Gen })
+        {
+            string fpH = File.ReadAllText(Path.Combine(dir, "firmware_fingerprint.h"));
+            if (fpH.Contains("<stdint.h>", StringComparison.Ordinal) ||
+                fpH.Contains("__GENERATED_TYPED_", StringComparison.Ordinal) ||
+                !fpH.Contains("#ifndef GENERATED_TYPED_FIRMWARE_FINGERPRINT_H", StringComparison.Ordinal) ||
+                fpH.Contains(",  \\", StringComparison.Ordinal))
+                throw new Exception($"firmware_fingerprint.h failed v3 purity gate in {dir}:\n{fpH}");
+
+            string devH = File.ReadAllText(Path.Combine(dir, "devices.h"));
+            if (devH.Contains("__GENERATED_TYPED_", StringComparison.Ordinal) ||
+                !devH.Contains("#ifndef GENERATED_TYPED_DEVICES_H", StringComparison.Ordinal))
+                throw new Exception($"devices.h failed v3 purity gate in {dir}:\n{devH}");
+
+            string layLd = File.ReadAllText(Path.Combine(dir, "firmware_layout.ld"));
+            string[] topAssigns = layLd.Split('\n').Where(l => l.StartsWith("__os_", StringComparison.Ordinal)).ToArray();
+            if (topAssigns.Length != 5 || topAssigns.Any(l => l.IndexOf('=') != 16))
+                throw new Exception($"firmware_layout.ld top-level '=' must align at column 17:\n{layLd}");
+            if (!layLd.Contains("DEFINED(_eronly) || DEFINED(_etext) || DEFINED(etext)", StringComparison.Ordinal))
+                throw new Exception($"STM32H7 firmware_layout.ld must use Situation B multi-symbol fallback:\n{layLd}");
+
+            string fwText = File.ReadAllText(Path.Combine(dir, "typed_firmware.c"));
+            for (int sec = 1; sec <= 10; sec++)
+            {
+                if (!fwText.Contains($"/* === {sec}. ", StringComparison.Ordinal))
+                    throw new Exception($"typed_firmware.c missing section banner {sec} in {dir}.");
+            }
+            if (fwText.Contains("HAL constant mismatch:", StringComparison.Ordinal) ||
+                fwText.Contains("_Alignas(8)", StringComparison.Ordinal) ||
+                fwText.Contains("[0u]", StringComparison.Ordinal) ||
+                fwText.Contains("g_os_fields_drv_os_usb_", StringComparison.Ordinal) ||
+                fwText.Contains("#define OS_ONCHIP_HEAPS_ATTR", StringComparison.Ordinal) ||
+                fwText.Contains("extern const os_console_transport_ops", StringComparison.Ordinal) ||
+                !fwText.Contains("[0] = { .cpu_base = 0u }", StringComparison.Ordinal) ||
+                !fwText.Contains("0x00010000u", StringComparison.Ordinal))
+                throw new Exception($"typed_firmware.c failed v3 purity gate in {dir}.");
+
+            string dtbDecoded = FdtDecoder.DecodeToJson(File.ReadAllBytes(Path.Combine(dir, "board.dtb")));
+            if (dtbDecoded.Contains("\"reserved\"", StringComparison.Ordinal))
+                throw new Exception($"board.dtb must not contain dummy USB 'reserved' property in {dir}.");
+        }
+
+        string h743FwText = File.ReadAllText(Path.Combine(h743Gen, "typed_firmware.c"));
+        if (h743FwText.Contains("I2C3_BASE", StringComparison.Ordinal) ||
+            h743FwText.Contains("SDMMC2_BASE", StringComparison.Ordinal) ||
+            h743FwText.Contains("USB1_OTG_HS_PERIPH_BASE", StringComparison.Ordinal))
+            throw new Exception("H743 typed_firmware.c must not leak bogus ConfigSchema prototype constants.");
+
+        // !hasFlash RAM-only firmware_layout.ld test + OnChipHeapSpecEmitter '+' escaping test
+        var ramOnlyProfile = HardwareProfile.From(new RamOnlyPlusWindowBoard());
+        string ramLd = FirmwareLayoutEmitter.Emit(ramOnlyProfile);
+        if (!ramLd.Contains("PROVIDE(__os_firmware_flash_start = 0x00000000);", StringComparison.Ordinal) ||
+            ramLd.Contains("__os_flash_base", StringComparison.Ordinal) ||
+            ramLd.Contains("overlaps DTB partition", StringComparison.Ordinal) ||
+            ramLd.Contains("Linker script must define", StringComparison.Ordinal) ||
+            !ramLd.Contains("DTB partition size must be non-zero", StringComparison.Ordinal))
+            throw new Exception($"!hasFlash firmware_layout.ld mismatch:\n{ramLd}");
+        string plusHeapJson = OnChipHeapSpecEmitter.Emit(ramOnlyProfile);
+        if (plusHeapJson.Contains("\\u002B", StringComparison.OrdinalIgnoreCase) ||
+            !plusHeapJson.Contains("SRAM+0", StringComparison.Ordinal))
+            throw new Exception($"OnChipHeapSpecEmitter must not escape '+' as \\u002B:\n{plusHeapJson}");
+
+        // Fingerprint v2: extraFirmwareSymbols order & duplicate independence (directly testing FirmwareFingerprintEmitter)
+        var computeInternal = typeof(FirmwareFingerprintEmitter).GetMethod(
+            "ComputeBytes",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic,
+            null,
+            [
+                typeof(IPlatform),
+                typeof(IReadOnlyDictionary<string, IReadOnlyDictionary<string, uint>>),
+                typeof(IReadOnlyDictionary<string, uint>),
+                typeof(bool),
+                typeof(IReadOnlyList<string>)
+            ],
+            null) ?? throw new Exception("Missing internal FirmwareFingerprintEmitter.ComputeBytes overload.");
+        byte[] fpSymA = (byte[])computeInternal.Invoke(null, [profile.MainPlatform, profile.FamilyCapacities, profile.DriverCapacities, profile.RequiresDma, (IReadOnlyList<string>)["Z_SYM", "A_SYM", "M_SYM"]])!;
+        byte[] fpSymB = (byte[])computeInternal.Invoke(null, [profile.MainPlatform, profile.FamilyCapacities, profile.DriverCapacities, profile.RequiresDma, (IReadOnlyList<string>)["A_SYM", "M_SYM", "Z_SYM", "A_SYM"]])!;
+        byte[] fpSymNone = (byte[])computeInternal.Invoke(null, [profile.MainPlatform, profile.FamilyCapacities, profile.DriverCapacities, profile.RequiresDma, null])!;
+        if (!fpSymA.SequenceEqual(fpSymB) || fpSymA.SequenceEqual(fpSymNone))
+            throw new Exception("FirmwareFingerprintEmitter extraFirmwareSymbols must be order/duplicate independent and affect hash.");
+
+        // fr-FR culture invariance for TypedFirmwareEmitter.Emit
+        var prevCulture = System.Globalization.CultureInfo.CurrentCulture;
+        string fwInv, fwFr;
+        try
+        {
+            System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
+            fwInv = TypedFirmwareEmitter.Emit(h743Profile, (uint)h743Dtb.Length);
+            System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo("fr-FR");
+            fwFr = TypedFirmwareEmitter.Emit(h743Profile, (uint)h743Dtb.Length);
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = prevCulture;
+        }
+        if (fwInv != fwFr)
+            throw new Exception("TypedFirmwareEmitter.Emit must be byte-for-byte invariant under fr-FR CurrentCulture.");
     }
 
     Console.WriteLine("In-process BootArtifactsChecks passed.");
@@ -1094,4 +1268,44 @@ sealed class ArenaCapTestOverflowDerivedBoard : DerivedBoard<ArenaCapTestMainBoa
 {
     public override string Name => "arena-cap-overflow-derived";
     public override IEnumerable<IDeviceNode> Devices => [new ArenaCapStringNode("n0", new string('A', 4096))];
+}
+
+sealed class RamOnlyPlusWindowChip : IChip
+{
+    public string Name => "RAMONLY_CHIP";
+    public string Family => "ramonly";
+    public string Architecture => "arm";
+    public string Cpu => "cortex-m7";
+    public string Isa => "armv7e-m";
+    public string Package => "BGA+25";
+    public string CpuFlags => "-mcpu=cortex-m7 -mthumb";
+    public IReadOnlyDictionary<string, string> Identity { get; } = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["chip_id"] = "ramonly",
+        ["nuttx_part"] = "RAMONLY",
+        ["arch_family"] = "armv7-m",
+        ["ram_base"] = "0x24000000",
+        ["ram_bytes"] = "262144"
+    };
+    public IReadOnlyList<MemoryWindow> MemoryWindows { get; } =
+    [
+        new MemoryWindow("SRAM+0", 0x24000000UL, 0x24000000UL, 256UL * 1024UL, 0x03UL, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 32)
+    ];
+    public IReadOnlyList<IProviderNode> Providers => [];
+}
+
+sealed record RamOnlyClockPlan : IClockPlan
+{
+    public ulong SystemClockHz => 400_000_000UL;
+    public CValue Config => new CInt(SystemClockHz, CIntKind.U32);
+    public void Validate(ValidationContext ctx, IChip chip) { }
+}
+
+sealed class RamOnlyPlusWindowBoard : BoardDefinition
+{
+    public override string Name => "ram-only-plus";
+    public override IChip Chip { get; } = new RamOnlyPlusWindowChip();
+    public override IClockPlan Clock { get; } = new RamOnlyClockPlan();
+    public override IEnumerable<IDeviceNode> Devices => [];
+    public override FirmwareDecl Firmware { get; } = new() { Dtb = DtbPartition.Flash(0x24030000UL, 64 * 1024) };
 }

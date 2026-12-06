@@ -48,8 +48,6 @@ public sealed class MtdFamily : IFamilyPackage
 
     public string CFamilyEnumMacro => "OS_FAMILY_MTD";
 
-    public string? FingerprintCapTag => "mtd_cap";
-
     public string? ResetFunction => "os_mtd_family_reset";
 
     public int TeardownOrder => 30;

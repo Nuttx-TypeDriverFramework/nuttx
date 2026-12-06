@@ -490,7 +490,7 @@ static int test_console_over_uart_ops(void)
 {
   static const os_driver_entry drvs[] =
   {
-    { "test,uart", &g_mock_uart_drv, NULL, 0u, 0u, 0u, 0u }
+    { "test,uart", &g_mock_uart_drv, NULL, 0u, NULL, 0u, 0u }
   };
   static const os_provider_entry provs[] =
   {
@@ -878,7 +878,7 @@ static int test_console_over_mock_non_uart_ops(void)
   static uint32_t s_fake_usb_serial_inst[1];
   static const os_driver_entry drvs[] =
   {
-    { "test,mock-cdc", &g_mock_noop_drv, NULL, 0u, 0u, 0u, 0u }
+    { "test,mock-cdc", &g_mock_noop_drv, NULL, 0u, NULL, 0u, 0u }
   };
   static const os_provider_entry provs[] =
   {
@@ -1286,23 +1286,22 @@ static os_result console_udc_probe(const os_device_desc *dev,
   return g_udc.port != NULL ? OS_RESULT_OK : os_plat_res(OS_IO_ERROR);
 }
 
-static os_result console_usb_serial_probe(const os_device_desc *dev,
-                                          const os_usb_serial_hw_config *cfg)
+static os_result console_usb_serial_probe(const os_device_desc *dev)
 {
   os_device_desc *mdev = (os_device_desc *)(uintptr_t)dev;
   mdev->family_config = (uint8_t *)&g_usb_ser_fcfg;
-  return os_usb_serial_driver.probe(dev, (const uint8_t *)cfg);
+  return os_usb_serial_driver.probe(dev, NULL);
 }
 
 OS_DRIVER(g_console_udc_drv, struct dummy_hw_cfg, console_udc_probe);
-OS_DRIVER(g_console_usb_ser_drv, os_usb_serial_hw_config, console_usb_serial_probe);
+OS_DRIVER_NO_CONFIG(g_console_usb_ser_drv, console_usb_serial_probe);
 
 static int test_console_over_real_usb_serial_ops(void)
 {
   static const os_driver_entry drvs[] =
   {
-    { "test,usb-udc", &g_console_udc_drv, NULL, 0u, 0u, 0u, 0u },
-    { "typed,usb-cdc-acm", &g_console_usb_ser_drv, NULL, 0u, 0u, 0u, 0u }
+    { "test,usb-udc", &g_console_udc_drv, NULL, 0u, NULL, 0u, 0u },
+    { "typed,usb-cdc-acm", &g_console_usb_ser_drv, NULL, 0u, NULL, 0u, 0u }
   };
   static const os_family_entry fams[] =
   {
@@ -1543,7 +1542,7 @@ static int test_dtb_decode_console_capability_gate(void)
   static uint32_t s_spi_inst[1];
   static const os_driver_entry drvs[] =
   {
-    { "test,spi", &g_mock_noop_drv, NULL, 0u, 0u, 0u, 0u }
+    { "test,spi", &g_mock_noop_drv, NULL, 0u, NULL, 0u, 0u }
   };
   static const os_family_entry fam_no_flag[] =
   {
@@ -1650,9 +1649,9 @@ static int test_external_device_alias_resolution(void)
 {
   static const os_driver_entry drvs[] =
   {
-    { "focaltech,ft5446u", &g_mock_noop_drv, NULL, 0u, 0u, 0u, 0u },
-    { "st,stm32h7-fmc-sdram", &g_mock_noop_drv, NULL, 0u, 0u, 0u, 0u },
-    { "focaltech,ft5446u-broken", &g_fail_drv, NULL, 0u, 0u, 0u, 0u }
+    { "focaltech,ft5446u", &g_mock_noop_drv, NULL, 0u, NULL, 0u, 0u },
+    { "st,stm32h7-fmc-sdram", &g_mock_noop_drv, NULL, 0u, NULL, 0u, 0u },
+    { "focaltech,ft5446u-broken", &g_fail_drv, NULL, 0u, NULL, 0u, 0u }
   };
   static const os_device_alias alias_touch0 =
   {
@@ -1859,7 +1858,7 @@ static int run_uart_poll_console_mode(os_uart_rx_mode rx_mode)
 {
   static const os_driver_entry drvs[] =
   {
-    { "test,uart", &g_mock_uart_drv, NULL, 0u, 0u, 0u, 0u }
+    { "test,uart", &g_mock_uart_drv, NULL, 0u, NULL, 0u, 0u }
   };
   static const os_provider_entry provs[] =
   {

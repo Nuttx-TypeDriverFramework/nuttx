@@ -65,11 +65,11 @@
 | `<nuttx/typed/backend/pwm_storage.h>` | Static storage definition `struct os_pwm_dev` (restricted to generated `typed_firmware.c` and PWM family runtime). |
 | `<nuttx/typed/backend/spi_storage.h>` | Static storage definition `os_spi_slave_session` (restricted to generated `typed_firmware.c` and SPI family runtime). |
 | `<nuttx/typed/backend/uart_storage.h>` | Static storage definition `struct os_uart_port` (restricted to generated `typed_firmware.c` and UART family runtime). |
-| `<nuttx/typed/backend/usb_bulk_storage.h>` | Static storage definition `os_usb_bulk_hw_config` (restricted to generated `typed_firmware.c` and USB_BULK family runtime). |
+| `<nuttx/typed/backend/usb_bulk_storage.h>` | Static storage definition `os_usb_bulk_family_config_t` (restricted to generated `typed_firmware.c` and USB_BULK family runtime). |
 | `<nuttx/typed/backend/usb_dev_storage.h>` | Static storage definition `os_usb_ep0_stage` (restricted to generated `typed_firmware.c` and USB_DEV family runtime). |
-| `<nuttx/typed/backend/usb_msc_storage.h>` | Static storage definition `os_usb_msc_hw_config` (restricted to generated `typed_firmware.c` and USB_MSC family runtime). |
-| `<nuttx/typed/backend/usb_net_storage.h>` | Static storage definition `os_usb_net_hw_config` (restricted to generated `typed_firmware.c` and USB_NET family runtime). |
-| `<nuttx/typed/backend/usb_serial_storage.h>` | Static storage definition `os_usb_serial_hw_config` (restricted to generated `typed_firmware.c` and USB_SERIAL family runtime). |
+| `<nuttx/typed/backend/usb_msc_storage.h>` | Static storage definition `os_usb_msc_family_config_t` (restricted to generated `typed_firmware.c` and USB_MSC family runtime). |
+| `<nuttx/typed/backend/usb_net_storage.h>` | Static storage definition `os_usb_net_family_config_t` (restricted to generated `typed_firmware.c` and USB_NET family runtime). |
+| `<nuttx/typed/backend/usb_serial_storage.h>` | Static storage definition `os_usb_serial_family_config_t` (restricted to generated `typed_firmware.c` and USB_SERIAL family runtime). |
 
 ## `<nuttx/typed/adc.h>`
 
@@ -208,7 +208,7 @@ Public typed display API (`os_display`, `os_display_alias`, `os_display_power_st
 Public typed dma API (`os_dma_dir`, `os_dma_heap_tier`, `os_dma_alloc_policy`).
 
 - **Types**: `os_dma_dir`, `os_dma_heap_tier`, `os_dma_alloc_policy`, `os_dma_sync_op`, `os_memory_access`, `os_cache_policy`, `os_memory_window`, `os_cache_ops`, `os_transport_mode`, `os_family_dma_caps`, `os_dma_heap_desc`, `os_onchip_heap_entry`, `os_onchip_heap_table_header`, `os_dma_mapping`, `os_dma_stream`, `os_dma_heap_info`
-- **Macros**: `OS_DMA_MASTER_CPU`, `OS_CACHE_ALIGNED(n)`, `OS_ONCHIP_HEAP_TABLE_MAGIC`, `OS_ONCHIP_HEAP_TABLE_VERSION`, `OS_DMA_MAPPING_NONE`
+- **Macros**: `OS_DMA_MASTER_CPU`, `OS_CACHE_ALIGNED(n)`, `OS_ONCHIP_HEAP_TABLE_MAGIC`, `OS_ONCHIP_HEAP_TABLE_VERSION`, `OS_ONCHIP_HEAPS_ATTR`, `OS_DMA_MAPPING_NONE`
 - **Functions**:
   - `os_dma_reset(void)`
   - `os_dma_set_memory_topology(const os_memory_topology *topo)`
@@ -249,7 +249,7 @@ Public typed dma API (`os_dma_dir`, `os_dma_heap_tier`, `os_dma_alloc_policy`).
 Public typed driver API (`os_driver`).
 
 - **Types**: `os_driver`
-- **Macros**: `OS_DRIVER_CONFIG_TYPE(sym, cfg_type)`, `OS_DRIVER_DECLARE(sym, cfg_type)`, `OS_DRIVER(sym, cfg_type, probe_fn)`, `OS_DRIVER_WITH_PRIV(sym, cfg_type, priv_type, probe_fn)`
+- **Macros**: `OS_DRIVER_CONFIG_TYPE(sym, cfg_type)`, `OS_DRIVER_DECLARE(sym, cfg_type)`, `OS_DRIVER_DECLARE_NO_CONFIG(sym)`, `OS_DRIVER(sym, cfg_type, probe_fn)`, `OS_DRIVER_NO_CONFIG(sym, probe_fn)`, `OS_DRIVER_WITH_PRIV(sym, cfg_type, priv_type, probe_fn)`
 
 ## `<nuttx/typed/eth.h>`
 
@@ -624,6 +624,7 @@ Backend contract for block (`os_block_family_config_t`, `os_block_port`, `os_blo
   - `os_block_backend_notify_event(os_block_port *port, uint32_t events)`
   - `os_block_family_reset(void)`
   - `os_block_automount_boot(void)`
+  - `os_block_posix_bridge_path(const os_device_desc *dev)`
 
 ## `<nuttx/typed/backend/can.h>`
 
@@ -908,9 +909,9 @@ Static storage definition `struct os_uart_port` (restricted to generated `typed_
 
 ## `<nuttx/typed/backend/usb_bulk_storage.h>`
 
-Static storage definition `os_usb_bulk_hw_config` (restricted to generated `typed_firmware.c` and USB_BULK family runtime).
+Static storage definition `os_usb_bulk_family_config_t` (restricted to generated `typed_firmware.c` and USB_BULK family runtime).
 
-- **Types**: `os_usb_bulk_hw_config`, `os_usb_bulk_family_config_t`, `struct os_usb_bulk_port`, `os_usb_bulk_instance`
+- **Types**: `os_usb_bulk_family_config_t`, `struct os_usb_bulk_port`, `os_usb_bulk_instance`
 
 ## `<nuttx/typed/backend/usb_dev_storage.h>`
 
@@ -920,19 +921,19 @@ Static storage definition `os_usb_ep0_stage` (restricted to generated `typed_fir
 
 ## `<nuttx/typed/backend/usb_msc_storage.h>`
 
-Static storage definition `os_usb_msc_hw_config` (restricted to generated `typed_firmware.c` and USB_MSC family runtime).
+Static storage definition `os_usb_msc_family_config_t` (restricted to generated `typed_firmware.c` and USB_MSC family runtime).
 
-- **Types**: `os_usb_msc_hw_config`, `os_usb_msc_family_config_t`, `struct os_usb_msc_port`, `os_usb_msc_instance`
+- **Types**: `os_usb_msc_family_config_t`, `struct os_usb_msc_port`, `os_usb_msc_instance`
 
 ## `<nuttx/typed/backend/usb_net_storage.h>`
 
-Static storage definition `os_usb_net_hw_config` (restricted to generated `typed_firmware.c` and USB_NET family runtime).
+Static storage definition `os_usb_net_family_config_t` (restricted to generated `typed_firmware.c` and USB_NET family runtime).
 
-- **Types**: `os_usb_net_hw_config`, `os_usb_net_family_config_t`, `os_usb_net_rx_dgram`, `struct os_usb_net_port`, `os_usb_net_instance`
+- **Types**: `os_usb_net_family_config_t`, `os_usb_net_rx_dgram`, `struct os_usb_net_port`, `os_usb_net_instance`
 - **Macros**: `CONFIG_OS_USB_NET_MAX_RX_DATAGRAMS`, `OS_USB_NET_MAX_RX_DATAGRAMS`
 
 ## `<nuttx/typed/backend/usb_serial_storage.h>`
 
-Static storage definition `os_usb_serial_hw_config` (restricted to generated `typed_firmware.c` and USB_SERIAL family runtime).
+Static storage definition `os_usb_serial_family_config_t` (restricted to generated `typed_firmware.c` and USB_SERIAL family runtime).
 
-- **Types**: `os_usb_serial_hw_config`, `os_usb_serial_family_config_t`, `struct os_usb_serial_port`, `os_usb_serial_instance`
+- **Types**: `os_usb_serial_family_config_t`, `struct os_usb_serial_port`, `os_usb_serial_instance`

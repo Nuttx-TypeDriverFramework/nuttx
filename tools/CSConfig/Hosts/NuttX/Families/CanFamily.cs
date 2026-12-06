@@ -147,8 +147,6 @@ public sealed class CanFamily : IFamilyPackage
 
     public string CFamilyEnumMacro => "OS_FAMILY_CAN";
 
-    public string? FingerprintCapTag => "can_cap";
-
     public bool IsSessionParked => true;
 
     public string? ResetFunction => "os_can_family_reset";
@@ -428,7 +426,7 @@ public sealed class CanFamily : IFamilyPackage
                 CFamilyEnumMacro: CFamilyEnumMacro));
         }
 
-        EmitterHelpers.AppendMergedNamedDomainPools(
+        StorageLayoutBuilder.AppendMergedNamedDomainPools(
             pools,
             devices,
             IsCanFamily,

@@ -297,7 +297,7 @@ static void TestValid16BitBank1AndCodegen(PartSelection chip, string nuttxRoot)
         Assert(!dtbDoc.RootElement.GetProperty("root").GetProperty("nodes").TryGetProperty("memory-heaps", out _),
             "Pure-hardware SDRAM DTB must contain zero /memory-heaps nodes.");
     }
-    string fwC = TypedFirmwareEmitter.Emit(profile, dtb, fp);
+    string fwC = TypedFirmwareEmitter.Emit(profile, (uint)dtb.Length);
     Assert(!fwC.Contains("sizeof(void)", StringComparison.Ordinal) &&
            !fwC.Contains("_Alignof(void)", StringComparison.Ordinal) &&
            !fwC.Contains(".family = OS_FAMILY_NONE", StringComparison.Ordinal),
@@ -678,7 +678,7 @@ static void TestHeavyMainBoardAlsoSupportWithSdramDerivedBoard(PartSelection chi
     byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
     byte[] mainDtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
     byte[] derivedDtb = PlatformDtbWriter.Write(profile.DerivedBoards[0].Platform, fp);
-    string fwC = TypedFirmwareEmitter.Emit(profile, mainDtb, fp);
+    string fwC = TypedFirmwareEmitter.Emit(profile, (uint)mainDtb.Length);
     Assert(derivedDtb.Length > mainDtb.Length &&
            fwC.Contains("stm32h7_fmc_sdram_driver", StringComparison.Ordinal) &&
            fwC.Contains("g_os_config_arena[", StringComparison.Ordinal),
@@ -705,7 +705,7 @@ static void TestStandaloneNoneFamilyOnlyBoard(PartSelection chip)
     profile.Validate();
     byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
     byte[] dtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
-    string fwC = TypedFirmwareEmitter.Emit(profile, dtb, fp);
+    string fwC = TypedFirmwareEmitter.Emit(profile, (uint)dtb.Length);
     Assert(!fwC.Contains("g_os_families", StringComparison.Ordinal) &&
            fwC.Contains(".families = NULL,\n  .family_count = 0u,", StringComparison.Ordinal),
         "Board with only OS_FAMILY_NONE devices must emit .families = NULL and omit g_os_families[].");

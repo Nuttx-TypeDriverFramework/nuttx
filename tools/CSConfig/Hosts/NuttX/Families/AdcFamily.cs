@@ -67,8 +67,6 @@ public sealed class AdcFamily : IFamilyPackage
 
     public string CFamilyEnumMacro => "OS_FAMILY_ADC";
 
-    public string? FingerprintCapTag => "adc_cap";
-
     public string? ResetFunction => "os_adc_family_reset";
 
     public int TeardownOrder => 24;

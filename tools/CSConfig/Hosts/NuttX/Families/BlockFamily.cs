@@ -82,13 +82,13 @@ public sealed class BlockFamily : IFamilyPackage
 
     public string CFamilyEnumMacro => "OS_FAMILY_BLOCK";
 
-    public string? FingerprintCapTag => "block_cap";
-
     public bool IsSessionParked => true;
 
     public string? ResetFunction => "os_block_family_reset";
 
     public string? PostBootFunction => "os_block_automount_boot";
+
+    public string? PosixBridgePathFunction => "os_block_posix_bridge_path";
 
     public int TeardownOrder => 31;
 
@@ -512,7 +512,7 @@ public sealed class BlockFamily : IFamilyPackage
                 CFamilyEnumMacro: CFamilyEnumMacro));
         }
 
-        EmitterHelpers.AppendMergedNamedDomainPools(
+        StorageLayoutBuilder.AppendMergedNamedDomainPools(
             pools,
             devices,
             IsBlockFamily,
@@ -583,7 +583,7 @@ public sealed class BlockFamily : IFamilyPackage
             }
             else
             {
-                var normalized = EmitterHelpers.NormalizeSourceRef(bridge.Source, compileCtx.SourceRootDirectory);
+                var normalized = DiagnosticFormatter.NormalizeSourceRef(bridge.Source, compileCtx.SourceRootDirectory);
                 if (compileCtx.IsDerived && !string.Equals(normalized.File, compileCtx.BoardSourceFile, pathCmp))
                     diagSrc = fallbackSrc;
                 else

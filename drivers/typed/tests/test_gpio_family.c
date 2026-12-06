@@ -195,7 +195,7 @@ static const os_driver g_mock_drv =
 
 static const os_driver_entry g_drv_entries[1] =
 {
-  { "test,gpio", &g_mock_drv, NULL, 0u, 0u, 0u, 0u }
+  { "test,gpio", &g_mock_drv, NULL, 0u, NULL, 0u, 0u }
 };
 
 static const os_family_entry g_fam_entries[1] =

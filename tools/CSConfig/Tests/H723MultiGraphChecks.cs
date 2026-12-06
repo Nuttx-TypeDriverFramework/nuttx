@@ -109,7 +109,7 @@ try
     string mainDtb = Path.Combine(genDir, "board.dtb");
     string derivedDtb = Path.Combine(genDir, "ics-stm32h723zg-b.dtb");
     string derivedHex = Path.Combine(genDir, "ics-stm32h723zg-b-dtb.hex");
-    foreach (string reqFile in new[] { mainDtb, Path.Combine(genDir, "board-dtb.hex"), derivedDtb, derivedHex, Path.Combine(genDir, "typed_firmware.c"), Path.Combine(genDir, "devices.h"), Path.Combine(genDir, "firmware_fingerprint.h"), Path.Combine(genDir, "firmware_layout.ld"), Path.Combine(genDir, "firmware_memory.ld") })
+    foreach (string reqFile in new[] { mainDtb, Path.Combine(genDir, "board-dtb.hex"), derivedDtb, derivedHex, Path.Combine(genDir, "typed_firmware.c"), Path.Combine(genDir, "default_dtb.c"), Path.Combine(genDir, "devices.h"), Path.Combine(genDir, "firmware_fingerprint.h"), Path.Combine(genDir, "firmware_layout.ld"), Path.Combine(genDir, "firmware_memory.ld") })
     {
         if (!File.Exists(reqFile))
             throw new Exception($"Expected emitted artifact missing: {reqFile}");

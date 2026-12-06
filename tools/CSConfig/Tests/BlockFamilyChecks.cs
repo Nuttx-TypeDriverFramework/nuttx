@@ -828,8 +828,8 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
         byte[] derivedFpBytes = FirmwareFingerprintEmitter.ComputeBytes(mainPlusExtDerivedProfile);
         byte[] baseMainDtb = NuttXDtbEmitter.EmitDtb(baseNoExtProfile.MainPlatform, baseFpBytes);
         byte[] derivedMainDtb = NuttXDtbEmitter.EmitDtb(mainPlusExtDerivedProfile.MainPlatform, derivedFpBytes);
-        Assert(TypedFirmwareEmitter.Emit(baseNoExtProfile, baseMainDtb, baseFpBytes) ==
-               TypedFirmwareEmitter.Emit(mainPlusExtDerivedProfile, derivedMainDtb, derivedFpBytes),
+        Assert(TypedFirmwareEmitter.Emit(baseNoExtProfile, (uint)baseMainDtb.Length) ==
+               TypedFirmwareEmitter.Emit(mainPlusExtDerivedProfile, (uint)derivedMainDtb.Length),
             "[EXP-06 / I39] DerivedBoard ExternalMemoryWindows must NEVER alter MainBoard typed_firmware.c.");
 
         var named2kProfile = HardwareProfile.From(
@@ -1311,17 +1311,20 @@ try
         $"devices.h missing typed block aliases:\n{devicesH}");
 
     string fwC = File.ReadAllText(Path.Combine(genDir, "typed_firmware.c"));
+    string derivedChecksC = File.ReadAllText(Path.Combine(genDir, "derived_constants_check.c"));
     Assert(fwC.Contains("#include <nuttx/typed/backend/block_storage.h>", StringComparison.Ordinal) &&
            fwC.Contains("#include <nuttx/typed/backend/sdmmc.h>", StringComparison.Ordinal) &&
            fwC.Contains("static os_block_dev g_os_block_devs[2u];", StringComparison.Ordinal) &&
            fwC.Contains("_Alignas(64u) static uint8_t g_os_block_bounce_pool[12288u];", StringComparison.Ordinal) &&
            fwC.Contains(".family = OS_FAMILY_BLOCK,", StringComparison.Ordinal) &&
            fwC.Contains("g_os_fields_fam_block", StringComparison.Ordinal) &&
-           fwC.Contains("HAL constant mismatch: OS_SDMMC_BUS_WIDTH_4B", StringComparison.Ordinal) &&
-           fwC.Contains("HAL constant mismatch: OS_SDMMC_BUS_WIDTH_8B", StringComparison.Ordinal) &&
-           fwC.Contains("HAL constant mismatch: OS_SDMMC_MEDIA_SD_ONLY", StringComparison.Ordinal) &&
-           fwC.Contains("HAL constant mismatch: OS_SDMMC_MEDIA_EMMC_ONLY", StringComparison.Ordinal),
-        $"typed_firmware.c missing expected BlockFamily / SDMMC declarations:\n{fwC}");
+           fwC.Contains("Constant mismatch: OS_SDMMC_BUS_WIDTH_4B", StringComparison.Ordinal) &&
+           fwC.Contains("Constant mismatch: OS_SDMMC_MEDIA_SD_ONLY", StringComparison.Ordinal) &&
+           !fwC.Contains("OS_SDMMC_BUS_WIDTH_8B", StringComparison.Ordinal) &&
+           !fwC.Contains("OS_SDMMC_MEDIA_EMMC_ONLY", StringComparison.Ordinal) &&
+           derivedChecksC.Contains("Constant mismatch: OS_SDMMC_BUS_WIDTH_8B", StringComparison.Ordinal) &&
+           derivedChecksC.Contains("Constant mismatch: OS_SDMMC_MEDIA_EMMC_ONLY", StringComparison.Ordinal),
+        $"typed_firmware.c / derived_constants_check.c missing expected BlockFamily / SDMMC declarations:\n{fwC}\n---\n{derivedChecksC}");
 
     CompileGeneratedFirmwareArmGcc(armGcc, stubInc, outDir, Path.Combine(work.FullName, "typed_firmware_full.o"));
 
@@ -2075,6 +2078,7 @@ static void CompileAndRunHostHarness(
     string roundtripExe)
 {
     string fwCPath = Path.Combine(outDir, "generated", "typed", "typed_firmware.c");
+    string defaultDtbCPath = Path.Combine(outDir, "generated", "typed", "default_dtb.c");
     string hostInclude = Path.Combine(nuttxRoot, "drivers", "typed", "tests", "host_include");
     string libExt = OperatingSystem.IsWindows() ? ".lib" : ".a";
     string libPrefix = OperatingSystem.IsWindows() ? "" : "lib";
@@ -2170,6 +2174,7 @@ static void CompileAndRunHostHarness(
         "-I", nuttxRoot,
         harnessC,
         fwCPath,
+        defaultDtbCPath,
         Path.Combine(cBuildDir, $"{libPrefix}typed_firmware_core{libExt}"),
         Path.Combine(cBuildDir, $"{libPrefix}typed_host_time_stub{libExt}"),
         Path.Combine(cBuildDir, $"{libPrefix}typed_host_runtime{libExt}"),

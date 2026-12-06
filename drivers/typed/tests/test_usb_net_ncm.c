@@ -365,7 +365,6 @@ static os_usb_net_instance g_usb_net_inst;
 
 static os_usb_dev_family_config_t g_usb_dev_cfg;
 static os_usb_net_family_config_t g_usb_net_cfg;
-static os_usb_net_driver_config_t g_usb_net_hw_cfg;
 
 static os_device_desc g_devs[2];
 static os_alias_entry g_aliases[2];
@@ -449,7 +448,7 @@ static void init_fixture(bool hs_capable)
   g_devs[1].parent = &g_devs[0];
   g_devs[1].runtime = (uint8_t *)&g_usb_net_inst;
   g_devs[1].family_config = (uint8_t *)&g_usb_net_cfg;
-  g_devs[1].hw_config = (uint8_t *)&g_usb_net_hw_cfg;
+  g_devs[1].hw_config = NULL;
   g_devs[1].state = OS_DEVICE_STATE_READY;
 
   g_aliases[0].alias = "usb0";

@@ -113,8 +113,6 @@ public sealed class GpioFamily : IFamilyPackage
 
     public string CFamilyEnumMacro => "OS_FAMILY_GPIO";
 
-    public string? FingerprintCapTag => "gpio_cap";
-
     public string? ResetFunction => "os_gpio_family_reset";
 
     public int TeardownOrder => 10;

@@ -74,8 +74,8 @@ using CSConfig.NuttX.Families;
                fwC.Contains("OS_FAMILY_FLAG_SESSION_PARKED", StringComparison.Ordinal) &&
                fwC.Contains("os_display_family_reset", StringComparison.Ordinal) &&
                fwC.Contains("g_os_display_devs[1u]", StringComparison.Ordinal) &&
-               fwC.Contains(".name = \"reset_gpio_dev\"", StringComparison.Ordinal) &&
-               fwC.Contains(".name = \"backlight_dev\"", StringComparison.Ordinal) &&
+               fwC.Contains("OS_FIELD(os_display_family_config_t, reset_gpio_dev, REF_NODE)", StringComparison.Ordinal) &&
+               fwC.Contains("OS_FIELD(os_display_family_config_t, backlight_dev, REF_NODE)", StringComparison.Ordinal) &&
                fwC.Contains("OS_DTB_FIELD_REF_NODE", StringComparison.Ordinal),
             "typed_firmware.c missing expected OS_FAMILY_DISPLAY emission.");
 

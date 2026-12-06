@@ -67,6 +67,7 @@ os_block_port *os_block_backend_register(const os_device_desc *dev,
 void os_block_backend_notify_event(os_block_port *port, uint32_t events);
 void os_block_family_reset(void);
 void os_block_automount_boot(void);
+const char *os_block_posix_bridge_path(const os_device_desc *dev);
 
 #ifdef __cplusplus
 }

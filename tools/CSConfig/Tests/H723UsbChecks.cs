@@ -268,7 +268,7 @@ static void TestStm32H7UsbDevFsNodeAndConflicts(PartSelection chip)
     // Codegen produces valid typed_firmware.c & DTB
     byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
     byte[] dtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
-    string fwC = TypedFirmwareEmitter.Emit(profile, dtb, fp);
+    string fwC = TypedFirmwareEmitter.Emit(profile, (uint)dtb.Length);
     Assert(fwC.Contains("stm32h7_usb_device_driver", StringComparison.Ordinal), "typed_firmware.c must reference stm32h7_usb_device_driver.");
     Assert(fwC.Contains("USB1_OTG_HS_PERIPH_BASE", StringComparison.Ordinal), "typed_firmware.c must check USB1_OTG_HS_PERIPH_BASE.");
     Assert(fwC.Contains("OTG_HS_IRQn", StringComparison.Ordinal), "typed_firmware.c must check OTG_HS_IRQn.");
@@ -321,7 +321,7 @@ static void TestStm32H7UsbDevFsNodeAndConflicts(PartSelection chip)
 
         byte[] fsDmaFp = FirmwareFingerprintEmitter.ComputeBytes(fsDmaProfile);
         byte[] fsDmaDtb = PlatformDtbWriter.Write(fsDmaProfile.MainPlatform, fsDmaFp);
-        string fsDmaFwC = TypedFirmwareEmitter.Emit(fsDmaProfile, fsDmaDtb, fsDmaFp);
+        string fsDmaFwC = TypedFirmwareEmitter.Emit(fsDmaProfile, (uint)fsDmaDtb.Length);
         Assert(fsDmaFwC.Contains("stm32h7_usb_device_driver", StringComparison.Ordinal),
             "FS DMA typed_firmware.c must reference stm32h7_usb_device_driver.");
     }
@@ -415,7 +415,7 @@ static void TestStm32H7UsbDevUlpiHsNodeAndDualRcc(PartSelection chip)
     // Emit typed_firmware.c & DTB cleanly
     byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
     byte[] dtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
-    string fwC = TypedFirmwareEmitter.Emit(profile, dtb, fp);
+    string fwC = TypedFirmwareEmitter.Emit(profile, (uint)dtb.Length);
     Assert(fwC.Contains("LL_AHB1_GRP1_PERIPH_USB1OTGHSULPI", StringComparison.Ordinal),
         "typed_firmware.c must check LL_AHB1_GRP1_PERIPH_USB1OTGHSULPI.");
     Assert(fwC.Contains("USB_OTG_ULPI_PHY", StringComparison.Ordinal) &&
@@ -484,7 +484,7 @@ static void TestAlsoSupportClockValidationAndGate1(PartSelection chip)
     byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(gate1Profile);
     byte[] mainDtb = PlatformDtbWriter.Write(gate1Profile.MainPlatform, fp);
     byte[] hsDtb = PlatformDtbWriter.Write(gate1Profile.DerivedBoards[0].Platform, fp);
-    string fwC = TypedFirmwareEmitter.Emit(gate1Profile, mainDtb, fp);
+    string fwC = TypedFirmwareEmitter.Emit(gate1Profile, (uint)mainDtb.Length);
     Assert(hsDtb.Length > mainDtb.Length, "Gate 1 ULPI HS derived DTB must contain HS descriptors.");
     Assert(fwC.Contains("stm32h7_usb_device_driver", StringComparison.Ordinal), "Gate 1 firmware must include stm32h7_usb_device_driver.");
 }

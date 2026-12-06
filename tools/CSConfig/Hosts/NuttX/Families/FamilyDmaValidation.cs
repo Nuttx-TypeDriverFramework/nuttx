@@ -1,5 +1,4 @@
 using System.Numerics;
-using CSConfig.Codegen;
 using CSConfig.Hardware;
 
 namespace CSConfig.NuttX.Families;
@@ -78,7 +77,7 @@ internal static class FamilyDmaValidation
         SourceRef source,
         string? name)
     {
-        if (!IsInsidePlatformValidation && !CValueEmitter.IsValidIdentifier(name))
+        if (!IsInsidePlatformValidation && !CValueValidation.IsValidIdentifier(name))
         {
             ctx.Error(source, "OSCFG_TOPOLOGY",
                 $"Device name '{name}' must be a valid C identifier fragment.");
@@ -169,7 +168,7 @@ internal static class FamilyDmaValidation
             return;
 
         IChip? effectiveChip = chip ?? PlatformValidationScope.Value.PlatformChip;
-        MemoryWindow? defaultRamWin = EmitterHelpers.ResolveDefaultRamWindow(effectiveChip, windows);
+        MemoryWindow? defaultRamWin = StorageLayoutBuilder.ResolveDefaultRamWindow(effectiveChip, windows);
 
         if (!string.IsNullOrWhiteSpace(memoryDomain))
         {

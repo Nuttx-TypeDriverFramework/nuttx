@@ -2598,14 +2598,14 @@ static os_result dtb_decode_into_pools_impl(decode_ctx *ctx,
           size_t palign = matched_drv->driver->priv_align;
           uint32_t pslot;
           size_t poff;
-          uintptr_t paddr;
+          uint8_t *pptr;
 
           if (palign == 0u || (palign & (palign - 1u)) != 0u)
             {
               return fail_decode(ctx, OS_ALIGNMENT_ERROR,
                                  "driver priv_align is zero or not power of two");
             }
-          if (matched_drv->priv_pool == 0u)
+          if (matched_drv->priv_pool == NULL)
             {
               return fail_decode(ctx, OS_NO_MEMORY,
                                  "driver priv_pool missing for non-zero priv_size");
@@ -2615,7 +2615,7 @@ static os_result dtb_decode_into_pools_impl(decode_ctx *ctx,
               return fail_decode(ctx, OS_CONFIG_CONFLICT,
                                  "driver priv_stride smaller than priv_size");
             }
-          if ((matched_drv->priv_pool % (uintptr_t)palign) != 0u ||
+          if (((uintptr_t)matched_drv->priv_pool % (uintptr_t)palign) != 0u ||
               (matched_drv->priv_stride % palign) != 0u)
             {
               return fail_decode(ctx, OS_ALIGNMENT_ERROR,
@@ -2634,9 +2634,14 @@ static os_result dtb_decode_into_pools_impl(decode_ctx *ctx,
                                  "driver priv_pool offset overflow");
             }
           poff = (size_t)pslot * (size_t)matched_drv->priv_stride;
-          paddr = matched_drv->priv_pool + (uintptr_t)poff;
-          memset((uint8_t *)paddr, 0, psize);
-          dev->drv_priv = paddr;
+          if ((uintptr_t)matched_drv->priv_pool > UINTPTR_MAX - poff)
+            {
+              return fail_decode(ctx, OS_NO_MEMORY,
+                                 "driver priv_pool address wrap");
+            }
+          pptr = matched_drv->priv_pool + poff;
+          memset(pptr, 0, psize);
+          dev->drv_priv = (uintptr_t)pptr;
         }
       else
         {

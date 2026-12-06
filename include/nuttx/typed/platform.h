@@ -83,6 +83,7 @@ typedef struct os_dtb_field_desc
 #define OS_FAMILY_FLAG_CONSOLE_CAPABLE UINT8_C(1u << 1)
 
 struct os_console_transport_ops;
+struct os_device_desc;
 
 typedef struct os_family_entry
 {
@@ -99,6 +100,7 @@ typedef struct os_family_entry
   void (*reset)(void);
   void (*post_boot)(void);
   const struct os_console_transport_ops *console_ops;
+  const char *(*posix_bridge_path)(const struct os_device_desc *dev);
 } os_family_entry;
 
 typedef struct os_storage_pool_desc
@@ -118,7 +120,7 @@ typedef struct os_driver_entry
   const os_driver *driver;
   const os_dtb_field_desc *hw_fields;
   uint16_t hw_field_count;
-  uintptr_t priv_pool;
+  uint8_t  *priv_pool;
   uint32_t  priv_pool_cap;
   uint32_t  priv_stride;
 } os_driver_entry;

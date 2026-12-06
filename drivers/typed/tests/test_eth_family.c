@@ -1390,8 +1390,8 @@ static int test_eth_boot_integration(void)
   };
   static const os_driver_entry k_drivers[] =
   {
-    { "mock,eth", &mock_eth_driver, k_eth_hw_fields, 1u, 0u, 0u, 0u },
-    { "mock,phy", &mock_phy_driver, k_phy_hw_fields, 1u, 0u, 0u, 0u },
+    { "mock,eth", &mock_eth_driver, k_eth_hw_fields, 1u, NULL, 0u, 0u },
+    { "mock,phy", &mock_phy_driver, k_phy_hw_fields, 1u, NULL, 0u, 0u },
   };
 
   static os_eth_dev s_eth_pool[1];

@@ -18,9 +18,8 @@ using CSConfig.NuttX.Families;
            NuttXFamilyRegistry.MapResetFunction("gfx2d") == "os_gfx2d_family_reset" &&
            NuttXFamilyRegistry.TryGetPackage(Gfx2dFamily.Ref, out var pkg) &&
            ReferenceEquals(pkg, Gfx2dFamily.Package) &&
-           pkg.FingerprintCapTag == "gfx2d_cap" &&
            pkg.TeardownOrder == 45,
-        "Gfx2dFamily must be auto-discovered with OS_FAMILY_GFX2D, gfx2d_cap, SessionParked=true, os_gfx2d_family_reset, and TeardownOrder=45.");
+        "Gfx2dFamily must be auto-discovered with OS_FAMILY_GFX2D, SessionParked=true, os_gfx2d_family_reset, and TeardownOrder=45.");
 
     Assert(Gfx2dFamily.Ref.ConfigSymbol == "OS_GFX2D" &&
            Gfx2dFamily.Ref.PublicHeader == "<nuttx/typed/gfx2d.h>" &&
@@ -91,7 +90,7 @@ using CSConfig.NuttX.Families;
                fwC.Contains("os_gfx2d_family_reset", StringComparison.Ordinal) &&
                fwC.Contains("g_os_gfx2d_devs[1u]", StringComparison.Ordinal) &&
                fwC.Contains("<nuttx/typed/backend/gfx2d_storage.h>", StringComparison.Ordinal) &&
-               fwC.Contains(".name = \"flags\"", StringComparison.Ordinal),
+               fwC.Contains("OS_FIELD(os_gfx2d_family_config_t, flags, U32)", StringComparison.Ordinal),
             "typed_firmware.c missing expected OS_FAMILY_GFX2D emission.");
 
         Assert(devH.Contains("OS_ALIAS_GFX2D", StringComparison.Ordinal) &&

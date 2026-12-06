@@ -58,8 +58,6 @@ public sealed class AdcStreamFamily : IFamilyPackage
 
     public string CFamilyEnumMacro => "OS_FAMILY_ADC_STREAM";
 
-    public string? FingerprintCapTag => "adc_stream_cap";
-
     public string? ResetFunction => "os_adc_stream_family_reset";
 
     public int TeardownOrder => 25;
@@ -340,7 +338,7 @@ public sealed class AdcStreamFamily : IFamilyPackage
                 CFamilyEnumMacro: CFamilyEnumMacro));
         }
 
-        EmitterHelpers.AppendMergedNamedDomainPools(
+        StorageLayoutBuilder.AppendMergedNamedDomainPools(
             pools,
             deviceList,
             IsAdcStreamFamily,

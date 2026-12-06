@@ -28,12 +28,7 @@ extern "C" {
 
 #define OS_USB_NET_MAX_RX_DATAGRAMS ((uint32_t)CONFIG_OS_USB_NET_MAX_RX_DATAGRAMS)
 
-typedef struct os_usb_net_hw_config
-{
-  uint8_t reserved;
-} os_usb_net_hw_config;
-
-OS_DRIVER_DECLARE(os_usb_net_driver, os_usb_net_hw_config);
+OS_DRIVER_DECLARE_NO_CONFIG(os_usb_net_driver);
 
 typedef struct os_usb_net_family_config_t
 {

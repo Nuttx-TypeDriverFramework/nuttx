@@ -243,11 +243,11 @@ static const os_family_entry g_fz_fams[] =
 
 static const os_driver_entry g_fz_drvs[] =
 {
-  { "st,stm32h7-uart", &g_fz_drv, g_fz_drv_f, 5u, 0u, 0u, 0u },
-  { "st,stm32h7-sdmmc", &g_fz_drv, g_fz_drv_f, 5u, 0u, 0u, 0u },
-  { "test,uart", &g_fz_drv, g_fz_drv_f, 5u, 0u, 0u, 0u },
-  { "test,block", &g_fz_drv, g_fz_drv_f, 5u, 0u, 0u, 0u },
-  { "test,bus", &g_fz_drv, g_fz_drv_f, 5u, 0u, 0u, 0u }
+  { "st,stm32h7-uart", &g_fz_drv, g_fz_drv_f, 5u, NULL, 0u, 0u },
+  { "st,stm32h7-sdmmc", &g_fz_drv, g_fz_drv_f, 5u, NULL, 0u, 0u },
+  { "test,uart", &g_fz_drv, g_fz_drv_f, 5u, NULL, 0u, 0u },
+  { "test,block", &g_fz_drv, g_fz_drv_f, 5u, NULL, 0u, 0u },
+  { "test,bus", &g_fz_drv, g_fz_drv_f, 5u, NULL, 0u, 0u }
 };
 
 static const os_provider_entry g_fz_provs[] =

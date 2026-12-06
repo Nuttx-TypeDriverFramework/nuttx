@@ -120,6 +120,11 @@ public static class NuttXFamilyRegistry
             ? pkg.PostBootFunction
             : "NULL";
 
+    public static string MapPosixBridgePathFunction(string? familyName) =>
+        TryGetPackage(familyName, out var pkg) && !string.IsNullOrWhiteSpace(pkg.PosixBridgePathFunction)
+            ? pkg.PosixBridgePathFunction
+            : "NULL";
+
     public static string DescribeDevice(IDeviceNode node)
     {
         ArgumentNullException.ThrowIfNull(node);

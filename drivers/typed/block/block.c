@@ -3273,3 +3273,27 @@ os_result os_block_unwatch_media_device(const struct os_device_desc *dev,
 
   return os_block_unwatch_media_port(port, listener);
 }
+
+const char *os_block_posix_bridge_path(const os_device_desc *dev)
+{
+  const os_block_dev *bdev;
+  const os_block_port *port;
+
+  if (dev == NULL || dev->family != OS_FAMILY_BLOCK ||
+      dev->state != OS_DEVICE_STATE_READY || dev->runtime == NULL ||
+      (((uintptr_t)dev->runtime) % _Alignof(os_block_dev)) != 0u)
+    {
+      return NULL;
+    }
+
+  bdev = (const os_block_dev *)(uintptr_t)dev->runtime;
+  port = &bdev->port;
+  if (!port->initialized || !port->registered || port->dev != dev ||
+      !port->vfs_registered || port->config.vfs_path == NULL ||
+      port->config.vfs_path[0] == '\0')
+    {
+      return NULL;
+    }
+
+  return port->config.vfs_path;
+}

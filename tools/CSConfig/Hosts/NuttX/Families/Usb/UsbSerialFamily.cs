@@ -18,8 +18,6 @@ public sealed class UsbSerialFamily : IFamilyPackage
     private static readonly CType U8Type = new("uint8_t", "<stdint.h>");
     private static readonly CType FamilyConfigStructType =
         new("os_usb_serial_family_config_t", "<nuttx/typed/backend/usb_serial_storage.h>");
-    internal static readonly CType DriverConfigStructType =
-        new("os_usb_serial_driver_config_t", "<nuttx/typed/backend/usb_serial_storage.h>");
 
     private static readonly CValue FamilyConfigSchemaPrototype = new CStruct(
         FamilyConfigStructType,
@@ -40,12 +38,6 @@ public sealed class UsbSerialFamily : IFamilyPackage
             new CField("require_dtr", new CBool(false))
         ]);
 
-    internal static readonly CValue DriverConfigValue = new CStruct(
-        DriverConfigStructType,
-        [
-            new CField("reserved", new CInt(0u, CIntKind.U8))
-        ]);
-
     public static FamilyRef Ref { get; } = new(
         Name: "usb_serial",
         ConfigSymbol: "OS_USB_SERIAL",
@@ -61,7 +53,7 @@ public sealed class UsbSerialFamily : IFamilyPackage
         Header: "<nuttx/typed/backend/usb_serial_storage.h>",
         ConfigSymbol: "OS_USB_SERIAL",
         Family: Ref,
-        ConfigSchema: DriverConfigValue);
+        ConfigSchema: null);
 
     public static UsbSerialFamily Package { get; } = new();
 
@@ -71,11 +63,11 @@ public sealed class UsbSerialFamily : IFamilyPackage
 
     public string CFamilyEnumMacro => "OS_FAMILY_USB_SERIAL";
 
-    public string? FingerprintCapTag => "usb_serial_cap";
-
     public bool SupportsConsole => true;
 
     public string? ConsoleOpsSymbol => "g_os_usb_serial_console_ops";
+
+    public string? ConsoleOpsHeader => "<nuttx/typed/backend/usb_dev.h>";
 
     public string? ResetFunction => "os_usb_serial_family_reset";
 
@@ -448,7 +440,7 @@ public sealed class UsbSerialFamily : IFamilyPackage
                 CFamilyEnumMacro: CFamilyEnumMacro));
         }
 
-        EmitterHelpers.AppendMergedNamedDomainPools(
+        StorageLayoutBuilder.AppendMergedNamedDomainPools(
             pools,
             deviceList,
             IsUsbSerialFamily,
@@ -488,7 +480,7 @@ public sealed record UsbSerial : DeviceNode, IUsbFunctionNode, IBindableDeviceNo
     public override DriverRef Driver => UsbSerialFamily.BuiltInDriver;
     public override InitLevel Level => InitLevel.External;
     public override IEnumerable<ResourceUse> Resources => [];
-    public override CValue HwConfig => UsbSerialFamily.DriverConfigValue;
+    public override CValue HwConfig => CNull.Value;
 
     public UsbFunctionKind FunctionKind => UsbFunctionKind.CdcAcm;
     public string InterfaceName { get; init; } = "USB Serial";

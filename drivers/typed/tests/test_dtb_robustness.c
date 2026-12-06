@@ -828,10 +828,10 @@ static const os_family_entry g_test_families[] =
 
 static const os_driver_entry g_test_drivers[] =
 {
-  { "test,bus", &g_mock_bus_drv, g_bus_hw_fields, 4u, 0u, 0u, 0u },
-  { "test,child", &g_mock_child_drv, g_child_hw_fields, 4u, 0u, 0u, 0u },
-  { "test,uart", &g_mock_uart_drv, g_uart_hw_fields, 2u, 0u, 0u, 0u },
-  { "test,block", &g_mock_block_drv, g_block_hw_fields, 2u, 0u, 0u, 0u }
+  { "test,bus", &g_mock_bus_drv, g_bus_hw_fields, 4u, NULL, 0u, 0u },
+  { "test,child", &g_mock_child_drv, g_child_hw_fields, 4u, NULL, 0u, 0u },
+  { "test,uart", &g_mock_uart_drv, g_uart_hw_fields, 2u, NULL, 0u, 0u },
+  { "test,block", &g_mock_block_drv, g_block_hw_fields, 2u, NULL, 0u, 0u }
 };
 
 static const os_provider_entry g_test_providers[] =
@@ -1898,7 +1898,7 @@ static int test_dtb_bytes_and_families_capacity(void)
 {
   static const os_driver_entry bytes_drvs[] =
   {
-    { "test,bytes", &g_mock_bytes_drv, g_bytes_hw_fields, 2u, 0u, 0u, 0u }
+    { "test,bytes", &g_mock_bytes_drv, g_bytes_hw_fields, 2u, NULL, 0u, 0u }
   };
   static os_family_entry fam33[33];
   static const char *const usb_fam_names[5] =
@@ -2288,7 +2288,7 @@ static int test_drv_priv_pool_and_dynamic_caps(void)
   drvs[0].driver = &g_mock_priv_drv;
   drvs[0].hw_fields = g_priv_hw_fields;
   drvs[0].hw_field_count = 1u;
-  drvs[0].priv_pool = (uintptr_t)priv_pool;
+  drvs[0].priv_pool = (uint8_t *)priv_pool;
   drvs[0].priv_pool_cap = 2u;
   drvs[0].priv_stride = (uint32_t)sizeof(struct mock_priv_state);
 
@@ -2330,10 +2330,10 @@ static int test_drv_priv_pool_and_dynamic_caps(void)
   TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_NO_MEMORY);
   drvs[0].priv_pool_cap = 2u;
 
-  /* 4. Missing priv_pool (0) with priv_size > 0 -> OS_NO_MEMORY */
-  drvs[0].priv_pool = 0u;
+  /* 4. Missing priv_pool (NULL) with priv_size > 0 -> OS_NO_MEMORY */
+  drvs[0].priv_pool = NULL;
   TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_NO_MEMORY);
-  drvs[0].priv_pool = (uintptr_t)priv_pool;
+  drvs[0].priv_pool = (uint8_t *)priv_pool;
 
   /* 5. priv_stride < priv_size -> OS_CONFIG_CONFLICT */
   drvs[0].priv_stride = (uint32_t)(sizeof(struct mock_priv_state) - 1u);
@@ -2341,9 +2341,9 @@ static int test_drv_priv_pool_and_dynamic_caps(void)
   drvs[0].priv_stride = (uint32_t)sizeof(struct mock_priv_state);
 
   /* 6. Misaligned priv_pool -> OS_ALIGNMENT_ERROR */
-  drvs[0].priv_pool = (uintptr_t)priv_pool + 1u;
+  drvs[0].priv_pool = (uint8_t *)priv_pool + 1u;
   TEST_CHECK(os_platform_boot(g_big_dtb, dtb_len, &bd).code == OS_ALIGNMENT_ERROR);
-  drvs[0].priv_pool = (uintptr_t)priv_pool;
+  drvs[0].priv_pool = (uint8_t *)priv_pool;
 
   /* 7. Misaligned priv_stride -> OS_ALIGNMENT_ERROR */
   drvs[0].priv_stride = (uint32_t)(sizeof(struct mock_priv_state) + 1u);

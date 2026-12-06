@@ -151,11 +151,17 @@ public static class PlatformDtbWriter
         if (platform.MemoryWindows.Count > 0)
         {
             const uint validAccessMask = (uint)MemoryAccess.ReadWriteExecute;
+            var sortedWindows = platform.MemoryWindows
+                .OrderBy(w => w.CpuBase)
+                .ThenBy(w => w.DmaBase)
+                .ThenBy(w => w.Size)
+                .ThenBy(w => w.Name, StringComparer.Ordinal)
+                .ToArray();
             dtb.BeginNode("memory-windows");
-            dtb.PropertyU32("count", checked((uint)platform.MemoryWindows.Count));
-            for (int i = 0; i < platform.MemoryWindows.Count; i++)
+            dtb.PropertyU32("count", checked((uint)sortedWindows.Length));
+            for (int i = 0; i < sortedWindows.Length; i++)
             {
-                var w = platform.MemoryWindows[i];
+                var w = sortedWindows[i];
                 uint accessBits = (uint)w.Access;
                 if (w.Access == MemoryAccess.None || (accessBits & ~validAccessMask) != 0u)
                 {
@@ -523,7 +529,7 @@ public static class PlatformDtbWriter
 
         foreach (var d in devices)
         {
-            if (!IsValidCIdentifier(d.Name))
+            if (!CValueValidation.IsValidIdentifier(d.Name))
                 throw new InvalidDataException($"{d.Source.File}:{d.Source.Member} OSCFG_TOPOLOGY: Device name '{d.Name}' on board '{boardName}' must be a valid C identifier.");
             if (!seenNames.Add(d.Name))
                 throw new InvalidDataException($"{d.Source.File}:{d.Source.Member} OSCFG_TOPOLOGY: Duplicate device name '{d.Name}' on board '{boardName}'.");
@@ -617,7 +623,7 @@ public static class PlatformDtbWriter
                 break;
 
             case CIdent id:
-                if (!IsValidCIdentifier(id.Name))
+                if (!CValueValidation.IsValidIdentifier(id.Name))
                     throw new InvalidDataException($"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: Invalid C identifier '{id.Name}' for property '{name}'.");
                 if (id.NumericValue is ulong num)
                 {
@@ -670,7 +676,7 @@ public static class PlatformDtbWriter
                 var seenFields = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var field in st.Fields)
                 {
-                    if (!IsValidCIdentifier(field.Name))
+                    if (!CValueValidation.IsValidIdentifier(field.Name))
                         throw new InvalidDataException($"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: Invalid C field identifier '{field.Name}' in struct '{st.Type.Name}'.");
                     string fieldProp = SanitizePropertyName(field.Name);
                     if (!seenFields.Add(fieldProp))
@@ -760,7 +766,7 @@ public static class PlatformDtbWriter
                 return true;
 
             case CIdent id when id.NumericValue is ulong num:
-                if (!IsValidCIdentifier(id.Name))
+                if (!CValueValidation.IsValidIdentifier(id.Name))
                     throw new InvalidDataException($"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: Invalid C identifier '{id.Name}' for property '{propName}'.");
                 ValidateCIntRange(num, id.NumericKind, ownerSource);
                 value = num;
@@ -831,54 +837,8 @@ public static class PlatformDtbWriter
 
     private static void ValidateCIntRange(ulong val, CIntKind kind, SourceRef ownerSource)
     {
-        switch (kind)
-        {
-            case CIntKind.U8:
-                if (val > byte.MaxValue)
-                    throw new InvalidDataException($"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: CInt value {val} exceeds U8 range [0, {byte.MaxValue}].");
-                break;
-            case CIntKind.U16:
-                if (val > ushort.MaxValue)
-                    throw new InvalidDataException($"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: CInt value {val} exceeds U16 range [0, {ushort.MaxValue}].");
-                break;
-            case CIntKind.U32:
-                if (val > uint.MaxValue)
-                    throw new InvalidDataException($"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: CInt value {val} exceeds U32 range [0, {uint.MaxValue}].");
-                break;
-            case CIntKind.Hex32:
-                if (val > uint.MaxValue)
-                    throw new InvalidDataException($"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: CInt value 0x{val:x} exceeds Hex32 range.");
-                break;
-            case CIntKind.I8:
-            {
-                long s = unchecked((long)val);
-                if (s < sbyte.MinValue || s > sbyte.MaxValue)
-                    throw new InvalidDataException($"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: CInt value {s} exceeds I8 range [{sbyte.MinValue}, {sbyte.MaxValue}].");
-                break;
-            }
-            case CIntKind.I16:
-            {
-                long s = unchecked((long)val);
-                if (s < short.MinValue || s > short.MaxValue)
-                    throw new InvalidDataException($"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: CInt value {s} exceeds I16 range [{short.MinValue}, {short.MaxValue}].");
-                break;
-            }
-            case CIntKind.I32:
-            {
-                long s = unchecked((long)val);
-                if (s < int.MinValue || s > int.MaxValue)
-                    throw new InvalidDataException($"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: CInt value {s} exceeds I32 range [{int.MinValue}, {int.MaxValue}].");
-                break;
-            }
-            case CIntKind.U64:
-            case CIntKind.I64:
-            case CIntKind.Size:
-            case CIntKind.UIntPtr:
-            case CIntKind.Hex64:
-                break;
-            default:
-                throw new InvalidDataException($"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: Unsupported CIntKind '{kind}'.");
-        }
+        if (!CValueValidation.TryValidateIntRange(val, kind, out string? error))
+            throw new InvalidDataException($"{ownerSource.File}:{ownerSource.Member} OSCFG_CONFIG_MISSING: {error}");
     }
 
     private static string SanitizePropertyName(string raw)
@@ -892,19 +852,5 @@ public static class PlatformDtbWriter
                 sb.Append('-');
         }
         return sb.Length > 0 ? sb.ToString() : "prop";
-    }
-
-    private static bool IsValidCIdentifier(string? name)
-    {
-        if (string.IsNullOrEmpty(name))
-            return false;
-        if (!(char.IsAsciiLetter(name[0]) || name[0] == '_'))
-            return false;
-        for (int i = 1; i < name.Length; i++)
-        {
-            if (!(char.IsAsciiLetterOrDigit(name[i]) || name[i] == '_'))
-                return false;
-        }
-        return true;
     }
 }

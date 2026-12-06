@@ -154,13 +154,13 @@ foreach (var (sym, expectedSource) in new (string, string)[]
     // while synthetic mock DriverRefs with PrivStateType == null emit 0u/0u/0u.
     byte[] fpB = FirmwareFingerprintEmitter.ComputeBytes(profileB);
     byte[] dtbB = PlatformDtbWriter.Write(profileB.MainPlatform, fpB);
-    string fwB = TypedFirmwareEmitter.Emit(profileB, dtbB, fpB);
+    string fwB = TypedFirmwareEmitter.Emit(profileB, (uint)dtbB.Length);
     Check(fwB.Contains("static stm32h7_uart_priv_storage g_os_drv_priv_stm32h7_uart_driver[1u];", StringComparison.Ordinal) &&
-          fwB.Contains(".priv_pool = (uintptr_t)g_os_drv_priv_stm32h7_uart_driver,\n    .priv_pool_cap = 1u,\n    .priv_stride = (uint32_t)sizeof(stm32h7_uart_priv_storage)", StringComparison.Ordinal) &&
-          fwB.Contains(".priv_pool = 0u,\n    .priv_pool_cap = 0u,\n    .priv_stride = 0u", StringComparison.Ordinal) &&
+          fwB.Contains(".priv_pool = (uint8_t *)g_os_drv_priv_stm32h7_uart_driver,\n    .priv_pool_cap = 1u,\n    .priv_stride = (uint32_t)sizeof(stm32h7_uart_priv_storage)", StringComparison.Ordinal) &&
+          fwB.Contains(".priv_pool = NULL,\n    .priv_pool_cap = 0u,\n    .priv_stride = 0u", StringComparison.Ordinal) &&
           !fwB.Contains("g_os_drv_priv_stm32h7_spi_driver", StringComparison.Ordinal) &&
           !fwB.Contains("g_os_drv_priv_w25qxx_driver", StringComparison.Ordinal),
-        "Scenario B: typed_firmware.c must emit priv pool for real Stm32H7Uart and 0u for PrivStateType==null mocks.");
+        "Scenario B: typed_firmware.c must emit priv pool for real Stm32H7Uart and NULL for PrivStateType==null mocks.");
 }
 
 // 4. Scenario C: Neither Devices nor AlsoSupport has UART/SPI/W25Qxx -> all driver/family symbols are 'n' and uncompiled!

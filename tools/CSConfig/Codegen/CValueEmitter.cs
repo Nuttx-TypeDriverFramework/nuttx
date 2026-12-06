@@ -15,6 +15,7 @@ public sealed class CValueEmitContext
 public static class CValueEmitter
 {
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+    private const string LowerHexDigits = "0123456789abcdef";
 
     public static string EmitInitializer(CValue value, CValueEmitContext? context = null, int indentLevel = 0)
     {
@@ -92,123 +93,96 @@ public static class CValueEmitter
         return sb.ToString();
     }
 
-    public static bool IsValidIdentifier(string? identifier)
+    public static void AppendHexByteRows(
+        StringBuilder sb,
+        ReadOnlySpan<byte> data,
+        int bytesPerLine = 16,
+        string indent = "  ",
+        string lineSuffix = "")
     {
-        if (string.IsNullOrEmpty(identifier))
-            return false;
-        if (!(char.IsAsciiLetter(identifier[0]) || identifier[0] == '_'))
-            return false;
-        for (int i = 1; i < identifier.Length; i++)
+        ArgumentNullException.ThrowIfNull(sb);
+        ArgumentNullException.ThrowIfNull(indent);
+        ArgumentNullException.ThrowIfNull(lineSuffix);
+        if (bytesPerLine <= 0)
+            throw new ArgumentOutOfRangeException(nameof(bytesPerLine), "Bytes per line must be positive.");
+
+        for (int i = 0; i < data.Length; i += bytesPerLine)
         {
-            if (!(char.IsAsciiLetterOrDigit(identifier[i]) || identifier[i] == '_'))
-                return false;
+            sb.Append(indent);
+            int end = Math.Min(data.Length, i + bytesPerLine);
+            for (int j = i; j < end; j++)
+            {
+                if (j > i)
+                    sb.Append(", ");
+                AppendHexByte(sb, data[j]);
+            }
+            if (end < data.Length)
+                sb.Append(',');
+            if (lineSuffix.Length > 0)
+                sb.Append(lineSuffix);
+            sb.Append('\n');
         }
-        return true;
+    }
+
+    private static void AppendHexByte(StringBuilder sb, byte value)
+    {
+        sb.Append("0x");
+        sb.Append(LowerHexDigits[value >> 4]);
+        sb.Append(LowerHexDigits[value & 0x0F]);
+        sb.Append('u');
     }
 
     private static string FormatInt(CInt integer)
     {
+        if (!CValueValidation.TryValidateIntRange(integer.Value, integer.Kind, out string? error))
+            throw new InvalidDataException(error);
+
         ulong val = integer.Value;
-        switch (integer.Kind)
+        return integer.Kind switch
         {
-            case CIntKind.U8:
-                if (val > byte.MaxValue)
-                    throw new InvalidDataException($"CInt value {val} exceeds U8 range [0, {byte.MaxValue}].");
-                return val.ToString(CultureInfo.InvariantCulture) + "u";
-
-            case CIntKind.U16:
-                if (val > ushort.MaxValue)
-                    throw new InvalidDataException($"CInt value {val} exceeds U16 range [0, {ushort.MaxValue}].");
-                return val.ToString(CultureInfo.InvariantCulture) + "u";
-
-            case CIntKind.U32:
-                if (val > uint.MaxValue)
-                    throw new InvalidDataException($"CInt value {val} exceeds U32 range [0, {uint.MaxValue}].");
-                return val.ToString(CultureInfo.InvariantCulture) + "u";
-
-            case CIntKind.U64:
-                return val.ToString(CultureInfo.InvariantCulture) + "ULL";
-
-            case CIntKind.Size:
-                return val <= uint.MaxValue
+            CIntKind.U8 or CIntKind.U16 or CIntKind.U32 =>
+                val.ToString(CultureInfo.InvariantCulture) + "u",
+            CIntKind.U64 =>
+                val.ToString(CultureInfo.InvariantCulture) + "ULL",
+            CIntKind.Size =>
+                val <= uint.MaxValue
                     ? val.ToString(CultureInfo.InvariantCulture) + "u"
-                    : val.ToString(CultureInfo.InvariantCulture) + "ULL";
-
-            case CIntKind.UIntPtr:
-                return val <= uint.MaxValue
+                    : val.ToString(CultureInfo.InvariantCulture) + "ULL",
+            CIntKind.UIntPtr =>
+                val <= uint.MaxValue
                     ? string.Create(CultureInfo.InvariantCulture, $"0x{val:x8}u")
-                    : string.Create(CultureInfo.InvariantCulture, $"0x{val:x16}ULL");
-
-            case CIntKind.Hex32:
-                if (val > uint.MaxValue)
-                    throw new InvalidDataException($"CInt value 0x{val:x} exceeds Hex32 range.");
-                return string.Create(CultureInfo.InvariantCulture, $"0x{val:x8}u");
-
-            case CIntKind.Hex64:
-                return string.Create(CultureInfo.InvariantCulture, $"0x{val:x16}ULL");
-
-            case CIntKind.I8:
-            {
-                long s = unchecked((long)val);
-                if (s < sbyte.MinValue || s > sbyte.MaxValue)
-                    throw new InvalidDataException($"CInt value {s} exceeds I8 range [{sbyte.MinValue}, {sbyte.MaxValue}].");
-                return s.ToString(CultureInfo.InvariantCulture);
-            }
-
-            case CIntKind.I16:
-            {
-                long s = unchecked((long)val);
-                if (s < short.MinValue || s > short.MaxValue)
-                    throw new InvalidDataException($"CInt value {s} exceeds I16 range [{short.MinValue}, {short.MaxValue}].");
-                return s.ToString(CultureInfo.InvariantCulture);
-            }
-
-            case CIntKind.I32:
-            {
-                long s = unchecked((long)val);
-                if (s < int.MinValue || s > int.MaxValue)
-                    throw new InvalidDataException($"CInt value {s} exceeds I32 range [{int.MinValue}, {int.MaxValue}].");
-                return s == int.MinValue
+                    : string.Create(CultureInfo.InvariantCulture, $"0x{val:x16}ULL"),
+            CIntKind.Hex32 =>
+                string.Create(CultureInfo.InvariantCulture, $"0x{val:x8}u"),
+            CIntKind.Hex64 =>
+                string.Create(CultureInfo.InvariantCulture, $"0x{val:x16}ULL"),
+            CIntKind.I8 or CIntKind.I16 =>
+                unchecked((long)val).ToString(CultureInfo.InvariantCulture),
+            CIntKind.I32 =>
+                unchecked((long)val) == int.MinValue
                     ? "(-2147483647 - 1)"
-                    : s.ToString(CultureInfo.InvariantCulture);
-            }
-
-            case CIntKind.I64:
-            {
-                long s = unchecked((long)val);
-                return s == long.MinValue
+                    : unchecked((long)val).ToString(CultureInfo.InvariantCulture),
+            CIntKind.I64 =>
+                unchecked((long)val) == long.MinValue
                     ? "(-9223372036854775807LL - 1LL)"
-                    : s.ToString(CultureInfo.InvariantCulture) + "LL";
-            }
-
-            default:
-                throw new InvalidDataException($"Unsupported CIntKind '{integer.Kind}'.");
-        }
+                    : unchecked((long)val).ToString(CultureInfo.InvariantCulture) + "LL",
+            _ => throw new InvalidDataException(
+                string.Create(CultureInfo.InvariantCulture, $"Unsupported CIntKind '{integer.Kind}'."))
+        };
     }
 
     public static string EmitStaticByteArray(string symbol, CBytes bytes)
     {
         ArgumentNullException.ThrowIfNull(bytes);
-        if (!IsValidIdentifier(symbol))
+        if (!CValueValidation.IsValidIdentifier(symbol))
             throw new InvalidDataException($"Invalid C symbol identifier '{symbol}'.");
         bytes.ValidateBounds($"symbol '{symbol}'");
         if (bytes.Data.Length == 0)
             throw new InvalidDataException($"Empty CBytes static array for symbol '{symbol}' is forbidden in ISO C11.");
 
         var sb = new StringBuilder();
-        sb.Append($"static const uint8_t {symbol}[{bytes.Data.Length}u] =\n{{\n");
-        for (int i = 0; i < bytes.Data.Length; i += 12)
-        {
-            sb.Append("  ");
-            int end = Math.Min(bytes.Data.Length, i + 12);
-            for (int j = i; j < end; j++)
-            {
-                sb.Append($"0x{bytes.Data[j]:x2}u");
-                if (j + 1 < bytes.Data.Length)
-                    sb.Append(", ");
-            }
-            sb.Append('\n');
-        }
+        sb.Append(string.Create(CultureInfo.InvariantCulture, $"static const uint8_t {symbol}[{bytes.Data.Length}u] =\n{{\n"));
+        AppendHexByteRows(sb, bytes.Data, bytesPerLine: 16, indent: "  ", lineSuffix: "");
         sb.Append("};");
         return sb.ToString();
     }
@@ -217,7 +191,7 @@ public static class CValueEmitter
     {
         bytes.ValidateBounds();
         if (bytes.Data.Length == 0)
-            return "{ .data = 0, .len = 0u }";
+            return "{ .data = NULL, .len = 0u }";
 
         if (context?.ResolveBytesRef is { } resolver)
         {
@@ -231,7 +205,7 @@ public static class CValueEmitter
         {
             if (i > 0)
                 sb.Append(", ");
-            sb.Append($"0x{bytes.Data[i]:x2}u");
+            AppendHexByte(sb, bytes.Data[i]);
         }
         sb.Append(string.Create(CultureInfo.InvariantCulture, $" }}, .len = {(uint)bytes.Data.Length}u }}"));
         return sb.ToString();
@@ -239,7 +213,7 @@ public static class CValueEmitter
 
     private static string FormatIdent(CIdent ident)
     {
-        if (!IsValidIdentifier(ident.Name))
+        if (!CValueValidation.IsValidIdentifier(ident.Name))
             throw new InvalidDataException($"Invalid C identifier '{ident.Name}'.");
         return ident.Name;
     }
@@ -274,7 +248,7 @@ public static class CValueEmitter
         for (int i = 0; i < structVal.Fields.Count; i++)
         {
             CField field = structVal.Fields[i];
-            if (!IsValidIdentifier(field.Name))
+            if (!CValueValidation.IsValidIdentifier(field.Name))
                 throw new InvalidDataException($"Invalid C field identifier '{field.Name}' in struct '{structVal.Type.Name}'.");
             if (!seen.Add(field.Name))
                 throw new InvalidDataException($"Duplicate C field '{field.Name}' in struct '{structVal.Type.Name}'.");

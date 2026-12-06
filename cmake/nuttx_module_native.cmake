@@ -306,20 +306,21 @@ function(nuttx_module_load_native)
   endif()
   get_filename_component(_generated "${NUTTX_SELECTED_GENERATED_DIR}" REALPATH)
   set(_typed_firmware "${_generated}/typed_firmware.c")
+  set(_default_dtb_c "${_generated}/default_dtb.c")
   set(_devices_header "${_generated}/devices.h")
   set(_fingerprint_header "${_generated}/firmware_fingerprint.h")
   set(_firmware_memory "${_generated}/firmware_memory.ld")
   set(_firmware_layout "${_generated}/firmware_layout.ld")
   set(_board_dtb "${_generated}/board.dtb")
   set(_onchip_heap_spec "${_generated}/onchip_heap_spec.json")
-  foreach(_required IN ITEMS "${_typed_firmware}" "${_devices_header}" "${_fingerprint_header}" "${_firmware_memory}" "${_firmware_layout}" "${_board_dtb}" "${_onchip_heap_spec}")
+  foreach(_required IN ITEMS "${_typed_firmware}" "${_default_dtb_c}" "${_devices_header}" "${_fingerprint_header}" "${_firmware_memory}" "${_firmware_layout}" "${_board_dtb}" "${_onchip_heap_spec}")
     if(NOT EXISTS "${_required}")
       message(FATAL_ERROR "Generated typed artifact is missing: ${_required}")
     endif()
   endforeach()
   file(GLOB _all_generated_headers "${_generated}/*.h")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${_typed_firmware}" "${_devices_header}" "${_fingerprint_header}" "${_firmware_memory}" "${_firmware_layout}" "${_board_dtb}" "${_onchip_heap_spec}" ${_all_generated_headers})
+    "${_typed_firmware}" "${_default_dtb_c}" "${_devices_header}" "${_fingerprint_header}" "${_firmware_memory}" "${_firmware_layout}" "${_board_dtb}" "${_onchip_heap_spec}" ${_all_generated_headers})
 
   # Strict C-Header & Macro Isolation:
   #   - External kind=="driver"/"service" targets receive ONLY NuttxBuild::DriverPublic (no SoC defines, no SoC/board include roots).
@@ -342,10 +343,24 @@ function(nuttx_module_load_native)
       "${CMAKE_BINARY_DIR}/include"
       "${NUTTX_DIR}/include")
   endif()
+  # Unconditional CONFIGURE_DEPENDS glob so 0 -> 1 and 1 -> 0 derived-board
+  # constant assertion transitions automatically trigger CMake reconfiguration.
+  file(GLOB _derived_check_files CONFIGURE_DEPENDS
+    "${_generated}/derived_constants_check.c")
+
   if(TARGET arch)
-    target_sources(arch PRIVATE "${_typed_firmware}")
-    set_source_files_properties("${_typed_firmware}" TARGET_DIRECTORY arch PROPERTIES
-      COMPILE_OPTIONS "-Wall;-Wextra;-Werror")
+    target_sources(arch PRIVATE "${_typed_firmware}" "${_default_dtb_c}")
+    set_source_files_properties(
+      "${_typed_firmware}" "${_default_dtb_c}"
+      TARGET_DIRECTORY arch
+      PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror")
+    if(_derived_check_files)
+      target_sources(arch PRIVATE ${_derived_check_files})
+      set_source_files_properties(
+        ${_derived_check_files}
+        TARGET_DIRECTORY arch
+        PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror")
+    endif()
   endif()
 
   # Force static-archive extraction of g_os_platform_boot_desc and

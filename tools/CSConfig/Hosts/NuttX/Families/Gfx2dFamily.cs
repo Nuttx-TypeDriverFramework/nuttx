@@ -43,8 +43,6 @@ public sealed class Gfx2dFamily : IFamilyPackage
 
     public string CFamilyEnumMacro => "OS_FAMILY_GFX2D";
 
-    public string? FingerprintCapTag => "gfx2d_cap";
-
     public bool IsSessionParked => true;
 
     public string? ResetFunction => "os_gfx2d_family_reset";

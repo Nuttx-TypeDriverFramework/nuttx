@@ -198,8 +198,6 @@ public sealed class DisplayFamily : IFamilyPackage
 
     public string CFamilyEnumMacro => "OS_FAMILY_DISPLAY";
 
-    public string? FingerprintCapTag => "display_cap";
-
     public bool IsSessionParked => true;
 
     public string? ResetFunction => "os_display_family_reset";

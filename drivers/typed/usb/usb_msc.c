@@ -3514,8 +3514,7 @@ static bool validate_msc_config(const os_usb_msc_family_config_t *cfg)
   return true;
 }
 
-static os_result usb_msc_probe(const os_device_desc *dev,
-                               const os_usb_msc_hw_config *hw_cfg)
+static os_result usb_msc_probe(const os_device_desc *dev)
 {
   const os_usb_msc_family_config_t *cfg;
   os_usb_dev_port *parent;
@@ -3524,8 +3523,6 @@ static os_result usb_msc_probe(const os_device_desc *dev,
   usb_msc_sync_priv *priv;
   os_result res;
   irqstate_t flags;
-
-  (void)hw_cfg;
 
   if (dev == NULL || dev->family != OS_FAMILY_USB_MSC ||
       dev->parent == NULL || dev->family_config == NULL ||
@@ -3658,7 +3655,7 @@ static os_result usb_msc_probe(const os_device_desc *dev,
   return OS_RESULT_OK;
 }
 
-OS_DRIVER(os_usb_msc_driver, os_usb_msc_hw_config, usb_msc_probe);
+OS_DRIVER_NO_CONFIG(os_usb_msc_driver, usb_msc_probe);
 
 void os_usb_msc_family_reset(void)
 {

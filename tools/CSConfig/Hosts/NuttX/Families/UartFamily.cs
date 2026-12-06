@@ -115,8 +115,6 @@ public sealed class UartFamily : IFamilyPackage
 
     public string CFamilyEnumMacro => "OS_FAMILY_UART";
 
-    public string? FingerprintCapTag => null;
-
     public bool IsSessionParked => true;
 
     public bool SupportsConsole => true;
@@ -399,7 +397,7 @@ public sealed class UartFamily : IFamilyPackage
                 CFamilyEnumMacro: CFamilyEnumMacro));
         }
 
-        EmitterHelpers.AppendMergedNamedDomainPools(
+        StorageLayoutBuilder.AppendMergedNamedDomainPools(
             pools,
             deviceList,
             IsUartFamily,

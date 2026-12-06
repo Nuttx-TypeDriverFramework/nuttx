@@ -25,7 +25,7 @@ public static class NuttXDtbEmitter
         var dtb = platform.Firmware.Dtb;
         string sourceFile = (platform as NuttXPlatform)?.SourceFile ?? platform.Source?.File ?? platform.BoardName;
         if (platform is not NuttXPlatform { IsValidated: true })
-            EmitterHelpers.ValidateDtbPartition(platform.Chip, dtb, sourceFile);
+            FlashLayoutValidator.ValidateDtbPartition(platform.Chip, dtb, sourceFile);
 
         if ((ulong)dtbBytes.Length > dtb.Size)
         {

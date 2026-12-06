@@ -158,7 +158,7 @@ static void TestArchNeutralChipContracts()
     Assert(defaultChip.AddressBits == 32, "Default IChip.AddressBits must be 32.");
     Assert(defaultChip.SocCompileDefinitions.Count == 0, "Default IChip.SocCompileDefinitions must be empty.");
     Assert(defaultChip.LinkerEntrySymbol is null, "Default IChip.LinkerEntrySymbol must be null.");
-    Assert(defaultChip.LinkerFlashEndSymbol == "_eronly", "Default IChip.LinkerFlashEndSymbol must be _eronly.");
+    Assert(defaultChip.LinkerFlashEndSymbol is null, "Default IChip.LinkerFlashEndSymbol must be null.");
 
     IChip rv32Chip = new SyntheticRiscv32ContractChip();
     Assert(rv32Chip.Architecture == "risc-v" &&
@@ -372,6 +372,18 @@ static void TestDtbWriterAndFdtDecoderRoundTrip()
     _ = FdtDecoder.DecodeToJson(dtb);
     byte[] paddedDtb = dtb.Concat(new byte[4]).ToArray();
     AssertThrows<InvalidDataException>(() => FdtDecoder.DecodeToJson(paddedDtb), "FDT with trailing bytes must be rejected by DecodeToJson.");
+
+    // 4-byte totalsize alignment across string-table lengths producing mod 4 = 0, 1, 2, 3
+    for (int extra = 0; extra < 4; extra++)
+    {
+        var alignedWriter = new DtbWriter();
+        alignedWriter.BeginNode(string.Empty);
+        alignedWriter.Property("p" + new string('x', extra), Encoding.UTF8.GetBytes("v\0"));
+        alignedWriter.EndNode();
+        byte[] alignedDtb = alignedWriter.Finish();
+        Assert(alignedDtb.Length % 4 == 0, $"DtbWriter.Finish() totalsize must be 4-byte aligned (extra={extra}, len={alignedDtb.Length}).");
+        _ = FdtDecoder.DecodeRawFdtToJson(alignedDtb);
+    }
 }
 
 static void TestPlatformDtbWriterAndDecoder()
@@ -464,6 +476,29 @@ static void TestPlatformDtbWriterAndDecoder()
     var orphan = new TopologyDeviceNode("orphan", InitLevel.Bus, parent: busParent, provider: clkProvider);
     var missingParentPlatform = new StubPlatform("missing-p", new StubChip(), new StubClockPlan(), [orphan], [clkProvider], Aliases.Empty, new Chosen());
     AssertThrows<InvalidDataException>(() => PlatformDtbWriter.Write(missingParentPlatform, fingerprint), "Missing parent must throw OSCFG_TOPOLOGY.");
+
+    // Deterministic /memory-windows sort: (CpuBase, DmaBase, Size, Name)
+    var unsortedWindows = new MemoryWindow[]
+    {
+        new("WIN_Z", 0x30000000UL, 0x30000000UL, 0x10000UL, 0x1UL, MemoryAccess.ReadWrite, CachePolicy.None, 0u),
+        new("WIN_B", 0x20000000UL, 0x20000000UL, 0x20000UL, 0x1UL, MemoryAccess.ReadWrite, CachePolicy.None, 0u),
+        new("WIN_A", 0x20000000UL, 0x20000000UL, 0x20000UL, 0x1UL, MemoryAccess.ReadWrite, CachePolicy.None, 0u),
+        new("WIN_SMALL", 0x20000000UL, 0x20000000UL, 0x10000UL, 0x1UL, MemoryAccess.ReadWrite, CachePolicy.None, 0u),
+        new("WIN_DMA0", 0x20000000UL, 0x10000000UL, 0x20000UL, 0x1UL, MemoryAccess.ReadWrite, CachePolicy.None, 0u),
+    };
+    var sortedWinPlatform = new StubPlatform(
+        "sorted-win-board", new StubChip(), new StubClockPlan(),
+        [busParent], [clkProvider], [Alias.Bind("log", "z_bus")], new Chosen { Console = "z_bus" },
+        memoryWindows: unsortedWindows);
+    byte[] sortedWinDtb = PlatformDtbWriter.Write(sortedWinPlatform, fingerprint);
+    Assert(sortedWinDtb.Length % 4 == 0, "PlatformDtbWriter output must be 4-byte aligned.");
+    using var sortedWinDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(sortedWinDtb));
+    var winNodes = sortedWinDoc.RootElement.GetProperty("root").GetProperty("nodes")
+        .GetProperty("memory-windows").GetProperty("nodes").EnumerateObject()
+        .Select(p => p.Value.GetProperty("properties").GetProperty("name").GetProperty("value").GetString())
+        .ToArray();
+    Assert(winNodes.SequenceEqual(["WIN_DMA0", "WIN_SMALL", "WIN_A", "WIN_B", "WIN_Z"]),
+        $"Expected /memory-windows sorted by (CpuBase, DmaBase, Size, Name), got [{string.Join(", ", winNodes)}].");
 }
 
 static void AssertThrows<TException>(Action action, string message) where TException : Exception
@@ -986,7 +1021,8 @@ sealed class StubPlatform(
     IReadOnlyList<IDeviceNode> devices,
     IReadOnlyList<IProviderNode> providers,
     Aliases aliases,
-    Chosen chosen) : IPlatform
+    Chosen chosen,
+    IReadOnlyList<MemoryWindow>? memoryWindows = null) : IPlatform
 {
     public string BoardName => boardName;
     public bool IsDerived => false;
@@ -995,7 +1031,7 @@ sealed class StubPlatform(
     public FirmwareDecl Firmware { get; } = new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
     public IReadOnlyList<IDeviceNode> Devices => devices;
     public IReadOnlyList<IProviderNode> Providers => providers;
-    public IReadOnlyList<MemoryWindow> MemoryWindows => chip.MemoryWindows;
+    public IReadOnlyList<MemoryWindow> MemoryWindows => memoryWindows ?? chip.MemoryWindows;
     public Aliases Aliases => aliases;
     public Chosen Chosen => chosen;
     public IReadOnlyList<DriverRef> IncludedDrivers => devices.Select(d => d.Driver).Distinct().ToArray();

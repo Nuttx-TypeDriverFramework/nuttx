@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
+using CSConfig.Codegen;
 using CSConfig.Hardware;
 using CSConfig.NuttX.Families;
 
@@ -8,7 +9,7 @@ namespace CSConfig.NuttX;
 
 public static class FirmwareFingerprintEmitter
 {
-    private const string DomainTag = "CSConfig.NuttX.FirmwareFingerprint.v1";
+    private const string DomainTag = "CSConfig.NuttX.FirmwareFingerprint.v2";
     private static readonly IReadOnlyDictionary<string, uint> EmptyCapacity =
         new Dictionary<string, uint>(StringComparer.Ordinal);
 
@@ -23,6 +24,28 @@ public static class FirmwareFingerprintEmitter
             profile.ExtraFirmwareSymbols);
     }
 
+    internal static byte[] ComputeBytes(FirmwareEmitContext ctx)
+    {
+        ArgumentNullException.ThrowIfNull(ctx);
+        return ComputeBytesCore(
+            ctx.Main,
+            ctx.Profile.FamilyCapacities,
+            ctx.Profile.DriverCapacities,
+            ctx.Profile.RequiresDma,
+            ctx.Profile.ExtraFirmwareSymbols,
+            ctx.OrderedMemoryWindows,
+            ctx.SortedProviders,
+            ctx.ProviderSchemas,
+            ctx.SortedDrivers,
+            ctx.DriverSchemas,
+            ctx.FamilySchemas,
+            ctx.DeviceCapacity,
+            ctx.ResourceCapacity,
+            ctx.ConfigArenaBytes,
+            ctx.StorageLayout,
+            ctx.Aliases);
+    }
+
     internal static byte[] ComputeBytes(
         IPlatform mainPlatform,
         IReadOnlyDictionary<string, IReadOnlyDictionary<string, uint>> familyCapacities,
@@ -34,6 +57,71 @@ public static class FirmwareFingerprintEmitter
         ArgumentNullException.ThrowIfNull(familyCapacities);
         ArgumentNullException.ThrowIfNull(driverCapacities);
 
+        IReadOnlyDictionary<string, uint> GetCap(FamilyRef fam) =>
+            familyCapacities.TryGetValue(fam.Name, out var c) ? c : EmptyCapacity;
+
+        var providerSchemas = SchemaExtractor.BuildFirmwareProviderSchemas(mainPlatform);
+        var driverSchemas = SchemaExtractor.BuildFirmwareDriverSchemas(mainPlatform);
+        var familySchemas = SchemaExtractor.BuildFirmwareFamilySchemas(mainPlatform);
+        uint deviceCapacity = ArenaBudgetEstimator.ComputeFirmwareDeviceCapacity(mainPlatform, GetCap);
+        uint resourceCapacity = ArenaBudgetEstimator.ComputeFirmwareResourceCapacity(mainPlatform, deviceCapacity);
+        uint configArenaBytes = ArenaBudgetEstimator.ComputeFirmwareConfigArenaBytes(
+            mainPlatform, deviceCapacity, resourceCapacity, GetCap,
+            driverSchemas, familySchemas, providerSchemas);
+        var storageLayout = StorageLayoutBuilder.BuildFirmwareStorageLayout(mainPlatform, GetCap);
+        var aliases = AliasCollector.CollectFirmwareAliases(mainPlatform);
+
+        var sortedWindows = mainPlatform.MemoryWindows
+            .OrderBy(w => w.CpuBase)
+            .ThenBy(w => w.DmaBase)
+            .ThenBy(w => w.Size)
+            .ThenBy(w => w.Name, StringComparer.Ordinal)
+            .ToArray();
+        var sortedProviders = mainPlatform.Providers
+            .OrderBy(p => p.Symbol, StringComparer.Ordinal)
+            .ToArray();
+        var sortedDrivers = mainPlatform.IncludedDrivers
+            .OrderBy(d => d.Compatible, StringComparer.Ordinal)
+            .ThenBy(d => d.Symbol, StringComparer.Ordinal)
+            .ToArray();
+
+        return ComputeBytesCore(
+            mainPlatform,
+            familyCapacities,
+            driverCapacities,
+            requiresDma,
+            extraFirmwareSymbols,
+            sortedWindows,
+            sortedProviders,
+            providerSchemas,
+            sortedDrivers,
+            driverSchemas,
+            familySchemas,
+            deviceCapacity,
+            resourceCapacity,
+            configArenaBytes,
+            storageLayout,
+            aliases);
+    }
+
+    private static byte[] ComputeBytesCore(
+        IPlatform mainPlatform,
+        IReadOnlyDictionary<string, IReadOnlyDictionary<string, uint>> familyCapacities,
+        IReadOnlyDictionary<string, uint> driverCapacities,
+        bool requiresDma,
+        IReadOnlyList<string>? extraFirmwareSymbols,
+        IReadOnlyList<MemoryWindow> sortedWindows,
+        IReadOnlyList<IProviderNode> sortedProviders,
+        IReadOnlyDictionary<string, StructSchema?> providerSchemas,
+        IReadOnlyList<DriverRef> sortedDrivers,
+        IReadOnlyDictionary<DriverRef, StructSchema?> driverSchemas,
+        IReadOnlyDictionary<FamilyRef, StructSchema?> familySchemas,
+        uint deviceCapacity,
+        uint resourceCapacity,
+        uint configArenaBytes,
+        FirmwareStorageLayout storageLayout,
+        IReadOnlyList<FirmwareAliasSpec> aliases)
+    {
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
         void AppendStr(string value)
@@ -170,15 +258,7 @@ public static class FirmwareFingerprintEmitter
             AppendStr(v);
         }
 
-        // [EXP-06] Hash mainPlatform.MemoryWindows (including MainBoard.ExternalMemoryWindows)
-        // rather than chip.MemoryWindows alone; remains 100% invariant to DerivedBoards (I39).
-        var sortedWindows = mainPlatform.MemoryWindows
-            .OrderBy(w => w.CpuBase)
-            .ThenBy(w => w.DmaBase)
-            .ThenBy(w => w.Size)
-            .ThenBy(w => w.Name, StringComparer.Ordinal)
-            .ToArray();
-        AppendU32(checked((uint)sortedWindows.Length));
+        AppendU32(checked((uint)sortedWindows.Count));
         foreach (var w in sortedWindows)
         {
             AppendStr(w.Name);
@@ -193,19 +273,15 @@ public static class FirmwareFingerprintEmitter
 
         var sortedManualHeapWindows = mainPlatform.Firmware.ManualHeapWindows
             .Select(w => w.Trim())
+            .Distinct(StringComparer.Ordinal)
             .OrderBy(w => w, StringComparer.Ordinal)
             .ToArray();
-        AppendStr("manual_heap_windows_v1");
         AppendU32(checked((uint)sortedManualHeapWindows.Length));
         foreach (var wName in sortedManualHeapWindows)
             AppendStr(wName);
 
         // 3. Providers & extracted config schema.
-        var providerSchemas = EmitterHelpers.BuildFirmwareProviderSchemas(mainPlatform);
-        var sortedProviders = mainPlatform.Providers
-            .OrderBy(p => p.Symbol, StringComparer.Ordinal)
-            .ToArray();
-        AppendU32(checked((uint)sortedProviders.Length));
+        AppendU32(checked((uint)sortedProviders.Count));
         foreach (var p in sortedProviders)
         {
             AppendStr(p.Symbol);
@@ -216,12 +292,7 @@ public static class FirmwareFingerprintEmitter
         }
 
         // 4. Included drivers & extracted HW/family schemas.
-        var driverSchemas = EmitterHelpers.BuildFirmwareDriverSchemas(mainPlatform);
-        var sortedDrivers = mainPlatform.IncludedDrivers
-            .OrderBy(d => d.Compatible, StringComparer.Ordinal)
-            .ThenBy(d => d.Symbol, StringComparer.Ordinal)
-            .ToArray();
-        AppendU32(checked((uint)sortedDrivers.Length));
+        AppendU32(checked((uint)sortedDrivers.Count));
         foreach (var drv in sortedDrivers)
         {
             AppendStr(drv.Compatible);
@@ -235,16 +306,15 @@ public static class FirmwareFingerprintEmitter
             AppendBool(drv.SupportsPoll);
             AppendBool(drv.SupportsIrq);
             AppendBool(drv.SupportsDma);
+            AppendBool(drv.PrivStateType is not null);
             if (drv.PrivStateType is { } privType)
             {
-                AppendStr("priv_state_v1");
                 AppendStr(privType.Name);
                 AppendStr(privType.Header);
             }
             AppendSchema(driverSchemas[drv]);
         }
 
-        var familySchemas = EmitterHelpers.BuildFirmwareFamilySchemas(mainPlatform);
         var sortedFamilies = mainPlatform.IncludedFamilies
             .OrderBy(f => f.Name, StringComparer.Ordinal)
             .ToArray();
@@ -260,60 +330,42 @@ public static class FirmwareFingerprintEmitter
 
         // 5. Effective firmware capacities & DMA requirement.
         AppendBool(requiresDma);
-        foreach (var pkg in NuttXFamilyRegistry.All)
+        var sortedPackages = NuttXFamilyRegistry.All
+            .OrderBy(p => p.Family.Name, StringComparer.Ordinal)
+            .ToArray();
+        AppendU32(checked((uint)sortedPackages.Length));
+        foreach (var pkg in sortedPackages)
         {
+            AppendStr(pkg.Family.Name);
             var cap = familyCapacities.TryGetValue(pkg.Family.Name, out var foundCap)
                 ? foundCap
                 : EmptyCapacity;
-
-            if (pkg.FingerprintCapTag is null)
+            var sortedCap = cap.OrderBy(kv => kv.Key, StringComparer.Ordinal).ToArray();
+            AppendU32(checked((uint)sortedCap.Length));
+            foreach (var (k, v) in sortedCap)
             {
-                var sortedCap = cap.OrderBy(kv => kv.Key, StringComparer.Ordinal).ToArray();
-                AppendU32(checked((uint)sortedCap.Length));
-                foreach (var (k, v) in sortedCap)
-                {
-                    AppendStr(k);
-                    AppendU32(v);
-                }
-            }
-            else if (cap.Values.Any(v => v > 0u))
-            {
-                AppendStr(pkg.FingerprintCapTag);
-                foreach (var (k, v) in cap.OrderBy(kv => kv.Key, StringComparer.Ordinal))
-                {
-                    AppendStr(k);
-                    AppendU32(v);
-                }
+                AppendStr(k);
+                AppendU32(v);
             }
         }
 
-        if (extraFirmwareSymbols is { Count: > 0 })
-        {
-            AppendStr("extra_cfg_syms");
-            AppendU32(checked((uint)extraFirmwareSymbols.Count));
-            foreach (var sym in extraFirmwareSymbols)
-                AppendStr(sym);
-        }
+        var sortedExtraSymbols = (extraFirmwareSymbols ?? [])
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(s => s, StringComparer.Ordinal)
+            .ToArray();
+        AppendU32(checked((uint)sortedExtraSymbols.Length));
+        foreach (var sym in sortedExtraSymbols)
+            AppendStr(sym);
 
-        // [EXP-06] Hash compiled firmware static pool budgets & GlobalStoragePools
-        // (computed strictly from MainPlatform + MainBoard.Firmware capacities per I39).
-        IReadOnlyDictionary<string, uint> GetCap(FamilyRef fam) =>
-            familyCapacities.TryGetValue(fam.Name, out var c) ? c : EmptyCapacity;
-
-        uint deviceCapacity = EmitterHelpers.ComputeFirmwareDeviceCapacity(mainPlatform, GetCap);
-        uint resourceCapacity = EmitterHelpers.ComputeFirmwareResourceCapacity(mainPlatform, deviceCapacity);
-        uint configArenaBytes = EmitterHelpers.ComputeFirmwareConfigArenaBytes(
-            mainPlatform, deviceCapacity, resourceCapacity, GetCap);
-        AppendStr("fw_pools_v1");
+        // Static pool budgets & global storage pools.
         AppendU32(deviceCapacity);
         AppendU32(resourceCapacity);
         AppendU32(configArenaBytes);
 
-        var storageLayout = EmitterHelpers.BuildFirmwareStorageLayout(mainPlatform, GetCap);
         AppendU32(checked((uint)storageLayout.GlobalStoragePools.Count));
         foreach (var pool in storageLayout.GlobalStoragePools)
         {
-            ulong masterMask = EmitterHelpers.ResolvePoolMasterMask(chip, mainPlatform.MemoryWindows, pool.MemoryDomain);
+            ulong masterMask = StorageLayoutBuilder.ResolvePoolMasterMask(chip, mainPlatform.MemoryWindows, pool.MemoryDomain);
             AppendStr(pool.Symbol);
             AppendStr(pool.MemoryDomain?.Trim() ?? string.Empty);
             AppendU32(pool.Count);
@@ -355,54 +407,42 @@ public static class FirmwareFingerprintEmitter
                 AppendU32((uint)m);
         }
 
-        if (mainPlatform.Firmware.DriverCapacity.Count > 0)
+        var sortedDriverCaps = mainPlatform.Firmware.DriverCapacity
+            .OrderBy(dc => dc.Driver.Symbol, StringComparer.Ordinal)
+            .ThenBy(dc => dc.Driver.Compatible, StringComparer.Ordinal)
+            .ToArray();
+        AppendU32(checked((uint)sortedDriverCaps.Length));
+        foreach (var dc in sortedDriverCaps)
         {
-            var sortedDriverCaps = mainPlatform.Firmware.DriverCapacity
-                .OrderBy(dc => dc.Driver.Symbol, StringComparer.Ordinal)
-                .ThenBy(dc => dc.Driver.Compatible, StringComparer.Ordinal)
-                .ToArray();
-            AppendStr("driver_capacity_v1");
-            AppendU32(checked((uint)sortedDriverCaps.Length));
-            foreach (var dc in sortedDriverCaps)
-            {
-                AppendStr(dc.Driver.Symbol);
-                AppendStr(dc.Driver.Compatible);
-                AppendU32(checked((uint)Math.Max(0, dc.MaxDevices)));
-            }
+            AppendStr(dc.Driver.Symbol);
+            AppendStr(dc.Driver.Compatible);
+            AppendU32(checked((uint)Math.Max(0, dc.MaxDevices)));
         }
 
-        // Effective priv_pool_cap for every included driver with PrivStateType != null
-        // (derived strictly from MainPlatform + MainBoard.Firmware per Gate 1 / I39).
         var privDrivers = mainPlatform.IncludedDrivers
             .Where(d => d.PrivStateType is not null)
             .OrderBy(d => d.Symbol, StringComparer.Ordinal)
             .ThenBy(d => d.Compatible, StringComparer.Ordinal)
             .ToArray();
-        if (privDrivers.Length > 0)
+        AppendU32(checked((uint)privDrivers.Length));
+        foreach (var drv in privDrivers)
         {
-            AppendStr("driver_priv_caps_v1");
-            AppendU32(checked((uint)privDrivers.Length));
-            foreach (var drv in privDrivers)
-            {
-                uint privCap = driverCapacities.TryGetValue(drv.Symbol, out uint cap) ? cap : 0u;
-                AppendStr(drv.Symbol);
-                AppendU32(privCap);
-            }
+            uint privCap = driverCapacities.TryGetValue(drv.Symbol, out uint cap) ? cap : 0u;
+            AppendStr(drv.Symbol);
+            AppendU32(privCap);
         }
 
-        // 6. Firmware alias contract (alias name, family name, optional flag; zero target device name coupling).
-        var aliases = EmitterHelpers.CollectFirmwareAliases(mainPlatform);
+        // 6. Firmware alias contract (zero target device name coupling).
         AppendU32(checked((uint)aliases.Count));
         foreach (var a in aliases)
         {
             AppendStr(a.AliasName);
             AppendStr(a.Family.Name);
             AppendBool(a.Optional);
-            if (!string.IsNullOrEmpty(a.Compatible))
-            {
-                AppendStr("alias_compat_v1");
-                AppendStr(a.Compatible);
-            }
+            bool hasCompat = !string.IsNullOrEmpty(a.Compatible);
+            AppendBool(hasCompat);
+            if (hasCompat)
+                AppendStr(a.Compatible!);
         }
 
         // 7. DTB partition contract.
@@ -418,35 +458,39 @@ public static class FirmwareFingerprintEmitter
     public static string EmitHeader(HardwareProfile profile)
     {
         ArgumentNullException.ThrowIfNull(profile);
-        byte[] bytes = ComputeBytes(profile);
-        string hex = Convert.ToHexStringLower(bytes);
+        return EmitHeader(ComputeBytes(profile));
+    }
 
-        var sb = new StringBuilder();
-        sb.Append("/* Generated by CSConfig. Do not edit. */\n");
-        sb.Append("#ifndef __GENERATED_TYPED_FIRMWARE_FINGERPRINT_H\n");
-        sb.Append("#define __GENERATED_TYPED_FIRMWARE_FINGERPRINT_H\n\n");
-        sb.Append("#include <stdint.h>\n\n");
-        sb.Append("#ifndef OS_DTB_FORMAT_VERSION\n");
-        sb.Append($"#  define OS_DTB_FORMAT_VERSION {PlatformDtbWriter.FormatVersion}u\n");
-        sb.Append("#endif\n");
-        sb.Append($"#define OS_FIRMWARE_FINGERPRINT_BYTES {PlatformDtbWriter.FingerprintSize}u\n");
-        sb.Append($"#define OS_FIRMWARE_FINGERPRINT_HEX \"{hex}\"\n");
-        sb.Append("#define OS_FIRMWARE_FINGERPRINT_INIT \\\n");
-        sb.Append("  { \\\n");
-        for (int i = 0; i < bytes.Length; i += 8)
+    public static string EmitHeader(ReadOnlySpan<byte> fingerprint)
+    {
+        if (fingerprint.Length != PlatformDtbWriter.FingerprintSize)
         {
-            sb.Append("    ");
-            int end = Math.Min(bytes.Length, i + 8);
-            for (int j = i; j < end; j++)
-            {
-                sb.Append($"0x{bytes[j]:x2}u");
-                if (j + 1 < bytes.Length)
-                    sb.Append(", ");
-            }
-            sb.Append(" \\\n");
+            throw new ArgumentException(
+                $"Fingerprint must be {PlatformDtbWriter.FingerprintSize} bytes.",
+                nameof(fingerprint));
         }
-        sb.Append("  }\n\n");
-        sb.Append("#endif /* __GENERATED_TYPED_FIRMWARE_FINGERPRINT_H */\n");
-        return sb.ToString();
+
+        string hex = Convert.ToHexStringLower(fingerprint);
+        var w = new CSourceWriter();
+        w.Line("/* Generated by CSConfig. Do not edit. */");
+        w.Line("#ifndef GENERATED_TYPED_FIRMWARE_FINGERPRINT_H");
+        w.Line("#define GENERATED_TYPED_FIRMWARE_FINGERPRINT_H");
+        w.Line();
+        w.Line("#ifndef OS_DTB_FORMAT_VERSION");
+        w.Line($"#  define OS_DTB_FORMAT_VERSION {PlatformDtbWriter.FormatVersion}u");
+        w.Line("#endif");
+        w.Line($"#define OS_FIRMWARE_FINGERPRINT_BYTES {PlatformDtbWriter.FingerprintSize}u");
+        w.Line($"#define OS_FIRMWARE_FINGERPRINT_HEX \"{hex}\"");
+        w.Line("#define OS_FIRMWARE_FINGERPRINT_INIT \\");
+        w.Line("  { \\");
+        w.PushIndent();
+        w.PushIndent();
+        w.AppendHexBytes(fingerprint, bytesPerLine: 8, lineSuffix: " \\");
+        w.PopIndent();
+        w.PopIndent();
+        w.Line("  }");
+        w.Line();
+        w.Line("#endif /* GENERATED_TYPED_FIRMWARE_FINGERPRINT_H */");
+        return w.ToString();
     }
 }

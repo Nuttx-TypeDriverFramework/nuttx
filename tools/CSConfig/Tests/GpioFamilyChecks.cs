@@ -236,7 +236,7 @@ var h723 = STM32H723ZGT6.Chip;
 
     var fpMain = FirmwareFingerprintEmitter.ComputeBytes(profileOk);
     var dtbMain = PlatformDtbWriter.Write(profileOk.MainPlatform, fpMain);
-    var fwC = TypedFirmwareEmitter.Emit(profileOk, dtbMain, fpMain);
+    var fwC = TypedFirmwareEmitter.Emit(profileOk, (uint)dtbMain.Length);
     Check(fwC.Contains("g_os_gpio_devs[2u]", StringComparison.Ordinal) &&
           fwC.Contains("stm32h7_gpio_driver", StringComparison.Ordinal),
         "AlsoSupport(Gpio.Support(maxDevices: 2)) must allocate g_os_gpio_devs[2u] and include stm32h7_gpio_driver.");

@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using CSConfig.Hardware;
 
@@ -18,12 +19,16 @@ public static class OnChipHeapSpecEmitter
         ulong krnCpuBase = 0UL;
         ulong krnSize = 0UL;
         if (chip.Identity.TryGetValue("ram_base", out string? ramBaseText))
-            EmitterHelpers.TryParseUInt64(ramBaseText, out krnCpuBase);
+            FlashLayoutValidator.TryParseUInt64(ramBaseText, out krnCpuBase);
         if (chip.Identity.TryGetValue("ram_bytes", out string? ramBytesText))
-            EmitterHelpers.TryParseUInt64(ramBytesText, out krnSize);
+            FlashLayoutValidator.TryParseUInt64(ramBytesText, out krnSize);
 
         using var ms = new MemoryStream();
-        using (var writer = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = true }))
+        using (var writer = new Utf8JsonWriter(ms, new JsonWriterOptions
+        {
+            Indented = true,
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        }))
         {
             writer.WriteStartObject();
             writer.WriteNumber("version", SpecVersion);

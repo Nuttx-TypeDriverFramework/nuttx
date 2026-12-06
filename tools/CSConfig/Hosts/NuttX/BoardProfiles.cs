@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Globalization;
 using System.Numerics;
 using System.Reflection;
@@ -84,7 +85,7 @@ internal sealed class NuttXPlatform : IPlatform
         }
         catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
         {
-            EmitterHelpers.NormalizeDiagnosticException(ex, new SourceRef(effectiveSourceFile, nameof(BoardDefinition.Name)), sourceRootDirectory, ctx);
+            DiagnosticFormatter.NormalizeDiagnosticException(ex, new SourceRef(effectiveSourceFile, nameof(BoardDefinition.Name)), sourceRootDirectory, ctx);
             hasFatalError = true;
         }
 
@@ -121,7 +122,7 @@ internal sealed class NuttXPlatform : IPlatform
         }
         catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
         {
-            EmitterHelpers.NormalizeDiagnosticException(ex, chipSrc, sourceRootDirectory, ctx);
+            DiagnosticFormatter.NormalizeDiagnosticException(ex, chipSrc, sourceRootDirectory, ctx);
             hasFatalError = true;
         }
 
@@ -138,7 +139,7 @@ internal sealed class NuttXPlatform : IPlatform
         }
         catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
         {
-            EmitterHelpers.NormalizeDiagnosticException(ex, clockSrc, sourceRootDirectory, ctx);
+            DiagnosticFormatter.NormalizeDiagnosticException(ex, clockSrc, sourceRootDirectory, ctx);
             hasFatalError = true;
         }
 
@@ -228,7 +229,7 @@ internal sealed class NuttXPlatform : IPlatform
         }
         catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
         {
-            EmitterHelpers.NormalizeDiagnosticException(ex, firmwareSrc, sourceRootDirectory, ctx);
+            DiagnosticFormatter.NormalizeDiagnosticException(ex, firmwareSrc, sourceRootDirectory, ctx);
             hasFatalError = true;
         }
 
@@ -249,7 +250,7 @@ internal sealed class NuttXPlatform : IPlatform
         }
         catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
         {
-            EmitterHelpers.NormalizeDiagnosticException(ex, aliasesSrc, sourceRootDirectory, ctx);
+            DiagnosticFormatter.NormalizeDiagnosticException(ex, aliasesSrc, sourceRootDirectory, ctx);
             hasFatalError = true;
         }
 
@@ -276,7 +277,7 @@ internal sealed class NuttXPlatform : IPlatform
         }
         catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
         {
-            EmitterHelpers.NormalizeDiagnosticException(ex, chosenSrc, sourceRootDirectory, ctx);
+            DiagnosticFormatter.NormalizeDiagnosticException(ex, chosenSrc, sourceRootDirectory, ctx);
             hasFatalError = true;
         }
 
@@ -297,7 +298,7 @@ internal sealed class NuttXPlatform : IPlatform
         }
         catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
         {
-            EmitterHelpers.NormalizeDiagnosticException(ex, extMemSrc, sourceRootDirectory, ctx, "OSCFG_DMA_DOMAIN");
+            DiagnosticFormatter.NormalizeDiagnosticException(ex, extMemSrc, sourceRootDirectory, ctx, "OSCFG_DMA_DOMAIN");
             hasFatalError = true;
         }
 
@@ -319,7 +320,7 @@ internal sealed class NuttXPlatform : IPlatform
         }
         catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
         {
-            EmitterHelpers.NormalizeDiagnosticException(ex, devicesSrc, sourceRootDirectory, ctx);
+            DiagnosticFormatter.NormalizeDiagnosticException(ex, devicesSrc, sourceRootDirectory, ctx);
             hasFatalError = true;
         }
 
@@ -395,7 +396,7 @@ internal sealed class NuttXPlatform : IPlatform
                         if (!compileCtx.IsPolicyHandled(policy))
                         {
                             SourceRef polSrc = policy.Source is { File.Length: > 0 }
-                                ? EmitterHelpers.NormalizeSourceRef(policy.Source, sourceRootDirectory)
+                                ? DiagnosticFormatter.NormalizeSourceRef(policy.Source, sourceRootDirectory)
                                 : chosenSrc;
                             ctx.Error(polSrc, "OSCFG_TOPOLOGY",
                                 $"Unrecognized Chosen policy of type '{policy.GetType().Name}'.");
@@ -412,7 +413,7 @@ internal sealed class NuttXPlatform : IPlatform
                 foreach (var dev in devices)
                 {
                     SourceRef devErrSrc = dev.Source is not null
-                        ? EmitterHelpers.NormalizeSourceRef(dev.Source, sourceRootDirectory)
+                        ? DiagnosticFormatter.NormalizeSourceRef(dev.Source, sourceRootDirectory)
                         : devicesSrc;
                     string label = string.IsNullOrWhiteSpace(dev.Name) ? "<unnamed>" : dev.Name;
                     try
@@ -470,7 +471,7 @@ internal sealed class NuttXPlatform : IPlatform
                     }
                     catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException or TargetInvocationException or TypeInitializationException)
                     {
-                        EmitterHelpers.NormalizeDiagnosticException(ex, devErrSrc, sourceRootDirectory, ctx);
+                        DiagnosticFormatter.NormalizeDiagnosticException(ex, devErrSrc, sourceRootDirectory, ctx);
                         hasFatalError = true;
                     }
                 }
@@ -523,7 +524,7 @@ internal sealed class NuttXPlatform : IPlatform
         Chosen = chosen;
         MemoryWindows = BuildMergedMemoryWindows(chip, externalMemoryWindows, externalMemoryWindowErrors);
 
-        Devices = EmitterHelpers.OrderDevicesForDtb(rawDevices, out cyclicDevices).ToArray();
+        Devices = StorageLayoutBuilder.OrderDevicesForDtb(rawDevices, out cyclicDevices).ToArray();
 
         chipProvidersBySymbol = new Dictionary<string, IProviderNode>(StringComparer.Ordinal);
         foreach (var p in Chip.Providers)
@@ -565,7 +566,7 @@ internal sealed class NuttXPlatform : IPlatform
     }
 
     internal SourceRef NormalizeSource(SourceRef src) =>
-        EmitterHelpers.NormalizeSourceRef(src, sourceRootDirectory);
+        DiagnosticFormatter.NormalizeSourceRef(src, sourceRootDirectory);
 
     internal SourceRef NormalizeDeviceSource(IDeviceNode device) =>
         device.Source is null
@@ -639,12 +640,12 @@ internal sealed class NuttXPlatform : IPlatform
         }
         catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
         {
-            EmitterHelpers.NormalizeDiagnosticException(ex, clockSource, sourceRootDirectory, localCtx, "OSCFG_CLOCK_CONFLICT");
+            DiagnosticFormatter.NormalizeDiagnosticException(ex, clockSource, sourceRootDirectory, localCtx, "OSCFG_CLOCK_CONFLICT");
         }
 
         foreach (var fam in IncludedFamilies)
         {
-            if (!EmitterHelpers.IsSupportedFamilyName(fam.Name))
+            if (!AliasCollector.IsSupportedFamilyName(fam.Name))
             {
                 localCtx.Error(new SourceRef(SourceFile, nameof(BoardDefinition.Devices)), "OSCFG_TOPOLOGY",
                     $"Unsupported peripheral family '{fam.Name}'.");
@@ -657,7 +658,7 @@ internal sealed class NuttXPlatform : IPlatform
         foreach (var d in validationDevices)
         {
             SourceRef devSrc = NormalizeDeviceSource(d);
-            if (!CValueEmitter.IsValidIdentifier(d.Name))
+            if (!CValueValidation.IsValidIdentifier(d.Name))
             {
                 localCtx.Error(devSrc, "OSCFG_TOPOLOGY",
                     $"Device name '{d.Name}' must be a valid C identifier fragment.");
@@ -762,7 +763,7 @@ internal sealed class NuttXPlatform : IPlatform
             }
             catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
             {
-                EmitterHelpers.NormalizeDiagnosticException(ex, devSrc, sourceRootDirectory, localCtx);
+                DiagnosticFormatter.NormalizeDiagnosticException(ex, devSrc, sourceRootDirectory, localCtx);
             }
         }
 
@@ -784,14 +785,14 @@ internal sealed class NuttXPlatform : IPlatform
         }
         catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
         {
-            EmitterHelpers.NormalizeDiagnosticException(ex, boardSource, sourceRootDirectory, localCtx);
+            DiagnosticFormatter.NormalizeDiagnosticException(ex, boardSource, sourceRootDirectory, localCtx);
         }
 
         foreach (var diag in localCtx.Diagnostics)
         {
             SourceRef normSrc = NormalizeSource(diag.Source);
-            string cleanDesc = EmitterHelpers.StripOscfgPrefix(diag.Description);
-            string cat = EmitterHelpers.NormalizeDiagnosticCategory(diag.Category);
+            string cleanDesc = DiagnosticFormatter.StripOscfgPrefix(diag.Description);
+            string cat = DiagnosticFormatter.NormalizeDiagnosticCategory(diag.Category);
             if (diag.Severity == DiagnosticSeverity.Error)
                 ctx.Error(normSrc, cat, cleanDesc);
             else
@@ -839,15 +840,15 @@ internal sealed class NuttXPlatform : IPlatform
                 continue;
             }
 
-            if (!EmitterHelpers.IsValidAliasName(alias))
+            if (!AliasCollector.IsValidAliasName(alias))
             {
                 ctx.Error(entrySrc, "OSCFG_TOPOLOGY",
                     $"Alias name '{alias}' must be non-empty printable ASCII without whitespace or '/'.");
             }
             else
             {
-                string snake = EmitterHelpers.ToSnakeIdentifier(alias);
-                if (!CValueEmitter.IsValidIdentifier(snake))
+                string snake = AliasCollector.ToSnakeIdentifier(alias);
+                if (!CValueValidation.IsValidIdentifier(snake))
                 {
                     ctx.Error(entrySrc, "OSCFG_TOPOLOGY",
                         $"Alias '{alias}' produces invalid C identifier '{snake}'.");
@@ -897,7 +898,7 @@ internal sealed class NuttXPlatform : IPlatform
             {
                 Source = NormalizeSource(Firmware.Dtb.Source ?? new SourceRef(SourceFile, nameof(FirmwareDecl.Dtb)))
             };
-            EmitterHelpers.ValidateDtbPartition(Chip, normalizedPartition, SourceFile, ctx);
+            FlashLayoutValidator.ValidateDtbPartition(Chip, normalizedPartition, SourceFile, ctx);
 
             var usedSet = new HashSet<DriverRef>(usedDrivers);
             foreach (var sup in Firmware.AlsoSupport)
@@ -953,7 +954,7 @@ internal sealed class NuttXPlatform : IPlatform
                     ctx.Error(optSrc, "OSCFG_TOPOLOGY", "Optional alias name must not be empty.");
                     continue;
                 }
-                if (!EmitterHelpers.IsValidAliasName(optAlias))
+                if (!AliasCollector.IsValidAliasName(optAlias))
                 {
                     ctx.Error(optSrc, "OSCFG_TOPOLOGY",
                         $"Optional alias name '{optAlias}' must be non-empty printable ASCII without whitespace or '/'.");
@@ -968,7 +969,7 @@ internal sealed class NuttXPlatform : IPlatform
                     ctx.Error(optSrc, "OSCFG_ALIAS",
                         $"Optional alias '{optAlias}' cannot bind to family '{NoneFamily.Ref.Name}' (OS_FAMILY_NONE, SupportsAlias=false).");
                 }
-                else if (!EmitterHelpers.IsSupportedFamilyName(optFamily.Name))
+                else if (!AliasCollector.IsSupportedFamilyName(optFamily.Name))
                 {
                     ctx.Error(optSrc, "OSCFG_TOPOLOGY",
                         $"Optional alias '{optAlias}' references unsupported family '{optFamily.Name}'.");
@@ -982,8 +983,8 @@ internal sealed class NuttXPlatform : IPlatform
                     ctx.Error(optSrc, "OSCFG_TOPOLOGY",
                         $"Alias '{optAlias}' is already bound on main board; use Alias.Optional(\"{optAlias}\", \"{mainAliasEntry.Target}\") in Aliases instead of repeating it in Firmware.OptionalAliases.");
                 }
-                string optSnake = EmitterHelpers.ToSnakeIdentifier(optAlias);
-                if (!CValueEmitter.IsValidIdentifier(optSnake))
+                string optSnake = AliasCollector.ToSnakeIdentifier(optAlias);
+                if (!CValueValidation.IsValidIdentifier(optSnake))
                 {
                     ctx.Error(optSrc, "OSCFG_TOPOLOGY",
                         $"Optional alias '{optAlias}' produces invalid C identifier '{optSnake}'.");
@@ -1056,7 +1057,7 @@ internal sealed class NuttXPlatform : IPlatform
         if (budgets.Count == 0)
             return;
 
-        MemoryWindow? defaultRamWindow = EmitterHelpers.ResolveDefaultRamWindow(Chip, Chip.MemoryWindows);
+        MemoryWindow? defaultRamWindow = StorageLayoutBuilder.ResolveDefaultRamWindow(Chip, Chip.MemoryWindows);
         var manualWindowNames = new HashSet<string>(
             Firmware.ManualHeapWindows
                 .Where(static s => !string.IsNullOrWhiteSpace(s))
@@ -1282,7 +1283,6 @@ public sealed class HardwareProfile
     public IReadOnlyDictionary<string, uint> DriverCapacities { get; }
     public string BoardId { get; }
     public string? LinkerScript { get; }
-    public string? BoardHeaderFile { get; }
     public SelectedProject? Project { get; }
     public IReadOnlyDictionary<string, NuttXConfigSymbol> ConfigSymbols { get; }
     public IReadOnlyList<ConfigRequirement> ConfigRequirements { get; }
@@ -1302,7 +1302,7 @@ public sealed class HardwareProfile
     public string CpuFlags => IdentityValue("cpu_flags");
     public IReadOnlyList<string> SocCompileDefinitions => MainPlatform.Chip.SocCompileDefinitions;
     public string? LinkerEntrySymbol => MainPlatform.Chip.LinkerEntrySymbol;
-    public string LinkerFlashEndSymbol => MainPlatform.Chip.LinkerFlashEndSymbol;
+    public string? LinkerFlashEndSymbol => MainPlatform.Chip.LinkerFlashEndSymbol;
     public uint FlashBytes => uint.TryParse(IdentityValue("flash_bytes"), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint fb) ? fb : 0u;
 
     public IReadOnlyDictionary<string, uint> GetFamilyCapacity(FamilyRef family)
@@ -1324,7 +1324,6 @@ public sealed class HardwareProfile
         IReadOnlyDictionary<string, uint> driverCapacities,
         string boardId,
         string? linkerScript,
-        string? boardHeaderFile,
         SelectedProject? project,
         IReadOnlyDictionary<string, NuttXConfigSymbol> configSymbols,
         IReadOnlyList<ConfigRequirement> configRequirements,
@@ -1339,7 +1338,6 @@ public sealed class HardwareProfile
         DriverCapacities = driverCapacities;
         BoardId = boardId;
         LinkerScript = linkerScript;
-        BoardHeaderFile = boardHeaderFile;
         Project = project;
         ConfigSymbols = configSymbols;
         ConfigRequirements = configRequirements;
@@ -1353,7 +1351,6 @@ public sealed class HardwareProfile
         IReadOnlyList<(BoardDefinition Board, string SourceFile)>? derivedBoards = null,
         string? boardId = null,
         string? linkerScript = null,
-        string? boardHeaderFile = null,
         SelectedProject? project = null,
         string? mainSourceFile = null,
         string? sourceRootDirectory = null)
@@ -1500,13 +1497,13 @@ public sealed class HardwareProfile
         Dictionary<string, StructSchema?>? providerSchemas = null;
         try
         {
-            driverSchemas = EmitterHelpers.BuildFirmwareDriverSchemas(mainPlatform);
-            familySchemas = EmitterHelpers.BuildFirmwareFamilySchemas(mainPlatform);
-            providerSchemas = EmitterHelpers.BuildFirmwareProviderSchemas(mainPlatform);
+            driverSchemas = SchemaExtractor.BuildFirmwareDriverSchemas(mainPlatform);
+            familySchemas = SchemaExtractor.BuildFirmwareFamilySchemas(mainPlatform);
+            providerSchemas = SchemaExtractor.BuildFirmwareProviderSchemas(mainPlatform);
         }
         catch (InvalidDataException ex)
         {
-            EmitterHelpers.NormalizeDiagnosticException(
+            DiagnosticFormatter.NormalizeDiagnosticException(
                 ex,
                 new SourceRef(effectiveMainSourceFile, nameof(BoardDefinition.Devices)),
                 sourceRootDirectory,
@@ -1517,14 +1514,14 @@ public sealed class HardwareProfile
         IReadOnlyList<FirmwareAliasSpec>? fwAliases = null;
         try
         {
-            fwAliases = EmitterHelpers.CollectFirmwareAliases(
+            fwAliases = AliasCollector.CollectFirmwareAliases(
                 mainPlatform,
                 new SourceRef(effectiveMainSourceFile, nameof(BoardDefinition.Aliases)),
                 new SourceRef(effectiveMainSourceFile, nameof(FirmwareDecl.OptionalAliases)));
         }
         catch (InvalidDataException ex)
         {
-            EmitterHelpers.NormalizeDiagnosticException(
+            DiagnosticFormatter.NormalizeDiagnosticException(
                 ex,
                 new SourceRef(effectiveMainSourceFile, nameof(BoardDefinition.Aliases)),
                 sourceRootDirectory,
@@ -1540,7 +1537,7 @@ public sealed class HardwareProfile
         bool firmwareRequiresDma = requiredSymbols.Contains("OS_DMA");
         var extraFirmwareSymbols = ExtractExtraFirmwareSymbols(mainPlatform, requiredSymbols);
 
-        EmitterHelpers.ValidateBoardDomainBudgets(
+        StorageLayoutBuilder.ValidateBoardDomainBudgets(
             mainPlatform,
             ctx,
             sourceRootDirectory,
@@ -1549,16 +1546,16 @@ public sealed class HardwareProfile
         IReadOnlyDictionary<string, uint> GetCap(FamilyRef fam) =>
             familyCapacities.TryGetValue(fam.Name, out var cap) ? cap : EmptyCapacity;
 
-        var storageLayout = EmitterHelpers.BuildFirmwareStorageLayout(
+        var storageLayout = StorageLayoutBuilder.BuildFirmwareStorageLayout(
             mainPlatform,
             GetCap);
-        uint fwDeviceCapacity = EmitterHelpers.ComputeFirmwareDeviceCapacity(
+        uint fwDeviceCapacity = ArenaBudgetEstimator.ComputeFirmwareDeviceCapacity(
             mainPlatform,
             GetCap);
-        uint fwResourceCapacity = EmitterHelpers.ComputeFirmwareResourceCapacity(
+        uint fwResourceCapacity = ArenaBudgetEstimator.ComputeFirmwareResourceCapacity(
             mainPlatform,
             fwDeviceCapacity);
-        uint fwConfigArenaBytes = EmitterHelpers.ComputeFirmwareConfigArenaBytes(
+        uint fwConfigArenaBytes = ArenaBudgetEstimator.ComputeFirmwareConfigArenaBytes(
             mainPlatform,
             fwDeviceCapacity,
             fwResourceCapacity,
@@ -1584,7 +1581,7 @@ public sealed class HardwareProfile
         {
             foreach (var (dBoard, rawDerivedSource) in derivedBoards)
             {
-                string dSource = EmitterHelpers.NormalizeSourceRef(
+                string dSource = DiagnosticFormatter.NormalizeSourceRef(
                     new SourceRef(rawDerivedSource ?? "derived.cs", nameof(BoardDefinition)),
                     sourceRootDirectory).File;
 
@@ -1686,7 +1683,7 @@ public sealed class HardwareProfile
                     storageLayout.GlobalStoragePools,
                     ctx);
 
-                EmitterHelpers.ValidateBoardDomainBudgets(dPlatform, ctx, sourceRootDirectory, dSource);
+                StorageLayoutBuilder.ValidateBoardDomainBudgets(dPlatform, ctx, sourceRootDirectory, dSource);
                 ValidateBoardCValues(
                     dPlatform,
                     sourceRootDirectory,
@@ -1703,7 +1700,7 @@ public sealed class HardwareProfile
                     }
                     else if (driverSchemas != null && driverSchemas.TryGetValue(dev.Driver, out var drvSchema))
                     {
-                        EmitterHelpers.ValidateDerivedConfigAgainstSchema(
+                        SchemaExtractor.ValidateDerivedConfigAgainstSchema(
                             drvSchema,
                             dev.HwConfig,
                             dev.Driver.ConfigType.Name,
@@ -1714,7 +1711,7 @@ public sealed class HardwareProfile
 
                     if (familySchemas != null && familySchemas.TryGetValue(dev.Family, out var famSchema))
                     {
-                        EmitterHelpers.ValidateDerivedConfigAgainstSchema(
+                        SchemaExtractor.ValidateDerivedConfigAgainstSchema(
                             famSchema,
                             dev.FamilyConfig,
                             dev.Family.FamilyConfigType.Name,
@@ -1740,7 +1737,7 @@ public sealed class HardwareProfile
                             }
                             else
                             {
-                                EmitterHelpers.ValidateDerivedConfigAgainstSchema(
+                                SchemaExtractor.ValidateDerivedConfigAgainstSchema(
                                     provSchema,
                                     res.Config,
                                     res.Provider.ConfigType.Name,
@@ -1835,15 +1832,12 @@ public sealed class HardwareProfile
         }
 
         {
-            var allFirmwareDevices = mainPlatform.Devices
-                .Concat(loadedDerived.SelectMany(d => d.Platform.Devices))
-                .ToArray();
             SourceRef fwObjSrc = mainPlatform.NormalizeSource(
                 mainPlatform.Clock.Source ?? new SourceRef(effectiveMainSourceFile, nameof(BoardDefinition.Clock)));
             try
             {
-                var fwObjects = mainPlatform.Chip.BuildFirmwareObjects(mainPlatform, allFirmwareDevices);
-                var validDevices = new HashSet<IDeviceNode>(allFirmwareDevices, ReferenceEqualityComparer.Instance);
+                var fwObjects = mainPlatform.Chip.BuildFirmwareObjects(mainPlatform, mainPlatform.Devices);
+                var validDevices = new HashSet<IDeviceNode>(mainPlatform.Devices, ReferenceEqualityComparer.Instance);
                 var validProviders = new Dictionary<string, IProviderNode>(StringComparer.Ordinal);
                 foreach (var p in mainPlatform.Providers)
                     validProviders.TryAdd(p.Symbol, p);
@@ -1851,7 +1845,7 @@ public sealed class HardwareProfile
                 var seenFwObjSyms = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var obj in fwObjects)
                 {
-                    if (obj is null || obj.Value is null || !CValueEmitter.IsValidIdentifier(obj.Symbol))
+                    if (obj is null || obj.Value is null || !CValueValidation.IsValidIdentifier(obj.Symbol))
                     {
                         ctx.Error(fwObjSrc, "OSCFG_CONFIG_MISSING",
                             $"Invalid firmware C object symbol '{obj?.Symbol ?? "<null>"}'.");
@@ -1862,7 +1856,7 @@ public sealed class HardwareProfile
                         ctx.Error(fwObjSrc, "OSCFG_CONFIG_MISSING",
                             $"Duplicate firmware C object symbol '{obj.Symbol}'.");
                     }
-                    EmitterHelpers.ValidateCValue(
+                    CValueValidator.ValidateCValue(
                         obj.Value,
                         fwObjSrc,
                         obj.Symbol,
@@ -1875,7 +1869,31 @@ public sealed class HardwareProfile
             }
             catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
             {
-                EmitterHelpers.NormalizeDiagnosticException(ex, fwObjSrc, sourceRootDirectory, ctx, "OSCFG_CLOCK_CONFLICT");
+                DiagnosticFormatter.NormalizeDiagnosticException(ex, fwObjSrc, sourceRootDirectory, ctx, "OSCFG_CLOCK_CONFLICT");
+            }
+
+            foreach (var derived in loadedDerived)
+            {
+                var dClockCtx = new ValidationContext();
+                SourceRef dClockSrc = new SourceRef(derived.SourceFile, nameof(BoardDefinition.Devices));
+                try
+                {
+                    mainPlatform.Chip.ValidateDerivedDevices(mainPlatform, derived.Platform.Devices, dClockCtx);
+                }
+                catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException)
+                {
+                    DiagnosticFormatter.NormalizeDiagnosticException(ex, dClockSrc, sourceRootDirectory, dClockCtx, "OSCFG_CLOCK_CONFLICT");
+                }
+                foreach (var diag in dClockCtx.Diagnostics)
+                {
+                    SourceRef normSrc = DiagnosticFormatter.NormalizeSourceRef(diag.Source, sourceRootDirectory);
+                    string cleanDesc = DiagnosticFormatter.StripOscfgPrefix(diag.Description);
+                    string cat = DiagnosticFormatter.NormalizeDiagnosticCategory(diag.Category, "OSCFG_CLOCK_CONFLICT");
+                    if (diag.Severity == DiagnosticSeverity.Error)
+                        ctx.Error(normSrc, cat, cleanDesc);
+                    else
+                        ctx.Warning(normSrc, cat, cleanDesc);
+                }
             }
         }
 
@@ -1910,7 +1928,6 @@ public sealed class HardwareProfile
             driverCapacities,
             string.IsNullOrWhiteSpace(boardId) ? mainPlatform.BoardName : boardId,
             linkerScript,
-            boardHeaderFile,
             project,
             symbols,
             requirements,
@@ -1943,7 +1960,7 @@ public sealed class HardwareProfile
                 $"Board '{boardPlatform.BoardName}' uses {usedResources} provider resource binding(s), exceeding firmware g_os_resource_pool capacity ({fwResourceCapacity}).");
         }
 
-        ulong estArenaBytes = EmitterHelpers.EstimatePlatformConfigArenaBytes(boardPlatform);
+        ulong estArenaBytes = ArenaBudgetEstimator.EstimatePlatformConfigArenaBytes(boardPlatform);
         if (estArenaBytes > fwConfigArenaBytes)
         {
             string hint = boardPlatform.IsDerived
@@ -1972,11 +1989,11 @@ public sealed class HardwareProfile
 
         bool isDerived = !ReferenceEquals(boardPlatform, mainPlatform);
 
-        foreach (var dev in EmitterHelpers.OrderDevicesForDtb(boardPlatform.Devices, out _))
+        foreach (var dev in StorageLayoutBuilder.OrderDevicesForDtb(boardPlatform.Devices, out _))
         {
             SourceRef devSrc = boardPlatform.NormalizeSource(dev.Source);
             string devFamilyName = dev.Family?.Name ?? string.Empty;
-            var storages = EmitterHelpers.CollectDeviceCRefStoragesInDtbOrder(dev);
+            var storages = StorageLayoutBuilder.CollectDeviceCRefStoragesInDtbOrder(dev);
 
             foreach (var st in storages)
             {
@@ -2003,7 +2020,7 @@ public sealed class HardwareProfile
                 if (boardPlatform.MemoryWindows.Count > 0)
                 {
                     bool validatedByBase = dev is IValidatedStorageNode validatedNode && validatedNode.IsStorageValidated(st);
-                    var defaultRamWin = EmitterHelpers.ResolveDefaultRamWindow(boardPlatform.Chip, boardPlatform.MemoryWindows);
+                    var defaultRamWin = StorageLayoutBuilder.ResolveDefaultRamWindow(boardPlatform.Chip, boardPlatform.MemoryWindows);
                     if (hasDomain)
                     {
                         var win = boardPlatform.MemoryWindows.FirstOrDefault(
@@ -2158,16 +2175,22 @@ public sealed class HardwareProfile
             h.AppendData([0]);
         }
 
-        AppendText(sha, "CSConfig.HardwareProfile.v3");
+        static void AppendInt32LE(IncrementalHash h, int value)
+        {
+            Span<byte> buf = stackalloc byte[4];
+            BinaryPrimitives.WriteInt32LittleEndian(buf, value);
+            h.AppendData(buf);
+        }
+
+        AppendText(sha, "CSConfig.HardwareProfile.v4");
         AppendText(sha, BoardId);
         AppendText(sha, LinkerScript ?? "");
-        AppendText(sha, BoardHeaderFile ?? "");
         AppendText(sha, MainBoard.Firmware.Dtb.Address.ToString("X", CultureInfo.InvariantCulture));
         AppendText(sha, MainBoard.Firmware.Dtb.Size.ToString("X", CultureInfo.InvariantCulture));
 
         byte[] firmwareFp = FirmwareFingerprintEmitter.ComputeBytes(this);
         byte[] mainDtb = NuttXDtbEmitter.EmitDtb(MainPlatform, firmwareFp);
-        sha.AppendData(BitConverter.GetBytes(mainDtb.Length));
+        AppendInt32LE(sha, mainDtb.Length);
         sha.AppendData(mainDtb);
 
         foreach (var (k, v) in MainPlatform.Chip.Identity.OrderBy(kv => kv.Key, StringComparer.Ordinal))
@@ -2179,16 +2202,8 @@ public sealed class HardwareProfile
         foreach (var pkg in NuttXFamilyRegistry.All)
         {
             var cap = GetFamilyCapacity(pkg.Family);
-            if (pkg.FingerprintCapTag is null)
-            {
-                foreach (var (k, v) in cap.OrderBy(kv => kv.Key, StringComparer.Ordinal))
-                    AppendText(sha, $"cap:{k}={v}");
-            }
-            else if (cap.Values.Any(v => v > 0u))
-            {
-                foreach (var (k, v) in cap.OrderBy(kv => kv.Key, StringComparer.Ordinal))
-                    AppendText(sha, $"cap:{pkg.Family.Name}:{k}={v}");
-            }
+            foreach (var (k, v) in cap.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                AppendText(sha, $"cap:{pkg.Family.Name}:{k}={v}");
         }
 
         foreach (var sup in MainBoard.Firmware.AlsoSupport)
@@ -2201,7 +2216,7 @@ public sealed class HardwareProfile
             AppendText(sha, $"drv-cap:{dcap.Driver.Symbol}:{dcap.Driver.Compatible}:{dcap.MaxDevices}");
         }
 
-        foreach (var optSpec in EmitterHelpers.CollectFirmwareAliases(MainPlatform).Where(static a => a.Optional))
+        foreach (var optSpec in AliasCollector.CollectFirmwareAliases(MainPlatform).Where(static a => a.Optional))
         {
             AppendText(sha, $"opt-alias:{optSpec.AliasName}:{optSpec.Family.Name}");
         }
@@ -2220,7 +2235,7 @@ public sealed class HardwareProfile
         {
             AppendText(sha, $"derived:{derived.Platform.BoardName}:{derived.SourceFile}");
             byte[] dDtb = NuttXDtbEmitter.EmitDtb(derived.Platform, firmwareFp);
-            sha.AppendData(BitConverter.GetBytes(dDtb.Length));
+            AppendInt32LE(sha, dDtb.Length);
             sha.AppendData(dDtb);
         }
 
@@ -2254,7 +2269,7 @@ public sealed class HardwareProfile
     {
         if (!string.IsNullOrWhiteSpace(mainSourceFile))
         {
-            return EmitterHelpers.NormalizeSourceRef(
+            return DiagnosticFormatter.NormalizeSourceRef(
                 new SourceRef(mainSourceFile, nameof(BoardDefinition)),
                 sourceRootDirectory).File;
         }
@@ -2262,14 +2277,14 @@ public sealed class HardwareProfile
         try
         {
             if (mainBoard.Firmware.Dtb.Source is { File.Length: > 0 } dtbSrc)
-                return EmitterHelpers.NormalizeSourceRef(dtbSrc, sourceRootDirectory).File;
+                return DiagnosticFormatter.NormalizeSourceRef(dtbSrc, sourceRootDirectory).File;
         }
         catch { }
 
         try
         {
             if (mainBoard.Clock.Source is { File.Length: > 0 } clkSrc)
-                return EmitterHelpers.NormalizeSourceRef(clkSrc, sourceRootDirectory).File;
+                return DiagnosticFormatter.NormalizeSourceRef(clkSrc, sourceRootDirectory).File;
         }
         catch { }
 
@@ -2277,7 +2292,7 @@ public sealed class HardwareProfile
         {
             var firstDev = mainBoard.GetDeclaredDevices()?.FirstOrDefault();
             if (firstDev?.Source is { File.Length: > 0 } devSrc)
-                return EmitterHelpers.NormalizeSourceRef(devSrc, sourceRootDirectory).File;
+                return DiagnosticFormatter.NormalizeSourceRef(devSrc, sourceRootDirectory).File;
         }
         catch { }
 
@@ -2295,7 +2310,7 @@ public sealed class HardwareProfile
         {
             if (fam.ConfigSchema is { } famProto)
             {
-                EmitterHelpers.ValidateCValue(
+                CValueValidator.ValidateCValue(
                     famProto,
                     schemaSrc,
                     $"Family({fam.Name}).ConfigSchema",
@@ -2310,7 +2325,7 @@ public sealed class HardwareProfile
         {
             if (drv.ConfigSchema is { } drvProto)
             {
-                EmitterHelpers.ValidateCValue(
+                CValueValidator.ValidateCValue(
                     drvProto,
                     schemaSrc,
                     $"Driver({drv.Symbol}).ConfigSchema",
@@ -2325,7 +2340,7 @@ public sealed class HardwareProfile
         {
             if (prov.ConfigSchema is { } provProto)
             {
-                EmitterHelpers.ValidateCValue(
+                CValueValidator.ValidateCValue(
                     provProto,
                     schemaSrc,
                     $"Provider({prov.Symbol}).ConfigSchema",
@@ -2355,7 +2370,7 @@ public sealed class HardwareProfile
         {
             if (platform.Clock.Config is { } clkCfg)
             {
-                EmitterHelpers.ValidateCValue(
+                CValueValidator.ValidateCValue(
                     clkCfg,
                     clkSrc,
                     "Clock.Config",
@@ -2368,7 +2383,7 @@ public sealed class HardwareProfile
         }
         catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException)
         {
-            EmitterHelpers.NormalizeDiagnosticException(ex, clkSrc, sourceRootDirectory, ctx, "OSCFG_CONFIG_MISSING");
+            DiagnosticFormatter.NormalizeDiagnosticException(ex, clkSrc, sourceRootDirectory, ctx, "OSCFG_CONFIG_MISSING");
         }
 
         foreach (var dev in platform.Devices)
@@ -2377,7 +2392,7 @@ public sealed class HardwareProfile
             var validStorage = new HashSet<StorageRequest>(dev.Storage, ReferenceEqualityComparer.Instance);
             try
             {
-                EmitterHelpers.ValidateCValue(
+                CValueValidator.ValidateCValue(
                     dev.HwConfig,
                     devSrc,
                     $"{dev.Name}.HwConfig",
@@ -2386,7 +2401,7 @@ public sealed class HardwareProfile
                     validStorage,
                     numericIdents,
                     ctx);
-                EmitterHelpers.ValidateCValue(
+                CValueValidator.ValidateCValue(
                     dev.FamilyConfig,
                     devSrc,
                     $"{dev.Name}.FamilyConfig",
@@ -2400,7 +2415,7 @@ public sealed class HardwareProfile
                 {
                     if (res is not null)
                     {
-                        EmitterHelpers.ValidateCValue(
+                        CValueValidator.ValidateCValue(
                             res.Config,
                             devSrc,
                             $"{dev.Name}.Resources[{resIdx}]",
@@ -2415,7 +2430,7 @@ public sealed class HardwareProfile
             }
             catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException)
             {
-                EmitterHelpers.NormalizeDiagnosticException(ex, devSrc, sourceRootDirectory, ctx, "OSCFG_CONFIG_MISSING");
+                DiagnosticFormatter.NormalizeDiagnosticException(ex, devSrc, sourceRootDirectory, ctx, "OSCFG_CONFIG_MISSING");
             }
         }
     }
@@ -2433,7 +2448,7 @@ public sealed class HardwareProfile
             byte[] dtb = PlatformDtbWriter.Write(platform, firmwareFingerprint);
             if ((ulong)dtb.Length > partition.Size)
             {
-                SourceRef dtbSrc = EmitterHelpers.NormalizeSourceRef(
+                SourceRef dtbSrc = DiagnosticFormatter.NormalizeSourceRef(
                     platform.IsDerived
                         ? new SourceRef(sourceFile, nameof(BoardDefinition.Devices))
                         : partition.Source ?? new SourceRef(sourceFile, nameof(FirmwareDecl.Dtb)),
@@ -2445,7 +2460,7 @@ public sealed class HardwareProfile
         }
         catch (InvalidDataException ex)
         {
-            EmitterHelpers.NormalizeDiagnosticException(
+            DiagnosticFormatter.NormalizeDiagnosticException(
                 ex,
                 new SourceRef(sourceFile, nameof(BoardDefinition)),
                 sourceRootDirectory,

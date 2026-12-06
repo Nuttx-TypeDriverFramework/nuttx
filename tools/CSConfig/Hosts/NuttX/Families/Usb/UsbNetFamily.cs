@@ -26,8 +26,6 @@ public sealed class UsbNetFamily : IFamilyPackage
     private static readonly CType U8Type = new("uint8_t", "<stdint.h>");
     private static readonly CType FamilyConfigStructType =
         new("os_usb_net_family_config_t", "<nuttx/typed/backend/usb_net_storage.h>");
-    internal static readonly CType DriverConfigStructType =
-        new("os_usb_net_driver_config_t", "<nuttx/typed/backend/usb_net_storage.h>");
 
     private static readonly CValue FamilyConfigSchemaPrototype = new CStruct(
         FamilyConfigStructType,
@@ -51,12 +49,6 @@ public sealed class UsbNetFamily : IFamilyPackage
             new CField("ep_bulk_out", new CInt(2u, CIntKind.U8))
         ]);
 
-    internal static readonly CValue DriverConfigValue = new CStruct(
-        DriverConfigStructType,
-        [
-            new CField("reserved", new CInt(0u, CIntKind.U8))
-        ]);
-
     public static FamilyRef Ref { get; } = new(
         Name: "usb_net",
         ConfigSymbol: "OS_USB_NET",
@@ -72,7 +64,7 @@ public sealed class UsbNetFamily : IFamilyPackage
         Header: "<nuttx/typed/backend/usb_net_storage.h>",
         ConfigSymbol: "OS_USB_NET",
         Family: Ref,
-        ConfigSchema: DriverConfigValue);
+        ConfigSchema: null);
 
     public static UsbNetFamily Package { get; } = new();
 
@@ -81,8 +73,6 @@ public sealed class UsbNetFamily : IFamilyPackage
     public FamilyRef Family => Ref;
 
     public string CFamilyEnumMacro => "OS_FAMILY_USB_NET";
-
-    public string? FingerprintCapTag => "usb_net_cap";
 
     public string? ResetFunction => "os_usb_net_family_reset";
 
@@ -447,7 +437,7 @@ public sealed class UsbNetFamily : IFamilyPackage
                 CFamilyEnumMacro: CFamilyEnumMacro));
         }
 
-        EmitterHelpers.AppendMergedNamedDomainPools(
+        StorageLayoutBuilder.AppendMergedNamedDomainPools(
             pools,
             deviceList,
             IsUsbNetFamily,
@@ -493,7 +483,7 @@ public sealed record UsbNet : DeviceNode, IUsbNetFunctionNode, IBindableDeviceNo
     public override DriverRef Driver => UsbNetFamily.BuiltInDriver;
     public override InitLevel Level => InitLevel.External;
     public override IEnumerable<ResourceUse> Resources => [];
-    public override CValue HwConfig => UsbNetFamily.DriverConfigValue;
+    public override CValue HwConfig => CNull.Value;
 
     public UsbFunctionKind FunctionKind => UsbFunctionKind.CdcNcm;
     public string InterfaceName { get; init; } = "USB Ethernet (NCM)";

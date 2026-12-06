@@ -1172,6 +1172,6 @@ public static class UsbCompositeCompiler
     private static SourceRef NormalizeSrc(SourceRef? src, string fallbackFile, string? fallbackMember, string? sourceRootDirectory)
     {
         SourceRef raw = src ?? new SourceRef(fallbackFile, string.IsNullOrWhiteSpace(fallbackMember) ? "Devices" : fallbackMember);
-        return EmitterHelpers.NormalizeSourceRef(raw, sourceRootDirectory);
+        return DiagnosticFormatter.NormalizeSourceRef(raw, sourceRootDirectory);
     }
 }

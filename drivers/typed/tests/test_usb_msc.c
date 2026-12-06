@@ -1009,8 +1009,8 @@ static const os_driver_entry k_drv_tbl[] =
   {
     .compatible = "typed,usb-msc-bot",
     .driver = &os_usb_msc_driver,
-    .hw_fields = k_dummy_fields,
-    .hw_field_count = 1u
+    .hw_fields = NULL,
+    .hw_field_count = 0u
   },
   {
     .compatible = "mock,block",
@@ -1282,9 +1282,7 @@ static uint32_t build_msc_platform_dtb(bool hs_capable, uint32_t cbw_bytes)
   fb_begin("resources");
   fb_prop_u32("count", 0u);
   fb_end();
-  fb_begin("hw-config");
-  fb_prop_u32("reserved", 0u);
-  fb_end();
+  fb_prop("hw-config", NULL, 0u);
   fb_begin("family-config");
   fb_prop_str("vendor_str", "ICS     ");
   fb_prop_str("product_str", "SD Card Reader  ");

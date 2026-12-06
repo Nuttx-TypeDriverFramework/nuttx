@@ -55,8 +55,6 @@ foreach (string neutralDir in new[]
     Check(profile.CpuFlags == "-mcpu=cortex-m7 -mthumb", $"CpuFlags must contain only core + ISA, got '{profile.CpuFlags}'");
     Check(profile.LinkerScript == "native/scripts/flash.ld",
         $"LinkerScript must equal 'native/scripts/flash.ld', got '{profile.LinkerScript}'");
-    Check(string.IsNullOrEmpty(profile.BoardHeaderFile),
-        $"BoardHeaderFile must be null/empty for v2 two-stage DTB boards, got '{profile.BoardHeaderFile}'");
 
     var loaded = host.Hardware.Load(new HardwareLoadRequest(boardManifest, socManifest, "nsh"));
     var facts = loaded.Facts;
@@ -449,7 +447,7 @@ foreach (string neutralDir in new[]
             "Gate 1: adding a headless derived board (Chosen.Console = null) must not change firmware fingerprint.");
         byte[] mainDtbBytes = PlatformDtbWriter.Write(headlessProfile.MainPlatform, fpWithHeadless);
         byte[] headlessDtbBytes = PlatformDtbWriter.Write(headlessDerived.Platform, fpWithHeadless);
-        string headlessFwC = TypedFirmwareEmitter.Emit(headlessProfile, mainDtbBytes, fpWithHeadless);
+        string headlessFwC = TypedFirmwareEmitter.Emit(headlessProfile, (uint)mainDtbBytes.Length);
         Check(headlessFwC.Contains("g_stm32h7_early_uart_config", StringComparison.Ordinal),
             "Main firmware must still include Stage-0 early console config when a derived board is headless.");
         using var headlessDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(headlessDtbBytes));
@@ -630,7 +628,7 @@ foreach (string neutralDir in new[]
             $"RISC-V firmware_memory.ld mismatch:\n{rvMemoryLd}");
 
         string rvLayoutLd = FirmwareLayoutEmitter.Emit(rvProfile);
-        Check(rvLayoutLd.Contains("MAX(_etext,", StringComparison.Ordinal) &&
+        Check(rvLayoutLd.Contains("DEFINED(_etext)", StringComparison.Ordinal) &&
               !rvLayoutLd.Contains("_eronly", StringComparison.Ordinal),
             $"RISC-V firmware_layout.ld must use LinkerFlashEndSymbol '_etext':\n{rvLayoutLd}");
 
@@ -675,6 +673,42 @@ foreach (string neutralDir in new[]
                 "Scoped DiscoverPromptlessDriverSymbols must NOT scan unselected vendor repos under modules/");
         }
         finally { scopeDir.Delete(true); }
+
+        // Emitter v3 hardware.cmake purity & formatting gate for both H723 and H743
+        var hwGenDir = Directory.CreateTempSubdirectory("csconfig-hwcmake-v3-");
+        try
+        {
+            foreach (string boardId in new[] { "ics-stm32h723zg", "ics-stm32h743xi" })
+            {
+                string manifest = Path.Combine(repoRoot, "modules", "ICS", "boards", boardId, "module.json");
+                var loadedHw = host.Hardware.Load(new HardwareLoadRequest(manifest, socManifest, "nsh"));
+                string wsDir = Path.Combine(hwGenDir.FullName, boardId);
+                string dtbOutDir = Path.Combine(wsDir, "dtb");
+                Directory.CreateDirectory(wsDir);
+                var wsStub = new StubFirmwareWorkspaceSession(wsDir);
+                NuttXFirmwareGenerator.Instance.Generate(
+                    new FirmwareGenerationRequest(wsStub, null!, loadedHw, dtbOutDir));
+
+                string hwCmakePath = Path.Combine(wsDir, "hardware.cmake");
+                string hwText = File.ReadAllText(hwCmakePath);
+                Check(!hwText.Contains('\r'), $"{boardId} hardware.cmake must use LF only.");
+                string[] hwLines = hwText.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+                Check(hwLines.Length == 19, $"{boardId} hardware.cmake expected 19 lines, got {hwLines.Length}:\n{hwText}");
+                foreach (string line in hwLines)
+                {
+                    Check(line.Length <= 120, $"{boardId} hardware.cmake line exceeds 120 cols: {line}");
+                    Check(!line.EndsWith(' ') && !line.EndsWith('\t'), $"{boardId} hardware.cmake has trailing whitespace: '{line}'");
+                }
+                Check(!hwText.Contains("NUTTX_HARDWARE_ID_", StringComparison.Ordinal) &&
+                      !hwText.Contains("NUTTX_HARDWARE_BOARD_HEADER", StringComparison.Ordinal),
+                    $"{boardId} hardware.cmake must omit legacy NUTTX_HARDWARE_ID_* and NUTTX_HARDWARE_BOARD_HEADER:\n{hwText}");
+                Check(!File.Exists(Path.Combine(dtbOutDir, "board.dtb")) &&
+                      !File.Exists(Path.Combine(dtbOutDir, "board-dtb.hex")) &&
+                      File.Exists(Path.Combine(dtbOutDir, boardId + ".dtb")),
+                    $"{boardId} dtb/ bundle must emit {boardId}.dtb and omit redundant board.dtb/board-dtb.hex.");
+            }
+        }
+        finally { hwGenDir.Delete(true); }
     }
 
     Console.WriteLine("sim board identity, 100% peripheral-neutral contracts, locked hardware choices, Roslyn ConfigName/Firmware guards, fast-stat reload, synthetic 32-bit RISC-V SoC, and H723 board profile passed.");
@@ -766,4 +800,27 @@ sealed class SyntheticBadAddressBitsBoard : BoardDefinition
     public override IClockPlan Clock { get; } = new SyntheticRiscvClockPlan();
     public override IEnumerable<IDeviceNode> Devices => [];
     public override FirmwareDecl Firmware { get; } = new() { Dtb = DtbPartition.Flash(0x40F00000UL, 64 * 1024) };
+}
+
+sealed class StubFirmwareWorkspaceSession(string wsDir) : IWorkspaceSession
+{
+    public string WorkspaceDirectory => wsDir;
+    public string SourceRoot => wsDir;
+    public string Profile => "nsh";
+    public string UserConfigFile => Path.Combine(wsDir, "product.csconfig");
+    public string? SnapshotFile => null;
+    public string? BaselineFile => null;
+    public string HeaderFile => Path.Combine(wsDir, "config.h");
+    public string? ResolvedConfigFile => null;
+    public string? HardwareMetadataFile => Path.Combine(wsDir, "hardware.cmake");
+    public string GeneratedOutputDirectory => Path.Combine(wsDir, "generated", "typed");
+    public string SourceSummary => wsDir;
+    public bool HasHardware => true;
+    public ProjectIdentity? Project => null;
+    public string? ResolveSource(string key) => null;
+    public void RequireRegisteredProject() { }
+    public IDisposable LockPublication() => throw new NotSupportedException();
+    public ConvertedConfig LoadModel(out IReadOnlyList<string> warnings, string? userFile = null, bool loadDefaultUserFile = true) => throw new NotSupportedException();
+    public void SaveUserConfig(ConvertedConfig model, string? path = null) => throw new NotSupportedException();
+    public void SaveBaseline(ConvertedConfig model, string? path = null) => throw new NotSupportedException();
 }

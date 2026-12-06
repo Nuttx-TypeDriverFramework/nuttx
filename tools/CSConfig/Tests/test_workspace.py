@@ -42,9 +42,11 @@ class WorkspaceTest(unittest.TestCase):
             self.assertTrue((build / "dtb/ics-stm32h723zg-dtb.hex").is_file())
             self.assertTrue((build / "dtb/ics-stm32h723zg-b.dtb").is_file())
             self.assertTrue((build / "dtb/ics-stm32h723zg-b-dtb.hex").is_file())
+            self.assertFalse((build / "dtb/board.dtb").exists())
+            self.assertFalse((build / "dtb/board-dtb.hex").exists())
             self.assertEqual(
                 sorted(p.name for p in (build / "generated/typed").iterdir()),
-                ["board-dtb.hex", "board.dtb", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld", "firmware_memory.ld",
+                ["board-dtb.hex", "board.dtb", "default_dtb.c", "derived_constants_check.c", "devices.h", "firmware_fingerprint.h", "firmware_layout.ld", "firmware_memory.ld",
                  "ics-stm32h723zg-b-dtb.hex", "ics-stm32h723zg-b.dtb", "onchip_heap_spec.json", "typed_firmware.c"],
             )
             self.assertEqual(list(build.rglob("*.dts")), [])

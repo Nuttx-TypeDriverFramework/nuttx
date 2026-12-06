@@ -57,12 +57,16 @@ public interface IChip
     int AddressBits => 32;
     IReadOnlyList<string> SocCompileDefinitions => [];
     string? LinkerEntrySymbol => null;
-    string LinkerFlashEndSymbol => "_eronly";
+    string? LinkerFlashEndSymbol => null;
     IReadOnlyDictionary<string, string> Identity { get; }
     IReadOnlyList<MemoryWindow> MemoryWindows { get; }
     IReadOnlyList<IProviderNode> Providers { get; }
     IReadOnlyList<DmaRegionBudget> PlatformDmaBudgets => [];
     void CompileBoardDevices(IPlatform platform, ValidationContext ctx) { }
+    void ValidateDerivedDevices(
+        IPlatform mainPlatform,
+        IReadOnlyList<IDeviceNode> derivedDevices,
+        ValidationContext ctx) { }
     IReadOnlyList<CObjectDecl> BuildFirmwareObjects(IPlatform mainPlatform, IReadOnlyList<IDeviceNode> firmwareDevices)
     {
         if (mainPlatform.Clock.BuildFirmwareObject(firmwareDevices) is { } clkObj)

@@ -180,7 +180,9 @@ var h723 = STM32H723ZGT6.Chip;
         Check(!fwC.Contains("OS_MEMORY_ACCESS_DMA_ALLOC", StringComparison.Ordinal) &&
               !fwC.Contains("g_os_memory_heaps", StringComparison.Ordinal) &&
               !fwC.Contains("OS_DMA_HEAP_FLAG_DEFERRED", StringComparison.Ordinal) &&
-              fwC.Contains("__attribute__((used, externally_visible))", StringComparison.Ordinal) &&
+              fwC.Contains("#include <nuttx/typed/dma.h>", StringComparison.Ordinal) &&
+              !fwC.Contains("#define OS_ONCHIP_HEAPS_ATTR", StringComparison.Ordinal) &&
+              fwC.Contains("extern const os_generated_onchip_heap_table g_os_onchip_heaps;", StringComparison.Ordinal) &&
               fwC.Contains("typedef struct os_generated_onchip_heap_table", StringComparison.Ordinal) &&
               fwC.Contains("os_onchip_heap_table_header hdr;", StringComparison.Ordinal) &&
               fwC.Contains("os_onchip_heap_entry        entries[8u];", StringComparison.Ordinal) &&
@@ -510,7 +512,7 @@ var h723 = STM32H723ZGT6.Chip;
     bigChipProfile.Validate();
     byte[] bigFp = FirmwareFingerprintEmitter.ComputeBytes(bigChipProfile);
     byte[] bigDtb = PlatformDtbWriter.Write(bigChipProfile.MainPlatform, bigFp);
-    string bigFwC = TypedFirmwareEmitter.Emit(bigChipProfile, bigDtb, bigFp);
+    string bigFwC = TypedFirmwareEmitter.Emit(bigChipProfile, (uint)bigDtb.Length);
     Check(bigFwC.Contains("os_onchip_heap_entry        entries[40u];", StringComparison.Ordinal) &&
           bigFwC.Contains("(40u * sizeof(os_onchip_heap_entry))", StringComparison.Ordinal) &&
           bigFwC.Contains(".capacity = 40u,", StringComparison.Ordinal) &&

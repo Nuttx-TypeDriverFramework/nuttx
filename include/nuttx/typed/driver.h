@@ -28,6 +28,9 @@ typedef struct os_driver
   OS_DRIVER_CONFIG_TYPE(sym, cfg_type); \
   extern const os_driver sym
 
+#define OS_DRIVER_DECLARE_NO_CONFIG(sym) \
+  extern const os_driver sym
+
 #define OS_DRIVER(sym, cfg_type, probe_fn) \
   static os_result _os_drv_probe_##sym(const struct os_device_desc *dev, \
                                        const uint8_t *raw_cfg) \
@@ -41,6 +44,23 @@ typedef struct os_driver
     .probe = _os_drv_probe_##sym, \
     .hw_config_size = sizeof(cfg_type), \
     .hw_config_align = _Alignof(cfg_type), \
+    .priv_size = 0u, \
+    .priv_align = 0u \
+  }
+
+#define OS_DRIVER_NO_CONFIG(sym, probe_fn) \
+  static os_result _os_drv_probe_##sym(const struct os_device_desc *dev, \
+                                       const uint8_t *raw_cfg) \
+  { \
+    (void)raw_cfg; \
+    return probe_fn(dev); \
+  } \
+  const os_driver sym = \
+  { \
+    .name = #sym, \
+    .probe = _os_drv_probe_##sym, \
+    .hw_config_size = 0u, \
+    .hw_config_align = 0u, \
     .priv_size = 0u, \
     .priv_align = 0u \
   }

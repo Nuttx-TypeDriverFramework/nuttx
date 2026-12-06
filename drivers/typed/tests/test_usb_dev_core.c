@@ -1062,7 +1062,7 @@ OS_DRIVER(g_mock_usb_drv, struct mock_usb_drv_cfg, mock_usb_probe);
 
 static const os_driver_entry g_drv_entries[1] =
 {
-  { "test,usb-udc", &g_mock_usb_drv, NULL, 0u, 0u, 0u, 0u }
+  { "test,usb-udc", &g_mock_usb_drv, NULL, 0u, NULL, 0u, 0u }
 };
 
 static const os_provider_entry g_prov_entries[2] =

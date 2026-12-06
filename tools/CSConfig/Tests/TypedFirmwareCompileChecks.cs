@@ -73,35 +73,56 @@ try
         "Firmware fingerprint must not depend on DerivedBoards (I39).");
     string irqMainOnlyFwC = File.ReadAllText(Path.Combine(irqMainOnlyDir, "generated", "typed", "typed_firmware.c"));
     string dmaSupFwC = File.ReadAllText(Path.Combine(dmaSupDir, "generated", "typed", "typed_firmware.c"));
-    static string StripCompileTimeChecks(string src) =>
-        string.Join('\n', src.Split('\n').Where(l =>
-            !l.StartsWith("#include ", StringComparison.Ordinal) &&
-            !l.Contains("HAL constant mismatch:", StringComparison.Ordinal)));
-    Assert(StripCompileTimeChecks(irqMainOnlyFwC) == StripCompileTimeChecks(dmaSupFwC),
-        "Runtime tables/storage in typed_firmware.c must be identical with or without DerivedBoards (I39).");
-    Assert(dmaSupFwC.Contains("HAL constant mismatch: DMA_REQUEST_USART1_RX", StringComparison.Ordinal) &&
-           dmaSupFwC.Contains("HAL constant mismatch: DMA_REQUEST_USART1_TX", StringComparison.Ordinal),
-        "DerivedBoards CIdent constants must emit compile-time _Static_assert checks in typed_firmware.c.");
+    Assert(irqMainOnlyFwC == dmaSupFwC,
+        "I39: typed_firmware.c must be byte-for-byte invariant to DerivedBoards.");
+    string dmaSupDerivedChecksPath = Path.Combine(dmaSupDir, "generated", "typed", "derived_constants_check.c");
+    Assert(File.Exists(dmaSupDerivedChecksPath),
+        "DerivedBoards introducing extra numeric CIdents must emit derived_constants_check.c.");
+    Assert(!File.Exists(Path.Combine(irqMainOnlyDir, "generated", "typed", "derived_constants_check.c")),
+        "Main-only board without DerivedBoards must not emit derived_constants_check.c.");
+    string dmaSupDerivedChecks = File.ReadAllText(dmaSupDerivedChecksPath);
+    Assert(!dmaSupFwC.Contains("DMA_REQUEST_USART1_RX", StringComparison.Ordinal) &&
+           !dmaSupFwC.Contains("DMA_REQUEST_USART1_TX", StringComparison.Ordinal) &&
+           dmaSupDerivedChecks.Contains("Constant mismatch: DMA_REQUEST_USART1_RX", StringComparison.Ordinal) &&
+           dmaSupDerivedChecks.Contains("Constant mismatch: DMA_REQUEST_USART1_TX", StringComparison.Ordinal),
+        "DerivedBoards CIdent constants must be emitted only in derived_constants_check.c (never typed_firmware.c).");
 
+    var realMainOnlyProfile = HardwareProfile.From(realProfile.MainBoard, mainSourceFile: "devicetree/board.cs");
+    string realMainOnlyDir = Path.Combine(work.FullName, "real-main-only");
+    PlatformArtifacts.Write(realMainOnlyDir, realMainOnlyProfile);
+    string realMainOnlyFwC = File.ReadAllText(Path.Combine(realMainOnlyDir, "generated", "typed", "typed_firmware.c"));
     string realFwC = File.ReadAllText(Path.Combine(realDirA, "generated", "typed", "typed_firmware.c"));
-    Assert(realFwC.Contains("HAL constant mismatch: DMA_REQUEST_SPI4_RX", StringComparison.Ordinal) &&
-           realFwC.Contains("HAL constant mismatch: DMA_REQUEST_SPI4_TX", StringComparison.Ordinal) &&
-           realFwC.Contains("HAL constant mismatch: LL_APB2_GRP1_PERIPH_SPI4", StringComparison.Ordinal) &&
-           realFwC.Contains("HAL constant mismatch: SPI4_IRQn", StringComparison.Ordinal) &&
-           realFwC.Contains("HAL constant mismatch: SPI4_BASE", StringComparison.Ordinal) &&
-           realFwC.Contains("HAL constant mismatch: SDMMC2_BASE", StringComparison.Ordinal) &&
-           realFwC.Contains("HAL constant mismatch: LL_AHB2_GRP1_PERIPH_SDMMC2", StringComparison.Ordinal) &&
-           realFwC.Contains("HAL constant mismatch: SDMMC2_IRQn", StringComparison.Ordinal) &&
+    Assert(realMainOnlyFwC == realFwC,
+        "I39: real H723 typed_firmware.c must be byte-for-byte invariant to board_b.cs.");
+    string realDerivedChecks = File.ReadAllText(Path.Combine(realDirA, "generated", "typed", "derived_constants_check.c"));
+    Assert(!realFwC.Contains("SPI4_BASE", StringComparison.Ordinal) &&
+           !realFwC.Contains("SPI4_IRQn", StringComparison.Ordinal) &&
+           !realFwC.Contains("DMA_REQUEST_SPI4_RX", StringComparison.Ordinal) &&
+           !realFwC.Contains("DMA_REQUEST_SPI4_TX", StringComparison.Ordinal) &&
+           !realFwC.Contains("LL_APB2_GRP1_PERIPH_SPI4", StringComparison.Ordinal) &&
+           !realFwC.Contains("RCC_PERIPHCLK_SPI4", StringComparison.Ordinal) &&
+           realDerivedChecks.Contains("Constant mismatch: DMA_REQUEST_SPI4_RX", StringComparison.Ordinal) &&
+           realDerivedChecks.Contains("Constant mismatch: DMA_REQUEST_SPI4_TX", StringComparison.Ordinal) &&
+           realDerivedChecks.Contains("Constant mismatch: LL_APB2_GRP1_PERIPH_SPI4", StringComparison.Ordinal) &&
+           realDerivedChecks.Contains("Constant mismatch: RCC_PERIPHCLK_SPI4", StringComparison.Ordinal) &&
+           realDerivedChecks.Contains("Constant mismatch: SPI4_IRQn", StringComparison.Ordinal) &&
+           realDerivedChecks.Contains("Constant mismatch: SPI4_BASE", StringComparison.Ordinal) &&
+           realFwC.Contains("Constant mismatch: SDMMC2_BASE", StringComparison.Ordinal) &&
+           realFwC.Contains("Constant mismatch: LL_AHB2_GRP1_PERIPH_SDMMC2", StringComparison.Ordinal) &&
+           realFwC.Contains("Constant mismatch: SDMMC2_IRQn", StringComparison.Ordinal) &&
+           !realFwC.Contains("HAL constant mismatch:", StringComparison.Ordinal) &&
            realFwC.Contains("g_os_block_devs[1u]", StringComparison.Ordinal) &&
            realFwC.Contains("g_os_block_bounce_pool[4096u]", StringComparison.Ordinal) &&
-           realFwC.Contains(".name = \"cd_pin\"", StringComparison.Ordinal) &&
-           realFwC.Contains(".name = \"wp_pin\"", StringComparison.Ordinal) &&
-           !realFwC.Contains(".name = \"cmd_pin\"", StringComparison.Ordinal) &&
-           !realFwC.Contains(".name = \"ck_pin\"", StringComparison.Ordinal) &&
-           !realFwC.Contains(".name = \"d0_pin\"", StringComparison.Ordinal) &&
-           !realFwC.Contains(".name = \"d1_pin\"", StringComparison.Ordinal) &&
-           !realFwC.Contains(".name = \"d7_pin\"", StringComparison.Ordinal),
-        "Real ics-stm32h723zg typed_firmware.c must emit _Static_assert checks, slimmed SDMMC pin fields (cd_pin/wp_pin only), and pools for SDMMC2 and derived board_b.cs SPI4.");
+           realFwC.Contains(".posix_bridge_path = os_block_posix_bridge_path", StringComparison.Ordinal) &&
+           realFwC.Contains(".posix_bridge_path = NULL", StringComparison.Ordinal) &&
+           realFwC.Contains("OS_FIELD(stm32h7_sdmmc_driver_config_t, cd_pin, U32)", StringComparison.Ordinal) &&
+           realFwC.Contains("OS_FIELD(stm32h7_sdmmc_driver_config_t, wp_pin, U32)", StringComparison.Ordinal) &&
+           !realFwC.Contains(", cmd_pin,", StringComparison.Ordinal) &&
+           !realFwC.Contains(", ck_pin,", StringComparison.Ordinal) &&
+           !realFwC.Contains(", d0_pin,", StringComparison.Ordinal) &&
+           !realFwC.Contains(", d1_pin,", StringComparison.Ordinal) &&
+           !realFwC.Contains(", d7_pin,", StringComparison.Ordinal),
+        "Real ics-stm32h723zg typed_firmware.c / derived_constants_check.c mismatch (I39, OS_FIELD macros, SDMMC2 & SPI4 checks).");
     Assert(dmaSupFwC.Contains("g_os_fields_prov_stm32h7_dma", StringComparison.Ordinal),
         "IrqMainWithDmaSupportBoard must emit g_os_fields_prov_stm32h7_dma decode table for stm32h7_dma provider.");
     Assert(dmaSupFwC.Contains("g_os_fields_type_os_family_dma_caps", StringComparison.Ordinal),
@@ -162,6 +183,31 @@ try
     CompileWithArmGcc(armGcc, repoRoot, realHeaderRoot, pollOnlyDir, Path.Combine(work.FullName, "obj-poll-only.o"));
     CompileConsumerWithArmGcc(armGcc, repoRoot, realHeaderRoot, multiDirA, work.FullName);
     CompileRealBoardBlockConsumerWithArmGcc(armGcc, repoRoot, realHeaderRoot, realDirA, work.FullName);
+
+    // 3b. Emitter v3 P2 #8 & P3 #17: 0-resource device board (-Wpedantic, zero [0u]) + standalone firmware_fingerprint.h
+    {
+        var zeroResProfile = HardwareProfile.From(new ZeroResourceDeviceTestBoard());
+        string zeroResDir = Path.Combine(work.FullName, "zero-res");
+        PlatformArtifacts.Write(zeroResDir, zeroResProfile);
+        string zeroResFwC = File.ReadAllText(Path.Combine(zeroResDir, "generated", "typed", "typed_firmware.c"));
+        Assert(!zeroResFwC.Contains("[0u]", StringComparison.Ordinal) &&
+               zeroResFwC.Contains("g_os_device_descs[1u]", StringComparison.Ordinal),
+            $"0-resource board must emit zero '[0u]' arrays:\n{zeroResFwC}");
+        string zeroResC = Path.Combine(zeroResDir, "generated", "typed", "typed_firmware.c");
+        string zeroResO = Path.Combine(work.FullName, "obj-zero-res.o");
+        var (zrRc, zrOut, zrErr) = RunArmGccCompile(armGcc, repoRoot, realHeaderRoot, zeroResDir, zeroResC, zeroResO, pedantic: true);
+        Assert(zrRc == 0 && string.IsNullOrWhiteSpace(zrErr),
+            $"0-resource board typed_firmware.c failed -Wpedantic compile (rc={zrRc}):\n{zrOut}\n{zrErr}");
+
+        string fpOnlyC = Path.Combine(work.FullName, "fp_standalone.c");
+        File.WriteAllText(fpOnlyC,
+            "#include <generated/typed/firmware_fingerprint.h>\n" +
+            "const unsigned char g_fp_check[OS_FIRMWARE_FINGERPRINT_BYTES] = OS_FIRMWARE_FINGERPRINT_INIT;\n",
+            new UTF8Encoding(false));
+        var (fpRc, fpOut, fpErr) = RunArmGccCompile(armGcc, repoRoot, realHeaderRoot, realDirA, fpOnlyC, Path.Combine(work.FullName, "fp_standalone.o"), pedantic: true);
+        Assert(fpRc == 0 && string.IsNullOrWhiteSpace(fpErr),
+            $"Standalone firmware_fingerprint.h without <stdint.h> failed -Wpedantic compile (rc={fpRc}):\n{fpOut}\n{fpErr}");
+    }
 
     // 4. §8.1 Test 2 Negative: deleted-field compilation failures (Gate 4)
     VerifyNegativeDeletedField(
@@ -319,6 +365,7 @@ static void VerifyArtifactsAndDeterminism(
     {
         "board-dtb.hex",
         "board.dtb",
+        "default_dtb.c",
         "devices.h",
         "firmware_fingerprint.h",
         "firmware_layout.ld",
@@ -326,6 +373,8 @@ static void VerifyArtifactsAndDeterminism(
         "onchip_heap_spec.json",
         "typed_firmware.c"
     };
+    if (DerivedConstantsCheckEmitter.Emit(profile) is not null)
+        expectedFiles.Add("derived_constants_check.c");
     foreach (var derived in profile.DerivedBoards)
     {
         string stem = derived.Platform.BoardName;
@@ -386,21 +435,26 @@ static (int ExitCode, string Stdout, string Stderr) RunArmGccCompile(
     string v2IncludeDir,
     string outDir,
     string cFile,
-    string objFile)
+    string objFile,
+    bool pedantic = false)
 {
     string halInc = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "hal", "STM32H7xx_HAL_Driver", "Inc");
     string cmsisCore = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "hal", "CMSIS", "Core", "Include");
     string cmsisDev = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "hal", "CMSIS", "Device", "ST", "STM32H7xx", "Include");
 
-    return RunProcess(armGcc,
-    [
+    var ccArgs = new List<string>
+    {
         "-c",
         "-mcpu=cortex-m7",
         "-mthumb",
         "-std=c11",
         "-Wall",
         "-Wextra",
-        "-Werror",
+        "-Werror"
+    };
+    if (pedantic)
+        ccArgs.Add("-Wpedantic");
+    ccArgs.AddRange([
         "-DUSE_HAL_DRIVER",
         "-DSTM32H723xx",
         "-DCONFIG_STM32H7_I2C=1",
@@ -419,14 +473,31 @@ static (int ExitCode, string Stdout, string Stderr) RunArmGccCompile(
         cFile,
         "-o", objFile
     ]);
+    return RunProcess(armGcc, ccArgs);
 }
 
 static void CompileWithArmGcc(string armGcc, string repoRoot, string v2IncludeDir, string outDir, string objFile)
 {
-    string cFile = Path.Combine(outDir, "generated", "typed", "typed_firmware.c");
+    string genDir = Path.Combine(outDir, "generated", "typed");
+    string cFile = Path.Combine(genDir, "typed_firmware.c");
     var (rc, stdout, stderr) = RunArmGccCompile(armGcc, repoRoot, v2IncludeDir, outDir, cFile, objFile);
     Assert(rc == 0 && string.IsNullOrWhiteSpace(stderr),
         $"arm-none-eabi-gcc failed for {cFile} (rc={rc}):\n{stdout}\n{stderr}");
+
+    string dtbCFile = Path.Combine(genDir, "default_dtb.c");
+    string dtbObj = objFile + ".default_dtb.o";
+    var (dtbRc, dtbOut, dtbErr) = RunArmGccCompile(armGcc, repoRoot, v2IncludeDir, outDir, dtbCFile, dtbObj, pedantic: true);
+    Assert(dtbRc == 0 && string.IsNullOrWhiteSpace(dtbErr),
+        $"arm-none-eabi-gcc -Wpedantic failed for {dtbCFile} (rc={dtbRc}):\n{dtbOut}\n{dtbErr}");
+
+    string derivedCheckC = Path.Combine(genDir, "derived_constants_check.c");
+    if (File.Exists(derivedCheckC))
+    {
+        string derivedObj = objFile + ".derived_check.o";
+        var (dcRc, dcOut, dcErr) = RunArmGccCompile(armGcc, repoRoot, v2IncludeDir, outDir, derivedCheckC, derivedObj, pedantic: true);
+        Assert(dcRc == 0 && string.IsNullOrWhiteSpace(dcErr),
+            $"arm-none-eabi-gcc -Wpedantic failed for {derivedCheckC} (rc={dcRc}):\n{dcOut}\n{dcErr}");
+    }
 }
 
 static void CompileConsumerWithArmGcc(string armGcc, string repoRoot, string v2IncludeDir, string outDir, string workDir)
@@ -776,8 +847,9 @@ static (int ExitCode, string Stdout, string Stderr) RunProcess(string fileName, 
         psi.ArgumentList.Add(arg);
 
     using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start '{fileName}'.");
+    Task<string> stderrTask = proc.StandardError.ReadToEndAsync();
     string stdout = proc.StandardOutput.ReadToEnd();
-    string stderr = proc.StandardError.ReadToEnd();
+    string stderr = stderrTask.GetAwaiter().GetResult();
     proc.WaitForExit();
     return (proc.ExitCode, stdout, stderr);
 }
@@ -887,6 +959,52 @@ static void VerifyFirmwareLayoutLinkerChecks(string armLd, string armGcc, string
         }
         INCLUDE "{{layoutInclude}}"
         """, expectPass: false, expectedErr: "Firmware flash image overlaps DTB partition");
+
+    // 4b. Emitter v3 cross-ISA linker checks: _etext-only pass, missing all RO symbols fail, custom-only __os_firmware_flash_end pass/overlap/empty
+    RunLdCase("etext-only-pass", $$"""
+        MEMORY { flash (rx) : ORIGIN = 0x08000000, LENGTH = 1024K }
+        SECTIONS {
+          .text : { *(.text*) *(.data*) *(.ramfunc*) _etext = ABSOLUTE(.); } > flash
+        }
+        INCLUDE "{{layoutInclude}}"
+        """, expectPass: true);
+
+    RunLdCase("missing-all-ro-fail", $$"""
+        MEMORY { flash (rx) : ORIGIN = 0x08000000, LENGTH = 1024K sram (rwx) : ORIGIN = 0x24000000, LENGTH = 320K }
+        SECTIONS {
+          .text 0x08000000 : { *(.text*) } > flash
+          .data : { _sdata = ABSOLUTE(.); *(.data*) _edata = ABSOLUTE(.); } > sram AT > flash
+          _sidata = LOADADDR(.data);
+        }
+        INCLUDE "{{layoutInclude}}"
+        """, expectPass: false, expectedErr: "Linker script must define _eronly, _etext, etext, or non-empty __os_firmware_flash_end");
+
+    RunLdCase("custom-fw-end-pass", $$"""
+        MEMORY { flash (rx) : ORIGIN = 0x08000000, LENGTH = 1024K }
+        SECTIONS {
+          .text : { *(.text*) *(.data*) *(.ramfunc*) } > flash
+        }
+        __os_firmware_flash_end = 0x08020000;
+        INCLUDE "{{layoutInclude}}"
+        """, expectPass: true);
+
+    RunLdCase("custom-fw-end-overlap", $$"""
+        MEMORY { flash (rx) : ORIGIN = 0x08000000, LENGTH = 1024K }
+        SECTIONS {
+          .text : { *(.text*) *(.data*) *(.ramfunc*) } > flash
+        }
+        __os_firmware_flash_end = 0x080e1000;
+        INCLUDE "{{layoutInclude}}"
+        """, expectPass: false, expectedErr: "Firmware flash image overlaps DTB partition");
+
+    RunLdCase("custom-fw-end-empty", $$"""
+        MEMORY { flash (rx) : ORIGIN = 0x08000000, LENGTH = 1024K }
+        SECTIONS {
+          .text : { *(.text*) *(.data*) *(.ramfunc*) } > flash
+        }
+        __os_firmware_flash_end = 0x08000000;
+        INCLUDE "{{layoutInclude}}"
+        """, expectPass: false, expectedErr: "Linker script must define _eronly, _etext, etext, or non-empty __os_firmware_flash_end");
 
     // 5. Archive link order check: libdrivers.a (W os_board_late_hook) vs custom libboard.a (T os_board_late_hook)
     {
@@ -1182,5 +1300,45 @@ sealed class PurePollAndTxOnlyTestBoard : BoardDefinition
     ];
     public override Aliases Aliases => [Alias.Required("debug", "uart0"), Alias.Required("tx_log", "uart1")];
     public override Chosen Chosen => new() { Console = "uart0" };
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+}
+
+sealed class ZeroResourceDeviceNode(string name) : IDeviceNode
+{
+    private static readonly DriverRef NoResDriver = new(
+        Symbol: "os_usb_serial_driver",
+        Compatible: "typed,zero-res-test",
+        Header: "<nuttx/typed/backend/usb_serial_storage.h>",
+        ConfigSymbol: "OS_USB_SERIAL",
+        Family: NoneFamily.Ref,
+        ConfigSchema: null);
+
+    public string Name => name;
+    public IDeviceNode? Parent => null;
+    public FamilyRef Family => NoneFamily.Ref;
+    public DriverRef Driver => NoResDriver;
+    public SourceRef Source => new("zero_res.cs", name);
+    public InitLevel Level => InitLevel.Bus;
+    public IEnumerable<ResourceUse> Resources => [];
+    public CValue HwConfig => CNull.Value;
+    public CValue FamilyConfig => CNull.Value;
+    public IEnumerable<StorageRequest> Storage => [];
+    public void Validate(ValidationContext ctx) { }
+}
+
+sealed class ZeroResourceDeviceTestBoard : BoardDefinition
+{
+    private static readonly PartSelection H723 = STM32H723ZGT6.Chip;
+    private static readonly H723ClockPlan Clk = new()
+    {
+        HseCrystalHz = 8_000_000, Pll1Source = Pll1ClockSource.HseCrystal,
+        Pll1M = 4, Pll1N = 275, Pll1P = 1, SystemSource = SystemClockSource.Pll1P,
+        CpuDivider = 1, AhbDivider = 2, Apb1Divider = 2, Apb2Divider = 2, Apb3Divider = 2, Apb4Divider = 2
+    };
+
+    public override string Name => "zero-res-device-board";
+    public override IChip Chip => H723;
+    public override IClockPlan Clock => Clk;
+    public override IEnumerable<IDeviceNode> Devices => [new ZeroResourceDeviceNode("zero0")];
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
 }

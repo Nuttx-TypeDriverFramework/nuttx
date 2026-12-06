@@ -957,10 +957,10 @@ static int test_w25qxx_mtd_and_two_board_storage_alias(void)
   static w25qxx_priv_storage w25qxx_priv_pool[1];
   const os_driver_entry drivers[2] =
   {
-    { "st,stm32h7-spi", &g_mock_spi_driver, g_spi_hw_fields, 1u, 0u, 0u, 0u },
+    { "st,stm32h7-spi", &g_mock_spi_driver, g_spi_hw_fields, 1u, NULL, 0u, 0u },
     {
       "winbond,w25qxx", &w25qxx_driver, g_w25qxx_hw_fields, 5u,
-      (uintptr_t)w25qxx_priv_pool, 1u, (uint32_t)sizeof(w25qxx_priv_storage)
+      (uint8_t *)w25qxx_priv_pool, 1u, (uint32_t)sizeof(w25qxx_priv_storage)
     }
   };
   const os_provider_entry providers[1] =

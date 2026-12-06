@@ -56,8 +56,6 @@ public sealed class SpiFamily : IFamilyPackage
 
     public string CFamilyEnumMacro => "OS_FAMILY_SPI";
 
-    public string? FingerprintCapTag => "spi_cap";
-
     public bool IsSessionParked => true;
 
     public string? ResetFunction => "os_spi_family_reset";

@@ -169,7 +169,6 @@ public static class BoardTreeLoader
             derivedBoards,
             boardId: null,
             linkerScript: linkerScript,
-            boardHeaderFile: null,
             project: project,
             mainSourceFile: loadedTypes.MainSourceFile,
             sourceRootDirectory: boardRoot);
@@ -185,7 +184,7 @@ public static class BoardTreeLoader
         }
         catch (Exception ex) when (ex is TargetInvocationException or TypeInitializationException or InvalidDataException or KeyNotFoundException or ArgumentException)
         {
-            string formatted = EmitterHelpers.FormatExceptionDiagnostic(
+            string formatted = DiagnosticFormatter.FormatExceptionDiagnostic(
                 ex,
                 new SourceRef(sourceFile, boardType.Name),
                 boardRoot);

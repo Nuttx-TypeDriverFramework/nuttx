@@ -26,6 +26,7 @@ var work = Directory.CreateTempSubdirectory("csconfig-codegen-checks-");
 try
 {
     TestCValueEmitter();
+    TestEmitterV3Primitives();
     TestIncludeCollector();
     TestIntelHexWriter();
     TestArtifactStagingAndDeterminism(work.FullName);
@@ -149,7 +150,7 @@ static void TestCValueEmitter()
     var emptyBytes = new CBytes([], 64u);
     Assert(emptyBytes.ResolvedMaxBytes == 64u, "CBytes explicit MaxBytes mismatch.");
     Assert(new CBytes([]).ResolvedMaxBytes == 1u, "Empty CBytes default ResolvedMaxBytes must be 1.");
-    Assert(CValueEmitter.EmitInitializer(emptyBytes) == "{ .data = 0, .len = 0u }", "Empty CBytes emission mismatch.");
+    Assert(CValueEmitter.EmitInitializer(emptyBytes) == "{ .data = NULL, .len = 0u }", "Empty CBytes emission mismatch.");
     var sampleBytes = new CBytes([0x12, 0x01, 0x00, 0x02], 18u);
     Assert(CValueEmitter.EmitInitializer(sampleBytes) == "{ .data = (const uint8_t[]){ 0x12u, 0x01u, 0x00u, 0x02u }, .len = 4u }",
         "CBytes inline emission mismatch.");
@@ -202,6 +203,94 @@ static void TestCValueEmitter()
     AssertThrows<InvalidDataException>(() => CValueEmitter.EmitInitializer(new CStruct(new CType("dup_t", "<d.h>"),
         [new CField("x", new CInt(1)), new CField("x", new CInt(2))])),
         "Duplicate CStruct field must throw.");
+}
+
+static void TestEmitterV3Primitives()
+{
+    // 1. CValueValidation single source of truth
+    Assert(CValueValidation.IsValidIdentifier("foo_123") &&
+           CValueValidation.IsValidIdentifier("_bar") &&
+           !CValueValidation.IsValidIdentifier("") &&
+           !CValueValidation.IsValidIdentifier(null) &&
+           !CValueValidation.IsValidIdentifier("1abc") &&
+           !CValueValidation.IsValidIdentifier("a-b"),
+        "CValueValidation.IsValidIdentifier mismatch.");
+    Assert(CValueValidation.NormalizeIntKind(CIntKind.Hex32) == CIntKind.U32 &&
+           CValueValidation.NormalizeIntKind(CIntKind.Hex64) == CIntKind.U64 &&
+           CValueValidation.NormalizeIntKind(CIntKind.I16) == CIntKind.I16,
+        "CValueValidation.NormalizeIntKind mismatch.");
+    Assert(CValueValidation.TryValidateIntRange(255UL, CIntKind.U8, out _), "U8 max should pass.");
+    Assert(!CValueValidation.TryValidateIntRange(256UL, CIntKind.U8, out _), "U8 overflow should fail.");
+    Assert(CValueValidation.TryValidateIntRange(unchecked((ulong)(long)sbyte.MinValue), CIntKind.I8, out _), "I8 min should pass.");
+    Assert(!CValueValidation.TryValidateIntRange(unchecked((ulong)(long)(sbyte.MinValue - 1)), CIntKind.I8, out _), "I8 underflow should fail.");
+    Assert(CValueValidation.TryValidateIntRange(uint.MaxValue, CIntKind.Hex32, out _), "Hex32 max should pass.");
+    Assert(!CValueValidation.TryValidateIntRange((ulong)uint.MaxValue + 1UL, CIntKind.Hex32, out _), "Hex32 overflow should fail.");
+
+    // 2. CSourceWriter: deferred indent on empty interpolated lines & fr-FR culture invariance & macro wrapping
+    var w = new CSourceWriter();
+    w.PushIndent();
+    w.Line($"");
+    string empty = string.Empty;
+    w.Line($"{empty}");
+    w.Line("nonempty");
+    w.PopIndent();
+    Assert(w.ToString() == "\n\n  nonempty\n",
+        $"CSourceWriter empty interpolated line under indent must emit zero spaces, got: {w.ToString().Replace("\n", "\\n")}");
+
+    string RenderCultureSample()
+    {
+        var cw = new CSourceWriter();
+        cw.SectionBanner(1, "Sample");
+        cw.PushIndent();
+        cw.Line($"val = {1234567u}u; hex = 0x{0xabcd1234u:x8}u; ratio = {1.5:0.00};");
+        cw.WriteMacroCallWrapped("OS_FIELD_ARRAY",
+            ["very_long_struct_config_type_name_t", "very_long_field_identifier_name", "very_long_element_type_name_t", "g_os_fields_type_very_long_element_table", "16u"],
+            suffix: ",", maxCols: 120);
+        cw.PopIndent();
+        return cw.ToString();
+    }
+
+    var savedCulture = CultureInfo.CurrentCulture;
+    string invOut, frOut;
+    try
+    {
+        CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+        invOut = RenderCultureSample();
+        CultureInfo.CurrentCulture = new CultureInfo("fr-FR");
+        frOut = RenderCultureSample();
+    }
+    finally
+    {
+        CultureInfo.CurrentCulture = savedCulture;
+    }
+    Assert(invOut == frOut, $"CSourceWriter must be culture-invariant across fr-FR:\nINV:\n{invOut}\nFR:\n{frOut}");
+    foreach (string line in invOut.Split('\n'))
+    {
+        Assert(line.Length <= 120, $"CSourceWriter wrapped line exceeded 120 cols ({line.Length}): {line}");
+        Assert(!line.EndsWith(' ') && !line.EndsWith('\t'), $"CSourceWriter line has trailing whitespace: '{line}'");
+    }
+
+    // 3. CValueEmitter.AppendHexByteRows: zero trailing whitespace and single-space lineSuffix
+    byte[] hexSample = Enumerable.Range(0, 20).Select(i => (byte)i).ToArray();
+    var hexSb = new StringBuilder();
+    CValueEmitter.AppendHexByteRows(hexSb, hexSample, bytesPerLine: 8, indent: "    ", lineSuffix: " \\");
+    string hexText = hexSb.ToString();
+    Assert(!hexText.Contains(",  \\", StringComparison.Ordinal), $"AppendHexByteRows must not emit ',  \\':\n{hexText}");
+    Assert(hexText.Contains("0x07u, \\\n", StringComparison.Ordinal), $"AppendHexByteRows missing single-space continuation:\n{hexText}");
+
+    // 4. IncludeCollector empty CBytes -> <stddef.h> + tiered FormatDirectives
+    var emptyBytesInc = new IncludeCollector();
+    emptyBytesInc.Add(new CBytes([], 16u));
+    Assert(emptyBytesInc.FormatDirectives() == "#include <stddef.h>\n#include <stdint.h>\n",
+        $"Empty CBytes must collect <stddef.h> and <stdint.h>, got:\n{emptyBytesInc.FormatDirectives()}");
+
+    var tieredInc = new IncludeCollector();
+    tieredInc.Add("<stdint.h>");
+    tieredInc.Add("<b/hdr.h>");
+    tieredInc.Add("<a/hdr.h>");
+    string tiered = tieredInc.FormatDirectives(h => h.StartsWith("<std", StringComparison.Ordinal) ? 0 : 1);
+    Assert(tiered == "#include <stdint.h>\n\n#include <a/hdr.h>\n#include <b/hdr.h>\n",
+        $"Tiered IncludeCollector output mismatch:\n{tiered}");
 }
 
 static void TestIncludeCollector()

@@ -596,10 +596,10 @@ static const os_dtb_field_desc g_mtd_fam_fields[] =
 static const os_driver_entry g_drivers[] =
 {
   {
-    "mock,spi-mtd", &g_mock_spi_mtd_driver, g_mtd_hw_fields, 1u, 0u, 0u, 0u
+    "mock,spi-mtd", &g_mock_spi_mtd_driver, g_mtd_hw_fields, 1u, NULL, 0u, 0u
   },
   {
-    "mock,ospi-mtd", &g_mock_ospi_mtd_driver, g_mtd_hw_fields, 1u, 0u, 0u, 0u
+    "mock,ospi-mtd", &g_mock_ospi_mtd_driver, g_mtd_hw_fields, 1u, NULL, 0u, 0u
   }
 };
 

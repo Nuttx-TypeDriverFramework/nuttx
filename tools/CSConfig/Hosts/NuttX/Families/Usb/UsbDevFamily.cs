@@ -61,8 +61,6 @@ public sealed class UsbDevFamily : IFamilyPackage
 
     public string CFamilyEnumMacro => "OS_FAMILY_USB_DEV";
 
-    public string? FingerprintCapTag => "usb_dev_cap";
-
     public bool IsSessionParked => true;
 
     public string? ResetFunction => "os_usb_dev_family_reset";
@@ -449,7 +447,7 @@ public sealed class UsbDevFamily : IFamilyPackage
                 CFamilyEnumMacro: CFamilyEnumMacro));
         }
 
-        EmitterHelpers.AppendMergedNamedDomainPools(
+        StorageLayoutBuilder.AppendMergedNamedDomainPools(
             pools,
             deviceList,
             IsUsbDevFamily,

@@ -1987,7 +1987,7 @@ static const os_provider_entry g_providers[] =
 
 static const os_driver_entry g_drivers[] =
 {
-  { "test,mock-sdmmc", &g_mock_sdmmc_driver, g_sdmmc_hw_fields, 1u, 0u, 0u, 0u }
+  { "test,mock-sdmmc", &g_mock_sdmmc_driver, g_sdmmc_hw_fields, 1u, NULL, 0u, 0u }
 };
 
 static const os_storage_pool_desc g_spools[] =

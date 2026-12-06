@@ -118,17 +118,21 @@ public interface IFamilyPackage
 
     string CFamilyEnumMacro { get; }
 
-    string? FingerprintCapTag { get; }
-
     bool IsSessionParked => false;
 
     bool SupportsConsole => false;
 
     string? ConsoleOpsSymbol => null;
 
+    string? ConsoleOpsHeader => null;
+
     string? ResetFunction => null;
 
     string? PostBootFunction => null;
+
+    string? PosixBridgePathFunction => null;
+
+    string? PosixBridgePathHeader => null;
 
     /// <summary>
     /// Ascending emission rank in <c>g_os_families[]</c>; <c>boot.c</c> resets families

@@ -22,6 +22,7 @@ function(csconfig_ensure_host)
     "${_csconfig_root}/Cli/*.csproj"
     "${_csconfig_root}/Hosts/NuttX/*.cs"
     "${_csconfig_root}/Hosts/NuttX/Emitters/*.cs"
+    "${_csconfig_root}/Hosts/NuttX/Emitters/*/*.cs"
     "${_csconfig_root}/Hosts/NuttX/Families/*.cs"
     "${_csconfig_root}/Hosts/NuttX/Families/*/*.cs"
     "${_csconfig_root}/Hosts/NuttX/*.csproj"

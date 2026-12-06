@@ -105,8 +105,8 @@ var h723 = STM32H723ZGT6.Chip;
             "typed_firmware.c missing expected I2C3 driver/pool/HAL assertions/HSI clock config.");
 
         Check(devH.Contains("OS_ALIAS_I2C3", StringComparison.Ordinal), "devices.h missing OS_ALIAS_I2C3.");
-        Check(layoutLd.Contains("__os_dtb_size  = 0x00010000;", StringComparison.OrdinalIgnoreCase) &&
-              layoutLd.Contains("__os_dtb_end   = 0x080f0000;", StringComparison.OrdinalIgnoreCase),
+        Check(layoutLd.Contains("__os_dtb_size   = 0x00010000;", StringComparison.OrdinalIgnoreCase) &&
+              layoutLd.Contains("__os_dtb_end    = 0x080f0000;", StringComparison.OrdinalIgnoreCase),
             "firmware_layout.ld must reflect 64 KB DTB partition size (0x080E0000..0x080F0000).");
 
         var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, baseline: baseBaseline);
@@ -144,7 +144,7 @@ var h723 = STM32H723ZGT6.Chip;
 
     byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(dualProfile);
     byte[] dtb = PlatformDtbWriter.Write(dualProfile.MainPlatform, fp);
-    string fwC = TypedFirmwareEmitter.Emit(dualProfile, dtb, fp);
+    string fwC = TypedFirmwareEmitter.Emit(dualProfile, (uint)dtb.Length);
     Check(fwC.Contains("g_os_i2c_devs[2u]", StringComparison.Ordinal) &&
           fwC.Contains("I2C3_EV_IRQn", StringComparison.Ordinal) &&
           fwC.Contains("I2C5_EV_IRQn", StringComparison.Ordinal) &&

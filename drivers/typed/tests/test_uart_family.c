@@ -545,7 +545,7 @@ static os_result dummy_probe(const os_device_desc *d, const uint8_t *c)
 }
 
 static const os_driver g_dummy_drv = { "dummy_uart", dummy_probe, 0u, 1u, 0u, 0u };
-static const os_driver_entry g_drv_entries[1] = { { "test,uart", &g_dummy_drv, NULL, 0u, 0u, 0u, 0u } };
+static const os_driver_entry g_drv_entries[1] = { { "test,uart", &g_dummy_drv, NULL, 0u, NULL, 0u, 0u } };
 static const os_family_entry g_fam_entries[1] =
 {
   {

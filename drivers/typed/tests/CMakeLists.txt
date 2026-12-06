@@ -307,6 +307,18 @@ target_compile_definitions(typed_console_transport PRIVATE
   CONFIG_DEV_CONSOLE=1
 )
 
+typed_add_host_test(
+  NAME typed_lsdev
+  SOURCES
+    test_lsdev.c
+    "${REPO_ROOT}/apps/system/lsdev/lsdev_main.c"
+)
+target_compile_definitions(typed_lsdev PRIVATE
+  LSDEV_HOST_TEST=1
+  LSDEV_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}"
+)
+target_compile_options(typed_lsdev PRIVATE -Wshadow)
+
 typed_add_host_fuzzer(
   NAME fuzz_dtb_boot
   SOURCES fuzz_dtb_boot.c

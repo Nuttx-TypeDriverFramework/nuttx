@@ -64,8 +64,6 @@ public sealed class I2cFamily : IFamilyPackage
 
     public string CFamilyEnumMacro => "OS_FAMILY_I2C";
 
-    public string? FingerprintCapTag => "i2c_cap";
-
     public bool IsSessionParked => true;
 
     public string? ResetFunction => "os_i2c_family_reset";

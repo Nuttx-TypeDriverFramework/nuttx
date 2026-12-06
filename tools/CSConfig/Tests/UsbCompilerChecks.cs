@@ -65,7 +65,7 @@ static void TestTransportAgnosticConsoleAndExternalDeviceAliases()
     byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
     byte[] dtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
     string devH = DevicesHeaderEmitter.Emit(profile);
-    string fwC = TypedFirmwareEmitter.Emit(profile, dtb, fp);
+    string fwC = TypedFirmwareEmitter.Emit(profile, (uint)dtb.Length);
 
     Assert(devH.Contains("#include <nuttx/typed/platform.h>", StringComparison.Ordinal) &&
            devH.Contains("extern const os_device_alias g_os_alias_touch0;", StringComparison.Ordinal) &&
@@ -75,13 +75,14 @@ static void TestTransportAgnosticConsoleAndExternalDeviceAliases()
         $"devices.h must emit typed os_device_alias declarations for external OS_FAMILY_NONE SupportsAlias=true devices:\n{devH}");
 
     Assert(fwC.Contains("#include <nuttx/typed/backend/console_transport.h>", StringComparison.Ordinal) &&
-           fwC.Contains("extern const os_console_transport_ops g_os_usb_serial_console_ops;", StringComparison.Ordinal) &&
+           fwC.Contains("#include <nuttx/typed/backend/usb_serial_storage.h>", StringComparison.Ordinal) &&
+           !fwC.Contains("extern const os_console_transport_ops g_os_usb_serial_console_ops;", StringComparison.Ordinal) &&
            fwC.Contains("OS_FAMILY_FLAG_CONSOLE_CAPABLE", StringComparison.Ordinal) &&
            fwC.Contains(".console_ops = &g_os_usb_serial_console_ops", StringComparison.Ordinal) &&
            !fwC.Contains("g_os_uart_console_ops", StringComparison.Ordinal) &&
            fwC.Contains("const os_device_alias g_os_alias_touch0 = { .name = \"touch0\", .compatible = \"focaltech,ft5446u\", .optional = false };", StringComparison.Ordinal) &&
-           fwC.Contains("const os_device_alias g_os_alias_touch_opt = { .name = \"touch_opt\", .compatible = \"focaltech,ft5446u\", .optional = true };", StringComparison.Ordinal),
-        $"typed_firmware.c must wire g_os_usb_serial_console_ops and os_device_alias definitions without UART:\n{fwC}");
+           fwC.Contains("const os_device_alias g_os_alias_touch_opt =\n  { .name = \"touch_opt\", .compatible = \"focaltech,ft5446u\", .optional = true };", StringComparison.Ordinal),
+        $"typed_firmware.c must wire g_os_usb_serial_console_ops (via backend header, no mid-file extern) and os_device_alias definitions without UART:\n{fwC}");
 
     // Derived board omitting optional external alias must serialize cleanly with the same fingerprint.
     byte[] derivedDtb = PlatformDtbWriter.Write(profile.DerivedBoards[0].Platform, fp);
@@ -173,7 +174,7 @@ static void TestSynthetic64ByteAndUncachedChipCacheLinePortability()
 
     byte[] fp64 = FirmwareFingerprintEmitter.ComputeBytes(profile64);
     byte[] dtb64 = PlatformDtbWriter.Write(profile64.MainPlatform, fp64);
-    string fw64 = TypedFirmwareEmitter.Emit(profile64, dtb64, fp64);
+    string fw64 = TypedFirmwareEmitter.Emit(profile64, (uint)dtb64.Length);
 
     Assert(fw64.Contains("_Alignas(64u) static uint8_t g_os_usb_dev_storage_pool[320u];", StringComparison.Ordinal) &&
            fw64.Contains("_Alignas(64u) static uint8_t g_os_usb_bulk_storage_pool[", StringComparison.Ordinal) &&
@@ -207,7 +208,7 @@ static void TestSynthetic64ByteAndUncachedChipCacheLinePortability()
         $"Uncached chip must derive OS_DCACHE_LINE_BYTES=4, got '{dcacheSym4?.Value ?? "<missing>"}'.");
     byte[] fp4 = FirmwareFingerprintEmitter.ComputeBytes(profile4);
     byte[] dtb4 = PlatformDtbWriter.Write(profile4.MainPlatform, fp4);
-    string fw4 = TypedFirmwareEmitter.Emit(profile4, dtb4, fp4);
+    string fw4 = TypedFirmwareEmitter.Emit(profile4, (uint)dtb4.Length);
     Assert(fw4.Contains("_Alignas(4u) static uint8_t g_os_usb_dev_storage_pool[288u];", StringComparison.Ordinal) &&
            fw4.Contains("_Alignas(4u) static uint8_t g_os_adc_stream_ring_pool[", StringComparison.Ordinal) &&
            !fw4.Contains("_Alignas(32u)", StringComparison.Ordinal),
@@ -279,7 +280,7 @@ static void TestUsbNetAndFourInOneCompositeEndToEnd()
     byte[] mainDtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
     byte[] hsDtb = PlatformDtbWriter.Write(profile.DerivedBoards[0].Platform, fp);
     byte[] noUsbDtb = PlatformDtbWriter.Write(profile.DerivedBoards[1].Platform, fp);
-    string fwC = TypedFirmwareEmitter.Emit(profile, mainDtb, fp);
+    string fwC = TypedFirmwareEmitter.Emit(profile, (uint)mainDtb.Length);
     string devH = DevicesHeaderEmitter.Emit(profile);
 
     Assert(hsDtb.Length > mainDtb.Length && noUsbDtb.Length < mainDtb.Length,
@@ -289,7 +290,7 @@ static void TestUsbNetAndFourInOneCompositeEndToEnd()
            fwC.Contains("OS_FAMILY_USB_NET", StringComparison.Ordinal) &&
            fwC.Contains("os_usb_net_driver", StringComparison.Ordinal) &&
            fwC.Contains("os_usb_net_family_config_t", StringComparison.Ordinal) &&
-           fwC.Contains(".max_count = 6u", StringComparison.Ordinal),
+           fwC.Contains("OS_FIELD_BYTES(os_usb_net_family_config_t, mac, 6u)", StringComparison.Ordinal),
         "typed_firmware.c must emit usb_net pools, driver, family_config schema, and 6-byte MAC CBytes limit.");
     Assert(devH.Contains("os_usb_net_alias g_os_alias_usb_net0", StringComparison.Ordinal) &&
            devH.Contains("#define OS_ALIAS_USB_NET0", StringComparison.Ordinal),
@@ -353,7 +354,7 @@ static void TestUsbMscFamilyEndToEnd()
     byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
     byte[] mainDtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
     byte[] hsDtb = PlatformDtbWriter.Write(profile.DerivedBoards[0].Platform, fp);
-    string fwC = TypedFirmwareEmitter.Emit(profile, mainDtb, fp);
+    string fwC = TypedFirmwareEmitter.Emit(profile, (uint)mainDtb.Length);
     string devH = DevicesHeaderEmitter.Emit(profile);
 
     Assert(hsDtb.Length > mainDtb.Length, "HS derived MSC DTB must be larger than FS DTB.");
@@ -420,7 +421,7 @@ static void TestUsbSerialAndBulkFamiliesEndToEnd()
     byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
     byte[] mainDtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
     byte[] hsDtb = PlatformDtbWriter.Write(profile.DerivedBoards[0].Platform, fp);
-    string fwC = TypedFirmwareEmitter.Emit(profile, mainDtb, fp);
+    string fwC = TypedFirmwareEmitter.Emit(profile, (uint)mainDtb.Length);
     string devH = DevicesHeaderEmitter.Emit(profile);
 
     Assert(hsDtb.Length > mainDtb.Length, "HS derived DTB must be larger than FS DTB.");
@@ -488,7 +489,7 @@ static void TestUsbDevFamilyRegistrationAndCodegen()
     byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
     byte[] mainDtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
     byte[] hsDtb = PlatformDtbWriter.Write(profile.DerivedBoards[0].Platform, fp);
-    string fwC = TypedFirmwareEmitter.Emit(profile, mainDtb, fp);
+    string fwC = TypedFirmwareEmitter.Emit(profile, (uint)mainDtb.Length);
     string devH = DevicesHeaderEmitter.Emit(profile);
 
     Assert(hsDtb.Length > mainDtb.Length, "HS derived DTB must include hs_config_desc & device_qualifier_desc.");
@@ -496,11 +497,11 @@ static void TestUsbDevFamilyRegistrationAndCodegen()
            fwC.Contains("g_os_usb_dev_storage_pool", StringComparison.Ordinal) &&
            fwC.Contains("OS_FAMILY_USB_DEV", StringComparison.Ordinal),
         "typed_firmware.c must emit usb_dev device/storage pools tagged with OS_FAMILY_USB_DEV.");
-    Assert(fwC.Contains(".max_count = 1024u", StringComparison.Ordinal) &&
-           fwC.Contains(".max_count = 512u", StringComparison.Ordinal) &&
-           fwC.Contains(".max_count = 256u", StringComparison.Ordinal) &&
-           fwC.Contains(".max_count = 18u", StringComparison.Ordinal) &&
-           fwC.Contains(".max_count = 10u", StringComparison.Ordinal),
+    Assert(fwC.Contains("OS_FIELD_BYTES(os_usb_dev_family_config_t, fs_config_desc, 1024u)", StringComparison.Ordinal) &&
+           fwC.Contains("OS_FIELD_BYTES(os_usb_dev_family_config_t, string_table, 512u)", StringComparison.Ordinal) &&
+           fwC.Contains("OS_FIELD_BYTES(os_usb_dev_family_config_t, bos_desc, 256u)", StringComparison.Ordinal) &&
+           fwC.Contains("OS_FIELD_BYTES(os_usb_dev_family_config_t, device_desc, 18u)", StringComparison.Ordinal) &&
+           fwC.Contains("OS_FIELD_BYTES(os_usb_dev_family_config_t, device_qualifier_desc, 10u)", StringComparison.Ordinal),
         "typed_firmware.c must emit all fixed CBytes MaxBytes limits for Gate 1 FS->HS upgrade.");
     Assert(devH.Contains("os_usb_dev_alias g_os_alias_usb_main", StringComparison.Ordinal) &&
            devH.Contains("#define OS_ALIAS_USB_MAIN", StringComparison.Ordinal),
@@ -614,13 +615,14 @@ static void TestCBytesSchemaMergeValidationAndFingerprint()
 
     byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
     byte[] mainDtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
-    string fwC = TypedFirmwareEmitter.Emit(profile, mainDtb, fp);
+    string fwC = TypedFirmwareEmitter.Emit(profile, (uint)mainDtb.Length);
 
     // Verify TypedFirmwareEmitter emits _Generic(..., os_dtb_bytes: OS_DTB_FIELD_BYTES) and exact max_count!
     Assert(fwC.Contains("os_dtb_bytes: OS_DTB_FIELD_BYTES", StringComparison.Ordinal),
         "TypedFirmwareEmitter must emit _Generic type-checked OS_DTB_FIELD_BYTES.");
-    Assert(fwC.Contains(".max_count = 64u", StringComparison.Ordinal) &&
-           fwC.Contains(".max_count = 128u", StringComparison.Ordinal),
+    Assert(fwC.Contains("OS_FIELD_BYTES(", StringComparison.Ordinal) &&
+           fwC.Contains(", payload, 64u)", StringComparison.Ordinal) &&
+           fwC.Contains(", opt_payload, 128u)", StringComparison.Ordinal),
         "TypedFirmwareEmitter must emit merged CBytes max_count values (64u and 128u).");
 
     // Derived board exceeding firmware CBytes max_count must fail with OSCFG_VALUE_RANGE
@@ -646,7 +648,7 @@ static void TestCBytesSchemaMergeValidationAndFingerprint()
     Assert(!fp.SequenceEqual(fpBig), "Firmware fingerprint must change when CBytes MaxBytes changes.");
 
     byte[] bigDtb = PlatformDtbWriter.Write(bigProfile.MainPlatform, fpBig);
-    string bigFwC = TypedFirmwareEmitter.Emit(bigProfile, bigDtb, fpBig);
+    string bigFwC = TypedFirmwareEmitter.Emit(bigProfile, (uint)bigDtb.Length);
     uint smallArena = ExtractArenaBytes(fwC);
     uint bigArena = ExtractArenaBytes(bigFwC);
     Assert(bigArena >= smallArena + 4096u,
@@ -663,7 +665,7 @@ static void TestCBytesArenaBudgetRegressions()
         var profile = HardwareProfile.From(main, derivedBoards: [(derived, "derived_proto.cs")], mainSourceFile: "main_proto.cs");
         byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
         byte[] dtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
-        string fwC = TypedFirmwareEmitter.Emit(profile, dtb, fp);
+        string fwC = TypedFirmwareEmitter.Emit(profile, (uint)dtb.Length);
         uint arena = ExtractArenaBytes(fwC);
         Assert(arena >= 8192u + 512u,
             $"[A1-1](a) Schema-only CBytes MaxBytes=8192 must reserve arena >= 8704, got {arena}.");
@@ -676,7 +678,7 @@ static void TestCBytesArenaBudgetRegressions()
         var profile = HardwareProfile.From(main, derivedBoards: [(derived, "derived_dual.cs")], mainSourceFile: "main_dual.cs");
         byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
         byte[] dtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
-        string fwC = TypedFirmwareEmitter.Emit(profile, dtb, fp);
+        string fwC = TypedFirmwareEmitter.Emit(profile, (uint)dtb.Length);
         uint arena = ExtractArenaBytes(fwC);
         Assert(arena >= 16384u + 512u,
             $"[A1-1](b) Merged dual-device 8192B schema must reserve arena >= 16896, got {arena}.");
@@ -689,7 +691,7 @@ static void TestCBytesArenaBudgetRegressions()
         var profile = HardwareProfile.From(main, derivedBoards: [(derived, "derived_also.cs")], mainSourceFile: "main_also.cs");
         byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
         byte[] dtb = PlatformDtbWriter.Write(profile.MainPlatform, fp);
-        string fwC = TypedFirmwareEmitter.Emit(profile, dtb, fp);
+        string fwC = TypedFirmwareEmitter.Emit(profile, (uint)dtb.Length);
         uint arena = ExtractArenaBytes(fwC);
         Assert(arena >= 8192u + 512u,
             $"[A1-1](c) AlsoSupport CBytes driver must reserve arena >= 8704, got {arena}.");

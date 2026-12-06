@@ -931,7 +931,7 @@ static const os_provider_entry g_test_providers[] =
 
 static const os_driver_entry g_test_drivers[] =
 {
-  { "test,mock-block", &g_mock_block_driver, g_block_hw_fields, 1u, 0u, 0u, 0u }
+  { "test,mock-block", &g_mock_block_driver, g_block_hw_fields, 1u, NULL, 0u, 0u }
 };
 
 static const os_storage_pool_desc g_test_spools[] =
@@ -3488,6 +3488,66 @@ static int test_block_get_state_and_ev_all(void)
   return 0;
 }
 
+/* T14: Real os_block_posix_bridge_path() read-only family hook verification */
+static int test_block_posix_bridge_path(void)
+{
+  const os_device_desc *dev;
+  os_device_desc scratch;
+  const char *p;
+  uint32_t dtb_len;
+
+  /* 1) Bridged block device ("/dev/sd0") -> returns "/dev/sd0" */
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  dtb_len = build_block_dtb("/dev/sd0", 1024u, g_dtb_blob, sizeof(g_dtb_blob));
+  TEST_CHECK(dtb_len > 0u);
+  init_boot_desc(g_dtb_blob, dtb_len);
+  TEST_CHECK(os_platform_boot(g_dtb_blob, dtb_len, &g_boot_desc).code == OS_OK);
+
+  dev = os_platform_find_by_name("sd0");
+  TEST_CHECK(dev != NULL);
+  p = os_block_posix_bridge_path(dev);
+  TEST_CHECK(p != NULL && strcmp(p, "/dev/sd0") == 0);
+
+  /* Defensive checks: NULL, wrong family, non-READY states, unaligned runtime */
+  TEST_CHECK(os_block_posix_bridge_path(NULL) == NULL);
+
+  scratch = *dev;
+  scratch.family = OS_FAMILY_UART;
+  TEST_CHECK(os_block_posix_bridge_path(&scratch) == NULL);
+
+  scratch = *dev;
+  scratch.state = OS_DEVICE_STATE_FAILED;
+  TEST_CHECK(os_block_posix_bridge_path(&scratch) == NULL);
+
+  scratch = *dev;
+  scratch.state = OS_DEVICE_STATE_UNPROBED;
+  TEST_CHECK(os_block_posix_bridge_path(&scratch) == NULL);
+
+  scratch = *dev;
+  scratch.runtime = dev->runtime + 1u;
+  TEST_CHECK(os_block_posix_bridge_path(&scratch) == NULL);
+
+  /* After family reset, must return NULL */
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  TEST_CHECK(os_block_posix_bridge_path(dev) == NULL);
+
+  /* 2) Raw (unbridged, empty vfs_path) block device -> returns NULL */
+  dtb_len = build_block_dtb("", 1024u, g_dtb_blob, sizeof(g_dtb_blob));
+  TEST_CHECK(dtb_len > 0u);
+  init_boot_desc(g_dtb_blob, dtb_len);
+  TEST_CHECK(os_platform_boot(g_dtb_blob, dtb_len, &g_boot_desc).code == OS_OK);
+
+  dev = os_platform_find_by_name("sd0");
+  TEST_CHECK(dev != NULL);
+  TEST_CHECK(os_block_posix_bridge_path(dev) == NULL);
+
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  return 0;
+}
+
 int main(void)
 {
   int rc = 0;
@@ -3544,6 +3604,10 @@ int main(void)
   if (rc == 0)
     {
       rc = test_block_get_state_and_ev_all();
+    }
+  if (rc == 0)
+    {
+      rc = test_block_posix_bridge_path();
     }
 
   CloseHandle(g_mock_hw.read_entered_event);

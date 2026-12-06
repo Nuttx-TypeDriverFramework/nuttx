@@ -17,8 +17,6 @@ public sealed class UsbBulkFamily : IFamilyPackage
     private static readonly CType U8Type = new("uint8_t", "<stdint.h>");
     private static readonly CType FamilyConfigStructType =
         new("os_usb_bulk_family_config_t", "<nuttx/typed/backend/usb_bulk_storage.h>");
-    internal static readonly CType DriverConfigStructType =
-        new("os_usb_bulk_driver_config_t", "<nuttx/typed/backend/usb_bulk_storage.h>");
 
     private static readonly CValue FamilyConfigSchemaPrototype = new CStruct(
         FamilyConfigStructType,
@@ -32,12 +30,6 @@ public sealed class UsbBulkFamily : IFamilyPackage
             new CField("first_interface", new CInt(0u, CIntKind.U8)),
             new CField("ep_bulk_in", new CInt(1u, CIntKind.U8)),
             new CField("ep_bulk_out", new CInt(1u, CIntKind.U8))
-        ]);
-
-    internal static readonly CValue DriverConfigValue = new CStruct(
-        DriverConfigStructType,
-        [
-            new CField("reserved", new CInt(0u, CIntKind.U8))
         ]);
 
     public static FamilyRef Ref { get; } = new(
@@ -55,7 +47,7 @@ public sealed class UsbBulkFamily : IFamilyPackage
         Header: "<nuttx/typed/backend/usb_bulk_storage.h>",
         ConfigSymbol: "OS_USB_BULK",
         Family: Ref,
-        ConfigSchema: DriverConfigValue);
+        ConfigSchema: null);
 
     public static UsbBulkFamily Package { get; } = new();
 
@@ -64,8 +56,6 @@ public sealed class UsbBulkFamily : IFamilyPackage
     public FamilyRef Family => Ref;
 
     public string CFamilyEnumMacro => "OS_FAMILY_USB_BULK";
-
-    public string? FingerprintCapTag => "usb_bulk_cap";
 
     public string? ResetFunction => "os_usb_bulk_family_reset";
 
@@ -439,7 +429,7 @@ public sealed class UsbBulkFamily : IFamilyPackage
                 CFamilyEnumMacro: CFamilyEnumMacro));
         }
 
-        EmitterHelpers.AppendMergedNamedDomainPools(
+        StorageLayoutBuilder.AppendMergedNamedDomainPools(
             pools,
             deviceList,
             IsUsbBulkFamily,
@@ -478,7 +468,7 @@ public sealed record UsbBulk : DeviceNode, IUsbBulkFunctionNode, IBindableDevice
     public override DriverRef Driver => UsbBulkFamily.BuiltInDriver;
     public override InitLevel Level => InitLevel.External;
     public override IEnumerable<ResourceUse> Resources => [];
-    public override CValue HwConfig => UsbBulkFamily.DriverConfigValue;
+    public override CValue HwConfig => CNull.Value;
 
     public UsbFunctionKind FunctionKind => UsbFunctionKind.VendorBulk;
     public string InterfaceName { get; init; } = "USB Vendor Bulk";

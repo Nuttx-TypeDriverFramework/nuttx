@@ -148,6 +148,14 @@ os_onchip_heap_table_entries(const os_onchip_heap_table_header *hdr)
                                                    sizeof(*hdr));
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+#  define OS_ONCHIP_HEAPS_ATTR __attribute__((used, externally_visible))
+#elif defined(__clang__)
+#  define OS_ONCHIP_HEAPS_ATTR __attribute__((used))
+#else
+#  define OS_ONCHIP_HEAPS_ATTR /* empty */
+#endif
+
 typedef struct os_memory_topology
 {
   const os_memory_window *windows;

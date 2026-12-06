@@ -562,8 +562,8 @@ static const os_driver g_mock_stream_drv =
 
 static const os_driver_entry g_drv_entries[2] =
 {
-  { "test,adc",        &g_mock_adc_drv,    NULL, 0u, 0u, 0u, 0u },
-  { "test,adc-stream", &g_mock_stream_drv, NULL, 0u, 0u, 0u, 0u }
+  { "test,adc",        &g_mock_adc_drv,    NULL, 0u, NULL, 0u, 0u },
+  { "test,adc-stream", &g_mock_stream_drv, NULL, 0u, NULL, 0u, 0u }
 };
 
 static const os_family_entry g_fam_entries[2] =

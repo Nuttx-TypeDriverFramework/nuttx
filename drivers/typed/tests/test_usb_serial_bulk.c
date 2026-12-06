@@ -680,31 +680,29 @@ static os_result mock_udc_probe(const os_device_desc *dev,
            : os_typed_res(OS_INVALID_ARGUMENT, OS_DOMAIN_USB, 0u, 0u);
 }
 
-static os_result wrap_serial_probe(const os_device_desc *dev,
-                                   const os_usb_serial_hw_config *cfg)
+static os_result wrap_serial_probe(const os_device_desc *dev)
 {
   os_device_desc *mdev = (os_device_desc *)(uintptr_t)dev;
   mdev->family_config = (uint8_t *)&g_ser_fcfg;
-  return os_usb_serial_driver.probe(dev, (const uint8_t *)cfg);
+  return os_usb_serial_driver.probe(dev, NULL);
 }
 
-static os_result wrap_bulk_probe(const os_device_desc *dev,
-                                 const os_usb_bulk_hw_config *cfg)
+static os_result wrap_bulk_probe(const os_device_desc *dev)
 {
   os_device_desc *mdev = (os_device_desc *)(uintptr_t)dev;
   mdev->family_config = (uint8_t *)&g_bulk_fcfg;
-  return os_usb_bulk_driver.probe(dev, (const uint8_t *)cfg);
+  return os_usb_bulk_driver.probe(dev, NULL);
 }
 
 OS_DRIVER(test_udc_driver, struct dummy_hw_cfg, mock_udc_probe);
-OS_DRIVER(test_wrap_serial_driver, os_usb_serial_hw_config, wrap_serial_probe);
-OS_DRIVER(test_wrap_bulk_driver, os_usb_bulk_hw_config, wrap_bulk_probe);
+OS_DRIVER_NO_CONFIG(test_wrap_serial_driver, wrap_serial_probe);
+OS_DRIVER_NO_CONFIG(test_wrap_bulk_driver, wrap_bulk_probe);
 
 static const os_driver_entry g_drv_entries[3] =
 {
-  { "test,usb-udc", &test_udc_driver, NULL, 0u, 0u, 0u, 0u },
-  { "typed,usb-cdc-acm", &test_wrap_serial_driver, NULL, 0u, 0u, 0u, 0u },
-  { "typed,usb-vendor-bulk", &test_wrap_bulk_driver, NULL, 0u, 0u, 0u, 0u }
+  { "test,usb-udc", &test_udc_driver, NULL, 0u, NULL, 0u, 0u },
+  { "typed,usb-cdc-acm", &test_wrap_serial_driver, NULL, 0u, NULL, 0u, 0u },
+  { "typed,usb-vendor-bulk", &test_wrap_bulk_driver, NULL, 0u, NULL, 0u, 0u }
 };
 
 static const os_provider_entry g_prov_entries[2] =

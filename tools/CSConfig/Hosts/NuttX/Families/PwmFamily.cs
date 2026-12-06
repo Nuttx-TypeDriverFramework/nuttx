@@ -70,8 +70,6 @@ public sealed class PwmFamily : IFamilyPackage
 
     public string CFamilyEnumMacro => "OS_FAMILY_PWM";
 
-    public string? FingerprintCapTag => "pwm_cap";
-
     public string? ResetFunction => "os_pwm_family_reset";
 
     public int TeardownOrder => 15;

@@ -1580,8 +1580,7 @@ static const os_usb_function_ops g_usb_net_fn_ops =
  * Driver Probe & Family Reset
  * ========================================================================= */
 
-static os_result usb_net_probe(const os_device_desc *dev,
-                               const os_usb_net_driver_config_t *hw_cfg)
+static os_result usb_net_probe(const os_device_desc *dev)
 {
   const os_usb_net_family_config_t *cfg;
   os_usb_net_instance *inst;
@@ -1592,7 +1591,6 @@ static os_result usb_net_probe(const os_device_desc *dev,
   uint32_t align_unit;
   os_result res;
   irqstate_t flags;
-  (void)hw_cfg;
 
   if (dev == NULL || dev->family != OS_FAMILY_USB_NET ||
       dev->runtime == NULL || dev->family_config == NULL ||
@@ -1756,7 +1754,7 @@ static os_result usb_net_probe(const os_device_desc *dev,
   return OS_RESULT_OK;
 }
 
-OS_DRIVER(os_usb_net_driver, os_usb_net_hw_config, usb_net_probe);
+OS_DRIVER_NO_CONFIG(os_usb_net_driver, usb_net_probe);
 
 void os_usb_net_family_reset(void)
 {

@@ -69,8 +69,6 @@ public sealed class EthFamily : IFamilyPackage
 
     public string CFamilyEnumMacro => "OS_FAMILY_ETH";
 
-    public string? FingerprintCapTag => "eth_cap";
-
     public string? ResetFunction => "os_eth_family_reset";
 
     public int TeardownOrder => 26;

@@ -1819,7 +1819,7 @@ static int test_i2c_dtb_boot_alias_and_path(void)
 
   const os_driver_entry drivers[] =
   {
-    { "mock,i2c", &g_mock_i2c_driver, g_i2c_hw_fields, 1u, 0u, 0u, 0u }
+    { "mock,i2c", &g_mock_i2c_driver, g_i2c_hw_fields, 1u, NULL, 0u, 0u }
   };
   const os_provider_entry providers[] =
   {

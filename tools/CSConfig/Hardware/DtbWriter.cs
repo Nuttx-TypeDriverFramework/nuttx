@@ -143,7 +143,7 @@ public sealed class DtbWriter
         const uint reserveOffset = 40;
         const uint structOffset = reserveOffset + 16;
         var stringsOffset = checked(structOffset + structSize);
-        var total = checked(stringsOffset + stringSize);
+        var total = checked((stringsOffset + stringSize + 3u) & ~3u);
         var output = new byte[checked((int)total)];
         var header = output.AsSpan();
         BinaryPrimitives.WriteUInt32BigEndian(header[0..4], Magic);
