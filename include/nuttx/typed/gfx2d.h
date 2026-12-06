@@ -45,7 +45,11 @@ typedef enum os_gfx2d_caps
 /* 2D raster operation tag (0 is invalid for zero-init safety).
  * All blending uses straight (unpremultiplied) Porter-Duff SrcOver with
  * canonical 32-bit color values 0xAARRGGBB (A=[31:24], R=[23:16], G=[15:8],
- * B=[7:0]).
+ * B=[7:0]). When A_out == 0 (A_fg == 0 && A_bg == 0), output alpha is 0x00
+ * and RGB channels are hardware-defined (e.g. 0x00 or 0xFF on saturating
+ * hardware dividers). Fixed-point 8-bit arithmetic allows up to +/-1 LSB vs
+ * ideal rounded reference (up to +/-2 LSB for two-stage ALPHA_MULTIPLY /
+ * MASK_BLEND with opacity < 0xFF due to double truncation).
  */
 typedef enum os_gfx2d_op
 {

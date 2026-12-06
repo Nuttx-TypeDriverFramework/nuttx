@@ -622,14 +622,15 @@ OS_FAMILY_GFX2D = 18u
 
 $$A_{\text{out}} = A_{\text{fg}} + A_{\text{bg}} - \frac{A_{\text{fg}} \cdot A_{\text{bg}}}{255}$$
 
-$$(A_{\text{out}}, C_{\text{out}}) = \begin{cases} (0, 0), & A_{\text{out}} = 0 \\[4pt] \left(A_{\text{out}},\; \dfrac{C_{\text{fg}} \cdot A_{\text{fg}} + C_{\text{bg}} \cdot A_{\text{bg}} \cdot (1 - A_{\text{fg}} / 255)}{A_{\text{out}}}\right), & A_{\text{out}} > 0 \end{cases}$$
+$$(A_{\text{out}}, C_{\text{out}}) = \begin{cases} (0,\; C_{\text{unspec}}), & A_{\text{out}} = 0 \\[4pt] \left(A_{\text{out}},\; \dfrac{C_{\text{fg}} \cdot A_{\text{fg}} + C_{\text{bg}} \cdot A_{\text{bg}} \cdot (1 - A_{\text{fg}} / 255)}{A_{\text{out}}}\right), & A_{\text{out}} > 0 \end{cases}$$
 
 当背景不透明（$A_{\text{bg}} = 255$，如 `RGB565`/`RGB888`/`BGR888`/`XRGB8888`/`XBGR8888`）时退化为：
 
 $$A_{\text{out}} = 255, \qquad C_{\text{out}} = \frac{C_{\text{fg}} \cdot A_{\text{fg}} + C_{\text{bg}} \cdot (255 - A_{\text{fg}})}{255}$$
 
-> **精度、预乘与 `X` 通道契约**：
-> - 硬件 8-bit 定点除法允许 **±1 LSB** 舍入误差（Host 参考与真板单测均以 `|hw - ref| <= 1` 核验）；
+> **精度、零 Alpha、预乘与 `X` 通道契约（STM32H743XIH6 Rev V 硅片实测验证）**：
+> - **$A_{\text{out}} = 0$（$A_{\text{fg}} = 0 \land A_{\text{bg}} = 0$）**：输出 Alpha **严格保证为 `0x00`**，但直通 Alpha 下的 RGB 通道**由硬件定义（未指定）**——软件参考实现通常输出 `0x00000000`，而 **STM32H743 Rev V Chrom-ART 实片在无符号 `0/0` 除法时将 RGB 饱和钳位为 `0xFF`（输出 `0x00FFFFFF`）**；
+> - **定点舍入/截断误差**：单级 8-bit 定点除法（`FILL_BLEND`、无乘法调制的 `BLEND`/`BLEND_BG`、`ink_a == 0xFF` 的 `MASK_BLEND`）相对理想四舍五入参考允许 **±1 LSB**（`|hw - ref| <= 1`）；当启用两级 Alpha 乘法调制（`OS_GFX2D_ALPHA_MULTIPLY` 或 `ink_a < 0xFF` 的 `OS_GFX2D_OP_MASK_BLEND`，对应 `DMA2D_COMBINE_ALPHA` + SrcOver 混合器**双重截断 `/255`**）时，允许 **±2 LSB**（`|hw - ref| <= 2`，全输入空间 $[0..255]^4$ 严格上界为 `round255(round255) - floor255(floor255) ∈ [-1, +2]`；H743 Rev V 实片实证：`MASK_BLEND` 槽 5 像素 `(86,1)`，`cov=47 (0x2F)`、`ink=0x80C13953`、`bg=0xFF102030`，硬件 `a_hw = floor(128×47/255) = 23`、`R_hw = floor((193×23 + 16×232)/255) = floor(8151/255) = 31 (0x1F)`，理想四舍五入 `eff_a = 24`、`R_ref = 33 (0x21)`，实测 `0xFF1F2233` vs `0xFF212233`）；
 > - 若上层图形库（Skia / Avalonia）使用**预乘 Alpha** 纹理，不得直接套用 Straight SrcOver，须转为直通 Alpha 资产或由软件合成；
 > - `XRGB8888` / `XBGR8888`：**读取时**始终强制 $A = 255$；**写入时** `FILL` 与 `BLIT(PFC)` 规范化写入 `X = 0xFF`，`BLIT(同格式 M2M)` 原始拷贝 4 字节，`BLEND*` 若 `bg` 为半透明（如 `ARGB8888`）则写出混合后 $A_{\text{out}}$（读端始终忽略 `X`）。
 
@@ -1405,6 +1406,9 @@ _Static_assert((offsetof(struct os_gfx2d_dev, sync_storage) %
    ```
    > 在 `BLEND*` 中 `dst_is_xrgb` 传 `false`（不可覆写 `FG`/`BG` 混合用 Alpha）；若 `bg` 不透明（常见场景），$A_{\text{out}} = 255$；若 `bg` 为半透明 `ARGB8888` 混合输出至 `XRGB`/`XBGR`，`X` 字节写出混合后 $A_{\text{out}}$（读端始终忽略 `X`）。
 3. **`FGCOLR` / `BGCOLR` 保留位清零**：`M2M_BLEND_FG` 与 `M2M_BLEND_BG` 传入 `HAL_DMA2D_BlendingStart_IT()` 的颜色字必须 `& 0x00FFFFFFu`。
+4. **STM32H743 Rev V Chrom-ART 实片定点算术特性（已实板核验）**：
+   - 当 $A_{\text{fg}} = 0 \land A_{\text{bg}} = 0$（$A_{\text{out}} = 0$）时，硬件无符号 `0/0` 除法将输出 RGB 饱和为 `0xFF`，写出 **`0x00FFFFFF`**（输出 `A == 0x00` 严格正确）；
+   - `DMA2D_COMBINE_ALPHA` 阶段与 SrcOver 混合阶段均采用向零截断 `/255`（非四舍五入），且混合阶段排除纯 `>> 8` 近似（实片通过了槽 3 `(54,4)` `B=0x6B` 而 `>> 8` 会产生 `0x6A`），两级截断叠加相对四舍五入参考最大偏差 **`±2 LSB`**（详见 §3.2）。
 
 ### 5.3 六项已实证 ST `HAL_DMA2D` 陷阱与纯 HAL 宏防线
 
@@ -1733,7 +1737,7 @@ disp.Present(ref fb.Raw, default, OsDisplayPresentMode.Sync, ct, deadlineMs: 100
 
 1. **Clang ASan C 单测（`test_surface.c` & `test_gfx2d_family.c`）**：
    - **双行带状态机全 22 条迁移**：`alloc` 免二次清零、`wrap_rw` 惰性 `crop=F` + partial `present(dirty)` 必清整帧、`map_cpu_rect([0,10)) + [590,600)` 合并后 `present(dirty)` 必清整帧、`map_cpu_rect` 3 场景（不相交 0 B / 部分重叠全量 `INV(H)` / Case A 吞并 `H`）、`map_cpu(RW)` 继承旧 `crop=F`、`wrap_ro` 拦截未映射野指针 `0xDEAD0000` & `OS_MEMORY_ACCESS_NONE`、Flash `wrap_ro` 0 Clean、RAM `wrap_ro` 首读 Clean、FreeType `stride=13` 紧排 `A8`、`RO` 映射保留 `C` 且 `GFX2D(src)` 重叠 `C` 触发 `CLEAN(C)`、`MIXED` 态 `_map_state == RW` 下 `sync_for_cpu_read()` 仍 `INV(H)`、Phase 2 `sync` 失败零副作用、`OS_DOMAIN_CORE` 报错域、嵌套 `map_cpu_ro()` → `OS_BUSY`、`OS_SURFACE_DEVICE_MANAGED` 拦截 `os_surface_free()`、**`os_display_present()` 拒绝 `gfx2d_surface_alloc()` 表面**；
-   - **代数命令、自然对齐与能力校验**：6 种 `op` + 6 个 `static inline`（含 `os_gfx2d_blend_bg`）像素级比对（含 $A_{\text{out}} = 0 \implies (0, 0)$、`XRGB`/`XBGR` `X=0xFF`、`A8` 仅限 `MASK_BLEND`）、`CAP_*` 缺失拒收、`!CAP_BYTE_STRIDE` 拒收 `stride % bpp != 0`、`alpha_mode > MULTIPLY` 拒收、16-bpp 奇址/奇步长与 32-bpp 非 4 B 址/步长返 `OS_ALIGNMENT_ERROR`；
+   - **代数命令、自然对齐与能力校验**：6 种 `op` + 6 个 `static inline`（含 `os_gfx2d_blend_bg`）像素级比对（Host Mock 在 $A_{\text{out}} = 0$ 时返回 `(0, 0)`，硬件契约要求 `A == 0x00` 且 RGB 未指定；`XRGB`/`XBGR` `X=0xFF`、`A8` 仅限 `MASK_BLEND`）、`CAP_*` 缺失拒收、`!CAP_BYTE_STRIDE` 拒收 `stride % bpp != 0`、`alpha_mode > MULTIPLY` 拒收、16-bpp 奇址/奇步长与 32-bpp 非 4 B 址/步长返 `OS_ALIGNMENT_ERROR`；
    - **内存可达性与闭区间重叠**：DTCM / ITCM / `D3_SRAM4` 返 `OS_DMA_UNREACHABLE`；32-bit 高地址回绕边界闭区间重叠检测；物理别名 2D 不相交放行、精确原地同 `bpp` 放行、原地异 `bpp` 与错位重叠返 `OS_GFX2D_ERR_OVERLAP_HAZARD`；
    - **多会话并发 & 迭代/ISR 链式批处理**：同步 `OS_OK` Mock（验证 0 递归无自旋锁重入）与异步 `OS_PENDING` Mock；`count = 0 / 1 / 16`（单块 0 二次 `resolve_range`）/ `50`（跨 4 块 + 后续块重验 TOCTOU 注入）；ISR 链式 `start()` 返回错误立即唤醒不挂死；`abort()` 上升沿单次 post；`abort_hw()` 后重读最终 `chunk_completed` 覆盖 `TCIF` 竞态；双会话 `abort(sess_B)` 不中断 `sess_A`；`close()` 并发重复返 `OS_BUSY`、超时可重试、16-bit `session_id` 回绕跳活跃 ID、`os_gfx2d_family_reset()` 未开钟时不调 `abort_hw()`、`get_info()`/`get_state()` ISR 安全。
 2. **Host C# 单测（`Gfx2dFamilyChecks.cs` & `BlockFamilyChecks.cs`）**：
@@ -1749,8 +1753,8 @@ disp.Present(ref fb.Raw, default, OsDisplayPresentMode.Sync, ct, deadlineMs: 100
 | `typed_gfx2d_test fill` | 全部 9 种可写格式 `R2M` 填充（含 `BGR888`/`ABGR8888` R↔B 预交换与 `XRGB8888` `X==0xFF`） |
 | `typed_gfx2d_test lom` | `DMA2D_LOM_BYTES`：`480×272` (`stride=1472 B`)、`800×480` (`2432 B`)、`1024×600` (`3136 B`) 0 像素斜移 |
 | `typed_gfx2d_test pfc` | `RGB565`/`ARGB1555`/`ARGB4444`/`ARGB8888`/`ABGR8888`/`XRGB8888(X=0x00)` → `RGB888`/`XRGB8888`/`ARGB8888`（核验 `RGB888 -> XRGB8888` `X==0xFF`！） |
-| `typed_gfx2d_test blend` | `FILL_BLEND`（含 `A=0xFF` 快径）、原地与 3 表面 `BLEND`、`BLEND_BG`（含 $A_{\text{out}}=0$ 零值），`|hw - ref| <= 1 LSB` |
-| `typed_gfx2d_test mask` | Flash `const` 1 B 紧排 `A8` + RAM FreeType 奇步长 `stride=13` `A8`（`0xFFFFFFFF` & `0x8000FF80`）核对 |
+| `typed_gfx2d_test blend` | `FILL_BLEND`（含 `A=0xFF` 快径）、原地与 3 表面 `BLEND`、`BLEND_BG`（$A_{\text{out}}=0$ 严格断言 `A==0x00`、RGB 未指定；$A_{\text{out}}>0$ `\|hw - ref\| <= 1 LSB`） |
+| `typed_gfx2d_test mask` | Flash `const` 1 B 紧排 `A8` + RAM FreeType 奇步长 `stride=13` `A8`（`ink_a=0xFF` `<= 1 LSB`，`ink_a<0xFF` 两级 `COMBINE_ALPHA` 截断 `<= 2 LSB`）核对 |
 | `typed_gfx2d_test batch` | 一次提交 128 条混合命令，核对 `*out_completed == 128` 与单批 `fill(offscreen) -> blit(offscreen -> fb)` 0 中间同步 |
 | `typed_gfx2d_test bench` | `AXI_SRAM` & `SDRAM` 上 DMA2D vs CPU `memcpy`/`memset`/软件混合吞吐量（MB/s）与 LTDC 并发耗时（校核 `FILL ~12–17 ms`, `BLEND ~35–55 ms`） |
 | `typed_gfx2d_test coherency` | 实板核验 `CPU[10..20) + DMA2D[100..120)`、`CPU[200..210) + DMA2D[10..20)&[500..510)`、`wrap_rw + partial present` 与 `DMA2D -> CPU` 读回 0 失真 |
@@ -1768,7 +1772,7 @@ disp.Present(ref fb.Raw, default, OsDisplayPresentMode.Sync, ct, deadlineMs: 100
 1. **独立正交族 `OS_FAMILY_GFX2D = 18u` / `OS_DOMAIN_GFX2D = 20u`**：Stage 30、`IsSessionParked = true`、`TeardownOrder = 45`（追加于 `usb_net (44)` 之后，逆序卸载时早于 `usb_*` 与 `display (40)` 停止），`boot.c` 与 `NuttXFamilyRegistry.cs` **0 行改动**。
 2. **零耦合共享表面 `<nuttx/typed/surface.h>`（Delete-First，`<= 32 B` 32-bit / `<= 40 B` 64-bit）**：彻底删除 `_dma_addr`（`os_display_present` 在线程态解析并存于 3 槽内部邮箱）；族无关 `OS_SURFACE_DEVICE_MANAGED` + `os_display_present()` 白名单根除扫描 UAF；两步 `os_dma_resolve_range()` `wrap_ro()` 拦截野指针；复用 `os_dma_alloc()` 内置清零+Clean（删除冗余 `zero_init`）；10 种显式内存字节序自描述 RGB/BGR+`A8` 格式 + 自然对齐（`1/2/4 B`，可写 `dst` 统一取 `max(eff_align, os_pixel_format_natural_align(fmt))`，多行 `src` 校验 `(height == 1u) || (stride_bytes % max(info.src_align_bytes, nat_align) == 0u)`）；`display` `fb_wrap` 由急切 Clean 升级为惰性 `CPU_DIRTY`。
 3. **双行带自动写域状态机（$C \cap H = \emptyset$ + `_cpu_band_croppable`）**：消灭冗余 `_domain` 影子字段与 `NO_CACHE_SYNC` 标志；`_cpu_band_croppable` 彻底封堵 `wrap_rw()` 与双 `map_cpu_rect()` 包围盒合并的漏 Clean 隐患；`map_cpu_rect()` 重叠时全量 `INVALIDATE(H)` 且禁用 `WRITE_DISCARD`；`sync_for_cpu_read()` 不跳过 `RW` 态；纯 DMA2D → LTDC **0 B Clean（< 1 µs）**。
-4. **六元代数命令联合 `os_gfx2d_cmd`（`40 B` 32-bit / `56 B` 64-bit）**：与 6 个 `static inline` 便捷函数（含 `os_gfx2d_blend_bg`）1:1 对称；直通 SrcOver 明确 $A_{\text{out}} = 0 \implies (0, 0)$；溢出安全闭区间物理地址重叠检测（`OS_GFX2D_ERR_OVERLAP_HAZARD`）。
+4. **六元代数命令联合 `os_gfx2d_cmd`（`40 B` 32-bit / `56 B` 64-bit）**：与 6 个 `static inline` 便捷函数（含 `os_gfx2d_blend_bg`）1:1 对称；直通 SrcOver 明确 $A_{\text{out}} = 0 \implies A = 0$ 且 RGB 由硬件定义（H743 Rev V Chrom-ART 实片除零饱和为 `0x00FFFFFF`），单级定点 **±1 LSB**、两级 `COMBINE_ALPHA` 截断 **±2 LSB**；溢出安全闭区间物理地址重叠检测（`OS_GFX2D_ERR_OVERLAP_HAZARD`）。
 5. **共享多会话 + `OS_PENDING`/`OS_OK` 迭代/ISR 链式批处理**：无限动态会话 + 5 级全序锁 `lifecycle_lock ≺ hw_owner ≺ g_gfx2d_registry.lock ≺ priv->lock ≺ st->lock` + `close()` 锁外排空可重试 + 单块快径零二次解析 + 多块逐块防 TOCTOU 重验 + 链式 `start()` 失败立即唤醒 + 上升沿单次 `abort` post + `abort_hw()` 后重读最终 `chunk_completed`。
 6. **100% 官方 ST `HAL_DMA2D_*` + `LL_DMA2D_Get*`（零裸寄存器）**：`probe()` 内置 pre-Rev-V 硅片能力回读探针（`LOM`/`MODE[2]`/`LO[15:0]`）Fail-Closed 拦截；`cfg_color_layer()` 优先判 `dst_is_xrgb`；`session_close()` 故障态先调加锁 `stm32h7_ll_bus_clock_control(..., true, true)` 避免二次 1 s 阻塞再 `HAL_DMA2D_DeInit()` 后关钟；全 6 位 `IFCR` 清标志（含 `TW`）+ `__DSB()` 退中断；记录 ES0392 §2.2.29 `OPFCCR.SB` 勘误；实测 `HCLK`；`stm32h7_irq` + `hal_periph_clk = 0UL` + `DMA2D_BASE`。
 7. **多主控三处同步 & LTDC 零 Underrun 共存**：`STM32H7_DMA2D_MASTER_ID = 11u` 同步写入 `Stm32H7Chip.cs`、`stm32h7_memory.c`（`STM32H7_KRN_HEAP_MASTERS_MASK` + `_Static_assert`）与 `Stm32H7OspiFlashNode.cs`（排除 `ITCM`/`DTCM`/`D3_SRAM4`）；`AXI INI5` 默认 QoS `0`、`nvicPriority = 11`、`deadTimeCycles` `0..255` 纯 DTB 可调、校准并发耗时（`FILL ~12–17 ms`, `BLEND ~35–55 ms`, `deadline >= 100 ms`）。
