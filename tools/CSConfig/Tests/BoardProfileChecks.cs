@@ -64,7 +64,7 @@ foreach (string neutralDir in new[]
           summary.MainBoardName == "ics-stm32h723zg" &&
           summary.ChipName == "STM32H723ZGT6" &&
           summary.ConsoleDevice == "uart0" &&
-          summary.Devices.Count == 33 &&
+          summary.Devices.Count == 34 &&
           summary.Aliases.Count(a => !a.IsOptional) == 3 &&
           summary.Aliases.Count(a => a.IsOptional && a.Alias == "storage") == 1 &&
           summary.Aliases.Count(a => a.IsOptional && a.Alias == "usb0") == 1 &&

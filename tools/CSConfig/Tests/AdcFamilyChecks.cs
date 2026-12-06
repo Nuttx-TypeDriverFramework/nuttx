@@ -48,8 +48,8 @@ var h723 = STM32H723ZGT6.Chip;
             "V1.3 g_stm32h7_clock_config must emit pll2_p=8u (50 MHz kernel -> 25 MHz f_ADC) and adc_source=STM32H7_ADC_CLK_PLL2P.");
 
         var devicesNode = mainDoc.RootElement.GetProperty("root").GetProperty("nodes").GetProperty("devices");
-        Check(devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() == 33u,
-            "V1.3 board must decode 33 devices (incl. ADC/ADC_STREAM, dual FDCAN, eth0/phy0, ospi0).");
+        Check(devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() == 34u,
+            "V1.3 board must decode 34 devices (incl. ADC/ADC_STREAM, dual FDCAN, eth0/phy0, ospi0, gfx0).");
 
         var nodes = devicesNode.GetProperty("nodes");
 

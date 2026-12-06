@@ -44,8 +44,8 @@ var h723 = STM32H723ZGT6.Chip;
         Check(mainFp == boardBFp, "board.dtb and ics-stm32h723zg-b.dtb must share exact firmware-fingerprint.");
 
         var devicesNode = mainDoc.RootElement.GetProperty("root").GetProperty("nodes").GetProperty("devices");
-        Check(devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() == 33u,
-            "V1.3 board must decode 33 devices (incl. GPIO, I2C, TIM/PWM, ADC/ADC_STREAM, FDCAN, ETH/PHY, OSPI).");
+        Check(devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() == 34u,
+            "V1.3 board must decode 34 devices (incl. GPIO, I2C, TIM/PWM, ADC/ADC_STREAM, FDCAN, ETH/PHY, OSPI, GFX2D).");
 
         var devicesMap = devicesNode.GetProperty("nodes");
         foreach (string gpioName in new[] { "led0", "led1", "led2", "key0", "phy_rst", "gpio_out0", "gpio_in0" })

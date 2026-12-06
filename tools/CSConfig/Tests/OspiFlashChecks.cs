@@ -55,7 +55,7 @@ var h723 = STM32H723ZGT6.Chip;
     Check(mainOspiWin.CpuBase == 0x90000000UL &&
           mainOspiWin.DmaBase == 0x90000000UL &&
           mainOspiWin.Size == 64UL * 1024UL * 1024UL &&
-          mainOspiWin.MasterMask == (1UL << (int)PartSelection.MdmaMasterId) &&
+          mainOspiWin.MasterMask == ((1UL << (int)PartSelection.MdmaMasterId) | (1UL << (int)PartSelection.Dma2dMasterId)) &&
           mainOspiWin.Access == MemoryAccess.ReadExecute &&
           mainOspiWin.CachePolicy == CachePolicy.WriteThrough &&
           mainOspiWin.CacheLineBytes == 32u,
@@ -87,8 +87,8 @@ var h723 = STM32H723ZGT6.Chip;
         Check(mainFp == boardBFp, "board.dtb and ics-stm32h723zg-b.dtb must share exact firmware-fingerprint.");
 
         var devicesNode = mainDoc.RootElement.GetProperty("root").GetProperty("nodes").GetProperty("devices");
-        Check(devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() == 33u,
-            "V1.3 board must decode 33 devices (32 prior + ospi0).");
+        Check(devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() == 34u,
+            "V1.3 board must decode 34 devices (33 prior + gfx0).");
 
         // Verify ospi0 DTB encoding
         var ospiNode = devicesNode.GetProperty("nodes").GetProperty("ospi0");

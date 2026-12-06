@@ -1878,9 +1878,9 @@ static void RunSdmmcGraphAndCrossCompileChecks(
             !fwC.Contains(".pll2_m = 4u", StringComparison.Ordinal) ||
             !fwC.Contains(".pll2_n = 200u", StringComparison.Ordinal) ||
             !fwC.Contains(".pll2_r = 2u", StringComparison.Ordinal) ||
-            !fwC.Contains("0x00000000000006ecULL", StringComparison.Ordinal))
+            !fwC.Contains("0x0000000000000eecULL", StringComparison.Ordinal))
         {
-            throw new Exception("Generated typed_firmware.c is missing expected SDMMC driver, PLL2R clock fields, or FlashMastersMask (0x6ecULL = DMA1|DMA2|MDMA|SDMMC1|SDMMC2|USB1_OTG_HS|LTDC).");
+            throw new Exception("Generated typed_firmware.c is missing expected SDMMC driver, PLL2R clock fields, or FlashMastersMask (0xeecULL = DMA1|DMA2|MDMA|SDMMC1|SDMMC2|USB1_OTG_HS|LTDC|DMA2D).");
         }
 
         byte[] mainDtbBytes = File.ReadAllBytes(Path.Combine(genTyped, "board.dtb"));

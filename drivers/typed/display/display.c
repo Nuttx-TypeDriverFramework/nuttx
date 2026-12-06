@@ -7,11 +7,13 @@
 
 #include <nuttx/typed/backend/display.h>
 #include <nuttx/typed/backend/display_storage.h>
+#include <nuttx/typed/backend/surface.h>
 #include <nuttx/typed/display.h>
 #include <nuttx/typed/dma.h>
 #include <nuttx/typed/gpio.h>
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/pwm.h>
+#include <nuttx/typed/surface.h>
 #include <string.h>
 
 #ifndef CONFIG_OS_DISPLAY_MAX_DIRTY_RECTS
@@ -61,12 +63,19 @@ static inline os_display_dev *display_from_reg_node(os_typed_reg_node *node)
     (uintptr_t)priv - offsetof(os_display_dev, sync_storage));
 }
 
-static inline bool fb_slot_valid(const os_display_fb *slot)
+static inline bool fb_is_display_eligible(const os_surface *fb)
 {
-  return slot->_cpu_addr != NULL;
+  return fb != NULL &&
+         (fb->flags & ~OS_SURFACE_VALID_FLAGS) == 0u &&
+         (fb->flags & (OS_SURFACE_DEVICE_MANAGED | OS_SURFACE_EXTERNAL)) != 0u;
 }
 
-static inline void fb_slot_clear(os_display_fb *slot)
+static inline bool fb_slot_valid(const os_display_scanout_slot *slot)
+{
+  return os_surface_cpu_addr_uptr(&slot->surf) != 0u;
+}
+
+static inline void fb_slot_clear(os_display_scanout_slot *slot)
 {
   memset(slot, 0, sizeof(*slot));
 }
@@ -78,18 +87,18 @@ static inline void fb_clear_all_slots(os_display_dev *d)
   fb_slot_clear(&d->fb_queued);
 }
 
-static inline const os_display_fb *active_latched_fb(const os_display_dev *d)
+static inline const os_surface *active_latched_fb(const os_display_dev *d)
 {
   if (fb_slot_valid(&d->fb_front))
     {
-      return &d->fb_front;
+      return &d->fb_front.surf;
     }
-  return fb_slot_valid(&d->fb_pending) ? &d->fb_pending : NULL;
+  return fb_slot_valid(&d->fb_pending) ? &d->fb_pending.surf : NULL;
 }
 
-static bool fb_matches_latched(const os_display_dev *d, const os_display_fb *fb)
+static bool fb_matches_latched(const os_display_dev *d, const os_surface *fb)
 {
-  const os_display_fb *latched = active_latched_fb(d);
+  const os_surface *latched = active_latched_fb(d);
 
   return latched == NULL ||
          (fb->width == latched->width &&
@@ -98,63 +107,79 @@ static bool fb_matches_latched(const os_display_dev *d, const os_display_fb *fb)
           fb->format == latched->format);
 }
 
-static bool fb_slot_matches(const os_display_fb *slot, const os_display_fb *fb)
+static uintptr_t try_resolve_fb_dma_addr(uint8_t master_id,
+                                         const os_surface *fb)
 {
-  return fb_slot_valid(slot) && fb != NULL && fb->_cpu_addr != NULL &&
-         (slot->_cpu_addr == fb->_cpu_addr ||
-          (fb->_dma_addr != 0u && slot->_dma_addr == fb->_dma_addr));
+  uintptr_t cpu_addr;
+  uintptr_t dma_addr = 0u;
+  size_t len;
+
+  if (fb == NULL || master_id >= 64u)
+    {
+      return 0u;
+    }
+
+  cpu_addr = os_surface_cpu_addr_uptr(fb);
+  if (cpu_addr == 0u || fb->stride_bytes == 0u || fb->height == 0u ||
+      fb->stride_bytes > (UINT32_MAX / (uint32_t)fb->height))
+    {
+      return 0u;
+    }
+
+  len = (size_t)fb->stride_bytes * (size_t)fb->height;
+  if (os_dma_resolve_range(master_id, cpu_addr, len,
+                           OS_MEMORY_ACCESS_READ, &dma_addr).code != OS_OK)
+    {
+      return 0u;
+    }
+
+  return dma_addr;
 }
 
-static bool fb_in_use_locked(const os_display_dev *d, const os_display_fb *fb)
+static bool fb_slot_matches(const os_display_scanout_slot *slot,
+                            const os_surface *fb,
+                            uintptr_t fb_dma_addr)
 {
-  return fb_slot_matches(&d->fb_front, fb) ||
-         fb_slot_matches(&d->fb_pending, fb) ||
-         fb_slot_matches(&d->fb_queued, fb);
+  uintptr_t fb_cpu;
+
+  if (!fb_slot_valid(slot) || fb == NULL)
+    {
+      return false;
+    }
+
+  fb_cpu = os_surface_cpu_addr_uptr(fb);
+  if (fb_cpu == 0u)
+    {
+      return false;
+    }
+
+  return os_surface_cpu_addr_uptr(&slot->surf) == fb_cpu ||
+         (fb_dma_addr != 0u && slot->dma_addr != 0u &&
+          slot->dma_addr == fb_dma_addr);
 }
 
-static void fb_fill_desc(os_display_fb *out_fb,
-                         uint8_t *cpu_addr,
-                         uintptr_t dma_addr,
-                         uint32_t size_bytes,
-                         uint32_t stride_bytes,
-                         uint16_t width,
-                         uint16_t height,
-                         os_display_pixel_format fmt,
-                         uint8_t flags)
+static bool fb_in_use_locked(const os_display_dev *d,
+                             const os_surface *fb,
+                             uintptr_t fb_dma_addr)
 {
-  out_fb->_cpu_addr = cpu_addr;
-  out_fb->_dma_addr = dma_addr;
-  out_fb->size_bytes = size_bytes;
-  out_fb->stride_bytes = stride_bytes;
-  out_fb->width = width;
-  out_fb->height = height;
-  out_fb->format = fmt;
-  out_fb->flags = flags;
-  out_fb->_domain = OS_DISPLAY_FB_DOMAIN_CLEAN;
-  out_fb->_cpu_mapped = false;
+  return fb_slot_matches(&d->fb_front, fb, fb_dma_addr) ||
+         fb_slot_matches(&d->fb_pending, fb, fb_dma_addr) ||
+         fb_slot_matches(&d->fb_queued, fb, fb_dma_addr);
 }
 
-static uint32_t display_effective_align(const os_display_dev *d)
+static uint32_t display_surface_align(const os_display_dev *d,
+                                      os_pixel_format fmt)
 {
-  uint32_t align = d->info.fb_align_bytes > 1u
-                     ? (uint32_t)d->info.fb_align_bytes
-                     : 1u;
-  uint32_t dma_align = os_typed_dma_align_bytes();
-  uint32_t p = 1u;
+  uint32_t eff_align =
+      os_surface_effective_align((uint32_t)d->info.fb_align_bytes);
+  uint32_t nat_align = os_pixel_format_natural_align(fmt);
 
-  if (dma_align > align)
+  if (eff_align == 0u || nat_align == 0u)
     {
-      align = dma_align;
+      return 0u;
     }
-  if (align <= 1u || (align & (align - 1u)) == 0u)
-    {
-      return align;
-    }
-  while (p < align && p <= (UINT32_MAX / 2u))
-    {
-      p <<= 1u;
-    }
-  return p >= align ? p : 0u;
+
+  return nat_align > eff_align ? nat_align : eff_align;
 }
 
 /* =========================================================================
@@ -521,41 +546,45 @@ static os_result display_open_aux_devices(os_display_dev *d)
  */
 
 static os_result validate_fb_geometry(const os_display_dev *d,
-                                      const uint8_t *cpu_addr,
-                                      uint32_t size_bytes,
-                                      uint32_t stride_bytes,
-                                      uint16_t width,
-                                      uint16_t height,
-                                      os_display_pixel_format fmt,
+                                      const os_surface *fb,
                                       uint32_t *out_eff_align)
 {
-  uint32_t bpp = os_display_format_bpp(fmt);
+  uintptr_t cpu_addr;
+  uint32_t bpp;
   uint32_t eff_align;
 
-  if (cpu_addr == NULL || size_bytes == 0u || stride_bytes == 0u ||
-      width == 0u || height == 0u)
+  if (!fb_is_display_eligible(fb))
     {
       return disp_res(OS_INVALID_ARGUMENT);
     }
-  if (bpp == 0u || (d->info.supported_formats & OS_DISPLAY_FMT_BIT(fmt)) == 0u)
+
+  cpu_addr = os_surface_cpu_addr_uptr(fb);
+  bpp = os_pixel_format_bpp(fb->format);
+  if (cpu_addr == 0u || fb->size_bytes == 0u || fb->stride_bytes == 0u ||
+      fb->width == 0u || fb->height == 0u ||
+      fb->_map_state > OS_SURFACE_MAP_STATE_RO)
+    {
+      return disp_res(OS_INVALID_ARGUMENT);
+    }
+  if (bpp == 0u || (d->info.supported_formats & OS_PIXEL_FMT_BIT(fb->format)) == 0u)
     {
       return disp_res(OS_UNSUPPORTED);
     }
-  if (width > d->info.width || height > d->info.height ||
-      stride_bytes < (uint32_t)width * bpp ||
-      stride_bytes > (UINT32_MAX / (uint32_t)height) ||
-      size_bytes < stride_bytes * (uint32_t)height)
+  if (fb->width > d->info.width || fb->height > d->info.height ||
+      fb->stride_bytes < (uint32_t)fb->width * bpp ||
+      fb->stride_bytes > (UINT32_MAX / (uint32_t)fb->height) ||
+      fb->size_bytes < fb->stride_bytes * (uint32_t)fb->height)
     {
       return disp_res(OS_INVALID_ARGUMENT);
     }
 
-  eff_align = display_effective_align(d);
+  eff_align = display_surface_align(d, fb->format);
   if (eff_align == 0u)
     {
       return disp_res(OS_NO_MEMORY);
     }
-  if (((uintptr_t)cpu_addr % (uintptr_t)eff_align) != 0u ||
-      (stride_bytes % eff_align) != 0u)
+  if ((cpu_addr % (uintptr_t)eff_align) != 0u ||
+      (fb->stride_bytes % eff_align) != 0u)
     {
       return disp_res(OS_ALIGNMENT_ERROR);
     }
@@ -566,8 +595,8 @@ static os_result validate_fb_geometry(const os_display_dev *d,
   return OS_RESULT_OK;
 }
 
-static os_result validate_dirty_rects(const os_display_fb *fb,
-                                      const os_display_rect *dirty_rects,
+static os_result validate_dirty_rects(const os_surface *fb,
+                                      const os_rect *dirty_rects,
                                       uint32_t dirty_count)
 {
   uint32_t i;
@@ -582,73 +611,13 @@ static os_result validate_dirty_rects(const os_display_fb *fb,
     }
   for (i = 0u; i < dirty_count; i++)
     {
-      const os_display_rect *r = &dirty_rects[i];
+      const os_rect *r = &dirty_rects[i];
       if (r->width == 0u || r->height == 0u ||
           (uint32_t)r->x + (uint32_t)r->width > (uint32_t)fb->width ||
           (uint32_t)r->y + (uint32_t)r->height > (uint32_t)fb->height)
         {
           return disp_res(OS_INVALID_ARGUMENT);
         }
-    }
-  return OS_RESULT_OK;
-}
-
-static os_result sync_fb_cpu_dirty_for_scanout(os_display_fb *fb,
-                                               const os_display_rect *dirty_rects,
-                                               uint32_t dirty_count)
-{
-  os_result res;
-
-  if (!fb->_cpu_mapped && fb->_domain != OS_DISPLAY_FB_DOMAIN_CPU_DIRTY)
-    {
-      return OS_RESULT_OK;
-    }
-  if (dirty_count == 0u ||
-      dirty_count > (uint32_t)CONFIG_OS_DISPLAY_MAX_DIRTY_RECTS)
-    {
-      size_t frame_bytes = (size_t)fb->stride_bytes * (size_t)fb->height;
-      res = os_dma_sync_range((uintptr_t)fb->_cpu_addr, frame_bytes,
-                              OS_DMA_SYNC_CLEAN);
-      if (res.code != OS_OK)
-        {
-          return os_typed_norm_res(res, OS_DOMAIN_DISPLAY);
-        }
-    }
-  else
-    {
-      uint32_t i;
-      for (i = 0u; i < dirty_count; i++)
-        {
-          uintptr_t addr = (uintptr_t)fb->_cpu_addr +
-                           (size_t)dirty_rects[i].y * (size_t)fb->stride_bytes;
-          size_t len = (size_t)dirty_rects[i].height * (size_t)fb->stride_bytes;
-          res = os_dma_sync_range(addr, len, OS_DMA_SYNC_CLEAN);
-          if (res.code != OS_OK)
-            {
-              return os_typed_norm_res(res, OS_DOMAIN_DISPLAY);
-            }
-        }
-    }
-
-  if (!fb->_cpu_mapped)
-    {
-      fb->_domain = OS_DISPLAY_FB_DOMAIN_CLEAN;
-    }
-  return OS_RESULT_OK;
-}
-
-static os_result sync_fb_hw_dirty_for_cpu_read(os_display_fb *fb)
-{
-  if (!fb->_cpu_mapped && fb->_domain == OS_DISPLAY_FB_DOMAIN_HW_DIRTY)
-    {
-      size_t frame_bytes = (size_t)fb->stride_bytes * (size_t)fb->height;
-      os_result res = os_dma_sync_range((uintptr_t)fb->_cpu_addr, frame_bytes,
-                                        OS_DMA_SYNC_INVALIDATE);
-      if (res.code != OS_OK)
-        {
-          return os_typed_norm_res(res, OS_DOMAIN_DISPLAY);
-        }
-      fb->_domain = OS_DISPLAY_FB_DOMAIN_CLEAN;
     }
   return OS_RESULT_OK;
 }
@@ -664,14 +633,16 @@ static os_result call_stop_scanout(os_display_dev *d, os_deadline deadline)
 }
 
 static os_result call_start_scanout(os_display_dev *d,
-                                    os_display_fb *initial_fb,
+                                    os_display_scanout_slot *initial_slot,
                                     os_deadline deadline)
 {
   bool hw_scanout = (d->info.caps & OS_DISPLAY_CAP_HW_SCANOUT) != 0u;
 
-  if (!hw_scanout && initial_fb != NULL)
+  if (!hw_scanout && initial_slot != NULL)
     {
-      os_result res = sync_fb_hw_dirty_for_cpu_read(initial_fb);
+      os_result res = os_surface_sync_for_cpu_read(&initial_slot->surf, 0u,
+                                                   initial_slot->surf.height,
+                                                   OS_DOMAIN_DISPLAY);
       if (res.code != OS_OK)
         {
           return res;
@@ -680,14 +651,17 @@ static os_result call_start_scanout(os_display_dev *d,
   if (d->hw->ops->start_scanout != NULL)
     {
       return os_typed_norm_res(
-          d->hw->ops->start_scanout(d->hw, initial_fb,
-                                    d->config.default_bg_rgb888),
+          d->hw->ops->start_scanout(
+              d->hw,
+              initial_slot != NULL ? &initial_slot->surf : NULL,
+              initial_slot != NULL ? initial_slot->dma_addr : (uintptr_t)0u,
+              d->config.default_bg_rgb888),
           OS_DOMAIN_DISPLAY);
     }
-  if (initial_fb != NULL && d->hw->ops->push_frame != NULL)
+  if (initial_slot != NULL && d->hw->ops->push_frame != NULL)
     {
       return os_typed_norm_res(
-          d->hw->ops->push_frame(d->hw, initial_fb, NULL, 0u, deadline),
+          d->hw->ops->push_frame(d->hw, &initial_slot->surf, NULL, 0u, deadline),
           OS_DOMAIN_DISPLAY);
     }
   return OS_RESULT_OK;
@@ -695,12 +669,13 @@ static os_result call_start_scanout(os_display_dev *d,
 
 /* Shared power-OFF & power-ON rollback sequence (caller holds op_lock):
  * Transitions power -> OFF, wakes all blocked reload/vsync waiters BEFORE
- * stop_scanout(), clears all slots, and optionally restores preloaded_fb.
+ * stop_scanout(), clears all slots, and optionally restores preloaded slot.
  */
-static os_result abort_and_stop_scanout(os_display_dev *d,
-                                        os_deadline deadline,
-                                        bool clear_fault,
-                                        const os_display_fb *restore_preload)
+static os_result abort_and_stop_scanout(
+    os_display_dev *d,
+    os_deadline deadline,
+    bool clear_fault,
+    const os_display_scanout_slot *restore_preload)
 {
   display_sync_state *priv = dev_priv(d);
   irqstate_t flags;
@@ -830,9 +805,9 @@ os_result os_display_register_device(const os_device_desc *dev,
 
   fcfg = (const os_display_family_config_t *)(uintptr_t)dev->family_config;
   if (backend->info.width == 0u || backend->info.height == 0u ||
-      os_display_format_bpp(backend->info.default_format) == 0u ||
+      os_pixel_format_bpp(backend->info.default_format) == 0u ||
       (backend->info.supported_formats &
-       OS_DISPLAY_FMT_BIT(backend->info.default_format)) == 0u ||
+       OS_PIXEL_FMT_BIT(backend->info.default_format)) == 0u ||
       backend->info.max_layers == 0u ||
       (backend->info.fb_align_bytes != 0u &&
        (backend->info.fb_align_bytes &
@@ -1308,20 +1283,20 @@ os_result os_display_set_power(os_display disp,
     }
   else /* OFF (or unlatched STANDBY) -> ON */
     {
-      os_display_fb preloaded_fb;
+      os_display_scanout_slot preloaded;
       bool has_preloaded = false;
 
-      memset(&preloaded_fb, 0, sizeof(preloaded_fb));
+      memset(&preloaded, 0, sizeof(preloaded));
       (void)display_apply_backlight(d, false, 0u);
       res = display_pulse_reset(d);
 
       if (res.code == OS_OK)
         {
           flags = spin_lock_irqsave(&priv->session.lock);
-          preloaded_fb = d->fb_queued;
-          has_preloaded = fb_slot_valid(&preloaded_fb);
+          preloaded = d->fb_queued;
+          has_preloaded = fb_slot_valid(&preloaded);
           spin_unlock_irqrestore(&priv->session.lock, flags);
-          res = call_start_scanout(d, has_preloaded ? &preloaded_fb : NULL,
+          res = call_start_scanout(d, has_preloaded ? &preloaded : NULL,
                                    deadline);
         }
 
@@ -1332,7 +1307,7 @@ os_result os_display_set_power(os_display disp,
           d->faulted = false;
           if (has_preloaded)
             {
-              d->fb_front = preloaded_fb;
+              d->fb_front = preloaded;
               fb_slot_clear(&d->fb_queued);
             }
           spin_unlock_irqrestore(&priv->session.lock, flags);
@@ -1359,7 +1334,7 @@ os_result os_display_set_power(os_display disp,
             {
               (void)abort_and_stop_scanout(
                   d, OS_DEADLINE_IMMEDIATE, false,
-                  has_preloaded ? &preloaded_fb : NULL);
+                  has_preloaded ? &preloaded : NULL);
             }
         }
     }
@@ -1410,25 +1385,16 @@ os_result os_display_set_brightness(os_display disp, uint32_t brightness_ppm)
 }
 
 /* =========================================================================
- * Framebuffer Allocation, Wrapping, Free, In-Use, and Write-Domain Gates
+ * Framebuffer Allocation, Wrapping, Free, and In-Use Queries
  * =========================================================================
  */
 
 os_result os_display_fb_alloc(os_display disp,
-                              const os_display_fb_spec *spec,
-                              os_display_fb *out_fb)
+                              const os_surface_spec *spec,
+                              os_surface *out_fb)
 {
   os_display_dev *d = NULL;
-  uint16_t width;
-  uint16_t height;
-  os_display_pixel_format fmt;
-  uint32_t bpp;
-  uint32_t row_bytes;
-  uint32_t eff_align;
-  uint32_t stride_bytes;
-  uint32_t size_bytes;
-  uint8_t *cpu_addr = NULL;
-  uintptr_t dma_addr = 0u;
+  os_surface_spec resolved;
   os_result res;
 
   if (out_fb != NULL)
@@ -1445,52 +1411,37 @@ os_result os_display_fb_alloc(os_display disp,
       return res;
     }
 
-  width = (spec != NULL && spec->width != 0u) ? spec->width : d->info.width;
-  height = (spec != NULL && spec->height != 0u) ? spec->height : d->info.height;
-  fmt = (spec != NULL && (uint32_t)spec->format != 0u)
-          ? spec->format
-          : d->info.default_format;
-  bpp = os_display_format_bpp(fmt);
-  eff_align = display_effective_align(d);
+  resolved.width = (spec != NULL && spec->width != 0u)
+                     ? spec->width
+                     : d->info.width;
+  resolved.height = (spec != NULL && spec->height != 0u)
+                      ? spec->height
+                      : d->info.height;
+  resolved.format = (spec != NULL && (uint32_t)spec->format != 0u)
+                      ? spec->format
+                      : d->info.default_format;
 
-  if (bpp == 0u || (d->info.supported_formats & OS_DISPLAY_FMT_BIT(fmt)) == 0u)
+  if (os_pixel_format_bpp(resolved.format) == 0u ||
+      (d->info.supported_formats & OS_PIXEL_FMT_BIT(resolved.format)) == 0u)
     {
       res = disp_res(OS_UNSUPPORTED);
-      goto release_out;
     }
-  if (width == 0u || height == 0u ||
-      width > d->info.width || height > d->info.height)
+  else if (resolved.width == 0u || resolved.height == 0u ||
+           resolved.width > d->info.width || resolved.height > d->info.height)
     {
       res = disp_res(OS_INVALID_ARGUMENT);
-      goto release_out;
+    }
+  else
+    {
+      res = os_surface_alloc_for_master(d->hw->dma_master_id,
+                                        OS_DMA_ALLOC_LARGE,
+                                        d->info.fb_align_bytes,
+                                        &resolved,
+                                        (uint8_t)OS_SURFACE_DEVICE_MANAGED,
+                                        OS_DOMAIN_DISPLAY,
+                                        out_fb);
     }
 
-  row_bytes = (uint32_t)width * bpp;
-  if (eff_align == 0u || row_bytes > UINT32_MAX - (eff_align - 1u))
-    {
-      res = disp_res(OS_NO_MEMORY);
-      goto release_out;
-    }
-  stride_bytes = (row_bytes + (eff_align - 1u)) & ~(eff_align - 1u);
-  if (stride_bytes > (UINT32_MAX / (uint32_t)height))
-    {
-      res = disp_res(OS_NO_MEMORY);
-      goto release_out;
-    }
-  size_bytes = stride_bytes * (uint32_t)height;
-
-  res = os_typed_norm_res(
-      os_dma_alloc(d->hw->dma_master_id, OS_DMA_ALLOC_LARGE,
-                   (size_t)size_bytes, (size_t)eff_align,
-                   &cpu_addr, &dma_addr),
-      OS_DOMAIN_DISPLAY);
-  if (res.code == OS_OK)
-    {
-      fb_fill_desc(out_fb, cpu_addr, dma_addr, size_bytes, stride_bytes,
-                   width, height, fmt, (uint8_t)OS_DISPLAY_FB_OWNED);
-    }
-
-release_out:
   release_active_op(d);
   return res;
 }
@@ -1499,19 +1450,19 @@ os_result os_display_fb_wrap(os_display disp,
                              uint8_t *cpu_addr,
                              uint32_t size_bytes,
                              uint32_t stride_bytes,
-                             const os_display_fb_spec *spec,
-                             os_display_fb *out_fb)
+                             const os_surface_spec *spec,
+                             os_surface *out_fb)
 {
   os_display_dev *d = NULL;
-  uint32_t eff_align = 1u;
-  uintptr_t dma_addr = 0u;
   os_result res;
 
   if (out_fb != NULL)
     {
       memset(out_fb, 0, sizeof(*out_fb));
     }
-  if (spec == NULL || out_fb == NULL)
+  if (cpu_addr == NULL || size_bytes == 0u || stride_bytes == 0u ||
+      spec == NULL || out_fb == NULL ||
+      spec->width == 0u || spec->height == 0u)
     {
       return disp_res(OS_INVALID_ARGUMENT);
     }
@@ -1521,52 +1472,44 @@ os_result os_display_fb_wrap(os_display disp,
       return res;
     }
 
-  res = validate_fb_geometry(d, cpu_addr, size_bytes, stride_bytes,
-                             spec->width, spec->height, spec->format,
-                             &eff_align);
-  if (res.code == OS_OK)
+  if (os_pixel_format_bpp(spec->format) == 0u ||
+      (d->info.supported_formats & OS_PIXEL_FMT_BIT(spec->format)) == 0u)
     {
-      res = os_typed_norm_res(
-          os_dma_resolve_range(d->hw->dma_master_id, (uintptr_t)cpu_addr,
-                               (size_t)size_bytes, OS_MEMORY_ACCESS_READ,
-                               &dma_addr),
-          OS_DOMAIN_DISPLAY);
+      res = disp_res(OS_UNSUPPORTED);
     }
+  else if (spec->width > d->info.width || spec->height > d->info.height)
+    {
+      res = disp_res(OS_INVALID_ARGUMENT);
+    }
+  else
+    {
+      res = os_surface_wrap_for_master(d->hw->dma_master_id,
+                                       d->info.fb_align_bytes,
+                                       cpu_addr,
+                                       size_bytes,
+                                       stride_bytes,
+                                       spec,
+                                       0u,
+                                       OS_DOMAIN_DISPLAY,
+                                       out_fb);
+    }
+
   release_active_op(d);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
-  if ((dma_addr % (uintptr_t)eff_align) != 0u)
-    {
-      return disp_res(OS_ALIGNMENT_ERROR);
-    }
-
-  /* Initial full-frame clean over exact aligned frame_bytes (no-op on RO/WT) */
-  res = os_dma_sync_range((uintptr_t)cpu_addr,
-                          (size_t)stride_bytes * (size_t)spec->height,
-                          OS_DMA_SYNC_CLEAN);
-  if (res.code != OS_OK)
-    {
-      return os_typed_norm_res(res, OS_DOMAIN_DISPLAY);
-    }
-
-  fb_fill_desc(out_fb, cpu_addr, dma_addr, size_bytes, stride_bytes,
-               spec->width, spec->height, spec->format,
-               (uint8_t)OS_DISPLAY_FB_EXTERNAL);
-  return OS_RESULT_OK;
+  return res;
 }
 
-bool os_display_fb_in_use(os_display disp, const os_display_fb *fb)
+bool os_display_fb_in_use(os_display disp, const os_surface *fb)
 {
   uint16_t slot = 0u;
   uint16_t gen = 0u;
   os_display_dev *d;
   display_sync_state *priv;
   irqstate_t flags;
+  uint8_t master_id = OS_DMA_MASTER_CPU;
+  uintptr_t fb_dma_addr;
   bool in_use;
 
-  if (fb == NULL || fb->_cpu_addr == NULL)
+  if (fb == NULL || os_surface_cpu_addr_uptr(fb) == 0u)
     {
       return false;
     }
@@ -1581,29 +1524,42 @@ bool os_display_fb_in_use(os_display disp, const os_display_fb *fb)
     }
   priv = dev_priv(d);
   flags = spin_lock_irqsave(&priv->session.lock);
+  if (!priv->session.open || priv->session.generation != gen || d->hw == NULL)
+    {
+      spin_unlock_irqrestore(&priv->session.lock, flags);
+      return false;
+    }
+  master_id = d->hw->dma_master_id;
+  spin_unlock_irqrestore(&priv->session.lock, flags);
+
+  /* Resolve bus address outside session.lock to preserve lock ordering. */
+  fb_dma_addr = try_resolve_fb_dma_addr(master_id, fb);
+
+  flags = spin_lock_irqsave(&priv->session.lock);
   if (!priv->session.open || priv->session.generation != gen)
     {
       spin_unlock_irqrestore(&priv->session.lock, flags);
       return false;
     }
-  in_use = fb_in_use_locked(d, fb);
+  in_use = fb_in_use_locked(d, fb, fb_dma_addr);
   spin_unlock_irqrestore(&priv->session.lock, flags);
   return in_use;
 }
 
-os_result os_display_fb_free(os_display disp, os_display_fb *fb)
+os_result os_display_fb_free(os_display disp, os_surface *fb)
 {
   os_display_dev *d = NULL;
   display_sync_state *priv;
   irqstate_t flags;
+  uintptr_t fb_dma_addr;
   bool in_use;
   os_result res;
 
-  if (fb == NULL || fb->_cpu_addr == NULL)
+  if (!fb_is_display_eligible(fb) || os_surface_cpu_addr_uptr(fb) == 0u)
     {
       return disp_res(OS_INVALID_ARGUMENT);
     }
-  if (fb->_cpu_mapped)
+  if (fb->_map_state != OS_SURFACE_MAP_STATE_NONE)
     {
       return disp_res(OS_BUSY);
     }
@@ -1623,15 +1579,17 @@ os_result os_display_fb_free(os_display disp, os_display_fb *fb)
       return res;
     }
 
-  if (fb->_cpu_mapped)
+  if (fb->_map_state != OS_SURFACE_MAP_STATE_NONE)
     {
       os_typed_pi_lock_release(&priv->op_lock);
       release_active_op(d);
       return disp_res(OS_BUSY);
     }
 
+  fb_dma_addr = try_resolve_fb_dma_addr(d->hw->dma_master_id, fb);
+
   flags = spin_lock_irqsave(&priv->session.lock);
-  in_use = fb_in_use_locked(d, fb);
+  in_use = fb_in_use_locked(d, fb, fb_dma_addr);
   spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (in_use)
@@ -1641,99 +1599,11 @@ os_result os_display_fb_free(os_display disp, os_display_fb *fb)
       return disp_res(OS_BUSY);
     }
 
-  res = OS_RESULT_OK;
-  if ((fb->flags & OS_DISPLAY_FB_EXTERNAL) == 0u)
-    {
-      res = os_dma_free(fb->_cpu_addr);
-      if (res.code != OS_OK)
-        {
-          os_typed_pi_lock_release(&priv->op_lock);
-          release_active_op(d);
-          return os_typed_norm_res(res, OS_DOMAIN_DISPLAY);
-        }
-    }
-  memset(fb, 0, sizeof(*fb));
+  res = os_surface_free_internal(fb, OS_DOMAIN_DISPLAY);
 
   os_typed_pi_lock_release(&priv->op_lock);
   release_active_op(d);
-  return OS_RESULT_OK;
-}
-
-os_result os_display_fb_map_cpu(os_display_fb *fb,
-                                os_display_map_mode mode,
-                                uint8_t **out_ptr)
-{
-  if (out_ptr != NULL)
-    {
-      *out_ptr = NULL;
-    }
-  if (fb == NULL || fb->_cpu_addr == NULL || fb->size_bytes == 0u ||
-      out_ptr == NULL ||
-      (mode != OS_DISPLAY_MAP_READ_WRITE &&
-       mode != OS_DISPLAY_MAP_WRITE_DISCARD))
-    {
-      return disp_res(OS_INVALID_ARGUMENT);
-    }
-  if (fb->_cpu_mapped)
-    {
-      return disp_res(OS_BUSY);
-    }
-  if (mode == OS_DISPLAY_MAP_READ_WRITE)
-    {
-      os_result res = sync_fb_hw_dirty_for_cpu_read(fb);
-      if (res.code != OS_OK)
-        {
-          return res;
-        }
-    }
-
-  fb->_domain = OS_DISPLAY_FB_DOMAIN_CPU_DIRTY;
-  fb->_cpu_mapped = true;
-  *out_ptr = fb->_cpu_addr;
-  return OS_RESULT_OK;
-}
-
-os_result os_display_fb_unmap_cpu(os_display_fb *fb)
-{
-  if (fb == NULL || fb->_cpu_addr == NULL || !fb->_cpu_mapped)
-    {
-      return disp_res(OS_INVALID_ARGUMENT);
-    }
-  fb->_cpu_mapped = false;
-  return OS_RESULT_OK;
-}
-
-os_result os_display_fb_begin_hw_write(os_display_fb *fb)
-{
-  if (fb == NULL || fb->_cpu_addr == NULL || fb->size_bytes == 0u)
-    {
-      return disp_res(OS_INVALID_ARGUMENT);
-    }
-  if (fb->_cpu_mapped)
-    {
-      return disp_res(OS_BUSY);
-    }
-  if (fb->_domain == OS_DISPLAY_FB_DOMAIN_CPU_DIRTY)
-    {
-      os_result res = os_dma_sync_range(
-          (uintptr_t)fb->_cpu_addr,
-          (size_t)fb->stride_bytes * (size_t)fb->height,
-          OS_DMA_SYNC_CLEAN_INVALIDATE);
-      if (res.code != OS_OK)
-        {
-          return os_typed_norm_res(res, OS_DOMAIN_DISPLAY);
-        }
-      fb->_domain = OS_DISPLAY_FB_DOMAIN_CLEAN;
-    }
-  return OS_RESULT_OK;
-}
-
-void os_display_fb_end_hw_write(os_display_fb *fb)
-{
-  if (fb != NULL && !fb->_cpu_mapped)
-    {
-      fb->_domain = OS_DISPLAY_FB_DOMAIN_HW_DIRTY;
-    }
+  return res;
 }
 
 /* =========================================================================
@@ -1742,8 +1612,8 @@ void os_display_fb_end_hw_write(os_display_fb *fb)
  */
 
 os_result os_display_present(os_display disp,
-                             os_display_fb *fb,
-                             const os_display_rect *dirty_rects,
+                             os_surface *fb,
+                             const os_rect *dirty_rects,
                              uint32_t dirty_count,
                              os_display_present_mode mode,
                              os_deadline deadline)
@@ -1752,6 +1622,9 @@ os_result os_display_present(os_display disp,
   display_sync_state *priv;
   irqstate_t flags;
   uint32_t start_epoch = 0u;
+  uint32_t eff_align = 1u;
+  uintptr_t dma_addr = 0u;
+  os_display_scanout_slot slot;
   bool hw_scanout;
   os_result res;
 
@@ -1781,9 +1654,7 @@ os_result os_display_present(os_display disp,
       goto release_out;
     }
 
-  res = validate_fb_geometry(d, fb->_cpu_addr, fb->size_bytes,
-                             fb->stride_bytes, fb->width, fb->height,
-                             fb->format, NULL);
+  res = validate_fb_geometry(d, fb, &eff_align);
   if (res.code == OS_OK)
     {
       res = validate_dirty_rects(fb, dirty_rects, dirty_count);
@@ -1792,15 +1663,36 @@ os_result os_display_present(os_display disp,
     {
       res = disp_res(OS_UNSUPPORTED);
     }
+  if (res.code == OS_OK)
+    {
+      size_t frame_bytes = (size_t)fb->stride_bytes * (size_t)fb->height;
+      res = os_typed_norm_res(
+          os_dma_resolve_range(d->hw->dma_master_id,
+                               os_surface_cpu_addr_uptr(fb),
+                               frame_bytes,
+                               OS_MEMORY_ACCESS_READ,
+                               &dma_addr),
+          OS_DOMAIN_DISPLAY);
+      if (res.code == OS_OK && (dma_addr % (uintptr_t)eff_align) != 0u)
+        {
+          res = disp_res(OS_ALIGNMENT_ERROR);
+        }
+    }
   if (res.code == OS_OK && hw_scanout)
     {
-      res = sync_fb_cpu_dirty_for_scanout(fb, dirty_rects, dirty_count);
+      res = os_surface_clean_cpu_band(
+          fb, dirty_rects, dirty_count,
+          (uint32_t)CONFIG_OS_DISPLAY_MAX_DIRTY_RECTS,
+          OS_DOMAIN_DISPLAY);
     }
   if (res.code != OS_OK)
     {
       os_typed_pi_lock_release(&priv->op_lock);
       goto release_out;
     }
+
+  slot.surf = *fb;
+  slot.dma_addr = dma_addr;
 
   flags = spin_lock_irqsave(&priv->session.lock);
 
@@ -1817,7 +1709,7 @@ os_result os_display_present(os_display disp,
   if (d->power == OS_DISPLAY_POWER_OFF)
     {
       /* Preload first frame while powered OFF (stored in fb_queued while OFF) */
-      d->fb_queued = *fb;
+      d->fb_queued = slot;
       res = OS_RESULT_OK;
       goto unlock_out;
     }
@@ -1827,12 +1719,12 @@ os_result os_display_present(os_display disp,
       goto unlock_out;
     }
 
-  /* Non-HW_SCANOUT backend (e.g. SPI/I2C command-mode LCD): blocking push_frame */
+  /* Non-HW_SCANOUT backend (e.g. command-mode serial LCD): blocking push_frame */
   if (!hw_scanout)
     {
       spin_unlock_irqrestore(&priv->session.lock, flags);
 
-      res = sync_fb_hw_dirty_for_cpu_read(fb);
+      res = os_surface_sync_for_cpu_read(fb, 0u, fb->height, OS_DOMAIN_DISPLAY);
       if (res.code == OS_OK)
         {
           res = os_typed_norm_res(
@@ -1842,8 +1734,9 @@ os_result os_display_present(os_display disp,
         }
       if (res.code == OS_OK)
         {
+          slot.surf = *fb;
           flags = spin_lock_irqsave(&priv->session.lock);
-          d->fb_front = *fb;
+          d->fb_front = slot;
           d->frame_count++;
           spin_unlock_irqrestore(&priv->session.lock, flags);
         }
@@ -1857,9 +1750,10 @@ os_result os_display_present(os_display disp,
     {
       if (!fb_slot_valid(&d->fb_pending))
         {
-          d->fb_pending = *fb;
+          d->fb_pending = slot;
           res = os_typed_norm_res(
-              d->hw->ops->submit_scanout(d->hw, &d->fb_pending),
+              d->hw->ops->submit_scanout(d->hw, &d->fb_pending.surf,
+                                         d->fb_pending.dma_addr),
               OS_DOMAIN_DISPLAY);
           if (res.code != OS_OK)
             {
@@ -1872,7 +1766,7 @@ os_result os_display_present(os_display disp,
             {
               d->present_drops = os_typed_sat_add_u32(d->present_drops, 1u);
             }
-          d->fb_queued = *fb;
+          d->fb_queued = slot;
           res = OS_RESULT_OK;
         }
       goto unlock_out;
@@ -1892,9 +1786,11 @@ os_result os_display_present(os_display disp,
       {
         os_typed_sem_drain(&priv->reload_sem);
       }
-    d->fb_pending = *fb;
-    res = os_typed_norm_res(d->hw->ops->submit_scanout(d->hw, &d->fb_pending),
-                            OS_DOMAIN_DISPLAY);
+    d->fb_pending = slot;
+    res = os_typed_norm_res(
+        d->hw->ops->submit_scanout(d->hw, &d->fb_pending.surf,
+                                   d->fb_pending.dma_addr),
+        OS_DOMAIN_DISPLAY);
     if (res.code != OS_OK)
       {
         fb_slot_clear(&d->fb_pending);
@@ -2107,7 +2003,8 @@ void os_display_backend_on_reload_done(os_display_backend *backend)
         {
           d->fb_pending = d->fb_queued;
           fb_slot_clear(&d->fb_queued);
-          if (d->hw->ops->submit_scanout(d->hw, &d->fb_pending).code != OS_OK)
+          if (d->hw->ops->submit_scanout(d->hw, &d->fb_pending.surf,
+                                         d->fb_pending.dma_addr).code != OS_OK)
             {
               fb_slot_clear(&d->fb_pending);
               d->tx_error_count = os_typed_sat_add_u32(d->tx_error_count, 1u);

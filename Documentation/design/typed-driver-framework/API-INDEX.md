@@ -12,10 +12,11 @@
 | `<nuttx/typed/block.h>` | Public typed block API (`os_block`, `os_block_alias`, `os_block_media_kind`). |
 | `<nuttx/typed/can.h>` | Public typed can API (`os_can`, `os_can_alias`, `os_can_frame_flags`). |
 | `<nuttx/typed/console.h>` | Public typed console API (`os_console_early_initialize`, `os_console_late_initialize`). |
-| `<nuttx/typed/display.h>` | Public typed display API (`os_display`, `os_display_alias`, `os_display_pixel_format`). |
+| `<nuttx/typed/display.h>` | Public typed display API (`os_display`, `os_display_alias`, `os_display_power_state`). |
 | `<nuttx/typed/dma.h>` | Public typed dma API (`os_dma_dir`, `os_dma_heap_tier`, `os_dma_alloc_policy`). |
 | `<nuttx/typed/driver.h>` | Public typed driver API (`os_driver`). |
 | `<nuttx/typed/eth.h>` | Public typed eth API (`os_eth`, `os_eth_alias`, `os_eth_event_mask`). |
+| `<nuttx/typed/gfx2d.h>` | Public typed gfx2d API (`os_gfx2d`, `os_gfx2d_alias`, `os_gfx2d_caps`). |
 | `<nuttx/typed/gpio.h>` | Public typed gpio API (`os_gpio`, `os_gpio_alias`, `os_gpio_level`). |
 | `<nuttx/typed/i2c.h>` | Public typed i2c API (`os_i2c`, `os_i2c_alias`, `os_i2c_slave_config`). |
 | `<nuttx/typed/mtd.h>` | Public typed mtd API (`os_mtd`, `os_mtd_alias`, `os_mtd_caps`). |
@@ -23,6 +24,7 @@
 | `<nuttx/typed/provider.h>` | Public typed provider API (`os_resource_kind`, `os_provider`, `os_resource`). |
 | `<nuttx/typed/pwm.h>` | Public typed pwm API (`os_pwm`, `os_pwm_alias`, `os_pwm_polarity`). |
 | `<nuttx/typed/spi.h>` | Public typed spi API (`os_spi`, `os_spi_alias`, `os_spi_mode`). |
+| `<nuttx/typed/surface.h>` | Public typed surface API (`os_pixel_format`, `os_surface_map_mode`, `os_surface_domain`). |
 | `<nuttx/typed/types.h>` | Public typed types API (`os_status_code`, `os_error_domain`, `os_init_level`). |
 | `<nuttx/typed/uart.h>` | Public typed uart API (`os_uart`, `os_uart_alias`, `os_uart_parity`). |
 | `<nuttx/typed/usb_bulk.h>` | Public typed usb bulk API (`os_usb_bulk`, `os_usb_bulk_alias`, `os_usb_bulk_tx_flags`). |
@@ -38,6 +40,7 @@
 | `<nuttx/typed/backend/console_transport.h>` | Transport-agnostic byte-stream contract for /dev/console (zero void*). |
 | `<nuttx/typed/backend/display.h>` | Backend contract for display (`os_display_dev`, `os_display_backend`, `os_display_family_config_t`). |
 | `<nuttx/typed/backend/eth.h>` | Backend contract for eth (`os_eth_family_config_t`, `os_eth_dev`, `os_eth_backend`). |
+| `<nuttx/typed/backend/gfx2d.h>` | Backend contract for gfx2d (`os_gfx2d_dev`, `os_gfx2d_backend`, `os_gfx2d_family_config_t`). |
 | `<nuttx/typed/backend/gpio.h>` | Backend contract for gpio (`os_gpio_phys_edge`, `os_gpio_family_config_t`, `os_gpio_dev`). |
 | `<nuttx/typed/backend/i2c.h>` | Backend contract for i2c (`os_i2c_family_config_t`, `os_i2c_step_flags`, `os_i2c_step_desc`). |
 | `<nuttx/typed/backend/mtd.h>` | Backend contract for mtd (`os_mtd_family_config_t`, `os_mtd_port`, `os_mtd_backend`). |
@@ -45,6 +48,7 @@
 | `<nuttx/typed/backend/pwm.h>` | Backend contract for pwm (`os_pwm_family_config_t`, `os_pwm_dev`, `os_pwm_backend`). |
 | `<nuttx/typed/backend/sdmmc.h>` | Backend contract for sdmmc (`os_sdmmc_bus_width`, `os_sdmmc_timing`, `os_sdmmc_media_policy`). |
 | `<nuttx/typed/backend/spi.h>` | Backend contract for spi (`os_spi_family_config_t`, `os_spi_bus`, `os_spi_backend`). |
+| `<nuttx/typed/backend/surface.h>` | Backend contract for surface (`os_surface_alloc_for_master`, `os_surface_wrap_for_master`, `os_surface_free_internal`). |
 | `<nuttx/typed/backend/sync.h>` | Backend contract for sync (`os_typed_sem_wait_deadline`, `os_typed_sem_drain`). |
 | `<nuttx/typed/backend/uart.h>` | Backend contract for uart (`os_uart_rx_mode`, `os_uart_delimiter`, `os_uart_family_config_t`). |
 | `<nuttx/typed/backend/usb_dev.h>` | Backend contract for usb dev (`os_usb_dev_family_config_t`, `os_usb_dev_port`, `os_usb_udc_backend`). |
@@ -52,8 +56,9 @@
 | `<nuttx/typed/backend/adc_stream_storage.h>` | Static storage definition `struct os_adc_stream_dev` (restricted to generated `typed_firmware.c` and ADC_STREAM family runtime). |
 | `<nuttx/typed/backend/block_storage.h>` | Static storage definition `struct os_block_port` (restricted to generated `typed_firmware.c` and BLOCK family runtime). |
 | `<nuttx/typed/backend/can_storage.h>` | Static storage definition `struct os_can_dev` (restricted to generated `typed_firmware.c` and CAN family runtime). |
-| `<nuttx/typed/backend/display_storage.h>` | Static storage definition `struct os_display_dev` (restricted to generated `typed_firmware.c` and DISPLAY family runtime). |
+| `<nuttx/typed/backend/display_storage.h>` | Static storage definition `os_display_scanout_slot` (restricted to generated `typed_firmware.c` and DISPLAY family runtime). |
 | `<nuttx/typed/backend/eth_storage.h>` | Static storage definition `struct os_eth_dev` (restricted to generated `typed_firmware.c` and ETH family runtime). |
+| `<nuttx/typed/backend/gfx2d_storage.h>` | Static storage definition `struct os_gfx2d_dev` (restricted to generated `typed_firmware.c` and GFX2D family runtime). |
 | `<nuttx/typed/backend/gpio_storage.h>` | Static storage definition `struct os_gpio_dev` (restricted to generated `typed_firmware.c` and GPIO family runtime). |
 | `<nuttx/typed/backend/i2c_storage.h>` | Static storage definition `os_i2c_slave_session` (restricted to generated `typed_firmware.c` and I2C family runtime). |
 | `<nuttx/typed/backend/mtd_storage.h>` | Static storage definition `struct os_mtd_port` (restricted to generated `typed_firmware.c` and MTD family runtime). |
@@ -176,10 +181,10 @@ Public typed console API (`os_console_early_initialize`, `os_console_late_initia
 
 ## `<nuttx/typed/display.h>`
 
-Public typed display API (`os_display`, `os_display_alias`, `os_display_pixel_format`).
+Public typed display API (`os_display`, `os_display_alias`, `os_display_power_state`).
 
-- **Types**: `os_display`, `os_display_alias`, `os_display_pixel_format`, `os_display_caps`, `os_display_present_mode`, `os_display_map_mode`, `os_display_fb_flags`, `os_display_event_mask`, `os_display_listener`, `os_display_rect`, `os_display_fb_spec`, `os_display_fb`, `os_display_info`, `os_display_state`
-- **Macros**: `OS_DISPLAY_INVALID`, `OS_DISPLAY_FMT_BIT(fmt)`, `OS_DISPLAY_EV_ALL`, `OS_DISPLAY_BRIGHTNESS_MAX_PPM`
+- **Types**: `os_display`, `os_display_alias`, `os_display_power_state`, `os_display_caps`, `os_display_present_mode`, `os_display_event_mask`, `os_display_listener`, `os_display_info`, `os_display_state`
+- **Macros**: `OS_DISPLAY_INVALID`, `OS_DISPLAY_EV_ALL`, `OS_DISPLAY_BRIGHTNESS_MAX_PPM`
 - **Functions**:
   - `os_display_open(const os_display_alias *alias, os_display *out)`
   - `os_display_open_path(const char *path, os_display *out)`
@@ -190,13 +195,11 @@ Public typed display API (`os_display`, `os_display_alias`, `os_display_pixel_fo
   - `os_display_get_state(os_display disp, os_display_state *out)`
   - `os_display_set_power(os_display disp, os_display_power_state state, os_deadline deadline)`
   - `os_display_set_brightness(os_display disp, uint32_t brightness_ppm)`
-  - `os_display_fb_alloc(os_display disp, const os_display_fb_spec *spec, os_display_fb *out_fb)`
-  - `os_display_fb_free(os_display disp, os_display_fb *fb)`
-  - `os_display_fb_wrap(os_display disp, uint8_t *cpu_addr, uint32_t size_bytes, uint32_t stride_bytes, const os_display_fb_spec *spec, os_display_fb *out_fb)`
-  - `os_display_fb_in_use(os_display disp, const os_display_fb *fb)`
-  - `os_display_fb_map_cpu(os_display_fb *fb, os_display_map_mode mode, uint8_t **out_ptr)`
-  - `os_display_fb_unmap_cpu(os_display_fb *fb)`
-  - `os_display_present(os_display disp, os_display_fb *fb, const os_display_rect *dirty_rects, uint32_t dirty_count, os_display_present_mode mode, os_deadline deadline)`
+  - `os_display_fb_alloc(os_display disp, const os_surface_spec *spec, os_surface *out_fb)`
+  - `os_display_fb_free(os_display disp, os_surface *fb)`
+  - `os_display_fb_wrap(os_display disp, uint8_t *cpu_addr, uint32_t size_bytes, uint32_t stride_bytes, const os_surface_spec *spec, os_surface *out_fb)`
+  - `os_display_fb_in_use(os_display disp, const os_surface *fb)`
+  - `os_display_present(os_display disp, os_surface *fb, const os_rect *dirty_rects, uint32_t dirty_count, os_display_present_mode mode, os_deadline deadline)`
   - `os_display_wait_vsync(os_display disp, uint64_t *out_vsync_seq, os_deadline deadline)`
   - `os_display_set_listener(os_display disp, os_display_listener *listener, uint32_t event_mask)`
 
@@ -264,6 +267,24 @@ Public typed eth API (`os_eth`, `os_eth_alias`, `os_eth_event_mask`).
   - `os_eth_set_listener(os_eth eth, os_eth_listener *listener, uint32_t event_mask)`
   - `os_eth_phy_read(os_eth eth, uint8_t reg, uint16_t *out_val)`
   - `os_eth_phy_write(os_eth eth, uint8_t reg, uint16_t val)`
+
+## `<nuttx/typed/gfx2d.h>`
+
+Public typed gfx2d API (`os_gfx2d`, `os_gfx2d_alias`, `os_gfx2d_caps`).
+
+- **Types**: `os_gfx2d`, `os_gfx2d_alias`, `os_gfx2d_caps`, `os_gfx2d_op`, `os_gfx2d_alpha_mode`, `os_gfx2d_error_detail`, `os_gfx2d_cmd_fill_blend`, `os_gfx2d_cmd_blit`, `os_gfx2d_cmd_blend`, `os_gfx2d_cmd_blend_bg`, `os_gfx2d_cmd_mask_blend`, `os_gfx2d_cmd`, `os_gfx2d_info`, `os_gfx2d_state`
+- **Macros**: `OS_GFX2D_INVALID`
+- **Functions**:
+  - `os_gfx2d_open(const os_gfx2d_alias *alias, os_gfx2d *out)`
+  - `os_gfx2d_open_path(const char *path, os_gfx2d *out)`
+  - `os_gfx2d_open_device(const struct os_device_desc *dev, os_gfx2d *out)`
+  - `os_gfx2d_close(os_gfx2d gfx, os_deadline deadline)`
+  - `os_gfx2d_abort(os_gfx2d gfx)`
+  - `os_gfx2d_get_info(os_gfx2d gfx, os_gfx2d_info *out)`
+  - `os_gfx2d_get_state(os_gfx2d gfx, os_gfx2d_state *out)`
+  - `os_gfx2d_surface_alloc(os_gfx2d gfx, const os_surface_spec *spec, os_dma_alloc_policy policy, os_surface *out_surf)`
+  - `os_gfx2d_surface_wrap(os_gfx2d gfx, uint8_t *cpu_addr, uint32_t size_bytes, uint32_t stride_bytes, const os_surface_spec *spec, os_surface *out_surf)`
+  - `os_gfx2d_submit_batch(os_gfx2d gfx, const os_gfx2d_cmd *cmds, uint32_t count, uint32_t *out_completed, os_deadline deadline)`
 
 ## `<nuttx/typed/gpio.h>`
 
@@ -418,6 +439,19 @@ Public typed spi API (`os_spi`, `os_spi_alias`, `os_spi_mode`).
   - `os_spi_send(os_spi spi, const uint8_t *tx_buf, uint32_t len, os_deadline deadline)`
   - `os_spi_recv(os_spi spi, uint8_t *rx_buf, uint32_t len, os_deadline deadline)`
   - `os_spi_abort(os_spi spi)`
+
+## `<nuttx/typed/surface.h>`
+
+Public typed surface API (`os_pixel_format`, `os_surface_map_mode`, `os_surface_domain`).
+
+- **Types**: `os_pixel_format`, `os_surface_map_mode`, `os_surface_domain`, `os_rect`, `os_surface_spec`, `os_surface`
+- **Macros**: `OS_PIXEL_FMT_BIT(fmt)`
+- **Functions**:
+  - `os_surface_free(os_surface *surf)`
+  - `os_surface_map_cpu(os_surface *surf, os_surface_map_mode mode, uint8_t **out_ptr)`
+  - `os_surface_map_cpu_rect(os_surface *surf, os_rect rect, uint8_t **out_base_ptr)`
+  - `os_surface_map_cpu_ro(os_surface *surf, const uint8_t **out_ptr)`
+  - `os_surface_unmap_cpu(os_surface *surf)`
 
 ## `<nuttx/typed/types.h>`
 
@@ -614,12 +648,9 @@ Transport-agnostic byte-stream contract for /dev/console (zero void*).
 Backend contract for display (`os_display_dev`, `os_display_backend`, `os_display_family_config_t`).
 
 - **Types**: `os_display_dev`, `os_display_backend`, `os_display_family_config_t`, `os_display_backend_ops`
-- **Macros**: `OS_DISPLAY_FB_DOMAIN_CLEAN`, `OS_DISPLAY_FB_DOMAIN_CPU_DIRTY`, `OS_DISPLAY_FB_DOMAIN_HW_DIRTY`
 - **Functions**:
   - `os_display_register_device(const os_device_desc *dev, os_display_backend *backend)`
   - `os_display_family_reset(void)`
-  - `os_display_fb_begin_hw_write(os_display_fb *fb)`
-  - `os_display_fb_end_hw_write(os_display_fb *fb)`
   - `os_display_backend_on_vsync(os_display_backend *backend)`
   - `os_display_backend_on_reload_done(os_display_backend *backend)`
   - `os_display_backend_on_error(os_display_backend *backend, bool underrun, bool transfer_error)`
@@ -640,6 +671,16 @@ Backend contract for eth (`os_eth_family_config_t`, `os_eth_dev`, `os_eth_backen
   - `os_eth_backend_notify_tx_done(os_eth_dev *dev, uint32_t completed_count)`
   - `os_eth_backend_record_rx_drop(os_eth_dev *dev)`
   - `os_eth_backend_record_tx_error(os_eth_dev *dev)`
+
+## `<nuttx/typed/backend/gfx2d.h>`
+
+Backend contract for gfx2d (`os_gfx2d_dev`, `os_gfx2d_backend`, `os_gfx2d_family_config_t`).
+
+- **Types**: `os_gfx2d_dev`, `os_gfx2d_backend`, `os_gfx2d_family_config_t`, `os_gfx2d_hw_op`, `os_gfx2d_backend_ops`
+- **Functions**:
+  - `os_gfx2d_register_device(const os_device_desc *dev, os_gfx2d_backend *backend)`
+  - `os_gfx2d_family_reset(void)`
+  - `os_gfx2d_backend_on_done(os_gfx2d_backend *backend, os_result status)`
 
 ## `<nuttx/typed/backend/gpio.h>`
 
@@ -716,6 +757,20 @@ Backend contract for spi (`os_spi_family_config_t`, `os_spi_bus`, `os_spi_backen
   - `os_spi_backend_register(const os_device_desc *dev, os_spi_backend *hw)`
   - `os_spi_backend_transfer_done(os_spi_bus *bus, os_result status)`
   - `os_spi_family_reset(void)`
+
+## `<nuttx/typed/backend/surface.h>`
+
+Backend contract for surface (`os_surface_alloc_for_master`, `os_surface_wrap_for_master`, `os_surface_free_internal`).
+
+- **Macros**: `OS_SURFACE_MAP_STATE_NONE`, `OS_SURFACE_MAP_STATE_RW`, `OS_SURFACE_MAP_STATE_RO`, `OS_SURFACE_VALID_FLAGS`
+- **Functions**:
+  - `os_surface_alloc_for_master(uint8_t master_id, os_dma_alloc_policy policy, uint16_t hw_align_bytes, const os_surface_spec *spec, uint8_t extra_flags, uint8_t domain, os_surface *out_surf)`
+  - `os_surface_wrap_for_master(uint8_t master_id, uint16_t hw_align_bytes, uint8_t *cpu_addr, uint32_t size_bytes, uint32_t stride_bytes, const os_surface_spec *spec, uint8_t extra_flags, uint8_t domain, os_surface *out_surf)`
+  - `os_surface_free_internal(os_surface *s, uint8_t domain)`
+  - `os_surface_prepare_hw_write(os_surface *s, uint16_t y0, uint16_t y1, uint8_t domain)`
+  - `os_surface_prepare_hw_read(os_surface *s, uint16_t y0, uint16_t y1, uint8_t domain)`
+  - `os_surface_sync_for_cpu_read(os_surface *s, uint16_t y0, uint16_t y1, uint8_t domain)`
+  - `os_surface_clean_cpu_band(os_surface *s, const os_rect *dirty_rects, uint32_t dirty_count, uint32_t coalesce_threshold, uint8_t domain)`
 
 ## `<nuttx/typed/backend/sync.h>`
 
@@ -798,15 +853,22 @@ Static storage definition `struct os_can_dev` (restricted to generated `typed_fi
 
 ## `<nuttx/typed/backend/display_storage.h>`
 
-Static storage definition `struct os_display_dev` (restricted to generated `typed_firmware.c` and DISPLAY family runtime).
+Static storage definition `os_display_scanout_slot` (restricted to generated `typed_firmware.c` and DISPLAY family runtime).
 
-- **Types**: `struct os_display_dev`
+- **Types**: `os_display_scanout_slot`, `struct os_display_dev`
 
 ## `<nuttx/typed/backend/eth_storage.h>`
 
 Static storage definition `struct os_eth_dev` (restricted to generated `typed_firmware.c` and ETH family runtime).
 
 - **Types**: `struct os_eth_dev`
+
+## `<nuttx/typed/backend/gfx2d_storage.h>`
+
+Static storage definition `struct os_gfx2d_dev` (restricted to generated `typed_firmware.c` and GFX2D family runtime).
+
+- **Types**: `struct os_gfx2d_dev`
+- **Macros**: `CONFIG_OS_GFX2D_BATCH_CHUNK`
 
 ## `<nuttx/typed/backend/gpio_storage.h>`
 

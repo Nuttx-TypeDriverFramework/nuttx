@@ -64,6 +64,7 @@ target_link_libraries(typed_host_time_stub PUBLIC typed_host_runtime)
 set(TYPED_HOST_ALL_FAMILIES ON)
 set(TYPED_FAMILY_SRCS
   "${NUTTX_DIR}/drivers/typed/core/core.c"
+  "${NUTTX_DIR}/drivers/typed/core/surface.c"
   "${NUTTX_DIR}/drivers/typed/platform/dtb_decode.c"
   "${NUTTX_DIR}/drivers/typed/platform/boot.c"
   "${NUTTX_DIR}/drivers/typed/platform/dma_topology.c"
@@ -264,8 +265,20 @@ typed_add_host_test(
 )
 
 typed_add_host_test(
+  NAME typed_surface
+  SOURCES test_surface.c
+  LIBS typed_firmware_core
+)
+
+typed_add_host_test(
   NAME typed_display_family
   SOURCES test_display_family.c
+  LIBS typed_firmware_core
+)
+
+typed_add_host_test(
+  NAME typed_gfx2d_family
+  SOURCES test_gfx2d_family.c
   LIBS typed_firmware_core
 )
 

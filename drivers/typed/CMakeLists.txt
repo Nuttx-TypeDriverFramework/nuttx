@@ -11,6 +11,11 @@ if(CONFIG_TYPED_DRIVER_FRAMEWORK)
       "${CMAKE_CURRENT_LIST_DIR}/platform/dma_map.c")
   endif()
 
+  if(CONFIG_OS_DISPLAY OR CONFIG_OS_GFX2D OR TYPED_HOST_ALL_FAMILIES)
+    list(APPEND TYPED_FAMILY_SRCS
+      "${CMAKE_CURRENT_LIST_DIR}/core/surface.c")
+  endif()
+
   file(GLOB _typed_family_manifests CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/*/family.cmake")
   list(SORT _typed_family_manifests)
   foreach(_fam_cmake IN LISTS _typed_family_manifests)

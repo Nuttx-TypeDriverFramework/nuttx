@@ -161,6 +161,7 @@ public sealed class DisplayFamily : IFamilyPackage
     public const double BandwidthWarningThreshold = 0.75;
     public const double BandwidthErrorThreshold = 0.90;
 
+    private const string SurfacePublicHeader = "<nuttx/typed/surface.h>";
     private const string DisplayPublicHeader = "<nuttx/typed/display.h>";
     private const string DisplayBackendHeader = "<nuttx/typed/backend/display.h>";
     private const string DisplayStorageHeader = "<nuttx/typed/backend/display_storage.h>";
@@ -216,10 +217,10 @@ public sealed class DisplayFamily : IFamilyPackage
 
     public static CIdent MapPixelFormat(DisplayPixelFormat format) => format switch
     {
-        DisplayPixelFormat.Rgb565 => new CIdent("OS_DISPLAY_FMT_RGB565", DisplayPublicHeader, 1UL, CIntKind.U32),
-        DisplayPixelFormat.Rgb888 => new CIdent("OS_DISPLAY_FMT_RGB888", DisplayPublicHeader, 2UL, CIntKind.U32),
-        DisplayPixelFormat.Xrgb8888 => new CIdent("OS_DISPLAY_FMT_XRGB8888", DisplayPublicHeader, 3UL, CIntKind.U32),
-        DisplayPixelFormat.Argb8888 => new CIdent("OS_DISPLAY_FMT_ARGB8888", DisplayPublicHeader, 4UL, CIntKind.U32),
+        DisplayPixelFormat.Rgb565 => new CIdent("OS_PIXEL_FMT_RGB565", SurfacePublicHeader, 1UL, CIntKind.U32),
+        DisplayPixelFormat.Rgb888 => new CIdent("OS_PIXEL_FMT_RGB888", SurfacePublicHeader, 2UL, CIntKind.U32),
+        DisplayPixelFormat.Xrgb8888 => new CIdent("OS_PIXEL_FMT_XRGB8888", SurfacePublicHeader, 3UL, CIntKind.U32),
+        DisplayPixelFormat.Argb8888 => new CIdent("OS_PIXEL_FMT_ARGB8888", SurfacePublicHeader, 4UL, CIntKind.U32),
         _ => throw new ArgumentOutOfRangeException(nameof(format), format, "Unsupported DisplayPixelFormat.")
     };
 

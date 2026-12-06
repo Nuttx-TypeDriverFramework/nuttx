@@ -17,7 +17,7 @@
 | --- | --- | --- |
 | **显示控制器 + 面板时序 + 帧缓冲扫描输出 + 无撕裂翻页 + 写域缓存所有权 + 电源/背光编排** | **属于 `OS_FAMILY_DISPLAY = 17u`** | 这是所有显示子系统（RGB LTDC、eLCDIF、MIPI-DSI、SPI LCD）的最小公共正交核心。 |
 | **触控（CTP `I2C2` / RTP `SPI`）** | **不属于**（独立输入/总线器件包） | 触控本质是输入事件源（如配套 7" 屏 `WKS70WSV078-WCT` 板载的 FocalTech `FT5446U` 或 `GT911`，挂 `II2cBus` + `IGpioNode` `CTP-INT`/`CTP-RST`），与显示控制器无硬件时钟/总线耦合，且常存在不同屏幕复用同一触控 IC 或无触控屏的场景。 |
-| **2D 图形加速 / Blit / Alpha 合成（STM32H7 DMA2D / Chrom-ART）** | **不属于**（规划为 Phase 2 独立正交族 `OS_FAMILY_BLIT`） | **关键拍板**：DMA2D 是内存到内存异步加速引擎，可用于无屏离线图像格式转换/缩放/摄像头 ISP，也可跨多块屏幕（LTDC + SPI LCD）共用；而 SPI LCD 或低端 MCU 可能无 DMA2D。将其强塞进 `OS_FAMILY_DISPLAY` 会破坏芯片无关性与单一职责，一期扫描输出核心保持极简纯净。 |
+| **2D 图形加速 / Blit / Alpha 合成（STM32H7 DMA2D / Chrom-ART）** | **不属于**（独立正交族 `OS_FAMILY_GFX2D = 18u`，见 [designs/gfx2d.md](gfx2d.md)） | **关键拍板**：DMA2D 是内存到内存异步加速引擎，可用于无屏离线图像格式转换/缩放/摄像头 ISP，也可跨多块屏幕（LTDC + SPI LCD）共用；而 SPI LCD 或低端 MCU 可能无 DMA2D。将其强塞进 `OS_FAMILY_DISPLAY` 会破坏芯片无关性与单一职责，两者通过零依赖共享表面契约 `<nuttx/typed/surface.h>`（`os_surface`）无缝协作。 |
 | **NuttX 遗留 `/dev/fb0`（`fb_register`）** | **核心零耦合**；仅按需提供可选独立薄桥 | `OS_FAMILY_DISPLAY` 核心 100% 纯强类型 API（严禁 `#include <nuttx/video/fb.h>`）。若未来确需对接未改造的上游 NuttX `fb` 应用，可仿照 `os_netdev_bridge` 在 `drivers/typed/display/display_fb_bridge.c` 提供默认关闭的可选薄桥，不污染核心族层，不新增上游核心改动。 |
 | **面板复位（`LCD_RST`）与背光（`BL_CTR`）** | **复用既有 `IGpioNode` / `IPwmChannelNode`** | 通过 `DisplayBacklight` 可辨识联合与 `CRefNode` 引用板级 GPIO（`PH5`）或 PWM 通道（`PB0` / `TIM3_CH3`），LTDC 与 SPI LCD 驱动**零重复编写 GPIO/TIM 寄存器操作**，且由内核族层统一编排防白屏闪烁的上下电时序。 |
 
@@ -31,8 +31,8 @@ flowchart TB
   end
 
   subgraph Core["内核强类型显示族：OS_FAMILY_DISPLAY = 17u (<nuttx/typed/display.h>)"]
-    API["公开强类型 API（零 void* / 零 HAL 泄漏）\nopen/close/abort · get_info/get_state · set_power/set_brightness\nfb_alloc/fb_free/fb_wrap/fb_in_use · fb_map_cpu/unmap_cpu · present · wait_vsync"]
-    SM["统一翻页、写域所有权与电源编排内核\n3槽软件邮箱 · 自动写域状态机(CLEAN/CPU_DIRTY/HW_DIRTY) · 背光/复位安全时序"]
+    API["公开强类型 API（零 void* / 零 HAL 泄漏）\nopen/close/abort · get_info/get_state · set_power/set_brightness\nfb_alloc/fb_free/fb_wrap/fb_in_use · present · wait_vsync\n(共享 <nuttx/typed/surface.h>: os_surface_map_cpu/unmap_cpu)"]
+    SM["统一翻页、写域所有权与电源编排内核\n3槽软件邮箱 · 双行带自动写域状态机(CLEAN/CPU_DIRTY/HW_DIRTY/MIXED) · 背光/复位安全时序"]
     API --> SM
   end
 
@@ -69,7 +69,7 @@ flowchart TB
 | **2. 软件可调参数进 `CSConfig.cs`** | 所有软件可调参数（如一期 `CONFIG_OS_DISPLAY_MAX_DIRTY_RECTS`，默认 `16`，语义为**全帧清理合并阈值**——传入超过该数量的合法脏矩形时绝不拒收，自动合并为 1 次全帧 Clean，杜绝人为硬顶；二期可选 `CONFIG_OS_DISPLAY_FB_BRIDGE`）一律声明于 `nuttx/drivers/typed/display/CSConfig.cs`，零孤儿 `OS_CFG_*` 宏。 |
 | **3. 严禁驱动 `.c` 静态 `g_*[MAX_N]` 池** | 族层采用 4 B 侵入式单链表 `g_display_head` + CSConfig 精确生成的 `dev_pool`；底层 `stm32h7_ltdc` 驱动使用 `OS_DRIVER_WITH_PRIV`（`dev->drv_priv` 指向 `g_os_drv_priv_stm32h7_ltdc[EXACT_N]`），零未用槽位 `.bss` 浪费，100% 守护 Gate 1 单固件多板。 |
 | **4. 链接产物与构建期精确推导** | `Stm32H7Pll3Solver` 自动跨主板与衍生板联合求解 `(Pll3M, Pll3N, Pll3R)`；`IChip.CompileBoardDevices()` 自动发现同板 SDRAM 执行 `OSCFG_DISPLAY_BANDWIDTH` 带宽校验；LTDC 寄存器位宽上限与 28 路 AF14 引脚冲突全部在 Host 构建期拦截。 |
-| **5. 瞬态上下文不设静态硬顶** | 帧缓冲由调用方以轻量值结构体 `os_display_fb`（32 位 ARM 精确 28 B，含零额外 RAM 占用的自动写域状态）持有，帧缓冲个数无人工静态槽位上限；帧缓冲经 `os_dma_alloc(..., OS_DMA_ALLOC_LARGE, ...)` 从独立堆分配，绝不混入 `typed_firmware.c` 静态 `.bss`。 |
+| **5. 瞬态上下文不设静态硬顶** | 帧缓冲由调用方以轻量共享值结构体 `os_surface`（定义于 `<nuttx/typed/surface.h>`，32 位目标 `<= 32 B` / 64 位目标 `<= 40 B`，内建双行带自动写域状态机）持有，帧缓冲个数无人工静态槽位上限；帧缓冲经 `os_dma_alloc(..., OS_DMA_ALLOC_LARGE, ...)` 从独立堆分配，绝不混入 `typed_firmware.c` 静态 `.bss`。 |
 | **6. 消除冗余定长字符串槽** | 后端与家族结构不保存冗余定长面板名数组；设备/别名路径直接复用 DTB 节点常量指针，做到零浪费、零截断。 |
 
 ---
@@ -175,39 +175,39 @@ os_result os_dma_sync_range(uintptr_t cpu_addr,
 
 如果向应用暴露 `OS_DISPLAY_PRESENT_NO_CACHE_CLEAN` 布尔标志，无异于把 Cortex-M7 D-Cache 一致性（包括写回脏行 eviction 踩踏 DMA2D 输出这种极其隐蔽的硅级故障）甩锅给每一位上层 C/C# 开发者。
 
-**第一性原理重构**：像素数据永远只有两个可能的写者——**CPU** 或 **硬件总线主控（DMA2D / DCMI 等）**。利用 `os_display_fb` 结构体末尾既有的 2 字节自然对齐填充槽，以 **`+0 B` 零额外 RAM 成本** 内建写域状态机，并将 `_cpu_addr` / `_dma_addr` 设为私有字段，强制所有 CPU 像素写入经由零开销的 `os_display_fb_map_cpu()` / `os_display_fb_unmap_cpu()` 门禁（仅接收 `os_display_fb *`，不依赖 `os_display` 句柄，保证 `os_display_fb` 在 Phase 2 无屏离线 DMA2D 中完全自包含！）：
+**第一性原理重构（已统一至 `<nuttx/typed/surface.h>`，详见 [designs/gfx2d.md](gfx2d.md) §2）**：像素数据永远只有两个可能的写者——**CPU** 或 **硬件总线主控（`OS_FAMILY_GFX2D` / `DCMI` 等）**。共享值对象 `os_surface`（`<= 32 B` on 32-bit / `<= 40 B` on 64-bit，无单一主控 `_dma_addr` 残留）内建不相交双行带自动写域状态机（`[_cpu_dirty_y0, _cpu_dirty_y1)` 与 `[_hw_dirty_y0, _hw_dirty_y1)`，`_cpu_band_croppable` 及 `_map_state`），并将 `_addr` 设为私有字段，强制所有 CPU 像素写入经由自包含的 `os_surface_map_cpu()` / `os_surface_map_cpu_rect()` / `os_surface_map_cpu_ro()` / `os_surface_unmap_cpu()` 门禁（不依赖 `os_display` 句柄，无头板离线 `OS_FAMILY_GFX2D` 同样完全自包含）：
 
-- **`_domain ∈ { CLEAN (0), CPU_DIRTY (1), HW_DIRTY (2) }`**
-- **`_cpu_mapped ∈ { false, true }`**
+- **`os_surface_domain_get(s) ∈ { CLEAN (0), CPU_DIRTY (1), HW_DIRTY (2), MIXED (3) }`**
+- **`_map_state ∈ { NONE (0), RW (1), RO (2) }`**
 
 #### 全场景自动缓存一致性状态迁移表（零手工标志，零冗余 Clean，零错漏）
 
-| 场景 / 操作 | 前置状态 `(_domain, _cpu_mapped)` | 框架自动执行的硬件同步动作 | 迁移后状态 | 工程价值 |
+| 场景 / 操作 | 前置状态 `(domain, _map_state)` | 框架自动执行的硬件同步动作 | 迁移后状态 | 工程价值 |
 | --- | --- | --- | --- | --- |
-| **`os_display_fb_alloc()`** | — | `os_dma_alloc` 归零并刷出 | `(CLEAN, false)` | 初始即纯净，DMA2D 可直接开写 |
-| **`os_display_fb_wrap()`** | — | 仅校验窗口与对齐 | `(CPU_DIRTY, false)` | 保守初态：外部传入缓冲可能已被 CPU 写过，首次提交必 Clean 不丢像素 |
-| **纯 CPU 作用域渲染（推荐）**：`map_cpu(WRITE_DISCARD)` → 绘制 → `unmap_cpu()` → `present(dirty)` | `(CLEAN, false)` → `(CPU_DIRTY, true)` → `(CPU_DIRTY, false)` → `present` | `map_cpu(WRITE_DISCARD)` 零开销；**`unmap_cpu()` 延迟清理至 `present()`**，保留脏带 30× 提速；`present()` 仅对 `dirty_rects` 调 `os_dma_sync_range(CLEAN)` | `(CLEAN, false)` | 100% 保留脏带加速，零额外开销 |
-| **LVGL v9 Direct Mode 持久映射**：初始化调 1 次 `map_cpu(WRITE_DISCARD)` 保持映射，每次 `flush_cb` 调 `present(dirty)` | 始终 `(CPU_DIRTY, true)` | 每次 `present()` 见到 `_cpu_mapped == true` 即安全按 `dirty_rects` 调 `os_dma_sync_range(CLEAN)`，保持 `(CPU_DIRTY, true)` | `(CPU_DIRTY, true)` | 零改造成本完美对接 LVGL 持久指针模型 |
-| **混合链路 DMA2D → CPU 补画文字**：DMA2D 完结后 CPU 调 `map_cpu(READ_WRITE)` | `(HW_DIRTY, false)` | `map_cpu(READ_WRITE)` 检测到 `HW_DIRTY`，**自动执行 `os_dma_sync_range(INVALIDATE)`** 后返回有效指针（`WRITE_DISCARD` 仅用于整帧覆盖） | `(CPU_DIRTY, true)` | 彻底杜绝 CPU 读到陈旧 L1 缓存像素 |
-| **混合链路 CPU → DMA2D（Phase 2 `OS_FAMILY_BLIT`）** | `(CPU_DIRTY, true)` | 立即返回 **`OS_BUSY`** 拦截并发破坏 | 不变 | 编译期之外的强运行期防呆 |
-| **混合链路 CPU → DMA2D（已 `unmap_cpu`）** | `(CPU_DIRTY, false)` | `OS_FAMILY_BLIT` 启动前**自动执行 `os_dma_sync_range(CLEAN_INVALIDATE)`**，硬件完结置 `HW_DIRTY` | `(HW_DIRTY, false)` | 根除 Cortex-M7 脏行 eviction 踩踏 DMA2D 结果 |
-| **纯硬件链路 DMA2D / DCMI → LTDC**：直接调 `os_display_present()` | `(HW_DIRTY, false)` | 检测到 `HW_DIRTY && !_cpu_mapped`，**自动 0 字节跳过 CPU D-Cache Clean**，直写 `CFBAR + VBR`（< 1 µs） | `(HW_DIRTY, false)` | **零标志、零 Clean、零 Invalidate、零缓存污染！** |
+| **`os_display_fb_alloc()`** | — | `os_dma_alloc` 归零并刷出 | `(CLEAN, NONE)` | 初始即纯净，DMA2D 可直接开写 |
+| **`os_display_fb_wrap()`** | — | 仅校验 `RW` 窗口与对齐（惰性 `CPU_DIRTY`, `croppable=false`） | `(CPU_DIRTY, NONE)` | 保守初态：外部传入缓冲可能已被 CPU 写过，首次提交必 Clean 不丢像素 |
+| **纯 CPU 作用域渲染（推荐）**：`os_surface_map_cpu(WRITE_DISCARD)` → 绘制 → `os_surface_unmap_cpu()` → `present(dirty)` | `(CLEAN, NONE)` → `(CPU_DIRTY, RW)` → `(CPU_DIRTY, NONE)` → `present` | `os_surface_map_cpu(WRITE_DISCARD)` 零开销；**`unmap_cpu()` 延迟清理至 `present()`**，保留脏带 30× 提速；`present()` 仅对 `dirty_rects` 调 `os_dma_sync_range(CLEAN)` | `(CLEAN, NONE)` | 100% 保留脏带加速，零额外开销 |
+| **LVGL v9 Direct Mode 持久映射**：初始化调 1 次 `os_surface_map_cpu(WRITE_DISCARD)` 保持映射，每次 `flush_cb` 调 `present(dirty)` | 始终 `(CPU_DIRTY, RW)` | 每次 `present()` 见到 `_map_state == RW` 即安全按 `dirty_rects` 调 `os_dma_sync_range(CLEAN)`，保持 `(CPU_DIRTY, RW)` | `(CPU_DIRTY, RW)` | 零改造成本完美对接 LVGL 持久指针模型 |
+| **混合链路 DMA2D → CPU 补画文字**：DMA2D 完结后 CPU 调 `os_surface_map_cpu(READ_WRITE)` | `(HW_DIRTY, NONE)` | `os_surface_map_cpu(READ_WRITE)` 检测到 `HW_DIRTY`，**自动执行 `os_dma_sync_range(INVALIDATE)`** 后返回有效指针（`WRITE_DISCARD` 仅用于整帧覆盖） | `(CPU_DIRTY, RW)` | 彻底杜绝 CPU 读到陈旧 L1 缓存像素 |
+| **混合链路 CPU → DMA2D（`OS_FAMILY_GFX2D`）** | `(CPU_DIRTY, RW)` | 立即返回 **`OS_BUSY`** 拦截并发破坏 | 不变 | 编译期之外的强运行期防呆 |
+| **混合链路 CPU → DMA2D（已 `os_surface_unmap_cpu`）** | `(CPU_DIRTY, NONE)` | `OS_FAMILY_GFX2D` 启动前**对重叠行带自动执行 `os_dma_sync_range(CLEAN_INVALIDATE)`**，硬件完结并入 `HW_DIRTY` | `(HW_DIRTY, NONE)` | 根除写回缓存脏行 eviction 踩踏硬件输出 |
+| **纯硬件链路 DMA2D / DCMI → LTDC**：直接调 `os_display_present()` | `(HW_DIRTY, NONE)` | 检测到 `HW_DIRTY`（`C == ∅` 且 `_map_state != RW`），**自动 0 字节跳过 CPU D-Cache Clean**，直写 `CFBAR + VBR`（< 1 µs） | `(HW_DIRTY, NONE)` | **零标志、零 Clean、零 Invalidate、零缓存污染！** |
 | **非直扫后端（SPI LCD）的 `present()`** | 任意 | 忽略硬件直扫优化，交由 `os_spi_transfer()` 自动完成 SPI DMA/Cache 一致性 | 保持一致 | 后端完全正交无耦合 |
 
 #### 脏矩形带状清理与自动合并阈值（无硬上限）
 
 严格遵守 **ADR-005 全可缓存 WBWA 内存铁律**（`FMC_SDRAM2` 保持完整 MPU R11 WBWA 32 B 可缓存，CPU 光栅化速度比 Non-Cacheable 快 **8×–15×**）：
-- 当 `present()` 判定需要 CPU 刷出（`_cpu_mapped == true || _domain == CPU_DIRTY`）时：
-  - 若 `dirty_rects == NULL || dirty_count == 0`：对整帧调用 `os_dma_sync_range((uintptr_t)fb->_cpu_addr, fb->stride_bytes * fb->height, OS_DMA_SYNC_CLEAN)`；
-  - 若 `dirty_rects != NULL && dirty_count > 0`：先校验全部脏矩形边界合法（越界返回 `OS_INVALID_ARGUMENT`）；若 **`dirty_count <= CONFIG_OS_DISPLAY_MAX_DIRTY_RECTS`**（默认 `16`，定义为**全帧合并阈值**），逐一将 `[x, y, w, h]` 映射为连续行带 `[y * stride, (y + h) * stride)` 调用 `os_dma_sync_range(..., OS_DMA_SYNC_CLEAN)`；若 **`dirty_count > CONFIG_OS_DISPLAY_MAX_DIRTY_RECTS`**，绝不拒收，自动合并为 1 次全帧 Clean；
+- 当 `present()` 经 `os_surface_clean_cpu_band()` 判定需要 CPU 刷出（`_map_state == RW` 或 CPU 脏带非空）时：
+  - 若 `dirty_rects == NULL || dirty_count == 0`：对完整 CPU 脏带（或持久映射整帧）调用 `os_dma_sync_range(..., OS_DMA_SYNC_CLEAN)`；
+  - 若 `dirty_rects != NULL && dirty_count > 0`：先校验全部脏矩形边界合法（越界返回 `OS_INVALID_ARGUMENT`）；若 **`_cpu_band_croppable && dirty_count <= CONFIG_OS_DISPLAY_MAX_DIRTY_RECTS`**（默认 `16`，定义为**全帧合并阈值**），逐一将 `[x, y, w, h]` 映射为连续行带 `[y * stride, (y + h) * stride)` 调用 `os_dma_sync_range(..., OS_DMA_SYNC_CLEAN)`；若超出阈值或 `!_cpu_band_croppable`（如 `wrap_rw()` / `map_cpu_rect()` 合并带），绝不拒收，自动清理完整 CPU 脏带；
   - 对 1024×600 RGB888（1.76 MB）：全帧 Clean 约 ~2.0 ms，而典型 100×80 状态栏/按钮局部脏带（~24 KB）骤降至 **< 40 µs**（提速 **50×**）；
-  - 刷出完成后，若 `!fb->_cpu_mapped`，将 `fb->_domain` 置回 `CLEAN`。
+  - 刷出完成后，若 `_map_state != RW`，清空 CPU 脏带并置 `_cpu_band_croppable = false`（保持硬件脏带 `H` 不变）。
 
 ### 2.5 LTDC AXI 64 字节突发对齐与 `CFBLR` 硬件铁律
 
 STM32H7 LTDC 内部 64×64-bit 行 FIFO 通过 D1 AXI 主口发起 **64 字节突发读（INCR8 × 64-bit / INCR16 × 32-bit）**：
 - `info.fb_align_bytes = 64u`（芯片驱动声明）；族层取 `eff_align = max(os_dma_cache_line_bytes(), 64u) = 64u`；
-- 帧缓冲基址 `_dma_addr` 与行步长 `stride_bytes` 均为 **64 字节整数倍**，消除跨 64 B 突发边界的拆分事务，最大化 SDRAM 行命中率并防止 FIFO Underrun；
+- 帧缓冲基址（`os_display_present()` 在线程态经 `os_dma_resolve_range()` 解析并存入 3 槽内部邮箱的 `dma_addr`）与行步长 `stride_bytes` 均为 **64 字节整数倍**，消除跨 64 B 突发边界的拆分事务，最大化 SDRAM 行命中率并防止 FIFO Underrun；
 - **STM32H7 RM0433 §33.7.15 `LxCFBLR` 必守硬件公式**（切忌漏掉 `+ 7`！）：
 
 $$\text{CFBP} = \text{stride\_bytes}, \qquad \text{CFBLL} = (\text{width} \times \text{bpp}) + 7$$
@@ -405,7 +405,7 @@ $$\text{HSE}\,(25\,\text{MHz}) \xrightarrow{\div \text{PLL3M}} f_{\text{ref3}}\,
 1. **控制面禁用 `HAL_LTDC_ConfigLayer()` + 强制显式覆写 `CFBLR` + `XRGB8888` 不透明混合（必守红线！）**：
    - **严禁调用 `HAL_LTDC_ConfigLayer()`**：ST HAL 该函数内部将 `LxCFBLR.CFBP` 写死为 `ImageWidth * bpp`（直接破坏 64B 对齐填充步长导致画面斜撕！）且末尾立刻触发 `SRCR = IMR`；
    - **正确写法**：控制器初始化调用 `HAL_LTDC_Init()` 配置时序与 `BCCR`；图层配置采用直接 10 寄存器 CMSIS-LL 写入（`WHPCR`/`WVPCR`/`PFCR`/`CACR=0xFF`/`DCCR=0`/`BFCR=CA`/`CFBAR`/`CFBLR`/`CFBLNR`/`CR=LEN`），显式设置 `LTDC_Layer1->CFBLR = ((uint32_t)fb->stride_bytes << 16u) | ((uint32_t)active_line_bytes + 7u)` 与 `LTDC_Layer1->CFBLNR = fb->height`，再触发重载；
-   - **`OS_DISPLAY_FMT_XRGB8888` 不黑屏红线**：对 `XRGB8888`（以及一期所有不透明单层全屏扫描），必须配置 **`BF1 = LTDC_BLENDING_FACTOR1_CA`**、**`CACR = 0xFF`**（绝不能配 `PAxCA`，否则 `X = 0x00` 高字节会被当成全透明与黑色 `BCCR` 混成纯黑屏！）；
+   - **`OS_PIXEL_FMT_XRGB8888` 不黑屏红线**：对 `XRGB8888`（以及一期所有不透明单层全屏扫描），必须配置 **`BF1 = LTDC_BLENDING_FACTOR1_CA`**、**`CACR = 0xFF`**（绝不能配 `PAxCA`，否则 `X = 0x00` 高字节会被当成全透明与黑色 `BCCR` 混成纯黑屏！）；
    - 数据面翻页（`submit_scanout`）与 ISR（`LTDC_IRQHandler` / `LTDC_ER_IRQHandler`）**严禁调用 `HAL_LTDC_SetAddress` 或 `HAL_LTDC_IRQHandler`**，直接通过标准 CMSIS/LL 寄存器操作 `LTDC_Layer1->CFBAR`、`LTDC->SRCR`、`LTDC->LIPCR`、`LTDC->IER`、`LTDC->ISR`、`LTDC->ICR`，将翻页临界区压至 **< 500 ns**。
 2. **必须开启共享 `stm32h7_enable_io_compensation()`**：28 路 `VeryHigh` 速率并行 RGB 线叠加 33–51 MHz 像素时钟，未开 SYSCFG I/O 补偿单元会导致严重振铃与像素色偏。
 3. **开机防白屏雪花与 `CRefNode` 延迟打开铁律（`is_session_parked_family`）**：
@@ -434,7 +434,7 @@ OS_FAMILY_DISPLAY = 17u
 1. 4 B 代际值句柄 `os_display` + `_Static_assert(sizeof(os_display) == 4u)` + `OS_DISPLAY_INVALID`；
 2. 标配 `os_display_open_path(const char *path, os_display *out)` 供 C# NativeAOT `Devices.g.cs` 零胶水直调；
 3. `os_display_info`（纯物理静态几何/能力，**移除了后端私有 `dma_master_id`**）与 `os_display_state`（纯动态运行态与计数，**移除裸硬件 DMA 地址改用 `bool flip_pending` + `os_display_fb_in_use()`**）严格分家，零 `bool open` 废字段；
-4. `os_display_set_listener` 掩码参数统一为 `uint32_t`；**移除 `os_display_set_background_rgb()`**（STM32 `LTDC_BCCR` 泄漏）与 `heap_name`、**以 `OS_DISPLAY_FMT_BIT(fmt)` 替代重复掩码枚举**；
+4. `os_display_set_listener` 掩码参数统一为 `uint32_t`；**移除 `os_display_set_background_rgb()`**（STM32 `LTDC_BCCR` 泄漏）与 `heap_name`、**复用 `<nuttx/typed/surface.h>` 的 `os_pixel_format` / `OS_PIXEL_FMT_BIT(fmt)` / `os_rect` / `os_surface_spec` / `os_surface` 与 `os_surface_map_cpu()` / `os_surface_unmap_cpu()`**（Delete-First，零重复类型与兼容包装）；
 5. 严格遵守 `close()` 二元铁律：`os_display_close(os_display disp, os_deadline deadline)` 必带 `os_deadline`；
 6. 统一参数顺序：`handle`, 输入..., 输出..., `os_deadline`；
 7. 所有模式/格式/电源均用 C `enum`，全文件**零 `void*`**；帧缓冲写域所有权 100% 自动化（零 `NO_CACHE_CLEAN` 标志）。
@@ -443,6 +443,7 @@ OS_FAMILY_DISPLAY = 17u
 #ifndef __INCLUDE_NUTTX_TYPED_DISPLAY_H
 #define __INCLUDE_NUTTX_TYPED_DISPLAY_H
 
+#include <nuttx/typed/surface.h>
 #include <nuttx/typed/types.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -452,9 +453,11 @@ OS_FAMILY_DISPLAY = 17u
 extern "C" {
 #endif
 
+struct os_device_desc;
+
 typedef struct os_display
 {
-  uint32_t v;
+  uint32_t v; /* (generation << 16) | slot_index */
 } os_display;
 
 _Static_assert(sizeof(os_display) == 4u, "os_display handle must be 4 bytes");
@@ -465,16 +468,6 @@ typedef struct os_display_alias
   const char *name;
   bool        optional;
 } os_display_alias;
-
-typedef enum os_display_pixel_format
-{
-  OS_DISPLAY_FMT_RGB565   = 1u, /* 16 bpp: R5 G6 B5 (小端内存低字节含 B) */
-  OS_DISPLAY_FMT_RGB888   = 2u, /* 24 bpp: B8 G8 R8 紧排（对应 LTDC RGB888） */
-  OS_DISPLAY_FMT_XRGB8888 = 3u, /* 32 bpp: B8 G8 R8 X8 */
-  OS_DISPLAY_FMT_ARGB8888 = 4u  /* 32 bpp: B8 G8 R8 A8 */
-} os_display_pixel_format;
-
-#define OS_DISPLAY_FMT_BIT(fmt) (UINT32_C(1) << (uint32_t)(fmt))
 
 typedef enum os_display_power_state
 {
@@ -500,18 +493,6 @@ typedef enum os_display_present_mode
   OS_DISPLAY_PRESENT_ASYNC = 1u  /* 3 槽软件邮箱异步：完成写域同步并排队重载后立即返回 */
 } os_display_present_mode;
 
-typedef enum os_display_map_mode
-{
-  OS_DISPLAY_MAP_READ_WRITE    = 0u, /* CPU 读写（若原为 HW_DIRTY 自动 Invalidate） */
-  OS_DISPLAY_MAP_WRITE_DISCARD = 1u  /* CPU 整帧覆写（跳过 Invalidate，零额外开销） */
-} os_display_map_mode;
-
-typedef enum os_display_fb_flags
-{
-  OS_DISPLAY_FB_OWNED    = 0u,      /* 由 os_display_fb_alloc() 从 OS DMA 堆分配 */
-  OS_DISPLAY_FB_EXTERNAL = 1u << 0  /* 由 os_display_fb_wrap() 导入的外部缓冲 */
-} os_display_fb_flags;
-
 typedef enum os_display_event_mask
 {
   OS_DISPLAY_EV_VSYNC       = 1u << 0, /* 有效画面末行 / VSYNC 到达 */
@@ -531,49 +512,18 @@ typedef struct os_display_listener
   void (*on_event)(struct os_display_listener *self, uint32_t events);
 } os_display_listener;
 
-typedef struct os_display_rect
-{
-  uint16_t x;
-  uint16_t y;
-  uint16_t width;
-  uint16_t height;
-} os_display_rect;
-
-/* 统一 3 字段帧规格：由 os_display_fb_alloc 与 os_display_fb_wrap 共用 */
-typedef struct os_display_fb_spec
-{
-  uint16_t                width;  /* 0 = 默认面板原生宽（仅 alloc） */
-  uint16_t                height; /* 0 = 默认面板原生高（仅 alloc） */
-  os_display_pixel_format format; /* 0 = 默认面板默认格式（仅 alloc） */
-} os_display_fb_spec;
-
-/* 零 void* 帧缓冲值结构体（32 位 ARM 精确 28 B；_domain 与 _cpu_mapped 复用尾部 2 B 填充，+0 B 成本） */
-typedef struct os_display_fb
-{
-  uint8_t                *_cpu_addr;    /* 私有：请通过 os_display_fb_map_cpu() 获取 CPU 指针 */
-  uintptr_t               _dma_addr;    /* 私有：硬件总线地址（供 LTDC / Phase 2 DMA2D 内部读取） */
-  uint32_t                size_bytes;   /* 已分配/映射总字节数 */
-  uint32_t                stride_bytes; /* 行步长（满足 max(cache_line, fb_align)） */
-  uint16_t                width;        /* 有效像素宽 */
-  uint16_t                height;       /* 有效像素高 */
-  os_display_pixel_format format;       /* 像素格式 */
-  uint8_t                 flags;        /* os_display_fb_flags */
-  uint8_t                 _domain;      /* 私有：0=CLEAN, 1=CPU_DIRTY, 2=HW_DIRTY */
-  bool                    _cpu_mapped;  /* 私有：CPU 是否正持有有效映射 */
-} os_display_fb;
-
-/* 静态面板几何与能力快照（纯显示领域，零后端 DMA 主控 ID 泄漏） */
+/* 静态面板几何与能力快照（像素格式与表面契约统一定义于 <nuttx/typed/surface.h>） */
 typedef struct os_display_info
 {
-  uint16_t                width;
-  uint16_t                height;
-  uint32_t                refresh_mhz;       /* 毫赫兹，例如 60200 = 60.200 Hz */
-  uint32_t                pixel_clock_hz;    /* 实际像素时钟，例如 51428571 Hz */
-  os_display_pixel_format default_format;
-  uint32_t                supported_formats; /* OS_DISPLAY_FMT_BIT(...) 组合 */
-  uint32_t                caps;              /* os_display_caps 组合 */
-  uint16_t                fb_align_bytes;    /* 硬件要求首址与行步长对齐（LTDC = 64） */
-  uint8_t                 max_layers;        /* LTDC = 2（一期开放 1），SPI LCD = 1 */
+  uint16_t        width;
+  uint16_t        height;
+  uint32_t        refresh_mhz;       /* 毫赫兹，例如 60200 = 60.200 Hz */
+  uint32_t        pixel_clock_hz;    /* 实际像素时钟，例如 51428571 Hz */
+  os_pixel_format default_format;
+  uint32_t        supported_formats; /* OS_PIXEL_FMT_BIT(...) 组合 */
+  uint32_t        caps;              /* os_display_caps 组合 */
+  uint16_t        fb_align_bytes;    /* 硬件要求首址与行步长对齐（LTDC = 64） */
+  uint8_t         max_layers;        /* LTDC = 2（一期开放 1），SPI LCD = 1 */
 } os_display_info;
 
 /* 动态运行态与硬件统计（零裸硬件 DMA 地址泄漏） */
@@ -592,6 +542,8 @@ typedef struct os_display_state
 /* 生命周期（单会话独占；close 必带 deadline 以安全停机排空扫描总线） */
 os_result os_display_open(const os_display_alias *alias, os_display *out);
 os_result os_display_open_path(const char *path, os_display *out);
+os_result os_display_open_device(const struct os_device_desc *dev,
+                                 os_display *out);
 os_result os_display_close(os_display disp, os_deadline deadline);
 os_result os_display_abort(os_display disp);
 
@@ -605,29 +557,27 @@ os_result os_display_set_power(os_display disp,
                                os_deadline deadline);
 os_result os_display_set_brightness(os_display disp, uint32_t brightness_ppm);
 
-/* 帧缓冲分配 / 释放 / 外部导入 / 在用查询（spec == NULL 表示面板原生规格） */
+/* 帧缓冲分配 / 释放 / 外部可写导入 / 在用查询（spec == NULL 表示面板原生规格）
+ * - os_display_fb_alloc() 置位 OS_SURFACE_DEVICE_MANAGED（须先于 close 经 fb_free 释放）
+ * - 只读 ROM/XIP 资源使用 <nuttx/typed/surface.h> 的 os_surface_wrap_ro()
+ * - CPU 访问统一使用 os_surface_map_cpu* / os_surface_unmap_cpu()
+ */
 os_result os_display_fb_alloc(os_display disp,
-                              const os_display_fb_spec *spec,
-                              os_display_fb *out_fb);
-os_result os_display_fb_free(os_display disp, os_display_fb *fb);
+                              const os_surface_spec *spec,
+                              os_surface *out_fb);
+os_result os_display_fb_free(os_display disp, os_surface *fb);
 os_result os_display_fb_wrap(os_display disp,
                              uint8_t *cpu_addr,
                              uint32_t size_bytes,
                              uint32_t stride_bytes,
-                             const os_display_fb_spec *spec,
-                             os_display_fb *out_fb);
-bool      os_display_fb_in_use(os_display disp, const os_display_fb *fb);
+                             const os_surface_spec *spec,
+                             os_surface *out_fb);
+bool      os_display_fb_in_use(os_display disp, const os_surface *fb);
 
-/* 自包含 CPU 写域门禁（不依赖 os_display 句柄，无缝兼容无屏离线 DMA2D） */
-os_result os_display_fb_map_cpu(os_display_fb *fb,
-                                os_display_map_mode mode,
-                                uint8_t **out_ptr);
-os_result os_display_fb_unmap_cpu(os_display_fb *fb);
-
-/* 无撕裂翻页提交与 VSYNC 节拍等待（自动按写域状态机决定是否刷 Cache） */
+/* 无撕裂翻页提交与 VSYNC 节拍等待（自动双行带写域同步；仅接受 DEVICE_MANAGED / EXTERNAL） */
 os_result os_display_present(os_display disp,
-                             os_display_fb *fb,
-                             const os_display_rect *dirty_rects,
+                             os_surface *fb,
+                             const os_rect *dirty_rects,
                              uint32_t dirty_count,
                              os_display_present_mode mode,
                              os_deadline deadline);
@@ -647,14 +597,14 @@ os_result os_display_set_listener(os_display disp,
 #endif /* __INCLUDE_NUTTX_TYPED_DISPLAY_H */
 ```
 
-> **安全边界提示**：`os_display_fb_in_use(disp, &fb)` 与 `os_display_fb_free(disp, &fb)` 均在 `irq_lock` 下检查 `fb->_dma_addr` 是否命中 3 槽中的任意一槽（`fb_front` / `fb_pending` / `fb_queued`），命中任意一槽时 `fb_free` 立即返回 **`OS_BUSY`**；此外在 `<nuttx/typed/pwm.h>` 增量补齐 `os_pwm_open_device(const struct os_device_desc *dev, os_pwm *out)`，供 `os_display_open()` 延迟打开 `CRefNode` 背光通道。
+> **安全边界提示**：`os_display_fb_in_use(disp, &fb)` 与 `os_display_fb_free(disp, &fb)` 均在 `irq_lock` 下检查表面地址是否命中 3 槽内部邮箱（`fb_front` / `fb_pending` / `fb_queued`，各槽持有 `os_surface` 及线程态解析后的 `dma_addr`）中的任意一槽，命中任意一槽时 `fb_free` 立即返回 **`OS_BUSY`**；此外在 `<nuttx/typed/pwm.h>` 增量补齐 `os_pwm_open_device(const struct os_device_desc *dev, os_pwm *out)`，供 `os_display_open()` 延迟打开 `CRefNode` 背光通道。
 
 #### 极简 C 用法示例（15 行裸机点屏 + 7 行 LVGL v9 Direct Mode `flush_cb`）
 
 ```c
 /* 示例 A：15 行裸机双缓冲无撕裂点屏（零堆名、零手工 Cache、零白屏） */
 os_display disp;
-os_display_fb fb[2];
+os_surface fb[2];
 uint8_t *px;
 int back = 0;
 
@@ -662,9 +612,9 @@ OS_TRY(os_display_open(OS_ALIAS_DISPLAY, &disp));
 OS_TRY(os_display_fb_alloc(disp, NULL, &fb[0])); /* NULL = 面板原生规格，自动落 sdram_heap */
 OS_TRY(os_display_fb_alloc(disp, NULL, &fb[1]));
 
-OS_TRY(os_display_fb_map_cpu(&fb[0], OS_DISPLAY_MAP_WRITE_DISCARD, &px));
+OS_TRY(os_surface_map_cpu(&fb[0], OS_SURFACE_MAP_WRITE_DISCARD, &px));
 draw_splash(px, fb[0].width, fb[0].height, fb[0].stride_bytes);
-OS_TRY(os_display_fb_unmap_cpu(&fb[0]));
+OS_TRY(os_surface_unmap_cpu(&fb[0]));
 OS_TRY(os_display_present(disp, &fb[0], NULL, 0u, OS_DISPLAY_PRESENT_SYNC, OS_DEADLINE_MS(100)));
 OS_TRY(os_display_set_power(disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(200))); /* 自动按默认亮度开背光 */
 ```
@@ -674,8 +624,8 @@ OS_TRY(os_display_set_power(disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(200))); /*
 static void lvgl_flush_cb(lv_display_t *lv_disp, const lv_area_t *area, uint8_t *px_map)
 {
   app_ui_ctx *ctx = lv_display_get_user_data(lv_disp);
-  os_display_fb *fb = (px_map == ctx->px[0]) ? &ctx->fb[0] : &ctx->fb[1];
-  os_display_rect r = { area->x1, area->y1, area->x2 - area->x1 + 1, area->y2 - area->y1 + 1 };
+  os_surface *fb = (px_map == ctx->px[0]) ? &ctx->fb[0] : &ctx->fb[1];
+  os_rect r = { area->x1, area->y1, area->x2 - area->x1 + 1, area->y2 - area->y1 + 1 };
   os_display_present(ctx->disp, fb, &r, 1u, OS_DISPLAY_PRESENT_SYNC, OS_DEADLINE_MS(100));
   lv_display_flush_ready(lv_disp); /* RRIF 已确权，另一块缓冲 100% 脱离扫描 */
 }
@@ -705,7 +655,8 @@ typedef struct os_display_backend_ops
 
   /* 控制面：配置首帧格式/步长并启停硬件扫描（initial_fb == NULL 时仅开 LTDCEN 扫 default_bg） */
   os_result (*start_scanout)(os_display_backend *backend,
-                             const os_display_fb *initial_fb,
+                             const os_surface *initial_fb,
+                             uintptr_t initial_dma_addr,
                              uint32_t default_bg_rgb888);
   os_result (*stop_scanout)(os_display_backend *backend, os_deadline deadline);
 
@@ -714,10 +665,11 @@ typedef struct os_display_backend_ops
    * - push_frame：仅限非连续扫描后端（SPI LCD），阻塞线程上下文推送 dirty_rects 至面板 GRAM 并同步返回
    */
   os_result (*submit_scanout)(os_display_backend *backend,
-                              const os_display_fb *fb);
+                              const os_surface *fb,
+                              uintptr_t dma_addr);
   os_result (*push_frame)(os_display_backend *backend,
-                          const os_display_fb *fb,
-                          const os_display_rect *dirty_rects,
+                          const os_surface *fb,
+                          const os_rect *dirty_rects,
                           uint32_t dirty_count,
                           os_deadline deadline);
 } os_display_backend_ops;
@@ -923,7 +875,7 @@ while (!ct.IsCancellationRequested)
 | --- | --- | --- |
 | **Phase 0：STM32H743XIH6 底座与 32-bit Bank2 SDRAM** | G1–G5 差量落地（`stm32h743/` 变体、MPU R6/R14 256K+32K 与 `D2_SRAM12`/`D2_SRAM3` 1:1 窗口、`__HAL_RCC_D2SRAM3_CLK_ENABLE()`、240-pin XML/AF 表、`dma.h` 3 项纯正交原语升级） | 串口控制台 + `FMC_SDRAM2 (0xD0000000)` 32 MB 32-bit @ 100 MHz memtest 与带宽实测通过 + Path B `sdram_heap` 挂载验证 |
 | **Phase 1：显示族核心 + LTDC 单层全链路闭环（MVP）** | `OS_FAMILY_DISPLAY = 17u`（`display.h` / `backend/display.h` / `display_storage.h` / `display.c` / `DisplayFamily.cs` + `os_pwm_open_device`）+ `Stm32H7Pll3Solver` + `stm32h7_ltdc.{h,c}` + `Stm32H7LtdcNode.cs` + Host ASan 单测 + `typed_display_test` | STM32H743 Core Board V1.1 接 7" **`WKS70WSV078-WCT`**（`1024×600` IPS RGB888）60.2 Hz 稳态零撕裂、零 Underrun 实板验收 |
-| **Phase 2：图形加速、双层叠加、SPI LCD 与触控协同** | 1. 硬件 Layer 2 Overlay 增量 API；<br/>2. 独立正交族 `OS_FAMILY_BLIT`（DMA2D `STM32H7_DMA2D_MASTER_ID = 11u`、`GPV->AXI_INI5_READ_QOS`，共享 `os_display_fb` 自动写域状态机零冗余 Clean）；<br/>3. 芯片无关 SPI LCD 器件包（`LCD2` `SPI4` + `ST7789`/`ILI9341`）；<br/>4. 独立电容触控器件包（`I2C2` FocalTech **`FT5446U`**，`CTP_INT=PB5`/`CTP_RST=PB12`）；<br/>5. 双 Bank `QUADSPI`（2× `W25Q256JVEIQ`） | 全功能工业 HMI 演示（LVGL v9 / C# NativeAOT + `FT5446U` 5 点触控 + DMA2D 60 FPS 动画） |
+| **Phase 2：图形加速、双层叠加、SPI LCD 与触控协同** | 1. 硬件 Layer 2 Overlay 增量 API；<br/>2. 独立正交族 `OS_FAMILY_GFX2D = 18u`（见 [designs/gfx2d.md](gfx2d.md)，DMA2D `STM32H7_DMA2D_MASTER_ID = 11u`、保持 `AXI INI5` 默认 QoS `0` 低于 LTDC `INI6 = 15`，共享 `<nuttx/typed/surface.h>` `os_surface` 双行带自动写域状态机零冗余 Clean）；<br/>3. 芯片无关 SPI LCD 器件包（`LCD2` `SPI4` + `ST7789`/`ILI9341`）；<br/>4. 独立电容触控器件包（`I2C2` FocalTech **`FT5446U`**，`CTP_INT=PB5`/`CTP_RST=PB12`）；<br/>5. 双 Bank `QUADSPI`（2× `W25Q256JVEIQ`） | 全功能工业 HMI 演示（LVGL v9 / C# NativeAOT + `FT5446U` 5 点触控 + DMA2D 60 FPS 动画） |
 
 ### 9.3 验证与验收测试矩阵
 
@@ -945,10 +897,10 @@ while (!ct.IsCancellationRequested)
 
 ## 10. 已拍板架构决策（Locked Decisions）
 
-1. **纯净显示扫描族（`OS_FAMILY_DISPLAY = 17u` / `OS_DOMAIN_DISPLAY = 19u`）**：严禁混入触控（独立 `FT5446U` 输入器件包）、DMA2D（独立 Phase 2 `OS_FAMILY_BLIT`）或上游 `/dev/fb0` 耦合；背光统一通过可辨识联合 `DisplayBacklight` 收敛为单字段 `backlight_dev`（按 `->family` 派发 `OS_FAMILY_PWM` / `OS_FAMILY_GPIO`，补齐 `os_pwm_open_device()` 并延迟至 `os_display_open()` 打开）。
-2. **自动写域缓存所有权（`+0 B` RAM，零手工 Cache 标志）**：将 `_cpu_addr` / `_dma_addr` 私有化并在 `os_display_fb` 尾部填充槽内建 `_domain` 与 `_cpu_mapped`，提供自包含 `os_display_fb_map_cpu` / `unmap_cpu`；彻底删除 `NO_CACHE_CLEAN` 陷阱标志，`os_display_present()` 收敛为二元 `os_display_present_mode`（`SYNC` / `ASYNC`），自动同时满足纯 CPU 30× 脏带提速、LVGL 持久映射、CPU↔DMA2D 混合一致性与纯 DMA2D→LTDC 零 Clean (< 1 µs) 直通。
+1. **纯净显示扫描族（`OS_FAMILY_DISPLAY = 17u` / `OS_DOMAIN_DISPLAY = 19u`）**：严禁混入触控（独立 `FT5446U` 输入器件包）、DMA2D（独立正交族 `OS_FAMILY_GFX2D = 18u`，见 [designs/gfx2d.md](gfx2d.md)）或上游 `/dev/fb0` 耦合；背光统一通过可辨识联合 `DisplayBacklight` 收敛为单字段 `backlight_dev`（按 `->family` 派发 `OS_FAMILY_PWM` / `OS_FAMILY_GPIO`，补齐 `os_pwm_open_device()` 并延迟至 `os_display_open()` 打开）。
+2. **共享 `<nuttx/typed/surface.h>` 自动写域缓存所有权（零手工 Cache 标志）**：采用跨族共享值对象 `os_surface`（`<= 32 B` on 32-bit / `<= 40 B` on 64-bit，私有 `_addr`，无 `_dma_addr` 残留）与双行带状态机，提供自包含 `os_surface_map_cpu` / `os_surface_map_cpu_rect` / `os_surface_map_cpu_ro` / `os_surface_unmap_cpu` / `os_surface_wrap_ro`；彻底删除 `NO_CACHE_CLEAN` 陷阱标志，`os_display_present()` 收敛为二元 `os_display_present_mode`（`SYNC` / `ASYNC`），自动同时满足纯 CPU 30× 脏带提速、LVGL 持久映射、CPU↔DMA2D 混合一致性与纯 DMA2D→LTDC 零 Clean (< 1 µs) 直通。
 3. **纯正交域无关 `<nuttx/typed/dma.h>`**：Delete-First 统一 `os_dma_alloc(master_id, policy, ...)`（`OS_DMA_MASTER_CPU = 0u`、`OS_DMA_ALLOC_FAST / LARGE`）+ `os_dma_resolve_range` + 对称 `os_dma_sync_range(CLEAN / INVALIDATE / CLEAN_INVALIDATE)`，LTDC 与 SPI LCD 共享同一行分配代码，彻底删除公开 API 中的 `heap_name`。
-4. **剥离全部 HAL 泄漏与仪式**：`dma_master_id` 退居 `os_display_backend`；删除 `os_display_set_background_rgb()`、`os_display_fmt_mask`（改用 `OS_DISPLAY_FMT_BIT`）与 `os_display_state` 裸 DMA 地址（改用 `bool flip_pending` + `os_display_fb_in_use()`）；以统一 3 字段 `os_display_fb_spec` 服务 `fb_alloc`（支持 `NULL`）与 6 参 `fb_wrap`。
+4. **剥离全部 HAL 泄漏与仪式**：`dma_master_id` 退居 `os_display_backend`；删除 `os_display_set_background_rgb()`、`os_display_fmt_mask`（改用 `OS_PIXEL_FMT_BIT`）与 `os_display_state` 裸 DMA 地址（改用 `bool flip_pending` + `os_display_fb_in_use()`）；以共享 3 字段 `os_surface_spec` 服务 `fb_alloc`（支持 `NULL`）与 6 参 `fb_wrap`。
 5. **硅级红线与 3 槽软件邮箱**：禁用 `HAL_LTDC_ConfigLayer()`，强制 `HAL_LTDC_ConfigLayer_NoReload()` + 显式 `CFBLR = (stride << 16) | (active_bytes + 7)`、`XRGB8888` 必配 `BF1=CA / CACR=0xFF`、`GPV->AXI_INI6_READ_QOS = 0x0Fu`；以 `fb_front` / `fb_pending` / `fb_queued` 根除 `CFBAR`/`VBR`/`RRIF` 竞态并明确 3/4 缓冲占用模型；`close(deadline)` 全态安全静默停机。
 6. **声明式 `board.cs`（~5 行点屏，零手算 PLL3）**：新增 `Stm32H7Pll3Solver` 自动跨主板与衍生板联合求解 `PLL3`；以完整 `RgbPanel` 数据记录、`Stm32H7LtdcPins` 与 1 行 `.WithPanel(...)` 衍生板切换落位 Gate 1；`IChip.CompileBoardDevices()` 自动发现同板 SDRAM 校验 `OSCFG_DISPLAY_BANDWIDTH`；`CONFIG_OS_DISPLAY_MAX_DIRTY_RECTS` 为全帧合并阈值（绝不拒收合法调用）。
 7. **STM32H743XIH6 关键前置修补**：H743 D2 SRAM 精准拆分为 **MPU R6（`D2_SRAM12` 256 KB）+ R14（`D2_SRAM3` 32 KB）** 1:1 窗口并显式开启 `__HAL_RCC_D2SRAM3_CLK_ENABLE()`，参数化 `Stm32H7Chip.cs` 的 `D2/D3` 尺寸，补齐 `PWR_LDO_SUPPLY`、`FmcClockSource.Pll2R` 100 MHz SDCLK、`STM32H7_LTDC_MASTER_ID = 10u`（同步纳入 `KRN_HEAP` 与 `SdramHeap` 掩码）及 `HAL_LTDC_MODULE_ENABLED` 门控。

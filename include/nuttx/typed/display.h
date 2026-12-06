@@ -1,6 +1,7 @@
 #ifndef __INCLUDE_NUTTX_TYPED_DISPLAY_H
 #define __INCLUDE_NUTTX_TYPED_DISPLAY_H
 
+#include <nuttx/typed/surface.h>
 #include <nuttx/typed/types.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -26,32 +27,6 @@ typedef struct os_display_alias
   bool        optional;
 } os_display_alias;
 
-typedef enum os_display_pixel_format
-{
-  OS_DISPLAY_FMT_RGB565   = 1u, /* 16 bpp: R5 G6 B5 */
-  OS_DISPLAY_FMT_RGB888   = 2u, /* 24 bpp: B8 G8 R8 tightly packed */
-  OS_DISPLAY_FMT_XRGB8888 = 3u, /* 32 bpp: B8 G8 R8 X8 */
-  OS_DISPLAY_FMT_ARGB8888 = 4u  /* 32 bpp: B8 G8 R8 A8 */
-} os_display_pixel_format;
-
-#define OS_DISPLAY_FMT_BIT(fmt) (UINT32_C(1) << (uint32_t)(fmt))
-
-static inline uint32_t os_display_format_bpp(os_display_pixel_format fmt)
-{
-  switch (fmt)
-    {
-      case OS_DISPLAY_FMT_RGB565:
-        return 2u;
-      case OS_DISPLAY_FMT_RGB888:
-        return 3u;
-      case OS_DISPLAY_FMT_XRGB8888:
-      case OS_DISPLAY_FMT_ARGB8888:
-        return 4u;
-      default:
-        return 0u;
-    }
-}
-
 typedef enum os_display_power_state
 {
   OS_DISPLAY_POWER_OFF     = 0u, /* Backlight off + scanout stopped + clocks gated */
@@ -62,12 +37,12 @@ typedef enum os_display_power_state
 typedef enum os_display_caps
 {
   OS_DISPLAY_CAP_NONE       = 0u,
-  OS_DISPLAY_CAP_HW_SCANOUT = 1u << 0, /* Continuous hardware scanout (e.g. LTDC / eLCDIF) */
+  OS_DISPLAY_CAP_HW_SCANOUT = 1u << 0, /* Continuous hardware scanout controller */
   OS_DISPLAY_CAP_VSYNC      = 1u << 1, /* Hardware VSYNC / line interrupt */
   OS_DISPLAY_CAP_DIRTY_RECT = 1u << 2, /* Dirty-rect cache band or partial panel transfer */
   OS_DISPLAY_CAP_BACKLIGHT  = 1u << 3, /* Controllable backlight (PWM or GPIO) */
   OS_DISPLAY_CAP_BL_DIMMING = 1u << 4, /* Continuous PWM brightness dimming */
-  OS_DISPLAY_CAP_OVERLAY    = 1u << 5  /* Reserved for Phase 2 multi-layer overlay */
+  OS_DISPLAY_CAP_OVERLAY    = 1u << 5  /* Reserved for multi-layer overlay */
 } os_display_caps;
 
 typedef enum os_display_present_mode
@@ -75,18 +50,6 @@ typedef enum os_display_present_mode
   OS_DISPLAY_PRESENT_SYNC  = 0u, /* Double-buffer sync: block until hardware reload */
   OS_DISPLAY_PRESENT_ASYNC = 1u  /* 3-slot software mailbox: queue and return immediately */
 } os_display_present_mode;
-
-typedef enum os_display_map_mode
-{
-  OS_DISPLAY_MAP_READ_WRITE    = 0u, /* CPU RW (auto-invalidates if domain == HW_DIRTY) */
-  OS_DISPLAY_MAP_WRITE_DISCARD = 1u  /* Full CPU overwrite (skips invalidate) */
-} os_display_map_mode;
-
-typedef enum os_display_fb_flags
-{
-  OS_DISPLAY_FB_OWNED    = 0u,      /* Allocated by os_display_fb_alloc() */
-  OS_DISPLAY_FB_EXTERNAL = 1u << 0  /* Imported via os_display_fb_wrap() */
-} os_display_fb_flags;
 
 typedef enum os_display_event_mask
 {
@@ -107,54 +70,18 @@ typedef struct os_display_listener
   void (*on_event)(struct os_display_listener *self, uint32_t events);
 } os_display_listener;
 
-typedef struct os_display_rect
-{
-  uint16_t x;
-  uint16_t y;
-  uint16_t width;
-  uint16_t height;
-} os_display_rect;
-
-/* Unified 3-field framebuffer specification shared by fb_alloc and fb_wrap */
-typedef struct os_display_fb_spec
-{
-  uint16_t                width;  /* 0 = panel native width (fb_alloc only) */
-  uint16_t                height; /* 0 = panel native height (fb_alloc only) */
-  os_display_pixel_format format; /* 0 = panel default format (fb_alloc only) */
-} os_display_fb_spec;
-
-/* Value-typed framebuffer descriptor (exact 28 bytes on 32-bit ARM;
- * _domain and _cpu_mapped reuse the 2-byte tail padding for +0 B RAM cost).
- */
-typedef struct os_display_fb
-{
-  uint8_t                *_cpu_addr;    /* Private: acquire via os_display_fb_map_cpu() */
-  uintptr_t               _dma_addr;    /* Private: resolved hardware bus address */
-  uint32_t                size_bytes;   /* Total allocated/mapped byte size */
-  uint32_t                stride_bytes; /* Line stride (multiple of max(cache_line, fb_align)) */
-  uint16_t                width;        /* Active pixel width */
-  uint16_t                height;       /* Active pixel height */
-  os_display_pixel_format format;       /* Pixel format */
-  uint8_t                 flags;        /* os_display_fb_flags */
-  uint8_t                 _domain;      /* Private: 0=CLEAN, 1=CPU_DIRTY, 2=HW_DIRTY */
-  bool                    _cpu_mapped;  /* Private: CPU mapping currently active */
-} os_display_fb;
-
-_Static_assert(sizeof(void *) != 4u || sizeof(os_display_fb) <= 28u,
-               "os_display_fb must fit within 28 bytes on 32-bit ARM");
-
 /* Immutable panel geometry & capabilities snapshot */
 typedef struct os_display_info
 {
-  uint16_t                width;
-  uint16_t                height;
-  uint32_t                refresh_mhz;       /* Millihertz, e.g. 60200 = 60.200 Hz */
-  uint32_t                pixel_clock_hz;    /* Actual pixel clock in Hz */
-  os_display_pixel_format default_format;
-  uint32_t                supported_formats; /* Bitmask of OS_DISPLAY_FMT_BIT(...) */
-  uint32_t                caps;              /* Bitmask of os_display_caps */
-  uint16_t                fb_align_bytes;    /* Required base & stride alignment */
-  uint8_t                 max_layers;        /* Total hardware layers (1+ supported) */
+  uint16_t        width;
+  uint16_t        height;
+  uint32_t        refresh_mhz;       /* Millihertz, e.g. 60200 = 60.200 Hz */
+  uint32_t        pixel_clock_hz;    /* Actual pixel clock in Hz */
+  os_pixel_format default_format;
+  uint32_t        supported_formats; /* Bitmask of OS_PIXEL_FMT_BIT(...) */
+  uint32_t        caps;              /* Bitmask of os_display_caps */
+  uint16_t        fb_align_bytes;    /* Required base & stride alignment */
+  uint8_t         max_layers;        /* Total hardware layers (1+ supported) */
 } os_display_info;
 
 /* Dynamic runtime state & counters snapshot */
@@ -188,29 +115,31 @@ os_result os_display_set_power(os_display disp,
                                os_deadline deadline);
 os_result os_display_set_brightness(os_display disp, uint32_t brightness_ppm);
 
-/* Framebuffer alloc / free / external wrap / in-use query (spec == NULL => native) */
+/* Framebuffer alloc / free / writable external wrap / in-use query.
+ * - os_display_fb_alloc() sets OS_SURFACE_DEVICE_MANAGED (free via
+ *   os_display_fb_free() before os_display_close(); spec == NULL => native).
+ * - os_display_fb_wrap() requires OS_MEMORY_ACCESS_RW and initializes lazy
+ *   CPU_DIRTY state; wrap immutable ROM/XIP assets via os_surface_wrap_ro().
+ * - CPU access uses os_surface_map_cpu* / os_surface_unmap_cpu().
+ */
 os_result os_display_fb_alloc(os_display disp,
-                              const os_display_fb_spec *spec,
-                              os_display_fb *out_fb);
-os_result os_display_fb_free(os_display disp, os_display_fb *fb);
+                              const os_surface_spec *spec,
+                              os_surface *out_fb);
+os_result os_display_fb_free(os_display disp, os_surface *fb);
 os_result os_display_fb_wrap(os_display disp,
                              uint8_t *cpu_addr,
                              uint32_t size_bytes,
                              uint32_t stride_bytes,
-                             const os_display_fb_spec *spec,
-                             os_display_fb *out_fb);
-bool      os_display_fb_in_use(os_display disp, const os_display_fb *fb);
+                             const os_surface_spec *spec,
+                             os_surface *out_fb);
+bool      os_display_fb_in_use(os_display disp, const os_surface *fb);
 
-/* Self-contained CPU write-domain gate (no os_display handle required) */
-os_result os_display_fb_map_cpu(os_display_fb *fb,
-                                os_display_map_mode mode,
-                                uint8_t **out_ptr);
-os_result os_display_fb_unmap_cpu(os_display_fb *fb);
-
-/* Tear-free frame presentation & VSYNC pacing (automatic write-domain cache sync) */
+/* Tear-free frame presentation & VSYNC pacing (automatic dual row-band sync).
+ * Accepts OS_SURFACE_DEVICE_MANAGED and OS_SURFACE_EXTERNAL surfaces only.
+ */
 os_result os_display_present(os_display disp,
-                             os_display_fb *fb,
-                             const os_display_rect *dirty_rects,
+                             os_surface *fb,
+                             const os_rect *dirty_rects,
                              uint32_t dirty_count,
                              os_display_present_mode mode,
                              os_deadline deadline);

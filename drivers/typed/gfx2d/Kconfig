@@ -1,0 +1,15 @@
+config OS_GFX2D
+	bool
+	default n
+
+if OS_GFX2D
+
+config OS_GFX2D_BATCH_CHUNK
+	int "Gfx2d ISR-chained batch chunk size"
+	default 16
+	range 1 64
+	help
+	  Pre-resolved hardware ops chained per thread wakeup in
+	  os_gfx2d_submit_batch().
+
+endif # OS_GFX2D

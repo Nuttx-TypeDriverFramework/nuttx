@@ -52,6 +52,8 @@ internal sealed class TypedMenu : Menu
 
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Display.DisplayMenu>();
 
+            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Gfx2d.Gfx2dMenu>();
+
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Console.ConsoleMenu>();
         }
     }

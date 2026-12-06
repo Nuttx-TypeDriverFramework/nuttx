@@ -76,8 +76,8 @@ try
             aliasProps.GetProperty("sdcard").GetProperty("value").GetString() != "sd0")
             throw new Exception("FdtDecoder did not decode aliases (debug, modbus, sdcard).");
         var devicesNode = rootNode.GetProperty("nodes").GetProperty("devices");
-        if (devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() != 33)
-            throw new Exception("FdtDecoder did not decode 33 device nodes (sdram0, ospi0, uart0, uart1, sd0, 4-in-1 USB, 7 GPIO lines, i2c3, tim3+pwm0/1, tim4+pwm2, adc3+3ch, tim6+adc1_wave, can0/1, eth0+phy0).");
+        if (devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() != 34)
+            throw new Exception("FdtDecoder did not decode 34 device nodes (sdram0, ospi0, gfx0, uart0, uart1, sd0, 4-in-1 USB, 7 GPIO lines, i2c3, tim3+pwm0/1, tim4+pwm2, adc3+3ch, tim6+adc1_wave, can0/1, eth0+phy0).");
         var sdram0 = devicesNode.GetProperty("nodes").GetProperty("sdram0");
         var sdram0HwProps = sdram0.GetProperty("nodes").GetProperty("hw-config").GetProperty("properties");
         if (sdram0.GetProperty("properties").GetProperty("compatible").GetProperty("value").GetString() != "st,stm32h7-fmc-sdram" ||
@@ -426,15 +426,15 @@ try
             uint realResPool = ExtractBracketUInt(typedFwMainCheck, "static os_resource g_os_resource_pool[");
             uint realArena = ExtractBracketUInt(typedFwMainCheck, "static uint8_t g_os_config_arena[");
             byte[] derivedBDtbBytes = File.ReadAllBytes(Path.Combine(boot, "ics-stm32h723zg-b.dtb"));
-            Console.WriteLine($"[INFO] 33-device ics-stm32h723zg: board.dtb={mainDtbBytes.Length} B, board_b.dtb={derivedBDtbBytes.Length} B, g_os_resource_pool={realResPool}, g_os_config_arena={realArena} B.");
-            if (mainDtbBytes.Length != 30_284)
-                throw new Exception($"Expected Wave C slimmed standard FDT board.dtb == 30284 B (was 45420 B), got {mainDtbBytes.Length} B.");
+            Console.WriteLine($"[INFO] 34-device ics-stm32h723zg: board.dtb={mainDtbBytes.Length} B, board_b.dtb={derivedBDtbBytes.Length} B, g_os_resource_pool={realResPool}, g_os_config_arena={realArena} B.");
+            if (mainDtbBytes.Length != 31_191)
+                throw new Exception($"Expected Wave C slimmed standard FDT board.dtb == 31191 B (+gfx0 over 30284 B), got {mainDtbBytes.Length} B.");
             if (derivedBDtbBytes.Length != 8_044)
                 throw new Exception($"Expected Wave C slimmed standard FDT ics-stm32h723zg-b.dtb == 8044 B (was 12906 B), got {derivedBDtbBytes.Length} B.");
-            if (realResPool > 78u)
-                throw new Exception($"Expected slimmed 33-device ics-stm32h723zg g_os_resource_pool <= 78, got {realResPool}.");
-            if (realArena > 12_200u)
-                throw new Exception($"Expected exact-sized Wave C 33-device ics-stm32h723zg g_os_config_arena <= 12200 B (was 12408 B), got {realArena} B.");
+            if (realResPool > 80u)
+                throw new Exception($"Expected slimmed 34-device ics-stm32h723zg g_os_resource_pool <= 80, got {realResPool}.");
+            if (realArena > 12_300u)
+                throw new Exception($"Expected exact-sized Wave C 34-device ics-stm32h723zg g_os_config_arena <= 12300 B (+gfx0 over 12200 B), got {realArena} B.");
 
             // Wave B / I39: Real 33-device main board without DerivedBoards MUST emit identical fingerprint & g_os_config_arena.
             var realMainOnlyProfile = HardwareProfile.From(profile.MainBoard, mainSourceFile: "devicetree/board.cs");

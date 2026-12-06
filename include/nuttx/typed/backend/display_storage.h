@@ -8,6 +8,7 @@
 #include <nuttx/typed/backend/display.h>
 #include <nuttx/typed/gpio.h>
 #include <nuttx/typed/pwm.h>
+#include <nuttx/typed/surface.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -15,6 +16,17 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* By-value scanout mailbox slot pairing a snapshot of the surface descriptor
+ * with its display-master-resolved hardware bus address. Storing the value
+ * snapshot prevents dangling-pointer UAF when callers present stack-local
+ * descriptors asynchronously.
+ */
+typedef struct os_display_scanout_slot
+{
+  os_surface surf;
+  uintptr_t  dma_addr;
+} os_display_scanout_slot;
 
 struct os_display_dev
 {
@@ -30,15 +42,15 @@ struct os_display_dev
   os_display_power_state      power;
   uint32_t                    brightness_ppm;
 
-  /* 3-slot hardware scanout mailbox (slot valid iff ._cpu_addr != NULL).
+  /* 3-slot hardware scanout mailbox (slot valid iff cpu addr != 0).
    * While power == OS_DISPLAY_POWER_OFF, fb_queued holds the optional
    * preloaded initial frame; while power != OFF, fb_queued holds the
    * latest ASYNC mailbox frame awaiting hardware shadow reload.
    * Active latched geometry/format is read directly from fb_front / fb_pending.
    */
-  os_display_fb               fb_front;
-  os_display_fb               fb_pending;
-  os_display_fb               fb_queued;
+  os_display_scanout_slot     fb_front;
+  os_display_scanout_slot     fb_pending;
+  os_display_scanout_slot     fb_queued;
 
   /* Deferred CRefNode handles opened in os_display_open() and closed in
    * os_display_close() (valid iff .v != 0u).

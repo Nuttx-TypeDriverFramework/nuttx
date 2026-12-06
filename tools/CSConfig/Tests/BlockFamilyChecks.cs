@@ -63,10 +63,10 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
         "gpio", "pwm",
         "uart", "spi", "i2c", "can", "adc", "adc_stream", "eth",
         "mtd", "block", "usb_dev",
-        "display", "usb_serial", "usb_bulk", "usb_msc", "usb_net"
+        "display", "usb_serial", "usb_bulk", "usb_msc", "usb_net", "gfx2d"
     ];
     Assert(NuttXFamilyRegistry.All.Select(p => p.Family.Name).SequenceEqual(expectedPackages, StringComparer.Ordinal),
-        "NuttXFamilyRegistry.All must contain exact teardown-ordered packages [gpio, pwm, uart, spi, i2c, can, adc, adc_stream, eth, mtd, block, usb_dev, display, usb_serial, usb_bulk, usb_msc, usb_net].");
+        "NuttXFamilyRegistry.All must contain exact teardown-ordered packages [gpio, pwm, uart, spi, i2c, can, adc, adc_stream, eth, mtd, block, usb_dev, display, usb_serial, usb_bulk, usb_msc, usb_net, gfx2d].");
 
     foreach (var (key, macro) in new (string, string)[]
     {
@@ -88,6 +88,7 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
         ("can", "OS_FAMILY_CAN"),
         ("eth", "OS_FAMILY_ETH"),
         ("display", "OS_FAMILY_DISPLAY"),
+        ("gfx2d", "OS_FAMILY_GFX2D"),
     })
     {
         Assert(NuttXFamilyRegistry.IsSupported(key) &&

@@ -92,8 +92,8 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
         Check(mainFp == boardBFp, "board.dtb and ics-stm32h723zg-b.dtb must share exact firmware-fingerprint.");
 
         var devicesNode = mainDoc.RootElement.GetProperty("root").GetProperty("nodes").GetProperty("devices");
-        Check(devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() == 33u,
-            "V1.3 board must decode 33 devices (32 prior + ospi0).");
+        Check(devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() == 34u,
+            "V1.3 board must decode 34 devices (33 prior + gfx0).");
 
         var nodes = devicesNode.GetProperty("nodes");
 

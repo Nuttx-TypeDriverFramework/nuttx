@@ -24,6 +24,17 @@ using CSConfig.NuttX.Families;
            TestPanels.Panel480x272.DefaultFormat == DisplayPixelFormat.Rgb565,
         "RgbPanel record geometry and defaults mismatch.");
 
+    var fmt565 = DisplayFamily.MapPixelFormat(DisplayPixelFormat.Rgb565);
+    var fmt888 = DisplayFamily.MapPixelFormat(DisplayPixelFormat.Rgb888);
+    var fmtXrgb = DisplayFamily.MapPixelFormat(DisplayPixelFormat.Xrgb8888);
+    var fmtArgb = DisplayFamily.MapPixelFormat(DisplayPixelFormat.Argb8888);
+    Assert(fmt565.Name == "OS_PIXEL_FMT_RGB565" && fmt565.NumericValue == 1UL &&
+           fmt565.Header == "<nuttx/typed/surface.h>" &&
+           fmt888.Name == "OS_PIXEL_FMT_RGB888" && fmt888.NumericValue == 2UL &&
+           fmtXrgb.Name == "OS_PIXEL_FMT_XRGB8888" && fmtXrgb.NumericValue == 3UL &&
+           fmtArgb.Name == "OS_PIXEL_FMT_ARGB8888" && fmtArgb.NumericValue == 4UL,
+        "DisplayFamily.MapPixelFormat must emit OS_PIXEL_FMT_* from <nuttx/typed/surface.h> with preserved values 1..4.");
+
     var blNone = DisplayBacklight.None;
     Assert(blNone.Kind == DisplayBacklightKind.None && blNone.Device is null, "DisplayBacklight.None mismatch.");
 
