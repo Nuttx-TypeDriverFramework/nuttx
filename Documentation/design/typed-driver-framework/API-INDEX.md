@@ -966,6 +966,7 @@ Backend contract for mtd (`os_mtd_family_config_t`, `os_mtd_port`, `os_mtd_backe
 - **Types**: `os_mtd_family_config_t`, `os_mtd_port`, `os_mtd_backend`, `os_mtd_backend_ops`
 - **Functions**:
   - `os_mtd_backend_register(const os_device_desc *dev, os_mtd_backend *hw)`
+  - `os_mtd_backend_is_closing(const os_mtd_port *port)`
   - `os_mtd_family_reset(void)`
 
 ## `<nuttx/typed/backend/netdev_bridge.h>`

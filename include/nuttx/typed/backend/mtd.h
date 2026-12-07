@@ -4,6 +4,7 @@
 #include <nuttx/typed/mtd.h>
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/types.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -51,6 +52,7 @@ struct os_mtd_backend
 
 os_mtd_port *os_mtd_backend_register(const os_device_desc *dev,
                                     os_mtd_backend *hw);
+bool os_mtd_backend_is_closing(const os_mtd_port *port);
 void os_mtd_family_reset(void);
 
 #ifdef __cplusplus

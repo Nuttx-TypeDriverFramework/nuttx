@@ -462,6 +462,24 @@ os_mtd_port *os_mtd_backend_register(const os_device_desc *dev,
   return port;
 }
 
+bool os_mtd_backend_is_closing(const os_mtd_port *port)
+{
+  mtd_sync_priv *priv;
+  irqstate_t flags;
+  bool closing;
+
+  if (port == NULL || !port->initialized)
+    {
+      return false;
+    }
+
+  priv = (mtd_sync_priv *)(uintptr_t)port->sync_storage;
+  flags = spin_lock_irqsave(&priv->session.lock);
+  closing = priv->session.closing;
+  spin_unlock_irqrestore(&priv->session.lock, flags);
+  return closing;
+}
+
 os_result os_mtd_open_device(const struct os_device_desc *dev, os_mtd *out)
 {
   os_mtd_dev *mdev;
@@ -615,7 +633,7 @@ os_result os_mtd_close(os_mtd mtd, os_deadline deadline)
 
   flags = spin_lock_irqsave(&priv->session.lock);
   wake_waiters = detach_all_mtd_waiters_locked(priv);
-  can_abort = !os_typed_session_is_idle_locked(&priv->session) &&
+  can_abort = priv->io_locked &&
               !port->xip_active &&
               !priv->xip_entering &&
               !priv->xip_exiting;
