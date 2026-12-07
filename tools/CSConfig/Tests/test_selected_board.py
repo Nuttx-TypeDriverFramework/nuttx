@@ -67,8 +67,8 @@ class SelectedBoardTest(unittest.TestCase):
             driver = work / "driver checkout"
             phy = work / "phy checkout"
             shutil.copytree(MODULES / "ST", soc, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
-            shutil.copytree(MODULES / "Winbond", driver, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
-            shutil.copytree(MODULES / "Motorcomm", phy, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
+            shutil.copytree(MODULES / "Memory", driver, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
+            shutil.copytree(MODULES / "Network", phy, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
             author = soc / "soc/stm32/h7/source-check/CSConfig.cs"
             author.parent.mkdir()
             author.write_text("""using CSConfig.Runtime;
@@ -229,6 +229,7 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
         }
     }
     public override Aliases Aliases => [Alias.Bind("debug", "uart0"), Alias.Bind("modbus", "uart2"), Alias.Bind("sdcard", "sd0")];
+    public override Chosen Chosen => new() { Console = "uart0", Policies = [PosixVfs.Block("sd0")] };
 }
 """, encoding="utf-8")
             subprocess.run(["cmake", "-S", project, "-B", build, "-G", "Ninja"], env=env, check=True)
@@ -263,8 +264,8 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             phy_pkg = work / "phy checkout"
             shutil.copytree(MODULES / "ICS", board_pkg, ignore=shutil.ignore_patterns("bin", "obj"))
             shutil.copytree(MODULES / "ST", soc_pkg, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
-            shutil.copytree(MODULES / "Winbond", driver_pkg, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
-            shutil.copytree(MODULES / "Motorcomm", phy_pkg, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
+            shutil.copytree(MODULES / "Memory", driver_pkg, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
+            shutil.copytree(MODULES / "Network", phy_pkg, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
             env = dict(os.environ, CSCONFIG_REGISTRY_ROOT=str(work / "registry"))
             project = work / "product"
             build = work / "product build"
@@ -388,8 +389,8 @@ public sealed class LabBoardB : DerivedBoard<IcsStm32H723ZgBoard>
             phy_pkg = work / "phy checkout"
             shutil.copytree(MODULES / "ICS", board_pkg, ignore=shutil.ignore_patterns("bin", "obj"))
             shutil.copytree(MODULES / "ST", soc_pkg, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
-            shutil.copytree(MODULES / "Winbond", driver_pkg, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
-            shutil.copytree(MODULES / "Motorcomm", phy_pkg, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
+            shutil.copytree(MODULES / "Memory", driver_pkg, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
+            shutil.copytree(MODULES / "Network", phy_pkg, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
             env = dict(os.environ, CSCONFIG_REGISTRY_ROOT=str(work / "registry"))
             project = work / "product"
             ext_ws = work / "ext-ws"

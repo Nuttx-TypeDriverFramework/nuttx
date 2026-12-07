@@ -1,0 +1,3 @@
+config OS_TIMER
+	bool
+	default n

@@ -516,7 +516,7 @@ static void AssertThrows<TException>(Action action, string message) where TExcep
 
 static void TestDeviceNodeGetHashCodeInvariant(string repoRoot)
 {
-    // Load the real ICS board so Winbond + Motorcomm Roslyn-compiled host assemblies are loaded too.
+    // Load the real ICS board so Memory + Network Roslyn-compiled host assemblies are loaded too.
     string boardManifest = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "module.json");
     string socManifest = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "module.json");
     var profile = BoardTreeLoader.Load(boardManifest, socManifest);
@@ -571,11 +571,11 @@ static void TestDeviceNodeGetHashCodeInvariant(string repoRoot)
     }
 
     Assert(discoveredTypes.Count >= 20,
-        $"Expected >= 20 DeviceNode subtypes across Hardware/NuttX/Stm32H7/Winbond/Motorcomm, found {discoveredTypes.Count}.");
+        $"Expected >= 20 DeviceNode subtypes across Hardware/NuttX/Stm32H7/Memory/Network, found {discoveredTypes.Count}.");
     Assert(discoveredTypes.Any(t => t.Name == "W25qxx"),
-        "Reflection invariant must inspect Winbond W25qxx.");
+        "Reflection invariant must inspect Memory W25qxx.");
     Assert(discoveredTypes.Any(t => t.Name == "Yt8512h"),
-        "Reflection invariant must inspect Motorcomm Yt8512h.");
+        "Reflection invariant must inspect Network Yt8512h.");
     Assert(missingOverride.Count == 0,
         "Every DeviceNode subtype (C# record) must explicitly declare `public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);`. Missing: " +
         string.Join(", ", missingOverride));

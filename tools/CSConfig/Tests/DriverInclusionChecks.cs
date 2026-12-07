@@ -245,8 +245,8 @@ foreach (var (sym, expectedSource) in new (string, string)[]
     {
         string boardManifest = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "module.json");
         string socManifest = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "module.json");
-        string w25Manifest = Path.Combine(repoRoot, "modules", "Winbond", "devices", "w25qxx", "module.json");
-        string ytManifest = Path.Combine(repoRoot, "modules", "Motorcomm", "devices", "yt8512h", "module.json");
+        string w25Manifest = Path.Combine(repoRoot, "modules", "Memory", "devices", "w25qxx", "module.json");
+        string ytManifest = Path.Combine(repoRoot, "modules", "Network", "devices", "yt8512h", "module.json");
         string inputsPath = Path.Combine(tempWs.FullName, "csconfig-inputs.json");
         var inputsObj = new System.Text.Json.Nodes.JsonObject
         {
@@ -261,8 +261,8 @@ foreach (var (sym, expectedSource) in new (string, string)[]
             },
             ["modules"] = new System.Text.Json.Nodes.JsonArray(
                 new System.Text.Json.Nodes.JsonObject { ["id"] = "ST.stm32h7", ["kind"] = "soc", ["version"] = "1.0.0", ["root"] = Path.GetDirectoryName(socManifest)!, ["manifest"] = socManifest, ["cmakeTarget"] = "arch" },
-                new System.Text.Json.Nodes.JsonObject { ["id"] = "Winbond.w25qxx", ["kind"] = "driver", ["version"] = "1.0.0", ["root"] = Path.GetDirectoryName(w25Manifest)!, ["manifest"] = w25Manifest, ["cmakeTarget"] = "Winbond::w25qxx" },
-                new System.Text.Json.Nodes.JsonObject { ["id"] = "Motorcomm.yt8512h", ["kind"] = "driver", ["version"] = "1.0.0", ["root"] = Path.GetDirectoryName(ytManifest)!, ["manifest"] = ytManifest, ["cmakeTarget"] = "Motorcomm::yt8512h" },
+                new System.Text.Json.Nodes.JsonObject { ["id"] = "Memory.w25qxx", ["kind"] = "driver", ["version"] = "1.0.0", ["root"] = Path.GetDirectoryName(w25Manifest)!, ["manifest"] = w25Manifest, ["cmakeTarget"] = "Memory::w25qxx" },
+                new System.Text.Json.Nodes.JsonObject { ["id"] = "Network.yt8512h", ["kind"] = "driver", ["version"] = "1.0.0", ["root"] = Path.GetDirectoryName(ytManifest)!, ["manifest"] = ytManifest, ["cmakeTarget"] = "Network::yt8512h" },
                 new System.Text.Json.Nodes.JsonObject { ["id"] = "ICS.stm32h723zg", ["kind"] = "board", ["version"] = "1.0.0", ["root"] = Path.GetDirectoryName(boardManifest)!, ["manifest"] = boardManifest, ["cmakeTarget"] = "board" })
         };
         File.WriteAllText(inputsPath, inputsObj.ToJsonString());

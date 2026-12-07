@@ -24,7 +24,7 @@ string baseBaseline = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-st
 var h723 = STM32H723ZGT6.Chip;
 
 // 0. Vendor orthogonality: ST OSPI host node must have zero Winbond/W25Q coupling,
-//    and Winbond W25qxx host file in modules/Winbond must have zero ST/stm32/HAL_ coupling.
+//    and W25qxx host file in modules/Memory must have zero ST/stm32/HAL_ coupling.
 {
     string stOspiHost = File.ReadAllText(Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "host", "OspiFlash.cs"));
     Check(!stOspiHost.Contains("W25Q", StringComparison.OrdinalIgnoreCase) &&
@@ -32,8 +32,8 @@ var h723 = STM32H723ZGT6.Chip;
           !stOspiHost.Contains("0x00EF4020", StringComparison.OrdinalIgnoreCase),
         "OspiFlash.cs must be vendor-neutral and contain no Winbond/W25Q512JV preset or JEDEC ID.");
 
-    string w25HostPath = Path.Combine(repoRoot, "modules", "Winbond", "devices", "w25qxx", "host", "W25qxx.cs");
-    Check(File.Exists(w25HostPath), $"Missing Winbond host file: {w25HostPath}");
+    string w25HostPath = Path.Combine(repoRoot, "modules", "Memory", "devices", "w25qxx", "host", "W25qxx.cs");
+    Check(File.Exists(w25HostPath), $"Missing Memory host file: {w25HostPath}");
     string w25Host = File.ReadAllText(w25HostPath);
     Check(!w25Host.Contains("ST.", StringComparison.Ordinal) &&
           !w25Host.Contains("stm32", StringComparison.OrdinalIgnoreCase) &&
@@ -88,8 +88,8 @@ var h723 = STM32H723ZGT6.Chip;
         Check(mainFp == boardBFp, "board.dtb and ics-stm32h723zg-b.dtb must share exact firmware-fingerprint.");
 
         var devicesNode = mainDoc.RootElement.GetProperty("root").GetProperty("nodes").GetProperty("devices");
-        Check(devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() == 38u,
-            "V1.3 board must decode 38 devices (34 prior + crc0, iwdg0, wwdg0, rtc0).");
+        Check(devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() == 43u,
+            "V1.3 board must decode 43 devices (39 prior + tim7, dac0, timer0, cap0).");
 
         // Verify ospi0 DTB encoding
         var ospiNode = devicesNode.GetProperty("nodes").GetProperty("ospi0");

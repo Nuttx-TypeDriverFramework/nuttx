@@ -13,6 +13,7 @@
 | `<nuttx/typed/can.h>` | Public typed can API (`os_can`, `os_can_alias`, `os_can_frame_flags`). |
 | `<nuttx/typed/console.h>` | Public typed console API (`os_console_early_initialize`, `os_console_late_initialize`). |
 | `<nuttx/typed/crc.h>` | Public typed crc API (`os_crc`, `os_crc_alias`, `os_crc_caps`). |
+| `<nuttx/typed/dac.h>` | Public typed dac API (`os_dac`, `os_dac_alias`, `os_dac_output_mode`). |
 | `<nuttx/typed/display.h>` | Public typed display API (`os_display`, `os_display_alias`, `os_display_power_state`). |
 | `<nuttx/typed/dma.h>` | Public typed dma API (`os_dma_dir`, `os_dma_heap_tier`, `os_dma_alloc_policy`). |
 | `<nuttx/typed/driver.h>` | Public typed driver API (`os_driver`). |
@@ -26,9 +27,11 @@
 | `<nuttx/typed/platform.h>` | Public typed platform API (`os_dtb_bytes`, `os_boot_flags`, `os_dtb_field_kind`). |
 | `<nuttx/typed/provider.h>` | Public typed provider API (`os_resource_kind`, `os_provider`, `os_resource`). |
 | `<nuttx/typed/pwm.h>` | Public typed pwm API (`os_pwm`, `os_pwm_alias`, `os_pwm_polarity`). |
+| `<nuttx/typed/rng.h>` | Public typed rng API (`os_rng`, `os_rng_alias`, `os_rng_caps`). |
 | `<nuttx/typed/rtc.h>` | Public typed rtc API (`os_rtc`, `os_rtc_alias`, `os_rtc_caps`). |
 | `<nuttx/typed/spi.h>` | Public typed spi API (`os_spi`, `os_spi_alias`, `os_spi_mode`). |
 | `<nuttx/typed/surface.h>` | Public typed surface API (`os_pixel_format`, `os_surface_map_mode`, `os_surface_domain`). |
+| `<nuttx/typed/timer.h>` | Public typed timer API (`os_timer`, `os_timer_alias`, `os_timer_caps`). |
 | `<nuttx/typed/types.h>` | Public typed types API (`os_status_code`, `os_error_domain`, `os_init_level`). |
 | `<nuttx/typed/uart.h>` | Public typed uart API (`os_uart`, `os_uart_alias`, `os_uart_parity`). |
 | `<nuttx/typed/usb_bulk.h>` | Public typed usb bulk API (`os_usb_bulk`, `os_usb_bulk_alias`, `os_usb_bulk_tx_flags`). |
@@ -44,6 +47,7 @@
 | `<nuttx/typed/backend/can.h>` | Backend contract for can (`os_can_family_config_t`, `os_can_dev`, `os_can_backend`). |
 | `<nuttx/typed/backend/console_transport.h>` | Transport-agnostic byte-stream contract for /dev/console (zero void*). |
 | `<nuttx/typed/backend/crc.h>` | Backend contract for crc (`os_crc_dev`, `os_crc_backend`, `os_crc_family_config_t`). |
+| `<nuttx/typed/backend/dac.h>` | Backend contract for dac (`os_dac_dev`, `os_dac_backend`, `os_dac_family_config_t`). |
 | `<nuttx/typed/backend/display.h>` | Backend contract for display (`os_display_dev`, `os_display_backend`, `os_display_family_config_t`). |
 | `<nuttx/typed/backend/eth.h>` | Backend contract for eth (`os_eth_family_config_t`, `os_eth_dev`, `os_eth_backend`). |
 | `<nuttx/typed/backend/gfx2d.h>` | Backend contract for gfx2d (`os_gfx2d_dev`, `os_gfx2d_backend`, `os_gfx2d_family_config_t`). |
@@ -54,11 +58,13 @@
 | `<nuttx/typed/backend/mtd.h>` | Backend contract for mtd (`os_mtd_family_config_t`, `os_mtd_port`, `os_mtd_backend`). |
 | `<nuttx/typed/backend/netdev_bridge.h>` | Backend contract for netdev bridge (`os_netdev_bridge`, `os_netdev_bridge_ops`, `os_netdev_bridge_config`). |
 | `<nuttx/typed/backend/pwm.h>` | Backend contract for pwm (`os_pwm_family_config_t`, `os_pwm_dev`, `os_pwm_backend`). |
+| `<nuttx/typed/backend/rng.h>` | Backend contract for rng (`os_rng_dev`, `os_rng_backend`, `os_rng_family_config_t`). |
 | `<nuttx/typed/backend/rtc.h>` | Backend contract for rtc (`os_rtc_family_config_t`, `os_rtc_backend`, `os_rtc_backend_ops`). |
 | `<nuttx/typed/backend/sdmmc.h>` | Backend contract for sdmmc (`os_sdmmc_bus_width`, `os_sdmmc_timing`, `os_sdmmc_media_policy`). |
 | `<nuttx/typed/backend/spi.h>` | Backend contract for spi (`os_spi_family_config_t`, `os_spi_bus`, `os_spi_backend`). |
 | `<nuttx/typed/backend/surface.h>` | Backend contract for surface (`os_surface_alloc_for_master`, `os_surface_wrap_for_master`, `os_surface_free_internal`). |
 | `<nuttx/typed/backend/sync.h>` | Backend contract for sync (`os_typed_sem_wait_deadline`, `os_typed_sem_drain`). |
+| `<nuttx/typed/backend/timer.h>` | Backend contract for timer (`os_timer_dev`, `os_timer_backend`, `os_timer_family_config_t`). |
 | `<nuttx/typed/backend/uart.h>` | Backend contract for uart (`os_uart_rx_mode`, `os_uart_delimiter`, `os_uart_family_config_t`). |
 | `<nuttx/typed/backend/usb_dev.h>` | Backend contract for usb dev (`os_usb_dev_family_config_t`, `os_usb_dev_port`, `os_usb_udc_backend`). |
 | `<nuttx/typed/backend/wdt.h>` | Backend contract for wdt (`os_wdt_family_config_t`, `os_wdt_hw_timing`, `os_wdt_backend_ops`). |
@@ -67,6 +73,7 @@
 | `<nuttx/typed/backend/block_storage.h>` | Static storage definition `struct os_block_port` (restricted to generated `typed_firmware.c` and BLOCK family runtime). |
 | `<nuttx/typed/backend/can_storage.h>` | Static storage definition `struct os_can_dev` (restricted to generated `typed_firmware.c` and CAN family runtime). |
 | `<nuttx/typed/backend/crc_storage.h>` | Static storage definition `struct os_crc_dev` (restricted to generated `typed_firmware.c` and CRC family runtime). |
+| `<nuttx/typed/backend/dac_storage.h>` | Static storage definition `struct os_dac_dev` (restricted to generated `typed_firmware.c` and DAC family runtime). |
 | `<nuttx/typed/backend/display_storage.h>` | Static storage definition `os_display_slot_op` (restricted to generated `typed_firmware.c` and DISPLAY family runtime). |
 | `<nuttx/typed/backend/eth_storage.h>` | Static storage definition `struct os_eth_dev` (restricted to generated `typed_firmware.c` and ETH family runtime). |
 | `<nuttx/typed/backend/gfx2d_storage.h>` | Static storage definition `struct os_gfx2d_dev` (restricted to generated `typed_firmware.c` and GFX2D family runtime). |
@@ -76,8 +83,10 @@
 | `<nuttx/typed/backend/jpeg_storage.h>` | Static storage definition `struct os_jpeg_dev` (restricted to generated `typed_firmware.c` and JPEG family runtime). |
 | `<nuttx/typed/backend/mtd_storage.h>` | Static storage definition `struct os_mtd_port` (restricted to generated `typed_firmware.c` and MTD family runtime). |
 | `<nuttx/typed/backend/pwm_storage.h>` | Static storage definition `struct os_pwm_dev` (restricted to generated `typed_firmware.c` and PWM family runtime). |
+| `<nuttx/typed/backend/rng_storage.h>` | Static storage definition `struct os_rng_dev` (restricted to generated `typed_firmware.c` and RNG family runtime). |
 | `<nuttx/typed/backend/rtc_storage.h>` | Static storage definition `os_rtc_session` (restricted to generated `typed_firmware.c` and RTC family runtime). |
 | `<nuttx/typed/backend/spi_storage.h>` | Static storage definition `os_spi_slave_session` (restricted to generated `typed_firmware.c` and SPI family runtime). |
+| `<nuttx/typed/backend/timer_storage.h>` | Static storage definition `struct os_timer_dev` (restricted to generated `typed_firmware.c` and TIMER family runtime). |
 | `<nuttx/typed/backend/uart_storage.h>` | Static storage definition `struct os_uart_port` (restricted to generated `typed_firmware.c` and UART family runtime). |
 | `<nuttx/typed/backend/usb_bulk_storage.h>` | Static storage definition `os_usb_bulk_family_config_t` (restricted to generated `typed_firmware.c` and USB_BULK family runtime). |
 | `<nuttx/typed/backend/usb_dev_storage.h>` | Static storage definition `os_usb_ep0_stage` (restricted to generated `typed_firmware.c` and USB_DEV family runtime). |
@@ -213,6 +222,36 @@ Public typed crc API (`os_crc`, `os_crc_alias`, `os_crc_caps`).
   - `os_crc_stream_finish(const os_crc_stream *stream, uint32_t *out_crc)`
   - `os_crc_stream_update_timed(os_crc crc, os_crc_stream *stream, const uint8_t *data, size_t len, os_deadline deadline)`
   - `os_crc_compute_timed(os_crc crc, const os_crc_config *cfg, const uint8_t *data, size_t len, uint32_t *out_crc, os_deadline deadline)`
+
+## `<nuttx/typed/dac.h>`
+
+Public typed dac API (`os_dac`, `os_dac_alias`, `os_dac_output_mode`).
+
+- **Types**: `os_dac`, `os_dac_alias`, `os_dac_output_mode`, `os_dac_stream_mode`, `os_dac_stream_state`, `os_dac_caps`, `os_dac_event_mask`, `os_dac_error_detail`, `os_dac_info`, `os_dac_state`
+- **Macros**: `OS_DAC_INVALID`, `OS_DAC_MAX_CHANNELS`, `OS_DAC_EV_ALL`
+- **Functions**:
+  - `os_dac_open(const os_dac_alias *alias, os_dac *out)`
+  - `os_dac_open_path(const char *path, os_dac *out)`
+  - `os_dac_open_device(const struct os_device_desc *dev, os_dac *out)`
+  - `os_dac_close(os_dac dac, os_deadline deadline)`
+  - `os_dac_abort(os_dac dac)`
+  - `os_dac_get_info(os_dac dac, os_dac_info *out)`
+  - `os_dac_get_state(os_dac dac, os_dac_state *out)`
+  - `os_dac_write_raw(os_dac dac, uint8_t channel, uint32_t raw_code)`
+  - `os_dac_write_mv(os_dac dac, uint8_t channel, uint32_t millivolts)`
+  - `os_dac_write_dual_raw(os_dac dac, uint32_t raw0, uint32_t raw1)`
+  - `os_dac_write_dual_mv(os_dac dac, uint32_t mv0, uint32_t mv1)`
+  - `os_dac_read_output_raw(os_dac dac, uint8_t channel, uint32_t *out_raw)`
+  - `os_dac_calibrate(os_dac dac, os_deadline deadline)`
+  - `os_dac_stream_set_listener(os_dac dac, os_dac_listener *listener, uint32_t event_mask)`
+  - `os_dac_stream_start_u16(os_dac dac, uint8_t channel, const uint16_t *samples, uint32_t sample_count, os_dac_stream_mode mode)`
+  - `os_dac_stream_start_dual(os_dac dac, const uint32_t *packed_samples, uint32_t frame_count, os_dac_stream_mode mode)`
+  - `os_dac_stream_commit_region(os_dac dac, uint32_t sample_offset, uint32_t sample_count)`
+  - `os_dac_stream_stop(os_dac dac, os_deadline deadline)`
+  - `os_dac_stream_alloc_u16(os_dac dac, uint32_t sample_count, uint16_t **out_buf)`
+  - `os_dac_stream_alloc_dual(os_dac dac, uint32_t frame_count, uint32_t **out_buf)`
+  - `os_dac_stream_free_u16(uint16_t *buf)`
+  - `os_dac_stream_free_dual(uint32_t *buf)`
 
 ## `<nuttx/typed/display.h>`
 
@@ -500,6 +539,24 @@ Public typed pwm API (`os_pwm`, `os_pwm_alias`, `os_pwm_polarity`).
   - `os_pwm_get_info(os_pwm pwm, os_pwm_info *out)`
   - `os_pwm_get_state(os_pwm pwm, os_pwm_state *out)`
 
+## `<nuttx/typed/rng.h>`
+
+Public typed rng API (`os_rng`, `os_rng_alias`, `os_rng_caps`).
+
+- **Types**: `os_rng`, `os_rng_alias`, `os_rng_caps`, `os_rng_error_detail`, `os_rng_state`
+- **Macros**: `OS_RNG_INVALID`
+- **Functions**:
+  - `os_rng_open(const os_rng_alias *alias, os_rng *out)`
+  - `os_rng_open_path(const char *path, os_rng *out)`
+  - `os_rng_open_device(const struct os_device_desc *dev, os_rng *out)`
+  - `os_rng_close(os_rng rng, os_deadline deadline)`
+  - `os_rng_abort(os_rng rng)`
+  - `os_rng_get_info(os_rng rng, os_rng_info *out)`
+  - `os_rng_get_state(os_rng rng, os_rng_state *out)`
+  - `os_rng_fill(os_rng rng, uint8_t *buf, size_t len, os_deadline deadline)`
+  - `os_rng_read_u32(os_rng rng, uint32_t *out, os_deadline deadline)`
+  - `os_rng_read_u64(os_rng rng, uint64_t *out, os_deadline deadline)`
+
 ## `<nuttx/typed/rtc.h>`
 
 Public typed rtc API (`os_rtc`, `os_rtc_alias`, `os_rtc_caps`).
@@ -563,6 +620,33 @@ Public typed surface API (`os_pixel_format`, `os_surface_map_mode`, `os_surface_
   - `os_surface_map_cpu_rect(os_surface *surf, os_rect rect, uint8_t **out_base_ptr)`
   - `os_surface_map_cpu_ro(os_surface *surf, const uint8_t **out_ptr)`
   - `os_surface_unmap_cpu(os_surface *surf)`
+
+## `<nuttx/typed/timer.h>`
+
+Public typed timer API (`os_timer`, `os_timer_alias`, `os_timer_caps`).
+
+- **Types**: `os_timer`, `os_timer_alias`, `os_timer_caps`, `os_timer_mode`, `os_timer_trgo`, `os_timer_encoder_scale`, `os_timer_dir`, `os_timer_capture_mode`, `os_timer_capture_edge`, `os_timer_event_mask`, `os_timer_error_detail`, `os_timer_listener`, `os_timer_encoder_sample`, `os_timer_capture_sample`, `os_timer_info`, `os_timer_state`
+- **Macros**: `OS_TIMER_DUTY_PPM_MAX`, `OS_TIMER_FREQ_HZ(hz)`, `OS_TIMER_INVALID`, `OS_TIMER_CAP_ALL_MASK`, `OS_TIMER_EV_ALL`
+- **Functions**:
+  - `os_timer_open(const os_timer_alias *alias, os_timer *out)`
+  - `os_timer_open_path(const char *path, os_timer *out)`
+  - `os_timer_open_device(const struct os_device_desc *dev, os_timer *out)`
+  - `os_timer_close(os_timer timer, os_deadline deadline)`
+  - `os_timer_abort(os_timer timer)`
+  - `os_timer_get_info(os_timer timer, os_timer_info *out)`
+  - `os_timer_get_state(os_timer timer, os_timer_state *out)`
+  - `os_timer_set_listener(os_timer timer, os_timer_listener *listener, uint32_t event_mask)`
+  - `os_timer_start(os_timer timer)`
+  - `os_timer_stop(os_timer timer)`
+  - `os_timer_get_counter(os_timer timer, uint64_t *out_ticks, uint64_t *out_ns)`
+  - `os_timer_start_periodic(os_timer timer, uint64_t period_ns)`
+  - `os_timer_start_oneshot(os_timer timer, uint64_t delay_ns)`
+  - `os_timer_set_period_ns(os_timer timer, uint64_t period_ns)`
+  - `os_timer_wait(os_timer timer, os_timer_event *out_event, os_deadline deadline)`
+  - `os_timer_encoder_read(os_timer timer, os_timer_encoder_sample *out)`
+  - `os_timer_encoder_reset(os_timer timer, int64_t initial_position)`
+  - `os_timer_capture_read(os_timer timer, os_timer_capture_sample *out)`
+  - `os_timer_capture_wait(os_timer timer, os_timer_capture_sample *out, os_deadline deadline)`
 
 ## `<nuttx/typed/types.h>`
 
@@ -782,6 +866,16 @@ Backend contract for crc (`os_crc_dev`, `os_crc_backend`, `os_crc_family_config_
   - `os_crc_register_device(const os_device_desc *dev, os_crc_backend *backend)`
   - `os_crc_family_reset(void)`
 
+## `<nuttx/typed/backend/dac.h>`
+
+Backend contract for dac (`os_dac_dev`, `os_dac_backend`, `os_dac_family_config_t`).
+
+- **Types**: `os_dac_dev`, `os_dac_backend`, `os_dac_family_config_t`
+- **Functions**:
+  - `os_dac_backend_register(const os_device_desc *dev, os_dac_backend *hw)`
+  - `os_dac_family_reset(void)`
+  - `os_dac_backend_notify_stream_event(os_dac_dev *dev, uint32_t events)`
+
 ## `<nuttx/typed/backend/display.h>`
 
 Backend contract for display (`os_display_dev`, `os_display_backend`, `os_display_family_config_t`).
@@ -897,6 +991,15 @@ Backend contract for pwm (`os_pwm_family_config_t`, `os_pwm_dev`, `os_pwm_backen
   - `os_pwm_backend_register(const os_device_desc *dev, os_pwm_backend *hw)`
   - `os_pwm_family_reset(void)`
 
+## `<nuttx/typed/backend/rng.h>`
+
+Backend contract for rng (`os_rng_dev`, `os_rng_backend`, `os_rng_family_config_t`).
+
+- **Types**: `os_rng_dev`, `os_rng_backend`, `os_rng_family_config_t`, `os_rng_slice_diag`, `os_rng_backend_ops`
+- **Functions**:
+  - `os_rng_register_device(const os_device_desc *dev, os_rng_backend *backend)`
+  - `os_rng_family_reset(void)`
+
 ## `<nuttx/typed/backend/rtc.h>`
 
 Backend contract for rtc (`os_rtc_family_config_t`, `os_rtc_backend`, `os_rtc_backend_ops`).
@@ -953,6 +1056,18 @@ Backend contract for sync (`os_typed_sem_wait_deadline`, `os_typed_sem_drain`).
 - **Functions**:
   - `os_typed_sem_wait_deadline(sem_t *sem, os_deadline deadline, uint8_t domain)`
   - `os_typed_sem_drain(sem_t *sem)`
+
+## `<nuttx/typed/backend/timer.h>`
+
+Backend contract for timer (`os_timer_dev`, `os_timer_backend`, `os_timer_family_config_t`).
+
+- **Types**: `os_timer_dev`, `os_timer_backend`, `os_timer_family_config_t`, `os_timer_backend_ops`
+- **Functions**:
+  - `os_timer_register_device(const os_device_desc *dev, os_timer_backend *hw)`
+  - `os_timer_family_reset(void)`
+  - `os_timer_hw_notify_expire(os_timer_backend *hw, bool oneshot_stopped)`
+  - `os_timer_hw_notify_overflow(os_timer_backend *hw, uint64_t raw_cnt)`
+  - `os_timer_hw_notify_capture(os_timer_backend *hw, const os_timer_capture_sample *sample, bool overcaptured)`
 
 ## `<nuttx/typed/backend/uart.h>`
 
@@ -1042,6 +1157,12 @@ Static storage definition `struct os_crc_dev` (restricted to generated `typed_fi
 - **Types**: `struct os_crc_dev`
 - **Macros**: `CONFIG_OS_CRC_SLICE_BYTES`
 
+## `<nuttx/typed/backend/dac_storage.h>`
+
+Static storage definition `struct os_dac_dev` (restricted to generated `typed_firmware.c` and DAC family runtime).
+
+- **Types**: `struct os_dac_dev`
+
 ## `<nuttx/typed/backend/display_storage.h>`
 
 Static storage definition `os_display_slot_op` (restricted to generated `typed_firmware.c` and DISPLAY family runtime).
@@ -1098,6 +1219,13 @@ Static storage definition `struct os_pwm_dev` (restricted to generated `typed_fi
 
 - **Types**: `struct os_pwm_dev`
 
+## `<nuttx/typed/backend/rng_storage.h>`
+
+Static storage definition `struct os_rng_dev` (restricted to generated `typed_firmware.c` and RNG family runtime).
+
+- **Types**: `struct os_rng_dev`
+- **Macros**: `CONFIG_OS_RNG_SLICE_BYTES`
+
 ## `<nuttx/typed/backend/rtc_storage.h>`
 
 Static storage definition `os_rtc_session` (restricted to generated `typed_firmware.c` and RTC family runtime).
@@ -1109,6 +1237,13 @@ Static storage definition `os_rtc_session` (restricted to generated `typed_firmw
 Static storage definition `os_spi_slave_session` (restricted to generated `typed_firmware.c` and SPI family runtime).
 
 - **Types**: `os_spi_slave_session`, `struct os_spi_bus`, `os_spi_dev`
+
+## `<nuttx/typed/backend/timer_storage.h>`
+
+Static storage definition `struct os_timer_dev` (restricted to generated `typed_firmware.c` and TIMER family runtime).
+
+- **Types**: `struct os_timer_dev`
+- **Macros**: `OS_TIMER_SYNC_STORAGE_WORDS`
 
 ## `<nuttx/typed/backend/uart_storage.h>`
 

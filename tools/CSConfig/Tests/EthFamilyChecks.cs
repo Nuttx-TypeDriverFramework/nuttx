@@ -19,18 +19,18 @@ string nuttxRoot = args.Length > 0
 string repoRoot = Path.GetFullPath(Path.Combine(nuttxRoot, ".."));
 string boardManifest = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "module.json");
 string socManifest = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "module.json");
-string ytRoot = Path.Combine(repoRoot, "modules", "Motorcomm", "devices", "yt8512h");
+string ytRoot = Path.Combine(repoRoot, "modules", "Network", "devices", "yt8512h");
 string ytManifest = Path.Combine(ytRoot, "module.json");
 string baseBaseline = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs", "nsh.csconfig");
 var h723 = STM32H723ZGT6.Chip;
 
-// 0. Zero .csproj boilerplate in Motorcomm.yt8512h & zero SoC assembly coupling via Roslyn BoardTreeLoader
-Check(!File.Exists(Path.Combine(ytRoot, "host", "MotorcommYt8512hHost.csproj")),
-    "MotorcommYt8512hHost.csproj must be deleted (BoardTreeLoader compiles host/*.cs directly via Roslyn).");
+// 0. Zero .csproj boilerplate in Network.yt8512h & zero SoC assembly coupling via Roslyn BoardTreeLoader
+Check(!Directory.EnumerateFiles(Path.Combine(ytRoot, "host"), "*.csproj").Any(),
+    "Network.yt8512h host/ must contain zero .csproj files (BoardTreeLoader compiles host/*.cs directly via Roslyn).");
 var ytAsm = BoardTreeLoader.LoadDeviceAssembly(ytManifest);
 var ytAsmRefs = ytAsm.GetReferencedAssemblies().Select(a => a.Name ?? "").ToArray();
 Check(!ytAsmRefs.Any(n => n.Contains("Stm32", StringComparison.OrdinalIgnoreCase) || n.Contains("Soc", StringComparison.OrdinalIgnoreCase)),
-    $"Motorcomm.yt8512h Roslyn assembly must not reference any SoC assembly, got [{string.Join(", ", ytAsmRefs)}]");
+    $"Network.yt8512h Roslyn assembly must not reference any SoC assembly, got [{string.Join(", ", ytAsmRefs)}]");
 
 HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
 {
@@ -46,7 +46,7 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
               "kind": "board",
               "depends": [
                 "ST.stm32h7",
-                "Motorcomm.yt8512h"
+                "Network.yt8512h"
               ]
             }
             """);
@@ -92,8 +92,8 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
         Check(mainFp == boardBFp, "board.dtb and ics-stm32h723zg-b.dtb must share exact firmware-fingerprint.");
 
         var devicesNode = mainDoc.RootElement.GetProperty("root").GetProperty("nodes").GetProperty("devices");
-        Check(devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() == 34u,
-            "V1.3 board must decode 34 devices (33 prior + gfx0).");
+        Check(devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() == 43u,
+            "V1.3 board must decode 43 devices (39 prior + tim7, dac0, timer0, cap0).");
 
         var nodes = devicesNode.GetProperty("nodes");
 
@@ -227,7 +227,7 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
         using System.Runtime.CompilerServices;
         using CSConfig.Hardware;
         using CSConfig.NuttX.Families;
-        using Motorcomm.Devices.Yt8512h;
+        using Network.Devices.Yt8512h;
         using ST.STM32.STM32H7;
         using ST.STM32.STM32H7.Host;
         using ST.STM32.STM32H7.STM32H723;
@@ -340,7 +340,7 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
             using System.Collections.Generic;
             using CSConfig.Hardware;
             using CSConfig.NuttX.Families;
-            using Motorcomm.Devices.Yt8512h;
+            using Network.Devices.Yt8512h;
             using ST.STM32.STM32H7;
             using ST.STM32.STM32H7.Host;
             using ST.STM32.STM32H7.STM32H723;
@@ -395,7 +395,7 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
         using System.Collections.Generic;
         using CSConfig.Hardware;
         using CSConfig.NuttX.Families;
-        using Motorcomm.Devices.Yt8512h;
+        using Network.Devices.Yt8512h;
         using ST.STM32.STM32H7;
         using ST.STM32.STM32H7.Host;
         using ST.STM32.STM32H7.STM32H723;
@@ -443,7 +443,7 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
         using System.Collections.Generic;
         using CSConfig.Hardware;
         using CSConfig.NuttX.Families;
-        using Motorcomm.Devices.Yt8512h;
+        using Network.Devices.Yt8512h;
         using ST.STM32.STM32H7;
         using ST.STM32.STM32H7.Host;
 

@@ -25,8 +25,8 @@ class ProjectInitTest(unittest.TestCase):
         self.options = ["--apps", "NuttX-Apps", "--board", "ICS.stm32h723zg", "--config", "nsh"]
         self.board = SDK / "modules/ICS"
         self.soc = SDK / "modules/ST"
-        self.driver = SDK / "modules/Winbond"
-        self.phy = SDK / "modules/Motorcomm"
+        self.driver = SDK / "modules/Memory"
+        self.phy = SDK / "modules/Network"
 
     def cli(self, *args, ok=True, answers=None):
         result = subprocess.run(
@@ -67,17 +67,17 @@ class ProjectInitTest(unittest.TestCase):
         self.assertFalse(product.exists())
         self.cli("register", self.soc)
         self.assertIn("skip", self.cli("register", self.soc))
-        self.assertIn("Winbond.w25qxx", self.cli("init", product, "--kernel", "NuttX-ICS", *self.options, ok=False))
+        self.assertIn("Memory.w25qxx", self.cli("init", product, "--kernel", "NuttX-ICS", *self.options, ok=False))
         self.cli("register", self.driver)
-        self.assertIn("Motorcomm.yt8512h", self.cli("init", product, "--kernel", "NuttX-ICS", *self.options, ok=False))
+        self.assertIn("Network.yt8512h", self.cli("init", product, "--kernel", "NuttX-ICS", *self.options, ok=False))
         self.cli("register", self.phy)
 
         # list --modules reads directly from disk
         listed = self.cli("list", "modules", "--modules")
         self.assertIn("ICS.stm32h723zg (board 1.0.0)", listed)
         self.assertIn("ST.stm32h7 (soc 1.0.0)", listed)
-        self.assertIn("Winbond.w25qxx (driver 1.0.0)", listed)
-        self.assertIn("Motorcomm.yt8512h (driver 1.0.0)", listed)
+        self.assertIn("Memory.w25qxx (driver 1.0.0)", listed)
+        self.assertIn("Network.yt8512h (driver 1.0.0)", listed)
 
         second = self.package(self.work / "other-kernel", NUTTX, id="Other-Kernel")
         (second / "CSConfig.cs").touch()
@@ -101,14 +101,14 @@ class ProjectInitTest(unittest.TestCase):
             self.assertEqual(selection["apps"], {"id": "NuttX-Apps", "version": "1.0.0"})
             self.assertEqual(
                 selection["packages"],
-                {"ICS": "1.0.0", "Motorcomm": "1.0.0", "ST": "1.0.0", "Winbond": "1.0.0"},
+                {"ICS": "1.0.0", "Memory": "1.0.0", "Network": "1.0.0", "ST": "1.0.0"},
             )
             output = project / "build/csconfig-inputs.json"
             self.cli("resolve", project, "--output", output)
             inputs = json.loads(output.read_bytes())
             self.assertEqual(
                 [m["id"] for m in inputs["modules"]],
-                ["ST.stm32h7", "Winbond.w25qxx", "Motorcomm.yt8512h", "ICS.stm32h723zg"],
+                ["ST.stm32h7", "Memory.w25qxx", "Network.yt8512h", "ICS.stm32h723zg"],
             )
             self.assertEqual(inputs["board"]["id"], "ICS.stm32h723zg")
             self.assertEqual(inputs["board"]["profile"], "nsh")
@@ -251,7 +251,7 @@ class ProjectInitTest(unittest.TestCase):
             json.dumps({
                 "id": "Commercial.demo-h723",
                 "kind": "board",
-                "depends": ["ST.stm32h7", "Winbond.w25qxx", "Motorcomm.yt8512h"],
+                "depends": ["ST.stm32h7", "Memory.w25qxx", "Network.yt8512h"],
             }, indent=2) + "\n",
             encoding="utf-8",
         )

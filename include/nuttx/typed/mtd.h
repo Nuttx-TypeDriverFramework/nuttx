@@ -27,8 +27,9 @@ typedef struct os_mtd_alias
 
 typedef enum os_mtd_caps
 {
-  OS_MTD_CAP_NONE = 0u,
-  OS_MTD_CAP_XIP  = 1u << 0
+  OS_MTD_CAP_NONE     = 0u,
+  OS_MTD_CAP_XIP      = 1u << 0,
+  OS_MTD_CAP_NO_ERASE = 1u << 1 /* Byte-granular overwrite without prior os_mtd_erase() */
 } os_mtd_caps;
 
 typedef struct os_mtd_info

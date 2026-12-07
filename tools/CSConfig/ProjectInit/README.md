@@ -7,7 +7,7 @@ Windows 上需要 Python 3.10 或更新版本、.NET 10 SDK、CMake 和 Ninja。
 ```powershell
 $sdk = 'D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER'
 $cli = "$sdk/nuttx/tools/CSConfig/ProjectInit/project.py"
-python -B $cli register "$sdk/nuttx" "$sdk/apps" "$sdk/modules/ST" "$sdk/modules/Winbond" "$sdk/modules/Motorcomm" "$sdk/modules/ICS"
+python -B $cli register "$sdk/nuttx" "$sdk/apps" "$sdk/modules/ST" "$sdk/modules/Memory" "$sdk/modules/Network" "$sdk/modules/ICS"
 python -B $cli list --modules
 
 $product = "$env:TEMP/MyH723Product"
@@ -41,7 +41,7 @@ cmake --build "$product/build"
 
 ### 2. `module.json`（极简自包含）
 
-模块目录中的 `module.json` 声明规范发布者身份 `id`（强制以所属包名 `<PackageId>.` 为前缀，如 `ST.stm32h7`、`Winbond.w25qxx`、`ICS.stm32h723zg`）、`kind`（`soc` / `board` / `driver` / `service`）以及可选字符串数组 `depends`（如 `["ST.stm32h7", "Winbond.w25qxx", "Motorcomm.yt8512h"]`，支持 `"<id> >=<ver>"` 最低版本约束）：
+模块目录中的 `module.json` 声明规范发布者身份 `id`（强制以所属包名 `<PackageId>.` 为前缀，如 `ST.stm32h7`、`Memory.w25qxx`、`ICS.stm32h723zg`）、`kind`（`soc` / `board` / `driver` / `service`）以及可选字符串数组 `depends`（如 `["ST.stm32h7", "Memory.w25qxx", "Network.yt8512h"]`，支持 `"<id> >=<ver>"` 最低版本约束）：
 
 ```json
 {
@@ -49,8 +49,8 @@ cmake --build "$product/build"
   "kind": "board",
   "depends": [
     "ST.stm32h7",
-    "Winbond.w25qxx",
-    "Motorcomm.yt8512h"
+    "Memory.w25qxx",
+    "Network.yt8512h"
   ]
 }
 ```
@@ -77,9 +77,9 @@ cmake --build "$product/build"
   "apps": { "id": "NuttX-Apps", "version": "1.0.0" },
   "packages": {
     "ICS": "1.0.0",
-    "Motorcomm": "1.0.0",
-    "ST": "1.0.0",
-    "Winbond": "1.0.0"
+    "Memory": "1.0.0",
+    "Network": "1.0.0",
+    "ST": "1.0.0"
   },
   "board": { "id": "ICS.stm32h723zg", "profile": "nsh" }
 }

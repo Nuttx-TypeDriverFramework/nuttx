@@ -248,7 +248,11 @@ public static class FirmwareFingerprintEmitter
         AppendStr(chip.Name);
         AppendStr(chip.Architecture);
         AppendU64(mainPlatform.Clock.SystemClockHz);
-        AppendCValue(mainPlatform.Clock.BuildFirmwareObject(mainPlatform.Devices)?.Value ?? mainPlatform.Clock.Config);
+        AppendCValue(
+            mainPlatform.Clock.BuildFirmwareObject(
+                mainPlatform.Devices,
+                mainPlatform.Firmware.AlsoSupport)?.Value
+            ?? mainPlatform.Clock.Config);
 
         var sortedIdentity = chip.Identity.OrderBy(kv => kv.Key, StringComparer.Ordinal).ToArray();
         AppendU32(checked((uint)sortedIdentity.Length));

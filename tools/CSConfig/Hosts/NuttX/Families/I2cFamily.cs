@@ -13,18 +13,23 @@ public enum I2cPullUp : byte
 public interface II2cBus : IDeviceNode
 {
     uint SpeedHz { get; }
+    uint MaxSessions { get; }
     bool AutoRecover { get; }
     ResourceKey ClaimSlaveAddress(ushort addr, SourceRef owner);
     void ValidateSlave(ushort addr, uint maxHz, SourceRef owner, ValidationContext ctx);
+    void ValidateSlaveRange(ushort baseAddr, uint addrCount, uint maxHz, SourceRef owner, ValidationContext ctx);
 }
 
 public interface II2cDeviceNode : IDeviceNode
 {
+    uint RequiredI2cSessions => 1u;
 }
 
 public sealed class I2cFamily : IFamilyPackage
 {
     public const string DevicesBudgetKey = "devices";
+    public const uint DefaultMaxSessions = 8u;
+    public const uint MaxSupportedSessions = 16u;
     public const ushort Min7BitAddress = 0x08;
     public const ushort Max7BitAddress = 0x77;
     public const uint StandardModeMaxHz = 100_000u;
@@ -42,7 +47,7 @@ public sealed class I2cFamily : IFamilyPackage
         FamilyConfigStructType,
         [
             new CField("speed_hz", new CInt(FastModeMaxHz, CIntKind.U32)),
-            new CField("max_sessions", new CInt(8, CIntKind.U32)),
+            new CField("max_sessions", new CInt(DefaultMaxSessions, CIntKind.U32)),
             new CField("auto_recover", new CBool(true)),
             new CField("dma", FamilyDmaCaps.SchemaPrototype)
         ]);
@@ -228,6 +233,33 @@ public sealed class I2cFamily : IFamilyPackage
         ];
     }
 
+    public void ValidateBoard(IPlatform platform, ValidationContext ctx)
+    {
+        ArgumentNullException.ThrowIfNull(platform);
+        ArgumentNullException.ThrowIfNull(ctx);
+
+        foreach (var device in platform.Devices)
+        {
+            if (device is not II2cBus bus)
+                continue;
+
+            ulong totalSessions = 0UL;
+            foreach (var candidate in platform.Devices)
+            {
+                if (candidate is II2cDeviceNode slave && ReferenceEquals(slave.Parent, bus))
+                {
+                    totalSessions += slave.RequiredI2cSessions;
+                }
+            }
+
+            if (bus.MaxSessions > 0u && totalSessions > bus.MaxSessions)
+            {
+                ctx.Error(bus.Source, "OSCFG_CONFIG_MISSING",
+                    $"I2C bus '{bus.Name}' MaxSessions ({bus.MaxSessions}) is insufficient for attached I2C slave devices requiring {totalSessions} session(s). Increase MaxSessions to at least {totalSessions} (max {MaxSupportedSessions}).");
+            }
+        }
+    }
+
     public static bool IsI2cFamily(FamilyRef? f) =>
         f is not null && string.Equals(f.Name, "i2c", StringComparison.OrdinalIgnoreCase);
 }
@@ -247,7 +279,7 @@ public abstract record I2cBusNodeBase : DeviceNode, II2cBus, IBindableDeviceNode
 
     public uint SpeedHz { get; init; } = I2cFamily.StandardModeMaxHz;
     public abstract TransportMode Transport { get; }
-    public uint MaxSessions { get; init; } = 8u;
+    public uint MaxSessions { get; init; } = I2cFamily.DefaultMaxSessions;
     public bool AutoRecover { get; init; } = true;
     public bool UsesDmaTransport => Transport == TransportMode.Dma;
 
@@ -297,23 +329,38 @@ public abstract record I2cBusNodeBase : DeviceNode, II2cBus, IBindableDeviceNode
         return new ResourceKey("i2c-addr", $"{Name}:0x{addr:X2}");
     }
 
-    public void ValidateSlave(ushort addr, uint maxHz, SourceRef owner, ValidationContext ctx)
+    public void ValidateSlave(ushort addr, uint maxHz, SourceRef owner, ValidationContext ctx) =>
+        ValidateSlaveRange(addr, 1u, maxHz, owner, ctx);
+
+    public void ValidateSlaveRange(ushort baseAddr, uint addrCount, uint maxHz, SourceRef owner, ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(owner);
         ArgumentNullException.ThrowIfNull(ctx);
 
-        if (!I2cFamily.IsValid7BitAddress(addr))
+        if (addrCount == 0u)
         {
             ctx.Error(owner, "OSCFG_VALUE_RANGE",
-                $"I2C slave address 0x{addr:X2} on bus '{Name}' is reserved or out of valid 7-bit range 0x{I2cFamily.Min7BitAddress:X2}..0x{I2cFamily.Max7BitAddress:X2}.");
+                $"I2C slave address range count on bus '{Name}' must be >= 1.");
+            return;
         }
-        else
+
+        for (uint offset = 0u; offset < addrCount; offset++)
         {
-            ctx.Claim(
-                ClaimSlaveAddress(addr, owner),
-                owner,
-                ownerLabel: $"I2C slave 0x{addr:X2} on '{Name}'",
-                conflictCategory: "OSCFG_RESOURCE_CONFLICT");
+            uint candidate = baseAddr + offset;
+            if (candidate > ushort.MaxValue || !I2cFamily.IsValid7BitAddress((ushort)candidate))
+            {
+                ctx.Error(owner, "OSCFG_VALUE_RANGE",
+                    $"I2C slave address 0x{candidate:X2} on bus '{Name}' is reserved or out of valid 7-bit range 0x{I2cFamily.Min7BitAddress:X2}..0x{I2cFamily.Max7BitAddress:X2}.");
+            }
+            else
+            {
+                ushort addr = (ushort)candidate;
+                ctx.Claim(
+                    ClaimSlaveAddress(addr, owner),
+                    owner,
+                    ownerLabel: $"I2C slave 0x{addr:X2} on '{Name}'",
+                    conflictCategory: "OSCFG_RESOURCE_CONFLICT");
+            }
         }
 
         if (maxHz == 0u || maxHz < SpeedHz)
@@ -334,10 +381,10 @@ public abstract record I2cBusNodeBase : DeviceNode, II2cBus, IBindableDeviceNode
                 $"I2C bus '{Name}' SpeedHz ({SpeedHz} Hz) must be within 1..{I2cFamily.FastModePlusMaxHz} Hz.");
         }
 
-        if (MaxSessions is 0u or > 8u)
+        if (MaxSessions is 0u or > I2cFamily.MaxSupportedSessions)
         {
             ctx.Error(Source, "OSCFG_CONFIG_MISSING",
-                $"I2C bus '{Name}' MaxSessions ({MaxSessions}) must be within 1..8.");
+                $"I2C bus '{Name}' MaxSessions ({MaxSessions}) must be within 1..{I2cFamily.MaxSupportedSessions}.");
         }
 
         if (!Enum.IsDefined(Transport))

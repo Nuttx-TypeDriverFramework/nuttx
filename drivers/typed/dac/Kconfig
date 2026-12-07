@@ -1,0 +1,3 @@
+config OS_DAC
+	bool
+	default n

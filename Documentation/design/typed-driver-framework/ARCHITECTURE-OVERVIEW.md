@@ -31,7 +31,7 @@
 | 模块路径 | 类型 | 职责与边界 |
 |---|---|---|
 | `modules/ST/soc/stm32/h7/` | `SOC` | 三层芯片与引脚/时钟物理模型（`PartSelection`、`ChipPin`、`H723ClockPlan`，含独立 `PLL2R` SDMMC 内核时钟）、4 个共享 Provider（`stm32h7_rcc`、`stm32h7_gpio`、`stm32h7_irq`、`stm32h7_dma`）及芯片外设驱动（`stm32h7_uart_driver`、`stm32h7_spi_driver`、`stm32h7_sdmmc_driver`）。Host 节点只返回结构化 `CValue`。 |
-| `modules/Winbond/devices/w25qxx/` | `DRIVER` | 与芯片完全解耦的片外 NOR Flash 器件包（`W25qxx`、`w25qxx_driver`）。仅依赖 `IPin`、`ISpiBus`、`<nuttx/typed/spi.h>` 与 `<nuttx/typed/backend/mtd.h>`，零芯片头文件或 HAL 依赖。 |
+| `modules/Memory/devices/w25qxx/` | `DRIVER` | 与芯片完全解耦的片外 NOR Flash 器件包（`W25qxx`、`w25qxx_driver`）。仅依赖 `IPin`、`ISpiBus`、`<nuttx/typed/spi.h>` 与 `<nuttx/typed/backend/mtd.h>`，零芯片头文件或 HAL 依赖。 |
 | `modules/ICS/boards/ics-stm32h723zg/` | `BOARD` | 主板 `devicetree/board.cs`（含 `USART1`/`USART2`、独立 `PLL2R = 200 MHz` 驱动的 `SDMMC2` `sd0` / `OS_ALIAS_SDCARD` / `/dev/sd0` 及预留 `SPI`/`W25Qxx`）、衍生板 `devicetree/derived/board_b.cs`、原生 JSON 基线 `configs/nsh.csconfig` 与多域链接脚本 `native/scripts/flash.ld`（纯声明式标准单板包零 `CMakeLists.txt`、零手写 `.c` 源文件、零芯片头文件引用）。 |
 
 ---

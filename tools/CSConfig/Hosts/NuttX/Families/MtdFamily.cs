@@ -57,6 +57,7 @@ public sealed class MtdFamily : IFamilyPackage
     public static DriverSupport Support(
         DriverRef driver,
         uint maxDevices = 1,
+        IReadOnlyList<string>? extraConfigSymbols = null,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "")
     {
@@ -68,7 +69,7 @@ public sealed class MtdFamily : IFamilyPackage
                 nameof(driver));
         }
 
-        return new DriverSupport(driver, maxDevices, null, null, new SourceRef(file, member));
+        return new DriverSupport(driver, maxDevices, null, extraConfigSymbols, new SourceRef(file, member));
     }
 
     public static FamilyCapacity Max(

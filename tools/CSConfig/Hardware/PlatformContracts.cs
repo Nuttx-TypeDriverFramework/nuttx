@@ -69,7 +69,7 @@ public interface IChip
         ValidationContext ctx) { }
     IReadOnlyList<CObjectDecl> BuildFirmwareObjects(IPlatform mainPlatform, IReadOnlyList<IDeviceNode> firmwareDevices)
     {
-        if (mainPlatform.Clock.BuildFirmwareObject(firmwareDevices) is { } clkObj)
+        if (mainPlatform.Clock.BuildFirmwareObject(firmwareDevices, mainPlatform.Firmware.AlsoSupport) is { } clkObj)
             return [clkObj];
         return [];
     }
@@ -94,6 +94,10 @@ public interface IClockPlan
     CValue Config { get; }
     SourceRef? Source => null;
     CObjectDecl? BuildFirmwareObject(IReadOnlyList<IDeviceNode> firmwareDevices) => null;
+    CObjectDecl? BuildFirmwareObject(
+        IReadOnlyList<IDeviceNode> firmwareDevices,
+        IReadOnlyList<DriverSupport>? alsoSupport) =>
+        BuildFirmwareObject(firmwareDevices);
     void Validate(ValidationContext ctx, IChip chip);
 }
 

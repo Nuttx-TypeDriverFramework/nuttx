@@ -19,7 +19,7 @@ string nuttxRoot = args.Length > 0 && Directory.Exists(Path.Combine(args[0], "dr
     ? Path.GetFullPath(args[0])
     : Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "nuttx"));
 string repoRoot = Path.GetFullPath(Path.Combine(nuttxRoot, ".."));
-string w25Root = Path.Combine(repoRoot, "modules", "Winbond", "devices", "w25qxx");
+string w25Root = Path.Combine(repoRoot, "modules", "Memory", "devices", "w25qxx");
 string w25Manifest = Path.Combine(w25Root, "module.json");
 string socManifest = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "module.json");
 
@@ -30,8 +30,8 @@ static void Check(bool cond, string msg)
 }
 
 // 1. WP9 Criterion (2): Zero .csproj boilerplate & zero ST./stm32/HAL_ references in W25Qxx package
-Check(!File.Exists(Path.Combine(w25Root, "host", "WinbondW25qxxHost.csproj")),
-    "WinbondW25qxxHost.csproj must be deleted (BoardTreeLoader compiles host/*.cs directly via Roslyn).");
+Check(!Directory.EnumerateFiles(Path.Combine(w25Root, "host"), "*.csproj").Any(),
+    "Memory.w25qxx host/ must contain zero .csproj files (BoardTreeLoader compiles host/*.cs directly via Roslyn).");
 
 Check(!File.Exists(Path.Combine(w25Root, "native", "CMakeLists.txt")),
     "native/CMakeLists.txt must be deleted (unified into 3-line root CMakeLists.txt).");
@@ -54,11 +54,11 @@ foreach (string relPath in new[]
     Check(!content.Contains("HAL_", StringComparison.OrdinalIgnoreCase), $"{relPath} must not reference 'HAL_'");
 }
 
-// Compile Winbond.w25qxx via BoardTreeLoader (Roslyn) without any .csproj and verify zero SoC coupling
+// Compile Memory.w25qxx via BoardTreeLoader (Roslyn) without any .csproj and verify zero SoC coupling
 var w25Asm = BoardTreeLoader.LoadDeviceAssembly(w25Manifest);
 var w25AsmRefs = w25Asm.GetReferencedAssemblies().Select(a => a.Name ?? "").ToArray();
 Check(!w25AsmRefs.Any(n => n.Contains("Stm32", StringComparison.OrdinalIgnoreCase) || n.Contains("Soc", StringComparison.OrdinalIgnoreCase)),
-    $"Winbond.w25qxx Roslyn assembly must not reference any SoC assembly, got [{string.Join(", ", w25AsmRefs)}]");
+    $"Memory.w25qxx Roslyn assembly must not reference any SoC assembly, got [{string.Join(", ", w25AsmRefs)}]");
 
 // 2. WP9 Criterion (3): CS pin conflict detection with exact dual-owner SourceRef reporting (via BoardTreeLoader)
 HardwareProfile LoadW25TestBoard(string boardCs, string? derivedCs = null)
@@ -75,7 +75,7 @@ HardwareProfile LoadW25TestBoard(string boardCs, string? derivedCs = null)
               "kind": "board",
               "depends": [
                 "ST.stm32h7",
-                "Winbond.w25qxx"
+                "Memory.w25qxx"
               ]
             }
             """);
@@ -129,7 +129,7 @@ const string ClockSnippet = """
             using ST.STM32.STM32H7;
             using ST.STM32.STM32H7.Host;
             using ST.STM32.STM32H7.STM32H723;
-            using Winbond.Devices.W25qxx;
+            using Memory.Devices.W25qxx;
 
             public sealed class DuplicateCsPinBoard : BoardDefinition
             {
@@ -187,7 +187,7 @@ const string ClockSnippet = """
             using ST.STM32.STM32H7;
             using ST.STM32.STM32H7.Host;
             using ST.STM32.STM32H7.STM32H723;
-            using Winbond.Devices.W25qxx;
+            using Memory.Devices.W25qxx;
 
             public sealed class CsConflictsWithUartBoard : BoardDefinition
             {
@@ -234,7 +234,7 @@ const string ClockSnippet = """
         using ST.STM32.STM32H7;
         using ST.STM32.STM32H7.Host;
         using ST.STM32.STM32H7.STM32H723;
-        using Winbond.Devices.W25qxx;
+        using Memory.Devices.W25qxx;
 
         public sealed class ValidDualSlaveBoard : BoardDefinition
         {
@@ -303,8 +303,8 @@ const string ClockSnippet = """
 var discovered = BoardProfiles.DiscoverPromptlessDriverSymbols(repoRoot)
     .ToDictionary(x => x.Symbol, x => x.LogicalSource, StringComparer.Ordinal);
 Check(discovered.TryGetValue("W25QXX", out string? w25Src) &&
-      w25Src == "modules/Winbond/devices/w25qxx/CSConfig.cs",
-    $"Expected promptless W25QXX in modules/Winbond/devices/w25qxx/CSConfig.cs, got '{w25Src ?? "<missing>"}'");
+      w25Src == "modules/Memory/devices/w25qxx/CSConfig.cs",
+    $"Expected promptless W25QXX in modules/Memory/devices/w25qxx/CSConfig.cs, got '{w25Src ?? "<missing>"}'");
 
 string baseBaseline = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "configs", "nsh.csconfig");
 
@@ -316,7 +316,7 @@ var multiProfile = LoadW25TestBoard(
     using ST.STM32.STM32H7;
     using ST.STM32.STM32H7.Host;
     using ST.STM32.STM32H7.STM32H723;
-    using Winbond.Devices.W25qxx;
+    using Memory.Devices.W25qxx;
 
     public class ReservedSpiW25qMainBoard : BoardDefinition
     {
@@ -356,7 +356,7 @@ var multiProfile = LoadW25TestBoard(
     using CSConfig.NuttX.Families;
     using ST.STM32.STM32H7;
     using ST.STM32.STM32H7.Host;
-    using Winbond.Devices.W25qxx;
+    using Memory.Devices.W25qxx;
 
     public sealed class DerivedSpiW25qBoardB : DerivedBoard<ReservedSpiW25qMainBoard>
     {

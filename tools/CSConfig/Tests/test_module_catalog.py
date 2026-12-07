@@ -21,8 +21,9 @@ class ModuleCatalogChecks(unittest.TestCase):
         self.board = modules / "ICS/boards/ics-stm32h723zg"
         self.board_h743 = modules / "ICS/boards/ics-stm32h743xi"
         self.soc = modules / "ST/soc/stm32/h7"
-        self.driver = modules / "Winbond/devices/w25qxx"
-        self.phy = modules / "Motorcomm/devices/yt8512h"
+        self.driver = modules / "Memory/devices/w25qxx"
+        self.eeprom = modules / "Memory/devices/at24cxx"
+        self.phy = modules / "Network/devices/yt8512h"
         self.panels_pkg = modules / "Panels"
         self.presets = self.panels_pkg / "presets"
         self.touch = self.panels_pkg / "devices/ft5446u"
@@ -34,6 +35,7 @@ class ModuleCatalogChecks(unittest.TestCase):
             self.board_h743,
             self.soc,
             self.driver,
+            self.eeprom,
             self.phy,
             self.presets,
             self.touch,
@@ -61,12 +63,12 @@ class ModuleCatalogChecks(unittest.TestCase):
         catalog = self.catalog()
         board, modules = catalog.resolve("ics-stm32h723zg:nsh")
         self.assertEqual(board.key, "ICS.stm32h723zg:nsh")
-        self.assertEqual([m.id for m in modules], ["ST.stm32h7", "Winbond.w25qxx", "Motorcomm.yt8512h", "ICS.stm32h723zg"])
+        self.assertEqual([m.id for m in modules], ["ST.stm32h7", "Memory.w25qxx", "Network.yt8512h", "ICS.stm32h723zg"])
         self.assertEqual([m.kind for m in modules], ["soc", "driver", "driver", "board"])
-        self.assertEqual([m.cmake_target for m in modules], ["arch", "Winbond::w25qxx", "Motorcomm::yt8512h", "board"])
+        self.assertEqual([m.cmake_target for m in modules], ["arch", "Memory::w25qxx", "Network::yt8512h", "board"])
         # Driver host directories are resolved by convention with zero .csproj files
-        self.assertFalse((self.driver / "host/WinbondW25qxxHost.csproj").exists())
-        self.assertFalse((self.phy / "host/MotorcommYt8512hHost.csproj").exists())
+        self.assertFalse(any((self.driver / "host").glob("*.csproj")))
+        self.assertFalse(any((self.phy / "host").glob("*.csproj")))
         self.assertEqual(modules[1].paths.host_dir, (self.driver / "host").resolve())
         self.assertEqual(modules[2].paths.host_dir, (self.phy / "host").resolve())
         self.assertEqual(modules[1].paths.native_dir, self.driver.resolve())
@@ -204,11 +206,11 @@ class ModuleCatalogChecks(unittest.TestCase):
         self.assertEqual(h743_board.key, "ICS.stm32h743xi:nsh")
         self.assertEqual(
             [m.id for m in h743_mods],
-            ["ST.stm32h7", "Panels.presets", "Panels.gt9xx", "ICS.stm32h743xi"],
+            ["ST.stm32h7", "Memory.w25qxx", "Memory.at24cxx", "Panels.presets", "Panels.gt9xx", "ICS.stm32h743xi"],
         )
         self.assertEqual(
             [m.cmake_target for m in h743_mods],
-            ["arch", "Panels::presets", "Panels::gt9xx", "board"],
+            ["arch", "Memory::w25qxx", "Memory::at24cxx", "Panels::presets", "Panels::gt9xx", "board"],
         )
 
     def test_rejects_legacy_fields_in_module_json(self):

@@ -121,7 +121,7 @@ Round 2 评审基线（Round 1 全部缺陷已 100% 闭环）：Senior Architect
 - **架构边界守卫**：`nuttx/tools/CSConfig/Tests/check_architecture_boundaries.py` 强制执行：
   - `CSConfig.Hardware` 只能引用 `CSConfig.Config`（`L156–174`；已核实 `CSConfig.Hardware.csproj` 仅含 `ProjectReference ../Config/CSConfig.Config.csproj`）；
   - 对通用目录（`Config`/`AuthorCompiler`/`Hardware`/`Codegen`/`Hosting`/`Cli`/`Wpf`）的**原始源码文本（含注释）**及**编译后 PE/CLR `#Strings`/`#US`/`#Blob`/Resources**执行禁用关键字扫描（`L30–57, L729–758`）：`nuttx`、`os_device_desc`、`kconfig`、`base_defconfig`、`defconfig`、`product.csconfig`、`sidecarindex`、`applicationmenus`、`stm32`、`armv7m`、`uartdevicenode`、`w25q`、`os_uart`、`os_spi`、`os_mtd`、`os_block`、`os_sdmmc`、`os_usb`、`sdmmc`、`apps/`、`CONFIG_`、`AssemblyMetadataAttribute`、`CSConfig.RepoRoot`。
-  - 器件模块（`Winbond`、`Motorcomm`）编译时**零 SoC 程序集引用**（`BoardTreeLoader.cs:455` 仅传 `HostBridgeReferences()`：`Config` + `Hardware` + `NuttX`）。
+  - 器件模块（`Memory`、`Network`）编译时**零 SoC 程序集引用**（`BoardTreeLoader.cs:455` 仅传 `HostBridgeReferences()`：`Config` + `Hardware` + `NuttX`）。
 - **规则 B1–B6 与 Gate 1 / I39**：驱动自动收录、容量仅由 `MainBoard + AlsoSupport + Capacity` 推导、固件指纹零衍生板耦合、别名遵循 Linux DT `aliases` 契约且主板别名必选/可选在编译期冻结。
 
 ### 2.2 预先消灭的 14 个 C# 14 / CLR / 图语义陷阱
@@ -1068,7 +1068,7 @@ public abstract record CanBitRate
   ```
 - **直接删除** `OspiNorProfile`（`Stm32H7OspiFlashNode.cs:8–21`）、`W25qxxNorSpec` 重复记录（`W25qxxNorSpec.cs`），以及 `ics-stm32h723zg/board.cs:404–417` 的 14 行 `ToOspiNorProfile`。
 - 在 `W25qxx` 类上直接暴露静态预设 `public static QuadNorSpec W25Q512JV { get; } = new(...);`（`board.cs` 写 `Profile = W25qxx.W25Q512JV`）。
-- **依赖图证明**：`Winbond.w25qxx` → `CSConfig.NuttX` (`MtdFamily.QuadNorSpec`) ← `ST.stm32h7` (`OspiFlash.Profile`)；**`Winbond` 与 `ST` 之间零直接/传递引用**，完全满足 Gate 3 与 `BoardTreeLoader.cs:455`。
+- **依赖图证明**：`Memory.w25qxx` → `CSConfig.NuttX` (`MtdFamily.QuadNorSpec`) ← `ST.stm32h7` (`OspiFlash.Profile`)；**`Memory` 与 `ST` 之间零直接/传递引用**，完全满足 Gate 3 与 `BoardTreeLoader.cs:455`。
 
 ### 4.12 USB/ETH 极简默认与框架层去客户化（`USER-2`）
 
@@ -1164,8 +1164,8 @@ public abstract record CanBitRate
 **锁定 1:1 文件重命名决议（`DSL-WP3`，使用 `git mv` 保留历史，零悬而未决）**：`BoardTreeLoader` 按 `*.cs` 通配收集，无硬编码节点文件名。15 个 ST H7 节点文件与 2 个片外器件文件全部重命名为与类名 1:1 对应：
 
 - `modules/ST/soc/stm32/h7/host/`: `Stm32H7{Adc,Dma2d,Eth,Fdcan,FmcSdram,Gpio,I2c,Ltdc,OspiFlash,Pwm,Sdmmc,Spi,Tim,Uart,UsbDev}Node.cs` → **`{Adc,Dma2d,Eth,Fdcan,FmcSdram,Gpio,I2c,Ltdc,OspiFlash,Pwm,Sdmmc,Spi,Tim,Uart,UsbDev}.cs`**（`Stm32H7ClockPlanAdapter.cs` 删除并替换为 **`Stm32H7ClockPlan.Host.cs`**；其余辅助文件 `Stm32H7{Chip,Providers,Pll3Solver,I2cTimingSolver,FdcanBitTimingSolver,BaseRoutes,PinSpec}.cs` 与 `IStm32H7ClockConsumer.cs` 保持原名）。
-- `modules/Winbond/devices/w25qxx/host/`: `W25qxxNode.cs` → **`W25qxx.cs`**（删除 `W25qxxNorSpec.cs`）。
-- `modules/Motorcomm/devices/yt8512h/host/`: `Yt8512hNode.cs` → **`Yt8512h.cs`**。
+- `modules/Memory/devices/w25qxx/host/`: `W25qxxNode.cs` → **`W25qxx.cs`**（删除 `W25qxxNorSpec.cs`）。
+- `modules/Network/devices/yt8512h/host/`: `Yt8512hNode.cs` → **`Yt8512h.cs`**。
 
 ### 5.4 4 个 USB 功能节点（`namespace CSConfig.NuttX.Families.Usb`）
 
@@ -1182,8 +1182,8 @@ public abstract record CanBitRate
 
 | # | 新类名（删旧类） | 命名空间 | 接口 | 构造与属性 | 静态成员 |
 |---|---|---|---|---|---|
-| 23 | **`W25qxx`**（删 `W25qxxNode`、`W25qxxNorSpec`） | `Winbond.Devices.W25qxx` | `DeviceNode`, `ISpiDeviceNode`, `IBindableDeviceNode` | `W25qxx(string name)`；`required PinSignal Cs`（`Resources`/`HwConfig` 守卫 `Cs.Pin is null`）；`ISpiBus? Parent = null`（+ `ParentNode => Parent`）；`MaxHz = 20_000_000`, `Mode = SpiMode.Mode0`, `CapacityBytes = 0`；覆写 `GetHashCode()` | `DriverRef`、`Support(uint maxDevices = 1)`、**`W25Q512JV`**（`QuadNorSpec`） |
-| 24 | **`Yt8512h`**（删 `Yt8512hNode`） | `Motorcomm.Devices.Yt8512h` | `DeviceNode`, `IEthPhyNode`, `IBindableDeviceNode` | `Yt8512h(string name)`；`required byte PhyAddress`；`IEthMacNode? Parent = null`（+ `ParentNode => Parent`）；`IGpioNode? ResetPin = null`（`DeclaredReferences` 过滤 `null`）；`AutoNegotiate = true`, `PollIntervalMs = 500`；覆写 `GetHashCode()` | `DriverRef`、`Support(uint maxDevices = 1)`、`Max(devices)` |
+| 23 | **`W25qxx`**（删 `W25qxxNode`、`W25qxxNorSpec`） | `Memory.Devices.W25qxx` | `DeviceNode`, `ISpiDeviceNode`, `IBindableDeviceNode` | `W25qxx(string name)`；`required PinSignal Cs`（`Resources`/`HwConfig` 守卫 `Cs.Pin is null`）；`ISpiBus? Parent = null`（+ `ParentNode => Parent`）；`MaxHz = 20_000_000`, `Mode = SpiMode.Mode0`, `CapacityBytes = 0`；覆写 `GetHashCode()` | `DriverRef`、`Support(uint maxDevices = 1)`、**`W25Q512JV`**（`QuadNorSpec`） |
+| 24 | **`Yt8512h`**（删 `Yt8512hNode`） | `Network.Devices.Yt8512h` | `DeviceNode`, `IEthPhyNode`, `IBindableDeviceNode` | `Yt8512h(string name)`；`required byte PhyAddress`；`IEthMacNode? Parent = null`（+ `ParentNode => Parent`）；`IGpioNode? ResetPin = null`（`DeclaredReferences` 过滤 `null`）；`AutoNegotiate = true`, `PollIntervalMs = 500`；覆写 `GetHashCode()` | `DriverRef`、`Support(uint maxDevices = 1)`、`Max(devices)` |
 
 ---
 
@@ -1370,7 +1370,7 @@ public sealed class Aliases : IReadOnlyList<AliasEntry>
 
 ## 7. 跨厂商与多 ISA 未来验证（Zero ARM / STM32 Assumptions）
 
-以下 **10 行核心声明** 展示假想 **RISC-V（Espressif ESP32-P4）** 单板如何原封不动复用 `CSConfig.Hardware`（`BoardDefinition`、`Io`、`PinSignal`、`IHasChildDevices`、`IBindableDeviceNode`、`Aliases`、`IChosenPolicy`）与芯片无关器件 `Winbond.Devices.W25qxx`：
+以下 **10 行核心声明** 展示假想 **RISC-V（Espressif ESP32-P4）** 单板如何原封不动复用 `CSConfig.Hardware`（`BoardDefinition`、`Io`、`PinSignal`、`IHasChildDevices`、`IBindableDeviceNode`、`Aliases`、`IChosenPolicy`）与芯片无关器件 `Memory.Devices.W25qxx`：
 
 ```csharp
 public sealed class DemoEsp32P4Board : BoardDefinition
@@ -1389,7 +1389,7 @@ public sealed class DemoEsp32P4Board : BoardDefinition
 }
 ```
 
-同理，在 **PowerPC（如 NXP MPC5748G e200z4）** 与 **AArch64 / x86** 上，`Io.Dma(mpc.EDMA.Ch3)` 与 `mpc.PA12.ActiveLow()` 自动推导 `TDma`/`TPin`；而在 **Zephyr / FreeRTOS / 裸机** 宿主上，`Sdmmc` 不含任何 POSIX `VfsPath` 污染，`Chosen.Policies` 可直接挂接各自 OS 的 `IChosenPolicy` 实现，`GpioMode`/`GpioIrq` 亦无 STM32 `PinSpeed` 或 NVIC 优先级污染——`CSConfig.Hardware` 与 `Winbond.Devices.W25qxx` **零行修改**。
+同理，在 **PowerPC（如 NXP MPC5748G e200z4）** 与 **AArch64 / x86** 上，`Io.Dma(mpc.EDMA.Ch3)` 与 `mpc.PA12.ActiveLow()` 自动推导 `TDma`/`TPin`；而在 **Zephyr / FreeRTOS / 裸机** 宿主上，`Sdmmc` 不含任何 POSIX `VfsPath` 污染，`Chosen.Policies` 可直接挂接各自 OS 的 `IChosenPolicy` 实现，`GpioMode`/`GpioIrq` 亦无 STM32 `PinSpeed` 或 NVIC 优先级污染——`CSConfig.Hardware` 与 `Memory.Devices.W25qxx` **零行修改**。
 
 ---
 
@@ -1596,11 +1596,11 @@ public sealed class IcsStm32H743XiBoard : BoardDefinition
 using CSConfig.Hardware;
 using CSConfig.NuttX.Families;
 using CSConfig.NuttX.Families.Usb;
-using Motorcomm.Devices.Yt8512h;
+using Network.Devices.Yt8512h;
 using ST.STM32.STM32H7;
 using ST.STM32.STM32H7.Host;
 using ST.STM32.STM32H7.STM32H723;
-using Winbond.Devices.W25qxx;
+using Memory.Devices.W25qxx;
 
 namespace ICS.Boards;
 
@@ -1830,7 +1830,7 @@ public sealed class IcsStm32H723ZgBoard : BoardDefinition
 ```csharp
 using CSConfig.Hardware;
 using ST.STM32.STM32H7.Host;
-using Winbond.Devices.W25qxx;
+using Memory.Devices.W25qxx;
 using static ICS.Boards.IcsStm32H723ZgBoard;
 
 namespace ICS.Boards;
@@ -1940,7 +1940,7 @@ public sealed class IcsStm32H723ZgBoardB : DerivedBoard<IcsStm32H723ZgBoard>
   - `CSConfig.Hardware`（6 文件 = 改 3 + 增 3）：改 `BoardContracts.cs`（`IChosenPolicy`、`Chosen.Policies`、`BoardDefinition` 快照、`DerivedBoard.Devices`/`Aliases`、`Alias`/`Aliases`）、`DeviceContracts.cs`、`PlatformDtbWriter.cs`（适配 `Aliases` 原始条目遍历 + 重复/null 守卫）；新增 `IoMode.cs`、`PinSignal.cs`、`PlatformGraphBinder.cs`。
   - `CSConfig.NuttX`（25 文件）：`BoardProfiles.cs`（`Bind` + `PlatformCompileContext` + `RemapOnly` + `if (!hasFatalError)` 未识别 `IChosenPolicy` 拒收 + `L247` + `L298–302` + **`L936–980` 删旧重叠分支** + `L1503` 捕获 `fwAliases` + `L1748–1812` 单点 Rule B4 + `L2151` + `L2194` + `L2268`）、`BoardTreeLoader.cs`、`NuttXHardwareLoader.cs`、`Emitters/EmitterHelpers.cs`（`CollectFirmwareAliases` 删旧重叠合并）、`Families/IFamilyPackage.cs`（`PlatformCompileContext` + `CompilePlatformDevices` 新签名）、13 个 `Families/{Adc,AdcStream,Block,Can,Display,Eth,Gfx2d,Gpio,I2c,Mtd,Pwm,Spi,Uart}Family.cs`（含 `PosixVfs`/`BlockVfsBridge` 与每板局部 `boardVfsCtx`、`GpioMode`/`sealed record GpioIrq`、`CanBitRate`、`QuadNorSpec`、`II2cDeviceNode`、`ResetPin`、11 处 `Support(uint)` 统一、`StorageRequest` 键校验与 `(Owner, Req)?`）、7 个 `Families/Usb/{UsbDescriptorModels,UsbCompositeCompiler,UsbDevFamily,UsbSerialFamily,UsbBulkFamily,UsbMscFamily,UsbNetFamily}.cs`（含 `WithCompiledAllocation(IUsbDeviceNode, ...)`、`RecordReplacement`、`PhyKind`、`DefaultEp0BufBytes = 256` 及去客户化默认值）。
   - `modules/ST/soc/stm32/h7/`（19 文件，删 `Stm32H7ClockPlanAdapter.cs`）：`devicetree/STM32H7/Stm32H7ClockPlan.cs`（加 `partial`）、`host/Stm32H7ClockPlan.Host.cs`（替换 `Adapter`，强制 `uart.EffectiveKernelSource`）、`host/Stm32H7Chip.cs`、`host/IStm32H7ClockConsumer.cs`、15 个 `git mv` 重命名后的 `host/{Adc,Dma2d,Eth,Fdcan,FmcSdram,Gpio,I2c,Ltdc,OspiFlash,Pwm,Sdmmc,Spi,Tim,Uart,UsbDev}.cs`（18 个具体 `sealed record`）。
-  - 片外器件（2 文件，删 `W25qxxNorSpec.cs`）：`modules/Winbond/devices/w25qxx/host/W25qxx.cs`（`git mv` 自 `W25qxxNode.cs`）、`modules/Motorcomm/devices/yt8512h/host/Yt8512h.cs`（`git mv` 自 `Yt8512hNode.cs`）。
+  - 片外器件（2 文件，删 `W25qxxNorSpec.cs`）：`modules/Memory/devices/w25qxx/host/W25qxx.cs`（`git mv` 自 `W25qxxNode.cs`）、`modules/Network/devices/yt8512h/host/Yt8512h.cs`（`git mv` 自 `Yt8512hNode.cs`）。
   - 真实单板（3 文件）：`ics-stm32h743xi/devicetree/board.cs`、`ics-stm32h723zg/devicetree/board.cs`、`ics-stm32h723zg/devicetree/derived/board_b.cs`。
 - **测试套件（24 个 C# 测试文件 + 1 个 Python 集成测试）**：
   - `nuttx/tools/CSConfig/Tests/`（共 24 个顶层 `*.cs` 中 **23** 个需改动，仅 `UserConfigChecks.cs` 0 改动）：

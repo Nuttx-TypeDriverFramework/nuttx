@@ -8,7 +8,7 @@
 
 ## 1. 现状诊断（带源码证据）
 
-对工作区全部 6 个仓库（`nuttx`、`apps`、`modules/ST`、`modules/ICS`、`modules/Winbond`、`modules/Motorcomm`）以及 `ProjectInit/`、`ModuleSdk/`、`CSConfig/`、`CMakeLists.txt` 的全量审计表明，包发现、模块元数据、目录布局与配置基线存在 **5 处严重架构坏味道**。
+对工作区全部模块仓库（`nuttx`、`apps`、`modules/ST`、`modules/ICS`、`modules/Memory`、`modules/Network`、`modules/Panels`）以及 `ProjectInit/`、`ModuleSdk/`、`CSConfig/`、`CMakeLists.txt` 的全量审计表明，包发现、模块元数据、目录布局与配置基线存在 **5 处严重架构坏味道**。
 
 ### 1.1 坏味道一：双轨配置格式——745 行 Kconfig 文本 `defconfig` 与臃肿的 v4 JSON `product.csconfig` 割裂
 
@@ -120,7 +120,7 @@
 }
 ```
 
-其余 5 个仓同理：`ST`（`"modules": ["soc/stm32/h7"]`）、`Winbond`（`"modules": ["devices/w25qxx"]`）、`Motorcomm`（`"modules": ["devices/yt8512h"]`）、`NuttX-ICS`（`kind: "kernel"`）、`NuttX-Apps`（`kind: "apps"`），全部删除 `formatVersion`。
+其余 5 个仓同理：`ST`（`"modules": ["soc/stm32/h7"]`）、`Memory`（`"modules": ["devices/at24cxx", "devices/w25qxx"]`）、`Network`（`"modules": ["devices/yt8512h"]`）、`NuttX-ICS`（`kind: "kernel"`）、`NuttX-Apps`（`kind: "apps"`），全部删除 `formatVersion`。
 
 ---
 
@@ -131,12 +131,12 @@
 | 现行字段 | 处置 | 新规范与默认约定 |
 |---|---|---|
 | `formatVersion` | **直接删除** | 零向后兼容；解析器靠必填键集与严格键白名单直接校验 |
-| `target` | **删除 → `id`** | 单一发布者规范 ID（如 `"ST.stm32h7"`）；`driver`/`service` 的 CMake 库目标自动推导为 `<Vendor>::<Name>`（如 `Winbond::w25qxx`） |
+| `target` | **删除 → `id`** | 单一发布者规范 ID（如 `"ST.stm32h7"`）；`driver`/`service` 的 CMake 库目标自动推导为 `<Package>::<Name>`（如 `Memory::w25qxx`） |
 | `kind` | **保留（小写枚举）** | `"soc" \| "board" \| "driver" \| "service"` |
 | `version` | **直接删除** | 1 仓 = 1 包 = 1 版本，直接继承自所属 `csconfig-package.json` 的 `version`（仅脱包单测时可由测试夹具传入） |
 | `sdkAbi` | **直接删除** | 同 ELF 源码编译，零伪版本握手 |
 | `nativeTarget` | **直接删除** | `soc`→`arch`、`board`→`board`、`driver`/`service`→自动推导 `<Vendor>::<Name>` |
-| `depends` | **极简重构（空时省略）** | 字符串数组 `["ST.stm32h7", "Winbond.w25qxx", "Motorcomm.yt8512h"]`（支持可选最低版本后缀 `"ST.stm32h7 >=1.0.0"`；精确包版本锁定归 `csconfig-project.json`） |
+| `depends` | **极简重构（空时省略）** | 字符串数组 `["ST.stm32h7", "Memory.w25qxx", "Network.yt8512h"]`（支持可选最低版本后缀 `"ST.stm32h7 >=1.0.0"`；精确包版本锁定归 `csconfig-project.json`） |
 | `sourceDir` | **合并为可选 `nativeDir`** | 默认约定：`soc`→`"native/chip"`、`driver`/`service`→模块根 `"."`（单一 3 行 `CMakeLists.txt`）、`board`→可选根 `CMakeLists.txt`（无自定义 `.c` 时零 `CMakeLists.txt`） |
 | `socSourceRoot` | **直接删除** | 与 `nativeDir` 100% 重复 |
 | `socIncludeRoot` | **合并为可选 `includeDir`** | 默认约定：所有类型存在 `"native/include"` 即自动生效；`nuttx_module_native.cmake` 直接消费解析后的 `includeDir` |
@@ -159,10 +159,10 @@
 }
 ```
 
-**2. DRIVER（`modules/Winbond/devices/w25qxx/module.json`、`Motorcomm/devices/yt8512h/module.json`，4 行）**：
+**2. DRIVER（`modules/Memory/devices/w25qxx/module.json`、`modules/Network/devices/yt8512h/module.json`，4 行）**：
 ```json
 {
-  "id": "Winbond.w25qxx",
+  "id": "Memory.w25qxx",
   "kind": "driver"
 }
 ```
@@ -174,8 +174,8 @@
   "kind": "board",
   "depends": [
     "ST.stm32h7",
-    "Winbond.w25qxx",
-    "Motorcomm.yt8512h"
+    "Memory.w25qxx",
+    "Network.yt8512h"
   ]
 }
 ```
@@ -197,7 +197,7 @@
 | `native/chip/CMakeLists.txt` + `stm32h723/CMakeLists.txt` | **清理**：删除末行 `Stm32H7::Native ALIAS`、删除重复 `NUTTX_HARDWARE_CMSIS_PART_DEFINE`（已由 `nuttx_module_native.cmake` 统一注入）、收敛 `stm32h723/CMakeLists.txt` 中三重复合条件为单一权威判定 | 芯片原生 C 源码构建入口 |
 | `native/include/**`、`hal/**` | `native/include/**`、`hal/**` | 芯片公开头与原厂 HAL/CMSIS 库 |
 
-#### B. `DRIVER` 模块：`modules/Winbond/devices/w25qxx/`（`Motorcomm/devices/yt8512h/` 同构）
+#### B. `DRIVER` 模块：`modules/Memory/devices/w25qxx/`（`modules/Network/devices/yt8512h/` 同构）
 
 | Before | After | 处置与不可替代职责 |
 |---|---|---|
@@ -207,7 +207,7 @@
 | `module.json`（11 行 9 字段） | `module.json`（4 行 2 字段） | 唯一规范身份声明 |
 | `CSConfig.cs`、`host/*.cs`、`native/{*.c, include/**}` | 原样保留 | 驱动配置、芯片无关节点、C 驱动与公开头 |
 
-瘦身后 `modules/Winbond/devices/w25qxx/CMakeLists.txt` 全文仅 **3 行**：
+瘦身后 `modules/Memory/devices/w25qxx/CMakeLists.txt` 全文仅 **3 行**：
 ```cmake
 if(CONFIG_W25QXX)
   nuttx_add_driver(SOURCES native/w25qxx.c)
@@ -286,9 +286,9 @@ endif()
     "apps": { "id": "NuttX-Apps", "version": "1.0.0" },
     "packages": {
       "ICS": "1.0.0",
-      "Motorcomm": "1.0.0",
-      "ST": "1.0.0",
-      "Winbond": "1.0.0"
+      "Memory": "1.0.0",
+      "Network": "1.0.0",
+      "ST": "1.0.0"
     },
     "board": { "id": "ICS.stm32h723zg", "profile": "nsh" }
   },
@@ -329,9 +329,9 @@ endif()
   "apps": { "id": "NuttX-Apps", "version": "1.0.0" },
   "packages": {
     "ICS": "1.0.0",
-    "Motorcomm": "1.0.0",
-    "ST": "1.0.0",
-    "Winbond": "1.0.0"
+    "Memory": "1.0.0",
+    "Network": "1.0.0",
+    "ST": "1.0.0"
   },
   "board": { "id": "ICS.stm32h723zg", "profile": "nsh" }
 }
@@ -349,7 +349,7 @@ endif()
 
 #### 4.1.1 规范模块 `id`（已锁定方案 1A）
 
-采用点命名空间 `<PackageId>.<lowercase-slug>`（板模块去重厂商前缀）：`ST.stm32h7`、`Winbond.w25qxx`、`Motorcomm.yt8512h`、`ICS.stm32h723zg`、`ICS.stm32h743xi`。首个 `.` 替换为 `::` 即可无损推导 CMake 目标名（`Winbond::w25qxx`），且与文件系统 `/`、NuttX `BASE_DEFCONFIG` 零冲突。
+采用点命名空间 `<PackageId>.<lowercase-slug>`（板模块去重厂商前缀）：`ST.stm32h7`、`Memory.w25qxx`、`Network.yt8512h`、`ICS.stm32h723zg`、`ICS.stm32h743xi`。首个 `.` 替换为 `::` 即可无损推导 CMake 目标名（`Memory::w25qxx`），且与文件系统 `/`、NuttX `BASE_DEFCONFIG` 零冲突。
 
 #### 4.1.2 板身份双概念正交契约（零冲突全链路映射）
 
@@ -473,8 +473,8 @@ flowchart TB
 | **`apps/`** | — | `csconfig-package.json`（删除 `formatVersion`） | — |
 | **`modules/ST/`** | `soc/stm32/h7/CMakeLists.txt`、`soc/stm32/h7/cmake/`（2 文件）、子目录 `.gitignore`、`native/chip/CMakeLists.txt` 末行 ALIAS 与重复 `NUTTX_HARDWARE_CMSIS_PART_DEFINE` | `csconfig-package.json`（纯目录数组）；`soc/stm32/h7/module.json`（4 行）；`native/chip/stm32h723/CMakeLists.txt`（统一单条件） | — |
 | **`modules/ICS/`** | 两个板的 `configs/nsh/defconfig`、`package/`（6 文件）、`toolchains/`（2 文件）、`native/board/`（2 文件）、根 `CMakeLists.txt`（2 文件）、子目录 `.gitignore`；`ics-stm32h723zg/devicetree/board.cs` 中 `Firmware.Baseline` | `csconfig-package.json`（纯目录数组，删 `requires`）；两个板的 `module.json`（9 行） | `boards/ics-stm32h723zg/configs/nsh.csconfig`、`boards/ics-stm32h743xi/configs/nsh.csconfig`（原生 JSON `baseline`） |
-| **`modules/Winbond/`** | `devices/w25qxx/cmake/`（2 文件）、`devices/w25qxx/host/WinbondW25qxxHost.csproj`、`devices/w25qxx/native/CMakeLists.txt`、子目录 `.gitignore` | `csconfig-package.json`；`devices/w25qxx/module.json`（4 行）；根 `devices/w25qxx/CMakeLists.txt`（缩减为 3 行 `nuttx_add_driver()`） | — |
-| **`modules/Motorcomm/`** | `devices/yt8512h/cmake/`（2 文件）、`devices/yt8512h/host/MotorcommYt8512hHost.csproj`、`devices/yt8512h/native/CMakeLists.txt`、子目录 `.gitignore` | `csconfig-package.json`；`devices/yt8512h/module.json`（4 行）；根 `devices/yt8512h/CMakeLists.txt`（缩减为 3 行 `nuttx_add_driver()`） | — |
+| **`modules/Memory/`** | `devices/w25qxx/cmake/`（2 文件）、`devices/w25qxx/host/*.csproj`、`devices/w25qxx/native/CMakeLists.txt`、子目录 `.gitignore` | `csconfig-package.json`；`devices/w25qxx/module.json`（4 行）；根 `devices/w25qxx/CMakeLists.txt`（缩减为 3 行 `nuttx_add_driver()`） | — |
+| **`modules/Network/`** | `devices/yt8512h/cmake/`（2 文件）、`devices/yt8512h/host/*.csproj`、`devices/yt8512h/native/CMakeLists.txt`、子目录 `.gitignore` | `csconfig-package.json`；`devices/yt8512h/module.json`（4 行）；根 `devices/yt8512h/CMakeLists.txt`（缩减为 3 行 `nuttx_add_driver()`） | — |
 
 **总净瘦身**：直接删除 **36+ 个冗余文件**（15 个 CMake 打包样板 + 7 个 `ModuleSdk` 脚手架 + 2 个 `toolchains/arm-gnu.cmake` + 2 个板根空壳 `CMakeLists.txt` + 2 个 `native/board/CMakeLists.txt` + 2 个驱动 `native/CMakeLists.txt` + 2 个失效 `.csproj` + 2 个 745 行 `defconfig` + 重复子目录 `.gitignore`），消除 **10 次 configure 冗余子进程**，彻底清零客户工程中的内联 SQLite 泄漏。
 
@@ -513,9 +513,9 @@ flowchart TB
 
 以下 3 项核心决策及 Ruthless Purity 升级已由用户正式拍板锁定，各实施批次严格遵照执行：
 
-1. **决策 1（LOCKED — 方案 1A）**：规范模块 `id` 采用点命名空间 `<PackageId>.<lowercase-slug>` 且板模块去重厂商前缀（`ST.stm32h7`、`Winbond.w25qxx`、`Motorcomm.yt8512h`、`ICS.stm32h723zg`、`ICS.stm32h743xi`）；`BoardDefinition.Name` / DTB `board` / `CONFIG_BASE_DEFCONFIG` 保持 `"ics-stm32h723zg"`（见 §4.1.2 映射表）。
+1. **决策 1（LOCKED — 方案 1A）**：规范模块 `id` 采用点命名空间 `<PackageId>.<lowercase-slug>` 且板模块去重厂商前缀（`ST.stm32h7`、`Memory.w25qxx`、`Network.yt8512h`、`ICS.stm32h723zg`、`ICS.stm32h743xi`）；`BoardDefinition.Name` / DTB `board` / `CONFIG_BASE_DEFCONFIG` 保持 `"ics-stm32h723zg"`（见 §4.1.2 映射表）。
 2. **决策 2（LOCKED — 方案 2A）**：板级默认基线采用扁平路径 `configs/<profile>.csconfig`（如 `configs/nsh.csconfig`），文件名即 profile，零冗余子目录。
-3. **决策 3（LOCKED — 方案 3A）**：`module.json` 中 `depends` 采用极简字符串数组（`["ST.stm32h7", "Winbond.w25qxx", "Motorcomm.yt8512h"]`，支持可选 `"<id> >=<ver>"` 后缀）。
+3. **决策 3（LOCKED — 方案 3A）**：`module.json` 中 `depends` 采用极简字符串数组（`["ST.stm32h7", "Memory.w25qxx", "Network.yt8512h"]`，支持可选 `"<id> >=<ver>"` 后缀）。
 4. **Ruthless Purity 锁定升级（LOCKED — 全部 6 项）**：
    - `.csconfig` 全面使用原生 JSON 值类型（`true`/`false`/`int`/`hex`/`string`），零 `"y"`/`"n"`/`"4096"`；
    - 常规 bool 选项组直入 `"values"`，零 CLR 反射名、零 `\u002B`、零 `members` 转储；

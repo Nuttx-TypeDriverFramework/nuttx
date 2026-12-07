@@ -361,7 +361,7 @@ public interface IDeviceNode
 - **原生 JSON `.csconfig` 配置统一**：自研板级默认基线统一使用扁平路径 `configs/<profile>.csconfig`（如 `configs/nsh.csconfig`，`kind: "baseline"`），用户产品覆盖文件为 `build/product.csconfig`（`kind: "product"`，其 `project` 对象与 `csconfig-project.json` 100% 同构）；二者均采用原生 JSON 值类型（`true`/`false`/整数/字符串，无 Kconfig `"y"`/`"n"` 字符串，无内嵌全量求值快照），完整诊断快照分离至临时构建产物 `build/config-snapshot.json`。宿主 OS 符号与硬件锁定符号禁止写入板级基线；`APPS_DIR` 已由 `product-scope.json` 在 `convert.py --sync-upstream` 源头剔除。
 - **包清单与模块元数据统一**：
   - `csconfig-package.json` 为纯目录索引（`id`、`kind`、`version`、可选 `displayName`、`modules` 相对目录路径数组），模块版本直接继承所属包版本；
-  - `module.json` 极简自包含：规范发布者命名空间 `id`（`<PackageId>.<slug>`，如 `ST.stm32h7`、`Winbond.w25qxx`、`ICS.stm32h723zg`）、`kind`（`soc`/`board`/`driver`/`service`）与字符串数组 `depends`；路径遵循零配置目录约定（`host/` 由 `BoardTreeLoader` 直接 Roslyn 编译，片外驱动根部仅 3 行 `CMakeLists.txt` 调用 `nuttx_add_driver()`，纯声明式板包 0 `CMakeLists.txt` 并默认复用上游架构工具链）；
+  - `module.json` 极简自包含：规范发布者命名空间 `id`（`<PackageId>.<slug>`，如 `ST.stm32h7`、`Memory.w25qxx`、`ICS.stm32h723zg`）、`kind`（`soc`/`board`/`driver`/`service`）与字符串数组 `depends`；路径遵循零配置目录约定（`host/` 由 `BoardTreeLoader` 直接 Roslyn 编译，片外驱动根部仅 3 行 `CMakeLists.txt` 调用 `nuttx_add_driver()`，纯声明式板包 0 `CMakeLists.txt` 并默认复用上游架构工具链）；
   - 便携工程与 Monorepo 共用 `project.py resolve` → `csconfig-inputs.json` 与 `nuttx/cmake/nuttx_module_sdk.cmake`（`nuttx_add_firmware()` / `csconfig_project()`），无手写 CMake 打包样板。
 - **完整保留**现有的 `if (Symbols.X.Value)` 编写语法、`AuthorCompiler/BranchBinder.cs` 编译转换机制以及全仓已有的 `CSConfig.cs` 文件，禁止在配置语法上推倒重来。
 - **只保留一种工作区格式**，删除双轨格式和“重定位校验”分支。
@@ -380,7 +380,7 @@ cmake --build build -t config-header                     # 导出 config.h / .co
 cmake --build build                                      # 同步生成物并编译固件（含内嵌默认 DTB）
 
 # 2. 独立便携工程（跨机器/树外目录，零 SQLite 泄漏）
-python -B nuttx/tools/CSConfig/ProjectInit/project.py register nuttx apps modules/ST modules/Winbond modules/Motorcomm modules/ICS
+python -B nuttx/tools/CSConfig/ProjectInit/project.py register nuttx apps modules/ST modules/Memory modules/Network modules/ICS
 python -B nuttx/tools/CSConfig/ProjectInit/project.py init <product-dir> --kernel NuttX-ICS@1.0.0 --apps NuttX-Apps@1.0.0 --board ICS.stm32h723zg --config nsh
 cmake -S <product-dir> -B <product-dir>/build -G Ninja
 cmake --build <product-dir>/build                        # 直接编译完整固件（也支持 menuconfig / dtb / config-header）

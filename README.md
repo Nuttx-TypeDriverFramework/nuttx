@@ -201,10 +201,12 @@ workspace/
 ├── CMakeLists.txt           # 顶层产品构建入口
 ├── nuttx/                   # [本仓库] 纯净上游 Apache NuttX 内核 + 强类型驱动框架 + CSConfig 统一工具链
 ├── apps/                    # 用户态应用与 NSH 命令行
-└── modules/                 # 独立的树外厂商包仓库（可放在本机任意目录，甚至跨盘符注册）
-    ├── ST/                  # 芯片包：三层芯片模型（Series → Line → Package）+ STM32H7 驱动
-    ├── Winbond/             # 芯片无关片外器件包：W25Qxx NOR Flash（零 MCU 依赖，挂任意芯片总线）
-    └── ICS/                 # 板包：board.cs + derived/*.cs + defconfig（标准板零手写 .c 胶水）
+└── modules/                 # 独立的树外模块包仓库（可放在本机任意目录，甚至跨盘符注册）
+    ├── ST/                  # 芯片包（厂商域）：三层芯片模型（Series → Line → Package）+ STM32H7 驱动
+    ├── ICS/                 # 板包（厂商域）：board.cs + derived/*.cs + csconfig（标准板零手写 .c 胶水）
+    ├── Memory/              # 片外器件包（功能域）：24Cxx I2C EEPROM、W25Qxx NOR Flash（零 MCU 依赖，挂任意芯片总线）
+    ├── Network/             # 片外器件包（功能域）：YT8512H RMII 以太网 PHY 与外置网络器件
+    └── Panels/              # 片外器件包（功能域）：RGB 屏预设与 GT9xx / FT5446U 电容触摸驱动
 ```
 
 ```mermaid

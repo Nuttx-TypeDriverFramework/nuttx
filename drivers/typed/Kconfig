@@ -31,6 +31,9 @@ source "drivers/typed/input/Kconfig"
 source "drivers/typed/rtc/Kconfig"
 source "drivers/typed/wdt/Kconfig"
 source "drivers/typed/crc/Kconfig"
+source "drivers/typed/rng/Kconfig"
+source "drivers/typed/dac/Kconfig"
+source "drivers/typed/timer/Kconfig"
 source "drivers/typed/console/Kconfig"
 
 endif # TYPED_DRIVER_FRAMEWORK

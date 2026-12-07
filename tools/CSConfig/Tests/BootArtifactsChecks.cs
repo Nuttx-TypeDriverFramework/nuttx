@@ -78,8 +78,8 @@ try
             aliasProps.GetProperty("sdcard").GetProperty("value").GetString() != "sd0")
             throw new Exception("FdtDecoder did not decode aliases (debug, modbus, sdcard).");
         var devicesNode = rootNode.GetProperty("nodes").GetProperty("devices");
-        if (devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() != 38)
-            throw new Exception("FdtDecoder did not decode 38 device nodes (sdram0, ospi0, gfx0, crc0, iwdg0, wwdg0, rtc0, uart0, uart1, sd0, 4-in-1 USB, 7 GPIO lines, i2c3, tim3+pwm0/1, tim4+pwm2, adc3+3ch, tim6+adc1_wave, can0/1, eth0+phy0).");
+        if (devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() != 43)
+            throw new Exception("FdtDecoder did not decode 43 device nodes (sdram0, ospi0, gfx0, crc0, rng0, iwdg0, wwdg0, rtc0, uart0, uart1, sd0, 4-in-1 USB, 7 GPIO lines, i2c3, tim3+pwm0/1, tim4+pwm2, adc3+3ch, tim6+adc1_wave, tim7+dac0, timer0, cap0, can0/1, eth0+phy0).");
         var sdram0 = devicesNode.GetProperty("nodes").GetProperty("sdram0");
         var sdram0HwProps = sdram0.GetProperty("nodes").GetProperty("hw-config").GetProperty("properties");
         if (sdram0.GetProperty("properties").GetProperty("compatible").GetProperty("value").GetString() != "st,stm32h7-fmc-sdram" ||
@@ -197,16 +197,19 @@ try
         "static stm32h7_spi_priv_storage g_os_drv_priv_stm32h7_spi_driver[1u];",
         "static stm32h7_i2c_priv_storage g_os_drv_priv_stm32h7_i2c_driver[1u];",
         "static stm32h7_gpio_priv_storage g_os_drv_priv_stm32h7_gpio_driver[7u];",
-        "static stm32h7_tim_priv_storage g_os_drv_priv_stm32h7_tim_driver[3u];",
+        "static stm32h7_tim_priv_storage g_os_drv_priv_stm32h7_tim_driver[4u];",
         "static stm32h7_pwm_priv_storage g_os_drv_priv_stm32h7_pwm_driver[3u];",
         "static stm32h7_adc_priv_storage g_os_drv_priv_stm32h7_adc_driver[1u];",
         "static stm32h7_adc_ch_priv_storage g_os_drv_priv_stm32h7_adc_ch_driver[3u];",
         "static stm32h7_adc_stream_priv_storage g_os_drv_priv_stm32h7_adc_stream_driver[1u];",
+        "static stm32h7_dac_priv_storage g_os_drv_priv_stm32h7_dac_driver[1u];",
+        "static stm32h7_timer_priv_storage g_os_drv_priv_stm32h7_timer_driver[2u];",
         "static stm32h7_fdcan_priv_storage g_os_drv_priv_stm32h7_fdcan_driver[2u];",
         "static stm32h7_sdmmc_priv_storage g_os_drv_priv_stm32h7_sdmmc_driver[1u];",
         "static stm32h7_eth_priv_storage g_os_drv_priv_stm32h7_eth_driver[1u];",
         "static stm32h7_ospi_flash_priv_storage g_os_drv_priv_stm32h7_ospi_flash_driver[1u];",
         "static stm32h7_crc_priv_storage g_os_drv_priv_stm32h7_crc_driver[1u];",
+        "static stm32h7_rng_priv_storage g_os_drv_priv_stm32h7_rng_driver[1u];",
         "static stm32h7_iwdg_priv_storage g_os_drv_priv_stm32h7_iwdg_driver[1u];",
         "static stm32h7_wwdg_priv_storage g_os_drv_priv_stm32h7_wwdg_driver[1u];",
         "static stm32h7_rtc_priv_storage g_os_drv_priv_stm32h7_rtc_driver[1u];",
@@ -439,15 +442,15 @@ try
             uint realResPool = ExtractBracketUInt(typedFwMainCheck, "static os_resource g_os_resource_pool[");
             uint realArena = ExtractBracketUInt(typedFwMainCheck, "static uint8_t g_os_config_arena[");
             byte[] derivedBDtbBytes = File.ReadAllBytes(Path.Combine(boot, "ics-stm32h723zg-b.dtb"));
-            Console.WriteLine($"[INFO] 38-device ics-stm32h723zg: board.dtb={mainDtbBytes.Length} B, board_b.dtb={derivedBDtbBytes.Length} B, g_os_resource_pool={realResPool}, g_os_config_arena={realArena} B.");
-            if (mainDtbBytes.Length != 33_008)
-                throw new Exception($"Expected emitter v3 4B-aligned standard FDT board.dtb == 33008 B, got {mainDtbBytes.Length} B.");
+            Console.WriteLine($"[INFO] 43-device ics-stm32h723zg: board.dtb={mainDtbBytes.Length} B, board_b.dtb={derivedBDtbBytes.Length} B, g_os_resource_pool={realResPool}, g_os_config_arena={realArena} B.");
+            if (mainDtbBytes.Length != 37_112)
+                throw new Exception($"Expected emitter v3 4B-aligned standard FDT board.dtb == 37112 B, got {mainDtbBytes.Length} B.");
             if (derivedBDtbBytes.Length != 8_044)
                 throw new Exception($"Expected Wave C slimmed standard FDT ics-stm32h723zg-b.dtb == 8044 B (was 12906 B), got {derivedBDtbBytes.Length} B.");
-            if (realResPool > 86u)
-                throw new Exception($"Expected slimmed 38-device ics-stm32h723zg g_os_resource_pool <= 86, got {realResPool}.");
-            if (realArena > 12_600u)
-                throw new Exception($"Expected exact-sized Wave C 38-device ics-stm32h723zg g_os_config_arena <= 12600 B, got {realArena} B.");
+            if (realResPool > 96u)
+                throw new Exception($"Expected slimmed 43-device ics-stm32h723zg g_os_resource_pool <= 96, got {realResPool}.");
+            if (realArena > 13_500u)
+                throw new Exception($"Expected exact-sized Wave C 43-device ics-stm32h723zg g_os_config_arena <= 13500 B, got {realArena} B.");
 
             // Wave B / I39: Real 33-device main board without DerivedBoards MUST emit identical fingerprint & g_os_config_arena.
             var realMainOnlyProfile = HardwareProfile.From(profile.MainBoard, mainSourceFile: "devicetree/board.cs");
@@ -665,10 +668,10 @@ try
         byte[] h743Dtb = File.ReadAllBytes(Path.Combine(h743Dir, "generated", "typed", "board.dtb"));
         byte[] h723Dtb = File.ReadAllBytes(Path.Combine(boot, "board.dtb"));
         byte[] h723DerivedDtb = File.ReadAllBytes(Path.Combine(boot, "ics-stm32h723zg-b.dtb"));
-        if (h743Dtb.Length != 23_592 || h743Dtb.Length % 4 != 0)
-            throw new Exception($"Expected H743 board.dtb == 23592 B (%4==0), got {h743Dtb.Length} B.");
-        if (h723Dtb.Length != 33_008 || h723Dtb.Length % 4 != 0)
-            throw new Exception($"Expected H723 board.dtb == 33008 B (%4==0), got {h723Dtb.Length} B.");
+        if (h743Dtb.Length != 30_636 || h743Dtb.Length % 4 != 0)
+            throw new Exception($"Expected H743 board.dtb == 30636 B (%4==0), got {h743Dtb.Length} B.");
+        if (h723Dtb.Length != 37_112 || h723Dtb.Length % 4 != 0)
+            throw new Exception($"Expected H723 board.dtb == 37112 B (%4==0), got {h723Dtb.Length} B.");
         if (h723DerivedDtb.Length != 8_044 || h723DerivedDtb.Length % 4 != 0)
             throw new Exception($"Expected H723-B DTB == 8044 B (%4==0), got {h723DerivedDtb.Length} B.");
 
@@ -733,9 +736,22 @@ try
 
         string h743FwText = File.ReadAllText(Path.Combine(h743Gen, "typed_firmware.c"));
         if (h743FwText.Contains("I2C3_BASE", StringComparison.Ordinal) ||
-            h743FwText.Contains("SDMMC2_BASE", StringComparison.Ordinal) ||
             h743FwText.Contains("USB1_OTG_HS_PERIPH_BASE", StringComparison.Ordinal))
             throw new Exception("H743 typed_firmware.c must not leak bogus ConfigSchema prototype constants.");
+        if (!h743FwText.Contains("SDMMC2_BASE", StringComparison.Ordinal))
+            throw new Exception("H743 typed_firmware.c missing SDMMC2_BASE for onboard sdnand0.");
+        foreach (string h743Expected in new[]
+        {
+            "static os_mtd_dev g_os_mtd_devs[3u];",
+            "static os_rng_dev g_os_rng_devs[1u];",
+            "static stm32h7_rng_priv_storage g_os_drv_priv_stm32h7_rng_driver[1u];",
+            "static stm32h7_internal_flash_priv_storage g_os_drv_priv_stm32h7_internal_flash_driver[1u];",
+            "static at24cxx_priv_storage g_os_drv_priv_at24cxx_driver[1u];",
+        })
+        {
+            if (!h743FwText.Contains(h743Expected, StringComparison.Ordinal))
+                throw new Exception($"H743 typed_firmware.c missing expected Batch 3A pool: {h743Expected}");
+        }
 
         // !hasFlash RAM-only firmware_layout.ld test + OnChipHeapSpecEmitter '+' escaping test
         var ramOnlyProfile = HardwareProfile.From(new RamOnlyPlusWindowBoard());

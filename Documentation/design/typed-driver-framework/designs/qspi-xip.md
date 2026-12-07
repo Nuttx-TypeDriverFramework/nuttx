@@ -53,7 +53,7 @@
 | H743 引脚 AF 表 | `H743PinAfData.cs:148-174` | 全部 25 条 `QUADSPI_*` 引脚复用映射已完整录入 |
 
 > **跨板与跨系列正交性（Gate 1 / Gate 2 / Gate 3）**：
-> - `Winbond.w25qxx` 新增 `W25qxx.W25Q256JV`（`QuadNorSpec`），**零 `ST.`/`stm32`/`HAL_` 引用**；
+> - `Memory.w25qxx` 新增 `W25qxx.W25Q256JV`（`QuadNorSpec`），**零 `ST.`/`stm32`/`HAL_` 引用**；
 > - `QspiFlash` 驱动仅由 `H743HalRoutes.Table.Quadspi` + `LineProfile.HasQuadspi = true` 激活，**`STM32H723` / `ics-stm32h723zg` 与 `ics-stm32h723zg-b` 保持 0 字节变更**；
 > - 上层应用统一经 `<nuttx/typed/mtd.h>` + `OS_ALIAS_STORAGE`（或 `/dev/typed/storage`）访问，无需感知底层是 SPI `W25Qxx`、H723 `OCTOSPI1` 还是 H743 `QUADSPI` Dual-Flash。
 
@@ -325,7 +325,7 @@ bool stm32h7_qspi_plan_write_page(bool is_dual,
 
 ### 5.1 Winbond 器件包（芯片无关）：`W25qxx.W25Q256JV`
 
-在 `modules/Winbond/devices/w25qxx/host/W25qxx.cs` 新增 1 个芯片无关常量（与既有 `W25Q512JV` 并列，0 行 ST 耦合）：
+在 `modules/Memory/devices/w25qxx/host/W25qxx.cs` 新增 1 个芯片无关常量（与既有 `W25Q512JV` 并列，0 行 ST 耦合）：
 
 ```csharp
 /// <summary>
@@ -506,7 +506,7 @@ new QspiFlash("qspi0", H743.QUADSPI)
 Alias.Optional("storage", "qspi0"),
 ```
 
-同步在 `modules/ICS/boards/ics-stm32h743xi/module.json` 增加 `"Winbond.w25qxx"` 依赖（与 `ics-stm32h723zg/module.json` 对齐）。`ics-stm32h723zg` **零改动、零出现 `QspiFlash`**。
+同步在 `modules/ICS/boards/ics-stm32h743xi/module.json` 增加 `"Memory.w25qxx"` 依赖（与 `ics-stm32h723zg/module.json` 对齐）。`ics-stm32h723zg` **零改动、零出现 `QspiFlash`**。
 
 ---
 
@@ -546,7 +546,7 @@ Alias.Optional("storage", "qspi0"),
 
 | 工作包 | 职责与严格文件范围 | 前置依赖 | 验收硬门禁 |
 | --- | --- | --- | --- |
-| **`QSPI-WP1`** | **Winbond 颗粒 + STM32H7 Host 模型与 `QspiFlash` 节点**<br/>• `modules/Winbond/devices/w25qxx/host/W25qxx.cs`（+`W25Q256JV`）<br/>• `modules/ST/soc/stm32/h7/devicetree/STM32H7/{Stm32H7LineProfile.cs,Resources.cs,STM32H7.cs}`<br/>• `modules/ST/soc/stm32/h7/host/{Stm32H7BaseRoutes.cs,STM32H743/H743HalRoutes.cs,IStm32H7ClockConsumer.cs,QspiFlash.cs}`<br/>• `modules/ST/soc/stm32/h7/CSConfig.cs`（+`STM32H7_QSPI_FLASH`）<br/>• `nuttx/tools/CSConfig/Tests/QspiFlashChecks.cs` | 无 | `dotnet test` / `QspiFlashChecks.cs` + `OspiFlashChecks.cs` + `HardwareContractsChecks.cs` + `check_architecture_boundaries.py` 全绿 |
+| **`QSPI-WP1`** | **Winbond 颗粒 + STM32H7 Host 模型与 `QspiFlash` 节点**<br/>• `modules/Memory/devices/w25qxx/host/W25qxx.cs`（+`W25Q256JV`）<br/>• `modules/ST/soc/stm32/h7/devicetree/STM32H7/{Stm32H7LineProfile.cs,Resources.cs,STM32H7.cs}`<br/>• `modules/ST/soc/stm32/h7/host/{Stm32H7BaseRoutes.cs,STM32H743/H743HalRoutes.cs,IStm32H7ClockConsumer.cs,QspiFlash.cs}`<br/>• `modules/ST/soc/stm32/h7/CSConfig.cs`（+`STM32H7_QSPI_FLASH`）<br/>• `nuttx/tools/CSConfig/Tests/QspiFlashChecks.cs` | 无 | `dotnet test` / `QspiFlashChecks.cs` + `OspiFlashChecks.cs` + `HardwareContractsChecks.cs` + `check_architecture_boundaries.py` 全绿 |
 | **`QSPI-WP2`** | **STM32H7 原生 `QUADSPI` 驱动 + 纯 C 防御几何头 + Host ASan 单测**<br/>• `modules/ST/soc/stm32/h7/native/include/stm32h7_qspi_flash.h`<br/>• `modules/ST/soc/stm32/h7/native/chip/typed/{stm32h7_qspi_dual.h,stm32h7_qspi_flash.c}`<br/>• `modules/ST/soc/stm32/h7/native/chip/{stm32h7xx_hal_conf.h,CMakeLists.txt}`（合并 `OSPI \|\| QSPI` `HAL_MDMA` 守卫）<br/>• `nuttx/drivers/typed/tests/test_qspi_dual_geom.c` | `QSPI-WP1`（锁定配置结构体字段） | Host Clang `-fsanitize=address,undefined` `test_qspi_dual_geom` + `test_mtd_xip` 全绿；驱动严格 `-Wall -Wextra -Werror` |
 | **`QSPI-WP3`** | **`ics-stm32h743xi` 接线、通用 `mtd_test`、产物断言更新与双板联调验证**<br/>• `modules/ICS/boards/ics-stm32h743xi/{module.json,devicetree/board.cs,configs/nsh.csconfig}`<br/>• `apps/testing/typed_mtd_test/{CMakeLists.txt,CSConfig.cs,Kconfig,Make.defs,Makefile,typed_mtd_test_main.c}`<br/>• `nuttx/tools/CSConfig/Tests/BootArtifactsChecks.cs`（更新 L664 `h743Dtb.Length` `% 4 == 0`，锁定 H723 `31_096` / H723-B `8_044` 零字节变化） | `QSPI-WP1` + `QSPI-WP2` | `ics-stm32h743xi` 与 `ics-stm32h723zg` 双板 Ninja 全绿（0 warning）；`BootArtifactsChecks` 全绿；`.su` 复核单帧 `<= 160 B`；Gate B 独立设计评审委员会复审 `>= 9.0/10 APPROVE`；H743 实板 `mtd_test info/rw/unaligned/xip` 全通 |
 

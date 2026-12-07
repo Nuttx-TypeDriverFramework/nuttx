@@ -447,6 +447,7 @@ static (int ExitCode, string Stdout, string Stderr) RunArmGccCompile(
         "-c",
         "-mcpu=cortex-m7",
         "-mthumb",
+        "-fno-short-enums",
         "-std=c11",
         "-Wall",
         "-Wextra",
@@ -465,6 +466,9 @@ static (int ExitCode, string Stdout, string Stderr) RunArmGccCompile(
         "-DCONFIG_STM32H7_FDCAN=1",
         "-DCONFIG_STM32H7_ETH=1",
         "-DCONFIG_STM32H7_OSPI_FLASH=1",
+        "-DCONFIG_STM32H7_RNG=1",
+        "-DCONFIG_STM32H7_DAC=1",
+        "-DCONFIG_STM32H7_TIMER=1",
         "-I", v2IncludeDir,
         "-I", outDir,
         "-I", halInc,
@@ -574,10 +578,10 @@ static string StageRealHeaders(string repoRoot, string dstDir)
     CopyDirectory(
         Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "native", "include"),
         Path.Combine(dstDir, "arch", "chip"));
-    string w25Inc = Path.Combine(repoRoot, "modules", "Winbond", "devices", "w25qxx", "native", "include");
+    string w25Inc = Path.Combine(repoRoot, "modules", "Memory", "devices", "w25qxx", "native", "include");
     if (Directory.Exists(w25Inc))
         CopyDirectory(w25Inc, dstDir);
-    string yt8512hInc = Path.Combine(repoRoot, "modules", "Motorcomm", "devices", "yt8512h", "native", "include");
+    string yt8512hInc = Path.Combine(repoRoot, "modules", "Network", "devices", "yt8512h", "native", "include");
     if (Directory.Exists(yt8512hInc))
         CopyDirectory(yt8512hInc, dstDir);
     File.Copy(

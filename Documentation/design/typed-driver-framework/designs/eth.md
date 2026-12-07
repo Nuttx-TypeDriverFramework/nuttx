@@ -52,7 +52,7 @@ typedef struct os_netdev_bridge_ops
 flowchart LR
   RST["Stm32H7Gpio: phy_rst<br/>PF10 activeLow=true<br/>assertedInitially=false (Stage 30)"]
   MAC["Stm32H7Eth: eth0<br/>OS_FAMILY_ETH (Stage 30)<br/>开钟/配RMII与MDIO分频<br/>不跑SWR、不提前注册netdev"]
-  PHY["Motorcomm.Yt8512h: phy0<br/>modules/Motorcomm/devices/yt8512h/<br/>OS_FAMILY_NONE (Stage 40)<br/>复位+验PHYID → attach_phy"]
+  PHY["Network.Yt8512h: phy0<br/>modules/Network/devices/yt8512h/<br/>OS_FAMILY_NONE (Stage 40)<br/>复位+验PHYID → attach_phy"]
   NET["NuttX netdev (eth0)<br/>attach_phy 时注册<br/>ifup 时跑 SWR + 启环"]
   RST -->|"CRefNode (IGpioNode)"| PHY
   MAC -->|"CRefNode (父 MDIO 总线)"| PHY
@@ -63,7 +63,7 @@ flowchart LR
 **关键启动与电源门控规则（杜绝 `boot.c` 停钟与 RMII `SWR` 超时）**：
 1. **`boot.c` 常驻时钟规则**：**`OS_FAMILY_ETH` 严禁加入 `is_session_parked_family()`**（与 `OS_FAMILY_USB_NET` / `OS_FAMILY_USB_DEV` 同属常驻型外设族：`boot.c` 不在 Stage 30 `probe()` 结束时停掉 ETH 时钟，从而保障 Stage 40 PHY 探针可直接使用 MDIO，且 `eth0` 网络协议栈独立于应用控制句柄持续收发）。
 2. **Stage 30（`stm32h7_eth_probe`）**：开启 `SYSCFG` + `SYSCFG_PMCR.EPIS = RMII (0b100)` + 共享 `stm32h7_enable_io_compensation()` + `RCC_AHB1ENR`（`ETH1MAC|ETH1TX|ETH1RX`），配置 `MACMDIOAR.CR` 分频适配 `HCLK = 275 MHz` 并派生/校验 MAC 地址，注册 `os_eth_dev`（向子 PHY 暴露 MDIO）；**严禁在 Stage 30 执行 `DMABMR.SWR`，也不提前注册 `netdev`（防止无 PHY 状态下提前触发 `ifup`）**。
-3. **Stage 40（`yt8512h_probe`）**：芯片无关器件包（`modules/Motorcomm/devices/yt8512h/`）通过 `os_gpio_open_path` 打开 `phy_rst`（`PF10`）执行干净硬件复位（拉低 `15 ms` → 释放拉高 → 延时 `50 ms` 待 25 MHz 晶振与 PLL 稳定输出 50 MHz `REF_CLK`），随后经父 `eth0` MDIO 校验 **`PHYID1 = 0x0000` / `PHYID2 = 0x0128`**（`PHYADDR = 1`），初始化自动协商并调用 **`os_eth_attach_phy()`**；`os_eth_attach_phy()` 挂载 `os_phy_backend` 后**立即向 NuttX 注册 `eth0` `netdev`**。
+3. **Stage 40（`yt8512h_probe`）**：芯片无关器件包（`modules/Network/devices/yt8512h/`）通过 `os_gpio_open_path` 打开 `phy_rst`（`PF10`）执行干净硬件复位（拉低 `15 ms` → 释放拉高 → 延时 `50 ms` 待 25 MHz 晶振与 PLL 稳定输出 50 MHz `REF_CLK`），随后经父 `eth0` MDIO 校验 **`PHYID1 = 0x0000` / `PHYID2 = 0x0128`**（`PHYADDR = 1`），初始化自动协商并调用 **`os_eth_attach_phy()`**；`os_eth_attach_phy()` 挂载 `os_phy_backend` 后**立即向 NuttX 注册 `eth0` `netdev`**。
 4. **`ifup()` / `ifdown()` 与单 `link_work` 链路轮询**：
    - `ifup()`：此时 50 MHz `REF_CLK` 已 100% 稳定，调用 `os_dma_alloc(STM32H7_ETH_DMA_MASTER_ID, ...)` 从 `D2_SRAM` 独立堆分配 32B 描述符与 1536B 帧缓冲 → 执行控制面 `HAL_ETH_Init()`（`SWR` 瞬时完成）→ 立刻覆写 `DMACCR.DSL = ETH_DMACCR_DSL_128BIT` 并编程自研 32B 描述符环 → 开中断并调度**单一自重排 `struct work_s link_work`（`LPWORK`, 500 ms 周期，零 `wdog_s`、零独立线程）** 轮询 PHY BMSR；链路 UP 后同步 MAC 速率/双工并上报 `carrier_on` 与 `os_eth_listener`。
    - `ifdown()`：同步取消 `link_work`（`work_cancel_sync(LPWORK, &port->link_work)`）→ 停 MAC/DMA 并静默中断 → 回收在途 `netpkt_t` → **`os_dma_free()` 完整归还 18.4 KB `D2_SRAM` 独立堆内存**！

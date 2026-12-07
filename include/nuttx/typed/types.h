@@ -63,7 +63,8 @@ typedef enum os_error_domain
   OS_DOMAIN_DISPLAY  = 19u,
   OS_DOMAIN_GFX2D    = 20u,
   OS_DOMAIN_JPEG     = 21u,
-  OS_DOMAIN_INPUT    = 22u
+  OS_DOMAIN_INPUT    = 22u,
+  OS_DOMAIN_RNG      = 23u
 } os_error_domain;
 
 typedef enum os_init_level
@@ -101,7 +102,10 @@ typedef enum os_family_kind
   OS_FAMILY_INPUT      = 20u,
   OS_FAMILY_RTC        = 21u,
   OS_FAMILY_WDT        = 22u,
-  OS_FAMILY_CRC        = 23u
+  OS_FAMILY_CRC        = 23u,
+  OS_FAMILY_RNG        = 24u,
+  OS_FAMILY_DAC        = 25u,
+  OS_FAMILY_TIMER      = 26u
 } os_family_kind;
 
 typedef struct os_result

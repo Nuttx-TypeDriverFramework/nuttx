@@ -30,7 +30,7 @@ var h723 = STM32H723ZGT6.Chip;
           !stQspiHost.Contains("0x00EF4019", StringComparison.OrdinalIgnoreCase),
         "QspiFlash.cs must be vendor-neutral and contain no Winbond/W25Q/JEDEC references.");
 
-    string w25Host = File.ReadAllText(Path.Combine(repoRoot, "modules", "Winbond", "devices", "w25qxx", "host", "W25qxx.cs"));
+    string w25Host = File.ReadAllText(Path.Combine(repoRoot, "modules", "Memory", "devices", "w25qxx", "host", "W25qxx.cs"));
     Check(!w25Host.Contains("ST.", StringComparison.Ordinal) &&
           !w25Host.Contains("stm32", StringComparison.OrdinalIgnoreCase) &&
           !w25Host.Contains("HAL_", StringComparison.OrdinalIgnoreCase),

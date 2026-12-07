@@ -98,7 +98,7 @@ flowchart TB
 | **1. 第一性原理 & 纯声明式真相** | 板级 `board.cs` 仅声明客观物理连接：`I2C2.Devices = [new Ft5446u("touch0") { Width = 1024, Height = 600, IntPin = tpInt, ResetPin = tpRst }]`；I2C 7-bit 地址默认 `0x38`、最大总线速率 `400 kHz` 冲突校验、同总线地址独占声明、EXTI 引脚属性/零消抖检查、事件环静态池精确字节数（`EventQueueDepth × 24 B`）全部由 Host 工具链自动校验与推导。 |
 | **2. 用类型与所有权消灭防呆标志** | 公开与后端 API 零手工标志位陷阱；物理引脚极性由 `Gpio` 节点 `ActiveLow()` 统一吸收（`ft5446u.c` 始终只写语义化的 `OS_GPIO_ACTIVE` / `OS_GPIO_EDGE_ACTIVATE`）；纯轮询与中断模式由 `IntPin == null` vs `IntPin != null` 物理拓扑自动切换，禁止冗余布尔开关 `bool use_irq` 制造非法组合。 |
 | **3. 绝对正交分层、零实现泄露** | `input.c` / `<nuttx/typed/input.h>` **零 `#ifdef CONFIG_ARCH_*`、零 `LPWORK`/`I2C`/`GPIO` 依赖、零 FocalTech/任何芯片型号或屏厂常量、零裸 `void*`**；`boot.c`、`dtb_decode.c`、`NuttXFamilyRegistry.cs` **0 行改动**（靠 `family.cmake` 与反射自动发现）；后端契约将线程态阻塞控制面（`start`/`stop`/`set_power`/`hw_reset`）与 ISR 安全非阻塞数据面（`submit_*`）100% 正交隔离。 |
-| **4. 用户可见文件极致洁癖** | `modules/Panels/` 严格对齐 `Motorcomm` / `Winbond` 规范：`csconfig-package.json` 精简清单、`module.json` 仅 4 行、`CMakeLists.txt` 仅 3 行（`nuttx_add_driver`）、无手写 `.csproj`、纯 LF 换行。 |
+| **4. 用户可见文件极致洁癖** | `modules/Panels/` 严格对齐 `Network` / `Memory` 规范：`csconfig-package.json` 精简清单、`module.json` 仅 4 行、`CMakeLists.txt` 仅 3 行（`nuttx_add_driver`）、无手写 `.csproj`、纯 LF 换行。 |
 | **5. Delete-First & 零拷贝粘贴** | 零兼容层、零影子状态字段；多点追踪、抬手合成、坐标变换、环溢处理全部收拢于 `input.c` 单一真相源，后续任何触控芯片只需 ~250 行协议解析即可接入。 |
 | **6. 架构优雅优先于极致省字节** | `os_input_event` 取 `_Alignas(8)` 精确 **`24 B`**、`os_input_touch_snapshot` 取 **`96 B`**（`< 128 B` 栈红线内）、`os_input_info` 取 **`28 B`**、`os_input_state` 取 **`40 B`**；`ft5446u_priv_storage` 给足 **`352 B` (32-bit) / `448 B` (64-bit)** 安全裕量，杜绝贴边字节压榨；`os_input_dev.sync_storage` 给足 **`256 B` (32-bit) / `320 B` (64-bit)** 覆盖 LP64 NuttX 优先级继承信号量。 |
 | **7. 资源树 & CSConfig 六条铁律** | ① 资源树只放物理事实（I2C 从机地址、`Width`/`Height`、`MaxContacts`、`IntPin`/`ResetPin`、面板物理变换）；② 无孤儿 `OS_CFG_*` 宏（`CONFIG_OS_INPUT` 与 `CONFIG_FT5446U` 均声明在各自 `CSConfig.cs` / `Kconfig`，`FT5446U_DEBUG` 仅作可选日志开关）；③ 零 `static g_*[MAX_N]` 静态数组（族层 `os_typed_registry` + `g_os_input_devs[EXACT_N]` + `g_os_input_event_pool[EXACT_BYTES]`，驱动层 `OS_DRIVER_WITH_PRIV` + `g_os_drv_priv_ft5446u_driver[EXACT_N]`）；④ `ics-stm32h723zg` 无输入设备时 `CONFIG_OS_INPUT=n`，**0 B Flash / 0 B RAM**；⑤ 无冗余定长字符串槽；⑥ `SchemaExtractor.cs:217` 同步放行 `RefNode` 传 `CNull` 完整守护 Gate 1 衍生板纯轮询切换。 |
@@ -1000,7 +1000,7 @@ static void ft5446u_fallback_cb(FAR void *arg)
 
 ### 4.3 树外器件包目录与 `ft5446u.h` 契约
 
-严格复用 `modules/Motorcomm/` 与 `modules/Winbond/` 的极简零样板目录规范：
+严格复用 `modules/Network/` 与 `modules/Memory/` 的极简零样板目录规范：
 
 ```text
 modules/Panels/

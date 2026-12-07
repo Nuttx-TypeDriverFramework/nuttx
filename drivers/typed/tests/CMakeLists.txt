@@ -197,11 +197,11 @@ typed_add_host_test(
   NAME typed_spi_family
   SOURCES
     test_spi_family.c
-    "${REPO_ROOT}/modules/Winbond/devices/w25qxx/native/w25qxx.c"
+    "${REPO_ROOT}/modules/Memory/devices/w25qxx/native/w25qxx.c"
   LIBS typed_firmware_core
 )
 target_include_directories(typed_spi_family PRIVATE
-  "${REPO_ROOT}/modules/Winbond/devices/w25qxx/native/include"
+  "${REPO_ROOT}/modules/Memory/devices/w25qxx/native/include"
 )
 
 typed_add_host_test(
@@ -216,6 +216,15 @@ typed_add_host_test(
   NO_TIME_STUB
 )
 target_include_directories(typed_qspi_dual_geom PRIVATE
+  "${REPO_ROOT}/modules/ST/soc/stm32/h7/native/chip/typed"
+)
+
+typed_add_host_test(
+  NAME typed_internal_flash_geom
+  SOURCES test_internal_flash_geom.c
+  NO_TIME_STUB
+)
+target_include_directories(typed_internal_flash_geom PRIVATE
   "${REPO_ROOT}/modules/ST/soc/stm32/h7/native/chip/typed"
 )
 
@@ -322,6 +331,48 @@ typed_add_host_test(
   NAME typed_rtc_family
   SOURCES test_rtc_family.c
   LIBS typed_firmware_core
+)
+
+typed_add_host_test(
+  NAME typed_rng_family
+  SOURCES test_rng_family.c
+  LIBS typed_firmware_core
+)
+
+typed_add_host_test(
+  NAME typed_dac_family
+  SOURCES test_dac_family.c
+  LIBS typed_firmware_core
+)
+
+typed_add_host_test(
+  NAME typed_timer_family
+  SOURCES test_timer_family.c
+  LIBS typed_firmware_core
+)
+
+typed_add_host_test(
+  NAME typed_at24cxx
+  SOURCES
+    "${REPO_ROOT}/modules/Memory/devices/at24cxx/tests/test_at24cxx.c"
+    "${REPO_ROOT}/modules/Memory/devices/at24cxx/native/at24cxx.c"
+    "${NUTTX_DIR}/drivers/typed/mtd/mtd.c"
+    "${NUTTX_DIR}/drivers/typed/core/core.c"
+  NO_TIME_STUB
+)
+target_include_directories(typed_at24cxx PRIVATE
+  "${REPO_ROOT}/modules/Memory/devices/at24cxx/native/include"
+)
+
+add_library(typed_at24cxx_no_gpio_check OBJECT
+  "${REPO_ROOT}/modules/Memory/devices/at24cxx/native/at24cxx.c"
+)
+target_link_libraries(typed_at24cxx_no_gpio_check PRIVATE typed_host_base)
+target_include_directories(typed_at24cxx_no_gpio_check PRIVATE
+  "${REPO_ROOT}/modules/Memory/devices/at24cxx/native/include"
+)
+target_compile_definitions(typed_at24cxx_no_gpio_check PRIVATE
+  AT24CXX_FORCE_NO_GPIO=1
 )
 
 typed_add_host_test(

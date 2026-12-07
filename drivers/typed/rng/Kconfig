@@ -1,0 +1,15 @@
+config OS_RNG
+	bool
+	default n
+
+if OS_RNG
+
+config OS_RNG_SLICE_BYTES
+	int "RNG hardware preemption slice size (bytes)"
+	default 256
+	range 16 4096
+	help
+	  Maximum random bytes extracted per preemption slice in
+	  os_rng_fill(). Must be a multiple of 4 bytes.
+
+endif # OS_RNG

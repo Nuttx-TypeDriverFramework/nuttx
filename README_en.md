@@ -201,10 +201,12 @@ workspace/
 ├── CMakeLists.txt           # Top-level product build entry
 ├── nuttx/                   # [This repo] Untouched Apache NuttX core + Typed Driver Framework + CSConfig toolchain
 ├── apps/                    # User-space apps & NSH shell
-└── modules/                 # Independent out-of-tree vendor packages (can live anywhere on disk)
-    ├── ST/                  # SoC package: chip models (Series → Line → Package) + STM32H7 drivers
-    ├── Winbond/             # Chip-agnostic external device package: W25Qxx NOR Flash (zero MCU dependency)
-    └── ICS/                 # Board package: board.cs + derived/*.cs + defconfig (zero hand-written .c glue)
+└── modules/                 # Independent out-of-tree module packages (can live anywhere on disk)
+    ├── ST/                  # SoC package (vendor tier): chip models (Series → Line → Package) + STM32H7 drivers
+    ├── ICS/                 # Board package (vendor tier): board.cs + derived/*.cs + csconfig (zero hand-written .c glue)
+    ├── Memory/              # External device package (functional domain): 24Cxx I2C EEPROM & W25Qxx NOR Flash (zero MCU dependency)
+    ├── Network/             # External device package (functional domain): YT8512H RMII Ethernet PHY & external network devices
+    └── Panels/              # External device package (functional domain): RGB panel presets & GT9xx / FT5446U touch drivers
 ```
 
 ```mermaid

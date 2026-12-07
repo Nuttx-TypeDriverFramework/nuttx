@@ -62,8 +62,11 @@ foreach (string neutralDir in new[]
           summary.MainBoardName == "ics-stm32h723zg" &&
           summary.ChipName == "STM32H723ZGT6" &&
           summary.ConsoleDevice == "uart0" &&
-          summary.Devices.Count == 34 &&
+          summary.Devices.Count == 43 &&
           summary.Aliases.Count(a => !a.IsOptional) == 3 &&
+          summary.Aliases.Count(a => a.IsOptional && a.Alias == "dac") == 1 &&
+          summary.Aliases.Count(a => a.IsOptional && a.Alias == "timer") == 1 &&
+          summary.Aliases.Count(a => a.IsOptional && a.Alias == "cap0") == 1 &&
           summary.Aliases.Count(a => a.IsOptional && a.Alias == "storage") == 1 &&
           summary.Aliases.Count(a => a.IsOptional && a.Alias == "usb0") == 1 &&
           summary.Aliases.Count(a => a.IsOptional && a.Alias == "usb_net0") == 1 &&
@@ -82,7 +85,7 @@ foreach (string neutralDir in new[]
           summary.Aliases.Count(a => a.IsOptional && a.Alias == "can1") == 1 &&
           summary.DerivedBoards.Count == 1 &&
           summary.AlsoSupportedDrivers.Count == 2,
-        "HardwareViewSummary must reflect v2 BoardDefinition devices (30 devices incl. SDRAM, UART, SDMMC, USB, GPIO, I2C, TIM/PWM, ADC/ADC_STREAM, dual FDCAN), aliases, derived board B, and AlsoSupport");
+        $"HardwareViewSummary must reflect v2 BoardDefinition devices (got {facts.ViewSummary?.Devices.Count}), aliases, derived board B, and AlsoSupport");
 
     var cfg = BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", profile, baseline: baseBaseline);
     var realDiags = cfg.Diagnostics.Where(d => !d.Contains("optional C# module mount ", StringComparison.Ordinal)).ToArray();
