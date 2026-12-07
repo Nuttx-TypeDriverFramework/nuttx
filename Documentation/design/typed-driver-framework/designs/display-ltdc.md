@@ -393,11 +393,11 @@ $$\text{HSE}\,(25\,\text{MHz}) \xrightarrow{\div \text{PLL3M}} f_{\text{ref3}}\,
 
 ### 5.3 完整规格书数据记录 `RgbPanel`（零伪面板驱动膨胀）
 
-无内部控制寄存器的纯并行 RGB 面板（Dumb RGB Panel）**严禁为其编写空壳 C 驱动**；`nuttx/` 核心 `DisplayFamily.cs` 仅提供纯数据记录类型 **`RgbPanel`**（零硬编码面板预设），具体面板规格目录均声明于板级/面板模块（如 `modules/ICS/boards/ics-stm32h743xi/devicetree/board.cs`），完整封装规格书全部物理事实（分辨率、前后肩、极性、`PclkMinHz/TypHz/MaxHz`、`DefaultFormat`、`ResetPulseMs`、`ResetSettleMs`、`PowerOnBlankFrames`），直接随 `Stm32H7Ltdc` 编码进 `board.dtb`：
+无内部控制寄存器的纯并行 RGB 面板（Dumb RGB Panel）**严禁为其编写空壳 C 驱动**；`nuttx/` 核心 `DisplayFamily.cs` 仅提供纯数据记录类型 **`RgbPanel`**（零硬编码面板预设），具体面板规格目录声明于独立面板预设模块（如 `modules/Panels/presets/host/RgbPanels.cs`，`Panels.presets` 纯 Host 服务模块，0 B 固件开销），完整封装规格书全部物理事实（分辨率、前后肩、极性、`PclkMinHz/TypHz/MaxHz`、`DefaultFormat`、`ResetPulseMs`、`ResetSettleMs`、`PowerOnBlankFrames`），直接随 `Stm32H7Ltdc` 编码进 `board.dtb`：
 
 | 典型 `RgbPanel` 实例 | 归属位置 | 分辨率 | HSW/HBP/HFP | VSH/VBP/VFP | $f_{\text{PCLK}}$（Min / **Typ** / Max） | 默认格式 / 消隐帧 |
 | --- | --- | --- | --- | --- | --- | --- |
-| **`IcsStm32H743XiBoard.Wks70Wsv078Wct`** | **`modules/ICS/` 板包** | **1024×600** | **20 / 140 / 160** | **3 / 20 / 12** | 40.8 / **51.2** / 67.2 MHz | `Rgb888` / `2` 帧 |
+| **`Panels.Presets.RgbPanels.Wks70Wsv078Wct`** | **`modules/Panels/presets/`** | **1024×600** | **20 / 140 / 160** | **3 / 20 / 12** | 40.8 / **51.2** / 67.2 MHz | `Rgb888` / `2` 帧 |
 | 通用 800×480 RGB 面板示例 | 板包 / 面板模块 | 800×480 | 1 / 46 / 210 | 1 / 23 / 22 | 26.4 / **33.0** / 46.8 MHz | `Rgb888` / `2` 帧 |
 | 通用 480×272 RGB 面板示例 | 板包 / 面板模块 | 480×272 | 1 / 40 / 5 | 1 / 8 / 8 | 5.0 / **9.0** / 12.0 MHz | `Rgb565` / `2` 帧 |
 
@@ -780,7 +780,7 @@ public sealed class Stm32H743CoreV11Board : BoardDefinition
             var lcd0 = Stm32H7Ltdc.Create(
                 "lcd0", H743, ClockPlan, H743.LTDC,
                 pins: Lcd1Pins,
-                panel: Wks70Wsv078Wct, // 定义于 modules/ICS/boards/ics-stm32h743xi/devicetree/board.cs
+                panel: RgbPanels.Wks70Wsv078Wct, // 定义于 modules/Panels/presets/host/RgbPanels.cs (Panels.presets)
                 backlight: DisplayBacklight.Pwm(bl0),
                 nvicPriority: 10);
 

@@ -23,8 +23,10 @@ class ModuleCatalogChecks(unittest.TestCase):
         self.soc = modules / "ST/soc/stm32/h7"
         self.driver = modules / "Winbond/devices/w25qxx"
         self.phy = modules / "Motorcomm/devices/yt8512h"
-        self.touch = modules / "FocalTech/devices/ft5446u"
-        self.touch_gt = modules / "Goodix/devices/gt9xx"
+        self.panels_pkg = modules / "Panels"
+        self.presets = self.panels_pkg / "presets"
+        self.touch = self.panels_pkg / "devices/ft5446u"
+        self.touch_gt = self.panels_pkg / "devices/gt9xx"
         self.feature_pkg = self.extra / "software/FeaturePkg"
         self.feature = self.feature_pkg / "crypto"
         self.roots = [
@@ -33,6 +35,7 @@ class ModuleCatalogChecks(unittest.TestCase):
             self.soc,
             self.driver,
             self.phy,
+            self.presets,
             self.touch,
             self.touch_gt,
             self.extra / "software",
@@ -153,33 +156,35 @@ class ModuleCatalogChecks(unittest.TestCase):
         _, pre_mods = self.catalog().resolve("sim:nsh", ["Feature.crypto"])
         self.assertEqual([m.id for m in pre_mods], ["Pre.pre", "Feature.crypto"])
 
-    def test_focaltech_ft5446u_driver_module_discovery(self):
-        pkg_root = self.touch.parents[1]
-        discovered = scan_modules([pkg_root])
-        self.assertEqual([m.id for m in discovered], ["FocalTech.ft5446u"])
-        ft = discovered[0]
+    def test_panels_package_module_discovery(self):
+        discovered = scan_modules([self.panels_pkg])
+        self.assertEqual([m.id for m in discovered], ["Panels.ft5446u", "Panels.gt9xx", "Panels.presets"])
+        by_id = {m.id: m for m in discovered}
+
+        presets = by_id["Panels.presets"]
+        self.assertEqual(presets.kind, "service")
+        self.assertEqual(presets.version, "1.0.0")
+        self.assertEqual(presets.cmake_target, "Panels::presets")
+        self.assertEqual(presets.paths.host_dir, (self.presets / "host").resolve())
+        self.assertIsNone(presets.paths.native_dir)
+        self.assertIsNone(presets.paths.include_dir)
+        self.assertIsNone(presets.paths.csconfig)
+        self.assertFalse(any(self.presets.rglob("*.csproj")))
+
+        ft = by_id["Panels.ft5446u"]
         self.assertEqual(ft.kind, "driver")
         self.assertEqual(ft.version, "1.0.0")
-        self.assertEqual(ft.cmake_target, "FocalTech::ft5446u")
+        self.assertEqual(ft.cmake_target, "Panels::ft5446u")
         self.assertEqual(ft.paths.host_dir, (self.touch / "host").resolve())
         self.assertEqual(ft.paths.native_dir, self.touch.resolve())
         self.assertEqual(ft.paths.include_dir, (self.touch / "native/include").resolve())
         self.assertEqual(ft.paths.csconfig, (self.touch / "CSConfig.cs").resolve())
         self.assertFalse(any(self.touch.rglob("*.csproj")))
 
-        catalog = self.catalog()
-        _, mods = catalog.resolve("sim:nsh", ["FocalTech.ft5446u"])
-        self.assertEqual([m.id for m in mods], ["FocalTech.ft5446u"])
-        self.assertEqual([m.cmake_target for m in mods], ["FocalTech::ft5446u"])
-
-    def test_goodix_gt9xx_driver_module_discovery(self):
-        pkg_root = self.touch_gt.parents[1]
-        discovered = scan_modules([pkg_root])
-        self.assertEqual([m.id for m in discovered], ["Goodix.gt9xx"])
-        gt = discovered[0]
+        gt = by_id["Panels.gt9xx"]
         self.assertEqual(gt.kind, "driver")
         self.assertEqual(gt.version, "1.0.0")
-        self.assertEqual(gt.cmake_target, "Goodix::gt9xx")
+        self.assertEqual(gt.cmake_target, "Panels::gt9xx")
         self.assertEqual(gt.paths.host_dir, (self.touch_gt / "host").resolve())
         self.assertEqual(gt.paths.native_dir, self.touch_gt.resolve())
         self.assertEqual(gt.paths.include_dir, (self.touch_gt / "native/include").resolve())
@@ -187,14 +192,24 @@ class ModuleCatalogChecks(unittest.TestCase):
         self.assertFalse(any(self.touch_gt.rglob("*.csproj")))
 
         catalog = self.catalog()
-        _, mods = catalog.resolve("sim:nsh", ["Goodix.gt9xx"])
-        self.assertEqual([m.id for m in mods], ["Goodix.gt9xx"])
-        self.assertEqual([m.cmake_target for m in mods], ["Goodix::gt9xx"])
+        _, ft_mods = catalog.resolve("sim:nsh", ["Panels.ft5446u"])
+        self.assertEqual([m.id for m in ft_mods], ["Panels.ft5446u"])
+        self.assertEqual([m.cmake_target for m in ft_mods], ["Panels::ft5446u"])
+
+        _, gt_mods = catalog.resolve("sim:nsh", ["Panels.gt9xx"])
+        self.assertEqual([m.id for m in gt_mods], ["Panels.gt9xx"])
+        self.assertEqual([m.cmake_target for m in gt_mods], ["Panels::gt9xx"])
 
         h743_board, h743_mods = catalog.resolve("ics-stm32h743xi:nsh")
         self.assertEqual(h743_board.key, "ICS.stm32h743xi:nsh")
-        self.assertEqual([m.id for m in h743_mods], ["ST.stm32h7", "Goodix.gt9xx", "ICS.stm32h743xi"])
-        self.assertEqual([m.cmake_target for m in h743_mods], ["arch", "Goodix::gt9xx", "board"])
+        self.assertEqual(
+            [m.id for m in h743_mods],
+            ["ST.stm32h7", "Panels.presets", "Panels.gt9xx", "ICS.stm32h743xi"],
+        )
+        self.assertEqual(
+            [m.cmake_target for m in h743_mods],
+            ["arch", "Panels::presets", "Panels::gt9xx", "board"],
+        )
 
     def test_rejects_legacy_fields_in_module_json(self):
         for bad_name, bad_payload in [

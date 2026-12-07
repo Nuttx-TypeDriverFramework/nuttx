@@ -1434,6 +1434,7 @@ new Sdmmc("sd0", H743.SDMMC1) { Ck = H743.PC12, Cmd = H743.PD2,
 using CSConfig.Hardware;
 using CSConfig.NuttX.Families;
 using CSConfig.NuttX.Families.Usb;
+using Panels.Presets;
 using ST.STM32.STM32H7;
 using ST.STM32.STM32H7.Host;
 using ST.STM32.STM32H7.STM32H743;
@@ -1443,14 +1444,6 @@ namespace ICS.Boards;
 public sealed class IcsStm32H743XiBoard : BoardDefinition
 {
     internal static readonly PartSelection H743 = STM32H743XIH6.Chip;
-
-    // 7" IPS WKS70WSV078-WCT parallel RGB888 panel (1024x600 @ 60 Hz, 51.2 MHz typ PCLK).
-    internal static readonly RgbPanel Wks70Wsv078Wct = new(
-        Name: "WKS70WSV078-WCT",
-        Width: 1024, Height: 600,
-        Hsw: 20, Hbp: 140, Hfp: 160,
-        Vsh: 3, Vbp: 20, Vfp: 12,
-        PclkMinHz: 40_800_000u, PclkTypHz: 51_200_000u, PclkMaxHz: 67_200_000u);
 
     // Core Board V1.1 40-pin FPC LCD1 24-bit RGB888 wiring (all 28 signals AF14; format derived from 8/8/8).
     internal static readonly LtdcPins CoreV11Lcd1Pins = new()
@@ -1539,7 +1532,7 @@ public sealed class IcsStm32H743XiBoard : BoardDefinition
                 // Stage 30: 24-bit RGB888 LTDC on 40-pin LCD1 (LCD_RST NC on WKS70WSV078-WCT).
                 new Ltdc("lcd0", H743.LTDC)
                 {
-                    Panel = Wks70Wsv078Wct,
+                    Panel = RgbPanels.Wks70Wsv078Wct,
                     Pins = CoreV11Lcd1Pins,
                     Backlight = DisplayBacklight.Pwm(bl0),
                 },

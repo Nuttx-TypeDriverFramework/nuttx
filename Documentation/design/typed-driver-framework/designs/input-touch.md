@@ -7,7 +7,7 @@
 > - **`OS_DOMAIN_INPUT = 22u`**（`nuttx/include/nuttx/typed/types.h`；`OS_DOMAIN_GFX2D = 20u`，**`21u` 预留给并行 `OS_DOMAIN_JPEG`**）
 > - **`TeardownOrder = 47`**（`InputFamily.cs`；`Gfx2dFamily = 45`，**`46` 预留给并行 `JpegFamily`**；`boot.c` 逆序卸载时确保 `input (47)` 严格先于 `i2c (22)`、`spi (21)`、`gpio (10)` 排空并释放下层会话）
 > - **`IsSessionParked = true`**、片外器件启动层级 **`OS_INIT_LEVEL_EXTERNAL = 40u`**（严格晚于 `GPIO = 20u` 与 `I2C = 30u`；片上硬件键盘/编码器可覆写为 `OS_INIT_LEVEL_BUS = 30u`）
-> **核心原则**：**统一三态事件核（多点触控 / 按键 / 相对轴，`sizeof(os_input_event) == 24 B` 跨 ISA 零指针 blittable）、双消费模型（零丢轻触的整帧原子 FIFO 环 + `O(1)` 原子多点快照 `os_input_touch_snapshot`）、零堆静态事件环（DTB `StorageRequest` 跨族隔离池，零 `MAX_N`）、核层统一多点 Diff 状态机与 8 象限 ($D_4$) 坐标变换、`LPWORK` 单工作者合并 + 独立轻量 `fallback_cb` + 非阻塞两阶段 ESD 恢复（`< 1.3 ms` 端到端延迟、空闲 `0%` CPU）、100% SoC 无关树外模块 `modules/FocalTech/`（`II2cDeviceNode` + `I2c.Devices` 首个真实单板落地标杆）**。
+> **核心原则**：**统一三态事件核（多点触控 / 按键 / 相对轴，`sizeof(os_input_event) == 24 B` 跨 ISA 零指针 blittable）、双消费模型（零丢轻触的整帧原子 FIFO 环 + `O(1)` 原子多点快照 `os_input_touch_snapshot`）、零堆静态事件环（DTB `StorageRequest` 跨族隔离池，零 `MAX_N`）、核层统一多点 Diff 状态机与 8 象限 ($D_4$) 坐标变换、`LPWORK` 单工作者合并 + 独立轻量 `fallback_cb` + 非阻塞两阶段 ESD 恢复（`< 1.3 ms` 端到端延迟、空闲 `0%` CPU）、100% SoC 无关树外模块 `modules/Panels/`（`Panels.presets` + `Panels.gt9xx` + `Panels.ft5446u`，`II2cDeviceNode` + `I2c.Devices` 首个真实单板落地标杆）**。
 
 ---
 
@@ -46,7 +46,7 @@ Round 1 双独立架构师评审基线：Auditor #1（`3810a033`，`OS_FAMILY_IN
 | **多点触控 (`TOUCH`)、物理按键/开关 (`KEY`)、旋钮/滚轮相对轴 (`RELATIVE`) 的统一强类型事件与多点状态快照** | **属于 `OS_FAMILY_INPUT = 20u`** | 覆盖工业 HMI 全部核心输入源；单套 `24 B` 值事件与统一读取/监听原语直接服务 C、LVGL v9 与 C# NativeAOT / Avalonia。 |
 | **多点接触生命周期 Diff 合成（`DOWN`/`MOVE`/`UP`/`CANCEL`）与 8 象限 ($D_4$) 坐标变换（`SwapXY`/`InvertX`/`InvertY` + 边界钳位）** | **属于 `OS_FAMILY_INPUT` 公共族层** | 彻底消除每颗触控 IC 重复实现抬手合成与屏旋变换的代码复制；`FT5446U`、`GT911`、`CST816`、`XPT2046` 一次接入即全自动获得屏幕旋转对齐与防卡指保障。 |
 | **整帧原子 Drop-Oldest 静态事件环、截止期阻塞读、跨任务 `abort` 与 UAF-Proof 侵入式事件监听** | **属于 `OS_FAMILY_INPUT` 公共族层** | 由 DTB `StorageRequest` 精确分配至跨族隔离池 `g_os_input_event_pool`，热路径零堆分配；慢 UI 线程永不阻塞输入生产者。 |
-| **具体触控芯片协议（I2C 突发读、GPIO 复位/中断、ESD 恢复、`LPWORK` 延迟调度）** | **属于树外片外器件模块 `modules/<Vendor>/devices/<ic>/`** | 如 `modules/FocalTech/devices/ft5446u/` 仅依赖 `<nuttx/typed/{i2c,gpio,input,backend/input}.h>`，**0 行 SoC/HAL/ARM 代码**，一份驱动可原封不动挂在 STM32H7、ESP32-P4、NXP i.MX RT、RISC-V 任意 I2C 总线上。 |
+| **具体触控芯片协议（I2C 突发读、GPIO 复位/中断、ESD 恢复、`LPWORK` 延迟调度）** | **属于树外片外器件模块 `modules/<Package>/devices/<ic>/`** | 如 `modules/Panels/devices/ft5446u/` 与 `modules/Panels/devices/gt9xx/` 仅依赖 `<nuttx/typed/{i2c,gpio,input,backend/input}.h>`，**0 行 SoC/HAL/ARM 代码**，一份驱动可原封不动挂在 STM32H7、ESP32-P4、NXP i.MX RT、RISC-V 任意 I2C 总线上。 |
 | **手势识别（双击/缩放/滑动）、滤波算法、UI 命中测试、焦点分发与软键盘** | **不属于**（应用 / LVGL / Avalonia） | 属上层 UI 框架职责；内核层仅提供保真、带微秒单调时间戳与帧序号的原始逻辑输入事件。 |
 | **通用 GPIO 读写或 I2C 裸事务** | **不属于**（`OS_FAMILY_GPIO` / `OS_FAMILY_I2C`） | 外部输入驱动作为**消费者**通过公开 `os_i2c_open_device` / `os_gpio_open_device` 复用底层强类型家族，绝不越层操作寄存器或复制总线逻辑。 |
 | **POSIX `/dev/input/event*` `ioctl` 字符设备或 `poll`/`select` 多路复用** | **严禁引入**（DEC-10 / DEC-17） | 全系统单一强类型 C API；应用侧通过 `os_input_read(deadline)` 或侵入式 `os_input_listener` 零线程唤醒。 |
@@ -71,7 +71,7 @@ flowchart TB
   end
 
   subgraph Drivers["100% SoC 无关器件驱动与未来后端"]
-    FT["modules/FocalTech/devices/ft5446u/\nFT5446U 驱动 (OS_DRIVER_WITH_PRIV)\n• EXTI 回调 + 独立 fallback_cb -> 单工作者 LPWORK (< 1.3 ms)\n• 单次 31 B DMA I2C 突发读 (0x02..0x20)\n• IRQ + 防卡指 FallbackPoll / 纯轮询双模式\n• 非阻塞两阶段延时 ESD 复位状态机"]
+    FT["modules/Panels/devices/ft5446u/\nFT5446U 驱动 (OS_DRIVER_WITH_PRIV)\n• EXTI 回调 + 独立 fallback_cb -> 单工作者 LPWORK (< 1.3 ms)\n• 单次 31 B DMA I2C 突发读 (0x02..0x20)\n• IRQ + 防卡指 FallbackPoll / 纯轮询双模式\n• 非阻塞两阶段延时 ESD 复位状态机"]
     FUT["未来扩展后端 (Zero Core Churn)\nGT911 / CST816 / XPT2046 (SPI)\nGPIO Keypad (ISR 直推) / TIM QDEC (ISR 直推)"]
   end
 
@@ -98,7 +98,7 @@ flowchart TB
 | **1. 第一性原理 & 纯声明式真相** | 板级 `board.cs` 仅声明客观物理连接：`I2C2.Devices = [new Ft5446u("touch0") { Width = 1024, Height = 600, IntPin = tpInt, ResetPin = tpRst }]`；I2C 7-bit 地址默认 `0x38`、最大总线速率 `400 kHz` 冲突校验、同总线地址独占声明、EXTI 引脚属性/零消抖检查、事件环静态池精确字节数（`EventQueueDepth × 24 B`）全部由 Host 工具链自动校验与推导。 |
 | **2. 用类型与所有权消灭防呆标志** | 公开与后端 API 零手工标志位陷阱；物理引脚极性由 `Gpio` 节点 `ActiveLow()` 统一吸收（`ft5446u.c` 始终只写语义化的 `OS_GPIO_ACTIVE` / `OS_GPIO_EDGE_ACTIVATE`）；纯轮询与中断模式由 `IntPin == null` vs `IntPin != null` 物理拓扑自动切换，禁止冗余布尔开关 `bool use_irq` 制造非法组合。 |
 | **3. 绝对正交分层、零实现泄露** | `input.c` / `<nuttx/typed/input.h>` **零 `#ifdef CONFIG_ARCH_*`、零 `LPWORK`/`I2C`/`GPIO` 依赖、零 FocalTech/任何芯片型号或屏厂常量、零裸 `void*`**；`boot.c`、`dtb_decode.c`、`NuttXFamilyRegistry.cs` **0 行改动**（靠 `family.cmake` 与反射自动发现）；后端契约将线程态阻塞控制面（`start`/`stop`/`set_power`/`hw_reset`）与 ISR 安全非阻塞数据面（`submit_*`）100% 正交隔离。 |
-| **4. 用户可见文件极致洁癖** | `modules/FocalTech/` 严格对齐 `Motorcomm` / `Winbond` 规范：`csconfig-package.json` 仅 9 行、`module.json` 仅 4 行、`CMakeLists.txt` 仅 3 行（`nuttx_add_driver`）、无手写 `.csproj`、纯 LF 换行。 |
+| **4. 用户可见文件极致洁癖** | `modules/Panels/` 严格对齐 `Motorcomm` / `Winbond` 规范：`csconfig-package.json` 精简清单、`module.json` 仅 4 行、`CMakeLists.txt` 仅 3 行（`nuttx_add_driver`）、无手写 `.csproj`、纯 LF 换行。 |
 | **5. Delete-First & 零拷贝粘贴** | 零兼容层、零影子状态字段；多点追踪、抬手合成、坐标变换、环溢处理全部收拢于 `input.c` 单一真相源，后续任何触控芯片只需 ~250 行协议解析即可接入。 |
 | **6. 架构优雅优先于极致省字节** | `os_input_event` 取 `_Alignas(8)` 精确 **`24 B`**、`os_input_touch_snapshot` 取 **`96 B`**（`< 128 B` 栈红线内）、`os_input_info` 取 **`28 B`**、`os_input_state` 取 **`40 B`**；`ft5446u_priv_storage` 给足 **`352 B` (32-bit) / `448 B` (64-bit)** 安全裕量，杜绝贴边字节压榨；`os_input_dev.sync_storage` 给足 **`256 B` (32-bit) / `320 B` (64-bit)** 覆盖 LP64 NuttX 优先级继承信号量。 |
 | **7. 资源树 & CSConfig 六条铁律** | ① 资源树只放物理事实（I2C 从机地址、`Width`/`Height`、`MaxContacts`、`IntPin`/`ResetPin`、面板物理变换）；② 无孤儿 `OS_CFG_*` 宏（`CONFIG_OS_INPUT` 与 `CONFIG_FT5446U` 均声明在各自 `CSConfig.cs` / `Kconfig`，`FT5446U_DEBUG` 仅作可选日志开关）；③ 零 `static g_*[MAX_N]` 静态数组（族层 `os_typed_registry` + `g_os_input_devs[EXACT_N]` + `g_os_input_event_pool[EXACT_BYTES]`，驱动层 `OS_DRIVER_WITH_PRIV` + `g_os_drv_priv_ft5446u_driver[EXACT_N]`）；④ `ics-stm32h723zg` 无输入设备时 `CONFIG_OS_INPUT=n`，**0 B Flash / 0 B RAM**；⑤ 无冗余定长字符串槽；⑥ `SchemaExtractor.cs:217` 同步放行 `RefNode` 传 `CNull` 完整守护 Gate 1 衍生板纯轮询切换。 |
@@ -812,7 +812,7 @@ _Static_assert((offsetof(struct os_input_dev, sync_storage) %
 
 ---
 
-## 4. FocalTech `FT5446U` 树外片外器件模块设计（`modules/FocalTech/`）
+## 4. FocalTech `FT5446U` 树外片外器件模块设计（`modules/Panels/devices/ft5446u/`）
 
 ### 4.1 100% 数据手册与原理图核验的硬件事实
 
@@ -1003,25 +1003,31 @@ static void ft5446u_fallback_cb(FAR void *arg)
 严格复用 `modules/Motorcomm/` 与 `modules/Winbond/` 的极简零样板目录规范：
 
 ```text
-modules/FocalTech/
+modules/Panels/
 ├── .gitignore
-├── csconfig-package.json                    # {"id":"FocalTech","kind":"modules","version":"1.0.0","modules":["devices/ft5446u"]}
+├── csconfig-package.json                    # {"id":"Panels","kind":"modules","version":"1.0.0","modules":["presets","devices/gt9xx","devices/ft5446u"]}
+├── presets/
+│   ├── module.json                          # {"id":"Panels.presets","kind":"service"}
+│   └── host/RgbPanels.cs                    # Panels.Presets.RgbPanels (Wks70Wsv078Wct 等可复用 RGB 面板预设)
+├── devices/gt9xx/                           # Panels.gt9xx (Goodix GT9xx 触控驱动与测试)
 └── devices/ft5446u/
-    ├── module.json                          # {"id":"FocalTech.ft5446u","kind":"driver"}
+    ├── module.json                          # {"id":"Panels.ft5446u","kind":"driver"}
     ├── CMakeLists.txt                       # 3 行: if(CONFIG_FT5446U) nuttx_add_driver(SOURCES native/ft5446u.c) endif()
     ├── CSConfig.cs                          # 无提示 FT5446U + 可选提示 FT5446U_DEBUG
     ├── host/
     │   └── Ft5446u.cs                       # DSL v3: sealed record Ft5446u : InputNodeBase, II2cDeviceNode, IBindableDeviceNode, IExtraConfigNode
-    └── native/
-        ├── ft5446u.c                        # 100% SoC 无关 C11 驱动 (OS_DRIVER_WITH_PRIV)
-        └── include/ft5446u/ft5446u.h        # ft5446u_driver_config_t + ft5446u_priv_storage
+    ├── native/
+    │   ├── ft5446u.c                        # 100% SoC 无关 C11 驱动 (OS_DRIVER_WITH_PRIV)
+    │   └── include/ft5446u/ft5446u.h        # ft5446u_driver_config_t + ft5446u_priv_storage
+    └── tests/
+        └── test_ft5446u.c                   # Host Clang ASan 单测
 ```
 
-`modules/FocalTech/devices/ft5446u/native/include/ft5446u/ft5446u.h`：
+`modules/Panels/devices/ft5446u/native/include/ft5446u/ft5446u.h`：
 
 ```c
-#ifndef __MODULES_FOCALTECH_FT5446U_INCLUDE_FT5446U_H
-#define __MODULES_FOCALTECH_FT5446U_INCLUDE_FT5446U_H
+#ifndef __MODULES_PANELS_FT5446U_INCLUDE_FT5446U_H
+#define __MODULES_PANELS_FT5446U_INCLUDE_FT5446U_H
 
 #include <nuttx/typed/driver.h>
 #include <nuttx/typed/platform.h>
@@ -1136,12 +1142,12 @@ public interface IInputNode : IDeviceNode
   - `FamilyConfig` 统一读取 `EventRingStorage`、`RawWidth`、`RawHeight`、`RawMaxContacts`、`Transform`；
   - `Validate(ValidationContext ctx)` 调用 `FamilyDmaValidation.ValidateStandaloneDeviceName(ctx, Source, Name)`，校验 `EventQueueDepth` 在 `[Math.Max(16u, 2u * RawMaxContacts), 1024u]`、`RawMaxContacts <= 10`、触控节点（`RawMaxContacts > 0`）要求 `RawWidth >= 1 && RawHeight >= 1`、以及 `((byte)Transform & ~0x07) == 0`。
 
-### 5.2 `Ft5446u.cs`（`modules/FocalTech/devices/ft5446u/host/Ft5446u.cs`）与 `SchemaExtractor.cs` 1 行补位
+### 5.2 `Ft5446u.cs`（`modules/Panels/devices/ft5446u/host/Ft5446u.cs`）与 `SchemaExtractor.cs` 1 行补位
 
 - **前置基础设施 1 行修补（`INP-WP2`）**：`nuttx/tools/CSConfig/Hosts/NuttX/Emitters/SchemaExtractor.cs:217` 将 `FieldSchemaKind.Struct or FieldSchemaKind.RefStorage` 扩展为 **`FieldSchemaKind.Struct or FieldSchemaKind.RefStorage or FieldSchemaKind.RefNode`**，与 `dtb_decode.c:1503-1507` 原生 `len == 0u -> NULL` 解码语义 100% 闭环，使 `Ft5446u` 衍生板可在 `IntPin = null` / `ResetPin = null` 下无缝切换纯轮询！
 
 ```csharp
-namespace FocalTech.Devices.Ft5446u;
+namespace Panels.Devices.Ft5446u;
 
 public sealed record Ft5446u : InputNodeBase, II2cDeviceNode, IBindableDeviceNode, IExtraConfigNode
 {
@@ -1223,14 +1229,15 @@ public sealed record Ft5446u : InputNodeBase, II2cDeviceNode, IBindableDeviceNod
   "kind": "board",
   "depends": [
     "ST.stm32h7",
-    "FocalTech.ft5446u"
+    "Panels.presets",
+    "Panels.ft5446u"
   ]
 }
 ```
 
 **`modules/ICS/boards/ics-stm32h743xi/devicetree/board.cs` 增量片段**：
 ```csharp
-using FocalTech.Devices.Ft5446u;
+using Panels.Devices.Ft5446u;
 ...
 var tpInt = new Gpio("tp_int", H743.PB5.ActiveLow(), GpioMode.Input(GpioPull.Up, irq: new()));
 var tpRst = Gpio.Reset("tp_rst", H743.PB12.ActiveLow());
@@ -1260,7 +1267,7 @@ Alias.Optional("touch", "touch0"),
 ```
 
 **`ics-stm32h723zg` 零影响保证**：
-- `ics-stm32h723zg` 不依赖 `FocalTech.ft5446u` 且无任何 `OS_FAMILY_INPUT` 节点 → `CONFIG_OS_INPUT=n`、`CONFIG_FT5446U=n`；
+- `ics-stm32h723zg` 不依赖 `Panels.ft5446u` / `Panels.gt9xx` 且无任何 `OS_FAMILY_INPUT` 节点 → `CONFIG_OS_INPUT=n`、`CONFIG_FT5446U=n`、`CONFIG_GOODIX_GT9XX=n`；
 - `g_os_input_devs`、`g_os_input_event_pool`、`g_os_drv_priv_ft5446u_driver` 均不生成；
 - H723 固件体积与 `.dtb` SHA-256 **0 字节变化**！
 
@@ -1308,7 +1315,7 @@ Alias.Optional("touch", "touch0"),
    - 整帧原子 Drop-Oldest 环回绕：绝无半帧撕裂、`overflow_count` 准确、`OS_INPUT_EV_FLAG_OVERFLOW` 跨多轮回绕可靠送达、`os_input_flush()` 清空队列与 `overflow_latched` 并保 `touch_snap`；
    - `submit_event`（`KEY`/`RELATIVE` 强制 `FRAME_END`、剥离调用方 `OVERFLOW`、拒 `TOUCH`/`ACTION_NONE`）、三态 `report_error`（`TRANSIENT`/`RECOVERED`/`FATAL` 与 `faulted` 锁存/清零）；
    - `os_input_set_listener` 双计数排空并发 UAF 压力测试与 `os_input_family_reset` 重启幂等测试。
-2. **`test_ft5446u.c`**（合成 I2C + GPIO Mock + `ft5446u_host_step_work`/`step_fallback`/`work_state` 跑通真实 `modules/FocalTech/devices/ft5446u/native/ft5446u.c`，开启 `-fsanitize=address`）：
+2. **`test_ft5446u.c`**（合成 I2C + GPIO Mock + `ft5446u_host_step_work`/`step_fallback`/`work_state` 跑通真实 `modules/Panels/devices/ft5446u/native/ft5446u.c`，开启 `-fsanitize=address`）：
    - `probe()` 复位脉宽核验、`0xA1..0xA8` ID 读取与死总线拒绝、`ExpectedChipId` 严格匹配正负例、以及 `probe()` 退出后临时 `rst_gpio`/`i2c` 句柄均已关闭；
    - 31 字节 5 点数据包解码：12-bit X/Y、`Event Flag` `00b`/`01b`/`10b`/`11b` 严格过滤（验证 `01b Put Up` 与 `11b No Event` 被排除并立即触发 `UP` 合成）、`Touch ID == 0x0F` 过滤、`TD_STATUS == 0xFF` 与 `> max_contacts` 整包丢弃、`Weight` & `Area` 缩放；
    - IRQ 模式 EXTI 触发 + `fallback_cb` 仅调度主 worker（验证空闲时 `fallback_queued == false`、有按指时 `fallback_queued == true`）；纯轮询模式 (`IntPin == NULL`)；
@@ -1320,7 +1327,7 @@ Alias.Optional("touch", "touch0"),
 
 - 新增 **`InputFamilyChecks.cs`**：验证 `InputFamily` 反射发现（`OS_FAMILY_INPUT`, `TeardownOrder = 47`, `IsSessionParked = true`, `os_input_family_reset`）、`g_os_input_devs` + `g_os_input_event_pool` 精确容量推导与自动扩容、`Ft5446u` 嵌套于 `I2c.Devices` 的 DTB 往返、**主板 IRQ + 衍生板纯轮询 (`IntPin = null`) 的 Gate 1 同指纹验证（实证 `SchemaExtractor.cs:217` 修复）**、`Ft5446u.Support(...)` 预留、全部 Host 负例（同地址冲突、>400 kHz 时钟冲突、`IntPin` 未开 IRQ / 带消抖报错、非法 `EventQueueDepth`/`MaxContacts`、`record with` 缓存防污染、`GetHashCode` 反射不变量）。
 - 同步既有注册表断言：`BlockFamilyChecks.cs:62-93` 追加 `"input"` / `("input", "OS_FAMILY_INPUT")`；`Gfx2dFamilyChecks.cs:34` 将 `idxGfx2d == orderedNames.Count - 1` 放宽为 `idxGfx2d > idxUsbNet`。
-- 更新 `test_module_catalog.py`：增加 `ics-stm32h743xi` 解析 `["ST.stm32h7", "FocalTech.ft5446u", "ICS.stm32h743xi"]` (`FocalTech::ft5446u`) 测试，并复跑 `test_project_init.py`、`test_selected_board.py` 与 `check_architecture_boundaries.py`。
+- 更新 `test_module_catalog.py`：增加 `ics-stm32h743xi` 解析 `["ST.stm32h7", "Panels.presets", "Panels.gt9xx", "ICS.stm32h743xi"]` (`Panels::presets`, `Panels::gt9xx`) 测试，并复跑 `test_project_init.py`、`test_selected_board.py` 与 `check_architecture_boundaries.py`。
 
 ### 7.3 实板交互式 NSH 验证应用（`apps/testing/typed_input_test/` → `input_test`）
 
@@ -1341,7 +1348,7 @@ Alias.Optional("touch", "touch0"),
 flowchart LR
   WP1["INP-WP1\n内核 OS_FAMILY_INPUT\n+ Host ASan test_input_family.c"]
   WP2["INP-WP2\nHost InputFamily.cs + SchemaExtractor.cs:217\n+ InputFamilyChecks.cs"]
-  WP3["INP-WP3\n树外 modules/FocalTech (Ft5446u)\n+ Host ASan test_ft5446u.c"]
+  WP3["INP-WP3\n树外 modules/Panels (Ft5446u/Gt9xx)\n+ Host ASan test_ft5446u/gt9xx.c"]
   WP4["INP-WP4\nics-stm32h743xi 集成 + input_test\n+ H743/H723 构建 & 栈审计"]
 
   WP1 --> WP3
@@ -1353,13 +1360,13 @@ flowchart LR
 | --- | --- | :---: | --- |
 | **`INP-WP1`** | `nuttx/include/nuttx/typed/{types.h, input.h, backend/input.h, backend/input_storage.h}`、`nuttx/drivers/typed/input/{input.c, family.cmake, CSConfig.cs, Kconfig}`、`nuttx/drivers/typed/{CSConfig.cs, Kconfig}`、`nuttx/drivers/typed/tests/{test_input_family.c, CMakeLists.txt}` | 无 | Host Clang `-Wall -Wextra -Werror -fsanitize=address` 下 `test_input_family` 及全量现有 Host 测试 100% PASS；`_Static_assert` 锁定 `4/24/8/96/4/28/40/256-320 B` |
 | **`INP-WP2`** | `nuttx/tools/CSConfig/Hosts/NuttX/Emitters/SchemaExtractor.cs` (`L217` 1 行)、`nuttx/tools/CSConfig/Hosts/NuttX/Families/InputFamily.cs`、`nuttx/tools/CSConfig/Tests/{InputFamilyChecks.cs, BlockFamilyChecks.cs, Gfx2dFamilyChecks.cs}` | 无（与 WP1 并行） | `dotnet run` 跑通 `InputFamilyChecks.cs`（含主板 IRQ + 衍生板 `IntPin = null`）、`BlockFamilyChecks.cs`、`Gfx2dFamilyChecks.cs`、`HardwareContractsChecks.cs`、`check_architecture_boundaries.py` 全绿 |
-| **`INP-WP3`** | `modules/FocalTech/{.gitignore, csconfig-package.json, devices/ft5446u/{module.json, CMakeLists.txt, CSConfig.cs, host/Ft5446u.cs, native/ft5446u.c, native/include/ft5446u/ft5446u.h}}`、`nuttx/drivers/typed/tests/{test_ft5446u.c, CMakeLists.txt}`、`nuttx/tools/CSConfig/Tests/test_module_catalog.py` | WP1, WP2 | Host Clang ASan `test_ft5446u` 全绿（含 `CONFIG_OS_GPIO=n` 纯轮询编译测试）；`test_module_catalog.py` + `check_architecture_boundaries.py` 全绿；`ft5446u` 零 SoC/HAL/ARM 头文件依赖 |
+| **`INP-WP3`** | `modules/Panels/{.gitignore, csconfig-package.json, presets/{module.json, host/RgbPanels.cs}, devices/ft5446u/{module.json, CMakeLists.txt, CSConfig.cs, host/Ft5446u.cs, native/ft5446u.c, native/include/ft5446u/ft5446u.h, tests/test_ft5446u.c}}`、`nuttx/drivers/typed/tests/CMakeLists.txt`、`nuttx/tools/CSConfig/Tests/test_module_catalog.py` | WP1, WP2 | Host Clang ASan `test_ft5446u` 全绿（含 `CONFIG_OS_GPIO=n` 纯轮询编译测试）；`test_module_catalog.py` + `check_architecture_boundaries.py` 全绿；`ft5446u` 零 SoC/HAL/ARM 头文件依赖 |
 | **`INP-WP4`** | `modules/ICS/boards/ics-stm32h743xi/{module.json, devicetree/board.cs, configs/nsh.csconfig, README.md}`、`apps/testing/typed_input_test/{CMakeLists.txt, Kconfig, CSConfig.cs, Make.defs, Makefile, typed_input_test_main.c}` | WP3 | `ics-stm32h743xi` 与 `ics-stm32h723zg` 均 0 warning 编译链接通过；H723 `CONFIG_OS_INPUT=n` 且 DTB SHA-256 零漂移；`-fstack-usage` 复核无 `>= 1024 B` 帧；实板 `input_test info/monitor/snap/draw` 验收 |
 
 ### 验收试金石（Gate 1–8 预核）
 
 - **Gate 1（单固件多板）**：衍生板替换触控变换（如竖屏 90°）、切换为纯轮询（`IntPin = null`，由 `SchemaExtractor.cs:217` 原生放行）或省略可选别名 `touch`，均无需重编译固件（指纹恒定）；
-- **Gate 3（新外设族与片外器件）**：`CSConfig.Hardware`/`Config`/`Codegen`/`boot.c`/`dtb_decode.c`/`NuttXFamilyRegistry.cs` **0 行改动**，`modules/FocalTech` 不含任何芯片类型；
-- **Gate 4 & 5（类型一致与公开头隔离）**：DTB 字段表由 `offsetof`/`sizeof` 对照真实头文件生成；`modules/FocalTech` 仅包含公开 `<nuttx/typed/*.h>`；
+- **Gate 3（新外设族与片外器件）**：`CSConfig.Hardware`/`Config`/`Codegen`/`boot.c`/`dtb_decode.c`/`NuttXFamilyRegistry.cs` **0 行改动**，`modules/Panels` 不含任何芯片类型；
+- **Gate 4 & 5（类型一致与公开头隔离）**：DTB 字段表由 `offsetof`/`sizeof` 对照真实头文件生成；`modules/Panels` 仅包含公开 `<nuttx/typed/*.h>`；
 - **Gate 6（不可信 DTB）**：非法 `event_ring` 对齐/容量、`max_contacts > 10`、`transform_flags` 越界、caps↔ops 失配均在固件解码与注册阶段被安全拒绝；
 - **Gate 8（MCU 体量与零裸寄存器）**：零版本握手、零自研框架线程、零裸寄存器、零 `MAX_N` 静态池、零 `../` 包含路径。
