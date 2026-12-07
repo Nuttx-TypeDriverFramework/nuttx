@@ -386,15 +386,42 @@ void os_input_family_reset(void)
       if (d->initialized)
         {
           bool was_open;
+          bool wake_reader;
+          bool ctrl_locked;
           irqstate_t flags;
 
           flags = spin_lock_irqsave(&priv->session.lock);
-          was_open = priv->session.open;
           d->resetting = true;
-          priv->session.open = false;
-          priv->session.closing = false;
+          priv->session.closing = true;
+          priv->session.abort_seq++;
+          was_open = priv->session.open;
           d->listener = NULL;
           d->listener_mask = OS_INPUT_EV_NONE;
+          wake_reader = d->reader_waiting;
+          d->reader_waiting = false;
+          os_typed_listener_slot_drain_locked(&priv->listener_slot,
+                                              &priv->session.lock,
+                                              &flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
+
+          if (wake_reader)
+            {
+              (void)nxsem_post(&priv->rx_sem);
+            }
+
+          (void)os_typed_session_wait_quiesce(&priv->session,
+                                              OS_DEADLINE_INFINITE,
+                                              OS_DOMAIN_INPUT);
+
+          ctrl_locked =
+            os_typed_pi_lock_acquire(&priv->ctrl_lock,
+                                     OS_DEADLINE_INFINITE,
+                                     OS_DOMAIN_INPUT).code == OS_OK;
+
+          flags = spin_lock_irqsave(&priv->session.lock);
+          was_open = was_open || priv->session.open;
+          priv->session.open = false;
+          priv->session.closing = false;
           d->reader_busy = false;
           d->reader_waiting = false;
           d->overflow_latched = false;
@@ -409,20 +436,17 @@ void os_input_family_reset(void)
           if (was_open && d->hw != NULL && d->hw->ops != NULL &&
               d->hw->ops->stop != NULL)
             {
-              bool locked =
-                os_typed_pi_lock_acquire(&priv->ctrl_lock,
-                                         OS_DEADLINE_INFINITE,
-                                         OS_DOMAIN_INPUT).code == OS_OK;
               (void)d->hw->ops->stop(d->hw);
-              if (locked)
-                {
-                  os_typed_pi_lock_release(&priv->ctrl_lock);
-                }
             }
 
           if (d->hw != NULL)
             {
               d->hw->owner = NULL;
+            }
+
+          if (ctrl_locked)
+            {
+              os_typed_pi_lock_release(&priv->ctrl_lock);
             }
 
           (void)nxsem_destroy(&priv->rx_sem);

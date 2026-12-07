@@ -290,6 +290,18 @@ static void sdmmc_clear_abort_flags(os_sdmmc_slot *slot)
   spin_unlock_irqrestore(&priv->lock, flags);
 }
 
+static void sdmmc_clear_user_abort_if_present(os_sdmmc_slot *slot)
+{
+  sdmmc_sync_priv *priv = sdmmc_slot_priv(slot);
+  irqstate_t flags = spin_lock_irqsave(&priv->lock);
+
+  if (!priv->media_abort_pending)
+    {
+      slot->abort_requested = false;
+    }
+  spin_unlock_irqrestore(&priv->lock, flags);
+}
+
 static os_result sdmmc_enter_media_op(os_sdmmc_slot *slot)
 {
   sdmmc_sync_priv *priv = sdmmc_slot_priv(slot);
@@ -1352,27 +1364,64 @@ static uint32_t sdmmc_compute_max_batch_sectors(const os_sdmmc_slot *slot,
   return max_sectors > 0u ? max_sectors : 1u;
 }
 
-static uint32_t sdmmc_sector_wire_addr(const os_sdmmc_slot *slot, uint64_t lba)
+typedef struct sdmmc_media_snap
 {
-  return slot->high_capacity_lba
+  uint64_t sector_count;
+  uint32_t info_flags;
+  uint8_t  media_kind;
+  bool     high_capacity_lba;
+  bool     emmc_supports_trim;
+  bool     csd_write_protect;
+} sdmmc_media_snap;
+
+static os_result sdmmc_snapshot_media_locked(os_sdmmc_slot *slot,
+                                             sdmmc_media_snap *out)
+{
+  sdmmc_sync_priv *priv = sdmmc_slot_priv(slot);
+  irqstate_t flags = spin_lock_irqsave(&priv->lock);
+
+  if (!slot->card_initialized || priv->media_abort_pending)
+    {
+      spin_unlock_irqrestore(&priv->lock, flags);
+      return sdmmc_res(OS_MEDIA_CHANGED);
+    }
+
+  out->sector_count = slot->info.sector_count;
+  out->info_flags = slot->info.flags;
+  out->media_kind = slot->info.media_kind;
+  out->high_capacity_lba = slot->high_capacity_lba;
+  out->emmc_supports_trim = slot->emmc_supports_trim;
+  out->csd_write_protect = priv->csd_write_protect;
+  spin_unlock_irqrestore(&priv->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static uint32_t sdmmc_sector_wire_addr_hc(bool high_capacity_lba, uint64_t lba)
+{
+  return high_capacity_lba
            ? (uint32_t)lba
            : (uint32_t)(lba * (uint64_t)OS_SDMMC_SECTOR_BYTES);
 }
 
-static os_result sdmmc_validate_wire_span(const os_sdmmc_slot *slot,
-                                          uint64_t start_lba,
-                                          uint64_t sector_count)
+static uint32_t sdmmc_sector_wire_addr(const os_sdmmc_slot *slot, uint64_t lba)
+{
+  return sdmmc_sector_wire_addr_hc(slot->high_capacity_lba, lba);
+}
+
+static os_result sdmmc_validate_wire_span_snap(const sdmmc_media_snap *snap,
+                                               uint64_t start_lba,
+                                               uint64_t sector_count)
 {
   uint64_t last_lba;
 
-  if (sector_count == 0u || start_lba >= slot->info.sector_count ||
-      sector_count > (slot->info.sector_count - start_lba))
+  if (sector_count == 0u || start_lba >= snap->sector_count ||
+      sector_count > (snap->sector_count - start_lba))
     {
       return sdmmc_res(OS_INVALID_ARGUMENT);
     }
 
   last_lba = start_lba + sector_count - 1ULL;
-  if (slot->high_capacity_lba)
+  if (snap->high_capacity_lba)
     {
       if (last_lba > (uint64_t)UINT32_MAX)
         {
@@ -2478,12 +2527,23 @@ static os_result sdmmc_block_read(os_block_backend *hw,
       return sdmmc_res(OS_MEDIA_CHANGED);
     }
 
-  res = sdmmc_validate_wire_span(slot, start_lba, (uint64_t)sector_count);
-  if (res.code != OS_OK)
-    {
-      sdmmc_clear_abort_flags(slot);
-      return res;
-    }
+  {
+    sdmmc_media_snap snap;
+
+    res = sdmmc_snapshot_media_locked(slot, &snap);
+    if (res.code != OS_OK)
+      {
+        return res;
+      }
+
+    res = sdmmc_validate_wire_span_snap(&snap, start_lba,
+                                        (uint64_t)sector_count);
+    if (res.code != OS_OK)
+      {
+        sdmmc_clear_user_abort_if_present(slot);
+        return res;
+      }
+  }
 
   if (sdmmc_is_card_busy_pending(slot))
     {
@@ -2531,7 +2591,6 @@ static os_result sdmmc_block_write(os_block_backend *hw,
                                    os_deadline deadline)
 {
   os_sdmmc_slot *slot = OS_CONTAINER_OF(hw, os_sdmmc_slot, block_hw);
-  sdmmc_sync_priv *priv = sdmmc_slot_priv(slot);
   const os_block_family_config_t *fcfg = sdmmc_slot_fcfg(slot);
   uint64_t total_bytes;
   bool present = false;
@@ -2566,18 +2625,30 @@ static os_result sdmmc_block_write(os_block_backend *hw,
       sdmmc_clear_abort_flags(slot);
       return sdmmc_res(OS_MEDIA_CHANGED);
     }
-  if (wp || priv->csd_write_protect)
-    {
-      sdmmc_clear_abort_flags(slot);
-      return sdmmc_res(OS_PERMISSION_DENIED);
-    }
 
-  res = sdmmc_validate_wire_span(slot, start_lba, (uint64_t)sector_count);
-  if (res.code != OS_OK)
-    {
-      sdmmc_clear_abort_flags(slot);
-      return res;
-    }
+  {
+    sdmmc_media_snap snap;
+
+    res = sdmmc_snapshot_media_locked(slot, &snap);
+    if (res.code != OS_OK)
+      {
+        return res;
+      }
+
+    if (wp || snap.csd_write_protect)
+      {
+        sdmmc_clear_user_abort_if_present(slot);
+        return sdmmc_res(OS_PERMISSION_DENIED);
+      }
+
+    res = sdmmc_validate_wire_span_snap(&snap, start_lba,
+                                        (uint64_t)sector_count);
+    if (res.code != OS_OK)
+      {
+        sdmmc_clear_user_abort_if_present(slot);
+        return res;
+      }
+  }
 
   if (sdmmc_is_card_busy_pending(slot))
     {
@@ -2652,7 +2723,7 @@ static os_result sdmmc_block_trim(os_block_backend *hw,
                                   os_deadline deadline)
 {
   os_sdmmc_slot *slot = OS_CONTAINER_OF(hw, os_sdmmc_slot, block_hw);
-  sdmmc_sync_priv *priv = sdmmc_slot_priv(slot);
+  sdmmc_media_snap snap;
   bool present = false;
   bool wp = false;
   bool is_emmc;
@@ -2681,24 +2752,31 @@ static os_result sdmmc_block_trim(os_block_backend *hw,
       sdmmc_clear_abort_flags(slot);
       return sdmmc_res(OS_MEDIA_CHANGED);
     }
-  if (wp || priv->csd_write_protect)
+
+  res = sdmmc_snapshot_media_locked(slot, &snap);
+  if (res.code != OS_OK)
     {
-      sdmmc_clear_abort_flags(slot);
+      return res;
+    }
+
+  if (wp || snap.csd_write_protect)
+    {
+      sdmmc_clear_user_abort_if_present(slot);
       return sdmmc_res(OS_PERMISSION_DENIED);
     }
 
-  is_emmc = (slot->info.media_kind == OS_BLOCK_MEDIA_EMMC);
-  if ((slot->info.flags & OS_BLOCK_FLAG_SUPPORTS_TRIM) == 0u ||
-      (is_emmc && !slot->emmc_supports_trim))
+  is_emmc = (snap.media_kind == OS_BLOCK_MEDIA_EMMC);
+  if ((snap.info_flags & OS_BLOCK_FLAG_SUPPORTS_TRIM) == 0u ||
+      (is_emmc && !snap.emmc_supports_trim))
     {
-      sdmmc_clear_abort_flags(slot);
+      sdmmc_clear_user_abort_if_present(slot);
       return sdmmc_res(OS_UNSUPPORTED);
     }
 
-  res = sdmmc_validate_wire_span(slot, start_lba, sector_count);
+  res = sdmmc_validate_wire_span_snap(&snap, start_lba, sector_count);
   if (res.code != OS_OK)
     {
-      sdmmc_clear_abort_flags(slot);
+      sdmmc_clear_user_abort_if_present(slot);
       return res;
     }
 
@@ -2729,8 +2807,9 @@ static os_result sdmmc_block_trim(os_block_backend *hw,
         }
     }
 
-  first_wire = sdmmc_sector_wire_addr(slot, start_lba);
-  last_wire = sdmmc_sector_wire_addr(slot, start_lba + sector_count - 1ULL);
+  first_wire = sdmmc_sector_wire_addr_hc(snap.high_capacity_lba, start_lba);
+  last_wire = sdmmc_sector_wire_addr_hc(snap.high_capacity_lba,
+                                        start_lba + sector_count - 1ULL);
 
   /* Start erase block / group command (SD CMD32 / eMMC CMD35):
    * Per SD Spec §4.3.5.1 & JEDEC JESD84-B51 §6.6.9, if an earlier trim was

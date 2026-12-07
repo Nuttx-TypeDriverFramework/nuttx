@@ -276,11 +276,12 @@ static uint8_t *host_dma_heap_alloc(dma_heap_slot *slot,
 
       if (prefix > 0u && prefix < sizeof(host_dma_block))
         {
-          if (p > UINTPTR_MAX - eff_align)
+          uintptr_t min_split_p = blk_addr + 2u * sizeof(host_dma_block);
+          if (min_split_p < blk_addr || min_split_p > UINTPTR_MAX - mask)
             {
               continue;
             }
-          p += (uintptr_t)eff_align;
+          p = (min_split_p + mask) & ~mask;
           alloc_hdr_addr = p - sizeof(host_dma_block);
           prefix = (size_t)(alloc_hdr_addr - blk_addr);
         }
@@ -843,6 +844,11 @@ os_result os_dma_get_heap_info(uint32_t index,
     }
 
   flags = spin_lock_irqsave(&g_os_dma_lock);
+  if (g_os_dma_topology_updating)
+    {
+      spin_unlock_irqrestore(&g_os_dma_lock, flags);
+      return dma_res(OS_BUSY);
+    }
   for (h = g_os_dma_heaps_head; h != NULL; h = h->next)
     {
       if (!h->active)
@@ -1033,6 +1039,15 @@ static os_result acquire_heap_candidates(
       uint32_t i;
 
       flags = spin_lock_irqsave(&g_os_dma_lock);
+      if (g_os_dma_topology_updating)
+        {
+          spin_unlock_irqrestore(&g_os_dma_lock, flags);
+          if (is_heap)
+            {
+              dma_meta_free(buf);
+            }
+          return dma_res(OS_BUSY);
+        }
       if (!g_os_dma_has_topology)
         {
           spin_unlock_irqrestore(&g_os_dma_lock, flags);

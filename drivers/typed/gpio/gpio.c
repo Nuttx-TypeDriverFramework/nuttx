@@ -385,6 +385,38 @@ void os_gpio_family_reset(void)
 
       if (line->initialized)
         {
+          irqstate_t flags;
+          bool was_open;
+          bool wake_waiter;
+          bool cfg_locked;
+
+          flags = spin_lock_irqsave(&priv->session.lock);
+          priv->session.closing = true;
+          priv->session.abort_seq++;
+          was_open = priv->session.open;
+          wake_waiter = line->wait_busy;
+          line->listener = NULL;
+          line->listener_mask = OS_GPIO_EDGE_NONE;
+          line->irq_cfg_seq++;
+          os_typed_listener_slot_drain_locked(&priv->listener_slot,
+                                              &priv->session.lock,
+                                              &flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
+
+          if (wake_waiter)
+            {
+              (void)nxsem_post(&priv->wait_sem);
+            }
+
+          (void)os_typed_session_wait_quiesce(&priv->session,
+                                              OS_DEADLINE_INFINITE,
+                                              OS_DOMAIN_GPIO);
+
+          cfg_locked =
+            os_typed_pi_lock_acquire(&priv->irq_cfg_lock,
+                                     OS_DEADLINE_INFINITE,
+                                     OS_DOMAIN_GPIO).code == OS_OK;
+
           if ((line->config.caps & OS_GPIO_CAP_IRQ) != 0u &&
               line->hw != NULL && line->hw->ops != NULL &&
               line->hw->ops->set_irq_edge != NULL)
@@ -397,10 +429,15 @@ void os_gpio_family_reset(void)
           (void)wd_cancel(&priv->debounce_wdog);
 #endif
 
-          if (priv->session.open && line->hw != NULL &&
+          if (was_open && line->hw != NULL &&
               line->hw->ops != NULL && line->hw->ops->shutdown != NULL)
             {
               (void)line->hw->ops->shutdown(line->hw);
+            }
+
+          if (cfg_locked)
+            {
+              os_typed_pi_lock_release(&priv->irq_cfg_lock);
             }
 
           (void)nxsem_destroy(&priv->wait_sem);
@@ -1108,6 +1145,9 @@ os_result os_gpio_set_listener(os_gpio gpio,
           spin_unlock_irqrestore(&priv->session.lock, flags);
           (void)sync_hw_irq_edge(line);
           flags = spin_lock_irqsave(&priv->session.lock);
+          os_typed_listener_slot_drain_locked(&priv->listener_slot,
+                                              &priv->session.lock,
+                                              &flags);
         }
     }
 

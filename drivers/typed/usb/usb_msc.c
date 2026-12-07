@@ -67,6 +67,7 @@ typedef struct usb_msc_sync_priv
   pthread_t               svc_thread;
   bool                    svc_thread_valid;
 #endif
+  bool                    media_attaching;
 } usb_msc_sync_priv;
 
 _Static_assert(sizeof(os_usb_msc) == 4u,
@@ -418,6 +419,8 @@ static void msc_enter_need_reset(struct os_usb_msc_port *port,
   usb_msc_sync_priv *priv = msc_priv(port);
   uint8_t ep_in = os_usb_ep_addr_in(port->config.ep_bulk_in);
   uint8_t ep_out = os_usb_ep_addr_out(port->config.ep_bulk_out);
+  os_usb_dev_port *parent = NULL;
+  bool do_hw = false;
   uint32_t wake_bot = 0u;
   irqstate_t flags;
 
@@ -439,18 +442,21 @@ static void msc_enter_need_reset(struct os_usb_msc_port *port,
       port->csw_in_flight = false;
       port->conn_gen++;
       wake_bot = port->bot_waiters;
-      if (port->parent != NULL)
-        {
-          if (abort_eps)
-            {
-              os_usb_dev_ep_abort(port->parent, ep_in);
-              os_usb_dev_ep_abort(port->parent, ep_out);
-            }
-          (void)os_usb_dev_ep_stall(port->parent, ep_in, true);
-          (void)os_usb_dev_ep_stall(port->parent, ep_out, true);
-        }
+      parent = port->parent;
+      do_hw = (parent != NULL);
     }
   spin_unlock_irqrestore(&priv->session.lock, flags);
+
+  if (do_hw)
+    {
+      if (abort_eps)
+        {
+          os_usb_dev_ep_abort(parent, ep_in);
+          os_usb_dev_ep_abort(parent, ep_out);
+        }
+      (void)os_usb_dev_ep_stall(parent, ep_in, true);
+      (void)os_usb_dev_ep_stall(parent, ep_out, true);
+    }
 
   post_sem_n(&priv->bot_sem, wake_bot);
 }
@@ -461,34 +467,46 @@ static void msc_tx_csw_async(struct os_usb_msc_port *port,
 {
   usb_msc_sync_priv *priv = msc_priv(port);
   uint8_t ep_in = os_usb_ep_addr_in(port->config.ep_bulk_in);
+  os_usb_dev_port *parent;
   uint32_t wake_bot = 0u;
   bool rearm = false;
   os_result tx_res;
   irqstate_t flags;
 
   flags = spin_lock_irqsave(&priv->session.lock);
-  if (!port->configured || port->resetting || port->conn_gen != conn_gen)
+  if (!port->configured || port->resetting || port->conn_gen != conn_gen ||
+      port->parent == NULL)
     {
       spin_unlock_irqrestore(&priv->session.lock, flags);
       return;
     }
 
+  parent = port->parent;
   port->csw_pending = false;
   port->stalled_ep_addr = 0u;
   port->bot_stage = MSC_BOT_SEND_CSW;
   port->csw_in_flight = true;
   memcpy(port->config.cbw_csw_buf, csw, OS_USB_MSC_CSW_LEN);
-  tx_res = os_usb_dev_ep_tx(port->parent, ep_in,
+  spin_unlock_irqrestore(&priv->session.lock, flags);
+
+  tx_res = os_usb_dev_ep_tx(parent, ep_in,
                             port->config.cbw_csw_buf,
                             OS_USB_MSC_CSW_LEN);
   if (tx_res.code != OS_OK)
     {
-      port->csw_in_flight = false;
-      port->bot_stage = MSC_BOT_WAIT_CBW;
-      wake_bot = port->bot_waiters;
-      rearm = true;
+      flags = spin_lock_irqsave(&priv->session.lock);
+      if (port->configured && !port->resetting &&
+          port->conn_gen == conn_gen &&
+          port->bot_stage == MSC_BOT_SEND_CSW &&
+          port->csw_in_flight)
+        {
+          port->csw_in_flight = false;
+          port->bot_stage = MSC_BOT_WAIT_CBW;
+          wake_bot = port->bot_waiters;
+          rearm = true;
+        }
+      spin_unlock_irqrestore(&priv->session.lock, flags);
     }
-  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   post_sem_n(&priv->bot_sem, wake_bot);
   if (rearm)
@@ -678,7 +696,7 @@ static void msc_block_on_event(os_block_listener *self, uint32_t events)
     }
 
   flags = spin_lock_irqsave(&priv->session.lock);
-  if (port->initialized && port->media_attached)
+  if (port->initialized && (port->media_attached || priv->media_attaching))
     {
       port->media_removed_pending = true;
       wake_bot = port->bot_waiters;
@@ -1057,17 +1075,19 @@ static void msc_idle_finish_csw(struct os_usb_msc_port *port,
 
   if (stall_ep_addr != 0u)
     {
+      os_usb_dev_port *parent = port->parent;
+
       memcpy(port->csw_pending_buf, csw, OS_USB_MSC_CSW_LEN);
       port->csw_pending = true;
       port->stalled_ep_addr = stall_ep_addr;
       port->bot_stage = MSC_BOT_STALL_WAIT_CLEAR;
       wake_bot = port->bot_waiters;
-      if (port->parent != NULL)
-        {
-          (void)os_usb_dev_ep_stall(port->parent, stall_ep_addr, true);
-        }
       spin_unlock_irqrestore(&priv->session.lock, flags);
 
+      if (parent != NULL)
+        {
+          (void)os_usb_dev_ep_stall(parent, stall_ep_addr, true);
+        }
       post_sem_n(&priv->bot_sem, wake_bot);
       return;
     }
@@ -1163,30 +1183,44 @@ static void msc_idle_send_data_in(struct os_usb_msc_port *port,
   os_usb_put_le32(&csw[8], residue);
   csw[12] = OS_USB_MSC_CSW_STATUS_PASSED;
 
-  flags = spin_lock_irqsave(&priv->session.lock);
-  if (!port->configured || port->resetting || port->conn_gen != conn_gen ||
-      d_len > port->config.io_buf_bytes)
-    {
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      return;
-    }
+  {
+    os_usb_dev_port *parent;
 
-  memcpy(port->config.io_buf, data, d_len);
-  memcpy(port->csw_pending_buf, csw, OS_USB_MSC_CSW_LEN);
-  port->csw_pending = true;
-  port->stalled_ep_addr = stall_after;
-  port->bot_stage = MSC_BOT_DATA_IN;
-  tx_res = os_usb_dev_ep_tx(port->parent, ep_in,
-                            port->config.io_buf, d_len);
-  if (tx_res.code != OS_OK)
-    {
-      port->csw_pending = false;
-      port->stalled_ep_addr = 0u;
-      port->bot_stage = MSC_BOT_WAIT_CBW;
-      wake_bot = port->bot_waiters;
-      rearm = true;
-    }
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+    flags = spin_lock_irqsave(&priv->session.lock);
+    if (!port->configured || port->resetting || port->conn_gen != conn_gen ||
+        d_len > port->config.io_buf_bytes || port->parent == NULL)
+      {
+        spin_unlock_irqrestore(&priv->session.lock, flags);
+        return;
+      }
+
+    parent = port->parent;
+    memcpy(port->config.io_buf, data, d_len);
+    memcpy(port->csw_pending_buf, csw, OS_USB_MSC_CSW_LEN);
+    port->csw_pending = true;
+    port->stalled_ep_addr = stall_after;
+    port->bot_stage = MSC_BOT_DATA_IN;
+    spin_unlock_irqrestore(&priv->session.lock, flags);
+
+    tx_res = os_usb_dev_ep_tx(parent, ep_in,
+                              port->config.io_buf, d_len);
+    if (tx_res.code != OS_OK)
+      {
+        flags = spin_lock_irqsave(&priv->session.lock);
+        if (port->configured && !port->resetting &&
+            port->conn_gen == conn_gen &&
+            port->bot_stage == MSC_BOT_DATA_IN &&
+            port->csw_pending)
+          {
+            port->csw_pending = false;
+            port->stalled_ep_addr = 0u;
+            port->bot_stage = MSC_BOT_WAIT_CBW;
+            wake_bot = port->bot_waiters;
+            rearm = true;
+          }
+        spin_unlock_irqrestore(&priv->session.lock, flags);
+      }
+  }
 
   post_sem_n(&priv->bot_sem, wake_bot);
   if (rearm)
@@ -1282,6 +1316,8 @@ static void msc_fn_on_ep_in_done(os_usb_function *fn,
   usb_msc_sync_priv *priv = msc_priv(port);
   bool rearm_cbw = false;
   bool idle_send_csw = false;
+  uint8_t stall_ep = 0u;
+  os_usb_dev_port *stall_parent = NULL;
   uint8_t csw_copy[OS_USB_MSC_CSW_LEN];
   uint32_t conn_gen = 0u;
   uint32_t wake_bot = 0u;
@@ -1314,13 +1350,10 @@ static void msc_fn_on_ep_in_done(os_usb_function *fn,
         {
           if (port->stalled_ep_addr != 0u)
             {
-              uint8_t stall_ep = port->stalled_ep_addr;
+              stall_ep = port->stalled_ep_addr;
+              stall_parent = port->parent;
               port->bot_stage = MSC_BOT_STALL_WAIT_CLEAR;
               wake_bot = port->bot_waiters;
-              if (port->parent != NULL)
-                {
-                  (void)os_usb_dev_ep_stall(port->parent, stall_ep, true);
-                }
             }
           else
             {
@@ -1339,6 +1372,11 @@ static void msc_fn_on_ep_in_done(os_usb_function *fn,
         }
     }
   spin_unlock_irqrestore(&priv->session.lock, flags);
+
+  if (stall_ep != 0u && stall_parent != NULL)
+    {
+      (void)os_usb_dev_ep_stall(stall_parent, stall_ep, true);
+    }
 
   post_sem_n(&priv->bot_sem, wake_bot);
 
@@ -1448,6 +1486,8 @@ static void msc_fn_on_ep_clear_halt(os_usb_function *fn, uint8_t ep_addr)
   uint8_t ep_out = os_usb_ep_addr_out(port->config.ep_bulk_out);
   bool send_csw = false;
   bool arm_cbw = false;
+  bool restall = false;
+  os_usb_dev_port *restall_parent = NULL;
   uint8_t csw_copy[OS_USB_MSC_CSW_LEN];
   uint32_t conn_gen = 0u;
   uint32_t wake_bot = 0u;
@@ -1472,10 +1512,8 @@ static void msc_fn_on_ep_clear_halt(os_usb_function *fn, uint8_t ep_addr)
       if (!port->bot_reset_received)
         {
           /* BOT 1.0 §6.6.1: keep STALL until Reset Recovery BOT_RESET arrives */
-          if (port->parent != NULL)
-            {
-              (void)os_usb_dev_ep_stall(port->parent, ep_addr, true);
-            }
+          restall_parent = port->parent;
+          restall = (restall_parent != NULL);
         }
       else
         {
@@ -1509,6 +1547,11 @@ static void msc_fn_on_ep_clear_halt(os_usb_function *fn, uint8_t ep_addr)
       send_csw = true;
     }
   spin_unlock_irqrestore(&priv->session.lock, flags);
+
+  if (restall)
+    {
+      (void)os_usb_dev_ep_stall(restall_parent, ep_addr, true);
+    }
 
   post_sem_n(&priv->bot_sem, wake_bot);
 
@@ -1557,11 +1600,13 @@ static os_result msc_start_data_in(struct os_usb_msc_port *port,
 {
   usb_msc_sync_priv *priv = msc_priv(port);
   uint8_t ep_in = os_usb_ep_addr_in(port->config.ep_bulk_in);
+  os_usb_dev_port *parent;
   os_result res;
   irqstate_t flags;
 
   flags = spin_lock_irqsave(&priv->session.lock);
-  if (!port->configured || port->conn_gen != start_conn_gen)
+  if (!port->configured || port->conn_gen != start_conn_gen ||
+      port->parent == NULL)
     {
       spin_unlock_irqrestore(&priv->session.lock, flags);
       return usb_msc_res(OS_DISCONNECTED);
@@ -1573,18 +1618,25 @@ static os_result msc_start_data_in(struct os_usb_msc_port *port,
       spin_unlock_irqrestore(&priv->session.lock, flags);
       return usb_msc_res(OS_CANCELLED);
     }
+  parent = port->parent;
   port->bot_stage = MSC_BOT_DATA_IN;
   port->data_in_done = false;
   port->data_in_xferred = 0u;
+  spin_unlock_irqrestore(&priv->session.lock, flags);
+
   /* BOT fixed-length data phase: NEVER send extra trailing ZLP! */
-  res = os_usb_dev_ep_tx(port->parent, ep_in, buf, len);
+  res = os_usb_dev_ep_tx(parent, ep_in, buf, len);
   if (res.code != OS_OK)
     {
-      port->bot_stage = MSC_BOT_CBW_READY;
+      flags = spin_lock_irqsave(&priv->session.lock);
+      if (port->conn_gen == start_conn_gen &&
+          port->bot_stage == MSC_BOT_DATA_IN)
+        {
+          port->bot_stage = MSC_BOT_CBW_READY;
+        }
       spin_unlock_irqrestore(&priv->session.lock, flags);
       return usb_msc_norm_res(res);
     }
-  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   return OS_RESULT_OK;
 }
@@ -1613,12 +1665,14 @@ static os_result msc_await_data_in(struct os_usb_msc_port *port,
           os_typed_session_is_aborted_locked(&priv->session, start_abort) ||
           (is_service && port->service_stop_req))
         {
-          if (port->parent != NULL)
-            {
-              os_usb_dev_ep_abort(port->parent, ep_in);
-            }
+          os_usb_dev_port *parent = port->parent;
+
           port->data_in_done = false;
           spin_unlock_irqrestore(&priv->session.lock, flags);
+          if (parent != NULL)
+            {
+              os_usb_dev_ep_abort(parent, ep_in);
+            }
           return usb_msc_res(OS_CANCELLED);
         }
       if (port->data_in_done)
@@ -1646,16 +1700,17 @@ static os_result msc_await_data_in(struct os_usb_msc_port *port,
                                                          start_abort) ||
                       (is_service && port->service_stop_req);
           bool done = !disc && !canc && port->data_in_done;
-          if (done)
+          os_usb_dev_port *parent = port->parent;
+          bool do_abort = (!done && !disc && parent != NULL);
+          if (done || do_abort)
             {
-              port->data_in_done = false;
-            }
-          else if (!disc && port->parent != NULL)
-            {
-              os_usb_dev_ep_abort(port->parent, ep_in);
               port->data_in_done = false;
             }
           spin_unlock_irqrestore(&priv->session.lock, flags);
+          if (do_abort)
+            {
+              os_usb_dev_ep_abort(parent, ep_in);
+            }
           if (done)
             {
               return OS_RESULT_OK;
@@ -1698,11 +1753,13 @@ static os_result msc_start_data_out(struct os_usb_msc_port *port,
 {
   usb_msc_sync_priv *priv = msc_priv(port);
   uint8_t ep_out = os_usb_ep_addr_out(port->config.ep_bulk_out);
+  os_usb_dev_port *parent;
   os_result res;
   irqstate_t flags;
 
   flags = spin_lock_irqsave(&priv->session.lock);
-  if (!port->configured || port->conn_gen != start_conn_gen)
+  if (!port->configured || port->conn_gen != start_conn_gen ||
+      port->parent == NULL)
     {
       spin_unlock_irqrestore(&priv->session.lock, flags);
       return usb_msc_res(OS_DISCONNECTED);
@@ -1714,17 +1771,24 @@ static os_result msc_start_data_out(struct os_usb_msc_port *port,
       spin_unlock_irqrestore(&priv->session.lock, flags);
       return usb_msc_res(OS_CANCELLED);
     }
+  parent = port->parent;
   port->bot_stage = MSC_BOT_DATA_OUT;
   port->data_out_done = false;
   port->data_out_xferred = 0u;
-  res = os_usb_dev_ep_rx(port->parent, ep_out, buf, max_len);
+  spin_unlock_irqrestore(&priv->session.lock, flags);
+
+  res = os_usb_dev_ep_rx(parent, ep_out, buf, max_len);
   if (res.code != OS_OK)
     {
-      port->bot_stage = MSC_BOT_CBW_READY;
+      flags = spin_lock_irqsave(&priv->session.lock);
+      if (port->conn_gen == start_conn_gen &&
+          port->bot_stage == MSC_BOT_DATA_OUT)
+        {
+          port->bot_stage = MSC_BOT_CBW_READY;
+        }
       spin_unlock_irqrestore(&priv->session.lock, flags);
       return usb_msc_norm_res(res);
     }
-  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   return OS_RESULT_OK;
 }
@@ -1756,12 +1820,14 @@ static os_result msc_await_data_out(struct os_usb_msc_port *port,
           os_typed_session_is_aborted_locked(&priv->session, start_abort) ||
           (is_service && port->service_stop_req))
         {
-          if (port->parent != NULL)
-            {
-              os_usb_dev_ep_abort(port->parent, ep_out);
-            }
+          os_usb_dev_port *parent = port->parent;
+
           port->data_out_done = false;
           spin_unlock_irqrestore(&priv->session.lock, flags);
+          if (parent != NULL)
+            {
+              os_usb_dev_ep_abort(parent, ep_out);
+            }
           return usb_msc_res(OS_CANCELLED);
         }
       if (port->data_out_done)
@@ -1791,16 +1857,17 @@ static os_result msc_await_data_out(struct os_usb_msc_port *port,
                       (is_service && port->service_stop_req);
           bool done = !disc && !canc && port->data_out_done;
           uint32_t got = port->data_out_xferred;
-          if (done)
+          os_usb_dev_port *parent = port->parent;
+          bool do_abort = (!done && !disc && parent != NULL);
+          if (done || do_abort)
             {
-              port->data_out_done = false;
-            }
-          else if (!disc && port->parent != NULL)
-            {
-              os_usb_dev_ep_abort(port->parent, ep_out);
               port->data_out_done = false;
             }
           spin_unlock_irqrestore(&priv->session.lock, flags);
+          if (do_abort)
+            {
+              os_usb_dev_ep_abort(parent, ep_out);
+            }
           if (done)
             {
               *out_xferred = got;
@@ -1851,6 +1918,7 @@ static os_result msc_finish_csw(struct os_usb_msc_port *port,
 {
   usb_msc_sync_priv *priv = msc_priv(port);
   uint8_t ep_in = os_usb_ep_addr_in(port->config.ep_bulk_in);
+  os_usb_dev_port *parent;
   uint8_t csw[OS_USB_MSC_CSW_LEN];
   os_result res;
   irqstate_t flags;
@@ -1876,30 +1944,35 @@ static os_result msc_finish_csw(struct os_usb_msc_port *port,
           spin_unlock_irqrestore(&priv->session.lock, flags);
           return usb_msc_res(OS_DISCONNECTED);
         }
+      parent = port->parent;
       memcpy(port->csw_pending_buf, csw, OS_USB_MSC_CSW_LEN);
       port->csw_pending = true;
       port->stalled_ep_addr = stall_ep_addr;
       port->bot_stage = MSC_BOT_STALL_WAIT_CLEAR;
-      if (port->parent != NULL)
-        {
-          (void)os_usb_dev_ep_stall(port->parent, stall_ep_addr, true);
-        }
       spin_unlock_irqrestore(&priv->session.lock, flags);
+      if (parent != NULL)
+        {
+          (void)os_usb_dev_ep_stall(parent, stall_ep_addr, true);
+        }
       return OS_RESULT_OK;
     }
 
   flags = spin_lock_irqsave(&priv->session.lock);
-  if (!port->configured || port->resetting || port->conn_gen != start_conn_gen)
+  if (!port->configured || port->resetting ||
+      port->conn_gen != start_conn_gen || port->parent == NULL)
     {
       spin_unlock_irqrestore(&priv->session.lock, flags);
       return usb_msc_res(OS_DISCONNECTED);
     }
+  parent = port->parent;
   port->csw_pending = false;
   port->stalled_ep_addr = 0u;
   port->bot_stage = MSC_BOT_SEND_CSW;
   port->csw_in_flight = true;
   memcpy(port->config.cbw_csw_buf, csw, OS_USB_MSC_CSW_LEN);
-  res = os_usb_dev_ep_tx(port->parent, ep_in,
+  spin_unlock_irqrestore(&priv->session.lock, flags);
+
+  res = os_usb_dev_ep_tx(parent, ep_in,
                          port->config.cbw_csw_buf,
                          OS_USB_MSC_CSW_LEN);
   if (res.code != OS_OK)
@@ -1907,8 +1980,10 @@ static os_result msc_finish_csw(struct os_usb_msc_port *port,
       bool rearm = false;
       uint32_t wake_bot = 0u;
 
+      flags = spin_lock_irqsave(&priv->session.lock);
       if (port->bot_stage == MSC_BOT_SEND_CSW &&
-          port->conn_gen == start_conn_gen)
+          port->conn_gen == start_conn_gen &&
+          port->csw_in_flight)
         {
           port->csw_in_flight = false;
           port->bot_stage = MSC_BOT_WAIT_CBW;
@@ -1923,7 +1998,6 @@ static os_result msc_finish_csw(struct os_usb_msc_port *port,
         }
       return usb_msc_norm_res(res);
     }
-  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   /* Wait for CSW IN completion (on_ep_in_done auto-rearms next CBW) */
   for (;;)
@@ -2852,6 +2926,8 @@ static os_result msc_exec_write10_locked(struct os_usb_msc_port *port,
 
                   if (!tail_handled)
                     {
+                      os_usb_dev_port *abort_parent = NULL;
+
                       flags = spin_lock_irqsave(&priv->session.lock);
                       if (port->configured && !port->resetting &&
                           port->conn_gen == start_conn_gen)
@@ -2865,14 +2941,15 @@ static os_result msc_exec_write10_locked(struct os_usb_msc_port *port,
                                 }
                               usb_rx_total += got_next;
                             }
-                          if (port->parent != NULL)
-                            {
-                              os_usb_dev_ep_abort(port->parent, ep_out);
-                            }
+                          abort_parent = port->parent;
                           port->data_out_done = false;
                           port->data_out_xferred = 0u;
                         }
                       spin_unlock_irqrestore(&priv->session.lock, flags);
+                      if (abort_parent != NULL)
+                        {
+                          os_usb_dev_ep_abort(abort_parent, ep_out);
+                        }
                     }
                 }
 
@@ -3221,7 +3298,7 @@ static os_result msc_poll_step_port(struct os_usb_msc_port *port,
           return usb_msc_res(OS_CANCELLED);
         }
 
-      if (port->media_removed_pending)
+      if (port->media_attached && port->media_removed_pending)
         {
           media_lost = true;
         }
@@ -3255,7 +3332,16 @@ static os_result msc_poll_step_port(struct os_usb_msc_port *port,
                                        OS_DEADLINE_INFINITE,
                                        OS_DOMAIN_USB).code == OS_OK)
             {
-              msc_handle_media_lost_locked(port);
+              bool still_lost;
+
+              flags = spin_lock_irqsave(&priv->session.lock);
+              still_lost = port->media_attached && port->media_removed_pending;
+              spin_unlock_irqrestore(&priv->session.lock, flags);
+
+              if (still_lost)
+                {
+                  msc_handle_media_lost_locked(port);
+                }
               os_typed_pi_lock_release(&priv->media_lock);
             }
           return OS_RESULT_OK;
@@ -3293,8 +3379,9 @@ static os_result msc_poll_step_port(struct os_usb_msc_port *port,
           bool canc = priv->session.closing || port->resetting ||
                       (!is_service && priv->session.abort_seq != start_abort) ||
                       (is_service && port->service_stop_req);
-          bool pending_work = port->media_removed_pending ||
-                              (port->configured && port->cbw_ready);
+          bool pending_work =
+              (port->media_attached && port->media_removed_pending) ||
+              (port->configured && port->cbw_ready);
           bool disc = !port->configured;
           spin_unlock_irqrestore(&priv->session.lock, flags);
 
@@ -3334,7 +3421,8 @@ static void msc_service_loop(struct os_usb_msc_port *port)
           break;
         }
 
-      if (!port->configured && !port->media_removed_pending)
+      if (!port->configured &&
+          !(port->media_attached && port->media_removed_pending))
         {
           port->bot_waiters++;
           spin_unlock_irqrestore(&priv->session.lock, flags);
@@ -3356,11 +3444,6 @@ static void msc_service_loop(struct os_usb_msc_port *port)
       (void)msc_poll_step_port(port, 0u, OS_DEADLINE_MS(50u), true);
     }
 
-  flags = spin_lock_irqsave(&priv->session.lock);
-  port->service_running = false;
-  port->service_stop_req = false;
-  spin_unlock_irqrestore(&priv->session.lock, flags);
-
   (void)nxsem_post(&priv->svc_stopped_sem);
 }
 
@@ -3369,8 +3452,8 @@ static int msc_service_kthread(int argc, FAR char *argv[])
 {
   if (argc >= 2 && argv[1] != NULL)
     {
-      uint16_t slot = (uint16_t)strtoul(argv[1], NULL, 10);
-      struct os_usb_msc_port *port = find_msc_port_by_slot(slot);
+      struct os_usb_msc_port *port =
+        (struct os_usb_msc_port *)(uintptr_t)strtoull(argv[1], NULL, 16);
       if (port != NULL)
         {
           msc_service_loop(port);
@@ -3381,8 +3464,7 @@ static int msc_service_kthread(int argc, FAR char *argv[])
 #elif defined(_WIN32)
 static DWORD WINAPI msc_service_win32_thread(LPVOID arg)
 {
-  uint16_t slot = (uint16_t)(uintptr_t)arg;
-  struct os_usb_msc_port *port = find_msc_port_by_slot(slot);
+  struct os_usb_msc_port *port = (struct os_usb_msc_port *)arg;
   if (port != NULL)
     {
       msc_service_loop(port);
@@ -3392,8 +3474,7 @@ static DWORD WINAPI msc_service_win32_thread(LPVOID arg)
 #else
 static void *msc_service_pthread(void *arg)
 {
-  uint16_t slot = (uint16_t)(uintptr_t)arg;
-  struct os_usb_msc_port *port = find_msc_port_by_slot(slot);
+  struct os_usb_msc_port *port = (struct os_usb_msc_port *)arg;
   if (port != NULL)
     {
       msc_service_loop(port);
@@ -3454,6 +3535,10 @@ static os_result msc_service_stop_port(struct os_usb_msc_port *port,
           priv->svc_thread_valid = false;
         }
 #endif
+      flags = spin_lock_irqsave(&priv->session.lock);
+      port->service_running = false;
+      port->service_stop_req = false;
+      spin_unlock_irqrestore(&priv->session.lock, flags);
     }
 
   os_typed_pi_lock_release(&priv->svc_lock);
@@ -3607,19 +3692,7 @@ static os_result usb_msc_probe(const os_device_desc *dev)
   priv->svc_tid = -1;
 #endif
 
-  res = os_typed_reg_add(&g_msc_registry, &priv->reg_node);
-  if (res.code != OS_OK)
-    {
-      os_typed_listener_slot_destroy(&priv->listener_slot);
-      (void)nxsem_destroy(&priv->svc_stopped_sem);
-      (void)nxsem_destroy(&priv->event_wait_sem);
-      (void)nxsem_destroy(&priv->bot_sem);
-      os_typed_pi_lock_destroy(&priv->svc_lock);
-      os_typed_pi_lock_destroy(&priv->media_lock);
-      return usb_msc_norm_res(res);
-    }
-
-  res = os_typed_session_init(&priv->session, priv->reg_node.slot);
+  res = os_typed_session_init(&priv->session, 1u);
   if (res.code != OS_OK)
     {
       os_typed_listener_slot_destroy(&priv->listener_slot);
@@ -3648,7 +3721,23 @@ static os_result usb_msc_probe(const os_device_desc *dev)
       return usb_msc_norm_res(res);
     }
 
+  res = os_typed_reg_add(&g_msc_registry, &priv->reg_node);
+  if (res.code != OS_OK)
+    {
+      (void)os_usb_dev_unregister_function(parent, &port->fn);
+      port->initialized = false;
+      os_typed_session_destroy(&priv->session);
+      os_typed_listener_slot_destroy(&priv->listener_slot);
+      (void)nxsem_destroy(&priv->svc_stopped_sem);
+      (void)nxsem_destroy(&priv->event_wait_sem);
+      (void)nxsem_destroy(&priv->bot_sem);
+      os_typed_pi_lock_destroy(&priv->svc_lock);
+      os_typed_pi_lock_destroy(&priv->media_lock);
+      return usb_msc_norm_res(res);
+    }
+
   flags = spin_lock_irqsave(&priv->session.lock);
+  priv->session.slot = priv->reg_node.slot;
   port->registered = true;
   spin_unlock_irqrestore(&priv->session.lock, flags);
 
@@ -3700,6 +3789,10 @@ void os_usb_msc_family_reset(void)
           os_usb_dev_ep_abort(cur->parent,
                               os_usb_ep_addr_in(cur->config.ep_bulk_in));
           os_usb_dev_ep_abort(cur->parent,
+                              os_usb_ep_addr_out(cur->config.ep_bulk_out));
+          os_usb_dev_ep_close(cur->parent,
+                              os_usb_ep_addr_in(cur->config.ep_bulk_in));
+          os_usb_dev_ep_close(cur->parent,
                               os_usb_ep_addr_out(cur->config.ep_bulk_out));
         }
 
@@ -4188,6 +4281,11 @@ static os_result msc_attach_media_common(os_usb_msc msc,
     }
 
   /* Watch physical removal BEFORE opening block device to close hot-pull race */
+  flags = spin_lock_irqsave(&priv->session.lock);
+  port->media_removed_pending = false;
+  priv->media_attaching = true;
+  spin_unlock_irqrestore(&priv->session.lock, flags);
+
   memset(&priv->block_listener, 0, sizeof(priv->block_listener));
   priv->block_listener.on_event = msc_block_on_event;
   res = os_block_watch_media_device(block_dev,
@@ -4195,6 +4293,10 @@ static os_result msc_attach_media_common(os_usb_msc msc,
                                     OS_BLOCK_EV_MEDIA_REMOVED);
   if (res.code != OS_OK)
     {
+      flags = spin_lock_irqsave(&priv->session.lock);
+      priv->media_attaching = false;
+      port->media_removed_pending = false;
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       os_typed_pi_lock_release(&priv->media_lock);
       msc_release_op(port);
       return res;
@@ -4205,6 +4307,10 @@ static os_result msc_attach_media_common(os_usb_msc msc,
   res = os_block_open_device(block_dev, &blk);
   if (res.code != OS_OK)
     {
+      flags = spin_lock_irqsave(&priv->session.lock);
+      priv->media_attaching = false;
+      port->media_removed_pending = false;
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       msc_unwatch_block_locked(port);
       os_typed_pi_lock_release(&priv->media_lock);
       msc_release_op(port);
@@ -4218,6 +4324,10 @@ static os_result msc_attach_media_common(os_usb_msc msc,
       binfo.sector_count == 0u ||
       port->config.io_buf_bytes < binfo.sector_bytes)
     {
+      flags = spin_lock_irqsave(&priv->session.lock);
+      priv->media_attaching = false;
+      port->media_removed_pending = false;
+      spin_unlock_irqrestore(&priv->session.lock, flags);
       (void)os_block_close(blk, OS_DEADLINE_MS(200u));
       msc_unwatch_block_locked(port);
       os_typed_pi_lock_release(&priv->media_lock);
@@ -4228,6 +4338,18 @@ static os_result msc_attach_media_common(os_usb_msc msc,
   effective_ro = read_only || ((binfo.flags & OS_BLOCK_FLAG_READ_ONLY) != 0u);
 
   flags = spin_lock_irqsave(&priv->session.lock);
+  if (port->media_removed_pending)
+    {
+      priv->media_attaching = false;
+      port->media_removed_pending = false;
+      spin_unlock_irqrestore(&priv->session.lock, flags);
+      (void)os_block_close(blk, OS_DEADLINE_MS(200u));
+      msc_unwatch_block_locked(port);
+      os_typed_pi_lock_release(&priv->media_lock);
+      msc_release_op(port);
+      return usb_msc_res(OS_NO_MEDIA);
+    }
+  priv->media_attaching = false;
   port->blk = blk;
   port->media_attached = true;
   port->media_read_only = effective_ro;
@@ -4432,13 +4554,13 @@ os_result os_usb_msc_service_start(os_usb_msc msc,
 
 #ifdef __NuttX__
   {
-    char slot_str[16];
+    char ptr_str[24];
     FAR char *argv[2];
     pid_t tid;
 
-    snprintf(slot_str, sizeof(slot_str), "%u",
-             (unsigned int)priv->session.slot);
-    argv[0] = slot_str;
+    snprintf(ptr_str, sizeof(ptr_str), "%lx",
+             (unsigned long)(uintptr_t)port);
+    argv[0] = ptr_str;
     argv[1] = NULL;
 
     tid = kthread_create("usb_msc", prio, (int)stack_bytes,
@@ -4457,7 +4579,7 @@ os_result os_usb_msc_service_start(os_usb_msc msc,
 #elif defined(_WIN32)
   {
     HANDLE th = CreateThread(NULL, 0, msc_service_win32_thread,
-                             (LPVOID)(uintptr_t)priv->session.slot, 0, NULL);
+                             (LPVOID)port, 0, NULL);
     if (th == NULL)
       {
         flags = spin_lock_irqsave(&priv->session.lock);
@@ -4472,7 +4594,7 @@ os_result os_usb_msc_service_start(os_usb_msc msc,
 #else
   {
     if (pthread_create(&priv->svc_thread, NULL, msc_service_pthread,
-                       (void *)(uintptr_t)priv->session.slot) != 0)
+                       (void *)port) != 0)
       {
         flags = spin_lock_irqsave(&priv->session.lock);
         port->service_running = false;

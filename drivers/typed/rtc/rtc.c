@@ -807,24 +807,156 @@ void os_rtc_family_reset(void)
           uint8_t id;
           rtc_alarm_waiter *wake_head;
           os_rtc_session *sessions;
+          os_rtc_session *s;
           os_typed_watcher_cursor cursor;
           bool has_batch;
+          bool lc_locked;
+          bool hw_locked;
           irqstate_t flags;
+
+          /* Step 1: Abort all active sessions and wake alarm waiters BEFORE
+           * taking lifecycle_lock so any concurrent close() finishes cleanly.
+           */
+          flags = spin_lock_irqsave(&priv->lock);
+          for (s = d->sessions_head; s != NULL; s = s->next)
+            {
+              s->closing = true;
+              s->abort_seq++;
+            }
+          wake_head = detach_session_waiters_locked(priv, NULL);
+          spin_unlock_irqrestore(&priv->lock, flags);
+
+          post_detached_waiters(wake_head);
+
+          /* Step 2: Serialize against open/close via lifecycle_lock and block
+           * any further opens, then wait for all session active_ops to drain.
+           */
+          lc_locked =
+            os_typed_pi_lock_acquire(&priv->lifecycle_lock,
+                                     OS_DEADLINE_INFINITE,
+                                     OS_DOMAIN_RTC).code == OS_OK;
+
+          flags = spin_lock_irqsave(&priv->lock);
+          d->initialized = false;
+          d->registered = false;
+          for (s = d->sessions_head; s != NULL; s = s->next)
+            {
+              s->closing = true;
+              s->abort_seq++;
+            }
+          wake_head = detach_session_waiters_locked(priv, NULL);
+          spin_unlock_irqrestore(&priv->lock, flags);
+
+          post_detached_waiters(wake_head);
+
+          for (;;)
+            {
+              os_rtc_session *busy_s = NULL;
+              rtc_close_waiter cw;
+              bool cw_inited = false;
+              bool armed_cw = false;
+
+              flags = spin_lock_irqsave(&priv->lock);
+              for (s = d->sessions_head; s != NULL; s = s->next)
+                {
+                  if (s->active_ops > 0u)
+                    {
+                      busy_s = s;
+                      break;
+                    }
+                }
+              spin_unlock_irqrestore(&priv->lock, flags);
+
+              if (busy_s == NULL)
+                {
+                  break;
+                }
+
+              memset(&cw, 0, sizeof(cw));
+              if (nxsem_init(&cw.sem, 0, 0) == 0)
+                {
+                  (void)nxsem_set_protocol(&cw.sem, SEM_PRIO_NONE);
+                  cw_inited = true;
+                }
+
+              flags = spin_lock_irqsave(&priv->lock);
+              if (cw_inited && busy_s->active_ops > 0u &&
+                  busy_s->close_waiter == NULL)
+                {
+                  busy_s->close_waiter = &cw;
+                  armed_cw = true;
+                }
+              spin_unlock_irqrestore(&priv->lock, flags);
+
+              if (armed_cw)
+                {
+                  (void)os_typed_sem_wait_deadline(&cw.sem,
+                                                   OS_DEADLINE_INFINITE,
+                                                   OS_DOMAIN_RTC);
+                }
+              else
+                {
+                  os_typed_sleep_us(1000u);
+                }
+
+              if (cw_inited)
+                {
+                  (void)nxsem_destroy(&cw.sem);
+                }
+            }
+
+          /* Step 3: Serialize against hw_lock, drain all watchers strictly
+           * BEFORE clearing owner_id, and detach all sessions.
+           */
+          hw_locked =
+            os_typed_pi_lock_acquire(&priv->hw_lock,
+                                     OS_DEADLINE_INFINITE,
+                                     OS_DOMAIN_RTC).code == OS_OK;
 
           flags = spin_lock_irqsave(&priv->lock);
           armed_mask = d->alarm_armed_mask;
           alarm_count = d->info.alarm_count;
           d->alarm_armed_mask = 0u;
           d->alarm_fired_mask = 0u;
-          d->initialized = false;
-          d->registered = false;
-          wake_head = detach_session_waiters_locked(priv, NULL);
+          has_batch = os_typed_watcher_cursor_begin_locked(&priv->watchers,
+                                                           &cursor,
+                                                           OS_RTC_EV_ALL_ALARMS);
+          while (has_batch)
+            {
+              os_rtc_watcher *batch[OS_TYPED_WATCHER_BATCH];
+              uint32_t count = cursor.count;
+              uint32_t i;
+
+              for (i = 0u; i < count; i++)
+                {
+                  batch[i] =
+                    OS_CONTAINER_OF(cursor.batch[i], os_rtc_watcher, node);
+                  (void)os_typed_watcher_list_detach_locked(&priv->watchers,
+                                                            cursor.batch[i]);
+                }
+
+              has_batch = os_typed_watcher_cursor_next_unlock(&priv->watchers,
+                                                              &cursor,
+                                                              &priv->lock,
+                                                              flags);
+              flags = spin_lock_irqsave(&priv->lock);
+              for (i = 0u; i < count; i++)
+                {
+                  os_typed_watcher_list_drain_node_locked(&priv->watchers,
+                                                          &batch[i]->node,
+                                                          &priv->lock,
+                                                          &flags);
+                  batch[i]->owner_id = 0u;
+                }
+            }
+
+          os_typed_watcher_list_drain_all_locked(&priv->watchers,
+                                                 &priv->lock,
+                                                 &flags);
           sessions = d->sessions_head;
           d->sessions_head = NULL;
           d->open_count = 0u;
           spin_unlock_irqrestore(&priv->lock, flags);
-
-          post_detached_waiters(wake_head);
 
           if (hw != NULL)
             {
@@ -842,32 +974,14 @@ void os_rtc_family_reset(void)
               hw->owner = NULL;
             }
 
-          flags = spin_lock_irqsave(&priv->lock);
-          has_batch = os_typed_watcher_cursor_begin_locked(&priv->watchers,
-                                                           &cursor,
-                                                           OS_RTC_EV_ALL_ALARMS);
-          while (has_batch)
+          if (hw_locked)
             {
-              uint32_t i;
-
-              for (i = 0u; i < cursor.count; i++)
-                {
-                  os_rtc_watcher *w =
-                    OS_CONTAINER_OF(cursor.batch[i], os_rtc_watcher, node);
-                  w->owner_id = 0u;
-                }
-
-              has_batch = os_typed_watcher_cursor_next_unlock(&priv->watchers,
-                                                              &cursor,
-                                                              &priv->lock,
-                                                              flags);
-              flags = spin_lock_irqsave(&priv->lock);
+              os_typed_pi_lock_release(&priv->hw_lock);
             }
-
-          os_typed_watcher_list_drain_all_locked(&priv->watchers,
-                                                 &priv->lock,
-                                                 &flags);
-          spin_unlock_irqrestore(&priv->lock, flags);
+          if (lc_locked)
+            {
+              os_typed_pi_lock_release(&priv->lifecycle_lock);
+            }
 
           while (sessions != NULL)
             {
@@ -2152,11 +2266,11 @@ os_result os_rtc_remove_watcher(os_rtc rtc, os_rtc_watcher *watcher)
       return rtc_res(OS_NOT_FOUND);
     }
 
-  watcher->owner_id = 0u;
   os_typed_watcher_list_drain_node_locked(&priv->watchers,
                                           &watcher->node,
                                           &priv->lock,
                                           &flags);
+  watcher->owner_id = 0u;
   if (session->watcher_count > 0u)
     {
       session->watcher_count--;

@@ -256,7 +256,7 @@ static jpeg_hw_waiter *detach_session_waiters_locked(
   while (*pp != NULL)
     {
       jpeg_hw_waiter *cur = *pp;
-      if (cur->session == sess)
+      if (sess == NULL || cur->session == sess)
         {
           *pp = cur->next;
           cur->next = NULL;
@@ -553,14 +553,129 @@ void os_jpeg_family_reset(void)
       if (d->initialized)
         {
           bool was_open;
+          bool lc_locked;
           struct os_jpeg_session *s;
+          jpeg_hw_waiter *wake_waiters;
           irqstate_t flags;
+
+          /* Phase A: Serialize with open/close via lifecycle_lock to block new
+           * opens, mark all existing sessions closing + abort_seq++, signal
+           * abort to any running HW job, and wake all blocked HW-owner waiters.
+           */
+          lc_locked =
+            os_typed_pi_lock_acquire(&priv->lifecycle_lock,
+                                     OS_DEADLINE_INFINITE,
+                                     OS_DOMAIN_JPEG).code == OS_OK;
+
+          flags = spin_lock_irqsave(&priv->lock);
+          d->initialized = false;
+          d->registered = false;
+          for (s = d->sessions_head; s != NULL; s = s->next)
+            {
+              s->closing = true;
+              s->abort_seq++;
+            }
+          set_cancel_locked(d, priv, true);
+          if (d->job_active && d->hw != NULL && d->hw->ops != NULL &&
+              d->hw->ops->signal_abort != NULL)
+            {
+              d->hw->ops->signal_abort(d->hw);
+            }
+          wake_waiters = detach_session_waiters_locked(priv, NULL);
+          spin_unlock_irqrestore(&priv->lock, flags);
+
+          if (lc_locked)
+            {
+              os_typed_pi_lock_release(&priv->lifecycle_lock);
+            }
+
+          post_detached_waiters(wake_waiters);
+
+          /* Phase B: Wait OUTSIDE lifecycle_lock until all session active_ops
+           * and any concurrent close_in_progress complete cleanly.
+           */
+          for (;;)
+            {
+              bool has_close_in_progress = false;
+              bool has_active_ops = false;
+              jpeg_close_waiter cw;
+              bool cw_inited = false;
+              bool armed_cw = false;
+
+              flags = spin_lock_irqsave(&priv->lock);
+              for (s = d->sessions_head; s != NULL; s = s->next)
+                {
+                  if (s->close_in_progress)
+                    {
+                      has_close_in_progress = true;
+                    }
+                  if (s->active_ops > 0u)
+                    {
+                      has_active_ops = true;
+                    }
+                }
+              spin_unlock_irqrestore(&priv->lock, flags);
+
+              if (!has_close_in_progress && !has_active_ops)
+                {
+                  break;
+                }
+
+              if (has_active_ops)
+                {
+                  memset(&cw, 0, sizeof(cw));
+                  if (nxsem_init(&cw.sem, 0, 0) == 0)
+                    {
+                      (void)nxsem_set_protocol(&cw.sem, SEM_PRIO_NONE);
+                      cw_inited = true;
+                    }
+
+                  flags = spin_lock_irqsave(&priv->lock);
+                  for (s = d->sessions_head; s != NULL; s = s->next)
+                    {
+                      if (s->active_ops > 0u && s->close_waiter == NULL &&
+                          cw_inited)
+                        {
+                          s->close_waiter = &cw;
+                          armed_cw = true;
+                          break;
+                        }
+                    }
+                  spin_unlock_irqrestore(&priv->lock, flags);
+
+                  if (armed_cw)
+                    {
+                      (void)os_typed_sem_wait_deadline(&cw.sem,
+                                                       OS_DEADLINE_INFINITE,
+                                                       OS_DOMAIN_JPEG);
+                    }
+                  else
+                    {
+                      os_typed_sleep_us(1000u);
+                    }
+
+                  if (cw_inited)
+                    {
+                      (void)nxsem_destroy(&cw.sem);
+                    }
+                }
+              else
+                {
+                  os_typed_sleep_us(1000u);
+                }
+            }
+
+          /* Phase C: Re-acquire lifecycle_lock, detach sessions, tear down HW,
+           * free dynamic sessions, and destroy sync primitives.
+           */
+          lc_locked =
+            os_typed_pi_lock_acquire(&priv->lifecycle_lock,
+                                     OS_DEADLINE_INFINITE,
+                                     OS_DOMAIN_JPEG).code == OS_OK;
 
           flags = spin_lock_irqsave(&priv->lock);
           was_open = (d->open_count > 0u);
-          set_cancel_locked(d, priv, true);
           d->job_active = false;
-          d->initialized = false;
           d->open_count = 0u;
           s = d->sessions_head;
           d->sessions_head = NULL;
@@ -580,16 +695,21 @@ void os_jpeg_family_reset(void)
                 }
             }
 
+          if (d->hw != NULL)
+            {
+              d->hw->owner = NULL;
+            }
+
+          if (lc_locked)
+            {
+              os_typed_pi_lock_release(&priv->lifecycle_lock);
+            }
+
           while (s != NULL)
             {
               struct os_jpeg_session *s_next = s->next;
               os_typed_free(s);
               s = s_next;
-            }
-
-          if (d->hw != NULL)
-            {
-              d->hw->owner = NULL;
             }
 
           os_typed_pi_lock_destroy(&priv->lifecycle_lock);

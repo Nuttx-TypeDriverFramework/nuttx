@@ -1377,11 +1377,29 @@ static os_result setup_spi_dma_streams(os_spi_bus *bus,
     {
       if (tx_buf != NULL)
         {
-          os_dma_stream tx_probe;
+          os_dma_stream probe;
+          uint32_t rx_head = 0u;
+          uint16_t tx_align = bus->config.dma.tx_align_bytes > 1u ?
+                              bus->config.dma.tx_align_bytes : 1u;
           bool tx_bounces;
 
-          memset(&tx_probe, 0, sizeof(tx_probe));
-          res = os_dma_stream_init_tx(&tx_probe,
+          memset(&probe, 0, sizeof(probe));
+          res = os_dma_stream_init_rx(&probe,
+                                      bus->config.dma.rx_master_id,
+                                      rx_buf,
+                                      len,
+                                      bus->config.dma.rx_align_bytes,
+                                      max_step,
+                                      true);
+          if (res.code != OS_OK)
+            {
+              return res;
+            }
+          rx_head = probe.mid_start;
+          os_dma_stream_close(&probe);
+
+          memset(&probe, 0, sizeof(probe));
+          res = os_dma_stream_init_tx(&probe,
                                       bus->config.dma.tx_master_id,
                                       tx_buf,
                                       len,
@@ -1393,20 +1411,55 @@ static os_result setup_spi_dma_streams(os_spi_bus *bus,
               return res;
             }
 
-          tx_bounces = (tx_probe.mid_start > 0u || tx_probe.mid_end < len);
-          os_dma_stream_close(&tx_probe);
+          tx_bounces = (probe.mid_start > 0u || probe.mid_end < len);
+          os_dma_stream_close(&probe);
 
-          if (tx_bounces)
+          if (tx_bounces || (tx_align > 1u && (rx_head % tx_align) != 0u))
             {
               uint32_t max_tx_blk =
                 os_dma_max_bounce_block(bus->config.dma.tx_master_id);
+              uint32_t tx_cap;
               if (max_tx_blk == 0u)
                 {
                   return os_typed_res(OS_DMA_UNREACHABLE, OS_DOMAIN_MEMORY, 0u, 0u);
                 }
-              if (max_tx_blk < max_step)
+              tx_cap = (max_tx_blk / tx_align) * tx_align;
+              if (tx_cap == 0u)
                 {
-                  max_step = max_tx_blk;
+                  return os_typed_res(OS_NO_MEMORY, OS_DOMAIN_MEMORY, 0u, 0u);
+                }
+              if (tx_cap < max_step)
+                {
+                  max_step = tx_cap;
+                }
+            }
+          else if (tx_align > 1u && len > max_step &&
+                   (max_step % tx_align) != 0u)
+            {
+              if (max_step >= tx_align)
+                {
+                  max_step = (max_step / tx_align) * tx_align;
+                }
+              else
+                {
+                  uint32_t max_tx_blk =
+                    os_dma_max_bounce_block(bus->config.dma.tx_master_id);
+                  uint32_t tx_cap;
+                  if (max_tx_blk == 0u)
+                    {
+                      return os_typed_res(OS_DMA_UNREACHABLE, OS_DOMAIN_MEMORY,
+                                          0u, 0u);
+                    }
+                  tx_cap = (max_tx_blk / tx_align) * tx_align;
+                  if (tx_cap == 0u)
+                    {
+                      return os_typed_res(OS_NO_MEMORY, OS_DOMAIN_MEMORY,
+                                          0u, 0u);
+                    }
+                  if (tx_cap < max_step)
+                    {
+                      max_step = tx_cap;
+                    }
                 }
             }
         }

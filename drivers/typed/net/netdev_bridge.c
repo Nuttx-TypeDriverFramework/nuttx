@@ -196,6 +196,16 @@ static int bridge_lower_ifup(FAR struct netdev_lowerhalf_s *dev)
 {
   netdev_bridge_priv *b = bridge_from_lower(dev);
   os_result res;
+  bool reg;
+  irqstate_t flags;
+
+  flags = spin_lock_irqsave(&b->lock);
+  reg = b->registered;
+  spin_unlock_irqrestore(&b->lock, flags);
+  if (!reg)
+    {
+      return -ENODEV;
+    }
 
   if (b->bridge == NULL || b->bridge->ops == NULL)
     {
@@ -567,9 +577,13 @@ void os_netdev_bridge_unregister(os_netdev_bridge *bridge)
   (void)work_cancel_sync(LPWORK, &b->carrier_work);
   (void)work_cancel_sync(LPWORK, &b->carrier_work);
 
-  bridge_drain_all_tx(b);
+  netdev_lower_carrier_off(&b->lower);
+
+  (void)netdev_ifdown(&b->lower.netdev);
 
   (void)netdev_lower_unregister(&b->lower);
+
+  bridge_drain_all_tx(b);
   bridge->registered = false;
   bridge->ifname[0] = '\0';
   bridge->ops = NULL;

@@ -548,14 +548,21 @@ static void eth_bridge_tx_abort(os_netdev_bridge *bridge, uint32_t token)
 static uint32_t eth_bridge_tx_reclaim_poll(os_netdev_bridge *bridge)
 {
   os_eth_dev *port = OS_CONTAINER_OF(bridge, os_eth_dev, bridge);
+  eth_sync_priv *priv = eth_priv(port);
+  bool active;
+  irqstate_t flags;
 
-  if (port->hw != NULL && port->hw->ops != NULL &&
-      port->hw->ops->tx_reclaim_poll != NULL)
+  flags = spin_lock_irqsave(&priv->session.lock);
+  active = port->initialized && !port->resetting && port->ifup;
+  spin_unlock_irqrestore(&priv->session.lock, flags);
+
+  if (!active || port->hw == NULL || port->hw->ops == NULL ||
+      port->hw->ops->tx_reclaim_poll == NULL)
     {
-      return port->hw->ops->tx_reclaim_poll(port->hw);
+      return 0u;
     }
 
-  return 0u;
+  return port->hw->ops->tx_reclaim_poll(port->hw);
 }
 
 static bool eth_bridge_rx_peek(os_netdev_bridge *bridge,
@@ -628,6 +635,18 @@ static os_result eth_bridge_addmac(os_netdev_bridge *bridge,
                                    const uint8_t mac[6])
 {
   os_eth_dev *port = OS_CONTAINER_OF(bridge, os_eth_dev, bridge);
+  eth_sync_priv *priv = eth_priv(port);
+  bool active;
+  irqstate_t flags;
+
+  flags = spin_lock_irqsave(&priv->session.lock);
+  active = port->initialized && !port->resetting;
+  spin_unlock_irqrestore(&priv->session.lock, flags);
+
+  if (!active)
+    {
+      return eth_res(OS_UNAVAILABLE);
+    }
 
   if (port->hw == NULL || port->hw->ops == NULL ||
       port->hw->ops->addmac == NULL)
@@ -642,6 +661,18 @@ static os_result eth_bridge_rmmac(os_netdev_bridge *bridge,
                                   const uint8_t mac[6])
 {
   os_eth_dev *port = OS_CONTAINER_OF(bridge, os_eth_dev, bridge);
+  eth_sync_priv *priv = eth_priv(port);
+  bool active;
+  irqstate_t flags;
+
+  flags = spin_lock_irqsave(&priv->session.lock);
+  active = port->initialized && !port->resetting;
+  spin_unlock_irqrestore(&priv->session.lock, flags);
+
+  if (!active)
+    {
+      return eth_res(OS_UNAVAILABLE);
+    }
 
   if (port->hw == NULL || port->hw->ops == NULL ||
       port->hw->ops->rmmac == NULL)
@@ -736,6 +767,10 @@ os_eth_dev *os_eth_backend_register(const os_device_desc *dev,
     }
 
   port = (os_eth_dev *)(uintptr_t)dev->runtime;
+  if (port->initialized || port->registered)
+    {
+      return NULL;
+    }
   memset(port, 0, sizeof(*port));
 
   priv = eth_priv(port);
@@ -956,7 +991,15 @@ void os_eth_family_reset(void)
       cur->next = NULL;
       cur->slot = 0u;
 
+      if (!port->initialized)
+        {
+          cur = next;
+          continue;
+        }
+
       flags = spin_lock_irqsave(&priv->session.lock);
+      priv->session.closing = true;
+      priv->session.abort_seq++;
       port->resetting = true;
       port->registered = false;
       port->ifup = false;
@@ -966,18 +1009,33 @@ void os_eth_family_reset(void)
       port->listener = NULL;
       port->listener_mask = 0u;
       port->rx_pending_valid = false;
+      os_typed_listener_slot_drain_locked(&priv->listener_slot,
+                                          &priv->session.lock,
+                                          &flags);
       phy = port->phy;
       hw = port->hw;
       spin_unlock_irqrestore(&priv->session.lock, flags);
 
-      /* FIRST cancel link_work and shut down child PHY (while MDIO is live)
-       * then stop MAC hardware & IRQs so zero new ISR or LPWORK callbacks can
-       * fire into the netdev bridge, THEN unregister the netdev bridge cleanly.
+      (void)os_typed_session_wait_quiesce(&priv->session,
+                                          OS_DEADLINE_INFINITE,
+                                          OS_DOMAIN_NET);
+
+      /* FIRST cancel link_work, drain any in-flight MDIO lock holder, and shut
+       * down child PHY (while MAC MDIO hardware is still powered), then stop
+       * MAC hardware & IRQs so zero new ISR or LPWORK callbacks can fire into
+       * the netdev bridge, THEN unregister the netdev bridge cleanly.
        */
 #ifdef __NuttX__
       (void)work_cancel_sync(LPWORK, &priv->link_work);
       (void)work_cancel_sync(LPWORK, &priv->link_work);
 #endif
+
+      if (os_typed_pi_lock_acquire(&priv->mdio_lock,
+                                   OS_DEADLINE_INFINITE,
+                                   OS_DOMAIN_NET).code == OS_OK)
+        {
+          os_typed_pi_lock_release(&priv->mdio_lock);
+        }
 
       if (phy != NULL && phy->ops != NULL && phy->ops->shutdown != NULL)
         {

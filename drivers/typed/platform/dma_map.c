@@ -876,6 +876,10 @@ os_result os_dma_stream_next(os_dma_stream *stream,
               ((step_len + (align - 1u)) & ~(align - 1u)) > max_blk)
             {
               step_len = (max_blk / align) * align;
+              if (step_len == 0u)
+                {
+                  return dma_res(OS_NO_MEMORY);
+                }
             }
         }
       else

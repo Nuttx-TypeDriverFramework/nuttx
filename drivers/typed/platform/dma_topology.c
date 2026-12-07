@@ -471,6 +471,26 @@ static os_result build_topology_plan(const os_memory_topology *topo,
   return OS_RESULT_OK;
 }
 
+static bool plan_needs_backend_init(const planned_heap *p)
+{
+  if (p->matched_slot != NULL)
+    {
+      return false;
+    }
+#ifdef __NuttX__
+  if (p->use_krn_heap)
+    {
+      return false;
+    }
+#else
+  if (p->use_krn_heap && p->cpu_base == 0u)
+    {
+      return false;
+    }
+#endif
+  return p->size > 0u;
+}
+
 static void cleanup_created_plan_slots(planned_heap *plan, uint32_t limit)
 {
   uint32_t i;
@@ -630,7 +650,8 @@ os_result os_dma_set_memory_topology(const os_memory_topology *topo)
             }
           if (h->use_krn_heap == plan[i].use_krn_heap &&
               h->cpu_base == plan[i].cpu_base &&
-              h->size == plan[i].size)
+              h->size == plan[i].size &&
+              os_typed_ascii_ieq(h->name, plan[i].name))
             {
               plan[i].matched_slot = h;
               h->marked_keep = true;
@@ -654,7 +675,9 @@ os_result os_dma_set_memory_topology(const os_memory_topology *topo)
     }
   spin_unlock_irqrestore(&g_os_dma_lock, flags);
 
-  /* Phase 2: Allocate and initialize new heap nodes OUTSIDE g_os_dma_lock */
+  /* Phase 2A: Pre-allocate ALL new heap slot structs OUTSIDE g_os_dma_lock
+   * before retiring or initializing any overlapping physical RAM.
+   */
   for (i = 0u; i < plan_count; i++)
     {
       dma_heap_slot *node;
@@ -679,31 +702,114 @@ os_result os_dma_set_memory_topology(const os_memory_topology *topo)
         {
           node->backend.mm_heap = KRN_HEAP;
           node->backend.heap_owner = NULL;
-          plan[i].created_slot = node;
-          continue;
-        }
-#else
-      if (plan[i].use_krn_heap && plan[i].cpu_base == 0u)
-        {
-          plan[i].created_slot = node;
-          continue;
         }
 #endif
+      plan[i].created_slot = node;
+    }
+
+  /* Phase 2B: Re-verify zero live allocations/ops on unmatched heaps, then
+   * retire, destroy, and unlink any unmatched active non-KRN heap whose
+   * physical RAM overlaps a new plan[i] strictly BEFORE calling
+   * os_dma_priv_backend_init() on the overlapping new heap.
+   */
+  {
+    dma_heap_slot *pre_retire_head = NULL;
+
+    flags = spin_lock_irqsave(&g_os_dma_lock);
+    if (g_os_dma_active_mappings > 0u || os_dma_priv_any_heap_op_active_locked())
+      {
+        g_os_dma_topology_updating = false;
+        spin_unlock_irqrestore(&g_os_dma_lock, flags);
+        cleanup_created_plan_slots(plan, plan_count);
+        dma_meta_free(new_windows);
+        dma_meta_free(plan);
+        return dma_res(OS_BUSY);
+      }
+
+    for (h = g_os_dma_heaps_head; h != NULL; h = h->next)
+      {
+        if (h->active && !h->marked_keep &&
+            (h->alloc_count > 0u || h->active_ops > 0u))
+          {
+            g_os_dma_topology_updating = false;
+            spin_unlock_irqrestore(&g_os_dma_lock, flags);
+            cleanup_created_plan_slots(plan, plan_count);
+            dma_meta_free(new_windows);
+            dma_meta_free(plan);
+            return dma_res(OS_BUSY);
+          }
+      }
+
+    for (h = g_os_dma_heaps_head; h != NULL; h = h->next)
+      {
+        bool overlaps_new = false;
+
+        if (!h->active || h->marked_keep || h->use_krn_heap ||
+            h->is_external || h->size == 0u)
+          {
+            continue;
+          }
+
+        for (i = 0u; i < plan_count; i++)
+          {
+            if (plan_needs_backend_init(&plan[i]) &&
+                os_dma_priv_ranges_overlap(h->cpu_base, h->size,
+                                           plan[i].cpu_base, plan[i].size))
+              {
+                overlaps_new = true;
+                break;
+              }
+          }
+
+        if (overlaps_new)
+          {
+            h->active = false;
+            h->generation++;
+            h->retiring = true;
+            h->retire_next = pre_retire_head;
+            pre_retire_head = h;
+            if (g_os_dma_heap_count > 0u)
+              {
+                g_os_dma_heap_count--;
+              }
+          }
+      }
+    spin_unlock_irqrestore(&g_os_dma_lock, flags);
+
+    if (pre_retire_head != NULL)
+      {
+        os_dma_priv_destroy_retired_list(pre_retire_head);
+
+        flags = spin_lock_irqsave(&g_os_dma_lock);
+        os_dma_priv_unlink_retiring_heaps_locked();
+        spin_unlock_irqrestore(&g_os_dma_lock, flags);
+
+        os_dma_priv_free_retired_nodes(pre_retire_head);
+        pre_retire_head = NULL;
+      }
+  }
+
+  /* Phase 2C: Initialize new heap backends OUTSIDE g_os_dma_lock */
+  for (i = 0u; i < plan_count; i++)
+    {
+      dma_heap_slot *node = plan[i].created_slot;
+
+      if (!plan_needs_backend_init(&plan[i]))
+        {
+          continue;
+        }
 
       if (!os_dma_priv_backend_init(node->name,
-                            plan[i].cpu_base,
-                            plan[i].size,
-                            &node->backend))
+                                    plan[i].cpu_base,
+                                    plan[i].size,
+                                    &node->backend))
         {
-          dma_meta_free(node);
-          cleanup_created_plan_slots(plan, i);
+          cleanup_created_plan_slots(plan, plan_count);
           dma_meta_free(new_windows);
           dma_meta_free(plan);
           os_dma_priv_finish_topology_update_unlock();
           return dma_res(OS_NO_MEMORY);
         }
-
-      plan[i].created_slot = node;
     }
 
   /* Phase 3: Atomically commit new windows[] + heap linked list under lock */

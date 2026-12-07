@@ -20,16 +20,26 @@
 #  define CONFIG_OS_DISPLAY_MAX_DIRTY_RECTS 16u
 #endif
 
+typedef struct display_seq_waiter
+{
+  struct display_seq_waiter *next;
+  struct display_seq_waiter *wake_next;
+  sem_t                      sem;
+  uint64_t                   target_seq;
+  uint64_t                   reached_seq;
+  uint16_t                   result_code;
+  bool                       linked;
+  bool                       done;
+} display_seq_waiter;
+
 typedef struct display_sync_state
 {
   os_typed_reg_node      reg_node;
   os_typed_session       session;
   os_typed_listener_slot listener_slot;
   os_typed_pi_lock       op_lock;
-  sem_t                  reload_sem;
-  sem_t                  vsync_sem;
-  uint32_t               reload_waiters;
-  uint32_t               vsync_waiters;
+  display_seq_waiter    *reload_waiters_head;
+  display_seq_waiter    *vsync_waiters_head;
 } display_sync_state;
 
 _Static_assert(sizeof(display_sync_state) <=
@@ -212,9 +222,15 @@ static void invoke_acquired_listener(os_display_dev *d,
                                      os_display_listener *l,
                                      uint32_t matched);
 
+static display_seq_waiter *detach_seq_waiters_locked(
+    display_seq_waiter **head,
+    bool wake_all,
+    uint64_t current_seq,
+    uint16_t fail_code);
+
 static void latch_submit_io_fault_locked(os_display_dev *d,
-                                         uint32_t *out_reload_w,
-                                         uint32_t *out_vsync_w,
+                                         display_seq_waiter **out_reload_wake,
+                                         display_seq_waiter **out_vsync_wake,
                                          os_display_listener **out_listener,
                                          uint32_t *out_matched)
 {
@@ -222,8 +238,10 @@ static void latch_submit_io_fault_locked(os_display_dev *d,
 
   d->tx_error_count = os_typed_sat_add_u32(d->tx_error_count, 1u);
   d->faulted = true;
-  *out_reload_w = priv->reload_waiters;
-  *out_vsync_w = priv->vsync_waiters;
+  *out_reload_wake = detach_seq_waiters_locked(&priv->reload_waiters_head,
+                                               true, 0u, OS_IO_ERROR);
+  *out_vsync_wake = detach_seq_waiters_locked(&priv->vsync_waiters_head,
+                                              true, 0u, OS_IO_ERROR);
   *out_listener = acquire_listener_locked(d, OS_DISPLAY_EV_ERROR, out_matched);
 }
 
@@ -415,72 +433,110 @@ static void release_active_op(os_display_dev *d)
   os_typed_session_release_op(&dev_priv(d)->session);
 }
 
-static void wake_waiters(display_sync_state *priv,
-                         uint32_t reload_w,
-                         uint32_t vsync_w)
+static display_seq_waiter *detach_seq_waiters_locked(
+    display_seq_waiter **head,
+    bool wake_all,
+    uint64_t current_seq,
+    uint16_t fail_code)
 {
-  if (reload_w > 0u)
-    {
-      os_typed_sem_post_n(&priv->reload_sem, reload_w);
-    }
-  if (vsync_w > 0u)
-    {
-      os_typed_sem_post_n(&priv->vsync_sem, vsync_w);
-    }
-}
+  display_seq_waiter **pp = head;
+  display_seq_waiter *wake_head = NULL;
+  display_seq_waiter **wake_tail = &wake_head;
 
-static os_result wait_seq_loop(os_display_dev *d,
-                               sem_t *sem,
-                               uint32_t *waiters_ptr,
-                               const uint64_t *seq_ptr,
-                               uint64_t target_seq,
-                               uint32_t start_epoch,
-                               uint64_t *out_seq,
-                               os_deadline deadline)
-{
-  display_sync_state *priv = dev_priv(d);
-  os_result res;
-
-  for (;;)
+  while (*pp != NULL)
     {
-      os_result wait_res = os_typed_sem_wait_deadline(sem, deadline,
-                                                      OS_DOMAIN_DISPLAY);
-      irqstate_t flags = spin_lock_irqsave(&priv->session.lock);
-
-      if (os_typed_session_is_aborted_locked(&priv->session, start_epoch) ||
-          d->power == OS_DISPLAY_POWER_OFF)
+      display_seq_waiter *w = *pp;
+      if (wake_all || current_seq >= w->target_seq)
         {
-          res = disp_res(OS_CANCELLED);
-        }
-      else if (d->faulted)
-        {
-          res = disp_res(OS_IO_ERROR);
-        }
-      else if (*seq_ptr >= target_seq)
-        {
-          if (out_seq != NULL)
-            {
-              *out_seq = *seq_ptr;
-            }
-          res = OS_RESULT_OK;
-        }
-      else if (wait_res.code != OS_OK)
-        {
-          res = os_typed_norm_res(wait_res, OS_DOMAIN_DISPLAY);
+          *pp = w->next;
+          w->next = NULL;
+          w->linked = false;
+          w->done = true;
+          w->reached_seq = current_seq;
+          w->result_code = wake_all ? fail_code : OS_OK;
+          w->wake_next = NULL;
+          *wake_tail = w;
+          wake_tail = &w->wake_next;
         }
       else
         {
-          spin_unlock_irqrestore(&priv->session.lock, flags);
-          continue;
+          pp = &w->next;
         }
-
-      if (*waiters_ptr > 0u)
-        {
-          (*waiters_ptr)--;
-        }
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      return res;
     }
+
+  return wake_head;
+}
+
+static void post_seq_waiters(display_seq_waiter *wake_head)
+{
+  while (wake_head != NULL)
+    {
+      /* MUST save wake_next BEFORE nxsem_post to prevent stack-waiter UAF. */
+      display_seq_waiter *next = wake_head->wake_next;
+      wake_head->wake_next = NULL;
+      (void)nxsem_post(&wake_head->sem);
+      wake_head = next;
+    }
+}
+
+static os_result wait_linked_seq_waiter(os_display_dev *d,
+                                        display_seq_waiter **head,
+                                        display_seq_waiter *w,
+                                        uint64_t *out_seq,
+                                        os_deadline deadline)
+{
+  display_sync_state *priv = dev_priv(d);
+  os_result wait_res;
+  irqstate_t flags;
+
+  wait_res = os_typed_sem_wait_deadline(&w->sem, deadline, OS_DOMAIN_DISPLAY);
+
+  flags = spin_lock_irqsave(&priv->session.lock);
+  if (w->linked)
+    {
+      display_seq_waiter **pp = head;
+      while (*pp != NULL)
+        {
+          if (*pp == w)
+            {
+              *pp = w->next;
+              w->next = NULL;
+              break;
+            }
+          pp = &(*pp)->next;
+        }
+      w->linked = false;
+      spin_unlock_irqrestore(&priv->session.lock, flags);
+      (void)nxsem_destroy(&w->sem);
+      return wait_res.code != OS_OK
+               ? os_typed_norm_res(wait_res, OS_DOMAIN_DISPLAY)
+               : disp_res(OS_TIMEOUT);
+    }
+
+  /* Waker already detached w and either posted or is posting w->sem */
+  {
+    uint16_t code = w->result_code;
+    uint64_t reached = w->reached_seq;
+    spin_unlock_irqrestore(&priv->session.lock, flags);
+
+    if (wait_res.code != OS_OK)
+      {
+        /* Drain the guaranteed post before destroying stack-local w->sem */
+        (void)nxsem_wait_uninterruptible(&w->sem);
+      }
+
+    (void)nxsem_destroy(&w->sem);
+    if (code == OS_OK)
+      {
+        if (out_seq != NULL)
+          {
+            *out_seq = reached;
+          }
+        return OS_RESULT_OK;
+      }
+
+    return disp_res(code);
+  }
 }
 
 static os_result wait_vsync_internal(os_display_dev *d,
@@ -489,31 +545,39 @@ static os_result wait_vsync_internal(os_display_dev *d,
                                      os_deadline deadline)
 {
   display_sync_state *priv = dev_priv(d);
-  irqstate_t flags = spin_lock_irqsave(&priv->session.lock);
-  uint64_t target_seq;
+  display_seq_waiter w;
+  irqstate_t flags;
 
+  memset(&w, 0, sizeof(w));
+  if (nxsem_init(&w.sem, 0, 0) != 0)
+    {
+      return disp_res(OS_NO_MEMORY);
+    }
+  (void)nxsem_set_protocol(&w.sem, SEM_PRIO_NONE);
+
+  flags = spin_lock_irqsave(&priv->session.lock);
   if (os_typed_session_is_aborted_locked(&priv->session, start_epoch) ||
       d->power == OS_DISPLAY_POWER_OFF)
     {
       spin_unlock_irqrestore(&priv->session.lock, flags);
+      (void)nxsem_destroy(&w.sem);
       return disp_res(OS_CANCELLED);
     }
   if (d->faulted)
     {
       spin_unlock_irqrestore(&priv->session.lock, flags);
+      (void)nxsem_destroy(&w.sem);
       return disp_res(OS_IO_ERROR);
     }
-  if (priv->vsync_waiters == 0u)
-    {
-      os_typed_sem_drain(&priv->vsync_sem);
-    }
-  target_seq = d->vsync_seq + 1u;
-  priv->vsync_waiters++;
+
+  w.target_seq = d->vsync_seq + 1u;
+  w.linked = true;
+  w.next = priv->vsync_waiters_head;
+  priv->vsync_waiters_head = &w;
   spin_unlock_irqrestore(&priv->session.lock, flags);
 
-  return wait_seq_loop(d, &priv->vsync_sem, &priv->vsync_waiters,
-                       &d->vsync_seq, target_seq, start_epoch,
-                       out_vsync_seq, deadline);
+  return wait_linked_seq_waiter(d, &priv->vsync_waiters_head, &w,
+                                out_vsync_seq, deadline);
 }
 
 /* =========================================================================
@@ -858,8 +922,8 @@ static os_result abort_and_stop_scanout(
   display_sync_state *priv = dev_priv(d);
   irqstate_t flags;
   bool was_active;
-  uint32_t reload_w;
-  uint32_t vsync_w;
+  display_seq_waiter *reload_wake;
+  display_seq_waiter *vsync_wake;
   os_result stop_res = OS_RESULT_OK;
 
   flags = spin_lock_irqsave(&priv->session.lock);
@@ -867,11 +931,14 @@ static os_result abort_and_stop_scanout(
   d->power = OS_DISPLAY_POWER_OFF;
   clear_all_queued_slots(d);
   priv->session.abort_seq++;
-  reload_w = priv->reload_waiters;
-  vsync_w = priv->vsync_waiters;
+  reload_wake = detach_seq_waiters_locked(&priv->reload_waiters_head,
+                                          true, 0u, OS_CANCELLED);
+  vsync_wake = detach_seq_waiters_locked(&priv->vsync_waiters_head,
+                                         true, 0u, OS_CANCELLED);
   spin_unlock_irqrestore(&priv->session.lock, flags);
 
-  wake_waiters(priv, reload_w, vsync_w);
+  post_seq_waiters(reload_wake);
+  post_seq_waiters(vsync_wake);
 
   if (was_active)
     {
@@ -925,12 +992,53 @@ void os_display_family_reset(void)
 
       if (d->initialized)
         {
-          if (priv->session.open)
+          irqstate_t flags;
+          display_seq_waiter *reload_wake;
+          display_seq_waiter *vsync_wake;
+          bool was_open;
+          bool was_active;
+          bool op_locked;
+
+          flags = spin_lock_irqsave(&priv->session.lock);
+          priv->session.closing = true;
+          priv->session.abort_seq++;
+          d->listener = NULL;
+          d->listener_mask = 0u;
+          reload_wake = detach_seq_waiters_locked(&priv->reload_waiters_head,
+                                                  true, 0u, OS_CANCELLED);
+          vsync_wake = detach_seq_waiters_locked(&priv->vsync_waiters_head,
+                                                 true, 0u, OS_CANCELLED);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
+
+          post_seq_waiters(reload_wake);
+          post_seq_waiters(vsync_wake);
+
+          flags = spin_lock_irqsave(&priv->session.lock);
+          os_typed_listener_slot_drain_locked(&priv->listener_slot,
+                                              &priv->session.lock,
+                                              &flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
+
+          (void)os_typed_session_wait_quiesce(&priv->session,
+                                              OS_DEADLINE_INFINITE,
+                                              OS_DOMAIN_DISPLAY);
+
+          op_locked =
+            os_typed_pi_lock_acquire(&priv->op_lock,
+                                     OS_DEADLINE_INFINITE,
+                                     OS_DOMAIN_DISPLAY).code == OS_OK;
+
+          flags = spin_lock_irqsave(&priv->session.lock);
+          was_open = priv->session.open;
+          was_active = (d->power != OS_DISPLAY_POWER_OFF || d->faulted);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
+
+          if (was_open)
             {
               (void)display_apply_backlight(d, false, 0u);
               if (d->hw != NULL && d->hw->ops != NULL)
                 {
-                  if (d->power != OS_DISPLAY_POWER_OFF || d->faulted)
+                  if (was_active)
                     {
                       (void)call_stop_scanout(d, OS_DEADLINE_IMMEDIATE);
                     }
@@ -945,8 +1053,12 @@ void os_display_family_reset(void)
             {
               d->hw->owner = NULL;
             }
-          (void)nxsem_destroy(&priv->reload_sem);
-          (void)nxsem_destroy(&priv->vsync_sem);
+
+          if (op_locked)
+            {
+              os_typed_pi_lock_release(&priv->op_lock);
+            }
+
           os_typed_pi_lock_destroy(&priv->op_lock);
           os_typed_listener_slot_destroy(&priv->listener_slot);
           os_typed_session_destroy(&priv->session);
@@ -966,8 +1078,8 @@ void os_display_family_reset(void)
           d->power = OS_DISPLAY_POWER_OFF;
           d->listener = NULL;
           d->listener_mask = 0u;
-          priv->reload_waiters = 0u;
-          priv->vsync_waiters = 0u;
+          priv->reload_waiters_head = NULL;
+          priv->vsync_waiters_head = NULL;
         }
       cur = next;
     }
@@ -1078,25 +1190,8 @@ os_result os_display_register_device(const os_device_desc *dev,
           os_typed_free(new_layers);
           return disp_res(OS_NO_MEMORY);
         }
-      if (nxsem_init(&priv->reload_sem, 0, 0) != 0)
-        {
-          os_typed_pi_lock_destroy(&priv->op_lock);
-          os_typed_listener_slot_destroy(&priv->listener_slot);
-          os_typed_session_destroy(&priv->session);
-          os_typed_free(new_layers);
-          return disp_res(OS_NO_MEMORY);
-        }
-      if (nxsem_init(&priv->vsync_sem, 0, 0) != 0)
-        {
-          (void)nxsem_destroy(&priv->reload_sem);
-          os_typed_pi_lock_destroy(&priv->op_lock);
-          os_typed_listener_slot_destroy(&priv->listener_slot);
-          os_typed_session_destroy(&priv->session);
-          os_typed_free(new_layers);
-          return disp_res(OS_NO_MEMORY);
-        }
-      (void)nxsem_set_protocol(&priv->reload_sem, SEM_PRIO_NONE);
-      (void)nxsem_set_protocol(&priv->vsync_sem, SEM_PRIO_NONE);
+      priv->reload_waiters_head = NULL;
+      priv->vsync_waiters_head = NULL;
       d->initialized = true;
       newly_init = true;
     }
@@ -1113,8 +1208,6 @@ os_result os_display_register_device(const os_device_desc *dev,
             }
           if (newly_init)
             {
-              (void)nxsem_destroy(&priv->vsync_sem);
-              (void)nxsem_destroy(&priv->reload_sem);
               os_typed_pi_lock_destroy(&priv->op_lock);
               os_typed_listener_slot_destroy(&priv->listener_slot);
               os_typed_session_destroy(&priv->session);
@@ -1339,8 +1432,8 @@ os_result os_display_abort(os_display disp)
   uint16_t gen = 0u;
   os_display_dev *d;
   display_sync_state *priv;
-  uint32_t reload_w;
-  uint32_t vsync_w;
+  display_seq_waiter *reload_wake;
+  display_seq_waiter *vsync_wake;
   irqstate_t flags;
 
   if (!os_handle_unpack(disp.v, &slot, &gen))
@@ -1357,11 +1450,14 @@ os_result os_display_abort(os_display disp)
   OS_TRY(os_typed_session_abort(&priv->session, disp.v, OS_DOMAIN_DISPLAY));
 
   flags = spin_lock_irqsave(&priv->session.lock);
-  reload_w = priv->reload_waiters;
-  vsync_w = priv->vsync_waiters;
+  reload_wake = detach_seq_waiters_locked(&priv->reload_waiters_head,
+                                          true, 0u, OS_CANCELLED);
+  vsync_wake = detach_seq_waiters_locked(&priv->vsync_waiters_head,
+                                         true, 0u, OS_CANCELLED);
   spin_unlock_irqrestore(&priv->session.lock, flags);
 
-  wake_waiters(priv, reload_w, vsync_w);
+  post_seq_waiters(reload_wake);
+  post_seq_waiters(vsync_wake);
   return OS_RESULT_OK;
 }
 
@@ -1371,8 +1467,8 @@ os_result os_display_close(os_display disp, os_deadline deadline)
   uint16_t gen = 0u;
   os_display_dev *d;
   display_sync_state *priv;
-  uint32_t reload_w;
-  uint32_t vsync_w;
+  display_seq_waiter *reload_wake;
+  display_seq_waiter *vsync_wake;
   irqstate_t flags;
   os_result stop_res = OS_RESULT_OK;
 
@@ -1395,11 +1491,14 @@ os_result os_display_close(os_display disp, os_deadline deadline)
                                       OS_DOMAIN_DISPLAY));
 
   flags = spin_lock_irqsave(&priv->session.lock);
-  reload_w = priv->reload_waiters;
-  vsync_w = priv->vsync_waiters;
+  reload_wake = detach_seq_waiters_locked(&priv->reload_waiters_head,
+                                          true, 0u, OS_CANCELLED);
+  vsync_wake = detach_seq_waiters_locked(&priv->vsync_waiters_head,
+                                         true, 0u, OS_CANCELLED);
   spin_unlock_irqrestore(&priv->session.lock, flags);
 
-  wake_waiters(priv, reload_w, vsync_w);
+  post_seq_waiters(reload_wake);
+  post_seq_waiters(vsync_wake);
 
   /* Drain active ops and in-flight listener callbacks before tearing down
    * handle state (so on OS_TIMEOUT, listener & fb_queued roll back intact).
@@ -1953,8 +2052,10 @@ os_result os_display_commit(os_display disp,
   bool hw_scanout;
   os_display_listener *err_listener = NULL;
   uint32_t err_matched = 0u;
-  uint32_t err_reload_w = 0u;
-  uint32_t err_vsync_w = 0u;
+  display_seq_waiter *err_reload_wake = NULL;
+  display_seq_waiter *err_vsync_wake = NULL;
+  display_seq_waiter sync_waiter;
+  bool sync_waiter_inited = false;
   bool fault_woke = false;
   os_result res;
 
@@ -2264,6 +2365,18 @@ os_result os_display_commit(os_display disp,
     }
 
   /* Phase 4: Re-check under session.lock and commit atomically */
+  if (hw_scanout && mode == OS_DISPLAY_PRESENT_SYNC)
+    {
+      memset(&sync_waiter, 0, sizeof(sync_waiter));
+      if (nxsem_init(&sync_waiter.sem, 0, 0) != 0)
+        {
+          res = disp_res(OS_NO_MEMORY);
+          goto stage_unlock_out;
+        }
+      (void)nxsem_set_protocol(&sync_waiter.sem, SEM_PRIO_NONE);
+      sync_waiter_inited = true;
+    }
+
   flags = spin_lock_irqsave(&priv->session.lock);
 
   if (os_typed_session_is_aborted_locked(&priv->session, start_epoch))
@@ -2347,8 +2460,8 @@ os_result os_display_commit(os_display disp,
                   clear_all_pending_slots(d);
                   if (res.code == OS_IO_ERROR)
                     {
-                      latch_submit_io_fault_locked(d, &err_reload_w,
-                                                   &err_vsync_w,
+                      latch_submit_io_fault_locked(d, &err_reload_wake,
+                                                   &err_vsync_wake,
                                                    &err_listener,
                                                    &err_matched);
                       fault_woke = true;
@@ -2393,10 +2506,6 @@ os_result os_display_commit(os_display disp,
     uint64_t target_seq = d->reload_seq + 1u;
     uint32_t k;
 
-    if (priv->reload_waiters == 0u)
-      {
-        os_typed_sem_drain(&priv->reload_sem);
-      }
     k = stage_to_pending_locked(d);
     d->pending_active = true;
     res = os_typed_norm_res(
@@ -2407,31 +2516,39 @@ os_result os_display_commit(os_display disp,
         clear_all_pending_slots(d);
         if (res.code == OS_IO_ERROR)
           {
-            latch_submit_io_fault_locked(d, &err_reload_w, &err_vsync_w,
+            latch_submit_io_fault_locked(d, &err_reload_wake, &err_vsync_wake,
                                          &err_listener, &err_matched);
             fault_woke = true;
           }
         goto unlock_out;
       }
 
-    priv->reload_waiters++;
+    sync_waiter.target_seq = target_seq;
+    sync_waiter.linked = true;
+    sync_waiter.next = priv->reload_waiters_head;
+    priv->reload_waiters_head = &sync_waiter;
+    sync_waiter_inited = false;
     spin_unlock_irqrestore(&priv->session.lock, flags);
     clear_all_stage_slots(d);
     os_typed_pi_lock_release(&priv->op_lock);
-    res = wait_seq_loop(d, &priv->reload_sem, &priv->reload_waiters,
-                        &d->reload_seq, target_seq, start_epoch, NULL,
-                        deadline);
+    res = wait_linked_seq_waiter(d, &priv->reload_waiters_head, &sync_waiter,
+                                 NULL, deadline);
     goto release_out;
   }
 
 unlock_out:
   spin_unlock_irqrestore(&priv->session.lock, flags);
 stage_unlock_out:
+  if (sync_waiter_inited)
+    {
+      (void)nxsem_destroy(&sync_waiter.sem);
+    }
   clear_all_stage_slots(d);
   os_typed_pi_lock_release(&priv->op_lock);
   if (fault_woke)
     {
-      wake_waiters(priv, err_reload_w, err_vsync_w);
+      post_seq_waiters(err_reload_wake);
+      post_seq_waiters(err_vsync_wake);
       invoke_acquired_listener(d, err_listener, err_matched);
     }
 release_out:
@@ -2605,7 +2722,7 @@ void os_display_backend_on_vsync(os_display_backend *backend)
   display_sync_state *priv;
   os_display_listener *listener = NULL;
   uint32_t matched = 0u;
-  uint32_t vsync_w;
+  display_seq_waiter *vsync_wake;
   irqstate_t flags;
 
   if (backend == NULL || backend->owner == NULL || !backend->owner->initialized)
@@ -2618,11 +2735,12 @@ void os_display_backend_on_vsync(os_display_backend *backend)
   flags = spin_lock_irqsave(&priv->session.lock);
   d->vsync_seq++;
   d->vsync_count++;
-  vsync_w = priv->vsync_waiters;
+  vsync_wake = detach_seq_waiters_locked(&priv->vsync_waiters_head,
+                                         false, d->vsync_seq, OS_OK);
   listener = acquire_listener_locked(d, OS_DISPLAY_EV_VSYNC, &matched);
   spin_unlock_irqrestore(&priv->session.lock, flags);
 
-  wake_waiters(priv, 0u, vsync_w);
+  post_seq_waiters(vsync_wake);
   invoke_acquired_listener(d, listener, matched);
 }
 
@@ -2633,8 +2751,8 @@ void os_display_backend_on_reload_done(os_display_backend *backend)
   os_display_listener *listener = NULL;
   uint32_t matched = 0u;
   uint32_t ev = OS_DISPLAY_EV_RELOAD_DONE;
-  uint32_t reload_w;
-  uint32_t vsync_w = 0u;
+  display_seq_waiter *reload_wake;
+  display_seq_waiter *vsync_wake = NULL;
   irqstate_t flags;
 
   if (backend == NULL || backend->owner == NULL || !backend->owner->initialized)
@@ -2701,17 +2819,23 @@ void os_display_backend_on_reload_done(os_display_backend *backend)
                     {
                       d->faulted = true;
                       ev |= OS_DISPLAY_EV_ERROR;
-                      vsync_w = priv->vsync_waiters;
+                      vsync_wake = detach_seq_waiters_locked(
+                          &priv->vsync_waiters_head, true, 0u, OS_IO_ERROR);
                     }
                 }
             }
         }
     }
   listener = acquire_listener_locked(d, ev, &matched);
-  reload_w = priv->reload_waiters;
+  reload_wake = detach_seq_waiters_locked(
+      &priv->reload_waiters_head,
+      d->faulted,
+      d->reload_seq,
+      OS_IO_ERROR);
   spin_unlock_irqrestore(&priv->session.lock, flags);
 
-  wake_waiters(priv, reload_w, vsync_w);
+  post_seq_waiters(reload_wake);
+  post_seq_waiters(vsync_wake);
   invoke_acquired_listener(d, listener, matched);
 }
 
@@ -2724,8 +2848,8 @@ void os_display_backend_on_error(os_display_backend *backend,
   os_display_listener *listener = NULL;
   uint32_t matched = 0u;
   uint32_t ev = 0u;
-  uint32_t reload_w = 0u;
-  uint32_t vsync_w = 0u;
+  display_seq_waiter *reload_wake = NULL;
+  display_seq_waiter *vsync_wake = NULL;
   irqstate_t flags;
 
   if (backend == NULL || backend->owner == NULL || !backend->owner->initialized)
@@ -2746,15 +2870,18 @@ void os_display_backend_on_error(os_display_backend *backend,
       d->tx_error_count = os_typed_sat_add_u32(d->tx_error_count, 1u);
       d->faulted = true;
       ev |= OS_DISPLAY_EV_ERROR;
-      reload_w = priv->reload_waiters;
-      vsync_w = priv->vsync_waiters;
+      reload_wake = detach_seq_waiters_locked(&priv->reload_waiters_head,
+                                              true, 0u, OS_IO_ERROR);
+      vsync_wake = detach_seq_waiters_locked(&priv->vsync_waiters_head,
+                                             true, 0u, OS_IO_ERROR);
     }
   listener = acquire_listener_locked(d, ev, &matched);
   spin_unlock_irqrestore(&priv->session.lock, flags);
 
   if (transfer_error)
     {
-      wake_waiters(priv, reload_w, vsync_w);
+      post_seq_waiters(reload_wake);
+      post_seq_waiters(vsync_wake);
     }
   invoke_acquired_listener(d, listener, matched);
 }

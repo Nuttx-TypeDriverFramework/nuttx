@@ -844,6 +844,57 @@ void os_device_irq_disable(const os_device_desc *dev)
     }
 }
 
+static void release_device_dma_prefix(const os_device_desc *dev,
+                                      uint32_t max_dma_idx)
+{
+  irqstate_t irq;
+  uint32_t s;
+
+  if (dev == NULL || max_dma_idx == 0u)
+    {
+      return;
+    }
+
+  irq = spin_lock_irqsave(&g_boot_lock);
+  s = g_dma_binding_cap;
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+
+  while (s > 0u)
+    {
+      os_dma_token tok = { NULL, 0u };
+      bool do_rel = false;
+
+      s--;
+      irq = spin_lock_irqsave(&g_boot_lock);
+      if (g_dma_bindings != NULL && s < g_dma_binding_cap &&
+          g_dma_bindings[s].active && g_dma_bindings[s].dev == dev &&
+          g_dma_bindings[s].dma_index < max_dma_idx)
+        {
+          if (g_dma_bindings[s].refcount > 1u)
+            {
+              g_dma_bindings[s].refcount--;
+            }
+          else
+            {
+              tok = g_dma_bindings[s].token;
+              memset(&g_dma_bindings[s], 0, sizeof(g_dma_bindings[s]));
+              do_rel = true;
+            }
+        }
+      spin_unlock_irqrestore(&g_boot_lock, irq);
+
+      if (do_rel && tok.provider != NULL)
+        {
+          const os_dma_provider *dp =
+            OS_CONTAINER_OF(tok.provider, const os_dma_provider, base);
+          if (dp->release != NULL)
+            {
+              (void)dp->release(dp, &tok);
+            }
+        }
+    }
+}
+
 os_result os_device_dma_reserve(const os_device_desc *dev)
 {
   uint32_t dma_idx = 0u;
@@ -868,6 +919,8 @@ os_result os_device_dma_reserve(const os_device_desc *dev)
           os_dma_token tok = { NULL, 0u };
           irqstate_t irq;
           uint32_t free_slot = UINT32_MAX;
+          bool reused = false;
+          bool ref_overflow = false;
           uint32_t s;
 
           irq = spin_lock_irqsave(&g_boot_lock);
@@ -879,8 +932,15 @@ os_result os_device_dma_reserve(const os_device_desc *dev)
                       g_dma_bindings[s].dev == dev &&
                       g_dma_bindings[s].dma_index == dma_idx)
                     {
-                      g_dma_bindings[s].refcount++;
-                      free_slot = UINT32_MAX - 1u;
+                      if (g_dma_bindings[s].refcount == UINT32_MAX)
+                        {
+                          ref_overflow = true;
+                        }
+                      else
+                        {
+                          g_dma_bindings[s].refcount++;
+                          reused = true;
+                        }
                       break;
                     }
                   if (!g_dma_bindings[s].active && free_slot == UINT32_MAX)
@@ -891,14 +951,19 @@ os_result os_device_dma_reserve(const os_device_desc *dev)
             }
           spin_unlock_irqrestore(&g_boot_lock, irq);
 
-          if (free_slot == UINT32_MAX - 1u)
+          if (ref_overflow)
+            {
+              release_device_dma_prefix(dev, dma_idx);
+              return os_plat_res(OS_BUSY);
+            }
+          if (reused)
             {
               dma_idx++;
               continue;
             }
           if (free_slot == UINT32_MAX)
             {
-              os_device_dma_release(dev);
+              release_device_dma_prefix(dev, dma_idx);
               return os_plat_res(OS_NO_MEMORY);
             }
 
@@ -907,7 +972,7 @@ os_result os_device_dma_reserve(const os_device_desc *dev)
               os_result res = dp->reserve(dp, r->config, &tok);
               if (res.code != OS_OK)
                 {
-                  os_device_dma_release(dev);
+                  release_device_dma_prefix(dev, dma_idx);
                   return res;
                 }
             }
@@ -918,23 +983,33 @@ os_result os_device_dma_reserve(const os_device_desc *dev)
             }
 
           irq = spin_lock_irqsave(&g_boot_lock);
-          if (g_dma_bindings == NULL || free_slot >= g_dma_binding_cap ||
-              g_dma_bindings[free_slot].active)
+          free_slot = UINT32_MAX;
+          if (g_dma_bindings != NULL)
             {
-              free_slot = UINT32_MAX;
-              if (g_dma_bindings != NULL)
+              for (s = 0u; s < g_dma_binding_cap; s++)
                 {
-                  for (s = 0u; s < g_dma_binding_cap; s++)
+                  if (g_dma_bindings[s].active &&
+                      g_dma_bindings[s].dev == dev &&
+                      g_dma_bindings[s].dma_index == dma_idx)
                     {
-                      if (!g_dma_bindings[s].active)
+                      if (g_dma_bindings[s].refcount == UINT32_MAX)
                         {
-                          free_slot = s;
-                          break;
+                          ref_overflow = true;
                         }
+                      else
+                        {
+                          g_dma_bindings[s].refcount++;
+                          reused = true;
+                        }
+                      break;
+                    }
+                  if (!g_dma_bindings[s].active && free_slot == UINT32_MAX)
+                    {
+                      free_slot = s;
                     }
                 }
             }
-          if (free_slot != UINT32_MAX)
+          if (!reused && !ref_overflow && free_slot != UINT32_MAX)
             {
               g_dma_bindings[free_slot].dev = dev;
               g_dma_bindings[free_slot].dma_index = dma_idx;
@@ -944,13 +1019,31 @@ os_result os_device_dma_reserve(const os_device_desc *dev)
             }
           spin_unlock_irqrestore(&g_boot_lock, irq);
 
+          if (ref_overflow)
+            {
+              if (dp->release != NULL && tok.provider != NULL)
+                {
+                  (void)dp->release(dp, &tok);
+                }
+              release_device_dma_prefix(dev, dma_idx);
+              return os_plat_res(OS_BUSY);
+            }
+          if (reused)
+            {
+              if (dp->release != NULL && tok.provider != NULL)
+                {
+                  (void)dp->release(dp, &tok);
+                }
+              dma_idx++;
+              continue;
+            }
           if (free_slot == UINT32_MAX)
             {
               if (dp->release != NULL && tok.provider != NULL)
                 {
                   (void)dp->release(dp, &tok);
                 }
-              os_device_dma_release(dev);
+              release_device_dma_prefix(dev, dma_idx);
               return os_plat_res(OS_NO_MEMORY);
             }
 
@@ -1492,13 +1585,15 @@ static os_result boot_from_blob(const uint8_t *blob,
       goto out;
     }
 
+  irq = spin_lock_irqsave(&g_boot_lock);
   g_active_boot_copy = *boot_desc;
   g_active_boot_copy.memory_windows = meta.memory_windows;
   g_active_boot_copy.memory_window_count = meta.memory_window_count;
   g_active_boot_copy.onchip_heaps = boot_desc->onchip_heaps;
+  g_active_meta = meta;
   g_has_active_boot = true;
   g_active_boot_desc = &g_active_boot_copy;
-  g_active_meta = meta;
+  spin_unlock_irqrestore(&g_boot_lock, irq);
 
   if (mem_sync_fn != NULL &&
       !(cold_mem_inited && !did_teardown &&
@@ -1511,9 +1606,11 @@ static os_result boot_from_blob(const uint8_t *blob,
                         g_active_boot_copy.memory_window_count);
       if (res.code != OS_OK)
         {
+          irq = spin_lock_irqsave(&g_boot_lock);
           g_has_active_boot = false;
           g_active_boot_desc = NULL;
           memset(&g_active_meta, 0, sizeof(g_active_meta));
+          spin_unlock_irqrestore(&g_boot_lock, irq);
           if (out_decode_failed != NULL)
             {
               *out_decode_failed = true;
@@ -1546,9 +1643,11 @@ static os_result boot_from_blob(const uint8_t *blob,
 
       if ((size_t)dma_total > SIZE_MAX / sizeof(dev_dma_binding))
         {
+          irq = spin_lock_irqsave(&g_boot_lock);
           g_has_active_boot = false;
           g_active_boot_desc = NULL;
           memset(&g_active_meta, 0, sizeof(g_active_meta));
+          spin_unlock_irqrestore(&g_boot_lock, irq);
           record_boot_errorf("DMA binding table size overflow");
           res = os_plat_res(OS_NO_MEMORY);
           goto out;
@@ -1558,9 +1657,11 @@ static os_result boot_from_blob(const uint8_t *blob,
           (size_t)dma_total * sizeof(dev_dma_binding));
       if (bindings == NULL)
         {
+          irq = spin_lock_irqsave(&g_boot_lock);
           g_has_active_boot = false;
           g_active_boot_desc = NULL;
           memset(&g_active_meta, 0, sizeof(g_active_meta));
+          spin_unlock_irqrestore(&g_boot_lock, irq);
           record_boot_errorf("out of memory allocating DMA binding table");
           res = os_plat_res(OS_NO_MEMORY);
           goto out;

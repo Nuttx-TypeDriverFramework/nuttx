@@ -546,16 +546,7 @@ static os_result usb_bulk_probe(const os_device_desc *dev)
   (void)nxsem_set_protocol(&priv->rx_sem, SEM_PRIO_NONE);
   (void)nxsem_set_protocol(&priv->tx_done_sem, SEM_PRIO_NONE);
 
-  res = os_typed_reg_add(&g_bulk_registry, &priv->reg_node);
-  if (res.code != OS_OK)
-    {
-      os_typed_listener_slot_destroy(&priv->listener_slot);
-      (void)nxsem_destroy(&priv->tx_done_sem);
-      (void)nxsem_destroy(&priv->rx_sem);
-      return usb_bulk_norm_res(res);
-    }
-
-  res = os_typed_session_init(&priv->session, priv->reg_node.slot);
+  res = os_typed_session_init(&priv->session, 1u);
   if (res.code != OS_OK)
     {
       os_typed_listener_slot_destroy(&priv->listener_slot);
@@ -577,7 +568,20 @@ static os_result usb_bulk_probe(const os_device_desc *dev)
       return usb_bulk_norm_res(res);
     }
 
+  res = os_typed_reg_add(&g_bulk_registry, &priv->reg_node);
+  if (res.code != OS_OK)
+    {
+      (void)os_usb_dev_unregister_function(parent, &port->fn);
+      port->initialized = false;
+      os_typed_session_destroy(&priv->session);
+      os_typed_listener_slot_destroy(&priv->listener_slot);
+      (void)nxsem_destroy(&priv->tx_done_sem);
+      (void)nxsem_destroy(&priv->rx_sem);
+      return usb_bulk_norm_res(res);
+    }
+
   flags = spin_lock_irqsave(&priv->session.lock);
+  priv->session.slot = priv->reg_node.slot;
   port->registered = true;
   spin_unlock_irqrestore(&priv->session.lock, flags);
 
@@ -625,6 +629,10 @@ void os_usb_bulk_family_reset(void)
           os_usb_dev_ep_abort(cur->parent,
                               os_usb_ep_addr_in(cur->config.ep_bulk_in));
           os_usb_dev_ep_abort(cur->parent,
+                              os_usb_ep_addr_out(cur->config.ep_bulk_out));
+          os_usb_dev_ep_close(cur->parent,
+                              os_usb_ep_addr_in(cur->config.ep_bulk_in));
+          os_usb_dev_ep_close(cur->parent,
                               os_usb_ep_addr_out(cur->config.ep_bulk_out));
         }
 

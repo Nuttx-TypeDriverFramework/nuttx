@@ -735,11 +735,71 @@ void os_can_family_reset(void)
       can_sync_priv *priv = dev_priv(dev);
 
       cur->next = NULL;
+      cur->slot = 0u;
       if (dev->initialized)
         {
+          irqstate_t flags;
+          bool was_open;
+          bool wake_rx;
+          bool wake_tx;
+          can_waiter *tx_lock_wake;
+          can_waiter *drain_wake;
+          can_waiter *ctrl_wake;
+          can_waiter *ctrl_q_wake = NULL;
+          can_waiter *hw_io_wake;
+
+          flags = spin_lock_irqsave(&priv->session.lock);
+          priv->session.closing = true;
+          priv->session.abort_seq++;
+          was_open = priv->session.open;
+          dev->listener = NULL;
+          dev->listener_mask = 0u;
+          wake_rx = dev->reader_waiting;
+          dev->reader_waiting = false;
+          wake_tx = dev->tx_waiting;
+          dev->tx_waiting = false;
+          tx_lock_wake = detach_all_waiters_locked(&priv->tx_lock_waiters);
+          drain_wake = detach_all_waiters_locked(&priv->drain_waiters);
+          ctrl_wake = detach_all_waiters_locked(&priv->ctrl_waiters);
+          hw_io_wake = detach_all_waiters_locked(&priv->hw_io_waiters);
+          if (priv->ctrl_quiesce_waiter != NULL)
+            {
+              ctrl_q_wake = priv->ctrl_quiesce_waiter;
+              priv->ctrl_quiesce_waiter = NULL;
+              ctrl_q_wake->poster_claiming = true;
+            }
+          spin_unlock_irqrestore(&priv->session.lock, flags);
+
+          if (wake_rx)
+            {
+              (void)nxsem_post(&priv->rx_sem);
+            }
+          if (wake_tx)
+            {
+              (void)nxsem_post(&priv->tx_sem);
+            }
+          post_detached_waiters(tx_lock_wake);
+          post_detached_waiters(drain_wake);
+          post_detached_waiters(ctrl_wake);
+          post_detached_waiters(hw_io_wake);
+          if (ctrl_q_wake != NULL)
+            {
+              (void)nxsem_post(&ctrl_q_wake->sem);
+            }
+
+          flags = spin_lock_irqsave(&priv->session.lock);
+          os_typed_listener_slot_drain_locked(&priv->listener_slot,
+                                              &priv->session.lock,
+                                              &flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
+
+          (void)os_typed_session_wait_quiesce(&priv->session,
+                                              OS_DEADLINE_INFINITE,
+                                              OS_DOMAIN_CAN);
+
           if (dev->hw != NULL && dev->hw->ops != NULL)
             {
-              if (priv->session.open && dev->hw->ops->close != NULL)
+              if (was_open && dev->hw->ops->close != NULL)
                 {
                   (void)dev->hw->ops->close(dev->hw, OS_DEADLINE_IMMEDIATE);
                 }

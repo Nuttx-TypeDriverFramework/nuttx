@@ -877,21 +877,22 @@ os_usb_dev_port *os_usb_udc_register(const os_device_desc *dev,
     }
   (void)nxsem_set_protocol(&priv->reset_quiesce_sem, SEM_PRIO_NONE);
 
-  reg_res = os_typed_reg_add(&g_usb_dev_registry, &priv->reg_node);
-  if (reg_res.code != OS_OK)
+  if (os_typed_session_init(&priv->session, 1u).code != OS_OK)
     {
       (void)nxsem_destroy(&priv->reset_quiesce_sem);
       os_typed_pi_lock_destroy(&priv->lifecycle_lock);
       return NULL;
     }
 
-  if (os_typed_session_init(&priv->session, priv->reg_node.slot).code != OS_OK)
+  reg_res = os_typed_reg_add(&g_usb_dev_registry, &priv->reg_node);
+  if (reg_res.code != OS_OK)
     {
-      /* Keep reg_node benign: initialized/registered remain false */
+      os_typed_session_destroy(&priv->session);
       (void)nxsem_destroy(&priv->reset_quiesce_sem);
       os_typed_pi_lock_destroy(&priv->lifecycle_lock);
       return NULL;
     }
+  priv->session.slot = priv->reg_node.slot;
 
   flags = spin_lock_irqsave(&priv->lock);
   port->initialized = true;
@@ -2140,7 +2141,9 @@ os_result os_usb_dev_unregister_function(os_usb_dev_port *port,
                                          os_usb_function *fn)
 {
   usb_dev_sync_priv *priv;
+  uint8_t ep;
   uint8_t i;
+  bool found = false;
   irqstate_t flags;
 
   if (port == NULL || !port->initialized || fn == NULL)
@@ -2149,6 +2152,7 @@ os_result os_usb_dev_unregister_function(os_usb_dev_port *port,
     }
 
   priv = usb_dev_priv(port);
+
   flags = spin_lock_irqsave(&priv->lock);
   for (i = 0u; i < port->function_count; i++)
     {
@@ -2162,12 +2166,62 @@ os_result os_usb_dev_unregister_function(os_usb_dev_port *port,
           port->functions[port->function_count - 1u] = NULL;
           port->function_count--;
           fn->parent = NULL;
-          spin_unlock_irqrestore(&priv->lock, flags);
-          return OS_RESULT_OK;
+          found = true;
+          break;
         }
     }
   spin_unlock_irqrestore(&priv->lock, flags);
-  return usb_dev_res(OS_NOT_FOUND);
+
+  if (!found)
+    {
+      return usb_dev_res(OS_NOT_FOUND);
+    }
+
+  for (ep = 1u; ep < port->config.max_endpoints; ep++)
+    {
+      os_dma_mapping in_map = OS_DMA_MAPPING_NONE;
+      os_dma_mapping out_map = OS_DMA_MAPPING_NONE;
+
+      flags = spin_lock_irqsave(&priv->lock);
+      if (port->ep_in_owner[ep] == fn)
+        {
+          uint8_t ep_in = os_usb_ep_addr_in(ep);
+          port->ep_in_open[ep] = false;
+          port->ep_in_owner[ep] = NULL;
+          if (port->hw != NULL && port->hw->ops != NULL)
+            {
+              port->hw->ops->ep_abort(port->hw, ep_in);
+              port->hw->ops->ep_close(port->hw, ep_in);
+            }
+          in_map = port->ep_in_dma[ep];
+          port->ep_in_dma[ep] = OS_DMA_MAPPING_NONE;
+        }
+      if (port->ep_out_owner[ep] == fn)
+        {
+          uint8_t ep_out = os_usb_ep_addr_out(ep);
+          port->ep_out_open[ep] = false;
+          port->ep_out_owner[ep] = NULL;
+          if (port->hw != NULL && port->hw->ops != NULL)
+            {
+              port->hw->ops->ep_abort(port->hw, ep_out);
+              port->hw->ops->ep_close(port->hw, ep_out);
+            }
+          out_map = port->ep_out_dma[ep];
+          port->ep_out_dma[ep] = OS_DMA_MAPPING_NONE;
+        }
+      spin_unlock_irqrestore(&priv->lock, flags);
+
+      if (os_dma_mapping_is_active(&in_map))
+        {
+          (void)os_dma_mapping_release(&in_map);
+        }
+      if (os_dma_mapping_is_active(&out_map))
+        {
+          (void)os_dma_mapping_release(&out_map);
+        }
+    }
+
+  return OS_RESULT_OK;
 }
 
 os_usb_function *usb_dev_find_function_by_iface(os_usb_dev_port *port,
@@ -2233,8 +2287,10 @@ os_result os_usb_dev_ep_open(os_usb_dev_port *port,
                              os_usb_ep_type type,
                              uint16_t mps)
 {
+  usb_dev_sync_priv *priv;
   uint8_t ep_num = os_usb_ep_num(ep_addr);
   bool is_in = os_usb_ep_is_in(ep_addr);
+  irqstate_t flags;
   os_result res;
 
   if (port == NULL || !port->initialized || port->hw == NULL ||
@@ -2244,18 +2300,23 @@ os_result os_usb_dev_ep_open(os_usb_dev_port *port,
       return usb_dev_res(OS_INVALID_ARGUMENT);
     }
 
+  priv = usb_dev_priv(port);
+  flags = spin_lock_irqsave(&priv->lock);
   if (is_in && port->ep_in_open[ep_num])
     {
+      spin_unlock_irqrestore(&priv->lock, flags);
       return usb_dev_res(OS_BUSY);
     }
   if (!is_in && port->ep_out_open[ep_num])
     {
+      spin_unlock_irqrestore(&priv->lock, flags);
       return usb_dev_res(OS_BUSY);
     }
 
   res = port->hw->ops->ep_open(port->hw, ep_addr, type, mps);
   if (res.code != OS_OK)
     {
+      spin_unlock_irqrestore(&priv->lock, flags);
       return usb_dev_norm_res(res);
     }
 
@@ -2269,6 +2330,7 @@ os_result os_usb_dev_ep_open(os_usb_dev_port *port,
       port->ep_out_owner[ep_num] = owner;
       port->ep_out_open[ep_num] = true;
     }
+  spin_unlock_irqrestore(&priv->lock, flags);
 
   return OS_RESULT_OK;
 }

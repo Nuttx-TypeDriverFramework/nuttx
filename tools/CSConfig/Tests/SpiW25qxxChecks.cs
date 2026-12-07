@@ -444,6 +444,7 @@ try
     // Also compile w25qxx.c with ZERO STM32 headers on the include path to prove hardware independence at C compile time!
     string pureInc = Path.Combine(tempWs.FullName, "pure-inc");
     CopyDir(Path.Combine(nuttxRoot, "include", "nuttx", "typed"), Path.Combine(pureInc, "nuttx", "typed"));
+    CopyDir(Path.Combine(nuttxRoot, "drivers", "typed", "tests", "host_include", "nuttx"), Path.Combine(pureInc, "nuttx"));
     CopyDir(Path.Combine(w25Root, "native", "include"), pureInc);
     File.WriteAllText(Path.Combine(pureInc, "nuttx", "config.h"), "#define CONFIG_TYPED_DRIVER_FRAMEWORK 1\n#define CONFIG_W25QXX 1\n", new UTF8Encoding(false));
 

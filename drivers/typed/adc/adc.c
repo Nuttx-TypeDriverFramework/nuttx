@@ -111,9 +111,39 @@ void os_adc_family_reset(void)
 
       if (ch->initialized)
         {
+          irqstate_t flags;
+          bool has_active_ops;
+          bool was_open;
+          bool op_locked;
+
+          flags = spin_lock_irqsave(&priv->session.lock);
+          priv->session.closing = true;
+          priv->session.abort_seq++;
+          has_active_ops = (priv->session.active_ops > 0u);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
+
+          if (has_active_ops && ch->hw != NULL && ch->hw->ops != NULL &&
+              ch->hw->ops->abort != NULL)
+            {
+              (void)ch->hw->ops->abort(ch->hw);
+            }
+
+          (void)os_typed_session_wait_quiesce(&priv->session,
+                                              OS_DEADLINE_INFINITE,
+                                              OS_DOMAIN_ADC);
+
+          op_locked =
+            os_typed_pi_lock_acquire(&priv->op_lock,
+                                     OS_DEADLINE_INFINITE,
+                                     OS_DOMAIN_ADC).code == OS_OK;
+
+          flags = spin_lock_irqsave(&priv->session.lock);
+          was_open = priv->session.open;
+          spin_unlock_irqrestore(&priv->session.lock, flags);
+
           if (ch->hw != NULL && ch->hw->ops != NULL)
             {
-              if (priv->session.open && ch->hw->ops->close != NULL)
+              if (was_open && ch->hw->ops->close != NULL)
                 {
                   (void)ch->hw->ops->close(ch->hw, OS_DEADLINE_IMMEDIATE);
                 }
@@ -122,6 +152,11 @@ void os_adc_family_reset(void)
                 {
                   (void)ch->hw->ops->shutdown(ch->hw);
                 }
+            }
+
+          if (op_locked)
+            {
+              os_typed_pi_lock_release(&priv->op_lock);
             }
 
           os_typed_pi_lock_destroy(&priv->op_lock);

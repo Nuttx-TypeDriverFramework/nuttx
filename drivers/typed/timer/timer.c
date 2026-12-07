@@ -816,6 +816,7 @@ void os_timer_family_reset(void)
           timer_waiter *wake_head;
           bool was_open;
           bool was_running;
+          bool ctrl_locked;
 
           /* Step 2: Mark resetting/closing, detach listener & waiters */
           flags = spin_lock_irqsave(&priv->session.lock);
@@ -824,8 +825,6 @@ void os_timer_family_reset(void)
           priv->session.abort_seq++;
           d->listener = NULL;
           d->listener_mask = 0u;
-          was_open = priv->session.open;
-          was_running = d->running;
           wake_head = detach_all_waiters_locked(priv);
           spin_unlock_irqrestore(&priv->session.lock, flags);
 
@@ -842,7 +841,17 @@ void os_timer_family_reset(void)
                                               &flags);
           spin_unlock_irqrestore(&priv->session.lock, flags);
 
-          /* Step 5: Stop and close backend hardware if active */
+          /* Step 5: Serialize against ctrl_lock, then stop and close backend hardware */
+          ctrl_locked =
+            os_typed_pi_lock_acquire(&priv->ctrl_lock,
+                                     OS_DEADLINE_INFINITE,
+                                     OS_DOMAIN_TIMER).code == OS_OK;
+
+          flags = spin_lock_irqsave(&priv->session.lock);
+          was_open = priv->session.open;
+          was_running = d->running;
+          spin_unlock_irqrestore(&priv->session.lock, flags);
+
           if (d->hw != NULL && d->hw->ops != NULL)
             {
               if (was_running && d->hw->ops->stop != NULL)
@@ -853,6 +862,11 @@ void os_timer_family_reset(void)
                 {
                   (void)d->hw->ops->close(d->hw);
                 }
+            }
+
+          if (ctrl_locked)
+            {
+              os_typed_pi_lock_release(&priv->ctrl_lock);
             }
 
           /* Step 6: Destroy sync primitives in reverse init order */

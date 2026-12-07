@@ -261,12 +261,122 @@ void os_rng_family_reset(void)
       if (d->initialized)
         {
           bool was_open;
+          bool lc_locked;
+          bool hw_locked;
           struct os_rng_session *s;
           irqstate_t flags;
 
+          /* Phase A: Serialize via lifecycle_lock to block new opens and mark
+           * all active sessions closing + abort_seq++.
+           */
+          lc_locked =
+            os_typed_pi_lock_acquire(&priv->lifecycle_lock,
+                                     OS_DEADLINE_INFINITE,
+                                     OS_DOMAIN_RNG).code == OS_OK;
+
+          flags = spin_lock_irqsave(&priv->lock);
+          d->initialized = false;
+          d->registered = false;
+          for (s = d->sessions_head; s != NULL; s = s->next)
+            {
+              s->closing = true;
+              s->abort_seq++;
+            }
+          spin_unlock_irqrestore(&priv->lock, flags);
+
+          if (lc_locked)
+            {
+              os_typed_pi_lock_release(&priv->lifecycle_lock);
+            }
+
+          /* Phase B: Wait OUTSIDE lifecycle_lock until all session active_ops
+           * and any concurrent close_in_progress complete cleanly.
+           */
+          for (;;)
+            {
+              bool has_close_in_progress = false;
+              bool has_active_ops = false;
+              rng_close_waiter cw;
+              bool cw_inited = false;
+              bool armed_cw = false;
+
+              flags = spin_lock_irqsave(&priv->lock);
+              for (s = d->sessions_head; s != NULL; s = s->next)
+                {
+                  if (s->close_in_progress)
+                    {
+                      has_close_in_progress = true;
+                    }
+                  if (s->active_ops > 0u)
+                    {
+                      has_active_ops = true;
+                    }
+                }
+              spin_unlock_irqrestore(&priv->lock, flags);
+
+              if (!has_close_in_progress && !has_active_ops)
+                {
+                  break;
+                }
+
+              if (has_active_ops)
+                {
+                  memset(&cw, 0, sizeof(cw));
+                  if (nxsem_init(&cw.sem, 0, 0) == 0)
+                    {
+                      (void)nxsem_set_protocol(&cw.sem, SEM_PRIO_NONE);
+                      cw_inited = true;
+                    }
+
+                  flags = spin_lock_irqsave(&priv->lock);
+                  for (s = d->sessions_head; s != NULL; s = s->next)
+                    {
+                      if (s->active_ops > 0u && s->close_waiter == NULL &&
+                          cw_inited)
+                        {
+                          s->close_waiter = &cw;
+                          armed_cw = true;
+                          break;
+                        }
+                    }
+                  spin_unlock_irqrestore(&priv->lock, flags);
+
+                  if (armed_cw)
+                    {
+                      (void)os_typed_sem_wait_deadline(&cw.sem,
+                                                       OS_DEADLINE_INFINITE,
+                                                       OS_DOMAIN_RNG);
+                    }
+                  else
+                    {
+                      os_typed_sleep_us(1000u);
+                    }
+
+                  if (cw_inited)
+                    {
+                      (void)nxsem_destroy(&cw.sem);
+                    }
+                }
+              else
+                {
+                  os_typed_sleep_us(1000u);
+                }
+            }
+
+          /* Phase C: Serialize against lifecycle_lock < hw_lock, tear down HW,
+           * free sessions, and destroy sync primitives.
+           */
+          lc_locked =
+            os_typed_pi_lock_acquire(&priv->lifecycle_lock,
+                                     OS_DEADLINE_INFINITE,
+                                     OS_DOMAIN_RNG).code == OS_OK;
+          hw_locked =
+            os_typed_pi_lock_acquire(&priv->hw_lock,
+                                     OS_DEADLINE_INFINITE,
+                                     OS_DOMAIN_RNG).code == OS_OK;
+
           flags = spin_lock_irqsave(&priv->lock);
           was_open = (d->open_count > 0u);
-          d->initialized = false;
           d->open_count = 0u;
           s = d->sessions_head;
           d->sessions_head = NULL;
@@ -278,16 +388,25 @@ void os_rng_family_reset(void)
               d->hw->ops->session_close(d->hw);
             }
 
+          if (d->hw != NULL)
+            {
+              d->hw->owner = NULL;
+            }
+
+          if (hw_locked)
+            {
+              os_typed_pi_lock_release(&priv->hw_lock);
+            }
+          if (lc_locked)
+            {
+              os_typed_pi_lock_release(&priv->lifecycle_lock);
+            }
+
           while (s != NULL)
             {
               struct os_rng_session *s_next = s->next;
               os_typed_free(s);
               s = s_next;
-            }
-
-          if (d->hw != NULL)
-            {
-              d->hw->owner = NULL;
             }
 
           os_typed_pi_lock_destroy(&priv->hw_lock);

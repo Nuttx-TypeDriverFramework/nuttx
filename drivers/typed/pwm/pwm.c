@@ -103,14 +103,32 @@ void os_pwm_family_reset(void)
 
       if (ch->initialized)
         {
+          irqstate_t flags;
+          bool was_open;
+          bool was_running;
+
+          flags = spin_lock_irqsave(&priv->session.lock);
+          priv->session.closing = true;
+          priv->session.abort_seq++;
+          spin_unlock_irqrestore(&priv->session.lock, flags);
+
+          (void)os_typed_session_wait_quiesce(&priv->session,
+                                              OS_DEADLINE_INFINITE,
+                                              OS_DOMAIN_PWM);
+
+          flags = spin_lock_irqsave(&priv->session.lock);
+          was_open = priv->session.open;
+          was_running = ch->running;
+          spin_unlock_irqrestore(&priv->session.lock, flags);
+
           if (ch->hw != NULL && ch->hw->ops != NULL)
             {
-              if (ch->running && ch->hw->ops->stop != NULL)
+              if (was_running && ch->hw->ops->stop != NULL)
                 {
                   (void)ch->hw->ops->stop(ch->hw);
                 }
 
-              if (priv->session.open && ch->hw->ops->close != NULL)
+              if (was_open && ch->hw->ops->close != NULL)
                 {
                   (void)ch->hw->ops->close(ch->hw);
                 }

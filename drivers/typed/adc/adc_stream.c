@@ -176,9 +176,35 @@ void os_adc_stream_family_reset(void)
 
       if (st->initialized)
         {
+          irqstate_t flags;
+          bool was_open;
+          bool wake_reader;
+
+          flags = spin_lock_irqsave(&priv->session.lock);
+          priv->session.closing = true;
+          priv->session.abort_seq++;
+          was_open = priv->session.open;
+          st->listener = NULL;
+          st->listener_mask = 0u;
+          wake_reader = st->reader_waiting;
+          st->reader_waiting = false;
+          os_typed_listener_slot_drain_locked(&priv->listener_slot,
+                                              &priv->session.lock,
+                                              &flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
+
+          if (wake_reader)
+            {
+              (void)nxsem_post(&priv->data_sem);
+            }
+
+          (void)os_typed_session_wait_quiesce(&priv->session,
+                                              OS_DEADLINE_INFINITE,
+                                              OS_DOMAIN_ADC);
+
           if (st->hw != NULL && st->hw->ops != NULL)
             {
-              if (priv->session.open && st->hw->ops->close != NULL)
+              if (was_open && st->hw->ops->close != NULL)
                 {
                   (void)st->hw->ops->close(st->hw, OS_DEADLINE_IMMEDIATE);
                 }
@@ -1081,9 +1107,7 @@ os_result os_adc_stream_read(os_adc_stream stream,
 
             retries++;
             if (retries >= OS_ADC_STREAM_MAX_RETRY_BEFORE_TIMEOUT_CHECK &&
-                deadline.monotonic_ns != 0u &&
-                deadline.monotonic_ns != UINT64_MAX &&
-                os_typed_now_ns() >= deadline.monotonic_ns)
+                os_typed_deadline_expired(deadline))
               {
                 st->reader_busy = false;
                 spin_unlock_irqrestore(&priv->session.lock, flags);

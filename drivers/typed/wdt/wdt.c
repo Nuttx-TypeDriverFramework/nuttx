@@ -342,13 +342,28 @@ void os_wdt_family_reset(void)
           irqstate_t flags;
           bool can_stop;
           bool call_close;
+          bool lc_locked;
 
           flags = spin_lock_irqsave(&priv->session.lock);
           wdev->resetting = true;
+          priv->session.closing = true;
+          priv->session.abort_seq++;
           wdev->listener = NULL;
           os_typed_listener_slot_drain_locked(&priv->listener_slot,
                                               &priv->session.lock,
                                               &flags);
+          spin_unlock_irqrestore(&priv->session.lock, flags);
+
+          (void)os_typed_session_wait_quiesce(&priv->session,
+                                              OS_DEADLINE_INFINITE,
+                                              OS_DOMAIN_WDT);
+
+          lc_locked =
+            os_typed_pi_lock_acquire(&priv->lifecycle_lock,
+                                     OS_DEADLINE_INFINITE,
+                                     OS_DOMAIN_WDT).code == OS_OK;
+
+          flags = spin_lock_irqsave(&priv->session.lock);
           can_stop = wdev->running &&
                      ((wdev->info.caps & OS_WDT_CAP_STOPPABLE) != 0u) &&
                      wdev->hw != NULL &&
@@ -381,14 +396,19 @@ void os_wdt_family_reset(void)
               wdev->hw->ops->session_close(wdev->hw);
             }
 
-          os_typed_listener_slot_destroy(&priv->listener_slot);
-          os_typed_pi_lock_destroy(&priv->lifecycle_lock);
-          os_typed_session_destroy(&priv->session);
-
           if (wdev->hw != NULL)
             {
               wdev->hw->owner = NULL;
             }
+
+          if (lc_locked)
+            {
+              os_typed_pi_lock_release(&priv->lifecycle_lock);
+            }
+
+          os_typed_listener_slot_destroy(&priv->listener_slot);
+          os_typed_pi_lock_destroy(&priv->lifecycle_lock);
+          os_typed_session_destroy(&priv->session);
 
           wdev->initialized = false;
           wdev->registered = false;
@@ -1010,6 +1030,14 @@ os_result os_wdt_set_pretimeout_listener(os_wdt wdt,
   os_typed_listener_slot_drain_locked(&priv->listener_slot,
                                       &priv->session.lock,
                                       &flags);
+  if (!session_matches_handle_locked(wdev, priv, slot, gen))
+    {
+      os_typed_listener_slot_end_update(&priv->listener_slot,
+                                        &priv->session.lock,
+                                        flags);
+      os_typed_pi_lock_release(&priv->lifecycle_lock);
+      return wdt_res(OS_NOT_FOUND);
+    }
   wdev->listener = listener;
 
   os_typed_listener_slot_end_update(&priv->listener_slot,
