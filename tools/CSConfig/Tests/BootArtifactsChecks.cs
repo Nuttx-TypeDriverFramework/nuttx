@@ -661,8 +661,8 @@ try
         byte[] h743Dtb = File.ReadAllBytes(Path.Combine(h743Dir, "generated", "typed", "board.dtb"));
         byte[] h723Dtb = File.ReadAllBytes(Path.Combine(boot, "board.dtb"));
         byte[] h723DerivedDtb = File.ReadAllBytes(Path.Combine(boot, "ics-stm32h723zg-b.dtb"));
-        if (h743Dtb.Length != 20_256 || h743Dtb.Length % 4 != 0)
-            throw new Exception($"Expected H743 board.dtb == 20256 B (%4==0), got {h743Dtb.Length} B.");
+        if (h743Dtb.Length != 20_220 || h743Dtb.Length % 4 != 0)
+            throw new Exception($"Expected H743 board.dtb == 20220 B (%4==0), got {h743Dtb.Length} B.");
         if (h723Dtb.Length != 31_096 || h723Dtb.Length % 4 != 0)
             throw new Exception($"Expected H723 board.dtb == 31096 B (%4==0), got {h723Dtb.Length} B.");
         if (h723DerivedDtb.Length != 8_044 || h723DerivedDtb.Length % 4 != 0)

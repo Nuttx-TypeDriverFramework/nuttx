@@ -24,6 +24,7 @@ class ModuleCatalogChecks(unittest.TestCase):
         self.driver = modules / "Winbond/devices/w25qxx"
         self.phy = modules / "Motorcomm/devices/yt8512h"
         self.touch = modules / "FocalTech/devices/ft5446u"
+        self.touch_gt = modules / "Goodix/devices/gt9xx"
         self.feature_pkg = self.extra / "software/FeaturePkg"
         self.feature = self.feature_pkg / "crypto"
         self.roots = [
@@ -33,6 +34,7 @@ class ModuleCatalogChecks(unittest.TestCase):
             self.driver,
             self.phy,
             self.touch,
+            self.touch_gt,
             self.extra / "software",
         ]
         self.feature.mkdir(parents=True)
@@ -170,10 +172,29 @@ class ModuleCatalogChecks(unittest.TestCase):
         self.assertEqual([m.id for m in mods], ["FocalTech.ft5446u"])
         self.assertEqual([m.cmake_target for m in mods], ["FocalTech::ft5446u"])
 
+    def test_goodix_gt9xx_driver_module_discovery(self):
+        pkg_root = self.touch_gt.parents[1]
+        discovered = scan_modules([pkg_root])
+        self.assertEqual([m.id for m in discovered], ["Goodix.gt9xx"])
+        gt = discovered[0]
+        self.assertEqual(gt.kind, "driver")
+        self.assertEqual(gt.version, "1.0.0")
+        self.assertEqual(gt.cmake_target, "Goodix::gt9xx")
+        self.assertEqual(gt.paths.host_dir, (self.touch_gt / "host").resolve())
+        self.assertEqual(gt.paths.native_dir, self.touch_gt.resolve())
+        self.assertEqual(gt.paths.include_dir, (self.touch_gt / "native/include").resolve())
+        self.assertEqual(gt.paths.csconfig, (self.touch_gt / "CSConfig.cs").resolve())
+        self.assertFalse(any(self.touch_gt.rglob("*.csproj")))
+
+        catalog = self.catalog()
+        _, mods = catalog.resolve("sim:nsh", ["Goodix.gt9xx"])
+        self.assertEqual([m.id for m in mods], ["Goodix.gt9xx"])
+        self.assertEqual([m.cmake_target for m in mods], ["Goodix::gt9xx"])
+
         h743_board, h743_mods = catalog.resolve("ics-stm32h743xi:nsh")
         self.assertEqual(h743_board.key, "ICS.stm32h743xi:nsh")
-        self.assertEqual([m.id for m in h743_mods], ["ST.stm32h7", "FocalTech.ft5446u", "ICS.stm32h743xi"])
-        self.assertEqual([m.cmake_target for m in h743_mods], ["arch", "FocalTech::ft5446u", "board"])
+        self.assertEqual([m.id for m in h743_mods], ["ST.stm32h7", "Goodix.gt9xx", "ICS.stm32h743xi"])
+        self.assertEqual([m.cmake_target for m in h743_mods], ["arch", "Goodix::gt9xx", "board"])
 
     def test_rejects_legacy_fields_in_module_json(self):
         for bad_name, bad_payload in [
