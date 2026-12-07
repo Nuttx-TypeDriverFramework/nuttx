@@ -34,6 +34,8 @@ typedef enum os_display_power_state
   OS_DISPLAY_POWER_ON      = 2u  /* Active scanout + backlight at brightness_ppm */
 } os_display_power_state;
 
+#define OS_DISPLAY_MAX_LAYERS_ABI UINT8_C(32) /* Matches 32-bit active_layers_mask width */
+
 typedef enum os_display_caps
 {
   OS_DISPLAY_CAP_NONE       = 0u,
@@ -42,8 +44,35 @@ typedef enum os_display_caps
   OS_DISPLAY_CAP_DIRTY_RECT = 1u << 2, /* Dirty-rect cache band or partial panel transfer */
   OS_DISPLAY_CAP_BACKLIGHT  = 1u << 3, /* Controllable backlight (PWM or GPIO) */
   OS_DISPLAY_CAP_BL_DIMMING = 1u << 4, /* Continuous PWM brightness dimming */
-  OS_DISPLAY_CAP_OVERLAY    = 1u << 5  /* Reserved for multi-layer overlay */
+  OS_DISPLAY_CAP_OVERLAY    = 1u << 5, /* Multi-layer hardware overlay planes (max_layers >= 2) */
+  OS_DISPLAY_CAP_COLOR_KEY  = 1u << 6  /* Hardware RGB888 color keying on overlay planes */
 } os_display_caps;
+
+typedef enum os_display_blend_mode
+{
+  OS_DISPLAY_BLEND_PIXEL_ALPHA         = 0u, /* Default: pixel alpha only (opacity treated as 255) */
+  OS_DISPLAY_BLEND_PIXEL_X_CONST_ALPHA = 1u, /* Modulate: (pixel_alpha * opacity) / 255 */
+  OS_DISPLAY_BLEND_CONST_ALPHA         = 2u  /* Constant opacity (0..255) only, ignoring pixel alpha */
+} os_display_blend_mode;
+
+/* Declarative per-layer update descriptor (32 B on ILP32 / 40 B on LP64 & LLP64) */
+typedef struct os_display_layer_cfg
+{
+  os_surface           *surface;          /* NULL disables overlay (layer_index >= 1 only) */
+  const os_rect        *dirty_rects;      /* Optional CPU dirty rects for cache clean */
+  os_rect               dst;              /* Panel destination rect ({x,y,0,0} => surface w x h) */
+  uint32_t              dirty_count;      /* 0 => clean full pending CPU dirty band */
+  uint32_t              color_key_rgb888; /* Logical 24-bit 0x00RRGGBB (valid iff color_key_enable) */
+  os_display_blend_mode blend;            /* Blend mode (0 = PIXEL_ALPHA, zero-init safe) */
+  uint8_t               layer_index;      /* 0 = primary scanout, 1..max_layers-1 = overlay (bottom->top) */
+  uint8_t               opacity;          /* Constant alpha 0..255 (used by PIXEL_X_CONST / CONST) */
+  bool                  color_key_enable; /* True to key out pixels matching color_key_rgb888 */
+} os_display_layer_cfg;
+
+_Static_assert(sizeof(uintptr_t) != 4u || sizeof(os_display_layer_cfg) <= 32u,
+               "os_display_layer_cfg must fit within 32 bytes on 32-bit targets");
+_Static_assert(sizeof(uintptr_t) != 8u || sizeof(os_display_layer_cfg) <= 40u,
+               "os_display_layer_cfg must fit within 40 bytes on 64-bit targets");
 
 typedef enum os_display_present_mode
 {
@@ -81,21 +110,25 @@ typedef struct os_display_info
   uint32_t        supported_formats; /* Bitmask of OS_PIXEL_FMT_BIT(...) */
   uint32_t        caps;              /* Bitmask of os_display_caps */
   uint16_t        fb_align_bytes;    /* Required base & stride alignment */
-  uint8_t         max_layers;        /* Total hardware layers (1+ supported) */
+  uint8_t         max_layers;        /* Total hardware layers (1..OS_DISPLAY_MAX_LAYERS_ABI) */
 } os_display_info;
 
 /* Dynamic runtime state & counters snapshot */
 typedef struct os_display_state
 {
   os_display_power_state power;
-  uint32_t               brightness_ppm; /* 0..OS_DISPLAY_BRIGHTNESS_MAX_PPM */
-  bool                   flip_pending;   /* Flip awaiting hardware shadow reload */
-  uint64_t               frame_count;    /* Completed hardware frame flips */
-  uint64_t               vsync_count;    /* Cumulative VSYNC / line interrupts */
-  uint32_t               underrun_count; /* Cumulative FIFO underruns */
-  uint32_t               tx_error_count; /* Cumulative bus transfer errors */
-  uint32_t               present_drops;  /* Overwritten ASYNC mailbox frames */
+  uint32_t               brightness_ppm;     /* 0..OS_DISPLAY_BRIGHTNESS_MAX_PPM */
+  uint32_t               active_layers_mask; /* Bit i set iff layer i front slot is actively scanning */
+  bool                   flip_pending;       /* Any layer flip awaiting hardware shadow reload */
+  uint64_t               frame_count;        /* Completed atomic hardware frame commits */
+  uint64_t               vsync_count;        /* Cumulative VSYNC / line interrupts */
+  uint32_t               underrun_count;     /* Cumulative FIFO underruns */
+  uint32_t               tx_error_count;     /* Cumulative bus transfer errors */
+  uint32_t               present_drops;      /* Superseded ASYNC mailbox layer updates */
 } os_display_state;
+
+_Static_assert(sizeof(os_display_state) <= 48u,
+               "os_display_state must fit within 48 bytes");
 
 /* Lifecycle (exclusive single session; close takes deadline for safe scanout drain) */
 os_result os_display_open(const os_display_alias *alias, os_display *out);
@@ -134,9 +167,18 @@ os_result os_display_fb_wrap(os_display disp,
                              os_surface *out_fb);
 bool      os_display_fb_in_use(os_display disp, const os_surface *fb);
 
-/* Tear-free frame presentation & VSYNC pacing (automatic dual row-band sync).
- * Accepts OS_SURFACE_DEVICE_MANAGED and OS_SURFACE_EXTERNAL surfaces only.
+/* Atomic multi-layer declarative commit & single-layer present convenience.
+ * - os_display_commit() atomically updates layers[0..layer_count-1] on one
+ *   VSYNC reload while preserving all unlisted layers unchanged.
+ * - os_display_present() updates primary layer 0 while preserving overlays.
+ * - Both accept OS_SURFACE_DEVICE_MANAGED and OS_SURFACE_EXTERNAL surfaces
+ *   only and execute automatic dual row-band D-Cache synchronization.
  */
+os_result os_display_commit(os_display disp,
+                            const os_display_layer_cfg *layers,
+                            uint32_t layer_count,
+                            os_display_present_mode mode,
+                            os_deadline deadline);
 os_result os_display_present(os_display disp,
                              os_surface *fb,
                              const os_rect *dirty_rects,

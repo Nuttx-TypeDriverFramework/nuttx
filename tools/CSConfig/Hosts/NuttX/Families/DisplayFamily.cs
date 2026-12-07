@@ -149,11 +149,13 @@ public interface IDisplayNode : IDeviceNode
     ushort ResetPulseMs { get; }
     ushort ResetSettleMs { get; }
     byte PowerOnBlankFrames { get; }
+    byte MaxLayers { get; }
 }
 
 public sealed class DisplayFamily : IFamilyPackage
 {
     public const string DevicesBudgetKey = "devices";
+    public const byte MaxLayersAbi = 32;
     public const uint BrightnessPpmMax = 1_000_000u;
     public const uint DefaultBrightnessPpm = 800_000u;
 
@@ -237,9 +239,12 @@ public sealed class DisplayFamily : IFamilyPackage
             ? string.Create(CultureInfo.InvariantCulture, $" @ {disp.PixelClockHz / 1_000_000.0:F2} MHz")
             : string.Empty;
         string rst = disp.ResetPin is not null ? $", rst:{disp.ResetPin.Name}" : string.Empty;
+        string layers = disp.MaxLayers > 1
+            ? string.Create(CultureInfo.InvariantCulture, $", {disp.MaxLayers} layers")
+            : string.Empty;
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"{disp.Width}x{disp.Height} {disp.DefaultFormat}{pclk}, {bl}{rst}");
+            $"{disp.Width}x{disp.Height} {disp.DefaultFormat}{pclk}, {bl}{rst}{layers}");
     }
 
     public static DriverSupport Support(
@@ -523,6 +528,7 @@ public abstract record DisplayNodeBase : DeviceNode, IDisplayNode, IBindableDevi
     public virtual ushort ResetPulseMs { get; init; } = 10;
     public virtual ushort ResetSettleMs { get; init; } = 120;
     public virtual byte PowerOnBlankFrames { get; init; } = 2;
+    public virtual byte MaxLayers { get; init; } = 1;
 
     public virtual bool UsesDmaTransport => UsesHardwareScanout;
 
@@ -601,6 +607,17 @@ public abstract record DisplayNodeBase : DeviceNode, IDisplayNode, IBindableDevi
         {
             ctx.Error(Source, "OSCFG_VALUE_RANGE",
                 $"Display '{Name}' defaultBackgroundRgb888 (0x{DefaultBackgroundRgb888:X}) must be a 24-bit RGB888 value (<= 0xFFFFFF).");
+        }
+
+        if (MaxLayers is < 1 or > DisplayFamily.MaxLayersAbi)
+        {
+            ctx.Error(Source, "OSCFG_VALUE_RANGE",
+                $"Display '{Name}' MaxLayers ({MaxLayers}) must be within [1..{DisplayFamily.MaxLayersAbi}].");
+        }
+        else if (!UsesHardwareScanout && MaxLayers > 1)
+        {
+            ctx.Error(Source, "OSCFG_VALUE_RANGE",
+                $"Non-scanout display '{Name}' does not support MaxLayers > 1 (got {MaxLayers}).");
         }
     }
 }

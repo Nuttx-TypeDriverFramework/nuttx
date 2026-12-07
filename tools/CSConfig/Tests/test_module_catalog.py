@@ -19,12 +19,22 @@ class ModuleCatalogChecks(unittest.TestCase):
         self.extra = Path(scratch.name)
         modules = NUTTX.parent / "modules"
         self.board = modules / "ICS/boards/ics-stm32h723zg"
+        self.board_h743 = modules / "ICS/boards/ics-stm32h743xi"
         self.soc = modules / "ST/soc/stm32/h7"
         self.driver = modules / "Winbond/devices/w25qxx"
         self.phy = modules / "Motorcomm/devices/yt8512h"
+        self.touch = modules / "FocalTech/devices/ft5446u"
         self.feature_pkg = self.extra / "software/FeaturePkg"
         self.feature = self.feature_pkg / "crypto"
-        self.roots = [self.board, self.soc, self.driver, self.phy, self.extra / "software"]
+        self.roots = [
+            self.board,
+            self.board_h743,
+            self.soc,
+            self.driver,
+            self.phy,
+            self.touch,
+            self.extra / "software",
+        ]
         self.feature.mkdir(parents=True)
         (self.feature / "CMakeLists.txt").write_text("# test service\n", encoding="utf-8")
         (self.feature_pkg / "csconfig-package.json").write_text(
@@ -140,6 +150,30 @@ class ModuleCatalogChecks(unittest.TestCase):
         self.write(self.feature, dict(self.feature_data, depends=["Pre.pre >=1.0.0-alpha.1"]))
         _, pre_mods = self.catalog().resolve("sim:nsh", ["Feature.crypto"])
         self.assertEqual([m.id for m in pre_mods], ["Pre.pre", "Feature.crypto"])
+
+    def test_focaltech_ft5446u_driver_module_discovery(self):
+        pkg_root = self.touch.parents[1]
+        discovered = scan_modules([pkg_root])
+        self.assertEqual([m.id for m in discovered], ["FocalTech.ft5446u"])
+        ft = discovered[0]
+        self.assertEqual(ft.kind, "driver")
+        self.assertEqual(ft.version, "1.0.0")
+        self.assertEqual(ft.cmake_target, "FocalTech::ft5446u")
+        self.assertEqual(ft.paths.host_dir, (self.touch / "host").resolve())
+        self.assertEqual(ft.paths.native_dir, self.touch.resolve())
+        self.assertEqual(ft.paths.include_dir, (self.touch / "native/include").resolve())
+        self.assertEqual(ft.paths.csconfig, (self.touch / "CSConfig.cs").resolve())
+        self.assertFalse(any(self.touch.rglob("*.csproj")))
+
+        catalog = self.catalog()
+        _, mods = catalog.resolve("sim:nsh", ["FocalTech.ft5446u"])
+        self.assertEqual([m.id for m in mods], ["FocalTech.ft5446u"])
+        self.assertEqual([m.cmake_target for m in mods], ["FocalTech::ft5446u"])
+
+        h743_board, h743_mods = catalog.resolve("ics-stm32h743xi:nsh")
+        self.assertEqual(h743_board.key, "ICS.stm32h743xi:nsh")
+        self.assertEqual([m.id for m in h743_mods], ["ST.stm32h7", "FocalTech.ft5446u", "ICS.stm32h743xi"])
+        self.assertEqual([m.cmake_target for m in h743_mods], ["arch", "FocalTech::ft5446u", "board"])
 
     def test_rejects_legacy_fields_in_module_json(self):
         for bad_name, bad_payload in [

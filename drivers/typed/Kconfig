@@ -26,6 +26,8 @@ source "drivers/typed/usb/Kconfig"
 source "drivers/typed/net/Kconfig"
 source "drivers/typed/display/Kconfig"
 source "drivers/typed/gfx2d/Kconfig"
+source "drivers/typed/jpeg/Kconfig"
+source "drivers/typed/input/Kconfig"
 source "drivers/typed/console/Kconfig"
 
 endif # TYPED_DRIVER_FRAMEWORK

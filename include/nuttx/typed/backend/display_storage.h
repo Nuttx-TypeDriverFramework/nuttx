@@ -17,16 +17,42 @@
 extern "C" {
 #endif
 
-/* By-value scanout mailbox slot pairing a snapshot of the surface descriptor
- * with its display-master-resolved hardware bus address. Storing the value
- * snapshot prevents dangling-pointer UAF when callers present stack-local
- * descriptors asynchronously.
- */
-typedef struct os_display_scanout_slot
+typedef enum os_display_slot_op
 {
-  os_surface surf;
-  uintptr_t  dma_addr;
-} os_display_scanout_slot;
+  OS_DISPLAY_SLOT_NONE    = 0u, /* No pending/queued update (or layer inactive in front) */
+  OS_DISPLAY_SLOT_ENABLE  = 1u, /* Layer active / scheduled to enable or update with surf + attrs */
+  OS_DISPLAY_SLOT_DISABLE = 2u  /* Layer scheduled to disable on next shadow reload */
+} os_display_slot_op;
+
+/* By-value per-layer mailbox slot pairing a snapshot of the surface descriptor
+ * with its display-master-resolved hardware bus address and layer attributes.
+ * Storing the value snapshot prevents dangling-pointer UAF when callers submit
+ * stack-local descriptors asynchronously.
+ */
+typedef struct os_display_layer_slot
+{
+  os_surface            surf;             /* By-value surface snapshot */
+  uintptr_t             dma_addr;         /* Resolved display-master bus address */
+  os_rect               dst;              /* Resolved panel destination rect */
+  uint32_t              color_key_rgb888; /* 24-bit 0x00RRGGBB */
+  os_display_blend_mode blend;
+  uint8_t               op;               /* os_display_slot_op */
+  uint8_t               opacity;
+  bool                  color_key_enable;
+} os_display_layer_slot;
+
+/* Per-layer 3-slot mailbox + thread-only op_lock scratch */
+typedef struct os_display_layer_state
+{
+  os_display_layer_slot front;   /* Currently scanned by hardware (op == ENABLE or NONE) */
+  os_display_layer_slot pending; /* Armed in hardware shadow regs awaiting reload completion */
+  os_display_layer_slot queued;  /* Waiting in software mailbox (or OFF-state preload) */
+  os_display_layer_slot stage;   /* Thread-only scratch strictly protected by priv->op_lock */
+} os_display_layer_state;
+
+/* Ensure merged boot allocation (layers[n] followed by submit_buf[n]) is naturally aligned */
+_Static_assert((sizeof(os_display_layer_state) % _Alignof(os_display_layer_hw)) == 0u,
+               "os_display_layer_state size must preserve os_display_layer_hw alignment");
 
 struct os_display_dev
 {
@@ -38,19 +64,20 @@ struct os_display_dev
   bool                        initialized;
   bool                        registered;
   bool                        faulted;
+  bool                        pending_active; /* True iff hardware shadow-reload transaction is in flight */
+  bool                        queued_active;  /* True iff >= 1 layer has queued.op != NONE */
+  uint8_t                     layer_count;    /* == info.max_layers (1..OS_DISPLAY_MAX_LAYERS_ABI) */
 
   os_display_power_state      power;
   uint32_t                    brightness_ppm;
 
-  /* 3-slot hardware scanout mailbox (slot valid iff cpu addr != 0).
-   * While power == OS_DISPLAY_POWER_OFF, fb_queued holds the optional
-   * preloaded initial frame; while power != OFF, fb_queued holds the
-   * latest ASYNC mailbox frame awaiting hardware shadow reload.
-   * Active latched geometry/format is read directly from fb_front / fb_pending.
+  /* Merged boot-time allocation via os_typed_zalloc() sized to layer_count:
+   * - layers[0..layer_count-1]: per-layer 3-slot mailbox + op_lock stage
+   * - submit_buf[0..layer_count-1]: tail of layers block, protected by
+   *   session.lock (or op_lock while scanout is stopped in start_scanout)
    */
-  os_display_scanout_slot     fb_front;
-  os_display_scanout_slot     fb_pending;
-  os_display_scanout_slot     fb_queued;
+  os_display_layer_state     *layers;
+  os_display_layer_hw        *submit_buf;
 
   /* Deferred CRefNode handles opened in os_display_open() and closed in
    * os_display_close() (valid iff .v != 0u).

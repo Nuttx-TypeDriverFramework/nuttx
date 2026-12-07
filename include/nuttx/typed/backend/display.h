@@ -26,31 +26,74 @@ typedef struct os_display_family_config_t
   uint8_t               power_on_blank_frames;  /* Blank frames before enabling backlight */
 } os_display_family_config_t;
 
+/* Hardware-layer submission view (28 B on ILP32 / 40 B on LP64 & LLP64) */
+typedef struct os_display_layer_hw
+{
+  const os_surface     *surface;          /* NULL => disable layer on next reload */
+  uintptr_t             dma_addr;         /* Resolved display-master bus address (0 if NULL) */
+  os_rect               dst;              /* Validated panel rect (resolved non-zero w/h if enabled) */
+  uint32_t              color_key_rgb888; /* 24-bit 0x00RRGGBB */
+  os_display_blend_mode blend;            /* Blend mode enum */
+  uint8_t               layer_index;      /* 0 = primary, 1..max_layers-1 = overlay */
+  uint8_t               opacity;          /* Constant alpha 0..255 */
+  bool                  color_key_enable; /* True to enable hardware RGB color keying */
+} os_display_layer_hw;
+
+_Static_assert(sizeof(uintptr_t) != 4u || sizeof(os_display_layer_hw) <= 28u,
+               "os_display_layer_hw must fit within 28 bytes on 32-bit targets");
+_Static_assert(sizeof(uintptr_t) != 8u || sizeof(os_display_layer_hw) <= 40u,
+               "os_display_layer_hw must fit within 40 bytes on 64-bit targets");
+
 typedef struct os_display_backend_ops
 {
   os_result (*session_open)(os_display_backend *backend);
   void      (*session_close)(os_display_backend *backend);
 
-  /* Control plane: start/stop hardware scanout (initial_fb == NULL => background only,
-   * initial_dma_addr == 0). Required for OS_DISPLAY_CAP_HW_SCANOUT backends; optional
-   * for non-HW_SCANOUT panels.
+  /* Control plane: start hardware scanout with optional preloaded
+   * initial_layers[0..layer_count-1] (layer_count == 0 => blanking background
+   * only, all layers disabled). Required for OS_DISPLAY_CAP_HW_SCANOUT
+   * backends; optional for non-HW_SCANOUT panels.
+   * Pointer lifetime: initial_layers[] and each entry's surface pointer are
+   * borrowed strictly for the duration of this call; backends must not retain
+   * them.
    */
   os_result (*start_scanout)(os_display_backend *backend,
-                             const os_surface *initial_fb,
-                             uintptr_t initial_dma_addr,
+                             const os_display_layer_hw *initial_layers,
+                             uint32_t layer_count,
                              uint32_t default_bg_rgb888);
   os_result (*stop_scanout)(os_display_backend *backend,
                             os_deadline deadline);
 
-  /* Data plane (mutually orthogonal by OS_DISPLAY_CAP_HW_SCANOUT):
-   * - submit_scanout: ONLY for OS_DISPLAY_CAP_HW_SCANOUT backends.
-   *   Must be non-blocking and ISR-safe (invoked under irq_lock or from reload ISR).
-   * - push_frame: ONLY for non-HW_SCANOUT backends (e.g. command-mode serial LCD).
-   *   Explicitly blocking, thread-context only (invoked under op_lock).
+  /* Optional hardware-specific layer validation (thread-context only, invoked
+   * BEFORE cache clean and BEFORE queuing/arming so ASYNC never fails silently
+   * in ISR).
+   * Pointer lifetime: layer and layer->surface are borrowed for this call only.
    */
-  os_result (*submit_scanout)(os_display_backend *backend,
-                              const os_surface *fb,
-                              uintptr_t dma_addr);
+  os_result (*validate_layer)(os_display_backend *backend,
+                              const os_display_layer_hw *layer);
+
+  /* Data plane (mutually orthogonal by OS_DISPLAY_CAP_HW_SCANOUT):
+   * - submit_layers: ONLY for OS_DISPLAY_CAP_HW_SCANOUT backends.
+   *   Must be non-blocking and ISR-safe (invoked under session.lock or from
+   *   the reload-done ISR).
+   *   All-or-nothing atomicity: MUST verify controller state and pre-validate
+   *   ALL layers[0..layer_count-1] BEFORE mutating any hardware shadow
+   *   register, then program all touched layers without immediate reload and
+   *   trigger ONE atomic vertical-blanking reload.
+   *   Re-entrancy constraint: backends MUST NOT call
+   *   os_display_backend_on_error() synchronously from inside submit_layers()
+   *   because the display core already holds session.lock. If a mid-batch
+   *   write fault occurs and prior shadow state cannot be restored, return
+   *   OS_IO_ERROR directly without calling os_display_backend_on_error().
+   *   Pointer lifetime: layers[] and each layer->surface are borrowed strictly
+   *   for the duration of this call; backends must not retain them.
+   * - push_frame: ONLY for non-HW_SCANOUT single-layer backends (e.g.
+   *   command-mode serial panels). Explicitly blocking, thread-context only
+   *   (invoked under op_lock).
+   */
+  os_result (*submit_layers)(os_display_backend *backend,
+                             const os_display_layer_hw *layers,
+                             uint32_t layer_count);
   os_result (*push_frame)(os_display_backend *backend,
                           const os_surface *fb,
                           const os_rect *dirty_rects,

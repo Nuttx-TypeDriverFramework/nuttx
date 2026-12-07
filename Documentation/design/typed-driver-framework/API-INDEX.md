@@ -19,6 +19,8 @@
 | `<nuttx/typed/gfx2d.h>` | Public typed gfx2d API (`os_gfx2d`, `os_gfx2d_alias`, `os_gfx2d_caps`). |
 | `<nuttx/typed/gpio.h>` | Public typed gpio API (`os_gpio`, `os_gpio_alias`, `os_gpio_level`). |
 | `<nuttx/typed/i2c.h>` | Public typed i2c API (`os_i2c`, `os_i2c_alias`, `os_i2c_slave_config`). |
+| `<nuttx/typed/input.h>` | Public typed input API (`os_input`, `os_input_alias`, `os_input_kind`). |
+| `<nuttx/typed/jpeg.h>` | Public typed jpeg API (`os_jpeg`, `os_jpeg_alias`, `os_jpeg_chroma`). |
 | `<nuttx/typed/mtd.h>` | Public typed mtd API (`os_mtd`, `os_mtd_alias`, `os_mtd_caps`). |
 | `<nuttx/typed/platform.h>` | Public typed platform API (`os_dtb_bytes`, `os_boot_flags`, `os_dtb_field_kind`). |
 | `<nuttx/typed/provider.h>` | Public typed provider API (`os_resource_kind`, `os_provider`, `os_resource`). |
@@ -43,6 +45,8 @@
 | `<nuttx/typed/backend/gfx2d.h>` | Backend contract for gfx2d (`os_gfx2d_dev`, `os_gfx2d_backend`, `os_gfx2d_family_config_t`). |
 | `<nuttx/typed/backend/gpio.h>` | Backend contract for gpio (`os_gpio_phys_edge`, `os_gpio_family_config_t`, `os_gpio_dev`). |
 | `<nuttx/typed/backend/i2c.h>` | Backend contract for i2c (`os_i2c_family_config_t`, `os_i2c_step_flags`, `os_i2c_step_desc`). |
+| `<nuttx/typed/backend/input.h>` | Backend contract for input (`os_input_dev`, `os_input_backend`, `os_input_error_event`). |
+| `<nuttx/typed/backend/jpeg.h>` | Backend contract for jpeg (`os_jpeg_dev`, `os_jpeg_backend`, `os_jpeg_family_config_t`). |
 | `<nuttx/typed/backend/mtd.h>` | Backend contract for mtd (`os_mtd_family_config_t`, `os_mtd_port`, `os_mtd_backend`). |
 | `<nuttx/typed/backend/netdev_bridge.h>` | Backend contract for netdev bridge (`os_netdev_bridge`, `os_netdev_bridge_ops`, `os_netdev_bridge_config`). |
 | `<nuttx/typed/backend/pwm.h>` | Backend contract for pwm (`os_pwm_family_config_t`, `os_pwm_dev`, `os_pwm_backend`). |
@@ -56,11 +60,13 @@
 | `<nuttx/typed/backend/adc_stream_storage.h>` | Static storage definition `struct os_adc_stream_dev` (restricted to generated `typed_firmware.c` and ADC_STREAM family runtime). |
 | `<nuttx/typed/backend/block_storage.h>` | Static storage definition `struct os_block_port` (restricted to generated `typed_firmware.c` and BLOCK family runtime). |
 | `<nuttx/typed/backend/can_storage.h>` | Static storage definition `struct os_can_dev` (restricted to generated `typed_firmware.c` and CAN family runtime). |
-| `<nuttx/typed/backend/display_storage.h>` | Static storage definition `os_display_scanout_slot` (restricted to generated `typed_firmware.c` and DISPLAY family runtime). |
+| `<nuttx/typed/backend/display_storage.h>` | Static storage definition `os_display_slot_op` (restricted to generated `typed_firmware.c` and DISPLAY family runtime). |
 | `<nuttx/typed/backend/eth_storage.h>` | Static storage definition `struct os_eth_dev` (restricted to generated `typed_firmware.c` and ETH family runtime). |
 | `<nuttx/typed/backend/gfx2d_storage.h>` | Static storage definition `struct os_gfx2d_dev` (restricted to generated `typed_firmware.c` and GFX2D family runtime). |
 | `<nuttx/typed/backend/gpio_storage.h>` | Static storage definition `struct os_gpio_dev` (restricted to generated `typed_firmware.c` and GPIO family runtime). |
 | `<nuttx/typed/backend/i2c_storage.h>` | Static storage definition `os_i2c_slave_session` (restricted to generated `typed_firmware.c` and I2C family runtime). |
+| `<nuttx/typed/backend/input_storage.h>` | Static storage definition `struct os_input_dev` (restricted to generated `typed_firmware.c` and INPUT family runtime). |
+| `<nuttx/typed/backend/jpeg_storage.h>` | Static storage definition `struct os_jpeg_dev` (restricted to generated `typed_firmware.c` and JPEG family runtime). |
 | `<nuttx/typed/backend/mtd_storage.h>` | Static storage definition `struct os_mtd_port` (restricted to generated `typed_firmware.c` and MTD family runtime). |
 | `<nuttx/typed/backend/pwm_storage.h>` | Static storage definition `struct os_pwm_dev` (restricted to generated `typed_firmware.c` and PWM family runtime). |
 | `<nuttx/typed/backend/spi_storage.h>` | Static storage definition `os_spi_slave_session` (restricted to generated `typed_firmware.c` and SPI family runtime). |
@@ -183,8 +189,8 @@ Public typed console API (`os_console_early_initialize`, `os_console_late_initia
 
 Public typed display API (`os_display`, `os_display_alias`, `os_display_power_state`).
 
-- **Types**: `os_display`, `os_display_alias`, `os_display_power_state`, `os_display_caps`, `os_display_present_mode`, `os_display_event_mask`, `os_display_listener`, `os_display_info`, `os_display_state`
-- **Macros**: `OS_DISPLAY_INVALID`, `OS_DISPLAY_EV_ALL`, `OS_DISPLAY_BRIGHTNESS_MAX_PPM`
+- **Types**: `os_display`, `os_display_alias`, `os_display_power_state`, `os_display_caps`, `os_display_blend_mode`, `os_display_layer_cfg`, `os_display_present_mode`, `os_display_event_mask`, `os_display_listener`, `os_display_info`, `os_display_state`
+- **Macros**: `OS_DISPLAY_INVALID`, `OS_DISPLAY_MAX_LAYERS_ABI`, `OS_DISPLAY_EV_ALL`, `OS_DISPLAY_BRIGHTNESS_MAX_PPM`
 - **Functions**:
   - `os_display_open(const os_display_alias *alias, os_display *out)`
   - `os_display_open_path(const char *path, os_display *out)`
@@ -199,6 +205,7 @@ Public typed display API (`os_display`, `os_display_alias`, `os_display_power_st
   - `os_display_fb_free(os_display disp, os_surface *fb)`
   - `os_display_fb_wrap(os_display disp, uint8_t *cpu_addr, uint32_t size_bytes, uint32_t stride_bytes, const os_surface_spec *spec, os_surface *out_fb)`
   - `os_display_fb_in_use(os_display disp, const os_surface *fb)`
+  - `os_display_commit(os_display disp, const os_display_layer_cfg *layers, uint32_t layer_count, os_display_present_mode mode, os_deadline deadline)`
   - `os_display_present(os_display disp, os_surface *fb, const os_rect *dirty_rects, uint32_t dirty_count, os_display_present_mode mode, os_deadline deadline)`
   - `os_display_wait_vsync(os_display disp, uint64_t *out_vsync_seq, os_deadline deadline)`
   - `os_display_set_listener(os_display disp, os_display_listener *listener, uint32_t event_mask)`
@@ -326,6 +333,49 @@ Public typed i2c API (`os_i2c`, `os_i2c_alias`, `os_i2c_slave_config`).
   - `os_i2c_abort(os_i2c i2c)`
   - `os_i2c_get_info(os_i2c i2c, os_i2c_info *out)`
   - `os_i2c_get_state(os_i2c i2c, os_i2c_state *out)`
+
+## `<nuttx/typed/input.h>`
+
+Public typed input API (`os_input`, `os_input_alias`, `os_input_kind`).
+
+- **Types**: `os_input`, `os_input_alias`, `os_input_kind`, `os_input_action`, `os_input_event_flags`, `os_input_transform_flags`, `os_input_power_state`, `os_input_caps`, `os_input_event_mask`, `os_input_error_detail`, `os_input_event`, `os_input_touch_point`, `os_input_touch_snapshot`, `os_input_transform`, `os_input_info`, `os_input_state`, `os_input_listener`
+- **Macros**: `OS_INPUT_INVALID`, `OS_INPUT_MAX_TOUCH_POINTS`, `OS_INPUT_KIND_BIT(k)`, `OS_INPUT_XFORM_MASK`, `OS_INPUT_EV_ALL`
+- **Functions**:
+  - `os_input_open(const os_input_alias *alias, os_input *out)`
+  - `os_input_open_path(const char *path, os_input *out)`
+  - `os_input_open_device(const struct os_device_desc *dev, os_input *out)`
+  - `os_input_close(os_input input, os_deadline deadline)`
+  - `os_input_abort(os_input input)`
+  - `os_input_read(os_input input, os_input_event *events, uint32_t capacity, uint32_t *out_count, os_deadline deadline)`
+  - `os_input_get_touch_state(os_input input, os_input_touch_snapshot *out)`
+  - `os_input_flush(os_input input)`
+  - `os_input_get_info(os_input input, os_input_info *out)`
+  - `os_input_get_state(os_input input, os_input_state *out)`
+  - `os_input_get_transform(os_input input, os_input_transform *out)`
+  - `os_input_set_transform(os_input input, const os_input_transform *transform)`
+  - `os_input_set_power(os_input input, os_input_power_state state)`
+  - `os_input_hw_reset(os_input input)`
+  - `os_input_set_listener(os_input input, os_input_listener *listener, uint32_t event_mask)`
+
+## `<nuttx/typed/jpeg.h>`
+
+Public typed jpeg API (`os_jpeg`, `os_jpeg_alias`, `os_jpeg_chroma`).
+
+- **Types**: `os_jpeg`, `os_jpeg_alias`, `os_jpeg_chroma`, `os_jpeg_caps`, `os_jpeg_error_detail`, `os_jpeg_decode_opts`, `os_jpeg_encode_opts`, `os_jpeg_info`, `os_jpeg_state`
+- **Macros**: `OS_JPEG_INVALID`
+- **Functions**:
+  - `os_jpeg_open(const os_jpeg_alias *alias, os_jpeg *out)`
+  - `os_jpeg_open_path(const char *path, os_jpeg *out)`
+  - `os_jpeg_open_device(const struct os_device_desc *dev, os_jpeg *out)`
+  - `os_jpeg_close(os_jpeg jpeg, os_deadline deadline)`
+  - `os_jpeg_abort(os_jpeg jpeg)`
+  - `os_jpeg_get_info(os_jpeg jpeg, os_jpeg_info *out)`
+  - `os_jpeg_get_state(os_jpeg jpeg, os_jpeg_state *out)`
+  - `os_jpeg_surface_alloc(os_jpeg jpeg, const os_surface_spec *spec, os_dma_alloc_policy policy, os_surface *out_surf)`
+  - `os_jpeg_surface_wrap(os_jpeg jpeg, uint8_t *cpu_addr, uint32_t size_bytes, uint32_t stride_bytes, const os_surface_spec *spec, os_surface *out_surf)`
+  - `os_jpeg_probe(os_jpeg jpeg, const uint8_t *src, size_t src_len, os_jpeg_image_info *out_info)`
+  - `os_jpeg_decode(os_jpeg jpeg, const uint8_t *src, size_t src_len, os_surface *dst, const os_jpeg_decode_opts *opts, os_deadline deadline)`
+  - `os_jpeg_encode(os_jpeg jpeg, os_surface *src, uint8_t *dst, size_t dst_cap, size_t *out_len, const os_jpeg_encode_opts *opts, os_deadline deadline)`
 
 ## `<nuttx/typed/mtd.h>`
 
@@ -648,7 +698,7 @@ Transport-agnostic byte-stream contract for /dev/console (zero void*).
 
 Backend contract for display (`os_display_dev`, `os_display_backend`, `os_display_family_config_t`).
 
-- **Types**: `os_display_dev`, `os_display_backend`, `os_display_family_config_t`, `os_display_backend_ops`
+- **Types**: `os_display_dev`, `os_display_backend`, `os_display_family_config_t`, `os_display_layer_hw`, `os_display_backend_ops`
 - **Functions**:
   - `os_display_register_device(const os_device_desc *dev, os_display_backend *backend)`
   - `os_display_family_reset(void)`
@@ -703,6 +753,29 @@ Backend contract for i2c (`os_i2c_family_config_t`, `os_i2c_step_flags`, `os_i2c
   - `os_i2c_backend_register(const os_device_desc *dev, os_i2c_backend *hw)`
   - `os_i2c_backend_step_done(os_i2c_bus *bus, os_result status)`
   - `os_i2c_family_reset(void)`
+
+## `<nuttx/typed/backend/input.h>`
+
+Backend contract for input (`os_input_dev`, `os_input_backend`, `os_input_error_event`).
+
+- **Types**: `os_input_dev`, `os_input_backend`, `os_input_error_event`, `os_input_family_config_t`, `os_input_raw_touch_point`, `os_input_raw_touch_frame`, `os_input_backend_ops`
+- **Functions**:
+  - `os_input_register_device(const os_device_desc *dev, os_input_backend *backend)`
+  - `os_input_family_reset(void)`
+  - `os_input_backend_submit_touch_frame(os_input_dev *dev, const os_input_raw_touch_frame *frame)`
+  - `os_input_backend_cancel_all_touches(os_input_dev *dev, uint64_t ts_us)`
+  - `os_input_backend_submit_event(os_input_dev *dev, const os_input_event *event)`
+  - `os_input_backend_report_error(os_input_dev *dev, os_input_error_event event)`
+
+## `<nuttx/typed/backend/jpeg.h>`
+
+Backend contract for jpeg (`os_jpeg_dev`, `os_jpeg_backend`, `os_jpeg_family_config_t`).
+
+- **Types**: `os_jpeg_dev`, `os_jpeg_backend`, `os_jpeg_family_config_t`, `os_jpeg_backend_mode`, `os_jpeg_mcu_consumer`, `os_jpeg_mcu_producer`, `os_jpeg_decode_mcu_req`, `os_jpeg_encode_mcu_req`, `os_jpeg_decode_rgb_req`, `os_jpeg_encode_rgb_req`, `os_jpeg_backend_ops`
+- **Functions**:
+  - `os_jpeg_register_device(const os_device_desc *dev, os_jpeg_backend *backend)`
+  - `os_jpeg_family_reset(void)`
+  - `os_jpeg_backend_is_cancelled(const os_jpeg_backend *backend)`
 
 ## `<nuttx/typed/backend/mtd.h>`
 
@@ -854,9 +927,9 @@ Static storage definition `struct os_can_dev` (restricted to generated `typed_fi
 
 ## `<nuttx/typed/backend/display_storage.h>`
 
-Static storage definition `os_display_scanout_slot` (restricted to generated `typed_firmware.c` and DISPLAY family runtime).
+Static storage definition `os_display_slot_op` (restricted to generated `typed_firmware.c` and DISPLAY family runtime).
 
-- **Types**: `os_display_scanout_slot`, `struct os_display_dev`
+- **Types**: `os_display_slot_op`, `os_display_layer_slot`, `os_display_layer_state`, `struct os_display_dev`
 
 ## `<nuttx/typed/backend/eth_storage.h>`
 
@@ -882,6 +955,19 @@ Static storage definition `struct os_gpio_dev` (restricted to generated `typed_f
 Static storage definition `os_i2c_slave_session` (restricted to generated `typed_firmware.c` and I2C family runtime).
 
 - **Types**: `os_i2c_slave_session`, `struct os_i2c_bus`, `os_i2c_dev`
+
+## `<nuttx/typed/backend/input_storage.h>`
+
+Static storage definition `struct os_input_dev` (restricted to generated `typed_firmware.c` and INPUT family runtime).
+
+- **Types**: `struct os_input_dev`
+- **Macros**: `OS_INPUT_SYNC_STORAGE_WORDS`
+
+## `<nuttx/typed/backend/jpeg_storage.h>`
+
+Static storage definition `struct os_jpeg_dev` (restricted to generated `typed_firmware.c` and JPEG family runtime).
+
+- **Types**: `struct os_jpeg_dev`
 
 ## `<nuttx/typed/backend/mtd_storage.h>`
 

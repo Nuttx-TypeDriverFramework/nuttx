@@ -1,6 +1,6 @@
 # 强类型显示外设族（`OS_FAMILY_DISPLAY`）与 STM32H7 LTDC 设计规范
 
-> **文档状态**：**IMPLEMENTED**（Phase 3A/3B/3C 全链路已落地并通过 `ics-stm32h743xi` / `ics-stm32h723zg` / `sim:nsh` 三目标构建与 Host 自动化验收）  
+> **文档状态**：**IMPLEMENTED**（Phase 3A/3B/3C 单层核心与 Phase 2 双层硬件叠加均已落地；双层 LTDC 叠加规范见 [designs/display-overlay.md](display-overlay.md)，涵盖 `Layer 0 + Layer 1`、`os_display_commit()`、硬件色键 `OS_DISPLAY_CAP_COLOR_KEY`、`Ltdc.MaxLayers = 2` 与 `display_test overlay`）  
 > **对齐基线**：[PRODUCT-ARCHITECTURE.md](../PRODUCT-ARCHITECTURE.md)、[v2-requirements.md](../v2-requirements.md)（ADR-005 全可缓存内存 + 内核全托管 DMA）、[designs/memory-manager.md](memory-manager.md)（双表正交 + 多域独立堆）、[designs/sdram-runtime-partitioning.md](sdram-runtime-partitioning.md)（路径 B 运行期 SDRAM 切分）及《资源树与 CSConfig 优先六条铁律》  
 > **核心标识**：**`OS_FAMILY_DISPLAY = 17u`**、错误域 **`OS_DOMAIN_DISPLAY = 19u`**、STM32H7 总线主控 **`STM32H7_LTDC_MASTER_ID = 10u`**；片上显示控制器 Stage 30（`OS_INIT_LEVEL_BUS`），外部总线显示屏器件包（如 SPI LCD）Stage 40（`OS_INIT_LEVEL_EXTERNAL`）。  
 > **设计原则**：**芯片无关优先、声明式硬件真相、自动化缓存所有权（零手工 Cache 开关陷阱）**，统一覆盖 STM32H743 / H750 / H723 / N6、i.MX RT eLCDIF、未来 MIPI-DSI 与 SPI/并口屏，以 **STM32H743XIH6 Core Board V1.1 + 7" `WKS70WSV078-WCT`** 作为首个全链路参考平台。
@@ -333,9 +333,10 @@ STM32H7 LTDC 硬件支持 2 个独立混合图层（Layer 1 + Layer 2，含窗�
 
 **Delete-First 拍板**：
 - **Phase 1（核心 MVP）**：实现**全屏单层扫描（Layer 1）** + 内部默认消隐背景色（`LTDC_BCCR`）+ 完整像素格式支持（`RGB565`、`RGB888`、`XRGB8888`、`ARGB8888`）；
-- **Phase 2 无破坏前瞻预留**：
-  - `os_display_info` 预先携带 `uint8_t max_layers`（LTDC 为 `2`，SPI LCD 为 `1`）与 `uint32_t caps`（预留 `OS_DISPLAY_CAP_OVERLAY`）；
-  - Phase 2 需要硬件叠层时，仅在 `<nuttx/typed/display.h>` 末尾增量追加 `os_display_layer_configure(disp, layer_id, &cfg)` 与 `os_display_present_layers(disp, ...)`；Phase 1 的 `os_display_present()`（等价操作主层 `layer_id = 0`）**100% 保持源码与 ABI 零破坏**！
+- **Phase 2 硬件多层叠加（已落地，见 [designs/display-overlay.md](display-overlay.md)）**：
+  - `os_display_info.max_layers`（STM32H7 `Ltdc.MaxLayers` 默认为 `2`，单层 SPI LCD 为 `1`，上限由 `OS_DISPLAY_MAX_LAYERS_ABI` 约束）与 `OS_DISPLAY_CAP_OVERLAY` / `OS_DISPLAY_CAP_COLOR_KEY` 已全面启用；
+  - `<nuttx/typed/display.h>` 已以零破坏增量方式引入声明式原子多图层提交接口 `os_display_commit()`（配套 `os_display_layer_cfg`、`os_display_blend_mode` 与 `os_display_state.active_layers_mask`），原有 `os_display_present()` 直接委托 `os_display_commit()` 操作主层 `layer_index = 0`（保持 100% 源码兼容）；
+  - 后端契约 `<nuttx/typed/backend/display.h>` 已按 Delete-First 收敛为多图层 `start_scanout` / `validate_layer` / `submit_layers`，STM32H7 LTDC 驱动全面采用 `HAL_LTDC_ConfigLayer_NoReload` + 硬件色键 + 原子 `HAL_LTDC_Reload` 并新增 `ARGB1555` / `ARGB4444` 像素格式支持，真机验证命令 `display_test overlay` 见 `apps/testing/typed_display_test/typed_display_test_main.c`。
 
 ### 4.2 异构控制器无缝统一：`LCD2` SPI LCD（ST7789 / ILI9341）接入推演
 
@@ -484,7 +485,7 @@ typedef enum os_display_caps
   OS_DISPLAY_CAP_DIRTY_RECT = 1u << 2, /* 支持局部脏矩形优化（脏带清缓存或局部推屏） */
   OS_DISPLAY_CAP_BACKLIGHT  = 1u << 3, /* 具备可控背光（PWM 调光或 GPIO 开关） */
   OS_DISPLAY_CAP_BL_DIMMING = 1u << 4, /* 背光支持连续亮度调节（IPwmChannelNode） */
-  OS_DISPLAY_CAP_OVERLAY    = 1u << 5  /* Phase 2 预留：支持多硬件叠加层 */
+  OS_DISPLAY_CAP_OVERLAY    = 1u << 5  /* 已启用：支持多硬件叠加层（配套 OS_DISPLAY_CAP_COLOR_KEY，详见 display-overlay.md） */
 } os_display_caps;
 
 typedef enum os_display_present_mode
@@ -523,7 +524,7 @@ typedef struct os_display_info
   uint32_t        supported_formats; /* OS_PIXEL_FMT_BIT(...) 组合 */
   uint32_t        caps;              /* os_display_caps 组合 */
   uint16_t        fb_align_bytes;    /* 硬件要求首址与行步长对齐（LTDC = 64） */
-  uint8_t         max_layers;        /* LTDC = 2（一期开放 1），SPI LCD = 1 */
+  uint8_t         max_layers;        /* LTDC 默认 2（见 display-overlay.md），SPI LCD = 1 */
 } os_display_info;
 
 /* 动态运行态与硬件统计（零裸硬件 DMA 地址泄漏） */
@@ -597,7 +598,9 @@ os_result os_display_set_listener(os_display disp,
 #endif /* __INCLUDE_NUTTX_TYPED_DISPLAY_H */
 ```
 
-> **安全边界提示**：`os_display_fb_in_use(disp, &fb)` 与 `os_display_fb_free(disp, &fb)` 均在 `irq_lock` 下检查表面地址是否命中 3 槽内部邮箱（`fb_front` / `fb_pending` / `fb_queued`，各槽持有 `os_surface` 及线程态解析后的 `dma_addr`）中的任意一槽，命中任意一槽时 `fb_free` 立即返回 **`OS_BUSY`**；此外在 `<nuttx/typed/pwm.h>` 增量补齐 `os_pwm_open_device(const struct os_device_desc *dev, os_pwm *out)`，供 `os_display_open()` 延迟打开 `CRefNode` 背光通道。
+> **多层扩展同步**：下表为 Phase 1 单层初版契约归档；当前实时代码已按 [designs/display-overlay.md](display-overlay.md) 完成 Delete-First 多图层升级（公开侧新增 `os_display_commit()`、`os_display_layer_cfg`、`os_display_blend_mode`、`OS_DISPLAY_CAP_COLOR_KEY` 与 `os_display_state.active_layers_mask`；后端侧以 `os_display_layer_hw`、`validate_layer`、`submit_layers` 与多图层 `start_scanout` 取代原单层 `submit_scanout`）。
+>
+> **安全边界提示**：`os_display_fb_in_use(disp, &fb)` 与 `os_display_fb_free(disp, &fb)` 均在 `irq_lock` 下检查表面地址是否命中全部图层 `0..max_layers-1` 的 3 槽内部邮箱（`front` / `pending` / `queued`，各槽持有 `os_surface` 及线程态解析后的 `dma_addr`）中的任意一槽，命中任意一槽时 `fb_free` 立即返回 **`OS_BUSY`**；此外在 `<nuttx/typed/pwm.h>` 增量补齐 `os_pwm_open_device(const struct os_device_desc *dev, os_pwm *out)`，供 `os_display_open()` 延迟打开 `CRefNode` 背光通道。
 
 #### 极简 C 用法示例（15 行裸机点屏 + 7 行 LVGL v9 Direct Mode `flush_cb`）
 
@@ -875,7 +878,7 @@ while (!ct.IsCancellationRequested)
 | --- | --- | --- |
 | **Phase 0：STM32H743XIH6 底座与 32-bit Bank2 SDRAM** | G1–G5 差量落地（`stm32h743/` 变体、MPU R6/R14 256K+32K 与 `D2_SRAM12`/`D2_SRAM3` 1:1 窗口、`__HAL_RCC_D2SRAM3_CLK_ENABLE()`、240-pin XML/AF 表、`dma.h` 3 项纯正交原语升级） | 串口控制台 + `FMC_SDRAM2 (0xD0000000)` 32 MB 32-bit @ 100 MHz memtest 与带宽实测通过 + Path B `sdram_heap` 挂载验证 |
 | **Phase 1：显示族核心 + LTDC 单层全链路闭环（MVP）** | `OS_FAMILY_DISPLAY = 17u`（`display.h` / `backend/display.h` / `display_storage.h` / `display.c` / `DisplayFamily.cs` + `os_pwm_open_device`）+ `Stm32H7Pll3Solver` + `stm32h7_ltdc.{h,c}` + `Stm32H7LtdcNode.cs` + Host ASan 单测 + `typed_display_test` | STM32H743 Core Board V1.1 接 7" **`WKS70WSV078-WCT`**（`1024×600` IPS RGB888）60.2 Hz 稳态零撕裂、零 Underrun 实板验收 |
-| **Phase 2：图形加速、双层叠加、SPI LCD 与触控协同** | 1. 硬件 Layer 2 Overlay 增量 API；<br/>2. 独立正交族 `OS_FAMILY_GFX2D = 18u`（见 [designs/gfx2d.md](gfx2d.md)，DMA2D `STM32H7_DMA2D_MASTER_ID = 11u`、保持 `AXI INI5` 默认 QoS `0` 低于 LTDC `INI6 = 15`，共享 `<nuttx/typed/surface.h>` `os_surface` 双行带自动写域状态机零冗余 Clean）；<br/>3. 芯片无关 SPI LCD 器件包（`LCD2` `SPI4` + `ST7789`/`ILI9341`）；<br/>4. 独立电容触控器件包（`I2C2` FocalTech **`FT5446U`**，`CTP_INT=PB5`/`CTP_RST=PB12`）；<br/>5. 双 Bank `QUADSPI`（2× `W25Q256JVEIQ`） | 全功能工业 HMI 演示（LVGL v9 / C# NativeAOT + `FT5446U` 5 点触控 + DMA2D 60 FPS 动画） |
+| **Phase 2：图形加速、双层叠加、SPI LCD 与触控协同** | 1. **已落地** 硬件双层叠加（`Layer 0 + Layer 1`、`os_display_commit()`、硬件色键、`Ltdc.MaxLayers = 2`、`display_test overlay`，详见 [designs/display-overlay.md](display-overlay.md)）；<br/>2. **已落地** 独立正交族 `OS_FAMILY_GFX2D = 18u`（见 [designs/gfx2d.md](gfx2d.md)，DMA2D `STM32H7_DMA2D_MASTER_ID = 11u`、保持 `AXI INI5` 默认 QoS `0` 低于 LTDC `INI6 = 15`，共享 `<nuttx/typed/surface.h>` `os_surface` 双行带自动写域状态机零冗余 Clean）；<br/>3. 芯片无关 SPI LCD 器件包（`LCD2` `SPI4` + `ST7789`/`ILI9341`）；<br/>4. 独立电容触控器件包（`I2C2` FocalTech **`FT5446U`**，`CTP_INT=PB5`/`CTP_RST=PB12`）；<br/>5. 双 Bank `QUADSPI`（2× `W25Q256JVEIQ`） | 全功能工业 HMI 演示（LVGL v9 / C# NativeAOT + `FT5446U` 5 点触控 + DMA2D 60 FPS 动画） |
 
 ### 9.3 验证与验收测试矩阵
 

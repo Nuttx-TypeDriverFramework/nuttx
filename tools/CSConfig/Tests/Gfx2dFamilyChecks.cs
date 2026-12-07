@@ -31,8 +31,8 @@ using CSConfig.NuttX.Families;
     int idxDisplay = orderedNames.IndexOf("display");
     int idxUsbNet = orderedNames.IndexOf("usb_net");
     int idxGfx2d = orderedNames.IndexOf("gfx2d");
-    Assert(idxDisplay >= 0 && idxUsbNet > idxDisplay && idxGfx2d == orderedNames.Count - 1 && idxGfx2d > idxUsbNet,
-        $"Expected display < usb_net < gfx2d (last), got [{string.Join(", ", orderedNames)}].");
+    Assert(idxDisplay >= 0 && idxUsbNet > idxDisplay && idxGfx2d > idxUsbNet,
+        $"Expected display < usb_net < gfx2d, got [{string.Join(", ", orderedNames)}].");
 
     var node = new FakeGfx2dNode("gfx0");
     Assert(node.UsesDmaTransport &&

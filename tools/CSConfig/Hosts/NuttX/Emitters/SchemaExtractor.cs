@@ -214,7 +214,7 @@ internal static class SchemaExtractor
 
         if (actualValue is CNull)
         {
-            if (expected.Kind is not (FieldSchemaKind.Struct or FieldSchemaKind.RefStorage))
+            if (expected.Kind is not (FieldSchemaKind.Struct or FieldSchemaKind.RefStorage or FieldSchemaKind.RefNode))
             {
                 ctx.Error(source, "OSCFG_CONFIG_MISSING",
                     $"{subjectLabel} field '{parentStructName}.{expected.Name}' ({expected.Kind}) cannot be CNull.");

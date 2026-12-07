@@ -305,26 +305,96 @@ static const os_gpio_backend_ops g_mock_gpio_ops =
 };
 
 /* =========================================================================
- * Mock Display Backend (supports both HW_SCANOUT LTDC and SPI LCD)
+ * Mock Display Backend (supports both HW_SCANOUT multi-layer and command LCD)
  * =========================================================================
  */
 
+#define MOCK_MAX_RECORDED_LAYERS 8u
+
+typedef struct mock_recorded_layer
+{
+  bool                  enabled;
+  uint8_t               layer_index;
+  uintptr_t             dma_addr;
+  os_rect               dst;
+  os_pixel_format       format;
+  uint16_t              surf_w;
+  uint16_t              surf_h;
+  os_display_blend_mode blend;
+  uint8_t               opacity;
+  bool                  color_key_enable;
+  uint32_t              color_key_rgb888;
+} mock_recorded_layer;
+
 typedef struct mock_display_hw
 {
-  os_display_backend base;
-  uint32_t           open_calls;
-  uint32_t           close_calls;
-  uint32_t           start_calls;
-  uint32_t           stop_calls;
-  uint32_t           submit_calls;
-  uint32_t           push_calls;
-  bool               scanning;
-  bool               had_initial_fb;
-  uintptr_t          last_submitted_dma;
-  uint32_t           last_dirty_count;
-  HANDLE             push_entered_ev;
-  HANDLE             push_release_ev;
+  os_display_backend  base;
+  uint32_t            open_calls;
+  uint32_t            close_calls;
+  uint32_t            start_calls;
+  uint32_t            stop_calls;
+  uint32_t            validate_calls;
+  uint32_t            submit_calls;
+  uint32_t            push_calls;
+  bool                scanning;
+  bool                had_initial_fb;
+  uint32_t            last_start_count;
+  mock_recorded_layer last_start_layers[MOCK_MAX_RECORDED_LAYERS];
+  uint32_t            last_submit_count;
+  mock_recorded_layer last_submit_layers[MOCK_MAX_RECORDED_LAYERS];
+  uintptr_t           last_submitted_dma;
+  uint32_t            last_dirty_count;
+  bool                reject_subwindow_xrgb;
+  bool                fail_next_submit;
+  uint16_t            fail_submit_code;
+  HANDLE              push_entered_ev;
+  HANDLE              push_release_ev;
 } mock_display_hw;
+
+static void record_hw_layers(const os_display_layer_hw *layers,
+                             uint32_t count,
+                             mock_recorded_layer *dst_arr,
+                             uint32_t *out_count,
+                             uintptr_t *out_primary_dma)
+{
+  uint32_t i;
+  uint32_t n = count < MOCK_MAX_RECORDED_LAYERS ? count : MOCK_MAX_RECORDED_LAYERS;
+
+  memset(dst_arr, 0, sizeof(*dst_arr) * MOCK_MAX_RECORDED_LAYERS);
+  *out_count = count;
+  for (i = 0u; i < n; i++)
+    {
+      const os_display_layer_hw *l = &layers[i];
+      mock_recorded_layer *r = &dst_arr[i];
+
+      r->enabled = (l->surface != NULL);
+      r->layer_index = l->layer_index;
+      r->dma_addr = l->dma_addr;
+      r->dst = l->dst;
+      r->blend = l->blend;
+      r->opacity = l->opacity;
+      r->color_key_enable = l->color_key_enable;
+      r->color_key_rgb888 = l->color_key_rgb888;
+      if (l->surface != NULL)
+        {
+          r->format = l->surface->format;
+          r->surf_w = l->surface->width;
+          r->surf_h = l->surface->height;
+        }
+    }
+  if (count > 0u)
+    {
+      *out_primary_dma = layers[0].dma_addr;
+      for (i = 0u; i < count; i++)
+        {
+          if (layers[i].layer_index == 0u && layers[i].surface != NULL)
+            {
+              *out_primary_dma = layers[i].dma_addr;
+              break;
+            }
+        }
+    }
+}
 
 static os_result mdisp_open(os_display_backend *b)
 {
@@ -340,19 +410,17 @@ static void mdisp_close(os_display_backend *b)
 }
 
 static os_result mdisp_start(os_display_backend *b,
-                             const os_surface *initial_fb,
-                             uintptr_t initial_dma_addr,
+                             const os_display_layer_hw *initial_layers,
+                             uint32_t layer_count,
                              uint32_t default_bg_rgb888)
 {
   mock_display_hw *hw = OS_CONTAINER_OF(b, mock_display_hw, base);
   (void)default_bg_rgb888;
   hw->start_calls++;
   hw->scanning = true;
-  hw->had_initial_fb = (initial_fb != NULL);
-  if (initial_fb != NULL)
-    {
-      hw->last_submitted_dma = initial_dma_addr;
-    }
+  hw->had_initial_fb = (initial_layers != NULL && layer_count > 0u);
+  record_hw_layers(initial_layers, layer_count, hw->last_start_layers,
+                   &hw->last_start_count, &hw->last_submitted_dma);
   return OS_RESULT_OK;
 }
 
@@ -365,14 +433,38 @@ static os_result mdisp_stop(os_display_backend *b, os_deadline deadline)
   return OS_RESULT_OK;
 }
 
-static os_result mdisp_submit_scanout(os_display_backend *b,
-                                      const os_surface *fb,
-                                      uintptr_t dma_addr)
+static os_result mdisp_validate_layer(os_display_backend *b,
+                                      const os_display_layer_hw *layer)
 {
   mock_display_hw *hw = OS_CONTAINER_OF(b, mock_display_hw, base);
-  (void)fb;
+  hw->validate_calls++;
+  if (hw->reject_subwindow_xrgb && layer != NULL && layer->layer_index >= 1u &&
+      layer->surface != NULL &&
+      layer->surface->format == OS_PIXEL_FMT_XRGB8888 &&
+      (layer->dst.width < b->info.width || layer->dst.height < b->info.height))
+    {
+      return os_typed_res(OS_UNSUPPORTED, OS_DOMAIN_DISPLAY, 0u, 0u);
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result mdisp_submit_layers(os_display_backend *b,
+                                     const os_display_layer_hw *layers,
+                                     uint32_t layer_count)
+{
+  mock_display_hw *hw = OS_CONTAINER_OF(b, mock_display_hw, base);
   hw->submit_calls++;
-  hw->last_submitted_dma = dma_addr;
+  if (hw->fail_next_submit)
+    {
+      uint16_t code = hw->fail_submit_code != 0u
+                        ? hw->fail_submit_code
+                        : (uint16_t)OS_UNAVAILABLE;
+      hw->fail_next_submit = false;
+      hw->fail_submit_code = 0u;
+      return os_typed_res(code, OS_DOMAIN_DISPLAY, 0u, 0u);
+    }
+  record_hw_layers(layers, layer_count, hw->last_submit_layers,
+                   &hw->last_submit_count, &hw->last_submitted_dma);
   return OS_RESULT_OK;
 }
 
@@ -405,7 +497,8 @@ static const os_display_backend_ops g_mock_disp_ops =
   .session_close = mdisp_close,
   .start_scanout = mdisp_start,
   .stop_scanout = mdisp_stop,
-  .submit_scanout = mdisp_submit_scanout
+  .validate_layer = mdisp_validate_layer,
+  .submit_layers = mdisp_submit_layers
 };
 
 static const os_display_backend_ops g_mock_push_ops =
@@ -1937,6 +2030,998 @@ static int test_physical_alias_slot_matching(void)
   return 0;
 }
 
+/* =========================================================================
+ * Multi-Layer Overlay Test Helper & 12 New Overlay Unit Tests (OVL-WP1)
+ * =========================================================================
+ */
+
+typedef struct ovl_test_env
+{
+  os_display_dev             storage;
+  os_display_family_config_t fcfg;
+  os_device_desc             desc;
+  mock_display_hw            hw;
+  os_display                 disp;
+} ovl_test_env;
+
+static int ovl_env_init(ovl_test_env *env,
+                        uint8_t max_layers,
+                        bool with_color_key,
+                        uint8_t blank_frames)
+{
+  TEST_CHECK(setup_dma_topology(true) == 0);
+  os_display_family_reset();
+  memset(env, 0, sizeof(*env));
+  env->disp = OS_DISPLAY_INVALID;
+
+  env->fcfg.default_brightness_ppm = 800000u;
+  env->fcfg.default_bg_rgb888 = 0x00102030u;
+  env->fcfg.power_on_blank_frames = blank_frames;
+
+  env->desc.name = "lcd_ovl";
+  env->desc.compatible = "test,display";
+  env->desc.family = OS_FAMILY_DISPLAY;
+  env->desc.init_level = OS_INIT_LEVEL_BUS;
+  env->desc.state = OS_DEVICE_STATE_READY;
+  env->desc.family_config = (uint8_t *)&env->fcfg;
+  env->desc.runtime = (uint8_t *)&env->storage;
+
+  env->hw.base.ops = &g_mock_disp_ops;
+  env->hw.base.dma_master_id = MASTER_LTDC;
+  env->hw.base.info.width = 128u;
+  env->hw.base.info.height = 64u;
+  env->hw.base.info.refresh_mhz = 60000u;
+  env->hw.base.info.pixel_clock_hz = 51200000u;
+  env->hw.base.info.default_format = OS_PIXEL_FMT_RGB565;
+  env->hw.base.info.supported_formats =
+      OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_RGB565) |
+      OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_RGB888) |
+      OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_XRGB8888) |
+      OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_ARGB8888) |
+      OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_ARGB1555) |
+      OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_ARGB4444);
+  env->hw.base.info.caps =
+      OS_DISPLAY_CAP_HW_SCANOUT | OS_DISPLAY_CAP_VSYNC |
+      OS_DISPLAY_CAP_DIRTY_RECT | OS_DISPLAY_CAP_OVERLAY |
+      (with_color_key ? (uint32_t)OS_DISPLAY_CAP_COLOR_KEY : 0u);
+  env->hw.base.info.fb_align_bytes = 64u;
+  env->hw.base.info.max_layers = max_layers;
+
+  TEST_CHECK(os_display_register_device(&env->desc, &env->hw.base).code == OS_OK);
+  TEST_CHECK(os_display_open_device(&env->desc, &env->disp).code == OS_OK);
+  return 0;
+}
+
+/* OVL Test 1: Single-layer rejection & ABI layer count bounds (0 / 33 / !hw_scanout) */
+static int test_overlay_single_layer_and_abi_bounds(void)
+{
+  ovl_test_env env;
+  os_display_info info;
+  os_surface fb0;
+  os_display_layer_cfg cfg;
+
+  TEST_CHECK(setup_dma_topology(true) == 0);
+  os_display_family_reset();
+  memset(&env, 0, sizeof(env));
+
+  env.fcfg.default_brightness_ppm = 800000u;
+  env.desc.name = "lcd_bounds";
+  env.desc.family = OS_FAMILY_DISPLAY;
+  env.desc.state = OS_DEVICE_STATE_READY;
+  env.desc.family_config = (uint8_t *)&env.fcfg;
+  env.desc.runtime = (uint8_t *)&env.storage;
+
+  env.hw.base.ops = &g_mock_disp_ops;
+  env.hw.base.dma_master_id = MASTER_LTDC;
+  env.hw.base.info.width = 64u;
+  env.hw.base.info.height = 32u;
+  env.hw.base.info.default_format = OS_PIXEL_FMT_RGB565;
+  env.hw.base.info.supported_formats = OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_RGB565);
+  env.hw.base.info.caps = OS_DISPLAY_CAP_HW_SCANOUT | OS_DISPLAY_CAP_VSYNC |
+                          OS_DISPLAY_CAP_OVERLAY | OS_DISPLAY_CAP_COLOR_KEY;
+  env.hw.base.info.fb_align_bytes = 64u;
+
+  /* max_layers == 0 -> OS_CONFIG_CONFLICT */
+  env.hw.base.info.max_layers = 0u;
+  TEST_CHECK(os_display_register_device(&env.desc, &env.hw.base).code == OS_CONFIG_CONFLICT);
+
+  /* max_layers == OS_DISPLAY_MAX_LAYERS_ABI + 1 (33) -> OS_CONFIG_CONFLICT */
+  env.hw.base.info.max_layers = (uint8_t)(OS_DISPLAY_MAX_LAYERS_ABI + 1u);
+  TEST_CHECK(os_display_register_device(&env.desc, &env.hw.base).code == OS_CONFIG_CONFLICT);
+
+  /* Non-HW_SCANOUT with max_layers > 1 -> OS_CONFIG_CONFLICT */
+  env.hw.base.ops = &g_mock_push_ops;
+  env.hw.base.info.caps = OS_DISPLAY_CAP_DIRTY_RECT;
+  env.hw.base.info.max_layers = 2u;
+  TEST_CHECK(os_display_register_device(&env.desc, &env.hw.base).code == OS_CONFIG_CONFLICT);
+
+  /* Single-layer HW_SCANOUT (max_layers == 1): framework strips OVERLAY & COLOR_KEY */
+  env.hw.base.ops = &g_mock_disp_ops;
+  env.hw.base.info.caps = OS_DISPLAY_CAP_HW_SCANOUT | OS_DISPLAY_CAP_VSYNC |
+                          OS_DISPLAY_CAP_OVERLAY | OS_DISPLAY_CAP_COLOR_KEY;
+  env.hw.base.info.max_layers = 1u;
+  TEST_CHECK(os_display_register_device(&env.desc, &env.hw.base).code == OS_OK);
+  TEST_CHECK(os_display_open_device(&env.desc, &env.disp).code == OS_OK);
+  TEST_CHECK(os_display_get_info(env.disp, &info).code == OS_OK);
+  TEST_CHECK(info.max_layers == 1u);
+  TEST_CHECK((info.caps & (OS_DISPLAY_CAP_OVERLAY | OS_DISPLAY_CAP_COLOR_KEY)) == 0u);
+
+  TEST_CHECK(os_display_fb_alloc(env.disp, NULL, &fb0).code == OS_OK);
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.layer_index = 1u;
+  cfg.surface = &fb0;
+  TEST_CHECK(os_display_commit(env.disp, &cfg, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_UNSUPPORTED);
+
+  TEST_CHECK(os_display_fb_free(env.disp, &fb0).code == OS_OK);
+  TEST_CHECK(os_display_close(env.disp, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_display_family_reset();
+  os_dma_reset();
+  return 0;
+}
+
+/* OVL Test 2: Default zero-overhead start (L0 only -> active_layers_mask == 0x1, L1 untouched) */
+static int test_overlay_default_zero_overhead_start(void)
+{
+  ovl_test_env env;
+  os_display_info info;
+  os_display_state st;
+  os_surface fb0;
+
+  TEST_CHECK(ovl_env_init(&env, 2u, true, 0u) == 0);
+  TEST_CHECK(os_display_get_info(env.disp, &info).code == OS_OK);
+  TEST_CHECK(info.max_layers == 2u &&
+             (info.caps & OS_DISPLAY_CAP_OVERLAY) != 0u &&
+             (info.caps & OS_DISPLAY_CAP_COLOR_KEY) != 0u);
+
+  TEST_CHECK(os_display_fb_alloc(env.disp, NULL, &fb0).code == OS_OK);
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_display_get_state(env.disp, &st).code == OS_OK);
+  TEST_CHECK(st.active_layers_mask == 0u);
+
+  TEST_CHECK(os_display_present(env.disp, &fb0, NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(env.hw.submit_calls == 1u && env.hw.last_submit_count == 1u &&
+             env.hw.last_submit_layers[0].layer_index == 0u &&
+             env.hw.last_submit_layers[0].enabled);
+  os_display_backend_on_reload_done(&env.hw.base);
+
+  TEST_CHECK(os_display_get_state(env.disp, &st).code == OS_OK);
+  TEST_CHECK(st.active_layers_mask == 0x1u && !st.flip_pending && st.frame_count == 1u);
+
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_OFF, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(env.disp, &fb0).code == OS_OK);
+  TEST_CHECK(os_display_close(env.disp, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_display_family_reset();
+  os_dma_reset();
+  return 0;
+}
+
+/* OVL Test 3: Atomic dual-layer SYNC commit + dual row-band clean (CPU_DIRTY + HW_DIRTY 0-clean) */
+static int test_overlay_atomic_dual_layer_sync_commit(void)
+{
+  ovl_test_env env;
+  os_display_state st;
+  os_surface bg;
+  os_surface ov;
+  os_surface_spec ov_spec = { 64u, 32u, OS_PIXEL_FMT_ARGB8888 };
+  os_display_layer_cfg batch[2];
+  uint8_t *px = NULL;
+  async_isr_args isr_args;
+  HANDLE th;
+
+  TEST_CHECK(ovl_env_init(&env, 2u, true, 0u) == 0);
+  TEST_CHECK(os_display_fb_alloc(env.disp, NULL, &bg).code == OS_OK);
+  TEST_CHECK(os_display_fb_alloc(env.disp, &ov_spec, &ov).code == OS_OK);
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* Mark both bg and ov CPU-dirty via map/unmap */
+  TEST_CHECK(os_surface_map_cpu(&bg, OS_SURFACE_MAP_WRITE_DISCARD, &px).code == OS_OK);
+  TEST_CHECK(os_surface_unmap_cpu(&bg).code == OS_OK);
+  TEST_CHECK(os_surface_map_cpu(&ov, OS_SURFACE_MAP_WRITE_DISCARD, &px).code == OS_OK);
+  TEST_CHECK(os_surface_unmap_cpu(&ov).code == OS_OK);
+
+  memset(batch, 0, sizeof(batch));
+  batch[0].layer_index = 0u;
+  batch[0].surface = &bg;
+  batch[1].layer_index = 1u;
+  batch[1].surface = &ov;
+  batch[1].dst = (os_rect){ .x = 16u, .y = 8u, .width = 0u, .height = 0u }; /* Auto-resolved 64x32 */
+  batch[1].blend = OS_DISPLAY_BLEND_PIXEL_ALPHA;
+
+  memset(&isr_args, 0, sizeof(isr_args));
+  isr_args.backend = &env.hw.base;
+  isr_args.delay_ms = 15u;
+  isr_args.fire_reload = true;
+  th = CreateThread(NULL, 0u, async_isr_thread, &isr_args, 0u, NULL);
+  TEST_CHECK(th != NULL);
+
+  reset_cache_stats();
+  TEST_CHECK(os_display_commit(env.disp, batch, 2u,
+                               OS_DISPLAY_PRESENT_SYNC, OS_DEADLINE_MS(500)).code == OS_OK);
+  WaitForSingleObject(th, INFINITE);
+  CloseHandle(th);
+
+  TEST_CHECK(env.hw.submit_calls == 1u && env.hw.last_submit_count == 2u);
+  TEST_CHECK(env.hw.last_submit_layers[0].layer_index == 0u &&
+             env.hw.last_submit_layers[0].dst.width == 128u &&
+             env.hw.last_submit_layers[0].dst.height == 64u);
+  TEST_CHECK(env.hw.last_submit_layers[1].layer_index == 1u &&
+             env.hw.last_submit_layers[1].dst.x == 16u &&
+             env.hw.last_submit_layers[1].dst.y == 8u &&
+             env.hw.last_submit_layers[1].dst.width == 64u &&
+             env.hw.last_submit_layers[1].dst.height == 32u);
+  TEST_CHECK(g_clean_calls == 2u && g_clean_bytes == (size_t)bg.size_bytes + (size_t)ov.size_bytes);
+  TEST_CHECK(os_surface_domain_get(&bg) == OS_SURFACE_DOMAIN_CLEAN);
+  TEST_CHECK(os_surface_domain_get(&ov) == OS_SURFACE_DOMAIN_CLEAN);
+
+  TEST_CHECK(os_display_get_state(env.disp, &st).code == OS_OK);
+  TEST_CHECK(st.active_layers_mask == 0x3u && st.frame_count == 1u && !st.flip_pending);
+
+  /* HW_DIRTY overlay surface (e.g. rendered by GFX2D) executes 0-byte CPU Clean! */
+  TEST_CHECK(os_surface_prepare_hw_write(&ov, 0u, ov.height, OS_DOMAIN_CORE).code == OS_OK);
+  TEST_CHECK(os_surface_domain_get(&ov) == OS_SURFACE_DOMAIN_HW_DIRTY);
+  reset_cache_stats();
+  TEST_CHECK(os_display_commit(env.disp, &batch[1], 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(g_clean_calls == 0u && g_inv_calls == 0u && g_ci_calls == 0u);
+  os_display_backend_on_reload_done(&env.hw.base);
+
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_OFF, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(env.disp, &bg).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(env.disp, &ov).code == OS_OK);
+  TEST_CHECK(os_display_close(env.disp, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_display_family_reset();
+  os_dma_reset();
+  return 0;
+}
+
+/* OVL Test 4: L1-only dynamic updates (move / resize / format switch ARGB8888->ARGB4444->RGB565 / opacity / ckey) */
+static int test_overlay_l1_only_dynamic_updates(void)
+{
+  ovl_test_env env;
+  os_display_state st;
+  os_surface bg;
+  os_surface ov_8888;
+  os_surface ov_4444;
+  os_surface ov_565;
+  os_surface_spec sp_8888 = { 64u, 32u, OS_PIXEL_FMT_ARGB8888 };
+  os_surface_spec sp_4444 = { 48u, 24u, OS_PIXEL_FMT_ARGB4444 };
+  os_surface_spec sp_565  = { 32u, 16u, OS_PIXEL_FMT_RGB565 };
+  os_display_layer_cfg cfg;
+
+  TEST_CHECK(ovl_env_init(&env, 2u, true, 0u) == 0);
+  TEST_CHECK(os_display_fb_alloc(env.disp, NULL, &bg).code == OS_OK);
+  TEST_CHECK(os_display_fb_alloc(env.disp, &sp_8888, &ov_8888).code == OS_OK);
+  TEST_CHECK(os_display_fb_alloc(env.disp, &sp_4444, &ov_4444).code == OS_OK);
+  TEST_CHECK(os_display_fb_alloc(env.disp, &sp_565,  &ov_565).code == OS_OK);
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* Latch L0 */
+  TEST_CHECK(os_display_present(env.disp, &bg, NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_display_backend_on_reload_done(&env.hw.base);
+
+  /* Step 1: L1 ARGB8888 + PIXEL_X_CONST_ALPHA */
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.layer_index = 1u;
+  cfg.surface = &ov_8888;
+  cfg.dst = (os_rect){ .x = 8u, .y = 4u, .width = 64u, .height = 32u };
+  cfg.blend = OS_DISPLAY_BLEND_PIXEL_X_CONST_ALPHA;
+  cfg.opacity = 180u;
+  TEST_CHECK(os_display_commit(env.disp, &cfg, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(env.hw.last_submit_count == 1u &&
+             env.hw.last_submit_layers[0].layer_index == 1u &&
+             env.hw.last_submit_layers[0].format == OS_PIXEL_FMT_ARGB8888 &&
+             env.hw.last_submit_layers[0].opacity == 180u);
+  os_display_backend_on_reload_done(&env.hw.base);
+
+  /* Step 2: Switch L1 to ARGB4444 with different size/pos (L0 stays untouched!) */
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.layer_index = 1u;
+  cfg.surface = &ov_4444;
+  cfg.dst = (os_rect){ .x = 40u, .y = 20u, .width = 0u, .height = 0u };
+  cfg.blend = OS_DISPLAY_BLEND_PIXEL_ALPHA;
+  TEST_CHECK(os_display_commit(env.disp, &cfg, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(env.hw.last_submit_layers[0].format == OS_PIXEL_FMT_ARGB4444 &&
+             env.hw.last_submit_layers[0].dst.x == 40u &&
+             env.hw.last_submit_layers[0].dst.width == 48u);
+  os_display_backend_on_reload_done(&env.hw.base);
+  TEST_CHECK(!os_display_fb_in_use(env.disp, &ov_8888));
+
+  /* Step 3: Switch L1 to RGB565 + color key + CONST_ALPHA */
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.layer_index = 1u;
+  cfg.surface = &ov_565;
+  cfg.dst = (os_rect){ .x = 96u, .y = 48u, .width = 32u, .height = 16u };
+  cfg.blend = OS_DISPLAY_BLEND_CONST_ALPHA;
+  cfg.opacity = 128u;
+  cfg.color_key_enable = true;
+  cfg.color_key_rgb888 = 0x00FF00FFu;
+  TEST_CHECK(os_display_commit(env.disp, &cfg, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(env.hw.last_submit_layers[0].format == OS_PIXEL_FMT_RGB565 &&
+             env.hw.last_submit_layers[0].color_key_enable &&
+             env.hw.last_submit_layers[0].color_key_rgb888 == 0x00FF00FFu);
+  os_display_backend_on_reload_done(&env.hw.base);
+
+  TEST_CHECK(os_display_get_state(env.disp, &st).code == OS_OK);
+  TEST_CHECK(st.active_layers_mask == 0x3u);
+  TEST_CHECK(os_display_fb_in_use(env.disp, &bg));
+  TEST_CHECK(os_display_fb_in_use(env.disp, &ov_565));
+  TEST_CHECK(!os_display_fb_in_use(env.disp, &ov_4444));
+
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_OFF, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(env.disp, &bg).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(env.disp, &ov_8888).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(env.disp, &ov_4444).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(env.disp, &ov_565).code == OS_OK);
+  TEST_CHECK(os_display_close(env.disp, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_display_family_reset();
+  os_dma_reset();
+  return 0;
+}
+
+/* OVL Test 5: Safe L1 disable with OS_DISPLAY_SLOT_DISABLE & fb_in_use UAF guard */
+static int test_overlay_disable_and_fb_in_use_uaf_guard(void)
+{
+  ovl_test_env env;
+  os_display_state st;
+  os_surface bg;
+  os_surface ov;
+  os_surface_spec ov_spec = { 64u, 32u, OS_PIXEL_FMT_ARGB8888 };
+  os_display_layer_cfg batch[2];
+  os_display_layer_cfg off_cfg;
+
+  TEST_CHECK(ovl_env_init(&env, 2u, true, 0u) == 0);
+  TEST_CHECK(os_display_fb_alloc(env.disp, NULL, &bg).code == OS_OK);
+  TEST_CHECK(os_display_fb_alloc(env.disp, &ov_spec, &ov).code == OS_OK);
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  memset(batch, 0, sizeof(batch));
+  batch[0].layer_index = 0u;
+  batch[0].surface = &bg;
+  batch[1].layer_index = 1u;
+  batch[1].surface = &ov;
+  TEST_CHECK(os_display_commit(env.disp, batch, 2u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_display_backend_on_reload_done(&env.hw.base);
+
+  /* Submit ASYNC disable for L1 */
+  memset(&off_cfg, 0, sizeof(off_cfg));
+  off_cfg.layer_index = 1u;
+  off_cfg.surface = NULL;
+  TEST_CHECK(os_display_commit(env.disp, &off_cfg, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(env.hw.last_submit_count == 1u &&
+             env.hw.last_submit_layers[0].layer_index == 1u &&
+             !env.hw.last_submit_layers[0].enabled);
+
+  /* BEFORE reload completion: L1 is STILL scanning! fb_in_use==true, mask==0x3, fb_free==OS_BUSY */
+  TEST_CHECK(os_display_fb_in_use(env.disp, &ov));
+  TEST_CHECK(os_display_fb_free(env.disp, &ov).code == OS_BUSY);
+  TEST_CHECK(os_display_get_state(env.disp, &st).code == OS_OK);
+  TEST_CHECK(st.active_layers_mask == 0x3u && st.flip_pending);
+
+  /* AFTER reload completion: L1 front cleared! fb_in_use==false, mask==0x1, fb_free==OS_OK */
+  os_display_backend_on_reload_done(&env.hw.base);
+  TEST_CHECK(!os_display_fb_in_use(env.disp, &ov));
+  TEST_CHECK(os_display_fb_in_use(env.disp, &bg));
+  TEST_CHECK(os_display_get_state(env.disp, &st).code == OS_OK);
+  TEST_CHECK(st.active_layers_mask == 0x1u && !st.flip_pending);
+  TEST_CHECK(os_display_fb_free(env.disp, &ov).code == OS_OK);
+
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_OFF, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(env.disp, &bg).code == OS_OK);
+  TEST_CHECK(os_display_close(env.disp, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_display_family_reset();
+  os_dma_reset();
+  return 0;
+}
+
+/* OVL Test 6: ASYNC cross-layer mailbox merge & drop counting */
+static int test_overlay_async_cross_layer_merge_and_drop(void)
+{
+  ovl_test_env env;
+  os_display_state st;
+  os_surface bg[3];
+  os_surface ov[3];
+  os_surface_spec ov_spec = { 32u, 16u, OS_PIXEL_FMT_ARGB8888 };
+  os_display_layer_cfg cfg;
+  uint32_t i;
+
+  TEST_CHECK(ovl_env_init(&env, 2u, true, 0u) == 0);
+  for (i = 0u; i < 3u; i++)
+    {
+      TEST_CHECK(os_display_fb_alloc(env.disp, NULL, &bg[i]).code == OS_OK);
+      TEST_CHECK(os_display_fb_alloc(env.disp, &ov_spec, &ov[i]).code == OS_OK);
+    }
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* Initial active L0=bg[0] */
+  TEST_CHECK(os_display_present(env.disp, &bg[0], NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_display_backend_on_reload_done(&env.hw.base);
+
+  /* Arm pending with L0=bg[1] (submit_calls == 2) */
+  TEST_CHECK(os_display_present(env.disp, &bg[1], NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(env.hw.submit_calls == 2u);
+
+  /* While pending_active == true: queue L0=bg[2], then queue L1=ov[0], then overwrite L1=ov[1] */
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.layer_index = 0u;
+  cfg.surface = &bg[2];
+  TEST_CHECK(os_display_commit(env.disp, &cfg, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.layer_index = 1u;
+  cfg.surface = &ov[0];
+  TEST_CHECK(os_display_commit(env.disp, &cfg, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_display_fb_in_use(env.disp, &ov[0]));
+
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.layer_index = 1u;
+  cfg.surface = &ov[1];
+  TEST_CHECK(os_display_commit(env.disp, &cfg, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* Hardware untouched during queuing; ov[0] superseded -> present_drops==1 & immediately freeable */
+  TEST_CHECK(env.hw.submit_calls == 2u);
+  TEST_CHECK(!os_display_fb_in_use(env.disp, &ov[0]));
+  TEST_CHECK(os_display_fb_in_use(env.disp, &ov[1]));
+  TEST_CHECK(os_display_fb_in_use(env.disp, &bg[2]));
+  TEST_CHECK(os_display_get_state(env.disp, &st).code == OS_OK);
+  TEST_CHECK(st.present_drops == 1u && st.flip_pending);
+
+  /* Reload ISR promotes merged [L0=bg[2], L1=ov[1]] in ONE submit_layers(count=2) call */
+  os_display_backend_on_reload_done(&env.hw.base);
+  TEST_CHECK(env.hw.submit_calls == 3u && env.hw.last_submit_count == 2u);
+  TEST_CHECK(env.hw.last_submit_layers[0].layer_index == 0u &&
+             env.hw.last_submit_layers[0].dma_addr ==
+               (uintptr_t)bg[2]._addr.rw + (uintptr_t)0x10000000u);
+  TEST_CHECK(env.hw.last_submit_layers[1].layer_index == 1u &&
+             env.hw.last_submit_layers[1].dma_addr ==
+               (uintptr_t)ov[1]._addr.rw + (uintptr_t)0x10000000u);
+
+  /* Final reload completes both layers */
+  os_display_backend_on_reload_done(&env.hw.base);
+  TEST_CHECK(os_display_get_state(env.disp, &st).code == OS_OK);
+  TEST_CHECK(st.active_layers_mask == 0x3u && !st.flip_pending);
+
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_OFF, OS_DEADLINE_MS(100)).code == OS_OK);
+  for (i = 0u; i < 3u; i++)
+    {
+      TEST_CHECK(os_display_fb_free(env.disp, &bg[i]).code == OS_OK);
+      TEST_CHECK(os_display_fb_free(env.disp, &ov[i]).code == OS_OK);
+    }
+  TEST_CHECK(os_display_close(env.disp, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_display_family_reset();
+  os_dma_reset();
+  return 0;
+}
+
+/* OVL Test 7: Shared surface across L0+L1 protection & same-batch dedup D-Cache clean */
+static int test_overlay_shared_surface_and_dedup_cache_clean(void)
+{
+  ovl_test_env env;
+  os_surface shared;
+  os_display_layer_cfg batch[2];
+  os_display_layer_cfg off_l1;
+  os_rect dirty_top = { .x = 0u, .y = 0u, .width = 128u, .height = 10u };
+  os_rect dirty_bot = { .x = 0u, .y = 50u, .width = 128u, .height = 10u };
+  uint8_t *px = NULL;
+
+  TEST_CHECK(ovl_env_init(&env, 2u, true, 0u) == 0);
+  TEST_CHECK(os_display_fb_alloc(env.disp, NULL, &shared).code == OS_OK);
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* Case A: Disjoint dirty rects on shared surface in reversed layer order (L1 at i=0, L0 at i=1) */
+  TEST_CHECK(os_surface_map_cpu(&shared, OS_SURFACE_MAP_WRITE_DISCARD, &px).code == OS_OK);
+  TEST_CHECK(os_surface_unmap_cpu(&shared).code == OS_OK);
+  TEST_CHECK(shared._cpu_band_croppable);
+
+  memset(batch, 0, sizeof(batch));
+  batch[0].layer_index = 1u;
+  batch[0].surface = &shared;
+  batch[0].dirty_rects = &dirty_bot;
+  batch[0].dirty_count = 1u;
+  batch[1].layer_index = 0u;
+  batch[1].surface = &shared;
+  batch[1].dirty_rects = &dirty_top;
+  batch[1].dirty_count = 1u;
+
+  reset_cache_stats();
+  TEST_CHECK(os_display_commit(env.disp, batch, 2u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  /* Must clean full pending C-band ONCE (NOT cropped to just 10 rows!) */
+  TEST_CHECK(g_clean_calls == 1u && g_clean_bytes == shared.size_bytes);
+  TEST_CHECK(os_surface_domain_get(&shared) == OS_SURFACE_DOMAIN_CLEAN);
+  os_display_backend_on_reload_done(&env.hw.base);
+
+  /* Case B: Partial dirty rect on L0 + full (NULL/0) on L1 referencing same shared surface */
+  TEST_CHECK(os_surface_map_cpu(&shared, OS_SURFACE_MAP_WRITE_DISCARD, &px).code == OS_OK);
+  TEST_CHECK(os_surface_unmap_cpu(&shared).code == OS_OK);
+
+  memset(batch, 0, sizeof(batch));
+  batch[0].layer_index = 0u;
+  batch[0].surface = &shared;
+  batch[0].dirty_rects = &dirty_top;
+  batch[0].dirty_count = 1u;
+  batch[1].layer_index = 1u;
+  batch[1].surface = &shared;
+  batch[1].dirty_rects = NULL;
+  batch[1].dirty_count = 0u;
+
+  reset_cache_stats();
+  TEST_CHECK(os_display_commit(env.disp, batch, 2u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(g_clean_calls == 1u && g_clean_bytes == shared.size_bytes);
+  os_display_backend_on_reload_done(&env.hw.base);
+
+  /* Disabling L1 must leave shared surface STILL in use because L0 holds it */
+  memset(&off_l1, 0, sizeof(off_l1));
+  off_l1.layer_index = 1u;
+  off_l1.surface = NULL;
+  TEST_CHECK(os_display_commit(env.disp, &off_l1, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_display_backend_on_reload_done(&env.hw.base);
+  TEST_CHECK(os_display_fb_in_use(env.disp, &shared));
+  TEST_CHECK(os_display_fb_free(env.disp, &shared).code == OS_BUSY);
+
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_OFF, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(!os_display_fb_in_use(env.disp, &shared));
+  TEST_CHECK(os_display_fb_free(env.disp, &shared).code == OS_OK);
+  TEST_CHECK(os_display_close(env.disp, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_display_family_reset();
+  os_dma_reset();
+  return 0;
+}
+
+/* OVL Test 8: Power-OFF dual-layer preload + blank-timeout rollback + overlay-only STANDBY->ON */
+static int test_overlay_power_off_preload_rollback_and_l1_standby_resume(void)
+{
+  ovl_test_env env;
+  os_display_state st;
+  os_surface bg;
+  os_surface ov;
+  os_surface_spec ov_spec = { 64u, 32u, OS_PIXEL_FMT_ARGB8888 };
+  os_display_layer_cfg batch[2];
+  os_display_layer_cfg off_l1;
+  async_isr_args isr_args;
+  HANDLE th;
+
+  /* Part A & B: Dual-layer OFF preload + blank timeout rollback + retry success */
+  TEST_CHECK(ovl_env_init(&env, 2u, true, 2u) == 0);
+  TEST_CHECK(os_display_fb_alloc(env.disp, NULL, &bg).code == OS_OK);
+  TEST_CHECK(os_display_fb_alloc(env.disp, &ov_spec, &ov).code == OS_OK);
+
+  memset(batch, 0, sizeof(batch));
+  batch[0].layer_index = 0u;
+  batch[0].surface = &bg;
+  batch[1].layer_index = 1u;
+  batch[1].surface = &ov;
+  batch[1].dst = (os_rect){ .x = 8u, .y = 8u, .width = 0u, .height = 0u };
+  TEST_CHECK(os_display_commit(env.disp, batch, 2u,
+                               OS_DISPLAY_PRESENT_SYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_display_fb_in_use(env.disp, &bg) && os_display_fb_in_use(env.disp, &ov));
+
+  /* Cancel preloaded L1 while OFF, verify ov becomes freeable, then re-preload L1 */
+  memset(&off_l1, 0, sizeof(off_l1));
+  off_l1.layer_index = 1u;
+  off_l1.surface = NULL;
+  TEST_CHECK(os_display_commit(env.disp, &off_l1, 1u,
+                               OS_DISPLAY_PRESENT_SYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(!os_display_fb_in_use(env.disp, &ov) && os_display_fb_in_use(env.disp, &bg));
+  TEST_CHECK(os_display_commit(env.disp, &batch[1], 1u,
+                               OS_DISPLAY_PRESENT_SYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_display_fb_in_use(env.disp, &ov));
+
+  /* Blank wait times out -> must stop scanout AND restore both L0 + L1 preloads! */
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(25)).code == OS_TIMEOUT);
+  TEST_CHECK(env.hw.start_calls == 1u && env.hw.last_start_count == 2u && env.hw.stop_calls == 1u);
+  TEST_CHECK(os_display_fb_in_use(env.disp, &bg) && os_display_fb_in_use(env.disp, &ov));
+
+  /* Retry with VSYNC ticker -> succeeds with both preloaded layers intact! */
+  memset(&isr_args, 0, sizeof(isr_args));
+  isr_args.backend = &env.hw.base;
+  isr_args.delay_ms = 10u;
+  isr_args.vsync_pulses = 3u;
+  th = CreateThread(NULL, 0u, async_isr_thread, &isr_args, 0u, NULL);
+  TEST_CHECK(th != NULL);
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(500)).code == OS_OK);
+  WaitForSingleObject(th, INFINITE);
+  CloseHandle(th);
+  TEST_CHECK(env.hw.start_calls == 2u && env.hw.last_start_count == 2u);
+  TEST_CHECK(os_display_get_state(env.disp, &st).code == OS_OK);
+  TEST_CHECK(st.active_layers_mask == 0x3u);
+
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_OFF, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(env.disp, &bg).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(env.disp, &ov).code == OS_OK);
+  TEST_CHECK(os_display_close(env.disp, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* Part C: Overlay-only (L1 active, L0 inactive) STANDBY -> ON fast resume */
+  TEST_CHECK(ovl_env_init(&env, 2u, true, 0u) == 0);
+  TEST_CHECK(os_display_fb_alloc(env.disp, &ov_spec, &ov).code == OS_OK);
+
+  TEST_CHECK(os_display_commit(env.disp, &batch[1], 1u,
+                               OS_DISPLAY_PRESENT_SYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(env.hw.start_calls == 1u && env.hw.last_start_count == 1u &&
+             env.hw.last_start_layers[0].layer_index == 1u);
+  TEST_CHECK(os_display_get_state(env.disp, &st).code == OS_OK);
+  TEST_CHECK(st.active_layers_mask == 0x2u);
+
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_STANDBY, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(100)).code == OS_OK);
+  /* Must resume directly from STANDBY without calling start_scanout again! */
+  TEST_CHECK(env.hw.start_calls == 1u);
+  TEST_CHECK(os_display_get_state(env.disp, &st).code == OS_OK);
+  TEST_CHECK(st.power == OS_DISPLAY_POWER_ON && st.active_layers_mask == 0x2u);
+
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_OFF, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(env.disp, &ov).code == OS_OK);
+  TEST_CHECK(os_display_close(env.disp, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_display_family_reset();
+  os_dma_reset();
+  return 0;
+}
+
+/* OVL Test 9: power(OFF) / close(deadline) / bus fault drains all layers */
+static int test_overlay_power_off_close_and_fault_drain_all_layers(void)
+{
+  ovl_test_env env;
+  os_surface bg;
+  os_surface ov;
+  os_surface_spec ov_spec = { 64u, 32u, OS_PIXEL_FMT_ARGB8888 };
+  os_display_layer_cfg batch[2];
+
+  TEST_CHECK(ovl_env_init(&env, 2u, true, 0u) == 0);
+  TEST_CHECK(os_display_fb_alloc(env.disp, NULL, &bg).code == OS_OK);
+  TEST_CHECK(os_display_fb_alloc(env.disp, &ov_spec, &ov).code == OS_OK);
+
+  memset(batch, 0, sizeof(batch));
+  batch[0].layer_index = 0u;
+  batch[0].surface = &bg;
+  batch[1].layer_index = 1u;
+  batch[1].surface = &ov;
+
+  /* 1. Bus fault + set_power(OFF) drains all layers and clears fault */
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_display_commit(env.disp, batch, 2u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_display_backend_on_reload_done(&env.hw.base);
+  os_display_backend_on_error(&env.hw.base, false, true);
+
+  TEST_CHECK(os_display_commit(env.disp, batch, 2u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_IO_ERROR);
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_OFF, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(!os_display_fb_in_use(env.disp, &bg) && !os_display_fb_in_use(env.disp, &ov));
+
+  /* 2. close(deadline) while L0+L1 active drains all layers and stops scanout */
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_display_commit(env.disp, batch, 2u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_display_backend_on_reload_done(&env.hw.base);
+  TEST_CHECK(os_display_close(env.disp, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(env.hw.stop_calls == 2u);
+
+  TEST_CHECK(os_display_open_device(&env.desc, &env.disp).code == OS_OK);
+  TEST_CHECK(!os_display_fb_in_use(env.disp, &bg) && !os_display_fb_in_use(env.disp, &ov));
+  TEST_CHECK(os_display_fb_free(env.disp, &bg).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(env.disp, &ov).code == OS_OK);
+  TEST_CHECK(os_display_close(env.disp, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_display_family_reset();
+  os_dma_reset();
+  return 0;
+}
+
+/* OVL Test 10: Backend validate_layer() pre-check (zero cache waste) & re-register OS_BUSY guard */
+static int test_overlay_validate_layer_and_reregister_busy(void)
+{
+  ovl_test_env env;
+  os_surface bg;
+  os_surface xrgb_sub;
+  os_surface_spec sub_spec = { 64u, 32u, OS_PIXEL_FMT_XRGB8888 };
+  os_display_layer_cfg batch[2];
+  uint8_t *px = NULL;
+
+  TEST_CHECK(ovl_env_init(&env, 2u, true, 0u) == 0);
+  env.hw.reject_subwindow_xrgb = true;
+
+  TEST_CHECK(os_display_fb_alloc(env.disp, NULL, &bg).code == OS_OK);
+  TEST_CHECK(os_display_fb_alloc(env.disp, &sub_spec, &xrgb_sub).code == OS_OK);
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* Dirty both surfaces; mock validate_layer rejects L1 subwindow XRGB8888 BEFORE cache clean! */
+  TEST_CHECK(os_surface_map_cpu(&bg, OS_SURFACE_MAP_WRITE_DISCARD, &px).code == OS_OK);
+  TEST_CHECK(os_surface_unmap_cpu(&bg).code == OS_OK);
+  TEST_CHECK(os_surface_map_cpu(&xrgb_sub, OS_SURFACE_MAP_WRITE_DISCARD, &px).code == OS_OK);
+  TEST_CHECK(os_surface_unmap_cpu(&xrgb_sub).code == OS_OK);
+
+  memset(batch, 0, sizeof(batch));
+  batch[0].layer_index = 0u;
+  batch[0].surface = &bg;
+  batch[1].layer_index = 1u;
+  batch[1].surface = &xrgb_sub;
+  batch[1].dst = (os_rect){ .x = 8u, .y = 8u, .width = 64u, .height = 32u };
+
+  reset_cache_stats();
+  TEST_CHECK(os_display_commit(env.disp, batch, 2u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_UNSUPPORTED);
+  TEST_CHECK(g_clean_calls == 0u);       /* Zero D-Cache clean wasted! */
+  TEST_CHECK(env.hw.submit_calls == 0u); /* Nothing submitted! */
+  TEST_CHECK(!os_display_fb_in_use(env.disp, &bg));
+  TEST_CHECK(!os_display_fb_in_use(env.disp, &xrgb_sub));
+
+  /* Re-register while session is open MUST return OS_BUSY */
+  TEST_CHECK(os_display_register_device(&env.desc, &env.hw.base).code == OS_BUSY);
+
+  TEST_CHECK(os_display_fb_free(env.disp, &bg).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(env.disp, &xrgb_sub).code == OS_OK);
+  TEST_CHECK(os_display_close(env.disp, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* Re-register after close: same max_layers (memset reuse) and changed max_layers (realloc) */
+  TEST_CHECK(os_display_register_device(&env.desc, &env.hw.base).code == OS_OK);
+  env.hw.base.info.max_layers = 4u;
+  TEST_CHECK(os_display_register_device(&env.desc, &env.hw.base).code == OS_OK);
+  TEST_CHECK(env.storage.layer_count == 4u);
+  env.hw.base.info.max_layers = 2u;
+  TEST_CHECK(os_display_register_device(&env.desc, &env.hw.base).code == OS_OK);
+  TEST_CHECK(env.storage.layer_count == 2u);
+
+  os_display_family_reset();
+  os_dma_reset();
+  return 0;
+}
+
+/* OVL Test 11: Full negative parameter validation matrix */
+static int test_overlay_negative_parameter_matrix(void)
+{
+  ovl_test_env env;
+  os_surface bg;
+  os_surface ov;
+  os_surface gfx_owned;
+  os_surface_spec ov_spec = { 64u, 32u, OS_PIXEL_FMT_ARGB8888 };
+  os_display_layer_cfg batch[2];
+  os_rect bad_rect = { .x = 60u, .y = 0u, .width = 16u, .height = 4u };
+  os_rect ok_rect = { .x = 0u, .y = 0u, .width = 8u, .height = 4u };
+
+  /* Start with CAP_COLOR_KEY == 0 to verify OS_UNSUPPORTED on color_key_enable */
+  TEST_CHECK(ovl_env_init(&env, 2u, false, 0u) == 0);
+  TEST_CHECK(os_display_fb_alloc(env.disp, NULL, &bg).code == OS_OK);
+  TEST_CHECK(os_display_fb_alloc(env.disp, &ov_spec, &ov).code == OS_OK);
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* Empty batch / NULL layers / invalid mode */
+  memset(batch, 0, sizeof(batch));
+  batch[0].layer_index = 0u;
+  batch[0].surface = &bg;
+  TEST_CHECK(os_display_commit(env.disp, NULL, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_display_commit(env.disp, batch, 0u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_display_commit(env.disp, batch, 1u,
+                               (os_display_present_mode)99u, OS_DEADLINE_MS(100)).code == OS_INVALID_ARGUMENT);
+
+  /* Duplicate layer_index */
+  batch[1] = batch[0];
+  TEST_CHECK(os_display_commit(env.disp, batch, 2u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_INVALID_ARGUMENT);
+
+  /* Out-of-range layer_index (>= max_layers) */
+  memset(&batch[0], 0, sizeof(batch[0]));
+  batch[0].layer_index = 2u;
+  batch[0].surface = &ov;
+  TEST_CHECK(os_display_commit(env.disp, batch, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_INVALID_ARGUMENT);
+
+  /* L0 surface == NULL -> OS_INVALID_ARGUMENT */
+  memset(&batch[0], 0, sizeof(batch[0]));
+  batch[0].layer_index = 0u;
+  batch[0].surface = NULL;
+  TEST_CHECK(os_display_commit(env.disp, batch, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_INVALID_ARGUMENT);
+
+  /* L0 unsupported dst.x / dst.y / blend / color_key_enable */
+  memset(&batch[0], 0, sizeof(batch[0]));
+  batch[0].layer_index = 0u;
+  batch[0].surface = &ov;
+  batch[0].dst.x = 4u;
+  TEST_CHECK(os_display_commit(env.disp, batch, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_UNSUPPORTED);
+  batch[0].dst.x = 0u;
+  batch[0].blend = OS_DISPLAY_BLEND_CONST_ALPHA;
+  TEST_CHECK(os_display_commit(env.disp, batch, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_UNSUPPORTED);
+  batch[0].blend = OS_DISPLAY_BLEND_PIXEL_ALPHA;
+  batch[0].color_key_enable = true;
+  TEST_CHECK(os_display_commit(env.disp, batch, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_UNSUPPORTED);
+
+  /* Half-zero dst -> OS_INVALID_ARGUMENT */
+  memset(&batch[0], 0, sizeof(batch[0]));
+  batch[0].layer_index = 1u;
+  batch[0].surface = &ov;
+  batch[0].dst = (os_rect){ .x = 0u, .y = 0u, .width = 0u, .height = 32u };
+  TEST_CHECK(os_display_commit(env.disp, batch, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_INVALID_ARGUMENT);
+  batch[0].dst = (os_rect){ .x = 0u, .y = 0u, .width = 64u, .height = 0u };
+  TEST_CHECK(os_display_commit(env.disp, batch, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_INVALID_ARGUMENT);
+
+  /* Non-zero dst size mismatch -> OS_UNSUPPORTED */
+  batch[0].dst = (os_rect){ .x = 0u, .y = 0u, .width = 32u, .height = 32u };
+  TEST_CHECK(os_display_commit(env.disp, batch, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_UNSUPPORTED);
+
+  /* Out-of-panel dst -> OS_INVALID_ARGUMENT */
+  batch[0].dst = (os_rect){ .x = 100u, .y = 0u, .width = 64u, .height = 32u };
+  TEST_CHECK(os_display_commit(env.disp, batch, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_INVALID_ARGUMENT);
+
+  /* Invalid blend enum -> OS_INVALID_ARGUMENT */
+  memset(&batch[0], 0, sizeof(batch[0]));
+  batch[0].layer_index = 1u;
+  batch[0].surface = &ov;
+  batch[0].blend = (os_display_blend_mode)7u;
+  TEST_CHECK(os_display_commit(env.disp, batch, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_INVALID_ARGUMENT);
+
+  /* Color key RGB888 > 0x00FFFFFF -> OS_INVALID_ARGUMENT; valid RGB888 without CAP_COLOR_KEY -> OS_UNSUPPORTED */
+  batch[0].blend = OS_DISPLAY_BLEND_PIXEL_ALPHA;
+  batch[0].color_key_enable = true;
+  batch[0].color_key_rgb888 = 0x01000000u;
+  TEST_CHECK(os_display_commit(env.disp, batch, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_INVALID_ARGUMENT);
+  batch[0].color_key_rgb888 = 0x00FF00FFu;
+  TEST_CHECK(os_display_commit(env.disp, batch, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_UNSUPPORTED);
+
+  /* Invalid dirty rects (NULL with count>0, OOB rect, disable with dirty_count>0) */
+  memset(&batch[0], 0, sizeof(batch[0]));
+  batch[0].layer_index = 1u;
+  batch[0].surface = &ov;
+  batch[0].dirty_rects = NULL;
+  batch[0].dirty_count = 1u;
+  TEST_CHECK(os_display_commit(env.disp, batch, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_INVALID_ARGUMENT);
+  batch[0].dirty_rects = &bad_rect;
+  batch[0].dirty_count = 1u;
+  TEST_CHECK(os_display_commit(env.disp, batch, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_INVALID_ARGUMENT);
+
+  /* Disable L1 with dirty_count > 0 -> OS_INVALID_ARGUMENT; with dirty_count == 0 ignores other fields */
+  memset(&batch[0], 0, sizeof(batch[0]));
+  batch[0].layer_index = 1u;
+  batch[0].surface = NULL;
+  batch[0].dirty_rects = &ok_rect;
+  batch[0].dirty_count = 1u;
+  TEST_CHECK(os_display_commit(env.disp, batch, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_INVALID_ARGUMENT);
+  batch[0].dirty_count = 0u;
+  batch[0].dst = (os_rect){ .x = 999u, .y = 999u, .width = 1u, .height = 0u };
+  batch[0].blend = (os_display_blend_mode)99u;
+  batch[0].color_key_enable = true;
+  batch[0].color_key_rgb888 = 0xFFFFFFFFu;
+  TEST_CHECK(os_display_commit(env.disp, batch, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_display_backend_on_reload_done(&env.hw.base);
+
+  /* Standalone OS_SURFACE_OWNED (e.g. gfx2d_alloc) MUST be rejected by commit() */
+  TEST_CHECK(os_surface_alloc_for_master(MASTER_LTDC, OS_DMA_ALLOC_LARGE, 64u,
+                                         &ov_spec, 0u, OS_DOMAIN_CORE,
+                                         &gfx_owned).code == OS_OK);
+  memset(&batch[0], 0, sizeof(batch[0]));
+  batch[0].layer_index = 1u;
+  batch[0].surface = &gfx_owned;
+  TEST_CHECK(os_display_commit(env.disp, batch, 1u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_surface_free(&gfx_owned).code == OS_OK);
+
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_OFF, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(env.disp, &bg).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(env.disp, &ov).code == OS_OK);
+  TEST_CHECK(os_display_close(env.disp, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_display_family_reset();
+  os_dma_reset();
+  return 0;
+}
+
+/* OVL Test 12: ISR queued->pending promotion failure cleanup */
+static int test_overlay_isr_promotion_failure_cleanup(void)
+{
+  ovl_test_env env;
+  os_display_state st;
+  os_surface bg[2];
+  os_surface ov;
+  os_surface_spec ov_spec = { 32u, 16u, OS_PIXEL_FMT_ARGB8888 };
+  os_display_layer_cfg batch[2];
+
+  TEST_CHECK(ovl_env_init(&env, 2u, true, 0u) == 0);
+  TEST_CHECK(os_display_fb_alloc(env.disp, NULL, &bg[0]).code == OS_OK);
+  TEST_CHECK(os_display_fb_alloc(env.disp, NULL, &bg[1]).code == OS_OK);
+  TEST_CHECK(os_display_fb_alloc(env.disp, &ov_spec, &ov).code == OS_OK);
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* Arm pending with L0=bg[0] */
+  TEST_CHECK(os_display_present(env.disp, &bg[0], NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* Queue [L0=bg[1], L1=ov] while pending_active == true */
+  memset(batch, 0, sizeof(batch));
+  batch[0].layer_index = 0u;
+  batch[0].surface = &bg[1];
+  batch[1].layer_index = 1u;
+  batch[1].surface = &ov;
+  TEST_CHECK(os_display_commit(env.disp, batch, 2u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_display_fb_in_use(env.disp, &bg[1]) && os_display_fb_in_use(env.disp, &ov));
+
+  /* Inject transient submit_layers failure (OS_UNAVAILABLE) on ISR promotion */
+  env.hw.fail_next_submit = true;
+  env.hw.fail_submit_code = OS_UNAVAILABLE;
+  os_display_backend_on_reload_done(&env.hw.base);
+
+  /* pending_active cleared, pending slots cleared, tx_error_count == 1, NOT faulted */
+  TEST_CHECK(os_display_get_state(env.disp, &st).code == OS_OK);
+  TEST_CHECK(!st.flip_pending && st.tx_error_count == 1u && st.active_layers_mask == 0x1u);
+  TEST_CHECK(os_display_fb_in_use(env.disp, &bg[0]));
+  TEST_CHECK(!os_display_fb_in_use(env.disp, &bg[1]));
+  TEST_CHECK(!os_display_fb_in_use(env.disp, &ov));
+
+  /* Subsequent commit works cleanly after recoverable failure cleanup */
+  TEST_CHECK(os_display_commit(env.disp, batch, 2u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_display_backend_on_reload_done(&env.hw.base);
+  TEST_CHECK(os_display_get_state(env.disp, &st).code == OS_OK);
+  TEST_CHECK(st.active_layers_mask == 0x3u && !st.flip_pending);
+
+  /* Unrecoverable submit_layers OS_IO_ERROR latches faulted, increments tx_error_count,
+   * dispatches OS_DISPLAY_EV_ERROR, rejects further commits with OS_IO_ERROR, and clears on OFF!
+   */
+  {
+    test_listener_ctx lctx;
+    memset(&lctx, 0, sizeof(lctx));
+    lctx.listener.on_event = on_disp_event;
+    TEST_CHECK(os_display_set_listener(env.disp, &lctx.listener, OS_DISPLAY_EV_ALL).code == OS_OK);
+
+    env.hw.fail_next_submit = true;
+    env.hw.fail_submit_code = OS_IO_ERROR;
+    TEST_CHECK(os_display_commit(env.disp, batch, 2u,
+                                 OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_IO_ERROR);
+    TEST_CHECK(lctx.error_ev == 1u);
+    TEST_CHECK(os_display_get_state(env.disp, &st).code == OS_OK);
+    TEST_CHECK(!st.flip_pending && st.tx_error_count == 2u);
+    /* Subsequent commit fails immediately with latched OS_IO_ERROR */
+    TEST_CHECK(os_display_commit(env.disp, batch, 2u,
+                                 OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_IO_ERROR);
+    /* set_power(OFF) -> set_power(ON) clears latched fault cleanly */
+    TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_OFF, OS_DEADLINE_MS(100)).code == OS_OK);
+    TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(100)).code == OS_OK);
+    TEST_CHECK(os_display_commit(env.disp, batch, 2u,
+                                 OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(100)).code == OS_OK);
+    os_display_backend_on_reload_done(&env.hw.base);
+    TEST_CHECK(os_display_set_listener(env.disp, NULL, 0u).code == OS_OK);
+  }
+
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_OFF, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(env.disp, &bg[0]).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(env.disp, &bg[1]).code == OS_OK);
+  TEST_CHECK(os_display_fb_free(env.disp, &ov).code == OS_OK);
+  TEST_CHECK(os_display_close(env.disp, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_display_family_reset();
+  os_dma_reset();
+  return 0;
+}
+
 int main(void)
 {
   if (test_write_domains_and_dirty_coalescing() != 0)
@@ -1969,6 +3054,66 @@ int main(void)
       return 1;
     }
 
-  printf("typed_display_family: PASS\n");
+  if (test_overlay_single_layer_and_abi_bounds() != 0)
+    {
+      return 1;
+    }
+
+  if (test_overlay_default_zero_overhead_start() != 0)
+    {
+      return 1;
+    }
+
+  if (test_overlay_atomic_dual_layer_sync_commit() != 0)
+    {
+      return 1;
+    }
+
+  if (test_overlay_l1_only_dynamic_updates() != 0)
+    {
+      return 1;
+    }
+
+  if (test_overlay_disable_and_fb_in_use_uaf_guard() != 0)
+    {
+      return 1;
+    }
+
+  if (test_overlay_async_cross_layer_merge_and_drop() != 0)
+    {
+      return 1;
+    }
+
+  if (test_overlay_shared_surface_and_dedup_cache_clean() != 0)
+    {
+      return 1;
+    }
+
+  if (test_overlay_power_off_preload_rollback_and_l1_standby_resume() != 0)
+    {
+      return 1;
+    }
+
+  if (test_overlay_power_off_close_and_fault_drain_all_layers() != 0)
+    {
+      return 1;
+    }
+
+  if (test_overlay_validate_layer_and_reregister_busy() != 0)
+    {
+      return 1;
+    }
+
+  if (test_overlay_negative_parameter_matrix() != 0)
+    {
+      return 1;
+    }
+
+  if (test_overlay_isr_promotion_failure_cleanup() != 0)
+    {
+      return 1;
+    }
+
+  printf("typed_display_family: PASS (18 tests)\n");
   return 0;
 }

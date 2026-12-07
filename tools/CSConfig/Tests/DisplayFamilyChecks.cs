@@ -243,6 +243,74 @@ using CSConfig.NuttX.Families;
         "DisplayFamily.Support() must default to OS_DMA when driver.SupportsDma == true.");
 }
 
+// 8. Multi-layer MaxLayers ABI bounds, DescribeDevice formatting, non-scanout rejection, and fingerprint invariance
+{
+    Assert(DisplayFamily.MaxLayersAbi == 32, "DisplayFamily.MaxLayersAbi must be 32.");
+
+    var defaultSpi = new FakeSpiLcdNode("oled_default");
+    Assert(defaultSpi.MaxLayers == 1, "DisplayNodeBase.MaxLayers must default to 1.");
+    string? defaultSpiDesc = DisplayFamily.Package.DescribeDevice(defaultSpi);
+    Assert(defaultSpiDesc is not null && !defaultSpiDesc.Contains("layers", StringComparison.Ordinal),
+        $"Single-layer DescribeDevice must omit layer suffix (got: '{defaultSpiDesc}').");
+
+    var dualScanout = new FakeLtdcNode("lcd_dual", TestPanels.Panel480x272, DisplayBacklight.None) { MaxLayers = 2 };
+    string? dualDesc = DisplayFamily.Package.DescribeDevice(dualScanout);
+    Assert(dualDesc is not null && dualDesc.Contains(", 2 layers", StringComparison.Ordinal),
+        $"Multi-layer DescribeDevice must append ', 2 layers' (got: '{dualDesc}').");
+    var validCtx = new ValidationContext();
+    dualScanout.Validate(validCtx);
+    Assert(!validCtx.HasErrors, "Hardware-scanout display with MaxLayers = 2 must validate cleanly.");
+
+    var zeroLayers = new FakeLtdcNode("lcd_zero", TestPanels.Panel480x272, DisplayBacklight.None) { MaxLayers = 0 };
+    var zeroCtx = new ValidationContext();
+    zeroLayers.Validate(zeroCtx);
+    Assert(zeroCtx.Errors.Count == 1 &&
+           zeroCtx.Errors[0].Category == "OSCFG_VALUE_RANGE" &&
+           zeroCtx.Errors[0].Description.Contains("[1..32]", StringComparison.Ordinal),
+        "MaxLayers = 0 must emit a single OSCFG_VALUE_RANGE error referencing [1..32].");
+
+    var overAbiLayers = new FakeLtdcNode("lcd_over", TestPanels.Panel480x272, DisplayBacklight.None) { MaxLayers = 33 };
+    var overCtx = new ValidationContext();
+    overAbiLayers.Validate(overCtx);
+    Assert(overCtx.Errors.Count == 1 &&
+           overCtx.Errors[0].Category == "OSCFG_VALUE_RANGE" &&
+           overCtx.Errors[0].Description.Contains("[1..32]", StringComparison.Ordinal),
+        "MaxLayers = 33 must emit a single OSCFG_VALUE_RANGE error referencing [1..32].");
+
+    var badSpi = new FakeSpiLcdNode("oled_bad") { MaxLayers = 2 };
+    var badSpiCtx = new ValidationContext();
+    badSpi.Validate(badSpiCtx);
+    Assert(badSpiCtx.Errors.Count == 1 &&
+           badSpiCtx.Errors[0].Category == "OSCFG_VALUE_RANGE" &&
+           badSpiCtx.Errors[0].Description.Contains("does not support MaxLayers > 1", StringComparison.Ordinal),
+        "Non-scanout display with MaxLayers = 2 must emit a single OSCFG_VALUE_RANGE error.");
+
+    // Main board (MaxLayers = 2) and derived board (MaxLayers = 1) must share exact firmware-fingerprint!
+    var dualMain = new DisplayMainBoard(sdramWidthBits: 32u, sdramClockHz: 100_000_000UL, panel: TestPanels.Panel1024x600, maxLayers: 2);
+    var singleDerived = new DisplayDerivedSingleLayerBoard();
+    var multiLayerProfile = HardwareProfile.From(dualMain, [(singleDerived, "devicetree/derived/single_layer.cs")]);
+    var temp = Directory.CreateTempSubdirectory("csconfig-display-ovl-test-");
+    try
+    {
+        PlatformArtifacts.Write(temp.FullName, multiLayerProfile);
+        string genDir = Path.Combine(temp.FullName, "generated", "typed");
+        byte[] mainDtb = File.ReadAllBytes(Path.Combine(genDir, "board.dtb"));
+        byte[] derivedDtb = File.ReadAllBytes(Path.Combine(genDir, "displayderivedsinglelayerboard.dtb"));
+        using var mainDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(mainDtb));
+        using var derivedDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(derivedDtb));
+        string mainFp = mainDoc.RootElement.GetProperty("root").GetProperty("properties")
+            .GetProperty("firmware-fingerprint").GetProperty("hex").GetString()!;
+        string derivedFp = derivedDoc.RootElement.GetProperty("root").GetProperty("properties")
+            .GetProperty("firmware-fingerprint").GetProperty("hex").GetString()!;
+        Assert(mainFp == derivedFp,
+            "Main (MaxLayers=2) and derived (MaxLayers=1) boards must share exact firmware-fingerprint.");
+    }
+    finally
+    {
+        temp.Delete(recursive: true);
+    }
+}
+
 Console.WriteLine("All DisplayFamilyChecks passed.");
 return 0;
 
@@ -366,7 +434,11 @@ sealed record FakeLtdcNode : DisplayNodeBase
 {
     public static readonly DriverRef LtdcDriver = new(
         "fake_ltdc_driver", "test,fake-ltdc", "<stdint.h>", "FAKE_LTDC", DisplayFamily.Ref,
-        ConfigSchema: new CStruct(new CType("fake_ltdc_driver_config_t", "<stdint.h>"), [new CField("width", new CInt(1024u, CIntKind.U16))]));
+        ConfigSchema: new CStruct(new CType("fake_ltdc_driver_config_t", "<stdint.h>"),
+        [
+            new CField("width", new CInt(1024u, CIntKind.U16)),
+            new CField("max_layers", new CInt(2u, CIntKind.U8))
+        ]));
 
     public FakeLtdcNode(
         string name,
@@ -391,7 +463,11 @@ sealed record FakeLtdcNode : DisplayNodeBase
     public RgbPanel Panel { get; init; }
     public override DriverRef Driver => LtdcDriver;
     public override IEnumerable<ResourceUse> Resources => [];
-    public override CValue HwConfig => new CStruct(LtdcDriver.ConfigType, [new CField("width", new CInt(Panel.Width, CIntKind.U16))]);
+    public override CValue HwConfig => new CStruct(LtdcDriver.ConfigType,
+    [
+        new CField("width", new CInt(Panel.Width, CIntKind.U16)),
+        new CField("max_layers", new CInt(MaxLayers, CIntKind.U8))
+    ]);
     public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
     public override void Validate(ValidationContext ctx)
     {
@@ -490,9 +566,9 @@ static class TestPanels
         PowerOnBlankFrames: 2);
 }
 
-sealed class DisplayMainBoard(uint sdramWidthBits, ulong sdramClockHz, RgbPanel panel) : BoardDefinition
+sealed class DisplayMainBoard(uint sdramWidthBits, ulong sdramClockHz, RgbPanel panel, byte maxLayers = 1) : BoardDefinition
 {
-    public DisplayMainBoard() : this(32u, 100_000_000UL, TestPanels.Panel1024x600) { }
+    public DisplayMainBoard() : this(32u, 100_000_000UL, TestPanels.Panel1024x600, 1) { }
 
     public override IChip Chip => FakeDisplayChip.Instance;
     public override IClockPlan Clock => new FakeClockPlan();
@@ -503,7 +579,7 @@ sealed class DisplayMainBoard(uint sdramWidthBits, ulong sdramClockHz, RgbPanel 
         {
             var sdram = new FakeSdramNode("sdram0", sdramWidthBits, sdramClockHz);
             var bl = new FakePwmChannelNode("bl0");
-            var lcd = new FakeLtdcNode("lcd0", panel, DisplayBacklight.Pwm(bl));
+            var lcd = new FakeLtdcNode("lcd0", panel, DisplayBacklight.Pwm(bl)) { MaxLayers = maxLayers };
             yield return sdram;
             yield return bl;
             yield return lcd;
@@ -517,6 +593,24 @@ sealed class DisplayMainBoard(uint sdramWidthBits, ulong sdramClockHz, RgbPanel 
         Dtb = DtbPartition.Flash(0x081E0000UL, 0x20000UL),
         AlsoSupport = [GpioFamily.Support(FakeGpioPinNode.GpioDriver, maxDevices: 1)]
     };
+}
+
+sealed class DisplayDerivedSingleLayerBoard : DerivedBoard<DisplayMainBoard>
+{
+    public override IEnumerable<IDeviceNode> Devices
+    {
+        get
+        {
+            var sdram = new FakeSdramNode("sdram0", 32u, 100_000_000UL);
+            var bl = new FakePwmChannelNode("bl0");
+            var rst = new FakeGpioPinNode("lcd_rst");
+            var lcd = new FakeLtdcNode("lcd0", TestPanels.Panel1024x600, DisplayBacklight.Pwm(bl), resetPin: rst) { MaxLayers = 1 };
+            yield return sdram;
+            yield return bl;
+            yield return rst;
+            yield return lcd;
+        }
+    }
 }
 
 sealed class DisplayDerivedBoardWithReset : DerivedBoard<DisplayMainBoard>

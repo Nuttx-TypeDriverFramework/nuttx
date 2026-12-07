@@ -283,6 +283,45 @@ typed_add_host_test(
 )
 
 typed_add_host_test(
+  NAME typed_jpeg_family
+  SOURCES test_jpeg_family.c
+  LIBS typed_firmware_core
+)
+
+typed_add_host_test(
+  NAME typed_input_family
+  SOURCES test_input_family.c
+  LIBS typed_firmware_core
+)
+
+typed_add_host_test(
+  NAME typed_ft5446u
+  SOURCES
+    "${REPO_ROOT}/modules/FocalTech/tests/test_ft5446u.c"
+    "${REPO_ROOT}/modules/FocalTech/devices/ft5446u/native/ft5446u.c"
+    "${NUTTX_DIR}/drivers/typed/input/input.c"
+    "${NUTTX_DIR}/drivers/typed/core/core.c"
+)
+target_include_directories(typed_ft5446u PRIVATE
+  "${REPO_ROOT}/modules/FocalTech/devices/ft5446u/native/include"
+)
+target_compile_definitions(typed_ft5446u PRIVATE
+  OS_INPUT_HOST_TEST=1
+)
+
+add_library(typed_ft5446u_no_gpio_check OBJECT
+  "${REPO_ROOT}/modules/FocalTech/devices/ft5446u/native/ft5446u.c"
+)
+target_link_libraries(typed_ft5446u_no_gpio_check PRIVATE typed_host_base)
+target_include_directories(typed_ft5446u_no_gpio_check PRIVATE
+  "${REPO_ROOT}/modules/FocalTech/devices/ft5446u/native/include"
+)
+target_compile_definitions(typed_ft5446u_no_gpio_check PRIVATE
+  OS_INPUT_HOST_TEST=1
+  FT5446U_FORCE_NO_GPIO=1
+)
+
+typed_add_host_test(
   NAME typed_block_automount
   SOURCES
     test_block_automount.c
