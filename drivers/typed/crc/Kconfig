@@ -1,0 +1,15 @@
+config OS_CRC
+	bool
+	default n
+
+if OS_CRC
+
+config OS_CRC_SLICE_BYTES
+	int "CRC hardware preemption slice size (bytes)"
+	default 4096
+	range 64 65536
+	help
+	  Maximum bytes processed per hw_lock acquisition in
+	  os_crc_stream_update_timed().
+
+endif # OS_CRC

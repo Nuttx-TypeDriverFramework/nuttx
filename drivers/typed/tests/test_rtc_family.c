@@ -1,0 +1,900 @@
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <Windows.h>
+#else
+#  include <pthread.h>
+#  include <unistd.h>
+#endif
+
+#define OS_TYPED_ALLOW_STORAGE_HEADERS 1
+#include <drivers/typed/core/internal.h>
+#include <nuttx/semaphore.h>
+#include <nuttx/spinlock.h>
+#include <nuttx/typed/backend/rtc.h>
+#include <nuttx/typed/backend/rtc_storage.h>
+#include <nuttx/typed/platform.h>
+#include <nuttx/typed/rtc.h>
+#include <nuttx/typed/types.h>
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern bool g_host_in_isr;
+
+#define TEST_CHECK(cond) \
+  do \
+    { \
+      if (!(cond)) \
+        { \
+          fprintf(stderr, "FAIL: %s (%s:%d)\n", #cond, __FILE__, __LINE__); \
+          return 1; \
+        } \
+    } \
+  while (0)
+
+#ifdef _WIN32
+typedef HANDLE test_thread_t;
+typedef DWORD test_thread_ret_t;
+#  define TEST_THREAD_CALL     WINAPI
+#  define TEST_THREAD_RET_ZERO 0u
+
+static bool test_thread_start(test_thread_t *t,
+                              LPTHREAD_START_ROUTINE fn,
+                              void *arg)
+{
+  *t = CreateThread(NULL, 0u, fn, arg, 0u, NULL);
+  return *t != NULL;
+}
+
+static bool test_thread_join(test_thread_t t)
+{
+  DWORD r = WaitForSingleObject(t, 10000u);
+  CloseHandle(t);
+  return r == WAIT_OBJECT_0;
+}
+
+static void test_sleep_ms(uint32_t ms)
+{
+  Sleep(ms);
+}
+#else
+typedef pthread_t test_thread_t;
+typedef void *test_thread_ret_t;
+#  define TEST_THREAD_CALL
+#  define TEST_THREAD_RET_ZERO NULL
+
+static bool test_thread_start(test_thread_t *t,
+                              void *(*fn)(void *),
+                              void *arg)
+{
+  return pthread_create(t, NULL, fn, arg) == 0;
+}
+
+static bool test_thread_join(test_thread_t t)
+{
+  return pthread_join(t, NULL) == 0;
+}
+
+static void test_sleep_ms(uint32_t ms)
+{
+  usleep((useconds_t)ms * 1000u);
+}
+#endif
+
+/* =========================================================================
+ * Mock Wall-Clock Hook & Mock RTC Hardware Backend
+ * =========================================================================
+ */
+
+static uint32_t g_wc_calls;
+static int64_t  g_wc_last_sec;
+static uint32_t g_wc_last_nsec;
+static int      g_wc_ret;
+
+static int mock_wallclock_hook(int64_t unix_sec, uint32_t nsec)
+{
+  g_wc_calls++;
+  g_wc_last_sec = unix_sec;
+  g_wc_last_nsec = nsec;
+  return g_wc_ret;
+}
+
+static void reset_wallclock_hook(int ret)
+{
+  g_wc_calls = 0u;
+  g_wc_last_sec = 0;
+  g_wc_last_nsec = 0u;
+  g_wc_ret = ret;
+  os_rtc_host_set_clock_hook(mock_wallclock_hook);
+}
+
+typedef struct mock_rtc_hw
+{
+  os_rtc_backend      base;
+  spinlock_t          lock;
+  os_rtc_time         now;
+  uint32_t            backup[32];
+  int32_t             calib_ppb;
+  uint32_t            get_time_calls;
+  uint32_t            set_time_calls;
+  uint32_t            set_alarm_calls;
+  uint32_t            cancel_alarm_calls;
+  os_rtc_time         last_set_time;
+  os_rtc_alarm_config last_alarm_cfg[OS_RTC_MAX_ALARMS];
+  bool                alarm_armed[OS_RTC_MAX_ALARMS];
+  bool                force_already_due;
+  bool                fire_isr_inside_set_alarm;
+  os_result           set_alarm_ret;
+  os_result           get_time_ret;
+} mock_rtc_hw;
+
+static os_result mock_get_time(os_rtc_backend *backend,
+                               os_rtc_time *out,
+                               os_deadline deadline)
+{
+  mock_rtc_hw *m = OS_CONTAINER_OF(backend, mock_rtc_hw, base);
+  irqstate_t flags;
+  os_result ret;
+
+  (void)deadline;
+  flags = spin_lock_irqsave(&m->lock);
+  m->get_time_calls++;
+  ret = m->get_time_ret;
+  if (ret.code == OS_OK)
+    {
+      *out = m->now;
+    }
+  spin_unlock_irqrestore(&m->lock, flags);
+  return ret;
+}
+
+static os_result mock_set_time(os_rtc_backend *backend,
+                               const os_rtc_time *time,
+                               os_deadline deadline)
+{
+  mock_rtc_hw *m = OS_CONTAINER_OF(backend, mock_rtc_hw, base);
+  irqstate_t flags;
+
+  (void)deadline;
+  flags = spin_lock_irqsave(&m->lock);
+  m->set_time_calls++;
+  m->last_set_time = *time;
+  m->now = *time;
+  spin_unlock_irqrestore(&m->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static os_result mock_set_alarm(os_rtc_backend *backend,
+                                uint8_t alarm_id,
+                                const os_rtc_alarm_config *cfg,
+                                os_deadline deadline,
+                                bool *out_already_due)
+{
+  mock_rtc_hw *m = OS_CONTAINER_OF(backend, mock_rtc_hw, base);
+  bool fire_early;
+  bool due;
+  os_result ret;
+  irqstate_t flags;
+
+  (void)deadline;
+  flags = spin_lock_irqsave(&m->lock);
+  m->set_alarm_calls++;
+  ret = m->set_alarm_ret;
+  fire_early = m->fire_isr_inside_set_alarm;
+  due = m->force_already_due;
+  if (ret.code == OS_OK)
+    {
+      m->last_alarm_cfg[alarm_id] = *cfg;
+      m->alarm_armed[alarm_id] = !due;
+    }
+  spin_unlock_irqrestore(&m->lock, flags);
+
+  if (ret.code != OS_OK)
+    {
+      *out_already_due = false;
+      return ret;
+    }
+
+  if (fire_early)
+    {
+      os_rtc_backend_on_alarm(&m->base, alarm_id);
+    }
+
+  *out_already_due = due;
+  return OS_RESULT_OK;
+}
+
+static os_result mock_cancel_alarm(os_rtc_backend *backend,
+                                   uint8_t alarm_id,
+                                   os_deadline deadline)
+{
+  mock_rtc_hw *m = OS_CONTAINER_OF(backend, mock_rtc_hw, base);
+  irqstate_t flags;
+
+  (void)deadline;
+  flags = spin_lock_irqsave(&m->lock);
+  m->cancel_alarm_calls++;
+  m->alarm_armed[alarm_id] = false;
+  spin_unlock_irqrestore(&m->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static os_result mock_backup_read(os_rtc_backend *backend,
+                                  uint32_t index,
+                                  uint32_t *out_value,
+                                  os_deadline deadline)
+{
+  mock_rtc_hw *m = OS_CONTAINER_OF(backend, mock_rtc_hw, base);
+  irqstate_t flags;
+
+  (void)deadline;
+  flags = spin_lock_irqsave(&m->lock);
+  *out_value = m->backup[index];
+  spin_unlock_irqrestore(&m->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static os_result mock_backup_write(os_rtc_backend *backend,
+                                   uint32_t index,
+                                   uint32_t value,
+                                   os_deadline deadline)
+{
+  mock_rtc_hw *m = OS_CONTAINER_OF(backend, mock_rtc_hw, base);
+  irqstate_t flags;
+
+  (void)deadline;
+  flags = spin_lock_irqsave(&m->lock);
+  m->backup[index] = value;
+  spin_unlock_irqrestore(&m->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static os_result mock_set_calib(os_rtc_backend *backend,
+                                int32_t ppb,
+                                os_deadline deadline)
+{
+  mock_rtc_hw *m = OS_CONTAINER_OF(backend, mock_rtc_hw, base);
+  irqstate_t flags;
+
+  (void)deadline;
+  flags = spin_lock_irqsave(&m->lock);
+  m->calib_ppb = ppb;
+  spin_unlock_irqrestore(&m->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static os_result mock_get_calib(os_rtc_backend *backend,
+                                int32_t *out_ppb,
+                                os_deadline deadline)
+{
+  mock_rtc_hw *m = OS_CONTAINER_OF(backend, mock_rtc_hw, base);
+  irqstate_t flags;
+
+  (void)deadline;
+  flags = spin_lock_irqsave(&m->lock);
+  *out_ppb = m->calib_ppb;
+  spin_unlock_irqrestore(&m->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static const os_rtc_backend_ops g_ops_full =
+{
+  .get_time            = mock_get_time,
+  .set_time            = mock_set_time,
+  .set_alarm           = mock_set_alarm,
+  .cancel_alarm        = mock_cancel_alarm,
+  .backup_read         = mock_backup_read,
+  .backup_write        = mock_backup_write,
+  .set_calibration_ppb = mock_set_calib,
+  .get_calibration_ppb = mock_get_calib
+};
+
+static const os_rtc_backend_ops g_ops_minimal =
+{
+  .get_time = mock_get_time,
+  .set_time = mock_set_time
+};
+
+typedef struct rtc_fixture
+{
+  os_rtc_dev             dev_storage;
+  os_rtc_family_config_t fcfg;
+  os_device_desc         desc;
+  mock_rtc_hw            hw;
+} rtc_fixture;
+
+static void fixture_init(rtc_fixture *f,
+                         const char *name,
+                         bool sync_wall_clock,
+                         bool initial_cal_valid,
+                         bool full_caps)
+{
+  memset(f, 0, sizeof(*f));
+  spin_lock_init(&f->hw.lock);
+  f->hw.get_time_ret = OS_RESULT_OK;
+  f->hw.set_alarm_ret = OS_RESULT_OK;
+  f->hw.base.initial_calendar_valid = initial_cal_valid;
+
+  if (full_caps)
+    {
+      f->hw.base.ops = &g_ops_full;
+      f->hw.base.info.caps = OS_RTC_CAP_SUBSECOND |
+                             OS_RTC_CAP_ALARM |
+                             OS_RTC_CAP_BACKUP_REG |
+                             OS_RTC_CAP_CALIBRATION;
+      f->hw.base.info.clock_source = OS_RTC_CLK_LSE;
+      f->hw.base.info.clock_hz = 32768u;
+      f->hw.base.info.subsec_res_ns = 3906250u;
+      f->hw.base.info.min_calib_ppb = -487328;
+      f->hw.base.info.max_calib_ppb = 488281;
+      f->hw.base.info.min_year = 2000u;
+      f->hw.base.info.max_year = 2099u;
+      f->hw.base.info.alarm_count = 2u;
+      f->hw.base.info.backup_reg_count = 32u;
+    }
+  else
+    {
+      f->hw.base.ops = &g_ops_minimal;
+      f->hw.base.info.caps = OS_RTC_CAP_NONE;
+      f->hw.base.info.clock_source = OS_RTC_CLK_EXTERNAL;
+      f->hw.base.info.clock_hz = 32768u;
+      f->hw.base.info.min_year = 2000u;
+      f->hw.base.info.max_year = 2099u;
+    }
+
+  f->fcfg.sync_wall_clock = sync_wall_clock;
+
+  f->desc.name = name;
+  f->desc.family = OS_FAMILY_RTC;
+  f->desc.state = OS_DEVICE_STATE_READY;
+  f->desc.family_config = (uint8_t *)&f->fcfg;
+  f->desc.runtime = (uint8_t *)&f->dev_storage;
+}
+
+/* =========================================================================
+ * Test 1: Pure-C Calendar & Y2038-Proof Epoch Math
+ * =========================================================================
+ */
+
+static int test_calendar_math(void)
+{
+  os_rtc_time t;
+  os_rtc_time rt;
+  int64_t sec = 0;
+  uint32_t nsec = 0u;
+  os_result res;
+
+  /* Leap years */
+  TEST_CHECK(os_rtc_is_leap_year(2000u));
+  TEST_CHECK(os_rtc_is_leap_year(2024u));
+  TEST_CHECK(os_rtc_is_leap_year(2400u));
+  TEST_CHECK(!os_rtc_is_leap_year(1900u));
+  TEST_CHECK(!os_rtc_is_leap_year(2100u));
+  TEST_CHECK(!os_rtc_is_leap_year(2025u));
+
+  /* days_in_month */
+  TEST_CHECK(os_rtc_days_in_month(2024u, 2u) == 29u);
+  TEST_CHECK(os_rtc_days_in_month(2025u, 2u) == 28u);
+  TEST_CHECK(os_rtc_days_in_month(2100u, 2u) == 28u);
+  TEST_CHECK(os_rtc_days_in_month(2000u, 2u) == 29u);
+  TEST_CHECK(os_rtc_days_in_month(1969u, 12u) == 0u);
+  TEST_CHECK(os_rtc_days_in_month(10000u, 1u) == 0u);
+  TEST_CHECK(os_rtc_days_in_month(2024u, 0u) == 0u);
+  TEST_CHECK(os_rtc_days_in_month(2024u, 13u) == 0u);
+
+  /* ISO-8601 weekday (1=Mon .. 7=Sun; 0 on invalid) */
+  TEST_CHECK(os_rtc_weekday(1970u, 1u, 1u) == 4u); /* Thursday */
+  TEST_CHECK(os_rtc_weekday(1970u, 1u, 4u) == 7u); /* Sunday */
+  TEST_CHECK(os_rtc_weekday(1970u, 1u, 5u) == 1u); /* Monday */
+  TEST_CHECK(os_rtc_weekday(2000u, 1u, 1u) == 6u); /* Saturday */
+  TEST_CHECK(os_rtc_weekday(2024u, 2u, 29u) == 4u); /* Thursday */
+  TEST_CHECK(os_rtc_weekday(2038u, 1u, 19u) == 2u); /* Tuesday */
+  TEST_CHECK(os_rtc_weekday(2025u, 2u, 29u) == 0u);
+  TEST_CHECK(os_rtc_weekday(2100u, 2u, 29u) == 0u);
+
+  /* Epoch 0 */
+  memset(&t, 0, sizeof(t));
+  t.year = 1970u;
+  t.month = 1u;
+  t.day = 1u;
+  TEST_CHECK(os_rtc_time_to_unix(&t, &sec, NULL).code == OS_OK);
+  TEST_CHECK(sec == 0);
+  TEST_CHECK(os_rtc_unix_to_time(0, 123456789u, &rt).code == OS_OK);
+  TEST_CHECK(rt.year == 1970u && rt.month == 1u && rt.day == 1u &&
+             rt.hour == 0u && rt.minute == 0u && rt.second == 0u &&
+             rt.weekday == 4u && rt.subsec_ns == 123456789u);
+
+  /* Y2038 rollover boundary */
+  TEST_CHECK(os_rtc_unix_to_time(INT64_C(2147483647), 0u, &rt).code == OS_OK);
+  TEST_CHECK(rt.year == 2038u && rt.month == 1u && rt.day == 19u &&
+             rt.hour == 3u && rt.minute == 14u && rt.second == 7u &&
+             rt.weekday == 2u);
+  TEST_CHECK(os_rtc_unix_to_time(INT64_C(2147483648), 500000000u, &rt).code == OS_OK);
+  TEST_CHECK(rt.year == 2038u && rt.month == 1u && rt.day == 19u &&
+             rt.hour == 3u && rt.minute == 14u && rt.second == 8u &&
+             rt.subsec_ns == 500000000u);
+  TEST_CHECK(os_rtc_time_to_unix(&rt, &sec, &nsec).code == OS_OK);
+  TEST_CHECK(sec == INT64_C(2147483648) && nsec == 500000000u);
+
+  /* Max year 9999-12-31T23:59:59Z */
+  TEST_CHECK(os_rtc_unix_to_time(INT64_C(253402300799), 999999999u, &rt).code == OS_OK);
+  TEST_CHECK(rt.year == 9999u && rt.month == 12u && rt.day == 31u &&
+             rt.hour == 23u && rt.minute == 59u && rt.second == 59u &&
+             rt.weekday == 5u && rt.subsec_ns == 999999999u);
+  TEST_CHECK(os_rtc_time_to_unix(&rt, &sec, &nsec).code == OS_OK);
+  TEST_CHECK(sec == INT64_C(253402300799) && nsec == 999999999u);
+
+  /* Invalid bounds */
+  res = os_rtc_unix_to_time(-1, 0u, &rt);
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT &&
+             os_rtc_result_detail(res) == OS_RTC_ERR_INVALID_TIME);
+  res = os_rtc_unix_to_time(INT64_C(253402300800), 0u, &rt);
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT &&
+             os_rtc_result_detail(res) == OS_RTC_ERR_INVALID_TIME);
+  res = os_rtc_unix_to_time(0, 1000000000u, &rt);
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT &&
+             os_rtc_result_detail(res) == OS_RTC_ERR_INVALID_TIME);
+  TEST_CHECK(os_rtc_unix_to_time(0, 0u, NULL).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_rtc_time_to_unix(NULL, &sec, NULL).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_rtc_time_to_unix(&rt, NULL, NULL).code == OS_INVALID_ARGUMENT);
+
+  t = rt;
+  t.weekday = 8u;
+  TEST_CHECK(!os_rtc_time_is_valid(&t));
+  t = rt;
+  t.subsec_ns = 1000000000u;
+  TEST_CHECK(!os_rtc_time_is_valid(&t));
+  res = os_rtc_time_to_unix(&t, &sec, NULL);
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT &&
+             os_rtc_result_detail(res) == OS_RTC_ERR_INVALID_TIME);
+
+  return 0;
+}
+
+/* =========================================================================
+ * Test 2: Fail-Closed Uninitialized, Caps, Ranges, Re-register & ISR Guard
+ * =========================================================================
+ */
+
+static int test_uninit_caps_and_bounds(void)
+{
+  rtc_fixture f;
+  rtc_fixture f_min;
+  os_rtc h = OS_RTC_INVALID;
+  os_rtc h2 = OS_RTC_INVALID;
+  os_rtc h_min = OS_RTC_INVALID;
+  os_rtc_info info;
+  os_rtc_state st;
+  os_rtc_time t;
+  os_rtc_alarm_config acfg;
+  uint32_t bval = 0u;
+  int32_t ppb = 0;
+  os_result res;
+
+  os_rtc_family_reset();
+  reset_wallclock_hook(0);
+
+  fixture_init(&f, "rtc0", true, false, true);
+  TEST_CHECK(os_rtc_register_device(&f.desc, &f.hw.base).code == OS_OK);
+
+  /* Duplicate registration must be rejected with OS_BUSY */
+  TEST_CHECK(os_rtc_register_device(&f.desc, &f.hw.base).code == OS_BUSY);
+
+  /* Multi-session open */
+  TEST_CHECK(os_rtc_open_device(&f.desc, &h).code == OS_OK);
+  TEST_CHECK(os_rtc_open_device(&f.desc, &h2).code == OS_OK);
+  TEST_CHECK(h.v != h2.v);
+
+  TEST_CHECK(os_rtc_get_info(h, &info).code == OS_OK);
+  TEST_CHECK(info.sync_wall_clock && info.alarm_count == 2u &&
+             info.backup_reg_count == 32u);
+
+  TEST_CHECK(os_rtc_get_state(h, &st).code == OS_OK);
+  TEST_CHECK(!st.calendar_valid && st.open_sessions == 2u);
+
+  /* Fail-closed while !calendar_valid */
+  res = os_rtc_get_time(h, &t, OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_UNAVAILABLE &&
+             os_rtc_result_detail(res) == OS_RTC_ERR_UNINITIALIZED);
+
+  memset(&acfg, 0, sizeof(acfg));
+  acfg.mode = OS_RTC_ALARM_ONCE_AT;
+  acfg.time.year = 2026u;
+  acfg.time.month = 12u;
+  acfg.time.day = 7u;
+  acfg.time.hour = 10u;
+  res = os_rtc_set_alarm(h, 0u, &acfg, OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_UNAVAILABLE &&
+             os_rtc_result_detail(res) == OS_RTC_ERR_UNINITIALIZED);
+
+  /* Backup, calibration & MATCH alarm still work while !calendar_valid */
+  TEST_CHECK(os_rtc_backup_write(h, 31u, 0xCAFEBABEu, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_rtc_backup_read(h, 31u, &bval, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(bval == 0xCAFEBABEu);
+  res = os_rtc_backup_read(h, 32u, &bval, OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT &&
+             os_rtc_result_detail(res) == OS_RTC_ERR_BACKUP_OOB);
+
+  TEST_CHECK(os_rtc_set_calibration_ppb(h, -12345, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_rtc_get_calibration_ppb(h, &ppb, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(ppb == -12345);
+  res = os_rtc_set_calibration_ppb(h, 500000, OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT &&
+             os_rtc_result_detail(res) == OS_RTC_ERR_CALIB_RANGE);
+
+  memset(&acfg, 0, sizeof(acfg));
+  acfg.mode = OS_RTC_ALARM_MATCH;
+  acfg.match_mask = OS_RTC_MATCH_SECOND;
+  acfg.time.second = 30u;
+  TEST_CHECK(os_rtc_set_alarm(h, 0u, &acfg, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_rtc_cancel_alarm(h, 0u, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* Year range rejection */
+  memset(&t, 0, sizeof(t));
+  t.year = 1999u;
+  t.month = 12u;
+  t.day = 31u;
+  res = os_rtc_set_time(h, &t, OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT &&
+             os_rtc_result_detail(res) == OS_RTC_ERR_YEAR_RANGE);
+
+  /* set_time clears subsec_ns to 0, derives weekday, sets calendar_valid,
+   * and non-fatal wallclock failure does NOT break OS_OK.
+   */
+  reset_wallclock_hook(-1);
+  memset(&t, 0, sizeof(t));
+  t.year = 2026u;
+  t.month = 12u;
+  t.day = 7u;
+  t.hour = 8u;
+  t.minute = 30u;
+  t.second = 15u;
+  t.weekday = 0u;
+  t.subsec_ns = 750000000u;
+  TEST_CHECK(os_rtc_set_time(h, &t, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(f.hw.last_set_time.subsec_ns == 0u);
+  TEST_CHECK(f.hw.last_set_time.weekday == 1u); /* 2026-12-07 is Monday */
+  TEST_CHECK(g_wc_calls == 1u && g_wc_last_nsec == 0u);
+
+  TEST_CHECK(os_rtc_get_time(h2, &t, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(t.year == 2026u && t.weekday == 1u);
+
+  /* ONCE_AT in past rejected */
+  memset(&acfg, 0, sizeof(acfg));
+  acfg.mode = OS_RTC_ALARM_ONCE_AT;
+  acfg.time = t;
+  res = os_rtc_set_alarm(h, 0u, &acfg, OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT &&
+             os_rtc_result_detail(res) == OS_RTC_ERR_ALARM_IN_PAST);
+
+  /* MATCH mutual exclusion DAY | WEEKDAY */
+  memset(&acfg, 0, sizeof(acfg));
+  acfg.mode = OS_RTC_ALARM_MATCH;
+  acfg.match_mask = OS_RTC_MATCH_DAY | OS_RTC_MATCH_WEEKDAY;
+  acfg.time.day = 1u;
+  acfg.time.weekday = 1u;
+  res = os_rtc_set_alarm(h, 0u, &acfg, OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT &&
+             os_rtc_result_detail(res) == OS_RTC_ERR_ALARM_INVALID);
+
+  /* ISR context guard */
+  g_host_in_isr = true;
+  TEST_CHECK(os_rtc_get_info(h, &info).code == OS_OK);
+  TEST_CHECK(os_rtc_get_state(h, &st).code == OS_OK);
+  TEST_CHECK(os_rtc_abort(h).code == OS_OK);
+  TEST_CHECK(os_rtc_get_time(h, &t, OS_DEADLINE_IMMEDIATE).code == OS_INVALID_CONTEXT);
+  TEST_CHECK(os_rtc_set_time(h, &t, OS_DEADLINE_IMMEDIATE).code == OS_INVALID_CONTEXT);
+  TEST_CHECK(os_rtc_backup_read(h, 0u, &bval, OS_DEADLINE_IMMEDIATE).code == OS_INVALID_CONTEXT);
+  g_host_in_isr = false;
+
+  /* Minimal backend (no alarm/backup/calib/subsec) returns OS_UNSUPPORTED */
+  fixture_init(&f_min, "rtc_min", false, true, false);
+  f_min.hw.now = t;
+  TEST_CHECK(os_rtc_register_device(&f_min.desc, &f_min.hw.base).code == OS_OK);
+  TEST_CHECK(os_rtc_open_device(&f_min.desc, &h_min).code == OS_OK);
+  TEST_CHECK(os_rtc_backup_read(h_min, 0u, &bval, OS_DEADLINE_MS(50)).code == OS_UNSUPPORTED);
+  TEST_CHECK(os_rtc_set_calibration_ppb(h_min, 0, OS_DEADLINE_MS(50)).code == OS_UNSUPPORTED);
+  TEST_CHECK(os_rtc_cancel_alarm(h_min, 0u, OS_DEADLINE_MS(50)).code == OS_UNSUPPORTED);
+
+  TEST_CHECK(os_rtc_close(h_min, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_rtc_close(h2, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_rtc_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+  /* Double close rejected */
+  TEST_CHECK(os_rtc_close(h, OS_DEADLINE_MS(100)).code == OS_NOT_FOUND);
+
+  os_rtc_family_reset();
+  return 0;
+}
+
+/* =========================================================================
+ * Test 3: Alarm Generation Anti-Double-Fire, Watchers & Owner Guard
+ * =========================================================================
+ */
+
+typedef struct test_watcher_ctx
+{
+  os_rtc_watcher     watcher;
+  uint32_t           hits;
+  os_rtc_alarm_event last_ev;
+} test_watcher_ctx;
+
+static void test_on_alarm(os_rtc_watcher *self, const os_rtc_alarm_event *ev)
+{
+  test_watcher_ctx *ctx = OS_CONTAINER_OF(self, test_watcher_ctx, watcher);
+  ctx->hits++;
+  ctx->last_ev = *ev;
+}
+
+static int test_alarm_gen_and_watchers(void)
+{
+  rtc_fixture f0;
+  rtc_fixture f1;
+  os_rtc h0a = OS_RTC_INVALID;
+  os_rtc h0b = OS_RTC_INVALID;
+  os_rtc h1 = OS_RTC_INVALID;
+  test_watcher_ctx wctx;
+  os_rtc_alarm_config acfg;
+  os_rtc_alarm_event ev;
+  os_rtc_state st;
+
+  os_rtc_family_reset();
+  fixture_init(&f0, "rtc0", false, true, true);
+  fixture_init(&f1, "rtc1", false, true, true);
+  f0.hw.now = (os_rtc_time){ 2026u, 12u, 7u, 12u, 0u, 0u, 1u, 0u };
+  f1.hw.now = f0.hw.now;
+
+  TEST_CHECK(os_rtc_register_device(&f0.desc, &f0.hw.base).code == OS_OK);
+  TEST_CHECK(os_rtc_register_device(&f1.desc, &f1.hw.base).code == OS_OK);
+  TEST_CHECK(os_rtc_open_device(&f0.desc, &h0a).code == OS_OK);
+  TEST_CHECK(os_rtc_open_device(&f0.desc, &h0b).code == OS_OK);
+  TEST_CHECK(os_rtc_open_device(&f1.desc, &h1).code == OS_OK);
+
+  memset(&wctx, 0, sizeof(wctx));
+  wctx.watcher.on_alarm = test_on_alarm;
+
+  TEST_CHECK(os_rtc_add_watcher(h0a, &wctx.watcher, OS_RTC_EV_ALARM_0).code == OS_OK);
+  /* Duplicate add on same session and cross-device hijack must fail */
+  TEST_CHECK(os_rtc_add_watcher(h0a, &wctx.watcher, OS_RTC_EV_ALARM_0).code == OS_ALREADY_EXISTS);
+  TEST_CHECK(os_rtc_add_watcher(h0b, &wctx.watcher, OS_RTC_EV_ALARM_0).code == OS_ALREADY_EXISTS);
+  TEST_CHECK(os_rtc_add_watcher(h1, &wctx.watcher, OS_RTC_EV_ALARM_0).code == OS_ALREADY_EXISTS);
+  /* Wrong session remove must fail */
+  TEST_CHECK(os_rtc_remove_watcher(h0b, &wctx.watcher).code == OS_NOT_FOUND);
+  TEST_CHECK(os_rtc_remove_watcher(h1, &wctx.watcher).code == OS_NOT_FOUND);
+  /* Close with active watcher must return OS_BUSY */
+  TEST_CHECK(os_rtc_close(h0a, OS_DEADLINE_MS(50)).code == OS_BUSY);
+
+  /* Early ISR + already_due simultaneously -> MUST fire exactly ONCE! */
+  f0.hw.fire_isr_inside_set_alarm = true;
+  f0.hw.force_already_due = true;
+  memset(&acfg, 0, sizeof(acfg));
+  acfg.mode = OS_RTC_ALARM_ONCE_AT;
+  acfg.time = (os_rtc_time){ 2026u, 12u, 7u, 12u, 0u, 1u, 0u, 0u };
+  TEST_CHECK(os_rtc_set_alarm(h0a, 0u, &acfg, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(wctx.hits == 1u);
+
+  TEST_CHECK(os_rtc_get_state(h0a, &st).code == OS_OK);
+  TEST_CHECK(st.alarm_fire_count == 1u);
+  TEST_CHECK((st.alarm_armed_mask & OS_RTC_EV_ALARM_0) == 0u);
+  TEST_CHECK((st.alarm_fired_mask & OS_RTC_EV_ALARM_0) != 0u);
+
+  /* Consume latched event with out_event == NULL, then second wait times out */
+  TEST_CHECK(os_rtc_wait_alarm(h0b, OS_RTC_EV_ALL_ALARMS & 0x3u,
+                               NULL, OS_DEADLINE_IMMEDIATE).code == OS_OK);
+  TEST_CHECK(os_rtc_wait_alarm(h0b, OS_RTC_EV_ALARM_0,
+                               &ev, OS_DEADLINE_IMMEDIATE).code == OS_TIMEOUT);
+
+  /* Re-arming an already armed alarm cancels old alarm first */
+  f0.hw.fire_isr_inside_set_alarm = false;
+  f0.hw.force_already_due = false;
+  acfg.time.second = 5u;
+  TEST_CHECK(os_rtc_set_alarm(h0a, 0u, &acfg, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(f0.hw.cancel_alarm_calls == 0u);
+  acfg.time.second = 10u;
+  TEST_CHECK(os_rtc_set_alarm(h0a, 0u, &acfg, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(f0.hw.cancel_alarm_calls == 1u);
+
+  /* Latch both alarm 1 and alarm 0, verify wait_alarm consumes lowest bit (0) first */
+  os_rtc_backend_on_alarm(&f0.hw.base, 1u);
+  os_rtc_backend_on_alarm(&f0.hw.base, 0u);
+  TEST_CHECK(os_rtc_wait_alarm(h0b, OS_RTC_EV_ALARM_0 | OS_RTC_EV_ALARM_1,
+                               &ev, OS_DEADLINE_IMMEDIATE).code == OS_OK);
+  TEST_CHECK(ev.alarm_id == 0u);
+  TEST_CHECK(os_rtc_wait_alarm(h0b, OS_RTC_EV_ALARM_0 | OS_RTC_EV_ALARM_1,
+                               &ev, OS_DEADLINE_IMMEDIATE).code == OS_OK);
+  TEST_CHECK(ev.alarm_id == 1u);
+
+  /* family_reset cleans watcher owner_id & active sessions without leak */
+  os_rtc_family_reset();
+  TEST_CHECK(wctx.watcher.owner_id == 0u);
+  TEST_CHECK(f0.hw.base.owner == NULL);
+  TEST_CHECK(f1.hw.base.owner == NULL);
+  return 0;
+}
+
+/* =========================================================================
+ * Test 4: Concurrent Waiter Timeout / Wake Race & Abort (Zero UAF / ASan)
+ * =========================================================================
+ */
+
+typedef struct waiter_race_ctx
+{
+  rtc_fixture *f;
+  os_rtc       h;
+  uint32_t     ok_count;
+  uint32_t     to_count;
+  uint32_t     err_count;
+  sem_t        started;
+  volatile bool stop;
+} waiter_race_ctx;
+
+static test_thread_ret_t TEST_THREAD_CALL isr_storm_thread(void *arg)
+{
+  waiter_race_ctx *ctx = (waiter_race_ctx *)arg;
+  (void)nxsem_post(&ctx->started);
+  while (!ctx->stop)
+    {
+      os_rtc_backend_on_alarm(&ctx->f->hw.base, 0u);
+      test_sleep_ms(1u);
+    }
+  return TEST_THREAD_RET_ZERO;
+}
+
+typedef struct abort_waiter_ctx
+{
+  os_rtc    h;
+  sem_t     ready;
+  os_result res;
+} abort_waiter_ctx;
+
+static test_thread_ret_t TEST_THREAD_CALL abort_waiter_thread(void *arg)
+{
+  abort_waiter_ctx *ctx = (abort_waiter_ctx *)arg;
+  os_rtc_alarm_event ev;
+  (void)nxsem_post(&ctx->ready);
+  ctx->res = os_rtc_wait_alarm(ctx->h, OS_RTC_EV_ALARM_0, &ev, OS_DEADLINE_MS(2000));
+  return TEST_THREAD_RET_ZERO;
+}
+
+static int test_waiter_concurrency_and_abort(void)
+{
+  rtc_fixture f;
+  os_rtc h = OS_RTC_INVALID;
+  waiter_race_ctx rctx;
+  abort_waiter_ctx actx;
+  test_thread_t th;
+  uint32_t i;
+
+  os_rtc_family_reset();
+  fixture_init(&f, "rtc0", false, true, true);
+  TEST_CHECK(os_rtc_register_device(&f.desc, &f.hw.base).code == OS_OK);
+  TEST_CHECK(os_rtc_open_device(&f.desc, &h).code == OS_OK);
+
+  /* Stress timeout vs concurrent wake on stack-allocated rtc_alarm_waiter */
+  memset(&rctx, 0, sizeof(rctx));
+  rctx.f = &f;
+  rctx.h = h;
+  TEST_CHECK(nxsem_init(&rctx.started, 0, 0) == 0);
+  TEST_CHECK(test_thread_start(&th, isr_storm_thread, &rctx));
+  (void)nxsem_wait_uninterruptible(&rctx.started);
+
+  for (i = 0u; i < 60u; i++)
+    {
+      os_rtc_alarm_event ev;
+      os_result r = os_rtc_wait_alarm(h, OS_RTC_EV_ALARM_0, &ev, OS_DEADLINE_MS(1));
+      if (r.code == OS_OK)
+        {
+          TEST_CHECK(ev.alarm_id == 0u);
+          rctx.ok_count++;
+        }
+      else if (r.code == OS_TIMEOUT)
+        {
+          rctx.to_count++;
+        }
+      else
+        {
+          rctx.err_count++;
+        }
+    }
+
+  rctx.stop = true;
+  TEST_CHECK(test_thread_join(th));
+  (void)nxsem_destroy(&rctx.started);
+  TEST_CHECK(rctx.err_count == 0u && rctx.ok_count > 0u);
+
+  /* Drain any final latched bit */
+  (void)os_rtc_wait_alarm(h, OS_RTC_EV_ALARM_0, NULL, OS_DEADLINE_IMMEDIATE);
+
+  /* os_rtc_abort wakes blocked wait_alarm with OS_CANCELLED */
+  memset(&actx, 0, sizeof(actx));
+  actx.h = h;
+  TEST_CHECK(nxsem_init(&actx.ready, 0, 0) == 0);
+  TEST_CHECK(test_thread_start(&th, abort_waiter_thread, &actx));
+  (void)nxsem_wait_uninterruptible(&actx.ready);
+  test_sleep_ms(15u);
+  TEST_CHECK(os_rtc_abort(h).code == OS_OK);
+  TEST_CHECK(test_thread_join(th));
+  (void)nxsem_destroy(&actx.ready);
+  TEST_CHECK(actx.res.code == OS_CANCELLED);
+
+  TEST_CHECK(os_rtc_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+  os_rtc_family_reset();
+  return 0;
+}
+
+/* =========================================================================
+ * Test 5: Post-Boot Wall-Clock Sync (Uninitialized Skip & Multi-Source)
+ * =========================================================================
+ */
+
+static int test_post_boot_wallclock(void)
+{
+  rtc_fixture f_uninit;
+  rtc_fixture f_valid1;
+  rtc_fixture f_valid2;
+  int64_t expected_sec = 0;
+
+  os_rtc_family_reset();
+  reset_wallclock_hook(0);
+
+  /* Case A: only uninitialized RTC with sync_wall_clock -> must skip */
+  fixture_init(&f_uninit, "rtc_uninit", true, false, true);
+  TEST_CHECK(os_rtc_register_device(&f_uninit.desc, &f_uninit.hw.base).code == OS_OK);
+  os_rtc_post_boot();
+  TEST_CHECK(g_wc_calls == 0u);
+
+  /* Case B: multiple sync_wall_clock devices -> deterministic first registered valid */
+  fixture_init(&f_valid1, "rtc_first", true, true, true);
+  f_valid1.hw.now = (os_rtc_time){ 2026u, 12u, 7u, 14u, 0u, 0u, 1u, 250000000u };
+  fixture_init(&f_valid2, "rtc_second", true, true, true);
+  f_valid2.hw.now = (os_rtc_time){ 2030u, 1u, 1u, 0u, 0u, 0u, 2u, 0u };
+
+  TEST_CHECK(os_rtc_register_device(&f_valid1.desc, &f_valid1.hw.base).code == OS_OK);
+  TEST_CHECK(os_rtc_register_device(&f_valid2.desc, &f_valid2.hw.base).code == OS_OK);
+
+  TEST_CHECK(os_rtc_time_to_unix(&f_valid1.hw.now, &expected_sec, NULL).code == OS_OK);
+  os_rtc_post_boot();
+  TEST_CHECK(g_wc_calls == 1u);
+  TEST_CHECK(g_wc_last_sec == expected_sec);
+  TEST_CHECK(g_wc_last_nsec == 250000000u);
+
+  os_rtc_family_reset();
+  os_rtc_host_set_clock_hook(NULL);
+  return 0;
+}
+
+int main(void)
+{
+  if (test_calendar_math() != 0)
+    {
+      return 1;
+    }
+
+  if (test_uninit_caps_and_bounds() != 0)
+    {
+      return 1;
+    }
+
+  if (test_alarm_gen_and_watchers() != 0)
+    {
+      return 1;
+    }
+
+  if (test_waiter_concurrency_and_abort() != 0)
+    {
+      return 1;
+    }
+
+  if (test_post_boot_wallclock() != 0)
+    {
+      return 1;
+    }
+
+  printf("test_rtc_family: ALL PASSED\n");
+  return 0;
+}

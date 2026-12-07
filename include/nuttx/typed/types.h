@@ -98,7 +98,10 @@ typedef enum os_family_kind
   OS_FAMILY_DISPLAY    = 17u,
   OS_FAMILY_GFX2D      = 18u,
   OS_FAMILY_JPEG       = 19u,
-  OS_FAMILY_INPUT      = 20u
+  OS_FAMILY_INPUT      = 20u,
+  OS_FAMILY_RTC        = 21u,
+  OS_FAMILY_WDT        = 22u,
+  OS_FAMILY_CRC        = 23u
 } os_family_kind;
 
 typedef struct os_result

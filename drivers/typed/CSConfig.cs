@@ -58,6 +58,12 @@ internal sealed class TypedMenu : Menu
 
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Input.InputMenu>();
 
+            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Rtc.RtcMenu>();
+
+            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Wdt.WdtMenu>();
+
+            this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Crc.CrcMenu>();
+
             this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Console.ConsoleMenu>();
         }
     }

@@ -1,0 +1,3 @@
+config OS_WDT
+	bool
+	default n

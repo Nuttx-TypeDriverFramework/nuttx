@@ -211,6 +211,15 @@ typed_add_host_test(
 )
 
 typed_add_host_test(
+  NAME typed_qspi_dual_geom
+  SOURCES test_qspi_dual_geom.c
+  NO_TIME_STUB
+)
+target_include_directories(typed_qspi_dual_geom PRIVATE
+  "${REPO_ROOT}/modules/ST/soc/stm32/h7/native/chip/typed"
+)
+
+typed_add_host_test(
   NAME typed_i2c_family
   SOURCES test_i2c_family.c
   LIBS typed_firmware_core
@@ -291,6 +300,27 @@ typed_add_host_test(
 typed_add_host_test(
   NAME typed_input_family
   SOURCES test_input_family.c
+  LIBS typed_firmware_core
+)
+
+typed_add_host_test(
+  NAME typed_crc_family
+  SOURCES test_crc_family.c
+  LIBS typed_firmware_core
+)
+
+typed_add_host_test(
+  NAME typed_wdt_family
+  SOURCES test_wdt_family.c
+  LIBS typed_firmware_core
+)
+target_include_directories(typed_wdt_family PRIVATE
+  "${REPO_ROOT}/modules/ST/soc/stm32/h7/native/include"
+)
+
+typed_add_host_test(
+  NAME typed_rtc_family
+  SOURCES test_rtc_family.c
   LIBS typed_firmware_core
 )
 

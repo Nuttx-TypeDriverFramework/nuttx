@@ -88,8 +88,8 @@ var h723 = STM32H723ZGT6.Chip;
         Check(mainFp == boardBFp, "board.dtb and ics-stm32h723zg-b.dtb must share exact firmware-fingerprint.");
 
         var devicesNode = mainDoc.RootElement.GetProperty("root").GetProperty("nodes").GetProperty("devices");
-        Check(devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() == 34u,
-            "V1.3 board must decode 34 devices (33 prior + gfx0).");
+        Check(devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() == 38u,
+            "V1.3 board must decode 38 devices (34 prior + crc0, iwdg0, wwdg0, rtc0).");
 
         // Verify ospi0 DTB encoding
         var ospiNode = devicesNode.GetProperty("nodes").GetProperty("ospi0");
