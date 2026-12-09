@@ -56,13 +56,10 @@ _Static_assert((sizeof(os_display_layer_state) % _Alignof(os_display_layer_hw)) 
 
 struct os_display_dev
 {
-  const os_device_desc       *dev;
   os_display_backend         *hw;
   os_display_family_config_t  config;
   os_display_info             info;
 
-  bool                        initialized;
-  bool                        registered;
   bool                        faulted;
   bool                        pending_active; /* True iff hardware shadow-reload transaction is in flight */
   bool                        queued_active;  /* True iff >= 1 layer has queued.op != NONE */
@@ -98,6 +95,8 @@ struct os_display_dev
   os_display_listener        *listener;
   uint32_t                    listener_mask;
 
+  /* Preserved across reset: atomic flag + sync locks */
+  bool                        initialized;
   _Alignas(uint64_t) uint64_t sync_storage[32];
 };
 

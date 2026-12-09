@@ -156,7 +156,8 @@ _Static_assert(offsetof(os_dac_state, calibrated_mask) == 36u &&
                "os_dac_state must have zero implicit padding");
 
 /* Exclusive session lifecycle:
- * - open* / close: thread-only (OS_INVALID_CONTEXT from ISR before touching *out).
+ * - open* / close: thread-only (open* zeroes *out to OS_DAC_INVALID on entry
+ *   before checking OS_INVALID_CONTEXT from ISR/IRQ-disabled context).
  * - abort / get_info / get_state: ISR-safe (get_info/get_state zero *out on entry).
  */
 os_result os_dac_open(const os_dac_alias *alias, os_dac *out);

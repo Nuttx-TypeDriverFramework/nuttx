@@ -26,4 +26,17 @@ config OS_BLOCK_AUTOMOUNT_PRIORITY
 	help
 	  Scheduling priority for the block auto-mount kernel worker thread.
 
+config OS_BLOCK_AUTOMOUNT_MOUNT_PREFIX
+	string "Default mount point path prefix"
+	default "/mnt/sd"
+	help
+	  Default mount point prefix used by os_block_automount_boot()
+	  (numeric suffix appended when multiple removable devices are present).
+
+config OS_BLOCK_AUTOMOUNT_FSTYPE
+	string "Default filesystem type"
+	default "vfat"
+	help
+	  Default filesystem type passed to mount() by os_block_automount_boot().
+
 endif # OS_BLOCK_AUTOMOUNT

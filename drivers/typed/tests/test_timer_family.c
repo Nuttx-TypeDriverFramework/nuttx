@@ -2,6 +2,8 @@
 
 #include <drivers/typed/core/internal.h>
 #include <drivers/typed/tests/host_runtime.h>
+#include <errno.h>
+#include <host_fault_inject.h>
 #include <nuttx/irq.h>
 #include <nuttx/semaphore.h>
 #include <nuttx/spinlock.h>
@@ -20,12 +22,20 @@
 #  include <pthread.h>
 #endif
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef ECANCELED
+#  define ECANCELED 105
+#endif
+#ifndef ENOMEM
+#  define ENOMEM 12
+#endif
 
 extern bool g_host_in_isr;
 
@@ -60,6 +70,10 @@ typedef struct mock_timer_hw
   bool             fail_next_start;
   bool             fail_next_stop;
   bool             fail_next_open;
+  bool             hold_in_start;
+  atomic_bool      in_start;
+  atomic_bool      release_start;
+  bool             domain0_next_open;
   /* 3-checkpoint modular 16-bit encoder simulation */
   int64_t          enc_raw_pos;
   int64_t          enc_zero_offset;
@@ -125,9 +139,11 @@ static os_result mock_open(os_timer_backend *b)
   hw->open_calls++;
   if (hw->fail_next_open)
     {
+      uint8_t dom = hw->domain0_next_open ? 0u : OS_DOMAIN_TIMER;
       hw->fail_next_open = false;
+      hw->domain0_next_open = false;
       spin_unlock_irqrestore(&hw->lock, flags);
-      return (os_result){ OS_IO_ERROR, OS_DOMAIN_TIMER, 0u,
+      return (os_result){ OS_IO_ERROR, dom, 0u,
                           (uint32_t)OS_TIMER_ERR_HW_FAULT };
     }
 
@@ -155,9 +171,11 @@ static os_result mock_start(os_timer_backend *b,
 {
   mock_timer_hw *hw = OS_CONTAINER_OF(b, mock_timer_hw, base);
   bool fire_now;
+  bool hold_now;
   irqstate_t flags = spin_lock_irqsave(&hw->lock);
 
   hw->start_calls++;
+  hold_now = hw->hold_in_start;
   if (hw->fail_next_start)
     {
       hw->fail_next_start = false;
@@ -165,6 +183,18 @@ static os_result mock_start(os_timer_backend *b,
       return (os_result){ OS_INVALID_ARGUMENT, OS_DOMAIN_TIMER, 0u,
                           (uint32_t)OS_TIMER_ERR_PERIOD_RANGE };
     }
+  spin_unlock_irqrestore(&hw->lock, flags);
+
+  if (hold_now)
+    {
+      atomic_store(&hw->in_start, true);
+      while (!atomic_load(&hw->release_start))
+        {
+          os_typed_sleep_us(1000u);
+        }
+    }
+
+  flags = spin_lock_irqsave(&hw->lock);
 
   hw->hw_running = true;
   hw->period_ns = period_ns;
@@ -1172,6 +1202,775 @@ static int test_listener_and_close_rollback(void)
   return 0;
 }
 
+/* =========================================================================
+ * Wave 3C Helpers & Regressions ([T-W3-TMR-1], [T-W3-TMR-2])
+ * =========================================================================
+ */
+
+#ifdef _WIN32
+typedef HANDLE tmr_thread_t;
+typedef DWORD tmr_thread_ret_t;
+#  define TMR_THREAD_CALL WINAPI
+#  define TMR_THREAD_RET0 0u
+
+static bool tmr_thread_spawn(tmr_thread_t *t,
+                             LPTHREAD_START_ROUTINE fn,
+                             void *arg)
+{
+  *t = CreateThread(NULL, 0u, fn, arg, 0u, NULL);
+  return *t != NULL;
+}
+
+static bool tmr_thread_join(tmr_thread_t t)
+{
+  DWORD r = WaitForSingleObject(t, 5000u);
+  CloseHandle(t);
+  return r == WAIT_OBJECT_0;
+}
+
+static void tmr_sleep_ms(uint32_t ms)
+{
+  Sleep(ms);
+}
+#else
+typedef pthread_t tmr_thread_t;
+typedef void *tmr_thread_ret_t;
+#  define TMR_THREAD_CALL
+#  define TMR_THREAD_RET0 NULL
+
+static bool tmr_thread_spawn(tmr_thread_t *t, void *(*fn)(void *), void *arg)
+{
+  return pthread_create(t, NULL, fn, arg) == 0;
+}
+
+static bool tmr_thread_join(tmr_thread_t t)
+{
+  return pthread_join(t, NULL) == 0;
+}
+
+static void tmr_sleep_ms(uint32_t ms)
+{
+  os_typed_sleep_us(ms * 1000u);
+}
+#endif
+
+static bool tmr_wait_true(const atomic_bool *flag, uint32_t timeout_ms)
+{
+  uint32_t i;
+
+  for (i = 0u; i < timeout_ms; i++)
+    {
+      if (atomic_load(flag))
+        {
+          return true;
+        }
+      tmr_sleep_ms(1u);
+    }
+  return atomic_load(flag);
+}
+
+typedef struct tmr_start_ctx
+{
+  os_timer  handle;
+  os_result res;
+} tmr_start_ctx;
+
+static tmr_thread_ret_t TMR_THREAD_CALL tmr_start_worker(void *arg)
+{
+  tmr_start_ctx *ctx = (tmr_start_ctx *)arg;
+  ctx->res = os_timer_start(ctx->handle);
+  return TMR_THREAD_RET0;
+}
+
+typedef struct tmr_reset_ctx
+{
+  atomic_bool started;
+  atomic_bool done;
+  uint32_t    inject_ecanceled;
+  uint32_t    worker_hits;
+} tmr_reset_ctx;
+
+static tmr_thread_ret_t TMR_THREAD_CALL tmr_reset_worker(void *arg)
+{
+  tmr_reset_ctx *ctx = (tmr_reset_ctx *)arg;
+
+  host_fault_inject_reset();
+  if (ctx->inject_ecanceled > 0u)
+    {
+      host_fault_inject_sem_wait_err(-ECANCELED, ctx->inject_ecanceled);
+    }
+  atomic_store(&ctx->started, true);
+  os_timer_family_reset();
+  ctx->worker_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  atomic_store(&ctx->done, true);
+  return TMR_THREAD_RET0;
+}
+
+typedef struct tmr_set_lst_ctx
+{
+  os_timer           handle;
+  os_timer_listener *listener;
+  uint32_t           mask;
+  atomic_bool        started;
+  atomic_bool        done;
+  os_result          res;
+} tmr_set_lst_ctx;
+
+static tmr_thread_ret_t TMR_THREAD_CALL tmr_set_lst_worker(void *arg)
+{
+  tmr_set_lst_ctx *ctx = (tmr_set_lst_ctx *)arg;
+
+  atomic_store(&ctx->started, true);
+  ctx->res = os_timer_set_listener(ctx->handle, ctx->listener, ctx->mask);
+  atomic_store(&ctx->done, true);
+  return TMR_THREAD_RET0;
+}
+
+typedef struct tmr_close_ctx
+{
+  os_timer    handle;
+  os_deadline deadline;
+  uint32_t    inject_wait_cnt;
+  uint32_t    worker_hits;
+  atomic_bool started;
+  atomic_bool done;
+  os_result   res;
+} tmr_close_ctx;
+
+static tmr_thread_ret_t TMR_THREAD_CALL tmr_close_worker(void *arg)
+{
+  tmr_close_ctx *ctx = (tmr_close_ctx *)arg;
+
+  host_fault_inject_reset();
+  if (ctx->inject_wait_cnt > 0u)
+    {
+      host_fault_inject_sem_wait_err(-ECANCELED, ctx->inject_wait_cnt);
+    }
+  atomic_store(&ctx->started, true);
+  ctx->res = os_timer_close(ctx->handle, ctx->deadline);
+  ctx->worker_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  atomic_store(&ctx->done, true);
+  return TMR_THREAD_RET0;
+}
+
+typedef struct tmr_fault_wait_ctx
+{
+  os_timer    handle;
+  os_deadline deadline;
+  int         sem_init_err;
+  int         sem_wait_err;
+  uint32_t    worker_init_hits;
+  uint32_t    worker_wait_hits;
+  atomic_bool started;
+  os_result   res;
+} tmr_fault_wait_ctx;
+
+static tmr_thread_ret_t TMR_THREAD_CALL tmr_fault_wait_worker(void *arg)
+{
+  tmr_fault_wait_ctx *ctx = (tmr_fault_wait_ctx *)arg;
+  os_timer_event ev;
+
+  memset(&ev, 0, sizeof(ev));
+  host_fault_inject_reset();
+  if (ctx->sem_init_err != 0)
+    {
+      host_fault_inject_sem_init_err(ctx->sem_init_err, 1u);
+    }
+  if (ctx->sem_wait_err != 0)
+    {
+      host_fault_inject_sem_wait_err(ctx->sem_wait_err, 1u);
+    }
+  atomic_store(&ctx->started, true);
+  ctx->res = os_timer_wait(ctx->handle, &ev, ctx->deadline);
+  ctx->worker_init_hits = host_fault_inject_sem_init_hits();
+  ctx->worker_wait_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  return TMR_THREAD_RET0;
+}
+
+/* [T-W3-TMR-1]: set_listener returns consistent OS_UNAVAILABLE during
+ * family_reset Pass 1 (both attach & detach via os_typed_reg_set_listener)
+ * and OS_UNAVAILABLE (reset) vs OS_CANCELLED (close) post-drain, and
+ * set_listener is never blocked by ctrl_lock.
+ */
+static int test_w3_tmr1_reset_cancel_and_listener_semantics(void)
+{
+  os_device_desc desc;
+  os_timer_dev storage;
+  os_timer_family_config_t fcfg;
+  mock_timer_hw hw;
+  os_timer t = OS_TIMER_INVALID;
+  os_timer_listener lst_aux;
+  os_result res;
+
+  lst_aux.on_event = dummy_on_event;
+
+  /* Part A: set_listener must NOT block on ctrl_lock held by slow start() */
+  os_timer_family_reset();
+  init_counter_dev(&desc, &storage, &fcfg, &hw, "tim_t1a", true);
+  hw.fail_next_open = true;
+  hw.domain0_next_open = true;
+  TEST_CHECK(os_timer_register_device(&desc, &hw.base).code == OS_OK);
+  res = os_timer_open_device(&desc, &t);
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_TIMER);
+
+  TEST_CHECK(os_timer_open_device(&desc, &t).code == OS_OK);
+  hw.hold_in_start = true;
+  atomic_store(&hw.in_start, false);
+  atomic_store(&hw.release_start, false);
+
+  {
+    tmr_start_ctx sctx;
+    tmr_thread_t th;
+
+    sctx.handle = t;
+    sctx.res = OS_RESULT_OK;
+    TEST_CHECK(tmr_thread_spawn(&th, tmr_start_worker, &sctx));
+    TEST_CHECK(tmr_wait_true(&hw.in_start, 1000u));
+
+    /* ctrl_lock is held inside mock_start(); set_listener must return immediately */
+    TEST_CHECK(os_timer_set_listener(t, &lst_aux, OS_TIMER_EV_EXPIRE).code == OS_OK);
+    TEST_CHECK(os_timer_set_listener(t, NULL, 0u).code == OS_OK);
+
+    atomic_store(&hw.release_start, true);
+    TEST_CHECK(tmr_thread_join(th));
+    TEST_CHECK(sctx.res.code == OS_OK);
+  }
+  TEST_CHECK(os_timer_close(t, OS_DEADLINE_MS(500)).code == OS_OK);
+  os_timer_family_reset();
+
+  /* Part B: family_reset Pass 1 keeps reg visible -> set_listener(non-NULL)
+   * classifies resetting session as OS_UNAVAILABLE (matching detach);
+   * set_listener(NULL) drains in-flight callback and returns OS_UNAVAILABLE.
+   */
+  {
+    blocking_listener_ctx lctx;
+    tmr_reset_ctx rctx;
+    tmr_set_lst_ctx det;
+    tmr_thread_t t_isr;
+    tmr_thread_t t_rst;
+    tmr_thread_t t_det;
+
+    init_counter_dev(&desc, &storage, &fcfg, &hw, "tim_t1b", true);
+    TEST_CHECK(os_timer_register_device(&desc, &hw.base).code == OS_OK);
+    TEST_CHECK(os_timer_open_device(&desc, &t).code == OS_OK);
+    TEST_CHECK(os_timer_start(t).code == OS_OK);
+
+    memset(&lctx, 0, sizeof(lctx));
+    lctx.base.on_event = blocking_on_event;
+    lctx.should_block = true;
+    TEST_CHECK(nxsem_init(&lctx.entered, 0, 0) == 0);
+    TEST_CHECK(nxsem_init(&lctx.release, 0, 0) == 0);
+    TEST_CHECK(os_timer_set_listener(t, &lctx.base, OS_TIMER_EV_EXPIRE).code == OS_OK);
+
+    TEST_CHECK(tmr_thread_spawn(&t_isr, single_isr_thread, &hw));
+    TEST_CHECK(nxsem_wait_uninterruptible(&lctx.entered) == 0);
+
+    memset(&rctx, 0, sizeof(rctx));
+    TEST_CHECK(tmr_thread_spawn(&t_rst, tmr_reset_worker, &rctx));
+    TEST_CHECK(tmr_wait_true(&rctx.started, 1000u));
+    tmr_sleep_ms(15u);
+    TEST_CHECK(!atomic_load(&rctx.done));
+
+    /* Unified os_typed_reg_set_listener contract: reset Pass 1 -> OS_UNAVAILABLE */
+    res = os_timer_set_listener(t, &lst_aux, OS_TIMER_EV_EXPIRE);
+    TEST_CHECK(res.code == OS_UNAVAILABLE && res.domain == OS_DOMAIN_TIMER);
+
+    /* Concurrent detach must block until callback exits, then return OS_UNAVAILABLE */
+    memset(&det, 0, sizeof(det));
+    det.handle = t;
+    det.listener = NULL;
+    det.mask = 0u;
+    TEST_CHECK(tmr_thread_spawn(&t_det, tmr_set_lst_worker, &det));
+    TEST_CHECK(tmr_wait_true(&det.started, 1000u));
+    tmr_sleep_ms(10u);
+    TEST_CHECK(!atomic_load(&det.done));
+
+    TEST_CHECK(nxsem_post(&lctx.release) == 0);
+    TEST_CHECK(tmr_thread_join(t_isr));
+    TEST_CHECK(tmr_thread_join(t_det));
+    TEST_CHECK(tmr_thread_join(t_rst));
+    TEST_CHECK(det.res.code == OS_UNAVAILABLE);
+
+    (void)nxsem_destroy(&lctx.entered);
+    (void)nxsem_destroy(&lctx.release);
+  }
+
+  /* Part C: [W3-TMR-P3-2] post-drain error code in set_listener returns
+   * OS_UNAVAILABLE on family_reset and OS_CANCELLED on close.
+   */
+  {
+    int mode;
+
+    for (mode = 0; mode < 2; mode++)
+      {
+        blocking_listener_ctx lctx;
+        tmr_set_lst_ctx upd;
+        tmr_reset_ctx rctx;
+        tmr_close_ctx cctx;
+        tmr_thread_t t_isr;
+        tmr_thread_t t_upd;
+        tmr_thread_t t_td;
+
+        init_counter_dev(&desc, &storage, &fcfg, &hw, "tim_t1c", true);
+        TEST_CHECK(os_timer_register_device(&desc, &hw.base).code == OS_OK);
+        TEST_CHECK(os_timer_open_device(&desc, &t).code == OS_OK);
+        TEST_CHECK(os_timer_start(t).code == OS_OK);
+
+        memset(&lctx, 0, sizeof(lctx));
+        lctx.base.on_event = blocking_on_event;
+        lctx.should_block = true;
+        TEST_CHECK(nxsem_init(&lctx.entered, 0, 0) == 0);
+        TEST_CHECK(nxsem_init(&lctx.release, 0, 0) == 0);
+        TEST_CHECK(os_timer_set_listener(t, &lctx.base, OS_TIMER_EV_EXPIRE).code == OS_OK);
+
+        TEST_CHECK(tmr_thread_spawn(&t_isr, single_isr_thread, &hw));
+        TEST_CHECK(nxsem_wait_uninterruptible(&lctx.entered) == 0);
+
+        /* Enter set_listener first so it blocks inside drain_locked */
+        memset(&upd, 0, sizeof(upd));
+        upd.handle = t;
+        upd.listener = &lst_aux;
+        upd.mask = OS_TIMER_EV_EXPIRE;
+        TEST_CHECK(tmr_thread_spawn(&t_upd, tmr_set_lst_worker, &upd));
+        TEST_CHECK(tmr_wait_true(&upd.started, 1000u));
+        tmr_sleep_ms(15u);
+        TEST_CHECK(!atomic_load(&upd.done));
+
+        if (mode == 0)
+          {
+            memset(&rctx, 0, sizeof(rctx));
+            TEST_CHECK(tmr_thread_spawn(&t_td, tmr_reset_worker, &rctx));
+            TEST_CHECK(tmr_wait_true(&rctx.started, 1000u));
+          }
+        else
+          {
+            memset(&cctx, 0, sizeof(cctx));
+            cctx.handle = t;
+            cctx.deadline = OS_DEADLINE_MS(2000);
+            TEST_CHECK(tmr_thread_spawn(&t_td, tmr_close_worker, &cctx));
+            TEST_CHECK(tmr_wait_true(&cctx.started, 1000u));
+          }
+        tmr_sleep_ms(15u);
+
+        TEST_CHECK(nxsem_post(&lctx.release) == 0);
+        TEST_CHECK(tmr_thread_join(t_isr));
+        TEST_CHECK(tmr_thread_join(t_upd));
+        TEST_CHECK(tmr_thread_join(t_td));
+
+        if (mode == 0)
+          {
+            TEST_CHECK(upd.res.code == OS_UNAVAILABLE);
+          }
+        else
+          {
+            TEST_CHECK(upd.res.code == OS_CANCELLED);
+            TEST_CHECK(cctx.res.code == OS_OK);
+            os_timer_family_reset();
+          }
+
+        (void)nxsem_destroy(&lctx.entered);
+        (void)nxsem_destroy(&lctx.release);
+      }
+  }
+
+  return 0;
+}
+
+typedef struct tmr_open_close_ctx
+{
+  const os_device_desc *desc;
+  os_timer              handle;
+  bool                  do_open;
+  atomic_bool           started;
+  os_result             res;
+} tmr_open_close_ctx;
+
+static tmr_thread_ret_t TMR_THREAD_CALL tmr_open_close_worker(void *arg)
+{
+  tmr_open_close_ctx *ctx = (tmr_open_close_ctx *)arg;
+
+  atomic_store(&ctx->started, true);
+  if (ctx->do_open)
+    {
+      os_timer h2 = OS_TIMER_INVALID;
+      ctx->res = os_timer_open_device(ctx->desc, &h2);
+      if (ctx->res.code == OS_OK)
+        {
+          (void)os_timer_close(h2, OS_DEADLINE_MS(100));
+        }
+    }
+  else
+    {
+      ctx->res = os_timer_close(ctx->handle, OS_DEADLINE_MS(50));
+    }
+  return TMR_THREAD_RET0;
+}
+
+/* [T-W3-TMR-2]: Concurrent open/close/wait/reset drain without lifecycle_inflight,
+ * close rollback under worker-thread TLS -ECANCELED, and wait -ENOMEM fault inject.
+ */
+static int test_w3_tmr2_concurrent_lifecycle_and_fault_inject(void)
+{
+  os_device_desc desc;
+  os_timer_dev storage;
+  os_timer_family_config_t fcfg;
+  mock_timer_hw hw;
+  os_timer t = OS_TIMER_INVALID;
+  os_timer_event ev;
+  os_timer_state st;
+  uint32_t round;
+  uint32_t total_wait_hits = 0u;
+
+  /* Part A: Worker-thread TLS sem_init_err(-ENOMEM) & sem_wait_err(-ECANCELED) */
+  os_timer_family_reset();
+  init_counter_dev(&desc, &storage, &fcfg, &hw, "tim_t2a", true);
+  TEST_CHECK(os_timer_register_device(&desc, &hw.base).code == OS_OK);
+  TEST_CHECK(os_timer_open_device(&desc, &t).code == OS_OK);
+  TEST_CHECK(os_timer_start(t).code == OS_OK);
+
+  {
+    tmr_fault_wait_ctx fw;
+    tmr_thread_t th;
+
+    memset(&fw, 0, sizeof(fw));
+    fw.handle = t;
+    fw.deadline = OS_DEADLINE_MS(500);
+    fw.sem_init_err = -ENOMEM;
+    TEST_CHECK(tmr_thread_spawn(&th, tmr_fault_wait_worker, &fw));
+    TEST_CHECK(tmr_thread_join(th));
+    TEST_CHECK(fw.worker_init_hits > 0u);
+    TEST_CHECK(fw.res.code == OS_NO_MEMORY);
+
+    memset(&fw, 0, sizeof(fw));
+    fw.handle = t;
+    fw.deadline = OS_DEADLINE_MS(500);
+    fw.sem_wait_err = -ECANCELED;
+    TEST_CHECK(tmr_thread_spawn(&th, tmr_fault_wait_worker, &fw));
+    TEST_CHECK(tmr_thread_join(th));
+    TEST_CHECK(fw.worker_wait_hits > 0u);
+    TEST_CHECK(fw.res.code == OS_IO_ERROR);
+
+    /* Session stays healthy and delivers subsequent events */
+    os_timer_hw_notify_expire(&hw.base, false);
+    TEST_CHECK(os_timer_wait(t, &ev, OS_DEADLINE_IMMEDIATE).code == OS_OK);
+    TEST_CHECK(ev.value == 1u);
+  }
+
+  /* Part B: close() rollback under worker-thread TLS -ECANCELED, then reset */
+  {
+    blocking_listener_ctx lctx;
+    tmr_close_ctx cctx;
+    tmr_thread_t t_isr;
+    tmr_thread_t t_cl;
+
+    memset(&lctx, 0, sizeof(lctx));
+    lctx.base.on_event = blocking_on_event;
+    lctx.should_block = true;
+    TEST_CHECK(nxsem_init(&lctx.entered, 0, 0) == 0);
+    TEST_CHECK(nxsem_init(&lctx.release, 0, 0) == 0);
+    TEST_CHECK(os_timer_set_listener(t, &lctx.base, OS_TIMER_EV_EXPIRE).code == OS_OK);
+
+    TEST_CHECK(tmr_thread_spawn(&t_isr, single_isr_thread, &hw));
+    TEST_CHECK(nxsem_wait_uninterruptible(&lctx.entered) == 0);
+
+    memset(&cctx, 0, sizeof(cctx));
+    cctx.handle = t;
+    cctx.deadline = OS_DEADLINE_MS(500);
+    cctx.inject_wait_cnt = 1u;
+    TEST_CHECK(tmr_thread_spawn(&t_cl, tmr_close_worker, &cctx));
+    TEST_CHECK(tmr_thread_join(t_cl));
+    TEST_CHECK(cctx.worker_hits > 0u);
+    TEST_CHECK(cctx.res.code == OS_IO_ERROR);
+
+    lctx.should_block = false;
+    TEST_CHECK(nxsem_post(&lctx.release) == 0);
+    TEST_CHECK(tmr_thread_join(t_isr));
+
+    /* Rolled back to OPEN with listener preserved */
+    TEST_CHECK(os_timer_get_state(t, &st).code == OS_OK && st.listener_bound);
+    os_timer_family_reset();
+    TEST_CHECK(hw.open_calls == hw.close_calls);
+    TEST_CHECK(hw.base.owner == NULL);
+
+    (void)nxsem_destroy(&lctx.entered);
+    (void)nxsem_destroy(&lctx.release);
+  }
+
+  /* Part C: High-frequency concurrent open/close/wait/ISR/family_reset stress */
+  for (round = 0u; round < 24u; round++)
+    {
+      tmr_fault_wait_ctx wctx;
+      tmr_open_close_ctx octx;
+      tmr_open_close_ctx clctx;
+      tmr_reset_ctx rctx;
+      tmr_thread_t tw;
+      tmr_thread_t to;
+      tmr_thread_t tc;
+      tmr_thread_t tr;
+
+      init_counter_dev(&desc, &storage, &fcfg, &hw, "tim_t2c", true);
+      TEST_CHECK(os_timer_register_device(&desc, &hw.base).code == OS_OK);
+      TEST_CHECK(os_timer_open_device(&desc, &t).code == OS_OK);
+      TEST_CHECK(os_timer_start(t).code == OS_OK);
+
+      memset(&wctx, 0, sizeof(wctx));
+      wctx.handle = t;
+      wctx.deadline = OS_DEADLINE_MS(500);
+      wctx.sem_wait_err = ((round & 1u) == 0u) ? -ECANCELED : 0;
+
+      memset(&octx, 0, sizeof(octx));
+      octx.desc = &desc;
+      octx.do_open = true;
+
+      memset(&clctx, 0, sizeof(clctx));
+      clctx.handle = t;
+      clctx.do_open = false;
+
+      memset(&rctx, 0, sizeof(rctx));
+      rctx.inject_ecanceled = 1u;
+
+      TEST_CHECK(tmr_thread_spawn(&tw, tmr_fault_wait_worker, &wctx));
+      TEST_CHECK(tmr_wait_true(&wctx.started, 1000u));
+      tmr_sleep_ms(1u);
+      TEST_CHECK(tmr_thread_spawn(&to, tmr_open_close_worker, &octx));
+      TEST_CHECK(tmr_thread_spawn(&tc, tmr_open_close_worker, &clctx));
+      os_timer_hw_notify_expire(&hw.base, false);
+
+      TEST_CHECK(tmr_thread_spawn(&tr, tmr_reset_worker, &rctx));
+      TEST_CHECK(tmr_thread_join(tw));
+      TEST_CHECK(tmr_thread_join(to));
+      TEST_CHECK(tmr_thread_join(tc));
+      TEST_CHECK(tmr_thread_join(tr));
+
+      total_wait_hits += wctx.worker_wait_hits + rctx.worker_hits;
+      TEST_CHECK(hw.open_calls == hw.close_calls);
+      TEST_CHECK(hw.base.owner == NULL);
+      TEST_CHECK(!hw.hw_open && !hw.hw_running);
+    }
+
+  TEST_CHECK(total_wait_hits > 0u);
+  return 0;
+}
+
+typedef struct gb_tmr_reg_open_ctx
+{
+  const os_device_desc *desc;
+  os_timer_backend     *hw;
+  atomic_bool          *go;
+  atomic_bool          *reg_done;
+  os_result             reg_res;
+  os_result             open_res;
+  os_timer              handle;
+} gb_tmr_reg_open_ctx;
+
+static tmr_thread_ret_t TMR_THREAD_CALL gb_tmr_reg_worker(void *arg)
+{
+  gb_tmr_reg_open_ctx *ctx = (gb_tmr_reg_open_ctx *)arg;
+
+  while (!atomic_load(ctx->go))
+    {
+    }
+  ctx->reg_res = os_timer_register_device(ctx->desc, ctx->hw);
+  atomic_store(ctx->reg_done, true);
+  return TMR_THREAD_RET0;
+}
+
+static tmr_thread_ret_t TMR_THREAD_CALL gb_tmr_open_worker(void *arg)
+{
+  gb_tmr_reg_open_ctx *ctx = (gb_tmr_reg_open_ctx *)arg;
+  uint32_t tries;
+
+  while (!atomic_load(ctx->go))
+    {
+    }
+  ctx->handle = OS_TIMER_INVALID;
+  ctx->open_res = (os_result){ OS_UNAVAILABLE, OS_DOMAIN_TIMER, 0u, 0u };
+  for (tries = 0u; tries < UINT32_C(200000); tries++)
+    {
+      bool done_before = atomic_load(ctx->reg_done);
+      os_result r = os_timer_open_device(ctx->desc, &ctx->handle);
+      if (r.code == OS_OK || r.code != OS_UNAVAILABLE)
+        {
+          ctx->open_res = r;
+          break;
+        }
+      if (done_before)
+        {
+          break;
+        }
+#ifdef _WIN32
+      if ((tries & 0x3Fu) == 0x3Fu)
+        {
+          SwitchToThread();
+        }
+#endif
+    }
+  return TMR_THREAD_RET0;
+}
+
+/* [GB-P3-TMR-P2-1] & [GB-P3-TMR-P2-2]:
+ * - Concurrent dual-instance register + open_device never alias slot 1.
+ * - Re-entrant registration returns OS_BUSY; post-reset re-registration
+ *   without memset reuses session.lock via os_typed_session_reinit_locked.
+ * - os_timer_family_reset() invoked in ISR context is safely rejected.
+ */
+static int test_gb_tmr_publish_no_slot_alias_and_isr_reset(void)
+{
+  static os_timer_dev s1;
+  static os_timer_dev s2;
+  os_device_desc d1;
+  os_device_desc d2;
+  os_timer_family_config_t c1;
+  os_timer_family_config_t c2;
+  mock_timer_hw hw1;
+  mock_timer_hw hw2;
+  uint32_t round;
+  uint32_t concurrent_open_hits = 0u;
+
+  os_timer_family_reset();
+  init_counter_dev(&d1, &s1, &c1, &hw1, "tim_gb1", true);
+  init_counter_dev(&d2, &s2, &c2, &hw2, "tim_gb2", true);
+
+  for (round = 0u; round < 64u; round++)
+    {
+      atomic_bool go;
+      atomic_bool reg_done1;
+      atomic_bool reg_done2;
+      gb_tmr_reg_open_ctx w1;
+      gb_tmr_reg_open_ctx w2;
+      gb_tmr_reg_open_ctx o1;
+      gb_tmr_reg_open_ctx o2;
+      tmr_thread_t tr1;
+      tmr_thread_t tr2;
+      tmr_thread_t to1;
+      tmr_thread_t to2;
+      os_timer_info info1;
+      os_timer_info info2;
+      uint16_t slot1 = 0u;
+      uint16_t gen1 = 0u;
+      uint16_t slot2 = 0u;
+      uint16_t gen2 = 0u;
+
+      if ((round & 1u) == 0u)
+        {
+          init_counter_dev(&d1, &s1, &c1, &hw1, "tim_gb1", true);
+          init_counter_dev(&d2, &s2, &c2, &hw2, "tim_gb2", true);
+        }
+      else
+        {
+          /* Exercise post-reset re-register WITHOUT clearing s1/s2 storage */
+          os_timer_info saved1 = hw1.base.info;
+          os_timer_info saved2 = hw2.base.info;
+          memset(&hw1, 0, sizeof(hw1));
+          memset(&hw2, 0, sizeof(hw2));
+          spin_lock_init(&hw1.lock);
+          spin_lock_init(&hw2.lock);
+          hw1.base.ops = &g_full_ops;
+          hw2.base.ops = &g_full_ops;
+          hw1.base.info = saved1;
+          hw2.base.info = saved2;
+        }
+
+      hw1.base.info.timer_clk_hz = UINT32_C(1000000);
+      hw2.base.info.timer_clk_hz = UINT32_C(2000000);
+
+      atomic_store(&go, false);
+      atomic_store(&reg_done1, false);
+      atomic_store(&reg_done2, false);
+      memset(&w1, 0, sizeof(w1));
+      memset(&w2, 0, sizeof(w2));
+      memset(&o1, 0, sizeof(o1));
+      memset(&o2, 0, sizeof(o2));
+      w1.desc = &d1;
+      w1.hw = &hw1.base;
+      w1.go = &go;
+      w1.reg_done = &reg_done1;
+      w2.desc = &d2;
+      w2.hw = &hw2.base;
+      w2.go = &go;
+      w2.reg_done = &reg_done2;
+      o1.desc = &d1;
+      o1.go = &go;
+      o1.reg_done = &reg_done1;
+      o2.desc = &d2;
+      o2.go = &go;
+      o2.reg_done = &reg_done2;
+
+      TEST_CHECK(tmr_thread_spawn(&tr1, gb_tmr_reg_worker, &w1));
+      TEST_CHECK(tmr_thread_spawn(&tr2, gb_tmr_reg_worker, &w2));
+      TEST_CHECK(tmr_thread_spawn(&to1, gb_tmr_open_worker, &o1));
+      TEST_CHECK(tmr_thread_spawn(&to2, gb_tmr_open_worker, &o2));
+      atomic_store(&go, true);
+
+      TEST_CHECK(tmr_thread_join(tr1));
+      TEST_CHECK(tmr_thread_join(tr2));
+      TEST_CHECK(tmr_thread_join(to1));
+      TEST_CHECK(tmr_thread_join(to2));
+
+      TEST_CHECK(w1.reg_res.code == OS_OK);
+      TEST_CHECK(w2.reg_res.code == OS_OK);
+      TEST_CHECK(o1.open_res.code == OS_OK ||
+                 o1.open_res.code == OS_UNAVAILABLE);
+      TEST_CHECK(o2.open_res.code == OS_OK ||
+                 o2.open_res.code == OS_UNAVAILABLE);
+
+      if (o1.open_res.code == OS_OK)
+        {
+          concurrent_open_hits++;
+        }
+      else
+        {
+          TEST_CHECK(os_timer_open_device(&d1, &o1.handle).code == OS_OK);
+        }
+      if (o2.open_res.code == OS_OK)
+        {
+          concurrent_open_hits++;
+        }
+      else
+        {
+          TEST_CHECK(os_timer_open_device(&d2, &o2.handle).code == OS_OK);
+        }
+
+      TEST_CHECK(os_handle_unpack(o1.handle.v, &slot1, &gen1));
+      TEST_CHECK(os_handle_unpack(o2.handle.v, &slot2, &gen2));
+      TEST_CHECK(slot1 != 0u && slot2 != 0u && slot1 != slot2);
+      TEST_CHECK(o1.handle.v != o2.handle.v);
+
+      /* Verify each handle routes strictly to its own instance */
+      TEST_CHECK(os_timer_get_info(o1.handle, &info1).code == OS_OK);
+      TEST_CHECK(os_timer_get_info(o2.handle, &info2).code == OS_OK);
+      TEST_CHECK(info1.timer_clk_hz == UINT32_C(1000000));
+      TEST_CHECK(info2.timer_clk_hz == UINT32_C(2000000));
+
+      /* Re-entrant registration rejected with OS_BUSY (open & closed) */
+      TEST_CHECK(os_timer_register_device(&d1, &hw1.base).code == OS_BUSY);
+      TEST_CHECK(os_timer_close(o1.handle, OS_DEADLINE_MS(200)).code == OS_OK);
+      TEST_CHECK(os_timer_register_device(&d1, &hw1.base).code == OS_BUSY);
+
+      /* [GB-P3-TMR-P2-2]: ISR family_reset must be ignored as a no-op */
+      if (round == 0u)
+        {
+          os_timer_state st;
+          g_host_in_isr = true;
+          os_timer_family_reset();
+          g_host_in_isr = false;
+          TEST_CHECK(os_timer_get_state(o2.handle, &st).code == OS_OK);
+          TEST_CHECK(hw2.close_calls == 0u);
+          TEST_CHECK(hw2.base.owner == &s2);
+        }
+
+      TEST_CHECK(os_timer_close(o2.handle, OS_DEADLINE_MS(200)).code == OS_OK);
+      os_timer_family_reset();
+      TEST_CHECK(hw1.base.owner == NULL && hw2.base.owner == NULL);
+    }
+
+  TEST_CHECK(concurrent_open_hits > 0u);
+  return 0;
+}
+
 int main(void)
 {
   if (test_registration_validation() != 0 ||
@@ -1179,7 +1978,10 @@ int main(void)
       test_encoder_mode() != 0 ||
       test_capture_mode() != 0 ||
       test_mode_and_isr_gates() != 0 ||
-      test_listener_and_close_rollback() != 0)
+      test_listener_and_close_rollback() != 0 ||
+      test_w3_tmr1_reset_cancel_and_listener_semantics() != 0 ||
+      test_w3_tmr2_concurrent_lifecycle_and_fault_inject() != 0 ||
+      test_gb_tmr_publish_no_slot_alias_and_isr_reset() != 0)
     {
       return 1;
     }

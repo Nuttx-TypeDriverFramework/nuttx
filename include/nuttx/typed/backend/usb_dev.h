@@ -57,6 +57,12 @@ typedef struct os_usb_udc_backend_ops
 {
   os_result (*start)(os_usb_udc_backend *hw, uintptr_t setup_dma_addr);
   void      (*stop)(os_usb_udc_backend *hw);
+  /* Controller & endpoint hooks below (set_address through ep_abort):
+   * - Invoked by usb_dev.c while holding the controller IRQ-safe spinlock.
+   * - MUST be strictly non-blocking and MUST NOT synchronously re-enter
+   *   os_usb_udc_on_* upcalls (matching real hardware IRQ-masked semantics
+   *   where completion ISRs fire only after leaving the critical section).
+   */
   os_result (*set_address)(os_usb_udc_backend *hw, uint8_t addr);
   os_result (*ep0_arm_setup)(os_usb_udc_backend *hw, uintptr_t setup_dma_addr);
   os_result (*ep_open)(os_usb_udc_backend *hw,
@@ -66,12 +72,6 @@ typedef struct os_usb_udc_backend_ops
   void      (*ep_close)(os_usb_udc_backend *hw, uint8_t ep_addr);
   os_result (*ep_stall)(os_usb_udc_backend *hw, uint8_t ep_addr, bool stall);
   bool      (*ep_is_stalled)(os_usb_udc_backend *hw, uint8_t ep_addr);
-  /* Data-plane transfer & abort hooks:
-   * - Invoked by usb_dev.c while holding the controller IRQ-safe spinlock.
-   * - MUST be strictly non-blocking and MUST NOT synchronously re-enter
-   *   os_usb_udc_on_* upcalls (matching real hardware IRQ-masked semantics
-   *   where completion ISRs fire only after leaving the critical section).
-   */
   os_result (*ep_tx_irq)(os_usb_udc_backend *hw,
                          uint8_t ep_in,
                          const uint8_t *buf,
@@ -96,6 +96,12 @@ struct os_usb_udc_backend
   const os_usb_udc_backend_ops *ops;
 };
 
+/* Composite function callbacks (all MUST be non-reentrant with respect to
+ * os_usb_dev_{register,unregister}_function, connect, and disconnect; bind()
+ * runs in task context under lifecycle_lock, all other callbacks run either
+ * in UDC ISR context under bus_ref or, for on_reset(), in task teardown under
+ * lifecycle_lock after bus_ref drains to zero).
+ */
 typedef struct os_usb_function_ops
 {
   os_result (*bind)(os_usb_function *fn, os_usb_dev_port *parent);
@@ -146,7 +152,18 @@ void os_usb_net_family_reset(void);
 
 extern const os_console_transport_ops g_os_usb_serial_console_ops;
 
-/* Composite function attachment and kernel-managed endpoint transport */
+/* Composite function attachment and kernel-managed endpoint transport.
+ *
+ * Disconnect-First topology contract:
+ * - os_usb_dev_register_function() is task-context only (OS_INVALID_CONTEXT in
+ *   ISR) and requires the port to be STOPPED (otherwise OS_BUSY /
+ *   OS_UNAVAILABLE). fn->ops->bind() runs before inserting fn into the table.
+ * - os_usb_dev_unregister_function() is task-context only. If fn is registered
+ *   and the port is CONNECTED, it disconnects the whole port first, invokes
+ *   on_reset() on all attached os_usb_function instances (including fn), and
+ *   emits OS_USB_DEV_EV_DISCONNECTED. Unregistering an unknown fn returns
+ *   OS_NOT_FOUND without disrupting a live connection.
+ */
 
 os_usb_dev_port *os_usb_dev_port_from_device(const os_device_desc *dev);
 os_result os_usb_dev_register_function(os_usb_dev_port *port,
@@ -156,6 +173,10 @@ os_result os_usb_dev_unregister_function(os_usb_dev_port *port,
 os_usb_speed os_usb_dev_get_speed(const os_usb_dev_port *port);
 bool os_usb_dev_is_configured(const os_usb_dev_port *port);
 
+/* Non-EP0 endpoint transport API (ep_num MUST be in [1, max_endpoints - 1]).
+ * EP0 (0x00 / 0x80) is owned exclusively by the USB device core; passing
+ * ep_num == 0 returns OS_INVALID_ARGUMENT (or is a no-op for close/abort).
+ */
 os_result os_usb_dev_ep_open(os_usb_dev_port *port,
                              os_usb_function *owner,
                              uint8_t ep_addr,

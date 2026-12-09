@@ -34,41 +34,34 @@ typedef struct os_usb_bulk_family_config_t
 
 struct os_usb_bulk_port
 {
-  const os_device_desc        *dev;
   os_usb_dev_port             *parent;
   os_usb_function              fn;
   os_usb_bulk_family_config_t  config;
 
   uint16_t                     active_mps;
 
-  bool                         initialized;
-  bool                         registered;
-  bool                         resetting;
   bool                         configured;
 
   /* Packet-framed RX state (pre-armed for EV_RX_READY) */
-  bool                         rx_in_progress;
   bool                         rx_armed;
   bool                         rx_pkt_ready;
   uint32_t                     rx_pkt_len;
   uint64_t                     rx_bytes;
 
   /* Packet-framed TX state */
-  bool                         tx_in_progress;
   bool                         tx_ep_busy;
   bool                         tx_completed;
   bool                         tx_disconnected;
-  uint32_t                     tx_last_xferred;
   uint64_t                     tx_bytes;
 
-  /* Synchronization & waiter tracking */
+  /* Connection epoch */
   uint32_t                     conn_gen;
-  uint32_t                     rx_waiters;
-  uint32_t                     tx_waiters;
 
   os_usb_bulk_listener        *listener;
   uint32_t                     listener_mask;
 
+  /* Preserved across reset: atomic flag + sync locks */
+  bool                         initialized;
   _Alignas(uint64_t) uint64_t  sync_storage[24];
 };
 

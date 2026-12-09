@@ -26,40 +26,31 @@ _Static_assert((CONFIG_OS_GFX2D_BATCH_CHUNK >= 1u) &&
 extern "C" {
 #endif
 
-struct os_gfx2d_session;
-
 struct os_gfx2d_dev
 {
-  const os_device_desc    *dev;
-  os_gfx2d_backend        *hw;
-  os_gfx2d_family_config_t config;
-  os_gfx2d_info            info;
+  os_gfx2d_backend *hw;
+  os_gfx2d_info     info;
+  bool              faulted;
 
-  struct os_gfx2d_session *sessions_head;
-  uint16_t                 open_count;
-  bool                     initialized;
-  bool                     registered;
-  bool                     faulted;
+  /* Active ISR-chained chunk state (guarded by priv->msess.lock) */
+  uint32_t          chunk_index;
+  uint32_t          chunk_len;
+  uint32_t          chunk_completed;
+  bool              batch_active;
+  bool              batch_hw_running;
+  bool              batch_cancel_req;
+  os_result         batch_err;
 
-  /* Active ISR-chained chunk state (guarded by priv->lock) */
-  uint32_t                 chunk_index;
-  uint32_t                 chunk_len;
-  uint32_t                 chunk_completed;
-  bool                     batch_active;
-  bool                     batch_hw_running;
-  bool                     batch_cancel_req;
-  os_result                batch_err;
-
-  /* Cumulative runtime telemetry (guarded by priv->lock) */
-  uint64_t                 op_count;
-  uint64_t                 batch_count;
-  uint64_t                 pixel_count;
-  uint32_t                 error_count;
-  uint32_t                 abort_count;
-  uint32_t                 timeout_count;
+  /* Cumulative runtime telemetry (guarded by priv->msess.lock) */
+  uint64_t          op_count;
+  uint64_t          batch_count;
+  uint64_t          pixel_count;
+  uint32_t          error_count;
+  uint32_t          abort_count;
+  uint32_t          timeout_count;
 
   /* Device-owned resolved chunk window (zero stack/heap on hot path) */
-  os_gfx2d_hw_op           chunk_ops[CONFIG_OS_GFX2D_BATCH_CHUNK];
+  os_gfx2d_hw_op    chunk_ops[CONFIG_OS_GFX2D_BATCH_CHUNK];
 
   _Alignas(uint64_t) uint64_t sync_storage[24];
 };

@@ -16,7 +16,6 @@ extern "C" {
 
 struct os_gpio_dev
 {
-  const os_device_desc    *dev;
   os_gpio_backend         *hw;
   os_gpio_family_config_t  config;
   os_gpio_listener        *listener;
@@ -27,14 +26,11 @@ struct os_gpio_dev
   uint32_t                 edge_count;
   uint32_t                 event_seq;
   os_gpio_event            pending_wait_event;
-  uint64_t                 last_debounce_ns;
-  bool                     initialized;
-  bool                     registered;
   bool                     wait_busy;
   bool                     wait_event_ready;
   bool                     stable_phys_high;
   bool                     debounce_pending;
-  bool                     has_last_debounce;
+  bool                     initialized;
   _Alignas(uint64_t) uint64_t sync_storage[32];
 };
 

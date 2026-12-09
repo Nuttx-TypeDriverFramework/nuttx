@@ -22,6 +22,8 @@
 #include <nuttx/typed/surface.h>
 #include <nuttx/typed/types.h>
 
+#include <errno.h>
+#include <host_fault_inject.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -1526,7 +1528,8 @@ static int test_surface_coherency_both_modes(void)
   TEST_CHECK(os_jpeg_surface_alloc(h, &sp, OS_DMA_ALLOC_FAST, &surf).code == OS_OK);
 
   /* Case 1: MCU_YCBCR full-frame decode with H != empty -> WRITE_DISCARD
-   * (0 invalidates, _cpu_band_croppable == true).
+   * skips INVALIDATE(H), so _cpu_band_croppable must be forced to false
+   * (0 invalidates, _cpu_band_croppable == false).
    */
   TEST_CHECK(os_surface_prepare_hw_write(&surf, 0u, 32u, OS_DOMAIN_CORE).code == OS_OK);
   TEST_CHECK(os_surface_domain_get(&surf) == OS_SURFACE_DOMAIN_HW_DIRTY);
@@ -1537,7 +1540,7 @@ static int test_surface_coherency_both_modes(void)
   TEST_CHECK(os_jpeg_decode(h, jpg, jpg_len, &surf, NULL, OS_DEADLINE_INFINITE).code == OS_OK);
   TEST_CHECK(g_clog.inv_calls == 0u);
   TEST_CHECK(os_surface_domain_get(&surf) == OS_SURFACE_DOMAIN_CPU_DIRTY);
-  TEST_CHECK(surf._cpu_band_croppable == true);
+  TEST_CHECK(surf._cpu_band_croppable == false);
 
   /* Case 2: MCU_YCBCR full-frame decode with H == empty -> map_cpu_rect
    * (_cpu_band_croppable == false).
@@ -1872,6 +1875,443 @@ static int test_concurrency_cancel_close_and_fault_recovery(void)
   return 0;
 }
 
+/* =========================================================================
+ * Test 6: [T-W2-JPG-1] Multi-Session FIFO Gate, TLS Fault Injection,
+ *         Single cancel_flag Rising Edge & family_reset Drain
+ * =========================================================================
+ */
+
+typedef struct jpg_fi_encode_arg
+{
+  os_jpeg     h;
+  os_surface *src;
+  uint8_t    *dst;
+  size_t      dst_cap;
+  size_t      out_len;
+  os_deadline deadline;
+  int         sem_init_err;
+  uint32_t    sem_init_cnt;
+  int         sem_wait_err;
+  uint32_t    sem_wait_cnt;
+  uint32_t    worker_init_hits;
+  uint32_t    worker_wait_hits;
+  os_result   res;
+} jpg_fi_encode_arg;
+
+static test_thread_ret_t TEST_THREAD_CALL jpg_fi_encode_worker(void *arg)
+{
+  jpg_fi_encode_arg *a = (jpg_fi_encode_arg *)arg;
+
+  host_fault_inject_reset();
+  if (a->sem_init_cnt > 0u)
+    {
+      host_fault_inject_sem_init_err(a->sem_init_err, a->sem_init_cnt);
+    }
+  if (a->sem_wait_cnt > 0u)
+    {
+      host_fault_inject_sem_wait_err(a->sem_wait_err, a->sem_wait_cnt);
+    }
+
+  a->res = os_jpeg_encode(a->h, a->src, a->dst, a->dst_cap,
+                          &a->out_len, NULL, a->deadline);
+  a->worker_init_hits = host_fault_inject_sem_init_hits();
+  a->worker_wait_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  return TEST_THREAD_RET_ZERO;
+}
+
+typedef struct jpg_fi_close_arg
+{
+  os_jpeg     h;
+  os_deadline deadline;
+  uint32_t    sem_wait_cnt;
+  uint32_t    worker_hits;
+  os_result   res;
+} jpg_fi_close_arg;
+
+static test_thread_ret_t TEST_THREAD_CALL jpg_fi_close_worker(void *arg)
+{
+  jpg_fi_close_arg *a = (jpg_fi_close_arg *)arg;
+
+  host_fault_inject_reset();
+  host_fault_inject_sem_wait_err(-ECANCELED, a->sem_wait_cnt);
+  a->res = os_jpeg_close(a->h, a->deadline);
+  a->worker_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  return TEST_THREAD_RET_ZERO;
+}
+
+static test_thread_ret_t TEST_THREAD_CALL jpg_delayed_release_worker(void *arg)
+{
+  mock_jpeg_backend *m = (mock_jpeg_backend *)arg;
+
+  test_sleep_ms(25u);
+  m->ignore_cancel_until_release = false;
+  (void)nxsem_post(&m->gate_sem);
+  return TEST_THREAD_RET_ZERO;
+}
+
+static int test_w2_jpg_1_fifo_gate_cancel_and_reset(void)
+{
+  uint8_t jpg[512];
+  uint8_t enc_out[1024];
+  size_t jpg_len;
+  os_jpeg h1 = OS_JPEG_INVALID;
+  os_jpeg h2 = OS_JPEG_INVALID;
+  os_jpeg h3 = OS_JPEG_INVALID;
+  os_surface s1;
+  os_surface s2;
+  os_surface_spec sp = { 16u, 16u, OS_PIXEL_FMT_RGB565 };
+  os_jpeg_state st;
+  decode_thread_arg a1;
+  jpg_fi_encode_arg e2;
+  jpg_fi_encode_arg e3;
+  jpg_fi_close_arg c1;
+  test_thread_t t1;
+  test_thread_t t2;
+  test_thread_t t3;
+  test_thread_t tc;
+  test_thread_t trel;
+  uint32_t reset_hits;
+
+  TEST_CHECK(setup_topology() == 0);
+  init_mock_device(OS_JPEG_BACKEND_MCU_YCBCR, FULL_MCU_CAPS, 4096u, 4096u);
+  TEST_CHECK(nxsem_init(&g_mock.entered_sem, 0, 0) == 0);
+  TEST_CHECK(nxsem_init(&g_mock.gate_sem, 0, 0) == 0);
+  g_mock.sems_init = true;
+
+  TEST_CHECK(os_jpeg_register_device(&g_dev_desc, &g_mock.base).code == OS_OK);
+  TEST_CHECK(os_jpeg_open_device(&g_dev_desc, &h1).code == OS_OK);
+  TEST_CHECK(os_jpeg_open_device(&g_dev_desc, &h2).code == OS_OK);
+  TEST_CHECK(os_jpeg_open_device(&g_dev_desc, &h3).code == OS_OK);
+  TEST_CHECK(os_jpeg_surface_alloc(h1, &sp, OS_DMA_ALLOC_FAST, &s1).code == OS_OK);
+  TEST_CHECK(os_jpeg_surface_alloc(h2, &sp, OS_DMA_ALLOC_FAST, &s2).code == OS_OK);
+
+  jpg_len = build_test_jpeg(jpg, sizeof(jpg), 16u, 16u, OS_JPEG_CHROMA_420,
+                            0xC0u, true, false, true, false, true, 0u,
+                            NULL, 0u, NULL);
+
+  g_mock.block_in_decode = true;
+  g_mock.ignore_cancel_until_release = true;
+  memset(&a1, 0, sizeof(a1));
+  a1.h = h1;
+  a1.jpg = jpg;
+  a1.jpg_len = jpg_len;
+  a1.dst = &s1;
+  a1.deadline = OS_DEADLINE_INFINITE;
+  TEST_CHECK(test_thread_start(&t1, decode_worker, &a1));
+  TEST_CHECK(nxsem_wait(&g_mock.entered_sem) == 0);
+
+  /* [W2-JPG-P3-1] sem_init failure in real worker thread executes outside lock */
+  memset(&e2, 0, sizeof(e2));
+  e2.h = h2;
+  e2.src = &s2;
+  e2.dst = enc_out;
+  e2.dst_cap = sizeof(enc_out);
+  e2.deadline = OS_DEADLINE_MS(2000);
+  e2.sem_init_err = -ENOMEM;
+  e2.sem_init_cnt = 1u;
+  TEST_CHECK(test_thread_start(&t2, jpg_fi_encode_worker, &e2));
+  TEST_CHECK(test_thread_join(t2));
+  TEST_CHECK(e2.worker_init_hits > 0u && e2.res.code == OS_NO_MEMORY);
+  TEST_CHECK(os_jpeg_get_state(h1, &st).code == OS_OK && st.busy);
+
+  /* Contended FIFO gate wait under worker TLS -ECANCELED */
+  memset(&e3, 0, sizeof(e3));
+  e3.h = h3;
+  e3.src = &s2;
+  e3.dst = enc_out;
+  e3.dst_cap = sizeof(enc_out);
+  e3.deadline = OS_DEADLINE_MS(2000);
+  e3.sem_wait_err = -ECANCELED;
+  e3.sem_wait_cnt = 1u;
+  TEST_CHECK(test_thread_start(&t3, jpg_fi_encode_worker, &e3));
+  TEST_CHECK(test_thread_join(t3));
+  TEST_CHECK(e3.worker_wait_hits > 0u && e3.res.code == OS_IO_ERROR);
+
+  /* Single atomic cancel_flag rising-edge: second abort does not re-signal HW */
+  g_mock.signal_abort_calls = 0u;
+  TEST_CHECK(os_jpeg_abort(h1).code == OS_OK);
+  TEST_CHECK(os_jpeg_backend_is_cancelled(&g_mock.base));
+  TEST_CHECK(os_jpeg_abort(h1).code == OS_OK);
+  TEST_CHECK(g_mock.signal_abort_calls == 1u);
+
+  /* [W2-JPG-P2-1] close() waiter under worker TLS -ECANCELED + family_reset drain */
+  memset(&c1, 0, sizeof(c1));
+  c1.h = h1;
+  c1.deadline = OS_DEADLINE_MS(2000);
+  c1.sem_wait_cnt = 1u;
+  TEST_CHECK(test_thread_start(&tc, jpg_fi_close_worker, &c1));
+  TEST_CHECK(test_thread_join(tc));
+  TEST_CHECK(c1.worker_hits > 0u && c1.res.code == OS_IO_ERROR);
+
+  /* Queue h2 behind h1, then exercise family_reset Phase B under -ECANCELED */
+  memset(&e2, 0, sizeof(e2));
+  e2.h = h2;
+  e2.src = &s2;
+  e2.dst = enc_out;
+  e2.dst_cap = sizeof(enc_out);
+  e2.deadline = OS_DEADLINE_MS(5000);
+  TEST_CHECK(test_thread_start(&t2, jpg_fi_encode_worker, &e2));
+  test_sleep_ms(10u);
+
+  TEST_CHECK(test_thread_start(&trel, jpg_delayed_release_worker, &g_mock));
+  host_fault_inject_reset();
+  host_fault_inject_sem_wait_err(-ECANCELED, 2u);
+  os_jpeg_family_reset();
+  reset_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+
+  TEST_CHECK(test_thread_join(trel));
+  TEST_CHECK(test_thread_join(t2));
+  TEST_CHECK(test_thread_join(t1));
+  TEST_CHECK(reset_hits > 0u);
+  TEST_CHECK(a1.res.code == OS_CANCELLED);
+  TEST_CHECK(e2.res.code == OS_CANCELLED || e2.res.code == OS_NOT_FOUND);
+  TEST_CHECK(g_mock.session_close_calls == 1u &&
+             g_mock.abort_hw_calls >= 1u &&
+             g_mock.base.owner == NULL);
+
+  TEST_CHECK(os_surface_free(&s1).code == OS_OK);
+  TEST_CHECK(os_surface_free(&s2).code == OS_OK);
+  (void)nxsem_destroy(&g_mock.entered_sem);
+  (void)nxsem_destroy(&g_mock.gate_sem);
+  g_mock.sems_init = false;
+  return 0;
+}
+
+/* =========================================================================
+ * Test 7: [T-W2-JPG-2] Re-Registration OS_BUSY, ISR Pre-Resolve Guard,
+ *         os_surface_desc_valid(), DIRECT_RGB Alignment & Full Chroma Matrix
+ * =========================================================================
+ */
+
+typedef struct jpg_rereg_arg
+{
+  os_jpeg_backend *alt;
+  uint32_t         iters;
+  uint32_t         busy_count;
+  uint32_t         other_count;
+} jpg_rereg_arg;
+
+static test_thread_ret_t TEST_THREAD_CALL jpg_rereg_worker(void *arg)
+{
+  jpg_rereg_arg *a = (jpg_rereg_arg *)arg;
+  uint32_t i;
+
+  for (i = 0u; i < a->iters; i++)
+    {
+      os_result r = os_jpeg_register_device(&g_dev_desc, a->alt);
+      if (r.code == OS_BUSY)
+        {
+          a->busy_count++;
+        }
+      else
+        {
+          a->other_count++;
+        }
+    }
+
+  return TEST_THREAD_RET_ZERO;
+}
+
+static int test_w2_jpg_2_reregister_isr_direct_rgb_and_chroma(void)
+{
+  static const os_jpeg_chroma k_chromas[4] =
+  {
+    OS_JPEG_CHROMA_420,
+    OS_JPEG_CHROMA_422,
+    OS_JPEG_CHROMA_444,
+    OS_JPEG_CHROMA_GRAY
+  };
+  static const uint32_t k_chroma_bits[4] =
+  {
+    OS_JPEG_CAP_CHROMA_420,
+    OS_JPEG_CAP_CHROMA_422,
+    OS_JPEG_CAP_CHROMA_444,
+    OS_JPEG_CAP_CHROMA_GRAY
+  };
+  static mock_jpeg_backend alt_mock;
+  uint8_t jpg[512];
+  uint8_t enc_out[2048];
+  size_t jpg_len;
+  size_t enc_len = 0u;
+  os_jpeg h = OS_JPEG_INVALID;
+  os_jpeg h_isr = OS_JPEG_INVALID;
+  os_jpeg_alias alias = { "unbooted_jpeg", false };
+  os_jpeg_info info;
+  os_surface surf;
+  os_surface bad;
+  os_surface_spec sp = { 16u, 16u, OS_PIXEL_FMT_RGB565 };
+  os_jpeg_encode_opts eopts;
+  jpg_rereg_arg ra;
+  test_thread_t tr;
+  os_result res;
+  uint32_t i;
+  uint32_t j;
+
+  TEST_CHECK(setup_topology() == 0);
+  init_mock_device(OS_JPEG_BACKEND_DIRECT_RGB,
+                   FULL_MCU_CAPS | OS_JPEG_CAP_SUBRECT_CLIP, 4096u, 4096u);
+  TEST_CHECK(os_jpeg_register_device(&g_dev_desc, &g_mock.base).code == OS_OK);
+
+  memset(&alt_mock, 0, sizeof(alt_mock));
+  alt_mock.base = g_mock.base;
+  alt_mock.base.owner = NULL;
+  alt_mock.base.info.clock_hz = 111222333u;
+  alt_mock.base.info.mcu_buf_bytes = 768u;
+
+  /* ISR check MUST reject BEFORE os_platform_resolve_* (unbooted -> would be OS_UNAVAILABLE) */
+  host_set_interrupt_context(true);
+  TEST_CHECK(os_jpeg_open(&alias, &h_isr).code == OS_INVALID_CONTEXT);
+  TEST_CHECK(h_isr.v == 0u);
+  TEST_CHECK(os_jpeg_open_path("/dev/typed/jpeg0", &h_isr).code == OS_INVALID_CONTEXT);
+  TEST_CHECK(h_isr.v == 0u);
+  TEST_CHECK(os_jpeg_register_device(&g_dev_desc, &alt_mock.base).code == OS_INVALID_CONTEXT);
+  host_set_interrupt_context(false);
+
+  /* Active-session re-registration returns OS_BUSY atomically without mutating hw/info/alt */
+  TEST_CHECK(os_jpeg_open_device(&g_dev_desc, &h).code == OS_OK);
+  memset(&ra, 0, sizeof(ra));
+  ra.alt = &alt_mock.base;
+  ra.iters = 64u;
+  TEST_CHECK(test_thread_start(&tr, jpg_rereg_worker, &ra));
+  TEST_CHECK(test_thread_join(tr));
+  TEST_CHECK(ra.busy_count == 64u && ra.other_count == 0u);
+  TEST_CHECK(alt_mock.base.owner == NULL &&
+             alt_mock.base.info.mcu_buf_bytes == 768u);
+  TEST_CHECK(os_jpeg_get_info(h, &info).code == OS_OK &&
+             info.clock_hz == 240000000u);
+
+  TEST_CHECK(os_jpeg_surface_wrap(h, g_wb_ext, 16u * 64u, 64u, &sp, &surf).code == OS_OK);
+  jpg_len = build_test_jpeg(jpg, sizeof(jpg), 16u, 16u, OS_JPEG_CHROMA_420,
+                            0xC0u, true, false, true, false, true, 0u,
+                            NULL, 0u, NULL);
+
+  /* Shared os_surface_desc_valid() gates on decode & encode */
+  bad = surf;
+  bad.flags = OS_SURFACE_READ_ONLY;
+  TEST_CHECK(os_jpeg_decode(h, jpg, jpg_len, &bad, NULL,
+                            OS_DEADLINE_IMMEDIATE).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_jpeg_encode(h, &bad, enc_out, sizeof(enc_out), &enc_len,
+                            NULL, OS_DEADLINE_IMMEDIATE).code == OS_INVALID_ARGUMENT);
+
+  bad = surf;
+  bad._addr.rw = (uint8_t *)(UINTPTR_MAX - 15u);
+  TEST_CHECK(os_jpeg_decode(h, jpg, jpg_len, &bad, NULL,
+                            OS_DEADLINE_IMMEDIATE).code == OS_INVALID_ARGUMENT);
+
+  bad = surf;
+  bad._cpu_dirty_y0 = 0u;
+  bad._cpu_dirty_y1 = 8u;
+  bad._hw_dirty_y0 = 4u;
+  bad._hw_dirty_y1 = 12u;
+  TEST_CHECK(os_jpeg_encode(h, &bad, enc_out, sizeof(enc_out), &enc_len,
+                            NULL, OS_DEADLINE_IMMEDIATE).code == OS_INVALID_ARGUMENT);
+
+  /* DIRECT_RGB alignment gates: decode requires eff_align (32 B) on base & stride */
+  bad = surf;
+  bad._addr.rw = g_wb_ext + 4u;
+  TEST_CHECK(os_jpeg_decode(h, jpg, jpg_len, &bad, NULL,
+                            OS_DEADLINE_IMMEDIATE).code == OS_ALIGNMENT_ERROR);
+  bad = surf;
+  bad.stride_bytes = 36u;
+  TEST_CHECK(os_jpeg_decode(h, jpg, jpg_len, &bad, NULL,
+                            OS_DEADLINE_IMMEDIATE).code == OS_ALIGNMENT_ERROR);
+
+  /* DIRECT_RGB encode: src_align_bytes = 4 B -> RGB565 x=1 (+2 B) rejected */
+  memset(&eopts, 0, sizeof(eopts));
+  eopts.src_rect = (os_rect){ 1u, 0u, 8u, 2u };
+  TEST_CHECK(os_jpeg_encode(h, &surf, enc_out, sizeof(enc_out), &enc_len,
+                            &eopts, OS_DEADLINE_IMMEDIATE).code == OS_ALIGNMENT_ERROR);
+
+  /* DIRECT_RGB encode: stride=34 (% 4 != 0) rejected for h=2, allowed for h=1 */
+  bad = surf;
+  bad.stride_bytes = 34u;
+  bad._cpu_dirty_y0 = 0u;
+  bad._cpu_dirty_y1 = 0u;
+  eopts.src_rect = (os_rect){ 0u, 0u, 8u, 2u };
+  TEST_CHECK(os_jpeg_encode(h, &bad, enc_out, sizeof(enc_out), &enc_len,
+                            &eopts, OS_DEADLINE_IMMEDIATE).code == OS_ALIGNMENT_ERROR);
+  eopts.src_rect = (os_rect){ 0u, 0u, 8u, 1u };
+  TEST_CHECK(os_jpeg_encode(h, &bad, enc_out, sizeof(enc_out), &enc_len,
+                            &eopts, OS_DEADLINE_IMMEDIATE).code == OS_OK);
+
+  /* Close -> idle re-registration succeeds, clears old owner, and zeroes mcu_buf_bytes */
+  TEST_CHECK(os_jpeg_close(h, OS_DEADLINE_INFINITE).code == OS_OK);
+  TEST_CHECK(os_jpeg_register_device(&g_dev_desc, &alt_mock.base).code == OS_OK);
+  TEST_CHECK(g_mock.base.owner == NULL &&
+             !os_jpeg_backend_is_cancelled(&g_mock.base));
+  TEST_CHECK(alt_mock.base.owner == &g_dev_storage &&
+             alt_mock.base.info.mcu_buf_bytes == 0u);
+  /* Detached old backend can be registered cleanly onto a second device */
+  {
+    static os_jpeg_dev dev2_storage;
+    os_device_desc dev2_desc = g_dev_desc;
+
+    memset(&dev2_storage, 0, sizeof(dev2_storage));
+    dev2_desc.runtime = (uint8_t *)&dev2_storage;
+    TEST_CHECK(os_jpeg_register_device(&dev2_desc, &g_mock.base).code == OS_OK);
+    TEST_CHECK(g_mock.base.owner == &dev2_storage);
+  }
+  TEST_CHECK(os_jpeg_open_device(&g_dev_desc, &h).code == OS_OK);
+  TEST_CHECK(alt_mock.session_open_calls == 1u);
+  TEST_CHECK(os_jpeg_get_info(h, &info).code == OS_OK &&
+             info.clock_hz == 111222333u);
+  TEST_CHECK(os_jpeg_close(h, OS_DEADLINE_INFINITE).code == OS_OK);
+  TEST_CHECK(alt_mock.session_close_calls == 1u);
+  os_jpeg_family_reset();
+  TEST_CHECK(alt_mock.base.owner == NULL && g_mock.base.owner == NULL);
+  TEST_CHECK(os_surface_free(&surf).code == OS_OK);
+
+  /* Unified os_jpeg_chroma_supported_by_caps() full 4x4 matrix (probe + encode) */
+  for (i = 0u; i < 4u; i++)
+    {
+      uint32_t caps = OS_JPEG_CAP_DECODE | OS_JPEG_CAP_ENCODE | k_chroma_bits[i];
+
+      init_mock_device(OS_JPEG_BACKEND_MCU_YCBCR, caps, 4096u, 4096u);
+      TEST_CHECK(os_jpeg_register_device(&g_dev_desc, &g_mock.base).code == OS_OK);
+      TEST_CHECK(os_jpeg_open_device(&g_dev_desc, &h).code == OS_OK);
+      TEST_CHECK(os_jpeg_surface_alloc(h, &sp, OS_DMA_ALLOC_FAST, &surf).code == OS_OK);
+
+      for (j = 0u; j < 4u; j++)
+        {
+          os_jpeg_image_info img;
+
+          jpg_len = build_test_jpeg(jpg, sizeof(jpg), 16u, 16u, k_chromas[j],
+                                    0xC0u, true, false, true, false, true, 0u,
+                                    NULL, 0u, NULL);
+          TEST_CHECK(os_jpeg_probe(h, jpg, jpg_len, &img).code == OS_OK);
+          TEST_CHECK(img.chroma == k_chromas[j]);
+          TEST_CHECK(img.hw_decodable == (i == j));
+
+          memset(&eopts, 0, sizeof(eopts));
+          eopts.chroma = k_chromas[j];
+          res = os_jpeg_encode(h, &surf, enc_out, sizeof(enc_out), &enc_len,
+                               &eopts, OS_DEADLINE_INFINITE);
+          if (i == j)
+            {
+              TEST_CHECK(res.code == OS_OK && enc_len > 0u);
+            }
+          else
+            {
+              TEST_CHECK(res.code == OS_UNSUPPORTED &&
+                         os_jpeg_result_detail(res) == OS_JPEG_ERR_UNSUPPORTED_SOF);
+            }
+        }
+
+      memset(&eopts, 0, sizeof(eopts));
+      eopts.chroma = (os_jpeg_chroma)99u;
+      TEST_CHECK(os_jpeg_encode(h, &surf, enc_out, sizeof(enc_out), &enc_len,
+                                &eopts, OS_DEADLINE_INFINITE).code == OS_INVALID_ARGUMENT);
+
+      TEST_CHECK(os_surface_free(&surf).code == OS_OK);
+      TEST_CHECK(os_jpeg_close(h, OS_DEADLINE_INFINITE).code == OS_OK);
+    }
+
+  return 0;
+}
+
 int main(void)
 {
   if (test_registration_and_info() != 0)
@@ -1891,6 +2331,14 @@ int main(void)
       return 1;
     }
   if (test_concurrency_cancel_close_and_fault_recovery() != 0)
+    {
+      return 1;
+    }
+  if (test_w2_jpg_1_fifo_gate_cancel_and_reset() != 0)
+    {
+      return 1;
+    }
+  if (test_w2_jpg_2_reregister_isr_direct_rgb_and_chroma() != 0)
     {
       return 1;
     }

@@ -1,6 +1,7 @@
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 #include <drivers/typed/core/internal.h>
 #include <drivers/typed/tests/host_runtime.h>
+#include <host_fault_inject.h>
 #include <nuttx/typed/backend/eth.h>
 #include <nuttx/typed/backend/eth_storage.h>
 #include <nuttx/typed/backend/netdev_bridge.h>
@@ -11,6 +12,7 @@
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/types.h>
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -1422,7 +1424,7 @@ static int test_eth_boot_integration(void)
   fb_begin(&fb, "");
   fb_prop_u32(&fb, "format-version", OS_DTB_FORMAT_VERSION);
   fb_prop(&fb, "firmware-fingerprint", k_fp, sizeof(k_fp));
-  fb_prop_str(&fb, "board-name", "eth-test-board");
+  fb_prop_str(&fb, "board", "eth-test-board");
   /* Reserve 4B crc32 property and remember its value offset in struct block */
   fb_u32(&fb, 3u);
   fb_u32(&fb, 4u);
@@ -1589,6 +1591,947 @@ static int test_eth_boot_integration(void)
   return 0;
 }
 
+/* =========================================================================
+ * Test 5 [T-W5-ETH-1]: eth_bridge_ifdown vs os_eth_mdio_read/write mdio_lock
+ * ========================================================================= */
+
+#ifdef _WIN32
+typedef struct w5_eth_race_mac
+{
+  mock_eth_mac base_mac;
+  atomic_int   in_hw_crit;
+  atomic_uint  overlap_count;
+  atomic_uint  ifdown_calls;
+  atomic_bool  hold_ifdown;
+  atomic_bool  hold_mdio_read;
+  sem_t        entered_sem;
+  sem_t        release_sem;
+} w5_eth_race_mac;
+
+static void w5_mac_ifdown(os_eth_backend *hw)
+{
+  mock_eth_mac *bm = OS_CONTAINER_OF(hw, mock_eth_mac, base);
+  w5_eth_race_mac *wm = OS_CONTAINER_OF(bm, w5_eth_race_mac, base_mac);
+
+  if (atomic_fetch_add(&wm->in_hw_crit, 1) != 0)
+    {
+      atomic_fetch_add(&wm->overlap_count, 1u);
+    }
+  if (atomic_load(&wm->hold_ifdown))
+    {
+      (void)nxsem_post(&wm->entered_sem);
+      (void)nxsem_wait_uninterruptible(&wm->release_sem);
+      atomic_store(&wm->hold_ifdown, false);
+    }
+  mock_mac_ifdown(hw);
+  atomic_fetch_add(&wm->ifdown_calls, 1u);
+  atomic_fetch_sub(&wm->in_hw_crit, 1);
+}
+
+static os_result w5_mac_mdio_read(os_eth_backend *hw,
+                                  uint8_t phy_addr,
+                                  uint8_t reg,
+                                  uint16_t *out_val)
+{
+  mock_eth_mac *bm = OS_CONTAINER_OF(hw, mock_eth_mac, base);
+  w5_eth_race_mac *wm = OS_CONTAINER_OF(bm, w5_eth_race_mac, base_mac);
+  os_result res;
+
+  if (atomic_fetch_add(&wm->in_hw_crit, 1) != 0)
+    {
+      atomic_fetch_add(&wm->overlap_count, 1u);
+    }
+  if (atomic_load(&wm->hold_mdio_read))
+    {
+      (void)nxsem_post(&wm->entered_sem);
+      (void)nxsem_wait_uninterruptible(&wm->release_sem);
+      atomic_store(&wm->hold_mdio_read, false);
+    }
+  res = mock_mac_mdio_read(hw, phy_addr, reg, out_val);
+  atomic_fetch_sub(&wm->in_hw_crit, 1);
+  return res;
+}
+
+static os_result w5_mac_mdio_write(os_eth_backend *hw,
+                                   uint8_t phy_addr,
+                                   uint8_t reg,
+                                   uint16_t val)
+{
+  mock_eth_mac *bm = OS_CONTAINER_OF(hw, mock_eth_mac, base);
+  w5_eth_race_mac *wm = OS_CONTAINER_OF(bm, w5_eth_race_mac, base_mac);
+  os_result res;
+
+  if (atomic_fetch_add(&wm->in_hw_crit, 1) != 0)
+    {
+      atomic_fetch_add(&wm->overlap_count, 1u);
+    }
+  res = mock_mac_mdio_write(hw, phy_addr, reg, val);
+  atomic_fetch_sub(&wm->in_hw_crit, 1);
+  return res;
+}
+
+typedef struct w5_eth_worker_arg
+{
+  os_eth_dev  *eth_dev;
+  os_eth       handle;
+  int          mode; /* 0=ifdown, 1=mdio_rd, 2=mdio_wr, 3=close, 4=storm */
+  int          inject_err;
+  uint32_t     inject_count;
+  bool         inject_init;
+  atomic_bool  started;
+  atomic_bool  done;
+  uint16_t     val;
+  uint32_t     worker_hits;
+  os_result    res;
+} w5_eth_worker_arg;
+
+static DWORD WINAPI w5_eth_worker_proc(LPVOID param)
+{
+  w5_eth_worker_arg *arg = (w5_eth_worker_arg *)param;
+
+  host_fault_inject_reset();
+  if (arg->inject_count > 0u)
+    {
+      if (arg->inject_init)
+        {
+          host_fault_inject_sem_init_err(arg->inject_err, arg->inject_count);
+        }
+      else
+        {
+          host_fault_inject_sem_wait_err(arg->inject_err, arg->inject_count);
+        }
+    }
+
+  atomic_store(&arg->started, true);
+  if (arg->mode == 0)
+    {
+      os_netdev_bridge_host_ifdown(&arg->eth_dev->bridge);
+      arg->res = OS_RESULT_OK;
+    }
+  else if (arg->mode == 1)
+    {
+      arg->res = os_eth_mdio_read(arg->eth_dev, 1u, 3u, &arg->val);
+    }
+  else if (arg->mode == 2)
+    {
+      arg->res = os_eth_mdio_write(arg->eth_dev, 1u, 0u, 0x1140u);
+    }
+  else if (arg->mode == 3)
+    {
+      arg->res = os_eth_close(arg->handle, OS_DEADLINE_MS(200));
+    }
+  else
+    {
+      uint32_t i;
+      for (i = 0u; i < 64u; i++)
+        {
+          uint16_t v = 0u;
+          (void)os_eth_mdio_read(arg->eth_dev, 1u, 3u, &v);
+          (void)os_eth_mdio_write(arg->eth_dev, 1u, 4u, (uint16_t)(0x01E1u + i));
+          os_eth_backend_notify_rx(arg->eth_dev);
+          os_eth_backend_notify_tx_done(arg->eth_dev, 0u);
+        }
+      arg->res = OS_RESULT_OK;
+    }
+
+  arg->worker_hits = arg->inject_init ? host_fault_inject_sem_init_hits()
+                                      : host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  atomic_store(&arg->done, true);
+  return 0u;
+}
+#endif
+
+static int test_w5_eth_ifdown_mdio_lock_serialization(void)
+{
+#ifdef _WIN32
+  static w5_eth_race_mac wm;
+  os_eth_backend_ops ops;
+  os_eth_dev *eth_dev;
+  os_phy_info pinfo;
+  uint32_t iter;
+
+  reset_fixture();
+  memset(&wm, 0, sizeof(wm));
+  ops = g_mock_mac_ops;
+  ops.ifdown = w5_mac_ifdown;
+  ops.mdio_read = w5_mac_mdio_read;
+  ops.mdio_write = w5_mac_mdio_write;
+  wm.base_mac.base.ops = &ops;
+  memcpy(wm.base_mac.mac, k_uid_mac, 6u);
+  wm.base_mac.mdio_regs[1][1] = 0x786Du;
+  wm.base_mac.mdio_regs[1][2] = 0x0000u;
+  wm.base_mac.mdio_regs[1][3] = 0x0128u;
+  TEST_CHECK(nxsem_init(&wm.entered_sem, 0, 0) == 0);
+  TEST_CHECK(nxsem_init(&wm.release_sem, 0, 0) == 0);
+
+  eth_dev = os_eth_backend_register(&g_eth_dev_desc, &wm.base_mac.base);
+  TEST_CHECK(eth_dev != NULL);
+  wm.base_mac.eth_dev = eth_dev;
+  g_phy.parent_eth = eth_dev;
+
+  memset(&pinfo, 0, sizeof(pinfo));
+  pinfo.phy_addr = 1u;
+  pinfo.phy_id = 0x00000128u;
+  TEST_CHECK(os_eth_attach_phy(eth_dev, &g_phy.base, &pinfo).code == OS_OK);
+  TEST_CHECK(os_netdev_bridge_host_ifup(&eth_dev->bridge) == 0);
+
+  /* Part A: Hold inside hw->ops->ifdown; concurrent mdio_read & mdio_write
+   * MUST block on mdio_lock with zero hardware overlap.
+   */
+  {
+    w5_eth_worker_arg a_down;
+    w5_eth_worker_arg a_rd;
+    w5_eth_worker_arg a_wr;
+    HANDLE t_down;
+    HANDLE t_rd;
+    HANDLE t_wr;
+
+    memset(&a_down, 0, sizeof(a_down));
+    memset(&a_rd, 0, sizeof(a_rd));
+    memset(&a_wr, 0, sizeof(a_wr));
+    a_down.eth_dev = eth_dev;
+    a_down.mode = 0;
+    a_rd.eth_dev = eth_dev;
+    a_rd.mode = 1;
+    a_wr.eth_dev = eth_dev;
+    a_wr.mode = 2;
+
+    atomic_store(&wm.hold_ifdown, true);
+    t_down = CreateThread(NULL, 0, w5_eth_worker_proc, &a_down, 0, NULL);
+    TEST_CHECK(t_down != NULL);
+    TEST_CHECK(nxsem_wait_uninterruptible(&wm.entered_sem) == 0);
+
+    t_rd = CreateThread(NULL, 0, w5_eth_worker_proc, &a_rd, 0, NULL);
+    t_wr = CreateThread(NULL, 0, w5_eth_worker_proc, &a_wr, 0, NULL);
+    TEST_CHECK(t_rd != NULL && t_wr != NULL);
+    while (!atomic_load(&a_rd.started) || !atomic_load(&a_wr.started))
+      {
+        Sleep(1u);
+      }
+    Sleep(20u);
+    TEST_CHECK(!atomic_load(&a_rd.done) && !atomic_load(&a_wr.done));
+    TEST_CHECK(atomic_load(&wm.overlap_count) == 0u);
+
+    (void)nxsem_post(&wm.release_sem);
+    WaitForSingleObject(t_down, INFINITE);
+    WaitForSingleObject(t_rd, INFINITE);
+    WaitForSingleObject(t_wr, INFINITE);
+    CloseHandle(t_down);
+    CloseHandle(t_rd);
+    CloseHandle(t_wr);
+
+    TEST_CHECK(a_rd.res.code == OS_OK && a_rd.val == 0x0128u);
+    TEST_CHECK(a_wr.res.code == OS_OK && wm.base_mac.mdio_regs[1][0] == 0x1140u);
+    TEST_CHECK(atomic_load(&wm.overlap_count) == 0u);
+  }
+
+  /* Part B: Hold inside hw->ops->mdio_read; concurrent ifdown MUST wait. */
+  TEST_CHECK(os_netdev_bridge_host_ifup(&eth_dev->bridge) == 0);
+  {
+    w5_eth_worker_arg a_rd;
+    w5_eth_worker_arg a_down;
+    HANDLE t_rd;
+    HANDLE t_down;
+    uint32_t before_down = atomic_load(&wm.ifdown_calls);
+
+    memset(&a_rd, 0, sizeof(a_rd));
+    memset(&a_down, 0, sizeof(a_down));
+    a_rd.eth_dev = eth_dev;
+    a_rd.mode = 1;
+    a_down.eth_dev = eth_dev;
+    a_down.mode = 0;
+
+    atomic_store(&wm.hold_mdio_read, true);
+    t_rd = CreateThread(NULL, 0, w5_eth_worker_proc, &a_rd, 0, NULL);
+    TEST_CHECK(t_rd != NULL);
+    TEST_CHECK(nxsem_wait_uninterruptible(&wm.entered_sem) == 0);
+
+    t_down = CreateThread(NULL, 0, w5_eth_worker_proc, &a_down, 0, NULL);
+    TEST_CHECK(t_down != NULL);
+    while (!atomic_load(&a_down.started))
+      {
+        Sleep(1u);
+      }
+    Sleep(20u);
+    TEST_CHECK(!atomic_load(&a_down.done));
+    TEST_CHECK(atomic_load(&wm.ifdown_calls) == before_down);
+    TEST_CHECK(atomic_load(&wm.overlap_count) == 0u);
+
+    (void)nxsem_post(&wm.release_sem);
+    WaitForSingleObject(t_rd, INFINITE);
+    WaitForSingleObject(t_down, INFINITE);
+    CloseHandle(t_rd);
+    CloseHandle(t_down);
+
+    TEST_CHECK(a_rd.res.code == OS_OK);
+    TEST_CHECK(atomic_load(&wm.ifdown_calls) == before_down + 1u);
+    TEST_CHECK(atomic_load(&wm.overlap_count) == 0u);
+  }
+
+  /* Part C: Concurrent ifup/ifdown + poll_link vs MDIO + ISR notify storm */
+  {
+    w5_eth_worker_arg a_storm;
+    HANDLE t_storm;
+
+    memset(&a_storm, 0, sizeof(a_storm));
+    a_storm.eth_dev = eth_dev;
+    a_storm.mode = 4;
+    t_storm = CreateThread(NULL, 0, w5_eth_worker_proc, &a_storm, 0, NULL);
+    TEST_CHECK(t_storm != NULL);
+
+    for (iter = 0u; iter < 32u; iter++)
+      {
+        TEST_CHECK(os_netdev_bridge_host_ifup(&eth_dev->bridge) == 0);
+        g_phy.desired_status.link_up = ((iter & 1u) == 0u);
+        g_phy.desired_status.speed_mbps = 100u;
+        g_phy.desired_status.full_duplex = true;
+        os_eth_host_poll_link_once(eth_dev);
+        os_netdev_bridge_host_ifdown(&eth_dev->bridge);
+      }
+
+    WaitForSingleObject(t_storm, INFINITE);
+    CloseHandle(t_storm);
+    TEST_CHECK(atomic_load(&wm.overlap_count) == 0u);
+  }
+
+  os_eth_family_reset();
+  (void)nxsem_destroy(&wm.entered_sem);
+  (void)nxsem_destroy(&wm.release_sem);
+#endif
+  return 0;
+}
+
+/* =========================================================================
+ * Test 6 [T-W5-ETH-2]: Bridge duplicate register, shared prefix validator,
+ *                      and worker-thread TLS fault injection (worker_hits>0)
+ * ========================================================================= */
+
+static int test_w5_eth_bridge_dup_register_prefix_and_tls_fault(void)
+{
+  static const char *const good_prefixes[] =
+  {
+    "a", "eth", "usb", "AbCdEfGhIj"
+  };
+  static const char *const bad_prefixes[] =
+  {
+    NULL, "", "eth0", "eth%d", "eth_a", "eth-0", "abcdefghijk", "1abc", "eth "
+  };
+  os_eth_dev *eth_dev;
+  os_phy_info pinfo;
+  os_netdev_bridge_config bcfg;
+  os_netdev_bridge_ops dummy_ops;
+  os_netdev_bridge standalone_br;
+  size_t i;
+
+  /* 1. Shared prefix validator boundary matrix */
+  for (i = 0u; i < sizeof(good_prefixes) / sizeof(good_prefixes[0]); i++)
+    {
+      TEST_CHECK(os_netdev_bridge_is_valid_prefix(good_prefixes[i]));
+    }
+  for (i = 0u; i < sizeof(bad_prefixes) / sizeof(bad_prefixes[0]); i++)
+    {
+      TEST_CHECK(!os_netdev_bridge_is_valid_prefix(bad_prefixes[i]));
+    }
+
+  /* 2. os_netdev_bridge_register rejects duplicate registration & bad prefix */
+  reset_fixture();
+  eth_dev = os_eth_backend_register(&g_eth_dev_desc, &g_mac.base);
+  TEST_CHECK(eth_dev != NULL);
+  g_mac.eth_dev = eth_dev;
+  g_phy.parent_eth = eth_dev;
+
+  memset(&pinfo, 0, sizeof(pinfo));
+  pinfo.phy_addr = 1u;
+  pinfo.phy_id = 0x00000128u;
+  TEST_CHECK(os_eth_attach_phy(eth_dev, &g_phy.base, &pinfo).code == OS_OK);
+  TEST_CHECK(strcmp(eth_dev->bridge.ifname, "eth0") == 0);
+
+  memset(&bcfg, 0, sizeof(bcfg));
+  bcfg.ifname_prefix = "eth";
+  memcpy(bcfg.mac, k_uid_mac, 6u);
+  bcfg.tx_quota = 4u;
+  bcfg.rx_quota = 4u;
+  bcfg.work_queue = 0u;
+  bcfg.err_domain = OS_DOMAIN_NET;
+  TEST_CHECK(os_netdev_bridge_register(&eth_dev->bridge,
+                                       eth_dev->bridge.ops,
+                                       &bcfg).code == OS_BUSY);
+  TEST_CHECK(eth_dev->bridge.registered);
+  TEST_CHECK(strcmp(eth_dev->bridge.ifname, "eth0") == 0);
+
+  /* Bad prefix rejected directly by bridge register */
+  memset(&standalone_br, 0, sizeof(standalone_br));
+  dummy_ops = *eth_dev->bridge.ops;
+  bcfg.ifname_prefix = "usb0";
+  TEST_CHECK(os_netdev_bridge_register(&standalone_br, &dummy_ops, &bcfg).code ==
+             OS_INVALID_ARGUMENT);
+  TEST_CHECK(!standalone_br.registered);
+
+  /* After unregister, re-registration on same bridge object succeeds */
+  bcfg.ifname_prefix = "usb";
+  TEST_CHECK(os_netdev_bridge_register(&standalone_br, &dummy_ops, &bcfg).code ==
+             OS_OK);
+  TEST_CHECK(standalone_br.registered);
+  TEST_CHECK(os_netdev_bridge_register(&standalone_br, &dummy_ops, &bcfg).code ==
+             OS_BUSY);
+  os_netdev_bridge_unregister(&standalone_br);
+  TEST_CHECK(!standalone_br.registered);
+  TEST_CHECK(os_netdev_bridge_register(&standalone_br, &dummy_ops, &bcfg).code ==
+             OS_OK);
+  os_netdev_bridge_unregister(&standalone_br);
+
+#ifdef _WIN32
+  /* 3. Worker-thread TLS -ECANCELED / -ENOMEM fault injection with hits > 0 */
+  {
+    static w5_eth_race_mac wm;
+    os_eth_backend_ops ops;
+    os_eth h = OS_ETH_INVALID;
+    os_eth_info info;
+    w5_eth_worker_arg w_hold;
+    w5_eth_worker_arg w_mdio;
+    w5_eth_worker_arg w_down;
+    w5_eth_worker_arg w_close;
+    HANDLE th_hold;
+    HANDLE th_mdio;
+    HANDLE th_down;
+    HANDLE th_close;
+    uint32_t before_down;
+
+    os_eth_family_reset();
+    reset_fixture();
+    memset(&wm, 0, sizeof(wm));
+    ops = g_mock_mac_ops;
+    ops.ifdown = w5_mac_ifdown;
+    ops.mdio_read = w5_mac_mdio_read;
+    ops.mdio_write = w5_mac_mdio_write;
+    wm.base_mac.base.ops = &ops;
+    memcpy(wm.base_mac.mac, k_uid_mac, 6u);
+    wm.base_mac.mdio_regs[1][3] = 0x0128u;
+    TEST_CHECK(nxsem_init(&wm.entered_sem, 0, 0) == 0);
+    TEST_CHECK(nxsem_init(&wm.release_sem, 0, 0) == 0);
+
+    eth_dev = os_eth_backend_register(&g_eth_dev_desc, &wm.base_mac.base);
+    TEST_CHECK(eth_dev != NULL);
+    TEST_CHECK(os_eth_attach_phy(eth_dev, &g_phy.base, &pinfo).code == OS_OK);
+    TEST_CHECK(os_eth_open_device(&g_eth_dev_desc, &h).code == OS_OK);
+    TEST_CHECK(os_netdev_bridge_host_ifup(&eth_dev->bridge) == 0);
+
+    /* Hold mdio_lock + active_ops inside mdio_read */
+    memset(&w_hold, 0, sizeof(w_hold));
+    w_hold.eth_dev = eth_dev;
+    w_hold.mode = 1;
+    atomic_store(&wm.hold_mdio_read, true);
+    th_hold = CreateThread(NULL, 0, w5_eth_worker_proc, &w_hold, 0, NULL);
+    TEST_CHECK(th_hold != NULL);
+    TEST_CHECK(nxsem_wait_uninterruptible(&wm.entered_sem) == 0);
+
+    /* (a) Worker MDIO read sees -ECANCELED on contended mdio_lock */
+    memset(&w_mdio, 0, sizeof(w_mdio));
+    w_mdio.eth_dev = eth_dev;
+    w_mdio.mode = 1;
+    w_mdio.inject_err = -ECANCELED;
+    w_mdio.inject_count = 1u;
+    th_mdio = CreateThread(NULL, 0, w5_eth_worker_proc, &w_mdio, 0, NULL);
+    TEST_CHECK(th_mdio != NULL);
+    WaitForSingleObject(th_mdio, INFINITE);
+    CloseHandle(th_mdio);
+    TEST_CHECK(w_mdio.worker_hits > 0u);
+    TEST_CHECK(w_mdio.res.code == OS_IO_ERROR);
+
+    /* (b) Worker os_eth_close sees -ENOMEM allocating quiesce waiter -> rollback */
+    memset(&w_close, 0, sizeof(w_close));
+    w_close.handle = h;
+    w_close.mode = 3;
+    w_close.inject_init = true;
+    w_close.inject_err = -ENOMEM;
+    w_close.inject_count = 1u;
+    th_close = CreateThread(NULL, 0, w5_eth_worker_proc, &w_close, 0, NULL);
+    TEST_CHECK(th_close != NULL);
+    WaitForSingleObject(th_close, INFINITE);
+    CloseHandle(th_close);
+    TEST_CHECK(w_close.worker_hits > 0u);
+    TEST_CHECK(w_close.res.code == OS_NO_MEMORY);
+    TEST_CHECK(os_eth_get_info(h, &info).code == OS_OK);
+
+    /* (c) Worker ifdown retries through -ECANCELED via acquire_force */
+    before_down = atomic_load(&wm.ifdown_calls);
+    memset(&w_down, 0, sizeof(w_down));
+    w_down.eth_dev = eth_dev;
+    w_down.mode = 0;
+    w_down.inject_err = -ECANCELED;
+    w_down.inject_count = 2u;
+    th_down = CreateThread(NULL, 0, w5_eth_worker_proc, &w_down, 0, NULL);
+    TEST_CHECK(th_down != NULL);
+    while (!atomic_load(&w_down.started))
+      {
+        Sleep(1u);
+      }
+    Sleep(15u);
+    (void)nxsem_post(&wm.release_sem);
+    WaitForSingleObject(th_hold, INFINITE);
+    WaitForSingleObject(th_down, INFINITE);
+    CloseHandle(th_hold);
+    CloseHandle(th_down);
+    TEST_CHECK(w_down.worker_hits > 0u);
+    TEST_CHECK(atomic_load(&wm.ifdown_calls) == before_down + 1u);
+
+    TEST_CHECK(os_eth_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+    os_eth_family_reset();
+    (void)nxsem_destroy(&wm.entered_sem);
+    (void)nxsem_destroy(&wm.release_sem);
+  }
+#endif
+
+  os_eth_family_reset();
+  return 0;
+}
+
+#ifdef _WIN32
+typedef struct b4_eth_info_reader_ctx
+{
+  os_eth      handle;
+  atomic_bool stop;
+  atomic_uint ok_reads;
+  atomic_uint bad_ifname;
+} b4_eth_info_reader_ctx;
+
+static DWORD WINAPI b4_eth_info_reader_proc(LPVOID arg)
+{
+  b4_eth_info_reader_ctx *ctx = (b4_eth_info_reader_ctx *)arg;
+
+  while (!atomic_load(&ctx->stop))
+    {
+      os_eth_info info;
+      os_result r = os_eth_get_info(ctx->handle, &info);
+      if (r.code == OS_OK)
+        {
+          if (info.ifname[0] != '\0' && strcmp(info.ifname, "eth0") != 0)
+            {
+              atomic_fetch_add(&ctx->bad_ifname, 1u);
+            }
+          atomic_fetch_add(&ctx->ok_reads, 1u);
+        }
+    }
+  return 0u;
+}
+
+typedef struct b4_bridge_cas_ctx
+{
+  os_netdev_bridge              *bridge;
+  const os_netdev_bridge_ops    *ops;
+  const os_netdev_bridge_config *cfg;
+  atomic_bool                   *go;
+  atomic_uint                   *ready;
+  os_result                      res;
+} b4_bridge_cas_ctx;
+
+static DWORD WINAPI b4_bridge_cas_worker(LPVOID arg)
+{
+  b4_bridge_cas_ctx *ctx = (b4_bridge_cas_ctx *)arg;
+
+  atomic_fetch_add(ctx->ready, 1u);
+  while (!atomic_load(ctx->go))
+    {
+      SwitchToThread();
+    }
+  ctx->res = os_netdev_bridge_register(ctx->bridge, ctx->ops, ctx->cfg);
+  return 0u;
+}
+
+typedef struct b4_eth_block_listener
+{
+  os_eth_listener base;
+  sem_t           entered_sem;
+  sem_t           release_sem;
+} b4_eth_block_listener;
+
+static void b4_eth_block_cb(os_eth_listener *self, uint32_t events)
+{
+  b4_eth_block_listener *bl =
+    OS_CONTAINER_OF(self, b4_eth_block_listener, base);
+  (void)events;
+  (void)nxsem_post(&bl->entered_sem);
+  (void)nxsem_wait_uninterruptible(&bl->release_sem);
+}
+
+static DWORD WINAPI b4_eth_reset_worker(LPVOID arg)
+{
+  (void)arg;
+  os_eth_family_reset();
+  return 0u;
+}
+
+typedef struct r2_eth_reg_race_ctx
+{
+  const os_device_desc *desc;
+  os_eth_backend       *hw;
+  atomic_uint          *ready;
+  atomic_bool          *go;
+  os_eth_dev           *out;
+} r2_eth_reg_race_ctx;
+
+static DWORD WINAPI r2_eth_reg_race_worker(LPVOID arg)
+{
+  r2_eth_reg_race_ctx *ctx = (r2_eth_reg_race_ctx *)arg;
+
+  atomic_fetch_add(ctx->ready, 1u);
+  while (!atomic_load(ctx->go))
+    {
+      SwitchToThread();
+    }
+  ctx->out = os_eth_backend_register(ctx->desc, ctx->hw);
+  return 0u;
+}
+
+typedef struct r2_bridge_unreg_ctx
+{
+  os_netdev_bridge *bridge;
+  atomic_uint      *ready;
+  atomic_bool      *go;
+} r2_bridge_unreg_ctx;
+
+static DWORD WINAPI r2_bridge_unreg_worker(LPVOID arg)
+{
+  r2_bridge_unreg_ctx *ctx = (r2_bridge_unreg_ctx *)arg;
+
+  atomic_fetch_add(ctx->ready, 1u);
+  while (!atomic_load(ctx->go))
+    {
+      SwitchToThread();
+    }
+  while (!os_netdev_bridge_is_registered(ctx->bridge))
+    {
+      SwitchToThread();
+    }
+  os_netdev_bridge_unregister(ctx->bridge);
+  return 0u;
+}
+#endif
+
+static void b4_eth_dummy_cb(os_eth_listener *self, uint32_t events)
+{
+  (void)self;
+  (void)events;
+}
+
+static int test_b4_eth_ifname_race_isr_reset_and_bridge_cas(void)
+{
+  os_eth_dev *eth_dev;
+  os_phy_info pinfo;
+  os_eth h = OS_ETH_INVALID;
+  os_eth_info info;
+  os_netdev_bridge_ops dummy_ops;
+  os_netdev_bridge_config bcfg;
+
+  os_eth_family_reset();
+  reset_fixture();
+
+  memset(&pinfo, 0, sizeof(pinfo));
+  pinfo.phy_addr = 1u;
+  pinfo.phy_id = 0x00000128u;
+
+  /* 1. [ETH-P2-1] Before phy_attached, os_eth_get_info() leaves ifname empty */
+  eth_dev = os_eth_backend_register(&g_eth_dev_desc, &g_mac.base);
+  TEST_CHECK(eth_dev != NULL);
+  g_mac.eth_dev = eth_dev;
+  g_phy.parent_eth = eth_dev;
+  TEST_CHECK(os_eth_open_device(&g_eth_dev_desc, &h).code == OS_OK);
+  snprintf(eth_dev->bridge.ifname, sizeof(eth_dev->bridge.ifname), "stale0");
+  TEST_CHECK(os_eth_get_info(h, &info).code == OS_OK);
+  TEST_CHECK(info.ifname[0] == '\0');
+  eth_dev->bridge.ifname[0] = '\0';
+
+  /* 2. [ETH-P2-2] os_eth_family_reset() called in ISR is a no-op */
+  TEST_CHECK(os_eth_attach_phy(eth_dev, &g_phy.base, &pinfo).code == OS_OK);
+  TEST_CHECK(os_eth_get_info(h, &info).code == OS_OK);
+  TEST_CHECK(strcmp(info.ifname, "eth0") == 0);
+  dummy_ops = *eth_dev->bridge.ops;
+
+  g_host_in_isr = true;
+  os_eth_family_reset();
+  g_host_in_isr = false;
+  TEST_CHECK(os_netdev_bridge_is_registered(&eth_dev->bridge));
+  TEST_CHECK(os_eth_get_info(h, &info).code == OS_OK);
+  TEST_CHECK(strcmp(info.ifname, "eth0") == 0);
+
+#ifdef _WIN32
+  /* 3. [ETH-P3-2] Authentic blocking listener callback + concurrent
+   * os_eth_family_reset(): set_listener attach during Pass 1b -> UNAVAILABLE.
+   */
+  {
+    os_typed_dev_sync *sync =
+      (os_typed_dev_sync *)(uintptr_t)eth_dev->sync_storage;
+    b4_eth_block_listener bl;
+    os_eth_listener attach_l = { .on_event = b4_eth_dummy_cb };
+    poll_thread_arg parg = { eth_dev };
+    HANDLE th_poll;
+    HANDLE th_rst;
+    os_result lres;
+
+    memset(&bl, 0, sizeof(bl));
+    bl.base.on_event = b4_eth_block_cb;
+    TEST_CHECK(nxsem_init(&bl.entered_sem, 0, 0) == 0);
+    TEST_CHECK(nxsem_init(&bl.release_sem, 0, 0) == 0);
+    TEST_CHECK(os_netdev_bridge_host_ifup(&eth_dev->bridge) == 0);
+    TEST_CHECK(os_eth_set_listener(h, &bl.base, OS_ETH_EV_LINK_UP).code ==
+               OS_OK);
+
+    g_phy.desired_status.link_up = true;
+    g_phy.desired_status.full_duplex = true;
+    g_phy.desired_status.speed_mbps = 100u;
+    th_poll = CreateThread(NULL, 0, poll_link_thread_proc, &parg, 0, NULL);
+    TEST_CHECK(th_poll != NULL);
+    TEST_CHECK(nxsem_wait_uninterruptible(&bl.entered_sem) == 0);
+
+    th_rst = CreateThread(NULL, 0, b4_eth_reset_worker, NULL, 0, NULL);
+    TEST_CHECK(th_rst != NULL);
+    for (;;)
+      {
+        bool resetting;
+        irqstate_t flags = spin_lock_irqsave(&sync->session.lock);
+        resetting = os_typed_session_is_resetting_locked(&sync->session);
+        spin_unlock_irqrestore(&sync->session.lock, flags);
+        if (resetting)
+          {
+            break;
+          }
+        SwitchToThread();
+      }
+
+    lres = os_eth_set_listener(h, &attach_l, OS_ETH_EV_LINK_UP);
+    TEST_CHECK(lres.code == OS_UNAVAILABLE);
+
+    (void)nxsem_post(&bl.release_sem);
+    TEST_CHECK(WaitForSingleObject(th_poll, 5000u) == WAIT_OBJECT_0);
+    TEST_CHECK(WaitForSingleObject(th_rst, 5000u) == WAIT_OBJECT_0);
+    CloseHandle(th_poll);
+    CloseHandle(th_rst);
+    (void)nxsem_destroy(&bl.entered_sem);
+    (void)nxsem_destroy(&bl.release_sem);
+    TEST_CHECK(os_eth_get_info(h, &info).code == OS_NOT_FOUND);
+  }
+#else
+  (void)b4_eth_dummy_cb;
+  TEST_CHECK(os_eth_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+  os_eth_family_reset();
+#endif
+
+#ifdef _WIN32
+  /* 4. [ETH-P2-1] Concurrent get_info() vs attach_phy() / family_reset() */
+  {
+    uint32_t iter;
+    for (iter = 0u; iter < 16u; iter++)
+      {
+        b4_eth_info_reader_ctx rctx;
+        HANDLE th;
+
+        reset_fixture();
+        eth_dev = os_eth_backend_register(&g_eth_dev_desc, &g_mac.base);
+        TEST_CHECK(eth_dev != NULL);
+        TEST_CHECK(os_eth_open_device(&g_eth_dev_desc, &h).code == OS_OK);
+
+        memset(&rctx, 0, sizeof(rctx));
+        rctx.handle = h;
+        atomic_store(&rctx.stop, false);
+        th = CreateThread(NULL, 0, b4_eth_info_reader_proc, &rctx, 0, NULL);
+        TEST_CHECK(th != NULL);
+
+        while (atomic_load(&rctx.ok_reads) == 0u)
+          {
+            SwitchToThread();
+          }
+        TEST_CHECK(os_eth_attach_phy(eth_dev, &g_phy.base, &pinfo).code ==
+                   OS_OK);
+        if ((iter & 1u) != 0u)
+          {
+            SwitchToThread();
+          }
+        os_eth_family_reset();
+
+        atomic_store(&rctx.stop, true);
+        WaitForSingleObject(th, INFINITE);
+        CloseHandle(th);
+        TEST_CHECK(atomic_load(&rctx.bad_ifname) == 0u);
+      }
+  }
+
+  /* 5. [ETH-P3-1] Concurrent os_netdev_bridge_register() CAS: exactly 1 OK */
+  {
+    os_netdev_bridge br;
+    uint32_t round;
+
+    memset(&bcfg, 0, sizeof(bcfg));
+    bcfg.ifname_prefix = "cas";
+    memcpy(bcfg.mac, k_uid_mac, 6u);
+    bcfg.tx_quota = 4u;
+    bcfg.rx_quota = 4u;
+    bcfg.work_queue = 0u;
+    bcfg.err_domain = OS_DOMAIN_NET;
+
+    for (round = 0u; round < 32u; round++)
+      {
+        b4_bridge_cas_ctx w[4];
+        HANDLE th[4];
+        atomic_bool go = false;
+        atomic_uint ready = 0u;
+        uint32_t ok_cnt = 0u;
+        uint32_t busy_cnt = 0u;
+        uint32_t t;
+
+        memset(&br, 0, sizeof(br));
+        for (t = 0u; t < 4u; t++)
+          {
+            memset(&w[t], 0, sizeof(w[t]));
+            w[t].bridge = &br;
+            w[t].ops = &dummy_ops;
+            w[t].cfg = &bcfg;
+            w[t].go = &go;
+            w[t].ready = &ready;
+            th[t] = CreateThread(NULL, 0, b4_bridge_cas_worker, &w[t], 0, NULL);
+            TEST_CHECK(th[t] != NULL);
+          }
+        while (atomic_load(&ready) < 4u)
+          {
+            SwitchToThread();
+          }
+        atomic_store(&go, true);
+        for (t = 0u; t < 4u; t++)
+          {
+            WaitForSingleObject(th[t], INFINITE);
+            CloseHandle(th[t]);
+            if (w[t].res.code == OS_OK)
+              {
+                ok_cnt++;
+              }
+            else if (w[t].res.code == OS_BUSY)
+              {
+                busy_cnt++;
+              }
+          }
+        TEST_CHECK(ok_cnt == 1u && busy_cnt == 3u);
+        TEST_CHECK(os_netdev_bridge_is_registered(&br));
+        TEST_CHECK(br.reg_state == (uint8_t)OS_NETDEV_BRIDGE_REGISTERED);
+        os_netdev_bridge_unregister(&br);
+        TEST_CHECK(!os_netdev_bridge_is_registered(&br));
+        TEST_CHECK(br.reg_state == (uint8_t)OS_NETDEV_BRIDGE_IDLE);
+      }
+  }
+
+  /* 6. [ETH-R2-P2-1] Dual-thread concurrent os_eth_backend_register() race:
+   * round 0 cold-zeroed; rounds 1..15 post-reset WITHOUT memset (reuses
+   * session.lock via priv->lock_ready and preserves bridge storage).
+   */
+  {
+    uint32_t round;
+
+    reset_fixture();
+    for (round = 0u; round < 16u; round++)
+      {
+        r2_eth_reg_race_ctx rw[2];
+        HANDLE th[2];
+        atomic_uint ready = 0u;
+        atomic_bool go = false;
+        uint32_t win_cnt = 0u;
+        uint32_t t;
+
+        for (t = 0u; t < 2u; t++)
+          {
+            memset(&rw[t], 0, sizeof(rw[t]));
+            rw[t].desc = &g_eth_dev_desc;
+            rw[t].hw = &g_mac.base;
+            rw[t].ready = &ready;
+            rw[t].go = &go;
+            th[t] = CreateThread(NULL, 0, r2_eth_reg_race_worker, &rw[t],
+                                 0, NULL);
+            TEST_CHECK(th[t] != NULL);
+          }
+        while (atomic_load(&ready) < 2u)
+          {
+            SwitchToThread();
+          }
+        atomic_store(&go, true);
+        for (t = 0u; t < 2u; t++)
+          {
+            TEST_CHECK(WaitForSingleObject(th[t], 5000u) == WAIT_OBJECT_0);
+            CloseHandle(th[t]);
+            if (rw[t].out != NULL)
+              {
+                TEST_CHECK(rw[t].out == &g_eth_storage);
+                win_cnt++;
+              }
+          }
+        TEST_CHECK(win_cnt == 1u);
+        TEST_CHECK(os_eth_attach_phy(&g_eth_storage, &g_phy.base, &pinfo).code ==
+                   OS_OK);
+        TEST_CHECK(os_eth_open_device(&g_eth_dev_desc, &h).code == OS_OK);
+        TEST_CHECK(os_eth_get_info(h, &info).code == OS_OK);
+        TEST_CHECK(strcmp(info.ifname, "eth0") == 0);
+        TEST_CHECK(os_eth_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+        /* Deliberately omit reset_fixture()/memset(&g_eth_storage, ...) */
+        os_eth_family_reset();
+      }
+  }
+
+  /* 7. [ETH-R2-P3-1] Concurrent bridge register vs is_registered()->unregister:
+   * reg_state=REGISTERED publishes strictly BEFORE registered=true under lock,
+   * so once is_registered() returns true unregister() MUST succeed (never stuck
+   * REGISTERED).
+   */
+  {
+    os_netdev_bridge br;
+    uint32_t round;
+
+    memset(&br, 0, sizeof(br));
+    for (round = 0u; round < 64u; round++)
+      {
+        b4_bridge_cas_ctx reg_ctx;
+        r2_bridge_unreg_ctx unreg_ctx;
+        atomic_uint ready = 0u;
+        atomic_bool go = false;
+        HANDLE th_reg;
+        HANDLE th_unreg;
+
+        memset(&reg_ctx, 0, sizeof(reg_ctx));
+        reg_ctx.bridge = &br;
+        reg_ctx.ops = &dummy_ops;
+        reg_ctx.cfg = &bcfg;
+        reg_ctx.ready = &ready;
+        reg_ctx.go = &go;
+
+        memset(&unreg_ctx, 0, sizeof(unreg_ctx));
+        unreg_ctx.bridge = &br;
+        unreg_ctx.ready = &ready;
+        unreg_ctx.go = &go;
+
+        th_reg = CreateThread(NULL, 0, b4_bridge_cas_worker, &reg_ctx, 0, NULL);
+        th_unreg = CreateThread(NULL, 0, r2_bridge_unreg_worker, &unreg_ctx,
+                                0, NULL);
+        TEST_CHECK(th_reg != NULL && th_unreg != NULL);
+        while (atomic_load(&ready) < 2u)
+          {
+            SwitchToThread();
+          }
+        atomic_store(&go, true);
+        TEST_CHECK(WaitForSingleObject(th_reg, 5000u) == WAIT_OBJECT_0);
+        TEST_CHECK(WaitForSingleObject(th_unreg, 5000u) == WAIT_OBJECT_0);
+        CloseHandle(th_reg);
+        CloseHandle(th_unreg);
+
+        TEST_CHECK(reg_ctx.res.code == OS_OK);
+        TEST_CHECK(!os_netdev_bridge_is_registered(&br));
+        TEST_CHECK(br.reg_state == (uint8_t)OS_NETDEV_BRIDGE_IDLE);
+      }
+  }
+#else
+  (void)dummy_ops;
+  (void)bcfg;
+#endif
+
+  os_eth_family_reset();
+  return 0;
+}
+
 int main(void)
 {
   if (test_eth_full_lifecycle() != 0)
@@ -1604,6 +2547,18 @@ int main(void)
       return 1;
     }
   if (test_eth_boot_integration() != 0)
+    {
+      return 1;
+    }
+  if (test_w5_eth_ifdown_mdio_lock_serialization() != 0)
+    {
+      return 1;
+    }
+  if (test_w5_eth_bridge_dup_register_prefix_and_tls_fault() != 0)
+    {
+      return 1;
+    }
+  if (test_b4_eth_ifname_race_isr_reset_and_bridge_cas() != 0)
     {
       return 1;
     }

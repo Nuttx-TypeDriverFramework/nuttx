@@ -23,9 +23,7 @@ struct os_mtd_port
   uint64_t write_bytes;
   uint64_t erase_bytes;
   uint32_t error_count;
-  bool xip_active;
   bool initialized;
-  bool registered;
   _Alignas(uint64_t) uint64_t sync_storage[32];
 };
 

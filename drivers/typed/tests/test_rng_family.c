@@ -19,6 +19,9 @@
 #include <nuttx/typed/rng.h>
 #include <nuttx/typed/types.h>
 
+#include <errno.h>
+#include <host_fault_inject.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -775,8 +778,10 @@ static int test_contention_abort_and_close_drain(void)
   TEST_CHECK(test_thread_start(&tc, close_worker_fn, &cw1));
   test_sleep_ms(20u);
 
-  /* Concurrent second close on same handle -> OS_BUSY */
-  TEST_CHECK(os_rng_close(h1, OS_DEADLINE_IMMEDIATE).code == OS_BUSY);
+  /* Concurrent second close returns OS_NOT_FOUND under unified
+   * os_typed_msess_close() contract.
+   */
+  TEST_CHECK(os_rng_close(h1, OS_DEADLINE_IMMEDIATE).code == OS_NOT_FOUND);
 
   /* Sibling open MUST NOT stall while h1 is draining */
   TEST_CHECK(os_rng_open_device(&g_dev_desc, &h3).code == OS_OK && h3.v != 0u);
@@ -972,6 +977,212 @@ static int test_registration_and_isr_guards(void)
   return 0;
 }
 
+/* =========================================================================
+ * 7. Wave 2A Regressions: Spurious OS_OK Reset, Re-Register & Word Zeroize
+ * =========================================================================
+ */
+
+_Static_assert(CONFIG_OS_RNG_SLICE_BYTES > 0u,
+               "CONFIG_OS_RNG_SLICE_BYTES must be positive");
+
+typedef struct rng_reset_fault_ctx
+{
+  int         inject_err;
+  uint32_t    inject_count;
+  uint32_t    worker_hits;
+  atomic_bool started;
+  atomic_bool done;
+} rng_reset_fault_ctx;
+
+static test_thread_ret_t TEST_THREAD_CALL rng_reset_fault_worker(void *p)
+{
+  rng_reset_fault_ctx *ctx = (rng_reset_fault_ctx *)p;
+
+  host_fault_inject_reset();
+  host_fault_inject_sem_wait_err(ctx->inject_err, ctx->inject_count);
+  atomic_store(&ctx->started, true);
+  os_rng_family_reset();
+  ctx->worker_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  atomic_store(&ctx->done, true);
+  return TEST_THREAD_RET_ZERO;
+}
+
+static int test_wave2a_multisession_reset_spurious_wakeup(void)
+{
+  static const int k_errs[2] = { 0, -ECANCELED };
+  uint8_t buf1[CONFIG_OS_RNG_SLICE_BYTES * 2u];
+  uint8_t buf2[CONFIG_OS_RNG_SLICE_BYTES * 2u];
+  size_t round;
+
+  for (round = 0u; round < 2u; round++)
+    {
+      os_rng h1 = OS_RNG_INVALID;
+      os_rng h2 = OS_RNG_INVALID;
+      fill_worker_arg w1;
+      fill_worker_arg w2;
+      rng_reset_fault_ctx rctx;
+      test_thread_t t1;
+      test_thread_t t2;
+      test_thread_t tr;
+
+      TEST_CHECK(mock_setup(H723_CAPS, 4u, UINT32_C(48000000)) == 0);
+      TEST_CHECK(os_rng_open_device(&g_dev_desc, &h1).code == OS_OK);
+      TEST_CHECK(os_rng_open_device(&g_dev_desc, &h2).code == OS_OK);
+
+      memset(buf1, 0xA5, sizeof(buf1));
+      memset(buf2, 0x5A, sizeof(buf2));
+      g_mock.generate_calls = 0u;
+      g_mock.gate_enabled = true;
+      g_mock.gate_on_call = 1u;
+
+      w1.handle = h1;
+      w1.buf = buf1;
+      w1.len = sizeof(buf1);
+      w1.deadline = OS_DEADLINE_INFINITE;
+
+      w2.handle = h2;
+      w2.buf = buf2;
+      w2.len = sizeof(buf2);
+      w2.deadline = OS_DEADLINE_INFINITE;
+
+      TEST_CHECK(test_thread_start(&t1, fill_worker_fn, &w1));
+      TEST_CHECK(nxsem_wait_uninterruptible(&g_mock.entered_sem) == 0);
+      TEST_CHECK(test_thread_start(&t2, fill_worker_fn, &w2));
+      test_sleep_ms(10u);
+
+      memset(&rctx, 0, sizeof(rctx));
+      rctx.inject_err = k_errs[round];
+      rctx.inject_count = 3u;
+      atomic_store(&rctx.started, false);
+      atomic_store(&rctx.done, false);
+
+      TEST_CHECK(test_thread_start(&tr, rng_reset_fault_worker, &rctx));
+      while (!atomic_load(&rctx.started))
+        {
+          test_sleep_ms(1u);
+        }
+      test_sleep_ms(15u);
+      TEST_CHECK(!atomic_load(&rctx.done));
+
+      g_mock.gate_enabled = false;
+      (void)nxsem_post(&g_mock.release_sem);
+      TEST_CHECK(test_thread_join(t1));
+      TEST_CHECK(test_thread_join(t2));
+      TEST_CHECK(test_thread_join(tr));
+
+      TEST_CHECK(rctx.worker_hits == 3u);
+      TEST_CHECK(w1.result.code == OS_CANCELLED &&
+                 buf_is_all_zero(buf1, sizeof(buf1)));
+      TEST_CHECK(w2.result.code == OS_CANCELLED &&
+                 buf_is_all_zero(buf2, sizeof(buf2)));
+      TEST_CHECK(g_mock.session_close_calls == 1u);
+      TEST_CHECK(g_mock.backend.owner == NULL);
+      mock_teardown();
+    }
+
+  return 0;
+}
+
+static int test_wave2a_reregister_bounds_and_word_zeroize(void)
+{
+  enum { k_sess_cnt = 72 };
+  os_rng handles[k_sess_cnt];
+  mock_rng_hw alt_hw;
+  os_rng_info info;
+  os_rng h = OS_RNG_INVALID;
+  uint32_t u32_out;
+  uint64_t u64_out;
+  os_deadline expired = { 1u };
+  size_t i;
+  size_t j;
+
+  TEST_CHECK(mock_setup(H743_CAPS, 4u, UINT32_C(48000000)) == 0);
+
+  memset(&alt_hw, 0, sizeof(alt_hw));
+  alt_hw.backend.ops = &g_mock_ops;
+  alt_hw.backend.info.caps = H723_CAPS;
+  alt_hw.backend.info.clock_hz = UINT32_C(64000000);
+  alt_hw.backend.info.word_bytes = 8u;
+
+  /* Active session rejects re-registration without mutating hw/info */
+  TEST_CHECK(os_rng_open_device(&g_dev_desc, &h).code == OS_OK);
+  TEST_CHECK(os_rng_register_device(&g_dev_desc, &alt_hw.backend).code == OS_BUSY);
+  TEST_CHECK(alt_hw.backend.owner == NULL);
+  TEST_CHECK(g_mock.backend.owner == &g_dev_storage);
+  TEST_CHECK(os_rng_get_info(h, &info).code == OS_OK);
+  TEST_CHECK(info.caps == H743_CAPS &&
+             info.clock_hz == UINT32_C(48000000) &&
+             info.word_bytes == 4u);
+
+  /* read_u32 / read_u64 error paths must always zero *out */
+  g_mock.empty_fifo_on_immediate = true;
+  u32_out = UINT32_C(0xDEADBEEF);
+  TEST_CHECK(os_rng_read_u32(h, &u32_out, OS_DEADLINE_IMMEDIATE).code == OS_BUSY &&
+             u32_out == 0u);
+  u64_out = UINT64_C(0xDEADBEEFCAFEBABE);
+  TEST_CHECK(os_rng_read_u64(h, &u64_out, OS_DEADLINE_IMMEDIATE).code == OS_BUSY &&
+             u64_out == 0u);
+  g_mock.empty_fifo_on_immediate = false;
+
+  u32_out = UINT32_C(0x12345678);
+  TEST_CHECK(os_rng_read_u32(h, &u32_out, expired).code == OS_TIMEOUT &&
+             u32_out == 0u);
+  u64_out = UINT64_C(0x123456789ABCDEF0);
+  TEST_CHECK(os_rng_read_u64(h, &u64_out, expired).code == OS_TIMEOUT &&
+             u64_out == 0u);
+
+  g_mock.seed_fault_latched = true;
+  u32_out = UINT32_C(0xCAFEBABE);
+  TEST_CHECK(os_rng_read_u32(h, &u32_out, OS_DEADLINE_INFINITE).code == OS_IO_ERROR &&
+             u32_out == 0u);
+  u64_out = UINT64_C(0xCAFEBABE01020304);
+  TEST_CHECK(os_rng_read_u64(h, &u64_out, OS_DEADLINE_INFINITE).code == OS_IO_ERROR &&
+             u64_out == 0u);
+  g_mock.seed_fault_latched = false;
+
+  TEST_CHECK(os_rng_close(h, OS_DEADLINE_INFINITE).code == OS_OK);
+
+  /* Idle re-registration swaps backend atomically, clears old owner, and skips nxsem_init */
+  host_fault_inject_reset();
+  host_fault_inject_sem_init_err(-ENOMEM, 1u);
+  TEST_CHECK(os_rng_register_device(&g_dev_desc, &alt_hw.backend).code == OS_OK);
+  TEST_CHECK(host_fault_inject_sem_init_hits() == 0u);
+  host_fault_inject_reset();
+  TEST_CHECK(g_mock.backend.owner == NULL &&
+             alt_hw.backend.owner == &g_dev_storage);
+  TEST_CHECK(os_rng_open_device(&g_dev_desc, &h).code == OS_OK);
+  TEST_CHECK(os_rng_get_info(h, &info).code == OS_OK);
+  TEST_CHECK(info.caps == H723_CAPS &&
+             info.clock_hz == UINT32_C(64000000) &&
+             info.word_bytes == 8u);
+  TEST_CHECK(os_rng_close(h, OS_DEADLINE_INFINITE).code == OS_OK);
+  TEST_CHECK(alt_hw.session_open_calls == 1u &&
+             alt_hw.session_close_calls == 1u);
+
+  /* Restore primary backend and test dynamic slot table expansion (72) */
+  TEST_CHECK(os_rng_register_device(&g_dev_desc, &g_mock.backend).code == OS_OK);
+  for (i = 0u; i < (size_t)k_sess_cnt; i++)
+    {
+      TEST_CHECK(os_rng_open_device(&g_dev_desc, &handles[i]).code == OS_OK);
+      TEST_CHECK((handles[i].v & 0xFFFFu) != 0u);
+      for (j = 0u; j < i; j++)
+        {
+          TEST_CHECK((handles[i].v & 0xFFFFu) != (handles[j].v & 0xFFFFu));
+        }
+    }
+
+  for (i = 0u; i < (size_t)k_sess_cnt; i++)
+    {
+      TEST_CHECK(os_rng_close(handles[i], OS_DEADLINE_INFINITE).code == OS_OK);
+      TEST_CHECK(os_rng_close(handles[i], OS_DEADLINE_IMMEDIATE).code ==
+                 OS_NOT_FOUND);
+    }
+
+  mock_teardown();
+  return 0;
+}
+
 int main(void)
 {
   TEST_CHECK(test_lifecycle_parking_and_out_zeroing() == 0);
@@ -980,7 +1191,9 @@ int main(void)
   TEST_CHECK(test_contention_abort_and_close_drain() == 0);
   TEST_CHECK(test_dual_thread_and_family_reset_leak_free() == 0);
   TEST_CHECK(test_registration_and_isr_guards() == 0);
+  TEST_CHECK(test_wave2a_multisession_reset_spurious_wakeup() == 0);
+  TEST_CHECK(test_wave2a_reregister_bounds_and_word_zeroize() == 0);
 
-  printf("PASS: test_rng_family (all 6 suites passed)\n");
+  printf("PASS: test_rng_family (all 8 suites passed)\n");
   return 0;
 }

@@ -4,6 +4,7 @@
 
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 #include <drivers/typed/core/internal.h>
+#include <drivers/typed/core/multi_session.h>
 #include <drivers/typed/jpeg/jpeg_internal.h>
 
 #include <nuttx/typed/backend/jpeg.h>
@@ -13,77 +14,68 @@
 #include <nuttx/typed/jpeg.h>
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/surface.h>
-#include <stdatomic.h>
 #include <string.h>
 
 /* Lock hierarchy (strictly monotone across all paths):
- *   lifecycle_lock (os_typed_pi_lock)
- *     < hw_owner (FIFO waiter queue: multi-session serialization)
- *       < g_jpeg_registry.lock
- *         < priv->lock
- *           < backend internal lock
+ *   msess.lifecycle_lock < hw_gate
+ *     < g_jpeg_reg.reg.lock < msess.lock < backend internal lock
  */
-
-typedef struct jpeg_close_waiter
-{
-  sem_t sem;
-  bool  poster_claiming;
-} jpeg_close_waiter;
-
-struct os_jpeg_session
-{
-  struct os_jpeg_session *next;
-  jpeg_close_waiter      *close_waiter;
-  uint32_t                active_ops;
-  uint32_t                abort_seq;
-  uint16_t                session_id;
-  uint16_t                generation;
-  bool                    open;
-  bool                    closing;
-  bool                    close_in_progress;
-};
-
-typedef struct jpeg_hw_waiter
-{
-  struct jpeg_hw_waiter  *next;
-  struct jpeg_hw_waiter  *wake_next;
-  sem_t                   sem;
-  struct os_jpeg_session *session;
-  bool                    granted;
-  bool                    poster_claiming;
-} jpeg_hw_waiter;
 
 typedef struct jpeg_sync_priv
 {
-  spinlock_t              lock;
-  os_typed_pi_lock        lifecycle_lock;
-  os_typed_reg_node       reg_node;
-  jpeg_hw_waiter         *wait_head;
-  struct os_jpeg_session *hw_owner;
-  atomic_bool             cancel_flag;
-  uint16_t                hw_surface_align;
+  os_typed_msess_dev msess;
+  os_typed_fifo_gate hw_gate;
+  uint16_t           hw_surface_align;
+  bool               cancel_flag; /* Atomic single source of truth */
 } jpeg_sync_priv;
 
+typedef struct jpeg_reg_pending
+{
+  os_typed_msess_reg_ctx base;
+  os_jpeg_dev           *d;
+  os_jpeg_backend       *backend;
+  uint32_t               caps;
+  uint16_t               raw_surf_align;
+  uint16_t               raw_src_align;
+  uint16_t               eff_align;
+} jpeg_reg_pending;
+
+typedef struct jpeg_decode_plan
+{
+  os_jpeg_parsed_header parsed;
+  uintptr_t             dst_pixel_bus_addr;
+  uint16_t              dst_x;
+  uint16_t              dst_y;
+  uint16_t              copy_w;
+  uint16_t              copy_h;
+  bool                  inject_dht;
+} jpeg_decode_plan;
+
+typedef struct jpeg_encode_plan
+{
+  uintptr_t      src_pixel_bus_addr;
+  os_jpeg_chroma chroma;
+  uint16_t       sx;
+  uint16_t       sy;
+  uint16_t       enc_w;
+  uint16_t       enc_h;
+  uint8_t        quality;
+} jpeg_encode_plan;
+
 _Static_assert(sizeof(os_jpeg) == 4u, "os_jpeg handle must be 4 bytes");
+_Static_assert(OS_DMA_MASTER_CPU == 0u, "OS_DMA_MASTER_CPU must be 0");
 _Static_assert(sizeof(jpeg_sync_priv) <=
                  sizeof(((struct os_jpeg_dev *)0)->sync_storage),
                "os_jpeg_dev.sync_storage too small for jpeg_sync_priv");
 _Static_assert(_Alignof(jpeg_sync_priv) <= _Alignof(uint64_t),
                "os_jpeg_dev.sync_storage alignment mismatch");
 
-static os_typed_registry g_jpeg_registry = OS_TYPED_REGISTRY_INIT;
-static uint16_t g_jpeg_next_session_id;
-static uint16_t g_jpeg_next_session_gen;
+static os_typed_msess_registry g_jpeg_reg = OS_TYPED_MSESS_REGISTRY_INIT;
 
 /* =========================================================================
- * Container, Alignment & Session Lookup Helpers
+ * Container, Alignment & Session Helpers
  * =========================================================================
  */
-
-static inline bool is_pow2_or_zero_u16(uint16_t v)
-{
-  return v == 0u || (v & (uint16_t)(v - 1u)) == 0u;
-}
 
 static inline jpeg_sync_priv *dev_priv(os_jpeg_dev *d)
 {
@@ -95,421 +87,205 @@ static inline const jpeg_sync_priv *dev_priv_const(const os_jpeg_dev *d)
   return (const jpeg_sync_priv *)(uintptr_t)d->sync_storage;
 }
 
-static inline os_jpeg_dev *dev_from_reg_node(os_typed_reg_node *node)
+static inline os_jpeg_dev *dev_from_msess(os_typed_msess_dev *m)
 {
-  jpeg_sync_priv *priv = OS_CONTAINER_OF(node, jpeg_sync_priv, reg_node);
+  jpeg_sync_priv *priv = OS_CONTAINER_OF(m, jpeg_sync_priv, msess);
   return (os_jpeg_dev *)(uintptr_t)(
-      (uintptr_t)priv - offsetof(struct os_jpeg_dev, sync_storage));
+    (uintptr_t)priv - offsetof(struct os_jpeg_dev, sync_storage));
 }
 
-static inline void set_cancel_locked(os_jpeg_dev *d,
-                                     jpeg_sync_priv *priv,
-                                     bool value)
+static inline void set_cancel_flag(jpeg_sync_priv *priv, bool value)
 {
-  d->job_cancel_req = value;
-  atomic_store_explicit(&priv->cancel_flag, value, memory_order_release);
-}
-
-static struct os_jpeg_session *find_session_locked(uint16_t session_id,
-                                                   uint16_t gen,
-                                                   os_jpeg_dev **out_dev)
-{
-  os_typed_reg_node *node = g_jpeg_registry.head;
-
-  while (node != NULL)
-    {
-      os_jpeg_dev *d = dev_from_reg_node(node);
-      if (d->initialized)
-        {
-          struct os_jpeg_session *s = d->sessions_head;
-          while (s != NULL)
-            {
-              if (s->session_id == session_id && s->generation == gen)
-                {
-                  if (out_dev != NULL)
-                    {
-                      *out_dev = d;
-                    }
-                  return s;
-                }
-              s = s->next;
-            }
-        }
-      node = node->next;
-    }
-
-  return NULL;
-}
-
-static bool session_id_in_use_locked(uint16_t session_id)
-{
-  os_typed_reg_node *node = g_jpeg_registry.head;
-
-  while (node != NULL)
-    {
-      os_jpeg_dev *d = dev_from_reg_node(node);
-      if (d->initialized)
-        {
-          struct os_jpeg_session *s = d->sessions_head;
-          while (s != NULL)
-            {
-              if (s->session_id == session_id)
-                {
-                  return true;
-                }
-              s = s->next;
-            }
-        }
-      node = node->next;
-    }
-
-  return false;
+  __atomic_store_n(&priv->cancel_flag, value, __ATOMIC_RELEASE);
 }
 
 static os_result acquire_session_op(os_jpeg handle,
+                                    bool allow_isr,
                                     os_jpeg_dev **out_dev,
-                                    struct os_jpeg_session **out_sess,
+                                    os_typed_msess_node **out_node,
                                     uint32_t *out_abort_seq)
 {
-  uint16_t session_id;
-  uint16_t gen;
-  os_jpeg_dev *d = NULL;
-  jpeg_sync_priv *priv;
-  struct os_jpeg_session *sess;
-  irqstate_t list_flags;
-  irqstate_t flags;
+  os_typed_msess_dev *mdev = NULL;
+  os_result res;
 
-  if (!os_handle_unpack(handle.v, &session_id, &gen))
+  if (!allow_isr && os_typed_in_bad_thread_context())
     {
-      return jpeg_res(OS_NOT_FOUND);
+      return jpeg_res(OS_INVALID_CONTEXT);
     }
 
-  list_flags = spin_lock_irqsave(&g_jpeg_registry.lock);
-  sess = find_session_locked(session_id, gen, &d);
-  if (sess == NULL || d == NULL || !d->initialized)
-    {
-      spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
-      return jpeg_res(OS_NOT_FOUND);
-    }
-
-  priv = dev_priv(d);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!sess->open || sess->closing)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
-      return jpeg_res(OS_NOT_FOUND);
-    }
-
-  sess->active_ops++;
-  if (out_abort_seq != NULL)
-    {
-      *out_abort_seq = sess->abort_seq;
-    }
-  spin_unlock_irqrestore(&priv->lock, flags);
-  spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
-
-  *out_dev = d;
-  *out_sess = sess;
-  return OS_RESULT_OK;
+  res = os_typed_msess_acquire_op(&g_jpeg_reg, handle.v, OS_DOMAIN_JPEG,
+                                  allow_isr, false, out_abort_seq,
+                                  &mdev, out_node);
+  if (res.code == OS_OK) { *out_dev = dev_from_msess(mdev); }
+  return res;
 }
 
-static void release_session_op(os_jpeg_dev *d, struct os_jpeg_session *sess)
+static inline void release_session_op(os_jpeg_dev *d,
+                                      os_typed_msess_node *node)
 {
-  jpeg_sync_priv *priv = dev_priv(d);
-  jpeg_close_waiter *wake_cw = NULL;
-  irqstate_t flags = spin_lock_irqsave(&priv->lock);
-
-  if (sess->active_ops > 0u)
-    {
-      sess->active_ops--;
-    }
-
-  if (sess->closing && sess->active_ops == 0u && sess->close_waiter != NULL)
-    {
-      wake_cw = sess->close_waiter;
-      sess->close_waiter = NULL;
-      wake_cw->poster_claiming = true;
-    }
-
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  if (wake_cw != NULL)
-    {
-      (void)nxsem_post(&wake_cw->sem);
-    }
+  os_typed_msess_release_op(&dev_priv(d)->msess, node);
 }
 
 /* =========================================================================
- * FIFO Hardware Ownership Waiter Queue (poster_claiming UAF-proof fence)
+ * Multi-Session Lifecycle & FIFO Hardware Gate Callbacks
  * =========================================================================
  */
 
-static jpeg_hw_waiter *detach_session_waiters_locked(
-    jpeg_sync_priv *priv,
-    const struct os_jpeg_session *sess)
+static os_result jpeg_on_first_open(os_typed_msess_dev *msess,
+                                    os_typed_msess_node *first_node)
 {
-  jpeg_hw_waiter **pp = &priv->wait_head;
-  jpeg_hw_waiter *wake_head = NULL;
-  jpeg_hw_waiter **wake_tail = &wake_head;
+  jpeg_sync_priv *priv = OS_CONTAINER_OF(msess, jpeg_sync_priv, msess);
+  os_jpeg_dev *d = dev_from_msess(msess);
+  irqstate_t flags;
+  (void)first_node;
 
-  while (*pp != NULL)
+  if (d->hw->ops->session_open != NULL)
     {
-      jpeg_hw_waiter *cur = *pp;
-      if (sess == NULL || cur->session == sess)
-        {
-          *pp = cur->next;
-          cur->next = NULL;
-          cur->poster_claiming = true;
-          cur->wake_next = NULL;
-          *wake_tail = cur;
-          wake_tail = &cur->wake_next;
-        }
-      else
-        {
-          pp = &cur->next;
-        }
+      os_result res = os_typed_norm_res(d->hw->ops->session_open(d->hw),
+                                        OS_DOMAIN_JPEG);
+      if (res.code != OS_OK) { return res; }
     }
 
-  return wake_head;
+  flags = spin_lock_irqsave(&msess->lock);
+  os_typed_fifo_gate_init(&priv->hw_gate);
+  d->job_active = false;
+  set_cancel_flag(priv, false);
+  d->faulted = false;
+  spin_unlock_irqrestore(&msess->lock, flags);
+  return OS_RESULT_OK;
 }
 
-static void post_detached_waiters(jpeg_hw_waiter *wake_head)
+static void jpeg_on_last_close(os_typed_msess_dev *msess)
 {
-  while (wake_head != NULL)
+  jpeg_sync_priv *priv = OS_CONTAINER_OF(msess, jpeg_sync_priv, msess);
+  os_jpeg_dev *d = dev_from_msess(msess);
+  bool in_reset = !__atomic_load_n(&msess->initialized, __ATOMIC_ACQUIRE);
+  irqstate_t flags;
+
+  if (d->hw != NULL && d->hw->ops != NULL)
     {
-      jpeg_hw_waiter *next = wake_head->wake_next;
-      wake_head->wake_next = NULL;
-      (void)nxsem_post(&wake_head->sem);
-      wake_head = next;
+      if (in_reset && d->hw->ops->abort_hw != NULL)
+        {
+          (void)d->hw->ops->abort_hw(d->hw);
+        }
+      if (d->hw->ops->session_close != NULL)
+        {
+          d->hw->ops->session_close(d->hw);
+        }
     }
+
+  flags = spin_lock_irqsave(&msess->lock);
+  d->faulted = false;
+  d->job_active = false;
+  set_cancel_flag(priv, false);
+  spin_unlock_irqrestore(&msess->lock, flags);
 }
 
-static void release_hw_owner(jpeg_sync_priv *priv)
+static os_typed_waiter *jpeg_on_abort_session_locked(
+  os_typed_msess_dev *msess,
+  os_typed_msess_node *node,
+  bool *out_need_post)
 {
-  jpeg_hw_waiter *next_owner = NULL;
-  irqstate_t flags = spin_lock_irqsave(&priv->lock);
+  jpeg_sync_priv *priv = OS_CONTAINER_OF(msess, jpeg_sync_priv, msess);
+  os_jpeg_dev *d = dev_from_msess(msess);
+  os_typed_waiter *ready;
 
-  if (priv->wait_head != NULL)
+  *out_need_post = false;
+  ready = os_typed_fifo_gate_abort_tag_locked(&priv->hw_gate, (uintptr_t)node,
+                                              true, OS_TYPED_WAIT_CANCELLED);
+  if (os_typed_fifo_gate_owner_locked(&priv->hw_gate) == (uintptr_t)node &&
+      d->job_active && !__atomic_load_n(&priv->cancel_flag, __ATOMIC_RELAXED))
     {
-      next_owner = priv->wait_head;
-      priv->wait_head = next_owner->next;
-      next_owner->next = NULL;
-      next_owner->granted = true;
-      next_owner->poster_claiming = true;
-      priv->hw_owner = next_owner->session;
-    }
-  else
-    {
-      priv->hw_owner = NULL;
+      set_cancel_flag(priv, true);
+      if (d->hw != NULL && d->hw->ops != NULL &&
+          d->hw->ops->signal_abort != NULL)
+        {
+          d->hw->ops->signal_abort(d->hw);
+        }
     }
 
-  spin_unlock_irqrestore(&priv->lock, flags);
+  return ready;
+}
 
-  if (next_owner != NULL)
+static void jpeg_on_reset_destroy(os_typed_msess_dev *msess)
+{
+  jpeg_sync_priv *priv = OS_CONTAINER_OF(msess, jpeg_sync_priv, msess);
+  os_jpeg_dev *d = dev_from_msess(msess);
+  irqstate_t flags = spin_lock_irqsave(&msess->lock);
+
+  os_typed_fifo_gate_init(&priv->hw_gate);
+  d->job_active = false;
+  d->faulted = false;
+  set_cancel_flag(priv, false);
+  if (d->hw != NULL)
     {
-      (void)nxsem_post(&next_owner->sem);
+      __atomic_store_n(&d->hw->owner, NULL, __ATOMIC_RELEASE);
+      d->hw = NULL;
     }
+  spin_unlock_irqrestore(&msess->lock, flags);
+}
+
+static const os_typed_msess_ops g_jpeg_msess_ops =
+{
+  .on_first_open           = jpeg_on_first_open,
+  .on_last_close           = jpeg_on_last_close,
+  .on_abort_session_locked = jpeg_on_abort_session_locked,
+  .on_reset_destroy        = jpeg_on_reset_destroy,
+  .timeout_policy          = OS_TYPED_MSESS_KEEP_CLOSING
+};
+
+static os_result jpeg_gate_check_locked(os_typed_fifo_gate *gate,
+                                        uintptr_t tag,
+                                        uint32_t start_abort_seq,
+                                        bool post_grant)
+{
+  jpeg_sync_priv *priv = OS_CONTAINER_OF(gate, jpeg_sync_priv, hw_gate);
+  const os_jpeg_dev *d = dev_from_msess(&priv->msess);
+  const os_typed_msess_node *node = (const os_typed_msess_node *)tag;
+  (void)post_grant;
+
+  if (os_typed_msess_is_aborted_locked(node, start_abort_seq))
+    {
+      return jpeg_res(OS_CANCELLED);
+    }
+  if (d->faulted)
+    {
+      return jpeg_err(OS_IO_ERROR, OS_JPEG_ERR_ABORT_TIMEOUT);
+    }
+  return OS_RESULT_OK;
 }
 
 static os_result acquire_hw_owner(os_jpeg_dev *d,
-                                  struct os_jpeg_session *sess,
+                                  os_typed_msess_node *node,
                                   uint32_t start_abort_seq,
                                   os_deadline deadline)
 {
   jpeg_sync_priv *priv = dev_priv(d);
-  jpeg_hw_waiter w;
-  jpeg_hw_waiter **tail;
-  os_result wres;
-  irqstate_t flags;
+  os_result res = os_typed_fifo_gate_acquire(&priv->hw_gate, &priv->msess.lock,
+                                             (uintptr_t)node, start_abort_seq,
+                                             deadline, OS_DOMAIN_JPEG,
+                                             jpeg_gate_check_locked);
 
-  flags = spin_lock_irqsave(&priv->lock);
-  if (sess->closing || sess->abort_seq != start_abort_seq)
+  if (res.code == OS_CANCELLED || res.code == OS_TIMEOUT)
     {
-      d->abort_count = os_typed_sat_add_u32(d->abort_count, 1u);
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return jpeg_res(OS_CANCELLED);
-    }
-
-  if (d->faulted)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return jpeg_err(OS_IO_ERROR, OS_JPEG_ERR_ABORT_TIMEOUT);
-    }
-
-  if (priv->hw_owner == NULL)
-    {
-      priv->hw_owner = sess;
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return OS_RESULT_OK;
-    }
-
-  memset(&w, 0, sizeof(w));
-  if (nxsem_init(&w.sem, 0, 0) != 0)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return jpeg_res(OS_NO_MEMORY);
-    }
-  (void)nxsem_set_protocol(&w.sem, SEM_PRIO_NONE);
-  w.session = sess;
-  tail = &priv->wait_head;
-  while (*tail != NULL)
-    {
-      tail = &(*tail)->next;
-    }
-  *tail = &w;
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  wres = os_typed_sem_wait_deadline(&w.sem, deadline, OS_DOMAIN_JPEG);
-
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!w.poster_claiming)
-    {
-      jpeg_hw_waiter **pp = &priv->wait_head;
-      uint16_t code = (wres.code != OS_OK) ? wres.code : OS_TIMEOUT;
-
-      while (*pp != NULL)
-        {
-          if (*pp == &w)
-            {
-              *pp = w.next;
-              w.next = NULL;
-              break;
-            }
-          pp = &(*pp)->next;
-        }
-      if (code == OS_TIMEOUT)
-        {
-          d->timeout_count = os_typed_sat_add_u32(d->timeout_count, 1u);
-        }
-      spin_unlock_irqrestore(&priv->lock, flags);
-      (void)nxsem_destroy(&w.sem);
-      return jpeg_res(code);
-    }
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  if (wres.code != OS_OK)
-    {
-      (void)os_typed_sem_wait_deadline(&w.sem,
-                                       OS_DEADLINE_INFINITE,
-                                       OS_DOMAIN_JPEG);
-    }
-  (void)nxsem_destroy(&w.sem);
-
-  if (w.granted)
-    {
-      bool cancelled;
-      bool faulted;
-
-      flags = spin_lock_irqsave(&priv->lock);
-      cancelled = sess->closing || (sess->abort_seq != start_abort_seq);
-      faulted = d->faulted;
-      if (cancelled)
+      irqstate_t flags = spin_lock_irqsave(&priv->msess.lock);
+      if (res.code == OS_CANCELLED)
         {
           d->abort_count = os_typed_sat_add_u32(d->abort_count, 1u);
         }
-      spin_unlock_irqrestore(&priv->lock, flags);
-
-      if (cancelled)
+      else
         {
-          release_hw_owner(priv);
-          return jpeg_res(OS_CANCELLED);
+          d->timeout_count = os_typed_sat_add_u32(d->timeout_count, 1u);
         }
-      if (faulted)
-        {
-          release_hw_owner(priv);
-          return jpeg_err(OS_IO_ERROR, OS_JPEG_ERR_ABORT_TIMEOUT);
-        }
-      return OS_RESULT_OK;
+      spin_unlock_irqrestore(&priv->msess.lock, flags);
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
-  d->abort_count = os_typed_sat_add_u32(d->abort_count, 1u);
-  spin_unlock_irqrestore(&priv->lock, flags);
-  return jpeg_res(OS_CANCELLED);
+  return res;
 }
 
-/* =========================================================================
- * Surface Descriptor Validation Helpers
- * =========================================================================
- */
-
-static inline bool band_canonical(uint16_t row0, uint16_t row1, uint16_t h)
+static inline void release_hw_owner(jpeg_sync_priv *priv)
 {
-  return (row0 == 0u && row1 == 0u) || (row0 < row1 && row1 <= h);
-}
-
-static inline bool band_overlaps(uint16_t a0, uint16_t a1,
-                                 uint16_t b0, uint16_t b1)
-{
-  return a0 < a1 && b0 < b1 && a0 < b1 && b0 < a1;
-}
-
-static bool surface_desc_valid(const os_surface *s,
-                               uintptr_t *out_cpu_base,
-                               uint32_t *out_bpp,
-                               uint32_t *out_used_bytes)
-{
-  uintptr_t base;
-  uint32_t bpp;
-  uint32_t used;
-
-  if (s == NULL || (s->flags & ~OS_SURFACE_VALID_FLAGS) != 0u ||
-      s->_map_state > OS_SURFACE_MAP_STATE_RO)
-    {
-      return false;
-    }
-
-  base = os_surface_cpu_addr_uptr(s);
-  bpp = os_pixel_format_bpp(s->format);
-  if (base == 0u || bpp == 0u || s->width == 0u || s->height == 0u ||
-      s->stride_bytes == 0u || s->size_bytes == 0u)
-    {
-      return false;
-    }
-
-  if (s->stride_bytes < (uint32_t)s->width * bpp ||
-      s->stride_bytes > (UINT32_MAX / (uint32_t)s->height))
-    {
-      return false;
-    }
-
-  used = s->stride_bytes * (uint32_t)s->height;
-  if (s->size_bytes < used ||
-      base > UINTPTR_MAX - ((size_t)s->size_bytes - 1u))
-    {
-      return false;
-    }
-
-  if (!band_canonical(s->_cpu_dirty_y0, s->_cpu_dirty_y1, s->height) ||
-      !band_canonical(s->_hw_dirty_y0, s->_hw_dirty_y1, s->height) ||
-      band_overlaps(s->_cpu_dirty_y0, s->_cpu_dirty_y1,
-                    s->_hw_dirty_y0, s->_hw_dirty_y1))
-    {
-      return false;
-    }
-
-  *out_cpu_base = base;
-  *out_bpp = bpp;
-  *out_used_bytes = used;
-  return true;
-}
-
-static bool encode_chroma_supported(os_jpeg_chroma chroma, uint32_t caps)
-{
-  switch (chroma)
-    {
-      case OS_JPEG_CHROMA_420:
-        return (caps & OS_JPEG_CAP_CHROMA_420) != 0u;
-      case OS_JPEG_CHROMA_422:
-        return (caps & OS_JPEG_CAP_CHROMA_422) != 0u;
-      case OS_JPEG_CHROMA_444:
-        return (caps & OS_JPEG_CAP_CHROMA_444) != 0u;
-      case OS_JPEG_CHROMA_GRAY:
-        return (caps & OS_JPEG_CAP_CHROMA_GRAY) != 0u;
-      default:
-        return false;
-    }
+  os_typed_fifo_gate_release(&priv->hw_gate, &priv->msess.lock);
 }
 
 /* =========================================================================
@@ -520,205 +296,56 @@ static bool encode_chroma_supported(os_jpeg_chroma chroma, uint32_t caps)
 bool os_jpeg_backend_is_cancelled(const os_jpeg_backend *backend)
 {
   const os_jpeg_dev *d;
-  const jpeg_sync_priv *priv;
 
-  if (backend == NULL || backend->owner == NULL)
-    {
-      return false;
-    }
-
-  d = backend->owner;
-  priv = dev_priv_const(d);
-  return atomic_load_explicit(&priv->cancel_flag, memory_order_acquire);
+  if (backend == NULL) { return false; }
+  d = __atomic_load_n(&backend->owner, __ATOMIC_ACQUIRE);
+  if (d == NULL) { return false; }
+  return __atomic_load_n(&dev_priv_const(d)->cancel_flag, __ATOMIC_ACQUIRE);
 }
 
 void os_jpeg_family_reset(void)
 {
-  os_typed_reg_node *cur = os_typed_reg_reset(&g_jpeg_registry);
-  irqstate_t gflags = spin_lock_irqsave(&g_jpeg_registry.lock);
+  os_typed_msess_family_reset(&g_jpeg_reg);
+}
 
-  g_jpeg_next_session_id = 0u;
-  g_jpeg_next_session_gen = 0u;
-  spin_unlock_irqrestore(&g_jpeg_registry.lock, gflags);
+static os_result jpeg_apply_reg_locked(os_typed_msess_dev *msess,
+                                       os_typed_msess_reg_ctx *ctx)
+{
+  const jpeg_reg_pending *p = OS_CONTAINER_OF(ctx, jpeg_reg_pending, base);
+  jpeg_sync_priv *priv = OS_CONTAINER_OF(msess, jpeg_sync_priv, msess);
+  os_jpeg_dev *d = p->d;
+  os_jpeg_backend *backend = p->backend;
+  os_jpeg_backend *old_hw;
+  os_jpeg_dev *cur_owner = __atomic_load_n(&backend->owner, __ATOMIC_ACQUIRE);
 
-  while (cur != NULL)
+  if (cur_owner != NULL && cur_owner != d)
     {
-      os_typed_reg_node *next = cur->next;
-      os_jpeg_dev *d = dev_from_reg_node(cur);
-      jpeg_sync_priv *priv = dev_priv(d);
-
-      cur->next = NULL;
-      cur->slot = 0u;
-
-      if (d->initialized)
-        {
-          bool was_open;
-          bool lc_locked;
-          struct os_jpeg_session *s;
-          jpeg_hw_waiter *wake_waiters;
-          irqstate_t flags;
-
-          /* Phase A: Serialize with open/close via lifecycle_lock to block new
-           * opens, mark all existing sessions closing + abort_seq++, signal
-           * abort to any running HW job, and wake all blocked HW-owner waiters.
-           */
-          lc_locked =
-            os_typed_pi_lock_acquire(&priv->lifecycle_lock,
-                                     OS_DEADLINE_INFINITE,
-                                     OS_DOMAIN_JPEG).code == OS_OK;
-
-          flags = spin_lock_irqsave(&priv->lock);
-          d->initialized = false;
-          d->registered = false;
-          for (s = d->sessions_head; s != NULL; s = s->next)
-            {
-              s->closing = true;
-              s->abort_seq++;
-            }
-          set_cancel_locked(d, priv, true);
-          if (d->job_active && d->hw != NULL && d->hw->ops != NULL &&
-              d->hw->ops->signal_abort != NULL)
-            {
-              d->hw->ops->signal_abort(d->hw);
-            }
-          wake_waiters = detach_session_waiters_locked(priv, NULL);
-          spin_unlock_irqrestore(&priv->lock, flags);
-
-          if (lc_locked)
-            {
-              os_typed_pi_lock_release(&priv->lifecycle_lock);
-            }
-
-          post_detached_waiters(wake_waiters);
-
-          /* Phase B: Wait OUTSIDE lifecycle_lock until all session active_ops
-           * and any concurrent close_in_progress complete cleanly.
-           */
-          for (;;)
-            {
-              bool has_close_in_progress = false;
-              bool has_active_ops = false;
-              jpeg_close_waiter cw;
-              bool cw_inited = false;
-              bool armed_cw = false;
-
-              flags = spin_lock_irqsave(&priv->lock);
-              for (s = d->sessions_head; s != NULL; s = s->next)
-                {
-                  if (s->close_in_progress)
-                    {
-                      has_close_in_progress = true;
-                    }
-                  if (s->active_ops > 0u)
-                    {
-                      has_active_ops = true;
-                    }
-                }
-              spin_unlock_irqrestore(&priv->lock, flags);
-
-              if (!has_close_in_progress && !has_active_ops)
-                {
-                  break;
-                }
-
-              if (has_active_ops)
-                {
-                  memset(&cw, 0, sizeof(cw));
-                  if (nxsem_init(&cw.sem, 0, 0) == 0)
-                    {
-                      (void)nxsem_set_protocol(&cw.sem, SEM_PRIO_NONE);
-                      cw_inited = true;
-                    }
-
-                  flags = spin_lock_irqsave(&priv->lock);
-                  for (s = d->sessions_head; s != NULL; s = s->next)
-                    {
-                      if (s->active_ops > 0u && s->close_waiter == NULL &&
-                          cw_inited)
-                        {
-                          s->close_waiter = &cw;
-                          armed_cw = true;
-                          break;
-                        }
-                    }
-                  spin_unlock_irqrestore(&priv->lock, flags);
-
-                  if (armed_cw)
-                    {
-                      (void)os_typed_sem_wait_deadline(&cw.sem,
-                                                       OS_DEADLINE_INFINITE,
-                                                       OS_DOMAIN_JPEG);
-                    }
-                  else
-                    {
-                      os_typed_sleep_us(1000u);
-                    }
-
-                  if (cw_inited)
-                    {
-                      (void)nxsem_destroy(&cw.sem);
-                    }
-                }
-              else
-                {
-                  os_typed_sleep_us(1000u);
-                }
-            }
-
-          /* Phase C: Re-acquire lifecycle_lock, detach sessions, tear down HW,
-           * free dynamic sessions, and destroy sync primitives.
-           */
-          lc_locked =
-            os_typed_pi_lock_acquire(&priv->lifecycle_lock,
-                                     OS_DEADLINE_INFINITE,
-                                     OS_DOMAIN_JPEG).code == OS_OK;
-
-          flags = spin_lock_irqsave(&priv->lock);
-          was_open = (d->open_count > 0u);
-          d->job_active = false;
-          d->open_count = 0u;
-          s = d->sessions_head;
-          d->sessions_head = NULL;
-          priv->hw_owner = NULL;
-          priv->wait_head = NULL;
-          spin_unlock_irqrestore(&priv->lock, flags);
-
-          if (was_open && d->hw != NULL && d->hw->ops != NULL)
-            {
-              if (d->hw->ops->abort_hw != NULL)
-                {
-                  (void)d->hw->ops->abort_hw(d->hw);
-                }
-              if (d->hw->ops->session_close != NULL)
-                {
-                  d->hw->ops->session_close(d->hw);
-                }
-            }
-
-          if (d->hw != NULL)
-            {
-              d->hw->owner = NULL;
-            }
-
-          if (lc_locked)
-            {
-              os_typed_pi_lock_release(&priv->lifecycle_lock);
-            }
-
-          while (s != NULL)
-            {
-              struct os_jpeg_session *s_next = s->next;
-              os_typed_free(s);
-              s = s_next;
-            }
-
-          os_typed_pi_lock_destroy(&priv->lifecycle_lock);
-          d->registered = false;
-          d->faulted = false;
-        }
-
-      cur = next;
+      return jpeg_res(OS_BUSY);
     }
+
+  if (!__atomic_load_n(&msess->initialized, __ATOMIC_RELAXED))
+    {
+      memset(d, 0, offsetof(struct os_jpeg_dev, sync_storage));
+      os_typed_fifo_gate_init(&priv->hw_gate);
+      set_cancel_flag(priv, false);
+    }
+
+  old_hw = d->hw;
+  if (old_hw != NULL && old_hw != backend)
+    {
+      __atomic_store_n(&old_hw->owner, NULL, __ATOMIC_RELEASE);
+    }
+
+  d->hw = backend;
+  d->info = backend->info;
+  d->info.caps = p->caps;
+  d->info.surface_align_bytes = p->eff_align;
+  d->info.src_align_bytes = p->raw_src_align;
+  if (backend->mode == OS_JPEG_BACKEND_DIRECT_RGB) { d->info.mcu_buf_bytes = 0u; }
+  backend->info = d->info;
+  priv->hw_surface_align = p->raw_surf_align;
+  __atomic_store_n(&backend->owner, d, __ATOMIC_RELEASE);
+  return OS_RESULT_OK;
 }
 
 os_result os_jpeg_register_device(const os_device_desc *dev,
@@ -727,11 +354,11 @@ os_result os_jpeg_register_device(const os_device_desc *dev,
   os_jpeg_dev *d;
   const os_jpeg_family_config_t *fcfg;
   jpeg_sync_priv *priv;
+  jpeg_reg_pending pending;
   uint32_t caps;
   uint16_t raw_surf_align;
   uint16_t raw_src_align;
   uint32_t eff_align;
-  bool newly_init = false;
 
   if (dev == NULL || dev->runtime == NULL || dev->family_config == NULL ||
       dev->family != OS_FAMILY_JPEG || backend == NULL ||
@@ -739,19 +366,18 @@ os_result os_jpeg_register_device(const os_device_desc *dev,
     {
       return jpeg_res(OS_INVALID_ARGUMENT);
     }
+  if (os_typed_in_bad_thread_context()) { return jpeg_res(OS_INVALID_CONTEXT); }
 
   fcfg = (const os_jpeg_family_config_t *)(uintptr_t)dev->family_config;
   caps = backend->info.caps;
-
   if (fcfg->flags != 0u ||
-      backend->dma_master_id >= 64u ||
-      backend->info.max_width == 0u ||
-      backend->info.max_height == 0u ||
+      backend->dma_master_id >= OS_DMA_MAX_MASTERS ||
+      backend->info.max_width == 0u || backend->info.max_height == 0u ||
       (caps & ~JPEG_KNOWN_CAPS_MASK) != 0u ||
       backend->info.supported_pixel_formats == 0u ||
       (backend->info.supported_pixel_formats & ~JPEG_COLOR_FMT_MASK) != 0u ||
-      !is_pow2_or_zero_u16(backend->info.surface_align_bytes) ||
-      !is_pow2_or_zero_u16(backend->info.src_align_bytes))
+      !os_typed_is_pow2_or_zero_u16(backend->info.surface_align_bytes) ||
+      !os_typed_is_pow2_or_zero_u16(backend->info.src_align_bytes))
     {
       return jpeg_res(OS_CONFIG_CONFLICT);
     }
@@ -760,108 +386,50 @@ os_result os_jpeg_register_device(const os_device_desc *dev,
     {
       if ((caps & OS_JPEG_CAP_DIRECT_RGB_DMA) != 0u ||
           backend->info.mcu_buf_bytes < 768u ||
-          (backend->info.mcu_buf_bytes % 768u) != 0u)
+          (backend->info.mcu_buf_bytes % 768u) != 0u ||
+          ((caps & OS_JPEG_CAP_DECODE) != 0u && backend->ops->decode_mcu == NULL) ||
+          ((caps & OS_JPEG_CAP_ENCODE) != 0u && backend->ops->encode_mcu == NULL))
         {
           return jpeg_res(OS_CONFIG_CONFLICT);
         }
-
-      if (((caps & OS_JPEG_CAP_DECODE) != 0u &&
-           backend->ops->decode_mcu == NULL) ||
-          ((caps & OS_JPEG_CAP_ENCODE) != 0u &&
-           backend->ops->encode_mcu == NULL))
-        {
-          return jpeg_res(OS_CONFIG_CONFLICT);
-        }
-
       caps |= (uint32_t)OS_JPEG_CAP_SUBRECT_CLIP;
       raw_src_align = 1u;
     }
   else if (backend->mode == OS_JPEG_BACKEND_DIRECT_RGB)
     {
-      if (((caps & OS_JPEG_CAP_DECODE) != 0u &&
-           backend->ops->decode_rgb == NULL) ||
-          ((caps & OS_JPEG_CAP_ENCODE) != 0u &&
-           backend->ops->encode_rgb == NULL))
+      if (((caps & OS_JPEG_CAP_DECODE) != 0u && backend->ops->decode_rgb == NULL) ||
+          ((caps & OS_JPEG_CAP_ENCODE) != 0u && backend->ops->encode_rgb == NULL))
         {
           return jpeg_res(OS_CONFIG_CONFLICT);
         }
-
       caps |= (uint32_t)OS_JPEG_CAP_DIRECT_RGB_DMA;
-      raw_src_align = (backend->info.src_align_bytes == 0u)
-                        ? 1u
-                        : backend->info.src_align_bytes;
+      raw_src_align = backend->info.src_align_bytes ? backend->info.src_align_bytes : 1u;
     }
   else
     {
       return jpeg_res(OS_CONFIG_CONFLICT);
     }
 
-  raw_surf_align = (backend->info.surface_align_bytes == 0u)
-                     ? 1u
-                     : backend->info.surface_align_bytes;
+  raw_surf_align = backend->info.surface_align_bytes ? backend->info.surface_align_bytes : 1u;
   eff_align = os_surface_effective_align((uint32_t)raw_surf_align);
-  if (eff_align == 0u || eff_align > UINT16_MAX)
-    {
-      return jpeg_res(OS_CONFIG_CONFLICT);
-    }
+  if (eff_align == 0u || eff_align > UINT16_MAX) { return jpeg_res(OS_CONFIG_CONFLICT); }
 
   d = (os_jpeg_dev *)(uintptr_t)dev->runtime;
-  if (backend->owner != NULL && backend->owner != d)
-    {
-      return jpeg_res(OS_BUSY);
-    }
-
   priv = dev_priv(d);
-  if (d->initialized && d->open_count > 0u)
-    {
-      return jpeg_res(OS_BUSY);
-    }
 
-  if (!d->initialized)
-    {
-      memset(d, 0, sizeof(*d));
-      priv = dev_priv(d);
-      spin_lock_init(&priv->lock);
-      atomic_init(&priv->cancel_flag, false);
-      if (os_typed_pi_lock_init(&priv->lifecycle_lock).code != OS_OK)
-        {
-          return jpeg_res(OS_NO_MEMORY);
-        }
-      d->initialized = true;
-      newly_init = true;
-    }
+  pending.base._tag = 0u;
+  pending.d = d;
+  pending.backend = backend;
+  pending.caps = caps;
+  pending.raw_surf_align = raw_surf_align;
+  pending.raw_src_align = raw_src_align;
+  pending.eff_align = (uint16_t)eff_align;
 
-  d->dev = dev;
-  d->hw = backend;
-  d->config = *fcfg;
-  d->info = backend->info;
-  d->info.caps = caps;
-  d->info.surface_align_bytes = (uint16_t)eff_align;
-  d->info.src_align_bytes = raw_src_align;
-  if (backend->mode == OS_JPEG_BACKEND_DIRECT_RGB)
-    {
-      d->info.mcu_buf_bytes = 0u;
-    }
-  backend->info = d->info;
-  priv->hw_surface_align = raw_surf_align;
-  backend->owner = d;
-
-  if (!d->registered)
-    {
-      if (os_typed_reg_add(&g_jpeg_registry, &priv->reg_node).code != OS_OK)
-        {
-          backend->owner = NULL;
-          if (newly_init)
-            {
-              os_typed_pi_lock_destroy(&priv->lifecycle_lock);
-              d->initialized = false;
-            }
-          return jpeg_res(OS_NO_MEMORY);
-        }
-      d->registered = true;
-    }
-
-  return OS_RESULT_OK;
+  return os_typed_msess_register_or_update(&g_jpeg_reg, &priv->msess,
+                                           &g_jpeg_msess_ops, UINT16_MAX,
+                                           OS_DOMAIN_JPEG,
+                                           jpeg_apply_reg_locked,
+                                           &pending.base);
 }
 
 /* =========================================================================
@@ -873,144 +441,37 @@ os_result os_jpeg_open_device(const struct os_device_desc *dev, os_jpeg *out)
 {
   os_jpeg_dev *d;
   jpeg_sync_priv *priv;
-  struct os_jpeg_session *sess;
-  uint16_t session_id = 0u;
-  uint16_t gen;
-  uint32_t tries;
-  bool first_open;
-  bool found_id = false;
-  irqstate_t list_flags;
-  irqstate_t flags;
+  os_typed_msess_node *node;
+  uint32_t raw = 0u;
   os_result res;
 
-  if (out != NULL)
-    {
-      out->v = 0u;
-    }
-
-  if (dev == NULL || out == NULL)
-    {
-      return jpeg_res(OS_INVALID_ARGUMENT);
-    }
-
-  if (up_interrupt_context())
-    {
-      return jpeg_res(OS_INVALID_CONTEXT);
-    }
-
-  if (dev->family != OS_FAMILY_JPEG)
-    {
-      return jpeg_res(OS_TYPE_MISMATCH);
-    }
-
+  if (out != NULL) { *out = OS_JPEG_INVALID; }
+  if (dev == NULL || out == NULL) { return jpeg_res(OS_INVALID_ARGUMENT); }
+  if (os_typed_in_bad_thread_context()) { return jpeg_res(OS_INVALID_CONTEXT); }
+  if (dev->family != OS_FAMILY_JPEG) { return jpeg_res(OS_TYPE_MISMATCH); }
   if (dev->state != OS_DEVICE_STATE_READY || dev->runtime == NULL)
     {
       return jpeg_res(OS_UNAVAILABLE);
     }
 
   d = (os_jpeg_dev *)(uintptr_t)dev->runtime;
-  if (!d->initialized || !d->registered || d->hw == NULL)
+  priv = dev_priv(d);
+  if (!__atomic_load_n(&priv->msess.initialized, __ATOMIC_ACQUIRE))
     {
       return jpeg_res(OS_UNAVAILABLE);
     }
 
-  priv = dev_priv(d);
-  res = os_typed_pi_lock_acquire(&priv->lifecycle_lock,
-                                 OS_DEADLINE_INFINITE,
-                                 OS_DOMAIN_JPEG);
+  node = (os_typed_msess_node *)os_typed_zalloc(sizeof(*node));
+  if (node == NULL) { return jpeg_res(OS_NO_MEMORY); }
+
+  res = os_typed_msess_open(&g_jpeg_reg, &priv->msess, node, &raw);
   if (res.code != OS_OK)
     {
-      return res;
+      os_typed_free(node);
+      return os_typed_norm_res(res, OS_DOMAIN_JPEG);
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!d->initialized || !d->registered || d->hw == NULL)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      os_typed_pi_lock_release(&priv->lifecycle_lock);
-      return jpeg_res(OS_UNAVAILABLE);
-    }
-
-  if (d->open_count == UINT16_MAX)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      os_typed_pi_lock_release(&priv->lifecycle_lock);
-      return jpeg_res(OS_NO_MEMORY);
-    }
-
-  first_open = (d->open_count == 0u);
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  sess = (struct os_jpeg_session *)os_typed_zalloc(sizeof(*sess));
-  if (sess == NULL)
-    {
-      os_typed_pi_lock_release(&priv->lifecycle_lock);
-      return jpeg_res(OS_NO_MEMORY);
-    }
-
-  if (first_open)
-    {
-      if (d->hw->ops->session_open != NULL)
-        {
-          res = os_typed_norm_res(d->hw->ops->session_open(d->hw),
-                                  OS_DOMAIN_JPEG);
-          if (res.code != OS_OK)
-            {
-              os_typed_free(sess);
-              os_typed_pi_lock_release(&priv->lifecycle_lock);
-              return res;
-            }
-        }
-
-      flags = spin_lock_irqsave(&priv->lock);
-      priv->wait_head = NULL;
-      priv->hw_owner = NULL;
-      d->job_active = false;
-      set_cancel_locked(d, priv, false);
-      d->faulted = false;
-      spin_unlock_irqrestore(&priv->lock, flags);
-    }
-
-  list_flags = spin_lock_irqsave(&g_jpeg_registry.lock);
-  flags = spin_lock_irqsave(&priv->lock);
-  for (tries = 0u; tries <= (uint32_t)UINT16_MAX; tries++)
-    {
-      uint16_t cand = g_jpeg_next_session_id++;
-      if (!session_id_in_use_locked(cand))
-        {
-          session_id = cand;
-          found_id = true;
-          break;
-        }
-    }
-
-  if (!found_id)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
-      if (first_open && d->hw->ops->session_close != NULL)
-        {
-          d->hw->ops->session_close(d->hw);
-        }
-      os_typed_free(sess);
-      os_typed_pi_lock_release(&priv->lifecycle_lock);
-      return jpeg_res(OS_NO_MEMORY);
-    }
-
-  g_jpeg_next_session_gen = os_handle_next_gen(g_jpeg_next_session_gen);
-  gen = g_jpeg_next_session_gen;
-
-  sess->session_id = session_id;
-  sess->generation = gen;
-  sess->open = true;
-  sess->next = d->sessions_head;
-  d->sessions_head = sess;
-  d->open_count++;
-  spin_unlock_irqrestore(&priv->lock, flags);
-  spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
-
-  os_typed_pi_lock_release(&priv->lifecycle_lock);
-  out->v = os_handle_pack(session_id, gen);
+  out->v = raw;
   return OS_RESULT_OK;
 }
 
@@ -1019,24 +480,13 @@ os_result os_jpeg_open(const os_jpeg_alias *alias, os_jpeg *out)
   const os_device_desc *dev = NULL;
   os_result res;
 
-  if (out != NULL)
-    {
-      out->v = 0u;
-    }
+  if (out != NULL) { *out = OS_JPEG_INVALID; }
+  if (os_typed_in_bad_thread_context()) { return jpeg_res(OS_INVALID_CONTEXT); }
+  if (alias == NULL || out == NULL) { return jpeg_res(OS_INVALID_ARGUMENT); }
 
-  if (alias == NULL || alias->name == NULL || out == NULL)
-    {
-      return jpeg_res(OS_INVALID_ARGUMENT);
-    }
-
-  res = os_platform_resolve_alias(alias->name, alias->optional,
-                                  OS_FAMILY_JPEG, &dev);
-  if (res.code != OS_OK)
-    {
-      return jpeg_res(res.code);
-    }
-
-  return os_jpeg_open_device(dev, out);
+  res = os_typed_resolve_alias_checked(alias->name, alias->optional,
+                                       OS_FAMILY_JPEG, OS_DOMAIN_JPEG, &dev);
+  return (res.code == OS_OK) ? os_jpeg_open_device(dev, out) : res;
 }
 
 os_result os_jpeg_open_path(const char *path, os_jpeg *out)
@@ -1044,263 +494,24 @@ os_result os_jpeg_open_path(const char *path, os_jpeg *out)
   const os_device_desc *dev = NULL;
   os_result res;
 
-  if (out != NULL)
-    {
-      out->v = 0u;
-    }
+  if (out != NULL) { *out = OS_JPEG_INVALID; }
+  if (os_typed_in_bad_thread_context()) { return jpeg_res(OS_INVALID_CONTEXT); }
+  if (path == NULL || out == NULL) { return jpeg_res(OS_INVALID_ARGUMENT); }
 
-  if (path == NULL || out == NULL)
-    {
-      return jpeg_res(OS_INVALID_ARGUMENT);
-    }
-
-  res = os_platform_resolve_path(path, OS_FAMILY_JPEG, &dev);
-  if (res.code != OS_OK)
-    {
-      return jpeg_res(res.code);
-    }
-
-  return os_jpeg_open_device(dev, out);
+  res = os_typed_resolve_path_checked(path, OS_FAMILY_JPEG,
+                                      OS_DOMAIN_JPEG, &dev);
+  return (res.code == OS_OK) ? os_jpeg_open_device(dev, out) : res;
 }
 
 os_result os_jpeg_abort(os_jpeg jpeg)
 {
-  uint16_t session_id;
-  uint16_t gen;
-  os_jpeg_dev *d = NULL;
-  jpeg_sync_priv *priv;
-  struct os_jpeg_session *sess;
-  jpeg_hw_waiter *wake_waiters;
-  irqstate_t list_flags;
-  irqstate_t flags;
-
-  if (!os_handle_unpack(jpeg.v, &session_id, &gen))
-    {
-      return jpeg_res(OS_NOT_FOUND);
-    }
-
-  list_flags = spin_lock_irqsave(&g_jpeg_registry.lock);
-  sess = find_session_locked(session_id, gen, &d);
-  if (sess == NULL || d == NULL || !d->initialized)
-    {
-      spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
-      return jpeg_res(OS_NOT_FOUND);
-    }
-
-  priv = dev_priv(d);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!sess->open || sess->closing)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
-      return jpeg_res(OS_NOT_FOUND);
-    }
-
-  sess->abort_seq++;
-  wake_waiters = detach_session_waiters_locked(priv, sess);
-  if (priv->hw_owner == sess && d->job_active && !d->job_cancel_req)
-    {
-      set_cancel_locked(d, priv, true);
-      if (d->hw != NULL && d->hw->ops != NULL &&
-          d->hw->ops->signal_abort != NULL)
-        {
-          d->hw->ops->signal_abort(d->hw);
-        }
-    }
-  spin_unlock_irqrestore(&priv->lock, flags);
-  spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
-
-  post_detached_waiters(wake_waiters);
-  return OS_RESULT_OK;
+  return os_typed_msess_abort(&g_jpeg_reg, jpeg.v, OS_DOMAIN_JPEG);
 }
 
 os_result os_jpeg_close(os_jpeg jpeg, os_deadline deadline)
 {
-  uint16_t session_id;
-  uint16_t gen;
-  os_jpeg_dev *d = NULL;
-  jpeg_sync_priv *priv;
-  struct os_jpeg_session *sess;
-  struct os_jpeg_session **pp;
-  jpeg_hw_waiter *wake_waiters;
-  jpeg_close_waiter cw;
-  bool cw_armed = false;
-  bool last_close = false;
-  irqstate_t list_flags;
-  irqstate_t flags;
-  os_result res;
-
-  if (up_interrupt_context())
-    {
-      return jpeg_res(OS_INVALID_CONTEXT);
-    }
-
-  if (!os_handle_unpack(jpeg.v, &session_id, &gen))
-    {
-      return jpeg_res(OS_NOT_FOUND);
-    }
-
-  list_flags = spin_lock_irqsave(&g_jpeg_registry.lock);
-  sess = find_session_locked(session_id, gen, &d);
-  if (sess == NULL || d == NULL || !d->initialized)
-    {
-      spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
-      return jpeg_res(OS_NOT_FOUND);
-    }
-
-  priv = dev_priv(d);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!sess->open)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
-      return jpeg_res(OS_NOT_FOUND);
-    }
-
-  if (sess->close_in_progress)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
-      return jpeg_res(OS_BUSY);
-    }
-
-  sess->close_in_progress = true;
-  sess->closing = true;
-  sess->abort_seq++;
-  wake_waiters = detach_session_waiters_locked(priv, sess);
-  if (priv->hw_owner == sess && d->job_active && !d->job_cancel_req)
-    {
-      set_cancel_locked(d, priv, true);
-      if (d->hw != NULL && d->hw->ops != NULL &&
-          d->hw->ops->signal_abort != NULL)
-        {
-          d->hw->ops->signal_abort(d->hw);
-        }
-    }
-
-  if (sess->active_ops > 0u)
-    {
-      memset(&cw, 0, sizeof(cw));
-      if (nxsem_init(&cw.sem, 0, 0) != 0)
-        {
-          sess->close_in_progress = false;
-          spin_unlock_irqrestore(&priv->lock, flags);
-          spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
-          post_detached_waiters(wake_waiters);
-          return jpeg_res(OS_NO_MEMORY);
-        }
-      (void)nxsem_set_protocol(&cw.sem, SEM_PRIO_NONE);
-      sess->close_waiter = &cw;
-      cw_armed = true;
-    }
-  spin_unlock_irqrestore(&priv->lock, flags);
-  spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
-
-  post_detached_waiters(wake_waiters);
-
-  /* Drain active_ops OUTSIDE lifecycle_lock so sibling sessions never stall. */
-  if (cw_armed)
-    {
-      for (;;)
-        {
-          os_result wres = os_typed_sem_wait_deadline(&cw.sem,
-                                                      deadline,
-                                                      OS_DOMAIN_JPEG);
-          bool claimed;
-          bool still_busy;
-
-          flags = spin_lock_irqsave(&priv->lock);
-          claimed = cw.poster_claiming;
-          if (!claimed)
-            {
-              still_busy = (sess->active_ops > 0u);
-              if (still_busy && wres.code == OS_OK)
-                {
-                  spin_unlock_irqrestore(&priv->lock, flags);
-                  continue;
-                }
-              if (sess->close_waiter == &cw)
-                {
-                  sess->close_waiter = NULL;
-                }
-              if (still_busy)
-                {
-                  sess->close_in_progress = false;
-                }
-              spin_unlock_irqrestore(&priv->lock, flags);
-              (void)nxsem_destroy(&cw.sem);
-              if (still_busy)
-                {
-                  return jpeg_res(wres.code != OS_OK ? wres.code : OS_TIMEOUT);
-                }
-              break;
-            }
-          spin_unlock_irqrestore(&priv->lock, flags);
-
-          if (wres.code != OS_OK)
-            {
-              (void)os_typed_sem_wait_deadline(&cw.sem,
-                                               OS_DEADLINE_INFINITE,
-                                               OS_DOMAIN_JPEG);
-            }
-          (void)nxsem_destroy(&cw.sem);
-          break;
-        }
-    }
-
-  res = os_typed_pi_lock_acquire(&priv->lifecycle_lock,
-                                 deadline,
-                                 OS_DOMAIN_JPEG);
-  if (res.code != OS_OK)
-    {
-      flags = spin_lock_irqsave(&priv->lock);
-      sess->close_in_progress = false;
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return jpeg_res(res.code);
-    }
-
-  list_flags = spin_lock_irqsave(&g_jpeg_registry.lock);
-  flags = spin_lock_irqsave(&priv->lock);
-  pp = &d->sessions_head;
-  while (*pp != NULL)
-    {
-      if (*pp == sess)
-        {
-          *pp = sess->next;
-          sess->next = NULL;
-          break;
-        }
-      pp = &(*pp)->next;
-    }
-  sess->open = false;
-  sess->close_in_progress = false;
-  if (d->open_count > 0u)
-    {
-      d->open_count--;
-    }
-  last_close = (d->open_count == 0u);
-  spin_unlock_irqrestore(&priv->lock, flags);
-  spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
-
-  os_typed_free(sess);
-
-  if (last_close)
-    {
-      if (d->hw != NULL && d->hw->ops != NULL &&
-          d->hw->ops->session_close != NULL)
-        {
-          d->hw->ops->session_close(d->hw);
-        }
-
-      flags = spin_lock_irqsave(&priv->lock);
-      d->faulted = false;
-      d->job_active = false;
-      set_cancel_locked(d, priv, false);
-      spin_unlock_irqrestore(&priv->lock, flags);
-    }
-
-  os_typed_pi_lock_release(&priv->lifecycle_lock);
-  return OS_RESULT_OK;
+  if (os_typed_in_bad_thread_context()) { return jpeg_res(OS_INVALID_CONTEXT); }
+  return os_typed_msess_close(&g_jpeg_reg, jpeg.v, deadline, OS_DOMAIN_JPEG);
 }
 
 /* =========================================================================
@@ -1310,48 +521,27 @@ os_result os_jpeg_close(os_jpeg jpeg, os_deadline deadline)
 
 os_result os_jpeg_get_info(os_jpeg jpeg, os_jpeg_info *out)
 {
-  uint16_t session_id;
-  uint16_t gen;
   os_jpeg_dev *d = NULL;
+  os_typed_msess_node *node = NULL;
   jpeg_sync_priv *priv;
-  struct os_jpeg_session *sess;
   os_jpeg_info snap;
   uint16_t raw_align;
   uint32_t eff_align;
-  irqstate_t list_flags;
   irqstate_t flags;
+  os_result res;
 
-  if (out == NULL)
-    {
-      return jpeg_res(OS_INVALID_ARGUMENT);
-    }
-
+  if (out == NULL) { return jpeg_res(OS_INVALID_ARGUMENT); }
   memset(out, 0, sizeof(*out));
-  if (!os_handle_unpack(jpeg.v, &session_id, &gen))
-    {
-      return jpeg_res(OS_NOT_FOUND);
-    }
 
-  list_flags = spin_lock_irqsave(&g_jpeg_registry.lock);
-  sess = find_session_locked(session_id, gen, &d);
-  if (sess == NULL || d == NULL || !d->initialized)
-    {
-      spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
-      return jpeg_res(OS_NOT_FOUND);
-    }
+  res = acquire_session_op(jpeg, true, &d, &node, NULL);
+  if (res.code != OS_OK) { return res; }
 
   priv = dev_priv(d);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!sess->open || sess->closing)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
-      return jpeg_res(OS_NOT_FOUND);
-    }
+  flags = spin_lock_irqsave(&priv->msess.lock);
   snap = d->info;
   raw_align = priv->hw_surface_align;
-  spin_unlock_irqrestore(&priv->lock, flags);
-  spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
+  spin_unlock_irqrestore(&priv->msess.lock, flags);
+  release_session_op(d, node);
 
   eff_align = os_surface_effective_align((uint32_t)raw_align);
   if (eff_align > 0u && eff_align <= UINT16_MAX)
@@ -1365,54 +555,31 @@ os_result os_jpeg_get_info(os_jpeg jpeg, os_jpeg_info *out)
 
 os_result os_jpeg_get_state(os_jpeg jpeg, os_jpeg_state *out)
 {
-  uint16_t session_id;
-  uint16_t gen;
   os_jpeg_dev *d = NULL;
+  os_typed_msess_node *node = NULL;
   jpeg_sync_priv *priv;
-  struct os_jpeg_session *sess;
-  irqstate_t list_flags;
   irqstate_t flags;
+  os_result res;
 
-  if (out == NULL)
-    {
-      return jpeg_res(OS_INVALID_ARGUMENT);
-    }
-
+  if (out == NULL) { return jpeg_res(OS_INVALID_ARGUMENT); }
   memset(out, 0, sizeof(*out));
-  if (!os_handle_unpack(jpeg.v, &session_id, &gen))
-    {
-      return jpeg_res(OS_NOT_FOUND);
-    }
 
-  list_flags = spin_lock_irqsave(&g_jpeg_registry.lock);
-  sess = find_session_locked(session_id, gen, &d);
-  if (sess == NULL || d == NULL || !d->initialized)
-    {
-      spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
-      return jpeg_res(OS_NOT_FOUND);
-    }
+  res = acquire_session_op(jpeg, true, &d, &node, NULL);
+  if (res.code != OS_OK) { return res; }
 
   priv = dev_priv(d);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!sess->open || sess->closing)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
-      return jpeg_res(OS_NOT_FOUND);
-    }
-
+  flags = spin_lock_irqsave(&priv->msess.lock);
   out->decode_count = d->decode_count;
   out->encode_count = d->encode_count;
   out->pixel_count = d->pixel_count;
   out->error_count = d->error_count;
   out->abort_count = d->abort_count;
   out->timeout_count = d->timeout_count;
-  out->open_sessions = d->open_count;
-  out->busy = (priv->hw_owner != NULL || d->job_active);
+  out->open_sessions = (uint16_t)priv->msess.open_count;
+  out->busy = os_typed_fifo_gate_is_locked(&priv->hw_gate) || d->job_active;
   out->faulted = d->faulted;
-
-  spin_unlock_irqrestore(&priv->lock, flags);
-  spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
+  spin_unlock_irqrestore(&priv->msess.lock, flags);
+  release_session_op(d, node);
   return OS_RESULT_OK;
 }
 
@@ -1421,59 +588,29 @@ os_result os_jpeg_probe(os_jpeg jpeg,
                         size_t src_len,
                         os_jpeg_image_info *out_info)
 {
-  uint16_t session_id;
-  uint16_t gen;
   os_jpeg_dev *d = NULL;
+  os_typed_msess_node *node = NULL;
   jpeg_sync_priv *priv;
-  struct os_jpeg_session *sess;
   os_jpeg_info snap;
   os_jpeg_parsed_header parsed;
-  irqstate_t list_flags;
   irqstate_t flags;
   os_result res;
 
-  if (out_info != NULL)
-    {
-      memset(out_info, 0, sizeof(*out_info));
-    }
+  if (out_info != NULL) { memset(out_info, 0, sizeof(*out_info)); }
+  if (src == NULL || out_info == NULL) { return jpeg_res(OS_INVALID_ARGUMENT); }
 
-  if (src == NULL || out_info == NULL)
-    {
-      return jpeg_res(OS_INVALID_ARGUMENT);
-    }
+  res = acquire_session_op(jpeg, true, &d, &node, NULL);
+  if (res.code != OS_OK) { return res; }
 
-  if (!os_handle_unpack(jpeg.v, &session_id, &gen))
-    {
-      return jpeg_res(OS_NOT_FOUND);
-    }
-
-  list_flags = spin_lock_irqsave(&g_jpeg_registry.lock);
-  sess = find_session_locked(session_id, gen, &d);
-  if (sess == NULL || d == NULL || !d->initialized)
-    {
-      spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
-      return jpeg_res(OS_NOT_FOUND);
-    }
-
+  /* Intentionally succeeds even when d->faulted == true. */
   priv = dev_priv(d);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!sess->open || sess->closing)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
-      return jpeg_res(OS_NOT_FOUND);
-    }
-  /* Note: intentionally succeeds even when d->faulted == true. */
+  flags = spin_lock_irqsave(&priv->msess.lock);
   snap = d->info;
-  spin_unlock_irqrestore(&priv->lock, flags);
-  spin_unlock_irqrestore(&g_jpeg_registry.lock, list_flags);
+  spin_unlock_irqrestore(&priv->msess.lock, flags);
+  release_session_op(d, node);
 
   res = os_jpeg_parse_header(src, src_len, &snap, &parsed);
-  if (res.code == OS_OK)
-    {
-      *out_info = parsed.info;
-    }
-
+  if (res.code == OS_OK) { *out_info = parsed.info; }
   return res;
 }
 
@@ -1482,18 +619,35 @@ os_result os_jpeg_probe(os_jpeg jpeg,
  * =========================================================================
  */
 
-static os_result check_surface_spec_format(const os_jpeg_dev *d,
-                                           const os_surface_spec *spec)
+static os_result begin_surface_op(os_jpeg jpeg,
+                                  const os_surface_spec *spec,
+                                  os_surface *out_surf,
+                                  bool extra_arg_ok,
+                                  os_jpeg_dev **out_dev,
+                                  os_typed_msess_node **out_node)
 {
-  if (spec == NULL || spec->width == 0u || spec->height == 0u ||
-      spec->format == 0u)
+  os_result res;
+
+  if (out_surf != NULL) { memset(out_surf, 0, sizeof(*out_surf)); }
+  if (os_typed_in_bad_thread_context()) { return jpeg_res(OS_INVALID_CONTEXT); }
+  if (spec == NULL || out_surf == NULL || !extra_arg_ok)
     {
       return jpeg_res(OS_INVALID_ARGUMENT);
     }
 
-  if (os_pixel_format_bpp(spec->format) == 0u ||
-      (d->info.supported_pixel_formats & OS_PIXEL_FMT_BIT(spec->format)) == 0u)
+  res = acquire_session_op(jpeg, false, out_dev, out_node, NULL);
+  if (res.code != OS_OK) { return res; }
+
+  if (spec->width == 0u || spec->height == 0u || spec->format == 0u)
     {
+      release_session_op(*out_dev, *out_node);
+      return jpeg_res(OS_INVALID_ARGUMENT);
+    }
+  if (os_pixel_format_bpp(spec->format) == 0u ||
+      ((*out_dev)->info.supported_pixel_formats &
+       OS_PIXEL_FMT_BIT(spec->format)) == 0u)
+    {
+      release_session_op(*out_dev, *out_node);
       return jpeg_err(OS_UNSUPPORTED, OS_JPEG_ERR_FORMAT_UNSUPPORTED);
     }
 
@@ -1506,50 +660,15 @@ os_result os_jpeg_surface_alloc(os_jpeg jpeg,
                                 os_surface *out_surf)
 {
   os_jpeg_dev *d = NULL;
-  struct os_jpeg_session *sess = NULL;
-  jpeg_sync_priv *priv;
-  uint8_t master_id;
-  os_result res;
+  os_typed_msess_node *node = NULL;
+  bool policy_ok = (policy == OS_DMA_ALLOC_FAST || policy == OS_DMA_ALLOC_LARGE);
+  os_result res = begin_surface_op(jpeg, spec, out_surf, policy_ok, &d, &node);
 
-  if (out_surf != NULL)
-    {
-      memset(out_surf, 0, sizeof(*out_surf));
-    }
-
-  if (up_interrupt_context())
-    {
-      return jpeg_res(OS_INVALID_CONTEXT);
-    }
-
-  if (spec == NULL || out_surf == NULL ||
-      (policy != OS_DMA_ALLOC_FAST && policy != OS_DMA_ALLOC_LARGE))
-    {
-      return jpeg_res(OS_INVALID_ARGUMENT);
-    }
-
-  res = acquire_session_op(jpeg, &d, &sess, NULL);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
-
-  res = check_surface_spec_format(d, spec);
-  if (res.code == OS_OK)
-    {
-      priv = dev_priv(d);
-      master_id = (d->hw->dma_master_id != 0u)
-                    ? d->hw->dma_master_id
-                    : OS_DMA_MASTER_CPU;
-      res = os_surface_alloc_for_master(master_id,
-                                        policy,
-                                        priv->hw_surface_align,
-                                        spec,
-                                        0u,
-                                        OS_DOMAIN_JPEG,
-                                        out_surf);
-    }
-
-  release_session_op(d, sess);
+  if (res.code != OS_OK) { return res; }
+  res = os_surface_alloc_for_master(d->hw->dma_master_id, policy,
+                                    dev_priv(d)->hw_surface_align, spec, 0u,
+                                    OS_DOMAIN_JPEG, out_surf);
+  release_session_op(d, node);
   return res;
 }
 
@@ -1561,52 +680,217 @@ os_result os_jpeg_surface_wrap(os_jpeg jpeg,
                                os_surface *out_surf)
 {
   os_jpeg_dev *d = NULL;
-  struct os_jpeg_session *sess = NULL;
-  jpeg_sync_priv *priv;
-  uint8_t master_id;
+  os_typed_msess_node *node = NULL;
+  os_result res = begin_surface_op(jpeg, spec, out_surf, cpu_addr != NULL,
+                                   &d, &node);
+
+  if (res.code != OS_OK) { return res; }
+  res = os_surface_wrap_for_master(d->hw->dma_master_id,
+                                   dev_priv(d)->hw_surface_align, cpu_addr,
+                                   size_bytes, stride_bytes, spec, 0u,
+                                   OS_DOMAIN_JPEG, out_surf);
+  release_session_op(d, node);
+  return res;
+}
+
+/* =========================================================================
+ * DIRECT_RGB Bus Resolution & Pre-Validation Helpers
+ * =========================================================================
+ */
+
+static uint32_t direct_rgb_req_align(const os_jpeg_dev *d,
+                                     os_pixel_format fmt,
+                                     bool is_write)
+{
+  uint32_t nat = os_pixel_format_natural_align(fmt);
+
+  if (is_write)
+    {
+      uint32_t eff = os_surface_effective_align(
+        (uint32_t)dev_priv_const(d)->hw_surface_align);
+      return (eff == 0u || nat == 0u) ? 0u : ((nat > eff) ? nat : eff);
+    }
+
+  return ((uint32_t)d->info.src_align_bytes > nat)
+           ? (uint32_t)d->info.src_align_bytes
+           : nat;
+}
+
+static os_result validate_decode_plan(const os_jpeg_dev *d,
+                                      const uint8_t *src,
+                                      size_t src_len,
+                                      const os_surface *dst,
+                                      const os_jpeg_decode_opts *opts,
+                                      jpeg_decode_plan *plan)
+{
+  bool clip_to_dst;
+  bool needs_subrect;
   os_result res;
 
-  if (out_surf != NULL)
-    {
-      memset(out_surf, 0, sizeof(*out_surf));
-    }
-
-  if (up_interrupt_context())
-    {
-      return jpeg_res(OS_INVALID_CONTEXT);
-    }
-
-  if (cpu_addr == NULL || spec == NULL || out_surf == NULL)
+  memset(plan, 0, sizeof(*plan));
+  if (!os_surface_desc_valid(dst, NULL, NULL, NULL))
     {
       return jpeg_res(OS_INVALID_ARGUMENT);
     }
-
-  res = acquire_session_op(jpeg, &d, &sess, NULL);
-  if (res.code != OS_OK)
+  if ((dst->flags & OS_SURFACE_READ_ONLY) != 0u)
     {
-      return res;
+      return jpeg_err(OS_PERMISSION_DENIED, OS_JPEG_ERR_SURFACE_READONLY);
+    }
+  if (dst->_map_state != OS_SURFACE_MAP_STATE_NONE)
+    {
+      return jpeg_err(OS_BUSY, OS_JPEG_ERR_SURFACE_MAPPED);
+    }
+  if ((d->info.supported_pixel_formats & OS_PIXEL_FMT_BIT(dst->format)) == 0u)
+    {
+      return jpeg_err(OS_UNSUPPORTED, OS_JPEG_ERR_FORMAT_UNSUPPORTED);
     }
 
-  res = check_surface_spec_format(d, spec);
-  if (res.code == OS_OK)
+  res = os_jpeg_parse_header(src, src_len, &d->info, &plan->parsed);
+  if (res.code != OS_OK) { return res; }
+
+  if (!plan->parsed.info.hw_decodable)
     {
-      priv = dev_priv(d);
-      master_id = (d->hw->dma_master_id != 0u)
-                    ? d->hw->dma_master_id
-                    : OS_DMA_MASTER_CPU;
-      res = os_surface_wrap_for_master(master_id,
-                                       priv->hw_surface_align,
-                                       cpu_addr,
-                                       size_bytes,
-                                       stride_bytes,
-                                       spec,
-                                       0u,
-                                       OS_DOMAIN_JPEG,
-                                       out_surf);
+      os_jpeg_error_detail detail = OS_JPEG_ERR_UNSUPPORTED_SOF;
+      if (plan->parsed.info.progressive &&
+          ((d->info.caps & OS_JPEG_CAP_PROGRESSIVE_DEC) == 0u))
+        {
+          detail = OS_JPEG_ERR_PROGRESSIVE;
+        }
+      else if (plan->parsed.info.width > d->info.max_width ||
+               plan->parsed.info.height > d->info.max_height)
+        {
+          detail = OS_JPEG_ERR_DIMENSION_EXCEEDED;
+        }
+      return jpeg_err(OS_UNSUPPORTED, detail);
     }
 
-  release_session_op(d, sess);
-  return res;
+  plan->dst_x = (opts != NULL) ? opts->dst_x : 0u;
+  plan->dst_y = (opts != NULL) ? opts->dst_y : 0u;
+  clip_to_dst = (opts != NULL) ? opts->clip_to_dst : false;
+  if ((uint32_t)plan->dst_x >= (uint32_t)dst->width ||
+      (uint32_t)plan->dst_y >= (uint32_t)dst->height)
+    {
+      return jpeg_err(OS_INVALID_ARGUMENT, OS_JPEG_ERR_DIMENSION_EXCEEDED);
+    }
+
+  if (!clip_to_dst)
+    {
+      if ((uint32_t)plan->dst_x + (uint32_t)plan->parsed.info.width > (uint32_t)dst->width ||
+          (uint32_t)plan->dst_y + (uint32_t)plan->parsed.info.height > (uint32_t)dst->height)
+        {
+          return jpeg_err(OS_INVALID_ARGUMENT, OS_JPEG_ERR_DIMENSION_EXCEEDED);
+        }
+      plan->copy_w = plan->parsed.info.width;
+      plan->copy_h = plan->parsed.info.height;
+    }
+  else
+    {
+      uint32_t aw = (uint32_t)dst->width - (uint32_t)plan->dst_x;
+      uint32_t ah = (uint32_t)dst->height - (uint32_t)plan->dst_y;
+      plan->copy_w = (plan->parsed.info.width < aw) ? plan->parsed.info.width : (uint16_t)aw;
+      plan->copy_h = (plan->parsed.info.height < ah) ? plan->parsed.info.height : (uint16_t)ah;
+    }
+
+  needs_subrect = (plan->dst_x > 0u) || (plan->dst_y > 0u) ||
+                  (clip_to_dst && (plan->parsed.info.width > dst->width ||
+                                   plan->parsed.info.height > dst->height));
+  if (needs_subrect && ((d->info.caps & OS_JPEG_CAP_SUBRECT_CLIP) == 0u))
+    {
+      return jpeg_err(OS_UNSUPPORTED, OS_JPEG_ERR_DIMENSION_EXCEEDED);
+    }
+
+  if (d->hw->mode == OS_JPEG_BACKEND_DIRECT_RGB)
+    {
+      os_rect r = { plan->dst_x, plan->dst_y, plan->copy_w, plan->copy_h };
+      uint32_t req = direct_rgb_req_align(d, dst->format, true);
+      res = os_surface_resolve_bus_region(d->hw->dma_master_id, dst, r, req,
+                                          true, OS_DOMAIN_JPEG, NULL,
+                                          &plan->dst_pixel_bus_addr);
+      if (res.code != OS_OK) { return res; }
+    }
+
+  plan->inject_dht = !plan->parsed.info.has_dht &&
+                     ((d->info.caps & OS_JPEG_CAP_MJPEG_AUTO_DHT) != 0u);
+  return OS_RESULT_OK;
+}
+
+static os_result validate_encode_plan(const os_jpeg_dev *d,
+                                      const os_surface *src,
+                                      const os_jpeg_encode_opts *opts,
+                                      jpeg_encode_plan *plan)
+{
+  memset(plan, 0, sizeof(*plan));
+  if ((d->info.caps & OS_JPEG_CAP_ENCODE) == 0u)
+    {
+      return jpeg_err(OS_UNSUPPORTED, OS_JPEG_ERR_UNSUPPORTED_SOF);
+    }
+  if (!os_surface_desc_valid(src, NULL, NULL, NULL))
+    {
+      return jpeg_res(OS_INVALID_ARGUMENT);
+    }
+  if (src->_map_state == OS_SURFACE_MAP_STATE_RW)
+    {
+      return jpeg_err(OS_BUSY, OS_JPEG_ERR_SURFACE_MAPPED);
+    }
+  if ((d->info.supported_pixel_formats & OS_PIXEL_FMT_BIT(src->format)) == 0u)
+    {
+      return jpeg_err(OS_UNSUPPORTED, OS_JPEG_ERR_FORMAT_UNSUPPORTED);
+    }
+
+  plan->chroma = (opts == NULL || opts->chroma == OS_JPEG_CHROMA_DEFAULT)
+                   ? OS_JPEG_CHROMA_420 : opts->chroma;
+  if ((unsigned)plan->chroma < (unsigned)OS_JPEG_CHROMA_420 ||
+      (unsigned)plan->chroma > (unsigned)OS_JPEG_CHROMA_GRAY)
+    {
+      return jpeg_res(OS_INVALID_ARGUMENT);
+    }
+  if (!os_jpeg_chroma_supported_by_caps(plan->chroma, d->info.caps))
+    {
+      return jpeg_err(OS_UNSUPPORTED, OS_JPEG_ERR_UNSUPPORTED_SOF);
+    }
+
+  plan->quality = (opts == NULL || opts->quality == 0u) ? 85u : opts->quality;
+  if (plan->quality > 100u)
+    {
+      return jpeg_err(OS_INVALID_ARGUMENT, OS_JPEG_ERR_INVALID_QUALITY);
+    }
+
+  if (opts == NULL ||
+      (opts->src_rect.x == 0u && opts->src_rect.y == 0u &&
+       opts->src_rect.width == 0u && opts->src_rect.height == 0u))
+    {
+      plan->enc_w = src->width;
+      plan->enc_h = src->height;
+    }
+  else
+    {
+      const os_rect *r = &opts->src_rect;
+      if (r->width == 0u || r->height == 0u ||
+          (uint32_t)r->x + (uint32_t)r->width > (uint32_t)src->width ||
+          (uint32_t)r->y + (uint32_t)r->height > (uint32_t)src->height)
+        {
+          return jpeg_err(OS_INVALID_ARGUMENT, OS_JPEG_ERR_DIMENSION_EXCEEDED);
+        }
+      plan->sx = r->x;
+      plan->sy = r->y;
+      plan->enc_w = r->width;
+      plan->enc_h = r->height;
+    }
+
+  if (plan->enc_w > d->info.max_width || plan->enc_h > d->info.max_height)
+    {
+      return jpeg_err(OS_UNSUPPORTED, OS_JPEG_ERR_DIMENSION_EXCEEDED);
+    }
+
+  if (d->hw->mode == OS_JPEG_BACKEND_DIRECT_RGB)
+    {
+      os_rect r = { plan->sx, plan->sy, plan->enc_w, plan->enc_h };
+      uint32_t req = direct_rgb_req_align(d, src->format, false);
+      return os_surface_resolve_bus_region(d->hw->dma_master_id, src, r, req,
+                                           false, OS_DOMAIN_JPEG, NULL,
+                                           &plan->src_pixel_bus_addr);
+    }
+  return OS_RESULT_OK;
 }
 
 /* =========================================================================
@@ -1615,28 +899,27 @@ os_result os_jpeg_surface_wrap(os_jpeg jpeg,
  */
 
 static os_result begin_active_job(os_jpeg_dev *d,
-                                  struct os_jpeg_session *sess,
+                                  const os_typed_msess_node *node,
                                   uint32_t start_abort_seq)
 {
   jpeg_sync_priv *priv = dev_priv(d);
-  irqstate_t flags = spin_lock_irqsave(&priv->lock);
+  irqstate_t flags = spin_lock_irqsave(&priv->msess.lock);
 
-  if (sess->closing || sess->abort_seq != start_abort_seq)
+  if (os_typed_msess_is_aborted_locked(node, start_abort_seq))
     {
       d->abort_count = os_typed_sat_add_u32(d->abort_count, 1u);
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->msess.lock, flags);
       return jpeg_res(OS_CANCELLED);
     }
-
   if (d->faulted)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&priv->msess.lock, flags);
       return jpeg_err(OS_IO_ERROR, OS_JPEG_ERR_ABORT_TIMEOUT);
     }
 
   d->job_active = true;
-  set_cancel_locked(d, priv, false);
-  spin_unlock_irqrestore(&priv->lock, flags);
+  set_cancel_flag(priv, false);
+  spin_unlock_irqrestore(&priv->msess.lock, flags);
   return OS_RESULT_OK;
 }
 
@@ -1651,35 +934,23 @@ static os_result finish_active_job(os_jpeg_dev *d,
   irqstate_t flags;
 
   job_res = os_typed_norm_res(job_res, OS_DOMAIN_JPEG);
-
   if (job_res.code != OS_OK && hw_invoked)
     {
-      os_result ares = d->hw->ops->abort_hw(d->hw);
-      if (ares.code != OS_OK)
+      if (d->hw->ops->abort_hw(d->hw).code != OS_OK)
         {
           latch_fault = true;
           job_res = jpeg_err(OS_IO_ERROR, OS_JPEG_ERR_ABORT_TIMEOUT);
         }
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&priv->msess.lock);
   d->job_active = false;
-  set_cancel_locked(d, priv, false);
-  if (latch_fault)
-    {
-      d->faulted = true;
-    }
+  set_cancel_flag(priv, false);
+  if (latch_fault) { d->faulted = true; }
 
   if (job_res.code == OS_OK)
     {
-      if (is_decode)
-        {
-          d->decode_count++;
-        }
-      else
-        {
-          d->encode_count++;
-        }
+      if (is_decode) { d->decode_count++; } else { d->encode_count++; }
       d->pixel_count += pixels;
     }
   else if (job_res.code == OS_CANCELLED)
@@ -1694,8 +965,7 @@ static os_result finish_active_job(os_jpeg_dev *d,
     {
       d->error_count = os_typed_sat_add_u32(d->error_count, 1u);
     }
-  spin_unlock_irqrestore(&priv->lock, flags);
-
+  spin_unlock_irqrestore(&priv->msess.lock, flags);
   return job_res;
 }
 
@@ -1707,226 +977,51 @@ os_result os_jpeg_decode(os_jpeg jpeg,
                          os_deadline deadline)
 {
   os_jpeg_dev *d = NULL;
-  struct os_jpeg_session *sess = NULL;
+  os_typed_msess_node *node = NULL;
   jpeg_sync_priv *priv;
   uint32_t start_abort_seq = 0u;
-  uintptr_t dst_cpu_base = 0u;
-  uintptr_t dst_bus_base = 0u;
-  uintptr_t dst_pixel_bus_addr = 0u;
-  uint32_t dst_bpp = 0u;
-  uint32_t dst_used = 0u;
-  os_jpeg_parsed_header parsed;
-  uint16_t dst_x;
-  uint16_t dst_y;
-  bool clip_to_dst;
-  uint16_t copy_w;
-  uint16_t copy_h;
-  bool needs_subrect_clip;
-  bool inject_dht;
+  jpeg_decode_plan plan;
   bool mapped = false;
   bool hw_invoked = false;
   os_result res;
 
-  if (up_interrupt_context())
-    {
-      return jpeg_res(OS_INVALID_CONTEXT);
-    }
+  if (os_typed_in_bad_thread_context()) { return jpeg_res(OS_INVALID_CONTEXT); }
+  if (src == NULL || dst == NULL) { return jpeg_res(OS_INVALID_ARGUMENT); }
 
-  if (src == NULL || dst == NULL)
-    {
-      return jpeg_res(OS_INVALID_ARGUMENT);
-    }
-
-  res = acquire_session_op(jpeg, &d, &sess, &start_abort_seq);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
-
+  res = acquire_session_op(jpeg, false, &d, &node, &start_abort_seq);
+  if (res.code != OS_OK) { return res; }
   priv = dev_priv(d);
 
   /* Phase 1: Entry pre-validation (before FIFO queue wait) */
-  if (!surface_desc_valid(dst, &dst_cpu_base, &dst_bpp, &dst_used))
-    {
-      release_session_op(d, sess);
-      return jpeg_res(OS_INVALID_ARGUMENT);
-    }
+  res = validate_decode_plan(d, src, src_len, dst, opts, &plan);
+  if (res.code != OS_OK) { goto out_release; }
 
-  if ((dst->flags & OS_SURFACE_READ_ONLY) != 0u)
-    {
-      release_session_op(d, sess);
-      return jpeg_err(OS_PERMISSION_DENIED, OS_JPEG_ERR_SURFACE_READONLY);
-    }
+  /* Phase 2: Acquire serialized hardware ownership + post-queue TOCTOU check */
+  res = acquire_hw_owner(d, node, start_abort_seq, deadline);
+  if (res.code != OS_OK) { goto out_release; }
 
   if (dst->_map_state != OS_SURFACE_MAP_STATE_NONE)
     {
-      release_session_op(d, sess);
-      return jpeg_err(OS_BUSY, OS_JPEG_ERR_SURFACE_MAPPED);
+      res = jpeg_err(OS_BUSY, OS_JPEG_ERR_SURFACE_MAPPED);
+      goto out_hw;
     }
 
-  if ((d->info.supported_pixel_formats & OS_PIXEL_FMT_BIT(dst->format)) == 0u)
-    {
-      release_session_op(d, sess);
-      return jpeg_err(OS_UNSUPPORTED, OS_JPEG_ERR_FORMAT_UNSUPPORTED);
-    }
-
-  res = os_jpeg_parse_header(src, src_len, &d->info, &parsed);
-  if (res.code != OS_OK)
-    {
-      release_session_op(d, sess);
-      return res;
-    }
-
-  if (!parsed.info.hw_decodable)
-    {
-      os_jpeg_error_detail detail;
-
-      if (parsed.info.progressive &&
-          ((d->info.caps & OS_JPEG_CAP_PROGRESSIVE_DEC) == 0u))
-        {
-          detail = OS_JPEG_ERR_PROGRESSIVE;
-        }
-      else if (parsed.info.width > d->info.max_width ||
-               parsed.info.height > d->info.max_height)
-        {
-          detail = OS_JPEG_ERR_DIMENSION_EXCEEDED;
-        }
-      else
-        {
-          detail = OS_JPEG_ERR_UNSUPPORTED_SOF;
-        }
-
-      release_session_op(d, sess);
-      return jpeg_err(OS_UNSUPPORTED, detail);
-    }
-
-  dst_x = (opts != NULL) ? opts->dst_x : 0u;
-  dst_y = (opts != NULL) ? opts->dst_y : 0u;
-  clip_to_dst = (opts != NULL) ? opts->clip_to_dst : false;
-
-  if ((uint32_t)dst_x >= (uint32_t)dst->width ||
-      (uint32_t)dst_y >= (uint32_t)dst->height)
-    {
-      release_session_op(d, sess);
-      return jpeg_err(OS_INVALID_ARGUMENT, OS_JPEG_ERR_DIMENSION_EXCEEDED);
-    }
-
-  if (!clip_to_dst)
-    {
-      if ((uint32_t)dst_x + (uint32_t)parsed.info.width > (uint32_t)dst->width ||
-          (uint32_t)dst_y + (uint32_t)parsed.info.height > (uint32_t)dst->height)
-        {
-          release_session_op(d, sess);
-          return jpeg_err(OS_INVALID_ARGUMENT, OS_JPEG_ERR_DIMENSION_EXCEEDED);
-        }
-      copy_w = parsed.info.width;
-      copy_h = parsed.info.height;
-    }
-  else
-    {
-      uint32_t avail_w = (uint32_t)dst->width - (uint32_t)dst_x;
-      uint32_t avail_h = (uint32_t)dst->height - (uint32_t)dst_y;
-      copy_w = (parsed.info.width < avail_w)
-                 ? parsed.info.width
-                 : (uint16_t)avail_w;
-      copy_h = (parsed.info.height < avail_h)
-                 ? parsed.info.height
-                 : (uint16_t)avail_h;
-    }
-
-  needs_subrect_clip =
-    (dst_x > 0u) || (dst_y > 0u) ||
-    (clip_to_dst &&
-     (parsed.info.width > dst->width || parsed.info.height > dst->height));
-  if (needs_subrect_clip &&
-      ((d->info.caps & OS_JPEG_CAP_SUBRECT_CLIP) == 0u))
-    {
-      release_session_op(d, sess);
-      return jpeg_err(OS_UNSUPPORTED, OS_JPEG_ERR_DIMENSION_EXCEEDED);
-    }
-
-  if (d->hw->mode == OS_JPEG_BACKEND_DIRECT_RGB)
-    {
-      uint32_t eff_align = os_surface_effective_align((uint32_t)priv->hw_surface_align);
-      uint32_t nat_align = os_pixel_format_natural_align(dst->format);
-      uint32_t req_align = (nat_align > eff_align) ? nat_align : eff_align;
-      size_t pixel_off;
-
-      if (req_align == 0u ||
-          (dst_cpu_base % (uintptr_t)req_align) != 0u ||
-          (dst->stride_bytes % req_align) != 0u)
-        {
-          release_session_op(d, sess);
-          return jpeg_res(OS_ALIGNMENT_ERROR);
-        }
-
-      res = os_dma_resolve_range(d->hw->dma_master_id, dst_cpu_base,
-                                 (size_t)dst_used, OS_MEMORY_ACCESS_WRITE,
-                                 &dst_bus_base);
-      if (res.code != OS_OK)
-        {
-          release_session_op(d, sess);
-          return os_typed_norm_res(res, OS_DOMAIN_JPEG);
-        }
-
-      if ((dst_bus_base % (uintptr_t)req_align) != 0u ||
-          dst_bus_base > UINTPTR_MAX - ((size_t)dst_used - 1u))
-        {
-          release_session_op(d, sess);
-          return jpeg_res(OS_ALIGNMENT_ERROR);
-        }
-
-      pixel_off = (size_t)dst_y * (size_t)dst->stride_bytes +
-                  (size_t)dst_x * (size_t)dst_bpp;
-      dst_pixel_bus_addr = dst_bus_base + pixel_off;
-    }
-
-  /* Phase 2: Acquire serialized hardware ownership */
-  res = acquire_hw_owner(d, sess, start_abort_seq, deadline);
-  if (res.code != OS_OK)
-    {
-      release_session_op(d, sess);
-      return res;
-    }
-
-  /* Post-queue TOCTOU re-validation of surface mapping state */
-  if (dst->_map_state != OS_SURFACE_MAP_STATE_NONE)
-    {
-      release_hw_owner(priv);
-      release_session_op(d, sess);
-      return jpeg_err(OS_BUSY, OS_JPEG_ERR_SURFACE_MAPPED);
-    }
-
-  res = begin_active_job(d, sess, start_abort_seq);
-  if (res.code != OS_OK)
-    {
-      release_hw_owner(priv);
-      release_session_op(d, sess);
-      return res;
-    }
-
-  inject_dht = !parsed.info.has_dht &&
-               ((d->info.caps & OS_JPEG_CAP_MJPEG_AUTO_DHT) != 0u);
+  res = begin_active_job(d, node, start_abort_seq);
+  if (res.code != OS_OK) { goto out_hw; }
 
   /* Phase 3: Surface write-domain gate & backend execution */
   if (d->hw->mode == OS_JPEG_BACKEND_MCU_YCBCR)
     {
       uint8_t *dst_ptr = NULL;
-      bool full_frame = (dst_x == 0u && dst_y == 0u &&
-                         copy_w == dst->width && copy_h == dst->height);
-      bool hw_dirty_nonempty = (dst->_hw_dirty_y0 < dst->_hw_dirty_y1);
-
-      if (full_frame && hw_dirty_nonempty)
+      bool full = (plan.dst_x == 0u && plan.dst_y == 0u &&
+                   plan.copy_w == dst->width && plan.copy_h == dst->height);
+      if (full && dst->_hw_dirty_y0 < dst->_hw_dirty_y1)
         {
           res = os_surface_map_cpu(dst, OS_SURFACE_MAP_WRITE_DISCARD, &dst_ptr);
         }
       else
         {
-          os_rect rect;
-          rect.x = dst_x;
-          rect.y = dst_y;
-          rect.width = copy_w;
-          rect.height = copy_h;
+          os_rect rect = { plan.dst_x, plan.dst_y, plan.copy_w, plan.copy_h };
           res = os_surface_map_cpu_rect(dst, rect, &dst_ptr);
         }
 
@@ -1937,22 +1032,23 @@ os_result os_jpeg_decode(os_jpeg jpeg,
       else
         {
           os_jpeg_mcu_decode_ctx decode_ctx;
-          os_jpeg_decode_mcu_req req;
+          os_jpeg_decode_mcu_req req =
+          {
+            .src        = src,
+            .src_len    = src_len,
+            .sos_offset = plan.parsed.sos_offset,
+            .chroma     = plan.parsed.info.chroma,
+            .width      = plan.parsed.info.width,
+            .height     = plan.parsed.info.height,
+            .inject_dht = plan.inject_dht
+          };
 
           mapped = true;
           os_jpeg_mcu_decode_ctx_init(&decode_ctx, dst_ptr, dst->stride_bytes,
-                                      dst->format, parsed.info.chroma,
-                                      parsed.info.width, parsed.info.height,
-                                      dst_x, dst_y, copy_w, copy_h);
-
-          req.src = src;
-          req.src_len = src_len;
-          req.sos_offset = parsed.sos_offset;
-          req.chroma = parsed.info.chroma;
-          req.width = parsed.info.width;
-          req.height = parsed.info.height;
-          req.inject_dht = inject_dht;
-
+                                      dst->format, plan.parsed.info.chroma,
+                                      plan.parsed.info.width, plan.parsed.info.height,
+                                      plan.dst_x, plan.dst_y,
+                                      plan.copy_w, plan.copy_h);
           if (os_jpeg_backend_is_cancelled(d->hw))
             {
               res = jpeg_res(OS_CANCELLED);
@@ -1960,8 +1056,7 @@ os_result os_jpeg_decode(os_jpeg jpeg,
           else
             {
               hw_invoked = true;
-              res = d->hw->ops->decode_mcu(d->hw, &req, &decode_ctx.base,
-                                           deadline);
+              res = d->hw->ops->decode_mcu(d->hw, &req, &decode_ctx.base, deadline);
               if (res.code == OS_OK &&
                   decode_ctx.mcus_decoded < decode_ctx.total_mcus)
                 {
@@ -1972,25 +1067,26 @@ os_result os_jpeg_decode(os_jpeg jpeg,
     }
   else
     {
-      res = os_surface_prepare_hw_write(dst, dst_y,
-                                        (uint16_t)(dst_y + copy_h),
+      res = os_surface_prepare_hw_write(dst, plan.dst_y,
+                                        (uint16_t)(plan.dst_y + plan.copy_h),
                                         OS_DOMAIN_JPEG);
       if (res.code == OS_OK)
         {
-          os_jpeg_decode_rgb_req req;
-
-          req.src = src;
-          req.src_len = src_len;
-          req.sos_offset = parsed.sos_offset;
-          req.dst_bus_addr = dst_pixel_bus_addr;
-          req.dst_stride_bytes = dst->stride_bytes;
-          req.dst_format = dst->format;
-          req.chroma = parsed.info.chroma;
-          req.img_width = parsed.info.width;
-          req.img_height = parsed.info.height;
-          req.copy_width = copy_w;
-          req.copy_height = copy_h;
-          req.inject_dht = inject_dht;
+          os_jpeg_decode_rgb_req req =
+          {
+            .src              = src,
+            .src_len          = src_len,
+            .sos_offset       = plan.parsed.sos_offset,
+            .dst_bus_addr     = plan.dst_pixel_bus_addr,
+            .dst_stride_bytes = dst->stride_bytes,
+            .dst_format       = dst->format,
+            .chroma           = plan.parsed.info.chroma,
+            .img_width        = plan.parsed.info.width,
+            .img_height       = plan.parsed.info.height,
+            .copy_width       = plan.copy_w,
+            .copy_height      = plan.copy_h,
+            .inject_dht       = plan.inject_dht
+          };
 
           if (os_jpeg_backend_is_cancelled(d->hw))
             {
@@ -2005,16 +1101,14 @@ os_result os_jpeg_decode(os_jpeg jpeg,
     }
 
   /* Phase 4: Quiesce hardware BEFORE unmapping surface or releasing hw_owner */
-  res = finish_active_job(d, true, (uint64_t)copy_w * (uint64_t)copy_h,
+  res = finish_active_job(d, true, (uint64_t)plan.copy_w * (uint64_t)plan.copy_h,
                           hw_invoked, res);
+  if (mapped) { (void)os_surface_unmap_cpu(dst); }
 
-  if (mapped)
-    {
-      (void)os_surface_unmap_cpu(dst);
-    }
-
+out_hw:
   release_hw_owner(priv);
-  release_session_op(d, sess);
+out_release:
+  release_session_op(d, node);
   return res;
 }
 
@@ -2027,208 +1121,66 @@ os_result os_jpeg_encode(os_jpeg jpeg,
                          os_deadline deadline)
 {
   os_jpeg_dev *d = NULL;
-  struct os_jpeg_session *sess = NULL;
+  os_typed_msess_node *node = NULL;
   jpeg_sync_priv *priv;
   uint32_t start_abort_seq = 0u;
-  uintptr_t src_cpu_base = 0u;
-  uintptr_t src_bus_base = 0u;
-  uintptr_t src_pixel_bus_addr = 0u;
-  uint32_t src_bpp = 0u;
-  uint32_t src_used = 0u;
-  os_jpeg_chroma chroma;
-  uint8_t quality;
-  uint16_t sx;
-  uint16_t sy;
-  uint16_t enc_w;
-  uint16_t enc_h;
+  jpeg_encode_plan plan;
   size_t produced_len = 0u;
   bool hw_invoked = false;
   os_result res;
 
-  if (out_len != NULL)
-    {
-      *out_len = 0u;
-    }
-
-  if (up_interrupt_context())
-    {
-      return jpeg_res(OS_INVALID_CONTEXT);
-    }
-
+  if (out_len != NULL) { *out_len = 0u; }
+  if (os_typed_in_bad_thread_context()) { return jpeg_res(OS_INVALID_CONTEXT); }
   if (src == NULL || dst == NULL || out_len == NULL || dst_cap == 0u)
     {
       return jpeg_res(OS_INVALID_ARGUMENT);
     }
 
-  res = acquire_session_op(jpeg, &d, &sess, &start_abort_seq);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
-
+  res = acquire_session_op(jpeg, false, &d, &node, &start_abort_seq);
+  if (res.code != OS_OK) { return res; }
   priv = dev_priv(d);
 
   /* Phase 1: Entry pre-validation (before FIFO queue wait) */
-  if ((d->info.caps & OS_JPEG_CAP_ENCODE) == 0u)
-    {
-      release_session_op(d, sess);
-      return jpeg_err(OS_UNSUPPORTED, OS_JPEG_ERR_UNSUPPORTED_SOF);
-    }
+  res = validate_encode_plan(d, src, opts, &plan);
+  if (res.code != OS_OK) { goto out_release; }
 
-  if (!surface_desc_valid(src, &src_cpu_base, &src_bpp, &src_used))
-    {
-      release_session_op(d, sess);
-      return jpeg_res(OS_INVALID_ARGUMENT);
-    }
+  /* Phase 2: Acquire serialized hardware ownership + post-queue TOCTOU check */
+  res = acquire_hw_owner(d, node, start_abort_seq, deadline);
+  if (res.code != OS_OK) { goto out_release; }
 
   if (src->_map_state == OS_SURFACE_MAP_STATE_RW)
     {
-      release_session_op(d, sess);
-      return jpeg_err(OS_BUSY, OS_JPEG_ERR_SURFACE_MAPPED);
+      res = jpeg_err(OS_BUSY, OS_JPEG_ERR_SURFACE_MAPPED);
+      goto out_hw;
     }
 
-  if ((d->info.supported_pixel_formats & OS_PIXEL_FMT_BIT(src->format)) == 0u)
-    {
-      release_session_op(d, sess);
-      return jpeg_err(OS_UNSUPPORTED, OS_JPEG_ERR_FORMAT_UNSUPPORTED);
-    }
-
-  chroma = (opts == NULL || opts->chroma == OS_JPEG_CHROMA_DEFAULT)
-             ? OS_JPEG_CHROMA_420
-             : opts->chroma;
-  if (chroma < OS_JPEG_CHROMA_420 || chroma > OS_JPEG_CHROMA_GRAY)
-    {
-      release_session_op(d, sess);
-      return jpeg_res(OS_INVALID_ARGUMENT);
-    }
-
-  if (!encode_chroma_supported(chroma, d->info.caps))
-    {
-      release_session_op(d, sess);
-      return jpeg_err(OS_UNSUPPORTED, OS_JPEG_ERR_UNSUPPORTED_SOF);
-    }
-
-  quality = (opts == NULL || opts->quality == 0u) ? 85u : opts->quality;
-  if (quality > 100u)
-    {
-      release_session_op(d, sess);
-      return jpeg_err(OS_INVALID_ARGUMENT, OS_JPEG_ERR_INVALID_QUALITY);
-    }
-
-  if (opts == NULL ||
-      (opts->src_rect.x == 0u && opts->src_rect.y == 0u &&
-       opts->src_rect.width == 0u && opts->src_rect.height == 0u))
-    {
-      sx = 0u;
-      sy = 0u;
-      enc_w = src->width;
-      enc_h = src->height;
-    }
-  else
-    {
-      const os_rect *r = &opts->src_rect;
-      if (r->width == 0u || r->height == 0u ||
-          (uint32_t)r->x + (uint32_t)r->width > (uint32_t)src->width ||
-          (uint32_t)r->y + (uint32_t)r->height > (uint32_t)src->height)
-        {
-          release_session_op(d, sess);
-          return jpeg_err(OS_INVALID_ARGUMENT, OS_JPEG_ERR_DIMENSION_EXCEEDED);
-        }
-      sx = r->x;
-      sy = r->y;
-      enc_w = r->width;
-      enc_h = r->height;
-    }
-
-  if (enc_w > d->info.max_width || enc_h > d->info.max_height)
-    {
-      release_session_op(d, sess);
-      return jpeg_err(OS_UNSUPPORTED, OS_JPEG_ERR_DIMENSION_EXCEEDED);
-    }
-
-  if (d->hw->mode == OS_JPEG_BACKEND_DIRECT_RGB)
-    {
-      uint32_t nat_align = os_pixel_format_natural_align(src->format);
-      uint32_t req_align = ((uint32_t)d->info.src_align_bytes > nat_align)
-                             ? (uint32_t)d->info.src_align_bytes
-                             : nat_align;
-      size_t pixel_off;
-
-      res = os_dma_resolve_range(d->hw->dma_master_id, src_cpu_base,
-                                 (size_t)src_used, OS_MEMORY_ACCESS_READ,
-                                 &src_bus_base);
-      if (res.code != OS_OK)
-        {
-          release_session_op(d, sess);
-          return os_typed_norm_res(res, OS_DOMAIN_JPEG);
-        }
-
-      if (src_bus_base > UINTPTR_MAX - ((size_t)src_used - 1u))
-        {
-          release_session_op(d, sess);
-          return jpeg_res(OS_INVALID_ARGUMENT);
-        }
-
-      pixel_off = (size_t)sy * (size_t)src->stride_bytes +
-                  (size_t)sx * (size_t)src_bpp;
-      src_pixel_bus_addr = src_bus_base + pixel_off;
-
-      if (req_align == 0u ||
-          (src_pixel_bus_addr % (uintptr_t)req_align) != 0u ||
-          (enc_h > 1u && (src->stride_bytes % req_align) != 0u))
-        {
-          release_session_op(d, sess);
-          return jpeg_res(OS_ALIGNMENT_ERROR);
-        }
-    }
-
-  /* Phase 2: Acquire serialized hardware ownership */
-  res = acquire_hw_owner(d, sess, start_abort_seq, deadline);
-  if (res.code != OS_OK)
-    {
-      release_session_op(d, sess);
-      return res;
-    }
-
-  /* Post-queue TOCTOU re-validation of surface mapping state */
-  if (src->_map_state == OS_SURFACE_MAP_STATE_RW)
-    {
-      release_hw_owner(priv);
-      release_session_op(d, sess);
-      return jpeg_err(OS_BUSY, OS_JPEG_ERR_SURFACE_MAPPED);
-    }
-
-  res = begin_active_job(d, sess, start_abort_seq);
-  if (res.code != OS_OK)
-    {
-      release_hw_owner(priv);
-      release_session_op(d, sess);
-      return res;
-    }
+  res = begin_active_job(d, node, start_abort_seq);
+  if (res.code != OS_OK) { goto out_hw; }
 
   /* Phase 3: Surface read-domain sync & backend execution */
   if (d->hw->mode == OS_JPEG_BACKEND_MCU_YCBCR)
     {
-      res = os_surface_sync_for_cpu_read(src, sy, (uint16_t)(sy + enc_h),
+      res = os_surface_sync_for_cpu_read(src, plan.sy,
+                                         (uint16_t)(plan.sy + plan.enc_h),
                                          OS_DOMAIN_JPEG);
       if (res.code == OS_OK)
         {
           const uint8_t *src_ptr = ((src->flags & OS_SURFACE_READ_ONLY) != 0u)
-                                     ? src->_addr.ro
-                                     : src->_addr.rw;
+                                     ? src->_addr.ro : src->_addr.rw;
           os_jpeg_mcu_encode_ctx encode_ctx;
-          os_jpeg_encode_mcu_req req;
+          os_jpeg_encode_mcu_req req =
+          {
+            .dst     = dst,
+            .dst_cap = dst_cap,
+            .chroma  = plan.chroma,
+            .width   = plan.enc_w,
+            .height  = plan.enc_h,
+            .quality = plan.quality
+          };
 
           os_jpeg_mcu_encode_ctx_init(&encode_ctx, src_ptr, src->stride_bytes,
-                                      src->format, chroma, sx, sy, enc_w, enc_h);
-
-          req.dst = dst;
-          req.dst_cap = dst_cap;
-          req.chroma = chroma;
-          req.width = enc_w;
-          req.height = enc_h;
-          req.quality = quality;
-
+                                      src->format, plan.chroma, plan.sx, plan.sy,
+                                      plan.enc_w, plan.enc_h);
           if (os_jpeg_backend_is_cancelled(d->hw))
             {
               res = jpeg_res(OS_CANCELLED);
@@ -2243,21 +1195,23 @@ os_result os_jpeg_encode(os_jpeg jpeg,
     }
   else
     {
-      res = os_surface_prepare_hw_read(src, sy, (uint16_t)(sy + enc_h),
+      res = os_surface_prepare_hw_read(src, plan.sy,
+                                       (uint16_t)(plan.sy + plan.enc_h),
                                        OS_DOMAIN_JPEG);
       if (res.code == OS_OK)
         {
-          os_jpeg_encode_rgb_req req;
-
-          req.src_bus_addr = src_pixel_bus_addr;
-          req.src_stride_bytes = src->stride_bytes;
-          req.src_format = src->format;
-          req.dst = dst;
-          req.dst_cap = dst_cap;
-          req.chroma = chroma;
-          req.width = enc_w;
-          req.height = enc_h;
-          req.quality = quality;
+          os_jpeg_encode_rgb_req req =
+          {
+            .src_bus_addr     = plan.src_pixel_bus_addr,
+            .src_stride_bytes = src->stride_bytes,
+            .src_format       = src->format,
+            .dst              = dst,
+            .dst_cap          = dst_cap,
+            .chroma           = plan.chroma,
+            .width            = plan.enc_w,
+            .height           = plan.enc_h,
+            .quality          = plan.quality
+          };
 
           if (os_jpeg_backend_is_cancelled(d->hw))
             {
@@ -2277,15 +1231,13 @@ os_result os_jpeg_encode(os_jpeg jpeg,
     }
 
   /* Phase 4: Quiesce hardware BEFORE releasing hw_owner */
-  res = finish_active_job(d, false, (uint64_t)enc_w * (uint64_t)enc_h,
+  res = finish_active_job(d, false, (uint64_t)plan.enc_w * (uint64_t)plan.enc_h,
                           hw_invoked, res);
+  if (res.code == OS_OK) { *out_len = produced_len; }
 
-  if (res.code == OS_OK)
-    {
-      *out_len = produced_len;
-    }
-
+out_hw:
   release_hw_owner(priv);
-  release_session_op(d, sess);
+out_release:
+  release_session_op(d, node);
   return res;
 }

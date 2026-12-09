@@ -28,23 +28,13 @@ struct os_block_port
   uint32_t bound_media_gen;
   uint32_t session_sector_bytes;
   uint32_t vfs_open_refs;
-  uint32_t active_ops;
-  uint32_t abort_seq;
   uint32_t error_count;
-  uint32_t backend_abort_inflight;
-  uint16_t generation;
-  bool raw_open;
-  bool raw_opening;
-  bool closing;
   bool media_stale;
   bool session_read_only;
   bool session_supports_trim;
   bool io_in_backend;
-  bool io_waiting_abort_done;
   bool vfs_registered;
-  bool vfs_transient_busy;
   bool initialized;
-  bool registered;
   _Alignas(uint64_t) uint64_t sync_storage[32];
 };
 

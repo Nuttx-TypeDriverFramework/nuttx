@@ -2,6 +2,8 @@
 
 #include <drivers/typed/core/internal.h>
 #include <drivers/typed/tests/host_runtime.h>
+#include <host_fault_inject.h>
+#include <nuttx/irq.h>
 #include <nuttx/semaphore.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/typed/backend/pwm.h>
@@ -19,12 +21,18 @@
 #  include <pthread.h>
 #endif
 
+#include <errno.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef ECANCELED
+#  define ECANCELED 105
+#endif
 
 #define TEST_CHECK(cond) \
   do \
@@ -999,7 +1007,7 @@ static int test_untrusted_dtb_and_family_reset(void)
 
   os_pwm_family_reset();
   TEST_CHECK(tmp_hw.shutdown_calls == 1u);
-  TEST_CHECK(!tmp_dev.initialized && !tmp_dev.registered);
+  TEST_CHECK(!tmp_dev.initialized);
 
   /* 9. Running channel during os_platform_reset() auto-stops, closes & shuts down */
   {
@@ -1190,6 +1198,605 @@ static int test_open_device_and_close_deadline(void)
   return 0;
 }
 
+/* ------------------------------------------------------------------------
+ * Test 9 [T-W3-PWM-1]: Concurrent open/op/close/family_reset & busy reregister
+ * ------------------------------------------------------------------------ */
+typedef struct w3_pwm_mock
+{
+  os_pwm_backend base;
+  atomic_bool    block_open;
+  atomic_bool    in_open;
+  atomic_bool    release_open;
+  atomic_bool    fail_open;
+  atomic_bool    block_duty;
+  atomic_bool    in_duty;
+  atomic_bool    release_duty;
+  atomic_bool    inject_err;
+  os_result      err_to_return;
+  atomic_bool    fail_stop_only;
+  atomic_bool    is_open;
+  atomic_bool    is_shutdown;
+  atomic_uint    open_ok;
+  atomic_uint    close_calls;
+  atomic_uint    shutdown_calls;
+  atomic_uint    double_shutdown;
+  atomic_uint    close_before_open_ret;
+} w3_pwm_mock;
+
+static bool w3_pwm_wait_flag(const atomic_bool *flag, uint32_t timeout_ms)
+{
+  uint32_t elapsed = 0u;
+
+  while (!atomic_load(flag))
+    {
+      if (elapsed >= timeout_ms)
+        {
+          return false;
+        }
+      os_typed_sleep_us(1000u);
+      elapsed++;
+    }
+
+  return true;
+}
+
+static os_result w3_pwm_open(os_pwm_backend *b)
+{
+  w3_pwm_mock *m = OS_CONTAINER_OF(b, w3_pwm_mock, base);
+
+  if (atomic_load(&m->inject_err))
+    {
+      return m->err_to_return;
+    }
+
+  if (atomic_load(&m->block_open))
+    {
+      atomic_store(&m->in_open, true);
+      while (!atomic_load(&m->release_open))
+        {
+          os_typed_sleep_us(500u);
+        }
+    }
+
+  if (atomic_load(&m->fail_open))
+    {
+      atomic_store(&m->in_open, false);
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0x11u };
+    }
+
+  atomic_store(&m->is_open, true);
+  atomic_fetch_add(&m->open_ok, 1u);
+  atomic_store(&m->in_open, false);
+  return OS_RESULT_OK;
+}
+
+static os_result w3_pwm_close(os_pwm_backend *b)
+{
+  w3_pwm_mock *m = OS_CONTAINER_OF(b, w3_pwm_mock, base);
+
+  if (atomic_load(&m->in_open))
+    {
+      atomic_fetch_add(&m->close_before_open_ret, 1u);
+    }
+  atomic_store(&m->is_open, false);
+  atomic_fetch_add(&m->close_calls, 1u);
+  if (atomic_load(&m->inject_err) && !atomic_load(&m->fail_stop_only))
+    {
+      return m->err_to_return;
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result w3_pwm_start(os_pwm_backend *b)
+{
+  w3_pwm_mock *m = OS_CONTAINER_OF(b, w3_pwm_mock, base);
+
+  if (atomic_load(&m->inject_err) && !atomic_load(&m->fail_stop_only))
+    {
+      return m->err_to_return;
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result w3_pwm_stop(os_pwm_backend *b)
+{
+  w3_pwm_mock *m = OS_CONTAINER_OF(b, w3_pwm_mock, base);
+
+  if (atomic_load(&m->inject_err))
+    {
+      return m->err_to_return;
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result w3_pwm_set_duty(os_pwm_backend *b, uint32_t duty_ppm)
+{
+  w3_pwm_mock *m = OS_CONTAINER_OF(b, w3_pwm_mock, base);
+  (void)duty_ppm;
+
+  if (atomic_load(&m->inject_err))
+    {
+      return m->err_to_return;
+    }
+  if (atomic_load(&m->block_duty))
+    {
+      atomic_store(&m->in_duty, true);
+      while (!atomic_load(&m->release_duty))
+        {
+          os_typed_sleep_us(500u);
+        }
+      atomic_store(&m->in_duty, false);
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result w3_pwm_set_pulse(os_pwm_backend *b, uint64_t pulse_ns)
+{
+  w3_pwm_mock *m = OS_CONTAINER_OF(b, w3_pwm_mock, base);
+  (void)pulse_ns;
+  return atomic_load(&m->inject_err) ? m->err_to_return : OS_RESULT_OK;
+}
+
+static os_result w3_pwm_set_period_duty(os_pwm_backend *b,
+                                        uint64_t period_ns,
+                                        uint32_t duty_ppm)
+{
+  w3_pwm_mock *m = OS_CONTAINER_OF(b, w3_pwm_mock, base);
+  (void)period_ns;
+  (void)duty_ppm;
+  return atomic_load(&m->inject_err) ? m->err_to_return : OS_RESULT_OK;
+}
+
+static os_result w3_pwm_set_period_pulse(os_pwm_backend *b,
+                                         uint64_t period_ns,
+                                         uint64_t pulse_ns)
+{
+  w3_pwm_mock *m = OS_CONTAINER_OF(b, w3_pwm_mock, base);
+  (void)period_ns;
+  (void)pulse_ns;
+  return atomic_load(&m->inject_err) ? m->err_to_return : OS_RESULT_OK;
+}
+
+static os_result w3_pwm_get_info(os_pwm_backend *b, os_pwm_info *out)
+{
+  w3_pwm_mock *m = OS_CONTAINER_OF(b, w3_pwm_mock, base);
+
+  if (atomic_load(&m->inject_err))
+    {
+      return m->err_to_return;
+    }
+  out->timer_clk_hz = UINT32_C(200000000);
+  return OS_RESULT_OK;
+}
+
+static os_result w3_pwm_get_state(os_pwm_backend *b, os_pwm_state *out)
+{
+  w3_pwm_mock *m = OS_CONTAINER_OF(b, w3_pwm_mock, base);
+  (void)out;
+  return atomic_load(&m->inject_err) ? m->err_to_return : OS_RESULT_OK;
+}
+
+static os_result w3_pwm_shutdown(os_pwm_backend *b)
+{
+  w3_pwm_mock *m = OS_CONTAINER_OF(b, w3_pwm_mock, base);
+
+  if (atomic_exchange(&m->is_shutdown, true))
+    {
+      atomic_fetch_add(&m->double_shutdown, 1u);
+    }
+  atomic_fetch_add(&m->shutdown_calls, 1u);
+  return OS_RESULT_OK;
+}
+
+static const os_pwm_backend_ops g_w3_pwm_ops =
+{
+  .open             = w3_pwm_open,
+  .close            = w3_pwm_close,
+  .start            = w3_pwm_start,
+  .stop             = w3_pwm_stop,
+  .set_duty_ppm     = w3_pwm_set_duty,
+  .set_pulse_ns     = w3_pwm_set_pulse,
+  .set_period_duty  = w3_pwm_set_period_duty,
+  .set_period_pulse = w3_pwm_set_period_pulse,
+  .get_info         = w3_pwm_get_info,
+  .get_state        = w3_pwm_get_state,
+  .shutdown         = w3_pwm_shutdown
+};
+
+typedef struct w3_pwm_worker_ctx
+{
+  const os_device_desc *desc;
+  os_pwm                h;
+  int                   kind; /* 0=open, 1=close, 2=reset, 3=set_duty, 4=op_loop */
+  uint32_t              inject_count;
+  uint32_t              worker_hits;
+  atomic_bool           started;
+  atomic_bool           stop;
+  os_result             res;
+} w3_pwm_worker_ctx;
+
+#ifdef _WIN32
+static DWORD WINAPI w3_pwm_worker_fn(LPVOID param)
+#else
+static void *w3_pwm_worker_fn(void *param)
+#endif
+{
+  w3_pwm_worker_ctx *ctx = (w3_pwm_worker_ctx *)param;
+
+  host_fault_inject_reset();
+  if (ctx->inject_count > 0u)
+    {
+      host_fault_inject_sem_wait_err(-ECANCELED, ctx->inject_count);
+    }
+  atomic_store(&ctx->started, true);
+
+  if (ctx->kind == 0)
+    {
+      ctx->res = os_pwm_open_device(ctx->desc, &ctx->h);
+    }
+  else if (ctx->kind == 1)
+    {
+      ctx->res = os_pwm_close(ctx->h, OS_DEADLINE_MS(500));
+    }
+  else if (ctx->kind == 2)
+    {
+      os_pwm_family_reset();
+      ctx->res = OS_RESULT_OK;
+    }
+  else if (ctx->kind == 3)
+    {
+      ctx->res = os_pwm_set_duty_ppm(ctx->h, UINT32_C(500000));
+    }
+  else
+    {
+      while (!atomic_load(&ctx->stop))
+        {
+          (void)os_pwm_start(ctx->h);
+          (void)os_pwm_stop(ctx->h);
+        }
+      ctx->res = OS_RESULT_OK;
+    }
+
+  ctx->worker_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+#ifdef _WIN32
+  return 0u;
+#else
+  return NULL;
+#endif
+}
+
+#ifdef _WIN32
+typedef HANDLE w3_pwm_thread_t;
+#else
+typedef pthread_t w3_pwm_thread_t;
+#endif
+
+static int w3_pwm_spawn(w3_pwm_thread_t *th_out, w3_pwm_worker_ctx *ctx)
+{
+#ifdef _WIN32
+  *th_out = CreateThread(NULL, 0u, w3_pwm_worker_fn, ctx, 0u, NULL);
+  return *th_out != NULL ? 0 : 1;
+#else
+  return pthread_create(th_out, NULL, w3_pwm_worker_fn, ctx) == 0 ? 0 : 1;
+#endif
+}
+
+static int w3_pwm_join(w3_pwm_thread_t *th_in)
+{
+#ifdef _WIN32
+  DWORD r = WaitForSingleObject(*th_in, 5000u);
+  CloseHandle(*th_in);
+  return r == WAIT_OBJECT_0 ? 0 : 1;
+#else
+  return pthread_join(*th_in, NULL) == 0 ? 0 : 1;
+#endif
+}
+
+static int test_w3_pwm_concurrent_reset_and_reregister(void)
+{
+  os_pwm_dev dev_store;
+  os_pwm_family_config_t fcfg;
+  os_pwm_family_config_t alt_fcfg;
+  os_device_desc desc;
+  w3_pwm_mock mock;
+  w3_pwm_mock alt_mock;
+  os_pwm h = OS_PWM_INVALID;
+  uint32_t reset_hits = 0u;
+  uint32_t close_hits = 0u;
+  uint32_t i;
+
+  os_pwm_family_reset();
+  memset(&fcfg, 0, sizeof(fcfg));
+  fcfg.initial_period_ns = UINT64_C(1000000);
+  fcfg.initial_duty_ppm = UINT32_C(250000);
+  fcfg.polarity = OS_PWM_POLARITY_ACTIVE_HIGH;
+  fcfg.idle_level = OS_PWM_IDLE_LOW;
+  fcfg.period_mutable = true;
+
+  alt_fcfg = fcfg;
+  alt_fcfg.initial_period_ns = UINT64_C(200000);
+
+  memset(&dev_store, 0, sizeof(dev_store));
+  memset(&mock, 0, sizeof(mock));
+  memset(&alt_mock, 0, sizeof(alt_mock));
+  mock.base.ops = &g_w3_pwm_ops;
+  alt_mock.base.ops = &g_w3_pwm_ops;
+
+  memset(&desc, 0, sizeof(desc));
+  desc.name = "pwm_w3";
+  desc.family = OS_FAMILY_PWM;
+  desc.state = OS_DEVICE_STATE_READY;
+  desc.runtime = (uint8_t *)&dev_store;
+  desc.family_config = (uint8_t *)&fcfg;
+
+  /* Part A: Active-session re-registration returns NULL (busy) without mutating
+   * hw/config/current_period_ns; idle re-registration after close succeeds.
+   */
+  TEST_CHECK(os_pwm_backend_register(&desc, &mock.base) == &dev_store);
+  TEST_CHECK(os_pwm_open_device(&desc, &h).code == OS_OK);
+
+  desc.family_config = (uint8_t *)&alt_fcfg;
+  TEST_CHECK(os_pwm_backend_register(&desc, &alt_mock.base) == NULL);
+  TEST_CHECK(dev_store.hw == &mock.base);
+  TEST_CHECK(dev_store.config.initial_period_ns == UINT64_C(1000000));
+  TEST_CHECK(os_pwm_set_pulse_ns(h, UINT64_C(500000)).code == OS_OK);
+
+  TEST_CHECK(os_pwm_close(h, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(os_pwm_backend_register(&desc, &alt_mock.base) == &dev_store);
+  TEST_CHECK(dev_store.hw == &alt_mock.base);
+  TEST_CHECK(dev_store.config.initial_period_ns == UINT64_C(200000));
+  TEST_CHECK(os_pwm_open_device(&desc, &h).code == OS_OK);
+  TEST_CHECK(os_pwm_set_pulse_ns(h, UINT64_C(500000)).code ==
+             OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_pwm_set_pulse_ns(h, UINT64_C(200000)).code == OS_OK);
+  TEST_CHECK(os_pwm_close(h, OS_DEADLINE_MS(500)).code == OS_OK);
+  os_pwm_family_reset();
+
+  /* Part B: Blocking open (OPENING) rejects re-register and quiesces cleanly
+   * under concurrent family_reset with TLS -ECANCELED inside reset worker.
+   */
+  desc.family_config = (uint8_t *)&fcfg;
+  for (i = 0u; i < 6u; i++)
+    {
+      w3_pwm_worker_ctx w_open;
+      w3_pwm_worker_ctx w_rst;
+      bool fail_open = ((i & 1u) != 0u);
+#ifdef _WIN32
+      HANDLE t_open = NULL;
+      HANDLE t_rst = NULL;
+#else
+      pthread_t t_open;
+      pthread_t t_rst;
+#endif
+
+      memset(&dev_store, 0, sizeof(dev_store));
+      memset(&mock, 0, sizeof(mock));
+      mock.base.ops = &g_w3_pwm_ops;
+      atomic_store(&mock.block_open, true);
+      atomic_store(&mock.fail_open, fail_open);
+      TEST_CHECK(os_pwm_backend_register(&desc, &mock.base) == &dev_store);
+
+      memset(&w_open, 0, sizeof(w_open));
+      w_open.desc = &desc;
+      w_open.kind = 0;
+      TEST_CHECK(w3_pwm_spawn(&t_open, &w_open) == 0);
+      TEST_CHECK(w3_pwm_wait_flag(&mock.in_open, 1000u));
+
+      /* Re-register during OPENING must be rejected as busy */
+      desc.family_config = (uint8_t *)&alt_fcfg;
+      TEST_CHECK(os_pwm_backend_register(&desc, &alt_mock.base) == NULL);
+      TEST_CHECK(dev_store.hw == &mock.base);
+      desc.family_config = (uint8_t *)&fcfg;
+
+      memset(&w_rst, 0, sizeof(w_rst));
+      w_rst.kind = 2;
+      w_rst.inject_count = 2u;
+      TEST_CHECK(w3_pwm_spawn(&t_rst, &w_rst) == 0);
+      TEST_CHECK(w3_pwm_wait_flag(&w_rst.started, 1000u));
+      os_typed_sleep_us(4000u);
+
+      atomic_store(&mock.release_open, true);
+      TEST_CHECK(w3_pwm_join(&t_open) == 0);
+      TEST_CHECK(w3_pwm_join(&t_rst) == 0);
+
+      TEST_CHECK(w_open.h.v == 0u);
+      TEST_CHECK(w_open.res.domain == OS_DOMAIN_PWM);
+      TEST_CHECK(w_open.res.code == (fail_open ? OS_IO_ERROR : OS_UNAVAILABLE));
+      TEST_CHECK(atomic_load(&mock.open_ok) == atomic_load(&mock.close_calls));
+      TEST_CHECK(atomic_load(&mock.shutdown_calls) == 1u);
+      TEST_CHECK(atomic_load(&mock.double_shutdown) == 0u);
+      TEST_CHECK(atomic_load(&mock.close_before_open_ret) == 0u);
+      TEST_CHECK(!dev_store.initialized);
+      reset_hits += w_rst.worker_hits;
+    }
+  TEST_CHECK(reset_hits > 0u);
+
+  /* Part C: Concurrent in-flight op + close (TLS -ECANCELED) + op loop vs reset */
+  for (i = 0u; i < 16u; i++)
+    {
+      w3_pwm_worker_ctx w_duty;
+      w3_pwm_worker_ctx w_close;
+      w3_pwm_worker_ctx w_loop;
+#ifdef _WIN32
+      HANDLE t_duty = NULL;
+      HANDLE t_close = NULL;
+      HANDLE t_loop = NULL;
+#else
+      pthread_t t_duty;
+      pthread_t t_close;
+      pthread_t t_loop;
+#endif
+
+      memset(&dev_store, 0, sizeof(dev_store));
+      memset(&mock, 0, sizeof(mock));
+      mock.base.ops = &g_w3_pwm_ops;
+      atomic_store(&mock.block_duty, true);
+      TEST_CHECK(os_pwm_backend_register(&desc, &mock.base) == &dev_store);
+      TEST_CHECK(os_pwm_open_device(&desc, &h).code == OS_OK);
+
+      memset(&w_duty, 0, sizeof(w_duty));
+      w_duty.h = h;
+      w_duty.kind = 3;
+      TEST_CHECK(w3_pwm_spawn(&t_duty, &w_duty) == 0);
+      TEST_CHECK(w3_pwm_wait_flag(&mock.in_duty, 1000u));
+
+      memset(&w_close, 0, sizeof(w_close));
+      w_close.h = h;
+      w_close.kind = 1;
+      w_close.inject_count = 2u;
+      memset(&w_loop, 0, sizeof(w_loop));
+      w_loop.h = h;
+      w_loop.kind = 4;
+      TEST_CHECK(w3_pwm_spawn(&t_close, &w_close) == 0);
+      TEST_CHECK(w3_pwm_spawn(&t_loop, &w_loop) == 0);
+      TEST_CHECK(w3_pwm_wait_flag(&w_close.started, 1000u));
+      TEST_CHECK(w3_pwm_wait_flag(&w_loop.started, 1000u));
+      os_typed_sleep_us(2000u);
+
+      atomic_store(&mock.release_duty, true);
+      os_pwm_family_reset();
+      atomic_store(&w_loop.stop, true);
+
+      TEST_CHECK(w3_pwm_join(&t_duty) == 0);
+      TEST_CHECK(w3_pwm_join(&t_close) == 0);
+      TEST_CHECK(w3_pwm_join(&t_loop) == 0);
+
+      TEST_CHECK(atomic_load(&mock.open_ok) == 1u);
+      TEST_CHECK(atomic_load(&mock.close_calls) == 1u);
+      TEST_CHECK(atomic_load(&mock.shutdown_calls) == 1u);
+      TEST_CHECK(atomic_load(&mock.double_shutdown) == 0u);
+      TEST_CHECK(!dev_store.initialized);
+      close_hits += w_close.worker_hits;
+    }
+  TEST_CHECK(close_hits > 0u);
+  return 0;
+}
+
+/* ------------------------------------------------------------------------
+ * Test 10 [T-W3-PWM-2]: Bad thread context rejection & OS_DOMAIN_PWM norm
+ * ------------------------------------------------------------------------ */
+static int test_w3_pwm_bad_context_and_domain_norm(void)
+{
+  static const os_pwm_alias k_led = { "led_pwm", false };
+  os_pwm_dev dev_store;
+  os_pwm_family_config_t fcfg;
+  os_device_desc desc;
+  w3_pwm_mock mock;
+  os_pwm h = OS_PWM_INVALID;
+  os_pwm h_bad = OS_PWM_INVALID;
+  os_pwm_info info;
+  os_pwm_state st;
+  os_result res;
+
+  /* Part A: Bad thread context (via g_host_in_isr -> os_typed_in_bad_thread_context) */
+  TEST_CHECK(setup_mock_pwm_platform() == 0);
+  TEST_CHECK(os_pwm_open(&k_led, &h).code == OS_OK);
+
+  g_host_in_isr = true;
+  res = os_pwm_open(&k_led, &h_bad);
+  TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_PWM);
+  res = os_pwm_open_path("/dev/typed/led_pwm", &h_bad);
+  TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_PWM);
+  res = os_pwm_open_device(&g_devs[0], &h_bad);
+  TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_PWM);
+  res = os_pwm_close(h, OS_DEADLINE_IMMEDIATE);
+  TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_PWM);
+
+  /* ISR-safe control & snapshot ops remain allowed */
+  TEST_CHECK(os_pwm_start(h).code == OS_OK);
+  TEST_CHECK(os_pwm_set_duty_ppm(h, UINT32_C(125000)).code == OS_OK);
+  TEST_CHECK(os_pwm_set_pulse_ns(h, UINT64_C(100000)).code == OS_OK);
+  TEST_CHECK(os_pwm_set_period_duty(h, UINT64_C(500000), UINT32_C(500000)).code ==
+             OS_OK);
+  TEST_CHECK(os_pwm_set_period_pulse(h, UINT64_C(500000), UINT64_C(250000)).code ==
+             OS_OK);
+  TEST_CHECK(os_pwm_get_info(h, &info).code == OS_OK);
+  TEST_CHECK(os_pwm_get_state(h, &st).code == OS_OK);
+  TEST_CHECK(os_pwm_stop(h).code == OS_OK);
+  g_host_in_isr = false;
+
+  TEST_CHECK(os_pwm_close(h, OS_DEADLINE_MS(500)).code == OS_OK);
+  os_platform_reset();
+
+  /* Part B: Backend domain == 0 errors normalized to OS_DOMAIN_PWM */
+  memset(&dev_store, 0, sizeof(dev_store));
+  memset(&mock, 0, sizeof(mock));
+  mock.base.ops = &g_w3_pwm_ops;
+  mock.err_to_return = (os_result){ OS_IO_ERROR, 0u, 0u, 0x5Au };
+
+  memset(&fcfg, 0, sizeof(fcfg));
+  fcfg.initial_period_ns = UINT64_C(1000000);
+  fcfg.initial_duty_ppm = 0u;
+  fcfg.polarity = OS_PWM_POLARITY_ACTIVE_HIGH;
+  fcfg.idle_level = OS_PWM_IDLE_LOW;
+  fcfg.period_mutable = true;
+
+  memset(&desc, 0, sizeof(desc));
+  desc.name = "pwm_norm";
+  desc.family = OS_FAMILY_PWM;
+  desc.state = OS_DEVICE_STATE_READY;
+  desc.runtime = (uint8_t *)&dev_store;
+  desc.family_config = (uint8_t *)&fcfg;
+  TEST_CHECK(os_pwm_backend_register(&desc, &mock.base) == &dev_store);
+
+  atomic_store(&mock.inject_err, true);
+  res = os_pwm_open_device(&desc, &h);
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_PWM &&
+             res.detail == 0x5Au);
+
+  atomic_store(&mock.inject_err, false);
+  TEST_CHECK(os_pwm_open_device(&desc, &h).code == OS_OK);
+
+  atomic_store(&mock.inject_err, true);
+  res = os_pwm_start(h);
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_PWM &&
+             res.detail == 0x5Au);
+  res = os_pwm_set_duty_ppm(h, UINT32_C(100000));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_PWM);
+  res = os_pwm_set_pulse_ns(h, UINT64_C(100000));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_PWM);
+  res = os_pwm_set_period_duty(h, UINT64_C(500000), UINT32_C(100000));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_PWM);
+  res = os_pwm_set_period_pulse(h, UINT64_C(500000), UINT64_C(100000));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_PWM);
+  res = os_pwm_get_info(h, &info);
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_PWM);
+  res = os_pwm_get_state(h, &st);
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_PWM);
+
+  /* Preserve non-zero domain verbatim */
+  mock.err_to_return = (os_result){ OS_IO_ERROR, OS_DOMAIN_PLATFORM, 0u, 0x77u };
+  res = os_pwm_set_duty_ppm(h, UINT32_C(100000));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_PLATFORM &&
+             res.detail == 0x77u);
+
+  /* stop() and auto-stop-on-close domain normalization */
+  mock.err_to_return = (os_result){ OS_IO_ERROR, 0u, 0u, 0x33u };
+  atomic_store(&mock.inject_err, false);
+  TEST_CHECK(os_pwm_start(h).code == OS_OK);
+  atomic_store(&mock.fail_stop_only, true);
+  atomic_store(&mock.inject_err, true);
+  res = os_pwm_stop(h);
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_PWM &&
+             res.detail == 0x33u);
+  res = os_pwm_close(h, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_PWM &&
+             res.detail == 0x33u);
+
+  /* close() op domain normalization */
+  atomic_store(&mock.fail_stop_only, false);
+  atomic_store(&mock.inject_err, false);
+  TEST_CHECK(os_pwm_open_device(&desc, &h).code == OS_OK);
+  atomic_store(&mock.inject_err, true);
+  res = os_pwm_close(h, OS_DEADLINE_MS(500));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_PWM &&
+             res.detail == 0x33u);
+
+  os_pwm_family_reset();
+  return 0;
+}
+
 int main(void)
 {
   if (test_lifecycle_and_handles() != 0)
@@ -1221,6 +1828,14 @@ int main(void)
       return 1;
     }
   if (test_open_device_and_close_deadline() != 0)
+    {
+      return 1;
+    }
+  if (test_w3_pwm_concurrent_reset_and_reregister() != 0)
+    {
+      return 1;
+    }
+  if (test_w3_pwm_bad_context_and_domain_norm() != 0)
     {
       return 1;
     }

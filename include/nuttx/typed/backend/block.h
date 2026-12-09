@@ -62,9 +62,21 @@ struct os_block_backend
   const os_block_backend_ops *ops;
 };
 
+/* Data-driven family reset hooks (idempotent intrusive list, zero static cap).
+ * Allows protocol backends to register teardown callbacks invoked by
+ * os_block_family_reset() without block core coupling to concrete protocols.
+ */
+typedef struct os_block_reset_hook
+{
+  struct os_block_reset_hook *next;
+  void (*on_reset)(void);
+} os_block_reset_hook;
+
 os_block_port *os_block_backend_register(const os_device_desc *dev,
                                          os_block_backend *hw);
 void os_block_backend_notify_event(os_block_port *port, uint32_t events);
+void os_block_register_reset_hook(os_block_reset_hook *hook);
+void os_block_unregister_reset_hook(os_block_reset_hook *hook);
 void os_block_family_reset(void);
 void os_block_automount_boot(void);
 const char *os_block_posix_bridge_path(const os_device_desc *dev);

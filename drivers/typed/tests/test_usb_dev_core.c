@@ -5,6 +5,7 @@
 #include <Windows.h>
 
 #include <drivers/typed/core/internal.h>
+#include <drivers/typed/usb/usb_internal.h>
 #include <nuttx/irq.h>
 #include <nuttx/typed/backend/usb_dev.h>
 #include <nuttx/typed/backend/usb_dev_storage.h>
@@ -59,6 +60,11 @@ static _Alignas(64) uint8_t g_axi_cpu_cache[AXI_SIM_BYTES];
 static _Alignas(64) uint8_t g_axi_bus_ram[AXI_SIM_BYTES];
 static uint32_t g_cache_clean_calls;
 static uint32_t g_cache_invalidate_calls;
+static uint32_t g_ep0_inv_calls;
+static uint32_t g_ep0_last_inv_off;
+static uint32_t g_ep0_last_inv_len;
+static uint32_t g_cache_op_log_len;
+static uint8_t  g_cache_op_log[32]; /* 1 = clean(ep0), 2 = inv(setup), 3 = inv(ep0) */
 
 static void sim_cache_clean(uintptr_t addr, size_t len)
 {
@@ -70,6 +76,10 @@ static void sim_cache_clean(uintptr_t addr, size_t len)
       uintptr_t start = (addr - base) & ~(uintptr_t)(CACHE_LINE_BYTES - 1u);
       uintptr_t end = ((addr - base) + len + (CACHE_LINE_BYTES - 1u)) &
                       ~(uintptr_t)(CACHE_LINE_BYTES - 1u);
+      if (start >= 64u && start < 320u && g_cache_op_log_len < 32u)
+        {
+          g_cache_op_log[g_cache_op_log_len++] = 1u;
+        }
       memcpy(g_axi_bus_ram + start, g_axi_cpu_cache + start,
              (size_t)(end - start));
     }
@@ -85,6 +95,20 @@ static void sim_cache_invalidate(uintptr_t addr, size_t len)
       uintptr_t start = (addr - base) & ~(uintptr_t)(CACHE_LINE_BYTES - 1u);
       uintptr_t end = ((addr - base) + len + (CACHE_LINE_BYTES - 1u)) &
                       ~(uintptr_t)(CACHE_LINE_BYTES - 1u);
+      if (start < 32u && g_cache_op_log_len < 32u)
+        {
+          g_cache_op_log[g_cache_op_log_len++] = 2u;
+        }
+      else if (start >= 64u && start < 320u)
+        {
+          g_ep0_inv_calls++;
+          g_ep0_last_inv_off = (uint32_t)(start - 64u);
+          g_ep0_last_inv_len = (uint32_t)(end - start);
+          if (g_cache_op_log_len < 32u)
+            {
+              g_cache_op_log[g_cache_op_log_len++] = 3u;
+            }
+        }
       memcpy(g_axi_cpu_cache + start, g_axi_bus_ram + start,
              (size_t)(end - start));
     }
@@ -125,6 +149,10 @@ static void init_sim_dma_topology(void)
   memset(g_axi_bus_ram, 0, sizeof(g_axi_bus_ram));
   g_cache_clean_calls = 0u;
   g_cache_invalidate_calls = 0u;
+  g_ep0_inv_calls = 0u;
+  g_ep0_last_inv_off = 0u;
+  g_ep0_last_inv_len = 0u;
+  g_cache_op_log_len = 0u;
 
   memset(g_sim_windows, 0, sizeof(g_sim_windows));
   /* 0: AXI_SRAM (WB cached, 32B cache line, bus offset +0x10000000) */
@@ -255,6 +283,7 @@ typedef struct mock_udc
   uint32_t last_set_addr_seq;
   uint32_t last_ep0_zlp_tx_seq;
   uint8_t hw_address;
+  bool set_addr_saw_lock_held;
 
   /* Endpoint state */
   bool ep_in_open[16];
@@ -319,6 +348,20 @@ static void mock_udc_stop(os_usb_udc_backend *hw)
 static os_result mock_udc_set_address(os_usb_udc_backend *hw, uint8_t addr)
 {
   mock_udc *u = OS_CONTAINER_OF(hw, mock_udc, base);
+  if (u->port != NULL)
+    {
+      usb_dev_sync_priv *priv = usb_dev_priv(u->port);
+      SRWLOCK *srw = (SRWLOCK *)(uintptr_t)&priv->lock;
+      if (TryAcquireSRWLockExclusive(srw) != 0)
+        {
+          ReleaseSRWLockExclusive(srw);
+          u->set_addr_saw_lock_held = false;
+        }
+      else
+        {
+          u->set_addr_saw_lock_held = true;
+        }
+    }
   u->hw_address = addr;
   u->last_set_addr_seq = ++u->op_seq;
   return OS_RESULT_OK;
@@ -802,6 +845,15 @@ static os_result mock_fn_class_setup(os_usb_function *fn,
       memcpy(m->class_out_buf, data, 7u);
       m->class_out_len = 7u;
       *out_len = 0u;
+      return OS_RESULT_OK;
+    }
+
+  /* Class IN: 0x29 returns up to 256B pattern (for dirty-line eviction test) */
+  if ((setup->bm_request_type & OS_USB_REQ_DIR_MASK) == OS_USB_REQ_DIR_IN &&
+      setup->b_request == 0x29u && data != NULL)
+    {
+      memset(data, 0xA5, data_len);
+      *out_len = data_len;
       return OS_RESULT_OK;
     }
 
@@ -1625,7 +1677,7 @@ static int test_dual_speed_enumeration_and_ep0(bool use_dma)
     uint8_t *rx_buf = g_axi_cpu_cache + 1024u;
     TEST_CHECK(os_usb_dev_ep_rx(g_udc.port, 0x02u, rx_buf, 512u).code == OS_OK);
     os_usb_udc_on_reset(g_udc.port, OS_USB_SPEED_HIGH);
-    TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep_out_dma[2]));
+    TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep_out[2].dma));
     TEST_CHECK(!g_udc.ep_out_open[2]);
   }
 
@@ -1650,6 +1702,8 @@ static int test_dual_speed_enumeration_and_ep0(bool use_dma)
 
   TEST_CHECK(os_usb_dev_disconnect(dev).code == OS_OK);
   TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->setup_dma_map));
+  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep0_dma_map));
+  TEST_CHECK(!g_udc.port->ep0_setup_armed);
   TEST_CHECK(os_usb_dev_close(dev, OS_DEADLINE_MS(500u)).code == OS_OK);
 
   if (use_dma)
@@ -1929,7 +1983,9 @@ static int test_dma_b2b_and_preempted_setup(void)
    * Poison CPU cache for all 32B of setup_dma_buf, write stale SETUP #1 at
    * offset 0 and active SETUP #2 (SET_ADDRESS=11) at offset 8 in bus RAM.
    */
-  TEST_CHECK(g_udc.port->setup_dma_active);
+  TEST_CHECK(g_udc.port->ep0_setup_armed);
+  TEST_CHECK(os_dma_mapping_is_active(&g_udc.port->setup_dma_map));
+  TEST_CHECK(os_dma_mapping_is_active(&g_udc.port->ep0_dma_map));
   setup_bus = resolve_bus_ptr(g_udc.last_setup_dma_addr);
   memset(g_fcfg.setup_dma_buf, 0xCC, 32u);
   memcpy(setup_bus + 0u, stale_pkt, 8u);
@@ -1945,7 +2001,7 @@ static int test_dma_b2b_and_preempted_setup(void)
   os_usb_udc_on_ep_in_done(g_udc.port, os_usb_ep_addr_in(0u), 0u);
 
   /* 5b. Back-to-Back SETUP #3 at setup_dma_buf + 16 (SET_ADDRESS=15) */
-  TEST_CHECK(g_udc.port->setup_dma_active);
+  TEST_CHECK(g_udc.port->ep0_setup_armed);
   setup_bus = resolve_bus_ptr(g_udc.last_setup_dma_addr);
   memset(g_fcfg.setup_dma_buf, 0xBB, 32u);
   memcpy(setup_bus + 0u, stale_pkt, 8u);
@@ -1961,7 +2017,7 @@ static int test_dma_b2b_and_preempted_setup(void)
   os_usb_udc_on_ep_in_done(g_udc.port, os_usb_ep_addr_in(0u), 0u);
 
   /* 5c. Misaligned hint (setup_dma_addr + 4) safely falls back to setup_dma_buf + 0 */
-  TEST_CHECK(g_udc.port->setup_dma_active);
+  TEST_CHECK(g_udc.port->ep0_setup_armed);
   setup_bus = resolve_bus_ptr(g_udc.last_setup_dma_addr);
   memset(g_fcfg.setup_dma_buf, 0xAA, 32u);
   memcpy(setup_bus + 0u, stale_pkt, 8u);
@@ -1975,12 +2031,15 @@ static int test_dma_b2b_and_preempted_setup(void)
 
   /* 5d. Host preempts active EP0 DATA_OUT with a new SETUP placed in ep0_buf:
    * First configure the device and start a Class Control-OUT (SET_LINE_CODING, 7B)
-   * so ep0_stage == DATA_OUT and port->ep_out_dma[0] is active pointing at ep0_buf.
+   * so ep0_stage == DATA_OUT, ep0_setup_armed == false, and persistent ep0_dma_map
+   * stays active.
    */
   TEST_CHECK(host_control_nodata(&g_udc, 0x00u, OS_USB_REQ_SET_CONFIGURATION, 1u, 0u));
   host_send_setup(&g_udc, 0x21u, 0x20u, 0u, 0u, 7u);
   TEST_CHECK(g_udc.ep0_stall_events == 0u);
-  TEST_CHECK(g_udc.ep0_out_armed && os_dma_mapping_is_active(&g_udc.port->ep_out_dma[0]));
+  TEST_CHECK(g_udc.ep0_out_armed && !g_udc.port->ep0_setup_armed);
+  TEST_CHECK(os_dma_mapping_is_active(&g_udc.port->ep0_dma_map));
+  TEST_CHECK(os_dma_mapping_is_active(&g_udc.port->setup_dma_map));
 
   /* Hardware DMA writes preempting SETUP (SET_ADDRESS=19) into bus RAM backing
    * ep0_buf while CPU cache still holds poisoned 0xDD bytes.
@@ -1991,7 +2050,8 @@ static int test_dma_b2b_and_preempted_setup(void)
 
   os_usb_udc_on_setup(g_udc.port, (const uint8_t *)g_udc.ep0_out_dma_addr);
   TEST_CHECK(g_udc.ep0_stall_events == 0u);
-  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep_out_dma[0]));
+  TEST_CHECK(os_dma_mapping_is_active(&g_udc.port->ep0_dma_map));
+  TEST_CHECK(g_udc.port->ep0_setup_armed);
   TEST_CHECK(g_udc.hw_address == 19u);
   TEST_CHECK(g_udc.ep0_in_armed && g_udc.ep0_in_len == 0u);
   g_udc.ep0_in_armed = false;
@@ -1999,7 +2059,8 @@ static int test_dma_b2b_and_preempted_setup(void)
 
   TEST_CHECK(os_usb_dev_disconnect(dev).code == OS_OK);
   TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->setup_dma_map));
-  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep_out_dma[0]));
+  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep0_dma_map));
+  TEST_CHECK(!g_udc.port->ep0_setup_armed);
   TEST_CHECK(os_usb_dev_close(dev, OS_DEADLINE_MS(500u)).code == OS_OK);
   /* Re-applying topology proves zero leaked DMA mappings or bounce blocks */
   TEST_CHECK(os_dma_set_memory_topology(&g_sim_topo).code == OS_OK);
@@ -2036,7 +2097,9 @@ static int test_dma_status_out_zlp_and_preempted_setup(void)
                   (uint16_t)(OS_USB_DESC_DEVICE << 8), 0u, 18u);
   TEST_CHECK(g_udc.ep0_stall_events == 0u);
   TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_DATA_IN);
-  TEST_CHECK(g_udc.port->setup_dma_active);
+  TEST_CHECK(g_udc.port->ep0_setup_armed);
+  TEST_CHECK(os_dma_mapping_is_active(&g_udc.port->setup_dma_map));
+  TEST_CHECK(os_dma_mapping_is_active(&g_udc.port->ep0_dma_map));
   TEST_CHECK(g_udc.ep0_in_armed && g_udc.ep0_in_len == 18u);
 
   g_udc.ep0_in_armed = false;
@@ -2044,21 +2107,26 @@ static int test_dma_status_out_zlp_and_preempted_setup(void)
 
   TEST_CHECK(g_udc.ep0_stall_events == 0u);
   TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_STATUS_OUT);
-  TEST_CHECK(!g_udc.port->setup_dma_active);
-  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->setup_dma_map));
+  TEST_CHECK(!g_udc.port->ep0_setup_armed);
+  /* Persistent v3 DMA mappings stay pinned across the entire connection */
+  TEST_CHECK(os_dma_mapping_is_active(&g_udc.port->setup_dma_map));
   TEST_CHECK(g_udc.ep0_out_armed && g_udc.ep0_out_max == OS_USB_EP0_MPS);
-  TEST_CHECK(os_dma_mapping_is_active(&g_udc.port->ep_out_dma[0]));
+  TEST_CHECK(os_dma_mapping_is_active(&g_udc.port->ep0_dma_map));
   TEST_CHECK(g_udc.ep0_out_dma_addr ==
              (uintptr_t)g_fcfg.ep0_buf + AXI_DMA_OFFSET);
 
   arm_before = g_udc.arm_setup_calls;
   g_udc.ep0_out_armed = false;
-  os_usb_udc_on_ep_out_done(g_udc.port, os_usb_ep_addr_out(0u), 0u);
+  {
+    uint32_t inv_zlp_before = g_ep0_inv_calls;
+    os_usb_udc_on_ep_out_done(g_udc.port, os_usb_ep_addr_out(0u), 0u);
+    TEST_CHECK(g_ep0_inv_calls == inv_zlp_before);
+  }
 
   TEST_CHECK(g_udc.ep0_stall_events == 0u);
   TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_IDLE);
-  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep_out_dma[0]));
-  TEST_CHECK(g_udc.port->setup_dma_active);
+  TEST_CHECK(os_dma_mapping_is_active(&g_udc.port->ep0_dma_map));
+  TEST_CHECK(g_udc.port->ep0_setup_armed);
   TEST_CHECK(os_dma_mapping_is_active(&g_udc.port->setup_dma_map));
   TEST_CHECK(g_udc.arm_setup_calls == arm_before + 1u);
 
@@ -2074,9 +2142,9 @@ static int test_dma_status_out_zlp_and_preempted_setup(void)
   os_usb_udc_on_ep_in_done(g_udc.port, os_usb_ep_addr_in(0u), 18u);
 
   TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_STATUS_OUT);
-  TEST_CHECK(!g_udc.port->setup_dma_active);
+  TEST_CHECK(!g_udc.port->ep0_setup_armed);
   TEST_CHECK(g_udc.ep0_out_armed && g_udc.ep0_out_max == OS_USB_EP0_MPS);
-  TEST_CHECK(os_dma_mapping_is_active(&g_udc.port->ep_out_dma[0]));
+  TEST_CHECK(os_dma_mapping_is_active(&g_udc.port->ep0_dma_map));
 
   /* Plant stale SETUP in setup_dma_buf; poison ep0_buf CPU cache with 0xEE;
    * write new SETUP (SET_ADDRESS=27) into bus RAM backing ep0_buf.
@@ -2093,11 +2161,11 @@ static int test_dma_status_out_zlp_and_preempted_setup(void)
   os_usb_udc_on_setup(g_udc.port, (const uint8_t *)g_udc.ep0_out_dma_addr);
 
   TEST_CHECK(g_udc.ep0_stall_events == 0u);
-  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep_out_dma[0]));
+  TEST_CHECK(os_dma_mapping_is_active(&g_udc.port->ep0_dma_map));
   TEST_CHECK(g_udc.hw_address == 27u);
   TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_STATUS_IN);
   TEST_CHECK(g_udc.ep0_in_armed && g_udc.ep0_in_len == 0u);
-  TEST_CHECK(g_udc.port->setup_dma_active);
+  TEST_CHECK(g_udc.port->ep0_setup_armed);
 
   g_udc.ep0_in_armed = false;
   os_usb_udc_on_ep_in_done(g_udc.port, os_usb_ep_addr_in(0u), 0u);
@@ -2105,7 +2173,8 @@ static int test_dma_status_out_zlp_and_preempted_setup(void)
 
   TEST_CHECK(os_usb_dev_disconnect(dev).code == OS_OK);
   TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->setup_dma_map));
-  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep_out_dma[0]));
+  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep0_dma_map));
+  TEST_CHECK(!g_udc.port->ep0_setup_armed);
   TEST_CHECK(os_usb_dev_close(dev, OS_DEADLINE_MS(500u)).code == OS_OK);
   /* Re-applying topology proves zero leaked DMA mappings or bounce blocks */
   TEST_CHECK(os_dma_set_memory_topology(&g_sim_topo).code == OS_OK);
@@ -2137,8 +2206,9 @@ static int test_dma_status_in_no_double_arm_setup(void)
   TEST_CHECK(g_udc.ep0_stall_events == 0u);
   TEST_CHECK(g_udc.hw_address == 33u);
   TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_STATUS_IN);
-  TEST_CHECK(g_udc.port->setup_dma_active);
+  TEST_CHECK(g_udc.port->ep0_setup_armed);
   TEST_CHECK(os_dma_mapping_is_active(&g_udc.port->setup_dma_map));
+  TEST_CHECK(os_dma_mapping_is_active(&g_udc.port->ep0_dma_map));
   TEST_CHECK(g_udc.ep0_in_armed && g_udc.ep0_in_len == 0u);
 
   arm_before = g_udc.arm_setup_calls;
@@ -2149,7 +2219,7 @@ static int test_dma_status_in_no_double_arm_setup(void)
 
   TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_IDLE);
   TEST_CHECK(g_udc.arm_setup_calls == arm_before);
-  TEST_CHECK(g_udc.port->setup_dma_active);
+  TEST_CHECK(g_udc.port->ep0_setup_armed);
   TEST_CHECK(memcmp(&g_udc.port->setup_dma_map, &map_before, sizeof(map_before)) == 0);
 
   /* 7b. Control-OUT (SET_LINE_CODING, 7B) enters STATUS_IN after DATA_OUT and
@@ -2167,7 +2237,7 @@ static int test_dma_status_in_no_double_arm_setup(void)
   os_usb_udc_on_ep_out_done(g_udc.port, os_usb_ep_addr_out(0u), 7u);
 
   TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_STATUS_IN);
-  TEST_CHECK(g_udc.port->setup_dma_active);
+  TEST_CHECK(g_udc.port->ep0_setup_armed);
   TEST_CHECK(g_udc.ep0_in_armed && g_udc.ep0_in_len == 0u);
 
   arm_before = g_udc.arm_setup_calls;
@@ -2178,11 +2248,13 @@ static int test_dma_status_in_no_double_arm_setup(void)
 
   TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_IDLE);
   TEST_CHECK(g_udc.arm_setup_calls == arm_before);
-  TEST_CHECK(g_udc.port->setup_dma_active);
+  TEST_CHECK(g_udc.port->ep0_setup_armed);
   TEST_CHECK(memcmp(&g_udc.port->setup_dma_map, &map_before, sizeof(map_before)) == 0);
 
   TEST_CHECK(os_usb_dev_disconnect(dev).code == OS_OK);
   TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->setup_dma_map));
+  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep0_dma_map));
+  TEST_CHECK(!g_udc.port->ep0_setup_armed);
   TEST_CHECK(os_usb_dev_close(dev, OS_DEADLINE_MS(500u)).code == OS_OK);
   TEST_CHECK(os_dma_set_memory_topology(&g_sim_topo).code == OS_OK);
   os_platform_reset();
@@ -2209,16 +2281,16 @@ static int test_dma_failfast_rejects_non_zerocopy_buffers(void)
   /* Unreachable buffer MUST fail-fast with OS_DMA_UNREACHABLE (never bounce!) */
   TEST_CHECK(os_usb_dev_ep_tx(g_udc.port, 0x82u, s_unreachable_dtcm, 64u).code ==
              OS_DMA_UNREACHABLE);
-  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep_in_dma[2]));
+  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep_in[2].dma));
 
   TEST_CHECK(os_usb_dev_ep_rx(g_udc.port, 0x02u, s_unreachable_dtcm, 64u).code ==
              OS_DMA_UNREACHABLE);
-  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep_out_dma[2]));
+  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep_out[2].dma));
 
   /* Unaligned WB RX buffer MUST fail-fast with OS_ALIGNMENT_ERROR (never bounce!) */
   TEST_CHECK(os_usb_dev_ep_rx(g_udc.port, 0x02u, g_axi_cpu_cache + 1024u + 5u, 64u).code ==
              OS_ALIGNMENT_ERROR);
-  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep_out_dma[2]));
+  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep_out[2].dma));
 
   TEST_CHECK(os_usb_dev_disconnect(dev).code == OS_OK);
   TEST_CHECK(os_usb_dev_close(dev, OS_DEADLINE_MS(500u)).code == OS_OK);
@@ -2646,6 +2718,950 @@ static int test_get_info_device_obs_and_detach_drain(void)
   return 0;
 }
 
+/* =========================================================================
+ * v3 Regressions: DMA Probe / Bus Aliasing / Dirty Eviction / Cond Inv /
+ *                 Sync Error Propagation / Locking / Disconnect-First
+ * ========================================================================= */
+
+static int test_v3_dma_probe_validation_and_odd_tx(void)
+{
+  const os_usb_dev_alias k_alias = { "usb_main", false };
+  os_usb_dev dev = OS_USB_DEV_INVALID;
+  os_device_desc fake_dev;
+  os_usb_dev_family_config_t bad;
+  mock_udc fake_hw;
+  os_memory_window nc_win;
+  os_memory_topology nc_topo;
+
+  init_sim_dma_topology();
+  TEST_CHECK(os_dma_set_memory_topology(&g_sim_topo).code == OS_OK);
+  build_valid_descriptors(true, true);
+  memset(&fake_hw, 0, sizeof(fake_hw));
+  fake_hw.base.ops = &g_mock_udc_ops;
+  memset(&fake_dev, 0, sizeof(fake_dev));
+  fake_dev.name = "bad_v3";
+  fake_dev.family = OS_FAMILY_USB_DEV;
+  fake_dev.family_config = (uint8_t *)&bad;
+  fake_dev.runtime = (uint8_t *)&g_usb_instances[0];
+
+  /* Non-power-of-2 tx_align / rx_align rejected */
+  bad = g_fcfg;
+  bad.dma.tx_align_bytes = 6u;
+  TEST_CHECK(os_usb_udc_register(&fake_dev, &fake_hw.base) == NULL);
+  bad = g_fcfg;
+  bad.dma.rx_align_bytes = 3u;
+  TEST_CHECK(os_usb_udc_register(&fake_dev, &fake_hw.base) == NULL);
+
+  /* Overlapping CPU ranges (setup_dma_buf vs ep0_buf) rejected */
+  bad = g_fcfg;
+  bad.setup_dma_buf = bad.ep0_buf;
+  TEST_CHECK(os_usb_udc_register(&fake_dev, &fake_hw.base) == NULL);
+
+  /* Non-cached topology (dma_align == 4): setup_dma_buf_bytes < 24 rejected, 24 accepted */
+  memset(&nc_win, 0, sizeof(nc_win));
+  nc_win.name = "NC_SRAM";
+  nc_win.cpu_base = (uintptr_t)g_axi_cpu_cache;
+  nc_win.dma_base = (uintptr_t)g_axi_cpu_cache;
+  nc_win.size = AXI_SIM_BYTES;
+  nc_win.master_mask = (UINT64_C(1) << USB_DMA_MASTER_ID);
+  nc_win.access = OS_MEMORY_ACCESS_RW;
+  nc_win.cache_policy = OS_CACHE_POLICY_NONE;
+  nc_win.cache_line_bytes = 0u;
+  memset(&nc_topo, 0, sizeof(nc_topo));
+  nc_topo.windows = &nc_win;
+  nc_topo.window_count = 1u;
+  TEST_CHECK(os_dma_set_memory_topology(&nc_topo).code == OS_OK);
+
+  bad = g_fcfg;
+  bad.setup_dma_buf_bytes = 20u;
+  TEST_CHECK(os_usb_udc_register(&fake_dev, &fake_hw.base) == NULL);
+  bad.setup_dma_buf_bytes = 24u;
+  TEST_CHECK(os_usb_udc_register(&fake_dev, &fake_hw.base) != NULL);
+  os_usb_dev_family_reset();
+
+  /* tx_master_id == 0 lacking bit 0 in master_mask rejected on connect() */
+  TEST_CHECK(boot_mock_usb_platform(true, true).code == OS_OK);
+  g_udc.port->config.dma.tx_master_id = 0u;
+  TEST_CHECK(os_usb_dev_open(&k_alias, &dev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_connect(dev).code == OS_DMA_UNREACHABLE);
+  TEST_CHECK(usb_dev_phase_load_acq(g_udc.port) == OS_USB_DEV_PHASE_STOPPED);
+  TEST_CHECK(g_clk_active == 0);
+  TEST_CHECK(os_dma_set_memory_topology(&g_sim_topo).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(dev, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_platform_reset();
+
+  /* Different CPU windows mapped to overlapping dma_base (bus aliasing) rejected */
+  {
+    static _Alignas(64) uint8_t s_win_a[512];
+    static _Alignas(64) uint8_t s_win_b[512];
+    os_memory_window alias_wins[2];
+    os_memory_topology alias_topo;
+
+    TEST_CHECK(boot_mock_usb_platform(true, true).code == OS_OK);
+    memset(alias_wins, 0, sizeof(alias_wins));
+    alias_wins[0].name = "ALIAS_A";
+    alias_wins[0].cpu_base = (uintptr_t)s_win_a;
+    alias_wins[0].dma_base = (uintptr_t)0x24000000u;
+    alias_wins[0].size = sizeof(s_win_a);
+    alias_wins[0].master_mask = (UINT64_C(1) << USB_DMA_MASTER_ID);
+    alias_wins[0].access = OS_MEMORY_ACCESS_RW;
+    alias_wins[0].cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+    alias_wins[0].cache_line_bytes = CACHE_LINE_BYTES;
+    alias_wins[1] = alias_wins[0];
+    alias_wins[1].name = "ALIAS_B";
+    alias_wins[1].cpu_base = (uintptr_t)s_win_b;
+    alias_wins[1].dma_base = (uintptr_t)0x24000000u;
+    memset(&alias_topo, 0, sizeof(alias_topo));
+    alias_topo.windows = alias_wins;
+    alias_topo.window_count = 2u;
+    alias_topo.cache_ops = &g_sim_cache_ops;
+    TEST_CHECK(os_dma_set_memory_topology(&alias_topo).code == OS_OK);
+
+    g_udc.port->config.setup_dma_buf = s_win_a;
+    g_udc.port->config.setup_dma_buf_bytes = 32u;
+    g_udc.port->config.ep0_buf = s_win_b;
+    g_udc.port->config.ep0_buf_bytes = 256u;
+    TEST_CHECK(os_usb_dev_open(&k_alias, &dev).code == OS_OK);
+    TEST_CHECK(os_usb_dev_connect(dev).code == OS_CONFIG_CONFLICT);
+    TEST_CHECK(usb_dev_phase_load_acq(g_udc.port) == OS_USB_DEV_PHASE_STOPPED);
+    TEST_CHECK(g_clk_active == 0);
+    TEST_CHECK(os_dma_set_memory_topology(&g_sim_topo).code == OS_OK);
+    TEST_CHECK(os_usb_dev_close(dev, OS_DEADLINE_MS(500u)).code == OS_OK);
+    os_platform_reset();
+  }
+
+  /* Verify exact CLEAN -> INVALIDATE ordering in connect() + 7B/13B odd TX eff_align
+   * + misaligned dma_base (+2) rejection on non-EP0 TX.
+   */
+  TEST_CHECK(boot_mock_usb_platform(true, true).code == OS_OK);
+  TEST_CHECK(os_usb_dev_register_function(g_udc.port, &g_fn.base).code == OS_OK);
+  TEST_CHECK(os_usb_dev_open(&k_alias, &dev).code == OS_OK);
+  g_cache_op_log_len = 0u;
+  TEST_CHECK(os_usb_dev_connect(dev).code == OS_OK);
+  TEST_CHECK(g_cache_op_log_len >= 3u);
+  TEST_CHECK(g_cache_op_log[0] == 1u && g_cache_op_log[1] == 2u &&
+             g_cache_op_log[2] == 3u);
+
+  os_usb_udc_on_reset(g_udc.port, OS_USB_SPEED_HIGH);
+  TEST_CHECK(host_control_nodata(&g_udc, 0x00u, OS_USB_REQ_SET_CONFIGURATION, 1u, 0u));
+
+  TEST_CHECK(os_usb_dev_ep_tx(g_udc.port, 0x82u, g_axi_cpu_cache + 512u, 7u).code ==
+             OS_OK);
+  os_usb_udc_on_ep_in_done(g_udc.port, 0x82u, 7u);
+  TEST_CHECK(os_usb_dev_ep_tx(g_udc.port, 0x82u, g_axi_cpu_cache + 512u, 13u).code ==
+             OS_OK);
+  os_usb_udc_on_ep_in_done(g_udc.port, 0x82u, 13u);
+  TEST_CHECK(os_usb_dev_disconnect(dev).code == OS_OK);
+
+  {
+    static _Alignas(64) uint8_t s_unaligned_bus[512];
+    os_memory_window wins[2];
+    os_memory_topology topo;
+    wins[0] = g_sim_windows[0];
+    memset(&wins[1], 0, sizeof(wins[1]));
+    wins[1].name = "MISALIGNED_BUS";
+    wins[1].cpu_base = (uintptr_t)s_unaligned_bus;
+    wins[1].dma_base = (uintptr_t)s_unaligned_bus + AXI_DMA_OFFSET + 2u;
+    wins[1].size = sizeof(s_unaligned_bus);
+    wins[1].master_mask = (UINT64_C(1) << USB_DMA_MASTER_ID);
+    wins[1].access = OS_MEMORY_ACCESS_RW;
+    wins[1].cache_policy = OS_CACHE_POLICY_NONE;
+    wins[1].cache_line_bytes = 0u;
+    memset(&topo, 0, sizeof(topo));
+    topo.windows = wins;
+    topo.window_count = 2u;
+    topo.cache_ops = &g_sim_cache_ops;
+    TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+
+    TEST_CHECK(os_usb_dev_connect(dev).code == OS_OK);
+    os_usb_udc_on_reset(g_udc.port, OS_USB_SPEED_HIGH);
+    TEST_CHECK(host_control_nodata(&g_udc, 0x00u, OS_USB_REQ_SET_CONFIGURATION, 1u, 0u));
+    g_udc.port->config.dma.tx_align_bytes = 4u;
+    TEST_CHECK(os_usb_dev_ep_tx(g_udc.port, 0x82u, s_unaligned_bus, 7u).code ==
+               OS_ALIGNMENT_ERROR);
+    TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep_in[2].dma));
+    TEST_CHECK(os_usb_dev_disconnect(dev).code == OS_OK);
+  }
+
+  TEST_CHECK(os_usb_dev_close(dev, OS_DEADLINE_MS(500u)).code == OS_OK);
+  TEST_CHECK(os_dma_set_memory_topology(&g_sim_topo).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+static int test_v3_ep0_cache_dirty_eviction_cond_inv_and_sync_err(void)
+{
+  const os_usb_dev_alias k_alias = { "usb_main", false };
+  os_usb_dev dev = OS_USB_DEV_INVALID;
+  os_cache_ops mut_ops = g_sim_cache_ops;
+  os_memory_topology mut_topo;
+  uint32_t inv_before;
+  uint32_t arm_before;
+  uint32_t stall_before;
+  uint32_t i;
+
+  TEST_CHECK(boot_mock_usb_platform(true, true).code == OS_OK);
+  mut_topo = g_sim_topo;
+  mut_topo.cache_ops = &mut_ops;
+  TEST_CHECK(os_dma_set_memory_topology(&mut_topo).code == OS_OK);
+  TEST_CHECK(os_usb_dev_register_function(g_udc.port, &g_fn.base).code == OS_OK);
+  TEST_CHECK(os_usb_dev_open(&k_alias, &dev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_connect(dev).code == OS_OK);
+  os_usb_udc_on_reset(g_udc.port, OS_USB_SPEED_HIGH);
+  TEST_CHECK(host_control_nodata(&g_udc, 0x00u, OS_USB_REQ_SET_CONFIGURATION, 1u, 0u));
+
+  /* R2-P1-1: Start 256B class_setup IN (0x29 fills ep0_buf with 0xA5).
+   * Only chunk 0 [0..64) is cleaned; [64..255] stays dirty in CPU cache while
+   * bus RAM holds 0x5A.
+   */
+  memset(g_axi_bus_ram + 64u, 0x5A, 256u);
+  host_send_setup(&g_udc, 0xA1u, 0x29u, 0u, 0u, 256u);
+  TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_DATA_IN);
+  TEST_CHECK(g_axi_cpu_cache[64u + 128u] == 0xA5u);
+  TEST_CHECK(g_axi_bus_ram[64u + 128u] == 0x5Au);
+
+  /* R2-P1-2: Spurious non-zero EP0 OUT during DATA_IN must NOT invalidate
+   * ep0_buf (dirty [64..255] preserved!) and must clear ep0_setup_armed.
+   */
+  inv_before = g_ep0_inv_calls;
+  TEST_CHECK(g_udc.port->ep0_setup_armed);
+  os_usb_udc_on_ep_out_done(g_udc.port, 0x00u, 16u);
+  TEST_CHECK(g_ep0_inv_calls == inv_before);
+  TEST_CHECK(!g_udc.port->ep0_setup_armed);
+  TEST_CHECK(g_axi_cpu_cache[64u + 128u] == 0xA5u);
+
+  /* R2-P2-4: Premature STATUS_OUT ZLP during DATA_IN skips ep0_buf invalidate,
+   * clears ep0_setup_armed, aborts EP0 IN, returns to IDLE, and re-arms SETUP.
+   */
+  inv_before = g_ep0_inv_calls;
+  arm_before = g_udc.arm_setup_calls;
+  os_usb_udc_on_ep_out_done(g_udc.port, 0x00u, 0u);
+  TEST_CHECK(g_ep0_inv_calls == inv_before);
+  TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_IDLE);
+  TEST_CHECK(g_udc.port->ep0_setup_armed);
+  TEST_CHECK(g_udc.arm_setup_calls == arm_before + 1u);
+
+  /* Preempt 256B dirty class IN with DATA_OUT SETUP (0x20, 7B): off == 0 MUST
+   * invalidate the ENTIRE ep0_buf [0..256), reloading 0x5A from bus RAM.
+   */
+  memset(g_axi_bus_ram + 64u, 0x5A, 256u);
+  host_send_setup(&g_udc, 0xA1u, 0x29u, 0u, 0u, 256u);
+  TEST_CHECK(g_axi_cpu_cache[64u + 200u] == 0xA5u);
+  g_ep0_inv_calls = 0u;
+  host_send_setup(&g_udc, 0x21u, 0x20u, 0u, 0u, 7u);
+  TEST_CHECK(g_udc.port->ep0_stage == OS_USB_EP0_DATA_OUT);
+  TEST_CHECK(g_ep0_inv_calls == 1u);
+  TEST_CHECK(g_ep0_last_inv_off == 0u && g_ep0_last_inv_len == 256u);
+  for (i = 64u; i < 256u; i++)
+    {
+      TEST_CHECK(g_axi_cpu_cache[64u + i] == 0x5Au);
+    }
+
+  /* os_dma_sync_range error propagation (0 swallowed errors): */
+  g_fn.class_out_len = 0u;
+  stall_before = g_udc.ep0_stall_events;
+  mut_ops.invalidate = NULL;
+  os_usb_udc_on_ep_out_done(g_udc.port, 0x00u, 7u);
+  TEST_CHECK(g_udc.ep0_stall_events > stall_before);
+  TEST_CHECK(g_fn.class_out_len == 0u);
+  TEST_CHECK(!g_udc.port->ep0_setup_armed);
+
+  stall_before = g_udc.ep0_stall_events;
+  os_usb_udc_on_setup(g_udc.port, (const uint8_t *)g_udc.port->setup_dma_addr);
+  TEST_CHECK(g_udc.ep0_stall_events > stall_before);
+
+  TEST_CHECK(usb_dev_ep0_rx(g_udc.port, 0u, OS_USB_EP0_MPS).code ==
+             OS_CONFIG_CONFLICT);
+  TEST_CHECK(usb_dev_ep0_rx(g_udc.port, 257u, 0u).code == OS_INVALID_ARGUMENT);
+  mut_ops.invalidate = sim_cache_invalidate;
+
+  mut_ops.clean = NULL;
+  mut_ops.clean_invalidate = NULL;
+  TEST_CHECK(usb_dev_ep0_tx(g_udc.port, g_fcfg.ep0_buf, 8u).code ==
+             OS_CONFIG_CONFLICT);
+  host_send_setup(&g_udc, 0x80u, OS_USB_REQ_GET_DESCRIPTOR,
+                  (uint16_t)(OS_USB_DESC_DEVICE << 8), 0u, 18u);
+  TEST_CHECK(g_udc.ep0_stall_events > 0u);
+  mut_ops = g_sim_cache_ops;
+
+  TEST_CHECK(os_usb_dev_disconnect(dev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(dev, OS_DEADLINE_MS(500u)).code == OS_OK);
+  TEST_CHECK(os_dma_set_memory_topology(&g_sim_topo).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+static int test_v3_ep0_lock_features_isr_info_and_disconnect_first(void)
+{
+  const os_usb_dev_alias k_alias = { "usb_main", false };
+  os_usb_dev dev = OS_USB_DEV_INVALID;
+  os_usb_dev_info info;
+  os_usb_function unknown_fn;
+  uint32_t stops_before;
+
+  TEST_CHECK(boot_mock_usb_platform(true, true).code == OS_OK);
+  TEST_CHECK(os_usb_dev_register_function(g_udc.port, &g_fn.base).code == OS_OK);
+  TEST_CHECK(os_usb_dev_open(&k_alias, &dev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_connect(dev).code == OS_OK);
+  os_usb_udc_on_reset(g_udc.port, OS_USB_SPEED_HIGH);
+
+  /* set_address() runs UNDER priv->lock strictly before Status IN ZLP */
+  g_udc.set_addr_saw_lock_held = false;
+  TEST_CHECK(host_control_nodata(&g_udc, 0x00u, OS_USB_REQ_SET_ADDRESS, 42u, 0u));
+  TEST_CHECK(g_udc.set_addr_saw_lock_held);
+  TEST_CHECK(g_udc.last_set_addr_seq < g_udc.last_ep0_zlp_tx_seq);
+
+  /* GET_STATUS(EP0) & CLEAR_FEATURE(ENDPOINT_HALT, EP0) stay supported */
+  g_udc.ep_in_stalled[0] = true;
+  TEST_CHECK(host_drain_control_in(&g_udc, 0x82u, OS_USB_REQ_GET_STATUS,
+                                   0u, 0x80u, 2u));
+  TEST_CHECK(g_udc.ep0_capture_len == 2u && g_udc.ep0_capture[0] == 1u);
+  TEST_CHECK(host_control_nodata(&g_udc, 0x02u, OS_USB_REQ_CLEAR_FEATURE,
+                                 OS_USB_FEAT_ENDPOINT_HALT, 0x80u));
+  TEST_CHECK(!g_udc.ep_in_stalled[0]);
+
+  /* Public os_usb_dev_ep_* strictly reject ep_num == 0 */
+  TEST_CHECK(os_usb_dev_ep_open(g_udc.port, &g_fn.base, 0x00u,
+                                OS_USB_EP_TYPE_CONTROL, 64u).code ==
+             OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_usb_dev_ep_tx(g_udc.port, 0x80u, NULL, 0u).code ==
+             OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_usb_dev_ep_rx(g_udc.port, 0x00u, NULL, 0u).code ==
+             OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_usb_dev_ep_stall(g_udc.port, 0x80u, true).code ==
+             OS_INVALID_ARGUMENT);
+
+  /* set_serial_string rejects CONNECTED with OS_BUSY */
+  TEST_CHECK(os_usb_dev_set_serial_string(dev, "NOPE").code == OS_BUSY);
+
+  /* ISR-context os_usb_dev_get_info() safely enters/leaves port_ref */
+  g_host_in_isr = true;
+  TEST_CHECK(os_usb_dev_get_info(dev, &info).code == OS_OK);
+  TEST_CHECK(os_usb_dev_register_function(g_udc.port, &g_fn.base).code ==
+             OS_INVALID_CONTEXT);
+  TEST_CHECK(os_usb_dev_unregister_function(g_udc.port, &g_fn.base).code ==
+             OS_INVALID_CONTEXT);
+  g_host_in_isr = false;
+  TEST_CHECK(info.dma_enabled && info.num_functions == 1u);
+
+  /* os_usb_dev_close() MUST preserve CONNECTED live-bus semantics */
+  TEST_CHECK(os_usb_dev_close(dev, OS_DEADLINE_MS(500u)).code == OS_OK);
+  TEST_CHECK(usb_dev_phase_load_acq(g_udc.port) == OS_USB_DEV_PHASE_CONNECTED);
+
+  /* Disconnect-First: unknown fn does NOT disturb live connection */
+  memset(&unknown_fn, 0, sizeof(unknown_fn));
+  unknown_fn.ops = &g_mock_fn_ops;
+  stops_before = g_udc.stop_calls;
+  TEST_CHECK(os_usb_dev_unregister_function(g_udc.port, &unknown_fn).code ==
+             OS_NOT_FOUND);
+  TEST_CHECK(usb_dev_phase_load_acq(g_udc.port) == OS_USB_DEV_PHASE_CONNECTED);
+  TEST_CHECK(g_udc.stop_calls == stops_before);
+
+  /* Disconnect-First: registered fn automatically disconnects & cleans DMA */
+  TEST_CHECK(os_usb_dev_unregister_function(g_udc.port, &g_fn.base).code ==
+             OS_OK);
+  TEST_CHECK(usb_dev_phase_load_acq(g_udc.port) == OS_USB_DEV_PHASE_STOPPED);
+  TEST_CHECK(g_udc.stop_calls == stops_before + 1u);
+  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->setup_dma_map));
+  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep0_dma_map));
+  TEST_CHECK(g_fn.base.parent == NULL);
+
+  TEST_CHECK(os_dma_set_memory_topology(&g_sim_topo).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+typedef struct gb_usb_stop_gate
+{
+  HANDLE entered;
+  HANDLE release;
+  bool   hold;
+  uint32_t stop_count;
+} gb_usb_stop_gate;
+
+static gb_usb_stop_gate g_gb_usb_gate;
+
+static void gb_usb_gated_stop(os_usb_udc_backend *hw)
+{
+  mock_udc_stop(hw);
+  __atomic_fetch_add(&g_gb_usb_gate.stop_count, 1u, __ATOMIC_RELEASE);
+  if (__atomic_load_n(&g_gb_usb_gate.hold, __ATOMIC_ACQUIRE))
+    {
+      SetEvent(g_gb_usb_gate.entered);
+      WaitForSingleObject(g_gb_usb_gate.release, 5000u);
+    }
+}
+
+typedef struct gb_usb_disc_race_ctx
+{
+  os_usb_dev         dev;
+  volatile uint32_t *ready;
+  volatile uint32_t *go;
+  uint32_t           spin_delay;
+  os_result          res;
+  uint32_t           stops_at_return;
+} gb_usb_disc_race_ctx;
+
+typedef struct gb_usb_reset_race_ctx
+{
+  volatile uint32_t *ready;
+  volatile uint32_t *go;
+  uint32_t           spin_delay;
+} gb_usb_reset_race_ctx;
+
+static void gb_usb_spin_delay(uint32_t loops)
+{
+  uint32_t i;
+
+  for (i = 0u; i < loops; i++)
+    {
+      YieldProcessor();
+    }
+}
+
+static DWORD WINAPI gb_usb_disc_race_worker(LPVOID arg)
+{
+  gb_usb_disc_race_ctx *ctx = (gb_usb_disc_race_ctx *)arg;
+
+  if (ctx->ready != NULL && ctx->go != NULL)
+    {
+      __atomic_fetch_add(ctx->ready, 1u, __ATOMIC_ACQ_REL);
+      while (__atomic_load_n(ctx->go, __ATOMIC_ACQUIRE) == 0u)
+        {
+          YieldProcessor();
+        }
+    }
+  gb_usb_spin_delay(ctx->spin_delay);
+  ctx->res = os_usb_dev_disconnect(ctx->dev);
+  ctx->stops_at_return =
+    __atomic_load_n(&g_gb_usb_gate.stop_count, __ATOMIC_ACQUIRE);
+  return 0u;
+}
+
+static DWORD WINAPI gb_usb_reset_race_worker(LPVOID arg)
+{
+  gb_usb_reset_race_ctx *ctx = (gb_usb_reset_race_ctx *)arg;
+
+  if (ctx->ready != NULL && ctx->go != NULL)
+    {
+      __atomic_fetch_add(ctx->ready, 1u, __ATOMIC_ACQ_REL);
+      while (__atomic_load_n(ctx->go, __ATOMIC_ACQUIRE) == 0u)
+        {
+          YieldProcessor();
+        }
+    }
+  gb_usb_spin_delay(ctx->spin_delay);
+  os_usb_dev_family_reset();
+  return 0u;
+}
+
+/* [USB-R2-P3-1] Real concurrent disconnect() vs family_reset() race
+ * (zero direct writes to port->phase). Exercises [USB-P3-2] RESETTING path
+ * across 64 atomic-barrier race rounds plus deterministic gated rounds.
+ */
+static int test_gate_b_usb_disconnect_vs_reset_race(void)
+{
+  static os_usb_dev_instance s_inst_race;
+  static mock_udc s_hw_race;
+  os_usb_udc_backend_ops gated_ops;
+  os_device_desc dev_desc;
+  os_usb_dev_info info;
+  HANDLE entered;
+  HANDLE release;
+  uint32_t ok_cnt = 0u;
+  uint32_t not_found_cnt = 0u;
+  uint32_t round;
+
+  os_platform_reset();
+  memset(&s_inst_race, 0, sizeof(s_inst_race));
+  build_valid_descriptors(true, false);
+  gated_ops = g_mock_udc_ops;
+  gated_ops.stop = gb_usb_gated_stop;
+
+  memset(&dev_desc, 0, sizeof(dev_desc));
+  dev_desc.name = "usb_disc_race";
+  dev_desc.family = OS_FAMILY_USB_DEV;
+  dev_desc.state = OS_DEVICE_STATE_READY;
+  dev_desc.family_config = (uint8_t *)&g_fcfg;
+  dev_desc.runtime = (uint8_t *)&s_inst_race;
+
+  entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+  release = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(entered != NULL && release != NULL);
+
+  memset(&g_gb_usb_gate, 0, sizeof(g_gb_usb_gate));
+  g_gb_usb_gate.entered = entered;
+  g_gb_usb_gate.release = release;
+  __atomic_store_n(&g_gb_usb_gate.hold, false, __ATOMIC_RELEASE);
+
+  /* (a) 64 free-running concurrent rounds with atomic start barrier */
+  for (round = 0u; round < 64u; round++)
+    {
+      os_usb_dev dev = OS_USB_DEV_INVALID;
+      volatile uint32_t ready = 0u;
+      volatile uint32_t go = 0u;
+      gb_usb_disc_race_ctx dctx;
+      gb_usb_reset_race_ctx rctx;
+      HANDLE th_disc;
+      HANDLE th_rst;
+      uint32_t jitter = (round & 15u) * 4u;
+
+      memset(&s_hw_race, 0, sizeof(s_hw_race));
+      s_hw_race.base.ops = &gated_ops;
+      __atomic_store_n(&g_gb_usb_gate.stop_count, 0u, __ATOMIC_RELEASE);
+
+      s_hw_race.port = os_usb_udc_register(&dev_desc, &s_hw_race.base);
+      TEST_CHECK(s_hw_race.port == &s_inst_race.port);
+      TEST_CHECK(os_usb_dev_open_device(&dev_desc, &dev).code == OS_OK);
+      TEST_CHECK(os_usb_dev_connect(dev).code == OS_OK);
+
+      memset(&dctx, 0, sizeof(dctx));
+      memset(&rctx, 0, sizeof(rctx));
+      dctx.dev = dev;
+      dctx.ready = &ready;
+      dctx.go = &go;
+      rctx.ready = &ready;
+      rctx.go = &go;
+      if ((round & 1u) == 0u)
+        {
+          dctx.spin_delay = jitter;
+          rctx.spin_delay = 0u;
+        }
+      else
+        {
+          dctx.spin_delay = 0u;
+          rctx.spin_delay = jitter;
+        }
+
+      th_disc = CreateThread(NULL, 0u, gb_usb_disc_race_worker, &dctx, 0u, NULL);
+      TEST_CHECK(th_disc != NULL);
+      th_rst = CreateThread(NULL, 0u, gb_usb_reset_race_worker, &rctx, 0u, NULL);
+      if (th_rst == NULL)
+        {
+          __atomic_store_n(&go, 1u, __ATOMIC_RELEASE);
+          WaitForSingleObject(th_disc, 5000u);
+          CloseHandle(th_disc);
+          CloseHandle(entered);
+          CloseHandle(release);
+          return 1;
+        }
+
+      while (__atomic_load_n(&ready, __ATOMIC_ACQUIRE) < 2u)
+        {
+          YieldProcessor();
+        }
+      __atomic_store_n(&go, 1u, __ATOMIC_RELEASE);
+
+      TEST_CHECK(WaitForSingleObject(th_disc, 5000u) == WAIT_OBJECT_0);
+      TEST_CHECK(WaitForSingleObject(th_rst, 5000u) == WAIT_OBJECT_0);
+      CloseHandle(th_disc);
+      CloseHandle(th_rst);
+
+      TEST_CHECK(dctx.res.code == OS_OK || dctx.res.code == OS_NOT_FOUND);
+      if (dctx.res.code == OS_OK)
+        {
+          TEST_CHECK(dctx.stops_at_return == 1u);
+          ok_cnt++;
+        }
+      else
+        {
+          not_found_cnt++;
+        }
+
+      TEST_CHECK(__atomic_load_n(&g_gb_usb_gate.stop_count, __ATOMIC_ACQUIRE) ==
+                 1u);
+      TEST_CHECK(s_hw_race.stop_calls == 1u);
+      TEST_CHECK(usb_dev_phase_load_acq(&s_inst_race.port) ==
+                 OS_USB_DEV_PHASE_UNINIT);
+      TEST_CHECK(os_usb_dev_get_info(dev, &info).code == OS_NOT_FOUND);
+      TEST_CHECK(usb_dev_priv(&s_inst_race.port)->lock_inited ==
+                 USB_DEV_SYNC_LOCK_MAGIC);
+    }
+
+  /* (b) Deterministic gated round: family_reset owns RESETTING inside hw.stop */
+  {
+    os_usb_dev dev = OS_USB_DEV_INVALID;
+    gb_usb_reset_race_ctx rctx;
+    os_result dres;
+    HANDLE th_rst;
+
+    ResetEvent(entered);
+    ResetEvent(release);
+    memset(&s_hw_race, 0, sizeof(s_hw_race));
+    s_hw_race.base.ops = &gated_ops;
+    __atomic_store_n(&g_gb_usb_gate.stop_count, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_gb_usb_gate.hold, true, __ATOMIC_RELEASE);
+
+    s_hw_race.port = os_usb_udc_register(&dev_desc, &s_hw_race.base);
+    TEST_CHECK(s_hw_race.port == &s_inst_race.port);
+    TEST_CHECK(os_usb_dev_open_device(&dev_desc, &dev).code == OS_OK);
+    TEST_CHECK(os_usb_dev_connect(dev).code == OS_OK);
+
+    memset(&rctx, 0, sizeof(rctx));
+    th_rst = CreateThread(NULL, 0u, gb_usb_reset_race_worker, &rctx, 0u, NULL);
+    TEST_CHECK(th_rst != NULL);
+    TEST_CHECK(WaitForSingleObject(entered, 2000u) == WAIT_OBJECT_0);
+    TEST_CHECK(usb_dev_phase_load_acq(&s_inst_race.port) ==
+               OS_USB_DEV_PHASE_RESETTING);
+
+    dres = os_usb_dev_disconnect(dev);
+    SetEvent(release);
+    TEST_CHECK(WaitForSingleObject(th_rst, 5000u) == WAIT_OBJECT_0);
+    CloseHandle(th_rst);
+
+    TEST_CHECK(dres.code == OS_NOT_FOUND);
+    not_found_cnt++;
+    TEST_CHECK(__atomic_load_n(&g_gb_usb_gate.stop_count, __ATOMIC_ACQUIRE) ==
+               1u);
+    TEST_CHECK(s_hw_race.stop_calls == 1u);
+    TEST_CHECK(usb_dev_phase_load_acq(&s_inst_race.port) ==
+               OS_USB_DEV_PHASE_UNINIT);
+    TEST_CHECK(os_usb_dev_get_info(dev, &info).code == OS_NOT_FOUND);
+  }
+
+  /* (c) Deterministic gated round: disconnect enters hw.stop before reset */
+  {
+    os_usb_dev dev = OS_USB_DEV_INVALID;
+    gb_usb_disc_race_ctx dctx;
+    gb_usb_reset_race_ctx rctx;
+    HANDLE th_disc;
+    HANDLE th_rst;
+
+    ResetEvent(entered);
+    ResetEvent(release);
+    memset(&s_hw_race, 0, sizeof(s_hw_race));
+    s_hw_race.base.ops = &gated_ops;
+    __atomic_store_n(&g_gb_usb_gate.stop_count, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_gb_usb_gate.hold, true, __ATOMIC_RELEASE);
+
+    s_hw_race.port = os_usb_udc_register(&dev_desc, &s_hw_race.base);
+    TEST_CHECK(s_hw_race.port == &s_inst_race.port);
+    TEST_CHECK(os_usb_dev_open_device(&dev_desc, &dev).code == OS_OK);
+    TEST_CHECK(os_usb_dev_connect(dev).code == OS_OK);
+
+    memset(&dctx, 0, sizeof(dctx));
+    memset(&rctx, 0, sizeof(rctx));
+    dctx.dev = dev;
+    th_disc = CreateThread(NULL, 0u, gb_usb_disc_race_worker, &dctx, 0u, NULL);
+    TEST_CHECK(th_disc != NULL);
+    TEST_CHECK(WaitForSingleObject(entered, 2000u) == WAIT_OBJECT_0);
+
+    th_rst = CreateThread(NULL, 0u, gb_usb_reset_race_worker, &rctx, 0u, NULL);
+    TEST_CHECK(th_rst != NULL);
+    /* family_reset waits on port_ref without double-stopping hw */
+    TEST_CHECK(WaitForSingleObject(th_rst, 15u) == WAIT_TIMEOUT);
+
+    SetEvent(release);
+    TEST_CHECK(WaitForSingleObject(th_disc, 5000u) == WAIT_OBJECT_0);
+    TEST_CHECK(WaitForSingleObject(th_rst, 5000u) == WAIT_OBJECT_0);
+    CloseHandle(th_disc);
+    CloseHandle(th_rst);
+
+    TEST_CHECK(dctx.res.code == OS_OK);
+    TEST_CHECK(dctx.stops_at_return == 1u);
+    ok_cnt++;
+    TEST_CHECK(__atomic_load_n(&g_gb_usb_gate.stop_count, __ATOMIC_ACQUIRE) ==
+               1u);
+    TEST_CHECK(s_hw_race.stop_calls == 1u);
+    TEST_CHECK(usb_dev_phase_load_acq(&s_inst_race.port) ==
+               OS_USB_DEV_PHASE_UNINIT);
+    TEST_CHECK(os_usb_dev_get_info(dev, &info).code == OS_NOT_FOUND);
+  }
+
+  __atomic_store_n(&g_gb_usb_gate.hold, false, __ATOMIC_RELEASE);
+  CloseHandle(entered);
+  CloseHandle(release);
+  memset(&g_gb_usb_gate, 0, sizeof(g_gb_usb_gate));
+
+  TEST_CHECK(ok_cnt > 0u);
+  TEST_CHECK(not_found_cnt > 0u);
+  TEST_CHECK(ok_cnt + not_found_cnt == 66u);
+  return 0;
+}
+
+static DWORD WINAPI gb_usb_reset_worker(LPVOID arg)
+{
+  volatile bool *done = (volatile bool *)arg;
+  os_usb_dev_family_reset();
+  if (done != NULL)
+    {
+      __atomic_store_n(done, true, __ATOMIC_RELEASE);
+    }
+  return 0u;
+}
+
+typedef struct gb_usb_reg_worker_ctx
+{
+  const os_device_desc *dev;
+  os_usb_udc_backend   *hw;
+  HANDLE                go;
+  os_usb_dev_port      *ret;
+} gb_usb_reg_worker_ctx;
+
+static DWORD WINAPI gb_usb_reg_worker(LPVOID arg)
+{
+  gb_usb_reg_worker_ctx *ctx = (gb_usb_reg_worker_ctx *)arg;
+  WaitForSingleObject(ctx->go, 5000u);
+  ctx->ret = os_usb_udc_register(ctx->dev, ctx->hw);
+  return 0u;
+}
+
+typedef struct gb_usb_aba_fn
+{
+  os_usb_function  base;
+  os_usb_dev_port *port;
+  uint32_t         calls;
+} gb_usb_aba_fn;
+
+static os_result gb_usb_aba_class_setup(os_usb_function *fn,
+                                        const os_usb_setup_packet *setup,
+                                        uint8_t *data,
+                                        uint32_t len,
+                                        uint32_t *out_len)
+{
+  gb_usb_aba_fn *af = OS_CONTAINER_OF(fn, gb_usb_aba_fn, base);
+  usb_dev_sync_priv *priv = usb_dev_priv(af->port);
+  irqstate_t flags;
+
+  (void)setup;
+  (void)data;
+  (void)len;
+  *out_len = 0u;
+  af->calls++;
+
+  /* Simulate interleaved bus-reset + new SETUP + new DATA_OUT targeting the
+   * exact same os_usb_function pointer (ep0_gen ABA).
+   */
+  flags = spin_lock_irqsave(&priv->lock);
+  af->port->ep0_gen++;
+  af->port->ep0_stage = OS_USB_EP0_DATA_OUT;
+  af->port->ep0_out_fn = fn;
+  af->port->ep0_out_expected = 16u;
+  af->port->ep0_out_received = 4u;
+  spin_unlock_irqrestore(&priv->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static const os_usb_function_ops g_gb_usb_aba_fn_ops =
+{
+  .class_setup = gb_usb_aba_class_setup
+};
+
+/* Gate B regressions: [USB-P1-1], [USB-P2-1], [USB-P2-2], [USB-P3-2], [USB-P3-4] */
+static int test_gate_b_usb_lifecycle_and_ep0_aba(void)
+{
+  const os_usb_dev_alias k_alias = { "usb_main", false };
+  static os_usb_dev_instance s_inst_a;
+  static os_usb_dev_instance s_inst_b;
+  os_usb_udc_backend_ops gated_ops;
+  os_device_desc dev_a;
+  os_device_desc dev_b;
+  mock_udc hw_a;
+  mock_udc hw_b;
+  os_usb_dev dev = OS_USB_DEV_INVALID;
+  os_usb_dev_info info;
+  os_usb_dev_port *orig_port;
+  uint16_t orig_slot;
+  HANDLE entered;
+  HANDLE release;
+  HANDLE go;
+  uint32_t iter;
+
+  /* 1) Duplicate os_usb_udc_register rejected with NULL; preserves sync/list */
+  TEST_CHECK(boot_mock_usb_platform(true, false).code == OS_OK);
+  orig_port = g_udc.port;
+  TEST_CHECK(orig_port != NULL);
+  orig_slot = usb_dev_priv(orig_port)->reg_node.slot;
+  TEST_CHECK(orig_slot != 0u);
+  TEST_CHECK(usb_dev_priv(orig_port)->lock_inited == USB_DEV_SYNC_LOCK_MAGIC);
+  TEST_CHECK(os_usb_dev_open(&k_alias, &dev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_connect(dev).code == OS_OK);
+
+  TEST_CHECK(os_usb_udc_register(orig_port->dev, &g_udc.base) == NULL);
+  TEST_CHECK(usb_dev_phase_load_acq(orig_port) == OS_USB_DEV_PHASE_CONNECTED);
+  TEST_CHECK(usb_dev_priv(orig_port)->reg_node.slot == orig_slot);
+  TEST_CHECK(usb_dev_priv(orig_port)->lock_inited == USB_DEV_SYNC_LOCK_MAGIC);
+  TEST_CHECK(os_usb_dev_get_info(dev, &info).code == OS_OK);
+  TEST_CHECK(os_usb_dev_disconnect(dev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(dev, OS_DEADLINE_MS(500u)).code == OS_OK);
+
+  /* 2) [USB-P3-2] / [USB-R2-P3-1] Real concurrent disconnect vs family_reset */
+  TEST_CHECK(test_gate_b_usb_disconnect_vs_reset_race() == 0);
+  TEST_CHECK(boot_mock_usb_platform(true, false).code == OS_OK);
+  orig_port = g_udc.port;
+  TEST_CHECK(orig_port != NULL);
+
+  /* 3) [USB-P3-4] usb_ep0_on_out_done same-fn ep0_gen ABA block */
+  {
+    gb_usb_aba_fn aba_fn;
+    usb_dev_sync_priv *priv = usb_dev_priv(orig_port);
+    irqstate_t flags;
+
+    memset(&aba_fn, 0, sizeof(aba_fn));
+    aba_fn.base.ops = &g_gb_usb_aba_fn_ops;
+    aba_fn.base.first_interface = 0u;
+    aba_fn.base.interface_count = 1u;
+    aba_fn.port = orig_port;
+
+    TEST_CHECK(os_usb_dev_register_function(orig_port, &aba_fn.base).code ==
+               OS_OK);
+    TEST_CHECK(os_usb_dev_open(&k_alias, &dev).code == OS_OK);
+    TEST_CHECK(os_usb_dev_connect(dev).code == OS_OK);
+
+    flags = spin_lock_irqsave(&priv->lock);
+    orig_port->ep0_stage = OS_USB_EP0_DATA_OUT;
+    orig_port->ep0_out_fn = &aba_fn.base;
+    orig_port->ep0_out_expected = 4u;
+    orig_port->ep0_out_received = 0u;
+    orig_port->ep0_gen = 42u;
+    spin_unlock_irqrestore(&priv->lock, flags);
+    g_udc.ep0_in_armed = false;
+    g_udc.ep_in_stalled[0] = false;
+
+    usb_ep0_on_out_done(orig_port, 4u);
+    TEST_CHECK(aba_fn.calls == 1u);
+    TEST_CHECK(orig_port->ep0_gen == 43u);
+    TEST_CHECK(orig_port->ep0_stage == OS_USB_EP0_DATA_OUT);
+    TEST_CHECK(orig_port->ep0_out_fn == &aba_fn.base);
+    TEST_CHECK(orig_port->ep0_out_expected == 16u);
+    TEST_CHECK(orig_port->ep0_out_received == 4u);
+    TEST_CHECK(!g_udc.ep0_in_armed && !g_udc.ep_in_stalled[0]);
+
+    TEST_CHECK(os_usb_dev_disconnect(dev).code == OS_OK);
+    TEST_CHECK(os_usb_dev_close(dev, OS_DEADLINE_MS(500u)).code == OS_OK);
+    TEST_CHECK(os_usb_dev_unregister_function(orig_port, &aba_fn.base).code ==
+               OS_OK);
+  }
+
+  /* 4) ISR context rejection for register & family_reset */
+  g_host_in_isr = true;
+  os_usb_dev_family_reset();
+  TEST_CHECK(usb_dev_phase_load_acq(orig_port) == OS_USB_DEV_PHASE_STOPPED);
+  g_host_in_isr = false;
+  os_platform_reset();
+  TEST_CHECK(usb_dev_phase_load_acq(orig_port) == OS_USB_DEV_PHASE_UNINIT);
+
+  /* 5) register vs family_reset concurrency + dual concurrent family_reset */
+  entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+  release = CreateEventW(NULL, TRUE, FALSE, NULL);
+  go = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(entered != NULL && release != NULL && go != NULL);
+
+  memset(&s_inst_a, 0, sizeof(s_inst_a));
+  memset(&s_inst_b, 0, sizeof(s_inst_b));
+  build_valid_descriptors(true, false);
+  gated_ops = g_mock_udc_ops;
+  gated_ops.stop = gb_usb_gated_stop;
+
+  memset(&hw_a, 0, sizeof(hw_a));
+  memset(&hw_b, 0, sizeof(hw_b));
+  hw_a.base.ops = &gated_ops;
+  hw_b.base.ops = &g_mock_udc_ops;
+
+  memset(&dev_a, 0, sizeof(dev_a));
+  dev_a.name = "usb_a";
+  dev_a.family = OS_FAMILY_USB_DEV;
+  dev_a.state = OS_DEVICE_STATE_READY;
+  dev_a.family_config = (uint8_t *)&g_fcfg;
+  dev_a.runtime = (uint8_t *)&s_inst_a;
+
+  dev_b = dev_a;
+  dev_b.name = "usb_b";
+  dev_b.runtime = (uint8_t *)&s_inst_b;
+
+  g_host_in_isr = true;
+  TEST_CHECK(os_usb_udc_register(&dev_a, &hw_a.base) == NULL);
+  g_host_in_isr = false;
+
+  hw_a.port = os_usb_udc_register(&dev_a, &hw_a.base);
+  TEST_CHECK(hw_a.port != NULL);
+  TEST_CHECK(os_usb_dev_open_device(&dev_a, &dev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_connect(dev).code == OS_OK);
+
+  memset(&g_gb_usb_gate, 0, sizeof(g_gb_usb_gate));
+  g_gb_usb_gate.entered = entered;
+  g_gb_usb_gate.release = release;
+  __atomic_store_n(&g_gb_usb_gate.hold, true, __ATOMIC_RELEASE);
+
+  {
+    volatile bool r1_done = false;
+    volatile bool r2_done = false;
+    HANDLE r1 = CreateThread(NULL, 0u, gb_usb_reset_worker,
+                             (LPVOID)&r1_done, 0u, NULL);
+    HANDLE r2;
+
+    TEST_CHECK(r1 != NULL);
+    TEST_CHECK(WaitForSingleObject(entered, 2000u) == WAIT_OBJECT_0);
+
+    /* Concurrent register during active reset MUST return NULL (zero orphan) */
+    TEST_CHECK(os_usb_udc_register(&dev_b, &hw_b.base) == NULL);
+    TEST_CHECK(usb_dev_phase_load_acq(&s_inst_b.port) ==
+               OS_USB_DEV_PHASE_UNINIT);
+    TEST_CHECK(usb_dev_priv(&s_inst_b.port)->reg_node.slot == 0u);
+
+    /* Second concurrent family_reset MUST serialize and wait for first */
+    r2 = CreateThread(NULL, 0u, gb_usb_reset_worker, (LPVOID)&r2_done, 0u, NULL);
+    TEST_CHECK(r2 != NULL);
+    TEST_CHECK(WaitForSingleObject(r2, 30u) == WAIT_TIMEOUT);
+    TEST_CHECK(!__atomic_load_n(&r2_done, __ATOMIC_ACQUIRE));
+
+    SetEvent(release);
+    TEST_CHECK(WaitForSingleObject(r1, 2000u) == WAIT_OBJECT_0);
+    TEST_CHECK(WaitForSingleObject(r2, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(r1);
+    CloseHandle(r2);
+    TEST_CHECK(__atomic_load_n(&r1_done, __ATOMIC_ACQUIRE) &&
+               __atomic_load_n(&r2_done, __ATOMIC_ACQUIRE));
+    TEST_CHECK(g_gb_usb_gate.stop_count == 1u);
+    TEST_CHECK(usb_dev_phase_load_acq(&s_inst_a.port) ==
+               OS_USB_DEV_PHASE_UNINIT);
+  }
+
+  /* Post-reset re-registration WITHOUT memset reuses lock_inited magic */
+  __atomic_store_n(&g_gb_usb_gate.hold, false, __ATOMIC_RELEASE);
+  hw_a.base.ops = &g_mock_udc_ops;
+  for (iter = 0u; iter < 30u; iter++)
+    {
+      gb_usb_reg_worker_ctx c1;
+      gb_usb_reg_worker_ctx c2;
+      HANDLE t1;
+      HANDLE t2;
+      uint32_t wins = 0u;
+
+      ResetEvent(go);
+      memset(&c1, 0, sizeof(c1));
+      memset(&c2, 0, sizeof(c2));
+      c1.dev = &dev_a;
+      c1.hw = &hw_a.base;
+      c1.go = go;
+      c2.dev = &dev_a;
+      c2.hw = &hw_b.base;
+      c2.go = go;
+      t1 = CreateThread(NULL, 0u, gb_usb_reg_worker, &c1, 0u, NULL);
+      t2 = CreateThread(NULL, 0u, gb_usb_reg_worker, &c2, 0u, NULL);
+      TEST_CHECK(t1 != NULL && t2 != NULL);
+      SetEvent(go);
+      TEST_CHECK(WaitForSingleObject(t1, 2000u) == WAIT_OBJECT_0);
+      TEST_CHECK(WaitForSingleObject(t2, 2000u) == WAIT_OBJECT_0);
+      CloseHandle(t1);
+      CloseHandle(t2);
+      wins = (c1.ret != NULL ? 1u : 0u) + (c2.ret != NULL ? 1u : 0u);
+      TEST_CHECK(wins == 1u);
+      TEST_CHECK(usb_dev_priv(&s_inst_a.port)->lock_inited ==
+                 USB_DEV_SYNC_LOCK_MAGIC);
+      os_usb_dev_family_reset();
+      TEST_CHECK(usb_dev_phase_load_acq(&s_inst_a.port) ==
+                 OS_USB_DEV_PHASE_UNINIT);
+      TEST_CHECK(usb_dev_priv(&s_inst_a.port)->reg_node.slot == 0u);
+    }
+
+  CloseHandle(entered);
+  CloseHandle(release);
+  CloseHandle(go);
+  os_usb_dev_family_reset();
+  return 0;
+}
+
 int main(void)
 {
   if (test_gate6_validation() != 0)
@@ -2704,6 +3720,26 @@ int main(void)
     }
 
   if (test_get_info_device_obs_and_detach_drain() != 0)
+    {
+      return 1;
+    }
+
+  if (test_v3_dma_probe_validation_and_odd_tx() != 0)
+    {
+      return 1;
+    }
+
+  if (test_v3_ep0_cache_dirty_eviction_cond_inv_and_sync_err() != 0)
+    {
+      return 1;
+    }
+
+  if (test_v3_ep0_lock_features_isr_info_and_disconnect_first() != 0)
+    {
+      return 1;
+    }
+
+  if (test_gate_b_usb_lifecycle_and_ep0_aba() != 0)
     {
       return 1;
     }

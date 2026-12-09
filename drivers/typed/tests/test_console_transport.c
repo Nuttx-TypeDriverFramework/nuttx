@@ -25,11 +25,16 @@
 #include <nuttx/typed/usb_spec.h>
 
 #include <errno.h>
+#include <host_fault_inject.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+void os_console_host_set_lowputc(void (*fn)(uint8_t ch));
+ssize_t os_console_host_syslog_write(const char *buf, size_t buflen);
 
 #define TEST_CHECK(cond) \
   do \
@@ -281,6 +286,7 @@ static uint32_t fb_finish(fdt_builder *fb, uint8_t *out, uint32_t cap)
  * ========================================================================= */
 
 static int g_clk_active_count;
+static uint32_t g_clk_dis_calls;
 
 struct mock_clk_cfg
 {
@@ -298,6 +304,7 @@ static os_result mock_clk_dis(const struct mock_clk_cfg *cfg)
 {
   (void)cfg;
   g_clk_active_count--;
+  g_clk_dis_calls++;
   return OS_RESULT_OK;
 }
 
@@ -350,6 +357,7 @@ typedef struct mock_uart_hw
   uint32_t        poll_rx_tail;
   uint32_t        rx_poll_calls;
   bool            rx_started;
+  bool            inject_eintr_on_read;
 } mock_uart_hw;
 
 static mock_uart_hw g_mock_uart;
@@ -447,6 +455,22 @@ static os_result mock_uart_rx_poll(os_uart_backend *hw,
 
       if (n > 0u)
         {
+          bool do_inject = false;
+
+          flags = spin_lock_irqsave(&m->lock);
+          if (m->inject_eintr_on_read)
+            {
+              m->inject_eintr_on_read = false;
+              do_inject = true;
+            }
+          spin_unlock_irqrestore(&m->lock, flags);
+
+          if (do_inject)
+            {
+              host_fault_inject_reset();
+              host_fault_inject_mutex_lock_err(-EINTR, 5u);
+            }
+
           if (out != NULL)
             {
               out->bytes_read = n;
@@ -2036,6 +2060,1587 @@ static int test_console_over_uart_poll_modes(void)
   return 0;
 }
 
+static int test_console_read_eintr_s1_bug_19(void)
+{
+  static const os_driver_entry drvs[] =
+  {
+    { "test,uart", &g_mock_uart_drv, NULL, 0u, NULL, 0u, 0u }
+  };
+  static const os_provider_entry provs[] =
+  {
+    { "g_test_clk_prov", &g_test_clk_prov.base, g_clk_cfg_fields, 1u }
+  };
+  static const os_family_entry fams[] =
+  {
+    {
+      .name = "uart",
+      .family = OS_FAMILY_UART,
+      .family_config_size = 0u,
+      .family_config_align = 1u,
+      .family_fields = NULL,
+      .family_field_count = 0u,
+      .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
+      .dev_pool = (uint8_t *)g_uart_devs,
+      .dev_stride = (uint32_t)sizeof(os_uart_dev),
+      .dev_capacity = 1u,
+      .reset = os_uart_family_reset,
+      .console_ops = &g_os_uart_console_ops
+    }
+  };
+  os_platform_boot_desc bd;
+  const struct file_operations *fops;
+  struct file f;
+  struct termios tc;
+  char rx_out[32];
+  HANDLE th;
+  uint32_t dtb_len;
+  uint32_t hits;
+  int avail = -1;
+  os_result res;
+  ssize_t n;
+
+  host_fault_inject_reset();
+  os_console_host_reset();
+  reset_console_shims();
+  os_platform_reset();
+  os_uart_family_reset();
+  memset(&g_mock_uart, 0, sizeof(g_mock_uart));
+  spin_lock_init(&g_mock_uart.lock);
+  memset(&g_uart_fcfg, 0, sizeof(g_uart_fcfg));
+  g_clk_active_count = 0;
+
+  g_uart_fcfg.initial_line.baudrate = 115200u;
+  g_uart_fcfg.initial_line.data_bits = 8u;
+  g_uart_fcfg.initial_line.parity = OS_UART_PARITY_NONE;
+  g_uart_fcfg.initial_line.stop_half_bits = 2u;
+  g_uart_fcfg.rx_ring = NULL;
+  g_uart_fcfg.rx_ring_bytes = 0u;
+  g_uart_fcfg.rx_mode = OS_UART_RX_RAW;
+  g_uart_fcfg.dma.tx_mode = OS_TRANSPORT_POLL;
+  g_uart_fcfg.dma.rx_mode = OS_TRANSPORT_POLL;
+
+  fb_begin_root(&g_fb, "test-console-read-eintr");
+  fb_begin(&g_fb, "chosen");
+    fb_prop_str(&g_fb, "console", "usart0");
+  fb_end(&g_fb);
+  fb_begin(&g_fb, "aliases");
+  fb_end(&g_fb);
+  fb_begin(&g_fb, "providers");
+    fb_prop_u32(&g_fb, "count", 1u);
+    fb_begin(&g_fb, "g_test_clk_prov");
+      fb_prop_u32(&g_fb, "phandle", 10u);
+      fb_prop_str(&g_fb, "symbol", "g_test_clk_prov");
+      fb_prop_u32(&g_fb, "kind", OS_RESOURCE_CLOCK);
+    fb_end(&g_fb);
+  fb_end(&g_fb);
+  fb_begin(&g_fb, "devices");
+    fb_prop_u32(&g_fb, "count", 1u);
+    fb_begin(&g_fb, "usart0");
+      fb_prop_u32(&g_fb, "phandle", 1u);
+      fb_prop_str(&g_fb, "compatible", "test,uart");
+      fb_prop_str(&g_fb, "family", "uart");
+      fb_prop_u32(&g_fb, "init-level", 30u);
+      fb_begin(&g_fb, "hw-config");
+      fb_end(&g_fb);
+      fb_begin(&g_fb, "resources");
+        fb_prop_u32(&g_fb, "count", 1u);
+        fb_begin(&g_fb, "item-0");
+          fb_prop_u32(&g_fb, "provider", 10u);
+          fb_prop_u32(&g_fb, "kind", OS_RESOURCE_CLOCK);
+          fb_begin(&g_fb, "config");
+            fb_prop_u32(&g_fb, "id", 1u);
+          fb_end(&g_fb);
+        fb_end(&g_fb);
+      fb_end(&g_fb);
+    fb_end(&g_fb);
+  fb_end(&g_fb);
+  fb_end(&g_fb);
+  dtb_len = fb_finish(&g_fb, g_fdt_blob, (uint32_t)sizeof(g_fdt_blob));
+  TEST_CHECK(dtb_len > 0u);
+
+  memset(g_devs, 0, sizeof(g_devs));
+  memset(g_res_pool, 0, sizeof(g_res_pool));
+  memset(&bd, 0, sizeof(bd));
+  bd.drivers = drvs;
+  bd.driver_count = 1u;
+  bd.providers = provs;
+  bd.provider_count = 1u;
+  bd.families = fams;
+  bd.family_count = 1u;
+  bd.devices = g_devs;
+  bd.device_capacity = 6u;
+  bd.resource_pool = g_res_pool;
+  bd.resource_capacity = 16u;
+  bd.config_arena = g_cfg_arena;
+  bd.config_arena_bytes = sizeof(g_cfg_arena);
+
+  os_platform_set_console_boot_clock_hold(true);
+  res = os_platform_boot(g_fdt_blob, dtb_len, &bd);
+  TEST_CHECK(res.code == OS_OK);
+
+  os_console_early_initialize();
+  res = os_console_late_initialize();
+  TEST_CHECK(res.code == OS_OK);
+
+  fops = os_console_host_fops();
+  memset(&f, 0, sizeof(f));
+  memset(&tc, 0, sizeof(tc));
+  TEST_CHECK(fops->ioctl(&f, TCGETS, (unsigned long)(uintptr_t)&tc) == 0);
+  tc.c_lflag &= ~(tcflag_t)ECHO;
+  TEST_CHECK(fops->ioctl(&f, TCSETS, (unsigned long)(uintptr_t)&tc) == 0);
+
+  /* S1-BUG-19: inject -EINTR (count=5) when blocking ops->read() returns
+   * bytes_read so console_read() must re-acquire rx_lock via
+   * console_mutex_lock_force(), preserve bytes_read, and clear
+   * rx_blocking_read under lock.
+   */
+  g_mock_uart.inject_eintr_on_read = true;
+  th = CreateThread(NULL, 0u, delayed_uart_poll_push_thread,
+                    (LPVOID)"abc\r", 0u, NULL);
+  TEST_CHECK(th != NULL);
+
+  memset(rx_out, 0, sizeof(rx_out));
+  n = fops->read(&f, rx_out, sizeof(rx_out));
+  TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th);
+
+  hits = host_fault_inject_mutex_lock_hits();
+  host_fault_inject_reset();
+  TEST_CHECK(hits > 0u);
+  TEST_CHECK(n == 4);
+  TEST_CHECK(memcmp(rx_out, "abc\n", 4u) == 0);
+
+  /* Stage 2 new bytes and verify FIONREAD succeeds (proves rx_blocking_read
+   * was cleared to false and rx_lock was cleanly released).
+   */
+  g_mock_uart.poll_rx_fifo[g_mock_uart.poll_rx_head] = 'x';
+  g_mock_uart.poll_rx_head = (g_mock_uart.poll_rx_head + 1u) %
+                             (uint32_t)sizeof(g_mock_uart.poll_rx_fifo);
+  g_mock_uart.poll_rx_fifo[g_mock_uart.poll_rx_head] = 'y';
+  g_mock_uart.poll_rx_head = (g_mock_uart.poll_rx_head + 1u) %
+                             (uint32_t)sizeof(g_mock_uart.poll_rx_fifo);
+  TEST_CHECK(fops->ioctl(&f, FIONREAD, (unsigned long)(uintptr_t)&avail) == 0);
+  TEST_CHECK(avail == 2);
+
+  os_console_host_reset();
+  TEST_CHECK(g_clk_active_count == 0);
+  return 0;
+}
+
+static int test_console_late_init_eintr_s1_bug_20(void)
+{
+  static const os_driver_entry drvs[] =
+  {
+    { "test,uart", &g_mock_uart_drv, NULL, 0u, NULL, 0u, 0u }
+  };
+  static const os_provider_entry provs[] =
+  {
+    { "g_test_clk_prov", &g_test_clk_prov.base, g_clk_cfg_fields, 1u }
+  };
+  static const os_family_entry fams[] =
+  {
+    {
+      .name = "uart",
+      .family = OS_FAMILY_UART,
+      .family_config_size = 0u,
+      .family_config_align = 1u,
+      .family_fields = NULL,
+      .family_field_count = 0u,
+      .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
+      .dev_pool = (uint8_t *)g_uart_devs,
+      .dev_stride = (uint32_t)sizeof(os_uart_dev),
+      .dev_capacity = 1u,
+      .reset = os_uart_family_reset,
+      .console_ops = &g_os_uart_console_ops
+    }
+  };
+  os_platform_boot_desc bd;
+  const struct file_operations *fops;
+  struct file f;
+  char rx_out[16];
+  uint32_t dtb_len;
+  uint32_t hits;
+  os_result res;
+  ssize_t n;
+
+  host_fault_inject_reset();
+  os_console_host_reset();
+  reset_console_shims();
+  os_platform_reset();
+  os_uart_family_reset();
+  memset(&g_mock_uart, 0, sizeof(g_mock_uart));
+  memset(&g_uart_fcfg, 0, sizeof(g_uart_fcfg));
+  g_clk_active_count = 0;
+
+  g_uart_fcfg.initial_line.baudrate = 115200u;
+  g_uart_fcfg.initial_line.data_bits = 8u;
+  g_uart_fcfg.initial_line.parity = OS_UART_PARITY_NONE;
+  g_uart_fcfg.initial_line.stop_half_bits = 2u;
+  g_uart_fcfg.rx_ring = g_uart_rx_ring;
+  g_uart_fcfg.rx_ring_bytes = (uint32_t)sizeof(g_uart_rx_ring);
+  g_uart_fcfg.rx_mode = OS_UART_RX_RAW;
+  g_uart_fcfg.dma.tx_mode = OS_TRANSPORT_POLL;
+  g_uart_fcfg.dma.rx_mode = OS_TRANSPORT_IRQ;
+
+  fb_begin_root(&g_fb, "test-console-late-init-eintr");
+  fb_begin(&g_fb, "chosen");
+    fb_prop_str(&g_fb, "console", "usart0");
+  fb_end(&g_fb);
+  fb_begin(&g_fb, "aliases");
+  fb_end(&g_fb);
+  fb_begin(&g_fb, "providers");
+    fb_prop_u32(&g_fb, "count", 1u);
+    fb_begin(&g_fb, "g_test_clk_prov");
+      fb_prop_u32(&g_fb, "phandle", 10u);
+      fb_prop_str(&g_fb, "symbol", "g_test_clk_prov");
+      fb_prop_u32(&g_fb, "kind", OS_RESOURCE_CLOCK);
+    fb_end(&g_fb);
+  fb_end(&g_fb);
+  fb_begin(&g_fb, "devices");
+    fb_prop_u32(&g_fb, "count", 1u);
+    fb_begin(&g_fb, "usart0");
+      fb_prop_u32(&g_fb, "phandle", 1u);
+      fb_prop_str(&g_fb, "compatible", "test,uart");
+      fb_prop_str(&g_fb, "family", "uart");
+      fb_prop_u32(&g_fb, "init-level", 30u);
+      fb_begin(&g_fb, "hw-config");
+      fb_end(&g_fb);
+      fb_begin(&g_fb, "resources");
+        fb_prop_u32(&g_fb, "count", 1u);
+        fb_begin(&g_fb, "item-0");
+          fb_prop_u32(&g_fb, "provider", 10u);
+          fb_prop_u32(&g_fb, "kind", OS_RESOURCE_CLOCK);
+          fb_begin(&g_fb, "config");
+            fb_prop_u32(&g_fb, "id", 1u);
+          fb_end(&g_fb);
+        fb_end(&g_fb);
+      fb_end(&g_fb);
+    fb_end(&g_fb);
+  fb_end(&g_fb);
+  fb_end(&g_fb);
+  dtb_len = fb_finish(&g_fb, g_fdt_blob, (uint32_t)sizeof(g_fdt_blob));
+  TEST_CHECK(dtb_len > 0u);
+
+  memset(g_devs, 0, sizeof(g_devs));
+  memset(g_res_pool, 0, sizeof(g_res_pool));
+  memset(&bd, 0, sizeof(bd));
+  bd.drivers = drvs;
+  bd.driver_count = 1u;
+  bd.providers = provs;
+  bd.provider_count = 1u;
+  bd.families = fams;
+  bd.family_count = 1u;
+  bd.devices = g_devs;
+  bd.device_capacity = 6u;
+  bd.resource_pool = g_res_pool;
+  bd.resource_capacity = 16u;
+  bd.config_arena = g_cfg_arena;
+  bd.config_arena_bytes = sizeof(g_cfg_arena);
+
+  os_platform_set_console_boot_clock_hold(true);
+  res = os_platform_boot(g_fdt_blob, dtb_len, &bd);
+  TEST_CHECK(res.code == OS_OK);
+
+  os_console_early_initialize();
+
+  /* S1-BUG-20: inject -EINTR (count=5) across os_console_late_initialize()
+   * and verify both tx_lock and rx_lock are force-acquired and cleanly
+   * unlocked with hits >= 2.
+   */
+  host_fault_inject_reset();
+  host_fault_inject_mutex_lock_err(-EINTR, 5u);
+  res = os_console_late_initialize();
+  hits = host_fault_inject_mutex_lock_hits();
+  host_fault_inject_reset();
+
+  TEST_CHECK(res.code == OS_OK);
+  TEST_CHECK(hits >= 2u);
+
+  fops = os_console_host_fops();
+  memset(&f, 0, sizeof(f));
+  n = fops->write(&f, "ok\n", 3u);
+  TEST_CHECK(n == 3);
+  TEST_CHECK(g_mock_uart.tx_len == 4u);
+  TEST_CHECK(memcmp(g_mock_uart.tx_capture, "ok\r\n", 4u) == 0);
+
+  {
+    const uint8_t rx_in[] = "hi\r";
+    os_uart_backend_rx_push(g_mock_uart.port, rx_in, 3u, 0u);
+  }
+  memset(rx_out, 0, sizeof(rx_out));
+  n = fops->read(&f, rx_out, sizeof(rx_out));
+  TEST_CHECK(n == 3);
+  TEST_CHECK(memcmp(rx_out, "hi\n", 3u) == 0);
+
+  os_console_host_reset();
+  TEST_CHECK(g_clk_active_count == 0);
+  return 0;
+}
+
+/* =========================================================================
+ * Wave 6A Regression Tests ([T-W6-CON-1] .. [T-W6-CON-4])
+ * ========================================================================= */
+
+typedef struct w6_mock_xport
+{
+  spinlock_t              lock;
+  _Atomic uint32_t        in_write;
+  _Atomic uint32_t        in_drain;
+  _Atomic uint32_t        overlap_count;
+  _Atomic uint32_t        write_calls;
+  _Atomic uint32_t        drain_calls;
+  _Atomic uint32_t        read_calls;
+  _Atomic uint32_t        close_calls;
+  _Atomic uint32_t        listener_set_calls;
+  _Atomic bool            return_zero_handle;
+  _Atomic bool            no_listener_support;
+  _Atomic bool            fail_listener_io;
+  _Atomic bool            validate_oflag_lines;
+  _Atomic bool            bad_oflag_line;
+  os_console_rx_listener *listener;
+
+  /* Optional synchronization hooks for write / drain serialization */
+  HANDLE                  write_entered_ev;
+  HANDLE                  write_release_ev;
+  HANDLE                  drain_entered_ev;
+  HANDLE                  drain_release_ev;
+
+  /* Optional worker callback invoked inside ops->write (runs on caller TLS) */
+  void                  (*on_write_cb)(const uint8_t *buf, uint32_t len,
+                                       void *ctx);
+  void                   *on_write_ctx;
+
+  /* Scripted per-call partial write behavior (for syslog partial TX) */
+  uint32_t                script_len;
+  uint32_t                script_idx;
+  uint32_t                script_sent[8];
+  uint16_t                script_code[8];
+
+  /* Wire captures (chronological combined stream + separate typed/lowputc) */
+  uint8_t                 typed_buf[1024];
+  uint32_t                typed_len;
+  uint8_t                 lowputc_buf[1024];
+  uint32_t                lowputc_len;
+  uint8_t                 wire_buf[1024];
+  uint32_t                wire_len;
+
+  /* RX FIFO */
+  uint8_t                 rx_fifo[512];
+  uint32_t                rx_head;
+  uint32_t                rx_tail;
+  uint32_t                rx_count;
+  uint32_t                rx_max_chunk;
+  HANDLE                  rx_avail_ev;
+  bool                    inject_ecanceled_on_block_read;
+} w6_mock_xport;
+
+static w6_mock_xport g_w6;
+
+static void w6_lowputc_capture(uint8_t ch)
+{
+  irqstate_t flags = spin_lock_irqsave(&g_w6.lock);
+  if (g_w6.lowputc_len < (uint32_t)sizeof(g_w6.lowputc_buf))
+    {
+      g_w6.lowputc_buf[g_w6.lowputc_len++] = ch;
+    }
+  if (g_w6.wire_len < (uint32_t)sizeof(g_w6.wire_buf))
+    {
+      g_w6.wire_buf[g_w6.wire_len++] = ch;
+    }
+  spin_unlock_irqrestore(&g_w6.lock, flags);
+}
+
+static void w6_clear_captures(void)
+{
+  irqstate_t flags = spin_lock_irqsave(&g_w6.lock);
+  g_w6.typed_len = 0u;
+  g_w6.lowputc_len = 0u;
+  g_w6.wire_len = 0u;
+  g_w6.script_len = 0u;
+  g_w6.script_idx = 0u;
+  spin_unlock_irqrestore(&g_w6.lock, flags);
+}
+
+static void w6_rx_push(const uint8_t *data, uint32_t len, bool notify)
+{
+  os_console_rx_listener *cb = NULL;
+  uint32_t i;
+  irqstate_t flags = spin_lock_irqsave(&g_w6.lock);
+
+  for (i = 0u; i < len && g_w6.rx_count < (uint32_t)sizeof(g_w6.rx_fifo); i++)
+    {
+      g_w6.rx_fifo[g_w6.rx_head] = data[i];
+      g_w6.rx_head = (g_w6.rx_head + 1u) % (uint32_t)sizeof(g_w6.rx_fifo);
+      g_w6.rx_count++;
+    }
+  if (notify)
+    {
+      cb = g_w6.listener;
+    }
+  spin_unlock_irqrestore(&g_w6.lock, flags);
+
+  if (g_w6.rx_avail_ev != NULL)
+    {
+      SetEvent(g_w6.rx_avail_ev);
+    }
+  if (cb != NULL && cb->on_rx_ready != NULL)
+    {
+      cb->on_rx_ready(cb);
+    }
+}
+
+static os_result w6_open(const os_device_desc *dev,
+                         uint32_t *out_handle,
+                         os_console_transport_caps *out_caps)
+{
+  (void)dev;
+  if (out_caps != NULL)
+    {
+      out_caps->baudrate = 115200u;
+      out_caps->rx_enabled = true;
+    }
+  *out_handle = atomic_load(&g_w6.return_zero_handle) ? 0u :
+                                                        UINT32_C(0x00020001);
+  return OS_RESULT_OK;
+}
+
+static os_result w6_close(uint32_t handle, os_deadline deadline)
+{
+  (void)deadline;
+  if (handle == 0u)
+    {
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+  atomic_fetch_add(&g_w6.close_calls, 1u);
+  return OS_RESULT_OK;
+}
+
+static os_result w6_write(uint32_t handle,
+                          const uint8_t *buf,
+                          uint32_t len,
+                          os_deadline deadline,
+                          uint32_t *out_sent)
+{
+  uint32_t report_sent = len;
+  uint32_t copy_len = len;
+  uint16_t code = OS_OK;
+  void (*cb)(const uint8_t *, uint32_t, void *) = NULL;
+  void *cb_ctx = NULL;
+  HANDLE entered_ev;
+  HANDLE release_ev;
+  irqstate_t flags;
+
+  (void)deadline;
+  if (handle != UINT32_C(0x00020001))
+    {
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+
+  atomic_fetch_add(&g_w6.write_calls, 1u);
+  if (atomic_fetch_add(&g_w6.in_write, 1u) > 0u ||
+      atomic_load(&g_w6.in_drain) > 0u)
+    {
+      atomic_fetch_add(&g_w6.overlap_count, 1u);
+    }
+
+  flags = spin_lock_irqsave(&g_w6.lock);
+  entered_ev = g_w6.write_entered_ev;
+  release_ev = g_w6.write_release_ev;
+  g_w6.write_entered_ev = NULL;
+  g_w6.write_release_ev = NULL;
+  cb = g_w6.on_write_cb;
+  cb_ctx = g_w6.on_write_ctx;
+  spin_unlock_irqrestore(&g_w6.lock, flags);
+
+  if (entered_ev != NULL)
+    {
+      SetEvent(entered_ev);
+    }
+  if (release_ev != NULL)
+    {
+      WaitForSingleObject(release_ev, 3000u);
+    }
+
+  if (atomic_load(&g_w6.validate_oflag_lines))
+    {
+      bool ok_raw = (len == 5u && memcmp(buf, "line\n", 5u) == 0);
+      bool ok_crlf = (len == 6u && memcmp(buf, "line\r\n", 6u) == 0);
+      if (!ok_raw && !ok_crlf)
+        {
+          atomic_store(&g_w6.bad_oflag_line, true);
+        }
+    }
+
+  flags = spin_lock_irqsave(&g_w6.lock);
+  if (g_w6.script_idx < g_w6.script_len)
+    {
+      uint32_t idx = g_w6.script_idx++;
+      report_sent = g_w6.script_sent[idx];
+      code = g_w6.script_code[idx];
+      copy_len = report_sent < len ? report_sent : len;
+    }
+  if (copy_len > 0u)
+    {
+      uint32_t tsp = (uint32_t)sizeof(g_w6.typed_buf) - g_w6.typed_len;
+      uint32_t tn = copy_len < tsp ? copy_len : tsp;
+      uint32_t wsp = (uint32_t)sizeof(g_w6.wire_buf) - g_w6.wire_len;
+      uint32_t wn = copy_len < wsp ? copy_len : wsp;
+      if (tn > 0u)
+        {
+          memcpy(g_w6.typed_buf + g_w6.typed_len, buf, tn);
+          g_w6.typed_len += tn;
+        }
+      if (wn > 0u)
+        {
+          memcpy(g_w6.wire_buf + g_w6.wire_len, buf, wn);
+          g_w6.wire_len += wn;
+        }
+    }
+  spin_unlock_irqrestore(&g_w6.lock, flags);
+
+  if (cb != NULL)
+    {
+      cb(buf, len, cb_ctx);
+    }
+
+  if (out_sent != NULL)
+    {
+      *out_sent = report_sent;
+    }
+
+  atomic_fetch_sub(&g_w6.in_write, 1u);
+  return code == OS_OK ? OS_RESULT_OK : os_plat_res(code);
+}
+
+static os_result w6_read(uint32_t handle,
+                         uint8_t *buf,
+                         uint32_t len,
+                         os_deadline deadline,
+                         uint32_t *out_read)
+{
+  uint32_t n = 0u;
+  bool blocking = (deadline.monotonic_ns != 0u);
+
+  if (out_read != NULL)
+    {
+      *out_read = 0u;
+    }
+  if (handle != UINT32_C(0x00020001))
+    {
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+
+  atomic_fetch_add(&g_w6.read_calls, 1u);
+  for (; ; )
+    {
+      bool do_inject = false;
+      irqstate_t flags = spin_lock_irqsave(&g_w6.lock);
+      uint32_t limit = len;
+      if (g_w6.rx_max_chunk > 0u && limit > g_w6.rx_max_chunk)
+        {
+          limit = g_w6.rx_max_chunk;
+        }
+      while (n < limit && g_w6.rx_count > 0u)
+        {
+          buf[n++] = g_w6.rx_fifo[g_w6.rx_tail];
+          g_w6.rx_tail = (g_w6.rx_tail + 1u) % (uint32_t)sizeof(g_w6.rx_fifo);
+          g_w6.rx_count--;
+        }
+      if (n > 0u && blocking && g_w6.inject_ecanceled_on_block_read)
+        {
+          g_w6.inject_ecanceled_on_block_read = false;
+          do_inject = true;
+        }
+      spin_unlock_irqrestore(&g_w6.lock, flags);
+
+      if (n > 0u)
+        {
+          if (do_inject)
+            {
+              host_fault_inject_reset();
+              host_fault_inject_mutex_lock_err(-ECANCELED, 4u);
+            }
+          if (out_read != NULL)
+            {
+              *out_read = n;
+            }
+          return OS_RESULT_OK;
+        }
+
+      if (!blocking || os_typed_deadline_expired(deadline))
+        {
+          return os_plat_res(OS_TIMEOUT);
+        }
+
+      if (g_w6.rx_avail_ev != NULL)
+        {
+          WaitForSingleObject(g_w6.rx_avail_ev, 20u);
+        }
+      else
+        {
+          Sleep(1);
+        }
+    }
+}
+
+static os_result w6_drain(uint32_t handle, os_deadline deadline)
+{
+  HANDLE entered_ev;
+  HANDLE release_ev;
+  irqstate_t flags;
+
+  (void)deadline;
+  if (handle != UINT32_C(0x00020001))
+    {
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+
+  atomic_fetch_add(&g_w6.drain_calls, 1u);
+  if (atomic_load(&g_w6.in_write) > 0u ||
+      atomic_fetch_add(&g_w6.in_drain, 1u) > 0u)
+    {
+      atomic_fetch_add(&g_w6.overlap_count, 1u);
+    }
+
+  flags = spin_lock_irqsave(&g_w6.lock);
+  entered_ev = g_w6.drain_entered_ev;
+  release_ev = g_w6.drain_release_ev;
+  g_w6.drain_entered_ev = NULL;
+  g_w6.drain_release_ev = NULL;
+  spin_unlock_irqrestore(&g_w6.lock, flags);
+
+  if (entered_ev != NULL)
+    {
+      SetEvent(entered_ev);
+    }
+  if (release_ev != NULL)
+    {
+      WaitForSingleObject(release_ev, 3000u);
+    }
+
+  atomic_fetch_sub(&g_w6.in_drain, 1u);
+  return OS_RESULT_OK;
+}
+
+static os_result w6_set_rx_listener(uint32_t handle,
+                                    os_console_rx_listener *listener)
+{
+  irqstate_t flags;
+
+  if (handle != UINT32_C(0x00020001))
+    {
+      return os_plat_res(OS_INVALID_ARGUMENT);
+    }
+  if (listener != NULL && atomic_load(&g_w6.no_listener_support))
+    {
+      return os_plat_res(OS_UNSUPPORTED);
+    }
+  if (listener != NULL && atomic_load(&g_w6.fail_listener_io))
+    {
+      return os_plat_res(OS_IO_ERROR);
+    }
+  flags = spin_lock_irqsave(&g_w6.lock);
+  g_w6.listener = listener;
+  spin_unlock_irqrestore(&g_w6.lock, flags);
+  if (listener != NULL)
+    {
+      atomic_fetch_add(&g_w6.listener_set_calls, 1u);
+    }
+  return OS_RESULT_OK;
+}
+
+static const os_console_transport_ops g_w6_ops =
+{
+  .open_device     = w6_open,
+  .close           = w6_close,
+  .write           = w6_write,
+  .read            = w6_read,
+  .drain           = w6_drain,
+  .set_rx_listener = w6_set_rx_listener
+};
+
+static int w6_boot_console(bool hold_clk, bool do_late_init)
+{
+  static uint32_t s_w6_inst[1];
+  static const os_driver_entry drvs[] =
+  {
+    { "test,w6-con", &g_mock_noop_drv, NULL, 0u, NULL, 0u, 0u }
+  };
+  static const os_provider_entry provs[] =
+  {
+    { "g_test_clk_prov", &g_test_clk_prov.base, g_clk_cfg_fields, 1u }
+  };
+  static const os_family_entry fams[] =
+  {
+    {
+      .name = "usb_serial",
+      .family = OS_FAMILY_USB_SERIAL,
+      .family_config_size = 0u,
+      .family_config_align = 1u,
+      .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
+      .dev_pool = (uint8_t *)s_w6_inst,
+      .dev_stride = (uint32_t)sizeof(uint32_t),
+      .dev_capacity = 1u,
+      .console_ops = &g_w6_ops
+    }
+  };
+  os_platform_boot_desc bd;
+  uint32_t dtb_len;
+  os_result res;
+
+  host_fault_inject_reset();
+  os_console_host_reset();
+  reset_console_shims();
+  os_platform_reset();
+  memset(&g_w6, 0, sizeof(g_w6));
+  spin_lock_init(&g_w6.lock);
+  g_clk_active_count = 0;
+  g_clk_dis_calls = 0u;
+
+  fb_begin_root(&g_fb, "test-w6-console");
+  fb_begin(&g_fb, "chosen");
+    fb_prop_str(&g_fb, "console", "w6con0");
+  fb_end(&g_fb);
+  fb_begin(&g_fb, "aliases");
+  fb_end(&g_fb);
+  fb_begin(&g_fb, "providers");
+    fb_prop_u32(&g_fb, "count", 1u);
+    fb_begin(&g_fb, "g_test_clk_prov");
+      fb_prop_u32(&g_fb, "phandle", 10u);
+      fb_prop_str(&g_fb, "symbol", "g_test_clk_prov");
+      fb_prop_u32(&g_fb, "kind", OS_RESOURCE_CLOCK);
+    fb_end(&g_fb);
+  fb_end(&g_fb);
+  fb_begin(&g_fb, "devices");
+    fb_prop_u32(&g_fb, "count", 1u);
+    fb_begin(&g_fb, "w6con0");
+      fb_prop_u32(&g_fb, "phandle", 1u);
+      fb_prop_str(&g_fb, "compatible", "test,w6-con");
+      fb_prop_str(&g_fb, "family", "usb_serial");
+      fb_prop_u32(&g_fb, "init-level", 30u);
+      fb_begin(&g_fb, "hw-config");
+      fb_end(&g_fb);
+      fb_begin(&g_fb, "resources");
+        fb_prop_u32(&g_fb, "count", 1u);
+        fb_begin(&g_fb, "item-0");
+          fb_prop_u32(&g_fb, "provider", 10u);
+          fb_prop_u32(&g_fb, "kind", OS_RESOURCE_CLOCK);
+          fb_begin(&g_fb, "config");
+            fb_prop_u32(&g_fb, "id", 1u);
+          fb_end(&g_fb);
+        fb_end(&g_fb);
+      fb_end(&g_fb);
+    fb_end(&g_fb);
+  fb_end(&g_fb);
+  fb_end(&g_fb);
+  dtb_len = fb_finish(&g_fb, g_fdt_blob, (uint32_t)sizeof(g_fdt_blob));
+  TEST_CHECK(dtb_len > 0u);
+
+  memset(g_devs, 0, sizeof(g_devs));
+  memset(g_res_pool, 0, sizeof(g_res_pool));
+  memset(&bd, 0, sizeof(bd));
+  bd.drivers = drvs;
+  bd.driver_count = 1u;
+  bd.providers = provs;
+  bd.provider_count = 1u;
+  bd.families = fams;
+  bd.family_count = 1u;
+  bd.devices = g_devs;
+  bd.device_capacity = 6u;
+  bd.resource_pool = g_res_pool;
+  bd.resource_capacity = 16u;
+  bd.config_arena = g_cfg_arena;
+  bd.config_arena_bytes = sizeof(g_cfg_arena);
+
+  os_platform_set_console_boot_clock_hold(hold_clk);
+  res = os_platform_boot(g_fdt_blob, dtb_len, &bd);
+  TEST_CHECK(res.code == OS_OK);
+  os_console_early_initialize();
+
+  if (do_late_init)
+    {
+      res = os_console_late_initialize();
+      TEST_CHECK(res.code == OS_OK);
+    }
+
+  return 0;
+}
+
+/* [T-W6-CON-1] Atomic c_oflag write vs TCSETS + TCSETSW/TCSETSF tx_lock */
+
+typedef struct w6_oflag_race_ctx
+{
+  const struct file_operations *fops;
+  _Atomic bool                  stop;
+  _Atomic uint32_t              iters;
+  _Atomic int                   err;
+} w6_oflag_race_ctx;
+
+static DWORD WINAPI w6_tcsets_toggler_thread(LPVOID param)
+{
+  w6_oflag_race_ctx *ctx = (w6_oflag_race_ctx *)param;
+  struct file f;
+  struct termios tc;
+  uint32_t i = 0u;
+
+  memset(&f, 0, sizeof(f));
+  memset(&tc, 0, sizeof(tc));
+  tc.c_iflag = ICRNL;
+  tc.c_cflag = CS8 | CREAD | CLOCAL;
+  tc.c_lflag = ECHO | ICANON;
+  tc.c_speed = B115200;
+
+  while (!atomic_load(&ctx->stop))
+    {
+      tc.c_oflag = ((i++ & 1u) == 0u) ? (OPOST | ONLCR) : 0u;
+      if (ctx->fops->ioctl(&f, TCSETS, (unsigned long)(uintptr_t)&tc) != 0)
+        {
+          atomic_store(&ctx->err, -1);
+          return 1u;
+        }
+      atomic_fetch_add(&ctx->iters, 1u);
+    }
+  return 0u;
+}
+
+typedef struct w6_write_arg
+{
+  const struct file_operations *fops;
+  const char                   *data;
+  size_t                        len;
+  ssize_t                       ret;
+} w6_write_arg;
+
+static DWORD WINAPI w6_write_thread(LPVOID param)
+{
+  w6_write_arg *a = (w6_write_arg *)param;
+  struct file f;
+  memset(&f, 0, sizeof(f));
+  a->ret = a->fops->write(&f, a->data, a->len);
+  return 0u;
+}
+
+typedef struct w6_ioctl_arg
+{
+  const struct file_operations *fops;
+  int                           cmd;
+  struct termios                tc;
+  int                           ret;
+  int                           inject_err;
+  uint32_t                      inject_count;
+  uint32_t                      worker_hits;
+} w6_ioctl_arg;
+
+static DWORD WINAPI w6_ioctl_thread(LPVOID param)
+{
+  w6_ioctl_arg *a = (w6_ioctl_arg *)param;
+  struct file f;
+  memset(&f, 0, sizeof(f));
+  host_fault_inject_reset();
+  if (a->inject_count > 0u)
+    {
+      host_fault_inject_mutex_lock_err(a->inject_err, a->inject_count);
+    }
+  a->ret = a->fops->ioctl(&f, a->cmd, (unsigned long)(uintptr_t)&a->tc);
+  a->worker_hits = host_fault_inject_mutex_lock_hits();
+  host_fault_inject_reset();
+  return 0u;
+}
+
+static int test_console_oflag_atomic_and_tcsetsw_tx_lock(void)
+{
+  const struct file_operations *fops;
+  w6_oflag_race_ctx rctx;
+  struct file f;
+  struct termios tc_raw;
+  struct termios tc_crlf;
+  struct termios tc_cur;
+  HANDLE th_tog;
+  HANDLE th_w1;
+  HANDLE th_w2;
+  HANDLE th_io;
+  HANDLE w_ent;
+  HANDLE w_rel;
+  HANDLE d_ent;
+  HANDLE d_rel;
+  w6_write_arg w1;
+  w6_write_arg w2;
+  w6_ioctl_arg io;
+  int avail = -1;
+  uint32_t i;
+
+  TEST_CHECK(w6_boot_console(false, true) == 0);
+  fops = os_console_host_fops();
+  memset(&f, 0, sizeof(f));
+
+  /* Part A: concurrent console_write vs TCSETS toggling c_oflag */
+  atomic_store(&g_w6.validate_oflag_lines, true);
+  memset(&rctx, 0, sizeof(rctx));
+  rctx.fops = fops;
+  th_tog = CreateThread(NULL, 0u, w6_tcsets_toggler_thread, &rctx, 0u, NULL);
+  TEST_CHECK(th_tog != NULL);
+
+  for (i = 0u; i < 400u || (atomic_load(&rctx.iters) < 50u && i < 20000u); i++)
+    {
+      ssize_t n = fops->write(&f, "line\n", 5u);
+      TEST_CHECK(n == 5);
+      if (i >= 400u)
+        {
+          Sleep(0);
+        }
+    }
+
+  atomic_store(&rctx.stop, true);
+  TEST_CHECK(WaitForSingleObject(th_tog, 3000u) == WAIT_OBJECT_0);
+  CloseHandle(th_tog);
+  atomic_store(&g_w6.validate_oflag_lines, false);
+  TEST_CHECK(atomic_load(&rctx.err) == 0);
+  TEST_CHECK(atomic_load(&rctx.iters) > 0u);
+  TEST_CHECK(!atomic_load(&g_w6.bad_oflag_line));
+  TEST_CHECK(atomic_load(&g_w6.overlap_count) == 0u);
+
+  /* Part B: TCSETSW serializes with in-flight write & post-drain write sees new oflag */
+  TEST_CHECK(fops->ioctl(&f, TCGETS, (unsigned long)(uintptr_t)&tc_crlf) == 0);
+  tc_crlf.c_oflag = OPOST | ONLCR;
+  TEST_CHECK(fops->ioctl(&f, TCSETS, (unsigned long)(uintptr_t)&tc_crlf) == 0);
+  tc_raw = tc_crlf;
+  tc_raw.c_oflag = 0u;
+
+  w_ent = CreateEventA(NULL, TRUE, FALSE, NULL);
+  w_rel = CreateEventA(NULL, TRUE, FALSE, NULL);
+  d_ent = CreateEventA(NULL, TRUE, FALSE, NULL);
+  d_rel = CreateEventA(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(w_ent != NULL && w_rel != NULL && d_ent != NULL && d_rel != NULL);
+
+  w6_clear_captures();
+  g_w6.write_entered_ev = w_ent;
+  g_w6.write_release_ev = w_rel;
+  g_w6.drain_entered_ev = d_ent;
+  g_w6.drain_release_ev = d_rel;
+
+  w1.fops = fops;
+  w1.data = "pre\n";
+  w1.len = 4u;
+  w1.ret = -1;
+  th_w1 = CreateThread(NULL, 0u, w6_write_thread, &w1, 0u, NULL);
+  TEST_CHECK(th_w1 != NULL);
+  TEST_CHECK(WaitForSingleObject(w_ent, 2000u) == WAIT_OBJECT_0);
+
+  memset(&io, 0, sizeof(io));
+  io.fops = fops;
+  io.cmd = TCSETSW;
+  io.tc = tc_raw;
+  th_io = CreateThread(NULL, 0u, w6_ioctl_thread, &io, 0u, NULL);
+  TEST_CHECK(th_io != NULL);
+
+  /* TCSETSW must block on tx_lock until w1 completes ops->write */
+  TEST_CHECK(WaitForSingleObject(d_ent, 25u) == WAIT_TIMEOUT);
+  TEST_CHECK(atomic_load(&g_w6.drain_calls) == 0u);
+
+  SetEvent(w_rel);
+  TEST_CHECK(WaitForSingleObject(d_ent, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(th_w1, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th_w1);
+  TEST_CHECK(w1.ret == 4);
+
+  /* A second write started during drain must block and observe raw oflag */
+  w2.fops = fops;
+  w2.data = "post\n";
+  w2.len = 5u;
+  w2.ret = -1;
+  th_w2 = CreateThread(NULL, 0u, w6_write_thread, &w2, 0u, NULL);
+  TEST_CHECK(th_w2 != NULL);
+  Sleep(20);
+  TEST_CHECK(atomic_load(&g_w6.in_write) == 0u);
+
+  SetEvent(d_rel);
+  TEST_CHECK(WaitForSingleObject(th_io, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(th_w2, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th_io);
+  CloseHandle(th_w2);
+  TEST_CHECK(io.ret == 0);
+  TEST_CHECK(w2.ret == 5);
+  TEST_CHECK(atomic_load(&g_w6.overlap_count) == 0u);
+  TEST_CHECK(g_w6.typed_len == 10u);
+  TEST_CHECK(memcmp(g_w6.typed_buf, "pre\r\npost\n", 10u) == 0);
+
+  /* Part C: TCSETSF serializes drain under tx_lock and flushes RX */
+  w6_rx_push((const uint8_t *)"stale", 5u, false);
+  ResetEvent(w_ent);
+  ResetEvent(w_rel);
+  g_w6.write_entered_ev = w_ent;
+  g_w6.write_release_ev = w_rel;
+  w1.data = "x";
+  w1.len = 1u;
+  w1.ret = -1;
+  th_w1 = CreateThread(NULL, 0u, w6_write_thread, &w1, 0u, NULL);
+  TEST_CHECK(th_w1 != NULL);
+  TEST_CHECK(WaitForSingleObject(w_ent, 2000u) == WAIT_OBJECT_0);
+
+  memset(&io, 0, sizeof(io));
+  io.fops = fops;
+  io.cmd = TCSETSF;
+  io.tc = tc_crlf;
+  th_io = CreateThread(NULL, 0u, w6_ioctl_thread, &io, 0u, NULL);
+  TEST_CHECK(th_io != NULL);
+  Sleep(20);
+  TEST_CHECK(atomic_load(&g_w6.drain_calls) == 1u);
+  SetEvent(w_rel);
+  TEST_CHECK(WaitForSingleObject(th_w1, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(th_io, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th_w1);
+  CloseHandle(th_io);
+  TEST_CHECK(io.ret == 0);
+  TEST_CHECK(atomic_load(&g_w6.drain_calls) == 2u);
+  TEST_CHECK(atomic_load(&g_w6.overlap_count) == 0u);
+  TEST_CHECK(fops->ioctl(&f, FIONREAD, (unsigned long)(uintptr_t)&avail) == 0);
+  TEST_CHECK(avail == 0);
+
+  /* Part D: Worker TLS -EINTR on TCSETSW tx_lock returns error & preserves tc */
+  memset(&io, 0, sizeof(io));
+  io.fops = fops;
+  io.cmd = TCSETSW;
+  io.tc = tc_raw;
+  io.inject_err = -EINTR;
+  io.inject_count = 1u;
+  th_io = CreateThread(NULL, 0u, w6_ioctl_thread, &io, 0u, NULL);
+  TEST_CHECK(th_io != NULL);
+  TEST_CHECK(WaitForSingleObject(th_io, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th_io);
+  TEST_CHECK(io.ret == -EINTR);
+  TEST_CHECK(io.worker_hits > 0u);
+  memset(&tc_cur, 0, sizeof(tc_cur));
+  TEST_CHECK(fops->ioctl(&f, TCGETS, (unsigned long)(uintptr_t)&tc_cur) == 0);
+  TEST_CHECK(tc_cur.c_oflag == (OPOST | ONLCR));
+
+  CloseHandle(w_ent);
+  CloseHandle(w_rel);
+  CloseHandle(d_ent);
+  CloseHandle(d_rel);
+  os_console_host_reset();
+  return 0;
+}
+
+/* [T-W6-CON-2] Dual-reader echo unlock zero-drop + rx_sem wake + TLS faults */
+
+typedef struct w6_read_arg
+{
+  const struct file_operations *fops;
+  char                          buf[128];
+  size_t                        cap;
+  int                           oflags;
+  ssize_t                       ret;
+  uint32_t                      worker_hits;
+} w6_read_arg;
+
+static DWORD WINAPI w6_read_thread(LPVOID param)
+{
+  w6_read_arg *a = (w6_read_arg *)param;
+  struct file f;
+  memset(&f, 0, sizeof(f));
+  f.f_oflags = a->oflags;
+  host_fault_inject_reset();
+  a->ret = a->fops->read(&f, a->buf, a->cap);
+  a->worker_hits = host_fault_inject_mutex_lock_hits();
+  host_fault_inject_reset();
+  return 0u;
+}
+
+typedef struct w6_echo_fault_ctx
+{
+  const struct file_operations *fops;
+  int                           err_code;
+  bool                          fill_peer_rx;
+  bool                          only_on_bs;
+  _Atomic bool                  fired;
+  HANDLE                        peer_go_ev;
+  HANDLE                        peer_done_ev;
+} w6_echo_fault_ctx;
+
+static void w6_on_echo_write(const uint8_t *buf, uint32_t len, void *ctx)
+{
+  w6_echo_fault_ctx *ec = (w6_echo_fault_ctx *)ctx;
+  if (ec->only_on_bs && !(len == 3u && memcmp(buf, "\b \b", 3u) == 0))
+    {
+      return;
+    }
+  if (atomic_exchange(&ec->fired, true))
+    {
+      return;
+    }
+  if (ec->fill_peer_rx && ec->peer_go_ev != NULL && ec->peer_done_ev != NULL)
+    {
+      SetEvent(ec->peer_go_ev);
+      WaitForSingleObject(ec->peer_done_ev, 3000u);
+    }
+  host_fault_inject_mutex_lock_err(ec->err_code, 1u);
+}
+
+typedef struct w6_peer_fill_arg
+{
+  const struct file_operations *fops;
+  HANDLE                        go_ev;
+  HANDLE                        done_ev;
+  char                          buf[64];
+  ssize_t                       ret;
+  int                           avail_after;
+} w6_peer_fill_arg;
+
+static DWORD WINAPI w6_peer_fill_thread(LPVOID param)
+{
+  w6_peer_fill_arg *p = (w6_peer_fill_arg *)param;
+  struct file f;
+  struct termios tc;
+
+  memset(&f, 0, sizeof(f));
+  f.f_oflags = O_NONBLOCK;
+  WaitForSingleObject(p->go_ev, 3000u);
+
+  /* Disable ECHO briefly so peer reads 63 bytes cleanly in one shot,
+   * then call FIONREAD to refill g_console.rx_buf to 64/64 FULL while
+   * Reader A is unlocked inside echo!
+   */
+  memset(&tc, 0, sizeof(tc));
+  (void)p->fops->ioctl(&f, TCGETS, (unsigned long)(uintptr_t)&tc);
+  tc.c_lflag &= ~(tcflag_t)(ECHO | ICANON);
+  (void)p->fops->ioctl(&f, TCSETS, (unsigned long)(uintptr_t)&tc);
+
+  p->ret = p->fops->read(&f, p->buf, 63u);
+  p->avail_after = -1;
+  (void)p->fops->ioctl(&f, FIONREAD, (unsigned long)(uintptr_t)&p->avail_after);
+
+  SetEvent(p->done_ev);
+  return 0u;
+}
+
+typedef struct w6_late_init_arg
+{
+  os_result res;
+  uint32_t  worker_hits;
+} w6_late_init_arg;
+
+static DWORD WINAPI w6_late_init_ecanceled_thread(LPVOID param)
+{
+  w6_late_init_arg *a = (w6_late_init_arg *)param;
+  host_fault_inject_reset();
+  host_fault_inject_mutex_lock_err(-ECANCELED, 4u);
+  a->res = os_console_late_initialize();
+  a->worker_hits = host_fault_inject_mutex_lock_hits();
+  host_fault_inject_reset();
+  return 0u;
+}
+
+static int test_console_dual_reader_echo_unlock_no_drop_and_wake(void)
+{
+  const struct file_operations *fops;
+  struct file f;
+  struct termios tc;
+  uint8_t line64[64];
+  uint8_t stream128[128];
+  char tail_buf[64];
+  w6_read_arg rA;
+  w6_read_arg rB;
+  w6_echo_fault_ctx ec;
+  w6_peer_fill_arg pf;
+  w6_late_init_arg li;
+  HANDLE thA;
+  HANDLE thB;
+  HANDLE thP;
+  uint32_t i;
+  int avail = -1;
+  ssize_t n;
+
+  for (i = 0u; i < 63u; i++)
+    {
+      line64[i] = (uint8_t)('A' + (i % 26u));
+    }
+  line64[63] = '\n';
+
+  for (i = 0u; i < 127u; i++)
+    {
+      stream128[i] = (uint8_t)('!' + (i % 90u));
+    }
+  stream128[127] = '\n';
+
+  /* Sub-test A: Sleeping peer B must wake via rx_sem when A hits -EINTR on
+   * echo relock with 63 bytes remaining in g_console.rx_buf.
+   */
+  TEST_CHECK(w6_boot_console(false, true) == 0);
+  fops = os_console_host_fops();
+  memset(&rB, 0, sizeof(rB));
+  rB.fops = fops;
+  rB.cap = sizeof(rB.buf);
+  thB = CreateThread(NULL, 0u, w6_read_thread, &rB, 0u, NULL);
+  TEST_CHECK(thB != NULL);
+
+  /* Iteration 1 consumes the initial late-init wake token; iteration 2 blocks */
+  for (i = 0u; i < 400u && atomic_load(&g_w6.read_calls) < 2u; i++)
+    {
+      Sleep(1);
+    }
+  TEST_CHECK(atomic_load(&g_w6.read_calls) >= 2u);
+  Sleep(15); /* Ensure B is blocked inside nxsem_wait(&g_console.rx_sem) */
+
+  /* Push 64-byte line WITHOUT firing on_rx_ready so rx_sem count stays 0 */
+  w6_rx_push(line64, 64u, false);
+
+  memset(&ec, 0, sizeof(ec));
+  ec.fops = fops;
+  ec.err_code = -EINTR;
+  g_w6.on_write_cb = w6_on_echo_write;
+  g_w6.on_write_ctx = &ec;
+
+  memset(&rA, 0, sizeof(rA));
+  rA.fops = fops;
+  rA.cap = 64u;
+  thA = CreateThread(NULL, 0u, w6_read_thread, &rA, 0u, NULL);
+  TEST_CHECK(thA != NULL);
+
+  TEST_CHECK(WaitForSingleObject(thA, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(thB, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(thA);
+  CloseHandle(thB);
+  g_w6.on_write_cb = NULL;
+
+  TEST_CHECK(rA.worker_hits > 0u);
+  TEST_CHECK(rA.ret == 1);
+  TEST_CHECK((uint8_t)rA.buf[0] == line64[0]);
+  TEST_CHECK(rB.ret == 63);
+  TEST_CHECK(memcmp(rB.buf, line64 + 1u, 63u) == 0);
+
+  /* Sub-test B: Blocking ops->read() (no listener) + peer refills rx_buf to
+   * 64/64 FULL during A's echo unlock + worker TLS -ECANCELED -> ZERO drops.
+   */
+  TEST_CHECK(w6_boot_console(false, false) == 0);
+  atomic_store(&g_w6.no_listener_support, true);
+  g_w6.rx_avail_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+  TEST_CHECK(g_w6.rx_avail_ev != NULL);
+  TEST_CHECK(os_console_late_initialize().code == OS_OK);
+  fops = os_console_host_fops();
+
+  memset(&ec, 0, sizeof(ec));
+  ec.fops = fops;
+  ec.err_code = -ECANCELED;
+  ec.fill_peer_rx = true;
+  ec.peer_go_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+  ec.peer_done_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(ec.peer_go_ev != NULL && ec.peer_done_ev != NULL);
+  g_w6.on_write_cb = w6_on_echo_write;
+  g_w6.on_write_ctx = &ec;
+
+  memset(&pf, 0, sizeof(pf));
+  pf.fops = fops;
+  pf.go_ev = ec.peer_go_ev;
+  pf.done_ev = ec.peer_done_ev;
+  thP = CreateThread(NULL, 0u, w6_peer_fill_thread, &pf, 0u, NULL);
+  TEST_CHECK(thP != NULL);
+
+  memset(&rA, 0, sizeof(rA));
+  rA.fops = fops;
+  rA.cap = 64u;
+  thA = CreateThread(NULL, 0u, w6_read_thread, &rA, 0u, NULL);
+  TEST_CHECK(thA != NULL);
+
+  Sleep(15); /* Let A enter blocking ops->read() */
+  w6_rx_push(stream128, 128u, false);
+
+  TEST_CHECK(WaitForSingleObject(thP, 3000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(thA, 3000u) == WAIT_OBJECT_0);
+  CloseHandle(thP);
+  CloseHandle(thA);
+  g_w6.on_write_cb = NULL;
+
+  TEST_CHECK(rA.worker_hits > 0u);
+  TEST_CHECK(rA.ret == 1);
+  TEST_CHECK((uint8_t)rA.buf[0] == stream128[0]);
+  TEST_CHECK(pf.ret == 63);
+  TEST_CHECK(memcmp(pf.buf, stream128 + 1u, 63u) == 0);
+  TEST_CHECK(pf.avail_after == 64);
+
+  memset(&f, 0, sizeof(f));
+  memset(tail_buf, 0, sizeof(tail_buf));
+  n = fops->read(&f, tail_buf, sizeof(tail_buf));
+  TEST_CHECK(n == 64);
+  TEST_CHECK(memcmp(tail_buf, stream128 + 64u, 64u) == 0);
+
+  CloseHandle(ec.peer_go_ev);
+  CloseHandle(ec.peer_done_ev);
+  CloseHandle(g_w6.rx_avail_ev);
+  g_w6.rx_avail_ev = NULL;
+
+  /* Sub-test C: Backspace echo relock TLS -EINTR when recvd drops 1 -> 0 */
+  TEST_CHECK(w6_boot_console(false, true) == 0);
+  fops = os_console_host_fops();
+  memset(&ec, 0, sizeof(ec));
+  ec.fops = fops;
+  ec.err_code = -EINTR;
+  ec.only_on_bs = true;
+  g_w6.on_write_cb = w6_on_echo_write;
+  g_w6.on_write_ctx = &ec;
+  w6_rx_push((const uint8_t *)"a\bXYZ\n", 6u, false);
+
+  memset(&rA, 0, sizeof(rA));
+  rA.fops = fops;
+  rA.cap = 32u;
+  thA = CreateThread(NULL, 0u, w6_read_thread, &rA, 0u, NULL);
+  TEST_CHECK(thA != NULL);
+  TEST_CHECK(WaitForSingleObject(thA, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(thA);
+  g_w6.on_write_cb = NULL;
+
+  TEST_CHECK(rA.worker_hits > 0u);
+  TEST_CHECK(rA.ret == -EINTR);
+  memset(&f, 0, sizeof(f));
+  memset(tail_buf, 0, sizeof(tail_buf));
+  n = fops->read(&f, tail_buf, sizeof(tail_buf));
+  TEST_CHECK(n == 4);
+  TEST_CHECK(memcmp(tail_buf, "XYZ\n", 4u) == 0);
+
+  /* Sub-test D: Worker TLS -ECANCELED in late_initialize + blocking read
+   * force-relock (exercises os_typed_mutex_lock_force with worker_hits > 0).
+   */
+  TEST_CHECK(w6_boot_console(true, false) == 0);
+  atomic_store(&g_w6.no_listener_support, true);
+  g_w6.rx_avail_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+  TEST_CHECK(g_w6.rx_avail_ev != NULL);
+
+  memset(&li, 0, sizeof(li));
+  thA = CreateThread(NULL, 0u, w6_late_init_ecanceled_thread, &li, 0u, NULL);
+  TEST_CHECK(thA != NULL);
+  TEST_CHECK(WaitForSingleObject(thA, 3000u) == WAIT_OBJECT_0);
+  CloseHandle(thA);
+  TEST_CHECK(li.res.code == OS_OK);
+  TEST_CHECK(li.worker_hits >= 4u);
+
+  fops = os_console_host_fops();
+  memset(&f, 0, sizeof(f));
+  memset(&tc, 0, sizeof(tc));
+  TEST_CHECK(fops->ioctl(&f, TCGETS, (unsigned long)(uintptr_t)&tc) == 0);
+  tc.c_lflag &= ~(tcflag_t)ECHO;
+  TEST_CHECK(fops->ioctl(&f, TCSETS, (unsigned long)(uintptr_t)&tc) == 0);
+
+  g_w6.inject_ecanceled_on_block_read = true;
+  memset(&rA, 0, sizeof(rA));
+  rA.fops = fops;
+  rA.cap = 32u;
+  thA = CreateThread(NULL, 0u, w6_read_thread, &rA, 0u, NULL);
+  TEST_CHECK(thA != NULL);
+  Sleep(15);
+  w6_rx_push((const uint8_t *)"force\r", 6u, false);
+  TEST_CHECK(WaitForSingleObject(thA, 3000u) == WAIT_OBJECT_0);
+  CloseHandle(thA);
+  TEST_CHECK(rA.worker_hits >= 4u);
+  TEST_CHECK(rA.ret == 6);
+  TEST_CHECK(memcmp(rA.buf, "force\n", 6u) == 0);
+
+  w6_rx_push((const uint8_t *)"ok", 2u, false);
+  TEST_CHECK(fops->ioctl(&f, FIONREAD, (unsigned long)(uintptr_t)&avail) == 0);
+  TEST_CHECK(avail == 2);
+
+  CloseHandle(g_w6.rx_avail_ev);
+  g_w6.rx_avail_ev = NULL;
+  os_console_host_reset();
+  return 0;
+}
+
+/* [T-W6-CON-3] console_syslog_write partial TX failure never duplicates */
+
+typedef struct w6_syslog_fault_arg
+{
+  const char *msg;
+  size_t      len;
+  ssize_t     ret;
+  uint32_t    worker_hits;
+} w6_syslog_fault_arg;
+
+static DWORD WINAPI w6_syslog_eintr_thread(LPVOID param)
+{
+  w6_syslog_fault_arg *a = (w6_syslog_fault_arg *)param;
+  host_fault_inject_reset();
+  host_fault_inject_mutex_lock_err(-EINTR, 1u);
+  a->ret = os_console_host_syslog_write(a->msg, a->len);
+  a->worker_hits = host_fault_inject_mutex_lock_hits();
+  host_fault_inject_reset();
+  return 0u;
+}
+
+static int test_console_syslog_partial_tx_no_duplicate(void)
+{
+  char big_in[300];
+  char big_exp[304];
+  uint32_t exp_len = 0u;
+  uint32_t i;
+  w6_syslog_fault_arg sa;
+  HANDLE th;
+
+  TEST_CHECK(w6_boot_console(false, true) == 0);
+  os_console_host_set_lowputc(w6_lowputc_capture);
+
+  /* Case 1: Single batch partial TX (4 of 12 sent, then OS_TIMEOUT) */
+  w6_clear_captures();
+  g_w6.script_len = 1u;
+  g_w6.script_sent[0] = 4u;
+  g_w6.script_code[0] = OS_TIMEOUT;
+  TEST_CHECK(os_console_host_syslog_write("hello\nworld", 11u) == 11);
+  TEST_CHECK(g_w6.typed_len == 4u);
+  TEST_CHECK(memcmp(g_w6.typed_buf, "hell", 4u) == 0);
+  TEST_CHECK(g_w6.lowputc_len == 8u);
+  TEST_CHECK(memcmp(g_w6.lowputc_buf, "o\r\nworld", 8u) == 0);
+  TEST_CHECK(g_w6.wire_len == 12u);
+  TEST_CHECK(memcmp(g_w6.wire_buf, "hello\r\nworld", 12u) == 0);
+
+  /* Case 2: Multi-chunk partial TX (5 OK + 3 IO_ERROR -> fallback last 4) */
+  w6_clear_captures();
+  g_w6.script_len = 2u;
+  g_w6.script_sent[0] = 5u;
+  g_w6.script_code[0] = OS_OK;
+  g_w6.script_sent[1] = 3u;
+  g_w6.script_code[1] = OS_IO_ERROR;
+  TEST_CHECK(os_console_host_syslog_write("hello\nworld", 11u) == 11);
+  TEST_CHECK(g_w6.typed_len == 8u);
+  TEST_CHECK(g_w6.lowputc_len == 4u);
+  TEST_CHECK(memcmp(g_w6.lowputc_buf, "orld", 4u) == 0);
+  TEST_CHECK(g_w6.wire_len == 12u);
+  TEST_CHECK(memcmp(g_w6.wire_buf, "hello\r\nworld", 12u) == 0);
+
+  /* Case 3: Full send (12 of 12) + error -> 0 fallback bytes */
+  w6_clear_captures();
+  g_w6.script_len = 1u;
+  g_w6.script_sent[0] = 12u;
+  g_w6.script_code[0] = OS_IO_ERROR;
+  TEST_CHECK(os_console_host_syslog_write("hello\nworld", 11u) == 11);
+  TEST_CHECK(g_w6.typed_len == 12u);
+  TEST_CHECK(g_w6.lowputc_len == 0u);
+
+  /* Case 4: Zero send + error -> full lowputc fallback */
+  w6_clear_captures();
+  g_w6.script_len = 1u;
+  g_w6.script_sent[0] = 0u;
+  g_w6.script_code[0] = OS_IO_ERROR;
+  TEST_CHECK(os_console_host_syslog_write("hello\nworld", 11u) == 11);
+  TEST_CHECK(g_w6.typed_len == 0u);
+  TEST_CHECK(g_w6.lowputc_len == 12u);
+  TEST_CHECK(memcmp(g_w6.lowputc_buf, "hello\r\nworld", 12u) == 0);
+
+  /* Case 5: Bogus out_sent > chunk clamped safely (zero OOB/underflow) */
+  w6_clear_captures();
+  g_w6.script_len = 1u;
+  g_w6.script_sent[0] = 9999u;
+  g_w6.script_code[0] = OS_IO_ERROR;
+  TEST_CHECK(os_console_host_syslog_write("abc", 3u) == 3);
+  TEST_CHECK(g_w6.lowputc_len == 0u);
+
+  /* Case 6: Existing CRLF is not doubled */
+  w6_clear_captures();
+  TEST_CHECK(os_console_host_syslog_write("a\r\nb", 4u) == 4);
+  TEST_CHECK(g_w6.typed_len == 4u);
+  TEST_CHECK(memcmp(g_w6.typed_buf, "a\r\nb", 4u) == 0);
+  TEST_CHECK(g_w6.lowputc_len == 0u);
+
+  /* Case 7: Multi-batch (> 256B) with '\n' at byte 255 & partial fail on both */
+  for (i = 0u; i < (uint32_t)sizeof(big_in); i++)
+    {
+      big_in[i] = (i == 255u) ? '\n' : (char)('a' + (i % 26u));
+      if (big_in[i] == '\n')
+        {
+          big_exp[exp_len++] = '\r';
+        }
+      big_exp[exp_len++] = big_in[i];
+    }
+  w6_clear_captures();
+  g_w6.script_len = 2u;
+  g_w6.script_sent[0] = 200u;
+  g_w6.script_code[0] = OS_TIMEOUT;
+  g_w6.script_sent[1] = 10u;
+  g_w6.script_code[1] = OS_IO_ERROR;
+  TEST_CHECK(os_console_host_syslog_write(big_in, sizeof(big_in)) ==
+             (ssize_t)sizeof(big_in));
+  TEST_CHECK(g_w6.typed_len == 210u);
+  TEST_CHECK(g_w6.lowputc_len == exp_len - 210u);
+  TEST_CHECK(g_w6.wire_len == exp_len);
+  TEST_CHECK(memcmp(g_w6.wire_buf, big_exp, exp_len) == 0);
+
+  /* Case 8: Worker TLS -EINTR on tx_lock falls back cleanly to lowputc_crlf */
+  w6_clear_captures();
+  sa.msg = "sig\n";
+  sa.len = 4u;
+  sa.ret = -1;
+  sa.worker_hits = 0u;
+  th = CreateThread(NULL, 0u, w6_syslog_eintr_thread, &sa, 0u, NULL);
+  TEST_CHECK(th != NULL);
+  TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th);
+  TEST_CHECK(sa.worker_hits > 0u);
+  TEST_CHECK(sa.ret == 4);
+  TEST_CHECK(g_w6.typed_len == 0u);
+  TEST_CHECK(g_w6.lowputc_len == 5u);
+  TEST_CHECK(memcmp(g_w6.lowputc_buf, "sig\r\n", 5u) == 0);
+
+  os_console_host_reset();
+  return 0;
+}
+
+/* [T-W6-CON-4] os_console_late_initialize rejects handle == 0u + clock release */
+
+static int test_console_late_init_rejects_zero_handle(void)
+{
+  const struct file_operations *fops;
+  struct file f;
+  os_result res;
+  ssize_t n;
+
+  /* Sub-case A: open_device returns OS_OK with handle == 0u */
+  TEST_CHECK(w6_boot_console(true, false) == 0);
+  TEST_CHECK(g_clk_active_count == 1);
+  TEST_CHECK(g_clk_dis_calls == 0u);
+  atomic_store(&g_w6.return_zero_handle, true);
+  os_console_host_set_lowputc(w6_lowputc_capture);
+
+  res = os_console_late_initialize();
+  TEST_CHECK(res.code == OS_IO_ERROR);
+  TEST_CHECK(g_clk_active_count == 0);
+  TEST_CHECK(g_clk_dis_calls == 1u);
+  TEST_CHECK(atomic_load(&g_w6.close_calls) == 0u);
+  TEST_CHECK(atomic_load(&g_w6.listener_set_calls) == 0u);
+
+  /* Console remains in early mode (uses formatted lowputc, not typed write) */
+  fops = os_console_host_fops();
+  memset(&f, 0, sizeof(f));
+  w6_clear_captures();
+  n = fops->write(&f, "early\n", 6u);
+  TEST_CHECK(n == 6);
+  TEST_CHECK(atomic_load(&g_w6.write_calls) == 0u);
+  TEST_CHECK(g_w6.lowputc_len == 7u);
+  TEST_CHECK(memcmp(g_w6.lowputc_buf, "early\r\n", 7u) == 0);
+
+  /* Subsequent valid open succeeds cleanly and does not double-release clock */
+  atomic_store(&g_w6.return_zero_handle, false);
+  res = os_console_late_initialize();
+  TEST_CHECK(res.code == OS_OK);
+  TEST_CHECK(g_clk_active_count == 0);
+  TEST_CHECK(g_clk_dis_calls == 1u);
+
+  w6_clear_captures();
+  n = fops->write(&f, "live\n", 5u);
+  TEST_CHECK(n == 5);
+  TEST_CHECK(atomic_load(&g_w6.write_calls) == 1u);
+  TEST_CHECK(g_w6.typed_len == 6u);
+  TEST_CHECK(memcmp(g_w6.typed_buf, "live\r\n", 6u) == 0);
+
+  /* Sub-case B: set_rx_listener non-UNSUPPORTED failure closes handle & releases clock once */
+  TEST_CHECK(w6_boot_console(true, false) == 0);
+  TEST_CHECK(g_clk_active_count == 1);
+  atomic_store(&g_w6.fail_listener_io, true);
+  res = os_console_late_initialize();
+  TEST_CHECK(res.code == OS_IO_ERROR);
+  TEST_CHECK(g_clk_active_count == 0);
+  TEST_CHECK(g_clk_dis_calls == 1u);
+  TEST_CHECK(atomic_load(&g_w6.close_calls) == 1u);
+
+  os_console_host_reset();
+  return 0;
+}
+
 int main(void)
 {
   if (test_console_over_uart_ops() != 0)
@@ -2062,7 +3667,31 @@ int main(void)
     {
       return 1;
     }
+  if (test_console_read_eintr_s1_bug_19() != 0)
+    {
+      return 1;
+    }
+  if (test_console_late_init_eintr_s1_bug_20() != 0)
+    {
+      return 1;
+    }
+  if (test_console_oflag_atomic_and_tcsetsw_tx_lock() != 0)
+    {
+      return 1;
+    }
+  if (test_console_dual_reader_echo_unlock_no_drop_and_wake() != 0)
+    {
+      return 1;
+    }
+  if (test_console_syslog_partial_tx_no_duplicate() != 0)
+    {
+      return 1;
+    }
+  if (test_console_late_init_rejects_zero_handle() != 0)
+    {
+      return 1;
+    }
 
-  printf("test_console_transport: ALL 6 TESTS PASSED\n");
+  printf("test_console_transport: ALL 12 TESTS PASSED\n");
   return 0;
 }

@@ -22,6 +22,8 @@
 #include <nuttx/typed/surface.h>
 #include <nuttx/typed/types.h>
 
+#include <errno.h>
+#include <host_fault_inject.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -939,12 +941,17 @@ static int test_registration_and_lifecycle(void)
   /* session_open failure rolls back cleanly */
   g_mock.session_open_fail = true;
   TEST_CHECK(os_gfx2d_open_device(&g_dev_desc, &h1).code == OS_IO_ERROR);
-  TEST_CHECK(h1.v == 0u && g_mock.open_calls == 1u && g_dev_storage.open_count == 0u);
+  TEST_CHECK(h1.v == 0u && g_mock.open_calls == 1u);
   g_mock.session_open_fail = false;
 
-  /* Refcounted 0->1 and 1->2 open */
+  /* Refcounted 0->1 (re-runs session_open after rollback) and 1->2 open */
   TEST_CHECK(os_gfx2d_open_device(&g_dev_desc, &h1).code == OS_OK);
   TEST_CHECK(g_mock.open_calls == 2u);
+  {
+    os_gfx2d_state st_open;
+    TEST_CHECK(os_gfx2d_get_state(h1, &st_open).code == OS_OK &&
+               st_open.open_sessions == 1u);
+  }
   TEST_CHECK(os_gfx2d_open_device(&g_dev_desc, &h2).code == OS_OK);
   TEST_CHECK(g_mock.open_calls == 2u);
   TEST_CHECK(h1.v != h2.v);
@@ -1894,8 +1901,8 @@ static int test_close_timeout_retry_and_duplicate_busy(void)
   TEST_CHECK(nxsem_wait_uninterruptible(&g_mock.abort_entered_sem) == 0);
   test_sleep_ms(15u);
 
-  /* Duplicate concurrent close -> OS_BUSY */
-  TEST_CHECK(os_gfx2d_close(sa, OS_DEADLINE_IMMEDIATE).code == OS_BUSY);
+  /* Duplicate concurrent close -> OS_NOT_FOUND (unified os_typed_msess_close) */
+  TEST_CHECK(os_gfx2d_close(sa, OS_DEADLINE_IMMEDIATE).code == OS_NOT_FOUND);
 
   /* Sibling open must NOT block while close(sa) drains active_ops */
   TEST_CHECK(os_gfx2d_open_device(&g_dev_desc, &sib).code == OS_OK);
@@ -1968,6 +1975,468 @@ static int test_session_id_wraparound(void)
   return 0;
 }
 
+/* =========================================================================
+ * 10. [T-W2-GFX-1] FIFO Gate Contention, Timeout, TLS Fault Injection & Reset
+ * =========================================================================
+ */
+
+typedef struct gfx_fi_submit_arg
+{
+  os_gfx2d            handle;
+  const os_gfx2d_cmd *cmd;
+  os_deadline         deadline;
+  int                 sem_init_err;
+  uint32_t            sem_init_cnt;
+  int                 sem_wait_err;
+  uint32_t            sem_wait_cnt;
+  uint32_t            worker_init_hits;
+  uint32_t            worker_wait_hits;
+  uint32_t            completed;
+  os_result           res;
+} gfx_fi_submit_arg;
+
+static test_thread_ret_t TEST_THREAD_CALL gfx_fi_submit_worker(void *p)
+{
+  gfx_fi_submit_arg *a = (gfx_fi_submit_arg *)p;
+
+  host_fault_inject_reset();
+  if (a->sem_init_cnt > 0u)
+    {
+      host_fault_inject_sem_init_err(a->sem_init_err, a->sem_init_cnt);
+    }
+  if (a->sem_wait_cnt > 0u)
+    {
+      host_fault_inject_sem_wait_err(a->sem_wait_err, a->sem_wait_cnt);
+    }
+
+  a->res = os_gfx2d_submit_batch(a->handle, a->cmd, 1u,
+                                 &a->completed, a->deadline);
+  a->worker_init_hits = host_fault_inject_sem_init_hits();
+  a->worker_wait_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  return TEST_THREAD_RET_ZERO;
+}
+
+typedef struct gfx_fi_close_arg
+{
+  os_gfx2d    handle;
+  os_deadline deadline;
+  uint32_t    sem_wait_cnt;
+  uint32_t    worker_hits;
+  os_result   res;
+} gfx_fi_close_arg;
+
+static test_thread_ret_t TEST_THREAD_CALL gfx_fi_close_worker(void *p)
+{
+  gfx_fi_close_arg *a = (gfx_fi_close_arg *)p;
+
+  host_fault_inject_reset();
+  host_fault_inject_sem_wait_err(-ECANCELED, a->sem_wait_cnt);
+  a->res = os_gfx2d_close(a->handle, a->deadline);
+  a->worker_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  return TEST_THREAD_RET_ZERO;
+}
+
+static test_thread_ret_t TEST_THREAD_CALL gfx_delayed_abort_release(void *p)
+{
+  mock_gfx2d_t *m = (mock_gfx2d_t *)p;
+  irqstate_t flags;
+
+  test_sleep_ms(25u);
+  flags = spin_lock_irqsave(&m->lock);
+  m->abort_wait_gate = false;
+  spin_unlock_irqrestore(&m->lock, flags);
+  (void)nxsem_post(&m->abort_gate_sem);
+  return TEST_THREAD_RET_ZERO;
+}
+
+static int test_w2_gfx_1_fifo_gate_and_reset_drain(void)
+{
+  os_gfx2d sa = OS_GFX2D_INVALID;
+  os_gfx2d sb = OS_GFX2D_INVALID;
+  os_gfx2d sc = OS_GFX2D_INVALID;
+  os_surface dst;
+  os_surface_spec sp = { 8u, 4u, OS_PIXEL_FMT_ARGB8888 };
+  os_gfx2d_cmd cmd;
+  os_gfx2d_state st;
+  submit_worker_arg wa;
+  gfx_fi_submit_arg wb;
+  gfx_fi_submit_arg wc;
+  gfx_fi_close_arg wclose;
+  test_thread_t ta;
+  test_thread_t tb;
+  test_thread_t tc;
+  test_thread_t tclose;
+  test_thread_t trel;
+  uint32_t done = 99u;
+  uint32_t reset_hits;
+
+  TEST_CHECK(mock_setup_ex(false, ALL_CAPS, 1u, 1u, 65535u, false) == 0);
+  g_mock.async_mode = true;
+  g_mock.auto_complete_async = false;
+  g_mock.abort_wait_gate = true;
+
+  TEST_CHECK(os_gfx2d_open_device(&g_dev_desc, &sa).code == OS_OK);
+  TEST_CHECK(os_gfx2d_open_device(&g_dev_desc, &sb).code == OS_OK);
+  TEST_CHECK(os_gfx2d_open_device(&g_dev_desc, &sc).code == OS_OK);
+  TEST_CHECK(os_gfx2d_surface_alloc(sa, &sp, OS_DMA_ALLOC_FAST, &dst).code == OS_OK);
+
+  memset(&cmd, 0, sizeof(cmd));
+  cmd.op = OS_GFX2D_OP_FILL;
+  cmd.dst = &dst;
+  cmd.rect = (os_rect){ 0u, 0u, 4u, 2u };
+  cmd.u.fill.color_argb8888 = 0xFF224466u;
+
+  memset(&wa, 0, sizeof(wa));
+  wa.handle = sa;
+  wa.cmds = &cmd;
+  wa.count = 1u;
+  wa.deadline = OS_DEADLINE_MS(5000);
+  TEST_CHECK(test_thread_start(&ta, submit_worker_fn, &wa));
+  TEST_CHECK(nxsem_wait_uninterruptible(&g_mock.started_sem) == 0);
+
+  /* Immediate & timed gate contention timeout accounting */
+  TEST_CHECK(os_gfx2d_submit_batch(sb, &cmd, 1u, &done,
+                                   OS_DEADLINE_IMMEDIATE).code == OS_TIMEOUT);
+  TEST_CHECK(done == 0u);
+  TEST_CHECK(os_gfx2d_submit_batch(sb, &cmd, 1u, &done,
+                                   OS_DEADLINE_MS(10)).code == OS_TIMEOUT);
+  TEST_CHECK(os_gfx2d_get_state(sa, &st).code == OS_OK &&
+             st.busy && st.timeout_count == 2u);
+
+  /* [W2-GFX-P3-1] sem_init failure in real worker thread executes outside lock */
+  memset(&wb, 0, sizeof(wb));
+  wb.handle = sb;
+  wb.cmd = &cmd;
+  wb.deadline = OS_DEADLINE_MS(2000);
+  wb.sem_init_err = -ENOMEM;
+  wb.sem_init_cnt = 1u;
+  TEST_CHECK(test_thread_start(&tb, gfx_fi_submit_worker, &wb));
+  TEST_CHECK(test_thread_join(tb));
+  TEST_CHECK(wb.worker_init_hits > 0u && wb.res.code == OS_NO_MEMORY);
+  /* Device lock must not remain stuck after failed waiter init */
+  TEST_CHECK(os_gfx2d_get_state(sa, &st).code == OS_OK && st.busy);
+
+  /* Contended FIFO gate wait under worker-thread TLS -ECANCELED */
+  memset(&wc, 0, sizeof(wc));
+  wc.handle = sc;
+  wc.cmd = &cmd;
+  wc.deadline = OS_DEADLINE_MS(2000);
+  wc.sem_wait_err = -ECANCELED;
+  wc.sem_wait_cnt = 1u;
+  TEST_CHECK(test_thread_start(&tc, gfx_fi_submit_worker, &wc));
+  TEST_CHECK(test_thread_join(tc));
+  TEST_CHECK(wc.worker_wait_hits > 0u && wc.res.code == OS_IO_ERROR);
+
+  /* [W2-GFX-P2-1] close() waiter under worker TLS -ECANCELED + family_reset drain */
+  memset(&wclose, 0, sizeof(wclose));
+  wclose.handle = sa;
+  wclose.deadline = OS_DEADLINE_MS(2000);
+  wclose.sem_wait_cnt = 1u;
+  TEST_CHECK(test_thread_start(&tclose, gfx_fi_close_worker, &wclose));
+  TEST_CHECK(nxsem_wait_uninterruptible(&g_mock.abort_entered_sem) == 0);
+  TEST_CHECK(test_thread_join(tclose));
+  TEST_CHECK(wclose.worker_hits > 0u && wclose.res.code == OS_IO_ERROR);
+
+  /* Queue sb behind sa (held inside abort_hw), then drain via family_reset */
+  memset(&wb, 0, sizeof(wb));
+  wb.handle = sb;
+  wb.cmd = &cmd;
+  wb.deadline = OS_DEADLINE_MS(5000);
+  TEST_CHECK(test_thread_start(&tb, gfx_fi_submit_worker, &wb));
+  test_sleep_ms(10u);
+
+  TEST_CHECK(test_thread_start(&trel, gfx_delayed_abort_release, &g_mock));
+  host_fault_inject_reset();
+  host_fault_inject_sem_wait_err(-ECANCELED, 2u);
+  os_gfx2d_family_reset();
+  reset_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+
+  TEST_CHECK(test_thread_join(trel));
+  TEST_CHECK(test_thread_join(tb));
+  TEST_CHECK(test_thread_join(ta));
+  TEST_CHECK(reset_hits > 0u);
+  TEST_CHECK(wa.res.code == OS_CANCELLED);
+  TEST_CHECK(wb.res.code == OS_CANCELLED || wb.res.code == OS_NOT_FOUND);
+  TEST_CHECK(g_mock.close_calls == 1u && g_mock.backend.owner == NULL);
+
+  TEST_CHECK(os_surface_free(&dst).code == OS_OK);
+  mock_teardown();
+  return 0;
+}
+
+/* =========================================================================
+ * 11. [T-W2-GFX-2] Atomic Re-Registration OS_BUSY & Pre-Resolve ISR Guard
+ * =========================================================================
+ */
+
+typedef struct gfx_rereg_arg
+{
+  os_gfx2d_backend *alt;
+  uint32_t          iters;
+  uint32_t          busy_count;
+  uint32_t          other_count;
+} gfx_rereg_arg;
+
+static test_thread_ret_t TEST_THREAD_CALL gfx_rereg_worker(void *p)
+{
+  gfx_rereg_arg *a = (gfx_rereg_arg *)p;
+  uint32_t i;
+
+  for (i = 0u; i < a->iters; i++)
+    {
+      os_result r = os_gfx2d_register_device(&g_dev_desc, a->alt);
+      if (r.code == OS_BUSY)
+        {
+          a->busy_count++;
+        }
+      else
+        {
+          a->other_count++;
+        }
+    }
+
+  return TEST_THREAD_RET_ZERO;
+}
+
+static int test_w2_gfx_2_reregister_and_isr_guard(void)
+{
+  static mock_gfx2d_t alt_mock;
+  os_gfx2d h = OS_GFX2D_INVALID;
+  os_gfx2d h_isr = OS_GFX2D_INVALID;
+  os_gfx2d_alias alias = { "unbooted_gfx", false };
+  os_gfx2d_info info;
+  gfx_rereg_arg ra;
+  test_thread_t tr;
+
+  TEST_CHECK(mock_setup_ex(false, ALL_CAPS, 1u, 1u, 65535u, false) == 0);
+
+  memset(&alt_mock, 0, sizeof(alt_mock));
+  spin_lock_init(&alt_mock.lock);
+  alt_mock.backend = g_mock.backend;
+  alt_mock.backend.owner = NULL;
+  alt_mock.backend.info.clock_hz = 123456789u;
+  alt_mock.backend.info.surface_align_bytes = 1u;
+  alt_mock.backend.info.batch_chunk_size = 0u;
+
+  /* ISR check MUST trigger BEFORE os_platform_resolve_* (unbooted -> would be OS_UNAVAILABLE) */
+  g_host_in_isr = true;
+  TEST_CHECK(os_gfx2d_open(&alias, &h_isr).code == OS_INVALID_CONTEXT);
+  TEST_CHECK(h_isr.v == 0u);
+  TEST_CHECK(os_gfx2d_open_path("/dev/typed/gfx0", &h_isr).code == OS_INVALID_CONTEXT);
+  TEST_CHECK(h_isr.v == 0u);
+  TEST_CHECK(os_gfx2d_register_device(&g_dev_desc, &alt_mock.backend).code == OS_INVALID_CONTEXT);
+  g_host_in_isr = false;
+
+  /* Concurrent re-registration while open returns OS_BUSY without mutating hw/info/alt */
+  TEST_CHECK(os_gfx2d_open_device(&g_dev_desc, &h).code == OS_OK);
+  memset(&ra, 0, sizeof(ra));
+  ra.alt = &alt_mock.backend;
+  ra.iters = 64u;
+  TEST_CHECK(test_thread_start(&tr, gfx_rereg_worker, &ra));
+  TEST_CHECK(test_thread_join(tr));
+  TEST_CHECK(ra.busy_count == 64u && ra.other_count == 0u);
+  TEST_CHECK(alt_mock.backend.owner == NULL &&
+             alt_mock.backend.info.batch_chunk_size == 0u);
+  TEST_CHECK(os_gfx2d_get_info(h, &info).code == OS_OK &&
+             info.clock_hz == 240000000u);
+
+  /* Close last session -> idle re-registration succeeds atomically and detaches old_hw */
+  TEST_CHECK(os_gfx2d_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_gfx2d_register_device(&g_dev_desc, &alt_mock.backend).code == OS_OK);
+  TEST_CHECK(g_mock.backend.owner == NULL);
+  TEST_CHECK(alt_mock.backend.owner == &g_dev_storage &&
+             alt_mock.backend.info.batch_chunk_size == CONFIG_OS_GFX2D_BATCH_CHUNK);
+  TEST_CHECK(os_gfx2d_open_device(&g_dev_desc, &h).code == OS_OK);
+  TEST_CHECK(alt_mock.open_calls == 1u);
+  TEST_CHECK(os_gfx2d_get_info(h, &info).code == OS_OK &&
+             info.clock_hz == 123456789u);
+
+  /* Late on_done() from detached old_hw MUST be ignored and leave alt_mock's batch intact */
+  {
+    os_surface dst;
+    os_surface_spec sp = { 8u, 4u, OS_PIXEL_FMT_ARGB8888 };
+    os_gfx2d_cmd cmd;
+    os_gfx2d_state st;
+    submit_worker_arg wa;
+    test_thread_t tw;
+
+    TEST_CHECK(nxsem_init(&alt_mock.started_sem, 0, 0) == 0);
+    alt_mock.async_mode = true;
+    alt_mock.auto_complete_async = false;
+    TEST_CHECK(os_gfx2d_surface_alloc(h, &sp, OS_DMA_ALLOC_FAST, &dst).code == OS_OK);
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.op = OS_GFX2D_OP_FILL;
+    cmd.dst = &dst;
+    cmd.rect = (os_rect){ 0u, 0u, 8u, 4u };
+    cmd.u.fill.color_argb8888 = 0xFF112233u;
+
+    memset(&wa, 0, sizeof(wa));
+    wa.handle = h;
+    wa.cmds = &cmd;
+    wa.count = 1u;
+    wa.deadline = OS_DEADLINE_MS(1000);
+    TEST_CHECK(test_thread_start(&tw, submit_worker_fn, &wa));
+    TEST_CHECK(nxsem_wait_uninterruptible(&alt_mock.started_sem) == 0);
+
+    os_gfx2d_backend_on_done(
+      &g_mock.backend,
+      (os_result){ OS_IO_ERROR, OS_DOMAIN_GFX2D, 0u, OS_GFX2D_ERR_BUS_ERROR });
+    os_gfx2d_backend_on_done(&g_mock.backend, OS_RESULT_OK);
+    TEST_CHECK(os_gfx2d_get_state(h, &st).code == OS_OK &&
+               st.op_count == 0u && st.error_count == 0u);
+
+    alt_mock.hw_active = false;
+    os_gfx2d_backend_on_done(&alt_mock.backend, OS_RESULT_OK);
+    TEST_CHECK(test_thread_join(tw));
+    TEST_CHECK(wa.res.code == OS_OK && wa.completed == 1u);
+    TEST_CHECK(os_gfx2d_get_state(h, &st).code == OS_OK &&
+               st.op_count == 1u && st.error_count == 0u);
+    TEST_CHECK(os_surface_free(&dst).code == OS_OK);
+    (void)nxsem_destroy(&alt_mock.started_sem);
+  }
+
+  /* Detached old_hw can be registered cleanly onto a second independent device */
+  {
+    static os_gfx2d_dev dev2_storage;
+    os_device_desc dev2_desc = g_dev_desc;
+
+    memset(&dev2_storage, 0, sizeof(dev2_storage));
+    dev2_desc.runtime = (uint8_t *)&dev2_storage;
+    TEST_CHECK(os_gfx2d_register_device(&dev2_desc, &g_mock.backend).code == OS_OK);
+    TEST_CHECK(g_mock.backend.owner == &dev2_storage);
+    os_gfx2d_backend_on_done(&g_mock.backend, OS_RESULT_OK);
+  }
+
+  TEST_CHECK(os_gfx2d_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(alt_mock.close_calls == 1u);
+
+  mock_teardown();
+  TEST_CHECK(alt_mock.backend.owner == NULL && g_mock.backend.owner == NULL);
+  return 0;
+}
+
+/* =========================================================================
+ * 12. [T-W2-GFX-3] Shared os_surface_desc_valid() & Atomic 6-Op Batch Gates
+ * =========================================================================
+ */
+
+static int test_w2_gfx_3_surface_desc_and_atomic_batch(void)
+{
+  os_gfx2d gfx = OS_GFX2D_INVALID;
+  os_surface dst;
+  os_surface src;
+  os_surface bad;
+  os_surface_spec sp = { 8u, 8u, OS_PIXEL_FMT_ARGB8888 };
+  os_gfx2d_cmd cmds[3];
+  uint32_t done = 99u;
+  uint8_t *px = NULL;
+  os_result r;
+
+  TEST_CHECK(mock_setup_ex(false, ALL_CAPS, 1u, 1u, 65535u, false) == 0);
+  TEST_CHECK(os_gfx2d_open_device(&g_dev_desc, &gfx).code == OS_OK);
+  TEST_CHECK(os_gfx2d_surface_alloc(gfx, &sp, OS_DMA_ALLOC_FAST, &dst).code == OS_OK);
+  TEST_CHECK(os_gfx2d_surface_alloc(gfx, &sp, OS_DMA_ALLOC_FAST, &src).code == OS_OK);
+
+  /* (a) READ_ONLY without EXTERNAL rejected as both dst and src */
+  bad = dst;
+  bad.flags = OS_SURFACE_READ_ONLY;
+  r = os_gfx2d_fill(gfx, &bad, (os_rect){ 0u, 0u, 4u, 4u }, 0xFF010203u,
+                    OS_DEADLINE_IMMEDIATE);
+  TEST_CHECK(r.code == OS_INVALID_ARGUMENT &&
+             os_gfx2d_result_detail(r) == OS_GFX2D_ERR_INVALID_GEOMETRY);
+  r = os_gfx2d_blit(gfx, &dst, 0u, 0u, &bad, (os_rect){ 0u, 0u, 4u, 4u },
+                    OS_DEADLINE_IMMEDIATE);
+  TEST_CHECK(r.code == OS_INVALID_ARGUMENT &&
+             os_gfx2d_result_detail(r) == OS_GFX2D_ERR_INVALID_GEOMETRY);
+
+  /* (b) base + size_bytes - 1 address wraparound rejected */
+  bad = dst;
+  bad._addr.rw = (uint8_t *)(UINTPTR_MAX - 15u);
+  r = os_gfx2d_fill(gfx, &bad, (os_rect){ 0u, 0u, 4u, 4u }, 0xFF010203u,
+                    OS_DEADLINE_IMMEDIATE);
+  TEST_CHECK(r.code == OS_INVALID_ARGUMENT &&
+             os_gfx2d_result_detail(r) == OS_GFX2D_ERR_INVALID_GEOMETRY);
+
+  /* (c) Non-canonical dirty-band (y0 > y1, y1 > height) rejected */
+  bad = dst;
+  bad._cpu_dirty_y0 = 4u;
+  bad._cpu_dirty_y1 = 2u;
+  r = os_gfx2d_fill(gfx, &bad, (os_rect){ 0u, 0u, 4u, 4u }, 0xFF010203u,
+                    OS_DEADLINE_IMMEDIATE);
+  TEST_CHECK(r.code == OS_INVALID_ARGUMENT &&
+             os_gfx2d_result_detail(r) == OS_GFX2D_ERR_INVALID_GEOMETRY);
+
+  bad = dst;
+  bad._hw_dirty_y0 = 0u;
+  bad._hw_dirty_y1 = 9u;
+  r = os_gfx2d_fill(gfx, &bad, (os_rect){ 0u, 0u, 4u, 4u }, 0xFF010203u,
+                    OS_DEADLINE_IMMEDIATE);
+  TEST_CHECK(r.code == OS_INVALID_ARGUMENT &&
+             os_gfx2d_result_detail(r) == OS_GFX2D_ERR_INVALID_GEOMETRY);
+
+  /* (d) Overlapping C and H bands rejected */
+  bad = src;
+  bad._cpu_dirty_y0 = 0u;
+  bad._cpu_dirty_y1 = 4u;
+  bad._hw_dirty_y0 = 2u;
+  bad._hw_dirty_y1 = 6u;
+  r = os_gfx2d_blit(gfx, &dst, 0u, 0u, &bad, (os_rect){ 0u, 0u, 4u, 4u },
+                    OS_DEADLINE_IMMEDIATE);
+  TEST_CHECK(r.code == OS_INVALID_ARGUMENT &&
+             os_gfx2d_result_detail(r) == OS_GFX2D_ERR_INVALID_GEOMETRY);
+
+  /* (e) High-bit invalid fg_alpha_mode (0x100) must not truncate to uint8_t 0;
+   *     failing command at index 2 keeps Phase 1 strictly atomic (0 starts, C intact).
+   */
+  TEST_CHECK(os_surface_map_cpu(&dst, OS_SURFACE_MAP_WRITE_DISCARD, &px).code == OS_OK);
+  TEST_CHECK(os_surface_unmap_cpu(&dst).code == OS_OK);
+  TEST_CHECK(dst._cpu_dirty_y0 == 0u && dst._cpu_dirty_y1 == 8u);
+
+  memset(cmds, 0, sizeof(cmds));
+  cmds[0].op = OS_GFX2D_OP_FILL;
+  cmds[0].dst = &dst;
+  cmds[0].rect = (os_rect){ 0u, 0u, 4u, 4u };
+  cmds[0].u.fill.color_argb8888 = 0xFF112233u;
+
+  cmds[1].op = OS_GFX2D_OP_BLIT;
+  cmds[1].dst = &dst;
+  cmds[1].rect = (os_rect){ 4u, 0u, 4u, 4u };
+  cmds[1].u.blit.src = &src;
+
+  cmds[2].op = OS_GFX2D_OP_BLEND;
+  cmds[2].dst = &dst;
+  cmds[2].rect = (os_rect){ 0u, 4u, 4u, 4u };
+  cmds[2].u.blend.fg = &src;
+  cmds[2].u.blend.bg = &dst;
+  cmds[2].u.blend.fg_alpha_mode = (os_gfx2d_alpha_mode)0x100u;
+
+  g_mock.start_calls = 0u;
+  r = os_gfx2d_submit_batch(gfx, cmds, 3u, &done, OS_DEADLINE_MS(50));
+  TEST_CHECK(r.code == OS_INVALID_ARGUMENT &&
+             os_gfx2d_result_detail(r) == OS_GFX2D_ERR_CONFIG_ERROR &&
+             done == 0u && g_mock.start_calls == 0u);
+  TEST_CHECK(dst._cpu_dirty_y0 == 0u && dst._cpu_dirty_y1 == 8u &&
+             dst._hw_dirty_y0 == 0u && dst._hw_dirty_y1 == 0u);
+
+  cmds[2].op = OS_GFX2D_OP_BLEND_BG;
+  cmds[2].u.blend_bg.fg = &src;
+  cmds[2].u.blend_bg.fg_alpha_mode = (os_gfx2d_alpha_mode)0x100u;
+  r = os_gfx2d_submit_batch(gfx, cmds, 3u, &done, OS_DEADLINE_MS(50));
+  TEST_CHECK(r.code == OS_INVALID_ARGUMENT &&
+             os_gfx2d_result_detail(r) == OS_GFX2D_ERR_CONFIG_ERROR &&
+             g_mock.start_calls == 0u);
+
+  TEST_CHECK(os_surface_free(&src).code == OS_OK);
+  TEST_CHECK(os_surface_free(&dst).code == OS_OK);
+  TEST_CHECK(os_gfx2d_close(gfx, OS_DEADLINE_MS(50)).code == OS_OK);
+  mock_teardown();
+  return 0;
+}
+
 int main(void)
 {
   TEST_CHECK(test_registration_and_lifecycle() == 0);
@@ -1982,7 +2451,10 @@ int main(void)
   TEST_CHECK(test_timeout_race_and_fault_recovery() == 0);
   TEST_CHECK(test_close_timeout_retry_and_duplicate_busy() == 0);
   TEST_CHECK(test_session_id_wraparound() == 0);
+  TEST_CHECK(test_w2_gfx_1_fifo_gate_and_reset_drain() == 0);
+  TEST_CHECK(test_w2_gfx_2_reregister_and_isr_guard() == 0);
+  TEST_CHECK(test_w2_gfx_3_surface_desc_and_atomic_batch() == 0);
 
-  printf("PASS: test_gfx2d_family (all 12 suites passed)\n");
+  printf("PASS: test_gfx2d_family (all 15 suites passed)\n");
   return 0;
 }

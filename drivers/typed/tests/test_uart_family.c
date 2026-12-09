@@ -14,10 +14,13 @@
 #include <nuttx/typed/types.h>
 #include <nuttx/typed/uart.h>
 
+#include <errno.h>
+#include <host_fault_inject.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define TEST_CHECK(cond) \
@@ -52,9 +55,15 @@ static void sim_uart_clean(uintptr_t addr, size_t len)
     }
 }
 
+static void (*g_sim_invalidate_hook)(uintptr_t addr, size_t len);
+
 static void sim_uart_invalidate(uintptr_t addr, size_t len)
 {
   uintptr_t base = (uintptr_t)g_sim_wb_cpu;
+  if (g_sim_invalidate_hook != NULL)
+    {
+      g_sim_invalidate_hook(addr, len);
+    }
   if (addr >= base && addr + len <= base + SIM_WB_SIZE)
     {
       uintptr_t s = (addr - base) & ~(uintptr_t)(SIM_CACHE_LINE - 1u);
@@ -122,7 +131,10 @@ typedef struct mock_uart_hw
   uint32_t poll_tx_stall_after;
   bool poll_tx_force_io_err;
   bool poll_tx_stalled;
+  bool return_zero_domain_err;
+  uint32_t tx_abort_calls;
   HANDLE poll_enter_event;
+  HANDLE tx_irq_enter_event;
 } mock_uart_hw;
 
 static os_result mock_configure(os_uart_backend *b,
@@ -137,6 +149,10 @@ static os_result mock_configure(os_uart_backend *b,
   if (hw->configure_allow_exit_event != NULL)
     {
       (void)WaitForSingleObject(hw->configure_allow_exit_event, 2000u);
+    }
+  if (hw->return_zero_domain_err)
+    {
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0x42u };
     }
   *actual = *req;
   return OS_RESULT_OK;
@@ -346,6 +362,10 @@ static os_result mock_tx_irq(os_uart_backend *b, const uint8_t *buf, uint32_t le
   uint32_t copy_n = len <= sizeof(hw->tx_capture) ? len : (uint32_t)sizeof(hw->tx_capture);
   memcpy(hw->tx_capture, buf, copy_n);
   hw->tx_len = len;
+  if (hw->tx_irq_enter_event != NULL)
+    {
+      SetEvent(hw->tx_irq_enter_event);
+    }
   if (hw->auto_complete_tx)
     {
       os_uart_backend_tx_done(hw->port);
@@ -409,6 +429,7 @@ static os_result mock_tx_dma(os_uart_backend *b,
 static uint32_t mock_tx_abort(os_uart_backend *b)
 {
   mock_uart_hw *hw = OS_CONTAINER_OF(b, mock_uart_hw, base);
+  hw->tx_abort_calls++;
   return hw->tx_partial_on_stop;
 }
 
@@ -1208,6 +1229,971 @@ static int test_dma_ioc_single_ring_and_split_ops(void)
   return 0;
 }
 
+/* =========================================================================
+ * Wave 4B Regression Tests ([T-W4-UART-1] .. [T-W4-UART-4])
+ * =========================================================================
+ */
+
+typedef struct w4_console_rx_l
+{
+  os_console_rx_listener base;
+  uint32_t               magic;
+  HANDLE                 enter_ev;
+  HANDLE                 release_ev;
+  volatile LONG          calls;
+  volatile LONG          cb_done;
+} w4_console_rx_l;
+
+static void w4_console_on_rx(os_console_rx_listener *self)
+{
+  w4_console_rx_l *l = OS_CONTAINER_OF(self, w4_console_rx_l, base);
+
+  InterlockedIncrement(&l->calls);
+  if (l->enter_ev != NULL)
+    {
+      SetEvent(l->enter_ev);
+    }
+  if (l->release_ev != NULL)
+    {
+      (void)WaitForSingleObject(l->release_ev, 2000u);
+    }
+  if (l->magic == UINT32_C(0xC0501E11))
+    {
+      InterlockedExchange(&l->cb_done, 1);
+    }
+}
+
+typedef struct w4_console_set_arg
+{
+  uint32_t                handle;
+  os_console_rx_listener *listener;
+  bool                    inject_ecanceled;
+  uint32_t                worker_hits;
+  os_result               res;
+} w4_console_set_arg;
+
+static DWORD WINAPI w4_console_set_worker(LPVOID param)
+{
+  w4_console_set_arg *a = (w4_console_set_arg *)param;
+
+  host_fault_inject_reset();
+  if (a->inject_ecanceled)
+    {
+      host_fault_inject_sem_wait_err(-ECANCELED, 3u);
+    }
+  a->res = g_os_uart_console_ops.set_rx_listener(a->handle, a->listener);
+  a->worker_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  return 0u;
+}
+
+static DWORD WINAPI w4_console_close_worker(LPVOID param)
+{
+  uint32_t h = *(uint32_t *)param;
+  (void)g_os_uart_console_ops.close(h, OS_DEADLINE_MS(2000));
+  return 0u;
+}
+
+static DWORD WINAPI w4_family_reset_worker(LPVOID param)
+{
+  (void)param;
+  os_uart_family_reset();
+  return 0u;
+}
+
+static DWORD WINAPI w4_rx_push_byte_worker(LPVOID param)
+{
+  os_uart_port *port = (os_uart_port *)param;
+  const uint8_t b = (uint8_t)'X';
+  os_uart_backend_rx_push(port, &b, 1u, 0u);
+  return 0u;
+}
+
+typedef struct w4_mask0_unreg_arg
+{
+  os_uart           uart;
+  os_uart_listener *listener;
+  os_result         res;
+} w4_mask0_unreg_arg;
+
+static DWORD WINAPI w4_mask0_unreg_worker(LPVOID param)
+{
+  w4_mask0_unreg_arg *a = (w4_mask0_unreg_arg *)param;
+  a->res = os_uart_set_listener(a->uart, a->listener, 0u);
+  return 0u;
+}
+
+/* [T-W4-UART-1]: uart_console_set_rx_listener(NULL) MUST block and drain any
+ * in-flight console_rx_listener->on_rx_ready during both close() and
+ * family_reset() (even under -ECANCELED), plus mask==0 teardown drain and
+ * concurrent set_rx_listener serialization.
+ */
+static int test_w4_uart1_console_listener_drain_and_serialize(void)
+{
+  uint32_t mode;
+
+  for (mode = 0u; mode < 2u; mode++)
+    {
+      os_console_transport_caps caps;
+      w4_console_rx_l *l;
+      w4_console_set_arg uarg;
+      uint32_t h = 0u;
+      HANDLE isr_th;
+      HANDLE td_th;
+      HANDLE unreg_th;
+
+      setup_mock_platform(OS_UART_DELIMITER_CRLF, 20u, false);
+      TEST_CHECK(g_os_uart_console_ops.open_device(&g_devs[0], &h, &caps).code ==
+                 OS_OK);
+      TEST_CHECK(caps.rx_enabled && caps.baudrate == 115200u);
+
+      l = (w4_console_rx_l *)calloc(1u, sizeof(*l));
+      TEST_CHECK(l != NULL);
+      l->base.on_rx_ready = w4_console_on_rx;
+      l->magic = UINT32_C(0xC0501E11);
+      l->enter_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+      l->release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+      TEST_CHECK(l->enter_ev != NULL && l->release_ev != NULL);
+
+      TEST_CHECK(g_os_uart_console_ops.set_rx_listener(h, &l->base).code ==
+                 OS_OK);
+
+      isr_th = CreateThread(NULL, 0u, w4_rx_push_byte_worker, g_hw_raw.port,
+                            0u, NULL);
+      TEST_CHECK(isr_th != NULL);
+      TEST_CHECK(WaitForSingleObject(l->enter_ev, 1000u) == WAIT_OBJECT_0);
+
+      td_th = CreateThread(NULL, 0u,
+                           mode == 0u ? w4_console_close_worker
+                                      : w4_family_reset_worker,
+                           &h, 0u, NULL);
+      TEST_CHECK(td_th != NULL);
+      Sleep(10);
+
+      memset(&uarg, 0, sizeof(uarg));
+      uarg.handle = h;
+      uarg.listener = NULL;
+      uarg.inject_ecanceled = true;
+      unreg_th = CreateThread(NULL, 0u, w4_console_set_worker, &uarg, 0u, NULL);
+      TEST_CHECK(unreg_th != NULL);
+
+      /* Must remain blocked until the in-flight console callback exits! */
+      TEST_CHECK(WaitForSingleObject(unreg_th, 25u) == WAIT_TIMEOUT);
+      TEST_CHECK(InterlockedCompareExchange(&l->cb_done, 0, 0) == 0);
+
+      SetEvent(l->release_ev);
+      TEST_CHECK(WaitForSingleObject(unreg_th, 2000u) == WAIT_OBJECT_0);
+      TEST_CHECK(InterlockedCompareExchange(&l->cb_done, 0, 0) == 1);
+      TEST_CHECK(uarg.worker_hits > 0u);
+      TEST_CHECK(uarg.res.code ==
+                 (mode == 0u ? OS_CANCELLED : OS_UNAVAILABLE));
+
+      /* Poison and free immediately: ASan catches any stray callback UAF. */
+      l->magic = UINT32_C(0xDEADDEAD);
+      CloseHandle(l->enter_ev);
+      CloseHandle(l->release_ev);
+      free(l);
+
+      TEST_CHECK(WaitForSingleObject(td_th, 2000u) == WAIT_OBJECT_0);
+      TEST_CHECK(WaitForSingleObject(isr_th, 2000u) == WAIT_OBJECT_0);
+      CloseHandle(unreg_th);
+      CloseHandle(td_th);
+      CloseHandle(isr_th);
+    }
+
+  /* os_uart_set_listener(u, &cb, 0u) must also drain during close teardown. */
+  {
+    os_uart u = OS_UART_INVALID;
+    test_listener_ctx *lctx;
+    close_thread_arg carg;
+    w4_mask0_unreg_arg marg;
+    HANDLE isr_th;
+    HANDLE close_th;
+    HANDLE unreg_th;
+
+    setup_mock_platform(OS_UART_DELIMITER_CRLF, 20u, false);
+    TEST_CHECK(os_uart_open_device(&g_devs[0], &u).code == OS_OK);
+
+    lctx = (test_listener_ctx *)calloc(1u, sizeof(*lctx));
+    TEST_CHECK(lctx != NULL);
+    lctx->base.on_event = on_test_uart_event;
+    lctx->enter_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    lctx->allow_exit_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    TEST_CHECK(os_uart_set_listener(u, &lctx->base, OS_UART_EV_ERROR).code ==
+               OS_OK);
+
+    isr_th = CreateThread(NULL, 0u, isr_drop_thread_fn, g_hw_raw.port, 0u, NULL);
+    TEST_CHECK(isr_th != NULL);
+    TEST_CHECK(WaitForSingleObject(lctx->enter_event, 1000u) == WAIT_OBJECT_0);
+
+    carg.uart = u;
+    carg.res = (os_result){ OS_PENDING, 0u, 0u, 0u };
+    close_th = CreateThread(NULL, 0u, close_thread_fn, &carg, 0u, NULL);
+    TEST_CHECK(close_th != NULL);
+    Sleep(10);
+
+    marg.uart = u;
+    marg.listener = &lctx->base;
+    unreg_th = CreateThread(NULL, 0u, w4_mask0_unreg_worker, &marg, 0u, NULL);
+    TEST_CHECK(unreg_th != NULL);
+    TEST_CHECK(WaitForSingleObject(unreg_th, 25u) == WAIT_TIMEOUT);
+
+    SetEvent(lctx->allow_exit_event);
+    TEST_CHECK(WaitForSingleObject(unreg_th, 2000u) == WAIT_OBJECT_0);
+    TEST_CHECK(marg.res.code == OS_CANCELLED);
+    CloseHandle(lctx->enter_event);
+    CloseHandle(lctx->allow_exit_event);
+    free(lctx);
+
+    TEST_CHECK(WaitForSingleObject(close_th, 2000u) == WAIT_OBJECT_0);
+    TEST_CHECK(WaitForSingleObject(isr_th, 2000u) == WAIT_OBJECT_0);
+    TEST_CHECK(carg.res.code == OS_OK);
+    CloseHandle(unreg_th);
+    CloseHandle(close_th);
+    CloseHandle(isr_th);
+  }
+
+  /* Concurrent uart_console_set_rx_listener(A -> B vs NULL) serialization. */
+  {
+    os_console_transport_caps caps;
+    w4_console_rx_l *la;
+    w4_console_rx_l *lb;
+    w4_console_set_arg arg_b;
+    w4_console_set_arg arg_null;
+    uint32_t h = 0u;
+    const uint8_t b = (uint8_t)'Z';
+    HANDLE isr_th;
+    HANDLE th_b;
+    HANDLE th_n;
+
+    setup_mock_platform(OS_UART_DELIMITER_CRLF, 20u, false);
+    TEST_CHECK(g_os_uart_console_ops.open_device(&g_devs[0], &h, &caps).code ==
+               OS_OK);
+
+    la = (w4_console_rx_l *)calloc(1u, sizeof(*la));
+    lb = (w4_console_rx_l *)calloc(1u, sizeof(*lb));
+    TEST_CHECK(la != NULL && lb != NULL);
+    la->base.on_rx_ready = w4_console_on_rx;
+    la->magic = UINT32_C(0xC0501E11);
+    la->enter_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    la->release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    lb->base.on_rx_ready = w4_console_on_rx;
+    lb->magic = UINT32_C(0xC0501E11);
+
+    TEST_CHECK(g_os_uart_console_ops.set_rx_listener(h, &la->base).code ==
+               OS_OK);
+    isr_th = CreateThread(NULL, 0u, w4_rx_push_byte_worker, g_hw_raw.port,
+                          0u, NULL);
+    TEST_CHECK(isr_th != NULL);
+    TEST_CHECK(WaitForSingleObject(la->enter_ev, 1000u) == WAIT_OBJECT_0);
+
+    memset(&arg_b, 0, sizeof(arg_b));
+    arg_b.handle = h;
+    arg_b.listener = &lb->base;
+    memset(&arg_null, 0, sizeof(arg_null));
+    arg_null.handle = h;
+    arg_null.listener = NULL;
+
+    th_b = CreateThread(NULL, 0u, w4_console_set_worker, &arg_b, 0u, NULL);
+    th_n = CreateThread(NULL, 0u, w4_console_set_worker, &arg_null, 0u, NULL);
+    TEST_CHECK(th_b != NULL && th_n != NULL);
+    TEST_CHECK(WaitForSingleObject(th_b, 20u) == WAIT_TIMEOUT);
+    TEST_CHECK(WaitForSingleObject(th_n, 20u) == WAIT_TIMEOUT);
+
+    SetEvent(la->release_ev);
+    TEST_CHECK(WaitForSingleObject(th_b, 2000u) == WAIT_OBJECT_0);
+    TEST_CHECK(WaitForSingleObject(th_n, 2000u) == WAIT_OBJECT_0);
+    TEST_CHECK(WaitForSingleObject(isr_th, 2000u) == WAIT_OBJECT_0);
+    TEST_CHECK(arg_b.res.code == OS_OK && arg_null.res.code == OS_OK);
+    TEST_CHECK(InterlockedCompareExchange(&la->cb_done, 0, 0) == 1);
+
+    la->magic = UINT32_C(0xDEADDEAD);
+    CloseHandle(la->enter_ev);
+    CloseHandle(la->release_ev);
+    free(la);
+
+    /* Safe whether B or NULL won last; LA must never be touched again. */
+    os_uart_backend_rx_push(g_hw_raw.port, &b, 1u, 0u);
+    TEST_CHECK(g_os_uart_console_ops.set_rx_listener(h, NULL).code == OS_OK);
+    free(lb);
+    TEST_CHECK(g_os_uart_console_ops.close(h, OS_DEADLINE_MS(500)).code ==
+               OS_OK);
+    CloseHandle(th_b);
+    CloseHandle(th_n);
+    CloseHandle(isr_th);
+
+    /* Poll RX port: non-NULL console listener -> OS_UNSUPPORTED, NULL -> OK. */
+    g_fcfg_raw.rx_ring = NULL;
+    g_fcfg_raw.rx_ring_bytes = 0u;
+    g_fcfg_raw.dma.rx_mode = OS_TRANSPORT_POLL;
+    TEST_CHECK(os_uart_backend_register(&g_devs[0], &g_hw_raw.base) != NULL);
+    TEST_CHECK(g_os_uart_console_ops.open_device(&g_devs[0], &h, &caps).code ==
+               OS_OK);
+    {
+      w4_console_rx_l dummy;
+      memset(&dummy, 0, sizeof(dummy));
+      dummy.base.on_rx_ready = w4_console_on_rx;
+      TEST_CHECK(g_os_uart_console_ops.set_rx_listener(h, &dummy.base).code ==
+                 OS_UNSUPPORTED);
+      TEST_CHECK(g_os_uart_console_ops.set_rx_listener(h, NULL).code == OS_OK);
+    }
+    TEST_CHECK(g_os_uart_console_ops.close(h, OS_DEADLINE_MS(500)).code ==
+               OS_OK);
+  }
+
+  return 0;
+}
+
+static HANDLE g_w4_scan_enter_ev;
+static HANDLE g_w4_scan_release_ev;
+static volatile LONG g_w4_scan_armed;
+
+static void w4_delim_scan_invalidate_hook(uintptr_t addr, size_t len)
+{
+  (void)addr;
+  (void)len;
+  if (InterlockedCompareExchange(&g_w4_scan_armed, 0, 1) == 1)
+    {
+      SetEvent(g_w4_scan_enter_ev);
+      (void)WaitForSingleObject(g_w4_scan_release_ev, 2000u);
+    }
+}
+
+static DWORD WINAPI w4_delim_rx_event_worker(LPVOID param)
+{
+  os_uart_port *port = (os_uart_port *)param;
+  os_uart_backend_rx_event(port, OS_UART_RX_ERROR);
+  return 0u;
+}
+
+/* [T-W4-UART-2]: Delimited RX notify paused mid-delivery across unlocked cache
+ * invalidate pins the session via active_ops + generation; close -> fast reopen
+ * never leaks old session data/overflow/flags, and active-session reregister
+ * is atomically rejected.
+ */
+static int test_w4_uart2_cross_session_rx_isolation(void)
+{
+  os_memory_window win;
+  os_memory_topology topo;
+  os_uart h1 = OS_UART_INVALID;
+  os_uart h2 = OS_UART_INVALID;
+  test_listener_ctx l1;
+  test_listener_ctx l2;
+  close_thread_arg carg;
+  os_uart_state st;
+  os_uart_rx_info info;
+  uint8_t buf[32];
+  HANDLE isr_th;
+  HANDLE close_th;
+
+  memset(&win, 0, sizeof(win));
+  win.name = "AXI_SRAM";
+  win.cpu_base = (uintptr_t)g_sim_wb_cpu;
+  win.dma_base = (uintptr_t)g_sim_wb_cpu + (uintptr_t)0x10000000u;
+  win.size = SIM_WB_SIZE;
+  win.master_mask = UINT64_C(1) << SIM_MASTER_DMA1;
+  win.access = OS_MEMORY_ACCESS_RW;
+  win.cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+  win.cache_line_bytes = SIM_CACHE_LINE;
+
+  memset(&topo, 0, sizeof(topo));
+  topo.windows = &win;
+  topo.window_count = 1u;
+  topo.cache_ops = &g_sim_uart_cache_ops;
+
+  os_dma_reset();
+  TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+  setup_mock_platform(OS_UART_DELIMITER_CRLF, 20u, true);
+
+  TEST_CHECK(os_uart_open_device(&g_devs[1], &h1).code == OS_OK);
+
+  /* Active-session re-registration must be rejected without mutating config. */
+  {
+    os_uart_family_config_t saved = g_fcfg_delim;
+    g_fcfg_delim.initial_line.baudrate = 9600u;
+    TEST_CHECK(os_uart_backend_register(&g_devs[1], &g_hw_delim.base) == NULL);
+    g_fcfg_delim = saved;
+    {
+      os_uart_info uinfo;
+      TEST_CHECK(os_uart_get_info(h1, &uinfo).code == OS_OK);
+      TEST_CHECK(uinfo.initial_line.baudrate == 115200u);
+    }
+  }
+
+  memset(&l1, 0, sizeof(l1));
+  l1.base.on_event = on_test_uart_event;
+  TEST_CHECK(os_uart_set_listener(h1, &l1.base,
+                                  OS_UART_EV_RX_READY | OS_UART_EV_ERROR).code ==
+             OS_OK);
+
+  /* Stage "OLD\r\n" in DMA bus RAM and arm hook to stall unlocked scan. */
+  {
+    uint8_t *phys = resolve_sim_bus_ptr(g_hw_delim.dma_ring_bus);
+    memcpy(phys, "OLD\r\n", 5u);
+    g_hw_delim.write_idx = 5u;
+  }
+
+  g_w4_scan_enter_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  g_w4_scan_release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  InterlockedExchange(&g_w4_scan_armed, 1);
+  g_sim_invalidate_hook = w4_delim_scan_invalidate_hook;
+
+  isr_th = CreateThread(NULL, 0u, w4_delim_rx_event_worker, g_hw_delim.port,
+                        0u, NULL);
+  TEST_CHECK(isr_th != NULL);
+  TEST_CHECK(WaitForSingleObject(g_w4_scan_enter_ev, 1000u) == WAIT_OBJECT_0);
+
+  carg.uart = h1;
+  carg.res = (os_result){ OS_PENDING, 0u, 0u, 0u };
+  close_th = CreateThread(NULL, 0u, close_thread_fn, &carg, 0u, NULL);
+  TEST_CHECK(close_th != NULL);
+
+  /* close() MUST wait for pinned delimited RX notify scan to complete. */
+  TEST_CHECK(WaitForSingleObject(close_th, 25u) == WAIT_TIMEOUT);
+
+  SetEvent(g_w4_scan_release_ev);
+  TEST_CHECK(WaitForSingleObject(close_th, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(isr_th, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(carg.res.code == OS_OK);
+  TEST_CHECK(l1.rx_ready_count == 0 && l1.error_count == 0);
+
+  g_sim_invalidate_hook = NULL;
+  CloseHandle(close_th);
+  CloseHandle(isr_th);
+  CloseHandle(g_w4_scan_enter_ev);
+  CloseHandle(g_w4_scan_release_ev);
+  g_w4_scan_enter_ev = NULL;
+  g_w4_scan_release_ev = NULL;
+
+  /* Immediate reopen: zero stale data, zero error/drop flags leaked. */
+  TEST_CHECK(os_uart_open_device(&g_devs[1], &h2).code == OS_OK);
+  TEST_CHECK(h2.v != h1.v);
+  memset(&l2, 0, sizeof(l2));
+  l2.base.on_event = on_test_uart_event;
+  TEST_CHECK(os_uart_set_listener(h2, &l2.base,
+                                  OS_UART_EV_RX_READY | OS_UART_EV_ERROR).code ==
+             OS_OK);
+  TEST_CHECK(os_uart_get_state(h2, &st).code == OS_OK);
+  TEST_CHECK(st.rx_unread_bytes == 0u && st.error_count == 0u &&
+             st.dropped_bytes == 0u);
+  TEST_CHECK(os_uart_read(h2, buf, sizeof(buf), OS_DEADLINE_IMMEDIATE,
+                          &info).code == OS_TIMEOUT);
+
+  mock_push_dma_bytes(&g_hw_delim, (const uint8_t *)"NEW\r\n", 5u, 0u);
+  TEST_CHECK(l2.rx_ready_count == 1 && l2.error_count == 0);
+  TEST_CHECK(os_uart_read(h2, buf, sizeof(buf), OS_DEADLINE_IMMEDIATE,
+                          &info).code == OS_OK);
+  TEST_CHECK(info.bytes_read == 5u && info.flags == OS_UART_RX_PACKET &&
+             info.dropped_bytes == 0u && memcmp(buf, "NEW\r\n", 5u) == 0);
+
+  TEST_CHECK(os_uart_close(h2, OS_DEADLINE_MS(500)).code == OS_OK);
+  os_dma_reset();
+  return 0;
+}
+
+static void w4_feed_rx(mock_uart_hw *hw,
+                       bool poll_mode,
+                       const uint8_t *data,
+                       uint32_t len)
+{
+  if (poll_mode)
+    {
+      memcpy(hw->poll_rx_fifo + hw->poll_rx_tail, data, len);
+      hw->poll_rx_tail += len;
+    }
+  else
+    {
+      os_uart_backend_rx_push(hw->port, data, len, 0u);
+    }
+}
+
+static int w4_run_delim_matrix_mode(bool poll_mode)
+{
+  os_uart u = OS_UART_INVALID;
+  os_uart_rx_info info;
+  uint8_t buf[32];
+
+  /* Scenario 1: CR delimiter (normal, empty "\r", overlong + valid) */
+  setup_mock_platform(OS_UART_DELIMITER_CR, 8u, false);
+  if (poll_mode)
+    {
+      g_fcfg_delim.rx_ring = NULL;
+      g_fcfg_delim.rx_ring_bytes = 0u;
+      g_fcfg_delim.dma.rx_mode = OS_TRANSPORT_POLL;
+      TEST_CHECK(os_uart_backend_register(&g_devs[1], &g_hw_delim.base) != NULL);
+    }
+  TEST_CHECK(os_uart_open_device(&g_devs[1], &u).code == OS_OK);
+  w4_feed_rx(&g_hw_delim, poll_mode, (const uint8_t *)"HI\r\r012345678\rOK\r", 17u);
+  TEST_CHECK(os_uart_read(u, buf, sizeof(buf), OS_DEADLINE_IMMEDIATE, &info).code == OS_OK);
+  TEST_CHECK(info.bytes_read == 3u && memcmp(buf, "HI\r", 3u) == 0 &&
+             info.flags == OS_UART_RX_PACKET);
+  TEST_CHECK(os_uart_read(u, buf, sizeof(buf), OS_DEADLINE_IMMEDIATE, &info).code == OS_OK);
+  TEST_CHECK(info.bytes_read == 1u && buf[0] == '\r' &&
+             info.flags == OS_UART_RX_PACKET);
+  TEST_CHECK(os_uart_read(u, buf, sizeof(buf), OS_DEADLINE_IMMEDIATE, &info).code == OS_OK);
+  TEST_CHECK(info.bytes_read == 3u && memcmp(buf, "OK\r", 3u) == 0 &&
+             info.dropped_bytes == 10u &&
+             info.flags == (OS_UART_RX_PACKET | OS_UART_RX_DROPPED));
+  TEST_CHECK(os_uart_close(u, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* Scenario 2: LF delimiter (normal, consecutive "\n", overlong drop-only) */
+  setup_mock_platform(OS_UART_DELIMITER_LF, 6u, false);
+  if (poll_mode)
+    {
+      g_fcfg_delim.rx_ring = NULL;
+      g_fcfg_delim.rx_ring_bytes = 0u;
+      g_fcfg_delim.dma.rx_mode = OS_TRANSPORT_POLL;
+      TEST_CHECK(os_uart_backend_register(&g_devs[1], &g_hw_delim.base) != NULL);
+    }
+  TEST_CHECK(os_uart_open_device(&g_devs[1], &u).code == OS_OK);
+  w4_feed_rx(&g_hw_delim, poll_mode, (const uint8_t *)"AB\n\n", 4u);
+  TEST_CHECK(os_uart_read(u, buf, sizeof(buf), OS_DEADLINE_IMMEDIATE, &info).code == OS_OK);
+  TEST_CHECK(info.bytes_read == 3u && memcmp(buf, "AB\n", 3u) == 0);
+  TEST_CHECK(os_uart_read(u, buf, sizeof(buf), OS_DEADLINE_IMMEDIATE, &info).code == OS_OK);
+  TEST_CHECK(info.bytes_read == 1u && buf[0] == '\n');
+  g_hw_delim.poll_rx_head = 0u;
+  g_hw_delim.poll_rx_tail = 0u;
+  w4_feed_rx(&g_hw_delim, poll_mode, (const uint8_t *)"1234567\n", 8u);
+  TEST_CHECK(os_uart_read(u, buf, sizeof(buf), OS_DEADLINE_IMMEDIATE, &info).code == OS_OK);
+  TEST_CHECK(info.bytes_read == 0u && info.dropped_bytes == 8u &&
+             (info.flags & OS_UART_RX_DROPPED) != 0u);
+  TEST_CHECK(os_uart_close(u, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* Scenarios 3, 4, 5, 6: CRLF (\r\r\n, lone \rX, split discard \r|\n,
+   * exact max_pkt+1 boundary, 7-bit masked delimiter, and ring wrap-around).
+   */
+  setup_mock_platform(OS_UART_DELIMITER_CRLF, 8u, false);
+  if (poll_mode)
+    {
+      g_fcfg_delim.rx_ring = NULL;
+      g_fcfg_delim.rx_ring_bytes = 0u;
+      g_fcfg_delim.dma.rx_mode = OS_TRANSPORT_POLL;
+      TEST_CHECK(os_uart_backend_register(&g_devs[1], &g_hw_delim.base) != NULL);
+    }
+  TEST_CHECK(os_uart_open_device(&g_devs[1], &u).code == OS_OK);
+
+  /* (3) \r\r\n and lone \rX\r\n */
+  w4_feed_rx(&g_hw_delim, poll_mode, (const uint8_t *)"A\r\r\nB\rX\r\n", 9u);
+  TEST_CHECK(os_uart_read(u, buf, sizeof(buf), OS_DEADLINE_IMMEDIATE, &info).code == OS_OK);
+  TEST_CHECK(info.bytes_read == 4u && memcmp(buf, "A\r\r\n", 4u) == 0);
+  TEST_CHECK(os_uart_read(u, buf, sizeof(buf), OS_DEADLINE_IMMEDIATE, &info).code == OS_OK);
+  TEST_CHECK(info.bytes_read == 5u && memcmp(buf, "B\rX\r\n", 5u) == 0);
+
+  /* (4) Overlong CRLF discard ending with '\r' followed by '\n' in next read */
+  g_hw_delim.poll_rx_head = 0u;
+  g_hw_delim.poll_rx_tail = 0u;
+  w4_feed_rx(&g_hw_delim, poll_mode, (const uint8_t *)"0123456789\r", 11u);
+  TEST_CHECK(os_uart_read(u, buf, sizeof(buf), OS_DEADLINE_IMMEDIATE, &info).code == OS_TIMEOUT);
+  w4_feed_rx(&g_hw_delim, poll_mode, (const uint8_t *)"\nOK\r\n", 5u);
+  TEST_CHECK(os_uart_read(u, buf, sizeof(buf), OS_DEADLINE_IMMEDIATE, &info).code == OS_OK);
+  TEST_CHECK(info.bytes_read == 4u && memcmp(buf, "OK\r\n", 4u) == 0 &&
+             info.dropped_bytes == 12u &&
+             info.flags == (OS_UART_RX_PACKET | OS_UART_RX_DROPPED));
+
+  /* (5) Exact boundary overlong (9B > 8B with CRLF at indices 7, 8) */
+  g_hw_delim.poll_rx_head = 0u;
+  g_hw_delim.poll_rx_tail = 0u;
+  w4_feed_rx(&g_hw_delim, poll_mode, (const uint8_t *)"0123456\r\n", 9u);
+  TEST_CHECK(os_uart_read(u, buf, sizeof(buf), OS_DEADLINE_IMMEDIATE, &info).code == OS_OK);
+  TEST_CHECK(info.bytes_read == 0u && info.dropped_bytes == 9u &&
+             (info.flags & OS_UART_RX_DROPPED) != 0u);
+
+  /* (6) 7-bit masked delimiter (+ ring wrap \r at index 63, \n at index 0) */
+  {
+    os_uart_line line7 = { 115200u, 7u, OS_UART_PARITY_EVEN, 2u };
+    const uint8_t pkt7[4] = { (uint8_t)('G' | 0x80u), 'O',
+                              (uint8_t)('\r' | 0x80u), (uint8_t)('\n' | 0x80u) };
+    TEST_CHECK(os_uart_configure(u, &line7).code == OS_OK);
+    if (!poll_mode)
+      {
+        uint32_t k;
+        /* Advance 64B ring write/read index to 61 so "GO\r\n" splits \r@63, \n@0 */
+        for (k = 0u; k < 15u; k++)
+          {
+            w4_feed_rx(&g_hw_delim, false, (const uint8_t *)"AA\r\n", 4u);
+            TEST_CHECK(os_uart_read(u, buf, sizeof(buf),
+                                    OS_DEADLINE_IMMEDIATE, &info).code == OS_OK);
+          }
+        w4_feed_rx(&g_hw_delim, false, (const uint8_t *)"\r\n", 2u);
+        TEST_CHECK(os_uart_read(u, buf, sizeof(buf),
+                                OS_DEADLINE_IMMEDIATE, &info).code == OS_OK);
+        /* Now read_idx == 62; push "X\r\n" -> 'X'@62, '\r'@63, '\n'@0 */
+        {
+          const uint8_t wrap7[3] = { (uint8_t)('X' | 0x80u),
+                                     (uint8_t)('\r' | 0x80u),
+                                     (uint8_t)('\n' | 0x80u) };
+          w4_feed_rx(&g_hw_delim, false, wrap7, 3u);
+          TEST_CHECK(os_uart_read(u, buf, sizeof(buf),
+                                  OS_DEADLINE_IMMEDIATE, &info).code == OS_OK);
+          TEST_CHECK(info.bytes_read == 3u && memcmp(buf, "X\r\n", 3u) == 0);
+        }
+      }
+    g_hw_delim.poll_rx_head = 0u;
+    g_hw_delim.poll_rx_tail = 0u;
+    w4_feed_rx(&g_hw_delim, poll_mode, pkt7, 4u);
+    TEST_CHECK(os_uart_read(u, buf, sizeof(buf), OS_DEADLINE_IMMEDIATE, &info).code == OS_OK);
+    TEST_CHECK(info.bytes_read == 4u && memcmp(buf, "GO\r\n", 4u) == 0 &&
+               info.flags == OS_UART_RX_PACKET);
+  }
+
+  TEST_CHECK(os_uart_close(u, OS_DEADLINE_MS(500)).code == OS_OK);
+  return 0;
+}
+
+/* [T-W4-UART-3]: poll/irq os_uart_send validates os_dma_check_cpu_access,
+ * os_uart_read rejects RO windows, bad thread context clears *out, backend
+ * domain-0 errors normalize to OS_DOMAIN_UART, and all 6 delimiter scenarios
+ * match across IRQ ring and Poll RX.
+ */
+static int test_w4_uart3_cpu_access_and_delim_matrix(void)
+{
+  static _Alignas(32) uint8_t wo_buf[64];
+  os_memory_window wins[2];
+  os_memory_topology topo;
+  uint32_t sent = 99u;
+  os_uart_rx_info info;
+  os_uart u = OS_UART_INVALID;
+  uint32_t mode;
+
+  memset(wins, 0, sizeof(wins));
+  wins[0].name = "WRITE_ONLY";
+  wins[0].cpu_base = (uintptr_t)wo_buf;
+  wins[0].dma_base = (uintptr_t)wo_buf;
+  wins[0].size = sizeof(wo_buf);
+  wins[0].access = OS_MEMORY_ACCESS_WRITE;
+  wins[1].name = "FLASH_RO";
+  wins[1].cpu_base = (uintptr_t)g_sim_flash_ro;
+  wins[1].dma_base = (uintptr_t)g_sim_flash_ro;
+  wins[1].size = sizeof(g_sim_flash_ro);
+  wins[1].access = OS_MEMORY_ACCESS_READ;
+
+  memset(&topo, 0, sizeof(topo));
+  topo.windows = wins;
+  topo.window_count = 2u;
+
+  os_dma_reset();
+  TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+
+  for (mode = 0u; mode < 2u; mode++)
+    {
+      setup_mock_platform(OS_UART_DELIMITER_CRLF, 20u, false);
+      if (mode == 0u)
+        {
+          g_fcfg_raw.rx_ring = NULL;
+          g_fcfg_raw.rx_ring_bytes = 0u;
+          g_fcfg_raw.dma.tx_mode = OS_TRANSPORT_POLL;
+          g_fcfg_raw.dma.rx_mode = OS_TRANSPORT_POLL;
+          TEST_CHECK(os_uart_backend_register(&g_devs[0], &g_hw_raw.base) != NULL);
+        }
+      TEST_CHECK(os_uart_open_device(&g_devs[0], &u).code == OS_OK);
+
+      /* TX poll/irq rejects write-only window; allows RO Flash window. */
+      TEST_CHECK(os_uart_send(u, wo_buf, 8u, OS_DEADLINE_MS(100), &sent).code ==
+                 OS_PERMISSION_DENIED);
+      TEST_CHECK(sent == 0u);
+      TEST_CHECK(os_uart_send(u, g_sim_flash_ro, 4u, OS_DEADLINE_MS(100),
+                              &sent).code == OS_OK);
+      TEST_CHECK(sent == 4u);
+
+      /* RX poll/irq rejects read-only Flash window. */
+      TEST_CHECK(os_uart_read(u, g_sim_flash_ro, 4u, OS_DEADLINE_IMMEDIATE,
+                              &info).code == OS_PERMISSION_DENIED);
+
+      /* Domain normalization for backend domain-0 error code. */
+      {
+        os_uart_line line = { 57600u, 8u, OS_UART_PARITY_NONE, 2u };
+        os_result nres;
+        g_hw_raw.return_zero_domain_err = true;
+        nres = os_uart_configure(u, &line);
+        g_hw_raw.return_zero_domain_err = false;
+        TEST_CHECK(nres.code == OS_IO_ERROR && nres.domain == OS_DOMAIN_UART &&
+                   nres.detail == 0x42u);
+      }
+
+      /* Bad thread context (ISR) clears *out and returns OS_INVALID_CONTEXT. */
+      {
+        os_uart bad_out = { 0x12345678u };
+        g_host_in_isr = true;
+        TEST_CHECK(os_uart_open_device(&g_devs[0], &bad_out).code ==
+                   OS_INVALID_CONTEXT);
+        TEST_CHECK(bad_out.v == 0u);
+        sent = 77u;
+        TEST_CHECK(os_uart_send(u, g_sim_flash_ro, 4u, OS_DEADLINE_IMMEDIATE,
+                                &sent).code == OS_INVALID_CONTEXT);
+        TEST_CHECK(sent == 0u);
+        TEST_CHECK(os_uart_close(u, OS_DEADLINE_IMMEDIATE).code ==
+                   OS_INVALID_CONTEXT);
+        g_host_in_isr = false;
+      }
+
+      TEST_CHECK(os_uart_close(u, OS_DEADLINE_MS(500)).code == OS_OK);
+    }
+
+  os_dma_reset();
+  TEST_CHECK(w4_run_delim_matrix_mode(false) == 0);
+  TEST_CHECK(w4_run_delim_matrix_mode(true) == 0);
+  return 0;
+}
+
+typedef enum w4_fault_op
+{
+  W4_FOP_READ = 0,
+  W4_FOP_SEND = 1,
+  W4_FOP_DRAIN = 2
+} w4_fault_op;
+
+typedef struct w4_fault_arg
+{
+  os_uart     uart;
+  w4_fault_op op;
+  int         sem_init_err;
+  int         sem_wait_err;
+  uint32_t    sent;
+  uint32_t    worker_init_hits;
+  uint32_t    worker_wait_hits;
+  os_result   res;
+} w4_fault_arg;
+
+static DWORD WINAPI w4_fault_worker(LPVOID param)
+{
+  w4_fault_arg *a = (w4_fault_arg *)param;
+  uint8_t rx_buf[16];
+  const uint8_t tx_buf[8] = { '1', '2', '3', '4', '5', '6', '7', '8' };
+  os_uart_rx_info info;
+
+  host_fault_inject_reset();
+  if (a->sem_init_err != 0)
+    {
+      host_fault_inject_sem_init_err(a->sem_init_err, 1u);
+    }
+  if (a->sem_wait_err != 0)
+    {
+      host_fault_inject_sem_wait_err(a->sem_wait_err, 1u);
+    }
+
+  if (a->op == W4_FOP_READ)
+    {
+      a->res = os_uart_read(a->uart, rx_buf, sizeof(rx_buf),
+                            OS_DEADLINE_MS(500), &info);
+    }
+  else if (a->op == W4_FOP_SEND)
+    {
+      a->res = os_uart_send(a->uart, tx_buf, sizeof(tx_buf),
+                            OS_DEADLINE_MS(500), &a->sent);
+    }
+  else
+    {
+      a->res = os_uart_drain(a->uart, OS_DEADLINE_MS(500));
+    }
+
+  a->worker_init_hits = host_fault_inject_sem_init_hits();
+  a->worker_wait_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  return 0u;
+}
+
+/* [T-W4-UART-4]: RX waiter, TX step waiter, and TX FIFO gate/drain waiter TLS
+ * fault injection (-ENOMEM / -ECANCELED) with worker_hits > 0 and zero leaks.
+ */
+static int test_w4_uart4_waiter_fault_inject(void)
+{
+  os_uart u = OS_UART_INVALID;
+  w4_fault_arg w;
+  w4_fault_arg holder;
+  os_uart_rx_info info;
+  uint8_t buf[16];
+  HANDLE th;
+  HANDLE hold_th;
+
+  setup_mock_platform(OS_UART_DELIMITER_CRLF, 20u, false);
+  TEST_CHECK(os_uart_open_device(&g_devs[0], &u).code == OS_OK);
+
+  /* (1) RX waiter: -ENOMEM & -ECANCELED */
+  memset(&w, 0, sizeof(w));
+  w.uart = u;
+  w.op = W4_FOP_READ;
+  w.sem_init_err = -ENOMEM;
+  th = CreateThread(NULL, 0u, w4_fault_worker, &w, 0u, NULL);
+  TEST_CHECK(th != NULL);
+  TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th);
+  TEST_CHECK(w.worker_init_hits > 0u && w.res.code == OS_NO_MEMORY);
+
+  memset(&w, 0, sizeof(w));
+  w.uart = u;
+  w.op = W4_FOP_READ;
+  w.sem_wait_err = -ECANCELED;
+  th = CreateThread(NULL, 0u, w4_fault_worker, &w, 0u, NULL);
+  TEST_CHECK(th != NULL);
+  TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th);
+  TEST_CHECK(w.worker_wait_hits > 0u && w.res.code == OS_IO_ERROR);
+
+  /* Verify reader_busy was released cleanly after both faults. */
+  os_uart_backend_rx_push(g_hw_raw.port, (const uint8_t *)"OK", 2u, 0u);
+  TEST_CHECK(os_uart_read(u, buf, sizeof(buf), OS_DEADLINE_IMMEDIATE,
+                          &info).code == OS_OK);
+  TEST_CHECK(info.bytes_read == 2u && memcmp(buf, "OK", 2u) == 0);
+
+  /* (2) TX step waiter: -ENOMEM & -ECANCELED (verifies tx_abort + partial) */
+  g_hw_raw.auto_complete_tx = false;
+  g_hw_raw.tx_partial_on_stop = 3u;
+  g_hw_raw.tx_abort_calls = 0u;
+
+  memset(&w, 0, sizeof(w));
+  w.uart = u;
+  w.op = W4_FOP_SEND;
+  w.sem_init_err = -ENOMEM;
+  th = CreateThread(NULL, 0u, w4_fault_worker, &w, 0u, NULL);
+  TEST_CHECK(th != NULL);
+  TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th);
+  TEST_CHECK(w.worker_init_hits > 0u && w.res.code == OS_NO_MEMORY);
+  TEST_CHECK(w.sent == 3u && g_hw_raw.tx_abort_calls == 1u);
+
+  memset(&w, 0, sizeof(w));
+  w.uart = u;
+  w.op = W4_FOP_SEND;
+  w.sem_wait_err = -ECANCELED;
+  th = CreateThread(NULL, 0u, w4_fault_worker, &w, 0u, NULL);
+  TEST_CHECK(th != NULL);
+  TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th);
+  TEST_CHECK(w.worker_wait_hits > 0u && w.res.code == OS_IO_ERROR);
+  TEST_CHECK(w.sent == 3u && g_hw_raw.tx_abort_calls == 2u);
+
+  /* (3) TX FIFO gate contention: queued sender + drain -ENOMEM & -ECANCELED */
+  g_hw_raw.tx_irq_enter_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+  memset(&holder, 0, sizeof(holder));
+  holder.uart = u;
+  holder.op = W4_FOP_SEND;
+  hold_th = CreateThread(NULL, 0u, w4_fault_worker, &holder, 0u, NULL);
+  TEST_CHECK(hold_th != NULL);
+  TEST_CHECK(WaitForSingleObject(g_hw_raw.tx_irq_enter_event, 1000u) ==
+             WAIT_OBJECT_0);
+
+  memset(&w, 0, sizeof(w));
+  w.uart = u;
+  w.op = W4_FOP_SEND;
+  w.sem_init_err = -ENOMEM;
+  th = CreateThread(NULL, 0u, w4_fault_worker, &w, 0u, NULL);
+  TEST_CHECK(th != NULL);
+  TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th);
+  TEST_CHECK(w.worker_init_hits > 0u && w.res.code == OS_NO_MEMORY);
+
+  memset(&w, 0, sizeof(w));
+  w.uart = u;
+  w.op = W4_FOP_DRAIN;
+  w.sem_wait_err = -ECANCELED;
+  th = CreateThread(NULL, 0u, w4_fault_worker, &w, 0u, NULL);
+  TEST_CHECK(th != NULL);
+  TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th);
+  TEST_CHECK(w.worker_wait_hits > 0u && w.res.code == OS_IO_ERROR);
+
+  /* Release holder cleanly and verify gate is usable afterward. */
+  os_uart_backend_tx_done(g_hw_raw.port);
+  TEST_CHECK(WaitForSingleObject(hold_th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(hold_th);
+  CloseHandle(g_hw_raw.tx_irq_enter_event);
+  g_hw_raw.tx_irq_enter_event = NULL;
+  TEST_CHECK(holder.res.code == OS_OK && holder.sent == 8u);
+
+  g_hw_raw.auto_complete_tx = true;
+  TEST_CHECK(os_uart_drain(u, OS_DEADLINE_IMMEDIATE).code == OS_OK);
+  TEST_CHECK(os_uart_close(u, OS_DEADLINE_MS(500)).code == OS_OK);
+  return 0;
+}
+
+typedef struct gb_uart_reg_ctx
+{
+  const os_device_desc *dev;
+  os_uart_backend      *hw;
+  HANDLE                go;
+  os_uart_port         *ret;
+} gb_uart_reg_ctx;
+
+static DWORD WINAPI gb_uart_reg_worker(LPVOID arg)
+{
+  gb_uart_reg_ctx *ctx = (gb_uart_reg_ctx *)arg;
+  WaitForSingleObject(ctx->go, 5000u);
+  ctx->ret = os_uart_backend_register(ctx->dev, ctx->hw);
+  return 0u;
+}
+
+/* Gate B regression ([UART-P2-1], [UART-P3-1]): concurrent register race,
+ * active-session re-register reject, and ISR reject.
+ */
+static int test_gate_b_uart_register_concurrency_and_isr(void)
+{
+  HANDLE go = CreateEventW(NULL, TRUE, FALSE, NULL);
+  os_uart u = OS_UART_INVALID;
+  uint32_t iter;
+
+  TEST_CHECK(go != NULL);
+  setup_mock_platform(OS_UART_DELIMITER_CRLF, 16u, false);
+
+  /* Active session re-register must fail with NULL */
+  TEST_CHECK(os_uart_open_device(&g_devs[0], &u).code == OS_OK);
+  TEST_CHECK(os_uart_backend_register(&g_devs[0], &g_hw_raw.base) == NULL);
+  TEST_CHECK(os_uart_close(u, OS_DEADLINE_MS(500u)).code == OS_OK);
+
+  /* ISR context rejected both when idle-registered and when uninitialized */
+  g_host_in_isr = true;
+  TEST_CHECK(os_uart_backend_register(&g_devs[0], &g_hw_raw.base) == NULL);
+  g_host_in_isr = false;
+
+  os_uart_family_reset();
+  TEST_CHECK(!__atomic_load_n(&g_uart_devs[0].port.initialized,
+                              __ATOMIC_ACQUIRE));
+
+  g_host_in_isr = true;
+  TEST_CHECK(os_uart_backend_register(&g_devs[0], &g_hw_raw.base) == NULL);
+  g_host_in_isr = false;
+  TEST_CHECK(!__atomic_load_n(&g_uart_devs[0].port.initialized,
+                              __ATOMIC_ACQUIRE));
+
+  /* Concurrent 4-thread register across 30 post-reset cycles (no memset) */
+  for (iter = 0u; iter < 30u; iter++)
+    {
+      gb_uart_reg_ctx ctx[4];
+      HANDLE th[4];
+      uint32_t i;
+
+      ResetEvent(go);
+      for (i = 0u; i < 4u; i++)
+        {
+          ctx[i].dev = &g_devs[0];
+          ctx[i].hw = &g_hw_raw.base;
+          ctx[i].go = go;
+          ctx[i].ret = NULL;
+          th[i] = CreateThread(NULL, 0u, gb_uart_reg_worker, &ctx[i], 0u, NULL);
+          TEST_CHECK(th[i] != NULL);
+        }
+      SetEvent(go);
+      for (i = 0u; i < 4u; i++)
+        {
+          TEST_CHECK(WaitForSingleObject(th[i], 2000u) == WAIT_OBJECT_0);
+          CloseHandle(th[i]);
+          TEST_CHECK(ctx[i].ret == &g_uart_devs[0].port);
+        }
+
+      TEST_CHECK(__atomic_load_n(&g_uart_devs[0].port.initialized,
+                                 __ATOMIC_ACQUIRE));
+      TEST_CHECK(os_uart_open_device(&g_devs[0], &u).code == OS_OK);
+      TEST_CHECK(os_uart_backend_register(&g_devs[0], &g_hw_raw.base) == NULL);
+      TEST_CHECK(os_uart_close(u, OS_DEADLINE_MS(500u)).code == OS_OK);
+
+      os_uart_family_reset();
+      TEST_CHECK(!__atomic_load_n(&g_uart_devs[0].port.initialized,
+                                  __ATOMIC_ACQUIRE));
+    }
+
+  CloseHandle(go);
+  return 0;
+}
+
 int main(void)
 {
   const os_uart_alias k_debug_alias = { "debug", false };
@@ -1756,6 +2742,12 @@ int main(void)
     TEST_CHECK(uinfo.rx_ring_bytes == 0u);
     TEST_CHECK(os_uart_close(u, OS_DEADLINE_MS(500)).code == OS_OK);
   }
+
+  TEST_CHECK(test_w4_uart1_console_listener_drain_and_serialize() == 0);
+  TEST_CHECK(test_w4_uart2_cross_session_rx_isolation() == 0);
+  TEST_CHECK(test_w4_uart3_cpu_access_and_delim_matrix() == 0);
+  TEST_CHECK(test_w4_uart4_waiter_fault_inject() == 0);
+  TEST_CHECK(test_gate_b_uart_register_concurrency_and_isr() == 0);
 
   os_uart_family_reset();
   printf("typed_uart_family: PASS\n");

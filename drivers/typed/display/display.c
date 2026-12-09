@@ -22,30 +22,28 @@
 
 typedef struct display_seq_waiter
 {
-  struct display_seq_waiter *next;
-  struct display_seq_waiter *wake_next;
-  sem_t                      sem;
-  uint64_t                   target_seq;
-  uint64_t                   reached_seq;
-  uint16_t                   result_code;
-  bool                       linked;
-  bool                       done;
+  os_typed_waiter base;
+  uint64_t        target_seq;
+  uint64_t        reached_seq;
+  uint16_t        result_code;
 } display_seq_waiter;
 
-typedef struct display_sync_state
+typedef struct display_sync_priv
 {
-  os_typed_reg_node      reg_node;
-  os_typed_session       session;
+  os_typed_dev_sync      sync;
   os_typed_listener_slot listener_slot;
   os_typed_pi_lock       op_lock;
-  display_seq_waiter    *reload_waiters_head;
-  display_seq_waiter    *vsync_waiters_head;
-} display_sync_state;
+  os_typed_wait_queue    reload_waiters;
+  os_typed_wait_queue    vsync_waiters;
+  bool                   lock_ready;
+} display_sync_priv;
 
-_Static_assert(sizeof(display_sync_state) <=
+_Static_assert(offsetof(display_sync_priv, sync) == 0u,
+               "display_sync_priv.sync must sit at offset 0");
+_Static_assert(sizeof(display_sync_priv) <=
                sizeof(((struct os_display_dev *)0)->sync_storage),
-               "os_display_dev.sync_storage too small for display_sync_state");
-_Static_assert(_Alignof(display_sync_state) <= _Alignof(uint64_t),
+               "os_display_dev.sync_storage too small for display_sync_priv");
+_Static_assert(_Alignof(display_sync_priv) <= _Alignof(uint64_t),
                "os_display_dev.sync_storage alignment mismatch");
 _Static_assert((size_t)OS_DISPLAY_MAX_LAYERS_ABI <=
                  (SIZE_MAX / sizeof(os_display_layer_state)),
@@ -71,17 +69,39 @@ static inline os_result disp_res(uint16_t code)
   return os_typed_res(code, OS_DOMAIN_DISPLAY, 0u, 0u);
 }
 
-static inline display_sync_state *dev_priv(os_display_dev *d)
+static inline os_result disp_norm_res(os_result res)
 {
-  return (display_sync_state *)(uintptr_t)d->sync_storage;
+  return os_typed_norm_res(res, OS_DOMAIN_DISPLAY);
 }
 
-static inline os_display_dev *display_from_reg_node(os_typed_reg_node *node)
+static inline display_sync_priv *dev_priv(os_display_dev *d)
 {
-  display_sync_state *priv =
-    OS_CONTAINER_OF(node, display_sync_state, reg_node);
+  return (display_sync_priv *)(uintptr_t)d->sync_storage;
+}
+
+static inline os_display_dev *display_from_sync(os_typed_dev_sync *sync)
+{
+  display_sync_priv *priv = OS_CONTAINER_OF(sync, display_sync_priv, sync);
   return (os_display_dev *)(uintptr_t)(
     (uintptr_t)priv - offsetof(os_display_dev, sync_storage));
+}
+
+static inline bool disp_is_initialized_acq(const os_display_dev *d)
+{
+  return d != NULL && __atomic_load_n(&d->initialized, __ATOMIC_ACQUIRE);
+}
+
+static inline void disp_set_initialized_rel(os_display_dev *d, bool val)
+{
+  __atomic_store_n(&d->initialized, val, __ATOMIC_RELEASE);
+}
+
+static inline bool disp_is_live_locked(const os_display_dev *d,
+                                       const display_sync_priv *priv)
+{
+  return __atomic_load_n(&d->initialized, __ATOMIC_RELAXED) &&
+         priv->sync.session.slot != 0u &&
+         !os_typed_session_is_resetting_locked(&priv->sync.session);
 }
 
 static inline bool fb_is_display_eligible(const os_surface *fb)
@@ -215,36 +235,6 @@ static uint32_t stage_to_pending_locked(os_display_dev *d)
   return k;
 }
 
-static os_display_listener *acquire_listener_locked(os_display_dev *d,
-                                                    uint32_t raw_ev,
-                                                    uint32_t *out_matched);
-static void invoke_acquired_listener(os_display_dev *d,
-                                     os_display_listener *l,
-                                     uint32_t matched);
-
-static display_seq_waiter *detach_seq_waiters_locked(
-    display_seq_waiter **head,
-    bool wake_all,
-    uint64_t current_seq,
-    uint16_t fail_code);
-
-static void latch_submit_io_fault_locked(os_display_dev *d,
-                                         display_seq_waiter **out_reload_wake,
-                                         display_seq_waiter **out_vsync_wake,
-                                         os_display_listener **out_listener,
-                                         uint32_t *out_matched)
-{
-  display_sync_state *priv = dev_priv(d);
-
-  d->tx_error_count = os_typed_sat_add_u32(d->tx_error_count, 1u);
-  d->faulted = true;
-  *out_reload_wake = detach_seq_waiters_locked(&priv->reload_waiters_head,
-                                               true, 0u, OS_IO_ERROR);
-  *out_vsync_wake = detach_seq_waiters_locked(&priv->vsync_waiters_head,
-                                              true, 0u, OS_IO_ERROR);
-  *out_listener = acquire_listener_locked(d, OS_DISPLAY_EV_ERROR, out_matched);
-}
-
 static inline const os_surface *active_latched_l0(const os_display_dev *d)
 {
   if (d->layers == NULL || d->layer_count == 0u)
@@ -255,7 +245,8 @@ static inline const os_surface *active_latched_l0(const os_display_dev *d)
     {
       return &d->layers[0].front.surf;
     }
-  return fb_slot_valid(&d->layers[0].pending) ? &d->layers[0].pending.surf : NULL;
+  return fb_slot_valid(&d->layers[0].pending) ? &d->layers[0].pending.surf
+                                              : NULL;
 }
 
 static bool any_layer_active_locked(const os_display_dev *d)
@@ -295,7 +286,7 @@ static uintptr_t try_resolve_fb_dma_addr(uint8_t master_id,
   uintptr_t dma_addr = 0u;
   size_t len;
 
-  if (fb == NULL || master_id >= 64u)
+  if (fb == NULL || master_id >= OS_DMA_MAX_MASTERS)
     {
       return 0u;
     }
@@ -377,166 +368,215 @@ static uint32_t display_surface_align(const os_display_dev *d,
 }
 
 /* =========================================================================
- * Device Lookup, Active-Op Tracking & Unified Waiters
+ * Active-Op Tracking, Listener Helpers & os_typed_wait_queue Sequence Waiters
  * =========================================================================
  */
 
-static os_display_dev *find_dev_by_slot(uint16_t slot)
-{
-  os_typed_reg_node *node = os_typed_reg_find(&g_display_reg, slot);
-  return node != NULL ? display_from_reg_node(node) : NULL;
-}
-
 static os_result acquire_active_op(os_display handle,
                                    bool allow_isr,
+                                   bool cancel_on_close,
                                    uint32_t *out_abort_seq,
                                    os_display_dev **out_dev)
 {
-  uint16_t slot = 0u;
-  uint16_t gen = 0u;
-  os_display_dev *d;
-  os_result res;
+  os_typed_dev_sync *sync = NULL;
 
   *out_dev = NULL;
-  if (!allow_isr && up_interrupt_context())
+  if (!allow_isr && os_typed_in_bad_thread_context())
     {
       return disp_res(OS_INVALID_CONTEXT);
     }
 
-  if (!os_handle_unpack(handle.v, &slot, &gen))
-    {
-      return disp_res(OS_NOT_FOUND);
-    }
-
-  d = find_dev_by_slot(slot);
-  if (d == NULL || !d->initialized)
-    {
-      return disp_res(OS_NOT_FOUND);
-    }
-
-  res = os_typed_session_acquire_op(&dev_priv(d)->session,
-                                    handle.v,
-                                    OS_DOMAIN_DISPLAY,
-                                    allow_isr,
-                                    out_abort_seq);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
-
-  *out_dev = d;
+  OS_TRY(os_typed_reg_acquire_op(&g_display_reg, handle.v, OS_DOMAIN_DISPLAY,
+                                 allow_isr, cancel_on_close, out_abort_seq,
+                                 &sync));
+  *out_dev = display_from_sync(sync);
   return OS_RESULT_OK;
 }
 
-static void release_active_op(os_display_dev *d)
+static inline void release_active_op(os_display_dev *d)
 {
-  os_typed_session_release_op(&dev_priv(d)->session);
+  os_typed_session_release_op(&dev_priv(d)->sync.session);
 }
 
-static display_seq_waiter *detach_seq_waiters_locked(
-    display_seq_waiter **head,
-    bool wake_all,
-    uint64_t current_seq,
-    uint16_t fail_code)
+static os_typed_listener_slot *display_detach_listener_locked(
+  os_typed_dev_sync *sync)
 {
-  display_seq_waiter **pp = head;
-  display_seq_waiter *wake_head = NULL;
-  display_seq_waiter **wake_tail = &wake_head;
+  os_display_dev *d = display_from_sync(sync);
+
+  d->listener = NULL;
+  d->listener_mask = 0u;
+  return &dev_priv(d)->listener_slot;
+}
+
+static os_typed_listener_slot *display_get_listener_slot(
+  os_typed_dev_sync *sync)
+{
+  return &OS_CONTAINER_OF(sync, display_sync_priv, sync)->listener_slot;
+}
+
+typedef struct display_listener_ctx
+{
+  os_typed_listener_update_ctx base;
+  os_display_listener         *listener;
+  uint32_t                     event_mask;
+} display_listener_ctx;
+
+static void display_install_listener_locked(os_typed_dev_sync *sync,
+                                            os_typed_listener_update_ctx *base)
+{
+  const display_listener_ctx *ctx =
+    OS_CONTAINER_OF(base, display_listener_ctx, base);
+  os_display_dev *d = display_from_sync(sync);
+
+  d->listener = ctx->listener;
+  d->listener_mask = ctx->event_mask & (uint32_t)OS_DISPLAY_EV_ALL;
+}
+
+static const os_typed_listener_update_ops g_display_listener_ops =
+{
+  .get_slot       = display_get_listener_slot,
+  .check_locked   = NULL,
+  .detach_locked  = display_detach_listener_locked,
+  .install_locked = display_install_listener_locked,
+};
+
+static os_display_listener *acquire_listener_locked(os_display_dev *d,
+                                                    uint32_t raw_ev,
+                                                    uint32_t *out_matched)
+{
+  display_sync_priv *priv = dev_priv(d);
+  uint32_t matched;
+
+  if (!os_typed_session_is_active_locked(&priv->sync.session) ||
+      d->listener == NULL || d->listener->on_event == NULL)
+    {
+      return NULL;
+    }
+
+  matched = raw_ev & d->listener_mask;
+  if (matched == 0u ||
+      !os_typed_session_try_enter_listener_locked(&priv->sync.session,
+                                                  &priv->listener_slot))
+    {
+      return NULL;
+    }
+
+  *out_matched = matched;
+  return d->listener;
+}
+
+static void invoke_acquired_listener(os_display_dev *d,
+                                     os_display_listener *l,
+                                     uint32_t matched)
+{
+  display_sync_priv *priv = dev_priv(d);
+
+  if (l == NULL || matched == 0u)
+    {
+      return;
+    }
+
+  l->on_event(l, matched);
+  os_typed_session_leave_listener(&priv->sync.session, &priv->listener_slot);
+}
+
+static os_typed_waiter *detach_seq_waiters_locked(os_typed_wait_queue *q,
+                                                  bool wake_all,
+                                                  uint64_t current_seq,
+                                                  uint16_t fail_code)
+{
+  os_typed_waiter **pp = &q->head;
+  os_typed_waiter *ready = NULL;
+  os_typed_waiter **ready_tail = &ready;
 
   while (*pp != NULL)
     {
-      display_seq_waiter *w = *pp;
+      os_typed_waiter *bw = *pp;
+      display_seq_waiter *w = OS_CONTAINER_OF(bw, display_seq_waiter, base);
       if (wake_all || current_seq >= w->target_seq)
         {
-          *pp = w->next;
-          w->next = NULL;
-          w->linked = false;
-          w->done = true;
+          *pp = bw->next;
+          bw->next = NULL;
+          bw->linked = false;
+          bw->outcome = (uint8_t)(wake_all ? OS_TYPED_WAIT_CANCELLED
+                                           : OS_TYPED_WAIT_WOKEN);
           w->reached_seq = current_seq;
           w->result_code = wake_all ? fail_code : OS_OK;
-          w->wake_next = NULL;
-          *wake_tail = w;
-          wake_tail = &w->wake_next;
+          *ready_tail = bw;
+          ready_tail = &bw->next;
         }
       else
         {
-          pp = &w->next;
+          pp = &bw->next;
         }
     }
 
-  return wake_head;
+  return ready;
 }
 
-static void post_seq_waiters(display_seq_waiter *wake_head)
+static os_typed_waiter *detach_all_seq_waiters_locked(display_sync_priv *priv,
+                                                      uint16_t fail_code)
 {
-  while (wake_head != NULL)
-    {
-      /* MUST save wake_next BEFORE nxsem_post to prevent stack-waiter UAF. */
-      display_seq_waiter *next = wake_head->wake_next;
-      wake_head->wake_next = NULL;
-      (void)nxsem_post(&wake_head->sem);
-      wake_head = next;
-    }
+  os_typed_waiter *ready = NULL;
+  os_typed_waiter **tail = &ready;
+
+  os_typed_wq_splice(&tail,
+                     detach_seq_waiters_locked(&priv->reload_waiters,
+                                               true, 0u, fail_code));
+  os_typed_wq_splice(&tail,
+                     detach_seq_waiters_locked(&priv->vsync_waiters,
+                                               true, 0u, fail_code));
+  return ready;
+}
+
+static void latch_submit_io_fault_locked(os_display_dev *d,
+                                         os_typed_waiter **out_wake,
+                                         os_display_listener **out_listener,
+                                         uint32_t *out_matched)
+{
+  display_sync_priv *priv = dev_priv(d);
+
+  d->tx_error_count = os_typed_sat_add_u32(d->tx_error_count, 1u);
+  d->faulted = true;
+  *out_wake = detach_all_seq_waiters_locked(priv, OS_IO_ERROR);
+  *out_listener = acquire_listener_locked(d, OS_DISPLAY_EV_ERROR, out_matched);
 }
 
 static os_result wait_linked_seq_waiter(os_display_dev *d,
-                                        display_seq_waiter **head,
+                                        os_typed_wait_queue *q,
                                         display_seq_waiter *w,
                                         uint64_t *out_seq,
                                         os_deadline deadline)
 {
-  display_sync_state *priv = dev_priv(d);
-  os_result wait_res;
-  irqstate_t flags;
+  display_sync_priv *priv = dev_priv(d);
+  os_result wait_res = os_typed_sem_wait_deadline(&w->base.sem, deadline,
+                                                  OS_DOMAIN_DISPLAY);
+  irqstate_t flags = spin_lock_irqsave(&priv->sync.session.lock);
+  bool harvested = os_typed_wq_wait_finish_locked(q, &w->base,
+                                                  &priv->sync.session.lock,
+                                                  &flags, wait_res);
+  uint16_t code = w->result_code;
+  uint64_t reached = w->reached_seq;
 
-  wait_res = os_typed_sem_wait_deadline(&w->sem, deadline, OS_DOMAIN_DISPLAY);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+  os_typed_waiter_destroy(&w->base);
 
-  flags = spin_lock_irqsave(&priv->session.lock);
-  if (w->linked)
+  if (!harvested)
     {
-      display_seq_waiter **pp = head;
-      while (*pp != NULL)
-        {
-          if (*pp == w)
-            {
-              *pp = w->next;
-              w->next = NULL;
-              break;
-            }
-          pp = &(*pp)->next;
-        }
-      w->linked = false;
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      (void)nxsem_destroy(&w->sem);
-      return wait_res.code != OS_OK
-               ? os_typed_norm_res(wait_res, OS_DOMAIN_DISPLAY)
-               : disp_res(OS_TIMEOUT);
+      return wait_res.code != OS_OK ? disp_norm_res(wait_res)
+                                    : disp_res(OS_TIMEOUT);
     }
 
-  /* Waker already detached w and either posted or is posting w->sem */
-  {
-    uint16_t code = w->result_code;
-    uint64_t reached = w->reached_seq;
-    spin_unlock_irqrestore(&priv->session.lock, flags);
+  if (code == OS_OK)
+    {
+      if (out_seq != NULL)
+        {
+          *out_seq = reached;
+        }
+      return OS_RESULT_OK;
+    }
 
-    if (wait_res.code != OS_OK)
-      {
-        /* Drain the guaranteed post before destroying stack-local w->sem */
-        (void)nxsem_wait_uninterruptible(&w->sem);
-      }
-
-    (void)nxsem_destroy(&w->sem);
-    if (code == OS_OK)
-      {
-        if (out_seq != NULL)
-          {
-            *out_seq = reached;
-          }
-        return OS_RESULT_OK;
-      }
-
-    return disp_res(code);
-  }
+  return disp_res(code);
 }
 
 static os_result wait_vsync_internal(os_display_dev *d,
@@ -544,53 +584,51 @@ static os_result wait_vsync_internal(os_display_dev *d,
                                      uint64_t *out_vsync_seq,
                                      os_deadline deadline)
 {
-  display_sync_state *priv = dev_priv(d);
+  display_sync_priv *priv = dev_priv(d);
   display_seq_waiter w;
   irqstate_t flags;
 
-  memset(&w, 0, sizeof(w));
-  if (nxsem_init(&w.sem, 0, 0) != 0)
+  w.target_seq = 0u;
+  w.reached_seq = 0u;
+  w.result_code = 0u;
+  if (!os_typed_waiter_init(&w.base, 0u))
     {
       return disp_res(OS_NO_MEMORY);
     }
-  (void)nxsem_set_protocol(&w.sem, SEM_PRIO_NONE);
 
-  flags = spin_lock_irqsave(&priv->session.lock);
-  if (os_typed_session_is_aborted_locked(&priv->session, start_epoch) ||
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  if (os_typed_session_is_aborted_locked(&priv->sync.session, start_epoch) ||
       d->power == OS_DISPLAY_POWER_OFF)
     {
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      (void)nxsem_destroy(&w.sem);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      os_typed_waiter_destroy(&w.base);
       return disp_res(OS_CANCELLED);
     }
   if (d->faulted)
     {
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      (void)nxsem_destroy(&w.sem);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      os_typed_waiter_destroy(&w.base);
       return disp_res(OS_IO_ERROR);
     }
 
   w.target_seq = d->vsync_seq + 1u;
-  w.linked = true;
-  w.next = priv->vsync_waiters_head;
-  priv->vsync_waiters_head = &w;
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  os_typed_wq_push_head_locked(&priv->vsync_waiters, &w.base);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  return wait_linked_seq_waiter(d, &priv->vsync_waiters_head, &w,
+  return wait_linked_seq_waiter(d, &priv->vsync_waiters, &w,
                                 out_vsync_seq, deadline);
 }
 
 /* =========================================================================
- * Auxiliary PWM / GPIO Backlight & Reset Helpers (2 Consolidated Guards)
+ * Auxiliary PWM / GPIO Backlight & Reset Helpers
  * =========================================================================
  */
 
 #if !defined(__NuttX__) || defined(CONFIG_OS_PWM)
 static os_result display_pwm_open(os_display_dev *d)
 {
-  os_result res = os_typed_norm_res(
-      os_pwm_open_device(d->config.backlight_dev, &d->bl_pwm),
-      OS_DOMAIN_DISPLAY);
+  os_result res = disp_norm_res(
+      os_pwm_open_device(d->config.backlight_dev, &d->bl_pwm));
 
   if (res.code == OS_OK)
     {
@@ -609,12 +647,11 @@ static os_result display_pwm_apply(os_display_dev *d,
   if (!enable || brightness_ppm == 0u)
     {
       (void)os_pwm_set_duty_ppm(d->bl_pwm, 0u);
-      return os_typed_norm_res(os_pwm_stop(d->bl_pwm), OS_DOMAIN_DISPLAY);
+      return disp_norm_res(os_pwm_stop(d->bl_pwm));
     }
   res = os_pwm_set_duty_ppm(d->bl_pwm, brightness_ppm);
-  return res.code != OS_OK
-           ? os_typed_norm_res(res, OS_DOMAIN_DISPLAY)
-           : os_typed_norm_res(os_pwm_start(d->bl_pwm), OS_DOMAIN_DISPLAY);
+  return res.code != OS_OK ? disp_norm_res(res)
+                           : disp_norm_res(os_pwm_start(d->bl_pwm));
 }
 
 static void display_pwm_close(os_display_dev *d, os_deadline deadline)
@@ -652,12 +689,12 @@ static void display_pwm_close(os_display_dev *d, os_deadline deadline)
 #if !defined(__NuttX__) || defined(CONFIG_OS_GPIO)
 static os_result display_gpio_open(const os_device_desc *dev, os_gpio *out)
 {
-  return os_typed_norm_res(os_gpio_open_device(dev, out), OS_DOMAIN_DISPLAY);
+  return disp_norm_res(os_gpio_open_device(dev, out));
 }
 
 static os_result display_gpio_set(os_gpio h, os_gpio_level lvl)
 {
-  return os_typed_norm_res(os_gpio_write(h, lvl), OS_DOMAIN_DISPLAY);
+  return disp_norm_res(os_gpio_write(h, lvl));
 }
 
 static void display_gpio_close(os_gpio *h, os_deadline deadline)
@@ -719,6 +756,7 @@ static os_result display_pulse_reset(os_display_dev *d)
   res = display_gpio_set(d->reset_gpio, OS_GPIO_ACTIVE);
   if (res.code == OS_OK && d->config.reset_pulse_ms > 0u)
     {
+      /* Panel datasheet hardware reset pulse width */
       os_typed_sleep_us((uint32_t)d->config.reset_pulse_ms * 1000u);
     }
   if (res.code == OS_OK)
@@ -727,6 +765,7 @@ static os_result display_pulse_reset(os_display_dev *d)
     }
   if (res.code == OS_OK && d->config.reset_settle_ms > 0u)
     {
+      /* Panel datasheet post-reset settle time */
       os_typed_sleep_us((uint32_t)d->config.reset_settle_ms * 1000u);
     }
   return res;
@@ -787,10 +826,12 @@ static os_result display_open_aux_devices(os_display_dev *d)
 
 static os_result validate_fb_geometry(const os_display_dev *d,
                                       const os_surface *fb,
+                                      uintptr_t *out_cpu_addr,
+                                      uint32_t *out_used_bytes,
                                       uint32_t *out_eff_align)
 {
-  uintptr_t cpu_addr;
-  uint32_t bpp;
+  uintptr_t cpu_addr = 0u;
+  uint32_t used_bytes = 0u;
   uint32_t eff_align;
 
   if (!fb_is_display_eligible(fb))
@@ -798,22 +839,30 @@ static os_result validate_fb_geometry(const os_display_dev *d,
       return disp_res(OS_INVALID_ARGUMENT);
     }
 
-  cpu_addr = os_surface_cpu_addr_uptr(fb);
-  bpp = os_pixel_format_bpp(fb->format);
-  if (cpu_addr == 0u || fb->size_bytes == 0u || fb->stride_bytes == 0u ||
-      fb->width == 0u || fb->height == 0u ||
-      fb->_map_state > OS_SURFACE_MAP_STATE_RO)
+  if (!os_surface_desc_valid(fb, &cpu_addr, NULL, &used_bytes))
     {
+      /* Gate A error-code precedence: cpu_addr == 0, zero geometry,
+       * _map_state > RO, or RO without EXTERNAL return OS_INVALID_ARGUMENT;
+       * unknown pixel format (bpp == 0) on an otherwise non-zero descriptor
+       * returns OS_UNSUPPORTED.
+       */
+      if (os_surface_cpu_addr_uptr(fb) != 0u && fb->size_bytes != 0u &&
+          fb->stride_bytes != 0u && fb->width != 0u && fb->height != 0u &&
+          fb->_map_state <= OS_SURFACE_MAP_STATE_RO &&
+          !((fb->flags & OS_SURFACE_READ_ONLY) != 0u &&
+            (fb->flags & OS_SURFACE_EXTERNAL) == 0u) &&
+          os_pixel_format_bpp(fb->format) == 0u)
+        {
+          return disp_res(OS_UNSUPPORTED);
+        }
       return disp_res(OS_INVALID_ARGUMENT);
     }
-  if (bpp == 0u || (d->info.supported_formats & OS_PIXEL_FMT_BIT(fb->format)) == 0u)
+
+  if ((d->info.supported_formats & OS_PIXEL_FMT_BIT(fb->format)) == 0u)
     {
       return disp_res(OS_UNSUPPORTED);
     }
-  if (fb->width > d->info.width || fb->height > d->info.height ||
-      fb->stride_bytes < (uint32_t)fb->width * bpp ||
-      fb->stride_bytes > (UINT32_MAX / (uint32_t)fb->height) ||
-      fb->size_bytes < fb->stride_bytes * (uint32_t)fb->height)
+  if (fb->width > d->info.width || fb->height > d->info.height)
     {
       return disp_res(OS_INVALID_ARGUMENT);
     }
@@ -827,6 +876,15 @@ static os_result validate_fb_geometry(const os_display_dev *d,
       (fb->stride_bytes % eff_align) != 0u)
     {
       return disp_res(OS_ALIGNMENT_ERROR);
+    }
+
+  if (out_cpu_addr != NULL)
+    {
+      *out_cpu_addr = cpu_addr;
+    }
+  if (out_used_bytes != NULL)
+    {
+      *out_used_bytes = used_bytes;
     }
   if (out_eff_align != NULL)
     {
@@ -868,8 +926,7 @@ static os_result call_stop_scanout(os_display_dev *d, os_deadline deadline)
     {
       return OS_RESULT_OK;
     }
-  return os_typed_norm_res(d->hw->ops->stop_scanout(d->hw, deadline),
-                           OS_DOMAIN_DISPLAY);
+  return disp_norm_res(d->hw->ops->stop_scanout(d->hw, deadline));
 }
 
 static os_result call_start_scanout(os_display_dev *d,
@@ -890,20 +947,18 @@ static os_result call_start_scanout(os_display_dev *d,
     }
   if (d->hw->ops->start_scanout != NULL)
     {
-      return os_typed_norm_res(
+      return disp_norm_res(
           d->hw->ops->start_scanout(
               d->hw,
               init_count > 0u ? d->submit_buf : NULL,
               init_count,
-              d->config.default_bg_rgb888),
-          OS_DOMAIN_DISPLAY);
+              d->config.default_bg_rgb888));
     }
   if (init_count > 0u && d->hw->ops->push_frame != NULL)
     {
-      return os_typed_norm_res(
+      return disp_norm_res(
           d->hw->ops->push_frame(d->hw, &d->layers[0].stage.surf, NULL, 0u,
-                                 deadline),
-          OS_DOMAIN_DISPLAY);
+                                 deadline));
     }
   return OS_RESULT_OK;
 }
@@ -913,39 +968,33 @@ static os_result call_start_scanout(os_display_dev *d,
  * stop_scanout(), clears all runtime slots, and optionally restores preloaded
  * slots from d->layers[i].stage without any stack buffer.
  */
-static os_result abort_and_stop_scanout(
-    os_display_dev *d,
-    os_deadline deadline,
-    bool clear_fault,
-    bool restore_from_stage)
+static os_result abort_and_stop_scanout(os_display_dev *d,
+                                        os_deadline deadline,
+                                        bool clear_fault,
+                                        bool restore_from_stage)
 {
-  display_sync_state *priv = dev_priv(d);
+  display_sync_priv *priv = dev_priv(d);
   irqstate_t flags;
   bool was_active;
-  display_seq_waiter *reload_wake;
-  display_seq_waiter *vsync_wake;
+  os_typed_waiter *wake;
   os_result stop_res = OS_RESULT_OK;
 
-  flags = spin_lock_irqsave(&priv->session.lock);
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
   was_active = (d->power != OS_DISPLAY_POWER_OFF || d->faulted);
   d->power = OS_DISPLAY_POWER_OFF;
   clear_all_queued_slots(d);
-  priv->session.abort_seq++;
-  reload_wake = detach_seq_waiters_locked(&priv->reload_waiters_head,
-                                          true, 0u, OS_CANCELLED);
-  vsync_wake = detach_seq_waiters_locked(&priv->vsync_waiters_head,
-                                         true, 0u, OS_CANCELLED);
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  priv->sync.session.abort_seq++;
+  wake = detach_all_seq_waiters_locked(priv, OS_CANCELLED);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  post_seq_waiters(reload_wake);
-  post_seq_waiters(vsync_wake);
+  os_typed_wq_post(wake);
 
   if (was_active)
     {
       stop_res = call_stop_scanout(d, deadline);
     }
 
-  flags = spin_lock_irqsave(&priv->session.lock);
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
   d->power = OS_DISPLAY_POWER_OFF;
   clear_all_runtime_slots(d);
   if (clear_fault)
@@ -967,122 +1016,204 @@ static os_result abort_and_stop_scanout(
         }
       d->queued_active = any_queued;
     }
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
   return stop_res;
 }
 
 /* =========================================================================
- * Family Registration & Boot Reset
+ * Family Registration & Two-Pass Reset
  * =========================================================================
  */
 
+static void display_apply_backend_locked(os_display_dev *d,
+                                         os_display_backend *backend,
+                                         const os_display_family_config_t *fcfg,
+                                         uint8_t layer_count,
+                                         os_display_layer_state *new_layers,
+                                         bool publish_owner,
+                                         os_display_layer_state **out_old)
+{
+  if (out_old != NULL)
+    {
+      *out_old = NULL;
+    }
+
+  if (d->hw != NULL && d->hw != backend)
+    {
+      __atomic_store_n(&d->hw->owner, NULL, __ATOMIC_RELEASE);
+    }
+
+  if (new_layers != NULL)
+    {
+      if (out_old != NULL)
+        {
+          *out_old = d->layers;
+        }
+      d->layers = new_layers;
+      d->submit_buf = (os_display_layer_hw *)(new_layers + layer_count);
+      d->layer_count = layer_count;
+    }
+  else
+    {
+      memset(d->layers, 0,
+             (size_t)layer_count * sizeof(os_display_layer_state));
+      memset(d->submit_buf, 0,
+             (size_t)layer_count * sizeof(os_display_layer_hw));
+    }
+
+  d->hw = backend;
+  d->config = *fcfg;
+  d->info = backend->info;
+  d->info.caps &= ~((uint32_t)OS_DISPLAY_CAP_BACKLIGHT |
+                    (uint32_t)OS_DISPLAY_CAP_BL_DIMMING);
+  if (fcfg->backlight_dev != NULL)
+    {
+      d->info.caps |= OS_DISPLAY_CAP_BACKLIGHT;
+      if (fcfg->backlight_dev->family == OS_FAMILY_PWM)
+        {
+          d->info.caps |= OS_DISPLAY_CAP_BL_DIMMING;
+        }
+    }
+  if (layer_count >= 2u)
+    {
+      d->info.caps |= OS_DISPLAY_CAP_OVERLAY;
+    }
+  else
+    {
+      d->info.caps &= ~((uint32_t)OS_DISPLAY_CAP_OVERLAY |
+                        (uint32_t)OS_DISPLAY_CAP_COLOR_KEY);
+    }
+  d->pending_active = false;
+  d->queued_active = false;
+  d->faulted = false;
+  d->brightness_ppm = fcfg->default_brightness_ppm;
+  d->power = OS_DISPLAY_POWER_OFF;
+
+  if (publish_owner)
+    {
+      __atomic_store_n(&backend->owner, d, __ATOMIC_RELEASE);
+    }
+}
+
+static os_typed_waiter *display_reset_pass1_locked(os_typed_dev_sync *sync)
+{
+  os_display_dev *d = display_from_sync(sync);
+  display_sync_priv *priv = dev_priv(d);
+
+  d->listener = NULL;
+  d->listener_mask = 0u;
+  return detach_all_seq_waiters_locked(priv, OS_CANCELLED);
+}
+
+static void display_reset_pass1_drain(os_typed_dev_sync *sync)
+{
+  os_display_dev *d = display_from_sync(sync);
+  display_sync_priv *priv = dev_priv(d);
+  irqstate_t flags;
+
+  if (!disp_is_initialized_acq(d))
+    {
+      return;
+    }
+
+  flags = spin_lock_irqsave(&sync->session.lock);
+  os_typed_listener_slot_drain_locked(&priv->listener_slot,
+                                      &sync->session.lock,
+                                      &flags);
+  spin_unlock_irqrestore(&sync->session.lock, flags);
+}
+
+static void display_reset_pass2(os_typed_dev_sync *sync)
+{
+  os_display_dev *d = display_from_sync(sync);
+  display_sync_priv *priv = dev_priv(d);
+  os_display_layer_state *old_layers;
+  irqstate_t flags;
+  bool was_open;
+  bool was_active;
+
+  if (!disp_is_initialized_acq(d))
+    {
+      return;
+    }
+
+  os_typed_session_wait_quiesce_force(&sync->session);
+  os_typed_pi_lock_acquire_force(&priv->op_lock);
+
+  flags = spin_lock_irqsave(&sync->session.lock);
+  was_open = os_typed_session_has_handle_locked(&sync->session);
+  was_active = (d->power != OS_DISPLAY_POWER_OFF || d->faulted);
+  spin_unlock_irqrestore(&sync->session.lock, flags);
+
+  if (was_open)
+    {
+      (void)display_apply_backlight(d, false, 0u);
+      if (d->hw != NULL && d->hw->ops != NULL)
+        {
+          if (was_active)
+            {
+              (void)call_stop_scanout(d, OS_DEADLINE_IMMEDIATE);
+            }
+          if (d->hw->ops->session_close != NULL)
+            {
+              d->hw->ops->session_close(d->hw);
+            }
+        }
+      display_close_aux_devices(d, OS_DEADLINE_IMMEDIATE);
+    }
+
+  if (d->hw != NULL)
+    {
+      __atomic_store_n(&d->hw->owner, NULL, __ATOMIC_RELEASE);
+    }
+
+  os_typed_pi_lock_release(&priv->op_lock);
+
+  flags = spin_lock_irqsave(&sync->session.lock);
+  os_typed_listener_slot_wait_destroy_ready_locked(&priv->listener_slot,
+                                                   &sync->session.lock,
+                                                   &flags);
+  old_layers = d->layers;
+  d->layers = NULL;
+  d->submit_buf = NULL;
+  d->layer_count = 0u;
+  disp_set_initialized_rel(d, false);
+  spin_unlock_irqrestore(&sync->session.lock, flags);
+
+  os_typed_pi_lock_destroy(&priv->op_lock);
+  os_typed_listener_slot_destroy(&priv->listener_slot);
+
+  if (old_layers != NULL)
+    {
+      os_typed_free(old_layers);
+    }
+
+  /* Clear device fields strictly before session_destroy(), without touching
+   * atomic initialized or sync_storage so late ISR readers never observe a
+   * zeroed spinlock.
+   */
+  memset(d, 0, offsetof(os_display_dev, initialized));
+  os_typed_session_destroy(&sync->session);
+}
+
 void os_display_family_reset(void)
 {
-  os_typed_reg_node *cur = os_typed_reg_reset(&g_display_reg);
-
-  while (cur != NULL)
+  if (os_typed_in_bad_thread_context())
     {
-      os_typed_reg_node *next = cur->next;
-      os_display_dev *d = display_from_reg_node(cur);
-      display_sync_state *priv = dev_priv(d);
-
-      cur->next = NULL;
-      cur->slot = 0u;
-
-      if (d->initialized)
-        {
-          irqstate_t flags;
-          display_seq_waiter *reload_wake;
-          display_seq_waiter *vsync_wake;
-          bool was_open;
-          bool was_active;
-          bool op_locked;
-
-          flags = spin_lock_irqsave(&priv->session.lock);
-          priv->session.closing = true;
-          priv->session.abort_seq++;
-          d->listener = NULL;
-          d->listener_mask = 0u;
-          reload_wake = detach_seq_waiters_locked(&priv->reload_waiters_head,
-                                                  true, 0u, OS_CANCELLED);
-          vsync_wake = detach_seq_waiters_locked(&priv->vsync_waiters_head,
-                                                 true, 0u, OS_CANCELLED);
-          spin_unlock_irqrestore(&priv->session.lock, flags);
-
-          post_seq_waiters(reload_wake);
-          post_seq_waiters(vsync_wake);
-
-          flags = spin_lock_irqsave(&priv->session.lock);
-          os_typed_listener_slot_drain_locked(&priv->listener_slot,
-                                              &priv->session.lock,
-                                              &flags);
-          spin_unlock_irqrestore(&priv->session.lock, flags);
-
-          (void)os_typed_session_wait_quiesce(&priv->session,
-                                              OS_DEADLINE_INFINITE,
-                                              OS_DOMAIN_DISPLAY);
-
-          op_locked =
-            os_typed_pi_lock_acquire(&priv->op_lock,
-                                     OS_DEADLINE_INFINITE,
-                                     OS_DOMAIN_DISPLAY).code == OS_OK;
-
-          flags = spin_lock_irqsave(&priv->session.lock);
-          was_open = priv->session.open;
-          was_active = (d->power != OS_DISPLAY_POWER_OFF || d->faulted);
-          spin_unlock_irqrestore(&priv->session.lock, flags);
-
-          if (was_open)
-            {
-              (void)display_apply_backlight(d, false, 0u);
-              if (d->hw != NULL && d->hw->ops != NULL)
-                {
-                  if (was_active)
-                    {
-                      (void)call_stop_scanout(d, OS_DEADLINE_IMMEDIATE);
-                    }
-                  if (d->hw->ops->session_close != NULL)
-                    {
-                      d->hw->ops->session_close(d->hw);
-                    }
-                }
-              display_close_aux_devices(d, OS_DEADLINE_IMMEDIATE);
-            }
-          if (d->hw != NULL)
-            {
-              d->hw->owner = NULL;
-            }
-
-          if (op_locked)
-            {
-              os_typed_pi_lock_release(&priv->op_lock);
-            }
-
-          os_typed_pi_lock_destroy(&priv->op_lock);
-          os_typed_listener_slot_destroy(&priv->listener_slot);
-          os_typed_session_destroy(&priv->session);
-
-          if (d->layers != NULL)
-            {
-              os_typed_free(d->layers);
-            }
-          d->layers = NULL;
-          d->submit_buf = NULL;
-          d->layer_count = 0u;
-          d->pending_active = false;
-          d->queued_active = false;
-          d->initialized = false;
-          d->registered = false;
-          d->faulted = false;
-          d->power = OS_DISPLAY_POWER_OFF;
-          d->listener = NULL;
-          d->listener_mask = 0u;
-          priv->reload_waiters_head = NULL;
-          priv->vsync_waiters_head = NULL;
-        }
-      cur = next;
+      return;
     }
+
+  os_typed_reg_reset_two_pass(&g_display_reg,
+                              display_reset_pass1_locked,
+                              display_reset_pass1_drain,
+                              display_reset_pass2);
+}
+
+static size_t display_layers_alloc_bytes(uint8_t n)
+{
+  return (size_t)n * (sizeof(os_display_layer_state) +
+                      sizeof(os_display_layer_hw));
 }
 
 os_result os_display_register_device(const os_device_desc *dev,
@@ -1091,12 +1222,17 @@ os_result os_display_register_device(const os_device_desc *dev,
   os_display_dev *d;
   const os_display_family_config_t *fcfg;
   const os_display_backend_ops *ops;
-  display_sync_state *priv;
+  display_sync_priv *priv;
   os_display_layer_state *new_layers = NULL;
+  os_display_layer_state *old_layers = NULL;
+  os_display_dev *cur_owner;
   uint8_t n;
   bool hw_scanout;
-  bool need_alloc;
-  bool newly_init = false;
+  bool is_rereg;
+  bool need_alloc = true;
+  irqstate_t rflags;
+  irqstate_t sflags;
+  os_result rres;
 
   if (dev == NULL || dev->runtime == NULL || dev->family_config == NULL ||
       dev->family != OS_FAMILY_DISPLAY || backend == NULL ||
@@ -1126,7 +1262,7 @@ os_result os_display_register_device(const os_device_desc *dev,
       (backend->info.fb_align_bytes != 0u &&
        (backend->info.fb_align_bytes &
         (backend->info.fb_align_bytes - 1u)) != 0u) ||
-      backend->dma_master_id >= 64u ||
+      backend->dma_master_id >= OS_DMA_MAX_MASTERS ||
       fcfg->default_brightness_ppm > OS_DISPLAY_BRIGHTNESS_MAX_PPM ||
       (fcfg->reset_gpio_dev != NULL &&
        fcfg->reset_gpio_dev->family != OS_FAMILY_GPIO) ||
@@ -1138,150 +1274,175 @@ os_result os_display_register_device(const os_device_desc *dev,
     }
 
   d = (os_display_dev *)(uintptr_t)dev->runtime;
-  if (backend->owner != NULL && backend->owner != d)
+  priv = dev_priv(d);
+
+  rflags = spin_lock_irqsave(&g_display_reg.lock);
+  cur_owner = __atomic_load_n(&backend->owner, __ATOMIC_ACQUIRE);
+  if (g_display_reg.resetting || (cur_owner != NULL && cur_owner != d))
     {
+      spin_unlock_irqrestore(&g_display_reg.lock, rflags);
       return disp_res(OS_BUSY);
     }
 
-  priv = dev_priv(d);
-  if (d->initialized)
+  is_rereg = disp_is_initialized_acq(d);
+  if (is_rereg)
     {
-      irqstate_t flags = spin_lock_irqsave(&priv->session.lock);
-      bool is_open = priv->session.open;
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      if (is_open)
+      bool in_reg = priv->sync.reg_node.slot != 0u &&
+                    os_typed_reg_find_locked(&g_display_reg,
+                                             priv->sync.reg_node.slot) ==
+                      &priv->sync.reg_node;
+      if (!in_reg)
         {
+          spin_unlock_irqrestore(&g_display_reg.lock, rflags);
           return disp_res(OS_BUSY);
         }
-    }
 
-  need_alloc = (!d->initialized || d->layers == NULL || d->layer_count != n);
+      sflags = spin_lock_irqsave(&priv->sync.session.lock);
+      if (priv->sync.session.slot == 0u ||
+          os_typed_session_is_busy_for_reregister_locked(&priv->sync.session))
+        {
+          spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
+          spin_unlock_irqrestore(&g_display_reg.lock, rflags);
+          return disp_res(OS_BUSY);
+        }
+      need_alloc = (d->layers == NULL || d->layer_count != n);
+      spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
+    }
+  spin_unlock_irqrestore(&g_display_reg.lock, rflags);
+
   if (need_alloc)
     {
-      size_t total_bytes =
-          (size_t)n * (sizeof(os_display_layer_state) +
-                       sizeof(os_display_layer_hw));
-
-      new_layers = (os_display_layer_state *)os_typed_zalloc(total_bytes);
+      new_layers = (os_display_layer_state *)
+        os_typed_zalloc(display_layers_alloc_bytes(n));
       if (new_layers == NULL)
         {
           return disp_res(OS_NO_MEMORY);
         }
     }
 
-  if (!d->initialized)
+  if (is_rereg)
     {
-      memset(d, 0, sizeof(*d));
-      if (os_typed_session_init(&priv->session, 1u).code != OS_OK)
+      rflags = spin_lock_irqsave(&g_display_reg.lock);
+      cur_owner = __atomic_load_n(&backend->owner, __ATOMIC_ACQUIRE);
+      if (g_display_reg.resetting || !disp_is_initialized_acq(d) ||
+          (cur_owner != NULL && cur_owner != d) ||
+          priv->sync.reg_node.slot == 0u ||
+          os_typed_reg_find_locked(&g_display_reg,
+                                   priv->sync.reg_node.slot) !=
+            &priv->sync.reg_node)
         {
+          spin_unlock_irqrestore(&g_display_reg.lock, rflags);
           os_typed_free(new_layers);
-          return disp_res(OS_NO_MEMORY);
+          return disp_res(OS_BUSY);
         }
-      if (os_typed_listener_slot_init(&priv->listener_slot).code != OS_OK)
+
+      sflags = spin_lock_irqsave(&priv->sync.session.lock);
+      if (priv->sync.session.slot == 0u ||
+          os_typed_session_is_busy_for_reregister_locked(&priv->sync.session) ||
+          (!need_alloc && (d->layers == NULL || d->layer_count != n)))
         {
-          os_typed_session_destroy(&priv->session);
+          spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
+          spin_unlock_irqrestore(&g_display_reg.lock, rflags);
           os_typed_free(new_layers);
-          return disp_res(OS_NO_MEMORY);
+          return disp_res(OS_BUSY);
         }
-      if (os_typed_pi_lock_init(&priv->op_lock).code != OS_OK)
-        {
-          os_typed_listener_slot_destroy(&priv->listener_slot);
-          os_typed_session_destroy(&priv->session);
-          os_typed_free(new_layers);
-          return disp_res(OS_NO_MEMORY);
-        }
-      priv->reload_waiters_head = NULL;
-      priv->vsync_waiters_head = NULL;
-      d->initialized = true;
-      newly_init = true;
+
+      display_apply_backend_locked(d, backend, fcfg, n,
+                                   new_layers, true, &old_layers);
+      spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
+      spin_unlock_irqrestore(&g_display_reg.lock, rflags);
+
+      os_typed_free(old_layers);
+      return OS_RESULT_OK;
     }
 
-  if (!d->registered)
+  /* Fresh registration (or post-reset): claim slot atomically under reg lock */
+  rflags = spin_lock_irqsave(&g_display_reg.lock);
+  cur_owner = __atomic_load_n(&backend->owner, __ATOMIC_ACQUIRE);
+  if (g_display_reg.resetting || disp_is_initialized_acq(d) ||
+      (cur_owner != NULL && cur_owner != d))
     {
-      irqstate_t flags;
-
-      if (os_typed_reg_add(&g_display_reg, &priv->reg_node).code != OS_OK)
-        {
-          if (new_layers != NULL)
-            {
-              os_typed_free(new_layers);
-            }
-          if (newly_init)
-            {
-              os_typed_pi_lock_destroy(&priv->op_lock);
-              os_typed_listener_slot_destroy(&priv->listener_slot);
-              os_typed_session_destroy(&priv->session);
-              d->initialized = false;
-            }
-          return disp_res(OS_NO_MEMORY);
-        }
-
-      flags = spin_lock_irqsave(&priv->session.lock);
-      priv->session.slot = priv->reg_node.slot;
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      d->registered = true;
+      spin_unlock_irqrestore(&g_display_reg.lock, rflags);
+      os_typed_free(new_layers);
+      return disp_res(OS_BUSY);
     }
 
-  /* All fallible steps succeeded: swap in merged layer storage under lock */
-  {
-    os_display_layer_state *old_layers = NULL;
-    irqstate_t flags = spin_lock_irqsave(&priv->session.lock);
+  if (priv->lock_ready)
+    {
+      sflags = spin_lock_irqsave(&priv->sync.session.lock);
+      if (os_typed_session_is_busy_for_reregister_locked(&priv->sync.session) ||
+          os_typed_listener_slot_is_busy_locked(&priv->listener_slot))
+        {
+          spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
+          spin_unlock_irqrestore(&g_display_reg.lock, rflags);
+          os_typed_free(new_layers);
+          return disp_res(OS_BUSY);
+        }
+      memset(d, 0, offsetof(os_display_dev, initialized));
+      priv->sync.reg_node.next = NULL;
+      priv->sync.reg_node.slot = 0u;
+      os_typed_session_reinit_locked(&priv->sync.session, 0u);
+      os_typed_session_mark_force_reset_locked(&priv->sync.session);
+      spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
+    }
+  else
+    {
+      memset(d, 0, offsetof(os_display_dev, initialized));
+      priv->sync.reg_node.next = NULL;
+      priv->sync.reg_node.slot = 0u;
+      (void)os_typed_session_init(&priv->sync.session, 0u);
+      sflags = spin_lock_irqsave(&priv->sync.session.lock);
+      os_typed_session_mark_force_reset_locked(&priv->sync.session);
+      spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
+      priv->lock_ready = true;
+    }
 
-    if (d->hw != NULL && d->hw != backend)
-      {
-        d->hw->owner = NULL;
-      }
+  disp_set_initialized_rel(d, true);
+  __atomic_store_n(&backend->owner, d, __ATOMIC_RELEASE);
+  spin_unlock_irqrestore(&g_display_reg.lock, rflags);
 
-    if (need_alloc)
-      {
-        old_layers = d->layers;
-        d->layers = new_layers;
-        d->submit_buf = (os_display_layer_hw *)(new_layers + n);
-        d->layer_count = n;
-      }
-    else
-      {
-        memset(d->layers, 0, (size_t)n * sizeof(os_display_layer_state));
-        memset(d->submit_buf, 0, (size_t)n * sizeof(os_display_layer_hw));
-      }
+  if (os_typed_listener_slot_init(&priv->listener_slot).code != OS_OK)
+    {
+      rres = disp_res(OS_NO_MEMORY);
+      goto fail_unclaim;
+    }
+  if (os_typed_pi_lock_init(&priv->op_lock).code != OS_OK)
+    {
+      os_typed_listener_slot_destroy(&priv->listener_slot);
+      rres = disp_res(OS_NO_MEMORY);
+      goto fail_unclaim;
+    }
+  os_typed_wq_init(&priv->reload_waiters);
+  os_typed_wq_init(&priv->vsync_waiters);
 
-    d->dev = dev;
-    d->hw = backend;
-    d->config = *fcfg;
-    d->info = backend->info;
-    d->info.caps &= ~((uint32_t)OS_DISPLAY_CAP_BACKLIGHT |
-                      (uint32_t)OS_DISPLAY_CAP_BL_DIMMING);
-    if (fcfg->backlight_dev != NULL)
-      {
-        d->info.caps |= OS_DISPLAY_CAP_BACKLIGHT;
-        if (fcfg->backlight_dev->family == OS_FAMILY_PWM)
-          {
-            d->info.caps |= OS_DISPLAY_CAP_BL_DIMMING;
-          }
-      }
-    if (n >= 2u)
-      {
-        d->info.caps |= OS_DISPLAY_CAP_OVERLAY;
-      }
-    else
-      {
-        d->info.caps &= ~((uint32_t)OS_DISPLAY_CAP_OVERLAY |
-                          (uint32_t)OS_DISPLAY_CAP_COLOR_KEY);
-      }
-    d->pending_active = false;
-    d->queued_active = false;
-    d->faulted = false;
-    d->brightness_ppm = fcfg->default_brightness_ppm;
-    d->power = OS_DISPLAY_POWER_OFF;
-    backend->owner = d;
-    spin_unlock_irqrestore(&priv->session.lock, flags);
+  display_apply_backend_locked(d, backend, fcfg, n,
+                               new_layers, false, NULL);
 
-    if (old_layers != NULL)
-      {
-        os_typed_free(old_layers);
-      }
-  }
+  rres = os_typed_reg_publish(&g_display_reg, &priv->sync,
+                              NULL, OS_DOMAIN_DISPLAY);
+  if (rres.code != OS_OK)
+    {
+      os_typed_pi_lock_destroy(&priv->op_lock);
+      os_typed_listener_slot_destroy(&priv->listener_slot);
+      goto fail_unclaim;
+    }
+
   return OS_RESULT_OK;
+
+fail_unclaim:
+  memset(d, 0, offsetof(os_display_dev, initialized));
+  os_typed_session_destroy(&priv->sync.session);
+  rflags = spin_lock_irqsave(&g_display_reg.lock);
+  if (__atomic_load_n(&backend->owner, __ATOMIC_ACQUIRE) == d)
+    {
+      __atomic_store_n(&backend->owner, NULL, __ATOMIC_RELEASE);
+    }
+  sflags = spin_lock_irqsave(&priv->sync.session.lock);
+  disp_set_initialized_rel(d, false);
+  spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
+  spin_unlock_irqrestore(&g_display_reg.lock, rflags);
+  os_typed_free(new_layers);
+  return disp_norm_res(rres);
 }
 
 /* =========================================================================
@@ -1293,8 +1454,10 @@ os_result os_display_open_device(const struct os_device_desc *dev,
                                  os_display *out)
 {
   os_display_dev *d;
-  display_sync_state *priv;
+  display_sync_priv *priv;
   uint32_t handle_u32 = 0u;
+  bool aux_opened = false;
+  bool hw_opened = false;
   irqstate_t flags;
   os_result res;
 
@@ -1306,7 +1469,7 @@ os_result os_display_open_device(const struct os_device_desc *dev,
     {
       return disp_res(OS_INVALID_ARGUMENT);
     }
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return disp_res(OS_INVALID_CONTEXT);
     }
@@ -1320,92 +1483,119 @@ os_result os_display_open_device(const struct os_device_desc *dev,
     }
 
   d = (os_display_dev *)(uintptr_t)dev->runtime;
-  if (!d->initialized || !d->registered || d->hw == NULL || d->hw->ops == NULL)
+  if (!disp_is_initialized_acq(d))
     {
       return disp_res(OS_UNAVAILABLE);
     }
 
   priv = dev_priv(d);
-  OS_TRY(os_typed_pi_lock_acquire(&priv->op_lock,
-                                  OS_DEADLINE_INFINITE,
-                                  OS_DOMAIN_DISPLAY));
-
-  res = os_typed_session_try_open(&priv->session, &handle_u32,
-                                  OS_DOMAIN_DISPLAY);
+  res = os_typed_reg_begin_open(&g_display_reg, &priv->sync,
+                                OS_DOMAIN_DISPLAY, &handle_u32);
   if (res.code != OS_OK)
     {
-      os_typed_pi_lock_release(&priv->op_lock);
+      return res.code == OS_NOT_FOUND ? disp_res(OS_UNAVAILABLE) : res;
+    }
+
+  res = os_typed_pi_lock_acquire(&priv->op_lock,
+                                 OS_DEADLINE_INFINITE,
+                                 OS_DOMAIN_DISPLAY);
+  if (res.code != OS_OK)
+    {
+      os_typed_session_abort_open(&priv->sync.session);
       return res;
     }
 
-  flags = spin_lock_irqsave(&priv->session.lock);
-  priv->session.closing = true;
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  if (!disp_is_live_locked(d, priv) || d->hw == NULL || d->hw->ops == NULL)
+    {
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      res = disp_res(OS_UNAVAILABLE);
+      goto fail_unlock;
+    }
   d->faulted = false;
   d->power = OS_DISPLAY_POWER_OFF;
   d->brightness_ppm = d->config.default_brightness_ppm;
   clear_all_runtime_slots(d);
   d->listener = NULL;
   d->listener_mask = 0u;
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
   clear_all_stage_slots(d);
 
   /* Deferred CRefNode open of backlight and reset GPIO (never in probe!) */
   res = display_open_aux_devices(d);
-  if (res.code == OS_OK && d->hw->ops->session_open != NULL)
-    {
-      res = os_typed_norm_res(d->hw->ops->session_open(d->hw),
-                              OS_DOMAIN_DISPLAY);
-      if (res.code != OS_OK)
-        {
-          display_close_aux_devices(d, OS_DEADLINE_IMMEDIATE);
-        }
-    }
-
   if (res.code != OS_OK)
     {
-      os_typed_session_finish_close(&priv->session);
+      goto fail_unlock;
     }
-  else
+  aux_opened = true;
+
+  if (d->hw->ops->session_open != NULL)
     {
-      flags = spin_lock_irqsave(&priv->session.lock);
-      priv->session.closing = false;
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      out->v = handle_u32;
+      res = disp_norm_res(d->hw->ops->session_open(d->hw));
+      if (res.code != OS_OK)
+        {
+          goto fail_unlock;
+        }
+      hw_opened = true;
     }
 
+  /* Release op_lock strictly before commit_open so no peer or reset path
+   * observes OPEN with op_lock held; on commit failure session stays OPENING
+   * (blocking display_reset_pass2 in wait_quiesce_force) so force re-acquire
+   * for rollback is deadlock- and UAF-free.
+   */
   os_typed_pi_lock_release(&priv->op_lock);
+  if (!os_typed_session_commit_open(&priv->sync.session))
+    {
+      os_typed_pi_lock_acquire_force(&priv->op_lock);
+      res = disp_res(OS_UNAVAILABLE);
+      goto fail_unlock;
+    }
+
+  out->v = handle_u32;
+  return OS_RESULT_OK;
+
+fail_unlock:
+  if (hw_opened && d->hw != NULL && d->hw->ops != NULL &&
+      d->hw->ops->session_close != NULL)
+    {
+      d->hw->ops->session_close(d->hw);
+    }
+  if (aux_opened)
+    {
+      display_close_aux_devices(d, OS_DEADLINE_IMMEDIATE);
+    }
+  os_typed_pi_lock_release(&priv->op_lock);
+  os_typed_session_abort_open(&priv->sync.session);
   return res;
 }
 
 os_result os_display_open(const os_display_alias *alias, os_display *out)
 {
   const os_device_desc *dev = NULL;
-  os_result res;
 
   if (out != NULL)
     {
       *out = OS_DISPLAY_INVALID;
     }
-  if (alias == NULL || alias->name == NULL || out == NULL)
+  if (alias == NULL || out == NULL)
     {
       return disp_res(OS_INVALID_ARGUMENT);
     }
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return disp_res(OS_INVALID_CONTEXT);
     }
 
-  res = os_platform_resolve_alias(alias->name, alias->optional,
-                                  OS_FAMILY_DISPLAY, &dev);
-  return res.code != OS_OK
-           ? disp_res(res.code)
-           : os_display_open_device(dev, out);
+  OS_TRY(os_typed_resolve_alias_checked(alias->name, alias->optional,
+                                        OS_FAMILY_DISPLAY, OS_DOMAIN_DISPLAY,
+                                        &dev));
+  return os_display_open_device(dev, out);
 }
 
 os_result os_display_open_path(const char *path, os_display *out)
 {
   const os_device_desc *dev = NULL;
-  os_result res;
 
   if (out != NULL)
     {
@@ -1415,126 +1605,108 @@ os_result os_display_open_path(const char *path, os_display *out)
     {
       return disp_res(OS_INVALID_ARGUMENT);
     }
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return disp_res(OS_INVALID_CONTEXT);
     }
 
-  res = os_platform_resolve_path(path, OS_FAMILY_DISPLAY, &dev);
-  return res.code != OS_OK
-           ? disp_res(res.code)
-           : os_display_open_device(dev, out);
+  OS_TRY(os_typed_resolve_path_checked(path, OS_FAMILY_DISPLAY,
+                                       OS_DOMAIN_DISPLAY, &dev));
+  return os_display_open_device(dev, out);
 }
 
 os_result os_display_abort(os_display disp)
 {
-  uint16_t slot = 0u;
-  uint16_t gen = 0u;
-  os_display_dev *d;
-  display_sync_state *priv;
-  display_seq_waiter *reload_wake;
-  display_seq_waiter *vsync_wake;
+  os_display_dev *d = NULL;
+  display_sync_priv *priv;
+  os_typed_waiter *wake;
   irqstate_t flags;
 
-  if (!os_handle_unpack(disp.v, &slot, &gen))
-    {
-      return disp_res(OS_NOT_FOUND);
-    }
-  d = find_dev_by_slot(slot);
-  if (d == NULL || !d->initialized)
-    {
-      return disp_res(OS_NOT_FOUND);
-    }
+  OS_TRY(acquire_active_op(disp, true, false, NULL, &d));
 
   priv = dev_priv(d);
-  OS_TRY(os_typed_session_abort(&priv->session, disp.v, OS_DOMAIN_DISPLAY));
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  priv->sync.session.abort_seq++;
+  wake = detach_all_seq_waiters_locked(priv, OS_CANCELLED);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  flags = spin_lock_irqsave(&priv->session.lock);
-  reload_wake = detach_seq_waiters_locked(&priv->reload_waiters_head,
-                                          true, 0u, OS_CANCELLED);
-  vsync_wake = detach_seq_waiters_locked(&priv->vsync_waiters_head,
-                                         true, 0u, OS_CANCELLED);
-  spin_unlock_irqrestore(&priv->session.lock, flags);
-
-  post_seq_waiters(reload_wake);
-  post_seq_waiters(vsync_wake);
+  os_typed_wq_post(wake);
+  release_active_op(d);
   return OS_RESULT_OK;
 }
 
 os_result os_display_close(os_display disp, os_deadline deadline)
 {
-  uint16_t slot = 0u;
-  uint16_t gen = 0u;
+  os_typed_dev_sync *sync = NULL;
   os_display_dev *d;
-  display_sync_state *priv;
-  display_seq_waiter *reload_wake;
-  display_seq_waiter *vsync_wake;
+  display_sync_priv *priv;
+  os_typed_waiter *wake;
   irqstate_t flags;
+  os_result lres;
   os_result stop_res = OS_RESULT_OK;
 
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return disp_res(OS_INVALID_CONTEXT);
     }
-  if (!os_handle_unpack(disp.v, &slot, &gen))
-    {
-      return disp_res(OS_NOT_FOUND);
-    }
-  d = find_dev_by_slot(slot);
-  if (d == NULL || !d->initialized)
-    {
-      return disp_res(OS_NOT_FOUND);
-    }
 
+  OS_TRY(os_typed_reg_begin_close(&g_display_reg, disp.v, OS_DOMAIN_DISPLAY,
+                                  NULL, &sync));
+
+  d = display_from_sync(sync);
   priv = dev_priv(d);
-  OS_TRY(os_typed_session_begin_close(&priv->session, disp.v,
-                                      OS_DOMAIN_DISPLAY));
 
-  flags = spin_lock_irqsave(&priv->session.lock);
-  reload_wake = detach_seq_waiters_locked(&priv->reload_waiters_head,
-                                          true, 0u, OS_CANCELLED);
-  vsync_wake = detach_seq_waiters_locked(&priv->vsync_waiters_head,
-                                         true, 0u, OS_CANCELLED);
-  spin_unlock_irqrestore(&priv->session.lock, flags);
-
-  post_seq_waiters(reload_wake);
-  post_seq_waiters(vsync_wake);
+  flags = spin_lock_irqsave(&sync->session.lock);
+  wake = detach_all_seq_waiters_locked(priv, OS_CANCELLED);
+  spin_unlock_irqrestore(&sync->session.lock, flags);
+  os_typed_wq_post(wake);
 
   /* Drain active ops and in-flight listener callbacks before tearing down
    * handle state (so on OS_TIMEOUT, listener & fb_queued roll back intact).
    */
-  OS_TRY(os_typed_session_wait_quiesce(&priv->session, deadline,
+  OS_TRY(os_typed_session_wait_quiesce(&sync->session, deadline,
                                        OS_DOMAIN_DISPLAY));
 
-  OS_TRY(os_typed_pi_lock_acquire(&priv->op_lock,
+  lres = os_typed_pi_lock_acquire(&priv->op_lock,
                                   OS_DEADLINE_INFINITE,
-                                  OS_DOMAIN_DISPLAY));
-  flags = spin_lock_irqsave(&priv->session.lock);
-  clear_all_queued_slots(d);
-  d->listener = NULL;
-  d->listener_mask = 0u;
-  spin_unlock_irqrestore(&priv->session.lock, flags);
-
-  (void)display_apply_backlight(d, false, 0u);
-  if (d->power != OS_DISPLAY_POWER_OFF || d->faulted)
+                                  OS_DOMAIN_DISPLAY);
+  if (lres.code != OS_OK)
     {
-      stop_res = call_stop_scanout(d, deadline);
+      os_typed_session_cancel_close(&sync->session);
+      return lres;
     }
+
+  {
+    bool was_active;
+
+    flags = spin_lock_irqsave(&sync->session.lock);
+    was_active = (d->power != OS_DISPLAY_POWER_OFF || d->faulted);
+    clear_all_queued_slots(d);
+    d->listener = NULL;
+    d->listener_mask = 0u;
+    spin_unlock_irqrestore(&sync->session.lock, flags);
+
+    (void)display_apply_backlight(d, false, 0u);
+    if (was_active)
+      {
+        stop_res = call_stop_scanout(d, deadline);
+      }
+  }
   if (d->hw->ops->session_close != NULL)
     {
       d->hw->ops->session_close(d->hw);
     }
   display_close_aux_devices(d, deadline);
 
-  flags = spin_lock_irqsave(&priv->session.lock);
+  flags = spin_lock_irqsave(&sync->session.lock);
   d->power = OS_DISPLAY_POWER_OFF;
   clear_all_runtime_slots(d);
   d->faulted = false;
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  spin_unlock_irqrestore(&sync->session.lock, flags);
   clear_all_stage_slots(d);
 
-  os_typed_session_finish_close(&priv->session);
   os_typed_pi_lock_release(&priv->op_lock);
+  os_typed_session_finish_close(&sync->session);
   return stop_res;
 }
 
@@ -1546,42 +1718,34 @@ os_result os_display_close(os_display disp, os_deadline deadline)
 os_result os_display_get_info(os_display disp, os_display_info *out)
 {
   os_display_dev *d = NULL;
-  os_result res;
 
   if (out == NULL)
     {
       return disp_res(OS_INVALID_ARGUMENT);
     }
-  res = acquire_active_op(disp, true, NULL, &d);
-  if (res.code == OS_OK)
-    {
-      *out = d->info;
-      release_active_op(d);
-    }
-  return res;
+  OS_TRY(acquire_active_op(disp, true, false, NULL, &d));
+  *out = d->info;
+  release_active_op(d);
+  return OS_RESULT_OK;
 }
 
 os_result os_display_get_state(os_display disp, os_display_state *out)
 {
   os_display_dev *d = NULL;
-  display_sync_state *priv;
+  display_sync_priv *priv;
   irqstate_t flags;
   uint32_t active_mask = 0u;
   uint8_t i;
-  os_result res;
 
   if (out == NULL)
     {
       return disp_res(OS_INVALID_ARGUMENT);
     }
-  res = acquire_active_op(disp, true, NULL, &d);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
+  OS_TRY(acquire_active_op(disp, true, false, NULL, &d));
 
+  memset(out, 0, sizeof(*out));
   priv = dev_priv(d);
-  flags = spin_lock_irqsave(&priv->session.lock);
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
   if (d->layers != NULL)
     {
       for (i = 0u; i < d->layer_count; i++)
@@ -1602,9 +1766,92 @@ os_result os_display_get_state(os_display disp, os_display_state *out)
   out->underrun_count = d->underrun_count;
   out->tx_error_count = d->tx_error_count;
   out->present_drops = d->present_drops;
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
   release_active_op(d);
   return OS_RESULT_OK;
+}
+
+/* Caller holds priv->op_lock. */
+static os_result display_power_on_from_off(os_display_dev *d,
+                                           uint32_t start_epoch,
+                                           os_deadline deadline)
+{
+  display_sync_priv *priv = dev_priv(d);
+  uint32_t init_count = 0u;
+  uint8_t idx;
+  irqstate_t flags;
+  os_result res;
+
+  clear_all_stage_slots(d);
+  (void)display_apply_backlight(d, false, 0u);
+  res = display_pulse_reset(d);
+
+  if (res.code == OS_OK)
+    {
+      flags = spin_lock_irqsave(&priv->sync.session.lock);
+      if (d->layers != NULL)
+        {
+          for (idx = 0u; idx < d->layer_count; idx++)
+            {
+              if (fb_slot_valid(&d->layers[idx].queued))
+                {
+                  d->layers[idx].stage = d->layers[idx].queued;
+                  slot_to_hw(idx, &d->layers[idx].stage,
+                             &d->submit_buf[init_count]);
+                  init_count++;
+                }
+            }
+        }
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      res = call_start_scanout(d, init_count, deadline);
+    }
+
+  if (res.code == OS_OK)
+    {
+      flags = spin_lock_irqsave(&priv->sync.session.lock);
+      d->power = OS_DISPLAY_POWER_ON;
+      d->faulted = false;
+      if (d->layers != NULL)
+        {
+          for (idx = 0u; idx < d->layer_count; idx++)
+            {
+              if (d->layers[idx].stage.op == (uint8_t)OS_DISPLAY_SLOT_ENABLE)
+                {
+                  d->layers[idx].front = d->layers[idx].stage;
+                  layer_slot_clear(&d->layers[idx].queued);
+                }
+            }
+        }
+      recompute_queued_active(d);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+
+      if ((d->info.caps & OS_DISPLAY_CAP_VSYNC) != 0u &&
+          d->config.power_on_blank_frames > 0u)
+        {
+          uint8_t bf;
+          for (bf = 0u; bf < d->config.power_on_blank_frames; bf++)
+            {
+              res = wait_vsync_internal(d, start_epoch, NULL, deadline);
+              if (res.code != OS_OK)
+                {
+                  break;
+                }
+            }
+        }
+
+      if (res.code == OS_OK)
+        {
+          res = display_apply_backlight(d, true, d->brightness_ppm);
+        }
+      else
+        {
+          (void)abort_and_stop_scanout(d, OS_DEADLINE_IMMEDIATE, false,
+                                       init_count > 0u);
+        }
+    }
+
+  clear_all_stage_slots(d);
+  return res;
 }
 
 os_result os_display_set_power(os_display disp,
@@ -1612,9 +1859,10 @@ os_result os_display_set_power(os_display disp,
                                os_deadline deadline)
 {
   os_display_dev *d = NULL;
-  display_sync_state *priv;
+  display_sync_priv *priv;
   irqstate_t flags;
   uint32_t start_epoch = 0u;
+  bool is_closing;
   os_result res;
 
   if (state != OS_DISPLAY_POWER_OFF && state != OS_DISPLAY_POWER_STANDBY &&
@@ -1622,149 +1870,79 @@ os_result os_display_set_power(os_display disp,
     {
       return disp_res(OS_INVALID_ARGUMENT);
     }
-  res = acquire_active_op(disp, false, &start_epoch, &d);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
+  OS_TRY(acquire_active_op(disp, false, false, &start_epoch, &d));
 
   priv = dev_priv(d);
   res = os_typed_pi_lock_acquire(&priv->op_lock, deadline, OS_DOMAIN_DISPLAY);
   if (res.code != OS_OK)
     {
-      flags = spin_lock_irqsave(&priv->session.lock);
-      if (priv->session.closing)
+      flags = spin_lock_irqsave(&priv->sync.session.lock);
+      if (os_typed_session_is_closing_locked(&priv->sync.session))
         {
           res = disp_res(OS_CANCELLED);
         }
-      spin_unlock_irqrestore(&priv->session.lock, flags);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
       release_active_op(d);
       return res;
     }
 
-  if (priv->session.closing)
-    {
-      res = disp_res(OS_CANCELLED);
-    }
-  else if (state == OS_DISPLAY_POWER_OFF)
-    {
-      (void)display_apply_backlight(d, false, 0u);
-      res = abort_and_stop_scanout(d, deadline, true, false);
-    }
-  else if (d->faulted)
-    {
-      res = disp_res(OS_IO_ERROR);
-    }
-  else if (state == OS_DISPLAY_POWER_STANDBY)
-    {
-      res = display_apply_backlight(d, false, 0u);
-      if (res.code == OS_OK)
-        {
-          flags = spin_lock_irqsave(&priv->session.lock);
-          d->power = OS_DISPLAY_POWER_STANDBY;
-          spin_unlock_irqrestore(&priv->session.lock, flags);
-        }
-    }
-  else if (d->power == OS_DISPLAY_POWER_ON)
-    {
-      res = display_apply_backlight(d, true, d->brightness_ppm);
-    }
-  else
-    {
-      bool resumed_standby = false;
+  {
+    bool is_faulted;
+    os_display_power_state cur_power;
 
-      if (d->power == OS_DISPLAY_POWER_STANDBY)
-        {
-          flags = spin_lock_irqsave(&priv->session.lock);
-          if (any_layer_active_locked(d))
-            {
-              d->power = OS_DISPLAY_POWER_ON;
-              resumed_standby = true;
-            }
-          spin_unlock_irqrestore(&priv->session.lock, flags);
-        }
+    flags = spin_lock_irqsave(&priv->sync.session.lock);
+    is_closing = os_typed_session_is_closing_locked(&priv->sync.session);
+    is_faulted = d->faulted;
+    cur_power = d->power;
+    spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-      if (resumed_standby)
-        {
-          res = display_apply_backlight(d, true, d->brightness_ppm);
-        }
-      else /* OFF (or unlatched STANDBY) -> ON */
-        {
-          uint32_t init_count = 0u;
-          uint8_t idx;
+    if (is_closing)
+      {
+        res = disp_res(OS_CANCELLED);
+      }
+    else if (state == OS_DISPLAY_POWER_OFF)
+      {
+        (void)display_apply_backlight(d, false, 0u);
+        res = abort_and_stop_scanout(d, deadline, true, false);
+      }
+    else if (is_faulted)
+      {
+        res = disp_res(OS_IO_ERROR);
+      }
+    else if (state == OS_DISPLAY_POWER_STANDBY)
+      {
+        res = display_apply_backlight(d, false, 0u);
+        if (res.code == OS_OK)
+          {
+            flags = spin_lock_irqsave(&priv->sync.session.lock);
+            d->power = OS_DISPLAY_POWER_STANDBY;
+            spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+          }
+      }
+    else if (cur_power == OS_DISPLAY_POWER_ON)
+      {
+        res = display_apply_backlight(d, true, d->brightness_ppm);
+      }
+    else
+      {
+        bool resumed_standby = false;
 
-          clear_all_stage_slots(d);
-          (void)display_apply_backlight(d, false, 0u);
-          res = display_pulse_reset(d);
+        if (cur_power == OS_DISPLAY_POWER_STANDBY)
+          {
+            flags = spin_lock_irqsave(&priv->sync.session.lock);
+            if (any_layer_active_locked(d))
+              {
+                d->power = OS_DISPLAY_POWER_ON;
+                resumed_standby = true;
+              }
+            spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+          }
 
-          if (res.code == OS_OK)
-            {
-              flags = spin_lock_irqsave(&priv->session.lock);
-              if (d->layers != NULL)
-                {
-                  for (idx = 0u; idx < d->layer_count; idx++)
-                    {
-                      if (fb_slot_valid(&d->layers[idx].queued))
-                        {
-                          d->layers[idx].stage = d->layers[idx].queued;
-                          slot_to_hw(idx, &d->layers[idx].stage,
-                                     &d->submit_buf[init_count]);
-                          init_count++;
-                        }
-                    }
-                }
-              spin_unlock_irqrestore(&priv->session.lock, flags);
-              res = call_start_scanout(d, init_count, deadline);
-            }
-
-          if (res.code == OS_OK)
-            {
-              flags = spin_lock_irqsave(&priv->session.lock);
-              d->power = OS_DISPLAY_POWER_ON;
-              d->faulted = false;
-              if (d->layers != NULL)
-                {
-                  for (idx = 0u; idx < d->layer_count; idx++)
-                    {
-                      if (d->layers[idx].stage.op ==
-                          (uint8_t)OS_DISPLAY_SLOT_ENABLE)
-                        {
-                          d->layers[idx].front = d->layers[idx].stage;
-                          layer_slot_clear(&d->layers[idx].queued);
-                        }
-                    }
-                }
-              recompute_queued_active(d);
-              spin_unlock_irqrestore(&priv->session.lock, flags);
-
-              if ((d->info.caps & OS_DISPLAY_CAP_VSYNC) != 0u &&
-                  d->config.power_on_blank_frames > 0u)
-                {
-                  uint8_t n;
-                  for (n = 0u; n < d->config.power_on_blank_frames; n++)
-                    {
-                      res = wait_vsync_internal(d, start_epoch, NULL, deadline);
-                      if (res.code != OS_OK)
-                        {
-                          break;
-                        }
-                    }
-                }
-
-              if (res.code == OS_OK)
-                {
-                  res = display_apply_backlight(d, true, d->brightness_ppm);
-                }
-              else
-                {
-                  (void)abort_and_stop_scanout(
-                      d, OS_DEADLINE_IMMEDIATE, false, init_count > 0u);
-                }
-            }
-
-          clear_all_stage_slots(d);
-        }
-    }
+        res = resumed_standby
+                ? display_apply_backlight(d, true, d->brightness_ppm)
+                : display_power_on_from_off(d, start_epoch, deadline);
+      }
+  }
 
   os_typed_pi_lock_release(&priv->op_lock);
   release_active_op(d);
@@ -1774,18 +1952,17 @@ os_result os_display_set_power(os_display disp,
 os_result os_display_set_brightness(os_display disp, uint32_t brightness_ppm)
 {
   os_display_dev *d = NULL;
-  display_sync_state *priv;
+  display_sync_priv *priv;
+  irqstate_t flags;
+  bool is_on;
   os_result res;
 
   if (brightness_ppm > OS_DISPLAY_BRIGHTNESS_MAX_PPM)
     {
       return disp_res(OS_INVALID_ARGUMENT);
     }
-  res = acquire_active_op(disp, false, NULL, &d);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
+  OS_TRY(acquire_active_op(disp, false, false, NULL, &d));
+
   if ((d->info.caps & OS_DISPLAY_CAP_BACKLIGHT) == 0u)
     {
       release_active_op(d);
@@ -1801,8 +1978,13 @@ os_result os_display_set_brightness(os_display disp, uint32_t brightness_ppm)
       release_active_op(d);
       return res;
     }
+
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
   d->brightness_ppm = brightness_ppm;
-  if (d->power == OS_DISPLAY_POWER_ON)
+  is_on = (d->power == OS_DISPLAY_POWER_ON);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+
+  if (is_on)
     {
       res = display_apply_backlight(d, true, brightness_ppm);
     }
@@ -1832,11 +2014,7 @@ os_result os_display_fb_alloc(os_display disp,
     {
       return disp_res(OS_INVALID_ARGUMENT);
     }
-  res = acquire_active_op(disp, false, NULL, &d);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
+  OS_TRY(acquire_active_op(disp, false, false, NULL, &d));
 
   resolved.width = (spec != NULL && spec->width != 0u)
                      ? spec->width
@@ -1893,11 +2071,7 @@ os_result os_display_fb_wrap(os_display disp,
     {
       return disp_res(OS_INVALID_ARGUMENT);
     }
-  res = acquire_active_op(disp, false, NULL, &d);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
+  OS_TRY(acquire_active_op(disp, false, false, NULL, &d));
 
   if (os_pixel_format_bpp(spec->format) == 0u ||
       (d->info.supported_formats & OS_PIXEL_FMT_BIT(spec->format)) == 0u)
@@ -1929,54 +2103,73 @@ bool os_display_fb_in_use(os_display disp, const os_surface *fb)
 {
   uint16_t slot = 0u;
   uint16_t gen = 0u;
+  os_typed_reg_node *node;
   os_display_dev *d;
-  display_sync_state *priv;
-  irqstate_t flags;
+  display_sync_priv *priv;
+  irqstate_t rflags;
+  irqstate_t sflags;
   uint8_t master_id = OS_DMA_MASTER_CPU;
   uintptr_t fb_dma_addr;
-  bool in_use;
+  os_typed_waiter *wake;
+  bool in_use = false;
 
-  if (fb == NULL || os_surface_cpu_addr_uptr(fb) == 0u)
+  if (fb == NULL || os_surface_cpu_addr_uptr(fb) == 0u ||
+      !os_handle_unpack(disp.v, &slot, &gen))
     {
       return false;
     }
-  if (!os_handle_unpack(disp.v, &slot, &gen))
+
+  /* Hold reg.lock -> session.lock atomically to pin active_ops (including
+   * during CLOSING) so close / re-register / family_reset cannot free
+   * d->layers while resolving DMA addr and inspecting layer slots.
+   */
+  rflags = spin_lock_irqsave(&g_display_reg.lock);
+  node = os_typed_reg_find_locked(&g_display_reg, slot);
+  if (node == NULL)
     {
+      spin_unlock_irqrestore(&g_display_reg.lock, rflags);
       return false;
     }
-  d = find_dev_by_slot(slot);
-  if (d == NULL || !d->initialized)
-    {
-      return false;
-    }
+
+  d = display_from_sync(OS_CONTAINER_OF(node, os_typed_dev_sync, reg_node));
   priv = dev_priv(d);
-  flags = spin_lock_irqsave(&priv->session.lock);
-  if (!priv->session.open || priv->session.generation != gen || d->hw == NULL)
+  sflags = spin_lock_irqsave(&priv->sync.session.lock);
+  if (!disp_is_live_locked(d, priv) ||
+      !os_typed_session_has_handle_locked(&priv->sync.session) ||
+      priv->sync.session.slot != slot ||
+      priv->sync.session.generation != gen ||
+      d->hw == NULL ||
+      priv->sync.session.active_ops == UINT32_MAX)
     {
-      spin_unlock_irqrestore(&priv->session.lock, flags);
+      spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
+      spin_unlock_irqrestore(&g_display_reg.lock, rflags);
       return false;
     }
+  priv->sync.session.active_ops++;
   master_id = d->hw->dma_master_id;
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
+  spin_unlock_irqrestore(&g_display_reg.lock, rflags);
 
   /* Resolve bus address outside session.lock to preserve lock ordering. */
   fb_dma_addr = try_resolve_fb_dma_addr(master_id, fb);
 
-  flags = spin_lock_irqsave(&priv->session.lock);
-  if (!priv->session.open || priv->session.generation != gen)
+  sflags = spin_lock_irqsave(&priv->sync.session.lock);
+  if (__atomic_load_n(&d->initialized, __ATOMIC_RELAXED) &&
+      os_typed_session_has_handle_locked(&priv->sync.session) &&
+      priv->sync.session.generation == gen)
     {
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      return false;
+      in_use = fb_in_use_locked(d, fb, fb_dma_addr);
     }
-  in_use = fb_in_use_locked(d, fb, fb_dma_addr);
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  wake = os_typed_session_leave_op_locked(&priv->sync.session);
+  spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
+  os_typed_wq_post(wake);
   return in_use;
 }
 
 os_result os_display_fb_free(os_display disp, os_surface *fb)
 {
   os_display_dev *d = NULL;
-  display_sync_state *priv;
+  display_sync_priv *priv;
   irqstate_t flags;
   uintptr_t fb_dma_addr;
   bool in_use;
@@ -1990,11 +2183,7 @@ os_result os_display_fb_free(os_display disp, os_surface *fb)
     {
       return disp_res(OS_BUSY);
     }
-  res = acquire_active_op(disp, false, NULL, &d);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
+  OS_TRY(acquire_active_op(disp, false, false, NULL, &d));
 
   priv = dev_priv(d);
   res = os_typed_pi_lock_acquire(&priv->op_lock,
@@ -2008,35 +2197,477 @@ os_result os_display_fb_free(os_display disp, os_surface *fb)
 
   if (fb->_map_state != OS_SURFACE_MAP_STATE_NONE)
     {
-      os_typed_pi_lock_release(&priv->op_lock);
-      release_active_op(d);
-      return disp_res(OS_BUSY);
+      res = disp_res(OS_BUSY);
+      goto out_unlock;
     }
 
   fb_dma_addr = try_resolve_fb_dma_addr(d->hw->dma_master_id, fb);
 
-  flags = spin_lock_irqsave(&priv->session.lock);
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
   in_use = fb_in_use_locked(d, fb, fb_dma_addr);
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  if (in_use)
-    {
-      os_typed_pi_lock_release(&priv->op_lock);
-      release_active_op(d);
-      return disp_res(OS_BUSY);
-    }
+  res = in_use ? disp_res(OS_BUSY)
+               : os_surface_free_internal(fb, OS_DOMAIN_DISPLAY);
 
-  res = os_surface_free_internal(fb, OS_DOMAIN_DISPLAY);
-
+out_unlock:
   os_typed_pi_lock_release(&priv->op_lock);
   release_active_op(d);
   return res;
 }
 
 /* =========================================================================
- * Multi-Layer Atomic Commit, Single-Layer Present, VSYNC Wait, and Listener
+ * Multi-Layer Atomic Commit (Orthogonal Stage / Clean / Mailbox Helpers)
  * =========================================================================
  */
+
+static os_result display_stage_one_layer(os_display_dev *d,
+                                         const os_display_layer_cfg *cfg)
+{
+  os_display_layer_slot *st;
+  uintptr_t cpu_addr = 0u;
+  uint32_t used_bytes = 0u;
+  uint32_t eff_align = 1u;
+  uintptr_t dma_addr = 0u;
+  os_rect resolved_dst;
+  os_result res;
+
+  if (cfg->layer_index >= 1u &&
+      (d->layer_count <= 1u ||
+       (d->info.caps & OS_DISPLAY_CAP_OVERLAY) == 0u))
+    {
+      return disp_res(OS_UNSUPPORTED);
+    }
+  if (cfg->layer_index >= d->layer_count)
+    {
+      return disp_res(OS_INVALID_ARGUMENT);
+    }
+
+  st = &d->layers[cfg->layer_index].stage;
+  if (st->op != (uint8_t)OS_DISPLAY_SLOT_NONE)
+    {
+      return disp_res(OS_INVALID_ARGUMENT);
+    }
+
+  if (cfg->surface == NULL)
+    {
+      if (cfg->layer_index == 0u || cfg->dirty_count > 0u)
+        {
+          return disp_res(OS_INVALID_ARGUMENT);
+        }
+      st->op = (uint8_t)OS_DISPLAY_SLOT_DISABLE;
+      return OS_RESULT_OK;
+    }
+
+  if (cfg->blend != OS_DISPLAY_BLEND_PIXEL_ALPHA &&
+      cfg->blend != OS_DISPLAY_BLEND_PIXEL_X_CONST_ALPHA &&
+      cfg->blend != OS_DISPLAY_BLEND_CONST_ALPHA)
+    {
+      return disp_res(OS_INVALID_ARGUMENT);
+    }
+
+  if (cfg->layer_index == 0u &&
+      (cfg->dst.x != 0u || cfg->dst.y != 0u ||
+       cfg->blend != OS_DISPLAY_BLEND_PIXEL_ALPHA ||
+       cfg->color_key_enable))
+    {
+      return disp_res(OS_UNSUPPORTED);
+    }
+
+  if (cfg->color_key_enable)
+    {
+      if (cfg->color_key_rgb888 > 0x00FFFFFFu)
+        {
+          return disp_res(OS_INVALID_ARGUMENT);
+        }
+      if ((d->info.caps & OS_DISPLAY_CAP_COLOR_KEY) == 0u)
+        {
+          return disp_res(OS_UNSUPPORTED);
+        }
+    }
+
+  OS_TRY(validate_fb_geometry(d, cfg->surface, &cpu_addr, &used_bytes,
+                              &eff_align));
+  OS_TRY(validate_dirty_rects(cfg->surface, cfg->dirty_rects,
+                              cfg->dirty_count));
+
+  if ((cfg->dst.width == 0u) != (cfg->dst.height == 0u))
+    {
+      return disp_res(OS_INVALID_ARGUMENT);
+    }
+
+  resolved_dst.x = cfg->dst.x;
+  resolved_dst.y = cfg->dst.y;
+  if (cfg->dst.width == 0u)
+    {
+      resolved_dst.width = cfg->surface->width;
+      resolved_dst.height = cfg->surface->height;
+    }
+  else
+    {
+      if (cfg->dst.width != cfg->surface->width ||
+          cfg->dst.height != cfg->surface->height)
+        {
+          return disp_res(OS_UNSUPPORTED);
+        }
+      resolved_dst.width = cfg->dst.width;
+      resolved_dst.height = cfg->dst.height;
+    }
+
+  if ((uint32_t)resolved_dst.x + (uint32_t)resolved_dst.width >
+        (uint32_t)d->info.width ||
+      (uint32_t)resolved_dst.y + (uint32_t)resolved_dst.height >
+        (uint32_t)d->info.height)
+    {
+      return disp_res(OS_INVALID_ARGUMENT);
+    }
+
+  res = disp_norm_res(os_dma_resolve_range(d->hw->dma_master_id,
+                                           cpu_addr,
+                                           (size_t)used_bytes,
+                                           OS_MEMORY_ACCESS_READ,
+                                           &dma_addr));
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+  if ((dma_addr % (uintptr_t)eff_align) != 0u)
+    {
+      return disp_res(OS_ALIGNMENT_ERROR);
+    }
+
+  st->surf = *cfg->surface;
+  st->dma_addr = dma_addr;
+  st->dst = resolved_dst;
+  st->color_key_rgb888 = cfg->color_key_enable ? cfg->color_key_rgb888 : 0u;
+  st->blend = cfg->blend;
+  st->op = (uint8_t)OS_DISPLAY_SLOT_ENABLE;
+  st->opacity = cfg->opacity;
+  st->color_key_enable = cfg->color_key_enable;
+
+  if (d->hw->ops->validate_layer != NULL)
+    {
+      os_display_layer_hw hw_check;
+      slot_to_hw(cfg->layer_index, st, &hw_check);
+      return disp_norm_res(d->hw->ops->validate_layer(d->hw, &hw_check));
+    }
+
+  return OS_RESULT_OK;
+}
+
+static os_result display_stage_and_validate(os_display_dev *d,
+                                            const os_display_layer_cfg *layers,
+                                            uint32_t layer_count)
+{
+  uint32_t i;
+
+  for (i = 0u; i < layer_count; i++)
+    {
+      OS_TRY(display_stage_one_layer(d, &layers[i]));
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result display_check_commit_state_locked(
+  os_display_dev *d,
+  uint32_t start_epoch,
+  bool hw_scanout,
+  os_display_present_mode mode)
+{
+  display_sync_priv *priv = dev_priv(d);
+
+  if (os_typed_session_is_aborted_locked(&priv->sync.session, start_epoch))
+    {
+      return disp_res(OS_CANCELLED);
+    }
+  if (d->faulted)
+    {
+      return disp_res(OS_IO_ERROR);
+    }
+  if (d->power != OS_DISPLAY_POWER_OFF)
+    {
+      if (d->layers[0].stage.op == (uint8_t)OS_DISPLAY_SLOT_ENABLE &&
+          !fb_matches_latched_l0(d, &d->layers[0].stage.surf))
+        {
+          return disp_res(OS_CONFIG_CONFLICT);
+        }
+      if (hw_scanout && mode == OS_DISPLAY_PRESENT_SYNC &&
+          (d->pending_active || d->queued_active))
+        {
+          return disp_res(OS_BUSY);
+        }
+    }
+  return OS_RESULT_OK;
+}
+
+/* Deduplicated D-Cache clean outside session.lock (preserves LVGL v9 dirty-band
+ * cropping via os_surface_clean_cpu_band when a surface appears once in batch).
+ */
+static os_result display_clean_layer_caches(os_display_dev *d,
+                                            const os_display_layer_cfg *layers,
+                                            uint32_t layer_count)
+{
+  uint32_t i;
+
+  for (i = 0u; i < layer_count; i++)
+    {
+      os_surface *s = layers[i].surface;
+      uint32_t j;
+      bool seen_before = false;
+      bool shared_later = false;
+      const os_rect *rects;
+      uint32_t rect_count;
+      os_result res;
+
+      if (s == NULL)
+        {
+          continue;
+        }
+      for (j = 0u; j < i; j++)
+        {
+          if (layers[j].surface == s)
+            {
+              seen_before = true;
+              break;
+            }
+        }
+      if (seen_before)
+        {
+          continue;
+        }
+      for (j = i + 1u; j < layer_count; j++)
+        {
+          if (layers[j].surface == s)
+            {
+              shared_later = true;
+              break;
+            }
+        }
+
+      /* Shared surface in batch: clean full pending CPU band once */
+      rects = shared_later ? NULL : layers[i].dirty_rects;
+      rect_count = shared_later ? 0u : layers[i].dirty_count;
+      res = os_surface_clean_cpu_band(
+          s, rects, rect_count,
+          (uint32_t)CONFIG_OS_DISPLAY_MAX_DIRTY_RECTS,
+          OS_DOMAIN_DISPLAY);
+      if (res.code != OS_OK)
+        {
+          return res;
+        }
+    }
+
+  /* Refresh staged surface snapshots after clean_cpu_band updates row bands */
+  for (i = 0u; i < layer_count; i++)
+    {
+      if (layers[i].surface != NULL)
+        {
+          d->layers[layers[i].layer_index].stage.surf = *layers[i].surface;
+        }
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result display_submit_staged_locked(
+  os_display_dev *d,
+  os_typed_waiter **out_err_wake,
+  os_display_listener **out_err_listener,
+  uint32_t *out_err_matched,
+  bool *out_fault_woke)
+{
+  uint32_t k = stage_to_pending_locked(d);
+  os_result res;
+
+  if (k == 0u)
+    {
+      return OS_RESULT_OK;
+    }
+
+  d->pending_active = true;
+  res = disp_norm_res(d->hw->ops->submit_layers(d->hw, d->submit_buf, k));
+  if (res.code != OS_OK)
+    {
+      clear_all_pending_slots(d);
+      if (res.code == OS_IO_ERROR)
+        {
+          latch_submit_io_fault_locked(d, out_err_wake, out_err_listener,
+                                       out_err_matched);
+          *out_fault_woke = true;
+        }
+    }
+  return res;
+}
+
+static void display_stage_preload_off_locked(os_display_dev *d)
+{
+  uint8_t idx;
+
+  for (idx = 0u; idx < d->layer_count; idx++)
+    {
+      uint8_t sop = d->layers[idx].stage.op;
+      if (sop == (uint8_t)OS_DISPLAY_SLOT_ENABLE)
+        {
+          d->layers[idx].queued = d->layers[idx].stage;
+        }
+      else if (sop == (uint8_t)OS_DISPLAY_SLOT_DISABLE)
+        {
+          layer_slot_clear(&d->layers[idx].queued);
+        }
+    }
+  recompute_queued_active(d);
+}
+
+static void display_queue_mailbox_async_locked(os_display_dev *d)
+{
+  uint8_t idx;
+
+  for (idx = 0u; idx < d->layer_count; idx++)
+    {
+      if (d->layers[idx].stage.op != (uint8_t)OS_DISPLAY_SLOT_NONE)
+        {
+          if (d->layers[idx].queued.op != (uint8_t)OS_DISPLAY_SLOT_NONE)
+            {
+              d->present_drops = os_typed_sat_add_u32(d->present_drops, 1u);
+            }
+          d->layers[idx].queued = d->layers[idx].stage;
+          d->queued_active = true;
+        }
+    }
+}
+
+static os_result display_commit_push_frame(os_display_dev *d,
+                                           const os_display_layer_cfg *layer0,
+                                           os_deadline deadline)
+{
+  display_sync_priv *priv = dev_priv(d);
+  os_surface *fb = layer0->surface;
+  os_result res = os_surface_sync_for_cpu_read(fb, 0u, fb->height,
+                                               OS_DOMAIN_DISPLAY);
+
+  if (res.code == OS_OK)
+    {
+      res = disp_norm_res(d->hw->ops->push_frame(d->hw, fb, layer0->dirty_rects,
+                                                 layer0->dirty_count,
+                                                 deadline));
+    }
+  if (res.code == OS_OK)
+    {
+      irqstate_t flags;
+      d->layers[0].stage.surf = *fb;
+      flags = spin_lock_irqsave(&priv->sync.session.lock);
+      d->layers[0].front = d->layers[0].stage;
+      d->frame_count++;
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+    }
+  return res;
+}
+
+static os_result display_commit_mailbox(os_display_dev *d,
+                                        const os_display_layer_cfg *layer0,
+                                        uint32_t start_epoch,
+                                        bool hw_scanout,
+                                        os_display_present_mode mode,
+                                        os_deadline deadline,
+                                        bool *out_op_released)
+{
+  display_sync_priv *priv = dev_priv(d);
+  display_seq_waiter sync_waiter;
+  bool sync_waiter_inited = false;
+  os_display_listener *err_listener = NULL;
+  uint32_t err_matched = 0u;
+  os_typed_waiter *err_wake = NULL;
+  bool fault_woke = false;
+  irqstate_t flags;
+  os_result res;
+
+  *out_op_released = false;
+  if (hw_scanout && mode == OS_DISPLAY_PRESENT_SYNC)
+    {
+      sync_waiter.target_seq = 0u;
+      sync_waiter.reached_seq = 0u;
+      sync_waiter.result_code = 0u;
+      if (!os_typed_waiter_init(&sync_waiter.base, 0u))
+        {
+          return disp_res(OS_NO_MEMORY);
+        }
+      sync_waiter_inited = true;
+    }
+
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  res = display_check_commit_state_locked(d, start_epoch, hw_scanout, mode);
+  if (res.code != OS_OK)
+    {
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      goto out_cleanup;
+    }
+
+  if (d->power == OS_DISPLAY_POWER_OFF)
+    {
+      display_stage_preload_off_locked(d);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      goto out_cleanup;
+    }
+
+  if (!hw_scanout)
+    {
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      res = display_commit_push_frame(d, layer0, deadline);
+      goto out_cleanup;
+    }
+
+  if (mode == OS_DISPLAY_PRESENT_ASYNC)
+    {
+      if (!d->pending_active)
+        {
+          res = display_submit_staged_locked(d, &err_wake, &err_listener,
+                                             &err_matched, &fault_woke);
+        }
+      else
+        {
+          display_queue_mailbox_async_locked(d);
+          res = OS_RESULT_OK;
+        }
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      goto out_cleanup;
+    }
+
+  /* HW_SCANOUT OS_DISPLAY_PRESENT_SYNC */
+  {
+    uint64_t target_seq = d->reload_seq + 1u;
+
+    res = display_submit_staged_locked(d, &err_wake, &err_listener,
+                                       &err_matched, &fault_woke);
+    if (res.code != OS_OK)
+      {
+        spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+        goto out_cleanup;
+      }
+
+    sync_waiter.target_seq = target_seq;
+    os_typed_wq_push_head_locked(&priv->reload_waiters, &sync_waiter.base);
+    spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+    clear_all_stage_slots(d);
+    os_typed_pi_lock_release(&priv->op_lock);
+    *out_op_released = true;
+    return wait_linked_seq_waiter(d, &priv->reload_waiters, &sync_waiter,
+                                  NULL, deadline);
+  }
+
+out_cleanup:
+  if (sync_waiter_inited)
+    {
+      os_typed_waiter_destroy(&sync_waiter.base);
+    }
+  clear_all_stage_slots(d);
+  os_typed_pi_lock_release(&priv->op_lock);
+  *out_op_released = true;
+  if (fault_woke)
+    {
+      os_typed_wq_post(err_wake);
+      invoke_acquired_listener(d, err_listener, err_matched);
+    }
+  return res;
+}
 
 os_result os_display_commit(os_display disp,
                             const os_display_layer_cfg *layers,
@@ -2045,21 +2676,14 @@ os_result os_display_commit(os_display disp,
                             os_deadline deadline)
 {
   os_display_dev *d = NULL;
-  display_sync_state *priv;
+  display_sync_priv *priv;
   irqstate_t flags;
   uint32_t start_epoch = 0u;
-  uint32_t i;
   bool hw_scanout;
-  os_display_listener *err_listener = NULL;
-  uint32_t err_matched = 0u;
-  display_seq_waiter *err_reload_wake = NULL;
-  display_seq_waiter *err_vsync_wake = NULL;
-  display_seq_waiter sync_waiter;
-  bool sync_waiter_inited = false;
-  bool fault_woke = false;
+  bool op_released = false;
   os_result res;
 
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return disp_res(OS_INVALID_CONTEXT);
     }
@@ -2069,11 +2693,7 @@ os_result os_display_commit(os_display disp,
       return disp_res(OS_INVALID_ARGUMENT);
     }
 
-  res = acquire_active_op(disp, false, &start_epoch, &d);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
+  OS_TRY(acquire_active_op(disp, false, false, &start_epoch, &d));
 
   priv = dev_priv(d);
   hw_scanout = (d->info.caps & OS_DISPLAY_CAP_HW_SCANOUT) != 0u;
@@ -2081,477 +2701,59 @@ os_result os_display_commit(os_display disp,
   res = os_typed_pi_lock_acquire(&priv->op_lock, deadline, OS_DOMAIN_DISPLAY);
   if (res.code != OS_OK)
     {
-      flags = spin_lock_irqsave(&priv->session.lock);
-      if (os_typed_session_is_aborted_locked(&priv->session, start_epoch))
+      flags = spin_lock_irqsave(&priv->sync.session.lock);
+      if (os_typed_session_is_aborted_locked(&priv->sync.session, start_epoch))
         {
           res = disp_res(OS_CANCELLED);
         }
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      goto release_out;
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      release_active_op(d);
+      return res;
     }
 
   clear_all_stage_slots(d);
-
   if (!hw_scanout && mode == OS_DISPLAY_PRESENT_ASYNC)
     {
       res = disp_res(OS_UNSUPPORTED);
-      goto stage_unlock_out;
+      goto out_unlock;
     }
 
   /* Phase 1: Full-batch atomic pre-validation & staging (zero side effects) */
-  for (i = 0u; i < layer_count; i++)
+  res = display_stage_and_validate(d, layers, layer_count);
+  if (res.code != OS_OK)
     {
-      const os_display_layer_cfg *cfg = &layers[i];
-      os_display_layer_slot *st;
-
-      if (cfg->layer_index >= 1u &&
-          (d->layer_count <= 1u ||
-           (d->info.caps & OS_DISPLAY_CAP_OVERLAY) == 0u))
-        {
-          res = disp_res(OS_UNSUPPORTED);
-          goto stage_unlock_out;
-        }
-      if (cfg->layer_index >= d->layer_count)
-        {
-          res = disp_res(OS_INVALID_ARGUMENT);
-          goto stage_unlock_out;
-        }
-
-      st = &d->layers[cfg->layer_index].stage;
-      if (st->op != (uint8_t)OS_DISPLAY_SLOT_NONE)
-        {
-          res = disp_res(OS_INVALID_ARGUMENT);
-          goto stage_unlock_out;
-        }
-
-      if (cfg->surface == NULL)
-        {
-          if (cfg->layer_index == 0u || cfg->dirty_count > 0u)
-            {
-              res = disp_res(OS_INVALID_ARGUMENT);
-              goto stage_unlock_out;
-            }
-          st->op = (uint8_t)OS_DISPLAY_SLOT_DISABLE;
-          continue;
-        }
-
-      if (cfg->blend != OS_DISPLAY_BLEND_PIXEL_ALPHA &&
-          cfg->blend != OS_DISPLAY_BLEND_PIXEL_X_CONST_ALPHA &&
-          cfg->blend != OS_DISPLAY_BLEND_CONST_ALPHA)
-        {
-          res = disp_res(OS_INVALID_ARGUMENT);
-          goto stage_unlock_out;
-        }
-
-      if (cfg->layer_index == 0u &&
-          (cfg->dst.x != 0u || cfg->dst.y != 0u ||
-           cfg->blend != OS_DISPLAY_BLEND_PIXEL_ALPHA ||
-           cfg->color_key_enable))
-        {
-          res = disp_res(OS_UNSUPPORTED);
-          goto stage_unlock_out;
-        }
-
-      if (cfg->color_key_enable)
-        {
-          if (cfg->color_key_rgb888 > 0x00FFFFFFu)
-            {
-              res = disp_res(OS_INVALID_ARGUMENT);
-              goto stage_unlock_out;
-            }
-          if ((d->info.caps & OS_DISPLAY_CAP_COLOR_KEY) == 0u)
-            {
-              res = disp_res(OS_UNSUPPORTED);
-              goto stage_unlock_out;
-            }
-        }
-
-      {
-        uint32_t eff_align = 1u;
-        uintptr_t dma_addr = 0u;
-        size_t frame_bytes;
-        os_rect resolved_dst;
-
-        res = validate_fb_geometry(d, cfg->surface, &eff_align);
-        if (res.code != OS_OK)
-          {
-            goto stage_unlock_out;
-          }
-
-        res = validate_dirty_rects(cfg->surface, cfg->dirty_rects,
-                                   cfg->dirty_count);
-        if (res.code != OS_OK)
-          {
-            goto stage_unlock_out;
-          }
-
-        if ((cfg->dst.width == 0u) != (cfg->dst.height == 0u))
-          {
-            res = disp_res(OS_INVALID_ARGUMENT);
-            goto stage_unlock_out;
-          }
-
-        resolved_dst.x = cfg->dst.x;
-        resolved_dst.y = cfg->dst.y;
-        if (cfg->dst.width == 0u)
-          {
-            resolved_dst.width = cfg->surface->width;
-            resolved_dst.height = cfg->surface->height;
-          }
-        else
-          {
-            if (cfg->dst.width != cfg->surface->width ||
-                cfg->dst.height != cfg->surface->height)
-              {
-                res = disp_res(OS_UNSUPPORTED);
-                goto stage_unlock_out;
-              }
-            resolved_dst.width = cfg->dst.width;
-            resolved_dst.height = cfg->dst.height;
-          }
-
-        if ((uint32_t)resolved_dst.x + (uint32_t)resolved_dst.width >
-              (uint32_t)d->info.width ||
-            (uint32_t)resolved_dst.y + (uint32_t)resolved_dst.height >
-              (uint32_t)d->info.height)
-          {
-            res = disp_res(OS_INVALID_ARGUMENT);
-            goto stage_unlock_out;
-          }
-
-        frame_bytes = (size_t)cfg->surface->stride_bytes *
-                      (size_t)cfg->surface->height;
-        res = os_typed_norm_res(
-            os_dma_resolve_range(d->hw->dma_master_id,
-                                 os_surface_cpu_addr_uptr(cfg->surface),
-                                 frame_bytes,
-                                 OS_MEMORY_ACCESS_READ,
-                                 &dma_addr),
-            OS_DOMAIN_DISPLAY);
-        if (res.code != OS_OK)
-          {
-            goto stage_unlock_out;
-          }
-        if ((dma_addr % (uintptr_t)eff_align) != 0u)
-          {
-            res = disp_res(OS_ALIGNMENT_ERROR);
-            goto stage_unlock_out;
-          }
-
-        st->surf = *cfg->surface;
-        st->dma_addr = dma_addr;
-        st->dst = resolved_dst;
-        st->color_key_rgb888 = cfg->color_key_enable ? cfg->color_key_rgb888 : 0u;
-        st->blend = cfg->blend;
-        st->op = (uint8_t)OS_DISPLAY_SLOT_ENABLE;
-        st->opacity = cfg->opacity;
-        st->color_key_enable = cfg->color_key_enable;
-
-        if (d->hw->ops->validate_layer != NULL)
-          {
-            os_display_layer_hw hw_check;
-            slot_to_hw(cfg->layer_index, st, &hw_check);
-            res = os_typed_norm_res(d->hw->ops->validate_layer(d->hw, &hw_check),
-                                    OS_DOMAIN_DISPLAY);
-            if (res.code != OS_OK)
-              {
-                goto stage_unlock_out;
-              }
-          }
-      }
+      goto out_unlock;
     }
 
   /* Phase 2: Fast state pre-check under session.lock BEFORE D-Cache clean */
-  flags = spin_lock_irqsave(&priv->session.lock);
-  if (os_typed_session_is_aborted_locked(&priv->session, start_epoch))
-    {
-      res = disp_res(OS_CANCELLED);
-    }
-  else if (d->faulted)
-    {
-      res = disp_res(OS_IO_ERROR);
-    }
-  else if (d->power != OS_DISPLAY_POWER_OFF)
-    {
-      if (d->layers[0].stage.op == (uint8_t)OS_DISPLAY_SLOT_ENABLE &&
-          !fb_matches_latched_l0(d, &d->layers[0].stage.surf))
-        {
-          res = disp_res(OS_CONFIG_CONFLICT);
-        }
-      else if (hw_scanout && mode == OS_DISPLAY_PRESENT_SYNC &&
-               (d->pending_active || d->queued_active))
-        {
-          res = disp_res(OS_BUSY);
-        }
-      else
-        {
-          res = OS_RESULT_OK;
-        }
-    }
-  else
-    {
-      res = OS_RESULT_OK;
-    }
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  res = display_check_commit_state_locked(d, start_epoch, hw_scanout, mode);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
   if (res.code != OS_OK)
     {
-      goto stage_unlock_out;
+      goto out_unlock;
     }
 
-  /* Phase 3: Deduplicated D-Cache clean outside session.lock (holding op_lock) */
+  /* Phase 3: Deduplicated D-Cache clean outside session.lock */
   if (hw_scanout)
     {
-      for (i = 0u; i < layer_count; i++)
+      res = display_clean_layer_caches(d, layers, layer_count);
+      if (res.code != OS_OK)
         {
-          os_surface *s = layers[i].surface;
-          uint32_t j;
-          bool seen_before = false;
-          bool shared_later = false;
-
-          if (s == NULL)
-            {
-              continue;
-            }
-          for (j = 0u; j < i; j++)
-            {
-              if (layers[j].surface == s)
-                {
-                  seen_before = true;
-                  break;
-                }
-            }
-          if (seen_before)
-            {
-              continue;
-            }
-          for (j = i + 1u; j < layer_count; j++)
-            {
-              if (layers[j].surface == s)
-                {
-                  shared_later = true;
-                  break;
-                }
-            }
-
-          if (shared_later)
-            {
-              /* Shared surface in batch: clean full pending CPU band once */
-              res = os_surface_clean_cpu_band(
-                  s, NULL, 0u,
-                  (uint32_t)CONFIG_OS_DISPLAY_MAX_DIRTY_RECTS,
-                  OS_DOMAIN_DISPLAY);
-            }
-          else
-            {
-              res = os_surface_clean_cpu_band(
-                  s, layers[i].dirty_rects, layers[i].dirty_count,
-                  (uint32_t)CONFIG_OS_DISPLAY_MAX_DIRTY_RECTS,
-                  OS_DOMAIN_DISPLAY);
-            }
-          if (res.code != OS_OK)
-            {
-              goto stage_unlock_out;
-            }
-        }
-
-      /* Refresh staged surface snapshots indexed by layers[i].layer_index */
-      for (i = 0u; i < layer_count; i++)
-        {
-          if (layers[i].surface != NULL)
-            {
-              d->layers[layers[i].layer_index].stage.surf = *layers[i].surface;
-            }
+          goto out_unlock;
         }
     }
 
   /* Phase 4: Re-check under session.lock and commit atomically */
-  if (hw_scanout && mode == OS_DISPLAY_PRESENT_SYNC)
+  res = display_commit_mailbox(d, &layers[0], start_epoch, hw_scanout, mode,
+                               deadline, &op_released);
+
+out_unlock:
+  if (!op_released)
     {
-      memset(&sync_waiter, 0, sizeof(sync_waiter));
-      if (nxsem_init(&sync_waiter.sem, 0, 0) != 0)
-        {
-          res = disp_res(OS_NO_MEMORY);
-          goto stage_unlock_out;
-        }
-      (void)nxsem_set_protocol(&sync_waiter.sem, SEM_PRIO_NONE);
-      sync_waiter_inited = true;
+      clear_all_stage_slots(d);
+      os_typed_pi_lock_release(&priv->op_lock);
     }
-
-  flags = spin_lock_irqsave(&priv->session.lock);
-
-  if (os_typed_session_is_aborted_locked(&priv->session, start_epoch))
-    {
-      res = disp_res(OS_CANCELLED);
-      goto unlock_out;
-    }
-  if (d->faulted)
-    {
-      res = disp_res(OS_IO_ERROR);
-      goto unlock_out;
-    }
-  if (d->power == OS_DISPLAY_POWER_OFF)
-    {
-      uint8_t idx;
-
-      for (idx = 0u; idx < d->layer_count; idx++)
-        {
-          uint8_t sop = d->layers[idx].stage.op;
-          if (sop == (uint8_t)OS_DISPLAY_SLOT_ENABLE)
-            {
-              d->layers[idx].queued = d->layers[idx].stage;
-            }
-          else if (sop == (uint8_t)OS_DISPLAY_SLOT_DISABLE)
-            {
-              layer_slot_clear(&d->layers[idx].queued);
-            }
-        }
-      recompute_queued_active(d);
-      res = OS_RESULT_OK;
-      goto unlock_out;
-    }
-  if (d->layers[0].stage.op == (uint8_t)OS_DISPLAY_SLOT_ENABLE &&
-      !fb_matches_latched_l0(d, &d->layers[0].stage.surf))
-    {
-      res = disp_res(OS_CONFIG_CONFLICT);
-      goto unlock_out;
-    }
-
-  /* Non-HW_SCANOUT backend (single-layer command-mode panel): blocking push */
-  if (!hw_scanout)
-    {
-      os_surface *fb = layers[0].surface;
-
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-
-      res = os_surface_sync_for_cpu_read(fb, 0u, fb->height, OS_DOMAIN_DISPLAY);
-      if (res.code == OS_OK)
-        {
-          res = os_typed_norm_res(
-              d->hw->ops->push_frame(d->hw, fb, layers[0].dirty_rects,
-                                     layers[0].dirty_count, deadline),
-              OS_DOMAIN_DISPLAY);
-        }
-      if (res.code == OS_OK)
-        {
-          d->layers[0].stage.surf = *fb;
-          flags = spin_lock_irqsave(&priv->session.lock);
-          d->layers[0].front = d->layers[0].stage;
-          d->frame_count++;
-          spin_unlock_irqrestore(&priv->session.lock, flags);
-        }
-      goto stage_unlock_out;
-    }
-
-  /* HW_SCANOUT 3-slot multi-layer software mailbox */
-  if (mode == OS_DISPLAY_PRESENT_ASYNC)
-    {
-      if (!d->pending_active)
-        {
-          uint32_t k = stage_to_pending_locked(d);
-
-          if (k > 0u)
-            {
-              d->pending_active = true;
-              res = os_typed_norm_res(
-                  d->hw->ops->submit_layers(d->hw, d->submit_buf, k),
-                  OS_DOMAIN_DISPLAY);
-              if (res.code != OS_OK)
-                {
-                  clear_all_pending_slots(d);
-                  if (res.code == OS_IO_ERROR)
-                    {
-                      latch_submit_io_fault_locked(d, &err_reload_wake,
-                                                   &err_vsync_wake,
-                                                   &err_listener,
-                                                   &err_matched);
-                      fault_woke = true;
-                    }
-                }
-            }
-          else
-            {
-              res = OS_RESULT_OK;
-            }
-        }
-      else
-        {
-          uint8_t idx;
-
-          for (idx = 0u; idx < d->layer_count; idx++)
-            {
-              if (d->layers[idx].stage.op != (uint8_t)OS_DISPLAY_SLOT_NONE)
-                {
-                  if (d->layers[idx].queued.op != (uint8_t)OS_DISPLAY_SLOT_NONE)
-                    {
-                      d->present_drops = os_typed_sat_add_u32(d->present_drops,
-                                                              1u);
-                    }
-                  d->layers[idx].queued = d->layers[idx].stage;
-                  d->queued_active = true;
-                }
-            }
-          res = OS_RESULT_OK;
-        }
-      goto unlock_out;
-    }
-
-  /* HW_SCANOUT OS_DISPLAY_PRESENT_SYNC */
-  if (d->pending_active || d->queued_active)
-    {
-      res = disp_res(OS_BUSY);
-      goto unlock_out;
-    }
-
-  {
-    uint64_t target_seq = d->reload_seq + 1u;
-    uint32_t k;
-
-    k = stage_to_pending_locked(d);
-    d->pending_active = true;
-    res = os_typed_norm_res(
-        d->hw->ops->submit_layers(d->hw, d->submit_buf, k),
-        OS_DOMAIN_DISPLAY);
-    if (res.code != OS_OK)
-      {
-        clear_all_pending_slots(d);
-        if (res.code == OS_IO_ERROR)
-          {
-            latch_submit_io_fault_locked(d, &err_reload_wake, &err_vsync_wake,
-                                         &err_listener, &err_matched);
-            fault_woke = true;
-          }
-        goto unlock_out;
-      }
-
-    sync_waiter.target_seq = target_seq;
-    sync_waiter.linked = true;
-    sync_waiter.next = priv->reload_waiters_head;
-    priv->reload_waiters_head = &sync_waiter;
-    sync_waiter_inited = false;
-    spin_unlock_irqrestore(&priv->session.lock, flags);
-    clear_all_stage_slots(d);
-    os_typed_pi_lock_release(&priv->op_lock);
-    res = wait_linked_seq_waiter(d, &priv->reload_waiters_head, &sync_waiter,
-                                 NULL, deadline);
-    goto release_out;
-  }
-
-unlock_out:
-  spin_unlock_irqrestore(&priv->session.lock, flags);
-stage_unlock_out:
-  if (sync_waiter_inited)
-    {
-      (void)nxsem_destroy(&sync_waiter.sem);
-    }
-  clear_all_stage_slots(d);
-  os_typed_pi_lock_release(&priv->op_lock);
-  if (fault_woke)
-    {
-      post_seq_waiters(err_reload_wake);
-      post_seq_waiters(err_vsync_wake);
-      invoke_acquired_listener(d, err_listener, err_matched);
-    }
-release_out:
   release_active_op(d);
   return res;
 }
@@ -2565,7 +2767,7 @@ os_result os_display_present(os_display disp,
 {
   os_display_layer_cfg cfg;
 
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return disp_res(OS_INVALID_CONTEXT);
     }
@@ -2592,11 +2794,7 @@ os_result os_display_wait_vsync(os_display disp,
   uint32_t start_epoch = 0u;
   os_result res;
 
-  res = acquire_active_op(disp, false, &start_epoch, &d);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
+  OS_TRY(acquire_active_op(disp, false, false, &start_epoch, &d));
   if ((d->info.caps & OS_DISPLAY_CAP_VSYNC) == 0u)
     {
       release_active_op(d);
@@ -2612,12 +2810,11 @@ os_result os_display_set_listener(os_display disp,
                                   os_display_listener *listener,
                                   uint32_t event_mask)
 {
-  os_display_dev *d = NULL;
-  display_sync_state *priv;
-  irqstate_t flags = 0u;
-  os_result res;
+  bool detach_only = (listener == NULL ||
+                      (event_mask & (uint32_t)OS_DISPLAY_EV_ALL) == 0u);
+  display_listener_ctx ctx;
 
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return disp_res(OS_INVALID_CONTEXT);
     }
@@ -2625,144 +2822,95 @@ os_result os_display_set_listener(os_display disp,
     {
       return disp_res(OS_INVALID_ARGUMENT);
     }
-  res = acquire_active_op(disp, false, NULL, &d);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
 
-  priv = dev_priv(d);
-  if (!os_typed_listener_slot_begin_update(&priv->listener_slot,
-                                           &priv->session.lock,
-                                           &priv->session.closing,
-                                           NULL,
-                                           &flags))
-    {
-      release_active_op(d);
-      return disp_res(OS_CANCELLED);
-    }
-
-  d->listener = NULL;
-  d->listener_mask = 0u;
-
-  os_typed_listener_slot_drain_locked(&priv->listener_slot,
-                                      &priv->session.lock,
-                                      &flags);
-
-  if (!priv->session.closing)
-    {
-      d->listener = listener;
-      d->listener_mask =
-        listener != NULL ? (event_mask & (uint32_t)OS_DISPLAY_EV_ALL) : 0u;
-      res = OS_RESULT_OK;
-    }
-  else
-    {
-      res = disp_res(OS_CANCELLED);
-    }
-
-  os_typed_listener_slot_end_update(&priv->listener_slot,
-                                    &priv->session.lock,
-                                    flags);
-
-  release_active_op(d);
-  return res;
+  ctx.base._tag = 0u;
+  ctx.listener = listener;
+  ctx.event_mask = event_mask;
+  return os_typed_reg_set_listener(&g_display_reg, disp.v, detach_only,
+                                   OS_DOMAIN_DISPLAY, &g_display_listener_ops,
+                                   &ctx.base);
 }
 
 /* =========================================================================
- * Backend ISR Notification Hooks (Zero-Blocking)
+ * Backend ISR Notification Hooks (Zero-Blocking, Session-Lock Re-Checked)
  * =========================================================================
  */
 
-static os_display_listener *acquire_listener_locked(
-    os_display_dev *d,
-    uint32_t raw_ev,
-    uint32_t *out_matched)
+static os_display_dev *display_isr_lock_backend(os_display_backend *backend,
+                                                irqstate_t *out_flags)
 {
-  display_sync_state *priv = dev_priv(d);
-  uint32_t matched;
+  os_display_dev *d;
+  display_sync_priv *priv;
+  irqstate_t flags;
 
-  if (!priv->session.open || priv->session.closing ||
-      d->listener == NULL || d->listener->on_event == NULL)
+  if (backend == NULL)
     {
       return NULL;
     }
 
-  matched = raw_ev & d->listener_mask;
-  if (matched == 0u || priv->session.active_ops == UINT32_MAX ||
-      !os_typed_listener_slot_enter_locked(&priv->listener_slot))
+  d = __atomic_load_n(&backend->owner, __ATOMIC_ACQUIRE);
+  if (!disp_is_initialized_acq(d))
     {
       return NULL;
     }
 
-  priv->session.active_ops++;
-  *out_matched = matched;
-  return d->listener;
-}
-
-static void invoke_acquired_listener(os_display_dev *d,
-                                     os_display_listener *l,
-                                     uint32_t matched)
-{
-  display_sync_state *priv = dev_priv(d);
-
-  if (l == NULL || matched == 0u)
+  priv = dev_priv(d);
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  if (!disp_is_live_locked(d, priv) || d->hw != backend)
     {
-      return;
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      return NULL;
     }
 
-  l->on_event(l, matched);
-  os_typed_listener_slot_leave(&priv->listener_slot, &priv->session.lock);
-  os_typed_session_release_op(&priv->session);
+  *out_flags = flags;
+  return d;
 }
 
 void os_display_backend_on_vsync(os_display_backend *backend)
 {
   os_display_dev *d;
-  display_sync_state *priv;
-  os_display_listener *listener = NULL;
+  display_sync_priv *priv;
+  os_display_listener *listener;
   uint32_t matched = 0u;
-  display_seq_waiter *vsync_wake;
-  irqstate_t flags;
+  os_typed_waiter *vsync_wake;
+  irqstate_t flags = 0u;
 
-  if (backend == NULL || backend->owner == NULL || !backend->owner->initialized)
+  d = display_isr_lock_backend(backend, &flags);
+  if (d == NULL)
     {
       return;
     }
 
-  d = backend->owner;
   priv = dev_priv(d);
-  flags = spin_lock_irqsave(&priv->session.lock);
   d->vsync_seq++;
   d->vsync_count++;
-  vsync_wake = detach_seq_waiters_locked(&priv->vsync_waiters_head,
+  vsync_wake = detach_seq_waiters_locked(&priv->vsync_waiters,
                                          false, d->vsync_seq, OS_OK);
   listener = acquire_listener_locked(d, OS_DISPLAY_EV_VSYNC, &matched);
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  post_seq_waiters(vsync_wake);
+  os_typed_wq_post(vsync_wake);
   invoke_acquired_listener(d, listener, matched);
 }
 
 void os_display_backend_on_reload_done(os_display_backend *backend)
 {
   os_display_dev *d;
-  display_sync_state *priv;
-  os_display_listener *listener = NULL;
+  display_sync_priv *priv;
+  os_display_listener *listener;
   uint32_t matched = 0u;
   uint32_t ev = OS_DISPLAY_EV_RELOAD_DONE;
-  display_seq_waiter *reload_wake;
-  display_seq_waiter *vsync_wake = NULL;
-  irqstate_t flags;
+  os_typed_waiter *reload_wake;
+  os_typed_waiter *vsync_wake = NULL;
+  irqstate_t flags = 0u;
 
-  if (backend == NULL || backend->owner == NULL || !backend->owner->initialized)
+  d = display_isr_lock_backend(backend, &flags);
+  if (d == NULL)
     {
       return;
     }
 
-  d = backend->owner;
   priv = dev_priv(d);
-  flags = spin_lock_irqsave(&priv->session.lock);
   if (d->pending_active && d->layers != NULL)
     {
       uint8_t idx;
@@ -2785,7 +2933,8 @@ void os_display_backend_on_reload_done(os_display_backend *backend)
       d->reload_seq++;
       d->frame_count++;
 
-      if (d->queued_active && !priv->session.closing &&
+      if (d->queued_active &&
+          !os_typed_session_is_closing_locked(&priv->sync.session) &&
           !d->faulted && d->power != OS_DISPLAY_POWER_OFF &&
           d->hw != NULL && d->hw->ops != NULL &&
           d->hw->ops->submit_layers != NULL)
@@ -2820,22 +2969,22 @@ void os_display_backend_on_reload_done(os_display_backend *backend)
                       d->faulted = true;
                       ev |= OS_DISPLAY_EV_ERROR;
                       vsync_wake = detach_seq_waiters_locked(
-                          &priv->vsync_waiters_head, true, 0u, OS_IO_ERROR);
+                          &priv->vsync_waiters, true, 0u, OS_IO_ERROR);
                     }
                 }
             }
         }
     }
-  listener = acquire_listener_locked(d, ev, &matched);
-  reload_wake = detach_seq_waiters_locked(
-      &priv->reload_waiters_head,
-      d->faulted,
-      d->reload_seq,
-      OS_IO_ERROR);
-  spin_unlock_irqrestore(&priv->session.lock, flags);
 
-  post_seq_waiters(reload_wake);
-  post_seq_waiters(vsync_wake);
+  listener = acquire_listener_locked(d, ev, &matched);
+  reload_wake = detach_seq_waiters_locked(&priv->reload_waiters,
+                                          d->faulted,
+                                          d->reload_seq,
+                                          OS_IO_ERROR);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+
+  os_typed_wq_post(reload_wake);
+  os_typed_wq_post(vsync_wake);
   invoke_acquired_listener(d, listener, matched);
 }
 
@@ -2844,22 +2993,20 @@ void os_display_backend_on_error(os_display_backend *backend,
                                  bool transfer_error)
 {
   os_display_dev *d;
-  display_sync_state *priv;
-  os_display_listener *listener = NULL;
+  display_sync_priv *priv;
+  os_display_listener *listener;
   uint32_t matched = 0u;
   uint32_t ev = 0u;
-  display_seq_waiter *reload_wake = NULL;
-  display_seq_waiter *vsync_wake = NULL;
-  irqstate_t flags;
+  os_typed_waiter *wake = NULL;
+  irqstate_t flags = 0u;
 
-  if (backend == NULL || backend->owner == NULL || !backend->owner->initialized)
+  d = display_isr_lock_backend(backend, &flags);
+  if (d == NULL)
     {
       return;
     }
 
-  d = backend->owner;
   priv = dev_priv(d);
-  flags = spin_lock_irqsave(&priv->session.lock);
   if (underrun)
     {
       d->underrun_count = os_typed_sat_add_u32(d->underrun_count, 1u);
@@ -2870,18 +3017,11 @@ void os_display_backend_on_error(os_display_backend *backend,
       d->tx_error_count = os_typed_sat_add_u32(d->tx_error_count, 1u);
       d->faulted = true;
       ev |= OS_DISPLAY_EV_ERROR;
-      reload_wake = detach_seq_waiters_locked(&priv->reload_waiters_head,
-                                              true, 0u, OS_IO_ERROR);
-      vsync_wake = detach_seq_waiters_locked(&priv->vsync_waiters_head,
-                                             true, 0u, OS_IO_ERROR);
+      wake = detach_all_seq_waiters_locked(priv, OS_IO_ERROR);
     }
   listener = acquire_listener_locked(d, ev, &matched);
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  if (transfer_error)
-    {
-      post_seq_waiters(reload_wake);
-      post_seq_waiters(vsync_wake);
-    }
+  os_typed_wq_post(wake);
   invoke_acquired_listener(d, listener, matched);
 }

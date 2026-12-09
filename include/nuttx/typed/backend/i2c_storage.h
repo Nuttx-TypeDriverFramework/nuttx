@@ -15,26 +15,12 @@
 extern "C" {
 #endif
 
-typedef struct os_i2c_slave_session os_i2c_slave_session;
-
 struct os_i2c_bus
 {
   const os_device_desc *dev;
   os_i2c_backend *hw;
   os_i2c_family_config_t config;
-  uint32_t open_count;
-  os_i2c_slave_session *sessions_head;
-  os_i2c_slave_session *active_session;
-  bool xfer_active;
-  bool xfer_dma_mode;
-  bool xfer_launching_step;
-  bool xfer_pending_step_done;
-  volatile bool poll_abort;
   bool dma_stream_open;
-  bool initialized;
-  bool registered;
-  os_result xfer_status;
-  os_result xfer_pending_status;
 
   /* Dynamic diagnostic counters */
   uint32_t tx_count;

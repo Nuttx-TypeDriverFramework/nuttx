@@ -17,18 +17,13 @@ extern "C" {
 
 struct os_eth_dev
 {
-  const os_device_desc   *dev;
   os_eth_backend         *hw;
   os_phy_backend         *phy;
   os_eth_family_config_t  config;
   os_phy_info             phy_info;
-  os_netdev_bridge        bridge;
 
   uint8_t                 mac[6];
-  bool                    initialized;
-  bool                    registered;
   bool                    phy_attached;
-  bool                    resetting;
 
   /* Dynamic link & interface state */
   bool                    ifup;
@@ -53,6 +48,9 @@ struct os_eth_dev
   os_eth_listener        *listener;
   uint32_t                listener_mask;
 
+  /* Preserved across reset: atomic flag, unregistered bridge, sync locks */
+  bool                    initialized;
+  os_netdev_bridge        bridge;
   _Alignas(uint64_t) uint64_t sync_storage[32];
 };
 

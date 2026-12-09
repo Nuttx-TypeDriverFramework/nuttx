@@ -8,13 +8,12 @@
 #include <nuttx/typed/backend/spi.h>
 #include <nuttx/typed/dma.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-typedef struct os_spi_slave_session os_spi_slave_session;
 
 struct os_spi_bus
 {
@@ -23,25 +22,13 @@ struct os_spi_bus
   os_spi_family_config_t config;
   os_spi_slave_config applied_slave;
   uint32_t actual_hz;
-  uint32_t open_count;
   uint64_t tx_bytes;
   uint64_t rx_bytes;
   uint32_t transfers;
   uint32_t error_count;
-  os_spi_slave_session *sessions_head;
-  os_spi_slave_session *active_session;
   bool has_applied_slave;
-  bool xfer_active;
-  bool xfer_dma_mode;
-  bool xfer_launching_step;
-  bool xfer_pending_step_done;
-  volatile bool poll_abort;
   bool tx_stream_open;
   bool rx_stream_open;
-  bool initialized;
-  bool registered;
-  os_result xfer_status;
-  os_result xfer_pending_status;
 
   /* Family-managed full-duplex / half-duplex DMA streaming state */
   const uint8_t *xfer_tx_buf;
@@ -61,6 +48,13 @@ struct os_spi_bus
 
   _Alignas(uint64_t) uint64_t sync_storage[32];
 };
+
+_Static_assert(sizeof(((struct os_spi_bus *)0)->sync_storage) ==
+                 32u * sizeof(uint64_t),
+               "os_spi_bus.sync_storage must be 256 bytes");
+_Static_assert((offsetof(struct os_spi_bus, sync_storage) %
+                 _Alignof(uint64_t)) == 0u,
+               "os_spi_bus.sync_storage must be 8-byte aligned");
 
 typedef struct os_spi_dev
 {

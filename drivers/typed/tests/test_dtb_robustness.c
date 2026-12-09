@@ -1,3 +1,19 @@
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOGDI
+#    define NOGDI
+#  endif
+#  include <Windows.h>
+#  ifdef LC_NONE
+#    undef LC_NONE
+#  endif
+#else
+#  include <pthread.h>
+#  include <unistd.h>
+#endif
+
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 #include <drivers/typed/core/internal.h>
 
@@ -15,6 +31,9 @@
 #include <nuttx/typed/usb_spec.h>
 
 #include <assert.h>
+#include <errno.h>
+#include <host_fault_inject.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -2894,6 +2913,1010 @@ static int test_scalar_cell_array_extended(void)
   return 0;
 }
 
+/* =========================================================================
+ * Wave 6C Regression Tests: [T-W6-BOOT-1] .. [T-W6-BOOT-4]
+ * ========================================================================= */
+
+extern uint32_t os_dtb_host_crc32_call_count(void);
+
+#ifdef _WIN32
+typedef HANDLE w6_thread_t;
+typedef DWORD (WINAPI *w6_thread_fn)(LPVOID arg);
+#  define W6_THREAD_RET DWORD WINAPI
+#  define W6_THREAD_ARG LPVOID
+#  define W6_THREAD_OK  0u
+
+static bool w6_thread_start(w6_thread_t *t, w6_thread_fn fn, void *arg)
+{
+  *t = CreateThread(NULL, 0u, fn, arg, 0u, NULL);
+  return *t != NULL;
+}
+
+static void w6_thread_join(w6_thread_t t)
+{
+  (void)WaitForSingleObject(t, INFINITE);
+  (void)CloseHandle(t);
+}
+
+static void w6_sleep_ms(uint32_t ms)
+{
+  Sleep(ms);
+}
+#else
+typedef pthread_t w6_thread_t;
+typedef void *(*w6_thread_fn)(void *arg);
+#  define W6_THREAD_RET void *
+#  define W6_THREAD_ARG void *
+#  define W6_THREAD_OK  NULL
+
+static bool w6_thread_start(w6_thread_t *t, w6_thread_fn fn, void *arg)
+{
+  return pthread_create(t, NULL, fn, arg) == 0;
+}
+
+static void w6_thread_join(w6_thread_t t)
+{
+  (void)pthread_join(t, NULL);
+}
+
+static void w6_sleep_ms(uint32_t ms)
+{
+  (void)usleep((useconds_t)ms * 1000u);
+}
+#endif
+
+static void w6_clear_all_hooks(void)
+{
+  os_platform_set_memory_init_hook(NULL);
+  os_platform_set_memory_sync_hook(NULL);
+  os_platform_set_console_handoff_hook(NULL);
+  os_platform_set_early_retire_hook(NULL);
+  os_platform_set_board_late_hook(NULL);
+  os_platform_set_console_boot_clock_hold(false);
+  g_trace_lifecycle = false;
+  g_stage0_early_claim_simulated = false;
+}
+
+/* [T-W6-BOOT-1] g_boot_running atomic entry/exit gate across all stages */
+
+static atomic_int g_w6_gate_entered;
+static atomic_int g_w6_gate_release;
+static atomic_uint g_w6_gate_hits;
+static atomic_int g_w6_gate_stage; /* 1=mem_init, 2=mem_sync, 3=console, 4=board */
+static atomic_bool g_w6_gate_fail_mem_init;
+
+static void w6_wait_gate(int stage)
+{
+  if (atomic_load(&g_w6_gate_stage) == stage)
+    {
+      atomic_fetch_add(&g_w6_gate_hits, 1u);
+      atomic_store(&g_w6_gate_entered, 1);
+      while (atomic_load(&g_w6_gate_release) == 0)
+        {
+          w6_sleep_ms(1u);
+        }
+    }
+}
+
+static os_result w6_gate_mem_init(const os_platform_boot_desc *bd)
+{
+  (void)bd;
+  w6_wait_gate(1);
+  if (atomic_load(&g_w6_gate_fail_mem_init))
+    {
+      return (os_result){ OS_IO_ERROR, OS_DOMAIN_MEMORY, 0u, 0u };
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result w6_gate_mem_sync(const os_memory_window *wins, uint32_t count)
+{
+  (void)wins;
+  (void)count;
+  w6_wait_gate(2);
+  return OS_RESULT_OK;
+}
+
+static os_result w6_gate_console(void)
+{
+  w6_wait_gate(3);
+  return OS_RESULT_OK;
+}
+
+static os_result w6_gate_board(void)
+{
+  w6_wait_gate(4);
+  return OS_RESULT_OK;
+}
+
+struct w6_boot_job
+{
+  const uint8_t               *blob;
+  uint32_t                     len;
+  const os_platform_boot_desc *bd;
+  bool                         use_partition;
+  os_result                    res;
+};
+
+static W6_THREAD_RET w6_boot_worker(W6_THREAD_ARG raw)
+{
+  struct w6_boot_job *job = (struct w6_boot_job *)raw;
+  job->res = job->use_partition
+    ? os_platform_boot_partition(job->blob, job->len, job->bd)
+    : os_platform_boot_late(job->blob, job->len, job->bd);
+  return W6_THREAD_OK;
+}
+
+static int test_w6_boot_1_running_gate_toctou(void)
+{
+  static uint8_t dtb_buf[16384];
+  dtb_mut_opts opts;
+  uint32_t dtb_len;
+  os_platform_boot_desc bd;
+  int stage;
+
+  w6_clear_all_hooks();
+  memset(&opts, 0, sizeof(opts));
+  opts.tx_only_uart = true;
+  opts.emit_external_mem_windows = true;
+  dtb_len = build_test_dtb(&opts, dtb_buf, sizeof(dtb_buf));
+  TEST_CHECK(dtb_len > 40u);
+  bd = make_boot_desc(dtb_buf, dtb_len);
+
+  os_platform_set_memory_init_hook(w6_gate_mem_init);
+  os_platform_set_memory_sync_hook(w6_gate_mem_sync);
+  os_platform_set_console_handoff_hook(w6_gate_console);
+  os_platform_set_board_late_hook(w6_gate_board);
+  atomic_store(&g_w6_gate_fail_mem_init, false);
+
+  for (stage = 1; stage <= 4; stage++)
+    {
+      struct w6_boot_job job = { dtb_buf, dtb_len, &bd, stage == 2, OS_RESULT_OK };
+      w6_thread_t th;
+
+      reset_counters();
+      atomic_store(&g_w6_gate_stage, stage);
+      atomic_store(&g_w6_gate_entered, 0);
+      atomic_store(&g_w6_gate_release, 0);
+      atomic_store(&g_w6_gate_hits, 0u);
+
+      TEST_CHECK(w6_thread_start(&th, w6_boot_worker, &job));
+      while (atomic_load(&g_w6_gate_entered) == 0)
+        {
+          w6_sleep_ms(1u);
+        }
+
+      /* All concurrent boot/reset entrypoints must see g_boot_running == true! */
+      TEST_CHECK(os_platform_boot_late(dtb_buf, dtb_len, &bd).code == OS_BUSY);
+      TEST_CHECK(os_platform_boot_partition(dtb_buf, dtb_len, &bd).code == OS_BUSY);
+      TEST_CHECK(os_platform_boot(dtb_buf, dtb_len, &bd).code == OS_BUSY);
+      os_platform_reset(); /* Must no-op while boot holds g_boot_running */
+      TEST_CHECK(atomic_load(&g_w6_gate_hits) == 1u);
+
+      atomic_store(&g_w6_gate_release, 1);
+      w6_thread_join(th);
+      TEST_CHECK(job.res.code == OS_OK);
+      TEST_CHECK(os_platform_device_count() == 3u);
+    }
+
+  /* Verify error exit inside memory_init properly resets g_boot_running */
+  reset_counters();
+  atomic_store(&g_w6_gate_stage, 0);
+  atomic_store(&g_w6_gate_fail_mem_init, true);
+  TEST_CHECK(os_platform_boot_late(dtb_buf, dtb_len, &bd).code == OS_IO_ERROR);
+  atomic_store(&g_w6_gate_fail_mem_init, false);
+  TEST_CHECK(os_platform_boot_late(dtb_buf, dtb_len, &bd).code == OS_OK);
+
+  w6_clear_all_hooks();
+  reset_counters();
+  return 0;
+}
+
+/* [T-W6-BOOT-2] Lock-protected metadata readers & resolve_alias/resolve_path parity */
+
+static atomic_int g_w6_meta_stop;
+static atomic_int g_w6_meta_bad;
+
+static W6_THREAD_RET w6_meta_reader_worker(W6_THREAD_ARG raw)
+{
+  const os_device_alias da = { "debug", "test,uart", false };
+  (void)raw;
+
+  while (atomic_load_explicit(&g_w6_meta_stop, memory_order_acquire) == 0)
+    {
+      uint32_t wcnt = 0u;
+      const os_device_desc *d = NULL;
+      os_result r;
+
+      (void)os_platform_memory_windows(&wcnt);
+      (void)os_platform_board_name();
+      (void)os_platform_system_clock_hz();
+      (void)os_platform_current_boot_desc();
+      (void)os_platform_device_count();
+      (void)os_platform_device_at(0u);
+      (void)os_platform_find_by_name("uart0");
+      (void)os_platform_find_family(OS_FAMILY_UART);
+      (void)os_platform_chosen_console();
+      (void)os_platform_chosen_console_ops();
+
+      r = os_platform_resolve_alias("debug", false, OS_FAMILY_UART, &d);
+      if (r.code != OS_OK && r.code != OS_UNAVAILABLE)
+        {
+          atomic_store(&g_w6_meta_bad, 1);
+        }
+      r = os_platform_resolve_path("/dev/typed/debug", OS_FAMILY_UART, &d);
+      if (r.code != OS_OK && r.code != OS_UNAVAILABLE)
+        {
+          atomic_store(&g_w6_meta_bad, 2);
+        }
+      r = os_platform_resolve_path("/dev/typed/uart0", OS_FAMILY_UART, &d);
+      if (r.code != OS_OK && r.code != OS_UNAVAILABLE && r.code != OS_NOT_FOUND)
+        {
+          atomic_store(&g_w6_meta_bad, 3);
+        }
+      r = os_platform_resolve_device_alias(&da, "test,uart", &d);
+      if (r.code != OS_OK && r.code != OS_UNAVAILABLE)
+        {
+          atomic_store(&g_w6_meta_bad, 4);
+        }
+      r = os_platform_resolve_device_path("/dev/typed/uart0", "test,uart", &d);
+      if (r.code != OS_OK && r.code != OS_UNAVAILABLE && r.code != OS_NOT_FOUND)
+        {
+          atomic_store(&g_w6_meta_bad, 5);
+        }
+    }
+
+  return W6_THREAD_OK;
+}
+
+static int test_w6_boot_2_metadata_concurrency_and_resolve_order(void)
+{
+  static uint8_t dtb_buf[16384];
+  dtb_mut_opts opts;
+  uint32_t dtb_len;
+  os_platform_boot_desc bd;
+  const os_device_desc *resolved = NULL;
+  const os_device_alias da_ok = { "debug", "test,uart", false };
+  const os_device_alias da_bad = { "debug", "test,wrong", false };
+  w6_thread_t r0;
+  w6_thread_t r1;
+  uint32_t iter;
+
+  w6_clear_all_hooks();
+  reset_counters();
+  memset(&opts, 0, sizeof(opts));
+  opts.tx_only_uart = true;
+  dtb_len = build_test_dtb(&opts, dtb_buf, sizeof(dtb_buf));
+  TEST_CHECK(dtb_len > 40u);
+  bd = make_boot_desc(dtb_buf, dtb_len);
+
+  /* Before boot: both resolve_alias and resolve_path return OS_UNAVAILABLE */
+  TEST_CHECK(os_platform_resolve_alias("debug", false, OS_FAMILY_UART, &resolved).code == OS_UNAVAILABLE);
+  TEST_CHECK(os_platform_resolve_path("/dev/typed/debug", OS_FAMILY_UART, &resolved).code == OS_UNAVAILABLE);
+
+  TEST_CHECK(os_platform_boot(dtb_buf, dtb_len, &bd).code == OS_OK);
+
+  /* Unbound optional alias ("optional_uart", family=UART, target=NULL):
+   * family check MUST precede target==NULL check in BOTH resolve_alias & resolve_path!
+   */
+  TEST_CHECK(os_platform_resolve_alias("optional_uart", true, OS_FAMILY_SPI, &resolved).code == OS_TYPE_MISMATCH);
+  TEST_CHECK(os_platform_resolve_path("/dev/typed/optional_uart", OS_FAMILY_SPI, &resolved).code == OS_TYPE_MISMATCH);
+  TEST_CHECK(os_platform_resolve_alias("optional_uart", true, OS_FAMILY_UART, &resolved).code == OS_NOT_FOUND);
+  TEST_CHECK(os_platform_resolve_path("/dev/typed/optional_uart", OS_FAMILY_UART, &resolved).code == OS_NOT_FOUND);
+
+  /* Physical device fallback & compatible matching */
+  TEST_CHECK(os_platform_resolve_path("/dev/typed/uart0", OS_FAMILY_SPI, &resolved).code == OS_TYPE_MISMATCH);
+  TEST_CHECK(os_platform_resolve_path("/dev/typed/no_such", OS_FAMILY_UART, &resolved).code == OS_NOT_FOUND);
+  TEST_CHECK(os_platform_resolve_device_alias(&da_ok, "test,uart", &resolved).code == OS_OK);
+  TEST_CHECK(os_platform_resolve_device_alias(&da_bad, "test,uart", &resolved).code == OS_TYPE_MISMATCH);
+  TEST_CHECK(os_platform_resolve_device_alias(&da_ok, "test,bus", &resolved).code == OS_TYPE_MISMATCH);
+  TEST_CHECK(os_platform_resolve_device_path("/dev/typed/uart0", "test,uart", &resolved).code == OS_OK);
+  TEST_CHECK(os_platform_resolve_device_path("/dev/typed/uart0", "test,bus", &resolved).code == OS_TYPE_MISMATCH);
+
+  /* Concurrent readers vs repeated boot/reset cycles */
+  atomic_store(&g_w6_meta_stop, 0);
+  atomic_store(&g_w6_meta_bad, 0);
+  TEST_CHECK(w6_thread_start(&r0, w6_meta_reader_worker, NULL));
+  TEST_CHECK(w6_thread_start(&r1, w6_meta_reader_worker, NULL));
+  for (iter = 0u; iter < 60u; iter++)
+    {
+      TEST_CHECK(os_platform_boot(dtb_buf, dtb_len, &bd).code == OS_OK);
+      os_platform_reset();
+    }
+  atomic_store_explicit(&g_w6_meta_stop, 1, memory_order_release);
+  w6_thread_join(r0);
+  w6_thread_join(r1);
+  TEST_CHECK(atomic_load(&g_w6_meta_bad) == 0);
+
+  reset_counters();
+  return 0;
+}
+
+/* [T-W6-BOOT-3] Concurrent os_device_dma_reserve TOCTOU & worker TLS -ECANCELED */
+
+struct w6_dma_cfg
+{
+  uint32_t stream;
+};
+
+static const os_dtb_field_desc g_w6_dma_cfg_fields[] =
+{
+  { "stream", OS_DTB_FIELD_U32, offsetof(struct w6_dma_cfg, stream), sizeof(uint32_t), NULL, 0u, 0u, 0u }
+};
+
+OS_DMA_PROVIDER_DECLARE(g_w6_idem_dma_prov, struct w6_dma_cfg);
+
+static atomic_uint g_w6_dma_res_calls;
+static atomic_uint g_w6_dma_rel_calls;
+static atomic_bool g_w6_dma_live;
+static atomic_bool g_w6_dma_exclusive;
+static atomic_bool g_w6_dma_stall_armed;
+static atomic_int g_w6_dma_in_reserve;
+static atomic_int g_w6_dma_allow_exit;
+
+static os_result w6_idem_dma_res(const struct w6_dma_cfg *cfg, os_dma_token *out)
+{
+  uint32_t slot = cfg != NULL ? cfg->stream : 7u;
+
+  atomic_fetch_add(&g_w6_dma_res_calls, 1u);
+  if (atomic_load(&g_w6_dma_stall_armed))
+    {
+      atomic_store(&g_w6_dma_in_reserve, 1);
+      while (atomic_load(&g_w6_dma_allow_exit) == 0)
+        {
+          w6_sleep_ms(1u);
+        }
+    }
+
+  if (atomic_load(&g_w6_dma_exclusive) && atomic_exchange(&g_w6_dma_live, true))
+    {
+      return (os_result){ OS_BUSY, OS_DOMAIN_PLATFORM, 0u, 0u };
+    }
+  atomic_store(&g_w6_dma_live, true);
+  out->provider = &g_w6_idem_dma_prov.base;
+  out->slot = slot;
+  return OS_RESULT_OK;
+}
+
+static os_result w6_idem_dma_rel(const os_dma_token *tok)
+{
+  (void)tok;
+  atomic_fetch_add(&g_w6_dma_rel_calls, 1u);
+  atomic_store(&g_w6_dma_live, false);
+  return OS_RESULT_OK;
+}
+
+OS_DMA_PROVIDER(g_w6_idem_dma_prov, struct w6_dma_cfg, w6_idem_dma_res, w6_idem_dma_rel);
+
+struct w6_noop_hw_cfg
+{
+  uint32_t id;
+};
+
+static os_result w6_noop_probe(const os_device_desc *dev, const struct w6_noop_hw_cfg *cfg)
+{
+  (void)dev;
+  (void)cfg;
+  return OS_RESULT_OK;
+}
+OS_DRIVER(g_w6_noop_drv, struct w6_noop_hw_cfg, w6_noop_probe);
+
+static const os_dtb_field_desc g_w6_noop_hw_fields[] =
+{
+  { "id", OS_DTB_FIELD_U32, offsetof(struct w6_noop_hw_cfg, id), sizeof(uint32_t), NULL, 0u, 0u, 0u }
+};
+
+struct w6_dma_worker_ctx
+{
+  const os_device_desc *dev;
+  bool                  inject_tls_faults;
+  atomic_int            started;
+  os_result             res;
+  uint32_t              sem_init_hits;
+  uint32_t              sem_wait_hits;
+};
+
+static W6_THREAD_RET w6_dma_reserve_worker(W6_THREAD_ARG raw)
+{
+  struct w6_dma_worker_ctx *c = (struct w6_dma_worker_ctx *)raw;
+
+  host_fault_inject_reset();
+  if (c->inject_tls_faults)
+    {
+      host_fault_inject_sem_init_err(-ENOMEM, 1u);
+      host_fault_inject_sem_wait_err(-ECANCELED, 2u);
+    }
+  atomic_store(&c->started, 1);
+  c->res = os_device_dma_reserve(c->dev);
+  c->sem_init_hits = host_fault_inject_sem_init_hits();
+  c->sem_wait_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  return W6_THREAD_OK;
+}
+
+static int test_w6_boot_3_dma_reserve_toctou_and_tls_ecanceled(void)
+{
+  static fdt_buf fb;
+  static uint8_t blob[4096];
+  static os_device_desc devs[2];
+  static os_resource res_pool[4];
+  static _Alignas(8) uint8_t arena[1024];
+  static const os_provider_entry provs[] =
+  {
+    { "g_w6_idem_dma_prov", &g_w6_idem_dma_prov.base, g_w6_dma_cfg_fields, 1u }
+  };
+  static const os_driver_entry drvs[] =
+  {
+    { "test,w6-noop", &g_w6_noop_drv, g_w6_noop_hw_fields, 1u, NULL, 0u, 0u }
+  };
+  static const os_family_entry fams[] =
+  {
+    { "spi", OS_FAMILY_SPI, 0u, 1u, NULL, 0u, OS_FAMILY_FLAG_SESSION_PARKED, NULL, 0u, 0u, NULL, NULL, NULL, NULL }
+  };
+  os_platform_boot_desc bd;
+  uint32_t blen;
+  const os_device_desc *dev;
+  int mode;
+
+  w6_clear_all_hooks();
+  reset_counters();
+  memset(&fb, 0, sizeof(fb));
+  fb_begin(&fb, "");
+  fb_prop_u32(&fb, "format-version", OS_DTB_FORMAT_VERSION);
+  fb.crc_sblk_off = (uint32_t)(fb.slen + 12u);
+  fb_prop_u32(&fb, "crc32", 0u);
+  fb.fp_sblk_off = (uint32_t)(fb.slen + 12u);
+  fb_prop_bytes(&fb, "firmware-fingerprint", k_test_fp, OS_DTB_FINGERPRINT_BYTES);
+  fb_begin(&fb, "chosen"); fb_end(&fb);
+  fb_begin(&fb, "aliases"); fb_end(&fb);
+  fb_begin(&fb, "providers");
+  fb_prop_u32(&fb, "count", 1u);
+  fb_begin(&fb, "g_w6_idem_dma_prov");
+  fb_prop_u32(&fb, "phandle", 1u);
+  fb_prop_str(&fb, "symbol", "g_w6_idem_dma_prov");
+  fb_prop_str(&fb, "resource-kind", "dma");
+  fb_prop_u32(&fb, "kind", OS_RESOURCE_DMA);
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_begin(&fb, "devices");
+  fb_prop_u32(&fb, "count", 1u);
+  fb_begin(&fb, "d0");
+  fb_prop_u32(&fb, "phandle", 2u);
+  fb_prop_str(&fb, "compatible", "test,w6-noop");
+  fb_prop_str(&fb, "family", "spi");
+  fb_prop_u32(&fb, "init-level", OS_INIT_LEVEL_BUS);
+  fb_begin(&fb, "resources");
+  fb_prop_u32(&fb, "count", 1u);
+  fb_begin(&fb, "item-0");
+  fb_prop_u32(&fb, "provider", 1u);
+  fb_prop_u32(&fb, "kind", OS_RESOURCE_DMA);
+  fb_begin(&fb, "config");
+  fb_prop_u32(&fb, "stream", 7u);
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_begin(&fb, "hw-config");
+  fb_prop_u32(&fb, "id", 1u);
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_w32(&fb, FDT_END);
+  blen = finalize_fdt(&fb, blob, sizeof(blob), NULL, NULL);
+  TEST_CHECK(blen > 40u);
+
+  memset(&bd, 0, sizeof(bd));
+  bd.drivers = drvs; bd.driver_count = 1u;
+  bd.providers = provs; bd.provider_count = 1u;
+  bd.families = fams; bd.family_count = 1u;
+  bd.devices = devs; bd.device_capacity = 2u;
+  bd.resource_pool = res_pool; bd.resource_capacity = 4u;
+  bd.config_arena = arena; bd.config_arena_bytes = sizeof(arena);
+  memcpy(bd.expected_fingerprint, k_test_fp, OS_DTB_FINGERPRINT_BYTES);
+
+  atomic_store(&g_w6_dma_stall_armed, false);
+  atomic_store(&g_w6_dma_exclusive, false);
+  TEST_CHECK(os_platform_boot(blob, blen, &bd).code == OS_OK);
+  dev = os_platform_find_by_name("d0");
+  TEST_CHECK(dev != NULL);
+
+  /* Mode 0: idempotent same-token provider; Mode 1: strict exclusive provider */
+  for (mode = 0; mode < 2; mode++)
+    {
+      struct w6_dma_worker_ctx wa = { dev, false, 0, OS_RESULT_OK, 0u, 0u };
+      struct w6_dma_worker_ctx wb = { dev, mode == 0, 0, OS_RESULT_OK, 0u, 0u };
+      w6_thread_t ta;
+      w6_thread_t tb;
+      os_dma_token tok = { NULL, 0u };
+
+      atomic_store(&g_w6_dma_res_calls, 0u);
+      atomic_store(&g_w6_dma_rel_calls, 0u);
+      atomic_store(&g_w6_dma_live, false);
+      atomic_store(&g_w6_dma_exclusive, mode == 1);
+      atomic_store(&g_w6_dma_in_reserve, 0);
+      atomic_store(&g_w6_dma_allow_exit, 0);
+      atomic_store(&g_w6_dma_stall_armed, true);
+
+      TEST_CHECK(w6_thread_start(&ta, w6_dma_reserve_worker, &wa));
+      while (atomic_load(&g_w6_dma_in_reserve) == 0)
+        {
+          w6_sleep_ms(1u);
+        }
+
+      TEST_CHECK(w6_thread_start(&tb, w6_dma_reserve_worker, &wb));
+      while (atomic_load(&wb.started) == 0)
+        {
+          w6_sleep_ms(1u);
+        }
+      w6_sleep_ms(40u); /* Let worker B hit dma_op_lock + TLS faults */
+      atomic_store(&g_w6_dma_allow_exit, 1);
+
+      w6_thread_join(ta);
+      w6_thread_join(tb);
+
+      TEST_CHECK(wa.res.code == OS_OK && wb.res.code == OS_OK);
+      TEST_CHECK(atomic_load(&g_w6_dma_res_calls) == 1u);
+      TEST_CHECK(atomic_load(&g_w6_dma_rel_calls) == 0u);
+      TEST_CHECK(atomic_load(&g_w6_dma_live));
+      if (mode == 0)
+        {
+          TEST_CHECK(wb.sem_init_hits >= 1u);
+          TEST_CHECK(wb.sem_wait_hits >= 2u);
+        }
+      TEST_CHECK(os_device_dma_token(dev, 0u, &tok).code == OS_OK && tok.slot == 7u);
+
+      /* First release drops refcount 2 -> 1 without releasing hardware token */
+      os_device_dma_release(dev);
+      TEST_CHECK(atomic_load(&g_w6_dma_rel_calls) == 0u && atomic_load(&g_w6_dma_live));
+      /* Second release drops refcount 1 -> 0 and calls dp->release once */
+      os_device_dma_release(dev);
+      TEST_CHECK(atomic_load(&g_w6_dma_rel_calls) == 1u && !atomic_load(&g_w6_dma_live));
+    }
+
+  atomic_store(&g_w6_dma_stall_armed, false);
+  os_platform_reset();
+  return 0;
+}
+
+/* [T-W6-BOOT-4] Wraparound guards, single CRC32, strict node schema & companion count */
+
+static uint8_t *g_w6_repair_blob;
+static uint32_t g_w6_repair_off;
+
+static void w6_repair_crc_on_reset(void)
+{
+  if (g_w6_repair_blob != NULL)
+    {
+      g_w6_repair_blob[g_w6_repair_off] ^= 0x01u;
+      g_w6_repair_blob = NULL;
+    }
+}
+
+struct w6_cc_cfg
+{
+  const uint32_t *channels;
+  uint32_t        retry_count;   /* unrelated *_count right after array! */
+  uint32_t        channel_count; /* non-adjacent companion count (like adc_stream)! */
+  const uint32_t *pins;
+  const uint32_t *pin_flags;
+  uint32_t        pin_count;     /* rank-2 match to pins, NOT rank-1 pin_flags! */
+};
+
+static struct w6_cc_cfg g_w6_cc_out;
+
+static os_result w6_cc_probe(const os_device_desc *dev, const struct w6_cc_cfg *cfg)
+{
+  (void)dev;
+  g_w6_cc_out = *cfg;
+  return OS_RESULT_OK;
+}
+OS_DRIVER(g_w6_cc_drv, struct w6_cc_cfg, w6_cc_probe);
+
+static const os_dtb_field_desc g_w6_cc_fields[] =
+{
+  { "channels", OS_DTB_FIELD_ARRAY_U32, offsetof(struct w6_cc_cfg, channels), sizeof(const uint32_t *), NULL, 0u, 4u, 4u },
+  { "retry_count", OS_DTB_FIELD_U32, offsetof(struct w6_cc_cfg, retry_count), 4u, NULL, 0u, 0u, 0u },
+  { "channel_count", OS_DTB_FIELD_U32, offsetof(struct w6_cc_cfg, channel_count), 4u, NULL, 0u, 0u, 0u },
+  { "pins", OS_DTB_FIELD_ARRAY_U32, offsetof(struct w6_cc_cfg, pins), sizeof(const uint32_t *), NULL, 0u, 4u, 4u },
+  { "pin_flags", OS_DTB_FIELD_ARRAY_U32, offsetof(struct w6_cc_cfg, pin_flags), sizeof(const uint32_t *), NULL, 0u, 4u, 8u },
+  { "pin_count", OS_DTB_FIELD_U32, offsetof(struct w6_cc_cfg, pin_count), 4u, NULL, 0u, 0u, 0u }
+};
+
+struct w6_priv_stub
+{
+  uint64_t word;
+};
+
+static os_result w6_priv_probe(const os_device_desc *dev, const struct w6_noop_hw_cfg *cfg)
+{
+  (void)dev;
+  (void)cfg;
+  return OS_RESULT_OK;
+}
+OS_DRIVER_WITH_PRIV(g_w6_priv_drv, struct w6_noop_hw_cfg, struct w6_priv_stub, w6_priv_probe);
+
+static uint32_t w6_build_strict_dtb(int inject_case, uint8_t *out, size_t cap)
+{
+  static fdt_buf fb;
+  memset(&fb, 0, sizeof(fb));
+  fb_begin(&fb, "");
+  fb_prop_u32(&fb, "format-version", OS_DTB_FORMAT_VERSION);
+  fb.crc_sblk_off = (uint32_t)(fb.slen + 12u);
+  fb_prop_u32(&fb, "crc32", 0u);
+  fb.fp_sblk_off = (uint32_t)(fb.slen + 12u);
+  fb_prop_bytes(&fb, "firmware-fingerprint", k_test_fp, OS_DTB_FINGERPRINT_BYTES);
+  if (inject_case == 1) fb_prop_u32(&fb, "bogus-root", 1u);
+  if (inject_case == 2) { fb_begin(&fb, "bogus-root-node"); fb_end(&fb); }
+
+  fb_begin(&fb, "chosen");
+  if (inject_case == 3) fb_prop_u32(&fb, "bogus-chosen", 1u);
+  if (inject_case == 4) { fb_begin(&fb, "bogus-chosen-sub"); fb_end(&fb); }
+  fb_end(&fb);
+
+  fb_begin(&fb, "aliases");
+  fb_end(&fb);
+
+  fb_begin(&fb, "providers");
+  fb_prop_u32(&fb, "count", 1u);
+  if (inject_case == 5) fb_prop_u32(&fb, "bogus-provs", 1u);
+  fb_begin(&fb, "g_mock_clk_prov");
+  fb_prop_u32(&fb, "phandle", 1u);
+  fb_prop_str(&fb, "symbol", "g_mock_clk_prov");
+  fb_prop_str(&fb, "resource-kind", inject_case == 13 ? "dma" : "clock");
+  fb_prop_u32(&fb, "kind", OS_RESOURCE_CLOCK);
+  if (inject_case == 6) fb_prop_u32(&fb, "bogus-prov-prop", 1u);
+  if (inject_case == 7) { fb_begin(&fb, "bogus-prov-sub"); fb_end(&fb); }
+  fb_end(&fb);
+  fb_end(&fb);
+
+  fb_begin(&fb, "devices");
+  fb_prop_u32(&fb, "count", 1u);
+  if (inject_case == 8) fb_prop_u32(&fb, "bogus-devs", 1u);
+  fb_begin(&fb, "d0");
+  fb_prop_u32(&fb, "phandle", 2u);
+  fb_prop_str(&fb, "compatible", "test,w6-noop");
+  fb_prop_str(&fb, "family", "none");
+  fb_prop_u32(&fb, "init-level", OS_INIT_LEVEL_BUS);
+  if (inject_case == 9) fb_prop_u32(&fb, "bogus-dev-prop", 1u);
+  if (inject_case == 10) { fb_begin(&fb, "bogus-dev-sub"); fb_end(&fb); }
+  fb_begin(&fb, "resources");
+  fb_prop_u32(&fb, "count", 1u);
+  if (inject_case == 14) fb_prop_u32(&fb, "bogus-res", 1u);
+  fb_begin(&fb, "item-0");
+  fb_prop_u32(&fb, "provider", 1u);
+  fb_prop_u32(&fb, "kind", OS_RESOURCE_CLOCK);
+  if (inject_case == 11) fb_prop_u32(&fb, "bogus-ritem-prop", 1u);
+  if (inject_case == 12) { fb_begin(&fb, "bogus-ritem-sub"); fb_end(&fb); }
+  fb_begin(&fb, "config");
+  fb_prop_u32(&fb, "clk_id", 1u);
+  fb_prop_u64(&fb, "rate_hz", UINT64_C(1000000));
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_begin(&fb, "hw-config");
+  fb_prop_u32(&fb, "id", 42u);
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_w32(&fb, FDT_END);
+  return finalize_fdt(&fb, out, cap, NULL, NULL);
+}
+
+static uint32_t w6_build_cc_dtb(uint32_t ch_cnt, uint32_t retry_cnt,
+                                uint32_t pin_cnt, uint8_t *out, size_t cap)
+{
+  static fdt_buf fb;
+  uint8_t two_u32[8];
+  uint8_t four_u32[16];
+
+  write_be32(two_u32 + 0u, 10u);
+  write_be32(two_u32 + 4u, 20u);
+  write_be32(four_u32 + 0u, 1u);
+  write_be32(four_u32 + 4u, 2u);
+  write_be32(four_u32 + 8u, 3u);
+  write_be32(four_u32 + 12u, 4u);
+
+  memset(&fb, 0, sizeof(fb));
+  fb_begin(&fb, "");
+  fb_prop_u32(&fb, "format-version", OS_DTB_FORMAT_VERSION);
+  fb.crc_sblk_off = (uint32_t)(fb.slen + 12u);
+  fb_prop_u32(&fb, "crc32", 0u);
+  fb.fp_sblk_off = (uint32_t)(fb.slen + 12u);
+  fb_prop_bytes(&fb, "firmware-fingerprint", k_test_fp, OS_DTB_FINGERPRINT_BYTES);
+  fb_begin(&fb, "chosen"); fb_end(&fb);
+  fb_begin(&fb, "aliases"); fb_end(&fb);
+  fb_begin(&fb, "providers"); fb_prop_u32(&fb, "count", 0u); fb_end(&fb);
+  fb_begin(&fb, "devices");
+  fb_prop_u32(&fb, "count", 1u);
+  fb_begin(&fb, "cc0");
+  fb_prop_u32(&fb, "phandle", 1u);
+  fb_prop_str(&fb, "compatible", "test,w6-cc");
+  fb_prop_str(&fb, "family", "none");
+  fb_prop_u32(&fb, "init-level", OS_INIT_LEVEL_BUS);
+  fb_begin(&fb, "resources"); fb_prop_u32(&fb, "count", 0u); fb_end(&fb);
+  fb_begin(&fb, "hw-config");
+  fb_prop_bytes(&fb, "channels", two_u32, sizeof(two_u32));
+  fb_prop_u32(&fb, "retry_count", retry_cnt);
+  fb_prop_u32(&fb, "channel_count", ch_cnt);
+  fb_prop_bytes(&fb, "pins", two_u32, sizeof(two_u32));
+  fb_prop_bytes(&fb, "pin_flags", four_u32, sizeof(four_u32));
+  fb_prop_u32(&fb, "pin_count", pin_cnt);
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_end(&fb);
+  fb_w32(&fb, FDT_END);
+  return finalize_fdt(&fb, out, cap, NULL, NULL);
+}
+
+static int test_w6_boot_4_wrap_single_crc_strict_schema_and_companion_count(void)
+{
+  static uint8_t dtb_buf[16384];
+  static uint8_t part_buf[16384];
+  static os_device_desc devs[2];
+  static os_resource rpool[4];
+  static _Alignas(8) uint8_t arena[1024];
+  dtb_mut_opts opts;
+  uint32_t dtb_len;
+  uint32_t crc_off;
+  uint32_t fp_off;
+  os_platform_boot_desc bd;
+  uint32_t before;
+
+  w6_clear_all_hooks();
+  reset_counters();
+  memset(&opts, 0, sizeof(opts));
+  opts.tx_only_uart = true;
+  dtb_len = build_test_dtb(&opts, dtb_buf, sizeof(dtb_buf));
+  crc_off = g_last_crc_off;
+  fp_off = g_last_fp_off;
+  TEST_CHECK(dtb_len > 40u);
+  bd = make_boot_desc(dtb_buf, dtb_len);
+
+  /* 4a. High-address pointer / alignment / pool wraparound rejections (zero deref) */
+  TEST_CHECK(!os_dtb_valid((const uint8_t *)(uintptr_t)(UINTPTR_MAX - 16u), 64u, k_test_fp));
+
+  {
+    os_platform_boot_desc wbd = bd;
+    wbd.config_arena = (uint8_t *)(uintptr_t)(UINTPTR_MAX - 4u);
+    wbd.config_arena_bytes = 64u;
+    TEST_CHECK(os_platform_boot(dtb_buf, dtb_len, &wbd).code == OS_NO_MEMORY);
+
+    wbd = bd;
+    wbd.devices = (os_device_desc *)(uintptr_t)(UINTPTR_MAX - 8u);
+    wbd.device_capacity = 4u;
+    TEST_CHECK(os_platform_boot(dtb_buf, dtb_len, &wbd).code == OS_NO_MEMORY);
+
+    wbd = bd;
+    wbd.resource_pool = (os_resource *)(uintptr_t)(UINTPTR_MAX - 8u);
+    wbd.resource_capacity = 4u;
+    TEST_CHECK(os_platform_boot(dtb_buf, dtb_len, &wbd).code == OS_NO_MEMORY);
+
+    wbd = bd;
+    wbd.aliases = (os_alias_entry *)(uintptr_t)(UINTPTR_MAX - 8u);
+    wbd.alias_count = 2u;
+    TEST_CHECK(os_platform_boot(dtb_buf, dtb_len, &wbd).code == OS_NO_MEMORY);
+  }
+
+  /* allocate_storage_slice wrap: (i) range wrap, (ii) alignment wrap cur_addr + (align-1) */
+  {
+    os_storage_pool_desc wrap_pools[2];
+    os_platform_boot_desc wbd = bd;
+
+    memset(wrap_pools, 0, sizeof(wrap_pools));
+    wrap_pools[0].name = "wrap_range";
+    wrap_pools[0].memory_domain = "D2_SRAM1";
+    wrap_pools[0].buffer = (uint8_t *)(uintptr_t)(UINTPTR_MAX - 3u);
+    wrap_pools[0].bytes = 1024u;
+    wrap_pools[0].align = 32u;
+    wrap_pools[0].family = OS_FAMILY_NONE;
+
+    /* base + bytes == UINTPTR_MAX (no range wrap), but align=32 wraps cur_addr + 31! */
+    wrap_pools[1].name = "wrap_align";
+    wrap_pools[1].memory_domain = "D2_SRAM1";
+    wrap_pools[1].buffer = (uint8_t *)(uintptr_t)(UINTPTR_MAX - 15u);
+    wrap_pools[1].bytes = 15u;
+    wrap_pools[1].align = 1u;
+    wrap_pools[1].family = OS_FAMILY_NONE;
+
+    wbd.storage_pools = wrap_pools;
+    wbd.storage_pool_count = 2u;
+    reset_counters();
+    TEST_CHECK(os_platform_boot(dtb_buf, dtb_len, &wbd).code == OS_NO_MEMORY);
+  }
+
+  /* fam_entry->dev_pool & drv_entry->priv_pool high-address wraparound */
+  {
+    os_family_entry wrap_fams[4];
+    os_platform_boot_desc wbd = bd;
+    memcpy(wrap_fams, g_test_families, sizeof(g_test_families));
+    wrap_fams[0].dev_pool = (uint8_t *)(uintptr_t)(UINTPTR_MAX - 8u);
+    wrap_fams[0].dev_stride = 64u;
+    wrap_fams[0].dev_capacity = 2u;
+    wbd.families = wrap_fams;
+    reset_counters();
+    TEST_CHECK(os_platform_boot(dtb_buf, dtb_len, &wbd).code == OS_NO_MEMORY);
+  }
+  {
+    const os_driver_entry pdrv[] =
+    {
+      { "test,w6-noop", &g_w6_priv_drv, g_w6_noop_hw_fields, 1u,
+        (uint8_t *)((uintptr_t)(UINTPTR_MAX - 7u) & ~(uintptr_t)7u), 2u, 64u }
+    };
+    os_platform_boot_desc pbd;
+    uint32_t plen = w6_build_strict_dtb(0, part_buf, sizeof(part_buf));
+    memset(&pbd, 0, sizeof(pbd));
+    pbd.drivers = pdrv; pbd.driver_count = 1u;
+    pbd.providers = g_test_providers; pbd.provider_count = 1u;
+    pbd.devices = devs; pbd.device_capacity = 2u;
+    pbd.resource_pool = rpool; pbd.resource_capacity = 4u;
+    pbd.config_arena = arena; pbd.config_arena_bytes = sizeof(arena);
+    memcpy(pbd.expected_fingerprint, k_test_fp, OS_DTB_FINGERPRINT_BYTES);
+    reset_counters();
+    TEST_CHECK(os_platform_boot(part_buf, plen, &pbd).code == OS_NO_MEMORY);
+  }
+
+  /* Truncated FDT_PROP with prop_len = 0xFFFFFFFCu (would wrap 32-bit padded add!) */
+  {
+    uint8_t bad_fdt[80];
+    memset(bad_fdt, 0, sizeof(bad_fdt));
+    write_be32(bad_fdt + 0x00u, FDT_MAGIC);
+    write_be32(bad_fdt + 0x04u, sizeof(bad_fdt));
+    write_be32(bad_fdt + 0x08u, 56u); /* off_struct */
+    write_be32(bad_fdt + 0x0Cu, 76u); /* off_strings */
+    write_be32(bad_fdt + 0x10u, 40u); /* off_rsvmap */
+    write_be32(bad_fdt + 0x14u, 17u);
+    write_be32(bad_fdt + 0x18u, 16u);
+    write_be32(bad_fdt + 0x20u, 4u);  /* size_strings */
+    write_be32(bad_fdt + 0x24u, 20u); /* size_struct */
+    write_be32(bad_fdt + 56u, FDT_BEGIN_NODE);
+    write_be32(bad_fdt + 60u, 0u);
+    write_be32(bad_fdt + 64u, FDT_PROP);
+    write_be32(bad_fdt + 68u, UINT32_C(0xFFFFFFFC));
+    write_be32(bad_fdt + 72u, 0u);
+    bad_fdt[76] = 'a';
+    TEST_CHECK(!os_dtb_valid(bad_fdt, sizeof(bad_fdt), k_test_fp));
+  }
+
+  /* 4b. Single-pass FDT CRC32 check count assertion (== 1 on valid external DTB!) */
+  reset_counters();
+  before = os_dtb_host_crc32_call_count();
+  TEST_CHECK(os_platform_boot_partition(dtb_buf, dtb_len, &bd).code == OS_OK);
+  TEST_CHECK(os_dtb_host_crc32_call_count() - before == 1u);
+  TEST_CHECK(os_platform_get_boot_flags() == OS_BOOT_FLAG_NONE);
+
+  reset_counters();
+  before = os_dtb_host_crc32_call_count();
+  TEST_CHECK(os_platform_boot_late(dtb_buf, dtb_len, &bd).code == OS_OK);
+  TEST_CHECK(os_dtb_host_crc32_call_count() - before == 1u);
+
+  /* Erased 0xFF fallback: 0 CRC on external + 1 CRC on embedded default = 1 */
+  memset(part_buf, 0xFF, 256u);
+  reset_counters();
+  before = os_dtb_host_crc32_call_count();
+  TEST_CHECK(os_platform_boot_partition(part_buf, 256u, &bd).code == OS_OK);
+  TEST_CHECK(os_dtb_host_crc32_call_count() - before == 1u);
+  TEST_CHECK(os_platform_get_boot_flags() == OS_BOOT_FLAG_FALLBACK_DTB);
+
+  /* Corrupt CRC fallback: 1 CRC on external + 1 CRC on default = 2 */
+  memcpy(part_buf, dtb_buf, dtb_len);
+  part_buf[crc_off] ^= 0x01u;
+  reset_counters();
+  before = os_dtb_host_crc32_call_count();
+  TEST_CHECK(os_platform_boot_partition(part_buf, dtb_len, &bd).code == OS_OK);
+  TEST_CHECK(os_dtb_host_crc32_call_count() - before == 2u);
+  TEST_CHECK(os_platform_get_boot_flags() == OS_BOOT_FLAG_FALLBACK_DTB);
+
+  /* Fingerprint mismatch fallback: 1 CRC on external + 1 CRC on default = 2 */
+  memcpy(part_buf, dtb_buf, dtb_len);
+  part_buf[fp_off] ^= 0x5Au;
+  write_be32(part_buf + crc_off, crc32_ieee_slot(part_buf, dtb_len, crc_off));
+  reset_counters();
+  before = os_dtb_host_crc32_call_count();
+  TEST_CHECK(os_platform_boot_partition(part_buf, dtb_len, &bd).code == OS_OK);
+  TEST_CHECK(os_dtb_host_crc32_call_count() - before == 2u);
+  TEST_CHECK(os_platform_get_boot_flags() ==
+             (OS_BOOT_FLAG_FALLBACK_DTB | OS_BOOT_FLAG_FINGERPRINT_MISMATCH));
+
+  /* Hot-reboot black-box proof: no pre-teardown os_dtb_check() runs before reset() */
+  {
+    os_family_entry repair_fams[4];
+    os_platform_boot_desc rbd = bd;
+    memcpy(repair_fams, g_test_families, sizeof(g_test_families));
+    repair_fams[2].reset = w6_repair_crc_on_reset;
+    rbd.families = repair_fams;
+    reset_counters();
+    TEST_CHECK(os_platform_boot(dtb_buf, dtb_len, &rbd).code == OS_OK);
+    memcpy(part_buf, dtb_buf, dtb_len);
+    part_buf[crc_off] ^= 0x01u; /* Repaired during teardown reset()! */
+    g_w6_repair_blob = part_buf;
+    g_w6_repair_off = crc_off;
+    before = os_dtb_host_crc32_call_count();
+    TEST_CHECK(os_platform_boot_partition(part_buf, dtb_len, &rbd).code == OS_OK);
+    TEST_CHECK(os_platform_get_boot_flags() == OS_BOOT_FLAG_NONE);
+    TEST_CHECK(os_dtb_host_crc32_call_count() - before == 1u);
+    g_w6_repair_blob = NULL;
+    os_platform_reset();
+  }
+
+  /* 4c. Strict rejection of unexpected properties/subnodes on structural nodes */
+  {
+    static const os_driver_entry sdrvs[] =
+    {
+      { "test,w6-noop", &g_w6_noop_drv, g_w6_noop_hw_fields, 1u, NULL, 0u, 0u }
+    };
+    os_platform_boot_desc sbd;
+    int c;
+
+    memset(&sbd, 0, sizeof(sbd));
+    sbd.drivers = sdrvs; sbd.driver_count = 1u;
+    sbd.providers = g_test_providers; sbd.provider_count = 1u;
+    sbd.devices = devs; sbd.device_capacity = 2u;
+    sbd.resource_pool = rpool; sbd.resource_capacity = 4u;
+    sbd.config_arena = arena; sbd.config_arena_bytes = sizeof(arena);
+    memcpy(sbd.expected_fingerprint, k_test_fp, OS_DTB_FINGERPRINT_BYTES);
+
+    for (c = 0; c <= 14; c++)
+      {
+        uint32_t slen = w6_build_strict_dtb(c, part_buf, sizeof(part_buf));
+        os_result sres;
+        TEST_CHECK(slen > 40u);
+        reset_counters();
+        sres = os_platform_boot(part_buf, slen, &sbd);
+        if (c == 0)
+          {
+            TEST_CHECK(sres.code == OS_OK);
+          }
+        else if (c == 4)
+          {
+            TEST_CHECK(sres.code == OS_INVALID_ARGUMENT);
+          }
+        else
+          {
+            TEST_CHECK(sres.code == OS_TYPE_MISMATCH);
+          }
+      }
+  }
+
+  /* 4d. Order-independent, stem-ranked companion count validation */
+  {
+    static const os_driver_entry cdrvs[] =
+    {
+      { "test,w6-cc", &g_w6_cc_drv, g_w6_cc_fields, 6u, NULL, 0u, 0u }
+    };
+    os_platform_boot_desc cbd;
+    uint32_t clen;
+
+    memset(&cbd, 0, sizeof(cbd));
+    cbd.drivers = cdrvs; cbd.driver_count = 1u;
+    cbd.devices = devs; cbd.device_capacity = 2u;
+    cbd.resource_pool = rpool; cbd.resource_capacity = 4u;
+    cbd.config_arena = arena; cbd.config_arena_bytes = sizeof(arena);
+    memcpy(cbd.expected_fingerprint, k_test_fp, OS_DTB_FINGERPRINT_BYTES);
+
+    /* Valid: retry_count=7 unrelated to channels(2); pin_count=2 matches pins(2), not pin_flags(4) */
+    clen = w6_build_cc_dtb(2u, 7u, 2u, part_buf, sizeof(part_buf));
+    reset_counters();
+    TEST_CHECK(os_platform_boot(part_buf, clen, &cbd).code == OS_OK);
+    TEST_CHECK(g_w6_cc_out.retry_count == 7u && g_w6_cc_out.channel_count == 2u &&
+               g_w6_cc_out.pin_count == 2u);
+
+    /* Non-adjacent channel_count mismatch MUST be rejected (fixes adc_stream blind spot) */
+    clen = w6_build_cc_dtb(3u, 7u, 2u, part_buf, sizeof(part_buf));
+    reset_counters();
+    TEST_CHECK(os_platform_boot(part_buf, clen, &cbd).code == OS_CONFIG_CONFLICT);
+
+    /* pin_count matching pin_flags(4) instead of rank-2 pins(2) MUST be rejected */
+    clen = w6_build_cc_dtb(2u, 7u, 4u, part_buf, sizeof(part_buf));
+    reset_counters();
+    TEST_CHECK(os_platform_boot(part_buf, clen, &cbd).code == OS_CONFIG_CONFLICT);
+  }
+
+  reset_counters();
+  return 0;
+}
+
 int main(void)
 {
   uint8_t valid_dtb[16384];
@@ -3793,6 +4816,10 @@ int main(void)
   TEST_CHECK(test_drv_priv_pool_and_dynamic_caps() == 0);
   TEST_CHECK(test_scalar_cell_array_decoding() == 0);
   TEST_CHECK(test_scalar_cell_array_extended() == 0);
+  TEST_CHECK(test_w6_boot_1_running_gate_toctou() == 0);
+  TEST_CHECK(test_w6_boot_2_metadata_concurrency_and_resolve_order() == 0);
+  TEST_CHECK(test_w6_boot_3_dma_reserve_toctou_and_tls_ecanceled() == 0);
+  TEST_CHECK(test_w6_boot_4_wrap_single_crc_strict_schema_and_companion_count() == 0);
 
   os_platform_reset();
   os_uart_family_reset();

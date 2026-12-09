@@ -172,12 +172,11 @@ static int test_registry(void)
              OS_INVALID_ARGUMENT);
   TEST_CHECK(os_typed_reg_add(&g_static_reg, NULL).code ==
              OS_INVALID_ARGUMENT);
-  TEST_CHECK(os_typed_reg_find(NULL, 1u) == NULL);
-  TEST_CHECK(os_typed_reg_find(&g_static_reg, 0u) == NULL);
   TEST_CHECK(os_typed_reg_find_locked(NULL, 1u) == NULL);
+  flags = spin_lock_irqsave(&g_static_reg.lock);
   TEST_CHECK(os_typed_reg_find_locked(&g_static_reg, 0u) == NULL);
-  TEST_CHECK(os_typed_reg_reset(NULL) == NULL);
-  TEST_CHECK(os_typed_reg_reset(&g_static_reg) == NULL);
+  TEST_CHECK(os_typed_reg_find_locked(&g_static_reg, 1u) == NULL);
+  spin_unlock_irqrestore(&g_static_reg.lock, flags);
 
   /* Register 3 intrusive devices */
   for (i = 0u; i < 3u; i++)
@@ -188,28 +187,25 @@ static int test_registry(void)
       TEST_CHECK(devs[i].reg_node.slot == (uint16_t)(i + 1u));
     }
 
-  /* Find unlocked & locked + container recovery */
+  /* Find locked + non-zero-offset container recovery */
   for (i = 0u; i < 3u; i++)
     {
       mock_reg_dev *recovered;
-
-      found = os_typed_reg_find(&g_static_reg, (uint16_t)(i + 1u));
-      TEST_CHECK(found == &devs[i].reg_node);
-      recovered = OS_CONTAINER_OF(found, mock_reg_dev, reg_node);
-      TEST_CHECK(recovered == &devs[i]);
-      TEST_CHECK(recovered->id == 100u + i);
 
       flags = spin_lock_irqsave(&g_static_reg.lock);
       found = os_typed_reg_find_locked(&g_static_reg, (uint16_t)(i + 1u));
       spin_unlock_irqrestore(&g_static_reg.lock, flags);
       TEST_CHECK(found == &devs[i].reg_node);
+      recovered = OS_CONTAINER_OF(found, mock_reg_dev, reg_node);
+      TEST_CHECK(recovered == &devs[i]);
+      TEST_CHECK(recovered->id == 100u + i);
     }
 
-  TEST_CHECK(os_typed_reg_find(&g_static_reg, 4u) == NULL);
-  TEST_CHECK(os_typed_reg_find(&g_static_reg, 0u) == NULL);
+  flags = spin_lock_irqsave(&g_static_reg.lock);
+  TEST_CHECK(os_typed_reg_find_locked(&g_static_reg, 4u) == NULL);
+  TEST_CHECK(os_typed_reg_find_locked(&g_static_reg, 0u) == NULL);
 
   /* Slot exhaustion at UINT16_MAX returns OS_NO_MEMORY without corruption */
-  flags = spin_lock_irqsave(&g_static_reg.lock);
   g_static_reg.next_slot = UINT16_MAX;
   spin_unlock_irqrestore(&g_static_reg.lock, flags);
 
@@ -218,17 +214,23 @@ static int test_registry(void)
   TEST_CHECK(res.code == OS_NO_MEMORY);
   TEST_CHECK(res.domain == OS_DOMAIN_CORE);
   TEST_CHECK(extra.reg_node.slot == 0u);
-  TEST_CHECK(os_typed_reg_find(&g_static_reg, 1u) == &devs[0].reg_node);
-  TEST_CHECK(os_typed_reg_find(&g_static_reg, 3u) == &devs[2].reg_node);
 
-  /* Reset returns old head cleanly and clears registry state */
-  head = os_typed_reg_reset(&g_static_reg);
+  flags = spin_lock_irqsave(&g_static_reg.lock);
+  TEST_CHECK(os_typed_reg_find_locked(&g_static_reg, 1u) == &devs[0].reg_node);
+  TEST_CHECK(os_typed_reg_find_locked(&g_static_reg, 3u) == &devs[2].reg_node);
+
+  /* Locked detach returns old head cleanly and clears registry state */
+  head = g_static_reg.head;
+  g_static_reg.head = NULL;
+  g_static_reg.next_slot = 0u;
+  TEST_CHECK(os_typed_reg_find_locked(&g_static_reg, 1u) == NULL);
+  TEST_CHECK(os_typed_reg_find_locked(&g_static_reg, 2u) == NULL);
+  TEST_CHECK(os_typed_reg_find_locked(&g_static_reg, 3u) == NULL);
+  spin_unlock_irqrestore(&g_static_reg.lock, flags);
+
   TEST_CHECK(head != NULL);
   TEST_CHECK(g_static_reg.head == NULL);
   TEST_CHECK(g_static_reg.next_slot == 0u);
-  TEST_CHECK(os_typed_reg_find(&g_static_reg, 1u) == NULL);
-  TEST_CHECK(os_typed_reg_find(&g_static_reg, 2u) == NULL);
-  TEST_CHECK(os_typed_reg_find(&g_static_reg, 3u) == NULL);
 
   for (cur = head; cur != NULL; )
     {
@@ -250,8 +252,13 @@ static int test_registry(void)
   res = os_typed_reg_add(&g_static_reg, &devs[0].reg_node);
   TEST_CHECK(res.code == OS_OK);
   TEST_CHECK(devs[0].reg_node.slot == 1u);
-  TEST_CHECK(os_typed_reg_find(&g_static_reg, 1u) == &devs[0].reg_node);
-  (void)os_typed_reg_reset(&g_static_reg);
+  flags = spin_lock_irqsave(&g_static_reg.lock);
+  TEST_CHECK(os_typed_reg_find_locked(&g_static_reg, 1u) == &devs[0].reg_node);
+  g_static_reg.head = NULL;
+  g_static_reg.next_slot = 0u;
+  spin_unlock_irqrestore(&g_static_reg.lock, flags);
+  devs[0].reg_node.next = NULL;
+  devs[0].reg_node.slot = 0u;
 
   return 0;
 }
@@ -312,13 +319,17 @@ static int test_session_lifecycle(void)
   session_worker_ctx wctx;
   test_thread_t th;
 
-  /* Invalid arguments */
+  /* Invalid arguments & slot == 0u pre-publish initialization */
   TEST_CHECK(os_typed_session_init(NULL, 1u).code == OS_INVALID_ARGUMENT);
-  TEST_CHECK(os_typed_session_init(&s, 0u).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_typed_session_init(&s, 0u).code == OS_OK);
+  TEST_CHECK(s.slot == 0u);
+  TEST_CHECK(os_typed_session_open_immediate(&s, &h1, OS_DOMAIN_UART).code ==
+             OS_NOT_FOUND);
+  TEST_CHECK(h1 == 0u);
   TEST_CHECK(os_typed_session_init(&s, 7u).code == OS_OK);
-  TEST_CHECK(os_typed_session_try_open(NULL, &h1, OS_DOMAIN_UART).code ==
+  TEST_CHECK(os_typed_session_open_immediate(NULL, &h1, OS_DOMAIN_UART).code ==
              OS_INVALID_ARGUMENT);
-  TEST_CHECK(os_typed_session_try_open(&s, NULL, OS_DOMAIN_UART).code ==
+  TEST_CHECK(os_typed_session_open_immediate(&s, NULL, OS_DOMAIN_UART).code ==
              OS_INVALID_ARGUMENT);
 
   /* Closed session rejects ops, abort, close */
@@ -329,20 +340,20 @@ static int test_session_lifecycle(void)
   TEST_CHECK(os_typed_session_begin_close(&s, os_handle_pack(7u, 1u), OS_DOMAIN_UART).code ==
              OS_NOT_FOUND);
 
-  /* ISR rejected on try_open */
+  /* ISR rejected on open_immediate */
   g_host_in_isr = true;
-  res = os_typed_session_try_open(&s, &h1, OS_DOMAIN_UART);
+  res = os_typed_session_open_immediate(&s, &h1, OS_DOMAIN_UART);
   g_host_in_isr = false;
   TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_UART);
   TEST_CHECK(h1 == 0u);
 
   /* Open & double-open OS_BUSY */
-  res = os_typed_session_try_open(&s, &h1, OS_DOMAIN_UART);
+  res = os_typed_session_open_immediate(&s, &h1, OS_DOMAIN_UART);
   TEST_CHECK(res.code == OS_OK);
   TEST_CHECK(os_handle_unpack(h1, &slot, &gen1));
   TEST_CHECK(slot == 7u && gen1 != 0u);
 
-  res = os_typed_session_try_open(&s, &dummy_h, OS_DOMAIN_UART);
+  res = os_typed_session_open_immediate(&s, &dummy_h, OS_DOMAIN_UART);
   TEST_CHECK(res.code == OS_BUSY && res.domain == OS_DOMAIN_UART);
   TEST_CHECK(dummy_h == 0u);
 
@@ -381,7 +392,7 @@ static int test_session_lifecycle(void)
    */
   res = os_typed_session_begin_close(&s, h1, OS_DOMAIN_UART);
   TEST_CHECK(res.code == OS_OK);
-  TEST_CHECK(s.closing);
+  TEST_CHECK(os_typed_session_is_closing_locked(&s));
   /* While closing, second begin_close and new acquire_op are rejected */
   TEST_CHECK(os_typed_session_begin_close(&s, h1, OS_DOMAIN_UART).code ==
              OS_NOT_FOUND);
@@ -390,14 +401,16 @@ static int test_session_lifecycle(void)
 
   res = os_typed_session_wait_quiesce(&s, OS_DEADLINE_IMMEDIATE, OS_DOMAIN_UART);
   TEST_CHECK(res.code == OS_TIMEOUT && res.domain == OS_DOMAIN_UART);
-  TEST_CHECK(s.open && !s.closing && s.quiesce_waiters == 0u);
+  TEST_CHECK(os_typed_session_is_active_locked(&s) &&
+             !os_typed_session_has_waiters_locked(&s));
 
-  /* 2) Finite deadline timeout ALSO rolls back closing=false cleanly */
+  /* 2) Finite deadline timeout ALSO rolls back closing cleanly */
   res = os_typed_session_begin_close(&s, h1, OS_DOMAIN_UART);
   TEST_CHECK(res.code == OS_OK);
   res = os_typed_session_wait_quiesce(&s, OS_DEADLINE_MS(25), OS_DOMAIN_UART);
   TEST_CHECK(res.code == OS_TIMEOUT && res.domain == OS_DOMAIN_UART);
-  TEST_CHECK(s.open && !s.closing && s.quiesce_waiters == 0u);
+  TEST_CHECK(os_typed_session_is_active_locked(&s) &&
+             !os_typed_session_has_waiters_locked(&s));
 
   /* Handle MUST remain 100% usable after close timeout rollback */
   {
@@ -425,7 +438,7 @@ static int test_session_lifecycle(void)
   TEST_CHECK(res.code == OS_OK);
   res = os_typed_session_wait_quiesce(&s, OS_DEADLINE_MS(500), OS_DOMAIN_UART);
   TEST_CHECK(res.code == OS_OK);
-  TEST_CHECK(s.active_ops == 0u && s.quiesce_waiters == 0u);
+  TEST_CHECK(s.active_ops == 0u && !os_typed_session_has_waiters_locked(&s));
   os_typed_session_finish_close(&s);
 
   TEST_CHECK(test_thread_join(th));
@@ -438,7 +451,7 @@ static int test_session_lifecycle(void)
   TEST_CHECK(os_typed_session_begin_close(&s, h1, OS_DOMAIN_UART).code ==
              OS_NOT_FOUND);
 
-  res = os_typed_session_try_open(&s, &h2, OS_DOMAIN_UART);
+  res = os_typed_session_open_immediate(&s, &h2, OS_DOMAIN_UART);
   TEST_CHECK(res.code == OS_OK);
   TEST_CHECK(os_handle_unpack(h2, &slot, &gen2));
   TEST_CHECK(slot == 7u && gen2 != 0u && gen2 != gen1 && h2 != h1);
@@ -464,12 +477,12 @@ static int test_session_lifecycle(void)
   {
     irqstate_t flags;
     uint32_t h3 = 0u;
-    uint32_t wake = 0u;
+    os_typed_waiter *wake = NULL;
 
     TEST_CHECK(os_typed_session_is_idle_locked(NULL));
     TEST_CHECK(!os_typed_session_try_enter_op_locked(NULL));
-    TEST_CHECK(os_typed_session_leave_op_locked(NULL) == 0u);
-    os_typed_session_notify_quiesce(NULL, 1u);
+    TEST_CHECK(os_typed_session_leave_op_locked(NULL) == NULL);
+    os_typed_wq_post(NULL);
 
     /* Closed session rejects try_enter_op_locked */
     flags = spin_lock_irqsave(&s.lock);
@@ -477,7 +490,8 @@ static int test_session_lifecycle(void)
     TEST_CHECK(!os_typed_session_try_enter_op_locked(&s));
     spin_unlock_irqrestore(&s.lock, flags);
 
-    TEST_CHECK(os_typed_session_try_open(&s, &h3, OS_DOMAIN_UART).code == OS_OK);
+    TEST_CHECK(os_typed_session_open_immediate(&s, &h3, OS_DOMAIN_UART).code ==
+               OS_OK);
 
     /* Succeeds in simulated ISR context under s.lock */
     g_host_in_isr = true;
@@ -497,35 +511,39 @@ static int test_session_lifecycle(void)
     wake = os_typed_session_leave_op_locked(&s);
     TEST_CHECK(os_typed_session_is_idle_locked(&s));
     spin_unlock_irqrestore(&s.lock, flags);
-    os_typed_session_notify_quiesce(&s, wake);
+    os_typed_wq_post(wake);
 
     TEST_CHECK(os_typed_session_wait_quiesce(&s, OS_DEADLINE_IMMEDIATE,
                                              OS_DOMAIN_UART).code == OS_OK);
     os_typed_session_finish_close(&s);
 
     /* os_typed_session_cancel_close{_locked} rollback semantics */
-    os_typed_session_cancel_close_locked(NULL);
+    TEST_CHECK(os_typed_session_cancel_close_locked(NULL) == NULL);
     os_typed_session_cancel_close(NULL);
 
-    /* Closed session marked closing (e.g. family_reset) stays closing */
+    /* Closed session marked force_reset stays resetting */
     flags = spin_lock_irqsave(&s.lock);
-    TEST_CHECK(!s.open);
-    s.closing = true;
-    os_typed_session_cancel_close_locked(&s);
-    TEST_CHECK(s.closing);
-    s.closing = false;
+    TEST_CHECK(!os_typed_session_has_handle_locked(&s));
+    os_typed_session_mark_force_reset_locked(&s);
+    TEST_CHECK(os_typed_session_cancel_close_locked(&s) == NULL);
+    TEST_CHECK(os_typed_session_is_closing_locked(&s));
+    TEST_CHECK(os_typed_session_is_resetting_locked(&s));
     spin_unlock_irqrestore(&s.lock, flags);
+    os_typed_session_destroy(&s);
+    TEST_CHECK(os_typed_session_init(&s, 7u).code == OS_OK);
 
-    TEST_CHECK(os_typed_session_try_open(&s, &h3, OS_DOMAIN_UART).code == OS_OK);
+    TEST_CHECK(os_typed_session_open_immediate(&s, &h3, OS_DOMAIN_UART).code ==
+               OS_OK);
     TEST_CHECK(os_typed_session_begin_close(&s, h3, OS_DOMAIN_UART).code ==
                OS_OK);
-    TEST_CHECK(s.closing);
+    TEST_CHECK(os_typed_session_is_closing_locked(&s));
     TEST_CHECK(os_typed_session_acquire_op(&s, h3, OS_DOMAIN_UART, false,
                                            NULL).code == OS_NOT_FOUND);
     flags = spin_lock_irqsave(&s.lock);
-    os_typed_session_cancel_close_locked(&s);
+    wake = os_typed_session_cancel_close_locked(&s);
     spin_unlock_irqrestore(&s.lock, flags);
-    TEST_CHECK(s.open && !s.closing);
+    os_typed_wq_post(wake);
+    TEST_CHECK(os_typed_session_is_active_locked(&s));
     TEST_CHECK(os_typed_session_acquire_op(&s, h3, OS_DOMAIN_UART, false,
                                            NULL).code == OS_OK);
     os_typed_session_release_op(&s);
@@ -533,9 +551,9 @@ static int test_session_lifecycle(void)
     /* Unlocked wrapper also rolls back begin_close cleanly */
     TEST_CHECK(os_typed_session_begin_close(&s, h3, OS_DOMAIN_UART).code ==
                OS_OK);
-    TEST_CHECK(s.closing);
+    TEST_CHECK(os_typed_session_is_closing_locked(&s));
     os_typed_session_cancel_close(&s);
-    TEST_CHECK(s.open && !s.closing);
+    TEST_CHECK(os_typed_session_is_active_locked(&s));
     TEST_CHECK(os_typed_session_acquire_op(&s, h3, OS_DOMAIN_UART, false,
                                            NULL).code == OS_OK);
     os_typed_session_release_op(&s);
@@ -772,12 +790,19 @@ static test_thread_ret_t TEST_THREAD_CALL listener_updater_worker(void *arg)
   irqstate_t flags = 0u;
 
   (void)nxsem_post(&ctx->started_sem);
-  if (!os_typed_listener_slot_begin_update(&ctx->dev->slot,
-                                           &ctx->dev->lock,
-                                           &ctx->dev->closing,
-                                           &ctx->dev->resetting,
-                                           &flags))
+  if (os_typed_listener_slot_lock_update(&ctx->dev->slot,
+                                         &ctx->dev->lock,
+                                         OS_DOMAIN_CORE,
+                                         &flags).code != OS_OK)
     {
+      ctx->ok = false;
+      return TEST_THREAD_RET_ZERO;
+    }
+
+  if (ctx->dev->closing || ctx->dev->resetting)
+    {
+      os_typed_listener_slot_end_update(&ctx->dev->slot, &ctx->dev->lock,
+                                        flags);
       ctx->ok = false;
       return TEST_THREAD_RET_ZERO;
     }
@@ -807,24 +832,39 @@ static int test_listener_slot(void)
   TEST_CHECK(os_typed_listener_slot_init(NULL).code == OS_INVALID_ARGUMENT);
   TEST_CHECK(os_typed_listener_slot_init(&dev.slot).code == OS_OK);
 
-  /* ISR & closing/resetting rejection */
-  g_host_in_isr = true;
-  TEST_CHECK(!os_typed_listener_slot_begin_update(&dev.slot, &dev.lock,
-                                                  &dev.closing, &dev.resetting,
-                                                  &flags));
-  g_host_in_isr = false;
+  /* ISR & closing/resetting rejection via session-backed begin_update */
+  {
+    os_typed_session tsess;
+    uint32_t th = 0u;
 
-  dev.closing = true;
-  TEST_CHECK(!os_typed_listener_slot_begin_update(&dev.slot, &dev.lock,
-                                                  &dev.closing, &dev.resetting,
-                                                  &flags));
-  dev.closing = false;
+    TEST_CHECK(os_typed_session_init(&tsess, 1u).code == OS_OK);
+    TEST_CHECK(os_typed_session_open_immediate(&tsess, &th,
+                                               OS_DOMAIN_CORE).code == OS_OK);
 
-  dev.resetting = true;
-  TEST_CHECK(!os_typed_listener_slot_begin_update(&dev.slot, &dev.lock,
-                                                  &dev.closing, &dev.resetting,
-                                                  &flags));
-  dev.resetting = false;
+    g_host_in_isr = true;
+    TEST_CHECK(os_typed_listener_slot_begin_update(&dev.slot, &tsess,
+                                                   OS_DOMAIN_CORE,
+                                                   &flags).code ==
+               OS_INVALID_CONTEXT);
+    g_host_in_isr = false;
+
+    TEST_CHECK(os_typed_session_begin_close(&tsess, th,
+                                            OS_DOMAIN_CORE).code == OS_OK);
+    TEST_CHECK(os_typed_listener_slot_begin_update(&dev.slot, &tsess,
+                                                   OS_DOMAIN_CORE,
+                                                   &flags).code ==
+               OS_CANCELLED);
+    os_typed_session_cancel_close(&tsess);
+
+    flags = spin_lock_irqsave(&tsess.lock);
+    os_typed_session_mark_force_reset_locked(&tsess);
+    spin_unlock_irqrestore(&tsess.lock, flags);
+    TEST_CHECK(os_typed_listener_slot_begin_update(&dev.slot, &tsess,
+                                                   OS_DOMAIN_CORE,
+                                                   &flags).code ==
+               OS_UNAVAILABLE);
+    os_typed_session_destroy(&tsess);
+  }
 
   /* Heap-allocate listeners so ASan enforces UAF safety on drain + free */
   la = (mock_listener *)malloc(sizeof(mock_listener));
@@ -839,9 +879,9 @@ static int test_listener_slot(void)
   lc->calls = 0u;
 
   /* Install listener A */
-  TEST_CHECK(os_typed_listener_slot_begin_update(&dev.slot, &dev.lock,
-                                                 &dev.closing, &dev.resetting,
-                                                 &flags));
+  TEST_CHECK(os_typed_listener_slot_lock_update(&dev.slot, &dev.lock,
+                                                OS_DOMAIN_CORE,
+                                                &flags).code == OS_OK);
   dev.listener = la;
   os_typed_listener_slot_end_update(&dev.slot, &dev.lock, flags);
 
@@ -855,9 +895,9 @@ static int test_listener_slot(void)
   TEST_CHECK(test_thread_start(&cb_th, listener_cb_worker, &cb_ctx));
   TEST_CHECK(nxsem_wait_uninterruptible(&cb_ctx.in_cb_sem) == 0);
 
-  TEST_CHECK(os_typed_listener_slot_begin_update(&dev.slot, &dev.lock,
-                                                 &dev.closing, &dev.resetting,
-                                                 &flags));
+  TEST_CHECK(os_typed_listener_slot_lock_update(&dev.slot, &dev.lock,
+                                                OS_DOMAIN_CORE,
+                                                &flags).code == OS_OK);
   dev.listener = NULL;
   os_typed_listener_slot_drain_locked(&dev.slot, &dev.lock, &flags);
   dev.listener = lb;
@@ -885,9 +925,9 @@ static int test_listener_slot(void)
   TEST_CHECK(nxsem_wait_uninterruptible(&cb_ctx.in_cb_sem) == 0);
 
   /* Updater 1 starts update (now updating == true) */
-  TEST_CHECK(os_typed_listener_slot_begin_update(&dev.slot, &dev.lock,
-                                                 &dev.closing, &dev.resetting,
-                                                 &flags));
+  TEST_CHECK(os_typed_listener_slot_lock_update(&dev.slot, &dev.lock,
+                                                OS_DOMAIN_CORE,
+                                                &flags).code == OS_OK);
   dev.listener = NULL;
 
   /* Launch Updater 2 BEFORE Updater 1 finishes draining */
@@ -919,9 +959,9 @@ static int test_listener_slot(void)
   (void)nxsem_destroy(&u2_ctx.started_sem);
 
   /* Clean final detach + free(lc) */
-  TEST_CHECK(os_typed_listener_slot_begin_update(&dev.slot, &dev.lock,
-                                                 &dev.closing, &dev.resetting,
-                                                 &flags));
+  TEST_CHECK(os_typed_listener_slot_lock_update(&dev.slot, &dev.lock,
+                                                OS_DOMAIN_CORE,
+                                                &flags).code == OS_OK);
   dev.listener = NULL;
   os_typed_listener_slot_drain_locked(&dev.slot, &dev.lock, &flags);
   os_typed_listener_slot_end_update(&dev.slot, &dev.lock, flags);
@@ -934,7 +974,7 @@ static int test_listener_slot(void)
   {
     mock_listener *ld;
     os_result qres;
-    uint32_t wake_n;
+    os_typed_waiter *wake_n;
     uint64_t t0;
     uint64_t t1;
 
@@ -975,9 +1015,9 @@ static int test_listener_slot(void)
     ld->magic = UINT32_C(0xD00D0004);
     ld->calls = 0u;
 
-    TEST_CHECK(os_typed_listener_slot_begin_update(&dev.slot, &dev.lock,
-                                                   &dev.closing, &dev.resetting,
-                                                   &flags));
+    TEST_CHECK(os_typed_listener_slot_lock_update(&dev.slot, &dev.lock,
+                                                  OS_DOMAIN_CORE,
+                                                  &flags).code == OS_OK);
     dev.listener = ld;
     os_typed_listener_slot_end_update(&dev.slot, &dev.lock, flags);
 
@@ -987,11 +1027,6 @@ static int test_listener_slot(void)
     TEST_CHECK(nxsem_init(&cb_ctx.in_cb_sem, 0, 0) == 0);
     TEST_CHECK(test_thread_start(&cb_th, listener_cb_worker, &cb_ctx));
     TEST_CHECK(nxsem_wait_uninterruptible(&cb_ctx.in_cb_sem) == 0);
-
-    /* Inject stale tokens into quiesce_sem to prove wait_quiesce_locked
-     * never returns early while active_callbacks > 0.
-     */
-    os_typed_listener_slot_notify_quiesce(&dev.slot, 2u);
 
     flags = spin_lock_irqsave(&dev.lock);
     TEST_CHECK(!os_typed_listener_slot_is_idle_locked(&dev.slot));
@@ -1016,7 +1051,7 @@ static int test_listener_slot(void)
     TEST_CHECK(qres.code == OS_TIMEOUT && qres.domain == OS_DOMAIN_USB);
     TEST_CHECK(t1 >= t0 + UINT64_C(10000000));
     TEST_CHECK(!os_typed_listener_slot_is_idle_locked(&dev.slot));
-    TEST_CHECK(dev.slot.quiesce_waiters == 0u);
+    TEST_CHECK(os_typed_wq_empty_locked(&dev.slot.callbacks.waiters));
 
     /* Detach listener and launch a concurrent updater calling drain_locked
      * while we wait via wait_quiesce_locked (tests dual quiesce waiters).
@@ -1061,7 +1096,7 @@ static int test_listener_slot(void)
     wake_n = os_typed_listener_slot_leave_locked(&dev.slot);
     TEST_CHECK(os_typed_listener_slot_is_idle_locked(&dev.slot));
     spin_unlock_irqrestore(&dev.lock, flags);
-    os_typed_listener_slot_notify_quiesce(&dev.slot, wake_n);
+    os_typed_wq_post(wake_n);
   }
 
   os_typed_listener_slot_destroy(&dev.slot);

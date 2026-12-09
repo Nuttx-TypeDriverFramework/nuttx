@@ -5,6 +5,7 @@
 #include <Windows.h>
 
 #include <drivers/typed/core/internal.h>
+#include <host_fault_inject.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/typed/backend/display.h>
 #include <nuttx/typed/backend/display_storage.h>
@@ -21,6 +22,8 @@
 #include <nuttx/typed/surface.h>
 #include <nuttx/typed/types.h>
 
+#include <errno.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -3022,6 +3025,828 @@ static int test_overlay_isr_promotion_failure_cleanup(void)
   return 0;
 }
 
+/* =========================================================================
+ * Test 19 [T-W5-DISP-1]: Concurrent ISR hooks vs os_display_family_reset
+ * =========================================================================
+ */
+
+typedef struct w5_disp_isr_ctx
+{
+  os_display_backend *backend;
+  atomic_bool         pause_req;
+  atomic_bool         paused;
+  atomic_bool         stop;
+  atomic_uint         ticks;
+} w5_disp_isr_ctx;
+
+static DWORD WINAPI w5_disp_isr_worker(LPVOID param)
+{
+  w5_disp_isr_ctx *ctx = (w5_disp_isr_ctx *)param;
+
+  while (!atomic_load(&ctx->stop))
+    {
+      if (atomic_load(&ctx->pause_req))
+        {
+          atomic_store(&ctx->paused, true);
+          while (atomic_load(&ctx->pause_req) && !atomic_load(&ctx->stop))
+            {
+              SwitchToThread();
+            }
+          atomic_store(&ctx->paused, false);
+          continue;
+        }
+      os_display_backend_on_vsync(ctx->backend);
+      os_display_backend_on_reload_done(ctx->backend);
+      os_display_backend_on_error(ctx->backend, true, false);
+      atomic_fetch_add(&ctx->ticks, 1u);
+    }
+  return 0u;
+}
+
+static int test_w5_display_isr_hooks_vs_family_reset(void)
+{
+  static ovl_test_env env;
+  w5_disp_isr_ctx ictx;
+  HANDLE th;
+  os_surface fb;
+  os_surface_spec spec;
+  uint32_t iter;
+
+  TEST_CHECK(setup_dma_topology(true) == 0);
+  os_display_family_reset();
+  memset(&env, 0, sizeof(env));
+  env.disp = OS_DISPLAY_INVALID;
+  env.fcfg.default_brightness_ppm = 500000u;
+  env.desc.name = "lcd_w5_isr";
+  env.desc.compatible = "test,display";
+  env.desc.family = OS_FAMILY_DISPLAY;
+  env.desc.init_level = OS_INIT_LEVEL_BUS;
+  env.desc.state = OS_DEVICE_STATE_READY;
+  env.desc.family_config = (uint8_t *)&env.fcfg;
+  env.desc.runtime = (uint8_t *)&env.storage;
+  env.hw.base.ops = &g_mock_disp_ops;
+  env.hw.base.dma_master_id = MASTER_LTDC;
+  env.hw.base.info.width = 64u;
+  env.hw.base.info.height = 64u;
+  env.hw.base.info.default_format = OS_PIXEL_FMT_RGB565;
+  env.hw.base.info.supported_formats = OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_RGB565);
+  env.hw.base.info.caps = OS_DISPLAY_CAP_HW_SCANOUT | OS_DISPLAY_CAP_VSYNC;
+  env.hw.base.info.fb_align_bytes = 64u;
+  env.hw.base.info.max_layers = 1u;
+
+  memset(&spec, 0, sizeof(spec));
+  spec.width = 64u;
+  spec.height = 64u;
+  spec.format = OS_PIXEL_FMT_RGB565;
+
+  memset(&ictx, 0, sizeof(ictx));
+  ictx.backend = &env.hw.base;
+  atomic_store(&ictx.pause_req, true);
+  atomic_store(&ictx.paused, false);
+  atomic_store(&ictx.stop, false);
+  th = CreateThread(NULL, 0, w5_disp_isr_worker, &ictx, 0, NULL);
+  TEST_CHECK(th != NULL);
+
+  for (iter = 0u; iter < 24u; iter++)
+    {
+      os_display h = OS_DISPLAY_INVALID;
+      uint32_t before_ticks;
+
+      /* Keep worker paused strictly across fresh register() SRWLOCK init,
+       * then let it hammer all three ISR hooks across open/present/reset
+       * and immediately post-reset (verifying sync_storage preservation).
+       */
+      while (!atomic_load(&ictx.paused))
+        {
+          SwitchToThread();
+        }
+      TEST_CHECK(os_display_register_device(&env.desc, &env.hw.base).code ==
+                 OS_OK);
+
+      before_ticks = atomic_load(&ictx.ticks);
+      atomic_store(&ictx.pause_req, false);
+      while (atomic_load(&ictx.ticks) == before_ticks)
+        {
+          SwitchToThread();
+        }
+
+      TEST_CHECK(os_display_open_device(&env.desc, &h).code == OS_OK);
+      TEST_CHECK(os_display_fb_wrap(h, g_sdram_ram, 64u * 128u, 128u,
+                                    &spec, &fb).code == OS_OK);
+      TEST_CHECK(os_display_set_power(h, OS_DISPLAY_POWER_ON,
+                                      OS_DEADLINE_MS(200)).code == OS_OK);
+      (void)os_display_present(h, &fb, NULL, 0u,
+                               OS_DISPLAY_PRESENT_ASYNC, OS_DEADLINE_MS(50));
+      os_display_family_reset();
+
+      before_ticks = atomic_load(&ictx.ticks);
+      while (atomic_load(&ictx.ticks) == before_ticks)
+        {
+          SwitchToThread();
+        }
+      atomic_store(&ictx.pause_req, true);
+    }
+
+  atomic_store(&ictx.stop, true);
+  atomic_store(&ictx.pause_req, false);
+  WaitForSingleObject(th, INFINITE);
+  CloseHandle(th);
+  TEST_CHECK(atomic_load(&ictx.ticks) > 0u);
+
+  /* Post-reset ISR calls MUST be ignored without mutating counters */
+  os_display_backend_on_vsync(&env.hw.base);
+  os_display_backend_on_reload_done(&env.hw.base);
+  os_display_backend_on_error(&env.hw.base, true, true);
+  TEST_CHECK(!env.storage.initialized);
+  TEST_CHECK(env.storage.vsync_count == 0u);
+  TEST_CHECK(env.storage.frame_count == 0u);
+  TEST_CHECK(env.storage.underrun_count == 0u);
+  TEST_CHECK(env.storage.tx_error_count == 0u);
+  TEST_CHECK(!env.storage.faulted);
+
+  os_dma_reset();
+  return 0;
+}
+
+/* =========================================================================
+ * Test 20 [T-W5-DISP-2]: os_surface_desc_valid Gate A error precedence,
+ *                        dirty-band/wrap rejection, open rollback & TLS fault
+ * =========================================================================
+ */
+
+static atomic_bool g_w5_fail_disp_open;
+
+static os_result w5_disp_session_open(os_display_backend *hw)
+{
+  (void)hw;
+  if (atomic_exchange(&g_w5_fail_disp_open, false))
+    {
+      return os_typed_res(OS_IO_ERROR, OS_DOMAIN_DISPLAY, 0u, 0u);
+    }
+  return OS_RESULT_OK;
+}
+
+typedef struct w5_disp_fault_arg
+{
+  os_display disp;
+  os_surface *fb;
+  int        kind; /* 0=wait_vsync ENOMEM, 1=commit SYNC ENOMEM, 2=wait_vsync ECANCELED */
+  uint32_t   worker_hits;
+  os_result  res;
+} w5_disp_fault_arg;
+
+static DWORD WINAPI w5_disp_fault_worker(LPVOID param)
+{
+  w5_disp_fault_arg *arg = (w5_disp_fault_arg *)param;
+  uint64_t seq = 0u;
+
+  host_fault_inject_reset();
+  if (arg->kind == 0)
+    {
+      host_fault_inject_sem_init_err(-ENOMEM, 1u);
+      arg->res = os_display_wait_vsync(arg->disp, &seq, OS_DEADLINE_MS(200));
+      arg->worker_hits = host_fault_inject_sem_init_hits();
+    }
+  else if (arg->kind == 1)
+    {
+      host_fault_inject_sem_init_err(-ENOMEM, 1u);
+      arg->res = os_display_present(arg->disp, arg->fb, NULL, 0u,
+                                    OS_DISPLAY_PRESENT_SYNC,
+                                    OS_DEADLINE_MS(200));
+      arg->worker_hits = host_fault_inject_sem_init_hits();
+    }
+  else
+    {
+      host_fault_inject_sem_wait_err(-ECANCELED, 1u);
+      arg->res = os_display_wait_vsync(arg->disp, &seq, OS_DEADLINE_MS(200));
+      arg->worker_hits = host_fault_inject_sem_wait_hits();
+    }
+  host_fault_inject_reset();
+  return 0u;
+}
+
+static int test_w5_display_surface_desc_precedence_and_commit_tls_fault(void)
+{
+  ovl_test_env env;
+  os_surface base_fb;
+  os_surface bad;
+  os_surface_spec spec;
+  os_display_backend_ops open_ops;
+  os_display h_retry = OS_DISPLAY_INVALID;
+
+  TEST_CHECK(ovl_env_init(&env, 2u, true, 0u) == 0);
+  memset(&spec, 0, sizeof(spec));
+  spec.width = 64u;
+  spec.height = 64u;
+  spec.format = OS_PIXEL_FMT_RGB565;
+  TEST_CHECK(os_display_fb_wrap(env.disp, g_sdram_ram, 64u * 128u, 128u,
+                                &spec, &base_fb).code == OS_OK);
+  TEST_CHECK(os_display_set_power(env.disp, OS_DISPLAY_POWER_ON,
+                                  OS_DEADLINE_MS(200)).code == OS_OK);
+
+  /* Gate A precedence: cpu_addr==0 / zero geom / _map_state>RO / (RO&&!EXT)
+   * MUST return OS_INVALID_ARGUMENT even when format has bpp == 0!
+   */
+  bad = base_fb;
+  bad._addr.rw = NULL;
+  bad.format = (os_pixel_format)0;
+  TEST_CHECK(os_display_present(env.disp, &bad, NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC,
+                                OS_DEADLINE_MS(100)).code ==
+             OS_INVALID_ARGUMENT);
+
+  bad = base_fb;
+  bad.width = 0u;
+  bad.format = (os_pixel_format)0;
+  TEST_CHECK(os_display_present(env.disp, &bad, NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC,
+                                OS_DEADLINE_MS(100)).code ==
+             OS_INVALID_ARGUMENT);
+
+  bad = base_fb;
+  bad.height = 0u;
+  bad.format = (os_pixel_format)0;
+  TEST_CHECK(os_display_present(env.disp, &bad, NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC,
+                                OS_DEADLINE_MS(100)).code ==
+             OS_INVALID_ARGUMENT);
+
+  bad = base_fb;
+  bad.stride_bytes = 0u;
+  bad.format = (os_pixel_format)0;
+  TEST_CHECK(os_display_present(env.disp, &bad, NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC,
+                                OS_DEADLINE_MS(100)).code ==
+             OS_INVALID_ARGUMENT);
+
+  bad = base_fb;
+  bad.size_bytes = 0u;
+  bad.format = (os_pixel_format)0;
+  TEST_CHECK(os_display_present(env.disp, &bad, NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC,
+                                OS_DEADLINE_MS(100)).code ==
+             OS_INVALID_ARGUMENT);
+
+  bad = base_fb;
+  bad._map_state = (uint8_t)(OS_SURFACE_MAP_STATE_RO + 1u);
+  bad.format = (os_pixel_format)0;
+  TEST_CHECK(os_display_present(env.disp, &bad, NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC,
+                                OS_DEADLINE_MS(100)).code ==
+             OS_INVALID_ARGUMENT);
+
+  bad = base_fb;
+  bad.flags = (uint8_t)(OS_SURFACE_DEVICE_MANAGED | OS_SURFACE_READ_ONLY);
+  bad._addr.ro = g_sdram_ram;
+  bad.format = (os_pixel_format)0;
+  TEST_CHECK(os_display_present(env.disp, &bad, NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC,
+                                OS_DEADLINE_MS(100)).code ==
+             OS_INVALID_ARGUMENT);
+
+  /* Non-zero valid base/geom/_map_state/flags with bpp == 0 -> OS_UNSUPPORTED */
+  bad = base_fb;
+  bad.format = (os_pixel_format)0;
+  TEST_CHECK(os_display_present(env.disp, &bad, NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC,
+                                OS_DEADLINE_MS(100)).code == OS_UNSUPPORTED);
+
+  /* [W5-DISP-P3-1] Non-canonical & overlapping dirty bands rejected */
+  bad = base_fb;
+  bad._cpu_dirty_y0 = 4u;
+  bad._cpu_dirty_y1 = 4u;
+  TEST_CHECK(os_display_present(env.disp, &bad, NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC,
+                                OS_DEADLINE_MS(100)).code ==
+             OS_INVALID_ARGUMENT);
+
+  bad = base_fb;
+  bad._cpu_dirty_y0 = 16u;
+  bad._cpu_dirty_y1 = 8u;
+  TEST_CHECK(os_display_present(env.disp, &bad, NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC,
+                                OS_DEADLINE_MS(100)).code ==
+             OS_INVALID_ARGUMENT);
+
+  bad = base_fb;
+  bad._hw_dirty_y0 = 0u;
+  bad._hw_dirty_y1 = 65u; /* > height */
+  TEST_CHECK(os_display_present(env.disp, &bad, NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC,
+                                OS_DEADLINE_MS(100)).code ==
+             OS_INVALID_ARGUMENT);
+
+  bad = base_fb;
+  bad._cpu_dirty_y0 = 0u;
+  bad._cpu_dirty_y1 = 16u;
+  bad._hw_dirty_y0 = 8u;
+  bad._hw_dirty_y1 = 24u;
+  TEST_CHECK(os_display_present(env.disp, &bad, NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC,
+                                OS_DEADLINE_MS(100)).code ==
+             OS_INVALID_ARGUMENT);
+
+  /* High-address wrap-around rejected */
+  bad = base_fb;
+  bad._addr.rw = (uint8_t *)(UINTPTR_MAX & ~(uintptr_t)63u);
+  TEST_CHECK(os_display_present(env.disp, &bad, NULL, 0u,
+                                OS_DISPLAY_PRESENT_ASYNC,
+                                OS_DEADLINE_MS(100)).code ==
+             OS_INVALID_ARGUMENT);
+
+  /* Disjoint canonical bands accepted + 3-slot mailbox commit regression */
+  {
+    os_surface fb2;
+    os_surface fb3;
+    os_surface fb4;
+
+    bad = base_fb;
+    bad._cpu_dirty_y0 = 0u;
+    bad._cpu_dirty_y1 = 16u;
+    bad._hw_dirty_y0 = 16u;
+    bad._hw_dirty_y1 = 32u;
+    TEST_CHECK(os_display_present(env.disp, &bad, NULL, 0u,
+                                  OS_DISPLAY_PRESENT_ASYNC,
+                                  OS_DEADLINE_MS(100)).code == OS_OK);
+    os_display_backend_on_reload_done(&env.hw.base);
+    TEST_CHECK(env.hw.submit_calls == 1u);
+
+    TEST_CHECK(os_display_fb_wrap(env.disp, g_sdram_ram + 8192u, 64u * 128u,
+                                  128u, &spec, &fb2).code == OS_OK);
+    TEST_CHECK(os_display_fb_wrap(env.disp, g_sdram_ram + 16384u, 64u * 128u,
+                                  128u, &spec, &fb3).code == OS_OK);
+    TEST_CHECK(os_display_fb_wrap(env.disp, g_sdram_ram + 24576u, 64u * 128u,
+                                  128u, &spec, &fb4).code == OS_OK);
+
+    TEST_CHECK(os_display_present(env.disp, &fb2, NULL, 0u,
+                                  OS_DISPLAY_PRESENT_ASYNC,
+                                  OS_DEADLINE_MS(100)).code == OS_OK);
+    TEST_CHECK(os_display_present(env.disp, &fb3, NULL, 0u,
+                                  OS_DISPLAY_PRESENT_ASYNC,
+                                  OS_DEADLINE_MS(100)).code == OS_OK);
+    TEST_CHECK(os_display_present(env.disp, &fb4, NULL, 0u,
+                                  OS_DISPLAY_PRESENT_ASYNC,
+                                  OS_DEADLINE_MS(100)).code == OS_OK);
+    TEST_CHECK(env.hw.submit_calls == 2u);
+    TEST_CHECK(env.storage.pending_active && env.storage.queued_active);
+    TEST_CHECK(os_display_fb_in_use(env.disp, &base_fb));
+    TEST_CHECK(os_display_fb_in_use(env.disp, &fb2));
+    TEST_CHECK(!os_display_fb_in_use(env.disp, &fb3));
+    TEST_CHECK(os_display_fb_in_use(env.disp, &fb4));
+
+    os_display_backend_on_reload_done(&env.hw.base);
+    TEST_CHECK(env.hw.submit_calls == 3u);
+    TEST_CHECK(env.storage.pending_active && !env.storage.queued_active);
+    TEST_CHECK(!os_display_fb_in_use(env.disp, &base_fb));
+    TEST_CHECK(os_display_fb_in_use(env.disp, &fb2));
+    TEST_CHECK(os_display_fb_in_use(env.disp, &fb4));
+
+    os_display_backend_on_reload_done(&env.hw.base);
+    TEST_CHECK(!env.storage.pending_active && !env.storage.queued_active);
+    TEST_CHECK(!os_display_fb_in_use(env.disp, &fb2));
+    TEST_CHECK(os_display_fb_in_use(env.disp, &fb4));
+  }
+
+  /* Worker-thread TLS -ENOMEM / -ECANCELED fault injection (worker_hits > 0) */
+  {
+    int kind;
+    uint32_t submits_before = env.hw.submit_calls;
+
+    for (kind = 0; kind < 3; kind++)
+      {
+        w5_disp_fault_arg fa;
+        HANDLE th;
+
+        memset(&fa, 0, sizeof(fa));
+        fa.disp = env.disp;
+        fa.fb = &base_fb;
+        fa.kind = kind;
+        th = CreateThread(NULL, 0, w5_disp_fault_worker, &fa, 0, NULL);
+        TEST_CHECK(th != NULL);
+        WaitForSingleObject(th, INFINITE);
+        CloseHandle(th);
+        TEST_CHECK(fa.worker_hits > 0u);
+        TEST_CHECK(fa.res.code == (kind == 2 ? OS_IO_ERROR : OS_NO_MEMORY));
+      }
+    TEST_CHECK(env.hw.submit_calls == submits_before);
+    TEST_CHECK(!env.storage.pending_active);
+  }
+
+  /* Open failure single-path rollback leaves device cleanly reopenable */
+  TEST_CHECK(os_display_close(env.disp, OS_DEADLINE_MS(200)).code == OS_OK);
+  open_ops = g_mock_disp_ops;
+  open_ops.session_open = w5_disp_session_open;
+  env.hw.base.ops = &open_ops;
+  TEST_CHECK(os_display_register_device(&env.desc, &env.hw.base).code == OS_OK);
+  atomic_store(&g_w5_fail_disp_open, true);
+  TEST_CHECK(os_display_open_device(&env.desc, &h_retry).code == OS_IO_ERROR);
+  TEST_CHECK(h_retry.v == 0u);
+  TEST_CHECK(os_display_open_device(&env.desc, &h_retry).code == OS_OK);
+  TEST_CHECK(os_display_close(h_retry, OS_DEADLINE_MS(200)).code == OS_OK);
+
+  os_display_family_reset();
+  os_dma_reset();
+  return 0;
+}
+
+typedef struct b4_disp_open_hook_state
+{
+  sem_t       entered_sem;
+  sem_t       release_sem;
+  atomic_uint open_calls;
+  atomic_uint close_calls;
+  atomic_uint stop_calls;
+  atomic_bool pause_in_open;
+} b4_disp_open_hook_state;
+
+static b4_disp_open_hook_state g_b4_disp_hook;
+
+static os_result b4_disp_session_open(os_display_backend *hw)
+{
+  (void)hw;
+  atomic_fetch_add(&g_b4_disp_hook.open_calls, 1u);
+  if (atomic_load(&g_b4_disp_hook.pause_in_open))
+    {
+      (void)nxsem_post(&g_b4_disp_hook.entered_sem);
+      (void)nxsem_wait_uninterruptible(&g_b4_disp_hook.release_sem);
+    }
+  return OS_RESULT_OK;
+}
+
+static void b4_disp_session_close(os_display_backend *hw)
+{
+  (void)hw;
+  atomic_fetch_add(&g_b4_disp_hook.close_calls, 1u);
+}
+
+static os_result b4_disp_stop_scanout(os_display_backend *hw,
+                                      os_deadline deadline)
+{
+  (void)hw;
+  (void)deadline;
+  atomic_fetch_add(&g_b4_disp_hook.stop_calls, 1u);
+  return OS_RESULT_OK;
+}
+
+typedef struct b4_disp_open_arg
+{
+  const os_device_desc *desc;
+  os_display            h;
+  os_result             res;
+} b4_disp_open_arg;
+
+static DWORD WINAPI b4_disp_open_worker(LPVOID arg)
+{
+  b4_disp_open_arg *a = (b4_disp_open_arg *)arg;
+  a->h = OS_DISPLAY_INVALID;
+  a->res = os_display_open_device(a->desc, &a->h);
+  return 0u;
+}
+
+static DWORD WINAPI b4_disp_reset_worker(LPVOID arg)
+{
+  (void)arg;
+  os_display_family_reset();
+  return 0u;
+}
+
+typedef struct b4_disp_err_isr_arg
+{
+  os_display_backend *backend;
+  atomic_bool         stop;
+  atomic_uint         fired;
+} b4_disp_err_isr_arg;
+
+static DWORD WINAPI b4_disp_err_isr_worker(LPVOID arg)
+{
+  b4_disp_err_isr_arg *a = (b4_disp_err_isr_arg *)arg;
+
+  while (!atomic_load(&a->stop))
+    {
+      os_display_backend_on_error(a->backend, false, true);
+      atomic_fetch_add(&a->fired, 1u);
+      SwitchToThread();
+    }
+  return 0u;
+}
+
+static void b4_disp_dummy_cb(os_display_listener *self, uint32_t events)
+{
+  (void)self;
+  (void)events;
+}
+
+typedef struct b4_disp_block_listener
+{
+  os_display_listener base;
+  sem_t               entered_sem;
+  sem_t               release_sem;
+} b4_disp_block_listener;
+
+static void b4_disp_block_cb(os_display_listener *self, uint32_t events)
+{
+  b4_disp_block_listener *bl =
+    OS_CONTAINER_OF(self, b4_disp_block_listener, base);
+  (void)events;
+  (void)nxsem_post(&bl->entered_sem);
+  (void)nxsem_wait_uninterruptible(&bl->release_sem);
+}
+
+static DWORD WINAPI b4_disp_vsync_worker(LPVOID arg)
+{
+  os_display_backend_on_vsync((os_display_backend *)arg);
+  return 0u;
+}
+
+typedef struct r2_disp_reg_race_arg
+{
+  const os_device_desc *desc;
+  os_display_backend   *backend;
+  atomic_uint          *ready;
+  atomic_bool          *go;
+  os_result             res;
+} r2_disp_reg_race_arg;
+
+static DWORD WINAPI r2_disp_reg_race_worker(LPVOID arg)
+{
+  r2_disp_reg_race_arg *a = (r2_disp_reg_race_arg *)arg;
+
+  atomic_fetch_add(a->ready, 1u);
+  while (!atomic_load(a->go))
+    {
+      SwitchToThread();
+    }
+  a->res = os_display_register_device(a->desc, a->backend);
+  return 0u;
+}
+
+static int test_b4_display_open_commit_order_fault_snapshot_and_isr_reset(void)
+{
+  static ovl_test_env env;
+  os_display_backend_ops ops;
+  os_display_info info;
+  os_display h = OS_DISPLAY_INVALID;
+  uint32_t iter;
+
+  TEST_CHECK(setup_dma_topology(true) == 0);
+  os_display_family_reset();
+
+  memset(&g_b4_disp_hook, 0, sizeof(g_b4_disp_hook));
+  TEST_CHECK(nxsem_init(&g_b4_disp_hook.entered_sem, 0, 0) == 0);
+  TEST_CHECK(nxsem_init(&g_b4_disp_hook.release_sem, 0, 0) == 0);
+
+  ops = g_mock_disp_ops;
+  ops.session_open = b4_disp_session_open;
+  ops.session_close = b4_disp_session_close;
+  ops.stop_scanout = b4_disp_stop_scanout;
+
+  memset(&env, 0, sizeof(env));
+  env.fcfg.default_brightness_ppm = 500000u;
+  env.desc.name = "lcd_b4_reg";
+  env.desc.compatible = "test,display";
+  env.desc.family = OS_FAMILY_DISPLAY;
+  env.desc.init_level = OS_INIT_LEVEL_BUS;
+  env.desc.state = OS_DEVICE_STATE_READY;
+  env.desc.family_config = (uint8_t *)&env.fcfg;
+  env.desc.runtime = (uint8_t *)&env.storage;
+  env.hw.base.ops = &ops;
+  env.hw.base.dma_master_id = MASTER_LTDC;
+  env.hw.base.info.width = 64u;
+  env.hw.base.info.height = 64u;
+  env.hw.base.info.default_format = OS_PIXEL_FMT_RGB565;
+  env.hw.base.info.supported_formats = OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_RGB565);
+  env.hw.base.info.caps = OS_DISPLAY_CAP_HW_SCANOUT | OS_DISPLAY_CAP_VSYNC;
+  env.hw.base.info.fb_align_bytes = 64u;
+  env.hw.base.info.max_layers = 1u;
+
+  /* 1. [DISP-P2-2] os_display_family_reset() rejected in ISR context */
+  atomic_store(&g_b4_disp_hook.pause_in_open, false);
+  TEST_CHECK(os_display_register_device(&env.desc, &env.hw.base).code == OS_OK);
+  TEST_CHECK(os_display_open_device(&env.desc, &h).code == OS_OK);
+
+  g_host_in_isr = true;
+  os_display_family_reset();
+  g_host_in_isr = false;
+  TEST_CHECK(os_display_get_info(h, &info).code == OS_OK);
+  TEST_CHECK(info.width == 64u && info.height == 64u);
+
+  /* 2. [DISP-P3-1] Authentic blocking listener callback + concurrent
+   * os_display_family_reset(): set_listener attach during Pass 1b -> UNAVAILABLE.
+   */
+  {
+    os_typed_dev_sync *sync =
+      (os_typed_dev_sync *)(uintptr_t)env.storage.sync_storage;
+    b4_disp_block_listener bl;
+    os_display_listener attach_l = { .on_event = b4_disp_dummy_cb };
+    HANDLE th_vsync;
+    HANDLE th_rst;
+    os_result lres;
+
+    memset(&bl, 0, sizeof(bl));
+    bl.base.on_event = b4_disp_block_cb;
+    TEST_CHECK(nxsem_init(&bl.entered_sem, 0, 0) == 0);
+    TEST_CHECK(nxsem_init(&bl.release_sem, 0, 0) == 0);
+    TEST_CHECK(os_display_set_listener(h, &bl.base,
+                                       OS_DISPLAY_EV_VSYNC).code == OS_OK);
+
+    th_vsync = CreateThread(NULL, 0, b4_disp_vsync_worker, &env.hw.base,
+                            0, NULL);
+    TEST_CHECK(th_vsync != NULL);
+    TEST_CHECK(nxsem_wait_uninterruptible(&bl.entered_sem) == 0);
+
+    th_rst = CreateThread(NULL, 0, b4_disp_reset_worker, NULL, 0, NULL);
+    TEST_CHECK(th_rst != NULL);
+    for (;;)
+      {
+        bool fr;
+        irqstate_t flags = spin_lock_irqsave(&sync->session.lock);
+        fr = os_typed_session_is_resetting_locked(&sync->session);
+        spin_unlock_irqrestore(&sync->session.lock, flags);
+        if (fr)
+          {
+            break;
+          }
+        SwitchToThread();
+      }
+
+    lres = os_display_set_listener(h, &attach_l, OS_DISPLAY_EV_VSYNC);
+    TEST_CHECK(lres.code == OS_UNAVAILABLE);
+
+    (void)nxsem_post(&bl.release_sem);
+    TEST_CHECK(WaitForSingleObject(th_vsync, 5000u) == WAIT_OBJECT_0);
+    TEST_CHECK(WaitForSingleObject(th_rst, 5000u) == WAIT_OBJECT_0);
+    CloseHandle(th_vsync);
+    CloseHandle(th_rst);
+    (void)nxsem_destroy(&bl.entered_sem);
+    (void)nxsem_destroy(&bl.release_sem);
+    TEST_CHECK(os_display_get_info(h, &info).code == OS_NOT_FOUND);
+  }
+
+  /* 3. [DISP-P2-1] Deterministic open_device() vs family_reset(): op_lock is
+   * released BEFORE commit_open(); failed commit_open() re-acquires op_lock
+   * via acquire_force, invokes session_close(), and rolls back cleanly.
+   */
+  for (iter = 0u; iter < 8u; iter++)
+    {
+      b4_disp_open_arg oa;
+      os_typed_dev_sync *sync;
+      HANDLE th_open;
+      HANDLE th_rst;
+
+      atomic_store(&g_b4_disp_hook.open_calls, 0u);
+      atomic_store(&g_b4_disp_hook.close_calls, 0u);
+      atomic_store(&g_b4_disp_hook.pause_in_open, true);
+      TEST_CHECK(os_display_register_device(&env.desc, &env.hw.base).code ==
+                 OS_OK);
+      sync = (os_typed_dev_sync *)(uintptr_t)env.storage.sync_storage;
+
+      memset(&oa, 0, sizeof(oa));
+      oa.desc = &env.desc;
+      th_open = CreateThread(NULL, 0, b4_disp_open_worker, &oa, 0, NULL);
+      TEST_CHECK(th_open != NULL);
+      TEST_CHECK(nxsem_wait_uninterruptible(&g_b4_disp_hook.entered_sem) == 0);
+
+      th_rst = CreateThread(NULL, 0, b4_disp_reset_worker, NULL, 0, NULL);
+      TEST_CHECK(th_rst != NULL);
+      for (;;)
+        {
+          bool fr;
+          irqstate_t flags = spin_lock_irqsave(&sync->session.lock);
+          fr = os_typed_session_is_resetting_locked(&sync->session);
+          spin_unlock_irqrestore(&sync->session.lock, flags);
+          if (fr)
+            {
+              break;
+            }
+          SwitchToThread();
+        }
+
+      (void)nxsem_post(&g_b4_disp_hook.release_sem);
+      TEST_CHECK(WaitForSingleObject(th_open, 5000u) == WAIT_OBJECT_0);
+      TEST_CHECK(WaitForSingleObject(th_rst, 5000u) == WAIT_OBJECT_0);
+      CloseHandle(th_open);
+      CloseHandle(th_rst);
+
+      TEST_CHECK(oa.res.code == OS_UNAVAILABLE);
+      TEST_CHECK(oa.h.v == 0u);
+      TEST_CHECK(atomic_load(&g_b4_disp_hook.open_calls) == 1u);
+      TEST_CHECK(atomic_load(&g_b4_disp_hook.close_calls) == 1u);
+    }
+
+  /* 4. [DISP-P2-3] Concurrent ISR on_error(transfer_error=true) vs
+   * set_power() and close() snapshots faulted/was_active under session.lock.
+   */
+  atomic_store(&g_b4_disp_hook.pause_in_open, false);
+  atomic_store(&g_b4_disp_hook.stop_calls, 0u);
+  TEST_CHECK(os_display_register_device(&env.desc, &env.hw.base).code == OS_OK);
+  {
+    b4_disp_err_isr_arg ea;
+    HANDLE th_err;
+
+    memset(&ea, 0, sizeof(ea));
+    ea.backend = &env.hw.base;
+    atomic_store(&ea.stop, false);
+    th_err = CreateThread(NULL, 0, b4_disp_err_isr_worker, &ea, 0, NULL);
+    TEST_CHECK(th_err != NULL);
+
+    for (iter = 0u; iter < 16u; iter++)
+      {
+        os_result pr;
+        TEST_CHECK(os_display_open_device(&env.desc, &h).code == OS_OK);
+        if (iter == 0u)
+          {
+            unsigned int before = atomic_load(&ea.fired);
+            while ((unsigned int)(atomic_load(&ea.fired) - before) < 2u)
+              {
+                SwitchToThread();
+              }
+          }
+        pr = os_display_set_power(h, OS_DISPLAY_POWER_ON, OS_DEADLINE_MS(100));
+        TEST_CHECK(pr.code == OS_OK || pr.code == OS_IO_ERROR);
+        pr = os_display_set_power(h, OS_DISPLAY_POWER_STANDBY,
+                                  OS_DEADLINE_MS(100));
+        TEST_CHECK(pr.code == OS_OK || pr.code == OS_IO_ERROR);
+        TEST_CHECK(os_display_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+      }
+
+    atomic_store(&ea.stop, true);
+    TEST_CHECK(WaitForSingleObject(th_err, 5000u) == WAIT_OBJECT_0);
+    CloseHandle(th_err);
+    TEST_CHECK(atomic_load(&ea.fired) > 0u);
+    TEST_CHECK(atomic_load(&g_b4_disp_hook.stop_calls) > 0u);
+  }
+
+  /* Also deterministically verify close() invokes stop_scanout when faulted */
+  atomic_store(&g_b4_disp_hook.stop_calls, 0u);
+  TEST_CHECK(os_display_open_device(&env.desc, &h).code == OS_OK);
+  os_display_backend_on_error(&env.hw.base, false, true);
+  TEST_CHECK(os_display_set_power(h, OS_DISPLAY_POWER_ON,
+                                  OS_DEADLINE_MS(100)).code == OS_IO_ERROR);
+  TEST_CHECK(os_display_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(atomic_load(&g_b4_disp_hook.stop_calls) == 1u);
+
+  os_display_family_reset();
+
+  /* 5. [DISP-R2-P2-1] Dual-thread concurrent os_display_register_device() race:
+   * round 0 cold-zeroed; rounds 1..15 post-reset WITHOUT memset (reuses
+   * session.lock via priv->lock_ready).
+   */
+  memset(&env.storage, 0, sizeof(env.storage));
+  env.hw.base.owner = NULL;
+  for (iter = 0u; iter < 16u; iter++)
+    {
+      r2_disp_reg_race_arg ra[2];
+      HANDLE th[2];
+      atomic_uint ready = 0u;
+      atomic_bool go = false;
+      uint32_t ok_cnt = 0u;
+      uint32_t busy_cnt = 0u;
+      uint32_t t;
+
+      for (t = 0u; t < 2u; t++)
+        {
+          memset(&ra[t], 0, sizeof(ra[t]));
+          ra[t].desc = &env.desc;
+          ra[t].backend = &env.hw.base;
+          ra[t].ready = &ready;
+          ra[t].go = &go;
+          th[t] = CreateThread(NULL, 0, r2_disp_reg_race_worker, &ra[t],
+                               0, NULL);
+          TEST_CHECK(th[t] != NULL);
+        }
+      while (atomic_load(&ready) < 2u)
+        {
+          SwitchToThread();
+        }
+      atomic_store(&go, true);
+      for (t = 0u; t < 2u; t++)
+        {
+          TEST_CHECK(WaitForSingleObject(th[t], 5000u) == WAIT_OBJECT_0);
+          CloseHandle(th[t]);
+          if (ra[t].res.code == OS_OK)
+            {
+              ok_cnt++;
+            }
+          else if (ra[t].res.code == OS_BUSY)
+            {
+              busy_cnt++;
+            }
+        }
+      TEST_CHECK(ok_cnt == 1u && busy_cnt == 1u);
+      TEST_CHECK(os_display_open_device(&env.desc, &h).code == OS_OK);
+      TEST_CHECK(os_display_get_info(h, &info).code == OS_OK);
+      TEST_CHECK(info.width == 64u && info.height == 64u);
+      TEST_CHECK(os_display_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+      /* Deliberately omit memset(&env.storage, ...) across rounds */
+      os_display_family_reset();
+    }
+
+  (void)nxsem_destroy(&g_b4_disp_hook.entered_sem);
+  (void)nxsem_destroy(&g_b4_disp_hook.release_sem);
+  os_dma_reset();
+  return 0;
+}
+
 int main(void)
 {
   if (test_write_domains_and_dirty_coalescing() != 0)
@@ -3114,6 +3939,21 @@ int main(void)
       return 1;
     }
 
-  printf("typed_display_family: PASS (18 tests)\n");
+  if (test_w5_display_isr_hooks_vs_family_reset() != 0)
+    {
+      return 1;
+    }
+
+  if (test_w5_display_surface_desc_precedence_and_commit_tls_fault() != 0)
+    {
+      return 1;
+    }
+
+  if (test_b4_display_open_commit_order_fault_snapshot_and_isr_reset() != 0)
+    {
+      return 1;
+    }
+
+  printf("typed_display_family: PASS (21 tests)\n");
   return 0;
 }

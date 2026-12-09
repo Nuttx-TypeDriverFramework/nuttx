@@ -210,9 +210,10 @@ typedef struct os_can_state
   os_can_mode      mode;
   uint8_t          tec;
   uint8_t          rec;
+  uint8_t          tdc_value;
   os_can_lec       last_error_code;
   os_can_lec       data_last_error;
-  uint8_t          tdc_value;
+  uint32_t         rx_queued_frames;
   uint64_t         rx_frames;
   uint64_t         tx_frames;
   uint32_t         rx_hw_overrun_count;
@@ -222,6 +223,9 @@ typedef struct os_can_state
   uint32_t         error_passive_count;
   uint32_t         bus_off_count;
 } os_can_state;
+
+_Static_assert(sizeof(os_can_state) == 64u,
+               "os_can_state must remain 64 bytes");
 
 typedef enum os_can_event_mask
 {

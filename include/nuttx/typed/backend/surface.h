@@ -70,6 +70,33 @@ os_result os_surface_wrap_for_master(uint8_t master_id,
  */
 os_result os_surface_free_internal(os_surface *s, uint8_t domain);
 
+/* Single source of truth validating os_surface descriptor invariants:
+ * flags, _map_state, !(READ_ONLY && !EXTERNAL), non-zero base/format/geometry,
+ * stride and size bounds, CPU address wrap-around, and canonical disjoint
+ * row bands C and H. Any non-NULL output pointer is cleared on entry and
+ * populated on success.
+ */
+bool os_surface_desc_valid(const os_surface *s,
+                           uintptr_t *out_cpu_base,
+                           uint32_t *out_bpp,
+                           uint32_t *out_used_bytes);
+
+/* Validate surface descriptor and region bounds, enforce alignment against
+ * req_align (write: cpu_base, stride_bytes, and bus_base; read: pixel_addr
+ * and stride_bytes when region.height > 1), resolve the full surface span for
+ * master_id via os_dma_resolve_range(), reject bus_base wrap-around uniformly
+ * with OS_INVALID_ARGUMENT, and output optional *out_bus_base and required
+ * *out_pixel_addr.
+ */
+os_result os_surface_resolve_bus_region(uint8_t master_id,
+                                        const os_surface *s,
+                                        os_rect region,
+                                        uint32_t req_align,
+                                        bool is_write,
+                                        uint8_t domain,
+                                        uintptr_t *out_bus_base,
+                                        uintptr_t *out_pixel_addr);
+
 /* O(1) dual row-band synchronization helpers. On any os_dma_sync_range()
  * error, neither C, H, nor _cpu_band_croppable is mutated.
  */

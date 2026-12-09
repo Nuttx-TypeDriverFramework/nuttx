@@ -38,16 +38,12 @@ typedef struct os_usb_msc_family_config_t
 
 struct os_usb_msc_port
 {
-  const os_device_desc       *dev;
   os_usb_dev_port            *parent;
   os_usb_function             fn;
   os_usb_msc_family_config_t  config;
 
   uint16_t                    active_mps;
 
-  bool                        initialized;
-  bool                        registered;
-  bool                        resetting;
   bool                        configured;
 
   /* Attached block media state (default: empty card slot) */
@@ -81,7 +77,6 @@ struct os_usb_msc_port
   uint8_t                     cbw_raw[31];
 
   bool                        data_in_done;
-  uint32_t                    data_in_xferred;
   bool                        data_out_done;
   uint32_t                    data_out_xferred;
   bool                        csw_in_flight;
@@ -93,7 +88,6 @@ struct os_usb_msc_port
 
   /* Sticky event bitmap (independent from single-slot listener) */
   uint32_t                    pending_events;
-  uint32_t                    event_waiters;
   uint32_t                    bot_waiters;
 
   /* Statistics */
@@ -110,6 +104,8 @@ struct os_usb_msc_port
   os_usb_msc_listener        *listener;
   uint32_t                    listener_mask;
 
+  /* Preserved across reset: atomic flag + sync locks */
+  bool                        initialized;
   _Alignas(uint64_t) uint64_t sync_storage[48];
 };
 

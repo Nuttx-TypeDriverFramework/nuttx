@@ -6,6 +6,7 @@
 #include "host_runtime.h"
 
 #include <errno.h>
+#include <host_fault_inject.h>
 #include <limits.h>
 #include <nuttx/fs/fs.h>
 #include <nuttx/irq.h>
@@ -28,6 +29,101 @@ _Static_assert(sizeof(mutex_t) >= sizeof(HANDLE) + sizeof(uintptr_t),
                "mutex_t must fit Win32 HANDLE and lock state");
 
 bool g_host_in_isr = false;
+
+static _Thread_local int      g_tls_sem_init_err;
+static _Thread_local uint32_t g_tls_sem_init_count;
+static _Thread_local uint32_t g_tls_sem_init_hits;
+static _Thread_local int      g_tls_sem_wait_err;
+static _Thread_local uint32_t g_tls_sem_wait_count;
+static _Thread_local uint32_t g_tls_sem_wait_hits;
+static _Thread_local int      g_tls_mutex_lock_err;
+static _Thread_local uint32_t g_tls_mutex_lock_count;
+static _Thread_local uint32_t g_tls_mutex_lock_hits;
+
+void host_fault_inject_reset(void)
+{
+  g_tls_sem_init_err = 0;
+  g_tls_sem_init_count = 0u;
+  g_tls_sem_init_hits = 0u;
+  g_tls_sem_wait_err = 0;
+  g_tls_sem_wait_count = 0u;
+  g_tls_sem_wait_hits = 0u;
+  g_tls_mutex_lock_err = 0;
+  g_tls_mutex_lock_count = 0u;
+  g_tls_mutex_lock_hits = 0u;
+}
+
+void host_fault_inject_sem_init_err(int err, uint32_t count)
+{
+  g_tls_sem_init_err = err;
+  g_tls_sem_init_count = count;
+}
+
+void host_fault_inject_sem_wait_err(int err, uint32_t count)
+{
+  g_tls_sem_wait_err = err;
+  g_tls_sem_wait_count = count;
+}
+
+void host_fault_inject_mutex_lock_err(int err, uint32_t count)
+{
+  g_tls_mutex_lock_err = err;
+  g_tls_mutex_lock_count = count;
+}
+
+uint32_t host_fault_inject_sem_init_hits(void)
+{
+  return g_tls_sem_init_hits;
+}
+
+uint32_t host_fault_inject_sem_wait_hits(void)
+{
+  return g_tls_sem_wait_hits;
+}
+
+uint32_t host_fault_inject_mutex_lock_hits(void)
+{
+  return g_tls_mutex_lock_hits;
+}
+
+static bool host_fault_consume_sem_init(int *out_err)
+{
+  if (g_tls_sem_init_count > 0u)
+    {
+      g_tls_sem_init_count--;
+      g_tls_sem_init_hits++;
+      *out_err = g_tls_sem_init_err;
+      return true;
+    }
+
+  return false;
+}
+
+static bool host_fault_consume_sem_wait(int *out_err)
+{
+  if (g_tls_sem_wait_count > 0u)
+    {
+      g_tls_sem_wait_count--;
+      g_tls_sem_wait_hits++;
+      *out_err = g_tls_sem_wait_err;
+      return true;
+    }
+
+  return false;
+}
+
+static bool host_fault_consume_mutex_lock(int *out_err)
+{
+  if (g_tls_mutex_lock_count > 0u)
+    {
+      g_tls_mutex_lock_count--;
+      g_tls_mutex_lock_hits++;
+      *out_err = g_tls_mutex_lock_err;
+      return true;
+    }
+
+  return false;
+}
 
 bool up_interrupt_context(void)
 {
@@ -163,11 +259,19 @@ static DWORD abstime_to_timeout_ms(const struct timespec *abstime)
 int nxsem_init(sem_t *sem, int pshared, int32_t value)
 {
   HANDLE h;
+  int inj_err = 0;
   (void)pshared;
 
   if (sem == NULL || value < 0)
     {
       return -EINVAL;
+    }
+
+  if (host_fault_consume_sem_init(&inj_err))
+    {
+      sem->opaque[0] = 0u;
+      sem->opaque[1] = 0u;
+      return inj_err;
     }
 
   h = CreateSemaphoreW(NULL, (LONG)value, LONG_MAX, NULL);
@@ -256,6 +360,18 @@ int nxsem_set_protocol(sem_t *sem, int protocol)
 
 int nxsem_wait_uninterruptible(sem_t *sem)
 {
+  int inj_err = 0;
+
+  if (sem == NULL || sem->opaque[0] == 0u)
+    {
+      return -EINVAL;
+    }
+
+  if (host_fault_consume_sem_wait(&inj_err))
+    {
+      return inj_err;
+    }
+
   return nxsem_wait(sem);
 }
 
@@ -264,12 +380,18 @@ int nxsem_timedwait_uninterruptible(sem_t *sem, const struct timespec *abstime)
   HANDLE h;
   DWORD timeout_ms;
   DWORD rc;
+  int inj_err = 0;
 
   if (sem == NULL || sem->opaque[0] == 0u || abstime == NULL ||
       abstime->tv_sec < 0 || abstime->tv_nsec < 0 ||
       abstime->tv_nsec >= 1000000000L)
     {
       return -EINVAL;
+    }
+
+  if (host_fault_consume_sem_wait(&inj_err))
+    {
+      return inj_err;
     }
 
   h = (HANDLE)sem->opaque[0];
@@ -333,10 +455,16 @@ int nxmutex_destroy(mutex_t *mutex)
 int nxmutex_lock(mutex_t *mutex)
 {
   HANDLE h;
+  int inj_err = 0;
 
   if (mutex == NULL || mutex->opaque[0] == 0u)
     {
       return -EINVAL;
+    }
+
+  if (host_fault_consume_mutex_lock(&inj_err))
+    {
+      return inj_err;
     }
 
   h = (HANDLE)mutex->opaque[0];

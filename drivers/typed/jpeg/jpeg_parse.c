@@ -298,21 +298,24 @@ static os_result parse_sos(const uint8_t *src,
   return OS_RESULT_OK;
 }
 
-static bool chroma_supported_by_caps(os_jpeg_chroma chroma, uint32_t caps)
+bool os_jpeg_chroma_supported_by_caps(os_jpeg_chroma chroma, uint32_t caps)
 {
-  switch (chroma)
+  static const uint32_t k_chroma_caps[] =
+  {
+    [OS_JPEG_CHROMA_DEFAULT] = 0u,
+    [OS_JPEG_CHROMA_420]     = OS_JPEG_CAP_CHROMA_420,
+    [OS_JPEG_CHROMA_422]     = OS_JPEG_CAP_CHROMA_422,
+    [OS_JPEG_CHROMA_444]     = OS_JPEG_CAP_CHROMA_444,
+    [OS_JPEG_CHROMA_GRAY]    = OS_JPEG_CAP_CHROMA_GRAY
+  };
+
+  if ((unsigned)chroma < (unsigned)OS_JPEG_CHROMA_420 ||
+      (unsigned)chroma > (unsigned)OS_JPEG_CHROMA_GRAY)
     {
-      case OS_JPEG_CHROMA_420:
-        return (caps & OS_JPEG_CAP_CHROMA_420) != 0u;
-      case OS_JPEG_CHROMA_422:
-        return (caps & OS_JPEG_CAP_CHROMA_422) != 0u;
-      case OS_JPEG_CHROMA_444:
-        return (caps & OS_JPEG_CAP_CHROMA_444) != 0u;
-      case OS_JPEG_CHROMA_GRAY:
-        return (caps & OS_JPEG_CAP_CHROMA_GRAY) != 0u;
-      default:
-        return false;
+      return false;
     }
+
+  return (caps & k_chroma_caps[chroma]) != 0u;
 }
 
 os_result os_jpeg_parse_header(const uint8_t *src,
@@ -497,7 +500,7 @@ os_result os_jpeg_parse_header(const uint8_t *src,
     (out->info.has_dht || ((caps & OS_JPEG_CAP_MJPEG_AUTO_DHT) != 0u)) &&
     !out->adobe_rgb_or_cmyk &&
     !out->rgb_component_ids &&
-    chroma_supported_by_caps(out->info.chroma, caps) &&
+    os_jpeg_chroma_supported_by_caps(out->info.chroma, caps) &&
     (out->info.width <= dev_info->max_width) &&
     (out->info.height <= dev_info->max_height) &&
     ((out->info.restart_interval == 0u) ||

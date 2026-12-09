@@ -5,7 +5,11 @@
 #include <Windows.h>
 
 #include <drivers/typed/core/internal.h>
+#include <errno.h>
+#include <host_fault_inject.h>
+#include <nuttx/irq.h>
 #include <nuttx/spinlock.h>
+#include <stdatomic.h>
 #include <nuttx/typed/backend/gpio.h>
 #include <nuttx/typed/backend/gpio_storage.h>
 #include <nuttx/typed/gpio.h>
@@ -1349,6 +1353,809 @@ static int test_concurrent_listener_and_wait_edge(void)
   return 0;
 }
 
+/* ------------------------------------------------------------------------
+ * Test 12 [T-W3-GPIO-1]: close timeout/-ECANCELED rollback + irq_cfg_seq +
+ *                        concurrent close/read/reset & set_listener(&cb, 0)
+ * ------------------------------------------------------------------------ */
+typedef struct w3_gpio_slow_hw
+{
+  os_gpio_backend base;
+  spinlock_t      lock;
+  bool            phys_high;
+  uint32_t        irq_edge_mask;
+  uint32_t        shutdown_calls;
+  uint32_t        read_calls;
+  uint32_t        write_calls;
+  uint32_t        lost_flips;
+  bool            has_prev_write;
+  bool            prev_written;
+  bool            yield_in_read;
+  bool            fail_io_zero_domain;
+  atomic_bool     hold_read;
+  atomic_bool     in_read;
+  atomic_bool     release_read;
+} w3_gpio_slow_hw;
+
+static os_result w3_slow_read(os_gpio_backend *b, bool *out_high)
+{
+  w3_gpio_slow_hw *hw = OS_CONTAINER_OF(b, w3_gpio_slow_hw, base);
+  irqstate_t flags;
+
+  if (hw->fail_io_zero_domain)
+    {
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0x42u };
+    }
+
+  if (atomic_exchange(&hw->hold_read, false))
+    {
+      atomic_store(&hw->in_read, true);
+      while (!atomic_load(&hw->release_read))
+        {
+          SwitchToThread();
+        }
+    }
+
+  flags = spin_lock_irqsave(&hw->lock);
+  hw->read_calls++;
+  *out_high = hw->phys_high;
+  spin_unlock_irqrestore(&hw->lock, flags);
+
+  if (hw->yield_in_read)
+    {
+      SwitchToThread();
+    }
+
+  return OS_RESULT_OK;
+}
+
+static os_result w3_slow_write(os_gpio_backend *b, bool high)
+{
+  w3_gpio_slow_hw *hw = OS_CONTAINER_OF(b, w3_gpio_slow_hw, base);
+  irqstate_t flags;
+
+  if (hw->fail_io_zero_domain)
+    {
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0x42u };
+    }
+
+  flags = spin_lock_irqsave(&hw->lock);
+  hw->write_calls++;
+  if (hw->has_prev_write && hw->prev_written == high)
+    {
+      hw->lost_flips++;
+    }
+  hw->prev_written = high;
+  hw->has_prev_write = true;
+  hw->phys_high = high;
+  spin_unlock_irqrestore(&hw->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static os_result w3_slow_set_irq(os_gpio_backend *b, uint32_t mask)
+{
+  w3_gpio_slow_hw *hw = OS_CONTAINER_OF(b, w3_gpio_slow_hw, base);
+  irqstate_t flags;
+
+  if (hw->fail_io_zero_domain)
+    {
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0x42u };
+    }
+
+  flags = spin_lock_irqsave(&hw->lock);
+  hw->irq_edge_mask = mask;
+  spin_unlock_irqrestore(&hw->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static os_result w3_slow_shutdown(os_gpio_backend *b)
+{
+  w3_gpio_slow_hw *hw = OS_CONTAINER_OF(b, w3_gpio_slow_hw, base);
+  irqstate_t flags = spin_lock_irqsave(&hw->lock);
+  hw->shutdown_calls++;
+  spin_unlock_irqrestore(&hw->lock, flags);
+  return OS_RESULT_OK;
+}
+
+static const os_gpio_backend_ops g_w3_slow_ops =
+{
+  .read_phys    = w3_slow_read,
+  .write_phys   = w3_slow_write,
+  .toggle_phys  = NULL,
+  .set_irq_edge = w3_slow_set_irq,
+  .shutdown     = w3_slow_shutdown
+};
+
+typedef struct w3_gpio_read_arg
+{
+  os_gpio       h;
+  os_gpio_level lvl;
+  os_result     res;
+} w3_gpio_read_arg;
+
+static DWORD WINAPI w3_gpio_read_worker(LPVOID param)
+{
+  w3_gpio_read_arg *a = (w3_gpio_read_arg *)param;
+  a->res = os_gpio_read(a->h, &a->lvl);
+  return 0u;
+}
+
+typedef struct w3_gpio_close_arg
+{
+  os_gpio     h;
+  os_deadline dl;
+  bool        inject_cancel;
+  uint32_t    worker_hits;
+  atomic_bool started;
+  os_result   res;
+} w3_gpio_close_arg;
+
+static DWORD WINAPI w3_gpio_close_worker(LPVOID param)
+{
+  w3_gpio_close_arg *a = (w3_gpio_close_arg *)param;
+
+  if (a->inject_cancel)
+    {
+      host_fault_inject_reset();
+      host_fault_inject_sem_wait_err(-ECANCELED, 2u);
+    }
+  atomic_store(&a->started, true);
+  a->res = os_gpio_close(a->h, a->dl);
+  if (a->inject_cancel)
+    {
+      a->worker_hits = host_fault_inject_sem_wait_hits();
+      host_fault_inject_reset();
+    }
+  return 0u;
+}
+
+typedef struct w3_gpio_unreg_mask0_arg
+{
+  os_gpio           h;
+  os_gpio_listener *cb;
+  os_result         res;
+} w3_gpio_unreg_mask0_arg;
+
+static DWORD WINAPI w3_gpio_unreg_mask0_worker(LPVOID param)
+{
+  w3_gpio_unreg_mask0_arg *a = (w3_gpio_unreg_mask0_arg *)param;
+  a->res = os_gpio_set_listener(a->h, a->cb, OS_GPIO_EDGE_NONE);
+  return 0u;
+}
+
+static int test_w3_gpio_1_close_timeout_rollback_concurrency(void)
+{
+  os_gpio_dev dev_store;
+  os_gpio_family_config_t cfg;
+  os_device_desc desc;
+  w3_gpio_slow_hw hw;
+  os_gpio_listener lst = { .on_edge = dummy_on_edge };
+  uint32_t iter;
+  uint32_t total_hits = 0u;
+
+  os_gpio_family_reset();
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.caps = OS_GPIO_CAP_INPUT | OS_GPIO_CAP_IRQ;
+  cfg.initial_direction = OS_GPIO_DIR_INPUT;
+  cfg.initial_drive = OS_GPIO_DRIVE_PUSH_PULL;
+  cfg.initial_pull = OS_GPIO_PULL_NONE;
+  cfg.initial_level = OS_GPIO_INACTIVE;
+
+  /* Part A: close timeout/-ECANCELED rollback keeps state strictly OPEN (no
+   * hybrid CLOSE_ACTIVE && !closing), bumps irq_cfg_seq, re-arms EXTI, and a
+   * subsequent concurrent close observes OS_TIMEOUT (never bogus OS_NOT_FOUND).
+   */
+  for (iter = 0u; iter < 12u; iter++)
+    {
+      os_gpio h = OS_GPIO_INVALID;
+      w3_gpio_read_arg rarg;
+      w3_gpio_close_arg carg;
+      HANDLE rt;
+      HANDLE ct;
+      uint32_t seq_before;
+      os_result c2;
+
+      memset(&dev_store, 0, sizeof(dev_store));
+      memset(&hw, 0, sizeof(hw));
+      spin_lock_init(&hw.lock);
+      hw.base.ops = &g_w3_slow_ops;
+      memset(&desc, 0, sizeof(desc));
+      desc.name = "gpio_w3_rb";
+      desc.family = OS_FAMILY_GPIO;
+      desc.state = OS_DEVICE_STATE_READY;
+      desc.runtime = (uint8_t *)&dev_store;
+      desc.family_config = (uint8_t *)&cfg;
+
+      TEST_CHECK(os_gpio_backend_register(&desc, &hw.base) == &dev_store);
+      TEST_CHECK(os_gpio_open_device(&desc, &h).code == OS_OK);
+      TEST_CHECK(os_gpio_set_listener(h, &lst, OS_GPIO_EDGE_BOTH).code == OS_OK);
+      TEST_CHECK(hw.irq_edge_mask == OS_GPIO_PHYS_EDGE_BOTH);
+
+      memset(&rarg, 0, sizeof(rarg));
+      rarg.h = h;
+      atomic_store(&hw.hold_read, true);
+      rt = CreateThread(NULL, 0u, w3_gpio_read_worker, &rarg, 0u, NULL);
+      TEST_CHECK(rt != NULL);
+      while (!atomic_load(&hw.in_read))
+        {
+          SwitchToThread();
+        }
+
+      seq_before = dev_store.irq_cfg_seq;
+      memset(&carg, 0, sizeof(carg));
+      carg.h = h;
+      carg.dl = OS_DEADLINE_MS(200);
+      carg.inject_cancel = true;
+      ct = CreateThread(NULL, 0u, w3_gpio_close_worker, &carg, 0u, NULL);
+      TEST_CHECK(ct != NULL);
+      TEST_CHECK(WaitForSingleObject(ct, 2000u) == WAIT_OBJECT_0);
+      CloseHandle(ct);
+
+      TEST_CHECK(carg.worker_hits > 0u);
+      total_hits += carg.worker_hits;
+      TEST_CHECK(carg.res.code != OS_OK);
+      TEST_CHECK(dev_store.irq_cfg_seq > seq_before);
+      TEST_CHECK(hw.irq_edge_mask == OS_GPIO_PHYS_EDGE_BOTH);
+      TEST_CHECK(dev_store.hw_phys_edge_mask == OS_GPIO_PHYS_EDGE_BOTH);
+
+      /* Immediately follow with another close while read is still held:
+       * MUST return OS_TIMEOUT, NEVER bogus OS_NOT_FOUND!
+       */
+      c2 = os_gpio_close(h, OS_DEADLINE_IMMEDIATE);
+      TEST_CHECK(c2.code == OS_TIMEOUT);
+      TEST_CHECK(hw.irq_edge_mask == OS_GPIO_PHYS_EDGE_BOTH);
+
+      atomic_store(&hw.release_read, true);
+      TEST_CHECK(WaitForSingleObject(rt, 2000u) == WAIT_OBJECT_0);
+      CloseHandle(rt);
+      TEST_CHECK(rarg.res.code == OS_OK);
+      TEST_CHECK(os_gpio_close(h, OS_DEADLINE_MS(500)).code == OS_OK);
+      TEST_CHECK(hw.irq_edge_mask == OS_GPIO_PHYS_EDGE_NONE);
+      os_gpio_family_reset();
+    }
+  TEST_CHECK(total_hits > 0u);
+
+  /* Part B: 16 iterations racing -ECANCELED close rollback vs family_reset */
+  total_hits = 0u;
+  for (iter = 0u; iter < 16u; iter++)
+    {
+      os_gpio h = OS_GPIO_INVALID;
+      w3_gpio_read_arg rarg;
+      w3_gpio_close_arg carg;
+      HANDLE rt;
+      HANDLE ct;
+
+      memset(&dev_store, 0, sizeof(dev_store));
+      memset(&hw, 0, sizeof(hw));
+      spin_lock_init(&hw.lock);
+      hw.base.ops = &g_w3_slow_ops;
+      memset(&desc, 0, sizeof(desc));
+      desc.name = "gpio_w3_rbr";
+      desc.family = OS_FAMILY_GPIO;
+      desc.state = OS_DEVICE_STATE_READY;
+      desc.runtime = (uint8_t *)&dev_store;
+      desc.family_config = (uint8_t *)&cfg;
+
+      TEST_CHECK(os_gpio_backend_register(&desc, &hw.base) == &dev_store);
+      TEST_CHECK(os_gpio_open_device(&desc, &h).code == OS_OK);
+      TEST_CHECK(os_gpio_set_listener(h, &lst, OS_GPIO_EDGE_BOTH).code == OS_OK);
+
+      memset(&rarg, 0, sizeof(rarg));
+      rarg.h = h;
+      atomic_store(&hw.hold_read, true);
+      rt = CreateThread(NULL, 0u, w3_gpio_read_worker, &rarg, 0u, NULL);
+      TEST_CHECK(rt != NULL);
+      while (!atomic_load(&hw.in_read))
+        {
+          SwitchToThread();
+        }
+
+      memset(&carg, 0, sizeof(carg));
+      carg.h = h;
+      carg.dl = OS_DEADLINE_MS(200);
+      carg.inject_cancel = true;
+      ct = CreateThread(NULL, 0u, w3_gpio_close_worker, &carg, 0u, NULL);
+      TEST_CHECK(ct != NULL);
+      while (!atomic_load(&carg.started))
+        {
+          SwitchToThread();
+        }
+      Sleep(1u);
+      atomic_store(&hw.release_read, true);
+      os_gpio_family_reset();
+
+      TEST_CHECK(WaitForSingleObject(ct, 2000u) == WAIT_OBJECT_0);
+      TEST_CHECK(WaitForSingleObject(rt, 2000u) == WAIT_OBJECT_0);
+      CloseHandle(ct);
+      CloseHandle(rt);
+      total_hits += carg.worker_hits;
+      TEST_CHECK(hw.irq_edge_mask == OS_GPIO_PHYS_EDGE_NONE);
+      TEST_CHECK(hw.shutdown_calls == 1u);
+      TEST_CHECK(!dev_store.initialized);
+    }
+  TEST_CHECK(total_hits > 0u);
+
+  /* Part C: set_listener(h, &cb, 0) during close teardown drains callback */
+  {
+    os_gpio h = OS_GPIO_INVALID;
+    blocking_listener *bl;
+    isr_fire_arg farg;
+    w3_gpio_close_arg carg;
+    w3_gpio_unreg_mask0_arg uarg;
+    HANDLE isr_th;
+    HANDLE close_th;
+    HANDLE unreg_th;
+
+    memset(&dev_store, 0, sizeof(dev_store));
+    memset(&hw, 0, sizeof(hw));
+    spin_lock_init(&hw.lock);
+    hw.base.ops = &g_w3_slow_ops;
+    memset(&desc, 0, sizeof(desc));
+    desc.name = "gpio_w3_m0";
+    desc.family = OS_FAMILY_GPIO;
+    desc.state = OS_DEVICE_STATE_READY;
+    desc.runtime = (uint8_t *)&dev_store;
+    desc.family_config = (uint8_t *)&cfg;
+
+    TEST_CHECK(os_gpio_backend_register(&desc, &hw.base) == &dev_store);
+    TEST_CHECK(os_gpio_open_device(&desc, &h).code == OS_OK);
+
+    bl = (blocking_listener *)calloc(1u, sizeof(*bl));
+    TEST_CHECK(bl != NULL);
+    bl->base.on_edge = blocking_on_edge;
+    bl->entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+    bl->allow_exit = CreateEventW(NULL, TRUE, FALSE, NULL);
+    bl->canary = UINT32_C(0xA55A1234);
+    TEST_CHECK(os_gpio_set_listener(h, &bl->base, OS_GPIO_EDGE_ACTIVATE).code == OS_OK);
+
+    farg.line = &dev_store;
+    farg.phys_high = true;
+    isr_th = CreateThread(NULL, 0u, isr_fire_thread_fn, &farg, 0u, NULL);
+    TEST_CHECK(isr_th != NULL);
+    TEST_CHECK(WaitForSingleObject(bl->entered, 2000u) == WAIT_OBJECT_0);
+
+    memset(&carg, 0, sizeof(carg));
+    carg.h = h;
+    carg.dl = OS_DEADLINE_MS(3000);
+    close_th = CreateThread(NULL, 0u, w3_gpio_close_worker, &carg, 0u, NULL);
+    TEST_CHECK(close_th != NULL);
+    while (os_gpio_abort(h).code == OS_OK)
+      {
+        SwitchToThread();
+      }
+
+    uarg.h = h;
+    uarg.cb = &bl->base;
+    uarg.res = OS_RESULT_OK;
+    unreg_th = CreateThread(NULL, 0u, w3_gpio_unreg_mask0_worker, &uarg, 0u, NULL);
+    TEST_CHECK(unreg_th != NULL);
+    TEST_CHECK(WaitForSingleObject(unreg_th, 40u) == WAIT_TIMEOUT);
+
+    SetEvent(bl->allow_exit);
+    TEST_CHECK(WaitForSingleObject(unreg_th, 2000u) == WAIT_OBJECT_0);
+    TEST_CHECK(WaitForSingleObject(close_th, 2000u) == WAIT_OBJECT_0);
+    TEST_CHECK(WaitForSingleObject(isr_th, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(unreg_th);
+    CloseHandle(close_th);
+    CloseHandle(isr_th);
+    TEST_CHECK(uarg.res.code == OS_CANCELLED);
+    TEST_CHECK(bl->canary == UINT32_C(0x5AA54321));
+    CloseHandle(bl->entered);
+    CloseHandle(bl->allow_exit);
+    free(bl);
+    os_gpio_family_reset();
+  }
+
+  return 0;
+}
+
+/* ------------------------------------------------------------------------
+ * Test 13 [T-W3-GPIO-2]: Debounce burst vs family_reset + sync_state reset
+ * ------------------------------------------------------------------------ */
+typedef struct w3_debounce_burst_arg
+{
+  os_gpio_dev *line;
+  atomic_bool  stop;
+} w3_debounce_burst_arg;
+
+static DWORD WINAPI w3_debounce_burst_worker(LPVOID param)
+{
+  w3_debounce_burst_arg *a = (w3_debounce_burst_arg *)param;
+  bool high = false;
+
+  while (!atomic_load(&a->stop))
+    {
+      os_gpio_backend_irq_event(a->line, high);
+      high = !high;
+    }
+  return 0u;
+}
+
+typedef struct w3_atomic_listener
+{
+  os_gpio_listener base;
+  atomic_bool      reset_done;
+  atomic_uint      calls;
+  atomic_uint      late_calls;
+} w3_atomic_listener;
+
+static void w3_atomic_on_edge(os_gpio_listener *self, const os_gpio_event *ev)
+{
+  w3_atomic_listener *l = OS_CONTAINER_OF(self, w3_atomic_listener, base);
+  (void)ev;
+  atomic_fetch_add(&l->calls, 1u);
+  if (atomic_load(&l->reset_done))
+    {
+      atomic_fetch_add(&l->late_calls, 1u);
+    }
+}
+
+static int test_w3_gpio_2_debounce_reset_no_late_callback(void)
+{
+  static const os_gpio_alias k_key = { "key0", false };
+  os_gpio key = OS_GPIO_INVALID;
+  w3_atomic_listener al;
+  uint32_t iter;
+
+  for (iter = 0u; iter < 12u; iter++)
+    {
+      w3_debounce_burst_arg barg;
+      HANDLE bt;
+
+      TEST_CHECK(setup_mock_gpio_platform() == 0);
+      memset(&al, 0, sizeof(al));
+      al.base.on_edge = w3_atomic_on_edge;
+      TEST_CHECK(os_gpio_open(&k_key, &key).code == OS_OK);
+      TEST_CHECK(os_gpio_set_listener(key, &al.base, OS_GPIO_EDGE_BOTH).code == OS_OK);
+
+      /* Simulate pending debounce window active before reset */
+      g_hw[3].line->debounce_pending = true;
+      barg.line = g_hw[3].line;
+      atomic_store(&barg.stop, false);
+      bt = CreateThread(NULL, 0u, w3_debounce_burst_worker, &barg, 0u, NULL);
+      TEST_CHECK(bt != NULL);
+      Sleep(1u);
+
+      os_gpio_family_reset();
+      atomic_store(&al.reset_done, true);
+      Sleep(1u);
+      atomic_store(&barg.stop, true);
+      TEST_CHECK(WaitForSingleObject(bt, 2000u) == WAIT_OBJECT_0);
+      CloseHandle(bt);
+
+      TEST_CHECK(atomic_load(&al.late_calls) == 0u);
+      TEST_CHECK(!g_gpio_devs[3].debounce_pending);
+      TEST_CHECK(g_hw[3].irq_edge_mask == OS_GPIO_PHYS_EDGE_NONE);
+    }
+
+  /* Verify host debounce state in gpio_sync_state resets cleanly on reopen */
+  TEST_CHECK(setup_mock_gpio_platform() == 0);
+  memset(&al, 0, sizeof(al));
+  al.base.on_edge = w3_atomic_on_edge;
+  TEST_CHECK(os_gpio_open(&k_key, &key).code == OS_OK);
+  TEST_CHECK(os_gpio_set_listener(key, &al.base, OS_GPIO_EDGE_ACTIVATE).code == OS_OK);
+  os_gpio_backend_irq_event(g_hw[3].line, false);
+  TEST_CHECK(atomic_load(&al.calls) == 1u);
+  os_gpio_family_reset();
+
+  TEST_CHECK(setup_mock_gpio_platform() == 0);
+  TEST_CHECK(os_gpio_open(&k_key, &key).code == OS_OK);
+  TEST_CHECK(os_gpio_set_listener(key, &al.base, OS_GPIO_EDGE_ACTIVATE).code == OS_OK);
+  /* Immediately within < 25ms of prior reset: MUST NOT be suppressed */
+  os_gpio_backend_irq_event(g_hw[3].line, false);
+  TEST_CHECK(atomic_load(&al.calls) == 2u);
+  TEST_CHECK(os_gpio_close(key, OS_DEADLINE_MS(500)).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+/* ------------------------------------------------------------------------
+ * Test 14 [T-W3-GPIO-3]: Concurrent fallback toggle, rereg busy, bad ctx,
+ *                        and OS_DOMAIN_GPIO normalization
+ * ------------------------------------------------------------------------ */
+typedef struct w3_toggle_arg
+{
+  os_gpio  h;
+  uint32_t count;
+  bool     failed;
+} w3_toggle_arg;
+
+static DWORD WINAPI w3_toggle_worker(LPVOID param)
+{
+  w3_toggle_arg *a = (w3_toggle_arg *)param;
+  uint32_t i;
+
+  for (i = 0u; i < a->count; i++)
+    {
+      if (os_gpio_toggle(a->h).code != OS_OK)
+        {
+          a->failed = true;
+          return 1u;
+        }
+    }
+  return 0u;
+}
+
+static int test_w3_gpio_3_toggle_fallback_rereg_and_bad_ctx(void)
+{
+  os_gpio_dev dev_store;
+  os_gpio_family_config_t cfg;
+  os_device_desc desc;
+  w3_gpio_slow_hw hw;
+  w3_gpio_slow_hw alt_hw;
+  os_gpio h = OS_GPIO_INVALID;
+  os_gpio h2 = OS_GPIO_INVALID;
+  os_gpio_level lvl = OS_GPIO_ACTIVE;
+  os_gpio_info info;
+  os_gpio_state st;
+  os_gpio_event ev;
+  os_gpio_listener lst = { .on_edge = dummy_on_edge };
+  w3_toggle_arg targs[4];
+  HANDLE ths[4];
+  uint32_t i;
+  os_result res;
+
+  os_gpio_family_reset();
+  memset(&dev_store, 0, sizeof(dev_store));
+  memset(&hw, 0, sizeof(hw));
+  memset(&alt_hw, 0, sizeof(alt_hw));
+  spin_lock_init(&hw.lock);
+  spin_lock_init(&alt_hw.lock);
+  hw.base.ops = &g_w3_slow_ops;
+  alt_hw.base.ops = &g_w3_slow_ops;
+  hw.yield_in_read = true;
+  hw.phys_high = false;
+
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.caps = OS_GPIO_CAP_INPUT | OS_GPIO_CAP_OUTPUT;
+  cfg.initial_direction = OS_GPIO_DIR_OUTPUT;
+  cfg.initial_drive = OS_GPIO_DRIVE_PUSH_PULL;
+  cfg.initial_pull = OS_GPIO_PULL_NONE;
+  cfg.initial_level = OS_GPIO_INACTIVE;
+
+  memset(&desc, 0, sizeof(desc));
+  desc.name = "gpio_w3_tog";
+  desc.family = OS_FAMILY_GPIO;
+  desc.state = OS_DEVICE_STATE_READY;
+  desc.runtime = (uint8_t *)&dev_store;
+  desc.family_config = (uint8_t *)&cfg;
+
+  TEST_CHECK(os_gpio_backend_register(&desc, &hw.base) == &dev_store);
+  TEST_CHECK(os_gpio_open_device(&desc, &h).code == OS_OK);
+
+  /* Part A: 4 threads x 250 fallback toggles = 1000 flips, zero lost */
+  for (i = 0u; i < 4u; i++)
+    {
+      targs[i].h = h;
+      targs[i].count = 250u;
+      targs[i].failed = false;
+      ths[i] = CreateThread(NULL, 0u, w3_toggle_worker, &targs[i], 0u, NULL);
+      TEST_CHECK(ths[i] != NULL);
+    }
+  TEST_CHECK(WaitForMultipleObjects(4u, ths, TRUE, 10000u) == WAIT_OBJECT_0);
+  for (i = 0u; i < 4u; i++)
+    {
+      CloseHandle(ths[i]);
+      TEST_CHECK(!targs[i].failed);
+    }
+  TEST_CHECK(hw.write_calls == 1000u);
+  TEST_CHECK(hw.lost_flips == 0u);
+  TEST_CHECK(hw.phys_high == false);
+
+  /* Part B: active-session re-registration rejected without clobbering hw */
+  TEST_CHECK(os_gpio_backend_register(&desc, &alt_hw.base) == NULL);
+  hw.yield_in_read = false;
+  TEST_CHECK(os_gpio_write(h, OS_GPIO_ACTIVE).code == OS_OK);
+  TEST_CHECK(hw.phys_high == true && alt_hw.write_calls == 0u);
+
+  /* Part C: bad context (ISR) rejects thread-only APIs and clears *out */
+  g_host_in_isr = true;
+  TEST_CHECK(os_gpio_read(h, &lvl).code == OS_OK && lvl == OS_GPIO_ACTIVE);
+  TEST_CHECK(os_gpio_write(h, OS_GPIO_INACTIVE).code == OS_OK);
+  TEST_CHECK(os_gpio_toggle(h).code == OS_OK);
+  TEST_CHECK(os_gpio_get_info(h, &info).code == OS_OK);
+  TEST_CHECK(os_gpio_get_state(h, &st).code == OS_OK);
+  TEST_CHECK(os_gpio_abort(h).code == OS_OK);
+
+  {
+    static const os_gpio_alias k_alias = { "led0", false };
+    h2.v = UINT32_C(0xDEADBEEF);
+    res = os_gpio_open(&k_alias, &h2);
+    TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_GPIO && h2.v == 0u);
+    h2.v = UINT32_C(0xDEADBEEF);
+    res = os_gpio_open_path("/dev/typed/led0", &h2);
+    TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_GPIO && h2.v == 0u);
+    h2.v = UINT32_C(0xDEADBEEF);
+    res = os_gpio_open_device(&desc, &h2);
+    TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_GPIO && h2.v == 0u);
+    TEST_CHECK(os_gpio_close(h, OS_DEADLINE_IMMEDIATE).code == OS_INVALID_CONTEXT);
+    TEST_CHECK(os_gpio_set_listener(h, &lst, OS_GPIO_EDGE_BOTH).code == OS_INVALID_CONTEXT);
+    ev.seq = 99u;
+    res = os_gpio_wait_edge(h, OS_GPIO_EDGE_BOTH, &ev, OS_DEADLINE_IMMEDIATE);
+    TEST_CHECK(res.code == OS_INVALID_CONTEXT && ev.seq == 0u);
+  }
+  g_host_in_isr = false;
+
+  /* Part D: backend domain == 0 normalized to OS_DOMAIN_GPIO */
+  hw.fail_io_zero_domain = true;
+  res = os_gpio_read(h, &lvl);
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_GPIO && res.detail == 0x42u);
+  res = os_gpio_write(h, OS_GPIO_ACTIVE);
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_GPIO && res.detail == 0x42u);
+  res = os_gpio_toggle(h);
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_GPIO && res.detail == 0x42u);
+  hw.fail_io_zero_domain = false;
+
+  /* After close, re-registration succeeds and swaps to alt_hw */
+  TEST_CHECK(os_gpio_close(h, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(os_gpio_backend_register(&desc, &alt_hw.base) == &dev_store);
+  TEST_CHECK(os_gpio_open_device(&desc, &h2).code == OS_OK);
+  TEST_CHECK(os_gpio_write(h2, OS_GPIO_ACTIVE).code == OS_OK);
+  TEST_CHECK(alt_hw.write_calls == 1u && alt_hw.phys_high == true);
+  TEST_CHECK(os_gpio_close(h2, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  os_gpio_family_reset();
+  return 0;
+}
+
+/* ------------------------------------------------------------------------
+ * Test 15 [GB-P3-GPIO-R2-P3-1]: os_gpio_set_listener during real
+ *                               family_reset() Pass 1b returns
+ *                               OS_UNAVAILABLE and detach drains cleanly
+ * ------------------------------------------------------------------------ */
+static DWORD WINAPI gb_gpio_reset_worker(LPVOID param)
+{
+  (void)param;
+  os_gpio_family_reset();
+  return 0u;
+}
+
+static int test_gb_p3_gpio_r2_set_listener_during_reset_pass1b(void)
+{
+  os_gpio_dev dev_store;
+  os_gpio_family_config_t cfg;
+  os_device_desc desc;
+  w3_gpio_slow_hw hw;
+  os_gpio_listener alt_lst = { .on_edge = dummy_on_edge };
+  os_gpio h = OS_GPIO_INVALID;
+  blocking_listener *bl;
+  isr_fire_arg farg;
+  w3_gpio_unreg_mask0_arg uarg;
+  w3_gpio_close_arg carg;
+  HANDLE isr_th;
+  HANDLE reset_th;
+  HANDLE unreg_th;
+  HANDLE close_th;
+  os_result res;
+
+  os_gpio_family_reset();
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.caps = OS_GPIO_CAP_INPUT | OS_GPIO_CAP_IRQ;
+  cfg.initial_direction = OS_GPIO_DIR_INPUT;
+  cfg.initial_drive = OS_GPIO_DRIVE_PUSH_PULL;
+  cfg.initial_pull = OS_GPIO_PULL_NONE;
+  cfg.initial_level = OS_GPIO_INACTIVE;
+
+  /* Part A: Real os_gpio_family_reset() Pass 1b blocked inside callback */
+  memset(&dev_store, 0, sizeof(dev_store));
+  memset(&hw, 0, sizeof(hw));
+  spin_lock_init(&hw.lock);
+  hw.base.ops = &g_w3_slow_ops;
+  memset(&desc, 0, sizeof(desc));
+  desc.name = "gpio_gb_r2_rst";
+  desc.family = OS_FAMILY_GPIO;
+  desc.state = OS_DEVICE_STATE_READY;
+  desc.runtime = (uint8_t *)&dev_store;
+  desc.family_config = (uint8_t *)&cfg;
+
+  TEST_CHECK(os_gpio_backend_register(&desc, &hw.base) == &dev_store);
+  TEST_CHECK(os_gpio_open_device(&desc, &h).code == OS_OK);
+
+  bl = (blocking_listener *)calloc(1u, sizeof(*bl));
+  TEST_CHECK(bl != NULL);
+  bl->base.on_edge = blocking_on_edge;
+  bl->entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+  bl->allow_exit = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(bl->entered != NULL && bl->allow_exit != NULL);
+  bl->canary = UINT32_C(0xA55A1234);
+  TEST_CHECK(os_gpio_set_listener(h, &bl->base,
+                                  OS_GPIO_EDGE_ACTIVATE).code == OS_OK);
+
+  farg.line = &dev_store;
+  farg.phys_high = true;
+  isr_th = CreateThread(NULL, 0u, isr_fire_thread_fn, &farg, 0u, NULL);
+  TEST_CHECK(isr_th != NULL);
+  TEST_CHECK(WaitForSingleObject(bl->entered, 2000u) == WAIT_OBJECT_0);
+
+  reset_th = CreateThread(NULL, 0u, gb_gpio_reset_worker, NULL, 0u, NULL);
+  TEST_CHECK(reset_th != NULL);
+  while (os_gpio_abort(h).code == OS_OK)
+    {
+      SwitchToThread();
+    }
+  TEST_CHECK(WaitForSingleObject(reset_th, 15u) == WAIT_TIMEOUT);
+
+  /* Install during Pass 1b MUST return OS_UNAVAILABLE (not OS_CANCELLED) */
+  res = os_gpio_set_listener(h, &alt_lst, OS_GPIO_EDGE_ACTIVATE);
+  TEST_CHECK(res.code == OS_UNAVAILABLE && res.domain == OS_DOMAIN_GPIO);
+
+  /* Detach during Pass 1b MUST block until active callback finishes */
+  uarg.h = h;
+  uarg.cb = NULL;
+  uarg.res = OS_RESULT_OK;
+  unreg_th = CreateThread(NULL, 0u, w3_gpio_unreg_mask0_worker, &uarg, 0u, NULL);
+  TEST_CHECK(unreg_th != NULL);
+  TEST_CHECK(WaitForSingleObject(unreg_th, 40u) == WAIT_TIMEOUT);
+
+  SetEvent(bl->allow_exit);
+  TEST_CHECK(WaitForSingleObject(unreg_th, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(reset_th, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(isr_th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(unreg_th);
+  CloseHandle(reset_th);
+  CloseHandle(isr_th);
+  TEST_CHECK(uarg.res.code == OS_UNAVAILABLE &&
+             uarg.res.domain == OS_DOMAIN_GPIO);
+  TEST_CHECK(bl->canary == UINT32_C(0x5AA54321));
+  CloseHandle(bl->entered);
+  CloseHandle(bl->allow_exit);
+  free(bl);
+
+  /* Post-Pass-2 (unlinked): both install and detach return OS_NOT_FOUND */
+  res = os_gpio_set_listener(h, &alt_lst, OS_GPIO_EDGE_ACTIVATE);
+  TEST_CHECK(res.code == OS_NOT_FOUND && res.domain == OS_DOMAIN_GPIO);
+  res = os_gpio_set_listener(h, NULL, OS_GPIO_EDGE_NONE);
+  TEST_CHECK(res.code == OS_NOT_FOUND && res.domain == OS_DOMAIN_GPIO);
+
+  /* Part B: Install during normal close teardown still returns OS_CANCELLED */
+  h = OS_GPIO_INVALID;
+  memset(&hw, 0, sizeof(hw));
+  spin_lock_init(&hw.lock);
+  hw.base.ops = &g_w3_slow_ops;
+  TEST_CHECK(os_gpio_backend_register(&desc, &hw.base) == &dev_store);
+  TEST_CHECK(os_gpio_open_device(&desc, &h).code == OS_OK);
+
+  bl = (blocking_listener *)calloc(1u, sizeof(*bl));
+  TEST_CHECK(bl != NULL);
+  bl->base.on_edge = blocking_on_edge;
+  bl->entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+  bl->allow_exit = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(bl->entered != NULL && bl->allow_exit != NULL);
+  bl->canary = UINT32_C(0xA55A1234);
+  TEST_CHECK(os_gpio_set_listener(h, &bl->base,
+                                  OS_GPIO_EDGE_ACTIVATE).code == OS_OK);
+
+  isr_th = CreateThread(NULL, 0u, isr_fire_thread_fn, &farg, 0u, NULL);
+  TEST_CHECK(isr_th != NULL);
+  TEST_CHECK(WaitForSingleObject(bl->entered, 2000u) == WAIT_OBJECT_0);
+
+  memset(&carg, 0, sizeof(carg));
+  carg.h = h;
+  carg.dl = OS_DEADLINE_MS(3000);
+  close_th = CreateThread(NULL, 0u, w3_gpio_close_worker, &carg, 0u, NULL);
+  TEST_CHECK(close_th != NULL);
+  while (os_gpio_abort(h).code == OS_OK)
+    {
+      SwitchToThread();
+    }
+
+  res = os_gpio_set_listener(h, &alt_lst, OS_GPIO_EDGE_ACTIVATE);
+  TEST_CHECK(res.code == OS_CANCELLED && res.domain == OS_DOMAIN_GPIO);
+
+  SetEvent(bl->allow_exit);
+  TEST_CHECK(WaitForSingleObject(close_th, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(isr_th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(close_th);
+  CloseHandle(isr_th);
+  TEST_CHECK(carg.res.code == OS_OK);
+  TEST_CHECK(bl->canary == UINT32_C(0x5AA54321));
+  CloseHandle(bl->entered);
+  CloseHandle(bl->allow_exit);
+  free(bl);
+
+  os_gpio_family_reset();
+  return 0;
+}
+
 int main(void)
 {
   if (test_lifecycle_and_handles() != 0)
@@ -1392,6 +2199,22 @@ int main(void)
       return 1;
     }
   if (test_concurrent_listener_and_wait_edge() != 0)
+    {
+      return 1;
+    }
+  if (test_w3_gpio_1_close_timeout_rollback_concurrency() != 0)
+    {
+      return 1;
+    }
+  if (test_w3_gpio_2_debounce_reset_no_late_callback() != 0)
+    {
+      return 1;
+    }
+  if (test_w3_gpio_3_toggle_fallback_rereg_and_bad_ctx() != 0)
+    {
+      return 1;
+    }
+  if (test_gb_p3_gpio_r2_set_listener_during_reset_pass1b() != 0)
     {
       return 1;
     }

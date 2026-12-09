@@ -11,12 +11,15 @@
 #include <nuttx/typed/pwm.h>
 #include <string.h>
 
+/* Lock order (strict acyclic): g_pwm_reg.lock -> sync.session.lock -> hw_lock.
+ * hw_lock exclusively protects ch->running, priv->current_period_ns, and HW ops.
+ */
 typedef struct pwm_sync_state
 {
-  os_typed_reg_node reg_node;
-  os_typed_session  session;
+  os_typed_dev_sync sync;
   spinlock_t        hw_lock;
   uint64_t          current_period_ns;
+  bool              lock_ready;
 } pwm_sync_state;
 
 _Static_assert(sizeof(pwm_sync_state) <=
@@ -37,117 +40,97 @@ static inline pwm_sync_state *dev_priv(os_pwm_dev *ch)
   return (pwm_sync_state *)(uintptr_t)ch->sync_storage;
 }
 
-static inline os_pwm_dev *pwm_from_reg_node(os_typed_reg_node *node)
+static inline os_pwm_dev *pwm_from_sync(os_typed_dev_sync *sync)
 {
-  pwm_sync_state *priv = OS_CONTAINER_OF(node, pwm_sync_state, reg_node);
+  pwm_sync_state *priv = OS_CONTAINER_OF(sync, pwm_sync_state, sync);
   return (os_pwm_dev *)(uintptr_t)((uintptr_t)priv -
                                    offsetof(os_pwm_dev, sync_storage));
 }
 
-static os_pwm_dev *find_dev_by_slot(uint16_t slot)
-{
-  os_typed_reg_node *node = os_typed_reg_find(&g_pwm_reg, slot);
-  return node != NULL ? pwm_from_reg_node(node) : NULL;
-}
-
 static os_result acquire_session_op(os_pwm handle, os_pwm_dev **out_ch)
 {
-  uint16_t slot = 0u;
-  uint16_t gen = 0u;
-  os_pwm_dev *ch;
-  os_result res;
+  os_typed_dev_sync *sync = NULL;
 
   *out_ch = NULL;
-  if (!os_handle_unpack(handle.v, &slot, &gen))
+  OS_TRY(os_typed_reg_acquire_op(&g_pwm_reg, handle.v, OS_DOMAIN_PWM,
+                                 true, false, NULL, &sync));
+  *out_ch = pwm_from_sync(sync);
+  return OS_RESULT_OK;
+}
+
+static os_result acquire_mutable_op(os_pwm handle, os_pwm_dev **out_ch)
+{
+  OS_TRY(acquire_session_op(handle, out_ch));
+  if (!(*out_ch)->config.period_mutable)
     {
-      return pwm_res(OS_NOT_FOUND);
+      os_typed_session_release_op(&dev_priv(*out_ch)->sync.session);
+      *out_ch = NULL;
+      return pwm_res(OS_PERMISSION_DENIED);
     }
 
-  ch = find_dev_by_slot(slot);
-  if (ch == NULL || !ch->initialized)
-    {
-      return pwm_res(OS_NOT_FOUND);
-    }
-
-  res = os_typed_session_acquire_op(&dev_priv(ch)->session,
-                                    handle.v,
-                                    OS_DOMAIN_PWM,
-                                    true,
-                                    NULL);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
-
-  *out_ch = ch;
   return OS_RESULT_OK;
 }
 
 static void release_session_op(os_pwm_dev *ch)
 {
-  os_typed_session_release_op(&dev_priv(ch)->session);
+  os_typed_session_release_op(&dev_priv(ch)->sync.session);
+}
+
+static void pwm_reset_pass2(os_typed_dev_sync *sync)
+{
+  os_pwm_dev *ch = pwm_from_sync(sync);
+  pwm_sync_state *priv = dev_priv(ch);
+  irqstate_t flags;
+  bool was_open;
+  bool was_running;
+
+  if (!__atomic_load_n(&ch->initialized, __ATOMIC_ACQUIRE))
+    {
+      return;
+    }
+
+  os_typed_session_wait_quiesce_force(&sync->session);
+
+  flags = spin_lock_irqsave(&sync->session.lock);
+  was_open = os_typed_session_has_handle_locked(&sync->session);
+  spin_unlock_irqrestore(&sync->session.lock, flags);
+
+  flags = spin_lock_irqsave(&priv->hw_lock);
+  was_running = ch->running;
+  ch->running = false;
+  priv->current_period_ns = 0u;
+  spin_unlock_irqrestore(&priv->hw_lock, flags);
+
+  if (was_running)
+    {
+      (void)ch->hw->ops->stop(ch->hw);
+    }
+
+  if (was_open && ch->hw->ops->close != NULL)
+    {
+      (void)ch->hw->ops->close(ch->hw);
+    }
+
+  if (ch->hw->ops->shutdown != NULL)
+    {
+      (void)ch->hw->ops->shutdown(ch->hw);
+    }
+
+  flags = spin_lock_irqsave(&sync->session.lock);
+  __atomic_store_n(&ch->initialized, false, __ATOMIC_RELEASE);
+  spin_unlock_irqrestore(&sync->session.lock, flags);
+  os_typed_session_destroy(&sync->session);
+  memset(ch, 0, offsetof(struct os_pwm_dev, initialized));
 }
 
 void os_pwm_family_reset(void)
 {
-  os_typed_reg_node *cur = os_typed_reg_reset(&g_pwm_reg);
-
-  while (cur != NULL)
+  if (os_typed_in_bad_thread_context())
     {
-      os_typed_reg_node *next = cur->next;
-      os_pwm_dev *ch = pwm_from_reg_node(cur);
-      pwm_sync_state *priv = dev_priv(ch);
-
-      cur->next = NULL;
-      cur->slot = 0u;
-
-      if (ch->initialized)
-        {
-          irqstate_t flags;
-          bool was_open;
-          bool was_running;
-
-          flags = spin_lock_irqsave(&priv->session.lock);
-          priv->session.closing = true;
-          priv->session.abort_seq++;
-          spin_unlock_irqrestore(&priv->session.lock, flags);
-
-          (void)os_typed_session_wait_quiesce(&priv->session,
-                                              OS_DEADLINE_INFINITE,
-                                              OS_DOMAIN_PWM);
-
-          flags = spin_lock_irqsave(&priv->session.lock);
-          was_open = priv->session.open;
-          was_running = ch->running;
-          spin_unlock_irqrestore(&priv->session.lock, flags);
-
-          if (ch->hw != NULL && ch->hw->ops != NULL)
-            {
-              if (was_running && ch->hw->ops->stop != NULL)
-                {
-                  (void)ch->hw->ops->stop(ch->hw);
-                }
-
-              if (was_open && ch->hw->ops->close != NULL)
-                {
-                  (void)ch->hw->ops->close(ch->hw);
-                }
-
-              if (ch->hw->ops->shutdown != NULL)
-                {
-                  (void)ch->hw->ops->shutdown(ch->hw);
-                }
-            }
-
-          os_typed_session_destroy(&priv->session);
-          ch->initialized = false;
-          ch->registered = false;
-          ch->running = false;
-          priv->current_period_ns = 0u;
-        }
-
-      cur = next;
+      return;
     }
+
+  os_typed_reg_reset_two_pass(&g_pwm_reg, NULL, NULL, pwm_reset_pass2);
 }
 
 os_pwm_dev *os_pwm_backend_register(const os_device_desc *dev,
@@ -157,7 +140,9 @@ os_pwm_dev *os_pwm_backend_register(const os_device_desc *dev,
   const os_pwm_family_config_t *fcfg;
   const os_pwm_backend_ops *ops;
   pwm_sync_state *priv;
-  bool newly_init = false;
+  irqstate_t rflags;
+  irqstate_t sflags;
+  irqstate_t hflags;
 
   if (dev == NULL || dev->runtime == NULL || dev->family_config == NULL ||
       dev->family != OS_FAMILY_PWM || hw == NULL || hw->ops == NULL)
@@ -175,19 +160,11 @@ os_pwm_dev *os_pwm_backend_register(const os_device_desc *dev,
 
   fcfg = (const os_pwm_family_config_t *)(uintptr_t)dev->family_config;
   if (fcfg->initial_period_ns == 0u ||
-      fcfg->initial_duty_ppm > OS_PWM_DUTY_PPM_MAX)
-    {
-      return NULL;
-    }
-
-  if (fcfg->polarity != OS_PWM_POLARITY_ACTIVE_HIGH &&
-      fcfg->polarity != OS_PWM_POLARITY_ACTIVE_LOW)
-    {
-      return NULL;
-    }
-
-  if (fcfg->idle_level != OS_PWM_IDLE_LOW &&
-      fcfg->idle_level != OS_PWM_IDLE_HIGH)
+      fcfg->initial_duty_ppm > OS_PWM_DUTY_PPM_MAX ||
+      (fcfg->polarity != OS_PWM_POLARITY_ACTIVE_HIGH &&
+       fcfg->polarity != OS_PWM_POLARITY_ACTIVE_LOW) ||
+      (fcfg->idle_level != OS_PWM_IDLE_LOW &&
+       fcfg->idle_level != OS_PWM_IDLE_HIGH))
     {
       return NULL;
     }
@@ -201,41 +178,80 @@ os_pwm_dev *os_pwm_backend_register(const os_device_desc *dev,
   ch = (os_pwm_dev *)(uintptr_t)dev->runtime;
   priv = dev_priv(ch);
 
-  if (!ch->initialized)
+  rflags = spin_lock_irqsave(&g_pwm_reg.lock);
+  if (g_pwm_reg.resetting)
     {
-      memset(ch, 0, sizeof(*ch));
-      spin_lock_init(&priv->hw_lock);
-      if (os_typed_session_init(&priv->session, 1u).code != OS_OK)
-        {
-          return NULL;
-        }
-      ch->initialized = true;
-      newly_init = true;
+      spin_unlock_irqrestore(&g_pwm_reg.lock, rflags);
+      return NULL;
     }
 
-  ch->dev = dev;
+  if (__atomic_load_n(&ch->initialized, __ATOMIC_ACQUIRE))
+    {
+      bool in_reg = priv->sync.reg_node.slot != 0u &&
+                    os_typed_reg_find_locked(&g_pwm_reg,
+                                             priv->sync.reg_node.slot) ==
+                      &priv->sync.reg_node;
+      if (!in_reg)
+        {
+          spin_unlock_irqrestore(&g_pwm_reg.lock, rflags);
+          return NULL;
+        }
+
+      sflags = spin_lock_irqsave(&priv->sync.session.lock);
+      hflags = spin_lock_irqsave(&priv->hw_lock);
+      if (priv->sync.session.slot == 0u ||
+          os_typed_session_is_busy_for_reregister_locked(&priv->sync.session) ||
+          ch->running)
+        {
+          spin_unlock_irqrestore(&priv->hw_lock, hflags);
+          spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
+          spin_unlock_irqrestore(&g_pwm_reg.lock, rflags);
+          return NULL;
+        }
+
+      ch->hw = hw;
+      ch->config = *fcfg;
+      priv->current_period_ns = fcfg->initial_period_ns;
+      spin_unlock_irqrestore(&priv->hw_lock, hflags);
+      spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
+      spin_unlock_irqrestore(&g_pwm_reg.lock, rflags);
+      return ch;
+    }
+
+  memset(ch, 0, offsetof(struct os_pwm_dev, initialized));
+  priv->sync.reg_node.next = NULL;
+  priv->sync.reg_node.slot = 0u;
+  if (!priv->lock_ready)
+    {
+      spin_lock_init(&priv->hw_lock);
+      (void)os_typed_session_init(&priv->sync.session, 0u);
+      os_typed_session_mark_force_reset_locked(&priv->sync.session);
+      priv->lock_ready = true;
+    }
+  else
+    {
+      sflags = spin_lock_irqsave(&priv->sync.session.lock);
+      os_typed_session_reinit_locked(&priv->sync.session, 0u);
+      os_typed_session_mark_force_reset_locked(&priv->sync.session);
+      spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
+    }
+
   ch->hw = hw;
   ch->config = *fcfg;
   priv->current_period_ns = fcfg->initial_period_ns;
+  __atomic_store_n(&ch->initialized, true, __ATOMIC_RELEASE);
+  spin_unlock_irqrestore(&g_pwm_reg.lock, rflags);
 
-  if (!ch->registered)
+  if (os_typed_reg_publish(&g_pwm_reg, &priv->sync, NULL,
+                           OS_DOMAIN_PWM).code != OS_OK)
     {
-      irqstate_t flags;
-
-      if (os_typed_reg_add(&g_pwm_reg, &priv->reg_node).code != OS_OK)
-        {
-          if (newly_init)
-            {
-              os_typed_session_destroy(&priv->session);
-              ch->initialized = false;
-            }
-          return NULL;
-        }
-
-      flags = spin_lock_irqsave(&priv->session.lock);
-      priv->session.slot = priv->reg_node.slot;
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      ch->registered = true;
+      os_typed_session_destroy(&priv->sync.session);
+      rflags = spin_lock_irqsave(&g_pwm_reg.lock);
+      sflags = spin_lock_irqsave(&priv->sync.session.lock);
+      __atomic_store_n(&ch->initialized, false, __ATOMIC_RELEASE);
+      spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
+      spin_unlock_irqrestore(&g_pwm_reg.lock, rflags);
+      return NULL;
     }
 
   return ch;
@@ -259,7 +275,7 @@ os_result os_pwm_open_device(const struct os_device_desc *dev, os_pwm *out)
       return pwm_res(OS_INVALID_ARGUMENT);
     }
 
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return pwm_res(OS_INVALID_CONTEXT);
     }
@@ -275,35 +291,40 @@ os_result os_pwm_open_device(const struct os_device_desc *dev, os_pwm *out)
     }
 
   ch = (os_pwm_dev *)(uintptr_t)dev->runtime;
-  if (!ch->initialized || !ch->registered ||
-      ch->hw == NULL || ch->hw->ops == NULL)
+  priv = dev_priv(ch);
+
+  res = os_typed_reg_begin_open(&g_pwm_reg, &priv->sync, OS_DOMAIN_PWM,
+                                &handle_u32);
+  if (res.code != OS_OK)
     {
-      return pwm_res(OS_UNAVAILABLE);
+      return res.code == OS_NOT_FOUND ? pwm_res(OS_UNAVAILABLE) : res;
     }
 
-  priv = dev_priv(ch);
-  OS_TRY(os_typed_session_try_open(&priv->session, &handle_u32, OS_DOMAIN_PWM));
-
-  flags = spin_lock_irqsave(&priv->session.lock);
-  priv->session.closing = true;
+  flags = spin_lock_irqsave(&priv->hw_lock);
   ch->running = false;
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  priv->current_period_ns = ch->config.initial_period_ns;
+  spin_unlock_irqrestore(&priv->hw_lock, flags);
 
   if (ch->hw->ops->open != NULL)
     {
-      res = ch->hw->ops->open(ch->hw);
+      res = os_typed_norm_res(ch->hw->ops->open(ch->hw), OS_DOMAIN_PWM);
       if (res.code != OS_OK)
         {
-          ch->running = false;
-          os_typed_session_finish_close(&priv->session);
+          os_typed_session_abort_open(&priv->sync.session);
           return res;
         }
     }
 
-  flags = spin_lock_irqsave(&priv->session.lock);
-  priv->current_period_ns = ch->config.initial_period_ns;
-  priv->session.closing = false;
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  if (!os_typed_session_commit_open(&priv->sync.session))
+    {
+      if (ch->hw->ops->close != NULL)
+        {
+          (void)ch->hw->ops->close(ch->hw);
+        }
+
+      os_typed_session_abort_open(&priv->sync.session);
+      return pwm_res(OS_UNAVAILABLE);
+    }
 
   out->v = handle_u32;
   return OS_RESULT_OK;
@@ -312,37 +333,30 @@ os_result os_pwm_open_device(const struct os_device_desc *dev, os_pwm *out)
 os_result os_pwm_open(const os_pwm_alias *alias, os_pwm *out)
 {
   const os_device_desc *dev = NULL;
-  os_result res;
 
   if (out != NULL)
     {
       *out = OS_PWM_INVALID;
     }
 
-  if (alias == NULL || alias->name == NULL || out == NULL)
+  if (alias == NULL || out == NULL)
     {
       return pwm_res(OS_INVALID_ARGUMENT);
     }
 
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return pwm_res(OS_INVALID_CONTEXT);
     }
 
-  res = os_platform_resolve_alias(alias->name, alias->optional,
-                                  OS_FAMILY_PWM, &dev);
-  if (res.code != OS_OK)
-    {
-      return pwm_res(res.code);
-    }
-
+  OS_TRY(os_typed_resolve_alias_checked(alias->name, alias->optional,
+                                        OS_FAMILY_PWM, OS_DOMAIN_PWM, &dev));
   return os_pwm_open_device(dev, out);
 }
 
 os_result os_pwm_open_path(const char *path, os_pwm *out)
 {
   const os_device_desc *dev = NULL;
-  os_result res;
 
   if (out != NULL)
     {
@@ -354,116 +368,89 @@ os_result os_pwm_open_path(const char *path, os_pwm *out)
       return pwm_res(OS_INVALID_ARGUMENT);
     }
 
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return pwm_res(OS_INVALID_CONTEXT);
     }
 
-  res = os_platform_resolve_path(path, OS_FAMILY_PWM, &dev);
-  if (res.code != OS_OK)
-    {
-      return pwm_res(res.code);
-    }
-
+  OS_TRY(os_typed_resolve_path_checked(path, OS_FAMILY_PWM,
+                                       OS_DOMAIN_PWM, &dev));
   return os_pwm_open_device(dev, out);
 }
 
 os_result os_pwm_close(os_pwm pwm, os_deadline deadline)
 {
-  uint16_t slot = 0u;
-  uint16_t gen = 0u;
+  os_typed_dev_sync *sync = NULL;
   os_pwm_dev *ch;
   pwm_sync_state *priv;
   irqstate_t flags;
   os_result stop_res = OS_RESULT_OK;
   os_result close_res = OS_RESULT_OK;
 
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return pwm_res(OS_INVALID_CONTEXT);
     }
 
-  if (!os_handle_unpack(pwm.v, &slot, &gen))
-    {
-      return pwm_res(OS_NOT_FOUND);
-    }
-
-  ch = find_dev_by_slot(slot);
-  if (ch == NULL || !ch->initialized)
-    {
-      return pwm_res(OS_NOT_FOUND);
-    }
-
-  priv = dev_priv(ch);
-  OS_TRY(os_typed_session_begin_close(&priv->session, pwm.v, OS_DOMAIN_PWM));
-  OS_TRY(os_typed_session_wait_quiesce(&priv->session, deadline,
+  OS_TRY(os_typed_reg_begin_close(&g_pwm_reg, pwm.v, OS_DOMAIN_PWM,
+                                  NULL, &sync));
+  OS_TRY(os_typed_session_wait_quiesce(&sync->session, deadline,
                                        OS_DOMAIN_PWM));
+
+  ch = pwm_from_sync(sync);
+  priv = dev_priv(ch);
 
   flags = spin_lock_irqsave(&priv->hw_lock);
   if (ch->running)
     {
-      stop_res = ch->hw->ops->stop(ch->hw);
+      stop_res = os_typed_norm_res(ch->hw->ops->stop(ch->hw), OS_DOMAIN_PWM);
       ch->running = false;
     }
   spin_unlock_irqrestore(&priv->hw_lock, flags);
 
   if (ch->hw->ops->close != NULL)
     {
-      close_res = ch->hw->ops->close(ch->hw);
+      close_res = os_typed_norm_res(ch->hw->ops->close(ch->hw), OS_DOMAIN_PWM);
     }
 
-  os_typed_session_finish_close(&priv->session);
+  os_typed_session_finish_close(&sync->session);
   return stop_res.code != OS_OK ? stop_res : close_res;
+}
+
+static os_result pwm_set_running(os_pwm pwm, bool want_run)
+{
+  os_pwm_dev *ch = NULL;
+  pwm_sync_state *priv;
+  irqstate_t flags;
+  os_result res = OS_RESULT_OK;
+
+  OS_TRY(acquire_session_op(pwm, &ch));
+  priv = dev_priv(ch);
+
+  flags = spin_lock_irqsave(&priv->hw_lock);
+  if (ch->running != want_run)
+    {
+      res = want_run ? ch->hw->ops->start(ch->hw) : ch->hw->ops->stop(ch->hw);
+      res = os_typed_norm_res(res, OS_DOMAIN_PWM);
+      if (res.code == OS_OK)
+        {
+          ch->running = want_run;
+        }
+    }
+  spin_unlock_irqrestore(&priv->hw_lock, flags);
+
+  release_session_op(ch);
+  return res;
 }
 
 os_result os_pwm_start(os_pwm pwm)
 {
-  os_pwm_dev *ch = NULL;
-  pwm_sync_state *priv;
-  irqstate_t flags;
-  os_result res = OS_RESULT_OK;
-
-  OS_TRY(acquire_session_op(pwm, &ch));
-  priv = dev_priv(ch);
-
-  flags = spin_lock_irqsave(&priv->hw_lock);
-  if (!ch->running)
-    {
-      res = ch->hw->ops->start(ch->hw);
-      if (res.code == OS_OK)
-        {
-          ch->running = true;
-        }
-    }
-  spin_unlock_irqrestore(&priv->hw_lock, flags);
-
-  release_session_op(ch);
-  return res;
+  return pwm_set_running(pwm, true);
 }
 
 os_result os_pwm_stop(os_pwm pwm)
 {
-  os_pwm_dev *ch = NULL;
-  pwm_sync_state *priv;
-  irqstate_t flags;
-  os_result res = OS_RESULT_OK;
-
-  OS_TRY(acquire_session_op(pwm, &ch));
-  priv = dev_priv(ch);
-
-  flags = spin_lock_irqsave(&priv->hw_lock);
-  if (ch->running)
-    {
-      res = ch->hw->ops->stop(ch->hw);
-      if (res.code == OS_OK)
-        {
-          ch->running = false;
-        }
-    }
-  spin_unlock_irqrestore(&priv->hw_lock, flags);
-
-  release_session_op(ch);
-  return res;
+  return pwm_set_running(pwm, false);
 }
 
 os_result os_pwm_set_duty_ppm(os_pwm pwm, uint32_t duty_ppm)
@@ -482,7 +469,8 @@ os_result os_pwm_set_duty_ppm(os_pwm pwm, uint32_t duty_ppm)
   priv = dev_priv(ch);
 
   flags = spin_lock_irqsave(&priv->hw_lock);
-  res = ch->hw->ops->set_duty_ppm(ch->hw, duty_ppm);
+  res = os_typed_norm_res(ch->hw->ops->set_duty_ppm(ch->hw, duty_ppm),
+                          OS_DOMAIN_PWM);
   spin_unlock_irqrestore(&priv->hw_lock, flags);
 
   release_session_op(ch);
@@ -500,14 +488,15 @@ os_result os_pwm_set_pulse_ns(os_pwm pwm, uint64_t pulse_ns)
   priv = dev_priv(ch);
 
   flags = spin_lock_irqsave(&priv->hw_lock);
-  if (priv->current_period_ns > 0u && pulse_ns > priv->current_period_ns)
+  if (pulse_ns > priv->current_period_ns)
     {
-      spin_unlock_irqrestore(&priv->hw_lock, flags);
-      release_session_op(ch);
-      return pwm_res(OS_INVALID_ARGUMENT);
+      res = pwm_res(OS_INVALID_ARGUMENT);
     }
-
-  res = ch->hw->ops->set_pulse_ns(ch->hw, pulse_ns);
+  else
+    {
+      res = os_typed_norm_res(ch->hw->ops->set_pulse_ns(ch->hw, pulse_ns),
+                              OS_DOMAIN_PWM);
+    }
   spin_unlock_irqrestore(&priv->hw_lock, flags);
 
   release_session_op(ch);
@@ -528,23 +517,12 @@ os_result os_pwm_set_period_duty(os_pwm pwm,
       return pwm_res(OS_INVALID_ARGUMENT);
     }
 
-  OS_TRY(acquire_session_op(pwm, &ch));
+  OS_TRY(acquire_mutable_op(pwm, &ch));
   priv = dev_priv(ch);
 
-  if (!ch->config.period_mutable)
-    {
-      release_session_op(ch);
-      return pwm_res(OS_PERMISSION_DENIED);
-    }
-
-  if (ch->hw->ops->set_period_duty == NULL)
-    {
-      release_session_op(ch);
-      return pwm_res(OS_UNSUPPORTED);
-    }
-
   flags = spin_lock_irqsave(&priv->hw_lock);
-  res = ch->hw->ops->set_period_duty(ch->hw, period_ns, duty_ppm);
+  res = os_typed_norm_res(
+    ch->hw->ops->set_period_duty(ch->hw, period_ns, duty_ppm), OS_DOMAIN_PWM);
   if (res.code == OS_OK)
     {
       priv->current_period_ns = period_ns;
@@ -569,23 +547,12 @@ os_result os_pwm_set_period_pulse(os_pwm pwm,
       return pwm_res(OS_INVALID_ARGUMENT);
     }
 
-  OS_TRY(acquire_session_op(pwm, &ch));
+  OS_TRY(acquire_mutable_op(pwm, &ch));
   priv = dev_priv(ch);
 
-  if (!ch->config.period_mutable)
-    {
-      release_session_op(ch);
-      return pwm_res(OS_PERMISSION_DENIED);
-    }
-
-  if (ch->hw->ops->set_period_pulse == NULL)
-    {
-      release_session_op(ch);
-      return pwm_res(OS_UNSUPPORTED);
-    }
-
   flags = spin_lock_irqsave(&priv->hw_lock);
-  res = ch->hw->ops->set_period_pulse(ch->hw, period_ns, pulse_ns);
+  res = os_typed_norm_res(
+    ch->hw->ops->set_period_pulse(ch->hw, period_ns, pulse_ns), OS_DOMAIN_PWM);
   if (res.code == OS_OK)
     {
       priv->current_period_ns = period_ns;
@@ -613,7 +580,7 @@ os_result os_pwm_get_info(os_pwm pwm, os_pwm_info *out)
   priv = dev_priv(ch);
 
   flags = spin_lock_irqsave(&priv->hw_lock);
-  res = ch->hw->ops->get_info(ch->hw, out);
+  res = os_typed_norm_res(ch->hw->ops->get_info(ch->hw, out), OS_DOMAIN_PWM);
   if (res.code == OS_OK)
     {
       out->polarity       = ch->config.polarity;
@@ -643,7 +610,7 @@ os_result os_pwm_get_state(os_pwm pwm, os_pwm_state *out)
   priv = dev_priv(ch);
 
   flags = spin_lock_irqsave(&priv->hw_lock);
-  res = ch->hw->ops->get_state(ch->hw, out);
+  res = os_typed_norm_res(ch->hw->ops->get_state(ch->hw, out), OS_DOMAIN_PWM);
   if (res.code == OS_OK)
     {
       out->running = ch->running;

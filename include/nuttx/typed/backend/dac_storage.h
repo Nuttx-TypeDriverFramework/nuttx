@@ -16,7 +16,6 @@ extern "C" {
 
 struct os_dac_dev
 {
-  const os_device_desc   *dev;
   os_dac_backend         *hw;
   os_dac_listener        *listener;
   uintptr_t               active_buf_cpu;
@@ -32,15 +31,13 @@ struct os_dac_dev
   uint32_t                dma_error_count;
   uint32_t                calibration_count;
 
-  /* 8 x 1-byte state flags (exact 8 B, zero internal padding on 32-bit & 64-bit) */
+  /* 6 x 1-byte state flags (initialized immediately precedes sync_storage) */
   uint8_t                 active_elem_bytes;
   uint8_t                 calibrated_mask;
   uint8_t                 stream_state;    /* os_dac_stream_state */
   bool                    stream_circular;
   bool                    stream_dual;
   bool                    initialized;
-  bool                    registered;
-  bool                    resetting;
 
   _Alignas(uint64_t) uint64_t sync_storage[28];
 };

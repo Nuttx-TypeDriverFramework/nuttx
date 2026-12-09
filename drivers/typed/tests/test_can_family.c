@@ -11,6 +11,8 @@
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 
 #include <drivers/typed/core/internal.h>
+#include <errno.h>
+#include <host_fault_inject.h>
 #include <nuttx/semaphore.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/typed/backend/can.h>
@@ -19,12 +21,22 @@
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/types.h>
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+extern bool g_host_in_isr;
+
+#ifndef ECANCELED
+#  define ECANCELED 105
+#endif
+#ifndef ENOMEM
+#  define ENOMEM 12
+#endif
 
 #define TEST_CHECK(cond) \
   do \
@@ -130,6 +142,21 @@ typedef struct mock_can_hw
   uint32_t              set_mode_calls;
   uint32_t              recover_calls;
   uint32_t              shutdown_calls;
+  bool                  hold_in_start;
+  atomic_bool           in_start;
+  atomic_bool           release_start;
+  bool                  hold_in_set_mode;
+  atomic_bool           in_set_mode;
+  atomic_bool           release_set_mode;
+  bool                  hold_in_tx_enqueue;
+  atomic_bool           in_tx_enqueue;
+  atomic_bool           release_tx_enqueue;
+  bool                  fail_domain0_open;
+  bool                  fail_domain0_tx;
+  bool                  fail_domain0_mode;
+  bool                  fail_domain0_filters;
+  bool                  fail_domain0_recover;
+  bool                  fail_domain0_hw_state;
 } mock_can_hw;
 
 static os_result mock_can_open(os_can_backend *b,
@@ -142,9 +169,11 @@ static os_result mock_can_open(os_can_backend *b,
   hw->open_calls++;
   if (hw->fail_next_open)
     {
+      uint8_t dom = hw->fail_domain0_open ? 0u : OS_DOMAIN_CAN;
       hw->fail_next_open = false;
+      hw->fail_domain0_open = false;
       spin_unlock_irqrestore(&hw->lock, flags);
-      return (os_result){ OS_IO_ERROR, OS_DOMAIN_CAN, 0u, 0u };
+      return (os_result){ OS_IO_ERROR, dom, 0u, 0u };
     }
 
   hw->is_open = true;
@@ -168,19 +197,15 @@ static os_result mock_can_start(os_can_backend *b)
 {
   mock_can_hw *hw = OS_CONTAINER_OF(b, mock_can_hw, base);
   bool emit_now = false;
+  bool hold_now = false;
+  bool fail_now = false;
   os_can_dev *dev = NULL;
   irqstate_t flags = spin_lock_irqsave(&hw->lock);
 
   hw->start_calls++;
-  if (hw->fail_next_start)
-    {
-      hw->fail_next_start = false;
-      spin_unlock_irqrestore(&hw->lock, flags);
-      return (os_result){ OS_IO_ERROR, OS_DOMAIN_CAN, 0u, 0u };
-    }
-
-  hw->is_started = true;
-  hw->hw_state.bus_state = OS_CAN_STATE_ERROR_ACTIVE;
+  hold_now = hw->hold_in_start;
+  fail_now = hw->fail_next_start;
+  hw->fail_next_start = false;
   if (hw->emit_frame_on_start)
     {
       hw->emit_frame_on_start = false;
@@ -189,11 +214,29 @@ static os_result mock_can_start(os_can_backend *b)
     }
   spin_unlock_irqrestore(&hw->lock, flags);
 
+  if (hold_now)
+    {
+      atomic_store(&hw->in_start, true);
+      while (!atomic_load(&hw->release_start))
+        {
+          test_sleep_ms(1u);
+        }
+    }
+
   if (emit_now && dev != NULL)
     {
       os_can_backend_notify_rx(dev, &hw->start_frame);
     }
 
+  if (fail_now)
+    {
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0u };
+    }
+
+  flags = spin_lock_irqsave(&hw->lock);
+  hw->is_started = true;
+  hw->hw_state.bus_state = OS_CAN_STATE_ERROR_ACTIVE;
+  spin_unlock_irqrestore(&hw->lock, flags);
   return OS_RESULT_OK;
 }
 
@@ -216,8 +259,28 @@ static os_result mock_can_tx_try_enqueue(os_can_backend *b,
                                          const os_can_frame *frame)
 {
   mock_can_hw *hw = OS_CONTAINER_OF(b, mock_can_hw, base);
+  bool hold_now;
   irqstate_t flags = spin_lock_irqsave(&hw->lock);
 
+  hold_now = hw->hold_in_tx_enqueue;
+  if (hw->fail_domain0_tx)
+    {
+      hw->fail_domain0_tx = false;
+      spin_unlock_irqrestore(&hw->lock, flags);
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0u };
+    }
+  spin_unlock_irqrestore(&hw->lock, flags);
+
+  if (hold_now)
+    {
+      atomic_store(&hw->in_tx_enqueue, true);
+      while (!atomic_load(&hw->release_tx_enqueue))
+        {
+          test_sleep_ms(1u);
+        }
+    }
+
+  flags = spin_lock_irqsave(&hw->lock);
   if (hw->tx_fifo_used >= hw->tx_fifo_cap)
     {
       spin_unlock_irqrestore(&hw->lock, flags);
@@ -342,6 +405,12 @@ static os_result mock_can_set_filters(os_can_backend *b,
   (void)filters;
 
   hw->set_filters_calls++;
+  if (hw->fail_domain0_filters)
+    {
+      hw->fail_domain0_filters = false;
+      spin_unlock_irqrestore(&hw->lock, flags);
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0u };
+    }
   hw->last_filter_count = count;
   hw->last_global_filter = *global_policy;
   spin_unlock_irqrestore(&hw->lock, flags);
@@ -351,9 +420,29 @@ static os_result mock_can_set_filters(os_can_backend *b,
 static os_result mock_can_set_mode(os_can_backend *b, os_can_mode mode)
 {
   mock_can_hw *hw = OS_CONTAINER_OF(b, mock_can_hw, base);
+  bool hold_now;
   irqstate_t flags = spin_lock_irqsave(&hw->lock);
 
   hw->set_mode_calls++;
+  hold_now = hw->hold_in_set_mode;
+  if (hw->fail_domain0_mode)
+    {
+      hw->fail_domain0_mode = false;
+      spin_unlock_irqrestore(&hw->lock, flags);
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0u };
+    }
+  spin_unlock_irqrestore(&hw->lock, flags);
+
+  if (hold_now)
+    {
+      atomic_store(&hw->in_set_mode, true);
+      while (!atomic_load(&hw->release_set_mode))
+        {
+          test_sleep_ms(1u);
+        }
+    }
+
+  flags = spin_lock_irqsave(&hw->lock);
   hw->hw_state.mode = mode;
   spin_unlock_irqrestore(&hw->lock, flags);
   return OS_RESULT_OK;
@@ -367,6 +456,12 @@ static os_result mock_can_recover_bus_off(os_can_backend *b,
   (void)deadline;
 
   hw->recover_calls++;
+  if (hw->fail_domain0_recover)
+    {
+      hw->fail_domain0_recover = false;
+      spin_unlock_irqrestore(&hw->lock, flags);
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0u };
+    }
   hw->tx_fifo_used = 0u;
   hw->hw_state.bus_state = OS_CAN_STATE_ERROR_ACTIVE;
   hw->hw_state.tec = 0u;
@@ -380,6 +475,12 @@ static os_result mock_can_get_hw_state(os_can_backend *b,
   mock_can_hw *hw = OS_CONTAINER_OF(b, mock_can_hw, base);
   irqstate_t flags = spin_lock_irqsave(&hw->lock);
 
+  if (hw->fail_domain0_hw_state)
+    {
+      hw->fail_domain0_hw_state = false;
+      spin_unlock_irqrestore(&hw->lock, flags);
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0u };
+    }
   *out = hw->hw_state;
   spin_unlock_irqrestore(&hw->lock, flags);
   return OS_RESULT_OK;
@@ -1617,7 +1718,7 @@ static int test_open_device_detail_and_ev_all(void)
   os_result other_res;
 
   TEST_CHECK(setup_mock_can_platform() == 0);
-  can0_dev = g_can_hw[0].dev->dev;
+  can0_dev = &g_devs[0];
   TEST_CHECK(can0_dev != NULL);
 
   /* os_can_result_detail: extracts detail only for OS_DOMAIN_CAN */
@@ -1656,6 +1757,1006 @@ static int test_open_device_detail_and_ev_all(void)
   return 0;
 }
 
+/* =========================================================================
+ * Wave 3C Regressions: [T-W3-CAN-1] .. [T-W3-CAN-4]
+ * ========================================================================= */
+
+static bool can_wait_flag_true(const atomic_bool *flag, uint32_t timeout_ms)
+{
+  uint32_t i;
+
+  for (i = 0u; i < timeout_ms; i++)
+    {
+      if (atomic_load(flag))
+        {
+          return true;
+        }
+      test_sleep_ms(1u);
+    }
+  return atomic_load(flag);
+}
+
+typedef enum can_fault_op_kind
+{
+  CAN_FOP_SEND     = 0,
+  CAN_FOP_DRAIN    = 1,
+  CAN_FOP_READ     = 2,
+  CAN_FOP_SET_MODE = 3,
+  CAN_FOP_RECOVER  = 4
+} can_fault_op_kind;
+
+typedef struct can_fault_worker_ctx
+{
+  os_can            handle;
+  can_fault_op_kind kind;
+  os_can_mode       mode;
+  os_deadline       deadline;
+  int               sem_init_err;
+  int               sem_wait_err;
+  uint32_t          worker_init_hits;
+  uint32_t          worker_wait_hits;
+  atomic_bool       started;
+  os_result         res;
+} can_fault_worker_ctx;
+
+static test_thread_ret_t TEST_THREAD_CALL can_fault_op_worker(void *arg)
+{
+  can_fault_worker_ctx *ctx = (can_fault_worker_ctx *)arg;
+  os_can_frame f;
+
+  fill_frame(&f, 0x222u, OS_CAN_FRAME_NONE, 4u, 0x5Au);
+  host_fault_inject_reset();
+  if (ctx->sem_init_err != 0)
+    {
+      host_fault_inject_sem_init_err(ctx->sem_init_err, 1u);
+    }
+  if (ctx->sem_wait_err != 0)
+    {
+      host_fault_inject_sem_wait_err(ctx->sem_wait_err, 1u);
+    }
+
+  atomic_store(&ctx->started, true);
+  switch (ctx->kind)
+    {
+      case CAN_FOP_SEND:
+        ctx->res = os_can_send(ctx->handle, &f, ctx->deadline);
+        break;
+      case CAN_FOP_DRAIN:
+        ctx->res = os_can_drain(ctx->handle, ctx->deadline);
+        break;
+      case CAN_FOP_READ:
+        ctx->res = os_can_read(ctx->handle, &f, ctx->deadline);
+        break;
+      case CAN_FOP_SET_MODE:
+        ctx->res = os_can_set_mode(ctx->handle, ctx->mode);
+        break;
+      case CAN_FOP_RECOVER:
+        ctx->res = os_can_recover_bus_off(ctx->handle, ctx->deadline);
+        break;
+    }
+
+  ctx->worker_init_hits = host_fault_inject_sem_init_hits();
+  ctx->worker_wait_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  return TEST_THREAD_RET_ZERO;
+}
+
+/* [T-W3-CAN-1]: All CAN wait queues contend cleanly; out-of-lock sem_init_err
+ * (-ENOMEM) and sem_wait_err (-ECANCELED) injected inside real blocking worker
+ * threads return clean errors with worker_hits > 0 and zero lock leaks.
+ */
+static int test_w3_can1_wait_queues_fault_inject(void)
+{
+  static const os_can_alias k_fd = { "can0_fd", false };
+  static os_can_frame f_tx;
+  static os_can_frame f_rx;
+  os_can h = OS_CAN_INVALID;
+  os_can_state st;
+  can_fault_worker_ctx w;
+  can_fault_worker_ctx holder;
+  test_thread_t th;
+  test_thread_t th_hold;
+
+  TEST_CHECK(setup_mock_can_platform() == 0);
+  TEST_CHECK(os_can_open(&k_fd, &h).code == OS_OK);
+
+  /* Fill 2-slot TxFIFO so send & drain must wait */
+  fill_frame(&f_tx, 0x701u, OS_CAN_FRAME_NONE, 8u, 1u);
+  TEST_CHECK(os_can_send(h, &f_tx, OS_DEADLINE_IMMEDIATE).code == OS_OK);
+  TEST_CHECK(os_can_send(h, &f_tx, OS_DEADLINE_IMMEDIATE).code == OS_OK);
+
+  /* (1) tx_waiters: -ENOMEM & -ECANCELED */
+  memset(&w, 0, sizeof(w));
+  w.handle = h;
+  w.kind = CAN_FOP_SEND;
+  w.deadline = OS_DEADLINE_MS(500);
+  w.sem_init_err = -ENOMEM;
+  TEST_CHECK(test_thread_start(&th, can_fault_op_worker, &w));
+  TEST_CHECK(test_thread_join(th));
+  TEST_CHECK(w.worker_init_hits > 0u && w.res.code == OS_NO_MEMORY);
+
+  memset(&w, 0, sizeof(w));
+  w.handle = h;
+  w.kind = CAN_FOP_SEND;
+  w.deadline = OS_DEADLINE_MS(500);
+  w.sem_wait_err = -ECANCELED;
+  TEST_CHECK(test_thread_start(&th, can_fault_op_worker, &w));
+  TEST_CHECK(test_thread_join(th));
+  TEST_CHECK(w.worker_wait_hits > 0u && w.res.code == OS_IO_ERROR);
+  TEST_CHECK(os_can_get_state(h, &st).code == OS_OK);
+
+  /* (2) drain_waiters: -ENOMEM & -ECANCELED */
+  memset(&w, 0, sizeof(w));
+  w.handle = h;
+  w.kind = CAN_FOP_DRAIN;
+  w.deadline = OS_DEADLINE_MS(500);
+  w.sem_init_err = -ENOMEM;
+  TEST_CHECK(test_thread_start(&th, can_fault_op_worker, &w));
+  TEST_CHECK(test_thread_join(th));
+  TEST_CHECK(w.worker_init_hits > 0u && w.res.code == OS_NO_MEMORY);
+
+  memset(&w, 0, sizeof(w));
+  w.handle = h;
+  w.kind = CAN_FOP_DRAIN;
+  w.deadline = OS_DEADLINE_MS(500);
+  w.sem_wait_err = -ECANCELED;
+  TEST_CHECK(test_thread_start(&th, can_fault_op_worker, &w));
+  TEST_CHECK(test_thread_join(th));
+  TEST_CHECK(w.worker_wait_hits > 0u && w.res.code == OS_IO_ERROR);
+
+  /* (3) rx_waiters: -ENOMEM & -ECANCELED (verify reader_busy cleared!) */
+  memset(&w, 0, sizeof(w));
+  w.handle = h;
+  w.kind = CAN_FOP_READ;
+  w.deadline = OS_DEADLINE_MS(500);
+  w.sem_init_err = -ENOMEM;
+  TEST_CHECK(test_thread_start(&th, can_fault_op_worker, &w));
+  TEST_CHECK(test_thread_join(th));
+  TEST_CHECK(w.worker_init_hits > 0u && w.res.code == OS_NO_MEMORY);
+
+  memset(&w, 0, sizeof(w));
+  w.handle = h;
+  w.kind = CAN_FOP_READ;
+  w.deadline = OS_DEADLINE_MS(500);
+  w.sem_wait_err = -ECANCELED;
+  TEST_CHECK(test_thread_start(&th, can_fault_op_worker, &w));
+  TEST_CHECK(test_thread_join(th));
+  TEST_CHECK(w.worker_wait_hits > 0u && w.res.code == OS_IO_ERROR);
+
+  fill_frame(&f_tx, 0x702u, OS_CAN_FRAME_NONE, 4u, 9u);
+  os_can_backend_notify_rx(g_can_hw[0].dev, &f_tx);
+  TEST_CHECK(os_can_read(h, &f_rx, OS_DEADLINE_IMMEDIATE).code == OS_OK);
+  TEST_CHECK(f_rx.id == 0x702u);
+
+  /* (4) tx_gate (contended FIFO sender): -ENOMEM & -ECANCELED */
+  memset(&holder, 0, sizeof(holder));
+  holder.handle = h;
+  holder.kind = CAN_FOP_SEND;
+  holder.deadline = OS_DEADLINE_MS(2000);
+  TEST_CHECK(test_thread_start(&th_hold, can_fault_op_worker, &holder));
+  TEST_CHECK(can_wait_flag_true(&holder.started, 1000u));
+  test_sleep_ms(10u);
+
+  memset(&w, 0, sizeof(w));
+  w.handle = h;
+  w.kind = CAN_FOP_SEND;
+  w.deadline = OS_DEADLINE_MS(500);
+  w.sem_init_err = -ENOMEM;
+  TEST_CHECK(test_thread_start(&th, can_fault_op_worker, &w));
+  TEST_CHECK(test_thread_join(th));
+  TEST_CHECK(w.worker_init_hits > 0u && w.res.code == OS_NO_MEMORY);
+
+  memset(&w, 0, sizeof(w));
+  w.handle = h;
+  w.kind = CAN_FOP_SEND;
+  w.deadline = OS_DEADLINE_MS(500);
+  w.sem_wait_err = -ECANCELED;
+  TEST_CHECK(test_thread_start(&th, can_fault_op_worker, &w));
+  TEST_CHECK(test_thread_join(th));
+  TEST_CHECK(w.worker_wait_hits > 0u && w.res.code == OS_IO_ERROR);
+
+  mock_can_complete_tx(&g_can_hw[0], 2u);
+  TEST_CHECK(test_thread_join(th_hold));
+  TEST_CHECK(holder.res.code == OS_OK);
+  mock_can_complete_tx(&g_can_hw[0], 1u);
+
+  /* (5) ctrl_gate + (6) hw_io_waiters + deferred pending_tx_abort */
+  g_can_hw[0].hold_in_set_mode = true;
+  atomic_store(&g_can_hw[0].in_set_mode, false);
+  atomic_store(&g_can_hw[0].release_set_mode, false);
+
+  memset(&holder, 0, sizeof(holder));
+  holder.handle = h;
+  holder.kind = CAN_FOP_SET_MODE;
+  holder.mode = OS_CAN_MODE_NORMAL;
+  TEST_CHECK(test_thread_start(&th_hold, can_fault_op_worker, &holder));
+  TEST_CHECK(can_wait_flag_true(&g_can_hw[0].in_set_mode, 1000u));
+
+  /* Contended ctrl_gate waiter -ENOMEM */
+  memset(&w, 0, sizeof(w));
+  w.handle = h;
+  w.kind = CAN_FOP_SET_MODE;
+  w.mode = OS_CAN_MODE_NORMAL;
+  w.sem_init_err = -ENOMEM;
+  TEST_CHECK(test_thread_start(&th, can_fault_op_worker, &w));
+  TEST_CHECK(test_thread_join(th));
+  TEST_CHECK(w.worker_init_hits > 0u && w.res.code == OS_NO_MEMORY);
+
+  /* Contended ctrl_gate waiter -ECANCELED */
+  memset(&w, 0, sizeof(w));
+  w.handle = h;
+  w.kind = CAN_FOP_RECOVER;
+  w.deadline = OS_DEADLINE_MS(500);
+  w.sem_wait_err = -ECANCELED;
+  TEST_CHECK(test_thread_start(&th, can_fault_op_worker, &w));
+  TEST_CHECK(test_thread_join(th));
+  TEST_CHECK(w.worker_wait_hits > 0u && w.res.code == OS_IO_ERROR);
+
+  /* Contended hw_io_waiters -ENOMEM & -ECANCELED */
+  memset(&w, 0, sizeof(w));
+  w.handle = h;
+  w.kind = CAN_FOP_DRAIN;
+  w.deadline = OS_DEADLINE_MS(500);
+  w.sem_init_err = -ENOMEM;
+  TEST_CHECK(test_thread_start(&th, can_fault_op_worker, &w));
+  TEST_CHECK(test_thread_join(th));
+  TEST_CHECK(w.worker_init_hits > 0u && w.res.code == OS_NO_MEMORY);
+
+  memset(&w, 0, sizeof(w));
+  w.handle = h;
+  w.kind = CAN_FOP_DRAIN;
+  w.deadline = OS_DEADLINE_MS(500);
+  w.sem_wait_err = -ECANCELED;
+  TEST_CHECK(test_thread_start(&th, can_fault_op_worker, &w));
+  TEST_CHECK(test_thread_join(th));
+  TEST_CHECK(w.worker_wait_hits > 0u && w.res.code == OS_IO_ERROR);
+
+  /* abort while ctrl_gate held: defers tx_abort_all until release_ctrl_quiesce */
+  {
+    can_fault_worker_ctx w_nonabort;
+    can_fault_worker_ctx w_abortable;
+    test_thread_t t_na;
+    test_thread_t t_ab;
+
+    memset(&w_nonabort, 0, sizeof(w_nonabort));
+    w_nonabort.handle = h;
+    w_nonabort.kind = CAN_FOP_SET_MODE;
+    w_nonabort.mode = OS_CAN_MODE_INTERNAL_LOOPBACK;
+
+    memset(&w_abortable, 0, sizeof(w_abortable));
+    w_abortable.handle = h;
+    w_abortable.kind = CAN_FOP_RECOVER;
+    w_abortable.deadline = OS_DEADLINE_MS(2000);
+
+    TEST_CHECK(test_thread_start(&t_na, can_fault_op_worker, &w_nonabort));
+    TEST_CHECK(test_thread_start(&t_ab, can_fault_op_worker, &w_abortable));
+    TEST_CHECK(can_wait_flag_true(&w_nonabort.started, 1000u));
+    TEST_CHECK(can_wait_flag_true(&w_abortable.started, 1000u));
+    test_sleep_ms(10u);
+
+    TEST_CHECK(os_can_abort(h).code == OS_OK);
+    TEST_CHECK(test_thread_join(t_ab));
+    TEST_CHECK(w_abortable.res.code == OS_CANCELLED);
+    TEST_CHECK(g_can_hw[0].tx_abort_calls == 0u);
+
+    g_can_hw[0].hold_in_set_mode = false;
+    atomic_store(&g_can_hw[0].release_set_mode, true);
+    TEST_CHECK(test_thread_join(th_hold));
+    TEST_CHECK(test_thread_join(t_na));
+    TEST_CHECK(holder.res.code == OS_OK);
+    TEST_CHECK(w_nonabort.res.code == OS_OK);
+    TEST_CHECK(g_can_hw[0].tx_abort_calls == 1u);
+  }
+
+  /* (7) hw_io.waiters (ctrl Phase B drain): -ENOMEM releases ctrl_gate cleanly */
+  g_can_hw[0].hold_in_tx_enqueue = true;
+  atomic_store(&g_can_hw[0].in_tx_enqueue, false);
+  atomic_store(&g_can_hw[0].release_tx_enqueue, false);
+
+  memset(&holder, 0, sizeof(holder));
+  holder.handle = h;
+  holder.kind = CAN_FOP_SEND;
+  holder.deadline = OS_DEADLINE_MS(2000);
+  TEST_CHECK(test_thread_start(&th_hold, can_fault_op_worker, &holder));
+  TEST_CHECK(can_wait_flag_true(&g_can_hw[0].in_tx_enqueue, 1000u));
+
+  memset(&w, 0, sizeof(w));
+  w.handle = h;
+  w.kind = CAN_FOP_SET_MODE;
+  w.mode = OS_CAN_MODE_NORMAL;
+  w.sem_init_err = -ENOMEM;
+  TEST_CHECK(test_thread_start(&th, can_fault_op_worker, &w));
+  TEST_CHECK(test_thread_join(th));
+  TEST_CHECK(w.worker_init_hits > 0u && w.res.code == OS_NO_MEMORY);
+
+  g_can_hw[0].hold_in_tx_enqueue = false;
+  atomic_store(&g_can_hw[0].release_tx_enqueue, true);
+  TEST_CHECK(test_thread_join(th_hold));
+  TEST_CHECK(holder.res.code == OS_OK);
+
+  /* ctrl_gate is NOT leaked after Phase B -ENOMEM */
+  TEST_CHECK(os_can_set_mode(h, OS_CAN_MODE_NORMAL).code == OS_OK);
+  TEST_CHECK(os_can_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+  return 0;
+}
+
+typedef struct can_isr_spam_ctx
+{
+  os_can_dev *dev;
+  atomic_bool stop;
+} can_isr_spam_ctx;
+
+static test_thread_ret_t TEST_THREAD_CALL can_isr_spam_worker(void *arg)
+{
+  can_isr_spam_ctx *ctx = (can_isr_spam_ctx *)arg;
+  os_can_frame f;
+  uint32_t seq = 0u;
+
+  fill_frame(&f, 0x333u, OS_CAN_FRAME_NONE, 8u, 0x22u);
+  while (!atomic_load(&ctx->stop))
+    {
+      os_can_backend_notify_rx(ctx->dev, &f);
+      os_can_backend_notify_tx_space(ctx->dev, 1u);
+      os_can_backend_notify_event(ctx->dev,
+                                  ((seq & 1u) == 0u)
+                                    ? OS_CAN_EV_ERROR_WARNING
+                                    : OS_CAN_EV_ERROR_PASSIVE);
+      seq++;
+    }
+  return TEST_THREAD_RET_ZERO;
+}
+
+/* [T-W3-CAN-2]: High-frequency notify_rx/tx_space/event ISR storm vs
+ * os_can_family_reset() single-lock snapshot/pin (zero 2nd-lock teardown race).
+ */
+static int test_w3_can2_isr_teardown_race_stress(void)
+{
+  os_can_dev dev_store;
+  mock_can_hw hw;
+  os_can_family_config_t fcfg;
+  os_device_desc desc;
+  uint32_t round;
+
+  os_can_family_reset();
+  memset(&fcfg, 0, sizeof(fcfg));
+  fcfg.nominal_bps = UINT32_C(500000);
+  fcfg.sw_rx_ring_frames = MOCK_CAN_RING_DEPTH;
+  fcfg.max_payload_bytes = 8u;
+  fcfg.initial_mode = OS_CAN_MODE_NORMAL;
+
+  for (round = 0u; round < 20u; round++)
+    {
+      os_can h = OS_CAN_INVALID;
+      test_listener_ctx *dyn;
+      can_isr_spam_ctx ictx;
+      test_thread_t t1;
+      test_thread_t t2;
+
+      memset(&dev_store, 0, sizeof(dev_store));
+      memset(&hw, 0, sizeof(hw));
+      spin_lock_init(&hw.lock);
+      hw.tx_fifo_cap = 2u;
+      hw.base.ops = &g_mock_can_ops_irq;
+
+      memset(&desc, 0, sizeof(desc));
+      desc.name = "can_isr";
+      desc.compatible = "test,can";
+      desc.family = OS_FAMILY_CAN;
+      desc.init_level = OS_INIT_LEVEL_BUS;
+      desc.state = OS_DEVICE_STATE_READY;
+      desc.family_config = (uint8_t *)&fcfg;
+      desc.runtime = (uint8_t *)&dev_store;
+
+      hw.dev = os_can_backend_register(&desc, &hw.base);
+      TEST_CHECK(hw.dev != NULL);
+      TEST_CHECK(os_can_open_device(&desc, &h).code == OS_OK);
+
+      dyn = (test_listener_ctx *)calloc(1u, sizeof(*dyn));
+      TEST_CHECK(dyn != NULL);
+      dyn->base.on_event = on_test_can_event;
+      spin_lock_init(&dyn->lock);
+      TEST_CHECK(os_can_set_listener(h, &dyn->base, OS_CAN_EV_ALL).code == OS_OK);
+
+      ictx.dev = hw.dev;
+      atomic_store(&ictx.stop, false);
+      TEST_CHECK(test_thread_start(&t1, can_isr_spam_worker, &ictx));
+      TEST_CHECK(test_thread_start(&t2, can_isr_spam_worker, &ictx));
+      test_sleep_ms(2u);
+
+      os_can_family_reset();
+      /* Listener callbacks MUST be fully drained before reset returns */
+      free(dyn);
+
+      atomic_store(&ictx.stop, true);
+      TEST_CHECK(test_thread_join(t1));
+      TEST_CHECK(test_thread_join(t2));
+      TEST_CHECK(hw.close_calls == 1u && hw.shutdown_calls == 1u);
+    }
+
+  return 0;
+}
+
+typedef struct can_open_worker_ctx
+{
+  const os_device_desc *desc;
+  os_can                handle;
+  os_result             res;
+} can_open_worker_ctx;
+
+static test_thread_ret_t TEST_THREAD_CALL can_open_worker(void *arg)
+{
+  can_open_worker_ctx *ctx = (can_open_worker_ctx *)arg;
+  ctx->handle = OS_CAN_INVALID;
+  ctx->res = os_can_open_device(ctx->desc, &ctx->handle);
+  return TEST_THREAD_RET_ZERO;
+}
+
+/* [T-W3-CAN-3]: OPENING isolation during hw->ops->start() + failed start()
+ * cleanup + uniform listen_only > bus_off priority across TX paths.
+ */
+static int test_w3_can3_start_isolation_and_tx_priority(void)
+{
+  static const os_can_alias k_fd = { "can0_fd", false };
+  static os_can_frame f_tx;
+  static os_can_frame f_rx;
+  const os_device_desc *can0_dev;
+  os_can h = OS_CAN_INVALID;
+  os_can h_dup = OS_CAN_INVALID;
+  os_can guessed;
+  os_can_state st;
+  os_result res;
+  can_open_worker_ctx octx;
+  test_thread_t t_open;
+
+  TEST_CHECK(setup_mock_can_platform() == 0);
+  can0_dev = &g_devs[0];
+  TEST_CHECK(can0_dev != NULL);
+
+  /* Hold open inside ops->start(): external ops MUST NOT observe handle,
+   * duplicate open returns OS_BUSY, re-register returns NULL, startup RX works.
+   */
+  g_can_hw[0].hold_in_start = true;
+  atomic_store(&g_can_hw[0].in_start, false);
+  atomic_store(&g_can_hw[0].release_start, false);
+  fill_frame(&g_can_hw[0].start_frame, 0x1AAu, OS_CAN_FRAME_NONE, 4u, 0x33u);
+  g_can_hw[0].emit_frame_on_start = true;
+
+  octx.desc = can0_dev;
+  TEST_CHECK(test_thread_start(&t_open, can_open_worker, &octx));
+  TEST_CHECK(can_wait_flag_true(&g_can_hw[0].in_start, 1000u));
+
+  /* Concurrent open -> OS_BUSY; re-register during OPENING -> NULL */
+  TEST_CHECK(os_can_open_device(can0_dev, &h_dup).code == OS_BUSY);
+  TEST_CHECK(os_can_backend_register(can0_dev, &g_can_hw[0].base) == NULL);
+
+  /* Guessed handle (gen=1, slot=1..3) MUST be rejected while OPENING */
+  fill_frame(&f_tx, 0x101u, OS_CAN_FRAME_NONE, 4u, 1u);
+  for (uint16_t slot = 1u; slot <= 3u; slot++)
+    {
+      guessed.v = ((uint32_t)1u << 16) | (uint32_t)slot;
+      TEST_CHECK(os_can_read(guessed, &f_rx, OS_DEADLINE_IMMEDIATE).code == OS_NOT_FOUND);
+      TEST_CHECK(os_can_send(guessed, &f_tx, OS_DEADLINE_IMMEDIATE).code == OS_NOT_FOUND);
+      TEST_CHECK(os_can_drain(guessed, OS_DEADLINE_IMMEDIATE).code == OS_NOT_FOUND);
+      TEST_CHECK(os_can_abort(guessed).code == OS_NOT_FOUND);
+      TEST_CHECK(os_can_close(guessed, OS_DEADLINE_IMMEDIATE).code == OS_NOT_FOUND);
+    }
+
+  g_can_hw[0].hold_in_start = false;
+  atomic_store(&g_can_hw[0].release_start, true);
+  TEST_CHECK(test_thread_join(t_open));
+  TEST_CHECK(octx.res.code == OS_OK);
+  h = octx.handle;
+
+  /* Frame emitted during start() preserved and readable */
+  TEST_CHECK(os_can_read(h, &f_rx, OS_DEADLINE_IMMEDIATE).code == OS_OK);
+  TEST_CHECK(f_rx.id == 0x1AAu);
+  TEST_CHECK(os_can_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+
+  /* Failed start() after startup frame emitted: stats & domain normalized */
+  fill_frame(&g_can_hw[0].start_frame, 0x1BBu, OS_CAN_FRAME_NONE, 4u, 0x44u);
+  g_can_hw[0].emit_frame_on_start = true;
+  g_can_hw[0].fail_next_start = true;
+  res = os_can_open(&k_fd, &h);
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_CAN);
+  TEST_CHECK(h.v == 0u);
+
+  TEST_CHECK(os_can_open(&k_fd, &h).code == OS_OK);
+  TEST_CHECK(os_can_get_state(h, &st).code == OS_OK);
+  TEST_CHECK(st.rx_frames == 0u && st.rx_queued_frames == 0u);
+
+  /* Uniform priority when BOTH listen_only & bus_off are active:
+   * listen_only (OS_PERMISSION_DENIED / OS_CAN_ERR_LISTEN_ONLY) wins over bus_off.
+   */
+  /* Order A: bus_off first, then listen_only */
+  os_can_backend_notify_event(g_can_hw[0].dev, OS_CAN_EV_BUS_OFF);
+  TEST_CHECK(os_can_set_mode(h, OS_CAN_MODE_LISTEN_ONLY).code == OS_OK);
+  res = os_can_send(h, &f_tx, OS_DEADLINE_IMMEDIATE);
+  TEST_CHECK(res.code == OS_PERMISSION_DENIED &&
+             res.detail == OS_CAN_ERR_LISTEN_ONLY);
+  /* drain still reports BUS_OFF since drain does not check listen_only */
+  res = os_can_drain(h, OS_DEADLINE_IMMEDIATE);
+  TEST_CHECK(res.code == OS_IO_ERROR && res.detail == OS_CAN_ERR_BUS_OFF);
+
+  /* Recover and verify Order B: listen_only first, then bus_off */
+  TEST_CHECK(os_can_recover_bus_off(h, OS_DEADLINE_MS(200)).code == OS_OK);
+  os_can_backend_notify_event(g_can_hw[0].dev, OS_CAN_EV_BUS_OFF);
+  res = os_can_send(h, &f_tx, OS_DEADLINE_IMMEDIATE);
+  TEST_CHECK(res.code == OS_PERMISSION_DENIED &&
+             res.detail == OS_CAN_ERR_LISTEN_ONLY);
+
+  /* Contended tx_gate woken by set_mode(LISTEN_ONLY) returns LISTEN_ONLY */
+  TEST_CHECK(os_can_recover_bus_off(h, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_can_set_mode(h, OS_CAN_MODE_NORMAL).code == OS_OK);
+  TEST_CHECK(os_can_send(h, &f_tx, OS_DEADLINE_IMMEDIATE).code == OS_OK);
+  TEST_CHECK(os_can_send(h, &f_tx, OS_DEADLINE_IMMEDIATE).code == OS_OK);
+  {
+    can_fault_worker_ctx tx1;
+    can_fault_worker_ctx tx2;
+    test_thread_t t1;
+    test_thread_t t2;
+
+    memset(&tx1, 0, sizeof(tx1));
+    memset(&tx2, 0, sizeof(tx2));
+    tx1.handle = h;
+    tx1.kind = CAN_FOP_SEND;
+    tx1.deadline = OS_DEADLINE_MS(2000);
+    tx2.handle = h;
+    tx2.kind = CAN_FOP_SEND;
+    tx2.deadline = OS_DEADLINE_MS(2000);
+
+    TEST_CHECK(test_thread_start(&t1, can_fault_op_worker, &tx1));
+    TEST_CHECK(can_wait_flag_true(&tx1.started, 1000u));
+    test_sleep_ms(10u);
+    TEST_CHECK(test_thread_start(&t2, can_fault_op_worker, &tx2));
+    TEST_CHECK(can_wait_flag_true(&tx2.started, 1000u));
+    test_sleep_ms(10u);
+
+    TEST_CHECK(os_can_set_mode(h, OS_CAN_MODE_LISTEN_ONLY).code == OS_OK);
+    TEST_CHECK(test_thread_join(t1));
+    TEST_CHECK(test_thread_join(t2));
+    TEST_CHECK(tx1.res.code == OS_PERMISSION_DENIED &&
+               tx1.res.detail == OS_CAN_ERR_LISTEN_ONLY);
+    TEST_CHECK(tx2.res.code == OS_PERMISSION_DENIED &&
+               tx2.res.detail == OS_CAN_ERR_LISTEN_ONLY);
+  }
+
+  TEST_CHECK(os_can_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+  return 0;
+}
+
+typedef struct can_mask0_detach_ctx
+{
+  os_can           handle;
+  os_can_listener *listener;
+  atomic_bool      started;
+  atomic_bool      done;
+  os_result        res;
+} can_mask0_detach_ctx;
+
+static test_thread_ret_t TEST_THREAD_CALL can_mask0_detach_worker(void *arg)
+{
+  can_mask0_detach_ctx *ctx = (can_mask0_detach_ctx *)arg;
+
+  atomic_store(&ctx->started, true);
+  ctx->res = os_can_set_listener(ctx->handle, ctx->listener, 0u);
+  atomic_store(&ctx->done, true);
+  return TEST_THREAD_RET_ZERO;
+}
+
+typedef struct can_teardown_ctx
+{
+  os_can      handle;
+  bool        do_reset;
+  atomic_bool started;
+  os_result   res;
+} can_teardown_ctx;
+
+static test_thread_ret_t TEST_THREAD_CALL can_teardown_worker(void *arg)
+{
+  can_teardown_ctx *ctx = (can_teardown_ctx *)arg;
+
+  atomic_store(&ctx->started, true);
+  if (ctx->do_reset)
+    {
+      os_can_family_reset();
+      ctx->res = OS_RESULT_OK;
+    }
+  else
+    {
+      ctx->res = os_can_close(ctx->handle, OS_DEADLINE_MS(2000));
+    }
+  return TEST_THREAD_RET_ZERO;
+}
+
+/* [T-W3-CAN-4]: set_listener(h, &cb, 0) drains on open/close/reset, active
+ * re-registration rejected (idle succeeds), hw_io drain_ref saturation guard,
+ * ISR context rejection, and OS_DOMAIN_CAN error normalization.
+ */
+static int test_w3_can4_mask0_drain_reregister_and_guards(void)
+{
+  static const os_can_alias k_fd = { "can0_fd", false };
+  static os_can_frame f_tx;
+  static os_can_frame f_rx;
+  os_can h = OS_CAN_INVALID;
+  os_can_info info;
+  os_can_state st;
+  os_can_global_filter gf;
+  uint32_t got = 0u;
+  os_result res;
+  int td_mode;
+
+  /* Part A: set_listener(h, &cb, 0u) drains in-flight callback during close & reset */
+  for (td_mode = 0; td_mode < 2; td_mode++)
+    {
+      test_listener_ctx lctx;
+      event_fire_ctx ectx;
+      can_teardown_ctx td;
+      can_mask0_detach_ctx det;
+      test_thread_t t_ev;
+      test_thread_t t_td;
+      test_thread_t t_det;
+
+      TEST_CHECK(setup_mock_can_platform() == 0);
+      TEST_CHECK(os_can_open(&k_fd, &h).code == OS_OK);
+
+      memset(&lctx, 0, sizeof(lctx));
+      lctx.base.on_event = on_test_can_event;
+      spin_lock_init(&lctx.lock);
+      TEST_CHECK(nxsem_init(&lctx.entered_sem, 0, 0) == 0);
+      TEST_CHECK(nxsem_init(&lctx.release_sem, 0, 0) == 0);
+      TEST_CHECK(os_can_set_listener(h, &lctx.base, OS_CAN_EV_ERROR_WARNING).code == OS_OK);
+
+      lctx.block_once = true;
+      ectx.dev = g_can_hw[0].dev;
+      ectx.events = OS_CAN_EV_ERROR_WARNING;
+      TEST_CHECK(test_thread_start(&t_ev, fire_event_thread, &ectx));
+      TEST_CHECK(os_typed_sem_wait_deadline(&lctx.entered_sem,
+                                            OS_DEADLINE_MS(2000),
+                                            OS_DOMAIN_CAN).code == OS_OK);
+
+      memset(&td, 0, sizeof(td));
+      td.handle = h;
+      td.do_reset = (td_mode == 1);
+      TEST_CHECK(test_thread_start(&t_td, can_teardown_worker, &td));
+      TEST_CHECK(can_wait_flag_true(&td.started, 1000u));
+      test_sleep_ms(12u);
+
+      memset(&det, 0, sizeof(det));
+      det.handle = h;
+      det.listener = &lctx.base;
+      TEST_CHECK(test_thread_start(&t_det, can_mask0_detach_worker, &det));
+      TEST_CHECK(can_wait_flag_true(&det.started, 1000u));
+      test_sleep_ms(12u);
+      TEST_CHECK(!atomic_load(&det.done));
+
+      (void)nxsem_post(&lctx.release_sem);
+      TEST_CHECK(test_thread_join(t_ev));
+      TEST_CHECK(test_thread_join(t_det));
+      TEST_CHECK(test_thread_join(t_td));
+      TEST_CHECK(det.res.code == (td_mode == 1 ? OS_UNAVAILABLE : OS_CANCELLED));
+
+      (void)nxsem_destroy(&lctx.entered_sem);
+      (void)nxsem_destroy(&lctx.release_sem);
+    }
+
+  /* Part B: Active re-registration rejected; idle re-registration succeeds */
+  TEST_CHECK(setup_mock_can_platform() == 0);
+  {
+    const os_device_desc *can0_dev = &g_devs[0];
+    TEST_CHECK(os_can_open_device(can0_dev, &h).code == OS_OK);
+    TEST_CHECK(os_can_backend_register(can0_dev, &g_can_hw[0].base) == NULL);
+
+    /* Normal set_listener(h, &cb, 0u) clears listener without error */
+    {
+      os_can_listener cb;
+      cb.on_event = can_ev_all_cb;
+      TEST_CHECK(os_can_set_listener(h, &cb, OS_CAN_EV_RX_READY).code == OS_OK);
+      TEST_CHECK(os_can_set_listener(h, &cb, 0u).code == OS_OK);
+    }
+
+    /* Part C: ISR context guard (clears *out before rejecting) */
+    fill_frame(&f_tx, 0x111u, OS_CAN_FRAME_NONE, 4u, 1u);
+    gf.non_matching_std = OS_CAN_NON_MATCH_ACCEPT;
+    gf.non_matching_ext = OS_CAN_NON_MATCH_ACCEPT;
+    gf.reject_remote_std = false;
+    gf.reject_remote_ext = false;
+    {
+      os_can tmp = h;
+      got = 99u;
+      g_host_in_isr = true;
+      TEST_CHECK(os_can_open(&k_fd, &tmp).code == OS_INVALID_CONTEXT && tmp.v == 0u);
+      tmp = h;
+      TEST_CHECK(os_can_open_path("/dev/typed/can0", &tmp).code == OS_INVALID_CONTEXT &&
+                 tmp.v == 0u);
+      tmp = h;
+      TEST_CHECK(os_can_open_device(can0_dev, &tmp).code == OS_INVALID_CONTEXT &&
+                 tmp.v == 0u);
+      TEST_CHECK(os_can_close(h, OS_DEADLINE_IMMEDIATE).code == OS_INVALID_CONTEXT);
+      TEST_CHECK(os_can_send(h, &f_tx, OS_DEADLINE_IMMEDIATE).code == OS_INVALID_CONTEXT);
+      TEST_CHECK(os_can_drain(h, OS_DEADLINE_IMMEDIATE).code == OS_INVALID_CONTEXT);
+      TEST_CHECK(os_can_read(h, &f_rx, OS_DEADLINE_IMMEDIATE).code == OS_INVALID_CONTEXT);
+      TEST_CHECK(os_can_read_batch(h, &f_rx, 1u, OS_DEADLINE_IMMEDIATE, &got).code ==
+                 OS_INVALID_CONTEXT && got == 0u);
+      TEST_CHECK(os_can_set_listener(h, NULL, 0u).code == OS_INVALID_CONTEXT);
+      TEST_CHECK(os_can_set_filters(h, NULL, 0u, &gf).code == OS_INVALID_CONTEXT);
+      TEST_CHECK(os_can_set_mode(h, OS_CAN_MODE_NORMAL).code == OS_INVALID_CONTEXT);
+      TEST_CHECK(os_can_recover_bus_off(h, OS_DEADLINE_IMMEDIATE).code ==
+                 OS_INVALID_CONTEXT);
+      /* ISR-safe queries & abort succeed */
+      TEST_CHECK(os_can_get_info(h, &info).code == OS_OK);
+      TEST_CHECK(os_can_get_state(h, &st).code == OS_OK);
+      TEST_CHECK(os_can_abort(h).code == OS_OK);
+      g_host_in_isr = false;
+    }
+
+    /* Part D: Domain-0 backend errors normalized to OS_DOMAIN_CAN */
+    g_can_hw[0].fail_domain0_tx = true;
+    res = os_can_send(h, &f_tx, OS_DEADLINE_IMMEDIATE);
+    TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_CAN);
+
+    g_can_hw[0].fail_domain0_mode = true;
+    res = os_can_set_mode(h, OS_CAN_MODE_NORMAL);
+    TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_CAN);
+
+    g_can_hw[0].fail_domain0_filters = true;
+    res = os_can_set_filters(h, NULL, 0u, &gf);
+    TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_CAN);
+
+    g_can_hw[0].fail_domain0_recover = true;
+    res = os_can_recover_bus_off(h, OS_DEADLINE_IMMEDIATE);
+    TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_CAN);
+
+    g_can_hw[0].fail_domain0_hw_state = true;
+    res = os_can_get_state(h, &st);
+    TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_CAN);
+
+    TEST_CHECK(os_can_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+
+    /* Closed & idle: re-registration succeeds atomically */
+    TEST_CHECK(os_can_backend_register(can0_dev, &g_can_hw[0].base) == g_can_hw[0].dev);
+
+    g_can_hw[0].fail_next_open = true;
+    g_can_hw[0].fail_domain0_open = true;
+    res = os_can_open_device(can0_dev, &h);
+    TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_CAN);
+  }
+
+  /* Part E: hw_io drain_ref saturation boundary ([W3-CAN-P3-1]) */
+  {
+    os_typed_drain_ref ref;
+    os_typed_drain_init(&ref);
+    ref.count = UINT32_MAX;
+    TEST_CHECK(!os_typed_drain_try_enter_locked(&ref));
+    TEST_CHECK(ref.count == UINT32_MAX);
+  }
+
+  return 0;
+}
+
+typedef struct gb_can_reg_open_ctx
+{
+  const os_device_desc *desc;
+  os_can_backend       *hw;
+  atomic_bool          *go;
+  atomic_bool          *reg_done;
+  os_can_dev           *reg_dev;
+  os_result             open_res;
+  os_can                handle;
+} gb_can_reg_open_ctx;
+
+static test_thread_ret_t TEST_THREAD_CALL gb_can_reg_worker(void *arg)
+{
+  gb_can_reg_open_ctx *ctx = (gb_can_reg_open_ctx *)arg;
+
+  while (!atomic_load(ctx->go))
+    {
+    }
+  ctx->reg_dev = os_can_backend_register(ctx->desc, ctx->hw);
+  atomic_store(ctx->reg_done, true);
+  return TEST_THREAD_RET_ZERO;
+}
+
+static test_thread_ret_t TEST_THREAD_CALL gb_can_open_worker(void *arg)
+{
+  gb_can_reg_open_ctx *ctx = (gb_can_reg_open_ctx *)arg;
+  uint32_t tries;
+
+  while (!atomic_load(ctx->go))
+    {
+    }
+  ctx->handle = OS_CAN_INVALID;
+  ctx->open_res = (os_result){ OS_UNAVAILABLE, OS_DOMAIN_CAN, 0u, 0u };
+  for (tries = 0u; tries < UINT32_C(200000); tries++)
+    {
+      bool done_before = atomic_load(ctx->reg_done);
+      os_result r = os_can_open_device(ctx->desc, &ctx->handle);
+      if (r.code == OS_OK || r.code != OS_UNAVAILABLE)
+        {
+          ctx->open_res = r;
+          break;
+        }
+      if (done_before)
+        {
+          break;
+        }
+#ifdef _WIN32
+      if ((tries & 0x3Fu) == 0x3Fu)
+        {
+          SwitchToThread();
+        }
+#endif
+    }
+  return TEST_THREAD_RET_ZERO;
+}
+
+/* [GB-P3-CAN-P2-1] & [GB-P3-CAN-P2-2]:
+ * - Concurrent dual-instance register + open_device never alias slot 1.
+ * - Post-reset re-registration without memset reuses session.lock.
+ * - os_can_family_reset() invoked in ISR context is safely rejected.
+ */
+static int test_gb_can_publish_no_slot_alias_and_isr_reset(void)
+{
+  static os_can_dev s1;
+  static os_can_dev s2;
+  static mock_can_hw hw1;
+  static mock_can_hw hw2;
+  os_can_family_config_t c1;
+  os_can_family_config_t c2;
+  os_device_desc d1;
+  os_device_desc d2;
+  uint32_t round;
+  uint32_t concurrent_open_hits = 0u;
+
+  os_can_family_reset();
+  memset(&s1, 0, sizeof(s1));
+  memset(&s2, 0, sizeof(s2));
+
+  memset(&c1, 0, sizeof(c1));
+  c1.nominal_bps = UINT32_C(500000);
+  c1.sw_rx_ring_frames = MOCK_CAN_RING_DEPTH;
+  c1.max_payload_bytes = 8u;
+  c1.initial_mode = OS_CAN_MODE_NORMAL;
+
+  c2 = c1;
+  c2.nominal_bps = UINT32_C(250000);
+
+  memset(&d1, 0, sizeof(d1));
+  d1.name = "can_gb1";
+  d1.compatible = "test,can";
+  d1.family = OS_FAMILY_CAN;
+  d1.init_level = OS_INIT_LEVEL_BUS;
+  d1.state = OS_DEVICE_STATE_READY;
+  d1.family_config = (uint8_t *)&c1;
+  d1.runtime = (uint8_t *)&s1;
+
+  d2 = d1;
+  d2.name = "can_gb2";
+  d2.family_config = (uint8_t *)&c2;
+  d2.runtime = (uint8_t *)&s2;
+
+  for (round = 0u; round < 64u; round++)
+    {
+      atomic_bool go;
+      atomic_bool reg_done1;
+      atomic_bool reg_done2;
+      gb_can_reg_open_ctx w1;
+      gb_can_reg_open_ctx w2;
+      gb_can_reg_open_ctx o1;
+      gb_can_reg_open_ctx o2;
+      test_thread_t tr1;
+      test_thread_t tr2;
+      test_thread_t to1;
+      test_thread_t to2;
+      os_can_info info1;
+      os_can_info info2;
+      uint16_t slot1 = 0u;
+      uint16_t gen1 = 0u;
+      uint16_t slot2 = 0u;
+      uint16_t gen2 = 0u;
+
+      if ((round & 1u) == 0u)
+        {
+          memset(&s1, 0, sizeof(s1));
+          memset(&s2, 0, sizeof(s2));
+        }
+      memset(&hw1, 0, sizeof(hw1));
+      memset(&hw2, 0, sizeof(hw2));
+      spin_lock_init(&hw1.lock);
+      spin_lock_init(&hw2.lock);
+      hw1.tx_fifo_cap = 2u;
+      hw2.tx_fifo_cap = 2u;
+      hw1.base.ops = &g_mock_can_ops_irq;
+      hw2.base.ops = &g_mock_can_ops_irq;
+
+      atomic_store(&go, false);
+      atomic_store(&reg_done1, false);
+      atomic_store(&reg_done2, false);
+      memset(&w1, 0, sizeof(w1));
+      memset(&w2, 0, sizeof(w2));
+      memset(&o1, 0, sizeof(o1));
+      memset(&o2, 0, sizeof(o2));
+      w1.desc = &d1;
+      w1.hw = &hw1.base;
+      w1.go = &go;
+      w1.reg_done = &reg_done1;
+      w2.desc = &d2;
+      w2.hw = &hw2.base;
+      w2.go = &go;
+      w2.reg_done = &reg_done2;
+      o1.desc = &d1;
+      o1.go = &go;
+      o1.reg_done = &reg_done1;
+      o2.desc = &d2;
+      o2.go = &go;
+      o2.reg_done = &reg_done2;
+
+      TEST_CHECK(test_thread_start(&tr1, gb_can_reg_worker, &w1));
+      TEST_CHECK(test_thread_start(&tr2, gb_can_reg_worker, &w2));
+      TEST_CHECK(test_thread_start(&to1, gb_can_open_worker, &o1));
+      TEST_CHECK(test_thread_start(&to2, gb_can_open_worker, &o2));
+      atomic_store(&go, true);
+
+      TEST_CHECK(test_thread_join(tr1));
+      TEST_CHECK(test_thread_join(tr2));
+      TEST_CHECK(test_thread_join(to1));
+      TEST_CHECK(test_thread_join(to2));
+
+      TEST_CHECK(w1.reg_dev == &s1);
+      TEST_CHECK(w2.reg_dev == &s2);
+      hw1.dev = w1.reg_dev;
+      hw2.dev = w2.reg_dev;
+
+      TEST_CHECK(o1.open_res.code == OS_OK ||
+                 o1.open_res.code == OS_UNAVAILABLE);
+      TEST_CHECK(o2.open_res.code == OS_OK ||
+                 o2.open_res.code == OS_UNAVAILABLE);
+      if (o1.open_res.code == OS_OK)
+        {
+          concurrent_open_hits++;
+        }
+      else
+        {
+          TEST_CHECK(os_can_open_device(&d1, &o1.handle).code == OS_OK);
+        }
+      if (o2.open_res.code == OS_OK)
+        {
+          concurrent_open_hits++;
+        }
+      else
+        {
+          TEST_CHECK(os_can_open_device(&d2, &o2.handle).code == OS_OK);
+        }
+
+      TEST_CHECK(os_handle_unpack(o1.handle.v, &slot1, &gen1));
+      TEST_CHECK(os_handle_unpack(o2.handle.v, &slot2, &gen2));
+      TEST_CHECK(slot1 != 0u && slot2 != 0u && slot1 != slot2);
+      TEST_CHECK(o1.handle.v != o2.handle.v);
+
+      TEST_CHECK(os_can_get_info(o1.handle, &info1).code == OS_OK);
+      TEST_CHECK(os_can_get_info(o2.handle, &info2).code == OS_OK);
+      TEST_CHECK(info1.nominal_bps == UINT32_C(500000));
+      TEST_CHECK(info2.nominal_bps == UINT32_C(250000));
+
+      /* [GB-P3-CAN-P2-2]: ISR family_reset must be ignored as a no-op */
+      if (round == 0u)
+        {
+          os_can_state st;
+          g_host_in_isr = true;
+          os_can_family_reset();
+          g_host_in_isr = false;
+          TEST_CHECK(os_can_get_state(o1.handle, &st).code == OS_OK);
+          TEST_CHECK(hw1.close_calls == 0u && hw1.is_open);
+        }
+
+      TEST_CHECK(os_can_close(o1.handle, OS_DEADLINE_MS(200)).code == OS_OK);
+      TEST_CHECK(os_can_close(o2.handle, OS_DEADLINE_MS(200)).code == OS_OK);
+      os_can_family_reset();
+    }
+
+  TEST_CHECK(concurrent_open_hits > 0u);
+  return 0;
+}
+
 int main(void)
 {
   TEST_CHECK(test_dlc_helpers() == 0);
@@ -1667,6 +2768,11 @@ int main(void)
   TEST_CHECK(test_listener_abort_and_close_rollback() == 0);
   TEST_CHECK(test_poll_tx_drain_and_bus_off() == 0);
   TEST_CHECK(test_open_device_detail_and_ev_all() == 0);
+  TEST_CHECK(test_w3_can1_wait_queues_fault_inject() == 0);
+  TEST_CHECK(test_w3_can2_isr_teardown_race_stress() == 0);
+  TEST_CHECK(test_w3_can3_start_isolation_and_tx_priority() == 0);
+  TEST_CHECK(test_w3_can4_mask0_drain_reregister_and_guards() == 0);
+  TEST_CHECK(test_gb_can_publish_no_slot_alias_and_isr_reset() == 0);
 
   os_platform_reset();
   printf("typed_can_family: ALL TESTS PASSED\n");

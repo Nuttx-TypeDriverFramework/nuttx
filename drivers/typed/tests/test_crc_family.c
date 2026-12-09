@@ -19,6 +19,9 @@
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/types.h>
 
+#include <errno.h>
+#include <host_fault_inject.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -815,8 +818,10 @@ static int test_close_lifecycle_and_family_reset(void)
   TEST_CHECK(test_thread_start(&tc, close_worker_fn, &ca));
   test_sleep_ms(20u);
 
-  /* Duplicate concurrent close must return OS_BUSY */
-  TEST_CHECK(os_crc_close(h1, OS_DEADLINE_IMMEDIATE).code == OS_BUSY);
+  /* Duplicate concurrent close returns OS_NOT_FOUND under unified
+   * os_typed_msess_close() contract.
+   */
+  TEST_CHECK(os_crc_close(h1, OS_DEADLINE_IMMEDIATE).code == OS_NOT_FOUND);
 
   /* Sibling open & close must NOT stall while h1 drains active_ops */
   TEST_CHECK(os_crc_open_device(&g_dev_desc, &sib).code == OS_OK);
@@ -1091,6 +1096,229 @@ static int test_validation_caps_tamper_and_isr(void)
   return 0;
 }
 
+/* =========================================================================
+ * 7. Wave 2A Regressions: Spurious OS_OK Reset, Atomic Re-Register & Bounds
+ * =========================================================================
+ */
+
+_Static_assert(CONFIG_OS_CRC_SLICE_BYTES > 0u,
+               "CONFIG_OS_CRC_SLICE_BYTES must be positive");
+
+typedef struct crc_reset_fault_ctx
+{
+  int         inject_err;
+  uint32_t    inject_count;
+  uint32_t    worker_hits;
+  atomic_bool started;
+  atomic_bool done;
+} crc_reset_fault_ctx;
+
+static test_thread_ret_t TEST_THREAD_CALL crc_reset_fault_worker(void *p)
+{
+  crc_reset_fault_ctx *ctx = (crc_reset_fault_ctx *)p;
+
+  host_fault_inject_reset();
+  host_fault_inject_sem_wait_err(ctx->inject_err, ctx->inject_count);
+  atomic_store(&ctx->started, true);
+  os_crc_family_reset();
+  ctx->worker_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  atomic_store(&ctx->done, true);
+  return TEST_THREAD_RET_ZERO;
+}
+
+static int test_wave2a_multisession_reset_spurious_wakeup(void)
+{
+  static const int k_errs[2] = { 0, -ECANCELED };
+  uint8_t buf[CONFIG_OS_CRC_SLICE_BYTES * 2u];
+  size_t round;
+
+  memset(buf, 0x3Cu, sizeof(buf));
+
+  for (round = 0u; round < 2u; round++)
+    {
+      os_crc h1 = OS_CRC_INVALID;
+      os_crc h2 = OS_CRC_INVALID;
+      os_crc_config cfg;
+      os_crc_stream st1;
+      os_crc_stream st2;
+      update_worker_arg w1;
+      update_worker_arg w2;
+      crc_reset_fault_ctx rctx;
+      test_thread_t t1;
+      test_thread_t t2;
+      test_thread_t tr;
+
+      TEST_CHECK(mock_setup(H7_WIDTH_MASK, FULL_CAPS,
+                            UINT32_C(0x04C11DB7), UINT32_C(0xFFFFFFFF)) == 0);
+      TEST_CHECK(os_crc_config_from_preset(OS_CRC_PRESET_CRC32_IEEE,
+                                           &cfg).code == OS_OK);
+      TEST_CHECK(os_crc_open_device(&g_dev_desc, &h1).code == OS_OK);
+      TEST_CHECK(os_crc_open_device(&g_dev_desc, &h2).code == OS_OK);
+      TEST_CHECK(os_crc_stream_init(&st1, &cfg).code == OS_OK);
+      TEST_CHECK(os_crc_stream_init(&st2, &cfg).code == OS_OK);
+
+      g_mock.accumulate_calls = 0u;
+      g_mock.gate_enabled = true;
+      g_mock.gate_on_call = 1u;
+
+      memset(&w1, 0, sizeof(w1));
+      w1.handle = h1;
+      w1.stream = &st1;
+      w1.data = buf;
+      w1.len = sizeof(buf);
+      w1.deadline = OS_DEADLINE_INFINITE;
+
+      memset(&w2, 0, sizeof(w2));
+      w2.handle = h2;
+      w2.stream = &st2;
+      w2.data = buf;
+      w2.len = sizeof(buf);
+      w2.deadline = OS_DEADLINE_INFINITE;
+
+      TEST_CHECK(test_thread_start(&t1, update_worker_fn, &w1));
+      TEST_CHECK(nxsem_wait_uninterruptible(&g_mock.entered_sem) == 0);
+      TEST_CHECK(test_thread_start(&t2, update_worker_fn, &w2));
+      test_sleep_ms(10u);
+
+      memset(&rctx, 0, sizeof(rctx));
+      rctx.inject_err = k_errs[round];
+      rctx.inject_count = 3u;
+      atomic_store(&rctx.started, false);
+      atomic_store(&rctx.done, false);
+
+      TEST_CHECK(test_thread_start(&tr, crc_reset_fault_worker, &rctx));
+      while (!atomic_load(&rctx.started))
+        {
+          test_sleep_ms(1u);
+        }
+      test_sleep_ms(15u);
+      /* Must stay blocked in Phase B despite spurious OS_OK / -ECANCELED */
+      TEST_CHECK(!atomic_load(&rctx.done));
+
+      g_mock.gate_enabled = false;
+      (void)nxsem_post(&g_mock.release_sem);
+      TEST_CHECK(test_thread_join(t1));
+      TEST_CHECK(test_thread_join(t2));
+      TEST_CHECK(test_thread_join(tr));
+
+      TEST_CHECK(rctx.worker_hits == 3u);
+      TEST_CHECK(w1.res.code == OS_CANCELLED);
+      TEST_CHECK(w2.res.code == OS_CANCELLED);
+      TEST_CHECK(st1.bytes == 0u && st1.state == cfg.init);
+      TEST_CHECK(st2.bytes == 0u && st2.state == cfg.init);
+      TEST_CHECK(g_mock.session_close_calls == 1u);
+      TEST_CHECK(g_mock.backend.owner == NULL);
+      mock_teardown();
+    }
+
+  return 0;
+}
+
+static int test_wave2a_reregister_and_session_bounds(void)
+{
+  enum { k_sess_cnt = 72 };
+  os_crc handles[k_sess_cnt];
+  mock_crc_hw alt_hw;
+  os_crc_dev other_dev;
+  os_crc_family_config_t other_fcfg;
+  os_device_desc other_desc;
+  os_crc_info info;
+  os_crc_config cfg;
+  os_crc h = OS_CRC_INVALID;
+  os_crc h_reopen = OS_CRC_INVALID;
+  uint32_t out = 0u;
+  size_t i;
+  size_t j;
+
+  TEST_CHECK(mock_setup(H7_WIDTH_MASK, FULL_CAPS,
+                        UINT32_C(0x04C11DB7), UINT32_C(0xFFFFFFFF)) == 0);
+
+  memset(&alt_hw, 0, sizeof(alt_hw));
+  alt_hw.backend.ops = &g_mock_ops;
+  alt_hw.backend.info.width_mask = OS_CRC_WIDTH_BIT(32);
+  alt_hw.backend.info.caps = OS_CRC_CAP_CUSTOM_POLY;
+  alt_hw.backend.info.default_poly = UINT32_C(0x1EDC6F41);
+  alt_hw.backend.info.default_init = UINT32_C(0x12345678);
+  alt_hw.backend.info.clock_hz = UINT32_C(120000000);
+
+  /* Cross-device reuse of an already owned backend -> OS_BUSY */
+  memset(&other_dev, 0, sizeof(other_dev));
+  memset(&other_fcfg, 0, sizeof(other_fcfg));
+  memset(&other_desc, 0, sizeof(other_desc));
+  other_desc.name = "crc1";
+  other_desc.family = OS_FAMILY_CRC;
+  other_desc.state = OS_DEVICE_STATE_READY;
+  other_desc.runtime = (uint8_t *)&other_dev;
+  other_desc.family_config = (uint8_t *)&other_fcfg;
+  TEST_CHECK(os_crc_register_device(&other_desc, &g_mock.backend).code == OS_BUSY);
+
+  /* Active session blocks re-registration atomically without mutating hw/info */
+  TEST_CHECK(os_crc_open_device(&g_dev_desc, &h).code == OS_OK);
+  TEST_CHECK(os_crc_register_device(&g_dev_desc, &alt_hw.backend).code == OS_BUSY);
+  TEST_CHECK(alt_hw.backend.owner == NULL);
+  TEST_CHECK(g_mock.backend.owner == &g_dev_storage);
+  TEST_CHECK(os_crc_get_info(h, &info).code == OS_OK);
+  TEST_CHECK(info.width_mask == H7_WIDTH_MASK &&
+             info.caps == FULL_CAPS &&
+             info.clock_hz == UINT32_C(240000000));
+  TEST_CHECK(os_crc_config_from_preset(OS_CRC_PRESET_CRC32_IEEE,
+                                       &cfg).code == OS_OK);
+  TEST_CHECK(os_crc_compute(h, &cfg, (const uint8_t *)"123456789", 9u,
+                            &out).code == OS_OK);
+  TEST_CHECK(out == UINT32_C(0xCBF43926));
+  TEST_CHECK(os_crc_close(h, OS_DEADLINE_INFINITE).code == OS_OK);
+
+  /* Idle re-registration swaps backend atomically, clears old owner, and skips nxsem_init */
+  host_fault_inject_reset();
+  host_fault_inject_sem_init_err(-ENOMEM, 1u);
+  TEST_CHECK(os_crc_register_device(&g_dev_desc, &alt_hw.backend).code == OS_OK);
+  TEST_CHECK(host_fault_inject_sem_init_hits() == 0u);
+  host_fault_inject_reset();
+  TEST_CHECK(g_mock.backend.owner == NULL);
+  TEST_CHECK(alt_hw.backend.owner == &g_dev_storage);
+  TEST_CHECK(alt_hw.backend.info.slice_bytes ==
+             (uint32_t)CONFIG_OS_CRC_SLICE_BYTES);
+  TEST_CHECK(os_crc_open_device(&g_dev_desc, &h_reopen).code == OS_OK);
+  TEST_CHECK(os_crc_get_info(h_reopen, &info).code == OS_OK);
+  TEST_CHECK(info.clock_hz == UINT32_C(120000000) &&
+             info.default_poly == UINT32_C(0x1EDC6F41));
+  TEST_CHECK(os_crc_close(h_reopen, OS_DEADLINE_INFINITE).code == OS_OK);
+  TEST_CHECK(alt_hw.session_open_calls == 1u &&
+             alt_hw.session_close_calls == 1u);
+
+  /* Restore primary mock backend and exercise dynamic slot expansion (72) */
+  TEST_CHECK(os_crc_register_device(&g_dev_desc, &g_mock.backend).code == OS_OK);
+  for (i = 0u; i < (size_t)k_sess_cnt; i++)
+    {
+      TEST_CHECK(os_crc_open_device(&g_dev_desc, &handles[i]).code == OS_OK);
+      TEST_CHECK((handles[i].v & 0xFFFFu) != 0u);
+      TEST_CHECK((handles[i].v >> 16) != 0u);
+      for (j = 0u; j < i; j++)
+        {
+          TEST_CHECK((handles[i].v & 0xFFFFu) != (handles[j].v & 0xFFFFu));
+        }
+    }
+
+  for (i = 0u; i < (size_t)k_sess_cnt; i++)
+    {
+      TEST_CHECK(os_crc_close(handles[i], OS_DEADLINE_INFINITE).code == OS_OK);
+      TEST_CHECK(os_crc_close(handles[i], OS_DEADLINE_IMMEDIATE).code ==
+                 OS_NOT_FOUND);
+    }
+
+  /* Full preset boundary checks */
+  TEST_CHECK(os_crc_config_from_preset((os_crc_preset)0u, &cfg).code ==
+             OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_crc_config_from_preset((os_crc_preset)9u, &cfg).code ==
+             OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_crc_config_from_preset((os_crc_preset)UINT32_MAX, &cfg).code ==
+             OS_INVALID_ARGUMENT);
+
+  mock_teardown();
+  return 0;
+}
+
 int main(void)
 {
   TEST_CHECK(test_presets_and_vectors() == 0);
@@ -1099,7 +1327,9 @@ int main(void)
   TEST_CHECK(test_deadline_busy_abort_and_atomic_rollback() == 0);
   TEST_CHECK(test_close_lifecycle_and_family_reset() == 0);
   TEST_CHECK(test_validation_caps_tamper_and_isr() == 0);
+  TEST_CHECK(test_wave2a_multisession_reset_spurious_wakeup() == 0);
+  TEST_CHECK(test_wave2a_reregister_and_session_bounds() == 0);
 
-  printf("PASS: test_crc_family (all 6 suites passed)\n");
+  printf("PASS: test_crc_family (all 8 suites passed)\n");
   return 0;
 }

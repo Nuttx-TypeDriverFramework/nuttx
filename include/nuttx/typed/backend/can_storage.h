@@ -16,7 +16,6 @@ extern "C" {
 
 struct os_can_dev
 {
-  const os_device_desc   *dev;
   os_can_backend         *hw;
   os_can_family_config_t  config;
   os_can_frame           *rx_ring;
@@ -38,10 +37,7 @@ struct os_can_dev
   os_can_mode             current_mode;
   bool                    bus_off;
   bool                    reader_busy;
-  bool                    reader_waiting;
-  bool                    tx_waiting;
   bool                    initialized;
-  bool                    registered;
   _Alignas(uint64_t) uint64_t sync_storage[32];
 };
 

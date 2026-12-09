@@ -85,8 +85,12 @@ typedef struct os_uart_state
   uint64_t tx_bytes;
   uint32_t error_count;
   uint32_t dropped_bytes;
+  uint32_t rx_unread_bytes;
   bool open;
 } os_uart_state;
+
+_Static_assert(sizeof(os_uart_state) == 48u,
+               "os_uart_state must remain 48 bytes");
 
 os_result os_uart_open(const os_uart_alias *alias, os_uart *out);
 os_result os_uart_open_path(const char *path, os_uart *out);

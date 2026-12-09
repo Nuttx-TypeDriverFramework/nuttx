@@ -67,21 +67,54 @@
 #define SDMMC_R1_STATE_TRAN            4u
 #define SDMMC_R1_STATE_PRG             7u
 
+/* Magic-tagged atomic slot lifecycle state (0 / garbage = uninitialized;
+ * RESETTING preserves priv->lock across teardown and re-init).
+ */
+typedef enum sdmmc_slot_state
+{
+  SDMMC_SLOT_RESETTING = 0x53444D00u,
+  SDMMC_SLOT_PARKED    = 0x53444D01u,
+  SDMMC_SLOT_OPENING   = 0x53444D02u,
+  SDMMC_SLOT_READY     = 0x53444D03u
+} sdmmc_slot_state;
+
+typedef enum sdmmc_xfer_state
+{
+  SDMMC_XFER_IDLE   = 0u,
+  SDMMC_XFER_ACTIVE = 1u,
+  SDMMC_XFER_DONE   = 2u
+} sdmmc_xfer_state;
+
+typedef enum sdmmc_abort_kind
+{
+  SDMMC_ABORT_NONE          = 0u,
+  SDMMC_ABORT_USER          = 1u,
+  SDMMC_ABORT_MEDIA_CHANGED = 2u
+} sdmmc_abort_kind;
+
+/* Sticky slot flags protected by priv->lock */
+#define SDMMC_FLAG_BUS_ACQUIRED      (UINT8_C(1) << 0)
+#define SDMMC_FLAG_CSD_WRITE_PROTECT (UINT8_C(1) << 1)
+#define SDMMC_FLAG_CARD_BUSY_PENDING (UINT8_C(1) << 2)
+#define SDMMC_FLAG_ERASE_SEQ_PENDING (UINT8_C(1) << 3)
+#define SDMMC_FLAG_PENDING_CD_REM    (UINT8_C(1) << 4)
+#define SDMMC_FLAG_PENDING_CD_INS    (UINT8_C(1) << 5)
+
+/* Lock order (strict acyclic): g_sdmmc_registry.lock -> priv->lock.
+ * state and abort_kind use __atomic_{load,store}_n exclusively.
+ */
 typedef struct sdmmc_sync_priv
 {
-  spinlock_t      lock;
-  sem_t           xfer_done_sem;
-  os_sdmmc_slot  *next_slot;
-  os_result       xfer_status;
-  bool            bus_acquired;
-  bool            opening;
-  bool            csd_write_protect;
-  bool            xfer_active;
-  bool            xfer_launching;
-  bool            xfer_done_pending;
-  bool            media_abort_pending;
-  bool            card_busy_pending;
-  bool            erase_seq_pending;
+  spinlock_t         lock;
+  sem_t              xfer_done_sem;
+  os_typed_reg_node  reg_node;
+  os_typed_drain_ref notify_ref;
+  os_result          xfer_status;
+  uint32_t           state;      /* sdmmc_slot_state (atomic acq/rel) */
+  uint8_t            xfer_state; /* sdmmc_xfer_state */
+  uint8_t            abort_kind; /* sdmmc_abort_kind (atomic acq/rel) */
+  uint8_t            flags;      /* SDMMC_FLAG_* bitmask */
+  bool               cleaning;   /* true during rollback cleanup after unlink */
 } sdmmc_sync_priv;
 
 _Static_assert(sizeof(sdmmc_sync_priv) <=
@@ -121,57 +154,68 @@ static inline uint32_t sdmmc_r1_current_state(uint32_t r1)
   return (r1 >> 9u) & 0x0Fu;
 }
 
+static inline void sdmmc_cmd_init(os_sdmmc_cmd *cmd, uint8_t index,
+                                  os_sdmmc_resp_kind resp_kind,
+                                  uint16_t flags, uint32_t arg)
+{
+  cmd->cmd_index = index;
+  cmd->resp_kind = resp_kind;
+  cmd->flags = flags;
+  cmd->arg = arg;
+  cmd->resp[0] = 0u;
+  cmd->resp[1] = 0u;
+  cmd->resp[2] = 0u;
+  cmd->resp[3] = 0u;
+}
+
 uint32_t sdmmc_r2_bits(const uint32_t resp[4], uint32_t msb, uint32_t lsb);
-void sdmmc_extract_ascii_pnm(const uint32_t resp[4],
-                             uint32_t msb,
-                             uint32_t char_count,
-                             char out_pnm[8]);
-bool sdmmc_extract_csd_write_protect(const uint32_t csd[4]);
+void sdmmc_extract_ascii_pnm(const uint32_t resp[4], uint32_t msb,
+                             uint32_t char_count, char out_pnm[8]);
+void sdmmc_record_csd_write_protect(os_sdmmc_slot *slot,
+                                    const uint32_t csd[4]);
 os_result sdmmc_parse_csd_v1_sectors(const uint32_t csd[4],
                                      uint64_t *out_sectors);
 
-os_result sdmmc_abort_status(const os_sdmmc_slot *slot);
-os_result sdmmc_check_deadline(const os_sdmmc_slot *slot, os_deadline deadline);
+os_result sdmmc_check_deadline(const os_sdmmc_slot *slot,
+                               os_deadline deadline);
 os_deadline sdmmc_clamp_deadline_ms(os_deadline outer, uint32_t cap_ms);
 void sdmmc_sleep_bounded_us(os_deadline deadline, uint32_t max_us);
 
 os_result sdmmc_decode_r1_error(uint32_t r1, bool check_switch_err);
+os_result sdmmc_wait_busy(os_sdmmc_slot *slot, os_deadline deadline);
+os_result sdmmc_apply_bus(os_sdmmc_slot *slot, os_sdmmc_bus_config *bcfg,
+                          uint32_t target_hz, os_sdmmc_bus_width width,
+                          os_sdmmc_timing timing, bool open_drain_cmd);
 
-os_result sdmmc_exec_cmd(os_sdmmc_slot *slot,
-                         os_sdmmc_cmd *cmd,
+os_result sdmmc_exec_cmd(os_sdmmc_slot *slot, os_sdmmc_cmd *cmd,
                          os_deadline deadline);
-
-os_result sdmmc_send_app_cmd_prefix(os_sdmmc_slot *slot,
-                                    uint32_t rca,
-                                    os_deadline deadline,
-                                    uint32_t *out_r1);
-
-os_result sdmmc_exec_acmd(os_sdmmc_slot *slot,
-                          uint32_t rca,
-                          os_sdmmc_cmd *acmd,
-                          os_deadline deadline);
-
+os_result sdmmc_exec_cmd_r1(os_sdmmc_slot *slot, uint8_t index,
+                            os_sdmmc_resp_kind resp_kind, uint32_t arg,
+                            bool check_switch_err, os_deadline deadline);
+os_result sdmmc_send_app_cmd_prefix(os_sdmmc_slot *slot, uint32_t rca,
+                                    os_deadline deadline, uint32_t *out_r1);
+os_result sdmmc_exec_acmd_r1(os_sdmmc_slot *slot, uint32_t rca,
+                             uint8_t index, uint32_t arg,
+                             os_deadline deadline);
 os_result sdmmc_cmd_go_idle(os_sdmmc_slot *slot, os_deadline deadline);
 os_result sdmmc_cmd_select_card(os_sdmmc_slot *slot, os_deadline deadline);
-os_result sdmmc_cmd_set_blocklen_512(os_sdmmc_slot *slot, os_deadline deadline);
 
-os_result sdmmc_ctrl_read(os_sdmmc_slot *slot,
-                          os_sdmmc_cmd *cmd,
-                          uint32_t byte_len,
-                          uint8_t block_size_log2,
-                          uint32_t data_timeout_ms,
-                          os_deadline deadline);
-
-os_result sdmmc_wait_card_tran(os_sdmmc_slot *slot,
-                               os_deadline deadline,
+os_result sdmmc_ctrl_read(os_sdmmc_slot *slot, os_sdmmc_cmd *cmd,
+                          uint32_t byte_len, uint8_t block_size_log2,
+                          uint32_t data_timeout_ms, os_deadline deadline);
+os_result sdmmc_wait_card_tran(os_sdmmc_slot *slot, os_deadline deadline,
                                bool check_switch_err);
 
-os_result sdmmc_init_sd(os_sdmmc_slot *slot,
-                        os_deadline deadline,
+os_result sdmmc_init_sd(os_sdmmc_slot *slot, os_deadline deadline,
                         bool *out_no_response);
-
-os_result sdmmc_init_mmc(os_sdmmc_slot *slot,
-                         os_deadline deadline,
+os_result sdmmc_init_mmc(os_sdmmc_slot *slot, os_deadline deadline,
                          bool *out_no_response);
+
+#ifndef __NuttX__
+typedef os_block_port *(*os_sdmmc_host_block_reg_fn)(
+  const os_device_desc *dev, os_block_backend *hw, os_sdmmc_slot *slot);
+
+void os_sdmmc_host_set_block_reg_hook(os_sdmmc_host_block_reg_fn fn);
+#endif
 
 #endif /* __DRIVERS_TYPED_SDMMC_SDMMC_INTERNAL_H */

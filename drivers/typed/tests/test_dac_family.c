@@ -2,9 +2,12 @@
 
 #include <drivers/typed/core/internal.h>
 #include <drivers/typed/tests/host_runtime.h>
+#include <errno.h>
+#include <host_fault_inject.h>
 #include <nuttx/irq.h>
 #include <nuttx/semaphore.h>
 #include <nuttx/spinlock.h>
+#include <stdatomic.h>
 #include <nuttx/typed/backend/dac.h>
 #include <nuttx/typed/backend/dac_storage.h>
 #include <nuttx/typed/dac.h>
@@ -159,6 +162,11 @@ typedef struct mock_dac_hw
   bool           block_in_write;
   sem_t          write_entered_sem;
   sem_t          write_release_sem;
+  bool           block_in_cal;
+  bool           fail_next_cal;
+  os_result      cal_err;
+  sem_t          cal_entered_sem;
+  sem_t          cal_release_sem;
 } mock_dac_hw;
 
 static os_result mock_open(os_dac_backend *hw, uint8_t *out_cal_mask)
@@ -258,11 +266,33 @@ static os_result mock_calibrate_channel(os_dac_backend *hw,
 {
   mock_dac_hw *m = OS_CONTAINER_OF(hw, mock_dac_hw, base);
   bool do_abort = false;
+  bool should_block;
+  bool should_fail;
+  os_result err;
   os_dac target = OS_DAC_INVALID;
   irqstate_t flags = spin_lock_irqsave(&m->lock);
 
   (void)deadline;
   m->calibrate_calls++;
+  should_block = m->block_in_cal;
+  spin_unlock_irqrestore(&m->lock, flags);
+
+  if (should_block)
+    {
+      (void)nxsem_post(&m->cal_entered_sem);
+      (void)nxsem_wait(&m->cal_release_sem);
+    }
+
+  flags = spin_lock_irqsave(&m->lock);
+  should_fail = m->fail_next_cal;
+  err = m->cal_err;
+  if (should_fail)
+    {
+      m->fail_next_cal = false;
+      spin_unlock_irqrestore(&m->lock, flags);
+      return err;
+    }
+
   m->calibrated_channels_mask |= (uint8_t)(1u << channel);
   m->persisted_cal_mask |= (uint8_t)(1u << channel);
   if (m->abort_after_first_cal)
@@ -655,7 +685,7 @@ static int test_core_ops_and_isr_matrix(void)
   TEST_CHECK(os_dac_close(min_h, OS_DEADLINE_INFINITE).code == OS_OK);
 
   /* ISR safety matrix: ISR-safe APIs succeed, thread-only return OS_INVALID_CONTEXT
-   * WITHOUT touching *out!
+   * AFTER clearing *out to INVALID / 0 / NULL (Wave 3 checklist convention).
    */
   g_host_in_isr = true;
   TEST_CHECK(os_dac_abort(h).code == OS_OK);
@@ -663,16 +693,22 @@ static int test_core_ops_and_isr_matrix(void)
   TEST_CHECK(os_dac_get_state(h, &st).code == OS_OK && st.single_write_count == 5u);
 
   h2.v = 0xDEADBEEFu;
-  TEST_CHECK(os_dac_open_device(&desc, &h2).code == OS_INVALID_CONTEXT && h2.v == 0xDEADBEEFu);
-  TEST_CHECK(os_dac_open_path("/dev/typed/dac0", &h2).code == OS_INVALID_CONTEXT && h2.v == 0xDEADBEEFu);
+  TEST_CHECK(os_dac_open_device(&desc, &h2).code == OS_INVALID_CONTEXT && h2.v == 0u);
+  {
+    static const os_dac_alias k_bad_alias = { "dac0", false };
+    h2.v = 0xDEADBEEFu;
+    TEST_CHECK(os_dac_open(&k_bad_alias, &h2).code == OS_INVALID_CONTEXT && h2.v == 0u);
+  }
+  h2.v = 0xDEADBEEFu;
+  TEST_CHECK(os_dac_open_path("/dev/typed/dac0", &h2).code == OS_INVALID_CONTEXT && h2.v == 0u);
   raw_val = 0xCAFEBABEu;
-  TEST_CHECK(os_dac_read_output_raw(h, 0u, &raw_val).code == OS_INVALID_CONTEXT && raw_val == 0xCAFEBABEu);
+  TEST_CHECK(os_dac_read_output_raw(h, 0u, &raw_val).code == OS_INVALID_CONTEXT && raw_val == 0u);
   u16_sentinel = (uint16_t *)(uintptr_t)0x1234u;
   TEST_CHECK(os_dac_stream_alloc_u16(h, 16u, &u16_sentinel).code == OS_INVALID_CONTEXT &&
-             u16_sentinel == (uint16_t *)(uintptr_t)0x1234u);
+             u16_sentinel == NULL);
   u32_sentinel = (uint32_t *)(uintptr_t)0x5678u;
   TEST_CHECK(os_dac_stream_alloc_dual(h, 16u, &u32_sentinel).code == OS_INVALID_CONTEXT &&
-             u32_sentinel == (uint32_t *)(uintptr_t)0x5678u);
+             u32_sentinel == NULL);
   TEST_CHECK(os_dac_write_raw(h, 0u, 10u).code == OS_INVALID_CONTEXT);
   TEST_CHECK(os_dac_write_mv(h, 0u, 10u).code == OS_INVALID_CONTEXT);
   TEST_CHECK(os_dac_write_dual_raw(h, 10u, 20u).code == OS_INVALID_CONTEXT);
@@ -1045,6 +1081,444 @@ static int test_concurrency_drain_and_close_rollback(void)
   return 0;
 }
 
+/* =========================================================================
+ * Test 5 [T-W3-DAC-1]: set_listener unblocked during calibrate + abort map
+ * =========================================================================
+ */
+
+typedef struct cal_thread_arg
+{
+  os_dac      handle;
+  os_deadline deadline;
+  bool        inject_cancel;
+  uint32_t    worker_hits;
+  atomic_bool started;
+  os_result   res;
+} cal_thread_arg;
+
+typedef struct close_thread_arg
+{
+  os_dac      handle;
+  os_deadline deadline;
+  bool        inject_cancel;
+  uint32_t    worker_hits;
+  atomic_bool started;
+  os_result   res;
+} close_thread_arg;
+
+#ifdef _WIN32
+typedef HANDLE dac_thread_t;
+
+static DWORD WINAPI dac_cal_worker(LPVOID arg)
+{
+  cal_thread_arg *a = (cal_thread_arg *)arg;
+  if (a->inject_cancel)
+    {
+      host_fault_inject_reset();
+      host_fault_inject_sem_wait_err(-ECANCELED, 2u);
+    }
+  atomic_store(&a->started, true);
+  a->res = os_dac_calibrate(a->handle, a->deadline);
+  if (a->inject_cancel)
+    {
+      a->worker_hits = host_fault_inject_sem_wait_hits();
+      host_fault_inject_reset();
+    }
+  return 0u;
+}
+
+static DWORD WINAPI dac_close_worker(LPVOID arg)
+{
+  close_thread_arg *a = (close_thread_arg *)arg;
+  if (a->inject_cancel)
+    {
+      host_fault_inject_reset();
+      host_fault_inject_sem_wait_err(-ECANCELED, 2u);
+    }
+  atomic_store(&a->started, true);
+  a->res = os_dac_close(a->handle, a->deadline);
+  if (a->inject_cancel)
+    {
+      a->worker_hits = host_fault_inject_sem_wait_hits();
+      host_fault_inject_reset();
+    }
+  return 0u;
+}
+
+static bool dac_thread_start(dac_thread_t *t, LPTHREAD_START_ROUTINE fn, void *arg)
+{
+  *t = CreateThread(NULL, 0u, fn, arg, 0u, NULL);
+  return *t != NULL;
+}
+
+static void dac_thread_join(dac_thread_t t)
+{
+  (void)WaitForSingleObject(t, INFINITE);
+  CloseHandle(t);
+}
+#else
+typedef pthread_t dac_thread_t;
+
+static void *dac_cal_worker(void *arg)
+{
+  cal_thread_arg *a = (cal_thread_arg *)arg;
+  if (a->inject_cancel)
+    {
+      host_fault_inject_reset();
+      host_fault_inject_sem_wait_err(-ECANCELED, 2u);
+    }
+  atomic_store(&a->started, true);
+  a->res = os_dac_calibrate(a->handle, a->deadline);
+  if (a->inject_cancel)
+    {
+      a->worker_hits = host_fault_inject_sem_wait_hits();
+      host_fault_inject_reset();
+    }
+  return NULL;
+}
+
+static void *dac_close_worker(void *arg)
+{
+  close_thread_arg *a = (close_thread_arg *)arg;
+  if (a->inject_cancel)
+    {
+      host_fault_inject_reset();
+      host_fault_inject_sem_wait_err(-ECANCELED, 2u);
+    }
+  atomic_store(&a->started, true);
+  a->res = os_dac_close(a->handle, a->deadline);
+  if (a->inject_cancel)
+    {
+      a->worker_hits = host_fault_inject_sem_wait_hits();
+      host_fault_inject_reset();
+    }
+  return NULL;
+}
+
+static bool dac_thread_start(dac_thread_t *t, void *(*fn)(void *), void *arg)
+{
+  return pthread_create(t, NULL, fn, arg) == 0;
+}
+
+static void dac_thread_join(dac_thread_t t)
+{
+  (void)pthread_join(t, NULL);
+}
+#endif
+
+static int test_w3_dac_1_listener_unblocked_and_cal_abort(void)
+{
+  os_dac_family_config_t cfg;
+  os_dac_dev rt;
+  os_device_desc desc;
+  mock_dac_hw hw;
+  os_dac h = OS_DAC_INVALID;
+  os_dac_state st;
+  test_listener_ctx lctx;
+  cal_thread_arg carg;
+  write_thread_arg warg;
+  dac_thread_t ct;
+  dac_thread_t wt;
+
+  TEST_CHECK(setup_dma_topology() == 0);
+  os_dac_family_reset();
+  init_mock_hw(&hw, &g_full_ops);
+  TEST_CHECK(nxsem_init(&hw.cal_entered_sem, 0, 0) == 0);
+  TEST_CHECK(nxsem_init(&hw.cal_release_sem, 0, 0) == 0);
+  TEST_CHECK(nxsem_init(&hw.write_entered_sem, 0, 0) == 0);
+  TEST_CHECK(nxsem_init(&hw.write_release_sem, 0, 0) == 0);
+
+  cfg = make_full_cfg();
+  init_desc(&desc, "dac_w3_1", &cfg, &rt);
+  TEST_CHECK(os_dac_backend_register(&desc, &hw.base) == &rt);
+  TEST_CHECK(os_dac_open_device(&desc, &h).code == OS_OK);
+
+  memset(&lctx, 0, sizeof(lctx));
+  lctx.base.on_event = on_test_dac_event;
+  TEST_CHECK(os_dac_stream_set_listener(h, &lctx.base, OS_DAC_EV_COMPLETE).code == OS_OK);
+
+  /* Part A: calibrate holds ctrl_lock; set_listener must NOT block on it */
+  hw.block_in_cal = true;
+  hw.fail_next_cal = true;
+  hw.cal_err = (os_result){ OS_TIMEOUT, 0u, 0u, (uint32_t)OS_DAC_ERR_CALIBRATE_FAIL };
+  memset(&carg, 0, sizeof(carg));
+  carg.handle = h;
+  carg.deadline = OS_DEADLINE_MS(5000);
+  TEST_CHECK(dac_thread_start(&ct, dac_cal_worker, &carg));
+  TEST_CHECK(nxsem_wait(&hw.cal_entered_sem) == 0);
+
+  TEST_CHECK(os_dac_stream_set_listener(h, NULL, 0u).code == OS_OK);
+  TEST_CHECK(os_dac_stream_set_listener(h, &lctx.base, OS_DAC_EV_HALF_COMPLETE).code == OS_OK);
+  TEST_CHECK(os_dac_stream_set_listener(h, &lctx.base, 0u).code == OS_OK);
+
+  /* Part B: abort while calibrate_channel fails with OS_TIMEOUT -> OS_CANCELLED */
+  TEST_CHECK(os_dac_abort(h).code == OS_OK);
+  hw.block_in_cal = false;
+  (void)nxsem_post(&hw.cal_release_sem);
+  dac_thread_join(ct);
+  TEST_CHECK(carg.res.code == OS_CANCELLED && carg.res.domain == OS_DOMAIN_DAC);
+
+  /* Part C: abort during ctrl_lock wait under TLS -ECANCELED fault injection */
+  hw.block_in_write = true;
+  warg.handle = h;
+  warg.res = OS_RESULT_OK;
+  TEST_CHECK(dac_thread_start(&wt, blocking_write_thread, &warg));
+  TEST_CHECK(nxsem_wait(&hw.write_entered_sem) == 0);
+
+  memset(&carg, 0, sizeof(carg));
+  carg.handle = h;
+  carg.deadline = OS_DEADLINE_MS(200);
+  carg.inject_cancel = true;
+  TEST_CHECK(os_dac_abort(h).code == OS_OK);
+  TEST_CHECK(dac_thread_start(&ct, dac_cal_worker, &carg));
+  dac_thread_join(ct);
+  TEST_CHECK(carg.worker_hits > 0u);
+  TEST_CHECK(carg.res.code != OS_OK && carg.res.domain == OS_DOMAIN_DAC);
+
+  /* Also verify ctrl_lock OS_TIMEOUT after abort maps directly to OS_CANCELLED */
+  memset(&carg, 0, sizeof(carg));
+  carg.handle = h;
+  carg.deadline = OS_DEADLINE_MS(150);
+  TEST_CHECK(dac_thread_start(&ct, dac_cal_worker, &carg));
+  while (!atomic_load(&carg.started))
+    {
+    }
+#ifdef _WIN32
+  Sleep(15u);
+#else
+  struct timespec ts = { 0, 15000000L };
+  (void)nanosleep(&ts, NULL);
+#endif
+  TEST_CHECK(os_dac_abort(h).code == OS_OK);
+  dac_thread_join(ct);
+  TEST_CHECK(carg.res.code == OS_CANCELLED && carg.res.domain == OS_DOMAIN_DAC);
+
+  hw.block_in_write = false;
+  (void)nxsem_post(&hw.write_release_sem);
+  dac_thread_join(wt);
+  TEST_CHECK(warg.res.code == OS_OK);
+
+  /* Part D: single buffered channel aborted inside calibrate_channel -> OS_CANCELLED */
+  TEST_CHECK(os_dac_close(h, OS_DEADLINE_INFINITE).code == OS_OK);
+  cfg.output_modes_packed = pack_modes2(OS_DAC_OUTPUT_BUFFERED,
+                                        OS_DAC_OUTPUT_UNBUFFERED);
+  hw.persisted_cal_mask = 0u;
+  hw.calibrated_channels_mask = 0u;
+  TEST_CHECK(os_dac_backend_register(&desc, &hw.base) == &rt);
+  TEST_CHECK(os_dac_open_device(&desc, &h).code == OS_OK);
+  hw.abort_after_first_cal = true;
+  hw.abort_target_handle = h;
+  TEST_CHECK(os_dac_calibrate(h, OS_DEADLINE_INFINITE).code == OS_CANCELLED);
+  TEST_CHECK(os_dac_get_state(h, &st).code == OS_OK);
+  TEST_CHECK(st.calibrated_mask == 0x01u && st.calibration_count == 0u);
+
+  TEST_CHECK(os_dac_close(h, OS_DEADLINE_INFINITE).code == OS_OK);
+  (void)nxsem_destroy(&hw.cal_entered_sem);
+  (void)nxsem_destroy(&hw.cal_release_sem);
+  (void)nxsem_destroy(&hw.write_entered_sem);
+  (void)nxsem_destroy(&hw.write_release_sem);
+  os_dac_family_reset();
+  return 0;
+}
+
+/* =========================================================================
+ * Test 6 [T-W3-DAC-2]: Concurrent op/close vs reset + notify telemetry gate
+ * =========================================================================
+ */
+
+typedef struct dac_op_churn_arg
+{
+  os_dac          handle;
+  os_device_desc *desc;
+  os_dac_backend *alt_hw;
+  atomic_bool     allow_rereg;
+  atomic_bool     rereg_unexpected_ok;
+  atomic_bool     stop;
+} dac_op_churn_arg;
+
+#ifdef _WIN32
+static DWORD WINAPI dac_op_churn_worker(LPVOID arg)
+#else
+static void *dac_op_churn_worker(void *arg)
+#endif
+{
+  dac_op_churn_arg *a = (dac_op_churn_arg *)arg;
+  os_dac_state st;
+
+  while (!atomic_load(&a->stop))
+    {
+      (void)os_dac_get_state(a->handle, &st);
+      (void)os_dac_abort(a->handle);
+      if (atomic_load(&a->allow_rereg))
+        {
+          if (os_dac_backend_register(a->desc, a->alt_hw) != NULL)
+            {
+              atomic_store(&a->rereg_unexpected_ok, true);
+            }
+        }
+    }
+
+#ifdef _WIN32
+  return 0u;
+#else
+  return NULL;
+#endif
+}
+
+static int test_w3_dac_2_reset_race_and_notify_gate(void)
+{
+  os_dac_family_config_t cfg;
+  os_dac_dev rt;
+  os_device_desc desc;
+  mock_dac_hw hw;
+  mock_dac_hw alt_hw;
+  os_dac_dev *reg;
+  os_dac h = OS_DAC_INVALID;
+  os_dac_state st;
+  test_listener_ctx lctx;
+  uint32_t iter;
+  uint32_t total_worker_hits = 0u;
+
+  TEST_CHECK(setup_dma_topology() == 0);
+  os_dac_family_reset();
+
+  /* Part A: notify_stream_event gated when closed / closing / reset */
+  init_mock_hw(&hw, &g_full_ops);
+  TEST_CHECK(nxsem_init(&hw.write_entered_sem, 0, 0) == 0);
+  TEST_CHECK(nxsem_init(&hw.write_release_sem, 0, 0) == 0);
+  cfg = make_full_cfg();
+  init_desc(&desc, "dac_w3_2a", &cfg, &rt);
+  reg = os_dac_backend_register(&desc, &hw.base);
+  TEST_CHECK(reg == &rt);
+
+  /* Closed: must NOT pollute counters or stream_state */
+  os_dac_backend_notify_stream_event(reg, OS_DAC_EV_ALL);
+  TEST_CHECK(rt.stream_half_count == 0u &&
+             rt.stream_full_count == 0u &&
+             rt.underrun_count == 0u &&
+             rt.dma_error_count == 0u &&
+             rt.stream_state == (uint8_t)OS_DAC_STREAM_IDLE);
+
+  /* Closing: hold active write, start close, fire notify -> ignored */
+  TEST_CHECK(os_dac_open_device(&desc, &h).code == OS_OK);
+  memset(&lctx, 0, sizeof(lctx));
+  lctx.base.on_event = on_test_dac_event;
+  TEST_CHECK(os_dac_stream_set_listener(h, &lctx.base, OS_DAC_EV_ALL).code == OS_OK);
+
+  {
+    write_thread_arg warg;
+    close_thread_arg cctx;
+    dac_thread_t wt;
+    dac_thread_t ct;
+
+    hw.block_in_write = true;
+    warg.handle = h;
+    warg.res = OS_RESULT_OK;
+    TEST_CHECK(dac_thread_start(&wt, blocking_write_thread, &warg));
+    TEST_CHECK(nxsem_wait(&hw.write_entered_sem) == 0);
+
+    memset(&cctx, 0, sizeof(cctx));
+    cctx.handle = h;
+    cctx.deadline = OS_DEADLINE_MS(2000);
+    TEST_CHECK(dac_thread_start(&ct, dac_close_worker, &cctx));
+    while (!atomic_load(&cctx.started))
+      {
+      }
+    /* Wait briefly for close to transition session to CLOSING */
+    while (os_dac_abort(h).code == OS_OK)
+      {
+      }
+
+    os_dac_backend_notify_stream_event(reg, OS_DAC_EV_ALL);
+    TEST_CHECK(rt.stream_half_count == 0u &&
+               rt.stream_full_count == 0u &&
+               rt.underrun_count == 0u &&
+               rt.dma_error_count == 0u &&
+               lctx.call_count == 0u);
+
+    hw.block_in_write = false;
+    (void)nxsem_post(&hw.write_release_sem);
+    dac_thread_join(ct);
+    dac_thread_join(wt);
+    TEST_CHECK(cctx.res.code == OS_OK);
+  }
+
+  /* After reset: safe no-op */
+  os_dac_family_reset();
+  os_dac_backend_notify_stream_event(reg, OS_DAC_EV_ALL);
+  TEST_CHECK(rt.stream_half_count == 0u && rt.dma_error_count == 0u);
+  (void)nxsem_destroy(&hw.write_entered_sem);
+  (void)nxsem_destroy(&hw.write_release_sem);
+
+  /* Part B: 16 iterations racing acquire_op + rereg + -ECANCELED close vs reset */
+  for (iter = 0u; iter < 16u; iter++)
+    {
+      write_thread_arg warg;
+      close_thread_arg cctx;
+      dac_op_churn_arg churn;
+      dac_thread_t wt;
+      dac_thread_t ct;
+      dac_thread_t ot;
+
+      init_mock_hw(&hw, &g_full_ops);
+      init_mock_hw(&alt_hw, &g_full_ops);
+      TEST_CHECK(nxsem_init(&hw.write_entered_sem, 0, 0) == 0);
+      TEST_CHECK(nxsem_init(&hw.write_release_sem, 0, 0) == 0);
+      init_desc(&desc, "dac_w3_2b", &cfg, &rt);
+      reg = os_dac_backend_register(&desc, &hw.base);
+      TEST_CHECK(reg == &rt);
+      TEST_CHECK(os_dac_open_device(&desc, &h).code == OS_OK);
+
+      hw.block_in_write = true;
+      warg.handle = h;
+      warg.res = OS_RESULT_OK;
+      TEST_CHECK(dac_thread_start(&wt, blocking_write_thread, &warg));
+      TEST_CHECK(nxsem_wait(&hw.write_entered_sem) == 0);
+
+      memset(&churn, 0, sizeof(churn));
+      churn.handle = h;
+      churn.desc = &desc;
+      churn.alt_hw = &alt_hw.base;
+      atomic_store(&churn.allow_rereg, true);
+      TEST_CHECK(dac_thread_start(&ot, dac_op_churn_worker, &churn));
+
+      memset(&cctx, 0, sizeof(cctx));
+      cctx.handle = h;
+      cctx.deadline = OS_DEADLINE_MS(200);
+      cctx.inject_cancel = true;
+      TEST_CHECK(dac_thread_start(&ct, dac_close_worker, &cctx));
+      while (!atomic_load(&cctx.started))
+        {
+        }
+
+      dac_thread_join(ct);
+      total_worker_hits += cctx.worker_hits;
+
+      /* Stop rereg probes right before family_reset completes so ot cannot
+       * re-register alt_hw onto stack-local rt after reset clears initialized.
+       */
+      atomic_store(&churn.allow_rereg, false);
+      hw.block_in_write = false;
+      (void)nxsem_post(&hw.write_release_sem);
+      os_dac_family_reset();
+      atomic_store(&churn.stop, true);
+      dac_thread_join(ot);
+      dac_thread_join(wt);
+
+      TEST_CHECK(!atomic_load(&churn.rereg_unexpected_ok));
+      TEST_CHECK(hw.open_calls == 1u && hw.close_calls == 1u);
+      TEST_CHECK(alt_hw.open_calls == 0u && alt_hw.close_calls == 0u);
+      TEST_CHECK(os_dac_get_state(h, &st).code == OS_NOT_FOUND);
+      os_dac_family_reset();
+      (void)nxsem_destroy(&hw.write_entered_sem);
+      (void)nxsem_destroy(&hw.write_release_sem);
+    }
+
+  TEST_CHECK(total_worker_hits > 0u);
+  os_dac_family_reset();
+  return 0;
+}
+
 int main(void)
 {
   if (test_register_fail_closed() != 0)
@@ -1063,6 +1537,16 @@ int main(void)
     }
 
   if (test_concurrency_drain_and_close_rollback() != 0)
+    {
+      return 1;
+    }
+
+  if (test_w3_dac_1_listener_unblocked_and_cal_abort() != 0)
+    {
+      return 1;
+    }
+
+  if (test_w3_dac_2_reset_race_and_notify_gate() != 0)
     {
       return 1;
     }

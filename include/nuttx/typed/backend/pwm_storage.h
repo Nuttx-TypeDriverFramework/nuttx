@@ -16,12 +16,10 @@ extern "C" {
 
 struct os_pwm_dev
 {
-  const os_device_desc   *dev;
   os_pwm_backend         *hw;
   os_pwm_family_config_t  config;
-  bool                    initialized;
-  bool                    registered;
   bool                    running;
+  bool                    initialized;
   _Alignas(uint64_t) uint64_t sync_storage[16];
 };
 

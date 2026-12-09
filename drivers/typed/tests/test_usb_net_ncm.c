@@ -10,7 +10,9 @@
 
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 #include <drivers/typed/core/internal.h>
+#include <drivers/typed/usb/usb_class_common.h>
 #include <drivers/typed/usb/usb_net_internal.h>
+#include <host_fault_inject.h>
 #include <nuttx/irq.h>
 #include <nuttx/semaphore.h>
 #include <nuttx/typed/backend/netdev_bridge.h>
@@ -23,6 +25,7 @@
 #include <nuttx/typed/backend/usb_msc_storage.h>
 #include <nuttx/typed/backend/usb_net_storage.h>
 #include <nuttx/typed/backend/usb_serial_storage.h>
+#include <nuttx/typed/dma.h>
 #include <nuttx/typed/driver.h>
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/types.h>
@@ -34,6 +37,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 _Static_assert(sizeof(os_usb_net) == 4u, "os_usb_net must be 4 bytes");
@@ -103,6 +107,7 @@ typedef struct mock_udc
   tx_record          tx_log[TX_RECORD_CAP];
   uint32_t           tx_log_count;
   uint32_t           bulk_zlp_count;
+  uint8_t            fail_ep_open_addr;
 } mock_udc;
 
 static mock_udc g_udc;
@@ -146,6 +151,10 @@ static os_result mudc_ep_open(os_usb_udc_backend *hw,
   if (n >= OS_USB_DEV_MAX_ENDPOINTS)
     {
       return os_typed_res(OS_INVALID_ARGUMENT, OS_DOMAIN_USB, 0u, 0u);
+    }
+  if (m->fail_ep_open_addr != 0u && ep_addr == m->fail_ep_open_addr)
+    {
+      return os_typed_res(OS_IO_ERROR, OS_DOMAIN_USB, 0u, 0u);
     }
   if (os_usb_ep_is_in(ep_addr))
     {
@@ -1091,7 +1100,7 @@ static int run_speed_suite(os_usb_speed speed)
   os_usb_dev_family_reset();
   os_platform_reset();
   TEST_CHECK(!g_usb_net_inst.port.initialized);
-  TEST_CHECK(!g_usb_net_inst.port.netdev_registered);
+  TEST_CHECK(!g_usb_net_inst.port.bridge.registered);
   return 0;
 }
 
@@ -1777,6 +1786,841 @@ static int test_open_device_and_close_deadline(void)
   return 0;
 }
 
+/* =========================================================================
+ * Wave 5B Regression Tests: [T-W5-USBN-1], [T-W5-USBN-2]
+ * Disconnect-First reset ordering, os_usb_dev_uses_dma(), dynamic
+ * os_dma_cache_line_bytes() notify alignment, 7 link-down/txdone paths,
+ * set_listener error-code parity, and worker TLS fault injection.
+ * ========================================================================= */
+
+static _Alignas(64) uint8_t g_w5_ep0_buf[512];
+static _Alignas(64) uint8_t g_w5_setup_buf[64];
+static _Alignas(64) uint8_t g_w5_ntb_rx_buf[2048];
+static _Alignas(64) uint8_t g_w5_ntb_tx_buf[2048];
+static _Alignas(64) uint8_t g_w5_notify_buf[64];
+
+static void w5_dummy_cache_op(uintptr_t addr, size_t len)
+{
+  (void)addr;
+  (void)len;
+}
+
+static const os_cache_ops g_w5_cache_ops =
+{
+  .clean            = w5_dummy_cache_op,
+  .invalidate       = w5_dummy_cache_op,
+  .clean_invalidate = w5_dummy_cache_op
+};
+
+static os_result w5_dummy_ep_tx_dma(os_usb_udc_backend *hw,
+                                    uint8_t ep_in,
+                                    uintptr_t safe_dma_addr,
+                                    uint32_t len)
+{
+  (void)hw;
+  (void)ep_in;
+  (void)safe_dma_addr;
+  (void)len;
+  return OS_RESULT_OK;
+}
+
+static os_result w5_dummy_ep_rx_dma(os_usb_udc_backend *hw,
+                                    uint8_t ep_out,
+                                    uintptr_t safe_dma_addr,
+                                    uint32_t max_len)
+{
+  (void)hw;
+  (void)ep_out;
+  (void)safe_dma_addr;
+  (void)max_len;
+  return OS_RESULT_OK;
+}
+
+static void w5_sleep_ms(uint32_t ms)
+{
+#ifdef _WIN32
+  Sleep(ms);
+#else
+  usleep(ms * 1000u);
+#endif
+}
+
+typedef struct w5_net_cb_ctx
+{
+  os_usb_net_listener listener;
+  sem_t               entered_sem;
+  sem_t               release_sem;
+  volatile int        cb_done;
+} w5_net_cb_ctx;
+
+static void w5_net_blocking_cb(os_usb_net_listener *self, uint32_t events)
+{
+  w5_net_cb_ctx *ctx = OS_CONTAINER_OF(self, w5_net_cb_ctx, listener);
+  (void)events;
+  (void)nxsem_post(&ctx->entered_sem);
+  (void)nxsem_wait_uninterruptible(&ctx->release_sem);
+  __atomic_store_n(&ctx->cb_done, 1, __ATOMIC_RELEASE);
+}
+
+typedef struct w5_net_reset_ctx
+{
+  bool     inject_ecanceled;
+  uint32_t worker_hits;
+} w5_net_reset_ctx;
+
+typedef struct w5_net_set_lst_ctx
+{
+  os_usb_net           net_h;
+  os_usb_net_listener *listener;
+  uint32_t             mask;
+  bool                 inject_enomem;
+  uint32_t             worker_hits;
+  os_result            res;
+} w5_net_set_lst_ctx;
+
+#ifdef _WIN32
+static DWORD WINAPI w5_net_reset_worker(LPVOID arg)
+{
+  w5_net_reset_ctx *ctx = (w5_net_reset_ctx *)arg;
+  host_fault_inject_reset();
+  if (ctx->inject_ecanceled)
+    {
+      host_fault_inject_sem_wait_err(-ECANCELED, 4u);
+    }
+  os_usb_net_family_reset();
+  ctx->worker_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  return 0u;
+}
+static DWORD WINAPI w5_net_close_worker(LPVOID arg)
+{
+  os_usb_net *h = (os_usb_net *)arg;
+  (void)os_usb_net_close(*h, OS_DEADLINE_MS(2000u));
+  return 0u;
+}
+static DWORD WINAPI w5_net_set_lst_worker(LPVOID arg)
+{
+  w5_net_set_lst_ctx *ctx = (w5_net_set_lst_ctx *)arg;
+  host_fault_inject_reset();
+  if (ctx->inject_enomem)
+    {
+      host_fault_inject_sem_init_err(-ENOMEM, 1u);
+    }
+  ctx->res = os_usb_net_set_listener(ctx->net_h, ctx->listener, ctx->mask);
+  ctx->worker_hits = host_fault_inject_sem_init_hits();
+  host_fault_inject_reset();
+  return 0u;
+}
+static DWORD WINAPI w5_net_fire_alt1_worker(LPVOID arg)
+{
+  (void)arg;
+  send_ep0_out_setup(0x01u, OS_USB_REQ_SET_INTERFACE, 1u, NCM_DATA_IF, NULL, 0u);
+  return 0u;
+}
+static bool w5_thread_spawn(net_test_thread_t *out,
+                            DWORD (WINAPI *fn)(LPVOID),
+                            void *arg)
+{
+  *out = CreateThread(NULL, 0u, fn, arg, 0u, NULL);
+  return *out != NULL;
+}
+static bool w5_thread_join(net_test_thread_t th)
+{
+  DWORD r = WaitForSingleObject(th, 3000u);
+  CloseHandle(th);
+  return r == WAIT_OBJECT_0;
+}
+#else
+static void *w5_net_reset_worker(void *arg)
+{
+  w5_net_reset_ctx *ctx = (w5_net_reset_ctx *)arg;
+  host_fault_inject_reset();
+  if (ctx->inject_ecanceled)
+    {
+      host_fault_inject_sem_wait_err(-ECANCELED, 4u);
+    }
+  os_usb_net_family_reset();
+  ctx->worker_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  return NULL;
+}
+static void *w5_net_close_worker(void *arg)
+{
+  os_usb_net *h = (os_usb_net *)arg;
+  (void)os_usb_net_close(*h, OS_DEADLINE_MS(2000u));
+  return NULL;
+}
+static void *w5_net_set_lst_worker(void *arg)
+{
+  w5_net_set_lst_ctx *ctx = (w5_net_set_lst_ctx *)arg;
+  host_fault_inject_reset();
+  if (ctx->inject_enomem)
+    {
+      host_fault_inject_sem_init_err(-ENOMEM, 1u);
+    }
+  ctx->res = os_usb_net_set_listener(ctx->net_h, ctx->listener, ctx->mask);
+  ctx->worker_hits = host_fault_inject_sem_init_hits();
+  host_fault_inject_reset();
+  return NULL;
+}
+static void *w5_net_fire_alt1_worker(void *arg)
+{
+  (void)arg;
+  send_ep0_out_setup(0x01u, OS_USB_REQ_SET_INTERFACE, 1u, NCM_DATA_IF, NULL, 0u);
+  return NULL;
+}
+static bool w5_thread_spawn(net_test_thread_t *out,
+                            void *(*fn)(void *),
+                            void *arg)
+{
+  return pthread_create(out, NULL, fn, arg) == 0;
+}
+static bool w5_thread_join(net_test_thread_t th)
+{
+  return pthread_join(th, NULL) == 0;
+}
+#endif
+
+static int w5_install_dma_window(uint8_t cache_policy, uint16_t line_bytes)
+{
+  static os_memory_window win;
+  static os_memory_topology topo;
+
+  os_dma_reset();
+  memset(&win, 0, sizeof(win));
+  win.name = "w5_sram";
+  win.cpu_base = (uintptr_t)0x10000u;
+  win.dma_base = (uintptr_t)0x10000u;
+  win.size = (size_t)0x10000u;
+  win.master_mask = UINT64_C(0x1);
+  win.access = OS_MEMORY_ACCESS_RW;
+  win.cache_policy = cache_policy;
+  win.cache_line_bytes = line_bytes;
+
+  memset(&topo, 0, sizeof(topo));
+  topo.windows = &win;
+  topo.window_count = 1u;
+  topo.cache_ops = (cache_policy == OS_CACHE_POLICY_WRITE_BACK)
+                     ? &g_w5_cache_ops
+                     : NULL;
+
+  TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+  return 0;
+}
+
+static void w5_point_aligned64_buffers(uint32_t notify_bytes)
+{
+  g_usb_dev_cfg.ep0_buf = g_w5_ep0_buf;
+  g_usb_dev_cfg.ep0_buf_bytes = sizeof(g_w5_ep0_buf);
+  g_usb_dev_cfg.setup_dma_buf = g_w5_setup_buf;
+  g_usb_dev_cfg.setup_dma_buf_bytes = sizeof(g_w5_setup_buf);
+
+  g_usb_net_cfg.ntb_rx_buf = g_w5_ntb_rx_buf;
+  g_usb_net_cfg.ntb_rx_bytes = sizeof(g_w5_ntb_rx_buf);
+  g_usb_net_cfg.ntb_tx_buf = g_w5_ntb_tx_buf;
+  g_usb_net_cfg.ntb_tx_bytes = sizeof(g_w5_ntb_tx_buf);
+  g_usb_net_cfg.notify_buf = g_w5_notify_buf;
+  g_usb_net_cfg.notify_buf_bytes = notify_bytes;
+}
+
+/* [T-W5-USBN-1] v3 Disconnect-First family_reset with live tx_busy & active
+ * callback under TLS -ECANCELED; os_usb_dev_uses_dma(); dynamic
+ * os_dma_cache_line_bytes() notify buffer sizing (4 / 16 / 32 / 64 B).
+ */
+static int test_disconnect_first_dma_query_and_cache_line(void)
+{
+  os_usb_net net_h = OS_USB_NET_INVALID;
+  os_netdev_host_pkt pkt1;
+  os_netdev_host_bridge_stats bstats;
+  w5_net_cb_ctx *cb;
+  w5_net_reset_ctx rctx;
+  net_test_thread_t ev_th;
+  net_test_thread_t rst_th;
+  net_test_thread_t rel_th;
+
+  /* Subtest A: Disconnect-First while tx_busy==true & callback holds bus_ref */
+  if (bring_up_ncm_link(OS_USB_SPEED_FULL, &net_h) != 0)
+    {
+      return 1;
+    }
+  complete_ep_in(NCM_EP_INT_ADDR);
+  complete_ep_in(NCM_EP_INT_ADDR);
+
+  memset(&pkt1, 0, sizeof(pkt1));
+  pkt1.len = 60u;
+  fill_pattern(pkt1.data, pkt1.len, 0xA5u);
+  TEST_CHECK(os_netdev_bridge_host_transmit(&g_usb_net_inst.port.bridge,
+                                            &pkt1) == 0);
+  TEST_CHECK(!pkt1.freed && g_usb_net_inst.port.tx_busy);
+
+  cb = (w5_net_cb_ctx *)calloc(1u, sizeof(*cb));
+  TEST_CHECK(cb != NULL);
+  cb->listener.on_event = w5_net_blocking_cb;
+  TEST_CHECK(nxsem_init(&cb->entered_sem, 0, 0) == 0);
+  TEST_CHECK(nxsem_init(&cb->release_sem, 0, 0) == 0);
+  TEST_CHECK(os_usb_net_set_listener(net_h, &cb->listener,
+                                     OS_USB_NET_EV_LINK_UP).code == OS_OK);
+
+  /* Re-select Alt 1 on worker thread -> holds real usb_dev bus_ref in callback */
+  TEST_CHECK(w5_thread_spawn(&ev_th, w5_net_fire_alt1_worker, NULL));
+  TEST_CHECK(nxsem_wait_uninterruptible(&cb->entered_sem) == 0);
+
+  /* Submit a second frame after Alt 1 reopen leaves link up & TX idle, or let
+   * on_reset() clean carrier safely while bridge is still registered!
+   */
+  memset(&rctx, 0, sizeof(rctx));
+  rctx.inject_ecanceled = true;
+  TEST_CHECK(w5_thread_spawn(&rst_th, w5_net_reset_worker, &rctx));
+  TEST_CHECK(w5_thread_spawn(&rel_th, net_delayed_release_fn,
+                             &cb->release_sem));
+
+  TEST_CHECK(w5_thread_join(rst_th));
+  TEST_CHECK(__atomic_load_n(&cb->cb_done, __ATOMIC_ACQUIRE) == 1);
+  TEST_CHECK(rctx.worker_hits > 0u);
+  TEST_CHECK(!g_udc.started);
+  TEST_CHECK(!g_usb_net_inst.port.initialized);
+  TEST_CHECK(!g_usb_net_inst.port.bridge.registered);
+  TEST_CHECK(pkt1.freed);
+  TEST_CHECK(os_netdev_bridge_host_get_stats(&g_usb_net_inst.port.bridge,
+                                             &bstats));
+  TEST_CHECK(!bstats.registered && bstats.carrier_off_count >= 1u &&
+             bstats.txdone_count >= 1u);
+
+  (void)nxsem_destroy(&cb->entered_sem);
+  (void)nxsem_destroy(&cb->release_sem);
+  free(cb);
+  TEST_CHECK(w5_thread_join(ev_th));
+  TEST_CHECK(w5_thread_join(rel_th));
+
+  os_usb_dev_family_reset();
+  os_platform_reset();
+
+  /* Subtest A2: Direct Disconnect-First with active tx_busy (no Alt reopen) */
+  if (bring_up_ncm_link(OS_USB_SPEED_FULL, &net_h) != 0)
+    {
+      return 1;
+    }
+  complete_ep_in(NCM_EP_INT_ADDR);
+  complete_ep_in(NCM_EP_INT_ADDR);
+  memset(&pkt1, 0, sizeof(pkt1));
+  pkt1.len = 60u;
+  fill_pattern(pkt1.data, pkt1.len, 0x5Au);
+  TEST_CHECK(os_netdev_bridge_host_transmit(&g_usb_net_inst.port.bridge,
+                                            &pkt1) == 0);
+  TEST_CHECK(!pkt1.freed && g_usb_net_inst.port.tx_busy);
+  os_usb_net_family_reset();
+  TEST_CHECK(!g_udc.started && !g_usb_net_inst.port.initialized &&
+             !g_usb_net_inst.port.bridge.registered);
+  TEST_CHECK(pkt1.freed);
+  os_usb_dev_family_reset();
+  os_platform_reset();
+
+  /* Subtest B: os_usb_dev_uses_dma() (NULL, UNINIT, IRQ, DMA) + MPS check */
+  {
+    os_usb_dev_port uninit_port;
+    os_usb_udc_backend_ops dma_ops = g_mudc_ops;
+
+    memset(&uninit_port, 0, sizeof(uninit_port));
+    TEST_CHECK(!os_usb_dev_uses_dma(NULL));
+    TEST_CHECK(!os_usb_dev_uses_dma(&uninit_port));
+
+    TEST_CHECK(w5_install_dma_window(OS_CACHE_POLICY_WRITE_BACK, 32u) == 0);
+    init_fixture(false);
+    w5_point_aligned64_buffers(32u);
+    TEST_CHECK(mock_udc_probe(&g_devs[0]).code == OS_OK);
+    TEST_CHECK(!os_usb_dev_uses_dma(g_udc.port));
+    /* IRQ mode allows fs_mps == 16 even when dma_align == 32 */
+    g_usb_net_cfg.fs_mps = 16u;
+    g_usb_net_cfg.hs_mps = 16u;
+    TEST_CHECK(os_usb_net_driver.probe(&g_devs[1], NULL).code == OS_OK);
+    os_usb_net_family_reset();
+    os_usb_dev_family_reset();
+
+    /* DMA mode returns true and rejects fs_mps not divisible by dma_align */
+    init_fixture(false);
+    w5_point_aligned64_buffers(32u);
+    g_usb_dev_cfg.dma.tx_mode = OS_TRANSPORT_DMA;
+    g_usb_dev_cfg.dma.rx_mode = OS_TRANSPORT_DMA;
+    dma_ops.ep_tx_dma = w5_dummy_ep_tx_dma;
+    dma_ops.ep_rx_dma = w5_dummy_ep_rx_dma;
+    memset(&g_udc, 0, sizeof(g_udc));
+    g_udc.base.ops = &dma_ops;
+    g_udc.port = os_usb_udc_register(&g_devs[0], &g_udc.base);
+    TEST_CHECK(g_udc.port != NULL);
+    TEST_CHECK(os_usb_dev_uses_dma(g_udc.port));
+
+    g_usb_net_cfg.fs_mps = 16u;
+    g_usb_net_cfg.hs_mps = 16u;
+    TEST_CHECK(os_usb_net_driver.probe(&g_devs[1], NULL).code ==
+               OS_INVALID_ARGUMENT);
+    g_usb_net_cfg.fs_mps = 32u;
+    g_usb_net_cfg.hs_mps = 32u;
+    TEST_CHECK(os_usb_net_driver.probe(&g_devs[1], NULL).code == OS_OK);
+    os_usb_net_family_reset();
+    os_usb_dev_family_reset();
+  }
+
+  /* Subtest C: Dynamic os_dma_cache_line_bytes() notify sizing (4/16/32/64B) */
+  {
+    const struct
+    {
+      uint8_t  policy;
+      uint16_t line_bytes;
+      uint32_t exp_align;
+      uint32_t reject_bytes;
+      uint32_t accept_bytes;
+    } cases[4] =
+    {
+      { OS_CACHE_POLICY_NONE,       0u,  4u,  12u, 16u },
+      { OS_CACHE_POLICY_WRITE_BACK, 16u, 16u,  8u, 16u },
+      { OS_CACHE_POLICY_WRITE_BACK, 32u, 32u, 16u, 32u },
+      { OS_CACHE_POLICY_WRITE_BACK, 64u, 64u, 32u, 64u }
+    };
+    uint32_t i;
+
+    for (i = 0u; i < 4u; i++)
+      {
+        TEST_CHECK(w5_install_dma_window(cases[i].policy,
+                                         cases[i].line_bytes) == 0);
+        TEST_CHECK(os_typed_dma_align_bytes() == cases[i].exp_align);
+
+        init_fixture(false);
+        w5_point_aligned64_buffers(cases[i].reject_bytes);
+        TEST_CHECK(mock_udc_probe(&g_devs[0]).code == OS_OK);
+        TEST_CHECK(os_usb_net_driver.probe(&g_devs[1], NULL).code ==
+                   OS_INVALID_ARGUMENT);
+
+        g_usb_net_cfg.notify_buf_bytes = cases[i].accept_bytes;
+        TEST_CHECK(os_usb_net_driver.probe(&g_devs[1], NULL).code == OS_OK);
+
+        os_usb_net_family_reset();
+        os_usb_dev_family_reset();
+      }
+  }
+
+  os_dma_reset();
+  os_platform_reset();
+  return 0;
+}
+
+static int w5_arm_link_with_inflight_tx(os_usb_net *out_net,
+                                        test_net_cb_ctx *ev,
+                                        os_netdev_host_pkt *pkt)
+{
+  if (bring_up_ncm_link(OS_USB_SPEED_FULL, out_net) != 0)
+    {
+      return 1;
+    }
+  complete_ep_in(NCM_EP_INT_ADDR);
+  complete_ep_in(NCM_EP_INT_ADDR);
+
+  memset(ev, 0, sizeof(*ev));
+  ev->listener.on_event = on_net_ev;
+  TEST_CHECK(os_usb_net_set_listener(*out_net, &ev->listener,
+                                     OS_USB_NET_EV_ALL).code == OS_OK);
+
+  memset(pkt, 0, sizeof(*pkt));
+  pkt->len = 60u;
+  fill_pattern(pkt->data, pkt->len, 0x3Cu);
+  TEST_CHECK(os_netdev_bridge_host_transmit(&g_usb_net_inst.port.bridge,
+                                            pkt) == 0);
+  TEST_CHECK(!pkt->freed && g_usb_net_inst.port.tx_busy);
+  return 0;
+}
+
+/* [T-W5-USBN-2] Verify all 7 link-down/txdone paths, set_listener return-code
+ * consistency (unregistered / close / family_reset), worker TLS -ENOMEM
+ * (worker_hits > 0), re-probe rejection, and probe rollback ordering.
+ */
+static int test_link_down_paths_listener_codes_and_faults(void)
+{
+  os_usb_net net_h = OS_USB_NET_INVALID;
+  os_usb_dev dev_h = OS_USB_DEV_INVALID;
+  test_net_cb_ctx ev;
+  os_netdev_host_pkt pkt;
+  os_netdev_host_bridge_stats bstats;
+  uint32_t path_idx;
+
+  /* 1. All 7 link-down / txdone cleanup paths */
+  for (path_idx = 0u; path_idx < 7u; path_idx++)
+    {
+      bool expect_link_up = false;
+
+      if (w5_arm_link_with_inflight_tx(&net_h, &ev, &pkt) != 0)
+        {
+          return 1;
+        }
+
+      switch (path_idx)
+        {
+          case 0u: /* SET_CONFIGURATION(0) */
+            send_ep0_out_setup(0x00u, OS_USB_REQ_SET_CONFIGURATION, 0u, 0u,
+                               NULL, 0u);
+            break;
+
+          case 1u: /* Re-SET_CONFIGURATION(1) while Alt 1 active */
+            send_ep0_out_setup(0x00u, OS_USB_REQ_SET_CONFIGURATION, 1u, 0u,
+                               NULL, 0u);
+            break;
+
+          case 2u: /* SET_INTERFACE(Alt 0) */
+            send_ep0_out_setup(0x01u, OS_USB_REQ_SET_INTERFACE, 0u,
+                               NCM_DATA_IF, NULL, 0u);
+            break;
+
+          case 3u: /* SET_INTERFACE(Alt 1) reopen fails ep_open(IN) */
+            g_udc.fail_ep_open_addr = NCM_EP_IN_ADDR;
+            send_ep0_out_setup(0x01u, OS_USB_REQ_SET_INTERFACE, 1u,
+                               NCM_DATA_IF, NULL, 0u);
+            TEST_CHECK(g_udc.ep0_stalled);
+            break;
+
+          case 4u: /* SET_INTERFACE(Alt 1) reopen fails ep_open(OUT) */
+            g_udc.fail_ep_open_addr = NCM_EP_OUT_ADDR;
+            send_ep0_out_setup(0x01u, OS_USB_REQ_SET_INTERFACE, 1u,
+                               NCM_DATA_IF, NULL, 0u);
+            TEST_CHECK(g_udc.ep0_stalled);
+            break;
+
+          case 5u: /* SET_INTERFACE(Alt 1) reopen succeeds (reclaims TX, stays up) */
+            send_ep0_out_setup(0x01u, OS_USB_REQ_SET_INTERFACE, 1u,
+                               NCM_DATA_IF, NULL, 0u);
+            expect_link_up = true;
+            break;
+
+          default: /* Bus reset */
+            os_usb_udc_on_reset(g_udc.port, OS_USB_SPEED_FULL);
+            break;
+        }
+
+      g_udc.fail_ep_open_addr = 0u;
+      TEST_CHECK(!g_usb_net_inst.port.tx_busy);
+      os_netdev_bridge_host_reclaim(&g_usb_net_inst.port.bridge);
+      TEST_CHECK(pkt.freed);
+      TEST_CHECK(os_netdev_bridge_host_get_stats(&g_usb_net_inst.port.bridge,
+                                                 &bstats));
+      TEST_CHECK(bstats.tx_inflight_count == 0u && bstats.tx_quota == 1);
+      TEST_CHECK(bstats.carrier_on == expect_link_up);
+      if (expect_link_up)
+        {
+          TEST_CHECK(ev.up_count >= 1u);
+          TEST_CHECK(g_usb_net_inst.port.link_up);
+        }
+      else
+        {
+          TEST_CHECK(ev.down_count == 1u);
+          TEST_CHECK(!g_usb_net_inst.port.link_up);
+        }
+
+      TEST_CHECK(os_usb_net_close(net_h, OS_DEADLINE_MS(500u)).code == OS_OK);
+      os_usb_net_family_reset();
+      os_usb_dev_family_reset();
+      os_platform_reset();
+    }
+
+  /* 2. set_listener return-code parity: unregistered -> OS_NOT_FOUND */
+  memset(&ev, 0, sizeof(ev));
+  ev.listener.on_event = on_net_ev;
+  TEST_CHECK(os_usb_net_set_listener(OS_USB_NET_INVALID, &ev.listener,
+                                     OS_USB_NET_EV_ALL).code == OS_NOT_FOUND);
+  TEST_CHECK(os_usb_net_set_listener(OS_USB_NET_INVALID, NULL, 0u).code ==
+             OS_NOT_FOUND);
+
+  /* Stale handle (after close) -> OS_NOT_FOUND for both &cb and NULL */
+  if (bring_up_ncm_link(OS_USB_SPEED_FULL, &net_h) != 0)
+    {
+      return 1;
+    }
+  complete_ep_in(NCM_EP_INT_ADDR);
+  complete_ep_in(NCM_EP_INT_ADDR);
+  TEST_CHECK(os_usb_net_driver.probe(&g_devs[1], NULL).code == OS_BUSY);
+  TEST_CHECK(os_usb_net_close(net_h, OS_DEADLINE_MS(500u)).code == OS_OK);
+  TEST_CHECK(os_usb_net_driver.probe(&g_devs[1], NULL).code ==
+             OS_ALREADY_EXISTS);
+  TEST_CHECK(os_usb_net_set_listener(net_h, &ev.listener,
+                                     OS_USB_NET_EV_ALL).code == OS_NOT_FOUND);
+  TEST_CHECK(os_usb_net_set_listener(net_h, NULL, 0u).code == OS_NOT_FOUND);
+
+  /* 3. During close(): both &cb (mask!=0) and &cb (mask==0) return OS_CANCELLED
+   *    and mask==0 drains active callback before returning.
+   */
+  {
+    w5_net_cb_ctx *cb = (w5_net_cb_ctx *)calloc(1u, sizeof(*cb));
+    net_test_thread_t ev_th;
+    net_test_thread_t cl_th;
+    net_test_thread_t rel_th;
+
+    TEST_CHECK(cb != NULL);
+    TEST_CHECK(os_usb_net_open_device(&g_devs[1], &net_h).code == OS_OK);
+    cb->listener.on_event = w5_net_blocking_cb;
+    TEST_CHECK(nxsem_init(&cb->entered_sem, 0, 0) == 0);
+    TEST_CHECK(nxsem_init(&cb->release_sem, 0, 0) == 0);
+    TEST_CHECK(os_usb_net_set_listener(net_h, &cb->listener,
+                                       OS_USB_NET_EV_LINK_DOWN).code == OS_OK);
+
+    TEST_CHECK(w5_thread_spawn(&ev_th, net_fire_link_down_fn, NULL));
+    TEST_CHECK(nxsem_wait_uninterruptible(&cb->entered_sem) == 0);
+
+    TEST_CHECK(w5_thread_spawn(&cl_th, w5_net_close_worker, &net_h));
+    w5_sleep_ms(5u);
+
+    TEST_CHECK(os_usb_net_set_listener(net_h, &ev.listener,
+                                       OS_USB_NET_EV_ALL).code ==
+               OS_CANCELLED);
+
+    TEST_CHECK(w5_thread_spawn(&rel_th, net_delayed_release_fn,
+                               &cb->release_sem));
+    TEST_CHECK(os_usb_net_set_listener(net_h, &ev.listener, 0u).code ==
+               OS_CANCELLED);
+    TEST_CHECK(__atomic_load_n(&cb->cb_done, __ATOMIC_ACQUIRE) == 1);
+
+    (void)nxsem_destroy(&cb->entered_sem);
+    (void)nxsem_destroy(&cb->release_sem);
+    free(cb);
+    TEST_CHECK(w5_thread_join(cl_th));
+    TEST_CHECK(w5_thread_join(ev_th));
+    TEST_CHECK(w5_thread_join(rel_th));
+  }
+
+  os_usb_net_family_reset();
+  os_usb_dev_family_reset();
+  os_platform_reset();
+
+  /* 4. During family_reset(): both &cb (mask!=0) and NULL return OS_UNAVAILABLE */
+  {
+    w5_net_cb_ctx *cb = (w5_net_cb_ctx *)calloc(1u, sizeof(*cb));
+    w5_net_reset_ctx rctx;
+    net_test_thread_t ev_th;
+    net_test_thread_t rst_th;
+    net_test_thread_t rel_th;
+
+    if (bring_up_ncm_link(OS_USB_SPEED_FULL, &net_h) != 0)
+      {
+        free(cb);
+        return 1;
+      }
+    complete_ep_in(NCM_EP_INT_ADDR);
+    complete_ep_in(NCM_EP_INT_ADDR);
+
+    TEST_CHECK(cb != NULL);
+    cb->listener.on_event = w5_net_blocking_cb;
+    TEST_CHECK(nxsem_init(&cb->entered_sem, 0, 0) == 0);
+    TEST_CHECK(nxsem_init(&cb->release_sem, 0, 0) == 0);
+    TEST_CHECK(os_usb_net_set_listener(net_h, &cb->listener,
+                                       OS_USB_NET_EV_LINK_DOWN).code == OS_OK);
+
+    TEST_CHECK(w5_thread_spawn(&ev_th, net_fire_link_down_fn, NULL));
+    TEST_CHECK(nxsem_wait_uninterruptible(&cb->entered_sem) == 0);
+
+    memset(&rctx, 0, sizeof(rctx));
+    TEST_CHECK(w5_thread_spawn(&rst_th, w5_net_reset_worker, &rctx));
+    w5_sleep_ms(5u);
+
+    TEST_CHECK(os_usb_net_set_listener(net_h, &ev.listener,
+                                       OS_USB_NET_EV_ALL).code ==
+               OS_UNAVAILABLE);
+
+    TEST_CHECK(w5_thread_spawn(&rel_th, net_delayed_release_fn,
+                               &cb->release_sem));
+    TEST_CHECK(os_usb_net_set_listener(net_h, NULL, 0u).code ==
+               OS_UNAVAILABLE);
+    TEST_CHECK(__atomic_load_n(&cb->cb_done, __ATOMIC_ACQUIRE) == 1);
+
+    (void)nxsem_destroy(&cb->entered_sem);
+    (void)nxsem_destroy(&cb->release_sem);
+    free(cb);
+    TEST_CHECK(w5_thread_join(rst_th));
+    TEST_CHECK(w5_thread_join(ev_th));
+    TEST_CHECK(w5_thread_join(rel_th));
+    os_usb_dev_family_reset();
+    os_platform_reset();
+  }
+
+  /* 5. Worker TLS -ENOMEM when contending on listener_slot update */
+  {
+    w5_net_cb_ctx *cb = (w5_net_cb_ctx *)calloc(1u, sizeof(*cb));
+    w5_net_set_lst_ctx detach_ctx;
+    w5_net_set_lst_ctx contend_ctx;
+    net_test_thread_t ev_th;
+    net_test_thread_t det_th;
+    net_test_thread_t con_th;
+
+    if (bring_up_ncm_link(OS_USB_SPEED_FULL, &net_h) != 0)
+      {
+        free(cb);
+        return 1;
+      }
+    complete_ep_in(NCM_EP_INT_ADDR);
+    complete_ep_in(NCM_EP_INT_ADDR);
+
+    TEST_CHECK(cb != NULL);
+    cb->listener.on_event = w5_net_blocking_cb;
+    TEST_CHECK(nxsem_init(&cb->entered_sem, 0, 0) == 0);
+    TEST_CHECK(nxsem_init(&cb->release_sem, 0, 0) == 0);
+    TEST_CHECK(os_usb_net_set_listener(net_h, &cb->listener,
+                                       OS_USB_NET_EV_LINK_DOWN).code == OS_OK);
+
+    TEST_CHECK(w5_thread_spawn(&ev_th, net_fire_link_down_fn, NULL));
+    TEST_CHECK(nxsem_wait_uninterruptible(&cb->entered_sem) == 0);
+
+    memset(&detach_ctx, 0, sizeof(detach_ctx));
+    detach_ctx.net_h = net_h;
+    TEST_CHECK(w5_thread_spawn(&det_th, w5_net_set_lst_worker, &detach_ctx));
+    w5_sleep_ms(10u);
+
+    memset(&contend_ctx, 0, sizeof(contend_ctx));
+    contend_ctx.net_h = net_h;
+    contend_ctx.listener = &ev.listener;
+    contend_ctx.mask = OS_USB_NET_EV_ALL;
+    contend_ctx.inject_enomem = true;
+    TEST_CHECK(w5_thread_spawn(&con_th, w5_net_set_lst_worker, &contend_ctx));
+    TEST_CHECK(w5_thread_join(con_th));
+    TEST_CHECK(contend_ctx.res.code == OS_NO_MEMORY &&
+               contend_ctx.worker_hits > 0u);
+
+    (void)nxsem_post(&cb->release_sem);
+    TEST_CHECK(w5_thread_join(det_th));
+    TEST_CHECK(detach_ctx.res.code == OS_OK);
+    TEST_CHECK(w5_thread_join(ev_th));
+    (void)nxsem_destroy(&cb->entered_sem);
+    (void)nxsem_destroy(&cb->release_sem);
+    free(cb);
+
+    TEST_CHECK(os_usb_net_close(net_h, OS_DEADLINE_MS(500u)).code == OS_OK);
+    os_usb_net_family_reset();
+    os_usb_dev_family_reset();
+    os_platform_reset();
+  }
+
+  /* 6. Strict LIFO probe rollback: parent connected -> register_function fails
+   *    with OS_BUSY and rolls back port->bridge cleanly!
+   */
+  init_fixture(false);
+  TEST_CHECK(mock_udc_probe(&g_devs[0]).code == OS_OK);
+  TEST_CHECK(os_usb_dev_open_device(&g_devs[0], &dev_h).code == OS_OK);
+  TEST_CHECK(os_usb_dev_connect(dev_h).code == OS_OK);
+  TEST_CHECK(os_usb_net_driver.probe(&g_devs[1], NULL).code == OS_BUSY);
+  TEST_CHECK(!g_usb_net_inst.port.initialized);
+  TEST_CHECK(!g_usb_net_inst.port.bridge.registered);
+  TEST_CHECK(os_usb_dev_disconnect(dev_h).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(dev_h, OS_DEADLINE_MS(500u)).code == OS_OK);
+  /* Subsequent probe while disconnected succeeds and reuses usb0 cleanly */
+  TEST_CHECK(os_usb_net_driver.probe(&g_devs[1], NULL).code == OS_OK);
+  TEST_CHECK(g_usb_net_inst.port.bridge.registered);
+
+  os_usb_net_family_reset();
+  os_usb_dev_family_reset();
+  os_platform_reset();
+  return 0;
+}
+
+typedef struct r2_net_probe_ctx
+{
+  const os_device_desc *dev;
+  uint32_t             *ready;
+  bool                 *go;
+  os_result             res;
+} r2_net_probe_ctx;
+
+#ifdef _WIN32
+static DWORD WINAPI r2_net_probe_worker(LPVOID arg)
+{
+  r2_net_probe_ctx *ctx = (r2_net_probe_ctx *)arg;
+
+  __atomic_add_fetch(ctx->ready, 1u, __ATOMIC_ACQ_REL);
+  while (!__atomic_load_n(ctx->go, __ATOMIC_ACQUIRE))
+    {
+      SwitchToThread();
+    }
+  ctx->res = os_usb_net_driver.probe(ctx->dev, NULL);
+  return 0u;
+}
+#else
+static void *r2_net_probe_worker(void *arg)
+{
+  r2_net_probe_ctx *ctx = (r2_net_probe_ctx *)arg;
+
+  __atomic_add_fetch(ctx->ready, 1u, __ATOMIC_ACQ_REL);
+  while (!__atomic_load_n(ctx->go, __ATOMIC_ACQUIRE))
+    {
+      w5_sleep_ms(1u);
+    }
+  ctx->res = os_usb_net_driver.probe(ctx->dev, NULL);
+  return NULL;
+}
+#endif
+
+static int test_r2_usb_net_probe_race_and_bridge_reuse(void)
+{
+  uint32_t round;
+
+  /* [USBC-R2-P3-1] & [USBN-R2-P3-1]: round 0 cold-zeroed; rounds 1..15
+   * post-reset WITHOUT memset(g_usb_net_inst), verifying lock_ready reuse and
+   * valid netdev_bridge lifecycle without memset(&port->bridge, ...).
+   */
+  init_fixture(false);
+  TEST_CHECK(mock_udc_probe(&g_devs[0]).code == OS_OK);
+
+  for (round = 0u; round < 16u; round++)
+    {
+      r2_net_probe_ctx w[2];
+      net_test_thread_t th[2];
+      uint32_t ready = 0u;
+      bool go = false;
+      uint32_t ok_cnt = 0u;
+      uint32_t rej_cnt = 0u;
+      uint32_t t;
+      os_usb_net nh = OS_USB_NET_INVALID;
+
+      for (t = 0u; t < 2u; t++)
+        {
+          memset(&w[t], 0, sizeof(w[t]));
+          w[t].dev = &g_devs[1];
+          w[t].ready = &ready;
+          w[t].go = &go;
+          TEST_CHECK(w5_thread_spawn(&th[t], r2_net_probe_worker, &w[t]));
+        }
+      while (__atomic_load_n(&ready, __ATOMIC_ACQUIRE) < 2u)
+        {
+#ifdef _WIN32
+          SwitchToThread();
+#else
+          w5_sleep_ms(1u);
+#endif
+        }
+      __atomic_store_n(&go, true, __ATOMIC_RELEASE);
+      for (t = 0u; t < 2u; t++)
+        {
+          TEST_CHECK(w5_thread_join(th[t]));
+          if (w[t].res.code == OS_OK)
+            {
+              ok_cnt++;
+            }
+          else if (w[t].res.code == OS_BUSY ||
+                   w[t].res.code == OS_ALREADY_EXISTS)
+            {
+              rej_cnt++;
+            }
+        }
+      TEST_CHECK(ok_cnt == 1u && rej_cnt == 1u);
+      TEST_CHECK(os_netdev_bridge_is_registered(&g_usb_net_inst.port.bridge));
+      TEST_CHECK(g_usb_net_inst.port.bridge.reg_state ==
+                 (uint8_t)OS_NETDEV_BRIDGE_REGISTERED);
+      TEST_CHECK(os_usb_net_open_device(&g_devs[1], &nh).code == OS_OK);
+      TEST_CHECK(os_usb_net_close(nh, OS_DEADLINE_MS(200u)).code == OS_OK);
+
+      /* Deliberately omit memset(&g_usb_net_inst, ...) across rounds */
+      os_usb_net_family_reset();
+      TEST_CHECK(!os_netdev_bridge_is_registered(&g_usb_net_inst.port.bridge));
+      TEST_CHECK(g_usb_net_inst.port.bridge.reg_state ==
+                 (uint8_t)OS_NETDEV_BRIDGE_IDLE);
+    }
+
+  os_usb_dev_family_reset();
+  os_platform_reset();
+  return 0;
+}
+
 int main(void)
 {
   printf("Running test_usb_net_ncm (FS 64B)...\n");
@@ -1827,6 +2671,24 @@ int main(void)
       return 1;
     }
 
-  printf("ALL test_usb_net_ncm (FS + HS + Two-Stage RX + Int IN Abort + Malformed Fuzz + Gate 6 + Reset) PASSED!\n");
+  printf("Running test_usb_net_ncm ([T-W5-USBN-1] disconnect-first + DMA + cache-line)...\n");
+  if (test_disconnect_first_dma_query_and_cache_line() != 0)
+    {
+      return 1;
+    }
+
+  printf("Running test_usb_net_ncm ([T-W5-USBN-2] link-down + set_listener + TLS faults)...\n");
+  if (test_link_down_paths_listener_codes_and_faults() != 0)
+    {
+      return 1;
+    }
+
+  printf("Running test_usb_net_ncm ([T-R2-USBN] probe race + lock_ready + bridge reuse)...\n");
+  if (test_r2_usb_net_probe_race_and_bridge_reuse() != 0)
+    {
+      return 1;
+    }
+
+  printf("ALL test_usb_net_ncm (FS + HS + Two-Stage RX + Int IN Abort + Malformed Fuzz + Gate 6 + Reset + Wave 5B + R2) PASSED!\n");
   return 0;
 }

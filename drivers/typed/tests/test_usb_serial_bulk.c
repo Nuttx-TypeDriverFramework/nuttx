@@ -5,6 +5,9 @@
 #include <Windows.h>
 
 #include <drivers/typed/core/internal.h>
+#include <drivers/typed/usb/usb_class_common.h>
+#include <errno.h>
+#include <host_fault_inject.h>
 #include <nuttx/irq.h>
 #include <nuttx/typed/backend/usb_bulk_storage.h>
 #include <nuttx/typed/backend/usb_dev.h>
@@ -22,6 +25,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 _Static_assert(sizeof(os_usb_serial) == 4u, "os_usb_serial must be 4 bytes");
@@ -1835,6 +1839,1140 @@ static int run_get_info_and_session_close_tests(void)
   return 0;
 }
 
+/* =========================================================================
+ * Wave 5B Regression Tests: [T-W5-USBS-1/2], [T-W5-USBB-1/2]
+ * Disconnect-First reset ordering, shared usb_stream_tx_wait concurrency,
+ * zero token leak, overflow-drain edges, and worker TLS fault injection.
+ * ========================================================================= */
+
+typedef struct w5_ser_cb_ctx
+{
+  os_usb_serial_listener base;
+  HANDLE                 entered_ev;
+  HANDLE                 release_ev;
+  volatile LONG          cb_done;
+  uint32_t               events;
+} w5_ser_cb_ctx;
+
+static void w5_ser_blocking_cb(os_usb_serial_listener *self, uint32_t events)
+{
+  w5_ser_cb_ctx *ctx = OS_CONTAINER_OF(self, w5_ser_cb_ctx, base);
+  ctx->events |= events;
+  SetEvent(ctx->entered_ev);
+  (void)WaitForSingleObject(ctx->release_ev, 5000u);
+  InterlockedExchange(&ctx->cb_done, 1);
+}
+
+typedef struct w5_bulk_cb_ctx
+{
+  os_usb_bulk_listener base;
+  HANDLE               entered_ev;
+  HANDLE               release_ev;
+  volatile LONG        cb_done;
+  uint32_t             events;
+} w5_bulk_cb_ctx;
+
+static void w5_bulk_blocking_cb(os_usb_bulk_listener *self, uint32_t events)
+{
+  w5_bulk_cb_ctx *ctx = OS_CONTAINER_OF(self, w5_bulk_cb_ctx, base);
+  ctx->events |= events;
+  SetEvent(ctx->entered_ev);
+  (void)WaitForSingleObject(ctx->release_ev, 5000u);
+  InterlockedExchange(&ctx->cb_done, 1);
+}
+
+typedef struct w5_reset_fault_ctx
+{
+  bool     is_bulk;
+  bool     inject_ecanceled;
+  uint32_t worker_hits;
+} w5_reset_fault_ctx;
+
+static DWORD WINAPI w5_reset_worker(LPVOID arg)
+{
+  w5_reset_fault_ctx *ctx = (w5_reset_fault_ctx *)arg;
+
+  host_fault_inject_reset();
+  if (ctx->inject_ecanceled)
+    {
+      host_fault_inject_sem_wait_err(-ECANCELED, 4u);
+    }
+
+  if (ctx->is_bulk)
+    {
+      os_usb_bulk_family_reset();
+    }
+  else
+    {
+      os_usb_serial_family_reset();
+    }
+
+  ctx->worker_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  return 0u;
+}
+
+static DWORD WINAPI w5_fire_ser_rx_thread(LPVOID arg)
+{
+  static const uint8_t k_rx[4] = { 'W', '5', 'S', '1' };
+  (void)arg;
+  (void)host_inject_out_packet(&g_udc, 2u, k_rx, sizeof(k_rx));
+  return 0u;
+}
+
+static DWORD WINAPI w5_fire_set_cfg1_thread(LPVOID arg)
+{
+  static const uint8_t k_set_cfg1[8] = { 0x00, 0x09, 1, 0, 0, 0, 0, 0 };
+  (void)arg;
+  (void)host_ep0_out_request(&g_udc, k_set_cfg1, NULL, 0u);
+  return 0u;
+}
+
+typedef struct w5_ser_tx_worker_ctx
+{
+  os_usb_serial ser;
+  uint8_t       buf[192];
+  uint32_t      len;
+  os_deadline   deadline;
+  bool          inject_enomem;
+  uint32_t      out_written;
+  uint32_t      worker_hits;
+  os_result     res;
+  HANDLE        start_ev;
+} w5_ser_tx_worker_ctx;
+
+static DWORD WINAPI w5_ser_tx_worker(LPVOID arg)
+{
+  w5_ser_tx_worker_ctx *ctx = (w5_ser_tx_worker_ctx *)arg;
+
+  if (ctx->start_ev != NULL)
+    {
+      (void)WaitForSingleObject(ctx->start_ev, 3000u);
+    }
+
+  host_fault_inject_reset();
+  if (ctx->inject_enomem)
+    {
+      host_fault_inject_sem_init_err(-ENOMEM, 1u);
+    }
+
+  ctx->res = os_usb_serial_write(ctx->ser, ctx->buf, ctx->len,
+                                 ctx->deadline, &ctx->out_written);
+  ctx->worker_hits = host_fault_inject_sem_init_hits();
+  host_fault_inject_reset();
+  return 0u;
+}
+
+typedef struct w5_bulk_tx_worker_ctx
+{
+  os_usb_bulk bulk;
+  uint8_t     buf[192];
+  uint32_t    len;
+  uint32_t    flags;
+  os_deadline deadline;
+  bool        inject_enomem;
+  uint32_t    out_sent;
+  uint32_t    worker_hits;
+  os_result   res;
+  HANDLE      start_ev;
+} w5_bulk_tx_worker_ctx;
+
+static DWORD WINAPI w5_bulk_tx_worker(LPVOID arg)
+{
+  w5_bulk_tx_worker_ctx *ctx = (w5_bulk_tx_worker_ctx *)arg;
+
+  if (ctx->start_ev != NULL)
+    {
+      (void)WaitForSingleObject(ctx->start_ev, 3000u);
+    }
+
+  host_fault_inject_reset();
+  if (ctx->inject_enomem)
+    {
+      host_fault_inject_sem_init_err(-ENOMEM, 1u);
+    }
+
+  ctx->res = os_usb_bulk_send_packet(ctx->bulk, ctx->buf, ctx->len,
+                                     ctx->flags, ctx->deadline,
+                                     &ctx->out_sent);
+  ctx->worker_hits = host_fault_inject_sem_init_hits();
+  host_fault_inject_reset();
+  return 0u;
+}
+
+typedef struct w5_bulk_rx_worker_ctx
+{
+  os_usb_bulk bulk;
+  uint8_t     buf[128];
+  uint32_t    cap;
+  os_deadline deadline;
+  bool        inject_enomem;
+  uint32_t    out_len;
+  uint32_t    worker_hits;
+  os_result   res;
+  volatile LONG entered;
+} w5_bulk_rx_worker_ctx;
+
+static DWORD WINAPI w5_bulk_rx_worker(LPVOID arg)
+{
+  w5_bulk_rx_worker_ctx *ctx = (w5_bulk_rx_worker_ctx *)arg;
+
+  host_fault_inject_reset();
+  if (ctx->inject_enomem)
+    {
+      host_fault_inject_sem_init_err(-ENOMEM, 1u);
+    }
+
+  InterlockedExchange(&ctx->entered, 1);
+  ctx->res = os_usb_bulk_recv_packet(ctx->bulk, ctx->buf, ctx->cap,
+                                     ctx->deadline, &ctx->out_len);
+  ctx->worker_hits = host_fault_inject_sem_init_hits();
+  host_fault_inject_reset();
+  return 0u;
+}
+
+static bool w5_wait_in_armed(uint8_t ep_num, uint32_t timeout_ms)
+{
+  uint32_t waited = 0u;
+  while (waited < timeout_ms)
+    {
+      bool armed;
+      irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
+      armed = g_udc.in[ep_num].armed;
+      spin_unlock_irqrestore(&g_udc.lock, flags);
+      if (armed)
+        {
+          return true;
+        }
+      Sleep(1u);
+      waited++;
+    }
+  return false;
+}
+
+static void w5_set_auto_tx(bool enable)
+{
+  irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
+  g_udc.auto_complete_data_in = enable;
+  spin_unlock_irqrestore(&g_udc.lock, flags);
+}
+
+static DWORD WINAPI w5_ser_close_worker(LPVOID arg)
+{
+  os_usb_serial *ser = (os_usb_serial *)arg;
+  (void)os_usb_serial_close(*ser, OS_DEADLINE_MS(2000u));
+  return 0u;
+}
+
+static DWORD WINAPI w5_bulk_close_worker(LPVOID arg)
+{
+  os_usb_bulk *bulk = (os_usb_bulk *)arg;
+  (void)os_usb_bulk_close(*bulk, OS_DEADLINE_MS(2000u));
+  return 0u;
+}
+
+/* [T-W5-USBS-1] Disconnect-First family_reset drains active EP OUT, set_config
+ * (holding real usb_dev bus_ref), and stalled EP IN under TLS -ECANCELED.
+ */
+static int run_serial_disconnect_first_reset_test(void)
+{
+  os_usb_serial ser = OS_USB_SERIAL_INVALID;
+  os_usb_dev udev = OS_USB_DEV_INVALID;
+  os_usb_dev_info uinfo;
+  w5_ser_cb_ctx *cb;
+  w5_reset_fault_ctx rctx;
+  HANDLE ev_th;
+  HANDLE rst_th;
+  HANDLE rel_th;
+
+  printf("[test] [T-W5-USBS-1] usb_serial v3 disconnect-first family_reset...\n");
+
+  /* 1a. Active EP OUT RX callback holding real usb_dev bus_ref + TLS -ECANCELED */
+  TEST_CHECK(boot_usb_composite(false, 256u, false).code == OS_OK);
+  TEST_CHECK(connect_and_configure(OS_USB_SPEED_FULL));
+  TEST_CHECK(os_usb_serial_open(&k_alias_cdc, &ser).code == OS_OK);
+
+  cb = (w5_ser_cb_ctx *)calloc(1u, sizeof(*cb));
+  TEST_CHECK(cb != NULL);
+  cb->base.on_event = w5_ser_blocking_cb;
+  cb->entered_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  cb->release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(cb->entered_ev != NULL && cb->release_ev != NULL);
+  TEST_CHECK(os_usb_serial_set_listener(ser, &cb->base,
+                                        OS_USB_SERIAL_EV_RX_READY).code ==
+             OS_OK);
+  TEST_CHECK(host_wait_out_armed(&g_udc, 2u, 500u));
+
+  ev_th = CreateThread(NULL, 0, w5_fire_ser_rx_thread, NULL, 0, NULL);
+  TEST_CHECK(ev_th != NULL);
+  TEST_CHECK(WaitForSingleObject(cb->entered_ev, 2000u) == WAIT_OBJECT_0);
+
+  memset(&rctx, 0, sizeof(rctx));
+  rctx.is_bulk = false;
+  rctx.inject_ecanceled = true;
+  rst_th = CreateThread(NULL, 0, w5_reset_worker, &rctx, 0, NULL);
+  TEST_CHECK(rst_th != NULL);
+
+  rel_th = CreateThread(NULL, 0, sb_delayed_set_ev_thread, cb->release_ev, 0,
+                        NULL);
+  TEST_CHECK(rel_th != NULL);
+
+  TEST_CHECK(WaitForSingleObject(rst_th, 3000u) == WAIT_OBJECT_0);
+  TEST_CHECK(InterlockedCompareExchange(&cb->cb_done, 0, 0) == 1);
+  TEST_CHECK(rctx.worker_hits > 0u);
+  TEST_CHECK(!g_udc.started);
+  TEST_CHECK(!g_udc.in[2].open && !g_udc.out[2].open);
+  TEST_CHECK(!g_ser_inst[0].port.initialized);
+
+  CloseHandle(cb->entered_ev);
+  CloseHandle(cb->release_ev);
+  free(cb);
+
+  TEST_CHECK(WaitForSingleObject(ev_th, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(rel_th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(rst_th);
+  CloseHandle(ev_th);
+  CloseHandle(rel_th);
+
+  TEST_CHECK(os_usb_dev_open(&k_alias_usb, &udev).code == OS_OK);
+  memset(&uinfo, 0, sizeof(uinfo));
+  TEST_CHECK(os_usb_dev_get_info(udev, &uinfo).code == OS_OK);
+  TEST_CHECK(uinfo.num_functions == 1u);
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_platform_reset();
+
+  /* 1b. Active set_config(1) callback holding real usb_dev bus_ref */
+  TEST_CHECK(boot_usb_composite(false, 256u, false).code == OS_OK);
+  TEST_CHECK(os_usb_dev_open(&k_alias_usb, &udev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_connect(udev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_usb_udc_on_reset(g_udc.port, OS_USB_SPEED_FULL);
+  TEST_CHECK(os_usb_serial_open(&k_alias_cdc, &ser).code == OS_OK);
+
+  cb = (w5_ser_cb_ctx *)calloc(1u, sizeof(*cb));
+  TEST_CHECK(cb != NULL);
+  cb->base.on_event = w5_ser_blocking_cb;
+  cb->entered_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  cb->release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(cb->entered_ev != NULL && cb->release_ev != NULL);
+  TEST_CHECK(os_usb_serial_set_listener(ser, &cb->base,
+                                        OS_USB_SERIAL_EV_CONNECTED).code ==
+             OS_OK);
+
+  ev_th = CreateThread(NULL, 0, w5_fire_set_cfg1_thread, NULL, 0, NULL);
+  TEST_CHECK(ev_th != NULL);
+  TEST_CHECK(WaitForSingleObject(cb->entered_ev, 2000u) == WAIT_OBJECT_0);
+
+  memset(&rctx, 0, sizeof(rctx));
+  rctx.inject_ecanceled = true;
+  rst_th = CreateThread(NULL, 0, w5_reset_worker, &rctx, 0, NULL);
+  TEST_CHECK(rst_th != NULL);
+  rel_th = CreateThread(NULL, 0, sb_delayed_set_ev_thread, cb->release_ev, 0,
+                        NULL);
+  TEST_CHECK(rel_th != NULL);
+
+  TEST_CHECK(WaitForSingleObject(rst_th, 3000u) == WAIT_OBJECT_0);
+  TEST_CHECK(InterlockedCompareExchange(&cb->cb_done, 0, 0) == 1);
+  TEST_CHECK(rctx.worker_hits > 0u);
+  TEST_CHECK(!g_udc.started && !g_ser_inst[0].port.initialized);
+
+  CloseHandle(cb->entered_ev);
+  CloseHandle(cb->release_ev);
+  free(cb);
+  TEST_CHECK(WaitForSingleObject(ev_th, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(rel_th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(rst_th);
+  CloseHandle(ev_th);
+  CloseHandle(rel_th);
+  os_platform_reset();
+
+  /* 1c. Stalled EP IN writer interrupted by Disconnect-First family_reset */
+  {
+    w5_ser_tx_worker_ctx wctx;
+    HANDLE wth;
+
+    TEST_CHECK(boot_usb_composite(false, 256u, false).code == OS_OK);
+    TEST_CHECK(connect_and_configure(OS_USB_SPEED_FULL));
+    TEST_CHECK(os_usb_serial_open(&k_alias_cdc, &ser).code == OS_OK);
+    w5_set_auto_tx(false);
+
+    memset(&wctx, 0, sizeof(wctx));
+    wctx.ser = ser;
+    wctx.len = 32u;
+    memset(wctx.buf, 0x55, wctx.len);
+    wctx.deadline = OS_DEADLINE_MS(3000u);
+    wth = CreateThread(NULL, 0, w5_ser_tx_worker, &wctx, 0, NULL);
+    TEST_CHECK(wth != NULL);
+    TEST_CHECK(w5_wait_in_armed(2u, 1000u));
+
+    os_usb_serial_family_reset();
+    TEST_CHECK(WaitForSingleObject(wth, 3000u) == WAIT_OBJECT_0);
+    CloseHandle(wth);
+    TEST_CHECK(wctx.res.code == OS_CANCELLED ||
+               wctx.res.code == OS_DISCONNECTED);
+    TEST_CHECK(!g_udc.started && !g_udc.in[2].open);
+    TEST_CHECK(!g_ser_inst[0].port.initialized);
+    os_platform_reset();
+  }
+
+  return 0;
+}
+
+/* [T-W5-USBS-2] Concurrent TX gate (zero interleaving, zero token leak),
+ * exact timeout/cancel, worker TLS -ENOMEM (worker_hits > 0), re-probe &
+ * mask==0 teardown drain.
+ */
+static int run_serial_tx_gate_and_fault_tests(void)
+{
+  os_usb_serial ser = OS_USB_SERIAL_INVALID;
+  os_usb_serial_state st;
+  w5_ser_tx_worker_ctx writers[4];
+  HANDLE ths[4];
+  HANDLE start_ev;
+  uint32_t seen_mask = 0u;
+  uint32_t i;
+  uint32_t j;
+  uint32_t sent = 0u;
+  uint8_t probe_msg[16];
+
+  printf("[test] [T-W5-USBS-2] usb_serial concurrent TX gate + TLS faults...\n");
+  TEST_CHECK(boot_usb_composite(false, 256u, false).code == OS_OK);
+  TEST_CHECK(connect_and_configure(OS_USB_SPEED_FULL));
+  TEST_CHECK(os_usb_serial_open(&k_alias_cdc, &ser).code == OS_OK);
+
+  /* 1. 4 concurrent writers x 192B (3 * 64B MPS) -> zero interleaving */
+  reset_tx_capture(&g_udc, 2u);
+  start_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(start_ev != NULL);
+
+  for (i = 0u; i < 4u; i++)
+    {
+      memset(&writers[i], 0, sizeof(writers[i]));
+      writers[i].ser = ser;
+      writers[i].len = 192u;
+      memset(writers[i].buf, (int)(0x41u + i), 192u);
+      writers[i].deadline = OS_DEADLINE_MS(3000u);
+      writers[i].start_ev = start_ev;
+      ths[i] = CreateThread(NULL, 0, w5_ser_tx_worker, &writers[i], 0, NULL);
+      TEST_CHECK(ths[i] != NULL);
+    }
+
+  Sleep(5u);
+  SetEvent(start_ev);
+  for (i = 0u; i < 4u; i++)
+    {
+      TEST_CHECK(WaitForSingleObject(ths[i], 4000u) == WAIT_OBJECT_0);
+      CloseHandle(ths[i]);
+      TEST_CHECK(writers[i].res.code == OS_OK &&
+                 writers[i].out_written == 192u);
+    }
+  CloseHandle(start_ev);
+
+  TEST_CHECK(g_udc.in[2].capture_len == 768u);
+  TEST_CHECK(g_udc.in[2].zlp_count == 4u);
+  for (i = 0u; i < 4u; i++)
+    {
+      uint8_t tag = g_udc.in[2].capture[i * 192u];
+      TEST_CHECK(tag >= 0x41u && tag <= 0x44u);
+      seen_mask |= (1u << (tag - 0x41u));
+      for (j = 0u; j < 192u; j++)
+        {
+          TEST_CHECK(g_udc.in[2].capture[i * 192u + j] == tag);
+        }
+    }
+  TEST_CHECK(seen_mask == 0x0Fu);
+  TEST_CHECK(os_usb_serial_get_state(ser, &st).code == OS_OK &&
+             st.tx_bytes == 768u);
+
+  /* 2. Zero token accumulation: stalled write times out cleanly */
+  w5_set_auto_tx(false);
+  memset(probe_msg, 0x7Eu, sizeof(probe_msg));
+  TEST_CHECK(os_usb_serial_write(ser, probe_msg, sizeof(probe_msg),
+                                 OS_DEADLINE_MS(30u), &sent).code ==
+             OS_TIMEOUT);
+  TEST_CHECK(sent == 0u && !g_udc.in[2].armed);
+
+  /* 3. Worker TLS -ENOMEM on tx_gate (Writer 2 queued behind Writer 1) */
+  {
+    w5_ser_tx_worker_ctx w1;
+    w5_ser_tx_worker_ctx w2;
+    HANDLE th1;
+    HANDLE th2;
+
+    memset(&w1, 0, sizeof(w1));
+    w1.ser = ser;
+    w1.len = 24u;
+    memset(w1.buf, 0x11, w1.len);
+    w1.deadline = OS_DEADLINE_MS(3000u);
+    th1 = CreateThread(NULL, 0, w5_ser_tx_worker, &w1, 0, NULL);
+    TEST_CHECK(th1 != NULL);
+    TEST_CHECK(w5_wait_in_armed(2u, 1000u));
+
+    memset(&w2, 0, sizeof(w2));
+    w2.ser = ser;
+    w2.len = 24u;
+    memset(w2.buf, 0x22, w2.len);
+    w2.deadline = OS_DEADLINE_MS(500u);
+    w2.inject_enomem = true;
+    th2 = CreateThread(NULL, 0, w5_ser_tx_worker, &w2, 0, NULL);
+    TEST_CHECK(th2 != NULL);
+    TEST_CHECK(WaitForSingleObject(th2, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th2);
+    TEST_CHECK(w2.res.code == OS_NO_MEMORY && w2.worker_hits > 0u);
+
+    TEST_CHECK(os_usb_serial_abort(ser).code == OS_OK);
+    TEST_CHECK(WaitForSingleObject(th1, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th1);
+    TEST_CHECK(w1.res.code == OS_CANCELLED);
+    TEST_CHECK(!g_udc.in[2].armed);
+  }
+
+  /* 4. Worker TLS -ENOMEM on usb_stream_tx_wait (tx_ep_wq) aborts EP IN */
+  {
+    w5_ser_tx_worker_ctx w3;
+    HANDLE th3;
+
+    memset(&w3, 0, sizeof(w3));
+    w3.ser = ser;
+    w3.len = 20u;
+    memset(w3.buf, 0x33, w3.len);
+    w3.deadline = OS_DEADLINE_MS(500u);
+    w3.inject_enomem = true;
+    th3 = CreateThread(NULL, 0, w5_ser_tx_worker, &w3, 0, NULL);
+    TEST_CHECK(th3 != NULL);
+    TEST_CHECK(WaitForSingleObject(th3, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th3);
+    TEST_CHECK(w3.res.code == OS_NO_MEMORY && w3.worker_hits > 0u);
+    TEST_CHECK(!g_udc.in[2].armed);
+  }
+
+  /* 5. Re-probe rejection (OS_BUSY while open) + mask==0 drain during close */
+  TEST_CHECK(os_usb_serial_driver.probe(&g_devs[1], NULL).code == OS_BUSY);
+  {
+    w5_ser_cb_ctx *cb = (w5_ser_cb_ctx *)calloc(1u, sizeof(*cb));
+    os_usb_serial_listener dummy_cb;
+    HANDLE ev_th;
+    HANDLE cl_th;
+    HANDLE rel_th;
+    os_result lres;
+
+    TEST_CHECK(cb != NULL);
+    memset(&dummy_cb, 0, sizeof(dummy_cb));
+    dummy_cb.on_event = w5_ser_blocking_cb;
+    cb->base.on_event = w5_ser_blocking_cb;
+    cb->entered_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    cb->release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    TEST_CHECK(cb->entered_ev != NULL && cb->release_ev != NULL);
+    TEST_CHECK(os_usb_serial_set_listener(ser, &cb->base,
+                                          OS_USB_SERIAL_EV_RX_READY).code ==
+               OS_OK);
+    TEST_CHECK(host_wait_out_armed(&g_udc, 2u, 500u));
+
+    ev_th = CreateThread(NULL, 0, w5_fire_ser_rx_thread, NULL, 0, NULL);
+    TEST_CHECK(ev_th != NULL);
+    TEST_CHECK(WaitForSingleObject(cb->entered_ev, 2000u) == WAIT_OBJECT_0);
+
+    cl_th = CreateThread(NULL, 0, w5_ser_close_worker, &ser, 0, NULL);
+    TEST_CHECK(cl_th != NULL);
+    Sleep(5u);
+
+    rel_th = CreateThread(NULL, 0, sb_delayed_set_ev_thread, cb->release_ev, 0,
+                          NULL);
+    TEST_CHECK(rel_th != NULL);
+
+    lres = os_usb_serial_set_listener(ser, &dummy_cb, 0u);
+    TEST_CHECK(lres.code == OS_CANCELLED);
+    TEST_CHECK(InterlockedCompareExchange(&cb->cb_done, 0, 0) == 1);
+
+    CloseHandle(cb->entered_ev);
+    CloseHandle(cb->release_ev);
+    free(cb);
+    TEST_CHECK(WaitForSingleObject(cl_th, 2000u) == WAIT_OBJECT_0);
+    TEST_CHECK(WaitForSingleObject(ev_th, 2000u) == WAIT_OBJECT_0);
+    TEST_CHECK(WaitForSingleObject(rel_th, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(cl_th);
+    CloseHandle(ev_th);
+    CloseHandle(rel_th);
+  }
+
+  /* 6. Idle re-probe rejection (OS_ALREADY_EXISTS after close) */
+  TEST_CHECK(os_usb_serial_driver.probe(&g_devs[1], NULL).code ==
+             OS_ALREADY_EXISTS);
+
+  os_platform_reset();
+  return 0;
+}
+
+/* [T-W5-USBB-1] Disconnect-First family_reset drains active EP OUT callback
+ * (holding real usb_dev bus_ref) under TLS -ECANCELED, and interrupts EP IN.
+ */
+static int run_bulk_disconnect_first_reset_test(void)
+{
+  os_usb_bulk bulk = OS_USB_BULK_INVALID;
+  os_usb_dev udev = OS_USB_DEV_INVALID;
+  os_usb_dev_info uinfo;
+  w5_bulk_cb_ctx *cb;
+  w5_reset_fault_ctx rctx;
+  HANDLE ev_th;
+  HANDLE rst_th;
+  HANDLE rel_th;
+
+  printf("[test] [T-W5-USBB-1] usb_bulk v3 disconnect-first family_reset...\n");
+
+  TEST_CHECK(boot_usb_composite(false, 256u, false).code == OS_OK);
+  TEST_CHECK(connect_and_configure(OS_USB_SPEED_FULL));
+  TEST_CHECK(os_usb_bulk_open(&k_alias_bulk, &bulk).code == OS_OK);
+
+  cb = (w5_bulk_cb_ctx *)calloc(1u, sizeof(*cb));
+  TEST_CHECK(cb != NULL);
+  cb->base.on_event = w5_bulk_blocking_cb;
+  cb->entered_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  cb->release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(cb->entered_ev != NULL && cb->release_ev != NULL);
+  TEST_CHECK(os_usb_bulk_set_listener(bulk, &cb->base,
+                                      OS_USB_BULK_EV_RX_READY).code == OS_OK);
+  TEST_CHECK(host_wait_out_armed(&g_udc, 3u, 500u));
+
+  ev_th = CreateThread(NULL, 0, fire_bulk_rx_thread, NULL, 0, NULL);
+  TEST_CHECK(ev_th != NULL);
+  TEST_CHECK(WaitForSingleObject(cb->entered_ev, 2000u) == WAIT_OBJECT_0);
+
+  memset(&rctx, 0, sizeof(rctx));
+  rctx.is_bulk = true;
+  rctx.inject_ecanceled = true;
+  rst_th = CreateThread(NULL, 0, w5_reset_worker, &rctx, 0, NULL);
+  TEST_CHECK(rst_th != NULL);
+  rel_th = CreateThread(NULL, 0, sb_delayed_set_ev_thread, cb->release_ev, 0,
+                        NULL);
+  TEST_CHECK(rel_th != NULL);
+
+  TEST_CHECK(WaitForSingleObject(rst_th, 3000u) == WAIT_OBJECT_0);
+  TEST_CHECK(InterlockedCompareExchange(&cb->cb_done, 0, 0) == 1);
+  TEST_CHECK(rctx.worker_hits > 0u);
+  TEST_CHECK(!g_udc.started);
+  TEST_CHECK(!g_udc.in[3].open && !g_udc.out[3].open);
+  TEST_CHECK(!g_bulk_inst[0].port.initialized);
+
+  CloseHandle(cb->entered_ev);
+  CloseHandle(cb->release_ev);
+  free(cb);
+  TEST_CHECK(WaitForSingleObject(ev_th, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(rel_th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(rst_th);
+  CloseHandle(ev_th);
+  CloseHandle(rel_th);
+
+  TEST_CHECK(os_usb_dev_open(&k_alias_usb, &udev).code == OS_OK);
+  memset(&uinfo, 0, sizeof(uinfo));
+  TEST_CHECK(os_usb_dev_get_info(udev, &uinfo).code == OS_OK);
+  TEST_CHECK(uinfo.num_functions == 1u);
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_platform_reset();
+
+  /* Stalled EP IN writer interrupted by Disconnect-First family_reset */
+  {
+    w5_bulk_tx_worker_ctx wctx;
+    HANDLE wth;
+
+    TEST_CHECK(boot_usb_composite(false, 256u, false).code == OS_OK);
+    TEST_CHECK(connect_and_configure(OS_USB_SPEED_FULL));
+    TEST_CHECK(os_usb_bulk_open(&k_alias_bulk, &bulk).code == OS_OK);
+    w5_set_auto_tx(false);
+
+    memset(&wctx, 0, sizeof(wctx));
+    wctx.bulk = bulk;
+    wctx.len = 32u;
+    memset(wctx.buf, 0x66, wctx.len);
+    wctx.flags = OS_USB_BULK_TX_NONE;
+    wctx.deadline = OS_DEADLINE_MS(3000u);
+    wth = CreateThread(NULL, 0, w5_bulk_tx_worker, &wctx, 0, NULL);
+    TEST_CHECK(wth != NULL);
+    TEST_CHECK(w5_wait_in_armed(3u, 1000u));
+
+    os_usb_bulk_family_reset();
+    TEST_CHECK(WaitForSingleObject(wth, 3000u) == WAIT_OBJECT_0);
+    CloseHandle(wth);
+    TEST_CHECK(wctx.res.code == OS_CANCELLED ||
+               wctx.res.code == OS_DISCONNECTED);
+    TEST_CHECK(!g_udc.started && !g_udc.in[3].open);
+    TEST_CHECK(!g_bulk_inst[0].port.initialized);
+    os_platform_reset();
+  }
+
+  return 0;
+}
+
+/* [T-W5-USBB-2] Multi-thread TX/RX contention without token leak, transfer
+ * boundary overflow-drain edges, worker TLS -ENOMEM (worker_hits > 0), and
+ * re-probe / mask==0 drain regressions.
+ */
+static int run_bulk_contention_overflow_and_fault_tests(void)
+{
+  os_usb_bulk bulk = OS_USB_BULK_INVALID;
+  w5_bulk_tx_worker_ctx writers[4];
+  HANDLE ths[4];
+  HANDLE start_ev;
+  uint32_t seen_mask = 0u;
+  uint32_t i;
+  uint32_t j;
+  uint8_t pkt[64];
+  uint8_t rx[128];
+  uint32_t out_len = 0u;
+  uint32_t out_sent = 0u;
+
+  printf("[test] [T-W5-USBB-2] usb_bulk TX/RX contention + overflow + faults...\n");
+  TEST_CHECK(boot_usb_composite(false, 256u, false).code == OS_OK);
+  TEST_CHECK(connect_and_configure(OS_USB_SPEED_FULL));
+  TEST_CHECK(os_usb_bulk_open(&k_alias_bulk, &bulk).code == OS_OK);
+
+  /* 1. 4 concurrent TX writers x 192B (AUTO_ZLP) -> zero interleaving */
+  reset_tx_capture(&g_udc, 3u);
+  start_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(start_ev != NULL);
+  for (i = 0u; i < 4u; i++)
+    {
+      memset(&writers[i], 0, sizeof(writers[i]));
+      writers[i].bulk = bulk;
+      writers[i].len = 192u;
+      memset(writers[i].buf, (int)(0x51u + i), 192u);
+      writers[i].flags = OS_USB_BULK_TX_AUTO_ZLP;
+      writers[i].deadline = OS_DEADLINE_MS(3000u);
+      writers[i].start_ev = start_ev;
+      ths[i] = CreateThread(NULL, 0, w5_bulk_tx_worker, &writers[i], 0, NULL);
+      TEST_CHECK(ths[i] != NULL);
+    }
+  Sleep(5u);
+  SetEvent(start_ev);
+  for (i = 0u; i < 4u; i++)
+    {
+      TEST_CHECK(WaitForSingleObject(ths[i], 4000u) == WAIT_OBJECT_0);
+      CloseHandle(ths[i]);
+      TEST_CHECK(writers[i].res.code == OS_OK && writers[i].out_sent == 192u);
+    }
+  CloseHandle(start_ev);
+
+  TEST_CHECK(g_udc.in[3].capture_len == 768u);
+  TEST_CHECK(g_udc.in[3].zlp_count == 4u);
+  for (i = 0u; i < 4u; i++)
+    {
+      uint8_t tag = g_udc.in[3].capture[i * 192u];
+      TEST_CHECK(tag >= 0x51u && tag <= 0x54u);
+      seen_mask |= (1u << (tag - 0x51u));
+      for (j = 0u; j < 192u; j++)
+        {
+          TEST_CHECK(g_udc.in[3].capture[i * 192u + j] == tag);
+        }
+    }
+  TEST_CHECK(seen_mask == 0x0Fu);
+
+  /* 2. 2 concurrent RX readers serialized by rx_gate */
+  {
+    w5_bulk_rx_worker_ctx r1;
+    w5_bulk_rx_worker_ctx r2;
+    HANDLE rh1;
+    HANDLE rh2;
+    const uint8_t m1[5] = { 0xA1, 0xA2, 0xA3, 0xA4, 0xA5 };
+    const uint8_t m2[7] = { 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7 };
+
+    memset(&r1, 0, sizeof(r1));
+    memset(&r2, 0, sizeof(r2));
+    r1.bulk = bulk;
+    r1.cap = sizeof(r1.buf);
+    r1.deadline = OS_DEADLINE_MS(3000u);
+    r2.bulk = bulk;
+    r2.cap = sizeof(r2.buf);
+    r2.deadline = OS_DEADLINE_MS(3000u);
+
+    rh1 = CreateThread(NULL, 0, w5_bulk_rx_worker, &r1, 0, NULL);
+    rh2 = CreateThread(NULL, 0, w5_bulk_rx_worker, &r2, 0, NULL);
+    TEST_CHECK(rh1 != NULL && rh2 != NULL);
+    while (InterlockedCompareExchange(&r1.entered, 0, 0) == 0 ||
+           InterlockedCompareExchange(&r2.entered, 0, 0) == 0)
+      {
+        Sleep(1u);
+      }
+    Sleep(5u);
+
+    TEST_CHECK(host_wait_out_armed(&g_udc, 3u, 500u));
+    TEST_CHECK(host_inject_out_packet(&g_udc, 3u, m1, sizeof(m1)));
+    TEST_CHECK(host_wait_out_armed(&g_udc, 3u, 500u));
+    TEST_CHECK(host_inject_out_packet(&g_udc, 3u, m2, sizeof(m2)));
+
+    TEST_CHECK(WaitForSingleObject(rh1, 3000u) == WAIT_OBJECT_0);
+    TEST_CHECK(WaitForSingleObject(rh2, 3000u) == WAIT_OBJECT_0);
+    CloseHandle(rh1);
+    CloseHandle(rh2);
+    TEST_CHECK(r1.res.code == OS_OK && r2.res.code == OS_OK);
+    TEST_CHECK((r1.out_len == 5u && memcmp(r1.buf, m1, 5u) == 0 &&
+                r2.out_len == 7u && memcmp(r2.buf, m2, 7u) == 0) ||
+               (r1.out_len == 7u && memcmp(r1.buf, m2, 7u) == 0 &&
+                r2.out_len == 5u && memcmp(r2.buf, m1, 5u) == 0));
+  }
+
+  /* 3. Zero wakeup token leak on TX and RX */
+  w5_set_auto_tx(false);
+  memset(pkt, 0x9Au, 16u);
+  TEST_CHECK(os_usb_bulk_send_packet(bulk, pkt, 16u, OS_USB_BULK_TX_NONE,
+                                     OS_DEADLINE_MS(30u), &out_sent).code ==
+             OS_TIMEOUT);
+  TEST_CHECK(out_sent == 0u && !g_udc.in[3].armed);
+  TEST_CHECK(os_usb_bulk_recv_packet(bulk, rx, sizeof(rx),
+                                     OS_DEADLINE_MS(30u), &out_len).code ==
+             OS_TIMEOUT);
+
+  /* 4. Transfer-boundary overflow-drain edge cases (FS 64B MPS) */
+  /* 4a. cap == 0 receiving ZLP -> OS_OK, out_len == 0 */
+  TEST_CHECK(host_wait_out_armed(&g_udc, 3u, 500u));
+  TEST_CHECK(host_inject_out_packet(&g_udc, 3u, NULL, 0u));
+  TEST_CHECK(os_usb_bulk_recv_packet(bulk, NULL, 0u,
+                                     OS_DEADLINE_MS(500u), &out_len).code ==
+             OS_OK);
+  TEST_CHECK(out_len == 0u);
+
+  /* 4b. cap == 0 receiving short non-ZLP (5B) -> OS_NO_MEMORY */
+  TEST_CHECK(host_wait_out_armed(&g_udc, 3u, 500u));
+  TEST_CHECK(host_inject_out_packet(&g_udc, 3u, pkt, 5u));
+  TEST_CHECK(os_usb_bulk_recv_packet(bulk, NULL, 0u,
+                                     OS_DEADLINE_MS(500u), &out_len).code ==
+             OS_NO_MEMORY);
+
+  /* 4c. cap == 0 receiving full MPS (64B) + short tail (7B) -> drains tail */
+  {
+    w5_bulk_rx_worker_ctx r0;
+    HANDLE rh0;
+
+    memset(&r0, 0, sizeof(r0));
+    r0.bulk = bulk;
+    r0.cap = 0u;
+    r0.deadline = OS_DEADLINE_MS(3000u);
+    rh0 = CreateThread(NULL, 0, w5_bulk_rx_worker, &r0, 0, NULL);
+    TEST_CHECK(rh0 != NULL);
+    while (InterlockedCompareExchange(&r0.entered, 0, 0) == 0)
+      {
+        Sleep(1u);
+      }
+
+    memset(pkt, 0xD1, 64u);
+    TEST_CHECK(host_wait_out_armed(&g_udc, 3u, 500u));
+    TEST_CHECK(host_inject_out_packet(&g_udc, 3u, pkt, 64u));
+    memset(pkt, 0xD2, 7u);
+    TEST_CHECK(host_wait_out_armed(&g_udc, 3u, 500u));
+    TEST_CHECK(host_inject_out_packet(&g_udc, 3u, pkt, 7u));
+
+    TEST_CHECK(WaitForSingleObject(rh0, 3000u) == WAIT_OBJECT_0);
+    CloseHandle(rh0);
+    TEST_CHECK(r0.res.code == OS_NO_MEMORY);
+
+    /* Next message arrives in exact frame sync */
+    for (i = 0u; i < 11u; i++)
+      {
+        pkt[i] = (uint8_t)(0x30u + i);
+      }
+    TEST_CHECK(host_wait_out_armed(&g_udc, 3u, 500u));
+    TEST_CHECK(host_inject_out_packet(&g_udc, 3u, pkt, 11u));
+    TEST_CHECK(os_usb_bulk_recv_packet(bulk, rx, sizeof(rx),
+                                       OS_DEADLINE_MS(500u), &out_len).code ==
+               OS_OK);
+    TEST_CHECK(out_len == 11u && memcmp(rx, pkt, 11u) == 0);
+  }
+
+  /* 4d. cap == mps exact match -> OS_OK, out_len == 64 */
+  memset(pkt, 0x6Cu, 64u);
+  TEST_CHECK(host_wait_out_armed(&g_udc, 3u, 500u));
+  TEST_CHECK(host_inject_out_packet(&g_udc, 3u, pkt, 64u));
+  TEST_CHECK(os_usb_bulk_recv_packet(bulk, rx, 64u,
+                                     OS_DEADLINE_MS(500u), &out_len).code ==
+             OS_OK);
+  TEST_CHECK(out_len == 64u && memcmp(rx, pkt, 64u) == 0);
+
+  /* 5. Worker TLS -ENOMEM on tx_gate, tx_ep_wq, rx_gate, rx_ep_wq */
+  {
+    w5_bulk_tx_worker_ctx w1;
+    w5_bulk_tx_worker_ctx w2;
+    w5_bulk_tx_worker_ctx w3;
+    w5_bulk_rx_worker_ctx r1;
+    w5_bulk_rx_worker_ctx r2;
+    w5_bulk_rx_worker_ctx r3;
+    HANDLE t1;
+    HANDLE t2;
+    HANDLE t3;
+
+    memset(&w1, 0, sizeof(w1));
+    w1.bulk = bulk;
+    w1.len = 24u;
+    w1.flags = OS_USB_BULK_TX_NONE;
+    w1.deadline = OS_DEADLINE_MS(3000u);
+    t1 = CreateThread(NULL, 0, w5_bulk_tx_worker, &w1, 0, NULL);
+    TEST_CHECK(t1 != NULL);
+    TEST_CHECK(w5_wait_in_armed(3u, 1000u));
+
+    memset(&w2, 0, sizeof(w2));
+    w2.bulk = bulk;
+    w2.len = 24u;
+    w2.deadline = OS_DEADLINE_MS(500u);
+    w2.inject_enomem = true;
+    t2 = CreateThread(NULL, 0, w5_bulk_tx_worker, &w2, 0, NULL);
+    TEST_CHECK(t2 != NULL);
+    TEST_CHECK(WaitForSingleObject(t2, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(t2);
+    TEST_CHECK(w2.res.code == OS_NO_MEMORY && w2.worker_hits > 0u);
+
+    TEST_CHECK(os_usb_bulk_abort(bulk).code == OS_OK);
+    TEST_CHECK(WaitForSingleObject(t1, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(t1);
+    TEST_CHECK(w1.res.code == OS_CANCELLED);
+
+    memset(&w3, 0, sizeof(w3));
+    w3.bulk = bulk;
+    w3.len = 20u;
+    w3.deadline = OS_DEADLINE_MS(500u);
+    w3.inject_enomem = true;
+    t3 = CreateThread(NULL, 0, w5_bulk_tx_worker, &w3, 0, NULL);
+    TEST_CHECK(t3 != NULL);
+    TEST_CHECK(WaitForSingleObject(t3, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(t3);
+    TEST_CHECK(w3.res.code == OS_NO_MEMORY && w3.worker_hits > 0u);
+    TEST_CHECK(!g_udc.in[3].armed);
+
+    memset(&r1, 0, sizeof(r1));
+    r1.bulk = bulk;
+    r1.cap = sizeof(r1.buf);
+    r1.deadline = OS_DEADLINE_MS(3000u);
+    t1 = CreateThread(NULL, 0, w5_bulk_rx_worker, &r1, 0, NULL);
+    TEST_CHECK(t1 != NULL);
+    while (InterlockedCompareExchange(&r1.entered, 0, 0) == 0)
+      {
+        Sleep(1u);
+      }
+    Sleep(10u);
+
+    memset(&r2, 0, sizeof(r2));
+    r2.bulk = bulk;
+    r2.cap = sizeof(r2.buf);
+    r2.deadline = OS_DEADLINE_MS(500u);
+    r2.inject_enomem = true;
+    t2 = CreateThread(NULL, 0, w5_bulk_rx_worker, &r2, 0, NULL);
+    TEST_CHECK(t2 != NULL);
+    TEST_CHECK(WaitForSingleObject(t2, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(t2);
+    TEST_CHECK(r2.res.code == OS_NO_MEMORY && r2.worker_hits > 0u);
+
+    TEST_CHECK(os_usb_bulk_abort(bulk).code == OS_OK);
+    TEST_CHECK(WaitForSingleObject(t1, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(t1);
+    TEST_CHECK(r1.res.code == OS_CANCELLED);
+
+    memset(&r3, 0, sizeof(r3));
+    r3.bulk = bulk;
+    r3.cap = sizeof(r3.buf);
+    r3.deadline = OS_DEADLINE_MS(500u);
+    r3.inject_enomem = true;
+    t3 = CreateThread(NULL, 0, w5_bulk_rx_worker, &r3, 0, NULL);
+    TEST_CHECK(t3 != NULL);
+    TEST_CHECK(WaitForSingleObject(t3, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(t3);
+    TEST_CHECK(r3.res.code == OS_NO_MEMORY && r3.worker_hits > 0u);
+  }
+
+  /* 6. Re-probe rejection + mask==0 drain during close */
+  TEST_CHECK(os_usb_bulk_driver.probe(&g_devs[2], NULL).code == OS_BUSY);
+  {
+    w5_bulk_cb_ctx *cb = (w5_bulk_cb_ctx *)calloc(1u, sizeof(*cb));
+    os_usb_bulk_listener dummy_cb;
+    HANDLE ev_th;
+    HANDLE cl_th;
+    HANDLE rel_th;
+    os_result lres;
+
+    TEST_CHECK(cb != NULL);
+    memset(&dummy_cb, 0, sizeof(dummy_cb));
+    dummy_cb.on_event = w5_bulk_blocking_cb;
+    cb->base.on_event = w5_bulk_blocking_cb;
+    cb->entered_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    cb->release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    TEST_CHECK(cb->entered_ev != NULL && cb->release_ev != NULL);
+    TEST_CHECK(os_usb_bulk_set_listener(bulk, &cb->base,
+                                        OS_USB_BULK_EV_RX_READY).code == OS_OK);
+    TEST_CHECK(host_wait_out_armed(&g_udc, 3u, 500u));
+
+    ev_th = CreateThread(NULL, 0, fire_bulk_rx_thread, NULL, 0, NULL);
+    TEST_CHECK(ev_th != NULL);
+    TEST_CHECK(WaitForSingleObject(cb->entered_ev, 2000u) == WAIT_OBJECT_0);
+
+    cl_th = CreateThread(NULL, 0, w5_bulk_close_worker, &bulk, 0, NULL);
+    TEST_CHECK(cl_th != NULL);
+    Sleep(5u);
+    rel_th = CreateThread(NULL, 0, sb_delayed_set_ev_thread, cb->release_ev, 0,
+                          NULL);
+    TEST_CHECK(rel_th != NULL);
+
+    lres = os_usb_bulk_set_listener(bulk, &dummy_cb, 0u);
+    TEST_CHECK(lres.code == OS_CANCELLED);
+    TEST_CHECK(InterlockedCompareExchange(&cb->cb_done, 0, 0) == 1);
+
+    CloseHandle(cb->entered_ev);
+    CloseHandle(cb->release_ev);
+    free(cb);
+    TEST_CHECK(WaitForSingleObject(cl_th, 2000u) == WAIT_OBJECT_0);
+    TEST_CHECK(WaitForSingleObject(ev_th, 2000u) == WAIT_OBJECT_0);
+    TEST_CHECK(WaitForSingleObject(rel_th, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(cl_th);
+    CloseHandle(ev_th);
+    CloseHandle(rel_th);
+  }
+
+  TEST_CHECK(os_usb_bulk_driver.probe(&g_devs[2], NULL).code ==
+             OS_ALREADY_EXISTS);
+
+  os_platform_reset();
+  return 0;
+}
+
+static int test_b4_stream_send_buf_rejects_zero_chunk(void)
+{
+  usb_stream_tx_ctx ctx;
+  uint8_t src[64];
+  uint8_t tx_buf[16];
+  uint32_t sent = 99u;
+  os_result res;
+
+  memset(&ctx, 0, sizeof(ctx));
+  memset(src, 0xA5, sizeof(src));
+  memset(tx_buf, 0x5A, sizeof(tx_buf));
+
+  /* [USBC-P3-1] active_mps == 0 and tx_buf_bytes < active_mps (chunk_max == 0)
+   * must return OS_INVALID_ARGUMENT without overflowing tx_buf.
+   */
+  res = usb_stream_send_buf(&ctx, tx_buf, sizeof(tx_buf), 0u,
+                            src, 8u, false, false,
+                            OS_DEADLINE_IMMEDIATE, &sent);
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT && sent == 0u);
+  TEST_CHECK(tx_buf[0] == 0x5Au);
+
+  sent = 99u;
+  res = usb_stream_send_buf(&ctx, tx_buf, sizeof(tx_buf), 64u,
+                            src, 32u, false, false,
+                            OS_DEADLINE_IMMEDIATE, &sent);
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT && sent == 0u);
+  TEST_CHECK(tx_buf[0] == 0x5Au);
+  return 0;
+}
+
+typedef struct r2_sb_probe_ctx
+{
+  const os_driver      *drv;
+  const os_device_desc *dev;
+  volatile LONG        *ready;
+  volatile LONG        *go;
+  os_result             res;
+} r2_sb_probe_ctx;
+
+static DWORD WINAPI r2_sb_probe_worker(LPVOID arg)
+{
+  r2_sb_probe_ctx *ctx = (r2_sb_probe_ctx *)arg;
+
+  InterlockedIncrement(ctx->ready);
+  while (InterlockedCompareExchange(ctx->go, 0, 0) == 0)
+    {
+      SwitchToThread();
+    }
+  ctx->res = ctx->drv->probe(ctx->dev, NULL);
+  return 0u;
+}
+
+static int run_r2_probe_race_for_class(const os_driver *drv,
+                                       const os_device_desc *dev,
+                                       bool is_serial)
+{
+  uint32_t round;
+
+  for (round = 0u; round < 16u; round++)
+    {
+      r2_sb_probe_ctx w[2];
+      HANDLE th[2];
+      volatile LONG ready = 0;
+      volatile LONG go = 0;
+      uint32_t ok_cnt = 0u;
+      uint32_t rej_cnt = 0u;
+      uint32_t t;
+
+      for (t = 0u; t < 2u; t++)
+        {
+          memset(&w[t], 0, sizeof(w[t]));
+          w[t].drv = drv;
+          w[t].dev = dev;
+          w[t].ready = &ready;
+          w[t].go = &go;
+          th[t] = CreateThread(NULL, 0, r2_sb_probe_worker, &w[t], 0, NULL);
+          TEST_CHECK(th[t] != NULL);
+        }
+      while (InterlockedCompareExchange(&ready, 0, 0) < 2)
+        {
+          SwitchToThread();
+        }
+      InterlockedExchange(&go, 1);
+      for (t = 0u; t < 2u; t++)
+        {
+          TEST_CHECK(WaitForSingleObject(th[t], 5000u) == WAIT_OBJECT_0);
+          CloseHandle(th[t]);
+          if (w[t].res.code == OS_OK)
+            {
+              ok_cnt++;
+            }
+          else if (w[t].res.code == OS_BUSY ||
+                   w[t].res.code == OS_ALREADY_EXISTS)
+            {
+              rej_cnt++;
+            }
+        }
+      TEST_CHECK(ok_cnt == 1u && rej_cnt == 1u);
+
+      if (is_serial)
+        {
+          os_usb_serial sh = OS_USB_SERIAL_INVALID;
+          TEST_CHECK(os_usb_serial_open_device(dev, &sh).code == OS_OK);
+          TEST_CHECK(os_usb_serial_close(sh, OS_DEADLINE_MS(200u)).code ==
+                     OS_OK);
+          /* Deliberately omit memset(g_ser_inst, ...) to test lock_ready reuse */
+          os_usb_serial_family_reset();
+        }
+      else
+        {
+          os_usb_bulk bh = OS_USB_BULK_INVALID;
+          TEST_CHECK(os_usb_bulk_open_device(dev, &bh).code == OS_OK);
+          TEST_CHECK(os_usb_bulk_close(bh, OS_DEADLINE_MS(200u)).code == OS_OK);
+          /* Deliberately omit memset(g_bulk_inst, ...) to test lock_ready reuse */
+          os_usb_bulk_family_reset();
+        }
+    }
+
+  return 0;
+}
+
+static int test_r2_usb_serial_bulk_probe_race_and_lock_reuse(void)
+{
+  /* [USBC-R2-P3-1] Cold round 0 + 15 post-reset re-probe rounds WITHOUT memset */
+  TEST_CHECK(boot_usb_composite(false, 256u, false).code == OS_OK);
+  os_usb_serial_family_reset();
+  os_usb_bulk_family_reset();
+  memset(g_ser_inst, 0, sizeof(g_ser_inst));
+  memset(g_bulk_inst, 0, sizeof(g_bulk_inst));
+
+  if (run_r2_probe_race_for_class(&os_usb_serial_driver, &g_devs[1],
+                                  true) != 0)
+    {
+      return 1;
+    }
+  if (run_r2_probe_race_for_class(&os_usb_bulk_driver, &g_devs[2],
+                                  false) != 0)
+    {
+      return 1;
+    }
+
+  os_platform_reset();
+  return 0;
+}
+
 int main(void)
 {
   if (run_serial_suite(false) != 0)
@@ -1865,7 +3003,31 @@ int main(void)
     {
       return 1;
     }
+  if (run_serial_disconnect_first_reset_test() != 0)
+    {
+      return 1;
+    }
+  if (run_serial_tx_gate_and_fault_tests() != 0)
+    {
+      return 1;
+    }
+  if (run_bulk_disconnect_first_reset_test() != 0)
+    {
+      return 1;
+    }
+  if (run_bulk_contention_overflow_and_fault_tests() != 0)
+    {
+      return 1;
+    }
+  if (test_b4_stream_send_buf_rejects_zero_chunk() != 0)
+    {
+      return 1;
+    }
+  if (test_r2_usb_serial_bulk_probe_race_and_lock_reuse() != 0)
+    {
+      return 1;
+    }
 
-  printf("PASS: test_usb_serial_bulk (FS 64B + HS 512B + reverse reset)\n");
+  printf("PASS: test_usb_serial_bulk (FS 64B + HS 512B + reverse reset + Wave 5B + B4 + R2)\n");
   return 0;
 }

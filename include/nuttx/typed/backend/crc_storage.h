@@ -10,7 +10,6 @@
 #endif
 
 #include <nuttx/typed/backend/crc.h>
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -26,27 +25,18 @@ _Static_assert((CONFIG_OS_CRC_SLICE_BYTES >= 64u) &&
 extern "C" {
 #endif
 
-struct os_crc_session;
-
 struct os_crc_dev
 {
-  const os_device_desc   *dev;
-  os_crc_backend         *hw;
-  struct os_crc_session  *sessions_head;
-  os_crc_family_config_t  config;
-  os_crc_info             info;
+  os_crc_backend *hw;
+  os_crc_info     info;
 
-  /* Cumulative runtime telemetry (guarded by priv->lock) */
-  uint64_t                total_bytes;
-  uint64_t                op_count;
-  uint64_t                slice_count;
-  uint32_t                error_count;
-  uint32_t                cancel_count;
-  uint32_t                timeout_count;
-
-  uint16_t                open_count;
-  bool                    initialized;
-  bool                    registered;
+  /* Cumulative runtime telemetry (guarded by priv->msess.lock) */
+  uint64_t        total_bytes;
+  uint64_t        op_count;
+  uint64_t        slice_count;
+  uint32_t        error_count;
+  uint32_t        cancel_count;
+  uint32_t        timeout_count;
 
   _Alignas(uint64_t) uint64_t sync_storage[24];
 };

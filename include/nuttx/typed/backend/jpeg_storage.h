@@ -18,32 +18,22 @@
 extern "C" {
 #endif
 
-struct os_jpeg_session;
-
 struct os_jpeg_dev
 {
-  const os_device_desc   *dev;
-  os_jpeg_backend        *hw;
-  os_jpeg_family_config_t config;
-  os_jpeg_info            info;
+  os_jpeg_backend *hw;
+  os_jpeg_info     info;
+  bool             faulted;
 
-  struct os_jpeg_session *sessions_head;
-  uint16_t                open_count;
-  bool                    initialized;
-  bool                    registered;
-  bool                    faulted;
+  /* Active job state (guarded by priv->msess.lock; cancel lives in priv->cancel_flag) */
+  bool             job_active;
 
-  /* Active job state (guarded by priv->lock; cancel mirrored lock-free) */
-  bool                    job_active;
-  bool                    job_cancel_req;
-
-  /* Cumulative runtime telemetry (guarded by priv->lock) */
-  uint64_t                decode_count;
-  uint64_t                encode_count;
-  uint64_t                pixel_count;
-  uint32_t                error_count;
-  uint32_t                abort_count;
-  uint32_t                timeout_count;
+  /* Cumulative runtime telemetry (guarded by priv->msess.lock) */
+  uint64_t         decode_count;
+  uint64_t         encode_count;
+  uint64_t         pixel_count;
+  uint32_t         error_count;
+  uint32_t         abort_count;
+  uint32_t         timeout_count;
 
   _Alignas(uint64_t) uint64_t sync_storage[24];
 };

@@ -131,18 +131,37 @@ def parse_header(path: pathlib.Path) -> tuple[list[str], list[str], list[str]]:
         body = re.sub(r'extern\s+"C"\s*\{', "", body, count=1)
         body = re.sub(r"\}\s*$", "", body, count=1)
 
-    # Collapse top-level brace blocks while extracting typedef names
+    # Collapse top-level brace blocks while extracting typedef names and
+    # terminating top-level function bodies (e.g. static inline) cleanly.
     out_top: list[str] = []
     depth = 0
     block_start = 0
     i = 0
     while i < len(body):
         ch = body[i]
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            while i < len(body):
+                if body[i] == "\\":
+                    i += 2
+                    continue
+                if body[i] == quote:
+                    break
+                i += 1
+            i += 1
+            continue
         if ch == "{":
             if depth == 0:
-                out_top.append(body[block_start:i] + "{ ... }")
+                prefix = body[block_start:i]
+                tail_stmt = prefix.rsplit(";", 1)[-1].lstrip()
+                is_func_body = prefix.rstrip().endswith(")") and not re.match(
+                    r"^(?:typedef\b|(?:struct|union|enum)\b[^()]*\b(?:__attribute__|_Alignas)\b)",
+                    tail_stmt,
+                )
+                out_top.append(prefix + ("{ ... };" if is_func_body else "{ ... }"))
             depth += 1
-        elif ch == "}":
+        elif ch == "}" and depth > 0:
             depth -= 1
             if depth == 0:
                 block_start = i + 1
@@ -170,12 +189,22 @@ def parse_header(path: pathlib.Path) -> tuple[list[str], list[str], list[str]]:
                     types.append(sname)
             continue
         if s.startswith("static inline "):
+            m_inline = re.match(
+                r"^static\s+inline\s+[A-Za-z0-9_*\s]+\b([A-Za-z_][A-Za-z0-9_]*)\s*\(([^;]*)\)\s*\{\s*\.\.\.\s*\}$",
+                s,
+            )
+            if m_inline:
+                fname = m_inline.group(1)
+                sig = f"{fname}({m_inline.group(2).strip()})"
+                if not fname.startswith("_") and sig not in functions:
+                    functions.append(sig)
             continue
         m_fn = re.match(r"^[A-Za-z0-9_*\s]+\b([A-Za-z_][A-Za-z0-9_]*)\s*\(([^;]*)\)$", s)
         if m_fn:
             fname = m_fn.group(1)
-            if not fname.startswith("_") and fname not in functions:
-                functions.append(f"{fname}({m_fn.group(2).strip()})")
+            sig = f"{fname}({m_fn.group(2).strip()})"
+            if not fname.startswith("_") and sig not in functions:
+                functions.append(sig)
 
     return types, macros, functions
 

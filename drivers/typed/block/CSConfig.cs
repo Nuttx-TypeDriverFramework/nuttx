@@ -8,6 +8,8 @@ internal sealed class BlockMenu : Menu
     public Config<bool> OsBlockAutomount { get; private set; } = null!;
     public Config<int> OsBlockAutomountStacksize { get; private set; } = null!;
     public Config<int> OsBlockAutomountPriority { get; private set; } = null!;
+    public Config<string> OsBlockAutomountMountPrefix { get; private set; } = null!;
+    public Config<string> OsBlockAutomountFstype { get; private set; } = null!;
 
     internal BlockMenu()
     {
@@ -34,6 +36,16 @@ internal sealed class BlockMenu : Menu
                     .Default(100)
                     .Range(static () => RuleValue.From("1"), static () => RuleValue.From("255"))
                     .Help("Scheduling priority for the block auto-mount kernel worker thread.");
+
+                OsBlockAutomountMountPrefix = this.Config<string>("OS_BLOCK_AUTOMOUNT_MOUNT_PREFIX")
+                    .Prompt("Default mount point path prefix")
+                    .Default("/mnt/sd")
+                    .Help("Default mount point prefix used by os_block_automount_boot() (numeric suffix appended when multiple removable devices are present).");
+
+                OsBlockAutomountFstype = this.Config<string>("OS_BLOCK_AUTOMOUNT_FSTYPE")
+                    .Prompt("Default filesystem type")
+                    .Default("vfat")
+                    .Help("Default filesystem type passed to mount() by os_block_automount_boot().");
             }
         }
     }

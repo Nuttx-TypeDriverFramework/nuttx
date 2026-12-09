@@ -14,19 +14,17 @@
 
 _Static_assert((blkcnt_t)-1 > (blkcnt_t)0, "blkcnt_t must be unsigned");
 
-static inline bool nsectors_exceeds_u32(size_t nsectors)
+static inline bool vfs_nsectors_valid(unsigned int nsectors)
 {
-#if SIZE_MAX > UINT32_MAX
-  return nsectors > (size_t)UINT32_MAX;
-#else
-  (void)nsectors;
-  return false;
-#endif
-}
+  size_t n = (size_t)nsectors;
 
-static inline bool nsectors_exceeds_ssize_max(size_t nsectors)
-{
-  return nsectors > (size_t)SSIZE_MAX;
+#if SIZE_MAX > UINT32_MAX
+  if (n > (size_t)UINT32_MAX)
+    {
+      return false;
+    }
+#endif
+  return n <= (size_t)SSIZE_MAX;
 }
 
 static inline bool sector_count_exceeds_blkcnt(uint64_t sector_count)
@@ -43,6 +41,11 @@ static inline bool sector_count_exceeds_blkcnt(uint64_t sector_count)
     }
 
   return sector_count >= (UINT64_C(1) << shift);
+}
+
+static inline bool sector_bytes_valid(uint32_t sector_bytes)
+{
+  return sector_bytes != 0u && sector_bytes <= (uint32_t)INT16_MAX;
 }
 
 static int block_status_to_errno(os_result res)
@@ -80,23 +83,51 @@ static int block_status_to_errno(os_result res)
 
 static void copy_product_model(char *dst, size_t dst_cap, const char *src)
 {
-  size_t i;
+  size_t i = 0u;
 
   if (dst == NULL || dst_cap == 0u)
     {
       return;
     }
-  if (src == NULL)
-    {
-      dst[0] = '\0';
-      return;
-    }
 
-  for (i = 0u; i + 1u < dst_cap && i < 8u && src[i] != '\0'; i++)
+  if (src != NULL)
     {
-      dst[i] = src[i];
+      while (i + 1u < dst_cap && i < 8u && src[i] != '\0')
+        {
+          dst[i] = src[i];
+          i++;
+        }
     }
   dst[i] = '\0';
+}
+
+static int vfs_probe_live_media(os_block_port *port, os_block_info *out_info)
+{
+  os_block_info info;
+  bool available = false;
+  bool mediachanged = false;
+  bool writeenabled = false;
+  os_result res;
+
+  res = os_block_vfs_probe_geometry(port, &info, &available,
+                                    &mediachanged, &writeenabled);
+  if (res.code != OS_OK)
+    {
+      return block_status_to_errno(res);
+    }
+  if (mediachanged)
+    {
+      return -ENODEV;
+    }
+  if (!available)
+    {
+      return -ENOMEDIUM;
+    }
+  if (out_info != NULL)
+    {
+      *out_info = info;
+    }
+  return OK;
 }
 
 static int block_vfs_open(FAR struct inode *inode)
@@ -128,12 +159,8 @@ static ssize_t block_vfs_read(FAR struct inode *inode,
 {
   os_result res;
 
-  if (inode == NULL || inode->i_private == NULL || buffer == NULL)
-    {
-      return -EINVAL;
-    }
-  if (nsectors_exceeds_u32((size_t)nsectors) ||
-      nsectors_exceeds_ssize_max((size_t)nsectors))
+  if (inode == NULL || inode->i_private == NULL || buffer == NULL ||
+      !vfs_nsectors_valid(nsectors))
     {
       return -EINVAL;
     }
@@ -142,9 +169,8 @@ static ssize_t block_vfs_read(FAR struct inode *inode,
                                   (uint64_t)start_sector,
                                   (uint8_t *)buffer,
                                   (uint32_t)nsectors);
-  return res.code == OS_OK
-           ? (ssize_t)nsectors
-           : (ssize_t)block_status_to_errno(res);
+  return res.code == OS_OK ? (ssize_t)nsectors
+                           : (ssize_t)block_status_to_errno(res);
 }
 
 static ssize_t block_vfs_write(FAR struct inode *inode,
@@ -154,12 +180,8 @@ static ssize_t block_vfs_write(FAR struct inode *inode,
 {
   os_result res;
 
-  if (inode == NULL || inode->i_private == NULL || buffer == NULL)
-    {
-      return -EINVAL;
-    }
-  if (nsectors_exceeds_u32((size_t)nsectors) ||
-      nsectors_exceeds_ssize_max((size_t)nsectors))
+  if (inode == NULL || inode->i_private == NULL || buffer == NULL ||
+      !vfs_nsectors_valid(nsectors))
     {
       return -EINVAL;
     }
@@ -168,9 +190,8 @@ static ssize_t block_vfs_write(FAR struct inode *inode,
                                    (uint64_t)start_sector,
                                    (const uint8_t *)buffer,
                                    (uint32_t)nsectors);
-  return res.code == OS_OK
-           ? (ssize_t)nsectors
-           : (ssize_t)block_status_to_errno(res);
+  return res.code == OS_OK ? (ssize_t)nsectors
+                           : (ssize_t)block_status_to_errno(res);
 }
 
 static int block_vfs_geometry(FAR struct inode *inode,
@@ -188,12 +209,9 @@ static int block_vfs_geometry(FAR struct inode *inode,
     }
 
   memset(geometry, 0, sizeof(*geometry));
-
   res = os_block_vfs_probe_geometry((os_block_port *)inode->i_private,
-                                    &info,
-                                    &available,
-                                    &mediachanged,
-                                    &writeenabled);
+                                    &info, &available,
+                                    &mediachanged, &writeenabled);
   if (res.code != OS_OK)
     {
       return block_status_to_errno(res);
@@ -202,33 +220,27 @@ static int block_vfs_geometry(FAR struct inode *inode,
   if (available)
     {
       if (sector_count_exceeds_blkcnt(info.sector_count) ||
-          info.sector_bytes == 0u ||
-          info.sector_bytes > (uint32_t)INT16_MAX)
+          !sector_bytes_valid(info.sector_bytes))
         {
           return -EOVERFLOW;
         }
       geometry->geo_nsectors = (blkcnt_t)info.sector_count;
       geometry->geo_sectorsize = (blksize_t)info.sector_bytes;
+      copy_product_model(geometry->geo_model,
+                         sizeof(geometry->geo_model),
+                         info.product_name);
     }
   else
     {
-      uint32_t ssz = info.sector_bytes != 0u &&
-                     info.sector_bytes <= (uint32_t)INT16_MAX
-                       ? info.sector_bytes
-                       : 512u;
       geometry->geo_nsectors = 0u;
-      geometry->geo_sectorsize = (blksize_t)ssz;
+      geometry->geo_sectorsize =
+        (blksize_t)(sector_bytes_valid(info.sector_bytes) ? info.sector_bytes
+                                                          : 512u);
     }
 
   geometry->geo_available = available;
   geometry->geo_mediachanged = mediachanged;
   geometry->geo_writeenabled = writeenabled;
-  if (geometry->geo_available)
-    {
-      copy_product_model(geometry->geo_model,
-                         sizeof(geometry->geo_model),
-                         info.product_name);
-    }
   return OK;
 }
 
@@ -236,10 +248,8 @@ static int block_vfs_ioctl(FAR struct inode *inode, int cmd, unsigned long arg)
 {
   os_block_port *port;
   os_block_info info;
-  bool available = false;
-  bool mediachanged = false;
-  bool writeenabled = false;
   os_result res;
+  int rc;
 
   if (inode == NULL || inode->i_private == NULL)
     {
@@ -256,40 +266,26 @@ static int block_vfs_ioctl(FAR struct inode *inode, int cmd, unsigned long arg)
   switch (cmd)
     {
       case BIOC_GEOMETRY:
-        if (arg == 0UL)
-          {
-            return -EINVAL;
-          }
-        return block_vfs_geometry(inode, (FAR struct geometry *)(uintptr_t)arg);
+        return arg == 0UL
+                 ? -EINVAL
+                 : block_vfs_geometry(inode,
+                                      (FAR struct geometry *)(uintptr_t)arg);
 
       case BIOC_BLKSSZGET:
         if (arg == 0UL)
           {
             return -EINVAL;
           }
-        res = os_block_vfs_probe_geometry(port,
-                                          &info,
-                                          &available,
-                                          &mediachanged,
-                                          &writeenabled);
-        if (res.code != OS_OK)
+        rc = vfs_probe_live_media(port, &info);
+        if (rc != OK)
           {
-            return block_status_to_errno(res);
+            return rc;
           }
-        if (mediachanged)
-          {
-            return -ENODEV;
-          }
-        if (!available)
-          {
-            return -ENOMEDIUM;
-          }
-        if (info.sector_bytes == 0u || info.sector_bytes > (uint32_t)INT16_MAX)
+        if (!sector_bytes_valid(info.sector_bytes))
           {
             return -EOVERFLOW;
           }
-
-        /* Exact 2-byte blksize_t store — never clobber neighbor stack bytes ([D-4]) */
+        /* Exact blksize_t store — never clobber neighbor stack bytes ([D-4]) */
         *(FAR blksize_t *)(uintptr_t)arg = (blksize_t)info.sector_bytes;
         return OK;
 
@@ -298,28 +294,15 @@ static int block_vfs_ioctl(FAR struct inode *inode, int cmd, unsigned long arg)
           {
             return -EINVAL;
           }
-        res = os_block_vfs_probe_geometry(port,
-                                          &info,
-                                          &available,
-                                          &mediachanged,
-                                          &writeenabled);
-        if (res.code != OS_OK)
+        rc = vfs_probe_live_media(port, &info);
+        if (rc != OK)
           {
-            return block_status_to_errno(res);
-          }
-        if (mediachanged)
-          {
-            return -ENODEV;
-          }
-        if (!available)
-          {
-            return -ENOMEDIUM;
+            return rc;
           }
         if (sector_count_exceeds_blkcnt(info.sector_count))
           {
             return -EOVERFLOW;
           }
-
         *(FAR blkcnt_t *)(uintptr_t)arg = (blkcnt_t)info.sector_count;
         return OK;
 
@@ -327,48 +310,14 @@ static int block_vfs_ioctl(FAR struct inode *inode, int cmd, unsigned long arg)
         return block_status_to_errno(os_block_vfs_sync_session(port));
 
       case BIOC_PROBE:
-        res = os_block_vfs_probe_geometry(port,
-                                          &info,
-                                          &available,
-                                          &mediachanged,
-                                          &writeenabled);
-        if (res.code != OS_OK)
-          {
-            return block_status_to_errno(res);
-          }
-        if (mediachanged)
-          {
-            return -ENODEV;
-          }
-        return available ? OK : -ENOMEDIUM;
-
       case BIOC_DISCARD:
         /* Upstream NuttX BIOC_DISCARD (_BIOC(0x0011), IN: None) discards any
-         * block-device read-ahead buffer (see include/nuttx/fs/ioctl.h &
-         * drivers/bch/bchdev_driver.c), not sector TRIM; read-only media must
-         * succeed with OK once presence and media generation are verified.
+         * block-device read-ahead buffer (not sector TRIM); read-only media
+         * must succeed with OK once presence and media generation match.
          */
-        res = os_block_vfs_probe_geometry(port,
-                                          &info,
-                                          &available,
-                                          &mediachanged,
-                                          &writeenabled);
-        if (res.code != OS_OK)
-          {
-            return block_status_to_errno(res);
-          }
-        if (mediachanged)
-          {
-            return -ENODEV;
-          }
-        if (!available)
-          {
-            return -ENOMEDIUM;
-          }
-        return OK;
+        return vfs_probe_live_media(port, NULL);
 
       default:
-        /* Reject unknown ioctls (including MTDIOC_GEOMETRY) with -ENOTTY ([D-4]) */
         return -ENOTTY;
     }
 }
@@ -402,7 +351,7 @@ int os_block_vfs_register(os_block_port *port)
                             port);
   if (rc == OK)
     {
-      port->vfs_registered = true;
+      os_block_port_set_vfs_registered(port, true);
     }
 
   return rc;
@@ -410,11 +359,11 @@ int os_block_vfs_register(os_block_port *port)
 
 void os_block_vfs_unregister(os_block_port *port)
 {
-  if (port != NULL && port->vfs_registered &&
+  if (port != NULL &&
+      __atomic_exchange_n(&port->vfs_registered, false, __ATOMIC_ACQ_REL) &&
       port->config.vfs_path != NULL && port->config.vfs_path[0] != '\0')
     {
       (void)unregister_blockdriver(port->config.vfs_path);
-      port->vfs_registered = false;
     }
 }
 
@@ -428,10 +377,7 @@ int os_block_vfs_register(os_block_port *port)
 
 void os_block_vfs_unregister(os_block_port *port)
 {
-  if (port != NULL)
-    {
-      port->vfs_registered = false;
-    }
+  os_block_port_set_vfs_registered(port, false);
 }
 
 #endif /* !CONFIG_DISABLE_MOUNTPOINT */

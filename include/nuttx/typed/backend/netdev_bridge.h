@@ -50,11 +50,19 @@ typedef struct os_netdev_bridge_config
   uint8_t     err_domain;    /* OS_DOMAIN_NET or OS_DOMAIN_USB */
 } os_netdev_bridge_config;
 
+typedef enum os_netdev_bridge_state
+{
+  OS_NETDEV_BRIDGE_IDLE       = 0u,
+  OS_NETDEV_BRIDGE_BUSY       = 1u,
+  OS_NETDEV_BRIDGE_REGISTERED = 2u
+} os_netdev_bridge_state;
+
 struct os_netdev_bridge
 {
   const os_netdev_bridge_ops *ops;
   char                        ifname[16];
   bool                        registered;
+  uint8_t                     reg_state; /* os_netdev_bridge_state (atomic) */
   _Alignas(uint64_t) uint64_t priv_storage[104u + OS_NETDEV_BRIDGE_MAX_TX_SLOTS]; /* _Static_assert verified */
 };
 
@@ -64,6 +72,36 @@ _Static_assert(sizeof(((struct os_netdev_bridge *)0)->priv_storage) ==
 _Static_assert((offsetof(struct os_netdev_bridge, priv_storage) %
                  _Alignof(uint64_t)) == 0u,
                "os_netdev_bridge.priv_storage must be uint64_t aligned");
+
+static inline bool os_netdev_bridge_is_valid_prefix(const char *prefix)
+{
+  size_t len = 0u;
+
+  if (prefix == NULL)
+    {
+      return false;
+    }
+
+  while (prefix[len] != '\0')
+    {
+      char c = prefix[len];
+      bool is_alpha = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+      if (!is_alpha || len >= 10u)
+        {
+          return false;
+        }
+      len++;
+    }
+
+  return len >= 1u && len <= 10u;
+}
+
+static inline bool os_netdev_bridge_is_registered(
+  const os_netdev_bridge *bridge)
+{
+  return bridge != NULL &&
+         __atomic_load_n(&bridge->registered, __ATOMIC_ACQUIRE);
+}
 
 os_result os_netdev_bridge_register(os_netdev_bridge *bridge,
                                     const os_netdev_bridge_ops *ops,

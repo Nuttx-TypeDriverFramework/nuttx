@@ -4,7 +4,10 @@
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 #include <Windows.h>
 
+#include <drivers/typed/sdmmc/sdmmc_internal.h>
 #include <drivers/typed/tests/host_runtime.h>
+#include <errno.h>
+#include <host_fault_inject.h>
 #include <nuttx/fs/fs.h>
 #include <nuttx/fs/ioctl.h>
 #include <nuttx/irq.h>
@@ -3480,7 +3483,7 @@ static int test_b2_red_probes(void)
   {
     abort_worker_ctx wctx;
     HANDLE th;
-    sem_t *slot_sem = (sem_t *)(uintptr_t)&g_sdmmc_slot.sync_storage[1];
+    sem_t *slot_sem = &sdmmc_slot_priv(&g_sdmmc_slot)->xfer_done_sem;
     uint32_t halts_before = g_hc.abort_halt_calls;
     uint8_t *stalled_bus;
 
@@ -4555,6 +4558,1336 @@ static int test_sdmmc_query_presence_and_media_watch(void)
   return 0;
 }
 
+/* =========================================================================
+ * 9) Wave 4D Regression Suite ([T-W4-SD-1]..[T-W4-SD-4])
+ * ========================================================================= */
+
+typedef struct w4_sd_hc
+{
+  os_sdmmc_hc_backend base;
+  os_sdmmc_slot      *slot;
+  HANDLE              async_done_th;
+  HANDLE              sig_entered_ev;
+  HANDLE              sig_release_ev;
+  HANDLE              wake_entered_ev;
+  HANDLE              wake_release_ev;
+  bool                present;
+  bool                hold_signals;
+  bool                hold_wake;
+  bool                async_read_thread;
+  uint32_t            in_cb;
+  uint32_t            overlap_in_deinit;
+  uint32_t            wake_calls;
+  uint32_t            deinit_calls;
+  uint32_t            xfer_done_sent;
+  uint32_t            signals_after_deinit;
+} w4_sd_hc;
+
+static _Alignas(64) os_sdmmc_slot g_w4_slot;
+static os_block_dev               g_w4_bdev_a;
+static os_block_dev               g_w4_bdev_b;
+static os_block_family_config_t   g_w4_fcfg_irq;
+static os_device_desc             g_w4_dev_a;
+static os_device_desc             g_w4_dev_b;
+static w4_sd_hc                   g_w4_hc;
+
+static DWORD WINAPI w4_async_xfer_done_worker(LPVOID arg)
+{
+  w4_sd_hc *hc = (w4_sd_hc *)arg;
+
+  Sleep(1u);
+  __atomic_fetch_add(&hc->xfer_done_sent, 1u, __ATOMIC_RELEASE);
+  os_sdmmc_hc_notify_xfer_done(hc->slot, OS_RESULT_OK);
+  return 0u;
+}
+
+static os_result w4_hc_acquire_bus_hw(os_sdmmc_hc_backend *b)
+{
+  (void)b;
+  return OS_RESULT_OK;
+}
+
+static void w4_hc_release_bus_hw(os_sdmmc_hc_backend *b)
+{
+  (void)b;
+}
+
+static os_result w4_hc_set_bus(os_sdmmc_hc_backend *b,
+                               const os_sdmmc_bus_config *cfg,
+                               uint32_t *out_actual_hz)
+{
+  (void)b;
+  if (out_actual_hz != NULL && cfg != NULL)
+    {
+      *out_actual_hz = cfg->target_hz;
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result w4_hc_power_up_clocks(os_sdmmc_hc_backend *b)
+{
+  (void)b;
+  return OS_RESULT_OK;
+}
+
+static void w4_hc_power_off(os_sdmmc_hc_backend *b)
+{
+  (void)b;
+}
+
+static os_result w4_hc_get_slot_signals(os_sdmmc_hc_backend *b,
+                                        bool *out_present,
+                                        bool *out_wp)
+{
+  w4_sd_hc *hc = OS_CONTAINER_OF(b, w4_sd_hc, base);
+
+  __atomic_fetch_add(&hc->in_cb, 1u, __ATOMIC_ACQ_REL);
+  if (__atomic_load_n(&hc->hold_signals, __ATOMIC_ACQUIRE))
+    {
+      if (hc->sig_entered_ev != NULL)
+        {
+          SetEvent(hc->sig_entered_ev);
+        }
+      if (hc->sig_release_ev != NULL)
+        {
+          (void)WaitForSingleObject(hc->sig_release_ev, 2000u);
+        }
+      if (__atomic_load_n(&hc->deinit_calls, __ATOMIC_ACQUIRE) > 0u)
+        {
+          __atomic_fetch_add(&hc->signals_after_deinit, 1u, __ATOMIC_RELAXED);
+        }
+    }
+  if (out_present != NULL)
+    {
+      *out_present = __atomic_load_n(&hc->present, __ATOMIC_ACQUIRE);
+    }
+  if (out_wp != NULL)
+    {
+      *out_wp = false;
+    }
+  __atomic_fetch_sub(&hc->in_cb, 1u, __ATOMIC_ACQ_REL);
+  return OS_RESULT_OK;
+}
+
+static os_result w4_hc_exec_cmd(os_sdmmc_hc_backend *b,
+                                os_sdmmc_cmd *cmd,
+                                os_deadline deadline,
+                                const volatile bool *abort_flag)
+{
+  (void)b;
+  (void)deadline;
+  (void)abort_flag;
+
+  switch (cmd->cmd_index)
+    {
+      case SDMMC_CMD_SEND_IF_EXT:
+        cmd->resp[0] = UINT32_C(0x000001AA);
+        break;
+      case SDMMC_CMD_APP_CMD:
+        cmd->resp[0] = SDMMC_R1_APP_CMD | (SDMMC_R1_STATE_TRAN << 9u);
+        break;
+      case SDMMC_ACMD_SD_SEND_OP_COND:
+        cmd->resp[0] = SDMMC_OCR_BUSY | UINT32_C(0x40000000);
+        break;
+      case SDMMC_CMD_SEND_RELATIVE_ADDR:
+        cmd->resp[0] = UINT32_C(0x00010000);
+        break;
+      case SDMMC_CMD_SEND_CSD:
+        cmd->resp[0] = UINT32_C(1) << 30u; /* CSD v2.0 */
+        cmd->resp[2] = UINT32_C(15) << 16u; /* (15 + 1) * 1024 = 16384 sectors */
+        break;
+      case SDMMC_CMD_SELECT_CARD:
+      case SDMMC_CMD_SET_BLOCKLEN:
+      case SDMMC_CMD_SEND_STATUS:
+      case SDMMC_CMD_STOP_TRANSMISSION:
+        cmd->resp[0] = (SDMMC_R1_STATE_TRAN << 9u) | SDMMC_R1_READY_FOR_DATA;
+        break;
+      default:
+        cmd->resp[0] = 0u;
+        break;
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result w4_hc_wait_busy(os_sdmmc_hc_backend *b,
+                                 os_deadline deadline,
+                                 const volatile bool *abort_flag)
+{
+  (void)b;
+  (void)deadline;
+  (void)abort_flag;
+  return OS_RESULT_OK;
+}
+
+static os_result w4_hc_xfer_irq(os_sdmmc_hc_backend *b,
+                                os_sdmmc_cmd *cmd,
+                                const uint8_t *tx_buf,
+                                uint8_t *rx_buf,
+                                uint32_t byte_len,
+                                uint8_t block_size_log2,
+                                uint32_t data_timeout_ms)
+{
+  w4_sd_hc *hc = OS_CONTAINER_OF(b, w4_sd_hc, base);
+  (void)tx_buf;
+  (void)block_size_log2;
+  (void)data_timeout_ms;
+
+  cmd->resp[0] = (SDMMC_R1_STATE_TRAN << 9u) | SDMMC_R1_READY_FOR_DATA;
+  if (rx_buf != NULL)
+    {
+      memset(rx_buf,
+             cmd->cmd_index == SDMMC_CMD_READ_SINGLE_BLOCK ? 0x5Au : 0x00u,
+             byte_len);
+    }
+
+  if (cmd->cmd_index == SDMMC_CMD_READ_SINGLE_BLOCK && hc->async_read_thread)
+    {
+      hc->async_done_th = CreateThread(NULL, 0u, w4_async_xfer_done_worker,
+                                       hc, 0u, NULL);
+      if (hc->async_done_th == NULL)
+        {
+          return mock_typed_res(OS_NO_MEMORY, OS_DOMAIN_STORAGE, 0u, 0u);
+        }
+      return OS_RESULT_OK;
+    }
+
+  os_sdmmc_hc_notify_xfer_done(hc->slot, OS_RESULT_OK);
+  return OS_RESULT_OK;
+}
+
+static void w4_hc_abort_halt(os_sdmmc_hc_backend *b)
+{
+  (void)b;
+}
+
+static void w4_hc_wake_waiters(os_sdmmc_hc_backend *b)
+{
+  w4_sd_hc *hc = OS_CONTAINER_OF(b, w4_sd_hc, base);
+
+  __atomic_fetch_add(&hc->in_cb, 1u, __ATOMIC_ACQ_REL);
+  __atomic_fetch_add(&hc->wake_calls, 1u, __ATOMIC_RELAXED);
+  if (__atomic_load_n(&hc->hold_wake, __ATOMIC_ACQUIRE))
+    {
+      if (hc->wake_entered_ev != NULL)
+        {
+          SetEvent(hc->wake_entered_ev);
+        }
+      if (hc->wake_release_ev != NULL)
+        {
+          (void)WaitForSingleObject(hc->wake_release_ev, 2000u);
+        }
+    }
+  __atomic_fetch_sub(&hc->in_cb, 1u, __ATOMIC_ACQ_REL);
+}
+
+static void w4_hc_deinit_hw(os_sdmmc_hc_backend *b)
+{
+  w4_sd_hc *hc = OS_CONTAINER_OF(b, w4_sd_hc, base);
+
+  if (__atomic_load_n(&hc->in_cb, __ATOMIC_ACQUIRE) != 0u)
+    {
+      __atomic_fetch_add(&hc->overlap_in_deinit, 1u, __ATOMIC_RELAXED);
+    }
+  __atomic_fetch_add(&hc->deinit_calls, 1u, __ATOMIC_ACQ_REL);
+}
+
+static const os_sdmmc_hc_backend_ops k_w4_hc_ops =
+{
+  .acquire_bus_hw   = w4_hc_acquire_bus_hw,
+  .release_bus_hw   = w4_hc_release_bus_hw,
+  .set_bus          = w4_hc_set_bus,
+  .power_up_clocks  = w4_hc_power_up_clocks,
+  .power_off        = w4_hc_power_off,
+  .get_slot_signals = w4_hc_get_slot_signals,
+  .exec_cmd         = w4_hc_exec_cmd,
+  .wait_busy        = w4_hc_wait_busy,
+  .xfer_irq         = w4_hc_xfer_irq,
+  .abort_halt       = w4_hc_abort_halt,
+  .wake_waiters     = w4_hc_wake_waiters,
+  .deinit_hw        = w4_hc_deinit_hw
+};
+
+static void w4_init_standalone_descs(void)
+{
+  memset(&g_w4_fcfg_irq, 0, sizeof(g_w4_fcfg_irq));
+  g_w4_fcfg_irq.vfs_path = "";
+  g_w4_fcfg_irq.max_hz = 25000000u;
+  g_w4_fcfg_irq.dma.tx_mode = OS_TRANSPORT_IRQ;
+  g_w4_fcfg_irq.dma.rx_mode = OS_TRANSPORT_IRQ;
+
+  memset(&g_w4_dev_a, 0, sizeof(g_w4_dev_a));
+  g_w4_dev_a.name = "w4sd_a";
+  g_w4_dev_a.family = OS_FAMILY_BLOCK;
+  g_w4_dev_a.state = OS_DEVICE_STATE_READY;
+  g_w4_dev_a.runtime = (uint8_t *)&g_w4_bdev_a;
+  g_w4_dev_a.family_config = (uint8_t *)&g_w4_fcfg_irq;
+
+  memset(&g_w4_dev_b, 0, sizeof(g_w4_dev_b));
+  g_w4_dev_b.name = "w4sd_b";
+  g_w4_dev_b.family = OS_FAMILY_BLOCK;
+  g_w4_dev_b.state = OS_DEVICE_STATE_READY;
+  g_w4_dev_b.runtime = (uint8_t *)&g_w4_bdev_b;
+  g_w4_dev_b.family_config = (uint8_t *)&g_w4_fcfg_irq;
+}
+
+typedef struct w4_reg_hook_state
+{
+  ev_counter_sink *watcher;
+  uint32_t         mode; /* 0 = hit IRQs + succeed; 1 = hit CD + fail; 2 = reset */
+  bool             saw_linked;
+  bool             read_ok;
+  bool             cd_hit;
+  bool             pending_flag_set;
+} w4_reg_hook_state;
+
+static w4_reg_hook_state g_w4_reg_state;
+
+static os_block_port *w4_block_reg_hook(const os_device_desc *dev,
+                                        os_block_backend *hw,
+                                        os_sdmmc_slot *slot)
+{
+  sdmmc_sync_priv *priv = sdmmc_slot_priv(slot);
+  uint32_t st = __atomic_load_n(&priv->state, __ATOMIC_ACQUIRE);
+
+  g_w4_reg_state.saw_linked = (priv->reg_node.slot != 0u &&
+                               st == (uint32_t)SDMMC_SLOT_PARKED);
+
+  if (g_w4_reg_state.mode == 1u)
+    {
+      uint32_t before = __atomic_load_n(&g_w4_hc.wake_calls, __ATOMIC_ACQUIRE);
+      bool prev_isr = g_host_in_isr;
+
+      g_host_in_isr = true;
+      os_sdmmc_hc_notify_card_detect(slot, false);
+      g_host_in_isr = prev_isr;
+      g_w4_reg_state.cd_hit =
+        (__atomic_load_n(&g_w4_hc.wake_calls, __ATOMIC_ACQUIRE) == before + 1u);
+      return NULL;
+    }
+
+  {
+    os_block_port *port = os_block_backend_register(dev, hw);
+
+    if (port == NULL)
+      {
+        return NULL;
+      }
+
+    if (g_w4_reg_state.mode == 0u)
+      {
+        os_block blk = { 0u };
+        uint8_t *rx = g_axi_cpu_cache + 4096u;
+        uint32_t gen_before;
+        uint32_t wake_before;
+        bool prev_isr;
+
+        memset(rx, 0, OS_SDMMC_SECTOR_BYTES);
+        g_w4_hc.async_read_thread = true;
+        if (os_block_open(&k_alias_sdcard, &blk).code == OS_OK)
+          {
+            os_result rres = os_block_read(blk, 0u, rx, 1u,
+                                           OS_DEADLINE_MS(1000));
+            if (g_w4_hc.async_done_th != NULL)
+              {
+                (void)WaitForSingleObject(g_w4_hc.async_done_th, 1000u);
+                CloseHandle(g_w4_hc.async_done_th);
+                g_w4_hc.async_done_th = NULL;
+              }
+            g_w4_reg_state.read_ok =
+              (rres.code == OS_OK &&
+               __atomic_load_n(&g_w4_hc.xfer_done_sent, __ATOMIC_ACQUIRE) == 1u &&
+               rx[0] == 0x5Au && rx[511] == 0x5Au);
+            (void)os_block_close(blk, OS_DEADLINE_MS(500));
+          }
+        g_w4_hc.async_read_thread = false;
+
+        if (g_w4_reg_state.watcher != NULL)
+          {
+            (void)os_block_watch_media(&k_alias_sdcard,
+                                       &g_w4_reg_state.watcher->base,
+                                       OS_BLOCK_EV_MEDIA_REMOVED,
+                                       NULL);
+          }
+
+        gen_before = slot->info.media_generation;
+        wake_before = __atomic_load_n(&g_w4_hc.wake_calls, __ATOMIC_ACQUIRE);
+        prev_isr = g_host_in_isr;
+        g_host_in_isr = true;
+        os_sdmmc_hc_notify_card_detect(slot, false);
+        g_host_in_isr = prev_isr;
+        g_w4_reg_state.cd_hit =
+          (__atomic_load_n(&g_w4_hc.wake_calls, __ATOMIC_ACQUIRE) ==
+             wake_before + 1u &&
+           slot->info.media_generation != gen_before);
+        g_w4_reg_state.pending_flag_set =
+          (priv->flags & SDMMC_FLAG_PENDING_CD_REM) != 0u;
+      }
+    else if (g_w4_reg_state.mode == 2u)
+      {
+        os_sdmmc_reset_all();
+      }
+
+    return port;
+  }
+}
+
+/* [T-W4-SD-1] Slot is linked BEFORE os_block_backend_register():
+ * - IRQ (notify_xfer_done & notify_card_detect) inside register window hits slot;
+ * - Deferred CD event flushes once slot->block_port is published;
+ * - Registration failure unlinks cleanly without calling deinit_hw;
+ * - Concurrent reset inside register window returns OS_UNAVAILABLE without double-free.
+ */
+static int test_w4_slot_init_reg_window_and_rollback(void)
+{
+  const os_device_desc *dev;
+  const os_sdmmc_slot_caps caps =
+  {
+    .max_bus_width = OS_SDMMC_BUS_WIDTH_1B,
+    .media_policy = OS_SDMMC_MEDIA_SD_ONLY,
+    .max_data_bytes = 64u * OS_SDMMC_SECTOR_BYTES,
+    .removable = true,
+    .has_card_detect = true,
+    .has_card_detect_irq = true,
+    .has_write_protect = false,
+    .supports_1v8_signaling = false
+  };
+  ev_counter_sink sink;
+  uint32_t wakes_after_fail;
+  os_result res;
+
+  /* Boot IRQ environment so k_alias_sdcard & memory topology are active. */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G, true, OS_SDMMC_BUS_WIDTH_1B,
+                            OS_SDMMC_MEDIA_SD_ONLY, OS_TRANSPORT_IRQ,
+                            25000000u, 0u, NULL).code == OS_OK);
+  dev = os_platform_find_by_name("sd0");
+  TEST_CHECK(dev != NULL);
+
+  /* 9.1A: Success path — async xfer_done & CD ISR inside register window */
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  memset(&g_w4_slot, 0, sizeof(g_w4_slot));
+  memset(&g_w4_hc, 0, sizeof(g_w4_hc));
+  g_w4_hc.base.ops = &k_w4_hc_ops;
+  g_w4_hc.slot = &g_w4_slot;
+  g_w4_hc.present = true;
+
+  memset(&sink, 0, sizeof(sink));
+  sink.base.on_event = on_sdmmc_ev;
+  memset(&g_w4_reg_state, 0, sizeof(g_w4_reg_state));
+  g_w4_reg_state.mode = 0u;
+  g_w4_reg_state.watcher = &sink;
+
+  os_sdmmc_host_set_block_reg_hook(w4_block_reg_hook);
+  res = os_sdmmc_slot_init(&g_w4_slot, dev, &g_w4_hc.base, &caps);
+  os_sdmmc_host_set_block_reg_hook(NULL);
+
+  TEST_CHECK(res.code == OS_OK);
+  TEST_CHECK(g_w4_reg_state.saw_linked);
+  TEST_CHECK(g_w4_reg_state.read_ok);
+  TEST_CHECK(g_w4_reg_state.cd_hit);
+  TEST_CHECK(g_w4_reg_state.pending_flag_set);
+  TEST_CHECK((sink.events & OS_BLOCK_EV_MEDIA_REMOVED) != 0);
+  TEST_CHECK(os_block_unwatch_media(&k_alias_sdcard, &sink.base).code == OS_OK);
+
+  /* 9.1B: Failure rollback — hook hits CD then returns NULL */
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  g_w4_hc.deinit_calls = 0u;
+  g_w4_hc.wake_calls = 0u;
+  memset(&g_w4_reg_state, 0, sizeof(g_w4_reg_state));
+  g_w4_reg_state.mode = 1u;
+
+  os_sdmmc_host_set_block_reg_hook(w4_block_reg_hook);
+  res = os_sdmmc_slot_init(&g_w4_slot, dev, &g_w4_hc.base, &caps);
+  os_sdmmc_host_set_block_reg_hook(NULL);
+
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(g_w4_reg_state.saw_linked);
+  TEST_CHECK(g_w4_reg_state.cd_hit);
+  TEST_CHECK(g_w4_hc.deinit_calls == 0u);
+  TEST_CHECK(g_w4_slot.block_port == NULL && g_w4_slot.hc == NULL);
+  TEST_CHECK(sdmmc_slot_priv(&g_w4_slot)->reg_node.slot == 0u);
+  TEST_CHECK(__atomic_load_n(&sdmmc_slot_priv(&g_w4_slot)->state,
+                             __ATOMIC_ACQUIRE) ==
+             (uint32_t)SDMMC_SLOT_RESETTING);
+
+  wakes_after_fail = g_w4_hc.wake_calls;
+  os_sdmmc_hc_notify_card_detect(&g_w4_slot, true);
+  os_sdmmc_hc_notify_xfer_done(&g_w4_slot, OS_RESULT_OK);
+  TEST_CHECK(g_w4_hc.wake_calls == wakes_after_fail);
+  os_sdmmc_reset_all();
+  TEST_CHECK(g_w4_hc.deinit_calls == 0u);
+
+  /* Real os_block_backend_register failure (max_hz == 0) also rolls back */
+  {
+    os_block_family_config_t bad_fcfg;
+    os_device_desc bad_dev;
+
+    w4_init_standalone_descs();
+    bad_fcfg = g_w4_fcfg_irq;
+    bad_fcfg.max_hz = 0u;
+    bad_dev = g_w4_dev_a;
+    bad_dev.family_config = (uint8_t *)&bad_fcfg;
+    TEST_CHECK(os_sdmmc_slot_init(&g_w4_slot, &bad_dev, &g_w4_hc.base,
+                                  &caps).code == OS_INVALID_ARGUMENT);
+    TEST_CHECK(sdmmc_slot_priv(&g_w4_slot)->reg_node.slot == 0u);
+    TEST_CHECK(g_w4_hc.deinit_calls == 0u);
+  }
+
+  /* 9.1C: Concurrent os_sdmmc_reset_all() inside register window */
+  g_w4_hc.deinit_calls = 0u;
+  memset(&g_w4_reg_state, 0, sizeof(g_w4_reg_state));
+  g_w4_reg_state.mode = 2u;
+
+  os_sdmmc_host_set_block_reg_hook(w4_block_reg_hook);
+  res = os_sdmmc_slot_init(&g_w4_slot, dev, &g_w4_hc.base, &caps);
+  os_sdmmc_host_set_block_reg_hook(NULL);
+
+  TEST_CHECK(res.code == OS_UNAVAILABLE);
+  TEST_CHECK(g_w4_hc.deinit_calls == 1u);
+  os_block_family_reset();
+  TEST_CHECK(g_w4_hc.deinit_calls == 1u);
+  host_fs_reset_blockdrivers();
+  return 0;
+}
+
+typedef struct w4_query_worker_ctx
+{
+  os_sdmmc_slot             *slot;
+  const os_block_backend_ops *ops;
+  os_result                  res;
+  bool                       present;
+  bool                       stop;
+  uint32_t                   iters;
+} w4_query_worker_ctx;
+
+static DWORD WINAPI w4_query_once_worker(LPVOID arg)
+{
+  w4_query_worker_ctx *ctx = (w4_query_worker_ctx *)arg;
+
+  ctx->res = ctx->ops->query_presence(&ctx->slot->block_hw, &ctx->present);
+  return 0u;
+}
+
+static DWORD WINAPI w4_reset_all_worker(LPVOID arg)
+{
+  (void)arg;
+  os_sdmmc_reset_all();
+  return 0u;
+}
+
+static DWORD WINAPI w4_isr_spam_worker(LPVOID arg)
+{
+  w4_query_worker_ctx *ctx = (w4_query_worker_ctx *)arg;
+  uint32_t n = 0u;
+
+  while (!__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE))
+    {
+      os_sdmmc_hc_notify_xfer_done(ctx->slot, OS_RESULT_OK);
+      if ((n & 3u) == 0u)
+        {
+          os_sdmmc_hc_notify_card_detect(ctx->slot, (n & 4u) != 0u);
+        }
+      n++;
+      __atomic_store_n(&ctx->iters, n, __ATOMIC_RELEASE);
+    }
+  return 0u;
+}
+
+static DWORD WINAPI w4_query_spam_worker(LPVOID arg)
+{
+  w4_query_worker_ctx *ctx = (w4_query_worker_ctx *)arg;
+  uint32_t n = 0u;
+
+  while (!__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE))
+    {
+      bool present = false;
+      os_result r = ctx->ops->query_presence(&ctx->slot->block_hw, &present);
+
+      if (r.code != OS_OK && r.code != OS_UNAVAILABLE)
+        {
+          ctx->res = r;
+          return 1u;
+        }
+      n++;
+      __atomic_store_n(&ctx->iters, n, __ATOMIC_RELEASE);
+    }
+  ctx->res = OS_RESULT_OK;
+  return 0u;
+}
+
+/* [T-W4-SD-2] Concurrent notify_* & query_presence vs re-init/reset (no memset
+ * of sync_storage; query_presence pins notify_ref before get_slot_signals).
+ */
+static int test_w4_concurrent_notify_query_vs_reinit_reset(void)
+{
+  const os_sdmmc_slot_caps caps =
+  {
+    .max_bus_width = OS_SDMMC_BUS_WIDTH_1B,
+    .media_policy = OS_SDMMC_MEDIA_SD_ONLY,
+    .max_data_bytes = 64u * OS_SDMMC_SECTOR_BYTES,
+    .removable = true,
+    .has_card_detect = true,
+    .has_card_detect_irq = true,
+    .has_write_protect = false,
+    .supports_1v8_signaling = false
+  };
+  const os_block_backend_ops *saved_ops;
+  HANDLE sig_entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+  HANDLE sig_release = CreateEventW(NULL, TRUE, FALSE, NULL);
+  uint32_t iter;
+  int rc = 0;
+
+  TEST_CHECK(sig_entered != NULL && sig_release != NULL);
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  w4_init_standalone_descs();
+  memset(&g_w4_slot, 0, sizeof(g_w4_slot));
+  memset(&g_w4_bdev_a, 0, sizeof(g_w4_bdev_a));
+  memset(&g_w4_bdev_b, 0, sizeof(g_w4_bdev_b));
+  memset(&g_w4_hc, 0, sizeof(g_w4_hc));
+  g_w4_hc.base.ops = &k_w4_hc_ops;
+  g_w4_hc.slot = &g_w4_slot;
+  g_w4_hc.present = true;
+  g_w4_hc.sig_entered_ev = sig_entered;
+  g_w4_hc.sig_release_ev = sig_release;
+
+  /* Part A: Deterministic query_presence blocks reset until leave */
+  if (os_sdmmc_slot_init(&g_w4_slot, &g_w4_dev_a, &g_w4_hc.base,
+                         &caps).code != OS_OK)
+    {
+      rc = 1;
+      goto done;
+    }
+  saved_ops = g_w4_slot.block_hw.ops;
+  {
+    w4_query_worker_ctx qctx;
+    HANDLE qth;
+    HANDLE rth;
+    bool after_present = true;
+
+    memset(&qctx, 0, sizeof(qctx));
+    qctx.slot = &g_w4_slot;
+    qctx.ops = saved_ops;
+    __atomic_store_n(&g_w4_hc.hold_signals, true, __ATOMIC_RELEASE);
+
+    qth = CreateThread(NULL, 0u, w4_query_once_worker, &qctx, 0u, NULL);
+    if (qth == NULL ||
+        WaitForSingleObject(sig_entered, 1000u) != WAIT_OBJECT_0)
+      {
+        SetEvent(sig_release);
+        if (qth != NULL)
+          {
+            WaitForSingleObject(qth, 1000u);
+            CloseHandle(qth);
+          }
+        rc = 1;
+        goto done;
+      }
+
+    rth = CreateThread(NULL, 0u, w4_reset_all_worker, NULL, 0u, NULL);
+    Sleep(10u);
+    if (rth == NULL ||
+        WaitForSingleObject(rth, 0u) != WAIT_TIMEOUT ||
+        __atomic_load_n(&g_w4_hc.deinit_calls, __ATOMIC_ACQUIRE) != 0u)
+      {
+        rc = 1;
+      }
+
+    SetEvent(sig_release);
+    WaitForSingleObject(qth, 2000u);
+    CloseHandle(qth);
+    if (rth != NULL)
+      {
+        WaitForSingleObject(rth, 2000u);
+        CloseHandle(rth);
+      }
+
+    if (qctx.res.code != OS_OK || !qctx.present ||
+        __atomic_load_n(&g_w4_hc.deinit_calls, __ATOMIC_ACQUIRE) != 1u ||
+        __atomic_load_n(&g_w4_hc.signals_after_deinit, __ATOMIC_ACQUIRE) != 0u ||
+        saved_ops->query_presence(&g_w4_slot.block_hw, &after_present).code !=
+          OS_UNAVAILABLE ||
+        after_present)
+      {
+        rc = 1;
+        goto done;
+      }
+  }
+
+  /* Part B: Tight concurrent spam vs reset + direct re-init (no slot memset) */
+  __atomic_store_n(&g_w4_hc.hold_signals, false, __ATOMIC_RELEASE);
+  g_w4_hc.overlap_in_deinit = 0u;
+  os_block_family_reset();
+  if (os_sdmmc_slot_init(&g_w4_slot, &g_w4_dev_a, &g_w4_hc.base,
+                         &caps).code != OS_OK)
+    {
+      rc = 1;
+      goto done;
+    }
+
+  {
+    w4_query_worker_ctx isr_ctx;
+    w4_query_worker_ctx q_ctx;
+    HANDLE isr_th;
+    HANDLE q_th;
+
+    memset(&isr_ctx, 0, sizeof(isr_ctx));
+    memset(&q_ctx, 0, sizeof(q_ctx));
+    isr_ctx.slot = &g_w4_slot;
+    q_ctx.slot = &g_w4_slot;
+    q_ctx.ops = saved_ops;
+
+    isr_th = CreateThread(NULL, 0u, w4_isr_spam_worker, &isr_ctx, 0u, NULL);
+    q_th = CreateThread(NULL, 0u, w4_query_spam_worker, &q_ctx, 0u, NULL);
+    if (isr_th == NULL || q_th == NULL)
+      {
+        __atomic_store_n(&isr_ctx.stop, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&q_ctx.stop, true, __ATOMIC_RELEASE);
+        if (isr_th != NULL)
+          {
+            WaitForSingleObject(isr_th, 1000u);
+            CloseHandle(isr_th);
+          }
+        if (q_th != NULL)
+          {
+            WaitForSingleObject(q_th, 1000u);
+            CloseHandle(q_th);
+          }
+        rc = 1;
+        goto done;
+      }
+
+    for (iter = 0u; iter < 1000u; iter++)
+      {
+        if (__atomic_load_n(&isr_ctx.iters, __ATOMIC_ACQUIRE) > 0u &&
+            __atomic_load_n(&q_ctx.iters, __ATOMIC_ACQUIRE) > 0u)
+          {
+            break;
+          }
+        Sleep(1u);
+      }
+
+    for (iter = 0u; iter < 30u; iter++)
+      {
+        /* Active slot direct re-init MUST fail with OS_BUSY (no forced teardown) */
+        if (os_sdmmc_slot_init(&g_w4_slot, &g_w4_dev_b, &g_w4_hc.base,
+                               &caps).code != OS_BUSY)
+          {
+            rc = 1;
+            break;
+          }
+        /* Post-reset re-init onto dev_b & dev_a (no memset of slot!) */
+        os_block_family_reset();
+        if (os_sdmmc_slot_init(&g_w4_slot, &g_w4_dev_b, &g_w4_hc.base,
+                               &caps).code != OS_OK)
+          {
+            rc = 1;
+            break;
+          }
+        os_block_family_reset();
+        if (os_sdmmc_slot_init(&g_w4_slot, &g_w4_dev_a, &g_w4_hc.base,
+                               &caps).code != OS_OK)
+          {
+            rc = 1;
+            break;
+          }
+      }
+
+    __atomic_store_n(&isr_ctx.stop, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&q_ctx.stop, true, __ATOMIC_RELEASE);
+    WaitForSingleObject(isr_th, 2000u);
+    WaitForSingleObject(q_th, 2000u);
+    CloseHandle(isr_th);
+    CloseHandle(q_th);
+
+    if (q_ctx.res.code != OS_OK ||
+        __atomic_load_n(&g_w4_hc.overlap_in_deinit, __ATOMIC_ACQUIRE) != 0u ||
+        isr_ctx.iters == 0u || q_ctx.iters == 0u)
+      {
+        rc = 1;
+      }
+  }
+
+done:
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  CloseHandle(sig_entered);
+  CloseHandle(sig_release);
+  TEST_CHECK(rc == 0);
+  return 0;
+}
+
+static bool g_w4_inject_cd_in_signals;
+
+static os_result w4_wrap_get_slot_signals(os_sdmmc_hc_backend *b,
+                                          bool *out_present,
+                                          bool *out_wp)
+{
+  os_result res = mock_hc_get_slot_signals(b, out_present, out_wp);
+
+  if (res.code == OS_OK && g_w4_inject_cd_in_signals)
+    {
+      bool prev_isr = g_host_in_isr;
+
+      g_w4_inject_cd_in_signals = false;
+      /* Return present=true so sdmmc_begin_media_op hits snapshot failure. */
+      if (out_present != NULL)
+        {
+          *out_present = true;
+        }
+      g_host_in_isr = true;
+      os_sdmmc_hc_notify_card_detect(&g_sdmmc_slot, false);
+      g_host_in_isr = prev_isr;
+    }
+  return res;
+}
+
+/* [T-W4-SD-3] 1.8V honest OS_UNSUPPORTED, snapshot failure abort cleanup
+ * ([W4-SD-P3-3]), probe_media abort preservation ([W4-SD-P3-2]), and unified
+ * DMA Tier-1 / Tier-2A / Tier-2B sector read/write regression.
+ */
+static int test_w4_1v8_reject_snapshot_abort_and_dma_tiers(void)
+{
+  os_sdmmc_hc_backend_ops snap_ops = k_hc_ops_full;
+  os_sdmmc_slot_caps bad_caps;
+  const os_device_desc *dev;
+  os_block blk = { 0u };
+  uint8_t *axi_tx = g_axi_cpu_cache + 256u;
+  uint8_t *axi_rx = g_axi_cpu_cache + 4096u;
+  uint8_t *dtcm_tx = g_dtcm_arena + CANARY_BYTES;
+  uint8_t *dtcm_rx = g_dtcm_arena + 4096u + CANARY_BYTES;
+  uint32_t op_idx;
+  uint32_t h1;
+  uint32_t h2a;
+  uint32_t h2b;
+  os_result res;
+
+  /* 9.3A: Rule 5 — caps.supports_1v8_signaling == true -> OS_UNSUPPORTED */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G, true, OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY, OS_TRANSPORT_DMA,
+                            50000000u, 1024u, NULL).code == OS_OK);
+  dev = os_platform_find_by_name("sd0");
+  TEST_CHECK(dev != NULL);
+  bad_caps = g_hc.caps;
+  bad_caps.supports_1v8_signaling = true;
+  TEST_CHECK(os_sdmmc_slot_init(&g_sdmmc_slot, dev, &g_hc.base,
+                                &bad_caps).code == OS_UNSUPPORTED);
+  /* Existing slot remained live after rejected init */
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* 9.3B: [W4-SD-P3-3] snapshot failure clears abort flags on read/write/trim */
+  snap_ops.get_slot_signals = w4_wrap_get_slot_signals;
+  for (op_idx = 0u; op_idx < 3u; op_idx++)
+    {
+      sdmmc_sync_priv *priv;
+
+      TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G, true, OS_SDMMC_BUS_WIDTH_4B,
+                                OS_SDMMC_MEDIA_SD_ONLY, OS_TRANSPORT_DMA,
+                                50000000u, 1024u, &snap_ops).code == OS_OK);
+      TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+      g_w4_inject_cd_in_signals = true;
+      if (op_idx == 0u)
+        {
+          res = g_sdmmc_slot.block_hw.ops->read(&g_sdmmc_slot.block_hw, 0u,
+                                                axi_rx, 1u,
+                                                OS_DEADLINE_MS(500));
+        }
+      else if (op_idx == 1u)
+        {
+          res = g_sdmmc_slot.block_hw.ops->write(&g_sdmmc_slot.block_hw, 0u,
+                                                 axi_tx, 1u,
+                                                 OS_DEADLINE_MS(500));
+        }
+      else
+        {
+          res = g_sdmmc_slot.block_hw.ops->trim(&g_sdmmc_slot.block_hw, 0u, 1u,
+                                                OS_DEADLINE_MS(500));
+        }
+      priv = sdmmc_slot_priv(&g_sdmmc_slot);
+      TEST_CHECK(res.code == OS_MEDIA_CHANGED);
+      TEST_CHECK(!__atomic_load_n(&g_sdmmc_slot.abort_requested,
+                                  __ATOMIC_ACQUIRE));
+      TEST_CHECK(__atomic_load_n(&priv->abort_kind, __ATOMIC_ACQUIRE) ==
+                 (uint8_t)SDMMC_ABORT_NONE);
+      TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+    }
+
+  /* 9.3C: [W4-SD-P3-2] probe_media does not prematurely clear abort_requested */
+  {
+    bool present = false;
+    bool ro = false;
+    uint32_t gen = 0u;
+
+    TEST_CHECK(boot_sdmmc_env_ex("/dev/sd0", CARD_SDHC_16G, true, false,
+                                 true, false, true, true,
+                                 OS_SDMMC_BUS_WIDTH_4B, OS_SDMMC_MEDIA_SD_ONLY,
+                                 OS_TRANSPORT_DMA, 50000000u, 1024u,
+                                 NULL).code == OS_OK);
+    TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+    g_sdmmc_slot.block_hw.ops->abort(&g_sdmmc_slot.block_hw);
+    res = g_sdmmc_slot.block_hw.ops->probe_media(&g_sdmmc_slot.block_hw, true,
+                                                 OS_DEADLINE_MS(200),
+                                                 &present, &ro, &gen);
+    TEST_CHECK(res.code == OS_CANCELLED);
+    TEST_CHECK(__atomic_load_n(&g_sdmmc_slot.abort_requested,
+                               __ATOMIC_ACQUIRE));
+    g_sdmmc_slot.block_hw.ops->clear_abort(&g_sdmmc_slot.block_hw);
+    TEST_CHECK(!__atomic_load_n(&g_sdmmc_slot.abort_requested,
+                                __ATOMIC_ACQUIRE));
+    TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+  }
+
+  /* 9.3D: Unified DMA Tier-1, Tier-2A, and Tier-2B sector round-trip */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G, true, OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY, OS_TRANSPORT_DMA,
+                            50000000u, 1024u, NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+
+  /* Tier-1: aligned AXI zero-copy */
+  h1 = g_hc.tier1_zerocopy_hits;
+  fill_pattern(axi_tx, 3u * 512u, 0x21u);
+  memset(axi_rx, 0, 3u * 512u);
+  sync_axi_arena_clean();
+  TEST_CHECK(os_block_write(blk, 2u, axi_tx, 3u, OS_DEADLINE_MS(500)).code ==
+             OS_OK);
+  TEST_CHECK(os_block_read(blk, 2u, axi_rx, 3u, OS_DEADLINE_MS(500)).code ==
+             OS_OK);
+  TEST_CHECK(memcmp(axi_tx, axi_rx, 3u * 512u) == 0);
+  TEST_CHECK(g_hc.tier1_zerocopy_hits >= h1 + 2u);
+
+  /* Tier-2A: DTCM > 2-sector dedicated bounce_buf (multi-step batch + canary) */
+  h2a = g_hc.tier2a_dedic_hits;
+  memset(g_dtcm_arena, CANARY_VAL, sizeof(g_dtcm_arena));
+  fill_pattern(dtcm_tx, 3u * 512u, 0x5Du);
+  memset(dtcm_rx, 0, 3u * 512u);
+  TEST_CHECK(os_block_write(blk, 10u, dtcm_tx, 3u, OS_DEADLINE_MS(500)).code ==
+             OS_OK);
+  TEST_CHECK(os_block_read(blk, 10u, dtcm_rx, 3u, OS_DEADLINE_MS(500)).code ==
+             OS_OK);
+  TEST_CHECK(memcmp(dtcm_tx, dtcm_rx, 3u * 512u) == 0);
+  TEST_CHECK(g_hc.tier2a_dedic_hits >= h2a + 4u);
+  for (op_idx = 0u; op_idx < CANARY_BYTES; op_idx++)
+    {
+      TEST_CHECK(dtcm_rx[-(int)CANARY_BYTES + (int)op_idx] == CANARY_VAL);
+      TEST_CHECK(dtcm_rx[3u * 512u + op_idx] == CANARY_VAL);
+    }
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* Tier-2B: DTCM via chip-shared bounce pool (bounce_bytes == 0) */
+  TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G, true, OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_SD_ONLY, OS_TRANSPORT_DMA,
+                            50000000u, 0u, NULL).code == OS_OK);
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  h2b = g_hc.tier2b_shared_hits;
+  memset(g_dtcm_arena, CANARY_VAL, sizeof(g_dtcm_arena));
+  fill_pattern(dtcm_tx, 2u * 512u, 0x8Eu);
+  memset(dtcm_rx, 0, 2u * 512u);
+  TEST_CHECK(os_block_write(blk, 20u, dtcm_tx, 2u, OS_DEADLINE_MS(500)).code ==
+             OS_OK);
+  TEST_CHECK(os_block_read(blk, 20u, dtcm_rx, 2u, OS_DEADLINE_MS(500)).code ==
+             OS_OK);
+  TEST_CHECK(memcmp(dtcm_tx, dtcm_rx, 2u * 512u) == 0);
+  TEST_CHECK(g_hc.tier2b_shared_hits >= h2b + 2u);
+  for (op_idx = 0u; op_idx < CANARY_BYTES; op_idx++)
+    {
+      TEST_CHECK(dtcm_rx[-(int)CANARY_BYTES + (int)op_idx] == CANARY_VAL);
+      TEST_CHECK(dtcm_rx[2u * 512u + op_idx] == CANARY_VAL);
+    }
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+  return 0;
+}
+
+typedef struct w4_fault_worker_ctx
+{
+  const os_device_desc     *dev;
+  const os_sdmmc_slot_caps *caps;
+  os_block                  blk;
+  uint32_t                  op_kind; /* 0=init_oom 1=reset_oom 2=reset_can 3=read_can */
+  bool                      started;
+  uint32_t                  worker_hits;
+  os_result                 res;
+} w4_fault_worker_ctx;
+
+static DWORD WINAPI w4_cd_hold_worker(LPVOID arg)
+{
+  os_sdmmc_hc_notify_card_detect((os_sdmmc_slot *)arg, false);
+  return 0u;
+}
+
+static DWORD WINAPI w4_fault_inject_worker(LPVOID arg)
+{
+  w4_fault_worker_ctx *ctx = (w4_fault_worker_ctx *)arg;
+
+  host_fault_inject_reset();
+  if (ctx->op_kind == 0u)
+    {
+      host_fault_inject_sem_init_err(-ENOMEM, 1u);
+      ctx->res = os_sdmmc_slot_init(&g_w4_slot, ctx->dev, &g_w4_hc.base,
+                                    ctx->caps);
+      ctx->worker_hits = host_fault_inject_sem_init_hits();
+    }
+  else if (ctx->op_kind == 1u)
+    {
+      host_fault_inject_sem_init_err(-ENOMEM, 3u);
+      __atomic_store_n(&ctx->started, true, __ATOMIC_RELEASE);
+      os_sdmmc_reset_all();
+      ctx->res = OS_RESULT_OK;
+      ctx->worker_hits = host_fault_inject_sem_init_hits();
+    }
+  else if (ctx->op_kind == 2u)
+    {
+      host_fault_inject_sem_wait_err(-ECANCELED, 2u);
+      __atomic_store_n(&ctx->started, true, __ATOMIC_RELEASE);
+      os_sdmmc_reset_all();
+      ctx->res = OS_RESULT_OK;
+      ctx->worker_hits = host_fault_inject_sem_wait_hits();
+    }
+  else
+    {
+      host_fault_inject_sem_wait_err(-ECANCELED, 1u);
+      ctx->res = os_block_read(ctx->blk, 0u, g_axi_cpu_cache + 4096u, 1u,
+                               OS_DEADLINE_MS(2000));
+      ctx->worker_hits = host_fault_inject_sem_wait_hits();
+    }
+  host_fault_inject_reset();
+  return 0u;
+}
+
+/* [T-W4-SD-4] Worker-thread TLS -ENOMEM / -ECANCELED fault injection asserting
+ * worker_hits > 0 across slot_init, drain-on-reset, and async DMA wait paths.
+ */
+static int test_w4_tls_fault_injection_oom_and_canceled(void)
+{
+  const os_sdmmc_slot_caps caps =
+  {
+    .max_bus_width = OS_SDMMC_BUS_WIDTH_1B,
+    .media_policy = OS_SDMMC_MEDIA_SD_ONLY,
+    .max_data_bytes = 64u * OS_SDMMC_SECTOR_BYTES,
+    .removable = true,
+    .has_card_detect = true,
+    .has_card_detect_irq = true,
+    .has_write_protect = false,
+    .supports_1v8_signaling = false
+  };
+  HANDLE wake_entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+  HANDLE wake_release = CreateEventW(NULL, TRUE, FALSE, NULL);
+  w4_fault_worker_ctx fctx;
+  HANDLE th;
+  uint32_t kind;
+
+  TEST_CHECK(wake_entered != NULL && wake_release != NULL);
+  w4_init_standalone_descs();
+
+  /* Worker 1: -ENOMEM inside os_sdmmc_slot_init nxsem_init */
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  memset(&g_w4_slot, 0, sizeof(g_w4_slot));
+  memset(&g_w4_bdev_a, 0, sizeof(g_w4_bdev_a));
+  memset(&g_w4_hc, 0, sizeof(g_w4_hc));
+  g_w4_hc.base.ops = &k_w4_hc_ops;
+  g_w4_hc.slot = &g_w4_slot;
+  g_w4_hc.present = true;
+  g_w4_hc.wake_entered_ev = wake_entered;
+  g_w4_hc.wake_release_ev = wake_release;
+
+  memset(&fctx, 0, sizeof(fctx));
+  fctx.dev = &g_w4_dev_a;
+  fctx.caps = &caps;
+  fctx.op_kind = 0u;
+  th = CreateThread(NULL, 0u, w4_fault_inject_worker, &fctx, 0u, NULL);
+  TEST_CHECK(th != NULL);
+  TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th);
+  TEST_CHECK(fctx.res.code == OS_NO_MEMORY);
+  TEST_CHECK(fctx.worker_hits > 0u);
+  TEST_CHECK(sdmmc_slot_priv(&g_w4_slot)->reg_node.slot == 0u);
+  TEST_CHECK(g_w4_hc.deinit_calls == 0u);
+
+  /* Workers 2 & 3: -ENOMEM (waiter init) & -ECANCELED (guaranteed-post drain)
+   * on os_sdmmc_reset_all() while CD ISR holds notify_ref inside wake_waiters.
+   */
+  for (kind = 1u; kind <= 2u; kind++)
+    {
+      HANDLE cd_th;
+
+      os_block_family_reset();
+      ResetEvent(wake_entered);
+      ResetEvent(wake_release);
+      g_w4_hc.deinit_calls = 0u;
+      g_w4_hc.overlap_in_deinit = 0u;
+      __atomic_store_n(&g_w4_hc.hold_wake, true, __ATOMIC_RELEASE);
+
+      TEST_CHECK(os_sdmmc_slot_init(&g_w4_slot, &g_w4_dev_a, &g_w4_hc.base,
+                                    &caps).code == OS_OK);
+
+      cd_th = CreateThread(NULL, 0u, w4_cd_hold_worker, &g_w4_slot, 0u, NULL);
+      TEST_CHECK(cd_th != NULL);
+      TEST_CHECK(WaitForSingleObject(wake_entered, 1000u) == WAIT_OBJECT_0);
+
+      memset(&fctx, 0, sizeof(fctx));
+      fctx.op_kind = kind;
+      th = CreateThread(NULL, 0u, w4_fault_inject_worker, &fctx, 0u, NULL);
+      TEST_CHECK(th != NULL);
+
+      while (!__atomic_load_n(&fctx.started, __ATOMIC_ACQUIRE))
+        {
+          Sleep(1u);
+        }
+      Sleep(15u);
+      TEST_CHECK(__atomic_load_n(&g_w4_hc.deinit_calls, __ATOMIC_ACQUIRE) == 0u);
+      SetEvent(wake_release);
+
+      TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+      TEST_CHECK(WaitForSingleObject(cd_th, 2000u) == WAIT_OBJECT_0);
+      CloseHandle(th);
+      CloseHandle(cd_th);
+
+      TEST_CHECK(fctx.worker_hits > 0u);
+      TEST_CHECK(g_w4_hc.deinit_calls == 1u);
+      TEST_CHECK(g_w4_hc.overlap_in_deinit == 0u);
+    }
+
+  CloseHandle(wake_entered);
+  CloseHandle(wake_release);
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+
+  /* Worker 4: -ECANCELED during stalled async DMA os_block_read */
+  {
+    os_block blk = { 0u };
+    uint8_t *tx = g_axi_cpu_cache + 256u;
+    uint8_t *rx = g_axi_cpu_cache + 4096u;
+
+    TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G, true, OS_SDMMC_BUS_WIDTH_4B,
+                              OS_SDMMC_MEDIA_SD_ONLY, OS_TRANSPORT_DMA,
+                              50000000u, 2048u, NULL).code == OS_OK);
+    TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+    fill_pattern(tx, OS_SDMMC_SECTOR_BYTES, 0xB4u);
+    sync_axi_arena_clean();
+    TEST_CHECK(os_block_write(blk, 0u, tx, 1u, OS_DEADLINE_MS(500)).code ==
+               OS_OK);
+
+    memset(&fctx, 0, sizeof(fctx));
+    fctx.blk = blk;
+    fctx.op_kind = 3u;
+    g_hc.stall_async_xfer = true;
+    th = CreateThread(NULL, 0u, w4_fault_inject_worker, &fctx, 0u, NULL);
+    TEST_CHECK(th != NULL);
+    TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    g_hc.stall_async_xfer = false;
+
+    TEST_CHECK(fctx.res.code == OS_IO_ERROR);
+    TEST_CHECK(fctx.worker_hits > 0u);
+    TEST_CHECK(g_hc.abort_halt_before_cmd12 && g_hc.card_state == 4u);
+
+    /* Session recovers cleanly and serves next read */
+    memset(rx, 0, OS_SDMMC_SECTOR_BYTES);
+    sync_axi_arena_clean();
+    TEST_CHECK(os_block_read(blk, 0u, rx, 1u, OS_DEADLINE_MS(500)).code ==
+               OS_OK);
+    TEST_CHECK(memcmp(tx, rx, OS_SDMMC_SECTOR_BYTES) == 0);
+    TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+  }
+
+  return 0;
+}
+
+typedef struct gb_sd_init_ctx
+{
+  os_sdmmc_slot            *slot;
+  const os_device_desc     *dev;
+  os_sdmmc_hc_backend      *hc;
+  const os_sdmmc_slot_caps *caps;
+  HANDLE                    go;
+  os_result                 res;
+} gb_sd_init_ctx;
+
+static DWORD WINAPI gb_sd_init_worker(LPVOID arg)
+{
+  gb_sd_init_ctx *ctx = (gb_sd_init_ctx *)arg;
+  WaitForSingleObject(ctx->go, 5000u);
+  ctx->res = os_sdmmc_slot_init(ctx->slot, ctx->dev, ctx->hc, ctx->caps);
+  return 0u;
+}
+
+typedef struct gb_sd_ops_spam_ctx
+{
+  os_sdmmc_slot              *slot;
+  const os_block_backend_ops *ops;
+  volatile bool               stop;
+  uint32_t                    iters;
+  bool                        bad_status;
+} gb_sd_ops_spam_ctx;
+
+static DWORD WINAPI gb_sd_ops_spam_worker(LPVOID arg)
+{
+  gb_sd_ops_spam_ctx *ctx = (gb_sd_ops_spam_ctx *)arg;
+  while (!__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE))
+    {
+      os_block_info info;
+      os_result r = ctx->ops->get_info(&ctx->slot->block_hw, &info);
+      if (r.code != OS_OK && r.code != OS_UNAVAILABLE)
+        {
+          ctx->bad_status = true;
+          break;
+        }
+      if (r.code == OS_OK && info.sector_bytes != OS_SDMMC_SECTOR_BYTES)
+        {
+          ctx->bad_status = true;
+          break;
+        }
+      ctx->ops->clear_abort(&ctx->slot->block_hw);
+      ctx->ops->close(&ctx->slot->block_hw);
+      __atomic_fetch_add(&ctx->iters, 1u, __ATOMIC_RELEASE);
+    }
+  return 0u;
+}
+
+/* Gate B regressions: [SD-P2-1], [SD-P2-2], [SD-P3-1], [SD-P3-2] */
+static int test_gate_b_sdmmc_slot_init_and_resetting_safety(void)
+{
+  const os_sdmmc_slot_caps caps =
+  {
+    .max_bus_width = OS_SDMMC_BUS_WIDTH_1B,
+    .media_policy = OS_SDMMC_MEDIA_SD_ONLY,
+    .max_data_bytes = 64u * OS_SDMMC_SECTOR_BYTES,
+    .removable = true,
+    .has_card_detect = true,
+    .has_card_detect_irq = true,
+    .has_write_protect = false,
+    .supports_1v8_signaling = false
+  };
+  const os_block_backend_ops *saved_ops;
+  HANDLE go;
+  uint32_t iter;
+
+  w4_init_standalone_descs();
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  memset(&g_w4_slot, 0, sizeof(g_w4_slot));
+  memset(&g_w4_bdev_a, 0, sizeof(g_w4_bdev_a));
+  memset(&g_w4_bdev_b, 0, sizeof(g_w4_bdev_b));
+  memset(&g_w4_hc, 0, sizeof(g_w4_hc));
+  g_w4_hc.base.ops = &k_w4_hc_ops;
+  g_w4_hc.slot = &g_w4_slot;
+  g_w4_hc.present = true;
+
+  /* 1) [SD-P2-2] Duplicate os_sdmmc_slot_init returns OS_BUSY without teardown */
+  TEST_CHECK(os_sdmmc_slot_init(&g_w4_slot, &g_w4_dev_a, &g_w4_hc.base,
+                                &caps).code == OS_OK);
+  saved_ops = g_w4_slot.block_hw.ops;
+  TEST_CHECK(saved_ops != NULL);
+  TEST_CHECK(os_sdmmc_slot_init(&g_w4_slot, &g_w4_dev_b, &g_w4_hc.base,
+                                &caps).code == OS_BUSY);
+  TEST_CHECK(g_w4_hc.deinit_calls == 0u);
+  TEST_CHECK(g_w4_slot.dev == &g_w4_dev_a && g_w4_slot.hc == &g_w4_hc.base);
+
+  /* 2) [SD-P3-1] clear_abort preserves async MEDIA_CHANGED abort_requested */
+  {
+    sdmmc_sync_priv *priv = sdmmc_slot_priv(&g_w4_slot);
+    __atomic_store_n(&priv->abort_kind, (uint8_t)SDMMC_ABORT_MEDIA_CHANGED,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&g_w4_slot.abort_requested, true, __ATOMIC_RELEASE);
+    saved_ops->clear_abort(&g_w4_slot.block_hw);
+    TEST_CHECK(__atomic_load_n(&priv->abort_kind, __ATOMIC_ACQUIRE) ==
+               (uint8_t)SDMMC_ABORT_MEDIA_CHANGED);
+    TEST_CHECK(__atomic_load_n(&g_w4_slot.abort_requested, __ATOMIC_ACQUIRE));
+
+    __atomic_store_n(&priv->abort_kind, (uint8_t)SDMMC_ABORT_USER,
+                     __ATOMIC_RELEASE);
+    saved_ops->clear_abort(&g_w4_slot.block_hw);
+    TEST_CHECK(__atomic_load_n(&priv->abort_kind, __ATOMIC_ACQUIRE) ==
+               (uint8_t)SDMMC_ABORT_NONE);
+    TEST_CHECK(!__atomic_load_n(&g_w4_slot.abort_requested, __ATOMIC_ACQUIRE));
+  }
+
+  /* 3) [SD-P2-1] RESETTING-phase close/clear_abort/get_info exit safely */
+  os_block_family_reset();
+  {
+    os_block_info info;
+    memset(&info, 0xA5, sizeof(info));
+    TEST_CHECK(saved_ops->get_info(&g_w4_slot.block_hw, &info).code ==
+               OS_UNAVAILABLE);
+    TEST_CHECK(info.sector_bytes == 0u && info.sector_count == 0u);
+    saved_ops->clear_abort(&g_w4_slot.block_hw);
+    saved_ops->close(&g_w4_slot.block_hw);
+  }
+
+  /* 4) [SD-P2-2] Dual-thread concurrent os_sdmmc_slot_init: strictly 1 OS_OK */
+  go = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(go != NULL);
+  for (iter = 0u; iter < 30u; iter++)
+    {
+      gb_sd_init_ctx c1;
+      gb_sd_init_ctx c2;
+      HANDLE t1;
+      HANDLE t2;
+      uint32_t ok_n;
+      uint32_t busy_n;
+
+      if (iter == 0u)
+        {
+          memset(&g_w4_slot, 0, sizeof(g_w4_slot)); /* first-time cold race */
+        }
+      ResetEvent(go);
+      c1.slot = &g_w4_slot;
+      c1.dev = &g_w4_dev_a;
+      c1.hc = &g_w4_hc.base;
+      c1.caps = &caps;
+      c1.go = go;
+      c1.res = OS_RESULT_OK;
+      c2 = c1;
+      c2.dev = &g_w4_dev_b;
+
+      t1 = CreateThread(NULL, 0u, gb_sd_init_worker, &c1, 0u, NULL);
+      t2 = CreateThread(NULL, 0u, gb_sd_init_worker, &c2, 0u, NULL);
+      TEST_CHECK(t1 != NULL && t2 != NULL);
+      SetEvent(go);
+      TEST_CHECK(WaitForSingleObject(t1, 2000u) == WAIT_OBJECT_0);
+      TEST_CHECK(WaitForSingleObject(t2, 2000u) == WAIT_OBJECT_0);
+      CloseHandle(t1);
+      CloseHandle(t2);
+
+      ok_n = (c1.res.code == OS_OK ? 1u : 0u) + (c2.res.code == OS_OK ? 1u : 0u);
+      busy_n = (c1.res.code == OS_BUSY ? 1u : 0u) +
+               (c2.res.code == OS_BUSY ? 1u : 0u);
+      TEST_CHECK(ok_n == 1u && busy_n == 1u);
+      os_block_family_reset();
+    }
+  CloseHandle(go);
+
+  /* 5) [SD-P2-1] Concurrent close/clear_abort/get_info vs init/reset */
+  {
+    gb_sd_ops_spam_ctx sctx;
+    HANDLE th;
+
+    memset(&sctx, 0, sizeof(sctx));
+    sctx.slot = &g_w4_slot;
+    sctx.ops = saved_ops;
+    th = CreateThread(NULL, 0u, gb_sd_ops_spam_worker, &sctx, 0u, NULL);
+    TEST_CHECK(th != NULL);
+
+    for (iter = 0u; iter < 40u; iter++)
+      {
+        TEST_CHECK(os_sdmmc_slot_init(&g_w4_slot, &g_w4_dev_a, &g_w4_hc.base,
+                                      &caps).code == OS_OK);
+        os_sdmmc_hc_notify_xfer_done(&g_w4_slot, OS_RESULT_OK);
+        os_block_family_reset();
+      }
+
+    __atomic_store_n(&sctx.stop, true, __ATOMIC_RELEASE);
+    TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    TEST_CHECK(!sctx.bad_status && sctx.iters > 0u);
+  }
+
+  host_fs_reset_blockdrivers();
+  return 0;
+}
+
 int main(void)
 {
   int rc = 0;
@@ -4615,6 +5948,36 @@ int main(void)
     }
 
   rc = test_sdmmc_query_presence_and_media_watch();
+  if (rc != 0)
+    {
+      goto cleanup;
+    }
+
+  rc = test_w4_slot_init_reg_window_and_rollback();
+  if (rc != 0)
+    {
+      goto cleanup;
+    }
+
+  rc = test_w4_concurrent_notify_query_vs_reinit_reset();
+  if (rc != 0)
+    {
+      goto cleanup;
+    }
+
+  rc = test_w4_1v8_reject_snapshot_abort_and_dma_tiers();
+  if (rc != 0)
+    {
+      goto cleanup;
+    }
+
+  rc = test_w4_tls_fault_injection_oom_and_canceled();
+  if (rc != 0)
+    {
+      goto cleanup;
+    }
+
+  rc = test_gate_b_sdmmc_slot_init_and_resetting_safety();
   if (rc != 0)
     {
       goto cleanup;

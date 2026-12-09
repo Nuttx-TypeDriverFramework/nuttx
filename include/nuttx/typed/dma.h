@@ -180,11 +180,12 @@ typedef struct os_dma_mapping
   uint8_t    flags;
 } os_dma_mapping;
 
-#define OS_DMA_MAPPING_NONE ((os_dma_mapping){ 0 })
+#define OS_DMA_MAPPING_ACTIVE_MAGIC UINT32_C(0x444D414D) /* "DMAM" */
+#define OS_DMA_MAPPING_NONE         ((os_dma_mapping){ 0 })
 
 static inline bool os_dma_mapping_is_active(const os_dma_mapping *mapping)
 {
-  return mapping != NULL && mapping->state_magic != 0u;
+  return mapping != NULL && mapping->state_magic == OS_DMA_MAPPING_ACTIVE_MAGIC;
 }
 
 typedef struct os_dma_mapping_info
@@ -201,8 +202,11 @@ typedef struct os_dma_mapping_info
 
 typedef struct os_dma_stream
 {
-  const uint8_t *tx_buf;
-  uint8_t *rx_buf;
+  union
+  {
+    const uint8_t *tx;
+    uint8_t *rx;
+  } buf;
   uint32_t total_len;
   uint32_t offset;
   uint32_t mid_start;
@@ -234,6 +238,12 @@ os_result os_dma_set_memory_topology(const os_memory_topology *topo);
 /* Returns immutable boot-installed windows & cache_ops view only
  * (heaps == NULL, heap_count == 0u); query dynamic heaps via
  * os_dma_heap_count() + os_dma_get_heap_info().
+ * Lifetime: NuttX and ISR callers receive a pinned, permanently immutable
+ * view pointer (subsequent policy/topology updates retire it via
+ * copy-on-write without mutating its contents). On Host thread context,
+ * each thread caches one reusable TLS snapshot that stays valid until the
+ * next os_dma_get_memory_topology() call on the same thread, which may
+ * overwrite or reallocate that thread's snapshot after a topology change.
  */
 const os_memory_topology *os_dma_get_memory_topology(void);
 uint32_t os_dma_cache_line_bytes(void);
@@ -312,8 +322,10 @@ os_result os_dma_alloc_from_heap(const char *heap_name,
  */
 os_result os_dma_free(uint8_t *cpu_addr);
 
-/* Atomically update a single memory window's live access & cache policy in
- * place without returning OS_BUSY or invalidating existing pointers.
+/* Atomically update a single memory window's live access & cache policy
+ * without returning OS_BUSY for active mappings or mutating previously
+ * exposed topology views (clones via copy-on-write when exposed, which
+ * requires thread context).
  */
 os_result os_dma_update_window_policy(uintptr_t cpu_base,
                                       size_t size,

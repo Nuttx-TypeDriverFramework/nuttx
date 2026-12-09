@@ -1,3 +1,4 @@
+#include <nuttx/irq.h>
 #include <nuttx/typed/backend/surface.h>
 #include <nuttx/typed/dma.h>
 #include <nuttx/typed/surface.h>
@@ -443,14 +444,20 @@ static int test_all_22_transitions(void)
   TEST_CHECK(os_surface_unmap_cpu(&s).code == OS_OK);
   TEST_CHECK(os_surface_clean_cpu_band(&s, NULL, 0u, 16u, OS_DOMAIN_CORE).code == OS_OK);
 
-  /* #15: map_cpu(WRITE_DISCARD) skips INVALIDATE(H), clears H, sets crop=T */
+  /* #15: map_cpu(WRITE_DISCARD) with H != empty skips INVALIDATE(H), clears H,
+   * and disables cropping (crop=F) so partial dirty_rects force full-frame clean.
+   */
   TEST_CHECK(os_surface_prepare_hw_write(&s, 40u, 80u, OS_DOMAIN_CORE).code == OS_OK);
   reset_log();
   TEST_CHECK(os_surface_map_cpu(&s, OS_SURFACE_MAP_WRITE_DISCARD, &rw).code == OS_OK);
   TEST_CHECK(g_log.inv_calls == 0u);
-  TEST_CHECK(assert_bands(&s, 0u, 600u, 0u, 0u, OS_SURFACE_MAP_STATE_RW, true));
+  TEST_CHECK(assert_bands(&s, 0u, 600u, 0u, 0u, OS_SURFACE_MAP_STATE_RW, false));
   TEST_CHECK(os_surface_unmap_cpu(&s).code == OS_OK);
-  TEST_CHECK(os_surface_clean_cpu_band(&s, NULL, 0u, 16u, OS_DOMAIN_CORE).code == OS_OK);
+  r = (os_rect){ 0u, 40u, 32u, 10u };
+  reset_log();
+  TEST_CHECK(os_surface_clean_cpu_band(&s, &r, 1u, 16u, OS_DOMAIN_CORE).code == OS_OK);
+  TEST_CHECK(g_log.clean_calls == 1u && g_log.clean_bytes == 600u * stride);
+  TEST_CHECK(assert_bands(&s, 0u, 0u, 0u, 0u, OS_SURFACE_MAP_STATE_NONE, false));
 
   /* #16: HW dst -> HW dst -> HW src (0 B sync, union H) */
   reset_log();
@@ -941,6 +948,539 @@ static int test_cacheless_natural_alignment(void)
   return 0;
 }
 
+/* =========================================================================
+ * 7. os_surface_desc_valid() Exhaustive Valid / Invalid Branches
+ * =========================================================================
+ */
+static bool check_desc_invalid_clears_out(const os_surface *s)
+{
+  uintptr_t base = (uintptr_t)0x1234u;
+  uint32_t bpp = 99u;
+  uint32_t used = 0x5678u;
+
+  return !os_surface_desc_valid(s, &base, &bpp, &used) &&
+         base == 0u && bpp == 0u && used == 0u;
+}
+
+static int test_surface_desc_valid_branches(void)
+{
+  os_surface valid_rw;
+  os_surface valid_ro;
+  os_surface bad;
+  uintptr_t base = 0u;
+  uint32_t bpp = 0u;
+  uint32_t used = 0u;
+  uint8_t *rw = NULL;
+
+  memset(&valid_rw, 0, sizeof(valid_rw));
+  valid_rw._addr.rw = g_ext_ram;
+  valid_rw.width = 16u;
+  valid_rw.height = 10u;
+  valid_rw.format = OS_PIXEL_FMT_RGB565;
+  valid_rw.stride_bytes = 32u;
+  valid_rw.size_bytes = 320u;
+  valid_rw.flags = OS_SURFACE_OWNED;
+  valid_rw._map_state = OS_SURFACE_MAP_STATE_NONE;
+
+  /* Valid RW surface with all outputs and with NULL outputs */
+  TEST_CHECK(os_surface_desc_valid(&valid_rw, &base, &bpp, &used));
+  TEST_CHECK(base == (uintptr_t)g_ext_ram && bpp == 2u && used == 320u);
+  TEST_CHECK(os_surface_desc_valid(&valid_rw, NULL, NULL, NULL));
+
+  /* Valid RW surface with slack bytes and adjacent disjoint row bands */
+  bad = valid_rw;
+  bad.size_bytes = 512u;
+  bad._cpu_dirty_y0 = 0u;
+  bad._cpu_dirty_y1 = 4u;
+  bad._hw_dirty_y0 = 4u;
+  bad._hw_dirty_y1 = 10u;
+  bad._map_state = OS_SURFACE_MAP_STATE_RO;
+  TEST_CHECK(os_surface_desc_valid(&bad, &base, &bpp, &used));
+  TEST_CHECK(base == (uintptr_t)g_ext_ram && bpp == 2u && used == 320u);
+
+  /* Valid external read-only surface resolves _addr.ro */
+  memset(&valid_ro, 0, sizeof(valid_ro));
+  valid_ro._addr.ro = g_flash_ro;
+  valid_ro.width = 8u;
+  valid_ro.height = 4u;
+  valid_ro.format = OS_PIXEL_FMT_ARGB8888;
+  valid_ro.stride_bytes = 32u;
+  valid_ro.size_bytes = 128u;
+  valid_ro.flags = (uint8_t)(OS_SURFACE_EXTERNAL | OS_SURFACE_READ_ONLY);
+  TEST_CHECK(os_surface_desc_valid(&valid_ro, &base, &bpp, &used));
+  TEST_CHECK(base == (uintptr_t)g_flash_ro && bpp == 4u && used == 128u);
+
+  /* Exact non-wrapping top-of-address-space boundary is accepted */
+  bad = valid_ro;
+  bad._addr.ro = (const uint8_t *)(uintptr_t)(UINTPTR_MAX - 127u);
+  TEST_CHECK(os_surface_desc_valid(&bad, &base, &bpp, &used));
+  TEST_CHECK(base == (uintptr_t)(UINTPTR_MAX - 127u) && used == 128u);
+
+  /* NULL descriptor */
+  TEST_CHECK(check_desc_invalid_clears_out(NULL));
+
+  /* Unknown flag bits */
+  bad = valid_rw;
+  bad.flags = (uint8_t)0x80u;
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  /* Out-of-range _map_state */
+  bad = valid_rw;
+  bad._map_state = (uint8_t)(OS_SURFACE_MAP_STATE_RO + 1u);
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  bad = valid_rw;
+  bad._map_state = UINT8_MAX;
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  /* Illegal READ_ONLY without EXTERNAL (both plain and DEVICE_MANAGED) */
+  bad = valid_ro;
+  bad.flags = (uint8_t)OS_SURFACE_READ_ONLY;
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+  TEST_CHECK(os_surface_map_cpu(&bad, OS_SURFACE_MAP_READ_WRITE, &rw).code ==
+             OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_surface_prepare_hw_read(&bad, 0u, 1u, OS_DOMAIN_CORE).code ==
+             OS_INVALID_ARGUMENT);
+
+  bad = valid_ro;
+  bad.flags = (uint8_t)(OS_SURFACE_READ_ONLY | OS_SURFACE_DEVICE_MANAGED);
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  /* NULL base pointer (RW and RO) */
+  bad = valid_rw;
+  bad._addr.rw = NULL;
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  bad = valid_ro;
+  bad._addr.ro = NULL;
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  /* Invalid pixel format */
+  bad = valid_rw;
+  bad.format = (os_pixel_format)0u;
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  bad = valid_rw;
+  bad.format = (os_pixel_format)99u;
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  /* Zero geometry / stride / size */
+  bad = valid_rw;
+  bad.width = 0u;
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  bad = valid_rw;
+  bad.height = 0u;
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  bad = valid_rw;
+  bad.stride_bytes = 0u;
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  bad = valid_rw;
+  bad.size_bytes = 0u;
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  /* Stride smaller than width * bpp */
+  bad = valid_rw;
+  bad.stride_bytes = 31u;
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  /* stride_bytes * height uint32_t overflow */
+  bad = valid_rw;
+  bad.height = 4u;
+  bad.stride_bytes = UINT32_C(0x40000001);
+  bad.size_bytes = UINT32_MAX;
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  /* size_bytes smaller than stride_bytes * height */
+  bad = valid_rw;
+  bad.size_bytes = 319u;
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  /* base + size_bytes pointer wrap-around (1 byte past UINTPTR_MAX) */
+  bad = valid_ro;
+  bad._addr.ro = (const uint8_t *)(uintptr_t)(UINTPTR_MAX - 126u);
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  /* Non-canonical C bands: empty non-zero, inverted, past height */
+  bad = valid_rw;
+  bad._cpu_dirty_y0 = 3u;
+  bad._cpu_dirty_y1 = 3u;
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  bad = valid_rw;
+  bad._cpu_dirty_y0 = 5u;
+  bad._cpu_dirty_y1 = 2u;
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  bad = valid_rw;
+  bad._cpu_dirty_y0 = 0u;
+  bad._cpu_dirty_y1 = 11u;
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  /* Non-canonical H bands: empty non-zero, inverted, past height */
+  bad = valid_rw;
+  bad._hw_dirty_y0 = 4u;
+  bad._hw_dirty_y1 = 4u;
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  bad = valid_rw;
+  bad._hw_dirty_y0 = 6u;
+  bad._hw_dirty_y1 = 4u;
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  bad = valid_rw;
+  bad._hw_dirty_y0 = 2u;
+  bad._hw_dirty_y1 = 11u;
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  /* Overlapping C and H bands */
+  bad = valid_rw;
+  bad._cpu_dirty_y0 = 2u;
+  bad._cpu_dirty_y1 = 6u;
+  bad._hw_dirty_y0 = 5u;
+  bad._hw_dirty_y1 = 9u;
+  TEST_CHECK(check_desc_invalid_clears_out(&bad));
+
+  return 0;
+}
+
+/* =========================================================================
+ * 8. WRITE_DISCARD Dual-Control, wrap_ro Short-Circuit & free ISR Priority
+ * =========================================================================
+ */
+static int test_write_discard_and_wrap_ro_shortcircuit(void)
+{
+  const os_surface_spec spec = { 32u, 64u, OS_PIXEL_FMT_A8 };
+  const uint32_t stride = 32u;
+  const os_rect partial = { 0u, 8u, 32u, 4u };
+  os_surface s;
+  os_surface s_dev;
+  os_surface s_ro;
+  os_dma_heap_info hinfo;
+  uint8_t *rw = NULL;
+  os_result res;
+  os_result isr_null_res;
+  os_result isr_int_null_res;
+  os_result isr_free_res;
+  os_result isr_int_free_res;
+
+  TEST_CHECK(setup_wb_topology() == 0);
+  TEST_CHECK(os_surface_alloc_for_master(MASTER_GFX, OS_DMA_ALLOC_FAST, 1u,
+                                         &spec, 0u, OS_DOMAIN_CORE,
+                                         &s).code == OS_OK);
+
+  /* Dual control A (H != empty): skipped_inv == true -> croppable == false */
+  TEST_CHECK(os_surface_prepare_hw_write(&s, 20u, 40u, OS_DOMAIN_CORE).code == OS_OK);
+  reset_log();
+  TEST_CHECK(os_surface_map_cpu(&s, OS_SURFACE_MAP_WRITE_DISCARD, &rw).code == OS_OK);
+  TEST_CHECK(g_log.inv_calls == 0u);
+  TEST_CHECK(assert_bands(&s, 0u, 64u, 0u, 0u, OS_SURFACE_MAP_STATE_RW, false));
+  /* Persistent RW partial clean must still flush full 64 rows */
+  reset_log();
+  TEST_CHECK(os_surface_clean_cpu_band(&s, &partial, 1u, 16u, OS_DOMAIN_CORE).code == OS_OK);
+  TEST_CHECK(g_log.clean_calls == 1u && g_log.clean_bytes == 64u * stride);
+  TEST_CHECK(assert_bands(&s, 0u, 64u, 0u, 0u, OS_SURFACE_MAP_STATE_RW, false));
+  TEST_CHECK(os_surface_unmap_cpu(&s).code == OS_OK);
+  reset_log();
+  TEST_CHECK(os_surface_clean_cpu_band(&s, &partial, 1u, 16u, OS_DOMAIN_CORE).code == OS_OK);
+  TEST_CHECK(g_log.clean_calls == 1u && g_log.clean_bytes == 64u * stride);
+  TEST_CHECK(assert_bands(&s, 0u, 0u, 0u, 0u, OS_SURFACE_MAP_STATE_NONE, false));
+
+  /* Dual control B (H == empty): skipped_inv == false -> croppable == true */
+  reset_log();
+  TEST_CHECK(os_surface_map_cpu(&s, OS_SURFACE_MAP_WRITE_DISCARD, &rw).code == OS_OK);
+  TEST_CHECK(g_log.inv_calls == 0u);
+  TEST_CHECK(assert_bands(&s, 0u, 64u, 0u, 0u, OS_SURFACE_MAP_STATE_RW, true));
+  /* Persistent RW partial clean (LVGL v9 path) flushes ONLY 4 rows */
+  reset_log();
+  TEST_CHECK(os_surface_clean_cpu_band(&s, &partial, 1u, 16u, OS_DOMAIN_CORE).code == OS_OK);
+  TEST_CHECK(g_log.clean_calls == 1u && g_log.clean_bytes == 4u * stride);
+  TEST_CHECK(assert_bands(&s, 0u, 64u, 0u, 0u, OS_SURFACE_MAP_STATE_RW, true));
+  TEST_CHECK(os_surface_unmap_cpu(&s).code == OS_OK);
+  reset_log();
+  TEST_CHECK(os_surface_clean_cpu_band(&s, &partial, 1u, 16u, OS_DOMAIN_CORE).code == OS_OK);
+  TEST_CHECK(g_log.clean_calls == 1u && g_log.clean_bytes == 4u * stride);
+  TEST_CHECK(assert_bands(&s, 0u, 0u, 0u, 0u, OS_SURFACE_MAP_STATE_NONE, false));
+
+  /* wrap_ro(): single-lock RAM fast path -> CPU_DIRTY, Flash RO -> CLEAN */
+  TEST_CHECK(os_surface_wrap_ro(g_ext_ram, stride * 64u, stride, &spec,
+                                &s_ro).code == OS_OK);
+  TEST_CHECK(assert_bands(&s_ro, 0u, 64u, 0u, 0u, OS_SURFACE_MAP_STATE_NONE, false));
+  TEST_CHECK(os_surface_free(&s_ro).code == OS_OK);
+
+  TEST_CHECK(os_surface_wrap_ro(g_flash_ro, stride * 64u, stride, &spec,
+                                &s_ro).code == OS_OK);
+  TEST_CHECK(assert_bands(&s_ro, 0u, 0u, 0u, 0u, OS_SURFACE_MAP_STATE_NONE, false));
+  TEST_CHECK(os_surface_free(&s_ro).code == OS_OK);
+
+  /* wrap_ro(): write-only window fails RW & READ -> OS_PERMISSION_DENIED */
+  TEST_CHECK(os_dma_update_window_policy((uintptr_t)g_guard_none,
+                                         sizeof(g_guard_none),
+                                         OS_MEMORY_ACCESS_WRITE,
+                                         OS_CACHE_POLICY_NONE,
+                                         0u).code == OS_OK);
+  memset(&s_ro, 0xA5, sizeof(s_ro));
+  res = os_surface_wrap_ro(g_guard_none, stride * 16u, stride,
+                           &(os_surface_spec){ 32u, 16u, OS_PIXEL_FMT_A8 },
+                           &s_ro);
+  TEST_CHECK(res.code == OS_PERMISSION_DENIED &&
+             os_surface_cpu_addr_uptr(&s_ro) == 0u);
+
+  /* wrap_ro(): unmapped pointer short-circuits on OS_DMA_UNREACHABLE */
+  memset(&s_ro, 0xA5, sizeof(s_ro));
+  res = os_surface_wrap_ro(g_cacheless_ram, stride * 16u, stride,
+                           &(os_surface_spec){ 32u, 16u, OS_PIXEL_FMT_A8 },
+                           &s_ro);
+  TEST_CHECK(res.code == OS_DMA_UNREACHABLE &&
+             os_surface_cpu_addr_uptr(&s_ro) == 0u);
+
+  /* wrap_ro(): out_surf == NULL rejected with OS_INVALID_ARGUMENT */
+  res = os_surface_wrap_ro(g_ext_ram, stride * 64u, stride, &spec, NULL);
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT && res.domain == OS_DOMAIN_CORE);
+
+  /* surface_free_impl(): NULL / invalid arg takes priority over ISR context */
+  TEST_CHECK(os_surface_alloc_for_master(MASTER_GFX, OS_DMA_ALLOC_FAST, 1u,
+                                         &spec,
+                                         (uint8_t)OS_SURFACE_DEVICE_MANAGED,
+                                         OS_DOMAIN_DISPLAY,
+                                         &s_dev).code == OS_OK);
+  g_host_in_isr = true;
+  isr_null_res = os_surface_free(NULL);
+  isr_int_null_res = os_surface_free_internal(NULL, OS_DOMAIN_DISPLAY);
+  isr_free_res = os_surface_free(&s);
+  isr_int_free_res = os_surface_free_internal(&s_dev, OS_DOMAIN_DISPLAY);
+  g_host_in_isr = false;
+
+  TEST_CHECK(isr_null_res.code == OS_INVALID_ARGUMENT &&
+             isr_null_res.domain == OS_DOMAIN_CORE);
+  TEST_CHECK(isr_int_null_res.code == OS_INVALID_ARGUMENT &&
+             isr_int_null_res.domain == OS_DOMAIN_DISPLAY);
+  TEST_CHECK(isr_free_res.code == OS_INVALID_CONTEXT &&
+             isr_free_res.domain == OS_DOMAIN_CORE);
+  TEST_CHECK(isr_int_free_res.code == OS_INVALID_CONTEXT &&
+             isr_int_free_res.domain == OS_DOMAIN_DISPLAY);
+  TEST_CHECK(os_surface_cpu_addr_uptr(&s) != 0u);
+  TEST_CHECK(os_surface_cpu_addr_uptr(&s_dev) != 0u);
+
+  /* RO without EXTERNAL rejected by free without calling os_dma_free */
+  memset(&s_ro, 0, sizeof(s_ro));
+  s_ro._addr.ro = g_flash_ro;
+  s_ro.flags = (uint8_t)OS_SURFACE_READ_ONLY;
+  res = os_surface_free(&s_ro);
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT && res.domain == OS_DOMAIN_CORE);
+
+  TEST_CHECK(os_surface_free(&s).code == OS_OK);
+  TEST_CHECK(os_surface_free_internal(&s_dev, OS_DOMAIN_DISPLAY).code == OS_OK);
+  memset(&hinfo, 0, sizeof(hinfo));
+  TEST_CHECK(os_dma_get_heap_info(0u, &hinfo, NULL, 0u).code == OS_OK);
+  TEST_CHECK(hinfo.alloc_count == 0u);
+
+  /* wrap_ro(): absent topology short-circuits on OS_UNAVAILABLE */
+  os_dma_reset();
+  memset(&s_ro, 0xA5, sizeof(s_ro));
+  res = os_surface_wrap_ro(g_ext_ram, stride * 16u, stride,
+                           &(os_surface_spec){ 32u, 16u, OS_PIXEL_FMT_A8 },
+                           &s_ro);
+  TEST_CHECK(res.code == OS_UNAVAILABLE &&
+             os_surface_cpu_addr_uptr(&s_ro) == 0u);
+
+  return 0;
+}
+
+static int test_surface_resolve_bus_region(void)
+{
+  static os_memory_window wins[5];
+  os_memory_topology topo;
+  os_surface_spec spec = { 32u, 16u, OS_PIXEL_FMT_A8 };
+  os_surface s_rw;
+  os_surface s_ro;
+  os_surface s_raw;
+  uintptr_t bus_base = (uintptr_t)0xDEADu;
+  uintptr_t pixel_addr = (uintptr_t)0xBEEFu;
+  os_rect full = { 0u, 0u, 32u, 16u };
+  os_rect sub = { 4u, 2u, 8u, 4u };
+  os_rect bad_rect = { 28u, 0u, 8u, 4u };
+  os_result res;
+
+  TEST_CHECK(setup_wb_topology() == 0);
+  TEST_CHECK(os_surface_alloc_for_master(MASTER_GFX, OS_DMA_ALLOC_FAST, 32u,
+                                         &spec, 0u, OS_DOMAIN_GFX2D,
+                                         &s_rw).code == OS_OK);
+  TEST_CHECK(os_surface_wrap_ro(g_flash_ro, 32u * 16u, 32u, &spec,
+                                &s_ro).code == OS_OK);
+
+  /* Invalid arguments clear outputs on entry */
+  res = os_surface_resolve_bus_region(64u, &s_rw, full, 32u,
+                                      true, OS_DOMAIN_GFX2D, &bus_base,
+                                      &pixel_addr);
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT &&
+             res.domain == OS_DOMAIN_GFX2D &&
+             bus_base == 0u && pixel_addr == 0u);
+
+  bus_base = 1u;
+  pixel_addr = 1u;
+  res = os_surface_resolve_bus_region(MASTER_GFX, NULL, full, 32u, true,
+                                      OS_DOMAIN_JPEG, &bus_base, &pixel_addr);
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT && res.domain == OS_DOMAIN_JPEG &&
+             bus_base == 0u && pixel_addr == 0u);
+
+  res = os_surface_resolve_bus_region(MASTER_GFX, &s_rw, bad_rect, 32u, false,
+                                      OS_DOMAIN_GFX2D, &bus_base, &pixel_addr);
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT);
+
+  res = os_surface_resolve_bus_region(MASTER_GFX, &s_rw, full, 0u, true,
+                                      OS_DOMAIN_GFX2D, &bus_base, &pixel_addr);
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT);
+
+  res = os_surface_resolve_bus_region(MASTER_GFX, &s_rw, full, 32u, true,
+                                      OS_DOMAIN_GFX2D, &bus_base, NULL);
+  TEST_CHECK(res.code == OS_INVALID_ARGUMENT && bus_base == 0u);
+
+  /* Translated write & read resolution (with and without out_bus_base) */
+  res = os_surface_resolve_bus_region(MASTER_GFX, &s_rw, sub, 32u, true,
+                                      OS_DOMAIN_GFX2D, &bus_base, &pixel_addr);
+  TEST_CHECK(res.code == OS_OK);
+  TEST_CHECK(bus_base ==
+             os_surface_cpu_addr_uptr(&s_rw) + (uintptr_t)0x10000000u);
+  TEST_CHECK(pixel_addr == bus_base + 2u * s_rw.stride_bytes + 4u);
+
+  pixel_addr = 0u;
+  res = os_surface_resolve_bus_region(MASTER_GFX, &s_rw, sub, 4u, false,
+                                      OS_DOMAIN_JPEG, NULL, &pixel_addr);
+  TEST_CHECK(res.code == OS_OK);
+  TEST_CHECK(pixel_addr == bus_base + 2u * s_rw.stride_bytes + 4u);
+
+  /* Read-only surface rejects write with OS_PERMISSION_DENIED, allows read */
+  res = os_surface_resolve_bus_region(MASTER_GFX, &s_ro, full, 32u, true,
+                                      OS_DOMAIN_GFX2D, &bus_base, &pixel_addr);
+  TEST_CHECK(res.code == OS_PERMISSION_DENIED &&
+             res.domain == OS_DOMAIN_GFX2D);
+  res = os_surface_resolve_bus_region(MASTER_GFX, &s_ro, full, 32u, false,
+                                      OS_DOMAIN_GFX2D, &bus_base, &pixel_addr);
+  TEST_CHECK(res.code == OS_OK && bus_base == (uintptr_t)g_flash_ro &&
+             pixel_addr == (uintptr_t)g_flash_ro);
+
+  /* Write-path misaligned cpu_base & stride_bytes -> OS_ALIGNMENT_ERROR */
+  memset(&s_raw, 0, sizeof(s_raw));
+  s_raw._addr.rw = g_ext_ram + 8u;
+  s_raw.size_bytes = 32u * 16u;
+  s_raw.stride_bytes = 32u;
+  s_raw.format = OS_PIXEL_FMT_A8;
+  s_raw.width = 32u;
+  s_raw.height = 16u;
+  s_raw.flags = (uint8_t)OS_SURFACE_EXTERNAL;
+  res = os_surface_resolve_bus_region(MASTER_GFX, &s_raw, full, 32u, true,
+                                      OS_DOMAIN_JPEG, NULL, &pixel_addr);
+  TEST_CHECK(res.code == OS_ALIGNMENT_ERROR && res.domain == OS_DOMAIN_JPEG);
+
+  s_raw._addr.rw = g_ext_ram;
+  s_raw.stride_bytes = 36u;
+  s_raw.size_bytes = 36u * 16u;
+  res = os_surface_resolve_bus_region(MASTER_GFX, &s_raw, full, 32u, true,
+                                      OS_DOMAIN_JPEG, NULL, &pixel_addr);
+  TEST_CHECK(res.code == OS_ALIGNMENT_ERROR);
+
+  /* Read-path: height == 1 permits unaligned stride; height > 1 rejects */
+  res = os_surface_resolve_bus_region(MASTER_GFX, &s_raw,
+                                      (os_rect){ 0u, 0u, 32u, 1u }, 32u, false,
+                                      OS_DOMAIN_GFX2D, NULL, &pixel_addr);
+  TEST_CHECK(res.code == OS_OK && pixel_addr == (uintptr_t)g_ext_ram);
+  res = os_surface_resolve_bus_region(MASTER_GFX, &s_raw,
+                                      (os_rect){ 0u, 0u, 32u, 2u }, 32u, false,
+                                      OS_DOMAIN_GFX2D, NULL, &pixel_addr);
+  TEST_CHECK(res.code == OS_ALIGNMENT_ERROR);
+
+  /* Unreachable memory & write to RO window preserve OS_DOMAIN_MEMORY */
+  s_raw._addr.rw = g_unreach_ram;
+  s_raw.stride_bytes = 32u;
+  s_raw.size_bytes = 32u * 16u;
+  res = os_surface_resolve_bus_region(MASTER_GFX, &s_raw, full, 32u, false,
+                                      OS_DOMAIN_JPEG, NULL, &pixel_addr);
+  TEST_CHECK(res.code == OS_DMA_UNREACHABLE && res.domain == OS_DOMAIN_MEMORY);
+
+  s_raw._addr.rw = g_flash_ro;
+  res = os_surface_resolve_bus_region(MASTER_GFX, &s_raw, full, 32u, true,
+                                      OS_DOMAIN_JPEG, NULL, &pixel_addr);
+  TEST_CHECK(res.code == OS_PERMISSION_DENIED &&
+             res.domain == OS_DOMAIN_MEMORY);
+
+  TEST_CHECK(os_surface_free(&s_rw).code == OS_OK);
+
+  /* Custom topology: misaligned bus_base (+16) and exact UINTPTR_MAX boundary */
+  os_dma_reset();
+  memset(wins, 0, sizeof(wins));
+  memset(&topo, 0, sizeof(topo));
+
+  wins[0].name = "SHIFTED_BUS";
+  wins[0].cpu_base = (uintptr_t)g_ext_ram;
+  wins[0].dma_base = (uintptr_t)g_ext_ram + 16u;
+  wins[0].size = 4096u;
+  wins[0].master_mask = UINT64_C(1) << MASTER_GFX;
+  wins[0].access = OS_MEMORY_ACCESS_RW;
+  wins[0].cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+  wins[0].cache_line_bytes = CACHE_LINE;
+
+  wins[1].name = "TOP_ADDR";
+  wins[1].cpu_base = (uintptr_t)g_cacheless_ram;
+  wins[1].dma_base = UINTPTR_MAX - (uintptr_t)4095u;
+  wins[1].size = 4096u;
+  wins[1].master_mask = UINT64_C(1) << MASTER_GFX;
+  wins[1].access = OS_MEMORY_ACCESS_RW;
+  wins[1].cache_policy = OS_CACHE_POLICY_NONE;
+  wins[1].cache_line_bytes = 0u;
+
+  topo.windows = wins;
+  topo.window_count = 2u;
+  topo.cache_ops = &g_cache_ops_full;
+  TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+
+  s_raw._addr.rw = g_ext_ram;
+  s_raw.stride_bytes = 64u;
+  s_raw.size_bytes = 64u * 16u;
+  s_raw.width = 64u;
+  s_raw.height = 16u;
+  res = os_surface_resolve_bus_region(MASTER_GFX, &s_raw,
+                                      (os_rect){ 0u, 0u, 16u, 4u }, 32u, true,
+                                      OS_DOMAIN_GFX2D, &bus_base, &pixel_addr);
+  TEST_CHECK(res.code == OS_ALIGNMENT_ERROR);
+  res = os_surface_resolve_bus_region(MASTER_GFX, &s_raw,
+                                      (os_rect){ 0u, 0u, 16u, 4u }, 32u, false,
+                                      OS_DOMAIN_GFX2D, &bus_base, &pixel_addr);
+  TEST_CHECK(res.code == OS_ALIGNMENT_ERROR);
+  res = os_surface_resolve_bus_region(MASTER_GFX, &s_raw,
+                                      (os_rect){ 16u, 0u, 16u, 4u }, 32u, false,
+                                      OS_DOMAIN_GFX2D, &bus_base, &pixel_addr);
+  TEST_CHECK(res.code == OS_OK &&
+             pixel_addr == (uintptr_t)g_ext_ram + 32u);
+
+  /* Exact top-of-address-space non-wrapping span succeeds for write & read */
+  s_raw._addr.rw = g_cacheless_ram;
+  s_raw.stride_bytes = 64u;
+  s_raw.size_bytes = 4096u;
+  s_raw.width = 64u;
+  s_raw.height = 64u;
+  res = os_surface_resolve_bus_region(MASTER_GFX, &s_raw,
+                                      (os_rect){ 63u, 63u, 1u, 1u }, 64u, true,
+                                      OS_DOMAIN_JPEG, &bus_base, &pixel_addr);
+  TEST_CHECK(res.code == OS_OK &&
+             bus_base == UINTPTR_MAX - (uintptr_t)4095u &&
+             pixel_addr == UINTPTR_MAX);
+  res = os_surface_resolve_bus_region(MASTER_GFX, &s_raw,
+                                      (os_rect){ 0u, 0u, 64u, 64u }, 64u, false,
+                                      OS_DOMAIN_JPEG, NULL, &pixel_addr);
+  TEST_CHECK(res.code == OS_OK &&
+             pixel_addr == UINTPTR_MAX - (uintptr_t)4095u);
+
+  os_dma_reset();
+  res = os_surface_resolve_bus_region(MASTER_GFX, &s_raw,
+                                      (os_rect){ 0u, 0u, 16u, 1u }, 1u, false,
+                                      OS_DOMAIN_JPEG, NULL, &pixel_addr);
+  TEST_CHECK(res.code == OS_UNAVAILABLE && res.domain == OS_DOMAIN_MEMORY);
+  return 0;
+}
+
 int main(void)
 {
   if (test_pixel_formats_and_align_math() != 0)
@@ -969,6 +1509,21 @@ int main(void)
     }
 
   if (test_cacheless_natural_alignment() != 0)
+    {
+      return 1;
+    }
+
+  if (test_surface_desc_valid_branches() != 0)
+    {
+      return 1;
+    }
+
+  if (test_write_discard_and_wrap_ro_shortcircuit() != 0)
+    {
+      return 1;
+    }
+
+  if (test_surface_resolve_bus_region() != 0)
     {
       return 1;
     }

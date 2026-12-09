@@ -4,7 +4,10 @@
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 #include <Windows.h>
 
+#include <drivers/typed/core/shared_bus.h>
+#include <host_fault_inject.h>
 #include <nuttx/irq.h>
+#include <nuttx/semaphore.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/typed/backend/i2c.h>
 #include <nuttx/typed/backend/i2c_storage.h>
@@ -15,6 +18,7 @@
 #include <nuttx/typed/provider.h>
 #include <nuttx/typed/types.h>
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -1554,8 +1558,11 @@ static int test_i2c_arbitration_abort_and_close_quiesce(void)
   CloseHandle(th1);
   TEST_CHECK(w1.res.code == OS_CANCELLED);
   TEST_CHECK(g_mock_i2c.abort_calls == 1u);
-  TEST_CHECK(g_mock_i2c.recover_calls == 1u);
-  TEST_CHECK(!g_mock_i2c.bus_stuck);
+  /* Wave 4A [W4-I2C]: OS_CANCELLED skips blocking 50 ms out_fail recovery;
+   * next transfer's i2c_pre_recover() restores the stuck bus before START.
+   */
+  TEST_CHECK(g_mock_i2c.recover_calls == 0u);
+  TEST_CHECK(g_mock_i2c.bus_stuck);
 
   /* 3. os_i2c_close while transfer is in-flight aborts and drains cleanly */
   ResetEvent(g_mock_i2c.enter_event);
@@ -1569,6 +1576,8 @@ static int test_i2c_arbitration_abort_and_close_quiesce(void)
   th1 = CreateThread(NULL, 0u, i2c_write_thread, &w1, 0u, NULL);
   TEST_CHECK(th1 != NULL);
   TEST_CHECK(WaitForSingleObject(g_mock_i2c.enter_event, 1000u) == WAIT_OBJECT_0);
+  TEST_CHECK(g_mock_i2c.recover_calls == 1u);
+  TEST_CHECK(!g_mock_i2c.bus_stuck);
 
   TEST_CHECK(os_i2c_close(h_a, OS_DEADLINE_MS(1000)).code == OS_OK);
   TEST_CHECK(WaitForSingleObject(th1, 1000u) == WAIT_OBJECT_0);
@@ -2440,6 +2449,633 @@ static int test_i2c_unlimited_16_slaves_stress(void)
   return 0;
 }
 
+/* =========================================================================
+ * Wave 4A Regression Tests: [T-W4-I2C-1], [T-W4-I2C-2], poll_abort isolation,
+ *                           padding zero-init, saturation, TLS fault inject
+ * =========================================================================
+ */
+
+typedef struct w4_i2c_hw
+{
+  os_i2c_backend base;
+  os_i2c_bus    *bus;
+  bool           bus_stuck;
+  bool           stick_on_abort;
+  bool           hold_recover;
+  bool           hold_irq;
+  bool           stall_poll;
+  bool           fail_poll_nodomain;
+  bool           fail_irq_nodomain;
+  bool           fail_irq_done_nack_nodomain;
+  bool           fail_recover_nodomain;
+  bool           saw_poll_abort;
+  uint32_t       recover_calls;
+  uint32_t       abort_calls;
+  uint32_t       shutdown_calls;
+  HANDLE         entered_ev;
+  HANDLE         release_ev;
+} w4_i2c_hw;
+
+static bool w4_i2c_is_busy(os_i2c_backend *base)
+{
+  w4_i2c_hw *hw = OS_CONTAINER_OF(base, w4_i2c_hw, base);
+  return __atomic_load_n(&hw->bus_stuck, __ATOMIC_ACQUIRE);
+}
+
+static os_result w4_i2c_recover(os_i2c_backend *base, os_deadline deadline)
+{
+  w4_i2c_hw *hw = OS_CONTAINER_OF(base, w4_i2c_hw, base);
+  (void)deadline;
+  __atomic_fetch_add(&hw->recover_calls, 1u, __ATOMIC_RELAXED);
+  if (hw->hold_recover)
+    {
+      if (hw->entered_ev != NULL)
+        {
+          SetEvent(hw->entered_ev);
+        }
+      if (hw->release_ev != NULL)
+        {
+          (void)WaitForSingleObject(hw->release_ev, 5000u);
+        }
+    }
+  if (hw->fail_recover_nodomain)
+    {
+      hw->fail_recover_nodomain = false;
+      return (os_result){ OS_IO_ERROR, 0u, 0u, (uint32_t)OS_I2C_ERR_BUS_STUCK };
+    }
+  __atomic_store_n(&hw->bus_stuck, false, __ATOMIC_RELEASE);
+  return OS_RESULT_OK;
+}
+
+static os_result w4_i2c_step_poll(os_i2c_backend *base,
+                                  const os_i2c_step_desc *step,
+                                  const uint8_t *tx_buf,
+                                  uint8_t *rx_buf,
+                                  os_deadline deadline,
+                                  const volatile bool *abort_flag)
+{
+  w4_i2c_hw *hw = OS_CONTAINER_OF(base, w4_i2c_hw, base);
+  (void)tx_buf;
+  (void)deadline;
+  if (hw->fail_poll_nodomain)
+    {
+      hw->fail_poll_nodomain = false;
+      return (os_result){ OS_IO_ERROR, 0u, 0u, (uint32_t)OS_I2C_ERR_BUS_ERROR };
+    }
+  if (__atomic_load_n(&hw->stall_poll, __ATOMIC_ACQUIRE))
+    {
+      if (hw->entered_ev != NULL)
+        {
+          SetEvent(hw->entered_ev);
+        }
+      while (WaitForSingleObject(hw->release_ev, 2u) == WAIT_TIMEOUT)
+        {
+          if (abort_flag != NULL &&
+              __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE))
+            {
+              __atomic_store_n(&hw->saw_poll_abort, true, __ATOMIC_RELEASE);
+              return (os_result){ OS_CANCELLED, 0u, 0u, 0u };
+            }
+        }
+    }
+  if (rx_buf != NULL && step->len > 0u)
+    {
+      memset(rx_buf, 0x55u, step->len);
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result w4_i2c_step_irq(os_i2c_backend *base,
+                                 const os_i2c_step_desc *step,
+                                 const uint8_t *tx_buf,
+                                 uint8_t *rx_buf)
+{
+  w4_i2c_hw *hw = OS_CONTAINER_OF(base, w4_i2c_hw, base);
+  (void)tx_buf;
+  if (hw->fail_irq_nodomain)
+    {
+      hw->fail_irq_nodomain = false;
+      return (os_result){ OS_IO_ERROR, 0u, 0u, (uint32_t)OS_I2C_ERR_ARBITRATION_LOST };
+    }
+  if (hw->hold_irq)
+    {
+      if (hw->entered_ev != NULL)
+        {
+          SetEvent(hw->entered_ev);
+        }
+      return OS_RESULT_OK;
+    }
+  if (hw->fail_irq_done_nack_nodomain)
+    {
+      hw->fail_irq_done_nack_nodomain = false;
+      os_i2c_backend_step_done(
+        hw->bus,
+        (os_result){ OS_IO_ERROR, 0u, 0u, (uint32_t)OS_I2C_ERR_NACK_ADDR });
+      return OS_RESULT_OK;
+    }
+  if (rx_buf != NULL && step->len > 0u)
+    {
+      memset(rx_buf, 0x33u, step->len);
+    }
+  os_i2c_backend_step_done(hw->bus, OS_RESULT_OK);
+  return OS_RESULT_OK;
+}
+
+static void w4_i2c_abort(os_i2c_backend *base)
+{
+  w4_i2c_hw *hw = OS_CONTAINER_OF(base, w4_i2c_hw, base);
+  __atomic_fetch_add(&hw->abort_calls, 1u, __ATOMIC_RELAXED);
+  if (hw->stick_on_abort)
+    {
+      __atomic_store_n(&hw->bus_stuck, true, __ATOMIC_RELEASE);
+    }
+}
+
+static os_result w4_i2c_shutdown(os_i2c_backend *base)
+{
+  w4_i2c_hw *hw = OS_CONTAINER_OF(base, w4_i2c_hw, base);
+  __atomic_fetch_add(&hw->shutdown_calls, 1u, __ATOMIC_RELAXED);
+  return OS_RESULT_OK;
+}
+
+static const os_i2c_backend_ops g_w4_i2c_ops =
+{
+  .step_poll   = w4_i2c_step_poll,
+  .step_irq    = w4_i2c_step_irq,
+  .recover_bus = w4_i2c_recover,
+  .is_bus_busy = w4_i2c_is_busy,
+  .abort       = w4_i2c_abort,
+  .shutdown    = w4_i2c_shutdown
+};
+
+typedef struct w4_i2c_open_ctx
+{
+  const os_device_desc *dev;
+  os_i2c_slave_config   cfg;
+  HANDLE                go_ev;
+  os_i2c                h;
+  os_result             res;
+} w4_i2c_open_ctx;
+
+static DWORD WINAPI w4_i2c_open_thread(LPVOID arg)
+{
+  w4_i2c_open_ctx *ctx = (w4_i2c_open_ctx *)arg;
+  if (ctx->go_ev != NULL)
+    {
+      (void)WaitForSingleObject(ctx->go_ev, 2000u);
+    }
+  ctx->res = os_i2c_open_device(ctx->dev, &ctx->cfg, &ctx->h);
+  return 0u;
+}
+
+static DWORD WINAPI w4_i2c_delayed_set_event(LPVOID arg)
+{
+  HANDLE ev = (HANDLE)arg;
+  Sleep(10u);
+  SetEvent(ev);
+  return 0u;
+}
+
+typedef struct w4_i2c_xfer_ctx
+{
+  os_i2c    h;
+  bool      inject_enomem;
+  bool      inject_ecanceled;
+  os_result res;
+  uint32_t  worker_hits;
+} w4_i2c_xfer_ctx;
+
+static DWORD WINAPI w4_i2c_xfer_thread(LPVOID arg)
+{
+  w4_i2c_xfer_ctx *ctx = (w4_i2c_xfer_ctx *)arg;
+  uint8_t tx[2] = { 0x10u, 0x20u };
+
+  if (ctx->inject_enomem || ctx->inject_ecanceled)
+    {
+      host_fault_inject_reset();
+      if (ctx->inject_enomem)
+        {
+          host_fault_inject_sem_init_err(-ENOMEM, 1u);
+        }
+      else
+        {
+          host_fault_inject_sem_wait_err(-ECANCELED, 1u);
+        }
+    }
+
+  ctx->res = os_i2c_write(ctx->h, tx, sizeof(tx), OS_DEADLINE_MS(1000));
+
+  if (ctx->inject_enomem)
+    {
+      ctx->worker_hits = host_fault_inject_sem_init_hits();
+      host_fault_inject_reset();
+    }
+  else if (ctx->inject_ecanceled)
+    {
+      ctx->worker_hits = host_fault_inject_sem_wait_hits();
+      host_fault_inject_reset();
+    }
+  return 0u;
+}
+
+/* [T-W4-I2C-1] first_open slow recover_bus vs os_i2c_family_reset rollback,
+ * counter reset on reopen, saturating counters, busy re-register, concurrent
+ * duplicate address open & concurrent duplicate close.
+ */
+static int test_i2c_first_open_slow_recover_reset_rollback_and_counters(void)
+{
+  static os_i2c_dev idev;
+  static os_i2c_family_config_t fcfg;
+  static os_device_desc dev;
+  static w4_i2c_hw hw;
+  struct mock_i2c_clk_cfg clk_cfg = { 1u };
+  os_resource res_list[1];
+  w4_i2c_open_ctx octx;
+  HANDLE th_open;
+  HANDLE th_rel;
+  os_i2c h = OS_I2C_INVALID;
+  os_i2c_state st;
+  const os_i2c_slave_config scfg = { 0x50u };
+  uint8_t byte = 0x5Au;
+
+  os_i2c_family_reset();
+  memset(&idev, 0, sizeof(idev));
+  memset(&fcfg, 0, sizeof(fcfg));
+  memset(&dev, 0, sizeof(dev));
+  memset(&hw, 0, sizeof(hw));
+  memset(res_list, 0, sizeof(res_list));
+  g_i2c_clk_enables = 0u;
+  g_i2c_clk_disables = 0u;
+
+  res_list[0].kind = OS_RESOURCE_CLOCK;
+  res_list[0].provider = &g_mock_i2c_clk_prov.base;
+  res_list[0].config = (const uint8_t *)&clk_cfg;
+  res_list[0].config_size = sizeof(clk_cfg);
+
+  fcfg.speed_hz = 400000u;
+  fcfg.auto_recover = true;
+  fcfg.dma.tx_mode = OS_TRANSPORT_IRQ;
+  fcfg.dma.rx_mode = OS_TRANSPORT_IRQ;
+
+  dev.name = "i2c_w4_rollback";
+  dev.family = OS_FAMILY_I2C;
+  dev.state = OS_DEVICE_STATE_READY;
+  dev.runtime = (uint8_t *)&idev;
+  dev.family_config = (uint8_t *)&fcfg;
+  dev.resources = res_list;
+  dev.resource_count = 1u;
+
+  hw.base.ops = &g_w4_i2c_ops;
+  hw.bus_stuck = true;
+  hw.hold_recover = true;
+  hw.entered_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  hw.release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(hw.entered_ev != NULL && hw.release_ev != NULL);
+
+  hw.bus = os_i2c_backend_register(&dev, &hw.base);
+  TEST_CHECK(hw.bus != NULL);
+
+  memset(&octx, 0, sizeof(octx));
+  octx.dev = &dev;
+  octx.cfg = scfg;
+  th_open = CreateThread(NULL, 0u, w4_i2c_open_thread, &octx, 0u, NULL);
+  TEST_CHECK(th_open != NULL);
+  TEST_CHECK(WaitForSingleObject(hw.entered_ev, 2000u) == WAIT_OBJECT_0);
+
+  th_rel = CreateThread(NULL, 0u, w4_i2c_delayed_set_event, hw.release_ev, 0u, NULL);
+  TEST_CHECK(th_rel != NULL);
+  os_i2c_family_reset();
+
+  TEST_CHECK(WaitForSingleObject(th_rel, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(th_open, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th_rel);
+  CloseHandle(th_open);
+
+  TEST_CHECK(octx.res.code == OS_UNAVAILABLE);
+  TEST_CHECK(octx.h.v == 0u);
+  TEST_CHECK(hw.shutdown_calls == 1u);
+  TEST_CHECK(g_i2c_clk_enables == 1u && g_i2c_clk_disables == 1u);
+
+  /* Re-register without zeroing idev; verify counters saturate & reset on reopen */
+  hw.hold_recover = false;
+  hw.bus_stuck = false;
+  hw.bus = os_i2c_backend_register(&dev, &hw.base);
+  TEST_CHECK(hw.bus != NULL);
+  TEST_CHECK(os_i2c_open_device(&dev, &scfg, &h).code == OS_OK);
+  TEST_CHECK(os_i2c_backend_register(&dev, &hw.base) == NULL);
+
+  idev.bus.tx_count = UINT32_MAX;
+  idev.bus.nack_addr_count = UINT32_MAX;
+  idev.bus.arlo_count = UINT32_MAX;
+  idev.bus.recover_count = UINT32_MAX;
+
+  TEST_CHECK(os_i2c_write(h, &byte, 1u, OS_DEADLINE_MS(100)).code == OS_OK);
+  hw.fail_irq_done_nack_nodomain = true;
+  TEST_CHECK(os_i2c_write(h, &byte, 1u, OS_DEADLINE_MS(100)).code == OS_IO_ERROR);
+  hw.fail_irq_nodomain = true;
+  TEST_CHECK(os_i2c_write(h, &byte, 1u, OS_DEADLINE_MS(100)).code == OS_IO_ERROR);
+  TEST_CHECK(os_i2c_recover_bus(h, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  TEST_CHECK(os_i2c_get_state(h, &st).code == OS_OK);
+  TEST_CHECK(st.tx_count == UINT32_MAX);
+  TEST_CHECK(st.nack_addr_count == UINT32_MAX);
+  TEST_CHECK(st.arlo_count == UINT32_MAX);
+  TEST_CHECK(st.recover_count == UINT32_MAX);
+
+  /* Close and reopen -> all 7 counters must be reset to 0 */
+  TEST_CHECK(os_i2c_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_i2c_open_device(&dev, &scfg, &h).code == OS_OK);
+  TEST_CHECK(os_i2c_get_state(h, &st).code == OS_OK);
+  TEST_CHECK(st.tx_count == 0u && st.nack_addr_count == 0u &&
+             st.nack_data_count == 0u && st.arlo_count == 0u &&
+             st.berr_count == 0u && st.timeout_count == 0u &&
+             st.recover_count == 0u);
+
+  /* domain == 0 IRQ & step_done errors must normalize AND increment counters */
+  {
+    os_result r;
+    hw.fail_irq_done_nack_nodomain = true;
+    r = os_i2c_write(h, &byte, 1u, OS_DEADLINE_MS(100));
+    TEST_CHECK(r.code == OS_IO_ERROR && r.domain == OS_DOMAIN_I2C &&
+               os_i2c_result_detail(r) == OS_I2C_ERR_NACK_ADDR);
+    hw.fail_irq_nodomain = true;
+    r = os_i2c_write(h, &byte, 1u, OS_DEADLINE_MS(100));
+    TEST_CHECK(r.code == OS_IO_ERROR && r.domain == OS_DOMAIN_I2C &&
+               os_i2c_result_detail(r) == OS_I2C_ERR_ARBITRATION_LOST);
+    TEST_CHECK(os_i2c_get_state(h, &st).code == OS_OK);
+    TEST_CHECK(st.nack_addr_count == 1u && st.arlo_count == 1u);
+  }
+  TEST_CHECK(os_i2c_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+
+  /* Concurrent duplicate address open -> 1 OS_OK + 3 OS_BUSY; dup close -> 1 OK + 1 NOT_FOUND */
+  {
+    w4_i2c_open_ctx race[4];
+    HANDLE th[4];
+    HANDLE go_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    os_i2c winner = OS_I2C_INVALID;
+    uint32_t ok_cnt = 0u;
+    uint32_t busy_cnt = 0u;
+    uint32_t i;
+
+    TEST_CHECK(go_ev != NULL);
+    for (i = 0u; i < 4u; i++)
+      {
+        memset(&race[i], 0, sizeof(race[i]));
+        race[i].dev = &dev;
+        race[i].cfg.addr = 0x52u;
+        race[i].go_ev = go_ev;
+        th[i] = CreateThread(NULL, 0u, w4_i2c_open_thread, &race[i], 0u, NULL);
+        TEST_CHECK(th[i] != NULL);
+      }
+    SetEvent(go_ev);
+    for (i = 0u; i < 4u; i++)
+      {
+        TEST_CHECK(WaitForSingleObject(th[i], 2000u) == WAIT_OBJECT_0);
+        CloseHandle(th[i]);
+        if (race[i].res.code == OS_OK)
+          {
+            ok_cnt++;
+            winner = race[i].h;
+          }
+        else if (race[i].res.code == OS_BUSY)
+          {
+            busy_cnt++;
+          }
+      }
+    CloseHandle(go_ev);
+    TEST_CHECK(ok_cnt == 1u && busy_cnt == 3u && winner.v != 0u);
+
+    {
+      i2c_close_worker_ctx cctx[2];
+      HANDLE cth[2];
+      HANDLE cgo = CreateEventW(NULL, TRUE, FALSE, NULL);
+      uint32_t c_ok = 0u;
+      uint32_t c_nf = 0u;
+
+      TEST_CHECK(cgo != NULL);
+      for (i = 0u; i < 2u; i++)
+        {
+          memset(&cctx[i], 0, sizeof(cctx[i]));
+          cctx[i].h = winner;
+          cctx[i].deadline = OS_DEADLINE_MS(500);
+          cctx[i].start_event = cgo;
+          cth[i] = CreateThread(NULL, 0u, i2c_close_thread, &cctx[i], 0u, NULL);
+          TEST_CHECK(cth[i] != NULL);
+        }
+      SetEvent(cgo);
+      for (i = 0u; i < 2u; i++)
+        {
+          TEST_CHECK(WaitForSingleObject(cth[i], 2000u) == WAIT_OBJECT_0);
+          CloseHandle(cth[i]);
+          if (cctx[i].res.code == OS_OK)
+            {
+              c_ok++;
+            }
+          else if (cctx[i].res.code == OS_NOT_FOUND)
+            {
+              c_nf++;
+            }
+        }
+      CloseHandle(cgo);
+      TEST_CHECK(c_ok == 1u && c_nf == 1u);
+    }
+  }
+
+  os_i2c_family_reset();
+  CloseHandle(hw.entered_ev);
+  CloseHandle(hw.release_ev);
+  return 0;
+}
+
+/* [T-W4-I2C-2] OS_CANCELLED/reset skips 50 ms recover_bus, get_info/get_state
+ * zero-initialize padding bytes, poll abort does not post sem or crosstalk,
+ * domain == 0 normalization, and worker TLS fault injection.
+ */
+static int test_i2c_cancel_no_recover_padding_poll_abort_and_domain_norm(void)
+{
+  static os_i2c_dev idev;
+  static os_i2c_family_config_t fcfg;
+  static os_device_desc dev;
+  static w4_i2c_hw hw;
+  os_typed_shared_bus *shared;
+  os_i2c h_a = OS_I2C_INVALID;
+  os_i2c h_b = OS_I2C_INVALID;
+  const os_i2c_slave_config cfg_a = { 0x50u };
+  const os_i2c_slave_config cfg_b = { 0x51u };
+  w4_i2c_xfer_ctx wa;
+  w4_i2c_xfer_ctx wf;
+  HANDLE th_a;
+  HANDLE th_f;
+  uint8_t byte = 0x7Eu;
+  os_result res;
+
+  /* Part A: IRQ mode OS_CANCELLED (abort & reset) must NOT invoke recover_bus */
+  os_i2c_family_reset();
+  memset(&idev, 0, sizeof(idev));
+  memset(&fcfg, 0, sizeof(fcfg));
+  memset(&dev, 0, sizeof(dev));
+  memset(&hw, 0, sizeof(hw));
+
+  fcfg.speed_hz = 400000u;
+  fcfg.auto_recover = true;
+  fcfg.dma.tx_mode = OS_TRANSPORT_IRQ;
+  fcfg.dma.rx_mode = OS_TRANSPORT_IRQ;
+  dev.name = "i2c_w4_cancel";
+  dev.family = OS_FAMILY_I2C;
+  dev.state = OS_DEVICE_STATE_READY;
+  dev.runtime = (uint8_t *)&idev;
+  dev.family_config = (uint8_t *)&fcfg;
+  hw.base.ops = &g_w4_i2c_ops;
+  hw.stick_on_abort = true;
+  hw.hold_irq = true;
+  hw.entered_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  hw.release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(hw.entered_ev != NULL && hw.release_ev != NULL);
+
+  hw.bus = os_i2c_backend_register(&dev, &hw.base);
+  TEST_CHECK(hw.bus != NULL);
+  TEST_CHECK(os_i2c_open_device(&dev, &cfg_a, &h_a).code == OS_OK);
+
+  /* Padding zero-initialization check for get_info and get_state */
+  {
+    union
+    {
+      os_i2c_info info;
+      uint8_t     raw[sizeof(os_i2c_info)];
+    } uinfo;
+    union
+    {
+      os_i2c_state st;
+      uint8_t      raw[sizeof(os_i2c_state)];
+    } ust;
+    size_t k;
+
+    memset(uinfo.raw, 0xA5, sizeof(uinfo.raw));
+    TEST_CHECK(os_i2c_get_info(h_a, &uinfo.info).code == OS_OK);
+    for (k = offsetof(os_i2c_info, auto_recover) + sizeof(uinfo.info.auto_recover);
+         k < sizeof(uinfo.raw); k++)
+      {
+        TEST_CHECK(uinfo.raw[k] == 0u);
+      }
+
+    memset(ust.raw, 0xA5, sizeof(ust.raw));
+    TEST_CHECK(os_i2c_get_state(h_a, &ust.st).code == OS_OK);
+    for (k = offsetof(os_i2c_state, bus_busy) + sizeof(ust.st.bus_busy);
+         k < sizeof(ust.raw); k++)
+      {
+        TEST_CHECK(ust.raw[k] == 0u);
+      }
+  }
+
+  /* Abort in-flight IRQ transfer with stick_on_abort=true -> recover_calls==0 */
+  memset(&wa, 0, sizeof(wa));
+  wa.h = h_a;
+  th_a = CreateThread(NULL, 0u, w4_i2c_xfer_thread, &wa, 0u, NULL);
+  TEST_CHECK(th_a != NULL);
+  TEST_CHECK(WaitForSingleObject(hw.entered_ev, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(os_i2c_abort(h_a).code == OS_OK);
+  TEST_CHECK(WaitForSingleObject(th_a, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th_a);
+  TEST_CHECK(wa.res.code == OS_CANCELLED && wa.res.domain == OS_DOMAIN_I2C);
+  TEST_CHECK(hw.abort_calls == 1u);
+  TEST_CHECK(hw.recover_calls == 0u);
+  TEST_CHECK(hw.bus_stuck);
+
+  /* family_reset during in-flight IRQ transfer also skips out_fail recover */
+  hw.bus_stuck = false;
+  hw.recover_calls = 0u;
+  ResetEvent(hw.entered_ev);
+  memset(&wa, 0, sizeof(wa));
+  wa.h = h_a;
+  th_a = CreateThread(NULL, 0u, w4_i2c_xfer_thread, &wa, 0u, NULL);
+  TEST_CHECK(th_a != NULL);
+  TEST_CHECK(WaitForSingleObject(hw.entered_ev, 2000u) == WAIT_OBJECT_0);
+  os_i2c_family_reset();
+  TEST_CHECK(WaitForSingleObject(th_a, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th_a);
+  TEST_CHECK(wa.res.code == OS_CANCELLED);
+  TEST_CHECK(hw.recover_calls == 0u);
+
+  /* Part B: POLL mode abort isolation, zero spurious sem token, TLS fault, domain norm */
+  memset(&idev, 0, sizeof(idev));
+  fcfg.dma.tx_mode = OS_TRANSPORT_POLL;
+  fcfg.dma.rx_mode = OS_TRANSPORT_POLL;
+  hw.bus_stuck = false;
+  hw.hold_irq = false;
+  hw.stick_on_abort = false;
+  hw.saw_poll_abort = false;
+  ResetEvent(hw.entered_ev);
+  ResetEvent(hw.release_ev);
+
+  hw.bus = os_i2c_backend_register(&dev, &hw.base);
+  TEST_CHECK(hw.bus != NULL);
+  shared = (os_typed_shared_bus *)(uintptr_t)hw.bus->sync_storage;
+  TEST_CHECK(os_i2c_open_device(&dev, &cfg_a, &h_a).code == OS_OK);
+  TEST_CHECK(os_i2c_open_device(&dev, &cfg_b, &h_b).code == OS_OK);
+
+  __atomic_store_n(&hw.stall_poll, true, __ATOMIC_RELEASE);
+  memset(&wa, 0, sizeof(wa));
+  wa.h = h_a;
+  th_a = CreateThread(NULL, 0u, w4_i2c_xfer_thread, &wa, 0u, NULL);
+  TEST_CHECK(th_a != NULL);
+  TEST_CHECK(WaitForSingleObject(hw.entered_ev, 2000u) == WAIT_OBJECT_0);
+
+  /* Abort sibling session h_b -> must NOT set h_a's poll_abort or post sem */
+  TEST_CHECK(os_i2c_abort(h_b).code == OS_OK);
+  Sleep(15u);
+  TEST_CHECK(WaitForSingleObject(th_a, 0u) == WAIT_TIMEOUT);
+  TEST_CHECK(!__atomic_load_n(&hw.saw_poll_abort, __ATOMIC_ACQUIRE));
+  TEST_CHECK(nxsem_trywait(&shared->xfer_done_sem) != 0);
+
+  /* TLS fault injection inside real blocked worker on contended h_b */
+  memset(&wf, 0, sizeof(wf));
+  wf.h = h_b;
+  wf.inject_enomem = true;
+  th_f = CreateThread(NULL, 0u, w4_i2c_xfer_thread, &wf, 0u, NULL);
+  TEST_CHECK(th_f != NULL);
+  TEST_CHECK(WaitForSingleObject(th_f, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th_f);
+  TEST_CHECK(wf.worker_hits > 0u);
+  TEST_CHECK(wf.res.code == OS_NO_MEMORY && wf.res.domain == OS_DOMAIN_I2C);
+
+  memset(&wf, 0, sizeof(wf));
+  wf.h = h_b;
+  wf.inject_ecanceled = true;
+  th_f = CreateThread(NULL, 0u, w4_i2c_xfer_thread, &wf, 0u, NULL);
+  TEST_CHECK(th_f != NULL);
+  TEST_CHECK(WaitForSingleObject(th_f, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th_f);
+  TEST_CHECK(wf.worker_hits > 0u);
+  TEST_CHECK(wf.res.code == OS_IO_ERROR && wf.res.domain == OS_DOMAIN_I2C);
+
+  /* Abort owner h_a -> wakes poll without posting xfer_done_sem */
+  TEST_CHECK(os_i2c_abort(h_a).code == OS_OK);
+  TEST_CHECK(WaitForSingleObject(th_a, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th_a);
+  TEST_CHECK(__atomic_load_n(&hw.saw_poll_abort, __ATOMIC_ACQUIRE));
+  TEST_CHECK(wa.res.code == OS_CANCELLED && wa.res.domain == OS_DOMAIN_I2C);
+  TEST_CHECK(nxsem_trywait(&shared->xfer_done_sem) != 0);
+
+  /* domain == 0 normalization on step_poll and recover_bus */
+  __atomic_store_n(&hw.stall_poll, false, __ATOMIC_RELEASE);
+  hw.fail_poll_nodomain = true;
+  res = os_i2c_write(h_a, &byte, 1u, OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_I2C &&
+             os_i2c_result_detail(res) == OS_I2C_ERR_BUS_ERROR);
+
+  hw.fail_recover_nodomain = true;
+  res = os_i2c_recover_bus(h_a, OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_I2C &&
+             os_i2c_result_detail(res) == OS_I2C_ERR_BUS_STUCK);
+
+  TEST_CHECK(os_i2c_close(h_a, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_i2c_close(h_b, OS_DEADLINE_MS(200)).code == OS_OK);
+  os_i2c_family_reset();
+  CloseHandle(hw.entered_ev);
+  CloseHandle(hw.release_ev);
+  return 0;
+}
+
 int main(void)
 {
   if (test_i2c_sessions_and_lifecycle() != 0)
@@ -2478,6 +3114,16 @@ int main(void)
     }
 
   if (test_i2c_unlimited_16_slaves_stress() != 0)
+    {
+      return 1;
+    }
+
+  if (test_i2c_first_open_slow_recover_reset_rollback_and_counters() != 0)
+    {
+      return 1;
+    }
+
+  if (test_i2c_cancel_no_recover_padding_poll_abort_and_domain_norm() != 0)
     {
       return 1;
     }

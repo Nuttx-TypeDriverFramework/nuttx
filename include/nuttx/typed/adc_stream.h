@@ -77,8 +77,12 @@ typedef struct os_adc_stream_state
   uint64_t total_frames;
   uint32_t overrun_count;
   uint32_t error_count;
+  uint32_t queued_frames;
   bool     calibrated;
 } os_adc_stream_state;
+
+_Static_assert(sizeof(os_adc_stream_state) == 24u,
+               "os_adc_stream_state must remain 24 bytes");
 
 /* Lifecycle, listener, and streaming read */
 os_result os_adc_stream_open(const os_adc_stream_alias *alias,

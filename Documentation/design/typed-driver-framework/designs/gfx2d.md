@@ -276,7 +276,7 @@ stateDiagram-v2
 | 12 | `map_cpu_rect([0,10))` + `map_cpu_rect([590,600))` → `present(dirty=[0,10))` | `([0,600), ∅, NONE, F)` | 因 `crop == F`，**强制 `CLEAN([0,600))`** | `(∅, ∅, NONE, F)` | 封堵包围盒合并导致的漏 Clean |
 | 13 | `map_cpu(RW)`（从 `CLEAN` 或 `HW_DIRTY`） | `(∅, H, NONE, F)` | 若 `H ≠ ∅`：`INVALIDATE(H)` | `([0,h), ∅, RW, T)` | `crop=T` 保留 `present(dirty)` 30× 提速 |
 | 14 | `map_cpu(RW)`（已有 `crop=F` 未清 `C`） | `([10,20), ∅, NONE, F)` | 无 | `([0,h), ∅, RW, F)` | **继承 `crop=F`**，防遗弃旧 `[10,20)` |
-| 15 | `map_cpu(WRITE_DISCARD)` 整面覆写 | `(∅, H, NONE, F)` | 跳过 `INVALIDATE`（仅限整面覆写） | `([0,h), ∅, RW, T)` | `map_cpu_rect()` 禁用 `WRITE_DISCARD` |
+| 15 | `map_cpu(WRITE_DISCARD)` 整面覆写 | `(∅, H, NONE, F)` | 跳过 `INVALIDATE`（仅限整面覆写） | `H ≠ ∅ → ([0,h), ∅, RW, F)`；`H = ∅ → ([0,h), ∅, RW, T)` | `H ≠ ∅` 跳过 `INVALIDATE` 时禁裁剪防漏刷；`H = ∅` 保 LVGL 局部脏带加速；`map_cpu_rect()` 禁用 `WRITE_DISCARD` |
 | 16 | `GFX2D(dst) -> GFX2D(dst / src)`（同批或跨批） | `(∅, H, NONE, F)` | **无（0 B）** | `(∅, H ∪ r, NONE, F)` | 单主控 `AXI INI5` 保序 |
 | 17 | `GFX2D(dst) -> present(HW_SCANOUT)` | `(∅, [0,600), NONE, F)` | **无（0 B）** | `(∅, [0,600), NONE, F)` | 直写 `CFBAR + VBR`（**< 1 µs**）；保留 `H` |
 | 18 | `MIXED -> present(HW_SCANOUT)` | `([10,20), [100,120), NONE, F)` | **仅 `CLEAN([10,20))`** | `(∅, [100,120), NONE, F)` | 保留 `H` 防后续 CPU 读旧缓存 |

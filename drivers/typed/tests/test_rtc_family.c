@@ -18,6 +18,9 @@
 #include <nuttx/typed/rtc.h>
 #include <nuttx/typed/types.h>
 
+#include <errno.h>
+#include <host_fault_inject.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -132,6 +135,11 @@ typedef struct mock_rtc_hw
   bool                fire_isr_inside_set_alarm;
   os_result           set_alarm_ret;
   os_result           get_time_ret;
+  os_result           backup_ret;
+  os_result           calib_ret;
+  atomic_bool         hold_get_time;
+  atomic_bool         in_get_time;
+  atomic_bool         release_get_time;
 } mock_rtc_hw;
 
 static os_result mock_get_time(os_rtc_backend *backend,
@@ -143,6 +151,12 @@ static os_result mock_get_time(os_rtc_backend *backend,
   os_result ret;
 
   (void)deadline;
+  atomic_store(&m->in_get_time, true);
+  while (atomic_load(&m->hold_get_time) && !atomic_load(&m->release_get_time))
+    {
+      test_sleep_ms(1u);
+    }
+
   flags = spin_lock_irqsave(&m->lock);
   m->get_time_calls++;
   ret = m->get_time_ret;
@@ -231,13 +245,18 @@ static os_result mock_backup_read(os_rtc_backend *backend,
                                   os_deadline deadline)
 {
   mock_rtc_hw *m = OS_CONTAINER_OF(backend, mock_rtc_hw, base);
+  os_result ret;
   irqstate_t flags;
 
   (void)deadline;
   flags = spin_lock_irqsave(&m->lock);
-  *out_value = m->backup[index];
+  ret = m->backup_ret;
+  if (ret.code == OS_OK)
+    {
+      *out_value = m->backup[index];
+    }
   spin_unlock_irqrestore(&m->lock, flags);
-  return OS_RESULT_OK;
+  return ret;
 }
 
 static os_result mock_backup_write(os_rtc_backend *backend,
@@ -246,13 +265,18 @@ static os_result mock_backup_write(os_rtc_backend *backend,
                                    os_deadline deadline)
 {
   mock_rtc_hw *m = OS_CONTAINER_OF(backend, mock_rtc_hw, base);
+  os_result ret;
   irqstate_t flags;
 
   (void)deadline;
   flags = spin_lock_irqsave(&m->lock);
-  m->backup[index] = value;
+  ret = m->backup_ret;
+  if (ret.code == OS_OK)
+    {
+      m->backup[index] = value;
+    }
   spin_unlock_irqrestore(&m->lock, flags);
-  return OS_RESULT_OK;
+  return ret;
 }
 
 static os_result mock_set_calib(os_rtc_backend *backend,
@@ -260,13 +284,18 @@ static os_result mock_set_calib(os_rtc_backend *backend,
                                 os_deadline deadline)
 {
   mock_rtc_hw *m = OS_CONTAINER_OF(backend, mock_rtc_hw, base);
+  os_result ret;
   irqstate_t flags;
 
   (void)deadline;
   flags = spin_lock_irqsave(&m->lock);
-  m->calib_ppb = ppb;
+  ret = m->calib_ret;
+  if (ret.code == OS_OK)
+    {
+      m->calib_ppb = ppb;
+    }
   spin_unlock_irqrestore(&m->lock, flags);
-  return OS_RESULT_OK;
+  return ret;
 }
 
 static os_result mock_get_calib(os_rtc_backend *backend,
@@ -274,13 +303,18 @@ static os_result mock_get_calib(os_rtc_backend *backend,
                                 os_deadline deadline)
 {
   mock_rtc_hw *m = OS_CONTAINER_OF(backend, mock_rtc_hw, base);
+  os_result ret;
   irqstate_t flags;
 
   (void)deadline;
   flags = spin_lock_irqsave(&m->lock);
-  *out_ppb = m->calib_ppb;
+  ret = m->calib_ret;
+  if (ret.code == OS_OK)
+    {
+      *out_ppb = m->calib_ppb;
+    }
   spin_unlock_irqrestore(&m->lock, flags);
-  return OS_RESULT_OK;
+  return ret;
 }
 
 static const os_rtc_backend_ops g_ops_full =
@@ -319,6 +353,11 @@ static void fixture_init(rtc_fixture *f,
   spin_lock_init(&f->hw.lock);
   f->hw.get_time_ret = OS_RESULT_OK;
   f->hw.set_alarm_ret = OS_RESULT_OK;
+  f->hw.backup_ret = OS_RESULT_OK;
+  f->hw.calib_ret = OS_RESULT_OK;
+  atomic_store(&f->hw.hold_get_time, false);
+  atomic_store(&f->hw.in_get_time, false);
+  atomic_store(&f->hw.release_get_time, false);
   f->hw.base.initial_calendar_valid = initial_cal_valid;
 
   if (full_caps)
@@ -483,11 +522,18 @@ static int test_uninit_caps_and_bounds(void)
   fixture_init(&f, "rtc0", true, false, true);
   TEST_CHECK(os_rtc_register_device(&f.desc, &f.hw.base).code == OS_OK);
 
-  /* Duplicate registration must be rejected with OS_BUSY */
-  TEST_CHECK(os_rtc_register_device(&f.desc, &f.hw.base).code == OS_BUSY);
+  /* Unified register_or_update contract (rtc.md §3.2):
+   * idle re-registration succeeds atomically; cross-device reuse & active
+   * session re-registration return OS_BUSY.
+   */
+  TEST_CHECK(os_rtc_register_device(&f.desc, &f.hw.base).code == OS_OK);
+  fixture_init(&f_min, "rtc_other", false, true, false);
+  TEST_CHECK(os_rtc_register_device(&f_min.desc, &f.hw.base).code == OS_BUSY);
 
-  /* Multi-session open */
+  /* Multi-session open + active-session re-register rejection */
   TEST_CHECK(os_rtc_open_device(&f.desc, &h).code == OS_OK);
+  TEST_CHECK(os_rtc_register_device(&f.desc, &f_min.hw.base).code == OS_BUSY);
+  TEST_CHECK(f_min.hw.base.owner == NULL);
   TEST_CHECK(os_rtc_open_device(&f.desc, &h2).code == OS_OK);
   TEST_CHECK(h.v != h2.v);
 
@@ -868,6 +914,547 @@ static int test_post_boot_wallclock(void)
   return 0;
 }
 
+/* =========================================================================
+ * Test 6: Wave 2A [T-W2-RTC-1] close() Never Holds lifecycle_lock in Phase 2
+ * =========================================================================
+ */
+
+typedef struct rtc_slow_op_ctx
+{
+  os_rtc      h;
+  bool        do_close;
+  atomic_bool started;
+  atomic_bool done;
+  os_result   res;
+} rtc_slow_op_ctx;
+
+static test_thread_ret_t TEST_THREAD_CALL rtc_slow_op_worker(void *arg)
+{
+  rtc_slow_op_ctx *ctx = (rtc_slow_op_ctx *)arg;
+  atomic_store(&ctx->started, true);
+  if (ctx->do_close)
+    {
+      ctx->res = os_rtc_close(ctx->h, OS_DEADLINE_MS(5000));
+    }
+  else
+    {
+      os_rtc_time t;
+      memset(&t, 0, sizeof(t));
+      ctx->res = os_rtc_get_time(ctx->h, &t, OS_DEADLINE_MS(5000));
+    }
+  atomic_store(&ctx->done, true);
+  return TEST_THREAD_RET_ZERO;
+}
+
+typedef struct rtc_reset_fault_ctx
+{
+  int         inject_err;
+  uint32_t    inject_count;
+  uint32_t    worker_hits;
+  atomic_bool started;
+  atomic_bool done;
+} rtc_reset_fault_ctx;
+
+static test_thread_ret_t TEST_THREAD_CALL rtc_reset_fault_worker(void *arg)
+{
+  rtc_reset_fault_ctx *ctx = (rtc_reset_fault_ctx *)arg;
+
+  host_fault_inject_reset();
+  if (ctx->inject_count > 0u)
+    {
+      host_fault_inject_sem_wait_err(ctx->inject_err, ctx->inject_count);
+    }
+  atomic_store(&ctx->started, true);
+  os_rtc_family_reset();
+  ctx->worker_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  atomic_store(&ctx->done, true);
+  return TEST_THREAD_RET_ZERO;
+}
+
+static int test_wave2a_close_no_lifecycle_starvation(void)
+{
+  rtc_fixture f;
+  os_rtc ha = OS_RTC_INVALID;
+  os_rtc hb = OS_RTC_INVALID;
+  os_rtc_state st;
+  rtc_slow_op_ctx gctx;
+  rtc_slow_op_ctx cctx;
+  rtc_reset_fault_ctx rctx;
+  test_thread_t tg;
+  test_thread_t tc;
+  test_thread_t tr;
+  uint32_t tries;
+
+  os_rtc_family_reset();
+  fixture_init(&f, "rtc0", false, true, true);
+  f.hw.now = (os_rtc_time){ 2026u, 12u, 8u, 10u, 0u, 0u, 2u, 0u };
+  TEST_CHECK(os_rtc_register_device(&f.desc, &f.hw.base).code == OS_OK);
+  TEST_CHECK(os_rtc_open_device(&f.desc, &ha).code == OS_OK);
+
+  atomic_store(&f.hw.hold_get_time, true);
+  atomic_store(&f.hw.in_get_time, false);
+  atomic_store(&f.hw.release_get_time, false);
+
+  memset(&gctx, 0, sizeof(gctx));
+  gctx.h = ha;
+  TEST_CHECK(test_thread_start(&tg, rtc_slow_op_worker, &gctx));
+  while (!atomic_load(&f.hw.in_get_time))
+    {
+      test_sleep_ms(1u);
+    }
+
+  memset(&cctx, 0, sizeof(cctx));
+  cctx.h = ha;
+  cctx.do_close = true;
+  TEST_CHECK(test_thread_start(&tc, rtc_slow_op_worker, &cctx));
+  for (tries = 0u; tries < 200u; tries++)
+    {
+      if (os_rtc_get_state(ha, &st).code == OS_NOT_FOUND)
+        {
+          break;
+        }
+      test_sleep_ms(1u);
+    }
+  TEST_CHECK(tries < 200u);
+  TEST_CHECK(!atomic_load(&cctx.done));
+
+  /* Sibling open() & close() MUST NOT stall while ha waits in Phase 2 */
+  TEST_CHECK(os_rtc_open_device(&f.desc, &hb).code == OS_OK);
+  TEST_CHECK(os_rtc_close(hb, OS_DEADLINE_MS(200)).code == OS_OK);
+
+  /* Concurrent family_reset() with spurious OS_OK marks unregistered right away
+   * instead of starving on lifecycle_lock held by close(ha).
+   */
+  memset(&rctx, 0, sizeof(rctx));
+  rctx.inject_err = 0;
+  rctx.inject_count = 3u;
+  TEST_CHECK(test_thread_start(&tr, rtc_reset_fault_worker, &rctx));
+  while (!atomic_load(&rctx.started))
+    {
+      test_sleep_ms(1u);
+    }
+  for (tries = 0u; tries < 200u; tries++)
+    {
+      os_rtc probe = OS_RTC_INVALID;
+      if (os_rtc_open_device(&f.desc, &probe).code == OS_UNAVAILABLE)
+        {
+          break;
+        }
+      if (probe.v != 0u)
+        {
+          (void)os_rtc_close(probe, OS_DEADLINE_MS(100));
+        }
+      test_sleep_ms(1u);
+    }
+  TEST_CHECK(tries < 200u);
+  test_sleep_ms(10u);
+  TEST_CHECK(!atomic_load(&rctx.done));
+
+  atomic_store(&f.hw.release_get_time, true);
+  TEST_CHECK(test_thread_join(tg));
+  TEST_CHECK(test_thread_join(tc));
+  TEST_CHECK(test_thread_join(tr));
+  TEST_CHECK(gctx.res.code == OS_OK);
+  TEST_CHECK(cctx.res.code == OS_OK);
+  TEST_CHECK(rctx.worker_hits == 3u);
+  TEST_CHECK(f.hw.base.owner == NULL);
+  return 0;
+}
+
+/* =========================================================================
+ * Test 7: Wave 2A [T-W2-RTC-2] Watcher Drain + Spurious OS_OK Waiter
+ * =========================================================================
+ */
+
+typedef struct rtc_blocking_watcher
+{
+  os_rtc_watcher watcher;
+  atomic_bool    in_cb;
+  atomic_bool    release_cb;
+  atomic_bool    cb_exited;
+} rtc_blocking_watcher;
+
+static void blocking_on_alarm(os_rtc_watcher *self,
+                              const os_rtc_alarm_event *ev)
+{
+  rtc_blocking_watcher *bw =
+    OS_CONTAINER_OF(self, rtc_blocking_watcher, watcher);
+  (void)ev;
+  atomic_store(&bw->in_cb, true);
+  while (!atomic_load(&bw->release_cb))
+    {
+      test_sleep_ms(1u);
+    }
+  atomic_store(&bw->cb_exited, true);
+}
+
+static test_thread_ret_t TEST_THREAD_CALL fire_alarm0_worker(void *arg)
+{
+  os_rtc_backend *hw = (os_rtc_backend *)arg;
+  os_rtc_backend_on_alarm(hw, 0u);
+  return TEST_THREAD_RET_ZERO;
+}
+
+typedef struct rtc_rm_watcher_ctx
+{
+  os_rtc                h;
+  rtc_blocking_watcher *bw;
+  atomic_bool           started;
+  atomic_bool           done;
+  bool                  done_early;
+  os_result             res;
+} rtc_rm_watcher_ctx;
+
+static test_thread_ret_t TEST_THREAD_CALL rm_watcher_worker(void *arg)
+{
+  rtc_rm_watcher_ctx *ctx = (rtc_rm_watcher_ctx *)arg;
+  atomic_store(&ctx->started, true);
+  ctx->res = os_rtc_remove_watcher(ctx->h, &ctx->bw->watcher);
+  ctx->done_early = !atomic_load(&ctx->bw->cb_exited);
+  atomic_store(&ctx->done, true);
+  return TEST_THREAD_RET_ZERO;
+}
+
+typedef struct rtc_spurious_wait_ctx
+{
+  os_rtc             h;
+  uint32_t           worker_hits;
+  atomic_bool        started;
+  atomic_bool        done;
+  os_rtc_alarm_event ev;
+  os_result          res;
+} rtc_spurious_wait_ctx;
+
+static test_thread_ret_t TEST_THREAD_CALL spurious_wait_alarm_worker(void *arg)
+{
+  rtc_spurious_wait_ctx *ctx = (rtc_spurious_wait_ctx *)arg;
+
+  host_fault_inject_reset();
+  host_fault_inject_sem_wait_err(0, 2u);
+  atomic_store(&ctx->started, true);
+  ctx->res = os_rtc_wait_alarm(ctx->h, OS_RTC_EV_ALARM_0, &ctx->ev,
+                               OS_DEADLINE_MS(2000));
+  ctx->worker_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  atomic_store(&ctx->done, true);
+  return TEST_THREAD_RET_ZERO;
+}
+
+static int test_wave2a_watcher_close_and_reset_spurious(void)
+{
+  rtc_fixture f;
+  os_rtc h = OS_RTC_INVALID;
+  rtc_blocking_watcher *bw;
+  rtc_reset_fault_ctx rctx;
+  rtc_rm_watcher_ctx rmctx;
+  rtc_spurious_wait_ctx wctx;
+  test_thread_t tf;
+  test_thread_t tr;
+  test_thread_t trm;
+  test_thread_t tw;
+
+  os_rtc_family_reset();
+  fixture_init(&f, "rtc0", false, true, true);
+  TEST_CHECK(os_rtc_register_device(&f.desc, &f.hw.base).code == OS_OK);
+  TEST_CHECK(os_rtc_open_device(&f.desc, &h).code == OS_OK);
+
+  /* Subtest A: wait_alarm ignores spurious OS_OK while still linked */
+  memset(&wctx, 0, sizeof(wctx));
+  wctx.h = h;
+  TEST_CHECK(test_thread_start(&tw, spurious_wait_alarm_worker, &wctx));
+  while (!atomic_load(&wctx.started))
+    {
+      test_sleep_ms(1u);
+    }
+  test_sleep_ms(15u);
+  TEST_CHECK(!atomic_load(&wctx.done));
+  os_rtc_backend_on_alarm(&f.hw.base, 0u);
+  TEST_CHECK(test_thread_join(tw));
+  TEST_CHECK(wctx.res.code == OS_OK && wctx.ev.alarm_id == 0u);
+  TEST_CHECK(wctx.worker_hits == 2u);
+
+  /* Subtest B: watcher_count > 0 rejects close, and 2-pass reset drains
+   * watcher safely under spurious OS_OK while racing remove_watcher().
+   */
+  bw = (rtc_blocking_watcher *)malloc(sizeof(*bw));
+  TEST_CHECK(bw != NULL);
+  memset(bw, 0, sizeof(*bw));
+  bw->watcher.on_alarm = blocking_on_alarm;
+  TEST_CHECK(os_rtc_add_watcher(h, &bw->watcher, OS_RTC_EV_ALARM_0).code ==
+             OS_OK);
+  TEST_CHECK(os_rtc_close(h, OS_DEADLINE_MS(50)).code == OS_BUSY);
+
+  TEST_CHECK(test_thread_start(&tf, fire_alarm0_worker, &f.hw.base));
+  while (!atomic_load(&bw->in_cb))
+    {
+      test_sleep_ms(1u);
+    }
+
+  memset(&rctx, 0, sizeof(rctx));
+  rctx.inject_err = 0;
+  rctx.inject_count = 3u;
+  TEST_CHECK(test_thread_start(&tr, rtc_reset_fault_worker, &rctx));
+  while (!atomic_load(&rctx.started))
+    {
+      test_sleep_ms(1u);
+    }
+  test_sleep_ms(10u);
+
+  memset(&rmctx, 0, sizeof(rmctx));
+  rmctx.h = h;
+  rmctx.bw = bw;
+  TEST_CHECK(test_thread_start(&trm, rm_watcher_worker, &rmctx));
+  while (!atomic_load(&rmctx.started))
+    {
+      test_sleep_ms(1u);
+    }
+  test_sleep_ms(12u);
+  TEST_CHECK(!atomic_load(&rctx.done));
+  TEST_CHECK(!atomic_load(&rmctx.done));
+
+  atomic_store(&bw->release_cb, true);
+  TEST_CHECK(test_thread_join(tf));
+  TEST_CHECK(test_thread_join(trm));
+  TEST_CHECK(!rmctx.done_early);
+  free(bw);
+  TEST_CHECK(test_thread_join(tr));
+  TEST_CHECK(rctx.worker_hits == 3u);
+  TEST_CHECK(f.hw.base.owner == NULL);
+  return 0;
+}
+
+/* =========================================================================
+ * Test 8: Wave 2A [T-W2-RTC-3] Bounded Unique Session IDs & rtc_exec_hw_op
+ * =========================================================================
+ */
+
+static int test_wave2a_session_ids_and_exec_hw_op(void)
+{
+  enum { k_sess_cnt = 72 };
+  rtc_fixture f;
+  os_rtc handles[k_sess_cnt];
+  os_rtc_state st;
+  uint32_t bval = 0u;
+  int32_t ppb = 0;
+  os_result res;
+  size_t i;
+  size_t j;
+
+  os_rtc_family_reset();
+  fixture_init(&f, "rtc0", false, true, true);
+  TEST_CHECK(os_rtc_register_device(&f.desc, &f.hw.base).code == OS_OK);
+
+  /* Distinct non-zero session_id for every live handle (no duplicate IDs) */
+  for (i = 0u; i < (size_t)k_sess_cnt; i++)
+    {
+      TEST_CHECK(os_rtc_open_device(&f.desc, &handles[i]).code == OS_OK);
+      TEST_CHECK((handles[i].v & 0xFFFFu) != 0u);
+      TEST_CHECK((handles[i].v >> 16) != 0u);
+      for (j = 0u; j < i; j++)
+        {
+          TEST_CHECK((handles[i].v & 0xFFFFu) != (handles[j].v & 0xFFFFu));
+        }
+    }
+
+  TEST_CHECK(os_rtc_get_state(handles[0], &st).code == OS_OK);
+  TEST_CHECK(st.open_sessions == (uint8_t)k_sess_cnt);
+
+  /* Unified rtc_exec_hw_op error normalization & error_count accounting */
+  TEST_CHECK(os_rtc_backup_read(handles[0], 0u, NULL,
+                                OS_DEADLINE_MS(50)).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_rtc_get_calibration_ppb(handles[0], NULL,
+                                        OS_DEADLINE_MS(50)).code ==
+             OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_rtc_backup_write(handles[0], 32u, 1u,
+                                 OS_DEADLINE_MS(50)).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_rtc_set_calibration_ppb(handles[0], 999999,
+                                        OS_DEADLINE_MS(50)).code ==
+             OS_INVALID_ARGUMENT);
+
+  TEST_CHECK(os_rtc_get_state(handles[0], &st).code == OS_OK);
+  TEST_CHECK(st.error_count == 0u);
+
+  f.hw.backup_ret = (os_result){ OS_IO_ERROR, 0u, 0u, OS_RTC_ERR_BUS_IO };
+  res = os_rtc_backup_read(handles[0], 0u, &bval, OS_DEADLINE_MS(50));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_RTC &&
+             os_rtc_result_detail(res) == OS_RTC_ERR_BUS_IO);
+  res = os_rtc_backup_write(handles[0], 0u, 0x55u, OS_DEADLINE_MS(50));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_RTC);
+  f.hw.backup_ret = OS_RESULT_OK;
+
+  f.hw.calib_ret = (os_result){ OS_IO_ERROR, 0u, 0u, OS_RTC_ERR_BUS_IO };
+  res = os_rtc_set_calibration_ppb(handles[0], 100, OS_DEADLINE_MS(50));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_RTC);
+  res = os_rtc_get_calibration_ppb(handles[0], &ppb, OS_DEADLINE_MS(50));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_RTC);
+  f.hw.calib_ret = OS_RESULT_OK;
+
+  TEST_CHECK(os_rtc_get_state(handles[0], &st).code == OS_OK);
+  TEST_CHECK(st.error_count == 4u);
+
+  for (i = 0u; i < (size_t)k_sess_cnt; i++)
+    {
+      TEST_CHECK(os_rtc_close(handles[i], OS_DEADLINE_MS(200)).code == OS_OK);
+      TEST_CHECK(os_rtc_close(handles[i], OS_DEADLINE_IMMEDIATE).code ==
+                 OS_NOT_FOUND);
+    }
+
+  os_rtc_family_reset();
+  return 0;
+}
+
+static int test_reregister_alarm_count_shrink_and_lazy_hw_lock(void)
+{
+  rtc_fixture f;
+  os_rtc h = OS_RTC_INVALID;
+  os_rtc_alarm_config acfg;
+  os_rtc_state st;
+
+  os_rtc_family_reset();
+  fixture_init(&f, "rtc0", false, true, true);
+  f.hw.now = (os_rtc_time){ 2026u, 12u, 7u, 12u, 0u, 0u, 1u, 0u };
+  TEST_CHECK(os_rtc_register_device(&f.desc, &f.hw.base).code == OS_OK);
+
+  /* Arm both alarm 0 and alarm 1, close, shrink alarm_count 2 -> 1 */
+  TEST_CHECK(os_rtc_open_device(&f.desc, &h).code == OS_OK);
+  memset(&acfg, 0, sizeof(acfg));
+  acfg.mode = OS_RTC_ALARM_ONCE_AT;
+  acfg.time = (os_rtc_time){ 2026u, 12u, 7u, 12u, 0u, 30u, 0u, 0u };
+  TEST_CHECK(os_rtc_set_alarm(h, 0u, &acfg, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_rtc_set_alarm(h, 1u, &acfg, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_rtc_get_state(h, &st).code == OS_OK);
+  TEST_CHECK(st.alarm_armed_mask == (OS_RTC_EV_ALARM_0 | OS_RTC_EV_ALARM_1));
+  TEST_CHECK(os_rtc_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* Same-backend idle re-register must skip nxsem_init and trim armed bit 1 */
+  f.hw.base.info.alarm_count = 1u;
+  host_fault_inject_reset();
+  host_fault_inject_sem_init_err(-ENOMEM, 1u);
+  TEST_CHECK(os_rtc_register_device(&f.desc, &f.hw.base).code == OS_OK);
+  TEST_CHECK(host_fault_inject_sem_init_hits() == 0u);
+  host_fault_inject_reset();
+
+  TEST_CHECK(os_rtc_open_device(&f.desc, &h).code == OS_OK);
+  TEST_CHECK(os_rtc_get_state(h, &st).code == OS_OK);
+  TEST_CHECK(st.alarm_armed_mask == OS_RTC_EV_ALARM_0);
+  TEST_CHECK(os_rtc_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* Re-expand to 2 alarms, fire both, shrink 2 -> 1 -> fired bit 1 trimmed */
+  f.hw.base.info.alarm_count = 2u;
+  TEST_CHECK(os_rtc_register_device(&f.desc, &f.hw.base).code == OS_OK);
+  TEST_CHECK(os_rtc_open_device(&f.desc, &h).code == OS_OK);
+  TEST_CHECK(os_rtc_set_alarm(h, 1u, &acfg, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_rtc_backend_on_alarm(&f.hw.base, 0u);
+  os_rtc_backend_on_alarm(&f.hw.base, 1u);
+  TEST_CHECK(os_rtc_get_state(h, &st).code == OS_OK);
+  TEST_CHECK(st.alarm_fired_mask == (OS_RTC_EV_ALARM_0 | OS_RTC_EV_ALARM_1));
+  TEST_CHECK(os_rtc_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  f.hw.base.info.alarm_count = 1u;
+  TEST_CHECK(os_rtc_register_device(&f.desc, &f.hw.base).code == OS_OK);
+  TEST_CHECK(os_rtc_open_device(&f.desc, &h).code == OS_OK);
+  TEST_CHECK(os_rtc_get_state(h, &st).code == OS_OK);
+  TEST_CHECK(st.alarm_armed_mask == 0u &&
+             st.alarm_fired_mask == OS_RTC_EV_ALARM_0);
+  TEST_CHECK(os_rtc_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* Shrink to 0 alarms (drop OS_RTC_CAP_ALARM) -> all alarm bits cleared */
+  f.hw.base.info.caps &= ~(uint32_t)OS_RTC_CAP_ALARM;
+  f.hw.base.info.alarm_count = 0u;
+  TEST_CHECK(os_rtc_register_device(&f.desc, &f.hw.base).code == OS_OK);
+  TEST_CHECK(os_rtc_open_device(&f.desc, &h).code == OS_OK);
+  TEST_CHECK(os_rtc_get_state(h, &st).code == OS_OK);
+  TEST_CHECK(st.alarm_armed_mask == 0u && st.alarm_fired_mask == 0u);
+  TEST_CHECK(os_rtc_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  os_rtc_family_reset();
+  return 0;
+}
+
+/* [RTC-R2-P3-1]: Idle backend swap drops old_hw alarms (including delayed ISR
+ * with pre-swap owner snapshot via d->hw != backend guard) and leaves old_hw
+ * cleanly re-registrable onto a second os_rtc_dev.
+ */
+static int test_rtc_r2_p3_1_backend_swap_rejects_stale_alarm(void)
+{
+  rtc_fixture f1;
+  rtc_fixture f2;
+  mock_rtc_hw new_hw;
+  mock_rtc_hw stale_hw;
+  os_rtc h1 = OS_RTC_INVALID;
+  os_rtc h2 = OS_RTC_INVALID;
+  os_rtc_alarm_config acfg;
+  os_rtc_state st;
+
+  os_rtc_family_reset();
+  fixture_init(&f1, "rtc_swap0", false, true, true);
+  fixture_init(&f2, "rtc_swap1", false, true, true);
+  f1.hw.now = (os_rtc_time){ 2026u, 12u, 8u, 12u, 0u, 0u, 2u, 0u };
+  new_hw = f2.hw;
+  spin_lock_init(&new_hw.lock);
+  new_hw.now = f1.hw.now;
+
+  TEST_CHECK(os_rtc_register_device(&f1.desc, &f1.hw.base).code == OS_OK);
+  TEST_CHECK(os_rtc_open_device(&f1.desc, &h1).code == OS_OK);
+  memset(&acfg, 0, sizeof(acfg));
+  acfg.mode = OS_RTC_ALARM_ONCE_AT;
+  acfg.time = (os_rtc_time){ 2026u, 12u, 8u, 12u, 0u, 30u, 0u, 0u };
+  TEST_CHECK(os_rtc_set_alarm(h1, 0u, &acfg, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_rtc_get_state(h1, &st).code == OS_OK);
+  TEST_CHECK(st.alarm_armed_mask == OS_RTC_EV_ALARM_0);
+  TEST_CHECK(os_rtc_close(h1, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* Idle backend swap: old_hw (f1.hw) -> new_hw */
+  TEST_CHECK(os_rtc_register_device(&f1.desc, &new_hw.base).code == OS_OK);
+  TEST_CHECK(f1.hw.base.owner == NULL);
+  TEST_CHECK(new_hw.base.owner == &f1.dev_storage);
+
+  /* Post-swap alarm on old_hw leaves new_hw completely untouched */
+  os_rtc_backend_on_alarm(&f1.hw.base, 0u);
+  TEST_CHECK(os_rtc_open_device(&f1.desc, &h1).code == OS_OK);
+  TEST_CHECK(os_rtc_get_state(h1, &st).code == OS_OK);
+  TEST_CHECK(st.alarm_armed_mask == 0u &&
+             st.alarm_fired_mask == 0u &&
+             st.alarm_fire_count == 0u);
+
+  /* Delayed ISR snapshot (owner still points to f1.dev_storage, backend != d->hw) */
+  memset(&stale_hw, 0, sizeof(stale_hw));
+  stale_hw.base.owner = &f1.dev_storage;
+  os_rtc_backend_on_alarm(&stale_hw.base, 0u);
+  TEST_CHECK(os_rtc_get_state(h1, &st).code == OS_OK);
+  TEST_CHECK(st.alarm_fired_mask == 0u && st.alarm_fire_count == 0u);
+
+  /* old_hw remains cleanly re-registrable onto a second os_rtc_dev */
+  TEST_CHECK(os_rtc_register_device(&f2.desc, &f1.hw.base).code == OS_OK);
+  TEST_CHECK(f1.hw.base.owner == &f2.dev_storage);
+  TEST_CHECK(os_rtc_open_device(&f2.desc, &h2).code == OS_OK);
+
+  os_rtc_backend_on_alarm(&f1.hw.base, 0u);
+  TEST_CHECK(os_rtc_get_state(h2, &st).code == OS_OK);
+  TEST_CHECK(st.alarm_fired_mask == OS_RTC_EV_ALARM_0 &&
+             st.alarm_fire_count == 1u);
+  TEST_CHECK(os_rtc_get_state(h1, &st).code == OS_OK);
+  TEST_CHECK(st.alarm_fired_mask == 0u && st.alarm_fire_count == 0u);
+
+  /* Active new_hw alarm and already_due path both still dispatch normally */
+  os_rtc_backend_on_alarm(&new_hw.base, 0u);
+  TEST_CHECK(os_rtc_get_state(h1, &st).code == OS_OK);
+  TEST_CHECK(st.alarm_fired_mask == OS_RTC_EV_ALARM_0 &&
+             st.alarm_fire_count == 1u);
+
+  new_hw.force_already_due = true;
+  TEST_CHECK(os_rtc_set_alarm(h1, 1u, &acfg, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_rtc_get_state(h1, &st).code == OS_OK);
+  TEST_CHECK((st.alarm_fired_mask & OS_RTC_EV_ALARM_1) != 0u &&
+             st.alarm_fire_count == 2u);
+
+  TEST_CHECK(os_rtc_close(h1, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_rtc_close(h2, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_rtc_family_reset();
+  return 0;
+}
+
 int main(void)
 {
   if (test_calendar_math() != 0)
@@ -891,6 +1478,31 @@ int main(void)
     }
 
   if (test_post_boot_wallclock() != 0)
+    {
+      return 1;
+    }
+
+  if (test_wave2a_close_no_lifecycle_starvation() != 0)
+    {
+      return 1;
+    }
+
+  if (test_wave2a_watcher_close_and_reset_spurious() != 0)
+    {
+      return 1;
+    }
+
+  if (test_wave2a_session_ids_and_exec_hw_op() != 0)
+    {
+      return 1;
+    }
+
+  if (test_reregister_alarm_count_shrink_and_lazy_hw_lock() != 0)
+    {
+      return 1;
+    }
+
+  if (test_rtc_r2_p3_1_backend_swap_rejects_stale_alarm() != 0)
     {
       return 1;
     }

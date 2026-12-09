@@ -5,6 +5,7 @@
 #include <Windows.h>
 
 #include <drivers/typed/core/internal.h>
+#include <host_fault_inject.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/typed/backend/mtd.h>
 #include <nuttx/typed/backend/mtd_storage.h>
@@ -13,6 +14,7 @@
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/types.h>
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -883,6 +885,16 @@ static int test_xip_normal_lifecycle_and_immediate_busy(void)
   return 0;
 }
 
+static bool mtd_state_xip_active(os_mtd mtd)
+{
+  os_mtd_state st;
+  if (os_mtd_get_state(mtd, &st).code != OS_OK)
+    {
+      return false;
+    }
+  return st.xip_active;
+}
+
 /* Test 3: Backend xip_enter failure cleanly rolls back and zeroes *out;
  * backend xip_exit failure preserves xip_active and releases lock for retry.
  */
@@ -901,7 +913,7 @@ static int test_xip_failure_rollback_and_exit_retry(void)
              OS_IO_ERROR);
   TEST_CHECK(view.base == NULL && view.bus_addr == 0u &&
              view.size_bytes == 0u && !view.executable);
-  TEST_CHECK(!g_ospi_mtd_hw.port->xip_active);
+  TEST_CHECK(!mtd_state_xip_active(mtd));
 
   /* Subsequent read succeeds */
   TEST_CHECK(os_mtd_read(mtd, 0u, rd, sizeof(rd), OS_DEADLINE_MS(100)).code ==
@@ -914,11 +926,11 @@ static int test_xip_failure_rollback_and_exit_retry(void)
   TEST_CHECK(os_mtd_xip_enter(mtd, &view, OS_DEADLINE_MS(100)).code == OS_OK);
   g_ospi_mtd_hw.fail_next_xip_exit = true;
   TEST_CHECK(os_mtd_xip_exit(mtd).code == OS_IO_ERROR);
-  TEST_CHECK(g_ospi_mtd_hw.port->xip_active);
+  TEST_CHECK(mtd_state_xip_active(mtd));
   TEST_CHECK(os_mtd_read(mtd, 0u, rd, sizeof(rd), OS_DEADLINE_MS(100)).code ==
              OS_BUSY);
   TEST_CHECK(os_mtd_xip_exit(mtd).code == OS_OK);
-  TEST_CHECK(!g_ospi_mtd_hw.port->xip_active);
+  TEST_CHECK(!mtd_state_xip_active(mtd));
   TEST_CHECK(os_mtd_read(mtd, 0u, rd, sizeof(rd), OS_DEADLINE_MS(100)).code ==
              OS_OK);
 
@@ -976,8 +988,9 @@ static bool wait_active_ops_at_least(os_mtd_port *port,
                                      uint32_t target,
                                      uint32_t timeout_ms)
 {
-  os_typed_session *session =
-    (os_typed_session *)(uintptr_t)port->sync_storage;
+  os_typed_dev_sync *sync =
+    (os_typed_dev_sync *)(uintptr_t)port->sync_storage;
+  os_typed_session *session = &sync->session;
   uint32_t elapsed = 0u;
   while (elapsed < timeout_ms)
     {
@@ -1062,7 +1075,7 @@ static int test_concurrent_drain_and_waiter_busy_wakeup(void)
   TEST_CHECK(xip_args.view.base == g_flash_ospi);
   TEST_CHECK(wr_args.res.code == OS_BUSY);
   TEST_CHECK(g_ospi_mtd_hw.write_calls == 0u);
-  TEST_CHECK(g_ospi_mtd_hw.port->xip_active);
+  TEST_CHECK(mtd_state_xip_active(mtd));
 
   TEST_CHECK(os_mtd_xip_exit(mtd).code == OS_OK);
   TEST_CHECK(os_mtd_close(mtd, OS_DEADLINE_MS(200)).code == OS_OK);
@@ -1083,7 +1096,7 @@ static int test_close_while_xip_active_no_abort_and_auto_exit(void)
   TEST_CHECK(boot_test_platform() == 0);
   TEST_CHECK(os_mtd_open(&g_alias_ospi, &mtd).code == OS_OK);
   TEST_CHECK(os_mtd_xip_enter(mtd, &view, OS_DEADLINE_MS(100)).code == OS_OK);
-  TEST_CHECK(g_ospi_mtd_hw.port->xip_active);
+  TEST_CHECK(mtd_state_xip_active(mtd));
 
   mock_trace_clear(&g_ospi_mtd_hw);
   g_ospi_mtd_hw.abort_calls = 0u;
@@ -1098,12 +1111,11 @@ static int test_close_while_xip_active_no_abort_and_auto_exit(void)
   TEST_CHECK(g_ospi_mtd_hw.trace_len == 2u);
   TEST_CHECK(g_ospi_mtd_hw.trace[0] == EV_XIP_EXIT);
   TEST_CHECK(g_ospi_mtd_hw.trace[1] == EV_CLOSE);
-  TEST_CHECK(!g_ospi_mtd_hw.port->xip_active);
 
   /* Re-open via path and verify clean Indirect state */
   TEST_CHECK(os_mtd_open_path("/dev/typed/ospi0", &mtd2).code == OS_OK);
   TEST_CHECK(mtd2.v != mtd.v);
-  TEST_CHECK(!g_ospi_mtd_hw.port->xip_active);
+  TEST_CHECK(!mtd_state_xip_active(mtd2));
   TEST_CHECK(os_mtd_read(mtd2, 0u, rd, sizeof(rd), OS_DEADLINE_MS(100)).code ==
              OS_OK);
 
@@ -1178,10 +1190,10 @@ static int test_close_while_xip_enter_in_flight_drains_then_auto_exit(void)
   TEST_CHECK(g_ospi_mtd_hw.trace[0] == EV_XIP_ENTER);
   TEST_CHECK(g_ospi_mtd_hw.trace[1] == EV_XIP_EXIT);
   TEST_CHECK(g_ospi_mtd_hw.trace[2] == EV_CLOSE);
-  TEST_CHECK(!g_ospi_mtd_hw.port->xip_active);
 
   /* Re-open works cleanly */
   TEST_CHECK(os_mtd_open(&g_alias_ospi, &mtd2).code == OS_OK);
+  TEST_CHECK(!mtd_state_xip_active(mtd2));
   TEST_CHECK(os_mtd_read(mtd2, 0u, rd, sizeof(rd), OS_DEADLINE_MS(100)).code ==
              OS_OK);
   TEST_CHECK(os_mtd_close(mtd2, OS_DEADLINE_MS(100)).code == OS_OK);
@@ -1293,7 +1305,7 @@ static int test_concurrent_double_xip_exit(void)
   TEST_CHECK(exit1_args.res.code == OS_OK);
   TEST_CHECK(exit2_args.res.code == OS_OK);
   TEST_CHECK(g_ospi_mtd_hw.xip_exit_calls == 1u);
-  TEST_CHECK(!g_ospi_mtd_hw.port->xip_active);
+  TEST_CHECK(!mtd_state_xip_active(mtd));
   TEST_CHECK(os_mtd_read(mtd, 0u, rd, sizeof(rd), OS_DEADLINE_MS(100)).code ==
              OS_OK);
 
@@ -1361,7 +1373,7 @@ static int test_concurrent_xip_enter_and_xip_exit_race(void)
   TEST_CHECK(g_ospi_mtd_hw.trace_len == 2u);
   TEST_CHECK(g_ospi_mtd_hw.trace[0] == EV_XIP_ENTER);
   TEST_CHECK(g_ospi_mtd_hw.trace[1] == EV_XIP_EXIT);
-  TEST_CHECK(!g_ospi_mtd_hw.port->xip_active);
+  TEST_CHECK(!mtd_state_xip_active(mtd));
   TEST_CHECK(os_mtd_read(mtd, 0u, rd, sizeof(rd), OS_DEADLINE_MS(100)).code ==
              OS_OK);
 
@@ -1393,7 +1405,7 @@ static int test_concurrent_xip_enter_and_xip_exit_race(void)
   TEST_CHECK(WaitForSingleObject(h_exit, 2000u) == WAIT_OBJECT_0);
   CloseHandle(h_exit);
   TEST_CHECK(exit_args.res.code == OS_OK);
-  TEST_CHECK(!g_ospi_mtd_hw.port->xip_active);
+  TEST_CHECK(!mtd_state_xip_active(mtd));
 
   /* Re-entering XIP after xip_exit finishes works cleanly */
   g_ospi_mtd_hw.stall_xip_exit = false;
@@ -1474,10 +1486,10 @@ static int test_close_while_xip_exit_in_flight_drains_without_double_exit(void)
   TEST_CHECK(g_ospi_mtd_hw.trace_len == 2u);
   TEST_CHECK(g_ospi_mtd_hw.trace[0] == EV_XIP_EXIT);
   TEST_CHECK(g_ospi_mtd_hw.trace[1] == EV_CLOSE);
-  TEST_CHECK(!g_ospi_mtd_hw.port->xip_active);
 
   /* Re-open works cleanly */
   TEST_CHECK(os_mtd_open(&g_alias_ospi, &mtd2).code == OS_OK);
+  TEST_CHECK(!mtd_state_xip_active(mtd2));
   TEST_CHECK(os_mtd_read(mtd2, 0u, rd, sizeof(rd), OS_DEADLINE_MS(100)).code ==
              OS_OK);
   TEST_CHECK(os_mtd_close(mtd2, OS_DEADLINE_MS(100)).code == OS_OK);
@@ -1568,6 +1580,789 @@ static int test_mtd_open_device_and_get_state(void)
   return 0;
 }
 
+/* =========================================================================
+ * Wave 4A Regression Tests: [T-W4-MTD-1], [T-W4-MTD-2], fifo_gate fault/baton
+ * =========================================================================
+ */
+
+typedef struct w4_mtd_hw
+{
+  os_mtd_backend base;
+  os_mtd_port   *port;
+  uint32_t       get_info_calls;
+  uint32_t       abort_calls;
+  bool           fail_open_nodomain;
+  bool           fail_info_nodomain;
+  bool           fail_read_nodomain;
+  bool           fail_write_nodomain;
+  bool           fail_erase_nodomain;
+  bool           fail_xip_enter_nodomain;
+  bool           fail_xip_exit_nodomain;
+  bool           stall_read;
+  HANDLE         read_entered_ev;
+  HANDLE         read_release_ev;
+  uint8_t        xip_buf[64];
+} w4_mtd_hw;
+
+static os_result w4_mtd_open(os_mtd_backend *base)
+{
+  w4_mtd_hw *hw = OS_CONTAINER_OF(base, w4_mtd_hw, base);
+  if (hw->fail_open_nodomain)
+    {
+      hw->fail_open_nodomain = false;
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0x11u };
+    }
+  return OS_RESULT_OK;
+}
+
+static void w4_mtd_abort(os_mtd_backend *base)
+{
+  w4_mtd_hw *hw = OS_CONTAINER_OF(base, w4_mtd_hw, base);
+  __atomic_fetch_add(&hw->abort_calls, 1u, __ATOMIC_RELAXED);
+  if (hw->read_release_ev != NULL)
+    {
+      SetEvent(hw->read_release_ev);
+    }
+}
+
+static os_result w4_mtd_get_info(os_mtd_backend *base, os_mtd_info *out)
+{
+  w4_mtd_hw *hw = OS_CONTAINER_OF(base, w4_mtd_hw, base);
+  __atomic_fetch_add(&hw->get_info_calls, 1u, __ATOMIC_RELAXED);
+  if (hw->fail_info_nodomain)
+    {
+      hw->fail_info_nodomain = false;
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0x22u };
+    }
+  out->total_bytes = MOCK_FLASH_BYTES;
+  out->erase_size = MOCK_SECTOR_SIZE;
+  out->page_size = MOCK_PAGE_SIZE;
+  out->jedec_id = UINT32_C(0x00EF4020);
+  out->xip_base = MOCK_XIP_BUS;
+  out->caps = (uint32_t)OS_MTD_CAP_XIP;
+  return OS_RESULT_OK;
+}
+
+static os_result w4_mtd_read(os_mtd_backend *base,
+                             uint64_t offset,
+                             uint8_t *buf,
+                             uint32_t len,
+                             os_deadline deadline)
+{
+  w4_mtd_hw *hw = OS_CONTAINER_OF(base, w4_mtd_hw, base);
+  (void)offset;
+  (void)deadline;
+  if (hw->fail_read_nodomain)
+    {
+      hw->fail_read_nodomain = false;
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0x33u };
+    }
+  if (__atomic_load_n(&hw->stall_read, __ATOMIC_ACQUIRE))
+    {
+      if (hw->read_entered_ev != NULL)
+        {
+          SetEvent(hw->read_entered_ev);
+        }
+      if (hw->read_release_ev != NULL)
+        {
+          (void)WaitForSingleObject(hw->read_release_ev, 5000u);
+        }
+      if (os_mtd_backend_is_closing(hw->port))
+        {
+          return (os_result){ OS_CANCELLED, 0u, 0u, 0u };
+        }
+    }
+  memset(buf, 0x5Au, len);
+  return OS_RESULT_OK;
+}
+
+static os_result w4_mtd_write(os_mtd_backend *base,
+                              uint64_t offset,
+                              const uint8_t *buf,
+                              uint32_t len,
+                              os_deadline deadline)
+{
+  w4_mtd_hw *hw = OS_CONTAINER_OF(base, w4_mtd_hw, base);
+  (void)offset;
+  (void)buf;
+  (void)len;
+  (void)deadline;
+  if (hw->fail_write_nodomain)
+    {
+      hw->fail_write_nodomain = false;
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0x44u };
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result w4_mtd_erase(os_mtd_backend *base,
+                              uint64_t offset,
+                              uint64_t len,
+                              os_deadline deadline)
+{
+  w4_mtd_hw *hw = OS_CONTAINER_OF(base, w4_mtd_hw, base);
+  (void)offset;
+  (void)len;
+  (void)deadline;
+  if (hw->fail_erase_nodomain)
+    {
+      hw->fail_erase_nodomain = false;
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0x55u };
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result w4_mtd_xip_enter(os_mtd_backend *base,
+                                  os_mtd_xip_view *out,
+                                  os_deadline deadline)
+{
+  w4_mtd_hw *hw = OS_CONTAINER_OF(base, w4_mtd_hw, base);
+  (void)deadline;
+  if (hw->fail_xip_enter_nodomain)
+    {
+      hw->fail_xip_enter_nodomain = false;
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0x66u };
+    }
+  out->base = hw->xip_buf;
+  out->bus_addr = MOCK_XIP_BUS;
+  out->size_bytes = sizeof(hw->xip_buf);
+  out->executable = true;
+  return OS_RESULT_OK;
+}
+
+static os_result w4_mtd_xip_exit(os_mtd_backend *base)
+{
+  w4_mtd_hw *hw = OS_CONTAINER_OF(base, w4_mtd_hw, base);
+  if (hw->fail_xip_exit_nodomain)
+    {
+      hw->fail_xip_exit_nodomain = false;
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0x77u };
+    }
+  return OS_RESULT_OK;
+}
+
+static const os_mtd_backend_ops g_w4_mtd_ops =
+{
+  .open      = w4_mtd_open,
+  .abort     = w4_mtd_abort,
+  .get_info  = w4_mtd_get_info,
+  .read      = w4_mtd_read,
+  .write     = w4_mtd_write,
+  .erase     = w4_mtd_erase,
+  .xip_enter = w4_mtd_xip_enter,
+  .xip_exit  = w4_mtd_xip_exit
+};
+
+typedef struct w4_mtd_fault_ctx
+{
+  os_mtd          mtd;
+  bool            do_xip_enter;
+  bool            inject_init_enomem;
+  bool            inject_wait_err;
+  int             wait_err;
+  os_deadline     deadline;
+  os_result       res;
+  uint32_t        worker_hits;
+  os_mtd_xip_view view;
+} w4_mtd_fault_ctx;
+
+static DWORD WINAPI w4_mtd_fault_worker(LPVOID arg)
+{
+  w4_mtd_fault_ctx *ctx = (w4_mtd_fault_ctx *)arg;
+  uint8_t buf[16];
+
+  host_fault_inject_reset();
+  if (ctx->inject_init_enomem)
+    {
+      host_fault_inject_sem_init_err(-ENOMEM, 1u);
+    }
+  if (ctx->inject_wait_err)
+    {
+      host_fault_inject_sem_wait_err(ctx->wait_err, 1u);
+    }
+
+  if (ctx->do_xip_enter)
+    {
+      ctx->res = os_mtd_xip_enter(ctx->mtd, &ctx->view, ctx->deadline);
+    }
+  else
+    {
+      ctx->res = os_mtd_read(ctx->mtd, 0u, buf, sizeof(buf), ctx->deadline);
+    }
+
+  ctx->worker_hits = ctx->inject_init_enomem
+                       ? host_fault_inject_sem_init_hits()
+                       : host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  return 0u;
+}
+
+typedef struct w4_mtd_stress_ctx
+{
+  os_mtd       mtd;
+  os_mtd_port *port;
+  uint32_t     kind;
+  bool         stop;
+} w4_mtd_stress_ctx;
+
+static DWORD WINAPI w4_mtd_stress_worker(LPVOID arg)
+{
+  w4_mtd_stress_ctx *ctx = (w4_mtd_stress_ctx *)arg;
+  uint8_t buf[16];
+  os_mtd_xip_view view;
+
+  memset(buf, 0x33u, sizeof(buf));
+  while (!__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE))
+    {
+      if (ctx->kind == 0u)
+        {
+          (void)os_mtd_read(ctx->mtd, 0u, buf, sizeof(buf), OS_DEADLINE_MS(20));
+        }
+      else if (ctx->kind == 1u)
+        {
+          (void)os_mtd_write(ctx->mtd, 0u, buf, sizeof(buf), OS_DEADLINE_MS(20));
+          (void)os_mtd_erase(ctx->mtd, 0u, MOCK_SECTOR_SIZE, OS_DEADLINE_MS(20));
+        }
+      else if (ctx->kind == 2u)
+        {
+          if (os_mtd_xip_enter(ctx->mtd, &view, OS_DEADLINE_MS(20)).code == OS_OK)
+            {
+              (void)os_mtd_xip_exit(ctx->mtd);
+            }
+        }
+      else
+        {
+          (void)os_mtd_backend_is_closing(ctx->port);
+        }
+    }
+  return 0u;
+}
+
+/* [T-W4-MTD-1] Concurrent read/write/erase + xip_enter/exit + is_closing vs
+ * os_mtd_family_reset, plus busy re-registration rejection.
+ */
+static int test_mtd_concurrent_io_xip_and_family_reset(void)
+{
+  static os_mtd_dev mdev;
+  static os_mtd_family_config_t fcfg;
+  static os_device_desc dev;
+  static w4_mtd_hw hw;
+  uint32_t iter;
+
+  for (iter = 0u; iter < 16u; iter++)
+    {
+      os_mtd mtd = OS_MTD_INVALID;
+      w4_mtd_stress_ctx sctx[4];
+      HANDLE th[4];
+      uint32_t k;
+
+      os_mtd_family_reset();
+      memset(&mdev, 0, sizeof(mdev));
+      memset(&fcfg, 0, sizeof(fcfg));
+      memset(&dev, 0, sizeof(dev));
+      memset(&hw, 0, sizeof(hw));
+
+      dev.name = "mtd_w4_stress";
+      dev.family = OS_FAMILY_MTD;
+      dev.state = OS_DEVICE_STATE_READY;
+      dev.runtime = (uint8_t *)&mdev;
+      dev.family_config = (uint8_t *)&fcfg;
+      hw.base.ops = &g_w4_mtd_ops;
+      hw.port = os_mtd_backend_register(&dev, &hw.base);
+      TEST_CHECK(hw.port != NULL);
+
+      /* Idle re-registration succeeds; active-session re-registration fails */
+      TEST_CHECK(os_mtd_backend_register(&dev, &hw.base) == hw.port);
+      TEST_CHECK(os_mtd_open_device(&dev, &mtd).code == OS_OK);
+      TEST_CHECK(os_mtd_backend_register(&dev, &hw.base) == NULL);
+
+      for (k = 0u; k < 4u; k++)
+        {
+          sctx[k].mtd = mtd;
+          sctx[k].port = hw.port;
+          sctx[k].kind = k;
+          sctx[k].stop = false;
+          th[k] = CreateThread(NULL, 0u, w4_mtd_stress_worker, &sctx[k], 0u, NULL);
+          TEST_CHECK(th[k] != NULL);
+        }
+
+      Sleep(2u);
+      os_mtd_family_reset();
+      TEST_CHECK(!os_mtd_backend_is_closing(hw.port));
+
+      for (k = 0u; k < 4u; k++)
+        {
+          __atomic_store_n(&sctx[k].stop, true, __ATOMIC_RELEASE);
+          TEST_CHECK(WaitForSingleObject(th[k], 2000u) == WAIT_OBJECT_0);
+          CloseHandle(th[k]);
+        }
+    }
+
+  os_mtd_family_reset();
+  return 0;
+}
+
+/* [T-W4-MTD-2] All backend errors normalize to OS_DOMAIN_STORAGE; open()
+ * caches immutable geometry without calling ops->get_info() again.
+ */
+static int test_mtd_domain_norm_and_cached_geometry(void)
+{
+  static os_mtd_dev mdev;
+  static os_mtd_family_config_t fcfg;
+  static os_device_desc dev;
+  static w4_mtd_hw hw;
+  os_mtd mtd = OS_MTD_INVALID;
+  os_mtd_info info;
+  os_mtd_xip_view view;
+  uint8_t buf[16];
+  os_result res;
+
+  os_mtd_family_reset();
+  memset(&mdev, 0, sizeof(mdev));
+  memset(&fcfg, 0, sizeof(fcfg));
+  memset(&dev, 0, sizeof(dev));
+  memset(&hw, 0, sizeof(hw));
+
+  dev.name = "mtd_w4_norm";
+  dev.family = OS_FAMILY_MTD;
+  dev.state = OS_DEVICE_STATE_READY;
+  dev.runtime = (uint8_t *)&mdev;
+  dev.family_config = (uint8_t *)&fcfg;
+  hw.base.ops = &g_w4_mtd_ops;
+  hw.port = os_mtd_backend_register(&dev, &hw.base);
+  TEST_CHECK(hw.port != NULL);
+
+  hw.fail_open_nodomain = true;
+  res = os_mtd_open_device(&dev, &mtd);
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_STORAGE &&
+             res.detail == 0x11u && mtd.v == 0u);
+
+  hw.fail_info_nodomain = true;
+  res = os_mtd_open_device(&dev, &mtd);
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_STORAGE &&
+             res.detail == 0x22u && mtd.v == 0u);
+
+  hw.get_info_calls = 0u;
+  TEST_CHECK(os_mtd_open_device(&dev, &mtd).code == OS_OK);
+  TEST_CHECK(hw.get_info_calls == 1u);
+
+  /* Subsequent get_info/read/write/erase/xip must NOT call ops->get_info() */
+  memset(buf, 0xAAu, sizeof(buf));
+  TEST_CHECK(os_mtd_get_info(mtd, &info).code == OS_OK);
+  TEST_CHECK(info.total_bytes == MOCK_FLASH_BYTES &&
+             info.erase_size == MOCK_SECTOR_SIZE &&
+             info.page_size == MOCK_PAGE_SIZE);
+  TEST_CHECK(os_mtd_read(mtd, 0u, buf, sizeof(buf), OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_mtd_write(mtd, 0u, buf, sizeof(buf), OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_mtd_erase(mtd, 0u, MOCK_SECTOR_SIZE, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(hw.get_info_calls == 1u);
+
+  hw.fail_read_nodomain = true;
+  res = os_mtd_read(mtd, 0u, buf, sizeof(buf), OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_STORAGE &&
+             res.detail == 0x33u);
+
+  hw.fail_write_nodomain = true;
+  res = os_mtd_write(mtd, 0u, buf, sizeof(buf), OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_STORAGE &&
+             res.detail == 0x44u);
+
+  hw.fail_erase_nodomain = true;
+  res = os_mtd_erase(mtd, 0u, MOCK_SECTOR_SIZE, OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_STORAGE &&
+             res.detail == 0x55u);
+
+  hw.fail_xip_enter_nodomain = true;
+  res = os_mtd_xip_enter(mtd, &view, OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_STORAGE &&
+             res.detail == 0x66u);
+
+  TEST_CHECK(os_mtd_xip_enter(mtd, &view, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_mtd_get_info(mtd, &info).code == OS_OK);
+  hw.fail_xip_exit_nodomain = true;
+  res = os_mtd_xip_exit(mtd);
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_STORAGE &&
+             res.detail == 0x77u);
+  TEST_CHECK(os_mtd_xip_exit(mtd).code == OS_OK);
+  TEST_CHECK(hw.get_info_calls == 1u);
+
+  TEST_CHECK(os_mtd_close(mtd, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_mtd_family_reset();
+  return 0;
+}
+
+/* [W4A] fifo_gate TLS fault injection (-ENOMEM / -ECANCELED) inside real
+ * blocked worker threads (asserting worker_hits > 0) + XIP timeout vs baton race.
+ */
+static int test_mtd_fifo_gate_xip_timeout_baton_and_fault_inject(void)
+{
+  static os_mtd_dev mdev;
+  static os_mtd_family_config_t fcfg;
+  static os_device_desc dev;
+  static w4_mtd_hw hw;
+  os_mtd mtd = OS_MTD_INVALID;
+  worker_args holder;
+  w4_mtd_fault_ctx fctx;
+  HANDLE h_hold;
+  HANDLE h_wait;
+  uint8_t buf[16];
+  uint32_t iter;
+
+  os_mtd_family_reset();
+  memset(&mdev, 0, sizeof(mdev));
+  memset(&fcfg, 0, sizeof(fcfg));
+  memset(&dev, 0, sizeof(dev));
+  memset(&hw, 0, sizeof(hw));
+
+  dev.name = "mtd_w4_gate";
+  dev.family = OS_FAMILY_MTD;
+  dev.state = OS_DEVICE_STATE_READY;
+  dev.runtime = (uint8_t *)&mdev;
+  dev.family_config = (uint8_t *)&fcfg;
+  hw.base.ops = &g_w4_mtd_ops;
+  hw.read_entered_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  hw.read_release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(hw.read_entered_ev != NULL && hw.read_release_ev != NULL);
+
+  hw.port = os_mtd_backend_register(&dev, &hw.base);
+  TEST_CHECK(hw.port != NULL);
+  TEST_CHECK(os_mtd_open_device(&dev, &mtd).code == OS_OK);
+
+  /* Hold io_gate in worker thread */
+  __atomic_store_n(&hw.stall_read, true, __ATOMIC_RELEASE);
+  memset(&holder, 0, sizeof(holder));
+  holder.mtd = mtd;
+  h_hold = CreateThread(NULL, 0u, thread_read_fn, &holder, 0u, NULL);
+  TEST_CHECK(h_hold != NULL);
+  TEST_CHECK(WaitForSingleObject(hw.read_entered_ev, 2000u) == WAIT_OBJECT_0);
+
+  /* 1) Contended fifo_gate nxsem_init -> -ENOMEM in blocked worker */
+  memset(&fctx, 0, sizeof(fctx));
+  fctx.mtd = mtd;
+  fctx.do_xip_enter = true;
+  fctx.inject_init_enomem = true;
+  fctx.deadline = OS_DEADLINE_MS(500);
+  h_wait = CreateThread(NULL, 0u, w4_mtd_fault_worker, &fctx, 0u, NULL);
+  TEST_CHECK(h_wait != NULL);
+  TEST_CHECK(WaitForSingleObject(h_wait, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(h_wait);
+  TEST_CHECK(fctx.worker_hits > 0u);
+  TEST_CHECK(fctx.res.code == OS_NO_MEMORY &&
+             fctx.res.domain == OS_DOMAIN_STORAGE);
+
+  /* 2) Contended fifo_gate nxsem_wait -> -ECANCELED in blocked worker */
+  memset(&fctx, 0, sizeof(fctx));
+  fctx.mtd = mtd;
+  fctx.do_xip_enter = true;
+  fctx.inject_wait_err = true;
+  fctx.wait_err = -ECANCELED;
+  fctx.deadline = OS_DEADLINE_MS(500);
+  h_wait = CreateThread(NULL, 0u, w4_mtd_fault_worker, &fctx, 0u, NULL);
+  TEST_CHECK(h_wait != NULL);
+  TEST_CHECK(WaitForSingleObject(h_wait, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(h_wait);
+  TEST_CHECK(fctx.worker_hits > 0u);
+  TEST_CHECK(fctx.res.code == OS_IO_ERROR &&
+             fctx.res.domain == OS_DOMAIN_STORAGE);
+
+  SetEvent(hw.read_release_ev);
+  TEST_CHECK(WaitForSingleObject(h_hold, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(h_hold);
+  TEST_CHECK(holder.res.code == OS_OK);
+
+  /* 3) XIP enter timeout colliding with baton-pass handoff */
+  {
+    uint32_t baton_timeout_hits = 0u;
+    for (iter = 0u; iter < 16u; iter++)
+      {
+        ResetEvent(hw.read_entered_ev);
+        ResetEvent(hw.read_release_ev);
+        __atomic_store_n(&hw.stall_read, true, __ATOMIC_RELEASE);
+        memset(&holder, 0, sizeof(holder));
+        holder.mtd = mtd;
+        h_hold = CreateThread(NULL, 0u, thread_read_fn, &holder, 0u, NULL);
+        TEST_CHECK(h_hold != NULL);
+        TEST_CHECK(WaitForSingleObject(hw.read_entered_ev, 2000u) == WAIT_OBJECT_0);
+
+        memset(&fctx, 0, sizeof(fctx));
+        fctx.mtd = mtd;
+        fctx.do_xip_enter = true;
+        fctx.inject_wait_err = ((iter & 1u) == 0u);
+        fctx.wait_err = -ETIMEDOUT;
+        fctx.deadline = fctx.inject_wait_err
+                          ? OS_DEADLINE_MS(500)
+                          : OS_DEADLINE_MS(2);
+        h_wait = CreateThread(NULL, 0u, w4_mtd_fault_worker, &fctx, 0u, NULL);
+        TEST_CHECK(h_wait != NULL);
+        if ((iter & 3u) == 0u)
+          {
+            (void)wait_active_ops_at_least(hw.port, 2u, 20u);
+          }
+        SetEvent(hw.read_release_ev);
+
+        TEST_CHECK(WaitForSingleObject(h_hold, 2000u) == WAIT_OBJECT_0);
+        TEST_CHECK(WaitForSingleObject(h_wait, 2000u) == WAIT_OBJECT_0);
+        CloseHandle(h_hold);
+        CloseHandle(h_wait);
+        TEST_CHECK(holder.res.code == OS_OK);
+        baton_timeout_hits += fctx.worker_hits;
+
+        if (fctx.res.code == OS_OK)
+          {
+            TEST_CHECK(mtd_state_xip_active(mtd));
+            TEST_CHECK(os_mtd_xip_exit(mtd).code == OS_OK);
+          }
+        else
+          {
+            TEST_CHECK(fctx.res.code == OS_TIMEOUT &&
+                       fctx.res.domain == OS_DOMAIN_STORAGE);
+            TEST_CHECK(!mtd_state_xip_active(mtd));
+          }
+
+        /* Gate must never leak */
+        __atomic_store_n(&hw.stall_read, false, __ATOMIC_RELEASE);
+        TEST_CHECK(os_mtd_read(mtd, 0u, buf, sizeof(buf),
+                               OS_DEADLINE_MS(100)).code == OS_OK);
+      }
+    TEST_CHECK(baton_timeout_hits > 0u);
+  }
+
+  TEST_CHECK(os_mtd_close(mtd, OS_DEADLINE_MS(200)).code == OS_OK);
+  os_mtd_family_reset();
+  CloseHandle(hw.read_entered_ev);
+  CloseHandle(hw.read_release_ev);
+  return 0;
+}
+
+#define TEST_MTD_SYNC_LOCK_MAGIC UINT32_C(0x4D54444C)
+
+static uint32_t mtd_read_sync_u32(const os_mtd_port *port, size_t byte_off)
+{
+  uint32_t word = 0u;
+
+  memcpy(&word,
+         (const uint8_t *)(uintptr_t)port->sync_storage + byte_off,
+         sizeof(word));
+  return word;
+}
+
+typedef struct gb_mtd_reg_ctx
+{
+  const os_device_desc *dev;
+  os_mtd_backend       *hw;
+  volatile bool        *started;
+  os_mtd_port          *ret;
+} gb_mtd_reg_ctx;
+
+static DWORD WINAPI gb_mtd_reg_worker(LPVOID arg)
+{
+  gb_mtd_reg_ctx *ctx = (gb_mtd_reg_ctx *)arg;
+
+  __atomic_store_n(ctx->started, true, __ATOMIC_RELEASE);
+  ctx->ret = os_mtd_backend_register(ctx->dev, ctx->hw);
+  return 0u;
+}
+
+typedef struct gb_mtd_closing_ctx
+{
+  const os_mtd_port *port;
+  volatile bool      stop;
+  volatile uint32_t  worker_iters;
+  volatile uint32_t  seen_true;
+  volatile uint32_t  seen_false;
+} gb_mtd_closing_ctx;
+
+static DWORD WINAPI gb_mtd_is_closing_worker(LPVOID arg)
+{
+  gb_mtd_closing_ctx *ctx = (gb_mtd_closing_ctx *)arg;
+  uint32_t local_iters = 0u;
+
+  while (!__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE))
+    {
+      if (os_mtd_backend_is_closing(ctx->port))
+        {
+          __atomic_fetch_add(&ctx->seen_true, 1u, __ATOMIC_RELAXED);
+        }
+      else
+        {
+          __atomic_fetch_add(&ctx->seen_false, 1u, __ATOMIC_RELAXED);
+        }
+      local_iters = __atomic_fetch_add(&ctx->worker_iters, 1u,
+                                       __ATOMIC_RELAXED) + 1u;
+      if ((local_iters & 255u) == 0u)
+        {
+          YieldProcessor();
+        }
+      if ((local_iters & 4095u) == 0u)
+        {
+          Sleep(0u);
+        }
+    }
+  return 0u;
+}
+
+/* [MTD-R2-P3-1] Post-reset os_mtd_backend_register() (without memset) must
+ * preserve session.lock via lock_inited == MTD_SYNC_LOCK_MAGIC so concurrent
+ * os_mtd_backend_is_closing() readers never race with spin_lock_init().
+ */
+static int test_mtd_reregister_preserves_session_lock(void)
+{
+  static os_mtd_dev s_mdev;
+  static os_mtd_family_config_t s_fcfg;
+  static os_device_desc s_dev;
+  static w4_mtd_hw s_hw;
+  size_t off;
+  size_t magic_off = sizeof(s_mdev.port.sync_storage);
+  uint32_t magic_hits = 0u;
+  gb_mtd_closing_ctx cctx;
+  HANDLE h_close;
+  uint8_t buf[16];
+  uint32_t iter;
+
+  os_mtd_family_reset();
+  memset(&s_mdev, 0, sizeof(s_mdev));
+  memset(&s_fcfg, 0, sizeof(s_fcfg));
+  memset(&s_dev, 0, sizeof(s_dev));
+  memset(&s_hw, 0, sizeof(s_hw));
+
+  s_dev.name = "mtd_gb_lock";
+  s_dev.family = OS_FAMILY_MTD;
+  s_dev.state = OS_DEVICE_STATE_READY;
+  s_dev.runtime = (uint8_t *)&s_mdev;
+  s_dev.family_config = (uint8_t *)&s_fcfg;
+  s_hw.base.ops = &g_w4_mtd_ops;
+
+  for (off = 0u; off < sizeof(s_mdev.port.sync_storage); off += sizeof(uint32_t))
+    {
+      TEST_CHECK(mtd_read_sync_u32(&s_mdev.port, off) == 0u);
+    }
+
+  s_hw.port = os_mtd_backend_register(&s_dev, &s_hw.base);
+  TEST_CHECK(s_hw.port == &s_mdev.port);
+
+  for (off = 0u; off < sizeof(s_mdev.port.sync_storage); off += sizeof(uint32_t))
+    {
+      if (mtd_read_sync_u32(&s_mdev.port, off) == TEST_MTD_SYNC_LOCK_MAGIC)
+        {
+          magic_off = off;
+          magic_hits++;
+        }
+    }
+  TEST_CHECK(magic_hits == 1u && magic_off < sizeof(s_mdev.port.sync_storage));
+
+  /* Post-reset without memset clears pre-initialized fields, keeps magic */
+  os_mtd_family_reset();
+  TEST_CHECK(!__atomic_load_n(&s_mdev.port.initialized, __ATOMIC_ACQUIRE));
+  TEST_CHECK(s_mdev.port.dev == NULL && s_mdev.port.hw == NULL);
+  TEST_CHECK(mtd_read_sync_u32(&s_mdev.port, magic_off) ==
+             TEST_MTD_SYNC_LOCK_MAGIC);
+
+  /* 1) Deterministic lock reuse check: holding session.lock across re-register
+   *    MUST block os_mtd_backend_register() instead of tearing the lock via
+   *    spin_lock_init().
+   */
+  {
+    os_typed_dev_sync *sync =
+      (os_typed_dev_sync *)(uintptr_t)s_mdev.port.sync_storage;
+    volatile bool started = false;
+    gb_mtd_reg_ctx rctx;
+    HANDLE h_reg;
+    DWORD mid_wait = WAIT_FAILED;
+    bool did_start = false;
+    irqstate_t flags;
+
+    memset(&rctx, 0, sizeof(rctx));
+    rctx.dev = &s_dev;
+    rctx.hw = &s_hw.base;
+    rctx.started = &started;
+
+    flags = spin_lock_irqsave(&sync->session.lock);
+    h_reg = CreateThread(NULL, 0u, gb_mtd_reg_worker, &rctx, 0u, NULL);
+    if (h_reg != NULL)
+      {
+        for (iter = 0u; iter < 500u &&
+             !__atomic_load_n(&started, __ATOMIC_ACQUIRE); iter++)
+          {
+            Sleep(1u);
+          }
+        did_start = __atomic_load_n(&started, __ATOMIC_ACQUIRE);
+        if (did_start)
+          {
+            mid_wait = WaitForSingleObject(h_reg, 25u);
+          }
+      }
+    spin_unlock_irqrestore(&sync->session.lock, flags);
+
+    TEST_CHECK(h_reg != NULL);
+    TEST_CHECK(WaitForSingleObject(h_reg, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(h_reg);
+    TEST_CHECK(did_start);
+    TEST_CHECK(mid_wait == WAIT_TIMEOUT);
+    TEST_CHECK(rctx.ret == &s_mdev.port);
+    TEST_CHECK(__atomic_load_n(&s_mdev.port.initialized, __ATOMIC_ACQUIRE));
+    TEST_CHECK(mtd_read_sync_u32(&s_mdev.port, magic_off) ==
+               TEST_MTD_SYNC_LOCK_MAGIC);
+    os_mtd_family_reset();
+    TEST_CHECK(mtd_read_sync_u32(&s_mdev.port, magic_off) ==
+               TEST_MTD_SYNC_LOCK_MAGIC);
+  }
+
+  /* 2) Continuous concurrent os_mtd_backend_is_closing() across 48 cycles */
+  memset(&cctx, 0, sizeof(cctx));
+  cctx.port = &s_mdev.port;
+  h_close = CreateThread(NULL, 0u, gb_mtd_is_closing_worker, &cctx, 0u, NULL);
+  TEST_CHECK(h_close != NULL);
+
+  while (__atomic_load_n(&cctx.worker_iters, __ATOMIC_ACQUIRE) == 0u)
+    {
+      Sleep(0u);
+    }
+
+  for (iter = 0u; iter < 48u; iter++)
+    {
+      os_mtd mtd = OS_MTD_INVALID;
+
+      s_hw.port = os_mtd_backend_register(&s_dev, &s_hw.base);
+      TEST_CHECK(s_hw.port == &s_mdev.port);
+      TEST_CHECK(mtd_read_sync_u32(&s_mdev.port, magic_off) ==
+                 TEST_MTD_SYNC_LOCK_MAGIC);
+
+      if ((iter & 3u) == 0u)
+        {
+          TEST_CHECK(os_mtd_open_device(&s_dev, &mtd).code == OS_OK);
+          TEST_CHECK(os_mtd_read(mtd, 0u, buf, sizeof(buf),
+                                 OS_DEADLINE_MS(200u)).code == OS_OK);
+          if ((iter & 7u) == 0u)
+            {
+              TEST_CHECK(os_mtd_close(mtd, OS_DEADLINE_MS(200u)).code == OS_OK);
+            }
+        }
+
+      if ((iter & 7u) == 0u)
+        {
+          uint32_t before = __atomic_load_n(&cctx.worker_iters, __ATOMIC_RELAXED);
+          while (__atomic_load_n(&cctx.worker_iters, __ATOMIC_RELAXED) == before)
+            {
+              Sleep(0u);
+            }
+        }
+
+      os_mtd_family_reset();
+      TEST_CHECK(!__atomic_load_n(&s_mdev.port.initialized, __ATOMIC_ACQUIRE));
+      TEST_CHECK(mtd_read_sync_u32(&s_mdev.port, magic_off) ==
+                 TEST_MTD_SYNC_LOCK_MAGIC);
+    }
+
+  __atomic_store_n(&cctx.stop, true, __ATOMIC_RELEASE);
+  TEST_CHECK(WaitForSingleObject(h_close, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(h_close);
+
+  TEST_CHECK(__atomic_load_n(&cctx.worker_iters, __ATOMIC_ACQUIRE) > 0u);
+  TEST_CHECK(mtd_read_sync_u32(&s_mdev.port, magic_off) ==
+             TEST_MTD_SYNC_LOCK_MAGIC);
+  return 0;
+}
+
 int main(void)
 {
   if (test_non_xip_backend_unsupported() != 0)
@@ -1625,6 +2420,26 @@ int main(void)
       return 1;
     }
 
-  printf("typed_mtd_xip: ALL 11 TESTS PASSED\n");
+  if (test_mtd_concurrent_io_xip_and_family_reset() != 0)
+    {
+      return 1;
+    }
+
+  if (test_mtd_domain_norm_and_cached_geometry() != 0)
+    {
+      return 1;
+    }
+
+  if (test_mtd_fifo_gate_xip_timeout_baton_and_fault_inject() != 0)
+    {
+      return 1;
+    }
+
+  if (test_mtd_reregister_preserves_session_lock() != 0)
+    {
+      return 1;
+    }
+
+  printf("typed_mtd_xip: ALL 15 TESTS PASSED\n");
   return 0;
 }

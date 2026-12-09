@@ -39,16 +39,12 @@ typedef struct os_usb_serial_family_config_t
 
 struct os_usb_serial_port
 {
-  const os_device_desc          *dev;
   os_usb_dev_port               *parent;
   os_usb_function                fn;
   os_usb_serial_family_config_t  config;
 
   uint16_t                       active_mps;
 
-  bool                           initialized;
-  bool                           registered;
-  bool                           resetting;
   bool                           configured;
   bool                           dtr;
   bool                           rts;
@@ -65,23 +61,20 @@ struct os_usb_serial_port
   uint64_t                       rx_bytes;
 
   /* TX transfer state */
-  bool                           tx_in_progress;
   bool                           tx_ep_busy;
   bool                           tx_completed;
   bool                           tx_disconnected;
-  uint32_t                       tx_last_xferred;
   uint64_t                       tx_bytes;
 
-  /* Synchronization & waiter tracking */
+  /* Connection epoch */
   uint32_t                       conn_gen;
-  uint32_t                       rx_waiters;
-  uint32_t                       tx_waiters;
-  uint32_t                       drain_waiters;
 
   os_usb_serial_listener        *listener;
   uint32_t                       listener_mask;
   os_usb_serial_listener         console_usb_listener;
 
+  /* Preserved across reset: atomic flag + sync locks */
+  bool                           initialized;
   _Alignas(uint64_t) uint64_t    sync_storage[32];
 };
 

@@ -16,7 +16,6 @@ extern "C" {
 
 struct os_adc_stream_dev
 {
-  const os_device_desc          *dev;
   os_adc_stream_backend         *hw;
   os_adc_stream_family_config_t  config;
   uint16_t                      *ring_buf;
@@ -35,7 +34,6 @@ struct os_adc_stream_dev
   bool                           reader_waiting;
   bool                           stream_active;
   bool                           initialized;
-  bool                           registered;
   _Alignas(uint64_t) uint64_t    sync_storage[24];
 };
 

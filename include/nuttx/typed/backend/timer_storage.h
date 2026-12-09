@@ -19,7 +19,6 @@ extern "C" {
 
 struct os_timer_dev
 {
-  const os_device_desc     *dev;
   os_timer_backend         *hw;
   os_timer_listener        *listener;
   os_timer_family_config_t  config;
@@ -30,7 +29,6 @@ struct os_timer_dev
   uint64_t                  actual_period_ns;
   uint64_t                  event_count;
   uint32_t                  listener_mask;
-  uint32_t                  run_gen;
   uint32_t                  overflow_count;
   uint32_t                  overcapture_count;
   uint32_t                  error_count;
@@ -41,10 +39,8 @@ struct os_timer_dev
   uint32_t                  consumed_capture_seq;
   uint32_t                  pending_expire_count;
   os_timer_mode             active_mode;
-  bool                      initialized;
-  bool                      registered;
   bool                      running;
-  bool                      resetting;
+  bool                      initialized;
   _Alignas(uint64_t) uint64_t sync_storage[OS_TIMER_SYNC_STORAGE_WORDS];
 };
 

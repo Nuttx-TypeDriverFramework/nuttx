@@ -59,7 +59,6 @@ typedef struct os_usb_net_rx_dgram
 
 struct os_usb_net_port
 {
-  const os_device_desc       *dev;
   os_usb_dev_port            *parent;
   os_usb_function             fn;
   os_usb_net_family_config_t  config;
@@ -67,18 +66,12 @@ struct os_usb_net_port
   uint16_t                    active_mps;
   os_usb_speed                speed;
 
-  bool                        initialized;
-  bool                        registered;
-  bool                        resetting;
   bool                        configured;
   bool                        link_up;
-  bool                        netdev_registered;
-  bool                        if_up;
 
   uint8_t                     data_alt;
   uint8_t                     notify_stage;
   uint16_t                    tx_seq;
-  uint16_t                    packet_filter;
   uint32_t                    active_ntb_in_max;
 
   uint8_t                     mac[6];
@@ -117,6 +110,8 @@ struct os_usb_net_port
   os_usb_net_listener        *listener;
   uint32_t                    listener_mask;
 
+  /* Preserved across reset: atomic flag, unregistered bridge, sync locks */
+  bool                        initialized;
   os_netdev_bridge            bridge;
   _Alignas(uint64_t) uint64_t sync_storage[24];
 };

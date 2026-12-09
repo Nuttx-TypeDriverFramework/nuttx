@@ -9,6 +9,7 @@
 #include <nuttx/typed/dma.h>
 #include <nuttx/typed/types.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -38,35 +39,22 @@ struct os_uart_port
   /* Family-managed TX DMA stream state */
   os_dma_stream tx_stream;
   os_dma_mapping_info tx_seg;
-  uint32_t tx_total_req;
-  uint32_t tx_sent_done;
-  uint32_t tx_pending_err_sent;
-  uint32_t tx_abort_seq;
-  os_result tx_err;
 
   uint32_t error_count;
   uint64_t rx_total;
   uint64_t tx_total;
-  bool initialized;
-  bool registered;
-  bool reader_busy;
-  bool reader_waiting;
-  bool rx_active;
-  bool rx_starting;
-  bool rx_reconfiguring;
-  bool rx_use_dma;
-  bool tx_active;
-  bool tx_use_dma;
-  bool tx_done_flag;
-  bool tx_launching_step;
-  bool tx_pending_step_done;
-  bool tx_pending_step_error;
   volatile bool tx_poll_abort;
   volatile bool rx_poll_abort;
-  bool discard_until_delim;
-  uint8_t prev_delim_cr;
+  bool initialized;
   _Alignas(uint64_t) uint64_t sync_storage[32];
 };
+
+_Static_assert(sizeof(((struct os_uart_port *)0)->sync_storage) ==
+                 32u * sizeof(uint64_t),
+               "os_uart_port.sync_storage must be 256 bytes");
+_Static_assert((offsetof(struct os_uart_port, sync_storage) %
+                 _Alignof(uint64_t)) == 0u,
+               "os_uart_port.sync_storage must be 8-byte aligned");
 
 typedef struct os_uart_dev
 {

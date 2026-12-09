@@ -3,7 +3,7 @@
 #endif
 
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
-#include <drivers/typed/core/internal.h>
+#include <drivers/typed/core/shared_bus.h>
 
 #include <nuttx/typed/backend/i2c.h>
 #include <nuttx/typed/backend/i2c_storage.h>
@@ -12,52 +12,26 @@
 #include <nuttx/typed/platform.h>
 #include <string.h>
 
-typedef struct i2c_close_waiter
+typedef struct os_i2c_slave_session
 {
-  sem_t sem;
-  bool poster_claiming;
-} i2c_close_waiter;
-
-struct os_i2c_slave_session
-{
-  struct os_i2c_slave_session *next;
+  os_typed_msess_node base; /* First member: intrusive multi-session node */
   os_i2c_slave_config slave;
-  i2c_close_waiter *close_waiter;
-  uint32_t active_ops;
-  uint32_t abort_seq;
-  uint16_t session_id;
-  uint16_t generation;
-  bool open;
-  bool closing;
-};
-
-typedef struct i2c_bus_waiter
-{
-  struct i2c_bus_waiter *next;
-  struct i2c_bus_waiter *wake_next;
-  sem_t sem;
-  os_i2c_slave_session *session;
-  bool granted;
-  bool poster_claiming;
-} i2c_bus_waiter;
+} os_i2c_slave_session;
 
 typedef struct i2c_sync_priv
 {
-  spinlock_t lock;
-  os_typed_pi_lock lifecycle_lock;
-  sem_t xfer_done_sem;
-  os_typed_reg_node reg_node;
-  i2c_bus_waiter *wait_head;
-  bool bus_locked;
+  os_typed_shared_bus shared;          /* First member (<= 168 B on 64-bit) */
+  bool                step_hw_aborted; /* Owned by current gate holder */
 } i2c_sync_priv;
 
-_Static_assert(sizeof(os_i2c) == 4u,
-               "os_i2c handle must be 4 bytes");
-_Static_assert(sizeof(i2c_sync_priv) <=
-               sizeof(((struct os_i2c_bus *)0)->sync_storage),
-               "os_i2c_bus.sync_storage too small for i2c_sync_priv");
-_Static_assert(_Alignof(i2c_sync_priv) <= _Alignof(uint64_t),
-               "os_i2c_bus.sync_storage alignment mismatch");
+typedef struct i2c_reg_pending
+{
+  os_typed_msess_reg_ctx        base;
+  os_i2c_bus                   *bus;
+  const os_device_desc         *dev;
+  os_i2c_backend               *hw;
+  const os_i2c_family_config_t *fcfg;
+} i2c_reg_pending;
 
 typedef enum i2c_step_tier
 {
@@ -66,19 +40,19 @@ typedef enum i2c_step_tier
   I2C_TIER_DMA  = 2u
 } i2c_step_tier;
 
-static os_typed_registry g_i2c_registry = OS_TYPED_REGISTRY_INIT;
-static uint16_t g_i2c_next_session_id;
-static uint16_t g_i2c_next_session_gen;
+_Static_assert(sizeof(os_i2c) == 4u,
+               "os_i2c handle must be 4 bytes");
+_Static_assert(offsetof(os_i2c_slave_session, base) == 0u,
+               "os_i2c_slave_session.base must be first member");
+_Static_assert(offsetof(i2c_sync_priv, shared) == 0u,
+               "i2c_sync_priv.shared must be first member");
+_Static_assert(sizeof(i2c_sync_priv) <=
+               sizeof(((struct os_i2c_bus *)0)->sync_storage),
+               "os_i2c_bus.sync_storage too small for i2c_sync_priv");
+_Static_assert(_Alignof(i2c_sync_priv) <= _Alignof(uint64_t),
+               "os_i2c_bus.sync_storage alignment mismatch");
 
-static inline os_i2c_slave_session *i2c_session_zalloc(void)
-{
-  return (os_i2c_slave_session *)os_typed_zalloc(sizeof(os_i2c_slave_session));
-}
-
-static inline void i2c_session_free(os_i2c_slave_session *s)
-{
-  os_typed_free(s);
-}
+static os_typed_msess_registry g_i2c_registry = OS_TYPED_MSESS_REGISTRY_INIT;
 
 static inline os_result i2c_res(uint16_t code)
 {
@@ -95,58 +69,21 @@ static inline i2c_sync_priv *bus_priv(os_i2c_bus *bus)
   return (i2c_sync_priv *)(uintptr_t)bus->sync_storage;
 }
 
-static inline os_i2c_bus *bus_from_reg_node(os_typed_reg_node *node)
+static inline os_i2c_bus *bus_from_shared(os_typed_shared_bus *shared)
 {
-  i2c_sync_priv *priv = OS_CONTAINER_OF(node, i2c_sync_priv, reg_node);
-  return (os_i2c_bus *)((uintptr_t)priv -
-                        offsetof(struct os_i2c_bus, sync_storage));
+  i2c_sync_priv *priv = OS_CONTAINER_OF(shared, i2c_sync_priv, shared);
+  return (os_i2c_bus *)(uintptr_t)((uintptr_t)priv -
+                                   offsetof(struct os_i2c_bus, sync_storage));
 }
 
-static os_i2c_slave_session *find_session_locked(uint16_t session_id,
-                                                 uint16_t gen,
-                                                 os_i2c_bus **out_bus)
+static inline os_i2c_bus *bus_from_msess(os_typed_msess_dev *msess)
 {
-  os_typed_reg_node *node = g_i2c_registry.head;
-
-  while (node != NULL)
-    {
-      os_i2c_bus *bus = bus_from_reg_node(node);
-      if (bus->initialized)
-        {
-          os_i2c_slave_session *s = bus->sessions_head;
-          while (s != NULL)
-            {
-              if (s->session_id == session_id && s->generation == gen)
-                {
-                  if (out_bus != NULL)
-                    {
-                      *out_bus = bus;
-                    }
-                  return s;
-                }
-              s = s->next;
-            }
-        }
-      node = node->next;
-    }
-
-  return NULL;
+  return bus_from_shared(OS_CONTAINER_OF(msess, os_typed_shared_bus, msess));
 }
 
-static bool valid_slave_config(const os_i2c_slave_config *slave)
+static inline os_i2c_slave_session *sess_from_node(os_typed_msess_node *node)
 {
-  if (slave == NULL)
-    {
-      return false;
-    }
-
-  /* Phase 1: 7-bit non-reserved slave addresses 0x08..0x77 only */
-  return slave->addr >= 0x08u && slave->addr <= 0x77u;
-}
-
-static inline uint8_t i2c_transport_mode(const os_i2c_bus *bus)
-{
-  return bus->config.dma.tx_mode;
+  return OS_CONTAINER_OF(node, os_i2c_slave_session, base);
 }
 
 static inline bool i2c_needs_irq(const os_i2c_bus *bus)
@@ -154,11 +91,17 @@ static inline bool i2c_needs_irq(const os_i2c_bus *bus)
   return bus->config.dma.tx_mode != OS_TRANSPORT_POLL;
 }
 
+static bool valid_slave_config(const os_i2c_slave_config *slave)
+{
+  /* 7-bit non-reserved slave addresses 0x08..0x77 only */
+  return slave != NULL && slave->addr >= 0x08u && slave->addr <= 0x77u;
+}
+
 static void record_i2c_error_locked(os_i2c_bus *bus, os_result res)
 {
   if (res.code == OS_TIMEOUT)
     {
-      bus->timeout_count++;
+      bus->timeout_count = os_typed_sat_add_u32(bus->timeout_count, 1u);
     }
 
   if (res.domain != OS_DOMAIN_I2C)
@@ -169,21 +112,21 @@ static void record_i2c_error_locked(os_i2c_bus *bus, os_result res)
   switch ((os_i2c_error_detail)res.detail)
     {
       case OS_I2C_ERR_NACK_ADDR:
-        bus->nack_addr_count++;
+        bus->nack_addr_count = os_typed_sat_add_u32(bus->nack_addr_count, 1u);
         break;
       case OS_I2C_ERR_NACK_DATA:
-        bus->nack_data_count++;
+        bus->nack_data_count = os_typed_sat_add_u32(bus->nack_data_count, 1u);
         break;
       case OS_I2C_ERR_ARBITRATION_LOST:
-        bus->arlo_count++;
+        bus->arlo_count = os_typed_sat_add_u32(bus->arlo_count, 1u);
         break;
       case OS_I2C_ERR_BUS_ERROR:
-        bus->berr_count++;
+        bus->berr_count = os_typed_sat_add_u32(bus->berr_count, 1u);
         break;
       case OS_I2C_ERR_CLOCK_STRETCH_TIMEOUT:
         if (res.code != OS_TIMEOUT)
           {
-            bus->timeout_count++;
+            bus->timeout_count = os_typed_sat_add_u32(bus->timeout_count, 1u);
           }
         break;
       default:
@@ -205,25 +148,19 @@ static os_result validate_msgs(const os_i2c_msg *msgs, uint32_t msg_count)
     {
       const os_i2c_msg *m = &msgs[i];
 
-      if (m->dir != OS_I2C_DIR_WRITE && m->dir != OS_I2C_DIR_READ)
+      if ((m->dir != OS_I2C_DIR_WRITE && m->dir != OS_I2C_DIR_READ) ||
+          (m->flags & ~known_flags) != 0u)
         {
           return i2c_res(OS_INVALID_ARGUMENT);
         }
 
-      if ((m->flags & ~known_flags) != 0u)
+      if ((m->flags & OS_I2C_MSG_NO_START) != 0u &&
+          (i == 0u ||
+           m->dir != msgs[i - 1u].dir ||
+           (msgs[i - 1u].flags & OS_I2C_MSG_STOP) != 0u ||
+           m->len == 0u))
         {
           return i2c_res(OS_INVALID_ARGUMENT);
-        }
-
-      if ((m->flags & OS_I2C_MSG_NO_START) != 0u)
-        {
-          if (i == 0u ||
-              m->dir != msgs[i - 1u].dir ||
-              (msgs[i - 1u].flags & OS_I2C_MSG_STOP) != 0u ||
-              m->len == 0u)
-            {
-              return i2c_res(OS_INVALID_ARGUMENT);
-            }
         }
 
       if (m->len == 0u)
@@ -234,20 +171,86 @@ static os_result validate_msgs(const os_i2c_msg *msgs, uint32_t msg_count)
               return i2c_res(OS_INVALID_ARGUMENT);
             }
         }
-      else
+      else if ((m->dir == OS_I2C_DIR_WRITE && m->tx_buf == NULL) ||
+               (m->dir == OS_I2C_DIR_READ && m->rx_buf == NULL))
         {
-          if (m->dir == OS_I2C_DIR_WRITE && m->tx_buf == NULL)
-            {
-              return i2c_res(OS_INVALID_ARGUMENT);
-            }
-          if (m->dir == OS_I2C_DIR_READ && m->rx_buf == NULL)
-            {
-              return i2c_res(OS_INVALID_ARGUMENT);
-            }
+          return i2c_res(OS_INVALID_ARGUMENT);
         }
     }
 
   return OS_RESULT_OK;
+}
+
+static bool select_step_tier(const os_i2c_bus *bus,
+                             uint32_t len,
+                             i2c_step_tier *out_tier)
+{
+  uint8_t mode = bus->config.dma.tx_mode;
+  const os_i2c_backend_ops *ops = bus->hw->ops;
+
+  if (mode == OS_TRANSPORT_POLL)
+    {
+      *out_tier = I2C_TIER_POLL;
+      return true;
+    }
+
+  if (mode == OS_TRANSPORT_IRQ)
+    {
+      *out_tier = I2C_TIER_IRQ;
+      return true;
+    }
+
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+  if (len <= OS_I2C_DMA_MIN_BYTES)
+    {
+      if (ops->step_irq != NULL)
+        {
+          *out_tier = I2C_TIER_IRQ;
+          return true;
+        }
+      if (ops->step_poll != NULL)
+        {
+          *out_tier = I2C_TIER_POLL;
+          return true;
+        }
+      if (len == 0u)
+        {
+          return false;
+        }
+    }
+
+  *out_tier = I2C_TIER_DMA;
+  return true;
+#else
+  (void)len;
+  (void)ops;
+  (void)out_tier;
+  return false;
+#endif
+}
+
+static os_result acquire_session_op(os_i2c h,
+                                    bool allow_isr,
+                                    uint32_t *out_abort_seq,
+                                    os_i2c_bus **out_bus,
+                                    os_i2c_slave_session **out_session)
+{
+  os_typed_msess_dev *mdev = NULL;
+  os_typed_msess_node *node = NULL;
+
+  *out_bus = NULL;
+  *out_session = NULL;
+  OS_TRY(os_typed_msess_acquire_op(&g_i2c_registry, h.v, OS_DOMAIN_I2C,
+                                   allow_isr, false, out_abort_seq,
+                                   &mdev, &node));
+  *out_bus = bus_from_msess(mdev);
+  *out_session = sess_from_node(node);
+  return OS_RESULT_OK;
+}
+
+static void release_session_op(os_i2c_bus *bus, os_i2c_slave_session *session)
+{
+  os_typed_msess_release_op(&bus_priv(bus)->shared.msess, &session->base);
 }
 
 #if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
@@ -276,8 +279,9 @@ static os_result setup_i2c_dma_stream(os_i2c_bus *bus,
 
   if (msg->dir == OS_I2C_DIR_WRITE)
     {
-      uint32_t max_step = bus->config.dma.tx_max_step_bytes > 0u ?
-                          bus->config.dma.tx_max_step_bytes : UINT32_MAX;
+      uint32_t max_step = bus->config.dma.tx_max_step_bytes > 0u
+                            ? bus->config.dma.tx_max_step_bytes
+                            : UINT32_MAX;
       res = os_dma_stream_init_tx(&bus->dma_stream,
                                   bus->config.dma.tx_master_id,
                                   msg->tx_buf,
@@ -288,8 +292,9 @@ static os_result setup_i2c_dma_stream(os_i2c_bus *bus,
     }
   else
     {
-      uint32_t max_step = bus->config.dma.rx_max_step_bytes > 0u ?
-                          bus->config.dma.rx_max_step_bytes : UINT32_MAX;
+      uint32_t max_step = bus->config.dma.rx_max_step_bytes > 0u
+                            ? bus->config.dma.rx_max_step_bytes
+                            : UINT32_MAX;
       res = os_dma_stream_init_rx(&bus->dma_stream,
                                   bus->config.dma.rx_master_id,
                                   msg->rx_buf,
@@ -312,7 +317,6 @@ static os_result prepare_next_dma_step(os_i2c_bus *bus,
                                        os_i2c_step_desc *out_step,
                                        uintptr_t *out_dma_addr)
 {
-  os_result res;
   uint32_t chunk_len;
   bool is_first;
   bool is_last;
@@ -320,11 +324,7 @@ static os_result prepare_next_dma_step(os_i2c_bus *bus,
   uint32_t chunk_flags = OS_I2C_STEP_NONE;
 
   memset(&bus->dma_seg, 0, sizeof(bus->dma_seg));
-  res = os_dma_stream_next(&bus->dma_stream, &bus->dma_seg);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
+  OS_TRY(os_dma_stream_next(&bus->dma_stream, &bus->dma_seg));
 
   chunk_len = bus->dma_seg.length;
   if (chunk_len == 0u)
@@ -336,11 +336,7 @@ static os_result prepare_next_dma_step(os_i2c_bus *bus,
   is_last = (bus->xfer_done + chunk_len >= bus->xfer_total);
   base_flags = bus->cur_msg_base.step_flags;
 
-  /* Cross-chunk seamless framing:
-   * - START only on the first chunk if the logical message requests START.
-   * - RELOAD on every non-final chunk (or if the logical message requests RELOAD).
-   * - STOP only on the final chunk if the logical message requests STOP.
-   */
+  /* Seamless cross-chunk framing: START on first, RELOAD on non-final, STOP on last */
   if (is_first && (base_flags & OS_I2C_STEP_START) != 0u)
     {
       chunk_flags |= OS_I2C_STEP_START;
@@ -369,11 +365,7 @@ static os_result complete_current_dma_step(os_i2c_bus *bus)
 
   if (bus->dma_stream_open)
     {
-      os_result res = os_dma_stream_complete_step(&bus->dma_stream, step, true);
-      if (res.code != OS_OK)
-        {
-          return res;
-        }
+      OS_TRY(os_dma_stream_complete_step(&bus->dma_stream, step, true));
     }
 
   bus->xfer_done += step;
@@ -382,322 +374,197 @@ static os_result complete_current_dma_step(os_i2c_bus *bus)
 }
 #endif
 
-static os_result acquire_session_op(os_i2c h,
-                                    os_i2c_bus **out_bus,
-                                    os_i2c_slave_session **out_session)
+/* =========================================================================
+ * Shared-Bus Lifecycle Callbacks
+ * =========================================================================
+ */
+
+static os_result i2c_can_open_locked(os_typed_shared_bus *shared,
+                                     const os_typed_msess_node *cand)
 {
-  uint16_t session_id;
-  uint16_t gen;
-  os_i2c_bus *bus = NULL;
-  i2c_sync_priv *priv;
-  os_i2c_slave_session *session;
-  irqstate_t list_flags;
-  irqstate_t flags;
+  const os_i2c_slave_session *c =
+    OS_CONTAINER_OF(cand, os_i2c_slave_session, base);
+  const os_typed_msess_node *cur;
 
-  if (!os_handle_unpack(h.v, &session_id, &gen))
+  for (cur = shared->msess.sessions_head; cur != NULL; cur = cur->next)
     {
-      return i2c_res(OS_NOT_FOUND);
+      const os_i2c_slave_session *s =
+        OS_CONTAINER_OF(cur, os_i2c_slave_session, base);
+      if (s->slave.addr == c->slave.addr)
+        {
+          return i2c_res(OS_BUSY);
+        }
     }
 
-  list_flags = spin_lock_irqsave(&g_i2c_registry.lock);
-  session = find_session_locked(session_id, gen, &bus);
-  if (session == NULL || bus == NULL || !bus->initialized)
-    {
-      spin_unlock_irqrestore(&g_i2c_registry.lock, list_flags);
-      return i2c_res(OS_NOT_FOUND);
-    }
-
-  priv = bus_priv(bus);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!session->open || session->closing)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      spin_unlock_irqrestore(&g_i2c_registry.lock, list_flags);
-      return i2c_res(OS_NOT_FOUND);
-    }
-
-  session->active_ops++;
-  spin_unlock_irqrestore(&priv->lock, flags);
-  spin_unlock_irqrestore(&g_i2c_registry.lock, list_flags);
-
-  *out_bus = bus;
-  *out_session = session;
   return OS_RESULT_OK;
 }
 
-static void release_session_op(os_i2c_bus *bus,
-                               os_i2c_slave_session *session)
+static os_result i2c_on_first_open(os_typed_shared_bus *shared,
+                                   os_typed_msess_node *first_node)
 {
-  i2c_sync_priv *priv = bus_priv(bus);
-  i2c_close_waiter *wake_cw = NULL;
-  irqstate_t flags = spin_lock_irqsave(&priv->lock);
-
-  if (session->active_ops > 0u)
-    {
-      session->active_ops--;
-    }
-  if (session->closing && session->active_ops == 0u &&
-      session->close_waiter != NULL)
-    {
-      wake_cw = session->close_waiter;
-      session->close_waiter = NULL;
-      wake_cw->poster_claiming = true;
-    }
-
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  if (wake_cw != NULL)
-    {
-      (void)nxsem_post(&wake_cw->sem);
-    }
-}
-
-static i2c_bus_waiter *detach_session_bus_waiters_locked(
-    i2c_sync_priv *priv,
-    const os_i2c_slave_session *session)
-{
-  i2c_bus_waiter **pp = &priv->wait_head;
-  i2c_bus_waiter *wake_head = NULL;
-  i2c_bus_waiter **wake_tail = &wake_head;
-
-  while (*pp != NULL)
-    {
-      i2c_bus_waiter *cur = *pp;
-      if (cur->session == session)
-        {
-          *pp = cur->next;
-          cur->next = NULL;
-          cur->poster_claiming = true;
-          cur->wake_next = NULL;
-          *wake_tail = cur;
-          wake_tail = &cur->wake_next;
-        }
-      else
-        {
-          pp = &cur->next;
-        }
-    }
-
-  return wake_head;
-}
-
-static void post_detached_bus_waiters(i2c_bus_waiter *wake_head)
-{
-  while (wake_head != NULL)
-    {
-      i2c_bus_waiter *next = wake_head->wake_next;
-      wake_head->wake_next = NULL;
-      (void)nxsem_post(&wake_head->sem);
-      wake_head = next;
-    }
-}
-
-static void release_bus_tx(i2c_sync_priv *priv)
-{
-  i2c_bus_waiter *next_owner = NULL;
-  irqstate_t flags = spin_lock_irqsave(&priv->lock);
-
-  if (priv->wait_head != NULL)
-    {
-      next_owner = priv->wait_head;
-      priv->wait_head = next_owner->next;
-      next_owner->next = NULL;
-      next_owner->granted = true;
-      next_owner->poster_claiming = true;
-    }
-  else
-    {
-      priv->bus_locked = false;
-    }
-
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  if (next_owner != NULL)
-    {
-      (void)nxsem_post(&next_owner->sem);
-    }
-}
-
-static os_result acquire_bus_tx(os_i2c_bus *bus,
-                                os_i2c_slave_session *session,
-                                uint32_t start_abort_seq,
-                                os_deadline deadline)
-{
-  i2c_sync_priv *priv = bus_priv(bus);
-  i2c_bus_waiter w;
-  i2c_bus_waiter **tail;
-  os_result wres;
+  os_i2c_bus *bus = bus_from_shared(shared);
   irqstate_t flags;
+  os_result res;
 
-  flags = spin_lock_irqsave(&priv->lock);
-  if (session->closing || session->abort_seq != start_abort_seq)
+  (void)first_node;
+
+  res = os_typed_norm_res(os_device_clock_enable(bus->dev), OS_DOMAIN_I2C);
+  if (res.code != OS_OK)
     {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return i2c_res(OS_CANCELLED);
+      return res;
     }
 
-  if (!priv->bus_locked)
+  res = os_typed_norm_res(os_device_dma_reserve(bus->dev), OS_DOMAIN_I2C);
+  if (res.code != OS_OK)
     {
-      priv->bus_locked = true;
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return OS_RESULT_OK;
+      os_device_clock_disable(bus->dev);
+      return res;
     }
 
-  memset(&w, 0, sizeof(w));
-  (void)nxsem_init(&w.sem, 0, 0);
-  (void)nxsem_set_protocol(&w.sem, SEM_PRIO_NONE);
-  w.session = session;
-  tail = &priv->wait_head;
-  while (*tail != NULL)
+  if (i2c_needs_irq(bus))
     {
-      tail = &(*tail)->next;
-    }
-  *tail = &w;
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  wres = os_typed_sem_wait_deadline(&w.sem, deadline, OS_DOMAIN_I2C);
-
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!w.poster_claiming)
-    {
-      i2c_bus_waiter **pp = &priv->wait_head;
-      while (*pp != NULL)
+      res = os_typed_norm_res(os_device_irq_enable(bus->dev), OS_DOMAIN_I2C);
+      if (res.code != OS_OK)
         {
-          if (*pp == &w)
-            {
-              *pp = w.next;
-              w.next = NULL;
-              break;
-            }
-          pp = &(*pp)->next;
+          os_device_dma_release(bus->dev);
+          os_device_clock_disable(bus->dev);
+          return res;
         }
-      spin_unlock_irqrestore(&priv->lock, flags);
-      (void)nxsem_destroy(&w.sem);
-      return i2c_res(wres.code != OS_OK ? wres.code : OS_TIMEOUT);
     }
-  spin_unlock_irqrestore(&priv->lock, flags);
 
-  if (wres.code != OS_OK)
+  os_typed_sem_drain(&shared->xfer_done_sem);
+
+  flags = spin_lock_irqsave(&shared->msess.lock);
+  bus->tx_count = 0u;
+  bus->nack_addr_count = 0u;
+  bus->nack_data_count = 0u;
+  bus->arlo_count = 0u;
+  bus->berr_count = 0u;
+  bus->timeout_count = 0u;
+  bus->recover_count = 0u;
+  spin_unlock_irqrestore(&shared->msess.lock, flags);
+
+  if (bus->config.auto_recover &&
+      bus->hw->ops->is_bus_busy != NULL &&
+      bus->hw->ops->recover_bus != NULL &&
+      bus->hw->ops->is_bus_busy(bus->hw))
     {
-      (void)os_typed_sem_wait_deadline(&w.sem,
-                                       OS_DEADLINE_INFINITE,
-                                       OS_DOMAIN_I2C);
-    }
-  (void)nxsem_destroy(&w.sem);
-
-  if (w.granted)
-    {
-      bool cancelled;
-      flags = spin_lock_irqsave(&priv->lock);
-      cancelled = session->closing || (session->abort_seq != start_abort_seq);
-      spin_unlock_irqrestore(&priv->lock, flags);
-
-      if (cancelled)
-        {
-          release_bus_tx(priv);
-          return i2c_res(OS_CANCELLED);
-        }
-      return OS_RESULT_OK;
+      (void)bus->hw->ops->recover_bus(bus->hw, OS_DEADLINE_MS(100));
+      flags = spin_lock_irqsave(&shared->msess.lock);
+      bus->recover_count = os_typed_sat_add_u32(bus->recover_count, 1u);
+      spin_unlock_irqrestore(&shared->msess.lock, flags);
     }
 
-  return i2c_res(OS_CANCELLED);
+  return OS_RESULT_OK;
 }
+
+static void i2c_on_last_close(os_typed_shared_bus *shared)
+{
+  os_i2c_bus *bus = bus_from_shared(shared);
+
+  if (bus->hw != NULL && bus->hw->ops != NULL)
+    {
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+      cleanup_dma_stream_quiesced(bus);
+#endif
+      if (bus->hw->ops->shutdown != NULL)
+        {
+          (void)bus->hw->ops->shutdown(bus->hw);
+        }
+    }
+
+  if (bus->dev != NULL)
+    {
+      if (i2c_needs_irq(bus))
+        {
+          os_device_irq_disable(bus->dev);
+        }
+      os_device_dma_release(bus->dev);
+      os_device_clock_disable(bus->dev);
+    }
+}
+
+static void i2c_hw_abort_xfer(os_typed_shared_bus *shared)
+{
+  i2c_sync_priv *priv = OS_CONTAINER_OF(shared, i2c_sync_priv, shared);
+  os_i2c_bus *bus = bus_from_shared(shared);
+
+  if (bus->hw != NULL && bus->hw->ops != NULL && bus->hw->ops->abort != NULL)
+    {
+      bus->hw->ops->abort(bus->hw);
+      priv->step_hw_aborted = true;
+    }
+}
+
+static void i2c_on_reset_destroy(os_typed_shared_bus *shared)
+{
+  i2c_sync_priv *priv = OS_CONTAINER_OF(shared, i2c_sync_priv, shared);
+  os_i2c_bus *bus = bus_from_shared(shared);
+
+  priv->step_hw_aborted = false;
+  /* Preserve sync_storage: concurrent ISRs may still observe msess.lock */
+  memset(bus, 0, offsetof(struct os_i2c_bus, sync_storage));
+}
+
+static const os_typed_shared_bus_ops g_i2c_bus_ops =
+{
+  .on_first_open    = i2c_on_first_open,
+  .on_last_close    = i2c_on_last_close,
+  .can_open_locked  = i2c_can_open_locked,
+  .hw_abort_xfer    = i2c_hw_abort_xfer,
+  .on_reset_destroy = i2c_on_reset_destroy
+};
+
+static os_result i2c_apply_register_locked(os_typed_msess_dev *msess,
+                                           os_typed_msess_reg_ctx *ctx)
+{
+  const i2c_reg_pending *p = OS_CONTAINER_OF(ctx, i2c_reg_pending, base);
+  os_i2c_bus *bus = p->bus;
+
+  if (!__atomic_load_n(&msess->initialized, __ATOMIC_RELAXED))
+    {
+      memset(bus, 0, offsetof(struct os_i2c_bus, sync_storage));
+    }
+
+  bus_priv(bus)->step_hw_aborted = false;
+  bus->dev = p->dev;
+  bus->hw = p->hw;
+  bus->config = *p->fcfg;
+  return OS_RESULT_OK;
+}
+
+/* =========================================================================
+ * Backend Registration, ISR Completion & Family Reset
+ * =========================================================================
+ */
 
 void os_i2c_family_reset(void)
 {
-  os_typed_reg_node *cur = os_typed_reg_reset(&g_i2c_registry);
-  irqstate_t flags = spin_lock_irqsave(&g_i2c_registry.lock);
-
-  g_i2c_next_session_id = 0u;
-  g_i2c_next_session_gen = 0u;
-  spin_unlock_irqrestore(&g_i2c_registry.lock, flags);
-
-  while (cur != NULL)
+  if (os_typed_in_bad_thread_context())
     {
-      os_typed_reg_node *next = cur->next;
-      os_i2c_bus *bus = bus_from_reg_node(cur);
-      i2c_sync_priv *priv = bus_priv(bus);
-
-      cur->next = NULL;
-      cur->slot = 0u;
-
-      if (bus->initialized)
-        {
-          bool was_open;
-          bool was_xfer;
-          irqstate_t bflags;
-          os_i2c_slave_session *s;
-
-          bflags = spin_lock_irqsave(&priv->lock);
-          was_open = (bus->open_count > 0u);
-          was_xfer = bus->xfer_active;
-          bus->xfer_active = false;
-          bus->xfer_dma_mode = false;
-          bus->xfer_launching_step = false;
-          bus->xfer_pending_step_done = false;
-          bus->poll_abort = true;
-          bus->open_count = 0u;
-          s = bus->sessions_head;
-          bus->sessions_head = NULL;
-          bus->active_session = NULL;
-          spin_unlock_irqrestore(&priv->lock, bflags);
-
-          if (was_open)
-            {
-              if (bus->hw != NULL && bus->hw->ops != NULL)
-                {
-                  if (was_xfer && bus->hw->ops->abort != NULL)
-                    {
-                      bus->hw->ops->abort(bus->hw);
-                    }
-#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
-                  cleanup_dma_stream_quiesced(bus);
-#endif
-                  if (bus->hw->ops->shutdown != NULL)
-                    {
-                      (void)bus->hw->ops->shutdown(bus->hw);
-                    }
-                }
-              if (bus->dev != NULL)
-                {
-                  if (i2c_needs_irq(bus))
-                    {
-                      os_device_irq_disable(bus->dev);
-                    }
-                  os_device_dma_release(bus->dev);
-                  os_device_clock_disable(bus->dev);
-                }
-            }
-
-          while (s != NULL)
-            {
-              os_i2c_slave_session *s_next = s->next;
-              i2c_session_free(s);
-              s = s_next;
-            }
-          os_typed_pi_lock_destroy(&priv->lifecycle_lock);
-          (void)nxsem_destroy(&priv->xfer_done_sem);
-          priv->wait_head = NULL;
-          priv->bus_locked = false;
-          bus->initialized = false;
-          bus->registered = false;
-        }
-
-      cur = next;
+      return;
     }
+
+  os_typed_msess_family_reset(&g_i2c_registry);
 }
 
 os_i2c_bus *os_i2c_backend_register(const os_device_desc *dev,
                                     os_i2c_backend *hw)
 {
+  os_i2c_dev *idev;
   os_i2c_bus *bus;
   const os_i2c_family_config_t *fcfg;
   const os_i2c_backend_ops *ops;
-  i2c_sync_priv *priv;
-  bool newly_initialized = false;
+  i2c_reg_pending pending;
+  os_result res;
 
   if (dev == NULL || dev->runtime == NULL || dev->family_config == NULL ||
       dev->family != OS_FAMILY_I2C || hw == NULL || hw->ops == NULL)
+    {
+      return NULL;
+    }
+
+  if (os_typed_in_bad_thread_context())
     {
       return NULL;
     }
@@ -708,18 +575,9 @@ os_i2c_bus *os_i2c_backend_register(const os_device_desc *dev,
       return NULL;
     }
 
-  if (ops->step_poll == NULL && ops->step_irq == NULL && ops->step_dma == NULL)
-    {
-      return NULL;
-    }
-
   fcfg = (const os_i2c_family_config_t *)(uintptr_t)dev->family_config;
-  if (fcfg->speed_hz == 0u)
-    {
-      return NULL;
-    }
-
-  if (fcfg->dma.tx_mode > OS_TRANSPORT_DMA ||
+  if (fcfg->speed_hz == 0u ||
+      fcfg->dma.tx_mode > OS_TRANSPORT_DMA ||
       fcfg->dma.tx_mode != fcfg->dma.rx_mode)
     {
       return NULL;
@@ -746,272 +604,103 @@ os_i2c_bus *os_i2c_backend_register(const os_device_desc *dev,
           return NULL;
         }
     }
-  else
+  else if (ops->step_dma == NULL || ops->abort == NULL)
     {
-      if (ops->step_dma == NULL || ops->abort == NULL)
-        {
-          return NULL;
-        }
+      return NULL;
     }
 
-  bus = (os_i2c_bus *)(uintptr_t)dev->runtime;
-  priv = bus_priv(bus);
+  idev = (os_i2c_dev *)(uintptr_t)dev->runtime;
+  bus = &idev->bus;
 
-  if (!bus->initialized)
-    {
-      memset(bus, 0, sizeof(*bus));
-      priv = bus_priv(bus);
-      spin_lock_init(&priv->lock);
-      if (os_typed_pi_lock_init(&priv->lifecycle_lock).code != OS_OK)
-        {
-          return NULL;
-        }
-      if (nxsem_init(&priv->xfer_done_sem, 0, 0) != 0)
-        {
-          os_typed_pi_lock_destroy(&priv->lifecycle_lock);
-          return NULL;
-        }
-      (void)nxsem_set_protocol(&priv->xfer_done_sem, SEM_PRIO_NONE);
-      priv->wait_head = NULL;
-      priv->bus_locked = false;
-      bus->sessions_head = NULL;
-      bus->active_session = NULL;
-      bus->initialized = true;
-      newly_initialized = true;
-    }
+  pending.base._tag = 0u;
+  pending.bus = bus;
+  pending.dev = dev;
+  pending.hw = hw;
+  pending.fcfg = fcfg;
 
-  bus->dev = dev;
-  bus->hw = hw;
-  bus->config = *fcfg;
+  res = os_typed_shared_bus_register_or_update(&g_i2c_registry,
+                                               &bus_priv(bus)->shared,
+                                               &g_i2c_bus_ops,
+                                               fcfg->max_sessions,
+                                               OS_DOMAIN_I2C,
+                                               i2c_apply_register_locked,
+                                               &pending.base);
 
-  if (!bus->registered)
-    {
-      if (os_typed_reg_add(&g_i2c_registry, &priv->reg_node).code != OS_OK)
-        {
-          if (newly_initialized)
-            {
-              (void)nxsem_destroy(&priv->xfer_done_sem);
-              os_typed_pi_lock_destroy(&priv->lifecycle_lock);
-              bus->initialized = false;
-            }
-          return NULL;
-        }
-      bus->registered = true;
-    }
-
-  return bus;
+  return res.code == OS_OK ? bus : NULL;
 }
 
 void os_i2c_backend_step_done(os_i2c_bus *bus, os_result status)
 {
-  i2c_sync_priv *priv;
-  irqstate_t flags;
-  bool wake = false;
-
-  if (bus == NULL || !bus->initialized)
+  if (bus == NULL)
     {
       return;
     }
 
-  priv = bus_priv(bus);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (bus->xfer_active)
-    {
-#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
-      if (bus->xfer_dma_mode)
-        {
-          if (!bus->xfer_pending_step_done)
-            {
-              bus->xfer_pending_step_done = true;
-              bus->xfer_pending_status = status;
-              wake = true;
-            }
-        }
-      else
-#endif
-        {
-          bus->xfer_status = status;
-          bus->xfer_active = false;
-          wake = true;
-        }
-    }
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  if (wake)
-    {
-      (void)nxsem_post(&priv->xfer_done_sem);
-    }
+  os_typed_shared_bus_xfer_done(&bus_priv(bus)->shared, status);
 }
+
+/* =========================================================================
+ * Public Session Lifecycle, Recovery & Diagnostics
+ * =========================================================================
+ */
 
 os_result os_i2c_open_device(const struct os_device_desc *bus_dev,
                              const os_i2c_slave_config *slave,
                              os_i2c *out)
 {
+  os_i2c_dev *idev;
   os_i2c_bus *bus;
-  i2c_sync_priv *priv;
+  os_typed_shared_bus *shared;
   os_i2c_slave_session *session;
-  os_i2c_slave_session *cur;
-  uint16_t session_id;
-  uint16_t gen;
-  bool first_open = false;
-  irqstate_t list_flags;
-  irqstate_t flags;
+  uint32_t handle_u32 = 0u;
   os_result res;
 
   if (out != NULL)
     {
       *out = OS_I2C_INVALID;
     }
-
   if (bus_dev == NULL || out == NULL || !valid_slave_config(slave))
     {
       return i2c_res(OS_INVALID_ARGUMENT);
     }
-
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return i2c_res(OS_INVALID_CONTEXT);
     }
-
   if (bus_dev->family != OS_FAMILY_I2C)
     {
       return i2c_res(OS_TYPE_MISMATCH);
     }
-
   if (bus_dev->state != OS_DEVICE_STATE_READY || bus_dev->runtime == NULL)
     {
       return i2c_res(OS_UNAVAILABLE);
     }
 
-  bus = (os_i2c_bus *)(uintptr_t)bus_dev->runtime;
-  if (!bus->initialized || !bus->registered || bus->hw == NULL)
+  idev = (os_i2c_dev *)(uintptr_t)bus_dev->runtime;
+  bus = &idev->bus;
+  shared = &bus_priv(bus)->shared;
+
+  if (!__atomic_load_n(&shared->msess.initialized, __ATOMIC_ACQUIRE))
     {
       return i2c_res(OS_UNAVAILABLE);
     }
 
-  priv = bus_priv(bus);
-  res = os_typed_pi_lock_acquire(&priv->lifecycle_lock,
-                                 OS_DEADLINE_INFINITE,
-                                 OS_DOMAIN_I2C);
+  session = (os_i2c_slave_session *)os_typed_zalloc(sizeof(*session));
+  if (session == NULL)
+    {
+      return i2c_res(OS_NO_MEMORY);
+    }
+
+  session->slave = *slave;
+  res = os_typed_msess_open(&g_i2c_registry, &shared->msess,
+                            &session->base, &handle_u32);
   if (res.code != OS_OK)
     {
+      os_typed_free(session);
       return res;
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
-  cur = bus->sessions_head;
-  while (cur != NULL)
-    {
-      if ((cur->open || cur->closing) && cur->slave.addr == slave->addr)
-        {
-          spin_unlock_irqrestore(&priv->lock, flags);
-          os_typed_pi_lock_release(&priv->lifecycle_lock);
-          return i2c_res(OS_BUSY);
-        }
-      cur = cur->next;
-    }
-
-  if (bus->config.max_sessions > 0u &&
-      bus->open_count >= bus->config.max_sessions)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      os_typed_pi_lock_release(&priv->lifecycle_lock);
-      return i2c_res(OS_NO_MEMORY);
-    }
-
-  first_open = (bus->open_count == 0u);
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  session = i2c_session_zalloc();
-  if (session == NULL)
-    {
-      os_typed_pi_lock_release(&priv->lifecycle_lock);
-      return i2c_res(OS_NO_MEMORY);
-    }
-
-  if (first_open)
-    {
-      res = os_device_clock_enable(bus_dev);
-      if (res.code != OS_OK)
-        {
-          i2c_session_free(session);
-          os_typed_pi_lock_release(&priv->lifecycle_lock);
-          return res;
-        }
-
-      res = os_device_dma_reserve(bus_dev);
-      if (res.code != OS_OK)
-        {
-          os_device_clock_disable(bus_dev);
-          i2c_session_free(session);
-          os_typed_pi_lock_release(&priv->lifecycle_lock);
-          return res;
-        }
-
-      if (i2c_needs_irq(bus))
-        {
-          res = os_device_irq_enable(bus_dev);
-          if (res.code != OS_OK)
-            {
-              os_device_dma_release(bus_dev);
-              os_device_clock_disable(bus_dev);
-              i2c_session_free(session);
-              os_typed_pi_lock_release(&priv->lifecycle_lock);
-              return res;
-            }
-        }
-
-      os_typed_sem_drain(&priv->xfer_done_sem);
-
-      flags = spin_lock_irqsave(&priv->lock);
-      priv->wait_head = NULL;
-      priv->bus_locked = false;
-      bus->active_session = NULL;
-      bus->xfer_active = false;
-      bus->xfer_dma_mode = false;
-      bus->xfer_launching_step = false;
-      bus->xfer_pending_step_done = false;
-      bus->poll_abort = false;
-      spin_unlock_irqrestore(&priv->lock, flags);
-
-      if (bus->config.auto_recover &&
-          bus->hw->ops->is_bus_busy != NULL &&
-          bus->hw->ops->recover_bus != NULL &&
-          bus->hw->ops->is_bus_busy(bus->hw))
-        {
-          (void)bus->hw->ops->recover_bus(bus->hw, OS_DEADLINE_MS(100));
-          flags = spin_lock_irqsave(&priv->lock);
-          bus->recover_count++;
-          spin_unlock_irqrestore(&priv->lock, flags);
-        }
-    }
-
-  list_flags = spin_lock_irqsave(&g_i2c_registry.lock);
-  flags = spin_lock_irqsave(&priv->lock);
-  do
-    {
-      session_id = g_i2c_next_session_id++;
-      g_i2c_next_session_gen = os_handle_next_gen(g_i2c_next_session_gen);
-      gen = g_i2c_next_session_gen;
-    }
-  while (find_session_locked(session_id, gen, NULL) != NULL);
-
-  session->session_id = session_id;
-  session->generation = gen;
-  session->slave = *slave;
-  session->close_waiter = NULL;
-  session->active_ops = 0u;
-  session->abort_seq = 0u;
-  session->closing = false;
-  session->open = true;
-  session->next = bus->sessions_head;
-  bus->sessions_head = session;
-  bus->open_count++;
-  spin_unlock_irqrestore(&priv->lock, flags);
-  spin_unlock_irqrestore(&g_i2c_registry.lock, list_flags);
-
-  os_typed_pi_lock_release(&priv->lifecycle_lock);
-  out->v = os_handle_pack(session_id, gen);
+  out->v = handle_u32;
   return OS_RESULT_OK;
 }
 
@@ -1020,24 +709,18 @@ os_result os_i2c_open(const os_i2c_alias *alias,
                       os_i2c *out)
 {
   const os_device_desc *dev = NULL;
-  os_result res;
 
   if (out != NULL)
     {
       *out = OS_I2C_INVALID;
     }
-  if (alias == NULL || alias->name == NULL || out == NULL)
+  if (alias == NULL || out == NULL)
     {
       return i2c_res(OS_INVALID_ARGUMENT);
     }
 
-  res = os_platform_resolve_alias(alias->name, alias->optional,
-                                  OS_FAMILY_I2C, &dev);
-  if (res.code != OS_OK)
-    {
-      return i2c_res(res.code);
-    }
-
+  OS_TRY(os_typed_resolve_alias_checked(alias->name, alias->optional,
+                                        OS_FAMILY_I2C, OS_DOMAIN_I2C, &dev));
   return os_i2c_open_device(dev, slave, out);
 }
 
@@ -1046,297 +729,74 @@ os_result os_i2c_open_path(const char *path,
                            os_i2c *out)
 {
   const os_device_desc *dev = NULL;
-  os_result res;
 
   if (out != NULL)
     {
       *out = OS_I2C_INVALID;
     }
-  if (path == NULL || out == NULL)
+  if (out == NULL)
     {
       return i2c_res(OS_INVALID_ARGUMENT);
     }
 
-  res = os_platform_resolve_path(path, OS_FAMILY_I2C, &dev);
-  if (res.code != OS_OK)
-    {
-      return i2c_res(res.code);
-    }
-
+  OS_TRY(os_typed_resolve_path_checked(path, OS_FAMILY_I2C,
+                                       OS_DOMAIN_I2C, &dev));
   return os_i2c_open_device(dev, slave, out);
 }
 
 os_result os_i2c_abort(os_i2c i2c)
 {
-  uint16_t session_id;
-  uint16_t gen;
-  os_i2c_bus *bus = NULL;
-  i2c_sync_priv *priv;
-  os_i2c_slave_session *session;
-  i2c_bus_waiter *wake_waiters;
-  bool wake_xfer = false;
-  irqstate_t list_flags;
-  irqstate_t flags;
-
-  if (!os_handle_unpack(i2c.v, &session_id, &gen))
-    {
-      return i2c_res(OS_NOT_FOUND);
-    }
-
-  list_flags = spin_lock_irqsave(&g_i2c_registry.lock);
-  session = find_session_locked(session_id, gen, &bus);
-  if (session == NULL || bus == NULL || !bus->initialized)
-    {
-      spin_unlock_irqrestore(&g_i2c_registry.lock, list_flags);
-      return i2c_res(OS_NOT_FOUND);
-    }
-
-  priv = bus_priv(bus);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!session->open || session->closing)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      spin_unlock_irqrestore(&g_i2c_registry.lock, list_flags);
-      return i2c_res(OS_NOT_FOUND);
-    }
-
-  session->abort_seq++;
-  wake_waiters = detach_session_bus_waiters_locked(priv, session);
-  if (bus->xfer_active && bus->active_session == session)
-    {
-      bus->poll_abort = true;
-      wake_xfer = true;
-    }
-  spin_unlock_irqrestore(&priv->lock, flags);
-  spin_unlock_irqrestore(&g_i2c_registry.lock, list_flags);
-
-  post_detached_bus_waiters(wake_waiters);
-  if (wake_xfer)
-    {
-      (void)nxsem_post(&priv->xfer_done_sem);
-    }
-
-  return OS_RESULT_OK;
+  return os_typed_msess_abort(&g_i2c_registry, i2c.v, OS_DOMAIN_I2C);
 }
 
 os_result os_i2c_close(os_i2c i2c, os_deadline deadline)
 {
-  uint16_t session_id;
-  uint16_t gen;
-  os_i2c_bus *bus = NULL;
-  i2c_sync_priv *priv;
-  os_i2c_slave_session *session;
-  os_i2c_slave_session **pp;
-  i2c_bus_waiter *wake_waiters;
-  i2c_close_waiter cw;
-  bool cw_armed = false;
-  bool wake_xfer = false;
-  bool need_wait = false;
-  bool last_close = false;
-  irqstate_t list_flags;
-  irqstate_t flags;
-  os_result res;
-
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return i2c_res(OS_INVALID_CONTEXT);
     }
 
-  if (!os_handle_unpack(i2c.v, &session_id, &gen))
-    {
-      return i2c_res(OS_NOT_FOUND);
-    }
-
-  list_flags = spin_lock_irqsave(&g_i2c_registry.lock);
-  session = find_session_locked(session_id, gen, &bus);
-  if (session == NULL || bus == NULL || !bus->initialized)
-    {
-      spin_unlock_irqrestore(&g_i2c_registry.lock, list_flags);
-      return i2c_res(OS_NOT_FOUND);
-    }
-
-  priv = bus_priv(bus);
-  flags = spin_lock_irqsave(&priv->lock);
-  if (!session->open || session->closing)
-    {
-      spin_unlock_irqrestore(&priv->lock, flags);
-      spin_unlock_irqrestore(&g_i2c_registry.lock, list_flags);
-      return i2c_res(OS_NOT_FOUND);
-    }
-
-  session->closing = true;
-  session->abort_seq++;
-  wake_waiters = detach_session_bus_waiters_locked(priv, session);
-  if (bus->xfer_active && bus->active_session == session)
-    {
-      bus->poll_abort = true;
-      wake_xfer = true;
-    }
-  need_wait = (session->active_ops > 0u);
-  if (need_wait)
-    {
-      memset(&cw, 0, sizeof(cw));
-      (void)nxsem_init(&cw.sem, 0, 0);
-      (void)nxsem_set_protocol(&cw.sem, SEM_PRIO_NONE);
-      session->close_waiter = &cw;
-      cw_armed = true;
-    }
-  spin_unlock_irqrestore(&priv->lock, flags);
-  spin_unlock_irqrestore(&g_i2c_registry.lock, list_flags);
-
-  post_detached_bus_waiters(wake_waiters);
-  if (wake_xfer)
-    {
-      (void)nxsem_post(&priv->xfer_done_sem);
-    }
-
-  if (cw_armed)
-    {
-      for (;;)
-        {
-          os_result wres = os_typed_sem_wait_deadline(&cw.sem,
-                                                      deadline,
-                                                      OS_DOMAIN_I2C);
-          bool claimed;
-
-          flags = spin_lock_irqsave(&priv->lock);
-          claimed = cw.poster_claiming;
-          if (!claimed)
-            {
-              need_wait = (session->active_ops > 0u);
-              if (need_wait && wres.code == OS_OK)
-                {
-                  /* Spurious wakeup while ops are still draining */
-                  spin_unlock_irqrestore(&priv->lock, flags);
-                  continue;
-                }
-              if (session->close_waiter == &cw)
-                {
-                  session->close_waiter = NULL;
-                }
-              if (need_wait)
-                {
-                  session->closing = false;
-                }
-              spin_unlock_irqrestore(&priv->lock, flags);
-              (void)nxsem_destroy(&cw.sem);
-              if (need_wait)
-                {
-                  return i2c_res(wres.code != OS_OK ? wres.code : OS_TIMEOUT);
-                }
-              break;
-            }
-          spin_unlock_irqrestore(&priv->lock, flags);
-
-          /* Poster already detached cw and will post cw.sem outside the lock:
-           * drain that post before destroying stack-resident cw.sem!
-           */
-          if (wres.code != OS_OK)
-            {
-              (void)os_typed_sem_wait_deadline(&cw.sem,
-                                               OS_DEADLINE_INFINITE,
-                                               OS_DOMAIN_I2C);
-            }
-          (void)nxsem_destroy(&cw.sem);
-          break;
-        }
-    }
-
-  res = os_typed_pi_lock_acquire(&priv->lifecycle_lock,
-                                 deadline,
-                                 OS_DOMAIN_I2C);
-  if (res.code != OS_OK)
-    {
-      flags = spin_lock_irqsave(&priv->lock);
-      session->closing = false;
-      spin_unlock_irqrestore(&priv->lock, flags);
-      return i2c_res(res.code);
-    }
-
-  list_flags = spin_lock_irqsave(&g_i2c_registry.lock);
-  flags = spin_lock_irqsave(&priv->lock);
-  pp = &bus->sessions_head;
-  while (*pp != NULL)
-    {
-      if (*pp == session)
-        {
-          *pp = session->next;
-          session->next = NULL;
-          break;
-        }
-      pp = &(*pp)->next;
-    }
-  session->open = false;
-  session->closing = false;
-  if (bus->active_session == session)
-    {
-      bus->active_session = NULL;
-    }
-  if (bus->open_count > 0u)
-    {
-      bus->open_count--;
-    }
-  last_close = (bus->open_count == 0u);
-  spin_unlock_irqrestore(&priv->lock, flags);
-  spin_unlock_irqrestore(&g_i2c_registry.lock, list_flags);
-
-  i2c_session_free(session);
-
-  if (last_close)
-    {
-      (void)bus->hw->ops->shutdown(bus->hw);
-      if (i2c_needs_irq(bus))
-        {
-          os_device_irq_disable(bus->dev);
-        }
-      os_device_dma_release(bus->dev);
-      os_device_clock_disable(bus->dev);
-    }
-
-  os_typed_pi_lock_release(&priv->lifecycle_lock);
-  return OS_RESULT_OK;
+  return os_typed_msess_close(&g_i2c_registry, i2c.v, deadline, OS_DOMAIN_I2C);
 }
 
 os_result os_i2c_recover_bus(os_i2c i2c, os_deadline deadline)
 {
   os_i2c_bus *bus = NULL;
   os_i2c_slave_session *session = NULL;
-  i2c_sync_priv *priv;
-  uint32_t start_abort_seq;
+  os_typed_shared_bus *shared;
+  uint32_t start_abort_seq = 0u;
   irqstate_t flags;
   os_result res;
 
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return i2c_res(OS_INVALID_CONTEXT);
     }
 
-  OS_TRY(acquire_session_op(i2c, &bus, &session));
-  priv = bus_priv(bus);
-
+  OS_TRY(acquire_session_op(i2c, false, &start_abort_seq, &bus, &session));
   if (bus->hw->ops->recover_bus == NULL)
     {
       release_session_op(bus, session);
       return i2c_res(OS_UNSUPPORTED);
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
-  start_abort_seq = session->abort_seq;
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  res = acquire_bus_tx(bus, session, start_abort_seq, deadline);
+  shared = &bus_priv(bus)->shared;
+  res = os_typed_shared_bus_acquire_gate(shared, &session->base,
+                                         start_abort_seq, deadline,
+                                         OS_DOMAIN_I2C);
   if (res.code != OS_OK)
     {
       release_session_op(bus, session);
       return res;
     }
 
-  res = bus->hw->ops->recover_bus(bus->hw, deadline);
-  flags = spin_lock_irqsave(&priv->lock);
-  bus->recover_count++;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  res = os_typed_norm_res(bus->hw->ops->recover_bus(bus->hw, deadline),
+                          OS_DOMAIN_I2C);
+  flags = spin_lock_irqsave(&shared->msess.lock);
+  bus->recover_count = os_typed_sat_add_u32(bus->recover_count, 1u);
+  spin_unlock_irqrestore(&shared->msess.lock, flags);
 
-  release_bus_tx(priv);
+  os_typed_shared_bus_release_gate(shared);
   release_session_op(bus, session);
   return res;
 }
@@ -1351,7 +811,8 @@ os_result os_i2c_get_info(os_i2c i2c, os_i2c_info *out)
       return i2c_res(OS_INVALID_ARGUMENT);
     }
 
-  OS_TRY(acquire_session_op(i2c, &bus, &session));
+  memset(out, 0, sizeof(*out));
+  OS_TRY(acquire_session_op(i2c, true, NULL, &bus, &session));
 
   out->speed_hz = bus->config.speed_hz;
   out->addr = session->slave.addr;
@@ -1365,7 +826,7 @@ os_result os_i2c_get_state(os_i2c i2c, os_i2c_state *out)
 {
   os_i2c_bus *bus = NULL;
   os_i2c_slave_session *session = NULL;
-  i2c_sync_priv *priv;
+  os_typed_shared_bus *shared;
   irqstate_t flags;
   bool active;
   bool hw_busy = false;
@@ -1375,10 +836,11 @@ os_result os_i2c_get_state(os_i2c i2c, os_i2c_state *out)
       return i2c_res(OS_INVALID_ARGUMENT);
     }
 
-  OS_TRY(acquire_session_op(i2c, &bus, &session));
-  priv = bus_priv(bus);
+  memset(out, 0, sizeof(*out));
+  OS_TRY(acquire_session_op(i2c, true, NULL, &bus, &session));
+  shared = &bus_priv(bus)->shared;
 
-  flags = spin_lock_irqsave(&priv->lock);
+  flags = spin_lock_irqsave(&shared->msess.lock);
   out->tx_count = bus->tx_count;
   out->nack_addr_count = bus->nack_addr_count;
   out->nack_data_count = bus->nack_data_count;
@@ -1386,8 +848,8 @@ os_result os_i2c_get_state(os_i2c i2c, os_i2c_state *out)
   out->berr_count = bus->berr_count;
   out->timeout_count = bus->timeout_count;
   out->recover_count = bus->recover_count;
-  active = bus->xfer_active;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  active = shared->xfer_active || os_typed_fifo_gate_is_locked(&shared->gate);
+  spin_unlock_irqrestore(&shared->msess.lock, flags);
 
   if (bus->hw->ops->is_bus_busy != NULL)
     {
@@ -1399,78 +861,210 @@ os_result os_i2c_get_state(os_i2c i2c, os_i2c_state *out)
   return OS_RESULT_OK;
 }
 
-static bool select_step_tier(const os_i2c_bus *bus,
-                             uint32_t len,
-                             i2c_step_tier *out_tier)
+/* =========================================================================
+ * Pre-Recovery, Three-Tier Message Execution & Failure Handling
+ * =========================================================================
+ */
+
+static os_result i2c_pre_recover(os_i2c_bus *bus, os_deadline deadline)
 {
-  uint8_t mode = i2c_transport_mode(bus);
-  const os_i2c_backend_ops *ops = bus->hw->ops;
+  os_typed_shared_bus *shared = &bus_priv(bus)->shared;
+  irqstate_t flags;
+  os_result rres;
 
-  if (mode == OS_TRANSPORT_POLL)
+  if (bus->hw->ops->is_bus_busy == NULL || !bus->hw->ops->is_bus_busy(bus->hw))
     {
-      if (ops->step_poll == NULL)
-        {
-          return false;
-        }
-      *out_tier = I2C_TIER_POLL;
-      return true;
+      return OS_RESULT_OK;
     }
 
-  if (mode == OS_TRANSPORT_IRQ)
+  if (!bus->config.auto_recover || bus->hw->ops->recover_bus == NULL)
     {
-      if (ops->step_irq == NULL || ops->abort == NULL)
-        {
-          return false;
-        }
-      *out_tier = I2C_TIER_IRQ;
-      return true;
+      return i2c_err(OS_IO_ERROR, OS_I2C_ERR_BUS_STUCK);
     }
 
-  if (mode == OS_TRANSPORT_DMA)
+  rres = os_typed_norm_res(bus->hw->ops->recover_bus(bus->hw, deadline),
+                           OS_DOMAIN_I2C);
+  flags = spin_lock_irqsave(&shared->msess.lock);
+  bus->recover_count = os_typed_sat_add_u32(bus->recover_count, 1u);
+  if (rres.code != OS_OK)
     {
+      record_i2c_error_locked(bus, rres);
+    }
+  spin_unlock_irqrestore(&shared->msess.lock, flags);
+
+  if (rres.code != OS_OK)
+    {
+      return rres;
+    }
+
+  return bus->hw->ops->is_bus_busy(bus->hw)
+           ? i2c_err(OS_IO_ERROR, OS_I2C_ERR_BUS_STUCK)
+           : OS_RESULT_OK;
+}
+
+static os_result i2c_exec_msg_poll(os_i2c_bus *bus,
+                                   os_i2c_slave_session *session,
+                                   const os_i2c_step_desc *step,
+                                   const os_i2c_msg *msg,
+                                   uint32_t start_abort_seq,
+                                   os_deadline deadline,
+                                   bool *wire_open)
+{
+  os_typed_shared_bus *shared = &bus_priv(bus)->shared;
+  os_result res;
+
+  OS_TRY(os_typed_shared_bus_begin_poll(shared, &session->base,
+                                        start_abort_seq));
+  *wire_open = true;
+  res = bus->hw->ops->step_poll(
+    bus->hw,
+    step,
+    msg->dir == OS_I2C_DIR_WRITE ? msg->tx_buf : NULL,
+    msg->dir == OS_I2C_DIR_READ ? msg->rx_buf : NULL,
+    deadline,
+    os_typed_shared_bus_poll_abort_ptr(shared));
+  return os_typed_shared_bus_finish_poll(shared, &session->base,
+                                         start_abort_seq, res);
+}
+
+static os_result i2c_exec_msg_irq(os_i2c_bus *bus,
+                                  os_i2c_slave_session *session,
+                                  const os_i2c_step_desc *step,
+                                  const os_i2c_msg *msg,
+                                  uint32_t start_abort_seq,
+                                  os_deadline deadline,
+                                  bool *wire_open)
+{
+  os_typed_shared_bus *shared = &bus_priv(bus)->shared;
+  os_result res;
+
+  OS_TRY(os_typed_shared_bus_begin_step(shared, &session->base,
+                                        start_abort_seq));
+  *wire_open = true;
+  res = os_typed_norm_res(
+    bus->hw->ops->step_irq(
+      bus->hw,
+      step,
+      msg->dir == OS_I2C_DIR_WRITE ? msg->tx_buf : NULL,
+      msg->dir == OS_I2C_DIR_READ ? msg->rx_buf : NULL),
+    OS_DOMAIN_I2C);
+  if (res.code != OS_OK)
+    {
+      os_typed_shared_bus_cancel_step(shared);
+      return res;
+    }
+
+  return os_typed_shared_bus_wait_step(shared, &session->base,
+                                       start_abort_seq, deadline);
+}
+
 #if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
-      if (len == 0u)
+static os_result i2c_exec_msg_dma(os_i2c_bus *bus,
+                                  os_i2c_slave_session *session,
+                                  const os_i2c_step_desc *step,
+                                  const os_i2c_msg *msg,
+                                  uint32_t start_abort_seq,
+                                  os_deadline deadline,
+                                  bool *wire_open)
+{
+  os_typed_shared_bus *shared = &bus_priv(bus)->shared;
+  os_result res;
+
+  OS_TRY(setup_i2c_dma_stream(bus, step, msg));
+
+  /* Drive DMA stream stepping in thread context; on failure i2c_handle_fail()
+   * aborts hardware first and then calls cleanup_dma_stream_quiesced().
+   */
+  while (bus->xfer_done < bus->xfer_total)
+    {
+      os_i2c_step_desc dma_step;
+      uintptr_t dma_addr = 0u;
+
+      if (os_typed_shared_bus_is_aborted(shared, &session->base,
+                                         start_abort_seq))
         {
-          if (ops->step_irq != NULL && ops->abort != NULL)
-            {
-              *out_tier = I2C_TIER_IRQ;
-              return true;
-            }
-          if (ops->step_poll != NULL)
-            {
-              *out_tier = I2C_TIER_POLL;
-              return true;
-            }
-          return false;
+          return i2c_res(OS_CANCELLED);
         }
 
-      if (len <= OS_I2C_DMA_MIN_BYTES)
+      OS_TRY(prepare_next_dma_step(bus, &dma_step, &dma_addr));
+      OS_TRY(os_typed_shared_bus_begin_step(shared, &session->base,
+                                            start_abort_seq));
+      *wire_open = true;
+      res = os_typed_norm_res(
+        bus->hw->ops->step_dma(bus->hw, &dma_step, dma_addr),
+        OS_DOMAIN_I2C);
+      if (res.code != OS_OK)
         {
-          if (ops->step_irq != NULL && ops->abort != NULL)
-            {
-              *out_tier = I2C_TIER_IRQ;
-              return true;
-            }
-          if (ops->step_poll != NULL)
-            {
-              *out_tier = I2C_TIER_POLL;
-              return true;
-            }
+          os_typed_shared_bus_cancel_step(shared);
+          return res;
         }
 
-      if (ops->step_dma != NULL && ops->abort != NULL)
-        {
-          *out_tier = I2C_TIER_DMA;
-          return true;
-        }
-#else
-      (void)len;
-      (void)out_tier;
-#endif
-      return false;
+      OS_TRY(os_typed_shared_bus_wait_step(shared, &session->base,
+                                           start_abort_seq, deadline));
+      OS_TRY(os_typed_norm_res(complete_current_dma_step(bus), OS_DOMAIN_I2C));
     }
 
-  return false;
+  cleanup_dma_stream_quiesced(bus);
+  return OS_RESULT_OK;
+}
+#endif
+
+static void i2c_handle_fail(os_i2c_bus *bus, bool wire_open, os_result res)
+{
+  i2c_sync_priv *priv = bus_priv(bus);
+  os_typed_shared_bus *shared = &priv->shared;
+  os_i2c_error_detail detail = os_i2c_result_detail(res);
+  bool is_nack = (res.code == OS_IO_ERROR &&
+                  (detail == OS_I2C_ERR_NACK_ADDR ||
+                   detail == OS_I2C_ERR_NACK_DATA));
+  bool bus_busy = (bus->hw->ops->is_bus_busy != NULL) &&
+                  bus->hw->ops->is_bus_busy(bus->hw);
+  bool clean_nack = is_nack && !bus_busy;
+  bool need_abort =
+    !clean_nack &&
+    (res.code == OS_TIMEOUT ||
+     res.code == OS_CANCELLED ||
+     detail == OS_I2C_ERR_ARBITRATION_LOST ||
+     detail == OS_I2C_ERR_BUS_ERROR ||
+     detail == OS_I2C_ERR_BUS_STUCK ||
+     detail == OS_I2C_ERR_CLOCK_STRETCH_TIMEOUT ||
+     bus_busy ||
+     wire_open);
+  bool registered;
+  irqstate_t flags;
+
+  if (!priv->step_hw_aborted && need_abort && bus->hw->ops->abort != NULL)
+    {
+      bus->hw->ops->abort(bus->hw);
+      bus_busy = (bus->hw->ops->is_bus_busy != NULL) &&
+                 bus->hw->ops->is_bus_busy(bus->hw);
+    }
+
+#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+  cleanup_dma_stream_quiesced(bus);
+#endif
+
+  flags = spin_lock_irqsave(&shared->msess.lock);
+  record_i2c_error_locked(bus, res);
+  registered = shared->msess.registered;
+  spin_unlock_irqrestore(&shared->msess.lock, flags);
+
+  /* Recover mid-transaction TIMEOUT/ARLO/BERR/stuck-bus without replaying.
+   * Skip the 50 ms recovery on OS_CANCELLED or reset so abort/close/reset
+   * complete promptly; the next transfer's i2c_pre_recover() handles it.
+   */
+  if (need_abort &&
+      bus_busy &&
+      res.code != OS_CANCELLED &&
+      registered &&
+      bus->config.auto_recover &&
+      bus->hw->ops->recover_bus != NULL)
+    {
+      (void)bus->hw->ops->recover_bus(bus->hw, OS_DEADLINE_MS(50));
+      flags = spin_lock_irqsave(&shared->msess.lock);
+      bus->recover_count = os_typed_sat_add_u32(bus->recover_count, 1u);
+      spin_unlock_irqrestore(&shared->msess.lock, flags);
+    }
 }
 
 os_result os_i2c_transfer(os_i2c i2c,
@@ -1481,38 +1075,42 @@ os_result os_i2c_transfer(os_i2c i2c,
   os_i2c_bus *bus = NULL;
   os_i2c_slave_session *session = NULL;
   i2c_sync_priv *priv;
-  uint32_t start_abort_seq;
+  os_typed_shared_bus *shared;
+  i2c_step_tier zero_tier = I2C_TIER_POLL;
+  uint32_t start_abort_seq = 0u;
   bool wire_open = false;
-  bool hw_aborted = false;
   irqstate_t flags;
   os_result res;
   uint32_t s;
 
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return i2c_res(OS_INVALID_CONTEXT);
     }
 
   OS_TRY(validate_msgs(msgs, msg_count));
-  OS_TRY(acquire_session_op(i2c, &bus, &session));
+  OS_TRY(acquire_session_op(i2c, false, &start_abort_seq, &bus, &session));
   priv = bus_priv(bus);
+  shared = &priv->shared;
 
-  /* Pre-validate transport ops & CPU memory access before touching the wire */
+  if (msgs[0].len == 0u && !select_step_tier(bus, 0u, &zero_tier))
+    {
+      release_session_op(bus, session);
+      return i2c_res(OS_UNSUPPORTED);
+    }
+
   for (s = 0u; s < msg_count; s++)
     {
-      i2c_step_tier tier;
-      if (!select_step_tier(bus, msgs[s].len, &tier))
+      if (msgs[s].len == 0u)
         {
-          release_session_op(bus, session);
-          return i2c_res(OS_UNSUPPORTED);
+          continue;
         }
-
       res = os_dma_check_cpu_access(
-          msgs[s].dir == OS_I2C_DIR_WRITE ? (uintptr_t)msgs[s].tx_buf
-                                          : (uintptr_t)msgs[s].rx_buf,
-          (size_t)msgs[s].len,
-          msgs[s].dir == OS_I2C_DIR_WRITE ? OS_MEMORY_ACCESS_READ
-                                          : OS_MEMORY_ACCESS_WRITE);
+        msgs[s].dir == OS_I2C_DIR_WRITE ? (uintptr_t)msgs[s].tx_buf
+                                        : (uintptr_t)msgs[s].rx_buf,
+        (size_t)msgs[s].len,
+        msgs[s].dir == OS_I2C_DIR_WRITE ? OS_MEMORY_ACCESS_READ
+                                        : OS_MEMORY_ACCESS_WRITE);
       if (res.code != OS_OK)
         {
           release_session_op(bus, session);
@@ -1520,61 +1118,30 @@ os_result os_i2c_transfer(os_i2c i2c,
         }
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
-  start_abort_seq = session->abort_seq;
-  spin_unlock_irqrestore(&priv->lock, flags);
-
-  /* Per-transaction FIFO arbitration across all concurrent slave sessions */
-  res = acquire_bus_tx(bus, session, start_abort_seq, deadline);
+  res = os_typed_shared_bus_acquire_gate(shared, &session->base,
+                                         start_abort_seq, deadline,
+                                         OS_DOMAIN_I2C);
   if (res.code != OS_OK)
     {
       if (res.code == OS_TIMEOUT)
         {
-          flags = spin_lock_irqsave(&priv->lock);
-          bus->timeout_count++;
-          spin_unlock_irqrestore(&priv->lock, flags);
+          flags = spin_lock_irqsave(&shared->msess.lock);
+          bus->timeout_count = os_typed_sat_add_u32(bus->timeout_count, 1u);
+          spin_unlock_irqrestore(&shared->msess.lock, flags);
         }
       release_session_op(bus, session);
       return res;
     }
 
-  /* Pre-transfer stuck-bus check: safe to auto-recover BEFORE emitting START */
-  if (bus->hw->ops->is_bus_busy != NULL && bus->hw->ops->is_bus_busy(bus->hw))
+  res = i2c_pre_recover(bus, deadline);
+  if (res.code != OS_OK)
     {
-      if (bus->config.auto_recover && bus->hw->ops->recover_bus != NULL)
-        {
-          os_result rres = bus->hw->ops->recover_bus(bus->hw, deadline);
-          flags = spin_lock_irqsave(&priv->lock);
-          bus->recover_count++;
-          spin_unlock_irqrestore(&priv->lock, flags);
-
-          if (rres.code != OS_OK)
-            {
-              res = rres;
-              flags = spin_lock_irqsave(&priv->lock);
-              record_i2c_error_locked(bus, res);
-              spin_unlock_irqrestore(&priv->lock, flags);
-              release_bus_tx(priv);
-              release_session_op(bus, session);
-              return res;
-            }
-
-          if (bus->hw->ops->is_bus_busy(bus->hw))
-            {
-              res = i2c_err(OS_IO_ERROR, OS_I2C_ERR_BUS_STUCK);
-              release_bus_tx(priv);
-              release_session_op(bus, session);
-              return res;
-            }
-        }
-      else
-        {
-          res = i2c_err(OS_IO_ERROR, OS_I2C_ERR_BUS_STUCK);
-          release_bus_tx(priv);
-          release_session_op(bus, session);
-          return res;
-        }
+      os_typed_shared_bus_release_gate(shared);
+      release_session_op(bus, session);
+      return res;
     }
+
+  priv->step_hw_aborted = false;
 
   for (s = 0u; s < msg_count; s++)
     {
@@ -1584,344 +1151,48 @@ os_result os_i2c_transfer(os_i2c i2c,
                            ((msgs[s + 1u].flags & OS_I2C_MSG_NO_START) != 0u);
       bool has_stop = (s + 1u == msg_count) ||
                       ((m->flags & OS_I2C_MSG_STOP) != 0u);
-      uint32_t base_step_flags = OS_I2C_STEP_NONE;
       os_i2c_step_desc step;
-      i2c_step_tier tier = I2C_TIER_POLL;
-
-      if (has_start)
-        {
-          base_step_flags |= OS_I2C_STEP_START;
-        }
-      if (next_no_start)
-        {
-          base_step_flags |= OS_I2C_STEP_RELOAD;
-        }
-      if (has_stop)
-        {
-          base_step_flags |= OS_I2C_STEP_STOP;
-        }
+      i2c_step_tier tier = zero_tier;
 
       step.addr = session->slave.addr;
       step.dir = m->dir;
-      step.step_flags = base_step_flags;
+      step.step_flags = (has_start ? (uint32_t)OS_I2C_STEP_START : 0u) |
+                        (next_no_start ? (uint32_t)OS_I2C_STEP_RELOAD : 0u) |
+                        (has_stop ? (uint32_t)OS_I2C_STEP_STOP : 0u);
       step.len = m->len;
 
-      (void)select_step_tier(bus, m->len, &tier);
+      if (m->len > 0u)
+        {
+          (void)select_step_tier(bus, m->len, &tier);
+        }
 
       if (tier == I2C_TIER_POLL)
         {
-          flags = spin_lock_irqsave(&priv->lock);
-          if (session->closing || session->abort_seq != start_abort_seq)
-            {
-              spin_unlock_irqrestore(&priv->lock, flags);
-              res = i2c_res(OS_CANCELLED);
-              goto out_fail;
-            }
-          bus->active_session = session;
-          bus->xfer_status = OS_RESULT_OK;
-          bus->xfer_dma_mode = false;
-          bus->xfer_launching_step = false;
-          bus->xfer_pending_step_done = false;
-          bus->poll_abort = false;
-          bus->xfer_active = true;
-          spin_unlock_irqrestore(&priv->lock, flags);
-
-          wire_open = true;
-          res = bus->hw->ops->step_poll(
-              bus->hw,
-              &step,
-              m->dir == OS_I2C_DIR_WRITE ? m->tx_buf : NULL,
-              m->dir == OS_I2C_DIR_READ ? m->rx_buf : NULL,
-              deadline,
-              &bus->poll_abort);
-
-          flags = spin_lock_irqsave(&priv->lock);
-          bus->xfer_active = false;
-          bus->poll_abort = false;
-          if (res.code != OS_OK &&
-              (session->closing || session->abort_seq != start_abort_seq))
-            {
-              res = i2c_res(OS_CANCELLED);
-            }
-          spin_unlock_irqrestore(&priv->lock, flags);
-
-          if (res.code != OS_OK)
-            {
-              goto out_fail;
-            }
+          res = i2c_exec_msg_poll(bus, session, &step, m,
+                                  start_abort_seq, deadline, &wire_open);
         }
       else if (tier == I2C_TIER_DMA)
         {
 #if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
-          res = setup_i2c_dma_stream(bus, &step, m);
-          if (res.code != OS_OK)
-            {
-              goto out_fail;
-            }
-
-          /* Drive all DMA prepare / launch / wait / complete / close steps
-           * strictly in thread context outside priv->lock so bounced DMA heap
-           * allocations and frees never execute from ISR or spinlock context.
-           */
-          while (bus->xfer_done < bus->xfer_total)
-            {
-              os_i2c_step_desc dma_step;
-              uintptr_t dma_addr = 0u;
-              bool cancelled;
-
-              flags = spin_lock_irqsave(&priv->lock);
-              cancelled = session->closing ||
-                          (session->abort_seq != start_abort_seq);
-              spin_unlock_irqrestore(&priv->lock, flags);
-              if (cancelled)
-                {
-                  res = i2c_res(OS_CANCELLED);
-                  goto out_fail;
-                }
-
-              res = prepare_next_dma_step(bus, &dma_step, &dma_addr);
-              if (res.code != OS_OK)
-                {
-                  goto out_fail;
-                }
-
-              os_typed_sem_drain(&priv->xfer_done_sem);
-              flags = spin_lock_irqsave(&priv->lock);
-              if (session->closing || session->abort_seq != start_abort_seq)
-                {
-                  spin_unlock_irqrestore(&priv->lock, flags);
-                  res = i2c_res(OS_CANCELLED);
-                  goto out_fail;
-                }
-              bus->active_session = session;
-              bus->xfer_status = OS_RESULT_OK;
-              bus->xfer_dma_mode = true;
-              bus->xfer_launching_step = false;
-              bus->xfer_pending_step_done = false;
-              bus->xfer_pending_status = OS_RESULT_OK;
-              bus->xfer_active = true;
-              spin_unlock_irqrestore(&priv->lock, flags);
-
-              wire_open = true;
-              res = bus->hw->ops->step_dma(bus->hw, &dma_step, dma_addr);
-              if (res.code != OS_OK)
-                {
-                  flags = spin_lock_irqsave(&priv->lock);
-                  bus->xfer_active = false;
-                  bus->xfer_pending_step_done = false;
-                  spin_unlock_irqrestore(&priv->lock, flags);
-                  goto out_fail;
-                }
-
-              for (;;)
-                {
-                  bool step_done;
-                  os_result step_rc;
-
-                  flags = spin_lock_irqsave(&priv->lock);
-                  step_done = bus->xfer_pending_step_done;
-                  step_rc = bus->xfer_pending_status;
-                  cancelled = session->closing ||
-                              (session->abort_seq != start_abort_seq);
-                  if (step_done || cancelled)
-                    {
-                      bus->xfer_active = false;
-                      bus->xfer_pending_step_done = false;
-                    }
-                  spin_unlock_irqrestore(&priv->lock, flags);
-
-                  if (step_done)
-                    {
-                      res = step_rc;
-                      break;
-                    }
-
-                  if (cancelled)
-                    {
-                      if (bus->hw->ops->abort != NULL)
-                        {
-                          bus->hw->ops->abort(bus->hw);
-                          hw_aborted = true;
-                        }
-                      res = i2c_res(OS_CANCELLED);
-                      goto out_fail;
-                    }
-
-                  res = os_typed_sem_wait_deadline(&priv->xfer_done_sem,
-                                                   deadline,
-                                                   OS_DOMAIN_I2C);
-                  if (res.code == OS_TIMEOUT)
-                    {
-                      flags = spin_lock_irqsave(&priv->lock);
-                      step_done = bus->xfer_pending_step_done;
-                      step_rc = bus->xfer_pending_status;
-                      bus->xfer_active = false;
-                      bus->xfer_pending_step_done = false;
-                      spin_unlock_irqrestore(&priv->lock, flags);
-
-                      if (step_done)
-                        {
-                          res = step_rc;
-                          break;
-                        }
-
-                      if (bus->hw->ops->abort != NULL)
-                        {
-                          bus->hw->ops->abort(bus->hw);
-                          hw_aborted = true;
-                        }
-                      res = i2c_res(OS_TIMEOUT);
-                      goto out_fail;
-                    }
-                  else if (res.code != OS_OK)
-                    {
-                      flags = spin_lock_irqsave(&priv->lock);
-                      bus->xfer_active = false;
-                      bus->xfer_pending_step_done = false;
-                      spin_unlock_irqrestore(&priv->lock, flags);
-                      if (bus->hw->ops->abort != NULL)
-                        {
-                          bus->hw->ops->abort(bus->hw);
-                          hw_aborted = true;
-                        }
-                      goto out_fail;
-                    }
-                }
-
-              if (res.code != OS_OK)
-                {
-                  goto out_fail;
-                }
-
-              res = complete_current_dma_step(bus);
-              if (res.code != OS_OK)
-                {
-                  goto out_fail;
-                }
-            }
-
-          cleanup_dma_stream_quiesced(bus);
+          res = i2c_exec_msg_dma(bus, session, &step, m,
+                                 start_abort_seq, deadline, &wire_open);
 #else
           res = i2c_res(OS_UNSUPPORTED);
-          goto out_fail;
 #endif
         }
       else
         {
-          os_typed_sem_drain(&priv->xfer_done_sem);
-          flags = spin_lock_irqsave(&priv->lock);
-          if (session->closing || session->abort_seq != start_abort_seq)
-            {
-              spin_unlock_irqrestore(&priv->lock, flags);
-              res = i2c_res(OS_CANCELLED);
-              goto out_fail;
-            }
-          bus->active_session = session;
-          bus->xfer_status = OS_RESULT_OK;
-          bus->xfer_dma_mode = false;
-          bus->xfer_launching_step = false;
-          bus->xfer_pending_step_done = false;
-          bus->xfer_pending_status = OS_RESULT_OK;
-          bus->xfer_active = true;
-          spin_unlock_irqrestore(&priv->lock, flags);
+          res = i2c_exec_msg_irq(bus, session, &step, m,
+                                 start_abort_seq, deadline, &wire_open);
+        }
 
-          wire_open = true;
-          res = bus->hw->ops->step_irq(
-              bus->hw,
-              &step,
-              m->dir == OS_I2C_DIR_WRITE ? m->tx_buf : NULL,
-              m->dir == OS_I2C_DIR_READ ? m->rx_buf : NULL);
-          if (res.code != OS_OK)
-            {
-              flags = spin_lock_irqsave(&priv->lock);
-              bus->xfer_active = false;
-              bus->xfer_launching_step = false;
-              bus->xfer_pending_step_done = false;
-              spin_unlock_irqrestore(&priv->lock, flags);
-              goto out_fail;
-            }
-
-          for (;;)
-            {
-              bool finished;
-              bool cancelled;
-              os_result xfer_rc;
-
-              flags = spin_lock_irqsave(&priv->lock);
-              finished = !bus->xfer_active;
-              xfer_rc = bus->xfer_status;
-              cancelled = session->closing ||
-                          (session->abort_seq != start_abort_seq);
-              if (!finished && cancelled)
-                {
-                  bus->xfer_active = false;
-                }
-              spin_unlock_irqrestore(&priv->lock, flags);
-
-              if (finished)
-                {
-                  res = xfer_rc;
-                  break;
-                }
-
-              if (cancelled)
-                {
-                  if (bus->hw->ops->abort != NULL)
-                    {
-                      bus->hw->ops->abort(bus->hw);
-                      hw_aborted = true;
-                    }
-                  res = i2c_res(OS_CANCELLED);
-                  goto out_fail;
-                }
-
-              res = os_typed_sem_wait_deadline(&priv->xfer_done_sem,
-                                               deadline,
-                                               OS_DOMAIN_I2C);
-              if (res.code == OS_TIMEOUT)
-                {
-                  bool still_active;
-                  flags = spin_lock_irqsave(&priv->lock);
-                  still_active = bus->xfer_active;
-                  xfer_rc = bus->xfer_status;
-                  if (still_active)
-                    {
-                      bus->xfer_active = false;
-                    }
-                  spin_unlock_irqrestore(&priv->lock, flags);
-
-                  if (!still_active)
-                    {
-                      res = xfer_rc;
-                      break;
-                    }
-
-                  if (bus->hw->ops->abort != NULL)
-                    {
-                      bus->hw->ops->abort(bus->hw);
-                      hw_aborted = true;
-                    }
-                  res = i2c_res(OS_TIMEOUT);
-                  goto out_fail;
-                }
-              else if (res.code != OS_OK)
-                {
-                  flags = spin_lock_irqsave(&priv->lock);
-                  bus->xfer_active = false;
-                  spin_unlock_irqrestore(&priv->lock, flags);
-                  if (bus->hw->ops->abort != NULL)
-                    {
-                      bus->hw->ops->abort(bus->hw);
-                      hw_aborted = true;
-                    }
-                  goto out_fail;
-                }
-            }
-
-          if (res.code != OS_OK)
-            {
-              goto out_fail;
-            }
+      if (res.code != OS_OK)
+        {
+          res = os_typed_norm_res(res, OS_DOMAIN_I2C);
+          i2c_handle_fail(bus, wire_open, res);
+          os_typed_shared_bus_release_gate(shared);
+          release_session_op(bus, session);
+          return res;
         }
 
       if (has_stop)
@@ -1930,68 +1201,13 @@ os_result os_i2c_transfer(os_i2c i2c,
         }
     }
 
-  flags = spin_lock_irqsave(&priv->lock);
-  bus->tx_count++;
-  spin_unlock_irqrestore(&priv->lock, flags);
+  flags = spin_lock_irqsave(&shared->msess.lock);
+  bus->tx_count = os_typed_sat_add_u32(bus->tx_count, 1u);
+  spin_unlock_irqrestore(&shared->msess.lock, flags);
 
-  release_bus_tx(priv);
+  os_typed_shared_bus_release_gate(shared);
   release_session_op(bus, session);
   return OS_RESULT_OK;
-
-out_fail:
-  {
-    os_i2c_error_detail detail = os_i2c_result_detail(res);
-    bool is_nack = (res.code == OS_IO_ERROR &&
-                    (detail == OS_I2C_ERR_NACK_ADDR ||
-                     detail == OS_I2C_ERR_NACK_DATA));
-    bool bus_busy = (bus->hw->ops->is_bus_busy != NULL) &&
-                    bus->hw->ops->is_bus_busy(bus->hw);
-    bool clean_nack = is_nack && !bus_busy;
-    bool need_abort =
-      !clean_nack &&
-      (res.code == OS_TIMEOUT ||
-       res.code == OS_CANCELLED ||
-       detail == OS_I2C_ERR_ARBITRATION_LOST ||
-       detail == OS_I2C_ERR_BUS_ERROR ||
-       detail == OS_I2C_ERR_BUS_STUCK ||
-       detail == OS_I2C_ERR_CLOCK_STRETCH_TIMEOUT ||
-       bus_busy ||
-       wire_open);
-
-    if (!hw_aborted && need_abort && bus->hw->ops->abort != NULL)
-      {
-        bus->hw->ops->abort(bus->hw);
-        bus_busy = (bus->hw->ops->is_bus_busy != NULL) &&
-                   bus->hw->ops->is_bus_busy(bus->hw);
-      }
-
-#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
-    cleanup_dma_stream_quiesced(bus);
-#endif
-
-    flags = spin_lock_irqsave(&priv->lock);
-    record_i2c_error_locked(bus, res);
-    spin_unlock_irqrestore(&priv->lock, flags);
-
-    /* Safety invariant: on mid-transaction TIMEOUT/ARLO/abort/stuck-bus,
-     * recover bus back to IDLE if auto_recover is enabled, but NEVER silently
-     * replay the failed transaction.
-     */
-    if (need_abort &&
-        bus_busy &&
-        bus->config.auto_recover &&
-        bus->hw->ops->recover_bus != NULL)
-      {
-        (void)bus->hw->ops->recover_bus(bus->hw, OS_DEADLINE_MS(50));
-        flags = spin_lock_irqsave(&priv->lock);
-        bus->recover_count++;
-        spin_unlock_irqrestore(&priv->lock, flags);
-      }
-  }
-
-  release_bus_tx(priv);
-  release_session_op(bus, session);
-  return res;
 }
 
 os_result os_i2c_probe(os_i2c i2c, os_deadline deadline)
@@ -2004,6 +1220,7 @@ os_result os_i2c_probe(os_i2c i2c, os_deadline deadline)
     .rx_buf = NULL,
     .len = 0u
   };
+
   return os_i2c_transfer(i2c, &msg, 1u, deadline);
 }
 
@@ -2012,18 +1229,20 @@ os_result os_i2c_write(os_i2c i2c,
                        uint32_t len,
                        os_deadline deadline)
 {
-  os_i2c_msg msg;
+  os_i2c_msg msg =
+  {
+    .dir = OS_I2C_DIR_WRITE,
+    .flags = OS_I2C_MSG_STOP,
+    .tx_buf = tx_buf,
+    .rx_buf = NULL,
+    .len = len
+  };
 
   if (tx_buf == NULL || len == 0u)
     {
       return i2c_res(OS_INVALID_ARGUMENT);
     }
 
-  msg.dir = OS_I2C_DIR_WRITE;
-  msg.flags = OS_I2C_MSG_STOP;
-  msg.tx_buf = tx_buf;
-  msg.rx_buf = NULL;
-  msg.len = len;
   return os_i2c_transfer(i2c, &msg, 1u, deadline);
 }
 
@@ -2032,18 +1251,20 @@ os_result os_i2c_read(os_i2c i2c,
                       uint32_t len,
                       os_deadline deadline)
 {
-  os_i2c_msg msg;
+  os_i2c_msg msg =
+  {
+    .dir = OS_I2C_DIR_READ,
+    .flags = OS_I2C_MSG_STOP,
+    .tx_buf = NULL,
+    .rx_buf = rx_buf,
+    .len = len
+  };
 
   if (rx_buf == NULL || len == 0u)
     {
       return i2c_res(OS_INVALID_ARGUMENT);
     }
 
-  msg.dir = OS_I2C_DIR_READ;
-  msg.flags = OS_I2C_MSG_STOP;
-  msg.tx_buf = NULL;
-  msg.rx_buf = rx_buf;
-  msg.len = len;
   return os_i2c_transfer(i2c, &msg, 1u, deadline);
 }
 
@@ -2054,24 +1275,28 @@ os_result os_i2c_write_read(os_i2c i2c,
                             uint32_t rx_len,
                             os_deadline deadline)
 {
-  os_i2c_msg msgs[2];
+  os_i2c_msg msgs[2] =
+  {
+    {
+      .dir = OS_I2C_DIR_WRITE,
+      .flags = OS_I2C_MSG_NONE,
+      .tx_buf = tx_buf,
+      .rx_buf = NULL,
+      .len = tx_len
+    },
+    {
+      .dir = OS_I2C_DIR_READ,
+      .flags = OS_I2C_MSG_STOP,
+      .tx_buf = NULL,
+      .rx_buf = rx_buf,
+      .len = rx_len
+    }
+  };
 
   if (tx_buf == NULL || tx_len == 0u || rx_buf == NULL || rx_len == 0u)
     {
       return i2c_res(OS_INVALID_ARGUMENT);
     }
-
-  msgs[0].dir = OS_I2C_DIR_WRITE;
-  msgs[0].flags = OS_I2C_MSG_NONE;
-  msgs[0].tx_buf = tx_buf;
-  msgs[0].rx_buf = NULL;
-  msgs[0].len = tx_len;
-
-  msgs[1].dir = OS_I2C_DIR_READ;
-  msgs[1].flags = OS_I2C_MSG_STOP;
-  msgs[1].tx_buf = NULL;
-  msgs[1].rx_buf = rx_buf;
-  msgs[1].len = rx_len;
 
   return os_i2c_transfer(i2c, msgs, 2u, deadline);
 }

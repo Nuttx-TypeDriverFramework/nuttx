@@ -18,7 +18,6 @@ extern "C" {
 
 struct os_input_dev
 {
-  const os_device_desc    *dev;
   os_input_backend        *hw;
   os_input_family_config_t config;
   os_input_info            info;
@@ -45,21 +44,20 @@ struct os_input_dev
   /* Canonical atomic multi-touch state (96 B; dense prefix [0..count-1], tail zeroed) */
   os_input_touch_snapshot  touch_snap;
 
-  /* Mutable runtime flags (guarded by priv->session.lock) */
+  /* Mutable runtime flags (guarded by priv->sync.session.lock) */
   uint8_t                  active_transform_flags;
   uint8_t                  power_state;
   bool                     reader_busy;
-  bool                     reader_waiting;
   bool                     overflow_latched;
-  bool                     initialized;
-  bool                     registered;
-  bool                     resetting;
   bool                     faulted;
-  uint8_t                  reserved[3];
+  uint8_t                  reserved[2];
+
+  /* Atomic publication fence (everything prior is cleared by one memset). */
+  bool                     initialized;
 
   /* Opaque kernel sync primitives:
    * os_typed_reg_node + os_typed_session + os_typed_listener_slot +
-   * os_typed_pi_lock ctrl_lock + sem_t rx_sem
+   * os_typed_pi_lock ctrl_lock + os_typed_wait_queue rx_waiters + lock_inited
    * (256 B on 32-bit, 320 B on 64-bit — ample margin for LP64 NuttX PI sem_t)
    */
   _Alignas(uint64_t) uint64_t sync_storage[OS_INPUT_SYNC_STORAGE_WORDS];

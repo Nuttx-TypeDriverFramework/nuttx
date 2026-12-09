@@ -59,7 +59,9 @@ os_result os_jpeg_parse_header(const uint8_t *src,
                                const os_jpeg_info *dev_info,
                                os_jpeg_parsed_header *out);
 
-/* Canonical planar YCbCr MCU geometry helpers. */
+/* Canonical planar YCbCr MCU geometry & chroma capability helpers. */
+bool     os_jpeg_chroma_supported_by_caps(os_jpeg_chroma chroma,
+                                          uint32_t caps);
 uint32_t os_jpeg_chroma_mcu_bytes(os_jpeg_chroma chroma);
 void     os_jpeg_chroma_mcu_dims(os_jpeg_chroma chroma,
                                  uint32_t *out_w,

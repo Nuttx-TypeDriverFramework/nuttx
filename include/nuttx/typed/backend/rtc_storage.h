@@ -14,18 +14,11 @@
 extern "C" {
 #endif
 
-typedef struct os_rtc_session os_rtc_session;
-
 typedef struct os_rtc_dev
 {
   const os_device_desc      *dev;
   os_rtc_backend            *hw;
-  os_rtc_family_config_t     config;
   os_rtc_info                info;
-  os_rtc_session            *sessions_head;
-  uint32_t                   open_count;
-  bool                       initialized;
-  bool                       registered;
   bool                       calendar_valid;
   bool                       clock_fallback_active;
   uint32_t                   alarm_armed_mask;

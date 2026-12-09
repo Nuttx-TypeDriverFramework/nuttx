@@ -4,7 +4,10 @@
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 #include <Windows.h>
 
+#include <drivers/typed/core/shared_bus.h>
+#include <host_fault_inject.h>
 #include <nuttx/irq.h>
+#include <nuttx/semaphore.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/typed/backend/mtd.h>
 #include <nuttx/typed/backend/mtd_storage.h>
@@ -19,6 +22,7 @@
 #include <nuttx/typed/types.h>
 #include <w25qxx/w25qxx.h>
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -2437,6 +2441,610 @@ static int test_spi_get_state(void)
   return 0;
 }
 
+/* =========================================================================
+ * Wave 4A Regression Tests: [T-W4-SPI-1], [T-W4-SPI-2], concurrent cs_id,
+ *                           poll_abort isolation, TLS fault injection
+ * =========================================================================
+ */
+
+typedef struct w4_spi_hw
+{
+  os_spi_backend base;
+  os_spi_bus    *bus;
+  bool           hold_configure;
+  bool           stall_poll;
+  bool           fail_cfg_nodomain;
+  bool           fail_cs_nodomain;
+  bool           fail_poll_nodomain;
+  bool           fail_irq_nodomain;
+  bool           fail_irq_done_nodomain;
+  bool           saw_poll_abort;
+  uint32_t       shutdown_calls;
+  uint32_t       abort_calls;
+  HANDLE         entered_ev;
+  HANDLE         release_ev;
+} w4_spi_hw;
+
+static os_result w4_spi_configure(os_spi_backend *base,
+                                  const os_spi_slave_config *slave,
+                                  uint32_t *out_actual_hz)
+{
+  w4_spi_hw *hw = OS_CONTAINER_OF(base, w4_spi_hw, base);
+  if (hw->hold_configure)
+    {
+      if (hw->entered_ev != NULL)
+        {
+          SetEvent(hw->entered_ev);
+        }
+      if (hw->release_ev != NULL)
+        {
+          (void)WaitForSingleObject(hw->release_ev, 5000u);
+        }
+    }
+  if (hw->fail_cfg_nodomain)
+    {
+      hw->fail_cfg_nodomain = false;
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0xA1u };
+    }
+  if (out_actual_hz != NULL)
+    {
+      *out_actual_hz = slave->max_hz;
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result w4_spi_set_cs(os_spi_backend *base, uint32_t cs_id, bool active)
+{
+  w4_spi_hw *hw = OS_CONTAINER_OF(base, w4_spi_hw, base);
+  (void)cs_id;
+  if (active && hw->fail_cs_nodomain)
+    {
+      hw->fail_cs_nodomain = false;
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0xA2u };
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result w4_spi_xfer_poll(os_spi_backend *base,
+                                  const uint8_t *tx_buf,
+                                  uint8_t *rx_buf,
+                                  uint32_t len,
+                                  os_deadline deadline,
+                                  const volatile bool *abort_flag)
+{
+  w4_spi_hw *hw = OS_CONTAINER_OF(base, w4_spi_hw, base);
+  (void)tx_buf;
+  (void)deadline;
+  if (hw->fail_poll_nodomain)
+    {
+      hw->fail_poll_nodomain = false;
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0xA3u };
+    }
+  if (__atomic_load_n(&hw->stall_poll, __ATOMIC_ACQUIRE))
+    {
+      if (hw->entered_ev != NULL)
+        {
+          SetEvent(hw->entered_ev);
+        }
+      while (WaitForSingleObject(hw->release_ev, 2u) == WAIT_TIMEOUT)
+        {
+          if (abort_flag != NULL &&
+              __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE))
+            {
+              __atomic_store_n(&hw->saw_poll_abort, true, __ATOMIC_RELEASE);
+              return (os_result){ OS_CANCELLED, 0u, 0u, 0u };
+            }
+        }
+    }
+  if (rx_buf != NULL)
+    {
+      memset(rx_buf, 0x42u, len);
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result w4_spi_xfer_irq(os_spi_backend *base,
+                                 const uint8_t *tx_buf,
+                                 uint8_t *rx_buf,
+                                 uint32_t len)
+{
+  w4_spi_hw *hw = OS_CONTAINER_OF(base, w4_spi_hw, base);
+  (void)tx_buf;
+  if (hw->fail_irq_nodomain)
+    {
+      hw->fail_irq_nodomain = false;
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0xA4u };
+    }
+  if (hw->fail_irq_done_nodomain)
+    {
+      hw->fail_irq_done_nodomain = false;
+      os_spi_backend_transfer_done(hw->bus,
+                                   (os_result){ OS_IO_ERROR, 0u, 0u, 0xA5u });
+      return OS_RESULT_OK;
+    }
+  if (rx_buf != NULL)
+    {
+      memset(rx_buf, 0x24u, len);
+    }
+  os_spi_backend_transfer_done(hw->bus, OS_RESULT_OK);
+  return OS_RESULT_OK;
+}
+
+static os_result w4_spi_xfer_dma(os_spi_backend *base,
+                                 uintptr_t tx_dma_addr,
+                                 bool tx_inc,
+                                 uintptr_t rx_dma_addr,
+                                 bool rx_inc,
+                                 uint32_t len,
+                                 bool is_last_chunk)
+{
+  w4_spi_hw *hw = OS_CONTAINER_OF(base, w4_spi_hw, base);
+  (void)tx_dma_addr;
+  (void)tx_inc;
+  (void)rx_dma_addr;
+  (void)rx_inc;
+  (void)len;
+  (void)is_last_chunk;
+  os_spi_backend_transfer_done(hw->bus, OS_RESULT_OK);
+  return OS_RESULT_OK;
+}
+
+static void w4_spi_abort(os_spi_backend *base)
+{
+  w4_spi_hw *hw = OS_CONTAINER_OF(base, w4_spi_hw, base);
+  __atomic_fetch_add(&hw->abort_calls, 1u, __ATOMIC_RELAXED);
+}
+
+static os_result w4_spi_shutdown(os_spi_backend *base)
+{
+  w4_spi_hw *hw = OS_CONTAINER_OF(base, w4_spi_hw, base);
+  __atomic_fetch_add(&hw->shutdown_calls, 1u, __ATOMIC_RELAXED);
+  return OS_RESULT_OK;
+}
+
+static const os_spi_backend_ops g_w4_spi_ops =
+{
+  .configure = w4_spi_configure,
+  .set_cs    = w4_spi_set_cs,
+  .xfer_poll = w4_spi_xfer_poll,
+  .xfer_irq  = w4_spi_xfer_irq,
+  .xfer_dma  = w4_spi_xfer_dma,
+  .abort     = w4_spi_abort,
+  .shutdown  = w4_spi_shutdown
+};
+
+typedef struct w4_spi_open_ctx
+{
+  const os_device_desc *dev;
+  os_spi_slave_config   cfg;
+  HANDLE                go_ev;
+  os_spi                h;
+  os_result             res;
+} w4_spi_open_ctx;
+
+static DWORD WINAPI w4_spi_open_thread(LPVOID arg)
+{
+  w4_spi_open_ctx *ctx = (w4_spi_open_ctx *)arg;
+  if (ctx->go_ev != NULL)
+    {
+      (void)WaitForSingleObject(ctx->go_ev, 2000u);
+    }
+  ctx->res = os_spi_open_device(ctx->dev, &ctx->cfg, &ctx->h);
+  return 0u;
+}
+
+static DWORD WINAPI w4_spi_delayed_set_event(LPVOID arg)
+{
+  HANDLE ev = (HANDLE)arg;
+  Sleep(10u);
+  SetEvent(ev);
+  return 0u;
+}
+
+typedef struct w4_spi_xfer_ctx
+{
+  os_spi    h;
+  bool      inject_enomem;
+  bool      inject_ecanceled;
+  os_result res;
+  uint32_t  worker_hits;
+} w4_spi_xfer_ctx;
+
+static DWORD WINAPI w4_spi_xfer_thread(LPVOID arg)
+{
+  w4_spi_xfer_ctx *ctx = (w4_spi_xfer_ctx *)arg;
+  uint8_t tx[4] = { 1u, 2u, 3u, 4u };
+  uint8_t rx[4] = { 0u };
+
+  if (ctx->inject_enomem || ctx->inject_ecanceled)
+    {
+      host_fault_inject_reset();
+      if (ctx->inject_enomem)
+        {
+          host_fault_inject_sem_init_err(-ENOMEM, 1u);
+        }
+      else
+        {
+          host_fault_inject_sem_wait_err(-ECANCELED, 1u);
+        }
+    }
+
+  ctx->res = os_spi_transfer(ctx->h, tx, rx, sizeof(tx), OS_DEADLINE_MS(1000));
+
+  if (ctx->inject_enomem)
+    {
+      ctx->worker_hits = host_fault_inject_sem_init_hits();
+      host_fault_inject_reset();
+    }
+  else if (ctx->inject_ecanceled)
+    {
+      ctx->worker_hits = host_fault_inject_sem_wait_hits();
+      host_fault_inject_reset();
+    }
+  return 0u;
+}
+
+typedef struct w4_spi_close_ctx
+{
+  os_spi    h;
+  HANDLE    go_ev;
+  os_result res;
+} w4_spi_close_ctx;
+
+static DWORD WINAPI w4_spi_close_thread(LPVOID arg)
+{
+  w4_spi_close_ctx *ctx = (w4_spi_close_ctx *)arg;
+  if (ctx->go_ev != NULL)
+    {
+      (void)WaitForSingleObject(ctx->go_ev, 2000u);
+    }
+  ctx->res = os_spi_close(ctx->h, OS_DEADLINE_MS(500));
+  return 0u;
+}
+
+/* [T-W4-SPI-1] first_open blocked in configure() vs os_spi_family_reset():
+ * must roll back hardware (shutdown + clock disable) and NEVER return OS_OK.
+ */
+static int test_spi_first_open_reset_rollback_and_reregister(void)
+{
+  static os_spi_dev sdev;
+  static os_spi_family_config_t fcfg;
+  static os_device_desc dev;
+  static w4_spi_hw hw;
+  struct mock_clk_cfg clk_cfg = { 1u };
+  os_resource res_list[1];
+  w4_spi_open_ctx octx;
+  HANDLE th_open;
+  HANDLE th_rel;
+  os_spi h = OS_SPI_INVALID;
+  const os_spi_slave_config scfg =
+  {
+    .cs_id = 1u,
+    .max_hz = 1000000u,
+    .mode = OS_SPI_MODE_0,
+    .bits_per_word = 8u,
+    .lsb_first = false
+  };
+
+  os_spi_family_reset();
+  memset(&sdev, 0, sizeof(sdev));
+  memset(&fcfg, 0, sizeof(fcfg));
+  memset(&dev, 0, sizeof(dev));
+  memset(&hw, 0, sizeof(hw));
+  memset(res_list, 0, sizeof(res_list));
+  g_bus_clk_enables = 0u;
+  g_bus_clk_disables = 0u;
+
+  res_list[0].kind = OS_RESOURCE_CLOCK;
+  res_list[0].provider = &g_mock_clk_prov.base;
+  res_list[0].config = (const uint8_t *)&clk_cfg;
+  res_list[0].config_size = sizeof(clk_cfg);
+
+  fcfg.max_hz = 10000000u;
+  fcfg.dma.tx_mode = OS_TRANSPORT_POLL;
+  fcfg.dma.rx_mode = OS_TRANSPORT_POLL;
+
+  dev.name = "spi_w4_rollback";
+  dev.family = OS_FAMILY_SPI;
+  dev.state = OS_DEVICE_STATE_READY;
+  dev.runtime = (uint8_t *)&sdev;
+  dev.family_config = (uint8_t *)&fcfg;
+  dev.resources = res_list;
+  dev.resource_count = 1u;
+
+  hw.base.ops = &g_w4_spi_ops;
+  hw.hold_configure = true;
+  hw.entered_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  hw.release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(hw.entered_ev != NULL && hw.release_ev != NULL);
+
+  hw.bus = os_spi_backend_register(&dev, &hw.base);
+  TEST_CHECK(hw.bus != NULL);
+
+  memset(&octx, 0, sizeof(octx));
+  octx.dev = &dev;
+  octx.cfg = scfg;
+  th_open = CreateThread(NULL, 0u, w4_spi_open_thread, &octx, 0u, NULL);
+  TEST_CHECK(th_open != NULL);
+  TEST_CHECK(WaitForSingleObject(hw.entered_ev, 2000u) == WAIT_OBJECT_0);
+
+  th_rel = CreateThread(NULL, 0u, w4_spi_delayed_set_event, hw.release_ev, 0u, NULL);
+  TEST_CHECK(th_rel != NULL);
+  os_spi_family_reset();
+
+  TEST_CHECK(WaitForSingleObject(th_rel, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(th_open, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th_rel);
+  CloseHandle(th_open);
+
+  TEST_CHECK(octx.res.code == OS_UNAVAILABLE);
+  TEST_CHECK(octx.h.v == 0u);
+  TEST_CHECK(hw.shutdown_calls == 1u);
+  TEST_CHECK(g_bus_clk_enables == 1u && g_bus_clk_disables == 1u);
+
+  /* Re-register without zeroing sdev; verify busy rejection while open */
+  hw.hold_configure = false;
+  hw.bus = os_spi_backend_register(&dev, &hw.base);
+  TEST_CHECK(hw.bus != NULL);
+  TEST_CHECK(os_spi_backend_register(&dev, &hw.base) == hw.bus);
+  TEST_CHECK(os_spi_open_device(&dev, &scfg, &h).code == OS_OK);
+  TEST_CHECK(os_spi_backend_register(&dev, &hw.base) == NULL);
+  TEST_CHECK(os_spi_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_spi_backend_register(&dev, &hw.base) == hw.bus);
+
+  os_spi_family_reset();
+  CloseHandle(hw.entered_ev);
+  CloseHandle(hw.release_ev);
+  return 0;
+}
+
+/* [W4A] Concurrent same-cs_id open race (can_open_locked) + duplicate close */
+static int test_spi_concurrent_cs_id_open_and_dup_close(void)
+{
+  static os_spi_dev sdev;
+  static os_spi_family_config_t fcfg;
+  static os_device_desc dev;
+  static w4_spi_hw hw;
+  uint32_t round;
+
+  os_spi_family_reset();
+  memset(&sdev, 0, sizeof(sdev));
+  memset(&fcfg, 0, sizeof(fcfg));
+  memset(&dev, 0, sizeof(dev));
+  memset(&hw, 0, sizeof(hw));
+
+  fcfg.max_hz = 10000000u;
+  fcfg.dma.tx_mode = OS_TRANSPORT_POLL;
+  fcfg.dma.rx_mode = OS_TRANSPORT_POLL;
+  dev.name = "spi_w4_cs";
+  dev.family = OS_FAMILY_SPI;
+  dev.state = OS_DEVICE_STATE_READY;
+  dev.runtime = (uint8_t *)&sdev;
+  dev.family_config = (uint8_t *)&fcfg;
+  hw.base.ops = &g_w4_spi_ops;
+  hw.bus = os_spi_backend_register(&dev, &hw.base);
+  TEST_CHECK(hw.bus != NULL);
+
+  for (round = 0u; round < 16u; round++)
+    {
+      w4_spi_open_ctx octx[4];
+      HANDLE th[4];
+      HANDLE go_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+      os_spi winner = OS_SPI_INVALID;
+      uint32_t ok_cnt = 0u;
+      uint32_t busy_cnt = 0u;
+      uint32_t i;
+
+      TEST_CHECK(go_ev != NULL);
+      for (i = 0u; i < 4u; i++)
+        {
+          memset(&octx[i], 0, sizeof(octx[i]));
+          octx[i].dev = &dev;
+          octx[i].cfg.cs_id = 7u;
+          octx[i].cfg.max_hz = 1000000u;
+          octx[i].cfg.mode = OS_SPI_MODE_0;
+          octx[i].cfg.bits_per_word = 8u;
+          octx[i].go_ev = go_ev;
+          th[i] = CreateThread(NULL, 0u, w4_spi_open_thread, &octx[i], 0u, NULL);
+          TEST_CHECK(th[i] != NULL);
+        }
+
+      SetEvent(go_ev);
+      for (i = 0u; i < 4u; i++)
+        {
+          TEST_CHECK(WaitForSingleObject(th[i], 2000u) == WAIT_OBJECT_0);
+          CloseHandle(th[i]);
+          if (octx[i].res.code == OS_OK)
+            {
+              ok_cnt++;
+              winner = octx[i].h;
+            }
+          else if (octx[i].res.code == OS_BUSY)
+            {
+              busy_cnt++;
+            }
+        }
+      CloseHandle(go_ev);
+      TEST_CHECK(ok_cnt == 1u && busy_cnt == 3u && winner.v != 0u);
+
+      /* Concurrent duplicate os_spi_close -> 1 OS_OK + 1 OS_NOT_FOUND */
+      {
+        w4_spi_close_ctx cctx[2];
+        HANDLE cth[2];
+        HANDLE cgo = CreateEventW(NULL, TRUE, FALSE, NULL);
+        uint32_t c_ok = 0u;
+        uint32_t c_nf = 0u;
+
+        TEST_CHECK(cgo != NULL);
+        for (i = 0u; i < 2u; i++)
+          {
+            cctx[i].h = winner;
+            cctx[i].go_ev = cgo;
+            cth[i] = CreateThread(NULL, 0u, w4_spi_close_thread, &cctx[i], 0u, NULL);
+            TEST_CHECK(cth[i] != NULL);
+          }
+        SetEvent(cgo);
+        for (i = 0u; i < 2u; i++)
+          {
+            TEST_CHECK(WaitForSingleObject(cth[i], 2000u) == WAIT_OBJECT_0);
+            CloseHandle(cth[i]);
+            if (cctx[i].res.code == OS_OK)
+              {
+                c_ok++;
+              }
+            else if (cctx[i].res.code == OS_NOT_FOUND)
+              {
+                c_nf++;
+              }
+          }
+        CloseHandle(cgo);
+        TEST_CHECK(c_ok == 1u && c_nf == 1u);
+      }
+    }
+
+  os_spi_family_reset();
+  return 0;
+}
+
+/* [T-W4-SPI-2] poll_abort cross-session isolation, zero spurious xfer_done_sem
+ * token on poll abort, OS_DOMAIN_SPI normalization, and worker TLS fault inject.
+ */
+static int test_spi_poll_abort_isolation_no_spurious_sem_and_domain_norm(void)
+{
+  static os_spi_dev sdev;
+  static os_spi_family_config_t fcfg;
+  static os_device_desc dev;
+  static w4_spi_hw hw;
+  os_typed_shared_bus *shared;
+  os_spi h_a = OS_SPI_INVALID;
+  os_spi h_b = OS_SPI_INVALID;
+  const os_spi_slave_config cfg_a = { 1u, 1000000u, OS_SPI_MODE_0, 8u, false };
+  const os_spi_slave_config cfg_b = { 2u, 1000000u, OS_SPI_MODE_0, 8u, false };
+  w4_spi_xfer_ctx wa;
+  w4_spi_xfer_ctx wf;
+  HANDLE th_a;
+  HANDLE th_f;
+  uint8_t tx[4] = { 0x11u, 0x22u, 0x33u, 0x44u };
+  uint8_t rx[4] = { 0u };
+  os_result res;
+
+  os_spi_family_reset();
+  memset(&sdev, 0, sizeof(sdev));
+  memset(&fcfg, 0, sizeof(fcfg));
+  memset(&dev, 0, sizeof(dev));
+  memset(&hw, 0, sizeof(hw));
+
+  fcfg.max_hz = 10000000u;
+  fcfg.dma.tx_mode = OS_TRANSPORT_POLL;
+  fcfg.dma.rx_mode = OS_TRANSPORT_POLL;
+  dev.name = "spi_w4_poll";
+  dev.family = OS_FAMILY_SPI;
+  dev.state = OS_DEVICE_STATE_READY;
+  dev.runtime = (uint8_t *)&sdev;
+  dev.family_config = (uint8_t *)&fcfg;
+  hw.base.ops = &g_w4_spi_ops;
+  hw.entered_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  hw.release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(hw.entered_ev != NULL && hw.release_ev != NULL);
+
+  hw.bus = os_spi_backend_register(&dev, &hw.base);
+  TEST_CHECK(hw.bus != NULL);
+  shared = (os_typed_shared_bus *)(uintptr_t)hw.bus->sync_storage;
+
+  /* domain == 0 normalization on configure() */
+  hw.fail_cfg_nodomain = true;
+  res = os_spi_open_device(&dev, &cfg_a, &h_a);
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_SPI &&
+             res.detail == 0xA1u);
+
+  TEST_CHECK(os_spi_open_device(&dev, &cfg_a, &h_a).code == OS_OK);
+  TEST_CHECK(os_spi_open_device(&dev, &cfg_b, &h_b).code == OS_OK);
+
+  /* Start stalled poll transfer on h_a */
+  __atomic_store_n(&hw.stall_poll, true, __ATOMIC_RELEASE);
+  memset(&wa, 0, sizeof(wa));
+  wa.h = h_a;
+  th_a = CreateThread(NULL, 0u, w4_spi_xfer_thread, &wa, 0u, NULL);
+  TEST_CHECK(th_a != NULL);
+  TEST_CHECK(WaitForSingleObject(hw.entered_ev, 2000u) == WAIT_OBJECT_0);
+
+  /* Abort OTHER session h_b: must NOT abort h_a's poll_abort or post sem */
+  TEST_CHECK(os_spi_abort(h_b).code == OS_OK);
+  Sleep(15u);
+  TEST_CHECK(WaitForSingleObject(th_a, 0u) == WAIT_TIMEOUT);
+  TEST_CHECK(!__atomic_load_n(&hw.saw_poll_abort, __ATOMIC_ACQUIRE));
+  TEST_CHECK(nxsem_trywait(&shared->xfer_done_sem) != 0);
+
+  /* TLS fault injection inside real blocked worker on contended h_b */
+  memset(&wf, 0, sizeof(wf));
+  wf.h = h_b;
+  wf.inject_enomem = true;
+  th_f = CreateThread(NULL, 0u, w4_spi_xfer_thread, &wf, 0u, NULL);
+  TEST_CHECK(th_f != NULL);
+  TEST_CHECK(WaitForSingleObject(th_f, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th_f);
+  TEST_CHECK(wf.worker_hits > 0u);
+  TEST_CHECK(wf.res.code == OS_NO_MEMORY && wf.res.domain == OS_DOMAIN_SPI);
+
+  memset(&wf, 0, sizeof(wf));
+  wf.h = h_b;
+  wf.inject_ecanceled = true;
+  th_f = CreateThread(NULL, 0u, w4_spi_xfer_thread, &wf, 0u, NULL);
+  TEST_CHECK(th_f != NULL);
+  TEST_CHECK(WaitForSingleObject(th_f, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th_f);
+  TEST_CHECK(wf.worker_hits > 0u);
+  TEST_CHECK(wf.res.code == OS_IO_ERROR && wf.res.domain == OS_DOMAIN_SPI);
+
+  /* Abort owner h_a: sets poll_abort, MUST NOT leave stale xfer_done_sem token */
+  TEST_CHECK(os_spi_abort(h_a).code == OS_OK);
+  TEST_CHECK(WaitForSingleObject(th_a, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th_a);
+  TEST_CHECK(__atomic_load_n(&hw.saw_poll_abort, __ATOMIC_ACQUIRE));
+  TEST_CHECK(wa.res.code == OS_CANCELLED && wa.res.domain == OS_DOMAIN_SPI);
+  TEST_CHECK(nxsem_trywait(&shared->xfer_done_sem) != 0);
+
+  /* domain == 0 normalization on set_cs and xfer_poll */
+  __atomic_store_n(&hw.stall_poll, false, __ATOMIC_RELEASE);
+  hw.fail_cs_nodomain = true;
+  res = os_spi_transfer(h_a, tx, rx, sizeof(tx), OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_SPI &&
+             res.detail == 0xA2u);
+
+  hw.fail_poll_nodomain = true;
+  res = os_spi_transfer(h_a, tx, rx, sizeof(tx), OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_SPI &&
+             res.detail == 0xA3u);
+
+  TEST_CHECK(os_spi_close(h_a, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_spi_close(h_b, OS_DEADLINE_MS(200)).code == OS_OK);
+  os_spi_family_reset();
+
+  /* IRQ mode normalization (launch error & async transfer_done error) */
+  memset(&sdev, 0, sizeof(sdev));
+  fcfg.dma.tx_mode = OS_TRANSPORT_IRQ;
+  fcfg.dma.rx_mode = OS_TRANSPORT_IRQ;
+  hw.bus = os_spi_backend_register(&dev, &hw.base);
+  TEST_CHECK(hw.bus != NULL);
+  TEST_CHECK(os_spi_open_device(&dev, &cfg_a, &h_a).code == OS_OK);
+
+  hw.fail_irq_nodomain = true;
+  res = os_spi_transfer(h_a, tx, rx, sizeof(tx), OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_SPI &&
+             res.detail == 0xA4u);
+
+  hw.fail_irq_done_nodomain = true;
+  res = os_spi_transfer(h_a, tx, rx, sizeof(tx), OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_SPI &&
+             res.detail == 0xA5u);
+
+  TEST_CHECK(os_spi_close(h_a, OS_DEADLINE_MS(200)).code == OS_OK);
+  os_spi_family_reset();
+  CloseHandle(hw.entered_ev);
+  CloseHandle(hw.release_ev);
+  return 0;
+}
+
 int main(void)
 {
   if (test_spi_multi_slave_arbitration_and_abort() != 0)
@@ -2470,6 +3078,21 @@ int main(void)
     }
 
   if (test_spi_get_state() != 0)
+    {
+      return 1;
+    }
+
+  if (test_spi_first_open_reset_rollback_and_reregister() != 0)
+    {
+      return 1;
+    }
+
+  if (test_spi_concurrent_cs_id_open_and_dup_close() != 0)
+    {
+      return 1;
+    }
+
+  if (test_spi_poll_abort_isolation_no_spurious_sem_and_domain_norm() != 0)
     {
       return 1;
     }

@@ -11,6 +11,8 @@
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 
 #include <drivers/typed/core/internal.h>
+#include <host_fault_inject.h>
+#include <nuttx/irq.h>
 #include <nuttx/semaphore.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/typed/adc.h>
@@ -23,12 +25,19 @@
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/types.h>
 
+#include <errno.h>
+#include <limits.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef ECANCELED
+#  define ECANCELED 105
+#endif
 
 #define TEST_CHECK(cond) \
   do \
@@ -1735,6 +1744,868 @@ static int test_adc_stream_listener_error_abort_close(void)
   return 0;
 }
 
+/* =========================================================================
+ * Wave 3A Regression Tests (OS_FAMILY_ADC only; adc_stream untouched)
+ * ========================================================================= */
+
+typedef struct w3_adc_mock
+{
+  os_adc_backend base;
+  atomic_bool    block_open;
+  atomic_bool    in_open;
+  atomic_bool    release_open;
+  atomic_bool    fail_open;
+  atomic_bool    inject_err;
+  atomic_bool    inject_calc_only;
+  os_result      err_to_return;
+  atomic_int     next_raw;
+  atomic_uint    open_ok;
+  atomic_uint    close_calls;
+  atomic_uint    abort_calls;
+  atomic_uint    abort_during_open;
+  atomic_uint    shutdown_calls;
+} w3_adc_mock;
+
+static bool w3_adc_wait_flag(const atomic_bool *flag, uint32_t timeout_ms)
+{
+  uint32_t elapsed = 0u;
+
+  while (!atomic_load(flag))
+    {
+      if (elapsed >= timeout_ms)
+        {
+          return false;
+        }
+      test_sleep_ms(1u);
+      elapsed++;
+    }
+  return true;
+}
+
+static os_result w3_adc_open(os_adc_backend *b)
+{
+  w3_adc_mock *m = OS_CONTAINER_OF(b, w3_adc_mock, base);
+
+  if (atomic_load(&m->inject_err) && !atomic_load(&m->inject_calc_only))
+    {
+      return m->err_to_return;
+    }
+
+  if (atomic_load(&m->block_open))
+    {
+      atomic_store(&m->in_open, true);
+      while (!atomic_load(&m->release_open))
+        {
+          os_typed_sleep_us(500u);
+        }
+    }
+
+  if (atomic_load(&m->fail_open))
+    {
+      atomic_store(&m->in_open, false);
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0x21u };
+    }
+
+  atomic_fetch_add(&m->open_ok, 1u);
+  atomic_store(&m->in_open, false);
+  return OS_RESULT_OK;
+}
+
+static os_result w3_adc_close(os_adc_backend *b, os_deadline deadline)
+{
+  w3_adc_mock *m = OS_CONTAINER_OF(b, w3_adc_mock, base);
+  (void)deadline;
+
+  atomic_fetch_add(&m->close_calls, 1u);
+  if (atomic_load(&m->inject_err) && !atomic_load(&m->inject_calc_only))
+    {
+      return m->err_to_return;
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result w3_adc_sample(os_adc_backend *b,
+                               int32_t *out_raw,
+                               uint32_t count,
+                               os_deadline deadline)
+{
+  w3_adc_mock *m = OS_CONTAINER_OF(b, w3_adc_mock, base);
+  uint32_t i;
+  (void)deadline;
+
+  if (atomic_load(&m->inject_err) && !atomic_load(&m->inject_calc_only))
+    {
+      return m->err_to_return;
+    }
+  for (i = 0u; i < count; i++)
+    {
+      out_raw[i] = (int32_t)atomic_load(&m->next_raw);
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result w3_adc_abort(os_adc_backend *b)
+{
+  w3_adc_mock *m = OS_CONTAINER_OF(b, w3_adc_mock, base);
+
+  if (atomic_load(&m->in_open))
+    {
+      atomic_fetch_add(&m->abort_during_open, 1u);
+    }
+  atomic_fetch_add(&m->abort_calls, 1u);
+  if (atomic_load(&m->inject_err) && !atomic_load(&m->inject_calc_only))
+    {
+      return m->err_to_return;
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result w3_adc_calc_vref(os_adc_backend *b,
+                                  int32_t raw_code,
+                                  uint32_t *out_vref_uv)
+{
+  w3_adc_mock *m = OS_CONTAINER_OF(b, w3_adc_mock, base);
+  (void)raw_code;
+
+  if (atomic_load(&m->inject_err))
+    {
+      return m->err_to_return;
+    }
+  *out_vref_uv = UINT32_C(3300000);
+  return OS_RESULT_OK;
+}
+
+static os_result w3_adc_calc_temp(os_adc_backend *b,
+                                  int32_t raw_code,
+                                  uint32_t vref_uv,
+                                  int32_t *out_mc)
+{
+  w3_adc_mock *m = OS_CONTAINER_OF(b, w3_adc_mock, base);
+  (void)raw_code;
+  (void)vref_uv;
+
+  if (atomic_load(&m->inject_err))
+    {
+      return m->err_to_return;
+    }
+  *out_mc = INT32_C(25000);
+  return OS_RESULT_OK;
+}
+
+static os_result w3_adc_calibrate(os_adc_backend *b, os_deadline deadline)
+{
+  w3_adc_mock *m = OS_CONTAINER_OF(b, w3_adc_mock, base);
+  (void)deadline;
+
+  if (atomic_load(&m->inject_err) && !atomic_load(&m->inject_calc_only))
+    {
+      return m->err_to_return;
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result w3_adc_get_cal(os_adc_backend *b, bool *out_cal)
+{
+  w3_adc_mock *m = OS_CONTAINER_OF(b, w3_adc_mock, base);
+
+  if (atomic_load(&m->inject_err) && !atomic_load(&m->inject_calc_only))
+    {
+      return m->err_to_return;
+    }
+  *out_cal = false;
+  return OS_RESULT_OK;
+}
+
+static os_result w3_adc_shutdown(os_adc_backend *b)
+{
+  w3_adc_mock *m = OS_CONTAINER_OF(b, w3_adc_mock, base);
+
+  atomic_fetch_add(&m->shutdown_calls, 1u);
+  return OS_RESULT_OK;
+}
+
+static const os_adc_backend_ops g_w3_adc_ops =
+{
+  .open           = w3_adc_open,
+  .close          = w3_adc_close,
+  .sample         = w3_adc_sample,
+  .abort          = w3_adc_abort,
+  .calc_vref_uv   = w3_adc_calc_vref,
+  .calc_temp_mc   = w3_adc_calc_temp,
+  .calibrate      = w3_adc_calibrate,
+  .get_calibrated = w3_adc_get_cal,
+  .shutdown       = w3_adc_shutdown
+};
+
+typedef struct w3_adc_worker_ctx
+{
+  const os_device_desc *desc;
+  os_adc                h;
+  os_deadline           deadline;
+  int                   kind; /* 0=open, 1=reset, 2=read_raw, 3=calibrate, 4=close */
+  uint32_t              inject_count;
+  uint32_t              worker_hits;
+  int32_t               raw;
+  atomic_bool           started;
+  os_result             res;
+} w3_adc_worker_ctx;
+
+static test_thread_ret_t TEST_THREAD_CALL w3_adc_worker_fn(void *arg)
+{
+  w3_adc_worker_ctx *ctx = (w3_adc_worker_ctx *)arg;
+
+  host_fault_inject_reset();
+  if (ctx->inject_count > 0u)
+    {
+      host_fault_inject_sem_wait_err(-ECANCELED, ctx->inject_count);
+    }
+  atomic_store(&ctx->started, true);
+
+  if (ctx->kind == 0)
+    {
+      ctx->res = os_adc_open_device(ctx->desc, &ctx->h);
+    }
+  else if (ctx->kind == 1)
+    {
+      os_adc_family_reset();
+      ctx->res = OS_RESULT_OK;
+    }
+  else if (ctx->kind == 2)
+    {
+      ctx->res = os_adc_read_raw(ctx->h, &ctx->raw, ctx->deadline);
+    }
+  else if (ctx->kind == 3)
+    {
+      ctx->res = os_adc_calibrate(ctx->h, ctx->deadline);
+    }
+  else
+    {
+      ctx->res = os_adc_close(ctx->h, ctx->deadline);
+    }
+
+  ctx->worker_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  return TEST_THREAD_RET_ZERO;
+}
+
+/* [T-W3-ADC-1] Blocking hw->ops->open() + os_adc_family_reset() MUST NEVER
+ * call hw->ops->abort() concurrently with open(), and must roll back cleanly.
+ */
+static int test_w3_adc_reset_during_open_never_aborts(void)
+{
+  os_adc_dev dev_store;
+  os_adc_family_config_t fcfg;
+  os_device_desc desc;
+  w3_adc_mock mock;
+  w3_adc_mock alt_mock;
+  uint32_t total_hits = 0u;
+  uint32_t i;
+
+  os_adc_family_reset();
+  memset(&fcfg, 0, sizeof(fcfg));
+  fcfg.resolution_bits = 12u;
+  fcfg.group_channel_count = 1u;
+  fcfg.input_mode = OS_ADC_INPUT_SINGLE_ENDED;
+  fcfg.internal_kind = OS_ADC_INTERNAL_NONE;
+  fcfg.full_scale_code = 4095u;
+  fcfg.vref_uv = UINT32_C(3300000);
+
+  memset(&alt_mock, 0, sizeof(alt_mock));
+  alt_mock.base.ops = &g_w3_adc_ops;
+
+  memset(&desc, 0, sizeof(desc));
+  desc.name = "adc_w3_open";
+  desc.family = OS_FAMILY_ADC;
+  desc.state = OS_DEVICE_STATE_READY;
+  desc.runtime = (uint8_t *)&dev_store;
+  desc.family_config = (uint8_t *)&fcfg;
+
+  for (i = 0u; i < 12u; i++)
+    {
+      w3_adc_worker_ctx w_open;
+      w3_adc_worker_ctx w_rst;
+      test_thread_t t_open;
+      test_thread_t t_rst;
+      bool fail_open = ((i & 1u) != 0u);
+
+      memset(&dev_store, 0, sizeof(dev_store));
+      memset(&mock, 0, sizeof(mock));
+      mock.base.ops = &g_w3_adc_ops;
+      atomic_store(&mock.block_open, true);
+      atomic_store(&mock.fail_open, fail_open);
+      TEST_CHECK(os_adc_backend_register(&desc, &mock.base) == &dev_store);
+
+      memset(&w_open, 0, sizeof(w_open));
+      w_open.desc = &desc;
+      w_open.kind = 0;
+      TEST_CHECK(test_thread_start(&t_open, w3_adc_worker_fn, &w_open));
+      TEST_CHECK(w3_adc_wait_flag(&mock.in_open, 1000u));
+
+      /* Re-registration during OPENING must be rejected without mutation */
+      TEST_CHECK(os_adc_backend_register(&desc, &alt_mock.base) == NULL);
+      TEST_CHECK(dev_store.hw == &mock.base);
+
+      memset(&w_rst, 0, sizeof(w_rst));
+      w_rst.kind = 1;
+      w_rst.inject_count = 2u;
+      TEST_CHECK(test_thread_start(&t_rst, w3_adc_worker_fn, &w_rst));
+      TEST_CHECK(w3_adc_wait_flag(&w_rst.started, 1000u));
+      test_sleep_ms(3u);
+
+      /* CRITICAL [W3-ADC-P2-1]: ops->abort MUST NOT run during open() */
+      TEST_CHECK(atomic_load(&mock.abort_calls) == 0u);
+      TEST_CHECK(atomic_load(&mock.abort_during_open) == 0u);
+      TEST_CHECK(atomic_load(&mock.close_calls) == 0u);
+      TEST_CHECK(atomic_load(&mock.shutdown_calls) == 0u);
+
+      atomic_store(&mock.release_open, true);
+      TEST_CHECK(test_thread_join(t_open));
+      TEST_CHECK(test_thread_join(t_rst));
+
+      TEST_CHECK(atomic_load(&mock.abort_calls) == 0u);
+      TEST_CHECK(atomic_load(&mock.abort_during_open) == 0u);
+      TEST_CHECK(w_open.h.v == 0u);
+      TEST_CHECK(w_open.res.domain == OS_DOMAIN_ADC);
+      TEST_CHECK(w_open.res.code == (fail_open ? OS_IO_ERROR : OS_UNAVAILABLE));
+      TEST_CHECK(atomic_load(&mock.close_calls) == atomic_load(&mock.open_ok));
+      TEST_CHECK(atomic_load(&mock.shutdown_calls) == 1u);
+      TEST_CHECK(!dev_store.initialized);
+      total_hits += w_rst.worker_hits;
+    }
+
+  TEST_CHECK(total_hits > 0u);
+  return 0;
+}
+
+/* [T-W3-ADC-2] Busy re-register, uniform OS_CANCELLED error_count accounting
+ * (incl. post-op_lock abort for sample & calibrate), bad thread context, and
+ * OS_DOMAIN_ADC normalization.
+ */
+static int test_w3_adc_reregister_cancel_errcount_and_context(void)
+{
+  static const os_adc_alias k_se12 = { "se12", false };
+  os_adc h = OS_ADC_INVALID;
+  os_adc h_bad = OS_ADC_INVALID;
+  os_adc_info info;
+  os_adc_state st;
+  int32_t raw = 0;
+  int32_t uv = 0;
+  int32_t temp_mc = 0;
+  uint32_t vref_uv = 0u;
+  os_result res;
+
+  TEST_CHECK(setup_mock_adc_platform() == 0);
+  TEST_CHECK(os_adc_open(&k_se12, &h).code == OS_OK);
+
+  /* Part A: Active-session re-registration returns NULL without mutation */
+  {
+    os_adc_family_config_t alt_fcfg = g_adc_fcfg[0];
+    w3_adc_mock alt_mock;
+    uint8_t *orig_fcfg = g_devs[0].family_config;
+
+    memset(&alt_mock, 0, sizeof(alt_mock));
+    alt_mock.base.ops = &g_w3_adc_ops;
+    alt_fcfg.vref_uv = UINT32_C(2500000);
+    g_devs[0].family_config = (uint8_t *)&alt_fcfg;
+
+    TEST_CHECK(os_adc_backend_register(&g_devs[0], &alt_mock.base) == NULL);
+    TEST_CHECK(os_adc_get_info(h, &info).code == OS_OK);
+    TEST_CHECK(info.vref_uv == UINT32_C(3300000));
+
+    TEST_CHECK(os_adc_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+    TEST_CHECK(os_adc_backend_register(&g_devs[0], &g_adc_hw[0].base) ==
+               &g_adc_devs[0]);
+    TEST_CHECK(os_adc_open(&k_se12, &h).code == OS_OK);
+    TEST_CHECK(os_adc_get_info(h, &info).code == OS_OK);
+    TEST_CHECK(info.vref_uv == UINT32_C(2500000));
+
+    g_devs[0].family_config = orig_fcfg;
+    TEST_CHECK(os_adc_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+    TEST_CHECK(os_adc_backend_register(&g_devs[0], &g_adc_hw[0].base) ==
+               &g_adc_devs[0]);
+    TEST_CHECK(os_adc_open(&k_se12, &h).code == OS_OK);
+  }
+
+  /* Part B: Uniform OS_CANCELLED error_count across in-flight & post-op_lock */
+  g_adc_hw[0].block_sample = true;
+  g_adc_hw[0].ignore_abort_in_sample = false;
+  g_adc_hw[0].sample_calls = 0u;
+  g_adc_hw[0].calibrate_calls = 0u;
+
+  /* B1: Post-op_lock abort on read_raw increments error_count */
+  {
+    w3_adc_worker_ctx w1;
+    w3_adc_worker_ctx w2;
+    test_thread_t t1;
+    test_thread_t t2;
+
+    memset(&w1, 0, sizeof(w1));
+    memset(&w2, 0, sizeof(w2));
+    w1.h = h;
+    w1.kind = 2;
+    w1.deadline = OS_DEADLINE_MS(2000);
+    w2.h = h;
+    w2.kind = 2;
+    w2.deadline = OS_DEADLINE_MS(2000);
+
+    TEST_CHECK(test_thread_start(&t1, w3_adc_worker_fn, &w1));
+    TEST_CHECK(os_typed_sem_wait_deadline(&g_adc_hw[0].entered_sem,
+                                          OS_DEADLINE_MS(1000),
+                                          OS_DOMAIN_ADC).code == OS_OK);
+    TEST_CHECK(test_thread_start(&t2, w3_adc_worker_fn, &w2));
+    TEST_CHECK(w3_adc_wait_flag(&w2.started, 1000u));
+    test_sleep_ms(10u);
+
+    TEST_CHECK(os_adc_abort(h).code == OS_OK);
+    TEST_CHECK(test_thread_join(t1));
+    TEST_CHECK(test_thread_join(t2));
+    TEST_CHECK(w1.res.code == OS_CANCELLED);
+    TEST_CHECK(w2.res.code == OS_CANCELLED);
+    TEST_CHECK(g_adc_hw[0].sample_calls == 1u);
+    TEST_CHECK(os_adc_get_state(h, &st).code == OS_OK && st.error_count == 2u);
+  }
+
+  /* B2: Post-op_lock abort on calibrate increments error_count */
+  {
+    w3_adc_worker_ctx w1;
+    w3_adc_worker_ctx w2;
+    test_thread_t t1;
+    test_thread_t t2;
+
+    memset(&w1, 0, sizeof(w1));
+    memset(&w2, 0, sizeof(w2));
+    w1.h = h;
+    w1.kind = 2;
+    w1.deadline = OS_DEADLINE_MS(2000);
+    w2.h = h;
+    w2.kind = 3;
+    w2.deadline = OS_DEADLINE_MS(2000);
+
+    TEST_CHECK(test_thread_start(&t1, w3_adc_worker_fn, &w1));
+    TEST_CHECK(os_typed_sem_wait_deadline(&g_adc_hw[0].entered_sem,
+                                          OS_DEADLINE_MS(1000),
+                                          OS_DOMAIN_ADC).code == OS_OK);
+    TEST_CHECK(test_thread_start(&t2, w3_adc_worker_fn, &w2));
+    TEST_CHECK(w3_adc_wait_flag(&w2.started, 1000u));
+    test_sleep_ms(10u);
+
+    TEST_CHECK(os_adc_abort(h).code == OS_OK);
+    TEST_CHECK(test_thread_join(t1));
+    TEST_CHECK(test_thread_join(t2));
+    TEST_CHECK(w1.res.code == OS_CANCELLED);
+    TEST_CHECK(w2.res.code == OS_CANCELLED);
+    TEST_CHECK(g_adc_hw[0].calibrate_calls == 0u);
+    TEST_CHECK(os_adc_get_state(h, &st).code == OS_OK && st.error_count == 4u);
+  }
+
+  /* B3: Pre-op_lock timeout after abort + TLS -ECANCELED close worker */
+  {
+    w3_adc_worker_ctx w1;
+    w3_adc_worker_ctx w2;
+    w3_adc_worker_ctx w_cl;
+    test_thread_t t1;
+    test_thread_t t2;
+    test_thread_t t_cl;
+
+    g_adc_hw[0].ignore_abort_in_sample = true;
+    memset(&w1, 0, sizeof(w1));
+    memset(&w2, 0, sizeof(w2));
+    w1.h = h;
+    w1.kind = 2;
+    w1.deadline = OS_DEADLINE_MS(2000);
+    w2.h = h;
+    w2.kind = 3;
+    w2.deadline = OS_DEADLINE_MS(80);
+
+    TEST_CHECK(test_thread_start(&t1, w3_adc_worker_fn, &w1));
+    TEST_CHECK(os_typed_sem_wait_deadline(&g_adc_hw[0].entered_sem,
+                                          OS_DEADLINE_MS(1000),
+                                          OS_DOMAIN_ADC).code == OS_OK);
+    TEST_CHECK(test_thread_start(&t2, w3_adc_worker_fn, &w2));
+    TEST_CHECK(w3_adc_wait_flag(&w2.started, 1000u));
+    test_sleep_ms(5u);
+    TEST_CHECK(os_adc_abort(h).code == OS_OK);
+    TEST_CHECK(test_thread_join(t2));
+    TEST_CHECK(w2.res.code == OS_CANCELLED);
+
+    memset(&w_cl, 0, sizeof(w_cl));
+    w_cl.h = h;
+    w_cl.kind = 4;
+    w_cl.deadline = OS_DEADLINE_MS(500);
+    w_cl.inject_count = 1u;
+    TEST_CHECK(test_thread_start(&t_cl, w3_adc_worker_fn, &w_cl));
+    TEST_CHECK(test_thread_join(t_cl));
+    TEST_CHECK(w_cl.worker_hits > 0u);
+    TEST_CHECK(w_cl.res.code != OS_OK);
+
+    (void)nxsem_post(&g_adc_hw[0].block_sem);
+    TEST_CHECK(test_thread_join(t1));
+    TEST_CHECK(w1.res.code == OS_CANCELLED);
+    TEST_CHECK(os_adc_get_state(h, &st).code == OS_OK && st.error_count == 6u);
+    g_adc_hw[0].ignore_abort_in_sample = false;
+    g_adc_hw[0].block_sample = false;
+  }
+
+  /* Part C: Bad thread context rejection across ALL thread-only entry points */
+  g_host_in_isr = true;
+  res = os_adc_open(&k_se12, &h_bad);
+  TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_ADC);
+  res = os_adc_open_path("/dev/typed/se12", &h_bad);
+  TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_ADC);
+  res = os_adc_open_device(&g_devs[0], &h_bad);
+  TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_ADC);
+  res = os_adc_close(h, OS_DEADLINE_IMMEDIATE);
+  TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_ADC);
+  res = os_adc_read_raw(h, &raw, OS_DEADLINE_IMMEDIATE);
+  TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_ADC);
+  res = os_adc_read_uv(h, &uv, OS_DEADLINE_IMMEDIATE);
+  TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_ADC);
+  res = os_adc_sample_group_raw(h, &raw, 1u, OS_DEADLINE_IMMEDIATE);
+  TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_ADC);
+  res = os_adc_read_vref_uv(h, &vref_uv, OS_DEADLINE_IMMEDIATE);
+  TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_ADC);
+  res = os_adc_read_temp_mc(h, UINT32_C(3300000), &temp_mc,
+                            OS_DEADLINE_IMMEDIATE);
+  TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_ADC);
+  res = os_adc_calibrate(h, OS_DEADLINE_IMMEDIATE);
+  TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_ADC);
+
+  /* ISR-safe APIs still allowed */
+  TEST_CHECK(os_adc_get_info(h, &info).code == OS_OK);
+  TEST_CHECK(os_adc_get_state(h, &st).code == OS_OK);
+  TEST_CHECK(os_adc_abort(h).code == OS_OK);
+  g_host_in_isr = false;
+
+  TEST_CHECK(os_adc_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+
+  /* Part D: Domain normalization for un-namespaced (domain == 0) backend errors */
+  {
+    os_adc_dev dev_store;
+    os_adc_family_config_t fcfg;
+    os_device_desc desc;
+    w3_adc_mock mock;
+
+    os_adc_family_reset();
+    memset(&dev_store, 0, sizeof(dev_store));
+    memset(&mock, 0, sizeof(mock));
+    mock.base.ops = &g_w3_adc_ops;
+    mock.err_to_return = (os_result){ OS_IO_ERROR, 0u, 0u, 0x6Bu };
+
+    memset(&fcfg, 0, sizeof(fcfg));
+    fcfg.resolution_bits = 12u;
+    fcfg.group_channel_count = 1u;
+    fcfg.input_mode = OS_ADC_INPUT_SINGLE_ENDED;
+    fcfg.internal_kind = OS_ADC_INTERNAL_VREFINT;
+    fcfg.full_scale_code = 4095u;
+    fcfg.vref_uv = UINT32_C(3300000);
+
+    memset(&desc, 0, sizeof(desc));
+    desc.name = "adc_norm";
+    desc.family = OS_FAMILY_ADC;
+    desc.state = OS_DEVICE_STATE_READY;
+    desc.runtime = (uint8_t *)&dev_store;
+    desc.family_config = (uint8_t *)&fcfg;
+    TEST_CHECK(os_adc_backend_register(&desc, &mock.base) == &dev_store);
+
+    atomic_store(&mock.inject_err, true);
+    res = os_adc_open_device(&desc, &h);
+    TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_ADC &&
+               res.detail == 0x6Bu);
+
+    atomic_store(&mock.inject_err, false);
+    TEST_CHECK(os_adc_open_device(&desc, &h).code == OS_OK);
+
+    atomic_store(&mock.inject_err, true);
+    res = os_adc_read_raw(h, &raw, OS_DEADLINE_MS(100));
+    TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_ADC);
+    res = os_adc_calibrate(h, OS_DEADLINE_MS(100));
+    TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_ADC);
+    res = os_adc_get_state(h, &st);
+    TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_ADC);
+    res = os_adc_abort(h);
+    TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_ADC);
+
+    atomic_store(&mock.inject_calc_only, true);
+    res = os_adc_read_vref_uv(h, &vref_uv, OS_DEADLINE_MS(100));
+    TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_ADC);
+    atomic_store(&mock.inject_calc_only, false);
+
+    res = os_adc_close(h, OS_DEADLINE_MS(100));
+    TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_ADC);
+
+    /* Re-register idle device as TEMP_SENSOR to verify calc_temp_mc norm */
+    fcfg.internal_kind = OS_ADC_INTERNAL_TEMP_SENSOR;
+    atomic_store(&mock.inject_err, false);
+    TEST_CHECK(os_adc_backend_register(&desc, &mock.base) == &dev_store);
+    TEST_CHECK(os_adc_open_device(&desc, &h).code == OS_OK);
+    atomic_store(&mock.inject_calc_only, true);
+    atomic_store(&mock.inject_err, true);
+    res = os_adc_read_temp_mc(h, UINT32_C(3300000), &temp_mc,
+                              OS_DEADLINE_MS(100));
+    TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_ADC);
+    atomic_store(&mock.inject_err, false);
+    TEST_CHECK(os_adc_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+    os_adc_family_reset();
+  }
+
+  return 0;
+}
+
+/* [T-W3-ADC-3] Extreme raw * vref_uv * (diff ? 2 : 1) / full_scale without
+ * signed int64_t overflow (UBSan clean) and exact remainder carry.
+ */
+static int test_w3_adc_read_uv_extreme_overflow(void)
+{
+  static const struct
+  {
+    int32_t           raw;
+    uint32_t          vref_uv;
+    uint32_t          full_scale;
+    os_adc_input_mode mode;
+    int32_t           expected_uv;
+  } k_cases[] =
+  {
+    { INT32_MAX,        UINT32_MAX, UINT32_C(1), OS_ADC_INPUT_SINGLE_ENDED, INT32_MAX },
+    { INT32_MAX,        UINT32_MAX, UINT32_C(1), OS_ADC_INPUT_DIFFERENTIAL, INT32_MAX },
+    { INT32_MIN,        UINT32_MAX, UINT32_C(1), OS_ADC_INPUT_SINGLE_ENDED, INT32_MIN },
+    { INT32_MIN,        UINT32_MAX, UINT32_C(1), OS_ADC_INPUT_DIFFERENTIAL, INT32_MIN },
+    { INT32_MIN,        UINT32_C(1), UINT32_C(1), OS_ADC_INPUT_SINGLE_ENDED, INT32_MIN },
+    { INT32_MIN + 1,    UINT32_C(1), UINT32_C(1), OS_ADC_INPUT_SINGLE_ENDED, INT32_MIN + 1 },
+    { INT32_MAX,        UINT32_MAX, UINT32_MAX,  OS_ADC_INPUT_SINGLE_ENDED, INT32_MAX },
+    { INT32_MAX,        UINT32_MAX, UINT32_MAX,  OS_ADC_INPUT_DIFFERENTIAL, INT32_MAX },
+    { INT32_C(1000000000), UINT32_MAX, UINT32_MAX, OS_ADC_INPUT_DIFFERENTIAL, INT32_C(2000000000) },
+    { INT32_C(-1000000000), UINT32_MAX, UINT32_MAX, OS_ADC_INPUT_DIFFERENTIAL, INT32_C(-2000000000) },
+    { INT32_C(3),       UINT32_C(5), UINT32_C(4), OS_ADC_INPUT_DIFFERENTIAL, INT32_C(7) },
+    { INT32_C(-3),      UINT32_C(5), UINT32_C(4), OS_ADC_INPUT_DIFFERENTIAL, INT32_C(-7) }
+  };
+
+  os_adc_dev dev_store;
+  os_adc_family_config_t fcfg;
+  os_device_desc desc;
+  w3_adc_mock mock;
+  size_t i;
+
+  os_adc_family_reset();
+  memset(&dev_store, 0, sizeof(dev_store));
+  memset(&mock, 0, sizeof(mock));
+  mock.base.ops = &g_w3_adc_ops;
+
+  memset(&desc, 0, sizeof(desc));
+  desc.name = "adc_ovf";
+  desc.family = OS_FAMILY_ADC;
+  desc.state = OS_DEVICE_STATE_READY;
+  desc.runtime = (uint8_t *)&dev_store;
+  desc.family_config = (uint8_t *)&fcfg;
+
+  for (i = 0u; i < sizeof(k_cases) / sizeof(k_cases[0]); i++)
+    {
+      os_adc h = OS_ADC_INVALID;
+      int32_t uv = 0;
+
+      memset(&fcfg, 0, sizeof(fcfg));
+      fcfg.resolution_bits = 32u;
+      fcfg.group_channel_count = 1u;
+      fcfg.input_mode = k_cases[i].mode;
+      fcfg.internal_kind = OS_ADC_INTERNAL_NONE;
+      fcfg.full_scale_code = k_cases[i].full_scale;
+      fcfg.vref_uv = k_cases[i].vref_uv;
+
+      atomic_store(&mock.next_raw, k_cases[i].raw);
+      TEST_CHECK(os_adc_backend_register(&desc, &mock.base) == &dev_store);
+      TEST_CHECK(os_adc_open_device(&desc, &h).code == OS_OK);
+      TEST_CHECK(os_adc_read_uv(h, &uv, OS_DEADLINE_MS(100)).code == OS_OK);
+      TEST_CHECK(uv == k_cases[i].expected_uv);
+      TEST_CHECK(os_adc_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+    }
+
+  os_adc_family_reset();
+  return 0;
+}
+
+typedef struct gb_adc_closing_mock
+{
+  os_adc_backend base;
+  atomic_bool    in_sample;
+  atomic_bool    release_sample;
+  atomic_bool    in_close;
+  atomic_bool    abort_seen;
+  atomic_uint    abort_calls;
+  atomic_uint    close_calls;
+  atomic_uint    abort_during_or_after_close;
+} gb_adc_closing_mock;
+
+static os_result gb_adc_sample_hold(os_adc_backend *b,
+                                    int32_t *out_raw,
+                                    uint32_t count,
+                                    os_deadline deadline)
+{
+  gb_adc_closing_mock *m = OS_CONTAINER_OF(b, gb_adc_closing_mock, base);
+  (void)out_raw;
+  (void)count;
+  (void)deadline;
+
+  atomic_store(&m->in_sample, true);
+  while (!atomic_load(&m->release_sample))
+    {
+      os_typed_sleep_us(500u);
+    }
+  return (os_result){ OS_CANCELLED, OS_DOMAIN_ADC, 0u, 0u };
+}
+
+static os_result gb_adc_abort_track(os_adc_backend *b)
+{
+  gb_adc_closing_mock *m = OS_CONTAINER_OF(b, gb_adc_closing_mock, base);
+
+  if (atomic_load(&m->in_close) || atomic_load(&m->close_calls) > 0u)
+    {
+      atomic_fetch_add(&m->abort_during_or_after_close, 1u);
+    }
+  atomic_fetch_add(&m->abort_calls, 1u);
+  atomic_store(&m->abort_seen, true);
+  return OS_RESULT_OK;
+}
+
+static os_result gb_adc_close_track(os_adc_backend *b, os_deadline deadline)
+{
+  gb_adc_closing_mock *m = OS_CONTAINER_OF(b, gb_adc_closing_mock, base);
+  (void)deadline;
+
+  atomic_store(&m->in_close, true);
+  test_sleep_ms(8u);
+  atomic_fetch_add(&m->close_calls, 1u);
+  atomic_store(&m->in_close, false);
+  return OS_RESULT_OK;
+}
+
+static const os_adc_backend_ops g_gb_adc_closing_ops =
+{
+  .sample = gb_adc_sample_hold,
+  .abort  = gb_adc_abort_track,
+  .close  = gb_adc_close_track
+};
+
+typedef struct gb_adc_op_arg
+{
+  os_adc      handle;
+  os_result   res;
+  atomic_bool started;
+  atomic_bool done;
+} gb_adc_op_arg;
+
+static test_thread_ret_t TEST_THREAD_CALL gb_adc_read_worker(void *arg)
+{
+  gb_adc_op_arg *a = (gb_adc_op_arg *)arg;
+  int32_t raw = 0;
+
+  atomic_store(&a->started, true);
+  a->res = os_adc_read_raw(a->handle, &raw, OS_DEADLINE_MS(2000));
+  atomic_store(&a->done, true);
+  return TEST_THREAD_RET_ZERO;
+}
+
+static test_thread_ret_t TEST_THREAD_CALL gb_adc_close_worker(void *arg)
+{
+  gb_adc_op_arg *a = (gb_adc_op_arg *)arg;
+
+  atomic_store(&a->started, true);
+  a->res = os_adc_close(a->handle, OS_DEADLINE_MS(2000));
+  atomic_store(&a->done, true);
+  return TEST_THREAD_RET_ZERO;
+}
+
+static test_thread_ret_t TEST_THREAD_CALL gb_adc_reset_worker(void *arg)
+{
+  gb_adc_op_arg *a = (gb_adc_op_arg *)arg;
+
+  atomic_store(&a->started, true);
+  os_adc_family_reset();
+  atomic_store(&a->done, true);
+  return TEST_THREAD_RET_ZERO;
+}
+
+/* [GB-P3-ADC-P2-1]: family_reset() observing OS_TYPED_SESS_CLOSING with
+ * active_ops > 0 MUST NOT invoke ops->abort() (no unpinned race against
+ * ops->close()).
+ */
+static int test_gb_adc_reset_during_closing_never_aborts(void)
+{
+  os_adc_dev dev_store;
+  os_adc_family_config_t fcfg;
+  os_device_desc desc;
+  gb_adc_closing_mock mock;
+  uint32_t round;
+
+  os_adc_family_reset();
+  memset(&dev_store, 0, sizeof(dev_store));
+  memset(&fcfg, 0, sizeof(fcfg));
+  fcfg.resolution_bits = 12u;
+  fcfg.group_channel_count = 1u;
+  fcfg.input_mode = OS_ADC_INPUT_SINGLE_ENDED;
+  fcfg.internal_kind = OS_ADC_INTERNAL_NONE;
+  fcfg.full_scale_code = 4095u;
+  fcfg.vref_uv = UINT32_C(3300000);
+
+  memset(&desc, 0, sizeof(desc));
+  desc.name = "adc_gb_closing";
+  desc.family = OS_FAMILY_ADC;
+  desc.state = OS_DEVICE_STATE_READY;
+  desc.runtime = (uint8_t *)&dev_store;
+  desc.family_config = (uint8_t *)&fcfg;
+
+  /* Round 0: cold init; Round 1: post-reset reinit without memset(dev_store) */
+  for (round = 0u; round < 2u; round++)
+    {
+      os_adc h = OS_ADC_INVALID;
+      gb_adc_op_arg r_arg;
+      gb_adc_op_arg c_arg;
+      gb_adc_op_arg x_arg;
+      test_thread_t t_read;
+      test_thread_t t_close;
+      test_thread_t t_reset;
+
+      memset(&mock, 0, sizeof(mock));
+      mock.base.ops = &g_gb_adc_closing_ops;
+
+      TEST_CHECK(os_adc_backend_register(&desc, &mock.base) == &dev_store);
+      TEST_CHECK(os_adc_open_device(&desc, &h).code == OS_OK);
+
+      memset(&r_arg, 0, sizeof(r_arg));
+      memset(&c_arg, 0, sizeof(c_arg));
+      memset(&x_arg, 0, sizeof(x_arg));
+      r_arg.handle = h;
+      c_arg.handle = h;
+
+      TEST_CHECK(test_thread_start(&t_read, gb_adc_read_worker, &r_arg));
+      TEST_CHECK(w3_adc_wait_flag(&mock.in_sample, 1000u));
+
+      TEST_CHECK(test_thread_start(&t_close, gb_adc_close_worker, &c_arg));
+      TEST_CHECK(w3_adc_wait_flag(&mock.abort_seen, 1000u));
+      TEST_CHECK(atomic_load(&mock.abort_calls) == 1u);
+
+      /* Session is now CLOSING with active_ops == 1; launch family_reset() */
+      TEST_CHECK(test_thread_start(&t_reset, gb_adc_reset_worker, &x_arg));
+      TEST_CHECK(w3_adc_wait_flag(&x_arg.started, 1000u));
+      test_sleep_ms(12u);
+
+      /* adc_reset_pass2() must NOT issue a second unpinned abort() */
+      TEST_CHECK(atomic_load(&mock.abort_calls) == 1u);
+      TEST_CHECK(!atomic_load(&x_arg.done));
+
+      atomic_store(&mock.release_sample, true);
+      TEST_CHECK(test_thread_join(t_read));
+      TEST_CHECK(test_thread_join(t_close));
+      TEST_CHECK(test_thread_join(t_reset));
+
+      TEST_CHECK(r_arg.res.code == OS_CANCELLED);
+      TEST_CHECK(c_arg.res.code == OS_OK);
+      TEST_CHECK(atomic_load(&mock.abort_calls) == 1u);
+      TEST_CHECK(atomic_load(&mock.close_calls) == 1u);
+      TEST_CHECK(atomic_load(&mock.abort_during_or_after_close) == 0u);
+    }
+
+  return 0;
+}
+
 int main(void)
 {
   if (test_adc_lifecycle_and_info() != 0)
@@ -1762,6 +2633,22 @@ int main(void)
       return 1;
     }
   if (test_adc_stream_listener_error_abort_close() != 0)
+    {
+      return 1;
+    }
+  if (test_w3_adc_reset_during_open_never_aborts() != 0)
+    {
+      return 1;
+    }
+  if (test_w3_adc_reregister_cancel_errcount_and_context() != 0)
+    {
+      return 1;
+    }
+  if (test_w3_adc_read_uv_extreme_overflow() != 0)
+    {
+      return 1;
+    }
+  if (test_gb_adc_reset_during_closing_never_aborts() != 0)
     {
       return 1;
     }

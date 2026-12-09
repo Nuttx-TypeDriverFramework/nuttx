@@ -2,6 +2,7 @@
 
 #include <drivers/typed/core/internal.h>
 #include <drivers/typed/tests/host_runtime.h>
+#include <host_fault_inject.h>
 #include <nuttx/irq.h>
 #include <nuttx/semaphore.h>
 #include <nuttx/spinlock.h>
@@ -22,12 +23,18 @@
 #  include <pthread.h>
 #endif
 
+#include <errno.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef ECANCELED
+#  define ECANCELED 105
+#endif
 
 #define TEST_CHECK(cond) \
   do \
@@ -915,6 +922,673 @@ static int test_stm32h7_solvers(void)
   return 0;
 }
 
+/* =========================================================================
+ * Wave 3A Regression Tests ([T-W3-WDT-1] & [T-W3-WDT-2])
+ * =========================================================================
+ */
+
+typedef struct w3_wdt_bar_cb
+{
+  os_wdt_pretimeout_listener base;
+  os_wdt_backend            *backend;
+  sem_t                      entered;
+  sem_t                      release;
+  atomic_bool                cb_exited;
+  atomic_uint                calls;
+} w3_wdt_bar_cb;
+
+static void w3_wdt_blocking_cb(os_wdt_pretimeout_listener *self,
+                               const os_wdt_pretimeout_event *ev)
+{
+  w3_wdt_bar_cb *ctx = OS_CONTAINER_OF(self, w3_wdt_bar_cb, base);
+  (void)ev;
+
+  atomic_fetch_add(&ctx->calls, 1u);
+  (void)nxsem_post(&ctx->entered);
+  (void)nxsem_wait_uninterruptible(&ctx->release);
+  atomic_store(&ctx->cb_exited, true);
+}
+
+typedef struct w3_wdt_slow_hw
+{
+  os_wdt_backend base;
+  sem_t          start_entered;
+  sem_t          start_release;
+  atomic_bool    block_start;
+  atomic_uint    session_close_calls;
+} w3_wdt_slow_hw;
+
+static os_result w3_wdt_slow_session_open(os_wdt_backend *b)
+{
+  (void)b;
+  return OS_RESULT_OK;
+}
+
+static void w3_wdt_slow_session_close(os_wdt_backend *b)
+{
+  w3_wdt_slow_hw *hw = OS_CONTAINER_OF(b, w3_wdt_slow_hw, base);
+  atomic_fetch_add(&hw->session_close_calls, 1u);
+}
+
+static os_result w3_wdt_slow_start(os_wdt_backend *b,
+                                   const os_wdt_config *cfg,
+                                   os_wdt_hw_timing *out_timing)
+{
+  w3_wdt_slow_hw *hw = OS_CONTAINER_OF(b, w3_wdt_slow_hw, base);
+
+  if (atomic_load(&hw->block_start))
+    {
+      (void)nxsem_post(&hw->start_entered);
+      (void)nxsem_wait_uninterruptible(&hw->start_release);
+    }
+
+  out_timing->actual_timeout_us = cfg->timeout_us;
+  out_timing->actual_window_min_us = cfg->window_min_us;
+  out_timing->actual_pretimeout_us = cfg->pretimeout_us;
+  return OS_RESULT_OK;
+}
+
+static os_result w3_wdt_slow_feed(os_wdt_backend *b)
+{
+  (void)b;
+  return OS_RESULT_OK;
+}
+
+static os_result w3_wdt_slow_stop(os_wdt_backend *b)
+{
+  (void)b;
+  return OS_RESULT_OK;
+}
+
+static const os_wdt_backend_ops g_w3_slow_stoppable_ops =
+{
+  .session_open  = w3_wdt_slow_session_open,
+  .session_close = w3_wdt_slow_session_close,
+  .start         = w3_wdt_slow_start,
+  .feed          = w3_wdt_slow_feed,
+  .stop          = w3_wdt_slow_stop
+};
+
+typedef struct w3_wdt_worker_ctx
+{
+  os_wdt                      h;
+  os_wdt_backend             *backend;
+  os_wdt_pretimeout_listener *listener;
+  w3_wdt_bar_cb              *bar;
+  os_wdt_config               cfg;
+  os_deadline                 deadline;
+  int                         kind; /* 0=isr, 1=reset, 2=set_listener, 3=close, 4=start */
+  uint32_t                    inject_count;
+  uint32_t                    worker_hits;
+  atomic_bool                 started;
+  atomic_bool                 done;
+  atomic_bool                 done_before_cb_exit;
+  os_result                   res;
+} w3_wdt_worker_ctx;
+
+#ifdef _WIN32
+static DWORD WINAPI w3_wdt_worker_fn(LPVOID param)
+#else
+static void *w3_wdt_worker_fn(void *param)
+#endif
+{
+  w3_wdt_worker_ctx *ctx = (w3_wdt_worker_ctx *)param;
+
+  host_fault_inject_reset();
+  if (ctx->inject_count > 0u)
+    {
+      host_fault_inject_sem_wait_err(-ECANCELED, ctx->inject_count);
+    }
+  atomic_store(&ctx->started, true);
+
+  if (ctx->kind == 0)
+    {
+      os_wdt_backend_on_pretimeout(ctx->backend);
+      ctx->res = OS_RESULT_OK;
+    }
+  else if (ctx->kind == 1)
+    {
+      os_wdt_family_reset();
+      ctx->res = OS_RESULT_OK;
+    }
+  else if (ctx->kind == 2)
+    {
+      ctx->res = os_wdt_set_pretimeout_listener(ctx->h, ctx->listener);
+    }
+  else if (ctx->kind == 3)
+    {
+      ctx->res = os_wdt_close(ctx->h, ctx->deadline);
+    }
+  else
+    {
+      ctx->res = os_wdt_start(ctx->h, &ctx->cfg);
+    }
+
+  if (ctx->bar != NULL && !atomic_load(&ctx->bar->cb_exited))
+    {
+      atomic_store(&ctx->done_before_cb_exit, true);
+    }
+  ctx->worker_hits = host_fault_inject_sem_wait_hits();
+  host_fault_inject_reset();
+  atomic_store(&ctx->done, true);
+#ifdef _WIN32
+  return 0u;
+#else
+  return NULL;
+#endif
+}
+
+#ifdef _WIN32
+typedef HANDLE w3_wdt_thread_t;
+#else
+typedef pthread_t w3_wdt_thread_t;
+#endif
+
+static int w3_wdt_spawn(w3_wdt_thread_t *th_out, w3_wdt_worker_ctx *ctx)
+{
+#ifdef _WIN32
+  *th_out = CreateThread(NULL, 0u, w3_wdt_worker_fn, ctx, 0u, NULL);
+  return *th_out != NULL ? 0 : 1;
+#else
+  return pthread_create(th_out, NULL, w3_wdt_worker_fn, ctx) == 0 ? 0 : 1;
+#endif
+}
+
+static int w3_wdt_join(w3_wdt_thread_t *th_in)
+{
+#ifdef _WIN32
+  DWORD r = WaitForSingleObject(*th_in, 5000u);
+  CloseHandle(*th_in);
+  return r == WAIT_OBJECT_0 ? 0 : 1;
+#else
+  return pthread_join(*th_in, NULL) == 0 ? 0 : 1;
+#endif
+}
+
+static bool w3_wdt_wait_flag(const atomic_bool *flag, uint32_t timeout_ms)
+{
+  uint32_t elapsed = 0u;
+
+  while (!atomic_load(flag))
+    {
+      if (elapsed >= timeout_ms)
+        {
+          return false;
+        }
+      os_typed_sleep_us(1000u);
+      elapsed++;
+    }
+  return true;
+}
+
+static bool w3_wdt_wait_feed_rejected(os_wdt h, uint32_t timeout_ms)
+{
+  uint32_t elapsed = 0u;
+
+  while (os_wdt_feed(h).code != OS_NOT_FOUND)
+    {
+      if (elapsed >= timeout_ms)
+        {
+          return false;
+        }
+      os_typed_sleep_us(1000u);
+      elapsed++;
+    }
+  return true;
+}
+
+/* [T-W3-WDT-1] Verify set_pretimeout_listener returns OS_UNAVAILABLE during
+ * family_reset Pass 1b (attach & detach unified via os_typed_reg_set_listener),
+ * mid-drain listener error codes match ([W3-WDT-P3-2]),
+ * Pass 1b listener NULL drain waits with TLS -ECANCELED, and
+ * set_pretimeout_listener does not block on lifecycle_lock during slow start().
+ */
+static int test_w3_wdt_reset_cancel_and_listener_concurrency(void)
+{
+  os_wdt_pretimeout_listener other_l = { dummy_pretimeout_cb };
+  os_wdt_config cfg = { 500000u, 0u, 5000u };
+
+  /* Part A: Pass 1b family_reset -> OS_UNAVAILABLE (consistent attach/detach),
+   * fast op == OS_NOT_FOUND, NULL listener drain waits -> OS_UNAVAILABLE.
+   */
+  {
+    os_device_desc desc;
+    os_wdt_dev storage;
+    os_wdt_family_config_t fcfg;
+    mock_wdt_hw hw;
+    os_wdt h = OS_WDT_INVALID;
+    w3_wdt_bar_cb bar;
+    w3_wdt_worker_ctx w_isr;
+    w3_wdt_worker_ctx w_rst;
+    w3_wdt_worker_ctx w_det;
+    os_result res;
+#ifdef _WIN32
+    HANDLE t_isr = NULL;
+    HANDLE t_rst = NULL;
+    HANDLE t_det = NULL;
+#else
+    pthread_t t_isr;
+    pthread_t t_rst;
+    pthread_t t_det;
+#endif
+
+    os_wdt_family_reset();
+    init_mock_dev(&desc, &storage, &fcfg, &hw, "wdt_p1b",
+                  OS_WDT_CAP_STOPPABLE | OS_WDT_CAP_PRETIMEOUT_IRQ,
+                  &g_stoppable_ops);
+    TEST_CHECK(os_wdt_register_device(&desc, &hw.base).code == OS_OK);
+    TEST_CHECK(os_wdt_open_device(&desc, &h).code == OS_OK);
+
+    memset(&bar, 0, sizeof(bar));
+    bar.base.on_pretimeout = w3_wdt_blocking_cb;
+    bar.backend = &hw.base;
+    TEST_CHECK(nxsem_init(&bar.entered, 0, 0) == 0);
+    TEST_CHECK(nxsem_init(&bar.release, 0, 0) == 0);
+
+    TEST_CHECK(os_wdt_set_pretimeout_listener(h, &bar.base).code == OS_OK);
+    TEST_CHECK(os_wdt_start(h, &cfg).code == OS_OK);
+
+    memset(&w_isr, 0, sizeof(w_isr));
+    w_isr.kind = 0;
+    w_isr.backend = &hw.base;
+    TEST_CHECK(w3_wdt_spawn(&t_isr, &w_isr) == 0);
+    TEST_CHECK(nxsem_wait_uninterruptible(&bar.entered) == 0);
+
+    memset(&w_rst, 0, sizeof(w_rst));
+    w_rst.kind = 1;
+    w_rst.bar = &bar;
+    TEST_CHECK(w3_wdt_spawn(&t_rst, &w_rst) == 0);
+    TEST_CHECK(w3_wdt_wait_feed_rejected(h, 1000u));
+
+    /* Pass 1a done, Pass 1b blocked on bar.release with g_wdt_reg.head live */
+    res = os_wdt_set_pretimeout_listener(h, &other_l);
+    TEST_CHECK(res.code == OS_UNAVAILABLE && res.domain == OS_DOMAIN_WDT);
+
+    res = os_wdt_feed(h);
+    TEST_CHECK(res.code == OS_NOT_FOUND && res.domain == OS_DOMAIN_WDT);
+
+    memset(&w_det, 0, sizeof(w_det));
+    w_det.kind = 2;
+    w_det.h = h;
+    w_det.listener = NULL;
+    w_det.bar = &bar;
+    w_det.inject_count = 2u;
+    TEST_CHECK(w3_wdt_spawn(&t_det, &w_det) == 0);
+    TEST_CHECK(w3_wdt_wait_flag(&w_det.started, 1000u));
+    os_typed_sleep_us(8000u);
+    TEST_CHECK(!atomic_load(&w_det.done));
+    TEST_CHECK(!atomic_load(&w_rst.done));
+
+    (void)nxsem_post(&bar.release);
+    TEST_CHECK(w3_wdt_join(&t_isr) == 0);
+    TEST_CHECK(w3_wdt_join(&t_det) == 0);
+    TEST_CHECK(w3_wdt_join(&t_rst) == 0);
+
+    TEST_CHECK(w_det.res.code == OS_UNAVAILABLE &&
+               w_det.res.domain == OS_DOMAIN_WDT);
+    TEST_CHECK(w_det.worker_hits > 0u);
+    TEST_CHECK(!atomic_load(&w_det.done_before_cb_exit));
+    TEST_CHECK(!atomic_load(&w_rst.done_before_cb_exit));
+    (void)nxsem_destroy(&bar.entered);
+    (void)nxsem_destroy(&bar.release);
+  }
+
+  /* Part B: Mid-drain set_pretimeout_listener returns OS_UNAVAILABLE on reset
+   * and OS_CANCELLED on close (consistent error contract).
+   */
+  {
+    int mode;
+
+    for (mode = 0; mode < 2; mode++)
+      {
+        bool do_reset = (mode == 0);
+        os_device_desc desc;
+        os_wdt_dev storage;
+        os_wdt_family_config_t fcfg;
+        mock_wdt_hw hw;
+        os_wdt h = OS_WDT_INVALID;
+        w3_wdt_bar_cb bar;
+        w3_wdt_worker_ctx w_isr;
+        w3_wdt_worker_ctx w_upd;
+        w3_wdt_worker_ctx w_td;
+#ifdef _WIN32
+        HANDLE t_isr = NULL;
+        HANDLE t_upd = NULL;
+        HANDLE t_td = NULL;
+#else
+        pthread_t t_isr;
+        pthread_t t_upd;
+        pthread_t t_td;
+#endif
+
+        os_wdt_family_reset();
+        init_mock_dev(&desc, &storage, &fcfg, &hw, "wdt_drain",
+                      OS_WDT_CAP_PRETIMEOUT_IRQ, &g_nonstoppable_ops);
+        TEST_CHECK(os_wdt_register_device(&desc, &hw.base).code == OS_OK);
+        TEST_CHECK(os_wdt_open_device(&desc, &h).code == OS_OK);
+
+        memset(&bar, 0, sizeof(bar));
+        bar.base.on_pretimeout = w3_wdt_blocking_cb;
+        bar.backend = &hw.base;
+        TEST_CHECK(nxsem_init(&bar.entered, 0, 0) == 0);
+        TEST_CHECK(nxsem_init(&bar.release, 0, 0) == 0);
+
+        TEST_CHECK(os_wdt_set_pretimeout_listener(h, &bar.base).code == OS_OK);
+        TEST_CHECK(os_wdt_start(h, &cfg).code == OS_OK);
+
+        memset(&w_isr, 0, sizeof(w_isr));
+        w_isr.kind = 0;
+        w_isr.backend = &hw.base;
+        TEST_CHECK(w3_wdt_spawn(&t_isr, &w_isr) == 0);
+        TEST_CHECK(nxsem_wait_uninterruptible(&bar.entered) == 0);
+
+        /* Start updater BEFORE teardown so it enters drain_locked */
+        memset(&w_upd, 0, sizeof(w_upd));
+        w_upd.kind = 2;
+        w_upd.h = h;
+        w_upd.listener = &other_l;
+        w_upd.bar = &bar;
+        w_upd.inject_count = 2u;
+        TEST_CHECK(w3_wdt_spawn(&t_upd, &w_upd) == 0);
+        TEST_CHECK(w3_wdt_wait_flag(&w_upd.started, 1000u));
+        os_typed_sleep_us(20000u);
+        TEST_CHECK(!atomic_load(&w_upd.done));
+
+        memset(&w_td, 0, sizeof(w_td));
+        w_td.kind = do_reset ? 1 : 3;
+        w_td.h = h;
+        w_td.deadline = OS_DEADLINE_MS(2000);
+        w_td.bar = &bar;
+        TEST_CHECK(w3_wdt_spawn(&t_td, &w_td) == 0);
+        TEST_CHECK(w3_wdt_wait_feed_rejected(h, 1000u));
+
+        (void)nxsem_post(&bar.release);
+        TEST_CHECK(w3_wdt_join(&t_isr) == 0);
+        TEST_CHECK(w3_wdt_join(&t_upd) == 0);
+        TEST_CHECK(w3_wdt_join(&t_td) == 0);
+
+        TEST_CHECK(w_upd.worker_hits >= 2u);
+        TEST_CHECK(w_upd.res.domain == OS_DOMAIN_WDT);
+        TEST_CHECK(w_upd.res.code ==
+                   (do_reset ? OS_UNAVAILABLE : OS_CANCELLED));
+        if (!do_reset)
+          {
+            TEST_CHECK(w_td.res.code == OS_OK);
+          }
+
+        (void)nxsem_destroy(&bar.entered);
+        (void)nxsem_destroy(&bar.release);
+        os_wdt_family_reset();
+      }
+  }
+
+  /* Part C: set_pretimeout_listener is NOT blocked by slow start() holding
+   * lifecycle_lock.
+   */
+  {
+    os_device_desc desc;
+    os_wdt_dev storage;
+    os_wdt_family_config_t fcfg;
+    w3_wdt_slow_hw shw;
+    os_wdt h = OS_WDT_INVALID;
+    w3_wdt_worker_ctx w_st;
+#ifdef _WIN32
+    HANDLE t_st = NULL;
+#else
+    pthread_t t_st;
+#endif
+
+    os_wdt_family_reset();
+    memset(&desc, 0, sizeof(desc));
+    memset(&storage, 0, sizeof(storage));
+    memset(&fcfg, 0, sizeof(fcfg));
+    memset(&shw, 0, sizeof(shw));
+    shw.base.ops = &g_w3_slow_stoppable_ops;
+    shw.base.info.min_timeout_us = 100u;
+    shw.base.info.max_timeout_us = 10000000u;
+    shw.base.info.clock_hz = 32000u;
+    shw.base.info.caps = OS_WDT_CAP_STOPPABLE | OS_WDT_CAP_PRETIMEOUT_IRQ;
+    atomic_store(&shw.block_start, true);
+    TEST_CHECK(nxsem_init(&shw.start_entered, 0, 0) == 0);
+    TEST_CHECK(nxsem_init(&shw.start_release, 0, 0) == 0);
+
+    desc.name = "wdt_slow";
+    desc.compatible = "mock,wdt";
+    desc.family = OS_FAMILY_WDT;
+    desc.init_level = OS_INIT_LEVEL_BUS;
+    desc.state = OS_DEVICE_STATE_READY;
+    desc.family_config = (uint8_t *)&fcfg;
+    desc.runtime = (uint8_t *)&storage;
+
+    TEST_CHECK(os_wdt_register_device(&desc, &shw.base).code == OS_OK);
+    TEST_CHECK(os_wdt_open_device(&desc, &h).code == OS_OK);
+
+    memset(&w_st, 0, sizeof(w_st));
+    w_st.kind = 4;
+    w_st.h = h;
+    w_st.cfg = cfg;
+    TEST_CHECK(w3_wdt_spawn(&t_st, &w_st) == 0);
+    TEST_CHECK(nxsem_wait_uninterruptible(&shw.start_entered) == 0);
+
+    /* Must succeed immediately while start() is parked holding lifecycle_lock */
+    TEST_CHECK(os_wdt_set_pretimeout_listener(h, &other_l).code == OS_OK);
+    TEST_CHECK(os_wdt_set_pretimeout_listener(h, NULL).code == OS_OK);
+    TEST_CHECK(!atomic_load(&w_st.done));
+
+    (void)nxsem_post(&shw.start_release);
+    TEST_CHECK(w3_wdt_join(&t_st) == 0);
+    TEST_CHECK(w_st.res.code == OS_OK);
+    TEST_CHECK(os_wdt_stop(h).code == OS_OK);
+    TEST_CHECK(os_wdt_close(h, OS_DEADLINE_MS(500)).code == OS_OK);
+    (void)nxsem_destroy(&shw.start_entered);
+    (void)nxsem_destroy(&shw.start_release);
+    os_wdt_family_reset();
+  }
+
+  return 0;
+}
+
+/* [T-W3-WDT-2] on_pretimeout does not increment pretimeout_count while
+ * resetting ([W3-WDT-P3-3]); wdt_can_close_locked rejects armed stoppable
+ * close (incl. concurrent start race & TLS -ECANCELED) while armed
+ * non-stoppable safely detaches and rejects busy re-registration.
+ */
+static int test_w3_wdt_pretimeout_reset_gate_and_close_guard(void)
+{
+  os_wdt_config cfg = { 500000u, 0u, 5000u };
+
+  /* Part A: pretimeout_count stays frozen once resetting is latched */
+  {
+    os_device_desc desc;
+    os_wdt_dev storage;
+    os_wdt_family_config_t fcfg;
+    mock_wdt_hw hw;
+    os_wdt h = OS_WDT_INVALID;
+    w3_wdt_bar_cb bar;
+    w3_wdt_worker_ctx w_isr;
+    w3_wdt_worker_ctx w_rst;
+    uint32_t k;
+#ifdef _WIN32
+    HANDLE t_isr = NULL;
+    HANDLE t_rst = NULL;
+#else
+    pthread_t t_isr;
+    pthread_t t_rst;
+#endif
+
+    os_wdt_family_reset();
+    init_mock_dev(&desc, &storage, &fcfg, &hw, "wdt_gate",
+                  OS_WDT_CAP_STOPPABLE | OS_WDT_CAP_PRETIMEOUT_IRQ,
+                  &g_stoppable_ops);
+    TEST_CHECK(os_wdt_register_device(&desc, &hw.base).code == OS_OK);
+    TEST_CHECK(os_wdt_open_device(&desc, &h).code == OS_OK);
+
+    memset(&bar, 0, sizeof(bar));
+    bar.base.on_pretimeout = w3_wdt_blocking_cb;
+    bar.backend = &hw.base;
+    TEST_CHECK(nxsem_init(&bar.entered, 0, 0) == 0);
+    TEST_CHECK(nxsem_init(&bar.release, 0, 0) == 0);
+
+    TEST_CHECK(os_wdt_set_pretimeout_listener(h, &bar.base).code == OS_OK);
+    TEST_CHECK(os_wdt_start(h, &cfg).code == OS_OK);
+
+    memset(&w_isr, 0, sizeof(w_isr));
+    w_isr.kind = 0;
+    w_isr.backend = &hw.base;
+    TEST_CHECK(w3_wdt_spawn(&t_isr, &w_isr) == 0);
+    TEST_CHECK(nxsem_wait_uninterruptible(&bar.entered) == 0);
+
+    memset(&w_rst, 0, sizeof(w_rst));
+    w_rst.kind = 1;
+    TEST_CHECK(w3_wdt_spawn(&t_rst, &w_rst) == 0);
+    TEST_CHECK(w3_wdt_wait_feed_rejected(h, 1000u));
+
+    /* Fire 5 pretimeout ISRs while force_reset is set (Pass 1b parked) */
+    for (k = 0u; k < 5u; k++)
+      {
+        os_wdt_backend_on_pretimeout(&hw.base);
+      }
+    TEST_CHECK(storage.pretimeout_count == 1u);
+    TEST_CHECK(atomic_load(&bar.calls) == 1u);
+
+    (void)nxsem_post(&bar.release);
+    TEST_CHECK(w3_wdt_join(&t_isr) == 0);
+    TEST_CHECK(w3_wdt_join(&t_rst) == 0);
+    TEST_CHECK(!storage.initialized && storage.pretimeout_count == 0u);
+    (void)nxsem_destroy(&bar.entered);
+    (void)nxsem_destroy(&bar.release);
+  }
+
+  /* Part B: wdt_can_close_locked guard (direct + concurrent start race + TLS
+   * -ECANCELED), non-stoppable safe detach, and busy re-registration.
+   */
+  {
+    os_device_desc desc;
+    os_wdt_dev storage;
+    os_wdt_family_config_t fcfg;
+    w3_wdt_slow_hw shw;
+    mock_wdt_hw nshw;
+    os_wdt h = OS_WDT_INVALID;
+    os_wdt_info info;
+    os_wdt_state st;
+    os_result res;
+    w3_wdt_worker_ctx w_st;
+    w3_wdt_worker_ctx w_cl1;
+    w3_wdt_worker_ctx w_cl2;
+#ifdef _WIN32
+    HANDLE t_st = NULL;
+    HANDLE t_cl1 = NULL;
+    HANDLE t_cl2 = NULL;
+#else
+    pthread_t t_st;
+    pthread_t t_cl1;
+    pthread_t t_cl2;
+#endif
+
+    os_wdt_family_reset();
+    memset(&desc, 0, sizeof(desc));
+    memset(&storage, 0, sizeof(storage));
+    memset(&fcfg, 0, sizeof(fcfg));
+    memset(&shw, 0, sizeof(shw));
+    shw.base.ops = &g_w3_slow_stoppable_ops;
+    shw.base.info.min_timeout_us = 100u;
+    shw.base.info.max_timeout_us = 10000000u;
+    shw.base.info.clock_hz = 32000u;
+    shw.base.info.caps = OS_WDT_CAP_STOPPABLE | OS_WDT_CAP_PRETIMEOUT_IRQ;
+    atomic_store(&shw.block_start, true);
+    TEST_CHECK(nxsem_init(&shw.start_entered, 0, 0) == 0);
+    TEST_CHECK(nxsem_init(&shw.start_release, 0, 0) == 0);
+
+    desc.name = "wdt_guard";
+    desc.compatible = "mock,wdt";
+    desc.family = OS_FAMILY_WDT;
+    desc.init_level = OS_INIT_LEVEL_BUS;
+    desc.state = OS_DEVICE_STATE_READY;
+    desc.family_config = (uint8_t *)&fcfg;
+    desc.runtime = (uint8_t *)&storage;
+
+    TEST_CHECK(os_wdt_register_device(&desc, &shw.base).code == OS_OK);
+    TEST_CHECK(os_wdt_open_device(&desc, &h).code == OS_OK);
+
+    /* Re-register while open must return OS_BUSY */
+    TEST_CHECK(os_wdt_register_device(&desc, &shw.base).code == OS_BUSY);
+
+    /* Start blocking arming call; first closer injects TLS -ECANCELED */
+    memset(&w_st, 0, sizeof(w_st));
+    w_st.kind = 4;
+    w_st.h = h;
+    w_st.cfg = cfg;
+    TEST_CHECK(w3_wdt_spawn(&t_st, &w_st) == 0);
+    TEST_CHECK(nxsem_wait_uninterruptible(&shw.start_entered) == 0);
+
+    memset(&w_cl1, 0, sizeof(w_cl1));
+    w_cl1.kind = 3;
+    w_cl1.h = h;
+    w_cl1.deadline = OS_DEADLINE_MS(500);
+    w_cl1.inject_count = 1u;
+    TEST_CHECK(w3_wdt_spawn(&t_cl1, &w_cl1) == 0);
+    TEST_CHECK(w3_wdt_join(&t_cl1) == 0);
+    TEST_CHECK(w_cl1.worker_hits > 0u);
+    TEST_CHECK(w_cl1.res.code != OS_OK);
+
+    /* Second closer waits for start(), then hits post-quiesce wdt_can_close_locked */
+    memset(&w_cl2, 0, sizeof(w_cl2));
+    w_cl2.kind = 3;
+    w_cl2.h = h;
+    w_cl2.deadline = OS_DEADLINE_MS(1000);
+    TEST_CHECK(w3_wdt_spawn(&t_cl2, &w_cl2) == 0);
+    TEST_CHECK(w3_wdt_wait_flag(&w_cl2.started, 1000u));
+    os_typed_sleep_us(5000u);
+
+    (void)nxsem_post(&shw.start_release);
+    TEST_CHECK(w3_wdt_join(&t_st) == 0);
+    TEST_CHECK(w3_wdt_join(&t_cl2) == 0);
+    TEST_CHECK(w_st.res.code == OS_OK);
+    TEST_CHECK(w_cl2.res.code == OS_BUSY &&
+               os_wdt_result_detail(w_cl2.res) == OS_WDT_ERR_ALREADY_RUNNING);
+
+    /* Direct close on armed stoppable also rejected without disturbing feed() */
+    res = os_wdt_close(h, OS_DEADLINE_IMMEDIATE);
+    TEST_CHECK(res.code == OS_BUSY &&
+               os_wdt_result_detail(res) == OS_WDT_ERR_ALREADY_RUNNING);
+    TEST_CHECK(os_wdt_feed(h).code == OS_OK);
+
+    TEST_CHECK(os_wdt_stop(h).code == OS_OK);
+    TEST_CHECK(os_wdt_close(h, OS_DEADLINE_MS(500)).code == OS_OK);
+
+    /* Idle disarmed re-registration succeeds and updates info */
+    shw.base.info.clock_hz = 64000u;
+    TEST_CHECK(os_wdt_register_device(&desc, &shw.base).code == OS_OK);
+    TEST_CHECK(os_wdt_open_device(&desc, &h).code == OS_OK);
+    TEST_CHECK(os_wdt_get_info(h, &info).code == OS_OK &&
+               info.clock_hz == 64000u);
+    TEST_CHECK(os_wdt_close(h, OS_DEADLINE_MS(500)).code == OS_OK);
+    (void)nxsem_destroy(&shw.start_entered);
+    (void)nxsem_destroy(&shw.start_release);
+    os_wdt_family_reset();
+
+    /* Non-stoppable armed WDT: close safely detaches, re-register stays OS_BUSY,
+     * and ClosedArmed (non-resetting) pretimeout STILL increments telemetry.
+     */
+    init_mock_dev(&desc, &storage, &fcfg, &nshw, "wdt_ns_guard",
+                  OS_WDT_CAP_PRETIMEOUT_IRQ, &g_nonstoppable_ops);
+    TEST_CHECK(os_wdt_register_device(&desc, &nshw.base).code == OS_OK);
+    TEST_CHECK(os_wdt_open_device(&desc, &h).code == OS_OK);
+    TEST_CHECK(os_wdt_start(h, &cfg).code == OS_OK);
+    TEST_CHECK(os_wdt_close(h, OS_DEADLINE_MS(500)).code == OS_OK);
+    TEST_CHECK(nshw.session_close_calls == 0u);
+    TEST_CHECK(os_wdt_register_device(&desc, &nshw.base).code == OS_BUSY);
+
+    os_wdt_backend_on_pretimeout(&nshw.base);
+    TEST_CHECK(os_wdt_open_device(&desc, &h).code == OS_OK);
+    TEST_CHECK(os_wdt_get_state(h, &st).code == OS_OK &&
+               st.running && st.pretimeout_count == 1u);
+    os_wdt_family_reset();
+  }
+
+  return 0;
+}
+
 int main(void)
 {
   if (test_register_fail_closed() != 0 ||
@@ -922,7 +1596,9 @@ int main(void)
       test_caps_args_and_listener_rules() != 0 ||
       test_lifecycle_detach_reconfig_and_telemetry() != 0 ||
       test_close_timeout_rollback_and_drain() != 0 ||
-      test_stm32h7_solvers() != 0)
+      test_stm32h7_solvers() != 0 ||
+      test_w3_wdt_reset_cancel_and_listener_concurrency() != 0 ||
+      test_w3_wdt_pretimeout_reset_gate_and_close_guard() != 0)
     {
       return 1;
     }

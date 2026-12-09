@@ -18,23 +18,19 @@ extern "C" {
 
 struct os_wdt_dev
 {
-  const os_device_desc       *dev;
   os_wdt_backend             *hw;
   os_wdt_pretimeout_listener *listener;
   uint64_t                    last_feed_us;
   uint64_t                    feed_count;
   os_wdt_info                 info;
-  os_wdt_family_config_t      config;
   uint32_t                    actual_timeout_us;
   uint32_t                    actual_window_min_us;
   uint32_t                    actual_pretimeout_us;
   uint32_t                    pretimeout_count;
-  bool                        initialized;
-  bool                        registered;
   bool                        running;
   bool                        hw_powered;
   bool                        reconfiguring;
-  bool                        resetting;
+  bool                        initialized;
   _Alignas(uint64_t) uint64_t sync_storage[OS_WDT_SYNC_STORAGE_WORDS];
 };
 

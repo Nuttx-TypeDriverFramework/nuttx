@@ -10,6 +10,7 @@
 
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 #include <drivers/typed/core/internal.h>
+#include <host_fault_inject.h>
 #include <nuttx/semaphore.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/typed/backend/input.h>
@@ -18,6 +19,8 @@
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/types.h>
 
+#include <errno.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -1543,6 +1546,413 @@ static int test_open_args_close_wakes_reader_and_xform_notify(void)
   return 0;
 }
 
+/* =========================================================================
+ * Test 11 [T-W5-INP-1]: Single-quiesce reset storm, open rollback, D4 +
+ *                       whole-frame drop, and worker TLS fault injection
+ * =========================================================================
+ */
+
+typedef struct w5_input_fault_arg
+{
+  os_input  handle;
+  int       kind; /* 0=read ENOMEM, 1=read ECANCELED */
+  uint32_t  out_count;
+  uint32_t  worker_hits;
+  os_result res;
+} w5_input_fault_arg;
+
+static test_thread_ret_t TEST_THREAD_CALL w5_input_fault_worker(void *arg)
+{
+  w5_input_fault_arg *fa = (w5_input_fault_arg *)arg;
+  os_input_event ev;
+
+  host_fault_inject_reset();
+  if (fa->kind == 0)
+    {
+      host_fault_inject_sem_init_err(-ENOMEM, 1u);
+      fa->res = os_input_read(fa->handle, &ev, 1u, &fa->out_count,
+                              OS_DEADLINE_MS(200));
+      fa->worker_hits = host_fault_inject_sem_init_hits();
+    }
+  else
+    {
+      host_fault_inject_sem_wait_err(-ECANCELED, 1u);
+      fa->res = os_input_read(fa->handle, &ev, 1u, &fa->out_count,
+                              OS_DEADLINE_MS(200));
+      fa->worker_hits = host_fault_inject_sem_wait_hits();
+    }
+  host_fault_inject_reset();
+  return TEST_THREAD_RET_ZERO;
+}
+
+typedef struct w5_input_storm_arg
+{
+  os_input_dev *dev;
+  atomic_uint   handle_raw;
+  atomic_bool   stop;
+  atomic_uint   frames_sent;
+} w5_input_storm_arg;
+
+static test_thread_ret_t TEST_THREAD_CALL w5_input_storm_worker(void *arg)
+{
+  w5_input_storm_arg *sa = (w5_input_storm_arg *)arg;
+  uint32_t seq = 0u;
+
+  while (!atomic_load(&sa->stop))
+    {
+      os_input_raw_touch_frame rf;
+      os_input h;
+
+      memset(&rf, 0, sizeof(rf));
+      rf.ts_us = 1000u + (uint64_t)seq;
+      rf.count = (uint8_t)((seq & 1u) ? 2u : 1u);
+      rf.points[0] = (os_input_raw_touch_point){
+        (uint16_t)(10u + (seq % 80u)), 20u, 0u, 80u, 4u, 0u
+      };
+      rf.points[1] = (os_input_raw_touch_point){
+        50u, (uint16_t)(30u + (seq % 40u)), 1u, 90u, 5u, 0u
+      };
+      os_input_backend_submit_touch_frame(sa->dev, &rf);
+      h.v = atomic_load(&sa->handle_raw);
+      if ((seq & 7u) == 0u && h.v != 0u)
+        {
+          (void)os_input_abort(h);
+        }
+      seq++;
+      atomic_fetch_add(&sa->frames_sent, 1u);
+    }
+  return TEST_THREAD_RET_ZERO;
+}
+
+static int test_w5_input_reset_single_quiesce_open_rollback_and_tls_fault(void)
+{
+  static test_touch_fixture f;
+  os_input h = OS_INPUT_INVALID;
+  os_input_raw_touch_frame rf;
+  os_input_event evs[8];
+  os_input_state st;
+  uint32_t cnt = 0u;
+  uint32_t iter;
+
+  os_input_family_reset();
+
+  /* 1. Single-path open rollback on start() failure -> retry succeeds */
+  fixture_init_touch(&f, 4u, 100u, 200u, 2u,
+                     (uint8_t)(OS_INPUT_XFORM_SWAP_XY | OS_INPUT_XFORM_INVERT_X),
+                     OS_INPUT_CAP_TOUCH | OS_INPUT_CAP_MULTI_TOUCH,
+                     &g_ops_minimal);
+  TEST_CHECK(os_input_register_device(&f.desc, &f.hw.base).code == OS_OK);
+
+  f.hw.start_ret = os_typed_res(OS_IO_ERROR, OS_DOMAIN_INPUT, 0u, 0u);
+  TEST_CHECK(os_input_open_device(&f.desc, &h).code == OS_IO_ERROR);
+  TEST_CHECK(h.v == 0u);
+  TEST_CHECK(f.hw.stop_calls == 0u);
+
+  f.hw.start_ret = OS_RESULT_OK;
+  TEST_CHECK(os_input_open_device(&f.desc, &h).code == OS_OK);
+  TEST_CHECK(h.v != 0u);
+
+  /* 2. D4 (SWAP_XY | INVERT_X on 100x200 -> 200x100) + whole-frame atomic drop
+   *    Ring capacity = 4 events:
+   *    - Frame 1: 2 contacts (2 events, ring_count=2)
+   *    - Frame 2: 2 contacts (2 events, ring_count=4)
+   *    - Frame 3: slot 0 lifts + slot 1 moves (2 events) -> drops ALL 2 events
+   *      of Frame 1 atomically, retaining Frame 2 + Frame 3 with OVERFLOW latch.
+   */
+  memset(&rf, 0, sizeof(rf));
+  rf.ts_us = 100u;
+  rf.count = 2u;
+  rf.points[0] = (os_input_raw_touch_point){ 10u, 20u, 0u, 50u, 2u, 0u };
+  rf.points[1] = (os_input_raw_touch_point){ 30u, 40u, 1u, 60u, 3u, 0u };
+  os_input_backend_submit_touch_frame(&f.dev_storage, &rf);
+
+  rf.ts_us = 200u;
+  rf.points[0] = (os_input_raw_touch_point){ 15u, 25u, 0u, 55u, 2u, 0u };
+  rf.points[1] = (os_input_raw_touch_point){ 35u, 45u, 1u, 65u, 3u, 0u };
+  os_input_backend_submit_touch_frame(&f.dev_storage, &rf);
+
+  rf.ts_us = 300u;
+  rf.count = 1u;
+  rf.points[0] = (os_input_raw_touch_point){ 40u, 50u, 1u, 70u, 4u, 0u };
+  os_input_backend_submit_touch_frame(&f.dev_storage, &rf);
+
+  TEST_CHECK(os_input_read(h, evs, 8u, &cnt, OS_DEADLINE_IMMEDIATE).code ==
+             OS_OK);
+  TEST_CHECK(cnt == 4u);
+  TEST_CHECK((evs[0].flags & OS_INPUT_EV_FLAG_OVERFLOW) != 0u);
+  /* Surviving Frame 2: raw(15,25) -> swap(25,15) -> invert_x on w=200: (174,15) */
+  TEST_CHECK(evs[0].frame_seq == 2u && evs[0].code == 0u &&
+             evs[0].x == 174 && evs[0].y == 15);
+  TEST_CHECK(evs[1].frame_seq == 2u && evs[1].code == 1u &&
+             (evs[1].flags & OS_INPUT_EV_FLAG_FRAME_END) != 0u);
+  /* Frame 3: slot 0 UP, slot 1 MOVE (raw 40,50 -> (149,40)) */
+  TEST_CHECK(evs[2].frame_seq == 3u && evs[2].code == 0u &&
+             evs[2].action == OS_INPUT_ACTION_UP);
+  TEST_CHECK(evs[3].frame_seq == 3u && evs[3].code == 1u &&
+             evs[3].action == OS_INPUT_ACTION_MOVE &&
+             evs[3].x == 149 && evs[3].y == 40 &&
+             (evs[3].flags & OS_INPUT_EV_FLAG_FRAME_END) != 0u);
+
+  TEST_CHECK(os_input_get_state(h, &st).code == OS_OK);
+  TEST_CHECK(st.overflow_count == 2u);
+  TEST_CHECK(st.logical_width == 200u && st.logical_height == 100u);
+
+  /* 3. Worker-thread TLS -ENOMEM and -ECANCELED fault injection (hits > 0) */
+  {
+    int kind;
+    for (kind = 0; kind < 2; kind++)
+      {
+        w5_input_fault_arg fa;
+        test_thread_t th;
+
+        memset(&fa, 0, sizeof(fa));
+        fa.handle = h;
+        fa.kind = kind;
+        TEST_CHECK(test_thread_start(&th, w5_input_fault_worker, &fa));
+        TEST_CHECK(test_thread_join(th));
+        TEST_CHECK(fa.worker_hits > 0u);
+        TEST_CHECK(fa.out_count == 0u);
+        TEST_CHECK(fa.res.code == (kind == 0 ? OS_NO_MEMORY : OS_IO_ERROR));
+      }
+
+    /* reader_busy MUST be released cleanly after injected failures */
+    TEST_CHECK(os_input_read(h, evs, 1u, &cnt, OS_DEADLINE_IMMEDIATE).code ==
+               OS_TIMEOUT);
+  }
+
+  TEST_CHECK(os_input_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+  os_input_family_reset();
+  fixture_destroy(&f);
+
+  /* 4. Single-quiesce family_reset storm vs concurrent submit_touch_frame + abort */
+  {
+    w5_input_storm_arg sa;
+    test_thread_t th;
+
+    fixture_init_touch(&f, 8u, 100u, 100u, 2u,
+                       OS_INPUT_XFORM_SWAP_XY,
+                       OS_INPUT_CAP_TOUCH | OS_INPUT_CAP_MULTI_TOUCH,
+                       &g_ops_minimal);
+    memset(&sa, 0, sizeof(sa));
+    sa.dev = &f.dev_storage;
+    atomic_store(&sa.handle_raw, 0u);
+    atomic_store(&sa.stop, false);
+    TEST_CHECK(test_thread_start(&th, w5_input_storm_worker, &sa));
+
+    for (iter = 0u; iter < 24u; iter++)
+      {
+        os_input sh = OS_INPUT_INVALID;
+        uint32_t before_frames;
+
+        /* Worker runs continuously across register/re-register without pausing,
+         * proving session.lock & lock_inited magic survive concurrent submits.
+         */
+        TEST_CHECK(os_input_register_device(&f.desc, &f.hw.base).code == OS_OK);
+        before_frames = atomic_load(&sa.frames_sent);
+        while (atomic_load(&sa.frames_sent) == before_frames)
+          {
+            test_sleep_ms(0u);
+          }
+
+        TEST_CHECK(os_input_open_device(&f.desc, &sh).code == OS_OK);
+        atomic_store(&sa.handle_raw, sh.v);
+        if ((iter & 3u) == 0u)
+          {
+            test_sleep_ms(1u);
+          }
+        atomic_store(&sa.handle_raw, 0u);
+        os_input_family_reset();
+
+        before_frames = atomic_load(&sa.frames_sent);
+        while (atomic_load(&sa.frames_sent) == before_frames)
+          {
+            test_sleep_ms(0u);
+          }
+      }
+
+    atomic_store(&sa.stop, true);
+    TEST_CHECK(test_thread_join(th));
+    TEST_CHECK(atomic_load(&sa.frames_sent) > 0u);
+    TEST_CHECK(!f.dev_storage.initialized);
+    fixture_destroy(&f);
+  }
+
+  return 0;
+}
+
+/* =========================================================================
+ * Test 12: [INP-P1-1 / INP-P2-1..3] Zero-Mask Listener Detach UAF &
+ *          Atomic Register Races / Backend Reuse / ISR Guard
+ * =========================================================================
+ */
+
+static atomic_uint g_gate_b_listener_hits;
+
+static void gate_b_heap_listener_cb(os_input_listener *self, uint32_t events)
+{
+  (void)self;
+  (void)events;
+  atomic_fetch_add(&g_gate_b_listener_hits, 1u);
+}
+
+typedef struct gate_b_reg_race_arg
+{
+  const os_device_desc *desc;
+  os_input_backend     *backend;
+  atomic_uint          *ready;
+  atomic_bool          *go;
+  os_result             res;
+} gate_b_reg_race_arg;
+
+static test_thread_ret_t TEST_THREAD_CALL gate_b_reg_race_worker(void *arg)
+{
+  gate_b_reg_race_arg *a = (gate_b_reg_race_arg *)arg;
+
+  atomic_fetch_add(a->ready, 1u);
+  while (!atomic_load(a->go))
+    {
+      test_sleep_ms(0u);
+    }
+
+  a->res = os_input_register_device(a->desc, a->backend);
+  return TEST_THREAD_RET_ZERO;
+}
+
+static int test_gate_b_listener_zero_mask_uaf_and_register_races(void)
+{
+  static test_touch_fixture f1;
+  static test_touch_fixture f2;
+  os_input h = OS_INPUT_INVALID;
+  os_input_listener *heap_l;
+  os_input_raw_touch_frame rf;
+  uint32_t round;
+
+  os_input_family_reset();
+  fixture_init_touch(&f1, 8u, 200u, 100u, 2u, OS_INPUT_XFORM_NONE,
+                     OS_INPUT_CAP_TOUCH | OS_INPUT_CAP_MULTI_TOUCH,
+                     &g_ops_minimal);
+  fixture_init_touch(&f2, 8u, 200u, 100u, 2u, OS_INPUT_XFORM_NONE,
+                     OS_INPUT_CAP_TOUCH | OS_INPUT_CAP_MULTI_TOUCH,
+                     &g_ops_minimal);
+
+  /* [INP-P2-3] ISR register rejected with OS_INVALID_CONTEXT */
+  g_host_in_isr = true;
+  TEST_CHECK(os_input_register_device(&f1.desc, &f1.hw.base).code ==
+             OS_INVALID_CONTEXT);
+  g_host_in_isr = false;
+  TEST_CHECK(!f1.dev_storage.initialized && f1.hw.base.owner == NULL);
+
+  /* [INP-P2-2] Same backend cannot bind to a second os_input_dev (OS_BUSY) */
+  TEST_CHECK(os_input_register_device(&f1.desc, &f1.hw.base).code == OS_OK);
+  TEST_CHECK(f1.hw.base.owner == &f1.dev_storage);
+  TEST_CHECK(os_input_register_device(&f2.desc, &f1.hw.base).code == OS_BUSY);
+  TEST_CHECK(f1.hw.base.owner == &f1.dev_storage && !f2.dev_storage.initialized);
+
+  /* [INP-P1-1] Non-NULL listener + OS_INPUT_EV_NONE detaches pointer before free */
+  TEST_CHECK(os_input_open_device(&f1.desc, &h).code == OS_OK);
+  atomic_store(&g_gate_b_listener_hits, 0u);
+  heap_l = (os_input_listener *)calloc(1u, sizeof(*heap_l));
+  TEST_CHECK(heap_l != NULL);
+  heap_l->on_event = gate_b_heap_listener_cb;
+  TEST_CHECK(os_input_set_listener(h, heap_l, OS_INPUT_EV_ALL).code == OS_OK);
+  TEST_CHECK(os_input_set_listener(h, heap_l, OS_INPUT_EV_NONE).code == OS_OK);
+  memset(heap_l, 0xA5, sizeof(*heap_l));
+  free(heap_l);
+
+  memset(&rf, 0, sizeof(rf));
+  rf.ts_us = 12345u;
+  rf.count = 1u;
+  rf.points[0] = (os_input_raw_touch_point){ 10u, 20u, 0u, 50u, 3u, 0u };
+  os_input_backend_submit_touch_frame(&f1.dev_storage, &rf);
+  os_input_backend_report_error(&f1.dev_storage, OS_INPUT_ERR_EV_TRANSIENT);
+  g_host_in_isr = true;
+  rf.ts_us = 12346u;
+  rf.count = 0u;
+  os_input_backend_submit_touch_frame(&f1.dev_storage, &rf);
+  os_input_backend_report_error(&f1.dev_storage, OS_INPUT_ERR_EV_RECOVERED);
+  g_host_in_isr = false;
+  TEST_CHECK(atomic_load(&g_gate_b_listener_hits) == 0u);
+
+  TEST_CHECK(os_input_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+  os_input_family_reset();
+
+  /* [INP-P2-1] Dual-thread concurrent register on same device: exactly 1 OS_OK */
+  for (round = 0u; round < 16u; round++)
+    {
+      atomic_uint ready = 0u;
+      atomic_bool go = false;
+      gate_b_reg_race_arg a0 = { &f1.desc, &f1.hw.base, &ready, &go, OS_RESULT_OK };
+      gate_b_reg_race_arg a1 = { &f1.desc, &f1.hw.base, &ready, &go, OS_RESULT_OK };
+      test_thread_t t0;
+      test_thread_t t1;
+      uint32_t ok_cnt = 0u;
+      uint32_t exists_cnt = 0u;
+
+      if (round == 0u)
+        {
+          memset(&f1.dev_storage, 0, sizeof(f1.dev_storage));
+          f1.hw.base.owner = NULL;
+        }
+
+      TEST_CHECK(test_thread_start(&t0, gate_b_reg_race_worker, &a0));
+      TEST_CHECK(test_thread_start(&t1, gate_b_reg_race_worker, &a1));
+      while (atomic_load(&ready) < 2u)
+        {
+          test_sleep_ms(0u);
+        }
+      atomic_store(&go, true);
+      TEST_CHECK(test_thread_join(t0));
+      TEST_CHECK(test_thread_join(t1));
+
+      ok_cnt += (a0.res.code == OS_OK) ? 1u : 0u;
+      ok_cnt += (a1.res.code == OS_OK) ? 1u : 0u;
+      exists_cnt += (a0.res.code == OS_ALREADY_EXISTS) ? 1u : 0u;
+      exists_cnt += (a1.res.code == OS_ALREADY_EXISTS) ? 1u : 0u;
+      TEST_CHECK(ok_cnt == 1u && exists_cnt == 1u);
+      TEST_CHECK(f1.hw.base.owner == &f1.dev_storage);
+
+      h = OS_INPUT_INVALID;
+      TEST_CHECK(os_input_open_device(&f1.desc, &h).code == OS_OK);
+      TEST_CHECK(os_input_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+      os_input_family_reset();
+    }
+
+  /* [INP-P2-2] Dual-thread concurrent register sharing one backend across 2 devs */
+  for (round = 0u; round < 8u; round++)
+    {
+      atomic_uint ready = 0u;
+      atomic_bool go = false;
+      gate_b_reg_race_arg a0 = { &f1.desc, &f1.hw.base, &ready, &go, OS_RESULT_OK };
+      gate_b_reg_race_arg a1 = { &f2.desc, &f1.hw.base, &ready, &go, OS_RESULT_OK };
+      test_thread_t t0;
+      test_thread_t t1;
+      uint32_t ok_cnt = 0u;
+      uint32_t busy_cnt = 0u;
+
+      TEST_CHECK(test_thread_start(&t0, gate_b_reg_race_worker, &a0));
+      TEST_CHECK(test_thread_start(&t1, gate_b_reg_race_worker, &a1));
+      while (atomic_load(&ready) < 2u)
+        {
+          test_sleep_ms(0u);
+        }
+      atomic_store(&go, true);
+      TEST_CHECK(test_thread_join(t0));
+      TEST_CHECK(test_thread_join(t1));
+
+      ok_cnt += (a0.res.code == OS_OK) ? 1u : 0u;
+      ok_cnt += (a1.res.code == OS_OK) ? 1u : 0u;
+      busy_cnt += (a0.res.code == OS_BUSY) ? 1u : 0u;
+      busy_cnt += (a1.res.code == OS_BUSY) ? 1u : 0u;
+      TEST_CHECK(ok_cnt == 1u && busy_cnt == 1u);
+      os_input_family_reset();
+      TEST_CHECK(f1.hw.base.owner == NULL);
+    }
+
+  fixture_destroy(&f2);
+  fixture_destroy(&f1);
+  return 0;
+}
+
 int main(void)
 {
   if (test_abi_layout() != 0)
@@ -1585,7 +1995,15 @@ int main(void)
     {
       return 1;
     }
+  if (test_w5_input_reset_single_quiesce_open_rollback_and_tls_fault() != 0)
+    {
+      return 1;
+    }
+  if (test_gate_b_listener_zero_mask_uaf_and_register_races() != 0)
+    {
+      return 1;
+    }
 
-  printf("typed_input_family: ALL 10 SUITES PASSED\n");
+  printf("typed_input_family: ALL 12 SUITES PASSED\n");
   return 0;
 }

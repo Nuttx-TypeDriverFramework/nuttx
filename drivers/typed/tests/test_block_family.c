@@ -7,6 +7,7 @@
 #include <drivers/typed/block/block_internal.h>
 #include <drivers/typed/core/internal.h>
 #include <errno.h>
+#include <host_fault_inject.h>
 #include <nuttx/fs/fs.h>
 #include <nuttx/fs/ioctl.h>
 #include <nuttx/irq.h>
@@ -23,6 +24,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
 
@@ -1405,9 +1407,15 @@ static bool wait_for_active_ops_at_least(const os_block_port *port,
 {
   uint64_t deadline_ns =
     os_typed_now_ns() + (uint64_t)timeout_ms * UINT64_C(1000000);
+  uint32_t active_ops = 0u;
 
-  while (*(const volatile uint32_t *)&port->active_ops < target_ops)
+  for (;;)
     {
+      os_block_host_inspect_port(port, &active_ops, NULL, NULL);
+      if (active_ops >= target_ops)
+        {
+          break;
+        }
       if (os_typed_now_ns() >= deadline_ns)
         {
           return false;
@@ -1427,9 +1435,15 @@ static bool wait_for_port_closing(const os_block_port *port,
 {
   uint64_t deadline_ns =
     os_typed_now_ns() + (uint64_t)timeout_ms * UINT64_C(1000000);
+  bool closing = false;
 
-  while (!*(const volatile bool *)&port->closing)
+  for (;;)
     {
+      os_block_host_inspect_port(port, NULL, &closing, NULL);
+      if (closing)
+        {
+          break;
+        }
       if (os_typed_now_ns() >= deadline_ns)
         {
           return false;
@@ -1449,9 +1463,15 @@ static bool wait_for_io_waiting_abort_done(const os_block_port *port,
 {
   uint64_t deadline_ns =
     os_typed_now_ns() + (uint64_t)timeout_ms * UINT64_C(1000000);
+  bool waiting_abort = false;
 
-  while (!*(const volatile bool *)&port->io_waiting_abort_done)
+  for (;;)
     {
+      os_block_host_inspect_port(port, NULL, NULL, &waiting_abort);
+      if (waiting_abort)
+        {
+          break;
+        }
       if (os_typed_now_ns() >= deadline_ns)
         {
           return false;
@@ -3548,6 +3568,1179 @@ static int test_block_posix_bridge_path(void)
   return 0;
 }
 
+/* =========================================================================
+ * Wave 4C Regression Tests: [T-W4-BLK-2], [T-W4-BLK-3], [T-W4-BLK-4]
+ * ========================================================================= */
+
+typedef struct w4_blk_hw
+{
+  os_block_backend base;
+  os_block_port   *port;
+  HANDLE           open_entered_ev;
+  HANDLE           open_release_ev;
+  HANDLE           read_entered_ev;
+  HANDLE           read_release_ev;
+  bool             hold_open;
+  bool             hold_read;
+  bool             supports_trim;
+  uint32_t         media_gen;
+  uint32_t         open_count;
+  uint32_t         close_count;
+  uint32_t         sync_count;
+  uint32_t         trim_count;
+  uint32_t         abort_count;
+} w4_blk_hw;
+
+static os_result w4_hw_open(os_block_backend *b, os_deadline dl, uint32_t *gen)
+{
+  w4_blk_hw *hw = OS_CONTAINER_OF(b, w4_blk_hw, base);
+  (void)dl;
+  if (hw->hold_open && hw->open_entered_ev != NULL)
+    {
+      SetEvent(hw->open_entered_ev);
+      (void)WaitForSingleObject(hw->open_release_ev, 5000u);
+    }
+  __atomic_fetch_add(&hw->open_count, 1u, __ATOMIC_RELAXED);
+  *gen = hw->media_gen;
+  return OS_RESULT_OK;
+}
+
+static void w4_hw_close(os_block_backend *b)
+{
+  w4_blk_hw *hw = OS_CONTAINER_OF(b, w4_blk_hw, base);
+  __atomic_fetch_add(&hw->close_count, 1u, __ATOMIC_RELAXED);
+}
+
+static void w4_hw_abort(os_block_backend *b)
+{
+  w4_blk_hw *hw = OS_CONTAINER_OF(b, w4_blk_hw, base);
+  __atomic_fetch_add(&hw->abort_count, 1u, __ATOMIC_RELAXED);
+  if (hw->read_release_ev != NULL)
+    {
+      SetEvent(hw->read_release_ev);
+    }
+}
+
+static os_result w4_hw_probe_media(os_block_backend *b, bool allow_bus,
+                                   os_deadline dl, bool *out_present,
+                                   bool *out_ro, uint32_t *out_gen)
+{
+  w4_blk_hw *hw = OS_CONTAINER_OF(b, w4_blk_hw, base);
+  (void)allow_bus;
+  (void)dl;
+  *out_present = true;
+  *out_ro = false;
+  *out_gen = hw->media_gen;
+  return OS_RESULT_OK;
+}
+
+static os_result w4_hw_get_info(os_block_backend *b, os_block_info *out)
+{
+  w4_blk_hw *hw = OS_CONTAINER_OF(b, w4_blk_hw, base);
+  memset(out, 0, sizeof(*out));
+  out->sector_count = 128u;
+  out->sector_bytes = 512u;
+  out->media_generation = hw->media_gen;
+  out->flags = OS_BLOCK_FLAG_REMOVABLE | OS_BLOCK_FLAG_MEDIA_PRESENT |
+               (hw->supports_trim ? OS_BLOCK_FLAG_SUPPORTS_TRIM : 0u);
+  return OS_RESULT_OK;
+}
+
+static os_result w4_hw_read(os_block_backend *b, uint64_t lba, uint8_t *buf,
+                            uint32_t count, os_deadline dl)
+{
+  w4_blk_hw *hw = OS_CONTAINER_OF(b, w4_blk_hw, base);
+  (void)lba;
+  (void)dl;
+  if (__atomic_load_n(&hw->hold_read, __ATOMIC_ACQUIRE) &&
+      hw->read_entered_ev != NULL)
+    {
+      SetEvent(hw->read_entered_ev);
+      (void)WaitForSingleObject(hw->read_release_ev, 5000u);
+    }
+  memset(buf, 0x3Cu, (size_t)count * 512u);
+  return OS_RESULT_OK;
+}
+
+static os_result w4_hw_write(os_block_backend *b, uint64_t lba,
+                             const uint8_t *buf, uint32_t count, os_deadline dl)
+{
+  (void)b;
+  (void)lba;
+  (void)buf;
+  (void)count;
+  (void)dl;
+  return OS_RESULT_OK;
+}
+
+static os_result w4_hw_sync(os_block_backend *b, os_deadline dl)
+{
+  w4_blk_hw *hw = OS_CONTAINER_OF(b, w4_blk_hw, base);
+  (void)dl;
+  __atomic_fetch_add(&hw->sync_count, 1u, __ATOMIC_RELAXED);
+  return OS_RESULT_OK;
+}
+
+static os_result w4_hw_trim(os_block_backend *b, uint64_t lba,
+                            uint64_t count, os_deadline dl)
+{
+  w4_blk_hw *hw = OS_CONTAINER_OF(b, w4_blk_hw, base);
+  (void)lba;
+  (void)count;
+  (void)dl;
+  __atomic_fetch_add(&hw->trim_count, 1u, __ATOMIC_RELAXED);
+  return OS_RESULT_OK;
+}
+
+static const os_block_backend_ops k_w4_hw_ops =
+{
+  .open        = w4_hw_open,
+  .close       = w4_hw_close,
+  .abort       = w4_hw_abort,
+  .probe_media = w4_hw_probe_media,
+  .get_info    = w4_hw_get_info,
+  .read        = w4_hw_read,
+  .write       = w4_hw_write,
+  .sync        = w4_hw_sync,
+  .trim        = w4_hw_trim
+};
+
+typedef struct w4_hold_watcher
+{
+  os_block_listener base;
+  HANDLE            in_cb_ev;
+  HANDLE            rel_cb_ev;
+  bool              cb_done;
+  uint32_t          canary;
+} w4_hold_watcher;
+
+static void w4_hold_watcher_cb(os_block_listener *self, uint32_t events)
+{
+  w4_hold_watcher *w = OS_CONTAINER_OF(self, w4_hold_watcher, base);
+  (void)events;
+  SetEvent(w->in_cb_ev);
+  (void)WaitForSingleObject(w->rel_cb_ev, 5000u);
+  __atomic_store_n(&w->cb_done, true, __ATOMIC_RELEASE);
+}
+
+static DWORD WINAPI w4_notify_io_err_proc(LPVOID arg)
+{
+  os_block_backend_notify_event((os_block_port *)arg, OS_BLOCK_EV_IO_ERROR);
+  return 0u;
+}
+
+static DWORD WINAPI w4_reset_proc(LPVOID arg)
+{
+  (void)arg;
+  os_block_family_reset();
+  return 0u;
+}
+
+typedef struct w4_unwatch_ctx
+{
+  os_block_port     *port;
+  os_block_listener *listener;
+  os_result          res;
+  bool               done;
+} w4_unwatch_ctx;
+
+static DWORD WINAPI w4_unwatch_proc(LPVOID arg)
+{
+  w4_unwatch_ctx *ctx = (w4_unwatch_ctx *)arg;
+  ctx->res = os_block_unwatch_media_port(ctx->port, ctx->listener);
+  __atomic_store_n(&ctx->done, true, __ATOMIC_RELEASE);
+  return 0u;
+}
+
+typedef struct w4_atomic_spam_ctx
+{
+  os_block_port        *port;
+  const os_device_desc *dev;
+  bool                  stop;
+} w4_atomic_spam_ctx;
+
+static DWORD WINAPI w4_atomic_spam_proc(LPVOID arg)
+{
+  w4_atomic_spam_ctx *ctx = (w4_atomic_spam_ctx *)arg;
+  os_block_listener dummy;
+
+  memset(&dummy, 0, sizeof(dummy));
+  while (!__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE))
+    {
+      os_block_backend_notify_event(ctx->port, OS_BLOCK_EV_MEDIA_INSERTED);
+      (void)os_block_posix_bridge_path(ctx->dev);
+      (void)os_block_unwatch_media_port(ctx->port, &dummy);
+      (void)SwitchToThread();
+    }
+  return 0u;
+}
+
+/* [T-W4-BLK-2] os_typed_reg_add failure never exposes VFS inode, unwatch()
+ * teardown drains active watcher callbacks via drain_all_locked(), and
+ * atomic acquire/release initialized stays race-free across resets.
+ */
+static int test_reg_add_fail_no_vfs_and_atomic_init(void)
+{
+  static os_block_dev bdev1;
+  static os_block_dev bdev2;
+  static os_block_family_config_t fcfg1;
+  static os_block_family_config_t fcfg2;
+  static os_device_desc dev1;
+  static os_device_desc dev2;
+  static w4_blk_hw hw1;
+  static w4_blk_hw hw2;
+  w4_hold_watcher *wl;
+  w4_unwatch_ctx uw1;
+  w4_unwatch_ctx uw2;
+  os_block_listener unlinked_l;
+  HANDLE in_cb_ev;
+  HANDLE rel_cb_ev;
+  HANDLE th_notify;
+  HANDLE th_reset;
+  HANDLE th_uw1;
+  HANDLE th_uw2;
+  uint32_t iter;
+
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  memset(&bdev1, 0, sizeof(bdev1));
+  memset(&bdev2, 0, sizeof(bdev2));
+  memset(&fcfg1, 0, sizeof(fcfg1));
+  memset(&fcfg2, 0, sizeof(fcfg2));
+  memset(&dev1, 0, sizeof(dev1));
+  memset(&dev2, 0, sizeof(dev2));
+  memset(&hw1, 0, sizeof(hw1));
+  memset(&hw2, 0, sizeof(hw2));
+
+  fcfg1.vfs_path = "/dev/w4blk_p1";
+  fcfg1.max_hz = 25000000u;
+  fcfg1.dma.tx_mode = OS_TRANSPORT_POLL;
+  fcfg1.dma.rx_mode = OS_TRANSPORT_POLL;
+  dev1.name = "w4blk1";
+  dev1.family = OS_FAMILY_BLOCK;
+  dev1.state = OS_DEVICE_STATE_READY;
+  dev1.runtime = (uint8_t *)&bdev1;
+  dev1.family_config = (uint8_t *)&fcfg1;
+  hw1.base.ops = &k_w4_hw_ops;
+  hw1.media_gen = 1u;
+
+  fcfg2.vfs_path = "/dev/w4blk_never";
+  fcfg2.max_hz = 25000000u;
+  fcfg2.dma.tx_mode = OS_TRANSPORT_POLL;
+  fcfg2.dma.rx_mode = OS_TRANSPORT_POLL;
+  dev2.name = "w4blk2";
+  dev2.family = OS_FAMILY_BLOCK;
+  dev2.state = OS_DEVICE_STATE_READY;
+  dev2.runtime = (uint8_t *)&bdev2;
+  dev2.family_config = (uint8_t *)&fcfg2;
+  hw2.base.ops = &k_w4_hw_ops;
+  hw2.media_gen = 1u;
+
+  hw1.port = os_block_backend_register(&dev1, &hw1.base);
+  TEST_CHECK(hw1.port != NULL);
+  TEST_CHECK(host_fs_find_blockdriver("/dev/w4blk_p1") != NULL);
+
+  /* Duplicate registration must fail cleanly without touching VFS. */
+  TEST_CHECK(os_block_backend_register(&dev1, &hw1.base) == NULL);
+
+  in_cb_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  rel_cb_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  wl = (w4_hold_watcher *)calloc(1u, sizeof(*wl));
+  TEST_CHECK(in_cb_ev != NULL && rel_cb_ev != NULL && wl != NULL);
+  wl->base.on_event = w4_hold_watcher_cb;
+  wl->in_cb_ev = in_cb_ev;
+  wl->rel_cb_ev = rel_cb_ev;
+  wl->canary = UINT32_C(0x5734424C);
+
+  TEST_CHECK(os_block_watch_media_port(hw1.port, &wl->base,
+                                       OS_BLOCK_EV_IO_ERROR, NULL).code ==
+             OS_OK);
+
+  th_notify = CreateThread(NULL, 0, w4_notify_io_err_proc, hw1.port, 0, NULL);
+  TEST_CHECK(th_notify != NULL);
+  TEST_CHECK(WaitForSingleObject(in_cb_ev, 2000u) == WAIT_OBJECT_0);
+
+  th_reset = CreateThread(NULL, 0, w4_reset_proc, NULL, 0, NULL);
+  TEST_CHECK(th_reset != NULL);
+  TEST_CHECK(wait_for_port_closing(hw1.port, 2000u));
+  Sleep(5);
+
+  /* While family_reset holds g_block_registry.resetting == true, registering
+   * dev2 MUST fail and NEVER publish /dev/w4blk_never in VFS!
+   */
+  TEST_CHECK(os_block_backend_register(&dev2, &hw2.base) == NULL);
+  TEST_CHECK(host_fs_find_blockdriver("/dev/w4blk_never") == NULL);
+
+  /* Both unwatch of the active watcher AND unwatch of an already-unlinked
+   * watcher while resetting MUST block in drain_all_locked() until callback
+   * completes (preventing stack-use-after-scope / heap UAF).
+   */
+  memset(&uw1, 0, sizeof(uw1));
+  uw1.port = hw1.port;
+  uw1.listener = &wl->base;
+  memset(&unlinked_l, 0, sizeof(unlinked_l));
+  memset(&uw2, 0, sizeof(uw2));
+  uw2.port = hw1.port;
+  uw2.listener = &unlinked_l;
+
+  th_uw1 = CreateThread(NULL, 0, w4_unwatch_proc, &uw1, 0, NULL);
+  th_uw2 = CreateThread(NULL, 0, w4_unwatch_proc, &uw2, 0, NULL);
+  TEST_CHECK(th_uw1 != NULL && th_uw2 != NULL);
+  Sleep(5);
+  TEST_CHECK(!__atomic_load_n(&uw1.done, __ATOMIC_ACQUIRE));
+  TEST_CHECK(!__atomic_load_n(&uw2.done, __ATOMIC_ACQUIRE));
+
+  SetEvent(rel_cb_ev);
+  TEST_CHECK(WaitForSingleObject(th_uw1, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(th_uw2, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(__atomic_load_n(&wl->cb_done, __ATOMIC_ACQUIRE));
+  TEST_CHECK(uw2.res.code == OS_UNAVAILABLE);
+  free(wl);
+
+  TEST_CHECK(WaitForSingleObject(th_reset, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(th_notify, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th_uw1);
+  CloseHandle(th_uw2);
+  CloseHandle(th_reset);
+  CloseHandle(th_notify);
+  CloseHandle(in_cb_ev);
+  CloseHandle(rel_cb_ev);
+  host_fs_reset_blockdrivers();
+
+  /* Concurrent notify/bridge_path/unwatch vs reset + re-register (atomic init
+   * + preserved sync_storage spinlock across Pass 2).
+   */
+  for (iter = 0u; iter < 20u; iter++)
+    {
+      w4_atomic_spam_ctx sctx;
+      HANDLE th_spam;
+
+      hw1.media_gen = iter + 1u;
+      hw1.port = os_block_backend_register(&dev1, &hw1.base);
+      TEST_CHECK(hw1.port != NULL);
+
+      sctx.port = hw1.port;
+      sctx.dev = &dev1;
+      sctx.stop = false;
+      th_spam = CreateThread(NULL, 0, w4_atomic_spam_proc, &sctx, 0, NULL);
+      TEST_CHECK(th_spam != NULL);
+      Sleep(1);
+      os_block_family_reset();
+      __atomic_store_n(&sctx.stop, true, __ATOMIC_RELEASE);
+      TEST_CHECK(WaitForSingleObject(th_spam, 2000u) == WAIT_OBJECT_0);
+      CloseHandle(th_spam);
+      host_fs_reset_blockdrivers();
+    }
+
+  return 0;
+}
+
+typedef struct w4_probe_geo_ctx
+{
+  os_block_port *port;
+  os_block_info  info;
+  bool           avail;
+  bool           changed;
+  bool           writable;
+  os_result      res;
+} w4_probe_geo_ctx;
+
+static DWORD WINAPI w4_probe_geo_proc(LPVOID arg)
+{
+  w4_probe_geo_ctx *ctx = (w4_probe_geo_ctx *)arg;
+  ctx->res = os_block_vfs_probe_geometry(ctx->port, &ctx->info, &ctx->avail,
+                                         &ctx->changed, &ctx->writable);
+  return 0u;
+}
+
+typedef struct w4_fifo_read_ctx
+{
+  os_block blk;
+  int      inject_sem_init_err;
+  int      inject_sem_wait_err;
+  uint32_t inject_count;
+  uint32_t worker_hits;
+  os_result res;
+} w4_fifo_read_ctx;
+
+static DWORD WINAPI w4_fifo_read_proc(LPVOID arg)
+{
+  w4_fifo_read_ctx *ctx = (w4_fifo_read_ctx *)arg;
+  uint8_t buf[512];
+
+  host_fault_inject_reset();
+  if (ctx->inject_sem_init_err != 0)
+    {
+      host_fault_inject_sem_init_err(ctx->inject_sem_init_err,
+                                     ctx->inject_count);
+    }
+  if (ctx->inject_sem_wait_err != 0)
+    {
+      host_fault_inject_sem_wait_err(ctx->inject_sem_wait_err,
+                                     ctx->inject_count);
+    }
+
+  ctx->res = os_block_read(ctx->blk, 0u, buf, 1u, OS_DEADLINE_MS(1000));
+
+  if (ctx->inject_sem_init_err != 0)
+    {
+      ctx->worker_hits = host_fault_inject_sem_init_hits();
+    }
+  else if (ctx->inject_sem_wait_err != 0)
+    {
+      ctx->worker_hits = host_fault_inject_sem_wait_hits();
+    }
+  host_fault_inject_reset();
+  return 0u;
+}
+
+/* [T-W4-BLK-3] Three-way block_owner_mode mutual exclusion (TYPED / VFS /
+ * VFS_TRANSIENT), unified read/write/sync/trim + abort, and os_typed_fifo_gate
+ * worker-thread TLS -ENOMEM / -ECANCELED fault injection with worker_hits > 0.
+ */
+static int test_owner_mode_mutex_and_fifo_gate_faults(void)
+{
+  static os_block_dev bdev;
+  static os_block_family_config_t fcfg;
+  static os_device_desc dev;
+  static w4_blk_hw hw;
+  os_block blk = OS_BLOCK_INVALID;
+  os_block dup = OS_BLOCK_INVALID;
+  os_block_info info;
+  os_block_state st;
+  uint8_t sec[512];
+  bool avail = false;
+  bool changed = false;
+  bool writable = false;
+  w4_probe_geo_ctx gctx;
+  w4_fifo_read_ctx r_hold;
+  w4_fifo_read_ctx r_oom;
+  w4_fifo_read_ctx r_cancel;
+  w4_fifo_read_ctx r_ok;
+  HANDLE th_geo;
+  HANDLE th_hold;
+  HANDLE th_oom;
+  HANDLE th_cancel;
+  HANDLE th_ok;
+
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  memset(&bdev, 0, sizeof(bdev));
+  memset(&fcfg, 0, sizeof(fcfg));
+  memset(&dev, 0, sizeof(dev));
+  memset(&hw, 0, sizeof(hw));
+
+  fcfg.vfs_path = "/dev/w4blk_mux";
+  fcfg.max_hz = 25000000u;
+  fcfg.dma.tx_mode = OS_TRANSPORT_POLL;
+  fcfg.dma.rx_mode = OS_TRANSPORT_POLL;
+  dev.name = "w4mux";
+  dev.family = OS_FAMILY_BLOCK;
+  dev.state = OS_DEVICE_STATE_READY;
+  dev.runtime = (uint8_t *)&bdev;
+  dev.family_config = (uint8_t *)&fcfg;
+
+  hw.base.ops = &k_w4_hw_ops;
+  hw.media_gen = 7u;
+  hw.supports_trim = true;
+  hw.open_entered_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  hw.open_release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  hw.read_entered_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  hw.read_release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(hw.open_entered_ev != NULL && hw.open_release_ev != NULL &&
+             hw.read_entered_ev != NULL && hw.read_release_ev != NULL);
+
+  hw.port = os_block_backend_register(&dev, &hw.base);
+  TEST_CHECK(hw.port != NULL);
+
+  /* 1) VFS_TRANSIENT probe_geometry on parked port rejects TYPED open */
+  hw.hold_open = true;
+  memset(&gctx, 0, sizeof(gctx));
+  gctx.port = hw.port;
+  th_geo = CreateThread(NULL, 0, w4_probe_geo_proc, &gctx, 0, NULL);
+  TEST_CHECK(th_geo != NULL);
+  TEST_CHECK(WaitForSingleObject(hw.open_entered_ev, 2000u) == WAIT_OBJECT_0);
+
+  TEST_CHECK(os_block_open_device(&dev, &blk).code == OS_BUSY);
+  TEST_CHECK(blk.v == 0u);
+
+  SetEvent(hw.open_release_ev);
+  TEST_CHECK(WaitForSingleObject(th_geo, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th_geo);
+  hw.hold_open = false;
+  TEST_CHECK(gctx.res.code == OS_OK && gctx.avail && gctx.writable);
+
+  /* 2) TYPED session excludes VFS open, VFS probe_geometry & duplicate TYPED */
+  TEST_CHECK(os_block_open_device(&dev, &blk).code == OS_OK);
+  TEST_CHECK(os_block_open_device(&dev, &dup).code == OS_BUSY);
+  TEST_CHECK(os_block_vfs_open_session(hw.port).code == OS_BUSY);
+  TEST_CHECK(os_block_vfs_probe_geometry(hw.port, &info, &avail,
+                                         &changed, &writable).code == OS_BUSY);
+
+  /* Unified block_run_io(): read / write / sync / trim accounting */
+  memset(sec, 0x5Au, sizeof(sec));
+  TEST_CHECK(os_block_write(blk, 2u, sec, 1u, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_block_read(blk, 2u, sec, 1u, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_block_sync(blk, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_block_trim(blk, 4u, 3u, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_block_get_state(blk, &st).code == OS_OK);
+  TEST_CHECK(st.read_sectors == 1u && st.write_sectors == 1u &&
+             st.trim_sectors == 3u && hw.sync_count == 1u &&
+             hw.trim_count == 1u);
+
+  /* 3) os_typed_fifo_gate worker TLS -ENOMEM & -ECANCELED fault injection */
+  ResetEvent(hw.read_entered_ev);
+  ResetEvent(hw.read_release_ev);
+  __atomic_store_n(&hw.hold_read, true, __ATOMIC_RELEASE);
+
+  memset(&r_hold, 0, sizeof(r_hold));
+  r_hold.blk = blk;
+  th_hold = CreateThread(NULL, 0, w4_fifo_read_proc, &r_hold, 0, NULL);
+  TEST_CHECK(th_hold != NULL);
+  TEST_CHECK(WaitForSingleObject(hw.read_entered_ev, 2000u) == WAIT_OBJECT_0);
+
+  memset(&r_oom, 0, sizeof(r_oom));
+  r_oom.blk = blk;
+  r_oom.inject_sem_init_err = -ENOMEM;
+  r_oom.inject_count = 1u;
+  th_oom = CreateThread(NULL, 0, w4_fifo_read_proc, &r_oom, 0, NULL);
+  TEST_CHECK(th_oom != NULL);
+  TEST_CHECK(WaitForSingleObject(th_oom, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th_oom);
+  TEST_CHECK(r_oom.worker_hits > 0u);
+  TEST_CHECK(r_oom.res.code == OS_NO_MEMORY);
+
+  memset(&r_cancel, 0, sizeof(r_cancel));
+  r_cancel.blk = blk;
+  r_cancel.inject_sem_wait_err = -ECANCELED;
+  r_cancel.inject_count = 2u;
+  th_cancel = CreateThread(NULL, 0, w4_fifo_read_proc, &r_cancel, 0, NULL);
+  TEST_CHECK(th_cancel != NULL);
+  TEST_CHECK(WaitForSingleObject(th_cancel, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th_cancel);
+  TEST_CHECK(r_cancel.worker_hits > 0u);
+  TEST_CHECK(r_cancel.res.code != OS_OK);
+
+  /* Subsequent healthy waiter must acquire FIFO gate cleanly once released */
+  memset(&r_ok, 0, sizeof(r_ok));
+  r_ok.blk = blk;
+  th_ok = CreateThread(NULL, 0, w4_fifo_read_proc, &r_ok, 0, NULL);
+  TEST_CHECK(th_ok != NULL);
+  TEST_CHECK(wait_for_active_ops_at_least(hw.port, 2u, 2000u));
+
+  __atomic_store_n(&hw.hold_read, false, __ATOMIC_RELEASE);
+  SetEvent(hw.read_release_ev);
+  TEST_CHECK(WaitForSingleObject(th_hold, 2000u) == WAIT_OBJECT_0);
+  TEST_CHECK(WaitForSingleObject(th_ok, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th_hold);
+  CloseHandle(th_ok);
+  TEST_CHECK(r_hold.res.code == OS_OK && r_ok.res.code == OS_OK);
+
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* 4) VFS multi-ref session excludes TYPED open until final ref closes */
+  TEST_CHECK(os_block_vfs_open_session(hw.port).code == OS_OK);
+  TEST_CHECK(os_block_vfs_open_session(hw.port).code == OS_OK);
+  TEST_CHECK(hw.port->vfs_open_refs == 2u);
+  TEST_CHECK(os_block_open_device(&dev, &blk).code == OS_BUSY);
+  TEST_CHECK(os_block_vfs_read_sectors(hw.port, 0u, sec, 0u).code == OS_OK);
+  TEST_CHECK(os_block_vfs_write_sectors(hw.port, 0u, sec, 0u).code == OS_OK);
+  TEST_CHECK(os_block_vfs_sync_session(hw.port).code == OS_OK);
+  TEST_CHECK(os_block_vfs_close_session(hw.port).code == OS_OK);
+  TEST_CHECK(os_block_open_device(&dev, &blk).code == OS_BUSY);
+  TEST_CHECK(os_block_vfs_close_session(hw.port).code == OS_OK);
+  TEST_CHECK(hw.port->vfs_open_refs == 0u);
+
+  TEST_CHECK(os_block_open_device(&dev, &blk).code == OS_OK);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(hw.open_count == hw.close_count);
+
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  CloseHandle(hw.open_entered_ev);
+  CloseHandle(hw.open_release_ev);
+  CloseHandle(hw.read_entered_ev);
+  CloseHandle(hw.read_release_ev);
+  return 0;
+}
+
+static uint32_t g_w4_reset_hook_calls;
+
+static void w4_custom_reset_hook(void)
+{
+  g_w4_reset_hook_calls++;
+}
+
+/* [T-W4-BLK-4] Data-driven os_block_reset_hook decoupling verification */
+static int test_block_reset_hook_decoupling(void)
+{
+  os_block_reset_hook hook;
+  os_block_reset_hook empty_hook;
+
+  g_w4_reset_hook_calls = 0u;
+  memset(&hook, 0, sizeof(hook));
+  memset(&empty_hook, 0, sizeof(empty_hook));
+  hook.on_reset = w4_custom_reset_hook;
+
+  os_block_register_reset_hook(NULL);
+  os_block_register_reset_hook(&empty_hook);
+  os_block_register_reset_hook(&hook);
+  os_block_register_reset_hook(&hook); /* idempotent dedup */
+
+  os_block_family_reset();
+  TEST_CHECK(g_w4_reset_hook_calls == 1u);
+
+  os_block_family_reset();
+  TEST_CHECK(g_w4_reset_hook_calls == 2u);
+
+  os_block_unregister_reset_hook(&hook);
+  os_block_unregister_reset_hook(&hook);
+  os_block_unregister_reset_hook(NULL);
+
+  os_block_family_reset();
+  TEST_CHECK(g_w4_reset_hook_calls == 2u);
+  return 0;
+}
+
+typedef struct gb_blk_min_hw
+{
+  os_block_backend base;
+} gb_blk_min_hw;
+
+static os_result gb_blk_open(os_block_backend *hw, os_deadline dl,
+                             uint32_t *out_gen)
+{
+  (void)hw;
+  (void)dl;
+  if (out_gen != NULL)
+    {
+      *out_gen = 1u;
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result gb_blk_probe(os_block_backend *hw, bool allow_bus,
+                              os_deadline dl, bool *out_present,
+                              bool *out_ro, uint32_t *out_gen)
+{
+  (void)hw;
+  (void)allow_bus;
+  (void)dl;
+  if (out_present != NULL)
+    {
+      *out_present = true;
+    }
+  if (out_ro != NULL)
+    {
+      *out_ro = false;
+    }
+  if (out_gen != NULL)
+    {
+      *out_gen = 1u;
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result gb_blk_get_info(os_block_backend *hw, os_block_info *out)
+{
+  (void)hw;
+  memset(out, 0, sizeof(*out));
+  out->sector_bytes = 512u;
+  out->sector_count = 64u;
+  out->media_generation = 1u;
+  out->flags = OS_BLOCK_FLAG_MEDIA_PRESENT;
+  return OS_RESULT_OK;
+}
+
+static os_result gb_blk_read(os_block_backend *hw, uint64_t lba, uint8_t *buf,
+                             uint32_t count, os_deadline dl)
+{
+  (void)hw;
+  (void)lba;
+  (void)dl;
+  if (buf != NULL && count > 0u)
+    {
+      memset(buf, 0x5Au, (size_t)count * 512u);
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result gb_blk_write(os_block_backend *hw, uint64_t lba,
+                              const uint8_t *buf, uint32_t count,
+                              os_deadline dl)
+{
+  (void)hw;
+  (void)lba;
+  (void)buf;
+  (void)count;
+  (void)dl;
+  return OS_RESULT_OK;
+}
+
+static const os_block_backend_ops k_gb_blk_ops =
+{
+  .open        = gb_blk_open,
+  .close       = NULL,
+  .abort       = NULL,
+  .clear_abort = NULL,
+  .probe_media = gb_blk_probe,
+  .get_info    = gb_blk_get_info,
+  .read        = gb_blk_read,
+  .write       = gb_blk_write,
+  .sync        = NULL,
+  .trim        = NULL
+};
+
+typedef struct gb_blk_reg_ctx
+{
+  const os_device_desc *dev;
+  os_block_backend     *hw;
+  HANDLE                go;
+  os_block_port        *ret;
+} gb_blk_reg_ctx;
+
+static DWORD WINAPI gb_blk_reg_worker(LPVOID arg)
+{
+  gb_blk_reg_ctx *ctx = (gb_blk_reg_ctx *)arg;
+  WaitForSingleObject(ctx->go, 5000u);
+  ctx->ret = os_block_backend_register(ctx->dev, ctx->hw);
+  return 0u;
+}
+
+static void gb_blk_dummy_listener(os_block_listener *self, uint32_t events)
+{
+  (void)self;
+  (void)events;
+}
+
+static HANDLE g_gb_hook_entered;
+static HANDLE g_gb_hook_release;
+static uint32_t g_gb_hook1_calls;
+static uint32_t g_gb_hook2_calls;
+static uint32_t g_gb_hook3_calls;
+
+static void gb_hook1_fn(void)
+{
+  __atomic_fetch_add(&g_gb_hook1_calls, 1u, __ATOMIC_RELAXED);
+}
+
+static void gb_hook2_fn(void)
+{
+  __atomic_fetch_add(&g_gb_hook2_calls, 1u, __ATOMIC_RELAXED);
+}
+
+static void gb_hook3_fn(void)
+{
+  __atomic_fetch_add(&g_gb_hook3_calls, 1u, __ATOMIC_RELAXED);
+  SetEvent(g_gb_hook_entered);
+  WaitForSingleObject(g_gb_hook_release, 5000u);
+}
+
+static DWORD WINAPI gb_blk_reset_thread(LPVOID arg)
+{
+  (void)arg;
+  os_block_family_reset();
+  return 0u;
+}
+
+static volatile bool g_gb_unreg_started;
+
+static DWORD WINAPI gb_blk_unreg_free_thread(LPVOID arg)
+{
+  os_block_reset_hook *hook = (os_block_reset_hook *)arg;
+  __atomic_store_n(&g_gb_unreg_started, true, __ATOMIC_RELEASE);
+  os_block_unregister_reset_hook(hook);
+  free(hook);
+  return 0u;
+}
+
+/* Gate B regressions: [BLK-P2-1], [BLK-P3-1], [BLK-P3-4(a)], ISR reject */
+static int test_gate_b_block_register_listener_and_hook_safety(void)
+{
+  static os_block_dev s_bdev;
+  os_block_family_config_t fcfg;
+  os_device_desc dev;
+  gb_blk_min_hw hw;
+  os_block_port *port;
+  os_block blk = OS_BLOCK_INVALID;
+  os_block_listener cb;
+  HANDLE go;
+  uint32_t iter;
+
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  memset(&s_bdev, 0, sizeof(s_bdev));
+  memset(&fcfg, 0, sizeof(fcfg));
+  fcfg.max_hz = 25000000u;
+  fcfg.dma.tx_mode = OS_TRANSPORT_POLL;
+  fcfg.dma.rx_mode = OS_TRANSPORT_POLL;
+  memset(&hw, 0, sizeof(hw));
+  hw.base.ops = &k_gb_blk_ops;
+
+  memset(&dev, 0, sizeof(dev));
+  dev.name = "gb_blk";
+  dev.family = OS_FAMILY_BLOCK;
+  dev.state = OS_DEVICE_STATE_READY;
+  dev.family_config = (uint8_t *)&fcfg;
+  dev.runtime = (uint8_t *)&s_bdev;
+
+  /* 1) ISR register rejected */
+  g_host_in_isr = true;
+  TEST_CHECK(os_block_backend_register(&dev, &hw.base) == NULL);
+  g_host_in_isr = false;
+  TEST_CHECK(!__atomic_load_n(&s_bdev.port.initialized, __ATOMIC_ACQUIRE));
+
+  /* 2) Concurrent 4-thread register race across 30 post-reset cycles (no memset) */
+  go = CreateEventW(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(go != NULL);
+  for (iter = 0u; iter < 30u; iter++)
+    {
+      gb_blk_reg_ctx ctx[4];
+      HANDLE th[4];
+      uint32_t wins = 0u;
+      uint32_t i;
+
+      ResetEvent(go);
+      for (i = 0u; i < 4u; i++)
+        {
+          ctx[i].dev = &dev;
+          ctx[i].hw = &hw.base;
+          ctx[i].go = go;
+          ctx[i].ret = NULL;
+          th[i] = CreateThread(NULL, 0u, gb_blk_reg_worker, &ctx[i], 0u, NULL);
+          TEST_CHECK(th[i] != NULL);
+        }
+      SetEvent(go);
+      for (i = 0u; i < 4u; i++)
+        {
+          TEST_CHECK(WaitForSingleObject(th[i], 2000u) == WAIT_OBJECT_0);
+          CloseHandle(th[i]);
+          if (ctx[i].ret != NULL)
+            {
+              TEST_CHECK(ctx[i].ret == &s_bdev.port);
+              wins++;
+            }
+        }
+      TEST_CHECK(wins == 1u);
+      os_block_family_reset();
+      TEST_CHECK(!__atomic_load_n(&s_bdev.port.initialized, __ATOMIC_ACQUIRE));
+    }
+  CloseHandle(go);
+
+  /* 3) [BLK-P3-4(a)] set_listener(blk, &cb, 0u) clears port->listener to NULL */
+  port = os_block_backend_register(&dev, &hw.base);
+  TEST_CHECK(port != NULL);
+  TEST_CHECK(os_block_open_device(&dev, &blk).code == OS_OK);
+  memset(&cb, 0, sizeof(cb));
+  cb.on_event = gb_blk_dummy_listener;
+  TEST_CHECK(os_block_set_listener(blk, &cb, OS_BLOCK_EV_MEDIA_REMOVED).code ==
+             OS_OK);
+  TEST_CHECK(port->listener == &cb &&
+             port->listener_mask == OS_BLOCK_EV_MEDIA_REMOVED);
+  TEST_CHECK(os_block_set_listener(blk, &cb, 0u).code == OS_OK);
+  TEST_CHECK(port->listener == NULL && port->listener_mask == 0u);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_block_family_reset();
+
+  /* 4) [BLK-P3-1] block_run_reset_hooks() vs concurrent unregister + free */
+  {
+    os_block_reset_hook *h1 = (os_block_reset_hook *)calloc(1u, sizeof(*h1));
+    os_block_reset_hook *h2 = (os_block_reset_hook *)calloc(1u, sizeof(*h2));
+    os_block_reset_hook *h3 = (os_block_reset_hook *)calloc(1u, sizeof(*h3));
+    HANDLE th_reset;
+    HANDLE th_unreg;
+
+    TEST_CHECK(h1 != NULL && h2 != NULL && h3 != NULL);
+    g_gb_hook_entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_gb_hook_release = CreateEventW(NULL, TRUE, FALSE, NULL);
+    TEST_CHECK(g_gb_hook_entered != NULL && g_gb_hook_release != NULL);
+    g_gb_hook1_calls = 0u;
+    g_gb_hook2_calls = 0u;
+    g_gb_hook3_calls = 0u;
+
+    h1->on_reset = gb_hook1_fn;
+    h2->on_reset = gb_hook2_fn;
+    h3->on_reset = gb_hook3_fn;
+    /* Head-insert order: head -> h3 -> h2 -> h1 */
+    os_block_register_reset_hook(h1);
+    os_block_register_reset_hook(h2);
+    os_block_register_reset_hook(h3);
+
+    th_reset = CreateThread(NULL, 0u, gb_blk_reset_thread, NULL, 0u, NULL);
+    TEST_CHECK(th_reset != NULL);
+    TEST_CHECK(WaitForSingleObject(g_gb_hook_entered, 2000u) == WAIT_OBJECT_0);
+
+    /* Unregister & free h2 (the next node after active h3) mid-traversal */
+    __atomic_store_n(&g_gb_unreg_started, false, __ATOMIC_RELEASE);
+    th_unreg = CreateThread(NULL, 0u, gb_blk_unreg_free_thread, h2, 0u, NULL);
+    TEST_CHECK(th_unreg != NULL);
+    for (iter = 0u; iter < 500u &&
+         !__atomic_load_n(&g_gb_unreg_started, __ATOMIC_ACQUIRE); iter++)
+      {
+        Sleep(1u);
+      }
+    TEST_CHECK(__atomic_load_n(&g_gb_unreg_started, __ATOMIC_ACQUIRE));
+    /* Must block until in-flight reset hooks complete */
+    TEST_CHECK(WaitForSingleObject(th_unreg, 25u) == WAIT_TIMEOUT);
+
+    SetEvent(g_gb_hook_release);
+    TEST_CHECK(WaitForSingleObject(th_reset, 2000u) == WAIT_OBJECT_0);
+    TEST_CHECK(WaitForSingleObject(th_unreg, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th_reset);
+    CloseHandle(th_unreg);
+
+    TEST_CHECK(g_gb_hook3_calls == 1u);
+    TEST_CHECK(g_gb_hook2_calls == 0u);
+    TEST_CHECK(g_gb_hook1_calls == 1u);
+
+    os_block_unregister_reset_hook(h3);
+    os_block_unregister_reset_hook(h1);
+    free(h3);
+    free(h1);
+    CloseHandle(g_gb_hook_entered);
+    CloseHandle(g_gb_hook_release);
+    g_gb_hook_entered = NULL;
+    g_gb_hook_release = NULL;
+  }
+
+  return 0;
+}
+
+static const struct block_operations k_gb_squatter_bops =
+{
+  .open = NULL
+};
+
+typedef struct gb_blk_vfs_fail_ctx
+{
+  const os_device_desc *dev;
+  os_block_backend     *hw;
+  volatile bool        *done;
+  os_block_port        *ret;
+} gb_blk_vfs_fail_ctx;
+
+typedef struct gb_blk_vfs_retry_ctx
+{
+  const os_device_desc *dev;
+  os_block_backend     *hw;
+  os_block_port        *port;
+  const char           *expire_squatter_path;
+  volatile bool        *ready;
+  volatile bool        *fail_done;
+  os_block_port        *ret;
+  uint32_t              rejects;
+} gb_blk_vfs_retry_ctx;
+
+static DWORD WINAPI gb_blk_vfs_fail_worker(LPVOID arg)
+{
+  gb_blk_vfs_fail_ctx *ctx = (gb_blk_vfs_fail_ctx *)arg;
+
+  ctx->ret = os_block_backend_register(ctx->dev, ctx->hw);
+  __atomic_store_n(ctx->done, true, __ATOMIC_RELEASE);
+  return 0u;
+}
+
+static DWORD WINAPI gb_blk_vfs_retry_worker(LPVOID arg)
+{
+  gb_blk_vfs_retry_ctx *ctx = (gb_blk_vfs_retry_ctx *)arg;
+  ULONGLONG start_ms = GetTickCount64();
+  uint32_t spins = 0u;
+
+  __atomic_store_n(ctx->ready, true, __ATOMIC_RELEASE);
+
+  /* Wait until the failing thread publishes initialized=true (about to hit
+   * os_block_vfs_register() -> -EEXIST rollback) or finishes teardown.
+   */
+  while (!__atomic_load_n(&ctx->port->initialized, __ATOMIC_ACQUIRE) &&
+         !__atomic_load_n(ctx->fail_done, __ATOMIC_ACQUIRE))
+    {
+      YieldProcessor();
+      if ((++spins & 255u) == 0u)
+        {
+          Sleep(0u);
+        }
+    }
+
+  if (ctx->expire_squatter_path != NULL)
+    {
+      /* Wait until rollback flips initialized=false (inside block_teardown_port
+       * right before block_destroy_sync_primitives), then expire the squatter.
+       */
+      while (__atomic_load_n(&ctx->port->initialized, __ATOMIC_ACQUIRE) &&
+             !__atomic_load_n(ctx->fail_done, __ATOMIC_ACQUIRE))
+        {
+          YieldProcessor();
+          if ((++spins & 255u) == 0u)
+            {
+              Sleep(0u);
+            }
+        }
+      (void)unregister_blockdriver(ctx->expire_squatter_path);
+    }
+
+  spins = 0u;
+  for (;;)
+    {
+      os_block_port *p = os_block_backend_register(ctx->dev, ctx->hw);
+      if (p != NULL)
+        {
+          ctx->ret = p;
+          return 0u;
+        }
+      ctx->rejects++;
+      YieldProcessor();
+      if ((++spins & 255u) == 0u)
+        {
+          if ((GetTickCount64() - start_ms) >= 5000u)
+            {
+              ctx->ret = NULL;
+              return 0u;
+            }
+          Sleep(0u);
+        }
+    }
+}
+
+/* [BLK-R2-P2-1] Concurrent os_block_backend_register() vs VFS-register rollback
+ * teardown on the same os_block_port storage: block_teardown_port() MUST run
+ * memset() strictly before os_typed_session_destroy() clears session.slot = 0u
+ * so a winning re-registration is never wiped post-publish.
+ */
+static int test_gate_b_block_vfs_rollback_reregister_race(void)
+{
+  static os_block_dev s_rdev;
+  os_block_family_config_t fcfg_fail;
+  os_block_family_config_t fcfg_ok;
+  os_device_desc dev_fail;
+  os_device_desc dev_ok;
+  gb_blk_min_hw hw_fail;
+  gb_blk_min_hw hw_ok;
+  uint32_t round;
+
+  os_block_family_reset();
+  host_fs_reset_blockdrivers();
+  memset(&s_rdev, 0, sizeof(s_rdev));
+  memset(&fcfg_fail, 0, sizeof(fcfg_fail));
+  memset(&fcfg_ok, 0, sizeof(fcfg_ok));
+  memset(&hw_fail, 0, sizeof(hw_fail));
+  memset(&hw_ok, 0, sizeof(hw_ok));
+
+  fcfg_fail.max_hz = 25000000u;
+  fcfg_fail.dma.tx_mode = OS_TRANSPORT_POLL;
+  fcfg_fail.dma.rx_mode = OS_TRANSPORT_POLL;
+  fcfg_fail.vfs_path = "/dev/gb_blk_busy";
+
+  fcfg_ok = fcfg_fail;
+  fcfg_ok.vfs_path = "/dev/gb_blk_ok";
+
+  hw_fail.base.ops = &k_gb_blk_ops;
+  hw_ok.base.ops = &k_gb_blk_ops;
+
+  memset(&dev_fail, 0, sizeof(dev_fail));
+  dev_fail.name = "gb_blk_fail";
+  dev_fail.family = OS_FAMILY_BLOCK;
+  dev_fail.state = OS_DEVICE_STATE_READY;
+  dev_fail.family_config = (uint8_t *)&fcfg_fail;
+  dev_fail.runtime = (uint8_t *)&s_rdev;
+
+  dev_ok = dev_fail;
+  dev_ok.name = "gb_blk_ok";
+  dev_ok.family_config = (uint8_t *)&fcfg_ok;
+
+  /* Occupy /dev/gb_blk_busy so dev_fail always fails register_blockdriver(-EEXIST) */
+  TEST_CHECK(register_blockdriver("/dev/gb_blk_busy", &k_gb_squatter_bops,
+                                  0660, NULL) == 0);
+
+  for (round = 0u; round < 64u; round++)
+    {
+      bool same_path = (round >= 48u);
+      const os_device_desc *win_dev = same_path ? &dev_fail : &dev_ok;
+      const char *win_vfs = same_path ? "/dev/gb_blk_busy" : "/dev/gb_blk_ok";
+      volatile bool ready = false;
+      volatile bool fail_done = false;
+      gb_blk_vfs_fail_ctx fctx;
+      gb_blk_vfs_retry_ctx rctx;
+      HANDLE th_retry;
+      HANDLE th_fail;
+      os_block blk = OS_BLOCK_INVALID;
+      os_block_info info;
+
+      if (same_path && host_fs_find_blockdriver("/dev/gb_blk_busy") == NULL)
+        {
+          TEST_CHECK(register_blockdriver("/dev/gb_blk_busy",
+                                          &k_gb_squatter_bops,
+                                          0660, NULL) == 0);
+        }
+
+      memset(&fctx, 0, sizeof(fctx));
+      memset(&rctx, 0, sizeof(rctx));
+      fctx.dev = &dev_fail;
+      fctx.hw = &hw_fail.base;
+      fctx.done = &fail_done;
+
+      rctx.dev = win_dev;
+      rctx.hw = &hw_ok.base;
+      rctx.port = &s_rdev.port;
+      rctx.expire_squatter_path = same_path ? "/dev/gb_blk_busy" : NULL;
+      rctx.ready = &ready;
+      rctx.fail_done = &fail_done;
+
+      th_retry = CreateThread(NULL, 0u, gb_blk_vfs_retry_worker, &rctx, 0u, NULL);
+      TEST_CHECK(th_retry != NULL);
+      while (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE))
+        {
+          YieldProcessor();
+        }
+
+      th_fail = CreateThread(NULL, 0u, gb_blk_vfs_fail_worker, &fctx, 0u, NULL);
+      if (th_fail == NULL)
+        {
+          __atomic_store_n(&fail_done, true, __ATOMIC_RELEASE);
+          WaitForSingleObject(th_retry, 5000u);
+          CloseHandle(th_retry);
+          return 1;
+        }
+
+      TEST_CHECK(WaitForSingleObject(th_fail, 5000u) == WAIT_OBJECT_0);
+      TEST_CHECK(WaitForSingleObject(th_retry, 5000u) == WAIT_OBJECT_0);
+      CloseHandle(th_fail);
+      CloseHandle(th_retry);
+
+      TEST_CHECK(fctx.ret == NULL);
+      TEST_CHECK(rctx.ret == &s_rdev.port);
+      TEST_CHECK(__atomic_load_n(&s_rdev.port.initialized, __ATOMIC_ACQUIRE));
+      TEST_CHECK(s_rdev.port.dev == win_dev);
+      TEST_CHECK(s_rdev.port.hw == &hw_ok.base);
+      TEST_CHECK(s_rdev.port.config.max_hz == 25000000u);
+      TEST_CHECK(__atomic_load_n(&s_rdev.port.vfs_registered, __ATOMIC_ACQUIRE));
+      TEST_CHECK(host_fs_find_blockdriver(win_vfs) != NULL);
+
+      memset(g_rx_buf, 0, MOCK_SECTOR_BYTES);
+      memset(&info, 0, sizeof(info));
+      TEST_CHECK(os_block_open_device(win_dev, &blk).code == OS_OK);
+      TEST_CHECK(os_block_get_info(blk, &info).code == OS_OK);
+      TEST_CHECK(info.sector_bytes == 512u &&
+                 info.sector_count == 64u &&
+                 info.media_generation == 1u);
+      TEST_CHECK(os_block_read(blk, 0u, g_rx_buf, 1u,
+                               OS_DEADLINE_MS(500u)).code == OS_OK);
+      TEST_CHECK(g_rx_buf[0] == 0x5Au && g_rx_buf[511] == 0x5Au);
+      TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500u)).code == OS_OK);
+
+      /* Reset without memset(&s_rdev) to keep reusing session.lock across rounds */
+      os_block_family_reset();
+      TEST_CHECK(!__atomic_load_n(&s_rdev.port.initialized, __ATOMIC_ACQUIRE));
+      TEST_CHECK(host_fs_find_blockdriver(win_vfs) == NULL);
+      if (!same_path)
+        {
+          TEST_CHECK(host_fs_find_blockdriver("/dev/gb_blk_busy") != NULL);
+        }
+    }
+
+  host_fs_reset_blockdrivers();
+  return 0;
+}
+
 int main(void)
 {
   int rc = 0;
@@ -3608,6 +4801,26 @@ int main(void)
   if (rc == 0)
     {
       rc = test_block_posix_bridge_path();
+    }
+  if (rc == 0)
+    {
+      rc = test_reg_add_fail_no_vfs_and_atomic_init();
+    }
+  if (rc == 0)
+    {
+      rc = test_owner_mode_mutex_and_fifo_gate_faults();
+    }
+  if (rc == 0)
+    {
+      rc = test_block_reset_hook_decoupling();
+    }
+  if (rc == 0)
+    {
+      rc = test_gate_b_block_register_listener_and_hook_safety();
+    }
+  if (rc == 0)
+    {
+      rc = test_gate_b_block_vfs_rollback_reregister_race();
     }
 
   CloseHandle(g_mock_hw.read_entered_event);

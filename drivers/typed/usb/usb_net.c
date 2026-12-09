@@ -1,16 +1,13 @@
-#include <nuttx/config.h>
+#ifdef __NuttX__
+#  include <nuttx/config.h>
+#endif
 
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
-#include <drivers/typed/core/internal.h>
+#include <drivers/typed/usb/usb_class_common.h>
 #include <drivers/typed/usb/usb_net_internal.h>
 #include <nuttx/typed/backend/netdev_bridge.h>
-#include <nuttx/typed/backend/usb_dev.h>
-#include <nuttx/typed/backend/usb_net_storage.h>
-#include <nuttx/typed/dma.h>
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/usb_net.h>
-#include <nuttx/typed/usb_spec.h>
-#include <stdio.h>
 #include <string.h>
 
 #define OS_USB_NET_NDP_MAX_HOPS      16u
@@ -20,119 +17,92 @@
 #define OS_USB_NET_NOTIFY_CONN       1u
 #define OS_USB_NET_NOTIFY_SPEED      2u
 
-static inline uint32_t usb_net_dma_align_bytes(void)
-{
-  return os_typed_dma_align_bytes();
-}
-
 typedef struct usb_net_sync_priv
 {
-  os_typed_reg_node      reg_node;
-  os_typed_session       session;
+  os_typed_dev_sync      sync;
   os_typed_listener_slot listener_slot;
   bool                   tx_submitting;
+  bool                   lock_ready;
 } usb_net_sync_priv;
+
+typedef struct net_listener_install
+{
+  os_usb_net_listener *listener;
+  uint32_t             event_mask;
+} net_listener_install;
 
 _Static_assert(sizeof(os_usb_net) == 4u,
                "os_usb_net handle must be 4 bytes");
+_Static_assert(offsetof(os_usb_net_instance, port) == 0u,
+               "os_usb_net_instance.port must start at offset 0");
+_Static_assert(offsetof(usb_net_sync_priv, sync) == 0u,
+               "usb_net_sync_priv.sync must start at offset 0");
 _Static_assert(sizeof(usb_net_sync_priv) <=
-               sizeof(((struct os_usb_net_port *)0)->sync_storage),
+                 sizeof(((struct os_usb_net_port *)0)->sync_storage),
                "os_usb_net_port.sync_storage too small");
 _Static_assert(_Alignof(usb_net_sync_priv) <= _Alignof(uint64_t),
                "os_usb_net_port.sync_storage alignment mismatch");
 
 static os_typed_registry g_net_registry = OS_TYPED_REGISTRY_INIT;
 
-static inline os_result usb_net_res(uint16_t code)
-{
-  return os_typed_res(code, OS_DOMAIN_USB, 0u, 0u);
-}
-
-static inline os_result usb_net_norm_res(os_result res)
-{
-  return os_typed_norm_res(res, OS_DOMAIN_USB);
-}
-
 static inline usb_net_sync_priv *net_priv(struct os_usb_net_port *port)
 {
   return (usb_net_sync_priv *)(uintptr_t)port->sync_storage;
 }
 
-static inline struct os_usb_net_port *net_port_from_priv(
-    usb_net_sync_priv *priv)
+static inline struct os_usb_net_port *net_port_from_sync(
+  os_typed_dev_sync *sync)
 {
-  return (struct os_usb_net_port *)(
+  usb_net_sync_priv *priv = OS_CONTAINER_OF(sync, usb_net_sync_priv, sync);
+  return (struct os_usb_net_port *)(uintptr_t)(
     (uintptr_t)priv - offsetof(struct os_usb_net_port, sync_storage));
 }
 
-static inline bool is_net_port_ready(const struct os_usb_net_port *port)
+static os_typed_listener_slot *net_listener_slot(os_typed_dev_sync *sync)
 {
-  return port != NULL &&
-         port->initialized &&
-         port->registered &&
-         !port->resetting &&
-         port->dev != NULL &&
-         port->dev->state == OS_DEVICE_STATE_READY;
+  return &OS_CONTAINER_OF(sync, usb_net_sync_priv, sync)->listener_slot;
 }
 
-static struct os_usb_net_port *find_net_port_by_slot(uint16_t slot)
+static os_typed_listener_slot *net_detach_listener_locked(
+  os_typed_dev_sync *sync)
 {
-  os_typed_reg_node *node = os_typed_reg_find(&g_net_registry, slot);
-  if (node == NULL)
-    {
-      return NULL;
-    }
+  usb_net_sync_priv *priv = OS_CONTAINER_OF(sync, usb_net_sync_priv, sync);
+  struct os_usb_net_port *port = net_port_from_sync(sync);
 
-  return net_port_from_priv(
-    OS_CONTAINER_OF(node, usb_net_sync_priv, reg_node));
+  port->listener = NULL;
+  port->listener_mask = 0u;
+  return &priv->listener_slot;
 }
 
-static struct os_usb_net_port *net_port_from_device(const os_device_desc *dev)
+static os_result net_acquire_op(os_usb_net handle,
+                                bool allow_isr,
+                                struct os_usb_net_port **out_port)
 {
-  os_usb_net_instance *inst;
+  os_typed_dev_sync *sync = NULL;
 
-  if (dev == NULL || dev->family != OS_FAMILY_USB_NET ||
-      dev->runtime == NULL)
-    {
-      return NULL;
-    }
+  *out_port = NULL;
+  OS_TRY(os_typed_reg_acquire_op(&g_net_registry, handle.v, OS_DOMAIN_USB,
+                                 allow_isr, false, NULL, &sync));
+  *out_port = net_port_from_sync(sync);
+  return OS_RESULT_OK;
+}
 
-  inst = (os_usb_net_instance *)(uintptr_t)dev->runtime;
-  if (!inst->port.initialized || !inst->port.registered ||
-      inst->port.resetting)
-    {
-      return NULL;
-    }
+static void net_release_op(struct os_usb_net_port *port)
+{
+  os_typed_session_release_op(&net_priv(port)->sync.session);
+}
 
-  return &inst->port;
+static inline void net_clear_tx_locked(struct os_usb_net_port *port)
+{
+  port->tx_busy = false;
+  port->tx_need_zlp = false;
+  port->tx_frame_bytes = 0u;
 }
 
 /* =========================================================================
  * Gate 6 Validation Helpers
- * ========================================================================= */
-
-static bool is_valid_netif_prefix(const char *s)
-{
-  size_t len = 0u;
-
-  if (s == NULL)
-    {
-      return false;
-    }
-
-  while (s[len] != '\0')
-    {
-      char c = s[len];
-      bool is_alpha = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-      if (!is_alpha || len >= 10u)
-        {
-          return false;
-        }
-      len++;
-    }
-
-  return len >= 1u && len <= 10u;
-}
+ * =========================================================================
+ */
 
 static bool is_valid_local_unicast_mac(const os_dtb_bytes *mac)
 {
@@ -146,102 +116,65 @@ static bool is_valid_local_unicast_mac(const os_dtb_bytes *mac)
 }
 
 /* =========================================================================
- * Event Notification & Operation Reference Counting
- * ========================================================================= */
+ * Event Notification & Link-Down Cleanup
+ * =========================================================================
+ */
 
 static void net_notify_event(struct os_usb_net_port *port, uint32_t events)
 {
   usb_net_sync_priv *priv;
   os_usb_net_listener *cb = NULL;
   uint32_t hit = 0u;
-  uint32_t wake_session = 0u;
-  uint32_t wake_listener = 0u;
   irqstate_t flags;
 
-  if (port == NULL || !port->initialized || events == 0u)
+  if (port == NULL || !usb_class_init_load_acq(&port->initialized) ||
+      events == 0u)
     {
       return;
     }
 
   priv = net_priv(port);
-  flags = spin_lock_irqsave(&priv->session.lock);
-  if (!port->resetting &&
-      port->listener != NULL && port->listener->on_event != NULL)
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  if (port->listener != NULL && port->listener->on_event != NULL)
     {
       hit = port->listener_mask & events;
-      if (hit != 0u && os_typed_session_try_enter_op_locked(&priv->session))
+      if (hit != 0u &&
+          os_typed_session_try_enter_listener_locked(&priv->sync.session,
+                                                     &priv->listener_slot))
         {
-          if (os_typed_listener_slot_enter_locked(&priv->listener_slot))
-            {
-              cb = port->listener;
-            }
-          else
-            {
-              wake_session = os_typed_session_leave_op_locked(&priv->session);
-            }
+          cb = port->listener;
         }
     }
-  spin_unlock_irqrestore(&priv->session.lock, flags);
-  os_typed_session_notify_quiesce(&priv->session, wake_session);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  if (cb == NULL)
+  if (cb != NULL)
     {
-      return;
+      cb->on_event(cb, hit);
+      os_typed_session_leave_listener(&priv->sync.session,
+                                      &priv->listener_slot);
     }
-
-  cb->on_event(cb, hit);
-
-  flags = spin_lock_irqsave(&priv->session.lock);
-  wake_listener = os_typed_listener_slot_leave_locked(&priv->listener_slot);
-  wake_session = os_typed_session_leave_op_locked(&priv->session);
-  spin_unlock_irqrestore(&priv->session.lock, flags);
-  os_typed_listener_slot_notify_quiesce(&priv->listener_slot, wake_listener);
-  os_typed_session_notify_quiesce(&priv->session, wake_session);
 }
 
-static os_result net_acquire_op(os_usb_net handle,
-                                bool allow_isr,
-                                struct os_usb_net_port **out_port)
+static void net_emit_link_down_and_txdone(struct os_usb_net_port *port,
+                                          bool was_up,
+                                          bool was_tx_busy)
 {
-  uint16_t slot = 0u;
-  uint16_t gen = 0u;
-  struct os_usb_net_port *port;
-  usb_net_sync_priv *priv;
-  os_result res;
-
-  *out_port = NULL;
-  if (!os_handle_unpack(handle.v, &slot, &gen))
+  if (was_tx_busy)
     {
-      return usb_net_res(OS_NOT_FOUND);
+      os_netdev_bridge_txdone(&port->bridge);
     }
 
-  port = find_net_port_by_slot(slot);
-  if (!is_net_port_ready(port))
+  if (was_up)
     {
-      return usb_net_res(OS_NOT_FOUND);
+      os_netdev_bridge_set_carrier(&port->bridge, false);
+      net_notify_event(port, OS_USB_NET_EV_LINK_DOWN);
     }
-
-  priv = net_priv(port);
-  res = os_typed_session_acquire_op(&priv->session, handle.v,
-                                    OS_DOMAIN_USB, allow_isr, NULL);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
-
-  *out_port = port;
-  return OS_RESULT_OK;
-}
-
-static void net_release_op(struct os_usb_net_port *port)
-{
-  usb_net_sync_priv *priv = net_priv(port);
-  os_typed_session_release_op(&priv->session);
 }
 
 /* =========================================================================
  * Bulk OUT RX Arm & Bounds-Safe NTB-16 Parser
- * ========================================================================= */
+ * =========================================================================
+ */
 
 static void net_arm_rx(struct os_usb_net_port *port)
 {
@@ -251,10 +184,10 @@ static void net_arm_rx(struct os_usb_net_port *port)
   uint32_t arm_gen = 0u;
   irqstate_t flags;
 
-  flags = spin_lock_irqsave(&priv->session.lock);
-  if (port->configured && port->link_up && !port->resetting &&
-      !port->rx_armed && port->rx_dgram_count == 0u &&
-      port->active_mps > 0u)
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  if (port->configured && port->link_up &&
+      !os_typed_session_is_resetting_locked(&priv->sync.session) &&
+      !port->rx_armed && port->rx_dgram_count == 0u && port->active_mps > 0u)
     {
       port->rx_armed = true;
       port->rx_accum_len = 0u;
@@ -263,7 +196,7 @@ static void net_arm_rx(struct os_usb_net_port *port)
       arm_gen = port->conn_gen;
       should_arm = true;
     }
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
   if (!should_arm)
     {
@@ -275,22 +208,33 @@ static void net_arm_rx(struct os_usb_net_port *port)
                        port->config.ntb_rx_buf,
                        arm_len).code != OS_OK)
     {
-      flags = spin_lock_irqsave(&priv->session.lock);
+      flags = spin_lock_irqsave(&priv->sync.session.lock);
       if (port->conn_gen == arm_gen)
         {
           port->rx_armed = false;
           port->rx_accum_len = 0u;
           port->rx_expected_len = 0u;
         }
-      spin_unlock_irqrestore(&priv->session.lock, flags);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
     }
 }
 
-static bool net_parse_ntb16(const uint8_t *buf,
-                            uint32_t rx_len,
-                            os_usb_net_rx_dgram out_dgrams[OS_USB_NET_MAX_RX_DATAGRAMS],
-                            uint8_t *out_count,
-                            uint32_t *out_dropped)
+static void net_record_malformed_and_rearm(struct os_usb_net_port *port)
+{
+  usb_net_sync_priv *priv = net_priv(port);
+  irqstate_t flags = spin_lock_irqsave(&priv->sync.session.lock);
+
+  port->rx_malformed_ntb = os_typed_sat_add_u32(port->rx_malformed_ntb, 1u);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+  net_arm_rx(port);
+}
+
+static bool net_parse_ntb16(
+  const uint8_t *buf,
+  uint32_t rx_len,
+  os_usb_net_rx_dgram out_dgrams[OS_USB_NET_MAX_RX_DATAGRAMS],
+  uint8_t *out_count,
+  uint32_t *out_dropped)
 {
   uint32_t sig;
   uint16_t hdr_len;
@@ -315,23 +259,15 @@ static bool net_parse_ntb16(const uint8_t *buf,
   block_len = os_usb_get_le16(&buf[8]);
   ndp_off = os_usb_get_le16(&buf[10]);
 
-  if (sig != OS_USB_NCM_NTH16_SIG ||
-      hdr_len != OS_USB_NCM_NTH16_LEN)
+  if (sig != OS_USB_NCM_NTH16_SIG || hdr_len != OS_USB_NCM_NTH16_LEN)
     {
       return false;
     }
 
   effective_block_len = (block_len == 0u) ? rx_len : (uint32_t)block_len;
   if (effective_block_len < OS_USB_NCM_NTH16_LEN ||
-      effective_block_len > rx_len)
-    {
-      return false;
-    }
-
-  if (ndp_off == 0u ||
-      ndp_off < OS_USB_NCM_NTH16_LEN ||
-      (ndp_off & 3u) != 0u ||
-      (uint32_t)ndp_off + OS_USB_NCM_NDP16_MIN_LEN > effective_block_len)
+      effective_block_len > rx_len ||
+      ndp_off == 0u)
     {
       return false;
     }
@@ -371,13 +307,9 @@ static bool net_parse_ntb16(const uint8_t *buf,
       ndp_len = os_usb_get_le16(&buf[ndp_off + 4u]);
       next_ndp = os_usb_get_le16(&buf[ndp_off + 6u]);
 
-      if (ndp_sig != OS_USB_NCM_NDP16_NOCRC_SIG &&
-          ndp_sig != OS_USB_NCM_NDP16_CRC_SIG)
-        {
-          return false;
-        }
-
-      if (ndp_len < OS_USB_NCM_NDP16_MIN_LEN ||
+      if ((ndp_sig != OS_USB_NCM_NDP16_NOCRC_SIG &&
+           ndp_sig != OS_USB_NCM_NDP16_CRC_SIG) ||
+          ndp_len < OS_USB_NCM_NDP16_MIN_LEN ||
           (ndp_len & 3u) != 0u ||
           (uint32_t)ndp_off + (uint32_t)ndp_len > effective_block_len)
         {
@@ -433,132 +365,85 @@ static bool net_parse_ntb16(const uint8_t *buf,
 }
 
 /* =========================================================================
- * Interrupt IN Notification Helpers (Win11 usbncm.sys Sequence)
- * ========================================================================= */
+ * Interrupt IN Notification Helper (Win11 usbncm.sys Sequence)
+ * =========================================================================
+ */
 
-static void net_send_network_connection(struct os_usb_net_port *port,
-                                        bool connected)
+static void net_send_notify(struct os_usb_net_port *port, uint8_t stage)
 {
   usb_net_sync_priv *priv = net_priv(port);
   uint8_t *buf = port->config.notify_buf;
   uint8_t ep_int = os_usb_ep_addr_in(port->config.ep_int_in);
+  uint32_t len;
   uint32_t gen;
   irqstate_t flags;
 
-  flags = spin_lock_irqsave(&priv->session.lock);
-  if (!port->configured || port->resetting || (connected && !port->link_up))
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  if (!port->configured || !port->link_up)
     {
       port->notify_stage = OS_USB_NET_NOTIFY_IDLE;
-      spin_unlock_irqrestore(&priv->session.lock, flags);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
       return;
     }
-  port->notify_stage = connected ? OS_USB_NET_NOTIFY_CONN : OS_USB_NET_NOTIFY_IDLE;
+
+  port->notify_stage = stage;
   gen = port->conn_gen;
 
   buf[0] = (uint8_t)(OS_USB_REQ_DIR_IN |
                      OS_USB_REQ_TYPE_CLASS |
                      OS_USB_REQ_RECIP_INTERFACE);
-  buf[1] = OS_USB_CDC_NOTIF_NETWORK_CONNECTION;
-  os_usb_put_le16(&buf[2], connected ? 1u : 0u);
   os_usb_put_le16(&buf[4], (uint16_t)port->config.first_interface);
-  os_usb_put_le16(&buf[6], 0u);
-  spin_unlock_irqrestore(&priv->session.lock, flags);
 
-  if (os_usb_dev_ep_tx(port->parent, ep_int, buf, 8u).code != OS_OK)
+  if (stage == OS_USB_NET_NOTIFY_SPEED)
     {
-      flags = spin_lock_irqsave(&priv->session.lock);
+      uint32_t bps = (port->speed == OS_USB_SPEED_HIGH)
+                       ? OS_USB_NCM_HS_LINK_BPS
+                       : OS_USB_NCM_FS_LINK_BPS;
+      buf[1] = OS_USB_CDC_NOTIF_CONN_SPEED_CHANGE;
+      os_usb_put_le16(&buf[2], 0u);
+      os_usb_put_le16(&buf[6], 8u);
+      os_usb_put_le32(&buf[8], bps);
+      os_usb_put_le32(&buf[12], bps);
+      len = OS_USB_NET_NOTIFY_SPEED_LEN;
+    }
+  else
+    {
+      buf[1] = OS_USB_CDC_NOTIF_NETWORK_CONNECTION;
+      os_usb_put_le16(&buf[2], 1u);
+      os_usb_put_le16(&buf[6], 0u);
+      len = OS_USB_NET_NOTIFY_CONN_LEN;
+    }
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+
+  if (os_usb_dev_ep_tx(port->parent, ep_int, buf, len).code != OS_OK)
+    {
+      flags = spin_lock_irqsave(&priv->sync.session.lock);
       if (port->conn_gen == gen)
         {
           port->notify_stage = OS_USB_NET_NOTIFY_IDLE;
         }
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-    }
-}
-
-static void net_send_speed_change(struct os_usb_net_port *port)
-{
-  usb_net_sync_priv *priv = net_priv(port);
-  uint8_t *buf = port->config.notify_buf;
-  uint8_t ep_int = os_usb_ep_addr_in(port->config.ep_int_in);
-  uint32_t bps;
-  uint32_t gen;
-  irqstate_t flags;
-
-  flags = spin_lock_irqsave(&priv->session.lock);
-  if (!port->configured || !port->link_up || port->resetting)
-    {
-      port->notify_stage = OS_USB_NET_NOTIFY_IDLE;
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      return;
-    }
-
-  bps = (port->speed == OS_USB_SPEED_HIGH)
-          ? OS_USB_NCM_HS_LINK_BPS
-          : OS_USB_NCM_FS_LINK_BPS;
-  port->notify_stage = OS_USB_NET_NOTIFY_SPEED;
-  gen = port->conn_gen;
-
-  buf[0] = (uint8_t)(OS_USB_REQ_DIR_IN |
-                     OS_USB_REQ_TYPE_CLASS |
-                     OS_USB_REQ_RECIP_INTERFACE);
-  buf[1] = OS_USB_CDC_NOTIF_CONN_SPEED_CHANGE;
-  os_usb_put_le16(&buf[2], 0u);
-  os_usb_put_le16(&buf[4], (uint16_t)port->config.first_interface);
-  os_usb_put_le16(&buf[6], 8u);
-  os_usb_put_le32(&buf[8], bps);
-  os_usb_put_le32(&buf[12], bps);
-  spin_unlock_irqrestore(&priv->session.lock, flags);
-
-  if (os_usb_dev_ep_tx(port->parent, ep_int, buf, 16u).code != OS_OK)
-    {
-      flags = spin_lock_irqsave(&priv->session.lock);
-      if (port->conn_gen == gen)
-        {
-          port->notify_stage = OS_USB_NET_NOTIFY_IDLE;
-        }
-      spin_unlock_irqrestore(&priv->session.lock, flags);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
     }
 }
 
 /* =========================================================================
  * Unified os_netdev_bridge Operations (Zero void*, OS_CONTAINER_OF)
- * ========================================================================= */
+ * =========================================================================
+ */
 
 static os_result usb_net_bridge_ifup(os_netdev_bridge *bridge)
 {
   struct os_usb_net_port *port =
     OS_CONTAINER_OF(bridge, struct os_usb_net_port, bridge);
-  usb_net_sync_priv *priv;
-  irqstate_t flags;
 
-  if (!port->initialized)
-    {
-      return usb_net_res(OS_UNAVAILABLE);
-    }
-
-  priv = net_priv(port);
-  flags = spin_lock_irqsave(&priv->session.lock);
-  port->if_up = true;
-  spin_unlock_irqrestore(&priv->session.lock, flags);
-  return OS_RESULT_OK;
+  return usb_class_init_load_acq(&port->initialized)
+           ? OS_RESULT_OK
+           : usb_class_res(OS_UNAVAILABLE);
 }
 
 static void usb_net_bridge_ifdown(os_netdev_bridge *bridge)
 {
-  struct os_usb_net_port *port =
-    OS_CONTAINER_OF(bridge, struct os_usb_net_port, bridge);
-  usb_net_sync_priv *priv;
-  irqstate_t flags;
-
-  if (!port->initialized)
-    {
-      return;
-    }
-
-  priv = net_priv(port);
-  flags = spin_lock_irqsave(&priv->session.lock);
-  port->if_up = false;
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  (void)bridge;
 }
 
 static os_result usb_net_bridge_tx_begin(os_netdev_bridge *bridge,
@@ -574,20 +459,22 @@ static os_result usb_net_bridge_tx_begin(os_netdev_bridge *bridge,
   uint8_t *buf;
   irqstate_t flags;
 
-  if (!port->initialized || out_dst == NULL || out_token == NULL)
+  if (!usb_class_init_load_acq(&port->initialized) ||
+      out_dst == NULL || out_token == NULL)
     {
-      return usb_net_res(OS_INVALID_ARGUMENT);
+      return usb_class_res(OS_INVALID_ARGUMENT);
     }
 
   priv = net_priv(port);
-  flags = spin_lock_irqsave(&priv->session.lock);
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
 
-  if (!port->configured || !port->link_up || port->resetting ||
+  if (!port->configured || !port->link_up ||
+      os_typed_session_is_resetting_locked(&priv->sync.session) ||
       port->active_mps == 0u || port->tx_busy || priv->tx_submitting)
     {
-      port->tx_busy_count++;
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      return usb_net_res(OS_BUSY);
+      port->tx_busy_count = os_typed_sat_add_u32(port->tx_busy_count, 1u);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      return usb_class_res(OS_BUSY);
     }
 
   ntb_len = OS_USB_NET_NTB_HDR_TOTAL + frame_len;
@@ -597,9 +484,10 @@ static os_result usb_net_bridge_tx_begin(os_netdev_bridge *bridge,
       ntb_len > port->config.ntb_tx_bytes ||
       ntb_len > UINT16_MAX)
     {
-      port->tx_dropped_frames++;
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      return usb_net_res(OS_INVALID_ARGUMENT);
+      port->tx_dropped_frames =
+        os_typed_sat_add_u32(port->tx_dropped_frames, 1u);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      return usb_class_res(OS_INVALID_ARGUMENT);
     }
 
   port->tx_busy = true;
@@ -609,22 +497,22 @@ static os_result usb_net_bridge_tx_begin(os_netdev_bridge *bridge,
   port->tx_pending_max_in = port->active_ntb_in_max;
   seq = port->tx_seq++;
   *out_token = port->conn_gen;
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  /* Pack NTH16 (12B) + 4B-aligned NDP16 (16B) at front of os_typed_dma_align_bytes()-aligned ntb_tx_buf */
+  /* Pack NTH16 (12B) + 4B-aligned NDP16 (16B) at front of ntb_tx_buf */
   buf = port->config.ntb_tx_buf;
   os_usb_put_le32(&buf[0], OS_USB_NCM_NTH16_SIG);
   os_usb_put_le16(&buf[4], OS_USB_NCM_NTH16_LEN);
   os_usb_put_le16(&buf[6], seq);
   os_usb_put_le16(&buf[8], (uint16_t)ntb_len);
-  os_usb_put_le16(&buf[10], OS_USB_NCM_NTH16_LEN); /* wNdpIndex = 12 (4B aligned) */
+  os_usb_put_le16(&buf[10], OS_USB_NCM_NTH16_LEN);
 
   os_usb_put_le32(&buf[12], OS_USB_NCM_NDP16_NOCRC_SIG);
-  os_usb_put_le16(&buf[16], OS_USB_NCM_NDP16_MIN_LEN); /* wLength = 16 */
-  os_usb_put_le16(&buf[18], 0u);                       /* wNextNdpIndex = 0 */
-  os_usb_put_le16(&buf[20], OS_USB_NET_NTB_HDR_TOTAL); /* dgram[0].offset = 28 */
-  os_usb_put_le16(&buf[22], (uint16_t)frame_len);      /* dgram[0].length */
-  os_usb_put_le16(&buf[24], 0u);                       /* terminator */
+  os_usb_put_le16(&buf[16], OS_USB_NCM_NDP16_MIN_LEN);
+  os_usb_put_le16(&buf[18], 0u);
+  os_usb_put_le16(&buf[20], OS_USB_NET_NTB_HDR_TOTAL);
+  os_usb_put_le16(&buf[22], (uint16_t)frame_len);
+  os_usb_put_le16(&buf[24], 0u);
   os_usb_put_le16(&buf[26], 0u);
 
   *out_dst = buf + OS_USB_NET_NTB_HDR_TOTAL;
@@ -638,20 +526,18 @@ static void usb_net_bridge_tx_abort(os_netdev_bridge *bridge, uint32_t token)
   usb_net_sync_priv *priv;
   irqstate_t flags;
 
-  if (!port->initialized)
+  if (!usb_class_init_load_acq(&port->initialized))
     {
       return;
     }
 
   priv = net_priv(port);
-  flags = spin_lock_irqsave(&priv->session.lock);
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
   if (port->conn_gen == token)
     {
-      port->tx_busy = false;
-      port->tx_need_zlp = false;
-      port->tx_frame_bytes = 0u;
+      net_clear_tx_locked(port);
     }
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 }
 
 static os_result usb_net_bridge_tx_commit(os_netdev_bridge *bridge,
@@ -664,36 +550,32 @@ static os_result usb_net_bridge_tx_commit(os_netdev_bridge *bridge,
   uint32_t ntb_len = OS_USB_NET_NTB_HDR_TOTAL + frame_len;
   uint16_t mps;
   uint32_t max_in;
-  bool need_zlp;
   os_result res;
   irqstate_t flags;
 
-  if (!port->initialized)
+  if (!usb_class_init_load_acq(&port->initialized))
     {
-      return usb_net_res(OS_INVALID_ARGUMENT);
+      return usb_class_res(OS_INVALID_ARGUMENT);
     }
 
   priv = net_priv(port);
-  flags = spin_lock_irqsave(&priv->session.lock);
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
   mps = port->tx_pending_mps;
   max_in = port->tx_pending_max_in;
-  if (port->conn_gen != token || !port->configured ||
-      !port->link_up || port->resetting || mps == 0u)
+  if (port->conn_gen != token || !port->configured || !port->link_up ||
+      os_typed_session_is_resetting_locked(&priv->sync.session) || mps == 0u)
     {
       if (port->conn_gen == token)
         {
-          port->tx_busy = false;
-          port->tx_need_zlp = false;
-          port->tx_frame_bytes = 0u;
+          net_clear_tx_locked(port);
         }
-      port->tx_busy_count++;
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      return usb_net_res(OS_BUSY);
+      port->tx_busy_count = os_typed_sat_add_u32(port->tx_busy_count, 1u);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      return usb_class_res(OS_BUSY);
     }
-  need_zlp = (ntb_len < max_in) && ((ntb_len % (uint32_t)mps) == 0u);
-  port->tx_need_zlp = need_zlp;
+  port->tx_need_zlp = (ntb_len < max_in) && ((ntb_len % (uint32_t)mps) == 0u);
   priv->tx_submitting = true;
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
   res = os_usb_dev_ep_tx(port->parent,
                          os_usb_ep_addr_in(port->config.ep_bulk_in),
@@ -701,37 +583,32 @@ static os_result usb_net_bridge_tx_commit(os_netdev_bridge *bridge,
                          ntb_len);
   if (res.code != OS_OK)
     {
-      flags = spin_lock_irqsave(&priv->session.lock);
+      flags = spin_lock_irqsave(&priv->sync.session.lock);
       priv->tx_submitting = false;
       if (port->conn_gen == token)
         {
-          port->tx_busy = false;
-          port->tx_need_zlp = false;
-          port->tx_frame_bytes = 0u;
+          net_clear_tx_locked(port);
         }
-      port->tx_busy_count++;
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      return usb_net_res(OS_BUSY);
+      port->tx_busy_count = os_typed_sat_add_u32(port->tx_busy_count, 1u);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      return usb_class_res(OS_BUSY);
     }
 
-  flags = spin_lock_irqsave(&priv->session.lock);
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
   if (port->conn_gen != token)
     {
-      /* Keep tx_submitting set while aborting the stale submission so no new
-       * TX can touch ntb_tx_buf or ep_in until the abort finishes.
-       */
-      spin_unlock_irqrestore(&priv->session.lock, flags);
+      /* Keep tx_submitting set while aborting the stale submission */
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
       os_usb_dev_ep_abort(port->parent,
                           os_usb_ep_addr_in(port->config.ep_bulk_in));
-      flags = spin_lock_irqsave(&priv->session.lock);
+      flags = spin_lock_irqsave(&priv->sync.session.lock);
       priv->tx_submitting = false;
-      port->tx_busy_count++;
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      return usb_net_res(OS_BUSY);
+      port->tx_busy_count = os_typed_sat_add_u32(port->tx_busy_count, 1u);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      return usb_class_res(OS_BUSY);
     }
   priv->tx_submitting = false;
-  spin_unlock_irqrestore(&priv->session.lock, flags);
-
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
   return OS_RESULT_OK;
 }
 
@@ -745,18 +622,19 @@ static bool usb_net_bridge_rx_peek(os_netdev_bridge *bridge,
   usb_net_sync_priv *priv;
   irqstate_t flags;
 
-  if (!port->initialized || out_frame == NULL ||
-      out_len == NULL || out_token == NULL)
+  if (!usb_class_init_load_acq(&port->initialized) ||
+      out_frame == NULL || out_len == NULL || out_token == NULL)
     {
       return false;
     }
 
   priv = net_priv(port);
-  flags = spin_lock_irqsave(&priv->session.lock);
-  if (!port->configured || !port->link_up || port->resetting ||
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  if (!port->configured || !port->link_up ||
+      os_typed_session_is_resetting_locked(&priv->sync.session) ||
       port->rx_dgram_head >= port->rx_dgram_count)
     {
-      spin_unlock_irqrestore(&priv->session.lock, flags);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
       return false;
     }
 
@@ -764,7 +642,7 @@ static bool usb_net_bridge_rx_peek(os_netdev_bridge *bridge,
                port->rx_dgrams[port->rx_dgram_head].offset;
   *out_len = port->rx_dgrams[port->rx_dgram_head].length;
   *out_token = port->conn_gen;
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
   return true;
 }
 
@@ -778,17 +656,18 @@ static void usb_net_bridge_rx_consume(os_netdev_bridge *bridge,
   bool should_rearm = false;
   irqstate_t flags;
 
-  if (!port->initialized)
+  if (!usb_class_init_load_acq(&port->initialized))
     {
       return;
     }
 
   priv = net_priv(port);
-  flags = spin_lock_irqsave(&priv->session.lock);
-  if (port->conn_gen != token || port->resetting ||
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  if (port->conn_gen != token ||
+      os_typed_session_is_resetting_locked(&priv->sync.session) ||
       port->rx_dgram_head >= port->rx_dgram_count)
     {
-      spin_unlock_irqrestore(&priv->session.lock, flags);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
       return;
     }
 
@@ -799,7 +678,8 @@ static void usb_net_bridge_rx_consume(os_netdev_bridge *bridge,
     }
   else
     {
-      port->rx_dropped_frames++;
+      port->rx_dropped_frames =
+        os_typed_sat_add_u32(port->rx_dropped_frames, 1u);
     }
 
   port->rx_dgram_head++;
@@ -809,7 +689,7 @@ static void usb_net_bridge_rx_consume(os_netdev_bridge *bridge,
       port->rx_dgram_count = 0u;
       should_rearm = port->configured && port->link_up;
     }
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
   if (should_rearm)
     {
@@ -834,8 +714,21 @@ static const os_netdev_bridge_ops g_usb_net_bridge_ops =
 };
 
 /* =========================================================================
- * USB Function Callbacks (CDC-NCM 1.0)
- * ========================================================================= */
+ * USB Function Callbacks (CDC-NCM 1.0, Protected by v3 Disconnect-First)
+ * =========================================================================
+ */
+
+static void net_reset_data_state_locked(struct os_usb_net_port *port)
+{
+  net_clear_tx_locked(port);
+  port->rx_armed = false;
+  port->rx_accum_len = 0u;
+  port->rx_expected_len = 0u;
+  port->rx_dgram_head = 0u;
+  port->rx_dgram_count = 0u;
+  port->notify_stage = OS_USB_NET_NOTIFY_IDLE;
+  port->conn_gen++;
+}
 
 static void net_handle_link_down_locked(struct os_usb_net_port *port,
                                         bool clear_config,
@@ -846,19 +739,10 @@ static void net_handle_link_down_locked(struct os_usb_net_port *port,
   *out_was_tx_busy = port->tx_busy;
   port->data_alt = 0u;
   port->link_up = false;
-  port->tx_busy = false;
-  port->tx_need_zlp = false;
-  port->tx_frame_bytes = 0u;
-  port->rx_armed = false;
-  port->rx_accum_len = 0u;
-  port->rx_expected_len = 0u;
-  port->rx_dgram_head = 0u;
-  port->rx_dgram_count = 0u;
-  port->notify_stage = OS_USB_NET_NOTIFY_IDLE;
-  port->conn_gen++;
+  net_reset_data_state_locked(port);
   if (*out_was_up)
     {
-      port->link_changes++;
+      port->link_changes = os_typed_sat_add_u32(port->link_changes, 1u);
     }
   if (clear_config)
     {
@@ -869,6 +753,21 @@ static void net_handle_link_down_locked(struct os_usb_net_port *port,
     }
 }
 
+static void net_link_down_and_emit(struct os_usb_net_port *port,
+                                   bool clear_config)
+{
+  usb_net_sync_priv *priv = net_priv(port);
+  bool was_up = false;
+  bool was_tx_busy = false;
+  irqstate_t flags;
+
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  net_handle_link_down_locked(port, clear_config, &was_up, &was_tx_busy);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+
+  net_emit_link_down_and_txdone(port, was_up, was_tx_busy);
+}
+
 static os_result net_fn_set_config(os_usb_function *fn,
                                    bool active,
                                    os_usb_speed speed)
@@ -876,136 +775,112 @@ static os_result net_fn_set_config(os_usb_function *fn,
   struct os_usb_net_port *port =
     OS_CONTAINER_OF(fn, struct os_usb_net_port, fn);
   usb_net_sync_priv *priv = net_priv(port);
+  os_usb_dev_port *parent = port->parent;
   uint16_t active_mps;
-  os_result res;
+  uint8_t ep_int;
   bool was_up = false;
   bool was_tx_busy = false;
+  os_result res;
   irqstate_t flags;
 
   if (!active)
     {
-      flags = spin_lock_irqsave(&priv->session.lock);
-      net_handle_link_down_locked(port, true, &was_up, &was_tx_busy);
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-
-      if (was_tx_busy)
-        {
-          os_netdev_bridge_txdone(&port->bridge);
-        }
-      if (was_up)
-        {
-          os_netdev_bridge_set_carrier(&port->bridge, false);
-          net_notify_event(port, OS_USB_NET_EV_LINK_DOWN);
-        }
+      net_link_down_and_emit(port, true);
       return OS_RESULT_OK;
     }
 
-  active_mps = (speed == OS_USB_SPEED_HIGH)
-                 ? port->config.hs_mps
-                 : port->config.fs_mps;
+  if (parent == NULL || !usb_class_init_load_acq(&port->initialized))
+    {
+      return usb_class_res(OS_UNAVAILABLE);
+    }
+
+  active_mps = usb_class_active_mps(speed, port->config.fs_mps,
+                                    port->config.hs_mps);
   if (active_mps == 0u ||
       (uint32_t)active_mps > port->config.ntb_rx_bytes ||
       (uint32_t)active_mps > port->config.ntb_tx_bytes)
     {
-      return usb_net_res(OS_INVALID_ARGUMENT);
+      return usb_class_res(OS_INVALID_ARGUMENT);
     }
 
-  /* Data Interface starts in Alt 0 (0 endpoints, link down); only open Int IN. */
-  res = os_usb_dev_ep_open(port->parent, fn,
-                           os_usb_ep_addr_in(port->config.ep_int_in),
-                           OS_USB_EP_TYPE_INTERRUPT,
-                           OS_USB_INT_DEFAULT_MPS);
+  ep_int = os_usb_ep_addr_in(port->config.ep_int_in);
+
+  /* Data Interface starts in Alt 0 (0 endpoints, link down); open Int IN */
+  res = os_usb_dev_ep_open(parent, fn, ep_int,
+                           OS_USB_EP_TYPE_INTERRUPT, OS_USB_INT_DEFAULT_MPS);
   if (res.code != OS_OK)
     {
-      return usb_net_norm_res(res);
+      return usb_class_norm_res(res);
     }
 
-  flags = spin_lock_irqsave(&priv->session.lock);
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
   net_handle_link_down_locked(port, false, &was_up, &was_tx_busy);
   port->configured = true;
   port->speed = speed;
   port->active_mps = active_mps;
   port->active_ntb_in_max = port->config.ntb_in_max_bytes;
   port->tx_seq = 0u;
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  if (was_tx_busy)
-    {
-      os_netdev_bridge_txdone(&port->bridge);
-    }
-  if (was_up)
-    {
-      os_netdev_bridge_set_carrier(&port->bridge, false);
-      net_notify_event(port, OS_USB_NET_EV_LINK_DOWN);
-    }
-
+  net_emit_link_down_and_txdone(port, was_up, was_tx_busy);
   return OS_RESULT_OK;
 }
 
-static os_result net_fn_set_interface(os_usb_function *fn,
-                                      uint8_t iface,
-                                      uint8_t alt)
+static os_result net_set_data_alt0(struct os_usb_net_port *port,
+                                   uint8_t ep_int,
+                                   uint8_t ep_in,
+                                   uint8_t ep_out)
 {
-  struct os_usb_net_port *port =
-    OS_CONTAINER_OF(fn, struct os_usb_net_port, fn);
   usb_net_sync_priv *priv = net_priv(port);
-  uint8_t comm_if = port->config.first_interface;
-  uint8_t data_if = (uint8_t)(comm_if + 1u);
-  uint8_t ep_int = os_usb_ep_addr_in(port->config.ep_int_in);
-  uint8_t ep_in = os_usb_ep_addr_in(port->config.ep_bulk_in);
-  uint8_t ep_out = os_usb_ep_addr_out(port->config.ep_bulk_out);
+  os_usb_dev_port *parent = port->parent;
+  bool was_up = false;
+  bool was_tx_busy = false;
+  bool close_bulk;
+  irqstate_t flags;
+
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  close_bulk = (port->data_alt == 1u);
+  net_handle_link_down_locked(port, false, &was_up, &was_tx_busy);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+
+  if (parent != NULL)
+    {
+      os_usb_dev_ep_abort(parent, ep_int);
+      if (close_bulk)
+        {
+          usb_class_close_ep_pair(parent, ep_in, ep_out, true);
+        }
+    }
+
+  net_emit_link_down_and_txdone(port, was_up, was_tx_busy);
+  return OS_RESULT_OK;
+}
+
+static os_result net_set_data_alt1(struct os_usb_net_port *port,
+                                   os_usb_function *fn,
+                                   uint8_t ep_int,
+                                   uint8_t ep_in,
+                                   uint8_t ep_out)
+{
+  usb_net_sync_priv *priv = net_priv(port);
+  os_usb_dev_port *parent = port->parent;
   uint16_t mps;
   bool was_up = false;
   bool was_tx_busy = false;
-  bool reopen_eps = false;
+  bool reopen_eps;
   os_result res;
   irqstate_t flags;
 
-  if (iface == comm_if)
+  if (parent == NULL || !usb_class_init_load_acq(&port->initialized))
     {
-      return alt == 0u ? OS_RESULT_OK : usb_net_res(OS_INVALID_ARGUMENT);
+      return usb_class_res(OS_UNAVAILABLE);
     }
 
-  if (iface != data_if || alt > 1u)
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  if (!port->configured || port->active_mps == 0u)
     {
-      return usb_net_res(OS_INVALID_ARGUMENT);
-    }
-
-  if (alt == 0u)
-    {
-      flags = spin_lock_irqsave(&priv->session.lock);
-      reopen_eps = (port->data_alt == 1u);
-      net_handle_link_down_locked(port, false, &was_up, &was_tx_busy);
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-
-      os_usb_dev_ep_abort(port->parent, ep_int);
-      if (reopen_eps)
-        {
-          os_usb_dev_ep_abort(port->parent, ep_in);
-          os_usb_dev_ep_abort(port->parent, ep_out);
-          os_usb_dev_ep_close(port->parent, ep_in);
-          os_usb_dev_ep_close(port->parent, ep_out);
-        }
-
-      if (was_tx_busy)
-        {
-          os_netdev_bridge_txdone(&port->bridge);
-        }
-      if (was_up)
-        {
-          os_netdev_bridge_set_carrier(&port->bridge, false);
-          net_notify_event(port, OS_USB_NET_EV_LINK_DOWN);
-        }
-
-      return OS_RESULT_OK;
-    }
-
-  /* alt == 1: activate Bulk IN & Bulk OUT endpoints and bring link UP */
-  flags = spin_lock_irqsave(&priv->session.lock);
-  if (!port->configured || port->resetting || port->active_mps == 0u)
-    {
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      return usb_net_res(OS_DISCONNECTED);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      return usb_class_res(OS_DISCONNECTED);
     }
   mps = port->active_mps;
   reopen_eps = (port->data_alt == 1u);
@@ -1013,74 +888,35 @@ static os_result net_fn_set_interface(os_usb_function *fn,
     {
       net_handle_link_down_locked(port, false, &was_up, &was_tx_busy);
     }
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
   if (reopen_eps)
     {
-      os_usb_dev_ep_abort(port->parent, ep_in);
-      os_usb_dev_ep_abort(port->parent, ep_out);
-      os_usb_dev_ep_close(port->parent, ep_in);
-      os_usb_dev_ep_close(port->parent, ep_out);
+      usb_class_close_ep_pair(parent, ep_in, ep_out, true);
     }
 
-  res = os_usb_dev_ep_open(port->parent, fn, ep_in,
-                           OS_USB_EP_TYPE_BULK, mps);
+  res = os_usb_dev_ep_open(parent, fn, ep_in, OS_USB_EP_TYPE_BULK, mps);
   if (res.code != OS_OK)
     {
-      if (reopen_eps)
-        {
-          if (was_tx_busy)
-            {
-              os_netdev_bridge_txdone(&port->bridge);
-            }
-          if (was_up)
-            {
-              os_netdev_bridge_set_carrier(&port->bridge, false);
-              net_notify_event(port, OS_USB_NET_EV_LINK_DOWN);
-            }
-        }
-      return usb_net_norm_res(res);
+      res = usb_class_norm_res(res);
+      goto fail_reopen;
     }
 
-  res = os_usb_dev_ep_open(port->parent, fn, ep_out,
-                           OS_USB_EP_TYPE_BULK, mps);
+  res = os_usb_dev_ep_open(parent, fn, ep_out, OS_USB_EP_TYPE_BULK, mps);
   if (res.code != OS_OK)
     {
-      os_usb_dev_ep_close(port->parent, ep_in);
-      if (reopen_eps)
-        {
-          if (was_tx_busy)
-            {
-              os_netdev_bridge_txdone(&port->bridge);
-            }
-          if (was_up)
-            {
-              os_netdev_bridge_set_carrier(&port->bridge, false);
-              net_notify_event(port, OS_USB_NET_EV_LINK_DOWN);
-            }
-        }
-      return usb_net_norm_res(res);
+      os_usb_dev_ep_close(parent, ep_in);
+      res = usb_class_norm_res(res);
+      goto fail_reopen;
     }
 
-  flags = spin_lock_irqsave(&priv->session.lock);
-  if (!port->configured || port->resetting)
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  if (!port->configured)
     {
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      os_usb_dev_ep_close(port->parent, ep_out);
-      os_usb_dev_ep_close(port->parent, ep_in);
-      if (reopen_eps)
-        {
-          if (was_tx_busy)
-            {
-              os_netdev_bridge_txdone(&port->bridge);
-            }
-          if (was_up)
-            {
-              os_netdev_bridge_set_carrier(&port->bridge, false);
-              net_notify_event(port, OS_USB_NET_EV_LINK_DOWN);
-            }
-        }
-      return usb_net_res(OS_DISCONNECTED);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      usb_class_close_ep_pair(parent, ep_in, ep_out, false);
+      res = usb_class_res(OS_DISCONNECTED);
+      goto fail_reopen;
     }
   if (!reopen_eps)
     {
@@ -1089,37 +925,59 @@ static os_result net_fn_set_interface(os_usb_function *fn,
     }
   port->data_alt = 1u;
   port->link_up = true;
-  port->tx_busy = false;
-  port->tx_need_zlp = false;
-  port->tx_frame_bytes = 0u;
-  port->rx_armed = false;
-  port->rx_accum_len = 0u;
-  port->rx_expected_len = 0u;
-  port->rx_dgram_head = 0u;
-  port->rx_dgram_count = 0u;
-  port->notify_stage = OS_USB_NET_NOTIFY_IDLE;
-  port->conn_gen++;
+  net_reset_data_state_locked(port);
   if (!was_up)
     {
-      port->link_changes++;
+      port->link_changes = os_typed_sat_add_u32(port->link_changes, 1u);
     }
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
   if (was_tx_busy)
     {
       os_netdev_bridge_txdone(&port->bridge);
     }
 
-  /* Abort any stale Interrupt IN notification, arm Bulk OUT Stage 1, and send
-   * SPEED_CHANGE -> NETWORK_CONNECTION(1) (Windows usbncm.sys reads link speed
-   * before transitioning NDIS to Connected).
+  /* Abort stale Int IN, arm Bulk OUT Stage 1, and send SPEED_CHANGE first
+   * (Windows usbncm.sys reads link speed before NETWORK_CONNECTION(1)).
    */
-  os_usb_dev_ep_abort(port->parent, ep_int);
+  os_usb_dev_ep_abort(parent, ep_int);
   net_arm_rx(port);
-  net_send_speed_change(port);
+  net_send_notify(port, OS_USB_NET_NOTIFY_SPEED);
   os_netdev_bridge_set_carrier(&port->bridge, true);
   net_notify_event(port, OS_USB_NET_EV_LINK_UP);
   return OS_RESULT_OK;
+
+fail_reopen:
+  if (reopen_eps)
+    {
+      net_emit_link_down_and_txdone(port, was_up, was_tx_busy);
+    }
+  return res;
+}
+
+static os_result net_fn_set_interface(os_usb_function *fn,
+                                      uint8_t iface,
+                                      uint8_t alt)
+{
+  struct os_usb_net_port *port =
+    OS_CONTAINER_OF(fn, struct os_usb_net_port, fn);
+  uint8_t comm_if = port->config.first_interface;
+  uint8_t ep_int = os_usb_ep_addr_in(port->config.ep_int_in);
+  uint8_t ep_in = os_usb_ep_addr_in(port->config.ep_bulk_in);
+  uint8_t ep_out = os_usb_ep_addr_out(port->config.ep_bulk_out);
+
+  if (iface == comm_if)
+    {
+      return alt == 0u ? OS_RESULT_OK : usb_class_res(OS_INVALID_ARGUMENT);
+    }
+
+  if (iface != (uint8_t)(comm_if + 1u) || alt > 1u)
+    {
+      return usb_class_res(OS_INVALID_ARGUMENT);
+    }
+
+  return (alt == 0u) ? net_set_data_alt0(port, ep_int, ep_in, ep_out)
+                     : net_set_data_alt1(port, fn, ep_int, ep_in, ep_out);
 }
 
 static os_result net_fn_get_interface(os_usb_function *fn,
@@ -1133,7 +991,7 @@ static os_result net_fn_get_interface(os_usb_function *fn,
 
   if (out_alt == NULL)
     {
-      return usb_net_res(OS_INVALID_ARGUMENT);
+      return usb_class_res(OS_INVALID_ARGUMENT);
     }
 
   if (iface == port->config.first_interface)
@@ -1144,13 +1002,13 @@ static os_result net_fn_get_interface(os_usb_function *fn,
 
   if (iface == (uint8_t)(port->config.first_interface + 1u))
     {
-      flags = spin_lock_irqsave(&priv->session.lock);
+      flags = spin_lock_irqsave(&priv->sync.session.lock);
       *out_alt = port->data_alt;
-      spin_unlock_irqrestore(&priv->session.lock, flags);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
       return OS_RESULT_OK;
     }
 
-  return usb_net_res(OS_INVALID_ARGUMENT);
+  return usb_class_res(OS_INVALID_ARGUMENT);
 }
 
 static os_result net_fn_class_setup(os_usb_function *fn,
@@ -1167,7 +1025,7 @@ static os_result net_fn_class_setup(os_usb_function *fn,
 
   if (setup == NULL || out_len == NULL)
     {
-      return usb_net_res(OS_INVALID_ARGUMENT);
+      return usb_class_res(OS_INVALID_ARGUMENT);
     }
 
   *out_len = 0u;
@@ -1177,7 +1035,7 @@ static os_result net_fn_class_setup(os_usb_function *fn,
         OS_USB_REQ_RECIP_INTERFACE ||
       setup->w_index != (uint16_t)port->config.first_interface)
     {
-      return usb_net_res(OS_INVALID_ARGUMENT);
+      return usb_class_res(OS_INVALID_ARGUMENT);
     }
 
   is_in = (setup->bm_request_type & OS_USB_REQ_DIR_MASK) == OS_USB_REQ_DIR_IN;
@@ -1188,20 +1046,20 @@ static os_result net_fn_class_setup(os_usb_function *fn,
         if (!is_in || setup->w_value != 0u || data == NULL ||
             data_len < OS_USB_NCM_NTB_PARAMS_LEN)
           {
-            return usb_net_res(OS_INVALID_ARGUMENT);
+            return usb_class_res(OS_INVALID_ARGUMENT);
           }
 
-        os_usb_put_le16(&data[0], OS_USB_NCM_NTB_PARAMS_LEN); /* wLength = 28 */
-        os_usb_put_le16(&data[2], 0x0001u);                   /* NTB-16 only */
+        os_usb_put_le16(&data[0], OS_USB_NCM_NTB_PARAMS_LEN);
+        os_usb_put_le16(&data[2], 0x0001u); /* NTB-16 only */
         os_usb_put_le32(&data[4], port->config.ntb_in_max_bytes);
-        os_usb_put_le16(&data[8], 4u);                        /* wNdpInDivisor = 4 */
-        os_usb_put_le16(&data[10], 0u);                       /* wNdpInPayloadRemainder = 0 */
-        os_usb_put_le16(&data[12], 4u);                       /* wNdpInAlignment = 4 */
-        os_usb_put_le16(&data[14], 0u);                       /* wReserved */
+        os_usb_put_le16(&data[8], 4u);      /* wNdpInDivisor */
+        os_usb_put_le16(&data[10], 0u);     /* wNdpInPayloadRemainder */
+        os_usb_put_le16(&data[12], 4u);     /* wNdpInAlignment */
+        os_usb_put_le16(&data[14], 0u);     /* wReserved */
         os_usb_put_le32(&data[16], port->config.ntb_out_max_bytes);
-        os_usb_put_le16(&data[20], 4u);                       /* wNdpOutDivisor = 4 */
-        os_usb_put_le16(&data[22], 0u);                       /* wNdpOutPayloadRemainder = 0 */
-        os_usb_put_le16(&data[24], 4u);                       /* wNdpOutAlignment = 4 */
+        os_usb_put_le16(&data[20], 4u);     /* wNdpOutDivisor */
+        os_usb_put_le16(&data[22], 0u);     /* wNdpOutPayloadRemainder */
+        os_usb_put_le16(&data[24], 4u);     /* wNdpOutAlignment */
         os_usb_put_le16(&data[26], OS_USB_NET_NTB_OUT_MAX_DGRM);
         *out_len = OS_USB_NCM_NTB_PARAMS_LEN;
         return OS_RESULT_OK;
@@ -1209,27 +1067,25 @@ static os_result net_fn_class_setup(os_usb_function *fn,
       case OS_USB_CDC_REQ_GET_NTB_FORMAT:
         if (!is_in || setup->w_value != 0u || data == NULL || data_len < 2u)
           {
-            return usb_net_res(OS_INVALID_ARGUMENT);
+            return usb_class_res(OS_INVALID_ARGUMENT);
           }
         os_usb_put_le16(data, 0x0000u); /* NTB-16 */
         *out_len = 2u;
         return OS_RESULT_OK;
 
       case OS_USB_CDC_REQ_SET_NTB_FORMAT:
-        if (is_in || setup->w_length != 0u || setup->w_value != 0x0000u)
-          {
-            return usb_net_res(OS_INVALID_ARGUMENT);
-          }
-        return OS_RESULT_OK;
+        return (is_in || setup->w_length != 0u || setup->w_value != 0x0000u)
+                 ? usb_class_res(OS_INVALID_ARGUMENT)
+                 : OS_RESULT_OK;
 
       case OS_USB_CDC_REQ_GET_NTB_INPUT_SIZE:
         if (!is_in || setup->w_value != 0u || data == NULL || data_len < 4u)
           {
-            return usb_net_res(OS_INVALID_ARGUMENT);
+            return usb_class_res(OS_INVALID_ARGUMENT);
           }
-        flags = spin_lock_irqsave(&priv->session.lock);
+        flags = spin_lock_irqsave(&priv->sync.session.lock);
         os_usb_put_le32(data, port->active_ntb_in_max);
-        spin_unlock_irqrestore(&priv->session.lock, flags);
+        spin_unlock_irqrestore(&priv->sync.session.lock, flags);
         *out_len = 4u;
         return OS_RESULT_OK;
 
@@ -1239,38 +1095,34 @@ static os_result net_fn_class_setup(os_usb_function *fn,
 
           if (is_in || setup->w_value != 0u || data == NULL || data_len != 4u)
             {
-              return usb_net_res(OS_INVALID_ARGUMENT);
+              return usb_class_res(OS_INVALID_ARGUMENT);
             }
 
           req_size = os_usb_get_le32(data);
           if (req_size < OS_USB_NET_NTB_MIN_BYTES ||
               req_size > port->config.ntb_in_max_bytes)
             {
-              return usb_net_res(OS_INVALID_ARGUMENT);
+              return usb_class_res(OS_INVALID_ARGUMENT);
             }
 
-          flags = spin_lock_irqsave(&priv->session.lock);
+          flags = spin_lock_irqsave(&priv->sync.session.lock);
           port->active_ntb_in_max = req_size;
-          spin_unlock_irqrestore(&priv->session.lock, flags);
+          spin_unlock_irqrestore(&priv->sync.session.lock, flags);
           return OS_RESULT_OK;
         }
 
       case OS_USB_CDC_REQ_SET_ETH_PACKET_FILTER:
-        if (is_in || setup->w_length != 0u)
-          {
-            return usb_net_res(OS_INVALID_ARGUMENT);
-          }
-        flags = spin_lock_irqsave(&priv->session.lock);
-        port->packet_filter = setup->w_value;
-        spin_unlock_irqrestore(&priv->session.lock, flags);
-        return OS_RESULT_OK;
+        /* Silent ACK (NCM device passes all frames to host/stack filter) */
+        return (is_in || setup->w_length != 0u)
+                 ? usb_class_res(OS_INVALID_ARGUMENT)
+                 : OS_RESULT_OK;
 
       case OS_USB_CDC_REQ_GET_NET_ADDRESS:
         if (!is_in || setup->w_value != 0u || data == NULL || data_len < 6u)
           {
-            return usb_net_res(OS_INVALID_ARGUMENT);
+            return usb_class_res(OS_INVALID_ARGUMENT);
           }
-        /* GET_NET_ADDRESS reports the HOST-side NIC MAC matching iMACAddress */
+        /* Report the HOST-side NIC MAC matching iMACAddress */
         memcpy(data, port->config.mac.data, 6u);
         *out_len = 6u;
         return OS_RESULT_OK;
@@ -1278,14 +1130,14 @@ static os_result net_fn_class_setup(os_usb_function *fn,
       case OS_USB_CDC_REQ_GET_MAX_DATAGRAM_SIZE:
         if (!is_in || setup->w_value != 0u || data == NULL || data_len < 2u)
           {
-            return usb_net_res(OS_INVALID_ARGUMENT);
+            return usb_class_res(OS_INVALID_ARGUMENT);
           }
         os_usb_put_le16(data, OS_USB_NET_ETH_MAX_LEN);
         *out_len = 2u;
         return OS_RESULT_OK;
 
       default:
-        return usb_net_res(OS_UNSUPPORTED);
+        return usb_class_res(OS_UNSUPPORTED);
     }
 }
 
@@ -1296,16 +1148,19 @@ static void net_fn_on_ep_in_done(os_usb_function *fn,
   struct os_usb_net_port *port =
     OS_CONTAINER_OF(fn, struct os_usb_net_port, fn);
   usb_net_sync_priv *priv = net_priv(port);
+  bool send_zlp = false;
+  bool notify_txdone = false;
+  uint32_t gen = 0u;
   irqstate_t flags;
   (void)xferred;
 
-  /* 1. Interrupt IN notification sequence completion: SPEED_CHANGE -> NETWORK_CONNECTION(1) */
+  /* 1. Interrupt IN notification sequence: SPEED_CHANGE -> NETWORK_CONNECTION */
   if (ep_in == os_usb_ep_addr_in(port->config.ep_int_in))
     {
       bool send_conn = false;
 
-      flags = spin_lock_irqsave(&priv->session.lock);
-      if (port->configured && port->link_up && !port->resetting &&
+      flags = spin_lock_irqsave(&priv->sync.session.lock);
+      if (port->configured && port->link_up &&
           port->notify_stage == OS_USB_NET_NOTIFY_SPEED)
         {
           send_conn = true;
@@ -1314,82 +1169,202 @@ static void net_fn_on_ep_in_done(os_usb_function *fn,
         {
           port->notify_stage = OS_USB_NET_NOTIFY_IDLE;
         }
-      spin_unlock_irqrestore(&priv->session.lock, flags);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
       if (send_conn)
         {
-          net_send_network_connection(port, true);
+          net_send_notify(port, OS_USB_NET_NOTIFY_CONN);
         }
       return;
     }
 
-  /* 2. Bulk IN NTB-16 data transfer completion */
+  /* 2. Bulk IN NTB-16 completion */
   if (ep_in != os_usb_ep_addr_in(port->config.ep_bulk_in))
     {
       return;
     }
 
-  {
-    bool send_zlp = false;
-    bool notify_txdone = false;
-    uint32_t gen = 0u;
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  if (!port->configured || !port->link_up)
+    {
+      notify_txdone = port->tx_busy;
+      net_clear_tx_locked(port);
+    }
+  else if (port->tx_need_zlp)
+    {
+      port->tx_need_zlp = false;
+      gen = port->conn_gen;
+      send_zlp = true;
+    }
+  else if (port->tx_busy)
+    {
+      uint32_t fbytes = port->tx_frame_bytes;
+      net_clear_tx_locked(port);
+      if (fbytes > 0u)
+        {
+          port->tx_frames++;
+          port->tx_bytes += fbytes;
+          port->tx_ntb_count = os_typed_sat_add_u32(port->tx_ntb_count, 1u);
+        }
+      notify_txdone = true;
+    }
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-    flags = spin_lock_irqsave(&priv->session.lock);
-    if (!port->configured || !port->link_up || port->resetting)
-      {
-        bool was_tx_busy = port->tx_busy;
-        port->tx_busy = false;
-        port->tx_need_zlp = false;
-        port->tx_frame_bytes = 0u;
-        spin_unlock_irqrestore(&priv->session.lock, flags);
-        if (was_tx_busy)
-          {
-            os_netdev_bridge_txdone(&port->bridge);
-          }
-        return;
-      }
+  if (send_zlp)
+    {
+      if (os_usb_dev_ep_tx(port->parent, ep_in, NULL, 0u).code != OS_OK)
+        {
+          bool drop_notify = false;
+          flags = spin_lock_irqsave(&priv->sync.session.lock);
+          if (port->conn_gen == gen && port->tx_busy)
+            {
+              net_clear_tx_locked(port);
+              drop_notify = true;
+            }
+          spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+          if (drop_notify)
+            {
+              os_netdev_bridge_txdone(&port->bridge);
+            }
+        }
+      return;
+    }
 
-    if (port->tx_need_zlp)
-      {
-        port->tx_need_zlp = false;
-        gen = port->conn_gen;
-        send_zlp = true;
-      }
-    else if (port->tx_busy)
-      {
-        port->tx_busy = false;
-        if (port->tx_frame_bytes > 0u)
-          {
-            port->tx_frames++;
-            port->tx_bytes += port->tx_frame_bytes;
-            port->tx_ntb_count++;
-            port->tx_frame_bytes = 0u;
-          }
-        notify_txdone = true;
-      }
-    spin_unlock_irqrestore(&priv->session.lock, flags);
+  if (notify_txdone)
+    {
+      os_netdev_bridge_txdone(&port->bridge);
+    }
+}
 
-    if (send_zlp)
-      {
-        if (os_usb_dev_ep_tx(port->parent, ep_in, NULL, 0u).code != OS_OK)
-          {
-            flags = spin_lock_irqsave(&priv->session.lock);
-            if (port->conn_gen == gen)
-              {
-                port->tx_busy = false;
-                port->tx_frame_bytes = 0u;
-              }
-            spin_unlock_irqrestore(&priv->session.lock, flags);
-            os_netdev_bridge_txdone(&port->bridge);
-          }
-        return;
-      }
+/* Stage 1 (initial active_mps packet): validate NTH16, arm MPS-aligned Stage 2
+ * when more data remains, or output total_len when the NTB is complete.
+ */
+static bool net_rx_handle_stage1(struct os_usb_net_port *port,
+                                 uint8_t ep_out,
+                                 uint16_t active_mps,
+                                 uint32_t gen,
+                                 uint32_t xferred,
+                                 uint32_t *out_total_len)
+{
+  usb_net_sync_priv *priv = net_priv(port);
+  uint32_t sig;
+  uint16_t hdr_len;
+  uint16_t block_len;
+  uint32_t arm_rem = 0u;
+  uint32_t next_expected = 0u;
 
-    if (notify_txdone)
-      {
-        os_netdev_bridge_txdone(&port->bridge);
-      }
-  }
+  if (xferred == 0u)
+    {
+      /* Stray trailing ZLP (Linux/macOS/Win11): absorb and re-arm Stage 1 */
+      net_arm_rx(port);
+      return false;
+    }
+
+  if (xferred < OS_USB_NCM_NTH16_LEN || xferred > port->config.ntb_rx_bytes)
+    {
+      net_record_malformed_and_rearm(port);
+      return false;
+    }
+
+  sig = os_usb_get_le32(&port->config.ntb_rx_buf[0]);
+  hdr_len = os_usb_get_le16(&port->config.ntb_rx_buf[4]);
+  block_len = os_usb_get_le16(&port->config.ntb_rx_buf[8]);
+
+  if (sig != OS_USB_NCM_NTH16_SIG ||
+      hdr_len != OS_USB_NCM_NTH16_LEN ||
+      (uint32_t)block_len > port->config.ntb_out_max_bytes ||
+      (block_len > 0u && block_len < OS_USB_NCM_NTH16_LEN))
+    {
+      net_record_malformed_and_rearm(port);
+      return false;
+    }
+
+  if (xferred == (uint32_t)active_mps &&
+      (uint32_t)active_mps < port->config.ntb_rx_bytes)
+    {
+      uint32_t max_rem = ((port->config.ntb_rx_bytes - xferred) /
+                          (uint32_t)active_mps) * (uint32_t)active_mps;
+      if (block_len == 0u)
+        {
+          /* CDC-NCM 1.0 §3.2.1 dynamic short-packet termination mode */
+          arm_rem = max_rem;
+          next_expected = 0u;
+        }
+      else if ((uint32_t)block_len > xferred)
+        {
+          /* MPS-aligned remainder completes exact N*MPS NTB without ZLP wait */
+          uint32_t rem = (uint32_t)block_len - xferred;
+          arm_rem = usb_class_align_up_u32(rem, (uint32_t)active_mps);
+          if (arm_rem == 0u || arm_rem > max_rem)
+            {
+              arm_rem = max_rem;
+            }
+          next_expected = (uint32_t)block_len;
+        }
+    }
+
+  if (arm_rem > 0u)
+    {
+      bool arm_stage2 = false;
+      irqstate_t flags = spin_lock_irqsave(&priv->sync.session.lock);
+
+      if (port->conn_gen == gen && port->configured &&
+          port->link_up && !port->rx_armed)
+        {
+          port->rx_accum_len = xferred;
+          port->rx_expected_len = next_expected;
+          port->rx_armed = true;
+          arm_stage2 = true;
+        }
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+
+      if (arm_stage2 &&
+          os_usb_dev_ep_rx(port->parent, ep_out,
+                           port->config.ntb_rx_buf + xferred,
+                           arm_rem).code != OS_OK)
+        {
+          flags = spin_lock_irqsave(&priv->sync.session.lock);
+          if (port->conn_gen == gen)
+            {
+              port->rx_armed = false;
+              port->rx_accum_len = 0u;
+              port->rx_expected_len = 0u;
+            }
+          spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+          net_arm_rx(port);
+        }
+      return false;
+    }
+
+  *out_total_len = xferred;
+  return true;
+}
+
+static bool net_rx_handle_stage2(struct os_usb_net_port *port,
+                                 uint32_t accum,
+                                 uint32_t expected,
+                                 uint32_t xferred,
+                                 uint32_t *out_total_len)
+{
+  uint32_t total_len;
+
+  if (accum > port->config.ntb_rx_bytes ||
+      xferred > port->config.ntb_rx_bytes - accum)
+    {
+      net_record_malformed_and_rearm(port);
+      return false;
+    }
+
+  total_len = accum + xferred;
+  if ((expected > 0u && total_len < expected) ||
+      (expected == 0u && total_len > port->config.ntb_out_max_bytes))
+    {
+      net_record_malformed_and_rearm(port);
+      return false;
+    }
+
+  *out_total_len = total_len;
+  return true;
 }
 
 static void net_fn_on_ep_out_done(os_usb_function *fn,
@@ -1404,11 +1379,11 @@ static void net_fn_on_ep_out_done(os_usb_function *fn,
   uint32_t dropped = 0u;
   uint32_t accum;
   uint32_t expected;
-  uint32_t total_len;
+  uint32_t total_len = 0u;
   uint16_t active_mps;
-  bool active;
-  bool valid;
   uint32_t gen;
+  bool active;
+  bool ready;
   irqstate_t flags;
 
   if (ep_out != os_usb_ep_addr_out(port->config.ep_bulk_out))
@@ -1416,9 +1391,9 @@ static void net_fn_on_ep_out_done(os_usb_function *fn,
       return;
     }
 
-  flags = spin_lock_irqsave(&priv->session.lock);
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
   port->rx_armed = false;
-  active = port->configured && port->link_up && !port->resetting;
+  active = port->configured && port->link_up;
   gen = port->conn_gen;
   accum = port->rx_accum_len;
   expected = port->rx_expected_len;
@@ -1428,180 +1403,47 @@ static void net_fn_on_ep_out_done(os_usb_function *fn,
       port->rx_accum_len = 0u;
       port->rx_expected_len = 0u;
     }
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
   if (!active || active_mps == 0u)
     {
       return;
     }
 
-  if (accum == 0u)
+  ready = (accum == 0u)
+            ? net_rx_handle_stage1(port, ep_out, active_mps, gen, xferred,
+                                   &total_len)
+            : net_rx_handle_stage2(port, accum, expected, xferred,
+                                   &total_len);
+  if (!ready)
     {
-      uint32_t sig;
-      uint16_t hdr_len;
-      uint16_t block_len;
-      uint32_t arm_rem = 0u;
-      uint32_t next_expected = 0u;
-
-      if (xferred == 0u)
-        {
-          /* Stray trailing ZLP (Linux/macOS/Win11): ignore and re-arm Stage 1 */
-          net_arm_rx(port);
-          return;
-        }
-
-      if (xferred < OS_USB_NCM_NTH16_LEN ||
-          xferred > port->config.ntb_rx_bytes)
-        {
-          flags = spin_lock_irqsave(&priv->session.lock);
-          port->rx_malformed_ntb++;
-          spin_unlock_irqrestore(&priv->session.lock, flags);
-          net_arm_rx(port);
-          return;
-        }
-
-      sig = os_usb_get_le32(&port->config.ntb_rx_buf[0]);
-      hdr_len = os_usb_get_le16(&port->config.ntb_rx_buf[4]);
-      block_len = os_usb_get_le16(&port->config.ntb_rx_buf[8]);
-
-      if (sig != OS_USB_NCM_NTH16_SIG ||
-          hdr_len != OS_USB_NCM_NTH16_LEN ||
-          (uint32_t)block_len > port->config.ntb_out_max_bytes ||
-          (block_len > 0u && block_len < OS_USB_NCM_NTH16_LEN))
-        {
-          flags = spin_lock_irqsave(&priv->session.lock);
-          port->rx_malformed_ntb++;
-          spin_unlock_irqrestore(&priv->session.lock, flags);
-          net_arm_rx(port);
-          return;
-        }
-
-      if (block_len == 0u &&
-          xferred == (uint32_t)active_mps &&
-          (uint32_t)active_mps < port->config.ntb_rx_bytes)
-        {
-          /* CDC-NCM 1.0 §3.2.1 dynamic short-packet termination mode:
-           * always cap at MPS-aligned ntb_rx_bytes so DMA/DOEPTSIZ stays
-           * strictly os_typed_dma_align_bytes()/MPS-aligned even if
-           * ntb_out_max_bytes is unaligned.
-           */
-          arm_rem = ((port->config.ntb_rx_bytes - xferred) /
-                     (uint32_t)active_mps) * (uint32_t)active_mps;
-          next_expected = 0u;
-        }
-      else if ((uint32_t)block_len > xferred &&
-               xferred == (uint32_t)active_mps)
-        {
-          /* Stage 2: MPS-aligned remaining transfer so N*MPS NTB completes
-           * immediately on PKTCNT==0 without waiting for a trailing ZLP.
-           * Bound against MPS-aligned ntb_rx_bytes (never unaligned
-           * ntb_out_max_bytes) to preserve os_typed_dma_align_bytes()/MPS
-           * DMA & DOEPTSIZ alignment.
-           */
-          uint32_t rem = (uint32_t)block_len - xferred;
-          uint32_t max_rem = ((port->config.ntb_rx_bytes - xferred) /
-                              (uint32_t)active_mps) * (uint32_t)active_mps;
-          arm_rem = ((rem + (uint32_t)active_mps - 1u) / (uint32_t)active_mps) *
-                    (uint32_t)active_mps;
-          if (arm_rem > max_rem)
-            {
-              arm_rem = max_rem;
-            }
-          next_expected = (uint32_t)block_len;
-        }
-
-      if (arm_rem > 0u)
-        {
-          bool arm_stage2 = false;
-
-          flags = spin_lock_irqsave(&priv->session.lock);
-          if (port->conn_gen == gen && port->configured &&
-              port->link_up && !port->resetting && !port->rx_armed)
-            {
-              port->rx_accum_len = xferred;
-              port->rx_expected_len = next_expected;
-              port->rx_armed = true;
-              arm_stage2 = true;
-            }
-          spin_unlock_irqrestore(&priv->session.lock, flags);
-
-          if (!arm_stage2)
-            {
-              return;
-            }
-
-          if (os_usb_dev_ep_rx(port->parent,
-                               ep_out,
-                               port->config.ntb_rx_buf + xferred,
-                               arm_rem).code != OS_OK)
-            {
-              flags = spin_lock_irqsave(&priv->session.lock);
-              if (port->conn_gen == gen)
-                {
-                  port->rx_armed = false;
-                  port->rx_accum_len = 0u;
-                  port->rx_expected_len = 0u;
-                }
-              spin_unlock_irqrestore(&priv->session.lock, flags);
-              net_arm_rx(port);
-            }
-          return;
-        }
-
-      total_len = xferred;
-    }
-  else
-    {
-      if (accum > port->config.ntb_rx_bytes ||
-          xferred > port->config.ntb_rx_bytes - accum)
-        {
-          flags = spin_lock_irqsave(&priv->session.lock);
-          port->rx_malformed_ntb++;
-          spin_unlock_irqrestore(&priv->session.lock, flags);
-          net_arm_rx(port);
-          return;
-        }
-
-      total_len = accum + xferred;
-      if ((expected > 0u && total_len < expected) ||
-          (expected == 0u && total_len > port->config.ntb_out_max_bytes))
-        {
-          flags = spin_lock_irqsave(&priv->session.lock);
-          port->rx_malformed_ntb++;
-          spin_unlock_irqrestore(&priv->session.lock, flags);
-          net_arm_rx(port);
-          return;
-        }
-    }
-
-  valid = net_parse_ntb16(port->config.ntb_rx_buf, total_len,
-                          parsed, &count, &dropped);
-  if (!valid)
-    {
-      flags = spin_lock_irqsave(&priv->session.lock);
-      port->rx_malformed_ntb++;
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      net_arm_rx(port);
       return;
     }
 
-  flags = spin_lock_irqsave(&priv->session.lock);
-  if (port->conn_gen != gen || !port->configured || !port->link_up ||
-      port->resetting)
+  if (!net_parse_ntb16(port->config.ntb_rx_buf, total_len,
+                       parsed, &count, &dropped))
     {
-      spin_unlock_irqrestore(&priv->session.lock, flags);
+      net_record_malformed_and_rearm(port);
       return;
     }
 
-  port->rx_ntb_count++;
-  port->rx_dropped_frames += dropped;
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  if (port->conn_gen != gen || !port->configured || !port->link_up)
+    {
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      return;
+    }
+
+  port->rx_ntb_count = os_typed_sat_add_u32(port->rx_ntb_count, 1u);
+  port->rx_dropped_frames =
+    os_typed_sat_add_u32(port->rx_dropped_frames, dropped);
   if (count > 0u)
     {
       memcpy(port->rx_dgrams, parsed, count * sizeof(os_usb_net_rx_dgram));
       port->rx_dgram_head = 0u;
       port->rx_dgram_count = count;
     }
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
   if (count > 0u)
     {
@@ -1617,24 +1459,8 @@ static void net_fn_on_reset(os_usb_function *fn)
 {
   struct os_usb_net_port *port =
     OS_CONTAINER_OF(fn, struct os_usb_net_port, fn);
-  usb_net_sync_priv *priv = net_priv(port);
-  bool was_up = false;
-  bool was_tx_busy = false;
-  irqstate_t flags;
 
-  flags = spin_lock_irqsave(&priv->session.lock);
-  net_handle_link_down_locked(port, true, &was_up, &was_tx_busy);
-  spin_unlock_irqrestore(&priv->session.lock, flags);
-
-  if (was_tx_busy)
-    {
-      os_netdev_bridge_txdone(&port->bridge);
-    }
-  if (was_up)
-    {
-      os_netdev_bridge_set_carrier(&port->bridge, false);
-      net_notify_event(port, OS_USB_NET_EV_LINK_DOWN);
-    }
+  net_link_down_and_emit(port, true);
 }
 
 static const os_usb_function_ops g_usb_net_fn_ops =
@@ -1651,473 +1477,337 @@ static const os_usb_function_ops g_usb_net_fn_ops =
 };
 
 /* =========================================================================
- * Driver Probe & Family Reset
- * ========================================================================= */
+ * Driver Probe & Disconnect-First Two-Pass Family Reset
+ * =========================================================================
+ */
+
+static bool validate_net_config(const os_usb_net_family_config_t *cfg,
+                                bool parent_use_dma)
+{
+  /* os_typed_dma_align_bytes() delegates to os_dma_cache_line_bytes()
+   * (floor 4B; safe 4B fallback when !CONFIG_OS_DMA).
+   */
+  uint32_t dma_align = os_typed_dma_align_bytes();
+  uint32_t min_notify = usb_class_align_up_u32(OS_USB_NET_NOTIFY_MAX_LEN,
+                                               dma_align);
+  uint32_t max_mps;
+  uint32_t align_unit;
+
+  if (cfg == NULL || min_notify == 0u || cfg->interface_count != 2u ||
+      !usb_class_ep_num_valid(cfg->ep_int_in) ||
+      !usb_class_ep_num_valid(cfg->ep_bulk_in) ||
+      !usb_class_ep_num_valid(cfg->ep_bulk_out) ||
+      cfg->ep_int_in == cfg->ep_bulk_in ||
+      cfg->fs_mps < 8u || cfg->fs_mps > OS_USB_FS_BULK_MPS ||
+      cfg->hs_mps < cfg->fs_mps || cfg->hs_mps > OS_USB_HS_BULK_MPS ||
+      !is_valid_local_unicast_mac(&cfg->mac) ||
+      !os_netdev_bridge_is_valid_prefix(cfg->netif_prefix) ||
+      cfg->ntb_in_max_bytes < OS_USB_NET_NTB_MIN_BYTES ||
+      cfg->ntb_in_max_bytes > UINT16_MAX ||
+      cfg->ntb_out_max_bytes < OS_USB_NET_NTB_MIN_BYTES ||
+      cfg->ntb_out_max_bytes > UINT16_MAX)
+    {
+      return false;
+    }
+
+  if (parent_use_dma &&
+      ((cfg->fs_mps % dma_align) != 0u || (cfg->hs_mps % dma_align) != 0u))
+    {
+      return false;
+    }
+
+  max_mps = usb_class_max_mps(cfg->fs_mps, cfg->hs_mps);
+  align_unit = max_mps > dma_align ? max_mps : dma_align;
+
+  return usb_class_buf_valid(cfg->ntb_rx_buf, cfg->ntb_rx_bytes,
+                             cfg->ntb_out_max_bytes, dma_align, align_unit) &&
+         usb_class_buf_valid(cfg->ntb_tx_buf, cfg->ntb_tx_bytes,
+                             cfg->ntb_in_max_bytes, dma_align, align_unit) &&
+         usb_class_buf_valid(cfg->notify_buf, cfg->notify_buf_bytes,
+                             min_notify, dma_align, dma_align);
+}
 
 static os_result usb_net_probe(const os_device_desc *dev)
 {
   const os_usb_net_family_config_t *cfg;
-  os_usb_net_instance *inst;
   struct os_usb_net_port *port;
   usb_net_sync_priv *priv;
   os_usb_dev_port *parent;
-  uint32_t max_mps;
-  uint32_t align_unit;
+  os_netdev_bridge_config bcfg;
+  irqstate_t rflags;
   os_result res;
-  irqstate_t flags;
+
+  if (os_typed_in_bad_thread_context())
+    {
+      return usb_class_res(OS_INVALID_CONTEXT);
+    }
 
   if (dev == NULL || dev->family != OS_FAMILY_USB_NET ||
       dev->runtime == NULL || dev->family_config == NULL ||
       dev->parent == NULL)
     {
-      return usb_net_res(OS_INVALID_ARGUMENT);
+      return usb_class_res(OS_INVALID_ARGUMENT);
     }
 
   parent = os_usb_dev_port_from_device(dev->parent);
   if (parent == NULL)
     {
-      return usb_net_res(OS_DEPENDENCY_FAILED);
+      return usb_class_res(OS_DEPENDENCY_FAILED);
     }
 
-  cfg = (const os_usb_net_family_config_t *)dev->family_config;
-
-  if (cfg->interface_count != 2u ||
-      cfg->ep_int_in == 0u || cfg->ep_int_in >= OS_USB_DEV_MAX_ENDPOINTS ||
-      cfg->ep_bulk_in == 0u || cfg->ep_bulk_in >= OS_USB_DEV_MAX_ENDPOINTS ||
-      cfg->ep_bulk_out == 0u || cfg->ep_bulk_out >= OS_USB_DEV_MAX_ENDPOINTS ||
-      cfg->ep_int_in == cfg->ep_bulk_in)
+  cfg = (const os_usb_net_family_config_t *)(uintptr_t)dev->family_config;
+  if (!validate_net_config(cfg, os_usb_dev_uses_dma(parent)))
     {
-      return usb_net_res(OS_INVALID_ARGUMENT);
+      return usb_class_res(OS_INVALID_ARGUMENT);
     }
 
-  if (cfg->fs_mps < 8u || cfg->fs_mps > OS_USB_FS_BULK_MPS ||
-      cfg->hs_mps < cfg->fs_mps || cfg->hs_mps > OS_USB_HS_BULK_MPS)
-    {
-      return usb_net_res(OS_INVALID_ARGUMENT);
-    }
-
-  if (!is_valid_local_unicast_mac(&cfg->mac))
-    {
-      return usb_net_res(OS_INVALID_ARGUMENT);
-    }
-
-  if (!is_valid_netif_prefix(cfg->netif_prefix))
-    {
-      return usb_net_res(OS_INVALID_ARGUMENT);
-    }
-
-  if (cfg->ntb_in_max_bytes < OS_USB_NET_NTB_MIN_BYTES ||
-      cfg->ntb_in_max_bytes > UINT16_MAX ||
-      cfg->ntb_out_max_bytes < OS_USB_NET_NTB_MIN_BYTES ||
-      cfg->ntb_out_max_bytes > UINT16_MAX)
-    {
-      return usb_net_res(OS_INVALID_ARGUMENT);
-    }
-
-  {
-    const os_usb_dev_family_config_t *pcfg =
-      (const os_usb_dev_family_config_t *)(uintptr_t)dev->parent->family_config;
-    bool parent_use_dma = (pcfg != NULL &&
-                           pcfg->dma.tx_mode == OS_TRANSPORT_DMA);
-    uint32_t dma_align = usb_net_dma_align_bytes();
-    uint32_t min_notify = dma_align > 32u ? dma_align : 32u;
-
-    if (parent_use_dma &&
-        ((cfg->fs_mps % dma_align) != 0u || (cfg->hs_mps % dma_align) != 0u))
-      {
-        return usb_net_res(OS_INVALID_ARGUMENT);
-      }
-
-    max_mps = cfg->hs_mps > cfg->fs_mps ? cfg->hs_mps : cfg->fs_mps;
-    align_unit = max_mps > dma_align ? max_mps : dma_align;
-
-    if (cfg->ntb_rx_buf == NULL ||
-        (((uintptr_t)cfg->ntb_rx_buf) % dma_align) != 0u ||
-        cfg->ntb_rx_bytes < cfg->ntb_out_max_bytes ||
-        (cfg->ntb_rx_bytes % align_unit) != 0u)
-      {
-        return usb_net_res(OS_INVALID_ARGUMENT);
-      }
-
-    if (cfg->ntb_tx_buf == NULL ||
-        (((uintptr_t)cfg->ntb_tx_buf) % dma_align) != 0u ||
-        cfg->ntb_tx_bytes < cfg->ntb_in_max_bytes ||
-        (cfg->ntb_tx_bytes % align_unit) != 0u)
-      {
-        return usb_net_res(OS_INVALID_ARGUMENT);
-      }
-
-    if (cfg->notify_buf == NULL ||
-        (((uintptr_t)cfg->notify_buf) % dma_align) != 0u ||
-        cfg->notify_buf_bytes < min_notify ||
-        (cfg->notify_buf_bytes % dma_align) != 0u)
-      {
-        return usb_net_res(OS_INVALID_ARGUMENT);
-      }
-  }
-
-  inst = (os_usb_net_instance *)(uintptr_t)dev->runtime;
-  port = &inst->port;
-  memset(port, 0, sizeof(*port));
-
+  port = &((os_usb_net_instance *)(uintptr_t)dev->runtime)->port;
   priv = net_priv(port);
-  if (os_typed_listener_slot_init(&priv->listener_slot).code != OS_OK)
-    {
-      memset(port, 0, sizeof(*port));
-      return usb_net_res(OS_NO_MEMORY);
-    }
 
-  res = os_typed_session_init(&priv->session, 1u);
+  rflags = spin_lock_irqsave(&g_net_registry.lock);
+  res = usb_class_check_probe_locked(&g_net_registry, &priv->sync,
+                                     &priv->listener_slot, priv->lock_ready,
+                                     &port->initialized);
   if (res.code != OS_OK)
     {
-      os_typed_listener_slot_destroy(&priv->listener_slot);
-      return usb_net_norm_res(res);
+      spin_unlock_irqrestore(&g_net_registry.lock, rflags);
+      return res;
     }
 
-  port->dev = dev;
+  memset(port, 0, offsetof(struct os_usb_net_port, initialized));
+  usb_class_claim_session_locked(&priv->sync, &priv->lock_ready,
+                                 &port->initialized);
+  spin_unlock_irqrestore(&g_net_registry.lock, rflags);
+
+  priv->tx_submitting = false;
+  res = os_typed_listener_slot_init(&priv->listener_slot);
+  if (res.code != OS_OK)
+    {
+      goto fail_unclaim;
+    }
+
   port->parent = parent;
   port->config = *cfg;
   port->active_ntb_in_max = cfg->ntb_in_max_bytes;
-  /* iMACAddress (cfg->mac) specifies the HOST-side virtual NIC's MAC address;
-   * derive a distinct locally-administered unicast MAC for the DEVICE-side
-   * netdev (flip LSB of octet 5) so the host never drops device-originated
-   * ARP requests as self-loopback frames!
+
+  /* iMACAddress (cfg->mac) is the HOST-side virtual NIC MAC; flip octet 5 LSB
+   * for the DEVICE-side netdev so the host does not drop ARP as self-loopback.
    */
   memcpy(port->mac, cfg->mac.data, 6u);
   port->mac[5] ^= 0x01u;
+
   port->fn.ops = &g_usb_net_fn_ops;
   port->fn.parent = parent;
   port->fn.first_interface = cfg->first_interface;
   port->fn.interface_count = cfg->interface_count;
-  port->initialized = true;
+
+  /* Register netdev bridge BEFORE USB function (strict LIFO with teardown) so
+   * on_reset() / set_interface() always observe an initialized bridge.
+   */
+  memset(&bcfg, 0, sizeof(bcfg));
+  bcfg.ifname_prefix = port->config.netif_prefix;
+  memcpy(bcfg.mac, port->mac, 6u);
+  bcfg.tx_quota = 1u;
+  bcfg.rx_quota = 4u;
+  bcfg.work_queue = 0u; /* HPWORK */
+  bcfg.err_domain = OS_DOMAIN_USB;
+
+  res = os_netdev_bridge_register(&port->bridge, &g_usb_net_bridge_ops, &bcfg);
+  if (res.code != OS_OK)
+    {
+      goto fail_listener;
+    }
 
   res = os_usb_dev_register_function(parent, &port->fn);
   if (res.code != OS_OK)
     {
-      port->initialized = false;
-      os_typed_session_destroy(&priv->session);
-      os_typed_listener_slot_destroy(&priv->listener_slot);
-      return usb_net_norm_res(res);
+      goto fail_bridge;
     }
 
-  {
-    os_netdev_bridge_config bcfg;
-
-    memset(&bcfg, 0, sizeof(bcfg));
-    bcfg.ifname_prefix = port->config.netif_prefix;
-    memcpy(bcfg.mac, port->mac, 6u);
-    bcfg.tx_quota = 1u;
-    bcfg.rx_quota = 4u;
-    bcfg.work_queue = 0u; /* HPWORK */
-    bcfg.err_domain = OS_DOMAIN_USB;
-    res = os_netdev_bridge_register(&port->bridge, &g_usb_net_bridge_ops, &bcfg);
-  }
+  res = os_typed_reg_publish(&g_net_registry, &priv->sync,
+                             NULL, OS_DOMAIN_USB);
   if (res.code != OS_OK)
     {
       (void)os_usb_dev_unregister_function(parent, &port->fn);
-      port->initialized = false;
-      os_typed_session_destroy(&priv->session);
-      os_typed_listener_slot_destroy(&priv->listener_slot);
-      return usb_net_norm_res(res);
+      goto fail_bridge;
     }
-
-  res = os_typed_reg_add(&g_net_registry, &priv->reg_node);
-  if (res.code != OS_OK)
-    {
-      os_netdev_bridge_unregister(&port->bridge);
-      (void)os_usb_dev_unregister_function(parent, &port->fn);
-      port->initialized = false;
-      os_typed_session_destroy(&priv->session);
-      os_typed_listener_slot_destroy(&priv->listener_slot);
-      return usb_net_norm_res(res);
-    }
-
-  port->netdev_registered = port->bridge.registered;
-
-  flags = spin_lock_irqsave(&priv->session.lock);
-  priv->session.slot = priv->reg_node.slot;
-  port->registered = true;
-  spin_unlock_irqrestore(&priv->session.lock, flags);
 
   return OS_RESULT_OK;
+
+fail_bridge:
+  os_netdev_bridge_unregister(&port->bridge);
+fail_listener:
+  os_typed_listener_slot_destroy(&priv->listener_slot);
+fail_unclaim:
+  memset(port, 0, offsetof(struct os_usb_net_port, initialized));
+  usb_class_unclaim_probe_slot(&g_net_registry, &priv->sync,
+                               &port->initialized);
+  return usb_class_norm_res(res);
 }
 
 OS_DRIVER_NO_CONFIG(os_usb_net_driver, usb_net_probe);
 
-void os_usb_net_family_reset(void)
+static os_typed_waiter *net_reset_pass1_locked(os_typed_dev_sync *sync)
 {
-  os_typed_reg_node *node;
+  (void)net_detach_listener_locked(sync);
+  return NULL;
+}
+
+static void net_reset_pass1_drain(os_typed_dev_sync *sync)
+{
+  struct os_usb_net_port *port = net_port_from_sync(sync);
+  usb_net_sync_priv *priv = net_priv(port);
   irqstate_t flags;
 
-  node = os_typed_reg_reset(&g_net_registry);
-  while (node != NULL)
+  if (!usb_class_init_load_acq(&port->initialized))
     {
-      os_typed_reg_node *next = node->next;
-      usb_net_sync_priv *priv =
-        OS_CONTAINER_OF(node, usb_net_sync_priv, reg_node);
-      struct os_usb_net_port *cur = net_port_from_priv(priv);
-
-      node->next = NULL;
-      node->slot = 0u;
-
-      if (!cur->initialized)
-        {
-          node = next;
-          continue;
-        }
-
-      flags = spin_lock_irqsave(&priv->session.lock);
-      cur->resetting = true;
-      priv->session.closing = true;
-      cur->registered = false;
-      cur->configured = false;
-      cur->link_up = false;
-      cur->data_alt = 0u;
-      cur->tx_busy = false;
-      cur->tx_need_zlp = false;
-      cur->rx_armed = false;
-      cur->rx_accum_len = 0u;
-      cur->rx_expected_len = 0u;
-      cur->rx_dgram_head = 0u;
-      cur->rx_dgram_count = 0u;
-      cur->conn_gen++;
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-
-      if (cur->parent != NULL)
-        {
-          os_usb_dev_ep_abort(cur->parent,
-                              os_usb_ep_addr_in(cur->config.ep_int_in));
-          os_usb_dev_ep_abort(cur->parent,
-                              os_usb_ep_addr_in(cur->config.ep_bulk_in));
-          os_usb_dev_ep_abort(cur->parent,
-                              os_usb_ep_addr_out(cur->config.ep_bulk_out));
-          os_usb_dev_ep_close(cur->parent,
-                              os_usb_ep_addr_in(cur->config.ep_int_in));
-          os_usb_dev_ep_close(cur->parent,
-                              os_usb_ep_addr_in(cur->config.ep_bulk_in));
-          os_usb_dev_ep_close(cur->parent,
-                              os_usb_ep_addr_out(cur->config.ep_bulk_out));
-        }
-
-      /* Pattern A: wait_quiesce drains both active task ops and callbacks */
-      (void)os_typed_session_wait_quiesce(&priv->session,
-                                          OS_DEADLINE_INFINITE,
-                                          OS_DOMAIN_USB);
-
-      flags = spin_lock_irqsave(&priv->session.lock);
-      cur->listener = NULL;
-      cur->listener_mask = 0u;
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      os_typed_session_finish_close(&priv->session);
-
-      /* Unregister netdev bridge BEFORE tearing down USB function & sync */
-      os_netdev_bridge_unregister(&cur->bridge);
-      cur->netdev_registered = false;
-
-      if (cur->parent != NULL)
-        {
-          (void)os_usb_dev_unregister_function(cur->parent, &cur->fn);
-          cur->parent = NULL;
-        }
-
-      cur->initialized = false;
-      os_typed_listener_slot_destroy(&priv->listener_slot);
-      os_typed_session_destroy(&priv->session);
-      node = next;
+      return;
     }
+
+  /* Disconnect-First while port->bridge is still registered and valid so
+   * on_reset() safely invokes os_netdev_bridge_{txdone,set_carrier(false)}.
+   */
+  if (port->parent != NULL)
+    {
+      (void)os_usb_dev_unregister_function(port->parent, &port->fn);
+    }
+
+  flags = spin_lock_irqsave(&sync->session.lock);
+  os_typed_listener_slot_drain_locked(&priv->listener_slot,
+                                      &sync->session.lock, &flags);
+  spin_unlock_irqrestore(&sync->session.lock, flags);
+}
+
+static void net_reset_pass2(os_typed_dev_sync *sync)
+{
+  struct os_usb_net_port *port = net_port_from_sync(sync);
+  usb_net_sync_priv *priv = net_priv(port);
+  irqstate_t flags;
+
+  if (!usb_class_init_load_acq(&port->initialized))
+    {
+      return;
+    }
+
+  os_typed_session_wait_quiesce_force(&sync->session);
+
+  /* Strict LIFO: unregister netdev bridge AFTER USB callbacks have drained
+   * and while port->parent remains valid for any in-flight tx_commit().
+   */
+  os_netdev_bridge_unregister(&port->bridge);
+
+  flags = spin_lock_irqsave(&sync->session.lock);
+  os_typed_listener_slot_wait_destroy_ready_locked(&priv->listener_slot,
+                                                   &sync->session.lock,
+                                                   &flags);
+  usb_class_init_store_rel(&port->initialized, false);
+  spin_unlock_irqrestore(&sync->session.lock, flags);
+
+  os_typed_listener_slot_destroy(&priv->listener_slot);
+
+  /* Clear port payload strictly before session_destroy(), preserving atomic
+   * initialized, bridge (unregistered), and sync locks.
+   */
+  memset(port, 0, offsetof(struct os_usb_net_port, initialized));
+  os_typed_session_destroy(&sync->session);
+}
+
+void os_usb_net_family_reset(void)
+{
+  if (os_typed_in_bad_thread_context())
+    {
+      return;
+    }
+
+  os_typed_reg_reset_two_pass(&g_net_registry,
+                              net_reset_pass1_locked,
+                              net_reset_pass1_drain,
+                              net_reset_pass2);
 }
 
 /* =========================================================================
  * Public Typed API (Zero void*, Observational Handle)
- * ========================================================================= */
-
-static os_result usb_net_open_port(struct os_usb_net_port *port,
-                                   os_usb_net *out)
-{
-  usb_net_sync_priv *priv;
-  uint32_t handle_u32 = 0u;
-  os_result res;
-  irqstate_t flags;
-
-  if (port == NULL || out == NULL)
-    {
-      return usb_net_res(OS_INVALID_ARGUMENT);
-    }
-
-  priv = net_priv(port);
-  flags = spin_lock_irqsave(&priv->session.lock);
-  if (!is_net_port_ready(port))
-    {
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      return usb_net_res(OS_UNAVAILABLE);
-    }
-  spin_unlock_irqrestore(&priv->session.lock, flags);
-
-  res = os_typed_session_try_open(&priv->session, &handle_u32, OS_DOMAIN_USB);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
-
-  flags = spin_lock_irqsave(&priv->session.lock);
-  if (!is_net_port_ready(port))
-    {
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-      os_typed_session_finish_close(&priv->session);
-      return usb_net_res(OS_UNAVAILABLE);
-    }
-  port->listener = NULL;
-  port->listener_mask = 0u;
-  spin_unlock_irqrestore(&priv->session.lock, flags);
-
-  out->v = handle_u32;
-  return OS_RESULT_OK;
-}
+ * =========================================================================
+ */
 
 os_result os_usb_net_open_device(const struct os_device_desc *dev,
                                  os_usb_net *out)
 {
-  struct os_usb_net_port *port;
-
-  if (out != NULL)
-    {
-      *out = OS_USB_NET_INVALID;
-    }
-
-  if (up_interrupt_context())
-    {
-      return usb_net_res(OS_INVALID_CONTEXT);
-    }
-
-  if (dev == NULL || out == NULL)
-    {
-      return usb_net_res(OS_INVALID_ARGUMENT);
-    }
-
-  if (dev->family != OS_FAMILY_USB_NET)
-    {
-      return usb_net_res(OS_TYPE_MISMATCH);
-    }
-
-  if (dev->state != OS_DEVICE_STATE_READY || dev->runtime == NULL)
-    {
-      return usb_net_res(OS_UNAVAILABLE);
-    }
-
-  port = net_port_from_device(dev);
-  if (!is_net_port_ready(port))
-    {
-      return usb_net_res(OS_UNAVAILABLE);
-    }
-
-  return usb_net_open_port(port, out);
+  return usb_class_open_device_immediate(
+    &g_net_registry, dev, OS_FAMILY_USB_NET,
+    offsetof(struct os_usb_net_port, sync_storage),
+    out != NULL ? &out->v : NULL);
 }
 
 os_result os_usb_net_open(const os_usb_net_alias *alias, os_usb_net *out)
 {
   const os_device_desc *dev = NULL;
-  os_result res;
 
   if (out != NULL)
     {
       *out = OS_USB_NET_INVALID;
     }
 
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
-      return usb_net_res(OS_INVALID_CONTEXT);
+      return usb_class_res(OS_INVALID_CONTEXT);
     }
 
-  if (alias == NULL || alias->name == NULL || alias->name[0] == '\0' ||
-      out == NULL)
+  if (alias == NULL || out == NULL)
     {
-      return usb_net_res(OS_INVALID_ARGUMENT);
+      return usb_class_res(OS_INVALID_ARGUMENT);
     }
 
-  res = os_platform_resolve_alias(alias->name, alias->optional,
-                                  OS_FAMILY_USB_NET, &dev);
-  if (res.code != OS_OK)
-    {
-      return usb_net_norm_res(res);
-    }
-
+  OS_TRY(os_typed_resolve_alias_checked(alias->name, alias->optional,
+                                        OS_FAMILY_USB_NET, OS_DOMAIN_USB,
+                                        &dev));
   return os_usb_net_open_device(dev, out);
 }
 
 os_result os_usb_net_open_path(const char *path, os_usb_net *out)
 {
   const os_device_desc *dev = NULL;
-  os_result res;
 
   if (out != NULL)
     {
       *out = OS_USB_NET_INVALID;
     }
 
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
-      return usb_net_res(OS_INVALID_CONTEXT);
+      return usb_class_res(OS_INVALID_CONTEXT);
     }
 
   if (path == NULL || out == NULL)
     {
-      return usb_net_res(OS_INVALID_ARGUMENT);
+      return usb_class_res(OS_INVALID_ARGUMENT);
     }
 
-  res = os_platform_resolve_path(path, OS_FAMILY_USB_NET, &dev);
-  if (res.code != OS_OK)
-    {
-      return usb_net_norm_res(res);
-    }
-
+  OS_TRY(os_typed_resolve_path_checked(path, OS_FAMILY_USB_NET,
+                                       OS_DOMAIN_USB, &dev));
   return os_usb_net_open_device(dev, out);
 }
 
 os_result os_usb_net_close(os_usb_net net, os_deadline deadline)
 {
-  uint16_t slot = 0u;
-  uint16_t gen = 0u;
-  struct os_usb_net_port *port;
-  usb_net_sync_priv *priv;
-  os_result res;
+  os_typed_dev_sync *sync = NULL;
   irqstate_t flags;
 
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
-      return usb_net_res(OS_INVALID_CONTEXT);
+      return usb_class_res(OS_INVALID_CONTEXT);
     }
 
-  if (!os_handle_unpack(net.v, &slot, &gen))
-    {
-      return usb_net_res(OS_NOT_FOUND);
-    }
+  OS_TRY(os_typed_reg_begin_close(&g_net_registry, net.v, OS_DOMAIN_USB,
+                                  NULL, &sync));
+  OS_TRY(os_typed_session_wait_quiesce(&sync->session, deadline,
+                                       OS_DOMAIN_USB));
 
-  port = find_net_port_by_slot(slot);
-  if (!is_net_port_ready(port))
-    {
-      return usb_net_res(OS_NOT_FOUND);
-    }
+  flags = spin_lock_irqsave(&sync->session.lock);
+  (void)net_detach_listener_locked(sync);
+  spin_unlock_irqrestore(&sync->session.lock, flags);
 
-  priv = net_priv(port);
-  res = os_typed_session_begin_close(&priv->session, net.v, OS_DOMAIN_USB);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
-
-  /* Pattern A: one quiesce drains both active task ops and listener callbacks */
-  res = os_typed_session_wait_quiesce(&priv->session, deadline, OS_DOMAIN_USB);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
-
-  flags = spin_lock_irqsave(&priv->session.lock);
-  port->listener = NULL;
-  port->listener_mask = 0u;
-  spin_unlock_irqrestore(&priv->session.lock, flags);
-
-  os_typed_session_finish_close(&priv->session);
+  os_typed_session_finish_close(&sync->session);
 
   /* Network interface stays registered and online after observational close */
   return OS_RESULT_OK;
@@ -2127,30 +1817,25 @@ os_result os_usb_net_get_info(os_usb_net net, os_usb_net_info *out)
 {
   struct os_usb_net_port *port = NULL;
   usb_net_sync_priv *priv;
-  os_result res;
   irqstate_t flags;
 
   if (out == NULL)
     {
-      return usb_net_res(OS_INVALID_ARGUMENT);
+      return usb_class_res(OS_INVALID_ARGUMENT);
     }
 
-  res = net_acquire_op(net, true, &port);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
-
+  OS_TRY(net_acquire_op(net, true, &port));
   priv = net_priv(port);
+
   memset(out, 0, sizeof(*out));
-  flags = spin_lock_irqsave(&priv->session.lock);
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
   memcpy(out->ifname, port->bridge.ifname, sizeof(out->ifname));
   out->ifname[sizeof(out->ifname) - 1u] = '\0';
   memcpy(out->mac, port->mac, 6u);
   out->mtu = OS_USB_NET_ETH_MTU;
   out->ntb_in_max_bytes = port->config.ntb_in_max_bytes;
   out->ntb_out_max_bytes = port->config.ntb_out_max_bytes;
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
   net_release_op(port);
   return OS_RESULT_OK;
@@ -2160,26 +1845,21 @@ os_result os_usb_net_get_state(os_usb_net net, os_usb_net_state *out)
 {
   struct os_usb_net_port *port = NULL;
   usb_net_sync_priv *priv;
-  os_result res;
   irqstate_t flags;
 
   if (out == NULL)
     {
-      return usb_net_res(OS_INVALID_ARGUMENT);
+      return usb_class_res(OS_INVALID_ARGUMENT);
     }
 
-  res = net_acquire_op(net, true, &port);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
-
+  OS_TRY(net_acquire_op(net, true, &port));
   priv = net_priv(port);
+
   memset(out, 0, sizeof(*out));
-  flags = spin_lock_irqsave(&priv->session.lock);
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
   out->configured = port->configured;
   out->link_up = port->link_up;
-  out->netdev_registered = port->netdev_registered;
+  out->netdev_registered = os_netdev_bridge_is_registered(&port->bridge);
   out->active_mps = port->active_mps;
   out->active_ntb_in_max = port->active_ntb_in_max;
   out->rx_frames = port->rx_frames;
@@ -2193,70 +1873,51 @@ os_result os_usb_net_get_state(os_usb_net net, os_usb_net_state *out)
   out->tx_dropped_frames = port->tx_dropped_frames;
   out->tx_busy_count = port->tx_busy_count;
   out->link_changes = port->link_changes;
-  spin_unlock_irqrestore(&priv->session.lock, flags);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
   net_release_op(port);
   return OS_RESULT_OK;
+}
+
+static void net_install_listener_locked(os_typed_dev_sync *sync,
+                                        uintptr_t ctx_arg)
+{
+  const net_listener_install *inst = (const net_listener_install *)ctx_arg;
+  struct os_usb_net_port *port = net_port_from_sync(sync);
+
+  if (inst->listener != NULL && inst->event_mask != 0u)
+    {
+      port->listener = inst->listener;
+      port->listener_mask = inst->event_mask;
+    }
 }
 
 os_result os_usb_net_set_listener(os_usb_net net,
                                   os_usb_net_listener *listener,
                                   uint32_t event_mask)
 {
-  struct os_usb_net_port *port = NULL;
-  usb_net_sync_priv *priv;
-  os_result res;
-  irqstate_t flags;
+  net_listener_install inst;
+  uint32_t masked = event_mask & OS_USB_NET_EV_ALL;
+  bool is_detach;
 
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
-      return usb_net_res(OS_INVALID_CONTEXT);
+      return usb_class_res(OS_INVALID_CONTEXT);
     }
 
   if (listener != NULL && listener->on_event == NULL)
     {
-      return usb_net_res(OS_INVALID_ARGUMENT);
+      return usb_class_res(OS_INVALID_ARGUMENT);
     }
 
-  res = net_acquire_op(net, false, &port);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
+  is_detach = (listener == NULL || masked == 0u);
+  inst.listener = listener;
+  inst.event_mask = masked;
 
-  priv = net_priv(port);
-  if (!os_typed_listener_slot_begin_update(&priv->listener_slot,
-                                           &priv->session.lock,
-                                           &priv->session.closing,
-                                           &port->resetting,
-                                           &flags))
-    {
-      net_release_op(port);
-      return usb_net_res(OS_CANCELLED);
-    }
-
-  port->listener = NULL;
-  port->listener_mask = 0u;
-
-  os_typed_listener_slot_drain_locked(&priv->listener_slot,
-                                      &priv->session.lock,
-                                      &flags);
-
-  if (!priv->session.closing && !port->resetting)
-    {
-      port->listener = listener;
-      port->listener_mask = listener != NULL ? (event_mask & OS_USB_NET_EV_ALL) : 0u;
-      res = OS_RESULT_OK;
-    }
-  else
-    {
-      res = usb_net_res(OS_CANCELLED);
-    }
-
-  os_typed_listener_slot_end_update(&priv->listener_slot,
-                                    &priv->session.lock,
-                                    flags);
-
-  net_release_op(port);
-  return res;
+  return usb_class_update_listener(&g_net_registry, net.v, is_detach,
+                                   net_listener_slot,
+                                   net_detach_listener_locked,
+                                   is_detach ? NULL
+                                             : net_install_listener_locked,
+                                   (uintptr_t)&inst);
 }
