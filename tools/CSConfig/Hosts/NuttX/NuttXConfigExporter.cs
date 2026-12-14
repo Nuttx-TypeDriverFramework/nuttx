@@ -269,73 +269,56 @@ public sealed class NuttXConfigExporter : IConfigExporter
     private static readonly JsonElement JsonTrue = JsonDocument.Parse("true").RootElement.Clone();
     private static readonly JsonElement JsonFalse = JsonDocument.Parse("false").RootElement.Clone();
 
-    internal static void NormalizeHostBaselineJson(Dictionary<string, JsonElement> baseline)
+    private static IReadOnlyList<(string Symbol, bool Value)> CurrentHostOsDefaults()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return
+            [
+                ("HOST_LINUX", false),
+                ("HOST_MACOS", false),
+                ("HOST_WINDOWS", true),
+                ("HOST_OTHER", false),
+                ("TOOLCHAIN_WINDOWS", true),
+                ("WINDOWS_NATIVE", true),
+                ("WINDOWS_CYGWIN", false),
+                ("WINDOWS_MSYS", false),
+                ("WINDOWS_OTHER", false),
+                ("WINDOWS_MKLINK", false)
+            ];
+        }
+        if (OperatingSystem.IsMacOS())
+        {
+            return
+            [
+                ("HOST_LINUX", false),
+                ("HOST_MACOS", true),
+                ("HOST_WINDOWS", false),
+                ("HOST_OTHER", false)
+            ];
+        }
+        return
+        [
+            ("HOST_LINUX", true),
+            ("HOST_MACOS", false),
+            ("HOST_WINDOWS", false),
+            ("HOST_OTHER", false)
+        ];
+    }
+
+    private static void ApplyHostBaseline<T>(Dictionary<string, T> baseline, Func<bool, T> encode)
     {
         foreach (string key in HostOsSymbols)
             baseline.Remove(key);
-
-        if (OperatingSystem.IsWindows())
-        {
-            baseline["HOST_LINUX"] = JsonFalse;
-            baseline["HOST_MACOS"] = JsonFalse;
-            baseline["HOST_WINDOWS"] = JsonTrue;
-            baseline["HOST_OTHER"] = JsonFalse;
-            baseline["TOOLCHAIN_WINDOWS"] = JsonTrue;
-            baseline["WINDOWS_NATIVE"] = JsonTrue;
-            baseline["WINDOWS_CYGWIN"] = JsonFalse;
-            baseline["WINDOWS_MSYS"] = JsonFalse;
-            baseline["WINDOWS_OTHER"] = JsonFalse;
-            baseline["WINDOWS_MKLINK"] = JsonFalse;
-        }
-        else if (OperatingSystem.IsMacOS())
-        {
-            baseline["HOST_LINUX"] = JsonFalse;
-            baseline["HOST_MACOS"] = JsonTrue;
-            baseline["HOST_WINDOWS"] = JsonFalse;
-            baseline["HOST_OTHER"] = JsonFalse;
-        }
-        else
-        {
-            baseline["HOST_LINUX"] = JsonTrue;
-            baseline["HOST_MACOS"] = JsonFalse;
-            baseline["HOST_WINDOWS"] = JsonFalse;
-            baseline["HOST_OTHER"] = JsonFalse;
-        }
+        foreach (var (symbol, value) in CurrentHostOsDefaults())
+            baseline[symbol] = encode(value);
     }
 
-    internal static void NormalizeHostBaseline(Dictionary<string, string> baseline)
-    {
-        foreach (string key in HostOsSymbols)
-            baseline.Remove(key);
+    internal static void NormalizeHostBaselineJson(Dictionary<string, JsonElement> baseline) =>
+        ApplyHostBaseline(baseline, static v => v ? JsonTrue : JsonFalse);
 
-        if (OperatingSystem.IsWindows())
-        {
-            baseline["HOST_LINUX"] = "n";
-            baseline["HOST_MACOS"] = "n";
-            baseline["HOST_WINDOWS"] = "y";
-            baseline["HOST_OTHER"] = "n";
-            baseline["TOOLCHAIN_WINDOWS"] = "y";
-            baseline["WINDOWS_NATIVE"] = "y";
-            baseline["WINDOWS_CYGWIN"] = "n";
-            baseline["WINDOWS_MSYS"] = "n";
-            baseline["WINDOWS_OTHER"] = "n";
-            baseline["WINDOWS_MKLINK"] = "n";
-        }
-        else if (OperatingSystem.IsMacOS())
-        {
-            baseline["HOST_LINUX"] = "n";
-            baseline["HOST_MACOS"] = "y";
-            baseline["HOST_WINDOWS"] = "n";
-            baseline["HOST_OTHER"] = "n";
-        }
-        else
-        {
-            baseline["HOST_LINUX"] = "y";
-            baseline["HOST_MACOS"] = "n";
-            baseline["HOST_WINDOWS"] = "n";
-            baseline["HOST_OTHER"] = "n";
-        }
-    }
+    internal static void NormalizeHostBaseline(Dictionary<string, string> baseline) =>
+        ApplyHostBaseline(baseline, static v => v ? "y" : "n");
 
     private static string DecodeValue(string raw) =>
         raw.Length >= 2 && raw[0] == '"' && raw[^1] == '"'

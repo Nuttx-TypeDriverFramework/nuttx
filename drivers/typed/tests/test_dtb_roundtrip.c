@@ -740,8 +740,7 @@ static bool is_known_non_string_prop(const char *name)
     "phandle", "parent", "console-phandle", "count",
     "init-level", "is-derived", "provider", "kind",
     "bytes", "align", "access", "cache-policy",
-    "cache-line-bytes", "cpu-base", "dma-base", "size", "master-mask",
-    "pins", "tx_fifo_words"
+    "cache-line-bytes", "cpu-base", "dma-base", "size", "master-mask"
   };
   size_t i;
   for (i = 0u; i < sizeof(k_non_str) / sizeof(k_non_str[0]); i++)

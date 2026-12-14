@@ -56,7 +56,6 @@ typedef struct os_mtd_state
   uint64_t write_bytes;
   uint64_t erase_bytes;
   uint32_t error_count;
-  bool     open;
   bool     xip_active;
 } os_mtd_state;
 

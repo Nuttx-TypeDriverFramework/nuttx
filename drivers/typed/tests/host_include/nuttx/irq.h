@@ -6,7 +6,7 @@
 
 typedef uintptr_t irqstate_t;
 
-extern bool g_host_in_isr;
+extern _Thread_local bool g_host_in_isr;
 
 bool up_interrupt_context(void);
 irqstate_t up_irq_save(void);

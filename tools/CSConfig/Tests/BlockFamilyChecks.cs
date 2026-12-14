@@ -110,9 +110,9 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
         "TryGetPackage(BlockFamily.Ref) must return BlockFamily.Package.");
 
     // [ARCH-B2-3]: 25-bit DLEN 512B-aligned max step = 0x01FFFE00u = 65535u * 512u
-    Assert(SdmmcSlotNodeBase.Max25BitSectorAlignedBytes == 0x01FFFE00u &&
-           SdmmcSlotNodeBase.Max25BitSectorAlignedBytes == 65535u * 512u &&
-           (SdmmcSlotNodeBase.Max25BitSectorAlignedBytes % BlockFamily.SectorBytes) == 0u,
+    Assert(FakeSdmmcSlotNode.Max25BitSectorAlignedBytes == 0x01FFFE00u &&
+           FakeSdmmcSlotNode.Max25BitSectorAlignedBytes == 65535u * 512u &&
+           (FakeSdmmcSlotNode.Max25BitSectorAlignedBytes % BlockFamily.SectorBytes) == 0u,
         "[ARCH-B2-3] Max25BitSectorAlignedBytes must equal 0x01FFFE00u (65535u * 512u).");
 
     // IExtraConfigNode & inherited IDmaTransportNode on SdmmcSlotNodeBase ([D-9] / [ARCH-B3-2] / [ARCH-B3-3])
@@ -124,6 +124,51 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
     Assert(((IExtraConfigNode)irqSlot).ExtraConfigSymbols.SequenceEqual(["OS_SDMMC"], StringComparer.Ordinal) &&
            !((IDmaTransportNode)irqSlot).UsesDmaTransport,
         "FakeSdmmcSlotNode(Irq) must expose [OS_SDMMC] and UsesDmaTransport=false.");
+    // D7 & D8: 128-byte D-cache-line BlockFamily bounce pool alignment & DeviceCount/StoragePool base consistency
+    {
+        var chip128 = Fake128BCacheBlockChip.Instance;
+        var sd128 = new FakeSdmmcSlotNode("sd128", chip128, transport: TransportMode.Dma, bounceSectors: 8u);
+        Assert(sd128.EffectiveCacheLineBytes == 128u &&
+               sd128.Storage.Single().Align == 128u,
+            $"128B D-cache BlockNodeBase must resolve EffectiveCacheLineBytes=128 and Storage.Align=128 (got {sd128.EffectiveCacheLineBytes}, {sd128.Storage.Single().Align}).");
+
+        var cap128 = new Dictionary<string, uint> { [BlockFamily.DevicesBudgetKey] = 1u, [BlockFamily.BounceBytesBudgetKey] = 4096u };
+        var pools128 = BlockFamily.Package.BuildStoragePools(cap128, [sd128], cacheLineBytes: 128u);
+        Assert(pools128.Count == 2 &&
+               pools128[1].Symbol == "g_os_block_bounce_pool" &&
+               pools128[1].Align == 128u,
+            $"128B D-cache BlockFamily.BuildStoragePools must emit Align==128u (got {pools128[1].Align}).");
+
+        var profile128 = HardwareProfile.From(new SingleDeviceTestBoard(chip128, sd128));
+        string fw128 = TypedFirmwareEmitter.Emit(profile128, 1024u);
+        Assert(fw128.Contains("_Alignas(128u) static uint8_t g_os_block_bounce_pool[4096u];", StringComparison.Ordinal),
+            $"128B D-cache firmware must emit _Alignas(128u) g_os_block_bounce_pool[4096u]:\n{fw128}");
+
+        // D8: Verify every package in NuttXFamilyRegistry.All derives cleanly from the two shared bases
+        int deviceOnlyCount = 0;
+        int storagePoolCount = 0;
+        foreach (var pkg in NuttXFamilyRegistry.All)
+        {
+            Assert(pkg is DeviceCountFamilyPackageBase,
+                $"Package '{pkg.Family.Name}' must derive from DeviceCountFamilyPackageBase.");
+            if (pkg is StoragePoolFamilyPackageBase)
+                storagePoolCount++;
+            else
+                deviceOnlyCount++;
+
+            Assert(pkg.BuildStoragePools(new Dictionary<string, uint> { ["devices"] = 0u }, []).Count == 0,
+                $"Package '{pkg.Family.Name}' must emit 0 pools when devices == 0.");
+            var oneDevPools = pkg.BuildStoragePools(new Dictionary<string, uint> { ["devices"] = 1u }, []);
+            Assert(oneDevPools.Count == 1 &&
+                   oneDevPools[0].IsDevicePool &&
+                   oneDevPools[0].Symbol == $"g_os_{pkg.Family.Name}_devs" &&
+                   oneDevPools[0].FamilyName == pkg.Family.Name &&
+                   oneDevPools[0].CFamilyEnumMacro == pkg.CFamilyEnumMacro,
+                $"Package '{pkg.Family.Name}' device pool metadata mismatch.");
+        }
+        Assert(deviceOnlyCount == 15 && storagePoolCount == 11,
+            $"Expected 15 device-only and 11 storage-pool family packages, got {deviceOnlyCount} and {storagePoolCount}.");
+    }
 }
 
 // ============================================================================
@@ -723,9 +768,9 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
         "Derived-NamedDomainExceedsMainPinnedPool");
 
     // [B3-R1c]: align > poolAlign non-zero offset worst-case pad red probe:
-    // poolAlign = 64, u0 consumes 192B (r = 192 % 64 == 0), u1 requests (bytes = 256, align = 256).
-    // Worst-case pad = 256 - 64 = 192B -> total needed = 192 + 192 + 256 = 640B.
-    // Pool capacity = 448B (192 + 256) passes AggregateUsage/CheckSubset, MUST be rejected by ValidateStorageSliceAllocation!
+    // poolAlign = 32 (FakeBlockChip 32B D-cache), u0 consumes 192B (r = 192 % 32 == 0), u1 requests (bytes = 256, align = 256).
+    // Worst-case pad = 256 - 32 = 224B -> total needed = 192 + 224 + 256 = 672B.
+    // Pool capacity = 448B (192 + 256) or 640B passes AggregateUsage/CheckSubset, MUST be rejected by ValidateStorageSliceAllocation!
     ExpectOscfgError(
         () => HardwareProfile.From(new HighAlignWorstPadMainBoard(explicitRxCapBytes: null)),
         "OSCFG_CONFIG_MISSING",
@@ -733,10 +778,10 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
         "MainBoard-HighAlignWorstPad448");
 
     ExpectOscfgError(
-        () => HardwareProfile.From(new HighAlignWorstPadMainBoard(explicitRxCapBytes: 608u)),
+        () => HardwareProfile.From(new HighAlignWorstPadMainBoard(explicitRxCapBytes: 640u)),
         "OSCFG_CONFIG_MISSING",
         "align=256",
-        "MainBoard-HighAlignWorstPad608");
+        "MainBoard-HighAlignWorstPad640");
 
     ExpectOscfgError(
         () => HardwareProfile.From(
@@ -746,8 +791,8 @@ static void ExpectOscfgError(Action action, string expectedCategory, string expe
         "align=256",
         "DerivedBoard-HighAlignWorstPad448");
 
-    // Tightness proof: 640B (192 + 192 + 256) is exact worst-case bound and succeeds!
-    _ = HardwareProfile.From(new HighAlignWorstPadMainBoard(explicitRxCapBytes: 640u));
+    // Tightness proof: 672B (192 + 224 + 256) is exact worst-case bound and succeeds!
+    _ = HardwareProfile.From(new HighAlignWorstPadMainBoard(explicitRxCapBytes: 672u));
 
     // 2.13 [EXP-06], [EXP-07], [EXP-08], [EXP-18] Round-1 Expert Audit Regressions
     {
@@ -1324,7 +1369,7 @@ try
     Assert(fwC.Contains("#include <nuttx/typed/backend/block_storage.h>", StringComparison.Ordinal) &&
            fwC.Contains("#include <nuttx/typed/backend/sdmmc.h>", StringComparison.Ordinal) &&
            fwC.Contains("static os_block_dev g_os_block_devs[2u];", StringComparison.Ordinal) &&
-           fwC.Contains("_Alignas(64u) static uint8_t g_os_block_bounce_pool[12288u];", StringComparison.Ordinal) &&
+           fwC.Contains("_Alignas(32u) static uint8_t g_os_block_bounce_pool[12288u];", StringComparison.Ordinal) &&
            fwC.Contains(".family = OS_FAMILY_BLOCK,", StringComparison.Ordinal) &&
            fwC.Contains("g_os_fields_fam_block", StringComparison.Ordinal) &&
            fwC.Contains("Constant mismatch: OS_SDMMC_BUS_WIDTH_4B", StringComparison.Ordinal) &&
@@ -1407,7 +1452,7 @@ try
         PlatformArtifacts.Write(outRevLex, revLexProfile);
 
         string revLexFwC = File.ReadAllText(Path.Combine(outRevLex, "generated", "typed", "typed_firmware.c"));
-        Assert(revLexFwC.Contains("_Alignas(64u) static uint8_t g_os_block_storage[6144u];", StringComparison.Ordinal) &&
+        Assert(revLexFwC.Contains("_Alignas(32u) static uint8_t g_os_block_storage[6144u];", StringComparison.Ordinal) &&
                !revLexFwC.Contains("g_os_block_storage_2", StringComparison.Ordinal) &&
                revLexFwC.Contains(".memory_domain = \"AXI_SRAM\"", StringComparison.Ordinal) &&
                revLexFwC.Contains(".family = OS_FAMILY_BLOCK", StringComparison.Ordinal),
@@ -1453,6 +1498,7 @@ static void CompileGeneratedFirmwareArmGcc(string armGcc, string stubInc, string
         "-mcpu=cortex-m7",
         "-mthumb",
         "-std=c11",
+        "-fno-short-enums",
         "-Wall",
         "-Wextra",
         "-Werror",
@@ -2424,6 +2470,7 @@ internal sealed class FakeClockPlan : IClockPlan
 
 internal sealed record FakeSdmmcSlotNode : SdmmcSlotNodeBase
 {
+    public const uint Max25BitSectorAlignedBytes = 0x01FFFE00u; // 65535u * 512u
     public static readonly CType ConfigStructType = new("fake_sdmmc_driver_config_t", "<fake_sdmmc.h>");
 
     public static readonly CValue ConfigPrototype = new CStruct(
@@ -2487,7 +2534,12 @@ internal sealed record FakeSdmmcSlotNode : SdmmcSlotNodeBase
     public override SdmmcBusWidth BusWidth => busWidth;
     protected override IChip? Chip => chip;
     public override string? BounceMemoryDomain => bounceDomain;
-    protected override uint? IdmaMasterId => idmaMaster;
+    protected override uint? TxDmaMasterId => Transport == TransportMode.Dma ? idmaMaster : null;
+    protected override uint? RxDmaMasterId => Transport == TransportMode.Dma ? idmaMaster : null;
+    protected override ushort TxDmaAlignBytes => 4;
+    protected override ushort RxDmaAlignBytes => 4;
+    protected override uint TxDmaMaxStepBytes => Max25BitSectorAlignedBytes;
+    protected override uint RxDmaMaxStepBytes => Max25BitSectorAlignedBytes;
     public override IEnumerable<ResourceUse> Resources => [];
 
     public override CValue HwConfig => new CStruct(
@@ -2601,8 +2653,8 @@ internal sealed record PlainBlockNodeWithoutExtraSym : BlockNodeBase
     protected override IChip? Chip => chip;
     protected override uint? TxDmaMasterId => 7u;
     protected override uint? RxDmaMasterId => 7u;
-    protected override uint TxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
-    protected override uint RxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
+    protected override uint TxDmaMaxStepBytes => FakeSdmmcSlotNode.Max25BitSectorAlignedBytes;
+    protected override uint RxDmaMaxStepBytes => FakeSdmmcSlotNode.Max25BitSectorAlignedBytes;
     public override IEnumerable<ResourceUse> Resources => [];
     public override CValue HwConfig => new CStruct(
         FakeSdmmcSlotNode.ConfigStructType,
@@ -3448,8 +3500,8 @@ internal sealed record NullChipBlockNode : BlockNodeBase
     public override string? BounceMemoryDomain => bounceMemoryDomain;
     protected override uint? TxDmaMasterId => 7u;
     protected override uint? RxDmaMasterId => 7u;
-    protected override uint TxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
-    protected override uint RxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
+    protected override uint TxDmaMaxStepBytes => FakeSdmmcSlotNode.Max25BitSectorAlignedBytes;
+    protected override uint RxDmaMaxStepBytes => FakeSdmmcSlotNode.Max25BitSectorAlignedBytes;
     public override IEnumerable<ResourceUse> Resources => [];
     public override CValue HwConfig => FakeSdmmcSlotNode.ConfigPrototype;
     public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
@@ -3526,8 +3578,8 @@ internal sealed record BlockWithExtraHwStorageNode : BlockNodeBase
     protected override IChip? Chip => chip;
     protected override uint? TxDmaMasterId => 7u;
     protected override uint? RxDmaMasterId => 7u;
-    protected override uint TxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
-    protected override uint RxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
+    protected override uint TxDmaMaxStepBytes => FakeSdmmcSlotNode.Max25BitSectorAlignedBytes;
+    protected override uint RxDmaMaxStepBytes => FakeSdmmcSlotNode.Max25BitSectorAlignedBytes;
     public override IEnumerable<ResourceUse> Resources => [];
     public override CValue HwConfig => new CStruct(ExtraCfgType, [new CField("extra", new CRefStorage(extraReq))]);
     public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
@@ -3553,8 +3605,8 @@ internal sealed record OverridesValidateWithoutBaseBlockNode : BlockNodeBase
     public override string? BounceMemoryDomain => bounceMemoryDomain;
     protected override uint? TxDmaMasterId => 7u;
     protected override uint? RxDmaMasterId => 7u;
-    protected override uint TxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
-    protected override uint RxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
+    protected override uint TxDmaMaxStepBytes => FakeSdmmcSlotNode.Max25BitSectorAlignedBytes;
+    protected override uint RxDmaMaxStepBytes => FakeSdmmcSlotNode.Max25BitSectorAlignedBytes;
     public override IEnumerable<ResourceUse> Resources => [];
     public override CValue HwConfig => FakeSdmmcSlotNode.ConfigPrototype;
     public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
@@ -3605,8 +3657,8 @@ internal sealed record AllFourProvidersBlockNode : BlockNodeBase
     protected override IChip? Chip => FakeChipWithAllFourProviders.Instance;
     protected override uint? TxDmaMasterId => 7u;
     protected override uint? RxDmaMasterId => 7u;
-    protected override uint TxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
-    protected override uint RxDmaMaxStepBytes => SdmmcSlotNodeBase.Max25BitSectorAlignedBytes;
+    protected override uint TxDmaMaxStepBytes => FakeSdmmcSlotNode.Max25BitSectorAlignedBytes;
+    protected override uint RxDmaMaxStepBytes => FakeSdmmcSlotNode.Max25BitSectorAlignedBytes;
     public override IEnumerable<ResourceUse> Resources =>
     [
         new ResourceUse(FakeChipWithAllFourProviders.Clk, new CStruct(FakeChipWithAllFourProviders.Clk.CfgType, [new CField("clk_id", new CInt(101u, CIntKind.U32))]), []),
@@ -3626,4 +3678,21 @@ internal sealed class AllFourProvidersMainBoard : BoardDefinition
     public override IEnumerable<IDeviceNode> Devices => [new AllFourProvidersBlockNode()];
     public override Chosen Chosen => new() { Policies = [PosixVfs.Block("sd0")] };
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024) };
+}
+
+internal sealed class Fake128BCacheBlockChip : IChip
+{
+    public static readonly Fake128BCacheBlockChip Instance = new();
+
+    private static readonly IReadOnlyList<MemoryWindow> Windows =
+    [
+        new MemoryWindow("AXI_SRAM", 0x24000000UL, 0x24000000UL, 320 * 1024UL, MasterMask: (1UL << 6) | (1UL << 7), MemoryAccess.ReadWrite, CachePolicy.WriteBack, 128u),
+        new MemoryWindow("FLASH", 0x08000000UL, 0x08000000UL, 1024 * 1024UL, MasterMask: (1UL << 6) | (1UL << 7), MemoryAccess.ReadExecute, CachePolicy.WriteThrough, 128u)
+    ];
+
+    public string Name => "Fake128BCacheSoC";
+    public string Architecture => "arm";
+    public IReadOnlyDictionary<string, string> Identity => FakeBlockChip.Instance.Identity;
+    public IReadOnlyList<MemoryWindow> MemoryWindows => Windows;
+    public IReadOnlyList<IProviderNode> Providers => [];
 }

@@ -31,13 +31,12 @@ struct os_dac_dev
   uint32_t                dma_error_count;
   uint32_t                calibration_count;
 
-  /* 6 x 1-byte state flags (initialized immediately precedes sync_storage) */
+  /* 5 x 1-byte state flags */
   uint8_t                 active_elem_bytes;
   uint8_t                 calibrated_mask;
   uint8_t                 stream_state;    /* os_dac_stream_state */
   bool                    stream_circular;
   bool                    stream_dual;
-  bool                    initialized;
 
   _Alignas(uint64_t) uint64_t sync_storage[28];
 };

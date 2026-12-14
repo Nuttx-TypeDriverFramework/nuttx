@@ -30,10 +30,28 @@ static inline uintptr_t os_surface_cpu_addr_uptr(const os_surface *s)
            : (uintptr_t)s->_addr.rw;
 }
 
+#define OS_PIXEL_FMT_KNOWN_MASK \
+  ((uint32_t)(OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_RGB565) | \
+              OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_RGB888) | \
+              OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_XRGB8888) | \
+              OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_ARGB8888) | \
+              OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_ARGB1555) | \
+              OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_ARGB4444) | \
+              OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_A8) | \
+              OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_BGR888) | \
+              OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_XBGR8888) | \
+              OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_ABGR8888)))
+
 /* Compute power-of-two base and stride alignment >= max(hw_align_bytes,
  * os_dma_cache_line_bytes()). Returns 0 on uint32_t overflow.
  */
 uint32_t os_surface_effective_align(uint32_t hw_align_bytes);
+
+/* Compute max(os_surface_effective_align(hw_align_bytes),
+ * os_pixel_format_natural_align(fmt)). Returns 0 on overflow or unknown fmt.
+ */
+uint32_t os_surface_format_align(uint32_t hw_align_bytes,
+                                 os_pixel_format fmt);
 
 /* Allocate a writable surface for master_id, enforcing
  * max(os_surface_effective_align(hw_align_bytes),

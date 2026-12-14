@@ -1,12 +1,8 @@
 #ifndef __DRIVERS_TYPED_PLATFORM_DMA_INTERNAL_H
 #define __DRIVERS_TYPED_PLATFORM_DMA_INTERNAL_H
 
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#  include <nuttx/mm/mm.h>
-#endif
+#include <drivers/typed/platform/platform_internal.h>
 
-#include <drivers/typed/core/internal.h>
 #include <nuttx/typed/dma.h>
 #include <nuttx/typed/platform.h>
 
@@ -21,7 +17,7 @@
 #define OS_DMA_MAP_FLAG_COHERENT    UINT8_C(1u << 1)
 #define OS_DMA_MAP_FLAG_COMPLETED   UINT8_C(1u << 2)
 
-/* Stack fastpath capacity for candidate heap sorting; keeps ARM -Og frames
+/* Stack fastpath capacity for candidate heap sorting; keeps MCU -Og frames
  * well under 256 B while covering typical MCU domain counts with zero alloc.
  */
 #define DMA_SMALL_CAND_CAP          8u
@@ -34,37 +30,17 @@ typedef struct dma_topo_view
 {
   struct dma_topo_view *retired_next;
   os_memory_topology topo;
-#ifndef __NuttX__
-  size_t data_bytes;
-  size_t cap_bytes;
-  uint64_t seq;
-#endif
   bool exposed;
   os_memory_window windows[];
 } dma_topo_view;
 
-#ifdef __NuttX__
+/* Opaque fixed-size DMA heap backend storage. Concrete backend structs are
+ * _Static_assert-verified in dma_heap.c (NuttX) and host_dma_backend.c (host).
+ */
 typedef struct dma_heap_backend
 {
-  struct mm_heap_s *mm_heap;
-  struct mm_heap_s *heap_owner;
+  uintptr_t opaque[4];
 } dma_heap_backend;
-#else
-struct host_dma_block;
-
-typedef struct dma_heap_backend
-{
-  struct host_dma_block *head;
-  uintptr_t arena_start;
-  uintptr_t arena_end;
-  spinlock_t lock;
-} dma_heap_backend;
-
-typedef void (*host_dma_post_alloc_hook_fn)(uint8_t *ptr,
-                                            size_t eff_align,
-                                            size_t aligned_bytes);
-void host_dma_set_post_alloc_hook(host_dma_post_alloc_hook_fn hook);
-#endif
 
 typedef struct dma_heap_slot
 {
@@ -96,6 +72,7 @@ extern uint32_t g_os_dma_window_count;
 extern const os_cache_ops *g_os_dma_cache_ops;
 extern bool g_os_dma_has_topology;
 extern bool g_os_dma_topology_updating;
+extern os_typed_wait_queue g_os_dma_topo_waiters;
 
 extern dma_heap_slot *g_os_dma_heaps_head;
 extern uint32_t g_os_dma_heap_count;
@@ -124,34 +101,11 @@ static inline bool os_dma_priv_align_arg_valid(size_t align)
          ((align & (align - 1u)) == 0u && align <= (SIZE_MAX / 2u));
 }
 
-static inline bool os_dma_priv_mapping_active(const os_dma_mapping *m)
-{
-  return os_dma_mapping_is_active(m);
-}
-
 static inline bool os_dma_priv_span_in_window(const os_memory_window *w,
                                               uintptr_t addr, size_t len)
 {
   return w != NULL && len > 0u && addr >= w->cpu_base && len <= w->size &&
          (addr - w->cpu_base) <= (w->size - len);
-}
-
-static inline bool os_dma_priv_ranges_overlap(uintptr_t a_base, size_t a_size,
-                                              uintptr_t b_base, size_t b_size)
-{
-  uintptr_t a_end;
-  uintptr_t b_end;
-
-  if (a_size == 0u || b_size == 0u)
-    {
-      return false;
-    }
-
-  a_end = (a_base > UINTPTR_MAX - (a_size - 1u)) ? UINTPTR_MAX
-                                                 : (a_base + (a_size - 1u));
-  b_end = (b_base > UINTPTR_MAX - (b_size - 1u)) ? UINTPTR_MAX
-                                                 : (b_base + (b_size - 1u));
-  return a_base <= b_end && b_base <= a_end;
 }
 
 static inline bool os_dma_priv_cache_ops_valid_for_dir(const os_cache_ops *ops,
@@ -174,13 +128,12 @@ static inline bool os_dma_priv_cache_ops_valid_for_dir(const os_cache_ops *ops,
          ops->clean != NULL || ops->clean_invalidate != NULL;
 }
 
+bool os_dma_priv_backend_needs_init(bool use_krn_heap, uintptr_t cpu_base);
+
 static inline bool os_dma_priv_slot_owns_arena(const dma_heap_slot *h)
 {
-#ifdef __NuttX__
-  return h != NULL && !h->use_krn_heap && h->size > 0u;
-#else
-  return h != NULL && h->size > 0u;
-#endif
+  return h != NULL && h->size > 0u &&
+         os_dma_priv_backend_needs_init(h->use_krn_heap, h->cpu_base);
 }
 
 static inline void os_dma_priv_unpin_slot_locked(dma_heap_slot *h)
@@ -198,10 +151,9 @@ const os_memory_window *os_dma_priv_find_window_in_array(
     uintptr_t addr, size_t len);
 bool os_dma_priv_lookup_live_window_snapshot(
     uintptr_t addr, size_t len, os_memory_window *out_copy,
-    const os_cache_ops **out_cache_ops, bool *out_has_topo);
-bool os_dma_priv_validate_window_policy_fields(
-    uintptr_t cpu_base, size_t size, uint8_t access,
-    uint8_t cache_policy, uint16_t cache_line_bytes);
+    const os_cache_ops **out_cache_ops, bool *out_has_topo,
+    uint64_t *out_topo_seq);
+uint64_t os_dma_priv_topo_seq_locked(void);
 bool os_dma_priv_validate_cache_ops_for_policy(
     const os_cache_ops *cache_ops, uint8_t cache_policy);
 os_result os_dma_priv_validate_heap_window(
@@ -220,13 +172,15 @@ os_result os_dma_priv_cache_clean_invalidate(const os_cache_ops *ops,
 os_result os_dma_priv_cache_clean_invalidate_span(
     const os_cache_ops *cache_ops, const os_memory_window *win,
     uintptr_t addr, size_t len);
+os_typed_waiter *os_dma_priv_clear_topology_updating_locked(void);
+void os_dma_priv_finish_topology_update_from_locked(irqstate_t flags);
 void os_dma_priv_finish_topology_update_unlock(void);
 void os_dma_priv_retire_all_heaps(bool clear_topology);
 
 /* Heap registry & backend internal helpers (dma_heap.c / host_dma_backend.c) */
 
 os_result os_dma_priv_alloc(uint8_t master_id, os_dma_alloc_policy policy,
-                            size_t bytes, size_t align,
+                            size_t bytes, size_t align, bool zero_and_clean,
                             uint8_t **out_cpu_addr, uintptr_t *out_dma_addr,
                             size_t *out_alloc_bytes);
 dma_heap_slot *os_dma_priv_alloc_heap_slot(const char *base_name,
@@ -258,16 +212,5 @@ void os_dma_priv_free_retired_nodes(dma_heap_slot *retire_head);
 void os_dma_priv_finish_retire(dma_heap_slot *destroy_head,
                                dma_heap_slot *extra_free_head,
                                bool clear_updating);
-
-#ifdef __NuttX__
-static inline void os_dma_priv_topo_bump_seq_locked(void)
-{
-}
-#else
-void os_dma_priv_topo_bump_seq_locked(void);
-bool os_dma_priv_host_try_get_tls_topology(
-    dma_topo_view *const *live_view_pp,
-    const os_memory_topology **out_topo);
-#endif
 
 #endif /* __DRIVERS_TYPED_PLATFORM_DMA_INTERNAL_H */

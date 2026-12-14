@@ -1,6 +1,7 @@
 config OS_RNG
 	bool
 	default n
+	depends on !DEV_RANDOM && !DEV_URANDOM_ARCH
 
 if OS_RNG
 

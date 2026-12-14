@@ -1,10 +1,10 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Runtime.Loader;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.RegularExpressions;
 using CSConfig.AuthorCompiler;
 using CSConfig.Runtime;
 using Microsoft.CodeAnalysis;
@@ -24,43 +24,23 @@ public sealed record ExtraRuleInput(string Label, string FilePath);
 
 public static class SidecarCompiler
 {
-    private static readonly HashSet<string> ExcludedDirs = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".git", ".svn", "temp", "build", "_build", "out", "bin", "obj",
-        "cmakefiles", "node_modules", "vendor", "_deps", "generated"
-    };
+    private sealed record DiscoveredSidecar(
+        string LogicalSource,
+        string FullPath,
+        string RawText,
+        long PreReadLength,
+        long PreReadLastWriteTimeUtcTicks,
+        SyntaxTree Tree,
+        string DeclaredType,
+        bool HasMenuCtor);
 
-    private static readonly Regex SidecarFileRegex =
-        new(@"^CSConfig(?:[.-][A-Za-z0-9_]+)?\.cs$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
-    private static readonly Regex NamespaceRegex =
-        new(@"(?m)^\s*namespace\s+([\w.@]+)\s*;", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
-    private static readonly Regex StaticClassRegex =
-        new(@"(?m)^\s*(?:(?:internal|public|partial|static)\s+)*\bstatic\s+(?:partial\s+)?class\s+(@?\w+)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
-    private static readonly Regex ObjectRootClassRegex =
-        new(@"(?m)^\s*(?:(?:internal|public|sealed|partial)\s+)*class\s+(@?\w+)(?:\s*\([^)]*\))?\s*:\s*(?:(?:global::)?CSConfig\.Runtime\.)?Menu\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
-    private static readonly Regex AnyClassRegex =
-        new(@"(?m)^\s*(?:(?:internal|public|sealed|partial)\s+)*class\s+(@?\w+)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
-    private static readonly Regex ExplicitEnumRegex =
-        new(@"(?m)^\s*(?:(?:internal|public|private)\s+)?enum\s+(\w+)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
-    private static readonly Regex OptionCallRegex =
-        new(@"\b\w+\.Option\(\s*(\w+)\.(\w+)\s*,\s*""([A-Za-z0-9_]+)""", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
-    private static readonly Regex ExplicitTypedConfigRegex =
-        new(@"\b(?:Config|Computed)<(bool|int|string|Hex|Tristate)>\s*\(\s*""([A-Za-z0-9_]+)""", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
-    private static readonly Regex InferredConfigRegex =
-        new(@"\bConfig\s*\(\s*""([A-Za-z0-9_]+)""\s*,\s*""(?:\\.|[^""\\])*""\s*,\s*(true\b|false\b|-?\d+\b|""|new\s+Hex\b|Tristate\.)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
-    private static readonly Regex SymbolWordRegex =
-        new(@"[A-Za-z][A-Za-z0-9]*|[0-9]+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
-    private sealed record DiscoveredSidecar(string LogicalSource, string FullPath, string RawText, string DeclaredType, bool HasMenuCtor);
+    internal sealed record FastStatSnapshot(
+        FileStatSnapshot ExternalSymbols,
+        IReadOnlyList<FileStatSnapshot> ExtraRuleInputs,
+        IReadOnlyList<string> AbsentRoots,
+        IReadOnlyList<string> MarkerFiles,
+        IReadOnlyList<DirStatSnapshot> VisitedDirs,
+        IReadOnlyList<FileStatSnapshot> SidecarFiles);
 
     private sealed class SidecarLoadContext() : AssemblyLoadContext(null, isCollectible: false)
     {
@@ -71,6 +51,9 @@ public static class SidecarCompiler
             return null;
         }
     }
+
+    private const string SidecarCacheCategory = "sidecars";
+    private const bool SidecarEnableReadyToRun = true;
 
     private static readonly ConcurrentDictionary<string, ConfigModule[]> LoadedByHash = new(StringComparer.Ordinal);
 
@@ -85,9 +68,11 @@ public static class SidecarCompiler
             return LoadedByHash.GetOrAdd(fastHash, _ => LoadModulesFromImmutablePath(fastDll));
         }
 
-        var sidecars = DiscoverAll(roots, out var visitedDirs);
-        var (_, hash, mods) = GetOrCompileCatalog(sidecars, externalSymbolsPath, roots);
-        WriteFastStat(roots, externalSymbolsPath, extraRuleInputs: null, rulesId: null, visitedDirs, sidecars, hash);
+        var externalSnap = CaptureOptionalFile(externalSymbolsPath, out string externalRaw);
+        var sidecars = DiscoverAll(roots, out var visitedDirs, out var absentRoots, out var markerFiles);
+        var (_, hash, mods) = GetOrCompileCatalog(sidecars, externalRaw, roots);
+        var snapshot = BuildSnapshot(externalSnap, [], absentRoots, markerFiles, visitedDirs, sidecars);
+        WriteFastStat(roots, externalSymbolsPath, extraRuleInputs: null, rulesId: null, snapshot, hash);
         return mods;
     }
 
@@ -105,24 +90,26 @@ public static class SidecarCompiler
             return new CatalogBuildResult(fastDll, fastRulesId, fastInputs, fastMods);
         }
 
-        var sidecars = DiscoverAll(roots, out var visitedDirs);
+        var externalSnap = CaptureOptionalFile(externalSymbolsPath, out string externalRaw);
+        var sidecars = DiscoverAll(roots, out var visitedDirs, out var absentRoots, out var markerFiles);
 
         using var rulesSha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         void RecordRuleInput(string name, string text)
         {
             rulesSha.AppendData(Encoding.UTF8.GetBytes(name));
             rulesSha.AppendData([0]);
-            rulesSha.AppendData(Encoding.UTF8.GetBytes(NormalizeNewlines(text)));
+            rulesSha.AppendData(Encoding.UTF8.GetBytes(SidecarDiscovery.NormalizeNewlines(text)));
             rulesSha.AppendData([0]);
         }
 
         rulesSha.AppendData("CSConfig catalog rules v1\0"u8);
+        var extraSnapshots = new List<FileStatSnapshot>();
         if (extraRuleInputs != null)
         {
             foreach (var extra in extraRuleInputs)
             {
-                string full = Path.GetFullPath(extra.FilePath);
-                string text = File.ReadAllText(full, Encoding.UTF8);
+                var extraSnap = CaptureRequiredFile(extra.FilePath, out string text);
+                extraSnapshots.Add(extraSnap);
                 RecordRuleInput(extra.Label, text);
             }
         }
@@ -130,9 +117,10 @@ public static class SidecarCompiler
             RecordRuleInput(item.LogicalSource, item.RawText);
         string rulesId = Convert.ToHexStringLower(rulesSha.GetHashAndReset());
 
-        var (dllPath, hash, modules) = GetOrCompileCatalog(sidecars, externalSymbolsPath, roots);
+        var (dllPath, hash, modules) = GetOrCompileCatalog(sidecars, externalRaw, roots);
         string[] softwareInputs = sidecars.Select(s => s.FullPath).ToArray();
-        WriteFastStat(roots, externalSymbolsPath, extraRuleInputs, rulesId, visitedDirs, sidecars, hash);
+        var snapshot = BuildSnapshot(externalSnap, extraSnapshots, absentRoots, markerFiles, visitedDirs, sidecars);
+        WriteFastStat(roots, externalSymbolsPath, extraRuleInputs, rulesId, snapshot, hash);
         return new CatalogBuildResult(dllPath, rulesId, softwareInputs, modules);
     }
 
@@ -141,24 +129,31 @@ public static class SidecarCompiler
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
         string fullPath = Path.GetFullPath(filePath);
         string rawText = File.ReadAllText(fullPath, Encoding.UTF8);
-        string declared = DeclaredType(fullPath, rawText);
-        bool hasCtor = HasMenuConstructor(declared, rawText);
+        var fileTree = CSharpSyntaxTree.ParseText(
+            SourceText.From(rawText, Encoding.UTF8),
+            RoslynCompiler.ParseOptions,
+            path: fullPath);
+        var entry = SidecarDiscovery.ResolveSingleEntryPoint(fileTree, fullPath);
         string logicalKey = string.IsNullOrWhiteSpace(logicalSource)
             ? Path.GetFileName(fullPath)
             : logicalSource;
-        string catalogSource = BuildCatalogSource([(logicalKey, declared, hasCtor)]);
+        string catalogSource = SidecarDiscovery.BuildCatalogSource(
+            "WorkspaceDescriptions",
+            [(logicalKey, entry.DeclaredType, entry.HasMenuConstructor)]);
 
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        AppendString(sha, "CSConfig.SingleFile.v1");
-        AppendString(sha, typeof(IMenu).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
-        AppendString(sha, logicalKey);
-        AppendString(sha, NormalizeNewlines(rawText));
+        SidecarDiscovery.AppendHashString(sha, "CSConfig.SingleFile.v2");
+        SidecarDiscovery.AppendHashString(sha, typeof(IMenu).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
+        SidecarDiscovery.AppendHashString(sha, logicalKey);
+        SidecarDiscovery.AppendHashString(sha, SidecarDiscovery.NormalizeNewlines(rawText));
         string hash = Convert.ToHexStringLower(sha.GetHashAndReset());
 
-        string dllPath = CSConfigCache.GetOrBuildDll("sidecars", "single-" + hash, peStream =>
+        string dllPath = CSConfigCache.GetOrBuildDll(SidecarCacheCategory, "single-" + hash, peStream =>
         {
-            var fileTree = CSharpSyntaxTree.ParseText(SourceText.From(rawText, Encoding.UTF8), RoslynCompiler.ParseOptions, path: fullPath);
-            var catalogTree = CSharpSyntaxTree.ParseText(SourceText.From(catalogSource, Encoding.UTF8), RoslynCompiler.ParseOptions, path: "__Catalog.g.cs");
+            var catalogTree = CSharpSyntaxTree.ParseText(
+                SourceText.From(catalogSource, Encoding.UTF8),
+                RoslynCompiler.ParseOptions,
+                path: "__Catalog.g.cs");
             var stage1 = RoslynCompiler.CreateCompilation("SingleStage1_" + hash[..12], [fileTree, catalogTree], optimizationLevel: OptimizationLevel.Debug);
             var lowered = LowerTree(stage1, fileTree);
             RoslynCompiler.EmitAssembly("CSConfigSingle_" + hash[..12], [lowered, catalogTree], null, null, peStream);
@@ -167,65 +162,101 @@ public static class SidecarCompiler
         return LoadModulesFromDllPath(dllPath).Single();
     }
 
-    public static ConfigModule[] LoadModulesFromDllPath(string dllPath, string? immutableCacheDllPath = null)
+    public static string ComputeFileSha256Hex(string filePath)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+        using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return Convert.ToHexStringLower(SHA256.HashData(stream));
+    }
+
+    public static ConfigModule[] LoadModulesFromDllPath(
+        string dllPath,
+        string? immutableCacheDllPath = null,
+        string? expectedSha256 = null)
+    {
+        string? normalizedExpected = string.IsNullOrWhiteSpace(expectedSha256)
+            ? null
+            : expectedSha256.Trim().ToLowerInvariant();
+        byte[]? workspaceBytes = null;
+        string? workspaceSha256 = null;
+
         if (!string.IsNullOrWhiteSpace(immutableCacheDllPath) && File.Exists(immutableCacheDllPath))
         {
-            string cacheKey = Path.GetFileNameWithoutExtension(immutableCacheDllPath);
-            return LoadedByHash.GetOrAdd(cacheKey, _ => LoadModulesFromImmutablePath(Path.GetFullPath(immutableCacheDllPath)));
+            string fullCachePath = Path.GetFullPath(immutableCacheDllPath);
+            string? requiredSha = normalizedExpected;
+            if (requiredSha == null && File.Exists(dllPath))
+            {
+                workspaceBytes = File.ReadAllBytes(dllPath);
+                workspaceSha256 = Convert.ToHexStringLower(SHA256.HashData(workspaceBytes));
+                requiredSha = workspaceSha256;
+            }
+
+            if (requiredSha != null)
+            {
+                try
+                {
+                    string cacheSha = ComputeFileSha256Hex(fullCachePath);
+                    if (string.Equals(cacheSha, requiredSha, StringComparison.Ordinal))
+                    {
+                        return LoadedByHash.GetOrAdd(cacheSha, _ => LoadModulesFromImmutablePath(fullCachePath));
+                    }
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
         }
-        byte[] bytes = File.ReadAllBytes(dllPath);
-        string fileHash = Convert.ToHexStringLower(SHA256.HashData(bytes));
-        return LoadedByHash.GetOrAdd(fileHash, _ => LoadModulesBytes(bytes));
+
+        workspaceBytes ??= File.ReadAllBytes(dllPath);
+        workspaceSha256 ??= Convert.ToHexStringLower(SHA256.HashData(workspaceBytes));
+        if (normalizedExpected != null &&
+            !string.Equals(workspaceSha256, normalizedExpected, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException(
+                $"Catalog assembly '{Path.GetFullPath(dllPath)}' SHA-256 '{workspaceSha256}' does not match expected '{normalizedExpected}'. Reconfigure this workspace.");
+        }
+        return LoadedByHash.GetOrAdd(workspaceSha256, _ => LoadModulesBytes(workspaceBytes));
     }
 
     private static (string DllPath, string Hash, ConfigModule[] Modules) GetOrCompileCatalog(
         IReadOnlyList<DiscoveredSidecar> sidecars,
-        string? externalSymbolsPath,
+        string externalRaw,
         IReadOnlyList<SidecarRootSpec> roots)
     {
         ValidateNames(sidecars);
 
-        string externalRaw = !string.IsNullOrWhiteSpace(externalSymbolsPath) && File.Exists(externalSymbolsPath)
-            ? File.ReadAllText(externalSymbolsPath, Encoding.UTF8)
-            : "";
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        AppendString(sha, "CSConfig.Sidecars.v3");
-        AppendString(sha, typeof(IMenu).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
-        AppendString(sha, NormalizeNewlines(externalRaw));
+        SidecarDiscovery.AppendHashString(sha, "CSConfig.Sidecars.v4");
+        SidecarDiscovery.AppendHashString(sha, typeof(IMenu).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
+        SidecarDiscovery.AppendHashString(sha, SidecarDiscovery.NormalizeNewlines(externalRaw));
         foreach (var item in sidecars)
         {
-            AppendString(sha, item.LogicalSource);
-            AppendString(sha, NormalizeNewlines(item.RawText));
+            SidecarDiscovery.AppendHashString(sha, item.LogicalSource);
+            SidecarDiscovery.AppendHashString(sha, SidecarDiscovery.NormalizeNewlines(item.RawText));
         }
         string hash = Convert.ToHexStringLower(sha.GetHashAndReset());
 
-        string dllPath = CSConfigCache.GetOrBuildDll("sidecars", hash, peStream =>
+        string dllPath = CSConfigCache.GetOrBuildDll(SidecarCacheCategory, hash, peStream =>
         {
             var kinds = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (string ext in NormalizeNewlines(externalRaw).Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            foreach (string ext in SidecarDiscovery.NormalizeNewlines(externalRaw).Split('\n', StringSplitOptions.RemoveEmptyEntries))
                 kinds[ext] = "string";
 
             var enumBlocks = new List<string>();
             foreach (var item in sidecars)
-            {
-                foreach (var (sym, kind) in AuthoredSymbols(item.RawText))
-                    kinds[sym] = kind;
-                enumBlocks.AddRange(ChoiceEnums(item.DeclaredType, item.RawText));
-            }
+                SidecarDiscovery.CollectDeclaredSymbolsAndChoiceEnums(item.Tree.GetRoot(), kinds, enumBlocks);
 
-            string symbolsCode = BuildSymbolCatalogSource(kinds, enumBlocks);
-            string catalogCode = BuildCatalogSource(sidecars.Select(s => (s.LogicalSource, s.DeclaredType, s.HasMenuCtor)));
+            string symbolsCode = SidecarDiscovery.BuildSymbolCatalogSource(kinds, enumBlocks);
+            string catalogCode = SidecarDiscovery.BuildCatalogSource(
+                "WorkspaceDescriptions",
+                sidecars.Select(s => (s.LogicalSource, s.DeclaredType, s.HasMenuCtor)));
 
             var sidecarTrees = new SyntaxTree[sidecars.Count];
-            Parallel.For(0, sidecars.Count, i =>
-            {
-                var item = sidecars[i];
-                sidecarTrees[i] = CSharpSyntaxTree.ParseText(
-                    SourceText.From(item.RawText, Encoding.UTF8),
-                    RoslynCompiler.ParseOptions,
-                    path: item.LogicalSource);
-            });
+            for (int i = 0; i < sidecars.Count; i++)
+                sidecarTrees[i] = sidecars[i].Tree;
 
             var symbolsTree = CSharpSyntaxTree.ParseText(
                 SourceText.From(symbolsCode, Encoding.UTF8),
@@ -275,7 +306,7 @@ public static class SidecarCompiler
             }
 
             RoslynCompiler.EmitAssembly("WorkspaceDescriptions_" + hash[..12], loweredTrees, null, null, peStream, MapLogicalPath);
-        }, enableReadyToRun: true);
+        }, enableReadyToRun: SidecarEnableReadyToRun);
 
         var modules = LoadedByHash.GetOrAdd(hash, _ => LoadModulesFromImmutablePath(dllPath));
         return (dllPath, hash, modules);
@@ -301,7 +332,7 @@ public static class SidecarCompiler
         return getter();
     }
 
-    private static SyntaxTree LowerTree(CSharpCompilation stage1, SyntaxTree tree)
+    internal static SyntaxTree LowerTree(CSharpCompilation stage1, SyntaxTree tree)
     {
         var root = tree.GetRoot();
         var syntaxError = tree.GetDiagnostics().FirstOrDefault(d => d.Severity == DiagnosticSeverity.Error);
@@ -325,81 +356,102 @@ public static class SidecarCompiler
         return CSharpSyntaxTree.ParseText(updatedText, RoslynCompiler.ParseOptions, path: tree.FilePath);
     }
 
-    private static List<DiscoveredSidecar> DiscoverAll(
-        IReadOnlyList<SidecarRootSpec> roots,
-        out List<string> visitedDirs)
+    private static FileStatSnapshot CaptureOptionalFile(string? filePath, out string rawText)
     {
-        var results = new List<DiscoveredSidecar>();
-        var dirs = new List<string>();
-        foreach (var spec in roots)
+        if (string.IsNullOrWhiteSpace(filePath))
         {
-            string fullRoot = Path.GetFullPath(spec.RootDir);
-            foreach (string file in EnumerateSidecars(fullRoot, spec, dirs))
-            {
-                string rel = Path.GetRelativePath(fullRoot, file).Replace('\\', '/');
-                string logical = string.IsNullOrEmpty(spec.Prefix) ? rel : spec.Prefix + "/" + rel;
-                string raw = File.ReadAllText(file, Encoding.UTF8);
-                string declared = DeclaredType(file, raw);
-                bool hasCtor = HasMenuConstructor(declared, raw);
-                results.Add(new DiscoveredSidecar(logical, file, raw, declared, hasCtor));
-            }
+            rawText = "";
+            return new FileStatSnapshot("", Exists: false, Length: -1L, LastWriteTimeUtcTicks: 0L);
         }
-        visitedDirs = dirs;
-        return results;
+
+        string full = Path.GetFullPath(filePath);
+        var fi = new FileInfo(full);
+        if (!fi.Exists)
+        {
+            rawText = "";
+            return new FileStatSnapshot(full, Exists: false, Length: -1L, LastWriteTimeUtcTicks: 0L);
+        }
+
+        long preLen = fi.Length;
+        long preTicks = fi.LastWriteTimeUtc.Ticks;
+        rawText = File.ReadAllText(full, Encoding.UTF8);
+        return new FileStatSnapshot(full, Exists: true, Length: preLen, LastWriteTimeUtcTicks: preTicks);
     }
 
-    private static IEnumerable<string> EnumerateSidecars(string rootDir, SidecarRootSpec spec, List<string> visitedDirs)
+    private static FileStatSnapshot CaptureRequiredFile(string filePath, out string rawText)
     {
-        if (!Directory.Exists(rootDir))
-            yield break;
+        string full = Path.GetFullPath(filePath);
+        var fi = new FileInfo(full);
+        long preLen = fi.Length;
+        long preTicks = fi.LastWriteTimeUtc.Ticks;
+        rawText = File.ReadAllText(full, Encoding.UTF8);
+        return new FileStatSnapshot(full, Exists: true, Length: preLen, LastWriteTimeUtcTicks: preTicks);
+    }
 
-        var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        var excludedFullPaths = new HashSet<string>(cmp);
-        if (spec.ExcludedRelativeSubpaths != null)
+    private static FastStatSnapshot BuildSnapshot(
+        FileStatSnapshot externalSymbols,
+        IReadOnlyList<FileStatSnapshot> extraRuleInputs,
+        IReadOnlyList<string> absentRoots,
+        IReadOnlyList<string> markerFiles,
+        IReadOnlyList<DirStatSnapshot> visitedDirs,
+        IReadOnlyList<DiscoveredSidecar> sidecars)
+    {
+        var sidecarStats = new FileStatSnapshot[sidecars.Count];
+        for (int i = 0; i < sidecars.Count; i++)
         {
-            foreach (string rel in spec.ExcludedRelativeSubpaths)
-            {
-                if (!string.IsNullOrWhiteSpace(rel))
-                    excludedFullPaths.Add(Path.GetFullPath(Path.Combine(rootDir, rel)));
-            }
+            var sc = sidecars[i];
+            sidecarStats[i] = new FileStatSnapshot(sc.FullPath, Exists: true, sc.PreReadLength, sc.PreReadLastWriteTimeUtcTicks);
         }
+        return new FastStatSnapshot(externalSymbols, extraRuleInputs, absentRoots, markerFiles, visitedDirs, sidecarStats);
+    }
 
-        var stack = new Stack<string>();
-        stack.Push(rootDir);
+    private static List<DiscoveredSidecar> DiscoverAll(
+        IReadOnlyList<SidecarRootSpec> roots,
+        out List<DirStatSnapshot> visitedDirs,
+        out List<string> absentRoots,
+        out List<string> markerFiles)
+    {
+        var dirs = new List<DirStatSnapshot>();
+        var absent = new List<string>();
+        var markers = new List<string>();
+        var files = SidecarDiscovery.DiscoverFiles(roots, dirs, absentRoots: absent, markerFiles: markers);
+        var parsed = new DiscoveredSidecar[files.Count];
+        Exception? firstError = null;
 
-        while (stack.Count > 0)
+        Parallel.For(0, files.Count, (i, loopState) =>
         {
-            string folder = stack.Pop();
-            visitedDirs.Add(folder);
-            string[] subdirs = Directory.GetDirectories(folder);
-            Array.Sort(subdirs, (a, b) => string.CompareOrdinal(Path.GetFileName(a), Path.GetFileName(b)));
-
-            // Push in reverse so Pop visits in ascending ordinal order.
-            for (int i = subdirs.Length - 1; i >= 0; i--)
+            try
             {
-                string sub = subdirs[i];
-                string name = Path.GetFileName(sub);
-                if (ExcludedDirs.Contains(name)) continue;
-                if (name.StartsWith('.') ||
-                    name.StartsWith("build-", StringComparison.OrdinalIgnoreCase) ||
-                    name.StartsWith("cmake-build-", StringComparison.OrdinalIgnoreCase))
-                    continue;
-                if (excludedFullPaths.Count > 0 && excludedFullPaths.Contains(Path.GetFullPath(sub))) continue;
-                if (spec.StopAtMarkerFile && !string.IsNullOrEmpty(spec.MarkerFileName) &&
-                    File.Exists(Path.Combine(sub, spec.MarkerFileName)))
-                    continue;
-                stack.Push(sub);
+                var file = files[i];
+                var tree = CSharpSyntaxTree.ParseText(
+                    SourceText.From(file.RawText, Encoding.UTF8),
+                    RoslynCompiler.ParseOptions,
+                    path: file.LogicalSource);
+                var entry = SidecarDiscovery.ResolveSingleEntryPoint(tree, file.FullPath);
+                parsed[i] = new DiscoveredSidecar(
+                    file.LogicalSource,
+                    file.FullPath,
+                    file.RawText,
+                    file.PreReadLength,
+                    file.PreReadLastWriteTimeUtcTicks,
+                    tree,
+                    entry.DeclaredType,
+                    entry.HasMenuConstructor);
             }
-
-            string[] files = Directory.GetFiles(folder);
-            Array.Sort(files, (a, b) => string.CompareOrdinal(Path.GetFileName(a), Path.GetFileName(b)));
-            foreach (string file in files)
+            catch (Exception ex)
             {
-                string name = Path.GetFileName(file);
-                if (SidecarFileRegex.IsMatch(name))
-                    yield return file;
+                Interlocked.CompareExchange(ref firstError, ex, null);
+                loopState.Stop();
             }
-        }
+        });
+
+        if (firstError != null)
+            ExceptionDispatchInfo.Capture(firstError).Throw();
+
+        visitedDirs = dirs;
+        absentRoots = absent;
+        markerFiles = markers;
+        return [.. parsed];
     }
 
     private static string ComputeFastStatPath(
@@ -408,23 +460,74 @@ public static class SidecarCompiler
         IReadOnlyList<ExtraRuleInput>? extraRuleInputs)
     {
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        AppendString(sha, "CSConfig.FastStat.v2");
-        AppendString(sha, typeof(IMenu).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
-        AppendString(sha, string.IsNullOrWhiteSpace(externalSymbolsPath) ? "" : Path.GetFullPath(externalSymbolsPath));
+        SidecarDiscovery.AppendHashString(sha, "CSConfig.FastStat.v6");
+        SidecarDiscovery.AppendHashString(sha, typeof(IMenu).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
+        SidecarDiscovery.AppendHashString(sha, CSConfigCache.GetReadyToRunHostIdentity());
+        SidecarDiscovery.AppendHashString(sha, string.IsNullOrWhiteSpace(externalSymbolsPath) ? "" : Path.GetFullPath(externalSymbolsPath));
         if (extraRuleInputs != null)
         {
             foreach (var extra in extraRuleInputs)
-                AppendString(sha, $"{extra.Label}={Path.GetFullPath(extra.FilePath)}");
+                SidecarDiscovery.AppendHashString(sha, $"{extra.Label}={Path.GetFullPath(extra.FilePath)}");
         }
         foreach (var spec in roots)
         {
             string excluded = spec.ExcludedRelativeSubpaths == null
                 ? ""
                 : string.Join(",", spec.ExcludedRelativeSubpaths);
-            AppendString(sha, $"{spec.Prefix}={Path.GetFullPath(spec.RootDir)}:{spec.StopAtMarkerFile}:{spec.MarkerFileName ?? ""}:{excluded}");
+            SidecarDiscovery.AppendHashString(sha, $"{spec.Prefix}={Path.GetFullPath(spec.RootDir)}:{spec.StopAtMarkerFile}:{spec.MarkerFileName ?? ""}:{excluded}");
         }
         string key = Convert.ToHexStringLower(sha.GetHashAndReset());
-        return Path.Combine(CSConfigCache.Root, "sidecars", "stat-" + key + ".txt");
+        return Path.Combine(CSConfigCache.Root, SidecarCacheCategory, "stat-" + key + ".txt");
+    }
+
+    private static bool IsDirStatCurrent(DirStatSnapshot expected) =>
+        Directory.Exists(expected.FullPath) &&
+        Directory.GetLastWriteTimeUtc(expected.FullPath).Ticks == expected.LastWriteTimeUtcTicks;
+
+    private static bool IsFileStatCurrent(FileStatSnapshot expected)
+    {
+        if (!expected.Exists)
+            return string.IsNullOrEmpty(expected.FullPath) || !File.Exists(expected.FullPath);
+
+        if (string.IsNullOrEmpty(expected.FullPath))
+            return false;
+
+        var fi = new FileInfo(expected.FullPath);
+        return fi.Exists &&
+            fi.Length == expected.Length &&
+            fi.LastWriteTimeUtc.Ticks == expected.LastWriteTimeUtcTicks;
+    }
+
+    internal static bool IsSnapshotStillCurrent(FastStatSnapshot snapshot)
+    {
+        if (!IsFileStatCurrent(snapshot.ExternalSymbols))
+            return false;
+        foreach (var extra in snapshot.ExtraRuleInputs)
+        {
+            if (!IsFileStatCurrent(extra))
+                return false;
+        }
+        foreach (string absentDir in snapshot.AbsentRoots)
+        {
+            if (Directory.Exists(absentDir))
+                return false;
+        }
+        foreach (string markerPath in snapshot.MarkerFiles)
+        {
+            if (string.IsNullOrEmpty(markerPath) || !File.Exists(markerPath))
+                return false;
+        }
+        foreach (var dir in snapshot.VisitedDirs)
+        {
+            if (!IsDirStatCurrent(dir))
+                return false;
+        }
+        foreach (var file in snapshot.SidecarFiles)
+        {
+            if (!IsFileStatCurrent(file))
+                return false;
+        }
+        return true;
     }
 
     private static bool TryLoadViaFastStat(
@@ -450,7 +553,7 @@ public static class SidecarCompiler
             if (header.Length != 2 || header[0].Length == 0) return false;
             sidecarHash = header[0];
             rulesId = header[1].Length == 0 ? null : header[1];
-            dllPath = Path.Combine(CSConfigCache.Root, "sidecars", sidecarHash + ".dll");
+            dllPath = CSConfigCache.GetDllPath(SidecarCacheCategory, sidecarHash, SidecarEnableReadyToRun);
             if (!File.Exists(dllPath)) return false;
 
             var inputs = new List<string>();
@@ -459,33 +562,29 @@ public static class SidecarCompiler
                 string[] parts = lines[i].Split('|');
                 switch (parts[0])
                 {
+                    case "ABSENT" when parts.Length == 2:
+                        if (Directory.Exists(parts[1])) return false;
+                        break;
+                    case "MARKER" when parts.Length == 2:
+                        if (string.IsNullOrEmpty(parts[1]) || !File.Exists(parts[1])) return false;
+                        break;
                     case "DIR" when parts.Length == 3:
-                        if (!Directory.Exists(parts[1])) return false;
-                        if (Directory.GetLastWriteTimeUtc(parts[1]).Ticks != long.Parse(parts[2], CultureInfo.InvariantCulture))
+                        if (!IsDirStatCurrent(new DirStatSnapshot(parts[1], long.Parse(parts[2], CultureInfo.InvariantCulture))))
                             return false;
                         break;
                     case "EXT" when parts.Length == 4:
                     case "EXTRA" when parts.Length == 4:
                     case "FILE" when parts.Length == 4:
-                        if (string.IsNullOrEmpty(parts[1]))
-                        {
-                            if (parts[0] == "EXT" && parts[2] == "-1")
-                                break;
-                            return false;
-                        }
-                        var fi = new FileInfo(parts[1]);
-                        if (!fi.Exists)
-                        {
-                            if (parts[0] == "EXT" && parts[2] == "-1")
-                                break;
-                            return false;
-                        }
-                        if (fi.Length != long.Parse(parts[2], CultureInfo.InvariantCulture) ||
-                            fi.LastWriteTimeUtc.Ticks != long.Parse(parts[3], CultureInfo.InvariantCulture))
+                    {
+                        long len = long.Parse(parts[2], CultureInfo.InvariantCulture);
+                        long ticks = long.Parse(parts[3], CultureInfo.InvariantCulture);
+                        bool expectedExists = !(parts[0] == "EXT" && len == -1L);
+                        if (!IsFileStatCurrent(new FileStatSnapshot(parts[1], expectedExists, len, ticks)))
                             return false;
                         if (parts[0] == "FILE")
                             inputs.Add(parts[1]);
                         break;
+                    }
                     default:
                         return false;
                 }
@@ -504,47 +603,50 @@ public static class SidecarCompiler
         string? externalSymbolsPath,
         IReadOnlyList<ExtraRuleInput>? extraRuleInputs,
         string? rulesId,
-        List<string> visitedDirs,
-        List<DiscoveredSidecar> sidecars,
+        FastStatSnapshot snapshot,
         string sidecarHash)
     {
         try
         {
+            if (!IsSnapshotStillCurrent(snapshot))
+                return;
+
             string statPath = ComputeFastStatPath(roots, externalSymbolsPath, extraRuleInputs);
             Directory.CreateDirectory(Path.GetDirectoryName(statPath)!);
             var sb = new StringBuilder();
             sb.Append(sidecarHash).Append('|').Append(rulesId ?? "").Append('\n');
-            if (!string.IsNullOrWhiteSpace(externalSymbolsPath))
+            var ext = snapshot.ExternalSymbols;
+            sb.Append("EXT|").Append(ext.FullPath).Append('|')
+              .Append(ext.Exists ? ext.Length : -1L).Append('|')
+              .Append(ext.Exists ? ext.LastWriteTimeUtcTicks : 0L).Append('\n');
+            foreach (var extra in snapshot.ExtraRuleInputs)
             {
-                var extFi = new FileInfo(Path.GetFullPath(externalSymbolsPath));
-                sb.Append("EXT|").Append(extFi.FullName).Append('|')
-                  .Append(extFi.Exists ? extFi.Length : -1L).Append('|')
-                  .Append(extFi.Exists ? extFi.LastWriteTimeUtc.Ticks : 0L).Append('\n');
+                sb.Append("EXTRA|").Append(extra.FullPath).Append('|')
+                  .Append(extra.Length).Append('|')
+                  .Append(extra.LastWriteTimeUtcTicks).Append('\n');
             }
-            else
+            foreach (string absentDir in snapshot.AbsentRoots)
+                sb.Append("ABSENT|").Append(absentDir).Append('\n');
+            foreach (string markerPath in snapshot.MarkerFiles)
+                sb.Append("MARKER|").Append(markerPath).Append('\n');
+            foreach (var dir in snapshot.VisitedDirs)
+                sb.Append("DIR|").Append(dir.FullPath).Append('|').Append(dir.LastWriteTimeUtcTicks).Append('\n');
+            foreach (var sc in snapshot.SidecarFiles)
             {
-                sb.Append("EXT||-1|0\n");
-            }
-            if (extraRuleInputs != null)
-            {
-                foreach (var extra in extraRuleInputs)
-                {
-                    var efi = new FileInfo(Path.GetFullPath(extra.FilePath));
-                    sb.Append("EXTRA|").Append(efi.FullName).Append('|').Append(efi.Length).Append('|')
-                      .Append(efi.LastWriteTimeUtc.Ticks).Append('\n');
-                }
-            }
-            foreach (string dir in visitedDirs)
-                sb.Append("DIR|").Append(dir).Append('|').Append(Directory.GetLastWriteTimeUtc(dir).Ticks).Append('\n');
-            foreach (var sc in sidecars)
-            {
-                var fi = new FileInfo(sc.FullPath);
-                sb.Append("FILE|").Append(fi.FullName).Append('|').Append(fi.Length).Append('|')
-                  .Append(fi.LastWriteTimeUtc.Ticks).Append('\n');
+                sb.Append("FILE|").Append(sc.FullPath).Append('|')
+                  .Append(sc.Length).Append('|')
+                  .Append(sc.LastWriteTimeUtcTicks).Append('\n');
             }
             string tmp = statPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
-            File.Move(tmp, statPath, overwrite: true);
+            try
+            {
+                File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+                File.Move(tmp, statPath, overwrite: true);
+            }
+            finally
+            {
+                TryDeleteTemp(tmp);
+            }
         }
         catch
         {
@@ -552,36 +654,15 @@ public static class SidecarCompiler
         }
     }
 
-    private static string DeclaredType(string path, string content)
+    private static void TryDeleteTemp(string path)
     {
-        var namespaces = NamespaceRegex.Matches(content).Select(m => m.Groups[1].Value).ToArray();
-        var objectRoots = ObjectRootClassRegex.Matches(content).Select(m => m.Groups[1].Value).ToArray();
-        string[] classes;
-        if (objectRoots.Length > 0)
+        try
         {
-            classes = [objectRoots[0]];
+            if (File.Exists(path))
+                File.Delete(path);
         }
-        else
-        {
-            var statics = StaticClassRegex.Matches(content).Select(m => m.Groups[1].Value).ToArray();
-            classes = statics.Length > 0
-                ? statics
-                : AnyClassRegex.Matches(content).Select(m => m.Groups[1].Value)
-                    .Where(name => HasMenuConstructor(name, content)).ToArray();
-        }
-        if (namespaces.Length != 1 || classes.Length != 1)
-            throw new InvalidDataException($"{path}: expected one file-scoped namespace and a Menu subclass, an IMenu constructor or a static Define entry");
-        return namespaces[0] + "." + classes[0];
-    }
-
-    private static bool HasMenuConstructor(string fullName, string source)
-    {
-        int dot = fullName.LastIndexOf('.');
-        string cls = Regex.Escape(dot >= 0 ? fullName[(dot + 1)..] : fullName);
-        if (Regex.IsMatch(source, @"\bclass\s+" + cls + @"(?:\s*\([^)]*\))?\s*:\s*(?:(?:global::)?CSConfig\.Runtime\.)?Menu\b", RegexOptions.CultureInvariant))
-            return true;
-        return Regex.IsMatch(source, @"(?m)^\s*(?:(?:internal|public|private|protected|sealed|partial|class)\s+)*" +
-            cls + @"\s*\(\s*(?:(?:global::)?CSConfig\.Runtime\.)?IMenu\s+\w+\s*\)", RegexOptions.CultureInvariant);
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     private static void ValidateNames(IReadOnlyList<DiscoveredSidecar> entries)
@@ -605,129 +686,5 @@ public static class SidecarCompiler
             }
             types[key] = item.LogicalSource;
         }
-    }
-
-    private static IEnumerable<(string Name, string Kind)> AuthoredSymbols(string source)
-    {
-        foreach (Match m in OptionCallRegex.Matches(source))
-            yield return (m.Groups[3].Value, "bool");
-        foreach (Match m in ExplicitTypedConfigRegex.Matches(source))
-            yield return (m.Groups[2].Value, m.Groups[1].Value);
-        foreach (Match m in InferredConfigRegex.Matches(source))
-        {
-            string val = m.Groups[2].Value;
-            string kind = val is "true" or "false" ? "bool"
-                : val == "\"" ? "string"
-                : val.StartsWith("new", StringComparison.Ordinal) ? "Hex"
-                : val.StartsWith("Tristate", StringComparison.Ordinal) ? "Tristate"
-                : "int";
-            yield return (m.Groups[1].Value, kind);
-        }
-    }
-
-    private static List<string> ChoiceEnums(string className, string text)
-    {
-        if (!text.Contains("sealed partial class ", StringComparison.Ordinal))
-            return [];
-        var explicitEnums = ExplicitEnumRegex.Matches(text).Select(m => m.Groups[1].Value).ToHashSet(StringComparer.Ordinal);
-        var enumOrder = new List<string>();
-        var groups = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-        foreach (Match m in OptionCallRegex.Matches(text))
-        {
-            string enumName = m.Groups[1].Value;
-            string member = m.Groups[2].Value;
-            if (explicitEnums.Contains(enumName)) continue;
-            if (!groups.TryGetValue(enumName, out var list))
-            {
-                groups[enumName] = list = [];
-                enumOrder.Add(enumName);
-            }
-            if (!list.Contains(member, StringComparer.Ordinal))
-                list.Add(member);
-        }
-        if (enumOrder.Count == 0)
-            return [];
-
-        int dot = className.LastIndexOf('.');
-        string ns = className[..dot];
-        string cls = className[(dot + 1)..];
-        var lines = new List<string> { $"namespace {ns}", "{", $"    internal sealed partial class {cls}", "    {" };
-        foreach (string enumName in enumOrder)
-            lines.Add($"        public enum {enumName} {{ {string.Join(", ", groups[enumName])} }}");
-        lines.Add("    }");
-        lines.Add("}");
-        return lines;
-    }
-
-    private static string BuildSymbolCatalogSource(Dictionary<string, string> kinds, List<string> enumBlocks)
-    {
-        var aliasGroups = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-        foreach (string raw in kinds.Keys)
-        {
-            var sb = new StringBuilder();
-            foreach (Match m in SymbolWordRegex.Matches(raw))
-            {
-                string w = m.Value;
-                sb.Append(char.ToUpperInvariant(w[0]));
-                if (w.Length > 1) sb.Append(w[1..].ToLowerInvariant());
-            }
-            string alias = sb.ToString();
-            if (alias.Length == 0 || char.IsAsciiDigit(alias[0]))
-                alias = "Value" + alias;
-            if (!aliasGroups.TryGetValue(alias, out var list))
-                aliasGroups[alias] = list = [];
-            list.Add(raw);
-        }
-
-        var resolvedAliases = new SortedDictionary<string, string>(StringComparer.Ordinal);
-        foreach (var (alias, group) in aliasGroups)
-        {
-            foreach (string raw in group)
-                resolvedAliases[raw] = group.Count == 1 ? alias : raw;
-        }
-
-        var outSb = new StringBuilder();
-        outSb.AppendLine("namespace CSConfig.Runtime");
-        outSb.AppendLine("{");
-        outSb.AppendLine("public static class Symbols");
-        outSb.AppendLine("{");
-        foreach (var (raw, alias) in resolvedAliases)
-            outSb.AppendLine($"    public static readonly Symbol<{kinds[raw]}> {alias} = new({QuoteLiteral(raw)});");
-        outSb.AppendLine("}");
-        outSb.AppendLine("}");
-        foreach (string line in enumBlocks)
-            outSb.AppendLine(line);
-        return outSb.ToString();
-    }
-
-    private static string BuildCatalogSource(IEnumerable<(string Key, string TypeName, bool HasConstructor)> entries)
-    {
-        var sb = new StringBuilder();
-        sb.AppendLine("using CSConfig.Runtime;");
-        sb.AppendLine("public static class WorkspaceDescriptions");
-        sb.AppendLine("{");
-        sb.AppendLine("    public static ConfigModule[] Modules() =>");
-        sb.AppendLine("    [");
-        foreach (var (key, typeName, hasCtor) in entries)
-        {
-            string factory = hasCtor
-                ? $"global::CSConfig.Runtime.MenuFactory<global::{typeName}>.Define"
-                : $"global::{typeName}.Define";
-            sb.AppendLine($"        new({QuoteLiteral(key)}, {factory}),");
-        }
-        sb.AppendLine("    ];");
-        sb.AppendLine("}");
-        return sb.ToString();
-    }
-
-    private static string QuoteLiteral(string value) => SymbolDisplay.FormatLiteral(value, quote: true);
-
-    private static string NormalizeNewlines(string text) =>
-        text.Replace("\r\n", "\n").Replace('\r', '\n');
-
-    private static void AppendString(IncrementalHash sha, string value)
-    {
-        sha.AppendData(Encoding.UTF8.GetBytes(value));
-        sha.AppendData([0]);
     }
 }

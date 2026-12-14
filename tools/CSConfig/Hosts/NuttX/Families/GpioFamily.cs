@@ -68,7 +68,7 @@ public interface IGpioNode : IDeviceNode
     uint DebounceMs { get; }
 }
 
-public sealed class GpioFamily : IFamilyPackage
+public sealed class GpioFamily : DeviceCountFamilyPackageBase
 {
     public const string DevicesBudgetKey = "devices";
 
@@ -109,15 +109,17 @@ public sealed class GpioFamily : IFamilyPackage
 
     private GpioFamily() { }
 
-    public FamilyRef Family => Ref;
+    public override FamilyRef Family => Ref;
 
-    public string CFamilyEnumMacro => "OS_FAMILY_GPIO";
+    public override string CFamilyEnumMacro => "OS_FAMILY_GPIO";
 
-    public string? ResetFunction => "os_gpio_family_reset";
+    protected override string DisplayName => "GPIO";
 
-    public int TeardownOrder => 10;
+    public override string? ResetFunction => "os_gpio_family_reset";
 
-    public string? DescribeDevice(IDeviceNode node)
+    public override int TeardownOrder => 10;
+
+    public override string? DescribeDevice(IDeviceNode node)
     {
         if (node is not IGpioNode gpio)
             return null;
@@ -161,125 +163,8 @@ public sealed class GpioFamily : IFamilyPackage
             new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = devices },
             new SourceRef(file, member));
 
-    public IReadOnlyDictionary<string, uint> AggregateUsage(IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(devices);
-        uint count = 0;
-        foreach (var d in devices)
-        {
-            if (IsGpioFamily(d.Family))
-                checked { count++; }
-        }
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = count
-        };
-    }
-
-    public IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource = null)
-    {
-        ArgumentNullException.ThrowIfNull(mainDevices);
-        ArgumentNullException.ThrowIfNull(alsoSupport);
-        ArgumentNullException.ThrowIfNull(explicitCapacities);
-        ArgumentNullException.ThrowIfNull(ctx);
-
-        uint minDevices = AggregateUsage(mainDevices)[DevicesBudgetKey];
-        foreach (var sup in alsoSupport)
-        {
-            if (IsGpioFamily(sup.Driver.Family))
-                checked { minDevices += sup.MaxDevices; }
-        }
-
-        uint finalDevices = minDevices;
-        foreach (var cap in explicitCapacities)
-        {
-            if (!IsGpioFamily(cap.Family) || cap.Limits is null)
-                continue;
-
-            var src = cap.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-            foreach (var (key, value) in cap.Limits)
-            {
-                if (key == DevicesBudgetKey)
-                {
-                    if (value < minDevices)
-                    {
-                        ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                            $"GPIO Firmware.Capacity devices ({value}) cannot be less than main board + AlsoSupport requirement ({minDevices}).");
-                    }
-                    else
-                    {
-                        finalDevices = Math.Max(finalDevices, value);
-                    }
-                }
-                else
-                {
-                    ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                        $"Unknown GPIO capacity budget key '{key}'. Expected '{DevicesBudgetKey}'.");
-                }
-            }
-        }
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = finalDevices
-        };
-    }
-
-    public bool CheckSubset(
-        IEnumerable<IDeviceNode> boardDevices,
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        ValidationContext ctx,
-        SourceRef boardSource)
-    {
-        ArgumentNullException.ThrowIfNull(boardDevices);
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(ctx);
-        ArgumentNullException.ThrowIfNull(boardSource);
-
-        uint used = AggregateUsage(boardDevices)[DevicesBudgetKey];
-        uint max = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (used > max)
-        {
-            ctx.Error(boardSource, "OSCFG_CONFIG_MISSING",
-                $"Board uses {used} GPIO device(s), exceeding firmware capacity ({max}).");
-            return false;
-        }
-
-        return true;
-    }
-
-    public IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(devices);
-
-        uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (maxDevices == 0u)
-            return [];
-
-        var devType = devices.FirstOrDefault(d => IsGpioFamily(d.Family))?.Family.DeviceType ?? Ref.DeviceType;
-        return
-        [
-            new FamilyStoragePool(
-                Symbol: "g_os_gpio_devs",
-                ElementType: devType,
-                Count: maxDevices,
-                IsDevicePool: true,
-                FamilyName: Ref.Name,
-                CFamilyEnumMacro: CFamilyEnumMacro)
-        ];
-    }
-
     public static bool IsGpioFamily(FamilyRef? f) =>
-        f is not null && string.Equals(f.Name, "gpio", StringComparison.OrdinalIgnoreCase);
+        IsFamilyName(f, "gpio");
 
     internal static CIdent MapDirection(GpioDirection direction) => direction switch
     {

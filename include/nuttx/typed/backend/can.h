@@ -13,15 +13,16 @@ extern "C" {
 
 typedef struct os_can_family_config_t
 {
-  uint32_t    nominal_bps;
-  uint32_t    data_bps;
-  uint16_t    std_filter_capacity;
-  uint16_t    ext_filter_capacity;
-  uint16_t    sw_rx_ring_frames;
-  uint8_t     max_payload_bytes;
-  os_can_mode initial_mode;
-  bool        fd_enabled;
-  bool        brs_enabled;
+  os_can_frame *rx_ring_buf;
+  uint32_t      nominal_bps;
+  uint32_t      data_bps;
+  uint16_t      std_filter_capacity;
+  uint16_t      ext_filter_capacity;
+  uint16_t      sw_rx_ring_frames;
+  uint8_t       max_payload_bytes;
+  os_can_mode   initial_mode;
+  bool          fd_enabled;
+  bool          brs_enabled;
 } os_can_family_config_t;
 
 typedef struct os_can_dev os_can_dev;
@@ -38,11 +39,15 @@ typedef struct os_can_hw_state
   uint8_t          tdc_value;
 } os_can_hw_state;
 
+/* tx_abort_all() and get_hw_state() execute with allow_isr = true.
+ * get_hw_state() may run concurrently with set_mode(), set_filters(), and
+ * recover_bus_off(). set_filters() and set_mode() may cancel queued hardware
+ * TX frames on either success or error; backends clearing non-zero in-flight
+ * TX masks should account for the aborted count.
+ */
 typedef struct os_can_backend_ops
 {
-  os_result (*open)(os_can_backend *hw,
-                    os_can_frame **out_rx_ring,
-                    uint32_t *out_rx_ring_frames);
+  os_result (*open)(os_can_backend *hw);
   os_result (*start)(os_can_backend *hw);
   os_result (*close)(os_can_backend *hw, os_deadline deadline);
   os_result (*tx_try_enqueue)(os_can_backend *hw,
@@ -55,7 +60,9 @@ typedef struct os_can_backend_ops
                            uint32_t count,
                            const os_can_global_filter *global_policy);
   os_result (*set_mode)(os_can_backend *hw, os_can_mode mode);
-  os_result (*recover_bus_off)(os_can_backend *hw, os_deadline deadline);
+  os_result (*recover_bus_off)(os_can_backend *hw,
+                               os_deadline deadline,
+                               const volatile bool *abort_flag);
   os_result (*get_hw_state)(os_can_backend *hw, os_can_hw_state *out);
   os_result (*shutdown)(os_can_backend *hw);
 } os_can_backend_ops;
@@ -63,13 +70,14 @@ typedef struct os_can_backend_ops
 struct os_can_backend
 {
   const os_can_backend_ops *ops;
+  os_can_dev               *owner; /* Bound by os_can_register_device() */
 };
 
-os_can_dev *os_can_backend_register(const os_device_desc *dev,
-                                    os_can_backend *hw);
+os_result os_can_register_device(const os_device_desc *dev,
+                                 os_can_backend *hw);
 void os_can_family_reset(void);
 
-/* ISR-safe backend notifications (invoked from IT0 ISR or poll_rx) */
+/* ISR-safe backend notifications (invoked from hardware ISR or poll_rx) */
 void os_can_backend_notify_rx(os_can_dev *dev, const os_can_frame *frame);
 void os_can_backend_notify_tx_space(os_can_dev *dev, uint32_t completed_count);
 void os_can_backend_notify_event(os_can_dev *dev, uint32_t events);

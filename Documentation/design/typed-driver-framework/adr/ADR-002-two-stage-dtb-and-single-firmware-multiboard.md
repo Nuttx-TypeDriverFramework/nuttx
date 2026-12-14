@@ -20,7 +20,7 @@
    - `TypedFirmwareEmitter` 将主板系统时钟参数（含跨主板与衍生板一致性校验后的外设时钟源复用选择）生成为 `typed_firmware.c` 中的 `const stm32h7_clock_config_t g_stm32h7_clock_config`，并将可选的早期轮询调试串口生成为 `const stm32h7_early_uart_config_t g_stm32h7_early_uart_config`。
    - Stage 0（`stm32h7_start.c`）直接读取 `&g_stm32h7_clock_config` 与 `&g_stm32h7_early_uart_config` 完成供电握手、PLL 锁定、MPU/I-Cache/D-Cache 使能与早期串口输出，并通过 `os_platform_set_memory_init_hook` / `os_platform_set_early_retire_hook` 注册芯片生命周期钩子，全程零外部 Flash DTB 访问。
 3. **单 `BoardDefinition` + `DerivedBoard<T>` + DEC-8 驱动推导**：
-   - 主板 `board.cs` 统一承载 `Clock`、基线设备、`Firmware.Dtb`、`Firmware.AlsoSupport` 与 `Firmware.OptionalAliases`；`DerivedBoard<T>` 密封继承主板的 `Firmware` 与 `Clock`（禁止衍生板遮蔽或篡改），只声明设备拓扑、别名与 `Chosen` 差异；Host 构建期跨主板与全部衍生板校验共享外设时钟源复用无冲突。标准单板包仅含 `board.cs`、可选 `derived/*.cs`、`defconfig` 与链接脚本，零手写 `.c` 启动胶水。
+   - 主板 `board.cs` 统一承载 `Clock`、基线设备、`Firmware.Dtb`、`Firmware.AlsoSupport` 与 `Firmware.OptionalAliases`；`DerivedBoard<T>` 密封继承主板的 `Firmware` 与 `Clock`（禁止衍生板遮蔽或篡改），只声明设备拓扑、别名与 `Chosen` 差异；Host 构建期跨主板与全部衍生板校验共享外设时钟源复用无冲突。标准单板包仅含 `board.cs`、可选 `derived/*.cs`、`configs/<profile>.csconfig` 与链接脚本，零手写 `.c` 启动胶水。
    - 固件收录的驱动集合严格等于主板显式设备驱动并上 `Firmware.AlsoSupport`（DEC-8），自动推导只读无提示符号（如 `OS_UART`、`STM32H7_UART`、`OS_SPI`、`STM32H7_SPI`、`OS_MTD`、`W25QXX`、`OS_DMA`）并在 menuconfig 显示来源。
 4. **线程态标准化启动流水线、不可信标准 FDT 校验回退与分级启动**：
    - 框架 `boot.c` 芯片无关地统一实现 `board_late_initialize`（调用 `os_platform_boot_late`），严格按“先 SoC 内存拓扑/MPU 实况核验（`stm32h7_memory_initialize`）→ `os_platform_boot_partition`（内部调用 `os_dtb_check` 与 `os_platform_boot` 校验外部标准 FDT、同步解码内存窗口并执行 Stage 10..60 父先子后 probe）→ `os_console_late_initialize` 控制台平滑交接 → `stm32h7_early_uart_retire_unclaimed` 退役未认领早期串口 → `[TYPED-BOOT]` 日志与可选弱钩子 `os_board_late_hook`”顺序推进。

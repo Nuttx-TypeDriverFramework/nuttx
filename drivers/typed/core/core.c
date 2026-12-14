@@ -1,30 +1,25 @@
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
-
-#if defined(__NuttX__) && defined(CONFIG_SMP)
-#  error "Typed driver stack-local os_typed_waiter requires UP (upstream SEM_PRIO_NONE fastpath races sem_post_slow on SMP)"
-#endif
+#include <nuttx/config.h>
 
 #include <drivers/typed/core/internal.h>
-
-#ifdef __NuttX__
-#  include <assert.h>
-#endif
-#ifndef DEBUGASSERT
-#  include <assert.h>
-#  define DEBUGASSERT(expr) assert(expr)
-#endif
+#include <drivers/typed/core/thread_internal.h>
 
 #include <errno.h>
 #include <string.h>
 #include <time.h>
 
 #ifdef __NuttX__
+#  include <limits.h>
 #  include <nuttx/clock.h>
 #  include <nuttx/kmalloc.h>
+#  include <nuttx/kthread.h>
 #  include <nuttx/sched.h>
+#  ifdef CONFIG_ENABLE_ALL_SIGNALS
+#    include <nuttx/signal.h>
+#    include <signal.h>
+#  endif
 #  include <sched.h>
+#  include <stdio.h>
+#  include <stdlib.h>
 #else
 #  include <stdlib.h>
 #endif
@@ -36,9 +31,6 @@
 #ifndef ETIMEDOUT
 #  define ETIMEDOUT 138
 #endif
-
-#define OS_TYPED_VALID_ACCESS_MASK \
-  ((uint8_t)(OS_MEMORY_ACCESS_RW | OS_MEMORY_ACCESS_EXECUTE))
 
 #ifdef __NuttX__
 uint64_t os_typed_now_ns(void)
@@ -58,19 +50,144 @@ uint64_t os_typed_now_ns(void)
 
 void os_typed_sleep_us(uint32_t us)
 {
-  if (us == 0u || up_interrupt_context())
+  if (us == 0u || os_typed_in_bad_thread_context())
     {
       return;
     }
 
   nxsched_usleep((useconds_t)us);
 }
-#endif
 
-os_deadline os_deadline_after_ms(uint32_t ms)
+typedef struct typed_nx_thread_state
 {
-  return os_typed_deadline_after_ms(ms);
+  sem_t                 exit_sem;
+  os_typed_thread_task *task;
+} typed_nx_thread_state;
+
+_Static_assert(sizeof(typed_nx_thread_state) <=
+                 sizeof(((os_typed_thread *)0)->opaque) &&
+               _Alignof(typed_nx_thread_state) <=
+                 _Alignof(((os_typed_thread *)0)->opaque),
+               "os_typed_thread.opaque too small for NuttX thread state");
+
+bool os_typed_thread_priority_valid(int priority)
+{
+  return priority >= SCHED_PRIORITY_MIN && priority <= SCHED_PRIORITY_MAX;
 }
+
+static int typed_kthread_trampoline(int argc, FAR char *argv[])
+{
+  char *end = NULL;
+  unsigned long long raw;
+  os_typed_thread *th;
+  typed_nx_thread_state *st;
+  os_typed_thread_task *task;
+
+  if (argc < 2 || argv == NULL || argv[1] == NULL)
+    {
+      return -EINVAL;
+    }
+
+  raw = strtoull(argv[1], &end, 16);
+  if (end == argv[1] || *end != '\0' || raw == 0ULL)
+    {
+      return -EINVAL;
+    }
+
+  th = (os_typed_thread *)(uintptr_t)raw;
+  st = (typed_nx_thread_state *)(uintptr_t)th->opaque;
+#ifdef CONFIG_ENABLE_ALL_SIGNALS
+  {
+    sigset_t set;
+    sigfillset(&set);
+    (void)nxsig_procmask(SIG_SETMASK, &set, NULL);
+  }
+#endif
+  task = st->task;
+  if (task != NULL && task->run != NULL)
+    {
+      task->run(task);
+    }
+
+  /* Lock scheduler across exit_sem post so a higher-priority joiner cannot
+   * preempt mid-post and destroy exit_sem before nxsem_post completes.
+   */
+  sched_lock();
+  (void)nxsem_post(&st->exit_sem);
+  sched_unlock();
+  return 0;
+}
+
+bool os_typed_thread_spawn(os_typed_thread *th,
+                           const char *name,
+                           int priority,
+                           uint32_t stack_bytes,
+                           os_typed_thread_task *task)
+{
+  typed_nx_thread_state *st;
+  char ptr_buf[24];
+  FAR char *argv[2];
+  int pid;
+
+  if (th == NULL || name == NULL || name[0] == '\0' ||
+      task == NULL || task->run == NULL ||
+      os_typed_in_bad_thread_context())
+    {
+      return false;
+    }
+
+  if (!os_typed_thread_priority_valid(priority) ||
+      stack_bytes == 0u || stack_bytes > (uint32_t)INT_MAX)
+    {
+      return false;
+    }
+
+  memset(th, 0, sizeof(*th));
+  st = (typed_nx_thread_state *)(uintptr_t)th->opaque;
+  if (nxsem_init(&st->exit_sem, 0, 0) < 0)
+    {
+      return false;
+    }
+
+  (void)nxsem_set_protocol(&st->exit_sem, SEM_PRIO_NONE);
+  st->task = task;
+  snprintf(ptr_buf, sizeof(ptr_buf), "%llx",
+           (unsigned long long)(uintptr_t)th);
+  argv[0] = ptr_buf;
+  argv[1] = NULL;
+  pid = kthread_create(name, priority, (int)stack_bytes,
+                       typed_kthread_trampoline, argv);
+  if (pid < 0)
+    {
+      (void)nxsem_destroy(&st->exit_sem);
+      memset(th, 0, sizeof(*th));
+      return false;
+    }
+
+  th->active = true;
+  return true;
+}
+
+void os_typed_thread_join(os_typed_thread *th)
+{
+  typed_nx_thread_state *st;
+
+  if (th == NULL || !th->active || os_typed_in_bad_thread_context())
+    {
+      return;
+    }
+
+  st = (typed_nx_thread_state *)(uintptr_t)th->opaque;
+  os_typed_sem_drain_guaranteed_post(&st->exit_sem);
+  (void)nxsem_destroy(&st->exit_sem);
+  memset(th, 0, sizeof(*th));
+}
+
+uintptr_t os_typed_thread_self(void)
+{
+  return (uintptr_t)nxsched_gettid();
+}
+#endif
 
 os_result os_typed_sem_wait_deadline(sem_t *sem,
                                      os_deadline deadline,
@@ -83,7 +200,7 @@ os_result os_typed_sem_wait_deadline(sem_t *sem,
       return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
     }
 
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return os_typed_res(OS_INVALID_CONTEXT, domain, 0u, 0u);
     }
@@ -163,7 +280,7 @@ void os_typed_force_wait_backoff(void)
 
 void os_typed_mutex_lock_force(mutex_t *m)
 {
-  if (m == NULL || up_interrupt_context())
+  if (m == NULL || os_typed_in_bad_thread_context())
     {
       return;
     }
@@ -174,24 +291,9 @@ void os_typed_mutex_lock_force(mutex_t *m)
     }
 }
 
-void os_typed_sem_post_n(sem_t *sem, uint32_t count)
-{
-  uint32_t i;
-
-  if (sem == NULL)
-    {
-      return;
-    }
-
-  for (i = 0u; i < count; i++)
-    {
-      (void)nxsem_post(sem);
-    }
-}
-
 void os_typed_sem_drain_guaranteed_post(sem_t *sem)
 {
-  if (sem == NULL || up_interrupt_context())
+  if (sem == NULL || os_typed_in_bad_thread_context())
     {
       return;
     }
@@ -214,7 +316,7 @@ void os_typed_sem_drain_guaranteed_post(sem_t *sem)
 
 bool os_typed_waiter_init(os_typed_waiter *w, uintptr_t tag)
 {
-  if (w == NULL || up_interrupt_context())
+  if (w == NULL || os_typed_in_bad_thread_context())
     {
       return false;
     }
@@ -669,56 +771,6 @@ bool os_typed_reg_is_resetting_locked(os_typed_wait_queue *q, uintptr_t arg)
   return reg->resetting;
 }
 
-static os_result reg_check_insert_locked(const os_typed_registry *reg,
-                                         const os_typed_reg_node *node,
-                                         uint8_t domain)
-{
-  const os_typed_reg_node *cur;
-
-  if (reg->resetting)
-    {
-      return os_typed_res(OS_BUSY, domain, 0u, 0u);
-    }
-
-  for (cur = reg->head; cur != NULL; cur = cur->next)
-    {
-      if (cur == node)
-        {
-          return os_typed_res(OS_ALREADY_EXISTS, domain, 0u, 0u);
-        }
-    }
-
-  if (reg->next_slot == UINT16_MAX)
-    {
-      return os_typed_res(OS_NO_MEMORY, domain, 0u, 0u);
-    }
-
-  return OS_RESULT_OK;
-}
-
-os_result os_typed_reg_add(os_typed_registry *reg, os_typed_reg_node *node)
-{
-  irqstate_t flags;
-  os_result res;
-
-  if (reg == NULL || node == NULL)
-    {
-      return os_core_res(OS_INVALID_ARGUMENT);
-    }
-
-  flags = spin_lock_irqsave(&reg->lock);
-  res = reg_check_insert_locked(reg, node, OS_DOMAIN_CORE);
-  if (res.code == OS_OK)
-    {
-      reg->next_slot = (uint16_t)(reg->next_slot + 1u);
-      node->slot = reg->next_slot;
-      node->next = reg->head;
-      reg->head = node;
-    }
-  spin_unlock_irqrestore(&reg->lock, flags);
-  return res;
-}
-
 os_typed_reg_node *os_typed_reg_find_locked(const os_typed_registry *reg,
                                             uint16_t slot)
 {
@@ -775,26 +827,17 @@ static void session_reset_fields_locked(os_typed_session *s, uint16_t slot)
   s->_force_reset = false;
 }
 
-os_result os_typed_session_init(os_typed_session *s, uint16_t slot)
+static bool session_is_busy_for_reregister_locked(const os_typed_session *s)
 {
-  if (s == NULL)
-    {
-      return os_core_res(OS_INVALID_ARGUMENT);
-    }
-
-  spin_lock_init(&s->lock);
-  s->generation = 0u;
-  session_reset_fields_locked(s, slot);
-  return OS_RESULT_OK;
+  return s != NULL &&
+         (s->_state != OS_TYPED_SESS_CLOSED ||
+          s->active_ops > 0u ||
+          (s->_force_reset && s->slot != 0u) ||
+          !os_typed_wq_empty_locked(&s->_quiesce_waiters));
 }
 
-void os_typed_session_reinit_locked(os_typed_session *s, uint16_t slot)
+static void session_reinit_locked(os_typed_session *s, uint16_t slot)
 {
-  if (s == NULL)
-    {
-      return;
-    }
-
   DEBUGASSERT(s->_quiesce_waiters.head == NULL && s->active_ops == 0u);
   session_reset_fields_locked(s, slot);
 }
@@ -814,33 +857,18 @@ void os_typed_session_destroy(os_typed_session *s)
   s->active_ops = 0u;
   s->abort_seq = 0u;
   s->slot = 0u;
-  s->generation = 0u;
   s->_state = OS_TYPED_SESS_CLOSED;
   s->_force_reset = true;
   spin_unlock_irqrestore(&s->lock, flags);
 }
 
-static os_result session_open_locked_impl(os_typed_session *s,
+static os_result session_open_locked_impl(os_typed_registry *reg,
+                                          os_typed_session *s,
                                           uint32_t *out_handle_u32,
                                           uint8_t domain,
                                           bool immediate)
 {
   uint16_t gen;
-
-  if (out_handle_u32 != NULL)
-    {
-      *out_handle_u32 = 0u;
-    }
-
-  if (s == NULL || out_handle_u32 == NULL)
-    {
-      return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
-    }
-
-  if (up_interrupt_context())
-    {
-      return os_typed_res(OS_INVALID_CONTEXT, domain, 0u, 0u);
-    }
 
   if (s->slot == 0u)
     {
@@ -857,56 +885,14 @@ static os_result session_open_locked_impl(os_typed_session *s,
       return os_typed_res(OS_BUSY, domain, 0u, 0u);
     }
 
-  gen = os_handle_next_gen(s->generation);
+  gen = os_handle_next_gen(reg->last_gen);
+  reg->last_gen = gen;
   s->generation = gen;
   s->active_ops = 0u;
   s->abort_seq = 0u;
   s->_state = immediate ? OS_TYPED_SESS_OPEN : OS_TYPED_SESS_OPENING;
   *out_handle_u32 = os_handle_pack(s->slot, gen);
   return OS_RESULT_OK;
-}
-
-static os_result session_open_impl(os_typed_session *s,
-                                   uint32_t *out_handle_u32,
-                                   uint8_t domain,
-                                   bool immediate)
-{
-  irqstate_t flags;
-  os_result res;
-
-  if (out_handle_u32 != NULL)
-    {
-      *out_handle_u32 = 0u;
-    }
-
-  if (s == NULL || out_handle_u32 == NULL)
-    {
-      return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
-    }
-
-  if (up_interrupt_context())
-    {
-      return os_typed_res(OS_INVALID_CONTEXT, domain, 0u, 0u);
-    }
-
-  flags = spin_lock_irqsave(&s->lock);
-  res = session_open_locked_impl(s, out_handle_u32, domain, immediate);
-  spin_unlock_irqrestore(&s->lock, flags);
-  return res;
-}
-
-os_result os_typed_session_begin_open(os_typed_session *s,
-                                      uint32_t *out_handle_u32,
-                                      uint8_t domain)
-{
-  return session_open_impl(s, out_handle_u32, domain, false);
-}
-
-os_result os_typed_session_open_immediate(os_typed_session *s,
-                                          uint32_t *out_handle_u32,
-                                          uint8_t domain)
-{
-  return session_open_impl(s, out_handle_u32, domain, true);
 }
 
 bool os_typed_session_commit_open(os_typed_session *s)
@@ -1001,12 +987,11 @@ static os_result session_acquire_op_locked(os_typed_session *s,
   return OS_RESULT_OK;
 }
 
-static os_result session_acquire_op_impl(os_typed_session *s,
-                                         uint32_t handle_u32,
-                                         uint8_t domain,
-                                         bool allow_isr,
-                                         uint32_t *out_abort_seq,
-                                         bool cancel_on_close)
+os_result os_typed_session_acquire_op(os_typed_session *s,
+                                      uint32_t handle_u32,
+                                      uint8_t domain,
+                                      bool allow_isr,
+                                      uint32_t *out_abort_seq)
 {
   uint16_t slot = 0u;
   uint16_t gen = 0u;
@@ -1023,7 +1008,7 @@ static os_result session_acquire_op_impl(os_typed_session *s,
       return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
     }
 
-  if (!allow_isr && up_interrupt_context())
+  if (!allow_isr && os_typed_in_bad_thread_context())
     {
       return os_typed_res(OS_INVALID_CONTEXT, domain, 0u, 0u);
     }
@@ -1034,31 +1019,9 @@ static os_result session_acquire_op_impl(os_typed_session *s,
     }
 
   flags = spin_lock_irqsave(&s->lock);
-  res = session_acquire_op_locked(s, slot, gen, domain, out_abort_seq,
-                                  cancel_on_close);
+  res = session_acquire_op_locked(s, slot, gen, domain, out_abort_seq, false);
   spin_unlock_irqrestore(&s->lock, flags);
   return res;
-}
-
-os_result os_typed_session_acquire_op(os_typed_session *s,
-                                      uint32_t handle_u32,
-                                      uint8_t domain,
-                                      bool allow_isr,
-                                      uint32_t *out_abort_seq)
-{
-  return session_acquire_op_impl(s, handle_u32, domain, allow_isr,
-                                 out_abort_seq, false);
-}
-
-os_result os_typed_session_acquire_op_cancel_on_close(
-  os_typed_session *s,
-  uint32_t handle_u32,
-  uint8_t domain,
-  bool allow_isr,
-  uint32_t *out_abort_seq)
-{
-  return session_acquire_op_impl(s, handle_u32, domain, allow_isr,
-                                 out_abort_seq, true);
 }
 
 bool os_typed_session_try_enter_op_locked(os_typed_session *s)
@@ -1097,11 +1060,6 @@ os_typed_waiter *os_typed_session_leave_op_locked(os_typed_session *s)
     }
 
   return NULL;
-}
-
-bool os_typed_session_is_idle_locked(const os_typed_session *s)
-{
-  return s == NULL || s->active_ops == 0u;
 }
 
 void os_typed_session_release_op(os_typed_session *s)
@@ -1197,7 +1155,7 @@ os_result os_typed_session_begin_close(os_typed_session *s,
       return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
     }
 
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return os_typed_res(OS_INVALID_CONTEXT, domain, 0u, 0u);
     }
@@ -1253,7 +1211,7 @@ static os_result session_wait_quiesce_impl(os_typed_session *s,
       return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
     }
 
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return os_typed_res(OS_INVALID_CONTEXT, domain, 0u, 0u);
     }
@@ -1290,7 +1248,7 @@ void os_typed_session_wait_quiesce_force(os_typed_session *s)
 {
   irqstate_t flags;
 
-  if (s == NULL || up_interrupt_context())
+  if (s == NULL || os_typed_in_bad_thread_context())
     {
       return;
     }
@@ -1395,7 +1353,7 @@ os_result os_typed_pi_lock_acquire(os_typed_pi_lock *l,
       return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
     }
 
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return os_typed_res(OS_INVALID_CONTEXT, domain, 0u, 0u);
     }
@@ -1440,49 +1398,226 @@ void os_typed_pi_lock_release(os_typed_pi_lock *l)
  * =========================================================================
  */
 
-os_result os_typed_reg_publish(os_typed_registry *reg,
-                               os_typed_dev_sync *sync,
-                               os_typed_reg_post_slot_fn post_slot_locked_fn,
-                               uint8_t domain)
+static void reg_abort_initing(os_typed_registry *reg, os_typed_dev_sync *sync)
+{
+  irqstate_t rflags = spin_lock_irqsave(&reg->lock);
+  os_typed_waiter *wake;
+
+  __atomic_store_n(&sync->slot_state, (uint8_t)OS_TYPED_SLOT_EMPTY,
+                   __ATOMIC_RELEASE);
+  wake = os_typed_drain_leave_locked(&reg->initing_ref);
+  spin_unlock_irqrestore(&reg->lock, rflags);
+  os_typed_drain_post(wake);
+}
+
+os_result os_typed_reg_register_or_update(os_typed_registry *reg,
+                                          os_typed_dev_sync *sync,
+                                          uint8_t domain,
+                                          const os_typed_reg_ops *ops,
+                                          os_typed_cb_ctx *ctx)
 {
   irqstate_t rflags;
   irqstate_t sflags;
+  os_typed_waiter *wake;
   os_result res;
+  uint8_t state;
+  uint16_t new_slot;
 
-  if (reg == NULL || sync == NULL)
+  if (os_typed_in_bad_thread_context())
+    {
+      return os_typed_res(OS_INVALID_CONTEXT, domain, 0u, 0u);
+    }
+
+  if (reg == NULL || sync == NULL || ops == NULL || ops->apply_locked == NULL)
     {
       return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
     }
 
   rflags = spin_lock_irqsave(&reg->lock);
-  res = reg_check_insert_locked(reg, &sync->reg_node, domain);
-  if (res.code != OS_OK)
+  if (reg->resetting)
     {
+      spin_unlock_irqrestore(&reg->lock, rflags);
+      return os_typed_res(OS_UNAVAILABLE, domain, 0u, 0u);
+    }
+
+  state = __atomic_load_n(&sync->slot_state, __ATOMIC_RELAXED);
+  if (state == (uint8_t)OS_TYPED_SLOT_INITING)
+    {
+      spin_unlock_irqrestore(&reg->lock, rflags);
+      return os_typed_res(OS_BUSY, domain, 0u, 0u);
+    }
+
+  if (state == (uint8_t)OS_TYPED_SLOT_READY)
+    {
+      sflags = spin_lock_irqsave(&sync->session.lock);
+      if (os_typed_sync_is_quarantined(sync) ||
+          session_is_busy_for_reregister_locked(&sync->session) ||
+          (ops->is_busy_locked != NULL && ops->is_busy_locked(sync, ctx)))
+        {
+          spin_unlock_irqrestore(&sync->session.lock, sflags);
+          spin_unlock_irqrestore(&reg->lock, rflags);
+          return os_typed_res(OS_BUSY, domain, 0u, 0u);
+        }
+
+      res = os_typed_norm_res(ops->apply_locked(sync, ctx, true), domain);
+      if (res.code == OS_OK)
+        {
+          session_reinit_locked(&sync->session, sync->reg_node.slot);
+        }
+      spin_unlock_irqrestore(&sync->session.lock, sflags);
       spin_unlock_irqrestore(&reg->lock, rflags);
       return res;
     }
 
+  if (os_typed_sync_is_quarantined(sync))
+    {
+      spin_unlock_irqrestore(&reg->lock, rflags);
+      return os_typed_res(OS_BUSY, domain, 0u, 0u);
+    }
+
+  if (reg->next_slot == UINT16_MAX)
+    {
+      spin_unlock_irqrestore(&reg->lock, rflags);
+      return os_typed_res(OS_NO_MEMORY, domain, 0u, 0u);
+    }
+
+  if (!sync->lock_ready)
+    {
+      spin_lock_init(&sync->session.lock);
+      sync->lock_ready = true;
+    }
+
   sflags = spin_lock_irqsave(&sync->session.lock);
-  if (os_typed_session_is_busy_for_reregister_locked(&sync->session))
+  if (session_is_busy_for_reregister_locked(&sync->session))
     {
       spin_unlock_irqrestore(&sync->session.lock, sflags);
       spin_unlock_irqrestore(&reg->lock, rflags);
       return os_typed_res(OS_BUSY, domain, 0u, 0u);
     }
 
-  reg->next_slot = (uint16_t)(reg->next_slot + 1u);
-  sync->reg_node.slot = reg->next_slot;
-  sync->session.slot = sync->reg_node.slot;
-  sync->session._force_reset = false;
+  session_reinit_locked(&sync->session, 0u);
+  sync->session._force_reset = true;
+  spin_unlock_irqrestore(&sync->session.lock, sflags);
+
+  if (!os_typed_drain_try_enter_locked(&reg->initing_ref))
+    {
+      spin_unlock_irqrestore(&reg->lock, rflags);
+      return os_typed_res(OS_BUSY, domain, 0u, 0u);
+    }
+
+  __atomic_store_n(&sync->slot_state, (uint8_t)OS_TYPED_SLOT_INITING,
+                   __ATOMIC_RELEASE);
+  spin_unlock_irqrestore(&reg->lock, rflags);
+
+  if (ops->init_inplace != NULL)
+    {
+      res = os_typed_norm_res(ops->init_inplace(sync, ctx), domain);
+      if (res.code != OS_OK)
+        {
+          if (res.domain == OS_DOMAIN_CORE && domain != 0u)
+            {
+              res.domain = domain;
+            }
+
+          reg_abort_initing(reg, sync);
+          return res;
+        }
+    }
+
+  rflags = spin_lock_irqsave(&reg->lock);
+  sflags = spin_lock_irqsave(&sync->session.lock);
+  if (reg->resetting)
+    {
+      res = os_typed_res(OS_UNAVAILABLE, domain, 0u, 0u);
+    }
+  else if (os_typed_sync_is_quarantined(sync))
+    {
+      res = os_typed_res(OS_BUSY, domain, 0u, 0u);
+    }
+  else if (reg->next_slot == UINT16_MAX)
+    {
+      res = os_typed_res(OS_NO_MEMORY, domain, 0u, 0u);
+    }
+  else
+    {
+      res = os_typed_norm_res(ops->apply_locked(sync, ctx, false), domain);
+    }
+
+  if (res.code != OS_OK)
+    {
+      spin_unlock_irqrestore(&sync->session.lock, sflags);
+      spin_unlock_irqrestore(&reg->lock, rflags);
+      if (ops->destroy_inplace != NULL)
+        {
+          ops->destroy_inplace(sync, ctx);
+        }
+      reg_abort_initing(reg, sync);
+      return res;
+    }
+
+  new_slot = (uint16_t)(reg->next_slot + 1u);
+  reg->next_slot = new_slot;
+  sync->reg_node.slot = new_slot;
   sync->reg_node.next = reg->head;
   reg->head = &sync->reg_node;
-  if (post_slot_locked_fn != NULL)
-    {
-      post_slot_locked_fn(sync);
-    }
+  session_reinit_locked(&sync->session, new_slot);
+  __atomic_store_n(&sync->slot_state, (uint8_t)OS_TYPED_SLOT_READY,
+                   __ATOMIC_RELEASE);
+  wake = os_typed_drain_leave_locked(&reg->initing_ref);
   spin_unlock_irqrestore(&sync->session.lock, sflags);
   spin_unlock_irqrestore(&reg->lock, rflags);
+  os_typed_drain_post(wake);
   return OS_RESULT_OK;
+}
+
+bool os_typed_reg_lookup_and_lock(os_typed_registry *reg,
+                                  uint32_t handle_u32,
+                                  uint16_t *out_slot,
+                                  uint16_t *out_gen,
+                                  os_typed_dev_sync **out_sync,
+                                  irqstate_t *out_rflags,
+                                  irqstate_t *out_sflags)
+{
+  uint16_t slot = 0u;
+  uint16_t gen = 0u;
+  os_typed_reg_node *node;
+  os_typed_dev_sync *sync;
+  irqstate_t rflags;
+  irqstate_t sflags;
+
+  if (out_sync != NULL)
+    {
+      *out_sync = NULL;
+    }
+
+  if (reg == NULL || out_sync == NULL || out_rflags == NULL ||
+      out_sflags == NULL || !os_handle_unpack(handle_u32, &slot, &gen))
+    {
+      return false;
+    }
+
+  rflags = spin_lock_irqsave(&reg->lock);
+  node = os_typed_reg_find_locked(reg, slot);
+  if (node == NULL)
+    {
+      spin_unlock_irqrestore(&reg->lock, rflags);
+      return false;
+    }
+
+  sync = OS_CONTAINER_OF(node, os_typed_dev_sync, reg_node);
+  sflags = spin_lock_irqsave(&sync->session.lock);
+  if (out_slot != NULL)
+    {
+      *out_slot = slot;
+    }
+  if (out_gen != NULL)
+    {
+      *out_gen = gen;
+    }
+  *out_sync = sync;
+  *out_rflags = rflags;
+  *out_sflags = sflags;
+  return true;
 }
 
 static os_result reg_open_impl(os_typed_registry *reg,
@@ -1505,7 +1640,7 @@ static os_result reg_open_impl(os_typed_registry *reg,
       return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
     }
 
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return os_typed_res(OS_INVALID_CONTEXT, domain, 0u, 0u);
     }
@@ -1517,7 +1652,9 @@ static os_result reg_open_impl(os_typed_registry *reg,
       return os_typed_res(OS_UNAVAILABLE, domain, 0u, 0u);
     }
 
-  if (sync->reg_node.slot == 0u ||
+  if (__atomic_load_n(&sync->slot_state, __ATOMIC_RELAXED) !=
+        (uint8_t)OS_TYPED_SLOT_READY ||
+      sync->reg_node.slot == 0u ||
       os_typed_reg_find_locked(reg, sync->reg_node.slot) != &sync->reg_node)
     {
       spin_unlock_irqrestore(&reg->lock, rflags);
@@ -1525,8 +1662,15 @@ static os_result reg_open_impl(os_typed_registry *reg,
     }
 
   sflags = spin_lock_irqsave(&sync->session.lock);
-  res = session_open_locked_impl(&sync->session, out_handle_u32, domain,
-                                 immediate);
+  if (os_typed_sync_is_quarantined(sync))
+    {
+      res = os_typed_res(OS_BUSY, domain, 0u, 0u);
+    }
+  else
+    {
+      res = session_open_locked_impl(reg, &sync->session, out_handle_u32,
+                                     domain, immediate);
+    }
   spin_unlock_irqrestore(&sync->session.lock, sflags);
   spin_unlock_irqrestore(&reg->lock, rflags);
   return res;
@@ -1556,10 +1700,10 @@ os_result os_typed_reg_begin_close(os_typed_registry *reg,
 {
   uint16_t slot = 0u;
   uint16_t gen = 0u;
-  os_typed_reg_node *node;
-  os_typed_dev_sync *sync;
-  irqstate_t rflags;
-  irqstate_t sflags;
+  os_typed_dev_sync *sync = NULL;
+  irqstate_t rflags = 0u;
+  irqstate_t sflags = 0u;
+  os_result res;
 
   if (out_sync != NULL)
     {
@@ -1571,28 +1715,19 @@ os_result os_typed_reg_begin_close(os_typed_registry *reg,
       return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
     }
 
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return os_typed_res(OS_INVALID_CONTEXT, domain, 0u, 0u);
     }
 
-  if (!os_handle_unpack(handle_u32, &slot, &gen))
+  if (!os_typed_reg_lookup_and_lock(reg, handle_u32, &slot, &gen, &sync,
+                                    &rflags, &sflags))
     {
       return os_typed_res(OS_NOT_FOUND, domain, 0u, 0u);
     }
 
-  rflags = spin_lock_irqsave(&reg->lock);
-  node = os_typed_reg_find_locked(reg, slot);
-  if (node == NULL)
-    {
-      spin_unlock_irqrestore(&reg->lock, rflags);
-      return os_typed_res(OS_NOT_FOUND, domain, 0u, 0u);
-    }
-
-  sync = OS_CONTAINER_OF(node, os_typed_dev_sync, reg_node);
-  sflags = spin_lock_irqsave(&sync->session.lock);
   if (sync->session.slot != slot || sync->session.generation != gen ||
-      sync->session._state != OS_TYPED_SESS_OPEN || sync->session._force_reset)
+      !os_typed_session_accepts_user_io_locked(&sync->session))
     {
       spin_unlock_irqrestore(&sync->session.lock, sflags);
       spin_unlock_irqrestore(&reg->lock, rflags);
@@ -1601,21 +1736,24 @@ os_result os_typed_reg_begin_close(os_typed_registry *reg,
 
   if (guard_locked_fn != NULL)
     {
-      os_result gres = os_typed_norm_res(guard_locked_fn(sync), domain);
-      if (gres.code != OS_OK)
+      res = os_typed_norm_res(guard_locked_fn(sync), domain);
+      if (res.code != OS_OK)
         {
           spin_unlock_irqrestore(&sync->session.lock, sflags);
           spin_unlock_irqrestore(&reg->lock, rflags);
-          return gres;
+          return res;
         }
     }
 
-  sync->session._state = OS_TYPED_SESS_CLOSING;
-  sync->session.abort_seq++;
-  *out_sync = sync;
+  res = os_typed_session_begin_close_locked(&sync->session, handle_u32,
+                                            domain);
+  if (res.code == OS_OK)
+    {
+      *out_sync = sync;
+    }
   spin_unlock_irqrestore(&sync->session.lock, sflags);
   spin_unlock_irqrestore(&reg->lock, rflags);
-  return OS_RESULT_OK;
+  return res;
 }
 
 os_result os_typed_reg_acquire_op(os_typed_registry *reg,
@@ -1628,10 +1766,9 @@ os_result os_typed_reg_acquire_op(os_typed_registry *reg,
 {
   uint16_t slot = 0u;
   uint16_t gen = 0u;
-  os_typed_reg_node *node;
-  os_typed_dev_sync *sync;
-  irqstate_t rflags;
-  irqstate_t sflags;
+  os_typed_dev_sync *sync = NULL;
+  irqstate_t rflags = 0u;
+  irqstate_t sflags = 0u;
   os_result res;
 
   if (out_abort_seq != NULL)
@@ -1649,26 +1786,17 @@ os_result os_typed_reg_acquire_op(os_typed_registry *reg,
       return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
     }
 
-  if (!allow_isr && up_interrupt_context())
+  if (!allow_isr && os_typed_in_bad_thread_context())
     {
       return os_typed_res(OS_INVALID_CONTEXT, domain, 0u, 0u);
     }
 
-  if (!os_handle_unpack(handle_u32, &slot, &gen))
+  if (!os_typed_reg_lookup_and_lock(reg, handle_u32, &slot, &gen, &sync,
+                                    &rflags, &sflags))
     {
       return os_typed_res(OS_NOT_FOUND, domain, 0u, 0u);
     }
 
-  rflags = spin_lock_irqsave(&reg->lock);
-  node = os_typed_reg_find_locked(reg, slot);
-  if (node == NULL)
-    {
-      spin_unlock_irqrestore(&reg->lock, rflags);
-      return os_typed_res(OS_NOT_FOUND, domain, 0u, 0u);
-    }
-
-  sync = OS_CONTAINER_OF(node, os_typed_dev_sync, reg_node);
-  sflags = spin_lock_irqsave(&sync->session.lock);
   res = session_acquire_op_locked(&sync->session, slot, gen, domain,
                                   out_abort_seq, cancel_on_close);
   if (res.code == OS_OK)
@@ -1680,11 +1808,94 @@ os_result os_typed_reg_acquire_op(os_typed_registry *reg,
   return res;
 }
 
+os_result os_typed_reg_enter_ctrl_op(os_typed_registry *reg,
+                                     uint32_t handle_u32,
+                                     uint8_t domain,
+                                     os_typed_ctrl_lock_fn get_lock,
+                                     os_deadline deadline,
+                                     uint32_t *out_abort_seq,
+                                     os_typed_dev_sync **out_sync)
+{
+  os_typed_dev_sync *sync = NULL;
+  os_typed_pi_lock *lock;
+  uint32_t seq = 0u;
+  irqstate_t sflags;
+  os_result res;
+
+  if (out_abort_seq != NULL)
+    {
+      *out_abort_seq = 0u;
+    }
+
+  if (out_sync != NULL)
+    {
+      *out_sync = NULL;
+    }
+
+  if (reg == NULL || get_lock == NULL || out_sync == NULL)
+    {
+      return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
+    }
+
+  res = os_typed_reg_acquire_op(reg, handle_u32, domain, false, false,
+                                &seq, &sync);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  lock = get_lock(sync);
+  if (lock == NULL)
+    {
+      os_typed_session_release_op(&sync->session);
+      return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
+    }
+
+  res = os_typed_pi_lock_acquire(lock, deadline, domain);
+  if (res.code != OS_OK)
+    {
+      sflags = spin_lock_irqsave(&sync->session.lock);
+      if (out_abort_seq != NULL &&
+          os_typed_session_is_aborted_locked(&sync->session, seq))
+        {
+          res = os_typed_res(OS_CANCELLED, domain, 0u, 0u);
+        }
+      spin_unlock_irqrestore(&sync->session.lock, sflags);
+      os_typed_session_release_op(&sync->session);
+      return res;
+    }
+
+  sflags = spin_lock_irqsave(&sync->session.lock);
+  if (out_abort_seq != NULL)
+    {
+      if (os_typed_session_is_aborted_locked(&sync->session, seq))
+        {
+          spin_unlock_irqrestore(&sync->session.lock, sflags);
+          os_typed_pi_lock_release(lock);
+          os_typed_session_release_op(&sync->session);
+          return os_typed_res(OS_CANCELLED, domain, 0u, 0u);
+        }
+      *out_abort_seq = seq;
+    }
+  else if (!os_typed_session_accepts_user_io_locked(&sync->session))
+    {
+      spin_unlock_irqrestore(&sync->session.lock, sflags);
+      os_typed_pi_lock_release(lock);
+      os_typed_session_release_op(&sync->session);
+      return os_typed_res(OS_NOT_FOUND, domain, 0u, 0u);
+    }
+  spin_unlock_irqrestore(&sync->session.lock, sflags);
+
+  *out_sync = sync;
+  return OS_RESULT_OK;
+}
+
 void os_typed_reg_reset_two_pass(
   os_typed_registry *reg,
   os_typed_reset_pass1_locked_fn pass1_locked_fn,
   os_typed_reset_pass1_drain_fn pass1_drain_fn,
-  os_typed_reset_pass2_fn pass2_fn)
+  os_typed_reset_pass2_fn pass2_fn,
+  os_typed_reset_post_fn post_pass2_unlocked)
 {
   os_typed_reg_node *head;
   os_typed_reg_node *cur;
@@ -1698,15 +1909,16 @@ void os_typed_reg_reset_two_pass(
       return;
     }
 
-  /* Pass 1a: serialize resets, latch resetting=true across Pass 1 + Pass 2 */
+  /* Pass 1a: serialize resets, drain INITING threads before reading head */
   rflags = spin_lock_irqsave(&reg->lock);
-  if (reg->resetting)
+  while (reg->resetting)
     {
       os_typed_wq_wait_force_locked(&reg->reset_waiters, &reg->lock, &rflags,
                                     0u, os_typed_reg_is_resetting_locked, 0u);
     }
 
   reg->resetting = true;
+  os_typed_drain_wait_locked(&reg->initing_ref, &reg->lock, &rflags);
   head = reg->head;
   for (cur = head; cur != NULL; cur = cur->next)
     {
@@ -1743,13 +1955,24 @@ void os_typed_reg_reset_two_pass(
   while (head != NULL)
     {
       os_typed_reg_node *next = head->next;
+      os_typed_dev_sync *sync = OS_CONTAINER_OF(head, os_typed_dev_sync,
+                                                reg_node);
       head->next = NULL;
       head->slot = 0u;
       if (pass2_fn != NULL)
         {
-          pass2_fn(OS_CONTAINER_OF(head, os_typed_dev_sync, reg_node));
+          pass2_fn(sync);
         }
+      rflags = spin_lock_irqsave(&reg->lock);
+      __atomic_store_n(&sync->slot_state, (uint8_t)OS_TYPED_SLOT_EMPTY,
+                       __ATOMIC_RELEASE);
+      spin_unlock_irqrestore(&reg->lock, rflags);
       head = next;
+    }
+
+  if (post_pass2_unlocked != NULL)
+    {
+      post_pass2_unlocked();
     }
 
   /* Release resetting barrier and wake any queued concurrent resets */
@@ -1819,177 +2042,6 @@ void os_typed_free(void *ptr)
 #endif
 }
 
-uint32_t os_typed_dma_align_bytes(void)
-{
-#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
-  uint32_t line = os_dma_cache_line_bytes();
-  return line > 4u ? line : 4u;
-#else
-  return 4u;
-#endif
-}
-
-os_result os_typed_validate_cpu_span_in_windows(
-  const os_memory_window *windows,
-  uint32_t window_count,
-  uintptr_t addr,
-  size_t len,
-  uint8_t req_access)
-{
-  uintptr_t cur = addr;
-  size_t rem = len;
-
-  if (len == 0u)
-    {
-      return OS_RESULT_OK;
-    }
-
-  if (req_access == 0u || (req_access & ~OS_TYPED_VALID_ACCESS_MASK) != 0u ||
-      addr == 0u || addr > UINTPTR_MAX - (len - 1u))
-    {
-      return os_typed_res(OS_INVALID_ARGUMENT, OS_DOMAIN_MEMORY, 0u, 0u);
-    }
-
-  if (windows == NULL || window_count == 0u)
-    {
-      return OS_RESULT_OK;
-    }
-
-  while (rem > 0u)
-    {
-      size_t best_step = 0u;
-      bool saw_denied = false;
-      uint32_t i;
-
-      for (i = 0u; i < window_count; i++)
-        {
-          const os_memory_window *w = &windows[i];
-          size_t avail;
-
-          if (w->size == 0u || w->cpu_base > UINTPTR_MAX - (w->size - 1u))
-            {
-              continue;
-            }
-          if (cur < w->cpu_base || (cur - w->cpu_base) >= w->size)
-            {
-              continue;
-            }
-          if ((w->access & req_access) != req_access)
-            {
-              saw_denied = true;
-              continue;
-            }
-
-          avail = w->size - (size_t)(cur - w->cpu_base);
-          if (avail > rem)
-            {
-              avail = rem;
-            }
-          if (avail > best_step)
-            {
-              best_step = avail;
-            }
-        }
-
-      if (best_step == 0u)
-        {
-          return os_typed_res(saw_denied ? OS_PERMISSION_DENIED
-                                         : OS_DMA_UNREACHABLE,
-                              OS_DOMAIN_MEMORY, 0u, 0u);
-        }
-
-      rem -= best_step;
-      if (rem == 0u)
-        {
-          break;
-        }
-      cur += best_step;
-    }
-
-  return OS_RESULT_OK;
-}
-
-#if defined(__NuttX__) && !defined(CONFIG_OS_DMA)
-os_result os_dma_check_cpu_access(uintptr_t addr,
-                                  size_t len,
-                                  uint8_t req_access)
-{
-  const os_memory_window *windows = NULL;
-  uint32_t window_count = 0u;
-  uintptr_t last;
-  uint32_t i;
-
-  if (len == 0u || req_access == 0u)
-    {
-      return OS_RESULT_OK;
-    }
-
-  if ((req_access & ~OS_TYPED_VALID_ACCESS_MASK) != 0u)
-    {
-      return os_typed_res(OS_INVALID_ARGUMENT, OS_DOMAIN_MEMORY, 0u, 0u);
-    }
-
-  if (addr > UINTPTR_MAX - (len - 1u))
-    {
-      return os_typed_res(OS_PERMISSION_DENIED, OS_DOMAIN_MEMORY, 0u, 0u);
-    }
-
-  windows = os_platform_memory_windows(&window_count);
-  if (windows == NULL || window_count == 0u)
-    {
-      return OS_RESULT_OK;
-    }
-
-  last = addr + (len - 1u);
-  for (i = 0u; i < window_count; i++)
-    {
-      const os_memory_window *w = &windows[i];
-      uintptr_t w_last;
-
-      if (w->size == 0u || w->cpu_base > UINTPTR_MAX - (w->size - 1u))
-        {
-          continue;
-        }
-      w_last = w->cpu_base + (w->size - 1u);
-      if (addr <= w_last && w->cpu_base <= last &&
-          (w->access & req_access) != req_access)
-        {
-          return os_typed_res(OS_PERMISSION_DENIED, OS_DOMAIN_MEMORY, 0u, 0u);
-        }
-    }
-
-  return OS_RESULT_OK;
-}
-
-os_result os_dma_validate_cpu_span_access(uintptr_t addr,
-                                          size_t len,
-                                          uint8_t req_access)
-{
-  const os_memory_window *plat_windows = NULL;
-  uint32_t plat_count = 0u;
-
-  if (len == 0u)
-    {
-      return OS_RESULT_OK;
-    }
-
-  if (req_access == 0u || (req_access & ~OS_TYPED_VALID_ACCESS_MASK) != 0u ||
-      addr == 0u || addr > UINTPTR_MAX - (len - 1u))
-    {
-      return os_typed_res(OS_INVALID_ARGUMENT, OS_DOMAIN_MEMORY, 0u, 0u);
-    }
-
-  plat_windows = os_platform_memory_windows(&plat_count);
-  if (plat_windows == NULL || plat_count == 0u)
-    {
-      return OS_RESULT_OK;
-    }
-
-  return os_typed_validate_cpu_span_in_windows(plat_windows, plat_count,
-                                               addr, len, req_access);
-}
-#endif
-
 bool os_typed_ascii_ieq(const char *a, const char *b)
 {
   if (a == NULL || b == NULL)
@@ -2051,8 +2103,183 @@ uint32_t os_typed_crc32_ieee_update(uint32_t crc,
   return crc;
 }
 
-uint32_t os_typed_crc32_ieee(const uint8_t *data, size_t len)
+os_result os_typed_norm_res(os_result res, uint8_t domain)
 {
-  return os_typed_crc32_ieee_update(UINT32_C(0xFFFFFFFF), data, len) ^
-         UINT32_C(0xFFFFFFFF);
+  if (res.code != OS_OK && res.domain == 0u)
+    {
+      res.domain = domain;
+    }
+
+  return res;
+}
+
+size_t os_typed_next_pow2_size(size_t v)
+{
+  size_t p = 1u;
+
+  if (v <= 1u)
+    {
+      return 1u;
+    }
+
+  if ((v & (v - 1u)) == 0u)
+    {
+      return v;
+    }
+
+  while (p < v)
+    {
+      if (p > (SIZE_MAX / 2u))
+        {
+          return 0u;
+        }
+      p <<= 1u;
+    }
+
+  return p;
+}
+
+bool os_typed_spans_overlap(uintptr_t a,
+                            size_t a_len,
+                            uintptr_t b,
+                            size_t b_len)
+{
+  uintptr_t a_end;
+  uintptr_t b_end;
+
+  if (a_len == 0u || b_len == 0u)
+    {
+      return false;
+    }
+
+  if (a > UINTPTR_MAX - (uintptr_t)(a_len - 1u) ||
+      b > UINTPTR_MAX - (uintptr_t)(b_len - 1u))
+    {
+      return true;
+    }
+
+  a_end = a + (uintptr_t)(a_len - 1u);
+  b_end = b + (uintptr_t)(b_len - 1u);
+  return a <= b_end && b <= a_end;
+}
+
+os_deadline os_typed_poll_slice_deadline(os_deadline deadline,
+                                         uint64_t slice_ns)
+{
+  uint64_t now_ns;
+  uint64_t slice_end;
+  os_deadline out;
+
+  if (deadline.monotonic_ns == 0u)
+    {
+      return deadline;
+    }
+
+  now_ns = os_typed_now_ns();
+  slice_end = (slice_ns > UINT64_MAX - now_ns)
+                ? UINT64_MAX
+                : (now_ns + slice_ns);
+  out.monotonic_ns = (deadline.monotonic_ns < slice_end)
+                       ? deadline.monotonic_ns
+                       : slice_end;
+  return out;
+}
+
+bool os_typed_in_bad_thread_context(void)
+{
+  return up_interrupt_context() || os_typed_irqs_disabled();
+}
+
+uint32_t os_typed_seq_bump_nonzero_u32_atomic(uint32_t *seq)
+{
+  uint32_t cur = __atomic_load_n(seq, __ATOMIC_ACQUIRE);
+
+  for (;;)
+    {
+      uint32_t next = (cur == UINT32_MAX || cur == 0u) ? 1u : (cur + 1u);
+      if (__atomic_compare_exchange_n(seq, &cur, next, false,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        {
+          return next;
+        }
+    }
+}
+
+bool os_handle_unpack(uint32_t raw,
+                      uint16_t *out_slot,
+                      uint16_t *out_gen)
+{
+  uint16_t gen = (uint16_t)(raw >> 16);
+  if (raw == 0u || gen == 0u || out_slot == NULL || out_gen == NULL)
+    {
+      return false;
+    }
+
+  *out_slot = (uint16_t)(raw & 0xFFFFu);
+  *out_gen = gen;
+  return true;
+}
+
+bool os_typed_dev_is_ready_acq(const uint8_t *slot_state)
+{
+  return slot_state != NULL &&
+         __atomic_load_n(slot_state, __ATOMIC_ACQUIRE) ==
+           (uint8_t)OS_TYPED_SLOT_READY;
+}
+
+bool os_typed_dev_is_inited_or_ready_acq(const uint8_t *slot_state)
+{
+  return slot_state != NULL &&
+         __atomic_load_n(slot_state, __ATOMIC_ACQUIRE) !=
+           (uint8_t)OS_TYPED_SLOT_EMPTY;
+}
+
+bool os_typed_sync_is_quarantined(const os_typed_dev_sync *s)
+{
+  return s != NULL && __atomic_load_n(&s->hw_quarantined, __ATOMIC_ACQUIRE);
+}
+
+void os_typed_sync_set_quarantined(os_typed_dev_sync *s, bool quarantined)
+{
+  if (s != NULL)
+    {
+      __atomic_store_n(&s->hw_quarantined, quarantined, __ATOMIC_RELEASE);
+    }
+}
+
+bool os_typed_session_accepts_user_io_locked(const os_typed_session *s)
+{
+  return s != NULL && s->_state == OS_TYPED_SESS_OPEN && !s->_force_reset;
+}
+
+bool os_typed_session_tracks_hw_locked(const os_typed_session *s)
+{
+  return s != NULL &&
+         (s->_state == OS_TYPED_SESS_OPENING ||
+          s->_state == OS_TYPED_SESS_OPEN ||
+          s->_state == OS_TYPED_SESS_CLOSING) &&
+         !s->_force_reset;
+}
+
+bool os_typed_session_is_teardown_locked(const os_typed_session *s)
+{
+  return s == NULL ||
+         s->_state == OS_TYPED_SESS_CLOSING ||
+         s->_force_reset;
+}
+
+bool os_typed_session_is_aborted_locked(const os_typed_session *s,
+                                        uint32_t start_abort_seq)
+{
+  return !os_typed_session_accepts_user_io_locked(s) ||
+         s->abort_seq != start_abort_seq;
+}
+
+bool os_typed_listener_slot_is_busy_locked(const os_typed_listener_slot *slot)
+{
+  return slot != NULL &&
+         (!os_typed_drain_is_idle_locked(&slot->callbacks) ||
+          !os_typed_drain_is_idle_locked(&slot->drain_pins) ||
+          slot->updating ||
+          !os_typed_wq_empty_locked(&slot->update_waiters));
 }

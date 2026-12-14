@@ -8,10 +8,11 @@ public interface IGfx2dNode : IDeviceNode
     uint Flags { get; }
 }
 
-public sealed class Gfx2dFamily : IFamilyPackage
+public sealed class Gfx2dFamily : DeviceCountFamilyPackageBase
 {
     public const string FamilyKind = "gfx2d";
     public const string DevicesBudgetKey = "devices";
+    internal static readonly string[] RequiredExtraConfigSymbols = ["OS_DMA"];
 
     private const string Gfx2dPublicHeader = "<nuttx/typed/gfx2d.h>";
     private const string Gfx2dBackendHeader = "<nuttx/typed/backend/gfx2d.h>";
@@ -39,17 +40,19 @@ public sealed class Gfx2dFamily : IFamilyPackage
 
     private Gfx2dFamily() { }
 
-    public FamilyRef Family => Ref;
+    public override FamilyRef Family => Ref;
 
-    public string CFamilyEnumMacro => "OS_FAMILY_GFX2D";
+    public override string CFamilyEnumMacro => "OS_FAMILY_GFX2D";
 
-    public bool IsSessionParked => true;
+    protected override string DisplayName => "Gfx2d";
 
-    public string? ResetFunction => "os_gfx2d_family_reset";
+    public override bool IsSessionParked => true;
 
-    public int TeardownOrder => 45;
+    public override string? ResetFunction => "os_gfx2d_family_reset";
 
-    public string? DescribeDevice(IDeviceNode node) =>
+    public override int TeardownOrder => 45;
+
+    public override string? DescribeDevice(IDeviceNode node) =>
         node is IGfx2dNode ? "2D raster accelerator" : null;
 
     public static DriverSupport Support(
@@ -75,11 +78,20 @@ public sealed class Gfx2dFamily : IFamilyPackage
                 "OSCFG_CONFIG_MISSING: Gfx2d DriverSupport maxDevices must be greater than 0.");
         }
 
+        IReadOnlyList<string> resolvedExtras = RequiredExtraConfigSymbols;
+        if (extraConfigSymbols is { Count: > 0 })
+        {
+            var merged = new List<string>(extraConfigSymbols);
+            if (!merged.Contains("OS_DMA", StringComparer.Ordinal))
+                merged.Add("OS_DMA");
+            resolvedExtras = merged;
+        }
+
         return new DriverSupport(
             driver,
             maxDevices,
             new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = maxDevices },
-            extraConfigSymbols ?? (driver.SupportsDma ? ["OS_DMA"] : null),
+            resolvedExtras,
             new SourceRef(file, member),
             driver.SupportsDma ? [TransportMode.Dma] : null);
     }
@@ -93,136 +105,11 @@ public sealed class Gfx2dFamily : IFamilyPackage
             new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = devices },
             new SourceRef(file, member));
 
-    public IReadOnlyDictionary<string, uint> AggregateUsage(IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(devices);
-        uint count = 0u;
-        foreach (var d in devices)
-        {
-            if (IsGfx2dFamily(d.Family))
-                checked { count++; }
-        }
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = count
-        };
-    }
-
-    public IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource = null)
-    {
-        ArgumentNullException.ThrowIfNull(mainDevices);
-        ArgumentNullException.ThrowIfNull(alsoSupport);
-        ArgumentNullException.ThrowIfNull(explicitCapacities);
-        ArgumentNullException.ThrowIfNull(ctx);
-
-        uint minDevices = AggregateUsage(mainDevices)[DevicesBudgetKey];
-        foreach (var sup in alsoSupport)
-        {
-            if (!IsGfx2dFamily(sup.Driver.Family))
-                continue;
-
-            var supSrc = sup.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.AlsoSupport");
-            if (sup.MaxDevices == 0u)
-            {
-                ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                    $"Gfx2d Firmware.AlsoSupport MaxDevices for driver '{sup.Driver.Symbol}' must be greater than 0.");
-            }
-            checked { minDevices += sup.MaxDevices; }
-        }
-
-        uint finalDevices = minDevices;
-        foreach (var cap in explicitCapacities)
-        {
-            if (!IsGfx2dFamily(cap.Family) || cap.Limits is null)
-                continue;
-
-            var src = cap.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-            foreach (var (key, value) in cap.Limits)
-            {
-                if (key == DevicesBudgetKey)
-                {
-                    if (value < minDevices)
-                    {
-                        ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                            $"Gfx2d Firmware.Capacity devices ({value}) cannot be less than main board + AlsoSupport requirement ({minDevices}).");
-                    }
-                    else
-                    {
-                        finalDevices = Math.Max(finalDevices, value);
-                    }
-                }
-                else
-                {
-                    ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                        $"Unknown Gfx2d capacity budget key '{key}'. Expected '{DevicesBudgetKey}'.");
-                }
-            }
-        }
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = finalDevices
-        };
-    }
-
-    public bool CheckSubset(
-        IEnumerable<IDeviceNode> boardDevices,
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        ValidationContext ctx,
-        SourceRef boardSource)
-    {
-        ArgumentNullException.ThrowIfNull(boardDevices);
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(ctx);
-        ArgumentNullException.ThrowIfNull(boardSource);
-
-        uint used = AggregateUsage(boardDevices)[DevicesBudgetKey];
-        uint max = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (used > max)
-        {
-            ctx.Error(boardSource, "OSCFG_CONFIG_MISSING",
-                $"Board uses {used} Gfx2d device(s), exceeding firmware capacity ({max}).");
-            return false;
-        }
-
-        return true;
-    }
-
-    public IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(devices);
-
-        uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (maxDevices == 0u)
-            return [];
-
-        var devType = devices.FirstOrDefault(d => IsGfx2dFamily(d.Family))?.Family.DeviceType ?? Ref.DeviceType;
-        return
-        [
-            new FamilyStoragePool(
-                Symbol: "g_os_gfx2d_devs",
-                ElementType: devType,
-                Count: maxDevices,
-                IsDevicePool: true,
-                FamilyName: Ref.Name,
-                CFamilyEnumMacro: CFamilyEnumMacro)
-        ];
-    }
-
     public static bool IsGfx2dFamily(FamilyRef? f) =>
-        f is not null && string.Equals(f.Name, FamilyKind, StringComparison.OrdinalIgnoreCase);
+        IsFamilyName(f, FamilyKind);
 }
 
-public abstract record Gfx2dNodeBase : DeviceNode, IGfx2dNode, IBindableDeviceNode, IDmaTransportNode
+public abstract record Gfx2dNodeBase : DeviceNode, IGfx2dNode, IBindableDeviceNode, IDmaTransportNode, IExtraConfigNode
 {
     protected Gfx2dNodeBase(
         string name,
@@ -236,6 +123,7 @@ public abstract record Gfx2dNodeBase : DeviceNode, IGfx2dNode, IBindableDeviceNo
     public override FamilyRef Family => Gfx2dFamily.Ref;
     public uint Flags { get; init; }
     public virtual bool UsesDmaTransport => true;
+    public virtual IReadOnlyList<string> ExtraConfigSymbols => Gfx2dFamily.RequiredExtraConfigSymbols;
 
     public virtual IDeviceNode Bind(NodeBindContext ctx) => this with { };
 
@@ -250,6 +138,8 @@ public abstract record Gfx2dNodeBase : DeviceNode, IGfx2dNode, IBindableDeviceNo
     public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
+
+        FamilyDmaValidation.ValidateStandaloneDeviceName(ctx, Source, Name);
 
         if (Flags != 0u)
         {

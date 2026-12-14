@@ -21,7 +21,9 @@ public sealed class NuttXLoadedHardware : ILoadedHardware
         ProfileName = profileName;
         Facts = NuttXHardwareLoader.CreateFacts(
             profile,
-            promptlessDrivers ?? NuttXSidecarProvider.DiscoverPromptlessDriverSymbols(NuttXSidecarProvider.DefaultRepoRoot));
+            promptlessDrivers ?? NuttXSidecarProvider.DiscoverPromptlessDriverSymbols(
+                null,
+                NuttXHardwareLoader.BuildDefaultSelectedModuleRoots(profile)));
     }
 
     public void Validate() => Profile.Validate();
@@ -34,22 +36,14 @@ public sealed class NuttXHardwareLoader : IHardwareLoader
     public ILoadedHardware Load(HardwareLoadRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
-        SelectedProject? selectedProject = null;
-        if (request.Project is { } proj)
-        {
-            var packages = proj.AllPackages()
-                .Select(p => new PackageVersion(p.Id, p.Version))
-                .OrderBy(p => p.Id, StringComparer.Ordinal)
-                .ToArray();
-            selectedProject = new SelectedProject(proj.Board.Id, proj.Board.Profile, packages);
-        }
+        var selectedProject = SelectedProject.From(request.Project);
 
         var profile = BoardTreeLoader.Load(
             request.BoardManifestPath,
             request.SocManifestPath,
             selectedProject,
             request.ExtraModuleManifestPaths);
-        var selectedModuleRoots = BuildSelectedModuleRoots(request);
+        var selectedModuleRoots = BuildSelectedModuleRoots(request, profile);
         var promptless = NuttXSidecarProvider.DiscoverPromptlessDriverSymbols(null, selectedModuleRoots);
         return new NuttXLoadedHardware(profile, request.ConfigName, promptless);
     }
@@ -68,16 +62,82 @@ public sealed class NuttXHardwareLoader : IHardwareLoader
                 NuttXSidecarProvider.DiscoverPromptlessDriverSymbols(null, ws.GetModuleSidecarRoots()));
     }
 
-    private static IReadOnlyList<(string LogicalPrefix, string DirectoryPath)> BuildSelectedModuleRoots(
-        HardwareLoadRequest request)
+    private static string? TryResolveTypedDriversDir(IEnumerable<string?> hintPaths)
+    {
+        foreach (string? hint in hintPaths)
+        {
+            if (string.IsNullOrWhiteSpace(hint))
+                continue;
+            string full = Path.GetFullPath(hint);
+            string? start = File.Exists(full) ? Path.GetDirectoryName(full) : full;
+            for (string? cur = start; !string.IsNullOrWhiteSpace(cur); cur = Path.GetDirectoryName(cur))
+            {
+                string viaNuttx = Path.Combine(cur, "nuttx", "drivers", "typed");
+                if (Directory.Exists(viaNuttx) && File.Exists(Path.Combine(cur, "nuttx", "CSConfig.cs")))
+                    return Path.GetFullPath(viaNuttx);
+
+                string direct = Path.Combine(cur, "drivers", "typed");
+                if (Directory.Exists(direct) && File.Exists(Path.Combine(cur, "CSConfig.cs")))
+                    return Path.GetFullPath(direct);
+            }
+        }
+
+        if (NuttXSidecarProvider.TryResolveDefaultRepoRoot() is { } repoRoot)
+        {
+            string fallback = Path.Combine(repoRoot, "nuttx", "drivers", "typed");
+            if (Directory.Exists(fallback))
+                return Path.GetFullPath(fallback);
+        }
+
+        return null;
+    }
+
+    internal static IReadOnlyList<(string LogicalPrefix, string DirectoryPath)> BuildDefaultSelectedModuleRoots(
+        HardwareProfile profile)
     {
         var roots = new List<(string LogicalPrefix, string DirectoryPath)>();
-        string typedDir = Path.Combine(NuttXSidecarProvider.DefaultRepoRoot, "nuttx", "drivers", "typed");
-        if (Directory.Exists(typedDir))
-            roots.Add(("nuttx/drivers/typed", typedDir));
-
         var seenDirs = new HashSet<string>(
             OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+        void AddRoot(string prefix, string dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+                return;
+            string fullDir = Path.GetFullPath(dir);
+            if (seenDirs.Add(fullDir))
+                roots.Add((prefix, fullDir));
+        }
+
+        if (TryResolveTypedDriversDir(profile.SelectedModuleRoots.Select(r => (string?)r.DirectoryPath)) is { } typedDir)
+            AddRoot("nuttx/drivers/typed", typedDir);
+
+        foreach (var (prefix, dir) in profile.SelectedModuleRoots)
+            AddRoot(prefix, dir);
+        return roots;
+    }
+
+    private static IReadOnlyList<(string LogicalPrefix, string DirectoryPath)> BuildSelectedModuleRoots(
+        HardwareLoadRequest request,
+        HardwareProfile profile)
+    {
+        var roots = new List<(string LogicalPrefix, string DirectoryPath)>();
+        var seenDirs = new HashSet<string>(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+        void AddRoot(string prefix, string dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+                return;
+            string fullDir = Path.GetFullPath(dir);
+            if (seenDirs.Add(fullDir))
+                roots.Add((prefix, fullDir));
+        }
+
+        IEnumerable<string?> hintPaths = new string?[] { request.SocManifestPath, request.BoardManifestPath }
+            .Concat(request.ExtraModuleManifestPaths ?? [])
+            .Concat(profile.SelectedModuleRoots.Select(r => (string?)r.DirectoryPath));
+        if (TryResolveTypedDriversDir(hintPaths) is { } typedDir)
+            AddRoot("nuttx/drivers/typed", typedDir);
 
         void AddManifest(string? manifestPath)
         {
@@ -85,7 +145,7 @@ public sealed class NuttXHardwareLoader : IHardwareLoader
                 return;
             string full = Path.GetFullPath(manifestPath);
             string? dir = Path.GetDirectoryName(full);
-            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir) || !seenDirs.Add(dir))
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
                 return;
             string prefix = "modules/" + Path.GetFileName(dir);
             if (File.Exists(full))
@@ -104,7 +164,7 @@ public sealed class NuttXHardwareLoader : IHardwareLoader
                 {
                 }
             }
-            roots.Add((prefix, dir));
+            AddRoot(prefix, dir);
         }
 
         AddManifest(request.SocManifestPath);
@@ -114,6 +174,8 @@ public sealed class NuttXHardwareLoader : IHardwareLoader
             foreach (string extra in request.ExtraModuleManifestPaths)
                 AddManifest(extra);
         }
+        foreach (var (prefix, dir) in profile.SelectedModuleRoots)
+            AddRoot(prefix, dir);
         return roots;
     }
 

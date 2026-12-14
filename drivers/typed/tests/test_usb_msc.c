@@ -5,6 +5,8 @@
 #include <Windows.h>
 
 #include <drivers/typed/core/internal.h>
+#include <drivers/typed/usb/usb_ep_halt_internal.h>
+#include <drivers/typed/usb/usb_msc_internal.h>
 #include <errno.h>
 #include <host_fault_inject.h>
 #include <nuttx/irq.h>
@@ -14,6 +16,7 @@
 #include <nuttx/typed/backend/usb_dev_storage.h>
 #include <nuttx/typed/backend/usb_msc_storage.h>
 #include <nuttx/typed/block.h>
+#include <nuttx/typed/dma.h>
 #include <nuttx/typed/driver.h>
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/types.h>
@@ -75,6 +78,10 @@ typedef struct mock_block_hw
   uint32_t         fail_write_after_calls;
   uint32_t         read_delay_ms;
   uint32_t         write_delay_ms;
+  HANDLE           read_entered_ev;
+  HANDLE           read_release_ev;
+  HANDLE           close_entered_ev;
+  HANDLE           close_release_ev;
   bool             overlap_read_check;
   uint32_t         overlap_read_hits;
   bool             overlap_write_check;
@@ -108,9 +115,21 @@ static os_result mblk_open(os_block_backend *b, os_deadline dl, uint32_t *gen)
 static void mblk_close(os_block_backend *b)
 {
   mock_block_hw *hw = OS_CONTAINER_OF(b, mock_block_hw, base);
+  HANDLE entered_ev;
+  HANDLE release_ev;
   irqstate_t flags = spin_lock_irqsave(&hw->lock);
   hw->close_count++;
+  entered_ev = hw->close_entered_ev;
+  release_ev = hw->close_release_ev;
   spin_unlock_irqrestore(&hw->lock, flags);
+  if (entered_ev != NULL)
+    {
+      SetEvent(entered_ev);
+    }
+  if (release_ev != NULL)
+    {
+      (void)WaitForSingleObject(release_ev, 5000u);
+    }
 }
 
 static os_result mblk_probe_media(os_block_backend *b,
@@ -181,6 +200,22 @@ static os_result mblk_read(os_block_backend *b, uint64_t lba, uint8_t *buf,
     {
       Sleep(delay_ms);
     }
+  {
+    HANDLE entered_ev;
+    HANDLE release_ev;
+    flags = spin_lock_irqsave(&hw->lock);
+    entered_ev = hw->read_entered_ev;
+    release_ev = hw->read_release_ev;
+    spin_unlock_irqrestore(&hw->lock, flags);
+    if (entered_ev != NULL)
+      {
+        SetEvent(entered_ev);
+      }
+    if (release_ev != NULL)
+      {
+        (void)WaitForSingleObject(release_ev, 5000u);
+      }
+  }
 
   flags = spin_lock_irqsave(&hw->lock);
   if (hw->fail_read_after_calls > 0u &&
@@ -232,6 +267,22 @@ static os_result mblk_write(os_block_backend *b, uint64_t lba,
     {
       Sleep(delay_ms);
     }
+  {
+    HANDLE entered_ev;
+    HANDLE release_ev;
+    flags = spin_lock_irqsave(&hw->lock);
+    entered_ev = hw->read_entered_ev;
+    release_ev = hw->read_release_ev;
+    spin_unlock_irqrestore(&hw->lock, flags);
+    if (entered_ev != NULL)
+      {
+        SetEvent(entered_ev);
+      }
+    if (release_ev != NULL)
+      {
+        (void)WaitForSingleObject(release_ev, 5000u);
+      }
+  }
 
   flags = spin_lock_irqsave(&hw->lock);
   if (hw->fail_write_after_calls > 0u &&
@@ -313,12 +364,16 @@ typedef struct ep_in_state
   bool           armed;
   uint16_t       mps;
   uint32_t       submit_count;
+  uint32_t       abort_count;
   uint32_t       zlp_count;
   const uint8_t *tx_buf_log[32];
   uint32_t       tx_len_log[32];
   uint32_t       tx_log_count;
   uint8_t        capture[TX_CAPTURE_CAP];
   uint32_t       capture_len;
+  bool           fail_next_tx;
+  uint32_t       fail_tx_match_len;
+  uint16_t       fail_next_tx_code;
 } ep_in_state;
 
 typedef struct ep_out_state
@@ -330,6 +385,7 @@ typedef struct ep_out_state
   uint8_t *buf;
   uint32_t max_len;
   uint32_t arm_count;
+  uint32_t abort_count;
   uint8_t *rx_buf_log[64];
   uint32_t rx_len_log[64];
   uint32_t rx_log_count;
@@ -361,18 +417,18 @@ static mock_udc g_udc;
 static bool udc_check_in_armed_and_release_hold(void)
 {
   bool armed;
-  bool release = false;
+  HANDLE ev = NULL;
   irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
   armed = g_udc.in[MSC_EP_IN_NUM].armed;
   if (armed && g_udc.tx_hold)
     {
       g_udc.tx_hold = false;
-      release = true;
+      ev = g_udc.tx_ev;
     }
   spin_unlock_irqrestore(&g_udc.lock, flags);
-  if (release && g_udc.tx_ev != NULL)
+  if (ev != NULL)
     {
-      SetEvent(g_udc.tx_ev);
+      SetEvent(ev);
     }
   return armed;
 }
@@ -400,6 +456,7 @@ static DWORD WINAPI udc_tx_worker(LPVOID arg)
       pending_tx item;
       bool have = false;
       bool stop = false;
+      HANDLE ev = NULL;
       irqstate_t flags;
 
       flags = spin_lock_irqsave(&u->lock);
@@ -418,6 +475,7 @@ static DWORD WINAPI udc_tx_worker(LPVOID arg)
       else
         {
           stop = u->tx_stop;
+          ev = u->tx_ev;
         }
       spin_unlock_irqrestore(&u->lock, flags);
 
@@ -430,7 +488,10 @@ static DWORD WINAPI udc_tx_worker(LPVOID arg)
         {
           break;
         }
-      (void)WaitForSingleObject(u->tx_ev, 50u);
+      if (ev != NULL)
+        {
+          (void)WaitForSingleObject(ev, 50u);
+        }
     }
 
   return 0u;
@@ -439,19 +500,25 @@ static DWORD WINAPI udc_tx_worker(LPVOID arg)
 static os_result mudc_start(os_usb_udc_backend *hw, uintptr_t setup_dma_addr)
 {
   mock_udc *u = OS_CONTAINER_OF(hw, mock_udc, base);
+  HANDLE ev;
+  HANDLE th;
   irqstate_t flags;
   (void)setup_dma_addr;
 
+  ev = CreateEventW(NULL, FALSE, FALSE, NULL);
   flags = spin_lock_irqsave(&u->lock);
   u->started = true;
   u->tx_stop = false;
   u->tx_head = 0u;
   u->tx_tail = 0u;
   u->tx_count = 0u;
+  u->tx_ev = ev;
   spin_unlock_irqrestore(&u->lock, flags);
 
-  u->tx_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-  u->tx_thread = CreateThread(NULL, 0, udc_tx_worker, u, 0, NULL);
+  th = CreateThread(NULL, 0, udc_tx_worker, u, 0, NULL);
+  flags = spin_lock_irqsave(&u->lock);
+  u->tx_thread = th;
+  spin_unlock_irqrestore(&u->lock, flags);
   return OS_RESULT_OK;
 }
 
@@ -596,6 +663,7 @@ static os_result mudc_ep_tx_irq(os_usb_udc_backend *hw,
 {
   mock_udc *u = OS_CONTAINER_OF(hw, mock_udc, base);
   uint8_t n = os_usb_ep_num(ep_in);
+  HANDLE ev;
   irqstate_t flags;
 
   if (n == 0u)
@@ -609,6 +677,18 @@ static os_result mudc_ep_tx_irq(os_usb_udc_backend *hw,
     }
 
   flags = spin_lock_irqsave(&u->lock);
+  if (u->in[n].fail_next_tx &&
+      (u->in[n].fail_tx_match_len == 0u || u->in[n].fail_tx_match_len == len))
+    {
+      uint16_t code = u->in[n].fail_next_tx_code != 0u
+                        ? u->in[n].fail_next_tx_code
+                        : (uint16_t)OS_IO_ERROR;
+      u->in[n].fail_next_tx = false;
+      u->in[n].fail_tx_match_len = 0u;
+      u->in[n].fail_next_tx_code = 0u;
+      spin_unlock_irqrestore(&u->lock, flags);
+      return os_typed_res(code, OS_DOMAIN_USB, 0u, 0u);
+    }
   u->in[n].armed = true;
   u->in[n].submit_count++;
   if (u->in[n].tx_log_count < 32u)
@@ -638,11 +718,12 @@ static os_result mudc_ep_tx_irq(os_usb_udc_backend *hw,
       u->tx_tail = (u->tx_tail + 1u) % TX_QUEUE_CAP;
       u->tx_count++;
     }
+  ev = u->tx_ev;
   spin_unlock_irqrestore(&u->lock, flags);
 
-  if (u->tx_ev != NULL)
+  if (ev != NULL)
     {
-      SetEvent(u->tx_ev);
+      SetEvent(ev);
     }
   return OS_RESULT_OK;
 }
@@ -684,6 +765,7 @@ static void mudc_ep_abort(os_usb_udc_backend *hw, uint8_t ep_addr)
   if (os_usb_ep_is_in(ep_addr))
     {
       u->in[n].armed = false;
+      u->in[n].abort_count++;
       u->tx_head = 0u;
       u->tx_tail = 0u;
       u->tx_count = 0u;
@@ -691,6 +773,7 @@ static void mudc_ep_abort(os_usb_udc_backend *hw, uint8_t ep_addr)
   else
     {
       u->out[n].armed = false;
+      u->out[n].abort_count++;
     }
   spin_unlock_irqrestore(&u->lock, flags);
 }
@@ -763,7 +846,6 @@ static os_block_dev g_blk_inst;
 
 static os_usb_dev_family_config_t g_usb_dev_fcfg;
 static os_usb_msc_family_config_t g_usb_msc_fcfg;
-static os_block_family_config_t g_blk_fcfg;
 
 static os_device_desc g_devs[3];
 static os_alias_entry g_aliases[3];
@@ -785,12 +867,16 @@ struct msc_test_dummy_cfg
 static os_result mock_udc_probe(const os_device_desc *dev,
                                 const struct msc_test_dummy_cfg *cfg)
 {
+  os_result res;
   (void)cfg;
   memset(&g_udc, 0, sizeof(g_udc));
   spin_lock_init(&g_udc.lock);
   g_udc.base.ops = &g_mudc_ops;
-  g_udc.port = os_usb_udc_register(dev, &g_udc.base);
-  return g_udc.port != NULL
+  res = os_usb_dev_register_device(dev, &g_udc.base);
+  g_udc.port = (res.code == OS_OK)
+                 ? __atomic_load_n(&g_udc.base.owner, __ATOMIC_ACQUIRE)
+                 : NULL;
+  return res.code == OS_OK && g_udc.port != NULL
            ? OS_RESULT_OK
            : os_typed_res(OS_IO_ERROR, OS_DOMAIN_USB, 0u, 0u);
 }
@@ -798,11 +884,15 @@ static os_result mock_udc_probe(const os_device_desc *dev,
 static os_result mock_blk_probe(const os_device_desc *dev,
                                 const struct msc_test_dummy_cfg *cfg)
 {
+  os_result res;
   (void)cfg;
   spin_lock_init(&g_blk_hw.lock);
   g_blk_hw.base.ops = &g_mblk_ops;
-  g_blk_hw.port = os_block_backend_register(dev, &g_blk_hw.base);
-  return g_blk_hw.port != NULL
+  res = os_block_register_device(dev, &g_blk_hw.base);
+  g_blk_hw.port = (res.code == OS_OK)
+                    ? __atomic_load_n(&g_blk_hw.base.owner, __ATOMIC_ACQUIRE)
+                    : NULL;
+  return res.code == OS_OK && g_blk_hw.port != NULL
            ? OS_RESULT_OK
            : os_typed_res(OS_IO_ERROR, OS_DOMAIN_STORAGE, 0u, 0u);
 }
@@ -1038,6 +1128,7 @@ static const os_family_entry k_fam_tbl[] =
     .flags = OS_FAMILY_FLAG_SESSION_PARKED,
     .dev_pool = (uint8_t *)&g_blk_inst,
     .dev_stride = (uint32_t)sizeof(os_block_dev),
+    .dev_align = (uint32_t)_Alignof(os_block_dev),
     .dev_capacity = 1u,
     .reset = os_block_family_reset
   },
@@ -1052,6 +1143,7 @@ static const os_family_entry k_fam_tbl[] =
     .flags = OS_FAMILY_FLAG_SESSION_PARKED,
     .dev_pool = (uint8_t *)&g_usb_dev_inst,
     .dev_stride = (uint32_t)sizeof(os_usb_dev_instance),
+    .dev_align = (uint32_t)_Alignof(os_usb_dev_instance),
     .dev_capacity = 1u,
     .reset = os_usb_dev_family_reset
   },
@@ -1066,6 +1158,7 @@ static const os_family_entry k_fam_tbl[] =
     .flags = 0u,
     .dev_pool = (uint8_t *)&g_usb_msc_inst,
     .dev_stride = (uint32_t)sizeof(os_usb_msc_instance),
+    .dev_align = (uint32_t)_Alignof(os_usb_msc_instance),
     .dev_capacity = 1u,
     .reset = os_usb_msc_family_reset
   }
@@ -1351,13 +1444,18 @@ static uint32_t build_msc_platform_dtb(bool hs_capable, uint32_t cbw_bytes)
 
 static void udc_set_tx_hold(bool hold)
 {
+  HANDLE ev = NULL;
   irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
   g_udc.tx_hold = hold;
+  if (!hold)
+    {
+      ev = g_udc.tx_ev;
+    }
   spin_unlock_irqrestore(&g_udc.lock, flags);
 
-  if (!hold && g_udc.tx_ev != NULL)
+  if (ev != NULL)
     {
-      SetEvent(g_udc.tx_ev);
+      SetEvent(ev);
     }
 }
 
@@ -1368,11 +1466,8 @@ static bool boot_and_enumerate_closed(os_usb_speed speed,
 {
   static const os_usb_dev_alias k_usb = { "usb_main", false };
   uint32_t dtb_len;
+  uint8_t setup_set_addr[8] = { 0x00u, 0x05u, 0x01u, 0x00u, 0u, 0u, 0u, 0u };
   uint8_t setup_set_cfg[8] = { 0x00u, 0x09u, 0x01u, 0x00u, 0u, 0u, 0u, 0u };
-
-  (void)g_usb_dev_fcfg;
-  (void)g_usb_msc_fcfg;
-  (void)g_blk_fcfg;
 
   os_platform_reset();
   memset(&g_blk_hw, 0, sizeof(g_blk_hw));
@@ -1425,6 +1520,8 @@ static bool boot_and_enumerate_closed(os_usb_speed speed,
       return false;
     }
   os_usb_udc_on_reset(g_udc.port, speed);
+  os_usb_udc_on_setup(g_udc.port, setup_set_addr);
+  os_usb_udc_on_ep_in_done(g_udc.port, 0x80u, 0u);
   os_usb_udc_on_setup(g_udc.port, setup_set_cfg);
   os_usb_udc_on_ep_in_done(g_udc.port, 0x80u, 0u);
   return true;
@@ -2509,20 +2606,33 @@ static int test_gate6_rejects_undersized_hs_cbw_buf(void)
  * Helper for !port->open Empty-Slot BOT Commands (Zero poll_step() calls!)
  * ========================================================================= */
 
-static bool udc_wait_stall_or_csw(uint32_t timeout_ms)
+static bool udc_wait_stall_or_csw(uint32_t timeout_ms,
+                                  bool *out_in_stalled,
+                                  bool *out_out_stalled)
 {
   uint32_t waited = 0u;
   while (waited < timeout_ms)
     {
+      bool in_st;
+      bool out_st;
       bool done;
       irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
-      done = g_udc.in[MSC_EP_IN_NUM].stalled ||
-             g_udc.out[MSC_EP_OUT_NUM].stalled ||
+      in_st = g_udc.in[MSC_EP_IN_NUM].stalled;
+      out_st = g_udc.out[MSC_EP_OUT_NUM].stalled;
+      done = in_st || out_st ||
              (g_udc.in[MSC_EP_IN_NUM].capture_len >= OS_USB_MSC_CSW_LEN &&
               g_udc.out[MSC_EP_OUT_NUM].armed);
       spin_unlock_irqrestore(&g_udc.lock, flags);
       if (done)
         {
+          if (out_in_stalled != NULL)
+            {
+              *out_in_stalled = in_st;
+            }
+          if (out_out_stalled != NULL)
+            {
+              *out_out_stalled = out_st;
+            }
           return true;
         }
       Sleep(1);
@@ -2547,8 +2657,8 @@ static bool run_idle_bot_cmd(uint32_t tag,
   uint8_t cbw[31];
   uint32_t cap_len;
   const uint8_t *csw;
-  bool in_st;
-  bool out_st;
+  bool in_st = false;
+  bool out_st = false;
 
   udc_reset_in_capture();
   build_cbw(cbw, tag, h_len, dir_in, cdb, cb_len);
@@ -2557,13 +2667,11 @@ static bool run_idle_bot_cmd(uint32_t tag,
       return false;
     }
 
-  if (!udc_wait_stall_or_csw(1000u))
+  if (!udc_wait_stall_or_csw(1000u, &in_st, &out_st))
     {
       return false;
     }
 
-  in_st = g_udc.in[MSC_EP_IN_NUM].stalled;
-  out_st = g_udc.out[MSC_EP_OUT_NUM].stalled;
   if (out_in_stalled != NULL)
     {
       *out_in_stalled = in_st;
@@ -2760,11 +2868,12 @@ static int test_idle_empty_slot_full_bot_and_scsi(void)
     uint8_t cbw[31];
     uint8_t inq[6] = { OS_USB_SCSI_INQUIRY, 0u, 0u, 0u, 36u, 0u };
 
+    bool out_st = false;
     udc_reset_in_capture();
     build_cbw(cbw, 411u, 512u, false, wcdb, 10u);
     TEST_CHECK(udc_feed_out(cbw, 31u, false));
-    TEST_CHECK(udc_wait_stall_or_csw(1000u));
-    TEST_CHECK(g_udc.out[MSC_EP_OUT_NUM].stalled && !g_udc.out[MSC_EP_OUT_NUM].armed);
+    TEST_CHECK(udc_wait_stall_or_csw(1000u, NULL, &out_st));
+    TEST_CHECK(out_st && !g_udc.out[MSC_EP_OUT_NUM].armed);
 
     host_send_bot_reset();
     TEST_CHECK(!g_udc.out[MSC_EP_OUT_NUM].armed);
@@ -3567,7 +3676,7 @@ static int test_pingpong_media_pull_and_abort_safety(void)
     csw = g_udc.in[MSC_EP_IN_NUM].capture;
     TEST_CHECK(os_usb_get_le32(&csw[0]) == OS_USB_MSC_CSW_SIG &&
                os_usb_get_le32(&csw[4]) == 1004u &&
-               os_usb_get_le32(&csw[8]) == (24u * 512u - 4096u) &&
+               os_usb_get_le32(&csw[8]) == (24u * 512u - 2048u) &&
                csw[12] == OS_USB_MSC_CSW_STATUS_FAILED);
     TEST_CHECK(memcmp(g_blk_hw.backing, g_host_tx_scratch, 2048u) == 0);
     TEST_CHECK(os_usb_msc_get_state(msc, &st).code == OS_OK && !st.media_attached);
@@ -3615,12 +3724,17 @@ static int test_pingpong_media_pull_and_abort_safety(void)
     /* Wait until chunk 0 TX is armed AND chunk 1 prefetch completed (8 secs read) */
     while (waited < 1000u)
       {
-        bool ready_to_abort;
+        bool in_armed;
+        uint32_t read_count;
         irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
-        ready_to_abort = g_udc.in[MSC_EP_IN_NUM].armed &&
-                         g_blk_hw.read_count >= 8u;
+        in_armed = g_udc.in[MSC_EP_IN_NUM].armed;
         spin_unlock_irqrestore(&g_udc.lock, flags);
-        if (ready_to_abort)
+
+        flags = spin_lock_irqsave(&g_blk_hw.lock);
+        read_count = g_blk_hw.read_count;
+        spin_unlock_irqrestore(&g_blk_hw.lock, flags);
+
+        if (in_armed && read_count >= 8u)
           {
             break;
           }
@@ -3636,7 +3750,11 @@ static int test_pingpong_media_pull_and_abort_safety(void)
     TEST_CHECK(!g_udc.in[MSC_EP_IN_NUM].armed); /* Zero dangling IN DMA! */
 
     udc_set_tx_hold(false);
+    TEST_CHECK(g_udc.in[MSC_EP_IN_NUM].stalled &&
+               g_udc.out[MSC_EP_OUT_NUM].stalled);
     host_send_bot_reset();
+    host_send_clear_halt(MSC_EP_IN_ADDR);
+    host_send_clear_halt(MSC_EP_OUT_ADDR);
     TEST_CHECK(udc_wait_out_armed(500u));
 
     TEST_CHECK(run_bot_cmd(msc, 1008u, inq, 6u, 36u, true, NULL, 0u, false,
@@ -3703,7 +3821,11 @@ static int test_pingpong_media_pull_and_abort_safety(void)
     TEST_CHECK(pw.res.code == OS_CANCELLED);
     TEST_CHECK(!g_udc.out[MSC_EP_OUT_NUM].armed); /* Zero dangling OUT DMA! */
 
+    TEST_CHECK(g_udc.in[MSC_EP_IN_NUM].stalled &&
+               g_udc.out[MSC_EP_OUT_NUM].stalled);
     host_send_bot_reset();
+    host_send_clear_halt(MSC_EP_IN_ADDR);
+    host_send_clear_halt(MSC_EP_OUT_ADDR);
     TEST_CHECK(udc_wait_out_armed(500u));
 
     TEST_CHECK(run_bot_cmd(msc, 1010u, inq, 6u, 36u, true, NULL, 0u, false,
@@ -3758,9 +3880,12 @@ static DWORD WINAPI delayed_tail_out_feeder(LPVOID arg)
                  g_udc.out[MSC_EP_OUT_NUM].buf == g_msc_io_buf &&
                  g_udc.out[MSC_EP_OUT_NUM].max_len == ctx->chunk;
       spin_unlock_irqrestore(&g_udc.lock, flags);
-      waiting_tail =
-        (__atomic_load_n(&g_usb_msc_inst.port.bot_waiters, __ATOMIC_ACQUIRE) >
-         0u);
+      {
+        usb_msc_sync_priv *mpriv = msc_priv(&g_usb_msc_inst.port);
+        irqstate_t mflags = spin_lock_irqsave(&mpriv->sync.session.lock);
+        waiting_tail = !os_typed_wq_empty_locked(&mpriv->bot_waiters_q);
+        spin_unlock_irqrestore(&mpriv->sync.session.lock, mflags);
+      }
       if (armed_c2 && waiting_tail)
         {
           break;
@@ -3883,7 +4008,7 @@ static int test_pingpong_regression_p1_p2(void)
     csw = g_udc.in[MSC_EP_IN_NUM].capture;
     TEST_CHECK(os_usb_get_le32(&csw[0]) == OS_USB_MSC_CSW_SIG &&
                os_usb_get_le32(&csw[4]) == 1101u &&
-               os_usb_get_le32(&csw[8]) == 0u &&
+               os_usb_get_le32(&csw[8]) == (12u * 512u - 2048u) &&
                csw[12] == OS_USB_MSC_CSW_STATUS_FAILED);
     TEST_CHECK(os_usb_msc_get_state(msc, &st).code == OS_OK && !st.media_attached);
     TEST_CHECK(query_sense(msc, 1102u, &sk, &asc, &ascq));
@@ -3945,7 +4070,7 @@ static int test_pingpong_regression_p1_p2(void)
     csw = g_udc.in[MSC_EP_IN_NUM].capture;
     TEST_CHECK(os_usb_get_le32(&csw[0]) == OS_USB_MSC_CSW_SIG &&
                os_usb_get_le32(&csw[4]) == 1104u &&
-               os_usb_get_le32(&csw[8]) == 0u &&
+               os_usb_get_le32(&csw[8]) == (12u * 512u - 2048u) &&
                csw[12] == OS_USB_MSC_CSW_STATUS_FAILED);
     TEST_CHECK(os_usb_msc_get_state(msc, &st).code == OS_OK && !st.media_attached);
     TEST_CHECK(query_sense(msc, 1105u, &sk, &asc, &ascq));
@@ -4207,7 +4332,8 @@ static int test_pingpong_regression_p1_p2(void)
       0u
     };
     uint8_t inq[6] = { OS_USB_SCSI_INQUIRY, 0u, 0u, 0u, 36u, 0u };
-    uint8_t setup_set_cfg[8] = { 0x00u, 0x09u, 0x01u, 0x00u, 0u, 0u, 0u, 0u };
+    uint8_t setup_set_addr[8] = { 0x00u, 0x05u, 0x01u, 0x00u, 0u, 0u, 0u, 0u };
+  uint8_t setup_set_cfg[8] = { 0x00u, 0x09u, 0x01u, 0x00u, 0u, 0u, 0u, 0u };
     uint8_t cbw[31];
     poll_worker_ctx pw;
     HANDLE th;
@@ -4254,7 +4380,9 @@ static int test_pingpong_regression_p1_p2(void)
     TEST_CHECK(os_usb_msc_get_state(msc, &st).code == OS_OK && !st.configured);
 
     /* Re-enumerate and verify clean recovery */
-    os_usb_udc_on_setup(g_udc.port, setup_set_cfg);
+    os_usb_udc_on_setup(g_udc.port, setup_set_addr);
+  os_usb_udc_on_ep_in_done(g_udc.port, 0x80u, 0u);
+  os_usb_udc_on_setup(g_udc.port, setup_set_cfg);
     os_usb_udc_on_ep_in_done(g_udc.port, 0x80u, 0u);
     TEST_CHECK(udc_wait_out_armed(500u));
 
@@ -4294,11 +4422,17 @@ static int test_pingpong_regression_p1_p2(void)
 
     while (waited < 1000u)
       {
-        bool ready;
+        bool in_armed;
+        bool present;
         irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
-        ready = g_udc.in[MSC_EP_IN_NUM].armed && !g_blk_hw.present;
+        in_armed = g_udc.in[MSC_EP_IN_NUM].armed;
         spin_unlock_irqrestore(&g_udc.lock, flags);
-        if (ready)
+
+        flags = spin_lock_irqsave(&g_blk_hw.lock);
+        present = g_blk_hw.present;
+        spin_unlock_irqrestore(&g_blk_hw.lock, flags);
+
+        if (in_armed && !present)
           {
             break;
           }
@@ -4687,10 +4821,15 @@ static int test_v3_disconnect_first_reset_vs_all_callbacks(void)
 
 static bool wait_cbw_consumed_by_service(uint32_t timeout_ms)
 {
+  usb_msc_sync_priv *priv = msc_priv(&g_usb_msc_inst.port);
   uint32_t waited = 0u;
   while (waited < timeout_ms)
     {
-      if (!g_usb_msc_inst.port.cbw_ready)
+      bool cbw_ready;
+      irqstate_t flags = spin_lock_irqsave(&priv->sync.session.lock);
+      cbw_ready = g_usb_msc_inst.port.cbw_ready;
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      if (!cbw_ready)
         {
           return true;
         }
@@ -4827,6 +4966,7 @@ static int test_scsi_prevent_allow_removal_and_bot_boundaries(void)
   uint8_t sk = 0u, asc = 0u, ascq = 0u;
   bool in_st = false;
   bool out_st = false;
+  uint8_t setup_set_addr[8] = { 0x00u, 0x05u, 0x01u, 0x00u, 0u, 0u, 0u, 0u };
   uint8_t setup_set_cfg[8] = { 0x00u, 0x09u, 0x01u, 0x00u, 0u, 0u, 0u, 0u };
   uint8_t tur[6] = { OS_USB_SCSI_TEST_UNIT_READY, 0u };
   uint8_t prev_lock[6] = { OS_USB_SCSI_PREVENT_ALLOW_REMOVAL, 0u, 0u, 0u, 0x01u, 0u };
@@ -4918,6 +5058,8 @@ static int test_scsi_prevent_allow_removal_and_bot_boundaries(void)
   TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED);
 
   os_usb_udc_on_reset(g_udc.port, OS_USB_SPEED_HIGH);
+  os_usb_udc_on_setup(g_udc.port, setup_set_addr);
+  os_usb_udc_on_ep_in_done(g_udc.port, 0x80u, 0u);
   os_usb_udc_on_setup(g_udc.port, setup_set_cfg);
   os_usb_udc_on_ep_in_done(g_udc.port, 0x80u, 0u);
   TEST_CHECK(udc_wait_out_armed(1000u));
@@ -5677,7 +5819,8 @@ static int test_r2_usb_msc_probe_race_lock_reuse_and_reset_busy(void)
       TEST_CHECK(WaitForSingleObject(th_r, 5000u) == WAIT_OBJECT_0);
       CloseHandle(th_p);
       CloseHandle(th_r);
-      TEST_CHECK(wp.res.code == OS_OK || wp.res.code == OS_BUSY);
+      TEST_CHECK(wp.res.code == OS_OK || wp.res.code == OS_BUSY ||
+                 wp.res.code == OS_UNAVAILABLE);
       os_usb_msc_family_reset();
     }
 
@@ -5727,7 +5870,8 @@ static int test_r2_usb_msc_probe_race_lock_reuse_and_reset_busy(void)
         SwitchToThread();
       }
 
-    TEST_CHECK(os_usb_msc_driver.probe(&g_devs[1], NULL).code == OS_BUSY);
+    TEST_CHECK(os_usb_msc_driver.probe(&g_devs[1], NULL).code ==
+               OS_UNAVAILABLE);
 
     (void)SetEvent(bl.release_ev);
     TEST_CHECK(WaitForSingleObject(ev_th, 5000u) == WAIT_OBJECT_0);
@@ -5740,6 +5884,1164 @@ static int test_r2_usb_msc_probe_race_lock_reuse_and_reset_busy(void)
     os_platform_reset();
   }
 
+  return 0;
+}
+
+static int test_gb1_msc_abort_if_seq_and_deferred_detach_ev(void)
+{
+  static const os_block_alias k_sd = { "sdcard", false };
+  os_usb_dev udev = OS_USB_DEV_INVALID;
+  os_usb_msc msc = OS_USB_MSC_INVALID;
+  msc_ev_sink sink;
+  uint32_t in_seq;
+  uint32_t out_seq;
+  uint32_t in_seq2;
+  uint32_t out_seq2;
+  uint32_t in_gen;
+  uint32_t out_gen;
+
+  /* 1. Sequence-guarded usb_dev_ep_abort_if_seq() rejects stale halt_seq
+   *    across CLEAR_FEATURE(HALT) and BOMSR with 0 ep_abort calls, and
+   *    executes ep_abort once when halt_seq matches.
+   */
+  TEST_CHECK(boot_and_enumerate(OS_USB_SPEED_HIGH, true, 512u, &udev, &msc));
+  in_gen = g_usb_msc_inst.port.ep_in_gen;
+  out_gen = g_usb_msc_inst.port.ep_out_gen;
+  in_seq = usb_dev_ep_halt_seq_acq(g_udc.port, MSC_EP_IN_ADDR);
+  out_seq = usb_dev_ep_halt_seq_acq(g_udc.port, MSC_EP_OUT_ADDR);
+
+  g_udc.in[MSC_EP_IN_NUM].abort_count = 0u;
+  g_udc.out[MSC_EP_OUT_NUM].abort_count = 0u;
+
+  host_send_clear_halt(MSC_EP_IN_ADDR);
+  host_send_clear_halt(MSC_EP_OUT_ADDR);
+
+  TEST_CHECK(usb_dev_ep_abort_if_seq(g_udc.port, MSC_EP_IN_ADDR,
+                                     in_gen, in_seq).code == OS_CANCELLED);
+  TEST_CHECK(usb_dev_ep_abort_if_seq(g_udc.port, MSC_EP_OUT_ADDR,
+                                     out_gen, out_seq).code == OS_CANCELLED);
+  TEST_CHECK(g_udc.in[MSC_EP_IN_NUM].abort_count == 0u &&
+             g_udc.out[MSC_EP_OUT_NUM].abort_count == 0u);
+
+  in_seq2 = usb_dev_ep_halt_seq_acq(g_udc.port, MSC_EP_IN_ADDR);
+  out_seq2 = usb_dev_ep_halt_seq_acq(g_udc.port, MSC_EP_OUT_ADDR);
+  TEST_CHECK(in_seq2 != in_seq && out_seq2 != out_seq);
+
+  /* BOMSR also bumps halt_seq -> prior snapshot rejected with 0 ep_abort */
+  host_send_bot_reset();
+  g_udc.in[MSC_EP_IN_NUM].abort_count = 0u;
+  g_udc.out[MSC_EP_OUT_NUM].abort_count = 0u;
+  TEST_CHECK(usb_dev_ep_abort_if_seq(g_udc.port, MSC_EP_IN_ADDR,
+                                     in_gen, in_seq2).code == OS_CANCELLED);
+  TEST_CHECK(usb_dev_ep_abort_if_seq(g_udc.port, MSC_EP_OUT_ADDR,
+                                     out_gen, out_seq2).code == OS_CANCELLED);
+  TEST_CHECK(g_udc.in[MSC_EP_IN_NUM].abort_count == 0u &&
+             g_udc.out[MSC_EP_OUT_NUM].abort_count == 0u);
+
+  /* Matching current halt_seq succeeds and invokes ep_abort once per EP */
+  in_seq2 = usb_dev_ep_halt_seq_acq(g_udc.port, MSC_EP_IN_ADDR);
+  out_seq2 = usb_dev_ep_halt_seq_acq(g_udc.port, MSC_EP_OUT_ADDR);
+  TEST_CHECK(usb_dev_ep_abort_if_seq(g_udc.port, MSC_EP_IN_ADDR,
+                                     in_gen, in_seq2).code == OS_OK);
+  TEST_CHECK(usb_dev_ep_abort_if_seq(g_udc.port, MSC_EP_OUT_ADDR,
+                                     out_gen, out_seq2).code == OS_OK);
+  TEST_CHECK(g_udc.in[MSC_EP_IN_NUM].abort_count == 1u &&
+             g_udc.out[MSC_EP_OUT_NUM].abort_count == 1u);
+
+  /* Re-arm CBW cleanly via BOMSR before testing deferred DETACHED event */
+  host_send_bot_reset();
+
+  /* 2. OS_USB_MSC_EV_DETACHED MUST be deferred until os_block_close() == OS_OK */
+  memset(&sink, 0, sizeof(sink));
+  sink.base.on_event = msc_sink_cb;
+  TEST_CHECK(os_usb_msc_set_listener(msc, &sink.base, OS_USB_MSC_EV_ALL).code == OS_OK);
+
+  g_blk_hw.present = true;
+  g_blk_hw.read_only = false;
+  g_blk_hw.media_gen = 1u;
+  g_blk_hw.virtual_sectors = MOCK_BACKING_SECTORS;
+  TEST_CHECK(os_usb_msc_attach_media(msc, &k_sd, false).code == OS_OK);
+
+  /* Clear initial Unit Attention with TUR */
+  {
+    uint8_t tur[6] = { OS_USB_SCSI_TEST_UNIT_READY, 0u };
+    uint32_t residue = 0u;
+    uint8_t csw_st = 0xFFu;
+    TEST_CHECK(run_bot_cmd(msc, 901u, tur, 6u, 0u, false, NULL, 0u, false,
+                           NULL, NULL, &residue, &csw_st, NULL, NULL));
+  }
+
+  /* Hold an active READ(10) inside mblk_read() so os_block_close() times out */
+  {
+    uint8_t rcdb[10] = { OS_USB_SCSI_READ_10, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u };
+    uint8_t cbw[31];
+    poll_worker_ctx pw;
+    HANDLE th;
+    HANDLE entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE release = CreateEventW(NULL, TRUE, FALSE, NULL);
+
+    TEST_CHECK(entered != NULL && release != NULL);
+    g_blk_hw.read_entered_ev = entered;
+    g_blk_hw.read_release_ev = release;
+
+    InterlockedExchange(&sink.events, 0);
+    InterlockedExchange(&sink.count, 0);
+
+    udc_reset_in_capture();
+    build_cbw(cbw, 902u, 512u, true, rcdb, 10u);
+    TEST_CHECK(udc_feed_out(cbw, 31u, false));
+
+    memset(&pw, 0, sizeof(pw));
+    pw.msc = msc;
+    th = CreateThread(NULL, 0, poll_step_worker, &pw, 0, NULL);
+    TEST_CHECK(th != NULL);
+    TEST_CHECK(WaitForSingleObject(entered, 2000u) == WAIT_OBJECT_0);
+
+    /* 1st detach times out in os_block_close() -> EV_DETACHED MUST NOT fire yet */
+    TEST_CHECK(os_usb_msc_detach_media(msc, OS_DEADLINE_MS(25u)).code == OS_TIMEOUT);
+    TEST_CHECK((InterlockedCompareExchange(&sink.events, 0, 0) &
+                (LONG)OS_USB_MSC_EV_DETACHED) == 0);
+
+    /* Release blocked read -> poll_step finishes, 2nd detach succeeds & fires EV_DETACHED once */
+    SetEvent(release);
+    TEST_CHECK(WaitForSingleObject(th, 3000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    g_blk_hw.read_entered_ev = NULL;
+    g_blk_hw.read_release_ev = NULL;
+    CloseHandle(entered);
+    CloseHandle(release);
+
+    TEST_CHECK(os_usb_msc_detach_media(msc, OS_DEADLINE_MS(500u)).code == OS_OK);
+    TEST_CHECK((InterlockedCompareExchange(&sink.events, 0, 0) &
+                (LONG)OS_USB_MSC_EV_DETACHED) != 0);
+    TEST_CHECK(InterlockedCompareExchange(&sink.count, 0, 0) == 1);
+  }
+
+  TEST_CHECK(os_usb_msc_set_listener(msc, NULL, 0u).code == OS_OK);
+  TEST_CHECK(os_usb_msc_close(msc, OS_DEADLINE_MS(500u)).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+static _Alignas(64) uint8_t g_d3c_dma_ram[8192];
+
+static void d3c_cache_noop(uintptr_t addr, size_t len)
+{
+  (void)addr;
+  (void)len;
+}
+
+static os_result d3c_mudc_ep_tx_dma(os_usb_udc_backend *hw,
+                                    uint8_t ep_in,
+                                    uintptr_t safe_dma_addr,
+                                    uint32_t len)
+{
+  return mudc_ep_tx_irq(hw, ep_in, (const uint8_t *)safe_dma_addr, len);
+}
+
+static os_result d3c_mudc_ep_rx_dma(os_usb_udc_backend *hw,
+                                    uint8_t ep_out,
+                                    uintptr_t safe_dma_addr,
+                                    uint32_t max_len)
+{
+  return mudc_ep_rx_irq(hw, ep_out, (uint8_t *)safe_dma_addr, max_len);
+}
+
+static void d3c_send_setup_dma(const uint8_t setup[8])
+{
+  memcpy(g_d3c_dma_ram, setup, 8u);
+  os_usb_udc_on_setup_dma(g_udc.port, (uintptr_t)g_d3c_dma_ram);
+  os_usb_udc_on_ep_in_done(g_udc.port, 0x80u, 0u);
+}
+
+static int test_d3c_bot_reset_in_need_reset_aborts_dma_and_recovers(void)
+{
+  static const os_cache_ops k_cache_ops =
+  {
+    .clean = d3c_cache_noop,
+    .invalidate = d3c_cache_noop,
+    .clean_invalidate = d3c_cache_noop
+  };
+  static const uint8_t k_set_addr[8] =
+  {
+    0x00u, 0x05u, 0x01u, 0x00u, 0u, 0u, 0u, 0u
+  };
+  static const uint8_t k_set_cfg[8] =
+  {
+    0x00u, 0x09u, 0x01u, 0x00u, 0u, 0u, 0u, 0u
+  };
+  static const uint8_t k_bot_reset[8] =
+  {
+    0x21u, OS_USB_MSC_REQ_BOT_RESET, 0x00u, 0x00u,
+    MSC_IFACE_NUM, 0x00u, 0x00u, 0x00u
+  };
+  const uint8_t k_clr_in[8] =
+  {
+    0x02u, OS_USB_REQ_CLEAR_FEATURE, OS_USB_FEAT_ENDPOINT_HALT, 0x00u,
+    MSC_EP_IN_ADDR, 0x00u, 0x00u, 0x00u
+  };
+  const uint8_t k_clr_out[8] =
+  {
+    0x02u, OS_USB_REQ_CLEAR_FEATURE, OS_USB_FEAT_ENDPOINT_HALT, 0x00u,
+    MSC_EP_OUT_ADDR, 0x00u, 0x00u, 0x00u
+  };
+  os_memory_window win;
+  os_memory_topology topo;
+  os_usb_udc_backend_ops dma_ops;
+  os_usb_dev udev = OS_USB_DEV_INVALID;
+  struct os_usb_msc_port *port;
+  os_typed_dev_sync *sync;
+  uint32_t in_gen;
+  uint32_t out_gen;
+  uint32_t in_seq;
+  uint32_t out_seq;
+  irqstate_t flags;
+
+  os_platform_reset();
+  os_usb_msc_family_reset();
+  os_usb_dev_family_reset();
+  os_dma_reset();
+  memset(g_d3c_dma_ram, 0, sizeof(g_d3c_dma_ram));
+
+  memset(&win, 0, sizeof(win));
+  win.name = "D3C_AXI";
+  win.cpu_base = (uintptr_t)g_d3c_dma_ram;
+  win.dma_base = (uintptr_t)g_d3c_dma_ram;
+  win.size = sizeof(g_d3c_dma_ram);
+  win.master_mask = (UINT64_C(1) << 1u);
+  win.access = OS_MEMORY_ACCESS_RW;
+  win.cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+  win.cache_line_bytes = 32u;
+
+  memset(&topo, 0, sizeof(topo));
+  topo.windows = &win;
+  topo.window_count = 1u;
+  topo.cache_ops = &k_cache_ops;
+  TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+
+  memset(&g_udc, 0, sizeof(g_udc));
+  spin_lock_init(&g_udc.lock);
+  dma_ops = g_mudc_ops;
+  dma_ops.ep_tx_dma = d3c_mudc_ep_tx_dma;
+  dma_ops.ep_rx_dma = d3c_mudc_ep_rx_dma;
+  g_udc.base.ops = &dma_ops;
+
+  memset(&g_usb_dev_inst, 0, sizeof(g_usb_dev_inst));
+  memset(&g_usb_msc_inst, 0, sizeof(g_usb_msc_inst));
+  memset(&g_usb_dev_fcfg, 0, sizeof(g_usb_dev_fcfg));
+  g_usb_dev_fcfg.device_desc =
+    (os_dtb_bytes){ k_dev_desc, (uint32_t)sizeof(k_dev_desc) };
+  g_usb_dev_fcfg.device_qualifier_desc =
+    (os_dtb_bytes){ k_dev_qual, (uint32_t)sizeof(k_dev_qual) };
+  g_usb_dev_fcfg.fs_config_desc =
+    (os_dtb_bytes){ k_fs_cfg_desc, (uint32_t)sizeof(k_fs_cfg_desc) };
+  g_usb_dev_fcfg.hs_config_desc =
+    (os_dtb_bytes){ k_hs_cfg_desc, (uint32_t)sizeof(k_hs_cfg_desc) };
+  g_usb_dev_fcfg.string_table =
+    (os_dtb_bytes){ k_str_tbl, (uint32_t)sizeof(k_str_tbl) };
+  g_usb_dev_fcfg.setup_dma_buf = g_d3c_dma_ram + 0u;
+  g_usb_dev_fcfg.setup_dma_buf_bytes = 64u;
+  g_usb_dev_fcfg.ep0_buf = g_d3c_dma_ram + 64u;
+  g_usb_dev_fcfg.ep0_buf_bytes = 256u;
+  g_usb_dev_fcfg.dma.tx_mode = OS_TRANSPORT_DMA;
+  g_usb_dev_fcfg.dma.rx_mode = OS_TRANSPORT_DMA;
+  g_usb_dev_fcfg.dma.tx_master_id = 1u;
+  g_usb_dev_fcfg.dma.rx_master_id = 1u;
+  g_usb_dev_fcfg.dma.tx_align_bytes = 4u;
+  g_usb_dev_fcfg.dma.rx_align_bytes = 4u;
+  g_usb_dev_fcfg.max_endpoints = 9u;
+  g_usb_dev_fcfg.hs_capable = true;
+
+  memset(&g_usb_msc_fcfg, 0, sizeof(g_usb_msc_fcfg));
+  g_usb_msc_fcfg.vendor_str = "ICS     ";
+  g_usb_msc_fcfg.product_str = "SD Card Reader  ";
+  g_usb_msc_fcfg.revision_str = "1.00";
+  g_usb_msc_fcfg.cbw_csw_buf = g_d3c_dma_ram + 512u;
+  g_usb_msc_fcfg.cbw_csw_bytes = 512u;
+  g_usb_msc_fcfg.io_buf = g_d3c_dma_ram + 1024u;
+  g_usb_msc_fcfg.io_buf_bytes = 4096u;
+  g_usb_msc_fcfg.fs_mps = OS_USB_FS_BULK_MPS;
+  g_usb_msc_fcfg.hs_mps = OS_USB_HS_BULK_MPS;
+  g_usb_msc_fcfg.first_interface = MSC_IFACE_NUM;
+  g_usb_msc_fcfg.ep_bulk_in = MSC_EP_IN_NUM;
+  g_usb_msc_fcfg.ep_bulk_out = MSC_EP_OUT_NUM;
+
+  memset(g_devs, 0, sizeof(g_devs));
+  g_devs[0].name = "usb0";
+  g_devs[0].family = OS_FAMILY_USB_DEV;
+  g_devs[0].init_level = OS_INIT_LEVEL_BUS;
+  g_devs[0].state = OS_DEVICE_STATE_READY;
+  g_devs[0].runtime = (uint8_t *)&g_usb_dev_inst;
+  g_devs[0].family_config = (uint8_t *)&g_usb_dev_fcfg;
+
+  g_devs[1].name = "usb_msc0";
+  g_devs[1].parent = &g_devs[0];
+  g_devs[1].family = OS_FAMILY_USB_MSC;
+  g_devs[1].init_level = OS_INIT_LEVEL_EXTERNAL;
+  g_devs[1].state = OS_DEVICE_STATE_READY;
+  g_devs[1].runtime = (uint8_t *)&g_usb_msc_inst;
+  g_devs[1].family_config = (uint8_t *)&g_usb_msc_fcfg;
+
+  TEST_CHECK(os_usb_dev_register_device(&g_devs[0], &g_udc.base).code == OS_OK);
+  g_udc.port = __atomic_load_n(&g_udc.base.owner, __ATOMIC_ACQUIRE);
+  TEST_CHECK(g_udc.port != NULL && os_usb_dev_uses_dma(g_udc.port));
+  TEST_CHECK(os_usb_msc_driver.probe(&g_devs[1], NULL).code == OS_OK);
+  TEST_CHECK(os_usb_dev_open_device(&g_devs[0], &udev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_connect(udev).code == OS_OK);
+
+  os_usb_udc_on_reset(g_udc.port, OS_USB_SPEED_HIGH);
+  d3c_send_setup_dma(k_set_addr);
+  d3c_send_setup_dma(k_set_cfg);
+
+  port = &g_usb_msc_inst.port;
+  sync = (os_typed_dev_sync *)(uintptr_t)port->sync_storage;
+  TEST_CHECK(port->configured && port->bot_stage == (uint8_t)MSC_BOT_WAIT_CBW);
+  TEST_CHECK(g_udc.out[MSC_EP_OUT_NUM].armed &&
+             os_dma_mapping_is_active(&g_udc.port->ep_out[MSC_EP_OUT_NUM].dma));
+
+  /* 1. [D3-C] Preemption window before task msc_enter_need_reset() executes
+   *    usb_dev_ep_abort_if_seq(): BOTH Bulk IN and Bulk OUT have active
+   *    transfers and active slot->dma mappings when BOT_RESET arrives in
+   *    MSC_BOT_NEED_RESET.
+   */
+  udc_set_tx_hold(true);
+  TEST_CHECK(os_usb_dev_ep_tx(g_udc.port, MSC_EP_IN_ADDR, port->ep_in_gen,
+                              port->config.io_buf, 64u).code == OS_OK);
+  TEST_CHECK(g_udc.in[MSC_EP_IN_NUM].armed &&
+             os_dma_mapping_is_active(&g_udc.port->ep_in[MSC_EP_IN_NUM].dma));
+  TEST_CHECK(os_usb_dev_ep_stall(g_udc.port, MSC_EP_IN_ADDR,
+                                 port->ep_in_gen, true).code == OS_OK);
+  TEST_CHECK(os_usb_dev_ep_stall(g_udc.port, MSC_EP_OUT_ADDR,
+                                 port->ep_out_gen, true).code == OS_OK);
+
+  flags = spin_lock_irqsave(&sync->session.lock);
+  port->bot_stage = (uint8_t)MSC_BOT_NEED_RESET;
+  port->bot_reset_received = false;
+  port->need_reset_in_halted = true;
+  port->need_reset_out_halted = true;
+  port->conn_gen++;
+  in_gen = port->ep_in_gen;
+  out_gen = port->ep_out_gen;
+  in_seq = usb_dev_ep_halt_seq_acq(g_udc.port, MSC_EP_IN_ADDR);
+  out_seq = usb_dev_ep_halt_seq_acq(g_udc.port, MSC_EP_OUT_ADDR);
+  spin_unlock_irqrestore(&sync->session.lock, flags);
+
+  g_udc.in[MSC_EP_IN_NUM].abort_count = 0u;
+  g_udc.out[MSC_EP_OUT_NUM].abort_count = 0u;
+
+  /* ISR delivers BOT_RESET while bot_stage == MSC_BOT_NEED_RESET */
+  d3c_send_setup_dma(k_bot_reset);
+
+  TEST_CHECK(g_udc.in[MSC_EP_IN_NUM].abort_count == 1u &&
+             g_udc.out[MSC_EP_OUT_NUM].abort_count == 1u);
+  TEST_CHECK(!g_udc.in[MSC_EP_IN_NUM].armed &&
+             !g_udc.out[MSC_EP_OUT_NUM].armed);
+  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep_in[MSC_EP_IN_NUM].dma));
+  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep_out[MSC_EP_OUT_NUM].dma));
+  /* BOT_RESET must preserve STALL state until CLEAR_FEATURE(HALT) */
+  TEST_CHECK(g_udc.in[MSC_EP_IN_NUM].stalled &&
+             g_udc.out[MSC_EP_OUT_NUM].stalled);
+  TEST_CHECK(port->bot_stage == (uint8_t)MSC_BOT_NEED_RESET &&
+             port->bot_reset_received);
+
+  /* Stale task-context abort_if_seq/set_stall_if_seq after preemption are no-ops */
+  TEST_CHECK(usb_dev_ep_abort_if_seq(g_udc.port, MSC_EP_IN_ADDR,
+                                     in_gen, in_seq).code == OS_CANCELLED);
+  TEST_CHECK(usb_dev_ep_abort_if_seq(g_udc.port, MSC_EP_OUT_ADDR,
+                                     out_gen, out_seq).code == OS_CANCELLED);
+  TEST_CHECK(usb_dev_ep_set_stall_if_seq(g_udc.port, MSC_EP_IN_ADDR,
+                                         in_gen, in_seq).code == OS_CANCELLED);
+  TEST_CHECK(usb_dev_ep_set_stall_if_seq(g_udc.port, MSC_EP_OUT_ADDR,
+                                         out_gen, out_seq).code == OS_CANCELLED);
+  TEST_CHECK(g_udc.in[MSC_EP_IN_NUM].abort_count == 1u &&
+             g_udc.out[MSC_EP_OUT_NUM].abort_count == 1u);
+
+  /* Reset Recovery CLEAR_FEATURE(HALT) clears both EPs and arms CBW cleanly */
+  d3c_send_setup_dma(k_clr_in);
+  d3c_send_setup_dma(k_clr_out);
+  TEST_CHECK(!g_udc.in[MSC_EP_IN_NUM].stalled &&
+             !g_udc.out[MSC_EP_OUT_NUM].stalled);
+  TEST_CHECK(port->bot_stage == (uint8_t)MSC_BOT_WAIT_CBW);
+  TEST_CHECK(g_udc.out[MSC_EP_OUT_NUM].armed &&
+             os_dma_mapping_is_active(&g_udc.port->ep_out[MSC_EP_OUT_NUM].dma));
+
+  /* Verify live DMA INQUIRY CBW succeeds end-to-end after recovery */
+  udc_set_tx_hold(false);
+  {
+    uint8_t inq[6] = { OS_USB_SCSI_INQUIRY, 0u, 0u, 0u, 36u, 0u };
+    uint8_t cbw[OS_USB_MSC_CBW_LEN];
+    const uint8_t *csw;
+
+    udc_reset_in_capture();
+    build_cbw(cbw, 0xD3C00001u, 36u, true, inq, 6u);
+    TEST_CHECK(udc_feed_out(cbw, OS_USB_MSC_CBW_LEN, false));
+    TEST_CHECK(udc_wait_in_capture_len(36u + OS_USB_MSC_CSW_LEN, 1000u));
+    TEST_CHECK(udc_wait_out_armed(1000u));
+    csw = g_udc.in[MSC_EP_IN_NUM].capture + 36u;
+    TEST_CHECK(os_usb_get_le32(&csw[0]) == OS_USB_MSC_CSW_SIG &&
+               os_usb_get_le32(&csw[4]) == 0xD3C00001u &&
+               csw[12] == OS_USB_MSC_CSW_STATUS_PASSED);
+  }
+
+  /* 2. [D3-C] Immediate need_arm path inside BOT_RESET when
+   *    bot_stage == MSC_BOT_NEED_RESET && !need_reset_in_halted &&
+   *    !need_reset_out_halted: aborts both EPs & releases slot->dma BEFORE
+   *    msc_arm_cbw() so CBW re-arm succeeds without OS_BUSY.
+   */
+  udc_set_tx_hold(true);
+  TEST_CHECK(os_usb_dev_ep_tx(g_udc.port, MSC_EP_IN_ADDR, port->ep_in_gen,
+                              port->config.io_buf, 64u).code == OS_OK);
+  TEST_CHECK(os_dma_mapping_is_active(&g_udc.port->ep_in[MSC_EP_IN_NUM].dma) &&
+             os_dma_mapping_is_active(&g_udc.port->ep_out[MSC_EP_OUT_NUM].dma));
+
+  flags = spin_lock_irqsave(&sync->session.lock);
+  port->bot_stage = (uint8_t)MSC_BOT_NEED_RESET;
+  port->bot_reset_received = false;
+  port->need_reset_in_halted = false;
+  port->need_reset_out_halted = false;
+  spin_unlock_irqrestore(&sync->session.lock, flags);
+
+  g_udc.in[MSC_EP_IN_NUM].abort_count = 0u;
+  g_udc.out[MSC_EP_OUT_NUM].abort_count = 0u;
+  d3c_send_setup_dma(k_bot_reset);
+  udc_set_tx_hold(false);
+
+  TEST_CHECK(g_udc.in[MSC_EP_IN_NUM].abort_count == 1u &&
+             g_udc.out[MSC_EP_OUT_NUM].abort_count == 1u);
+  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep_in[MSC_EP_IN_NUM].dma));
+  TEST_CHECK(port->bot_stage == (uint8_t)MSC_BOT_WAIT_CBW);
+  TEST_CHECK(g_udc.out[MSC_EP_OUT_NUM].armed &&
+             os_dma_mapping_is_active(&g_udc.port->ep_out[MSC_EP_OUT_NUM].dma));
+
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_usb_msc_family_reset();
+  os_usb_dev_family_reset();
+  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep_in[MSC_EP_IN_NUM].dma));
+  TEST_CHECK(!os_dma_mapping_is_active(&g_udc.port->ep_out[MSC_EP_OUT_NUM].dma));
+  /* Re-applying topology verifies zero leaked DMA mappings */
+  TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+  os_dma_reset();
+  os_platform_reset();
+  return 0;
+}
+
+typedef struct close_worker_ctx
+{
+  os_usb_msc msc;
+  os_result  res;
+} close_worker_ctx;
+
+static DWORD WINAPI msc_close_worker(LPVOID arg)
+{
+  close_worker_ctx *ctx = (close_worker_ctx *)arg;
+  ctx->res = os_usb_msc_close(ctx->msc, OS_DEADLINE_MS(2000u));
+  return 0u;
+}
+
+static int test_d3c_close_accepting_cbw_atomic_flush(void)
+{
+  static const os_usb_msc_alias k_msc = { "usb_reader", false };
+  static const os_block_alias k_sd = { "sdcard", false };
+  os_usb_dev udev = OS_USB_DEV_INVALID;
+  os_usb_msc msc = OS_USB_MSC_INVALID;
+  struct os_usb_msc_port *port;
+  usb_msc_sync_priv *priv;
+  uint8_t inq[6] = { OS_USB_SCSI_INQUIRY, 0u, 0u, 0u, 36u, 0u };
+  uint8_t cbw[OS_USB_MSC_CBW_LEN];
+  const uint8_t *csw;
+  uint32_t iter;
+
+  TEST_CHECK(boot_and_enumerate(OS_USB_SPEED_HIGH, true, 512u, &udev, &msc));
+  port = &g_usb_msc_inst.port;
+  priv = msc_priv(port);
+
+  /* Part A: CBW arrives during os_usb_msc_close() right during media detach
+   * (before msc_flush_tail_bot_on_close()). Because accepting_cbw stays true
+   * until msc_flush_tail_bot_on_close() atomically inspects cbw_ready /
+   * bot_stage, the CBW latches cbw_ready=true and is flushed via
+   * msc_idle_handle_cbw() with error_count==0 and zero false MSC_BOT_NEED_RESET.
+   */
+  {
+    close_worker_ctx cw;
+    HANDLE th;
+    irqstate_t flags;
+    bool latched;
+    bool still_accepting;
+
+    g_blk_hw.present = true;
+    g_blk_hw.read_only = false;
+    g_blk_hw.virtual_sectors = MOCK_BACKING_SECTORS;
+    TEST_CHECK(os_usb_msc_attach_media(msc, &k_sd, false).code == OS_OK);
+    TEST_CHECK(port->error_count == 0u);
+
+    g_blk_hw.close_entered_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_blk_hw.close_release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    TEST_CHECK(g_blk_hw.close_entered_ev != NULL &&
+               g_blk_hw.close_release_ev != NULL);
+
+    udc_reset_in_capture();
+    udc_set_tx_hold(true);
+
+    memset(&cw, 0, sizeof(cw));
+    cw.msc = msc;
+    th = CreateThread(NULL, 0u, msc_close_worker, &cw, 0u, NULL);
+    TEST_CHECK(th != NULL);
+
+    TEST_CHECK(WaitForSingleObject(g_blk_hw.close_entered_ev, 2000u) ==
+               WAIT_OBJECT_0);
+
+    /* Feed INQUIRY CBW while close() is detaching media */
+    build_cbw(cbw, 0xD3C10001u, 36u, true, inq, 6u);
+    TEST_CHECK(udc_feed_out(cbw, OS_USB_MSC_CBW_LEN, true));
+
+    flags = spin_lock_irqsave(&priv->sync.session.lock);
+    latched = port->cbw_ready;
+    still_accepting = priv->accepting_cbw;
+    spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+    TEST_CHECK(latched && still_accepting);
+
+    SetEvent(g_blk_hw.close_release_ev);
+    TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    TEST_CHECK(cw.res.code == OS_OK);
+
+    CloseHandle(g_blk_hw.close_entered_ev);
+    CloseHandle(g_blk_hw.close_release_ev);
+    g_blk_hw.close_entered_ev = NULL;
+    g_blk_hw.close_release_ev = NULL;
+
+    udc_set_tx_hold(false);
+    TEST_CHECK(udc_wait_in_capture_len(36u + OS_USB_MSC_CSW_LEN, 1000u));
+    TEST_CHECK(udc_wait_out_armed(1000u));
+
+    csw = g_udc.in[MSC_EP_IN_NUM].capture + 36u;
+    TEST_CHECK(os_usb_get_le32(&csw[0]) == OS_USB_MSC_CSW_SIG &&
+               os_usb_get_le32(&csw[4]) == 0xD3C10001u &&
+               os_usb_get_le32(&csw[8]) == 0u &&
+               csw[12] == OS_USB_MSC_CSW_STATUS_PASSED);
+    TEST_CHECK(!g_udc.in[MSC_EP_IN_NUM].stalled &&
+               !g_udc.out[MSC_EP_OUT_NUM].stalled);
+    TEST_CHECK(port->bot_stage == (uint8_t)MSC_BOT_WAIT_CBW);
+    TEST_CHECK(port->error_count == 0u);
+    TEST_CHECK(!priv->accepting_cbw);
+  }
+
+  /* Part B: Tight concurrent race (64x) between os_usb_msc_close() and live
+   * INQUIRY CBW arrival with tx_hold=true: whether CBW lands before or after
+   * msc_flush_tail_bot_on_close()'s atomic handoff, it MUST complete cleanly
+   * with error_count==0 and zero false MSC_BOT_NEED_RESET!
+   */
+  for (iter = 0u; iter < 64u; iter++)
+    {
+      close_worker_ctx cw;
+      HANDLE th;
+      uint32_t tag = 0xD3C20000u + iter;
+
+      TEST_CHECK(os_usb_msc_open(&k_msc, &msc).code == OS_OK);
+      udc_reset_in_capture();
+      udc_set_tx_hold(true);
+
+      memset(&cw, 0, sizeof(cw));
+      cw.msc = msc;
+      th = CreateThread(NULL, 0u, msc_close_worker, &cw, 0u, NULL);
+      TEST_CHECK(th != NULL);
+
+      build_cbw(cbw, tag, 36u, true, inq, 6u);
+      TEST_CHECK(udc_feed_out(cbw, OS_USB_MSC_CBW_LEN, false));
+
+      TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+      CloseHandle(th);
+      TEST_CHECK(cw.res.code == OS_OK);
+
+      udc_set_tx_hold(false);
+      TEST_CHECK(udc_wait_in_capture_len(36u + OS_USB_MSC_CSW_LEN, 1000u));
+      TEST_CHECK(udc_wait_out_armed(1000u));
+
+      csw = g_udc.in[MSC_EP_IN_NUM].capture + 36u;
+      TEST_CHECK(os_usb_get_le32(&csw[0]) == OS_USB_MSC_CSW_SIG &&
+                 os_usb_get_le32(&csw[4]) == tag &&
+                 os_usb_get_le32(&csw[8]) == 0u &&
+                 csw[12] == OS_USB_MSC_CSW_STATUS_PASSED);
+      TEST_CHECK(!g_udc.in[MSC_EP_IN_NUM].stalled &&
+                 !g_udc.out[MSC_EP_OUT_NUM].stalled);
+      TEST_CHECK(port->bot_stage == (uint8_t)MSC_BOT_WAIT_CBW);
+      TEST_CHECK(port->error_count == 0u);
+    }
+
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+typedef struct d3_f2_open_worker_ctx
+{
+  const os_usb_msc_alias *alias;
+  os_usb_msc              msc;
+  os_result               res;
+} d3_f2_open_worker_ctx;
+
+static DWORD WINAPI d3_f2_msc_open_worker(LPVOID arg)
+{
+  d3_f2_open_worker_ctx *ctx = (d3_f2_open_worker_ctx *)arg;
+  ctx->msc = OS_USB_MSC_INVALID;
+  ctx->res = os_usb_msc_open(ctx->alias, &ctx->msc);
+  return 0u;
+}
+
+static int test_d3_f2_msc_open_handoff_abort_flushes_latched_cbw(void)
+{
+  static const os_usb_msc_alias k_msc = { "usb_reader", false };
+  os_usb_dev udev = OS_USB_DEV_INVALID;
+  os_usb_msc msc = OS_USB_MSC_INVALID;
+  struct os_usb_msc_port *port;
+  usb_msc_sync_priv *priv;
+  uint8_t inq[6] = { OS_USB_SCSI_INQUIRY, 0u, 0u, 0u, 36u, 0u };
+  uint8_t tur[6] = { OS_USB_SCSI_TEST_UNIT_READY, 0u, 0u, 0u, 0u, 0u };
+  uint8_t cbw[OS_USB_MSC_CBW_LEN];
+  const uint8_t *csw;
+  uint32_t iter;
+
+  TEST_CHECK(boot_and_enumerate(OS_USB_SPEED_FULL, false, 64u, &udev, &msc));
+  TEST_CHECK(os_usb_msc_close(msc, OS_DEADLINE_MS(500u)).code == OS_OK);
+  port = &g_usb_msc_inst.port;
+  priv = msc_priv(port);
+
+  /* Part A: Open handoff timeout while a healthy empty-slot idle responder is
+   * in MSC_BOT_DATA_IN MUST NOT trigger false MSC_BOT_NEED_RESET.
+   */
+  udc_reset_in_capture();
+  udc_set_tx_hold(true);
+  build_cbw(cbw, 0xD3F20001u, 36u, true, inq, 6u);
+  TEST_CHECK(udc_feed_out(cbw, OS_USB_MSC_CBW_LEN, true));
+  TEST_CHECK(os_usb_msc_open(&k_msc, &msc).code == OS_BUSY);
+  udc_set_tx_hold(false);
+
+  TEST_CHECK(udc_wait_in_capture_len(36u + OS_USB_MSC_CSW_LEN, 1000u));
+  TEST_CHECK(udc_wait_out_armed(1000u));
+  csw = g_udc.in[MSC_EP_IN_NUM].capture + 36u;
+  TEST_CHECK(os_usb_get_le32(&csw[0]) == OS_USB_MSC_CSW_SIG &&
+             os_usb_get_le32(&csw[4]) == 0xD3F20001u &&
+             os_usb_get_le32(&csw[8]) == 0u &&
+             csw[12] == OS_USB_MSC_CSW_STATUS_PASSED);
+  TEST_CHECK(!g_udc.in[MSC_EP_IN_NUM].stalled &&
+             !g_udc.out[MSC_EP_OUT_NUM].stalled);
+  TEST_CHECK(port->bot_stage == (uint8_t)MSC_BOT_WAIT_CBW);
+  TEST_CHECK(port->error_count == 0u);
+  TEST_CHECK(!priv->accepting_cbw);
+
+  /* Part B: Deterministic CBW latched during OS_TYPED_SESS_OPENING when
+   * os_usb_msc_open() times out: msc_flush_tail_bot(port, false) MUST flush
+   * the latched CBW via idle responder and re-arm Bulk OUT instead of wedging.
+   */
+  {
+    d3_f2_open_worker_ctx ow;
+    HANDLE th;
+    irqstate_t flags;
+    bool latched;
+    uint32_t waited = 0u;
+
+    udc_reset_in_capture();
+    udc_set_tx_hold(true);
+
+    flags = spin_lock_irqsave(&priv->sync.session.lock);
+    port->idle_cbw_running++;
+    spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+
+    memset(&ow, 0, sizeof(ow));
+    ow.alias = &k_msc;
+    th = CreateThread(NULL, 0u, d3_f2_msc_open_worker, &ow, 0u, NULL);
+    TEST_CHECK(th != NULL);
+
+    while (waited < 500u)
+      {
+        bool opening;
+        flags = spin_lock_irqsave(&priv->sync.session.lock);
+        opening = (os_typed_session_state_locked(&priv->sync.session) ==
+                   OS_TYPED_SESS_OPENING) && priv->accepting_cbw;
+        spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+        if (opening)
+          {
+            break;
+          }
+        Sleep(1u);
+        waited++;
+      }
+    TEST_CHECK(waited < 500u);
+
+    /* Feed INQUIRY while session is OPENING -> latches cbw_ready=true, OUT unarmed */
+    build_cbw(cbw, 0xD3F20002u, 36u, true, inq, 6u);
+    TEST_CHECK(udc_feed_out(cbw, OS_USB_MSC_CBW_LEN, true));
+
+    flags = spin_lock_irqsave(&priv->sync.session.lock);
+    latched = port->cbw_ready;
+    spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+    TEST_CHECK(latched && !g_udc.out[MSC_EP_OUT_NUM].armed);
+
+    /* Open times out and aborts -> MUST flush latched INQUIRY cleanly */
+    TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    TEST_CHECK(ow.res.code == OS_BUSY);
+
+    flags = spin_lock_irqsave(&priv->sync.session.lock);
+    if (port->idle_cbw_running > 0u)
+      {
+        port->idle_cbw_running--;
+      }
+    spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+    udc_set_tx_hold(false);
+
+    TEST_CHECK(udc_wait_in_capture_len(36u + OS_USB_MSC_CSW_LEN, 1000u));
+    TEST_CHECK(udc_wait_out_armed(1000u));
+    csw = g_udc.in[MSC_EP_IN_NUM].capture + 36u;
+    TEST_CHECK(os_usb_get_le32(&csw[0]) == OS_USB_MSC_CSW_SIG &&
+               os_usb_get_le32(&csw[4]) == 0xD3F20002u &&
+               os_usb_get_le32(&csw[8]) == 0u &&
+               csw[12] == OS_USB_MSC_CSW_STATUS_PASSED);
+    TEST_CHECK(!port->cbw_ready && !priv->accepting_cbw);
+    TEST_CHECK(port->bot_stage == (uint8_t)MSC_BOT_WAIT_CBW);
+    TEST_CHECK(port->error_count == 0u);
+  }
+
+  /* Part C: Concurrent race (24x) between os_usb_msc_open() handoff timeout
+   * and new INQUIRY CBW arrival right as previous idle CSW finishes.
+   */
+  for (iter = 0u; iter < 24u; iter++)
+    {
+      d3_f2_open_worker_ctx ow;
+      HANDLE th;
+      uint32_t tag1 = 0xD3F21000u + iter * 2u;
+      uint32_t tag2 = tag1 + 1u;
+
+      udc_reset_in_capture();
+      udc_set_tx_hold(true);
+      build_cbw(cbw, tag1, 0u, false, tur, 6u);
+      TEST_CHECK(udc_feed_out(cbw, OS_USB_MSC_CBW_LEN, true));
+
+      memset(&ow, 0, sizeof(ow));
+      ow.alias = &k_msc;
+      th = CreateThread(NULL, 0u, d3_f2_msc_open_worker, &ow, 0u, NULL);
+      TEST_CHECK(th != NULL);
+
+      Sleep(45u + (iter % 10u));
+      udc_set_tx_hold(false);
+      TEST_CHECK(udc_wait_in_capture_len(OS_USB_MSC_CSW_LEN, 1000u));
+      TEST_CHECK(udc_wait_out_armed(1000u));
+
+      udc_reset_in_capture();
+      build_cbw(cbw, tag2, 36u, true, inq, 6u);
+      TEST_CHECK(udc_feed_out(cbw, OS_USB_MSC_CBW_LEN, false));
+
+      TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+      CloseHandle(th);
+      if (ow.res.code == OS_OK)
+        {
+          TEST_CHECK(os_usb_msc_close(ow.msc, OS_DEADLINE_MS(500u)).code ==
+                     OS_OK);
+        }
+      else
+        {
+          TEST_CHECK(ow.res.code == OS_BUSY);
+        }
+
+      TEST_CHECK(udc_wait_in_capture_len(36u + OS_USB_MSC_CSW_LEN, 1000u));
+      TEST_CHECK(udc_wait_out_armed(1000u));
+      csw = g_udc.in[MSC_EP_IN_NUM].capture + 36u;
+      TEST_CHECK(os_usb_get_le32(&csw[0]) == OS_USB_MSC_CSW_SIG &&
+                 os_usb_get_le32(&csw[4]) == tag2 &&
+                 os_usb_get_le32(&csw[8]) == 0u &&
+                 csw[12] == OS_USB_MSC_CSW_STATUS_PASSED);
+      TEST_CHECK(port->bot_stage == (uint8_t)MSC_BOT_WAIT_CBW);
+      TEST_CHECK(!port->cbw_ready && !priv->accepting_cbw);
+    }
+
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+static bool g_d3f04_fire_clear_halt;
+static uint32_t g_d3f04_race_fired;
+
+static void d3f04_race_inv(uintptr_t addr, size_t len)
+{
+  const uint8_t k_clr_out[8] =
+  {
+    0x02u, OS_USB_REQ_CLEAR_FEATURE, OS_USB_FEAT_ENDPOINT_HALT, 0x00u,
+    MSC_EP_OUT_ADDR, 0x00u, 0x00u, 0x00u
+  };
+
+  (void)len;
+  if (g_d3f04_fire_clear_halt && addr == (uintptr_t)g_usb_msc_fcfg.cbw_csw_buf)
+    {
+      g_d3f04_fire_clear_halt = false;
+      g_d3f04_race_fired++;
+      /* Simulate EP0 ISR CLEAR_FEATURE(ENDPOINT_HALT) bumping halt_seq right
+       * between msc_arm_cbw()'s halt_seq snapshot and usb_dev_ep_rx_if_seq()
+       * commit!
+       */
+      d3c_send_setup_dma(k_clr_out);
+    }
+}
+
+static int test_d3_f04_msc_arm_cbw_clear_halt_race_and_recovery(void)
+{
+  static const os_cache_ops k_race_cache_ops =
+  {
+    .clean            = d3c_cache_noop,
+    .invalidate       = d3f04_race_inv,
+    .clean_invalidate = d3c_cache_noop
+  };
+  static const uint8_t k_set_addr[8] =
+  {
+    0x00u, 0x05u, 0x01u, 0x00u, 0u, 0u, 0u, 0u
+  };
+  static const uint8_t k_set_cfg[8] =
+  {
+    0x00u, 0x09u, 0x01u, 0x00u, 0u, 0u, 0u, 0u
+  };
+  const uint8_t k_clr_out[8] =
+  {
+    0x02u, OS_USB_REQ_CLEAR_FEATURE, OS_USB_FEAT_ENDPOINT_HALT, 0x00u,
+    MSC_EP_OUT_ADDR, 0x00u, 0x00u, 0x00u
+  };
+  os_memory_window win;
+  os_memory_topology topo;
+  os_usb_udc_backend_ops dma_ops;
+  os_usb_dev udev = OS_USB_DEV_INVALID;
+  struct os_usb_msc_port *port;
+  usb_msc_sync_priv *priv;
+  uint8_t inq[6] = { OS_USB_SCSI_INQUIRY, 0u, 0u, 0u, 36u, 0u };
+  uint8_t cbw[OS_USB_MSC_CBW_LEN];
+  const uint8_t *csw;
+  irqstate_t flags;
+
+  os_platform_reset();
+  os_usb_msc_family_reset();
+  os_usb_dev_family_reset();
+  os_dma_reset();
+  memset(g_d3c_dma_ram, 0, sizeof(g_d3c_dma_ram));
+  g_d3f04_fire_clear_halt = false;
+  g_d3f04_race_fired = 0u;
+
+  memset(&win, 0, sizeof(win));
+  win.name = "D3F04_AXI";
+  win.cpu_base = (uintptr_t)g_d3c_dma_ram;
+  win.dma_base = (uintptr_t)g_d3c_dma_ram;
+  win.size = sizeof(g_d3c_dma_ram);
+  win.master_mask = (UINT64_C(1) << 1u);
+  win.access = OS_MEMORY_ACCESS_RW;
+  win.cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+  win.cache_line_bytes = 32u;
+
+  memset(&topo, 0, sizeof(topo));
+  topo.windows = &win;
+  topo.window_count = 1u;
+  topo.cache_ops = &k_race_cache_ops;
+  TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+
+  memset(&g_udc, 0, sizeof(g_udc));
+  spin_lock_init(&g_udc.lock);
+  dma_ops = g_mudc_ops;
+  dma_ops.ep_tx_dma = d3c_mudc_ep_tx_dma;
+  dma_ops.ep_rx_dma = d3c_mudc_ep_rx_dma;
+  g_udc.base.ops = &dma_ops;
+
+  memset(&g_usb_dev_inst, 0, sizeof(g_usb_dev_inst));
+  memset(&g_usb_msc_inst, 0, sizeof(g_usb_msc_inst));
+  memset(&g_usb_dev_fcfg, 0, sizeof(g_usb_dev_fcfg));
+  g_usb_dev_fcfg.device_desc =
+    (os_dtb_bytes){ k_dev_desc, (uint32_t)sizeof(k_dev_desc) };
+  g_usb_dev_fcfg.device_qualifier_desc =
+    (os_dtb_bytes){ k_dev_qual, (uint32_t)sizeof(k_dev_qual) };
+  g_usb_dev_fcfg.fs_config_desc =
+    (os_dtb_bytes){ k_fs_cfg_desc, (uint32_t)sizeof(k_fs_cfg_desc) };
+  g_usb_dev_fcfg.hs_config_desc =
+    (os_dtb_bytes){ k_hs_cfg_desc, (uint32_t)sizeof(k_hs_cfg_desc) };
+  g_usb_dev_fcfg.string_table =
+    (os_dtb_bytes){ k_str_tbl, (uint32_t)sizeof(k_str_tbl) };
+  g_usb_dev_fcfg.setup_dma_buf = g_d3c_dma_ram + 0u;
+  g_usb_dev_fcfg.setup_dma_buf_bytes = 64u;
+  g_usb_dev_fcfg.ep0_buf = g_d3c_dma_ram + 64u;
+  g_usb_dev_fcfg.ep0_buf_bytes = 256u;
+  g_usb_dev_fcfg.dma.tx_mode = OS_TRANSPORT_DMA;
+  g_usb_dev_fcfg.dma.rx_mode = OS_TRANSPORT_DMA;
+  g_usb_dev_fcfg.dma.tx_master_id = 1u;
+  g_usb_dev_fcfg.dma.rx_master_id = 1u;
+  g_usb_dev_fcfg.dma.tx_align_bytes = 4u;
+  g_usb_dev_fcfg.dma.rx_align_bytes = 4u;
+  g_usb_dev_fcfg.max_endpoints = 9u;
+  g_usb_dev_fcfg.hs_capable = true;
+
+  memset(&g_usb_msc_fcfg, 0, sizeof(g_usb_msc_fcfg));
+  g_usb_msc_fcfg.vendor_str = "ICS     ";
+  g_usb_msc_fcfg.product_str = "SD Card Reader  ";
+  g_usb_msc_fcfg.revision_str = "1.00";
+  g_usb_msc_fcfg.cbw_csw_buf = g_d3c_dma_ram + 512u;
+  g_usb_msc_fcfg.cbw_csw_bytes = 512u;
+  g_usb_msc_fcfg.io_buf = g_d3c_dma_ram + 1024u;
+  g_usb_msc_fcfg.io_buf_bytes = 4096u;
+  g_usb_msc_fcfg.fs_mps = OS_USB_FS_BULK_MPS;
+  g_usb_msc_fcfg.hs_mps = OS_USB_HS_BULK_MPS;
+  g_usb_msc_fcfg.first_interface = MSC_IFACE_NUM;
+  g_usb_msc_fcfg.ep_bulk_in = MSC_EP_IN_NUM;
+  g_usb_msc_fcfg.ep_bulk_out = MSC_EP_OUT_NUM;
+
+  memset(g_devs, 0, sizeof(g_devs));
+  g_devs[0].name = "usb0";
+  g_devs[0].family = OS_FAMILY_USB_DEV;
+  g_devs[0].init_level = OS_INIT_LEVEL_BUS;
+  g_devs[0].state = OS_DEVICE_STATE_READY;
+  g_devs[0].runtime = (uint8_t *)&g_usb_dev_inst;
+  g_devs[0].family_config = (uint8_t *)&g_usb_dev_fcfg;
+
+  g_devs[1].name = "usb_msc0";
+  g_devs[1].parent = &g_devs[0];
+  g_devs[1].family = OS_FAMILY_USB_MSC;
+  g_devs[1].init_level = OS_INIT_LEVEL_EXTERNAL;
+  g_devs[1].state = OS_DEVICE_STATE_READY;
+  g_devs[1].runtime = (uint8_t *)&g_usb_msc_inst;
+  g_devs[1].family_config = (uint8_t *)&g_usb_msc_fcfg;
+
+  TEST_CHECK(os_usb_dev_register_device(&g_devs[0], &g_udc.base).code == OS_OK);
+  g_udc.port = __atomic_load_n(&g_udc.base.owner, __ATOMIC_ACQUIRE);
+  TEST_CHECK(os_usb_msc_driver.probe(&g_devs[1], NULL).code == OS_OK);
+  TEST_CHECK(os_usb_dev_open_device(&g_devs[0], &udev).code == OS_OK);
+  TEST_CHECK(os_usb_dev_connect(udev).code == OS_OK);
+
+  os_usb_udc_on_reset(g_udc.port, OS_USB_SPEED_HIGH);
+  d3c_send_setup_dma(k_set_addr);
+
+  /* (a) Deterministic halt_seq race inside msc_arm_cbw() during SET_CONFIG:
+   *     d3f04_race_clean_inv fires CLEAR_FEATURE(ENDPOINT_HALT) on Bulk OUT
+   *     mid-os_dma_prepare_rx(), forcing usb_dev_ep_rx_if_seq() -> OS_UNAVAILABLE
+   *     on attempt 0; bounded retry in msc_arm_cbw() MUST re-snapshot halt_seq
+   *     and arm Bulk OUT cleanly!
+   */
+  g_d3f04_fire_clear_halt = true;
+  d3c_send_setup_dma(k_set_cfg);
+  TEST_CHECK(g_d3f04_race_fired == 1u);
+
+  port = &g_usb_msc_inst.port;
+  priv = msc_priv(port);
+  TEST_CHECK(port->configured && port->bot_stage == (uint8_t)MSC_BOT_WAIT_CBW);
+  TEST_CHECK(priv->ep_out_armed && g_udc.out[MSC_EP_OUT_NUM].armed &&
+             os_dma_mapping_is_active(&g_udc.port->ep_out[MSC_EP_OUT_NUM].dma));
+
+  /* Verify CBW processing works end-to-end after race retry */
+  udc_reset_in_capture();
+  build_cbw(cbw, 0xD3F04001u, 36u, true, inq, 6u);
+  TEST_CHECK(udc_feed_out(cbw, OS_USB_MSC_CBW_LEN, false));
+  TEST_CHECK(udc_wait_in_capture_len(36u + OS_USB_MSC_CSW_LEN, 1000u));
+  TEST_CHECK(udc_wait_out_armed(1000u));
+  csw = g_udc.in[MSC_EP_IN_NUM].capture + 36u;
+  TEST_CHECK(os_usb_get_le32(&csw[0]) == OS_USB_MSC_CSW_SIG &&
+             os_usb_get_le32(&csw[4]) == 0xD3F04001u &&
+             csw[12] == OS_USB_MSC_CSW_STATUS_PASSED);
+
+  /* (b) Defense-in-depth: CLEAR_FEATURE(ENDPOINT_HALT) on Bulk OUT while in
+   *     MSC_BOT_WAIT_CBW with !ep_out_armed && !cbw_ready MUST re-arm Bulk OUT.
+   */
+  os_usb_dev_ep_abort(g_udc.port, MSC_EP_OUT_ADDR, port->ep_out_gen);
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  priv->ep_out_armed = false;
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+  TEST_CHECK(!g_udc.out[MSC_EP_OUT_NUM].armed &&
+             !os_dma_mapping_is_active(&g_udc.port->ep_out[MSC_EP_OUT_NUM].dma));
+
+  d3c_send_setup_dma(k_clr_out);
+  TEST_CHECK(priv->ep_out_armed && g_udc.out[MSC_EP_OUT_NUM].armed &&
+             os_dma_mapping_is_active(&g_udc.port->ep_out[MSC_EP_OUT_NUM].dma));
+
+  udc_reset_in_capture();
+  build_cbw(cbw, 0xD3F04002u, 36u, true, inq, 6u);
+  TEST_CHECK(udc_feed_out(cbw, OS_USB_MSC_CBW_LEN, false));
+  TEST_CHECK(udc_wait_in_capture_len(36u + OS_USB_MSC_CSW_LEN, 1000u));
+  TEST_CHECK(udc_wait_out_armed(1000u));
+  csw = g_udc.in[MSC_EP_IN_NUM].capture + 36u;
+  TEST_CHECK(os_usb_get_le32(&csw[0]) == OS_USB_MSC_CSW_SIG &&
+             os_usb_get_le32(&csw[4]) == 0xD3F04002u &&
+             csw[12] == OS_USB_MSC_CSW_STATUS_PASSED);
+
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_usb_msc_family_reset();
+  os_usb_dev_family_reset();
+  os_dma_reset();
+  os_platform_reset();
+  return 0;
+}
+
+/* [D3-C P2 #1] Bulk IN TX submission failure during idle Data-IN / idle CSW /
+ * active-session CSW MUST enter MSC_BOT_NEED_RESET (STALLing IN+OUT without
+ * resetting to MSC_BOT_WAIT_CBW or re-arming CBW), and recover cleanly via
+ * BOT Reset Recovery.
+ */
+static int test_d3c_in_tx_submit_fail_enters_need_reset(void)
+{
+  static const os_block_alias k_sd = { "sdcard", false };
+  static const uint8_t k_inq[6] = { OS_USB_SCSI_INQUIRY, 0u, 0u, 0u, 36u, 0u };
+  static const uint8_t k_tur[6] = { OS_USB_SCSI_TEST_UNIT_READY, 0u };
+  os_usb_dev udev = OS_USB_DEV_INVALID;
+  os_usb_msc msc = OS_USB_MSC_INVALID;
+  struct os_usb_msc_port *port;
+  uint8_t cbw[OS_USB_MSC_CBW_LEN];
+  uint32_t in_len = 0u;
+  uint32_t residue = 0u;
+  uint8_t csw_st = 0xFFu;
+  bool in_st = false;
+  bool out_st = false;
+  bool out_armed = true;
+  uint32_t err_before;
+  irqstate_t flags;
+
+  /* Part A: Idle empty-slot mode (!port->open) */
+  TEST_CHECK(boot_and_enumerate_closed(OS_USB_SPEED_HIGH, true, 512u, &udev));
+  port = &g_usb_msc_inst.port;
+
+  /* A1: msc_idle_send_data_in() Bulk IN TX submission fails (36B INQUIRY) */
+  udc_reset_in_capture();
+  flags = spin_lock_irqsave(&g_udc.lock);
+  g_udc.in[MSC_EP_IN_NUM].fail_next_tx = true;
+  g_udc.in[MSC_EP_IN_NUM].fail_tx_match_len = 36u;
+  g_udc.in[MSC_EP_IN_NUM].fail_next_tx_code = OS_IO_ERROR;
+  spin_unlock_irqrestore(&g_udc.lock, flags);
+
+  build_cbw(cbw, 0xD3C10001u, 36u, true, k_inq, 6u);
+  TEST_CHECK(udc_feed_out(cbw, OS_USB_MSC_CBW_LEN, false));
+  TEST_CHECK(port->bot_stage == (uint8_t)MSC_BOT_NEED_RESET);
+  flags = spin_lock_irqsave(&g_udc.lock);
+  in_st = g_udc.in[MSC_EP_IN_NUM].stalled;
+  out_st = g_udc.out[MSC_EP_OUT_NUM].stalled;
+  out_armed = g_udc.out[MSC_EP_OUT_NUM].armed;
+  spin_unlock_irqrestore(&g_udc.lock, flags);
+  TEST_CHECK(in_st && out_st && !out_armed);
+
+  /* BOT Reset Recovery restores clean operation */
+  host_send_bot_reset();
+  host_send_clear_halt(MSC_EP_IN_ADDR);
+  host_send_clear_halt(MSC_EP_OUT_ADDR);
+  TEST_CHECK(udc_wait_out_armed(500u));
+  TEST_CHECK(port->bot_stage == (uint8_t)MSC_BOT_WAIT_CBW);
+  TEST_CHECK(run_idle_bot_cmd(0xD3C10002u, k_inq, 6u, 36u, true, false,
+                              g_host_rx_scratch, &in_len, &residue, &csw_st,
+                              NULL, NULL));
+  TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && in_len == 36u);
+
+  /* A2: msc_idle_finish_csw() -> msc_submit_csw_tx() Bulk IN TX fails (13B CSW) */
+  udc_reset_in_capture();
+  flags = spin_lock_irqsave(&g_udc.lock);
+  g_udc.in[MSC_EP_IN_NUM].fail_next_tx = true;
+  g_udc.in[MSC_EP_IN_NUM].fail_tx_match_len = OS_USB_MSC_CSW_LEN;
+  g_udc.in[MSC_EP_IN_NUM].fail_next_tx_code = OS_IO_ERROR;
+  spin_unlock_irqrestore(&g_udc.lock, flags);
+
+  build_cbw(cbw, 0xD3C10003u, 0u, false, k_tur, 6u);
+  TEST_CHECK(udc_feed_out(cbw, OS_USB_MSC_CBW_LEN, false));
+  TEST_CHECK(port->bot_stage == (uint8_t)MSC_BOT_NEED_RESET);
+  flags = spin_lock_irqsave(&g_udc.lock);
+  in_st = g_udc.in[MSC_EP_IN_NUM].stalled;
+  out_st = g_udc.out[MSC_EP_OUT_NUM].stalled;
+  out_armed = g_udc.out[MSC_EP_OUT_NUM].armed;
+  spin_unlock_irqrestore(&g_udc.lock, flags);
+  TEST_CHECK(in_st && out_st && !out_armed);
+
+  host_send_bot_reset();
+  host_send_clear_halt(MSC_EP_IN_ADDR);
+  host_send_clear_halt(MSC_EP_OUT_ADDR);
+  TEST_CHECK(udc_wait_out_armed(500u));
+  TEST_CHECK(port->bot_stage == (uint8_t)MSC_BOT_WAIT_CBW);
+
+  /* A3: Idle Data-IN completes, then on_ep_in_done -> msc_submit_csw_tx() fails */
+  udc_reset_in_capture();
+  flags = spin_lock_irqsave(&g_udc.lock);
+  g_udc.in[MSC_EP_IN_NUM].fail_next_tx = true;
+  g_udc.in[MSC_EP_IN_NUM].fail_tx_match_len = OS_USB_MSC_CSW_LEN;
+  g_udc.in[MSC_EP_IN_NUM].fail_next_tx_code = OS_IO_ERROR;
+  spin_unlock_irqrestore(&g_udc.lock, flags);
+
+  build_cbw(cbw, 0xD3C10004u, 36u, true, k_inq, 6u);
+  TEST_CHECK(udc_feed_out(cbw, OS_USB_MSC_CBW_LEN, false));
+  {
+    uint32_t waited = 0u;
+    in_st = false;
+    out_st = false;
+    while (waited < 1000u)
+      {
+        flags = spin_lock_irqsave(&g_udc.lock);
+        in_st = g_udc.in[MSC_EP_IN_NUM].stalled;
+        out_st = g_udc.out[MSC_EP_OUT_NUM].stalled;
+        out_armed = g_udc.out[MSC_EP_OUT_NUM].armed;
+        spin_unlock_irqrestore(&g_udc.lock, flags);
+        if (in_st && out_st)
+          {
+            break;
+          }
+        Sleep(1);
+        waited += 1u;
+      }
+  }
+  TEST_CHECK(in_st && out_st && !out_armed);
+  {
+    usb_msc_sync_priv *priv = msc_priv(port);
+    uint8_t stage;
+    flags = spin_lock_irqsave(&priv->sync.session.lock);
+    stage = port->bot_stage;
+    spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+    TEST_CHECK(stage == (uint8_t)MSC_BOT_NEED_RESET);
+  }
+
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_platform_reset();
+
+  /* Part B: Open MSC session msc_poll_step_port() -> msc_send_csw_and_wait()
+   * -> msc_submit_csw_tx() fails: enters MSC_BOT_NEED_RESET exactly ONCE!
+   */
+  TEST_CHECK(boot_and_enumerate(OS_USB_SPEED_HIGH, true, 512u, &udev, &msc));
+  port = &g_usb_msc_inst.port;
+  g_blk_hw.present = true;
+  g_blk_hw.media_gen = 1u;
+  g_blk_hw.virtual_sectors = MOCK_BACKING_SECTORS;
+  TEST_CHECK(os_usb_msc_attach_media(msc, &k_sd, false).code == OS_OK);
+
+  /* Consume initial Unit Attention */
+  TEST_CHECK(run_bot_cmd(msc, 0xD3C20000u, k_tur, 6u, 0u, false, NULL, 0u,
+                         false, NULL, NULL, &residue, &csw_st, NULL, NULL));
+
+  err_before = port->error_count;
+  udc_reset_in_capture();
+  flags = spin_lock_irqsave(&g_udc.lock);
+  g_udc.in[MSC_EP_IN_NUM].fail_next_tx = true;
+  g_udc.in[MSC_EP_IN_NUM].fail_tx_match_len = OS_USB_MSC_CSW_LEN;
+  g_udc.in[MSC_EP_IN_NUM].fail_next_tx_code = OS_IO_ERROR;
+  spin_unlock_irqrestore(&g_udc.lock, flags);
+
+  build_cbw(cbw, 0xD3C20001u, 36u, true, k_inq, 6u);
+  TEST_CHECK(udc_feed_out(cbw, OS_USB_MSC_CBW_LEN, false));
+  TEST_CHECK(os_usb_msc_poll_step(msc, OS_DEADLINE_MS(500u)).code ==
+             OS_IO_ERROR);
+  TEST_CHECK(port->bot_stage == (uint8_t)MSC_BOT_NEED_RESET);
+  /* Single transition: error_count incremented exactly once (no double entry!) */
+  TEST_CHECK(port->error_count == err_before + 1u);
+  flags = spin_lock_irqsave(&g_udc.lock);
+  in_st = g_udc.in[MSC_EP_IN_NUM].stalled;
+  out_st = g_udc.out[MSC_EP_OUT_NUM].stalled;
+  out_armed = g_udc.out[MSC_EP_OUT_NUM].armed;
+  spin_unlock_irqrestore(&g_udc.lock, flags);
+  TEST_CHECK(in_st && out_st && !out_armed);
+
+  /* Reset Recovery restores normal active-session BOT operation */
+  host_send_bot_reset();
+  host_send_clear_halt(MSC_EP_IN_ADDR);
+  host_send_clear_halt(MSC_EP_OUT_ADDR);
+  TEST_CHECK(udc_wait_out_armed(500u));
+  TEST_CHECK(run_bot_cmd(msc, 0xD3C20002u, k_inq, 6u, 36u, true, NULL, 0u,
+                         false, g_host_rx_scratch, &in_len, &residue, &csw_st,
+                         NULL, NULL));
+  TEST_CHECK(csw_st == OS_USB_MSC_CSW_STATUS_PASSED && in_len == 36u);
+
+  TEST_CHECK(os_usb_msc_close(msc, OS_DEADLINE_MS(500u)).code == OS_OK);
+  TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_platform_reset();
   return 0;
 }
 
@@ -5830,11 +7132,35 @@ int main(void)
     {
       return 1;
     }
+  if (test_gb1_msc_abort_if_seq_and_deferred_detach_ev() != 0)
+    {
+      return 1;
+    }
+  if (test_d3c_bot_reset_in_need_reset_aborts_dma_and_recovers() != 0)
+    {
+      return 1;
+    }
+  if (test_d3c_close_accepting_cbw_atomic_flush() != 0)
+    {
+      return 1;
+    }
+  if (test_d3_f2_msc_open_handoff_abort_flushes_latched_cbw() != 0)
+    {
+      return 1;
+    }
+  if (test_d3_f04_msc_arm_cbw_clear_halt_race_and_recovery() != 0)
+    {
+      return 1;
+    }
+  if (test_d3c_in_tx_submit_fail_enters_need_reset() != 0)
+    {
+      return 1;
+    }
 
   printf("test_usb_msc: PASS (FS 64B + HS 512B + 13 SCSI + 1G->2G HotSwap + "
          "Eject + BOT 13 Cases + Reverse Reset + Idle Empty-Slot + "
          "100xTUR Open Handoff + Close Flush/NeedReset + Ping-Pong READ/WRITE/Pull/Abort/P1P2 + "
          "v3 Disconnect-First Reset + Close Timeout StopReq Rollback + "
-         "PREVENT_ALLOW_REMOVAL/BOT Boundaries + Worker TLS Fault Inject + B4 + R2)\n");
+         "PREVENT_ALLOW_REMOVAL/BOT Boundaries + Worker TLS Fault Inject + B4 + R2 + GB1 + D3C + D3F2)\n");
   return 0;
 }

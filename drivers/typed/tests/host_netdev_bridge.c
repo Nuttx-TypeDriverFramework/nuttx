@@ -8,7 +8,7 @@
  */
 
 #include <drivers/typed/core/internal.h>
-#include <drivers/typed/net/netdev_bridge_test.h>
+#include <drivers/typed/tests/host_netdev_bridge.h>
 #include <nuttx/typed/backend/netdev_bridge.h>
 #include <errno.h>
 #include <stdio.h>
@@ -67,11 +67,6 @@ static inline uint8_t host_err_domain(const os_netdev_bridge_config *cfg)
            : OS_DOMAIN_NET;
 }
 
-static inline void host_set_registered_rel(os_netdev_bridge *bridge, bool reg)
-{
-  __atomic_store_n(&bridge->registered, reg, __ATOMIC_RELEASE);
-}
-
 static inline bool host_try_claim_state(os_netdev_bridge *bridge,
                                         uint8_t expected)
 {
@@ -94,7 +89,8 @@ static inline netdev_host_bridge_priv *host_priv(os_netdev_bridge *bridge)
 static inline bool host_is_reg_locked(const netdev_host_bridge_priv *b)
 {
   return b->bridge != NULL &&
-         __atomic_load_n(&b->bridge->registered, __ATOMIC_RELAXED);
+         __atomic_load_n(&b->bridge->reg_state, __ATOMIC_ACQUIRE) ==
+           (uint8_t)OS_NETDEV_BRIDGE_REGISTERED;
 }
 
 static inline void host_advance_tx_done_locked(netdev_host_bridge_priv *b,
@@ -115,8 +111,9 @@ static bool is_valid_host_bridge_args(const os_netdev_bridge *bridge,
   if (bridge == NULL || ops == NULL || cfg == NULL ||
       !os_netdev_bridge_is_valid_prefix(cfg->ifname_prefix) ||
       cfg->tx_quota == 0u || cfg->tx_quota > OS_NETDEV_BRIDGE_MAX_TX_SLOTS ||
-      cfg->rx_quota == 0u || cfg->rx_quota > OS_NETDEV_BRIDGE_MAX_TX_SLOTS ||
-      cfg->work_queue > 1u)
+      cfg->rx_quota == 0u || cfg->rx_quota > OS_NETDEV_BRIDGE_MAX_RX_QUOTA ||
+      (cfg->work_queue != OS_NETDEV_BRIDGE_WQ_HPWORK &&
+       cfg->work_queue != OS_NETDEV_BRIDGE_WQ_LPWORK))
     {
       return false;
     }
@@ -258,7 +255,6 @@ os_result os_netdev_bridge_register(os_netdev_bridge *bridge,
 
   bridge->ops = NULL;
   memset(bridge->ifname, 0, sizeof(bridge->ifname));
-  __atomic_store_n(&bridge->registered, false, __ATOMIC_RELAXED);
   memset(bridge->priv_storage, 0, sizeof(bridge->priv_storage));
   bridge->ops = ops;
 
@@ -268,7 +264,7 @@ os_result os_netdev_bridge_register(os_netdev_bridge *bridge,
   b->tx_quota = (int)cfg->tx_quota;
   b->tx_quota_max = cfg->tx_quota;
   b->rx_quota_max = cfg->rx_quota;
-  b->work_queue = cfg->work_queue;
+  b->work_queue = (uint8_t)cfg->work_queue;
 
   flags = spin_lock_irqsave(&g_host_if_lock);
   idx = host_alloc_if_index_locked(cfg->ifname_prefix);
@@ -280,7 +276,6 @@ os_result os_netdev_bridge_register(os_netdev_bridge *bridge,
   snprintf(bridge->ifname, sizeof(bridge->ifname), "%s", b->ifname);
   flags = spin_lock_irqsave(&b->lock);
   host_store_state_rel(bridge, (uint8_t)OS_NETDEV_BRIDGE_REGISTERED);
-  host_set_registered_rel(bridge, true);
   spin_unlock_irqrestore(&b->lock, flags);
   return OS_RESULT_OK;
 }
@@ -298,7 +293,6 @@ void os_netdev_bridge_unregister(os_netdev_bridge *bridge)
 
   b = host_priv(bridge);
   flags = spin_lock_irqsave(&b->lock);
-  host_set_registered_rel(bridge, false);
   b->ifup = false;
   b->desired_carrier = false;
   b->applied_carrier = false;
@@ -605,14 +599,17 @@ bool os_netdev_bridge_host_receive(os_netdev_bridge *bridge,
       if (drop_alloc || frame == NULL || len == 0u ||
           len > sizeof(out_pkt->data))
         {
-          ops->rx_consume(bridge, token, false);
+          (void)ops->rx_consume(bridge, token, false);
           continue;
         }
 
       memcpy(out_pkt->data, frame, len);
       out_pkt->len = len;
       out_pkt->freed = false;
-      ops->rx_consume(bridge, token, true);
+      if (!ops->rx_consume(bridge, token, true))
+        {
+          continue;
+        }
       return true;
     }
 }

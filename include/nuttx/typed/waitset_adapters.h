@@ -5,60 +5,58 @@
 #ifndef __INCLUDE_NUTTX_TYPED_WAITSET_ADAPTERS_H
 #define __INCLUDE_NUTTX_TYPED_WAITSET_ADAPTERS_H
 
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_ADC_STREAM)
+#ifdef CONFIG_OS_ADC_STREAM
 #  include <nuttx/typed/adc_stream.h>
 #endif
-#if !defined(__NuttX__) || defined(CONFIG_OS_BLOCK)
+#ifdef CONFIG_OS_BLOCK
 #  include <nuttx/typed/block.h>
 #endif
-#if !defined(__NuttX__) || defined(CONFIG_OS_CAN)
+#ifdef CONFIG_OS_CAN
 #  include <nuttx/typed/can.h>
 #endif
-#if !defined(__NuttX__) || defined(CONFIG_OS_DAC)
+#ifdef CONFIG_OS_DAC
 #  include <nuttx/typed/dac.h>
 #endif
-#if !defined(__NuttX__) || defined(CONFIG_OS_DISPLAY)
+#ifdef CONFIG_OS_DISPLAY
 #  include <nuttx/typed/display.h>
 #endif
-#if !defined(__NuttX__) || defined(CONFIG_OS_ETH)
+#ifdef CONFIG_OS_ETH
 #  include <nuttx/typed/eth.h>
 #endif
-#if !defined(__NuttX__) || defined(CONFIG_OS_GPIO)
+#ifdef CONFIG_OS_GPIO
 #  include <nuttx/typed/gpio.h>
 #endif
-#if !defined(__NuttX__) || defined(CONFIG_OS_INPUT)
+#ifdef CONFIG_OS_INPUT
 #  include <nuttx/typed/input.h>
 #endif
-#if !defined(__NuttX__) || defined(CONFIG_OS_RTC)
+#ifdef CONFIG_OS_RTC
 #  include <nuttx/typed/rtc.h>
 #endif
-#if !defined(__NuttX__) || defined(CONFIG_OS_TIMER)
+#ifdef CONFIG_OS_TIMER
 #  include <nuttx/typed/timer.h>
 #endif
-#if !defined(__NuttX__) || defined(CONFIG_OS_UART)
+#ifdef CONFIG_OS_UART
 #  include <nuttx/typed/uart.h>
 #endif
-#if !defined(__NuttX__) || defined(CONFIG_OS_USB_BULK)
+#ifdef CONFIG_OS_USB_BULK
 #  include <nuttx/typed/usb_bulk.h>
 #endif
-#if !defined(__NuttX__) || defined(CONFIG_OS_USB_DEV)
+#ifdef CONFIG_OS_USB_DEV
 #  include <nuttx/typed/usb_dev.h>
 #endif
-#if !defined(__NuttX__) || defined(CONFIG_OS_USB_MSC)
+#ifdef CONFIG_OS_USB_MSC
 #  include <nuttx/typed/usb_msc.h>
 #endif
-#if !defined(__NuttX__) || defined(CONFIG_OS_USB_NET)
+#ifdef CONFIG_OS_USB_NET
 #  include <nuttx/typed/usb_net.h>
 #endif
-#if !defined(__NuttX__) || defined(CONFIG_OS_USB_SERIAL)
+#ifdef CONFIG_OS_USB_SERIAL
 #  include <nuttx/typed/usb_serial.h>
 #endif
 #include <nuttx/typed/waitset.h>
-#if !defined(__NuttX__) || defined(CONFIG_OS_WDT)
+#ifdef CONFIG_OS_WDT
 #  include <nuttx/typed/wdt.h>
 #endif
 #include <string.h>
@@ -248,27 +246,39 @@ static inline os_result _os_waitset_finish_unbind(os_waitset_entry *entry,
     }                                                                        \
   while (0)
 
+/* Define struct + trampoline for a 4-field handle-bound waitset adapter.
+ * Ends with a bare typedef (no internal trailing semicolon) so callers keep
+ * a literal forward typedef for API-index parsing and terminate invocations
+ * with ';' cleanly under ISO C11 (6.7/3) -Wpedantic.
+ */
+#define _OS_WAITSET_DEFINE_HANDLE_TYPE(name, ltype, lfield, htype, cb_name,  \
+                                       ev_param, body)                       \
+  struct name                                                                \
+  {                                                                          \
+    os_waitset_entry entry;                                                  \
+    ltype            lfield;                                                 \
+    htype            handle;                                                 \
+    bool             bound;                                                  \
+  };                                                                         \
+  static inline void cb_name(ltype *self, ev_param)                          \
+  {                                                                          \
+    body                                                                     \
+  }                                                                          \
+  typedef struct name name
+
 /* Callers MUST zero-initialize every adapter *w before first bind.
  * For watch alias/path binds, target string storage MUST stay valid until
  * unbind().
  */
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_UART)
+#ifdef CONFIG_OS_UART
 /* 1. UART (OS_FAMILY_UART) */
-typedef struct os_waitset_uart
-{
-  os_waitset_entry entry;
-  os_uart_listener listener;
-  os_uart          handle;
-  bool             bound;
-} os_waitset_uart;
-
-static inline void _os_waitset_uart_on_event(os_uart_listener *self,
-                                             uint32_t events)
-{
+typedef struct os_waitset_uart os_waitset_uart;
+_OS_WAITSET_DEFINE_HANDLE_TYPE(
+  os_waitset_uart, os_uart_listener, listener, os_uart,
+  _os_waitset_uart_on_event, uint32_t events,
   os_waitset_uart *w = OS_CONTAINER_OF(self, os_waitset_uart, listener);
-  (void)os_waitset_signal(&w->entry, events);
-}
+  (void)os_waitset_signal(&w->entry, events););
 
 static inline os_result os_waitset_uart_bind(os_waitset *ws,
                                              os_waitset_uart *w,
@@ -301,22 +311,14 @@ static inline os_result os_waitset_uart_unbind(os_waitset_uart *w)
 }
 #endif
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_CAN)
+#ifdef CONFIG_OS_CAN
 /* 2. CAN / CAN-FD (OS_FAMILY_CAN) */
-typedef struct os_waitset_can
-{
-  os_waitset_entry entry;
-  os_can_listener  listener;
-  os_can           handle;
-  bool             bound;
-} os_waitset_can;
-
-static inline void _os_waitset_can_on_event(os_can_listener *self,
-                                            uint32_t events)
-{
+typedef struct os_waitset_can os_waitset_can;
+_OS_WAITSET_DEFINE_HANDLE_TYPE(
+  os_waitset_can, os_can_listener, listener, os_can,
+  _os_waitset_can_on_event, uint32_t events,
   os_waitset_can *w = OS_CONTAINER_OF(self, os_waitset_can, listener);
-  (void)os_waitset_signal(&w->entry, events);
-}
+  (void)os_waitset_signal(&w->entry, events););
 
 static inline os_result os_waitset_can_bind(os_waitset *ws,
                                             os_waitset_can *w,
@@ -362,24 +364,15 @@ static inline os_result os_waitset_can_unbind(os_waitset_can *w)
 }
 #endif
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_ADC_STREAM)
+#ifdef CONFIG_OS_ADC_STREAM
 /* 3. ADC Stream (OS_FAMILY_ADC_STREAM) */
-typedef struct os_waitset_adc_stream
-{
-  os_waitset_entry       entry;
-  os_adc_stream_listener listener;
-  os_adc_stream          handle;
-  bool                   bound;
-} os_waitset_adc_stream;
-
-static inline void _os_waitset_adc_stream_on_event(
-  os_adc_stream_listener *self,
-  uint32_t events)
-{
+typedef struct os_waitset_adc_stream os_waitset_adc_stream;
+_OS_WAITSET_DEFINE_HANDLE_TYPE(
+  os_waitset_adc_stream, os_adc_stream_listener, listener, os_adc_stream,
+  _os_waitset_adc_stream_on_event, uint32_t events,
   os_waitset_adc_stream *w =
     OS_CONTAINER_OF(self, os_waitset_adc_stream, listener);
-  (void)os_waitset_signal(&w->entry, events);
-}
+  (void)os_waitset_signal(&w->entry, events););
 
 static inline os_result os_waitset_adc_stream_bind(os_waitset *ws,
                                                    os_waitset_adc_stream *w,
@@ -414,22 +407,14 @@ static inline os_result os_waitset_adc_stream_unbind(os_waitset_adc_stream *w)
 }
 #endif
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_INPUT)
+#ifdef CONFIG_OS_INPUT
 /* 4. Input (OS_FAMILY_INPUT) */
-typedef struct os_waitset_input
-{
-  os_waitset_entry  entry;
-  os_input_listener listener;
-  os_input          handle;
-  bool              bound;
-} os_waitset_input;
-
-static inline void _os_waitset_input_on_event(os_input_listener *self,
-                                              uint32_t events)
-{
+typedef struct os_waitset_input os_waitset_input;
+_OS_WAITSET_DEFINE_HANDLE_TYPE(
+  os_waitset_input, os_input_listener, listener, os_input,
+  _os_waitset_input_on_event, uint32_t events,
   os_waitset_input *w = OS_CONTAINER_OF(self, os_waitset_input, listener);
-  (void)os_waitset_signal(&w->entry, events);
-}
+  (void)os_waitset_signal(&w->entry, events););
 
 static inline os_result os_waitset_input_bind(os_waitset *ws,
                                               os_waitset_input *w,
@@ -476,24 +461,15 @@ static inline os_result os_waitset_input_unbind(os_waitset_input *w)
 }
 #endif
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_USB_SERIAL)
+#ifdef CONFIG_OS_USB_SERIAL
 /* 5. USB Serial (OS_FAMILY_USB_SERIAL) */
-typedef struct os_waitset_usb_serial
-{
-  os_waitset_entry       entry;
-  os_usb_serial_listener listener;
-  os_usb_serial          handle;
-  bool                   bound;
-} os_waitset_usb_serial;
-
-static inline void _os_waitset_usb_serial_on_event(
-  os_usb_serial_listener *self,
-  uint32_t events)
-{
+typedef struct os_waitset_usb_serial os_waitset_usb_serial;
+_OS_WAITSET_DEFINE_HANDLE_TYPE(
+  os_waitset_usb_serial, os_usb_serial_listener, listener, os_usb_serial,
+  _os_waitset_usb_serial_on_event, uint32_t events,
   os_waitset_usb_serial *w =
     OS_CONTAINER_OF(self, os_waitset_usb_serial, listener);
-  (void)os_waitset_signal(&w->entry, events);
-}
+  (void)os_waitset_signal(&w->entry, events););
 
 static inline os_result os_waitset_usb_serial_bind(os_waitset *ws,
                                                    os_waitset_usb_serial *w,
@@ -528,23 +504,15 @@ static inline os_result os_waitset_usb_serial_unbind(os_waitset_usb_serial *w)
 }
 #endif
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_USB_BULK)
+#ifdef CONFIG_OS_USB_BULK
 /* 6. USB Bulk (OS_FAMILY_USB_BULK) */
-typedef struct os_waitset_usb_bulk
-{
-  os_waitset_entry     entry;
-  os_usb_bulk_listener listener;
-  os_usb_bulk          handle;
-  bool                 bound;
-} os_waitset_usb_bulk;
-
-static inline void _os_waitset_usb_bulk_on_event(os_usb_bulk_listener *self,
-                                                 uint32_t events)
-{
+typedef struct os_waitset_usb_bulk os_waitset_usb_bulk;
+_OS_WAITSET_DEFINE_HANDLE_TYPE(
+  os_waitset_usb_bulk, os_usb_bulk_listener, listener, os_usb_bulk,
+  _os_waitset_usb_bulk_on_event, uint32_t events,
   os_waitset_usb_bulk *w =
     OS_CONTAINER_OF(self, os_waitset_usb_bulk, listener);
-  (void)os_waitset_signal(&w->entry, events);
-}
+  (void)os_waitset_signal(&w->entry, events););
 
 static inline os_result os_waitset_usb_bulk_bind(os_waitset *ws,
                                                  os_waitset_usb_bulk *w,
@@ -579,25 +547,17 @@ static inline os_result os_waitset_usb_bulk_unbind(os_waitset_usb_bulk *w)
 }
 #endif
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_RTC)
+#ifdef CONFIG_OS_RTC
 /* 7. RTC (OS_FAMILY_RTC) */
-typedef struct os_waitset_rtc
-{
-  os_waitset_entry entry;
-  os_rtc_watcher   watcher;
-  os_rtc           handle;
-  bool             bound;
-} os_waitset_rtc;
-
-static inline void _os_waitset_rtc_on_alarm(os_rtc_watcher *self,
-                                            const os_rtc_alarm_event *event)
-{
+typedef struct os_waitset_rtc os_waitset_rtc;
+_OS_WAITSET_DEFINE_HANDLE_TYPE(
+  os_waitset_rtc, os_rtc_watcher, watcher, os_rtc,
+  _os_waitset_rtc_on_alarm, const os_rtc_alarm_event *event,
   if (event != NULL && event->alarm_id < OS_RTC_MAX_ALARMS)
     {
       os_waitset_rtc *w = OS_CONTAINER_OF(self, os_waitset_rtc, watcher);
       (void)os_waitset_signal(&w->entry, OS_RTC_EV_ALARM(event->alarm_id));
-    }
-}
+    });
 
 static inline os_result os_waitset_rtc_bind(os_waitset *ws,
                                             os_waitset_rtc *w,
@@ -628,25 +588,17 @@ static inline os_result os_waitset_rtc_unbind(os_waitset_rtc *w)
 }
 #endif
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_GPIO)
+#ifdef CONFIG_OS_GPIO
 /* 8. GPIO (OS_FAMILY_GPIO) */
-typedef struct os_waitset_gpio
-{
-  os_waitset_entry entry;
-  os_gpio_listener listener;
-  os_gpio          handle;
-  bool             bound;
-} os_waitset_gpio;
-
-static inline void _os_waitset_gpio_on_edge(os_gpio_listener *self,
-                                            const os_gpio_event *event)
-{
+typedef struct os_waitset_gpio os_waitset_gpio;
+_OS_WAITSET_DEFINE_HANDLE_TYPE(
+  os_waitset_gpio, os_gpio_listener, listener, os_gpio,
+  _os_waitset_gpio_on_edge, const os_gpio_event *event,
   if (event != NULL)
     {
       os_waitset_gpio *w = OS_CONTAINER_OF(self, os_waitset_gpio, listener);
       (void)os_waitset_signal(&w->entry, (uint32_t)event->edge);
-    }
-}
+    });
 
 static inline os_result os_waitset_gpio_bind(os_waitset *ws,
                                              os_waitset_gpio *w,
@@ -670,25 +622,17 @@ static inline os_result os_waitset_gpio_unbind(os_waitset_gpio *w)
 }
 #endif
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_TIMER)
+#ifdef CONFIG_OS_TIMER
 /* 9. Timer (OS_FAMILY_TIMER) */
-typedef struct os_waitset_timer
-{
-  os_waitset_entry  entry;
-  os_timer_listener listener;
-  os_timer          handle;
-  bool              bound;
-} os_waitset_timer;
-
-static inline void _os_waitset_timer_on_event(os_timer_listener *self,
-                                              const os_timer_event *event)
-{
+typedef struct os_waitset_timer os_waitset_timer;
+_OS_WAITSET_DEFINE_HANDLE_TYPE(
+  os_waitset_timer, os_timer_listener, listener, os_timer,
+  _os_waitset_timer_on_event, const os_timer_event *event,
   if (event != NULL)
     {
       os_waitset_timer *w = OS_CONTAINER_OF(self, os_waitset_timer, listener);
       (void)os_waitset_signal(&w->entry, event->events);
-    }
-}
+    });
 
 static inline os_result os_waitset_timer_bind(os_waitset *ws,
                                               os_waitset_timer *w,
@@ -712,24 +656,15 @@ static inline os_result os_waitset_timer_unbind(os_waitset_timer *w)
 }
 #endif
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_WDT)
+#ifdef CONFIG_OS_WDT
 /* 10. WDT (OS_FAMILY_WDT) */
-typedef struct os_waitset_wdt
-{
-  os_waitset_entry           entry;
-  os_wdt_pretimeout_listener listener;
-  os_wdt                     handle;
-  bool                       bound;
-} os_waitset_wdt;
-
-static inline void _os_waitset_wdt_on_pretimeout(
-  os_wdt_pretimeout_listener *self,
-  const os_wdt_pretimeout_event *event)
-{
+typedef struct os_waitset_wdt os_waitset_wdt;
+_OS_WAITSET_DEFINE_HANDLE_TYPE(
+  os_waitset_wdt, os_wdt_pretimeout_listener, listener, os_wdt,
+  _os_waitset_wdt_on_pretimeout, const os_wdt_pretimeout_event *event,
   os_waitset_wdt *w = OS_CONTAINER_OF(self, os_waitset_wdt, listener);
   (void)event;
-  (void)os_waitset_signal(&w->entry, (uint32_t)OS_WAITSET_WDT_EV_PRETIMEOUT);
-}
+  (void)os_waitset_signal(&w->entry, (uint32_t)OS_WAITSET_WDT_EV_PRETIMEOUT););
 
 static inline os_result os_waitset_wdt_bind(os_waitset *ws,
                                             os_waitset_wdt *w,
@@ -753,22 +688,14 @@ static inline os_result os_waitset_wdt_unbind(os_waitset_wdt *w)
 }
 #endif
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_DAC)
+#ifdef CONFIG_OS_DAC
 /* 11. DAC (OS_FAMILY_DAC) */
-typedef struct os_waitset_dac
-{
-  os_waitset_entry entry;
-  os_dac_listener  listener;
-  os_dac           handle;
-  bool             bound;
-} os_waitset_dac;
-
-static inline void _os_waitset_dac_on_event(os_dac_listener *self,
-                                            uint32_t events)
-{
+typedef struct os_waitset_dac os_waitset_dac;
+_OS_WAITSET_DEFINE_HANDLE_TYPE(
+  os_waitset_dac, os_dac_listener, listener, os_dac,
+  _os_waitset_dac_on_event, uint32_t events,
   os_waitset_dac *w = OS_CONTAINER_OF(self, os_waitset_dac, listener);
-  (void)os_waitset_signal(&w->entry, events);
-}
+  (void)os_waitset_signal(&w->entry, events););
 
 static inline os_result os_waitset_dac_bind(os_waitset *ws,
                                             os_waitset_dac *w,
@@ -792,22 +719,14 @@ static inline os_result os_waitset_dac_unbind(os_waitset_dac *w)
 }
 #endif
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_DISPLAY)
+#ifdef CONFIG_OS_DISPLAY
 /* 12. Display (OS_FAMILY_DISPLAY) */
-typedef struct os_waitset_display
-{
-  os_waitset_entry    entry;
-  os_display_listener listener;
-  os_display          handle;
-  bool                bound;
-} os_waitset_display;
-
-static inline void _os_waitset_display_on_event(os_display_listener *self,
-                                                uint32_t events)
-{
+typedef struct os_waitset_display os_waitset_display;
+_OS_WAITSET_DEFINE_HANDLE_TYPE(
+  os_waitset_display, os_display_listener, listener, os_display,
+  _os_waitset_display_on_event, uint32_t events,
   os_waitset_display *w = OS_CONTAINER_OF(self, os_waitset_display, listener);
-  (void)os_waitset_signal(&w->entry, events);
-}
+  (void)os_waitset_signal(&w->entry, events););
 
 static inline os_result os_waitset_display_bind(os_waitset *ws,
                                                 os_waitset_display *w,
@@ -831,22 +750,14 @@ static inline os_result os_waitset_display_unbind(os_waitset_display *w)
 }
 #endif
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_ETH)
+#ifdef CONFIG_OS_ETH
 /* 13. Ethernet (OS_FAMILY_ETH) */
-typedef struct os_waitset_eth
-{
-  os_waitset_entry entry;
-  os_eth_listener  listener;
-  os_eth           handle;
-  bool             bound;
-} os_waitset_eth;
-
-static inline void _os_waitset_eth_on_event(os_eth_listener *self,
-                                            uint32_t events)
-{
+typedef struct os_waitset_eth os_waitset_eth;
+_OS_WAITSET_DEFINE_HANDLE_TYPE(
+  os_waitset_eth, os_eth_listener, listener, os_eth,
+  _os_waitset_eth_on_event, uint32_t events,
   os_waitset_eth *w = OS_CONTAINER_OF(self, os_waitset_eth, listener);
-  (void)os_waitset_signal(&w->entry, events);
-}
+  (void)os_waitset_signal(&w->entry, events););
 
 static inline os_result os_waitset_eth_bind(os_waitset *ws,
                                             os_waitset_eth *w,
@@ -869,22 +780,14 @@ static inline os_result os_waitset_eth_unbind(os_waitset_eth *w)
 }
 #endif
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_USB_NET)
+#ifdef CONFIG_OS_USB_NET
 /* 14. USB Network (OS_FAMILY_USB_NET) */
-typedef struct os_waitset_usb_net
-{
-  os_waitset_entry    entry;
-  os_usb_net_listener listener;
-  os_usb_net          handle;
-  bool                bound;
-} os_waitset_usb_net;
-
-static inline void _os_waitset_usb_net_on_event(os_usb_net_listener *self,
-                                                uint32_t events)
-{
+typedef struct os_waitset_usb_net os_waitset_usb_net;
+_OS_WAITSET_DEFINE_HANDLE_TYPE(
+  os_waitset_usb_net, os_usb_net_listener, listener, os_usb_net,
+  _os_waitset_usb_net_on_event, uint32_t events,
   os_waitset_usb_net *w = OS_CONTAINER_OF(self, os_waitset_usb_net, listener);
-  (void)os_waitset_signal(&w->entry, events);
-}
+  (void)os_waitset_signal(&w->entry, events););
 
 static inline os_result os_waitset_usb_net_bind(os_waitset *ws,
                                                 os_waitset_usb_net *w,
@@ -908,22 +811,14 @@ static inline os_result os_waitset_usb_net_unbind(os_waitset_usb_net *w)
 }
 #endif
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_USB_MSC)
+#ifdef CONFIG_OS_USB_MSC
 /* 15. USB MSC (OS_FAMILY_USB_MSC) */
-typedef struct os_waitset_usb_msc
-{
-  os_waitset_entry    entry;
-  os_usb_msc_listener listener;
-  os_usb_msc          handle;
-  bool                bound;
-} os_waitset_usb_msc;
-
-static inline void _os_waitset_usb_msc_on_event(os_usb_msc_listener *self,
-                                                uint32_t events)
-{
+typedef struct os_waitset_usb_msc os_waitset_usb_msc;
+_OS_WAITSET_DEFINE_HANDLE_TYPE(
+  os_waitset_usb_msc, os_usb_msc_listener, listener, os_usb_msc,
+  _os_waitset_usb_msc_on_event, uint32_t events,
   os_waitset_usb_msc *w = OS_CONTAINER_OF(self, os_waitset_usb_msc, listener);
-  (void)os_waitset_signal(&w->entry, events);
-}
+  (void)os_waitset_signal(&w->entry, events););
 
 static inline os_result os_waitset_usb_msc_bind(os_waitset *ws,
                                                 os_waitset_usb_msc *w,
@@ -947,7 +842,7 @@ static inline os_result os_waitset_usb_msc_unbind(os_waitset_usb_msc *w)
 }
 #endif
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_USB_DEV)
+#ifdef CONFIG_OS_USB_DEV
 /* 16. USB Device (OS_FAMILY_USB_DEV) - Non-exclusive multi-watcher adapter */
 typedef struct os_waitset_usb_dev_watch
 {
@@ -1046,22 +941,14 @@ static inline os_result os_waitset_usb_dev_watch_unbind(
 }
 #endif
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_BLOCK)
+#ifdef CONFIG_OS_BLOCK
 /* 17a. Block Session (OS_FAMILY_BLOCK) - Exclusive session listener */
-typedef struct os_waitset_block
-{
-  os_waitset_entry  entry;
-  os_block_listener listener;
-  os_block          handle;
-  bool              bound;
-} os_waitset_block;
-
-static inline void _os_waitset_block_on_event(os_block_listener *self,
-                                              uint32_t events)
-{
+typedef struct os_waitset_block os_waitset_block;
+_OS_WAITSET_DEFINE_HANDLE_TYPE(
+  os_waitset_block, os_block_listener, listener, os_block,
+  _os_waitset_block_on_event, uint32_t events,
   os_waitset_block *w = OS_CONTAINER_OF(self, os_waitset_block, listener);
-  (void)os_waitset_signal(&w->entry, events);
-}
+  (void)os_waitset_signal(&w->entry, events););
 
 static inline os_result os_waitset_block_bind(os_waitset *ws,
                                               os_waitset_block *w,
@@ -1158,15 +1045,22 @@ static inline os_result os_waitset_block_watch_bind_device(
   const struct os_device_desc *dev,
   uint32_t event_mask,
   uint64_t user_key,
-  uint32_t flags)
+  uint32_t flags,
+  os_block_media_state *out_initial)
 {
+  if (out_initial != NULL)
+    {
+      memset(out_initial, 0, sizeof(*out_initial));
+    }
+
   _OS_WAITSET_BIND_WATCH(ws, w, dev, OS_FAMILY_BLOCK, event_mask,
                          OS_BLOCK_EV_ALL, user_key, flags,
                          _os_waitset_block_watch_on_event,
                          OS_WAITSET_TARGET_DEVICE, dev, dev,
                          os_block_watch_media_device(w->target.dev,
                                                      &w->listener,
-                                                     event_mask));
+                                                     event_mask,
+                                                     out_initial));
 }
 
 static inline os_result os_waitset_block_watch_unbind(
@@ -1178,6 +1072,7 @@ static inline os_result os_waitset_block_watch_unbind(
 }
 #endif
 
+#undef _OS_WAITSET_DEFINE_HANDLE_TYPE
 #undef _OS_WAITSET_BIND_HANDLE
 #undef _OS_WAITSET_UNBIND_HANDLE
 #undef _OS_WAITSET_BIND_WATCH

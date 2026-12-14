@@ -18,7 +18,7 @@ public interface IEthPhyNode : IDeviceNode
 {
 }
 
-public sealed class EthFamily : IFamilyPackage
+public sealed class EthFamily : DeviceCountFamilyPackageBase
 {
     public const string DevicesBudgetKey = "devices";
 
@@ -65,15 +65,17 @@ public sealed class EthFamily : IFamilyPackage
 
     private EthFamily() { }
 
-    public FamilyRef Family => Ref;
+    public override FamilyRef Family => Ref;
 
-    public string CFamilyEnumMacro => "OS_FAMILY_ETH";
+    public override string CFamilyEnumMacro => "OS_FAMILY_ETH";
 
-    public string? ResetFunction => "os_eth_family_reset";
+    protected override string DisplayName => "ETH";
 
-    public int TeardownOrder => 26;
+    public override string? ResetFunction => "os_eth_family_reset";
 
-    public string? DescribeDevice(IDeviceNode node)
+    public override int TeardownOrder => 26;
+
+    public override string? DescribeDevice(IDeviceNode node)
     {
         if (node is not IEthMacNode eth)
             return null;
@@ -108,11 +110,20 @@ public sealed class EthFamily : IFamilyPackage
                 "OSCFG_CONFIG_MISSING: ETH DriverSupport maxDevices must be greater than 0.");
         }
 
+        IReadOnlyList<string> resolvedExtras = ["OS_DMA"];
+        if (extraConfigSymbols is { Count: > 0 })
+        {
+            var merged = new List<string>(extraConfigSymbols);
+            if (!merged.Contains("OS_DMA", StringComparer.Ordinal))
+                merged.Add("OS_DMA");
+            resolvedExtras = merged;
+        }
+
         return new DriverSupport(
             driver,
             maxDevices,
             new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = maxDevices },
-            extraConfigSymbols ?? ["OS_DMA"],
+            resolvedExtras,
             new SourceRef(file, member),
             driver.SupportsDma ? [TransportMode.Dma] : null);
     }
@@ -126,133 +137,8 @@ public sealed class EthFamily : IFamilyPackage
             new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = devices },
             new SourceRef(file, member));
 
-    public IReadOnlyDictionary<string, uint> AggregateUsage(IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(devices);
-        uint count = 0u;
-        foreach (var d in devices)
-        {
-            if (IsEthFamily(d.Family))
-                checked { count++; }
-        }
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = count
-        };
-    }
-
-    public IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource = null)
-    {
-        ArgumentNullException.ThrowIfNull(mainDevices);
-        ArgumentNullException.ThrowIfNull(alsoSupport);
-        ArgumentNullException.ThrowIfNull(explicitCapacities);
-        ArgumentNullException.ThrowIfNull(ctx);
-
-        uint minDevices = AggregateUsage(mainDevices)[DevicesBudgetKey];
-        foreach (var sup in alsoSupport)
-        {
-            if (!IsEthFamily(sup.Driver.Family))
-                continue;
-
-            var supSrc = sup.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.AlsoSupport");
-            if (sup.MaxDevices == 0u)
-            {
-                ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                    $"ETH Firmware.AlsoSupport MaxDevices for driver '{sup.Driver.Symbol}' must be greater than 0.");
-            }
-            checked { minDevices += sup.MaxDevices; }
-        }
-
-        uint finalDevices = minDevices;
-        foreach (var cap in explicitCapacities)
-        {
-            if (!IsEthFamily(cap.Family) || cap.Limits is null)
-                continue;
-
-            var src = cap.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-            foreach (var (key, value) in cap.Limits)
-            {
-                if (key == DevicesBudgetKey)
-                {
-                    if (value < minDevices)
-                    {
-                        ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                            $"ETH Firmware.Capacity devices ({value}) cannot be less than main board + AlsoSupport requirement ({minDevices}).");
-                    }
-                    else
-                    {
-                        finalDevices = Math.Max(finalDevices, value);
-                    }
-                }
-                else
-                {
-                    ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                        $"Unknown ETH capacity budget key '{key}'. Expected '{DevicesBudgetKey}'.");
-                }
-            }
-        }
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = finalDevices
-        };
-    }
-
-    public bool CheckSubset(
-        IEnumerable<IDeviceNode> boardDevices,
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        ValidationContext ctx,
-        SourceRef boardSource)
-    {
-        ArgumentNullException.ThrowIfNull(boardDevices);
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(ctx);
-        ArgumentNullException.ThrowIfNull(boardSource);
-
-        uint used = AggregateUsage(boardDevices)[DevicesBudgetKey];
-        uint max = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (used > max)
-        {
-            ctx.Error(boardSource, "OSCFG_CONFIG_MISSING",
-                $"Board uses {used} ETH device(s), exceeding firmware capacity ({max}).");
-            return false;
-        }
-
-        return true;
-    }
-
-    public IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(devices);
-
-        uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (maxDevices == 0u)
-            return [];
-
-        var devType = devices.FirstOrDefault(d => IsEthFamily(d.Family))?.Family.DeviceType ?? Ref.DeviceType;
-        return
-        [
-            new FamilyStoragePool(
-                Symbol: "g_os_eth_devs",
-                ElementType: devType,
-                Count: maxDevices,
-                IsDevicePool: true,
-                FamilyName: Ref.Name,
-                CFamilyEnumMacro: CFamilyEnumMacro)
-        ];
-    }
-
     public static bool IsEthFamily(FamilyRef? f) =>
-        f is not null && string.Equals(f.Name, "eth", StringComparison.OrdinalIgnoreCase);
+        IsFamilyName(f, "eth");
 
     public static bool TryParseUnicastMac(string macText, out byte[] bytes, out string error)
     {

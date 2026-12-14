@@ -19,7 +19,7 @@
 ## 2. 架构概要、公开 API 索引与 ADR
 
 - **[架构概要（ARCHITECTURE-OVERVIEW.md）](ARCHITECTURE-OVERVIEW.md)** — 四大支柱运行机制、树外 `SOC`/`DRIVER`/`BOARD` 模块解耦边界与标准构建命令速查。
-- **[演进与实施清单（ROADMAP.md）](ROADMAP.md)** — 已完成基线、当前 FMC SDRAM 实施计划与后续外设族（GPIO、I2C、PWM、ADC、FDCAN、以太网、OCTOSPI、外部 Flash DTB）路线图。
+- **[演进与实施清单（ROADMAP.md）](ROADMAP.md)** — 完整 26 外设族已完成基线与验收记录、全平台宏观宪法，以及后续电力电子联动、新硬件扩展与 C# NativeAOT 端到端闭环路线图。
 - **[公开 C API 索引（API-INDEX.md）](API-INDEX.md)** — 由 `nuttx/tools/generate_typed_api_index.py` 直接从 `nuttx/include/nuttx/typed/**/*.h` 生成的完整公开头文件、类型、宏与函数清单。
 - **架构决策记录（`adr/`）**：
   - [ADR-001：CSConfig 通用开源底座与 NuttX 宿主插件彻底解耦](adr/ADR-001-csconfig-open-core-separation.md)

@@ -8,7 +8,10 @@ internal sealed class SdmmcMenu : Menu
 
     internal SdmmcMenu()
     {
-        OsSdmmc = this.Config<bool>("OS_SDMMC")
-            .Default(false);
+        if (Symbols.OsBlock.Value)
+        {
+            OsSdmmc = this.Config<bool>("OS_SDMMC")
+                .Default(false);
+        }
     }
 }

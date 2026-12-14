@@ -39,7 +39,7 @@ public interface IDacNode : IDeviceNode
     bool HasDmaStream { get; }
 }
 
-public sealed class DacFamily : IFamilyPackage
+public sealed class DacFamily : DeviceCountFamilyPackageBase
 {
     public const string FamilyKind = "dac";
     public const string DevicesBudgetKey = "devices";
@@ -80,17 +80,19 @@ public sealed class DacFamily : IFamilyPackage
 
     private DacFamily() { }
 
-    public FamilyRef Family => Ref;
+    public override FamilyRef Family => Ref;
 
-    public string CFamilyEnumMacro => "OS_FAMILY_DAC";
+    public override string CFamilyEnumMacro => "OS_FAMILY_DAC";
 
-    public bool IsSessionParked => true;
+    protected override string DisplayName => "DAC";
 
-    public string? ResetFunction => "os_dac_family_reset";
+    public override bool IsSessionParked => true;
 
-    public int TeardownOrder => 48;
+    public override string? ResetFunction => "os_dac_family_reset";
 
-    public string? DescribeDevice(IDeviceNode node)
+    public override int TeardownOrder => 48;
+
+    public override string? DescribeDevice(IDeviceNode node)
     {
         if (node is not IDacNode dac)
             return null;
@@ -178,174 +180,8 @@ public sealed class DacFamily : IFamilyPackage
             new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = devices },
             new SourceRef(file, member));
 
-    public IReadOnlyDictionary<string, uint> AggregateUsage(IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(devices);
-        ulong count64 = AggregateUsage64(devices);
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = (uint)Math.Min(count64, uint.MaxValue)
-        };
-    }
-
-    private static ulong AggregateUsage64(IEnumerable<IDeviceNode> devices)
-    {
-        ulong count = 0UL;
-        foreach (var d in devices)
-        {
-            if (IsDacFamily(d.Family))
-                count = SaturatingAdd(count, 1UL);
-        }
-
-        return count;
-    }
-
-    public IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource = null)
-    {
-        ArgumentNullException.ThrowIfNull(mainDevices);
-        ArgumentNullException.ThrowIfNull(alsoSupport);
-        ArgumentNullException.ThrowIfNull(explicitCapacities);
-        ArgumentNullException.ThrowIfNull(ctx);
-
-        var defaultSrc = defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-        ulong minDevices64 = AggregateUsage64(mainDevices);
-
-        foreach (var sup in alsoSupport)
-        {
-            if (!IsDacFamily(sup.Driver.Family))
-                continue;
-
-            var supSrc = sup.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.AlsoSupport");
-            if (sup.MaxDevices == 0u)
-            {
-                ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                    $"DAC Firmware.AlsoSupport MaxDevices for driver '{sup.Driver.Symbol}' must be greater than 0.");
-            }
-
-            ulong supDevices64 = sup.MaxDevices;
-            if (sup.Budgets is not null)
-            {
-                foreach (var (key, value) in sup.Budgets)
-                {
-                    if (key == DevicesBudgetKey)
-                    {
-                        if (value != sup.MaxDevices)
-                        {
-                            ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                                $"DAC Firmware.AlsoSupport devices budget ({value}) must match MaxDevices ({sup.MaxDevices}).");
-                        }
-                        supDevices64 = Math.Max(supDevices64, value);
-                    }
-                    else
-                    {
-                        ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                            $"Unknown DAC AlsoSupport budget key '{key}'. Expected '{DevicesBudgetKey}'.");
-                    }
-                }
-            }
-
-            minDevices64 = SaturatingAdd(minDevices64, supDevices64);
-        }
-
-        if (minDevices64 > uint.MaxValue)
-        {
-            ctx.Error(defaultSrc, "OSCFG_VALUE_RANGE",
-                $"Total DAC devices requirement ({minDevices64}) exceeds 32-bit firmware capacity limit ({uint.MaxValue}).");
-            minDevices64 = uint.MaxValue;
-        }
-
-        uint minDevices = (uint)minDevices64;
-        uint finalDevices = minDevices;
-
-        foreach (var cap in explicitCapacities)
-        {
-            if (!IsDacFamily(cap.Family) || cap.Limits is null)
-                continue;
-
-            var src = cap.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-            foreach (var (key, value) in cap.Limits)
-            {
-                if (key == DevicesBudgetKey)
-                {
-                    if (value < minDevices)
-                    {
-                        ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                            $"DAC Firmware.Capacity devices ({value}) cannot be less than main board + AlsoSupport requirement ({minDevices}).");
-                    }
-                    else
-                    {
-                        finalDevices = Math.Max(finalDevices, value);
-                    }
-                }
-                else
-                {
-                    ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                        $"Unknown DAC capacity budget key '{key}'. Expected '{DevicesBudgetKey}'.");
-                }
-            }
-        }
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = finalDevices
-        };
-    }
-
-    public bool CheckSubset(
-        IEnumerable<IDeviceNode> boardDevices,
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        ValidationContext ctx,
-        SourceRef boardSource)
-    {
-        ArgumentNullException.ThrowIfNull(boardDevices);
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(ctx);
-        ArgumentNullException.ThrowIfNull(boardSource);
-
-        ulong used = AggregateUsage64(boardDevices);
-        uint max = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (used > max)
-        {
-            ctx.Error(boardSource, "OSCFG_CONFIG_MISSING",
-                $"Board uses {used} DAC device(s), exceeding firmware capacity ({max}).");
-            return false;
-        }
-
-        return true;
-    }
-
-    public IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(devices);
-
-        uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (maxDevices == 0u)
-            return [];
-
-        var devType = devices.FirstOrDefault(d => IsDacFamily(d.Family))?.Family.DeviceType ?? Ref.DeviceType;
-        return
-        [
-            new FamilyStoragePool(
-                Symbol: "g_os_dac_devs",
-                ElementType: devType,
-                Count: maxDevices,
-                IsDevicePool: true,
-                FamilyName: Ref.Name,
-                CFamilyEnumMacro: CFamilyEnumMacro)
-        ];
-    }
-
     public static bool IsDacFamily(FamilyRef? f) =>
-        f is not null && string.Equals(f.Name, FamilyKind, StringComparison.OrdinalIgnoreCase);
+        IsFamilyName(f, FamilyKind);
 
     public static uint PackOutputModes(IReadOnlyList<DacOutputMode>? modes)
     {
@@ -384,9 +220,6 @@ public sealed class DacFamily : IFamilyPackage
 
         return string.Join("+", distinct);
     }
-
-    private static ulong SaturatingAdd(ulong a, ulong b) =>
-        a <= ulong.MaxValue - b ? a + b : ulong.MaxValue;
 }
 
 public abstract record DacNodeBase : DeviceNode, IDacNode, IBindableDeviceNode, IDmaTransportNode
@@ -424,6 +257,9 @@ public abstract record DacNodeBase : DeviceNode, IDacNode, IBindableDeviceNode, 
     public virtual bool HasDmaStream => (Caps & DacCaps.DmaStream) != 0;
 
     public bool UsesDmaTransport => HasDmaStream;
+
+    protected virtual IChip? Chip => null;
+    protected virtual IReadOnlyList<MemoryWindow> MemoryWindows => Chip?.MemoryWindows ?? [];
 
     public virtual IDeviceNode Bind(NodeBindContext ctx) => this with { };
 
@@ -559,6 +395,12 @@ public abstract record DacNodeBase : DeviceNode, IDacNode, IBindableDeviceNode, 
             {
                 ctx.Error(Source, "OSCFG_DMA_DOMAIN",
                     $"DAC '{Name}' DMA streaming requires DmaMasterId within [1..63] (got {DmaMasterId}).");
+            }
+            else
+            {
+                FamilyDmaValidation.ValidateDirectionMaster(
+                    ctx, Source, $"DAC '{Name}'", "TX", Driver, MemoryWindows,
+                    DmaMasterId, alignBytes: 2);
             }
 
             if (StreamChannelMask == 0 && (Caps & DacCaps.DualStream) == 0)

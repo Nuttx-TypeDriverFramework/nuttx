@@ -90,7 +90,41 @@ public sealed record StorageRequest(string Name, uint Bytes, uint Align, string?
         return cur;
     }
 }
-public sealed record SourceRef(string File, string Member);
+public sealed record SourceRef(string File, string Member)
+{
+    public SourceRef Normalize(string? sourceRootDirectory)
+    {
+        string file = string.IsNullOrWhiteSpace(File) ? "board.cs" : File;
+        string member = string.IsNullOrWhiteSpace(Member) ? nameof(BoardDefinition) : Member;
+
+        if (!string.IsNullOrWhiteSpace(sourceRootDirectory) && Path.IsPathRooted(file))
+        {
+            try
+            {
+                string rootFull = Path.GetFullPath(sourceRootDirectory)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string fileFull = Path.GetFullPath(file);
+                var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                if (fileFull.Equals(rootFull, cmp) ||
+                    fileFull.StartsWith(rootFull + Path.DirectorySeparatorChar, cmp) ||
+                    fileFull.StartsWith(rootFull + Path.AltDirectorySeparatorChar, cmp))
+                {
+                    file = Path.GetRelativePath(rootFull, fileFull).Replace('\\', '/');
+                }
+            }
+            catch
+            {
+                // Preserve original path if not a valid filesystem path.
+            }
+        }
+        else if (file.Contains('\\'))
+        {
+            file = file.Replace('\\', '/');
+        }
+
+        return new SourceRef(file, member);
+    }
+}
 
 public enum InitLevel
 {

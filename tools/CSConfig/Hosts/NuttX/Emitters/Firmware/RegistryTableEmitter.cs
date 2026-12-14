@@ -43,6 +43,7 @@ internal static class RegistryTableEmitter
             w.Line($"    .family_fields = {famTbl},");
             w.Line($"    .family_field_count = {famCount},");
             w.Line($"    .flags = {flagsExpr},");
+            w.Line($"    .dev_align = (uint32_t)_Alignof({fam.DeviceType.Name}),");
             w.Line($"    .dev_pool = {devPoolExpr},");
             w.Line($"    .dev_stride = {devStrideExpr},");
             w.Line($"    .dev_capacity = {devCapExpr},");

@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-#define OS_WDT_SYNC_STORAGE_WORDS (sizeof(uintptr_t) == 4u ? 32u : 40u)
+#define OS_WDT_SYNC_STORAGE_WORDS (sizeof(uintptr_t) == 4u ? 20u : 28u)
 
 struct os_wdt_dev
 {
@@ -30,7 +30,6 @@ struct os_wdt_dev
   bool                        running;
   bool                        hw_powered;
   bool                        reconfiguring;
-  bool                        initialized;
   _Alignas(uint64_t) uint64_t sync_storage[OS_WDT_SYNC_STORAGE_WORDS];
 };
 

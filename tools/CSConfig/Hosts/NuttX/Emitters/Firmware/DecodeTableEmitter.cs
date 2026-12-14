@@ -50,13 +50,17 @@ internal static class DecodeTableEmitter
             string tableSym = AllocateUniqueSymbol(preferredSymbol, usedTableSymbols);
             emittedTables[key] = tableSym;
 
+            var indexByName = new Dictionary<string, int>(schema.Fields.Count, StringComparer.Ordinal);
+            for (int i = 0; i < schema.Fields.Count; i++)
+                indexByName[schema.Fields[i].Name] = i;
+
             w.Line($"static const os_dtb_field_desc {tableSym}[] =");
             w.Line("{");
             w.PushIndent();
             for (int i = 0; i < schema.Fields.Count; i++)
             {
                 string suffix = i + 1 < schema.Fields.Count ? "," : string.Empty;
-                EmitFieldEntry(w, schema.CTypeName, schema.Fields[i], childTableByField, suffix);
+                EmitFieldEntry(w, schema.CTypeName, schema.Fields[i], childTableByField, indexByName, suffix);
             }
             w.PopIndent();
             w.Line("};");
@@ -115,6 +119,7 @@ internal static class DecodeTableEmitter
         string parentType,
         FieldSchemaEntry field,
         Dictionary<string, string> childTableByField,
+        Dictionary<string, int> indexByName,
         string suffix)
     {
         string fieldName = field.Name;
@@ -169,7 +174,7 @@ internal static class DecodeTableEmitter
                     w.Line($"                      {nestedType}: OS_DTB_FIELD_STRUCT,");
                     w.Line($"                      const {nestedType} *: OS_DTB_FIELD_PTR_OR_NULL,");
                     w.Line($"                      {nestedType} *: OS_DTB_FIELD_PTR_OR_NULL),");
-                    w.Line($"             NULL, 0u, (uint16_t)sizeof({nestedType}), 0u){suffix}");
+                    w.Line($"             NULL, 0u, (uint16_t)sizeof({nestedType}), 0u, 0u){suffix}");
                 }
                 return;
             }
@@ -177,12 +182,20 @@ internal static class DecodeTableEmitter
             case FieldSchemaKind.Array:
             {
                 string maxCountExpr = string.Create(CultureInfo.InvariantCulture, $"{field.MaxCount}u");
+                uint countIdxPlus1 = 0u;
+                if (field.CountField is not null)
+                {
+                    if (!indexByName.TryGetValue(field.CountField, out int countIdx) || countIdx < 0 || countIdx >= ushort.MaxValue)
+                        throw new InvalidDataException($"OSCFG_CONFIG_MISSING: Array field '{parentType}.{fieldName}' references invalid CountField '{field.CountField}'.");
+                    countIdxPlus1 = checked((uint)(countIdx + 1));
+                }
+                string countIdxExpr = string.Create(CultureInfo.InvariantCulture, $"{countIdxPlus1}u");
                 if (field.ArrayElementStruct is not null)
                 {
                     string elemType = field.ElementCType ?? field.ArrayElementStruct.CTypeName;
                     if (childTableByField.TryGetValue(fieldName, out string? arrSym))
                     {
-                        w.WriteMacroCallWrapped("OS_FIELD_ARRAY", [parentType, fieldName, elemType, arrSym, maxCountExpr], suffix);
+                        w.WriteMacroCallWrapped("OS_FIELD_ARRAY", [parentType, fieldName, elemType, arrSym, maxCountExpr, countIdxExpr], suffix);
                     }
                     else
                     {
@@ -190,13 +203,13 @@ internal static class DecodeTableEmitter
                         w.Line($"             _Generic(((({parentType} *)0)->{fieldName}),");
                         w.Line($"                      const {elemType} *: OS_DTB_FIELD_ARRAY,");
                         w.Line($"                      {elemType} *: OS_DTB_FIELD_ARRAY),");
-                        w.Line($"             NULL, 0u, (uint16_t)sizeof({elemType}), {maxCountExpr}){suffix}");
+                        w.Line($"             NULL, 0u, (uint16_t)sizeof({elemType}), {maxCountExpr}, {countIdxExpr}){suffix}");
                     }
                 }
                 else
                 {
                     (string cElemType, string tag) = MapScalarArrayElement(field.IntKind, field.ArrayElementIsBool);
-                    w.WriteMacroCallWrapped("OS_FIELD_SARRAY", [parentType, fieldName, cElemType, tag, maxCountExpr], suffix);
+                    w.WriteMacroCallWrapped("OS_FIELD_SARRAY", [parentType, fieldName, cElemType, tag, maxCountExpr, countIdxExpr], suffix);
                 }
                 return;
             }
@@ -239,35 +252,36 @@ internal static class DecodeTableEmitter
         w.Line("  OS_NOT_FP_OR_BOOL(x) && sizeof(&*(x)) == sizeof(const uint8_t *) && \\");
         w.Line("  sizeof(x) == sizeof(const uint8_t *))))");
         w.Line();
-        w.Line("#define OS_FIELD_RAW(T, f, k, sub, subc, esz, maxc) \\");
+        w.Line("#define OS_FIELD_RAW(T, f, k, sub, subc, esz, maxc, cidx1) \\");
         w.Line("  { \\");
         w.Line("    .name = #f, .kind = (k), \\");
         w.Line("    .offset = (uint16_t)(offsetof(T, f) + OS_FCHK(offsetof(T, f) <= UINT16_MAX)), \\");
         w.Line("    .size = (uint16_t)(sizeof(((T *)0)->f) + OS_FCHK(sizeof(((T *)0)->f) <= UINT16_MAX)), \\");
         w.Line("    .subfields = (sub), .subfield_count = (subc), \\");
-        w.Line("    .elem_size = (esz), .max_count = (maxc) \\");
+        w.Line("    .elem_size = (esz), .max_count = (maxc), \\");
+        w.Line("    .count_field_idx_plus1 = (uint16_t)(cidx1) \\");
         w.Line("  }");
         w.Line("#define OS_FIELD(T, f, K) \\");
-        w.Line("  OS_FIELD_RAW(T, f, OS_FK_##K(((T *)0)->f), NULL, 0u, 0u, 0u)");
+        w.Line("  OS_FIELD_RAW(T, f, OS_FK_##K(((T *)0)->f), NULL, 0u, 0u, 0u, 0u)");
         w.Line("#define OS_FIELD_BYTES(T, f, maxc) \\");
         w.Line("  OS_FIELD_RAW(T, f, _Generic((((T *)0)->f), os_dtb_bytes: OS_DTB_FIELD_BYTES), \\");
-        w.Line("               NULL, 0u, 0u, (maxc))");
+        w.Line("               NULL, 0u, 0u, (maxc), 0u)");
         w.Line("#define OS_FIELD_STRUCT(T, f, st, tbl) \\");
         w.Line("  OS_FIELD_RAW(T, f, _Generic((((T *)0)->f), \\");
         w.Line("    st: OS_DTB_FIELD_STRUCT, \\");
         w.Line("    const st *: OS_DTB_FIELD_PTR_OR_NULL, \\");
         w.Line("    st *: OS_DTB_FIELD_PTR_OR_NULL), \\");
-        w.Line("    (tbl), (uint16_t)OS_ARRAY_LEN(tbl), (uint16_t)sizeof(st), 0u)");
-        w.Line("#define OS_FIELD_ARRAY(T, f, et, tbl, maxc) \\");
+        w.Line("    (tbl), (uint16_t)OS_ARRAY_LEN(tbl), (uint16_t)sizeof(st), 0u, 0u)");
+        w.Line("#define OS_FIELD_ARRAY(T, f, et, tbl, maxc, cidx1) \\");
         w.Line("  OS_FIELD_RAW(T, f, _Generic((((T *)0)->f), \\");
         w.Line("    const et *: OS_DTB_FIELD_ARRAY, \\");
         w.Line("    et *: OS_DTB_FIELD_ARRAY), \\");
-        w.Line("    (tbl), (uint16_t)OS_ARRAY_LEN(tbl), (uint16_t)sizeof(et), (maxc))");
-        w.Line("#define OS_FIELD_SARRAY(T, f, ct, K, maxc) \\");
+        w.Line("    (tbl), (uint16_t)OS_ARRAY_LEN(tbl), (uint16_t)sizeof(et), (maxc), (cidx1))");
+        w.Line("#define OS_FIELD_SARRAY(T, f, ct, K, maxc, cidx1) \\");
         w.Line("  OS_FIELD_RAW(T, f, _Generic((((T *)0)->f), \\");
         w.Line("    const ct *: OS_DTB_FIELD_ARRAY_##K, \\");
         w.Line("    ct *: OS_DTB_FIELD_ARRAY_##K), \\");
-        w.Line("    NULL, 0u, (uint16_t)sizeof(ct), (maxc))");
+        w.Line("    NULL, 0u, (uint16_t)sizeof(ct), (maxc), (cidx1))");
         w.Line();
     }
 
@@ -318,6 +332,8 @@ internal static class DecodeTableEmitter
             sb.Append(f.ElementCType ?? string.Empty);
             sb.Append(':');
             sb.Append(f.MaxCount);
+            sb.Append(':');
+            sb.Append(f.CountField ?? string.Empty);
             if (f.NestedStruct is not null)
             {
                 sb.Append('[');

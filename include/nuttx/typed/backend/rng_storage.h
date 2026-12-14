@@ -5,9 +5,7 @@
 #  error "<nuttx/typed/backend/rng_storage.h> may only be included by generated firmware code or the kernel rng family runtime."
 #endif
 
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
 #include <nuttx/typed/backend/rng.h>
 #include <stddef.h>

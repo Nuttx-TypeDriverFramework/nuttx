@@ -1,7 +1,7 @@
 # 强类型高级硬件定时器外设族（`OS_FAMILY_TIMER`）与 STM32H7 TIM 后端设计规范
 
 > **文档状态**：**Gate A Design Specification v2（已闭环 Round 1 双独立架构师全部 23 项评审意见：5 P0 / 7 P1 / 7 P2 / 4 P3，待 Gate A Round 2 终审）**  
-> **对齐基线**：[PRODUCT-ARCHITECTURE.md](../PRODUCT-ARCHITECTURE.md)、[v2-requirements.md](../v2-requirements.md)（DEC-1..17）、[nuttx/AGENTS.md](../../../AGENTS.md)、[designs/pwm.md](pwm.md)（共享 `Tim` 宿主与 PWM 边界）、[designs/rtc.md](rtc.md)（等待者零 UAF / 零丢唤醒协议）、[designs/rng.md](rng.md)（硅片与 ST HAL 陷阱审计规范）  
+> **对齐基线**：[PRODUCT-ARCHITECTURE.md](../PRODUCT-ARCHITECTURE.md)、[v2-requirements.md](../v2-requirements.md)（DEC-1..17）、[nuttx/AGENTS.md](../../../../AGENTS.md)、[designs/pwm.md](pwm.md)（共享 `Tim` 宿主与 PWM 边界）、[designs/rtc.md](rtc.md)（等待者零 UAF / 零丢唤醒协议）、[designs/rng.md](rng.md)（硅片与 ST HAL 陷阱审计规范）  
 > **锁定框架标识**：**`OS_FAMILY_TIMER = 26u`**（`nuttx/include/nuttx/typed/types.h`，当前已落仓 `OS_FAMILY_CRC = 23u` 与 `OS_FAMILY_RNG = 24u`，预留 `25u = DAC`，紧接为 `26u = TIMER`）、错误域复用已预留的 **`OS_DOMAIN_TIMER = 7u`**（`types.h:51`）、启动层级 **`OS_INIT_LEVEL_BUS = 30u`**、卸载秩 **`TeardownOrder = 49`**（逆序卸载早于 `pwm = 15 / adc_stream = 25 / gpio = 10`，紧邻 `crc = 50`）、**`IsSessionParked = true`**（零活跃会话时彻底门控关闭外设时钟与 NVIC 中断，零待机功耗）。  
 > **核心原则**：**统一 `OS_FAMILY_TIMER` 静态声明式三模（Counter 周期/单次 · Quadrature Encoder 正交编码器 · Input Capture 输入捕获/PWM Input）· 与既有 `Tim`（Stage 20）+ `OS_FAMILY_PWM` + `ADC_STREAM` 通过共享 `ResourceKey("tim", ...)` 正交共存零改动 · 100% ST 官方 `HAL_TIM_*` 控制面 + `LL_TIM_*` 数据面/ISR（零裸寄存器写）· 3 检查点（`UIF @ 0` / `CC3 @ 1/3` / `CC4 @ 2/3`）有符号模增量 64 位正交编码器（免疫 `0 ↔ 0xFFFF` 抖动）· 零竞态 64 位输入捕获时间戳（`CCR` 先读 + `UIF` 后读 + 统一 ISR 先排 `CCxIF` 后处理 `UIF` 消除拆分 IRQ 优先级倒挂）· 单一叶自旋锁 `session.lock` + 侵入式零 `void*` `os_timer_listener`（双计护栏 + Detach → Drain → Install）· 零 `boot.c` / `dtb_decode.c` / `NuttXFamilyRegistry.cs` / 上游 NuttX 核心改动**。
 
@@ -138,9 +138,6 @@ flowchart TB
              "OS_FAMILY_TIMER (CONFIG_OS_TIMER) cannot coexist with legacy upper-half driver ${_legacy_timer_owner}")
          endif()
        endforeach()
-     endif()
-
-     if(CONFIG_OS_TIMER OR TYPED_HOST_ALL_FAMILIES)
        list(APPEND TYPED_FAMILY_SRCS "${CMAKE_CURRENT_LIST_DIR}/timer.c")
      endif()
      ```

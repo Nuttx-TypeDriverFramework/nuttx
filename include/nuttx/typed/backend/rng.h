@@ -29,7 +29,7 @@ typedef struct os_rng_backend_ops
 {
   /* Optional; thread context serialized under lifecycle_lock (open_count 0->1 / 1->0).
    * Backends with IsSessionParked=true enable peripheral clock & RNG core in
-   * session_open and DeInit + gate off peripheral clock in session_close.
+   * session_open and deinit + gate off peripheral clock in session_close.
    */
   os_result (*session_open)(os_rng_backend *backend);
   void      (*session_close)(os_rng_backend *backend);
@@ -37,17 +37,17 @@ typedef struct os_rng_backend_ops
   /* Required; thread context serialized under hw_lock (PI mutex):
    * Fill buf[0..len-1] (0 < len <= slice_bytes) with hardware entropy bytes.
    * Per-word fault-first & deadline ordering contract:
-   *   1. Check clock fault (CEIS/CECS) FIRST -> diag->clock_errors++ and
+   *   1. Check clock-monitor fault FIRST -> diag->clock_errors++ and
    *      return OS_IO_ERROR + OS_RNG_ERR_CLOCK_ERROR (never masked as OS_BUSY).
-   *   2. Check seed/health fault (SEIS/SECS) SECOND -> diag->seed_errors++:
-   *      - Under OS_DEADLINE_IMMEDIATE (0): MUST NOT perform blocking recovery;
-   *        clear latched SEIS non-blockingly only if current SECS == 0, else
-   *        return OS_IO_ERROR + OS_RNG_ERR_SEED_ERROR immediately.
+   *   2. Check entropy seed/health fault SECOND -> diag->seed_errors++:
+   *      - Under OS_DEADLINE_IMMEDIATE (0): MUST NOT perform blocking recovery
+   *        or clear a latched seed fault indicator (even when the live status
+   *        has cleared); return OS_IO_ERROR + OS_RNG_ERR_SEED_ERROR immediately.
    *      - Under finite/infinite deadline: check finite deadline expiry first,
-   *        then run bounded DeInit+Init recovery (max 3 retries).
-   *   3. Check OS_DEADLINE_IMMEDIATE + DRDY == RESET -> OS_BUSY; or finite
-   *      deadline expired -> OS_TIMEOUT.
-   *   4. On HAL/HW wait timeout: check finite deadline expiry BEFORE advancing
+   *        then run bounded hardware reinitialization recovery (max 3 retries).
+   *   3. If no entropy word is ready: under OS_DEADLINE_IMMEDIATE return
+   *      OS_BUSY; if a finite deadline has expired return OS_TIMEOUT.
+   *   4. On hardware wait timeout: check finite deadline expiry BEFORE advancing
    *      the bounded internal stall watchdog (never infinite spin under
    *      OS_DEADLINE_INFINITE -> OS_IO_ERROR + OS_RNG_ERR_HW_FAULT).
    * Populate *diag (if non-NULL) with transient or fatal seed/clock error counts.
@@ -62,7 +62,7 @@ typedef struct os_rng_backend_ops
 struct os_rng_backend
 {
   const os_rng_backend_ops *ops;
-  os_rng_info               info;  /* Core overwrites slice_bytes; validates caps & word_bytes */
+  os_rng_info               info;  /* Immutable metadata populated before register; core reads caps & word_bytes */
   struct os_rng_dev        *owner; /* Bound by os_rng_register_device() */
 };
 

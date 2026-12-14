@@ -1,8 +1,10 @@
 #ifndef __DRIVERS_TYPED_JPEG_INTERNAL_H
 #define __DRIVERS_TYPED_JPEG_INTERNAL_H
 
-#include <drivers/typed/core/internal.h>
+#include <drivers/typed/platform/platform_internal.h>
+#include <nuttx/compiler.h>
 #include <nuttx/typed/backend/jpeg.h>
+#include <nuttx/typed/backend/surface.h>
 #include <nuttx/typed/jpeg.h>
 #include <nuttx/typed/surface.h>
 #include <stdbool.h>
@@ -10,15 +12,7 @@
 #include <stdint.h>
 
 #define JPEG_COLOR_FMT_MASK \
-  (OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_RGB565) | \
-   OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_RGB888) | \
-   OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_XRGB8888) | \
-   OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_ARGB8888) | \
-   OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_ARGB1555) | \
-   OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_ARGB4444) | \
-   OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_BGR888) | \
-   OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_XBGR8888) | \
-   OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_ABGR8888))
+  (OS_PIXEL_FMT_KNOWN_MASK & ~(uint32_t)OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_A8))
 
 #define JPEG_KNOWN_CAPS_MASK \
   ((uint32_t)OS_JPEG_CAP_DECODE | \
@@ -90,7 +84,7 @@ typedef struct os_jpeg_mcu_decode_ctx
   uint64_t             mcus_decoded;
 } os_jpeg_mcu_decode_ctx;
 
-void os_jpeg_mcu_decode_ctx_init(os_jpeg_mcu_decode_ctx *ctx,
+bool os_jpeg_mcu_decode_ctx_init(os_jpeg_mcu_decode_ctx *ctx,
                                  uint8_t *dst_base,
                                  uint32_t dst_stride,
                                  os_pixel_format dst_format,
@@ -125,7 +119,7 @@ typedef struct os_jpeg_mcu_encode_ctx
   uint64_t             mcus_encoded;
 } os_jpeg_mcu_encode_ctx;
 
-void os_jpeg_mcu_encode_ctx_init(os_jpeg_mcu_encode_ctx *ctx,
+bool os_jpeg_mcu_encode_ctx_init(os_jpeg_mcu_encode_ctx *ctx,
                                  const uint8_t *src_base,
                                  uint32_t src_stride,
                                  os_pixel_format src_format,

@@ -38,8 +38,8 @@ _Static_assert(_Alignof(os_timer_family_config_t) == 8u,
 
 typedef struct os_timer_backend_ops
 {
-  /* Required lifecycle: open enables clock + HAL init + NVIC attach/enable;
-   * close stops hardware + disables/detaches NVIC + HAL DeInit + disables clock.
+  /* Required lifecycle: open enables clock + hardware init + IRQ attach/enable;
+   * close stops hardware + disables/detaches IRQ + hardware deinit + disables clock.
    * Called in THREAD context under ctrl_lock, NO spinlock held.
    */
   os_result (*open)(os_timer_backend *hw);
@@ -94,6 +94,7 @@ void os_timer_hw_notify_overflow(os_timer_backend *hw, uint64_t raw_cnt);
 void os_timer_hw_notify_capture(os_timer_backend *hw,
                                 const os_timer_capture_sample *sample,
                                 bool overcaptured);
+void os_timer_hw_notify_overcapture(os_timer_backend *hw);
 
 #ifdef __cplusplus
 }

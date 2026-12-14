@@ -911,7 +911,7 @@ static int test_validation_caps_tamper_and_isr(void)
     bad_desc.family_config = (uint8_t *)&bad_fcfg;
     bad_be.ops             = &g_mock_ops;
     bad_be.info.width_mask = H7_WIDTH_MASK;
-    TEST_CHECK(os_crc_register_device(&bad_desc, &bad_be).code == OS_INVALID_ARGUMENT);
+    TEST_CHECK(os_crc_register_device(&bad_desc, &bad_be).code == OS_TYPE_MISMATCH);
 
     bad_desc.family = OS_FAMILY_CRC;
     bad_fcfg.flags = 1u; /* non-zero reserved flags */
@@ -1277,10 +1277,10 @@ static int test_wave2a_reregister_and_session_bounds(void)
   host_fault_inject_reset();
   TEST_CHECK(g_mock.backend.owner == NULL);
   TEST_CHECK(alt_hw.backend.owner == &g_dev_storage);
-  TEST_CHECK(alt_hw.backend.info.slice_bytes ==
-             (uint32_t)CONFIG_OS_CRC_SLICE_BYTES);
+  TEST_CHECK(alt_hw.backend.info.slice_bytes == 0u);
   TEST_CHECK(os_crc_open_device(&g_dev_desc, &h_reopen).code == OS_OK);
   TEST_CHECK(os_crc_get_info(h_reopen, &info).code == OS_OK);
+  TEST_CHECK(info.slice_bytes == (uint32_t)CONFIG_OS_CRC_SLICE_BYTES);
   TEST_CHECK(info.clock_hz == UINT32_C(120000000) &&
              info.default_poly == UINT32_C(0x1EDC6F41));
   TEST_CHECK(os_crc_close(h_reopen, OS_DEADLINE_INFINITE).code == OS_OK);
@@ -1319,6 +1319,80 @@ static int test_wave2a_reregister_and_session_bounds(void)
   return 0;
 }
 
+static os_result v3_crc_accum(os_crc_backend *b, const os_crc_config *cfg,
+                              uint32_t init_state, const uint8_t *data,
+                              size_t len, uint32_t *out_state)
+{
+  (void)b;
+  (void)cfg;
+  (void)data;
+  *out_state = init_state ^ (uint32_t)len;
+  return OS_RESULT_OK;
+}
+
+static int test_v3_crc_zero_update_and_swap_stats_reset(void)
+{
+  static const os_crc_backend_ops k_ops = { .accumulate = v3_crc_accum };
+  os_crc_dev rt;
+  os_crc_family_config_t fcfg;
+  os_device_desc desc;
+  os_crc_backend hw1;
+  os_crc_backend hw2;
+  os_crc h = OS_CRC_INVALID;
+  os_crc_config cfg;
+  os_crc_stream stream;
+  os_crc_state st;
+  uint8_t buf[8];
+  uint32_t val = 0u;
+
+  os_crc_family_reset();
+  memset(&rt, 0, sizeof(rt));
+  memset(&fcfg, 0, sizeof(fcfg));
+  memset(&desc, 0, sizeof(desc));
+  memset(&hw1, 0, sizeof(hw1));
+  memset(&hw2, 0, sizeof(hw2));
+  memset(buf, 0x11, sizeof(buf));
+  hw1.ops = &k_ops;
+  hw1.info.width_mask = OS_CRC_WIDTH_BIT(32u);
+  hw1.info.default_poly = UINT32_C(0x04C11DB7);
+  hw1.info.default_init = UINT32_C(0xFFFFFFFF);
+  hw1.info.slice_bytes = 8u;
+  hw1.info.clock_hz = 1000000u;
+  hw2 = hw1;
+  hw2.info.slice_bytes = 0u;
+  desc.name = "v3_crc";
+  desc.family = OS_FAMILY_CRC;
+  desc.state = OS_DEVICE_STATE_READY;
+  desc.runtime = (uint8_t *)&rt;
+  desc.family_config = (uint8_t *)&fcfg;
+
+  TEST_CHECK(os_crc_register_device(&desc, &hw1).code == OS_OK);
+  TEST_CHECK(os_crc_open_device(&desc, &h).code == OS_OK);
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.width_bits = 32u;
+  cfg.poly = UINT32_C(0x04C11DB7);
+  cfg.init = UINT32_C(0xFFFFFFFF);
+  TEST_CHECK(os_crc_stream_init(&stream, &cfg).code == OS_OK);
+  TEST_CHECK(os_crc_stream_update_timed(h, &stream, buf, 8u,
+                                        OS_DEADLINE_MS(100)).code == OS_OK);
+  /* C3-P3-8: trailing 0-byte update on fixed-init stream must succeed */
+  TEST_CHECK(os_crc_stream_update_timed(h, &stream, buf, 0u,
+                                        OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_crc_stream_finish(&stream, &val).code == OS_OK);
+  TEST_CHECK(os_crc_get_state(h, &st).code == OS_OK && st.total_bytes == 8u);
+  TEST_CHECK(os_crc_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  /* C3-P3-8: swapping to distinct backend resets telemetry & preserves info.slice_bytes */
+  TEST_CHECK(os_crc_register_device(&desc, &hw2).code == OS_OK);
+  TEST_CHECK(hw2.info.slice_bytes == 0u);
+  TEST_CHECK(os_crc_open_device(&desc, &h).code == OS_OK);
+  TEST_CHECK(os_crc_get_state(h, &st).code == OS_OK &&
+             st.total_bytes == 0u && st.op_count == 0u && st.slice_count == 0u);
+  TEST_CHECK(os_crc_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_crc_family_reset();
+  return 0;
+}
+
 int main(void)
 {
   TEST_CHECK(test_presets_and_vectors() == 0);
@@ -1329,7 +1403,8 @@ int main(void)
   TEST_CHECK(test_validation_caps_tamper_and_isr() == 0);
   TEST_CHECK(test_wave2a_multisession_reset_spurious_wakeup() == 0);
   TEST_CHECK(test_wave2a_reregister_and_session_bounds() == 0);
+  TEST_CHECK(test_v3_crc_zero_update_and_swap_stats_reset() == 0);
 
-  printf("PASS: test_crc_family (all 8 suites passed)\n");
+  printf("PASS: test_crc_family (all 9 suites passed)\n");
   return 0;
 }

@@ -8,6 +8,7 @@
 #endif
 
 #include <drivers/typed/platform/dma_internal.h>
+#include <drivers/typed/tests/host_dma_hooks.h>
 #include <nuttx/irq.h>
 #include <nuttx/typed/dma.h>
 #include <nuttx/typed/types.h>
@@ -682,13 +683,13 @@ static int test_w6_dma3_wraparound_and_cpu_span_coverage(void)
   TEST_CHECK(!os_dma_priv_backend_can_init(UINTPTR_MAX - 127u, 128u));
 
   /* Overlap check handles wrapping ranges without underflow/false negative */
-  TEST_CHECK(os_dma_priv_ranges_overlap(UINTPTR_MAX - 16u, 64u,
-                                        UINTPTR_MAX - 4u, 4u));
+  TEST_CHECK(os_typed_spans_overlap(UINTPTR_MAX - 16u, 64u,
+                                    UINTPTR_MAX - 4u, 4u));
 
   /* Cached window touching UINTPTR_MAX rejected */
-  TEST_CHECK(!os_dma_priv_validate_window_policy_fields(
+  TEST_CHECK(os_typed_validate_window_policy_fields(
                UINTPTR_MAX - 63u, 64u, OS_MEMORY_ACCESS_RW,
-               OS_CACHE_POLICY_WRITE_BACK, 32u));
+               OS_CACHE_POLICY_WRITE_BACK, 32u, OS_DOMAIN_MEMORY).code != OS_OK);
   memset(&wrap_win, 0, sizeof(wrap_win));
   wrap_win.name = "WRAP_WIN";
   wrap_win.cpu_base = UINTPTR_MAX - 16u;
@@ -756,7 +757,7 @@ static int test_w6_dma3_wraparound_and_cpu_span_coverage(void)
              OS_INVALID_ARGUMENT);
   TEST_CHECK(os_dma_check_cpu_access(UINTPTR_MAX - 4u, 16u,
                                      OS_MEMORY_ACCESS_READ).code ==
-             OS_PERMISSION_DENIED);
+             OS_INVALID_ARGUMENT);
   TEST_CHECK(os_dma_validate_cpu_span_access(UINTPTR_MAX - 4u, 16u,
                                              OS_MEMORY_ACCESS_READ).code ==
              OS_INVALID_ARGUMENT);
@@ -854,7 +855,7 @@ static int test_w6_dma4_stream_bounds_magic_and_counter_overflow(void)
   TEST_CHECK(os_dma_stream_complete_step(&st, UINT32_MAX, true).code ==
              OS_INVALID_ARGUMENT);
   TEST_CHECK(st.offset == 0u);
-  TEST_CHECK(os_dma_priv_mapping_active(&st.active_mapping));
+  TEST_CHECK(os_dma_mapping_is_active(&st.active_mapping));
   TEST_CHECK(os_dma_stream_complete_step(&st, 32u, true).code == OS_OK);
   TEST_CHECK(st.offset == 32u);
   os_dma_stream_close(&st);
@@ -862,7 +863,6 @@ static int test_w6_dma4_stream_bounds_magic_and_counter_overflow(void)
   /* (b) Corrupt non-zero state_magic rejected (both internal and public inline). */
   memset(&dirty, 0, sizeof(dirty));
   dirty.state_magic = UINT32_C(0xDEADBEEF);
-  TEST_CHECK(!os_dma_priv_mapping_active(&dirty));
   TEST_CHECK(!os_dma_mapping_is_active(&dirty));
   TEST_CHECK(os_dma_mapping_get_info(&dirty, &seg).code == OS_NOT_FOUND);
   TEST_CHECK(os_dma_mapping_complete(&dirty, 0u, true).code == OS_NOT_FOUND);
@@ -941,7 +941,7 @@ typedef struct gb_upgrade_step
 
 static uintptr_t       g_gb_win_base;
 static size_t          g_gb_win_size;
-static gb_upgrade_step g_gb_steps[2];
+static gb_upgrade_step g_gb_steps[3];
 static uint32_t        g_gb_hook_calls;
 static uintptr_t       g_gb_last_ptr;
 static size_t          g_gb_last_alloc_bytes;
@@ -1034,7 +1034,7 @@ static void gb_policy_upgrade_hook(uint8_t *ptr, size_t eff_align,
   g_gb_last_ptr = (uintptr_t)ptr;
   g_gb_last_alloc_bytes = aligned_bytes;
 
-  if (idx < 2u && g_gb_steps[idx].active)
+  if (idx < 3u && g_gb_steps[idx].active)
     {
       os_result r = os_dma_update_window_policy(
         g_gb_win_base, g_gb_win_size, OS_MEMORY_ACCESS_RW,
@@ -1301,6 +1301,9 @@ static int test_gb_dma_p2_1_bounce_policy_upgrade_race(void)
       g_gb_steps[1].active = true;
       g_gb_steps[1].policy = OS_CACHE_POLICY_WRITE_BACK;
       g_gb_steps[1].line = 64u;
+      g_gb_steps[2].active = true;
+      g_gb_steps[2].policy = OS_CACHE_POLICY_NONE;
+      g_gb_steps[2].line = 0u;
       host_dma_set_post_alloc_hook(gb_policy_upgrade_hook);
 
       if (i == 0u)
@@ -1316,7 +1319,7 @@ static int test_gb_dma_p2_1_bounce_policy_upgrade_race(void)
 
       TEST_CHECK(rr.code == OS_BUSY);
       TEST_CHECK(!os_dma_mapping_is_active(&m));
-      TEST_CHECK(!g_gb_hook_update_failed && g_gb_hook_calls == 2u);
+      TEST_CHECK(!g_gb_hook_update_failed && g_gb_hook_calls == 3u);
       TEST_CHECK(!g_gb_oob_cache_op && g_gb_inv_calls == 0u);
       TEST_CHECK(gb_check_bytes(c1, 32u, 0x3Cu));
       TEST_CHECK(os_dma_get_heap_info(0u, &hi, NULL, 0u).code == OS_OK &&
@@ -1381,8 +1384,8 @@ static int test_gb_dma_p3_1_cow_exposed_view(void)
   os_memory_topology topo;
   const os_memory_topology *view0;
   const os_memory_topology *view1;
-  const os_memory_topology *tls_a;
-  const os_memory_topology *tls_b;
+  const os_memory_topology *view1_isr;
+  const os_memory_topology *view2;
   uint8_t *p = NULL;
 
   memset(wins, 0, sizeof(wins));
@@ -1432,33 +1435,33 @@ static int test_gb_dma_p3_1_cow_exposed_view(void)
   /* Distinct policy on exposed view in ISR cannot allocate CoW clone. */
   TEST_CHECK(os_dma_update_window_policy(
     (uintptr_t)s_cow_ram[0], sizeof(s_cow_ram[0]),
-    OS_MEMORY_ACCESS_READ, OS_CACHE_POLICY_WRITE_BACK, 32u).code ==
+    OS_MEMORY_ACCESS_RW | OS_MEMORY_ACCESS_EXECUTE,
+    OS_CACHE_POLICY_WRITE_BACK, 32u).code ==
              OS_INVALID_CONTEXT);
   g_host_in_isr = false;
 
   /* Thread-context update clones via CoW without mutating view0! */
   TEST_CHECK(os_dma_update_window_policy(
     (uintptr_t)s_cow_ram[0], sizeof(s_cow_ram[0]),
-    OS_MEMORY_ACCESS_READ, OS_CACHE_POLICY_WRITE_BACK, 32u).code == OS_OK);
+    OS_MEMORY_ACCESS_RW | OS_MEMORY_ACCESS_EXECUTE,
+    OS_CACHE_POLICY_WRITE_BACK, 32u).code == OS_OK);
 
   TEST_CHECK(strcmp(view0->windows[0].name, "COW_WIN_0") == 0);
   TEST_CHECK(view0->windows[0].access == OS_MEMORY_ACCESS_RW);
   TEST_CHECK(view0->windows[0].cache_policy == OS_CACHE_POLICY_NONE);
   TEST_CHECK(view0->windows[0].cache_line_bytes == 0u);
 
-  tls_a = os_dma_get_memory_topology();
-  TEST_CHECK(tls_a != NULL && tls_a != view0);
-  TEST_CHECK(tls_a->windows[0].access == OS_MEMORY_ACCESS_READ);
-  TEST_CHECK(tls_a->windows[0].cache_policy == OS_CACHE_POLICY_WRITE_BACK);
-  TEST_CHECK(tls_a->windows[0].cache_line_bytes == 32u);
-
-  g_host_in_isr = true;
   view1 = os_dma_get_memory_topology();
-  g_host_in_isr = false;
   TEST_CHECK(view1 != NULL && view1 != view0);
-  TEST_CHECK(view1->windows[0].access == OS_MEMORY_ACCESS_READ);
+  TEST_CHECK(view1->windows[0].access ==
+             (OS_MEMORY_ACCESS_RW | OS_MEMORY_ACCESS_EXECUTE));
   TEST_CHECK(view1->windows[0].cache_policy == OS_CACHE_POLICY_WRITE_BACK);
   TEST_CHECK(view1->windows[0].cache_line_bytes == 32u);
+
+  g_host_in_isr = true;
+  view1_isr = os_dma_get_memory_topology();
+  g_host_in_isr = false;
+  TEST_CHECK(view1_isr == view1);
 
   /* Second CoW update leaves BOTH view0 and view1 completely unmodified! */
   TEST_CHECK(os_dma_update_window_policy(
@@ -1468,21 +1471,266 @@ static int test_gb_dma_p3_1_cow_exposed_view(void)
   TEST_CHECK(view0->windows[0].access == OS_MEMORY_ACCESS_RW &&
              view0->windows[0].cache_policy == OS_CACHE_POLICY_NONE &&
              view0->windows[0].cache_line_bytes == 0u);
-  TEST_CHECK(view1->windows[0].access == OS_MEMORY_ACCESS_READ &&
+  TEST_CHECK(view1->windows[0].access ==
+               (OS_MEMORY_ACCESS_RW | OS_MEMORY_ACCESS_EXECUTE) &&
              view1->windows[0].cache_policy == OS_CACHE_POLICY_WRITE_BACK &&
              view1->windows[0].cache_line_bytes == 32u);
 
-  /* Same-thread Host TLS snapshot refreshes in place when re-queried. */
-  tls_b = os_dma_get_memory_topology();
-  TEST_CHECK(tls_b == tls_a);
-  TEST_CHECK(tls_b->windows[0].access == OS_MEMORY_ACCESS_RW &&
-             tls_b->windows[0].cache_policy == OS_CACHE_POLICY_WRITE_THROUGH &&
-             tls_b->windows[0].cache_line_bytes == 64u);
+  /* Subsequent query returns the new permanently immutable CoW view. */
+  view2 = os_dma_get_memory_topology();
+  TEST_CHECK(view2 != NULL && view2 != view0 && view2 != view1);
+  TEST_CHECK(os_dma_get_memory_topology() == view2);
+  TEST_CHECK(view2->windows[0].access == OS_MEMORY_ACCESS_RW &&
+             view2->windows[0].cache_policy == OS_CACHE_POLICY_WRITE_THROUGH &&
+             view2->windows[0].cache_line_bytes == 64u);
 
   /* Active heap inside COW_WIN_0 tracks updated 64B cache line. */
   TEST_CHECK(os_dma_alloc_from_heap("COW_HEAP", 16u, 1u, &p, NULL).code == OS_OK);
   TEST_CHECK(((uintptr_t)p % 64u) == 0u);
   TEST_CHECK(os_dma_free(p).code == OS_OK);
+  return 0;
+}
+
+typedef struct d1_race_cfg
+{
+  bool armed;
+  bool fired;
+  bool update_ok;
+  uintptr_t win_base;
+  size_t win_size;
+  uint8_t new_access;
+  uint8_t new_policy;
+  uint16_t new_line;
+} d1_race_cfg;
+
+static d1_race_cfg g_d1_race;
+
+static void d1_fire_policy_update(void)
+{
+  if (g_d1_race.armed)
+    {
+      os_result r;
+
+      g_d1_race.armed = false;
+      g_d1_race.fired = true;
+      r = os_dma_update_window_policy(g_d1_race.win_base, g_d1_race.win_size,
+                                      g_d1_race.new_access,
+                                      g_d1_race.new_policy,
+                                      g_d1_race.new_line);
+      g_d1_race.update_ok = (r.code == OS_OK);
+    }
+}
+
+static void d1_race_cache_clean(uintptr_t addr, size_t len)
+{
+  (void)addr;
+  (void)len;
+  d1_fire_policy_update();
+}
+
+static void d1_race_cache_invalidate(uintptr_t addr, size_t len)
+{
+  (void)addr;
+  (void)len;
+  d1_fire_policy_update();
+}
+
+static void d1_race_cache_clean_inv(uintptr_t addr, size_t len)
+{
+  (void)addr;
+  (void)len;
+  d1_fire_policy_update();
+}
+
+static void d1_race_post_alloc_hook(uint8_t *ptr, size_t align, size_t bytes)
+{
+  (void)ptr;
+  (void)align;
+  (void)bytes;
+  d1_fire_policy_update();
+}
+
+static const os_cache_ops g_d1_race_cache_ops =
+{
+  .clean            = d1_race_cache_clean,
+  .invalidate       = d1_race_cache_invalidate,
+  .clean_invalidate = d1_race_cache_clean_inv
+};
+
+static int test_d1_dma_map_topo_seq_invalidation(void)
+{
+  static _Alignas(64) uint8_t s_d1_caller[512];
+  static _Alignas(64) uint8_t s_d1_dtcm[256];
+  static _Alignas(64) uint8_t s_d1_heap[2048];
+  os_memory_window wins[3];
+  os_dma_heap_desc hd;
+  os_memory_topology topo;
+  os_dma_mapping m = OS_DMA_MAPPING_NONE;
+  os_dma_heap_info hi;
+  uintptr_t bus = 0u;
+  os_result res;
+
+  memset(wins, 0, sizeof(wins));
+  wins[0].name = "D1_CALLER_WB";
+  wins[0].cpu_base = (uintptr_t)s_d1_caller;
+  wins[0].dma_base = (uintptr_t)s_d1_caller;
+  wins[0].size = sizeof(s_d1_caller);
+  wins[0].master_mask = (UINT64_C(1) << MASTER_DMA1);
+  wins[0].access = OS_MEMORY_ACCESS_RW;
+  wins[0].cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+  wins[0].cache_line_bytes = 32u;
+
+  wins[1].name = "D1_DTCM";
+  wins[1].cpu_base = (uintptr_t)s_d1_dtcm;
+  wins[1].dma_base = (uintptr_t)s_d1_dtcm;
+  wins[1].size = sizeof(s_d1_dtcm);
+  wins[1].master_mask = 0ULL;
+  wins[1].access = OS_MEMORY_ACCESS_RW;
+  wins[1].cache_policy = OS_CACHE_POLICY_NONE;
+  wins[1].cache_line_bytes = 0u;
+
+  wins[2].name = "D1_BOUNCE_HEAP";
+  wins[2].cpu_base = (uintptr_t)s_d1_heap;
+  wins[2].dma_base = (uintptr_t)s_d1_heap;
+  wins[2].size = sizeof(s_d1_heap);
+  wins[2].master_mask = (UINT64_C(1) << MASTER_DMA1);
+  wins[2].access = OS_MEMORY_ACCESS_RW;
+  wins[2].cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+  wins[2].cache_line_bytes = 32u;
+
+  memset(&hd, 0, sizeof(hd));
+  hd.name = "D1_HEAP";
+  hd.cpu_base = (uintptr_t)s_d1_heap;
+  hd.dma_base = (uintptr_t)s_d1_heap;
+  hd.size = sizeof(s_d1_heap);
+  hd.master_mask = (UINT64_C(1) << MASTER_DMA1);
+  hd.preference = (uint8_t)OS_DMA_HEAP_ONCHIP_FAST;
+
+  memset(&topo, 0, sizeof(topo));
+  topo.windows = wins;
+  topo.window_count = 3u;
+  topo.cache_ops = &g_d1_race_cache_ops;
+  topo.heaps = &hd;
+  topo.heap_count = 1u;
+
+  os_dma_reset();
+  TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+
+  /* (1) Direct TX: policy flips WB/32 -> NONE/0 during clean -> OS_BUSY */
+  memset(&g_d1_race, 0, sizeof(g_d1_race));
+  g_d1_race.armed = true;
+  g_d1_race.win_base = (uintptr_t)s_d1_caller;
+  g_d1_race.win_size = sizeof(s_d1_caller);
+  g_d1_race.new_access = OS_MEMORY_ACCESS_RW;
+  g_d1_race.new_policy = OS_CACHE_POLICY_NONE;
+  g_d1_race.new_line = 0u;
+
+  res = os_dma_prepare_tx(MASTER_DMA1, s_d1_caller, 64u, 4u, false, &m);
+  TEST_CHECK(res.code == OS_BUSY);
+  TEST_CHECK(g_d1_race.fired && g_d1_race.update_ok);
+  TEST_CHECK(!os_dma_mapping_is_active(&m));
+
+  /* Restore WB/32 on caller window. */
+  TEST_CHECK(os_dma_update_window_policy(
+    (uintptr_t)s_d1_caller, sizeof(s_d1_caller),
+    OS_MEMORY_ACCESS_RW, OS_CACHE_POLICY_WRITE_BACK, 32u).code == OS_OK);
+
+  /* (2) Direct RX: caller flips RW -> RO during invalidate -> OS_BUSY */
+  memset(&g_d1_race, 0, sizeof(g_d1_race));
+  g_d1_race.armed = true;
+  g_d1_race.win_base = (uintptr_t)s_d1_caller;
+  g_d1_race.win_size = sizeof(s_d1_caller);
+  g_d1_race.new_access = OS_MEMORY_ACCESS_READ;
+  g_d1_race.new_policy = OS_CACHE_POLICY_WRITE_BACK;
+  g_d1_race.new_line = 32u;
+
+  res = os_dma_prepare_rx(MASTER_DMA1, s_d1_caller, 64u, 4u, false, &m);
+  TEST_CHECK(res.code == OS_BUSY);
+  TEST_CHECK(g_d1_race.fired && g_d1_race.update_ok);
+  TEST_CHECK(!os_dma_mapping_is_active(&m));
+
+  /* (3) Bounced RX: caller DTCM flips RW -> RO during bounce alloc ->
+   * OS_PERMISSION_DENIED and bounce buffer freed without leak!
+   */
+  memset(&g_d1_race, 0, sizeof(g_d1_race));
+  g_d1_race.armed = true;
+  g_d1_race.win_base = (uintptr_t)s_d1_dtcm;
+  g_d1_race.win_size = sizeof(s_d1_dtcm);
+  g_d1_race.new_access = OS_MEMORY_ACCESS_READ;
+  g_d1_race.new_policy = OS_CACHE_POLICY_NONE;
+  g_d1_race.new_line = 0u;
+  host_dma_set_post_alloc_hook(d1_race_post_alloc_hook);
+
+  res = os_dma_prepare_rx(MASTER_DMA1, s_d1_dtcm, 32u, 4u, true, &m);
+  host_dma_set_post_alloc_hook(NULL);
+  TEST_CHECK(res.code == OS_PERMISSION_DENIED);
+  TEST_CHECK(g_d1_race.fired && g_d1_race.update_ok);
+  TEST_CHECK(!os_dma_mapping_is_active(&m));
+  TEST_CHECK(os_dma_get_heap_info(0u, &hi, NULL, 0u).code == OS_OK &&
+             hi.alloc_count == 0u);
+
+  /* (4) Bounced TX: bounce heap flips WB/32 -> NONE/0 during clean ->
+   * OS_BUSY and bounce buffer freed without leak!
+   */
+  memset(&g_d1_race, 0, sizeof(g_d1_race));
+  g_d1_race.armed = true;
+  g_d1_race.win_base = (uintptr_t)s_d1_heap;
+  g_d1_race.win_size = sizeof(s_d1_heap);
+  g_d1_race.new_access = OS_MEMORY_ACCESS_RW;
+  g_d1_race.new_policy = OS_CACHE_POLICY_NONE;
+  g_d1_race.new_line = 0u;
+
+  res = os_dma_prepare_tx(MASTER_DMA1, s_d1_dtcm, 32u, 4u, true, &m);
+  TEST_CHECK(res.code == OS_BUSY);
+  TEST_CHECK(g_d1_race.fired && g_d1_race.update_ok);
+  TEST_CHECK(!os_dma_mapping_is_active(&m));
+  TEST_CHECK(os_dma_get_heap_info(0u, &hi, NULL, 0u).code == OS_OK &&
+             hi.alloc_count == 0u);
+
+  /* (5) Bounced fixed-byte TX: bounce heap flips WB/32 -> WT/32 during clean
+   * -> OS_BUSY and bounce buffer freed without leak!
+   */
+  TEST_CHECK(os_dma_update_window_policy(
+    (uintptr_t)s_d1_heap, sizeof(s_d1_heap),
+    OS_MEMORY_ACCESS_RW, OS_CACHE_POLICY_WRITE_BACK, 32u).code == OS_OK);
+  memset(&g_d1_race, 0, sizeof(g_d1_race));
+  g_d1_race.armed = true;
+  g_d1_race.win_base = (uintptr_t)s_d1_heap;
+  g_d1_race.win_size = sizeof(s_d1_heap);
+  g_d1_race.new_access = OS_MEMORY_ACCESS_RW;
+  g_d1_race.new_policy = OS_CACHE_POLICY_WRITE_THROUGH;
+  g_d1_race.new_line = 32u;
+
+  res = os_dma_prepare_fixed_byte(MASTER_DMA1, OS_DMA_DIR_TX, NULL, 0u,
+                                  0x5Au, 4u, &bus, &m);
+  TEST_CHECK(res.code == OS_BUSY);
+  TEST_CHECK(g_d1_race.fired && g_d1_race.update_ok);
+  TEST_CHECK(!os_dma_mapping_is_active(&m));
+  TEST_CHECK(os_dma_get_heap_info(0u, &hi, NULL, 0u).code == OS_OK &&
+             hi.alloc_count == 0u);
+
+  /* (6) [F6] Circular RX prepare: caller window flips WB/32 -> NONE/0 during
+   * clean_invalidate -> OS_BUSY and *out_bus_addr remains 0!
+   */
+  TEST_CHECK(os_dma_update_window_policy(
+    (uintptr_t)s_d1_caller, sizeof(s_d1_caller),
+    OS_MEMORY_ACCESS_RW, OS_CACHE_POLICY_WRITE_BACK, 32u).code == OS_OK);
+  memset(&g_d1_race, 0, sizeof(g_d1_race));
+  g_d1_race.armed = true;
+  g_d1_race.win_base = (uintptr_t)s_d1_caller;
+  g_d1_race.win_size = sizeof(s_d1_caller);
+  g_d1_race.new_access = OS_MEMORY_ACCESS_RW;
+  g_d1_race.new_policy = OS_CACHE_POLICY_NONE;
+  g_d1_race.new_line = 0u;
+
+  bus = (uintptr_t)0xDEADBEEFu;
+  res = os_dma_prepare_circular_rx(MASTER_DMA1, s_d1_caller, 64u, 4u, 0u, &bus);
+  TEST_CHECK(res.code == OS_BUSY);
+  TEST_CHECK(bus == 0u);
+  TEST_CHECK(g_d1_race.fired && g_d1_race.update_ok);
+
+  /* Prove zero leaked active mappings by replacing topology cleanly. */
+  TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
   return 0;
 }
 
@@ -1607,6 +1855,335 @@ static int test_gb_dma_stream_union_and_magic(void)
     {
       TEST_CHECK(g_axi_cpu_cache[5u + i] == (uint8_t)(0x80u + i));
     }
+  return 0;
+}
+
+static uint32_t g_rt10_churn_calls;
+static uintptr_t g_rt10_churn_base;
+static size_t g_rt10_churn_size;
+
+static void rt10_infinite_churn_hook(uint8_t *cpu_addr, size_t eff_align,
+                                     size_t aligned_bytes)
+{
+  uint8_t access;
+
+  (void)cpu_addr;
+  (void)eff_align;
+  (void)aligned_bytes;
+  g_rt10_churn_calls++;
+  access = (g_rt10_churn_calls & 1u) != 0u
+             ? (uint8_t)(OS_MEMORY_ACCESS_RW | OS_MEMORY_ACCESS_EXECUTE)
+             : (uint8_t)OS_MEMORY_ACCESS_RW;
+  (void)os_dma_update_window_policy(g_rt10_churn_base, g_rt10_churn_size,
+                                    access, OS_CACHE_POLICY_WRITE_BACK, 32u);
+}
+
+static int test_rt10_v3_dma_regressions(void)
+{
+  static _Alignas(64) uint8_t heap_buf[2048];
+  static _Alignas(64) uint8_t io_buf[256];
+  os_memory_window wins[2];
+  os_dma_heap_desc hd;
+  os_memory_topology topo;
+  uint8_t *p = NULL;
+  os_dma_mapping map = OS_DMA_MAPPING_NONE;
+  os_dma_stream st;
+  os_dma_mapping_info seg;
+  os_dma_range_info info;
+
+  memset(wins, 0, sizeof(wins));
+  wins[0].name = "RT10_HEAP";
+  wins[0].cpu_base = (uintptr_t)heap_buf;
+  wins[0].dma_base = (uintptr_t)heap_buf + 0x1000u;
+  wins[0].size = sizeof(heap_buf);
+  wins[0].master_mask = (UINT64_C(1) << MASTER_DMA1);
+  wins[0].access = OS_MEMORY_ACCESS_RW;
+  wins[0].cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+  wins[0].cache_line_bytes = 32u;
+
+  wins[1].name = "RT10_IO";
+  wins[1].cpu_base = (uintptr_t)io_buf;
+  wins[1].dma_base = (uintptr_t)io_buf;
+  wins[1].size = sizeof(io_buf);
+  wins[1].master_mask = (UINT64_C(1) << MASTER_DMA1);
+  wins[1].access = OS_MEMORY_ACCESS_RW;
+  wins[1].cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+  wins[1].cache_line_bytes = 32u;
+
+  memset(&hd, 0, sizeof(hd));
+  hd.name = "RT10_H";
+  hd.cpu_base = (uintptr_t)heap_buf;
+  hd.size = sizeof(heap_buf);
+  hd.master_mask = (UINT64_C(1) << MASTER_DMA1);
+
+  memset(&topo, 0, sizeof(topo));
+  topo.windows = wins;
+  topo.window_count = 2u;
+  topo.cache_ops = &g_sim_cache_ops;
+  topo.heaps = &hd;
+  topo.heap_count = 1u;
+
+  os_dma_reset();
+  /* Reject duplicate window names & overlapping CPU windows */
+  wins[1].name = "rt10_heap";
+  TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_CONFIG_CONFLICT);
+  wins[1].name = "RT10_IO";
+  wins[1].cpu_base = (uintptr_t)heap_buf + 64u;
+  TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_CONFIG_CONFLICT);
+  wins[1].cpu_base = (uintptr_t)io_buf;
+  TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+
+  /* Reject off-RW downgrade on window overlapping active non-krn heap */
+  TEST_CHECK(os_dma_update_window_policy(
+    (uintptr_t)heap_buf, sizeof(heap_buf),
+    OS_MEMORY_ACCESS_READ, OS_CACHE_POLICY_WRITE_BACK, 32u).code == OS_BUSY);
+
+  /* Exposed view path also rejects off-RW downgrade */
+  TEST_CHECK(os_dma_get_memory_topology() != NULL);
+  TEST_CHECK(os_dma_update_window_policy(
+    (uintptr_t)heap_buf, sizeof(heap_buf),
+    OS_MEMORY_ACCESS_READ, OS_CACHE_POLICY_WRITE_BACK, 32u).code == OS_BUSY);
+
+  /* os_dma_resolve_range_info honors check_cpu_master_bit */
+  TEST_CHECK(os_dma_resolve_range_info(OS_DMA_MASTER_CPU, (uintptr_t)heap_buf,
+                                       32u, OS_MEMORY_ACCESS_READ, false,
+                                       &info).code == OS_OK);
+  TEST_CHECK(info.dma_addr == (uintptr_t)heap_buf + 0x1000u &&
+             info.cache_line_bytes == 32u &&
+             info.cache_policy == OS_CACHE_POLICY_WRITE_BACK);
+  TEST_CHECK(os_dma_resolve_range_info(OS_DMA_MASTER_CPU, (uintptr_t)heap_buf,
+                                       32u, OS_MEMORY_ACCESS_READ, true,
+                                       &info).code == OS_DMA_UNREACHABLE);
+  TEST_CHECK(os_dma_resolve_range_info(MASTER_DMA1, (uintptr_t)heap_buf,
+                                       32u, OS_MEMORY_ACCESS_READ, false,
+                                       NULL).code == OS_INVALID_ARGUMENT);
+
+  /* Bounce allocation skips redundant zero + WB cache clean */
+  g_clean_calls = 0u;
+  g_clean_invalidate_calls = 0u;
+  TEST_CHECK(os_dma_prepare_rx(MASTER_DMA1, io_buf + 1u, 16u, 1u, true,
+                               &map).code == OS_OK);
+  TEST_CHECK(g_clean_calls == 0u);
+  /* RX mapping_complete refuses silent skip when cache invalidate unavailable */
+  {
+    irqstate_t flags = spin_lock_irqsave(&g_os_dma_lock);
+    const os_cache_ops *saved_ops = g_os_dma_cache_ops;
+    g_os_dma_cache_ops = NULL;
+    spin_unlock_irqrestore(&g_os_dma_lock, flags);
+    TEST_CHECK(os_dma_mapping_complete(&map, 16u, true).code ==
+               OS_CONFIG_CONFLICT);
+    TEST_CHECK((map.flags & OS_DMA_MAP_FLAG_COMPLETED) == 0u);
+    flags = spin_lock_irqsave(&g_os_dma_lock);
+    g_os_dma_cache_ops = saved_ops;
+    spin_unlock_irqrestore(&g_os_dma_lock, flags);
+  }
+  TEST_CHECK(os_dma_mapping_complete(&map, 16u, true).code == OS_OK);
+  TEST_CHECK(os_dma_mapping_release(&map).code == OS_OK);
+
+  /* stream_init_rx gates direct mid span on max_step >= cache_line_bytes */
+  TEST_CHECK(os_dma_stream_init_rx(&st, MASTER_DMA1, io_buf, 64u, 1u, 16u,
+                                   false).code == OS_ALIGNMENT_ERROR);
+  TEST_CHECK(os_dma_stream_init_rx(&st, MASTER_DMA1, io_buf, 64u, 1u, 16u,
+                                   true).code == OS_OK);
+  TEST_CHECK(st.mid_start == 0u && st.mid_end == 0u);
+  os_dma_stream_close(&st);
+
+  /* stream_complete_step short completion inside mid span drops to bounce */
+  TEST_CHECK(os_dma_stream_init_rx(&st, MASTER_DMA1, io_buf + 8u, 120u, 1u, 64u,
+                                   true).code == OS_OK);
+  TEST_CHECK(st.mid_start == 24u && st.mid_end == 120u);
+  /* Short completion still at offset < mid_start keeps mid span intact */
+  TEST_CHECK(os_dma_stream_next(&st, &seg).code == OS_OK && seg.bounced);
+  TEST_CHECK(os_dma_stream_complete_step(&st, 24u, true).code == OS_OK);
+  TEST_CHECK(st.offset == 24u && st.mid_start == 24u && st.mid_end == 120u);
+  /* Short unaligned completion strictly inside (mid_start, mid_end) clears mid */
+  TEST_CHECK(os_dma_stream_next(&st, &seg).code == OS_OK && !seg.bounced);
+  TEST_CHECK(os_dma_stream_complete_step(&st, 10u, true).code == OS_OK);
+  TEST_CHECK(st.mid_start == 0u && st.mid_end == 0u);
+  os_dma_stream_close(&st);
+
+  /* Persistent policy churn exhausts DMA_POLICY_RETRY_MAX and returns OS_BUSY */
+  g_rt10_churn_calls = 0u;
+  g_rt10_churn_base = (uintptr_t)heap_buf;
+  g_rt10_churn_size = sizeof(heap_buf);
+  host_dma_set_post_alloc_hook(rt10_infinite_churn_hook);
+  TEST_CHECK(os_dma_alloc(MASTER_DMA1, OS_DMA_ALLOC_FAST, 32u, 32u,
+                          &p, NULL).code == OS_BUSY);
+  host_dma_set_post_alloc_hook(NULL);
+  TEST_CHECK(g_rt10_churn_calls == 3u && p == NULL);
+
+  /* os_dma_prepare_fixed_byte clears out_bus_addr even on invalid arguments */
+  {
+    uintptr_t bus = (uintptr_t)0xDEADBEEFu;
+    TEST_CHECK(os_dma_prepare_fixed_byte(OS_DMA_MAX_MASTERS, OS_DMA_DIR_TX,
+                                         NULL, 0u, 0u, 1u, &bus, &map).code ==
+               OS_INVALID_ARGUMENT);
+    TEST_CHECK(bus == 0u);
+  }
+
+  /* os_dma_check_cpu_access wraparound harmonized to OS_INVALID_ARGUMENT */
+  TEST_CHECK(os_dma_check_cpu_access(UINTPTR_MAX - 4u, 16u,
+                                     OS_MEMORY_ACCESS_READ).code ==
+             OS_INVALID_ARGUMENT);
+
+  /* Unaligned ring rejected silently by os_dma_invalidate_circular_range */
+  g_invalidate_calls = 0u;
+  os_dma_invalidate_circular_range(io_buf + 4u, 64u, 0u, 32u);
+  TEST_CHECK(g_invalidate_calls == 0u);
+
+  return 0;
+}
+
+static void d1_f01_noop_inv(uintptr_t addr, size_t len)
+{
+  (void)addr;
+  (void)len;
+}
+
+static bool g_d1_f01_drop_ops_once;
+
+static void d1_f01_drop_ops_hook(uint8_t *ptr, size_t align, size_t bytes)
+{
+  irqstate_t flags;
+
+  (void)ptr;
+  (void)align;
+  (void)bytes;
+  if (!g_d1_f01_drop_ops_once)
+    {
+      return;
+    }
+  g_d1_f01_drop_ops_once = false;
+  flags = spin_lock_irqsave(&g_os_dma_lock);
+  g_os_dma_cache_ops = NULL;
+  spin_unlock_irqrestore(&g_os_dma_lock, flags);
+}
+
+static int test_d1_f01_krn_heap_wb_cache_ops_fail_closed(void)
+{
+  static _Alignas(64) uint8_t s_nc_pad[512];
+  static _Alignas(64) uint8_t s_wb_arena[2048];
+  static const os_cache_ops k_inv_only_ops =
+  {
+    .clean            = NULL,
+    .invalidate       = d1_f01_noop_inv,
+    .clean_invalidate = NULL
+  };
+  os_memory_window wins[2];
+  os_dma_heap_desc heap;
+  os_memory_topology topo;
+  os_dma_heap_info hi_before;
+  os_dma_heap_info hi_after;
+  dma_heap_slot *slot;
+  uint8_t *p = NULL;
+  uintptr_t bus = 0u;
+  irqstate_t flags;
+  uint32_t c;
+
+  for (c = 0u; c < 3u; c++)
+    {
+      os_dma_reset();
+      memset(wins, 0, sizeof(wins));
+      wins[0].name = "D1F01_NC";
+      wins[0].cpu_base = (uintptr_t)s_nc_pad;
+      wins[0].dma_base = (uintptr_t)s_nc_pad;
+      wins[0].size = sizeof(s_nc_pad);
+      wins[0].master_mask = (UINT64_C(1) << MASTER_DMA1);
+      wins[0].access = OS_MEMORY_ACCESS_RW;
+      wins[0].cache_policy = OS_CACHE_POLICY_NONE;
+
+      wins[1].name = "D1F01_WB";
+      wins[1].cpu_base = (uintptr_t)s_wb_arena;
+      wins[1].dma_base = (uintptr_t)s_wb_arena;
+      wins[1].size = sizeof(s_wb_arena);
+      wins[1].master_mask = (UINT64_C(1) << MASTER_DMA1);
+      wins[1].access = OS_MEMORY_ACCESS_RW;
+      wins[1].cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+      wins[1].cache_line_bytes = 32u;
+
+      memset(&heap, 0, sizeof(heap));
+      heap.name = "KRN_DYN_WB";
+      heap.cpu_base = 0u;
+      heap.dma_base = 0u;
+      heap.size = 0u;
+      heap.master_mask = (UINT64_C(1) << MASTER_DMA1);
+      heap.preference = 0u;
+      heap.use_krn_heap = true;
+
+      memset(&topo, 0, sizeof(topo));
+      topo.windows = wins;
+      topo.window_count = 2u;
+      topo.heaps = &heap;
+      topo.heap_count = 1u;
+      if (c == 0u)
+        {
+          /* Case 0: WB window + dynamic use_krn_heap with cache_ops == NULL */
+          topo.cache_ops = NULL;
+        }
+      else if (c == 1u)
+        {
+          /* Case 1: WB window + dynamic use_krn_heap missing clean/clean_inv */
+          topo.cache_ops = &k_inv_only_ops;
+        }
+      else
+        {
+          /* Case 2: cache_ops cleared mid-alloc before os_dma_priv_cache_clean */
+          topo.cache_ops = &g_sim_cache_ops;
+        }
+
+      TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+
+      /* Attach host backing arena inside D1F01_WB to mirror KRN_HEAP landing
+       * in a cached WB window on MCU.
+       */
+      flags = spin_lock_irqsave(&g_os_dma_lock);
+      slot = g_os_dma_heaps_head;
+      TEST_CHECK(slot != NULL && slot->use_krn_heap);
+      TEST_CHECK(os_dma_priv_backend_init("KRN_DYN_WB",
+                                          (uintptr_t)s_wb_arena,
+                                          sizeof(s_wb_arena),
+                                          &slot->backend));
+      spin_unlock_irqrestore(&g_os_dma_lock, flags);
+
+      TEST_CHECK(os_dma_get_heap_info(0u, &hi_before, NULL, 0u).code == OS_OK);
+
+      if (c == 2u)
+        {
+          g_d1_f01_drop_ops_once = true;
+          host_dma_set_post_alloc_hook(d1_f01_drop_ops_hook);
+        }
+
+      p = (uint8_t *)(uintptr_t)0x1234u;
+      bus = (uintptr_t)0x5678u;
+      TEST_CHECK(os_dma_alloc(MASTER_DMA1, OS_DMA_ALLOC_FAST, 64u, 32u,
+                              &p, &bus).code == OS_CONFIG_CONFLICT);
+      TEST_CHECK(p == NULL && bus == 0u);
+
+      if (c == 2u)
+        {
+          host_dma_set_post_alloc_hook(NULL);
+          g_d1_f01_drop_ops_once = false;
+        }
+      else
+        {
+          TEST_CHECK(os_dma_alloc_from_heap("KRN_DYN_WB", 64u, 32u,
+                                            &p, &bus).code ==
+                     OS_CONFIG_CONFLICT);
+          TEST_CHECK(p == NULL && bus == 0u);
+        }
+
+      TEST_CHECK(os_dma_get_heap_info(0u, &hi_after, NULL, 0u).code == OS_OK);
+      TEST_CHECK(hi_after.alloc_count == 0u);
+      TEST_CHECK(hi_after.free_bytes == hi_before.free_bytes);
+      TEST_CHECK(hi_after.used_bytes == hi_before.used_bytes);
+
+      flags = spin_lock_irqsave(&g_os_dma_lock);
+      TEST_CHECK(slot->active_ops == 0u);
+      os_dma_priv_backend_destroy(&slot->backend);
+      spin_unlock_irqrestore(&g_os_dma_lock, flags);
+    }
+
+  os_dma_reset();
   return 0;
 }
 
@@ -2370,11 +2947,15 @@ int main(void)
     /* Before hot update: RX into FMC_SDRAM is denied (READ-only) */
     TEST_CHECK(os_dma_prepare_rx(MASTER_DMA1, s_ext_sdram, 64u, 1u, true, &map).code == OS_PERMISSION_DENIED);
 
-    /* Invalid hot update checks (legacy 0x8 bit rejected, unknown base rejected) */
+    /* Invalid hot update checks (legacy 0x8 bit rejected, out-of-range enum rejected, unknown base rejected) */
     TEST_CHECK(os_dma_update_window_policy(
         (uintptr_t)s_ext_sdram, sizeof(s_ext_sdram),
         (uint8_t)(OS_MEMORY_ACCESS_RW | 0x8u),
         OS_CACHE_POLICY_NONE, 0u).code == OS_INVALID_ARGUMENT);
+    TEST_CHECK(os_dma_update_window_policy(
+        (uintptr_t)s_ext_sdram, sizeof(s_ext_sdram),
+        OS_MEMORY_ACCESS_RW,
+        (os_cache_policy)0x100u, 0u).code == OS_INVALID_ARGUMENT);
     TEST_CHECK(os_dma_update_window_policy(
         (uintptr_t)s_ext_sdram + 4u, sizeof(s_ext_sdram),
         OS_MEMORY_ACCESS_RW, OS_CACHE_POLICY_NONE, 0u).code == OS_NOT_FOUND);
@@ -3910,7 +4491,10 @@ int main(void)
   /* Gate B Round-1 regressions ([GB-DMA-P2-1], [GB-DMA-P3-1], union/magic) */
   if (test_gb_dma_p2_1_bounce_policy_upgrade_race() != 0 ||
       test_gb_dma_p3_1_cow_exposed_view() != 0 ||
-      test_gb_dma_stream_union_and_magic() != 0)
+      test_d1_dma_map_topo_seq_invalidation() != 0 ||
+      test_gb_dma_stream_union_and_magic() != 0 ||
+      test_rt10_v3_dma_regressions() != 0 ||
+      test_d1_f01_krn_heap_wb_cache_ops_fail_closed() != 0)
     {
       return 1;
     }

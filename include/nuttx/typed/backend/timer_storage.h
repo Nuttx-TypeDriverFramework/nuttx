@@ -14,8 +14,8 @@
 extern "C" {
 #endif
 
-/* 256 B on 32-bit MCU, 320 B on 64-bit Host ASan (matches wdt_storage.h) */
-#define OS_TIMER_SYNC_STORAGE_WORDS (sizeof(uintptr_t) == 4u ? 32u : 40u)
+/* 160 B on 32-bit MCU, 224 B on 64-bit Host (matches wdt_storage.h) */
+#define OS_TIMER_SYNC_STORAGE_WORDS (sizeof(uintptr_t) == 4u ? 20u : 28u)
 
 struct os_timer_dev
 {
@@ -40,7 +40,6 @@ struct os_timer_dev
   uint32_t                  pending_expire_count;
   os_timer_mode             active_mode;
   bool                      running;
-  bool                      initialized;
   _Alignas(uint64_t) uint64_t sync_storage[OS_TIMER_SYNC_STORAGE_WORDS];
 };
 

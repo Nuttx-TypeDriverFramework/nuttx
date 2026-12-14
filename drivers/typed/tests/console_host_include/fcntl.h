@@ -1,0 +1,8 @@
+#ifndef __CONSOLE_HOST_INCLUDE_FCNTL_H
+#define __CONSOLE_HOST_INCLUDE_FCNTL_H
+
+#ifndef O_NONBLOCK
+#  define O_NONBLOCK 0x0004
+#endif
+
+#endif /* __CONSOLE_HOST_INCLUDE_FCNTL_H */

@@ -1,13 +1,10 @@
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
 #include "sdmmc_internal.h"
 
 #define EMMC_OCR_SECTOR_MODE_ARG   UINT32_C(0x40FF8080)
 #define EMMC_OCR_ACCESS_SHIFT      29u
 #define EMMC_OCR_ACCESS_SECTOR     2u
-#define EMMC_ASSIGNED_RCA          2u
 
 #define EMMC_EXT_CSD_BUS_WIDTH     183u
 #define EMMC_EXT_CSD_HS_TIMING     185u
@@ -35,16 +32,37 @@ static os_result emmc_switch_byte(os_sdmmc_slot *slot, uint8_t index,
   return sdmmc_wait_card_tran(slot, deadline, true);
 }
 
+typedef struct emmc_csd_ctx
+{
+  os_typed_cb_ctx base;
+  uint32_t        spec_vers;
+} emmc_csd_ctx;
+
+static os_result emmc_parse_csd(os_sdmmc_slot *slot, const uint32_t csd[4],
+                                os_block_info *staged_info,
+                                os_typed_cb_ctx *ctx)
+{
+  emmc_csd_ctx *ectx = OS_CONTAINER_OF(ctx, emmc_csd_ctx, base);
+  uint64_t legacy_sectors = 0u;
+
+  ectx->spec_vers = sdmmc_r2_bits(csd, 125u, 122u);
+  sdmmc_record_csd_write_protect(slot, csd);
+  if (sdmmc_parse_csd_v1_sectors(csd, &legacy_sectors).code == OS_OK)
+    {
+      staged_info->sector_count = legacy_sectors;
+    }
+  return OS_RESULT_OK;
+}
+
 os_result sdmmc_init_mmc(os_sdmmc_slot *slot, os_deadline deadline,
-                         bool *out_no_response)
+                         os_block_info *staged_info, bool *out_no_response)
 {
   const os_block_family_config_t *fcfg = sdmmc_slot_fcfg(slot);
   os_sdmmc_bus_config bcfg;
   os_sdmmc_cmd cmd;
   os_deadline ident_dl;
-  uint64_t legacy_sectors = 0u;
+  emmc_csd_ctx csd_ctx;
   uint32_t spec_vers;
-  uint32_t ds_hz;
   bool first_cmd1 = true;
 
   if (out_no_response != NULL)
@@ -54,8 +72,8 @@ os_result sdmmc_init_mmc(os_sdmmc_slot *slot, os_deadline deadline,
 
   /* 1. CMD0 reset + open-drain CMD line for eMMC identification */
   OS_TRY(sdmmc_cmd_go_idle(slot, deadline));
-  OS_TRY(sdmmc_apply_bus(slot, &bcfg, SDMMC_IDENT_HZ, OS_SDMMC_BUS_WIDTH_1B,
-                         OS_SDMMC_TIMING_IDENT, true));
+  OS_TRY(sdmmc_apply_bus(slot, &bcfg, staged_info, SDMMC_IDENT_HZ,
+                         OS_SDMMC_BUS_WIDTH_1B, OS_SDMMC_TIMING_IDENT, true));
 
   /* 2. Loop CMD1 (0x40FF8080 Sector Mode, R3) */
   ident_dl = sdmmc_clamp_deadline_ms(deadline, SDMMC_IDENT_TIMEOUT_MS);
@@ -92,38 +110,15 @@ os_result sdmmc_init_mmc(os_sdmmc_slot *slot, os_deadline deadline,
       sdmmc_sleep_bounded_us(ident_dl, 200u);
     }
 
-  /* 3. CMD2: ALL_SEND_CID (R2) */
-  sdmmc_cmd_init(&cmd, SDMMC_CMD_ALL_SEND_CID, OS_SDMMC_RESP_R2,
-                 OS_SDMMC_CMD_FLAG_NONE, 0u);
-  OS_TRY(sdmmc_exec_cmd(slot, &cmd, deadline));
-  slot->info.manufacturer_id = (uint8_t)sdmmc_r2_bits(cmd.resp, 127u, 120u);
-  sdmmc_extract_ascii_pnm(cmd.resp, 103u, 6u, slot->info.product_name);
-
-  /* 4. CMD3: SET_RELATIVE_ADDR (Host assigns RCA = 2u) + push-pull CMD */
-  slot->rca = EMMC_ASSIGNED_RCA;
-  OS_TRY(sdmmc_exec_cmd_r1(slot, SDMMC_CMD_SEND_RELATIVE_ADDR, OS_SDMMC_RESP_R1,
-                           slot->rca << 16u, false, deadline));
-  OS_TRY(sdmmc_apply_bus(slot, &bcfg, SDMMC_IDENT_HZ, OS_SDMMC_BUS_WIDTH_1B,
-                         OS_SDMMC_TIMING_IDENT, false));
-
-  /* 5. CMD9: SEND_CSD (R2) + CMD7: SELECT_CARD */
-  sdmmc_cmd_init(&cmd, SDMMC_CMD_SEND_CSD, OS_SDMMC_RESP_R2,
-                 OS_SDMMC_CMD_FLAG_NONE, slot->rca << 16u);
-  OS_TRY(sdmmc_exec_cmd(slot, &cmd, deadline));
-  spec_vers = sdmmc_r2_bits(cmd.resp, 125u, 122u);
-  sdmmc_record_csd_write_protect(slot, cmd.resp);
-  if (sdmmc_parse_csd_v1_sectors(cmd.resp, &legacy_sectors).code == OS_OK)
-    {
-      slot->info.sector_count = legacy_sectors;
-    }
-  OS_TRY(sdmmc_cmd_select_card(slot, deadline));
-
-  /* 6. Switch bus to 26 MHz Legacy/DS speed (1-bit, continuous clock) */
-  ds_hz = fcfg->max_hz < SDMMC_EMMC_DS_HZ ? fcfg->max_hz : SDMMC_EMMC_DS_HZ;
-  OS_TRY(sdmmc_apply_bus(slot, &bcfg, ds_hz, OS_SDMMC_BUS_WIDTH_1B,
-                         OS_SDMMC_TIMING_DS, false));
-  slot->info.media_kind = OS_BLOCK_MEDIA_EMMC;
-  slot->info.optimal_io_sectors = 64u;
+  /* 3-6. CMD2 (CID), CMD3 (RCA=2), CMD9 (CSD), CMD7 (select), 26 MHz DS */
+  csd_ctx.base._tag = 0u;
+  csd_ctx.spec_vers = 0u;
+  OS_TRY(sdmmc_finish_card_ident(slot, true, SDMMC_EMMC_DS_HZ, &bcfg,
+                                 staged_info, emmc_parse_csd, &csd_ctx.base,
+                                 deadline));
+  spec_vers = csd_ctx.spec_vers;
+  staged_info->media_kind = OS_BLOCK_MEDIA_EMMC;
+  staged_info->optimal_io_sectors = 64u;
   slot->supports_cmd23 = true;
 
   if (!slot->high_capacity_lba)
@@ -146,7 +141,7 @@ os_result sdmmc_init_mmc(os_sdmmc_slot *slot, os_deadline deadline,
       sec_count = emmc_read_le32(&slot->ctrl_scratch[EMMC_EXT_CSD_SEC_COUNT]);
       if (sec_count > 0u)
         {
-          slot->info.sector_count = (uint64_t)sec_count;
+          staged_info->sector_count = (uint64_t)sec_count;
         }
 
       dev_type = slot->ctrl_scratch[EMMC_EXT_CSD_DEVICE_TYPE];
@@ -155,7 +150,7 @@ os_result sdmmc_init_mmc(os_sdmmc_slot *slot, os_deadline deadline,
          EMMC_SEC_FEAT_GB_CL_EN) != 0u;
       if (slot->emmc_supports_trim)
         {
-          slot->info.flags |= OS_BLOCK_FLAG_SUPPORTS_TRIM;
+          staged_info->flags |= OS_BLOCK_FLAG_SUPPORTS_TRIM;
         }
 
       if (fcfg->max_hz > SDMMC_EMMC_DS_HZ &&
@@ -165,7 +160,7 @@ os_result sdmmc_init_mmc(os_sdmmc_slot *slot, os_deadline deadline,
                              ? fcfg->max_hz : SDMMC_EMMC_HS_HZ;
 
           OS_TRY(emmc_switch_byte(slot, EMMC_EXT_CSD_HS_TIMING, 1u, deadline));
-          OS_TRY(sdmmc_apply_bus(slot, &bcfg, hs_hz, bcfg.width,
+          OS_TRY(sdmmc_apply_bus(slot, &bcfg, staged_info, hs_hz, bcfg.width,
                                  OS_SDMMC_TIMING_HS, false));
         }
 
@@ -178,10 +173,10 @@ os_result sdmmc_init_mmc(os_sdmmc_slot *slot, os_deadline deadline,
           OS_TRY(emmc_switch_byte(slot, EMMC_EXT_CSD_BUS_WIDTH,
                                   w == OS_SDMMC_BUS_WIDTH_8B ? 2u : 1u,
                                   deadline));
-          OS_TRY(sdmmc_apply_bus(slot, &bcfg, bcfg.target_hz, w,
+          OS_TRY(sdmmc_apply_bus(slot, &bcfg, staged_info, bcfg.target_hz, w,
                                  bcfg.timing, false));
         }
     }
 
-  return slot->info.sector_count == 0u ? sdmmc_res(OS_IO_ERROR) : OS_RESULT_OK;
+  return staged_info->sector_count == 0u ? sdmmc_res(OS_IO_ERROR) : OS_RESULT_OK;
 }

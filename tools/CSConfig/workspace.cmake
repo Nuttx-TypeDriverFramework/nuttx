@@ -38,9 +38,11 @@ file(STRINGS "${CMAKE_BINARY_DIR}/catalog/software-inputs.txt" _software_inputs 
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_software_inputs})
 set(CSCONFIG_CONFIGURED_BOARD "${CSCONFIG_BOARD}" CACHE INTERNAL "CSConfig workspace board")
 
-add_custom_target(menuconfig
-  COMMAND "${CSCONFIG_WPF_EXE}" --host nuttx --workspace "${CMAKE_BINARY_DIR}"
-  USES_TERMINAL VERBATIM)
+if(WIN32 AND DEFINED CSCONFIG_WPF_EXE AND NOT "${CSCONFIG_WPF_EXE}" STREQUAL "")
+  add_custom_target(menuconfig
+    COMMAND "${CSCONFIG_WPF_EXE}" --host nuttx --workspace "${CMAKE_BINARY_DIR}"
+    USES_TERMINAL VERBATIM)
+endif()
 add_custom_target(config-header
   COMMAND "${CSCONFIG_CLI_EXE}" --host nuttx export-header --workspace "${CMAKE_BINARY_DIR}"
   USES_TERMINAL VERBATIM)

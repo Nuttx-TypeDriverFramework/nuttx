@@ -28,7 +28,7 @@ public sealed class HardwareFactsModel : IHardwareFacts
     public IReadOnlyList<string> GetRequirementSources(string symbol)
     {
         ArgumentNullException.ThrowIfNull(symbol);
-        return Requirements.TryGetValue(symbol, out var requirement)
+        return Requirements.TryGetValue(symbol, out var requirement) && requirement.Required
             ? requirement.Sources
             : [];
     }

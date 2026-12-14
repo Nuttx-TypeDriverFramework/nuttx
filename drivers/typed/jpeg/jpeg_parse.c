@@ -1,9 +1,23 @@
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
 #include <drivers/typed/jpeg/jpeg_internal.h>
 #include <string.h>
+
+typedef struct jpeg_parse_state
+{
+  size_t  sof_comp_pos;
+  uint8_t sof_comp_count;
+  uint8_t dqt_mask;
+  uint8_t dht_dc_mask;
+  uint8_t dht_ac_mask;
+  uint8_t sof_q_mask;
+  uint8_t sos_dc_mask;
+  uint8_t sos_ac_mask;
+  uint8_t adobe_transform;
+  bool    has_adobe_app14;
+  bool    has_nonbaseline_dht;
+  bool    seen_sof;
+} jpeg_parse_state;
 
 static inline uint16_t read_be16(const uint8_t *p)
 {
@@ -12,6 +26,7 @@ static inline uint16_t read_be16(const uint8_t *p)
 
 static os_result parse_dqt(const uint8_t *seg,
                            uint16_t seg_len,
+                           jpeg_parse_state *st,
                            os_jpeg_parsed_header *out)
 {
   size_t off = 2u;
@@ -38,6 +53,7 @@ static os_result parse_dqt(const uint8_t *seg,
           out->has_16bit_dqt = true;
         }
 
+      st->dqt_mask |= (uint8_t)(1u << tq);
       off += tbl_len;
     }
 
@@ -47,6 +63,7 @@ static os_result parse_dqt(const uint8_t *seg,
 
 static os_result parse_dht(const uint8_t *seg,
                            uint16_t seg_len,
+                           jpeg_parse_state *st,
                            os_jpeg_parsed_header *out)
 {
   size_t off = 2u;
@@ -79,6 +96,20 @@ static os_result parse_dht(const uint8_t *seg,
           return jpeg_err(OS_INVALID_ARGUMENT, OS_JPEG_ERR_BAD_HEADER);
         }
 
+      if (tc == 0u)
+        {
+          st->dht_dc_mask |= (uint8_t)(1u << th);
+        }
+      else
+        {
+          st->dht_ac_mask |= (uint8_t)(1u << th);
+        }
+
+      if (th > 1u)
+        {
+          st->has_nonbaseline_dht = true;
+        }
+
       off += 17u + (size_t)sym_sum;
     }
 
@@ -86,13 +117,50 @@ static os_result parse_dht(const uint8_t *seg,
   return OS_RESULT_OK;
 }
 
+static void handle_app_segment(uint8_t marker,
+                               const uint8_t *seg,
+                               uint16_t seg_len,
+                               jpeg_parse_state *st,
+                               os_jpeg_parsed_header *out)
+{
+  if (marker == 0xE0u)
+    {
+      if (seg_len >= 7u &&
+          seg[2] == (uint8_t)'J' && seg[3] == (uint8_t)'F' &&
+          seg[4] == (uint8_t)'I' && seg[5] == (uint8_t)'F' &&
+          seg[6] == 0u)
+        {
+          out->info.has_jfif = true;
+        }
+    }
+  else if (marker == 0xE1u)
+    {
+      if (seg_len >= 8u &&
+          seg[2] == (uint8_t)'E' && seg[3] == (uint8_t)'x' &&
+          seg[4] == (uint8_t)'i' && seg[5] == (uint8_t)'f' &&
+          seg[6] == 0u && seg[7] == 0u)
+        {
+          out->info.has_exif = true;
+        }
+    }
+  else if (marker == 0xEEu)
+    {
+      if (seg_len >= 14u &&
+          seg[2] == (uint8_t)'A' && seg[3] == (uint8_t)'d' &&
+          seg[4] == (uint8_t)'o' && seg[5] == (uint8_t)'b' &&
+          seg[6] == (uint8_t)'e')
+        {
+          st->has_adobe_app14 = true;
+          st->adobe_transform = seg[13];
+        }
+    }
+}
+
 static os_result parse_sof(uint8_t marker,
                            const uint8_t *seg,
                            uint16_t seg_len,
                            size_t seg_pos,
-                           bool *seen_sof,
-                           size_t *sof_comp_pos,
-                           uint8_t *sof_comp_count,
+                           jpeg_parse_state *st,
                            os_jpeg_parsed_header *out)
 {
   uint8_t prec;
@@ -104,7 +172,7 @@ static os_result parse_sof(uint8_t marker,
   uint32_t i;
   uint32_t j;
 
-  if (*seen_sof || seg_len < 8u)
+  if (st->seen_sof || seg_len < 8u)
     {
       return jpeg_err(OS_INVALID_ARGUMENT, OS_JPEG_ERR_BAD_HEADER);
     }
@@ -148,6 +216,7 @@ static os_result parse_sof(uint8_t marker,
             }
         }
 
+      st->sof_q_mask |= (uint8_t)(1u << tq);
       if (i < 3u)
         {
           hs[i] = hi;
@@ -201,9 +270,9 @@ static os_result parse_sof(uint8_t marker,
       out->info.chroma = OS_JPEG_CHROMA_DEFAULT;
     }
 
-  *sof_comp_pos = seg_pos + 8u;
-  *sof_comp_count = nf;
-  *seen_sof = true;
+  st->sof_comp_pos = seg_pos + 8u;
+  st->sof_comp_count = nf;
+  st->seen_sof = true;
   return OS_RESULT_OK;
 }
 
@@ -212,9 +281,7 @@ static os_result parse_sos(const uint8_t *src,
                            size_t marker_pos,
                            size_t seg_pos,
                            uint16_t seg_len,
-                           bool seen_sof,
-                           size_t sof_comp_pos,
-                           uint8_t sof_comp_count,
+                           jpeg_parse_state *st,
                            os_jpeg_parsed_header *out)
 {
   const uint8_t *seg = &src[seg_pos];
@@ -224,10 +291,11 @@ static os_result parse_sos(const uint8_t *src,
   uint8_t ah_al;
   uint8_t seen_cs[4] = { 0u, 0u, 0u, 0u };
   bool all_tables_baseline = true;
+  bool canonical_order = true;
   uint32_t i;
   uint32_t j;
 
-  if (!seen_sof || seg_len < 8u)
+  if (!st->seen_sof || seg_len < 8u)
     {
       return jpeg_err(OS_INVALID_ARGUMENT, OS_JPEG_ERR_BAD_HEADER);
     }
@@ -243,6 +311,10 @@ static os_result parse_sos(const uint8_t *src,
     {
       return jpeg_err(OS_INVALID_ARGUMENT, OS_JPEG_ERR_TRUNCATED);
     }
+
+  ss = seg[seg_len - 3u];
+  se = seg[seg_len - 2u];
+  ah_al = seg[seg_len - 1u];
 
   for (i = 0u; i < (uint32_t)ns; i++)
     {
@@ -265,9 +337,9 @@ static os_result parse_sos(const uint8_t *src,
             }
         }
 
-      for (j = 0u; j < (uint32_t)sof_comp_count; j++)
+      for (j = 0u; j < (uint32_t)st->sof_comp_count; j++)
         {
-          if (src[sof_comp_pos + 3u * j] == cs)
+          if (src[st->sof_comp_pos + 3u * j] == cs)
             {
               found = true;
               break;
@@ -279,23 +351,84 @@ static os_result parse_sos(const uint8_t *src,
           return jpeg_err(OS_INVALID_ARGUMENT, OS_JPEG_ERR_BAD_HEADER);
         }
 
+      if (i >= (uint32_t)st->sof_comp_count ||
+          src[st->sof_comp_pos + 3u * i] != cs)
+        {
+          canonical_order = false;
+        }
+
       seen_cs[i] = cs;
+      if (ss == 0u)
+        {
+          st->sos_dc_mask |= (uint8_t)(1u << td);
+        }
+      if (se > 0u)
+        {
+          st->sos_ac_mask |= (uint8_t)(1u << ta);
+        }
       if (td > 1u || ta > 1u)
         {
           all_tables_baseline = false;
         }
     }
 
-  ss = seg[seg_len - 3u];
-  se = seg[seg_len - 2u];
-  ah_al = seg[seg_len - 1u];
-
   out->sos_offset = marker_pos;
   out->single_scan_baseline_ok =
     (ns == out->info.components) &&
+    canonical_order &&
     (ss == 0u) && (se == 63u) && (ah_al == 0u) &&
     all_tables_baseline;
   return OS_RESULT_OK;
+}
+
+static void finalize_parse_result(const os_jpeg_info *dev_info,
+                                  const jpeg_parse_state *st,
+                                  os_jpeg_parsed_header *out)
+{
+  uint32_t caps = dev_info->caps;
+  uint8_t nf = out->info.components;
+  bool q_tables_ok;
+  bool h_tables_ok;
+  bool sof_and_scan_ok;
+
+  if (st->has_adobe_app14)
+    {
+      if ((nf == 3u && st->adobe_transform != 1u) ||
+          (nf == 4u && st->adobe_transform != 2u) ||
+          (nf == 1u && st->adobe_transform != 0u) ||
+          (nf != 1u && nf != 3u && nf != 4u))
+        {
+          out->adobe_rgb_or_cmyk = true;
+        }
+    }
+
+  q_tables_ok = out->info.has_dqt &&
+                ((st->sof_q_mask & (uint8_t)~st->dqt_mask) == 0u);
+  h_tables_ok = out->info.has_dht
+                  ? (((st->sos_dc_mask & (uint8_t)~st->dht_dc_mask) == 0u) &&
+                     ((st->sos_ac_mask & (uint8_t)~st->dht_ac_mask) == 0u))
+                  : ((caps & OS_JPEG_CAP_MJPEG_AUTO_DHT) != 0u);
+
+  sof_and_scan_ok =
+    ((out->info.sof_marker == 0xC0u && out->single_scan_baseline_ok &&
+      !st->has_nonbaseline_dht) ||
+     (out->info.sof_marker == 0xC2u &&
+      ((caps & OS_JPEG_CAP_PROGRESSIVE_DEC) != 0u)));
+
+  out->info.hw_decodable =
+    ((caps & OS_JPEG_CAP_DECODE) != 0u) &&
+    sof_and_scan_ok &&
+    (out->info.precision_bits == 8u) &&
+    q_tables_ok &&
+    !out->has_16bit_dqt &&
+    h_tables_ok &&
+    !out->adobe_rgb_or_cmyk &&
+    !out->rgb_component_ids &&
+    os_jpeg_chroma_supported_by_caps(out->info.chroma, caps) &&
+    (out->info.width <= dev_info->max_width) &&
+    (out->info.height <= dev_info->max_height) &&
+    ((out->info.restart_interval == 0u) ||
+     ((caps & OS_JPEG_CAP_RESTART_MARKERS) != 0u));
 }
 
 bool os_jpeg_chroma_supported_by_caps(os_jpeg_chroma chroma, uint32_t caps)
@@ -323,13 +456,9 @@ os_result os_jpeg_parse_header(const uint8_t *src,
                                const os_jpeg_info *dev_info,
                                os_jpeg_parsed_header *out)
 {
+  jpeg_parse_state st;
   size_t pos = 2u;
-  size_t sof_comp_pos = 0u;
-  uint8_t sof_comp_count = 0u;
-  bool seen_sof = false;
   bool seen_sos = false;
-  uint32_t caps;
-  bool sof_and_scan_ok;
 
   if (out != NULL)
     {
@@ -346,9 +475,9 @@ os_result os_jpeg_parse_header(const uint8_t *src,
       return jpeg_err(OS_INVALID_ARGUMENT, OS_JPEG_ERR_BAD_HEADER);
     }
 
+  memset(&st, 0, sizeof(st));
   while (pos < src_len)
     {
-      size_t marker_pos = pos;
       uint8_t marker;
       uint16_t seg_len;
       const uint8_t *seg;
@@ -371,16 +500,17 @@ os_result os_jpeg_parse_header(const uint8_t *src,
 
       marker = src[pos++];
 
-      /* 0xFF 0x00 is only valid inside entropy-coded data; duplicate SOI or
-       * premature EOI before SOS is malformed.
+      /* 0xFF 0x00 and RST0..RST7 are only valid inside entropy-coded data;
+       * duplicate SOI or premature EOI before SOS is malformed.
        */
-      if (marker == 0x00u || marker == 0xD8u || marker == 0xD9u)
+      if (marker == 0x00u || marker == 0xD8u || marker == 0xD9u ||
+          (marker >= 0xD0u && marker <= 0xD7u))
         {
           return jpeg_err(OS_INVALID_ARGUMENT, OS_JPEG_ERR_BAD_HEADER);
         }
 
-      /* Standalone 2-byte markers without length field (TEM, RST0..RST7). */
-      if (marker == 0x01u || (marker >= 0xD0u && marker <= 0xD7u))
+      /* Standalone TEM marker without length field. */
+      if (marker == 0x01u)
         {
           continue;
         }
@@ -402,39 +532,13 @@ os_result os_jpeg_parse_header(const uint8_t *src,
           return jpeg_err(OS_INVALID_ARGUMENT, OS_JPEG_ERR_TRUNCATED);
         }
 
-      if (marker == 0xE0u)
+      if (marker == 0xE0u || marker == 0xE1u || marker == 0xEEu)
         {
-          if (seg_len >= 7u &&
-              seg[2] == (uint8_t)'J' && seg[3] == (uint8_t)'F' &&
-              seg[4] == (uint8_t)'I' && seg[5] == (uint8_t)'F' &&
-              seg[6] == 0u)
-            {
-              out->info.has_jfif = true;
-            }
-        }
-      else if (marker == 0xE1u)
-        {
-          if (seg_len >= 8u &&
-              seg[2] == (uint8_t)'E' && seg[3] == (uint8_t)'x' &&
-              seg[4] == (uint8_t)'i' && seg[5] == (uint8_t)'f' &&
-              seg[6] == 0u && seg[7] == 0u)
-            {
-              out->info.has_exif = true;
-            }
-        }
-      else if (marker == 0xEEu)
-        {
-          if (seg_len >= 14u &&
-              seg[2] == (uint8_t)'A' && seg[3] == (uint8_t)'d' &&
-              seg[4] == (uint8_t)'o' && seg[5] == (uint8_t)'b' &&
-              seg[6] == (uint8_t)'e' && seg[13] == 0u)
-            {
-              out->adobe_rgb_or_cmyk = true;
-            }
+          handle_app_segment(marker, seg, seg_len, &st, out);
         }
       else if (marker == 0xDBu)
         {
-          res = parse_dqt(seg, seg_len, out);
+          res = parse_dqt(seg, seg_len, &st, out);
           if (res.code != OS_OK)
             {
               return res;
@@ -442,7 +546,7 @@ os_result os_jpeg_parse_header(const uint8_t *src,
         }
       else if (marker == 0xC4u)
         {
-          res = parse_dht(seg, seg_len, out);
+          res = parse_dht(seg, seg_len, &st, out);
           if (res.code != OS_OK)
             {
               return res;
@@ -459,8 +563,7 @@ os_result os_jpeg_parse_header(const uint8_t *src,
       else if (marker >= 0xC0u && marker <= 0xCFu &&
                marker != 0xC4u && marker != 0xC8u && marker != 0xCCu)
         {
-          res = parse_sof(marker, seg, seg_len, pos, &seen_sof,
-                          &sof_comp_pos, &sof_comp_count, out);
+          res = parse_sof(marker, seg, seg_len, pos, &st, out);
           if (res.code != OS_OK)
             {
               return res;
@@ -468,8 +571,7 @@ os_result os_jpeg_parse_header(const uint8_t *src,
         }
       else if (marker == 0xDAu)
         {
-          res = parse_sos(src, src_len, marker_pos, pos, seg_len,
-                          seen_sof, sof_comp_pos, sof_comp_count, out);
+          res = parse_sos(src, src_len, pos - 2u, pos, seg_len, &st, out);
           if (res.code != OS_OK)
             {
               return res;
@@ -486,25 +588,6 @@ os_result os_jpeg_parse_header(const uint8_t *src,
       return jpeg_err(OS_INVALID_ARGUMENT, OS_JPEG_ERR_TRUNCATED);
     }
 
-  caps = dev_info->caps;
-  sof_and_scan_ok =
-    ((out->info.sof_marker == 0xC0u && out->single_scan_baseline_ok) ||
-     (out->info.progressive && ((caps & OS_JPEG_CAP_PROGRESSIVE_DEC) != 0u)));
-
-  out->info.hw_decodable =
-    ((caps & OS_JPEG_CAP_DECODE) != 0u) &&
-    sof_and_scan_ok &&
-    (out->info.precision_bits == 8u) &&
-    out->info.has_dqt &&
-    !out->has_16bit_dqt &&
-    (out->info.has_dht || ((caps & OS_JPEG_CAP_MJPEG_AUTO_DHT) != 0u)) &&
-    !out->adobe_rgb_or_cmyk &&
-    !out->rgb_component_ids &&
-    os_jpeg_chroma_supported_by_caps(out->info.chroma, caps) &&
-    (out->info.width <= dev_info->max_width) &&
-    (out->info.height <= dev_info->max_height) &&
-    ((out->info.restart_interval == 0u) ||
-     ((caps & OS_JPEG_CAP_RESTART_MARKERS) != 0u));
-
+  finalize_parse_result(dev_info, &st, out);
   return OS_RESULT_OK;
 }

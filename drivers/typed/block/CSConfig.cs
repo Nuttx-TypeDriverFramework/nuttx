@@ -5,6 +5,8 @@ namespace Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Block;
 internal sealed class BlockMenu : Menu
 {
     public Config<bool> OsBlock { get; private set; } = null!;
+    public Config<int> OsBlockOpenTimeoutMs { get; private set; } = null!;
+    public Config<int> OsBlockVfsIoTimeoutMs { get; private set; } = null!;
     public Config<bool> OsBlockAutomount { get; private set; } = null!;
     public Config<int> OsBlockAutomountStacksize { get; private set; } = null!;
     public Config<int> OsBlockAutomountPriority { get; private set; } = null!;
@@ -15,6 +17,21 @@ internal sealed class BlockMenu : Menu
     {
         OsBlock = this.Config<bool>("OS_BLOCK")
             .Default(false);
+
+        if (OsBlock.Value)
+        {
+            OsBlockOpenTimeoutMs = this.Config<int>("OS_BLOCK_OPEN_TIMEOUT_MS")
+                .Prompt("Block session open timeout (ms)")
+                .Default(2000)
+                .Range(static () => RuleValue.From("1"), static () => RuleValue.From("60000"))
+                .Help("Timeout in milliseconds when opening a block backend session or performing a transient VFS geometry probe.");
+
+            OsBlockVfsIoTimeoutMs = this.Config<int>("OS_BLOCK_VFS_IO_TIMEOUT_MS")
+                .Prompt("Block VFS I/O and live probe timeout (ms)")
+                .Default(5000)
+                .Range(static () => RuleValue.From("1"), static () => RuleValue.From("60000"))
+                .Help("Timeout in milliseconds for VFS block I/O requests and live media geometry probes once the block I/O gate is acquired.");
+        }
 
         if (OsBlock.Value && !Symbols.DisableMountpoint.Value)
         {

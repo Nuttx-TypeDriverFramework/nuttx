@@ -45,7 +45,6 @@ FORBIDDEN_ACTIVE_V1_SYMBOLS = {
     "stm32h7_stage0_dtb_blob",
 }
 
-SYMBOL_TOKEN_RE = re.compile(r"^`([^`\n]+)`$")
 IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
 
 
@@ -84,6 +83,37 @@ def build_code_index() -> set[str]:
     return symbols
 
 
+def harvest_config_os_symbols() -> set[str]:
+    defined: set[str] = set()
+    csconfig_re = re.compile(r'Config(?:<[^>]+>)?\s*\(\s*"(OS_[A-Z0-9_]+)"')
+    kconfig_re = re.compile(r"^\s*config\s+(OS_[A-Z0-9_]+)", re.MULTILINE)
+
+    for base in (REPO_ROOT / "nuttx" / "drivers" / "typed", REPO_ROOT / "modules"):
+        if not base.exists():
+            continue
+        for p in base.rglob("*"):
+            if not p.is_file():
+                continue
+            if any(part in ("bin", "obj", "__pycache__") for part in p.parts):
+                continue
+            if p.name == "CSConfig.cs":
+                text = p.read_text(encoding="utf-8", errors="ignore")
+                for m in csconfig_re.finditer(text):
+                    defined.add("CONFIG_" + m.group(1))
+            elif p.name == "Kconfig":
+                text = p.read_text(encoding="utf-8", errors="ignore")
+                for m in kconfig_re.finditer(text):
+                    defined.add("CONFIG_" + m.group(1))
+
+    hw_profile = REPO_ROOT / "nuttx" / "tools" / "CSConfig" / "Hosts" / "NuttX" / "HardwareProfile.cs"
+    if hw_profile.is_file():
+        hp_text = hw_profile.read_text(encoding="utf-8", errors="ignore")
+        for m in re.finditer(r'new\s*(?:NuttXConfigSymbol)?\s*\(\s*"(OS_[A-Z0-9_]+)"', hp_text):
+            defined.add("CONFIG_" + m.group(1))
+
+    return defined
+
+
 def should_check_symbol(token: str) -> str | None:
     s = token.strip()
     if not s or " " in s and not s.startswith("struct "):
@@ -112,7 +142,7 @@ def should_check_symbol(token: str) -> str | None:
             return parts[-1]
 
     # C / C# identifier prefixes we own
-    if re.fullmatch(r"(?:os_[a-z0-9_]+|OS_[A-Z0-9_]+|stm32h7_[a-z0-9_]+|STM32H7_[A-Z0-9_]+|w25qxx_[a-z0-9_]+|W25QXX(?:_[A-Z0-9_]+)?|(?:Ics|Stm32H7|W25qxx|Uart|Spi|Mtd|Block|Sdmmc|NuttXFamily|Board|DerivedBoard|Firmware|PlatformDtb|Fdt|CValue)[A-Za-z0-9_]*)", s):
+    if re.fullmatch(r"(?:CONFIG_OS_[A-Z0-9_]+|os_[a-z0-9_]+|OS_[A-Z0-9_]+|stm32h7_[a-z0-9_]+|STM32H7_[A-Z0-9_]+|w25qxx_[a-z0-9_]+|W25QXX(?:_[A-Z0-9_]+)?|(?:Ics|Stm32H7|W25qxx|Uart|Spi|Mtd|Block|Sdmmc|NuttXFamily|Board|DerivedBoard|Firmware|PlatformDtb|Fdt|CValue)[A-Za-z0-9_]*)", s):
         return s
 
     return None
@@ -157,11 +187,14 @@ def verify_header_include(inc: str, module_include_roots: list[pathlib.Path]) ->
 
 def main() -> int:
     code_symbols = build_code_index()
+    config_os_symbols = harvest_config_os_symbols()
+    code_symbols.update(config_os_symbols)
     module_include_roots = discover_module_include_roots()
     docs = [
         DOC_ROOT / "ARCHITECTURE-OVERVIEW.md",
         DOC_ROOT / "API-INDEX.md",
         DOC_ROOT / "README.md",
+        DOC_ROOT / "ROADMAP.md",
         *sorted((DOC_ROOT / "adr").glob("*.md")),
     ]
 
@@ -187,6 +220,9 @@ def main() -> int:
             if target.startswith("<") and target.endswith(">"):
                 if not verify_header_include(target, module_include_roots):
                     missing.append(f"{doc.relative_to(REPO_ROOT).as_posix()}: missing header `{target}`")
+            elif target.startswith("CONFIG_OS_"):
+                if target not in config_os_symbols:
+                    missing.append(f"{doc.relative_to(REPO_ROOT).as_posix()}: undefined CSConfig/Kconfig macro `{raw}`")
             elif target not in code_symbols:
                 missing.append(f"{doc.relative_to(REPO_ROOT).as_posix()}: unknown code symbol `{raw}` (resolved `{target}`)")
 

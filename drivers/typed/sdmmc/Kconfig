@@ -1,3 +1,4 @@
 config OS_SDMMC
 	bool
 	default n
+	depends on OS_BLOCK

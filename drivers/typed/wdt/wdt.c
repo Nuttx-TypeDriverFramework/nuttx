@@ -1,9 +1,7 @@
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
-#include <drivers/typed/core/internal.h>
+#include <drivers/typed/platform/platform_internal.h>
 
 #include <nuttx/typed/backend/wdt.h>
 #include <nuttx/typed/backend/wdt_storage.h>
@@ -16,8 +14,13 @@ typedef struct wdt_sync_state
   os_typed_dev_sync      sync;
   os_typed_pi_lock       lifecycle_lock;
   os_typed_listener_slot listener_slot;
-  bool                   lock_ready;
 } wdt_sync_state;
+
+typedef struct wdt_reg_ctx
+{
+  os_typed_cb_ctx base;
+  os_wdt_backend *backend;
+} wdt_reg_ctx;
 
 _Static_assert(sizeof(wdt_sync_state) <=
                sizeof(((struct os_wdt_dev *)0)->sync_storage),
@@ -100,6 +103,11 @@ static void wdt_power_down_if_idle(os_wdt_dev *wdev)
     }
 }
 
+static os_typed_pi_lock *wdt_get_ctrl_lock(os_typed_dev_sync *sync)
+{
+  return &OS_CONTAINER_OF(sync, wdt_sync_state, sync)->lifecycle_lock;
+}
+
 static os_result wdt_enter_ctrl_op(os_wdt wdt,
                                    os_wdt_dev **out_wdev,
                                    irqstate_t *out_flags)
@@ -108,29 +116,20 @@ static os_result wdt_enter_ctrl_op(os_wdt wdt,
   os_wdt_dev *wdev;
   wdt_sync_state *priv;
   irqstate_t flags;
-  os_result res;
 
   if (os_typed_in_bad_thread_context())
     {
       return wdt_res(OS_INVALID_CONTEXT);
     }
 
-  OS_TRY(os_typed_reg_acquire_op(&g_wdt_reg, wdt.v, OS_DOMAIN_WDT,
-                                 false, false, NULL, &sync));
+  OS_TRY(os_typed_reg_enter_ctrl_op(&g_wdt_reg, wdt.v, OS_DOMAIN_WDT,
+                                    wdt_get_ctrl_lock, OS_DEADLINE_INFINITE,
+                                    NULL, &sync));
   wdev = wdt_from_sync(sync);
   priv = dev_priv(wdev);
 
-  res = os_typed_pi_lock_acquire(&priv->lifecycle_lock,
-                                 OS_DEADLINE_INFINITE,
-                                 OS_DOMAIN_WDT);
-  if (res.code != OS_OK)
-    {
-      os_typed_session_release_op(&sync->session);
-      return res;
-    }
-
   flags = spin_lock_irqsave(&sync->session.lock);
-  if (!os_typed_session_is_active_locked(&sync->session))
+  if (!os_typed_session_accepts_user_io_locked(&sync->session))
     {
       spin_unlock_irqrestore(&sync->session.lock, flags);
       os_typed_pi_lock_release(&priv->lifecycle_lock);
@@ -145,8 +144,8 @@ static os_result wdt_enter_ctrl_op(os_wdt wdt,
 
 typedef struct wdt_listener_ctx
 {
-  os_typed_listener_update_ctx base;
-  os_wdt_pretimeout_listener  *listener;
+  os_typed_cb_ctx             base;
+  os_wdt_pretimeout_listener *listener;
 } wdt_listener_ctx;
 
 static os_typed_listener_slot *wdt_get_listener_slot(os_typed_dev_sync *sync)
@@ -154,14 +153,14 @@ static os_typed_listener_slot *wdt_get_listener_slot(os_typed_dev_sync *sync)
   return &OS_CONTAINER_OF(sync, wdt_sync_state, sync)->listener_slot;
 }
 
-static os_result wdt_check_listener_locked(
-  os_typed_dev_sync *sync,
-  const os_typed_listener_update_ctx *base)
+static os_result wdt_check_listener_locked(os_typed_dev_sync *sync,
+                                           const os_typed_cb_ctx *base,
+                                           bool detach_only)
 {
   const os_wdt_dev *wdev = wdt_from_sync(sync);
   (void)base;
 
-  if ((wdev->info.caps & OS_WDT_CAP_PRETIMEOUT_IRQ) == 0u)
+  if (!detach_only && (wdev->info.caps & OS_WDT_CAP_PRETIMEOUT_IRQ) == 0u)
     {
       return wdt_err(OS_UNSUPPORTED, OS_WDT_ERR_PRETIMEOUT_UNSUP);
     }
@@ -169,15 +168,13 @@ static os_result wdt_check_listener_locked(
   return OS_RESULT_OK;
 }
 
-static os_typed_listener_slot *wdt_detach_listener_locked(
-  os_typed_dev_sync *sync)
+static void wdt_detach_listener_locked(os_typed_dev_sync *sync)
 {
   wdt_from_sync(sync)->listener = NULL;
-  return wdt_get_listener_slot(sync);
 }
 
 static void wdt_install_listener_locked(os_typed_dev_sync *sync,
-                                        os_typed_listener_update_ctx *base)
+                                        os_typed_cb_ctx *base)
 {
   wdt_listener_ctx *ctx = OS_CONTAINER_OF(base, wdt_listener_ctx, base);
 
@@ -186,10 +183,11 @@ static void wdt_install_listener_locked(os_typed_dev_sync *sync,
 
 static const os_typed_listener_update_ops g_wdt_listener_ops =
 {
-  .get_slot       = wdt_get_listener_slot,
-  .check_locked   = wdt_check_listener_locked,
-  .detach_locked  = wdt_detach_listener_locked,
-  .install_locked = wdt_install_listener_locked
+  .get_slot             = wdt_get_listener_slot,
+  .check_locked         = wdt_check_listener_locked,
+  .detach_locked        = wdt_detach_listener_locked,
+  .install_locked       = wdt_install_listener_locked,
+  .post_change_unlocked = NULL
 };
 
 /* =========================================================================
@@ -197,24 +195,100 @@ static const os_typed_listener_update_ops g_wdt_listener_ops =
  * =========================================================================
  */
 
+static os_result wdt_reg_init_inplace(os_typed_dev_sync *sync,
+                                      os_typed_cb_ctx *ctx)
+{
+  wdt_sync_state *priv = OS_CONTAINER_OF(sync, wdt_sync_state, sync);
+
+  (void)ctx;
+  OS_TRY(os_typed_pi_lock_init(&priv->lifecycle_lock));
+  if (os_typed_listener_slot_init(&priv->listener_slot).code != OS_OK)
+    {
+      os_typed_pi_lock_destroy(&priv->lifecycle_lock);
+      return wdt_res(OS_NO_MEMORY);
+    }
+
+  return OS_RESULT_OK;
+}
+
+static void wdt_reg_destroy_inplace(os_typed_dev_sync *sync,
+                                    os_typed_cb_ctx *ctx)
+{
+  wdt_sync_state *priv = OS_CONTAINER_OF(sync, wdt_sync_state, sync);
+
+  (void)ctx;
+  os_typed_listener_slot_destroy(&priv->listener_slot);
+  os_typed_pi_lock_destroy(&priv->lifecycle_lock);
+}
+
+static bool wdt_reg_is_busy_locked(const os_typed_dev_sync *sync,
+                                   const os_typed_cb_ctx *ctx)
+{
+  const wdt_sync_state *priv =
+    OS_CONTAINER_OF(sync, const wdt_sync_state, sync);
+  const os_wdt_dev *wdev = wdt_from_sync((os_typed_dev_sync *)(uintptr_t)sync);
+
+  (void)ctx;
+  return os_typed_listener_slot_is_busy_locked(&priv->listener_slot) ||
+         wdev->running;
+}
+
+static os_result wdt_reg_apply_locked(os_typed_dev_sync *sync,
+                                      os_typed_cb_ctx *base,
+                                      bool is_rereg)
+{
+  os_wdt_dev *wdev = wdt_from_sync(sync);
+  wdt_reg_ctx *ctx = OS_CONTAINER_OF(base, wdt_reg_ctx, base);
+  os_wdt_dev *cur_owner =
+    __atomic_load_n(&ctx->backend->owner, __ATOMIC_ACQUIRE);
+
+  if (cur_owner != NULL && cur_owner != wdev)
+    {
+      return wdt_res(OS_BUSY);
+    }
+
+  if (!is_rereg || wdev->hw != ctx->backend)
+    {
+      if (is_rereg && wdev->hw != NULL)
+        {
+          __atomic_store_n(&wdev->hw->owner, NULL, __ATOMIC_RELEASE);
+        }
+      memset(wdev, 0, offsetof(struct os_wdt_dev, sync_storage));
+    }
+
+  wdev->hw = ctx->backend;
+  wdev->info = ctx->backend->info;
+  __atomic_store_n(&ctx->backend->owner, wdev, __ATOMIC_RELEASE);
+  return OS_RESULT_OK;
+}
+
+static const os_typed_reg_ops g_wdt_reg_ops =
+{
+  .init_inplace    = wdt_reg_init_inplace,
+  .destroy_inplace = wdt_reg_destroy_inplace,
+  .is_busy_locked  = wdt_reg_is_busy_locked,
+  .apply_locked    = wdt_reg_apply_locked
+};
+
 os_result os_wdt_register_device(const os_device_desc *dev,
                                  os_wdt_backend *backend)
 {
   os_wdt_dev *wdev;
   const os_wdt_family_config_t *fcfg;
   const os_wdt_backend_ops *ops;
-  wdt_sync_state *priv;
-  irqstate_t rflags;
-  irqstate_t sflags;
+  wdt_reg_ctx ctx;
   bool stoppable;
-  os_wdt_dev *owner;
-  os_result rres;
 
-  if (dev == NULL || dev->runtime == NULL || dev->family_config == NULL ||
-      dev->family != OS_FAMILY_WDT || backend == NULL || backend->ops == NULL)
+  if (os_typed_in_bad_thread_context())
+    {
+      return wdt_res(OS_INVALID_CONTEXT);
+    }
+
+  if (dev == NULL || backend == NULL || backend->ops == NULL)
     {
       return wdt_res(OS_INVALID_ARGUMENT);
     }
+  OS_TRY(os_typed_validate_reg_dev(dev, OS_FAMILY_WDT, OS_DOMAIN_WDT));
 
   fcfg = (const os_wdt_family_config_t *)(uintptr_t)dev->family_config;
   if (fcfg->flags != 0u)
@@ -249,114 +323,20 @@ os_result os_wdt_register_device(const os_device_desc *dev,
     }
 
   wdev = (os_wdt_dev *)(uintptr_t)dev->runtime;
-  priv = dev_priv(wdev);
-
-  rflags = spin_lock_irqsave(&g_wdt_reg.lock);
-  owner = __atomic_load_n(&backend->owner, __ATOMIC_ACQUIRE);
-  if (g_wdt_reg.resetting || (owner != NULL && owner != wdev))
-    {
-      spin_unlock_irqrestore(&g_wdt_reg.lock, rflags);
-      return wdt_res(OS_BUSY);
-    }
-
-  if (__atomic_load_n(&wdev->initialized, __ATOMIC_ACQUIRE))
-    {
-      bool in_reg = priv->sync.reg_node.slot != 0u &&
-                    os_typed_reg_find_locked(&g_wdt_reg,
-                                             priv->sync.reg_node.slot) ==
-                      &priv->sync.reg_node;
-      if (!in_reg)
-        {
-          spin_unlock_irqrestore(&g_wdt_reg.lock, rflags);
-          return wdt_res(OS_BUSY);
-        }
-
-      sflags = spin_lock_irqsave(&priv->sync.session.lock);
-      if (priv->sync.session.slot == 0u ||
-          os_typed_session_is_busy_for_reregister_locked(&priv->sync.session) ||
-          os_typed_listener_slot_is_busy_locked(&priv->listener_slot) ||
-          wdev->running)
-        {
-          spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-          spin_unlock_irqrestore(&g_wdt_reg.lock, rflags);
-          return wdt_res(OS_BUSY);
-        }
-
-      if (wdev->hw != NULL && wdev->hw != backend)
-        {
-          __atomic_store_n(&wdev->hw->owner, NULL, __ATOMIC_RELEASE);
-        }
-      wdev->hw = backend;
-      wdev->info = backend->info;
-      __atomic_store_n(&backend->owner, wdev, __ATOMIC_RELEASE);
-      spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-      spin_unlock_irqrestore(&g_wdt_reg.lock, rflags);
-      return OS_RESULT_OK;
-    }
-
-  memset(wdev, 0, offsetof(struct os_wdt_dev, initialized));
-  priv->sync.reg_node.next = NULL;
-  priv->sync.reg_node.slot = 0u;
-  if (!priv->lock_ready)
-    {
-      (void)os_typed_session_init(&priv->sync.session, 0u);
-      os_typed_session_mark_force_reset_locked(&priv->sync.session);
-      priv->lock_ready = true;
-    }
-  else
-    {
-      sflags = spin_lock_irqsave(&priv->sync.session.lock);
-      os_typed_session_reinit_locked(&priv->sync.session, 0u);
-      os_typed_session_mark_force_reset_locked(&priv->sync.session);
-      spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-    }
-
-  __atomic_store_n(&wdev->initialized, true, __ATOMIC_RELEASE);
-  __atomic_store_n(&backend->owner, wdev, __ATOMIC_RELEASE);
-  spin_unlock_irqrestore(&g_wdt_reg.lock, rflags);
-
-  if (os_typed_pi_lock_init(&priv->lifecycle_lock).code != OS_OK)
-    {
-      rres = wdt_res(OS_NO_MEMORY);
-      goto fail_unclaim;
-    }
-
-  if (os_typed_listener_slot_init(&priv->listener_slot).code != OS_OK)
-    {
-      os_typed_pi_lock_destroy(&priv->lifecycle_lock);
-      rres = wdt_res(OS_NO_MEMORY);
-      goto fail_unclaim;
-    }
-
-  wdev->hw = backend;
-  wdev->info = backend->info;
-
-  rres = os_typed_reg_publish(&g_wdt_reg, &priv->sync, NULL, OS_DOMAIN_WDT);
-  if (rres.code != OS_OK)
-    {
-      os_typed_listener_slot_destroy(&priv->listener_slot);
-      os_typed_pi_lock_destroy(&priv->lifecycle_lock);
-      goto fail_unclaim;
-    }
-
-  return OS_RESULT_OK;
-
-fail_unclaim:
-  os_typed_session_destroy(&priv->sync.session);
-  rflags = spin_lock_irqsave(&g_wdt_reg.lock);
-  __atomic_store_n(&backend->owner, NULL, __ATOMIC_RELEASE);
-  sflags = spin_lock_irqsave(&priv->sync.session.lock);
-  __atomic_store_n(&wdev->initialized, false, __ATOMIC_RELEASE);
-  spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-  spin_unlock_irqrestore(&g_wdt_reg.lock, rflags);
-  return rres;
+  ctx.base._tag = 0u;
+  ctx.backend = backend;
+  return os_typed_reg_register_or_update(&g_wdt_reg, &dev_priv(wdev)->sync,
+                                         OS_DOMAIN_WDT, &g_wdt_reg_ops,
+                                         &ctx.base);
 }
 
 void os_wdt_backend_on_pretimeout(os_wdt_backend *backend)
 {
   os_wdt_dev *wdev;
   wdt_sync_state *priv;
-  os_wdt_pretimeout_listener *cb;
+  os_wdt_pretimeout_listener *cb = NULL;
+  void (*fn)(os_wdt_pretimeout_listener *self,
+             const os_wdt_pretimeout_event *event) = NULL;
   os_wdt_pretimeout_event ev;
   irqstate_t flags;
 
@@ -366,15 +346,20 @@ void os_wdt_backend_on_pretimeout(os_wdt_backend *backend)
     }
 
   wdev = __atomic_load_n(&backend->owner, __ATOMIC_ACQUIRE);
-  if (wdev == NULL || !__atomic_load_n(&wdev->initialized, __ATOMIC_ACQUIRE))
+  if (wdev == NULL)
     {
       return;
     }
 
   priv = dev_priv(wdev);
+  if (!os_typed_dev_is_ready_acq(&priv->sync.slot_state))
+    {
+      return;
+    }
+
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  if (os_typed_session_is_resetting_locked(&priv->sync.session) ||
-      !__atomic_load_n(&wdev->initialized, __ATOMIC_ACQUIRE))
+  if (!os_typed_dev_is_ready_acq(&priv->sync.slot_state) ||
+      os_typed_session_is_resetting_locked(&priv->sync.session))
     {
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
       return;
@@ -384,7 +369,7 @@ void os_wdt_backend_on_pretimeout(os_wdt_backend *backend)
 
   if (wdev->listener == NULL ||
       wdev->listener->on_pretimeout == NULL ||
-      !os_typed_session_is_active_locked(&priv->sync.session) ||
+      !os_typed_session_accepts_user_io_locked(&priv->sync.session) ||
       !os_typed_session_try_enter_listener_locked(&priv->sync.session,
                                                   &priv->listener_slot))
     {
@@ -392,13 +377,16 @@ void os_wdt_backend_on_pretimeout(os_wdt_backend *backend)
       return;
     }
 
-  cb = wdev->listener;
+  OS_TYPED_LISTENER_SNAPSHOT(cb, fn, wdev->listener, on_pretimeout);
   ev.timestamp_ns = os_typed_now_ns();
   ev.remaining_us = wdev->actual_pretimeout_us;
   ev.seq = wdev->pretimeout_count;
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  cb->on_pretimeout(cb, &ev);
+  if (fn != NULL)
+    {
+      fn(cb, &ev);
+    }
   os_typed_session_leave_listener(&priv->sync.session, &priv->listener_slot);
 }
 
@@ -410,20 +398,14 @@ static os_typed_waiter *wdt_reset_pass1_locked(os_typed_dev_sync *sync)
 
 static void wdt_reset_pass1_drain(os_typed_dev_sync *sync)
 {
-  os_wdt_dev *wdev = wdt_from_sync(sync);
-  wdt_sync_state *priv = dev_priv(wdev);
-  irqstate_t flags;
+  wdt_sync_state *priv = OS_CONTAINER_OF(sync, wdt_sync_state, sync);
 
-  if (!__atomic_load_n(&wdev->initialized, __ATOMIC_ACQUIRE))
+  if (!os_typed_dev_is_ready_acq(&sync->slot_state))
     {
       return;
     }
 
-  flags = spin_lock_irqsave(&sync->session.lock);
-  os_typed_listener_slot_drain_locked(&priv->listener_slot,
-                                      &sync->session.lock,
-                                      &flags);
-  spin_unlock_irqrestore(&sync->session.lock, flags);
+  os_typed_reg_reset_pass1_drain(sync, &priv->listener_slot);
 }
 
 static void wdt_reset_pass2(os_typed_dev_sync *sync)
@@ -432,17 +414,14 @@ static void wdt_reset_pass2(os_typed_dev_sync *sync)
   wdt_sync_state *priv = dev_priv(wdev);
   irqstate_t flags;
   bool can_stop;
+  bool teardown_ok = true;
 
-  if (!__atomic_load_n(&wdev->initialized, __ATOMIC_ACQUIRE))
+  if (!os_typed_dev_is_ready_acq(&sync->slot_state))
     {
       return;
     }
 
-  /* 4-state session pins OPENING, CLOSING, and active_ops (covering all
-   * lifecycle_lock holders), so no auxiliary inflight counter is needed.
-   */
   os_typed_session_wait_quiesce_force(&sync->session);
-
   os_typed_pi_lock_acquire_force(&priv->lifecycle_lock);
 
   flags = spin_lock_irqsave(&sync->session.lock);
@@ -452,44 +431,41 @@ static void wdt_reset_pass2(os_typed_dev_sync *sync)
 
   if (can_stop)
     {
-      (void)wdev->hw->ops->stop(wdev->hw);
-      flags = spin_lock_irqsave(&sync->session.lock);
-      wdev->running = false;
-      spin_unlock_irqrestore(&sync->session.lock, flags);
+      os_result sres = wdev->hw->ops->stop(wdev->hw);
+      if (sres.code == OS_OK)
+        {
+          flags = spin_lock_irqsave(&sync->session.lock);
+          wdev->running = false;
+          spin_unlock_irqrestore(&sync->session.lock, flags);
+        }
+      else
+        {
+          teardown_ok = false;
+        }
     }
 
   wdt_power_down_if_idle(wdev);
-  __atomic_store_n(&wdev->hw->owner, NULL, __ATOMIC_RELEASE);
+  os_typed_sync_set_quarantined(sync, !teardown_ok);
+  if (wdev->hw != NULL && teardown_ok)
+    {
+      __atomic_store_n(&wdev->hw->owner, NULL, __ATOMIC_RELEASE);
+    }
   os_typed_pi_lock_release(&priv->lifecycle_lock);
 
-  flags = spin_lock_irqsave(&sync->session.lock);
-  os_typed_listener_slot_wait_destroy_ready_locked(&priv->listener_slot,
-                                                   &sync->session.lock,
-                                                   &flags);
-  __atomic_store_n(&wdev->initialized, false, __ATOMIC_RELEASE);
-  spin_unlock_irqrestore(&sync->session.lock, flags);
-
-  os_typed_listener_slot_destroy(&priv->listener_slot);
+  os_typed_reg_reset_pass2_destroy_listener(&priv->sync, &priv->listener_slot);
   os_typed_pi_lock_destroy(&priv->lifecycle_lock);
   os_typed_session_destroy(&sync->session);
-  memset(wdev, 0, offsetof(struct os_wdt_dev, initialized));
+  /* Preserve sync_storage (including hw_quarantined and spinlock). */
+  memset(wdev, 0, offsetof(struct os_wdt_dev, sync_storage));
 }
 
 void os_wdt_family_reset(void)
 {
-  if (os_typed_in_bad_thread_context())
-    {
-      return;
-    }
-
-  /* Pass 1b keeps g_wdt_reg.head visible so concurrent
-   * os_wdt_set_pretimeout_listener(h, NULL) / waitset_unbind() can still
-   * pin and drain active pretimeout callbacks (zero listener UAF).
-   */
   os_typed_reg_reset_two_pass(&g_wdt_reg,
                               wdt_reset_pass1_locked,
                               wdt_reset_pass1_drain,
-                              wdt_reset_pass2);
+                              wdt_reset_pass2,
+                              NULL);
 }
 
 /* =========================================================================
@@ -511,25 +487,8 @@ os_result os_wdt_open_device(const struct os_device_desc *dev, os_wdt *out)
       *out = OS_WDT_INVALID;
     }
 
-  if (dev == NULL || out == NULL)
-    {
-      return wdt_res(OS_INVALID_ARGUMENT);
-    }
-
-  if (os_typed_in_bad_thread_context())
-    {
-      return wdt_res(OS_INVALID_CONTEXT);
-    }
-
-  if (dev->family != OS_FAMILY_WDT)
-    {
-      return wdt_res(OS_TYPE_MISMATCH);
-    }
-
-  if (dev->state != OS_DEVICE_STATE_READY || dev->runtime == NULL)
-    {
-      return wdt_res(OS_UNAVAILABLE);
-    }
+  OS_TRY(os_typed_open_device_checked(dev, OS_FAMILY_WDT, OS_DOMAIN_WDT,
+                                      out != NULL ? &handle_u32 : NULL));
 
   wdev = (os_wdt_dev *)(uintptr_t)dev->runtime;
   priv = dev_priv(wdev);
@@ -614,14 +573,14 @@ os_result os_wdt_open(const os_wdt_alias *alias, os_wdt *out)
       *out = OS_WDT_INVALID;
     }
 
-  if (alias == NULL || out == NULL)
-    {
-      return wdt_res(OS_INVALID_ARGUMENT);
-    }
-
   if (os_typed_in_bad_thread_context())
     {
       return wdt_res(OS_INVALID_CONTEXT);
+    }
+
+  if (alias == NULL || out == NULL)
+    {
+      return wdt_res(OS_INVALID_ARGUMENT);
     }
 
   OS_TRY(os_typed_resolve_alias_checked(alias->name, alias->optional,
@@ -638,14 +597,14 @@ os_result os_wdt_open_path(const char *path, os_wdt *out)
       *out = OS_WDT_INVALID;
     }
 
-  if (path == NULL || out == NULL)
-    {
-      return wdt_res(OS_INVALID_ARGUMENT);
-    }
-
   if (os_typed_in_bad_thread_context())
     {
       return wdt_res(OS_INVALID_CONTEXT);
+    }
+
+  if (path == NULL || out == NULL)
+    {
+      return wdt_res(OS_INVALID_ARGUMENT);
     }
 
   OS_TRY(os_typed_resolve_path_checked(path, OS_FAMILY_WDT,
@@ -825,6 +784,11 @@ os_result os_wdt_start(os_wdt wdt, const os_wdt_config *cfg)
   uint64_t now_us;
   os_result res;
 
+  if (os_typed_in_bad_thread_context())
+    {
+      return wdt_res(OS_INVALID_CONTEXT);
+    }
+
   if (cfg == NULL)
     {
       return wdt_res(OS_INVALID_ARGUMENT);
@@ -978,7 +942,8 @@ os_result os_wdt_set_pretimeout_listener(os_wdt wdt,
 
   ctx.base._tag = 0u;
   ctx.listener = listener;
-  return os_typed_reg_set_listener(&g_wdt_reg, wdt.v, listener == NULL,
-                                   OS_DOMAIN_WDT, &g_wdt_listener_ops,
+  return os_typed_reg_set_listener(&g_wdt_reg, wdt.v, OS_DOMAIN_WDT,
+                                   listener != NULL ? 1u : 0u, 1u,
+                                   listener != NULL, &g_wdt_listener_ops,
                                    &ctx.base);
 }

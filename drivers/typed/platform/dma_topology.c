@@ -1,8 +1,6 @@
+#include <nuttx/config.h>
 #include "dma_internal.h"
 
-#ifdef __NuttX__
-#  include <assert.h>
-#endif
 #include <string.h>
 
 typedef struct planned_heap
@@ -28,9 +26,49 @@ uint32_t g_os_dma_window_count;
 const os_cache_ops *g_os_dma_cache_ops;
 bool g_os_dma_has_topology;
 bool g_os_dma_topology_updating;
+os_typed_wait_queue g_os_dma_topo_waiters = { NULL };
 
+static uint64_t g_os_dma_topo_seq = 1u;
 static dma_topo_view *g_os_dma_view;
 static dma_topo_view *g_os_dma_retired_views;
+
+static void dma_topo_bump_seq_locked(void)
+{
+  g_os_dma_topo_seq++;
+  if (g_os_dma_topo_seq == 0ULL)
+    {
+      g_os_dma_topo_seq = 1u;
+    }
+}
+
+uint64_t os_dma_priv_topo_seq_locked(void)
+{
+  return g_os_dma_topo_seq;
+}
+
+static bool dma_topology_is_updating_locked(os_typed_wait_queue *q,
+                                            uintptr_t arg)
+{
+  (void)q;
+  (void)arg;
+  return g_os_dma_topology_updating;
+}
+
+static bool dma_window_has_overlapping_active_heap_locked(uintptr_t cpu_base,
+                                                          size_t size)
+{
+  const dma_heap_slot *h;
+
+  for (h = g_os_dma_heaps_head; h != NULL; h = h->next)
+    {
+      if (h->active && !h->use_krn_heap && h->size > 0u &&
+          os_typed_spans_overlap(h->cpu_base, h->size, cpu_base, size))
+        {
+          return true;
+        }
+    }
+  return false;
+}
 
 static dma_topo_view *dma_detach_view_locked(void)
 {
@@ -106,10 +144,6 @@ static os_result dma_alloc_topo_view(const os_memory_topology *topo,
       names_dst += len + 1u;
     }
 
-#ifndef __NuttX__
-  view->data_bytes = data_bytes;
-  view->cap_bytes = data_bytes;
-#endif
   view->topo.windows = view->windows;
   view->topo.window_count = topo->window_count;
   view->topo.cache_ops = topo->cache_ops;
@@ -141,7 +175,8 @@ const os_memory_window *os_dma_priv_find_window_in_array(
 
 bool os_dma_priv_lookup_live_window_snapshot(
     uintptr_t addr, size_t len, os_memory_window *out_copy,
-    const os_cache_ops **out_cache_ops, bool *out_has_topo)
+    const os_cache_ops **out_cache_ops, bool *out_has_topo,
+    uint64_t *out_topo_seq)
 {
   irqstate_t flags = spin_lock_irqsave(&g_os_dma_lock);
   const os_memory_window *w = NULL;
@@ -149,6 +184,10 @@ bool os_dma_priv_lookup_live_window_snapshot(
   if (out_has_topo != NULL)
     {
       *out_has_topo = g_os_dma_has_topology;
+    }
+  if (out_topo_seq != NULL)
+    {
+      *out_topo_seq = g_os_dma_has_topology ? g_os_dma_topo_seq : 0ULL;
     }
   if (out_cache_ops != NULL)
     {
@@ -166,27 +205,6 @@ bool os_dma_priv_lookup_live_window_snapshot(
     }
   spin_unlock_irqrestore(&g_os_dma_lock, flags);
   return w != NULL;
-}
-
-bool os_dma_priv_validate_window_policy_fields(
-    uintptr_t cpu_base, size_t size, uint8_t access,
-    uint8_t cache_policy, uint16_t cache_line_bytes)
-{
-  if (size == 0u || cpu_base > UINTPTR_MAX - (size - 1u) ||
-      (access & ~OS_DMA_VALID_ACCESS_MASK) != 0u ||
-      cache_policy > OS_CACHE_POLICY_WRITE_BACK)
-    {
-      return false;
-    }
-
-  if (cache_policy != OS_CACHE_POLICY_NONE)
-    {
-      uintptr_t mask = (uintptr_t)cache_line_bytes - 1u;
-      return os_dma_priv_is_pow2_u32(cache_line_bytes) &&
-             cpu_base <= UINTPTR_MAX - size &&
-             (cpu_base + size) <= UINTPTR_MAX - mask;
-    }
-  return cache_line_bytes == 0u || os_dma_priv_is_pow2_u32(cache_line_bytes);
 }
 
 bool os_dma_priv_validate_cache_ops_for_policy(const os_cache_ops *cache_ops,
@@ -363,11 +381,24 @@ os_result os_dma_priv_cache_clean_invalidate_span(
                                             c_start, c_len);
 }
 
+os_typed_waiter *os_dma_priv_clear_topology_updating_locked(void)
+{
+  g_os_dma_topology_updating = false;
+  return os_typed_wq_harvest_all_locked(&g_os_dma_topo_waiters,
+                                        OS_TYPED_WAIT_WOKEN);
+}
+
+void os_dma_priv_finish_topology_update_from_locked(irqstate_t flags)
+{
+  os_typed_waiter *ready = os_dma_priv_clear_topology_updating_locked();
+  spin_unlock_irqrestore(&g_os_dma_lock, flags);
+  os_typed_wq_post(ready);
+}
+
 void os_dma_priv_finish_topology_update_unlock(void)
 {
-  irqstate_t flags = spin_lock_irqsave(&g_os_dma_lock);
-  g_os_dma_topology_updating = false;
-  spin_unlock_irqrestore(&g_os_dma_lock, flags);
+  os_dma_priv_finish_topology_update_from_locked(
+      spin_lock_irqsave(&g_os_dma_lock));
 }
 
 void os_dma_priv_retire_all_heaps(bool clear_topology)
@@ -384,10 +415,11 @@ void os_dma_priv_retire_all_heaps(bool clear_topology)
     }
 
   flags = spin_lock_irqsave(&g_os_dma_lock);
-  if (g_os_dma_topology_updating)
+  while (g_os_dma_topology_updating)
     {
-      spin_unlock_irqrestore(&g_os_dma_lock, flags);
-      return;
+      os_typed_wq_wait_force_locked(&g_os_dma_topo_waiters, &g_os_dma_lock,
+                                    &flags, 0u,
+                                    dma_topology_is_updating_locked, 0u);
     }
   g_os_dma_topology_updating = true;
 
@@ -399,7 +431,7 @@ void os_dma_priv_retire_all_heaps(bool clear_topology)
       g_os_dma_has_topology = false;
       g_os_dma_cache_ops = NULL;
       g_os_dma_active_mappings = 0u;
-      os_dma_priv_topo_bump_seq_locked();
+      dma_topo_bump_seq_locked();
     }
 
   for (h = g_os_dma_heaps_head; h != NULL; h = h->next)
@@ -408,9 +440,7 @@ void os_dma_priv_retire_all_heaps(bool clear_topology)
         {
           continue;
         }
-#ifdef __NuttX__
       DEBUGASSERT(h->active_ops == 0u);
-#endif
       if (h->active_ops > 0u)
         {
           remaining++;
@@ -446,12 +476,22 @@ static os_result build_topology_plan(const os_memory_topology *topo,
   for (i = 0u; i < topo->window_count; i++)
     {
       const os_memory_window *w = &topo->windows[i];
-      if (!os_dma_priv_validate_window_policy_fields(
+      if (os_typed_validate_window_policy_fields(
             w->cpu_base, w->size, w->access, w->cache_policy,
-            w->cache_line_bytes) ||
+            w->cache_line_bytes, OS_DOMAIN_MEMORY).code != OS_OK ||
           w->dma_base > UINTPTR_MAX - (w->size - 1u))
         {
           return dma_res(OS_CONFIG_CONFLICT);
+        }
+      for (j = 0u; j < i; j++)
+        {
+          const os_memory_window *prev = &topo->windows[j];
+          if (os_typed_ascii_ieq(prev->name, w->name) ||
+              os_typed_spans_overlap(prev->cpu_base, prev->size,
+                                     w->cpu_base, w->size))
+            {
+              return dma_res(OS_CONFIG_CONFLICT);
+            }
         }
     }
 
@@ -493,8 +533,8 @@ static os_result build_topology_plan(const os_memory_topology *topo,
             }
           for (j = 0u; j < plan_count; j++)
             {
-              if (os_dma_priv_ranges_overlap(plan[j].cpu_base, plan[j].size,
-                                             hd->cpu_base, hd->size))
+              if (os_typed_spans_overlap(plan[j].cpu_base, plan[j].size,
+                                         hd->cpu_base, hd->size))
                 {
                   return dma_res(OS_CONFIG_CONFLICT);
                 }
@@ -514,15 +554,8 @@ static os_result build_topology_plan(const os_memory_topology *topo,
 
 static bool plan_needs_backend_init(const planned_heap *p)
 {
-  if (p->matched_slot != NULL || p->size == 0u)
-    {
-      return false;
-    }
-#ifdef __NuttX__
-  return !p->use_krn_heap;
-#else
-  return !p->use_krn_heap || p->cpu_base != 0u;
-#endif
+  return p->matched_slot == NULL && p->size > 0u &&
+         os_dma_priv_backend_needs_init(p->use_krn_heap, p->cpu_base);
 }
 
 static bool topology_can_commit_locked(bool check_unmatched)
@@ -575,8 +608,8 @@ static bool slot_overlaps_new_plan(const dma_heap_slot *h,
   for (i = 0u; i < plan_count; i++)
     {
       if (plan_needs_backend_init(&plan[i]) &&
-          os_dma_priv_ranges_overlap(h->cpu_base, h->size,
-                                     plan[i].cpu_base, plan[i].size))
+          os_typed_spans_overlap(h->cpu_base, h->size,
+                                 plan[i].cpu_base, plan[i].size))
         {
           hit = true;
           if (!tag_plan)
@@ -691,12 +724,52 @@ static bool match_plan_heaps_locked(planned_heap *plan, uint32_t plan_count,
   return topology_can_commit_locked(true);
 }
 
+static os_result replace_overlapping_heaps(planned_heap *plan,
+                                           uint32_t plan_count,
+                                           irqstate_t *flags_io,
+                                           dma_heap_slot **out_ov_head)
+{
+  dma_heap_slot *ov_head = NULL;
+  dma_heap_slot *h;
+  irqstate_t flags = *flags_io;
+
+  for (h = g_os_dma_heaps_head; h != NULL; h = h->next)
+    {
+      if (h->active && !h->marked_keep && os_dma_priv_slot_owns_arena(h) &&
+          slot_overlaps_new_plan(h, plan, plan_count, false))
+        {
+          h->retire_next = ov_head;
+          ov_head = h;
+        }
+    }
+  spin_unlock_irqrestore(&g_os_dma_lock, flags);
+
+  os_dma_priv_destroy_retired_list(ov_head);
+  if (!init_plan_backends(plan, plan_count, true))
+    {
+      rollback_overlapping_slots(plan, plan_count, ov_head);
+      return dma_res(OS_NO_MEMORY);
+    }
+
+  flags = spin_lock_irqsave(&g_os_dma_lock);
+  if (!topology_can_commit_locked(true))
+    {
+      spin_unlock_irqrestore(&g_os_dma_lock, flags);
+      rollback_overlapping_slots(plan, plan_count, ov_head);
+      return dma_res(OS_BUSY);
+    }
+  *flags_io = flags;
+  *out_ov_head = ov_head;
+  return OS_RESULT_OK;
+}
+
 static void commit_topology_locked(const os_memory_topology *topo,
                                    planned_heap *plan, uint32_t plan_count,
                                    dma_topo_view **new_view_io,
                                    dma_heap_slot *ov_head,
                                    dma_topo_view **out_free_view,
-                                   dma_heap_slot **out_retire_head)
+                                   dma_heap_slot **out_retire_head,
+                                   os_typed_waiter **out_wake)
 {
   dma_heap_slot *retire_head = NULL;
   dma_heap_slot **tail_pp;
@@ -727,7 +800,7 @@ static void commit_topology_locked(const os_memory_topology *topo,
   g_os_dma_window_count = topo->window_count;
   g_os_dma_cache_ops = topo->cache_ops;
   g_os_dma_has_topology = true;
-  os_dma_priv_topo_bump_seq_locked();
+  dma_topo_bump_seq_locked();
   *new_view_io = NULL;
 
   tail_pp = os_dma_priv_heaps_tail_locked();
@@ -752,9 +825,10 @@ static void commit_topology_locked(const os_memory_topology *topo,
     }
 
   g_os_dma_heap_count = plan_count;
+  *out_wake = NULL;
   if (retire_head == NULL && ov_head == NULL)
     {
-      g_os_dma_topology_updating = false;
+      *out_wake = os_dma_priv_clear_topology_updating_locked();
     }
   *out_retire_head = retire_head;
 }
@@ -766,6 +840,7 @@ os_result os_dma_set_memory_topology(const os_memory_topology *topo)
   dma_topo_view *free_old_view = NULL;
   dma_heap_slot *ov_head = NULL;
   dma_heap_slot *retire_head = NULL;
+  os_typed_waiter *topo_wake = NULL;
   uint32_t plan_count = 0u;
   bool has_overlap = false;
   bool updating_held = false;
@@ -865,40 +940,18 @@ os_result os_dma_set_memory_topology(const os_memory_topology *topo)
 
   if (has_overlap)
     {
-      dma_heap_slot *h;
-      for (h = g_os_dma_heaps_head; h != NULL; h = h->next)
+      res = replace_overlapping_heaps(plan, plan_count, &flags, &ov_head);
+      if (res.code != OS_OK)
         {
-          if (h->active && !h->marked_keep && os_dma_priv_slot_owns_arena(h) &&
-              slot_overlaps_new_plan(h, plan, plan_count, false))
-            {
-              h->retire_next = ov_head;
-              ov_head = h;
-            }
-        }
-      spin_unlock_irqrestore(&g_os_dma_lock, flags);
-
-      os_dma_priv_destroy_retired_list(ov_head);
-      if (!init_plan_backends(plan, plan_count, true))
-        {
-          rollback_overlapping_slots(plan, plan_count, ov_head);
-          res = dma_res(OS_NO_MEMORY);
-          goto fail;
-        }
-
-      flags = spin_lock_irqsave(&g_os_dma_lock);
-      if (!topology_can_commit_locked(true))
-        {
-          spin_unlock_irqrestore(&g_os_dma_lock, flags);
-          rollback_overlapping_slots(plan, plan_count, ov_head);
-          res = dma_res(OS_BUSY);
           goto fail;
         }
     }
 
   /* Point of no return: atomically publish new view & heap list */
   commit_topology_locked(topo, plan, plan_count, &new_view, ov_head,
-                         &free_old_view, &retire_head);
+                         &free_old_view, &retire_head, &topo_wake);
   spin_unlock_irqrestore(&g_os_dma_lock, flags);
+  os_typed_wq_post(topo_wake);
 
   os_typed_free(plan);
   os_typed_free(free_old_view);
@@ -909,9 +962,8 @@ os_result os_dma_set_memory_topology(const os_memory_topology *topo)
   return OS_RESULT_OK;
 
 fail_locked:
-  g_os_dma_topology_updating = false;
   updating_held = false;
-  spin_unlock_irqrestore(&g_os_dma_lock, flags);
+  os_dma_priv_finish_topology_update_from_locked(flags);
 fail:
   cleanup_created_plan_slots(plan, plan_count);
   os_typed_free(new_view);
@@ -927,24 +979,10 @@ static os_result eval_cpu_windows(const os_memory_window *windows,
                                   uint32_t count, uintptr_t addr, size_t len,
                                   uint8_t req_access, bool full_coverage)
 {
-  uint32_t i;
-
-  if (full_coverage)
-    {
-      return os_typed_validate_cpu_span_in_windows(windows, count, addr, len,
-                                                   req_access);
-    }
-  for (i = 0u; i < count; i++)
-    {
-      const os_memory_window *w = &windows[i];
-      if (w->size > 0u && w->cpu_base <= UINTPTR_MAX - (w->size - 1u) &&
-          os_dma_priv_ranges_overlap(addr, len, w->cpu_base, w->size) &&
-          (w->access & req_access) != req_access)
-        {
-          return dma_res(OS_PERMISSION_DENIED);
-        }
-    }
-  return OS_RESULT_OK;
+  return full_coverage
+    ? os_typed_validate_cpu_span_in_windows(windows, count, addr, len,
+                                            req_access)
+    : os_typed_check_cpu_span_overlap(windows, count, addr, len, req_access);
 }
 
 static os_result check_cpu_access_common(uintptr_t addr, size_t len,
@@ -960,14 +998,10 @@ static os_result check_cpu_access_common(uintptr_t addr, size_t len,
       return OS_RESULT_OK;
     }
   if ((req_access & ~OS_DMA_VALID_ACCESS_MASK) != 0u ||
-      (require_full_coverage &&
-       (req_access == 0u || addr == 0u || addr > UINTPTR_MAX - (len - 1u))))
+      addr > UINTPTR_MAX - (len - 1u) ||
+      (require_full_coverage && (req_access == 0u || addr == 0u)))
     {
       return dma_res(OS_INVALID_ARGUMENT);
-    }
-  if (addr > UINTPTR_MAX - (len - 1u))
-    {
-      return dma_res(OS_PERMISSION_DENIED);
     }
 
   flags = spin_lock_irqsave(&g_os_dma_lock);
@@ -1006,25 +1040,15 @@ os_result os_dma_check_cpu_access(uintptr_t addr, size_t len,
   return check_cpu_access_common(addr, len, req_access, false);
 }
 
-/* Returns an immutable window/cache_ops snapshot safe across concurrent
- * set_memory_topology() / update_window_policy() / reset():
- * - Host thread context: per-thread cached copy (O(1) steady-state, bounded
- *   O(threads) memory, zero UAF / TSan race).
- * - NuttX (and ISR): pins self-contained dma_topo_view as exposed (zero alloc).
+/* Returns a permanently immutable window/cache_ops view safe across concurrent
+ * set_memory_topology() / update_window_policy() / reset() in both thread and
+ * ISR contexts by pinning the self-contained dma_topo_view as exposed.
  */
 const os_memory_topology *os_dma_get_memory_topology(void)
 {
-  irqstate_t flags;
+  irqstate_t flags = spin_lock_irqsave(&g_os_dma_lock);
   const os_memory_topology *ret = NULL;
 
-#ifndef __NuttX__
-  if (os_dma_priv_host_try_get_tls_topology(&g_os_dma_view, &ret))
-    {
-      return ret;
-    }
-#endif
-
-  flags = spin_lock_irqsave(&g_os_dma_lock);
   if (g_os_dma_has_topology && g_os_dma_view != NULL)
     {
       g_os_dma_view->exposed = true;
@@ -1070,14 +1094,24 @@ static void sync_heaps_window_policy_locked(const os_memory_window *w)
 }
 
 os_result os_dma_update_window_policy(uintptr_t cpu_base, size_t size,
-                                      uint8_t access, uint8_t cache_policy,
+                                      uint8_t access,
+                                      os_cache_policy cache_policy,
                                       uint16_t cache_line_bytes)
 {
+  uint8_t policy_u8;
   bool bad_ctx;
 
-  if (!os_dma_priv_validate_window_policy_fields(cpu_base, size, access,
-                                                 cache_policy,
-                                                 cache_line_bytes))
+  if (cache_policy != OS_CACHE_POLICY_NONE &&
+      cache_policy != OS_CACHE_POLICY_WRITE_THROUGH &&
+      cache_policy != OS_CACHE_POLICY_WRITE_BACK)
+    {
+      return dma_res(OS_INVALID_ARGUMENT);
+    }
+  policy_u8 = (uint8_t)cache_policy;
+
+  if (os_typed_validate_window_policy_fields(cpu_base, size, access,
+                                             policy_u8, cache_line_bytes,
+                                             OS_DOMAIN_MEMORY).code != OS_OK)
     {
       return dma_res(OS_INVALID_ARGUMENT);
     }
@@ -1104,7 +1138,7 @@ os_result os_dma_update_window_policy(uintptr_t cpu_base, size_t size,
           return dma_unlock_res(flags, OS_BUSY);
         }
       if (!os_dma_priv_validate_cache_ops_for_policy(g_os_dma_cache_ops,
-                                                     cache_policy))
+                                                     policy_u8))
         {
           return dma_unlock_res(flags, OS_CONFIG_CONFLICT);
         }
@@ -1124,19 +1158,25 @@ os_result os_dma_update_window_policy(uintptr_t cpu_base, size_t size,
           return dma_unlock_res(flags, OS_NOT_FOUND);
         }
       if (g_os_dma_windows[win_idx].access == access &&
-          g_os_dma_windows[win_idx].cache_policy == cache_policy &&
+          g_os_dma_windows[win_idx].cache_policy == policy_u8 &&
           g_os_dma_windows[win_idx].cache_line_bytes == cache_line_bytes)
         {
           return dma_unlock_res(flags, OS_OK);
         }
 
+      if ((access & OS_MEMORY_ACCESS_RW) != OS_MEMORY_ACCESS_RW &&
+          dma_window_has_overlapping_active_heap_locked(cpu_base, size))
+        {
+          return dma_unlock_res(flags, OS_BUSY);
+        }
+
       if (!g_os_dma_view->exposed)
         {
           g_os_dma_windows[win_idx].access = access;
-          g_os_dma_windows[win_idx].cache_policy = cache_policy;
+          g_os_dma_windows[win_idx].cache_policy = policy_u8;
           g_os_dma_windows[win_idx].cache_line_bytes = cache_line_bytes;
           sync_heaps_window_policy_locked(&g_os_dma_windows[win_idx]);
-          os_dma_priv_topo_bump_seq_locked();
+          dma_topo_bump_seq_locked();
           return dma_unlock_res(flags, OS_OK);
         }
 
@@ -1157,19 +1197,27 @@ os_result os_dma_update_window_policy(uintptr_t cpu_base, size_t size,
           return res;
         }
       new_view->windows[win_idx].access = access;
-      new_view->windows[win_idx].cache_policy = cache_policy;
+      new_view->windows[win_idx].cache_policy = policy_u8;
       new_view->windows[win_idx].cache_line_bytes = cache_line_bytes;
 
       flags = spin_lock_irqsave(&g_os_dma_lock);
       if (g_os_dma_has_topology && !g_os_dma_topology_updating &&
           g_os_dma_view == src_view)
         {
-          dma_topo_view *free_view = dma_detach_view_locked();
+          dma_topo_view *free_view;
+          if ((access & OS_MEMORY_ACCESS_RW) != OS_MEMORY_ACCESS_RW &&
+              dma_window_has_overlapping_active_heap_locked(cpu_base, size))
+            {
+              spin_unlock_irqrestore(&g_os_dma_lock, flags);
+              os_typed_free(new_view);
+              return dma_res(OS_BUSY);
+            }
+          free_view = dma_detach_view_locked();
           g_os_dma_view = new_view;
           g_os_dma_windows = new_view->windows;
           g_os_dma_window_count = new_view->topo.window_count;
           sync_heaps_window_policy_locked(&g_os_dma_windows[win_idx]);
-          os_dma_priv_topo_bump_seq_locked();
+          dma_topo_bump_seq_locked();
           spin_unlock_irqrestore(&g_os_dma_lock, flags);
           os_typed_free(free_view);
           return OS_RESULT_OK;
@@ -1179,18 +1227,19 @@ os_result os_dma_update_window_policy(uintptr_t cpu_base, size_t size,
     }
 }
 
-os_result os_dma_resolve_range(uint8_t master_id, uintptr_t cpu_addr,
-                               size_t len, uint8_t req_access,
-                               uintptr_t *out_dma_addr)
+os_result os_dma_resolve_range_info(uint8_t master_id, uintptr_t cpu_addr,
+                                    size_t len, uint8_t req_access,
+                                    bool check_cpu_master_bit,
+                                    os_dma_range_info *out)
 {
   os_memory_window win;
   bool has_topo = false;
 
-  if (out_dma_addr != NULL)
+  if (out != NULL)
     {
-      *out_dma_addr = 0u;
+      memset(out, 0, sizeof(*out));
     }
-  if (master_id >= OS_DMA_MAX_MASTERS || len == 0u ||
+  if (out == NULL || master_id >= OS_DMA_MAX_MASTERS || len == 0u ||
       (req_access & ~OS_DMA_VALID_ACCESS_MASK) != 0u ||
       cpu_addr > UINTPTR_MAX - (len - 1u))
     {
@@ -1199,7 +1248,7 @@ os_result os_dma_resolve_range(uint8_t master_id, uintptr_t cpu_addr,
 
   memset(&win, 0, sizeof(win));
   if (!os_dma_priv_lookup_live_window_snapshot(cpu_addr, len, &win,
-                                               NULL, &has_topo))
+                                               NULL, &has_topo, NULL))
     {
       return dma_res(has_topo ? OS_DMA_UNREACHABLE : OS_UNAVAILABLE);
     }
@@ -1207,16 +1256,35 @@ os_result os_dma_resolve_range(uint8_t master_id, uintptr_t cpu_addr,
     {
       return dma_res(OS_PERMISSION_DENIED);
     }
-  if (master_id != OS_DMA_MASTER_CPU &&
+  if ((check_cpu_master_bit || master_id != OS_DMA_MASTER_CPU) &&
       (win.master_mask & (UINT64_C(1) << master_id)) == 0ULL)
     {
       return dma_res(OS_DMA_UNREACHABLE);
     }
+  out->dma_addr = win.dma_base + (cpu_addr - win.cpu_base);
+  out->cache_line_bytes = win.cache_line_bytes;
+  out->cache_policy = (os_cache_policy)win.cache_policy;
+  return OS_RESULT_OK;
+}
+
+os_result os_dma_resolve_range(uint8_t master_id, uintptr_t cpu_addr,
+                               size_t len, uint8_t req_access,
+                               uintptr_t *out_dma_addr)
+{
+  os_dma_range_info info;
+  os_result res;
+
   if (out_dma_addr != NULL)
     {
-      *out_dma_addr = win.dma_base + (cpu_addr - win.cpu_base);
+      *out_dma_addr = 0u;
     }
-  return OS_RESULT_OK;
+  res = os_dma_resolve_range_info(master_id, cpu_addr, len, req_access,
+                                  false, &info);
+  if (res.code == OS_OK && out_dma_addr != NULL)
+    {
+      *out_dma_addr = info.dma_addr;
+    }
+  return res;
 }
 
 static uint32_t dma_crc32_ieee_volatile(const volatile uint8_t *data,
@@ -1319,14 +1387,108 @@ os_result os_dma_validate_onchip_heap_table(
         }
       for (j = 0u; j < i; j++)
         {
-          if (os_dma_priv_ranges_overlap((uintptr_t)cpu_base, (size_t)size,
-                                         (uintptr_t)entries[j].cpu_base,
-                                         (size_t)entries[j].size))
+          if (os_typed_spans_overlap((uintptr_t)cpu_base, (size_t)size,
+                                     (uintptr_t)entries[j].cpu_base,
+                                     (size_t)entries[j].size))
             {
               return dma_res(OS_CONFIG_CONFLICT);
             }
         }
     }
+  return OS_RESULT_OK;
+}
+
+static os_result build_onchip_heap_nodes(
+    const volatile os_onchip_heap_entry *entries, uint32_t count,
+    uint32_t win_count, uint32_t *frag_counts, dma_heap_slot **nodes,
+    uint32_t *out_allocated)
+{
+  uint32_t allocated = 0u;
+  uint32_t i;
+  uint32_t j;
+
+  for (i = 0u; i < count; i++)
+    {
+      const volatile os_onchip_heap_entry *ve = &entries[i];
+      const os_memory_window *w = NULL;
+      const char *win_name = NULL;
+      uint16_t win_line = 0u;
+      uint8_t win_policy = OS_CACHE_POLICY_NONE;
+      uint32_t win_idx = 0u;
+      uintptr_t expected_dma = 0u;
+      uintptr_t cpu_base = (uintptr_t)ve->cpu_base;
+      size_t size = (size_t)ve->size;
+      uint64_t master_mask = ve->master_mask;
+      irqstate_t flags;
+      bool conflict;
+      dma_heap_slot *node;
+      os_result res;
+
+      /* g_os_dma_topology_updating == true serves as an exclusive writer
+       * barrier keeping g_os_dma_view (and win_name) pinned until publish or
+       * failure; still take g_os_dma_lock around shared-state inspection.
+       */
+      flags = spin_lock_irqsave(&g_os_dma_lock);
+      res = os_dma_priv_validate_heap_window(
+        g_os_dma_windows, win_count, g_os_dma_cache_ops,
+        cpu_base, (uintptr_t)ve->dma_base, size, master_mask, true,
+        OS_PERMISSION_DENIED, &w, &win_idx, &expected_dma);
+      if (res.code == OS_OK)
+        {
+          win_name = w->name;
+          win_line = w->cache_line_bytes;
+          win_policy = w->cache_policy;
+        }
+      spin_unlock_irqrestore(&g_os_dma_lock, flags);
+      if (res.code != OS_OK)
+        {
+          *out_allocated = allocated;
+          return res;
+        }
+      if (win_name == NULL || win_name[0] == '\0')
+        {
+          *out_allocated = allocated;
+          return dma_res(OS_CONFIG_CONFLICT);
+        }
+
+      node = os_dma_priv_alloc_heap_slot(win_name, frag_counts[win_idx]++);
+      if (node == NULL)
+        {
+          *out_allocated = allocated;
+          return dma_res(OS_NO_MEMORY);
+        }
+      node->cpu_base = cpu_base;
+      node->dma_base = expected_dma;
+      node->size = size;
+      node->master_mask = master_mask;
+      node->cache_line_bytes = win_line;
+      node->cache_policy = win_policy;
+      node->preference = ve->preference;
+
+      flags = spin_lock_irqsave(&g_os_dma_lock);
+      conflict = os_dma_priv_heap_conflicts_locked(node->name, cpu_base, size);
+      spin_unlock_irqrestore(&g_os_dma_lock, flags);
+      if (conflict)
+        {
+          os_typed_free(node);
+          *out_allocated = allocated;
+          return dma_res(OS_CONFIG_CONFLICT);
+        }
+      for (j = 0u; j < allocated; j++)
+        {
+          if (os_typed_ascii_ieq(nodes[j]->name, node->name) ||
+              os_typed_spans_overlap(nodes[j]->cpu_base, nodes[j]->size,
+                                     cpu_base, size))
+            {
+              os_typed_free(node);
+              *out_allocated = allocated;
+              return dma_res(OS_CONFIG_CONFLICT);
+            }
+        }
+      nodes[allocated++] = node;
+    }
+
+  *out_allocated = allocated;
   return OS_RESULT_OK;
 }
 
@@ -1344,7 +1506,6 @@ os_result os_dma_apply_onchip_heaps(const os_onchip_heap_table_header *hdr)
   irqstate_t flags;
   os_result res;
   uint32_t i;
-  uint32_t j;
 
   if (os_typed_in_bad_thread_context())
     {
@@ -1405,82 +1566,11 @@ os_result os_dma_apply_onchip_heaps(const os_onchip_heap_table_header *hdr)
   entries = (const volatile os_onchip_heap_entry *)(uintptr_t)(
       (const volatile uint8_t *)vh + sizeof(os_onchip_heap_table_header));
 
-  for (i = 0u; i < count; i++)
+  res = build_onchip_heap_nodes(entries, count, win_count, frag_counts,
+                                nodes, &allocated);
+  if (res.code != OS_OK)
     {
-      const volatile os_onchip_heap_entry *ve = &entries[i];
-      const os_memory_window *w = NULL;
-      const char *win_name = NULL;
-      uint16_t win_line = 0u;
-      uint8_t win_policy = OS_CACHE_POLICY_NONE;
-      uint32_t win_idx = 0u;
-      uintptr_t expected_dma = 0u;
-      uintptr_t cpu_base = (uintptr_t)ve->cpu_base;
-      size_t size = (size_t)ve->size;
-      uint64_t master_mask = ve->master_mask;
-      bool conflict;
-      dma_heap_slot *node;
-
-      /* g_os_dma_topology_updating == true serves as an exclusive writer
-       * barrier keeping g_os_dma_view (and win_name) pinned until publish or
-       * failure; still take g_os_dma_lock around shared-state inspection.
-       */
-      flags = spin_lock_irqsave(&g_os_dma_lock);
-      res = os_dma_priv_validate_heap_window(
-        g_os_dma_windows, win_count, g_os_dma_cache_ops,
-        cpu_base, (uintptr_t)ve->dma_base, size, master_mask, true,
-        OS_PERMISSION_DENIED, &w, &win_idx, &expected_dma);
-      if (res.code == OS_OK)
-        {
-          win_name = w->name;
-          win_line = w->cache_line_bytes;
-          win_policy = w->cache_policy;
-        }
-      spin_unlock_irqrestore(&g_os_dma_lock, flags);
-      if (res.code != OS_OK)
-        {
-          goto fail;
-        }
-      if (win_name == NULL || win_name[0] == '\0')
-        {
-          res = dma_res(OS_CONFIG_CONFLICT);
-          goto fail;
-        }
-
-      node = os_dma_priv_alloc_heap_slot(win_name, frag_counts[win_idx]++);
-      if (node == NULL)
-        {
-          res = dma_res(OS_NO_MEMORY);
-          goto fail;
-        }
-      node->cpu_base = cpu_base;
-      node->dma_base = expected_dma;
-      node->size = size;
-      node->master_mask = master_mask;
-      node->cache_line_bytes = win_line;
-      node->cache_policy = win_policy;
-      node->preference = ve->preference;
-
-      flags = spin_lock_irqsave(&g_os_dma_lock);
-      conflict = os_dma_priv_heap_conflicts_locked(node->name, cpu_base, size);
-      spin_unlock_irqrestore(&g_os_dma_lock, flags);
-      if (conflict)
-        {
-          os_typed_free(node);
-          res = dma_res(OS_CONFIG_CONFLICT);
-          goto fail;
-        }
-      for (j = 0u; j < allocated; j++)
-        {
-          if (os_typed_ascii_ieq(nodes[j]->name, node->name) ||
-              os_dma_priv_ranges_overlap(nodes[j]->cpu_base, nodes[j]->size,
-                                         cpu_base, size))
-            {
-              os_typed_free(node);
-              res = dma_res(OS_CONFIG_CONFLICT);
-              goto fail;
-            }
-        }
-      nodes[allocated++] = node;
+      goto fail;
     }
 
   for (i = 0u; i < count; i++)
@@ -1501,8 +1591,7 @@ os_result os_dma_apply_onchip_heaps(const os_onchip_heap_table_header *hdr)
       os_dma_priv_publish_heap_locked(&tail_pp, nodes[i]);
     }
   g_os_dma_heap_count += count;
-  g_os_dma_topology_updating = false;
-  spin_unlock_irqrestore(&g_os_dma_lock, flags);
+  os_dma_priv_finish_topology_update_from_locked(flags);
 
   os_typed_free(nodes);
   os_typed_free(frag_counts);

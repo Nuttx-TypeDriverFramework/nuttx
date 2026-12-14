@@ -569,9 +569,12 @@ typedef struct mock_gfx2d_t
   uint32_t         fail_irq_at_call;   /* 1-based; 0 = disabled */
   os_result        fail_irq_res;
   uint32_t         open_calls;
+  uint32_t         open_ok_calls;
   uint32_t         close_calls;
   uint32_t         start_calls;
   uint32_t         abort_calls;
+  uint32_t         lifecycle_seq_count;
+  uint8_t          lifecycle_seq[16];
   uint32_t         max_log;
   uint32_t         log_count;
   os_gfx2d_hw_op   last_op;
@@ -637,25 +640,41 @@ static test_thread_ret_t TEST_THREAD_CALL mock_irq_worker(void *arg)
   return TEST_THREAD_RET_ZERO;
 }
 
+static void mock_record_lifecycle(mock_gfx2d_t *m, uint8_t ev)
+{
+  if (m->lifecycle_seq_count < 16u)
+    {
+      m->lifecycle_seq[m->lifecycle_seq_count++] = ev;
+    }
+}
+
 static os_result mock_session_open(os_gfx2d_backend *b)
 {
   mock_gfx2d_t *m = OS_CONTAINER_OF(b, mock_gfx2d_t, backend);
+  irqstate_t flags = spin_lock_irqsave(&m->lock);
   m->open_calls++;
+  mock_record_lifecycle(m, 1u);
   if (m->session_open_fail)
     {
+      spin_unlock_irqrestore(&m->lock, flags);
       return (os_result){ OS_IO_ERROR, OS_DOMAIN_GFX2D, 0u, 0u };
     }
+  m->open_ok_calls++;
+  spin_unlock_irqrestore(&m->lock, flags);
   return OS_RESULT_OK;
 }
 
 static void mock_session_close(os_gfx2d_backend *b)
 {
   mock_gfx2d_t *m = OS_CONTAINER_OF(b, mock_gfx2d_t, backend);
+  irqstate_t flags = spin_lock_irqsave(&m->lock);
   m->close_calls++;
+  mock_record_lifecycle(m, 2u);
   if (b->owner != NULL)
     {
       m->saw_faulted_in_session_close = b->owner->faulted;
     }
+  spin_unlock_irqrestore(&m->lock, flags);
 }
 
 static os_result mock_start(os_gfx2d_backend *b, const os_gfx2d_hw_op *op)
@@ -738,6 +757,7 @@ static os_result mock_abort_hw(os_gfx2d_backend *b)
 
   flags = spin_lock_irqsave(&m->lock);
   m->abort_calls++;
+  mock_record_lifecycle(m, 3u);
   fire_race = m->abort_fires_tcif_race && m->hw_active;
   wait_gate = m->abort_wait_gate;
   ret_timeout = m->abort_returns_timeout;
@@ -886,7 +906,7 @@ static int test_registration_and_lifecycle(void)
   TEST_CHECK(os_gfx2d_register_device(&bad_dev, NULL).code == OS_INVALID_ARGUMENT);
 
   bad_dev.family = OS_FAMILY_DISPLAY;
-  TEST_CHECK(os_gfx2d_register_device(&bad_dev, &bad_b).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_gfx2d_register_device(&bad_dev, &bad_b).code == OS_TYPE_MISMATCH);
   bad_dev.family = OS_FAMILY_GFX2D;
 
   bad_ops = g_mock_ops;
@@ -921,8 +941,19 @@ static int test_registration_and_lifecycle(void)
   TEST_CHECK(os_gfx2d_register_device(&bad_dev, &bad_b).code == OS_CONFIG_CONFLICT);
 
   TEST_CHECK(mock_setup_ex(false, ALL_CAPS, 1u, 1u, 65535u, false) == 0);
-  TEST_CHECK(g_mock.backend.info.surface_align_bytes == CACHE_LINE);
-  TEST_CHECK(g_mock.backend.info.batch_chunk_size == CONFIG_OS_GFX2D_BATCH_CHUNK);
+  TEST_CHECK(g_mock.backend.info.surface_align_bytes == 1u);
+  TEST_CHECK(g_mock.backend.info.batch_chunk_size == 0u);
+  {
+    os_gfx2d hinfo = OS_GFX2D_INVALID;
+    os_gfx2d_info eff_info;
+    TEST_CHECK(os_gfx2d_open_device(&g_dev_desc, &hinfo).code == OS_OK);
+    TEST_CHECK(os_gfx2d_get_info(hinfo, &eff_info).code == OS_OK);
+    TEST_CHECK(eff_info.surface_align_bytes == CACHE_LINE);
+    TEST_CHECK(eff_info.batch_chunk_size == CONFIG_OS_GFX2D_BATCH_CHUNK);
+    TEST_CHECK(os_gfx2d_close(hinfo, OS_DEADLINE_MS(100)).code == OS_OK);
+    g_mock.open_calls = 0u;
+    g_mock.close_calls = 0u;
+  }
 
   /* Open alias / path invalid & unbooted platform */
   TEST_CHECK(os_gfx2d_open(NULL, &h1).code == OS_INVALID_ARGUMENT);
@@ -1173,6 +1204,10 @@ static void hook_map_surf_on_op16(mock_gfx2d_t *m, uint32_t call_idx)
   if (call_idx == 16u && m->hook_surf != NULL)
     {
       m->hook_surf->_map_state = OS_SURFACE_MAP_STATE_RW;
+      m->hook_surf->_hw_dirty_y0 = 0u;
+      m->hook_surf->_hw_dirty_y1 = 0u;
+      m->hook_surf->_cpu_dirty_y0 = 0u;
+      m->hook_surf->_cpu_dirty_y1 = m->hook_surf->height;
     }
 }
 
@@ -1822,22 +1857,70 @@ static int test_timeout_race_and_fault_recovery(void)
   TEST_CHECK(g_mock.close_calls == 0u);
   TEST_CHECK(os_gfx2d_get_state(sb, &st).code == OS_OK && st.faulted);
 
-  /* Last close (1->0) runs session_close while faulted is still visible, then clears faulted */
+  /* [F8] Last close (1->0) while abort_hw() still fails MUST fail closed:
+   * skip session_close() and keep faulted latched; subsequent open() while
+   * abort_hw() still fails MUST fail OS_IO_ERROR without calling session_open().
+   */
   g_mock.saw_faulted_in_session_close = false;
   TEST_CHECK(os_gfx2d_close(sb, OS_DEADLINE_MS(50)).code == OS_OK);
-  TEST_CHECK(g_mock.close_calls == 1u && g_mock.saw_faulted_in_session_close);
-  TEST_CHECK(!g_dev_storage.faulted);
+  TEST_CHECK(g_mock.close_calls == 0u && g_dev_storage.faulted);
 
-  /* Re-open succeeds cleanly with fault cleared */
-  g_mock.async_mode = false;
+  {
+    uint32_t open_before = g_mock.open_calls;
+    TEST_CHECK(os_gfx2d_open_device(&g_dev_desc, &sc).code == OS_IO_ERROR);
+    TEST_CHECK(g_mock.open_calls == open_before && g_dev_storage.faulted);
+  }
+
+  /* Once abort_hw() succeeds, first open closes the deferred prior session,
+   * clears faulted, and then opens the new session cleanly.
+   */
   g_mock.abort_returns_timeout = false;
+  TEST_CHECK(os_gfx2d_open_device(&g_dev_desc, &sc).code == OS_OK);
+  TEST_CHECK(g_mock.close_calls == 1u && g_mock.open_calls == 2u &&
+             g_mock.open_ok_calls == 2u && g_mock.saw_faulted_in_session_close);
+  TEST_CHECK(os_gfx2d_get_state(sc, &st).code == OS_OK && !st.faulted);
+
+  /* Also verify faulted last-close when abort_hw() succeeds runs session_close()
+   * while faulted is visible and then clears faulted.
+   */
+  g_mock.abort_returns_timeout = true;
+  r = os_gfx2d_submit_batch(sc, cmds, 1u, &done, OS_DEADLINE_MS(10));
+  TEST_CHECK(r.code == OS_IO_ERROR && g_dev_storage.faulted);
+  g_mock.abort_returns_timeout = false;
+  g_mock.saw_faulted_in_session_close = false;
+  TEST_CHECK(os_gfx2d_close(sc, OS_DEADLINE_MS(50)).code == OS_OK);
+  TEST_CHECK(g_mock.close_calls == 2u && g_mock.open_ok_calls == 2u &&
+             g_mock.saw_faulted_in_session_close && !g_dev_storage.faulted);
+
+  /* Fresh synchronous reopen succeeds cleanly */
+  g_mock.async_mode = false;
   TEST_CHECK(os_gfx2d_open_device(&g_dev_desc, &sc).code == OS_OK);
   TEST_CHECK(os_gfx2d_get_state(sc, &st).code == OS_OK && !st.faulted);
   TEST_CHECK(os_gfx2d_submit_batch(sc, cmds, 1u, &done, OS_DEADLINE_MS(50)).code == OS_OK);
   TEST_CHECK(done == 1u);
 
-  TEST_CHECK(os_surface_free(&dst).code == OS_OK);
+  /* [C-Q1] family_reset while faulted & abort_hw() fails latches sticky
+   * quarantine, retains hw->owner + faulted, and rejects re-registration.
+   */
+  g_mock.async_mode = true;
+  g_mock.auto_complete_async = false;
+  g_mock.abort_returns_timeout = true;
+  r = os_gfx2d_submit_batch(sc, cmds, 1u, &done, OS_DEADLINE_MS(10));
+  TEST_CHECK(r.code == OS_IO_ERROR && g_dev_storage.faulted);
   TEST_CHECK(os_gfx2d_close(sc, OS_DEADLINE_MS(50)).code == OS_OK);
+  TEST_CHECK(g_dev_storage.faulted);
+  g_mock.close_calls = 0u;
+  os_gfx2d_family_reset();
+  TEST_CHECK(g_mock.close_calls == 0u);
+  TEST_CHECK(g_dev_storage.faulted);
+  TEST_CHECK(g_mock.backend.owner == &g_dev_storage);
+  TEST_CHECK(os_gfx2d_register_device(&g_dev_desc, &g_mock.backend).code ==
+             OS_BUSY);
+
+  TEST_CHECK(os_surface_free(&dst).code == OS_OK);
+  g_mock.abort_returns_timeout = false;
+  g_mock.backend.owner = NULL;
+  memset(&g_dev_storage, 0, sizeof(g_dev_storage));
   mock_teardown();
   return 0;
 }
@@ -2248,11 +2331,12 @@ static int test_w2_gfx_2_reregister_and_isr_guard(void)
   TEST_CHECK(os_gfx2d_register_device(&g_dev_desc, &alt_mock.backend).code == OS_OK);
   TEST_CHECK(g_mock.backend.owner == NULL);
   TEST_CHECK(alt_mock.backend.owner == &g_dev_storage &&
-             alt_mock.backend.info.batch_chunk_size == CONFIG_OS_GFX2D_BATCH_CHUNK);
+             alt_mock.backend.info.batch_chunk_size == 0u);
   TEST_CHECK(os_gfx2d_open_device(&g_dev_desc, &h).code == OS_OK);
   TEST_CHECK(alt_mock.open_calls == 1u);
   TEST_CHECK(os_gfx2d_get_info(h, &info).code == OS_OK &&
-             info.clock_hz == 123456789u);
+             info.clock_hz == 123456789u &&
+             info.batch_chunk_size == CONFIG_OS_GFX2D_BATCH_CHUNK);
 
   /* Late on_done() from detached old_hw MUST be ignored and leave alt_mock's batch intact */
   {
@@ -2437,6 +2521,107 @@ static int test_w2_gfx_3_surface_desc_and_atomic_batch(void)
   return 0;
 }
 
+/* =========================================================================
+ * 13. [D2-P1-1] Faulted Recovery on_first_open Session Open/Close Balance
+ * =========================================================================
+ */
+
+static int test_d2_p1_1_faulted_recovery_session_balance(void)
+{
+  os_gfx2d h1 = OS_GFX2D_INVALID;
+  os_gfx2d h2 = OS_GFX2D_INVALID;
+  os_surface dst;
+  os_surface_spec sp = { 8u, 4u, OS_PIXEL_FMT_ARGB8888 };
+  os_gfx2d_cmd cmd;
+  os_gfx2d_state st;
+  uint32_t done = 0u;
+  os_result r;
+
+  /* (a) Faulted on_last_close (skipped session_close) followed by successful
+   * recovery on_first_open invokes abort_hw -> session_close -> session_open
+   * and maintains exact 1:1 open/close balance.
+   */
+  TEST_CHECK(mock_setup_ex(false, ALL_CAPS, 1u, 1u, 65535u, false) == 0);
+  g_mock.async_mode = true;
+  g_mock.auto_complete_async = false;
+  TEST_CHECK(os_gfx2d_open_device(&g_dev_desc, &h1).code == OS_OK);
+  TEST_CHECK(os_gfx2d_surface_alloc(h1, &sp, OS_DMA_ALLOC_FAST, &dst).code == OS_OK);
+
+  memset(&cmd, 0, sizeof(cmd));
+  cmd.op = OS_GFX2D_OP_FILL;
+  cmd.dst = &dst;
+  cmd.rect = (os_rect){ 0u, 0u, 4u, 2u };
+  cmd.u.fill.color_argb8888 = 0xFF112233u;
+
+  g_mock.abort_returns_timeout = true;
+  r = os_gfx2d_submit_batch(h1, &cmd, 1u, &done, OS_DEADLINE_MS(10));
+  TEST_CHECK(r.code == OS_IO_ERROR && g_dev_storage.faulted);
+  TEST_CHECK(os_gfx2d_close(h1, OS_DEADLINE_MS(50)).code == OS_OK);
+  TEST_CHECK(g_mock.open_ok_calls == 1u && g_mock.close_calls == 0u &&
+             g_dev_storage.faulted);
+
+  /* Clear lifecycle trace right before recovery open */
+  g_mock.lifecycle_seq_count = 0u;
+  g_mock.saw_faulted_in_session_close = false;
+  g_mock.abort_returns_timeout = false;
+  TEST_CHECK(os_gfx2d_open_device(&g_dev_desc, &h2).code == OS_OK);
+  TEST_CHECK(g_mock.lifecycle_seq_count == 3u &&
+             g_mock.lifecycle_seq[0] == 3u &&
+             g_mock.lifecycle_seq[1] == 2u &&
+             g_mock.lifecycle_seq[2] == 1u);
+  TEST_CHECK(g_mock.saw_faulted_in_session_close && !g_dev_storage.faulted);
+  TEST_CHECK(g_mock.open_calls == 2u && g_mock.open_ok_calls == 2u &&
+             g_mock.close_calls == 1u);
+  TEST_CHECK(os_gfx2d_get_state(h2, &st).code == OS_OK && !st.faulted);
+
+  TEST_CHECK(os_gfx2d_close(h2, OS_DEADLINE_MS(50)).code == OS_OK);
+  TEST_CHECK(g_mock.open_calls == 2u && g_mock.open_ok_calls == 2u &&
+             g_mock.close_calls == 2u);
+
+  /* (b) Faulted on_last_close followed by recovery on_first_open where
+   * session_open() fails: prior session MUST already be cleanly closed
+   * (balanced open_ok_calls == close_calls) with zero leak across family_reset.
+   */
+  TEST_CHECK(os_gfx2d_open_device(&g_dev_desc, &h1).code == OS_OK);
+  TEST_CHECK(g_mock.open_ok_calls == 3u && g_mock.close_calls == 2u);
+
+  g_mock.abort_returns_timeout = true;
+  r = os_gfx2d_submit_batch(h1, &cmd, 1u, &done, OS_DEADLINE_MS(10));
+  TEST_CHECK(r.code == OS_IO_ERROR && g_dev_storage.faulted);
+  TEST_CHECK(os_gfx2d_close(h1, OS_DEADLINE_MS(50)).code == OS_OK);
+  TEST_CHECK(g_mock.open_ok_calls == 3u && g_mock.close_calls == 2u &&
+             g_dev_storage.faulted);
+
+  g_mock.lifecycle_seq_count = 0u;
+  g_mock.saw_faulted_in_session_close = false;
+  g_mock.abort_returns_timeout = false;
+  g_mock.session_open_fail = true;
+  TEST_CHECK(os_gfx2d_open_device(&g_dev_desc, &h2).code == OS_IO_ERROR);
+  TEST_CHECK(h2.v == 0u);
+  TEST_CHECK(g_mock.lifecycle_seq_count == 3u &&
+             g_mock.lifecycle_seq[0] == 3u &&
+             g_mock.lifecycle_seq[1] == 2u &&
+             g_mock.lifecycle_seq[2] == 1u);
+  TEST_CHECK(g_mock.saw_faulted_in_session_close && !g_dev_storage.faulted);
+  TEST_CHECK(g_mock.open_ok_calls == 3u && g_mock.close_calls == 3u);
+
+  /* family_reset must NOT double-close or quarantine after clean prior close */
+  os_gfx2d_family_reset();
+  TEST_CHECK(g_mock.open_ok_calls == 3u && g_mock.close_calls == 3u &&
+             g_mock.backend.owner == NULL);
+
+  /* Fresh re-register + open + close works with exact 1:1 balance */
+  g_mock.session_open_fail = false;
+  TEST_CHECK(os_gfx2d_register_device(&g_dev_desc, &g_mock.backend).code == OS_OK);
+  TEST_CHECK(os_gfx2d_open_device(&g_dev_desc, &h2).code == OS_OK);
+  TEST_CHECK(os_gfx2d_close(h2, OS_DEADLINE_MS(50)).code == OS_OK);
+  TEST_CHECK(g_mock.open_ok_calls == 4u && g_mock.close_calls == 4u);
+
+  TEST_CHECK(os_surface_free(&dst).code == OS_OK);
+  mock_teardown();
+  return 0;
+}
+
 int main(void)
 {
   TEST_CHECK(test_registration_and_lifecycle() == 0);
@@ -2454,7 +2639,8 @@ int main(void)
   TEST_CHECK(test_w2_gfx_1_fifo_gate_and_reset_drain() == 0);
   TEST_CHECK(test_w2_gfx_2_reregister_and_isr_guard() == 0);
   TEST_CHECK(test_w2_gfx_3_surface_desc_and_atomic_batch() == 0);
+  TEST_CHECK(test_d2_p1_1_faulted_recovery_session_balance() == 0);
 
-  printf("PASS: test_gfx2d_family (all 15 suites passed)\n");
+  printf("PASS: test_gfx2d_family (all 16 suites passed)\n");
   return 0;
 }

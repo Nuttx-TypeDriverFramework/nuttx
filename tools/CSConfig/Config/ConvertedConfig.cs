@@ -95,15 +95,22 @@ public sealed partial class ConvertedConfig
 
         if (options.HardwareFacts != null)
         {
-            var missing = options.HardwareFacts.Symbols.Values
+            var missingSymbols = options.HardwareFacts.Symbols.Values
                 .Where(s => !model.symbols.ContainsKey(s.Name))
                 .ToArray();
-            if (missing.Length > 0)
+            var missingRequirements = options.HardwareFacts.Requirements.Values
+                .Where(r => r.Required &&
+                            !model.symbols.ContainsKey(r.Symbol) &&
+                            !options.HardwareFacts.Symbols.ContainsKey(r.Symbol))
+                .ToArray();
+            if (missingSymbols.Length > 0 || missingRequirements.Length > 0)
             {
                 model.Register(options.HardwareSymbolsSource, menu =>
                 {
-                    foreach (var sym in missing)
+                    foreach (var sym in missingSymbols)
                         DefineHardwareSymbol(menu, sym);
+                    foreach (var req in missingRequirements)
+                        menu.Config<bool>(req.Symbol);
                 });
                 model.ReadFile(options.HardwareSymbolsSource, null);
             }

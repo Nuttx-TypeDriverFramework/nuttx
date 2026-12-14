@@ -1,6 +1,3 @@
-using System.Reflection;
-using System.Text;
-using System.Text.RegularExpressions;
 using CSConfig.Config;
 using CSConfig.Runtime;
 
@@ -17,27 +14,35 @@ namespace CSConfig.NuttX
 {
     internal static class NuttXSidecarProvider
     {
-        public static string DefaultRepoRoot { get; } = ResolveDefaultRepoRoot();
-
-        private static string ResolveDefaultRepoRoot()
+        public static string? TryResolveDefaultRepoRoot()
         {
-            foreach (var attr in typeof(NuttXSidecarProvider).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>())
-            {
-                if (attr.Key == "CSConfig.RepoRoot" && !string.IsNullOrWhiteSpace(attr.Value) &&
-                    Directory.Exists(Path.Combine(attr.Value, "nuttx")))
-                {
-                    return Path.GetFullPath(attr.Value);
-                }
-            }
+            if (TryFindRepoRootFrom(Directory.GetCurrentDirectory()) is { } fromCwd)
+                return fromCwd;
+            return TryFindRepoRootFrom(AppContext.BaseDirectory);
+        }
 
-            for (string? cur = Directory.GetCurrentDirectory(); cur != null; cur = Path.GetDirectoryName(cur))
+        public static string? TryResolveRepoRootFromPath(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                return null;
+            string full = Path.GetFullPath(path);
+            string? start = File.Exists(full) ? Path.GetDirectoryName(full) : full;
+            return TryFindRepoRootFrom(start);
+        }
+
+        private static string? TryFindRepoRootFrom(string? startDirectory)
+        {
+            for (string? cur = startDirectory; !string.IsNullOrWhiteSpace(cur); cur = Path.GetDirectoryName(cur))
             {
                 if (File.Exists(Path.Combine(cur, "nuttx", "CSConfig.cs")))
                     return Path.GetFullPath(cur);
             }
-
-            throw new InvalidOperationException("Cannot locate NuttX repository root for CSConfig sidecar catalog.");
+            return null;
         }
+
+        public static string DefaultRepoRoot =>
+            TryResolveDefaultRepoRoot()
+            ?? throw new InvalidOperationException("Cannot locate NuttX repository root for CSConfig sidecar catalog.");
 
         public static string ResolveRepoRoot(string? repoRoot)
         {
@@ -49,10 +54,6 @@ namespace CSConfig.NuttX
                 throw new DirectoryNotFoundException($"Invalid NuttX repository root: {repoRoot}");
             return full;
         }
-
-        private static readonly Regex PromptlessBoolConfigRegex =
-            new(@"\bConfig<bool>\s*\(\s*""([A-Z0-9_]+)""\s*\)(?![^;]*\.Prompt\s*\()",
-                RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.Singleline);
 
         public static IReadOnlyList<SidecarRootSpec> CreateRepoRoots(string? repoRoot)
         {
@@ -73,38 +74,16 @@ namespace CSConfig.NuttX
             string? repoRoot,
             IEnumerable<(string LogicalPrefix, string DirectoryPath)>? selectedModuleRoots = null)
         {
-            var found = new Dictionary<string, string>(StringComparer.Ordinal);
-            void ScanDirectory(string rootDir, string logicalPrefix, bool stopAtNestedModule)
-            {
-                if (!Directory.Exists(rootDir))
-                    return;
-                string fullRoot = Path.GetFullPath(rootDir);
-                var pending = new Stack<string>();
-                pending.Push(fullRoot);
-                while (pending.Count > 0)
-                {
-                    string curDir = pending.Pop();
-                    foreach (string file in Directory.EnumerateFiles(curDir, "CSConfig*.cs", SearchOption.TopDirectoryOnly))
-                    {
-                        string rel = Path.GetRelativePath(fullRoot, file).Replace('\\', '/');
-                        string logical = $"{logicalPrefix}/{rel}";
-                        string text = File.ReadAllText(file, Encoding.UTF8);
-                        foreach (Match m in PromptlessBoolConfigRegex.Matches(text))
-                            found.TryAdd(m.Groups[1].Value, logical);
-                    }
+            var specs = new List<SidecarRootSpec>();
 
-                    foreach (string subDir in Directory.EnumerateDirectories(curDir))
-                    {
-                        string name = Path.GetFileName(subDir);
-                        if (name.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
-                            name.Equals("obj", StringComparison.OrdinalIgnoreCase) ||
-                            name.Equals("build", StringComparison.OrdinalIgnoreCase))
-                            continue;
-                        if (stopAtNestedModule && File.Exists(Path.Combine(subDir, "module.json")))
-                            continue;
-                        pending.Push(subDir);
-                    }
-                }
+            static string? ResolveTypedDir(string? root)
+            {
+                if (string.IsNullOrWhiteSpace(root))
+                    return null;
+                string fullRepo = Path.GetFullPath(root);
+                return Directory.Exists(Path.Combine(fullRepo, "nuttx"))
+                    ? Path.Combine(fullRepo, "nuttx", "drivers", "typed")
+                    : Path.Combine(fullRepo, "drivers", "typed");
             }
 
             if (selectedModuleRoots != null)
@@ -112,36 +91,33 @@ namespace CSConfig.NuttX
                 bool scannedTyped = false;
                 foreach (var (prefix, dir) in selectedModuleRoots)
                 {
-                    bool isTyped = string.Equals(prefix, "nuttx/drivers/typed", StringComparison.Ordinal);
-                    if (isTyped)
+                    if (string.Equals(prefix, "nuttx/drivers/typed", StringComparison.Ordinal))
                         scannedTyped = true;
-                    ScanDirectory(dir, prefix, stopAtNestedModule: prefix.StartsWith("modules/", StringComparison.Ordinal));
+                    bool stopAtNested = prefix.StartsWith("modules/", StringComparison.Ordinal);
+                    specs.Add(new SidecarRootSpec(
+                        prefix,
+                        dir,
+                        StopAtMarkerFile: stopAtNested,
+                        MarkerFileName: stopAtNested ? "module.json" : null));
                 }
 
-                if (!scannedTyped && !string.IsNullOrWhiteSpace(repoRoot))
-                {
-                    string fullRepo = Path.GetFullPath(repoRoot);
-                    string typedDir = Directory.Exists(Path.Combine(fullRepo, "nuttx"))
-                        ? Path.Combine(fullRepo, "nuttx", "drivers", "typed")
-                        : Path.Combine(fullRepo, "drivers", "typed");
-                    ScanDirectory(typedDir, "nuttx/drivers/typed", stopAtNestedModule: false);
-                }
+                if (!scannedTyped && ResolveTypedDir(repoRoot) is { } typedDir && Directory.Exists(typedDir))
+                    specs.Add(new SidecarRootSpec("nuttx/drivers/typed", typedDir));
             }
             else if (!string.IsNullOrWhiteSpace(repoRoot))
             {
                 string fullRepo = Path.GetFullPath(repoRoot);
-                string typedDir = Directory.Exists(Path.Combine(fullRepo, "nuttx"))
-                    ? Path.Combine(fullRepo, "nuttx", "drivers", "typed")
-                    : Path.Combine(fullRepo, "drivers", "typed");
-                ScanDirectory(typedDir, "nuttx/drivers/typed", stopAtNestedModule: false);
+                if (ResolveTypedDir(fullRepo) is { } typedDir && Directory.Exists(typedDir))
+                    specs.Add(new SidecarRootSpec("nuttx/drivers/typed", typedDir));
 
                 string modulesDir = Path.Combine(fullRepo, "modules");
-                ScanDirectory(modulesDir, "modules", stopAtNestedModule: false);
+                if (Directory.Exists(modulesDir))
+                    specs.Add(new SidecarRootSpec("modules", modulesDir));
             }
 
-            return found.OrderBy(kv => kv.Key, StringComparer.Ordinal)
-                .Select(kv => (kv.Key, kv.Value))
-                .ToArray();
+            return specs.Count == 0
+                ? []
+                : SidecarInspector.DiscoverUnselectedPromptlessBoolSymbols(specs);
         }
 
         public static string GetExternalSymbolsPath(string? repoRoot)
@@ -175,7 +151,10 @@ namespace CSConfig.NuttX
             return SidecarCompiler.BuildCatalog(specs, externalSymbolsPath, extraInputs);
         }
 
-        public static ConfigModule[] LoadModulesFromDllPath(string dllPath, string? immutableCacheDllPath = null) =>
-            SidecarCompiler.LoadModulesFromDllPath(dllPath, immutableCacheDllPath);
+        public static ConfigModule[] LoadModulesFromDllPath(
+            string dllPath,
+            string? immutableCacheDllPath = null,
+            string? expectedSha256 = null) =>
+            SidecarCompiler.LoadModulesFromDllPath(dllPath, immutableCacheDllPath, expectedSha256);
     }
 }

@@ -1,7 +1,7 @@
 # 强类型硬件真随机数外设族（`OS_FAMILY_RNG`）与 STM32H7 TRNG 设计规范
 
 > **文档状态**：**Gate A Design Specification v2（Gate A Round 1 双独立评审全量闭环版）**  
-> **对齐基线**：[PRODUCT-ARCHITECTURE.md](../PRODUCT-ARCHITECTURE.md)、[v2-requirements.md](../v2-requirements.md)（DEC-1..17）、[nuttx/AGENTS.md](../../../AGENTS.md)、[designs/crc.md](crc.md)（无状态/共享多会话同步加速族黄金样板）、[designs/rtc.md](rtc.md)（OS 桥接策略正交分离参考）  
+> **对齐基线**：[PRODUCT-ARCHITECTURE.md](../PRODUCT-ARCHITECTURE.md)、[v2-requirements.md](../v2-requirements.md)（DEC-1..17）、[nuttx/AGENTS.md](../../../../AGENTS.md)、[designs/crc.md](crc.md)（无状态/共享多会话同步加速族黄金样板）、[designs/rtc.md](rtc.md)（OS 桥接策略正交分离参考）  
 > **锁定框架标识**：**`OS_FAMILY_RNG = 24u`**（`nuttx/include/nuttx/typed/types.h` 紧接 `OS_FAMILY_CRC = 23u`）、**`OS_DOMAIN_RNG = 23u`**（紧接 `OS_DOMAIN_INPUT = 22u`）、启动层级 **`OS_INIT_LEVEL_BUS = 30u`**、卸载秩 **`TeardownOrder = 51`**（位于 `crc = 50` 与 `wdt = 52` 之间）、**`IsSessionParked = true`**（零活跃会话时彻底门控关闭外设与 AHB2 时钟，零待机功耗）  
 > **核心原则**：**共享多会话动态元数据（控制面 `open` 调 `os_typed_zalloc`，热路径 0 堆分配）· PI 互斥锁 `hw_lock` + 256 B 抢占分片 + 有限 `deadline` + 跨任务 `os_rng_abort()` + 锁外排空 `os_rng_close()` · 失败全量强制防优化清零（Zeroize，杜绝半填充弱熵与 `.bss`/栈残留泄露）· 100% 实仓核实 STM32H743（RM0433 经典 TRNG）与 STM32H723（RM0468 `RNG_VER_3_2` NIST SP800-90B 调理 TRNG）硅片及 ST HAL 8 项缺陷/陷阱封堵 · 100% ST 官方 `HAL_RNG_*`（零裸寄存器写，物理剔除缺陷 `stm32h7xx_hal_rng_ex.c`）· 零 `void*` 跨 ISA 中立 API · 零 `boot.c`/`dtb_decode.c`/`NuttXFamilyRegistry.cs`/上游 NuttX 改动**。
 

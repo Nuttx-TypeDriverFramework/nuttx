@@ -87,10 +87,11 @@ typedef struct os_dac_backend_ops
 struct os_dac_backend
 {
   const os_dac_backend_ops *ops;
+  os_dac_dev               *owner;
 };
 
-os_dac_dev *os_dac_backend_register(const os_device_desc *dev,
-                                    os_dac_backend *hw);
+os_result os_dac_register_device(const os_device_desc *dev,
+                                 os_dac_backend *hw);
 void os_dac_family_reset(void);
 
 /* ISR-safe backend notification for HT / TC / UNDERRUN / DMA_ERROR events */

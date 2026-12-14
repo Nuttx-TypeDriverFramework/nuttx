@@ -1,3 +1,6 @@
+#include <nuttx/config.h>
+
+#include <drivers/typed/usb/usb_ep_halt_internal.h>
 #include <drivers/typed/usb/usb_msc_internal.h>
 
 #include <string.h>
@@ -39,6 +42,35 @@ static void msc_copy_padded_ascii(uint8_t *dst, size_t dst_len, const char *src)
     }
 }
 
+static uint8_t msc_opcode_min_cb_len(uint8_t opcode)
+{
+  switch (opcode)
+    {
+      case OS_USB_SCSI_INQUIRY:
+      case OS_USB_SCSI_REQUEST_SENSE:
+      case OS_USB_SCSI_MODE_SENSE_6:
+      case OS_USB_SCSI_PREVENT_ALLOW_REMOVAL:
+      case OS_USB_SCSI_START_STOP_UNIT:
+      case OS_USB_SCSI_TEST_UNIT_READY:
+        return 6u;
+
+      case OS_USB_SCSI_READ_FORMAT_CAPACITIES:
+      case OS_USB_SCSI_MODE_SENSE_10:
+      case OS_USB_SCSI_READ_CAPACITY_10:
+      case OS_USB_SCSI_READ_10:
+      case OS_USB_SCSI_WRITE_10:
+      case OS_USB_SCSI_VERIFY_10:
+      case OS_USB_SCSI_SYNCHRONIZE_CACHE_10:
+        return 10u;
+
+      case OS_USB_SCSI_REPORT_LUNS:
+        return 12u;
+
+      default:
+        return 0u;
+    }
+}
+
 static bool msc_rw10_range_valid(uint32_t start_lba,
                                  uint32_t blocks,
                                  uint64_t cap_sectors)
@@ -72,6 +104,28 @@ static void msc_set_sense(struct os_usb_msc_port *port,
                           uint8_t ascq)
 {
   msc_set_sense_checked(port, false, 0u, sk, asc, ascq);
+}
+
+static os_result msc_fail_nodata(struct os_usb_msc_port *port,
+                                 const msc_cbw_info *info,
+                                 uint8_t sk,
+                                 uint8_t asc,
+                                 uint8_t ascq,
+                                 const msc_xfer_ctx *ctx)
+{
+  msc_set_sense(port, sk, asc, ascq);
+  return msc_complete_nodata(port, info, OS_USB_MSC_CSW_STATUS_FAILED, ctx);
+}
+
+static void msc_idle_fail_nodata(struct os_usb_msc_port *port,
+                                 const msc_cbw_info *info,
+                                 uint32_t conn_gen,
+                                 uint8_t sk,
+                                 uint8_t asc,
+                                 uint8_t ascq)
+{
+  msc_set_sense_checked(port, true, conn_gen, sk, asc, ascq);
+  msc_idle_complete_nodata(port, info, OS_USB_MSC_CSW_STATUS_FAILED, conn_gen);
 }
 
 static bool msc_check_media_ready_locked(struct os_usb_msc_port *port)
@@ -293,6 +347,60 @@ static msc_ctrl_scsi_result msc_build_ctrl_scsi_resp(
  * Idle Empty-Slot CBW Responder (When No Application Holds an Open Handle)
  * ========================================================================= */
 
+noinline_function static bool msc_handle_ctrl_scsi_idle(
+  struct os_usb_msc_port *port,
+  const msc_cbw_info *info,
+  uint16_t active_mps,
+  uint32_t conn_gen)
+{
+  uint8_t resp[MSC_SCSI_MAX_CTRL_RESP_LEN];
+  uint32_t resp_len = 0u;
+  msc_ctrl_scsi_result ctrl_res;
+
+  ctrl_res = msc_build_ctrl_scsi_resp(port, info, true, conn_gen,
+                                      resp, &resp_len);
+  if (ctrl_res == MSC_CTRL_SCSI_DATA_IN)
+    {
+      msc_idle_send_data_in(port, info, resp, resp_len, active_mps, conn_gen);
+      return true;
+    }
+  if (ctrl_res == MSC_CTRL_SCSI_FAILED)
+    {
+      msc_idle_complete_nodata(port, info, OS_USB_MSC_CSW_STATUS_FAILED,
+                               conn_gen);
+      return true;
+    }
+
+  return false;
+}
+
+noinline_function static bool msc_handle_ctrl_scsi_active(
+  struct os_usb_msc_port *port,
+  const msc_cbw_info *info,
+  const msc_xfer_ctx *ctx,
+  os_result *out_res)
+{
+  uint8_t resp[MSC_SCSI_MAX_CTRL_RESP_LEN];
+  uint32_t resp_len = 0u;
+  msc_ctrl_scsi_result ctrl_res;
+
+  ctrl_res = msc_build_ctrl_scsi_resp(port, info, false, ctx->conn_gen,
+                                      resp, &resp_len);
+  if (ctrl_res == MSC_CTRL_SCSI_DATA_IN)
+    {
+      *out_res = msc_complete_small_in(port, info, resp, resp_len, ctx);
+      return true;
+    }
+  if (ctrl_res == MSC_CTRL_SCSI_FAILED)
+    {
+      *out_res = msc_complete_nodata(port, info, OS_USB_MSC_CSW_STATUS_FAILED,
+                                     ctx);
+      return true;
+    }
+
+  return false;
+}
+
 void msc_idle_handle_cbw(struct os_usb_msc_port *port,
                          uint32_t rx_len,
                          const uint8_t cbw[OS_USB_MSC_CBW_LEN],
@@ -301,9 +409,7 @@ void msc_idle_handle_cbw(struct os_usb_msc_port *port,
 {
   usb_msc_sync_priv *priv = msc_priv(port);
   msc_cbw_info info;
-  uint8_t resp[MSC_SCSI_MAX_CTRL_RESP_LEN];
-  uint32_t resp_len = 0u;
-  msc_ctrl_scsi_result ctrl_res;
+  uint8_t min_cb_len;
   irqstate_t flags;
 
   if (!msc_parse_cbw(rx_len, cbw, &info))
@@ -321,17 +427,17 @@ void msc_idle_handle_cbw(struct os_usb_msc_port *port,
   port->cmd_count++;
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  ctrl_res = msc_build_ctrl_scsi_resp(port, &info, true, conn_gen,
-                                      resp, &resp_len);
-  if (ctrl_res == MSC_CTRL_SCSI_DATA_IN)
+  min_cb_len = msc_opcode_min_cb_len(info.opcode);
+  if (min_cb_len != 0u && info.cb_len < min_cb_len)
     {
-      msc_idle_send_data_in(port, &info, resp, resp_len, active_mps, conn_gen);
+      msc_idle_fail_nodata(port, &info, conn_gen,
+                           OS_USB_SCSI_SENSE_ILLEGAL_REQUEST,
+                           OS_USB_SCSI_ASC_INVALID_FIELD_IN_CDB, 0u);
       return;
     }
-  if (ctrl_res == MSC_CTRL_SCSI_FAILED)
+
+  if (msc_handle_ctrl_scsi_idle(port, &info, active_mps, conn_gen))
     {
-      msc_idle_complete_nodata(port, &info, OS_USB_MSC_CSW_STATUS_FAILED,
-                               conn_gen);
       return;
     }
 
@@ -438,6 +544,14 @@ static bool msc_prepare_rw10_locked(struct os_usb_msc_port *port,
 
   plan->start_lba = os_usb_get_be32(&info->cdb[2]);
   plan->blocks = (uint32_t)os_usb_get_be16(&info->cdb[7]);
+  if (!msc_rw10_range_valid(plan->start_lba, plan->blocks, cap_sectors))
+    {
+      *early_res = msc_fail_nodata(port, info,
+                                   OS_USB_SCSI_SENSE_ILLEGAL_REQUEST,
+                                   OS_USB_SCSI_ASC_LBA_OUT_OF_RANGE, 0u, ctx);
+      return false;
+    }
+
   if (plan->blocks == 0u)
     {
       *early_res = msc_complete_nodata(port, info,
@@ -446,13 +560,11 @@ static bool msc_prepare_rw10_locked(struct os_usb_msc_port *port,
     }
 
   dev_bytes64 = (uint64_t)plan->blocks * (uint64_t)plan->sec_bytes;
-  if (!msc_rw10_range_valid(plan->start_lba, plan->blocks, cap_sectors) ||
-      dev_bytes64 > UINT32_MAX)
+  if (dev_bytes64 > UINT32_MAX)
     {
-      msc_set_sense(port, OS_USB_SCSI_SENSE_ILLEGAL_REQUEST,
-                    OS_USB_SCSI_ASC_LBA_OUT_OF_RANGE, 0u);
-      *early_res = msc_complete_nodata(port, info,
-                                       OS_USB_MSC_CSW_STATUS_FAILED, ctx);
+      *early_res = msc_fail_nodata(port, info,
+                                   OS_USB_SCSI_SENSE_ILLEGAL_REQUEST,
+                                   OS_USB_SCSI_ASC_LBA_OUT_OF_RANGE, 0u, ctx);
       return false;
     }
 
@@ -526,7 +638,7 @@ static os_result msc_read10_single_locked(struct os_usb_msc_port *port,
       rres = os_block_read(plan->blk,
                            (uint64_t)plan->start_lba + (uint64_t)done_secs,
                            port->config.io_buf, chunk_secs,
-                           OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS));
+                           chunk_dl);
       if (rres.code != OS_OK)
         {
           msc_handle_block_err_locked(port, rres.code, false);
@@ -551,7 +663,8 @@ static os_result msc_read10_single_locked(struct os_usb_msc_port *port,
   return OS_RESULT_OK;
 }
 
-static os_result msc_read10_pingpong_locked(struct os_usb_msc_port *port,
+noinline_function static os_result msc_read10_pingpong_locked(
+  struct os_usb_msc_port *port,
                                             const msc_cbw_info *info,
                                             const msc_rw10_plan *plan,
                                             const msc_xfer_ctx *ctx,
@@ -574,7 +687,7 @@ static os_result msc_read10_pingpong_locked(struct os_usb_msc_port *port,
 
   /* Prime pipeline with chunk 0 */
   rres = os_block_read(plan->blk, (uint64_t)plan->start_lba, bufs[0], cur_secs,
-                       OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS));
+                       chunk_dl);
   if (rres.code != OS_OK)
     {
       msc_handle_block_err_locked(port, rres.code, false);
@@ -607,7 +720,7 @@ static os_result msc_read10_pingpong_locked(struct os_usb_msc_port *port,
           next_rres = os_block_read(
             plan->blk, (uint64_t)plan->start_lba + (uint64_t)next_done,
             bufs[cur ^ 1u], next_secs,
-            OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS));
+            msc_io_deadline(ctx));
         }
 
       /* 3) Complete in-flight Bulk IN transfer first */
@@ -645,7 +758,8 @@ static os_result msc_read10_pingpong_locked(struct os_usb_msc_port *port,
   return OS_RESULT_OK;
 }
 
-static os_result msc_exec_read10_locked(struct os_usb_msc_port *port,
+noinline_function static os_result msc_exec_read10_locked(
+  struct os_usb_msc_port *port,
                                         const msc_cbw_info *info,
                                         const msc_xfer_ctx *ctx)
 {
@@ -726,6 +840,7 @@ static os_result msc_write10_drain_tail_locked(struct os_usb_msc_port *port,
   uint8_t ep_out = os_usb_ep_addr_out(port->config.ep_bulk_out);
   uint32_t usb_rx_total = rx_total;
   bool tail_handled = false;
+  bool already_aborted = false;
   bool need_tail_await = false;
   irqstate_t flags;
 
@@ -756,7 +871,10 @@ static os_result msc_write10_drain_tail_locked(struct os_usb_msc_port *port,
     {
       uint32_t tail_got = 0u;
       os_result tail_res = msc_await_data_out(
-        port, ctx, OS_DEADLINE_MS(MSC_WRITE_TAIL_GRACE_MS), &tail_got);
+        port, ctx,
+        msc_clamp_deadline_ms(msc_io_deadline(ctx),
+                              OS_USB_MSC_WRITE_TAIL_GRACE_MS),
+        &tail_got);
 
       if (tail_res.code == OS_OK)
         {
@@ -773,11 +891,17 @@ static os_result msc_write10_drain_tail_locked(struct os_usb_msc_port *port,
             }
           return tail_res;
         }
+      else
+        {
+          /* msc_await_data_xfer() already aborted the endpoint on error. */
+          already_aborted = true;
+        }
     }
 
-  if (!tail_handled)
+  if (!tail_handled && !already_aborted)
     {
       os_usb_dev_port *abort_parent = NULL;
+      uint32_t halt_seq = 0u;
 
       flags = spin_lock_irqsave(&priv->sync.session.lock);
       if (msc_is_conn_live_locked(port, ctx->conn_gen) &&
@@ -789,16 +913,26 @@ static os_result msc_write10_drain_tail_locked(struct os_usb_msc_port *port,
             }
           else
             {
-              port->data_out_done = false;
-              port->data_out_xferred = 0u;
+              abort_parent = port->parent;
+              if (abort_parent != NULL)
+                {
+                  halt_seq = usb_dev_ep_halt_seq_acq(abort_parent, ep_out);
+                }
             }
-          abort_parent = port->parent;
         }
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
       if (abort_parent != NULL)
         {
-          os_usb_dev_ep_abort(abort_parent, ep_out);
+          (void)usb_dev_ep_abort_if_seq(abort_parent, ep_out, ctx->ep_out_gen,
+                                        halt_seq);
+          flags = spin_lock_irqsave(&priv->sync.session.lock);
+          if (msc_is_conn_live_locked(port, ctx->conn_gen))
+            {
+              port->data_out_done = false;
+              port->data_out_xferred = 0u;
+            }
+          spin_unlock_irqrestore(&priv->sync.session.lock, flags);
         }
     }
 
@@ -843,12 +977,17 @@ static os_result msc_write10_single_locked(struct os_usb_msc_port *port,
       wres = os_block_write(plan->blk,
                             (uint64_t)plan->start_lba + (uint64_t)done_secs,
                             port->config.io_buf, chunk_secs,
-                            OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS));
+                            chunk_dl);
       if (wres.code != OS_OK)
         {
+          uint32_t committed_bytes = done_secs * plan->sec_bytes;
+          uint32_t residue = info->h_len > committed_bytes
+                               ? (info->h_len - committed_bytes)
+                               : 0u;
+
           msc_handle_block_err_locked(port, wres.code, true);
           *out_done_csw = true;
-          return msc_finish_csw(port, info->tag, info->h_len - rx_total,
+          return msc_finish_csw(port, info->tag, residue,
                                 OS_USB_MSC_CSW_STATUS_FAILED,
                                 info->h_len > rx_total ? ep_out : 0u,
                                 ctx, chunk_dl);
@@ -861,7 +1000,8 @@ static os_result msc_write10_single_locked(struct os_usb_msc_port *port,
   return OS_RESULT_OK;
 }
 
-static os_result msc_write10_pingpong_locked(struct os_usb_msc_port *port,
+noinline_function static os_result msc_write10_pingpong_locked(
+  struct os_usb_msc_port *port,
                                              const msc_cbw_info *info,
                                              const msc_rw10_plan *plan,
                                              const msc_xfer_ctx *ctx,
@@ -927,10 +1067,14 @@ static os_result msc_write10_pingpong_locked(struct os_usb_msc_port *port,
       wres = os_block_write(plan->blk,
                             (uint64_t)plan->start_lba + (uint64_t)done_secs,
                             bufs[cur], cur_secs,
-                            OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS));
+                            msc_io_deadline(ctx));
       if (wres.code != OS_OK)
         {
           uint32_t usb_rx_total = rx_total;
+          uint32_t committed_bytes = done_secs * plan->sec_bytes;
+          uint32_t residue = info->h_len > committed_bytes
+                               ? (info->h_len - committed_bytes)
+                               : 0u;
 
           if (next_rx_started)
             {
@@ -945,10 +1089,7 @@ static os_result msc_write10_pingpong_locked(struct os_usb_msc_port *port,
 
           msc_handle_block_err_locked(port, wres.code, true);
           *out_done_csw = true;
-          return msc_finish_csw(port, info->tag,
-                                info->h_len > usb_rx_total
-                                  ? (info->h_len - usb_rx_total)
-                                  : 0u,
+          return msc_finish_csw(port, info->tag, residue,
                                 OS_USB_MSC_CSW_STATUS_FAILED,
                                 info->h_len > usb_rx_total ? ep_out : 0u,
                                 ctx, msc_io_deadline(ctx));
@@ -982,7 +1123,8 @@ static os_result msc_write10_pingpong_locked(struct os_usb_msc_port *port,
   return OS_RESULT_OK;
 }
 
-static os_result msc_exec_write10_locked(struct os_usb_msc_port *port,
+noinline_function static os_result msc_exec_write10_locked(
+  struct os_usb_msc_port *port,
                                          const msc_cbw_info *info,
                                          const msc_xfer_ctx *ctx)
 {
@@ -1025,7 +1167,8 @@ static os_result msc_exec_write10_locked(struct os_usb_msc_port *port,
  * Active-Session SCSI Command Dispatcher (Caller Holds priv->media_lock)
  * ========================================================================= */
 
-static os_result msc_exec_read_capacity10_locked(struct os_usb_msc_port *port,
+noinline_function static os_result msc_exec_read_capacity10_locked(
+  struct os_usb_msc_port *port,
                                                  const msc_cbw_info *info,
                                                  const msc_xfer_ctx *ctx)
 {
@@ -1055,7 +1198,8 @@ static os_result msc_exec_read_capacity10_locked(struct os_usb_msc_port *port,
   return msc_complete_small_in(port, info, resp, sizeof(resp), ctx);
 }
 
-static os_result msc_exec_prevent_removal_locked(struct os_usb_msc_port *port,
+noinline_function static os_result msc_exec_prevent_removal_locked(
+  struct os_usb_msc_port *port,
                                                  const msc_cbw_info *info,
                                                  const msc_xfer_ctx *ctx)
 {
@@ -1083,7 +1227,8 @@ static os_result msc_exec_prevent_removal_locked(struct os_usb_msc_port *port,
   return msc_complete_nodata(port, info, OS_USB_MSC_CSW_STATUS_PASSED, ctx);
 }
 
-static os_result msc_exec_start_stop_unit_locked(struct os_usb_msc_port *port,
+noinline_function static os_result msc_exec_start_stop_unit_locked(
+  struct os_usb_msc_port *port,
                                                  const msc_cbw_info *info,
                                                  const msc_xfer_ctx *ctx)
 {
@@ -1119,7 +1264,7 @@ static os_result msc_exec_start_stop_unit_locked(struct os_usb_msc_port *port,
 
       if (attached && blk.v != 0u)
         {
-          (void)os_block_sync(blk, OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS));
+          (void)os_block_sync(blk, msc_io_deadline(ctx));
         }
 
       flags = spin_lock_irqsave(&priv->sync.session.lock);
@@ -1140,7 +1285,8 @@ static os_result msc_exec_start_stop_unit_locked(struct os_usb_msc_port *port,
   return msc_complete_nodata(port, info, OS_USB_MSC_CSW_STATUS_PASSED, ctx);
 }
 
-static os_result msc_exec_sync_cache10_locked(struct os_usb_msc_port *port,
+noinline_function static os_result msc_exec_sync_cache10_locked(
+  struct os_usb_msc_port *port,
                                               const msc_cbw_info *info,
                                               const msc_xfer_ctx *ctx)
 {
@@ -1158,7 +1304,7 @@ static os_result msc_exec_sync_cache10_locked(struct os_usb_msc_port *port,
   blk = port->blk;
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  sres = os_block_sync(blk, OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS));
+  sres = os_block_sync(blk, msc_io_deadline(ctx));
   if (sres.code != OS_OK)
     {
       msc_handle_block_err_locked(port, sres.code, true);
@@ -1168,15 +1314,22 @@ static os_result msc_exec_sync_cache10_locked(struct os_usb_msc_port *port,
   return msc_complete_nodata(port, info, OS_USB_MSC_CSW_STATUS_PASSED, ctx);
 }
 
-static os_result msc_exec_verify10_locked(struct os_usb_msc_port *port,
-                                          const msc_cbw_info *info,
-                                          const msc_xfer_ctx *ctx)
+noinline_function static os_result msc_exec_verify10_locked(
+  struct os_usb_msc_port *port,
+  const msc_cbw_info *info,
+  const msc_xfer_ctx *ctx)
 {
   usb_msc_sync_priv *priv = msc_priv(port);
   uint32_t start_lba = os_usb_get_be32(&info->cdb[2]);
   uint32_t blocks = (uint32_t)os_usb_get_be16(&info->cdb[7]);
   uint64_t cap_sectors;
   irqstate_t flags;
+
+  if ((info->cdb[1] & 0x06u) != 0u)
+    {
+      return msc_fail_nodata(port, info, OS_USB_SCSI_SENSE_ILLEGAL_REQUEST,
+                             OS_USB_SCSI_ASC_INVALID_FIELD_IN_CDB, 0u, ctx);
+    }
 
   if (!msc_check_media_ready_locked(port))
     {
@@ -1187,11 +1340,10 @@ static os_result msc_exec_verify10_locked(struct os_usb_msc_port *port,
   cap_sectors = port->sector_count;
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  if (blocks > 0u && !msc_rw10_range_valid(start_lba, blocks, cap_sectors))
+  if (!msc_rw10_range_valid(start_lba, blocks, cap_sectors))
     {
-      msc_set_sense(port, OS_USB_SCSI_SENSE_ILLEGAL_REQUEST,
-                    OS_USB_SCSI_ASC_LBA_OUT_OF_RANGE, 0u);
-      return msc_complete_nodata(port, info, OS_USB_MSC_CSW_STATUS_FAILED, ctx);
+      return msc_fail_nodata(port, info, OS_USB_SCSI_SENSE_ILLEGAL_REQUEST,
+                             OS_USB_SCSI_ASC_LBA_OUT_OF_RANGE, 0u, ctx);
     }
 
   return msc_complete_nodata(port, info, OS_USB_MSC_CSW_STATUS_PASSED, ctx);
@@ -1204,9 +1356,8 @@ os_result msc_process_cbw_locked(struct os_usb_msc_port *port,
 {
   usb_msc_sync_priv *priv = msc_priv(port);
   msc_cbw_info info;
-  uint8_t resp[MSC_SCSI_MAX_CTRL_RESP_LEN];
-  uint32_t resp_len = 0u;
-  msc_ctrl_scsi_result ctrl_res;
+  os_result ctrl_out = OS_RESULT_OK;
+  uint8_t min_cb_len;
   irqstate_t flags;
 
   /* BOT 1.0 §6.6.1 invalid CBW: stall BOTH Bulk IN & OUT until Reset Recovery */
@@ -1220,16 +1371,16 @@ os_result msc_process_cbw_locked(struct os_usb_msc_port *port,
   port->cmd_count++;
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  ctrl_res = msc_build_ctrl_scsi_resp(port, &info, false, ctx->conn_gen,
-                                      resp, &resp_len);
-  if (ctrl_res == MSC_CTRL_SCSI_DATA_IN)
+  min_cb_len = msc_opcode_min_cb_len(info.opcode);
+  if (min_cb_len != 0u && info.cb_len < min_cb_len)
     {
-      return msc_complete_small_in(port, &info, resp, resp_len, ctx);
+      return msc_fail_nodata(port, &info, OS_USB_SCSI_SENSE_ILLEGAL_REQUEST,
+                             OS_USB_SCSI_ASC_INVALID_FIELD_IN_CDB, 0u, ctx);
     }
-  if (ctrl_res == MSC_CTRL_SCSI_FAILED)
+
+  if (msc_handle_ctrl_scsi_active(port, &info, ctx, &ctrl_out))
     {
-      return msc_complete_nodata(port, &info, OS_USB_MSC_CSW_STATUS_FAILED,
-                                 ctx);
+      return ctrl_out;
     }
 
   switch (info.opcode)

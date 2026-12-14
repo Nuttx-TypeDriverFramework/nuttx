@@ -17,6 +17,15 @@
 #include <nuttx/typed/driver.h>
 #include <nuttx/typed/mtd.h>
 #include <nuttx/typed/platform.h>
+
+static os_spi_bus *test_spi_reg(const os_device_desc *dev, os_spi_backend *hw)
+{
+  if (os_spi_register_device(dev, hw).code != OS_OK)
+    {
+      return NULL;
+    }
+  return __atomic_load_n(&hw->owner, __ATOMIC_ACQUIRE);
+}
 #include <nuttx/typed/provider.h>
 #include <nuttx/typed/spi.h>
 #include <nuttx/typed/types.h>
@@ -405,7 +414,7 @@ static os_result mock_spi_probe(const os_device_desc *dev,
       g_probe_trace[g_probe_trace_len++] = 1u;
     }
   g_mock_spi.base.ops = &g_mock_spi_ops;
-  g_mock_spi.bus = os_spi_backend_register(dev, &g_mock_spi.base);
+  g_mock_spi.bus = test_spi_reg(dev, &g_mock_spi.base);
   return g_mock_spi.bus != NULL ?
          OS_RESULT_OK :
          ((os_result){ OS_CONFIG_CONFLICT, OS_DOMAIN_SPI, 0u, 0u });
@@ -767,45 +776,45 @@ static uint32_t finalize_fdt(const fdt_buf *fb,
 
 static const os_dtb_field_desc g_clk_fields[] =
 {
-  { "id", OS_DTB_FIELD_U32, offsetof(struct mock_clk_cfg, id), sizeof(uint32_t), NULL, 0u, 0u, 0u }
+  { "id", OS_DTB_FIELD_U32, offsetof(struct mock_clk_cfg, id), sizeof(uint32_t), NULL, 0u, 0u, 0u, 0u }
 };
 
 static const os_dtb_field_desc g_spi_hw_fields[] =
 {
-  { "id", OS_DTB_FIELD_U32, offsetof(struct mock_spi_drv_cfg, id), sizeof(uint32_t), NULL, 0u, 0u, 0u }
+  { "id", OS_DTB_FIELD_U32, offsetof(struct mock_spi_drv_cfg, id), sizeof(uint32_t), NULL, 0u, 0u, 0u, 0u }
 };
 
 static const os_dtb_field_desc g_spi_dma_fields[] =
 {
-  { "tx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_mode), sizeof(uint8_t), NULL, 0u, 0u, 0u },
-  { "tx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_master_id), sizeof(uint8_t), NULL, 0u, 0u, 0u },
-  { "tx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, tx_align_bytes), sizeof(uint16_t), NULL, 0u, 0u, 0u },
-  { "tx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, tx_max_step_bytes), sizeof(uint32_t), NULL, 0u, 0u, 0u },
-  { "rx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_mode), sizeof(uint8_t), NULL, 0u, 0u, 0u },
-  { "rx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_master_id), sizeof(uint8_t), NULL, 0u, 0u, 0u },
-  { "rx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, rx_align_bytes), sizeof(uint16_t), NULL, 0u, 0u, 0u },
-  { "rx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, rx_max_step_bytes), sizeof(uint32_t), NULL, 0u, 0u, 0u }
+  { "tx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_mode), sizeof(uint8_t), NULL, 0u, 0u, 0u, 0u },
+  { "tx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_master_id), sizeof(uint8_t), NULL, 0u, 0u, 0u, 0u },
+  { "tx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, tx_align_bytes), sizeof(uint16_t), NULL, 0u, 0u, 0u, 0u },
+  { "tx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, tx_max_step_bytes), sizeof(uint32_t), NULL, 0u, 0u, 0u, 0u },
+  { "rx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_mode), sizeof(uint8_t), NULL, 0u, 0u, 0u, 0u },
+  { "rx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_master_id), sizeof(uint8_t), NULL, 0u, 0u, 0u, 0u },
+  { "rx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, rx_align_bytes), sizeof(uint16_t), NULL, 0u, 0u, 0u, 0u },
+  { "rx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, rx_max_step_bytes), sizeof(uint32_t), NULL, 0u, 0u, 0u, 0u }
 };
 
 static const os_dtb_field_desc g_spi_fam_fields[] =
 {
-  { "max_hz", OS_DTB_FIELD_U32, offsetof(os_spi_family_config_t, max_hz), sizeof(uint32_t), NULL, 0u, 0u, 0u },
-  { "max_sessions", OS_DTB_FIELD_U32, offsetof(os_spi_family_config_t, max_sessions), sizeof(uint32_t), NULL, 0u, 0u, 0u },
-  { "dma", OS_DTB_FIELD_STRUCT, offsetof(os_spi_family_config_t, dma), sizeof(os_family_dma_caps), g_spi_dma_fields, 8u, sizeof(os_family_dma_caps), 0u }
+  { "max_hz", OS_DTB_FIELD_U32, offsetof(os_spi_family_config_t, max_hz), sizeof(uint32_t), NULL, 0u, 0u, 0u, 0u },
+  { "max_sessions", OS_DTB_FIELD_U32, offsetof(os_spi_family_config_t, max_sessions), sizeof(uint32_t), NULL, 0u, 0u, 0u, 0u },
+  { "dma", OS_DTB_FIELD_STRUCT, offsetof(os_spi_family_config_t, dma), sizeof(os_family_dma_caps), g_spi_dma_fields, 8u, sizeof(os_family_dma_caps), 0u, 0u }
 };
 
 static const os_dtb_field_desc g_mtd_fam_fields[] =
 {
-  { "flags", OS_DTB_FIELD_U32, offsetof(os_mtd_family_config_t, flags), sizeof(uint32_t), NULL, 0u, 0u, 0u }
+  { "flags", OS_DTB_FIELD_U32, offsetof(os_mtd_family_config_t, flags), sizeof(uint32_t), NULL, 0u, 0u, 0u, 0u }
 };
 
 static const os_dtb_field_desc g_w25qxx_hw_fields[] =
 {
-  { "cs_id", OS_DTB_FIELD_U32, offsetof(struct w25qxx_driver_config, cs_id), sizeof(uint32_t), NULL, 0u, 0u, 0u },
-  { "max_hz", OS_DTB_FIELD_U32, offsetof(struct w25qxx_driver_config, max_hz), sizeof(uint32_t), NULL, 0u, 0u, 0u },
-  { "spi_mode", OS_DTB_FIELD_U8, offsetof(struct w25qxx_driver_config, spi_mode), sizeof(uint8_t), NULL, 0u, 0u, 0u },
-  { "cs_active_low", OS_DTB_FIELD_BOOL, offsetof(struct w25qxx_driver_config, cs_active_low), sizeof(bool), NULL, 0u, 0u, 0u },
-  { "capacity_bytes", OS_DTB_FIELD_U32, offsetof(struct w25qxx_driver_config, capacity_bytes), sizeof(uint32_t), NULL, 0u, 0u, 0u }
+  { "cs_id", OS_DTB_FIELD_U32, offsetof(struct w25qxx_driver_config, cs_id), sizeof(uint32_t), NULL, 0u, 0u, 0u, 0u },
+  { "max_hz", OS_DTB_FIELD_U32, offsetof(struct w25qxx_driver_config, max_hz), sizeof(uint32_t), NULL, 0u, 0u, 0u, 0u },
+  { "spi_mode", OS_DTB_FIELD_U8, offsetof(struct w25qxx_driver_config, spi_mode), sizeof(uint8_t), NULL, 0u, 0u, 0u, 0u },
+  { "cs_active_low", OS_DTB_FIELD_BOOL, offsetof(struct w25qxx_driver_config, cs_active_low), sizeof(bool), NULL, 0u, 0u, 0u, 0u },
+  { "capacity_bytes", OS_DTB_FIELD_U32, offsetof(struct w25qxx_driver_config, capacity_bytes), sizeof(uint32_t), NULL, 0u, 0u, 0u, 0u }
 };
 
 static const uint8_t k_spi_test_fp[OS_DTB_FINGERPRINT_BYTES] =
@@ -940,6 +949,7 @@ static int test_w25qxx_mtd_and_two_board_storage_alias(void)
       .family_field_count = 3u,
       .flags = OS_FAMILY_FLAG_SESSION_PARKED,
       .dev_pool = (uint8_t *)spi_devs,
+      .dev_align = _Alignof(os_spi_dev),
       .dev_stride = sizeof(os_spi_dev),
       .dev_capacity = 1u,
       .reset = os_spi_family_reset
@@ -953,6 +963,7 @@ static int test_w25qxx_mtd_and_two_board_storage_alias(void)
       .family_field_count = 1u,
       .flags = 0u,
       .dev_pool = (uint8_t *)mtd_devs,
+      .dev_align = _Alignof(os_mtd_dev),
       .dev_stride = sizeof(os_mtd_dev),
       .dev_capacity = 1u,
       .reset = os_mtd_family_reset
@@ -1363,19 +1374,19 @@ static int test_spi_dma_ioc_split_ops_and_canaries(void)
   {
     .max_hz = 25000000u,
     .max_sessions = 2u,
-    .dma = { OS_TRANSPORT_DMA, 1u, 1u, 256u, OS_TRANSPORT_DMA, 1u, 1u, 256u }
+    .dma = { OS_TRANSPORT_DMA, 1u, 1u, 256u, OS_TRANSPORT_DMA, 1u, 1u, 256u, true }
   };
   os_spi_family_config_t irq_cfg =
   {
     .max_hz = 25000000u,
     .max_sessions = 2u,
-    .dma = { OS_TRANSPORT_IRQ, 0u, 1u, 256u, OS_TRANSPORT_IRQ, 0u, 1u, 256u }
+    .dma = { OS_TRANSPORT_IRQ, 0u, 1u, 256u, OS_TRANSPORT_IRQ, 0u, 1u, 256u, true }
   };
   os_spi_family_config_t asym_cfg =
   {
     .max_hz = 25000000u,
     .max_sessions = 2u,
-    .dma = { OS_TRANSPORT_DMA, 1u, 1u, 256u, OS_TRANSPORT_IRQ, 0u, 1u, 256u }
+    .dma = { OS_TRANSPORT_DMA, 1u, 1u, 256u, OS_TRANSPORT_IRQ, 0u, 1u, 256u, true }
   };
   os_device_desc bus_dev;
   os_spi_slave_config slv = { CS_SENSOR, 10000000u, OS_SPI_MODE_0, 8u, false };
@@ -1454,18 +1465,18 @@ static int test_spi_dma_ioc_split_ops_and_canaries(void)
   /* 1. NULL backend slot & asymmetric DMA rejection */
   g_mock_spi.base.ops = &g_mock_spi_ops; /* xfer_dma == NULL */
   bus_dev.family_config = (uint8_t *)&dma_cfg;
-  TEST_CHECK(os_spi_backend_register(&bus_dev, &g_mock_spi.base) == NULL);
+  TEST_CHECK(test_spi_reg(&bus_dev, &g_mock_spi.base) == NULL);
 
   g_mock_spi_dma.base.ops = &g_dma_only_spi_ops; /* xfer_irq == NULL */
   bus_dev.family_config = (uint8_t *)&irq_cfg;
-  TEST_CHECK(os_spi_backend_register(&bus_dev, &g_mock_spi_dma.base) == NULL);
+  TEST_CHECK(test_spi_reg(&bus_dev, &g_mock_spi_dma.base) == NULL);
 
   bus_dev.family_config = (uint8_t *)&asym_cfg;
-  TEST_CHECK(os_spi_backend_register(&bus_dev, &g_mock_spi_dma.base) == NULL);
+  TEST_CHECK(test_spi_reg(&bus_dev, &g_mock_spi_dma.base) == NULL);
 
   /* 2. Valid DMA-only registration & open */
   bus_dev.family_config = (uint8_t *)&dma_cfg;
-  g_mock_spi_dma.bus = os_spi_backend_register(&bus_dev, &g_mock_spi_dma.base);
+  g_mock_spi_dma.bus = test_spi_reg(&bus_dev, &g_mock_spi_dma.base);
   TEST_CHECK(g_mock_spi_dma.bus != NULL);
   TEST_CHECK(os_spi_open_device(&bus_dev, &slv, &h).code == OS_OK);
 
@@ -1584,7 +1595,7 @@ static int test_spi_poll_tier_and_dma_micro_fastpath(void)
     {
       .max_hz = 25000000u,
       .max_sessions = 2u,
-      .dma = { OS_TRANSPORT_POLL, 0u, 1u, 0u, OS_TRANSPORT_POLL, 0u, 1u, 0u }
+      .dma = { OS_TRANSPORT_POLL, 0u, 1u, 0u, OS_TRANSPORT_POLL, 0u, 1u, 0u, true }
     };
     os_spi_backend_ops poll_only_ops = g_mock_spi_ops;
     uint8_t cmd[3] = { 0x9Fu, 0x00u, 0x00u };
@@ -1612,7 +1623,7 @@ static int test_spi_poll_tier_and_dma_micro_fastpath(void)
     bus_dev.family_config = (uint8_t *)&poll_cfg;
     bus_dev.state = OS_DEVICE_STATE_READY;
 
-    g_mock_spi.bus = os_spi_backend_register(&bus_dev, &g_mock_spi.base);
+    g_mock_spi.bus = test_spi_reg(&bus_dev, &g_mock_spi.base);
     TEST_CHECK(g_mock_spi.bus != NULL);
     TEST_CHECK(os_spi_open_device(&bus_dev, &slv, &h).code == OS_OK);
 
@@ -1670,7 +1681,7 @@ static int test_spi_poll_tier_and_dma_micro_fastpath(void)
     {
       .max_hz = 25000000u,
       .max_sessions = 2u,
-      .dma = { OS_TRANSPORT_DMA, 1u, 1u, 256u, OS_TRANSPORT_DMA, 1u, 1u, 256u }
+      .dma = { OS_TRANSPORT_DMA, 1u, 1u, 256u, OS_TRANSPORT_DMA, 1u, 1u, 256u, true }
     };
     uint8_t cmd4[4] = { 0x03u, 0x00u, 0x10u, 0x00u };
     uint8_t boundary8_tx[8] = { 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u };
@@ -1734,7 +1745,7 @@ static int test_spi_poll_tier_and_dma_micro_fastpath(void)
     bus_dev.state = OS_DEVICE_STATE_READY;
 
     g_mock_spi_dma.base.ops = &g_hybrid_spi_ops;
-    g_mock_spi_dma.bus = os_spi_backend_register(&bus_dev, &g_mock_spi_dma.base);
+    g_mock_spi_dma.bus = test_spi_reg(&bus_dev, &g_mock_spi_dma.base);
     TEST_CHECK(g_mock_spi_dma.bus != NULL);
     TEST_CHECK(os_spi_open_device(&bus_dev, &slv, &h).code == OS_OK);
 
@@ -1783,7 +1794,7 @@ static int test_spi_poll_tier_and_dma_micro_fastpath(void)
       {
         .max_hz = 25000000u,
         .max_sessions = 2u,
-        .dma = { OS_TRANSPORT_IRQ, 0u, 1u, 0u, OS_TRANSPORT_IRQ, 0u, 1u, 0u }
+        .dma = { OS_TRANSPORT_IRQ, 0u, 1u, 0u, OS_TRANSPORT_IRQ, 0u, 1u, 0u, true }
       };
       memset(&poll_dev, 0, sizeof(poll_dev));
       memset(&g_mock_spi, 0, sizeof(g_mock_spi));
@@ -1800,7 +1811,7 @@ static int test_spi_poll_tier_and_dma_micro_fastpath(void)
       bus_dev.family_config = (uint8_t *)&irq_cfg;
       bus_dev.state = OS_DEVICE_STATE_READY;
 
-      g_mock_spi.bus = os_spi_backend_register(&bus_dev, &g_mock_spi.base);
+      g_mock_spi.bus = test_spi_reg(&bus_dev, &g_mock_spi.base);
       TEST_CHECK(g_mock_spi.bus != NULL);
       TEST_CHECK(os_spi_open_device(&bus_dev, &slv, &h).code == OS_OK);
       TEST_CHECK(os_spi_recv(h, g_spi_ro_flash + 32u, 16u, OS_DEADLINE_MS(200)).code == OS_PERMISSION_DENIED);
@@ -1825,7 +1836,7 @@ static int test_spi_dma_isr_bounced_and_abort(void)
   {
     .max_hz = 25000000u,
     .max_sessions = 2u,
-    .dma = { OS_TRANSPORT_DMA, 1u, 1u, 96u, OS_TRANSPORT_DMA, 1u, 1u, 96u }
+    .dma = { OS_TRANSPORT_DMA, 1u, 1u, 96u, OS_TRANSPORT_DMA, 1u, 1u, 96u, true }
   };
   os_device_desc bus_dev;
   os_spi_slave_config slv = { CS_SENSOR, 10000000u, OS_SPI_MODE_0, 8u, false };
@@ -1883,7 +1894,7 @@ static int test_spi_dma_isr_bounced_and_abort(void)
   bus_dev.state = OS_DEVICE_STATE_READY;
 
   g_mock_spi_dma.base.ops = &g_dma_only_spi_ops;
-  g_mock_spi_dma.bus = os_spi_backend_register(&bus_dev, &g_mock_spi_dma.base);
+  g_mock_spi_dma.bus = test_spi_reg(&bus_dev, &g_mock_spi_dma.base);
   TEST_CHECK(g_mock_spi_dma.bus != NULL);
   TEST_CHECK(os_spi_open_device(&bus_dev, &slv, &h).code == OS_OK);
 
@@ -2069,7 +2080,7 @@ static int test_spi_unlimited_16_slaves_stress(void)
   bus_dev.resource_count = 1u;
   bus_dev.state = OS_DEVICE_STATE_READY;
 
-  g_mock_spi.bus = os_spi_backend_register(&bus_dev, &g_mock_spi.base);
+  g_mock_spi.bus = test_spi_reg(&bus_dev, &g_mock_spi.base);
   TEST_CHECK(g_mock_spi.bus != NULL);
 
   /* Open 16 slave sessions simultaneously on the same SPI bus */
@@ -2323,7 +2334,7 @@ static int test_spi_get_state(void)
   bus_dev.resources = &clk_res;
   bus_dev.resource_count = 1u;
 
-  g_mock_spi.bus = os_spi_backend_register(&bus_dev, &g_mock_spi.base);
+  g_mock_spi.bus = test_spi_reg(&bus_dev, &g_mock_spi.base);
   TEST_CHECK(g_mock_spi.bus != NULL);
 
   /* Invalid handle and NULL out-pointer guards */
@@ -2342,7 +2353,6 @@ static int test_spi_get_state(void)
   TEST_CHECK(st.actual_hz == 4000000u);
   TEST_CHECK(st.active_sessions == 1u);
   TEST_CHECK(!st.busy);
-  TEST_CHECK(st.open);
 
   /* Second session increments active_sessions */
   TEST_CHECK(os_spi_open_device(&bus_dev, &cfg1, &h1).code == OS_OK);
@@ -2402,7 +2412,6 @@ static int test_spi_get_state(void)
 
   TEST_CHECK(os_spi_get_state(h1, &st).code == OS_OK);
   TEST_CHECK(st.busy);
-  TEST_CHECK(st.open);
 
   TEST_CHECK(os_spi_abort(h0).code == OS_OK);
   TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
@@ -2434,7 +2443,6 @@ static int test_spi_get_state(void)
   TEST_CHECK(st.error_count == 0u);
   TEST_CHECK(st.active_sessions == 1u);
   TEST_CHECK(!st.busy);
-  TEST_CHECK(st.open);
 
   TEST_CHECK(os_spi_close(h0, OS_DEADLINE_MS(200)).code == OS_OK);
   os_spi_family_reset();
@@ -2758,7 +2766,7 @@ static int test_spi_first_open_reset_rollback_and_reregister(void)
   hw.release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
   TEST_CHECK(hw.entered_ev != NULL && hw.release_ev != NULL);
 
-  hw.bus = os_spi_backend_register(&dev, &hw.base);
+  hw.bus = test_spi_reg(&dev, &hw.base);
   TEST_CHECK(hw.bus != NULL);
 
   memset(&octx, 0, sizeof(octx));
@@ -2784,13 +2792,13 @@ static int test_spi_first_open_reset_rollback_and_reregister(void)
 
   /* Re-register without zeroing sdev; verify busy rejection while open */
   hw.hold_configure = false;
-  hw.bus = os_spi_backend_register(&dev, &hw.base);
+  hw.bus = test_spi_reg(&dev, &hw.base);
   TEST_CHECK(hw.bus != NULL);
-  TEST_CHECK(os_spi_backend_register(&dev, &hw.base) == hw.bus);
+  TEST_CHECK(test_spi_reg(&dev, &hw.base) == hw.bus);
   TEST_CHECK(os_spi_open_device(&dev, &scfg, &h).code == OS_OK);
-  TEST_CHECK(os_spi_backend_register(&dev, &hw.base) == NULL);
+  TEST_CHECK(test_spi_reg(&dev, &hw.base) == NULL);
   TEST_CHECK(os_spi_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
-  TEST_CHECK(os_spi_backend_register(&dev, &hw.base) == hw.bus);
+  TEST_CHECK(test_spi_reg(&dev, &hw.base) == hw.bus);
 
   os_spi_family_reset();
   CloseHandle(hw.entered_ev);
@@ -2822,7 +2830,7 @@ static int test_spi_concurrent_cs_id_open_and_dup_close(void)
   dev.runtime = (uint8_t *)&sdev;
   dev.family_config = (uint8_t *)&fcfg;
   hw.base.ops = &g_w4_spi_ops;
-  hw.bus = os_spi_backend_register(&dev, &hw.base);
+  hw.bus = test_spi_reg(&dev, &hw.base);
   TEST_CHECK(hw.bus != NULL);
 
   for (round = 0u; round < 16u; round++)
@@ -2947,7 +2955,7 @@ static int test_spi_poll_abort_isolation_no_spurious_sem_and_domain_norm(void)
   hw.release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
   TEST_CHECK(hw.entered_ev != NULL && hw.release_ev != NULL);
 
-  hw.bus = os_spi_backend_register(&dev, &hw.base);
+  hw.bus = test_spi_reg(&dev, &hw.base);
   TEST_CHECK(hw.bus != NULL);
   shared = (os_typed_shared_bus *)(uintptr_t)hw.bus->sync_storage;
 
@@ -3024,7 +3032,7 @@ static int test_spi_poll_abort_isolation_no_spurious_sem_and_domain_norm(void)
   memset(&sdev, 0, sizeof(sdev));
   fcfg.dma.tx_mode = OS_TRANSPORT_IRQ;
   fcfg.dma.rx_mode = OS_TRANSPORT_IRQ;
-  hw.bus = os_spi_backend_register(&dev, &hw.base);
+  hw.bus = test_spi_reg(&dev, &hw.base);
   TEST_CHECK(hw.bus != NULL);
   TEST_CHECK(os_spi_open_device(&dev, &cfg_a, &h_a).code == OS_OK);
 
@@ -3042,6 +3050,320 @@ static int test_spi_poll_abort_isolation_no_spurious_sem_and_domain_norm(void)
   os_spi_family_reset();
   CloseHandle(hw.entered_ev);
   CloseHandle(hw.release_ev);
+  return 0;
+}
+
+typedef struct v3_spi_q_hw
+{
+  os_spi_backend base;
+  os_result      cfg_res;
+  os_result      xfer_res;
+  os_result      shutdown_res;
+  uint32_t       cfg_calls;
+  uint32_t       shutdown_calls;
+} v3_spi_q_hw;
+
+static os_result v3_spi_cfg(os_spi_backend *hw, const os_spi_slave_config *s,
+                            uint32_t *actual_hz)
+{
+  v3_spi_q_hw *q = OS_CONTAINER_OF(hw, v3_spi_q_hw, base);
+  if (actual_hz != NULL)
+    {
+      *actual_hz = s->max_hz;
+    }
+  q->cfg_calls++;
+  return q->cfg_res;
+}
+
+static os_result v3_spi_xfer_poll(os_spi_backend *hw, const uint8_t *tx,
+                                  uint8_t *rx, uint32_t len,
+                                  os_deadline deadline,
+                                  const volatile bool *abort_flag)
+{
+  v3_spi_q_hw *q = OS_CONTAINER_OF(hw, v3_spi_q_hw, base);
+  (void)tx;
+  (void)rx;
+  (void)len;
+  (void)deadline;
+  (void)abort_flag;
+  return q->xfer_res;
+}
+
+static os_result v3_spi_shutdown(os_spi_backend *hw)
+{
+  v3_spi_q_hw *q = OS_CONTAINER_OF(hw, v3_spi_q_hw, base);
+  q->shutdown_calls++;
+  return q->shutdown_res;
+}
+
+static int test_v3_spi_rt13_and_shutdown_quarantine(void)
+{
+  static const os_spi_backend_ops k_ops =
+  {
+    .configure = v3_spi_cfg,
+    .set_cs    = NULL,
+    .xfer_poll = v3_spi_xfer_poll,
+    .shutdown  = v3_spi_shutdown
+  };
+  static os_spi_dev dev_store;
+  v3_spi_q_hw hw;
+  os_spi_family_config_t fcfg;
+  os_device_desc desc;
+  os_spi_slave_config slv_cs = { .cs_id = 1u, .max_hz = 1000000u, .bits_per_word = 8u };
+  os_spi_slave_config slv16  = { .cs_id = OS_SPI_CS_NONE, .max_hz = 1000000u, .bits_per_word = 16u };
+  os_spi h = OS_SPI_INVALID;
+  uint8_t buf[4] = { 1u, 2u, 3u, 4u };
+
+  os_spi_family_reset();
+  memset(&dev_store, 0, sizeof(dev_store));
+  memset(&hw, 0, sizeof(hw));
+  memset(&fcfg, 0, sizeof(fcfg));
+  memset(&desc, 0, sizeof(desc));
+
+  hw.base.ops = &k_ops;
+  hw.cfg_res = OS_RESULT_OK;
+  hw.xfer_res = OS_RESULT_OK;
+  hw.shutdown_res = (os_result){ OS_BUSY, OS_DOMAIN_SPI, 0u, 0u };
+  fcfg.max_hz = 10000000u;
+  fcfg.max_sessions = 2u;
+  fcfg.dma.tx_mode = OS_TRANSPORT_POLL;
+  fcfg.dma.rx_mode = OS_TRANSPORT_POLL;
+
+  desc.name = "v3_spi_q";
+  desc.family = OS_FAMILY_SPI;
+  desc.state = OS_DEVICE_STATE_READY;
+  desc.family_config = (uint8_t *)&fcfg;
+  desc.runtime = (uint8_t *)&dev_store;
+
+  TEST_CHECK(os_spi_register_device(&desc, &hw.base).code == OS_OK);
+  /* cs_id != OS_SPI_CS_NONE rejected when ops->set_cs == NULL */
+  TEST_CHECK(os_spi_open_device(&desc, &slv_cs, &h).code == OS_UNSUPPORTED);
+  TEST_CHECK(os_spi_open_device(&desc, &slv16, &h).code == OS_OK);
+  /* Odd length rejected for 16-bit frame width */
+  TEST_CHECK(os_spi_send(h, buf, 3u, OS_DEADLINE_MS(50)).code ==
+             OS_INVALID_ARGUMENT);
+  /* Transfer error clears has_applied_slave so next transfer re-configures */
+  TEST_CHECK(os_spi_send(h, buf, 2u, OS_DEADLINE_MS(50)).code == OS_OK);
+  TEST_CHECK(hw.cfg_calls == 1u);
+  hw.xfer_res = (os_result){ OS_IO_ERROR, OS_DOMAIN_SPI, 0u, 0u };
+  TEST_CHECK(os_spi_send(h, buf, 2u, OS_DEADLINE_MS(50)).code == OS_IO_ERROR);
+  hw.xfer_res = OS_RESULT_OK;
+  TEST_CHECK(os_spi_send(h, buf, 2u, OS_DEADLINE_MS(50)).code == OS_OK);
+  TEST_CHECK(hw.cfg_calls == 2u);
+  /* Last close with shutdown() == OS_BUSY latches sticky hw_shutdown_busy */
+  TEST_CHECK(os_spi_close(h, OS_DEADLINE_MS(50)).code == OS_OK);
+  TEST_CHECK(os_spi_open_device(&desc, &slv16, &h).code == OS_BUSY);
+  TEST_CHECK(os_spi_register_device(&desc, &hw.base).code == OS_BUSY);
+  TEST_CHECK(hw.base.owner == &dev_store.bus);
+  /* Reset retry once shutdown() returns OS_OK clears quarantine and owner */
+  hw.shutdown_res = OS_RESULT_OK;
+  os_spi_family_reset();
+  TEST_CHECK(hw.base.owner == NULL);
+  TEST_CHECK(os_spi_register_device(&desc, &hw.base).code == OS_OK);
+  os_spi_family_reset();
+  TEST_CHECK(hw.base.owner == NULL);
+  return 0;
+}
+
+typedef struct spi_clamp_hw
+{
+  os_spi_backend base;
+  os_spi_bus    *bus;
+  uint32_t       cfg_calls;
+  uint32_t       last_cfg_hz;
+  uint32_t       clamp_violations;
+} spi_clamp_hw;
+
+static os_result spi_clamp_cfg(os_spi_backend *hw,
+                               const os_spi_slave_config *s,
+                               uint32_t *actual_hz)
+{
+  spi_clamp_hw *ch = OS_CONTAINER_OF(hw, spi_clamp_hw, base);
+  uint32_t live_bus_max = ch->bus->config.max_hz;
+
+  if (s->max_hz == 0u || s->max_hz > live_bus_max)
+    {
+      __atomic_fetch_add(&ch->clamp_violations, 1u, __ATOMIC_RELAXED);
+    }
+
+  ch->last_cfg_hz = s->max_hz;
+  ch->cfg_calls++;
+  if (actual_hz != NULL)
+    {
+      *actual_hz = s->max_hz;
+    }
+  return OS_RESULT_OK;
+}
+
+static os_result spi_clamp_xfer_poll(os_spi_backend *hw, const uint8_t *tx,
+                                     uint8_t *rx, uint32_t len,
+                                     os_deadline deadline,
+                                     const volatile bool *abort_flag)
+{
+  (void)hw;
+  (void)tx;
+  (void)rx;
+  (void)len;
+  (void)deadline;
+  (void)abort_flag;
+  return OS_RESULT_OK;
+}
+
+static os_result spi_clamp_shutdown(os_spi_backend *hw)
+{
+  (void)hw;
+  return OS_RESULT_OK;
+}
+
+typedef struct spi_rereg_race_ctx
+{
+  const os_device_desc *desc_hi;
+  const os_device_desc *desc_lo;
+  os_spi_backend       *hw;
+  volatile bool         stop;
+} spi_rereg_race_ctx;
+
+static DWORD WINAPI spi_rereg_race_thread(LPVOID arg)
+{
+  spi_rereg_race_ctx *ctx = (spi_rereg_race_ctx *)arg;
+  uint32_t iter = 0u;
+
+  while (!__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE))
+    {
+      const os_device_desc *d = (iter & 1u) != 0u ? ctx->desc_lo : ctx->desc_hi;
+      (void)os_spi_register_device(d, ctx->hw);
+      iter++;
+      if ((iter & 31u) == 0u)
+        {
+          SwitchToThread();
+        }
+    }
+
+  return 0u;
+}
+
+static int test_spi_live_rereg_max_hz_clamp_no_toctou(void)
+{
+  static const os_spi_backend_ops k_ops =
+  {
+    .configure = spi_clamp_cfg,
+    .set_cs    = NULL,
+    .xfer_poll = spi_clamp_xfer_poll,
+    .shutdown  = spi_clamp_shutdown
+  };
+  static os_spi_dev dev_store;
+  spi_clamp_hw hw;
+  os_spi_family_config_t fcfg_hi;
+  os_spi_family_config_t fcfg_lo;
+  os_device_desc desc_hi;
+  os_device_desc desc_lo;
+  os_spi_slave_config slv =
+  {
+    .cs_id = OS_SPI_CS_NONE,
+    .max_hz = 15000000u,
+    .mode = OS_SPI_MODE_0,
+    .bits_per_word = 0u,
+    .lsb_first = false
+  };
+  os_spi_slave_config slv_hi =
+  {
+    .cs_id = OS_SPI_CS_NONE,
+    .max_hz = 20000000u,
+    .mode = OS_SPI_MODE_0,
+    .bits_per_word = 8u,
+    .lsb_first = false
+  };
+  os_spi h = OS_SPI_INVALID;
+  os_spi_info info;
+  os_spi_state st;
+  uint8_t buf[4] = { 0x11u, 0x22u, 0x33u, 0x44u };
+  spi_rereg_race_ctx rctx;
+  HANDLE th;
+  uint32_t i;
+
+  os_spi_family_reset();
+  memset(&dev_store, 0, sizeof(dev_store));
+  memset(&hw, 0, sizeof(hw));
+  memset(&fcfg_hi, 0, sizeof(fcfg_hi));
+  memset(&fcfg_lo, 0, sizeof(fcfg_lo));
+  memset(&desc_hi, 0, sizeof(desc_hi));
+  memset(&desc_lo, 0, sizeof(desc_lo));
+
+  hw.base.ops = &k_ops;
+  hw.bus = &dev_store.bus;
+
+  fcfg_hi.max_hz = 20000000u;
+  fcfg_hi.max_sessions = 4u;
+  fcfg_hi.dma.tx_mode = OS_TRANSPORT_POLL;
+  fcfg_hi.dma.rx_mode = OS_TRANSPORT_POLL;
+
+  fcfg_lo = fcfg_hi;
+  fcfg_lo.max_hz = 5000000u;
+
+  desc_hi.name = "spi_clamp_bus";
+  desc_hi.family = OS_FAMILY_SPI;
+  desc_hi.state = OS_DEVICE_STATE_READY;
+  desc_hi.family_config = (uint8_t *)&fcfg_hi;
+  desc_hi.runtime = (uint8_t *)&dev_store;
+
+  desc_lo = desc_hi;
+  desc_lo.family_config = (uint8_t *)&fcfg_lo;
+
+  /* 1. Initial registration at 20 MHz: 15 MHz slave runs unclamped */
+  TEST_CHECK(os_spi_register_device(&desc_hi, &hw.base).code == OS_OK);
+  TEST_CHECK(os_spi_open_device(&desc_hi, &slv, &h).code == OS_OK);
+  TEST_CHECK(hw.cfg_calls == 1u && hw.last_cfg_hz == 15000000u);
+  TEST_CHECK(os_spi_get_info(h, &info).code == OS_OK);
+  TEST_CHECK(info.bus_max_hz == 20000000u && info.max_hz == 15000000u &&
+             info.bits_per_word == 8u);
+  TEST_CHECK(os_spi_send(h, buf, sizeof(buf), OS_DEADLINE_MS(50)).code == OS_OK);
+  TEST_CHECK(hw.cfg_calls == 1u);
+  TEST_CHECK(os_spi_close(h, OS_DEADLINE_MS(50)).code == OS_OK);
+
+  /* 2. Live bus re-registration lowers max_hz to 5 MHz:
+   *    open + get_info + transfer all clamp cleanly against live 5 MHz.
+   */
+  TEST_CHECK(os_spi_register_device(&desc_lo, &hw.base).code == OS_OK);
+  TEST_CHECK(os_spi_open_device(&desc_lo, &slv, &h).code == OS_OK);
+  TEST_CHECK(hw.cfg_calls == 2u && hw.last_cfg_hz == 5000000u);
+  TEST_CHECK(os_spi_get_info(h, &info).code == OS_OK);
+  TEST_CHECK(info.bus_max_hz == 5000000u && info.max_hz == 5000000u);
+  TEST_CHECK(os_spi_send(h, buf, sizeof(buf), OS_DEADLINE_MS(50)).code == OS_OK);
+  TEST_CHECK(hw.cfg_calls == 2u);
+  TEST_CHECK(os_spi_close(h, OS_DEADLINE_MS(50)).code == OS_OK);
+  TEST_CHECK(__atomic_load_n(&hw.clamp_violations, __ATOMIC_RELAXED) == 0u);
+
+  /* 3. Concurrent open/get_info/transfer/close vs live bus re-registration
+   *    toggling 20 MHz <-> 5 MHz: zero pre-open TOCTOU clamp violations!
+   */
+  memset(&rctx, 0, sizeof(rctx));
+  rctx.desc_hi = &desc_hi;
+  rctx.desc_lo = &desc_lo;
+  rctx.hw = &hw.base;
+  rctx.stop = false;
+
+  th = CreateThread(NULL, 0u, spi_rereg_race_thread, &rctx, 0u, NULL);
+  TEST_CHECK(th != NULL);
+
+  for (i = 0u; i < 200u; i++)
+    {
+      TEST_CHECK(os_spi_open_device(&desc_hi, &slv_hi, &h).code == OS_OK);
+      TEST_CHECK(os_spi_get_info(h, &info).code == OS_OK);
+      TEST_CHECK(info.bus_max_hz == 20000000u || info.bus_max_hz == 5000000u);
+      TEST_CHECK(info.max_hz == info.bus_max_hz);
+      TEST_CHECK(os_spi_get_state(h, &st).code == OS_OK);
+      TEST_CHECK(st.actual_hz == info.bus_max_hz);
+      TEST_CHECK(os_spi_send(h, buf, sizeof(buf), OS_DEADLINE_MS(100)).code ==
+                 OS_OK);
+      TEST_CHECK(os_spi_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+    }
+
+  __atomic_store_n(&rctx.stop, true, __ATOMIC_RELEASE);
+  TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th);
+  TEST_CHECK(__atomic_load_n(&hw.clamp_violations, __ATOMIC_RELAXED) == 0u);
+
+  os_spi_family_reset();
   return 0;
 }
 
@@ -3093,6 +3415,16 @@ int main(void)
     }
 
   if (test_spi_poll_abort_isolation_no_spurious_sem_and_domain_norm() != 0)
+    {
+      return 1;
+    }
+
+  if (test_v3_spi_rt13_and_shutdown_quarantine() != 0)
+    {
+      return 1;
+    }
+
+  if (test_spi_live_rereg_max_hz_clamp_no_toctou() != 0)
     {
       return 1;
     }

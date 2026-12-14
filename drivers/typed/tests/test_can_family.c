@@ -10,15 +10,25 @@
 
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 
-#include <drivers/typed/core/internal.h>
+#include <drivers/typed/platform/platform_internal.h>
 #include <errno.h>
 #include <host_fault_inject.h>
+#include <nuttx/irq.h>
 #include <nuttx/semaphore.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/typed/backend/can.h>
 #include <nuttx/typed/backend/can_storage.h>
 #include <nuttx/typed/can.h>
 #include <nuttx/typed/platform.h>
+
+static os_can_dev *test_can_reg(const os_device_desc *dev, os_can_backend *hw)
+{
+  if (os_can_register_device(dev, hw).code != OS_OK)
+    {
+      return NULL;
+    }
+  return __atomic_load_n(&hw->owner, __ATOMIC_ACQUIRE);
+}
 #include <nuttx/typed/types.h>
 
 #include <stdatomic.h>
@@ -28,8 +38,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-extern bool g_host_in_isr;
 
 #ifndef ECANCELED
 #  define ECANCELED 105
@@ -157,11 +165,10 @@ typedef struct mock_can_hw
   bool                  fail_domain0_filters;
   bool                  fail_domain0_recover;
   bool                  fail_domain0_hw_state;
+  bool                  fail_next_close;
 } mock_can_hw;
 
-static os_result mock_can_open(os_can_backend *b,
-                               os_can_frame **out_rx_ring,
-                               uint32_t *out_rx_ring_frames)
+static os_result mock_can_open(os_can_backend *b)
 {
   mock_can_hw *hw = OS_CONTAINER_OF(b, mock_can_hw, base);
   irqstate_t flags = spin_lock_irqsave(&hw->lock);
@@ -177,18 +184,6 @@ static os_result mock_can_open(os_can_backend *b,
     }
 
   hw->is_open = true;
-  if (hw->bad_ring_next_open)
-    {
-      hw->bad_ring_next_open = false;
-      *out_rx_ring = hw->rx_ring;
-      *out_rx_ring_frames = MOCK_CAN_RING_DEPTH - 1u;
-    }
-  else
-    {
-      *out_rx_ring = hw->rx_ring;
-      *out_rx_ring_frames = MOCK_CAN_RING_DEPTH;
-    }
-
   spin_unlock_irqrestore(&hw->lock, flags);
   return OS_RESULT_OK;
 }
@@ -247,6 +242,13 @@ static os_result mock_can_close(os_can_backend *b, os_deadline deadline)
   (void)deadline;
 
   hw->close_calls++;
+  if (hw->fail_next_close)
+    {
+      hw->fail_next_close = false;
+      spin_unlock_irqrestore(&hw->lock, flags);
+      return (os_result){ OS_IO_ERROR, 0u, 0u, 0x77u };
+    }
+
   hw->is_open = false;
   hw->is_started = false;
   hw->tx_fifo_used = 0u;
@@ -449,11 +451,13 @@ static os_result mock_can_set_mode(os_can_backend *b, os_can_mode mode)
 }
 
 static os_result mock_can_recover_bus_off(os_can_backend *b,
-                                          os_deadline deadline)
+                                          os_deadline deadline,
+                                          const volatile bool *abort_flag)
 {
   mock_can_hw *hw = OS_CONTAINER_OF(b, mock_can_hw, base);
   irqstate_t flags = spin_lock_irqsave(&hw->lock);
   (void)deadline;
+  (void)abort_flag;
 
   hw->recover_calls++;
   if (hw->fail_domain0_recover)
@@ -594,7 +598,7 @@ static os_result mock_can_probe(const os_device_desc *d, const uint8_t *c)
     }
 
   ((os_device_desc *)(uintptr_t)d)->family_config = (uint8_t *)&g_can_fcfg[idx];
-  g_can_hw[idx].dev = os_can_backend_register(d, &g_can_hw[idx].base);
+  g_can_hw[idx].dev = test_can_reg(d, &g_can_hw[idx].base);
   return g_can_hw[idx].dev != NULL ? OS_RESULT_OK :
          (os_result){ OS_INVALID_ARGUMENT, OS_DOMAIN_CAN, 0u, 0u };
 }
@@ -620,6 +624,7 @@ static const os_family_entry g_fam_entries[1] =
     .family_field_count = 0u,
     .flags = OS_FAMILY_FLAG_SESSION_PARKED,
     .dev_pool = (uint8_t *)g_can_devs,
+    .dev_align = _Alignof(os_can_dev),
     .dev_stride = sizeof(os_can_dev),
     .dev_capacity = MOCK_CAN_COUNT,
     .reset = os_can_family_reset
@@ -669,6 +674,7 @@ static int setup_mock_can_platform(void)
   g_can_fcfg[0].data_bps            = UINT32_C(5000000);
   g_can_fcfg[0].std_filter_capacity = 4u;
   g_can_fcfg[0].ext_filter_capacity = 2u;
+  g_can_fcfg[0].rx_ring_buf         = g_can_hw[0].rx_ring;
   g_can_fcfg[0].sw_rx_ring_frames   = MOCK_CAN_RING_DEPTH;
   g_can_fcfg[0].max_payload_bytes   = 64u;
   g_can_fcfg[0].initial_mode        = OS_CAN_MODE_NORMAL;
@@ -680,6 +686,7 @@ static int setup_mock_can_platform(void)
   g_can_fcfg[1].data_bps            = UINT32_C(500000);
   g_can_fcfg[1].std_filter_capacity = 2u;
   g_can_fcfg[1].ext_filter_capacity = 1u;
+  g_can_fcfg[1].rx_ring_buf         = g_can_hw[1].rx_ring;
   g_can_fcfg[1].sw_rx_ring_frames   = MOCK_CAN_RING_DEPTH;
   g_can_fcfg[1].max_payload_bytes   = 8u;
   g_can_fcfg[1].initial_mode        = OS_CAN_MODE_NORMAL;
@@ -691,6 +698,7 @@ static int setup_mock_can_platform(void)
   g_can_fcfg[2].data_bps            = UINT32_C(500000);
   g_can_fcfg[2].std_filter_capacity = 4u;
   g_can_fcfg[2].ext_filter_capacity = 2u;
+  g_can_fcfg[2].rx_ring_buf         = g_can_hw[2].rx_ring;
   g_can_fcfg[2].sw_rx_ring_frames   = MOCK_CAN_RING_DEPTH;
   g_can_fcfg[2].max_payload_bytes   = 32u;
   g_can_fcfg[2].initial_mode        = OS_CAN_MODE_NORMAL;
@@ -933,16 +941,20 @@ static int test_lifecycle_and_startup_window(void)
   TEST_CHECK(os_can_open(&k_can0, &h1).code == OS_IO_ERROR);
   TEST_CHECK(h1.v == 0u);
 
-  /* Backend open() returning invalid ring depth rolls back via ops->close */
-  g_can_hw[0].bad_ring_next_open = true;
-  TEST_CHECK(os_can_open(&k_can0, &h1).code == OS_INVALID_ARGUMENT);
-  TEST_CHECK(g_can_hw[0].close_calls == 1u);
+  /* Registration rejects NULL rx_ring_buf (CanFamily owns rx_ring_buf in v3) */
+  {
+    os_can_frame *saved_ring = g_can_fcfg[0].rx_ring_buf;
+    g_can_fcfg[0].rx_ring_buf = NULL;
+    TEST_CHECK(os_can_register_device(&g_devs[0], &g_can_hw[0].base).code ==
+               OS_INVALID_ARGUMENT);
+    g_can_fcfg[0].rx_ring_buf = saved_ring;
+  }
 
   /* Backend start() failure triggers automatic ops->close rollback */
   g_can_hw[0].fail_next_start = true;
   TEST_CHECK(os_can_open(&k_can0, &h1).code == OS_IO_ERROR);
   TEST_CHECK(h1.v == 0u);
-  TEST_CHECK(g_can_hw[0].close_calls == 2u);
+  TEST_CHECK(g_can_hw[0].close_calls == 1u);
   TEST_CHECK(!g_can_hw[0].is_open);
 
   /* First frame emitted INSIDE ops->start() must NOT be lost */
@@ -2120,6 +2132,7 @@ static int test_w3_can2_isr_teardown_race_stress(void)
   os_can_family_reset();
   memset(&fcfg, 0, sizeof(fcfg));
   fcfg.nominal_bps = UINT32_C(500000);
+  fcfg.rx_ring_buf = hw.rx_ring;
   fcfg.sw_rx_ring_frames = MOCK_CAN_RING_DEPTH;
   fcfg.max_payload_bytes = 8u;
   fcfg.initial_mode = OS_CAN_MODE_NORMAL;
@@ -2147,7 +2160,7 @@ static int test_w3_can2_isr_teardown_race_stress(void)
       desc.family_config = (uint8_t *)&fcfg;
       desc.runtime = (uint8_t *)&dev_store;
 
-      hw.dev = os_can_backend_register(&desc, &hw.base);
+      hw.dev = test_can_reg(&desc, &hw.base);
       TEST_CHECK(hw.dev != NULL);
       TEST_CHECK(os_can_open_device(&desc, &h).code == OS_OK);
 
@@ -2227,7 +2240,7 @@ static int test_w3_can3_start_isolation_and_tx_priority(void)
 
   /* Concurrent open -> OS_BUSY; re-register during OPENING -> NULL */
   TEST_CHECK(os_can_open_device(can0_dev, &h_dup).code == OS_BUSY);
-  TEST_CHECK(os_can_backend_register(can0_dev, &g_can_hw[0].base) == NULL);
+  TEST_CHECK(test_can_reg(can0_dev, &g_can_hw[0].base) == NULL);
 
   /* Guessed handle (gen=1, slot=1..3) MUST be rejected while OPENING */
   fill_frame(&f_tx, 0x101u, OS_CAN_FRAME_NONE, 4u, 1u);
@@ -2444,7 +2457,7 @@ static int test_w3_can4_mask0_drain_reregister_and_guards(void)
   {
     const os_device_desc *can0_dev = &g_devs[0];
     TEST_CHECK(os_can_open_device(can0_dev, &h).code == OS_OK);
-    TEST_CHECK(os_can_backend_register(can0_dev, &g_can_hw[0].base) == NULL);
+    TEST_CHECK(test_can_reg(can0_dev, &g_can_hw[0].base) == NULL);
 
     /* Normal set_listener(h, &cb, 0u) clears listener without error */
     {
@@ -2513,7 +2526,7 @@ static int test_w3_can4_mask0_drain_reregister_and_guards(void)
     TEST_CHECK(os_can_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
 
     /* Closed & idle: re-registration succeeds atomically */
-    TEST_CHECK(os_can_backend_register(can0_dev, &g_can_hw[0].base) == g_can_hw[0].dev);
+    TEST_CHECK(test_can_reg(can0_dev, &g_can_hw[0].base) == g_can_hw[0].dev);
 
     g_can_hw[0].fail_next_open = true;
     g_can_hw[0].fail_domain0_open = true;
@@ -2551,7 +2564,7 @@ static test_thread_ret_t TEST_THREAD_CALL gb_can_reg_worker(void *arg)
   while (!atomic_load(ctx->go))
     {
     }
-  ctx->reg_dev = os_can_backend_register(ctx->desc, ctx->hw);
+  ctx->reg_dev = test_can_reg(ctx->desc, ctx->hw);
   atomic_store(ctx->reg_done, true);
   return TEST_THREAD_RET_ZERO;
 }
@@ -2613,6 +2626,7 @@ static int test_gb_can_publish_no_slot_alias_and_isr_reset(void)
 
   memset(&c1, 0, sizeof(c1));
   c1.nominal_bps = UINT32_C(500000);
+  c1.rx_ring_buf = g_can_hw[0].rx_ring;
   c1.sw_rx_ring_frames = MOCK_CAN_RING_DEPTH;
   c1.max_payload_bytes = 8u;
   c1.initial_mode = OS_CAN_MODE_NORMAL;
@@ -2757,6 +2771,135 @@ static int test_gb_can_publish_no_slot_alias_and_isr_reset(void)
   return 0;
 }
 
+typedef struct d5_can_listener_spy
+{
+  os_can_listener base;
+  uint32_t        events;
+} d5_can_listener_spy;
+
+static void d5_can_on_event(os_can_listener *self, uint32_t events)
+{
+  d5_can_listener_spy *spy = OS_CONTAINER_OF(self, d5_can_listener_spy, base);
+  spy->events |= events;
+}
+
+static int test_d5_can_fail_closed_close(void)
+{
+  static const os_can_alias k_fd = { "can0_fd", false };
+  os_can h = OS_CAN_INVALID;
+  os_can h2 = OS_CAN_INVALID;
+  d5_can_listener_spy spy;
+  os_can_frame f_in;
+  os_can_frame f_out;
+  os_result res;
+
+  TEST_CHECK(setup_mock_can_platform() == 0);
+  TEST_CHECK(os_can_open(&k_fd, &h).code == OS_OK);
+
+  memset(&spy, 0, sizeof(spy));
+  spy.base.on_event = d5_can_on_event;
+  TEST_CHECK(os_can_set_listener(h, &spy.base, OS_CAN_EV_RX_READY).code ==
+             OS_OK);
+
+  fill_frame(&f_in, 0x321u, OS_CAN_FRAME_NONE, 4u, 0x10u);
+  os_can_backend_notify_rx(g_can_hw[0].dev, &f_in);
+  TEST_CHECK((spy.events & OS_CAN_EV_RX_READY) != 0u);
+  spy.events = 0u;
+
+  /* Failed hw->ops->close cancels close, blocks reopen, preserves ring/listener */
+  g_can_hw[0].fail_next_close = true;
+  res = os_can_close(h, OS_DEADLINE_MS(200));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_CAN);
+  TEST_CHECK(os_can_open(&k_fd, &h2).code == OS_BUSY);
+
+  TEST_CHECK(os_can_read(h, &f_out, OS_DEADLINE_IMMEDIATE).code == OS_OK &&
+             f_out.id == 0x321u);
+  fill_frame(&f_in, 0x322u, OS_CAN_FRAME_NONE, 4u, 0x20u);
+  os_can_backend_notify_rx(g_can_hw[0].dev, &f_in);
+  TEST_CHECK((spy.events & OS_CAN_EV_RX_READY) != 0u);
+  TEST_CHECK(os_can_read(h, &f_out, OS_DEADLINE_IMMEDIATE).code == OS_OK &&
+             f_out.id == 0x322u);
+
+  /* Retry close succeeds; old handle invalid; reopen succeeds */
+  TEST_CHECK(os_can_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(os_can_close(h, OS_DEADLINE_MS(200)).code == OS_NOT_FOUND);
+  TEST_CHECK(os_can_open(&k_fd, &h2).code == OS_OK);
+  TEST_CHECK(os_can_close(h2, OS_DEADLINE_MS(200)).code == OS_OK);
+  return 0;
+}
+
+static int test_c9_can_open_rollback_quarantine(void)
+{
+  static const os_can_alias k_fd = { "can0_fd", false };
+  os_can h = OS_CAN_INVALID;
+  uint32_t close_before;
+
+  TEST_CHECK(setup_mock_can_platform() == 0);
+  close_before = g_can_hw[0].close_calls;
+
+  /* Open rollback: start() fails AND rollback close() fails -> quarantine */
+  g_can_hw[0].fail_next_start = true;
+  g_can_hw[0].fail_next_close = true;
+  TEST_CHECK(os_can_open(&k_fd, &h).code == OS_IO_ERROR);
+  TEST_CHECK(h.v == 0u);
+  TEST_CHECK(g_can_hw[0].close_calls == close_before + 1u);
+
+  /* Quarantined device rejects reopen and re-registration with OS_BUSY */
+  TEST_CHECK(os_can_open(&k_fd, &h).code == OS_BUSY);
+  TEST_CHECK(os_can_register_device(&g_devs[0],
+                                    &g_can_hw[0].base).code == OS_BUSY);
+
+  /* Family reset retries close(); once it succeeds, quarantine & owner clear */
+  os_can_family_reset();
+  TEST_CHECK(g_can_hw[0].close_calls == close_before + 2u);
+  TEST_CHECK(g_can_hw[0].base.owner == NULL);
+
+  /* Clean re-registration + open + close works again */
+  TEST_CHECK(os_can_register_device(&g_devs[0],
+                                    &g_can_hw[0].base).code == OS_OK);
+  TEST_CHECK(os_can_open(&k_fd, &h).code == OS_OK);
+  TEST_CHECK(os_can_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+  return 0;
+}
+
+static int test_d1_can_reset_skip_shutdown_on_close_fail(void)
+{
+  static const os_can_alias k_fd = { "can0_fd", false };
+  os_can h = OS_CAN_INVALID;
+  os_can_dev alt_dev;
+  os_device_desc alt_desc;
+  uint32_t close_before;
+  uint32_t shutdown_before;
+
+  TEST_CHECK(setup_mock_can_platform() == 0);
+  TEST_CHECK(os_can_open(&k_fd, &h).code == OS_OK);
+  close_before = g_can_hw[0].close_calls;
+  shutdown_before = g_can_hw[0].shutdown_calls;
+
+  /* Failed close() during family_reset must skip shutdown(), latch quarantine,
+   * and retain hw->owner.
+   */
+  g_can_hw[0].fail_next_close = true;
+  os_can_family_reset();
+  TEST_CHECK(g_can_hw[0].close_calls == close_before + 1u);
+  TEST_CHECK(g_can_hw[0].shutdown_calls == shutdown_before);
+  TEST_CHECK(g_can_hw[0].base.owner == &g_can_devs[0]);
+  TEST_CHECK(os_can_register_device(&g_devs[0],
+                                    &g_can_hw[0].base).code == OS_BUSY);
+
+  memset(&alt_dev, 0, sizeof(alt_dev));
+  alt_desc = g_devs[0];
+  alt_desc.runtime = (uint8_t *)&alt_dev;
+  TEST_CHECK(os_can_register_device(&alt_desc,
+                                    &g_can_hw[0].base).code == OS_BUSY);
+
+  /* Clear mock quarantine state for clean teardown */
+  g_can_hw[0].base.owner = NULL;
+  memset(&g_can_devs[0], 0, sizeof(g_can_devs[0]));
+  os_platform_reset();
+  return 0;
+}
+
 int main(void)
 {
   TEST_CHECK(test_dlc_helpers() == 0);
@@ -2773,6 +2916,9 @@ int main(void)
   TEST_CHECK(test_w3_can3_start_isolation_and_tx_priority() == 0);
   TEST_CHECK(test_w3_can4_mask0_drain_reregister_and_guards() == 0);
   TEST_CHECK(test_gb_can_publish_no_slot_alias_and_isr_reset() == 0);
+  TEST_CHECK(test_d5_can_fail_closed_close() == 0);
+  TEST_CHECK(test_c9_can_open_rollback_quarantine() == 0);
+  TEST_CHECK(test_d1_can_reset_skip_shutdown_on_close_fail() == 0);
 
   os_platform_reset();
   printf("typed_can_family: ALL TESTS PASSED\n");

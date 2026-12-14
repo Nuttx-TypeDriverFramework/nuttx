@@ -61,17 +61,46 @@ add_library(typed_host_time_stub STATIC
 )
 target_link_libraries(typed_host_time_stub PUBLIC typed_host_runtime)
 
-set(TYPED_HOST_ALL_FAMILIES ON)
+set(CONFIG_OS_ADC ON)
+set(CONFIG_OS_ADC_STREAM ON)
+set(CONFIG_OS_BLOCK ON)
+set(CONFIG_OS_CAN ON)
+set(CONFIG_OS_CRC ON)
+set(CONFIG_OS_DAC ON)
+set(CONFIG_OS_DISPLAY ON)
+set(CONFIG_OS_ETH ON)
+set(CONFIG_OS_GFX2D ON)
+set(CONFIG_OS_GPIO ON)
+set(CONFIG_OS_I2C ON)
+set(CONFIG_OS_INPUT ON)
+set(CONFIG_OS_JPEG ON)
+set(CONFIG_OS_MTD ON)
+set(CONFIG_OS_PWM ON)
+set(CONFIG_OS_RNG ON)
+set(CONFIG_OS_RTC ON)
+set(CONFIG_OS_SDMMC ON)
+set(CONFIG_OS_SPI ON)
+set(CONFIG_OS_TIMER ON)
+set(CONFIG_OS_UART ON)
+set(CONFIG_OS_USB_DEV ON)
+set(CONFIG_OS_USB_SERIAL ON)
+set(CONFIG_OS_USB_BULK ON)
+set(CONFIG_OS_USB_MSC ON)
+set(CONFIG_OS_USB_NET ON)
+set(CONFIG_OS_WDT ON)
+
+set(TYPED_NEED_SURFACE OFF)
+set(TYPED_NEED_MULTI_SESSION OFF)
+set(TYPED_NEED_SHARED_BUS OFF)
+
 set(TYPED_FAMILY_SRCS
   "${NUTTX_DIR}/drivers/typed/core/core.c"
   "${NUTTX_DIR}/drivers/typed/core/fifo_gate.c"
   "${NUTTX_DIR}/drivers/typed/core/listener_watcher.c"
-  "${NUTTX_DIR}/drivers/typed/core/multi_session.c"
-  "${NUTTX_DIR}/drivers/typed/core/shared_bus.c"
   "${NUTTX_DIR}/drivers/typed/core/waitset.c"
-  "${NUTTX_DIR}/drivers/typed/core/surface.c"
   "${NUTTX_DIR}/drivers/typed/platform/dtb_decode.c"
   "${NUTTX_DIR}/drivers/typed/platform/boot.c"
+  "${NUTTX_DIR}/drivers/typed/platform/resolve_checked.c"
   "${NUTTX_DIR}/drivers/typed/platform/dma_topology.c"
   "${NUTTX_DIR}/drivers/typed/platform/dma_heap.c"
   "${NUTTX_DIR}/drivers/typed/platform/dma_map.c"
@@ -82,13 +111,26 @@ foreach(_fam_cmake IN LISTS _typed_family_manifests)
   include("${_fam_cmake}")
 endforeach()
 
+if(TYPED_NEED_SURFACE)
+  list(APPEND TYPED_FAMILY_SRCS "${NUTTX_DIR}/drivers/typed/platform/surface.c")
+endif()
+if(TYPED_NEED_MULTI_SESSION)
+  list(APPEND TYPED_FAMILY_SRCS "${NUTTX_DIR}/drivers/typed/core/multi_session.c")
+endif()
+if(TYPED_NEED_SHARED_BUS)
+  list(APPEND TYPED_FAMILY_SRCS "${NUTTX_DIR}/drivers/typed/core/shared_bus.c")
+endif()
+
 list(REMOVE_ITEM TYPED_FAMILY_SRCS "${NUTTX_DIR}/drivers/typed/net/netdev_bridge.c")
 list(APPEND TYPED_FAMILY_SRCS "${CMAKE_CURRENT_LIST_DIR}/host_netdev_bridge.c")
 list(APPEND TYPED_FAMILY_SRCS "${CMAKE_CURRENT_LIST_DIR}/host_dma_backend.c")
+list(APPEND TYPED_FAMILY_SRCS "${CMAKE_CURRENT_LIST_DIR}/host_wqueue.c")
 
 add_library(typed_firmware_core STATIC ${TYPED_FAMILY_SRCS})
-target_compile_definitions(typed_firmware_core PUBLIC OS_NETDEV_BRIDGE_HOST_TEST=1)
 target_link_libraries(typed_firmware_core PUBLIC typed_host_base)
+target_include_directories(typed_firmware_core PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/wqueue_host_include"
+)
 if(TYPED_HOST_ENABLE_FUZZER)
   target_compile_options(typed_firmware_core PRIVATE -fsanitize=fuzzer-no-link)
 endif()
@@ -269,7 +311,9 @@ typed_add_host_test(
 
 typed_add_host_test(
   NAME typed_sdmmc_family
-  SOURCES test_sdmmc_family.c
+  SOURCES
+    test_sdmmc_family.c
+    sdmmc_host_block_tu.c
   LIBS typed_firmware_core
 )
 
@@ -301,6 +345,27 @@ typed_add_host_test(
   NAME test_eth_family
   SOURCES test_eth_family.c
   LIBS typed_firmware_core
+)
+
+typed_add_host_test(
+  NAME typed_netdev_bridge_real
+  SOURCES
+    test_netdev_bridge_real.c
+    "${NUTTX_DIR}/drivers/typed/net/netdev_bridge.c"
+    "${NUTTX_DIR}/drivers/typed/core/core.c"
+    "${NUTTX_DIR}/drivers/typed/core/fifo_gate.c"
+    "${NUTTX_DIR}/drivers/typed/core/listener_watcher.c"
+)
+target_include_directories(typed_netdev_bridge_real BEFORE PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/netdev_bridge_host_include"
+)
+target_compile_definitions(typed_netdev_bridge_real PRIVATE
+  CONFIG_NET=1
+  CONFIG_NET_ETHERNET=1
+  CONFIG_MM_IOB=1
+  CONFIG_SCHED_HPWORK=1
+  CONFIG_SCHED_LPWORK=1
+  CONFIG_NET_MCASTGROUP=1
 )
 
 typed_add_host_test(
@@ -388,6 +453,7 @@ typed_add_host_test(
     "${NUTTX_DIR}/drivers/typed/core/waitset.c"
     "${NUTTX_DIR}/drivers/typed/platform/dtb_decode.c"
     "${NUTTX_DIR}/drivers/typed/platform/boot.c"
+    "${NUTTX_DIR}/drivers/typed/platform/resolve_checked.c"
     "${NUTTX_DIR}/drivers/typed/platform/dma_topology.c"
     "${NUTTX_DIR}/drivers/typed/platform/dma_heap.c"
     "${NUTTX_DIR}/drivers/typed/platform/dma_map.c"
@@ -402,6 +468,7 @@ typed_add_host_test(
     "${REPO_ROOT}/modules/Memory/devices/at24cxx/tests/test_at24cxx.c"
     "${REPO_ROOT}/modules/Memory/devices/at24cxx/native/at24cxx.c"
     "${NUTTX_DIR}/drivers/typed/mtd/mtd.c"
+    "${NUTTX_DIR}/drivers/typed/platform/resolve_checked.c"
     "${NUTTX_DIR}/drivers/typed/core/core.c"
     "${NUTTX_DIR}/drivers/typed/core/fifo_gate.c"
     "${NUTTX_DIR}/drivers/typed/core/listener_watcher.c"
@@ -428,6 +495,7 @@ typed_add_host_test(
     "${REPO_ROOT}/modules/Panels/devices/ft5446u/tests/test_ft5446u.c"
     "${REPO_ROOT}/modules/Panels/devices/ft5446u/native/ft5446u.c"
     "${NUTTX_DIR}/drivers/typed/input/input.c"
+    "${NUTTX_DIR}/drivers/typed/platform/resolve_checked.c"
     "${NUTTX_DIR}/drivers/typed/core/core.c"
     "${NUTTX_DIR}/drivers/typed/core/fifo_gate.c"
     "${NUTTX_DIR}/drivers/typed/core/listener_watcher.c"
@@ -457,6 +525,7 @@ typed_add_host_test(
     "${REPO_ROOT}/modules/Panels/devices/gt9xx/tests/test_gt9xx.c"
     "${REPO_ROOT}/modules/Panels/devices/gt9xx/native/gt9xx.c"
     "${NUTTX_DIR}/drivers/typed/input/input.c"
+    "${NUTTX_DIR}/drivers/typed/platform/resolve_checked.c"
     "${NUTTX_DIR}/drivers/typed/core/core.c"
     "${NUTTX_DIR}/drivers/typed/core/fifo_gate.c"
     "${NUTTX_DIR}/drivers/typed/core/listener_watcher.c"
@@ -486,23 +555,28 @@ typed_add_host_test(
     test_block_automount.c
     ${TYPED_FAMILY_SRCS}
 )
+target_include_directories(typed_block_automount PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/wqueue_host_include"
+)
 target_compile_definitions(typed_block_automount PRIVATE
   CONFIG_OS_BLOCK_AUTOMOUNT=1
-  OS_BLOCK_AUTOMOUNT_HOST_TEST=1
-  OS_NETDEV_BRIDGE_HOST_TEST=1
 )
 
 typed_add_host_test(
   NAME typed_console_transport
   SOURCES
     test_console_transport.c
-    "${NUTTX_DIR}/drivers/typed/console/console.c"
+    console_host_tu.c
   LIBS typed_firmware_core
 )
+target_include_directories(typed_console_transport BEFORE PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/console_host_include"
+)
 target_compile_definitions(typed_console_transport PRIVATE
-  OS_CONSOLE_HOST_TEST=1
   CONFIG_OS_CONSOLE=1
   CONFIG_DEV_CONSOLE=1
+  CONFIG_ARCH_LOWPUTC=1
+  CONFIG_SYSLOG_REGISTER=1
 )
 
 typed_add_host_test(
@@ -551,6 +625,11 @@ if(EXISTS "${STM32H7_TESTS_DIR}/test_stm32h7_redteam_regressions.c")
       "${STM32H7_TESTS_DIR}/test_h7_adc.c"
       "${STM32H7_TESTS_DIR}/test_h7_dac.c"
       "${STM32H7_TESTS_DIR}/test_h7_rtc.c"
+      "${STM32H7_TESTS_DIR}/test_h7_boot_core.c"
+      "${STM32H7_TESTS_DIR}/test_h7_storage_dma.c"
+      "${STM32H7_TESTS_DIR}/test_h7_bus_net_usb.c"
+      "${STM32H7_TESTS_DIR}/test_h7_analog_tim.c"
+      "${STM32H7_TESTS_DIR}/test_h7_gfx_rtc_wdt.c"
       "${NUTTX_DIR}/drivers/typed/core/core.c"
       "${NUTTX_DIR}/drivers/typed/core/fifo_gate.c"
       "${NUTTX_DIR}/drivers/typed/core/listener_watcher.c"
@@ -558,6 +637,7 @@ if(EXISTS "${STM32H7_TESTS_DIR}/test_stm32h7_redteam_regressions.c")
   target_include_directories(typed_stm32h7_redteam_regressions PRIVATE
     "${STM32H7_TESTS_DIR}/mock_hal"
     "${STM32H7_NATIVE_DIR}/include"
+    "${STM32H7_NATIVE_DIR}/chip"
     "${STM32H7_NATIVE_DIR}/chip/typed"
     "${STM32H7_NATIVE_DIR}/chip/stm32h743"
     "${STM32H7_NATIVE_DIR}/chip/stm32h723"

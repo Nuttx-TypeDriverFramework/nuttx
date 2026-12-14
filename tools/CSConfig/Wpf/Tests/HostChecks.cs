@@ -253,12 +253,14 @@ internal static class HostChecks
                 SourceLabel = "board.cs",
                 Symbols = new Dictionary<string, HardwareSymbolFact>(StringComparer.Ordinal)
                 {
-                    ["HW_ARCH_REV"] = new HardwareSymbolFact("HW_ARCH_REV", ConfigValueType.String, "rev-x1", "board.cs:Chip")
+                    ["HW_ARCH_REV"] = new HardwareSymbolFact("HW_ARCH_REV", ConfigValueType.String, "rev-x1", "board.cs:Chip"),
+                    ["HW_SYNTH_FACT"] = new HardwareSymbolFact("HW_SYNTH_FACT", ConfigValueType.Bool, "y", "board.cs:SynthChip")
                 },
                 Requirements = new Dictionary<string, HardwareRequirementFact>(StringComparer.Ordinal)
                 {
                     ["HW_BUS_DRIVER"] = new HardwareRequirementFact("HW_BUS_DRIVER", true, true, ["board.cs: Devices[1]"]),
-                    ["HW_PROMPTLESS_DRIVER"] = new HardwareRequirementFact("HW_PROMPTLESS_DRIVER", true, true, ["board.cs: Firmware.AlsoSupport[0]"])
+                    ["HW_PROMPTLESS_DRIVER"] = new HardwareRequirementFact("HW_PROMPTLESS_DRIVER", true, true, ["board.cs: Firmware.AlsoSupport[0]"]),
+                    ["HW_SYNTH_REQ"] = new HardwareRequirementFact("HW_SYNTH_REQ", true, true, ["board.cs: Devices[9]"])
                 },
                 SupersededChoicePrefixes = [],
                 ViewSummary = viewSummary
@@ -456,7 +458,7 @@ internal static class HostChecks
                 ui<ItemsControl>("HwDerivedBoardsList").Items.Count == 1,
                 "Hardware View grids render devices, aliases, and derived boards.");
             var hwLockedGrid = ui<DataGrid>("HwLockedSymbolsGrid");
-            check(hwLockedGrid.Items.Count == 3, "Hardware View locked symbols grid lists symbol fact and requirements.");
+            check(hwLockedGrid.Items.Count == 5, "Hardware View locked symbols grid lists symbol facts and requirements.");
             ui<TextBox>("HwLockedSearch").Text = "BUS_DRIVER";
             window.UpdateLayout();
             check(hwLockedGrid.Items.Count == 1, "HwLockedSearch filters locked symbols table.");
@@ -471,6 +473,37 @@ internal static class HostChecks
                 ui<TabItem>("ConfigTab").IsSelected &&
                 ui<TextBlock>("Symbol").Text == "STUB_HW_ARCH_REV",
                 "JumpToLockedSymbol switches back to ConfigTab and selects HW_ARCH_REV without enabling ShowHidden.");
+
+            // [D3-F4] Virtual @hardware/symbols provenance & non-file-backed SourcePanel handling
+            source.IsExpanded = true;
+            window.UpdateLayout();
+            check(window.JumpToLockedSymbol("HW_SYNTH_REQ") &&
+                ui<TextBlock>("Location").Text == "board.cs: Devices[9]" &&
+                source.Visibility == Visibility.Collapsed &&
+                !source.IsExpanded,
+                "Virtual @hardware/symbols requirement resolves req.Sources provenance and collapses SourcePanel.");
+            check(window.JumpToLockedSymbol("HW_SYNTH_FACT") &&
+                ui<TextBlock>("Location").Text == "board.cs:SynthChip" &&
+                source.Visibility == Visibility.Collapsed &&
+                !source.IsExpanded,
+                "Virtual @hardware/symbols fact resolves symFact.Source provenance and collapses SourcePanel.");
+
+            // By-file grouping renders a clean virtual header for @hardware/symbols instead of raw source text.
+            grouping.SelectedIndex = 1;
+            window.UpdateLayout();
+            var virtualHeaderRow = window.VisibleRows.Single(r => r.Source == "@hardware/symbols" && r.Depth == 0);
+            check(virtualHeaderRow.Title == "硬件约束（自动合成）",
+                $"By-file header for @hardware/symbols should be localized virtual label, got '{virtualHeaderRow.Title}'.");
+            tree.SelectedItem = virtualHeaderRow;
+            window.UpdateLayout();
+            check(ui<TextBlock>("Kind").Text == "虚拟来源" &&
+                ui<TextBlock>("Location").Text == "硬件约束（自动合成）" &&
+                source.Visibility == Visibility.Collapsed &&
+                !ui<TextBox>("Converted").Text.Contains("找不到源码文件", StringComparison.Ordinal),
+                "Selecting @hardware/symbols virtual group header shows 虚拟来源 and collapses SourcePanel cleanly.");
+            grouping.SelectedIndex = 0;
+            showHiddenBox.IsChecked = false;
+            window.UpdateLayout();
 
             hwTab.IsSelected = true;
             window.UpdateLayout();

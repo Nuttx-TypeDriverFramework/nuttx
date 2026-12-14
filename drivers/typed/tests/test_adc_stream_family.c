@@ -1,3 +1,9 @@
+#ifndef _WIN32
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#endif
+
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 
 #include <drivers/typed/core/internal.h>
@@ -82,18 +88,74 @@ static void adcs_yield(void)
   SwitchToThread();
 }
 #else
-typedef pthread_t adcs_thread_t;
+typedef struct adcs_posix_thread
+{
+  pthread_t       tid;
+  pthread_mutex_t mu;
+  pthread_cond_t  cv;
+  void           *(*fn)(void *);
+  void           *arg;
+  bool            exited;
+} adcs_posix_thread;
+
+typedef adcs_posix_thread *adcs_thread_t;
 typedef void *adcs_thread_ret_t;
 #  define ADCS_THREAD_CALL
 
+static void *adcs_posix_trampoline(void *param)
+{
+  adcs_posix_thread *pt = (adcs_posix_thread *)param;
+  void *ret = pt->fn(pt->arg);
+
+  (void)pthread_mutex_lock(&pt->mu);
+  pt->exited = true;
+  (void)pthread_cond_broadcast(&pt->cv);
+  (void)pthread_mutex_unlock(&pt->mu);
+  return ret;
+}
+
 static bool adcs_thread_start(adcs_thread_t *t, void *(*fn)(void *), void *arg)
 {
-  return pthread_create(t, NULL, fn, arg) == 0;
+  adcs_posix_thread *pt = (adcs_posix_thread *)calloc(1u, sizeof(*pt));
+  if (pt == NULL)
+    {
+      return false;
+    }
+  if (pthread_mutex_init(&pt->mu, NULL) != 0)
+    {
+      free(pt);
+      return false;
+    }
+  if (pthread_cond_init(&pt->cv, NULL) != 0)
+    {
+      (void)pthread_mutex_destroy(&pt->mu);
+      free(pt);
+      return false;
+    }
+  pt->fn = fn;
+  pt->arg = arg;
+  pt->exited = false;
+  if (pthread_create(&pt->tid, NULL, adcs_posix_trampoline, pt) != 0)
+    {
+      (void)pthread_cond_destroy(&pt->cv);
+      (void)pthread_mutex_destroy(&pt->mu);
+      free(pt);
+      return false;
+    }
+  *t = pt;
+  return true;
 }
 
 static void adcs_thread_join(adcs_thread_t t)
 {
-  (void)pthread_join(t, NULL);
+  if (t == NULL)
+    {
+      return;
+    }
+  (void)pthread_join(t->tid, NULL);
+  (void)pthread_cond_destroy(&t->cv);
+  (void)pthread_mutex_destroy(&t->mu);
+  free(t);
 }
 
 static void adcs_sleep_ms(uint32_t ms)
@@ -106,9 +168,39 @@ static void adcs_sleep_ms(uint32_t ms)
 
 static bool adcs_thread_wait_timeout(adcs_thread_t t, uint32_t ms)
 {
-  (void)t;
-  adcs_sleep_ms(ms);
-  return true;
+  struct timespec ts;
+  bool timed_out = false;
+
+  if (t == NULL)
+    {
+      return false;
+    }
+  (void)clock_gettime(CLOCK_REALTIME, &ts);
+  ts.tv_sec += (time_t)(ms / 1000u);
+  ts.tv_nsec += (long)((ms % 1000u) * 1000000u);
+  if (ts.tv_nsec >= 1000000000L)
+    {
+      ts.tv_sec += 1;
+      ts.tv_nsec -= 1000000000L;
+    }
+
+  (void)pthread_mutex_lock(&t->mu);
+  while (!t->exited)
+    {
+      int rc = pthread_cond_timedwait(&t->cv, &t->mu, &ts);
+      if (rc == ETIMEDOUT)
+        {
+          timed_out = !t->exited;
+          break;
+        }
+      if (rc != 0 && rc != EINTR)
+        {
+          timed_out = !t->exited;
+          break;
+        }
+    }
+  (void)pthread_mutex_unlock(&t->mu);
+  return timed_out;
 }
 
 static void adcs_yield(void)
@@ -257,12 +349,34 @@ static const os_adc_stream_backend_ops g_mock_ops =
   .shutdown       = mock_shutdown
 };
 
+static void install_stream_dma_win(const void *buf, size_t len)
+{
+  static os_memory_window s_win;
+  static os_memory_topology s_topo;
+
+  os_dma_reset();
+  memset(&s_win, 0, sizeof(s_win));
+  memset(&s_topo, 0, sizeof(s_topo));
+  s_win.name = "ADCS_HOST_RING";
+  s_win.cpu_base = (uintptr_t)buf;
+  s_win.dma_base = (uintptr_t)buf;
+  s_win.size = len;
+  s_win.master_mask = UINT64_C(1) << 1;
+  s_win.access = OS_MEMORY_ACCESS_RW;
+  s_win.cache_policy = OS_CACHE_POLICY_NONE;
+  s_win.cache_line_bytes = 0u;
+  s_topo.windows = &s_win;
+  s_topo.window_count = 1u;
+  (void)os_dma_set_memory_topology(&s_topo);
+}
+
 static os_adc_stream_family_config_t make_fcfg(void)
 {
   os_adc_stream_family_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
   cfg.resolution_bits = 12u;
   cfg.channel_count = TEST_CH_COUNT;
+  cfg.dma_master_id = 1u;
   cfg.input_mode = OS_ADC_INPUT_SINGLE_ENDED;
   cfg.full_scale_code = 4095u;
   cfg.vref_uv = 3300000u;
@@ -290,6 +404,7 @@ static void init_fixture(os_device_desc *desc,
   desc->state = OS_DEVICE_STATE_READY;
   desc->family_config = (uint8_t *)cfg;
   desc->runtime = (uint8_t *)rt;
+  install_stream_dma_win(hw->ring, sizeof(hw->ring));
 }
 
 /* =========================================================================
@@ -407,7 +522,8 @@ static int test_w3_adcs_1_isr_notify_vs_family_reset_no_uaf(void)
 
       os_adc_stream_family_reset();
       init_fixture(&desc, &cfg, &rt, &hw, "adcs_w3_1");
-      hw.dev = os_adc_stream_backend_register(&desc, &hw.base);
+      TEST_CHECK(os_adc_stream_register_device(&desc, &hw.base).code == OS_OK);
+      hw.dev = hw.base.owner;
       TEST_CHECK(hw.dev == &rt);
       TEST_CHECK(os_adc_stream_open_device(&desc, &h).code == OS_OK);
 
@@ -448,7 +564,7 @@ static int test_w3_adcs_1_isr_notify_vs_family_reset_no_uaf(void)
       TEST_CHECK(hw.double_close == 0u);
       TEST_CHECK(hw.open_ok_calls == hw.close_calls);
       TEST_CHECK(hw.shutdown_calls == 1u);
-      TEST_CHECK(!rt.initialized && !rt.stream_active);
+      TEST_CHECK(rt.hw == NULL && hw.base.owner == NULL && !rt.stream_active);
     }
 
   TEST_CHECK(total_reader_hits > 0u);
@@ -505,7 +621,8 @@ static int test_w3_adcs_2_opening_isolation_during_start_and_rollback(void)
   spin_lock_init(&alt_hw.lock);
   alt_hw.base.ops = &g_mock_ops;
 
-  hw.dev = os_adc_stream_backend_register(&desc, &hw.base);
+  TEST_CHECK(os_adc_stream_register_device(&desc, &hw.base).code == OS_OK);
+  hw.dev = hw.base.owner;
   TEST_CHECK(hw.dev == &rt);
   hw.fire_ht_in_start = true;
   atomic_store(&hw.block_in_start, true);
@@ -518,6 +635,15 @@ static int test_w3_adcs_2_opening_isolation_during_start_and_rollback(void)
       adcs_yield();
     }
 
+  /* Snapshot the live in-flight OPENING handle (generation is monotonic across reset) */
+  {
+    os_typed_dev_sync *sync = (os_typed_dev_sync *)(uintptr_t)rt.sync_storage;
+    irqstate_t sflags = spin_lock_irqsave(&sync->session.lock);
+    guessed_h.v = ((uint32_t)sync->session.generation << 16) |
+                  (uint32_t)sync->session.slot;
+    spin_unlock_irqrestore(&sync->session.lock, sflags);
+  }
+
   /* Guessed in-flight handle MUST NOT be visible during OPENING */
   TEST_CHECK(os_adc_stream_read(guessed_h, buf, TEST_HALF_SAMPS,
                                 OS_DEADLINE_IMMEDIATE, &rx).code == OS_NOT_FOUND);
@@ -528,7 +654,7 @@ static int test_w3_adcs_2_opening_isolation_during_start_and_rollback(void)
   TEST_CHECK(os_adc_stream_close(guessed_h, OS_DEADLINE_IMMEDIATE).code == OS_NOT_FOUND);
   /* Concurrent open -> OS_BUSY; concurrent re-register -> NULL */
   TEST_CHECK(os_adc_stream_open_device(&desc, &h2).code == OS_BUSY && h2.v == 0u);
-  TEST_CHECK(os_adc_stream_backend_register(&desc, &alt_hw.base) == NULL);
+  TEST_CHECK(os_adc_stream_register_device(&desc, &alt_hw.base).code == OS_BUSY);
 
   atomic_store(&hw.release_start, true);
   adcs_thread_join(ot);
@@ -585,7 +711,7 @@ static int test_w3_adcs_2_opening_isolation_during_start_and_rollback(void)
   TEST_CHECK(hw.open_ok_calls == hw.close_calls);
   TEST_CHECK(hw.double_close == 0u);
   TEST_CHECK(hw.shutdown_calls == 1u && hw.shutdown_during_start == 0u);
-  TEST_CHECK(!rt.initialized && !rt.stream_active);
+  TEST_CHECK(rt.hw == NULL && hw.base.owner == NULL && !rt.stream_active);
   return 0;
 }
 
@@ -689,7 +815,8 @@ static int test_w3_adcs_3_mask0_drain_rereg_and_bad_ctx(void)
   /* Part A: set_listener(h, &cb, 0) drains in-flight callback during close */
   os_adc_stream_family_reset();
   init_fixture(&desc, &cfg, &rt, &hw, "adcs_w3_3a");
-  hw.dev = os_adc_stream_backend_register(&desc, &hw.base);
+  TEST_CHECK(os_adc_stream_register_device(&desc, &hw.base).code == OS_OK);
+  hw.dev = hw.base.owner;
   TEST_CHECK(hw.dev == &rt);
   TEST_CHECK(os_adc_stream_open_device(&desc, &h).code == OS_OK);
 
@@ -720,7 +847,7 @@ static int test_w3_adcs_3_mask0_drain_rereg_and_bad_ctx(void)
   marg.cb = &cl->base;
   marg.res = OS_RESULT_OK;
   TEST_CHECK(adcs_thread_start(&th_mask0, mask0_worker, &marg));
-  TEST_CHECK(adcs_thread_wait_timeout(th_mask0, 40u));
+  TEST_CHECK(adcs_thread_wait_timeout(th_mask0, 100u));
 
   (void)nxsem_post(&cl->release);
   adcs_thread_join(th_mask0);
@@ -771,7 +898,8 @@ static int test_w3_adcs_3_mask0_drain_rereg_and_bad_ctx(void)
 
   /* Re-register for Parts B..E */
   init_fixture(&desc, &cfg, &rt, &hw, "adcs_w3_3b");
-  hw.dev = os_adc_stream_backend_register(&desc, &hw.base);
+  TEST_CHECK(os_adc_stream_register_device(&desc, &hw.base).code == OS_OK);
+  hw.dev = hw.base.owner;
   TEST_CHECK(hw.dev == &rt);
   iarg.dev = hw.dev;
 
@@ -806,7 +934,7 @@ static int test_w3_adcs_3_mask0_drain_rereg_and_bad_ctx(void)
   memset(&alt_hw, 0, sizeof(alt_hw));
   spin_lock_init(&alt_hw.lock);
   alt_hw.base.ops = &g_mock_ops;
-  TEST_CHECK(os_adc_stream_backend_register(&desc, &alt_hw.base) == NULL);
+  TEST_CHECK(os_adc_stream_register_device(&desc, &alt_hw.base).code == OS_BUSY);
 
   /* Part D: close -ECANCELED rollback inside worker thread restores stream_active */
   {
@@ -862,12 +990,136 @@ static int test_w3_adcs_3_mask0_drain_rereg_and_bad_ctx(void)
   g_host_in_isr = false;
 
   TEST_CHECK(os_adc_stream_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
-  TEST_CHECK(os_adc_stream_backend_register(&desc, &alt_hw.base) == &rt);
+  TEST_CHECK(os_adc_stream_register_device(&desc, &alt_hw.base).code == OS_OK);
+  TEST_CHECK(alt_hw.base.owner == &rt);
+  TEST_CHECK(hw.base.owner == NULL);
+  install_stream_dma_win(alt_hw.ring, sizeof(alt_hw.ring));
   TEST_CHECK(os_adc_stream_open_device(&desc, &h2).code == OS_OK);
   TEST_CHECK(alt_hw.open_ok_calls == 1u);
   TEST_CHECK(os_adc_stream_close(h2, OS_DEADLINE_MS(200)).code == OS_OK);
 
   os_adc_stream_family_reset();
+  return 0;
+}
+
+static uint32_t g_adcs_ci_calls;
+static uint32_t g_adcs_inv_calls;
+
+static void adcs_test_clean(uintptr_t addr, size_t len)
+{
+  (void)addr;
+  (void)len;
+}
+
+static void adcs_test_inv(uintptr_t addr, size_t len)
+{
+  (void)addr;
+  (void)len;
+  g_adcs_inv_calls++;
+}
+
+static void adcs_test_clean_inv(uintptr_t addr, size_t len)
+{
+  (void)addr;
+  (void)len;
+  g_adcs_ci_calls++;
+}
+
+static int test_d1_f02_circular_rx_cache_ops_fail_closed(void)
+{
+  static const os_cache_ops k_inv_only =
+  {
+    .clean            = NULL,
+    .invalidate       = adcs_test_inv,
+    .clean_invalidate = NULL
+  };
+  static const os_cache_ops k_ci_only =
+  {
+    .clean            = NULL,
+    .invalidate       = NULL,
+    .clean_invalidate = adcs_test_clean_inv
+  };
+  static const os_cache_ops k_full_ops =
+  {
+    .clean            = adcs_test_clean,
+    .invalidate       = adcs_test_inv,
+    .clean_invalidate = adcs_test_clean_inv
+  };
+  os_device_desc desc;
+  os_adc_stream_family_config_t cfg;
+  os_adc_stream_dev rt;
+  mock_adcs_hw hw;
+  os_memory_window win;
+  os_memory_topology topo;
+  os_adc_stream h = OS_ADC_STREAM_INVALID;
+  os_result res;
+  uint32_t c;
+
+  os_adc_stream_family_reset();
+  init_fixture(&desc, &cfg, &rt, &hw, "adcs_d1_f02");
+  TEST_CHECK(os_adc_stream_register_device(&desc, &hw.base).code == OS_OK);
+
+  /* Cases 0..3 MUST fail closed with OS_CONFIG_CONFLICT:
+   *  0: WB + cache_ops == NULL
+   *  1: WB + missing clean/clean_invalidate (invalidate-only)
+   *  2: WB + missing invalidate (clean_invalidate-only)
+   *  3: WT + cache_ops == NULL
+   */
+  for (c = 0u; c < 4u; c++)
+    {
+      os_dma_reset();
+      memset(&win, 0, sizeof(win));
+      win.name = "ADCS_CACHED_RING";
+      win.cpu_base = (uintptr_t)hw.ring;
+      win.dma_base = (uintptr_t)hw.ring;
+      win.size = sizeof(hw.ring);
+      win.master_mask = UINT64_C(1) << 1;
+      win.access = OS_MEMORY_ACCESS_RW;
+      win.cache_policy = (c == 3u) ? OS_CACHE_POLICY_WRITE_THROUGH
+                                   : OS_CACHE_POLICY_WRITE_BACK;
+      win.cache_line_bytes = 32u;
+
+      memset(&topo, 0, sizeof(topo));
+      topo.windows = &win;
+      topo.window_count = 1u;
+      topo.cache_ops = (c == 1u) ? &k_inv_only
+                     : (c == 2u) ? &k_ci_only
+                                 : NULL;
+      TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+
+      h = OS_ADC_STREAM_INVALID;
+      res = os_adc_stream_open_device(&desc, &h);
+      TEST_CHECK(res.code == OS_CONFIG_CONFLICT &&
+                 res.domain == OS_DOMAIN_MEMORY &&
+                 h.v == 0u);
+      TEST_CHECK(hw.start_calls == 0u);
+      TEST_CHECK(hw.close_calls == hw.open_ok_calls && !hw.is_open);
+    }
+
+  /* Positive: WB + complete cache_ops opens cleanly & performs clean_inv */
+  os_dma_reset();
+  memset(&win, 0, sizeof(win));
+  win.name = "ADCS_CACHED_RING";
+  win.cpu_base = (uintptr_t)hw.ring;
+  win.dma_base = (uintptr_t)hw.ring;
+  win.size = sizeof(hw.ring);
+  win.master_mask = UINT64_C(1) << 1;
+  win.access = OS_MEMORY_ACCESS_RW;
+  win.cache_policy = OS_CACHE_POLICY_WRITE_BACK;
+  win.cache_line_bytes = 32u;
+  memset(&topo, 0, sizeof(topo));
+  topo.windows = &win;
+  topo.window_count = 1u;
+  topo.cache_ops = &k_full_ops;
+  TEST_CHECK(os_dma_set_memory_topology(&topo).code == OS_OK);
+
+  g_adcs_ci_calls = 0u;
+  TEST_CHECK(os_adc_stream_open_device(&desc, &h).code == OS_OK);
+  TEST_CHECK(g_adcs_ci_calls == 1u && hw.start_calls == 1u);
+  TEST_CHECK(os_adc_stream_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+
+  os_adc_stream_family_reset();
+  os_dma_reset();
   return 0;
 }
 
@@ -884,6 +1136,11 @@ int main(void)
     }
 
   if (test_w3_adcs_3_mask0_drain_rereg_and_bad_ctx() != 0)
+    {
+      return 1;
+    }
+
+  if (test_d1_f02_circular_rx_cache_ops_fail_closed() != 0)
     {
       return 1;
     }

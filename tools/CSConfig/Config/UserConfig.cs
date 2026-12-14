@@ -304,7 +304,9 @@ public sealed partial class ConvertedConfig
             string origin = isIdentity ? "identity" : state?.Origin ?? "baseline";
             if (origin == "choice" && userVal != null && userVal == effective) origin = "user";
             var reasons = SnapshotReasons(name, namesByCell);
-            if (HardwareFacts?.GetRequirementSources(name) is { Count: > 0 } sources)
+            if (HardwareFacts != null &&
+                !(HardwareFacts.Requirements.TryGetValue(name, out var hwReq) && !hwReq.Required) &&
+                HardwareFacts.GetRequirementSources(name) is { Count: > 0 } sources)
             {
                 origin = "rule";
                 reasons = [.. reasons ?? [], .. sources.Select(source => new RuleReason(source, []))];
@@ -554,7 +556,20 @@ public sealed partial class ConvertedConfig
             File.Move(temporary, target, true);
             return true;
         }
-        finally { File.Delete(temporary); }
+        finally
+        {
+            try
+            {
+                if (File.Exists(temporary))
+                    File.Delete(temporary);
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
     }
 
     public static BaselineFile ReadBaselineFile(string path, ISymbolFormat? format = null)

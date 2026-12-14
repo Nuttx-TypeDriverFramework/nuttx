@@ -42,6 +42,7 @@ public interface IWorkspaceSession
     string? ResolveSource(string key);
     void RequireRegisteredProject();
     IDisposable LockPublication();
+    void VerifyFreshLocked(ConvertedConfig? model = null) { }
     ConvertedConfig LoadModel(
         out IReadOnlyList<string> warnings,
         string? userFile = null,

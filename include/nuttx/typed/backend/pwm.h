@@ -25,8 +25,13 @@ typedef struct os_pwm_backend os_pwm_backend;
 
 typedef struct os_pwm_backend_ops
 {
+  /* Optional lifecycle hooks invoked unlocked in thread context. */
   os_result (*open)(os_pwm_backend *hw);
   os_result (*close)(os_pwm_backend *hw);
+
+  /* Operational callbacks invoked under IRQ-disabled core hw_lock; all 8
+   * callbacks MUST be atomic, bounded O(1), and strictly non-blocking.
+   */
   os_result (*start)(os_pwm_backend *hw);
   os_result (*stop)(os_pwm_backend *hw);
   os_result (*set_duty_ppm)(os_pwm_backend *hw, uint32_t duty_ppm);
@@ -39,16 +44,19 @@ typedef struct os_pwm_backend_ops
                                 uint64_t pulse_ns);
   os_result (*get_info)(os_pwm_backend *hw, os_pwm_info *out);
   os_result (*get_state)(os_pwm_backend *hw, os_pwm_state *out);
+
+  /* Optional reset teardown hook invoked unlocked in thread context. */
   os_result (*shutdown)(os_pwm_backend *hw);
 } os_pwm_backend_ops;
 
 struct os_pwm_backend
 {
   const os_pwm_backend_ops *ops;
+  os_pwm_dev               *owner;
 };
 
-os_pwm_dev *os_pwm_backend_register(const os_device_desc *dev,
-                                    os_pwm_backend *hw);
+os_result os_pwm_register_device(const os_device_desc *dev,
+                                 os_pwm_backend *hw);
 void os_pwm_family_reset(void);
 
 #ifdef __cplusplus

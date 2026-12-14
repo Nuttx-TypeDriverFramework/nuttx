@@ -1,3 +1,4 @@
 config OS_TIMER
 	bool
 	default n
+	depends on (!TIMER || TIMER_ARCH) && !ONESHOT && !CAPTURE && !SENSORS_QENCODER

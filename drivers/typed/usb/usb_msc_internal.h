@@ -1,33 +1,49 @@
 #ifndef __DRIVERS_TYPED_USB_USB_MSC_INTERNAL_H
 #define __DRIVERS_TYPED_USB_USB_MSC_INTERNAL_H
 
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
-
 #ifndef OS_TYPED_ALLOW_STORAGE_HEADERS
 #  define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 #endif
 
+#include <drivers/typed/core/thread_internal.h>
 #include <drivers/typed/usb/usb_class_common.h>
+#include <nuttx/compiler.h>
 #include <nuttx/typed/backend/usb_msc_storage.h>
 #include <nuttx/typed/block.h>
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/usb_msc.h>
 
-#if !defined(__NuttX__) && !defined(_WIN32)
-#  include <pthread.h>
+#define OS_USB_MSC_SECTOR_BYTES             512u
+
+#ifndef CONFIG_OS_USB_MSC_DEFAULT_SVC_PRIO
+#  define CONFIG_OS_USB_MSC_DEFAULT_SVC_PRIO 120
+#endif
+#ifndef CONFIG_OS_USB_MSC_DEFAULT_SVC_STACK
+#  define CONFIG_OS_USB_MSC_DEFAULT_SVC_STACK 4096
+#endif
+#ifndef CONFIG_OS_USB_MSC_IO_TIMEOUT_MS
+#  define CONFIG_OS_USB_MSC_IO_TIMEOUT_MS 5000
+#endif
+#ifndef CONFIG_OS_USB_MSC_OPEN_HANDOFF_TIMEOUT_MS
+#  define CONFIG_OS_USB_MSC_OPEN_HANDOFF_TIMEOUT_MS 50
+#endif
+#ifndef CONFIG_OS_USB_MSC_SVC_IDLE_WAIT_MS
+#  define CONFIG_OS_USB_MSC_SVC_IDLE_WAIT_MS 50
+#endif
+#ifndef CONFIG_OS_USB_MSC_MEDIA_CLOSE_TIMEOUT_MS
+#  define CONFIG_OS_USB_MSC_MEDIA_CLOSE_TIMEOUT_MS 200
+#endif
+#ifndef CONFIG_OS_USB_MSC_WRITE_TAIL_GRACE_MS
+#  define CONFIG_OS_USB_MSC_WRITE_TAIL_GRACE_MS 25
 #endif
 
-#define OS_USB_MSC_SECTOR_BYTES             512u
-#define OS_USB_MSC_DEFAULT_SVC_PRIO         120
-#define OS_USB_MSC_DEFAULT_SVC_STACK        4096u
-#define OS_USB_MSC_IO_TIMEOUT_MS            5000u
-
-#define MSC_OPEN_HANDOFF_TIMEOUT_MS         50u
-#define MSC_SVC_IDLE_WAIT_MS                50u
-#define MSC_MEDIA_CLOSE_TIMEOUT_MS          200u
-#define MSC_WRITE_TAIL_GRACE_MS             25u
+#define OS_USB_MSC_DEFAULT_SVC_PRIO         ((int)CONFIG_OS_USB_MSC_DEFAULT_SVC_PRIO)
+#define OS_USB_MSC_DEFAULT_SVC_STACK        ((uint32_t)CONFIG_OS_USB_MSC_DEFAULT_SVC_STACK)
+#define OS_USB_MSC_IO_TIMEOUT_MS            ((uint32_t)CONFIG_OS_USB_MSC_IO_TIMEOUT_MS)
+#define OS_USB_MSC_OPEN_HANDOFF_TIMEOUT_MS  ((uint32_t)CONFIG_OS_USB_MSC_OPEN_HANDOFF_TIMEOUT_MS)
+#define OS_USB_MSC_SVC_IDLE_WAIT_MS         ((uint32_t)CONFIG_OS_USB_MSC_SVC_IDLE_WAIT_MS)
+#define OS_USB_MSC_MEDIA_CLOSE_TIMEOUT_MS   ((uint32_t)CONFIG_OS_USB_MSC_MEDIA_CLOSE_TIMEOUT_MS)
+#define OS_USB_MSC_WRITE_TAIL_GRACE_MS      ((uint32_t)CONFIG_OS_USB_MSC_WRITE_TAIL_GRACE_MS)
 
 #define MSC_SCSI_INQUIRY_LEN                36u
 #define MSC_SCSI_SENSE_LEN                  18u
@@ -48,11 +64,6 @@
  *                     with svc_lock)
  *     < g_msc_registry.lock (spinlock_t)
  *       < priv->sync.session.lock (spinlock_t)
- *
- * Disconnect-First invariant (USB Device Core v3):
- *   os_usb_msc_family_reset() calls os_usb_dev_unregister_function() in
- *   Pass 1b (task context, zero locks held) BEFORE quiescing ops or
- *   destroying sync primitives, draining every bus_ref endpoint callback.
  */
 
 typedef enum msc_bot_stage
@@ -67,9 +78,6 @@ typedef enum msc_bot_stage
   MSC_BOT_NEED_RESET       = 7u
 } msc_bot_stage;
 
-_Static_assert(MSC_BOT_SEND_CSW == 6u,
-               "MSC_BOT_SEND_CSW numeric value must stay 6");
-
 typedef struct usb_msc_sync_priv
 {
   os_typed_dev_sync      sync;             /* MUST remain first member */
@@ -80,17 +88,13 @@ typedef struct usb_msc_sync_priv
   os_typed_wait_queue    event_waiters_q;
   os_typed_listener_slot listener_slot;
   os_block_listener      block_listener;
-#ifdef __NuttX__
-  pid_t                  svc_tid;
-#elif defined(_WIN32)
-  uintptr_t              svc_thread;       /* Opaque Win32 HANDLE value */
-#else
-  pthread_t              svc_thread;
-  bool                   svc_thread_valid;
-#endif
+  os_typed_thread        svc_thread;
+  os_typed_thread_task   svc_task;
+  uint32_t               pending_detach_ev;
   bool                   media_attaching;
   bool                   svc_exiting;
-  bool                   lock_ready;
+  bool                   accepting_cbw;
+  bool                   ep_out_armed;
 } usb_msc_sync_priv;
 
 _Static_assert(sizeof(os_usb_msc) == 4u,
@@ -123,13 +127,12 @@ typedef struct msc_xfer_ctx
 {
   uint32_t    start_abort;
   uint32_t    conn_gen;
+  uint32_t    ep_in_gen;
+  uint32_t    ep_out_gen;
   os_deadline deadline;
   uint16_t    active_mps;
   bool        is_service;
 } msc_xfer_ctx;
-
-typedef bool (*msc_wait_pred_fn)(const struct os_usb_msc_port *port,
-                                 uintptr_t arg);
 
 static inline usb_msc_sync_priv *msc_priv(struct os_usb_msc_port *port)
 {
@@ -155,11 +158,21 @@ static inline struct os_usb_msc_port *msc_port_from_sync(
   return msc_port_from_priv(OS_CONTAINER_OF(sync, usb_msc_sync_priv, sync));
 }
 
+static inline os_deadline msc_clamp_deadline_ms(os_deadline outer,
+                                                uint32_t cap_ms)
+{
+  return os_typed_poll_slice_deadline(outer, (uint64_t)cap_ms * UINT64_C(1000000));
+}
+
 static inline os_deadline msc_io_deadline(const msc_xfer_ctx *ctx)
 {
-  return ctx->is_service
-           ? OS_DEADLINE_MS(OS_USB_MSC_IO_TIMEOUT_MS)
-           : ctx->deadline;
+  os_deadline cap = os_typed_deadline_after_ms(OS_USB_MSC_IO_TIMEOUT_MS);
+
+  if (ctx->is_service)
+    {
+      return cap;
+    }
+  return ctx->deadline.monotonic_ns < cap.monotonic_ns ? ctx->deadline : cap;
 }
 
 static inline bool msc_is_conn_live_locked(const struct os_usb_msc_port *port,
@@ -173,10 +186,13 @@ static inline bool msc_is_xfer_cancelled_locked(
   const msc_xfer_ctx *ctx)
 {
   const usb_msc_sync_priv *priv = msc_priv_const(port);
-  return os_typed_session_is_closing_locked(&priv->sync.session) ||
-         (!ctx->is_service &&
-          priv->sync.session.abort_seq != ctx->start_abort) ||
-         (ctx->is_service && port->service_stop_req);
+  if (ctx->is_service)
+    {
+      return port->service_stop_req ||
+             os_typed_session_is_resetting_locked(&priv->sync.session);
+    }
+  return os_typed_session_is_teardown_locked(&priv->sync.session) ||
+         priv->sync.session.abort_seq != ctx->start_abort;
 }
 
 static inline bool msc_is_ready_to_open_locked(
@@ -221,24 +237,17 @@ static inline os_typed_waiter *msc_wake_event_locked(
 
 /* usb_msc.c */
 void msc_emit_event(struct os_usb_msc_port *port, uint32_t events);
+void msc_abort_block_unlocked(struct os_usb_msc_port *port);
 os_result msc_release_media_locked(struct os_usb_msc_port *port,
                                    os_deadline deadline,
                                    bool sync_first,
                                    uint32_t event_bit);
-os_result msc_wq_wait_once_locked(os_typed_wait_queue *q,
-                                  uint32_t *counter,
-                                  spinlock_t *lock,
-                                  irqstate_t *flags_io,
-                                  os_deadline deadline,
-                                  msc_wait_pred_fn still_waiting_locked,
-                                  const struct os_usb_msc_port *port,
-                                  uintptr_t arg);
 
 static inline void msc_handle_media_lost_locked(struct os_usb_msc_port *port)
 {
-  (void)msc_release_media_locked(port,
-                                 OS_DEADLINE_MS(MSC_MEDIA_CLOSE_TIMEOUT_MS),
-                                 false, OS_USB_MSC_EV_MEDIA_LOST);
+  (void)msc_release_media_locked(
+    port, os_typed_deadline_after_ms(OS_USB_MSC_MEDIA_CLOSE_TIMEOUT_MS),
+    false, OS_USB_MSC_EV_MEDIA_LOST);
 }
 
 static inline os_result msc_detach_media_locked(struct os_usb_msc_port *port,

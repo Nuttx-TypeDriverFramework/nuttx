@@ -1,3 +1,4 @@
+#include <nuttx/config.h>
 #include "dma_internal.h"
 
 #include <stdalign.h>
@@ -6,8 +7,10 @@
 #define DMA_BOUNCE_STEP_UNIT_BYTES     512u
 #define DMA_BOUNCE_CAP_PRIMARY_BYTES   4096u
 #define DMA_BOUNCE_CAP_DEDICATED_BYTES 2048u
+#define DMA_POLICY_RETRY_MAX           2u
 
 #ifdef __NuttX__
+#  include <nuttx/mm/mm.h>
 #  define DMA_INLINE_MM_HEAP_MIN_BYTES 2048u
 #endif
 
@@ -27,10 +30,13 @@ typedef struct dma_slot_alloc_snap
   uintptr_t cpu_base;
   uintptr_t dma_base;
   size_t heap_size;
+  uint64_t topo_seq;
+  uint64_t line_master_mask;
   uint32_t gen;
   uint16_t req_line;
   uint8_t cache_policy;
   bool use_krn_heap;
+  bool line_any_cpu;
 } dma_slot_alloc_snap;
 
 /* Dynamic intrusive linked list of independent free-RAM DMA heaps
@@ -136,7 +142,7 @@ bool os_dma_priv_heap_conflicts_locked(const char *name,
       if (h->active &&
           (os_typed_ascii_ieq(h->name, name) ||
            (h->size > 0u &&
-            os_dma_priv_ranges_overlap(h->cpu_base, h->size, cpu_base, size))))
+            os_typed_spans_overlap(h->cpu_base, h->size, cpu_base, size))))
         {
           return true;
         }
@@ -178,6 +184,27 @@ void os_dma_priv_publish_heap_locked(dma_heap_slot ***tail_pp,
 
 #ifdef __NuttX__
 
+typedef struct dma_nx_heap_backend
+{
+  struct mm_heap_s *mm_heap;
+  struct mm_heap_s *heap_owner;
+} dma_nx_heap_backend;
+
+_Static_assert(sizeof(dma_nx_heap_backend) <= sizeof(dma_heap_backend) &&
+               _Alignof(dma_nx_heap_backend) <= _Alignof(dma_heap_backend),
+               "dma_heap_backend opaque storage too small for NuttX backend");
+
+static inline dma_nx_heap_backend *dma_nx_backend(dma_heap_backend *backend)
+{
+  return (dma_nx_heap_backend *)(uintptr_t)backend->opaque;
+}
+
+bool os_dma_priv_backend_needs_init(bool use_krn_heap, uintptr_t cpu_base)
+{
+  (void)cpu_base;
+  return !use_krn_heap;
+}
+
 static struct mm_heap_s *dma_mm_resolve(dma_heap_backend *backend,
                                         bool use_krn_heap)
 {
@@ -185,7 +212,7 @@ static struct mm_heap_s *dma_mm_resolve(dma_heap_backend *backend,
     {
       return KRN_HEAP;
     }
-  return backend != NULL ? backend->mm_heap : NULL;
+  return backend != NULL ? dma_nx_backend(backend)->mm_heap : NULL;
 }
 
 static struct mm_heap_s *dma_mm_init_one(struct mm_heap_s *owner,
@@ -211,6 +238,7 @@ bool os_dma_priv_backend_can_init(uintptr_t cpu_base, size_t size)
 bool os_dma_priv_backend_init(const char *stable_name, uintptr_t cpu_base,
                               size_t size, dma_heap_backend *out)
 {
+  dma_nx_heap_backend *nx = dma_nx_backend(out);
   struct mm_heap_s *owner = KRN_HEAP;
   struct mm_heap_s *heap = NULL;
 
@@ -233,24 +261,31 @@ bool os_dma_priv_backend_init(const char *stable_name, uintptr_t cpu_base,
       return false;
     }
 
-  out->mm_heap = heap;
-  out->heap_owner = owner;
+  nx->mm_heap = heap;
+  nx->heap_owner = owner;
   return true;
 }
 
 void os_dma_priv_backend_destroy(dma_heap_backend *backend)
 {
-  if (backend == NULL || backend->mm_heap == NULL)
+  dma_nx_heap_backend *nx;
+
+  if (backend == NULL)
     {
       return;
     }
-  mm_uninitialize(backend->mm_heap);
-  if (backend->heap_owner != NULL)
+  nx = dma_nx_backend(backend);
+  if (nx->mm_heap == NULL)
     {
-      mm_free(backend->heap_owner, backend->mm_heap);
+      return;
     }
-  backend->mm_heap = NULL;
-  backend->heap_owner = NULL;
+  mm_uninitialize(nx->mm_heap);
+  if (nx->heap_owner != NULL)
+    {
+      mm_free(nx->heap_owner, nx->mm_heap);
+    }
+  nx->mm_heap = NULL;
+  nx->heap_owner = NULL;
 }
 
 uint8_t *os_dma_priv_backend_alloc(dma_heap_backend *backend,
@@ -385,9 +420,12 @@ void os_dma_priv_finish_retire(dma_heap_slot *destroy_head,
   os_dma_priv_unlink_retiring_heaps_locked();
   if (clear_updating)
     {
-      g_os_dma_topology_updating = false;
+      os_dma_priv_finish_topology_update_from_locked(flags);
     }
-  spin_unlock_irqrestore(&g_os_dma_lock, flags);
+  else
+    {
+      spin_unlock_irqrestore(&g_os_dma_lock, flags);
+    }
 
   os_dma_priv_free_retired_nodes(destroy_head);
   os_dma_priv_free_retired_nodes(extra_free_head);
@@ -405,6 +443,8 @@ os_result os_dma_register_heap(const os_dma_heap_desc *desc)
   dma_heap_slot *node;
   dma_heap_slot **tail_pp;
   uintptr_t expected_dma = 0u;
+  uint16_t win_line = 0u;
+  uint8_t win_policy = OS_CACHE_POLICY_NONE;
   os_result res;
 
   if (os_typed_in_bad_thread_context())
@@ -446,6 +486,8 @@ os_result os_dma_register_heap(const os_dma_heap_desc *desc)
     {
       return dma_unlock_res(flags, OS_NO_MEMORY);
     }
+  win_line = w->cache_line_bytes;
+  win_policy = w->cache_policy;
   g_os_dma_topology_updating = true;
   spin_unlock_irqrestore(&g_os_dma_lock, flags);
 
@@ -459,41 +501,19 @@ os_result os_dma_register_heap(const os_dma_heap_desc *desc)
     }
 
   flags = spin_lock_irqsave(&g_os_dma_lock);
-  if (!g_os_dma_has_topology)
-    {
-      res = dma_res(OS_UNAVAILABLE);
-      goto fail_node;
-    }
-  w = os_dma_priv_find_window_in_array(g_os_dma_windows, g_os_dma_window_count,
-                                       desc->cpu_base, desc->size);
-  if (w == NULL || (w->access & OS_MEMORY_ACCESS_RW) != OS_MEMORY_ACCESS_RW ||
-      !os_dma_priv_validate_cache_ops_for_policy(g_os_dma_cache_ops,
-                                                 w->cache_policy))
-    {
-      res = dma_res(OS_PERMISSION_DENIED);
-      goto fail_node;
-    }
-
   node->cpu_base = desc->cpu_base;
   node->dma_base = expected_dma;
   node->size = desc->size;
   node->master_mask = desc->master_mask;
-  node->cache_line_bytes = w->cache_line_bytes;
-  node->cache_policy = w->cache_policy;
+  node->cache_line_bytes = win_line;
+  node->cache_policy = win_policy;
   node->preference = desc->preference;
 
   tail_pp = os_dma_priv_heaps_tail_locked();
   os_dma_priv_publish_heap_locked(&tail_pp, node);
   g_os_dma_heap_count++;
-  g_os_dma_topology_updating = false;
-  return dma_unlock_res(flags, OS_OK);
-
-fail_node:
-  g_os_dma_topology_updating = false;
-  spin_unlock_irqrestore(&g_os_dma_lock, flags);
-  os_dma_priv_backend_destroy(&node->backend);
-  os_typed_free(node);
-  return res;
+  os_dma_priv_finish_topology_update_from_locked(flags);
+  return OS_RESULT_OK;
 }
 
 os_result os_dma_unregister_heap(const char *heap_name)
@@ -855,7 +875,8 @@ exit_locked:
   return err == OS_OK ? OS_RESULT_OK : dma_res(err);
 }
 
-static void snapshot_slot_locked(dma_heap_slot *slot, uint16_t req_line,
+static void snapshot_slot_locked(dma_heap_slot *slot, bool line_any_cpu,
+                                 uint64_t line_master_mask,
                                  dma_slot_alloc_snap *out)
 {
   out->slot = slot;
@@ -863,141 +884,239 @@ static void snapshot_slot_locked(dma_heap_slot *slot, uint16_t req_line,
   out->cpu_base = slot->cpu_base;
   out->dma_base = slot->dma_base;
   out->heap_size = slot->size;
+  out->topo_seq = os_dma_priv_topo_seq_locked();
+  out->line_master_mask = line_master_mask;
   out->gen = slot->generation;
-  out->req_line = req_line;
+  out->req_line = slot->use_krn_heap
+    ? max_rw_cache_line_locked(line_any_cpu, line_master_mask,
+                               slot->cache_line_bytes)
+    : slot->cache_line_bytes;
   out->cache_policy = slot->cache_policy;
   out->use_krn_heap = slot->use_krn_heap;
+  out->line_any_cpu = line_any_cpu;
 }
 
-/* Allocates, validates, zero-fills, cache-cleans, and commits alloc_count++
- * for an already-pinned slot (active_ops >= 1); always unpins before return.
+/* Allocates, validates, optionally zero-fills & cache-cleans, and commits
+ * alloc_count++ for an already-pinned slot (active_ops >= 1); retries up to
+ * DMA_POLICY_RETRY_MAX times on concurrent topology/policy mutation and
+ * always unpins before return.
  */
-static uint8_t *dma_alloc_from_slot(const dma_slot_alloc_snap *snap,
+static uint8_t *dma_alloc_from_slot(const dma_slot_alloc_snap *init_snap,
                                     size_t bytes, size_t align,
+                                    bool zero_and_clean,
                                     bool filter_master, uint64_t master_bit,
                                     uintptr_t *out_dma,
                                     size_t *out_alloc_bytes,
-                                    bool *out_overflow)
+                                    uint16_t *out_err)
 {
-  const os_cache_ops *cache_ops = snap->cache_ops;
-  size_t eff_align = sizeof(uintptr_t);
-  size_t aligned_bytes = 0u;
-  uint8_t *ptr = NULL;
-  uintptr_t resolved_dma = 0u;
-  uint8_t resolved_policy = snap->cache_policy;
-  bool rollback_free = false;
-  irqstate_t flags;
+  dma_slot_alloc_snap snap = *init_snap;
+  uint32_t attempt;
 
-  *out_overflow = false;
-  if ((size_t)snap->req_line > eff_align)
-    {
-      eff_align = (size_t)snap->req_line;
-    }
-  if (align > eff_align)
-    {
-      eff_align = align;
-    }
+  *out_err = OS_NO_MEMORY;
 
-  eff_align = os_typed_next_pow2_size(eff_align);
-  if (eff_align == 0u || eff_align > (SIZE_MAX / 2u) ||
-      bytes > SIZE_MAX - (eff_align - 1u))
+  for (attempt = 0u; attempt <= DMA_POLICY_RETRY_MAX; attempt++)
     {
-      *out_overflow = true;
-    }
-  else
-    {
-      aligned_bytes = (bytes + (eff_align - 1u)) & ~(eff_align - 1u);
-      if (snap->use_krn_heap || aligned_bytes <= snap->heap_size)
+      const os_cache_ops *cache_ops = snap.cache_ops;
+      size_t eff_align = sizeof(uintptr_t);
+      size_t aligned_bytes = 0u;
+      uint8_t *ptr = NULL;
+      uintptr_t resolved_dma = 0u;
+      uint8_t resolved_policy = snap.cache_policy;
+      uint16_t resolved_line = 0u;
+      bool rollback_free = false;
+      bool retry_mismatch = false;
+      irqstate_t flags;
+
+      if ((size_t)snap.req_line > eff_align)
         {
-          ptr = os_dma_priv_backend_alloc(&snap->slot->backend,
-                                          snap->use_krn_heap,
-                                          eff_align, aligned_bytes);
+          eff_align = (size_t)snap.req_line;
         }
-    }
-
-  if (ptr != NULL && snap->use_krn_heap)
-    {
-      os_memory_window win;
-      bool ok = os_dma_priv_lookup_live_window_snapshot(
-                  (uintptr_t)ptr, aligned_bytes, &win, &cache_ops, NULL) &&
-                (win.access & OS_MEMORY_ACCESS_RW) == OS_MEMORY_ACCESS_RW &&
-                (!filter_master || (win.master_mask & master_bit) != 0ULL) &&
-                (win.cache_policy == OS_CACHE_POLICY_NONE ||
-                 (win.cache_line_bytes > 0u &&
-                  ((uintptr_t)ptr % win.cache_line_bytes) == 0u &&
-                  (aligned_bytes % win.cache_line_bytes) == 0u));
-      if (!ok)
+      if (align > eff_align)
         {
-          (void)os_dma_priv_backend_free(&snap->slot->backend,
-                                         snap->use_krn_heap, ptr);
-          ptr = NULL;
+          eff_align = align;
         }
-      else
+
+      eff_align = os_typed_next_pow2_size(eff_align);
+      if (eff_align != 0u && eff_align <= (SIZE_MAX / 2u) &&
+          bytes <= SIZE_MAX - (eff_align - 1u))
         {
+          aligned_bytes = (bytes + (eff_align - 1u)) & ~(eff_align - 1u);
+          if (snap.use_krn_heap || aligned_bytes <= snap.heap_size)
+            {
+              ptr = os_dma_priv_backend_alloc(&snap.slot->backend,
+                                              snap.use_krn_heap,
+                                              eff_align, aligned_bytes);
+            }
+        }
+
+      if (ptr != NULL && snap.use_krn_heap)
+        {
+          os_memory_window win;
+          bool win_ok = os_dma_priv_lookup_live_window_snapshot(
+                          (uintptr_t)ptr, aligned_bytes, &win, &cache_ops,
+                          NULL, NULL) &&
+                        (win.access & OS_MEMORY_ACCESS_RW) ==
+                          OS_MEMORY_ACCESS_RW &&
+                        (!filter_master ||
+                         (win.master_mask & master_bit) != 0ULL) &&
+                        (win.cache_policy == OS_CACHE_POLICY_NONE ||
+                         (win.cache_line_bytes > 0u &&
+                          ((uintptr_t)ptr % win.cache_line_bytes) == 0u &&
+                          (aligned_bytes % win.cache_line_bytes) == 0u));
+          if (!win_ok ||
+              !os_dma_priv_validate_cache_ops_for_policy(cache_ops,
+                                                         win.cache_policy))
+            {
+              (void)os_dma_priv_backend_free(&snap.slot->backend,
+                                             snap.use_krn_heap, ptr);
+              flags = spin_lock_irqsave(&g_os_dma_lock);
+              if (snap.slot->active && snap.slot->generation == snap.gen &&
+                  os_dma_priv_topo_seq_locked() != snap.topo_seq)
+                {
+                  if (attempt < DMA_POLICY_RETRY_MAX)
+                    {
+                      snapshot_slot_locked(snap.slot, snap.line_any_cpu,
+                                           snap.line_master_mask, &snap);
+                      spin_unlock_irqrestore(&g_os_dma_lock, flags);
+                      continue;
+                    }
+                  *out_err = OS_BUSY;
+                }
+              else if (win_ok)
+                {
+                  *out_err = OS_CONFIG_CONFLICT;
+                }
+              os_dma_priv_unpin_slot_locked(snap.slot);
+              spin_unlock_irqrestore(&g_os_dma_lock, flags);
+              return NULL;
+            }
           resolved_dma = win.dma_base + ((uintptr_t)ptr - win.cpu_base);
           resolved_policy = win.cache_policy;
+          resolved_line = win.cache_line_bytes;
         }
-    }
-  else if (ptr != NULL)
-    {
-      resolved_dma = snap->dma_base + ((uintptr_t)ptr - snap->cpu_base);
-    }
-
-  if (ptr != NULL)
-    {
-      memset(ptr, 0, aligned_bytes);
-      if (resolved_policy == OS_CACHE_POLICY_WRITE_BACK && cache_ops != NULL)
+      else if (ptr != NULL)
         {
-          (void)os_dma_priv_cache_clean(cache_ops, (uintptr_t)ptr,
-                                        aligned_bytes);
+          resolved_dma = snap.dma_base + ((uintptr_t)ptr - snap.cpu_base);
         }
-    }
 
-  flags = spin_lock_irqsave(&g_os_dma_lock);
-  if (ptr != NULL)
-    {
-      if (snap->slot->active && snap->slot->generation == snap->gen &&
-          snap->slot->alloc_count < UINT32_MAX)
+      if (ptr != NULL && zero_and_clean)
         {
-          snap->slot->alloc_count++;
+          memset(ptr, 0, aligned_bytes);
+          if (resolved_policy == OS_CACHE_POLICY_WRITE_BACK)
+            {
+              os_result cres = os_dma_priv_cache_clean(cache_ops,
+                                                       (uintptr_t)ptr,
+                                                       aligned_bytes);
+              if (cres.code != OS_OK)
+                {
+                  (void)os_dma_priv_backend_free(&snap.slot->backend,
+                                                 snap.use_krn_heap, ptr);
+                  flags = spin_lock_irqsave(&g_os_dma_lock);
+                  os_dma_priv_unpin_slot_locked(snap.slot);
+                  spin_unlock_irqrestore(&g_os_dma_lock, flags);
+                  *out_err = cres.code;
+                  return NULL;
+                }
+            }
         }
-      else
-        {
-          rollback_free = true;
-        }
-    }
-  if (!rollback_free)
-    {
-      os_dma_priv_unpin_slot_locked(snap->slot);
-    }
-  spin_unlock_irqrestore(&g_os_dma_lock, flags);
 
-  if (rollback_free)
-    {
-      /* Keep active_ops pinned across rollback free so slot stays alive. */
-      (void)os_dma_priv_backend_free(&snap->slot->backend,
-                                     snap->use_krn_heap, ptr);
-      ptr = NULL;
       flags = spin_lock_irqsave(&g_os_dma_lock);
-      os_dma_priv_unpin_slot_locked(snap->slot);
+      if (ptr != NULL)
+        {
+          if (snap.slot->active && snap.slot->generation == snap.gen &&
+              snap.slot->alloc_count < UINT32_MAX)
+            {
+              bool policy_ok = (os_dma_priv_topo_seq_locked() == snap.topo_seq);
+              if (policy_ok && snap.use_krn_heap)
+                {
+                  const os_memory_window *w = g_os_dma_has_topology
+                    ? os_dma_priv_find_window_in_array(
+                        g_os_dma_windows, g_os_dma_window_count,
+                        (uintptr_t)ptr, aligned_bytes)
+                    : NULL;
+                  policy_ok =
+                    w != NULL &&
+                    (w->access & OS_MEMORY_ACCESS_RW) == OS_MEMORY_ACCESS_RW &&
+                    (!filter_master || (w->master_mask & master_bit) != 0ULL) &&
+                    (w->dma_base + ((uintptr_t)ptr - w->cpu_base)) ==
+                      resolved_dma &&
+                    w->cache_policy == resolved_policy &&
+                    w->cache_line_bytes == resolved_line &&
+                    (w->cache_policy == OS_CACHE_POLICY_NONE ||
+                     (w->cache_line_bytes > 0u &&
+                      ((uintptr_t)ptr % w->cache_line_bytes) == 0u &&
+                      (aligned_bytes % w->cache_line_bytes) == 0u)) &&
+                    os_dma_priv_validate_cache_ops_for_policy(
+                      g_os_dma_cache_ops, w->cache_policy);
+                }
+              else if (policy_ok)
+                {
+                  policy_ok = snap.slot->cache_policy == resolved_policy &&
+                              snap.slot->cache_line_bytes == snap.req_line;
+                }
+              if (policy_ok)
+                {
+                  snap.slot->alloc_count++;
+                }
+              else
+                {
+                  rollback_free = true;
+                  retry_mismatch = true;
+                }
+            }
+          else
+            {
+              rollback_free = true;
+            }
+        }
+      if (!rollback_free)
+        {
+          os_dma_priv_unpin_slot_locked(snap.slot);
+        }
       spin_unlock_irqrestore(&g_os_dma_lock, flags);
-    }
-  else if (ptr != NULL)
-    {
-      if (out_dma != NULL)
+
+      if (rollback_free)
         {
-          *out_dma = resolved_dma;
+          /* Keep active_ops pinned across rollback free so slot stays alive. */
+          (void)os_dma_priv_backend_free(&snap.slot->backend,
+                                         snap.use_krn_heap, ptr);
+          flags = spin_lock_irqsave(&g_os_dma_lock);
+          if (retry_mismatch && snap.slot->active &&
+              snap.slot->generation == snap.gen)
+            {
+              if (attempt < DMA_POLICY_RETRY_MAX)
+                {
+                  snapshot_slot_locked(snap.slot, snap.line_any_cpu,
+                                       snap.line_master_mask, &snap);
+                  spin_unlock_irqrestore(&g_os_dma_lock, flags);
+                  continue;
+                }
+              *out_err = OS_BUSY;
+            }
+          os_dma_priv_unpin_slot_locked(snap.slot);
+          spin_unlock_irqrestore(&g_os_dma_lock, flags);
+          return NULL;
         }
-      if (out_alloc_bytes != NULL)
+      if (ptr != NULL)
         {
-          *out_alloc_bytes = aligned_bytes;
+          if (out_dma != NULL)
+            {
+              *out_dma = resolved_dma;
+            }
+          if (out_alloc_bytes != NULL)
+            {
+              *out_alloc_bytes = aligned_bytes;
+            }
+          *out_err = OS_OK;
         }
+      return ptr;
     }
-  return ptr;
+
+  return NULL;
 }
 
 os_result os_dma_priv_alloc(uint8_t master_id, os_dma_alloc_policy policy,
-                            size_t bytes, size_t align,
+                            size_t bytes, size_t align, bool zero_and_clean,
                             uint8_t **out_cpu_addr, uintptr_t *out_dma_addr,
                             size_t *out_alloc_bytes)
 {
@@ -1034,6 +1153,7 @@ os_result os_dma_priv_alloc(uint8_t master_id, os_dma_alloc_policy policy,
   res = acquire_heap_candidates(master_id, small_cands, &cands,
                                 &cands_on_heap, &cand_count,
                                 &max_master_line, &has_topo);
+  (void)max_master_line;
   if (res.code != OS_OK)
     {
       return res;
@@ -1051,7 +1171,7 @@ os_result os_dma_priv_alloc(uint8_t master_id, os_dma_alloc_policy policy,
       dma_heap_slot *slot = cands[i].slot;
       dma_slot_alloc_snap snap;
       bool skip = false;
-      bool overflow = false;
+      uint16_t slot_err = OS_NO_MEMORY;
       uint8_t *ptr;
       irqstate_t flags = spin_lock_irqsave(&g_os_dma_lock);
 
@@ -1063,9 +1183,7 @@ os_result os_dma_priv_alloc(uint8_t master_id, os_dma_alloc_policy policy,
         }
       else
         {
-          snapshot_slot_locked(
-            slot, slot->use_krn_heap ? max_master_line : slot->cache_line_bytes,
-            &snap);
+          snapshot_slot_locked(slot, any_cpu, master_bit, &snap);
         }
       spin_unlock_irqrestore(&g_os_dma_lock, flags);
       if (skip)
@@ -1073,9 +1191,10 @@ os_result os_dma_priv_alloc(uint8_t master_id, os_dma_alloc_policy policy,
           continue;
         }
 
-      ptr = dma_alloc_from_slot(&snap, bytes, align, !any_cpu, master_bit,
-                                out_dma_addr, out_alloc_bytes, &overflow);
-      if (overflow || ptr != NULL)
+      ptr = dma_alloc_from_slot(&snap, bytes, align, zero_and_clean,
+                                !any_cpu, master_bit, out_dma_addr,
+                                out_alloc_bytes, &slot_err);
+      if (ptr != NULL || slot_err == OS_BUSY)
         {
           uint32_t j;
           if (i + 1u < cand_count)
@@ -1092,7 +1211,15 @@ os_result os_dma_priv_alloc(uint8_t master_id, os_dma_alloc_policy policy,
               *out_cpu_addr = ptr;
               res = OS_RESULT_OK;
             }
+          else
+            {
+              res = dma_res(OS_BUSY);
+            }
           break;
+        }
+      if (slot_err == OS_CONFIG_CONFLICT)
+        {
+          res = dma_res(OS_CONFIG_CONFLICT);
         }
     }
 
@@ -1107,7 +1234,7 @@ os_result os_dma_alloc(uint8_t master_id, os_dma_alloc_policy policy,
                        size_t bytes, size_t align,
                        uint8_t **out_cpu_addr, uintptr_t *out_dma_addr)
 {
-  return os_dma_priv_alloc(master_id, policy, bytes, align,
+  return os_dma_priv_alloc(master_id, policy, bytes, align, true,
                            out_cpu_addr, out_dma_addr, NULL);
 }
 
@@ -1118,7 +1245,7 @@ os_result os_dma_alloc_from_heap(const char *heap_name, size_t bytes,
   dma_slot_alloc_snap snap;
   dma_heap_slot *h;
   bool found = false;
-  bool overflow = false;
+  uint16_t slot_err = OS_NO_MEMORY;
   uint8_t *ptr;
   irqstate_t flags;
 
@@ -1146,7 +1273,6 @@ os_result os_dma_alloc_from_heap(const char *heap_name, size_t bytes,
     {
       if (h->active && os_typed_ascii_ieq(h->name, heap_name))
         {
-          uint16_t line = h->cache_line_bytes;
           if (h->active_ops == UINT32_MAX)
             {
               return dma_unlock_res(flags, OS_BUSY);
@@ -1156,11 +1282,7 @@ os_result os_dma_alloc_from_heap(const char *heap_name, size_t bytes,
               return dma_unlock_res(flags, OS_NO_MEMORY);
             }
           h->active_ops++;
-          if (h->use_krn_heap)
-            {
-              line = max_rw_cache_line_locked(false, h->master_mask, line);
-            }
-          snapshot_slot_locked(h, line, &snap);
+          snapshot_slot_locked(h, false, h->master_mask, &snap);
           found = true;
           break;
         }
@@ -1171,11 +1293,11 @@ os_result os_dma_alloc_from_heap(const char *heap_name, size_t bytes,
     {
       return dma_res(OS_NOT_FOUND);
     }
-  ptr = dma_alloc_from_slot(&snap, bytes, align, false, 0ULL,
-                            out_dma_addr, NULL, &overflow);
+  ptr = dma_alloc_from_slot(&snap, bytes, align, true, false, 0ULL,
+                            out_dma_addr, NULL, &slot_err);
   if (ptr == NULL)
     {
-      return dma_res(OS_NO_MEMORY);
+      return dma_res(slot_err);
     }
   *out_cpu_addr = ptr;
   return OS_RESULT_OK;
@@ -1332,7 +1454,6 @@ uint32_t os_dma_max_bounce_block(uint8_t master_id)
       base_gran = alignof(max_align_t);
     }
 
-  sort_heap_candidates(cands, cand_count, OS_DMA_ALLOC_FAST);
   for (i = 0u; i < cand_count; i++)
     {
       uint32_t avail = measure_slot_bounce_block(cands[i].slot, max_line,

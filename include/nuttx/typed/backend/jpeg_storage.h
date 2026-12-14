@@ -5,10 +5,6 @@
 #  error "<nuttx/typed/backend/jpeg_storage.h> may only be included by generated firmware code or the kernel jpeg family runtime."
 #endif
 
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
-
 #include <nuttx/typed/backend/jpeg.h>
 #include <stdbool.h>
 #include <stddef.h>

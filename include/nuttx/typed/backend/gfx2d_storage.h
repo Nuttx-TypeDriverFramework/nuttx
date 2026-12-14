@@ -5,9 +5,7 @@
 #  error "<nuttx/typed/backend/gfx2d_storage.h> may only be included by generated firmware code or the kernel gfx2d family runtime."
 #endif
 
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
 #include <nuttx/typed/backend/gfx2d.h>
 #include <stdbool.h>

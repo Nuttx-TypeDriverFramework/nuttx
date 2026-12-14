@@ -72,10 +72,10 @@ flowchart LR
 
 ## 2. 公开 C API 规范（`<nuttx/typed/eth.h>`）
 
-- **严格对齐全平台宏观宪法与 `close()` 二元铁律**：
+- **严格对齐全平台宏观宪法与 `close()` 统一截止期铁律**：
   - 4B 代际值句柄 `os_eth` + `_Static_assert(sizeof(os_eth) == 4u)` + `OS_ETH_INVALID` + `os_eth_alias`；
   - 标配 `os_eth_open_path`；业务 TCP/UDP/ICMP/DHCP 全部直走标准 POSIX Socket / `eth0`；
-  - **严格遵守 `close()` 二元铁律**：全族无用户可中止阻塞 I/O、无 `os_eth_abort`，因此 `os_eth_close(os_eth eth)` **不带 `os_deadline`**，`os_eth_phy_read` / `os_eth_phy_write` 亦**不带 `os_deadline`**（内部采用有界 5 ms 硬件轮询超时与 MDIO 互斥锁保护）；
+  - **严格遵守 `close()` 统一截止期铁律**：`os_eth_close(os_eth eth, os_deadline deadline)` 统一携带 `os_deadline` 参数以保持全族签名对称并安全排空在途控制操作；`os_eth_phy_read` / `os_eth_phy_write` 不带 `os_deadline`（内部采用有界 5 ms 硬件轮询超时与 MDIO 互斥锁保护）；
   - **`os_eth_info`（静态硬件/配置快照）与 `os_eth_state`（动态链路/计数统计）严格分家**；`os_eth_set_listener` 掩码参数统一为 `uint32_t`。
 
 ```c
@@ -146,10 +146,10 @@ typedef struct os_eth_state
   uint32_t link_changes;
 } os_eth_state;
 
-/* 生命周期（仅管理控制句柄，不影响 netdev 协议栈持续收发） */
+/* 生命周期（仅管理控制句柄，不影响 netdev 协议栈持续收发；close 统一携带 os_deadline） */
 os_result os_eth_open(const os_eth_alias *alias, os_eth *out);
 os_result os_eth_open_path(const char *path, os_eth *out);
-os_result os_eth_close(os_eth eth);
+os_result os_eth_close(os_eth eth, os_deadline deadline);
 
 /* 查询、事件监听与受控 MDIO 诊断（有界内部超时，无 os_deadline） */
 os_result os_eth_get_info(os_eth eth, os_eth_info *out);
@@ -228,4 +228,4 @@ var phy0 = Yt8512h.Create(
 1. **Delete-First 统一 `os_netdev_bridge`**：新建 `netdev_bridge.{h,c}`（多槽锁外回收、显式 `lower.priority`、`#ifdef CONFIG_NET_MCASTGROUP` 门控），整文件删除 `usb_net_netdev.c`。
 2. **Stage 30 MAC + Stage 40 芯片无关 PHY + `ifup` 启动**：`OS_FAMILY_ETH` 不进 `is_session_parked_family`；Stage 30 仅开钟与配 MDIO、不跑 `SWR` 也不提前注册网口；Stage 40 `yt8512h` 复位等 50 MHz 稳 + 验 `PHYID` 后经 `os_eth_attach_phy()` 注册 `eth0`；`ifup` 再分配 `D2_SRAM` 独立堆、跑 `SWR` 与单 `link_work`（500 ms）。
 3. **严格控制面 HAL + 自研 32B 步进数据面**：`HAL_ETH_Init()` 返回后立刻覆写 `DSL_128BIT` 与自研 `D2_SRAM` 环，运行期禁用 HAL 数据面 API，`ifdown` 完整 `os_dma_free()` 归还 `D2_SRAM`。
-4. **控制面零 `os_deadline`**：`os_eth_close`、`os_eth_phy_read/write` 均不带 `os_deadline`，严格符合 `close()` 二元铁律；业务网络直走 POSIX Socket。
+4. **统一 `close()` 截止期与受控 MDIO 超时**：`os_eth_close(os_eth eth, os_deadline deadline)` 遵守全族统一截止期铁律；`os_eth_phy_read/write` 内部采用有界硬件轮询超时而不暴露 `os_deadline`；业务网络直走 POSIX Socket。

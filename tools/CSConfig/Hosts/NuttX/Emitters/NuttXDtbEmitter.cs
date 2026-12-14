@@ -1,5 +1,6 @@
 using CSConfig.Codegen;
 using CSConfig.Hardware;
+using CSConfig.NuttX.Families;
 
 namespace CSConfig.NuttX;
 
@@ -16,6 +17,7 @@ public static class NuttXDtbEmitter
     public static byte[] EmitDtb(IPlatform platform, ReadOnlySpan<byte> firmwareFingerprint)
     {
         ArgumentNullException.ThrowIfNull(platform);
+        using var _ = FamilyDmaValidation.UsePlatformValidationScope(platform.Chip, platform.MemoryWindows);
         return PlatformDtbWriter.Write(platform, firmwareFingerprint);
     }
 

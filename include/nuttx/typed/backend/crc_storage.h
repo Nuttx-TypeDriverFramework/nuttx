@@ -5,9 +5,7 @@
 #  error "<nuttx/typed/backend/crc_storage.h> may only be included by generated firmware code or the kernel crc family runtime."
 #endif
 
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
 #include <nuttx/typed/backend/crc.h>
 #include <stddef.h>

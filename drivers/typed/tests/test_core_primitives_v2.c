@@ -8,8 +8,12 @@
 #include <drivers/typed/core/internal.h>
 #include <drivers/typed/core/multi_session.h>
 #include <drivers/typed/core/shared_bus.h>
+#include <drivers/typed/core/thread_internal.h>
+#include <drivers/typed/platform/platform_internal.h>
 #include <host_fault_inject.h>
+#include <nuttx/irq.h>
 #include <nuttx/typed/waitset.h>
+#include <nuttx/wdog.h>
 
 #include <errno.h>
 #include <stdbool.h>
@@ -17,8 +21,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-extern bool g_host_in_isr;
 
 #ifndef ECANCELED
 #  define ECANCELED 125
@@ -596,79 +598,113 @@ static test_thread_ret_t TEST_THREAD_CALL t3_force_worker(void *arg)
   return TEST_THREAD_RET_ZERO;
 }
 
+static os_result t_v2_noop_reg_apply(os_typed_dev_sync *s,
+                                     os_typed_cb_ctx *ctx,
+                                     bool is_rereg)
+{
+  (void)s;
+  (void)ctx;
+  (void)is_rereg;
+  return OS_RESULT_OK;
+}
+
+static const os_typed_reg_ops g_t_v2_noop_reg_ops =
+{
+  NULL, NULL, NULL, t_v2_noop_reg_apply
+};
+
+static os_result t_v2_noop_msess_apply(os_typed_msess_dev *dev,
+                                       os_typed_cb_ctx *ctx,
+                                       bool is_rereg)
+{
+  (void)dev;
+  (void)ctx;
+  (void)is_rereg;
+  return OS_RESULT_OK;
+}
+
+static const os_typed_msess_reg_ops g_t_v2_noop_msess_ops =
+{
+  NULL, NULL, NULL, t_v2_noop_msess_apply
+};
+
 static int test_t3_session_fsm(void)
 {
-  os_typed_session s;
+  os_typed_registry reg = OS_TYPED_REGISTRY_INIT;
+  os_typed_dev_sync sync;
+  os_typed_session *sp = &sync.session;
   uint32_t h = 0u;
   uint32_t h2 = 0u;
   uint32_t irq_cfg_seq = 0u;
   os_typed_waiter *wake;
+  os_typed_dev_sync *out_sync = NULL;
   irqstate_t flags;
 
-  TEST_CHECK(os_typed_session_init(&s, 5u).code == OS_OK);
-  TEST_CHECK(os_typed_session_state_locked(&s) == OS_TYPED_SESS_CLOSED);
-  TEST_CHECK(!os_typed_session_is_busy_for_reregister_locked(&s));
+  memset(&sync, 0, sizeof(sync));
+  reg.next_slot = 4u;
+  TEST_CHECK(os_typed_reg_register_or_update(&reg, &sync, OS_DOMAIN_GPIO,
+                                             &g_t_v2_noop_reg_ops, NULL).code ==
+             OS_OK);
+  TEST_CHECK(os_typed_session_state_locked(sp) == OS_TYPED_SESS_CLOSED);
 
-  /* begin_open_locked check order: slot==0 -> NOT_FOUND before _force_reset */
-  os_typed_session_destroy(&s);
-  TEST_CHECK(os_typed_session_is_resetting_locked(&s));
-  TEST_CHECK(!os_typed_session_is_busy_for_reregister_locked(&s));
-  TEST_CHECK(os_typed_session_begin_open(&s, &h, OS_DOMAIN_GPIO).code ==
+  os_typed_reg_reset_two_pass(&reg, NULL, NULL, NULL, NULL);
+  TEST_CHECK(os_typed_session_is_resetting_locked(sp));
+  TEST_CHECK(os_typed_reg_begin_open(&reg, &sync, OS_DOMAIN_GPIO, &h).code ==
              OS_NOT_FOUND);
+  os_typed_session_destroy(sp);
 
-  /* Re-init after destroy */
-  TEST_CHECK(os_typed_session_init(&s, 5u).code == OS_OK);
+  reg.next_slot = 4u;
+  TEST_CHECK(os_typed_reg_register_or_update(&reg, &sync, OS_DOMAIN_GPIO,
+                                             &g_t_v2_noop_reg_ops, NULL).code ==
+             OS_OK);
 
-  /* CLOSED with active_ops > 0 blocks begin_open with OS_BUSY */
-  flags = spin_lock_irqsave(&s.lock);
-  s.active_ops = 1u;
-  TEST_CHECK(os_typed_session_is_busy_for_reregister_locked(&s));
-  spin_unlock_irqrestore(&s.lock, flags);
-  TEST_CHECK(os_typed_session_begin_open(&s, &h, OS_DOMAIN_GPIO).code ==
+  flags = spin_lock_irqsave(&sp->lock);
+  sp->active_ops = 1u;
+  spin_unlock_irqrestore(&sp->lock, flags);
+  TEST_CHECK(os_typed_reg_register_or_update(&reg, &sync, OS_DOMAIN_GPIO,
+                                             &g_t_v2_noop_reg_ops, NULL).code ==
              OS_BUSY);
-  os_typed_session_release_op(&s);
-
-  /* OPENING: acquire_op(cancel_on_close=true) MUST return OS_NOT_FOUND! */
-  TEST_CHECK(os_typed_session_begin_open(&s, &h, OS_DOMAIN_GPIO).code == OS_OK);
-  TEST_CHECK(os_typed_session_state_locked(&s) == OS_TYPED_SESS_OPENING);
-  TEST_CHECK(os_typed_session_is_isr_live_locked(&s));
-  TEST_CHECK(os_typed_session_is_in_transition_locked(&s));
-  TEST_CHECK(os_typed_session_acquire_op_cancel_on_close(&s, h, OS_DOMAIN_GPIO,
-                                                         false, NULL).code ==
-             OS_NOT_FOUND);
-  TEST_CHECK(os_typed_session_begin_open(&s, &h2, OS_DOMAIN_GPIO).code ==
+  TEST_CHECK(os_typed_reg_begin_open(&reg, &sync, OS_DOMAIN_GPIO, &h).code ==
              OS_BUSY);
-  TEST_CHECK(os_typed_session_commit_open(&s));
-  TEST_CHECK(os_typed_session_state_locked(&s) == OS_TYPED_SESS_OPEN);
-  TEST_CHECK(os_typed_session_is_active_locked(&s));
+  os_typed_session_release_op(sp);
 
-  /* GPIO single-lock cancel_close_locked + irq_cfg_seq++ + try_enter_op_locked */
-  TEST_CHECK(os_typed_session_begin_close(&s, h, OS_DOMAIN_GPIO).code == OS_OK);
-  TEST_CHECK(os_typed_session_acquire_op_cancel_on_close(&s, h, OS_DOMAIN_GPIO,
-                                                         false, NULL).code ==
-             OS_CANCELLED);
-  flags = spin_lock_irqsave(&s.lock);
-  wake = os_typed_session_cancel_close_locked(&s);
-  TEST_CHECK(os_typed_session_is_active_locked(&s));
-  TEST_CHECK(os_typed_session_try_enter_op_locked(&s));
+  TEST_CHECK(os_typed_reg_begin_open(&reg, &sync, OS_DOMAIN_GPIO, &h).code ==
+             OS_OK);
+  TEST_CHECK(os_typed_session_state_locked(sp) == OS_TYPED_SESS_OPENING);
+  TEST_CHECK(os_typed_session_tracks_hw_locked(sp));
+  TEST_CHECK(!os_typed_session_accepts_user_io_locked(sp));
+  TEST_CHECK(os_typed_reg_acquire_op(&reg, h, OS_DOMAIN_GPIO, false, true,
+                                     NULL, &out_sync).code == OS_NOT_FOUND);
+  TEST_CHECK(os_typed_reg_begin_open(&reg, &sync, OS_DOMAIN_GPIO, &h2).code ==
+             OS_BUSY);
+  TEST_CHECK(os_typed_session_commit_open(sp));
+  TEST_CHECK(os_typed_session_state_locked(sp) == OS_TYPED_SESS_OPEN);
+  TEST_CHECK(os_typed_session_accepts_user_io_locked(sp));
+
+  TEST_CHECK(os_typed_session_begin_close(sp, h, OS_DOMAIN_GPIO).code == OS_OK);
+  TEST_CHECK(os_typed_reg_acquire_op(&reg, h, OS_DOMAIN_GPIO, false, true,
+                                     NULL, &out_sync).code == OS_CANCELLED);
+  flags = spin_lock_irqsave(&sp->lock);
+  wake = os_typed_session_cancel_close_locked(sp);
+  TEST_CHECK(os_typed_session_accepts_user_io_locked(sp));
+  TEST_CHECK(os_typed_session_try_enter_op_locked(sp));
   irq_cfg_seq++;
-  spin_unlock_irqrestore(&s.lock, flags);
+  spin_unlock_irqrestore(&sp->lock, flags);
   os_typed_wq_post(wake);
-  TEST_CHECK(irq_cfg_seq == 1u && s.active_ops == 1u);
-  os_typed_session_release_op(&s);
+  TEST_CHECK(irq_cfg_seq == 1u && sp->active_ops == 1u);
+  os_typed_session_release_op(sp);
 
-  /* cancel_close_locked under _force_reset && active_ops==0 wakes tag=1 reset */
   {
     t3_force_ctx f1;
     t3_force_ctx f2;
     test_thread_t th1;
     test_thread_t th2;
 
-    TEST_CHECK(os_typed_session_begin_close(&s, h, OS_DOMAIN_GPIO).code ==
+    TEST_CHECK(os_typed_session_begin_close(sp, h, OS_DOMAIN_GPIO).code ==
                OS_OK);
-    f1.s = &s;
+    f1.s = sp;
     f1.worker_hits = 0u;
-    f2.s = &s;
+    f2.s = sp;
     f2.worker_hits = 0u;
     TEST_CHECK(nxsem_init(&f1.started, 0, 0) == 0);
     TEST_CHECK(nxsem_init(&f2.started, 0, 0) == 0);
@@ -678,21 +714,25 @@ static int test_t3_session_fsm(void)
     TEST_CHECK(nxsem_wait_uninterruptible(&f2.started) == 0);
 
     test_sleep_ms(12u);
-    TEST_CHECK(os_typed_session_is_resetting_locked(&s));
-    TEST_CHECK(os_typed_session_is_busy_for_reregister_locked(&s));
-    /* leave_op_locked while CLOSING must NOT wake tag=1 */
-    flags = spin_lock_irqsave(&s.lock);
-    s.active_ops = 1u;
-    wake = os_typed_session_leave_op_locked(&s);
+    {
+      bool resetting;
+      flags = spin_lock_irqsave(&sp->lock);
+      resetting = os_typed_session_is_resetting_locked(sp);
+      spin_unlock_irqrestore(&sp->lock, flags);
+      TEST_CHECK(resetting);
+    }
+    TEST_CHECK(os_typed_reg_register_or_update(&reg, &sync, OS_DOMAIN_GPIO,
+                                               &g_t_v2_noop_reg_ops, NULL).code ==
+               OS_BUSY);
+    flags = spin_lock_irqsave(&sp->lock);
+    sp->active_ops = 1u;
+    wake = os_typed_session_leave_op_locked(sp);
     TEST_CHECK(wake == NULL);
-    /* cancel_close_locked transitions CLOSING -> OPEN (keeping _force_reset)
-     * and wakes BOTH dual-reset tag=1 waiters!
-     */
-    wake = os_typed_session_cancel_close_locked(&s);
+    wake = os_typed_session_cancel_close_locked(sp);
     TEST_CHECK(wake != NULL);
-    TEST_CHECK(os_typed_session_state_locked(&s) == OS_TYPED_SESS_OPEN);
-    TEST_CHECK(os_typed_session_is_resetting_locked(&s));
-    spin_unlock_irqrestore(&s.lock, flags);
+    TEST_CHECK(os_typed_session_state_locked(sp) == OS_TYPED_SESS_OPEN);
+    TEST_CHECK(os_typed_session_is_resetting_locked(sp));
+    spin_unlock_irqrestore(&sp->lock, flags);
     os_typed_wq_post(wake);
 
     TEST_CHECK(test_thread_join(th1));
@@ -701,15 +741,14 @@ static int test_t3_session_fsm(void)
     (void)nxsem_destroy(&f2.started);
     TEST_CHECK(f1.worker_hits > 0u);
     TEST_CHECK(f2.worker_hits > 0u);
-    TEST_CHECK(!os_typed_session_has_waiters_locked(&s));
+    TEST_CHECK(os_typed_wq_empty_locked(&sp->_quiesce_waiters));
   }
 
-  /* After force reset, slot!=0 keeps is_busy_for_reregister_locked == true;
-   * after destroy(), slot==0 makes is_busy_for_reregister_locked == false.
-   */
-  TEST_CHECK(os_typed_session_is_busy_for_reregister_locked(&s));
-  os_typed_session_destroy(&s);
-  TEST_CHECK(!os_typed_session_is_busy_for_reregister_locked(&s));
+  TEST_CHECK(os_typed_reg_register_or_update(&reg, &sync, OS_DOMAIN_GPIO,
+                                             &g_t_v2_noop_reg_ops, NULL).code ==
+             OS_BUSY);
+  os_typed_reg_reset_two_pass(&reg, NULL, NULL, NULL, NULL);
+  os_typed_session_destroy(sp);
   return 0;
 }
 
@@ -742,12 +781,41 @@ static os_result t4_close_guard(os_typed_dev_sync *sync)
                          : OS_RESULT_OK;
 }
 
-static os_typed_listener_slot *t4_detach_listener(os_typed_dev_sync *sync)
+static os_typed_listener_slot *t4_get_slot(os_typed_dev_sync *sync)
+{
+  return &OS_CONTAINER_OF(sync, t4_dev, sync)->lslot;
+}
+
+static void t4_detach_listener(os_typed_dev_sync *sync)
 {
   t4_dev *d = OS_CONTAINER_OF(sync, t4_dev, sync);
   d->listener_set = false;
-  return &d->lslot;
 }
+
+static void t4_install_listener(os_typed_dev_sync *sync, os_typed_cb_ctx *ctx)
+{
+  t4_dev *d = OS_CONTAINER_OF(sync, t4_dev, sync);
+  (void)ctx;
+  d->listener_set = true;
+}
+
+static const os_typed_listener_update_ops g_t4_lops =
+{
+  t4_get_slot, NULL, t4_detach_listener, t4_install_listener, NULL
+};
+
+static os_result t4_init_inplace(os_typed_dev_sync *sync, os_typed_cb_ctx *ctx)
+{
+  t4_dev *d = OS_CONTAINER_OF(sync, t4_dev, sync);
+  (void)ctx;
+  os_typed_wq_init(&d->extra_q);
+  return os_typed_listener_slot_init(&d->lslot);
+}
+
+static const os_typed_reg_ops g_t4_reg_ops =
+{
+  t4_init_inplace, NULL, NULL, t_v2_noop_reg_apply
+};
 
 static os_typed_waiter *t4_pass1_locked(os_typed_dev_sync *sync)
 {
@@ -758,7 +826,6 @@ static os_typed_waiter *t4_pass1_locked(os_typed_dev_sync *sync)
 static void t4_pass1_drain(os_typed_dev_sync *sync)
 {
   t4_dev *d = OS_CONTAINER_OF(sync, t4_dev, sync);
-  irqstate_t flags;
 
   if (d->use_barriers)
     {
@@ -766,15 +833,12 @@ static void t4_pass1_drain(os_typed_dev_sync *sync)
       (void)nxsem_wait_uninterruptible(&d->release_pass1b);
     }
 
-  flags = spin_lock_irqsave(&d->sync.session.lock);
-  os_typed_listener_slot_drain_locked(&d->lslot, &d->sync.session.lock, &flags);
-  spin_unlock_irqrestore(&d->sync.session.lock, flags);
+  os_typed_reg_reset_pass1_drain(sync, &d->lslot);
 }
 
 static void t4_pass2(os_typed_dev_sync *sync)
 {
   t4_dev *d = OS_CONTAINER_OF(sync, t4_dev, sync);
-  irqstate_t flags;
 
   if (d->use_barriers)
     {
@@ -782,14 +846,7 @@ static void t4_pass2(os_typed_dev_sync *sync)
       (void)nxsem_wait_uninterruptible(&d->release_pass2);
     }
 
-  os_typed_session_wait_quiesce_force(&d->sync.session);
-  flags = spin_lock_irqsave(&d->sync.session.lock);
-  os_typed_listener_slot_wait_destroy_ready_locked(&d->lslot,
-                                                   &d->sync.session.lock,
-                                                   &flags);
-  spin_unlock_irqrestore(&d->sync.session.lock, flags);
-  os_typed_listener_slot_destroy(&d->lslot);
-  os_typed_session_destroy(&d->sync.session);
+  os_typed_reg_reset_pass2_destroy_listener(sync, &d->lslot);
   d->pass2_calls++;
 }
 
@@ -803,7 +860,7 @@ static test_thread_ret_t TEST_THREAD_CALL t4_reset_worker(void *arg)
 {
   t4_reset_ctx *ctx = (t4_reset_ctx *)arg;
   os_typed_reg_reset_two_pass(ctx->reg, t4_pass1_locked, t4_pass1_drain,
-                              t4_pass2);
+                              t4_pass2, NULL);
   __atomic_store_n(&ctx->done, true, __ATOMIC_RELEASE);
   return TEST_THREAD_RET_ZERO;
 }
@@ -821,9 +878,8 @@ static test_thread_ret_t TEST_THREAD_CALL t4_teardown_worker(void *arg)
 {
   t4_teardown_ctx *ctx = (t4_teardown_ctx *)arg;
   (void)nxsem_post(&ctx->started);
-  ctx->res = os_typed_reg_drain_listener_on_teardown(ctx->reg, ctx->handle,
-                                                     OS_DOMAIN_WDT,
-                                                     t4_detach_listener);
+  ctx->res = os_typed_reg_set_listener(ctx->reg, ctx->handle, OS_DOMAIN_WDT,
+                                       0u, 1u, false, &g_t4_lops, NULL);
   __atomic_store_n(&ctx->done, true, __ATOMIC_RELEASE);
   return TEST_THREAD_RET_ZERO;
 }
@@ -842,13 +898,9 @@ static int test_t4_registry_and_reset(void)
   memset(&d1, 0, sizeof(d1));
   memset(&d2, 0, sizeof(d2));
   memset(&d3, 0, sizeof(d3));
-  TEST_CHECK(os_typed_reg_add(&reg, &d1.sync.reg_node).code == OS_OK);
-  TEST_CHECK(os_typed_session_init(&d1.sync.session,
-                                   d1.sync.reg_node.slot).code == OS_OK);
-  TEST_CHECK(os_typed_listener_slot_init(&d1.lslot).code == OS_OK);
-  os_typed_wq_init(&d1.extra_q);
+  TEST_CHECK(os_typed_reg_register_or_update(&reg, &d1.sync, OS_DOMAIN_WDT,
+                                             &g_t4_reg_ops, NULL).code == OS_OK);
 
-  /* guard_locked_fn NOT invoked for bad/closed/opening handle */
   TEST_CHECK(os_typed_reg_begin_close(&reg, os_handle_pack(1u, 1u),
                                       OS_DOMAIN_WDT, t4_close_guard,
                                       &out_sync).code == OS_NOT_FOUND);
@@ -856,61 +908,48 @@ static int test_t4_registry_and_reset(void)
 
   TEST_CHECK(os_typed_reg_begin_open(&reg, &d1.sync, OS_DOMAIN_WDT, &h1).code ==
              OS_OK);
-  /* OPENING: reg_acquire_op(cancel_on_close=true) -> OS_NOT_FOUND */
   TEST_CHECK(os_typed_reg_acquire_op(&reg, h1, OS_DOMAIN_WDT, false, true,
                                      NULL, &out_sync).code == OS_NOT_FOUND);
-  TEST_CHECK(os_typed_reg_drain_listener_on_teardown(&reg, h1, OS_DOMAIN_WDT,
-                                                     t4_detach_listener).code ==
-             OS_NOT_FOUND);
+  TEST_CHECK(os_typed_reg_set_listener(&reg, h1, OS_DOMAIN_WDT, 0u, 1u, false,
+                                       &g_t4_lops, NULL).code == OS_NOT_FOUND);
   TEST_CHECK(os_typed_reg_begin_close(&reg, h1, OS_DOMAIN_WDT, t4_close_guard,
                                       &out_sync).code == OS_NOT_FOUND);
   TEST_CHECK(d1.guard_calls == 0u);
   TEST_CHECK(os_typed_session_commit_open(&d1.sync.session));
 
-  /* guard_locked_fn returning OS_BUSY keeps session OPEN */
   d1.reject_close = true;
   TEST_CHECK(os_typed_reg_begin_close(&reg, h1, OS_DOMAIN_WDT, t4_close_guard,
                                       &out_sync).code == OS_BUSY);
   TEST_CHECK(d1.guard_calls == 1u);
-  TEST_CHECK(os_typed_session_is_active_locked(&d1.sync.session));
+  TEST_CHECK(os_typed_session_accepts_user_io_locked(&d1.sync.session));
 
-  /* drain_listener_on_teardown on OPEN && !_force_reset (rollback transient) -> OS_CANCELLED */
   d1.listener_set = true;
-  TEST_CHECK(os_typed_reg_drain_listener_on_teardown(&reg, h1, OS_DOMAIN_WDT,
-                                                     t4_detach_listener).code ==
-             OS_CANCELLED);
+  TEST_CHECK(os_typed_reg_set_listener(&reg, h1, OS_DOMAIN_WDT, 0u, 1u, false,
+                                       &g_t4_lops, NULL).code == OS_OK);
   TEST_CHECK(!d1.listener_set);
 
-  /* drain_listener_on_teardown on CLOSING && !_force_reset -> OS_CANCELLED */
   d1.reject_close = false;
   TEST_CHECK(os_typed_reg_begin_close(&reg, h1, OS_DOMAIN_WDT, t4_close_guard,
                                       &out_sync).code == OS_OK);
   TEST_CHECK(os_typed_reg_acquire_op(&reg, h1, OS_DOMAIN_WDT, false, true,
                                      NULL, &out_sync).code == OS_CANCELLED);
   d1.listener_set = true;
-  TEST_CHECK(os_typed_reg_drain_listener_on_teardown(&reg, h1, OS_DOMAIN_WDT,
-                                                     t4_detach_listener).code ==
-             OS_CANCELLED);
+  TEST_CHECK(os_typed_reg_set_listener(&reg, h1, OS_DOMAIN_WDT, 0u, 1u, false,
+                                       &g_t4_lops, NULL).code == OS_CANCELLED);
   TEST_CHECK(!d1.listener_set);
 
-  /* pin_drain overflow -> OS_BUSY (fail-closed) */
   flags = spin_lock_irqsave(&d1.sync.session.lock);
   d1.lslot.drain_pins.count = UINT32_MAX;
   spin_unlock_irqrestore(&d1.sync.session.lock, flags);
-  TEST_CHECK(os_typed_reg_drain_listener_on_teardown(&reg, h1, OS_DOMAIN_WDT,
-                                                     t4_detach_listener).code ==
-             OS_BUSY);
+  TEST_CHECK(os_typed_reg_set_listener(&reg, h1, OS_DOMAIN_WDT, 0u, 1u, false,
+                                       &g_t4_lops, NULL).code == OS_BUSY);
   flags = spin_lock_irqsave(&d1.sync.session.lock);
   d1.lslot.drain_pins.count = 0u;
   spin_unlock_irqrestore(&d1.sync.session.lock, flags);
 
-  /* Roll back to OPEN, then add d2 & test two-pass reset splice + Pass 1b drain + Pass 2 reg_add OS_BUSY */
   os_typed_session_cancel_close(&d1.sync.session);
-  TEST_CHECK(os_typed_reg_add(&reg, &d2.sync.reg_node).code == OS_OK);
-  TEST_CHECK(os_typed_session_init(&d2.sync.session,
-                                   d2.sync.reg_node.slot).code == OS_OK);
-  TEST_CHECK(os_typed_listener_slot_init(&d2.lslot).code == OS_OK);
-  os_typed_wq_init(&d2.extra_q);
+  TEST_CHECK(os_typed_reg_register_or_update(&reg, &d2.sync, OS_DOMAIN_WDT,
+                                             &g_t4_reg_ops, NULL).code == OS_OK);
   TEST_CHECK(os_typed_reg_open_immediate(&reg, &d2.sync, OS_DOMAIN_WDT,
                                          &h2).code == OS_OK);
 
@@ -928,7 +967,8 @@ static int test_t4_registry_and_reset(void)
     TEST_CHECK(os_typed_waiter_init(&ew2, 2u));
     flags = spin_lock_irqsave(&d1.sync.session.lock);
     os_typed_wq_push_head_locked(&d1.extra_q, &ew1);
-    TEST_CHECK(os_typed_listener_slot_enter_locked(&d1.lslot));
+    TEST_CHECK(os_typed_session_try_enter_listener_locked(&d1.sync.session,
+                                                          &d1.lslot));
     spin_unlock_irqrestore(&d1.sync.session.lock, flags);
     flags = spin_lock_irqsave(&d2.sync.session.lock);
     os_typed_wq_push_head_locked(&d2.extra_q, &ew2);
@@ -945,7 +985,6 @@ static int test_t4_registry_and_reset(void)
     TEST_CHECK(test_thread_start(&rth1, t4_reset_worker, &rctx1));
     TEST_CHECK(nxsem_wait_uninterruptible(&d1.in_pass1b) == 0);
 
-    /* Both nodes' Pass 1a waiters were spliced and posted! */
     TEST_CHECK(nxsem_trywait(&ew1.sem) == 0);
     TEST_CHECK(nxsem_trywait(&ew2.sem) == 0);
     TEST_CHECK(ew1.outcome == (uint8_t)OS_TYPED_WAIT_CANCELLED);
@@ -953,9 +992,6 @@ static int test_t4_registry_and_reset(void)
     os_typed_waiter_destroy(&ew1);
     os_typed_waiter_destroy(&ew2);
 
-    /* Concurrent reg_drain_listener_on_teardown during Pass 1b blocks on active callback
-     * and returns OS_UNAVAILABLE (OPEN && _force_reset == true) once callback exits!
-     */
     tdctx.reg = &reg;
     tdctx.handle = h1;
     tdctx.res = OS_RESULT_OK;
@@ -966,28 +1002,32 @@ static int test_t4_registry_and_reset(void)
     test_sleep_ms(6u);
     TEST_CHECK(!__atomic_load_n(&tdctx.done, __ATOMIC_ACQUIRE));
 
-    /* Second reset serializes behind rth1 */
     rctx2.reg = &reg;
     rctx2.done = false;
     TEST_CHECK(test_thread_start(&rth2, t4_reset_worker, &rctx2));
 
-    /* Leave callback -> tdth unblocks with OS_UNAVAILABLE */
-    os_typed_listener_slot_leave(&d1.lslot, &d1.sync.session.lock);
+    os_typed_session_leave_listener(&d1.sync.session, &d1.lslot);
     TEST_CHECK(test_thread_join(tdth));
     (void)nxsem_destroy(&tdctx.started);
     TEST_CHECK(tdctx.res.code == OS_UNAVAILABLE);
 
-    /* Advance into Pass 2: reg_add MUST still return OS_BUSY until Pass 2 ends */
     (void)nxsem_post(&d1.release_pass1b);
     TEST_CHECK(nxsem_wait_uninterruptible(&d1.in_pass2) == 0);
-    TEST_CHECK(os_typed_reg_add(&reg, &d3.sync.reg_node).code == OS_BUSY);
+    TEST_CHECK(os_typed_reg_register_or_update(&reg, &d3.sync, OS_DOMAIN_WDT,
+                                               &g_t4_reg_ops, NULL).code ==
+               OS_UNAVAILABLE);
     TEST_CHECK(!__atomic_load_n(&rctx2.done, __ATOMIC_ACQUIRE));
 
     (void)nxsem_post(&d1.release_pass2);
     TEST_CHECK(test_thread_join(rth1));
     TEST_CHECK(test_thread_join(rth2));
     TEST_CHECK(d1.pass2_calls == 1u && d2.pass2_calls == 1u);
-    TEST_CHECK(os_typed_reg_add(&reg, &d3.sync.reg_node).code == OS_OK);
+    TEST_CHECK(os_typed_reg_register_or_update(&reg, &d3.sync, OS_DOMAIN_WDT,
+                                               &g_t4_reg_ops, NULL).code ==
+               OS_OK);
+    d1.use_barriers = false;
+    os_typed_reg_reset_two_pass(&reg, t4_pass1_locked, t4_pass1_drain,
+                                t4_pass2, NULL);
 
     (void)nxsem_destroy(&d1.in_pass1b);
     (void)nxsem_destroy(&d1.release_pass1b);
@@ -995,10 +1035,9 @@ static int test_t4_registry_and_reset(void)
     (void)nxsem_destroy(&d1.release_pass2);
   }
 
-  /* ISR check on drain_listener_on_teardown */
   g_host_in_isr = true;
-  TEST_CHECK(os_typed_reg_drain_listener_on_teardown(&reg, h1, OS_DOMAIN_WDT,
-                                                     t4_detach_listener).code ==
+  TEST_CHECK(os_typed_reg_set_listener(&reg, h1, OS_DOMAIN_WDT, 0u, 1u, false,
+                                       &g_t4_lops, NULL).code ==
              OS_INVALID_CONTEXT);
   g_host_in_isr = false;
   return 0;
@@ -1013,20 +1052,19 @@ static int test_t4_registry_and_reset(void)
 
 typedef struct t5_upd_ctx
 {
-  os_typed_listener_slot *slot;
-  spinlock_t             *lock;
-  bool                    inject_oom;
-  int                     inj_err;
-  uint32_t                inj_count;
-  uint32_t                worker_hits;
-  os_result               res;
-  sem_t                   started;
+  os_typed_registry *reg;
+  uint32_t           handle;
+  bool               inject_oom;
+  int                inj_err;
+  uint32_t           inj_count;
+  uint32_t           worker_hits;
+  os_result          res;
+  sem_t              started;
 } t5_upd_ctx;
 
 static test_thread_ret_t TEST_THREAD_CALL t5_upd_worker(void *arg)
 {
   t5_upd_ctx *ctx = (t5_upd_ctx *)arg;
-  irqstate_t flags = 0u;
 
   host_fault_inject_reset();
   if (ctx->inject_oom)
@@ -1039,13 +1077,8 @@ static test_thread_ret_t TEST_THREAD_CALL t5_upd_worker(void *arg)
     }
 
   (void)nxsem_post(&ctx->started);
-  ctx->res = os_typed_listener_slot_lock_update(ctx->slot, ctx->lock,
-                                                OS_DOMAIN_UART, &flags);
-  if (ctx->res.code == OS_OK)
-    {
-      os_typed_listener_slot_end_update(ctx->slot, ctx->lock, flags);
-    }
-
+  ctx->res = os_typed_reg_set_listener(ctx->reg, ctx->handle, OS_DOMAIN_UART,
+                                       1u, 1u, true, &g_t4_lops, NULL);
   ctx->worker_hits = ctx->inject_oom
                        ? host_fault_inject_sem_init_hits()
                        : host_fault_inject_sem_wait_hits();
@@ -1053,65 +1086,65 @@ static test_thread_ret_t TEST_THREAD_CALL t5_upd_worker(void *arg)
   return TEST_THREAD_RET_ZERO;
 }
 
-typedef struct t5_destroy_ctx
-{
-  os_typed_listener_slot *slot;
-  spinlock_t             *lock;
-  volatile bool           done;
-  sem_t                   started;
-} t5_destroy_ctx;
-
-static test_thread_ret_t TEST_THREAD_CALL t5_destroy_worker(void *arg)
-{
-  t5_destroy_ctx *ctx = (t5_destroy_ctx *)arg;
-  irqstate_t flags;
-
-  (void)nxsem_post(&ctx->started);
-  flags = spin_lock_irqsave(ctx->lock);
-  os_typed_listener_slot_wait_destroy_ready_locked(ctx->slot, ctx->lock,
-                                                   &flags);
-  spin_unlock_irqrestore(ctx->lock, flags);
-  __atomic_store_n(&ctx->done, true, __ATOMIC_RELEASE);
-  return TEST_THREAD_RET_ZERO;
-}
-
 static int test_t5_listener_and_watcher(void)
 {
+  os_typed_registry reg = OS_TYPED_REGISTRY_INIT;
+  t4_dev dev;
+  uint32_t sh = 0u;
   spinlock_t lock = SP_UNLOCKED;
-  os_typed_listener_slot slot;
   irqstate_t flags = 0u;
 
   spin_lock_init(&lock);
-  TEST_CHECK(os_typed_listener_slot_init(&slot).code == OS_OK);
+  memset(&dev, 0, sizeof(dev));
+  TEST_CHECK(os_typed_reg_register_or_update(&reg, &dev.sync, OS_DOMAIN_CAN,
+                                             &g_t4_reg_ops, NULL).code == OS_OK);
 
-  /* lock_update 100% immune to -ECANCELED and -EINTR; self-pins drain_pins */
+  TEST_CHECK(os_typed_reg_begin_open(&reg, &dev.sync, OS_DOMAIN_CAN,
+                                     &sh).code == OS_OK);
+  flags = spin_lock_irqsave(&dev.sync.session.lock);
+  TEST_CHECK(!os_typed_session_try_enter_listener_locked(&dev.sync.session,
+                                                         &dev.lslot));
+  spin_unlock_irqrestore(&dev.sync.session.lock, flags);
+  TEST_CHECK(os_typed_session_commit_open(&dev.sync.session));
+
+  flags = spin_lock_irqsave(&dev.sync.session.lock);
+  TEST_CHECK(os_typed_session_try_enter_listener_locked(&dev.sync.session,
+                                                        &dev.lslot));
+  TEST_CHECK(dev.sync.session.active_ops == 1u &&
+             dev.lslot.callbacks.count == 1u);
+  spin_unlock_irqrestore(&dev.sync.session.lock, flags);
+
   {
     t5_upd_ctx u1;
     t5_upd_ctx u2;
-    t5_destroy_ctx dctx;
     test_thread_t th1;
     test_thread_t th2;
-    test_thread_t dth;
 
-    TEST_CHECK(os_typed_listener_slot_lock_update(&slot, &lock, OS_DOMAIN_UART,
-                                                  &flags).code == OS_OK);
-    TEST_CHECK(slot.drain_pins.count == 1u && slot.updating);
-    spin_unlock_irqrestore(&lock, flags);
-
-    u1.slot = &slot;
-    u1.lock = &lock;
+    u1.reg = &reg;
+    u1.handle = sh;
     u1.inject_oom = false;
     u1.inj_err = -ECANCELED;
-    u1.inj_count = 6u;
+    u1.inj_count = 4u;
     u1.worker_hits = 0u;
     u1.res = os_core_res(OS_IO_ERROR);
     TEST_CHECK(nxsem_init(&u1.started, 0, 0) == 0);
     TEST_CHECK(test_thread_start(&th1, t5_upd_worker, &u1));
     TEST_CHECK(nxsem_wait_uninterruptible(&u1.started) == 0);
+    for (;;)
+      {
+        bool updating;
+        flags = spin_lock_irqsave(&dev.sync.session.lock);
+        updating = dev.lslot.updating;
+        spin_unlock_irqrestore(&dev.sync.session.lock, flags);
+        if (updating)
+          {
+            break;
+          }
+        test_sleep_ms(1u);
+      }
 
-    /* OOM worker fails cleanly with OS_NO_MEMORY and releases its drain_pin */
-    u2.slot = &slot;
-    u2.lock = &lock;
+    u2.reg = &reg;
+    u2.handle = sh;
     u2.inject_oom = true;
     u2.inj_err = -ENOMEM;
     u2.inj_count = 1u;
@@ -1120,90 +1153,29 @@ static int test_t5_listener_and_watcher(void)
     TEST_CHECK(nxsem_init(&u2.started, 0, 0) == 0);
     TEST_CHECK(test_thread_start(&th2, t5_upd_worker, &u2));
     TEST_CHECK(nxsem_wait_uninterruptible(&u2.started) == 0);
-
     TEST_CHECK(test_thread_join(th2));
     (void)nxsem_destroy(&u2.started);
     TEST_CHECK(u2.res.code == OS_NO_MEMORY && u2.res.domain == OS_DOMAIN_UART);
     TEST_CHECK(u2.worker_hits == 1u);
 
-    /* wait_destroy_ready_locked stays blocked until both primary & u1 finish */
-    dctx.slot = &slot;
-    dctx.lock = &lock;
-    dctx.done = false;
-    TEST_CHECK(nxsem_init(&dctx.started, 0, 0) == 0);
-    TEST_CHECK(test_thread_start(&dth, t5_destroy_worker, &dctx));
-    TEST_CHECK(nxsem_wait_uninterruptible(&dctx.started) == 0);
-
-    test_sleep_ms(10u);
-    TEST_CHECK(!__atomic_load_n(&dctx.done, __ATOMIC_ACQUIRE));
-
-    flags = spin_lock_irqsave(&lock);
-    os_typed_listener_slot_end_update(&slot, &lock, flags);
-
+    test_sleep_ms(100u);
+    os_typed_session_leave_listener(&dev.sync.session, &dev.lslot);
     TEST_CHECK(test_thread_join(th1));
-    TEST_CHECK(test_thread_join(dth));
     (void)nxsem_destroy(&u1.started);
-    (void)nxsem_destroy(&dctx.started);
-    TEST_CHECK(u1.res.code == OS_OK && u1.worker_hits >= 6u);
-    TEST_CHECK(slot.drain_pins.count == 0u && !slot.updating);
+    TEST_CHECK(u1.res.code == OS_OK && u1.worker_hits >= 4u);
+    TEST_CHECK(dev.lslot.drain_pins.count == 0u && !dev.lslot.updating);
   }
 
-  /* !updating && update_waiters != NULL: wait_destroy_ready harvests without deadlock */
   {
     os_typed_waiter orphan;
     TEST_CHECK(os_typed_waiter_init(&orphan, 0u));
-    flags = spin_lock_irqsave(&lock);
-    os_typed_wq_push_head_locked(&slot.update_waiters, &orphan);
-    os_typed_listener_slot_wait_destroy_ready_locked(&slot, &lock, &flags);
-    TEST_CHECK(os_typed_wq_empty_locked(&slot.update_waiters));
-    spin_unlock_irqrestore(&lock, flags);
+    flags = spin_lock_irqsave(&dev.sync.session.lock);
+    os_typed_wq_push_head_locked(&dev.lslot.update_waiters, &orphan);
+    spin_unlock_irqrestore(&dev.sync.session.lock, flags);
+    os_typed_reg_reset_two_pass(&reg, NULL, t4_pass1_drain, t4_pass2, NULL);
     TEST_CHECK(nxsem_trywait(&orphan.sem) == 0);
     os_typed_waiter_destroy(&orphan);
   }
-
-  /* drain_and_unpin_unlock wakes wait_destroy_ready_locked */
-  {
-    t5_destroy_ctx dctx;
-    test_thread_t dth;
-
-    flags = spin_lock_irqsave(&lock);
-    TEST_CHECK(os_typed_listener_slot_pin_drain_locked(&slot));
-    spin_unlock_irqrestore(&lock, flags);
-
-    dctx.slot = &slot;
-    dctx.lock = &lock;
-    dctx.done = false;
-    TEST_CHECK(nxsem_init(&dctx.started, 0, 0) == 0);
-    TEST_CHECK(test_thread_start(&dth, t5_destroy_worker, &dctx));
-    TEST_CHECK(nxsem_wait_uninterruptible(&dctx.started) == 0);
-    test_sleep_ms(5u);
-    TEST_CHECK(!__atomic_load_n(&dctx.done, __ATOMIC_ACQUIRE));
-
-    flags = spin_lock_irqsave(&lock);
-    os_typed_listener_slot_drain_and_unpin_unlock(&slot, &lock, flags);
-    TEST_CHECK(test_thread_join(dth));
-    (void)nxsem_destroy(&dctx.started);
-    TEST_CHECK(slot.drain_pins.count == 0u);
-  }
-
-  /* Dual-pin session+listener helper */
-  {
-    os_typed_session sess;
-    uint32_t sh = 0u;
-    TEST_CHECK(os_typed_session_init(&sess, 1u).code == OS_OK);
-    TEST_CHECK(os_typed_session_begin_open(&sess, &sh, OS_DOMAIN_CAN).code ==
-               OS_OK);
-    flags = spin_lock_irqsave(&sess.lock);
-    TEST_CHECK(os_typed_session_try_enter_listener_locked(&sess, &slot));
-    TEST_CHECK(sess.active_ops == 1u && slot.callbacks.count == 1u);
-    spin_unlock_irqrestore(&sess.lock, flags);
-    os_typed_session_leave_listener(&sess, &slot);
-    TEST_CHECK(sess.active_ops == 0u && slot.callbacks.count == 0u);
-    os_typed_session_abort_open(&sess);
-    os_typed_session_destroy(&sess);
-  }
-
-  os_typed_listener_slot_destroy(&slot);
 
   /* os_typed_watcher_list P3 fixes: exact released count & reject wn_running > 0 */
   {
@@ -1249,6 +1221,7 @@ static int test_t5_listener_and_watcher(void)
     flags = spin_lock_irqsave(&lock);
     TEST_CHECK(os_typed_watcher_list_add_locked(&wl, &n2, 1u,
                                                 OS_DOMAIN_RTC).code == OS_OK);
+    os_typed_watcher_list_drain_all_locked(&wl, &lock, &flags);
     spin_unlock_irqrestore(&lock, flags);
     os_typed_watcher_list_destroy(&wl);
   }
@@ -1358,7 +1331,7 @@ static int test_t6_fifo_gate(void)
   TEST_CHECK(os_typed_fifo_gate_acquire(&env.gate, &env.lock, 99u, 0u,
                                         OS_DEADLINE_IMMEDIATE, OS_DOMAIN_SPI,
                                         NULL).code == OS_OK);
-  TEST_CHECK(os_typed_fifo_gate_owner_locked(&env.gate) == 99u);
+  TEST_CHECK(env.gate.locked && env.gate.owner_tag == 99u);
 
   host_fault_inject_reset();
   host_fault_inject_sem_init_err(-ENOMEM, 1u);
@@ -1408,7 +1381,7 @@ static int test_t6_fifo_gate(void)
         TEST_CHECK(w[i].res.code == OS_OK);
         TEST_CHECK(env.order[i] == i + 1u);
       }
-    TEST_CHECK(!env.gate.locked && env.gate.head == NULL &&
+    TEST_CHECK(!env.gate.locked && env.gate.q.head == NULL &&
                env.gate.tail == NULL);
   }
 
@@ -1498,7 +1471,7 @@ static int test_t6_fifo_gate(void)
     TEST_CHECK(test_thread_join(th1));
     (void)nxsem_destroy(&w1.started);
     TEST_CHECK(w1.res.code == OS_TIMEOUT && w1.worker_hits == 1u);
-    TEST_CHECK(env.gate.head == NULL && env.gate.tail == NULL);
+    TEST_CHECK(env.gate.q.head == NULL && env.gate.tail == NULL);
 
     /* abort_tag_locked deleting head, middle, tail, all */
     TEST_CHECK(os_typed_waiter_init(&a, 1u));
@@ -1507,22 +1480,22 @@ static int test_t6_fifo_gate(void)
     flags = spin_lock_irqsave(&env.lock);
     a.next = &b; b.next = &c; c.next = NULL;
     a.linked = b.linked = c.linked = true;
-    env.gate.head = &a;
+    env.gate.q.head = &a;
     env.gate.tail = &c;
     /* Delete middle (2) */
     aborted = os_typed_fifo_gate_abort_tag_locked(&env.gate, 2u, true,
                                                   OS_TYPED_WAIT_REJECTED);
     TEST_CHECK(aborted == &b && b.outcome == (uint8_t)OS_TYPED_WAIT_REJECTED);
-    TEST_CHECK(env.gate.head == &a && env.gate.tail == &c && a.next == &c);
+    TEST_CHECK(env.gate.q.head == &a && env.gate.tail == &c && a.next == &c);
     /* Delete tail (3) */
     aborted = os_typed_fifo_gate_abort_tag_locked(&env.gate, 3u, true,
                                                   OS_TYPED_WAIT_CANCELLED);
-    TEST_CHECK(aborted == &c && env.gate.head == &a && env.gate.tail == &a &&
+    TEST_CHECK(aborted == &c && env.gate.q.head == &a && env.gate.tail == &a &&
                a.next == NULL);
     /* Delete head/last (1) */
     aborted = os_typed_fifo_gate_abort_all_locked(&env.gate,
                                                   OS_TYPED_WAIT_CANCELLED);
-    TEST_CHECK(aborted == &a && env.gate.head == NULL && env.gate.tail == NULL);
+    TEST_CHECK(aborted == &a && env.gate.q.head == NULL && env.gate.tail == NULL);
     spin_unlock_irqrestore(&env.lock, flags);
     os_typed_waiter_destroy(&a);
     os_typed_waiter_destroy(&b);
@@ -1708,22 +1681,96 @@ static int test_t7_multi_session(void)
   memset(&d1, 0, sizeof(d1));
   memset(&d2, 0, sizeof(d2));
 
-  /* Uninitialized open -> OS_UNAVAILABLE */
+  /* [D1-F1] Zero-initialized/unregistered dev must normalize domain 0u ->
+   * OS_DOMAIN_CORE across NULL-arg, bad-context, unregistered, and lock-reload
+   * error paths (never returning illegal res.domain == 0u).
+   */
   {
     t7_sess tmp;
     uint32_t h = 0u;
+    os_result r;
+
     memset(&tmp, 0, sizeof(tmp));
-    TEST_CHECK(os_typed_msess_open(&reg, &d1.base, &tmp.base, &h).code ==
-               OS_UNAVAILABLE);
+    TEST_CHECK(d1.base.domain == 0u);
+
+    r = os_typed_msess_open(&reg, &d1.base, &tmp.base, &h);
+    TEST_CHECK(r.code == OS_UNAVAILABLE && r.domain == OS_DOMAIN_CORE &&
+               r.domain != 0u);
+
+    r = os_typed_msess_open(&reg, &d1.base, NULL, &h);
+    TEST_CHECK(r.code == OS_INVALID_ARGUMENT && r.domain == OS_DOMAIN_CORE);
+
+    r = os_typed_msess_open(&reg, &d1.base, &tmp.base, NULL);
+    TEST_CHECK(r.code == OS_INVALID_ARGUMENT && r.domain == OS_DOMAIN_CORE);
+
+    r = os_typed_msess_open(NULL, &d1.base, &tmp.base, &h);
+    TEST_CHECK(r.code == OS_INVALID_ARGUMENT && r.domain == OS_DOMAIN_CORE);
+
+    r = os_typed_msess_open(&reg, NULL, &tmp.base, &h);
+    TEST_CHECK(r.code == OS_INVALID_ARGUMENT && r.domain == OS_DOMAIN_CORE);
+
+    g_host_in_isr = true;
+    r = os_typed_msess_open(&reg, &d1.base, &tmp.base, &h);
+    g_host_in_isr = false;
+    TEST_CHECK(r.code == OS_INVALID_CONTEXT && r.domain == OS_DOMAIN_CORE);
+
+    /* Simulate ready slot with domain==0u during resetting & unregistered */
+    spin_lock_init(&d1.base.lock);
+    d1.base.lock_ready = true;
+    __atomic_store_n(&d1.base.slot_state, (uint8_t)OS_TYPED_SLOT_READY,
+                     __ATOMIC_RELEASE);
+    reg.reg.resetting = true;
+    r = os_typed_msess_open(&reg, &d1.base, &tmp.base, &h);
+    TEST_CHECK(r.code == OS_UNAVAILABLE && r.domain == OS_DOMAIN_CORE);
+    reg.reg.resetting = false;
+    r = os_typed_msess_open(&reg, &d1.base, &tmp.base, &h);
+    TEST_CHECK(r.code == OS_UNAVAILABLE && r.domain == OS_DOMAIN_CORE);
+    memset(&d1, 0, sizeof(d1));
   }
 
   TEST_CHECK(os_typed_msess_register_or_update(&reg, &d1.base, &g_t7_keep_ops,
-                                               0u, OS_DOMAIN_CRC, NULL,
+                                               0u, OS_DOMAIN_CRC,
+                                               &g_t_v2_noop_msess_ops,
                                                NULL).code == OS_OK);
   TEST_CHECK(os_typed_msess_register_or_update(&reg, &d2.base,
                                                &g_t7_rollback_ops, 0u,
-                                               OS_DOMAIN_SPI, NULL,
+                                               OS_DOMAIN_SPI,
+                                               &g_t_v2_noop_msess_ops,
                                                NULL).code == OS_OK);
+
+  /* [D1-F1] Registered dev under reg.resetting preserves registered domain;
+   * close() defensively falls back when dev->domain == 0u.
+   */
+  {
+    t7_sess tmp;
+    uint32_t h = 0u;
+    os_result r;
+
+    memset(&tmp, 0, sizeof(tmp));
+    reg.reg.resetting = true;
+    r = os_typed_msess_open(&reg, &d1.base, &tmp.base, &h);
+    reg.reg.resetting = false;
+    TEST_CHECK(r.code == OS_UNAVAILABLE && r.domain == OS_DOMAIN_CRC);
+
+    {
+      t7_sess *s = (t7_sess *)os_typed_zalloc(sizeof(*s));
+      TEST_CHECK(s != NULL);
+      TEST_CHECK(os_typed_msess_open(&reg, &d1.base, &s->base, &h).code ==
+                 OS_OK);
+      s->base.close_in_progress = true;
+      __atomic_store_n(&d1.base.domain, 0u, __ATOMIC_RELAXED);
+      r = os_typed_msess_close(&reg, h, OS_DEADLINE_IMMEDIATE, OS_DOMAIN_CRC);
+      TEST_CHECK(r.code == OS_NOT_FOUND && r.domain == OS_DOMAIN_CRC);
+      r = os_typed_msess_close(&reg, h, OS_DEADLINE_IMMEDIATE, 0u);
+      TEST_CHECK(r.code == OS_NOT_FOUND && r.domain == OS_DOMAIN_CORE);
+      __atomic_store_n(&d1.base.domain, OS_DOMAIN_CRC, __ATOMIC_RELAXED);
+      s->base.close_in_progress = false;
+      TEST_CHECK(os_typed_msess_close(&reg, h, OS_DEADLINE_MS(500),
+                                      OS_DOMAIN_CRC).code == OS_OK);
+      d1.first_open_cnt = 0u;
+      d1.last_close_cnt = 0u;
+    }
+  }
 
   /* Growth 0 -> 8 -> 16 -> 32 -> 64 */
   for (i = 0u; i < 40u; i++)
@@ -1735,7 +1782,7 @@ static int test_t7_multi_session(void)
     }
   TEST_CHECK(reg.slot_cap == 64u && reg.total_open == 40u);
   TEST_CHECK(d1.first_open_cnt == 1u && d1.last_close_cnt == 0u);
-  gen_before = reg.last_gen;
+  gen_before = reg.reg.last_gen;
 
   /* Close all 40 -> total_open==0 reclaims slots immediately, preserves last_gen */
   for (i = 0u; i < 40u; i++)
@@ -1745,7 +1792,7 @@ static int test_t7_multi_session(void)
     }
   TEST_CHECK(reg.total_open == 0u && reg.slots == NULL && reg.slot_cap == 0u &&
              reg.free_head == 0u);
-  TEST_CHECK(reg.last_gen == gen_before);
+  TEST_CHECK(reg.reg.last_gen == gen_before);
   TEST_CHECK(d1.last_close_cnt == 1u);
 
   /* Concurrent dual-thread expansion across d1 & d2 (ASan 0 leak) */
@@ -1859,14 +1906,16 @@ static int test_t7_multi_session(void)
     for (;;)
       {
         bool cip;
+        uint32_t apc;
         irqstate_t flags = spin_lock_irqsave(&d1.base.lock);
         cip = sa->base.close_in_progress;
         spin_unlock_irqrestore(&d1.base.lock, flags);
-        if (cip) { break; }
+        apc = __atomic_load_n(&d1.abort_post_cnt, __ATOMIC_ACQUIRE);
+        if (cip && apc >= 1u) { break; }
         test_sleep_ms(1u);
       }
     /* Close Phase 1 already posted 1 abort_post for sa */
-    TEST_CHECK(d1.abort_post_cnt == 1u);
+    TEST_CHECK(__atomic_load_n(&d1.abort_post_cnt, __ATOMIC_ACQUIRE) == 1u);
 
     /* Release ops from delayed worker while family_reset runs Pass 1 + Phase B + Phase C */
     os_typed_msess_release_op(&d1.base, on_a);
@@ -1900,7 +1949,8 @@ static int test_t7_multi_session(void)
     memset(&d3, 0, sizeof(d3));
     memset(&s_full, 0, sizeof(s_full));
     TEST_CHECK(os_typed_msess_register_or_update(&reg, &d3.base, &g_t7_keep_ops,
-                                                 0u, OS_DOMAIN_CRC, NULL,
+                                                 0u, OS_DOMAIN_CRC,
+                                                 &g_t_v2_noop_msess_ops,
                                                  NULL).code == OS_OK);
     reg.slot_cap = (uint32_t)UINT16_MAX;
     reg.free_head = 0u;
@@ -1984,7 +2034,7 @@ typedef struct t8_open_ctx
 static test_thread_ret_t TEST_THREAD_CALL t8_open_worker(void *arg)
 {
   t8_open_ctx *ctx = (t8_open_ctx *)arg;
-  ctx->res = os_typed_msess_open(ctx->reg, &ctx->bus->base.msess, ctx->node,
+  ctx->res = os_typed_msess_open(ctx->reg, &ctx->bus->base.gate_dev.msess, ctx->node,
                                  &ctx->handle);
   return TEST_THREAD_RET_ZERO;
 }
@@ -2020,7 +2070,8 @@ static int test_t8_shared_bus(void)
   TEST_CHECK(nxsem_init(&bus.in_first_open, 0, 0) == 0);
   TEST_CHECK(nxsem_init(&bus.release_first_open, 0, 0) == 0);
   TEST_CHECK(os_typed_shared_bus_register_or_update(&reg, &bus.base, &g_t8_ops,
-                                                    0u, OS_DOMAIN_SPI, NULL,
+                                                    0u, OS_DOMAIN_SPI,
+                                                    &g_t_v2_noop_msess_ops,
                                                     NULL).code == OS_OK);
   {
     os_typed_msess_node *cand =
@@ -2060,11 +2111,12 @@ static int test_t8_shared_bus(void)
   /* Part 2: begin_step, begin_poll, poll abort no sem post, xfer_done pin check */
   memset(&bus, 0, sizeof(bus));
   TEST_CHECK(os_typed_shared_bus_register_or_update(&reg, &bus.base, &g_t8_ops,
-                                                    0u, OS_DOMAIN_I2C, NULL,
+                                                    0u, OS_DOMAIN_I2C,
+                                                    &g_t_v2_noop_msess_ops,
                                                     NULL).code == OS_OK);
   s1 = (os_typed_msess_node *)os_typed_zalloc(sizeof(*s1));
   TEST_CHECK(s1 != NULL);
-  TEST_CHECK(os_typed_msess_open(&reg, &bus.base.msess, s1, &h1).code == OS_OK);
+  TEST_CHECK(os_typed_msess_open(&reg, &bus.base.gate_dev.msess, s1, &h1).code == OS_OK);
   TEST_CHECK(os_typed_msess_acquire_op(&reg, h1, OS_DOMAIN_I2C, false, true,
                                        &seq, &od, &on).code == OS_OK);
   TEST_CHECK(os_typed_shared_bus_acquire_gate(&bus.base, on, seq,
@@ -2100,16 +2152,16 @@ static int test_t8_shared_bus(void)
 
   /* xfer_done respects try_enter_locked overflow (UINT32_MAX) without hanging */
   TEST_CHECK(os_typed_shared_bus_begin_step(&bus.base, on, seq).code == OS_OK);
-  flags = spin_lock_irqsave(&bus.base.msess.lock);
-  bus.base.msess.lifecycle_ref.count = UINT32_MAX;
-  spin_unlock_irqrestore(&bus.base.msess.lock, flags);
+  flags = spin_lock_irqsave(&bus.base.gate_dev.msess.lock);
+  bus.base.gate_dev.msess.lifecycle_ref.count = UINT32_MAX;
+  spin_unlock_irqrestore(&bus.base.gate_dev.msess.lock, flags);
   os_typed_shared_bus_xfer_done(&bus.base, OS_RESULT_OK);
   TEST_CHECK(!bus.base.xfer_active);
-  TEST_CHECK(bus.base.msess.lifecycle_ref.count == UINT32_MAX);
+  TEST_CHECK(bus.base.gate_dev.msess.lifecycle_ref.count == UINT32_MAX);
   TEST_CHECK(nxsem_trywait(&bus.base.xfer_done_sem) != 0);
-  flags = spin_lock_irqsave(&bus.base.msess.lock);
-  bus.base.msess.lifecycle_ref.count = 0u;
-  spin_unlock_irqrestore(&bus.base.msess.lock, flags);
+  flags = spin_lock_irqsave(&bus.base.gate_dev.msess.lock);
+  bus.base.gate_dev.msess.lifecycle_ref.count = 0u;
+  spin_unlock_irqrestore(&bus.base.gate_dev.msess.lock, flags);
 
   /* Abort during active IRQ/DMA step posts xfer_done_sem and triggers hw_abort */
   TEST_CHECK(os_typed_shared_bus_begin_step(&bus.base, on, seq).code == OS_OK);
@@ -2122,7 +2174,7 @@ static int test_t8_shared_bus(void)
   os_typed_shared_bus_release_gate(&bus.base);
   os_typed_msess_release_op(od, on);
   os_typed_msess_family_reset(&reg);
-  TEST_CHECK(!__atomic_load_n(&bus.base.msess.initialized, __ATOMIC_ACQUIRE));
+  TEST_CHECK(!os_typed_dev_is_ready_acq(&bus.base.gate_dev.msess.slot_state));
   /* Post-reset xfer_done is an immediate safe no-op */
   os_typed_shared_bus_xfer_done(&bus.base, OS_RESULT_OK);
   return 0;
@@ -2384,18 +2436,34 @@ typedef struct t12_dev
 
 typedef struct t12_listener_ctx
 {
-  os_typed_listener_update_ctx base;
-  uint32_t                     id;
-  uint32_t                     mask;
+  os_typed_cb_ctx base;
+  uint32_t        id;
+  uint32_t        mask;
 } t12_listener_ctx;
 
-static void t12_post_slot_locked(os_typed_dev_sync *sync)
+static os_result t12_init_inplace(os_typed_dev_sync *sync, os_typed_cb_ctx *ctx)
 {
   t12_dev *d = OS_CONTAINER_OF(sync, t12_dev, sync);
+  (void)ctx;
+  return os_typed_listener_slot_init(&d->slot);
+}
 
+static os_result t12_apply_locked(os_typed_dev_sync *sync,
+                                  os_typed_cb_ctx *ctx,
+                                  bool is_rereg)
+{
+  t12_dev *d = OS_CONTAINER_OF(sync, t12_dev, sync);
+  (void)ctx;
+  (void)is_rereg;
   d->post_slot_calls++;
   d->seen_slot = sync->session.slot;
+  return OS_RESULT_OK;
 }
+
+static const os_typed_reg_ops g_t12_reg_ops =
+{
+  t12_init_inplace, NULL, NULL, t12_apply_locked
+};
 
 static os_typed_listener_slot *t12_get_slot(os_typed_dev_sync *sync)
 {
@@ -2403,13 +2471,15 @@ static os_typed_listener_slot *t12_get_slot(os_typed_dev_sync *sync)
 }
 
 static os_result t12_check_locked(os_typed_dev_sync *sync,
-                                  const os_typed_listener_update_ctx *ctx)
+                                  const os_typed_cb_ctx *ctx,
+                                  bool detach_only)
 {
   const t12_dev *d = OS_CONTAINER_OF(sync, t12_dev, sync);
   const t12_listener_ctx *lctx =
-    OS_CONTAINER_OF(ctx, t12_listener_ctx, base);
+    ctx != NULL ? OS_CONTAINER_OF(ctx, t12_listener_ctx, base) : NULL;
 
-  if (d->reject_install || lctx->mask == UINT32_C(0x80000000))
+  if (!detach_only &&
+      (d->reject_install || (lctx != NULL && lctx->mask == UINT32_C(0x80000000))))
     {
       return os_typed_res(OS_UNSUPPORTED, 0u, 0u, UINT32_C(0x42));
     }
@@ -2417,18 +2487,17 @@ static os_result t12_check_locked(os_typed_dev_sync *sync,
   return OS_RESULT_OK;
 }
 
-static os_typed_listener_slot *t12_detach_locked(os_typed_dev_sync *sync)
+static void t12_detach_locked(os_typed_dev_sync *sync)
 {
   t12_dev *d = OS_CONTAINER_OF(sync, t12_dev, sync);
 
   d->listener_id = 0u;
   d->listener_mask = 0u;
   d->detach_calls++;
-  return &d->slot;
 }
 
 static void t12_install_locked(os_typed_dev_sync *sync,
-                               os_typed_listener_update_ctx *ctx)
+                               os_typed_cb_ctx *ctx)
 {
   t12_dev *d = OS_CONTAINER_OF(sync, t12_dev, sync);
   const t12_listener_ctx *lctx =
@@ -2473,7 +2542,10 @@ static test_thread_ret_t TEST_THREAD_CALL t12_set_listener_worker(void *arg)
     }
   (void)nxsem_post(&wctx->started);
   wctx->res = os_typed_reg_set_listener(wctx->reg, wctx->handle,
-                                        wctx->detach_only, wctx->domain,
+                                        wctx->domain,
+                                        wctx->detach_only ? 0u : 0x3u,
+                                        0xFu,
+                                        !wctx->detach_only,
                                         &g_t12_lops,
                                         wctx->detach_only ? NULL : &lctx.base);
   host_fault_inject_reset();
@@ -2498,7 +2570,8 @@ static test_thread_ret_t TEST_THREAD_CALL t12_p3_1_updater(void *arg)
       uint8_t dom = ((i & 1u) == 0u) ? OS_DOMAIN_CRC : OS_DOMAIN_RNG;
       os_result r = os_typed_msess_register_or_update(pctx->reg, pctx->dev,
                                                       NULL, 4u, dom,
-                                                      NULL, NULL);
+                                                      &g_t_v2_noop_msess_ops,
+                                                      NULL);
       if (r.code != OS_OK && r.code != OS_BUSY)
         {
           __atomic_store_n(&pctx->bad_domain, 1, __ATOMIC_RELEASE);
@@ -2511,12 +2584,19 @@ static test_thread_ret_t TEST_THREAD_CALL t12_p3_1_updater(void *arg)
 }
 
 static os_result t12_msess_fail_update_locked(os_typed_msess_dev *dev,
-                                              os_typed_msess_reg_ctx *ctx)
+                                              os_typed_cb_ctx *ctx,
+                                              bool is_rereg)
 {
   (void)dev;
   (void)ctx;
+  (void)is_rereg;
   return os_typed_res(OS_IO_ERROR, 0u, 0u, 0u);
 }
+
+static const os_typed_msess_reg_ops g_t12_msess_fail_ops =
+{
+  NULL, NULL, NULL, t12_msess_fail_update_locked
+};
 
 typedef struct t12_msess_rereg_ctx
 {
@@ -2539,7 +2619,8 @@ static test_thread_ret_t TEST_THREAD_CALL t12_msess_rereg_worker(void *arg)
     }
 
   ctx->reg_res = os_typed_msess_register_or_update(ctx->reg, ctx->dev, NULL,
-                                                   4u, OS_DOMAIN_RTC, NULL,
+                                                   4u, OS_DOMAIN_RTC,
+                                                   &g_t_v2_noop_msess_ops,
                                                    NULL);
   if (ctx->reg_done != NULL)
     {
@@ -2650,77 +2731,62 @@ static int test_t12_gate_b_helpers_and_p3(void)
     uint16_t gen1 = 0u;
     uint16_t slot2 = 0u;
     uint16_t gen2 = 0u;
-    irqstate_t flags;
     os_result res;
 
     memset(&d, 0, sizeof(d));
-    res = os_typed_reg_publish(NULL, &d.sync, NULL, OS_DOMAIN_TIMER);
+    res = os_typed_reg_register_or_update(NULL, &d.sync, OS_DOMAIN_TIMER,
+                                          &g_t12_reg_ops, NULL);
     TEST_CHECK(res.code == OS_INVALID_ARGUMENT &&
                res.domain == OS_DOMAIN_TIMER);
-    res = os_typed_reg_publish(&reg, NULL, NULL, OS_DOMAIN_TIMER);
+    res = os_typed_reg_register_or_update(&reg, NULL, OS_DOMAIN_TIMER,
+                                          &g_t12_reg_ops, NULL);
     TEST_CHECK(res.code == OS_INVALID_ARGUMENT &&
                res.domain == OS_DOMAIN_TIMER);
-
-    TEST_CHECK(os_typed_session_init(&d.sync.session, 0u).code == OS_OK);
-    TEST_CHECK(d.sync.session.slot == 0u);
-    TEST_CHECK(os_typed_session_open_immediate(&d.sync.session, &h1,
-                                               OS_DOMAIN_TIMER).code ==
-               OS_NOT_FOUND);
-    TEST_CHECK(os_typed_listener_slot_init(&d.slot).code == OS_OK);
+    TEST_CHECK(os_typed_reg_open_immediate(&reg, &d.sync, OS_DOMAIN_TIMER,
+                                           &h1).code == OS_NOT_FOUND);
 
     reg.resetting = true;
-    res = os_typed_reg_publish(&reg, &d.sync, t12_post_slot_locked,
-                               OS_DOMAIN_TIMER);
-    TEST_CHECK(res.code == OS_BUSY && res.domain == OS_DOMAIN_TIMER);
+    res = os_typed_reg_register_or_update(&reg, &d.sync, OS_DOMAIN_TIMER,
+                                          &g_t12_reg_ops, NULL);
+    TEST_CHECK(res.code == OS_UNAVAILABLE && res.domain == OS_DOMAIN_TIMER);
     reg.resetting = false;
 
     reg.next_slot = UINT16_MAX;
-    res = os_typed_reg_publish(&reg, &d.sync, t12_post_slot_locked,
-                               OS_DOMAIN_TIMER);
+    res = os_typed_reg_register_or_update(&reg, &d.sync, OS_DOMAIN_TIMER,
+                                          &g_t12_reg_ops, NULL);
     TEST_CHECK(res.code == OS_NO_MEMORY && res.domain == OS_DOMAIN_TIMER);
+    TEST_CHECK(d.post_slot_calls == 0u);
     reg.next_slot = 0u;
 
-    res = os_typed_reg_publish(&reg, &d.sync, t12_post_slot_locked,
-                               OS_DOMAIN_TIMER);
+    res = os_typed_reg_register_or_update(&reg, &d.sync, OS_DOMAIN_TIMER,
+                                          &g_t12_reg_ops, NULL);
     TEST_CHECK(res.code == OS_OK);
-    TEST_CHECK(d.post_slot_calls == 1u && d.seen_slot == 1u &&
+    TEST_CHECK(d.post_slot_calls == 1u &&
                d.sync.reg_node.slot == 1u && d.sync.session.slot == 1u);
 
-    res = os_typed_reg_publish(&reg, &d.sync, t12_post_slot_locked,
-                               OS_DOMAIN_TIMER);
-    TEST_CHECK(res.code == OS_ALREADY_EXISTS && res.domain == OS_DOMAIN_TIMER);
+    res = os_typed_reg_register_or_update(&reg, &d.sync, OS_DOMAIN_TIMER,
+                                          &g_t12_reg_ops, NULL);
+    TEST_CHECK(res.code == OS_OK && d.post_slot_calls == 2u);
 
     TEST_CHECK(os_typed_reg_open_immediate(&reg, &d.sync, OS_DOMAIN_TIMER,
                                            &h1).code == OS_OK);
     TEST_CHECK(os_handle_unpack(h1, &slot1, &gen1) && slot1 == 1u);
 
-    /* Unlink while OPEN and verify publish rejects busy session */
-    reg.head = NULL;
-    d.sync.reg_node.next = NULL;
-    d.sync.reg_node.slot = 0u;
-    TEST_CHECK(os_typed_reg_publish(&reg, &d.sync, NULL,
-                                    OS_DOMAIN_TIMER).code == OS_BUSY);
+    TEST_CHECK(os_typed_reg_register_or_update(&reg, &d.sync, OS_DOMAIN_TIMER,
+                                               &g_t12_reg_ops, NULL).code ==
+               OS_BUSY);
 
-    /* Close, mark force_reset, reinit_locked -> keeps generation monotonic */
     TEST_CHECK(os_typed_session_begin_close(&d.sync.session, h1,
                                             OS_DOMAIN_TIMER).code == OS_OK);
     os_typed_session_finish_close(&d.sync.session);
-    flags = spin_lock_irqsave(&d.sync.session.lock);
-    os_typed_session_mark_force_reset_locked(&d.sync.session);
-    {
-      uint16_t gen_before = d.sync.session.generation;
-      os_typed_session_reinit_locked(&d.sync.session, 0u);
-      TEST_CHECK(d.sync.session.generation == gen_before);
-      TEST_CHECK(d.sync.session.slot == 0u);
-      TEST_CHECK(!os_typed_session_is_resetting_locked(&d.sync.session));
-      TEST_CHECK(os_typed_session_state_locked(&d.sync.session) ==
-                 OS_TYPED_SESS_CLOSED);
-    }
-    spin_unlock_irqrestore(&d.sync.session.lock, flags);
+    os_typed_reg_reset_two_pass(&reg, NULL, NULL, NULL, NULL);
+    os_typed_listener_slot_destroy(&d.slot);
+    os_typed_session_destroy(&d.sync.session);
 
-    reg.next_slot = 0u;
-    TEST_CHECK(os_typed_reg_publish(&reg, &d.sync, t12_post_slot_locked,
-                                    OS_DOMAIN_TIMER).code == OS_OK);
+    memset(&d, 0, sizeof(d));
+    TEST_CHECK(os_typed_reg_register_or_update(&reg, &d.sync, OS_DOMAIN_TIMER,
+                                               &g_t12_reg_ops, NULL).code ==
+               OS_OK);
     TEST_CHECK(os_typed_reg_open_immediate(&reg, &d.sync, OS_DOMAIN_TIMER,
                                            &h2).code == OS_OK);
     TEST_CHECK(os_handle_unpack(h2, &slot2, &gen2) && slot2 == 1u &&
@@ -2728,7 +2794,7 @@ static int test_t12_gate_b_helpers_and_p3(void)
     TEST_CHECK(os_typed_session_begin_close(&d.sync.session, h2,
                                             OS_DOMAIN_TIMER).code == OS_OK);
     os_typed_session_finish_close(&d.sync.session);
-    os_typed_reg_reset_two_pass(&reg, NULL, NULL, NULL);
+    os_typed_reg_reset_two_pass(&reg, NULL, NULL, NULL, NULL);
     os_typed_listener_slot_destroy(&d.slot);
     os_typed_session_destroy(&d.sync.session);
   }
@@ -2737,29 +2803,22 @@ static int test_t12_gate_b_helpers_and_p3(void)
   {
     os_typed_listener_slot slot;
     os_typed_waiter dummy;
-    spinlock_t lock;
-    irqstate_t flags;
 
-    spin_lock_init(&lock);
     TEST_CHECK(!os_typed_listener_slot_is_busy_locked(NULL));
     TEST_CHECK(os_typed_listener_slot_init(&slot).code == OS_OK);
     TEST_CHECK(!os_typed_listener_slot_is_busy_locked(&slot));
 
-    TEST_CHECK(os_typed_listener_slot_enter_locked(&slot));
+    slot.callbacks.count = 1u;
     TEST_CHECK(os_typed_listener_slot_is_busy_locked(&slot));
-    (void)os_typed_listener_slot_leave_locked(&slot);
-    TEST_CHECK(!os_typed_listener_slot_is_busy_locked(&slot));
+    slot.callbacks.count = 0u;
 
-    TEST_CHECK(os_typed_listener_slot_pin_drain_locked(&slot));
+    slot.drain_pins.count = 1u;
     TEST_CHECK(os_typed_listener_slot_is_busy_locked(&slot));
-    (void)os_typed_listener_slot_unpin_drain_locked(&slot);
-    TEST_CHECK(!os_typed_listener_slot_is_busy_locked(&slot));
+    slot.drain_pins.count = 0u;
 
-    TEST_CHECK(os_typed_listener_slot_lock_update(&slot, &lock, OS_DOMAIN_UART,
-                                                  &flags).code == OS_OK);
+    slot.updating = true;
     TEST_CHECK(os_typed_listener_slot_is_busy_locked(&slot));
-    os_typed_listener_slot_end_update(&slot, &lock, flags);
-    TEST_CHECK(!os_typed_listener_slot_is_busy_locked(&slot));
+    slot.updating = false;
 
     memset(&dummy, 0, sizeof(dummy));
     os_typed_wq_push_head_locked(&slot.update_waiters, &dummy);
@@ -2770,7 +2829,7 @@ static int test_t12_gate_b_helpers_and_p3(void)
     os_typed_listener_slot_destroy(&slot);
   }
 
-  /* 4. os_typed_reg_set_listener + begin_update_or_drain_locked */
+  /* 4. os_typed_reg_set_listener (8-arg API) */
   {
     os_typed_registry reg = OS_TYPED_REGISTRY_INIT;
     t12_dev d;
@@ -2785,134 +2844,150 @@ static int test_t12_gate_b_helpers_and_p3(void)
     lctx.base._tag = 0u;
     lctx.id = 7u;
     lctx.mask = 0x5u;
-    TEST_CHECK(os_typed_session_init(&d.sync.session, 0u).code == OS_OK);
-    TEST_CHECK(os_typed_listener_slot_init(&d.slot).code == OS_OK);
-    TEST_CHECK(os_typed_reg_publish(&reg, &d.sync, NULL,
-                                    OS_DOMAIN_UART).code == OS_OK);
+    TEST_CHECK(os_typed_reg_register_or_update(&reg, &d.sync, OS_DOMAIN_UART,
+                                               &g_t12_reg_ops, NULL).code ==
+               OS_OK);
     TEST_CHECK(os_typed_reg_open_immediate(&reg, &d.sync, OS_DOMAIN_UART,
                                            &h).code == OS_OK);
 
-    /* Invalid args & ISR context */
-    TEST_CHECK(os_typed_reg_set_listener(NULL, h, false, OS_DOMAIN_UART,
-                                         &g_t12_lops, &lctx.base).code ==
+    TEST_CHECK(os_typed_reg_set_listener(NULL, h, OS_DOMAIN_UART, 0x5u, 0xFu,
+                                         true, &g_t12_lops, &lctx.base).code ==
                OS_INVALID_ARGUMENT);
-    TEST_CHECK(os_typed_reg_set_listener(&reg, h, false, OS_DOMAIN_UART,
-                                         NULL, &lctx.base).code ==
+    TEST_CHECK(os_typed_reg_set_listener(&reg, h, OS_DOMAIN_UART, 0x5u, 0xFu,
+                                         true, NULL, &lctx.base).code ==
+               OS_INVALID_ARGUMENT);
+    TEST_CHECK(os_typed_reg_set_listener(&reg, h, OS_DOMAIN_UART, 0x10u, 0xFu,
+                                         true, &g_t12_lops, &lctx.base).code ==
                OS_INVALID_ARGUMENT);
     g_host_in_isr = true;
-    res = os_typed_reg_set_listener(&reg, h, false, OS_DOMAIN_UART,
+    res = os_typed_reg_set_listener(&reg, h, OS_DOMAIN_UART, 0x5u, 0xFu, true,
                                     &g_t12_lops, &lctx.base);
     g_host_in_isr = false;
     TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_UART);
 
-    /* Stale handle -> OS_NOT_FOUND */
-    TEST_CHECK(os_typed_reg_set_listener(&reg, os_handle_pack(9u, 1u), false,
-                                         OS_DOMAIN_UART, &g_t12_lops,
-                                         &lctx.base).code == OS_NOT_FOUND);
-    TEST_CHECK(os_typed_reg_set_listener(&reg, os_handle_pack(9u, 1u), true,
-                                         OS_DOMAIN_UART, &g_t12_lops,
-                                         NULL).code == OS_NOT_FOUND);
-
-    /* Normal install */
-    TEST_CHECK(os_typed_reg_set_listener(&reg, h, false, OS_DOMAIN_UART,
+    TEST_CHECK(os_typed_reg_set_listener(&reg, os_handle_pack(9u, 1u),
+                                         OS_DOMAIN_UART, 0x5u, 0xFu, true,
                                          &g_t12_lops, &lctx.base).code ==
+               OS_NOT_FOUND);
+    TEST_CHECK(os_typed_reg_set_listener(&reg, os_handle_pack(9u, 1u),
+                                         OS_DOMAIN_UART, 0u, 0xFu, false,
+                                         &g_t12_lops, NULL).code ==
+               OS_NOT_FOUND);
+
+    TEST_CHECK(os_typed_reg_set_listener(&reg, h, OS_DOMAIN_UART, 0x5u, 0xFu,
+                                         true, &g_t12_lops, &lctx.base).code ==
                OS_OK);
     TEST_CHECK(d.listener_id == 7u && d.listener_mask == 0x5u);
 
-    /* Precheck failure preserves installed listener and preserves detail */
     d.reject_install = true;
     lctx.id = 8u;
-    res = os_typed_reg_set_listener(&reg, h, false, OS_DOMAIN_UART,
+    res = os_typed_reg_set_listener(&reg, h, OS_DOMAIN_UART, 0x5u, 0xFu, true,
                                     &g_t12_lops, &lctx.base);
     TEST_CHECK(res.code == OS_UNSUPPORTED && res.domain == OS_DOMAIN_UART &&
                res.detail == UINT32_C(0x42));
     TEST_CHECK(d.listener_id == 7u && d.listener_mask == 0x5u);
 
-    /* Precheck does NOT block detach_only */
-    TEST_CHECK(os_typed_reg_set_listener(&reg, h, true, OS_DOMAIN_UART,
-                                         &g_t12_lops, NULL).code == OS_OK);
+    TEST_CHECK(os_typed_reg_set_listener(&reg, h, OS_DOMAIN_UART, 0u, 0xFu,
+                                         false, &g_t12_lops, NULL).code == OS_OK);
     TEST_CHECK(d.listener_id == 0u && d.listener_mask == 0u);
     d.reject_install = false;
-    TEST_CHECK(os_typed_reg_set_listener(&reg, h, false, OS_DOMAIN_UART,
-                                         &g_t12_lops, &lctx.base).code ==
+    TEST_CHECK(os_typed_reg_set_listener(&reg, h, OS_DOMAIN_UART, 0x5u, 0xFu,
+                                         true, &g_t12_lops, &lctx.base).code ==
                OS_OK);
     TEST_CHECK(d.listener_id == 8u);
 
-    /* Waiter init OOM during concurrent update -> OS_NO_MEMORY */
-    TEST_CHECK(os_typed_listener_slot_lock_update(&d.slot, &d.sync.session.lock,
-                                                  OS_DOMAIN_UART,
-                                                  &flags).code == OS_OK);
-    spin_unlock_irqrestore(&d.sync.session.lock, flags);
-    wctx.reg = &reg;
-    wctx.handle = h;
-    wctx.detach_only = false;
-    wctx.inject_oom = true;
-    wctx.domain = OS_DOMAIN_UART;
-    wctx.res = OS_RESULT_OK;
-    TEST_CHECK(nxsem_init(&wctx.started, 0, 0) == 0);
-    TEST_CHECK(test_thread_start(&th, t12_set_listener_worker, &wctx));
-    TEST_CHECK(nxsem_wait_uninterruptible(&wctx.started) == 0);
-    TEST_CHECK(test_thread_join(th));
-    (void)nxsem_destroy(&wctx.started);
-    TEST_CHECK(wctx.res.code == OS_NO_MEMORY &&
-               wctx.res.domain == OS_DOMAIN_UART);
+    {
+      t12_set_listener_worker_ctx holder;
+      test_thread_t hth;
 
-    /* begin_update_or_drain_locked: while updater holds slot, session closes;
-     * waiting detach worker wakes, detaches, and drains active callback.
-     */
-    flags = spin_lock_irqsave(&d.sync.session.lock);
-    TEST_CHECK(os_typed_listener_slot_enter_locked(&d.slot));
-    spin_unlock_irqrestore(&d.sync.session.lock, flags);
+      flags = spin_lock_irqsave(&d.sync.session.lock);
+      TEST_CHECK(os_typed_session_try_enter_listener_locked(&d.sync.session,
+                                                            &d.slot));
+      spin_unlock_irqrestore(&d.sync.session.lock, flags);
 
-    wctx.detach_only = true;
-    wctx.inject_oom = false;
-    wctx.res = OS_RESULT_OK;
-    TEST_CHECK(nxsem_init(&wctx.started, 0, 0) == 0);
-    TEST_CHECK(test_thread_start(&th, t12_set_listener_worker, &wctx));
-    TEST_CHECK(nxsem_wait_uninterruptible(&wctx.started) == 0);
-    for (; ; )
-      {
-        bool queued;
-        flags = spin_lock_irqsave(&d.sync.session.lock);
-        queued = !os_typed_wq_empty_locked(&d.slot.update_waiters);
-        spin_unlock_irqrestore(&d.sync.session.lock, flags);
-        if (queued) { break; }
-        test_sleep_ms(1u);
-      }
+      holder.reg = &reg;
+      holder.handle = h;
+      holder.detach_only = false;
+      holder.inject_oom = false;
+      holder.domain = OS_DOMAIN_UART;
+      holder.res = OS_RESULT_OK;
+      TEST_CHECK(nxsem_init(&holder.started, 0, 0) == 0);
+      TEST_CHECK(test_thread_start(&hth, t12_set_listener_worker, &holder));
+      TEST_CHECK(nxsem_wait_uninterruptible(&holder.started) == 0);
+      for (;;)
+        {
+          bool updating;
+          flags = spin_lock_irqsave(&d.sync.session.lock);
+          updating = d.slot.updating;
+          spin_unlock_irqrestore(&d.sync.session.lock, flags);
+          if (updating)
+            {
+              break;
+            }
+          test_sleep_ms(1u);
+        }
 
-    TEST_CHECK(os_typed_session_begin_close(&d.sync.session, h,
-                                            OS_DOMAIN_UART).code == OS_OK);
-    flags = spin_lock_irqsave(&d.sync.session.lock);
-    os_typed_listener_slot_end_update(&d.slot, &d.sync.session.lock, flags);
-    test_sleep_ms(4u);
-    os_typed_listener_slot_leave(&d.slot, &d.sync.session.lock);
-    TEST_CHECK(test_thread_join(th));
-    (void)nxsem_destroy(&wctx.started);
-    TEST_CHECK(wctx.res.code == OS_CANCELLED &&
-               wctx.res.domain == OS_DOMAIN_UART);
-    TEST_CHECK(d.listener_id == 0u);
+      wctx.reg = &reg;
+      wctx.handle = h;
+      wctx.detach_only = false;
+      wctx.inject_oom = true;
+      wctx.domain = OS_DOMAIN_UART;
+      wctx.res = OS_RESULT_OK;
+      TEST_CHECK(nxsem_init(&wctx.started, 0, 0) == 0);
+      TEST_CHECK(test_thread_start(&th, t12_set_listener_worker, &wctx));
+      TEST_CHECK(nxsem_wait_uninterruptible(&wctx.started) == 0);
+      TEST_CHECK(test_thread_join(th));
+      (void)nxsem_destroy(&wctx.started);
+      TEST_CHECK(wctx.res.code == OS_NO_MEMORY &&
+                 wctx.res.domain == OS_DOMAIN_UART);
 
-    /* Acquire-op failure classification: CLOSING -> OS_CANCELLED */
-    res = os_typed_reg_set_listener(&reg, h, false, OS_DOMAIN_UART,
+      wctx.detach_only = true;
+      wctx.inject_oom = false;
+      wctx.res = OS_RESULT_OK;
+      TEST_CHECK(nxsem_init(&wctx.started, 0, 0) == 0);
+      TEST_CHECK(test_thread_start(&th, t12_set_listener_worker, &wctx));
+      TEST_CHECK(nxsem_wait_uninterruptible(&wctx.started) == 0);
+      for (;;)
+        {
+          bool queued;
+          flags = spin_lock_irqsave(&d.sync.session.lock);
+          queued = !os_typed_wq_empty_locked(&d.slot.update_waiters);
+          spin_unlock_irqrestore(&d.sync.session.lock, flags);
+          if (queued) { break; }
+          test_sleep_ms(1u);
+        }
+
+      TEST_CHECK(os_typed_session_begin_close(&d.sync.session, h,
+                                              OS_DOMAIN_UART).code == OS_OK);
+      os_typed_session_leave_listener(&d.sync.session, &d.slot);
+      TEST_CHECK(test_thread_join(hth));
+      (void)nxsem_destroy(&holder.started);
+      TEST_CHECK(test_thread_join(th));
+      (void)nxsem_destroy(&wctx.started);
+      TEST_CHECK(wctx.res.code == OS_CANCELLED &&
+                 wctx.res.domain == OS_DOMAIN_UART);
+      TEST_CHECK(d.listener_id == 0u);
+    }
+
+    res = os_typed_reg_set_listener(&reg, h, OS_DOMAIN_UART, 0x5u, 0xFu, true,
                                     &g_t12_lops, &lctx.base);
     TEST_CHECK(res.code == OS_CANCELLED && res.domain == OS_DOMAIN_UART);
-    res = os_typed_reg_set_listener(&reg, h, true, OS_DOMAIN_UART,
+    res = os_typed_reg_set_listener(&reg, h, OS_DOMAIN_UART, 0u, 0xFu, false,
                                     &g_t12_lops, NULL);
     TEST_CHECK(res.code == OS_CANCELLED && res.domain == OS_DOMAIN_UART);
 
-    /* Acquire-op failure classification: force_reset -> OS_UNAVAILABLE */
     flags = spin_lock_irqsave(&d.sync.session.lock);
     os_typed_session_mark_force_reset_locked(&d.sync.session);
     spin_unlock_irqrestore(&d.sync.session.lock, flags);
-    res = os_typed_reg_set_listener(&reg, h, false, OS_DOMAIN_UART,
+    res = os_typed_reg_set_listener(&reg, h, OS_DOMAIN_UART, 0x5u, 0xFu, true,
                                     &g_t12_lops, &lctx.base);
     TEST_CHECK(res.code == OS_UNAVAILABLE && res.domain == OS_DOMAIN_UART);
-    res = os_typed_reg_set_listener(&reg, h, true, OS_DOMAIN_UART,
+    res = os_typed_reg_set_listener(&reg, h, OS_DOMAIN_UART, 0u, 0xFu, false,
                                     &g_t12_lops, NULL);
     TEST_CHECK(res.code == OS_UNAVAILABLE && res.domain == OS_DOMAIN_UART);
 
     os_typed_session_finish_close(&d.sync.session);
-    os_typed_reg_reset_two_pass(&reg, NULL, NULL, NULL);
+    os_typed_reg_reset_two_pass(&reg, NULL, NULL, NULL, NULL);
     os_typed_listener_slot_destroy(&d.slot);
     os_typed_session_destroy(&d.sync.session);
   }
@@ -2935,11 +3010,13 @@ static int test_t12_gate_b_helpers_and_p3(void)
                OS_INVALID_ARGUMENT);
 
     TEST_CHECK(os_typed_shared_bus_register_or_update(&reg, &bus, NULL, 2u,
-                                                      OS_DOMAIN_SPI, NULL,
+                                                      OS_DOMAIN_SPI,
+                                                      &g_t_v2_noop_msess_ops,
                                                       NULL).code == OS_OK);
     sess = (os_typed_msess_node *)os_typed_zalloc(sizeof(*sess));
     TEST_CHECK(sess != NULL);
-    TEST_CHECK(os_typed_msess_open(&reg, &bus.msess, sess, &h).code == OS_OK);
+    TEST_CHECK(os_typed_msess_open(&reg, &bus.gate_dev.msess, sess,
+                                   &h).code == OS_OK);
     TEST_CHECK(os_typed_msess_acquire_op(&reg, h, OS_DOMAIN_SPI, false, true,
                                          &seq, &od, &on).code == OS_OK);
 
@@ -2973,7 +3050,8 @@ static int test_t12_gate_b_helpers_and_p3(void)
 
     memset(&dev, 0, sizeof(dev));
     TEST_CHECK(os_typed_msess_register_or_update(&reg, &dev, NULL, 4u,
-                                                 OS_DOMAIN_CRC, NULL,
+                                                 OS_DOMAIN_CRC,
+                                                 &g_t_v2_noop_msess_ops,
                                                  NULL).code == OS_OK);
     pctx.reg = &reg;
     pctx.dev = &dev;
@@ -3020,7 +3098,8 @@ static int test_t12_gate_b_helpers_and_p3(void)
     memset(&dev, 0, sizeof(dev));
     memset(&g_t12_p3_2, 0, sizeof(g_t12_p3_2));
     TEST_CHECK(os_typed_msess_register_or_update(&reg, &dev, &g_t12_p3_2_ops,
-                                                 4u, OS_DOMAIN_CRC, NULL,
+                                                 4u, OS_DOMAIN_CRC,
+                                                 &g_t_v2_noop_msess_ops,
                                                  NULL).code == OS_OK);
     n = (os_typed_msess_node *)os_typed_zalloc(sizeof(*n));
     TEST_CHECK(n != NULL);
@@ -3050,25 +3129,26 @@ static int test_t12_gate_b_helpers_and_p3(void)
     uint32_t concurrent_open_hits = 0u;
 
     memset(&dev, 0, sizeof(dev));
-    TEST_CHECK(!dev.lock_ready && !dev.initialized);
+    TEST_CHECK(!dev.lock_ready && !os_typed_dev_is_ready_acq(&dev.slot_state));
 
     /* Failed first-time update still leaves lock_ready == true */
     res = os_typed_msess_register_or_update(&reg, &dev, NULL, 4u,
                                             OS_DOMAIN_RTC,
-                                            t12_msess_fail_update_locked,
+                                            &g_t12_msess_fail_ops,
                                             NULL);
     TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_RTC);
-    TEST_CHECK(dev.lock_ready && !dev.initialized);
+    TEST_CHECK(dev.lock_ready && !os_typed_dev_is_ready_acq(&dev.slot_state));
 
     /* Retry without memset succeeds and preserves lock_ready */
     TEST_CHECK(os_typed_msess_register_or_update(&reg, &dev, NULL, 4u,
-                                                 OS_DOMAIN_RTC, NULL,
+                                                 OS_DOMAIN_RTC,
+                                                 &g_t_v2_noop_msess_ops,
                                                  NULL).code == OS_OK);
-    TEST_CHECK(dev.lock_ready && dev.initialized);
+    TEST_CHECK(dev.lock_ready && os_typed_dev_is_ready_acq(&dev.slot_state));
 
     /* Reset clears initialized/registered but preserves lock_ready */
     os_typed_msess_family_reset(&reg);
-    TEST_CHECK(dev.lock_ready && !dev.initialized && !dev.registered);
+    TEST_CHECK(dev.lock_ready && !os_typed_dev_is_ready_acq(&dev.slot_state) && !dev.registered);
 
     /* Deterministic proof: hold existing dev.lock like a straggling ISR while
      * post-reset re-register runs; re-register MUST block on existing lock
@@ -3090,7 +3170,7 @@ static int test_t12_gate_b_helpers_and_p3(void)
       TEST_CHECK(test_thread_join(rth));
       TEST_CHECK(wr == WAIT_TIMEOUT);
       TEST_CHECK(rctx.reg_res.code == OS_OK);
-      TEST_CHECK(dev.lock_ready && dev.initialized);
+      TEST_CHECK(dev.lock_ready && os_typed_dev_is_ready_acq(&dev.slot_state));
     }
 
     /* 32 rounds of post-reset re-register (NO memset) racing concurrent open */
@@ -3105,7 +3185,7 @@ static int test_t12_gate_b_helpers_and_p3(void)
         os_typed_msess_node *n;
 
         os_typed_msess_family_reset(&reg);
-        TEST_CHECK(dev.lock_ready && !dev.initialized && !dev.registered);
+        TEST_CHECK(dev.lock_ready && !os_typed_dev_is_ready_acq(&dev.slot_state) && !dev.registered);
 
         n = (os_typed_msess_node *)os_typed_zalloc(sizeof(*n));
         TEST_CHECK(n != NULL);
@@ -3128,7 +3208,7 @@ static int test_t12_gate_b_helpers_and_p3(void)
         TEST_CHECK(test_thread_join(rth));
         TEST_CHECK(test_thread_join(oth));
         TEST_CHECK(rctx.reg_res.code == OS_OK);
-        TEST_CHECK(dev.lock_ready && dev.initialized);
+        TEST_CHECK(dev.lock_ready && os_typed_dev_is_ready_acq(&dev.slot_state));
         TEST_CHECK(octx.open_res.code == OS_OK ||
                    octx.open_res.code == OS_UNAVAILABLE);
 
@@ -3153,7 +3233,415 @@ static int test_t12_gate_b_helpers_and_p3(void)
 
     TEST_CHECK(concurrent_open_hits > 0u);
     os_typed_msess_family_reset(&reg);
-    TEST_CHECK(dev.lock_ready && !dev.initialized);
+    TEST_CHECK(dev.lock_ready && !os_typed_dev_is_ready_acq(&dev.slot_state));
+  }
+
+  return 0;
+}
+
+typedef struct t13_ctrl_dev
+{
+  os_typed_dev_sync sync;
+  os_typed_pi_lock  ctrl_lock;
+  bool              return_null_lock;
+} t13_ctrl_dev;
+
+static os_result t13_ctrl_init(os_typed_dev_sync *sync, os_typed_cb_ctx *ctx)
+{
+  t13_ctrl_dev *d = OS_CONTAINER_OF(sync, t13_ctrl_dev, sync);
+  (void)ctx;
+  return os_typed_pi_lock_init(&d->ctrl_lock);
+}
+
+static os_typed_pi_lock *t13_get_ctrl_lock(os_typed_dev_sync *sync)
+{
+  t13_ctrl_dev *d = OS_CONTAINER_OF(sync, t13_ctrl_dev, sync);
+  return d->return_null_lock ? NULL : &d->ctrl_lock;
+}
+
+static const os_typed_reg_ops g_t13_ctrl_ops =
+{
+  t13_ctrl_init, NULL, NULL, t_v2_noop_reg_apply
+};
+
+static os_typed_registry *g_t13_post_reg;
+static bool g_t13_post_saw_resetting;
+
+static void t13_post_pass2(void)
+{
+  g_t13_post_saw_resetting = (g_t13_post_reg != NULL &&
+                              g_t13_post_reg->resetting);
+}
+
+static uint32_t g_t13_sb_last_close_cnt;
+
+static void t13_sb_last_close(os_typed_shared_bus *bus)
+{
+  (void)bus;
+  g_t13_sb_last_close_cnt++;
+}
+
+static const os_typed_shared_bus_ops g_t13_sb_ops =
+{
+  .on_last_close = t13_sb_last_close
+};
+
+typedef struct t13_thread_ctx
+{
+  os_typed_thread_task task;
+  mutex_t             *mtx;
+  bool                 peer_saw_locked;
+  bool                 peer_saw_hold;
+  uintptr_t            peer_tid;
+} t13_thread_ctx;
+
+static void t13_thread_run(os_typed_thread_task *self)
+{
+  t13_thread_ctx *ctx = OS_CONTAINER_OF(self, t13_thread_ctx, task);
+  ctx->peer_tid = os_typed_thread_self();
+  ctx->peer_saw_locked = nxmutex_is_locked(ctx->mtx);
+  ctx->peer_saw_hold = nxmutex_is_hold(ctx->mtx);
+}
+
+static uint32_t g_t13_wdog_hits;
+static struct wdog_s *g_t13_rearm_wd;
+
+static void t13_wdog_cb(wdparm_t arg)
+{
+  g_t13_wdog_hits += (uint32_t)arg;
+  if (g_t13_rearm_wd != NULL)
+    {
+      struct wdog_s *w = g_t13_rearm_wd;
+      g_t13_rearm_wd = NULL;
+      (void)wd_start(w, 5, t13_wdog_cb, 10u);
+    }
+}
+
+static os_result t13_fail_core_oom_reg_init(os_typed_dev_sync *sync,
+                                            os_typed_cb_ctx *ctx)
+{
+  (void)sync;
+  (void)ctx;
+  return os_core_res(OS_NO_MEMORY);
+}
+
+static os_result t13_fail_spi_err_reg_init(os_typed_dev_sync *sync,
+                                           os_typed_cb_ctx *ctx)
+{
+  (void)sync;
+  (void)ctx;
+  return os_typed_res(OS_IO_ERROR, OS_DOMAIN_SPI, 0u, 0x12u);
+}
+
+static const os_typed_reg_ops g_t13_fail_core_oom_reg_ops =
+{
+  t13_fail_core_oom_reg_init, NULL, NULL, t_v2_noop_reg_apply
+};
+
+static const os_typed_reg_ops g_t13_fail_spi_err_reg_ops =
+{
+  t13_fail_spi_err_reg_init, NULL, NULL, t_v2_noop_reg_apply
+};
+
+static os_result t13_fail_core_oom_msess_init(os_typed_msess_dev *dev,
+                                              os_typed_cb_ctx *ctx)
+{
+  (void)dev;
+  (void)ctx;
+  return os_core_res(OS_NO_MEMORY);
+}
+
+static os_result t13_fail_spi_err_msess_init(os_typed_msess_dev *dev,
+                                             os_typed_cb_ctx *ctx)
+{
+  (void)dev;
+  (void)ctx;
+  return os_typed_res(OS_IO_ERROR, OS_DOMAIN_SPI, 0u, 0x34u);
+}
+
+static os_result t13_noop_msess_apply(os_typed_msess_dev *dev,
+                                      os_typed_cb_ctx *ctx,
+                                      bool is_update)
+{
+  (void)dev;
+  (void)ctx;
+  (void)is_update;
+  return OS_RESULT_OK;
+}
+
+static const os_typed_msess_ops g_t13_noop_sess_ops =
+{
+  0
+};
+
+static const os_typed_msess_reg_ops g_t13_fail_core_oom_msess_ops =
+{
+  t13_fail_core_oom_msess_init, NULL, NULL, t13_noop_msess_apply
+};
+
+static const os_typed_msess_reg_ops g_t13_fail_spi_err_msess_ops =
+{
+  t13_fail_spi_err_msess_init, NULL, NULL, t13_noop_msess_apply
+};
+
+static int test_t13_v3_rt08_rt09_regressions(void)
+{
+  /* (a) RT-08: watcher priv_owner cross-list add rejection while pinned */
+  {
+    spinlock_t lock = SP_UNLOCKED;
+    os_typed_watcher_list la;
+    os_typed_watcher_list lb;
+    os_typed_watcher_node node;
+    os_typed_watcher_node *batch[1];
+    irqstate_t flags;
+
+    spin_lock_init(&lock);
+    memset(&node, 0, sizeof(node));
+    os_typed_watcher_list_init(&la);
+    os_typed_watcher_list_init(&lb);
+
+    flags = spin_lock_irqsave(&lock);
+    TEST_CHECK(os_typed_watcher_list_add_locked(&la, &node, 1u,
+                                                OS_DOMAIN_CORE).code == OS_OK);
+    TEST_CHECK(os_typed_watcher_list_add_locked(&la, &node, 1u,
+                                                OS_DOMAIN_CORE).code ==
+               OS_ALREADY_EXISTS);
+    TEST_CHECK(os_typed_watcher_list_add_locked(&lb, &node, 1u,
+                                                OS_DOMAIN_CORE).code ==
+               OS_BUSY);
+    TEST_CHECK(os_typed_watcher_list_pin_locked(&la, &node));
+    batch[0] = &node;
+    TEST_CHECK(os_typed_watcher_list_detach_locked(&la, &node));
+    TEST_CHECK(node.priv_owner == (uintptr_t)&la);
+    TEST_CHECK(os_typed_watcher_list_add_locked(&lb, &node, 1u,
+                                                OS_DOMAIN_CORE).code == OS_BUSY);
+    TEST_CHECK(!os_typed_watcher_list_pin_locked(&lb, &node));
+    os_typed_watcher_list_detach_and_drain_locked(&lb, &node, &lock, &flags);
+    os_typed_watcher_list_unpin_batch_unlock(&la, batch, 1u, &lock, flags);
+    TEST_CHECK(node.priv_owner == 0u);
+
+    flags = spin_lock_irqsave(&lock);
+    TEST_CHECK(os_typed_watcher_list_add_locked(&lb, &node, 1u,
+                                                OS_DOMAIN_CORE).code == OS_OK);
+    TEST_CHECK(os_typed_watcher_list_detach_locked(&lb, &node));
+    TEST_CHECK(node.priv_owner == 0u);
+    spin_unlock_irqrestore(&lock, flags);
+    os_typed_watcher_list_destroy(&la);
+    os_typed_watcher_list_destroy(&lb);
+  }
+
+  /* (b) RT-09: os_typed_reg_enter_ctrl_op + post_pass2_unlocked hook */
+  {
+    os_typed_registry reg = OS_TYPED_REGISTRY_INIT;
+    t13_ctrl_dev d;
+    uint32_t h = 0u;
+    uint32_t seq = 99u;
+    os_typed_dev_sync *out = &d.sync;
+
+    memset(&d, 0, sizeof(d));
+    TEST_CHECK(os_typed_reg_register_or_update(&reg, &d.sync, OS_DOMAIN_PWM,
+                                               &g_t13_ctrl_ops, NULL).code ==
+               OS_OK);
+    TEST_CHECK(os_typed_reg_open_immediate(&reg, &d.sync, OS_DOMAIN_PWM,
+                                           &h).code == OS_OK);
+
+    TEST_CHECK(os_typed_reg_enter_ctrl_op(NULL, h, OS_DOMAIN_PWM,
+                                          t13_get_ctrl_lock,
+                                          OS_DEADLINE_IMMEDIATE,
+                                          &seq, &out).code ==
+               OS_INVALID_ARGUMENT);
+    TEST_CHECK(seq == 0u && out == NULL);
+
+    d.return_null_lock = true;
+    TEST_CHECK(os_typed_reg_enter_ctrl_op(&reg, h, OS_DOMAIN_PWM,
+                                          t13_get_ctrl_lock,
+                                          OS_DEADLINE_IMMEDIATE,
+                                          &seq, &out).code ==
+               OS_INVALID_ARGUMENT);
+    TEST_CHECK(d.sync.session.active_ops == 0u && out == NULL);
+
+    d.return_null_lock = false;
+    TEST_CHECK(os_typed_reg_enter_ctrl_op(&reg, h, OS_DOMAIN_PWM,
+                                          t13_get_ctrl_lock,
+                                          OS_DEADLINE_IMMEDIATE,
+                                          &seq, &out).code == OS_OK);
+    TEST_CHECK(out == &d.sync && d.sync.session.active_ops == 1u);
+    TEST_CHECK(os_typed_reg_enter_ctrl_op(&reg, h, OS_DOMAIN_PWM,
+                                          t13_get_ctrl_lock,
+                                          OS_DEADLINE_IMMEDIATE,
+                                          NULL, &out).code == OS_BUSY);
+    TEST_CHECK(d.sync.session.active_ops == 1u);
+    os_typed_pi_lock_release(&d.ctrl_lock);
+    os_typed_session_release_op(&d.sync.session);
+
+    g_t13_post_reg = &reg;
+    g_t13_post_saw_resetting = false;
+    os_typed_reg_reset_two_pass(&reg, NULL, NULL, NULL, t13_post_pass2);
+    TEST_CHECK(g_t13_post_saw_resetting && !reg.resetting);
+    os_typed_pi_lock_destroy(&d.ctrl_lock);
+    os_typed_session_destroy(&d.sync.session);
+  }
+
+  /* (c) RT-09 / C-Q1: core hw_quarantined (both os_typed_msess_dev & os_typed_dev_sync) */
+  {
+    os_typed_msess_registry reg = OS_TYPED_MSESS_REGISTRY_INIT;
+    os_typed_shared_bus bus;
+    os_typed_msess_node *n;
+    uint32_t h = 0u;
+
+    memset(&bus, 0, sizeof(bus));
+    g_t13_sb_last_close_cnt = 0u;
+    TEST_CHECK(os_typed_shared_bus_register_or_update(
+                 &reg, &bus, &g_t13_sb_ops, 2u, OS_DOMAIN_SPI,
+                 &g_t_v2_noop_msess_ops, NULL).code == OS_OK);
+
+    os_typed_msess_set_quarantined(&bus.gate_dev.msess, true);
+    n = (os_typed_msess_node *)os_typed_zalloc(sizeof(*n));
+    TEST_CHECK(n != NULL);
+    TEST_CHECK(os_typed_msess_open(&reg, &bus.gate_dev.msess, n,
+                                   &h).code == OS_BUSY);
+    os_typed_free(n);
+    TEST_CHECK(os_typed_shared_bus_register_or_update(
+                 &reg, &bus, &g_t13_sb_ops, 2u, OS_DOMAIN_SPI,
+                 &g_t_v2_noop_msess_ops, NULL).code == OS_BUSY);
+
+    os_typed_msess_family_reset(&reg);
+    TEST_CHECK(g_t13_sb_last_close_cnt == 1u);
+    TEST_CHECK(os_typed_msess_is_quarantined(&bus.gate_dev.msess));
+
+    TEST_CHECK(os_typed_shared_bus_register_or_update(
+                 &reg, &bus, &g_t13_sb_ops, 2u, OS_DOMAIN_SPI,
+                 &g_t_v2_noop_msess_ops, NULL).code == OS_BUSY);
+    TEST_CHECK(!os_typed_dev_is_ready_acq(&bus.gate_dev.msess.slot_state));
+
+    os_typed_msess_set_quarantined(&bus.gate_dev.msess, false);
+    TEST_CHECK(os_typed_shared_bus_register_or_update(
+                 &reg, &bus, &g_t13_sb_ops, 2u, OS_DOMAIN_SPI,
+                 &g_t_v2_noop_msess_ops, NULL).code == OS_OK);
+    os_typed_msess_family_reset(&reg);
+  }
+
+  /* (c2) C-Q1: single-session os_typed_dev_sync sticky hw_quarantined */
+  {
+    os_typed_registry reg = OS_TYPED_REGISTRY_INIT;
+    t13_ctrl_dev d;
+    uint32_t h = 0u;
+
+    memset(&d, 0, sizeof(d));
+    TEST_CHECK(os_typed_reg_register_or_update(
+                 &reg, &d.sync, OS_DOMAIN_PWM,
+                 &g_t13_ctrl_ops, NULL).code == OS_OK);
+
+    os_typed_sync_set_quarantined(&d.sync, true);
+    TEST_CHECK(os_typed_sync_is_quarantined(&d.sync));
+    TEST_CHECK(os_typed_reg_register_or_update(
+                 &reg, &d.sync, OS_DOMAIN_PWM,
+                 &g_t13_ctrl_ops, NULL).code == OS_BUSY);
+    TEST_CHECK(os_typed_reg_open_immediate(
+                 &reg, &d.sync, OS_DOMAIN_PWM, &h).code == OS_BUSY);
+
+    os_typed_reg_reset_two_pass(&reg, NULL, NULL, NULL, NULL);
+    os_typed_pi_lock_destroy(&d.ctrl_lock);
+    os_typed_session_destroy(&d.sync.session);
+    TEST_CHECK(os_typed_sync_is_quarantined(&d.sync));
+    TEST_CHECK(os_typed_reg_register_or_update(
+                 &reg, &d.sync, OS_DOMAIN_PWM,
+                 &g_t13_ctrl_ops, NULL).code == OS_BUSY);
+
+    os_typed_sync_set_quarantined(&d.sync, false);
+    TEST_CHECK(os_typed_reg_register_or_update(
+                 &reg, &d.sync, OS_DOMAIN_PWM,
+                 &g_t13_ctrl_ops, NULL).code == OS_OK);
+    os_typed_reg_reset_two_pass(&reg, NULL, NULL, NULL, NULL);
+    os_typed_pi_lock_destroy(&d.ctrl_lock);
+    os_typed_session_destroy(&d.sync.session);
+  }
+
+  /* (d) Host runtime: nxmutex_is_hold, os_typed_thread_*, wdog */
+  {
+    mutex_t zero_m;
+    mutex_t m;
+    os_typed_thread th;
+    t13_thread_ctx tctx;
+    struct wdog_s wd;
+
+    memset(&zero_m, 0, sizeof(zero_m));
+    TEST_CHECK(!nxmutex_is_hold(NULL));
+    TEST_CHECK(!nxmutex_is_hold(&zero_m));
+    TEST_CHECK(nxmutex_init(&m) == 0);
+    TEST_CHECK(!nxmutex_is_hold(&m));
+    TEST_CHECK(nxmutex_lock(&m) == 0);
+    TEST_CHECK(nxmutex_is_hold(&m));
+
+    memset(&tctx, 0, sizeof(tctx));
+    tctx.task.run = t13_thread_run;
+    tctx.mtx = &m;
+    TEST_CHECK(!os_typed_thread_priority_valid(0));
+    TEST_CHECK(!os_typed_thread_priority_valid(-1));
+    TEST_CHECK(!os_typed_thread_priority_valid(256));
+    TEST_CHECK(os_typed_thread_priority_valid(1));
+    TEST_CHECK(os_typed_thread_priority_valid(100));
+    TEST_CHECK(os_typed_thread_priority_valid(255));
+    TEST_CHECK(!os_typed_thread_spawn(&th, "t13", 0, 0u, &tctx.task));
+    TEST_CHECK(os_typed_thread_spawn(&th, "t13", 100, 0u, &tctx.task));
+    os_typed_thread_join(&th);
+    TEST_CHECK(tctx.peer_tid != 0u && tctx.peer_tid != os_typed_thread_self());
+    TEST_CHECK(tctx.peer_saw_locked && !tctx.peer_saw_hold);
+    TEST_CHECK(nxmutex_unlock(&m) == 0);
+    TEST_CHECK(!nxmutex_is_hold(&m));
+    TEST_CHECK(nxmutex_destroy(&m) == 0);
+
+    memset(&wd, 0, sizeof(wd));
+    g_t13_wdog_hits = 0u;
+    g_t13_rearm_wd = &wd;
+    TEST_CHECK(wd_start(&wd, 10, t13_wdog_cb, 3u) == 0);
+    host_wdog_advance_ticks(9u);
+    TEST_CHECK(g_t13_wdog_hits == 0u);
+    host_wdog_advance_ticks(1u);
+    TEST_CHECK(g_t13_wdog_hits == 3u);
+    host_wdog_advance_ticks(5u);
+    TEST_CHECK(g_t13_wdog_hits == 13u);
+    TEST_CHECK(wd_start(&wd, 4, t13_wdog_cb, 99u) == 0);
+    TEST_CHECK(wd_cancel(&wd) == 0);
+    host_wdog_advance_ticks(10u);
+    TEST_CHECK(g_t13_wdog_hits == 13u);
+  }
+
+  /* (e) [D1 F1] init_inplace OS_DOMAIN_CORE error stamped with family domain */
+  {
+    os_typed_registry reg = OS_TYPED_REGISTRY_INIT;
+    os_typed_dev_sync sync;
+    os_typed_msess_registry mreg = OS_TYPED_MSESS_REGISTRY_INIT;
+    os_typed_msess_dev mdev;
+    os_result res;
+
+    memset(&sync, 0, sizeof(sync));
+    res = os_typed_reg_register_or_update(&reg, &sync, OS_DOMAIN_TIMER,
+                                          &g_t13_fail_core_oom_reg_ops, NULL);
+    TEST_CHECK(res.code == OS_NO_MEMORY && res.domain == OS_DOMAIN_TIMER);
+    TEST_CHECK(!os_typed_dev_is_ready_acq(&sync.slot_state));
+
+    res = os_typed_reg_register_or_update(&reg, &sync, OS_DOMAIN_TIMER,
+                                          &g_t13_fail_spi_err_reg_ops, NULL);
+    TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_SPI &&
+               res.detail == 0x12u);
+
+    memset(&mdev, 0, sizeof(mdev));
+    res = os_typed_msess_register_or_update(&mreg, &mdev,
+                                            &g_t13_noop_sess_ops, 2u,
+                                            OS_DOMAIN_RTC,
+                                            &g_t13_fail_core_oom_msess_ops,
+                                            NULL);
+    TEST_CHECK(res.code == OS_NO_MEMORY && res.domain == OS_DOMAIN_RTC);
+    TEST_CHECK(!os_typed_dev_is_ready_acq(&mdev.slot_state));
+
+    res = os_typed_msess_register_or_update(&mreg, &mdev,
+                                            &g_t13_noop_sess_ops, 2u,
+                                            OS_DOMAIN_RTC,
+                                            &g_t13_fail_spi_err_msess_ops,
+                                            NULL);
+    TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_SPI &&
+               res.detail == 0x34u);
   }
 
   return 0;
@@ -3185,6 +3673,8 @@ int main(void)
   printf("  PASS T11: waitset refactored waiter, abort, TLS -ECANCELED\n");
   TEST_CHECK(test_t12_gate_b_helpers_and_p3() == 0);
   printf("  PASS T12: Gate B helpers + GB-CORE-P3-1 / GB-CORE-P3-2 regressions\n");
-  printf("ALL CORE PRIMITIVES V2 TESTS (T1-T12) PASSED.\n");
+  TEST_CHECK(test_t13_v3_rt08_rt09_regressions() == 0);
+  printf("  PASS T13: v3 RT-08/RT-09 watcher priv_owner, ctrl_op, shared_bus quarantine, host runtime\n");
+  printf("ALL CORE PRIMITIVES V2 TESTS (T1-T13) PASSED.\n");
   return 0;
 }

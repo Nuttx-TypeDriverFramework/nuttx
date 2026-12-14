@@ -1,8 +1,6 @@
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#  include <syslog.h>
-#  include <time.h>
-#endif
+#include <nuttx/config.h>
+#include <syslog.h>
+#include <time.h>
 
 #if defined(CONFIG_OS_RTC) && defined(CONFIG_RTC)
 #  error "CONFIG_OS_RTC (OS_FAMILY_RTC) cannot be enabled together with legacy CONFIG_RTC"
@@ -10,6 +8,7 @@
 
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 #include <drivers/typed/core/multi_session.h>
+#include <drivers/typed/platform/platform_internal.h>
 
 #include <nuttx/typed/backend/rtc.h>
 #include <nuttx/typed/backend/rtc_storage.h>
@@ -25,7 +24,6 @@
 #define RTC_KNOWN_CAPS \
   ((uint32_t)OS_RTC_CAP_SUBSECOND | \
    (uint32_t)OS_RTC_CAP_ALARM | \
-   (uint32_t)OS_RTC_CAP_WAKEUP_TIMER | \
    (uint32_t)OS_RTC_CAP_BACKUP_REG | \
    (uint32_t)OS_RTC_CAP_CALIBRATION | \
    (uint32_t)OS_RTC_CAP_EXTERNAL_I2C)
@@ -66,17 +64,14 @@ typedef struct rtc_sync_priv
   os_typed_wait_queue   alarm_waiters;
 } rtc_sync_priv;
 
-typedef struct rtc_reg_pending
+typedef struct rtc_reg_ctx
 {
-  os_typed_msess_reg_ctx base;
-  const os_device_desc  *desc;
-  os_rtc_dev            *dev;
-  os_rtc_backend        *backend;
-  os_typed_pi_lock       hw_lock;
-  bool                   sync_wall_clock;
-  bool                   have_hw_lock;
-  bool                   hw_lock_consumed;
-} rtc_reg_pending;
+  os_typed_cb_ctx       base;
+  const os_device_desc *desc;
+  os_rtc_dev           *dev;
+  os_rtc_backend       *backend;
+  bool                  sync_wall_clock;
+} rtc_reg_ctx;
 
 typedef enum rtc_hw_op_kind
 {
@@ -109,15 +104,6 @@ _Static_assert(_Alignof(rtc_sync_priv) <= _Alignof(uint64_t),
                "os_rtc_dev.sync_storage alignment mismatch");
 
 static os_typed_msess_registry g_rtc_registry = OS_TYPED_MSESS_REGISTRY_INIT;
-
-#ifndef __NuttX__
-static os_rtc_host_clock_settime_fn g_rtc_host_clock_hook;
-
-void os_rtc_host_set_clock_hook(os_rtc_host_clock_settime_fn fn)
-{
-  g_rtc_host_clock_hook = fn;
-}
-#endif
 
 /* =========================================================================
  * Container, Result & Internal Alarm / Telemetry Helpers
@@ -389,31 +375,75 @@ os_result os_rtc_unix_to_time(int64_t unix_sec,
  * =========================================================================
  */
 
-static void rtc_wallclock_apply(int64_t unix_sec, uint32_t subsec_ns)
+static int rtc_wallclock_apply_locked(int64_t unix_sec, uint32_t subsec_ns)
 {
-#ifdef __NuttX__
   struct timespec ts;
 
   if (sizeof(time_t) < 8u && unix_sec > (int64_t)INT32_MAX)
     {
-      syslog(LOG_WARNING,
-             "os_rtc: unix_sec exceeds 32-bit time_t; skipping CLOCK_REALTIME sync\n");
-      return;
+      return 1;
     }
 
   ts.tv_sec = (time_t)unix_sec;
   ts.tv_nsec = (long)subsec_ns;
-  if (clock_settime(CLOCK_REALTIME, &ts) != 0)
+  return (clock_settime(CLOCK_REALTIME, &ts) != 0) ? 2 : 0;
+}
+
+static void rtc_wallclock_log_result(int wc_rc)
+{
+  if (wc_rc == 1)
+    {
+      syslog(LOG_WARNING,
+             "os_rtc: unix_sec exceeds 32-bit time_t; skipping CLOCK_REALTIME sync\n");
+    }
+  else if (wc_rc == 2)
     {
       syslog(LOG_WARNING,
              "os_rtc: clock_settime(CLOCK_REALTIME) failed\n");
     }
-#else
-  if (g_rtc_host_clock_hook != NULL)
+}
+
+static os_result rtc_acquire_hw_lock(os_typed_msess_dev *msess,
+                                     rtc_sync_priv *priv,
+                                     const os_typed_msess_node *node,
+                                     uint32_t start_abort_seq,
+                                     os_deadline deadline)
+{
+  irqstate_t flags;
+  os_result res;
+
+  flags = spin_lock_irqsave(&msess->lock);
+  if (!msess->registered ||
+      os_typed_msess_is_aborted_locked(node, start_abort_seq))
     {
-      (void)g_rtc_host_clock_hook(unix_sec, subsec_ns);
+      spin_unlock_irqrestore(&msess->lock, flags);
+      return rtc_res(OS_CANCELLED);
     }
-#endif
+  spin_unlock_irqrestore(&msess->lock, flags);
+
+  res = os_typed_pi_lock_acquire(&priv->hw_lock, deadline, OS_DOMAIN_RTC);
+  if (res.code != OS_OK)
+    {
+      flags = spin_lock_irqsave(&msess->lock);
+      if (!msess->registered ||
+          os_typed_msess_is_aborted_locked(node, start_abort_seq))
+        {
+          res = rtc_res(OS_CANCELLED);
+        }
+      spin_unlock_irqrestore(&msess->lock, flags);
+      return res;
+    }
+
+  flags = spin_lock_irqsave(&msess->lock);
+  if (!msess->registered ||
+      os_typed_msess_is_aborted_locked(node, start_abort_seq))
+    {
+      spin_unlock_irqrestore(&msess->lock, flags);
+      os_typed_pi_lock_release(&priv->hw_lock);
+      return rtc_res(OS_CANCELLED);
+    }
+  spin_unlock_irqrestore(&msess->lock, flags);
+  return OS_RESULT_OK;
 }
 
 /* =========================================================================
@@ -474,9 +504,10 @@ static os_result rtc_exec_hw_op(os_rtc rtc,
   os_typed_msess_node *node = NULL;
   os_rtc_dev *d;
   rtc_sync_priv *priv;
+  uint32_t start_abort_seq = 0u;
   os_result res;
 
-  OS_TRY(rtc_acquire_thread_op(rtc, false, NULL, &msess, &node));
+  OS_TRY(rtc_acquire_thread_op(rtc, false, &start_abort_seq, &msess, &node));
   d = dev_from_msess(msess);
   priv = priv_from_msess(msess);
 
@@ -501,7 +532,7 @@ static os_result rtc_exec_hw_op(os_rtc rtc,
       goto out_release;
     }
 
-  res = os_typed_pi_lock_acquire(&priv->hw_lock, deadline, OS_DOMAIN_RTC);
+  res = rtc_acquire_hw_lock(msess, priv, node, start_abort_seq, deadline);
   if (res.code != OS_OK)
     {
       goto out_release;
@@ -569,13 +600,13 @@ static void rtc_dispatch_alarm_event_gen(os_rtc_dev *d,
     }
 
   priv = dev_priv(d);
-  if (!__atomic_load_n(&priv->msess.initialized, __ATOMIC_ACQUIRE))
+  if (!os_typed_dev_is_ready_acq(&priv->msess.slot_state))
     {
       return;
     }
 
   flags = spin_lock_irqsave(&priv->msess.lock);
-  if (!__atomic_load_n(&priv->msess.initialized, __ATOMIC_RELAXED) ||
+  if (!os_typed_dev_is_ready_acq(&priv->msess.slot_state) ||
       !priv->msess.registered ||
       d->hw != backend ||
       alarm_id >= d->info.alarm_count ||
@@ -657,7 +688,7 @@ static void rtc_dispatch_alarm_event_gen(os_rtc_dev *d,
         }
 
       flags = spin_lock_irqsave(&priv->msess.lock);
-      if (!__atomic_load_n(&priv->msess.initialized, __ATOMIC_RELAXED) ||
+      if (!os_typed_dev_is_ready_acq(&priv->msess.slot_state) ||
           !priv->msess.registered)
         {
           os_typed_watcher_cursor_end_unlock(&priv->watchers, &cursor,
@@ -757,6 +788,8 @@ static void rtc_on_reset_destroy(os_typed_msess_dev *msess)
 
   if (hw != NULL)
     {
+      bool teardown_ok = true;
+
       if (hw->ops != NULL && hw->ops->cancel_alarm != NULL &&
           armed_mask != 0u)
         {
@@ -764,17 +797,26 @@ static void rtc_on_reset_destroy(os_typed_msess_dev *msess)
             {
               if ((armed_mask & OS_RTC_EV_ALARM(id)) != 0u)
                 {
-                  (void)hw->ops->cancel_alarm(hw, id, OS_DEADLINE_MS(50));
+                  if (os_typed_norm_res(
+                        hw->ops->cancel_alarm(hw, id, OS_DEADLINE_MS(50)),
+                        OS_DOMAIN_RTC).code != OS_OK)
+                    {
+                      teardown_ok = false;
+                    }
                 }
             }
         }
-      __atomic_store_n(&hw->owner, NULL, __ATOMIC_RELEASE);
+      os_typed_msess_set_quarantined(msess, !teardown_ok);
+      if (teardown_ok)
+        {
+          __atomic_store_n(&hw->owner, NULL, __ATOMIC_RELEASE);
+          d->hw = NULL;
+        }
     }
 
   os_typed_watcher_list_destroy(&priv->watchers);
   os_typed_pi_lock_destroy(&priv->hw_lock);
   os_typed_wq_init(&priv->alarm_waiters);
-  d->hw = NULL;
   d->dev = NULL;
 }
 
@@ -834,7 +876,6 @@ static bool rtc_backend_valid(const os_rtc_backend *backend)
   if ((bi->caps & OS_RTC_CAP_CALIBRATION) != 0u)
     {
       if (bi->min_calib_ppb > 0 || bi->max_calib_ppb < 0 ||
-          bi->min_calib_ppb > bi->max_calib_ppb ||
           ops->set_calibration_ppb == NULL ||
           ops->get_calibration_ppb == NULL)
         {
@@ -849,29 +890,47 @@ static bool rtc_backend_valid(const os_rtc_backend *backend)
   return true;
 }
 
-static os_result rtc_apply_register_locked(os_typed_msess_dev *msess,
-                                           os_typed_msess_reg_ctx *ctx)
+static os_result rtc_reg_init_inplace(os_typed_msess_dev *msess,
+                                      os_typed_cb_ctx *ctx)
 {
-  rtc_reg_pending *p = OS_CONTAINER_OF(ctx, rtc_reg_pending, base);
+  rtc_sync_priv *priv = priv_from_msess(msess);
+
+  (void)ctx;
+  OS_TRY(os_typed_pi_lock_init(&priv->hw_lock));
+  os_typed_watcher_list_init(&priv->watchers);
+  os_typed_wq_init(&priv->alarm_waiters);
+  return OS_RESULT_OK;
+}
+
+static void rtc_reg_destroy_inplace(os_typed_msess_dev *msess,
+                                    os_typed_cb_ctx *ctx)
+{
+  rtc_sync_priv *priv = priv_from_msess(msess);
+
+  (void)ctx;
+  os_typed_watcher_list_destroy(&priv->watchers);
+  os_typed_pi_lock_destroy(&priv->hw_lock);
+}
+
+static os_result rtc_reg_apply_locked(os_typed_msess_dev *msess,
+                                      os_typed_cb_ctx *ctx,
+                                      bool is_rereg)
+{
+  rtc_reg_ctx *p = OS_CONTAINER_OF(ctx, rtc_reg_ctx, base);
   os_rtc_dev *d = p->dev;
   os_rtc_dev *owner = __atomic_load_n(&p->backend->owner, __ATOMIC_ACQUIRE);
-  rtc_sync_priv *priv = priv_from_msess(msess);
   os_rtc_backend *old_hw;
   uint32_t valid_mask;
   uint8_t id;
 
+  (void)msess;
   if (owner != NULL && owner != d)
     {
       return rtc_res(OS_BUSY);
     }
 
-  if (!__atomic_load_n(&msess->initialized, __ATOMIC_RELAXED))
+  if (!is_rereg)
     {
-      if (!p->have_hw_lock)
-        {
-          return rtc_res(OS_BUSY);
-        }
-
       d->hw = NULL;
       d->alarm_armed_mask = 0u;
       d->alarm_fired_mask = 0u;
@@ -883,10 +942,6 @@ static os_result rtc_apply_register_locked(os_typed_msess_dev *msess,
       memset(d->alarm_mode, 0, sizeof(d->alarm_mode));
       memset(d->alarm_fired_in_gen, 0, sizeof(d->alarm_fired_in_gen));
       memset(d->last_alarm_event, 0, sizeof(d->last_alarm_event));
-      os_typed_watcher_list_init(&priv->watchers);
-      os_typed_wq_init(&priv->alarm_waiters);
-      priv->hw_lock = p->hw_lock;
-      p->hw_lock_consumed = true;
     }
 
   old_hw = d->hw;
@@ -918,65 +973,49 @@ static os_result rtc_apply_register_locked(os_typed_msess_dev *msess,
   return OS_RESULT_OK;
 }
 
+static const os_typed_msess_reg_ops g_rtc_reg_ops =
+{
+  .init_inplace    = rtc_reg_init_inplace,
+  .destroy_inplace = rtc_reg_destroy_inplace,
+  .is_busy_locked  = NULL,
+  .apply_locked    = rtc_reg_apply_locked
+};
+
 os_result os_rtc_register_device(const os_device_desc *dev,
                                  os_rtc_backend *backend)
 {
   os_rtc_dev *d;
   const os_rtc_family_config_t *fcfg;
-  rtc_sync_priv *priv;
-  os_rtc_dev *owner;
-  rtc_reg_pending pending;
-  os_result res;
-
-  if (dev == NULL || dev->runtime == NULL || dev->family_config == NULL ||
-      dev->family != OS_FAMILY_RTC || backend == NULL ||
-      backend->ops == NULL || !rtc_backend_valid(backend))
-    {
-      return rtc_res(OS_INVALID_ARGUMENT);
-    }
+  rtc_reg_ctx ctx;
 
   if (os_typed_in_bad_thread_context())
     {
       return rtc_res(OS_INVALID_CONTEXT);
     }
 
+  if (dev == NULL || backend == NULL || backend->ops == NULL)
+    {
+      return rtc_res(OS_INVALID_ARGUMENT);
+    }
+  OS_TRY(os_typed_validate_reg_dev(dev, OS_FAMILY_RTC, OS_DOMAIN_RTC));
+  if (!rtc_backend_valid(backend))
+    {
+      return rtc_res(OS_INVALID_ARGUMENT);
+    }
+
   d = (os_rtc_dev *)(uintptr_t)dev->runtime;
-  owner = __atomic_load_n(&backend->owner, __ATOMIC_ACQUIRE);
-  if (owner != NULL && owner != d)
-    {
-      return rtc_res(OS_BUSY);
-    }
-
-  priv = dev_priv(d);
   fcfg = (const os_rtc_family_config_t *)(uintptr_t)dev->family_config;
-  pending.base._tag = 0u;
-  pending.desc = dev;
-  pending.dev = d;
-  pending.backend = backend;
-  pending.sync_wall_clock = fcfg->sync_wall_clock;
-  pending.have_hw_lock = false;
-  pending.hw_lock_consumed = false;
-  if (!__atomic_load_n(&priv->msess.initialized, __ATOMIC_ACQUIRE))
-    {
-      res = os_typed_pi_lock_init(&pending.hw_lock);
-      if (res.code != OS_OK)
-        {
-          return rtc_res(res.code);
-        }
-      pending.have_hw_lock = true;
-    }
-
-  res = os_typed_msess_register_or_update(&g_rtc_registry, &priv->msess,
-                                          &g_rtc_msess_ops, 0u, OS_DOMAIN_RTC,
-                                          rtc_apply_register_locked,
-                                          &pending.base);
-
-  if (pending.have_hw_lock && !pending.hw_lock_consumed)
-    {
-      os_typed_pi_lock_destroy(&pending.hw_lock);
-    }
-
-  return res;
+  ctx.base._tag = 0u;
+  ctx.desc = dev;
+  ctx.dev = d;
+  ctx.backend = backend;
+  ctx.sync_wall_clock = fcfg->sync_wall_clock;
+  return os_typed_msess_register_or_update(&g_rtc_registry,
+                                           &dev_priv(d)->msess,
+                                           &g_rtc_msess_ops, 0u,
+                                           OS_DOMAIN_RTC,
+                                           &g_rtc_reg_ops,
+                                           &ctx.base);
 }
 
 void os_rtc_family_reset(void)
@@ -1010,7 +1049,7 @@ void os_rtc_post_boot(void)
           bool valid;
           const os_device_desc *desc;
 
-          if (!__atomic_load_n(&msess->initialized, __ATOMIC_ACQUIRE))
+          if (!os_typed_dev_is_ready_acq(&msess->slot_state))
             {
               continue;
             }
@@ -1034,16 +1073,12 @@ void os_rtc_post_boot(void)
     }
   spin_unlock_irqrestore(&g_rtc_registry.reg.lock, rflags);
 
-#ifdef __NuttX__
   if (sync_sources > 1u)
     {
       syslog(LOG_WARNING,
              "os_rtc: DTB declares %u sync_wall_clock RTCs; using first valid source\n",
              (unsigned int)sync_sources);
     }
-#else
-  (void)sync_sources;
-#endif
 
   if (chosen_dev == NULL)
     {
@@ -1064,7 +1099,8 @@ void os_rtc_post_boot(void)
     if (os_rtc_get_time(h, &now, OS_DEADLINE_MS(200)).code == OS_OK &&
         os_rtc_time_to_unix(&now, &unix_sec, &subsec_ns).code == OS_OK)
       {
-        rtc_wallclock_apply(unix_sec, subsec_ns);
+        rtc_wallclock_log_result(rtc_wallclock_apply_locked(unix_sec,
+                                                            subsec_ns));
       }
 
     (void)os_rtc_close(h, OS_DEADLINE_MS(200));
@@ -1081,6 +1117,7 @@ os_result os_rtc_open_device(const struct os_device_desc *dev, os_rtc *out)
   os_rtc_dev *d;
   rtc_sync_priv *priv;
   struct os_rtc_session *session;
+  uint32_t handle_u32 = 0u;
   os_result res;
 
   if (out != NULL)
@@ -1088,29 +1125,12 @@ os_result os_rtc_open_device(const struct os_device_desc *dev, os_rtc *out)
       *out = OS_RTC_INVALID;
     }
 
-  if (dev == NULL || out == NULL)
-    {
-      return rtc_res(OS_INVALID_ARGUMENT);
-    }
-
-  if (os_typed_in_bad_thread_context())
-    {
-      return rtc_res(OS_INVALID_CONTEXT);
-    }
-
-  if (dev->family != OS_FAMILY_RTC)
-    {
-      return rtc_res(OS_TYPE_MISMATCH);
-    }
-
-  if (dev->state != OS_DEVICE_STATE_READY || dev->runtime == NULL)
-    {
-      return rtc_res(OS_UNAVAILABLE);
-    }
+  OS_TRY(os_typed_open_device_checked(dev, OS_FAMILY_RTC, OS_DOMAIN_RTC,
+                                      out != NULL ? &handle_u32 : NULL));
 
   d = (os_rtc_dev *)(uintptr_t)dev->runtime;
   priv = dev_priv(d);
-  if (!__atomic_load_n(&priv->msess.initialized, __ATOMIC_ACQUIRE))
+  if (!os_typed_dev_is_ready_acq(&priv->msess.slot_state))
     {
       return rtc_res(OS_UNAVAILABLE);
     }
@@ -1140,14 +1160,14 @@ os_result os_rtc_open(const os_rtc_alias *alias, os_rtc *out)
       *out = OS_RTC_INVALID;
     }
 
-  if (alias == NULL || out == NULL)
-    {
-      return rtc_res(OS_INVALID_ARGUMENT);
-    }
-
   if (os_typed_in_bad_thread_context())
     {
       return rtc_res(OS_INVALID_CONTEXT);
+    }
+
+  if (alias == NULL || out == NULL)
+    {
+      return rtc_res(OS_INVALID_ARGUMENT);
     }
 
   OS_TRY(os_typed_resolve_alias_checked(alias->name, alias->optional,
@@ -1164,14 +1184,14 @@ os_result os_rtc_open_path(const char *path, os_rtc *out)
       *out = OS_RTC_INVALID;
     }
 
-  if (path == NULL || out == NULL)
-    {
-      return rtc_res(OS_INVALID_ARGUMENT);
-    }
-
   if (os_typed_in_bad_thread_context())
     {
       return rtc_res(OS_INVALID_CONTEXT);
+    }
+
+  if (path == NULL || out == NULL)
+    {
+      return rtc_res(OS_INVALID_ARGUMENT);
     }
 
   OS_TRY(os_typed_resolve_path_checked(path, OS_FAMILY_RTC,
@@ -1204,19 +1224,17 @@ os_result os_rtc_get_info(os_rtc rtc, os_rtc_info *out)
   os_typed_msess_dev *msess = NULL;
   os_typed_msess_node *node = NULL;
   os_rtc_dev *d;
-  irqstate_t flags;
 
   if (out == NULL)
     {
       return rtc_res(OS_INVALID_ARGUMENT);
     }
 
+  memset(out, 0, sizeof(*out));
   OS_TRY(os_typed_msess_acquire_op(&g_rtc_registry, rtc.v, OS_DOMAIN_RTC,
                                    true, false, NULL, &msess, &node));
   d = dev_from_msess(msess);
-  flags = spin_lock_irqsave(&msess->lock);
   *out = d->info;
-  spin_unlock_irqrestore(&msess->lock, flags);
   os_typed_msess_release_op(msess, node);
   return OS_RESULT_OK;
 }
@@ -1233,6 +1251,7 @@ os_result os_rtc_get_state(os_rtc rtc, os_rtc_state *out)
       return rtc_res(OS_INVALID_ARGUMENT);
     }
 
+  memset(out, 0, sizeof(*out));
   OS_TRY(os_typed_msess_acquire_op(&g_rtc_registry, rtc.v, OS_DOMAIN_RTC,
                                    true, false, NULL, &msess, &node));
   d = dev_from_msess(msess);
@@ -1264,16 +1283,27 @@ os_result os_rtc_get_time(os_rtc rtc, os_rtc_time *out, os_deadline deadline)
   os_typed_msess_dev *msess = NULL;
   os_typed_msess_node *node = NULL;
   rtc_sync_priv *priv;
+  uint32_t start_abort_seq = 0u;
   os_result res;
+
+  if (out != NULL)
+    {
+      memset(out, 0, sizeof(*out));
+    }
+
+  if (os_typed_in_bad_thread_context())
+    {
+      return rtc_res(OS_INVALID_CONTEXT);
+    }
 
   if (out == NULL)
     {
       return rtc_res(OS_INVALID_ARGUMENT);
     }
 
-  OS_TRY(rtc_acquire_thread_op(rtc, false, NULL, &msess, &node));
+  OS_TRY(rtc_acquire_thread_op(rtc, false, &start_abort_seq, &msess, &node));
   priv = priv_from_msess(msess);
-  res = os_typed_pi_lock_acquire(&priv->hw_lock, deadline, OS_DOMAIN_RTC);
+  res = rtc_acquire_hw_lock(msess, priv, node, start_abort_seq, deadline);
   if (res.code == OS_OK)
     {
       res = rtc_read_time_locked(dev_from_msess(msess), msess, deadline, out);
@@ -1294,9 +1324,16 @@ os_result os_rtc_set_time(os_rtc rtc,
   rtc_sync_priv *priv;
   os_rtc_time norm;
   int64_t unix_sec = 0;
+  uint32_t start_abort_seq = 0u;
+  int wc_rc = 0;
   bool sync_wc;
   irqstate_t flags;
   os_result res;
+
+  if (os_typed_in_bad_thread_context())
+    {
+      return rtc_res(OS_INVALID_CONTEXT);
+    }
 
   if (time == NULL)
     {
@@ -1308,7 +1345,7 @@ os_result os_rtc_set_time(os_rtc rtc,
       return rtc_err(OS_INVALID_ARGUMENT, OS_RTC_ERR_INVALID_TIME);
     }
 
-  OS_TRY(rtc_acquire_thread_op(rtc, false, NULL, &msess, &node));
+  OS_TRY(rtc_acquire_thread_op(rtc, false, &start_abort_seq, &msess, &node));
   d = dev_from_msess(msess);
   priv = priv_from_msess(msess);
 
@@ -1324,7 +1361,7 @@ os_result os_rtc_set_time(os_rtc rtc,
   norm.subsec_ns = 0u;
   (void)os_rtc_time_to_unix(&norm, &unix_sec, NULL);
 
-  res = os_typed_pi_lock_acquire(&priv->hw_lock, deadline, OS_DOMAIN_RTC);
+  res = rtc_acquire_hw_lock(msess, priv, node, start_abort_seq, deadline);
   if (res.code != OS_OK)
     {
       goto out_release;
@@ -1344,11 +1381,16 @@ os_result os_rtc_set_time(os_rtc rtc,
   sync_wc = (res.code == OS_OK) && d->info.sync_wall_clock;
   spin_unlock_irqrestore(&msess->lock, flags);
 
-  os_typed_pi_lock_release(&priv->hw_lock);
-
   if (sync_wc)
     {
-      rtc_wallclock_apply(unix_sec, 0u);
+      wc_rc = rtc_wallclock_apply_locked(unix_sec, 0u);
+    }
+
+  os_typed_pi_lock_release(&priv->hw_lock);
+
+  if (wc_rc != 0)
+    {
+      rtc_wallclock_log_result(wc_rc);
     }
 
   res = os_typed_norm_res(res, OS_DOMAIN_RTC);
@@ -1455,12 +1497,13 @@ os_result os_rtc_set_alarm(os_rtc rtc,
   int64_t target_sec = 0;
   uint32_t bit;
   uint32_t arm_gen;
+  uint32_t start_abort_seq = 0u;
   bool was_armed;
   bool already_due = false;
   irqstate_t flags;
   os_result res;
 
-  OS_TRY(rtc_acquire_thread_op(rtc, false, NULL, &msess, &node));
+  OS_TRY(rtc_acquire_thread_op(rtc, false, &start_abort_seq, &msess, &node));
   d = dev_from_msess(msess);
   priv = priv_from_msess(msess);
 
@@ -1477,7 +1520,7 @@ os_result os_rtc_set_alarm(os_rtc rtc,
       goto out_release;
     }
 
-  res = os_typed_pi_lock_acquire(&priv->hw_lock, deadline, OS_DOMAIN_RTC);
+  res = rtc_acquire_hw_lock(msess, priv, node, start_abort_seq, deadline);
   if (res.code != OS_OK)
     {
       goto out_release;
@@ -1513,7 +1556,14 @@ os_result os_rtc_set_alarm(os_rtc rtc,
 
   if (was_armed)
     {
-      (void)d->hw->ops->cancel_alarm(d->hw, alarm_id, deadline);
+      res = d->hw->ops->cancel_alarm(d->hw, alarm_id, deadline);
+      if (res.code != OS_OK)
+        {
+          rtc_bump_error(d, msess);
+          os_typed_pi_lock_release(&priv->hw_lock);
+          res = os_typed_norm_res(res, OS_DOMAIN_RTC);
+          goto out_release;
+        }
     }
 
   flags = spin_lock_irqsave(&msess->lock);
@@ -1530,6 +1580,8 @@ os_result os_rtc_set_alarm(os_rtc rtc,
     {
       flags = spin_lock_irqsave(&msess->lock);
       d->alarm_armed_mask &= ~bit;
+      d->alarm_mode[alarm_id] = 0u;
+      (void)rtc_bump_alarm_gen_locked(d, alarm_id);
       d->error_count = os_typed_sat_add_u32(d->error_count, 1u);
       spin_unlock_irqrestore(&msess->lock, flags);
     }
@@ -1556,10 +1608,11 @@ os_result os_rtc_cancel_alarm(os_rtc rtc,
   os_typed_msess_node *node = NULL;
   os_rtc_dev *d;
   rtc_sync_priv *priv;
+  uint32_t start_abort_seq = 0u;
   irqstate_t flags;
   os_result res;
 
-  OS_TRY(rtc_acquire_thread_op(rtc, false, NULL, &msess, &node));
+  OS_TRY(rtc_acquire_thread_op(rtc, false, &start_abort_seq, &msess, &node));
   d = dev_from_msess(msess);
   priv = priv_from_msess(msess);
 
@@ -1575,7 +1628,7 @@ os_result os_rtc_cancel_alarm(os_rtc rtc,
       goto out_release;
     }
 
-  res = os_typed_pi_lock_acquire(&priv->hw_lock, deadline, OS_DOMAIN_RTC);
+  res = rtc_acquire_hw_lock(msess, priv, node, start_abort_seq, deadline);
   if (res.code != OS_OK)
     {
       goto out_release;
@@ -1647,6 +1700,11 @@ os_result os_rtc_wait_alarm(os_rtc rtc,
   os_result res = OS_RESULT_OK;
   os_result wait_res = OS_RESULT_OK;
 
+  if (out_event != NULL)
+    {
+      memset(out_event, 0, sizeof(*out_event));
+    }
+
   OS_TRY(rtc_acquire_thread_op(rtc, false, &start_abort_seq, &msess, &node));
   d = dev_from_msess(msess);
   priv = priv_from_msess(msess);
@@ -1667,7 +1725,8 @@ os_result os_rtc_wait_alarm(os_rtc rtc,
   flags = spin_lock_irqsave(&msess->lock);
   consumed = rtc_try_consume_alarm_locked(d, msess, node, start_abort_seq,
                                           alarm_mask, &ev, &res);
-  if (!consumed && deadline.monotonic_ns == 0u)
+  if (!consumed &&
+      (deadline.monotonic_ns == 0u || os_typed_deadline_expired(deadline)))
     {
       consumed = true;
       res = rtc_res(OS_TIMEOUT);
@@ -1767,6 +1826,11 @@ os_result os_rtc_add_watcher(os_rtc rtc,
   irqstate_t flags;
   os_result res;
 
+  if (os_typed_in_bad_thread_context())
+    {
+      return rtc_res(OS_INVALID_CONTEXT);
+    }
+
   if (watcher == NULL || watcher->on_alarm == NULL)
     {
       return rtc_res(OS_INVALID_ARGUMENT);
@@ -1818,56 +1882,37 @@ out_release:
 
 os_result os_rtc_remove_watcher(os_rtc rtc, os_rtc_watcher *watcher)
 {
-  uint16_t id = 0u;
-  uint16_t gen = 0u;
-  os_typed_msess_slot *sl;
-  os_typed_msess_dev *msess;
+  os_typed_msess_dev *msess = NULL;
+  os_typed_msess_node *node = NULL;
   struct os_rtc_session *session;
   rtc_sync_priv *priv;
   bool detached;
-  irqstate_t rflags;
-  irqstate_t dflags;
-
-  if (watcher == NULL)
-    {
-      return rtc_res(OS_INVALID_ARGUMENT);
-    }
+  irqstate_t rflags = 0u;
+  irqstate_t dflags = 0u;
 
   if (os_typed_in_bad_thread_context())
     {
       return rtc_res(OS_INVALID_CONTEXT);
     }
 
-  if (!os_handle_unpack(rtc.v, &id, &gen) || id == 0u)
+  if (watcher == NULL)
     {
-      return rtc_res(OS_NOT_FOUND);
+      return rtc_res(OS_INVALID_ARGUMENT);
     }
 
-  /* Allow !msess->registered and CLOSING while msess->initialized so we can
+  /* Allow !msess->registered and CLOSING while slot_state == READY so we can
    * locate the device during os_rtc_family_reset() Pass 1 and drain any
    * in-flight callback before returning (zero UAF).
    */
-  rflags = spin_lock_irqsave(&g_rtc_registry.reg.lock);
-  if (g_rtc_registry.slots == NULL || (uint32_t)id > g_rtc_registry.slot_cap)
+  if (!os_typed_msess_lookup_and_lock(&g_rtc_registry, rtc.v, true,
+                                      &msess, &node, &rflags, &dflags))
     {
-      spin_unlock_irqrestore(&g_rtc_registry.reg.lock, rflags);
       return rtc_res(OS_NOT_FOUND);
     }
 
-  sl = &g_rtc_registry.slots[id - 1u];
-  if (sl->dev == NULL || sl->node == NULL || sl->generation != gen ||
-      !__atomic_load_n(&sl->dev->initialized, __ATOMIC_ACQUIRE))
-    {
-      spin_unlock_irqrestore(&g_rtc_registry.reg.lock, rflags);
-      return rtc_res(OS_NOT_FOUND);
-    }
-
-  msess = sl->dev;
-  session = OS_CONTAINER_OF(sl->node, struct os_rtc_session, base);
+  session = OS_CONTAINER_OF(node, struct os_rtc_session, base);
   priv = priv_from_msess(msess);
-  dflags = spin_lock_irqsave(&msess->lock);
-  if (!__atomic_load_n(&msess->initialized, __ATOMIC_RELAXED) ||
-      watcher->owner_id != rtc.v)
+  if (watcher->owner_id != rtc.v)
     {
       spin_unlock_irqrestore(&msess->lock, dflags);
       spin_unlock_irqrestore(&g_rtc_registry.reg.lock, rflags);
@@ -1928,6 +1973,16 @@ os_result os_rtc_backup_read(os_rtc rtc,
     .u32_out = out_value
   };
 
+  if (out_value != NULL)
+    {
+      *out_value = 0u;
+    }
+
+  if (os_typed_in_bad_thread_context())
+    {
+      return rtc_res(OS_INVALID_CONTEXT);
+    }
+
   if (out_value == NULL)
     {
       return rtc_res(OS_INVALID_ARGUMENT);
@@ -1973,6 +2028,16 @@ os_result os_rtc_get_calibration_ppb(os_rtc rtc,
     .kind    = RTC_OP_CALIB_GET,
     .i32_out = out_ppb
   };
+
+  if (out_ppb != NULL)
+    {
+      *out_ppb = 0;
+    }
+
+  if (os_typed_in_bad_thread_context())
+    {
+      return rtc_res(OS_INVALID_CONTEXT);
+    }
 
   if (out_ppb == NULL)
     {

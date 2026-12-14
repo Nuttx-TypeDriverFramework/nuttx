@@ -4,9 +4,20 @@
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 #include <Windows.h>
 
-#include <drivers/typed/core/internal.h>
-#include <drivers/typed/tests/console_host_shims.h>
+#include <errno.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <fcntl.h>
+#include <poll.h>
+#include <termios.h>
+
 #include <nuttx/irq.h>
+#include <nuttx/serial/tioctl.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/typed/backend/console_transport.h>
 #include <nuttx/typed/backend/uart.h>
@@ -21,20 +32,11 @@
 #include <nuttx/typed/types.h>
 #include <nuttx/typed/uart.h>
 #include <nuttx/typed/usb_dev.h>
-#include <nuttx/typed/usb_serial.h>
 #include <nuttx/typed/usb_spec.h>
 
-#include <errno.h>
+#include <drivers/typed/platform/platform_internal.h>
+#include <drivers/typed/tests/console_host_api.h>
 #include <host_fault_inject.h>
-#include <stdatomic.h>
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
-
-void os_console_host_set_lowputc(void (*fn)(uint8_t ch));
-ssize_t os_console_host_syslog_write(const char *buf, size_t buflen);
 
 #define TEST_CHECK(cond) \
   do \
@@ -61,8 +63,6 @@ ssize_t os_console_host_syslog_write(const char *buf, size_t buflen);
 
 static uint32_t g_register_driver_calls;
 static char g_registered_path[32];
-static uint32_t g_poll_notify_calls;
-static pollevent_t g_poll_notify_last_events;
 static spinlock_t g_poll_trace_lock = SP_UNLOCKED;
 
 int nxsig_usleep(uint32_t usec)
@@ -98,8 +98,6 @@ void poll_notify(FAR struct pollfd **fds, int nfds, pollevent_t eventset)
 {
   int i;
   irqstate_t flags = spin_lock_irqsave(&g_poll_trace_lock);
-  g_poll_notify_calls++;
-  g_poll_notify_last_events |= eventset;
   for (i = 0; i < nfds; i++)
     {
       if (fds != NULL && fds[i] != NULL)
@@ -115,8 +113,6 @@ static void reset_console_shims(void)
   irqstate_t flags = spin_lock_irqsave(&g_poll_trace_lock);
   g_register_driver_calls = 0u;
   g_registered_path[0] = '\0';
-  g_poll_notify_calls = 0u;
-  g_poll_notify_last_events = 0u;
   spin_unlock_irqrestore(&g_poll_trace_lock, flags);
 }
 
@@ -285,8 +281,8 @@ static uint32_t fb_finish(fdt_builder *fb, uint8_t *out, uint32_t cap)
  * Shared Mock Clock Provider & Platform Pools
  * ========================================================================= */
 
-static int g_clk_active_count;
-static uint32_t g_clk_dis_calls;
+static _Atomic int g_clk_active_count;
+static _Atomic uint32_t g_clk_dis_calls;
 
 struct mock_clk_cfg
 {
@@ -296,15 +292,15 @@ struct mock_clk_cfg
 static os_result mock_clk_en(const struct mock_clk_cfg *cfg)
 {
   (void)cfg;
-  g_clk_active_count++;
+  atomic_fetch_add(&g_clk_active_count, 1);
   return OS_RESULT_OK;
 }
 
 static os_result mock_clk_dis(const struct mock_clk_cfg *cfg)
 {
   (void)cfg;
-  g_clk_active_count--;
-  g_clk_dis_calls++;
+  atomic_fetch_sub(&g_clk_active_count, 1);
+  atomic_fetch_add(&g_clk_dis_calls, 1u);
   return OS_RESULT_OK;
 }
 
@@ -324,7 +320,7 @@ OS_CLOCK_PROVIDER(g_test_clk_prov, struct mock_clk_cfg,
 static const os_dtb_field_desc g_clk_cfg_fields[] =
 {
   { "id", OS_DTB_FIELD_U32, offsetof(struct mock_clk_cfg, id), sizeof(uint32_t),
-    NULL, 0u, 0u, 0u }
+    NULL, 0u, 0u, 0u, 0u }
 };
 
 struct dummy_hw_cfg
@@ -438,10 +434,12 @@ static os_result mock_uart_rx_poll(os_uart_backend *hw,
     {
       irqstate_t flags;
 
-      if (abort_flag != NULL && *abort_flag)
+      if (abort_flag != NULL && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE))
         {
           return os_typed_res(OS_CANCELLED, OS_DOMAIN_UART, 0u, 0u);
         }
+
+      bool do_inject = false;
 
       flags = spin_lock_irqsave(&m->lock);
       m->rx_poll_calls++;
@@ -451,20 +449,15 @@ static os_result mock_uart_rx_poll(os_uart_backend *hw,
           m->poll_rx_tail = (m->poll_rx_tail + 1u) %
                             (uint32_t)sizeof(m->poll_rx_fifo);
         }
+      if (n > 0u && m->inject_eintr_on_read)
+        {
+          m->inject_eintr_on_read = false;
+          do_inject = true;
+        }
       spin_unlock_irqrestore(&m->lock, flags);
 
       if (n > 0u)
         {
-          bool do_inject = false;
-
-          flags = spin_lock_irqsave(&m->lock);
-          if (m->inject_eintr_on_read)
-            {
-              m->inject_eintr_on_read = false;
-              do_inject = true;
-            }
-          spin_unlock_irqrestore(&m->lock, flags);
-
           if (do_inject)
             {
               host_fault_inject_reset();
@@ -501,16 +494,45 @@ static os_result mock_uart_probe(const os_device_desc *dev,
                                  const struct dummy_hw_cfg *cfg)
 {
   os_device_desc *mdev = (os_device_desc *)(uintptr_t)dev;
+  os_result res;
   (void)cfg;
   mdev->family_config = (uint8_t *)&g_uart_fcfg;
   g_mock_uart.base.ops = &g_mock_uart_ops;
-  g_mock_uart.port = os_uart_backend_register(dev, &g_mock_uart.base);
-  return g_mock_uart.port != NULL ? OS_RESULT_OK : os_plat_res(OS_IO_ERROR);
+  res = os_uart_register_device(dev, &g_mock_uart.base);
+  g_mock_uart.port = (res.code == OS_OK)
+                       ? __atomic_load_n(&g_mock_uart.base.owner,
+                                         __ATOMIC_ACQUIRE)
+                       : NULL;
+  return res.code == OS_OK && g_mock_uart.port != NULL
+           ? OS_RESULT_OK
+           : os_plat_res(OS_IO_ERROR);
 }
 
 OS_DRIVER(g_mock_uart_drv, struct dummy_hw_cfg, mock_uart_probe);
 
-static int test_console_over_uart_ops(void)
+static const os_family_entry g_mock_uart_fams[] =
+{
+  {
+    .name = "uart",
+    .family = OS_FAMILY_UART,
+    .family_config_size = 0u,
+    .family_config_align = 1u,
+    .family_fields = NULL,
+    .family_field_count = 0u,
+    .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
+    .dev_pool = (uint8_t *)g_uart_devs,
+    .dev_stride = (uint32_t)sizeof(os_uart_dev),
+    .dev_align = (uint32_t)_Alignof(os_uart_dev),
+    .dev_capacity = 1u,
+    .reset = os_uart_family_reset,
+    .console_ops = &g_os_uart_console_ops
+  }
+};
+
+static int boot_mock_uart_console(const char *board_name,
+                                  os_transport_mode rx_transport,
+                                  os_uart_rx_mode rx_mode,
+                                  bool with_debug_alias)
 {
   static const os_driver_entry drvs[] =
   {
@@ -520,39 +542,17 @@ static int test_console_over_uart_ops(void)
   {
     { "g_test_clk_prov", &g_test_clk_prov.base, g_clk_cfg_fields, 1u }
   };
-  static const os_family_entry fams[] =
-  {
-    {
-      .name = "uart",
-      .family = OS_FAMILY_UART,
-      .family_config_size = 0u,
-      .family_config_align = 1u,
-      .family_fields = NULL,
-      .family_field_count = 0u,
-      .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
-      .dev_pool = (uint8_t *)g_uart_devs,
-      .dev_stride = (uint32_t)sizeof(os_uart_dev),
-      .dev_capacity = 1u,
-      .reset = os_uart_family_reset,
-      .console_ops = &g_os_uart_console_ops
-    }
-  };
   os_platform_boot_desc bd;
-  const struct file_operations *fops;
-  struct file f;
-  struct termios tc;
-  struct pollfd pfd;
-  char rx_out[32];
-  int avail = 0;
   uint32_t dtb_len;
   os_result res;
-  ssize_t n;
 
+  host_fault_inject_reset();
   os_console_host_reset();
   reset_console_shims();
   os_platform_reset();
   os_uart_family_reset();
   memset(&g_mock_uart, 0, sizeof(g_mock_uart));
+  spin_lock_init(&g_mock_uart.lock);
   memset(&g_uart_fcfg, 0, sizeof(g_uart_fcfg));
   g_clk_active_count = 0;
 
@@ -560,18 +560,26 @@ static int test_console_over_uart_ops(void)
   g_uart_fcfg.initial_line.data_bits = 8u;
   g_uart_fcfg.initial_line.parity = OS_UART_PARITY_NONE;
   g_uart_fcfg.initial_line.stop_half_bits = 2u;
-  g_uart_fcfg.rx_ring = g_uart_rx_ring;
-  g_uart_fcfg.rx_ring_bytes = (uint32_t)sizeof(g_uart_rx_ring);
-  g_uart_fcfg.rx_mode = OS_UART_RX_RAW;
+  if (rx_transport != OS_TRANSPORT_POLL)
+    {
+      g_uart_fcfg.rx_ring = g_uart_rx_ring;
+      g_uart_fcfg.rx_ring_bytes = (uint32_t)sizeof(g_uart_rx_ring);
+    }
+  g_uart_fcfg.rx_mode = rx_mode;
+  g_uart_fcfg.delimiter = (rx_mode == OS_UART_RX_DELIMITED) ?
+                          OS_UART_DELIMITER_LF : OS_UART_DELIMITER_NONE;
   g_uart_fcfg.dma.tx_mode = OS_TRANSPORT_POLL;
-  g_uart_fcfg.dma.rx_mode = OS_TRANSPORT_IRQ;
+  g_uart_fcfg.dma.rx_mode = rx_transport;
 
-  fb_begin_root(&g_fb, "test-uart-console");
+  fb_begin_root(&g_fb, board_name);
   fb_begin(&g_fb, "chosen");
     fb_prop_str(&g_fb, "console", "usart0");
   fb_end(&g_fb);
   fb_begin(&g_fb, "aliases");
-    fb_prop_str(&g_fb, "debug", "usart0");
+  if (with_debug_alias)
+    {
+      fb_prop_str(&g_fb, "debug", "usart0");
+    }
   fb_end(&g_fb);
   fb_begin(&g_fb, "providers");
     fb_prop_u32(&g_fb, "count", 1u);
@@ -608,31 +616,49 @@ static int test_console_over_uart_ops(void)
 
   memset(g_devs, 0, sizeof(g_devs));
   memset(g_res_pool, 0, sizeof(g_res_pool));
-  memset(g_aliases, 0, sizeof(g_aliases));
-  g_aliases[0].alias = "debug";
-  g_aliases[0].family = OS_FAMILY_UART;
-
   memset(&bd, 0, sizeof(bd));
   bd.drivers = drvs;
   bd.driver_count = 1u;
   bd.providers = provs;
   bd.provider_count = 1u;
-  bd.families = fams;
+  bd.families = g_mock_uart_fams;
   bd.family_count = 1u;
   bd.devices = g_devs;
   bd.device_capacity = 6u;
   bd.resource_pool = g_res_pool;
   bd.resource_capacity = 16u;
-  bd.aliases = g_aliases;
-  bd.alias_count = 1u;
+  if (with_debug_alias)
+    {
+      memset(g_aliases, 0, sizeof(g_aliases));
+      g_aliases[0].alias = "debug";
+      g_aliases[0].family = OS_FAMILY_UART;
+      bd.aliases = g_aliases;
+      bd.alias_count = 1u;
+    }
   bd.config_arena = g_cfg_arena;
   bd.config_arena_bytes = sizeof(g_cfg_arena);
 
   os_platform_set_console_boot_clock_hold(true);
   res = os_platform_boot(g_fdt_blob, dtb_len, &bd);
   TEST_CHECK(res.code == OS_OK);
+  return 0;
+}
+
+static int test_console_over_uart_ops(void)
+{
+  const struct file_operations *fops;
+  struct file f;
+  struct termios tc;
+  struct pollfd pfd;
+  char rx_out[32];
+  int avail = 0;
+  os_result res;
+  ssize_t n;
+
+  TEST_CHECK(boot_mock_uart_console("test-uart-console", OS_TRANSPORT_IRQ,
+                                    OS_UART_RX_RAW, true) == 0);
   TEST_CHECK(g_clk_active_count == 1);
-  TEST_CHECK(os_platform_find_family(OS_FAMILY_UART) == &fams[0]);
+  TEST_CHECK(os_platform_find_family(OS_FAMILY_UART) == &g_mock_uart_fams[0]);
   TEST_CHECK(os_platform_chosen_console_ops() == &g_os_uart_console_ops);
 
   os_console_early_initialize();
@@ -701,6 +727,7 @@ typedef struct mock_non_uart_transport
   bool                     open;
   uint32_t                 open_calls;
   uint32_t                 close_calls;
+  uint32_t                 read_calls;
   uint32_t                 drain_calls;
   uint32_t                 listener_set_calls;
   uint32_t                 listener_clear_calls;
@@ -715,11 +742,13 @@ typedef struct mock_non_uart_transport
 
 static mock_non_uart_transport g_mock_xport;
 
-static os_result mock_xport_open(const os_device_desc *dev,
+static os_result mock_xport_open(os_console_transport_ctx *ctx,
+                                 const os_device_desc *dev,
                                  uint32_t *out_handle,
                                  os_console_transport_caps *out_caps)
 {
   irqstate_t flags;
+  (void)ctx;
   if (dev == NULL || out_handle == NULL)
     {
       return os_plat_res(OS_INVALID_ARGUMENT);
@@ -739,9 +768,12 @@ static os_result mock_xport_open(const os_device_desc *dev,
   return OS_RESULT_OK;
 }
 
-static os_result mock_xport_close(uint32_t handle, os_deadline deadline)
+static os_result mock_xport_close(os_console_transport_ctx *ctx,
+                                  uint32_t handle,
+                                  os_deadline deadline)
 {
   irqstate_t flags;
+  (void)ctx;
   (void)deadline;
   if (handle != UINT32_C(0x00010007))
     {
@@ -754,7 +786,8 @@ static os_result mock_xport_close(uint32_t handle, os_deadline deadline)
   return OS_RESULT_OK;
 }
 
-static os_result mock_xport_write(uint32_t handle,
+static os_result mock_xport_write(os_console_transport_ctx *ctx,
+                                  uint32_t handle,
                                   const uint8_t *buf,
                                   uint32_t len,
                                   os_deadline deadline,
@@ -763,6 +796,7 @@ static os_result mock_xport_write(uint32_t handle,
   irqstate_t flags;
   uint32_t space;
   uint32_t ncopy;
+  (void)ctx;
   (void)deadline;
   if (handle != UINT32_C(0x00010007))
     {
@@ -784,7 +818,8 @@ static os_result mock_xport_write(uint32_t handle,
   return OS_RESULT_OK;
 }
 
-static os_result mock_xport_read(uint32_t handle,
+static os_result mock_xport_read(os_console_transport_ctx *ctx,
+                                 uint32_t handle,
                                  uint8_t *buf,
                                  uint32_t len,
                                  os_deadline deadline,
@@ -792,12 +827,14 @@ static os_result mock_xport_read(uint32_t handle,
 {
   irqstate_t flags;
   uint32_t n = 0u;
+  (void)ctx;
   (void)deadline;
   if (handle != UINT32_C(0x00010007))
     {
       return os_plat_res(OS_INVALID_ARGUMENT);
     }
   flags = spin_lock_irqsave(&g_mock_xport.lock);
+  g_mock_xport.read_calls++;
   while (n < len && g_mock_xport.rx_head != g_mock_xport.rx_tail)
     {
       buf[n++] = g_mock_xport.rx_buf[g_mock_xport.rx_tail];
@@ -812,9 +849,12 @@ static os_result mock_xport_read(uint32_t handle,
   return n > 0u ? OS_RESULT_OK : os_plat_res(OS_TIMEOUT);
 }
 
-static os_result mock_xport_drain(uint32_t handle, os_deadline deadline)
+static os_result mock_xport_drain(os_console_transport_ctx *ctx,
+                                  uint32_t handle,
+                                  os_deadline deadline)
 {
   irqstate_t flags;
+  (void)ctx;
   (void)deadline;
   if (handle != UINT32_C(0x00010007))
     {
@@ -826,10 +866,12 @@ static os_result mock_xport_drain(uint32_t handle, os_deadline deadline)
   return OS_RESULT_OK;
 }
 
-static os_result mock_xport_set_rx_listener(uint32_t handle,
+static os_result mock_xport_set_rx_listener(os_console_transport_ctx *ctx,
+                                            uint32_t handle,
                                             os_console_rx_listener *listener)
 {
   irqstate_t flags;
+  (void)ctx;
   if (handle != UINT32_C(0x00010007))
     {
       return os_plat_res(OS_INVALID_ARGUMENT);
@@ -873,9 +915,23 @@ static DWORD WINAPI delayed_rx_push_thread(LPVOID param)
   const char *msg = (const char *)param;
   os_console_rx_listener *listener;
   irqstate_t flags;
+  uint32_t waited;
   size_t i;
 
-  Sleep(25);
+  for (waited = 0u; waited < 2000u; waited++)
+    {
+      uint32_t calls;
+
+      flags = spin_lock_irqsave(&g_mock_xport.lock);
+      calls = g_mock_xport.read_calls;
+      spin_unlock_irqrestore(&g_mock_xport.lock, flags);
+      if (calls >= 1u)
+        {
+          break;
+        }
+      Sleep(1);
+    }
+
   flags = spin_lock_irqsave(&g_mock_xport.lock);
   for (i = 0u; msg[i] != '\0'; i++)
     {
@@ -920,6 +976,7 @@ static int test_console_over_mock_non_uart_ops(void)
       .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
       .dev_pool = (uint8_t *)s_fake_usb_serial_inst,
       .dev_stride = (uint32_t)sizeof(uint32_t),
+      .dev_align = (uint32_t)_Alignof(uint32_t),
       .dev_capacity = 1u,
       .console_ops = &g_mock_non_uart_ops
     }
@@ -1039,7 +1096,7 @@ static int test_console_over_mock_non_uart_ops(void)
 
   memset(rx_out, 0, sizeof(rx_out));
   n = fops->read(&f, rx_out, sizeof(rx_out));
-  WaitForSingleObject(th, 2000);
+  TEST_CHECK(WaitForSingleObject(th, 2000) == WAIT_OBJECT_0);
   CloseHandle(th);
 
   TEST_CHECK(n == 5);
@@ -1303,11 +1360,16 @@ static os_result console_udc_probe(const os_device_desc *dev,
                                    const struct dummy_hw_cfg *cfg)
 {
   os_device_desc *mdev = (os_device_desc *)(uintptr_t)dev;
+  os_result res;
   (void)cfg;
   mdev->family_config = (uint8_t *)&g_usb_dev_fcfg;
   g_udc.base.ops = &g_console_udc_ops;
-  g_udc.port = os_usb_udc_register(dev, &g_udc.base);
-  return g_udc.port != NULL ? OS_RESULT_OK : os_plat_res(OS_IO_ERROR);
+  res = os_usb_dev_register_device(dev, &g_udc.base);
+  g_udc.port = (res.code == OS_OK)
+                 ? __atomic_load_n(&g_udc.base.owner, __ATOMIC_ACQUIRE)
+                 : NULL;
+  return res.code == OS_OK && g_udc.port != NULL ? OS_RESULT_OK
+                                                 : os_plat_res(OS_IO_ERROR);
 }
 
 static os_result console_usb_serial_probe(const os_device_desc *dev)
@@ -1339,6 +1401,7 @@ static int test_console_over_real_usb_serial_ops(void)
       .flags = 0u,
       .dev_pool = (uint8_t *)g_usb_dev_inst,
       .dev_stride = (uint32_t)sizeof(os_usb_dev_instance),
+      .dev_align = (uint32_t)_Alignof(os_usb_dev_instance),
       .dev_capacity = 1u,
       .reset = os_usb_dev_family_reset,
       .console_ops = NULL
@@ -1353,6 +1416,7 @@ static int test_console_over_real_usb_serial_ops(void)
       .flags = OS_FAMILY_FLAG_CONSOLE_CAPABLE,
       .dev_pool = (uint8_t *)g_usb_ser_inst,
       .dev_stride = (uint32_t)sizeof(os_usb_serial_instance),
+      .dev_align = (uint32_t)_Alignof(os_usb_serial_instance),
       .dev_capacity = 1u,
       .reset = os_usb_serial_family_reset,
       .console_ops = &g_os_usb_serial_console_ops
@@ -1486,7 +1550,17 @@ static int test_console_over_real_usb_serial_ops(void)
     TEST_CHECK(os_usb_dev_connect(udev).code == OS_OK);
     TEST_CHECK(os_usb_dev_close(udev, OS_DEADLINE_MS(500u)).code == OS_OK);
   }
-  os_usb_udc_on_reset(g_udc.port, OS_USB_SPEED_FULL);
+  {
+    static const uint8_t k_set_addr_1[8] =
+    {
+      0x00u, 0x05u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
+    };
+    os_usb_udc_on_reset(g_udc.port, OS_USB_SPEED_FULL);
+    g_udc.ep0_in_armed = false;
+    os_usb_udc_on_setup(g_udc.port, k_set_addr_1);
+    TEST_CHECK(g_udc.ep0_in_armed && g_udc.ep0_in_len == 0u);
+    os_usb_udc_on_ep_in_done(g_udc.port, os_usb_ep_addr_in(0u), 0u);
+  }
   g_udc.ep0_in_armed = false;
   os_usb_udc_on_setup(g_udc.port, k_set_cfg_1);
   TEST_CHECK(g_udc.ep0_in_armed && g_udc.ep0_in_len == 0u);
@@ -1529,11 +1603,16 @@ static int test_console_over_real_usb_serial_ops(void)
 
   {
     const uint8_t host_rx[] = "ping\r";
+    bool armed_ok;
     irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
-    TEST_CHECK(g_udc.out_armed && g_udc.out_buf != NULL && g_udc.out_max >= 5u);
-    memcpy(g_udc.out_buf, host_rx, 5u);
-    g_udc.out_armed = false;
+    armed_ok = g_udc.out_armed && g_udc.out_buf != NULL && g_udc.out_max >= 5u;
+    if (armed_ok)
+      {
+        memcpy(g_udc.out_buf, host_rx, 5u);
+        g_udc.out_armed = false;
+      }
     spin_unlock_irqrestore(&g_udc.lock, flags);
+    TEST_CHECK(armed_ok);
     os_usb_udc_on_ep_out_done(g_udc.port, os_usb_ep_addr_out(2u), 5u);
   }
   TEST_CHECK((pfd.revents & POLLIN) != 0u);
@@ -1551,7 +1630,7 @@ static int test_console_over_real_usb_serial_ops(void)
     spin_unlock_irqrestore(&g_udc.lock, flags);
     SetEvent(g_udc.tx_ev);
   }
-  WaitForSingleObject(g_udc.tx_thread, 2000);
+  TEST_CHECK(WaitForSingleObject(g_udc.tx_thread, 2000) == WAIT_OBJECT_0);
   CloseHandle(g_udc.tx_thread);
   CloseHandle(g_udc.tx_ev);
   return 0;
@@ -1578,6 +1657,7 @@ static int test_dtb_decode_console_capability_gate(void)
       .flags = OS_FAMILY_FLAG_SESSION_PARKED,
       .dev_pool = (uint8_t *)s_spi_inst,
       .dev_stride = (uint32_t)sizeof(uint32_t),
+      .dev_align = (uint32_t)_Alignof(uint32_t),
       .dev_capacity = 1u,
       .console_ops = NULL
     }
@@ -1592,6 +1672,7 @@ static int test_dtb_decode_console_capability_gate(void)
       .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
       .dev_pool = (uint8_t *)s_spi_inst,
       .dev_stride = (uint32_t)sizeof(uint32_t),
+      .dev_align = (uint32_t)_Alignof(uint32_t),
       .dev_capacity = 1u,
       .console_ops = NULL
     }
@@ -1855,13 +1936,34 @@ static int test_external_device_alias_resolution(void)
   return 0;
 }
 
+typedef struct delayed_poll_push_arg
+{
+  const char *msg;
+  uint32_t    min_poll_calls;
+} delayed_poll_push_arg;
+
 static DWORD WINAPI delayed_uart_poll_push_thread(LPVOID param)
 {
-  const char *msg = (const char *)param;
+  const delayed_poll_push_arg *arg = (const delayed_poll_push_arg *)param;
+  const char *msg = arg->msg;
   irqstate_t flags;
+  uint32_t waited;
   size_t i;
 
-  Sleep(20);
+  for (waited = 0u; waited < 2000u; waited++)
+    {
+      uint32_t calls;
+
+      flags = spin_lock_irqsave(&g_mock_uart.lock);
+      calls = g_mock_uart.rx_poll_calls;
+      spin_unlock_irqrestore(&g_mock_uart.lock, flags);
+      if (calls >= arg->min_poll_calls)
+        {
+          break;
+        }
+      Sleep(1);
+    }
+
   flags = spin_lock_irqsave(&g_mock_uart.lock);
   for (i = 0u; msg[i] != '\0'; i++)
     {
@@ -1880,119 +1982,16 @@ static DWORD WINAPI delayed_uart_poll_push_thread(LPVOID param)
 
 static int run_uart_poll_console_mode(os_uart_rx_mode rx_mode)
 {
-  static const os_driver_entry drvs[] =
-  {
-    { "test,uart", &g_mock_uart_drv, NULL, 0u, NULL, 0u, 0u }
-  };
-  static const os_provider_entry provs[] =
-  {
-    { "g_test_clk_prov", &g_test_clk_prov.base, g_clk_cfg_fields, 1u }
-  };
-  static const os_family_entry fams[] =
-  {
-    {
-      .name = "uart",
-      .family = OS_FAMILY_UART,
-      .family_config_size = 0u,
-      .family_config_align = 1u,
-      .family_fields = NULL,
-      .family_field_count = 0u,
-      .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
-      .dev_pool = (uint8_t *)g_uart_devs,
-      .dev_stride = (uint32_t)sizeof(os_uart_dev),
-      .dev_capacity = 1u,
-      .reset = os_uart_family_reset,
-      .console_ops = &g_os_uart_console_ops
-    }
-  };
-  os_platform_boot_desc bd;
   const struct file_operations *fops;
   struct file f;
   char rx_out[32];
+  delayed_poll_push_arg push_arg;
   HANDLE th;
-  uint32_t dtb_len;
   os_result res;
   ssize_t n;
 
-  os_console_host_reset();
-  reset_console_shims();
-  os_platform_reset();
-  os_uart_family_reset();
-  memset(&g_mock_uart, 0, sizeof(g_mock_uart));
-  spin_lock_init(&g_mock_uart.lock);
-  memset(&g_uart_fcfg, 0, sizeof(g_uart_fcfg));
-  g_clk_active_count = 0;
-
-  g_uart_fcfg.initial_line.baudrate = 115200u;
-  g_uart_fcfg.initial_line.data_bits = 8u;
-  g_uart_fcfg.initial_line.parity = OS_UART_PARITY_NONE;
-  g_uart_fcfg.initial_line.stop_half_bits = 2u;
-  g_uart_fcfg.rx_ring = NULL;
-  g_uart_fcfg.rx_ring_bytes = 0u;
-  g_uart_fcfg.rx_mode = rx_mode;
-  g_uart_fcfg.delimiter = (rx_mode == OS_UART_RX_DELIMITED) ?
-                          OS_UART_DELIMITER_LF : OS_UART_DELIMITER_NONE;
-  g_uart_fcfg.dma.tx_mode = OS_TRANSPORT_POLL;
-  g_uart_fcfg.dma.rx_mode = OS_TRANSPORT_POLL;
-
-  fb_begin_root(&g_fb, "test-uart-poll-console");
-  fb_begin(&g_fb, "chosen");
-    fb_prop_str(&g_fb, "console", "usart0");
-  fb_end(&g_fb);
-  fb_begin(&g_fb, "aliases");
-  fb_end(&g_fb);
-  fb_begin(&g_fb, "providers");
-    fb_prop_u32(&g_fb, "count", 1u);
-    fb_begin(&g_fb, "g_test_clk_prov");
-      fb_prop_u32(&g_fb, "phandle", 10u);
-      fb_prop_str(&g_fb, "symbol", "g_test_clk_prov");
-      fb_prop_u32(&g_fb, "kind", OS_RESOURCE_CLOCK);
-    fb_end(&g_fb);
-  fb_end(&g_fb);
-  fb_begin(&g_fb, "devices");
-    fb_prop_u32(&g_fb, "count", 1u);
-    fb_begin(&g_fb, "usart0");
-      fb_prop_u32(&g_fb, "phandle", 1u);
-      fb_prop_str(&g_fb, "compatible", "test,uart");
-      fb_prop_str(&g_fb, "family", "uart");
-      fb_prop_u32(&g_fb, "init-level", 30u);
-      fb_begin(&g_fb, "hw-config");
-      fb_end(&g_fb);
-      fb_begin(&g_fb, "resources");
-        fb_prop_u32(&g_fb, "count", 1u);
-        fb_begin(&g_fb, "item-0");
-          fb_prop_u32(&g_fb, "provider", 10u);
-          fb_prop_u32(&g_fb, "kind", OS_RESOURCE_CLOCK);
-          fb_begin(&g_fb, "config");
-            fb_prop_u32(&g_fb, "id", 1u);
-          fb_end(&g_fb);
-        fb_end(&g_fb);
-      fb_end(&g_fb);
-    fb_end(&g_fb);
-  fb_end(&g_fb);
-  fb_end(&g_fb);
-  dtb_len = fb_finish(&g_fb, g_fdt_blob, (uint32_t)sizeof(g_fdt_blob));
-  TEST_CHECK(dtb_len > 0u);
-
-  memset(g_devs, 0, sizeof(g_devs));
-  memset(g_res_pool, 0, sizeof(g_res_pool));
-  memset(&bd, 0, sizeof(bd));
-  bd.drivers = drvs;
-  bd.driver_count = 1u;
-  bd.providers = provs;
-  bd.provider_count = 1u;
-  bd.families = fams;
-  bd.family_count = 1u;
-  bd.devices = g_devs;
-  bd.device_capacity = 6u;
-  bd.resource_pool = g_res_pool;
-  bd.resource_capacity = 16u;
-  bd.config_arena = g_cfg_arena;
-  bd.config_arena_bytes = sizeof(g_cfg_arena);
-
-  os_platform_set_console_boot_clock_hold(true);
-  res = os_platform_boot(g_fdt_blob, dtb_len, &bd);
-  TEST_CHECK(res.code == OS_OK);
+  TEST_CHECK(boot_mock_uart_console("test-uart-poll-console", OS_TRANSPORT_POLL,
+                                    rx_mode, false) == 0);
 
   os_console_early_initialize();
   res = os_console_late_initialize();
@@ -2019,8 +2018,10 @@ static int run_uart_poll_console_mode(os_uart_rx_mode rx_mode)
       TEST_CHECK(g_mock_uart.rx_poll_calls == calls_before);
       TEST_CHECK(g_mock_uart.poll_rx_tail == 0u);
 
+      push_arg.msg = "llo\n";
+      push_arg.min_poll_calls = calls_before + 1u;
       th = CreateThread(NULL, 0u, delayed_uart_poll_push_thread,
-                        (LPVOID)"llo\n", 0u, NULL);
+                        &push_arg, 0u, NULL);
       TEST_CHECK(th != NULL);
       memset(rx_out, 0, sizeof(rx_out));
       n = fops->read(&f, rx_out, sizeof(rx_out));
@@ -2031,8 +2032,10 @@ static int run_uart_poll_console_mode(os_uart_rx_mode rx_mode)
     }
   else
     {
+      push_arg.msg = "go\r";
+      push_arg.min_poll_calls = g_mock_uart.rx_poll_calls + 2u;
       th = CreateThread(NULL, 0u, delayed_uart_poll_push_thread,
-                        (LPVOID)"go\r", 0u, NULL);
+                        &push_arg, 0u, NULL);
       TEST_CHECK(th != NULL);
       memset(rx_out, 0, sizeof(rx_out));
       n = fops->read(&f, rx_out, sizeof(rx_out));
@@ -2062,121 +2065,18 @@ static int test_console_over_uart_poll_modes(void)
 
 static int test_console_read_eintr_s1_bug_19(void)
 {
-  static const os_driver_entry drvs[] =
-  {
-    { "test,uart", &g_mock_uart_drv, NULL, 0u, NULL, 0u, 0u }
-  };
-  static const os_provider_entry provs[] =
-  {
-    { "g_test_clk_prov", &g_test_clk_prov.base, g_clk_cfg_fields, 1u }
-  };
-  static const os_family_entry fams[] =
-  {
-    {
-      .name = "uart",
-      .family = OS_FAMILY_UART,
-      .family_config_size = 0u,
-      .family_config_align = 1u,
-      .family_fields = NULL,
-      .family_field_count = 0u,
-      .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
-      .dev_pool = (uint8_t *)g_uart_devs,
-      .dev_stride = (uint32_t)sizeof(os_uart_dev),
-      .dev_capacity = 1u,
-      .reset = os_uart_family_reset,
-      .console_ops = &g_os_uart_console_ops
-    }
-  };
-  os_platform_boot_desc bd;
   const struct file_operations *fops;
   struct file f;
   struct termios tc;
   char rx_out[32];
   HANDLE th;
-  uint32_t dtb_len;
   uint32_t hits;
   int avail = -1;
   os_result res;
   ssize_t n;
 
-  host_fault_inject_reset();
-  os_console_host_reset();
-  reset_console_shims();
-  os_platform_reset();
-  os_uart_family_reset();
-  memset(&g_mock_uart, 0, sizeof(g_mock_uart));
-  spin_lock_init(&g_mock_uart.lock);
-  memset(&g_uart_fcfg, 0, sizeof(g_uart_fcfg));
-  g_clk_active_count = 0;
-
-  g_uart_fcfg.initial_line.baudrate = 115200u;
-  g_uart_fcfg.initial_line.data_bits = 8u;
-  g_uart_fcfg.initial_line.parity = OS_UART_PARITY_NONE;
-  g_uart_fcfg.initial_line.stop_half_bits = 2u;
-  g_uart_fcfg.rx_ring = NULL;
-  g_uart_fcfg.rx_ring_bytes = 0u;
-  g_uart_fcfg.rx_mode = OS_UART_RX_RAW;
-  g_uart_fcfg.dma.tx_mode = OS_TRANSPORT_POLL;
-  g_uart_fcfg.dma.rx_mode = OS_TRANSPORT_POLL;
-
-  fb_begin_root(&g_fb, "test-console-read-eintr");
-  fb_begin(&g_fb, "chosen");
-    fb_prop_str(&g_fb, "console", "usart0");
-  fb_end(&g_fb);
-  fb_begin(&g_fb, "aliases");
-  fb_end(&g_fb);
-  fb_begin(&g_fb, "providers");
-    fb_prop_u32(&g_fb, "count", 1u);
-    fb_begin(&g_fb, "g_test_clk_prov");
-      fb_prop_u32(&g_fb, "phandle", 10u);
-      fb_prop_str(&g_fb, "symbol", "g_test_clk_prov");
-      fb_prop_u32(&g_fb, "kind", OS_RESOURCE_CLOCK);
-    fb_end(&g_fb);
-  fb_end(&g_fb);
-  fb_begin(&g_fb, "devices");
-    fb_prop_u32(&g_fb, "count", 1u);
-    fb_begin(&g_fb, "usart0");
-      fb_prop_u32(&g_fb, "phandle", 1u);
-      fb_prop_str(&g_fb, "compatible", "test,uart");
-      fb_prop_str(&g_fb, "family", "uart");
-      fb_prop_u32(&g_fb, "init-level", 30u);
-      fb_begin(&g_fb, "hw-config");
-      fb_end(&g_fb);
-      fb_begin(&g_fb, "resources");
-        fb_prop_u32(&g_fb, "count", 1u);
-        fb_begin(&g_fb, "item-0");
-          fb_prop_u32(&g_fb, "provider", 10u);
-          fb_prop_u32(&g_fb, "kind", OS_RESOURCE_CLOCK);
-          fb_begin(&g_fb, "config");
-            fb_prop_u32(&g_fb, "id", 1u);
-          fb_end(&g_fb);
-        fb_end(&g_fb);
-      fb_end(&g_fb);
-    fb_end(&g_fb);
-  fb_end(&g_fb);
-  fb_end(&g_fb);
-  dtb_len = fb_finish(&g_fb, g_fdt_blob, (uint32_t)sizeof(g_fdt_blob));
-  TEST_CHECK(dtb_len > 0u);
-
-  memset(g_devs, 0, sizeof(g_devs));
-  memset(g_res_pool, 0, sizeof(g_res_pool));
-  memset(&bd, 0, sizeof(bd));
-  bd.drivers = drvs;
-  bd.driver_count = 1u;
-  bd.providers = provs;
-  bd.provider_count = 1u;
-  bd.families = fams;
-  bd.family_count = 1u;
-  bd.devices = g_devs;
-  bd.device_capacity = 6u;
-  bd.resource_pool = g_res_pool;
-  bd.resource_capacity = 16u;
-  bd.config_arena = g_cfg_arena;
-  bd.config_arena_bytes = sizeof(g_cfg_arena);
-
-  os_platform_set_console_boot_clock_hold(true);
-  res = os_platform_boot(g_fdt_blob, dtb_len, &bd);
-  TEST_CHECK(res.code == OS_OK);
+  TEST_CHECK(boot_mock_uart_console("test-console-read-eintr", OS_TRANSPORT_POLL,
+                                    OS_UART_RX_RAW, false) == 0);
 
   os_console_early_initialize();
   res = os_console_late_initialize();
@@ -2195,14 +2095,20 @@ static int test_console_read_eintr_s1_bug_19(void)
    * rx_blocking_read under lock.
    */
   g_mock_uart.inject_eintr_on_read = true;
-  th = CreateThread(NULL, 0u, delayed_uart_poll_push_thread,
-                    (LPVOID)"abc\r", 0u, NULL);
-  TEST_CHECK(th != NULL);
+  {
+    delayed_poll_push_arg push_arg;
 
-  memset(rx_out, 0, sizeof(rx_out));
-  n = fops->read(&f, rx_out, sizeof(rx_out));
-  TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
-  CloseHandle(th);
+    push_arg.msg = "abc\r";
+    push_arg.min_poll_calls = g_mock_uart.rx_poll_calls + 2u;
+    th = CreateThread(NULL, 0u, delayed_uart_poll_push_thread,
+                      &push_arg, 0u, NULL);
+    TEST_CHECK(th != NULL);
+
+    memset(rx_out, 0, sizeof(rx_out));
+    n = fops->read(&f, rx_out, sizeof(rx_out));
+    TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+  }
 
   hits = host_fault_inject_mutex_lock_hits();
   host_fault_inject_reset();
@@ -2229,117 +2135,16 @@ static int test_console_read_eintr_s1_bug_19(void)
 
 static int test_console_late_init_eintr_s1_bug_20(void)
 {
-  static const os_driver_entry drvs[] =
-  {
-    { "test,uart", &g_mock_uart_drv, NULL, 0u, NULL, 0u, 0u }
-  };
-  static const os_provider_entry provs[] =
-  {
-    { "g_test_clk_prov", &g_test_clk_prov.base, g_clk_cfg_fields, 1u }
-  };
-  static const os_family_entry fams[] =
-  {
-    {
-      .name = "uart",
-      .family = OS_FAMILY_UART,
-      .family_config_size = 0u,
-      .family_config_align = 1u,
-      .family_fields = NULL,
-      .family_field_count = 0u,
-      .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
-      .dev_pool = (uint8_t *)g_uart_devs,
-      .dev_stride = (uint32_t)sizeof(os_uart_dev),
-      .dev_capacity = 1u,
-      .reset = os_uart_family_reset,
-      .console_ops = &g_os_uart_console_ops
-    }
-  };
-  os_platform_boot_desc bd;
   const struct file_operations *fops;
   struct file f;
   char rx_out[16];
-  uint32_t dtb_len;
   uint32_t hits;
   os_result res;
   ssize_t n;
 
-  host_fault_inject_reset();
-  os_console_host_reset();
-  reset_console_shims();
-  os_platform_reset();
-  os_uart_family_reset();
-  memset(&g_mock_uart, 0, sizeof(g_mock_uart));
-  memset(&g_uart_fcfg, 0, sizeof(g_uart_fcfg));
-  g_clk_active_count = 0;
-
-  g_uart_fcfg.initial_line.baudrate = 115200u;
-  g_uart_fcfg.initial_line.data_bits = 8u;
-  g_uart_fcfg.initial_line.parity = OS_UART_PARITY_NONE;
-  g_uart_fcfg.initial_line.stop_half_bits = 2u;
-  g_uart_fcfg.rx_ring = g_uart_rx_ring;
-  g_uart_fcfg.rx_ring_bytes = (uint32_t)sizeof(g_uart_rx_ring);
-  g_uart_fcfg.rx_mode = OS_UART_RX_RAW;
-  g_uart_fcfg.dma.tx_mode = OS_TRANSPORT_POLL;
-  g_uart_fcfg.dma.rx_mode = OS_TRANSPORT_IRQ;
-
-  fb_begin_root(&g_fb, "test-console-late-init-eintr");
-  fb_begin(&g_fb, "chosen");
-    fb_prop_str(&g_fb, "console", "usart0");
-  fb_end(&g_fb);
-  fb_begin(&g_fb, "aliases");
-  fb_end(&g_fb);
-  fb_begin(&g_fb, "providers");
-    fb_prop_u32(&g_fb, "count", 1u);
-    fb_begin(&g_fb, "g_test_clk_prov");
-      fb_prop_u32(&g_fb, "phandle", 10u);
-      fb_prop_str(&g_fb, "symbol", "g_test_clk_prov");
-      fb_prop_u32(&g_fb, "kind", OS_RESOURCE_CLOCK);
-    fb_end(&g_fb);
-  fb_end(&g_fb);
-  fb_begin(&g_fb, "devices");
-    fb_prop_u32(&g_fb, "count", 1u);
-    fb_begin(&g_fb, "usart0");
-      fb_prop_u32(&g_fb, "phandle", 1u);
-      fb_prop_str(&g_fb, "compatible", "test,uart");
-      fb_prop_str(&g_fb, "family", "uart");
-      fb_prop_u32(&g_fb, "init-level", 30u);
-      fb_begin(&g_fb, "hw-config");
-      fb_end(&g_fb);
-      fb_begin(&g_fb, "resources");
-        fb_prop_u32(&g_fb, "count", 1u);
-        fb_begin(&g_fb, "item-0");
-          fb_prop_u32(&g_fb, "provider", 10u);
-          fb_prop_u32(&g_fb, "kind", OS_RESOURCE_CLOCK);
-          fb_begin(&g_fb, "config");
-            fb_prop_u32(&g_fb, "id", 1u);
-          fb_end(&g_fb);
-        fb_end(&g_fb);
-      fb_end(&g_fb);
-    fb_end(&g_fb);
-  fb_end(&g_fb);
-  fb_end(&g_fb);
-  dtb_len = fb_finish(&g_fb, g_fdt_blob, (uint32_t)sizeof(g_fdt_blob));
-  TEST_CHECK(dtb_len > 0u);
-
-  memset(g_devs, 0, sizeof(g_devs));
-  memset(g_res_pool, 0, sizeof(g_res_pool));
-  memset(&bd, 0, sizeof(bd));
-  bd.drivers = drvs;
-  bd.driver_count = 1u;
-  bd.providers = provs;
-  bd.provider_count = 1u;
-  bd.families = fams;
-  bd.family_count = 1u;
-  bd.devices = g_devs;
-  bd.device_capacity = 6u;
-  bd.resource_pool = g_res_pool;
-  bd.resource_capacity = 16u;
-  bd.config_arena = g_cfg_arena;
-  bd.config_arena_bytes = sizeof(g_cfg_arena);
-
-  os_platform_set_console_boot_clock_hold(true);
-  res = os_platform_boot(g_fdt_blob, dtb_len, &bd);
-  TEST_CHECK(res.code == OS_OK);
+  TEST_CHECK(boot_mock_uart_console("test-console-late-init-eintr",
+                                    OS_TRANSPORT_IRQ, OS_UART_RX_RAW,
+                                    false) == 0);
 
   os_console_early_initialize();
 
@@ -2390,7 +2195,9 @@ typedef struct w6_mock_xport
   _Atomic uint32_t        write_calls;
   _Atomic uint32_t        drain_calls;
   _Atomic uint32_t        read_calls;
+  _Atomic uint32_t        blocking_read_entered;
   _Atomic uint32_t        close_calls;
+  _Atomic uint32_t        open_calls;
   _Atomic uint32_t        listener_set_calls;
   _Atomic bool            return_zero_handle;
   _Atomic bool            no_listener_support;
@@ -2399,7 +2206,9 @@ typedef struct w6_mock_xport
   _Atomic bool            bad_oflag_line;
   os_console_rx_listener *listener;
 
-  /* Optional synchronization hooks for write / drain serialization */
+  /* Optional synchronization hooks for open / write / drain serialization */
+  HANDLE                  open_entered_ev;
+  HANDLE                  open_release_ev;
   HANDLE                  write_entered_ev;
   HANDLE                  write_release_ev;
   HANDLE                  drain_entered_ev;
@@ -2429,7 +2238,6 @@ typedef struct w6_mock_xport
   uint32_t                rx_head;
   uint32_t                rx_tail;
   uint32_t                rx_count;
-  uint32_t                rx_max_chunk;
   HANDLE                  rx_avail_ev;
   bool                    inject_ecanceled_on_block_read;
 } w6_mock_xport;
@@ -2461,6 +2269,16 @@ static void w6_clear_captures(void)
   spin_unlock_irqrestore(&g_w6.lock, flags);
 }
 
+static void w6_set_on_write_cb(void (*cb)(const uint8_t *buf, uint32_t len,
+                                          void *ctx),
+                               void *ctx)
+{
+  irqstate_t flags = spin_lock_irqsave(&g_w6.lock);
+  g_w6.on_write_cb = cb;
+  g_w6.on_write_ctx = ctx;
+  spin_unlock_irqrestore(&g_w6.lock, flags);
+}
+
 static void w6_rx_push(const uint8_t *data, uint32_t len, bool notify)
 {
   os_console_rx_listener *cb = NULL;
@@ -2489,23 +2307,81 @@ static void w6_rx_push(const uint8_t *data, uint32_t len, bool notify)
     }
 }
 
-static os_result w6_open(const os_device_desc *dev,
+static os_result w6_open(os_console_transport_ctx *ctx,
+                         const os_device_desc *dev,
                          uint32_t *out_handle,
                          os_console_transport_caps *out_caps)
 {
+  HANDLE entered_ev;
+  HANDLE release_ev;
+  irqstate_t flags;
   (void)dev;
+
+  atomic_fetch_add(&g_w6.open_calls, 1u);
+
+  /* transport_ctx MUST arrive zeroed on every open_device() (no stale bytes) */
+  if (ctx != NULL)
+    {
+      size_t i;
+      for (i = 0u; i < sizeof(ctx->priv_storage) / sizeof(ctx->priv_storage[0]);
+           i++)
+        {
+          if (ctx->priv_storage[i] != 0u)
+            {
+              return os_plat_res(OS_IO_ERROR);
+            }
+        }
+    }
+
+  flags = spin_lock_irqsave(&g_w6.lock);
+  entered_ev = g_w6.open_entered_ev;
+  release_ev = g_w6.open_release_ev;
+  g_w6.open_entered_ev = NULL;
+  g_w6.open_release_ev = NULL;
+  spin_unlock_irqrestore(&g_w6.lock, flags);
+
+  if (entered_ev != NULL)
+    {
+      if (ctx != NULL)
+        {
+          ctx->priv_storage[0] = UINT64_C(0xC0DEC0DE12345678);
+        }
+      SetEvent(entered_ev);
+    }
+  if (release_ev != NULL)
+    {
+      (void)WaitForSingleObject(release_ev, 3000u);
+      if (ctx != NULL && ctx->priv_storage[0] != UINT64_C(0xC0DEC0DE12345678))
+        {
+          return os_plat_res(OS_IO_ERROR);
+        }
+    }
+
   if (out_caps != NULL)
     {
       out_caps->baudrate = 115200u;
       out_caps->rx_enabled = true;
     }
-  *out_handle = atomic_load(&g_w6.return_zero_handle) ? 0u :
-                                                        UINT32_C(0x00020001);
+  if (atomic_load(&g_w6.return_zero_handle))
+    {
+      if (ctx != NULL)
+        {
+          memset(ctx->priv_storage, 0xA5, sizeof(ctx->priv_storage));
+        }
+      *out_handle = 0u;
+    }
+  else
+    {
+      *out_handle = UINT32_C(0x00020001);
+    }
   return OS_RESULT_OK;
 }
 
-static os_result w6_close(uint32_t handle, os_deadline deadline)
+static os_result w6_close(os_console_transport_ctx *ctx,
+                          uint32_t handle,
+                          os_deadline deadline)
 {
+  (void)ctx;
   (void)deadline;
   if (handle == 0u)
     {
@@ -2515,7 +2391,8 @@ static os_result w6_close(uint32_t handle, os_deadline deadline)
   return OS_RESULT_OK;
 }
 
-static os_result w6_write(uint32_t handle,
+static os_result w6_write(os_console_transport_ctx *ctx,
+                          uint32_t handle,
                           const uint8_t *buf,
                           uint32_t len,
                           os_deadline deadline,
@@ -2530,6 +2407,7 @@ static os_result w6_write(uint32_t handle,
   HANDLE release_ev;
   irqstate_t flags;
 
+  (void)ctx;
   (void)deadline;
   if (handle != UINT32_C(0x00020001))
     {
@@ -2612,7 +2490,8 @@ static os_result w6_write(uint32_t handle,
   return code == OS_OK ? OS_RESULT_OK : os_plat_res(code);
 }
 
-static os_result w6_read(uint32_t handle,
+static os_result w6_read(os_console_transport_ctx *ctx,
+                         uint32_t handle,
                          uint8_t *buf,
                          uint32_t len,
                          os_deadline deadline,
@@ -2620,6 +2499,7 @@ static os_result w6_read(uint32_t handle,
 {
   uint32_t n = 0u;
   bool blocking = (deadline.monotonic_ns != 0u);
+  (void)ctx;
 
   if (out_read != NULL)
     {
@@ -2631,16 +2511,15 @@ static os_result w6_read(uint32_t handle,
     }
 
   atomic_fetch_add(&g_w6.read_calls, 1u);
+  if (blocking)
+    {
+      atomic_fetch_add(&g_w6.blocking_read_entered, 1u);
+    }
   for (; ; )
     {
       bool do_inject = false;
       irqstate_t flags = spin_lock_irqsave(&g_w6.lock);
-      uint32_t limit = len;
-      if (g_w6.rx_max_chunk > 0u && limit > g_w6.rx_max_chunk)
-        {
-          limit = g_w6.rx_max_chunk;
-        }
-      while (n < limit && g_w6.rx_count > 0u)
+      while (n < len && g_w6.rx_count > 0u)
         {
           buf[n++] = g_w6.rx_fifo[g_w6.rx_tail];
           g_w6.rx_tail = (g_w6.rx_tail + 1u) % (uint32_t)sizeof(g_w6.rx_fifo);
@@ -2683,12 +2562,29 @@ static os_result w6_read(uint32_t handle,
     }
 }
 
-static os_result w6_drain(uint32_t handle, os_deadline deadline)
+static bool w6_wait_blocking_read_entered(uint32_t timeout_ms)
+{
+  uint32_t waited;
+  for (waited = 0u; waited < timeout_ms; waited++)
+    {
+      if (atomic_load(&g_w6.blocking_read_entered) > 0u)
+        {
+          return true;
+        }
+      Sleep(1);
+    }
+  return atomic_load(&g_w6.blocking_read_entered) > 0u;
+}
+
+static os_result w6_drain(os_console_transport_ctx *ctx,
+                          uint32_t handle,
+                          os_deadline deadline)
 {
   HANDLE entered_ev;
   HANDLE release_ev;
   irqstate_t flags;
 
+  (void)ctx;
   (void)deadline;
   if (handle != UINT32_C(0x00020001))
     {
@@ -2696,8 +2592,8 @@ static os_result w6_drain(uint32_t handle, os_deadline deadline)
     }
 
   atomic_fetch_add(&g_w6.drain_calls, 1u);
-  if (atomic_load(&g_w6.in_write) > 0u ||
-      atomic_fetch_add(&g_w6.in_drain, 1u) > 0u)
+  if (atomic_fetch_add(&g_w6.in_drain, 1u) > 0u ||
+      atomic_load(&g_w6.in_write) > 0u)
     {
       atomic_fetch_add(&g_w6.overlap_count, 1u);
     }
@@ -2722,10 +2618,12 @@ static os_result w6_drain(uint32_t handle, os_deadline deadline)
   return OS_RESULT_OK;
 }
 
-static os_result w6_set_rx_listener(uint32_t handle,
+static os_result w6_set_rx_listener(os_console_transport_ctx *ctx,
+                                    uint32_t handle,
                                     os_console_rx_listener *listener)
 {
   irqstate_t flags;
+  (void)ctx;
 
   if (handle != UINT32_C(0x00020001))
     {
@@ -2780,6 +2678,7 @@ static int w6_boot_console(bool hold_clk, bool do_late_init)
       .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
       .dev_pool = (uint8_t *)s_w6_inst,
       .dev_stride = (uint32_t)sizeof(uint32_t),
+      .dev_align = (uint32_t)_Alignof(uint32_t),
       .dev_capacity = 1u,
       .console_ops = &g_w6_ops
     }
@@ -2980,13 +2879,19 @@ static int test_console_oflag_atomic_and_tcsetsw_tx_lock(void)
   th_tog = CreateThread(NULL, 0u, w6_tcsets_toggler_thread, &rctx, 0u, NULL);
   TEST_CHECK(th_tog != NULL);
 
-  for (i = 0u; i < 400u || (atomic_load(&rctx.iters) < 50u && i < 20000u); i++)
+  for (i = 0u; i < 2000u && atomic_load(&rctx.iters) == 0u; i++)
+    {
+      Sleep(1);
+    }
+  TEST_CHECK(atomic_load(&rctx.iters) > 0u);
+
+  for (i = 0u; i < 400u || (atomic_load(&rctx.iters) < 50u && i < 2000u); i++)
     {
       ssize_t n = fops->write(&f, "line\n", 5u);
       TEST_CHECK(n == 5);
       if (i >= 400u)
         {
-          Sleep(0);
+          Sleep(1);
         }
     }
 
@@ -3148,7 +3053,6 @@ static DWORD WINAPI w6_read_thread(LPVOID param)
 
 typedef struct w6_echo_fault_ctx
 {
-  const struct file_operations *fops;
   int                           err_code;
   bool                          fill_peer_rx;
   bool                          only_on_bs;
@@ -3181,6 +3085,7 @@ typedef struct w6_peer_fill_arg
   const struct file_operations *fops;
   HANDLE                        go_ev;
   HANDLE                        done_ev;
+  size_t                        read_len;
   char                          buf[64];
   ssize_t                       ret;
   int                           avail_after;
@@ -3205,7 +3110,7 @@ static DWORD WINAPI w6_peer_fill_thread(LPVOID param)
   tc.c_lflag &= ~(tcflag_t)(ECHO | ICANON);
   (void)p->fops->ioctl(&f, TCSETS, (unsigned long)(uintptr_t)&tc);
 
-  p->ret = p->fops->read(&f, p->buf, 63u);
+  p->ret = p->fops->read(&f, p->buf, p->read_len);
   p->avail_after = -1;
   (void)p->fops->ioctl(&f, FIONREAD, (unsigned long)(uintptr_t)&p->avail_after);
 
@@ -3254,12 +3159,14 @@ static int test_console_dual_reader_echo_unlock_no_drop_and_wake(void)
     {
       line64[i] = (uint8_t)('A' + (i % 26u));
     }
+  line64[2] = '\b';
   line64[63] = '\n';
 
   for (i = 0u; i < 127u; i++)
     {
       stream128[i] = (uint8_t)('!' + (i % 90u));
     }
+  stream128[2] = '\b';
   stream128[127] = '\n';
 
   /* Sub-test A: Sleeping peer B must wake via rx_sem when A hits -EINTR on
@@ -3267,6 +3174,12 @@ static int test_console_dual_reader_echo_unlock_no_drop_and_wake(void)
    */
   TEST_CHECK(w6_boot_console(false, true) == 0);
   fops = os_console_host_fops();
+
+  memset(&ec, 0, sizeof(ec));
+  ec.err_code = -EINTR;
+  ec.only_on_bs = true;
+  w6_set_on_write_cb(w6_on_echo_write, &ec);
+
   memset(&rB, 0, sizeof(rB));
   rB.fops = fops;
   rB.cap = sizeof(rB.buf);
@@ -3284,12 +3197,6 @@ static int test_console_dual_reader_echo_unlock_no_drop_and_wake(void)
   /* Push 64-byte line WITHOUT firing on_rx_ready so rx_sem count stays 0 */
   w6_rx_push(line64, 64u, false);
 
-  memset(&ec, 0, sizeof(ec));
-  ec.fops = fops;
-  ec.err_code = -EINTR;
-  g_w6.on_write_cb = w6_on_echo_write;
-  g_w6.on_write_ctx = &ec;
-
   memset(&rA, 0, sizeof(rA));
   rA.fops = fops;
   rA.cap = 64u;
@@ -3300,13 +3207,13 @@ static int test_console_dual_reader_echo_unlock_no_drop_and_wake(void)
   TEST_CHECK(WaitForSingleObject(thB, 2000u) == WAIT_OBJECT_0);
   CloseHandle(thA);
   CloseHandle(thB);
-  g_w6.on_write_cb = NULL;
+  w6_set_on_write_cb(NULL, NULL);
 
   TEST_CHECK(rA.worker_hits > 0u);
   TEST_CHECK(rA.ret == 1);
   TEST_CHECK((uint8_t)rA.buf[0] == line64[0]);
-  TEST_CHECK(rB.ret == 63);
-  TEST_CHECK(memcmp(rB.buf, line64 + 1u, 63u) == 0);
+  TEST_CHECK(rB.ret == 61);
+  TEST_CHECK(memcmp(rB.buf, line64 + 3u, 61u) == 0);
 
   /* Sub-test B: Blocking ops->read() (no listener) + peer refills rx_buf to
    * 64/64 FULL during A's echo unlock + worker TLS -ECANCELED -> ZERO drops.
@@ -3319,19 +3226,19 @@ static int test_console_dual_reader_echo_unlock_no_drop_and_wake(void)
   fops = os_console_host_fops();
 
   memset(&ec, 0, sizeof(ec));
-  ec.fops = fops;
   ec.err_code = -ECANCELED;
   ec.fill_peer_rx = true;
+  ec.only_on_bs = true;
   ec.peer_go_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
   ec.peer_done_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
   TEST_CHECK(ec.peer_go_ev != NULL && ec.peer_done_ev != NULL);
-  g_w6.on_write_cb = w6_on_echo_write;
-  g_w6.on_write_ctx = &ec;
+  w6_set_on_write_cb(w6_on_echo_write, &ec);
 
   memset(&pf, 0, sizeof(pf));
   pf.fops = fops;
   pf.go_ev = ec.peer_go_ev;
   pf.done_ev = ec.peer_done_ev;
+  pf.read_len = 61u;
   thP = CreateThread(NULL, 0u, w6_peer_fill_thread, &pf, 0u, NULL);
   TEST_CHECK(thP != NULL);
 
@@ -3341,20 +3248,20 @@ static int test_console_dual_reader_echo_unlock_no_drop_and_wake(void)
   thA = CreateThread(NULL, 0u, w6_read_thread, &rA, 0u, NULL);
   TEST_CHECK(thA != NULL);
 
-  Sleep(15); /* Let A enter blocking ops->read() */
+  TEST_CHECK(w6_wait_blocking_read_entered(2000u));
   w6_rx_push(stream128, 128u, false);
 
   TEST_CHECK(WaitForSingleObject(thP, 3000u) == WAIT_OBJECT_0);
   TEST_CHECK(WaitForSingleObject(thA, 3000u) == WAIT_OBJECT_0);
   CloseHandle(thP);
   CloseHandle(thA);
-  g_w6.on_write_cb = NULL;
+  w6_set_on_write_cb(NULL, NULL);
 
   TEST_CHECK(rA.worker_hits > 0u);
   TEST_CHECK(rA.ret == 1);
   TEST_CHECK((uint8_t)rA.buf[0] == stream128[0]);
-  TEST_CHECK(pf.ret == 63);
-  TEST_CHECK(memcmp(pf.buf, stream128 + 1u, 63u) == 0);
+  TEST_CHECK(pf.ret == 61);
+  TEST_CHECK(memcmp(pf.buf, stream128 + 3u, 61u) == 0);
   TEST_CHECK(pf.avail_after == 64);
 
   memset(&f, 0, sizeof(f));
@@ -3372,11 +3279,9 @@ static int test_console_dual_reader_echo_unlock_no_drop_and_wake(void)
   TEST_CHECK(w6_boot_console(false, true) == 0);
   fops = os_console_host_fops();
   memset(&ec, 0, sizeof(ec));
-  ec.fops = fops;
   ec.err_code = -EINTR;
   ec.only_on_bs = true;
-  g_w6.on_write_cb = w6_on_echo_write;
-  g_w6.on_write_ctx = &ec;
+  w6_set_on_write_cb(w6_on_echo_write, &ec);
   w6_rx_push((const uint8_t *)"a\bXYZ\n", 6u, false);
 
   memset(&rA, 0, sizeof(rA));
@@ -3386,7 +3291,7 @@ static int test_console_dual_reader_echo_unlock_no_drop_and_wake(void)
   TEST_CHECK(thA != NULL);
   TEST_CHECK(WaitForSingleObject(thA, 2000u) == WAIT_OBJECT_0);
   CloseHandle(thA);
-  g_w6.on_write_cb = NULL;
+  w6_set_on_write_cb(NULL, NULL);
 
   TEST_CHECK(rA.worker_hits > 0u);
   TEST_CHECK(rA.ret == -EINTR);
@@ -3425,7 +3330,7 @@ static int test_console_dual_reader_echo_unlock_no_drop_and_wake(void)
   rA.cap = 32u;
   thA = CreateThread(NULL, 0u, w6_read_thread, &rA, 0u, NULL);
   TEST_CHECK(thA != NULL);
-  Sleep(15);
+  TEST_CHECK(w6_wait_blocking_read_entered(2000u));
   w6_rx_push((const uint8_t *)"force\r", 6u, false);
   TEST_CHECK(WaitForSingleObject(thA, 3000u) == WAIT_OBJECT_0);
   CloseHandle(thA);
@@ -3641,6 +3546,82 @@ static int test_console_late_init_rejects_zero_handle(void)
   return 0;
 }
 
+typedef struct w6_concurrent_late_init_arg
+{
+  os_result res;
+} w6_concurrent_late_init_arg;
+
+static DWORD WINAPI w6_concurrent_late_init_thread(LPVOID param)
+{
+  w6_concurrent_late_init_arg *a = (w6_concurrent_late_init_arg *)param;
+  a->res = os_console_late_initialize();
+  return 0u;
+}
+
+/* [D1-D P2 #1] Concurrent os_console_late_initialize() serialization */
+
+static int test_console_concurrent_late_init_serialized(void)
+{
+  w6_concurrent_late_init_arg winner;
+  HANDLE entered_ev;
+  HANDLE release_ev;
+  HANDLE th;
+  os_result loser_res;
+  os_result idemp_res;
+
+  TEST_CHECK(w6_boot_console(true, false) == 0);
+  TEST_CHECK(g_clk_active_count == 1);
+  TEST_CHECK(g_clk_dis_calls == 0u);
+
+  entered_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+  release_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+  TEST_CHECK(entered_ev != NULL && release_ev != NULL);
+
+  g_w6.open_entered_ev = entered_ev;
+  g_w6.open_release_ev = release_ev;
+
+  memset(&winner, 0, sizeof(winner));
+  th = CreateThread(NULL, 0u, w6_concurrent_late_init_thread, &winner, 0u,
+                    NULL);
+  TEST_CHECK(th != NULL);
+  TEST_CHECK(WaitForSingleObject(entered_ev, 2000u) == WAIT_OBJECT_0);
+
+  /* Winning caller is suspended inside open_device(); boot clock MUST still
+   * be held and a concurrent losing caller MUST get OS_BUSY without touching
+   * transport_ctx or releasing the console boot clock!
+   */
+  TEST_CHECK(atomic_load(&g_w6.open_calls) == 1u);
+  TEST_CHECK(atomic_load(&g_clk_active_count) == 1);
+  TEST_CHECK(atomic_load(&g_clk_dis_calls) == 0u);
+
+  loser_res = os_console_late_initialize();
+  TEST_CHECK(loser_res.code == OS_BUSY);
+  TEST_CHECK(atomic_load(&g_w6.open_calls) == 1u);
+  TEST_CHECK(atomic_load(&g_clk_active_count) == 1);
+  TEST_CHECK(atomic_load(&g_clk_dis_calls) == 0u);
+
+  SetEvent(release_ev);
+  TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(th);
+  CloseHandle(entered_ev);
+  CloseHandle(release_ev);
+
+  TEST_CHECK(winner.res.code == OS_OK);
+  TEST_CHECK(atomic_load(&g_w6.open_calls) == 1u);
+  TEST_CHECK(atomic_load(&g_clk_active_count) == 0);
+  TEST_CHECK(atomic_load(&g_clk_dis_calls) == 1u);
+
+  /* Sequential follow-up call after completed handoff remains idempotent */
+  idemp_res = os_console_late_initialize();
+  TEST_CHECK(idemp_res.code == OS_OK);
+  TEST_CHECK(atomic_load(&g_w6.open_calls) == 1u);
+  TEST_CHECK(atomic_load(&g_clk_active_count) == 0);
+  TEST_CHECK(atomic_load(&g_clk_dis_calls) == 1u);
+
+  os_console_host_reset();
+  return 0;
+}
+
 int main(void)
 {
   if (test_console_over_uart_ops() != 0)
@@ -3691,7 +3672,11 @@ int main(void)
     {
       return 1;
     }
+  if (test_console_concurrent_late_init_serialized() != 0)
+    {
+      return 1;
+    }
 
-  printf("test_console_transport: ALL 12 TESTS PASSED\n");
+  printf("test_console_transport: ALL 13 TESTS PASSED\n");
   return 0;
 }

@@ -58,7 +58,10 @@ typedef struct os_i2c_backend_ops
                         const os_i2c_step_desc *step,
                         uintptr_t safe_dma_addr);
 
-  os_result (*recover_bus)(os_i2c_backend *hw, os_deadline deadline);
+  os_result (*recover_bus)(os_i2c_backend *hw,
+                           os_deadline deadline,
+                           const volatile bool *abort_flag);
+  /* allow_isr = true: may be called without holding the bus FIFO gate. */
   bool (*is_bus_busy)(os_i2c_backend *hw);
   void (*abort)(os_i2c_backend *hw);
   os_result (*shutdown)(os_i2c_backend *hw);
@@ -67,10 +70,11 @@ typedef struct os_i2c_backend_ops
 struct os_i2c_backend
 {
   const os_i2c_backend_ops *ops;
+  os_i2c_bus               *owner; /* Bound by os_i2c_register_device() */
 };
 
-os_i2c_bus *os_i2c_backend_register(const os_device_desc *dev,
-                                    os_i2c_backend *hw);
+os_result os_i2c_register_device(const os_device_desc *dev,
+                                 os_i2c_backend *hw);
 void os_i2c_backend_step_done(os_i2c_bus *bus, os_result status);
 void os_i2c_family_reset(void);
 

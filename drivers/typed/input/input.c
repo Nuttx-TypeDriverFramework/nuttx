@@ -1,9 +1,7 @@
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
-#include <drivers/typed/core/internal.h>
+#include <drivers/typed/platform/platform_internal.h>
 
 #include <nuttx/typed/backend/input.h>
 #include <nuttx/typed/backend/input_storage.h>
@@ -29,7 +27,6 @@
 
 #define INPUT_MAX_RAW_EXTENT    32768u
 #define INPUT_MAX_SLOT_ID       16u
-#define INPUT_LOCK_INITED_MAGIC UINT32_C(0x494E504C) /* "INPL" */
 
 /* Lock hierarchy (strictly monotone across all paths):
  *   priv->ctrl_lock (os_typed_pi_lock, thread-only)
@@ -44,14 +41,23 @@ typedef struct input_sync_priv
   os_typed_listener_slot listener_slot;
   os_typed_pi_lock       ctrl_lock;
   os_typed_wait_queue    rx_waiters;
-  uint32_t               lock_inited;
 } input_sync_priv;
+
+typedef struct input_reg_ctx
+{
+  os_typed_cb_ctx                 base;
+  os_input_backend               *backend;
+  const os_input_family_config_t *fcfg;
+  uint32_t                        ring_cap;
+  uint32_t                        caps;
+  uint32_t                        kinds;
+} input_reg_ctx;
 
 typedef struct input_listener_ctx
 {
-  os_typed_listener_update_ctx base;
-  os_input_listener           *listener;
-  uint32_t                     event_mask;
+  os_typed_cb_ctx    base;
+  os_input_listener *listener;
+  uint32_t           event_mask;
 } input_listener_ctx;
 
 typedef struct input_read_wait_ctx
@@ -90,6 +96,11 @@ static inline input_sync_priv *dev_priv(os_input_dev *d)
   return (input_sync_priv *)(uintptr_t)d->sync_storage;
 }
 
+static inline const input_sync_priv *dev_priv_const(const os_input_dev *d)
+{
+  return (const input_sync_priv *)(uintptr_t)d->sync_storage;
+}
+
 static inline os_input_dev *dev_from_sync(os_typed_dev_sync *sync)
 {
   input_sync_priv *priv = OS_CONTAINER_OF(sync, input_sync_priv, sync);
@@ -97,20 +108,24 @@ static inline os_input_dev *dev_from_sync(os_typed_dev_sync *sync)
       (uintptr_t)priv - offsetof(struct os_input_dev, sync_storage));
 }
 
+static inline const os_input_dev *dev_from_sync_const(
+  const os_typed_dev_sync *sync)
+{
+  const input_sync_priv *priv =
+    OS_CONTAINER_OF(sync, const input_sync_priv, sync);
+  return (const os_input_dev *)(uintptr_t)(
+      (uintptr_t)priv - offsetof(struct os_input_dev, sync_storage));
+}
+
 static inline bool input_is_initialized_acq(const os_input_dev *d)
 {
-  return d != NULL && __atomic_load_n(&d->initialized, __ATOMIC_ACQUIRE);
+  return d != NULL &&
+         os_typed_dev_is_ready_acq(&dev_priv_const(d)->sync.slot_state);
 }
 
-static inline void input_set_initialized_rel(os_input_dev *d, bool val)
+static inline bool input_is_live_locked(const input_sync_priv *priv)
 {
-  __atomic_store_n(&d->initialized, val, __ATOMIC_RELEASE);
-}
-
-static inline bool input_is_live_locked(const os_input_dev *d,
-                                        const input_sync_priv *priv)
-{
-  return __atomic_load_n(&d->initialized, __ATOMIC_RELAXED) &&
+  return os_typed_dev_is_ready_acq(&priv->sync.slot_state) &&
          priv->sync.session.slot != 0u &&
          !os_typed_session_is_resetting_locked(&priv->sync.session);
 }
@@ -147,19 +162,16 @@ static os_typed_listener_slot *input_get_listener_slot(
   return &dev_priv(dev_from_sync(sync))->listener_slot;
 }
 
-static os_typed_listener_slot *input_detach_listener_locked(
-  os_typed_dev_sync *sync)
+static void input_detach_listener_locked(os_typed_dev_sync *sync)
 {
   os_input_dev *d = dev_from_sync(sync);
 
   d->listener = NULL;
   d->listener_mask = OS_INPUT_EV_NONE;
-  return &dev_priv(d)->listener_slot;
 }
 
-static void input_install_listener_locked(
-  os_typed_dev_sync *sync,
-  os_typed_listener_update_ctx *ctx)
+static void input_install_listener_locked(os_typed_dev_sync *sync,
+                                          os_typed_cb_ctx *ctx)
 {
   input_listener_ctx *ictx = OS_CONTAINER_OF(ctx, input_listener_ctx, base);
   os_input_dev *d = dev_from_sync(sync);
@@ -170,10 +182,11 @@ static void input_install_listener_locked(
 
 static const os_typed_listener_update_ops g_input_listener_ops =
 {
-  .get_slot       = input_get_listener_slot,
-  .check_locked   = NULL,
-  .detach_locked  = input_detach_listener_locked,
-  .install_locked = input_install_listener_locked
+  .get_slot             = input_get_listener_slot,
+  .check_locked         = NULL,
+  .detach_locked        = input_detach_listener_locked,
+  .install_locked       = input_install_listener_locked,
+  .post_change_unlocked = NULL
 };
 
 /* =========================================================================
@@ -301,8 +314,10 @@ static void transform_touch_point(uint16_t raw_w,
 
 static inline void ring_push_locked(os_input_dev *d, const os_input_event *ev)
 {
+  uint32_t next = d->ring_tail + 1u;
+
   d->ring[d->ring_tail] = *ev;
-  d->ring_tail = (d->ring_tail + 1u) % d->ring_cap;
+  d->ring_tail = (next >= d->ring_cap) ? 0u : next;
   d->ring_count++;
 }
 
@@ -318,9 +333,10 @@ static void ring_drop_for_space_locked(os_input_dev *d,
       bool frame_end = false;
       while (d->ring_count > 0u && !frame_end)
         {
+          uint32_t next = d->ring_head + 1u;
           frame_end = (d->ring[d->ring_head].flags &
                        (uint8_t)OS_INPUT_EV_FLAG_FRAME_END) != 0u;
-          d->ring_head = (d->ring_head + 1u) % d->ring_cap;
+          d->ring_head = (next >= d->ring_cap) ? 0u : next;
           d->ring_count--;
           d->overflow_count = os_typed_sat_add_u32(d->overflow_count, 1u);
           d->overflow_latched = true;
@@ -337,19 +353,22 @@ static void ring_drop_for_space_locked(os_input_dev *d,
 static void capture_listener_locked(os_input_dev *d,
                                     uint32_t notify_events,
                                     os_input_listener **out_cb,
+                                    void (**out_fn)(os_input_listener *self,
+                                                    uint32_t events),
                                     uint32_t *out_hits)
 {
   input_sync_priv *priv = dev_priv(d);
   uint32_t hits;
 
   *out_cb = NULL;
+  *out_fn = NULL;
   *out_hits = 0u;
 
   hits = notify_events & d->listener_mask;
   if (hits == 0u ||
       d->listener == NULL ||
       d->listener->on_event == NULL ||
-      !os_typed_session_is_active_locked(&priv->sync.session))
+      !os_typed_session_accepts_user_io_locked(&priv->sync.session))
     {
       return;
     }
@@ -360,22 +379,24 @@ static void capture_listener_locked(os_input_dev *d,
       return;
     }
 
-  *out_cb = d->listener;
+  OS_TYPED_LISTENER_SNAPSHOT(*out_cb, *out_fn, d->listener, on_event);
   *out_hits = hits;
 }
 
 static void finish_notify_unlocked(os_input_dev *d,
                                    os_typed_waiter *rx_wake,
                                    os_input_listener *cb,
+                                   void (*fn)(os_input_listener *self,
+                                              uint32_t events),
                                    uint32_t hits)
 {
   input_sync_priv *priv = dev_priv(d);
 
   os_typed_wq_post(rx_wake);
 
-  if (cb != NULL)
+  if (cb != NULL && fn != NULL)
     {
-      cb->on_event(cb, hits);
+      fn(cb, hits);
       os_typed_session_leave_listener(&priv->sync.session,
                                       &priv->listener_slot);
     }
@@ -455,30 +476,27 @@ static os_typed_waiter *input_reset_pass1_locked(os_typed_dev_sync *sync)
 
 static void input_reset_pass1_drain(os_typed_dev_sync *sync)
 {
-  os_input_dev *d = dev_from_sync(sync);
-  input_sync_priv *priv = dev_priv(d);
-  irqstate_t flags;
+  input_sync_priv *priv = OS_CONTAINER_OF(sync, input_sync_priv, sync);
 
-  if (!input_is_initialized_acq(d))
+  if (!os_typed_dev_is_ready_acq(&sync->slot_state))
     {
       return;
     }
 
-  flags = spin_lock_irqsave(&sync->session.lock);
-  os_typed_listener_slot_drain_locked(&priv->listener_slot,
-                                      &sync->session.lock,
-                                      &flags);
-  spin_unlock_irqrestore(&sync->session.lock, flags);
+  os_typed_reg_reset_pass1_drain(sync, &priv->listener_slot);
 }
 
 static void input_reset_pass2(os_typed_dev_sync *sync)
 {
   os_input_dev *d = dev_from_sync(sync);
-  input_sync_priv *priv = dev_priv(d);
+  input_sync_priv *priv = OS_CONTAINER_OF(sync, input_sync_priv, sync);
+  os_input_backend *hw;
   bool was_open;
+  bool was_quarantined;
+  bool stop_ok = true;
   irqstate_t flags;
 
-  if (!input_is_initialized_acq(d))
+  if (!os_typed_dev_is_ready_acq(&sync->slot_state))
     {
       return;
     }
@@ -490,40 +508,37 @@ static void input_reset_pass2(os_typed_dev_sync *sync)
   os_typed_pi_lock_acquire_force(&priv->ctrl_lock);
 
   flags = spin_lock_irqsave(&sync->session.lock);
-  was_open = os_typed_session_has_handle_locked(&sync->session);
+  was_open = os_typed_session_state_locked(&sync->session) !=
+             OS_TYPED_SESS_CLOSED;
+  was_quarantined = os_typed_sync_is_quarantined(sync);
+  hw = d->hw;
   d->listener = NULL;
   d->listener_mask = OS_INPUT_EV_NONE;
   d->reader_busy = false;
   input_reset_buffers_locked(d);
   spin_unlock_irqrestore(&sync->session.lock, flags);
 
-  if (was_open && d->hw != NULL && d->hw->ops != NULL &&
-      d->hw->ops->stop != NULL)
+  if ((was_open || was_quarantined) && hw != NULL && hw->ops != NULL &&
+      hw->ops->stop != NULL)
     {
-      (void)d->hw->ops->stop(d->hw);
+      if (input_norm_res(hw->ops->stop(hw)).code != OS_OK)
+        {
+          stop_ok = false;
+        }
     }
 
-  if (d->hw != NULL)
+  os_typed_sync_set_quarantined(sync, !stop_ok);
+  if (hw != NULL && stop_ok)
     {
-      __atomic_store_n(&d->hw->owner, NULL, __ATOMIC_RELEASE);
+      __atomic_store_n(&hw->owner, NULL, __ATOMIC_RELEASE);
     }
 
   os_typed_pi_lock_release(&priv->ctrl_lock);
-  os_typed_session_finish_close(&sync->session);
-
-  flags = spin_lock_irqsave(&sync->session.lock);
-  os_typed_listener_slot_wait_destroy_ready_locked(&priv->listener_slot,
-                                                   &sync->session.lock,
-                                                   &flags);
-  input_set_initialized_rel(d, false);
-  spin_unlock_irqrestore(&sync->session.lock, flags);
-
   os_typed_pi_lock_destroy(&priv->ctrl_lock);
-  os_typed_listener_slot_destroy(&priv->listener_slot);
+  os_typed_reg_reset_pass2_destroy_listener(sync, &priv->listener_slot);
   os_typed_session_destroy(&sync->session);
-
-  /* Preserve atomic initialized flag and sync_storage spinlock/magic intact. */
-  memset(d, 0, offsetof(struct os_input_dev, initialized));
+  /* Preserve sync_storage (including hw_quarantined and spinlock). */
+  memset(d, 0, offsetof(struct os_input_dev, sync_storage));
 }
 
 void os_input_family_reset(void)
@@ -531,8 +546,108 @@ void os_input_family_reset(void)
   os_typed_reg_reset_two_pass(&g_input_reg,
                               input_reset_pass1_locked,
                               input_reset_pass1_drain,
-                              input_reset_pass2);
+                              input_reset_pass2,
+                              NULL);
 }
+
+static os_result input_reg_init_inplace(os_typed_dev_sync *sync,
+                                        os_typed_cb_ctx *base)
+{
+  input_sync_priv *priv = OS_CONTAINER_OF(sync, input_sync_priv, sync);
+  os_result res;
+  (void)base;
+
+  res = os_typed_listener_slot_init(&priv->listener_slot);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  res = os_typed_pi_lock_init(&priv->ctrl_lock);
+  if (res.code != OS_OK)
+    {
+      os_typed_listener_slot_destroy(&priv->listener_slot);
+      return res;
+    }
+
+  os_typed_wq_init(&priv->rx_waiters);
+  return OS_RESULT_OK;
+}
+
+static void input_reg_destroy_inplace(os_typed_dev_sync *sync,
+                                      os_typed_cb_ctx *base)
+{
+  input_sync_priv *priv = OS_CONTAINER_OF(sync, input_sync_priv, sync);
+  (void)base;
+
+  os_typed_pi_lock_destroy(&priv->ctrl_lock);
+  os_typed_listener_slot_destroy(&priv->listener_slot);
+}
+
+static bool input_reg_is_busy_locked(const os_typed_dev_sync *sync,
+                                     const os_typed_cb_ctx *base)
+{
+  const input_sync_priv *priv =
+    OS_CONTAINER_OF(sync, const input_sync_priv, sync);
+  const os_input_dev *d = dev_from_sync_const(sync);
+  (void)base;
+
+  return os_typed_listener_slot_is_busy_locked(&priv->listener_slot) ||
+         d->reader_busy ||
+         !os_typed_wq_empty_locked(&priv->rx_waiters);
+}
+
+static os_result input_reg_apply_locked(os_typed_dev_sync *sync,
+                                        os_typed_cb_ctx *base,
+                                        bool is_rereg)
+{
+  os_input_dev *d = dev_from_sync(sync);
+  input_reg_ctx *ctx = OS_CONTAINER_OF(base, input_reg_ctx, base);
+  os_input_dev *cur_owner;
+
+  cur_owner = __atomic_load_n(&ctx->backend->owner, __ATOMIC_ACQUIRE);
+
+  if (cur_owner != NULL && cur_owner != d)
+    {
+      return input_res(OS_BUSY);
+    }
+
+  if (is_rereg && d->hw != NULL && d->hw != ctx->backend)
+    {
+      __atomic_store_n(&d->hw->owner, NULL, __ATOMIC_RELEASE);
+    }
+
+  memset(d, 0, offsetof(struct os_input_dev, sync_storage));
+  d->hw = ctx->backend;
+  d->config = *ctx->fcfg;
+  d->ring = (os_input_event *)(uintptr_t)ctx->fcfg->event_ring;
+  d->ring_cap = ctx->ring_cap;
+  d->active_transform_flags = ctx->fcfg->transform_flags;
+  d->power_state = (uint8_t)OS_INPUT_POWER_OFF;
+
+  d->info.caps = ctx->caps;
+  d->info.kinds = ctx->kinds;
+  d->info.event_queue_capacity = ctx->ring_cap;
+  d->info.firmware_version = ctx->backend->info.firmware_version;
+  d->info.raw_width = ctx->fcfg->raw_width;
+  d->info.raw_height = ctx->fcfg->raw_height;
+  d->info.vendor_id = ctx->backend->info.vendor_id;
+  d->info.product_id = ctx->backend->info.product_id;
+  d->info.max_contacts = ctx->fcfg->max_contacts;
+  d->info.default_transform_flags = ctx->fcfg->transform_flags;
+  d->info.reserved = 0u;
+
+  __atomic_store_n(&ctx->backend->owner, d, __ATOMIC_RELEASE);
+  return OS_RESULT_OK;
+}
+
+static const os_typed_reg_ops g_input_reg_ops =
+{
+  .init_inplace    = input_reg_init_inplace,
+  .destroy_inplace = input_reg_destroy_inplace,
+  .is_busy_locked  = input_reg_is_busy_locked,
+  .apply_locked    = input_reg_apply_locked
+};
 
 os_result os_input_register_device(const os_device_desc *dev,
                                    os_input_backend *backend)
@@ -540,31 +655,22 @@ os_result os_input_register_device(const os_device_desc *dev,
   const os_input_family_config_t *fcfg;
   const os_input_backend_ops *ops;
   os_input_dev *d;
-  os_input_dev *cur_owner;
   input_sync_priv *priv;
-  os_typed_pi_lock new_ctrl;
+  input_reg_ctx ctx;
   uint32_t ring_cap;
   uint32_t caps;
   uint32_t kinds;
-  irqstate_t rflags;
-  irqstate_t sflags;
-  os_result rres;
 
   if (os_typed_in_bad_thread_context())
     {
       return input_res(OS_INVALID_CONTEXT);
     }
 
-  if (dev == NULL || dev->runtime == NULL || dev->family_config == NULL ||
-      backend == NULL || backend->ops == NULL)
+  if (dev == NULL || backend == NULL || backend->ops == NULL)
     {
       return input_res(OS_INVALID_ARGUMENT);
     }
-
-  if (dev->family != OS_FAMILY_INPUT)
-    {
-      return input_res(OS_TYPE_MISMATCH);
-    }
+  OS_TRY(os_typed_validate_reg_dev(dev, OS_FAMILY_INPUT, OS_DOMAIN_INPUT));
 
   ops = backend->ops;
   if (ops->start == NULL || ops->stop == NULL)
@@ -594,6 +700,16 @@ os_result os_input_register_device(const os_device_desc *dev,
       return input_res(OS_INVALID_ARGUMENT);
     }
 
+  if ((((kinds & OS_INPUT_KIND_BIT(OS_INPUT_KIND_TOUCH)) != 0u) !=
+       ((caps & (uint32_t)OS_INPUT_CAP_TOUCH) != 0u)) ||
+      (((kinds & OS_INPUT_KIND_BIT(OS_INPUT_KIND_KEY)) != 0u) !=
+       ((caps & (uint32_t)OS_INPUT_CAP_KEY) != 0u)) ||
+      (((kinds & OS_INPUT_KIND_BIT(OS_INPUT_KIND_RELATIVE)) != 0u) !=
+       ((caps & (uint32_t)OS_INPUT_CAP_RELATIVE) != 0u)))
+    {
+      return input_res(OS_INVALID_ARGUMENT);
+    }
+
   if (((caps & (uint32_t)OS_INPUT_CAP_SLEEP) != 0u && ops->set_power == NULL) ||
       ((caps & (uint32_t)OS_INPUT_CAP_HW_RESET) != 0u && ops->hw_reset == NULL))
     {
@@ -619,99 +735,16 @@ os_result os_input_register_device(const os_device_desc *dev,
 
   d = (os_input_dev *)(uintptr_t)dev->runtime;
   priv = dev_priv(d);
+  ctx.base._tag = 0u;
+  ctx.backend = backend;
+  ctx.fcfg = fcfg;
+  ctx.ring_cap = ring_cap;
+  ctx.caps = caps;
+  ctx.kinds = kinds;
 
-  rres = os_typed_pi_lock_init(&new_ctrl);
-  if (rres.code != OS_OK)
-    {
-      return input_res(rres.code);
-    }
-
-  rflags = spin_lock_irqsave(&g_input_reg.lock);
-  if (g_input_reg.resetting)
-    {
-      rres = input_res(OS_BUSY);
-      goto fail_reg;
-    }
-  if (input_is_initialized_acq(d))
-    {
-      rres = input_res(OS_ALREADY_EXISTS);
-      goto fail_reg;
-    }
-  cur_owner = __atomic_load_n(&backend->owner, __ATOMIC_ACQUIRE);
-  if (cur_owner != NULL && cur_owner != d)
-    {
-      rres = input_res(OS_BUSY);
-      goto fail_reg;
-    }
-  if (g_input_reg.next_slot == UINT16_MAX)
-    {
-      rres = input_res(OS_NO_MEMORY);
-      goto fail_reg;
-    }
-
-  if (priv->lock_inited != INPUT_LOCK_INITED_MAGIC)
-    {
-      memset(&priv->sync.reg_node, 0, sizeof(priv->sync.reg_node));
-      (void)os_typed_session_init(&priv->sync.session, 0u);
-      (void)os_typed_listener_slot_init(&priv->listener_slot);
-      os_typed_wq_init(&priv->rx_waiters);
-      priv->lock_inited = INPUT_LOCK_INITED_MAGIC;
-      sflags = spin_lock_irqsave(&priv->sync.session.lock);
-    }
-  else
-    {
-      sflags = spin_lock_irqsave(&priv->sync.session.lock);
-      if (os_typed_session_is_busy_for_reregister_locked(&priv->sync.session) ||
-          os_typed_listener_slot_is_busy_locked(&priv->listener_slot) ||
-          !os_typed_wq_empty_locked(&priv->rx_waiters))
-        {
-          spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-          rres = input_res(OS_BUSY);
-          goto fail_reg;
-        }
-      os_typed_session_reinit_locked(&priv->sync.session, 0u);
-      (void)os_typed_listener_slot_init(&priv->listener_slot);
-      os_typed_wq_init(&priv->rx_waiters);
-    }
-
-  memset(d, 0, offsetof(struct os_input_dev, initialized));
-  priv->ctrl_lock = new_ctrl;
-  d->hw = backend;
-  d->config = *fcfg;
-  d->ring = (os_input_event *)(uintptr_t)fcfg->event_ring;
-  d->ring_cap = ring_cap;
-  d->active_transform_flags = fcfg->transform_flags;
-  d->power_state = (uint8_t)OS_INPUT_POWER_OFF;
-
-  d->info.caps = caps;
-  d->info.kinds = kinds;
-  d->info.event_queue_capacity = ring_cap;
-  d->info.firmware_version = backend->info.firmware_version;
-  d->info.raw_width = fcfg->raw_width;
-  d->info.raw_height = fcfg->raw_height;
-  d->info.vendor_id = backend->info.vendor_id;
-  d->info.product_id = backend->info.product_id;
-  d->info.max_contacts = fcfg->max_contacts;
-  d->info.default_transform_flags = fcfg->transform_flags;
-  d->info.reserved = 0u;
-  backend->info = d->info;
-
-  g_input_reg.next_slot = (uint16_t)(g_input_reg.next_slot + 1u);
-  priv->sync.reg_node.slot = g_input_reg.next_slot;
-  priv->sync.reg_node.next = g_input_reg.head;
-  g_input_reg.head = &priv->sync.reg_node;
-  priv->sync.session.slot = priv->sync.reg_node.slot;
-  __atomic_store_n(&backend->owner, d, __ATOMIC_RELEASE);
-  input_set_initialized_rel(d, true);
-
-  spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-  spin_unlock_irqrestore(&g_input_reg.lock, rflags);
-  return OS_RESULT_OK;
-
-fail_reg:
-  spin_unlock_irqrestore(&g_input_reg.lock, rflags);
-  os_typed_pi_lock_destroy(&new_ctrl);
-  return rres;
+  return os_typed_reg_register_or_update(&g_input_reg, &priv->sync,
+                                         OS_DOMAIN_INPUT, &g_input_reg_ops,
+                                         &ctx.base);
 }
 
 /* =========================================================================
@@ -875,6 +908,7 @@ void os_input_backend_submit_touch_frame(os_input_dev *dev,
   uint32_t notify_events;
   os_typed_waiter *rx_wake = NULL;
   os_input_listener *cb = NULL;
+  void (*fn)(os_input_listener *self, uint32_t events) = NULL;
   uint32_t hits = 0u;
 
   if (frame == NULL || !input_is_initialized_acq(dev))
@@ -884,8 +918,8 @@ void os_input_backend_submit_touch_frame(os_input_dev *dev,
 
   priv = dev_priv(dev);
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  if (!input_is_live_locked(dev, priv) ||
-      !os_typed_session_is_active_locked(&priv->sync.session) ||
+  if (!input_is_live_locked(priv) ||
+      !os_typed_session_tracks_hw_locked(&priv->sync.session) ||
       (dev->info.caps & (uint32_t)OS_INPUT_CAP_TOUCH) == 0u)
     {
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
@@ -930,10 +964,10 @@ void os_input_backend_submit_touch_frame(os_input_dev *dev,
   notify_events = OS_INPUT_EV_DATA |
                   (overflowed ? OS_INPUT_EV_OVERFLOW : 0u);
   rx_wake = input_wake_reader_locked(dev, OS_TYPED_WAIT_WOKEN);
-  capture_listener_locked(dev, notify_events, &cb, &hits);
+  capture_listener_locked(dev, notify_events, &cb, &fn, &hits);
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  finish_notify_unlocked(dev, rx_wake, cb, hits);
+  finish_notify_unlocked(dev, rx_wake, cb, fn, hits);
 }
 
 void os_input_backend_cancel_all_touches(os_input_dev *dev, uint64_t ts_us)
@@ -942,6 +976,7 @@ void os_input_backend_cancel_all_touches(os_input_dev *dev, uint64_t ts_us)
   irqstate_t flags;
   os_typed_waiter *rx_wake = NULL;
   os_input_listener *cb = NULL;
+  void (*fn)(os_input_listener *self, uint32_t events) = NULL;
   uint32_t hits = 0u;
 
   if (!input_is_initialized_acq(dev))
@@ -951,18 +986,36 @@ void os_input_backend_cancel_all_touches(os_input_dev *dev, uint64_t ts_us)
 
   priv = dev_priv(dev);
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  if (input_is_live_locked(dev, priv) &&
-      os_typed_session_is_active_locked(&priv->sync.session))
+  if (input_is_live_locked(priv) &&
+      os_typed_session_tracks_hw_locked(&priv->sync.session))
     {
       uint32_t notify_events = cancel_all_touches_locked(dev, ts_us, &rx_wake);
       if (notify_events != 0u)
         {
-          capture_listener_locked(dev, notify_events, &cb, &hits);
+          capture_listener_locked(dev, notify_events, &cb, &fn, &hits);
         }
     }
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  finish_notify_unlocked(dev, rx_wake, cb, hits);
+  finish_notify_unlocked(dev, rx_wake, cb, fn, hits);
+}
+
+static bool input_event_action_valid(uint8_t kind, uint8_t action)
+{
+  if (kind == (uint8_t)OS_INPUT_KIND_KEY)
+    {
+      return action == (uint8_t)OS_INPUT_ACTION_DOWN ||
+             action == (uint8_t)OS_INPUT_ACTION_UP ||
+             action == (uint8_t)OS_INPUT_ACTION_REPEAT ||
+             action == (uint8_t)OS_INPUT_ACTION_CANCEL;
+    }
+
+  if (kind == (uint8_t)OS_INPUT_KIND_RELATIVE)
+    {
+      return action == (uint8_t)OS_INPUT_ACTION_DELTA;
+    }
+
+  return false;
 }
 
 void os_input_backend_submit_event(os_input_dev *dev,
@@ -975,6 +1028,7 @@ void os_input_backend_submit_event(os_input_dev *dev,
   uint32_t notify_events;
   os_typed_waiter *rx_wake = NULL;
   os_input_listener *cb = NULL;
+  void (*fn)(os_input_listener *self, uint32_t events) = NULL;
   uint32_t hits = 0u;
 
   if (event == NULL || !input_is_initialized_acq(dev))
@@ -982,18 +1036,16 @@ void os_input_backend_submit_event(os_input_dev *dev,
       return;
     }
 
-  if ((event->kind != (uint8_t)OS_INPUT_KIND_KEY &&
-       event->kind != (uint8_t)OS_INPUT_KIND_RELATIVE) ||
-      event->action == (uint8_t)OS_INPUT_ACTION_NONE ||
-      event->action > (uint8_t)OS_INPUT_ACTION_DELTA)
+  if (!input_event_action_valid(event->kind, event->action))
     {
       return;
     }
 
   priv = dev_priv(dev);
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  if (!input_is_live_locked(dev, priv) ||
-      !os_typed_session_is_active_locked(&priv->sync.session))
+  if (!input_is_live_locked(priv) ||
+      !os_typed_session_tracks_hw_locked(&priv->sync.session) ||
+      (dev->info.kinds & OS_INPUT_KIND_BIT(event->kind)) == 0u)
     {
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
       return;
@@ -1015,10 +1067,10 @@ void os_input_backend_submit_event(os_input_dev *dev,
   notify_events = OS_INPUT_EV_DATA |
                   (overflowed ? OS_INPUT_EV_OVERFLOW : 0u);
   rx_wake = input_wake_reader_locked(dev, OS_TYPED_WAIT_WOKEN);
-  capture_listener_locked(dev, notify_events, &cb, &hits);
+  capture_listener_locked(dev, notify_events, &cb, &fn, &hits);
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  finish_notify_unlocked(dev, rx_wake, cb, hits);
+  finish_notify_unlocked(dev, rx_wake, cb, fn, hits);
 }
 
 void os_input_backend_report_error(os_input_dev *dev,
@@ -1026,7 +1078,9 @@ void os_input_backend_report_error(os_input_dev *dev,
 {
   input_sync_priv *priv;
   irqstate_t flags;
+  os_typed_waiter *rx_wake = NULL;
   os_input_listener *cb = NULL;
+  void (*fn)(os_input_listener *self, uint32_t events) = NULL;
   uint32_t hits = 0u;
 
   if (!input_is_initialized_acq(dev))
@@ -1043,9 +1097,10 @@ void os_input_backend_report_error(os_input_dev *dev,
 
   priv = dev_priv(dev);
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  if (input_is_live_locked(dev, priv) &&
-      os_typed_session_is_active_locked(&priv->sync.session))
+  if (input_is_live_locked(priv) &&
+      os_typed_session_tracks_hw_locked(&priv->sync.session))
     {
+      uint32_t notify_events = OS_INPUT_EV_ERROR;
       switch (event)
         {
           case OS_INPUT_ERR_EV_TRANSIENT:
@@ -1060,14 +1115,15 @@ void os_input_backend_report_error(os_input_dev *dev,
           case OS_INPUT_ERR_EV_FATAL:
             dev->error_count = os_typed_sat_add_u32(dev->error_count, 1u);
             dev->faulted = true;
+            notify_events |= cancel_all_touches_locked(dev, 0u, &rx_wake);
             break;
         }
 
-      capture_listener_locked(dev, OS_INPUT_EV_ERROR, &cb, &hits);
+      capture_listener_locked(dev, notify_events, &cb, &fn, &hits);
     }
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  finish_notify_unlocked(dev, NULL, cb, hits);
+  finish_notify_unlocked(dev, rx_wake, cb, fn, hits);
 }
 
 /* =========================================================================
@@ -1085,30 +1141,8 @@ os_result os_input_open_device(const struct os_device_desc *dev,
   irqstate_t flags;
   os_result res;
 
-  if (out != NULL)
-    {
-      *out = OS_INPUT_INVALID;
-    }
-
-  if (dev == NULL || out == NULL)
-    {
-      return input_res(OS_INVALID_ARGUMENT);
-    }
-
-  if (os_typed_in_bad_thread_context())
-    {
-      return input_res(OS_INVALID_CONTEXT);
-    }
-
-  if (dev->family != OS_FAMILY_INPUT)
-    {
-      return input_res(OS_TYPE_MISMATCH);
-    }
-
-  if (dev->state != OS_DEVICE_STATE_READY || dev->runtime == NULL)
-    {
-      return input_res(OS_UNAVAILABLE);
-    }
+  OS_TRY(os_typed_open_device_checked(dev, OS_FAMILY_INPUT, OS_DOMAIN_INPUT,
+                                      out != NULL ? &out->v : NULL));
 
   d = (os_input_dev *)(uintptr_t)dev->runtime;
   if (!input_is_initialized_acq(d))
@@ -1134,7 +1168,7 @@ os_result os_input_open_device(const struct os_device_desc *dev,
     }
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  if (!input_is_live_locked(d, priv) || d->hw == NULL ||
+  if (!input_is_live_locked(priv) || d->hw == NULL ||
       d->hw->ops == NULL || d->hw->ops->start == NULL)
     {
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
@@ -1163,16 +1197,18 @@ os_result os_input_open_device(const struct os_device_desc *dev,
     }
   hw_started = true;
 
-  /* Lock order ctrl_lock -> session.lock allows commit_open while still
-   * holding ctrl_lock (single unified rollback path, zero relock window).
+  /* Release ctrl_lock strictly BEFORE leaving OPENING so Pass 2
+   * wait_quiesce_force guarantees ctrl_lock has no active holder once
+   * commit_open publishes OPEN.
    */
+  os_typed_pi_lock_release(&priv->ctrl_lock);
   if (!os_typed_session_commit_open(&priv->sync.session))
     {
+      os_typed_pi_lock_acquire_force(&priv->ctrl_lock);
       res = input_res(OS_UNAVAILABLE);
       goto fail_unlock;
     }
 
-  os_typed_pi_lock_release(&priv->ctrl_lock);
   out->v = handle_u32;
   return OS_RESULT_OK;
 
@@ -1180,7 +1216,10 @@ fail_unlock:
   if (hw_started && d->hw != NULL && d->hw->ops != NULL &&
       d->hw->ops->stop != NULL)
     {
-      (void)d->hw->ops->stop(d->hw);
+      if (input_norm_res(d->hw->ops->stop(d->hw)).code != OS_OK)
+        {
+          os_typed_sync_set_quarantined(&priv->sync, true);
+        }
     }
   flags = spin_lock_irqsave(&priv->sync.session.lock);
   input_reset_buffers_locked(d);
@@ -1199,14 +1238,14 @@ os_result os_input_open(const os_input_alias *alias, os_input *out)
       *out = OS_INPUT_INVALID;
     }
 
-  if (alias == NULL || out == NULL)
-    {
-      return input_res(OS_INVALID_ARGUMENT);
-    }
-
   if (os_typed_in_bad_thread_context())
     {
       return input_res(OS_INVALID_CONTEXT);
+    }
+
+  if (alias == NULL || out == NULL)
+    {
+      return input_res(OS_INVALID_ARGUMENT);
     }
 
   OS_TRY(os_typed_resolve_alias_checked(alias->name, alias->optional,
@@ -1224,14 +1263,14 @@ os_result os_input_open_path(const char *path, os_input *out)
       *out = OS_INPUT_INVALID;
     }
 
-  if (path == NULL || out == NULL)
-    {
-      return input_res(OS_INVALID_ARGUMENT);
-    }
-
   if (os_typed_in_bad_thread_context())
     {
       return input_res(OS_INVALID_CONTEXT);
+    }
+
+  if (path == NULL || out == NULL)
+    {
+      return input_res(OS_INVALID_ARGUMENT);
     }
 
   OS_TRY(os_typed_resolve_path_checked(path, OS_FAMILY_INPUT, OS_DOMAIN_INPUT,
@@ -1282,17 +1321,21 @@ os_result os_input_close(os_input input, os_deadline deadline)
       return wres;
     }
 
-  flags = spin_lock_irqsave(&sync->session.lock);
-  d->listener = NULL;
-  d->listener_mask = OS_INPUT_EV_NONE;
-  spin_unlock_irqrestore(&sync->session.lock, flags);
-
   if (d->hw != NULL && d->hw->ops != NULL && d->hw->ops->stop != NULL)
     {
-      (void)d->hw->ops->stop(d->hw);
+      os_result stop_res = os_typed_norm_res(d->hw->ops->stop(d->hw),
+                                             OS_DOMAIN_INPUT);
+      if (stop_res.code != OS_OK)
+        {
+          os_typed_pi_lock_release(&priv->ctrl_lock);
+          os_typed_session_cancel_close(&sync->session);
+          return stop_res;
+        }
     }
 
   flags = spin_lock_irqsave(&sync->session.lock);
+  d->listener = NULL;
+  d->listener_mask = OS_INPUT_EV_NONE;
   d->reader_busy = false;
   input_reset_buffers_locked(d);
   spin_unlock_irqrestore(&sync->session.lock, flags);
@@ -1402,13 +1445,28 @@ os_result os_input_read(os_input input,
   if (d->ring_count > 0u)
     {
       uint32_t n = (d->ring_count < capacity) ? d->ring_count : capacity;
-      uint32_t i;
+      uint32_t head = d->ring_head;
+      uint32_t first = d->ring_cap - head;
 
-      for (i = 0u; i < n; i++)
+      if (first >= n)
         {
-          events[i] = d->ring[d->ring_head];
-          d->ring_head = (d->ring_head + 1u) % d->ring_cap;
+          memcpy(events, &d->ring[head], (size_t)n * sizeof(os_input_event));
+          head += n;
+          if (head == d->ring_cap)
+            {
+              head = 0u;
+            }
         }
+      else
+        {
+          uint32_t second = n - first;
+          memcpy(events, &d->ring[head],
+                 (size_t)first * sizeof(os_input_event));
+          memcpy(&events[first], d->ring,
+                 (size_t)second * sizeof(os_input_event));
+          head = second;
+        }
+      d->ring_head = head;
       d->ring_count -= n;
 
       if (d->overflow_latched)
@@ -1585,6 +1643,7 @@ os_result os_input_set_transform(os_input input,
   uint8_t new_flags = (uint8_t)OS_INPUT_XFORM_NONE;
   os_typed_waiter *rx_wake = NULL;
   os_input_listener *cb = NULL;
+  void (*fn)(os_input_listener *self, uint32_t events) = NULL;
   uint32_t hits = 0u;
   irqstate_t flags;
 
@@ -1629,22 +1688,32 @@ os_result os_input_set_transform(os_input input,
             cancel_all_touches_locked(d, 0u, &rx_wake);
           if (notify_events != 0u)
             {
-              capture_listener_locked(d, notify_events, &cb, &hits);
+              capture_listener_locked(d, notify_events, &cb, &fn, &hits);
             }
         }
       d->active_transform_flags = new_flags;
     }
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  finish_notify_unlocked(d, rx_wake, cb, hits);
+  finish_notify_unlocked(d, rx_wake, cb, fn, hits);
   release_session_op(d);
   return OS_RESULT_OK;
 }
 
+static os_typed_pi_lock *input_get_ctrl_lock(os_typed_dev_sync *sync)
+{
+  return &OS_CONTAINER_OF(sync, input_sync_priv, sync)->ctrl_lock;
+}
+
 os_result os_input_set_power(os_input input, os_input_power_state state)
 {
-  os_input_dev *d = NULL;
+  os_typed_dev_sync *sync = NULL;
+  os_input_dev *d;
   input_sync_priv *priv;
+  os_typed_waiter *rx_wake = NULL;
+  os_input_listener *cb = NULL;
+  void (*fn)(os_input_listener *self, uint32_t events) = NULL;
+  uint32_t hits = 0u;
   irqstate_t flags;
   os_result res;
   bool same_state;
@@ -1659,17 +1728,11 @@ os_result os_input_set_power(os_input input, os_input_power_state state)
       return input_res(OS_INVALID_ARGUMENT);
     }
 
-  OS_TRY(acquire_session_op(input, false, false, NULL, &d));
+  OS_TRY(os_typed_reg_enter_ctrl_op(&g_input_reg, input.v, OS_DOMAIN_INPUT,
+                                    input_get_ctrl_lock,
+                                    OS_DEADLINE_INFINITE, NULL, &sync));
+  d = dev_from_sync(sync);
   priv = dev_priv(d);
-
-  res = os_typed_pi_lock_acquire(&priv->ctrl_lock,
-                                 OS_DEADLINE_INFINITE,
-                                 OS_DOMAIN_INPUT);
-  if (res.code != OS_OK)
-    {
-      release_session_op(d);
-      return res;
-    }
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
   same_state = (d->power_state == (uint8_t)state);
@@ -1692,19 +1755,34 @@ os_result os_input_set_power(os_input input, os_input_power_state state)
         {
           flags = spin_lock_irqsave(&priv->sync.session.lock);
           d->power_state = (uint8_t)state;
+          if (state == OS_INPUT_POWER_SLEEP)
+            {
+              uint32_t notify_events =
+                cancel_all_touches_locked(d, 0u, &rx_wake);
+              if (notify_events != 0u)
+                {
+                  capture_listener_locked(d, notify_events, &cb, &fn, &hits);
+                }
+            }
           spin_unlock_irqrestore(&priv->sync.session.lock, flags);
         }
     }
 
   os_typed_pi_lock_release(&priv->ctrl_lock);
+  finish_notify_unlocked(d, rx_wake, cb, fn, hits);
   release_session_op(d);
   return res;
 }
 
 os_result os_input_hw_reset(os_input input)
 {
-  os_input_dev *d = NULL;
+  os_typed_dev_sync *sync = NULL;
+  os_input_dev *d;
   input_sync_priv *priv;
+  os_typed_waiter *rx_wake = NULL;
+  os_input_listener *cb = NULL;
+  void (*fn)(os_input_listener *self, uint32_t events) = NULL;
+  uint32_t hits = 0u;
   irqstate_t flags;
   os_result res;
 
@@ -1713,35 +1791,37 @@ os_result os_input_hw_reset(os_input input)
       return input_res(OS_INVALID_CONTEXT);
     }
 
-  OS_TRY(acquire_session_op(input, false, false, NULL, &d));
+  OS_TRY(os_typed_reg_enter_ctrl_op(&g_input_reg, input.v, OS_DOMAIN_INPUT,
+                                    input_get_ctrl_lock,
+                                    OS_DEADLINE_INFINITE, NULL, &sync));
+  d = dev_from_sync(sync);
+  priv = dev_priv(d);
 
   if ((d->info.caps & (uint32_t)OS_INPUT_CAP_HW_RESET) == 0u ||
       d->hw == NULL || d->hw->ops == NULL || d->hw->ops->hw_reset == NULL)
     {
-      release_session_op(d);
-      return input_res(OS_UNSUPPORTED);
+      res = input_res(OS_UNSUPPORTED);
     }
-
-  priv = dev_priv(d);
-  res = os_typed_pi_lock_acquire(&priv->ctrl_lock,
-                                 OS_DEADLINE_INFINITE,
-                                 OS_DOMAIN_INPUT);
-  if (res.code != OS_OK)
+  else
     {
-      release_session_op(d);
-      return res;
-    }
-
-  res = input_norm_res(d->hw->ops->hw_reset(d->hw));
-  if (res.code == OS_OK)
-    {
-      flags = spin_lock_irqsave(&priv->sync.session.lock);
-      d->power_state = (uint8_t)OS_INPUT_POWER_ACTIVE;
-      d->faulted = false;
-      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      res = input_norm_res(d->hw->ops->hw_reset(d->hw));
+      if (res.code == OS_OK)
+        {
+          uint32_t notify_events;
+          flags = spin_lock_irqsave(&priv->sync.session.lock);
+          d->power_state = (uint8_t)OS_INPUT_POWER_ACTIVE;
+          d->faulted = false;
+          notify_events = cancel_all_touches_locked(d, 0u, &rx_wake);
+          if (notify_events != 0u)
+            {
+              capture_listener_locked(d, notify_events, &cb, &fn, &hits);
+            }
+          spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+        }
     }
 
   os_typed_pi_lock_release(&priv->ctrl_lock);
+  finish_notify_unlocked(d, rx_wake, cb, fn, hits);
   release_session_op(d);
   return res;
 }
@@ -1751,8 +1831,6 @@ os_result os_input_set_listener(os_input input,
                                 uint32_t event_mask)
 {
   input_listener_ctx ctx;
-  uint32_t new_mask;
-  bool detach_only;
 
   if (os_typed_in_bad_thread_context())
     {
@@ -1764,18 +1842,12 @@ os_result os_input_set_listener(os_input input,
       return input_res(OS_INVALID_ARGUMENT);
     }
 
-  if ((event_mask & ~(uint32_t)OS_INPUT_EV_ALL) != 0u)
-    {
-      return input_res(OS_INVALID_ARGUMENT);
-    }
-
-  new_mask = (listener != NULL) ? event_mask : OS_INPUT_EV_NONE;
-  detach_only = (listener == NULL || new_mask == OS_INPUT_EV_NONE);
   ctx.base._tag = 0u;
-  ctx.listener = detach_only ? NULL : listener;
-  ctx.event_mask = new_mask;
+  ctx.listener = listener;
+  ctx.event_mask = event_mask;
 
-  return os_typed_reg_set_listener(&g_input_reg, input.v, detach_only,
-                                   OS_DOMAIN_INPUT, &g_input_listener_ops,
+  return os_typed_reg_set_listener(&g_input_reg, input.v, OS_DOMAIN_INPUT,
+                                   event_mask, (uint32_t)OS_INPUT_EV_ALL,
+                                   listener != NULL, &g_input_listener_ops,
                                    &ctx.base);
 }

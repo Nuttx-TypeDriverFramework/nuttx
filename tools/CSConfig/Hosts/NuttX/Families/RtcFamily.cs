@@ -27,7 +27,7 @@ public interface IRtcNode : IDeviceNode
     string? ClockSummary { get; }
 }
 
-public sealed class RtcFamily : IFamilyPackage
+public sealed class RtcFamily : DeviceCountFamilyPackageBase
 {
     public const string FamilyKind = "rtc";
     public const string DevicesBudgetKey = "devices";
@@ -58,19 +58,21 @@ public sealed class RtcFamily : IFamilyPackage
 
     private RtcFamily() { }
 
-    public FamilyRef Family => Ref;
+    public override FamilyRef Family => Ref;
 
-    public string CFamilyEnumMacro => "OS_FAMILY_RTC";
+    public override string CFamilyEnumMacro => "OS_FAMILY_RTC";
 
-    public bool IsSessionParked => false;
+    protected override string DisplayName => "RTC";
 
-    public string? ResetFunction => "os_rtc_family_reset";
+    public override bool IsSessionParked => false;
 
-    public string? PostBootFunction => "os_rtc_post_boot";
+    public override string? ResetFunction => "os_rtc_family_reset";
 
-    public int TeardownOrder => 28;
+    public override string? PostBootFunction => "os_rtc_post_boot";
 
-    public string? DescribeDevice(IDeviceNode node)
+    public override int TeardownOrder => 28;
+
+    public override string? DescribeDevice(IDeviceNode node)
     {
         if (node is not IRtcNode rtc)
             return null;
@@ -129,174 +131,7 @@ public sealed class RtcFamily : IFamilyPackage
         return new FamilyCapacity(Ref, limits, new SourceRef(file, member));
     }
 
-    public IReadOnlyDictionary<string, uint> AggregateUsage(IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(devices);
-        ulong count64 = AggregateUsage64(devices);
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = (uint)Math.Min(count64, uint.MaxValue)
-        };
-    }
-
-    private static ulong AggregateUsage64(IEnumerable<IDeviceNode> devices)
-    {
-        ulong count = 0UL;
-        foreach (var device in devices)
-        {
-            if (IsRtcFamily(device.Family))
-                count = SaturatingAdd(count, 1UL);
-        }
-
-        return count;
-    }
-
-    public IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource = null)
-    {
-        ArgumentNullException.ThrowIfNull(mainDevices);
-        ArgumentNullException.ThrowIfNull(alsoSupport);
-        ArgumentNullException.ThrowIfNull(explicitCapacities);
-        ArgumentNullException.ThrowIfNull(ctx);
-
-        var defaultSrc = defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-        ulong minDevices64 = AggregateUsage64(mainDevices);
-
-        foreach (var sup in alsoSupport)
-        {
-            if (!IsRtcFamily(sup.Driver.Family))
-                continue;
-
-            var supSrc = sup.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.AlsoSupport");
-            if (sup.MaxDevices == 0u)
-            {
-                ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                    $"RTC Firmware.AlsoSupport MaxDevices for driver '{sup.Driver.Symbol}' must be greater than 0.");
-            }
-
-            ulong supDevices64 = sup.MaxDevices;
-            if (sup.Budgets is not null && sup.Budgets.TryGetValue(DevicesBudgetKey, out uint explicitSupDevs))
-            {
-                if (explicitSupDevs != sup.MaxDevices)
-                {
-                    ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                        $"RTC Firmware.AlsoSupport devices budget ({explicitSupDevs}) must match MaxDevices ({sup.MaxDevices}).");
-                }
-                supDevices64 = Math.Max(supDevices64, explicitSupDevs);
-            }
-
-            minDevices64 = SaturatingAdd(minDevices64, supDevices64);
-
-            if (sup.Budgets is not null)
-            {
-                foreach (var key in sup.Budgets.Keys)
-                {
-                    if (key != DevicesBudgetKey)
-                    {
-                        ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                            $"Unknown RTC AlsoSupport budget key '{key}'. Expected '{DevicesBudgetKey}'.");
-                    }
-                }
-            }
-        }
-
-        if (minDevices64 > uint.MaxValue)
-        {
-            ctx.Error(defaultSrc, "OSCFG_VALUE_RANGE",
-                $"Total RTC devices requirement ({minDevices64}) exceeds 32-bit firmware capacity limit ({uint.MaxValue}).");
-            minDevices64 = uint.MaxValue;
-        }
-
-        uint minDevices = (uint)minDevices64;
-        uint finalDevices = minDevices;
-
-        foreach (var cap in explicitCapacities)
-        {
-            if (!IsRtcFamily(cap.Family) || cap.Limits is null)
-                continue;
-
-            var src = cap.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-            foreach (var (key, value) in cap.Limits)
-            {
-                if (key == DevicesBudgetKey)
-                {
-                    if (value < minDevices)
-                    {
-                        ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                            $"RTC Firmware.Capacity devices ({value}) cannot be less than main board + AlsoSupport requirement ({minDevices}).");
-                    }
-                    else
-                    {
-                        finalDevices = Math.Max(finalDevices, value);
-                    }
-                }
-                else
-                {
-                    ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                        $"Unknown RTC capacity budget key '{key}'. Expected '{DevicesBudgetKey}'.");
-                }
-            }
-        }
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = finalDevices
-        };
-    }
-
-    public bool CheckSubset(
-        IEnumerable<IDeviceNode> boardDevices,
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        ValidationContext ctx,
-        SourceRef boardSource)
-    {
-        ArgumentNullException.ThrowIfNull(boardDevices);
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(ctx);
-        ArgumentNullException.ThrowIfNull(boardSource);
-
-        ulong usedDevices64 = AggregateUsage64(boardDevices);
-        uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (usedDevices64 > maxDevices)
-        {
-            ctx.Error(boardSource, "OSCFG_CONFIG_MISSING",
-                $"Board uses {usedDevices64} RTC device(s), exceeding firmware capacity ({maxDevices}).");
-            return false;
-        }
-
-        return true;
-    }
-
-    public IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(devices);
-
-        var pools = new List<FamilyStoragePool>();
-        uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (maxDevices == 0u)
-            return pools;
-
-        var devType = devices.FirstOrDefault(d => IsRtcFamily(d.Family))?.Family.DeviceType ?? Ref.DeviceType;
-        pools.Add(new FamilyStoragePool(
-            Symbol: "g_os_rtc_devs",
-            ElementType: devType,
-            Count: maxDevices,
-            IsDevicePool: true,
-            FamilyName: Ref.Name,
-            CFamilyEnumMacro: CFamilyEnumMacro));
-
-        return pools;
-    }
-
-    public IReadOnlyList<IDeviceNode> CompilePlatformDevices(
+    public override IReadOnlyList<IDeviceNode> CompilePlatformDevices(
         IReadOnlyList<IDeviceNode> devices,
         PlatformCompileContext compileCtx,
         ValidationContext ctx)
@@ -319,48 +154,16 @@ public sealed class RtcFamily : IFamilyPackage
         if (syncPolicies.Count == 0)
             return devices;
 
-        var indexByName = new Dictionary<string, int>(StringComparer.Ordinal);
-        var ambiguousNames = new HashSet<string>(StringComparer.Ordinal);
-        for (int i = 0; i < devices.Count; i++)
-        {
-            if (devices[i]?.Name is { Length: > 0 } devName && !indexByName.TryAdd(devName, i))
-                ambiguousNames.Add(devName);
-        }
-
-        var aliasToTarget = new Dictionary<string, string>(StringComparer.Ordinal);
-        var ambiguousAliases = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var e in compileCtx.Aliases)
-        {
-            if (e is null || string.IsNullOrEmpty(e.Name) || e.Target is null)
-                continue;
-            if (!aliasToTarget.TryAdd(e.Name, e.Target))
-                ambiguousAliases.Add(e.Name);
-        }
-
+        var resolver = new ChosenPolicyTargetResolver(devices, compileCtx);
         var boardRtcCtx = new ValidationContext();
         var result = devices.ToArray();
-        var fallbackSrc = new SourceRef(compileCtx.BoardSourceFile, nameof(BoardDefinition.Chosen));
-        var pathCmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         int? boundIndex = null;
         string? boundName = null;
 
         foreach (var policy in syncPolicies)
         {
             compileCtx.MarkPolicyHandled(policy);
-
-            SourceRef diagSrc;
-            if (policy.Source is null || string.IsNullOrWhiteSpace(policy.Source.File))
-            {
-                diagSrc = fallbackSrc;
-            }
-            else
-            {
-                var normalized = DiagnosticFormatter.NormalizeSourceRef(policy.Source, compileCtx.SourceRootDirectory);
-                if (compileCtx.IsDerived && !string.Equals(normalized.File, compileCtx.BoardSourceFile, pathCmp))
-                    diagSrc = fallbackSrc;
-                else
-                    diagSrc = normalized;
-            }
+            var diagSrc = resolver.ResolveSource(policy.Source);
 
             if (string.IsNullOrWhiteSpace(policy.Target))
             {
@@ -376,67 +179,13 @@ public sealed class RtcFamily : IFamilyPackage
                 continue;
             }
 
-            string target = policy.Target;
-            if (ambiguousNames.Contains(target))
-            {
-                boardRtcCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
-                    $"PosixClock.SyncFrom target '{target}' is ambiguous (duplicate device name) on board '{compileCtx.BoardName}'.");
+            if (!resolver.TryResolveTarget(policy.Target, diagSrc, "PosixClock.SyncFrom", boardRtcCtx, out int targetIndex))
                 continue;
-            }
-
-            if (ambiguousAliases.Contains(target))
-            {
-                boardRtcCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
-                    $"PosixClock.SyncFrom target '{target}' is ambiguous (duplicate alias) on board '{compileCtx.BoardName}'.");
-                continue;
-            }
-
-            bool hasName = indexByName.TryGetValue(target, out int nameIdx);
-            bool hasAlias = aliasToTarget.TryGetValue(target, out string? aliasTarget);
-            if (hasName && hasAlias && !string.Equals(aliasTarget, devices[nameIdx].Name, StringComparison.Ordinal))
-            {
-                boardRtcCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
-                    $"PosixClock.SyncFrom target '{target}' is ambiguous on board '{compileCtx.BoardName}': matches both device '{devices[nameIdx].Name}' and alias '{target}' -> '{aliasTarget}'.");
-                continue;
-            }
-
-            int targetIndex;
-            if (hasName)
-            {
-                targetIndex = nameIdx;
-            }
-            else if (hasAlias)
-            {
-                if (ambiguousNames.Contains(aliasTarget!))
-                {
-                    boardRtcCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
-                        $"PosixClock.SyncFrom alias '{target}' resolves to ambiguous device name '{aliasTarget}' on board '{compileCtx.BoardName}'.");
-                    continue;
-                }
-                if (!indexByName.TryGetValue(aliasTarget!, out targetIndex))
-                {
-                    string hint = compileCtx.IsDerived
-                        ? " If this derived board intentionally removes the device, override Chosen to update Policies."
-                        : string.Empty;
-                    boardRtcCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
-                        $"PosixClock.SyncFrom target '{target}' was not found on board '{compileCtx.BoardName}'.{hint}");
-                    continue;
-                }
-            }
-            else
-            {
-                string hint = compileCtx.IsDerived
-                    ? " If this derived board intentionally removes the device, override Chosen to update Policies."
-                    : string.Empty;
-                boardRtcCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
-                    $"PosixClock.SyncFrom target '{target}' was not found on board '{compileCtx.BoardName}'.{hint}");
-                continue;
-            }
 
             if (result[targetIndex] is not RtcNodeBase rtcDev)
             {
                 boardRtcCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
-                    $"PosixClock.SyncFrom target '{target}' (device '{result[targetIndex].Name}', family '{result[targetIndex].Family.Name}') is not an RTC device.");
+                    $"PosixClock.SyncFrom target '{policy.Target}' (device '{result[targetIndex].Name}', family '{result[targetIndex].Family.Name}') is not an RTC device.");
                 continue;
             }
 
@@ -447,22 +196,13 @@ public sealed class RtcFamily : IFamilyPackage
             boundName = rtcDev.Name;
         }
 
-        foreach (var d in boardRtcCtx.Diagnostics)
-        {
-            if (d.Severity == DiagnosticSeverity.Error)
-                ctx.Error(d.Source, d.Category, d.Description);
-            else
-                ctx.Warning(d.Source, d.Category, d.Description);
-        }
+        ChosenPolicyTargetResolver.CopyDiagnostics(boardRtcCtx, ctx);
 
         return result;
     }
 
     public static bool IsRtcFamily(FamilyRef? f) =>
-        f is not null && string.Equals(f.Name, FamilyKind, StringComparison.OrdinalIgnoreCase);
-
-    private static ulong SaturatingAdd(ulong a, ulong b) =>
-        b > ulong.MaxValue - a ? ulong.MaxValue : a + b;
+        IsFamilyName(f, FamilyKind);
 }
 
 public abstract record RtcNodeBase : DeviceNode, IRtcNode, IBindableDeviceNode

@@ -8,6 +8,7 @@ public interface IAdcStreamNode : IDeviceNode
 {
     byte ResolutionBits { get; }
     byte ChannelCount { get; }
+    byte DmaMasterId { get; }
     AdcInputMode InputMode { get; }
     uint FullScaleCode { get; }
     uint VrefUv { get; }
@@ -15,7 +16,7 @@ public interface IAdcStreamNode : IDeviceNode
     uint RingFrames { get; }
 }
 
-public sealed class AdcStreamFamily : IFamilyPackage
+public sealed class AdcStreamFamily : StoragePoolFamilyPackageBase
 {
     public const string DevicesBudgetKey = "devices";
     public const string RingBytesBudgetKey = "ringBytes";
@@ -25,7 +26,6 @@ public sealed class AdcStreamFamily : IFamilyPackage
     private const string AdcStreamBackendHeader = "<nuttx/typed/backend/adc_stream.h>";
     private const string AdcStreamStorageHeader = "<nuttx/typed/backend/adc_stream_storage.h>";
 
-    private static readonly CType U8Type = new("uint8_t", "<stdint.h>");
     private static readonly CType FamilyConfigStructType =
         new("os_adc_stream_family_config_t", AdcStreamBackendHeader);
 
@@ -34,6 +34,7 @@ public sealed class AdcStreamFamily : IFamilyPackage
         [
             new CField("resolution_bits", new CInt(16, CIntKind.U8)),
             new CField("channel_count", new CInt(1, CIntKind.U8)),
+            new CField("dma_master_id", new CInt(1, CIntKind.U8)),
             new CField("input_mode", AdcFamily.MapInputMode(AdcInputMode.SingleEnded)),
             new CField("full_scale_code", new CInt(65535u, CIntKind.U32)),
             new CField("vref_uv", new CInt(3_300_000u, CIntKind.U32)),
@@ -54,15 +55,30 @@ public sealed class AdcStreamFamily : IFamilyPackage
 
     private AdcStreamFamily() { }
 
-    public FamilyRef Family => Ref;
+    public override FamilyRef Family => Ref;
 
-    public string CFamilyEnumMacro => "OS_FAMILY_ADC_STREAM";
+    public override string CFamilyEnumMacro => "OS_FAMILY_ADC_STREAM";
 
-    public string? ResetFunction => "os_adc_stream_family_reset";
+    protected override string DisplayName => "ADC stream";
 
-    public int TeardownOrder => 25;
+    protected override string StorageBudgetKey => RingBytesBudgetKey;
 
-    public string? DescribeDevice(IDeviceNode node)
+    protected override string StoragePoolSymbol => "g_os_adc_stream_ring_pool";
+
+    protected override bool AlignStorageItemsInUsage => false;
+
+    protected override string SubsetStorageNoun => "ADC stream ring byte(s)";
+
+    public override string? ResetFunction => "os_adc_stream_family_reset";
+
+    public override int TeardownOrder => 25;
+
+    public override bool IsSessionParked => true;
+
+    protected override uint GetDefaultStorageBytesPerDevice(uint effectiveAlign) =>
+        DefaultRingBytes;
+
+    public override string? DescribeDevice(IDeviceNode node)
     {
         if (node is not IAdcStreamNode s)
             return null;
@@ -123,241 +139,15 @@ public sealed class AdcStreamFamily : IFamilyPackage
         return new FamilyCapacity(Ref, limits, new SourceRef(file, member));
     }
 
-    public IReadOnlyDictionary<string, uint> AggregateUsage(IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(devices);
-        uint count = 0;
-        uint ringBytes = 0;
-
-        foreach (var d in devices)
-        {
-            if (!IsAdcStreamFamily(d.Family))
-                continue;
-
-            checked { count++; }
-            foreach (var st in d.Storage)
-            {
-                if (st is not null && string.IsNullOrWhiteSpace(st.MemoryDomain))
-                    checked { ringBytes += st.Bytes; }
-            }
-        }
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = count,
-            [RingBytesBudgetKey] = ringBytes
-        };
-    }
-
-    public IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource = null) =>
-        MergeCapacity(mainDevices, alsoSupport, explicitCapacities, ctx, defaultCapacitySource, cacheLineBytes: 0u);
-
-    public IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource,
-        uint cacheLineBytes)
-    {
-        ArgumentNullException.ThrowIfNull(mainDevices);
-        ArgumentNullException.ThrowIfNull(alsoSupport);
-        ArgumentNullException.ThrowIfNull(explicitCapacities);
-        ArgumentNullException.ThrowIfNull(ctx);
-
-        var mainDeviceList = mainDevices as IReadOnlyList<IDeviceNode> ?? mainDevices.ToArray();
-        uint effectiveCacheLine = FamilyDmaValidation.ResolveFamilyCacheLineBytes(cacheLineBytes, mainDeviceList);
-        var mainUsage = AggregateUsage(mainDeviceList);
-        uint minDevices = mainUsage[DevicesBudgetKey];
-        uint minRingBytes = mainUsage[RingBytesBudgetKey];
-
-        foreach (var sup in alsoSupport)
-        {
-            if (!IsAdcStreamFamily(sup.Driver.Family))
-                continue;
-
-            checked { minDevices += sup.MaxDevices; }
-            uint supRing = sup.Budgets is not null && sup.Budgets.TryGetValue(RingBytesBudgetKey, out uint b)
-                ? b
-                : checked(sup.MaxDevices * DefaultRingBytes);
-            if (supRing > 0u && (supRing % effectiveCacheLine) != 0u)
-            {
-                var supSrc = sup.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.AlsoSupport");
-                ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
-                    $"ADC stream Firmware.AlsoSupport ringBytes ({supRing}) must be 0 or a multiple of {effectiveCacheLine}-byte cache line.");
-            }
-            checked { minRingBytes += supRing; }
-        }
-
-        uint finalDevices = minDevices;
-        uint finalRingBytes = minRingBytes;
-        bool hasExplicitRingBytes = false;
-
-        foreach (var cap in explicitCapacities)
-        {
-            if (!IsAdcStreamFamily(cap.Family) || cap.Limits is null)
-                continue;
-
-            var src = cap.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-            foreach (var (key, value) in cap.Limits)
-            {
-                if (key == DevicesBudgetKey)
-                {
-                    if (value < minDevices)
-                    {
-                        ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                            $"ADC stream Firmware.Capacity devices ({value}) cannot be less than main board + AlsoSupport requirement ({minDevices}).");
-                    }
-                    else
-                    {
-                        finalDevices = Math.Max(finalDevices, value);
-                    }
-                }
-                else if (key == RingBytesBudgetKey)
-                {
-                    hasExplicitRingBytes = true;
-                    if (value > 0u && (value % effectiveCacheLine) != 0u)
-                    {
-                        ctx.Error(src, "OSCFG_DMA_DOMAIN",
-                            $"ADC stream Firmware.Capacity ringBytes ({value}) must be 0 or a multiple of {effectiveCacheLine}-byte cache line.");
-                    }
-                    else if (value < minRingBytes)
-                    {
-                        ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                            $"ADC stream Firmware.Capacity ringBytes ({value}) cannot be less than main board + AlsoSupport requirement ({minRingBytes}).");
-                    }
-                    else
-                    {
-                        finalRingBytes = Math.Max(finalRingBytes, value);
-                    }
-                }
-                else
-                {
-                    ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                        $"Unknown ADC stream capacity budget key '{key}'. Expected '{DevicesBudgetKey}' or '{RingBytesBudgetKey}'.");
-                }
-            }
-        }
-
-        if (!hasExplicitRingBytes && finalDevices > minDevices)
-        {
-            checked
-            {
-                finalRingBytes += (finalDevices - minDevices) * DefaultRingBytes;
-            }
-        }
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = finalDevices,
-            [RingBytesBudgetKey] = finalRingBytes
-        };
-    }
-
-    public bool CheckSubset(
-        IEnumerable<IDeviceNode> boardDevices,
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        ValidationContext ctx,
-        SourceRef boardSource)
-    {
-        ArgumentNullException.ThrowIfNull(boardDevices);
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(ctx);
-        ArgumentNullException.ThrowIfNull(boardSource);
-
-        var used = AggregateUsage(boardDevices);
-        uint usedDevices = used[DevicesBudgetKey];
-        uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        uint usedRingBytes = used[RingBytesBudgetKey];
-        uint maxRingBytes = firmwareCapacity.GetValueOrDefault(RingBytesBudgetKey, 0u);
-        bool ok = true;
-
-        if (usedDevices > maxDevices)
-        {
-            ctx.Error(boardSource, "OSCFG_CONFIG_MISSING",
-                $"Board uses {usedDevices} ADC stream device(s), exceeding firmware capacity ({maxDevices}).");
-            ok = false;
-        }
-
-        if (usedRingBytes > maxRingBytes)
-        {
-            ctx.Error(boardSource, "OSCFG_CONFIG_MISSING",
-                $"Board uses {usedRingBytes} ADC stream ring byte(s), exceeding firmware capacity ({maxRingBytes}).");
-            ok = false;
-        }
-
-        return ok;
-    }
-
-    public IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices) =>
-        BuildStoragePools(firmwareCapacity, devices, cacheLineBytes: 0u);
-
-    public IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices,
-        uint cacheLineBytes)
-    {
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(devices);
-
-        var deviceList = devices as IReadOnlyList<IDeviceNode> ?? devices.ToArray();
-        uint effectiveCacheLine = FamilyDmaValidation.ResolveFamilyCacheLineBytes(cacheLineBytes, deviceList);
-
-        var pools = new List<FamilyStoragePool>();
-        uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (maxDevices == 0u)
-            return pools;
-
-        var devType = deviceList.FirstOrDefault(d => IsAdcStreamFamily(d.Family))?.Family.DeviceType ?? Ref.DeviceType;
-        pools.Add(new FamilyStoragePool(
-            Symbol: "g_os_adc_stream_devs",
-            ElementType: devType,
-            Count: maxDevices,
-            IsDevicePool: true,
-            FamilyName: Ref.Name,
-            CFamilyEnumMacro: CFamilyEnumMacro));
-
-        uint maxRingBytes = firmwareCapacity.GetValueOrDefault(RingBytesBudgetKey, 0u);
-        if (maxRingBytes > 0u)
-        {
-            pools.Add(new FamilyStoragePool(
-                Symbol: "g_os_adc_stream_ring_pool",
-                ElementType: U8Type,
-                Count: maxRingBytes,
-                Align: effectiveCacheLine,
-                MemoryDomain: null,
-                IsDevicePool: false,
-                FamilyName: Ref.Name,
-                CFamilyEnumMacro: CFamilyEnumMacro));
-        }
-
-        StorageLayoutBuilder.AppendMergedNamedDomainPools(
-            pools,
-            deviceList,
-            IsAdcStreamFamily,
-            baseSymbol: "g_os_adc_stream_storage",
-            elementType: U8Type,
-            minPoolAlign: effectiveCacheLine,
-            familyName: Ref.Name,
-            cFamilyEnumMacro: CFamilyEnumMacro);
-
-        return pools;
-    }
-
     public static bool IsAdcStreamFamily(FamilyRef? f) =>
-        f is not null && string.Equals(f.Name, "adc_stream", StringComparison.OrdinalIgnoreCase);
+        IsFamilyName(f, "adc_stream");
 }
 
-public abstract record AdcStreamNodeBase : DeviceNode, IAdcStreamNode, IBindableDeviceNode, IDmaTransportNode
+public abstract record AdcStreamNodeBase : DeviceNode, IAdcStreamNode, IBindableDeviceNode, IDmaTransportNode, IValidatedStorageNode
 {
+    private IChip? boundChip;
     private StorageRequest? ringStorage;
+    private (DeviceNode Owner, StorageRequest Ring)? lastValidatedStorage;
 
     protected AdcStreamNodeBase(
         string name,
@@ -374,6 +164,7 @@ public abstract record AdcStreamNodeBase : DeviceNode, IAdcStreamNode, IBindable
 
     public abstract byte ResolutionBits { get; }
     public abstract byte ChannelCount { get; }
+    public abstract byte DmaMasterId { get; }
     public abstract AdcInputMode InputMode { get; }
     public abstract uint FullScaleCode { get; }
     public abstract uint VrefUv { get; }
@@ -382,7 +173,7 @@ public abstract record AdcStreamNodeBase : DeviceNode, IAdcStreamNode, IBindable
 
     public bool UsesDmaTransport => true;
 
-    protected virtual IChip? Chip => null;
+    protected virtual IChip? Chip => boundChip;
     protected virtual IReadOnlyList<MemoryWindow> MemoryWindows => Chip?.MemoryWindows ?? [];
     public uint EffectiveCacheLineBytes => FamilyDmaValidation.ResolveDcacheLineBytes(Chip, MemoryWindows);
 
@@ -408,7 +199,20 @@ public abstract record AdcStreamNodeBase : DeviceNode, IAdcStreamNode, IBindable
         }
     }
 
-    public virtual IDeviceNode Bind(NodeBindContext ctx) => this with { };
+    public bool IsStorageValidated(StorageRequest request) =>
+        lastValidatedStorage is { } s &&
+        ReferenceEquals(s.Owner, this) &&
+        Equals(s.Ring, request);
+
+    public virtual IDeviceNode Bind(NodeBindContext ctx)
+    {
+        var clone = this with { };
+        if (ctx.Chip is not null)
+            clone.boundChip = ctx.Chip;
+        if (!ctx.IsRemapOnly)
+            clone.lastValidatedStorage = null;
+        return clone;
+    }
 
     public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
@@ -417,6 +221,7 @@ public abstract record AdcStreamNodeBase : DeviceNode, IAdcStreamNode, IBindable
         [
             new CField("resolution_bits", new CInt(ResolutionBits, CIntKind.U8)),
             new CField("channel_count", new CInt(ChannelCount, CIntKind.U8)),
+            new CField("dma_master_id", new CInt(DmaMasterId, CIntKind.U8)),
             new CField("input_mode", AdcFamily.MapInputMode(InputMode)),
             new CField("full_scale_code", new CInt(FullScaleCode, CIntKind.U32)),
             new CField("vref_uv", new CInt(VrefUv, CIntKind.U32)),
@@ -427,6 +232,7 @@ public abstract record AdcStreamNodeBase : DeviceNode, IAdcStreamNode, IBindable
     public override void Validate(ValidationContext ctx)
     {
         ArgumentNullException.ThrowIfNull(ctx);
+        lastValidatedStorage = null;
 
         FamilyDmaValidation.ValidateStandaloneDeviceName(ctx, Source, Name);
 
@@ -440,6 +246,28 @@ public abstract record AdcStreamNodeBase : DeviceNode, IAdcStreamNode, IBindable
         {
             ctx.Error(Source, "OSCFG_VALUE_RANGE",
                 $"ADC stream '{Name}' channelCount ({ChannelCount}) must be within 1..16.");
+        }
+
+        if (DmaMasterId is 0 or >= 64)
+        {
+            ctx.Error(Source, "OSCFG_DMA_DOMAIN",
+                $"ADC stream '{Name}' DMA streaming requires DmaMasterId within [1..63] (got {DmaMasterId}).");
+        }
+        else
+        {
+            FamilyDmaValidation.ValidateDirectionMaster(
+                ctx, Source, $"ADC stream '{Name}'", "RX", Driver, MemoryWindows,
+                DmaMasterId, (ushort)EffectiveCacheLineBytes);
+
+            if (RingStorage is { } ringReq && Storage.Contains(ringReq))
+            {
+                lastValidatedStorage = (this, ringReq);
+                FamilyDmaValidation.ValidateBufferPoolReachability(
+                    ctx, Source, $"ADC stream '{Name}'", "ring",
+                    Chip, MemoryWindows, RingMemoryDomain,
+                    1UL << DmaMasterId, $"DMA master ID {DmaMasterId}",
+                    EffectiveRingBytes);
+            }
         }
 
         if (!Enum.IsDefined(InputMode))

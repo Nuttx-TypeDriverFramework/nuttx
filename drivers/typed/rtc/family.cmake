@@ -1,7 +1,7 @@
-if(CONFIG_OS_RTC AND CONFIG_RTC)
-  message(FATAL_ERROR "CONFIG_OS_RTC (OS_FAMILY_RTC) cannot be enabled together with legacy CONFIG_RTC")
-endif()
-
-if(CONFIG_OS_RTC OR TYPED_HOST_ALL_FAMILIES)
+if(CONFIG_OS_RTC)
+  if(CONFIG_RTC)
+    message(FATAL_ERROR "CONFIG_OS_RTC (OS_FAMILY_RTC) cannot be enabled together with legacy CONFIG_RTC")
+  endif()
+  set(TYPED_NEED_MULTI_SESSION ON)
   list(APPEND TYPED_FAMILY_SRCS "${CMAKE_CURRENT_LIST_DIR}/rtc.c")
 endif()

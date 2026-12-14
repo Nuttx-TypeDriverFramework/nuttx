@@ -1,9 +1,7 @@
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
-#include <drivers/typed/core/internal.h>
+#include <drivers/typed/platform/platform_internal.h>
 
 #include <nuttx/typed/backend/mtd.h>
 #include <nuttx/typed/backend/mtd_storage.h>
@@ -33,11 +31,8 @@ typedef enum mtd_xip_state
   MTD_XIP_EXITING  = 3u
 } mtd_xip_state;
 
-#define MTD_SYNC_LOCK_MAGIC UINT32_C(0x4D54444C)
-
 /* Lock order (strict acyclic): g_mtd_registry.lock -> sync.session.lock.
  * sync.session.lock protects io_gate, xip_state, and cumulative counters.
- * port->initialized is accessed exclusively with __atomic_load_n / store_n.
  */
 typedef struct mtd_sync_priv
 {
@@ -45,8 +40,15 @@ typedef struct mtd_sync_priv
   os_typed_fifo_gate io_gate;     /* Fair FIFO gate (tag = mtd_io_op_kind) */
   os_mtd_info        cached_info; /* Immutable geometry cached at open() */
   mtd_xip_state      xip_state;   /* Single source of truth for XIP FSM */
-  uint32_t           lock_inited; /* MTD_SYNC_LOCK_MAGIC once initialized */
 } mtd_sync_priv;
+
+typedef struct mtd_reg_ctx
+{
+  os_typed_cb_ctx               base;
+  const os_device_desc         *dev;
+  os_mtd_backend               *hw;
+  const os_mtd_family_config_t *fcfg;
+} mtd_reg_ctx;
 
 _Static_assert(offsetof(mtd_sync_priv, sync) == 0u,
                "mtd_sync_priv.sync must be the first member");
@@ -73,27 +75,6 @@ static inline os_mtd_port *port_from_sync(os_typed_dev_sync *sync)
   mtd_sync_priv *priv = OS_CONTAINER_OF(sync, mtd_sync_priv, sync);
   return (os_mtd_port *)(uintptr_t)((uintptr_t)priv -
                                     offsetof(struct os_mtd_port, sync_storage));
-}
-
-static inline bool mtd_is_initialized_acq(const os_mtd_port *port)
-{
-  return __atomic_load_n(&port->initialized, __ATOMIC_ACQUIRE);
-}
-
-static bool mtd_node_in_reg_locked(const os_typed_reg_node *target)
-{
-  const os_typed_reg_node *cur = g_mtd_registry.head;
-
-  while (cur != NULL)
-    {
-      if (cur == target)
-        {
-          return true;
-        }
-      cur = cur->next;
-    }
-
-  return false;
 }
 
 static os_result acquire_mtd_op(os_mtd h, os_mtd_port **out_port)
@@ -127,7 +108,7 @@ static os_result mtd_try_claim_xip_locked(os_typed_fifo_gate *gate,
 
   (void)check_arg;
 
-  if (os_typed_session_is_closing_locked(&priv->sync.session))
+  if (os_typed_session_is_teardown_locked(&priv->sync.session))
     {
       return mtd_res(OS_CANCELLED);
     }
@@ -196,15 +177,72 @@ static void mtd_reset_pass1_drain(os_typed_dev_sync *sync)
   mtd_abort_waiters_and_hw(port_from_sync(sync), false);
 }
 
+static bool mtd_reg_is_busy_locked(const os_typed_dev_sync *sync,
+                                   const os_typed_cb_ctx *ctx)
+{
+  const mtd_sync_priv *priv = OS_CONTAINER_OF(sync, const mtd_sync_priv, sync);
+
+  (void)ctx;
+  return os_typed_fifo_gate_is_locked(&priv->io_gate);
+}
+
+static os_result mtd_reg_apply_locked(os_typed_dev_sync *sync,
+                                      os_typed_cb_ctx *base,
+                                      bool is_rereg)
+{
+  os_mtd_port *port = port_from_sync(sync);
+  mtd_sync_priv *priv = port_priv(port);
+  mtd_reg_ctx *ctx = OS_CONTAINER_OF(base, mtd_reg_ctx, base);
+  os_mtd_port *cur_owner = __atomic_load_n(&ctx->hw->owner, __ATOMIC_ACQUIRE);
+
+  if (cur_owner != NULL && cur_owner != port)
+    {
+      return mtd_res(OS_BUSY);
+    }
+
+  if (is_rereg)
+    {
+      os_mtd_backend *old_hw = port->hw;
+      if (old_hw != NULL && old_hw != ctx->hw)
+        {
+          __atomic_store_n(&old_hw->owner, NULL, __ATOMIC_RELEASE);
+        }
+    }
+  else
+    {
+      memset(port, 0, offsetof(struct os_mtd_port, sync_storage));
+      os_typed_fifo_gate_init(&priv->io_gate);
+    }
+
+  priv->xip_state = MTD_XIP_OFF;
+  memset(&priv->cached_info, 0, sizeof(priv->cached_info));
+  port->dev = ctx->dev;
+  port->hw = ctx->hw;
+  port->config = *ctx->fcfg;
+  __atomic_store_n(&ctx->hw->owner, port, __ATOMIC_RELEASE);
+  return OS_RESULT_OK;
+}
+
+static const os_typed_reg_ops g_mtd_reg_ops =
+{
+  .init_inplace    = NULL,
+  .destroy_inplace = NULL,
+  .is_busy_locked  = mtd_reg_is_busy_locked,
+  .apply_locked    = mtd_reg_apply_locked
+};
+
 static void mtd_reset_pass2(os_typed_dev_sync *sync)
 {
   os_mtd_port *port = port_from_sync(sync);
   mtd_sync_priv *priv = port_priv(port);
+  os_mtd_backend *hw;
   irqstate_t flags;
   bool was_open;
   bool was_xip;
+  bool was_quarantined;
+  bool teardown_ok = true;
 
-  if (!mtd_is_initialized_acq(port))
+  if (!os_typed_dev_is_ready_acq(&sync->slot_state))
     {
       return;
     }
@@ -212,163 +250,98 @@ static void mtd_reset_pass2(os_typed_dev_sync *sync)
   os_typed_session_wait_quiesce_force(&sync->session);
 
   flags = spin_lock_irqsave(&sync->session.lock);
-  was_open = os_typed_session_has_handle_locked(&sync->session);
+  was_open = os_typed_session_state_locked(&sync->session) !=
+             OS_TYPED_SESS_CLOSED;
   was_xip = (priv->xip_state == MTD_XIP_ACTIVE);
+  was_quarantined = os_typed_sync_is_quarantined(sync);
   priv->xip_state = MTD_XIP_OFF;
   os_typed_fifo_gate_init(&priv->io_gate);
   memset(&priv->cached_info, 0, sizeof(priv->cached_info));
+  hw = port->hw;
   spin_unlock_irqrestore(&sync->session.lock, flags);
 
-  if (was_open && port->hw != NULL && port->hw->ops != NULL)
+  if ((was_open || was_quarantined) && hw != NULL && hw->ops != NULL)
     {
-      if (was_xip && port->hw->ops->xip_exit != NULL)
+      if ((was_xip || was_quarantined) && hw->ops->xip_exit != NULL)
         {
-          (void)port->hw->ops->xip_exit(port->hw);
+          os_result xres = os_typed_norm_res(hw->ops->xip_exit(hw),
+                                             OS_DOMAIN_STORAGE);
+          teardown_ok = (xres.code == OS_OK);
         }
-      if (port->hw->ops->close != NULL)
+      if (teardown_ok && hw->ops->close != NULL)
         {
-          port->hw->ops->close(port->hw);
+          hw->ops->close(hw);
         }
     }
 
-  /* Publish initialized=false under session.lock without clearing sync_storage
-   * so concurrent os_mtd_backend_is_closing() readers never hit a torn lock.
-   * Zero fields before initialized strictly before os_typed_session_destroy()
-   * clears session.slot = 0u (establishes happens-before with re-register and
-   * preserves lock_inited & session.lock inside sync_storage).
-   */
+  os_typed_sync_set_quarantined(sync, !teardown_ok);
   flags = spin_lock_irqsave(&sync->session.lock);
-  __atomic_store_n(&port->initialized, false, __ATOMIC_RELEASE);
+  if (hw != NULL && teardown_ok)
+    {
+      __atomic_store_n(&hw->owner, NULL, __ATOMIC_RELEASE);
+    }
   spin_unlock_irqrestore(&sync->session.lock, flags);
 
-  memset(port, 0, offsetof(struct os_mtd_port, initialized));
+  /* Preserve sync_storage (including hw_quarantined and spinlock). */
+  memset(port, 0, offsetof(struct os_mtd_port, sync_storage));
   os_typed_session_destroy(&sync->session);
 }
 
 void os_mtd_family_reset(void)
 {
-  if (os_typed_in_bad_thread_context())
-    {
-      return;
-    }
-
   os_typed_reg_reset_two_pass(&g_mtd_registry,
                               mtd_reset_pass1_locked,
                               mtd_reset_pass1_drain,
-                              mtd_reset_pass2);
+                              mtd_reset_pass2,
+                              NULL);
 }
 
-os_mtd_port *os_mtd_backend_register(const os_device_desc *dev,
-                                     os_mtd_backend *hw)
+os_result os_mtd_register_device(const os_device_desc *dev,
+                                 os_mtd_backend *hw)
 {
   os_mtd_dev *mdev;
   os_mtd_port *port;
   const os_mtd_family_config_t *fcfg;
-  mtd_sync_priv *priv;
-  irqstate_t rflags;
-  irqstate_t sflags;
-  uint16_t slot;
-
-  if (dev == NULL || dev->runtime == NULL || dev->family_config == NULL ||
-      dev->family != OS_FAMILY_MTD || hw == NULL || hw->ops == NULL ||
-      hw->ops->get_info == NULL || hw->ops->read == NULL ||
-      hw->ops->write == NULL || hw->ops->erase == NULL)
-    {
-      return NULL;
-    }
+  mtd_reg_ctx ctx;
 
   if (os_typed_in_bad_thread_context())
     {
-      return NULL;
+      return mtd_res(OS_INVALID_CONTEXT);
+    }
+
+  if (dev == NULL || hw == NULL || hw->ops == NULL)
+    {
+      return mtd_res(OS_INVALID_ARGUMENT);
+    }
+  OS_TRY(os_typed_validate_reg_dev(dev, OS_FAMILY_MTD, OS_DOMAIN_STORAGE));
+  if (hw->ops->get_info == NULL || hw->ops->read == NULL ||
+      hw->ops->write == NULL || hw->ops->erase == NULL)
+    {
+      return mtd_res(OS_INVALID_ARGUMENT);
+    }
+
+  if ((hw->ops->xip_enter == NULL) != (hw->ops->xip_exit == NULL))
+    {
+      return mtd_res(OS_INVALID_ARGUMENT);
     }
 
   fcfg = (const os_mtd_family_config_t *)(uintptr_t)dev->family_config;
+  if (fcfg->flags != 0u)
+    {
+      return mtd_res(OS_INVALID_ARGUMENT);
+    }
+
   mdev = (os_mtd_dev *)(uintptr_t)dev->runtime;
   port = &mdev->port;
-  priv = port_priv(port);
-
-  rflags = spin_lock_irqsave(&g_mtd_registry.lock);
-  if (g_mtd_registry.resetting)
-    {
-      spin_unlock_irqrestore(&g_mtd_registry.lock, rflags);
-      return NULL;
-    }
-
-  if (mtd_is_initialized_acq(port))
-    {
-      if (priv->sync.reg_node.slot == 0u ||
-          os_typed_reg_find_locked(&g_mtd_registry,
-                                   priv->sync.reg_node.slot) !=
-            &priv->sync.reg_node)
-        {
-          spin_unlock_irqrestore(&g_mtd_registry.lock, rflags);
-          return NULL;
-        }
-
-      sflags = spin_lock_irqsave(&priv->sync.session.lock);
-      if (priv->sync.session.slot == 0u ||
-          os_typed_session_is_busy_for_reregister_locked(&priv->sync.session) ||
-          os_typed_fifo_gate_is_locked(&priv->io_gate))
-        {
-          spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-          spin_unlock_irqrestore(&g_mtd_registry.lock, rflags);
-          return NULL;
-        }
-
-      port->dev = dev;
-      port->hw = hw;
-      port->config = *fcfg;
-      priv->xip_state = MTD_XIP_OFF;
-      memset(&priv->cached_info, 0, sizeof(priv->cached_info));
-      spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-      spin_unlock_irqrestore(&g_mtd_registry.lock, rflags);
-      return port;
-    }
-
-  if (g_mtd_registry.next_slot == UINT16_MAX ||
-      mtd_node_in_reg_locked(&priv->sync.reg_node))
-    {
-      spin_unlock_irqrestore(&g_mtd_registry.lock, rflags);
-      return NULL;
-    }
-
-  slot = (uint16_t)(g_mtd_registry.next_slot + 1u);
-  if (priv->lock_inited != MTD_SYNC_LOCK_MAGIC)
-    {
-      (void)os_typed_session_init(&priv->sync.session, slot);
-      priv->lock_inited = MTD_SYNC_LOCK_MAGIC;
-      sflags = spin_lock_irqsave(&priv->sync.session.lock);
-    }
-  else
-    {
-      sflags = spin_lock_irqsave(&priv->sync.session.lock);
-      if (os_typed_session_is_busy_for_reregister_locked(&priv->sync.session) ||
-          os_typed_fifo_gate_is_locked(&priv->io_gate))
-        {
-          spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-          spin_unlock_irqrestore(&g_mtd_registry.lock, rflags);
-          return NULL;
-        }
-      os_typed_session_reinit_locked(&priv->sync.session, slot);
-    }
-
-  memset(port, 0, offsetof(struct os_mtd_port, initialized));
-  os_typed_fifo_gate_init(&priv->io_gate);
-  memset(&priv->cached_info, 0, sizeof(priv->cached_info));
-  priv->xip_state = MTD_XIP_OFF;
-  port->dev = dev;
-  port->hw = hw;
-  port->config = *fcfg;
-
-  g_mtd_registry.next_slot = slot;
-  priv->sync.reg_node.slot = slot;
-  priv->sync.reg_node.next = g_mtd_registry.head;
-  g_mtd_registry.head = &priv->sync.reg_node;
-
-  __atomic_store_n(&port->initialized, true, __ATOMIC_RELEASE);
-  spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-  spin_unlock_irqrestore(&g_mtd_registry.lock, rflags);
-  return port;
+  ctx.base._tag = 0u;
+  ctx.dev = dev;
+  ctx.hw = hw;
+  ctx.fcfg = fcfg;
+  return os_typed_reg_register_or_update(&g_mtd_registry,
+                                         &port_priv(port)->sync,
+                                         OS_DOMAIN_STORAGE,
+                                         &g_mtd_reg_ops,
+                                         &ctx.base);
 }
 
 bool os_mtd_backend_is_closing(const os_mtd_port *port)
@@ -377,16 +350,21 @@ bool os_mtd_backend_is_closing(const os_mtd_port *port)
   irqstate_t flags;
   bool closing = false;
 
-  if (port == NULL || !mtd_is_initialized_acq(port))
+  if (port == NULL)
     {
       return false;
     }
 
   priv = (mtd_sync_priv *)(uintptr_t)port->sync_storage;
-  flags = spin_lock_irqsave(&priv->sync.session.lock);
-  if (__atomic_load_n(&port->initialized, __ATOMIC_RELAXED))
+  if (!os_typed_dev_is_ready_acq(&priv->sync.slot_state))
     {
-      closing = os_typed_session_is_closing_locked(&priv->sync.session);
+      return false;
+    }
+
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  if (os_typed_dev_is_ready_acq(&priv->sync.slot_state))
+    {
+      closing = os_typed_session_is_teardown_locked(&priv->sync.session);
     }
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
   return closing;
@@ -408,31 +386,16 @@ os_result os_mtd_open_device(const struct os_device_desc *dev, os_mtd *out)
     {
       *out = OS_MTD_INVALID;
     }
-  if (dev == NULL || out == NULL)
-    {
-      return mtd_res(OS_INVALID_ARGUMENT);
-    }
-  if (os_typed_in_bad_thread_context())
-    {
-      return mtd_res(OS_INVALID_CONTEXT);
-    }
-  if (dev->family != OS_FAMILY_MTD)
-    {
-      return mtd_res(OS_TYPE_MISMATCH);
-    }
-  if (dev->state != OS_DEVICE_STATE_READY || dev->runtime == NULL)
-    {
-      return mtd_res(OS_UNAVAILABLE);
-    }
+  OS_TRY(os_typed_open_device_checked(dev, OS_FAMILY_MTD, OS_DOMAIN_STORAGE,
+                                      out != NULL ? &handle_u32 : NULL));
 
   mdev = (os_mtd_dev *)(uintptr_t)dev->runtime;
   port = &mdev->port;
-  if (!mtd_is_initialized_acq(port))
+  priv = port_priv(port);
+  if (!os_typed_dev_is_ready_acq(&priv->sync.slot_state))
     {
       return mtd_res(OS_UNAVAILABLE);
     }
-
-  priv = port_priv(port);
   res = os_typed_reg_begin_open(&g_mtd_registry, &priv->sync,
                                 OS_DOMAIN_STORAGE, &handle_u32);
   if (res.code != OS_OK)
@@ -507,6 +470,10 @@ os_result os_mtd_open(const os_mtd_alias *alias, os_mtd *out)
     {
       *out = OS_MTD_INVALID;
     }
+  if (os_typed_in_bad_thread_context())
+    {
+      return mtd_res(OS_INVALID_CONTEXT);
+    }
   if (alias == NULL || out == NULL)
     {
       return mtd_res(OS_INVALID_ARGUMENT);
@@ -526,7 +493,11 @@ os_result os_mtd_open_path(const char *path, os_mtd *out)
     {
       *out = OS_MTD_INVALID;
     }
-  if (out == NULL)
+  if (os_typed_in_bad_thread_context())
+    {
+      return mtd_res(OS_INVALID_CONTEXT);
+    }
+  if (path == NULL || out == NULL)
     {
       return mtd_res(OS_INVALID_ARGUMENT);
     }
@@ -570,7 +541,20 @@ os_result os_mtd_close(os_mtd mtd, os_deadline deadline)
 
   if (need_xip_exit && port->hw->ops->xip_exit != NULL)
     {
-      (void)port->hw->ops->xip_exit(port->hw);
+      os_result xres = os_typed_norm_res(port->hw->ops->xip_exit(port->hw),
+                                         OS_DOMAIN_STORAGE);
+      if (xres.code != OS_OK)
+        {
+          os_typed_waiter *wake;
+
+          flags = spin_lock_irqsave(&sync->session.lock);
+          port->error_count = os_typed_sat_add_u32(port->error_count, 1u);
+          priv->xip_state = MTD_XIP_ACTIVE;
+          wake = os_typed_session_cancel_close_locked(&sync->session);
+          spin_unlock_irqrestore(&sync->session.lock, flags);
+          os_typed_wq_post(wake);
+          return xres;
+        }
     }
 
   if (port->hw->ops->close != NULL)
@@ -630,7 +614,6 @@ os_result os_mtd_get_state(os_mtd mtd, os_mtd_state *out)
   out->write_bytes = port->write_bytes;
   out->erase_bytes = port->erase_bytes;
   out->error_count = port->error_count;
-  out->open        = os_typed_session_is_active_locked(&priv->sync.session);
   out->xip_active  = (priv->xip_state == MTD_XIP_ACTIVE);
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
@@ -728,9 +711,21 @@ static os_result mtd_exec_indirect(os_mtd mtd,
           port->erase_bytes += len;
         }
     }
-  else if (res.code != OS_CANCELLED)
+  else
     {
-      port->error_count = os_typed_sat_add_u32(port->error_count, 1u);
+      if (os_typed_session_is_resetting_locked(&priv->sync.session))
+        {
+          res = mtd_res(OS_UNAVAILABLE);
+        }
+      else if (os_typed_session_is_teardown_locked(&priv->sync.session))
+        {
+          res = mtd_res(OS_CANCELLED);
+        }
+
+      if (res.code != OS_CANCELLED)
+        {
+          port->error_count = os_typed_sat_add_u32(port->error_count, 1u);
+        }
     }
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 

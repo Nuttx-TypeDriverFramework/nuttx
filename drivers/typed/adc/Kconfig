@@ -5,3 +5,4 @@ config OS_ADC
 config OS_ADC_STREAM
 	bool
 	default n
+	depends on OS_DMA

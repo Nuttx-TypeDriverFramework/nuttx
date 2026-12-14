@@ -78,11 +78,6 @@ void      os_rtc_post_boot(void);
 /* ISR-safe alarm notification (backend MUST release its own spinlock first) */
 void      os_rtc_backend_on_alarm(os_rtc_backend *backend, uint8_t alarm_id);
 
-#ifndef __NuttX__
-typedef int (*os_rtc_host_clock_settime_fn)(int64_t unix_sec, uint32_t nsec);
-void os_rtc_host_set_clock_hook(os_rtc_host_clock_settime_fn fn);
-#endif
-
 #ifdef __cplusplus
 }
 #endif

@@ -5,6 +5,7 @@
 
 #include "host_runtime.h"
 
+#include <drivers/typed/core/thread_internal.h>
 #include <errno.h>
 #include <host_fault_inject.h>
 #include <limits.h>
@@ -13,6 +14,7 @@
 #include <nuttx/mutex.h>
 #include <nuttx/semaphore.h>
 #include <nuttx/spinlock.h>
+#include <nuttx/wdog.h>
 #include <stdalign.h>
 #include <string.h>
 
@@ -25,10 +27,12 @@ _Static_assert(sizeof(spinlock_t) >= sizeof(SRWLOCK) &&
                "spinlock_t must fit Win32 SRWLOCK");
 _Static_assert(sizeof(sem_t) >= sizeof(HANDLE),
                "sem_t must fit Win32 HANDLE");
-_Static_assert(sizeof(mutex_t) >= sizeof(HANDLE) + sizeof(uintptr_t),
-               "mutex_t must fit Win32 HANDLE and lock state");
+_Static_assert(sizeof(mutex_t) >= sizeof(HANDLE) + 2u * sizeof(uintptr_t),
+               "mutex_t must fit Win32 HANDLE, lock state, and owner TID");
+_Static_assert(sizeof(((os_typed_thread *)0)->opaque) >= sizeof(HANDLE),
+               "os_typed_thread.opaque must fit Win32 HANDLE");
 
-bool g_host_in_isr = false;
+_Thread_local bool g_host_in_isr = false;
 
 static _Thread_local int      g_tls_sem_init_err;
 static _Thread_local uint32_t g_tls_sem_init_count;
@@ -412,6 +416,48 @@ int nxsem_clockwait_uninterruptible(sem_t *sem, int clockid,
   return nxsem_timedwait_uninterruptible(sem, abstime);
 }
 
+static SRWLOCK g_host_mutex_init_lock = SRWLOCK_INIT;
+
+static HANDLE host_mutex_ensure_handle(mutex_t *mutex)
+{
+  uintptr_t raw;
+
+  if (mutex == NULL)
+    {
+      return NULL;
+    }
+
+  raw = __atomic_load_n(&mutex->opaque[0], __ATOMIC_ACQUIRE);
+  if (raw == 0u)
+    {
+      return NULL;
+    }
+  if (raw != UINTPTR_MAX)
+    {
+      return (HANDLE)raw;
+    }
+
+  AcquireSRWLockExclusive(&g_host_mutex_init_lock);
+  raw = __atomic_load_n(&mutex->opaque[0], __ATOMIC_ACQUIRE);
+  if (raw == UINTPTR_MAX)
+    {
+      HANDLE h = CreateSemaphoreW(NULL, 1, 1, NULL);
+      if (h != NULL)
+        {
+          raw = (uintptr_t)h;
+          __atomic_store_n(&mutex->opaque[2], 0u, __ATOMIC_RELAXED);
+          __atomic_store_n(&mutex->opaque[1], 0u, __ATOMIC_RELAXED);
+          __atomic_store_n(&mutex->opaque[0], raw, __ATOMIC_RELEASE);
+        }
+      else
+        {
+          raw = 0u;
+        }
+    }
+  ReleaseSRWLockExclusive(&g_host_mutex_init_lock);
+  return (HANDLE)raw;
+}
+
 int nxmutex_init(mutex_t *mutex)
 {
   HANDLE h;
@@ -427,28 +473,30 @@ int nxmutex_init(mutex_t *mutex)
       return -EINVAL;
     }
 
-  mutex->opaque[0] = (uintptr_t)h;
-  mutex->opaque[1] = 0u;
+  __atomic_store_n(&mutex->opaque[2], 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&mutex->opaque[1], 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&mutex->opaque[0], (uintptr_t)h, __ATOMIC_RELEASE);
   return 0;
 }
 
 int nxmutex_destroy(mutex_t *mutex)
 {
-  HANDLE h;
+  uintptr_t raw;
 
   if (mutex == NULL)
     {
       return -EINVAL;
     }
 
-  h = (HANDLE)mutex->opaque[0];
-  if (h != NULL)
+  raw = __atomic_load_n(&mutex->opaque[0], __ATOMIC_ACQUIRE);
+  if (raw != 0u && raw != UINTPTR_MAX)
     {
-      CloseHandle(h);
+      CloseHandle((HANDLE)raw);
     }
 
-  mutex->opaque[0] = 0u;
-  mutex->opaque[1] = 0u;
+  __atomic_store_n(&mutex->opaque[0], 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&mutex->opaque[2], 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&mutex->opaque[1], 0u, __ATOMIC_RELEASE);
   return 0;
 }
 
@@ -457,7 +505,8 @@ int nxmutex_lock(mutex_t *mutex)
   HANDLE h;
   int inj_err = 0;
 
-  if (mutex == NULL || mutex->opaque[0] == 0u)
+  h = host_mutex_ensure_handle(mutex);
+  if (h == NULL)
     {
       return -EINVAL;
     }
@@ -467,13 +516,14 @@ int nxmutex_lock(mutex_t *mutex)
       return inj_err;
     }
 
-  h = (HANDLE)mutex->opaque[0];
   if (WaitForSingleObject(h, INFINITE) != WAIT_OBJECT_0)
     {
       return -EINVAL;
     }
 
-  InterlockedExchange((volatile LONG *)&mutex->opaque[1], 1);
+  __atomic_store_n(&mutex->opaque[2], (uintptr_t)GetCurrentThreadId(),
+                   __ATOMIC_RELAXED);
+  __atomic_store_n(&mutex->opaque[1], 1u, __ATOMIC_RELEASE);
   return 0;
 }
 
@@ -482,16 +532,18 @@ int nxmutex_trylock(mutex_t *mutex)
   HANDLE h;
   DWORD rc;
 
-  if (mutex == NULL || mutex->opaque[0] == 0u)
+  h = host_mutex_ensure_handle(mutex);
+  if (h == NULL)
     {
       return -EINVAL;
     }
 
-  h = (HANDLE)mutex->opaque[0];
   rc = WaitForSingleObject(h, 0u);
   if (rc == WAIT_OBJECT_0)
     {
-      InterlockedExchange((volatile LONG *)&mutex->opaque[1], 1);
+      __atomic_store_n(&mutex->opaque[2], (uintptr_t)GetCurrentThreadId(),
+                       __ATOMIC_RELAXED);
+      __atomic_store_n(&mutex->opaque[1], 1u, __ATOMIC_RELEASE);
       return 0;
     }
 
@@ -502,24 +554,300 @@ int nxmutex_unlock(mutex_t *mutex)
 {
   HANDLE h;
 
-  if (mutex == NULL || mutex->opaque[0] == 0u)
+  h = host_mutex_ensure_handle(mutex);
+  if (h == NULL)
     {
       return -EINVAL;
     }
 
-  h = (HANDLE)mutex->opaque[0];
-  InterlockedExchange((volatile LONG *)&mutex->opaque[1], 0);
+  __atomic_store_n(&mutex->opaque[2], 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&mutex->opaque[1], 0u, __ATOMIC_RELEASE);
   return ReleaseSemaphore(h, 1, NULL) ? 0 : -EINVAL;
 }
 
 bool nxmutex_is_locked(mutex_t *mutex)
 {
-  if (mutex == NULL || mutex->opaque[0] == 0u)
+  uintptr_t raw;
+
+  if (mutex == NULL)
     {
       return false;
     }
 
-  return InterlockedCompareExchange((volatile LONG *)&mutex->opaque[1], 0, 0) != 0;
+  raw = __atomic_load_n(&mutex->opaque[0], __ATOMIC_ACQUIRE);
+  if (raw == 0u || raw == UINTPTR_MAX)
+    {
+      return false;
+    }
+
+  return __atomic_load_n(&mutex->opaque[1], __ATOMIC_ACQUIRE) != 0u;
+}
+
+bool nxmutex_is_hold(mutex_t *mutex)
+{
+  uintptr_t raw;
+
+  if (mutex == NULL)
+    {
+      return false;
+    }
+
+  raw = __atomic_load_n(&mutex->opaque[0], __ATOMIC_ACQUIRE);
+  if (raw == 0u || raw == UINTPTR_MAX)
+    {
+      return false;
+    }
+
+  if (__atomic_load_n(&mutex->opaque[1], __ATOMIC_ACQUIRE) == 0u)
+    {
+      return false;
+    }
+
+  return __atomic_load_n(&mutex->opaque[2], __ATOMIC_RELAXED) ==
+         (uintptr_t)GetCurrentThreadId();
+}
+
+static DWORD WINAPI host_thread_trampoline(LPVOID param)
+{
+  os_typed_thread_task *task = (os_typed_thread_task *)param;
+
+  if (task != NULL && task->run != NULL)
+    {
+      task->run(task);
+    }
+  return 0u;
+}
+
+#define HOST_THREAD_SPAWN_TRACK_SLOTS 16u
+
+typedef struct host_thread_spawn_entry
+{
+  char     name[32];
+  uint32_t count;
+} host_thread_spawn_entry;
+
+static SRWLOCK g_host_spawn_lock = SRWLOCK_INIT;
+static host_thread_spawn_entry g_host_spawn_entries[HOST_THREAD_SPAWN_TRACK_SLOTS];
+static uint32_t g_host_spawn_total;
+
+static void host_thread_record_spawn(const char *name)
+{
+  uint32_t i;
+
+  AcquireSRWLockExclusive(&g_host_spawn_lock);
+  g_host_spawn_total++;
+  if (name != NULL && name[0] != '\0')
+    {
+      for (i = 0u; i < HOST_THREAD_SPAWN_TRACK_SLOTS; i++)
+        {
+          if (g_host_spawn_entries[i].name[0] == '\0')
+            {
+              size_t len = strlen(name);
+              if (len >= sizeof(g_host_spawn_entries[i].name))
+                {
+                  len = sizeof(g_host_spawn_entries[i].name) - 1u;
+                }
+              memcpy(g_host_spawn_entries[i].name, name, len);
+              g_host_spawn_entries[i].name[len] = '\0';
+              g_host_spawn_entries[i].count = 1u;
+              break;
+            }
+          if (strcmp(g_host_spawn_entries[i].name, name) == 0)
+            {
+              g_host_spawn_entries[i].count++;
+              break;
+            }
+        }
+    }
+  ReleaseSRWLockExclusive(&g_host_spawn_lock);
+}
+
+uint32_t host_thread_spawn_count(const char *name)
+{
+  uint32_t count = 0u;
+  uint32_t i;
+
+  AcquireSRWLockExclusive(&g_host_spawn_lock);
+  if (name == NULL || name[0] == '\0')
+    {
+      count = g_host_spawn_total;
+    }
+  else
+    {
+      for (i = 0u; i < HOST_THREAD_SPAWN_TRACK_SLOTS; i++)
+        {
+          if (g_host_spawn_entries[i].name[0] != '\0' &&
+              strcmp(g_host_spawn_entries[i].name, name) == 0)
+            {
+              count = g_host_spawn_entries[i].count;
+              break;
+            }
+        }
+    }
+  ReleaseSRWLockExclusive(&g_host_spawn_lock);
+  return count;
+}
+
+void host_thread_reset_spawn_count(void)
+{
+  AcquireSRWLockExclusive(&g_host_spawn_lock);
+  memset(g_host_spawn_entries, 0, sizeof(g_host_spawn_entries));
+  g_host_spawn_total = 0u;
+  ReleaseSRWLockExclusive(&g_host_spawn_lock);
+}
+
+bool os_typed_thread_priority_valid(int priority)
+{
+  return priority >= 1 && priority <= 255;
+}
+
+bool os_typed_thread_spawn(os_typed_thread *th,
+                           const char *name,
+                           int priority,
+                           uint32_t stack_bytes,
+                           os_typed_thread_task *task)
+{
+  HANDLE h;
+
+  if (th == NULL || task == NULL || task->run == NULL ||
+      !os_typed_thread_priority_valid(priority))
+    {
+      return false;
+    }
+
+  memset(th, 0, sizeof(*th));
+  h = CreateThread(NULL, (SIZE_T)stack_bytes, host_thread_trampoline,
+                   task, 0u, NULL);
+  if (h == NULL)
+    {
+      return false;
+    }
+
+  th->opaque[0] = (uint64_t)(uintptr_t)h;
+  th->active = true;
+  host_thread_record_spawn(name);
+  return true;
+}
+
+void os_typed_thread_join(os_typed_thread *th)
+{
+  HANDLE h;
+
+  if (th == NULL || !th->active)
+    {
+      return;
+    }
+
+  h = (HANDLE)(uintptr_t)th->opaque[0];
+  if (h != NULL)
+    {
+      (void)WaitForSingleObject(h, INFINITE);
+      CloseHandle(h);
+    }
+
+  memset(th, 0, sizeof(*th));
+}
+
+uintptr_t os_typed_thread_self(void)
+{
+  return (uintptr_t)GetCurrentThreadId();
+}
+
+static SRWLOCK g_host_wdog_lock = SRWLOCK_INIT;
+static struct wdog_s *g_host_wdog_head;
+static uint64_t g_host_wdog_tick;
+
+static void host_wdog_unlink_locked(struct wdog_s *wdog)
+{
+  struct wdog_s **pp = &g_host_wdog_head;
+
+  while (*pp != NULL)
+    {
+      if (*pp == wdog)
+        {
+          *pp = wdog->next;
+          break;
+        }
+      pp = &(*pp)->next;
+    }
+  wdog->next = NULL;
+  wdog->active = false;
+}
+
+int wd_start(struct wdog_s *wdog, int32_t delay, wdentry_t wdentry,
+             wdparm_t arg)
+{
+  if (wdog == NULL || wdentry == NULL || delay < 0)
+    {
+      return -EINVAL;
+    }
+
+  AcquireSRWLockExclusive(&g_host_wdog_lock);
+  host_wdog_unlink_locked(wdog);
+  wdog->cb = wdentry;
+  wdog->arg = arg;
+  wdog->expire_tick = g_host_wdog_tick + (uint64_t)delay;
+  wdog->active = true;
+  wdog->next = g_host_wdog_head;
+  g_host_wdog_head = wdog;
+  ReleaseSRWLockExclusive(&g_host_wdog_lock);
+  return 0;
+}
+
+int wd_cancel(struct wdog_s *wdog)
+{
+  if (wdog == NULL)
+    {
+      return -EINVAL;
+    }
+
+  AcquireSRWLockExclusive(&g_host_wdog_lock);
+  host_wdog_unlink_locked(wdog);
+  ReleaseSRWLockExclusive(&g_host_wdog_lock);
+  return 0;
+}
+
+void host_wdog_advance_ticks(uint32_t ticks)
+{
+  uint64_t now;
+
+  AcquireSRWLockExclusive(&g_host_wdog_lock);
+  g_host_wdog_tick += (uint64_t)ticks;
+  now = g_host_wdog_tick;
+  for (;;)
+    {
+      struct wdog_s **pp = &g_host_wdog_head;
+      wdentry_t cb = NULL;
+      wdparm_t arg = 0u;
+
+      while (*pp != NULL)
+        {
+          struct wdog_s *cur = *pp;
+          if (cur->active && cur->expire_tick <= now)
+            {
+              *pp = cur->next;
+              cur->next = NULL;
+              cur->active = false;
+              cb = cur->cb;
+              arg = cur->arg;
+              break;
+            }
+          pp = &cur->next;
+        }
+      if (cb == NULL)
+        {
+          break;
+        }
+      ReleaseSRWLockExclusive(&g_host_wdog_lock);
+      {
+        bool prev_isr = g_host_in_isr;
+        g_host_in_isr = true;
+        cb(arg);
+        g_host_in_isr = prev_isr;
+      }
+      AcquireSRWLockExclusive(&g_host_wdog_lock);
+    }
+  ReleaseSRWLockExclusive(&g_host_wdog_lock);
 }
 
 #define HOST_FS_MAX_BLK_SLOTS 16u
@@ -701,4 +1029,62 @@ void host_fs_reset_blockdrivers(void)
   AcquireSRWLockExclusive(&g_host_blk_lock);
   memset(g_host_blk_slots, 0, sizeof(g_host_blk_slots));
   ReleaseSRWLockExclusive(&g_host_blk_lock);
+}
+
+static host_clock_settime_hook_fn g_host_clock_settime_hook;
+static host_fs_mount_hook_fn g_host_fs_mount_hook;
+static host_fs_umount2_hook_fn g_host_fs_umount2_hook;
+
+void host_set_clock_settime_hook(host_clock_settime_hook_fn fn)
+{
+  __atomic_store_n(&g_host_clock_settime_hook, fn, __ATOMIC_RELEASE);
+}
+
+int clock_settime(clockid_t clockid, const struct timespec *tp)
+{
+  host_clock_settime_hook_fn hook;
+
+  if (clockid != CLOCK_REALTIME || tp == NULL ||
+      tp->tv_sec < 0 || tp->tv_nsec < 0 || tp->tv_nsec >= 1000000000L)
+    {
+      return -1;
+    }
+
+  hook = __atomic_load_n(&g_host_clock_settime_hook, __ATOMIC_ACQUIRE);
+  return hook != NULL ? hook((int64_t)tp->tv_sec, (uint32_t)tp->tv_nsec) : 0;
+}
+
+void host_fs_set_mount_hooks(host_fs_mount_hook_fn mount_fn,
+                             host_fs_umount2_hook_fn umount2_fn)
+{
+  __atomic_store_n(&g_host_fs_mount_hook, mount_fn, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_host_fs_umount2_hook, umount2_fn, __ATOMIC_RELEASE);
+}
+
+int nx_mount(FAR const char *source, FAR const char *target,
+             FAR const char *filesystemtype, unsigned long mountflags,
+             FAR const void *data)
+{
+  host_fs_mount_hook_fn hook =
+    __atomic_load_n(&g_host_fs_mount_hook, __ATOMIC_ACQUIRE);
+
+  if (hook != NULL)
+    {
+      return hook(source, target, filesystemtype, mountflags, data);
+    }
+
+  return -ENOSYS;
+}
+
+int nx_umount2(FAR const char *target, unsigned int flags)
+{
+  host_fs_umount2_hook_fn hook =
+    __atomic_load_n(&g_host_fs_umount2_hook, __ATOMIC_ACQUIRE);
+
+  if (hook != NULL)
+    {
+      return hook(target, flags);
+    }
+
+  return -ENOSYS;
 }

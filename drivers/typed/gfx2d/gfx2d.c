@@ -1,10 +1,8 @@
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
-#include <drivers/typed/core/internal.h>
 #include <drivers/typed/core/multi_session.h>
+#include <drivers/typed/platform/platform_internal.h>
 
 #include <nuttx/typed/backend/gfx2d.h>
 #include <nuttx/typed/backend/gfx2d_storage.h>
@@ -15,39 +13,26 @@
 #include <nuttx/typed/surface.h>
 #include <string.h>
 
-#define GFX2D_KNOWN_FMT_MASK \
-  (OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_RGB565) | \
-   OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_RGB888) | \
-   OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_XRGB8888) | \
-   OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_ARGB8888) | \
-   OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_ARGB1555) | \
-   OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_ARGB4444) | \
-   OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_A8) | \
-   OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_BGR888) | \
-   OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_XBGR8888) | \
-   OS_PIXEL_FMT_BIT(OS_PIXEL_FMT_ABGR8888))
-
 /* Lock hierarchy (strictly monotone across all paths):
- *   msess.lifecycle_lock < hw_gate
- *     < g_gfx2d_reg.reg.lock < msess.lock < backend internal lock
+ *   gate.msess.lifecycle_lock < gate.gate
+ *     < g_gfx2d_reg.reg.lock < gate.msess.lock < backend internal lock
  */
 
 typedef struct gfx2d_sync_priv
 {
-  os_typed_msess_dev  msess;
-  os_typed_fifo_gate  hw_gate;
+  os_typed_msess_gate gate;
   os_typed_wait_queue batch_waiters;
   uint16_t            hw_surface_align;
 } gfx2d_sync_priv;
 
 typedef struct gfx2d_reg_pending
 {
-  os_typed_msess_reg_ctx base;
-  os_gfx2d_dev          *d;
-  os_gfx2d_backend      *backend;
-  uint16_t               raw_surf_align;
-  uint16_t               raw_src_align;
-  uint16_t               eff_align;
+  os_typed_cb_ctx   base;
+  os_gfx2d_dev     *d;
+  os_gfx2d_backend *backend;
+  uint16_t          raw_surf_align;
+  uint16_t          raw_src_align;
+  uint16_t          eff_align;
 } gfx2d_reg_pending;
 
 typedef struct gfx2d_resolved_dst
@@ -83,6 +68,8 @@ typedef struct gfx2d_resolved_cmd
 } gfx2d_resolved_cmd;
 
 _Static_assert(sizeof(os_gfx2d) == 4u, "os_gfx2d handle must be 4 bytes");
+_Static_assert(offsetof(gfx2d_sync_priv, gate) == 0u,
+               "gfx2d_sync_priv.gate must sit at offset 0");
 _Static_assert(sizeof(gfx2d_sync_priv) <=
                  sizeof(((struct os_gfx2d_dev *)0)->sync_storage),
                "os_gfx2d_dev.sync_storage too small for gfx2d_sync_priv");
@@ -118,7 +105,7 @@ static inline const gfx2d_sync_priv *dev_priv_const(const os_gfx2d_dev *d)
 
 static inline os_gfx2d_dev *dev_from_msess(os_typed_msess_dev *m)
 {
-  gfx2d_sync_priv *priv = OS_CONTAINER_OF(m, gfx2d_sync_priv, msess);
+  gfx2d_sync_priv *priv = OS_CONTAINER_OF(m, gfx2d_sync_priv, gate.msess);
   return (os_gfx2d_dev *)(uintptr_t)(
     (uintptr_t)priv - offsetof(struct os_gfx2d_dev, sync_storage));
 }
@@ -147,7 +134,7 @@ static os_result acquire_session_op(os_gfx2d handle,
 static inline void release_session_op(os_gfx2d_dev *d,
                                       os_typed_msess_node *node)
 {
-  os_typed_msess_release_op(&dev_priv(d)->msess, node);
+  os_typed_msess_release_op(&dev_priv(d)->gate.msess, node);
 }
 
 /* =========================================================================
@@ -158,10 +145,32 @@ static inline void release_session_op(os_gfx2d_dev *d,
 static os_result gfx2d_on_first_open(os_typed_msess_dev *msess,
                                      os_typed_msess_node *first_node)
 {
-  gfx2d_sync_priv *priv = OS_CONTAINER_OF(msess, gfx2d_sync_priv, msess);
+  gfx2d_sync_priv *priv = OS_CONTAINER_OF(msess, gfx2d_sync_priv, gate.msess);
   os_gfx2d_dev *d = dev_from_msess(msess);
+  bool faulted;
   irqstate_t flags;
   (void)first_node;
+
+  flags = spin_lock_irqsave(&msess->lock);
+  faulted = d->faulted;
+  spin_unlock_irqrestore(&msess->lock, flags);
+
+  if (faulted)
+    {
+      if (d->hw->ops->abort_hw == NULL ||
+          os_typed_norm_res(d->hw->ops->abort_hw(d->hw),
+                            OS_DOMAIN_GFX2D).code != OS_OK)
+        {
+          return gfx2d_res(OS_IO_ERROR);
+        }
+      if (d->hw->ops->session_close != NULL)
+        {
+          d->hw->ops->session_close(d->hw);
+        }
+      flags = spin_lock_irqsave(&msess->lock);
+      d->faulted = false;
+      spin_unlock_irqrestore(&msess->lock, flags);
+    }
 
   if (d->hw->ops->session_open != NULL)
     {
@@ -171,7 +180,7 @@ static os_result gfx2d_on_first_open(os_typed_msess_dev *msess,
     }
 
   flags = spin_lock_irqsave(&msess->lock);
-  os_typed_fifo_gate_init(&priv->hw_gate);
+  os_typed_fifo_gate_init(&priv->gate.gate);
   os_typed_wq_init(&priv->batch_waiters);
   d->chunk_index = 0u;
   d->chunk_len = 0u;
@@ -180,7 +189,6 @@ static os_result gfx2d_on_first_open(os_typed_msess_dev *msess,
   d->batch_hw_running = false;
   d->batch_cancel_req = false;
   d->batch_err = OS_RESULT_OK;
-  d->faulted = false;
   spin_unlock_irqrestore(&msess->lock, flags);
   return OS_RESULT_OK;
 }
@@ -188,26 +196,47 @@ static os_result gfx2d_on_first_open(os_typed_msess_dev *msess,
 static void gfx2d_on_last_close(os_typed_msess_dev *msess)
 {
   os_gfx2d_dev *d = dev_from_msess(msess);
-  bool in_reset = !__atomic_load_n(&msess->initialized, __ATOMIC_ACQUIRE);
+  bool need_abort;
+  bool abort_ok = true;
   irqstate_t flags;
 
-  /* Preserve d->faulted until AFTER session_close() so backend recovery hooks
-   * can observe the fault latch.
+  flags = spin_lock_irqsave(&msess->lock);
+  need_abort = !msess->registered || d->faulted ||
+               os_typed_msess_is_quarantined(msess);
+  spin_unlock_irqrestore(&msess->lock, flags);
+
+  /* Run abort_hw() (during family reset or faulted state) and fail closed
+   * if abort_hw() fails so session_close() does not gate clocks under live
+   * hardware DMA and d->faulted / quarantine remain latched.
    */
   if (d->hw != NULL && d->hw->ops != NULL)
     {
-      if (in_reset && d->hw->ops->abort_hw != NULL)
+      if (need_abort && d->hw->ops->abort_hw != NULL)
         {
-          (void)d->hw->ops->abort_hw(d->hw);
+          os_result ares = os_typed_norm_res(d->hw->ops->abort_hw(d->hw),
+                                             OS_DOMAIN_GFX2D);
+          abort_ok = (ares.code == OS_OK);
         }
-      if (d->hw->ops->session_close != NULL)
+      if ((!need_abort || abort_ok) && d->hw->ops->session_close != NULL)
         {
           d->hw->ops->session_close(d->hw);
         }
     }
 
   flags = spin_lock_irqsave(&msess->lock);
-  d->faulted = false;
+  if (!need_abort || abort_ok)
+    {
+      d->faulted = false;
+      os_typed_msess_set_quarantined(msess, false);
+    }
+  else
+    {
+      d->faulted = true;
+      if (!msess->registered)
+        {
+          os_typed_msess_set_quarantined(msess, true);
+        }
+    }
   d->batch_active = false;
   d->batch_hw_running = false;
   d->batch_cancel_req = false;
@@ -219,19 +248,19 @@ static os_typed_waiter *gfx2d_on_abort_session_locked(
   os_typed_msess_node *node,
   bool *out_need_post)
 {
-  gfx2d_sync_priv *priv = OS_CONTAINER_OF(msess, gfx2d_sync_priv, msess);
+  gfx2d_sync_priv *priv = OS_CONTAINER_OF(msess, gfx2d_sync_priv, gate.msess);
   os_gfx2d_dev *d = dev_from_msess(msess);
   os_typed_waiter *ready = NULL;
   os_typed_waiter **tail = &ready;
+  bool was_owner = false;
 
   *out_need_post = false;
   os_typed_wq_splice(&tail,
-                     os_typed_fifo_gate_abort_tag_locked(
-                       &priv->hw_gate, (uintptr_t)node, true,
-                       OS_TYPED_WAIT_CANCELLED));
+                     os_typed_msess_gate_abort_session_locked(&priv->gate,
+                                                              node,
+                                                              &was_owner));
 
-  if (os_typed_fifo_gate_owner_locked(&priv->hw_gate) == (uintptr_t)node &&
-      d->batch_active && !d->batch_cancel_req)
+  if (was_owner && d->batch_active && !d->batch_cancel_req)
     {
       d->batch_cancel_req = true;
       os_typed_wq_splice(&tail,
@@ -244,22 +273,35 @@ static os_typed_waiter *gfx2d_on_abort_session_locked(
 
 static void gfx2d_on_reset_destroy(os_typed_msess_dev *msess)
 {
-  gfx2d_sync_priv *priv = OS_CONTAINER_OF(msess, gfx2d_sync_priv, msess);
+  gfx2d_sync_priv *priv = OS_CONTAINER_OF(msess, gfx2d_sync_priv, gate.msess);
   os_gfx2d_dev *d = dev_from_msess(msess);
   irqstate_t flags = spin_lock_irqsave(&msess->lock);
 
-  os_typed_fifo_gate_init(&priv->hw_gate);
+  os_typed_fifo_gate_init(&priv->gate.gate);
   os_typed_wq_init(&priv->batch_waiters);
   d->batch_active = false;
   d->batch_hw_running = false;
   d->batch_cancel_req = false;
-  d->faulted = false;
-  if (d->hw != NULL)
+  if (!os_typed_msess_is_quarantined(msess))
     {
-      __atomic_store_n(&d->hw->owner, NULL, __ATOMIC_RELEASE);
-      d->hw = NULL;
+      d->faulted = false;
+      if (d->hw != NULL)
+        {
+          __atomic_store_n(&d->hw->owner, NULL, __ATOMIC_RELEASE);
+          d->hw = NULL;
+        }
     }
   spin_unlock_irqrestore(&msess->lock, flags);
+}
+
+static bool gfx2d_needs_reset_close(os_typed_msess_dev *msess)
+{
+  os_gfx2d_dev *d = dev_from_msess(msess);
+  irqstate_t flags = spin_lock_irqsave(&msess->lock);
+  bool faulted = d->faulted;
+
+  spin_unlock_irqrestore(&msess->lock, flags);
+  return faulted;
 }
 
 static const os_typed_msess_ops g_gfx2d_msess_ops =
@@ -268,23 +310,18 @@ static const os_typed_msess_ops g_gfx2d_msess_ops =
   .on_last_close           = gfx2d_on_last_close,
   .on_abort_session_locked = gfx2d_on_abort_session_locked,
   .on_reset_destroy        = gfx2d_on_reset_destroy,
+  .needs_reset_close       = gfx2d_needs_reset_close,
   .timeout_policy          = OS_TYPED_MSESS_KEEP_CLOSING
 };
 
-static os_result gfx2d_gate_check_locked(os_typed_fifo_gate *gate,
-                                         uintptr_t tag,
-                                         uint32_t start_abort_seq,
+static os_result gfx2d_gate_check_locked(os_typed_msess_gate *g,
+                                         os_typed_msess_node *node,
                                          bool post_grant)
 {
-  gfx2d_sync_priv *priv = OS_CONTAINER_OF(gate, gfx2d_sync_priv, hw_gate);
-  const os_gfx2d_dev *d = dev_from_msess(&priv->msess);
-  const os_typed_msess_node *node = (const os_typed_msess_node *)tag;
+  const os_gfx2d_dev *d = dev_from_msess(&g->msess);
+  (void)node;
   (void)post_grant;
 
-  if (os_typed_msess_is_aborted_locked(node, start_abort_seq))
-    {
-      return gfx2d_res(OS_CANCELLED);
-    }
   if (d->faulted)
     {
       return gfx2d_err(OS_IO_ERROR, OS_GFX2D_ERR_ABORT_TIMEOUT);
@@ -298,14 +335,14 @@ static os_result acquire_hw_owner(os_gfx2d_dev *d,
                                   os_deadline deadline)
 {
   gfx2d_sync_priv *priv = dev_priv(d);
-  os_result res = os_typed_fifo_gate_acquire(&priv->hw_gate, &priv->msess.lock,
-                                             (uintptr_t)node, start_abort_seq,
-                                             deadline, OS_DOMAIN_GFX2D,
-                                             gfx2d_gate_check_locked);
+  os_result res = os_typed_msess_gate_acquire(&priv->gate, node,
+                                              start_abort_seq, deadline,
+                                              OS_DOMAIN_GFX2D,
+                                              gfx2d_gate_check_locked);
 
   if (res.code == OS_CANCELLED || res.code == OS_TIMEOUT)
     {
-      irqstate_t flags = spin_lock_irqsave(&priv->msess.lock);
+      irqstate_t flags = spin_lock_irqsave(&priv->gate.msess.lock);
       if (res.code == OS_CANCELLED)
         {
           d->abort_count = os_typed_sat_add_u32(d->abort_count, 1u);
@@ -314,7 +351,7 @@ static os_result acquire_hw_owner(os_gfx2d_dev *d,
         {
           d->timeout_count = os_typed_sat_add_u32(d->timeout_count, 1u);
         }
-      spin_unlock_irqrestore(&priv->msess.lock, flags);
+      spin_unlock_irqrestore(&priv->gate.msess.lock, flags);
     }
 
   return res;
@@ -322,7 +359,7 @@ static os_result acquire_hw_owner(os_gfx2d_dev *d,
 
 static inline void release_hw_owner(gfx2d_sync_priv *priv)
 {
-  os_typed_fifo_gate_release(&priv->hw_gate, &priv->msess.lock);
+  os_typed_msess_gate_release(&priv->gate);
 }
 
 /* =========================================================================
@@ -386,10 +423,10 @@ static bool src_dst_overlap_safe(const gfx2d_resolved_src *src,
                  (size_t)dst_rect.width * (size_t)src->bpp;
   size_t len_d = (size_t)(dst_rect.height - 1u) * (size_t)dst->stride_bytes +
                  (size_t)dst_rect.width * (size_t)dst->bpp;
-  uintptr_t end_s = src->pixel_addr + (len_s - 1u);
-  uintptr_t end_d = dst->pixel_addr + (len_d - 1u);
-
-  if (end_s < dst->pixel_addr || end_d < src->pixel_addr) { return true; }
+  if (!os_typed_spans_overlap(src->pixel_addr, len_s, dst->pixel_addr, len_d))
+    {
+      return true;
+    }
 
   if (src->pixel_addr == dst->pixel_addr &&
       src->stride_bytes == dst->stride_bytes && src->bpp == dst->bpp)
@@ -417,8 +454,6 @@ static os_result validate_and_resolve_dst(const os_gfx2d_dev *d,
                                           gfx2d_resolved_dst *out_dst)
 {
   uint32_t bpp = 0u;
-  uint32_t eff;
-  uint32_t nat;
   uint32_t req;
   os_result res;
 
@@ -449,9 +484,8 @@ static os_result validate_and_resolve_dst(const os_gfx2d_dev *d,
   res = check_stride_caps(d, dst->stride_bytes, rect.width, bpp);
   if (res.code != OS_OK) { return res; }
 
-  eff = os_surface_effective_align((uint32_t)dev_priv_const(d)->hw_surface_align);
-  nat = os_pixel_format_natural_align(dst->format);
-  req = (eff == 0u || nat == 0u) ? 0u : ((nat > eff) ? nat : eff);
+  req = os_surface_format_align((uint32_t)dev_priv_const(d)->hw_surface_align,
+                                dst->format);
 
   res = os_surface_resolve_bus_region(d->hw->dma_master_id, dst, rect, req,
                                       true, OS_DOMAIN_GFX2D,
@@ -902,17 +936,17 @@ static os_result execute_chunk(os_gfx2d_dev *d,
   os_result err;
   uint32_t chunk_done;
 
-  flags = spin_lock_irqsave(&priv->msess.lock);
+  flags = spin_lock_irqsave(&priv->gate.msess.lock);
   if (d->faulted)
     {
-      spin_unlock_irqrestore(&priv->msess.lock, flags);
+      spin_unlock_irqrestore(&priv->gate.msess.lock, flags);
       *out_chunk_done = 0u;
       return gfx2d_err(OS_IO_ERROR, OS_GFX2D_ERR_ABORT_TIMEOUT);
     }
   if (os_typed_msess_is_aborted_locked(node, start_abort_seq))
     {
       d->abort_count = os_typed_sat_add_u32(d->abort_count, 1u);
-      spin_unlock_irqrestore(&priv->msess.lock, flags);
+      spin_unlock_irqrestore(&priv->gate.msess.lock, flags);
       *out_chunk_done = 0u;
       return gfx2d_res(OS_CANCELLED);
     }
@@ -937,14 +971,14 @@ static os_result execute_chunk(os_gfx2d_dev *d,
           d->abort_count = os_typed_sat_add_u32(d->abort_count, 1u);
           err = gfx2d_res(OS_CANCELLED);
         }
-      spin_unlock_irqrestore(&priv->msess.lock, flags);
+      spin_unlock_irqrestore(&priv->gate.msess.lock, flags);
       *out_chunk_done = chunk_done;
       return err;
     }
 
   wait_res = os_typed_wq_wait_deadline_locked(&priv->batch_waiters,
-                                              &priv->msess.lock, &flags, 0u,
-                                              batch_still_running_locked,
+                                              &priv->gate.msess.lock, &flags,
+                                              0u, batch_still_running_locked,
                                               (uintptr_t)d, deadline,
                                               OS_DOMAIN_GFX2D);
 
@@ -954,10 +988,10 @@ static os_result execute_chunk(os_gfx2d_dev *d,
   if (need_abort_hw)
     {
       d->batch_cancel_req = true;
-      spin_unlock_irqrestore(&priv->msess.lock, flags);
+      spin_unlock_irqrestore(&priv->gate.msess.lock, flags);
       abort_res = os_typed_norm_res(d->hw->ops->abort_hw(d->hw),
                                     OS_DOMAIN_GFX2D);
-      flags = spin_lock_irqsave(&priv->msess.lock);
+      flags = spin_lock_irqsave(&priv->gate.msess.lock);
     }
 
   /* Re-read chunk_completed AFTER abort_hw() returns so any completion IRQ
@@ -993,7 +1027,7 @@ static os_result execute_chunk(os_gfx2d_dev *d,
       account_wait_failure_locked(d, err);
     }
 
-  spin_unlock_irqrestore(&priv->msess.lock, flags);
+  spin_unlock_irqrestore(&priv->gate.msess.lock, flags);
   *out_chunk_done = chunk_done;
   return err;
 }
@@ -1015,14 +1049,14 @@ void os_gfx2d_backend_on_done(os_gfx2d_backend *backend, os_result status)
   if (d == NULL) { return; }
 
   priv = dev_priv(d);
-  if (!__atomic_load_n(&priv->msess.initialized, __ATOMIC_ACQUIRE)) { return; }
+  if (!os_typed_dev_is_ready_acq(&priv->gate.msess.slot_state)) { return; }
 
-  flags = spin_lock_irqsave(&priv->msess.lock);
-  if (!__atomic_load_n(&priv->msess.initialized, __ATOMIC_RELAXED) ||
+  flags = spin_lock_irqsave(&priv->gate.msess.lock);
+  if (!os_typed_dev_is_ready_acq(&priv->gate.msess.slot_state) ||
       d->hw != backend ||
       !d->batch_active || !d->batch_hw_running)
     {
-      spin_unlock_irqrestore(&priv->msess.lock, flags);
+      spin_unlock_irqrestore(&priv->gate.msess.lock, flags);
       return;
     }
 
@@ -1047,7 +1081,7 @@ void os_gfx2d_backend_on_done(os_gfx2d_backend *backend, os_result status)
       wake = os_typed_wq_harvest_all_locked(&priv->batch_waiters,
                                             OS_TYPED_WAIT_WOKEN);
     }
-  spin_unlock_irqrestore(&priv->msess.lock, flags);
+  spin_unlock_irqrestore(&priv->gate.msess.lock, flags);
 
   os_typed_wq_post(wake);
 }
@@ -1058,10 +1092,11 @@ void os_gfx2d_family_reset(void)
 }
 
 static os_result gfx2d_apply_reg_locked(os_typed_msess_dev *msess,
-                                        os_typed_msess_reg_ctx *ctx)
+                                        os_typed_cb_ctx *ctx,
+                                        bool is_rereg)
 {
   const gfx2d_reg_pending *p = OS_CONTAINER_OF(ctx, gfx2d_reg_pending, base);
-  gfx2d_sync_priv *priv = OS_CONTAINER_OF(msess, gfx2d_sync_priv, msess);
+  gfx2d_sync_priv *priv = OS_CONTAINER_OF(msess, gfx2d_sync_priv, gate.msess);
   os_gfx2d_dev *d = p->d;
   os_gfx2d_backend *backend = p->backend;
   os_gfx2d_backend *old_hw;
@@ -1072,15 +1107,15 @@ static os_result gfx2d_apply_reg_locked(os_typed_msess_dev *msess,
       return gfx2d_res(OS_BUSY);
     }
 
-  if (!__atomic_load_n(&msess->initialized, __ATOMIC_RELAXED))
+  if (!is_rereg)
     {
       memset(d, 0, offsetof(struct os_gfx2d_dev, sync_storage));
-      os_typed_fifo_gate_init(&priv->hw_gate);
+      os_typed_fifo_gate_init(&priv->gate.gate);
       os_typed_wq_init(&priv->batch_waiters);
     }
 
   old_hw = d->hw;
-  if (old_hw != NULL && old_hw != backend)
+  if (is_rereg && old_hw != NULL && old_hw != backend)
     {
       __atomic_store_n(&old_hw->owner, NULL, __ATOMIC_RELEASE);
     }
@@ -1090,13 +1125,26 @@ static os_result gfx2d_apply_reg_locked(os_typed_msess_dev *msess,
   d->info.surface_align_bytes = p->eff_align;
   d->info.src_align_bytes = p->raw_src_align;
   d->info.batch_chunk_size = (uint8_t)CONFIG_OS_GFX2D_BATCH_CHUNK;
-  backend->info.surface_align_bytes = d->info.surface_align_bytes;
-  backend->info.src_align_bytes = d->info.src_align_bytes;
-  backend->info.batch_chunk_size = d->info.batch_chunk_size;
   priv->hw_surface_align = p->raw_surf_align;
   __atomic_store_n(&backend->owner, d, __ATOMIC_RELEASE);
   return OS_RESULT_OK;
 }
+
+static bool gfx2d_reg_is_busy_locked(const os_typed_msess_dev *msess,
+                                     const os_typed_cb_ctx *ctx)
+{
+  const os_gfx2d_dev *d =
+    dev_from_msess((os_typed_msess_dev *)(uintptr_t)msess);
+
+  (void)ctx;
+  return d->faulted;
+}
+
+static const os_typed_msess_reg_ops g_gfx2d_reg_ops =
+{
+  .is_busy_locked = gfx2d_reg_is_busy_locked,
+  .apply_locked   = gfx2d_apply_reg_locked,
+};
 
 os_result os_gfx2d_register_device(const os_device_desc *dev,
                                    os_gfx2d_backend *backend)
@@ -1109,22 +1157,24 @@ os_result os_gfx2d_register_device(const os_device_desc *dev,
   uint16_t raw_src_align;
   uint32_t eff_align;
 
-  if (dev == NULL || dev->runtime == NULL || dev->family_config == NULL ||
-      dev->family != OS_FAMILY_GFX2D || backend == NULL ||
-      backend->ops == NULL || backend->ops->start == NULL ||
-      backend->ops->abort_hw == NULL)
+  if (os_typed_in_bad_thread_context()) { return gfx2d_res(OS_INVALID_CONTEXT); }
+  if (dev == NULL || backend == NULL || backend->ops == NULL)
     {
       return gfx2d_res(OS_INVALID_ARGUMENT);
     }
-  if (os_typed_in_bad_thread_context()) { return gfx2d_res(OS_INVALID_CONTEXT); }
+  OS_TRY(os_typed_validate_reg_dev(dev, OS_FAMILY_GFX2D, OS_DOMAIN_GFX2D));
+  if (backend->ops->start == NULL || backend->ops->abort_hw == NULL)
+    {
+      return gfx2d_res(OS_INVALID_ARGUMENT);
+    }
 
   fcfg = (const os_gfx2d_family_config_t *)(uintptr_t)dev->family_config;
   if (fcfg->flags != 0u ||
       backend->dma_master_id >= OS_DMA_MAX_MASTERS ||
       backend->info.max_width == 0u || backend->info.max_height == 0u ||
       backend->info.supported_dst_formats == 0u ||
-      (backend->info.supported_dst_formats & ~GFX2D_KNOWN_FMT_MASK) != 0u ||
-      (backend->info.supported_src_formats & ~GFX2D_KNOWN_FMT_MASK) != 0u ||
+      (backend->info.supported_dst_formats & ~OS_PIXEL_FMT_KNOWN_MASK) != 0u ||
+      (backend->info.supported_src_formats & ~OS_PIXEL_FMT_KNOWN_MASK) != 0u ||
       !os_typed_is_pow2_or_zero_u16(backend->info.surface_align_bytes) ||
       !os_typed_is_pow2_or_zero_u16(backend->info.src_align_bytes))
     {
@@ -1146,10 +1196,9 @@ os_result os_gfx2d_register_device(const os_device_desc *dev,
   pending.raw_src_align = raw_src_align;
   pending.eff_align = (uint16_t)eff_align;
 
-  return os_typed_msess_register_or_update(&g_gfx2d_reg, &priv->msess,
-                                           &g_gfx2d_msess_ops, UINT16_MAX,
-                                           OS_DOMAIN_GFX2D,
-                                           gfx2d_apply_reg_locked,
+  return os_typed_msess_register_or_update(&g_gfx2d_reg, &priv->gate.msess,
+                                           &g_gfx2d_msess_ops, 0u,
+                                           OS_DOMAIN_GFX2D, &g_gfx2d_reg_ops,
                                            &pending.base);
 }
 
@@ -1167,17 +1216,12 @@ os_result os_gfx2d_open_device(const struct os_device_desc *dev, os_gfx2d *out)
   os_result res;
 
   if (out != NULL) { *out = OS_GFX2D_INVALID; }
-  if (dev == NULL || out == NULL) { return gfx2d_res(OS_INVALID_ARGUMENT); }
-  if (os_typed_in_bad_thread_context()) { return gfx2d_res(OS_INVALID_CONTEXT); }
-  if (dev->family != OS_FAMILY_GFX2D) { return gfx2d_res(OS_TYPE_MISMATCH); }
-  if (dev->state != OS_DEVICE_STATE_READY || dev->runtime == NULL)
-    {
-      return gfx2d_res(OS_UNAVAILABLE);
-    }
+  OS_TRY(os_typed_open_device_checked(dev, OS_FAMILY_GFX2D, OS_DOMAIN_GFX2D,
+                                      out != NULL ? &raw : NULL));
 
   d = (os_gfx2d_dev *)(uintptr_t)dev->runtime;
   priv = dev_priv(d);
-  if (!__atomic_load_n(&priv->msess.initialized, __ATOMIC_ACQUIRE))
+  if (!os_typed_dev_is_ready_acq(&priv->gate.msess.slot_state))
     {
       return gfx2d_res(OS_UNAVAILABLE);
     }
@@ -1185,7 +1229,7 @@ os_result os_gfx2d_open_device(const struct os_device_desc *dev, os_gfx2d *out)
   node = (os_typed_msess_node *)os_typed_zalloc(sizeof(*node));
   if (node == NULL) { return gfx2d_res(OS_NO_MEMORY); }
 
-  res = os_typed_msess_open(&g_gfx2d_reg, &priv->msess, node, &raw);
+  res = os_typed_msess_open(&g_gfx2d_reg, &priv->gate.msess, node, &raw);
   if (res.code != OS_OK)
     {
       os_typed_free(node);
@@ -1258,10 +1302,10 @@ os_result os_gfx2d_get_info(os_gfx2d gfx, os_gfx2d_info *out)
   if (res.code != OS_OK) { return res; }
 
   priv = dev_priv(d);
-  flags = spin_lock_irqsave(&priv->msess.lock);
+  flags = spin_lock_irqsave(&priv->gate.msess.lock);
   snap = d->info;
   raw_align = priv->hw_surface_align;
-  spin_unlock_irqrestore(&priv->msess.lock, flags);
+  spin_unlock_irqrestore(&priv->gate.msess.lock, flags);
   release_session_op(d, node);
 
   eff_align = os_surface_effective_align((uint32_t)raw_align);
@@ -1289,18 +1333,18 @@ os_result os_gfx2d_get_state(os_gfx2d gfx, os_gfx2d_state *out)
   if (res.code != OS_OK) { return res; }
 
   priv = dev_priv(d);
-  flags = spin_lock_irqsave(&priv->msess.lock);
+  flags = spin_lock_irqsave(&priv->gate.msess.lock);
   out->op_count = d->op_count;
   out->batch_count = d->batch_count;
   out->pixel_count = d->pixel_count;
   out->error_count = d->error_count;
   out->abort_count = d->abort_count;
   out->timeout_count = d->timeout_count;
-  out->open_sessions = (uint16_t)priv->msess.open_count;
-  out->busy = os_typed_fifo_gate_is_locked(&priv->hw_gate) ||
+  out->open_sessions = (uint16_t)priv->gate.msess.open_count;
+  out->busy = os_typed_fifo_gate_is_locked(&priv->gate.gate) ||
               d->batch_active || d->batch_hw_running;
   out->faulted = d->faulted;
-  spin_unlock_irqrestore(&priv->msess.lock, flags);
+  spin_unlock_irqrestore(&priv->gate.msess.lock, flags);
   release_session_op(d, node);
   return OS_RESULT_OK;
 }
@@ -1329,6 +1373,12 @@ static os_result begin_surface_op(os_gfx2d gfx,
 
   res = acquire_session_op(gfx, false, out_dev, out_node, NULL);
   if (res.code != OS_OK) { return res; }
+
+  if (spec->width == 0u || spec->height == 0u || (uint32_t)spec->format == 0u)
+    {
+      release_session_op(*out_dev, *out_node);
+      return gfx2d_res(OS_INVALID_ARGUMENT);
+    }
 
   allowed = (*out_dev)->info.supported_src_formats |
             (*out_dev)->info.supported_dst_formats;
@@ -1454,9 +1504,9 @@ os_result os_gfx2d_submit_batch(os_gfx2d gfx,
 
   if (res.code == OS_OK)
     {
-      irqstate_t flags = spin_lock_irqsave(&priv->msess.lock);
+      irqstate_t flags = spin_lock_irqsave(&priv->gate.msess.lock);
       d->batch_count++;
-      spin_unlock_irqrestore(&priv->msess.lock, flags);
+      spin_unlock_irqrestore(&priv->gate.msess.lock, flags);
     }
 
   if (out_completed != NULL) { *out_completed = total_completed; }

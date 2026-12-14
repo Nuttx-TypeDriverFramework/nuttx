@@ -8,7 +8,7 @@
 > 1. [产品与系统架构总纲（PRODUCT-ARCHITECTURE.md）](../PRODUCT-ARCHITECTURE.md)
 > 2. [v2 重构需求规格（v2-requirements.md）](../v2-requirements.md)（DEC-1/6/7/8/9/10/13/14/16、规则 B1–B6、§5.0–5.8、§6.1–6.4、Gate 1–8）
 > 3. [NuttX 设备树与驱动开发约定（nuttx/AGENTS.md）](../../../../AGENTS.md)
-> 4. [第一性原理架构美学铁律（uncompromising-architectural-elegance）](file:///C:/Users/Administrator/.agents/skills/uncompromising-architectural-elegance/SKILL.md)
+> 4. 第一性原理架构美学铁律（零兼容包袱 Delete-First、正交分层零渗漏、约定优于配置、DRY 单一真相源）
 > **工程铁律**：**零向后兼容，先删除（Delete First）**；100% 跨 ISA 中立（`ARM` / `AArch64` / `RISC-V` / `PowerPC` / `x86`、ILP32 & LP64、大/小端）；`check_architecture_boundaries.py` 0 违规；全仓 0 `#include "../..."`；最小化侵入上游 Apache NuttX（`sched/`、`fs/`、`mm/`、`net/`、`libs/`、公共 `arch/` **0 行改动**）。
 
 ### Round 1 → v2 闭环追踪矩阵（`78de3f31` 13/13 + `a9d27ea0` 12/12 = 100%）

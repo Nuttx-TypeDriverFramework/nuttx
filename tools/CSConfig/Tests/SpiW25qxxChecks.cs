@@ -429,7 +429,7 @@ try
     string halRoot = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "hal");
     RunChecked("arm-none-eabi-gcc",
     [
-        "-c", "-mcpu=cortex-m7", "-mthumb", "-std=c11",
+        "-c", "-mcpu=cortex-m7", "-mthumb", "-std=c11", "-fno-short-enums",
         "-Wall", "-Wextra", "-Werror",
         "-DUSE_HAL_DRIVER", "-DSTM32H723xx",
         "-I", stagedInc,
@@ -450,7 +450,7 @@ try
 
     RunChecked("arm-none-eabi-gcc",
     [
-        "-c", "-mcpu=cortex-m7", "-mthumb", "-std=c11",
+        "-c", "-mcpu=cortex-m7", "-mthumb", "-std=c11", "-fno-short-enums",
         "-Wall", "-Wextra", "-Werror",
         "-I", pureInc,
         Path.Combine(w25Root, "native", "w25qxx.c"),

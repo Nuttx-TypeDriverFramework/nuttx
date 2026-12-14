@@ -23,6 +23,7 @@ TestChipMetadataPinAfAndDmaMaster9(chip);
 TestStm32H7UsbDevFsNodeAndConflicts(chip);
 TestStm32H7UsbDevUlpiHsNodeAndDualRcc(chip);
 TestDuplicateControllerConflictKey(chip);
+TestDwc2UsbFifoPlannerAndOverflowDiagnostics(chip);
 TestAlsoSupportClockValidationAndGate1(chip);
 TestArmCrossCompileAndSymbolGuards(repoRoot);
 
@@ -145,10 +146,10 @@ static void TestClockPlan4SourceMatrix(PartSelection chip)
     Assert(((CIdent)pll3Struct.Fields.Single(f => f.Name == "usb_source").Value).Name == "STM32H7_USB_CLK_PLL3Q",
         "PLL3Q clock struct must emit STM32H7_USB_CLK_PLL3Q.");
 
-    // 3. PLL3P=0 / PLL3R=0 / PLL3P=1 underflow protection ([D-5])
-    ExpectClockError("PLL3P=0 underflow", MakeBaseClock(UsbClockSource.Pll3Q, pll3M: 4, pll3N: 192, pll3P: 0, pll3Q: 8, pll3R: 2), "OSCFG_CLOCK_CONFLICT");
-    ExpectClockError("PLL3R=0 underflow", MakeBaseClock(UsbClockSource.Pll3Q, pll3M: 4, pll3N: 192, pll3P: 2, pll3Q: 8, pll3R: 0), "OSCFG_CLOCK_CONFLICT");
-    ExpectClockError("PLL3P=1 rejected", MakeBaseClock(UsbClockSource.Pll3Q, pll3M: 4, pll3N: 192, pll3P: 1, pll3Q: 8, pll3R: 2), "OSCFG_CLOCK_CONFLICT");
+    // 3. PLL3P=0 / PLL3R=0 (unused default 2) & PLL3P=1 (RM0468 1..128) accepted
+    MakeBaseClock(UsbClockSource.Pll3Q, pll3M: 4, pll3N: 192, pll3P: 0, pll3Q: 8, pll3R: 2).Validate();
+    MakeBaseClock(UsbClockSource.Pll3Q, pll3M: 4, pll3N: 192, pll3P: 2, pll3Q: 8, pll3R: 0).Validate();
+    MakeBaseClock(UsbClockSource.Pll3Q, pll3M: 4, pll3N: 192, pll3P: 1, pll3Q: 8, pll3R: 2).Validate();
     ExpectClockError("PLL3Q off-freq 64MHz", MakeBaseClock(UsbClockSource.Pll3Q, pll3M: 4, pll3N: 192, pll3P: 2, pll3Q: 6, pll3R: 2), "48 MHz");
 
     // 4. PLL1Q = 48 MHz valid (8 MHz / 4 * 240 = 480 MHz VCO; / 10 = 48 MHz)
@@ -454,6 +455,138 @@ static void TestDuplicateControllerConflictKey(PartSelection chip)
     }), "usb-controller");
 }
 
+static void TestDwc2UsbFifoPlannerAndOverflowDiagnostics(PartSelection chip)
+{
+    var src = new SourceRef("H723UsbChecks.cs", "Dwc2Fifo");
+
+    // 1. Real STM32H7 4-in-1 FS (IRQ) & ULPI HS (DMA) via UsbDev -> Dwc2UsbFifoPlanner
+    {
+        var clk = MakeBaseClock(UsbClockSource.Hsi48);
+        var id = new UsbDeviceIdentity(0x1209, 0x7230, 0x0100, "ICS", "ICS Quad FS", "ICS-QFS");
+        var fsBoard = new H7UsbTestBoard(chip, clk, () =>
+        {
+            var usb0 = new UsbDev("usb0", chip.USB1_OTG_HS)
+            {
+                Phy = UsbPhy.EmbeddedFs(dm: chip.PA11, dp: chip.PA12),
+                Identity = id,
+                Functions =
+                [
+                    new UsbSerial("usb_cdc0") { InterfaceName = "ICS Debug VCOM" },
+                    new UsbBulk("usb_bulk0") { InterfaceName = "ICS Bulk", WinUsbInterfaceGuid = "{7B8F4C10-5E21-4A92-9D17-8B3F2201C723}" },
+                    new UsbNet("usb_net0") { InterfaceName = "ICS Net", MacAddress = "02:49:43:53:72:30" },
+                    new UsbMsc("usb_msc0") { InterfaceName = "ICS MSC" }
+                ]
+            };
+            return [new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }, usb0];
+        });
+        var fsProf = HardwareProfile.From(fsBoard, mainSourceFile: "board_qfs.cs");
+        fsProf.Validate();
+        var compiledFs = fsProf.MainPlatform.Devices.OfType<UsbDev>().Single();
+        var fsPlan = compiledFs.CompiledTopology?.FifoPlan as Dwc2UsbFifoPlan;
+        Assert(fsPlan is { RxFifoWords: 224, TotalAllocatedFifoWords: 768, DmaOverheadWords: 0 },
+            $"STM32H7 Quad FS Dwc2UsbFifoPlan mismatch: {fsPlan}");
+        var fsHwCfg = (CStruct)compiledFs.HwConfig;
+        Assert(((CInt)fsHwCfg.Fields.Single(f => f.Name == "rx_fifo_words").Value).Value == 224UL &&
+               ((CArray)fsHwCfg.Fields.Single(f => f.Name == "tx_fifo_words").Value).Items.Count == fsPlan!.TxFifoWords.Length,
+            "STM32H7 UsbDev.HwConfig must emit rx_fifo_words and tx_fifo_words from Dwc2UsbFifoPlan.");
+    }
+
+    {
+        var clkNone = MakeBaseClock(UsbClockSource.None);
+        var id = new UsbDeviceIdentity(0x1209, 0x7231, 0x0100, "ICS", "ICS Quad HS", "ICS-QHS");
+        var hsBoard = new H7UsbTestBoard(chip, clkNone, () =>
+        {
+            var usb0 = new UsbDev("usb0", chip.USB1_OTG_HS)
+            {
+                Phy = UsbPhy.UlpiHs(
+                    ck: chip.PA5, stp: chip.PC0, dir: chip.PC2_C, nxt: chip.PC3_C,
+                    data: [chip.PA3, chip.PB0, chip.PB1, chip.PB10, chip.PB11, chip.PB12, chip.PB13, chip.PB5]),
+                Identity = id,
+                Functions =
+                [
+                    new UsbSerial("usb_cdc0") { InterfaceName = "ICS Debug VCOM" },
+                    new UsbBulk("usb_bulk0") { InterfaceName = "ICS Bulk", WinUsbInterfaceGuid = "{7B8F4C10-5E21-4A92-9D17-8B3F2201C723}" },
+                    new UsbNet("usb_net0") { InterfaceName = "ICS Net", MacAddress = "02:49:43:53:72:30" },
+                    new UsbMsc("usb_msc0") { InterfaceName = "ICS MSC" }
+                ]
+            };
+            return [new Uart("uart0", chip.USART1) { Tx = chip.PA9, Rx = chip.PA10 }, usb0];
+        });
+        var hsProf = HardwareProfile.From(hsBoard, mainSourceFile: "board_qhs.cs");
+        hsProf.Validate();
+        var compiledHs = hsProf.MainPlatform.Devices.OfType<UsbDev>().Single();
+        var hsPlan = compiledHs.CompiledTopology?.FifoPlan as Dwc2UsbFifoPlan;
+        Assert(hsPlan is { RxFifoWords: 280, TotalAllocatedFifoWords: 856, DmaOverheadWords: 18 },
+            $"STM32H7 Quad HS DMA Dwc2UsbFifoPlan mismatch: {hsPlan}");
+    }
+
+    // 2. Manual gap-slot 16w padding (EP1 & EP3 -> tx_fifo_count=4, TxFifoWords[2]==16)
+    {
+        var allocs = new Dictionary<string, CompiledUsbFunctionAllocation>(StringComparer.Ordinal)
+        {
+            ["b1"] = new("b1", UsbFunctionKind.VendorBulk, 0, 1, 0, 1, 1, 64, 64, 4, 0),
+            ["b2"] = new("b2", UsbFunctionKind.VendorBulk, 1, 1, 0, 3, 3, 64, 64, 5, 0)
+        };
+        var ctx = new ValidationContext();
+        var plan = new Dwc2UsbFifoPlanner(1024).Plan(
+            new UsbFifoPlanInput(UsbPhyKind.EmbeddedFs, TransportMode.Irq, false, 9, allocs), ctx, src, "usb_gap") as Dwc2UsbFifoPlan;
+        Assert(!ctx.HasErrors && plan is not null && plan.TxFifoWords.Length == 4 && plan.TxFifoWords[2] == 16 &&
+               plan.TotalAllocatedFifoWords == plan.RxFifoWords + plan.TxFifoWords.Sum(w => (int)w),
+            $"DWC2 gap slot EP2 expected 16w with count=4, got: {plan}");
+    }
+
+    // 3. HS + DMA overflow: 6 Bulk EPs on 1024w DWC2 -> OSCFG_USB_FIFO_OVERFLOW
+    {
+        var allocs = Enumerable.Range(1, 6).ToDictionary(
+            i => $"bulk{i}",
+            i => new CompiledUsbFunctionAllocation($"bulk{i}", UsbFunctionKind.VendorBulk, (byte)(i - 1), 1, 0, (byte)i, (byte)i, 64, 512, (byte)(3 + i), 0),
+            StringComparer.Ordinal);
+        var ctx = new ValidationContext();
+        var plan = new Dwc2UsbFifoPlanner(1024).Plan(
+            new UsbFifoPlanInput(UsbPhyKind.ExternalUlpiHs, TransportMode.Dma, true, 9, allocs), ctx, src, "usb_hs_ovf");
+        Assert(plan is null && ctx.Errors.Any(e => e.Category == "OSCFG_USB_FIFO_OVERFLOW"),
+            "DWC2 HS+DMA 6 Bulk EPs must fail OSCFG_USB_FIFO_OVERFLOW.");
+    }
+
+    // 4. DMA 18-word overhead boundary: TotalFifoWords=425 -> Irq(417<=425) passes, Dma(417+18=435>425) overflows
+    {
+        var allocs = new Dictionary<string, CompiledUsbFunctionAllocation>(StringComparer.Ordinal)
+        {
+            ["b0"] = new("b0", UsbFunctionKind.VendorBulk, 0, 1, 0, 1, 1, 64, 512, 4, 0)
+        };
+        var ctxIrq = new ValidationContext();
+        var irqPlan = new Dwc2UsbFifoPlanner(425).Plan(
+            new UsbFifoPlanInput(UsbPhyKind.ExternalUlpiHs, TransportMode.Irq, true, 9, allocs), ctxIrq, src, "usb_s");
+        Assert(!ctxIrq.HasErrors && irqPlan is Dwc2UsbFifoPlan { DmaOverheadWords: 0 },
+            "DWC2 HS Slave within 425w must pass.");
+
+        var ctxDma = new ValidationContext();
+        var dmaPlan = new Dwc2UsbFifoPlanner(425).Plan(
+            new UsbFifoPlanInput(UsbPhyKind.ExternalUlpiHs, TransportMode.Dma, true, 9, allocs), ctxDma, src, "usb_d");
+        Assert(dmaPlan is null && ctxDma.Errors.Any(e => e.Category == "OSCFG_USB_FIFO_OVERFLOW"),
+            "DWC2 HS DMA exceeding 425w due to 18w overhead must report OSCFG_USB_FIFO_OVERFLOW.");
+    }
+
+    // 5. FS manual gap slots overflowing 180w & TotalFifoWords < 64 rejected
+    {
+        var allocs = new Dictionary<string, CompiledUsbFunctionAllocation>(StringComparer.Ordinal)
+        {
+            ["b8"] = new("b8", UsbFunctionKind.VendorBulk, 0, 1, 0, 8, 8, 64, 64, 4, 0)
+        };
+        var ctxFs = new ValidationContext();
+        _ = new Dwc2UsbFifoPlanner(180).Plan(
+            new UsbFifoPlanInput(UsbPhyKind.EmbeddedFs, TransportMode.Irq, false, 9, allocs), ctxFs, src, "usb_fs");
+        Assert(ctxFs.Errors.Any(e => e.Category == "OSCFG_USB_FIFO_OVERFLOW"),
+            "DWC2 FS manual gap slots overflowing 180w must report OSCFG_USB_FIFO_OVERFLOW.");
+
+        var ctxSmall = new ValidationContext();
+        _ = new Dwc2UsbFifoPlanner(32).Plan(
+            new UsbFifoPlanInput(UsbPhyKind.EmbeddedFs, TransportMode.Irq, false, 9, allocs), ctxSmall, src, "usb_small");
+        Assert(ctxSmall.Errors.Any(e => e.Category == "OSCFG_VALUE_RANGE"),
+            "DWC2 TotalFifoWords < 64 must report OSCFG_VALUE_RANGE.");
+    }
+}
+
 static void TestAlsoSupportClockValidationAndGate1(PartSelection chip)
 {
     // 1. Open-ended AlsoSupport(UsbDev.Support()) with UsbSource = None must be rejected
@@ -491,14 +624,28 @@ static void TestAlsoSupportClockValidationAndGate1(PartSelection chip)
 
 static void TestArmCrossCompileAndSymbolGuards(string repoRoot)
 {
-    // Source-level multi-OTG guard: stm32h7_usb_device.c must contain ZERO single-instance
-    // USB1_OTG_HS / USB_OTG_HS / OTG_HS_IRQn hardcoding and must validate via IS_PCD_ALL_INSTANCE.
+    // Source-level multi-OTG guard: outside the #ifdef-guarded usb_expected_irqn() lookup table
+    // (Gate-6 instance->IRQ validation for both HS and FS instances), stm32h7_usb_device.c must
+    // contain ZERO single-instance USB1_OTG_HS / USB_OTG_HS / OTG_HS_IRQn hardcoding and must
+    // validate via IS_PCD_ALL_INSTANCE.
     string usbSrcPath = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "native", "chip", "typed", "stm32h7_usb_device.c");
     string usbSrc = File.ReadAllText(usbSrcPath);
-    Assert(!usbSrc.Contains("USB1_OTG_HS", StringComparison.Ordinal) &&
-           !usbSrc.Contains("USB_OTG_HS", StringComparison.Ordinal) &&
-           !usbSrc.Contains("OTG_HS_IRQn", StringComparison.Ordinal),
-        "stm32h7_usb_device.c must contain zero hardcoded USB1_OTG_HS / USB_OTG_HS / OTG_HS_IRQn single-instance coupling.");
+    string usbSrcBody = usbSrc;
+    int irqMapStart = usbSrc.IndexOf("static bool usb_expected_irqn(", StringComparison.Ordinal);
+    if (irqMapStart >= 0)
+    {
+        int irqMapEnd = usbSrc.IndexOf("\n}\n", irqMapStart, StringComparison.Ordinal);
+        Assert(irqMapEnd > irqMapStart, "Malformed usb_expected_irqn() helper in stm32h7_usb_device.c.");
+        string irqMapText = usbSrc[irqMapStart..(irqMapEnd + 3)];
+        Assert(irqMapText.Contains("#ifdef USB_OTG_HS", StringComparison.Ordinal) &&
+               irqMapText.Contains("#ifdef USB_OTG_FS", StringComparison.Ordinal),
+            "usb_expected_irqn() in stm32h7_usb_device.c must guard both USB_OTG_HS and USB_OTG_FS via #ifdef.");
+        usbSrcBody = usbSrc.Remove(irqMapStart, irqMapEnd + 3 - irqMapStart);
+    }
+    Assert(!usbSrcBody.Contains("USB1_OTG_HS", StringComparison.Ordinal) &&
+           !usbSrcBody.Contains("USB_OTG_HS", StringComparison.Ordinal) &&
+           !usbSrcBody.Contains("OTG_HS_IRQn", StringComparison.Ordinal),
+        "stm32h7_usb_device.c must contain zero hardcoded USB1_OTG_HS / USB_OTG_HS / OTG_HS_IRQn single-instance coupling outside usb_expected_irqn().");
     Assert(usbSrc.Contains("IS_PCD_ALL_INSTANCE", StringComparison.Ordinal),
         "stm32h7_usb_device.c must validate cfg->instance via IS_PCD_ALL_INSTANCE for multi-OTG support.");
 
@@ -533,6 +680,7 @@ static void TestArmCrossCompileAndSymbolGuards(string repoRoot)
             #define CONFIG_ARCH_CORTEXM7 1
             #define CONFIG_ARCH_CHIP_STM32H7 1
             #define CONFIG_ARCH_CHIP_STM32H723ZG 1
+            #define CONFIG_STM32H7_EXT_IRQ_COUNT 163
             #define CONFIG_ARCH_FPU 1
             #define CONFIG_ARCH_DPFPU 1
             #define CONFIG_ARMV7M_ICACHE 1
@@ -574,11 +722,11 @@ static void TestArmCrossCompileAndSymbolGuards(string repoRoot)
         string[] baseArgs =
         [
             "-c", "-mcpu=cortex-m7", "-mthumb", "-mfpu=fpv5-d16", "-mfloat-abi=hard",
-            "-Og", "-std=c11", "--param=min-pagesize=0",
+            "-Og", "-std=c11", "-fno-short-enums", "--param=min-pagesize=0",
             "-ffunction-sections", "-fdata-sections",
             "-D__NuttX__", "-D__KERNEL__", "-DUSE_HAL_DRIVER", "-DSTM32H723xx",
             "-nostdinc",
-            "-include", Path.Combine(h7Root, "native", "chip", "stm32h7_cmsis.h"),
+            "-include", Path.Combine(h7Root, "native", "include", "stm32h7_cmsis.h"),
             "-I" + ccTemp.FullName,
             "-I" + incStage,
             "-I" + Path.Combine(repoRoot, "nuttx"),
@@ -601,6 +749,7 @@ static void TestArmCrossCompileAndSymbolGuards(string repoRoot)
         RunToolCapture("arm-none-eabi-gcc", [..ownFlags, Path.Combine(h7Root, "native", "chip", "stm32h723", "stm32h723_clock.c"), "-o", Path.Combine(ccTemp.FullName, "stm32h723_clock.o")]);
         RunToolCapture("arm-none-eabi-gcc", [..ownFlags, Path.Combine(h7Root, "native", "chip", "typed", "stm32h7_memory.c"), "-o", Path.Combine(ccTemp.FullName, "stm32h7_memory.o")]);
         RunToolCapture("arm-none-eabi-gcc", [..ownFlags, Path.Combine(repoRoot, "nuttx", "drivers", "typed", "usb", "usb_dev.c"), "-o", Path.Combine(ccTemp.FullName, "usb_dev.o")]);
+        RunToolCapture("arm-none-eabi-gcc", [..ownFlags, Path.Combine(repoRoot, "nuttx", "drivers", "typed", "usb", "usb_dev_ep.c"), "-o", Path.Combine(ccTemp.FullName, "usb_dev_ep.o")]);
         RunToolCapture("arm-none-eabi-gcc", [..ownFlags, Path.Combine(repoRoot, "nuttx", "drivers", "typed", "usb", "usb_ep0.c"), "-o", Path.Combine(ccTemp.FullName, "usb_ep0.o")]);
         RunToolCapture("arm-none-eabi-gcc", [..vendorFlags, Path.Combine(halSrc, "stm32h7xx_ll_usb.c"), "-o", llUsbObj]);
 

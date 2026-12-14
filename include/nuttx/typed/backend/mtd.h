@@ -23,6 +23,10 @@ typedef struct os_mtd_backend_ops
 {
   os_result (*open)(os_mtd_backend *hw);
   void (*close)(os_mtd_backend *hw);
+  /* Optional: called unlocked to cancel an in-flight indirect read/write/erase.
+   * Suppressed while entering XIP; xip_enter() backends poll
+   * os_mtd_backend_is_closing() instead.
+   */
   void (*abort)(os_mtd_backend *hw);
   os_result (*get_info)(os_mtd_backend *hw, os_mtd_info *out);
   os_result (*read)(os_mtd_backend *hw,
@@ -39,6 +43,12 @@ typedef struct os_mtd_backend_ops
                      uint64_t offset,
                      uint64_t len,
                      os_deadline deadline);
+
+  /* Optional paired hooks (both non-NULL or both NULL). Backend owns any MPU
+   * mapping and D/I-cache maintenance across XIP entry/exit. If xip_exit()
+   * returns failure during os_mtd_close(), core keeps XIP active, cancels the
+   * close, and leaves peripheral clocks enabled (skipping close()).
+   */
   os_result (*xip_enter)(os_mtd_backend *hw,
                          os_mtd_xip_view *out,
                          os_deadline deadline);
@@ -48,10 +58,11 @@ typedef struct os_mtd_backend_ops
 struct os_mtd_backend
 {
   const os_mtd_backend_ops *ops;
+  os_mtd_port              *owner;
 };
 
-os_mtd_port *os_mtd_backend_register(const os_device_desc *dev,
-                                    os_mtd_backend *hw);
+os_result os_mtd_register_device(const os_device_desc *dev,
+                                 os_mtd_backend *hw);
 bool os_mtd_backend_is_closing(const os_mtd_port *port);
 void os_mtd_family_reset(void);
 

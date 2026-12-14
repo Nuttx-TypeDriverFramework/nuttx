@@ -8,7 +8,7 @@ public interface IWdtNode : IDeviceNode
     uint Flags { get; }
 }
 
-public sealed class WdtFamily : IFamilyPackage
+public sealed class WdtFamily : DeviceCountFamilyPackageBase
 {
     public const string FamilyKind = "wdt";
     public const string DevicesBudgetKey = "devices";
@@ -39,17 +39,19 @@ public sealed class WdtFamily : IFamilyPackage
 
     private WdtFamily() { }
 
-    public FamilyRef Family => Ref;
+    public override FamilyRef Family => Ref;
 
-    public string CFamilyEnumMacro => "OS_FAMILY_WDT";
+    public override string CFamilyEnumMacro => "OS_FAMILY_WDT";
 
-    public bool IsSessionParked => true;
+    protected override string DisplayName => "Wdt";
 
-    public string? ResetFunction => "os_wdt_family_reset";
+    public override bool IsSessionParked => true;
 
-    public int TeardownOrder => 52;
+    public override string? ResetFunction => "os_wdt_family_reset";
 
-    public string? DescribeDevice(IDeviceNode node) =>
+    public override int TeardownOrder => 52;
+
+    public override string? DescribeDevice(IDeviceNode node) =>
         node is IWdtNode ? "hardware watchdog" : null;
 
     public static DriverSupport Support(
@@ -92,165 +94,8 @@ public sealed class WdtFamily : IFamilyPackage
             new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = devices },
             new SourceRef(file, member));
 
-    public IReadOnlyDictionary<string, uint> AggregateUsage(IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(devices);
-        uint count = 0u;
-        foreach (var d in devices)
-        {
-            if (IsWdtFamily(d.Family))
-                checked { count++; }
-        }
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = count
-        };
-    }
-
-    public IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource = null)
-    {
-        ArgumentNullException.ThrowIfNull(mainDevices);
-        ArgumentNullException.ThrowIfNull(alsoSupport);
-        ArgumentNullException.ThrowIfNull(explicitCapacities);
-        ArgumentNullException.ThrowIfNull(ctx);
-
-        ulong minDevices = AggregateUsage(mainDevices)[DevicesBudgetKey];
-        foreach (var sup in alsoSupport)
-        {
-            if (!IsWdtFamily(sup.Driver.Family))
-                continue;
-
-            var supSrc = sup.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.AlsoSupport");
-            if (sup.MaxDevices == 0u)
-            {
-                ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                    $"Wdt Firmware.AlsoSupport MaxDevices for driver '{sup.Driver.Symbol}' must be greater than 0.");
-            }
-
-            ulong supDevices = sup.MaxDevices;
-            if (sup.Budgets is not null)
-            {
-                foreach (var (key, value) in sup.Budgets)
-                {
-                    if (key == DevicesBudgetKey)
-                    {
-                        if (value != sup.MaxDevices)
-                        {
-                            ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                                $"Wdt Firmware.AlsoSupport devices budget ({value}) must match MaxDevices ({sup.MaxDevices}).");
-                        }
-                        supDevices = Math.Max(supDevices, value);
-                    }
-                    else
-                    {
-                        ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                            $"Unknown Wdt AlsoSupport budget key '{key}'. Expected '{DevicesBudgetKey}'.");
-                    }
-                }
-            }
-
-            if (minDevices + supDevices > uint.MaxValue)
-            {
-                ctx.Error(supSrc, "OSCFG_VALUE_RANGE",
-                    $"Wdt Firmware.AlsoSupport total device capacity overflows uint32.");
-                minDevices = uint.MaxValue;
-            }
-            else
-            {
-                minDevices += supDevices;
-            }
-        }
-
-        uint finalDevices = (uint)minDevices;
-        foreach (var cap in explicitCapacities)
-        {
-            if (!IsWdtFamily(cap.Family) || cap.Limits is null)
-                continue;
-
-            var src = cap.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-            foreach (var (key, value) in cap.Limits)
-            {
-                if (key == DevicesBudgetKey)
-                {
-                    if (value < minDevices)
-                    {
-                        ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                            $"Wdt Firmware.Capacity devices ({value}) cannot be less than main board + AlsoSupport requirement ({minDevices}).");
-                    }
-                    else
-                    {
-                        finalDevices = Math.Max(finalDevices, value);
-                    }
-                }
-                else
-                {
-                    ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                        $"Unknown Wdt capacity budget key '{key}'. Expected '{DevicesBudgetKey}'.");
-                }
-            }
-        }
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = finalDevices
-        };
-    }
-
-    public bool CheckSubset(
-        IEnumerable<IDeviceNode> boardDevices,
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        ValidationContext ctx,
-        SourceRef boardSource)
-    {
-        ArgumentNullException.ThrowIfNull(boardDevices);
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(ctx);
-        ArgumentNullException.ThrowIfNull(boardSource);
-
-        uint used = AggregateUsage(boardDevices)[DevicesBudgetKey];
-        uint max = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (used > max)
-        {
-            ctx.Error(boardSource, "OSCFG_CONFIG_MISSING",
-                $"Board uses {used} Wdt device(s), exceeding firmware capacity ({max}).");
-            return false;
-        }
-
-        return true;
-    }
-
-    public IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(devices);
-
-        uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (maxDevices == 0u)
-            return [];
-
-        var devType = devices.FirstOrDefault(d => IsWdtFamily(d.Family))?.Family.DeviceType ?? Ref.DeviceType;
-        return
-        [
-            new FamilyStoragePool(
-                Symbol: "g_os_wdt_devs",
-                ElementType: devType,
-                Count: maxDevices,
-                IsDevicePool: true,
-                FamilyName: Ref.Name,
-                CFamilyEnumMacro: CFamilyEnumMacro)
-        ];
-    }
-
     public static bool IsWdtFamily(FamilyRef? f) =>
-        f is not null && string.Equals(f.Name, FamilyKind, StringComparison.OrdinalIgnoreCase);
+        IsFamilyName(f, FamilyKind);
 }
 
 public abstract record WdtNodeBase : DeviceNode, IWdtNode, IBindableDeviceNode

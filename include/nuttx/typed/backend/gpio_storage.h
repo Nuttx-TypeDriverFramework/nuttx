@@ -30,7 +30,6 @@ struct os_gpio_dev
   bool                     wait_event_ready;
   bool                     stable_phys_high;
   bool                     debounce_pending;
-  bool                     initialized;
   _Alignas(uint64_t) uint64_t sync_storage[32];
 };
 

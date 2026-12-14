@@ -1,9 +1,7 @@
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
-#include <drivers/typed/core/internal.h>
+#include <drivers/typed/platform/platform_internal.h>
 
 #include <nuttx/typed/backend/dac.h>
 #include <nuttx/typed/backend/dac_storage.h>
@@ -31,8 +29,14 @@ typedef struct dac_sync_priv
   os_typed_dev_sync      sync;
   os_typed_pi_lock       ctrl_lock;
   os_typed_listener_slot listener_slot;
-  bool                   lock_ready;
 } dac_sync_priv;
+
+typedef struct dac_reg_ctx
+{
+  os_typed_cb_ctx               base;
+  os_dac_backend               *hw;
+  const os_dac_family_config_t *fcfg;
+} dac_reg_ctx;
 
 _Static_assert(sizeof(dac_sync_priv) <=
                  sizeof(((struct os_dac_dev *)0)->sync_storage),
@@ -116,6 +120,11 @@ static os_result acquire_op(os_dac handle,
 static inline void release_op(os_dac_dev *st)
 {
   os_typed_session_release_op(&dev_priv(st)->sync.session);
+}
+
+static os_typed_pi_lock *dac_get_ctrl_lock(os_typed_dev_sync *sync)
+{
+  return &OS_CONTAINER_OF(sync, dac_sync_priv, sync)->ctrl_lock;
 }
 
 static inline uint32_t dac_mv_to_raw(uint32_t millivolts,
@@ -244,129 +253,120 @@ static bool dac_config_valid(const os_dac_family_config_t *fcfg,
  * =========================================================================
  */
 
-os_dac_dev *os_dac_backend_register(const os_device_desc *dev,
-                                    os_dac_backend *hw)
+static os_result dac_reg_init_inplace(os_typed_dev_sync *sync,
+                                      os_typed_cb_ctx *ctx)
+{
+  dac_sync_priv *priv = OS_CONTAINER_OF(sync, dac_sync_priv, sync);
+
+  (void)ctx;
+  OS_TRY(os_typed_pi_lock_init(&priv->ctrl_lock));
+  if (os_typed_listener_slot_init(&priv->listener_slot).code != OS_OK)
+    {
+      os_typed_pi_lock_destroy(&priv->ctrl_lock);
+      return dac_res(OS_NO_MEMORY);
+    }
+
+  return OS_RESULT_OK;
+}
+
+static void dac_reg_destroy_inplace(os_typed_dev_sync *sync,
+                                    os_typed_cb_ctx *ctx)
+{
+  dac_sync_priv *priv = OS_CONTAINER_OF(sync, dac_sync_priv, sync);
+
+  (void)ctx;
+  os_typed_listener_slot_destroy(&priv->listener_slot);
+  os_typed_pi_lock_destroy(&priv->ctrl_lock);
+}
+
+static bool dac_reg_is_busy_locked(const os_typed_dev_sync *sync,
+                                   const os_typed_cb_ctx *ctx)
+{
+  const dac_sync_priv *priv = OS_CONTAINER_OF(sync, const dac_sync_priv, sync);
+
+  (void)ctx;
+  return os_typed_listener_slot_is_busy_locked(&priv->listener_slot);
+}
+
+static os_result dac_reg_apply_locked(os_typed_dev_sync *sync,
+                                      os_typed_cb_ctx *base,
+                                      bool is_rereg)
+{
+  os_dac_dev *st = dev_from_sync(sync);
+  dac_reg_ctx *ctx = OS_CONTAINER_OF(base, dac_reg_ctx, base);
+  os_dac_dev *cur_owner = __atomic_load_n(&ctx->hw->owner, __ATOMIC_ACQUIRE);
+
+  if (cur_owner != NULL && cur_owner != st)
+    {
+      return dac_res(OS_BUSY);
+    }
+
+  if (is_rereg)
+    {
+      os_dac_backend *old_hw = st->hw;
+      if (old_hw != NULL && old_hw != ctx->hw)
+        {
+          __atomic_store_n(&old_hw->owner, NULL, __ATOMIC_RELEASE);
+        }
+    }
+  else
+    {
+      memset(st, 0, offsetof(struct os_dac_dev, sync_storage));
+    }
+
+  st->hw = ctx->hw;
+  st->config = *ctx->fcfg;
+  dac_reset_session_state_locked(st, true);
+  __atomic_store_n(&ctx->hw->owner, st, __ATOMIC_RELEASE);
+  return OS_RESULT_OK;
+}
+
+static const os_typed_reg_ops g_dac_reg_ops =
+{
+  .init_inplace    = dac_reg_init_inplace,
+  .destroy_inplace = dac_reg_destroy_inplace,
+  .is_busy_locked  = dac_reg_is_busy_locked,
+  .apply_locked    = dac_reg_apply_locked
+};
+
+os_result os_dac_register_device(const os_device_desc *dev,
+                                 os_dac_backend *hw)
 {
   const os_dac_family_config_t *fcfg;
   const os_dac_backend_ops *ops;
   os_dac_dev *st;
-  dac_sync_priv *priv;
-  irqstate_t rflags;
-  irqstate_t sflags;
+  dac_reg_ctx ctx;
 
-  if (dev == NULL || dev->runtime == NULL || dev->family_config == NULL ||
-      dev->family != OS_FAMILY_DAC || hw == NULL || hw->ops == NULL)
+  if (os_typed_in_bad_thread_context())
     {
-      return NULL;
+      return dac_res(OS_INVALID_CONTEXT);
     }
+
+  if (dev == NULL || hw == NULL || hw->ops == NULL)
+    {
+      return dac_res(OS_INVALID_ARGUMENT);
+    }
+  OS_TRY(os_typed_validate_reg_dev(dev, OS_FAMILY_DAC, OS_DOMAIN_DAC));
 
   ops = hw->ops;
   if (ops->open == NULL || ops->close == NULL || ops->write_raw == NULL)
     {
-      return NULL;
+      return dac_res(OS_INVALID_ARGUMENT);
     }
 
   fcfg = (const os_dac_family_config_t *)(uintptr_t)dev->family_config;
   if (!dac_config_valid(fcfg, ops))
     {
-      return NULL;
+      return dac_res(OS_INVALID_ARGUMENT);
     }
 
   st = (os_dac_dev *)(uintptr_t)dev->runtime;
-  priv = dev_priv(st);
-
-  /* Atomic re-registration path (strict reg -> session lock order, zero TOCTOU) */
-  rflags = spin_lock_irqsave(&g_dac_reg.lock);
-  if (g_dac_reg.resetting)
-    {
-      spin_unlock_irqrestore(&g_dac_reg.lock, rflags);
-      return NULL;
-    }
-
-  if (__atomic_load_n(&st->initialized, __ATOMIC_ACQUIRE))
-    {
-      bool in_reg = priv->sync.reg_node.slot != 0u &&
-                    os_typed_reg_find_locked(&g_dac_reg,
-                                             priv->sync.reg_node.slot) ==
-                      &priv->sync.reg_node;
-      if (!in_reg)
-        {
-          spin_unlock_irqrestore(&g_dac_reg.lock, rflags);
-          return NULL;
-        }
-
-      sflags = spin_lock_irqsave(&priv->sync.session.lock);
-      if (priv->sync.session.slot == 0u ||
-          os_typed_session_is_busy_for_reregister_locked(&priv->sync.session) ||
-          os_typed_listener_slot_is_busy_locked(&priv->listener_slot))
-        {
-          spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-          spin_unlock_irqrestore(&g_dac_reg.lock, rflags);
-          return NULL;
-        }
-
-      st->hw = hw;
-      st->config = *fcfg;
-      dac_reset_session_state_locked(st, true);
-      spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-      spin_unlock_irqrestore(&g_dac_reg.lock, rflags);
-      return st;
-    }
-
-  /* First-time (or post-reset) claim serialized inside g_dac_reg.lock */
-  memset(st, 0, offsetof(struct os_dac_dev, initialized));
-  priv->sync.reg_node.next = NULL;
-  priv->sync.reg_node.slot = 0u;
-  if (!priv->lock_ready)
-    {
-      (void)os_typed_session_init(&priv->sync.session, 0u);
-      os_typed_session_mark_force_reset_locked(&priv->sync.session);
-      priv->lock_ready = true;
-    }
-  else
-    {
-      sflags = spin_lock_irqsave(&priv->sync.session.lock);
-      os_typed_session_reinit_locked(&priv->sync.session, 0u);
-      os_typed_session_mark_force_reset_locked(&priv->sync.session);
-      spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-    }
-
-  __atomic_store_n(&st->initialized, true, __ATOMIC_RELEASE);
-  spin_unlock_irqrestore(&g_dac_reg.lock, rflags);
-
-  if (os_typed_pi_lock_init(&priv->ctrl_lock).code != OS_OK)
-    {
-      goto fail_unclaim;
-    }
-
-  if (os_typed_listener_slot_init(&priv->listener_slot).code != OS_OK)
-    {
-      os_typed_pi_lock_destroy(&priv->ctrl_lock);
-      goto fail_unclaim;
-    }
-
-  st->hw = hw;
-  st->config = *fcfg;
-  st->stream_state = (uint8_t)OS_DAC_STREAM_IDLE;
-
-  if (os_typed_reg_publish(&g_dac_reg, &priv->sync, NULL,
-                           OS_DOMAIN_DAC).code != OS_OK)
-    {
-      os_typed_listener_slot_destroy(&priv->listener_slot);
-      os_typed_pi_lock_destroy(&priv->ctrl_lock);
-      goto fail_unclaim;
-    }
-
-  return st;
-
-fail_unclaim:
-  os_typed_session_destroy(&priv->sync.session);
-  rflags = spin_lock_irqsave(&g_dac_reg.lock);
-  sflags = spin_lock_irqsave(&priv->sync.session.lock);
-  __atomic_store_n(&st->initialized, false, __ATOMIC_RELEASE);
-  spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-  spin_unlock_irqrestore(&g_dac_reg.lock, rflags);
-  return NULL;
+  ctx.base._tag = 0u;
+  ctx.hw = hw;
+  ctx.fcfg = fcfg;
+  return os_typed_reg_register_or_update(&g_dac_reg, &dev_priv(st)->sync,
+                                         OS_DOMAIN_DAC, &g_dac_reg_ops,
+                                         &ctx.base);
 }
 
 void os_dac_backend_notify_stream_event(os_dac_dev *dev, uint32_t events)
@@ -377,7 +377,13 @@ void os_dac_backend_notify_stream_event(os_dac_dev *dev, uint32_t events)
   uint32_t masked;
   irqstate_t flags;
 
-  if (dev == NULL || !__atomic_load_n(&dev->initialized, __ATOMIC_ACQUIRE))
+  if (dev == NULL)
+    {
+      return;
+    }
+
+  priv = dev_priv(dev);
+  if (!os_typed_dev_is_ready_acq(&priv->sync.slot_state))
     {
       return;
     }
@@ -388,10 +394,10 @@ void os_dac_backend_notify_stream_event(os_dac_dev *dev, uint32_t events)
       return;
     }
 
-  priv = dev_priv(dev);
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  if (!os_typed_session_is_active_locked(&priv->sync.session) ||
-      !__atomic_load_n(&dev->initialized, __ATOMIC_ACQUIRE))
+  if (!os_typed_dev_is_ready_acq(&priv->sync.slot_state) ||
+      !os_typed_session_tracks_hw_locked(&priv->sync.session) ||
+      dev->stream_state == (uint8_t)OS_DAC_STREAM_IDLE)
     {
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
       return;
@@ -425,20 +431,23 @@ void os_dac_backend_notify_stream_event(os_dac_dev *dev, uint32_t events)
     }
 
   masked = events & dev->listener_mask;
-  if (dev->listener != NULL &&
+  if (os_typed_session_accepts_user_io_locked(&priv->sync.session) &&
+      dev->listener != NULL &&
       dev->listener->on_event != NULL &&
       masked != 0u &&
       os_typed_session_try_enter_listener_locked(&priv->sync.session,
                                                  &priv->listener_slot))
     {
-      cb = dev->listener;
-      fn = cb->on_event;
+      OS_TYPED_LISTENER_SNAPSHOT(cb, fn, dev->listener, on_event);
     }
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
   if (cb != NULL)
     {
-      fn(cb, masked);
+      if (fn != NULL)
+        {
+          fn(cb, masked);
+        }
       os_typed_session_leave_listener(&priv->sync.session,
                                       &priv->listener_slot);
     }
@@ -446,9 +455,9 @@ void os_dac_backend_notify_stream_event(os_dac_dev *dev, uint32_t events)
 
 typedef struct dac_listener_ctx
 {
-  os_typed_listener_update_ctx base;
-  os_dac_listener             *listener;
-  uint32_t                     event_mask;
+  os_typed_cb_ctx  base;
+  os_dac_listener *listener;
+  uint32_t         event_mask;
 } dac_listener_ctx;
 
 static os_typed_listener_slot *dac_get_listener_slot(os_typed_dev_sync *sync)
@@ -456,30 +465,28 @@ static os_typed_listener_slot *dac_get_listener_slot(os_typed_dev_sync *sync)
   return &OS_CONTAINER_OF(sync, dac_sync_priv, sync)->listener_slot;
 }
 
-static os_result dac_check_listener_locked(
-  os_typed_dev_sync *sync,
-  const os_typed_listener_update_ctx *base)
+static os_result dac_check_listener_locked(os_typed_dev_sync *sync,
+                                           const os_typed_cb_ctx *base,
+                                           bool detach_only)
 {
   const os_dac_dev *st = dev_from_sync(sync);
   (void)base;
 
-  return (st->config.caps & OS_DAC_CAP_DMA_STREAM) == 0u
+  return (!detach_only && (st->config.caps & OS_DAC_CAP_DMA_STREAM) == 0u)
            ? dac_res(OS_UNSUPPORTED)
            : OS_RESULT_OK;
 }
 
-static os_typed_listener_slot *dac_detach_listener_locked(
-  os_typed_dev_sync *sync)
+static void dac_detach_listener_locked(os_typed_dev_sync *sync)
 {
   os_dac_dev *st = dev_from_sync(sync);
 
   st->listener = NULL;
   st->listener_mask = 0u;
-  return dac_get_listener_slot(sync);
 }
 
 static void dac_install_listener_locked(os_typed_dev_sync *sync,
-                                        os_typed_listener_update_ctx *base)
+                                        os_typed_cb_ctx *base)
 {
   os_dac_dev *st = dev_from_sync(sync);
   dac_listener_ctx *ctx = OS_CONTAINER_OF(base, dac_listener_ctx, base);
@@ -490,10 +497,11 @@ static void dac_install_listener_locked(os_typed_dev_sync *sync,
 
 static const os_typed_listener_update_ops g_dac_listener_ops =
 {
-  .get_slot       = dac_get_listener_slot,
-  .check_locked   = dac_check_listener_locked,
-  .detach_locked  = dac_detach_listener_locked,
-  .install_locked = dac_install_listener_locked
+  .get_slot             = dac_get_listener_slot,
+  .check_locked         = dac_check_listener_locked,
+  .detach_locked        = dac_detach_listener_locked,
+  .install_locked       = dac_install_listener_locked,
+  .post_change_unlocked = NULL
 };
 
 static os_typed_waiter *dac_reset_pass1_locked(os_typed_dev_sync *sync)
@@ -507,20 +515,14 @@ static os_typed_waiter *dac_reset_pass1_locked(os_typed_dev_sync *sync)
 
 static void dac_reset_pass1_drain(os_typed_dev_sync *sync)
 {
-  os_dac_dev *st = dev_from_sync(sync);
-  dac_sync_priv *priv = dev_priv(st);
-  irqstate_t flags;
+  dac_sync_priv *priv = OS_CONTAINER_OF(sync, dac_sync_priv, sync);
 
-  if (!__atomic_load_n(&st->initialized, __ATOMIC_ACQUIRE))
+  if (!os_typed_dev_is_ready_acq(&sync->slot_state))
     {
       return;
     }
 
-  flags = spin_lock_irqsave(&priv->sync.session.lock);
-  os_typed_listener_slot_drain_locked(&priv->listener_slot,
-                                      &priv->sync.session.lock,
-                                      &flags);
-  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+  os_typed_reg_reset_pass1_drain(sync, &priv->listener_slot);
 }
 
 static void dac_reset_pass2(os_typed_dev_sync *sync)
@@ -530,9 +532,11 @@ static void dac_reset_pass2(os_typed_dev_sync *sync)
   os_dac_backend *hw;
   bool was_open;
   bool was_streaming;
+  bool was_quarantined;
+  bool teardown_ok = true;
   irqstate_t flags;
 
-  if (!__atomic_load_n(&st->initialized, __ATOMIC_ACQUIRE))
+  if (!os_typed_dev_is_ready_acq(&sync->slot_state))
     {
       return;
     }
@@ -541,8 +545,10 @@ static void dac_reset_pass2(os_typed_dev_sync *sync)
   os_typed_pi_lock_acquire_force(&priv->ctrl_lock);
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  was_open = os_typed_session_has_handle_locked(&priv->sync.session);
+  was_open = os_typed_session_state_locked(&priv->sync.session) !=
+             OS_TYPED_SESS_CLOSED;
   was_streaming = (st->stream_state != (uint8_t)OS_DAC_STREAM_IDLE);
+  was_quarantined = os_typed_sync_is_quarantined(sync);
   dac_clear_stream_state_locked(st);
   hw = st->hw;
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
@@ -551,45 +557,58 @@ static void dac_reset_pass2(os_typed_dev_sync *sync)
     {
       if (was_streaming && hw->ops->stream_stop != NULL)
         {
-          (void)hw->ops->stream_stop(hw, OS_DEADLINE_IMMEDIATE);
+          if (os_typed_norm_res(
+                hw->ops->stream_stop(hw, OS_DEADLINE_IMMEDIATE),
+                OS_DOMAIN_DAC).code != OS_OK)
+            {
+              teardown_ok = false;
+            }
         }
 
-      if (was_open && hw->ops->close != NULL)
+      if ((was_open || was_quarantined) && teardown_ok &&
+          hw->ops->close != NULL)
         {
-          (void)hw->ops->close(hw, OS_DEADLINE_IMMEDIATE);
+          if (os_typed_norm_res(hw->ops->close(hw, OS_DEADLINE_IMMEDIATE),
+                                OS_DOMAIN_DAC).code != OS_OK)
+            {
+              teardown_ok = false;
+            }
         }
 
-      if (hw->ops->shutdown != NULL)
+      if (teardown_ok && hw->ops->shutdown != NULL)
         {
-          (void)hw->ops->shutdown(hw);
+          if (os_typed_norm_res(hw->ops->shutdown(hw),
+                                OS_DOMAIN_DAC).code != OS_OK)
+            {
+              teardown_ok = false;
+            }
         }
     }
 
+  os_typed_sync_set_quarantined(sync, !teardown_ok);
   os_typed_pi_lock_release(&priv->ctrl_lock);
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  os_typed_listener_slot_wait_destroy_ready_locked(&priv->listener_slot,
-                                                   &priv->sync.session.lock,
-                                                   &flags);
-  __atomic_store_n(&st->initialized, false, __ATOMIC_RELEASE);
+  if (hw != NULL && teardown_ok)
+    {
+      __atomic_store_n(&hw->owner, NULL, __ATOMIC_RELEASE);
+    }
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
-  os_typed_listener_slot_destroy(&priv->listener_slot);
+
+  os_typed_reg_reset_pass2_destroy_listener(&priv->sync, &priv->listener_slot);
   os_typed_pi_lock_destroy(&priv->ctrl_lock);
   os_typed_session_destroy(&priv->sync.session);
-  memset(st, 0, offsetof(struct os_dac_dev, initialized));
+  /* Preserve sync_storage (including hw_quarantined and spinlock). */
+  memset(st, 0, offsetof(struct os_dac_dev, sync_storage));
 }
 
 void os_dac_family_reset(void)
 {
-  if (os_typed_in_bad_thread_context())
-    {
-      return;
-    }
-
   os_typed_reg_reset_two_pass(&g_dac_reg,
                               dac_reset_pass1_locked,
                               dac_reset_pass1_drain,
-                              dac_reset_pass2);
+                              dac_reset_pass2,
+                              NULL);
 }
 
 /* =========================================================================
@@ -612,25 +631,8 @@ os_result os_dac_open_device(const struct os_device_desc *dev, os_dac *out)
       *out = OS_DAC_INVALID;
     }
 
-  if (os_typed_in_bad_thread_context())
-    {
-      return dac_res(OS_INVALID_CONTEXT);
-    }
-
-  if (dev == NULL || out == NULL)
-    {
-      return dac_res(OS_INVALID_ARGUMENT);
-    }
-
-  if (dev->family != OS_FAMILY_DAC)
-    {
-      return dac_res(OS_TYPE_MISMATCH);
-    }
-
-  if (dev->state != OS_DEVICE_STATE_READY || dev->runtime == NULL)
-    {
-      return dac_res(OS_UNAVAILABLE);
-    }
+  OS_TRY(os_typed_open_device_checked(dev, OS_FAMILY_DAC, OS_DOMAIN_DAC,
+                                      out != NULL ? &handle_u32 : NULL));
 
   st = (os_dac_dev *)(uintptr_t)dev->runtime;
   priv = dev_priv(st);
@@ -679,7 +681,11 @@ os_result os_dac_open_device(const struct os_device_desc *dev, os_dac *out)
   if (!os_typed_session_commit_open(&priv->sync.session))
     {
       os_typed_pi_lock_acquire_force(&priv->ctrl_lock);
-      (void)st->hw->ops->close(st->hw, OS_DEADLINE_IMMEDIATE);
+      if (os_typed_norm_res(st->hw->ops->close(st->hw, OS_DEADLINE_IMMEDIATE),
+                            OS_DOMAIN_DAC).code != OS_OK)
+        {
+          os_typed_sync_set_quarantined(&priv->sync, true);
+        }
       os_typed_pi_lock_release(&priv->ctrl_lock);
       res = dac_res(OS_UNAVAILABLE);
       goto fail_abort;
@@ -734,7 +740,7 @@ os_result os_dac_open_path(const char *path, os_dac *out)
       return dac_res(OS_INVALID_CONTEXT);
     }
 
-  if (out == NULL)
+  if (path == NULL || out == NULL)
     {
       return dac_res(OS_INVALID_ARGUMENT);
     }
@@ -749,7 +755,6 @@ os_result os_dac_close(os_dac dac, os_deadline deadline)
   os_typed_dev_sync *sync = NULL;
   os_dac_dev *st;
   dac_sync_priv *priv;
-  os_result first_err = OS_RESULT_OK;
   os_result res;
   bool was_streaming;
   irqstate_t flags;
@@ -784,28 +789,33 @@ os_result os_dac_close(os_dac dac, os_deadline deadline)
                               OS_DOMAIN_DAC);
       if (res.code != OS_OK)
         {
-          first_err = res;
+          os_typed_pi_lock_release(&priv->ctrl_lock);
+          os_typed_session_cancel_close(&priv->sync.session);
+          return res;
         }
+
+      flags = spin_lock_irqsave(&priv->sync.session.lock);
+      dac_clear_stream_state_locked(st);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+    }
+
+  res = os_typed_norm_res(st->hw->ops->close(st->hw, deadline), OS_DOMAIN_DAC);
+  if (res.code != OS_OK)
+    {
+      os_typed_pi_lock_release(&priv->ctrl_lock);
+      os_typed_session_cancel_close(&priv->sync.session);
+      return res;
     }
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
   dac_clear_stream_state_locked(st);
   st->listener = NULL;
   st->listener_mask = 0u;
-  os_typed_listener_slot_drain_locked(&priv->listener_slot,
-                                      &priv->sync.session.lock,
-                                      &flags);
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
-
-  res = os_typed_norm_res(st->hw->ops->close(st->hw, deadline), OS_DOMAIN_DAC);
-  if (first_err.code == OS_OK && res.code != OS_OK)
-    {
-      first_err = res;
-    }
 
   os_typed_pi_lock_release(&priv->ctrl_lock);
   os_typed_session_finish_close(&priv->sync.session);
-  return first_err;
+  return OS_RESULT_OK;
 }
 
 os_result os_dac_abort(os_dac dac)
@@ -894,6 +904,18 @@ os_result os_dac_get_state(os_dac dac, os_dac_state *out)
  * =========================================================================
  */
 
+static inline os_result dac_check_session_locked(const dac_sync_priv *priv)
+{
+  if (os_typed_session_accepts_user_io_locked(&priv->sync.session))
+    {
+      return OS_RESULT_OK;
+    }
+
+  return dac_res(os_typed_session_is_resetting_locked(&priv->sync.session)
+                   ? OS_UNAVAILABLE
+                   : OS_CANCELLED);
+}
+
 static os_result dac_write_hw(os_dac_dev *st,
                               bool dual,
                               uint8_t channel,
@@ -909,6 +931,12 @@ static os_result dac_write_hw(os_dac_dev *st,
                                   OS_DOMAIN_DAC));
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
+  res = dac_check_session_locked(priv);
+  if (res.code != OS_OK)
+    {
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      goto out_unlock;
+    }
   if (st->stream_state != (uint8_t)OS_DAC_STREAM_IDLE)
     {
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
@@ -1057,8 +1085,17 @@ os_result os_dac_read_output_raw(os_dac dac, uint8_t channel, uint32_t *out_raw)
       goto out_release;
     }
 
-  res = os_typed_norm_res(st->hw->ops->read_output_raw(st->hw, channel, &val),
-                          OS_DOMAIN_DAC);
+  {
+    irqstate_t flags = spin_lock_irqsave(&priv->sync.session.lock);
+    res = dac_check_session_locked(priv);
+    spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+  }
+  if (res.code == OS_OK)
+    {
+      res = os_typed_norm_res(
+        st->hw->ops->read_output_raw(st->hw, channel, &val),
+        OS_DOMAIN_DAC);
+    }
   os_typed_pi_lock_release(&priv->ctrl_lock);
 
   if (res.code == OS_OK)
@@ -1189,25 +1226,23 @@ os_result os_dac_stream_set_listener(os_dac dac,
                                      uint32_t event_mask)
 {
   dac_listener_ctx ctx;
-  bool detach_only;
 
   if (os_typed_in_bad_thread_context())
     {
       return dac_res(OS_INVALID_CONTEXT);
     }
 
-  if ((event_mask & ~OS_DAC_EV_ALL) != 0u ||
-      (listener != NULL && listener->on_event == NULL))
+  if (listener != NULL && listener->on_event == NULL)
     {
       return dac_res(OS_INVALID_ARGUMENT);
     }
 
-  detach_only = (listener == NULL || event_mask == 0u);
   ctx.base._tag = 0u;
   ctx.listener = listener;
   ctx.event_mask = event_mask;
-  return os_typed_reg_set_listener(&g_dac_reg, dac.v, detach_only,
-                                   OS_DOMAIN_DAC, &g_dac_listener_ops,
+  return os_typed_reg_set_listener(&g_dac_reg, dac.v, OS_DOMAIN_DAC,
+                                   event_mask, (uint32_t)OS_DAC_EV_ALL,
+                                   listener != NULL, &g_dac_listener_ops,
                                    &ctx.base);
 }
 
@@ -1285,6 +1320,12 @@ static os_result dac_stream_start_common(os_dac dac,
     }
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
+  res = dac_check_session_locked(priv);
+  if (res.code != OS_OK)
+    {
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      goto out_unlock;
+    }
   if (st->stream_state != (uint8_t)OS_DAC_STREAM_IDLE)
     {
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
@@ -1293,7 +1334,7 @@ static os_result dac_stream_start_common(os_dac dac,
     }
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+#ifdef CONFIG_OS_DMA
   {
     uintptr_t bus_addr = 0u;
     size_t total_bytes = (size_t)count * (size_t)elem_bytes;
@@ -1307,6 +1348,12 @@ static os_result dac_stream_start_common(os_dac dac,
         goto out_unlock;
       }
 
+    if ((bus_addr % (uintptr_t)elem_bytes) != 0u)
+      {
+        res = dac_res(OS_ALIGNMENT_ERROR);
+        goto out_unlock;
+      }
+
     res = os_typed_norm_res(
       os_dma_sync_range(buf_cpu, total_bytes, OS_DMA_SYNC_CLEAN),
       OS_DOMAIN_DAC);
@@ -1317,6 +1364,12 @@ static os_result dac_stream_start_common(os_dac dac,
 
     /* Publish RUNNING state before arming HW so earliest HT/TC ISR observes it */
     flags = spin_lock_irqsave(&priv->sync.session.lock);
+    res = dac_check_session_locked(priv);
+    if (res.code != OS_OK)
+      {
+        spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+        goto out_unlock;
+      }
     st->active_buf_cpu = buf_cpu;
     st->active_count = count;
     st->active_elem_bytes = elem_bytes;
@@ -1371,7 +1424,8 @@ os_result os_dac_stream_commit_region(os_dac dac,
                                       uint32_t sample_offset,
                                       uint32_t sample_count)
 {
-  os_dac_dev *st = NULL;
+  os_typed_dev_sync *sync = NULL;
+  os_dac_dev *st;
   dac_sync_priv *priv;
   irqstate_t flags;
   os_result res;
@@ -1381,25 +1435,20 @@ os_result os_dac_stream_commit_region(os_dac dac,
       return dac_res(OS_INVALID_CONTEXT);
     }
 
-  OS_TRY(acquire_op(dac, false, false, &st, NULL));
-  priv = dev_priv(st);
-
   /* Hold ctrl_lock across os_dma_sync_range() so stream_stop() + free cannot
    * race with D-Cache Clean.
    */
-  res = os_typed_pi_lock_acquire(&priv->ctrl_lock,
-                                 OS_DEADLINE_INFINITE,
-                                 OS_DOMAIN_DAC);
-  if (res.code != OS_OK)
-    {
-      goto out_release;
-    }
+  OS_TRY(os_typed_reg_enter_ctrl_op(&g_dac_reg, dac.v, OS_DOMAIN_DAC,
+                                    dac_get_ctrl_lock, OS_DEADLINE_INFINITE,
+                                    NULL, &sync));
+  st = dev_from_sync(sync);
+  priv = dev_priv(st);
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
   if (st->stream_state != (uint8_t)OS_DAC_STREAM_RUNNING)
     {
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
-      res = dac_res(OS_INVALID_CONTEXT);
+      res = dac_res(OS_BUSY);
       goto out_unlock;
     }
 
@@ -1412,7 +1461,7 @@ os_result os_dac_stream_commit_region(os_dac dac,
       goto out_unlock;
     }
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+#ifdef CONFIG_OS_DMA
   {
     uintptr_t base = st->active_buf_cpu +
                      (uintptr_t)sample_offset * (uintptr_t)st->active_elem_bytes;
@@ -1429,15 +1478,14 @@ os_result os_dac_stream_commit_region(os_dac dac,
 
 out_unlock:
   os_typed_pi_lock_release(&priv->ctrl_lock);
-
-out_release:
   release_op(st);
   return res;
 }
 
 os_result os_dac_stream_stop(os_dac dac, os_deadline deadline)
 {
-  os_dac_dev *st = NULL;
+  os_typed_dev_sync *sync = NULL;
+  os_dac_dev *st;
   dac_sync_priv *priv;
   irqstate_t flags;
   os_result res;
@@ -1447,14 +1495,10 @@ os_result os_dac_stream_stop(os_dac dac, os_deadline deadline)
       return dac_res(OS_INVALID_CONTEXT);
     }
 
-  OS_TRY(acquire_op(dac, false, false, &st, NULL));
+  OS_TRY(os_typed_reg_enter_ctrl_op(&g_dac_reg, dac.v, OS_DOMAIN_DAC,
+                                    dac_get_ctrl_lock, deadline, NULL, &sync));
+  st = dev_from_sync(sync);
   priv = dev_priv(st);
-
-  res = os_typed_pi_lock_acquire(&priv->ctrl_lock, deadline, OS_DOMAIN_DAC);
-  if (res.code != OS_OK)
-    {
-      goto out_release;
-    }
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
   if (st->stream_state == (uint8_t)OS_DAC_STREAM_IDLE)
@@ -1470,17 +1514,18 @@ os_result os_dac_stream_stop(os_dac dac, os_deadline deadline)
                               OS_DOMAIN_DAC)
           : dac_res(OS_UNSUPPORTED);
 
-  flags = spin_lock_irqsave(&priv->sync.session.lock);
-  dac_clear_stream_state_locked(st);
-  os_typed_listener_slot_drain_locked(&priv->listener_slot,
-                                      &priv->sync.session.lock,
-                                      &flags);
-  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+  if (res.code == OS_OK)
+    {
+      flags = spin_lock_irqsave(&priv->sync.session.lock);
+      dac_clear_stream_state_locked(st);
+      os_typed_listener_slot_drain_locked(&priv->listener_slot,
+                                          &priv->sync.session.lock,
+                                          &flags);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+    }
 
 out_unlock:
   os_typed_pi_lock_release(&priv->ctrl_lock);
-
-out_release:
   release_op(st);
   return res;
 }
@@ -1529,7 +1574,7 @@ static os_result dac_stream_alloc_common(os_dac dac,
       goto out_release;
     }
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+#ifdef CONFIG_OS_DMA
   {
     uint64_t bytes64 = (uint64_t)count * (uint64_t)elem_bytes;
     uint64_t line = (uint64_t)os_dma_cache_line_bytes();
@@ -1628,7 +1673,7 @@ static os_result dac_stream_free_common(uint8_t *buf)
       return dac_res(OS_INVALID_ARGUMENT);
     }
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+#ifdef CONFIG_OS_DMA
   return os_typed_norm_res(os_dma_free(buf), OS_DOMAIN_DAC);
 #else
   return dac_res(OS_UNSUPPORTED);

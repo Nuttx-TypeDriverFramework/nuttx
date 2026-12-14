@@ -59,6 +59,7 @@ typedef struct os_irq_provider
 {
   os_provider base;
   os_result (*enable)(const struct os_irq_provider *self, const uint8_t *config);
+  /* Disable IRQ delivery; MUST be idempotent on already-disabled IRQs. */
   os_result (*disable)(const struct os_irq_provider *self, const uint8_t *config);
   /* Attach IRQ listener; passing listener == NULL detaches the handler. */
   os_result (*attach)(const struct os_irq_provider *self,

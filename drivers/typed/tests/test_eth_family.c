@@ -1,15 +1,23 @@
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
-#include <drivers/typed/core/internal.h>
+#include <drivers/typed/platform/platform_internal.h>
 #include <drivers/typed/tests/host_runtime.h>
 #include <host_fault_inject.h>
 #include <nuttx/typed/backend/eth.h>
 #include <nuttx/typed/backend/eth_storage.h>
 #include <nuttx/typed/backend/netdev_bridge.h>
-#ifdef OS_NETDEV_BRIDGE_HOST_TEST
-#  include <drivers/typed/net/netdev_bridge_test.h>
-#endif
+#include <drivers/typed/tests/host_netdev_bridge.h>
+#include <drivers/typed/tests/host_wqueue.h>
 #include <nuttx/typed/eth.h>
 #include <nuttx/typed/platform.h>
+
+static os_eth_dev *test_eth_reg(const os_device_desc *dev, os_eth_backend *hw)
+{
+  if (os_eth_register_device(dev, hw).code != OS_OK)
+    {
+      return NULL;
+    }
+  return __atomic_load_n(&hw->owner, __ATOMIC_ACQUIRE);
+}
 #include <nuttx/typed/types.h>
 #include <errno.h>
 #include <stdatomic.h>
@@ -87,6 +95,7 @@ typedef struct mock_eth_mac
   uint32_t            mdio_read_count;
   uint32_t            mdio_write_count;
   bool                hold_in_ifup;
+  bool                fail_next_shutdown;
   sem_t               ifup_entered_sem;
   sem_t               ifup_release_sem;
 } mock_eth_mac;
@@ -99,6 +108,7 @@ typedef struct mock_phy
   os_phy_link_status desired_status;
   uint32_t           poll_count;
   uint32_t           shutdown_order;
+  bool               fail_next_shutdown;
 } mock_phy;
 
 static uint32_t g_shutdown_seq;
@@ -355,6 +365,11 @@ static os_result mock_mac_shutdown(os_eth_backend *hw)
   mock_eth_mac *m = OS_CONTAINER_OF(hw, mock_eth_mac, base);
   m->is_up = false;
   m->shutdown_order = ++g_shutdown_seq;
+  if (m->fail_next_shutdown)
+    {
+      m->fail_next_shutdown = false;
+      return os_typed_res(OS_BUSY, OS_DOMAIN_NET, 0u, 0u);
+    }
   return OS_RESULT_OK;
 }
 
@@ -398,6 +413,11 @@ static os_result mock_phy_shutdown(os_phy_backend *phy)
 {
   mock_phy *p = OS_CONTAINER_OF(phy, mock_phy, base);
   p->shutdown_order = ++g_shutdown_seq;
+  if (p->fail_next_shutdown)
+    {
+      p->fail_next_shutdown = false;
+      return os_typed_res(OS_BUSY, OS_DOMAIN_NET, 0u, 0u);
+    }
   return OS_RESULT_OK;
 }
 
@@ -507,7 +527,7 @@ typedef struct poll_thread_arg
 static DWORD WINAPI poll_link_thread_proc(LPVOID param)
 {
   poll_thread_arg *arg = (poll_thread_arg *)param;
-  os_eth_host_poll_link_once(arg->eth_dev);
+  (void)os_host_lpwork_pump_once(arg->eth_dev);
   return 0u;
 }
 
@@ -564,11 +584,11 @@ static int test_eth_full_lifecycle(void)
   reset_fixture();
 
   /* Stage 30: MAC backend register (does NOT register netdev yet!) */
-  eth_dev = os_eth_backend_register(&g_eth_dev_desc, &g_mac.base);
+  eth_dev = test_eth_reg(&g_eth_dev_desc, &g_mac.base);
   TEST_CHECK(eth_dev == &g_eth_storage);
   g_mac.eth_dev = eth_dev;
   TEST_CHECK(os_eth_find_by_device(&g_eth_dev_desc) == eth_dev);
-  TEST_CHECK(!eth_dev->bridge.registered);
+  TEST_CHECK(!os_netdev_bridge_is_registered(&eth_dev->bridge));
 
   /* Stage 40 PHY probe reads PHYID over parent MDIO before attach_phy */
   TEST_CHECK(os_eth_mdio_read(eth_dev, 1u, 2u, &id1).code == OS_OK);
@@ -680,11 +700,11 @@ static int test_eth_full_lifecycle(void)
   TEST_CHECK(os_netdev_bridge_host_transmit(&eth_dev->bridge, &tx_pkts[0]) == -EBUSY);
   TEST_CHECK(!tx_pkts[0].freed);
 
-  /* Link poll: 100Mbps Full Duplex UP */
+  /* Link poll via unified LPWORK worker: 100Mbps Full Duplex UP */
   g_phy.desired_status.link_up = true;
   g_phy.desired_status.full_duplex = true;
   g_phy.desired_status.speed_mbps = 100u;
-  os_eth_host_poll_link_once(eth_dev);
+  TEST_CHECK(os_host_lpwork_pump_once(eth_dev));
 
   TEST_CHECK(g_mac.set_link_count == 1u);
   TEST_CHECK(g_mac.last_link.link_up && g_mac.last_link.full_duplex &&
@@ -694,14 +714,14 @@ static int test_eth_full_lifecycle(void)
   TEST_CHECK(bstats.carrier_on && bstats.carrier_on_count == 1u);
 
   /* Redundant poll with same link status -> no duplicate set_link / carrier / event */
-  os_eth_host_poll_link_once(eth_dev);
+  TEST_CHECK(os_host_lpwork_pump_once(eth_dev));
   TEST_CHECK(g_mac.set_link_count == 1u && lctx.up_count == 1u &&
              bstats.carrier_on_count == 1u);
 
   /* Speed/duplex change while still UP (100M FD -> 10M HD): calls set_link, no toggle */
   g_phy.desired_status.full_duplex = false;
   g_phy.desired_status.speed_mbps = 10u;
-  os_eth_host_poll_link_once(eth_dev);
+  TEST_CHECK(os_host_lpwork_pump_once(eth_dev));
   TEST_CHECK(g_mac.set_link_count == 2u && g_mac.last_link.speed_mbps == 10u &&
              !g_mac.last_link.full_duplex);
   TEST_CHECK(lctx.up_count == 1u && lctx.down_count == 0u);
@@ -712,7 +732,7 @@ static int test_eth_full_lifecycle(void)
   /* Restore 100M FD */
   g_phy.desired_status.full_duplex = true;
   g_phy.desired_status.speed_mbps = 100u;
-  os_eth_host_poll_link_once(eth_dev);
+  TEST_CHECK(os_host_lpwork_pump_once(eth_dev));
 
   /* 4-slot TX burst: fill all 4 slots! */
   for (i = 0u; i < 4u; i++)
@@ -818,9 +838,10 @@ static int test_eth_full_lifecycle(void)
   TEST_CHECK(!bstats.ifup && !bstats.carrier_on &&
              bstats.tx_inflight_count == 0u && bstats.tx_quota == 4);
 
-  /* Bring back up and verify clean second cycle */
+  /* ifdown cancels LPWORK cleanly; re-ifup re-queues and polls cleanly */
+  TEST_CHECK(os_host_lpwork_pending_count(eth_dev) == 0u);
   TEST_CHECK(os_netdev_bridge_host_ifup(&eth_dev->bridge) == 0);
-  os_eth_host_poll_link_once(eth_dev);
+  TEST_CHECK(os_host_lpwork_pump_once(eth_dev));
   TEST_CHECK(lctx.up_count == 2u);
   tx_pkts[0].len = 64u;
   tx_pkts[0].freed = false;
@@ -836,12 +857,12 @@ static int test_eth_full_lifecycle(void)
   TEST_CHECK(os_eth_phy_read(h, 0u, &reg_val).code == OS_NOT_FOUND);
   TEST_CHECK(os_eth_phy_write(h, 0u, 0u).code == OS_NOT_FOUND);
   TEST_CHECK(os_eth_close(h, OS_DEADLINE_IMMEDIATE).code == OS_NOT_FOUND);
-  TEST_CHECK(eth_dev->bridge.registered);
+  TEST_CHECK(os_netdev_bridge_is_registered(&eth_dev->bridge));
 
   /* Family reset tears down bridge, calls phy->shutdown BEFORE hw->shutdown */
   os_eth_family_reset();
-  TEST_CHECK(!g_eth_storage.initialized);
-  TEST_CHECK(!g_eth_storage.bridge.registered);
+  TEST_CHECK(!os_typed_dev_is_ready_acq(&((const os_typed_dev_sync *)(const void *)g_eth_storage.sync_storage)->slot_state));
+  TEST_CHECK(!os_netdev_bridge_is_registered(&g_eth_storage.bridge));
   TEST_CHECK(g_phy.shutdown_order > 0u && g_mac.shutdown_order > g_phy.shutdown_order);
   return 0;
 }
@@ -868,7 +889,7 @@ static int test_eth_open_close_and_listener_drain(void)
   g_eth_cfg.mac.len = sizeof(k_cfg_mac);
   memcpy(g_mac.mac, k_cfg_mac, 6u);
 
-  eth_dev = os_eth_backend_register(&g_eth_dev_desc, &g_mac.base);
+  eth_dev = test_eth_reg(&g_eth_dev_desc, &g_mac.base);
   TEST_CHECK(eth_dev != NULL);
   g_mac.eth_dev = eth_dev;
   g_phy.parent_eth = eth_dev;
@@ -1040,7 +1061,7 @@ static int test_eth_gate6_negatives(void)
     {
       reset_fixture();
       g_eth_cfg.netif_prefix = bad_prefixes[i];
-      TEST_CHECK(os_eth_backend_register(&g_eth_dev_desc, &g_mac.base) == NULL);
+      TEST_CHECK(test_eth_reg(&g_eth_dev_desc, &g_mac.base) == NULL);
     }
 
   /* Multicast MAC in config */
@@ -1048,49 +1069,49 @@ static int test_eth_gate6_negatives(void)
   g_eth_cfg.has_mac = true;
   g_eth_cfg.mac.data = mcast_mac;
   g_eth_cfg.mac.len = sizeof(mcast_mac);
-  TEST_CHECK(os_eth_backend_register(&g_eth_dev_desc, &g_mac.base) == NULL);
+  TEST_CHECK(test_eth_reg(&g_eth_dev_desc, &g_mac.base) == NULL);
 
   /* Zero MAC in config */
   reset_fixture();
   g_eth_cfg.has_mac = true;
   g_eth_cfg.mac.data = zero_mac;
   g_eth_cfg.mac.len = sizeof(zero_mac);
-  TEST_CHECK(os_eth_backend_register(&g_eth_dev_desc, &g_mac.base) == NULL);
+  TEST_CHECK(test_eth_reg(&g_eth_dev_desc, &g_mac.base) == NULL);
 
   /* Short MAC in config */
   reset_fixture();
   g_eth_cfg.has_mac = true;
   g_eth_cfg.mac.data = short_mac;
   g_eth_cfg.mac.len = sizeof(short_mac);
-  TEST_CHECK(os_eth_backend_register(&g_eth_dev_desc, &g_mac.base) == NULL);
+  TEST_CHECK(test_eth_reg(&g_eth_dev_desc, &g_mac.base) == NULL);
 
   /* Invalid tx_desc_count (0 and >16) */
   reset_fixture();
   g_eth_cfg.tx_desc_count = 0u;
-  TEST_CHECK(os_eth_backend_register(&g_eth_dev_desc, &g_mac.base) == NULL);
+  TEST_CHECK(test_eth_reg(&g_eth_dev_desc, &g_mac.base) == NULL);
 
   reset_fixture();
   g_eth_cfg.tx_desc_count = 17u;
-  TEST_CHECK(os_eth_backend_register(&g_eth_dev_desc, &g_mac.base) == NULL);
+  TEST_CHECK(test_eth_reg(&g_eth_dev_desc, &g_mac.base) == NULL);
 
   /* Invalid rx_desc_count (0) */
   reset_fixture();
   g_eth_cfg.rx_desc_count = 0u;
-  TEST_CHECK(os_eth_backend_register(&g_eth_dev_desc, &g_mac.base) == NULL);
+  TEST_CHECK(test_eth_reg(&g_eth_dev_desc, &g_mac.base) == NULL);
 
   /* Invalid MTU (<68 or >1500) */
   reset_fixture();
   g_eth_cfg.mtu = 60u;
-  TEST_CHECK(os_eth_backend_register(&g_eth_dev_desc, &g_mac.base) == NULL);
+  TEST_CHECK(test_eth_reg(&g_eth_dev_desc, &g_mac.base) == NULL);
 
   reset_fixture();
   g_eth_cfg.mtu = 2000u;
-  TEST_CHECK(os_eth_backend_register(&g_eth_dev_desc, &g_mac.base) == NULL);
+  TEST_CHECK(test_eth_reg(&g_eth_dev_desc, &g_mac.base) == NULL);
 
   /* Out-of-range MDIO address/reg */
   reset_fixture();
   {
-    os_eth_dev *eth_dev = os_eth_backend_register(&g_eth_dev_desc, &g_mac.base);
+    os_eth_dev *eth_dev = test_eth_reg(&g_eth_dev_desc, &g_mac.base);
     uint16_t val = 0u;
     TEST_CHECK(eth_dev != NULL);
     TEST_CHECK(os_eth_mdio_read(eth_dev, 32u, 0u, &val).code == OS_INVALID_ARGUMENT);
@@ -1117,7 +1138,7 @@ static os_result mock_eth_drv_probe(const os_device_desc *dev,
 {
   os_eth_dev *eth_dev;
   (void)cfg;
-  eth_dev = os_eth_backend_register(dev, &g_mac.base);
+  eth_dev = test_eth_reg(dev, &g_mac.base);
   if (eth_dev == NULL)
     {
       return os_typed_res(OS_IO_ERROR, OS_DOMAIN_NET, 0u, 0u);
@@ -1361,29 +1382,29 @@ static int test_eth_boot_integration(void)
   static const uint8_t k_fp[OS_DTB_FINGERPRINT_BYTES] = { 0x42u };
   static const os_dtb_field_desc k_eth_fam_fields[] =
   {
-    { "netif_prefix", OS_DTB_FIELD_STR, offsetof(os_eth_family_config_t, netif_prefix), sizeof(const char *), NULL, 0u, 0u, 0u },
-    { "mac", OS_DTB_FIELD_BYTES, offsetof(os_eth_family_config_t, mac), sizeof(os_dtb_bytes), NULL, 0u, 0u, 6u },
-    { "has_mac", OS_DTB_FIELD_BOOL, offsetof(os_eth_family_config_t, has_mac), sizeof(bool), NULL, 0u, 0u, 0u },
-    { "rmii", OS_DTB_FIELD_BOOL, offsetof(os_eth_family_config_t, rmii), sizeof(bool), NULL, 0u, 0u, 0u },
-    { "mtu", OS_DTB_FIELD_U16, offsetof(os_eth_family_config_t, mtu), sizeof(uint16_t), NULL, 0u, 0u, 0u },
-    { "tx_desc_count", OS_DTB_FIELD_U8, offsetof(os_eth_family_config_t, tx_desc_count), sizeof(uint8_t), NULL, 0u, 0u, 0u },
-    { "rx_desc_count", OS_DTB_FIELD_U8, offsetof(os_eth_family_config_t, rx_desc_count), sizeof(uint8_t), NULL, 0u, 0u, 0u },
+    { "netif_prefix", OS_DTB_FIELD_STR, offsetof(os_eth_family_config_t, netif_prefix), sizeof(const char *), NULL, 0u, 0u, 0u, 0u },
+    { "mac", OS_DTB_FIELD_BYTES, offsetof(os_eth_family_config_t, mac), sizeof(os_dtb_bytes), NULL, 0u, 0u, 6u, 0u },
+    { "has_mac", OS_DTB_FIELD_BOOL, offsetof(os_eth_family_config_t, has_mac), sizeof(bool), NULL, 0u, 0u, 0u, 0u },
+    { "rmii", OS_DTB_FIELD_BOOL, offsetof(os_eth_family_config_t, rmii), sizeof(bool), NULL, 0u, 0u, 0u, 0u },
+    { "mtu", OS_DTB_FIELD_U16, offsetof(os_eth_family_config_t, mtu), sizeof(uint16_t), NULL, 0u, 0u, 0u, 0u },
+    { "tx_desc_count", OS_DTB_FIELD_U8, offsetof(os_eth_family_config_t, tx_desc_count), sizeof(uint8_t), NULL, 0u, 0u, 0u, 0u },
+    { "rx_desc_count", OS_DTB_FIELD_U8, offsetof(os_eth_family_config_t, rx_desc_count), sizeof(uint8_t), NULL, 0u, 0u, 0u, 0u },
   };
   static const os_dtb_field_desc k_eth_hw_fields[] =
   {
-    { "reserved", OS_DTB_FIELD_U8, offsetof(mock_eth_hw_cfg, reserved), sizeof(uint8_t), NULL, 0u, 0u, 0u },
+    { "reserved", OS_DTB_FIELD_U8, offsetof(mock_eth_hw_cfg, reserved), sizeof(uint8_t), NULL, 0u, 0u, 0u, 0u },
   };
   static const os_dtb_field_desc k_phy_hw_fields[] =
   {
-    { "phy_addr", OS_DTB_FIELD_U8, offsetof(mock_phy_hw_cfg, phy_addr), sizeof(uint8_t), NULL, 0u, 0u, 0u },
+    { "phy_addr", OS_DTB_FIELD_U8, offsetof(mock_phy_hw_cfg, phy_addr), sizeof(uint8_t), NULL, 0u, 0u, 0u, 0u },
   };
   static const os_dtb_field_desc k_clk_fields[] =
   {
-    { "id", OS_DTB_FIELD_U32, offsetof(mock_clk_cfg, id), sizeof(uint32_t), NULL, 0u, 0u, 0u },
+    { "id", OS_DTB_FIELD_U32, offsetof(mock_clk_cfg, id), sizeof(uint32_t), NULL, 0u, 0u, 0u, 0u },
   };
   static const os_dtb_field_desc k_irq_fields[] =
   {
-    { "irqn", OS_DTB_FIELD_U32, offsetof(mock_irq_cfg, irqn), sizeof(uint32_t), NULL, 0u, 0u, 0u },
+    { "irqn", OS_DTB_FIELD_U32, offsetof(mock_irq_cfg, irqn), sizeof(uint32_t), NULL, 0u, 0u, 0u, 0u },
   };
   static const os_provider_entry k_providers[] =
   {
@@ -1534,6 +1555,7 @@ static int test_eth_boot_integration(void)
     (uint16_t)(sizeof(k_eth_fam_fields) / sizeof(k_eth_fam_fields[0]));
   s_families[0].flags = 0u;
   s_families[0].dev_pool = (uint8_t *)s_eth_pool;
+  s_families[0].dev_align = _Alignof(os_eth_dev);
   s_families[0].dev_stride = sizeof(os_eth_dev);
   s_families[0].dev_capacity = 1u;
   s_families[0].reset = os_eth_family_reset;
@@ -1720,6 +1742,10 @@ static DWORD WINAPI w5_eth_worker_proc(LPVOID param)
     {
       arg->res = os_eth_close(arg->handle, OS_DEADLINE_MS(200));
     }
+  else if (arg->mode == 5)
+    {
+      arg->res = os_eth_phy_read(arg->handle, 3u, &arg->val);
+    }
   else
     {
       uint32_t i;
@@ -1765,7 +1791,7 @@ static int test_w5_eth_ifdown_mdio_lock_serialization(void)
   TEST_CHECK(nxsem_init(&wm.entered_sem, 0, 0) == 0);
   TEST_CHECK(nxsem_init(&wm.release_sem, 0, 0) == 0);
 
-  eth_dev = os_eth_backend_register(&g_eth_dev_desc, &wm.base_mac.base);
+  eth_dev = test_eth_reg(&g_eth_dev_desc, &wm.base_mac.base);
   TEST_CHECK(eth_dev != NULL);
   wm.base_mac.eth_dev = eth_dev;
   g_phy.parent_eth = eth_dev;
@@ -1886,7 +1912,7 @@ static int test_w5_eth_ifdown_mdio_lock_serialization(void)
         g_phy.desired_status.link_up = ((iter & 1u) == 0u);
         g_phy.desired_status.speed_mbps = 100u;
         g_phy.desired_status.full_duplex = true;
-        os_eth_host_poll_link_once(eth_dev);
+        TEST_CHECK(os_host_lpwork_pump_once(eth_dev));
         os_netdev_bridge_host_ifdown(&eth_dev->bridge);
       }
 
@@ -1936,7 +1962,7 @@ static int test_w5_eth_bridge_dup_register_prefix_and_tls_fault(void)
 
   /* 2. os_netdev_bridge_register rejects duplicate registration & bad prefix */
   reset_fixture();
-  eth_dev = os_eth_backend_register(&g_eth_dev_desc, &g_mac.base);
+  eth_dev = test_eth_reg(&g_eth_dev_desc, &g_mac.base);
   TEST_CHECK(eth_dev != NULL);
   g_mac.eth_dev = eth_dev;
   g_phy.parent_eth = eth_dev;
@@ -1957,7 +1983,7 @@ static int test_w5_eth_bridge_dup_register_prefix_and_tls_fault(void)
   TEST_CHECK(os_netdev_bridge_register(&eth_dev->bridge,
                                        eth_dev->bridge.ops,
                                        &bcfg).code == OS_BUSY);
-  TEST_CHECK(eth_dev->bridge.registered);
+  TEST_CHECK(os_netdev_bridge_is_registered(&eth_dev->bridge));
   TEST_CHECK(strcmp(eth_dev->bridge.ifname, "eth0") == 0);
 
   /* Bad prefix rejected directly by bridge register */
@@ -1966,17 +1992,17 @@ static int test_w5_eth_bridge_dup_register_prefix_and_tls_fault(void)
   bcfg.ifname_prefix = "usb0";
   TEST_CHECK(os_netdev_bridge_register(&standalone_br, &dummy_ops, &bcfg).code ==
              OS_INVALID_ARGUMENT);
-  TEST_CHECK(!standalone_br.registered);
+  TEST_CHECK(!os_netdev_bridge_is_registered(&standalone_br));
 
   /* After unregister, re-registration on same bridge object succeeds */
   bcfg.ifname_prefix = "usb";
   TEST_CHECK(os_netdev_bridge_register(&standalone_br, &dummy_ops, &bcfg).code ==
              OS_OK);
-  TEST_CHECK(standalone_br.registered);
+  TEST_CHECK(os_netdev_bridge_is_registered(&standalone_br));
   TEST_CHECK(os_netdev_bridge_register(&standalone_br, &dummy_ops, &bcfg).code ==
              OS_BUSY);
   os_netdev_bridge_unregister(&standalone_br);
-  TEST_CHECK(!standalone_br.registered);
+  TEST_CHECK(!os_netdev_bridge_is_registered(&standalone_br));
   TEST_CHECK(os_netdev_bridge_register(&standalone_br, &dummy_ops, &bcfg).code ==
              OS_OK);
   os_netdev_bridge_unregister(&standalone_br);
@@ -2011,16 +2037,17 @@ static int test_w5_eth_bridge_dup_register_prefix_and_tls_fault(void)
     TEST_CHECK(nxsem_init(&wm.entered_sem, 0, 0) == 0);
     TEST_CHECK(nxsem_init(&wm.release_sem, 0, 0) == 0);
 
-    eth_dev = os_eth_backend_register(&g_eth_dev_desc, &wm.base_mac.base);
+    eth_dev = test_eth_reg(&g_eth_dev_desc, &wm.base_mac.base);
     TEST_CHECK(eth_dev != NULL);
     TEST_CHECK(os_eth_attach_phy(eth_dev, &g_phy.base, &pinfo).code == OS_OK);
     TEST_CHECK(os_eth_open_device(&g_eth_dev_desc, &h).code == OS_OK);
     TEST_CHECK(os_netdev_bridge_host_ifup(&eth_dev->bridge) == 0);
 
-    /* Hold mdio_lock + active_ops inside mdio_read */
+    /* Hold mac_lock + session.active_ops via handle-scoped os_eth_phy_read */
     memset(&w_hold, 0, sizeof(w_hold));
     w_hold.eth_dev = eth_dev;
-    w_hold.mode = 1;
+    w_hold.handle = h;
+    w_hold.mode = 5;
     atomic_store(&wm.hold_mdio_read, true);
     th_hold = CreateThread(NULL, 0, w5_eth_worker_proc, &w_hold, 0, NULL);
     TEST_CHECK(th_hold != NULL);
@@ -2180,7 +2207,7 @@ static DWORD WINAPI r2_eth_reg_race_worker(LPVOID arg)
     {
       SwitchToThread();
     }
-  ctx->out = os_eth_backend_register(ctx->desc, ctx->hw);
+  ctx->out = test_eth_reg(ctx->desc, ctx->hw);
   return 0u;
 }
 
@@ -2232,7 +2259,7 @@ static int test_b4_eth_ifname_race_isr_reset_and_bridge_cas(void)
   pinfo.phy_id = 0x00000128u;
 
   /* 1. [ETH-P2-1] Before phy_attached, os_eth_get_info() leaves ifname empty */
-  eth_dev = os_eth_backend_register(&g_eth_dev_desc, &g_mac.base);
+  eth_dev = test_eth_reg(&g_eth_dev_desc, &g_mac.base);
   TEST_CHECK(eth_dev != NULL);
   g_mac.eth_dev = eth_dev;
   g_phy.parent_eth = eth_dev;
@@ -2327,7 +2354,7 @@ static int test_b4_eth_ifname_race_isr_reset_and_bridge_cas(void)
         HANDLE th;
 
         reset_fixture();
-        eth_dev = os_eth_backend_register(&g_eth_dev_desc, &g_mac.base);
+        eth_dev = test_eth_reg(&g_eth_dev_desc, &g_mac.base);
         TEST_CHECK(eth_dev != NULL);
         TEST_CHECK(os_eth_open_device(&g_eth_dev_desc, &h).code == OS_OK);
 
@@ -2418,7 +2445,7 @@ static int test_b4_eth_ifname_race_isr_reset_and_bridge_cas(void)
       }
   }
 
-  /* 6. [ETH-R2-P2-1] Dual-thread concurrent os_eth_backend_register() race:
+  /* 6. [ETH-R2-P2-1] Dual-thread concurrent test_eth_reg() race:
    * round 0 cold-zeroed; rounds 1..15 post-reset WITHOUT memset (reuses
    * session.lock via priv->lock_ready and preserves bridge storage).
    */
@@ -2532,6 +2559,171 @@ static int test_b4_eth_ifname_race_isr_reset_and_bridge_cas(void)
   return 0;
 }
 
+static uint32_t g_v3_eth_ifdown_calls;
+
+static void v3_eth_ifdown_cb(os_eth_backend *hw)
+{
+  (void)hw;
+  g_v3_eth_ifdown_calls++;
+}
+
+static int test_v3_eth_rt11_reset_ifdown_once(void)
+{
+  os_eth_backend_ops ops = g_mock_mac_ops;
+  os_eth_dev *eth_dev;
+  os_phy_info pinfo;
+
+  os_eth_family_reset();
+  reset_fixture();
+  g_v3_eth_ifdown_calls = 0u;
+  ops.ifdown = v3_eth_ifdown_cb;
+  ops.shutdown = NULL;
+  g_mac.base.ops = &ops;
+  memcpy(g_mac.mac, k_uid_mac, 6u);
+  memset(&pinfo, 0, sizeof(pinfo));
+  pinfo.phy_addr = 1u;
+  pinfo.poll_interval_ms = 500u;
+
+  eth_dev = test_eth_reg(&g_eth_dev_desc, &g_mac.base);
+  TEST_CHECK(eth_dev != NULL);
+  TEST_CHECK(g_mac.base.owner == eth_dev);
+  TEST_CHECK(os_eth_attach_phy(eth_dev, &g_phy.base, &pinfo).code == OS_OK);
+  TEST_CHECK(os_netdev_bridge_host_ifup(&eth_dev->bridge) == 0);
+  TEST_CHECK(g_v3_eth_ifdown_calls == 0u);
+
+  /* Reset while ifup == true with shutdown == NULL calls hw->ops->ifdown once */
+  os_eth_family_reset();
+  TEST_CHECK(g_v3_eth_ifdown_calls == 1u);
+  TEST_CHECK(g_mac.base.owner == NULL);
+  return 0;
+}
+
+static int test_gb1_eth_ifup_requires_phy_attached(void)
+{
+  os_eth_dev *eth_dev;
+  os_phy_info pinfo;
+  os_result r;
+
+  os_eth_family_reset();
+  reset_fixture();
+
+  eth_dev = test_eth_reg(&g_eth_dev_desc, &g_mac.base);
+  TEST_CHECK(eth_dev != NULL);
+  g_mac.eth_dev = eth_dev;
+  g_phy.parent_eth = eth_dev;
+
+  memset(&pinfo, 0, sizeof(pinfo));
+  pinfo.phy_addr = 1u;
+  pinfo.phy_id = 0x00000128u;
+  pinfo.poll_interval_ms = 500u;
+  TEST_CHECK(os_eth_attach_phy(eth_dev, &g_phy.base, &pinfo).code == OS_OK);
+  TEST_CHECK(eth_dev->bridge.ops != NULL && eth_dev->bridge.ops->ifup != NULL);
+
+  /* Simulate the window between os_netdev_bridge_register() and phy_attached = true */
+  eth_dev->phy_attached = false;
+  g_mac.ifup_count = 0u;
+  r = eth_dev->bridge.ops->ifup(&eth_dev->bridge);
+  TEST_CHECK(r.code == OS_BUSY);
+  TEST_CHECK(g_mac.ifup_count == 0u);
+  TEST_CHECK(!eth_dev->ifup);
+  TEST_CHECK(os_host_lpwork_pending_count(eth_dev) == 0u);
+
+  /* Once phy_attached is published, ifup succeeds and schedules LPWORK */
+  eth_dev->phy_attached = true;
+  TEST_CHECK(os_netdev_bridge_host_ifup(&eth_dev->bridge) == 0);
+  TEST_CHECK(g_mac.ifup_count == 1u);
+  TEST_CHECK(eth_dev->ifup);
+  TEST_CHECK(os_host_lpwork_pending_count(eth_dev) == 1u);
+  g_phy.desired_status.link_up = true;
+  g_phy.desired_status.speed_mbps = 100u;
+  g_phy.desired_status.full_duplex = true;
+  TEST_CHECK(os_host_lpwork_pump_once(eth_dev));
+  TEST_CHECK(eth_dev->link_up);
+
+  os_eth_family_reset();
+  TEST_CHECK(os_host_lpwork_pending_count(eth_dev) == 0u);
+  return 0;
+}
+
+static int test_f7_eth_shutdown_quarantine(void)
+{
+  os_eth_dev *eth_dev;
+  os_phy_info pinfo;
+  os_eth_dev alt_storage;
+  os_device_desc alt_desc;
+
+  memset(&pinfo, 0, sizeof(pinfo));
+  pinfo.phy_addr = 1u;
+  pinfo.phy_id = 0x00000128u;
+  pinfo.poll_interval_ms = 500u;
+
+  /* 1. MAC shutdown() fails -> hw->owner stays latched and re-reg returns OS_BUSY */
+  reset_fixture();
+  eth_dev = test_eth_reg(&g_eth_dev_desc, &g_mac.base);
+  TEST_CHECK(eth_dev != NULL);
+  g_mac.eth_dev = eth_dev;
+  g_phy.parent_eth = eth_dev;
+  TEST_CHECK(os_eth_attach_phy(eth_dev, &g_phy.base, &pinfo).code == OS_OK);
+
+  g_mac.fail_next_shutdown = true;
+  os_eth_family_reset();
+  TEST_CHECK(g_mac.base.owner == &g_eth_storage);
+  TEST_CHECK(os_eth_register_device(&g_eth_dev_desc, &g_mac.base).code == OS_BUSY);
+
+  memset(&alt_storage, 0, sizeof(alt_storage));
+  alt_desc = g_eth_dev_desc;
+  alt_desc.runtime = (uint8_t *)&alt_storage;
+  TEST_CHECK(os_eth_register_device(&alt_desc, &g_mac.base).code == OS_BUSY);
+
+  /* 2. [D1-F-01] PHY shutdown() fails -> must skip hw->ops->shutdown(),
+   *    latch hw_quarantined, reject re-register with OS_BUSY & re-open,
+   *    and retain hw->owner.
+   */
+  {
+    static mock_eth_mac s_alt_mac;
+    os_eth h = OS_ETH_INVALID;
+
+    reset_fixture();
+    eth_dev = test_eth_reg(&g_eth_dev_desc, &g_mac.base);
+    TEST_CHECK(eth_dev != NULL);
+    g_mac.eth_dev = eth_dev;
+    g_phy.parent_eth = eth_dev;
+    TEST_CHECK(os_eth_attach_phy(eth_dev, &g_phy.base, &pinfo).code == OS_OK);
+    TEST_CHECK(os_netdev_bridge_host_ifup(&eth_dev->bridge) == 0);
+
+    g_phy.fail_next_shutdown = true;
+    os_eth_family_reset();
+
+    TEST_CHECK(g_phy.shutdown_order == 1u);
+    TEST_CHECK(g_mac.shutdown_order == 0u);
+    TEST_CHECK(os_typed_sync_is_quarantined(
+      (const os_typed_dev_sync *)(const void *)g_eth_storage.sync_storage));
+    TEST_CHECK(g_mac.base.owner == &g_eth_storage);
+    TEST_CHECK(os_eth_register_device(&g_eth_dev_desc, &g_mac.base).code ==
+               OS_BUSY);
+
+    /* Fresh runtime slot reusing the quarantined MAC backend -> OS_BUSY */
+    memset(&alt_storage, 0, sizeof(alt_storage));
+    alt_desc = g_eth_dev_desc;
+    alt_desc.runtime = (uint8_t *)&alt_storage;
+    TEST_CHECK(os_eth_register_device(&alt_desc, &g_mac.base).code == OS_BUSY);
+
+    /* Fresh MAC backend on the quarantined runtime slot -> OS_BUSY */
+    memset(&s_alt_mac, 0, sizeof(s_alt_mac));
+    s_alt_mac.base.ops = &g_mock_mac_ops;
+    memcpy(s_alt_mac.mac, k_uid_mac, 6u);
+    TEST_CHECK(os_eth_register_device(&g_eth_dev_desc, &s_alt_mac.base).code ==
+               OS_BUSY);
+
+    /* Re-open on reset/quarantined slot is rejected */
+    TEST_CHECK(os_eth_open_device(&g_eth_dev_desc, &h).code == OS_UNAVAILABLE);
+    TEST_CHECK(h.v == 0u);
+  }
+
+  reset_fixture();
+  return 0;
+}
+
 int main(void)
 {
   if (test_eth_full_lifecycle() != 0)
@@ -2559,6 +2751,18 @@ int main(void)
       return 1;
     }
   if (test_b4_eth_ifname_race_isr_reset_and_bridge_cas() != 0)
+    {
+      return 1;
+    }
+  if (test_v3_eth_rt11_reset_ifdown_once() != 0)
+    {
+      return 1;
+    }
+  if (test_gb1_eth_ifup_requires_phy_attached() != 0)
+    {
+      return 1;
+    }
+  if (test_f7_eth_shutdown_quarantine() != 0)
     {
       return 1;
     }

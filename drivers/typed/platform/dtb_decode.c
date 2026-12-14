@@ -1,10 +1,8 @@
+#include <nuttx/config.h>
 #include "dtb_decode.h"
 
-#include <drivers/typed/core/internal.h>
+#include <drivers/typed/platform/platform_internal.h>
 
-#ifndef __NuttX__
-#  include <stdatomic.h>
-#endif
 #include <stdio.h>
 #include <string.h>
 
@@ -114,15 +112,6 @@ static const scalar_array_spec k_scalar_array_specs[] =
   { OS_DTB_FIELD_ARRAY_UINTPTR, OS_DTB_FIELD_UINTPTR, (uint16_t)sizeof(uintptr_t), _Alignof(uintptr_t), 8u }
 };
 
-#ifndef __NuttX__
-static _Atomic uint32_t g_dtb_crc32_calls;
-
-uint32_t os_dtb_host_crc32_call_count(void)
-{
-  return atomic_load_explicit(&g_dtb_crc32_calls, memory_order_relaxed);
-}
-#endif
-
 static uint32_t read_be32(const uint8_t *p)
 {
   return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
@@ -140,9 +129,6 @@ static uint32_t crc32_fdt_slot(const uint8_t *blob, uint32_t total_size, uint32_
   uint32_t crc = UINT32_C(0xFFFFFFFF);
   uint32_t tail_len = total_size - crc_offset - 4u;
 
-#ifndef __NuttX__
-  atomic_fetch_add_explicit(&g_dtb_crc32_calls, 1u, memory_order_relaxed);
-#endif
   crc = os_typed_crc32_ieee_update(crc, blob, (size_t)crc_offset);
   crc = os_typed_crc32_ieee_update(crc, zeros, 4u);
   if (tail_len > 0u)
@@ -510,13 +496,42 @@ static uint32_t fdt_count_children(const fdt_node_ref *parent)
   return count;
 }
 
-static bool fdt_read_u32_prop(const fdt_node_ref *node, const char *name, uint32_t *out_val)
+typedef enum fdt_opt_status
+{
+  FDT_OPT_ABSENT = 0,
+  FDT_OPT_OK,
+  FDT_OPT_INVALID
+} fdt_opt_status;
+
+static fdt_opt_status fdt_read_opt_u32_prop(const fdt_node_ref *node,
+                                            const char *name,
+                                            uint32_t *out_val)
 {
   const uint8_t *data = NULL;
   uint32_t len = 0u;
-  if (!fdt_get_prop(node, name, &data, &len) || len != 4u) return false;
+
+  if (!fdt_get_prop(node, name, &data, &len)) return FDT_OPT_ABSENT;
+  if (len != 4u) return FDT_OPT_INVALID;
   *out_val = read_be32(data);
-  return true;
+  return FDT_OPT_OK;
+}
+
+static fdt_opt_status fdt_read_opt_str_prop(const fdt_node_ref *node,
+                                            const char *name,
+                                            const char **out_str)
+{
+  const uint8_t *data = NULL;
+  uint32_t len = 0u;
+
+  if (!fdt_get_prop(node, name, &data, &len)) return FDT_OPT_ABSENT;
+  if (!is_clean_cstring(data, len)) return FDT_OPT_INVALID;
+  *out_str = (const char *)data;
+  return FDT_OPT_OK;
+}
+
+static bool fdt_read_u32_prop(const fdt_node_ref *node, const char *name, uint32_t *out_val)
+{
+  return fdt_read_opt_u32_prop(node, name, out_val) == FDT_OPT_OK;
 }
 
 static bool fdt_read_u64_prop(const fdt_node_ref *node, const char *name, uint64_t *out_val)
@@ -595,11 +610,11 @@ static os_result fdt_validate_header(decode_ctx *ctx, const uint8_t *fdt,
 
   if (fdt_size < 40u || (uintptr_t)fdt > UINTPTR_MAX - (uintptr_t)(fdt_size - 1u))
     {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "FDT smaller than 40B or address wraps");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "fdt: hdr");
     }
   if (read_be32(fdt + 0x00u) != OS_DTB_FDT_MAGIC || read_be32(fdt + 0x04u) != fdt_size)
     {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "invalid FDT header magic/size");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "fdt: hdr");
     }
 
   off_struct   = read_be32(fdt + 0x08u);
@@ -612,7 +627,7 @@ static os_result fdt_validate_header(decode_ctx *ctx, const uint8_t *fdt,
 
   if (version < 17u || last_comp < 16u || last_comp > 17u || version < last_comp)
     {
-      return fail_decode(ctx, OS_UNSUPPORTED, "unsupported FDT version");
+      return fail_decode(ctx, OS_UNSUPPORTED, "fdt: ver");
     }
   if (off_struct < 40u || (off_struct & 3u) != 0u || (size_struct & 3u) != 0u ||
       (uint64_t)off_struct + (uint64_t)size_struct > (uint64_t)fdt_size ||
@@ -620,7 +635,7 @@ static os_result fdt_validate_header(decode_ctx *ctx, const uint8_t *fdt,
       (uint64_t)off_strings + (uint64_t)size_strings > (uint64_t)fdt_size ||
       off_rsvmap < 40u || off_rsvmap >= fdt_size || (off_rsvmap & 7u) != 0u)
     {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "invalid FDT block bounds");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "fdt: bounds");
     }
 
   rsv_pos = (uint64_t)off_rsvmap;
@@ -635,14 +650,14 @@ static os_result fdt_validate_header(decode_ctx *ctx, const uint8_t *fdt,
           break;
         }
     }
-  if (!rsv_ok) return fail_decode(ctx, OS_INVALID_ARGUMENT, "unterminated FDT mem_rsvmap");
+  if (!rsv_ok) return fail_decode(ctx, OS_INVALID_ARGUMENT, "fdt: rsvmap");
 
   if (ranges_overlap(off_rsvmap, rsv_pos, off_struct, (uint64_t)off_struct + size_struct) ||
       ranges_overlap(off_rsvmap, rsv_pos, off_strings, (uint64_t)off_strings + size_strings) ||
       ranges_overlap(off_struct, (uint64_t)off_struct + size_struct,
                      off_strings, (uint64_t)off_strings + size_strings))
     {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "overlapping FDT blocks");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "fdt: overlap");
     }
 
   out_view->fdt = fdt;
@@ -655,120 +670,83 @@ static os_result fdt_validate_header(decode_ctx *ctx, const uint8_t *fdt,
 }
 
 static os_result fdt_validate_begin_node(decode_ctx *ctx, const fdt_view *v,
-                                         uint32_t *io_pos, uint32_t tok_pos,
+                                         const fdt_tok_info *tok,
+                                         uint32_t tok_pos,
                                          fdt_walk_state *st)
 {
-  uint32_t pos = *io_pos;
-  uint32_t start = pos;
-  uint32_t nlen;
-  uint64_t padded;
-  const char *raw_name;
+  const char *raw_name = tok->name;
+  uint32_t nlen = (uint32_t)strlen(raw_name);
 
-  while (pos < v->struct_size && v->struct_blk[pos] != 0u) pos++;
-  if (pos >= v->struct_size)
+  if (!valid_utf8((const uint8_t *)raw_name, nlen))
     {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "unterminated FDT node name");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "fdt: utf8");
     }
-
-  nlen = pos - start;
-  raw_name = (const char *)(v->struct_blk + start);
-  if (!valid_utf8(v->struct_blk + start, nlen))
-    {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "invalid UTF-8 in FDT node name");
-    }
-
-  padded = ((uint64_t)pos + 4ULL) & ~3ULL;
-  if (padded > (uint64_t)v->struct_size)
-    {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "FDT node name padding out of bounds");
-    }
-  pos = (uint32_t)padded;
-
   if (++st->total_nodes > OS_FDT_MAX_NODES)
     {
-      return fail_decode(ctx, OS_NO_MEMORY, "FDT node count exceeds safety limit");
+      return fail_decode(ctx, OS_NO_MEMORY, "fdt: nodes");
     }
 
   if (st->depth == 0u)
     {
       if (st->seen_root || nlen != 0u)
         {
-          return fail_decode(ctx, OS_INVALID_ARGUMENT, "invalid FDT root node");
+          return fail_decode(ctx, OS_INVALID_ARGUMENT, "fdt: root");
         }
       st->seen_root = true;
-      st->root_body = pos;
+      st->root_body = tok->body_pos;
     }
   else
     {
       if (nlen == 0u || st->depth >= OS_FDT_MAX_DEPTH || memchr(raw_name, '/', nlen) != NULL)
         {
-          return fail_decode(ctx, OS_INVALID_ARGUMENT, "invalid FDT child node name/depth");
+          return fail_decode(ctx, OS_INVALID_ARGUMENT, "fdt: node");
         }
       if (fdt_has_entry_before(v, st->stack_body[st->depth - 1u], tok_pos,
                                FDT_BEGIN_NODE, raw_name))
         {
-          return fail_decode(ctx, OS_CONFIG_CONFLICT, "duplicate FDT child node");
+          return fail_decode(ctx, OS_CONFIG_CONFLICT, "fdt: dup node");
         }
     }
 
-  st->stack_body[st->depth] = pos;
+  st->stack_body[st->depth] = tok->body_pos;
   st->prop_counts[st->depth] = 0u;
   st->depth++;
-  *io_pos = pos;
   return OS_RESULT_OK;
 }
 
 static os_result fdt_validate_prop(decode_ctx *ctx, const fdt_view *v,
-                                   uint32_t *io_pos, uint32_t tok_pos,
+                                   const fdt_tok_info *tok,
+                                   uint32_t tok_pos,
                                    fdt_walk_state *st)
 {
-  uint32_t pos = *io_pos;
-  uint32_t prop_len;
   uint32_t nameoff;
   uint32_t s_end;
-  uint64_t end_u64;
-  uint64_t padded;
 
-  if (st->depth == 0u || (v->struct_size - pos) < 8u)
+  if (st->depth == 0u)
     {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "invalid FDT_PROP header");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "fdt: prop");
     }
 
-  prop_len = read_be32(v->struct_blk + pos);
-  nameoff = read_be32(v->struct_blk + pos + 4u);
-  pos += 8u;
-  end_u64 = (uint64_t)pos + (uint64_t)prop_len;
-  padded = (end_u64 + 3ULL) & ~3ULL;
-  if (end_u64 > (uint64_t)v->struct_size || nameoff >= v->strings_size)
-    {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "FDT_PROP out of bounds");
-    }
-
+  nameoff = (uint32_t)((const uint8_t *)tok->name - v->strings_blk);
   s_end = nameoff;
   while (s_end < v->strings_size && v->strings_blk[s_end] != 0u) s_end++;
   if (s_end >= v->strings_size || s_end == nameoff ||
       !valid_utf8(v->strings_blk + nameoff, s_end - nameoff))
     {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "invalid FDT_PROP name");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "fdt: prop");
     }
 
   if (st->prop_counts[st->depth - 1u] >= OS_FDT_MAX_PROPS_PER_NODE)
     {
-      return fail_decode(ctx, OS_NO_MEMORY, "FDT property count exceeds safety limit");
+      return fail_decode(ctx, OS_NO_MEMORY, "fdt: props");
     }
   st->prop_counts[st->depth - 1u]++;
 
   if (fdt_has_entry_before(v, st->stack_body[st->depth - 1u], tok_pos,
-                           FDT_PROP, (const char *)(v->strings_blk + nameoff)))
+                           FDT_PROP, tok->name))
     {
-      return fail_decode(ctx, OS_CONFIG_CONFLICT, "duplicate FDT property");
+      return fail_decode(ctx, OS_CONFIG_CONFLICT, "fdt: dup prop");
     }
-  if (padded > (uint64_t)v->struct_size)
-    {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "FDT_PROP padding out of bounds");
-    }
-
-  *io_pos = (uint32_t)padded;
   return OS_RESULT_OK;
 }
 
@@ -786,46 +764,48 @@ static os_result fdt_validate_and_open(decode_ctx *ctx, const uint8_t *fdt,
   while (pos < out_view->struct_size)
     {
       uint32_t tok_pos = pos;
-      uint32_t token;
+      fdt_tok_info tok;
 
-      if ((out_view->struct_size - pos) < 4u)
+      if (!fdt_step_token(out_view, &pos, out_view->struct_size, &tok))
         {
-          return fail_decode(ctx, OS_INVALID_ARGUMENT, "truncated FDT token");
+          if (pos == out_view->struct_size)
+            {
+              break;
+            }
+          return fail_decode(ctx, OS_INVALID_ARGUMENT, "fdt: token");
         }
-      token = read_be32(out_view->struct_blk + pos);
-      pos += 4u;
 
-      if (token == FDT_BEGIN_NODE)
+      if (tok.token == FDT_BEGIN_NODE)
         {
-          OS_TRY(fdt_validate_begin_node(ctx, out_view, &pos, tok_pos, &st));
+          OS_TRY(fdt_validate_begin_node(ctx, out_view, &tok, tok_pos, &st));
         }
-      else if (token == FDT_END_NODE)
+      else if (tok.token == FDT_END_NODE)
         {
-          if (st.depth == 0u) return fail_decode(ctx, OS_INVALID_ARGUMENT, "unmatched FDT_END_NODE");
+          if (st.depth == 0u) return fail_decode(ctx, OS_INVALID_ARGUMENT, "fdt: end");
           st.depth--;
         }
-      else if (token == FDT_PROP)
+      else if (tok.token == FDT_PROP)
         {
-          OS_TRY(fdt_validate_prop(ctx, out_view, &pos, tok_pos, &st));
+          OS_TRY(fdt_validate_prop(ctx, out_view, &tok, tok_pos, &st));
         }
-      else if (token == FDT_END)
+      else if (tok.token == FDT_END)
         {
           if (st.depth != 0u || pos != out_view->struct_size)
             {
-              return fail_decode(ctx, OS_INVALID_ARGUMENT, "invalid FDT_END position");
+              return fail_decode(ctx, OS_INVALID_ARGUMENT, "fdt: end");
             }
           ended = true;
           break;
         }
-      else if (token != FDT_NOP)
+      else
         {
-          return fail_decode(ctx, OS_INVALID_ARGUMENT, "unknown FDT token");
+          return fail_decode(ctx, OS_INVALID_ARGUMENT, "fdt: token");
         }
     }
 
   if (!ended || !st.seen_root)
     {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "missing FDT root or FDT_END");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "fdt: root");
     }
 
   out_root->view = out_view;
@@ -850,18 +830,18 @@ static os_result dtb_check_and_open(decode_ctx *ctx, const uint8_t *blob, uint32
   if (blob == NULL || expected_fp == NULL || max_bytes < 40u ||
       (uintptr_t)blob > UINTPTR_MAX - 39u)
     {
-      return fail_decode(ctx, OS_CONFIG_CONFLICT, "DTB buffer smaller than 40-byte FDT header");
+      return fail_decode(ctx, OS_CONFIG_CONFLICT, "fdt: hdr");
     }
   if (read_be32(blob + 0x00u) != OS_DTB_FDT_MAGIC)
     {
-      return fail_decode(ctx, OS_CONFIG_CONFLICT, "invalid FDT magic");
+      return fail_decode(ctx, OS_CONFIG_CONFLICT, "fdt: magic");
     }
 
   total_size = read_be32(blob + 0x04u);
   if (total_size < 40u || total_size > max_bytes ||
       (uintptr_t)blob > UINTPTR_MAX - (uintptr_t)(total_size - 1u))
     {
-      return fail_decode(ctx, OS_CONFIG_CONFLICT, "FDT totalsize out of partition bounds");
+      return fail_decode(ctx, OS_CONFIG_CONFLICT, "fdt: size");
     }
 
   OS_TRY(fdt_validate_and_open(ctx, blob, total_size, out_view, out_root));
@@ -870,31 +850,31 @@ static os_result dtb_check_and_open(decode_ctx *ctx, const uint8_t *blob, uint32
       crc_data == NULL || (uintptr_t)crc_data < (uintptr_t)blob ||
       (size_t)((uintptr_t)crc_data - (uintptr_t)blob) > (size_t)(total_size - 4u))
     {
-      return fail_decode(ctx, OS_CONFIG_CONFLICT, "missing or invalid root crc32 property");
+      return fail_decode(ctx, OS_CONFIG_CONFLICT, "dtb: crc prop");
     }
 
   if (crc32_fdt_slot(blob, total_size, (uint32_t)((uintptr_t)crc_data - (uintptr_t)blob)) !=
       read_be32(crc_data))
     {
-      return fail_decode(ctx, OS_CONFIG_CONFLICT, "DTB CRC32 mismatch");
+      return fail_decode(ctx, OS_CONFIG_CONFLICT, "dtb: crc");
     }
 
   if (!fdt_read_u32_prop(out_root, "format-version", &fmt_ver) ||
       fmt_ver != OS_DTB_FORMAT_VERSION)
     {
-      return fail_decode(ctx, OS_CONFIG_CONFLICT, "unsupported DTB format-version");
+      return fail_decode(ctx, OS_CONFIG_CONFLICT, "dtb: ver");
     }
 
   if (!fdt_get_prop(out_root, "firmware-fingerprint", &fp_data, &fp_len) ||
       fp_len != OS_DTB_FINGERPRINT_BYTES || fp_data == NULL)
     {
-      return fail_decode(ctx, OS_CONFIG_CONFLICT, "missing or invalid root firmware-fingerprint");
+      return fail_decode(ctx, OS_CONFIG_CONFLICT, "dtb: fp prop");
     }
 
   if (memcmp(fp_data, expected_fp, OS_DTB_FINGERPRINT_BYTES) != 0)
     {
       const uint32_t mflags = OS_BOOT_FLAG_FALLBACK_DTB | OS_BOOT_FLAG_FINGERPRINT_MISMATCH;
-      os_result r = fail_decode(ctx, OS_CONFIG_CONFLICT, "DTB firmware-fingerprint mismatch");
+      os_result r = fail_decode(ctx, OS_CONFIG_CONFLICT, "dtb: fp");
       if (out_boot_flags != NULL) *out_boot_flags = mflags;
       r.detail = mflags;
       return r;
@@ -988,25 +968,25 @@ static os_result pool_slot_alloc(decode_ctx *ctx, uint8_t *pool, uint32_t cap,
 
   if (req_align > 0u && !is_pow2_size(req_align))
     {
-      return fail_decode(ctx, OS_ALIGNMENT_ERROR, "pool align is zero or not power of two");
+      return fail_decode(ctx, OS_ALIGNMENT_ERROR, "pool: align");
     }
   if (pool == NULL) return fail_decode(ctx, OS_NO_MEMORY, cap_err);
   if ((size_t)stride < zero_size || stride == 0u)
     {
-      return fail_decode(ctx, OS_CONFIG_CONFLICT, "pool stride smaller than element size");
+      return fail_decode(ctx, OS_CONFIG_CONFLICT, "pool: stride");
     }
   if (req_align > 0u &&
       (((uintptr_t)pool % (uintptr_t)req_align) != 0u ||
        ((size_t)stride % req_align) != 0u))
     {
-      return fail_decode(ctx, OS_ALIGNMENT_ERROR, "pool base or stride misaligned");
+      return fail_decode(ctx, OS_ALIGNMENT_ERROR, "pool: align");
     }
   if (*io_used >= cap) return fail_decode(ctx, OS_NO_MEMORY, cap_err);
 
   slot = *io_used;
   if ((size_t)slot > SIZE_MAX / (size_t)stride)
     {
-      return fail_decode(ctx, OS_NO_MEMORY, "pool offset overflow");
+      return fail_decode(ctx, OS_NO_MEMORY, "pool: overflow");
     }
 
   off = (size_t)slot * (size_t)stride;
@@ -1014,7 +994,7 @@ static os_result pool_slot_alloc(decode_ctx *ctx, uint8_t *pool, uint32_t cap,
   if (base_addr > UINTPTR_MAX - (uintptr_t)off ||
       (uintptr_t)stride > UINTPTR_MAX - (base_addr + (uintptr_t)off))
     {
-      return fail_decode(ctx, OS_NO_MEMORY, "pool address wrap");
+      return fail_decode(ctx, OS_NO_MEMORY, "pool: wrap");
     }
 
   *io_used = slot + 1u;
@@ -1122,7 +1102,7 @@ static os_result allocate_storage_slice(decode_ctx *ctx, const fdt_node_ref *sto
 
   if (fdt_count_children(storage_node) != 0u)
     {
-      return fail_decode(ctx, OS_TYPE_MISMATCH, "CRefStorage must not have subnodes");
+      return fail_decode(ctx, OS_TYPE_MISMATCH, "storage: subnode");
     }
   OS_TRY(check_allowed_names(ctx, storage_node, false, k_props, ARRAY_COUNT(k_props),
                              "unexpected property in CRefStorage"));
@@ -1132,24 +1112,23 @@ static os_result allocate_storage_slice(decode_ctx *ctx, const fdt_node_ref *sto
       !fdt_read_u32_prop(storage_node, "bytes", &bytes) || bytes == 0u ||
       !fdt_read_u32_prop(storage_node, "align", &align))
     {
-      return fail_decode(ctx, OS_TYPE_MISMATCH, "malformed CRefStorage properties");
+      return fail_decode(ctx, OS_TYPE_MISMATCH, "storage: prop");
     }
 
   if (align == 0u) align = 1u;
   if (!is_pow2_size((size_t)align))
     {
-      return fail_decode(ctx, OS_ALIGNMENT_ERROR, "CRefStorage align is not power of two");
+      return fail_decode(ctx, OS_ALIGNMENT_ERROR, "storage: align");
     }
 
-  if (fdt_get_prop(storage_node, "memory-domain", NULL, NULL))
-    {
-      if (!fdt_read_str_prop(storage_node, "memory-domain", &req_domain) ||
-          req_domain[0] == '\0')
-        {
-          return fail_decode(ctx, OS_TYPE_MISMATCH, "invalid CRefStorage memory-domain");
-        }
-      has_domain = true;
-    }
+  {
+    fdt_opt_status dom_st = fdt_read_opt_str_prop(storage_node, "memory-domain", &req_domain);
+    if (dom_st == FDT_OPT_INVALID || (dom_st == FDT_OPT_OK && req_domain[0] == '\0'))
+      {
+        return fail_decode(ctx, OS_TYPE_MISMATCH, "storage: domain");
+      }
+    has_domain = (dom_st == FDT_OPT_OK);
+  }
 
   if (has_domain && ctx->memory_window_count > 0u)
     {
@@ -1163,7 +1142,7 @@ static os_result allocate_storage_slice(decode_ctx *ctx, const fdt_node_ref *sto
               if ((win->access & OS_MEMORY_ACCESS_RW) != OS_MEMORY_ACCESS_RW)
                 {
                   return fail_decode(ctx, OS_PERMISSION_DENIED,
-                                     "CRefStorage domain is not read-write");
+                                     "storage: rw");
                 }
               found = true;
               break;
@@ -1172,7 +1151,7 @@ static os_result allocate_storage_slice(decode_ctx *ctx, const fdt_node_ref *sto
       if (!found)
         {
           return fail_decode(ctx, OS_DMA_UNREACHABLE,
-                             "CRefStorage memory-domain missing in memory_windows");
+                             "storage: domain");
         }
     }
 
@@ -1209,7 +1188,7 @@ static os_result allocate_storage_slice(decode_ctx *ctx, const fdt_node_ref *sto
         }
     }
 
-  return fail_decode(ctx, OS_NO_MEMORY, "CRefStorage exceeds firmware storage pool capacity");
+  return fail_decode(ctx, OS_NO_MEMORY, "storage: cap");
 }
 
 static os_result decode_int32_cell(decode_ctx *ctx, bool is_signed, uint16_t strict_sz,
@@ -1221,7 +1200,7 @@ static os_result decode_int32_cell(decode_ctx *ctx, bool is_signed, uint16_t str
 
   if (len != 4u || (strict_sz != 0u && dst_size != strict_sz))
     {
-      return fail_decode(ctx, OS_TYPE_MISMATCH, "integer scalar size/length mismatch");
+      return fail_decode(ctx, OS_TYPE_MISMATCH, "field: int");
     }
 
   raw = read_be32(data);
@@ -1235,14 +1214,14 @@ static os_result decode_int32_cell(decode_ctx *ctx, bool is_signed, uint16_t str
     {
       if (dst_size == 1u)
         {
-          if (raw > UINT8_MAX) return fail_decode(ctx, rerr, "U8 value out of range");
+          if (raw > UINT8_MAX) return fail_decode(ctx, rerr, "field: u8");
           dst[0] = (uint8_t)raw;
           return OS_RESULT_OK;
         }
       if (dst_size == 2u)
         {
           uint16_t u16 = (uint16_t)raw;
-          if (raw > UINT16_MAX) return fail_decode(ctx, rerr, "U16 value out of range");
+          if (raw > UINT16_MAX) return fail_decode(ctx, rerr, "field: u16");
           memcpy(dst, &u16, 2u);
           return OS_RESULT_OK;
         }
@@ -1253,20 +1232,20 @@ static os_result decode_int32_cell(decode_ctx *ctx, bool is_signed, uint16_t str
       if (dst_size == 1u)
         {
           int8_t i8 = (int8_t)s;
-          if (s < INT8_MIN || s > INT8_MAX) return fail_decode(ctx, rerr, "I8 out of range");
+          if (s < INT8_MIN || s > INT8_MAX) return fail_decode(ctx, rerr, "field: i8");
           memcpy(dst, &i8, 1u);
           return OS_RESULT_OK;
         }
       if (dst_size == 2u)
         {
           int16_t i16 = (int16_t)s;
-          if (s < INT16_MIN || s > INT16_MAX) return fail_decode(ctx, rerr, "I16 out of range");
+          if (s < INT16_MIN || s > INT16_MAX) return fail_decode(ctx, rerr, "field: i16");
           memcpy(dst, &i16, 2u);
           return OS_RESULT_OK;
         }
     }
 
-  return fail_decode(ctx, OS_TYPE_MISMATCH, "integer target field size mismatch");
+  return fail_decode(ctx, OS_TYPE_MISMATCH, "field: int");
 }
 
 static os_result decode_scalar_value(decode_ctx *ctx, os_dtb_field_kind kind,
@@ -1286,7 +1265,7 @@ static os_result decode_scalar_value(decode_ctx *ctx, os_dtb_field_kind kind,
       case OS_DTB_FIELD_I64:
         {
           uint64_t v;
-          if (len != 8u || dst_size != 8u) return fail_decode(ctx, OS_TYPE_MISMATCH, "64b size mismatch");
+          if (len != 8u || dst_size != 8u) return fail_decode(ctx, OS_TYPE_MISMATCH, "field: u64 size");
           v = read_be64(data);
           memcpy(dst, &v, 8u);
           return OS_RESULT_OK;
@@ -1296,9 +1275,9 @@ static os_result decode_scalar_value(decode_ctx *ctx, os_dtb_field_kind kind,
         {
           uint32_t v;
           bool b;
-          if (len != 4u || dst_size != sizeof(bool)) return fail_decode(ctx, OS_TYPE_MISMATCH, "BOOL mismatch");
+          if (len != 4u || dst_size != sizeof(bool)) return fail_decode(ctx, OS_TYPE_MISMATCH, "field: bool");
           v = read_be32(data);
-          if (v > 1u) return fail_decode(ctx, OS_INVALID_ARGUMENT, "BOOL value must be 0 or 1");
+          if (v > 1u) return fail_decode(ctx, OS_INVALID_ARGUMENT, "field: bool");
           b = (v == 1u);
           memcpy(dst, &b, sizeof(bool));
           return OS_RESULT_OK;
@@ -1311,9 +1290,9 @@ static os_result decode_scalar_value(decode_ctx *ctx, os_dtb_field_kind kind,
           size_t expect = is_sz ? sizeof(size_t) : sizeof(uintptr_t);
           uint64_t limit = is_sz ? (uint64_t)SIZE_MAX : (uint64_t)UINTPTR_MAX;
           uint64_t v;
-          if (len != 8u || dst_size != expect) return fail_decode(ctx, OS_TYPE_MISMATCH, "SIZE/UINTPTR mismatch");
+          if (len != 8u || dst_size != expect) return fail_decode(ctx, OS_TYPE_MISMATCH, "field: size");
           v = read_be64(data);
-          if (v > limit) return fail_decode(ctx, OS_INVALID_ARGUMENT, "SIZE/UINTPTR overflow");
+          if (v > limit) return fail_decode(ctx, OS_INVALID_ARGUMENT, "field: size");
           if (is_sz)
             {
               size_t sv = (size_t)v;
@@ -1332,10 +1311,10 @@ static os_result decode_scalar_value(decode_ctx *ctx, os_dtb_field_kind kind,
           const char *dup_s;
           if (!is_clean_cstring(data, len) || dst_size != sizeof(const char *))
             {
-              return fail_decode(ctx, OS_TYPE_MISMATCH, "STR invalid cstring or field size");
+              return fail_decode(ctx, OS_TYPE_MISMATCH, "field: str");
             }
           dup_s = arena_strdup(ctx, (const char *)data);
-          if (dup_s == NULL) return fail_decode(ctx, OS_NO_MEMORY, "config_arena exhausted copying string");
+          if (dup_s == NULL) return fail_decode(ctx, OS_NO_MEMORY, "arena: full");
           memcpy(dst, &dup_s, sizeof(const char *));
           return OS_RESULT_OK;
         }
@@ -1345,13 +1324,13 @@ static os_result decode_scalar_value(decode_ctx *ctx, os_dtb_field_kind kind,
           const os_device_desc *target = NULL;
           if (dst_size != sizeof(const os_device_desc *))
             {
-              return fail_decode(ctx, OS_TYPE_MISMATCH, "REF_NODE field size mismatch");
+              return fail_decode(ctx, OS_TYPE_MISMATCH, "ref: node");
             }
           if (len != 0u)
             {
-              if (len != 4u) return fail_decode(ctx, OS_TYPE_MISMATCH, "REF_NODE length mismatch");
+              if (len != 4u) return fail_decode(ctx, OS_TYPE_MISMATCH, "ref: node");
               target = resolve_device_phandle(ctx, read_be32(data));
-              if (target == NULL) return fail_decode(ctx, OS_NOT_FOUND, "REF_NODE target phandle not found");
+              if (target == NULL) return fail_decode(ctx, OS_NOT_FOUND, "ref: phandle");
             }
           memcpy(dst, &target, sizeof(const os_device_desc *));
           return OS_RESULT_OK;
@@ -1363,12 +1342,12 @@ static os_result decode_scalar_value(decode_ctx *ctx, os_dtb_field_kind kind,
           const os_provider *prov;
           if (len != 4u || dst_size != sizeof(const os_provider *))
             {
-              return fail_decode(ctx, OS_TYPE_MISMATCH, "REF_PROVIDER size/length mismatch");
+              return fail_decode(ctx, OS_TYPE_MISMATCH, "ref: prov");
             }
           pe = resolve_provider_phandle(ctx, read_be32(data));
           if (pe == NULL || pe->provider == NULL)
             {
-              return fail_decode(ctx, OS_NOT_FOUND, "REF_PROVIDER target phandle not found");
+              return fail_decode(ctx, OS_NOT_FOUND, "ref: prov");
             }
           prov = pe->provider;
           memcpy(dst, &prov, sizeof(const os_provider *));
@@ -1376,7 +1355,7 @@ static os_result decode_scalar_value(decode_ctx *ctx, os_dtb_field_kind kind,
         }
 
       default:
-        return fail_decode(ctx, OS_TYPE_MISMATCH, "unsupported scalar field kind");
+        return fail_decode(ctx, OS_TYPE_MISMATCH, "field: kind");
     }
 }
 
@@ -1401,85 +1380,81 @@ static const scalar_array_spec *find_scalar_array_spec(os_dtb_field_kind kind)
   return NULL;
 }
 
-static bool is_array_field_kind(os_dtb_field_kind kind)
+static bool fdt_read_uint_prop_by_kind(const fdt_node_ref *node,
+                                       const os_dtb_field_desc *f,
+                                       uint64_t *out_val)
 {
-  return kind == OS_DTB_FIELD_ARRAY || find_scalar_array_spec(kind) != NULL;
-}
+  uint32_t v32 = 0u;
+  uint64_t v64 = 0u;
 
-static uint8_t array_count_match_rank(const char *arr_name, const char *cnt_name,
-                                      uint16_t total_arrays)
-{
-  size_t alen;
-  size_t clen;
-  size_t slen;
-
-  if (arr_name == NULL || cnt_name == NULL) return 0u;
-  if (strcmp(cnt_name, "count") == 0) return total_arrays == 1u ? 1u : 0u;
-
-  clen = strlen(cnt_name);
-  if (clen <= 6u || strcmp(cnt_name + (clen - 6u), "_count") != 0) return 0u;
-
-  slen = clen - 6u;
-  alen = strlen(arr_name);
-
-  /* Rank 2: exact stem or English plural (-s, -es, -ies/-y) */
-  if ((alen == slen && memcmp(arr_name, cnt_name, slen) == 0) ||
-      (alen == slen + 1u && memcmp(arr_name, cnt_name, slen) == 0 && arr_name[slen] == 's') ||
-      (alen == slen + 2u && memcmp(arr_name, cnt_name, slen) == 0 &&
-       strcmp(arr_name + slen, "es") == 0) ||
-      (slen >= 1u && cnt_name[slen - 1u] == 'y' && alen == slen + 2u &&
-       memcmp(arr_name, cnt_name, slen - 1u) == 0 &&
-       strcmp(arr_name + slen - 1u, "ies") == 0))
+  switch (f->kind)
     {
-      return 2u;
-    }
+      case OS_DTB_FIELD_U8:
+        if (f->size != 1u || !fdt_read_u32_prop(node, f->name, &v32) || v32 > UINT8_MAX)
+          {
+            return false;
+          }
+        *out_val = (uint64_t)v32;
+        return true;
 
-  /* Rank 1: single trailing unit token (u8_items <-> u8_count, tx_fifo_words <-> tx_fifo_count) */
-  if (alen > slen + 1u && memcmp(arr_name, cnt_name, slen) == 0 &&
-      arr_name[slen] == '_' && strchr(arr_name + slen + 1u, '_') == NULL)
-    {
-      return 1u;
+      case OS_DTB_FIELD_U16:
+        if (f->size != 2u || !fdt_read_u32_prop(node, f->name, &v32) || v32 > UINT16_MAX)
+          {
+            return false;
+          }
+        *out_val = (uint64_t)v32;
+        return true;
+
+      case OS_DTB_FIELD_U32:
+        if (f->size != 4u || !fdt_read_u32_prop(node, f->name, &v32))
+          {
+            return false;
+          }
+        *out_val = (uint64_t)v32;
+        return true;
+
+      case OS_DTB_FIELD_U64:
+        if (f->size != 8u || !fdt_read_u64_prop(node, f->name, &v64))
+          {
+            return false;
+          }
+        *out_val = v64;
+        return true;
+
+      case OS_DTB_FIELD_SIZE:
+        if (f->size != sizeof(size_t) || !fdt_read_u64_prop(node, f->name, &v64) ||
+            v64 > (uint64_t)SIZE_MAX)
+          {
+            return false;
+          }
+        *out_val = v64;
+        return true;
+
+      default:
+        return false;
     }
-  return 0u;
 }
 
 static os_result verify_array_companion_count(decode_ctx *ctx, const fdt_node_ref *node,
                                               const os_dtb_field_desc *fields,
                                               uint16_t field_count, uint16_t arr_idx,
-                                              uint32_t decoded_count, uint16_t total_arrays)
+                                              uint32_t decoded_count)
 {
-  const char *arr_name = fields[arr_idx].name;
-  uint16_t j;
+  uint16_t cidx1 = fields[arr_idx].count_field_idx_plus1;
+  uint16_t cidx;
+  uint64_t declared = 0u;
 
-  for (j = 0u; j < field_count; j++)
+  if (cidx1 == 0u)
     {
-      uint8_t rank;
-      uint16_t k;
-      bool superseded = false;
-      uint32_t declared = 0u;
-
-      if (j == arr_idx || fields[j].kind != OS_DTB_FIELD_U32 ||
-          fields[j].size != sizeof(uint32_t))
-        {
-          continue;
-        }
-      rank = array_count_match_rank(arr_name, fields[j].name, total_arrays);
-      if (rank == 0u) continue;
-      for (k = 0u; k < field_count; k++)
-        {
-          if (k != arr_idx && is_array_field_kind(fields[k].kind) &&
-              array_count_match_rank(fields[k].name, fields[j].name, total_arrays) > rank)
-            {
-              superseded = true;
-              break;
-            }
-        }
-      if (!superseded && fdt_read_u32_prop(node, fields[j].name, &declared) &&
-          declared != decoded_count)
-        {
-          return fail_decode(ctx, OS_CONFIG_CONFLICT,
-                             "ARRAY count field does not match decoded element count");
-        }
+      return OS_RESULT_OK;
+    }
+  cidx = (uint16_t)(cidx1 - 1u);
+  if (cidx >= field_count || cidx == arr_idx || fields[cidx].name == NULL ||
+      !fdt_read_uint_prop_by_kind(node, &fields[cidx], &declared) ||
+      declared != (uint64_t)decoded_count)
+    {
+      return fail_decode(ctx, OS_CONFIG_CONFLICT,
+                         "array: count");
     }
   return OS_RESULT_OK;
 }
@@ -1499,28 +1474,28 @@ static os_result decode_struct_array_field(decode_ctx *ctx, const fdt_node_ref *
   if (f->size != sizeof(uint8_t *) || f->subfields == NULL ||
       f->subfield_count == 0u || f->elem_size == 0u || f->max_count == 0u)
     {
-      return fail_decode(ctx, OS_TYPE_MISMATCH, "invalid struct ARRAY schema descriptor");
+      return fail_decode(ctx, OS_TYPE_MISMATCH, "array: schema");
     }
 
   OS_TRY(fdt_read_counted_children(ctx, subnode, &arr_count, OS_TYPE_MISMATCH,
                                    "unexpected property in ARRAY subnode",
                                    "ARRAY count invalid or mismatched"));
-  if (arr_count == 0u) return fail_decode(ctx, OS_TYPE_MISMATCH, "ARRAY count must be > 0");
-  if (arr_count > f->max_count) return fail_decode(ctx, OS_NO_MEMORY, "ARRAY exceeds max_count");
+  if (arr_count == 0u) return fail_decode(ctx, OS_TYPE_MISMATCH, "array: count");
+  if (arr_count > f->max_count) return fail_decode(ctx, OS_NO_MEMORY, "array: max");
   if ((size_t)arr_count > SIZE_MAX / (size_t)f->elem_size)
     {
-      return fail_decode(ctx, OS_NO_MEMORY, "ARRAY byte size overflow");
+      return fail_decode(ctx, OS_NO_MEMORY, "array: overflow");
     }
 
   arr_buf = arena_alloc(ctx, (size_t)arr_count * (size_t)f->elem_size, 8u);
-  if (arr_buf == NULL) return fail_decode(ctx, OS_NO_MEMORY, "config_arena exhausted on ARRAY");
+  if (arr_buf == NULL) return fail_decode(ctx, OS_NO_MEMORY, "arena: full");
 
   for (idx = 0u; idx < arr_count; idx++)
     {
       fdt_node_ref item_node;
       if (!fdt_find_indexed_child(subnode, idx, &item_node))
         {
-          return fail_decode(ctx, OS_TYPE_MISMATCH, "missing ARRAY item-i subnode");
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "array: item");
         }
       OS_TRY(decode_struct_fields(ctx, &item_node, f->subfields, f->subfield_count,
                                   arr_buf + (size_t)idx * (size_t)f->elem_size,
@@ -1543,30 +1518,30 @@ static os_result decode_scalar_array_field(decode_ctx *ctx, const scalar_array_s
   if (f->size != sizeof(uint8_t *) || f->subfields != NULL ||
       f->subfield_count != 0u || f->elem_size != spec->elem_size)
     {
-      return fail_decode(ctx, OS_TYPE_MISMATCH, "invalid scalar ARRAY schema descriptor");
+      return fail_decode(ctx, OS_TYPE_MISMATCH, "array: schema");
     }
   if ((plen % (uint32_t)spec->cell_bytes) != 0u)
     {
-      return fail_decode(ctx, OS_TYPE_MISMATCH, "scalar ARRAY byte length misaligned");
+      return fail_decode(ctx, OS_TYPE_MISMATCH, "array: align");
     }
 
   arr_count = plen / (uint32_t)spec->cell_bytes;
   if (arr_count > (uint32_t)f->max_count)
     {
-      return fail_decode(ctx, OS_NO_MEMORY, "scalar ARRAY count exceeds max_count");
+      return fail_decode(ctx, OS_NO_MEMORY, "array: max");
     }
 
   if (arr_count > 0u)
     {
       if ((size_t)arr_count > SIZE_MAX / (size_t)spec->elem_size)
         {
-          return fail_decode(ctx, OS_NO_MEMORY, "scalar ARRAY byte size overflow");
+          return fail_decode(ctx, OS_NO_MEMORY, "array: overflow");
         }
       arr_buf = arena_alloc(ctx, (size_t)arr_count * (size_t)spec->elem_size,
                             (size_t)spec->elem_align);
       if (arr_buf == NULL)
         {
-          return fail_decode(ctx, OS_NO_MEMORY, "config_arena exhausted on scalar ARRAY");
+          return fail_decode(ctx, OS_NO_MEMORY, "arena: full");
         }
       for (idx = 0u; idx < arr_count; idx++)
         {
@@ -1584,8 +1559,7 @@ static os_result decode_scalar_array_field(decode_ctx *ctx, const scalar_array_s
 
 static os_result decode_one_struct_field(decode_ctx *ctx, const fdt_node_ref *struct_node,
                                          const os_dtb_field_desc *fields, uint16_t field_count,
-                                         uint16_t field_idx, uint16_t total_arrays,
-                                         uint8_t *dst, uint32_t depth)
+                                         uint16_t field_idx, uint8_t *dst, uint32_t depth)
 {
   const os_dtb_field_desc *f = &fields[field_idx];
   const uint8_t *pdata = NULL;
@@ -1597,14 +1571,14 @@ static os_result decode_one_struct_field(decode_ctx *ctx, const fdt_node_ref *st
 
   if (has_prop && has_subnode)
     {
-      return fail_decode(ctx, OS_CONFIG_CONFLICT, "field present as both property and subnode");
+      return fail_decode(ctx, OS_CONFIG_CONFLICT, "field: dup");
     }
 
   if (f->kind == OS_DTB_FIELD_STRUCT)
     {
       if (!has_subnode || f->subfields == NULL || f->elem_size != f->size)
         {
-          return fail_decode(ctx, OS_TYPE_MISMATCH, "missing or invalid nested CStruct subnode");
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "cfg: subnode");
         }
       return decode_struct_fields(ctx, &subnode, f->subfields, f->subfield_count,
                                   dst, f->size, depth + 1u);
@@ -1615,23 +1589,23 @@ static os_result decode_one_struct_field(decode_ctx *ctx, const fdt_node_ref *st
       uint8_t *nested = NULL;
       if (f->size != sizeof(uintptr_t))
         {
-          return fail_decode(ctx, OS_CONFIG_CONFLICT, "PTR_OR_NULL field is not pointer-sized");
+          return fail_decode(ctx, OS_CONFIG_CONFLICT, "field: ptr");
         }
       if (has_prop)
         {
-          if (plen != 0u) return fail_decode(ctx, OS_TYPE_MISMATCH, "PTR_OR_NULL prop not empty");
+          if (plen != 0u) return fail_decode(ctx, OS_TYPE_MISMATCH, "field: ptr");
         }
       else if (has_subnode && f->subfields != NULL && f->elem_size > 0u)
         {
           size_t align = _Alignof(max_align_t) > 8u ? 8u : _Alignof(max_align_t);
           nested = arena_alloc(ctx, f->elem_size, align);
-          if (nested == NULL) return fail_decode(ctx, OS_NO_MEMORY, "config_arena exhausted");
+          if (nested == NULL) return fail_decode(ctx, OS_NO_MEMORY, "arena: full");
           OS_TRY(decode_struct_fields(ctx, &subnode, f->subfields, f->subfield_count,
                                       nested, f->elem_size, depth + 1u));
         }
       else
         {
-          return fail_decode(ctx, OS_TYPE_MISMATCH, "invalid or missing PTR_OR_NULL field");
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "field: ptr");
         }
       memcpy(dst, &nested, sizeof(uint8_t *));
       return OS_RESULT_OK;
@@ -1642,11 +1616,11 @@ static os_result decode_one_struct_field(decode_ctx *ctx, const fdt_node_ref *st
       uint8_t *slice_ptr = NULL;
       if (f->size != sizeof(uint8_t *))
         {
-          return fail_decode(ctx, OS_CONFIG_CONFLICT, "REF_STORAGE field is not pointer-sized");
+          return fail_decode(ctx, OS_CONFIG_CONFLICT, "storage: field");
         }
       if (has_prop)
         {
-          if (plen != 0u) return fail_decode(ctx, OS_TYPE_MISMATCH, "REF_STORAGE prop not empty");
+          if (plen != 0u) return fail_decode(ctx, OS_TYPE_MISMATCH, "storage: prop");
         }
       else if (has_subnode)
         {
@@ -1654,7 +1628,7 @@ static os_result decode_one_struct_field(decode_ctx *ctx, const fdt_node_ref *st
         }
       else
         {
-          return fail_decode(ctx, OS_TYPE_MISMATCH, "missing or invalid REF_STORAGE field");
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "storage: field");
         }
       memcpy(dst, &slice_ptr, sizeof(uint8_t *));
       return OS_RESULT_OK;
@@ -1663,38 +1637,38 @@ static os_result decode_one_struct_field(decode_ctx *ctx, const fdt_node_ref *st
   if (f->kind == OS_DTB_FIELD_ARRAY)
     {
       uint32_t arr_count = 0u;
-      if (!has_subnode) return fail_decode(ctx, OS_TYPE_MISMATCH, "missing struct ARRAY subnode");
+      if (!has_subnode) return fail_decode(ctx, OS_TYPE_MISMATCH, "array: missing");
       OS_TRY(decode_struct_array_field(ctx, &subnode, f, dst, depth, &arr_count));
       return verify_array_companion_count(ctx, struct_node, fields, field_count,
-                                          field_idx, arr_count, total_arrays);
+                                          field_idx, arr_count);
     }
 
   sarr = find_scalar_array_spec(f->kind);
   if (sarr != NULL)
     {
       uint32_t arr_count = 0u;
-      if (!has_prop) return fail_decode(ctx, OS_TYPE_MISMATCH, "missing scalar ARRAY property");
+      if (!has_prop) return fail_decode(ctx, OS_TYPE_MISMATCH, "array: missing");
       OS_TRY(decode_scalar_array_field(ctx, sarr, f, pdata, plen, dst, &arr_count));
       return verify_array_companion_count(ctx, struct_node, fields, field_count,
-                                          field_idx, arr_count, total_arrays);
+                                          field_idx, arr_count);
     }
 
   if (f->kind == OS_DTB_FIELD_BYTES)
     {
       os_dtb_bytes out_bytes = { NULL, 0u };
-      if (!has_prop) return fail_decode(ctx, OS_TYPE_MISMATCH, "missing BYTES property in struct");
+      if (!has_prop) return fail_decode(ctx, OS_TYPE_MISMATCH, "bytes: missing");
       if (f->size != sizeof(os_dtb_bytes))
         {
-          return fail_decode(ctx, OS_CONFIG_CONFLICT, "BYTES field size != sizeof(os_dtb_bytes)");
+          return fail_decode(ctx, OS_CONFIG_CONFLICT, "bytes: field");
         }
       if (plen > OS_DTB_BYTES_MAX_LEN || (f->max_count > 0u && plen > (uint32_t)f->max_count))
         {
-          return fail_decode(ctx, OS_INVALID_ARGUMENT, "BYTES property exceeds limit");
+          return fail_decode(ctx, OS_INVALID_ARGUMENT, "bytes: limit");
         }
       if (plen > 0u)
         {
           uint8_t *copy_buf = arena_alloc(ctx, (size_t)plen, 4u);
-          if (copy_buf == NULL) return fail_decode(ctx, OS_NO_MEMORY, "config_arena exhausted on BYTES");
+          if (copy_buf == NULL) return fail_decode(ctx, OS_NO_MEMORY, "arena: full");
           memcpy(copy_buf, pdata, (size_t)plen);
           out_bytes.data = copy_buf;
           out_bytes.len = plen;
@@ -1703,7 +1677,7 @@ static os_result decode_one_struct_field(decode_ctx *ctx, const fdt_node_ref *st
       return OS_RESULT_OK;
     }
 
-  if (!has_prop) return fail_decode(ctx, OS_TYPE_MISMATCH, "missing scalar property in struct");
+  if (!has_prop) return fail_decode(ctx, OS_TYPE_MISMATCH, "field: missing");
   return decode_scalar_value(ctx, f->kind, f->size, pdata, plen, dst);
 }
 
@@ -1713,16 +1687,15 @@ static os_result decode_struct_fields(decode_ctx *ctx, const fdt_node_ref *struc
 {
   uint32_t cursor;
   const char *item_name = NULL;
-  uint16_t total_arrays = 0u;
   uint16_t i;
 
   if (depth > OS_DTB_MAX_SCHEMA_DEPTH)
     {
-      return fail_decode(ctx, OS_CONFIG_CONFLICT, "struct schema nesting exceeds max depth");
+      return fail_decode(ctx, OS_CONFIG_CONFLICT, "cfg: depth");
     }
   if (field_count > 0u && (fields == NULL || struct_out == NULL))
     {
-      return fail_decode(ctx, OS_CONFIG_CONFLICT, "missing decode table or destination buffer");
+      return fail_decode(ctx, OS_CONFIG_CONFLICT, "cfg: table");
     }
 
   for (i = 0u; i < field_count; i++)
@@ -1731,9 +1704,8 @@ static os_result decode_struct_fields(decode_ctx *ctx, const fdt_node_ref *struc
       if (f->name == NULL || f->size == 0u ||
           (size_t)f->offset > struct_size || (size_t)f->size > struct_size - (size_t)f->offset)
         {
-          return fail_decode(ctx, OS_CONFIG_CONFLICT, "field offset/size exceeds target struct");
+          return fail_decode(ctx, OS_CONFIG_CONFLICT, "field: bounds");
         }
-      if (is_array_field_kind(f->kind)) total_arrays++;
     }
 
   cursor = 0u;
@@ -1741,7 +1713,7 @@ static os_result decode_struct_fields(decode_ctx *ctx, const fdt_node_ref *struc
     {
       if (find_field_desc(fields, field_count, item_name) == NULL)
         {
-          return fail_decode(ctx, OS_TYPE_MISMATCH, "unknown FDT property in config struct");
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "cfg: unk prop");
         }
     }
 
@@ -1750,14 +1722,14 @@ static os_result decode_struct_fields(decode_ctx *ctx, const fdt_node_ref *struc
     {
       if (find_field_desc(fields, field_count, item_name) == NULL)
         {
-          return fail_decode(ctx, OS_TYPE_MISMATCH, "unknown FDT subnode in config struct");
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "cfg: unk node");
         }
     }
 
   for (i = 0u; i < field_count; i++)
     {
       OS_TRY(decode_one_struct_field(ctx, struct_node, fields, field_count, i,
-                                     total_arrays, struct_out + fields[i].offset, depth));
+                                     struct_out + fields[i].offset, depth));
     }
   return OS_RESULT_OK;
 }
@@ -1777,7 +1749,7 @@ static os_result decode_optional_or_struct_node(decode_ctx *ctx, const fdt_node_
   *out_cfg = NULL;
   if (has_prop && has_sub)
     {
-      return fail_decode(ctx, OS_CONFIG_CONFLICT, "config node present as both prop and subnode");
+      return fail_decode(ctx, OS_CONFIG_CONFLICT, "cfg: dup");
     }
 
   if (cfg_size == 0u)
@@ -1790,16 +1762,15 @@ static os_result decode_optional_or_struct_node(decode_ctx *ctx, const fdt_node_
         {
           return OS_RESULT_OK;
         }
-      return fail_decode(ctx, OS_TYPE_MISMATCH, "unexpected non-empty config for 0-byte schema");
+      return fail_decode(ctx, OS_TYPE_MISMATCH, "cfg: non-empty");
     }
 
-  if (has_prop && plen == 0u && field_count == 0u) return OS_RESULT_OK;
-  if (!has_sub) return fail_decode(ctx, OS_TYPE_MISMATCH, "missing required config subnode");
+  if (!has_sub) return fail_decode(ctx, OS_TYPE_MISMATCH, "cfg: missing");
 
   buf = arena_alloc(ctx, cfg_size, is_pow2_size(cfg_align) ? cfg_align : 8u);
   if (buf == NULL)
     {
-      return fail_decode(ctx, OS_NO_MEMORY, "config_arena exhausted allocating config struct");
+      return fail_decode(ctx, OS_NO_MEMORY, "arena: full");
     }
   OS_TRY(decode_struct_fields(ctx, &sub, fields, field_count, buf, cfg_size, 0u));
   *out_cfg = buf;
@@ -1819,7 +1790,7 @@ static os_result dtb_validate_boot_desc_pools(decode_ctx *ctx, const os_platform
       (bd->family_count > 0u && bd->families == NULL) ||
       (bd->storage_pool_count > 0u && bd->storage_pools == NULL))
     {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "invalid boot_desc pool pointers");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "pool: ptr");
     }
 
   OS_TRY(check_pool_span(ctx, bd->devices, bd->device_capacity,
@@ -1879,15 +1850,22 @@ static os_result decode_root_metadata(decode_ctx *ctx, const fdt_node_ref *root,
   OS_TRY(check_allowed_names(ctx, root, true, k_children, ARRAY_COUNT(k_children),
                              "unexpected subnode in DTB root node"));
 
-  if (fdt_read_str_prop(root, "board", &raw_board) && raw_board[0] != '\0')
-    {
-      const char *copied = arena_strdup(ctx, raw_board);
-      if (copied == NULL && ctx->arena_cap > 0u)
-        {
-          return fail_decode(ctx, OS_NO_MEMORY, "config_arena exhausted copying board name");
-        }
-      if (out_meta != NULL) out_meta->board_name = copied;
-    }
+  {
+    fdt_opt_status bst = fdt_read_opt_str_prop(root, "board", &raw_board);
+    if (bst == FDT_OPT_INVALID)
+      {
+        return fail_decode(ctx, OS_TYPE_MISMATCH, "dtb: board");
+      }
+    if (bst == FDT_OPT_OK && raw_board[0] != '\0')
+      {
+        const char *copied = arena_strdup(ctx, raw_board);
+        if (copied == NULL && ctx->arena_cap > 0u)
+          {
+            return fail_decode(ctx, OS_NO_MEMORY, "arena: full");
+          }
+        if (out_meta != NULL) out_meta->board_name = copied;
+      }
+  }
   return OS_RESULT_OK;
 }
 
@@ -1909,12 +1887,12 @@ static os_result decode_one_memory_window(decode_ctx *ctx, const fdt_node_ref *m
   uint32_t access = 0u;
   uint32_t cache_policy = 0u;
   uint32_t cache_line = 0u;
-  uint64_t cur_end;
   uint32_t prev;
+  os_result wres;
 
   if (!fdt_find_indexed_child(mw_node, w, &witem) || fdt_count_children(&witem) != 0u)
     {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "missing or invalid /memory-windows item-i");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "memwin: item");
     }
   OS_TRY(check_allowed_names(ctx, &witem, false, k_props, ARRAY_COUNT(k_props),
                              "unexpected property in /memory-windows item"));
@@ -1928,58 +1906,41 @@ static os_result decode_one_memory_window(decode_ctx *ctx, const fdt_node_ref *m
       !fdt_read_u32_prop(&witem, "cache-policy", &cache_policy) ||
       !fdt_read_u32_prop(&witem, "cache-line-bytes", &cache_line))
     {
-      return fail_decode(ctx, OS_TYPE_MISMATCH, "malformed /memory-windows item properties");
+      return fail_decode(ctx, OS_TYPE_MISMATCH, "memwin: prop");
     }
 
   if (size_u64 == 0u || size_u64 > (uint64_t)SIZE_MAX ||
       cpu_u64 > (uint64_t)UINTPTR_MAX || (size_u64 - 1u) > (uint64_t)UINTPTR_MAX - cpu_u64 ||
       dma_u64 > (uint64_t)UINTPTR_MAX || (size_u64 - 1u) > (uint64_t)UINTPTR_MAX - dma_u64 ||
-      access == 0u ||
-      (access & ~(uint32_t)(OS_MEMORY_ACCESS_RW | OS_MEMORY_ACCESS_EXECUTE)) != 0u ||
-      (cache_policy != OS_CACHE_POLICY_NONE &&
-       cache_policy != OS_CACHE_POLICY_WRITE_THROUGH &&
-       cache_policy != OS_CACHE_POLICY_WRITE_BACK) ||
-      cache_line > UINT16_MAX)
+      access == 0u || access > UINT8_MAX ||
+      cache_policy > UINT8_MAX || cache_line > UINT16_MAX)
     {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "/memory-windows item out of bounds");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "memwin: bounds");
     }
 
-  if (cache_policy != OS_CACHE_POLICY_NONE)
+  wres = os_typed_validate_window_policy_fields(
+    (uintptr_t)cpu_u64, (size_t)size_u64, (uint8_t)access,
+    (uint8_t)cache_policy, cache_line, OS_DOMAIN_PLATFORM);
+  if (wres.code != OS_OK)
     {
-      if (!is_pow2_size((size_t)cache_line))
-        {
-          return fail_decode(ctx, OS_ALIGNMENT_ERROR,
-                             "/memory-windows cached window requires power-of-2 cache-line");
-        }
-      if (size_u64 > (uint64_t)UINTPTR_MAX - cpu_u64 ||
-          (cpu_u64 + size_u64) > (uint64_t)UINTPTR_MAX - ((uint64_t)cache_line - 1u))
-        {
-          return fail_decode(ctx, OS_CONFIG_CONFLICT,
-                             "/memory-windows cached window overflows cache-line alignment");
-        }
-    }
-  else if (cache_line != 0u && !is_pow2_size((size_t)cache_line))
-    {
-      return fail_decode(ctx, OS_ALIGNMENT_ERROR, "/memory-windows cache-line not power-of-2");
+      return fail_decode(ctx, wres.code, "memwin: policy");
     }
 
-  cur_end = cpu_u64 + (size_u64 - 1u);
   for (prev = 0u; prev < w; prev++)
     {
-      uint64_t prev_start = (uint64_t)wins[prev].cpu_base;
-      uint64_t prev_end = prev_start + ((uint64_t)wins[prev].size - 1u);
       if (os_typed_ascii_ieq(wins[prev].name, raw_name))
         {
-          return fail_decode(ctx, OS_CONFIG_CONFLICT, "duplicate /memory-windows name");
+          return fail_decode(ctx, OS_CONFIG_CONFLICT, "memwin: dup");
         }
-      if (prev_start <= cur_end && cpu_u64 <= prev_end)
+      if (os_typed_spans_overlap(wins[prev].cpu_base, wins[prev].size,
+                                 (uintptr_t)cpu_u64, (size_t)size_u64))
         {
-          return fail_decode(ctx, OS_CONFIG_CONFLICT, "overlapping /memory-windows CPU ranges");
+          return fail_decode(ctx, OS_CONFIG_CONFLICT, "memwin: overlap");
         }
     }
 
   dup_name = arena_strdup(ctx, raw_name);
-  if (dup_name == NULL) return fail_decode(ctx, OS_NO_MEMORY, "config_arena exhausted on win name");
+  if (dup_name == NULL) return fail_decode(ctx, OS_NO_MEMORY, "arena: full");
 
   wins[w].name = dup_name;
   wins[w].cpu_base = (uintptr_t)cpu_u64;
@@ -2018,13 +1979,13 @@ static os_result decode_memory_windows_node(decode_ctx *ctx, const fdt_node_ref 
     {
       if ((size_t)win_count > SIZE_MAX / sizeof(os_memory_window))
         {
-          return fail_decode(ctx, OS_NO_MEMORY, "/memory-windows byte size overflow");
+          return fail_decode(ctx, OS_NO_MEMORY, "memwin: size");
         }
       wins = (os_memory_window *)arena_alloc(
         ctx, (size_t)win_count * sizeof(os_memory_window), _Alignof(os_memory_window));
       if (wins == NULL)
         {
-          return fail_decode(ctx, OS_NO_MEMORY, "config_arena exhausted on /memory-windows");
+          return fail_decode(ctx, OS_NO_MEMORY, "arena: full");
         }
       for (w = 0u; w < win_count; w++)
         {
@@ -2057,7 +2018,7 @@ static os_result decode_providers_node(decode_ctx *ctx, const fdt_node_ref *root
 
   if (!fdt_find_child(root, "providers", &providers_node))
     {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "missing /providers node");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "dtb: /providers");
     }
   OS_TRY(fdt_read_counted_children(ctx, &providers_node, &declared, OS_INVALID_ARGUMENT,
                                    "unexpected property in /providers",
@@ -2075,7 +2036,7 @@ static os_result decode_providers_node(decode_ctx *ctx, const fdt_node_ref *root
 
       if (fdt_count_children(&child) != 0u)
         {
-          return fail_decode(ctx, OS_TYPE_MISMATCH, "unexpected subnode in /providers entry");
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "prov: subnode");
         }
       OS_TRY(check_allowed_names(ctx, &child, false, k_props, ARRAY_COUNT(k_props),
                                  "unexpected property in /providers entry"));
@@ -2084,23 +2045,25 @@ static os_result decode_providers_node(decode_ctx *ctx, const fdt_node_ref *root
           !fdt_read_str_prop(&child, "symbol", &sym) || strcmp(sym, child_name) != 0 ||
           !fdt_read_u32_prop(&child, "kind", &kind))
         {
-          return fail_decode(ctx, OS_INVALID_ARGUMENT, "malformed provider node");
+          return fail_decode(ctx, OS_INVALID_ARGUMENT, "prov: bad");
         }
 
-      if (fdt_get_prop(&child, "resource-kind", NULL, NULL))
-        {
-          const char *rk_str = NULL;
-          const char *expect = resource_kind_name(kind);
-          if (expect == NULL || !fdt_read_str_prop(&child, "resource-kind", &rk_str) ||
-              strcmp(rk_str, expect) != 0)
-            {
-              return fail_decode(ctx, OS_TYPE_MISMATCH, "provider resource-kind mismatch");
-            }
-        }
+      {
+        const char *rk_str = NULL;
+        fdt_opt_status rk_st = fdt_read_opt_str_prop(&child, "resource-kind", &rk_str);
+        if (rk_st != FDT_OPT_ABSENT)
+          {
+            const char *expect = resource_kind_name(kind);
+            if (rk_st == FDT_OPT_INVALID || expect == NULL || strcmp(rk_str, expect) != 0)
+              {
+                return fail_decode(ctx, OS_TYPE_MISMATCH, "prov: kind");
+              }
+          }
+      }
 
       if (resolve_provider_phandle(ctx, ph) != NULL || resolve_device_phandle(ctx, ph) != NULL)
         {
-          return fail_decode(ctx, OS_CONFIG_CONFLICT, "duplicate provider phandle");
+          return fail_decode(ctx, OS_CONFIG_CONFLICT, "prov: dup ph");
         }
 
       for (p = 0u; p < bd->provider_count; p++)
@@ -2114,11 +2077,11 @@ static os_result decode_providers_node(decode_ctx *ctx, const fdt_node_ref *root
 
       if (matched == NULL || matched->provider == NULL)
         {
-          return fail_decode(ctx, OS_NOT_FOUND, "provider symbol not registered in firmware");
+          return fail_decode(ctx, OS_NOT_FOUND, "prov: missing");
         }
       if ((uint32_t)matched->provider->kind != kind)
         {
-          return fail_decode(ctx, OS_TYPE_MISMATCH, "provider resource kind mismatch");
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "prov: kind");
         }
 
       ctx->providers[ctx->provider_count].phandle = ph;
@@ -2162,12 +2125,12 @@ static os_result decode_one_device_identity(decode_ctx *ctx, const fdt_node_ref 
       !fdt_read_str_prop(child, "family", &fam_str) || fam_str[0] == '\0' ||
       !fdt_read_u32_prop(child, "init-level", &init_lvl) || !valid_init_level(init_lvl))
     {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "malformed device identity properties");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "dev: id");
     }
 
   if (resolve_provider_phandle(ctx, ph) != NULL || resolve_device_phandle(ctx, ph) != NULL)
     {
-      return fail_decode(ctx, OS_CONFIG_CONFLICT, "duplicate device phandle");
+      return fail_decode(ctx, OS_CONFIG_CONFLICT, "dev: dup ph");
     }
 
   for (d = 0u; d < bd->driver_count; d++)
@@ -2182,25 +2145,26 @@ static os_result decode_one_device_identity(decode_ctx *ctx, const fdt_node_ref 
 
   if (matched_drv == NULL || matched_drv->driver == NULL || matched_drv->driver->probe == NULL)
     {
-      return fail_decode(ctx, OS_NOT_FOUND, "device compatible driver not included in firmware");
+      return fail_decode(ctx, OS_NOT_FOUND, "dev: drv");
     }
 
-  if (fdt_get_prop(child, "driver-symbol", NULL, NULL))
-    {
-      const char *drv_sym = NULL;
-      if (!fdt_read_str_prop(child, "driver-symbol", &drv_sym) ||
-          matched_drv->driver->name == NULL || strcmp(drv_sym, matched_drv->driver->name) != 0)
-        {
-          return fail_decode(ctx, OS_TYPE_MISMATCH, "device driver-symbol mismatch");
-        }
-    }
+  {
+    const char *drv_sym = NULL;
+    fdt_opt_status ds_st = fdt_read_opt_str_prop(child, "driver-symbol", &drv_sym);
+    if (ds_st != FDT_OPT_ABSENT &&
+        (ds_st == FDT_OPT_INVALID || matched_drv->driver->name == NULL ||
+         strcmp(drv_sym, matched_drv->driver->name) != 0))
+      {
+        return fail_decode(ctx, OS_TYPE_MISMATCH, "dev: drv");
+      }
+  }
 
   if (matched_drv->driver->priv_size > 0u)
     {
       uint8_t *pptr = NULL;
       if (matched_drv->driver->priv_align == 0u)
         {
-          return fail_decode(ctx, OS_ALIGNMENT_ERROR, "driver priv_align is zero");
+          return fail_decode(ctx, OS_ALIGNMENT_ERROR, "pool: align");
         }
       OS_TRY(pool_slot_alloc(ctx, matched_drv->priv_pool, matched_drv->priv_pool_cap,
                              matched_drv->priv_stride, matched_drv->driver->priv_size,
@@ -2211,13 +2175,17 @@ static os_result decode_one_device_identity(decode_ctx *ctx, const fdt_node_ref 
 
   if (!lookup_family_entry(bd, fam_str, &fam_kind, &matched_fam, &f_idx))
     {
-      return fail_decode(ctx, OS_NOT_FOUND, "device family not included in firmware");
+      return fail_decode(ctx, OS_NOT_FOUND, "dev: fam");
     }
   if (matched_fam != NULL && matched_fam->dev_stride > 0u)
     {
+      if (matched_fam->dev_align == 0u)
+        {
+          return fail_decode(ctx, OS_ALIGNMENT_ERROR, "pool: align");
+        }
       OS_TRY(pool_slot_alloc(ctx, matched_fam->dev_pool, matched_fam->dev_capacity,
-                             matched_fam->dev_stride, (size_t)matched_fam->dev_stride, 0u,
-                             &ctx->fam_dev_used[f_idx],
+                             matched_fam->dev_stride, (size_t)matched_fam->dev_stride,
+                             matched_fam->dev_align, &ctx->fam_dev_used[f_idx],
                              "family dev_pool capacity exceeded", &dev->runtime));
     }
 
@@ -2225,7 +2193,7 @@ static os_result decode_one_device_identity(decode_ctx *ctx, const fdt_node_ref 
   dev->compatible = arena_strdup(ctx, compat);
   if (dev->name == NULL || dev->compatible == NULL)
     {
-      return fail_decode(ctx, OS_NO_MEMORY, "config_arena exhausted copying device strings");
+      return fail_decode(ctx, OS_NO_MEMORY, "arena: full");
     }
 
   dev->family = fam_kind;
@@ -2252,14 +2220,14 @@ static os_result decode_devices_pass1(decode_ctx *ctx, const fdt_node_ref *root)
 
   if (!fdt_find_child(root, "devices", &devices_node))
     {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "missing /devices node");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "dtb: /devices");
     }
   OS_TRY(fdt_read_counted_children(ctx, &devices_node, &declared, OS_INVALID_ARGUMENT,
                                    "unexpected property in /devices",
                                    "/devices child count != count property"));
   if (declared > ctx->boot_desc->device_capacity)
     {
-      return fail_decode(ctx, OS_NO_MEMORY, "DTB device count exceeds firmware device_capacity");
+      return fail_decode(ctx, OS_NO_MEMORY, "dev: cap");
     }
 
   OS_TRY(dtb_alloc_array(ctx, declared, sizeof(decoded_device_slot), &tmp, "devices OOM"));
@@ -2284,14 +2252,14 @@ static os_result decode_device_resources(decode_ctx *ctx, const fdt_node_ref *dn
 
   if (!fdt_find_child(dnode, "resources", &res_node))
     {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "missing device resources node");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "res: missing");
     }
   OS_TRY(fdt_read_counted_children(ctx, &res_node, &res_count, OS_INVALID_ARGUMENT,
                                    "unexpected property in resources node",
                                    "invalid device resources count"));
   if (res_count > bd->resource_capacity - ctx->res_used)
     {
-      return fail_decode(ctx, OS_NO_MEMORY, "resource_pool capacity exceeded");
+      return fail_decode(ctx, OS_NO_MEMORY, "res: cap");
     }
 
   dev->resources = res_count > 0u ? &bd->resource_pool[ctx->res_used] : NULL;
@@ -2308,7 +2276,7 @@ static os_result decode_device_resources(decode_ctx *ctx, const fdt_node_ref *dn
 
       if (!fdt_find_indexed_child(&res_node, r, &ritem))
         {
-          return fail_decode(ctx, OS_INVALID_ARGUMENT, "missing resource item-i");
+          return fail_decode(ctx, OS_INVALID_ARGUMENT, "res: item");
         }
       OS_TRY(check_allowed_names(ctx, &ritem, false, k_props, ARRAY_COUNT(k_props),
                                  "unexpected property in resources/item-i"));
@@ -2318,17 +2286,17 @@ static os_result decode_device_resources(decode_ctx *ctx, const fdt_node_ref *dn
       if (!fdt_read_u32_prop(&ritem, "provider", &prov_ph) ||
           !fdt_read_u32_prop(&ritem, "kind", &rkind))
         {
-          return fail_decode(ctx, OS_INVALID_ARGUMENT, "malformed resource item-i");
+          return fail_decode(ctx, OS_INVALID_ARGUMENT, "res: item");
         }
 
       pe = resolve_provider_phandle(ctx, prov_ph);
       if (pe == NULL || pe->provider == NULL)
         {
-          return fail_decode(ctx, OS_NOT_FOUND, "resource provider phandle not found");
+          return fail_decode(ctx, OS_NOT_FOUND, "res: prov");
         }
       if ((uint32_t)pe->provider->kind != rkind)
         {
-          return fail_decode(ctx, OS_TYPE_MISMATCH, "resource kind != provider->kind");
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "res: kind");
         }
 
       OS_TRY(decode_optional_or_struct_node(ctx, &ritem, "config",
@@ -2351,25 +2319,28 @@ static os_result decode_devices_pass2(decode_ctx *ctx)
     {
       os_device_desc *dev = &bd->devices[i];
       const fdt_node_ref *dnode = &ctx->devices[i].node;
-      if (fdt_get_prop(dnode, "parent", NULL, NULL))
-        {
-          uint32_t parent_ph = 0u;
-          const os_device_desc *parent_dev;
-          if (!fdt_read_u32_prop(dnode, "parent", &parent_ph))
-            {
-              return fail_decode(ctx, OS_TYPE_MISMATCH, "invalid parent phandle property");
-            }
-          parent_dev = resolve_device_phandle(ctx, parent_ph);
-          if (parent_dev == NULL)
-            {
-              return fail_decode(ctx, OS_NOT_FOUND, "parent phandle does not reference a device");
-            }
-          if (parent_dev == dev)
-            {
-              return fail_decode(ctx, OS_CONFIG_CONFLICT, "device cannot be its own parent");
-            }
-          dev->parent = parent_dev;
-        }
+      {
+        uint32_t parent_ph = 0u;
+        fdt_opt_status pst = fdt_read_opt_u32_prop(dnode, "parent", &parent_ph);
+        if (pst != FDT_OPT_ABSENT)
+          {
+            const os_device_desc *parent_dev;
+            if (pst == FDT_OPT_INVALID)
+              {
+                return fail_decode(ctx, OS_TYPE_MISMATCH, "parent: ph");
+              }
+            parent_dev = resolve_device_phandle(ctx, parent_ph);
+            if (parent_dev == NULL)
+              {
+                return fail_decode(ctx, OS_NOT_FOUND, "parent: ph");
+              }
+            if (parent_dev == dev)
+              {
+                return fail_decode(ctx, OS_CONFIG_CONFLICT, "parent: self");
+              }
+            dev->parent = parent_dev;
+          }
+      }
     }
 
   for (i = 0u; i < ctx->device_count; i++)
@@ -2380,13 +2351,13 @@ static os_result decode_devices_pass2(decode_ctx *ctx)
 
       if (cur != NULL && cur->init_level > dev->init_level)
         {
-          return fail_decode(ctx, OS_CONFIG_CONFLICT, "parent init_level exceeds child init_level");
+          return fail_decode(ctx, OS_CONFIG_CONFLICT, "parent: level");
         }
       while (cur != NULL)
         {
           if (cur == dev || hops >= ctx->device_count)
             {
-              return fail_decode(ctx, OS_CONFIG_CONFLICT, "cycle in device parent phandles");
+              return fail_decode(ctx, OS_CONFIG_CONFLICT, "parent: cycle");
             }
           cur = cur->parent;
           hops++;
@@ -2430,18 +2401,18 @@ static os_result decode_aliases_node(decode_ctx *ctx, const fdt_node_ref *root)
 
   if (!fdt_find_child(root, "aliases", &aliases_node) || fdt_count_children(&aliases_node) != 0u)
     {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "missing or invalid /aliases node");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "dtb: /aliases");
     }
 
   while (fdt_next_prop(&aliases_node, &cursor, NULL, &alias_data, &alias_len))
     {
       if (!is_clean_cstring(alias_data, alias_len))
         {
-          return fail_decode(ctx, OS_TYPE_MISMATCH, "non-string alias property");
+          return fail_decode(ctx, OS_TYPE_MISMATCH, "alias: str");
         }
       if (find_decoded_device(ctx, (const char *)alias_data, NULL) == NULL)
         {
-          return fail_decode(ctx, OS_NOT_FOUND, "DTB alias points to unknown device");
+          return fail_decode(ctx, OS_NOT_FOUND, "alias: target");
         }
     }
 
@@ -2452,31 +2423,34 @@ static os_result decode_aliases_node(decode_ctx *ctx, const fdt_node_ref *root)
 
       if (ae->alias == NULL || ae->alias[0] == '\0')
         {
-          return fail_decode(ctx, OS_INVALID_ARGUMENT, "empty alias name in boot_desc");
+          return fail_decode(ctx, OS_INVALID_ARGUMENT, "alias: empty");
         }
-      if (fdt_get_prop(&aliases_node, ae->alias, NULL, NULL))
-        {
-          const os_device_desc *target;
-          if (!fdt_read_str_prop(&aliases_node, ae->alias, &target_name))
-            {
-              return fail_decode(ctx, OS_TYPE_MISMATCH, "invalid alias string");
-            }
-          target = find_decoded_device(ctx, target_name, NULL);
-          if (target == NULL) return fail_decode(ctx, OS_NOT_FOUND, "alias target device missing");
-          if (target->family != ae->family)
-            {
-              return fail_decode(ctx, OS_TYPE_MISMATCH, "alias target family mismatch");
-            }
-          ae->target = target;
-        }
-      else if (!ae->optional)
-        {
-          return fail_decode(ctx, OS_NOT_FOUND, "required firmware alias missing in DTB");
-        }
-      else
-        {
-          ae->target = NULL;
-        }
+      {
+        fdt_opt_status ast = fdt_read_opt_str_prop(&aliases_node, ae->alias, &target_name);
+        if (ast != FDT_OPT_ABSENT)
+          {
+            const os_device_desc *target;
+            if (ast == FDT_OPT_INVALID)
+              {
+                return fail_decode(ctx, OS_TYPE_MISMATCH, "alias: str");
+              }
+            target = find_decoded_device(ctx, target_name, NULL);
+            if (target == NULL) return fail_decode(ctx, OS_NOT_FOUND, "alias: target");
+            if (target->family != ae->family)
+              {
+                return fail_decode(ctx, OS_TYPE_MISMATCH, "alias: fam");
+              }
+            ae->target = target;
+          }
+        else if (!ae->optional)
+          {
+            return fail_decode(ctx, OS_NOT_FOUND, "alias: required");
+          }
+        else
+          {
+            ae->target = NULL;
+          }
+      }
     }
   return OS_RESULT_OK;
 }
@@ -2489,50 +2463,52 @@ static os_result decode_chosen_node(decode_ctx *ctx, const fdt_node_ref *root,
 
   if (!fdt_find_child(root, "chosen", &chosen_node) || fdt_count_children(&chosen_node) != 0u)
     {
-      return fail_decode(ctx, OS_INVALID_ARGUMENT, "missing or invalid /chosen node");
+      return fail_decode(ctx, OS_INVALID_ARGUMENT, "dtb: /chosen");
     }
   OS_TRY(check_allowed_names(ctx, &chosen_node, false, k_props, ARRAY_COUNT(k_props),
                              "unexpected property in /chosen"));
 
-  if (fdt_get_prop(&chosen_node, "console", NULL, NULL))
-    {
-      const char *console_name = NULL;
-      const os_device_desc *console_dev;
-      const os_family_entry *console_fam;
-      uint32_t dev_idx = 0u;
+  {
+    const char *console_name = NULL;
+    fdt_opt_status cst = fdt_read_opt_str_prop(&chosen_node, "console", &console_name);
+    if (cst != FDT_OPT_ABSENT)
+      {
+        const os_device_desc *console_dev;
+        const os_family_entry *console_fam;
+        uint32_t dev_idx = 0u;
+        uint32_t cph = 0u;
+        fdt_opt_status ph_st;
 
-      if (!fdt_read_str_prop(&chosen_node, "console", &console_name))
-        {
-          return fail_decode(ctx, OS_TYPE_MISMATCH, "invalid chosen.console string");
-        }
-      console_dev = find_decoded_device(ctx, console_name, &dev_idx);
-      if (console_dev == NULL)
-        {
-          return fail_decode(ctx, OS_NOT_FOUND, "chosen.console target device missing");
-        }
-      if (fdt_get_prop(&chosen_node, "console-phandle", NULL, NULL))
-        {
-          uint32_t cph = 0u;
-          if (!fdt_read_u32_prop(&chosen_node, "console-phandle", &cph) ||
-              cph != ctx->devices[dev_idx].phandle)
-            {
-              return fail_decode(ctx, OS_CONFIG_CONFLICT, "chosen.console-phandle mismatch");
-            }
-        }
-      console_fam = ctx->devices[dev_idx].fam_entry;
-      if (console_fam == NULL || (console_fam->flags & OS_FAMILY_FLAG_CONSOLE_CAPABLE) == 0u ||
-          console_fam->console_ops == NULL)
-        {
-          return fail_decode(ctx, OS_TYPE_MISMATCH,
-                             "chosen.console target device family is not console-capable");
-        }
-      if (out_meta != NULL) out_meta->chosen_console = console_dev;
-    }
-  else if (fdt_get_prop(&chosen_node, "console-phandle", NULL, NULL))
-    {
-      return fail_decode(ctx, OS_CONFIG_CONFLICT,
-                         "chosen.console-phandle present without chosen.console");
-    }
+        if (cst == FDT_OPT_INVALID)
+          {
+            return fail_decode(ctx, OS_TYPE_MISMATCH, "chosen: str");
+          }
+        console_dev = find_decoded_device(ctx, console_name, &dev_idx);
+        if (console_dev == NULL)
+          {
+            return fail_decode(ctx, OS_NOT_FOUND, "chosen: dev");
+          }
+        ph_st = fdt_read_opt_u32_prop(&chosen_node, "console-phandle", &cph);
+        if (ph_st != FDT_OPT_ABSENT &&
+            (ph_st == FDT_OPT_INVALID || cph != ctx->devices[dev_idx].phandle))
+          {
+            return fail_decode(ctx, OS_CONFIG_CONFLICT, "chosen: phandle");
+          }
+        console_fam = ctx->devices[dev_idx].fam_entry;
+        if (console_fam == NULL || (console_fam->flags & OS_FAMILY_FLAG_CONSOLE_CAPABLE) == 0u ||
+            console_fam->console_ops == NULL)
+          {
+            return fail_decode(ctx, OS_TYPE_MISMATCH,
+                               "chosen: fam");
+          }
+        if (out_meta != NULL) out_meta->chosen_console = console_dev;
+      }
+    else if (fdt_get_prop(&chosen_node, "console-phandle", NULL, NULL))
+      {
+        return fail_decode(ctx, OS_CONFIG_CONFLICT,
+                           "chosen: phandle");
+      }
+  }
   return OS_RESULT_OK;
 }
 
@@ -2573,7 +2549,7 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob, uint32_t blob_bytes,
 
   if (blob == NULL || boot_desc == NULL)
     {
-      if (err_buf != NULL && err_cap > 0u) snprintf(err_buf, err_cap, "NULL blob or boot_desc");
+      if (err_buf != NULL && err_cap > 0u) snprintf(err_buf, err_cap, "dtb: null arg");
       return os_plat_res(OS_INVALID_ARGUMENT);
     }
 
@@ -2582,7 +2558,7 @@ os_result os_dtb_decode_into_pools(const uint8_t *blob, uint32_t blob_bytes,
     {
       if (err_buf != NULL && err_cap > 0u)
         {
-          snprintf(err_buf, err_cap, "out of memory allocating decode_ctx");
+          snprintf(err_buf, err_cap, "dtb: oom");
         }
       return os_plat_res(OS_NO_MEMORY);
     }

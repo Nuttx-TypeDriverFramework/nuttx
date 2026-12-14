@@ -73,7 +73,6 @@ typedef struct os_spi_state
   uint32_t actual_hz;
   uint32_t active_sessions;
   bool busy;
-  bool open;
 } os_spi_state;
 
 os_result os_spi_open(const os_spi_alias *alias,

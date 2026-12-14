@@ -71,12 +71,11 @@ public static class UartRx
     }
 }
 
-public sealed class UartFamily : IFamilyPackage
+public sealed class UartFamily : StoragePoolFamilyPackageBase
 {
     public const string DevicesBudgetKey = "devices";
     public const string RxBytesBudgetKey = "rxBytes";
 
-    private static readonly CType U8Type = new("uint8_t", "<stdint.h>");
     private static readonly CType LineStructType = new("os_uart_line", "<nuttx/typed/uart.h>");
     private static readonly CType FamilyConfigStructType = new("os_uart_family_config_t", "<nuttx/typed/backend/uart.h>");
 
@@ -111,21 +110,34 @@ public sealed class UartFamily : IFamilyPackage
 
     private UartFamily() { }
 
-    public FamilyRef Family => Ref;
+    public override FamilyRef Family => Ref;
 
-    public string CFamilyEnumMacro => "OS_FAMILY_UART";
+    public override string CFamilyEnumMacro => "OS_FAMILY_UART";
 
-    public bool IsSessionParked => true;
+    protected override string DisplayName => "UART";
 
-    public bool SupportsConsole => true;
+    protected override string StorageBudgetKey => RxBytesBudgetKey;
 
-    public string? ConsoleOpsSymbol => "g_os_uart_console_ops";
+    protected override string StoragePoolSymbol => "g_os_uart_rx_pool";
 
-    public string? ResetFunction => "os_uart_family_reset";
+    protected override bool AlignStorageItemsInUsage => false;
 
-    public int TeardownOrder => 20;
+    protected override string SubsetStorageNoun => "UART RX ring byte(s)";
 
-    public string? DescribeDevice(IDeviceNode node) => node switch
+    public override bool IsSessionParked => true;
+
+    public override bool SupportsConsole => true;
+
+    public override string? ConsoleOpsSymbol => "g_os_uart_console_ops";
+
+    public override string? ResetFunction => "os_uart_family_reset";
+
+    public override int TeardownOrder => 20;
+
+    protected override uint GetDefaultStorageBytesPerDevice(uint effectiveAlign) =>
+        UartRx.DefaultRingBytes;
+
+    public override string? DescribeDevice(IDeviceNode node) => node switch
     {
         UartNodeBase uart when !uart.IsRxEnabled =>
             string.Create(CultureInfo.InvariantCulture, $"{uart.Line.Baudrate} bps, TX:{uart.TxTransport}, RX:Disabled"),
@@ -182,241 +194,14 @@ public sealed class UartFamily : IFamilyPackage
         return new FamilyCapacity(Ref, limits, new SourceRef(file, member));
     }
 
-    public IReadOnlyDictionary<string, uint> AggregateUsage(IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(devices);
-        uint count = 0;
-        uint rxBytes = 0;
-
-        foreach (var device in devices)
-        {
-            if (!IsUartFamily(device.Family))
-                continue;
-
-            checked { count++; }
-            foreach (var st in device.Storage)
-            {
-                if (string.IsNullOrWhiteSpace(st.MemoryDomain))
-                    checked { rxBytes += st.Bytes; }
-            }
-        }
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = count,
-            [RxBytesBudgetKey] = rxBytes
-        };
-    }
-
-    public IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource = null) =>
-        MergeCapacity(mainDevices, alsoSupport, explicitCapacities, ctx, defaultCapacitySource, cacheLineBytes: 0u);
-
-    public IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource,
-        uint cacheLineBytes)
-    {
-        ArgumentNullException.ThrowIfNull(mainDevices);
-        ArgumentNullException.ThrowIfNull(alsoSupport);
-        ArgumentNullException.ThrowIfNull(explicitCapacities);
-        ArgumentNullException.ThrowIfNull(ctx);
-
-        var mainDeviceList = mainDevices as IReadOnlyList<IDeviceNode> ?? mainDevices.ToArray();
-        uint effectiveCacheLine = FamilyDmaValidation.ResolveFamilyCacheLineBytes(cacheLineBytes, mainDeviceList);
-        var mainUsage = AggregateUsage(mainDeviceList);
-        uint minDevices = mainUsage[DevicesBudgetKey];
-        uint minRxBytes = mainUsage[RxBytesBudgetKey];
-
-        foreach (var support in alsoSupport)
-        {
-            if (!IsUartFamily(support.Driver.Family))
-                continue;
-
-            checked { minDevices += support.MaxDevices; }
-            uint supRx = support.Budgets is not null && support.Budgets.TryGetValue(RxBytesBudgetKey, out uint b)
-                ? b
-                : checked(support.MaxDevices * UartRx.DefaultRingBytes);
-            if (supRx > 0u && (supRx % effectiveCacheLine) != 0u)
-            {
-                var supSrc = support.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.AlsoSupport");
-                ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
-                    $"UART Firmware.AlsoSupport rxBytes ({supRx}) must be 0 or a multiple of {effectiveCacheLine}-byte cache line.");
-            }
-            checked { minRxBytes += supRx; }
-        }
-
-        uint finalDevices = minDevices;
-        uint finalRxBytes = minRxBytes;
-        bool hasExplicitRxBytes = false;
-
-        foreach (var cap in explicitCapacities)
-        {
-            if (!IsUartFamily(cap.Family) || cap.Limits is null)
-                continue;
-
-            var src = cap.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-            foreach (var (key, value) in cap.Limits)
-            {
-                if (key == DevicesBudgetKey)
-                {
-                    if (value < minDevices)
-                    {
-                        ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                            $"UART Firmware.Capacity devices ({value}) cannot be less than main board + AlsoSupport requirement ({minDevices}).");
-                    }
-                    else
-                    {
-                        finalDevices = Math.Max(finalDevices, value);
-                    }
-                }
-                else if (key == RxBytesBudgetKey)
-                {
-                    hasExplicitRxBytes = true;
-                    if (value > 0u && (value % effectiveCacheLine) != 0u)
-                    {
-                        ctx.Error(src, "OSCFG_DMA_DOMAIN",
-                            $"UART Firmware.Capacity rxBytes ({value}) must be 0 or a multiple of {effectiveCacheLine}-byte cache line.");
-                    }
-                    else if (value < minRxBytes)
-                    {
-                        ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                            $"UART Firmware.Capacity rxBytes ({value}) cannot be less than main board + AlsoSupport requirement ({minRxBytes}).");
-                    }
-                    else
-                    {
-                        finalRxBytes = Math.Max(finalRxBytes, value);
-                    }
-                }
-                else
-                {
-                    ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                        $"Unknown UART capacity budget key '{key}'. Expected '{DevicesBudgetKey}' or '{RxBytesBudgetKey}'.");
-                }
-            }
-        }
-
-        if (!hasExplicitRxBytes && finalDevices > minDevices)
-        {
-            checked
-            {
-                finalRxBytes += (finalDevices - minDevices) * UartRx.DefaultRingBytes;
-            }
-        }
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = finalDevices,
-            [RxBytesBudgetKey] = finalRxBytes
-        };
-    }
-
-    public bool CheckSubset(
-        IEnumerable<IDeviceNode> boardDevices,
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        ValidationContext ctx,
-        SourceRef boardSource)
-    {
-        ArgumentNullException.ThrowIfNull(boardDevices);
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(ctx);
-        ArgumentNullException.ThrowIfNull(boardSource);
-
-        var used = AggregateUsage(boardDevices);
-        uint usedDevices = used[DevicesBudgetKey];
-        uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        uint usedRxBytes = used[RxBytesBudgetKey];
-        uint maxRxBytes = firmwareCapacity.GetValueOrDefault(RxBytesBudgetKey, 0u);
-        bool ok = true;
-
-        if (usedDevices > maxDevices)
-        {
-            ctx.Error(boardSource, "OSCFG_CONFIG_MISSING",
-                $"Board uses {usedDevices} UART device(s), exceeding firmware capacity ({maxDevices}).");
-            ok = false;
-        }
-
-        if (usedRxBytes > maxRxBytes)
-        {
-            ctx.Error(boardSource, "OSCFG_CONFIG_MISSING",
-                $"Board uses {usedRxBytes} UART RX ring byte(s), exceeding firmware capacity ({maxRxBytes}).");
-            ok = false;
-        }
-
-        return ok;
-    }
-
-    public IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices) =>
-        BuildStoragePools(firmwareCapacity, devices, cacheLineBytes: 0u);
-
-    public IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices,
-        uint cacheLineBytes)
-    {
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(devices);
-
-        var deviceList = devices as IReadOnlyList<IDeviceNode> ?? devices.ToArray();
-        uint effectiveCacheLine = FamilyDmaValidation.ResolveFamilyCacheLineBytes(cacheLineBytes, deviceList);
-
-        var pools = new List<FamilyStoragePool>();
-        uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (maxDevices == 0u)
-            return pools;
-
-        var devType = deviceList.FirstOrDefault(d => IsUartFamily(d.Family))?.Family.DeviceType ?? Ref.DeviceType;
-        pools.Add(new FamilyStoragePool(
-            Symbol: "g_os_uart_devs",
-            ElementType: devType,
-            Count: maxDevices,
-            IsDevicePool: true,
-            FamilyName: Ref.Name,
-            CFamilyEnumMacro: CFamilyEnumMacro));
-
-        uint maxRxBytes = firmwareCapacity.GetValueOrDefault(RxBytesBudgetKey, 0u);
-        if (maxRxBytes > 0u)
-        {
-            pools.Add(new FamilyStoragePool(
-                Symbol: "g_os_uart_rx_pool",
-                ElementType: U8Type,
-                Count: maxRxBytes,
-                Align: Math.Max(64u, effectiveCacheLine),
-                MemoryDomain: null,
-                IsDevicePool: false,
-                FamilyName: Ref.Name,
-                CFamilyEnumMacro: CFamilyEnumMacro));
-        }
-
-        StorageLayoutBuilder.AppendMergedNamedDomainPools(
-            pools,
-            deviceList,
-            IsUartFamily,
-            baseSymbol: "g_os_uart_storage",
-            elementType: U8Type,
-            minPoolAlign: effectiveCacheLine,
-            familyName: Ref.Name,
-            cFamilyEnumMacro: CFamilyEnumMacro);
-
-        return pools;
-    }
-
     internal static bool IsUartFamily(FamilyRef? f) =>
-        f is not null && string.Equals(f.Name, "uart", StringComparison.OrdinalIgnoreCase);
+        IsFamilyName(f, "uart");
 }
 
 public abstract record UartNodeBase : DeviceNode, IBindableDeviceNode, IDmaTransportNode, IValidatedStorageNode
 {
     private static readonly CType LineStructType = new("os_uart_line", "<nuttx/typed/uart.h>");
+    private IChip? boundChip;
     private StorageRequest? rxRingStorage;
     private (DeviceNode Owner, StorageRequest Request)? lastValidatedStorage;
 
@@ -458,7 +243,7 @@ public abstract record UartNodeBase : DeviceNode, IBindableDeviceNode, IDmaTrans
         }
     }
 
-    protected virtual IChip? Chip => null;
+    protected virtual IChip? Chip => boundChip;
     protected virtual IReadOnlyList<MemoryWindow> MemoryWindows => Chip?.MemoryWindows ?? [];
     protected virtual string? RxRingMemoryDomain => null;
     protected virtual uint? TxDmaMasterId => null;
@@ -480,17 +265,21 @@ public abstract record UartNodeBase : DeviceNode, IBindableDeviceNode, IDmaTrans
     }
 
     public bool IsStorageValidated(StorageRequest request) =>
-        lastValidatedStorage is { } s && ReferenceEquals(s.Owner, this) && ReferenceEquals(s.Request, request);
+        lastValidatedStorage is { } s && ReferenceEquals(s.Owner, this) && Equals(s.Request, request);
 
     public virtual IDeviceNode Bind(NodeBindContext ctx)
     {
         var clone = this with { };
+        if (ctx.Chip is not null)
+            clone.boundChip = ctx.Chip;
         if (!ctx.IsRemapOnly)
             clone.lastValidatedStorage = null;
         return clone;
     }
 
     public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
+
+    public bool AllowBounce { get; init; } = true;
 
     public FamilyDmaCaps DmaCaps
     {
@@ -507,7 +296,8 @@ public abstract record UartNodeBase : DeviceNode, IBindableDeviceNode, IDmaTrans
                 RxMode: effectiveRxMode,
                 RxMasterId: (byte)(useRxDma ? RxDmaMasterId!.Value : 0u),
                 RxAlignBytes: RxDmaAlignBytes,
-                RxMaxStepBytes: useRxDma ? RxDmaMaxStepBytes : 0u);
+                RxMaxStepBytes: useRxDma ? RxDmaMaxStepBytes : 0u,
+                AllowBounce: AllowBounce);
         }
     }
 

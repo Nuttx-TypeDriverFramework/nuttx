@@ -1,6 +1,7 @@
 config OS_GFX2D
 	bool
 	default n
+	depends on OS_DMA
 
 if OS_GFX2D
 

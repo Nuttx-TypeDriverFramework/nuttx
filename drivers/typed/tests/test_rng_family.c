@@ -910,7 +910,7 @@ static int test_registration_and_isr_guards(void)
   bad_desc.family_config = (uint8_t *)&bad_fcfg;
   bad_be.ops             = &g_mock_ops;
   bad_be.info.word_bytes = 4u;
-  TEST_CHECK(os_rng_register_device(&bad_desc, &bad_be).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_rng_register_device(&bad_desc, &bad_be).code == OS_TYPE_MISMATCH);
 
   /* Bad family flags / unknown caps / invalid word_bytes -> OS_CONFIG_CONFLICT */
   bad_desc.family = OS_FAMILY_RNG;
@@ -1183,6 +1183,68 @@ static int test_wave2a_reregister_bounds_and_word_zeroize(void)
   return 0;
 }
 
+static os_result v3_rng_gen(os_rng_backend *b, uint8_t *buf, size_t len,
+                            os_deadline dl, os_rng_slice_diag *diag)
+{
+  (void)b;
+  (void)dl;
+  if (diag != NULL)
+    {
+      memset(diag, 0, sizeof(*diag));
+    }
+  memset(buf, 0xA5, len);
+  return OS_RESULT_OK;
+}
+
+static int test_v3_rng_immutable_info_and_swap_stats_reset(void)
+{
+  static const os_rng_backend_ops k_ops = { .generate = v3_rng_gen };
+  os_rng_dev rt;
+  os_rng_family_config_t fcfg;
+  os_device_desc desc;
+  os_rng_backend hw1;
+  os_rng_backend hw2;
+  os_rng h = OS_RNG_INVALID;
+  os_rng_info info;
+  os_rng_state st;
+  uint8_t buf[16];
+
+  os_rng_family_reset();
+  memset(&rt, 0, sizeof(rt));
+  memset(&fcfg, 0, sizeof(fcfg));
+  memset(&desc, 0, sizeof(desc));
+  memset(&hw1, 0, sizeof(hw1));
+  memset(&hw2, 0, sizeof(hw2));
+  hw1.ops = &k_ops;
+  hw1.info.word_bytes = 4u;
+  hw1.info.slice_bytes = 0u;
+  hw1.info.clock_hz = 48000000u;
+  hw2 = hw1;
+  desc.name = "v3_rng";
+  desc.family = OS_FAMILY_RNG;
+  desc.state = OS_DEVICE_STATE_READY;
+  desc.runtime = (uint8_t *)&rt;
+  desc.family_config = (uint8_t *)&fcfg;
+
+  TEST_CHECK(os_rng_register_device(&desc, &hw1).code == OS_OK);
+  TEST_CHECK(hw1.info.slice_bytes == 0u);
+  TEST_CHECK(os_rng_open_device(&desc, &h).code == OS_OK);
+  TEST_CHECK(os_rng_get_info(h, &info).code == OS_OK &&
+             info.slice_bytes == (uint32_t)CONFIG_OS_RNG_SLICE_BYTES);
+  TEST_CHECK(os_rng_fill(h, buf, sizeof(buf), OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_rng_get_state(h, &st).code == OS_OK && st.total_bytes == 16u);
+  TEST_CHECK(os_rng_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  TEST_CHECK(os_rng_register_device(&desc, &hw2).code == OS_OK);
+  TEST_CHECK(hw2.info.slice_bytes == 0u);
+  TEST_CHECK(os_rng_open_device(&desc, &h).code == OS_OK);
+  TEST_CHECK(os_rng_get_state(h, &st).code == OS_OK &&
+             st.total_bytes == 0u && st.op_count == 0u && st.slice_count == 0u);
+  TEST_CHECK(os_rng_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_rng_family_reset();
+  return 0;
+}
+
 int main(void)
 {
   TEST_CHECK(test_lifecycle_parking_and_out_zeroing() == 0);
@@ -1193,7 +1255,8 @@ int main(void)
   TEST_CHECK(test_registration_and_isr_guards() == 0);
   TEST_CHECK(test_wave2a_multisession_reset_spurious_wakeup() == 0);
   TEST_CHECK(test_wave2a_reregister_bounds_and_word_zeroize() == 0);
+  TEST_CHECK(test_v3_rng_immutable_info_and_swap_stats_reset() == 0);
 
-  printf("PASS: test_rng_family (all 8 suites passed)\n");
+  printf("PASS: test_rng_family (all 9 suites passed)\n");
   return 0;
 }

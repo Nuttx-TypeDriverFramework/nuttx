@@ -18,7 +18,8 @@
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 
 #include <drivers/typed/core/internal.h>
-#include <drivers/typed/net/netdev_bridge_test.h>
+#include <drivers/typed/tests/host_netdev_bridge.h>
+#include <drivers/typed/tests/host_wqueue.h>
 #include <drivers/typed/tests/host_runtime.h>
 #include <host_fault_inject.h>
 #include <nuttx/irq.h>
@@ -311,12 +312,19 @@ static size_t build_min_gray8x8_jpeg(uint8_t *out, size_t cap)
   out[n++] = 0x11u;
   out[n++] = 0u;
 
-  /* DHT */
+  /* DHT (DC table 0 + AC table 0) */
   out[n++] = 0xFFu;
   out[n++] = 0xC4u;
   out[n++] = 0x00u;
-  out[n++] = 20u;
+  out[n++] = 38u;
   out[n++] = 0x00u;
+  out[n++] = 1u;
+  for (i = 0u; i < 15u; i++)
+    {
+      out[n++] = 0u;
+    }
+  out[n++] = 0x00u;
+  out[n++] = 0x10u;
   out[n++] = 1u;
   for (i = 0u; i < 15u; i++)
     {
@@ -470,7 +478,7 @@ static int test_s2_bug01_timer_stack_waiter_cancel(void)
   fcfg.trgo = OS_TIMER_TRGO_NONE;
 
   mock.base.ops = &g_s1_timer_ops;
-  mock.base.info.caps = OS_TIMER_CAP_PERIODIC;
+  mock.base.info.caps = OS_TIMER_CAP_PERIODIC | OS_TIMER_CAP_WIDTH_32BIT;
   mock.base.info.default_mode = OS_TIMER_MODE_PERIODIC;
   mock.base.info.timer_clk_hz = 1000000u;
   mock.base.info.tick_hz = 1000000u;
@@ -568,14 +576,10 @@ typedef struct s1_can_mock
   atomic_uint    shutdown_count;
 } s1_can_mock;
 
-static os_result s1_can_open(os_can_backend *hw,
-                             os_can_frame **out_rx_ring,
-                             uint32_t *out_rx_ring_frames)
+static os_result s1_can_open(os_can_backend *hw)
 {
   s1_can_mock *m = OS_CONTAINER_OF(hw, s1_can_mock, base);
   atomic_fetch_add(&m->open_count, 1u);
-  *out_rx_ring = m->rx_ring;
-  *out_rx_ring_frames = 8u;
   return OS_RESULT_OK;
 }
 
@@ -701,13 +705,14 @@ static int test_s2_bug02_can_stack_waiter_cancel(void)
   spin_lock_init(&mock.lock);
 
   fcfg.nominal_bps = 500000u;
+  fcfg.rx_ring_buf = mock.rx_ring;
   fcfg.sw_rx_ring_frames = 8u;
   fcfg.max_payload_bytes = 8u;
   fcfg.initial_mode = OS_CAN_MODE_NORMAL;
   mock.base.ops = &g_s1_can_ops;
 
   desc = make_dev_desc("can0", OS_FAMILY_CAN, &dev_store, &fcfg);
-  mock.dev = os_can_backend_register(&desc, &mock.base);
+  mock.dev = (os_can_register_device(&desc, &mock.base).code == OS_OK) ? mock.base.owner : NULL;
   TEST_CHECK(mock.dev != NULL);
   TEST_CHECK(os_can_open_device(&desc, &h).code == OS_OK);
 
@@ -2419,7 +2424,7 @@ static int test_s2_bug09_display_close_cancel_rollback(void)
 
     atomic_store(&mock.release_start, true);
     TEST_CHECK(test_thread_join(th));
-    TEST_CHECK(pctx.res.code == OS_OK);
+    TEST_CHECK(pctx.res.code == OS_CANCELLED);
   }
 
   /* Verify rollback: subsequent op and normal close MUST succeed */
@@ -2677,7 +2682,7 @@ static int test_s2_bug10a_regr01_dac_open_stream_close_reset_race(void)
 
       memset(&dev_store, 0, sizeof(dev_store));
       desc = make_dev_desc("dac0", OS_FAMILY_DAC, &dev_store, &fcfg);
-      TEST_CHECK(os_dac_backend_register(&desc, &mock.base) != NULL);
+      TEST_CHECK(os_dac_register_device(&desc, &mock.base).code == OS_OK);
 
       memset(&octx, 0, sizeof(octx));
       octx.desc = &desc;
@@ -2716,7 +2721,7 @@ static int test_s2_bug10a_regr01_dac_open_stream_close_reset_race(void)
 
         memset(&dev_store, 0, sizeof(dev_store));
         desc = make_dev_desc("dac0", OS_FAMILY_DAC, &dev_store, &fcfg);
-        TEST_CHECK(os_dac_backend_register(&desc, &mock.base) != NULL);
+        TEST_CHECK(os_dac_register_device(&desc, &mock.base).code == OS_OK);
 
         atomic_store(&mock.fail_next_open, false);
         atomic_store(&mock.open_delay_ms, 0u);
@@ -3254,7 +3259,7 @@ static int test_s2_bug10b_pwm_open_close_reset_race(void)
       memset(&dev_store, 0, sizeof(dev_store));
       mock.is_shutdown = false;
       desc = make_dev_desc("pwm0", OS_FAMILY_PWM, &dev_store, &fcfg);
-      TEST_CHECK(os_pwm_backend_register(&desc, &mock.base) != NULL);
+      TEST_CHECK(os_pwm_register_device(&desc, &mock.base).code == OS_OK);
 
       memset(&wctx, 0, sizeof(wctx));
       wctx.desc = &desc;
@@ -3328,7 +3333,6 @@ typedef struct s5_adcs_mock
 {
   os_adc_stream_backend base;
   spinlock_t            lock;
-  _Alignas(64) uint16_t ring[128];
   atomic_bool           fail_next_open;
   atomic_bool           fail_next_start;
   atomic_uint           delay_ms;
@@ -3375,7 +3379,7 @@ static os_result s5_adcs_open(os_adc_stream_backend *hw,
   m->open_ok_count++;
   spin_unlock_irqrestore(&m->lock, flags);
 
-  *out_ring_buf = m->ring;
+  *out_ring_buf = (uint16_t *)(uintptr_t)g_test_dma_arena;
   *out_ring_samples = 128u;
   return OS_RESULT_OK;
 }
@@ -3549,6 +3553,7 @@ static int test_s2_bug10b_adc_stream_open_close_reset_race(void)
   fcfg.vref_uv = 3300000u;
   fcfg.actual_sample_hz = 10000u;
   fcfg.ring_frames = 64u;
+  fcfg.dma_master_id = 1u;
 
   memset(&mock, 0, sizeof(mock));
   spin_lock_init(&mock.lock);
@@ -3561,8 +3566,9 @@ static int test_s2_bug10b_adc_stream_open_close_reset_race(void)
 
       memset(&dev_store, 0, sizeof(dev_store));
       mock.is_shutdown = false;
+      TEST_CHECK(setup_shared_dma_topology() == 0);
       desc = make_dev_desc("adcs0", OS_FAMILY_ADC_STREAM, &dev_store, &fcfg);
-      TEST_CHECK(os_adc_stream_backend_register(&desc, &mock.base) != NULL);
+      TEST_CHECK(os_adc_stream_register_device(&desc, &mock.base).code == OS_OK);
 
       memset(&wctx, 0, sizeof(wctx));
       wctx.desc = &desc;
@@ -3660,9 +3666,7 @@ typedef struct s5_can_mock
   uint32_t       shutdown_before_open_returns;
 } s5_can_mock;
 
-static os_result s5_can_open(os_can_backend *hw,
-                             os_can_frame **out_rx_ring,
-                             uint32_t *out_rx_ring_frames)
+static os_result s5_can_open(os_can_backend *hw)
 {
   s5_can_mock *m = OS_CONTAINER_OF(hw, s5_can_mock, base);
   uint32_t dms = atomic_load(&m->delay_ms);
@@ -3686,8 +3690,6 @@ static os_result s5_can_open(os_can_backend *hw,
   m->open_ok_count++;
   spin_unlock_irqrestore(&m->lock, flags);
 
-  *out_rx_ring = m->rx_ring;
-  *out_rx_ring_frames = 8u;
   return OS_RESULT_OK;
 }
 
@@ -3865,6 +3867,7 @@ static int test_s2_bug10b_can_open_close_reset_race(void)
 
   memset(&fcfg, 0, sizeof(fcfg));
   fcfg.nominal_bps = 500000u;
+  fcfg.rx_ring_buf = mock.rx_ring;
   fcfg.sw_rx_ring_frames = 8u;
   fcfg.max_payload_bytes = 8u;
   fcfg.initial_mode = OS_CAN_MODE_NORMAL;
@@ -3881,7 +3884,7 @@ static int test_s2_bug10b_can_open_close_reset_race(void)
       memset(&dev_store, 0, sizeof(dev_store));
       mock.is_shutdown = false;
       desc = make_dev_desc("can0", OS_FAMILY_CAN, &dev_store, &fcfg);
-      TEST_CHECK(os_can_backend_register(&desc, &mock.base) != NULL);
+      TEST_CHECK(os_can_register_device(&desc, &mock.base).code == OS_OK);
 
       memset(&wctx, 0, sizeof(wctx));
       wctx.desc = &desc;
@@ -4161,7 +4164,7 @@ static int test_regr03_adc_open_close_reset_race(void)
       memset(&dev_store, 0, sizeof(dev_store));
       mock.is_shutdown = false;
       desc = make_dev_desc("adc0", OS_FAMILY_ADC, &dev_store, &fcfg);
-      TEST_CHECK(os_adc_backend_register(&desc, &mock.base) != NULL);
+      TEST_CHECK(os_adc_register_device(&desc, &mock.base).code == OS_OK);
 
       memset(&wctx, 0, sizeof(wctx));
       wctx.desc = &desc;
@@ -4388,7 +4391,7 @@ static int test_regr03_gpio_open_close_reset_race(void)
       memset(&dev_store, 0, sizeof(dev_store));
       mock.is_shutdown = false;
       desc = make_dev_desc("gpio0", OS_FAMILY_GPIO, &dev_store, &fcfg);
-      TEST_CHECK(os_gpio_backend_register(&desc, &mock.base) != NULL);
+      TEST_CHECK(os_gpio_register_device(&desc, &mock.base).code == OS_OK);
 
       memset(&wctx, 0, sizeof(wctx));
       wctx.desc = &desc;
@@ -4670,7 +4673,6 @@ static test_thread_ret_t TEST_THREAD_CALL s6_adc_worker(void *arg)
 typedef struct s6_adcs_hw
 {
   os_adc_stream_backend base;
-  _Alignas(64) uint16_t ring[128];
   s6_order_tracker      tr;
 } s6_adcs_hw;
 
@@ -4678,8 +4680,8 @@ static os_result s6_adcs_open(os_adc_stream_backend *hw,
                               uint16_t **out_buf,
                               uint32_t *out_samples)
 {
-  s6_adcs_hw *m = OS_CONTAINER_OF(hw, s6_adcs_hw, base);
-  *out_buf = m->ring;
+  (void)hw;
+  *out_buf = (uint16_t *)(uintptr_t)g_test_dma_arena;
   *out_samples = 128u;
   return OS_RESULT_OK;
 }
@@ -4869,13 +4871,9 @@ typedef struct s6_can_hw
   s6_order_tracker tr;
 } s6_can_hw;
 
-static os_result s6_can_open(os_can_backend *hw,
-                             os_can_frame **ring,
-                             uint32_t *frames)
+static os_result s6_can_open(os_can_backend *hw)
 {
-  s6_can_hw *m = OS_CONTAINER_OF(hw, s6_can_hw, base);
-  *ring = m->rx_ring;
-  *frames = 8u;
+  (void)hw;
   return OS_RESULT_OK;
 }
 
@@ -5620,7 +5618,7 @@ static int test_s2_bug11_all_16_families_reset_force(void)
     fcfg.initial_level = OS_GPIO_INACTIVE;
     hw.base.ops = &g_s6_gpio_ops;
     desc = make_dev_desc("s6_gpio", OS_FAMILY_GPIO, &st, &fcfg);
-    TEST_CHECK(os_gpio_backend_register(&desc, &hw.base) != NULL);
+    TEST_CHECK(os_gpio_register_device(&desc, &hw.base).code == OS_OK);
     TEST_CHECK(os_gpio_open_device(&desc, &h).code == OS_OK);
     atomic_store(&hw.slow_read, true);
     TEST_CHECK(test_thread_start(&th, s6_gpio_worker, &h));
@@ -5647,7 +5645,7 @@ static int test_s2_bug11_all_16_families_reset_force(void)
     fcfg.idle_level = OS_PWM_IDLE_LOW;
     hw.base.ops = &g_s6_pwm_ops;
     desc = make_dev_desc("s6_pwm", OS_FAMILY_PWM, &st, &fcfg);
-    TEST_CHECK(os_pwm_backend_register(&desc, &hw.base) != NULL);
+    TEST_CHECK(os_pwm_register_device(&desc, &hw.base).code == OS_OK);
     TEST_CHECK(os_pwm_open_device(&desc, &h).code == OS_OK);
     TEST_CHECK(test_thread_start(&th, s6_pwm_worker, &h));
     TEST_CHECK(verify_s6_force_reset(&hw.tr, os_pwm_family_reset, th) == 0);
@@ -5675,7 +5673,7 @@ static int test_s2_bug11_all_16_families_reset_force(void)
     fcfg.vref_uv = 3300000u;
     hw.base.ops = &g_s6_adc_ops;
     desc = make_dev_desc("s6_adc", OS_FAMILY_ADC, &st, &fcfg);
-    TEST_CHECK(os_adc_backend_register(&desc, &hw.base) != NULL);
+    TEST_CHECK(os_adc_register_device(&desc, &hw.base).code == OS_OK);
     TEST_CHECK(os_adc_open_device(&desc, &h).code == OS_OK);
     TEST_CHECK(test_thread_start(&th, s6_adc_worker, &h));
     TEST_CHECK(verify_s6_force_reset(&hw.tr, os_adc_family_reset, th) == 0);
@@ -5702,9 +5700,11 @@ static int test_s2_bug11_all_16_families_reset_force(void)
     fcfg.vref_uv = 3300000u;
     fcfg.actual_sample_hz = 10000u;
     fcfg.ring_frames = 64u;
+    fcfg.dma_master_id = 1u;
     hw.base.ops = &g_s6_adcs_ops;
+    TEST_CHECK(setup_shared_dma_topology() == 0);
     desc = make_dev_desc("s6_adcs", OS_FAMILY_ADC_STREAM, &st, &fcfg);
-    TEST_CHECK(os_adc_stream_backend_register(&desc, &hw.base) != NULL);
+    TEST_CHECK(os_adc_stream_register_device(&desc, &hw.base).code == OS_OK);
     TEST_CHECK(os_adc_stream_open_device(&desc, &h).code == OS_OK);
     TEST_CHECK(test_thread_start(&th, s6_adcs_worker, &h));
     TEST_CHECK(verify_s6_force_reset(&hw.tr, os_adc_stream_family_reset, th) == 0);
@@ -5731,7 +5731,7 @@ static int test_s2_bug11_all_16_families_reset_force(void)
     fcfg.output_modes_packed = (uint32_t)OS_DAC_OUTPUT_BUFFERED;
     hw.base.ops = &g_s6_dac_ops;
     desc = make_dev_desc("s6_dac", OS_FAMILY_DAC, &st, &fcfg);
-    TEST_CHECK(os_dac_backend_register(&desc, &hw.base) != NULL);
+    TEST_CHECK(os_dac_register_device(&desc, &hw.base).code == OS_OK);
     TEST_CHECK(os_dac_open_device(&desc, &h).code == OS_OK);
     TEST_CHECK(test_thread_start(&th, s6_dac_worker, &h));
     TEST_CHECK(verify_s6_force_reset(&hw.tr, os_dac_family_reset, th) == 0);
@@ -5755,7 +5755,7 @@ static int test_s2_bug11_all_16_families_reset_force(void)
     fcfg.initial_period_ns = UINT64_C(1000000);
     fcfg.trgo = OS_TIMER_TRGO_NONE;
     hw.base.ops = &g_s6_timer_ops;
-    hw.base.info.caps = OS_TIMER_CAP_PERIODIC;
+    hw.base.info.caps = OS_TIMER_CAP_PERIODIC | OS_TIMER_CAP_WIDTH_32BIT;
     hw.base.info.default_mode = OS_TIMER_MODE_PERIODIC;
     hw.base.info.timer_clk_hz = 1000000u;
     hw.base.info.tick_hz = 1000000u;
@@ -5783,12 +5783,13 @@ static int test_s2_bug11_all_16_families_reset_force(void)
     memset(&hw, 0, sizeof(hw));
     s6_tracker_reset(&hw.tr);
     fcfg.nominal_bps = 500000u;
+    fcfg.rx_ring_buf = hw.rx_ring;
     fcfg.sw_rx_ring_frames = 8u;
     fcfg.max_payload_bytes = 8u;
     fcfg.initial_mode = OS_CAN_MODE_NORMAL;
     hw.base.ops = &g_s6_can_ops;
     desc = make_dev_desc("s6_can", OS_FAMILY_CAN, &st, &fcfg);
-    TEST_CHECK(os_can_backend_register(&desc, &hw.base) != NULL);
+    TEST_CHECK(os_can_register_device(&desc, &hw.base).code == OS_OK);
     TEST_CHECK(os_can_open_device(&desc, &h).code == OS_OK);
     TEST_CHECK(test_thread_start(&th, s6_can_worker, &h));
     TEST_CHECK(verify_s6_force_reset(&hw.tr, os_can_family_reset, th) == 0);
@@ -5822,7 +5823,7 @@ static int test_s2_bug11_all_16_families_reset_force(void)
     pinfo.phy_id = 0x12345678u;
     pinfo.poll_interval_ms = 100u;
     desc = make_dev_desc("s6_eth", OS_FAMILY_ETH, &st, &fcfg);
-    edev = os_eth_backend_register(&desc, &hw.base);
+    edev = (os_eth_register_device(&desc, &hw.base).code == OS_OK) ? hw.base.owner : NULL;
     TEST_CHECK(edev != NULL);
     TEST_CHECK(os_eth_attach_phy(edev, &phy, &pinfo).code == OS_OK);
     TEST_CHECK(os_eth_open_device(&desc, &h).code == OS_OK);
@@ -6538,7 +6539,7 @@ static int test_a2_p1_1_close_vs_reset_lock_release_order(void)
         memset(&dev_store, 0, sizeof(dev_store));
         memset(&mock, 0, sizeof(mock));
         mock.base.ops = &g_s1_timer_ops;
-        mock.base.info.caps = OS_TIMER_CAP_PERIODIC;
+        mock.base.info.caps = OS_TIMER_CAP_PERIODIC | OS_TIMER_CAP_WIDTH_32BIT;
         mock.base.info.default_mode = OS_TIMER_MODE_PERIODIC;
         mock.base.info.timer_clk_hz = 1000000u;
         mock.base.info.tick_hz = 1000000u;
@@ -6686,7 +6687,7 @@ static int test_a2_p1_1_close_vs_reset_lock_release_order(void)
         spin_lock_init(&mock.lock);
         mock.base.ops = &g_s5_gpio_ops;
         desc = make_dev_desc("gpio_p1_1", OS_FAMILY_GPIO, &dev_store, &fcfg);
-        TEST_CHECK(os_gpio_backend_register(&desc, &mock.base) != NULL);
+        TEST_CHECK(os_gpio_register_device(&desc, &mock.base).code == OS_OK);
 
         memset(&wctx, 0, sizeof(wctx));
         wctx.do_close = true;
@@ -6734,7 +6735,7 @@ static int test_a2_p1_1_close_vs_reset_lock_release_order(void)
         spin_lock_init(&mock.lock);
         mock.base.ops = &g_s5_adc_ops;
         desc = make_dev_desc("adc_p1_1", OS_FAMILY_ADC, &dev_store, &fcfg);
-        TEST_CHECK(os_adc_backend_register(&desc, &mock.base) != NULL);
+        TEST_CHECK(os_adc_register_device(&desc, &mock.base).code == OS_OK);
 
         memset(&wctx, 0, sizeof(wctx));
         wctx.do_close = true;
@@ -6781,7 +6782,7 @@ static int test_a2_p1_1_close_vs_reset_lock_release_order(void)
         spin_lock_init(&mock.lock);
         mock.base.ops = &g_s3_dac_ops;
         desc = make_dev_desc("dac_p1_1", OS_FAMILY_DAC, &dev_store, &fcfg);
-        TEST_CHECK(os_dac_backend_register(&desc, &mock.base) != NULL);
+        TEST_CHECK(os_dac_register_device(&desc, &mock.base).code == OS_OK);
 
         memset(&cctx, 0, sizeof(cctx));
         cctx.inject_count = 2u;
@@ -6928,6 +6929,7 @@ static int test_a2_p1_2_adc_stream_gpio_close_cancel_vs_reset(void)
     fcfg.vref_uv = 3300000u;
     fcfg.actual_sample_hz = 10000u;
     fcfg.ring_frames = 64u;
+    fcfg.dma_master_id = 1u;
 
     /* Part 1: non-reset -ECANCELED rollback MUST restore stream_active = true */
     {
@@ -6941,8 +6943,9 @@ static int test_a2_p1_2_adc_stream_gpio_close_cancel_vs_reset(void)
       memset(&mock, 0, sizeof(mock));
       spin_lock_init(&mock.lock);
       mock.base.ops = &g_s5_adcs_ops;
+      TEST_CHECK(setup_shared_dma_topology() == 0);
       desc = make_dev_desc("adcs_p1_2a", OS_FAMILY_ADC_STREAM, &dev_store, &fcfg);
-      TEST_CHECK(os_adc_stream_backend_register(&desc, &mock.base) != NULL);
+      TEST_CHECK(os_adc_stream_register_device(&desc, &mock.base).code == OS_OK);
       TEST_CHECK(os_adc_stream_open_device(&desc, &h).code == OS_OK);
 
       memset(&rctx, 0, sizeof(rctx));
@@ -6981,8 +6984,9 @@ static int test_a2_p1_2_adc_stream_gpio_close_cancel_vs_reset(void)
         memset(&mock, 0, sizeof(mock));
         spin_lock_init(&mock.lock);
         mock.base.ops = &g_s5_adcs_ops;
+        TEST_CHECK(setup_shared_dma_topology() == 0);
         desc = make_dev_desc("adcs_p1_2b", OS_FAMILY_ADC_STREAM, &dev_store, &fcfg);
-        TEST_CHECK(os_adc_stream_backend_register(&desc, &mock.base) != NULL);
+        TEST_CHECK(os_adc_stream_register_device(&desc, &mock.base).code == OS_OK);
         TEST_CHECK(os_adc_stream_open_device(&desc, &h).code == OS_OK);
 
         memset(&rctx, 0, sizeof(rctx));
@@ -7016,7 +7020,7 @@ static int test_a2_p1_2_adc_stream_gpio_close_cancel_vs_reset(void)
 
         /* CRITICAL A2-P1-2 assertion: stream_active MUST NEVER be corrupted back to true! */
         TEST_CHECK(!dev_store.stream_active);
-        TEST_CHECK(!dev_store.initialized);
+        TEST_CHECK(dev_store.hw == NULL);
       }
 
     TEST_CHECK(closer_hits > 0u);
@@ -7051,7 +7055,7 @@ static int test_a2_p1_2_adc_stream_gpio_close_cancel_vs_reset(void)
       memset(&mock, 0, sizeof(mock));
       mock.base.ops = &g_s8_gpio_ops;
       desc = make_dev_desc("gpio_p1_2a", OS_FAMILY_GPIO, &dev_store, &fcfg);
-      TEST_CHECK(os_gpio_backend_register(&desc, &mock.base) != NULL);
+      TEST_CHECK(os_gpio_register_device(&desc, &mock.base).code == OS_OK);
       TEST_CHECK(os_gpio_open_device(&desc, &h).code == OS_OK);
       TEST_CHECK(os_gpio_set_listener(h, &lst, OS_GPIO_EDGE_BOTH).code == OS_OK);
       TEST_CHECK(dev_store.hw_phys_edge_mask != OS_GPIO_PHYS_EDGE_NONE);
@@ -7084,7 +7088,7 @@ static int test_a2_p1_2_adc_stream_gpio_close_cancel_vs_reset(void)
         memset(&mock, 0, sizeof(mock));
         mock.base.ops = &g_s8_gpio_ops;
         desc = make_dev_desc("gpio_p1_2b", OS_FAMILY_GPIO, &dev_store, &fcfg);
-        TEST_CHECK(os_gpio_backend_register(&desc, &mock.base) != NULL);
+        TEST_CHECK(os_gpio_register_device(&desc, &mock.base).code == OS_OK);
         TEST_CHECK(os_gpio_open_device(&desc, &h).code == OS_OK);
         TEST_CHECK(os_gpio_set_listener(h, &lst, OS_GPIO_EDGE_BOTH).code == OS_OK);
 
@@ -7112,7 +7116,7 @@ static int test_a2_p1_2_adc_stream_gpio_close_cancel_vs_reset(void)
         TEST_CHECK(test_thread_join(tr));
         closer_hits += cctx.worker_hits;
         TEST_CHECK(dev_store.hw_phys_edge_mask == OS_GPIO_PHYS_EDGE_NONE);
-        TEST_CHECK(!dev_store.initialized);
+        TEST_CHECK(dev_store.hw == NULL);
       }
 
     TEST_CHECK(closer_hits > 0u);
@@ -7508,7 +7512,7 @@ static int test_a2_p1_4_p1_5_eth_open_and_ifup_vs_reset(void)
       memset(&mock, 0, sizeof(mock));
       mock.base.ops = &g_s8_eth_ops;
       desc = make_dev_desc("eth_p1_4", OS_FAMILY_ETH, &dev_store, &fcfg);
-      edev = os_eth_backend_register(&desc, &mock.base);
+      edev = (os_eth_register_device(&desc, &mock.base).code == OS_OK) ? mock.base.owner : NULL;
       TEST_CHECK(edev != NULL);
       TEST_CHECK(os_eth_attach_phy(edev, &phy, &pinfo).code == OS_OK);
 
@@ -7542,7 +7546,7 @@ static int test_a2_p1_4_p1_5_eth_open_and_ifup_vs_reset(void)
       atomic_store(&mock.shutdown_called, false);
 
       desc = make_dev_desc("eth_p1_5", OS_FAMILY_ETH, &dev_store, &fcfg);
-      edev = os_eth_backend_register(&desc, &mock.base);
+      edev = (os_eth_register_device(&desc, &mock.base).code == OS_OK) ? mock.base.owner : NULL;
       TEST_CHECK(edev != NULL);
       TEST_CHECK(os_eth_attach_phy(edev, &phy, &pinfo).code == OS_OK);
 
@@ -7576,13 +7580,9 @@ typedef struct s8_can_poll_mock
   atomic_uint    poll_calls;
 } s8_can_poll_mock;
 
-static os_result s8_can_poll_open(os_can_backend *hw,
-                                  os_can_frame **out_ring,
-                                  uint32_t *out_frames)
+static os_result s8_can_poll_open(os_can_backend *hw)
 {
-  s8_can_poll_mock *m = OS_CONTAINER_OF(hw, s8_can_poll_mock, base);
-  *out_ring = m->rx_ring;
-  *out_frames = 8u;
+  (void)hw;
   return OS_RESULT_OK;
 }
 
@@ -7688,13 +7688,14 @@ static int test_a2_p2_1_can_polling_cancel_no_busyloop(void)
   memset(&mock, 0, sizeof(mock));
 
   fcfg.nominal_bps = 500000u;
+  fcfg.rx_ring_buf = mock.rx_ring;
   fcfg.sw_rx_ring_frames = 8u;
   fcfg.max_payload_bytes = 8u;
   fcfg.initial_mode = OS_CAN_MODE_NORMAL;
   mock.base.ops = &g_s8_can_poll_ops;
 
   desc = make_dev_desc("can_p2_1", OS_FAMILY_CAN, &dev_store, &fcfg);
-  TEST_CHECK(os_can_backend_register(&desc, &mock.base) != NULL);
+  TEST_CHECK(os_can_register_device(&desc, &mock.base).code == OS_OK);
   TEST_CHECK(os_can_open_device(&desc, &h).code == OS_OK);
 
   for (kind = 0; kind < 3; kind++)
@@ -8048,7 +8049,7 @@ static int test_r3_timer_wdt_contended_lock_vs_reset(void)
         memset(&dev_store, 0, sizeof(dev_store));
         memset(&mock, 0, sizeof(mock));
         mock.base.ops = &g_r3_timer_ops;
-        mock.base.info.caps = OS_TIMER_CAP_PERIODIC;
+        mock.base.info.caps = OS_TIMER_CAP_PERIODIC | OS_TIMER_CAP_WIDTH_32BIT;
         mock.base.info.default_mode = OS_TIMER_MODE_PERIODIC;
         mock.base.info.timer_clk_hz = 1000000u;
         mock.base.info.tick_hz = 1000000u;
@@ -8121,7 +8122,7 @@ static int test_r3_timer_wdt_contended_lock_vs_reset(void)
       memset(&dev_store, 0, sizeof(dev_store));
       memset(&mock, 0, sizeof(mock));
       mock.base.ops = &g_r3_timer_ops;
-      mock.base.info.caps = OS_TIMER_CAP_PERIODIC;
+      mock.base.info.caps = OS_TIMER_CAP_PERIODIC | OS_TIMER_CAP_WIDTH_32BIT;
       mock.base.info.default_mode = OS_TIMER_MODE_PERIODIC;
       mock.base.info.timer_clk_hz = 1000000u;
       mock.base.info.tick_hz = 1000000u;
@@ -9202,7 +9203,7 @@ static int test_r3_abort_vs_family_reset(void)
         memset(&mock, 0, sizeof(mock));
         mock.base.ops = &g_s8_gpio_ops;
         desc = make_dev_desc("gpio_r3_ab", OS_FAMILY_GPIO, &dev_store, &fcfg);
-        TEST_CHECK(os_gpio_backend_register(&desc, &mock.base) != NULL);
+        TEST_CHECK(os_gpio_register_device(&desc, &mock.base).code == OS_OK);
         TEST_CHECK(os_gpio_open_device(&desc, &h).code == OS_OK);
 
         memset(&wctx, 0, sizeof(wctx));
@@ -9253,6 +9254,7 @@ static int test_r3_abort_vs_family_reset(void)
     fcfg.vref_uv = 3300000u;
     fcfg.actual_sample_hz = 10000u;
     fcfg.ring_frames = 64u;
+    fcfg.dma_master_id = 1u;
 
     for (i = 0u; i < 24u; i++)
       {
@@ -9266,9 +9268,10 @@ static int test_r3_abort_vs_family_reset(void)
         memset(&mock, 0, sizeof(mock));
         spin_lock_init(&mock.lock);
         mock.base.ops = &g_s5_adcs_ops;
+        TEST_CHECK(setup_shared_dma_topology() == 0);
         desc = make_dev_desc("adcs_r3_ab", OS_FAMILY_ADC_STREAM,
                              &dev_store, &fcfg);
-        TEST_CHECK(os_adc_stream_backend_register(&desc, &mock.base) != NULL);
+        TEST_CHECK(os_adc_stream_register_device(&desc, &mock.base).code == OS_OK);
         TEST_CHECK(os_adc_stream_open_device(&desc, &h).code == OS_OK);
 
         memset(&wctx, 0, sizeof(wctx));
@@ -9506,6 +9509,7 @@ static int test_r3_can_close_rollback_vs_reset(void)
 
   memset(&fcfg, 0, sizeof(fcfg));
   fcfg.nominal_bps = 500000u;
+  fcfg.rx_ring_buf = mock.rx_ring;
   fcfg.sw_rx_ring_frames = 8u;
   fcfg.max_payload_bytes = 8u;
   fcfg.initial_mode = OS_CAN_MODE_NORMAL;
@@ -9528,7 +9532,7 @@ static int test_r3_can_close_rollback_vs_reset(void)
       atomic_store(&mock.release_set_mode, false);
 
       desc = make_dev_desc("can_r3_p1_1", OS_FAMILY_CAN, &dev_store, &fcfg);
-      mock.dev = os_can_backend_register(&desc, &mock.base);
+      mock.dev = (os_can_register_device(&desc, &mock.base).code == OS_OK) ? mock.base.owner : NULL;
       TEST_CHECK(mock.dev != NULL);
       TEST_CHECK(os_can_open_device(&desc, &h).code == OS_OK);
 
@@ -9754,7 +9758,7 @@ static int test_r3_eth_mdio_and_ifup_vs_reset(void)
       atomic_store(&mock.shutdown_called, false);
 
       desc = make_dev_desc("eth_r3_p1_2", OS_FAMILY_ETH, &dev_store, &fcfg);
-      edev = os_eth_backend_register(&desc, &mock.base);
+      edev = (os_eth_register_device(&desc, &mock.base).code == OS_OK) ? mock.base.owner : NULL;
       TEST_CHECK(edev != NULL);
       TEST_CHECK(os_eth_attach_phy(edev, &phy, &pinfo).code == OS_OK);
 
@@ -10260,14 +10264,14 @@ static test_thread_ret_t TEST_THREAD_CALL r4_fire_worker(void *arg)
         os_timer_hw_notify_expire((os_timer_backend *)ctx->target, false);
         break;
       case R4_FAM_GPIO:
-        os_gpio_backend_irq_event((os_gpio_dev *)ctx->target, true);
+        os_gpio_backend_irq_event((os_gpio_dev *)ctx->target, OS_GPIO_PHYS_EDGE_NONE, true);
         break;
       case R4_FAM_DAC:
         os_dac_backend_notify_stream_event((os_dac_dev *)ctx->target,
                                            OS_DAC_EV_HALF_COMPLETE);
         break;
       case R4_FAM_ETH:
-        os_eth_host_poll_link_once((os_eth_dev *)ctx->target);
+        (void)os_host_lpwork_pump_once(ctx->target);
         break;
       case R4_FAM_CAN:
         os_can_backend_notify_event((os_can_dev *)ctx->target,
@@ -10504,7 +10508,7 @@ static int test_r4_set_listener_null_drain_vs_close_reset(void)
         fcfg.mode = OS_TIMER_MODE_PERIODIC;
         fcfg.initial_period_ns = 1000000u;
         mock.base.ops = &g_s1_timer_ops;
-        mock.base.info.caps = OS_TIMER_CAP_PERIODIC;
+        mock.base.info.caps = OS_TIMER_CAP_PERIODIC | OS_TIMER_CAP_WIDTH_32BIT;
         mock.base.info.default_mode = OS_TIMER_MODE_PERIODIC;
         mock.base.info.timer_clk_hz = 1000000u;
         mock.base.info.tick_hz = 1000000u;
@@ -10548,7 +10552,7 @@ static int test_r4_set_listener_null_drain_vs_close_reset(void)
         mock.base.ops = &g_s8_gpio_ops;
 
         desc = make_dev_desc("gpio_r4", OS_FAMILY_GPIO, &dev_store, &fcfg);
-        gdev = os_gpio_backend_register(&desc, &mock.base);
+        gdev = (os_gpio_register_device(&desc, &mock.base).code == OS_OK) ? mock.base.owner : NULL;
         TEST_CHECK(gdev != NULL);
         TEST_CHECK(os_gpio_open_device(&desc, &h).code == OS_OK);
 
@@ -10589,7 +10593,7 @@ static int test_r4_set_listener_null_drain_vs_close_reset(void)
         mock.base.ops = &g_s3_dac_ops;
 
         desc = make_dev_desc("dac_r4", OS_FAMILY_DAC, &dev_store, &fcfg);
-        ddev = os_dac_backend_register(&desc, &mock.base);
+        ddev = (os_dac_register_device(&desc, &mock.base).code == OS_OK) ? mock.base.owner : NULL;
         TEST_CHECK(ddev != NULL);
         TEST_CHECK(os_dac_open_device(&desc, &h).code == OS_OK);
 
@@ -10599,6 +10603,10 @@ static int test_r4_set_listener_null_drain_vs_close_reset(void)
         TEST_CHECK(os_dac_stream_set_listener(h, &lctx.l,
                                               OS_DAC_EV_HALF_COMPLETE).code ==
                    OS_OK);
+        TEST_CHECK(setup_shared_dma_topology() == 0);
+        TEST_CHECK(os_dac_stream_start_u16(
+                     h, 0u, (const uint16_t *)(uintptr_t)g_test_dma_arena,
+                     16u, OS_DAC_STREAM_CIRCULAR).code == OS_OK);
         TEST_CHECK(r4_run_listener_drain_case(R4_FAM_DAC, h.v, ddev,
                                               &lctx.bar, do_reset) == 0);
         os_dac_family_reset();
@@ -10632,7 +10640,7 @@ static int test_r4_set_listener_null_drain_vs_close_reset(void)
         pinfo.poll_interval_ms = 100u;
 
         desc = make_dev_desc("eth_r4", OS_FAMILY_ETH, &dev_store, &fcfg);
-        edev = os_eth_backend_register(&desc, &mock.base);
+        edev = (os_eth_register_device(&desc, &mock.base).code == OS_OK) ? mock.base.owner : NULL;
         TEST_CHECK(edev != NULL);
         TEST_CHECK(os_eth_attach_phy(edev, &phy, &pinfo).code == OS_OK);
         TEST_CHECK(os_netdev_bridge_host_ifup(&edev->bridge) == 0);
@@ -10663,13 +10671,14 @@ static int test_r4_set_listener_null_drain_vs_close_reset(void)
         memset(&mock, 0, sizeof(mock));
         spin_lock_init(&mock.lock);
         fcfg.nominal_bps = 500000u;
+        fcfg.rx_ring_buf = mock.rx_ring;
         fcfg.sw_rx_ring_frames = 8u;
         fcfg.max_payload_bytes = 8u;
         fcfg.initial_mode = OS_CAN_MODE_NORMAL;
         mock.base.ops = &g_s1_can_ops;
 
         desc = make_dev_desc("can_r4", OS_FAMILY_CAN, &dev_store, &fcfg);
-        mock.dev = os_can_backend_register(&desc, &mock.base);
+        mock.dev = (os_can_register_device(&desc, &mock.base).code == OS_OK) ? mock.base.owner : NULL;
         TEST_CHECK(mock.dev != NULL);
         TEST_CHECK(os_can_open_device(&desc, &h).code == OS_OK);
 
@@ -10705,10 +10714,12 @@ static int test_r4_set_listener_null_drain_vs_close_reset(void)
         fcfg.vref_uv = 3300000u;
         fcfg.actual_sample_hz = 10000u;
         fcfg.ring_frames = 64u;
+        fcfg.dma_master_id = 1u;
+        TEST_CHECK(setup_shared_dma_topology() == 0);
         mock.base.ops = &g_s5_adcs_ops;
 
         desc = make_dev_desc("adcs_r4", OS_FAMILY_ADC_STREAM, &dev_store, &fcfg);
-        adev = os_adc_stream_backend_register(&desc, &mock.base);
+        adev = (os_adc_stream_register_device(&desc, &mock.base).code == OS_OK) ? mock.base.owner : NULL;
         TEST_CHECK(adev != NULL);
         TEST_CHECK(os_adc_stream_open_device(&desc, &h).code == OS_OK);
 
@@ -10841,7 +10852,7 @@ static int test_r4_set_listener_null_drain_vs_close_reset(void)
     fcfg.mode = OS_TIMER_MODE_PERIODIC;
     fcfg.initial_period_ns = 1000000u;
     mock.base.ops = &g_s1_timer_ops;
-    mock.base.info.caps = OS_TIMER_CAP_PERIODIC;
+    mock.base.info.caps = OS_TIMER_CAP_PERIODIC | OS_TIMER_CAP_WIDTH_32BIT;
     mock.base.info.default_mode = OS_TIMER_MODE_PERIODIC;
     mock.base.info.timer_clk_hz = 1000000u;
     mock.base.info.tick_hz = 1000000u;
@@ -10937,7 +10948,7 @@ static os_result r4_eth_order_shutdown(os_eth_backend *hw)
   if (m->st->edev != NULL)
     {
       (void)os_netdev_bridge_host_get_stats(&m->st->edev->bridge, &bstats);
-      if (m->st->edev->bridge.registered || bstats.registered)
+      if (os_netdev_bridge_is_registered(&m->st->edev->bridge) || bstats.registered)
         {
           atomic_store(&m->st->hw_saw_bridge_reg, true);
         }
@@ -10955,7 +10966,7 @@ static os_result r4_phy_order_shutdown(os_phy_backend *phy)
   if (m->st->edev != NULL)
     {
       (void)os_netdev_bridge_host_get_stats(&m->st->edev->bridge, &bstats);
-      if (m->st->edev->bridge.registered || bstats.registered)
+      if (os_netdev_bridge_is_registered(&m->st->edev->bridge) || bstats.registered)
         {
           atomic_store(&m->st->phy_saw_bridge_reg, true);
         }
@@ -11058,10 +11069,10 @@ static int test_r4_eth_reset_unregister_order_and_attach_phy(void)
     pmock.st = &ost;
 
     desc = make_dev_desc("eth_r4_ord", OS_FAMILY_ETH, &dev_store, &fcfg);
-    ost.edev = os_eth_backend_register(&desc, &emock.base);
+    ost.edev = (os_eth_register_device(&desc, &emock.base).code == OS_OK) ? emock.base.owner : NULL;
     TEST_CHECK(ost.edev != NULL);
     TEST_CHECK(os_eth_attach_phy(ost.edev, &pmock.base, &pinfo).code == OS_OK);
-    TEST_CHECK(ost.edev->bridge.registered);
+    TEST_CHECK(os_netdev_bridge_is_registered(&ost.edev->bridge));
     TEST_CHECK(os_netdev_bridge_host_ifup(&ost.edev->bridge) == 0);
 
     os_eth_family_reset();
@@ -11072,7 +11083,7 @@ static int test_r4_eth_reset_unregister_order_and_attach_phy(void)
     TEST_CHECK(!atomic_load(&ost.hw_saw_bridge_reg));
     memset(&bstats, 0, sizeof(bstats));
     (void)os_netdev_bridge_host_get_stats(&dev_store.bridge, &bstats);
-    TEST_CHECK(!dev_store.bridge.registered && !bstats.registered);
+    TEST_CHECK(!os_netdev_bridge_is_registered(&dev_store.bridge) && !bstats.registered);
   }
 
   /* (B) Bug6: Concurrent os_eth_attach_phy() vs os_eth_family_reset() ->
@@ -11094,7 +11105,7 @@ static int test_r4_eth_reset_unregister_order_and_attach_phy(void)
       pmock.st = &ost;
 
       desc = make_dev_desc("eth_r4_att", OS_FAMILY_ETH, &dev_store, &fcfg);
-      ost.edev = os_eth_backend_register(&desc, &emock.base);
+      ost.edev = (os_eth_register_device(&desc, &emock.base).code == OS_OK) ? emock.base.owner : NULL;
       TEST_CHECK(ost.edev != NULL);
 
       memset(&actx, 0, sizeof(actx));
@@ -11119,7 +11130,7 @@ static int test_r4_eth_reset_unregister_order_and_attach_phy(void)
       TEST_CHECK(!atomic_load(&ost.hw_saw_bridge_reg));
       TEST_CHECK(!dev_store.phy_attached);
       TEST_CHECK(dev_store.phy == NULL);
-      TEST_CHECK(!dev_store.bridge.registered);
+      TEST_CHECK(!os_netdev_bridge_is_registered(&dev_store.bridge));
       memset(&bstats, 0, sizeof(bstats));
       (void)os_netdev_bridge_host_get_stats(&dev_store.bridge, &bstats);
       TEST_CHECK(!bstats.registered);
@@ -11244,7 +11255,7 @@ static int test_r4_pwm_force_reset_and_display_abort_toctou(void)
         atomic_store(&mock.release_start, false);
 
         desc = make_dev_desc("pwm_r4_b5", OS_FAMILY_PWM, &dev_store, &fcfg);
-        TEST_CHECK(os_pwm_backend_register(&desc, &mock.base) != NULL);
+        TEST_CHECK(os_pwm_register_device(&desc, &mock.base).code == OS_OK);
         TEST_CHECK(os_pwm_open_device(&desc, &h).code == OS_OK);
 
         TEST_CHECK(test_thread_start(&t_hold, s5_pwm_op_worker, &h));
@@ -11407,7 +11418,7 @@ static test_thread_ret_t TEST_THREAD_CALL r5_gpio_isr_worker(void *arg)
   while (!atomic_load(ctx->go))
     {
     }
-  os_gpio_backend_irq_event((os_gpio_dev *)ctx->target, true);
+  os_gpio_backend_irq_event((os_gpio_dev *)ctx->target, OS_GPIO_PHYS_EDGE_NONE, true);
   return TEST_THREAD_RET_ZERO;
 }
 
@@ -11661,7 +11672,7 @@ static int test_r5_backend_isr_post_vs_family_reset(void)
       mock.base.ops = &g_s8_gpio_ops;
 
       desc = make_dev_desc("gpio_r5", OS_FAMILY_GPIO, &dev_store, &fcfg);
-      gdev = os_gpio_backend_register(&desc, &mock.base);
+      gdev = (os_gpio_register_device(&desc, &mock.base).code == OS_OK) ? mock.base.owner : NULL;
       TEST_CHECK(gdev != NULL);
       TEST_CHECK(os_gpio_open_device(&desc, &h).code == OS_OK);
 
@@ -11712,10 +11723,12 @@ static int test_r5_backend_isr_post_vs_family_reset(void)
       fcfg.vref_uv = 3300000u;
       fcfg.actual_sample_hz = 10000u;
       fcfg.ring_frames = 64u;
+      fcfg.dma_master_id = 1u;
       mock.base.ops = &g_s5_adcs_ops;
 
+      TEST_CHECK(setup_shared_dma_topology() == 0);
       desc = make_dev_desc("adcs_r5", OS_FAMILY_ADC_STREAM, &dev_store, &fcfg);
-      adev = os_adc_stream_backend_register(&desc, &mock.base);
+      adev = (os_adc_stream_register_device(&desc, &mock.base).code == OS_OK) ? mock.base.owner : NULL;
       TEST_CHECK(adev != NULL);
       TEST_CHECK(os_adc_stream_open_device(&desc, &h).code == OS_OK);
 
@@ -11759,6 +11772,7 @@ static int test_r5_backend_isr_post_vs_family_reset(void)
       memset(&mock, 0, sizeof(mock));
       spin_lock_init(&mock.lock);
       fcfg.nominal_bps = 500000u;
+      fcfg.rx_ring_buf = mock.rx_ring;
       fcfg.sw_rx_ring_frames = 8u;
       fcfg.max_payload_bytes = 8u;
       fcfg.initial_mode = OS_CAN_MODE_NORMAL;
@@ -11766,7 +11780,7 @@ static int test_r5_backend_isr_post_vs_family_reset(void)
       atomic_store(&mock.tx_full, true);
 
       desc = make_dev_desc("can_r5", OS_FAMILY_CAN, &dev_store, &fcfg);
-      mock.dev = os_can_backend_register(&desc, &mock.base);
+      mock.dev = (os_can_register_device(&desc, &mock.base).code == OS_OK) ? mock.base.owner : NULL;
       TEST_CHECK(mock.dev != NULL);
       TEST_CHECK(os_can_open_device(&desc, &h).code == OS_OK);
 
@@ -12046,7 +12060,7 @@ static int test_r5_set_listener_null_reopen_no_spurious_busy(void)
         fcfg.mode = OS_TIMER_MODE_PERIODIC;
         fcfg.initial_period_ns = 1000000u;
         mock.base.ops = &g_s1_timer_ops;
-        mock.base.info.caps = OS_TIMER_CAP_PERIODIC;
+        mock.base.info.caps = OS_TIMER_CAP_PERIODIC | OS_TIMER_CAP_WIDTH_32BIT;
         mock.base.info.default_mode = OS_TIMER_MODE_PERIODIC;
         mock.base.info.timer_clk_hz = 1000000u;
         mock.base.info.tick_hz = 1000000u;
@@ -12090,7 +12104,7 @@ static int test_r5_set_listener_null_reopen_no_spurious_busy(void)
         mock.base.ops = &g_s8_gpio_ops;
 
         desc = make_dev_desc("gpio_r5_re", OS_FAMILY_GPIO, &dev_store, &fcfg);
-        gdev = os_gpio_backend_register(&desc, &mock.base);
+        gdev = (os_gpio_register_device(&desc, &mock.base).code == OS_OK) ? mock.base.owner : NULL;
         TEST_CHECK(gdev != NULL);
         TEST_CHECK(os_gpio_open_device(&desc, &h).code == OS_OK);
 
@@ -12131,7 +12145,7 @@ static int test_r5_set_listener_null_reopen_no_spurious_busy(void)
         mock.base.ops = &g_s3_dac_ops;
 
         desc = make_dev_desc("dac_r5", OS_FAMILY_DAC, &dev_store, &fcfg);
-        ddev = os_dac_backend_register(&desc, &mock.base);
+        ddev = (os_dac_register_device(&desc, &mock.base).code == OS_OK) ? mock.base.owner : NULL;
         TEST_CHECK(ddev != NULL);
         TEST_CHECK(os_dac_open_device(&desc, &h).code == OS_OK);
 
@@ -12141,6 +12155,10 @@ static int test_r5_set_listener_null_reopen_no_spurious_busy(void)
         TEST_CHECK(os_dac_stream_set_listener(h, &lctx.l,
                                               OS_DAC_EV_HALF_COMPLETE).code ==
                    OS_OK);
+        TEST_CHECK(setup_shared_dma_topology() == 0);
+        TEST_CHECK(os_dac_stream_start_u16(
+                     h, 0u, (const uint16_t *)(uintptr_t)g_test_dma_arena,
+                     16u, OS_DAC_STREAM_CIRCULAR).code == OS_OK);
         TEST_CHECK(r5_run_reopen_after_null_drain(R4_FAM_DAC, &desc, h.v,
                                                   ddev, &lctx.bar) == 0);
         os_dac_family_reset();
@@ -12174,7 +12192,7 @@ static int test_r5_set_listener_null_reopen_no_spurious_busy(void)
         pinfo.poll_interval_ms = 100u;
 
         desc = make_dev_desc("eth_r5", OS_FAMILY_ETH, &dev_store, &fcfg);
-        edev = os_eth_backend_register(&desc, &mock.base);
+        edev = (os_eth_register_device(&desc, &mock.base).code == OS_OK) ? mock.base.owner : NULL;
         TEST_CHECK(edev != NULL);
         TEST_CHECK(os_eth_attach_phy(edev, &phy, &pinfo).code == OS_OK);
         TEST_CHECK(os_netdev_bridge_host_ifup(&edev->bridge) == 0);
@@ -12205,13 +12223,14 @@ static int test_r5_set_listener_null_reopen_no_spurious_busy(void)
         memset(&mock, 0, sizeof(mock));
         spin_lock_init(&mock.lock);
         fcfg.nominal_bps = 500000u;
+        fcfg.rx_ring_buf = mock.rx_ring;
         fcfg.sw_rx_ring_frames = 8u;
         fcfg.max_payload_bytes = 8u;
         fcfg.initial_mode = OS_CAN_MODE_NORMAL;
         mock.base.ops = &g_s1_can_ops;
 
         desc = make_dev_desc("can_r5_re", OS_FAMILY_CAN, &dev_store, &fcfg);
-        mock.dev = os_can_backend_register(&desc, &mock.base);
+        mock.dev = (os_can_register_device(&desc, &mock.base).code == OS_OK) ? mock.base.owner : NULL;
         TEST_CHECK(mock.dev != NULL);
         TEST_CHECK(os_can_open_device(&desc, &h).code == OS_OK);
 
@@ -12247,11 +12266,13 @@ static int test_r5_set_listener_null_reopen_no_spurious_busy(void)
         fcfg.vref_uv = 3300000u;
         fcfg.actual_sample_hz = 10000u;
         fcfg.ring_frames = 64u;
+        fcfg.dma_master_id = 1u;
+        TEST_CHECK(setup_shared_dma_topology() == 0);
         mock.base.ops = &g_s5_adcs_ops;
 
         desc = make_dev_desc("adcs_r5_re", OS_FAMILY_ADC_STREAM, &dev_store,
                              &fcfg);
-        adev = os_adc_stream_backend_register(&desc, &mock.base);
+        adev = (os_adc_stream_register_device(&desc, &mock.base).code == OS_OK) ? mock.base.owner : NULL;
         TEST_CHECK(adev != NULL);
         TEST_CHECK(os_adc_stream_open_device(&desc, &h).code == OS_OK);
 

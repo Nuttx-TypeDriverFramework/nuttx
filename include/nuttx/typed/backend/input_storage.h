@@ -52,12 +52,9 @@ struct os_input_dev
   bool                     faulted;
   uint8_t                  reserved[2];
 
-  /* Atomic publication fence (everything prior is cleared by one memset). */
-  bool                     initialized;
-
   /* Opaque kernel sync primitives:
-   * os_typed_reg_node + os_typed_session + os_typed_listener_slot +
-   * os_typed_pi_lock ctrl_lock + os_typed_wait_queue rx_waiters + lock_inited
+   * os_typed_dev_sync + os_typed_listener_slot +
+   * os_typed_pi_lock ctrl_lock + os_typed_wait_queue rx_waiters
    * (256 B on 32-bit, 320 B on 64-bit — ample margin for LP64 NuttX PI sem_t)
    */
   _Alignas(uint64_t) uint64_t sync_storage[OS_INPUT_SYNC_STORAGE_WORDS];

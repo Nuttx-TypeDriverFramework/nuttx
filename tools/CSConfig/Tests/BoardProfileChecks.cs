@@ -245,7 +245,7 @@ foreach (string neutralDir in new[]
         ("ARCH_SIZET_LONG", "n"),
         ("ARMV7M_ITCM", "n"),
         ("ARMV7M_DTCM", "n"),
-        ("ARCH_RAMFUNCS", "n"),
+        ("ARCH_RAMFUNCS", "y"),
         ("ARCH_RAMVECTORS", "n"),
         ("BOARD_MEMORY_RANGE", ""),
     })

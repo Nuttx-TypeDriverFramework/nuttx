@@ -1,5 +1,4 @@
 using System.CommandLine;
-using System.Security.Cryptography;
 using System.Text;
 using CSConfig.Codegen;
 using CSConfig.Config;
@@ -55,7 +54,7 @@ internal static class Program
             rootCommand.Add(cmd);
         }
 
-        // 3. export-devicetree
+        // 2. export-devicetree
         {
             var workspaceOpt = new Option<string>("--workspace", "-w") { Description = "Initialized CSConfig workspace directory.", Required = true };
             var dtbOutOpt = new Option<string?>("--dtb-out") { Description = "Optional output directory for standalone <board>.dtb and <board>-dtb.hex bundles." };
@@ -87,14 +86,14 @@ internal static class Program
                 }
                 catch
                 {
-                    host.FirmwareGenerator.Invalidate(session);
+                    InvalidatePublishedOutputs(host, session, invalidateHardware: true, invalidateHeaders: false, dtbOut: dtbOut);
                     throw;
                 }
             }));
             rootCommand.Add(cmd);
         }
 
-        // 4. export-header
+        // 3. export-header
         {
             var workspaceOpt = new Option<string>("--workspace", "-w") { Description = "Initialized CSConfig workspace directory.", Required = true };
             var userConfigOpt = new Option<string?>("--user-config") { Description = "Explicit .csconfig user selections file (requires registered project)." };
@@ -108,27 +107,23 @@ internal static class Program
                 var host = RequireHost(parseResult);
                 string buildDirectory = parseResult.GetValue(workspaceOpt)!;
                 string? explicitUser = parseResult.GetValue(userConfigOpt);
-                var session = host.Workspace.Open(buildDirectory);
-                if (explicitUser != null)
-                    session.RequireRegisteredProject();
                 using var publication = host.Workspace.LockPublication(buildDirectory);
+                var session = host.Workspace.Open(buildDirectory);
                 bool registeredHardware = session.Project != null && session.HasHardware;
                 try
                 {
+                    if (explicitUser != null)
+                        session.RequireRegisteredProject();
                     var config = session.LoadModel(out var warnings, explicitUser);
                     if (registeredHardware && warnings.Count != 0)
                         throw new InvalidDataException(string.Join(Environment.NewLine, warnings));
                     foreach (var warning in warnings)
                         Console.Error.WriteLine("Warning: " + warning);
-                    host.ConfigExporter.Export(config, new ConfigExportOptions(session.HeaderFile, session.ResolvedConfigFile));
-                    if (session.SnapshotFile != null)
-                        config.SaveDiagnosticSnapshot(session.SnapshotFile);
+                    WorkspacePublication.PublishHeaderOutputs(host, session, config);
                 }
-                catch when (registeredHardware)
+                catch
                 {
-                    TryDeleteFile(session.HeaderFile);
-                    if (session.ResolvedConfigFile != null)
-                        TryDeleteFile(session.ResolvedConfigFile);
+                    InvalidatePublishedOutputs(host, session, invalidateHardware: false, invalidateHeaders: true);
                     throw;
                 }
                 Console.WriteLine(session.HeaderFile);
@@ -136,7 +131,7 @@ internal static class Program
             rootCommand.Add(cmd);
         }
 
-        // 5. sync-build
+        // 4. sync-build
         {
             var workspaceOpt = new Option<string>("--workspace", "-w") { Description = "Initialized CSConfig workspace directory.", Required = true };
             var stampOpt = new Option<string>("--stamp") { Description = "Stamp file updated via Write-If-Changed when synced firmware inputs change.", Required = true };
@@ -157,34 +152,46 @@ internal static class Program
 
                 using var publication = host.Workspace.LockPublication(syncDir);
                 var session = host.Workspace.Open(syncDir);
-                if (requireUserFile && !File.Exists(session.UserConfigFile))
-                    throw new InvalidOperationException($"Save the selected CSConfig configuration in {session.UserConfigFile}");
-                bool registeredHardware = session.Project != null && session.HasHardware;
-                var model = session.LoadModel(out var warnings);
-                if (registeredHardware && warnings.Count != 0)
-                    throw new InvalidDataException(string.Join(Environment.NewLine, warnings));
-                foreach (var warning in warnings)
-                    Console.Error.WriteLine("Warning: " + warning);
-
-                if (session.HasHardware)
+                try
                 {
-                    var hardware = host.Hardware.LoadFromWorkspace(session)
-                        ?? throw new InvalidOperationException("Firmware artifact sync requires a workspace with a C# hardware description.");
+                    if (requireUserFile && !File.Exists(session.UserConfigFile))
+                        throw new InvalidOperationException($"Save the selected CSConfig configuration in {session.UserConfigFile}");
+                    bool registeredHardware = session.Project != null && session.HasHardware;
+                    var model = session.LoadModel(out var warnings);
+                    if (registeredHardware && warnings.Count != 0)
+                        throw new InvalidDataException(string.Join(Environment.NewLine, warnings));
+                    foreach (var warning in warnings)
+                        Console.Error.WriteLine("Warning: " + warning);
 
-                    host.FirmwareGenerator.Generate(new FirmwareGenerationRequest(
-                        session, model, hardware, dtbOut));
+                    if (session.HasHardware)
+                    {
+                        var hardware = host.Hardware.LoadFromWorkspace(session)
+                            ?? throw new InvalidOperationException("Firmware artifact sync requires a workspace with a C# hardware description.");
+
+                        host.FirmwareGenerator.Generate(new FirmwareGenerationRequest(
+                            session, model, hardware, dtbOut));
+                    }
+                    WorkspacePublication.PublishHeaderOutputs(host, session, model);
+
+                    string digest = host.FirmwareGenerator.ComputeInputsDigest(session);
+                    ArtifactStaging.WriteIfChanged(stampFile, digest + "\n");
                 }
-                host.ConfigExporter.Export(model, new ConfigExportOptions(session.HeaderFile, session.ResolvedConfigFile));
-                if (session.SnapshotFile != null)
-                    model.SaveDiagnosticSnapshot(session.SnapshotFile);
-
-                string digest = host.FirmwareGenerator.ComputeInputsDigest(session);
-                ArtifactStaging.WriteIfChanged(stampFile, digest + "\n");
+                catch
+                {
+                    InvalidatePublishedOutputs(
+                        host,
+                        session,
+                        invalidateHardware: session.HasHardware,
+                        invalidateHeaders: true,
+                        stampFile: stampFile,
+                        dtbOut: dtbOut);
+                    throw;
+                }
             }));
             rootCommand.Add(cmd);
         }
 
-        // 6. decode-dtb
+        // 5. decode-dtb
         {
             var dtbArg = new Argument<string>("dtb-file") { Description = "Path to the standard FDT binary .dtb file." };
             var outputOpt = new Option<string?>("--output", "-o") { Description = "Optional output JSON file path (writes to stdout if omitted)." };
@@ -220,7 +227,7 @@ internal static class Program
             rootCommand.Add(cmd);
         }
 
-        // 7. save-user
+        // 6. save-user
         {
             var workspaceOpt = new Option<string>("--workspace", "-w") { Description = "Initialized registered CSConfig workspace directory.", Required = true };
             var outputOpt = new Option<string>("--output", "-o") { Description = "Destination .csconfig file path.", Required = true };
@@ -234,7 +241,9 @@ internal static class Program
             cmd.SetAction(RunSafely(parseResult =>
             {
                 var host = RequireHost(parseResult);
-                var session = host.Workspace.Open(parseResult.GetValue(workspaceOpt)!);
+                string wsDir = parseResult.GetValue(workspaceOpt)!;
+                using var publication = host.Workspace.LockPublication(wsDir);
+                var session = host.Workspace.Open(wsDir);
                 session.RequireRegisteredProject();
                 string newFile = parseResult.GetValue(outputOpt)!;
                 string? loadFile = parseResult.GetValue(userConfigOpt);
@@ -256,7 +265,7 @@ internal static class Program
             rootCommand.Add(cmd);
         }
 
-        // 8. open-user
+        // 7. open-user
         {
             var userConfigOpt = new Option<string>("--user-config") { Description = "Saved .csconfig file with registered project identity.", Required = true };
             var headerOpt = new Option<string>("--export-header") { Description = "Destination C header file path.", Required = true };
@@ -295,7 +304,7 @@ internal static class Program
             rootCommand.Add(cmd);
         }
 
-        // 9. export-standalone
+        // 8. export-standalone
         {
             var outputOpt = new Option<string>("--output", "-o") { Description = "Destination C header file path.", Required = true };
             var sourceOpt = new Option<string>("--source")
@@ -341,7 +350,7 @@ internal static class Program
                         throw new ArgumentException("The authoring-example source does not accept a --baseline file.");
                     if (!string.IsNullOrWhiteSpace(parseResult.GetValue(hostOpt)))
                         _ = RequireHost(parseResult);
-                    model = LoadAuthoringExample();
+                    model = AuthoringExampleLoader.Load();
                 }
                 else
                 {
@@ -379,7 +388,7 @@ internal static class Program
             rootCommand.Add(cmd);
         }
 
-        // 10. save-baseline
+        // 9. save-baseline
         {
             var workspaceOpt = new Option<string>("--workspace", "-w") { Description = "Initialized CSConfig workspace directory.", Required = true };
             var outputOpt = new Option<string?>("--output", "-o") { Description = "Destination baseline .csconfig file path (defaults to the workspace board baseline)." };
@@ -393,7 +402,9 @@ internal static class Program
             cmd.SetAction(RunSafely(parseResult =>
             {
                 var host = RequireHost(parseResult);
-                var session = host.Workspace.Open(parseResult.GetValue(workspaceOpt)!);
+                string wsDir = parseResult.GetValue(workspaceOpt)!;
+                using var publication = host.Workspace.LockPublication(wsDir);
+                var session = host.Workspace.Open(wsDir);
                 string target = parseResult.GetValue(outputOpt)
                     ?? session.BaselineFile
                     ?? throw new ArgumentException("Specify --output for a workspace without a default baseline path.");
@@ -419,29 +430,22 @@ internal static class Program
         return rootCommand.Parse(args).Invoke();
     }
 
-    private static ConvertedConfig LoadAuthoringExample()
+    private static void InvalidatePublishedOutputs(
+        IHostAdapter host,
+        IWorkspaceSession session,
+        bool invalidateHardware,
+        bool invalidateHeaders,
+        string? stampFile = null,
+        string? dtbOut = null)
     {
-        using var stream = typeof(Program).Assembly.GetManifestResourceStream("CSConfig.AuthoringExample.cs")
-            ?? throw new InvalidOperationException("Embedded authoring example resource is missing.");
-        using var reader = new StreamReader(stream, Encoding.UTF8);
-        string sourceText = reader.ReadToEnd();
-        string hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(sourceText)))[..12];
-        string exampleDir = Path.Combine(CSConfigCache.Root, "examples", "sum-" + hash);
-        string examplePath = Path.Combine(exampleDir, "CSConfig.cs");
-        ArtifactStaging.PublishDirectory(exampleDir, staging =>
-            File.WriteAllText(Path.Combine(staging, "CSConfig.cs"), sourceText, new UTF8Encoding(false)));
-        var module = SidecarCompiler.CompileSingleFile(examplePath, "examples/Sum/CSConfig.cs");
-        return ConvertedConfig.Load(new SidecarLoadOptions
-        {
-            EntrySource = module.Source,
-            PrecompiledModules = [module]
-        });
-    }
-
-    private static void TryDeleteFile(string path)
-    {
-        if (File.Exists(path))
-            File.Delete(path);
+        if (invalidateHardware)
+            WorkspacePublication.TryInvalidate(() => host.FirmwareGenerator.Invalidate(session));
+        if (invalidateHeaders)
+            WorkspacePublication.InvalidateHeaderOutputs(session);
+        if (!string.IsNullOrWhiteSpace(stampFile))
+            WorkspacePublication.TryDeleteFile(stampFile);
+        if (!string.IsNullOrWhiteSpace(dtbOut))
+            WorkspacePublication.TryInvalidate(() => ArtifactStaging.InvalidateDirectory(dtbOut));
     }
 
     private static Func<ParseResult, int> RunSafely(Action<ParseResult> action) => parseResult =>

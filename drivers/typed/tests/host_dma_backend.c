@@ -1,11 +1,12 @@
 /* =========================================================================
- * Host ASan DMA Heap Coalescing Backend & Per-Thread Topology Snapshot Cache
+ * Host ASan DMA Heap Coalescing Backend
  * Mounted alongside platform/dma_{topology,heap,map}.c in Host CMake tests so
  * production firmware files stay free of Host test scaffolding.
  * =========================================================================
  */
 
 #include <drivers/typed/platform/dma_internal.h>
+#include <drivers/typed/tests/host_dma_hooks.h>
 
 #include <string.h>
 
@@ -26,6 +27,28 @@ typedef struct host_dma_block
 
 _Static_assert(sizeof(host_dma_block) == 32u,
                "host_dma_block must occupy exactly one 32B cache line");
+
+typedef struct host_dma_heap_backend
+{
+  host_dma_block *head;
+  uintptr_t arena_start;
+  uintptr_t arena_end;
+  spinlock_t lock;
+} host_dma_heap_backend;
+
+_Static_assert(sizeof(host_dma_heap_backend) <= sizeof(dma_heap_backend) &&
+               _Alignof(host_dma_heap_backend) <= _Alignof(dma_heap_backend),
+               "dma_heap_backend opaque storage too small for host backend");
+
+static inline host_dma_heap_backend *host_dma_backend(dma_heap_backend *backend)
+{
+  return (host_dma_heap_backend *)(uintptr_t)backend->opaque;
+}
+
+bool os_dma_priv_backend_needs_init(bool use_krn_heap, uintptr_t cpu_base)
+{
+  return !use_krn_heap || cpu_base != 0u;
+}
 
 #define HOST_DMA_ALIGN (sizeof(host_dma_block))
 #define HOST_DMA_MASK  ((uintptr_t)(HOST_DMA_ALIGN - 1u))
@@ -110,6 +133,7 @@ bool os_dma_priv_backend_can_init(uintptr_t cpu_base, size_t size)
 bool os_dma_priv_backend_init(const char *stable_name, uintptr_t cpu_base,
                               size_t size, dma_heap_backend *out)
 {
+  host_dma_heap_backend *hb = host_dma_backend(out);
   uintptr_t start = 0u;
   size_t usable = 0u;
 
@@ -120,13 +144,13 @@ bool os_dma_priv_backend_init(const char *stable_name, uintptr_t cpu_base,
       return false;
     }
 
-  spin_lock_init(&out->lock);
-  out->arena_start = start;
-  out->arena_end = start + usable;
-  out->head = (host_dma_block *)start;
-  memset(out->head, 0, sizeof(*out->head));
-  out->head->magic = HOST_DMA_HDR_MAGIC_FREE;
-  out->head->block_size = usable;
+  spin_lock_init(&hb->lock);
+  hb->arena_start = start;
+  hb->arena_end = start + usable;
+  hb->head = (host_dma_block *)start;
+  memset(hb->head, 0, sizeof(*hb->head));
+  hb->head->magic = HOST_DMA_HDR_MAGIC_FREE;
+  hb->head->block_size = usable;
   return true;
 }
 
@@ -142,20 +166,26 @@ uint8_t *os_dma_priv_backend_alloc(dma_heap_backend *backend,
                                    bool use_krn_heap,
                                    size_t eff_align, size_t aligned_bytes)
 {
+  host_dma_heap_backend *hb;
   irqstate_t flags;
   uintptr_t mask;
   uint8_t *result = NULL;
   host_dma_block *b;
 
   (void)use_krn_heap;
-  if (backend == NULL || backend->arena_end == 0u || eff_align == 0u)
+  if (backend == NULL || eff_align == 0u)
+    {
+      return NULL;
+    }
+  hb = host_dma_backend(backend);
+  if (hb->arena_end == 0u)
     {
       return NULL;
     }
 
   mask = (uintptr_t)eff_align - 1u;
-  flags = spin_lock_irqsave(&backend->lock);
-  for (b = backend->head; b != NULL; b = b->next)
+  flags = spin_lock_irqsave(&hb->lock);
+  for (b = hb->head; b != NULL; b = b->next)
     {
       uintptr_t blk_addr = (uintptr_t)b;
       uintptr_t blk_end;
@@ -219,7 +249,7 @@ uint8_t *os_dma_priv_backend_alloc(dma_heap_backend *backend,
       result = (uint8_t *)p;
       break;
     }
-  spin_unlock_irqrestore(&backend->lock, flags);
+  spin_unlock_irqrestore(&hb->lock, flags);
 
   if (result != NULL)
     {
@@ -236,18 +266,24 @@ uint8_t *os_dma_priv_backend_alloc(dma_heap_backend *backend,
 os_result os_dma_priv_backend_free(dma_heap_backend *backend,
                                    bool use_krn_heap, uint8_t *cpu_addr)
 {
+  host_dma_heap_backend *hb;
   irqstate_t flags;
   os_result res = dma_res(OS_INVALID_ARGUMENT);
   host_dma_block *b;
 
   (void)use_krn_heap;
-  if (backend == NULL || backend->arena_end == 0u)
+  if (backend == NULL)
+    {
+      return res;
+    }
+  hb = host_dma_backend(backend);
+  if (hb->arena_end == 0u)
     {
       return res;
     }
 
-  flags = spin_lock_irqsave(&backend->lock);
-  for (b = backend->head; b != NULL; b = b->next)
+  flags = spin_lock_irqsave(&hb->lock);
+  for (b = hb->head; b != NULL; b = b->next)
     {
       if ((uintptr_t)b + HOST_DMA_ALIGN == (uintptr_t)cpu_addr)
         {
@@ -264,7 +300,7 @@ os_result os_dma_priv_backend_free(dma_heap_backend *backend,
           break;
         }
     }
-  spin_unlock_irqrestore(&backend->lock, flags);
+  spin_unlock_irqrestore(&hb->lock, flags);
   return res;
 }
 
@@ -272,6 +308,7 @@ void os_dma_priv_backend_stats(dma_heap_backend *backend, bool use_krn_heap,
                                size_t *out_arena, size_t *out_free,
                                size_t *out_largest)
 {
+  host_dma_heap_backend *hb;
   irqstate_t flags;
   size_t free_sum = 0u;
   size_t largest = 0u;
@@ -282,23 +319,27 @@ void os_dma_priv_backend_stats(dma_heap_backend *backend, bool use_krn_heap,
     {
       *out_arena = 0u;
     }
-  if (backend != NULL && backend->arena_end != 0u)
+  if (backend != NULL)
     {
-      flags = spin_lock_irqsave(&backend->lock);
-      for (b = backend->head; b != NULL; b = b->next)
+      hb = host_dma_backend(backend);
+      if (hb->arena_end != 0u)
         {
-          if (b->magic == HOST_DMA_HDR_MAGIC_FREE &&
-              b->block_size > HOST_DMA_ALIGN)
+          flags = spin_lock_irqsave(&hb->lock);
+          for (b = hb->head; b != NULL; b = b->next)
             {
-              size_t avail = b->block_size - HOST_DMA_ALIGN;
-              free_sum += avail;
-              if (avail > largest)
+              if (b->magic == HOST_DMA_HDR_MAGIC_FREE &&
+                  b->block_size > HOST_DMA_ALIGN)
                 {
-                  largest = avail;
+                  size_t avail = b->block_size - HOST_DMA_ALIGN;
+                  free_sum += avail;
+                  if (avail > largest)
+                    {
+                      largest = avail;
+                    }
                 }
             }
+          spin_unlock_irqrestore(&hb->lock, flags);
         }
-      spin_unlock_irqrestore(&backend->lock, flags);
     }
   if (out_free != NULL)
     {
@@ -321,119 +362,4 @@ bool os_dma_priv_backend_krn_matches(uintptr_t cpu_base, size_t size,
                                      uintptr_t addr)
 {
   return size > 0u && addr >= cpu_base && (addr - cpu_base) < size;
-}
-
-/* =========================================================================
- * Host Per-Thread Topology Snapshot Cache
- * =========================================================================
- */
-
-typedef struct dma_tls_snap_node
-{
-  struct dma_tls_snap_node *next;
-  dma_topo_view *view;
-} dma_tls_snap_node;
-
-/* Intentional LeakSanitizer (LSan) reachability anchor: keeps each thread's
- * reusable _Thread_local topology snapshot reachable across worker-thread exit
- * (O(threads) bounded memory, avoids Win32 TLS destructor boilerplate).
- */
-static dma_tls_snap_node *g_os_dma_tls_nodes;
-static uint64_t g_os_dma_topo_seq = 1u;
-static _Thread_local dma_topo_view *t_os_dma_topo_snap;
-static _Thread_local dma_tls_snap_node *t_os_dma_topo_node;
-
-void os_dma_priv_topo_bump_seq_locked(void)
-{
-  if (++g_os_dma_topo_seq == 0u)
-    {
-      g_os_dma_topo_seq = 1u;
-    }
-}
-
-bool os_dma_priv_host_try_get_tls_topology(
-    dma_topo_view *const *live_view_pp,
-    const os_memory_topology **out_topo)
-{
-  while (!up_interrupt_context())
-    {
-      irqstate_t flags;
-      const dma_topo_view *src;
-      size_t need;
-      dma_topo_view *new_snap;
-
-      flags = spin_lock_irqsave(&g_os_dma_lock);
-      src = *live_view_pp;
-      if (!g_os_dma_has_topology || src == NULL)
-        {
-          spin_unlock_irqrestore(&g_os_dma_lock, flags);
-          *out_topo = NULL;
-          return true;
-        }
-      if (t_os_dma_topo_snap != NULL &&
-          t_os_dma_topo_snap->seq == g_os_dma_topo_seq)
-        {
-          spin_unlock_irqrestore(&g_os_dma_lock, flags);
-          *out_topo = &t_os_dma_topo_snap->topo;
-          return true;
-        }
-
-      need = src->data_bytes;
-      if (t_os_dma_topo_snap != NULL && t_os_dma_topo_snap->cap_bytes >= need)
-        {
-          size_t wb = (size_t)src->topo.window_count * sizeof(os_memory_window);
-          const char *sn = (const char *)((const uint8_t *)src->windows + wb);
-          char *dn = (char *)((uint8_t *)t_os_dma_topo_snap->windows + wb);
-          uint32_t i;
-
-          memcpy(t_os_dma_topo_snap->windows, src->windows, need);
-          for (i = 0u; i < src->topo.window_count; i++)
-            {
-              t_os_dma_topo_snap->windows[i].name =
-                dn + (src->windows[i].name - sn);
-            }
-          t_os_dma_topo_snap->data_bytes = need;
-          t_os_dma_topo_snap->seq = g_os_dma_topo_seq;
-          t_os_dma_topo_snap->topo = src->topo;
-          t_os_dma_topo_snap->topo.windows = t_os_dma_topo_snap->windows;
-          spin_unlock_irqrestore(&g_os_dma_lock, flags);
-          *out_topo = &t_os_dma_topo_snap->topo;
-          return true;
-        }
-      spin_unlock_irqrestore(&g_os_dma_lock, flags);
-
-      if (need > SIZE_MAX - sizeof(dma_topo_view))
-        {
-          break;
-        }
-      new_snap = (dma_topo_view *)os_typed_zalloc(sizeof(dma_topo_view) + need);
-      if (new_snap == NULL)
-        {
-          break;
-        }
-      new_snap->cap_bytes = need;
-      if (t_os_dma_topo_node == NULL)
-        {
-          t_os_dma_topo_node =
-            (dma_tls_snap_node *)os_typed_zalloc(sizeof(*t_os_dma_topo_node));
-          if (t_os_dma_topo_node != NULL)
-            {
-              flags = spin_lock_irqsave(&g_os_dma_lock);
-              t_os_dma_topo_node->next = g_os_dma_tls_nodes;
-              t_os_dma_topo_node->view = new_snap;
-              g_os_dma_tls_nodes = t_os_dma_topo_node;
-              spin_unlock_irqrestore(&g_os_dma_lock, flags);
-            }
-        }
-      else
-        {
-          flags = spin_lock_irqsave(&g_os_dma_lock);
-          t_os_dma_topo_node->view = new_snap;
-          spin_unlock_irqrestore(&g_os_dma_lock, flags);
-        }
-      os_typed_free(t_os_dma_topo_snap);
-      t_os_dma_topo_snap = new_snap;
-    }
-
-  return false;
 }

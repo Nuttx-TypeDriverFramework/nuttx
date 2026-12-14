@@ -5,9 +5,7 @@
 #  error "<nuttx/typed/backend/usb_net_storage.h> may only be included by generated firmware code or the kernel USB_NET family runtime."
 #endif
 
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
 #include <nuttx/typed/backend/netdev_bridge.h>
 #include <nuttx/typed/backend/usb_dev.h>
@@ -104,14 +102,16 @@ struct os_usb_net_port
   uint32_t                    tx_busy_count;
   uint32_t                    link_changes;
 
-  /* Connection epoch */
+  /* Connection and endpoint open epochs */
   uint32_t                    conn_gen;
+  uint32_t                    ep_in_gen;
+  uint32_t                    ep_out_gen;
+  uint32_t                    ep_int_gen;
 
   os_usb_net_listener        *listener;
   uint32_t                    listener_mask;
 
-  /* Preserved across reset: atomic flag, unregistered bridge, sync locks */
-  bool                        initialized;
+  /* Preserved across reset: unregistered bridge and sync storage */
   os_netdev_bridge            bridge;
   _Alignas(uint64_t) uint64_t sync_storage[24];
 };

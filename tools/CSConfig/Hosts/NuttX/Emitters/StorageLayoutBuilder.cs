@@ -21,7 +21,7 @@ internal static class StorageLayoutBuilder
         ArgumentNullException.ThrowIfNull(ctx);
 
         string? normalizedDerivedFile = platform.IsDerived && !string.IsNullOrWhiteSpace(boardSourceFile)
-            ? DiagnosticFormatter.NormalizeSourceRef(new SourceRef(boardSourceFile, nameof(BoardDefinition.Devices)), sourceRootDirectory).File
+            ? new SourceRef(boardSourceFile, nameof(BoardDefinition.Devices)).Normalize(sourceRootDirectory).File
             : null;
         var pathCmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
@@ -46,7 +46,7 @@ internal static class StorageLayoutBuilder
         var usageByDomain = new Dictionary<string, (ulong TotalBytes, int DeviceCount, ulong MaxSingleBytes, SourceRef PreferredSource)>(StringComparer.OrdinalIgnoreCase);
         foreach (var dev in platform.Devices)
         {
-            SourceRef devSrc = DiagnosticFormatter.NormalizeSourceRef(dev.Source, sourceRootDirectory);
+            SourceRef devSrc = dev.Source.Normalize(sourceRootDirectory);
             foreach (var st in dev.Storage)
             {
                 if (st.Bytes == 0u)

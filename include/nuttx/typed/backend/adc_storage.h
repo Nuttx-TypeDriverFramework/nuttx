@@ -20,7 +20,6 @@ struct os_adc_dev
   os_adc_family_config_t  config;
   uint32_t                sample_count;
   uint32_t                error_count;
-  bool                    initialized;
   _Alignas(uint64_t) uint64_t sync_storage[16];
 };
 

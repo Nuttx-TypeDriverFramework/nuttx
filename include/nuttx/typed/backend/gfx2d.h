@@ -80,7 +80,7 @@ typedef struct os_gfx2d_backend_ops
 struct os_gfx2d_backend
 {
   const os_gfx2d_backend_ops *ops;
-  os_gfx2d_info               info;          /* Core fills batch_chunk_size & clamps surface_align */
+  os_gfx2d_info               info;          /* Immutable backend capabilities (core never mutates) */
   uint8_t                     dma_master_id; /* Driver-private bus master ID (0..63) */
   struct os_gfx2d_dev        *owner;         /* Bound by os_gfx2d_register_device() */
 };

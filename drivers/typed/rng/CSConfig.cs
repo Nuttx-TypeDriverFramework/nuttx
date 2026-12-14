@@ -4,13 +4,19 @@ namespace Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Rng;
 
 internal sealed class RngMenu : Menu
 {
+    private static readonly Symbol<bool> UpstreamDevRandom = new("DEV_RANDOM");
+    private static readonly Symbol<bool> UpstreamDevUrandomArch = new("DEV_URANDOM_ARCH");
+
     public Config<bool> OsRng { get; private set; } = null!;
     public Config<int> OsRngSliceBytes { get; private set; } = null!;
 
     internal RngMenu()
     {
-        OsRng = this.Config<bool>("OS_RNG")
-            .Default(false);
+        if (!UpstreamDevRandom.Value && !UpstreamDevUrandomArch.Value)
+        {
+            OsRng = this.Config<bool>("OS_RNG")
+                .Default(false);
+        }
 
         if (OsRng.Value)
         {

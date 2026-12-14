@@ -1,6 +1,7 @@
 config OS_DISPLAY
 	bool
 	default n
+	depends on OS_DMA
 
 if OS_DISPLAY
 

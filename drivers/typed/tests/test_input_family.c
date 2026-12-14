@@ -432,13 +432,18 @@ static int test_register_validation(void)
              OS_INVALID_ARGUMENT);
   f.fcfg.raw_height = 600u;
 
-  /* Valid registration succeeds, duplicate fails with OS_ALREADY_EXISTS */
+  /* Valid registration succeeds; v3 allows idle re-registration, rejects while open */
   f.hw.base.info.caps = OS_INPUT_CAP_TOUCH | OS_INPUT_CAP_MULTI_TOUCH |
                         OS_INPUT_CAP_SLEEP | OS_INPUT_CAP_HW_RESET;
   TEST_CHECK(os_input_register_device(&f.desc, &f.hw.base).code == OS_OK);
   TEST_CHECK(f.hw.base.owner == &f.dev_storage);
-  TEST_CHECK(os_input_register_device(&f.desc, &f.hw.base).code ==
-             OS_ALREADY_EXISTS);
+  TEST_CHECK(os_input_register_device(&f.desc, &f.hw.base).code == OS_OK);
+  {
+    os_input tmp_h = OS_INPUT_INVALID;
+    TEST_CHECK(os_input_open_device(&f.desc, &tmp_h).code == OS_OK);
+    TEST_CHECK(os_input_register_device(&f.desc, &f.hw.base).code == OS_BUSY);
+    TEST_CHECK(os_input_close(tmp_h, OS_DEADLINE_MS(500)).code == OS_OK);
+  }
 
   os_input_family_reset();
   TEST_CHECK(f.hw.base.owner == NULL);
@@ -1773,7 +1778,8 @@ static int test_w5_input_reset_single_quiesce_open_rollback_and_tls_fault(void)
     atomic_store(&sa.stop, true);
     TEST_CHECK(test_thread_join(th));
     TEST_CHECK(atomic_load(&sa.frames_sent) > 0u);
-    TEST_CHECK(!f.dev_storage.initialized);
+    TEST_CHECK(!os_typed_dev_is_ready_acq(
+      &((const os_typed_dev_sync *)(const void *)f.dev_storage.sync_storage)->slot_state));
     fixture_destroy(&f);
   }
 
@@ -1840,13 +1846,17 @@ static int test_gate_b_listener_zero_mask_uaf_and_register_races(void)
   TEST_CHECK(os_input_register_device(&f1.desc, &f1.hw.base).code ==
              OS_INVALID_CONTEXT);
   g_host_in_isr = false;
-  TEST_CHECK(!f1.dev_storage.initialized && f1.hw.base.owner == NULL);
+  TEST_CHECK(!os_typed_dev_is_ready_acq(
+    &((const os_typed_dev_sync *)(const void *)f1.dev_storage.sync_storage)->slot_state) &&
+    f1.hw.base.owner == NULL);
 
   /* [INP-P2-2] Same backend cannot bind to a second os_input_dev (OS_BUSY) */
   TEST_CHECK(os_input_register_device(&f1.desc, &f1.hw.base).code == OS_OK);
   TEST_CHECK(f1.hw.base.owner == &f1.dev_storage);
   TEST_CHECK(os_input_register_device(&f2.desc, &f1.hw.base).code == OS_BUSY);
-  TEST_CHECK(f1.hw.base.owner == &f1.dev_storage && !f2.dev_storage.initialized);
+  TEST_CHECK(f1.hw.base.owner == &f1.dev_storage &&
+    !os_typed_dev_is_ready_acq(
+      &((const os_typed_dev_sync *)(const void *)f2.dev_storage.sync_storage)->slot_state));
 
   /* [INP-P1-1] Non-NULL listener + OS_INPUT_EV_NONE detaches pointer before free */
   TEST_CHECK(os_input_open_device(&f1.desc, &h).code == OS_OK);
@@ -1906,9 +1916,9 @@ static int test_gate_b_listener_zero_mask_uaf_and_register_races(void)
 
       ok_cnt += (a0.res.code == OS_OK) ? 1u : 0u;
       ok_cnt += (a1.res.code == OS_OK) ? 1u : 0u;
-      exists_cnt += (a0.res.code == OS_ALREADY_EXISTS) ? 1u : 0u;
-      exists_cnt += (a1.res.code == OS_ALREADY_EXISTS) ? 1u : 0u;
-      TEST_CHECK(ok_cnt == 1u && exists_cnt == 1u);
+      exists_cnt += (a0.res.code == OS_BUSY) ? 1u : 0u;
+      exists_cnt += (a1.res.code == OS_BUSY) ? 1u : 0u;
+      TEST_CHECK(ok_cnt >= 1u && (ok_cnt + exists_cnt) == 2u);
       TEST_CHECK(f1.hw.base.owner == &f1.dev_storage);
 
       h = OS_INPUT_INVALID;
@@ -1950,6 +1960,216 @@ static int test_gate_b_listener_zero_mask_uaf_and_register_races(void)
 
   fixture_destroy(&f2);
   fixture_destroy(&f1);
+  return 0;
+}
+
+typedef struct d2_input_spy
+{
+  os_input_listener base;
+  uint32_t          events;
+} d2_input_spy;
+
+static void d2_input_on_ev(os_input_listener *self, uint32_t events)
+{
+  d2_input_spy *spy = OS_CONTAINER_OF(self, d2_input_spy, base);
+  spy->events |= events;
+}
+
+static int test_d2_input_fail_closed_close(void)
+{
+  test_touch_fixture f;
+  os_input h = OS_INPUT_INVALID;
+  os_input h2 = OS_INPUT_INVALID;
+  d2_input_spy spy;
+  os_input_event in_ev;
+  os_input_event ev;
+  uint32_t cnt = 0u;
+  os_result res;
+
+  os_input_family_reset();
+  fixture_init_key_rel(&f, 8u);
+  TEST_CHECK(os_input_register_device(&f.desc, &f.hw.base).code == OS_OK);
+  TEST_CHECK(os_input_open_device(&f.desc, &h).code == OS_OK);
+
+  memset(&spy, 0, sizeof(spy));
+  spy.base.on_event = d2_input_on_ev;
+  TEST_CHECK(os_input_set_listener(h, &spy.base,
+                                   OS_INPUT_EV_DATA).code == OS_OK);
+
+  /* Failed stop() cancels close, preserves listener + ring, blocks reopen */
+  f.hw.stop_ret = (os_result){ OS_IO_ERROR, 0u, 0u, 0u };
+  res = os_input_close(h, OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_INPUT);
+  TEST_CHECK(os_input_open_device(&f.desc, &h2).code == OS_BUSY);
+
+  /* Preserved listener and queue continue delivering events */
+  memset(&in_ev, 0, sizeof(in_ev));
+  in_ev.ts_us = 1000u;
+  in_ev.code = 42u;
+  in_ev.kind = OS_INPUT_KIND_KEY;
+  in_ev.action = OS_INPUT_ACTION_DOWN;
+  os_input_backend_submit_event(f.hw.base.owner, &in_ev);
+  TEST_CHECK((spy.events & OS_INPUT_EV_DATA) != 0u);
+  TEST_CHECK(os_input_read(h, &ev, 1u, &cnt,
+                           OS_DEADLINE_IMMEDIATE).code == OS_OK);
+  TEST_CHECK(cnt == 1u && ev.code == 42u);
+
+  /* Retry close succeeds cleanly; stale handle rejected; reopen succeeds */
+  f.hw.stop_ret = OS_RESULT_OK;
+  TEST_CHECK(os_input_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_input_close(h, OS_DEADLINE_MS(100)).code == OS_NOT_FOUND);
+  TEST_CHECK(os_input_open_device(&f.desc, &h2).code == OS_OK);
+  TEST_CHECK(os_input_close(h2, OS_DEADLINE_MS(100)).code == OS_OK);
+
+  os_input_family_reset();
+  fixture_destroy(&f);
+  return 0;
+}
+
+typedef struct c9_input_open_ctx
+{
+  const os_device_desc *dev;
+  os_input              h;
+  os_result             res;
+} c9_input_open_ctx;
+
+typedef struct c9_input_reset_ctx
+{
+  bool done;
+} c9_input_reset_ctx;
+
+static os_result c9_gated_start(os_input_backend *hw)
+{
+  mock_input_hw *m = OS_CONTAINER_OF(hw, mock_input_hw, base);
+  irqstate_t flags = spin_lock_irqsave(&m->lock);
+  bool use_gate = m->power_gate_enabled;
+  os_result ret = m->start_ret;
+
+  m->start_calls++;
+  spin_unlock_irqrestore(&m->lock, flags);
+
+  if (use_gate)
+    {
+      (void)nxsem_post(&m->power_entered_sem);
+      (void)nxsem_wait_uninterruptible(&m->power_release_sem);
+    }
+  return ret;
+}
+
+static os_result c9_stop_fail_first(os_input_backend *hw)
+{
+  mock_input_hw *m = OS_CONTAINER_OF(hw, mock_input_hw, base);
+  irqstate_t flags = spin_lock_irqsave(&m->lock);
+  uint32_t idx = m->stop_calls++;
+  os_result ret = (idx == 0u) ? m->stop_ret : OS_RESULT_OK;
+
+  spin_unlock_irqrestore(&m->lock, flags);
+  return ret;
+}
+
+static const os_input_backend_ops g_c9_ops_gated =
+{
+  .start = c9_gated_start,
+  .stop  = mock_stop
+};
+
+static const os_input_backend_ops g_c9_ops_recover =
+{
+  .start = c9_gated_start,
+  .stop  = c9_stop_fail_first
+};
+
+static test_thread_ret_t TEST_THREAD_CALL c9_open_worker(void *arg)
+{
+  c9_input_open_ctx *ctx = (c9_input_open_ctx *)arg;
+  ctx->res = os_input_open_device(ctx->dev, &ctx->h);
+  return 0;
+}
+
+static test_thread_ret_t TEST_THREAD_CALL c9_reset_worker(void *arg)
+{
+  c9_input_reset_ctx *ctx = (c9_input_reset_ctx *)arg;
+  os_input_family_reset();
+  __atomic_store_n(&ctx->done, true, __ATOMIC_RELEASE);
+  return 0;
+}
+
+static int test_c9_input_open_rollback_quarantine(void)
+{
+  test_touch_fixture f;
+  test_touch_fixture f2;
+  c9_input_open_ctx octx;
+  c9_input_reset_ctx rctx;
+  test_thread_t open_th;
+  test_thread_t reset_th;
+
+  os_input_family_reset();
+  fixture_init_key_rel(&f, 8u);
+  fixture_init_key_rel(&f2, 8u);
+  f.hw.base.ops = &g_c9_ops_gated;
+  f.hw.power_gate_enabled = true;
+  TEST_CHECK(os_input_register_device(&f.desc, &f.hw.base).code == OS_OK);
+
+  /* Case 1: Reset arrives during start(), rollback stop() fails AND Pass 2
+   * retry stop() also fails -> hw_shutdown_busy stays latched & owner retained.
+   */
+  memset(&octx, 0, sizeof(octx));
+  memset(&rctx, 0, sizeof(rctx));
+  octx.dev = &f.desc;
+  f.hw.stop_ret = (os_result){ OS_IO_ERROR, 0u, 0u, 0u };
+
+  TEST_CHECK(test_thread_start(&open_th, c9_open_worker, &octx));
+  TEST_CHECK(nxsem_wait_uninterruptible(&f.hw.power_entered_sem) == 0);
+
+  TEST_CHECK(test_thread_start(&reset_th, c9_reset_worker, &rctx));
+  test_sleep_ms(15u);
+  TEST_CHECK(nxsem_post(&f.hw.power_release_sem) == 0);
+
+  TEST_CHECK(test_thread_join(open_th));
+  TEST_CHECK(test_thread_join(reset_th));
+  TEST_CHECK(octx.res.code == OS_UNAVAILABLE);
+  TEST_CHECK(f.hw.stop_calls == 2u);
+  TEST_CHECK(f.hw.base.owner == &f.dev_storage);
+  TEST_CHECK(os_input_register_device(&f.desc, &f.hw.base).code == OS_BUSY);
+  TEST_CHECK(os_input_register_device(&f2.desc, &f.hw.base).code == OS_BUSY);
+
+  /* Case 2: Fresh slot where rollback stop() fails (latching quarantine) and
+   * Pass 2 retry stop() succeeds -> clears quarantine & owner, allowing re-reg.
+   */
+  fixture_destroy(&f);
+  fixture_init_key_rel(&f, 8u);
+  f.hw.base.ops = &g_c9_ops_recover;
+  f.hw.power_gate_enabled = true;
+  TEST_CHECK(os_input_register_device(&f.desc, &f.hw.base).code == OS_OK);
+
+  memset(&octx, 0, sizeof(octx));
+  memset(&rctx, 0, sizeof(rctx));
+  octx.dev = &f.desc;
+  f.hw.stop_ret = (os_result){ OS_IO_ERROR, 0u, 0u, 0u };
+
+  TEST_CHECK(test_thread_start(&open_th, c9_open_worker, &octx));
+  TEST_CHECK(nxsem_wait_uninterruptible(&f.hw.power_entered_sem) == 0);
+
+  TEST_CHECK(test_thread_start(&reset_th, c9_reset_worker, &rctx));
+  test_sleep_ms(15u);
+  TEST_CHECK(nxsem_post(&f.hw.power_release_sem) == 0);
+
+  TEST_CHECK(test_thread_join(open_th));
+  TEST_CHECK(test_thread_join(reset_th));
+  TEST_CHECK(octx.res.code == OS_UNAVAILABLE);
+  TEST_CHECK(f.hw.stop_calls == 2u);
+  TEST_CHECK(f.hw.base.owner == NULL);
+
+  f.hw.power_gate_enabled = false;
+  TEST_CHECK(os_input_register_device(&f.desc, &f.hw.base).code == OS_OK);
+  {
+    os_input h = OS_INPUT_INVALID;
+    TEST_CHECK(os_input_open_device(&f.desc, &h).code == OS_OK);
+    TEST_CHECK(os_input_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+  }
+  fixture_destroy(&f2);
+  fixture_destroy(&f);
+  os_input_family_reset();
   return 0;
 }
 
@@ -2003,7 +2223,15 @@ int main(void)
     {
       return 1;
     }
+  if (test_d2_input_fail_closed_close() != 0)
+    {
+      return 1;
+    }
+  if (test_c9_input_open_rollback_quarantine() != 0)
+    {
+      return 1;
+    }
 
-  printf("typed_input_family: ALL 12 SUITES PASSED\n");
+  printf("typed_input_family: ALL 14 SUITES PASSED\n");
   return 0;
 }

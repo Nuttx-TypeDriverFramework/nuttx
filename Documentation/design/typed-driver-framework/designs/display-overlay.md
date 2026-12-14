@@ -1,6 +1,6 @@
 # 强类型显示外设族（`OS_FAMILY_DISPLAY`）硬件多层叠加（Hardware Overlay & STM32H7 LTDC Dual-Layer）设计规范
 
-> **文档状态**：**DESIGN DRAFT v2（已闭环 Gate A Round 1 双重独立审计全部 4 项 P1 + 8 项 P2 + 10 项 P3 意见，待 Round 2 复审签收）**  
+> **文档状态**：**IMPLEMENTED**（基于 Gate A v2 规范已落地实现并通过 Host ASan、CSConfig 及真机 `display_test overlay` 验收；见 [designs/display-ltdc.md](display-ltdc.md)）  
 > **对齐基线**：[PRODUCT-ARCHITECTURE.md](../PRODUCT-ARCHITECTURE.md)、[v2-requirements.md](../v2-requirements.md)（DEC-1..17 & ADR-005 全可缓存内存 + 内核全托管 DMA）、[designs/display-ltdc.md](display-ltdc.md)（`OS_FAMILY_DISPLAY = 17u` 单层核心架构）、[designs/gfx2d.md](gfx2d.md)（零耦合共享 `<nuttx/typed/surface.h>` 与双行带自动写域状态机）、[designs/memory-manager.md](memory-manager.md) 及《第一性原理架构美学七条铁律》《资源树与 CSConfig 优先六条铁律》《嵌入式大栈临时对象铁律》  
 > **核心标识**：沿用 **`OS_FAMILY_DISPLAY = 17u`**、错误域 **`OS_DOMAIN_DISPLAY = 19u`**、STM32H7 总线主控 **`STM32H7_LTDC_MASTER_ID = 10u`**；启用既有能力位 **`OS_DISPLAY_CAP_OVERLAY = 1u << 5`**，新增正交能力位 **`OS_DISPLAY_CAP_COLOR_KEY = 1u << 6`**，ABI 位宽上限常量 **`OS_DISPLAY_MAX_LAYERS_ABI = 32u`**。  
 > **核心原则**：**两层正交控制（设备树声明物理层数上限，运行期默认关闭 Layer 1+ 零带宽开销）、声明式原子多图层提交 `os_display_commit()`（零撕裂、零跨层 1 帧脱同步）、零初始化防呆混合枚举（消灭 `opacity = 0` 隐形陷阱）、启动期按 `max_layers` 一次性精确元数据分配（I/O 热路径与 ISR 零堆分配、零栈数组）、100% 官方 ST `HAL_LTDC_*_NoReload` + `HAL_LTDC_Reload` 优先（仅保留 2 处客观不可避的最小局部补位）**。
@@ -13,13 +13,13 @@
 | --- | :---: | --- | --- |
 | `A1-P1-1` | **P1** | 同批多图层引用同一 `os_surface *` 时，首层 `clean_cpu_band()` 清空 `C` 带会导致第二层漏清不相交 `dirty_rects` | §2.4 & §3.2 增补共享表面去重规则（`O(k^2)` 零额外缓冲，出现 `>= 2` 次的 `os_surface *` 仅执行 1 次全 `C` 带 Clean）+ §7.1 Test #7 双向用例 |
 | `A1-P1-2` | **P1** | `uint32_t active_layers_mask` 在 `layer_index >= 32` 时左移 UB | §2.3 新增 `OS_DISPLAY_MAX_LAYERS_ABI = 32u`；§3.1 `register_device` 与 §5.1 `DisplayNodeBase.Validate` 统一强校验 `1..32` |
-| `A1-P1-3` / `A2-P2-2` | **P1/P2** | `submit_layers()` 中途失败可能留下半更新影子寄存器 | §3.1 后端契约与 §4.1 强制全批预检（含 `layer_index < max_layers`）先于任何寄存器写入；不可恢复写入故障必须回滚或上报 `on_error(..., true)` |
+| `A1-P1-3` / `A2-P2-2` | **P1/P2** | `submit_layers()` 中途失败可能留下半更新影子寄存器 | §3.1 后端契约与 §4.1 强制全批预检（含 `layer_index < max_layers`）先于任何寄存器写入；**禁止**在 `submit_layers()` 内同步重入 `os_display_backend_on_error()`（此时族层已持 `priv->sync.session.lock` 会自死锁），不可恢复写入故障直接返回 `OS_IO_ERROR`，由 `display_commit.c` 经 `latch_submit_io_fault_locked()`（及重载 ISR 路径）锁存故障 |
 | `A1-P1-4` | **P1** | `register_device()` 在会话已开时重注册、合并分配对齐/溢出、`reg_add` 失败回滚及 `family_reset()` 释放序 | §3.1 补全 `OS_BUSY` 守卫、`_Static_assert` 对齐、溢出检查、先新分配后替换与 `family_reset()` 停扫后释放清零全序 |
-| `A1-P2-1` | **P2** | `STANDBY -> ON` 仅开叠加层时恢复判定、`flip_pending` 与 `active_layers_mask` 语义 | §2.3 & §3.2 拆分 `active_latched_l0()` 与 `any_layer_active_locked()`；明确 `active_layers_mask` 在 `DISABLE` 期间保持 `1` 至重载完成 |
+| `A1-P2-1` | **P2** | `STANDBY -> ON` 仅开叠加层时恢复判定、`flip_pending` 与 `active_layers_mask` 语义 | §2.3 & §3.2 以 `display_fb.c` 的 `active_latched_l0()`（配合 `display_fb_matches_latched_l0()`）负责 L0 锁存校验，以 `display_core.c` 的 `priv->scanout_running`（`disp_scanout_active_locked()`）负责 `STANDBY -> ON` 恢复；明确 `active_layers_mask` 在 `DISABLE` 期间保持 `1` 至重载完成 |
 | `A1-P2-2` | **P2** | `layers[i].stage` 残留陈旧快照风险 | §3.2 明确 `commit()` 与 `set_power(ON)` 在 `op_lock` 入口和出口（含所有错误分支）均清零 `stage` |
 | `A1-P2-3` | **P2** | §2.4 缺 `!hw_scanout && ASYNC` / 非法 `dirty_rects` 行、`surface == NULL` 忽略字段、清洁前快速预检、借用指针与 ISR 晋升失败清理 | §2.4 补全校验矩阵与 `surface == NULL` 契约；§3.1 明确回调借用指针与 `fb_slot_valid` 语义；§3.2 补全清洁前后双重检查与 ISR `k > 0` / 错误清零 |
 | `A1-P2-4` | **P2** | §3.2 “锁外”表述易误解为释放了 `op_lock` | §3.2 全部精确化为“在 `session.lock` 之外（仍持有 `priv->op_lock`）”，并写明 Clean 后刷新 `stage.surf` |
-| `A2-P2-1` | **P2** | 仅 L1 异步关闭紧接 `set_power(OFF)` 时 `layer_enabled_mask` 已为 `0` 导致跳过优雅 VBR 停机 | §4.1 `stop_scanout()` 判定 `(layer_enabled_mask != 0u) \|\| (READ_BIT(SRCR, VBR) != 0u)`（并在 `RRIF` 完成时才清除禁用位） |
+| `A2-P2-1` | **P2** | 仅 L1 异步关闭紧接 `set_power(OFF)` 时 `layer_enabled_mask` 已为 `0` 导致跳过优雅 VBR 停机 | §4.1 `stop_scanout()` 判定 `(layer_enabled_mask != 0u) \|\| (pending_layer_mask != 0u) \|\| (READ_BIT(SRCR, VBR) != 0u)`（并在 `RRIF` 完成时才清除禁用位） |
 | `A2-P2-3` | **P2** | ST HAL `SetAddress/Alpha/..._NoReload` 覆写 `CFBP`、`WindowX1/Y1` 开区间与禁止自拷贝 `&hltdc.LayerCfg[idx]` | §4.1 明确统一走局部 `LTDC_LayerCfgTypeDef cfg`（52 B）+ `HAL_LTDC_ConfigLayer_NoReload` + 步长恢复，标注 `WindowX1/Y1` 为开区间 |
 | `A2-P2-4` | **P2** | 实测 `51.202 MHz` (`59.995 Hz`) PCLK、总 FIFO `2 × 512 B`、四舍五入与 SDRAM 同 Bank 切行惩罚 | §4.4 切换为主线实算 `51.202 MHz`（附 `51.429 MHz` 参考），修正精度，补充双层 SDRAM 同 Bank 切行与 `axi_heap` 规避指南 |
 | `A1-P3` & `A2-P3` | **P3** | 公共头去 STM32 术语、i386 SysV 对齐注释、`API-INDEX.md` 归属、`Ltdc.Validate` 去重、子屏 L0 `DCCR`、`static` Schema 常量、`1.5–3 µs` 耗时、CLUT/ColorKey/Handle 复位、`CFBP` 掩码、HAL 返回值、`__DSB()`、`display_test` 清理与 `0xF81F` | 分别已全部落位于 §2.4、§3.1、§4.1、§4.3、§5.2、§6.1、§7.2、§7.3 |
@@ -47,17 +47,17 @@ flowchart TB
   end
 
   subgraph Core["内核强类型显示族：OS_FAMILY_DISPLAY = 17u (<nuttx/typed/display.h>)"]
-    API["统一声明式原子提交核 (display.c)\nos_display_present() -> 委托 os_display_commit(layer_index=0)\n全批原子预校验 -> 去重双行带 D-Cache 同步 -> 多层 3 槽原子邮箱 -> 单次 VSYNC 提交"]
+    API["统一声明式原子提交核 (display_{core,commit,fb}.c)\nos_display_present() -> 委托 os_display_commit(layer_index=0)\n全批原子预校验 -> 去重双行带 D-Cache 同步 -> 多层 3 槽原子邮箱 -> 单次 VSYNC 提交"]
     MEM["启动期一次性有界元数据 (os_typed_zalloc, 按 max_layers ∈ 1..32 定长)\nd->layers[0..N-1] (front/pending/queued/stage) + d->submit_buf[0..N-1]\nI/O 热路径与 ISR 零堆分配 · 零栈数组 · 零人工固定池"]
     API --> MEM
   end
 
-  subgraph Shared["零依赖共享表面契约 (<nuttx/typed/surface.h>, core/surface.c)"]
+  subgraph Shared["零依赖共享表面契约 (<nuttx/typed/surface.h>, platform/surface.c)"]
     SURF["os_surface (32B ILP32 / 40B LP64)\n每层独立双行带自动写域状态机 (CLEAN/CPU_DIRTY/HW_DIRTY/MIXED)\n无缝承接 CPU 绘制 + OS_FAMILY_GFX2D (DMA2D) 0-Clean 直扫"]
   end
 
   subgraph Backends["异构多平面 / 单平面后端 (Delete-First os_display_backend_ops)"]
-    LTDC["STM32H7 LTDC 驱动 (max_layers = 1..2)\nHAL_LTDC_ConfigLayer_NoReload + HAL_LTDC_*ColorKeying_NoReload\nHAL_LTDC_Reload(VBR) · AXI INI6 QoS=15\n支持 RGB565/RGB888/XRGB8888/ARGB8888/ARGB1555/ARGB4444"]
+    LTDC["STM32H7 LTDC 驱动 (max_layers = 1..2)\nHAL_LTDC_ConfigLayer_NoReload + HAL_LTDC_ConfigColorKeying_NoReload\n非 RMW WRITE_REG(LxCR/LxCFBLR) + HAL_LTDC_Reload(VBR) · AXI INI6 QoS=15\n支持 RGB565/RGB888/XRGB8888/ARGB8888/ARGB1555/ARGB4444"]
     NXP["未来: NXP eLCDIF / LCDIFv2 (2..8 层)\nESP32-P4 PPA/LCD · DRM/KMS Multi-Plane"]
     SPI["单层面板: SPI LCD (ST7789/ILI9341)\nmax_layers=1 · CAP_OVERLAY=0\nlayer_index>=1 返回 OS_UNSUPPORTED"]
   end
@@ -76,9 +76,9 @@ flowchart TB
 | --- | --- |
 | **1. 第一性原理 & 纯声明式真相** | `Ltdc.MaxLayers` 默认取 STM32H7 硬件真相 `2`，`DisplayNodeBase` 默认 `1`；应用层仅声明目标矩形、格式、混合模式与透明度，框架自动推导 64B 对齐、总线地址、双行带 Cache 同步与硬件混合因子。 |
 | **2. 零防呆标志（Zero Footgun Flags）** | 拒绝 `opacity = 0` 默认透明的零初始化静默坑：`os_display_blend_mode` 将 `OS_DISPLAY_BLEND_PIXEL_ALPHA = 0u` 设为默认（此时 `opacity` 视作不透明 `255`），`{0}` 初始化叠加层立即可见；拒绝手工 `NO_CACHE_CLEAN` 标志，全部复用 `os_surface` 自动双行带状态机。 |
-| **3. 绝对正交分层、零实现泄露** | `nuttx/include/nuttx/typed/display.h`、`backend/display.h`、`backend/display_storage.h`、`drivers/typed/display/display.c` **零 `STM32`/`LTDC`/`ARM` 词条与寄存器名（含注释中亦禁用 `LEN`/`RRIF`/`VBR`/`TERRIF`）、零 `#ifdef CONFIG_ARCH_*`、零裸 `void*`、零 `#include "../..."`**；`validate_layer`（线程态）与 `submit_layers`（ISR 安全非阻塞）严格正交分离。 |
+| **3. 绝对正交分层、零实现泄露** | `nuttx/include/nuttx/typed/display.h`、`backend/display.h`、`backend/display_storage.h`、`drivers/typed/display/display_internal.h`、`drivers/typed/display/display_{core,commit,fb}.c` **零 `STM32`/`LTDC`/`ARM` 词条与寄存器名（含注释中亦禁用 `LEN`/`RRIF`/`VBR`/`TERRIF`）、零 `#ifdef CONFIG_ARCH_*`、零裸 `void*`、零 `#include "../..."`**；`validate_layer`（线程态）与 `submit_layers`（ISR 安全非阻塞）严格正交分离。 |
 | **4. Delete-First & 零拷贝粘贴** | **直接升级** `os_display_backend_ops`（用 `submit_layers` 取代 `submit_scanout`，`start_scanout` 接受 `initial_layers[]`），零平行双轨回调；`os_display_present()` 作为薄便捷封装直接复用 `os_display_commit()`，内核仅维护**一套**多图层状态机。 |
-| **5. 优先官方 HAL、零无故裸寄存器** | `stm32h7_ltdc.c` 全面迁移至 ST 官方 `HAL_LTDC_Init`、`HAL_LTDC_ConfigLayer_NoReload`、`HAL_LTDC_SetPitch_NoReload`、`HAL_LTDC_ConfigColorKeying_NoReload`、`HAL_LTDC_EnableColorKeying_NoReload`、`HAL_LTDC_DisableColorKeying_NoReload`、`HAL_LTDC_DisableCLUT_NoReload`、`HAL_LTDC_ProgramLineEvent`、`HAL_LTDC_Reload`、`__HAL_LTDC_*` 宏及 `LL_RCC_PLL3*`（含替换原 `RCC->PLLCFGR` 为 `LL_RCC_PLL3P/Q_IsEnabled()`）；**仅保留 2 处客观不可避的最小局部补位**（详见 §4.1）。 |
+| **5. 优先官方 HAL、零无故裸寄存器** | `stm32h7_ltdc.c` 全面迁移至 ST 官方 `HAL_LTDC_Init`、`HAL_LTDC_ConfigLayer_NoReload`、`HAL_LTDC_ConfigColorKeying_NoReload`、`HAL_LTDC_ProgramLineEvent`、`HAL_LTDC_Reload`、`__HAL_LTDC_*` 宏及 `LL_RCC_PLL3*` / 共享 `stm32h7_pll3r_reconfigure()`；**仅保留 2 处客观不可避的最小局部补位**（① 遵循 RM0433 影子寄存器非 RMW 规则对 `LTDC_LxCR` 及填充步长 `LTDC_LxCFBLR` 执行整寄存器 `WRITE_REG()`，严禁在 `HAL_LTDC_ConfigLayer_NoReload()` 后调用 RMW `_NoReload` 接口；② `GPV->AXI_INI6_READ_QOS = 0x0Fu`，详见 §4.1）。 |
 | **6. 资源树 & CSConfig 六条铁律** | ① 资源树只描述硬件 `max_layers` 上限，绝不写死叠加层坐标/缓冲区；② **不造无用的 `CONFIG_OS_DISPLAY_MAX_LAYERS` 宏**（铁律 #6：直接由后端 `info.max_layers ∈ [1..OS_DISPLAY_MAX_LAYERS_ABI]` 在启动期 `os_display_register_device()` 一次性 `os_typed_zalloc` 精确分配，I/O 热路径与 ISR **0 堆分配**）；③ 零 `static g_*[MAX_N]` 池；④ `stm32h7_ltdc_driver_config` 与 `LtdcDriverConfigSchema` 经 `OS_FIELD` 编译器强校验（Gate 4）。 |
 | **7. 嵌入式栈安全（`cpp-no-large-stack-temporaries`）** | 全路径禁止 `os_display_layer_slot tmp[N]` 栈数组与 VLA；`os_display_commit()` 与 `set_power(ON)` 回滚全部复用 `d->layers[i].stage`；`stm32h7_ltdc.c` 唯一局部聚合 `LTDC_LayerCfgTypeDef cfg` 仅 **`52 B`**（远低于 128 B 阈值），所有新增/改动函数 `-fstack-usage` 严格 `< 512 B`。 |
 
@@ -322,9 +322,14 @@ typedef struct os_display_backend_ops
    *   All-or-nothing atomicity: MUST verify controller state and pre-validate ALL
    *   layers[0..layer_count-1] BEFORE mutating any hardware shadow register, then
    *   program all touched layers without immediate reload and trigger ONE atomic
-   *   vertical-blanking reload. If an unrecoverable mid-batch hardware write fault
-   *   occurs, the backend MUST restore prior shadow state or fault the device via
-   *   os_display_backend_on_error(backend, false, true).
+   *   vertical-blanking reload.
+   *   Re-entrancy constraint: backends MUST NOT call
+   *   os_display_backend_on_error() synchronously from inside submit_layers()
+   *   because the display core already holds priv->sync.session.lock (which
+   *   would self-deadlock). If an unrecoverable mid-batch hardware write fault
+   *   occurs and prior shadow state cannot be restored, return OS_IO_ERROR
+   *   directly so display_commit.c latches the fault via
+   *   latch_submit_io_fault_locked() (or on_reload_done() in ISR).
    *   Pointer lifetime: layers[] and each layer->surface are borrowed for this call only.
    * - push_frame: ONLY for non-HW_SCANOUT single-layer backends (thread-context).
    */
@@ -374,16 +379,16 @@ typedef struct os_display_layer_state
 _Static_assert((sizeof(os_display_layer_state) % _Alignof(os_display_layer_hw)) == 0u,
                "os_display_layer_state size must preserve os_display_layer_hw alignment");
 
-/* os_display_dev: 3 inline scanout slots replaced by 2 boot-allocated pointers -> SHRINKS .bss by ~96 B! */
+/* os_display_dev: 3 inline scanout slots replaced by 2 boot-allocated pointers -> SHRINKS .bss by ~96 B!
+ * Device registration / slot_state / exclusive session live in sync_storage via
+ * display_sync_priv { os_typed_dev_sync sync; ... } (drivers/typed/display/display_internal.h).
+ */
 struct os_display_dev
 {
-  const os_device_desc       *dev;
   os_display_backend         *hw;
   os_display_family_config_t  config;
   os_display_info             info;
 
-  bool                        initialized;
-  bool                        registered;
   bool                        faulted;
   bool                        pending_active; /* True iff hardware shadow-reload transaction is in flight */
   bool                        queued_active;  /* True iff >= 1 layer has queued.op != NONE */
@@ -392,13 +397,22 @@ struct os_display_dev
   os_display_power_state      power;
   uint32_t                    brightness_ppm;
 
-  os_display_layer_state     *layers;         /* [layer_count], merged boot alloc via os_typed_zalloc */
-  os_display_layer_hw        *submit_buf;     /* [layer_count], tail of layers block; protected by session.lock */
+  /* Merged boot-time allocation via os_typed_zalloc() sized to layer_count:
+   * - layers[0..layer_count-1]: per-layer 3-slot mailbox + op_lock stage
+   * - submit_buf[0..layer_count-1]: tail of layers block, protected by
+   *   session.lock (or op_lock while scanout is stopped in start_scanout)
+   */
+  os_display_layer_state     *layers;
+  os_display_layer_hw        *submit_buf;
 
+  /* Deferred CRefNode handles opened in os_display_open() and closed in
+   * os_display_close() (valid iff .v != 0u).
+   */
   os_gpio                     reset_gpio;
   os_pwm                      bl_pwm;
   os_gpio                     bl_gpio;
 
+  /* Sequences, counters, and lifecycle drain */
   uint64_t                    reload_seq;
   uint64_t                    vsync_seq;
   uint64_t                    frame_count;
@@ -410,15 +424,16 @@ struct os_display_dev
   os_display_listener        *listener;
   uint32_t                    listener_mask;
 
+  /* Preserved across reset: atomic slot_state + sync locks (os_typed_dev_sync in display_sync_priv) */
   _Alignas(uint64_t) uint64_t sync_storage[32];
 };
 ```
 
 > **注册期一致性、防重入与内存生命周期硬契约（`os_display_register_device()` & `os_display_family_reset()`）**：
 > 1. **范围与能力归一化**：`backend->info.max_layers == 0u || backend->info.max_layers > OS_DISPLAY_MAX_LAYERS_ABI` 或 `(!hw_scanout && backend->info.max_layers > 1u)` → 返回 `OS_CONFIG_CONFLICT`；框架自动按 `max_layers >= 2` 置位 `OS_DISPLAY_CAP_OVERLAY`、按 `== 1` 清除 `OS_DISPLAY_CAP_OVERLAY | OS_DISPLAY_CAP_COLOR_KEY`。
-> 2. **防并发重注册（对齐 `gfx2d.c:1512–1521`）**：若 `backend->owner != NULL && backend->owner != d`，或 `d->initialized && priv->session.open`，立即拒绝返回 **`OS_BUSY`**，绝不释放活跃会话正在访问的 `d->layers`。
-> 3. **安全合并分配与失败回滚**：校验 `size_t` 乘法/加法无溢出后（`layers_bytes = n * sizeof(os_display_layer_state)`、`total_bytes = layers_bytes + n * sizeof(os_display_layer_hw)`，对齐由上述 `_Static_assert` 编译器强保证），将新块先分配至局部指针 `new_layers`（若 `!d->initialized || d->layer_count != n`）；仅当 `os_typed_reg_add()` 等全部初始化步骤成功后，才释放旧 `d->layers`（如有）并安装 `d->layers = new_layers`、`d->submit_buf = (os_display_layer_hw *)(new_layers + n)`、`d->layer_count = n`；任何失败路径仅释放 `new_layers`，原有状态保持完好无泄漏。
-> 4. **重启清理序（`os_display_family_reset()`）**：先停背光 → `call_stop_scanout()` → `session_close()` → `close_aux_devices()` → 清空 `d->hw->owner = NULL`（确保之后不会再有 ISR 回调访问 `d->layers`），最后才执行 `os_typed_free(d->layers)` 并清零 `d->layers = NULL`、`d->submit_buf = NULL`、`d->layer_count = 0u`、`d->pending_active = false`、`d->queued_active = false`。
+> 2. **防并发重注册（经 `os_typed_dev_sync` 托管于 `sync_storage`）**：通过 `os_typed_reg_register_or_update()` 与 `display_reg_apply_locked()` / `display_reg_is_busy_locked()` 统一校验；若 `backend->owner != NULL && backend->owner != d`，或设备存在活跃会话（`priv->sync.session` 非 `CLOSED`）或活跃监听器回调，立即拒绝返回 **`OS_BUSY`**，绝不释放活跃会话正在访问的 `d->layers`。
+> 3. **安全合并分配与失败回滚**：校验 `size_t` 乘法/加法无溢出后（`layers_bytes = n * sizeof(os_display_layer_state)`、`total_bytes = layers_bytes + n * sizeof(os_display_layer_hw)`，对齐由上述 `_Static_assert` 编译器强保证），在首次注册或重注册且 `d->layers == NULL || d->layer_count != n` 时先将新块预分配至 `ctx.new_layers`；仅当 `os_typed_reg_register_or_update()` 与 `display_reg_apply_locked()` 全部成功后，才安装 `d->layers = ctx.new_layers`、`d->submit_buf = (os_display_layer_hw *)(ctx.new_layers + n)`、`d->layer_count = n` 并在锁外释放旧 `ctx.old_layers`（如有）；任何失败路径仅释放未安装的 `ctx.new_layers`，原有状态保持完好无泄漏。
+> 4. **重启清理序（`os_display_family_reset()` 两阶段 `os_typed_reg_reset_two_pass`）**：Pass 1 摘除监听器并唤醒全部序列等待者、排空活跃监听器回调；Pass 2 强制排空会话并获取 `op_lock` → 先停背光 → `call_stop_scanout()` → `session_close()` → `display_close_aux_devices()` → 若停机成功则清空 `d->hw->owner = NULL`（确保之后不会再有 ISR 回调访问 `d->layers`），最后才执行 `os_typed_free(old_layers)` 并清零 `offsetof(os_display_dev, sync_storage)` 之前的全部运行态字段（保留 `sync_storage` 内的自旋锁与 `hw_quarantined` 闩锁）。
 > 5. **槽位有效谓词**：`fb_slot_valid(slot)` 明确定义为 `slot->op == OS_DISPLAY_SLOT_ENABLE && os_surface_cpu_addr_uptr(&slot->surf) != 0u`。
 
 ### 3.2 原子多图层 3 槽状态机与 `OS_DISPLAY_SLOT_DISABLE` 防 UAF 证明
@@ -427,7 +442,7 @@ struct os_display_dev
 sequenceDiagram
   autonumber
   participant App as 应用线程 (Task)
-  participant Core as display.c (op_lock / session.lock)
+  participant Core as display_{core,commit,fb}.c (op_lock / session.lock)
   participant Backend as 硬件后端 (st->lock)
   participant HW as 显示控制器 + VSYNC
 
@@ -457,11 +472,11 @@ sequenceDiagram
 
 1. **`stage` 清零与快照刷新不变式**：
    - `os_display_commit()` 与 `set_power(ON)` 在持有 `priv->op_lock` 期间，于**入口和出口（包括全部错误返回路径）均清零 `d->layers[0..layer_count-1].stage`**，杜绝跨调用陈旧状态残留或误判重复 `layer_index`；
-   - 在 `session.lock` 之外（仍持有 `priv->op_lock`）执行完去重 `os_surface_clean_cpu_band()` 后，立即以 `d->layers[i].stage.surf = *layers[i].surface` 刷新快照，再获取 `session.lock` 复检 `aborted`/`faulted`/`power`/`fb_matches_latched(L0)`/`SYNC busy` 并原子转移至 `pending` 或 `queued`。
+   - 在 `session.lock` 之外（仍持有 `priv->op_lock`）执行完去重 `os_surface_clean_cpu_band()` 后，立即以 `d->layers[i].stage.surf = *layers[i].surface` 刷新快照，再获取 `session.lock` 复检 `aborted`/`faulted`/`power`/`display_fb_matches_latched_l0()`/`SYNC busy` 并原子转移至 `pending` 或 `queued`。
 2. **`STANDBY -> ON` 仅叠加层活跃判定**：
-   - 将原 `active_latched_fb(d)` 拆分为两个正交谓词：
-     - `active_latched_l0(d)`：仅检查 `d->layers[0]` 的 `{front, pending}` 是否有效，供 L0 `OS_CONFIG_CONFLICT` 几何/格式锁存检查；
-     - `any_layer_active_locked(d)`：遍历 `0 .. d->layer_count - 1` 检查任意图层 `{front, pending}` 的 `op == OS_DISPLAY_SLOT_ENABLE`，供 `STANDBY -> ON` 快速恢复背光（即使仅开启了 Layer 1 而 L0 关闭也能无损恢复）。
+   - 将原 `active_latched_fb(d)` 拆分为两个正交谓词（`display_fb.c` / `display_core.c` / `display_internal.h`）：
+     - `active_latched_l0(d)`（由 `display_fb_matches_latched_l0()` 调用）：仅检查 `d->layers[0]` 的 `{front, pending}` 是否有效，供 L0 `OS_CONFIG_CONFLICT` 几何/格式锁存检查；
+     - `priv->scanout_running` / `disp_scanout_active_locked(d, priv)`：追踪硬件扫描输出是否已激活，供 `STANDBY -> ON`（`cur_power == OS_DISPLAY_POWER_STANDBY && cur_scanout`）快速恢复背光（即使仅开启了 Layer 1 而 L0 关闭也能无损恢复）。
 3. **`ASYNC` 多层合并、丢帧计数与 ISR 晋升失败清理**：
    - 当 `d->pending_active == true` 时，`os_display_commit(..., ASYNC)` **严禁触碰硬件寄存器**，仅将本次批次中每个图层 `i` 写入 `d->layers[i].queued`，置 `d->queued_active = true`；若原 `layers[i].queued.op != OS_DISPLAY_SLOT_NONE`，饱和累加 `d->present_drops++`（被覆盖的旧表面立即退出 `queued`，若不在 `front`/`pending` 中立刻可 `fb_free`）；
    - `os_display_backend_on_reload_done()` 在 `session.lock` 下先完成 `pending -> front` 晋升与 `pending_active = false`，随后若 `d->queued_active` 为真，统计本次有效变更层数 `k`，**仅在 `k > 0u` 时**调用 `submit_layers(d->hw, d->submit_buf, k)`；若 `submit_layers` 返回失败，立即清空全部 `layers[i].pending`、保持 `d->pending_active = false` 并饱和累加 `d->tx_error_count++`。
@@ -486,20 +501,20 @@ sequenceDiagram
 | 硬件操作 | 采用的官方 ST HAL / LL API（均已核验源码） | 客观不可避的最小局部补位与关键细节 |
 | --- | --- | --- |
 | 句柄复位与面板时序/`BCCR` | `__HAL_LTDC_RESET_HANDLE_STATE(&st->hltdc)` + `HAL_LTDC_Init(&st->hltdc)` | 无；必须校验返回 `!= HAL_OK` → `LTDC_RES(OS_IO_ERROR)` |
-| LTDC 总开关与层开关 | `__HAL_LTDC_ENABLE` / `__HAL_LTDC_DISABLE` / `__HAL_LTDC_LAYER_ENABLE` / `__HAL_LTDC_LAYER_DISABLE` | `start_scanout()` 在应用 `initial_layers[]` 前显式对 `LTDC_LAYER_1` 与 `LTDC_LAYER_2` 执行 `__HAL_LTDC_LAYER_DISABLE` + `HAL_LTDC_DisableColorKeying_NoReload` + `HAL_LTDC_DisableCLUT_NoReload`，清除一切冷/热重启残态 |
+| LTDC 总开关与层开关 | `__HAL_LTDC_ENABLE` / `__HAL_LTDC_DISABLE`（总开关） | 遵循 RM0433 影子寄存器非 RMW 规则：`start_scanout()` / `stop_scanout()` 经 `ltdc_disable_all_layers_noreload()` 对 `LTDC_LAYER_1` 与 `LTDC_LAYER_2` 执行整寄存器 `WRITE_REG(LTDC_LAYER(&st->hltdc, hal_layer)->CR, 0u)`，单次非 RMW 写入原子清零 `LEN\|COLKEN\|CLUTEN`（禁用 RMW `_NoReload` 关层/关色键/关 CLUT 接口），清除一切冷/热重启残态；运行期逐层禁用（`layer->surface == NULL`）同样执行单次 `WRITE_REG(LTDC_LAYER(&st->hltdc, hal_layer)->CR, 0u)` |
 | 行中断配置 | `HAL_LTDC_ProgramLineEvent(&st->hltdc, tm.aah + 1u)` | 校验 `!= HAL_OK` → `LTDC_RES(OS_IO_ERROR)` |
-| 图层完整配置（窗口/格式/Alpha/DefaultColor/混合/基址/行长/行数/`LEN=1`） | 局部栈变量 `LTDC_LayerCfgTypeDef cfg`（**52 B**，严禁传 `&st->hltdc.LayerCfg[idx]` 规避自拷贝）+ `HAL_LTDC_ConfigLayer_NoReload(&st->hltdc, &cfg, hal_layer)`；`WindowX1 = dst.x + dst.width`、`WindowY1 = dst.y + dst.height` 为**开区间（不含 `- 1`）**（核验 `stm32h7xx_hal_ltdc.c:2136, 2142`） | **补位 #1（字节步长 `CFBP`）**：经实查 `stm32h7xx_hal_ltdc.c:1881, 2189`，`ConfigLayer_NoReload`、`SetPitch_NoReload` 以及 **`SetAddress/Alpha/WindowPosition/WindowSize/PixelFormat_NoReload` 均调用 `LTDC_SetConfig()` 将 `CFBP` 重置为整像素 `ImageWidth * bpp`**，无法表达非 `bpp` 整除的 64 B 对齐 `RGB888` 字节步长（如 `width=200` → `stride=640 B`，`640 % 3 = 1`）。因此统一走单一 `ltdc_apply_layer_noreload()`：若 `stride_bytes % bpp == 0` 调用官方 `HAL_LTDC_SetPitch_NoReload(&st->hltdc, stride_bytes / bpp, hal_layer)`；仅当 `stride_bytes % bpp != 0` 时执行 1 行带掩码补位 `MODIFY_REG(LTDC_LAYER(&st->hltdc, hal_layer)->CFBLR, LTDC_LxCFBLR_CFBP, (((uint32_t)stride_bytes << LTDC_LxCFBLR_CFBP_Pos) & LTDC_LxCFBLR_CFBP_Msk))`。 |
-| 硬件色键（Color Keying） | `HAL_LTDC_ConfigColorKeying_NoReload(&st->hltdc, rgb888, hal_layer)`、`HAL_LTDC_EnableColorKeying_NoReload`、`HAL_LTDC_DisableColorKeying_NoReload` | 无（启用图层或禁用图层均显式配置/关闭 `COLKEN`，并校验 `!= HAL_OK` → `OS_IO_ERROR`） |
+| 图层完整配置（窗口/格式/Alpha/DefaultColor/混合/基址/行长/行数） | 局部栈变量 `LTDC_LayerCfgTypeDef cfg`（**52 B**，严禁传 `&st->hltdc.LayerCfg[idx]` 规避自拷贝）+ `HAL_LTDC_ConfigLayer_NoReload(&st->hltdc, &cfg, hal_layer)`；`WindowX1 = dst.x + dst.width`、`WindowY1 = dst.y + dst.height` 为**开区间（不含 `- 1`）**（核验 `stm32h7xx_hal_ltdc.c:2136, 2142`） | **补位 #1（RM0433 影子寄存器非 RMW 写入：`LxCFBLR` 填充步长 & `LxCR` 控制位）**：经实查 `stm32h7xx_hal_ltdc.c:1881, 2189` 与 RM0433 硅片规则，`HAL_LTDC_ConfigLayer_NoReload()` 将 `CFBP` 固定写为 `ImageWidth * bpp`（无法表达 64 B 对齐填充步长，如 `width=200` → `stride=640 B`），且在其后、重载生效前严禁调用任何对 `CFBLR`/`CR` 做读-改-写的 `_NoReload` 接口（读取返回旧生效值而非新影子值，会擦除刚写入的 `LEN=1`/`CFBLL`）。因此 `ltdc_apply_layer_noreload()` 在 `HAL_LTDC_ConfigLayer_NoReload()` 之后：① 当 `fb->stride_bytes != active_bytes` 时，执行整寄存器非 RMW `WRITE_REG(LTDC_LAYER(&st->hltdc, hal_layer)->CFBLR, (((uint32_t)fb->stride_bytes << LTDC_LxCFBLR_CFBP_Pos) & LTDC_LxCFBLR_CFBP_Msk) \| ((cfbll << LTDC_LxCFBLR_CFBLL_Pos) & LTDC_LxCFBLR_CFBLL_Msk))`（`cfbll = active_bytes + 7u`）；② 最后执行整寄存器非 RMW `WRITE_REG(LTDC_LAYER(&st->hltdc, hal_layer)->CR, (uint32_t)LTDC_LxCR_LEN \| (layer->color_key_enable ? (uint32_t)LTDC_LxCR_COLKEN : 0u))`（同时写入 `LEN=1`、按需置位 `COLKEN` 并显式清零 `CLUTEN=0`）。 |
+| 硬件色键（Color Keying） | `HAL_LTDC_ConfigColorKeying_NoReload(&st->hltdc, layer->color_key_rgb888 & 0x00FFFFFFu, hal_layer)`（`CKCR` 整寄存器赋值，无 RMW，校验 `!= HAL_OK` → `OS_IO_ERROR`） | `COLKEN` 使能/清零统一收口在上述补位 #1 的整寄存器 `WRITE_REG(...->CR, ...)` 中，零 RMW |
 | 垂直消隐原子重载 | `__HAL_LTDC_CLEAR_FLAG(&st->hltdc, LTDC_FLAG_RR)` + `HAL_LTDC_Reload(&st->hltdc, LTDC_RELOAD_VERTICAL_BLANKING)` | 无（`HAL_LTDC_Reload` 自动使能 `LTDC_IT_RR` 并写 `SRCR`） |
 | 停机/故障立即重载 | `__HAL_LTDC_RELOAD_IMMEDIATE_CONFIG(&st->hltdc)`（不重新使能 `LTDC_IT_RR`） | 无 |
-| 中断标志读写、屏蔽与 ISR 退出屏障 | `__HAL_LTDC_GET_FLAG` / `__HAL_LTDC_GET_IT_SOURCE` / `__HAL_LTDC_CLEAR_FLAG` / `__HAL_LTDC_ENABLE_IT` / `__HAL_LTDC_DISABLE_IT` + ISR 写 `ICR` 后退出前执行 `__DSB()`（排空 Cortex-M7 APB3 写缓冲防背靠背假重入） | 优雅停机条件判定 `(st->layer_enabled_mask != 0u) \|\| (READ_BIT(ltdc->SRCR, LTDC_SRCR_VBR) != 0u)`（覆盖“仅 L1 异步禁用后立刻 `set_power(OFF)`”场景，确保仍等待 VBR 排空！） |
+| 中断标志读写、屏蔽与 ISR 退出屏障 | `__HAL_LTDC_GET_FLAG` / `__HAL_LTDC_GET_IT_SOURCE` / `__HAL_LTDC_CLEAR_FLAG` / `__HAL_LTDC_ENABLE_IT` / `__HAL_LTDC_DISABLE_IT`；`stm32h7_ltdc.c` ISR 不直接调用 `__DSB()`，Cortex-M7 AN321 退出中断 `__DSB()` 由共享 `stm32h7_irq_trampoline()`（`stm32h7_irq_provider.c:43`，与 [display-ltdc.md](display-ltdc.md) §5.4 一致）统一执行（排空 APB3 写缓冲防背靠背假重入） | 优雅停机条件判定 `(st->layer_enabled_mask != 0u) \|\| (st->pending_layer_mask != 0u) \|\| (READ_BIT(ltdc->SRCR, LTDC_SRCR_VBR) != 0u)`（覆盖“仅 L1 异步禁用后立刻 `set_power(OFF)`”场景，确保仍等待 VBR 排空！） |
 | AXI 总线读优先级 | 无 ST HAL/LL 接口 | **补位 #2（GPV QoS）**：`GPV->AXI_INI6_READ_QOS = 0x0Fu`（RM0433 无 HAL/LL GPV 封装，双层防 Underrun 必设） |
-| PLL3R 运行期分频校验 | `LL_RCC_PLL3_*` + `LL_RCC_PLL3P_IsEnabled()` / `LL_RCC_PLL3Q_IsEnabled()` | 无（顺手消除既有代码第 215 行裸读 `RCC->PLLCFGR`！） |
+| PLL3R 运行期分频校验与重配 | `pll3r_div == 0u` 时以 `LL_RCC_PLL3_IsReady()` / `LL_RCC_PLL3R_IsEnabled()` 校验就绪；非零时委托共享 `stm32h7_pll3r_reconfigure()`（`stm32h7_clock_query.c`）执行 PLL3 重配与 PLL3P/PLL3Q/外设核时钟复用器安全校验 | 无（消除裸读 `RCC->PLLCFGR`，与全局共享时钟守卫统一） |
 
 > **全批原子性与 ISR 安全性证明**：
-> 1. **两阶段全有或全无提交**：`stm32h7_ltdc_submit_layers()` 在 `spin_lock_irqsave(&st->lock)` 内先检查 `!st->stopping && st->scanning && st->clock_enabled`，然后**先循环完整预校验所有 `layers[0..layer_count-1]`**（`layer->layer_index < st->cfg->max_layers` 及 `validate_layer_hw()`），确认全批合法后再进入第二遍循环依次写影子寄存器，最后以 1 次 `HAL_LTDC_Reload(LTDC_RELOAD_VERTICAL_BLANKING)` 原子提交；任何 HAL 返回非 `HAL_OK` 均立即返回 `OS_IO_ERROR`。
+> 1. **两阶段全有或全无提交**：`stm32h7_ltdc_submit_layers()` 在 `spin_lock_irqsave(&st->lock)` 内先检查 `!st->stopping && st->scanning && st->clock_enabled`，然后**先调用 `ltdc_validate_batch()`（逐项执行 `ltdc_resolve_layer_hw()`）完整预校验所有 `layers[0..layer_count-1]`**（含 `layer->layer_index < st->cfg->max_layers` 与重复图层拦截），确认全批合法后再进入第二遍循环依次写影子寄存器，最后以 1 次 `HAL_LTDC_Reload(LTDC_RELOAD_VERTICAL_BLANKING)` 原子提交；任何 HAL 返回非 `HAL_OK` 均直接返回 `OS_IO_ERROR`（严禁在 `submit_layers()` 内同步重入 `os_display_backend_on_error()`，避免在已持 `priv->sync.session.lock` 时自死锁，故障由 `display_commit.c` 的 `latch_submit_io_fault_locked()` 或重载 ISR 统一锁存）。
 > 2. **ISR 安全与实测耗时**：核查 `stm32h7xx_hal_ltdc.c:1555-2064`，所有 `HAL_LTDC_*_NoReload` 与 `HAL_LTDC_Reload` 均无阻塞、无 `HAL_Delay`/`HAL_GetTick`、无堆分配；本驱动不调用 `HAL_LTDC_IRQHandler`，所有对 `st->hltdc` 的访问严格由 `st->lock` 串行化，故 `st->hltdc.Lock` 进出恒为 `HAL_UNLOCKED`。单层 `ConfigLayer_NoReload` + 步长/色键约 12–16 次 APB3 写入，在 480 MHz CPU / 120 MHz APB3 下耗时 **`~1.5–3 µs`**（占 16.67 ms 帧周期的 `< 0.02%`），双层合计 `< 6 µs`，完全满足 ISR 低延迟要求。
-> 3. **`layer_enabled_mask` 延迟清位**：仅启用层时在 `submit_layers()` 立即置位 `st->layer_enabled_mask |= (1u << idx)`；禁用层时交由 `stop_scanout()` 通过 `(st->layer_enabled_mask != 0u) || (READ_BIT(ltdc->SRCR, LTDC_SRCR_VBR) != 0u)` 兜底（或待 `RRIF` 到来后清位），保证“仅 L1 异步禁用后紧接 `set_power(OFF)`”绝不会漏等 VBR 停扫。
+> 3. **`layer_enabled_mask` / `pending_layer_mask` 延迟清位**：`submit_layers()` 更新 `st->pending_layer_mask = next_mask` 并将新启用层并入 `st->layer_enabled_mask |= next_mask`（禁用层保留旧位直至 `RRIF` 硬件重载完成才以 `st->pending_layer_mask` 覆盖）；`stop_scanout()` 统一以 `(st->layer_enabled_mask != 0u) || (st->pending_layer_mask != 0u) || (READ_BIT(ltdc->SRCR, LTDC_SRCR_VBR) != 0u)` 判定优雅 VBR 停扫，保证“仅 L1 异步禁用后紧接 `set_power(OFF)`”绝不会漏等 VBR 排空。
 > 4. **RM0433 影子寄存器读-改-写硅片陷阱（真机实测闭环）**：STM32H7 LTDC 影子寄存器（`LTDC_LxCR`、`LTDC_LxCFBLR` 等）**写入落入影子区、读取返回当前已重载的生效区**。在调用 `HAL_LTDC_ConfigLayer_NoReload()` 后、重载生效前，严禁再调用对 `CR`/`CFBLR` 执行 RMW 的 `_NoReload` 接口（`HAL_LTDC_SetPitch_NoReload`、`HAL_LTDC_Enable/DisableColorKeying_NoReload`、`HAL_LTDC_DisableCLUT_NoReload` 或 `MODIFY_REG`），否则会读回旧生效态的 `LEN=0`/`CFBLL=0` 并彻底擦除刚写入影子的 `LEN=1`/`CFBLL`；`LTDC_LxCR` 与步长覆盖后的 `LTDC_LxCFBLR` 必须以整寄存器 `WRITE_REG()` 一次性无 RMW 写入（`HAL_LTDC_ConfigColorKeying_NoReload` 对 `CKCR` 为整寄存器赋值，安全可用）。
 
 ### 4.2 像素格式支持升级（新增原生 16-bit Alpha 格式 `ARGB1555` / `ARGB4444`）
@@ -670,13 +685,13 @@ sequenceDiagram
    - 退出清理路径严格执行 `os_display_set_power(g_disp, OS_DISPLAY_POWER_OFF, dl)` → 释放全部 L0/L1 帧缓冲 → `os_display_close()` → `release_owned_sdram_heap()`（复用既有 `cmd_flip` 零泄漏清理纪律）；
    - **硬通过标准**：实测 **~60.0 FPS**、**`underrun == 0`**、**`tx_err == 0`**、**`drops == 0`（SYNC）**、肉眼无撕裂、HUD 窗口外 100% 清晰无黑边！
 2. **`rgb888` 模式（默认 24-bit `RGB888` L0 + `320×160 ARGB4444` L1，100 KB HUD）**：验证 24-bit 主层叠加 16-bit 4-bit Alpha HUD 稳定 60 FPS、`underrun == 0`；
-3. **`ckey` 模式（`RGB565` L1 写入 `0xF81F` 品红背景 + `color_key_enable = true, color_key_rgb888 = 0x00FF00FF`）**：验证 `RGB565` MSB 扩展色键与 `HAL_LTDC_ConfigColorKeying_NoReload` / `EnableColorKeying_NoReload` 真机镂空叠加效果；
+3. **`ckey` 模式（`RGB565` L1 写入 `0xF81F` 品红背景 + `color_key_enable = true, color_key_rgb888 = 0x00FF00FF`）**：验证 `RGB565` MSB 扩展色键与 `HAL_LTDC_ConfigColorKeying_NoReload` + 整寄存器 `WRITE_REG(LxCR, LTDC_LxCR_LEN | LTDC_LxCR_COLKEN)` 真机镂空叠加效果；
 4. **`display_test info`**：确认输出 `Capabilities: HW_SCANOUT|VSYNC|DIRTY_RECT|BACKLIGHT|BL_DIMMING|OVERLAY|COLOR_KEY`、`Formats` 含 `ARGB1555|ARGB4444`、`max_layers=2` 及 `active_layers=0x...`。
 
 ### 7.3 正交工作包拆分（`OVL-WP1..3`，零文件重叠）
 
 | 工作包 | 职责与严格文件边界 | 依赖 | 核心验收门槛 |
 | --- | --- | --- | --- |
-| **`OVL-WP1`**：内核显示多层框架 & Host 族模型 | `nuttx/include/nuttx/typed/display.h`<br>`nuttx/include/nuttx/typed/backend/display.h`<br>`nuttx/include/nuttx/typed/backend/display_storage.h`<br>`nuttx/drivers/typed/display/display.c`<br>`nuttx/drivers/typed/tests/test_display_family.c`<br>`nuttx/tools/CSConfig/Hosts/NuttX/Families/DisplayFamily.cs`<br>`nuttx/tools/CSConfig/Tests/DisplayFamilyChecks.cs` | 无（Gate A 批准后启动） | Host Clang ASan `test_display_family`（既有 + 13 项新增）100% 全绿；`DisplayFamilyChecks.cs` 全绿；`sim:nsh` 零警告通过 |
+| **`OVL-WP1`**：内核显示多层框架 & Host 族模型 | `nuttx/include/nuttx/typed/display.h`<br>`nuttx/include/nuttx/typed/backend/display.h`<br>`nuttx/include/nuttx/typed/backend/display_storage.h`<br>`nuttx/drivers/typed/display/display_internal.h`<br>`nuttx/drivers/typed/display/display_{core,commit,fb}.c`<br>`nuttx/drivers/typed/tests/test_display_family.c`<br>`nuttx/tools/CSConfig/Hosts/NuttX/Families/DisplayFamily.cs`<br>`nuttx/tools/CSConfig/Tests/DisplayFamilyChecks.cs` | 无（Gate A 批准后启动） | Host Clang ASan `test_display_family`（既有 + 13 项新增）100% 全绿；`DisplayFamilyChecks.cs` 全绿；`sim:nsh` 零警告通过 |
 | **`OVL-WP2`**：STM32H7 LTDC 双层 HAL 后端 & Host `Ltdc.cs` | `modules/ST/soc/stm32/h7/host/Ltdc.cs`<br>`modules/ST/soc/stm32/h7/native/include/stm32h7_ltdc.h`<br>`modules/ST/soc/stm32/h7/native/chip/typed/stm32h7_ltdc.c`<br>`modules/ST/soc/stm32/h7/host/tools/H743SocAndPll3Checks.cs` | `OVL-WP1` 头文件契约锁定 | `H743SocAndPll3Checks.cs` 全绿；`ics-stm32h743xi` 与 `ics-stm32h723zg` 零警告编通；`-fstack-usage` 全部改动函数 `< 512 B`；零无故裸寄存器 |
 | **`OVL-WP3`**：真板 `display_test overlay` 演示、文档/索引同步与实机验收 | `apps/testing/typed_display_test/typed_display_test_main.c`<br>`nuttx/Documentation/design/typed-driver-framework/designs/display-ltdc.md`（§4.1 状态指针同步）<br>`nuttx/Documentation/design/typed-driver-framework/API-INDEX.md`（同步公开新符号并通过 `check_typed_doc_symbols.py`） | `OVL-WP1` + `OVL-WP2` | `ics-stm32h743xi` 实机 `display_test overlay`（默认 / `async` / `rgb888` / `ckey`）60 FPS `underrun=0` / `tx_err=0`；全量主机测试 + `check_typed_doc_symbols.py` 全绿 + Gate B 双重独立代码美学复审 `>= 9.5/10 APPROVE` |

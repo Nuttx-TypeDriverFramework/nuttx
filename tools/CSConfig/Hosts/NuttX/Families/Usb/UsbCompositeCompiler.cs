@@ -200,17 +200,10 @@ public static class UsbCompositeCompiler
             return null;
         }
 
-        if (usbDev.MaxDeviceEndpoints < 2)
+        if (usbDev.MaxDeviceEndpoints < 2 || usbDev.MaxDeviceEndpoints > 16)
         {
             ctx.Error(devSrc, "OSCFG_VALUE_RANGE",
-                $"USB controller '{usbDev.Name}' MaxDeviceEndpoints ({usbDev.MaxDeviceEndpoints}) must be at least 2 (EP0 + >=1 data EP).");
-            failed = true;
-        }
-
-        if (usbDev.TotalFifoWords < 64)
-        {
-            ctx.Error(devSrc, "OSCFG_VALUE_RANGE",
-                $"USB controller '{usbDev.Name}' TotalFifoWords ({usbDev.TotalFifoWords}) must be at least 64 words.");
+                $"USB controller '{usbDev.Name}' MaxDeviceEndpoints ({usbDev.MaxDeviceEndpoints}) must be in [2, 16] (EP0 + 1..15 data EPs).");
             failed = true;
         }
 
@@ -454,13 +447,7 @@ public static class UsbCompositeCompiler
         }
         byte totalInterfaces = (byte)nextInterface;
 
-        // DWC2 4 KB FIFO budgeting (with manual gap-slot 16w padding).
         bool hsCapable = usbDev.Phy == UsbPhyKind.ExternalUlpiHs;
-        if (!ComputeFifoLayout(usbDev, slots, hsCapable, devSrc, ctx,
-                out ushort rxFifoWords, out ushort[] txFifoWords, out ushort totalFifoUsed, out ushort dmaOverhead))
-        {
-            return null;
-        }
 
         // String table construction (Index 0: LangID 0x0409, 1: Manufacturer, 2: Product, 3: DefaultSerial, 4+: Interfaces/MAC).
         var stringTable = new List<byte>(256);
@@ -576,6 +563,21 @@ public static class UsbCompositeCompiler
             outAllocations.Add((slot.Node, alloc));
         }
 
+        IUsbFifoPlan? fifoPlan = null;
+        if (usbDev.FifoPlanner is { } planner)
+        {
+            int errorsBefore = ctx.Errors.Count;
+            var planInput = new UsbFifoPlanInput(
+                Phy: usbDev.Phy,
+                Transport: usbDev.Transport,
+                HsCapable: hsCapable,
+                MaxDeviceEndpoints: usbDev.MaxDeviceEndpoints,
+                Allocations: allocDict);
+            fifoPlan = planner.Plan(planInput, ctx, devSrc, usbDev.Name);
+            if (ctx.Errors.Count > errorsBefore)
+                return null;
+        }
+
         return new CompiledUsbTopology(
             Phy: usbDev.Phy,
             Transport: usbDev.Transport,
@@ -588,132 +590,8 @@ public static class UsbCompositeCompiler
             BosDesc: bosDesc,
             MsOs20Desc: msos20Desc,
             StringTable: stringTable.ToArray(),
-            RxFifoWords: rxFifoWords,
-            TxFifoWords: txFifoWords,
-            TotalAllocatedFifoWords: totalFifoUsed,
-            DmaOverheadWords: dmaOverhead,
-            Allocations: allocDict);
-    }
-
-    private static bool ComputeFifoLayout(
-        IUsbDeviceNode usbDev,
-        List<MutableFunctionSlot> slots,
-        bool isHs,
-        SourceRef devSrc,
-        ValidationContext ctx,
-        out ushort rxFifoWords,
-        out ushort[] txFifoWords,
-        out ushort totalUsedWords,
-        out ushort dmaOverheadWords)
-    {
-        rxFifoWords = 0;
-        txFifoWords = [];
-        totalUsedWords = 0;
-        dmaOverheadWords = usbDev.Transport == TransportMode.Dma
-            ? UsbDescriptorLimits.Dwc2DmaOverheadWords
-            : (ushort)0;
-
-        byte maxInEp = 0;
-        var outEpNumbers = new HashSet<byte> { 0 };
-        var inEpMeta = new Dictionary<byte, (ushort Mps, UsbFunctionKind Kind, bool IsInt)>();
-
-        ushort bulkMps = isHs ? UsbDescriptorLimits.HsMaxPacketSize : UsbDescriptorLimits.FsMaxPacketSize;
-        foreach (var slot in slots)
-        {
-            if (slot.EpIntIn > 0)
-            {
-                if (slot.EpIntIn > maxInEp) maxInEp = slot.EpIntIn;
-                inEpMeta[slot.EpIntIn] = (UsbDescriptorLimits.IntMaxPacketSize, slot.Node.FunctionKind, true);
-            }
-            if (slot.EpBulkIn > 0)
-            {
-                if (slot.EpBulkIn > maxInEp) maxInEp = slot.EpBulkIn;
-                inEpMeta[slot.EpBulkIn] = (bulkMps, slot.Node.FunctionKind, false);
-            }
-            if (slot.EpBulkOut > 0)
-            {
-                outEpNumbers.Add(slot.EpBulkOut);
-            }
-        }
-
-        int txCount = maxInEp + 1;
-        ushort maxOutMps = outEpNumbers.Count > 1 ? bulkMps : UsbDescriptorLimits.FsMaxPacketSize;
-        int maxOutMpsWords = (maxOutMps + 3) / 4;
-        int rxMin = 10 + 1 + 2 * (maxOutMpsWords + 1) + 2 * outEpNumbers.Count;
-
-        // Preferred vs minimum-legal FIFO depths per design §3.3.
-        int rxPref = isHs
-            ? AlignUp(rxMin, 8)
-            : Math.Max(AlignUp(rxMin, 8), 224);
-
-        var txPref = new ushort[txCount];
-        var txMin = new ushort[txCount];
-
-        // EP0 IN
-        txPref[0] = isHs ? (ushort)32 : (ushort)64;
-        txMin[0] = UsbDescriptorLimits.Dwc2MinTxFifoWords;
-
-        for (int ep = 1; ep < txCount; ep++)
-        {
-            if (inEpMeta.TryGetValue((byte)ep, out var info))
-            {
-                int mpsWords = (info.Mps + 3) / 4;
-                int minW = Math.Max(UsbDescriptorLimits.Dwc2MinTxFifoWords, mpsWords);
-                int prefW;
-                if (info.IsInt)
-                {
-                    prefW = UsbDescriptorLimits.Dwc2MinTxFifoWords;
-                }
-                else if (isHs)
-                {
-                    prefW = Math.Max(UsbDescriptorLimits.Dwc2MinTxFifoWords, mpsWords); // 128w for 512B
-                }
-                else
-                {
-                    // FS preferred buffering: CDC-ACM 64w, Bulk/NCM/MSC 128w (double/multi-packet buffered).
-                    prefW = info.Kind == UsbFunctionKind.CdcAcm ? 64 : 128;
-                }
-
-                txMin[ep] = checked((ushort)minW);
-                txPref[ep] = checked((ushort)Math.Max(minW, prefW));
-            }
-            else
-            {
-                // Manual gap slot: MUST receive minimum valid DWC2 TxFIFO depth of 16 words and count toward budget.
-                txMin[ep] = UsbDescriptorLimits.Dwc2MinTxFifoWords;
-                txPref[ep] = UsbDescriptorLimits.Dwc2MinTxFifoWords;
-            }
-        }
-
-        int availableWords = usbDev.TotalFifoWords - dmaOverheadWords;
-        int prefSum = rxPref;
-        int minSum = rxMin;
-        for (int i = 0; i < txCount; i++)
-        {
-            prefSum += txPref[i];
-            minSum += txMin[i];
-        }
-
-        if (minSum > availableWords)
-        {
-            ctx.Error(devSrc, "OSCFG_USB_FIFO_OVERFLOW",
-                $"USB controller '{usbDev.Name}' ({usbDev.Phy}, {usbDev.Transport}) minimum FIFO requirement ({minSum} words + {dmaOverheadWords} DMA overhead = {minSum + dmaOverheadWords} words) exceeds chip FIFO budget ({usbDev.TotalFifoWords} words; tx_fifo_count={txCount}).");
-            return false;
-        }
-
-        if (prefSum <= availableWords)
-        {
-            rxFifoWords = checked((ushort)rxPref);
-            txFifoWords = txPref;
-            totalUsedWords = checked((ushort)prefSum);
-            return true;
-        }
-
-        // Preferred exceeds budget, but minimum fits: use minimum legal depths.
-        rxFifoWords = checked((ushort)rxMin);
-        txFifoWords = txMin;
-        totalUsedWords = checked((ushort)minSum);
-        return true;
+            Allocations: allocDict,
+            FifoPlan: fifoPlan);
     }
 
     private static byte[] BuildDeviceDescriptor(
@@ -1147,8 +1025,6 @@ public static class UsbCompositeCompiler
         return 0;
     }
 
-    private static int AlignUp(int value, int align) => ((value + align - 1) / align) * align;
-
     private static void AppendU16Le(List<byte> buf, ushort val)
     {
         buf.Add((byte)(val & 0xFF));
@@ -1172,6 +1048,6 @@ public static class UsbCompositeCompiler
     private static SourceRef NormalizeSrc(SourceRef? src, string fallbackFile, string? fallbackMember, string? sourceRootDirectory)
     {
         SourceRef raw = src ?? new SourceRef(fallbackFile, string.IsNullOrWhiteSpace(fallbackMember) ? "Devices" : fallbackMember);
-        return DiagnosticFormatter.NormalizeSourceRef(raw, sourceRootDirectory);
+        return raw.Normalize(sourceRootDirectory);
     }
 }

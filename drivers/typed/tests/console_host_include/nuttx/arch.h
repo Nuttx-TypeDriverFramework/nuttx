@@ -1,0 +1,6 @@
+#ifndef __CONSOLE_HOST_INCLUDE_NUTTX_ARCH_H
+#define __CONSOLE_HOST_INCLUDE_NUTTX_ARCH_H
+
+int up_putc(int ch);
+
+#endif /* __CONSOLE_HOST_INCLUDE_NUTTX_ARCH_H */

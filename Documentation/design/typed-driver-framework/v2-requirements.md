@@ -56,7 +56,7 @@
 | DEC-14 | **别名**：对齐 Linux 设备树的 `aliases` 与 `chosen`。别名的名字和外设族在编译期固定（应用代码使用它们），别名指向哪个物理设备由 DTB 决定。 |
 | DEC-15 | **配置的归属**：设备级参数（波特率、接收模式、缓冲区大小、是否使用 DMA）写在 `board.cs` 的设备声明上，随 DTB 下发；内核软件配置属于 CSConfig。`board.cs` 中禁止出现按配置名的分支（`ConfigName`）。 |
 | DEC-16 | **全面消除裸 `void*` 类型擦除，串口接收直接拷入用户 `buf`**：字节缓冲区参数一律使用 `uint8_t *` / `const uint8_t *`；后端接口与事件监听器统一使用侵入式基类结构体指针（配合 `OS_CONTAINER_OF` 还原具体结构体），驱动与应用 C 代码零 `void*`。串口接收废除 `lease / view / release` 零拷贝租约三件套，统一由 `os_uart_read` 安全拷入用户的 `uint8_t *buf` 后交由用户自由处理。 |
-| DEC-17 | **禁止实现或引入任何 poll/select 式的多路等待机制**。`/dev/console` 适配器保留上游所需的标准字符设备行为，这是唯一的例外。 |
+| DEC-17 | **禁止为物理外设引入 POSIX VFS `poll`/`select` 及 `fd` 多路等待机制**。`/dev/console` 适配器保留上游所需的标准字符设备行为，是唯一的 VFS 字符设备例外；多事件源汇聚统一由零 VFS、零堆、强类型 $O(1)$ 侵入式 `os_waitset`（`<nuttx/typed/waitset.h>`、`<nuttx/typed/waitset_adapters.h>`、`drivers/typed/core/waitset.c`）提供。 |
 
 ---
 
@@ -71,7 +71,7 @@
 | 别名 | 应用面向的设备名字，如 `modbus`。对应 Linux 设备树的 `aliases`；控制台对应 `chosen` |
 | 物理设备 | DTB 中的一个设备节点，如 `uart3`（USART3） |
 | Provider | 全芯片共享的基础设施控制器：时钟（RCC）、引脚（GPIO）、中断（NVIC）、DMA |
-| 外设族 | 一类外设的通用运行时和 API，如 UART（`OS_FAMILY_UART`）、SPI（`OS_FAMILY_SPI`）、I2C（`OS_FAMILY_I2C`）、裸 Flash 存储 MTD（`OS_FAMILY_MTD`）及自带内部 FTL 的托管块存储 BLOCK（`OS_FAMILY_BLOCK`） |
+| 外设族 | 一类外设的通用运行时和强类型 API（`os_family_kind` 完整目录共 26 个已落地外设族，外加非族基础设备标记 `OS_FAMILY_NONE`）：通信总线与网络 `OS_FAMILY_UART`/`OS_FAMILY_SPI`/`OS_FAMILY_I2C`/`OS_FAMILY_CAN`/`OS_FAMILY_ETH`、存储双轨 `OS_FAMILY_MTD`/`OS_FAMILY_BLOCK`、复合 USB 栈 `OS_FAMILY_USB_DEV`/`OS_FAMILY_USB_SERIAL`/`OS_FAMILY_USB_BULK`/`OS_FAMILY_USB_MSC`/`OS_FAMILY_USB_NET`、数字与模拟 I/O `OS_FAMILY_GPIO`/`OS_FAMILY_PWM`/`OS_FAMILY_TIMER`/`OS_FAMILY_ADC`/`OS_FAMILY_ADC_STREAM`/`OS_FAMILY_DAC`、人机与图形媒体 `OS_FAMILY_DISPLAY`/`OS_FAMILY_GFX2D`/`OS_FAMILY_JPEG`/`OS_FAMILY_INPUT`（共享跨族像素缓冲抽象 `os_surface` `<nuttx/typed/surface.h>`），以及系统设施 `OS_FAMILY_RTC`/`OS_FAMILY_WDT`/`OS_FAMILY_CRC`/`OS_FAMILY_RNG`；另配核心零 VFS 多路等待原语 `os_waitset`（`<nuttx/typed/waitset.h>`） |
 | 族包 | Host 侧每个外设族对应的 C# 代码，负责族配置、存储需求和配置依赖推导 |
 | `CValue` | Host 侧描述“C 常量初始化器”的带类型数据模型 |
 
@@ -246,7 +246,7 @@ public sealed record CStr(string Value) : CValue;
 public sealed record CIdent(string Name, string? Header = null) : CValue;        // 枚举或官方头文件宏常量
 public sealed record CStruct(CType Type, IReadOnlyList<CField> Fields) : CValue; // 输出指定成员初始化器
 public sealed record CField(string Name, CValue Value);
-public sealed record CArray(CType Element, IReadOnlyList<CValue> Items) : CValue;
+public sealed record CArray(CType Element, IReadOnlyList<CValue> Items, string? CountField = null) : CValue; // 可选 NuttX 无关 CountField：发射 os_dtb_field_desc.count_field_idx_plus1 供 DTB 索引数组解码校验
 public sealed record CNull : CValue;
 public sealed record CRefNode(IDeviceNode Node) : CValue;
 public sealed record CRefProvider(IProviderNode Provider) : CValue;
@@ -484,7 +484,7 @@ os_platform_boot_late(partition_blob, partition_bytes, desc):
 ```
 
 - **DTB 是不可信输入**：上面所有检查都必须在固件中执行，不能因为 Host 已经检查过就省略。
-- 解码器只能使用静态内存；它必须可以在 Host 上编译，用于单元测试和模糊测试（见 8.1）。
+- 全部持久设备描述符、配置结构体与族静态存储池均由编译期静态 arena/静态池承载，启动期 DTB 解码器允许使用有界、纯元数据的临时堆缓冲（`os_typed_zalloc`，解码退出前立即释放，与 [PRODUCT-ARCHITECTURE.md](PRODUCT-ARCHITECTURE.md) 第 5 章第 9 条一致）；解码器必须可以在 Host 上编译，用于单元测试和模糊测试（见 8.1）。
 
 ### 6.5 UART 应用 API（`uart.h`）
 
@@ -570,16 +570,18 @@ typedef struct os_uart_backend_ops {
 
 struct os_uart_backend {
   const os_uart_backend_ops *ops;
+  os_uart_port *owner;
 };
 
-os_uart_port *os_uart_backend_register(const os_device_desc *dev, os_uart_backend *hw);
+os_result os_uart_register_device(const os_device_desc *dev, os_uart_backend *hw);
 void os_uart_backend_rx_push(os_uart_port *port, const uint8_t *data, uint32_t len, uint32_t flags);
 void os_uart_backend_rx_event(os_uart_port *port, uint32_t flags);    /* ISR：半传输/传输完成/IDLE/错误 */
 void os_uart_backend_tx_done(os_uart_port *port);                     /* ISR：当前发送步或整包完成 */
 ```
 
 - 后端接口全程使用侵入式 `os_uart_backend *` 与 `uint8_t *`，**彻底消除 `void *`**；非 DMA 路径按 [ADR-005](adr/ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md) 细化为 `poll`（线程态开中断轮询）与 `irq`（硬件中断）槽位，与 `dma` 构成三态后端槽位（芯片驱动可按能力填子集，未支持槽位留 `NULL` 由构建期静态拦截）。
-- 所有 ISR 回调都以 `os_uart_port *` 作为参数，不得按设备 ID 查找。
+- 全框架 22 个硬件族统一采用 `os_result os_<fam>_register_device(const os_device_desc *dev, os_<fam>_backend *hw)` 并在 `hw->owner` 记录反向归属指针（USB 类驱动通过 `probe()` 接入、`sdmmc` 协议核通过 `os_sdmmc_slot_init()` 接入；`os_usb_udc_backend` / `os_usb_udc_backend_ops` 为唯一 UDC 角色命名例外）。
+- 所有 ISR 回调都以 `os_uart_port *`（由 `hw->owner` 或 `dev->runtime` 获取）作为参数，不得按设备 ID 查找。
 - 硬件能力通过 Host 生成到 `FamilyConfig` 里，运行期不再调用 `describe`。
 
 ### 6.7 `/dev/console`
@@ -698,7 +700,7 @@ void os_uart_backend_tx_done(os_uart_port *port);                     /* ISR：�
 | **ST 芯片三层 C# 模型与原厂数据源** | `modules/ST/soc/stm32/h7/devicetree/`、`Stm32HalInitGenerator.cs`、`GeneratedHal.g.cs` | Series → Line → Package、ST 官方引脚 XML（SHA-256 校验）、AF 表、PLL 时钟树物理校验算法 **100% 保留复用** |
 | **CSConfig 求解引擎、语法转换、缓存与 UI** | `nuttx/tools/CSConfig/`（`RuleGraph`、`BranchBinder`、`<build>/tools/cache`、Write-If-Changed、`Wpf`、`Convert/convert.py`） | **完整保留** `if (Symbols.X.Value)` 语法、`BranchBinder`、响应式求解图、本地哈希缓存与同步转换器；只做模块边界解耦与新硬件事实接入 |
 | **标准 FDT 编解码底座** | `DtbWriter.cs`、`PlatformDtbWriter.cs`、`FdtDecoder.cs` | 直接输出并校验 100% 纯标准 FDT（`0xd00dfeed`，根节点含整包 `crc32`、`format-version` 与 `firmware-fingerprint`） |
-| **DMA 窗口算法与硬件 Cache 实况回读** | `drivers/typed/platform/dma.c`、`stm32h7_cache.c` | 窗口可达性判断、Cache Line 对齐检查、实时回读 `SCB`/`MPU` 寄存器核验策略的核心逻辑保留，在此基础上消除 `void*` 并扩充多域池与分片 Bounce |
+| **DMA 窗口算法与硬件 Cache 实况回读** | `drivers/typed/platform/dma_{heap,map,topology}.c`、`stm32h7_cache.c` | 窗口可达性判断、Cache Line 对齐检查、实时回读 `SCB`/`MPU` 寄存器核验策略的核心逻辑保留，在此基础上消除 `void*` 并扩充多域池与分片 Bounce |
 | **STM32H7 底层启动与 4 个共享 Provider 硬件逻辑** | `stm32h7_start.c`、`stm32h723_clock.c`、`stm32h7_{rcc,gpio,irq,dma}_provider.c`、`stm32h7_uart_early.c` | 供电握手、VOS0 切换、DWT 早期计时、GPIO `claimed_mask` 原子仲裁、IRQ 优先级检查、`HAL_UART_Init`/FIFO/早期控制台平滑交接等硬件操作**全部保留**，仅将外层包装替换为强类型宏与循环 DMA |
 | **Console 软件 TTY 行规程与分级启动机制** | `drivers/typed/console/console.c`、`drivers/typed/platform/boot.c` | `console.c` 的 TTY 行规程与 `syslog`/panic 回退逻辑保留 90%（仅把底层读写换成 `os_uart_read` + `os_uart_listener`）；`boot.c` 的分级启动、父节点就绪门控、会话停泊时钟省电机制保留 |
 

@@ -154,11 +154,16 @@ typedef struct os_watcher_node
 {
   uintptr_t priv_ptr;
   uint32_t  priv_state[2];
+  uintptr_t priv_owner;
 } os_watcher_node;
 
 uint64_t os_typed_now_ns(void);
 void os_typed_sleep_us(uint32_t us);
-os_deadline os_deadline_after_ms(uint32_t ms);
+
+static inline uint64_t os_typed_freq_hz_to_period_ns(uint64_t hz)
+{
+  return (hz == 0u) ? 0u : (UINT64_C(1000000000) / hz);
+}
 
 static inline os_deadline os_typed_deadline_after_ms(uint32_t ms)
 {

@@ -38,18 +38,16 @@ public static class PosixVfs
         new(target, path, new SourceRef(file, member));
 }
 
-public sealed class BlockFamily : IFamilyPackage
+public sealed class BlockFamily : StoragePoolFamilyPackageBase
 {
     public const string DevicesBudgetKey = "devices";
     public const string BounceBytesBudgetKey = "bounceBytes";
 
     public const uint SectorBytes = 512u;
-    public const uint BouncePoolAlignBytes = 64u;
     public const uint DefaultBounceSectors = 8u;
     public const uint MinBounceSectors = 2u;
     public const uint MaxBounceSectors = 128u;
 
-    private static readonly CType U8Type = new("uint8_t", "<stdint.h>");
     private static readonly CType FamilyConfigStructType =
         new("os_block_family_config_t", "<nuttx/typed/backend/block.h>");
 
@@ -59,7 +57,7 @@ public sealed class BlockFamily : IFamilyPackage
             new CField("vfs_path", new CStr(string.Empty)),
             new CField(
                 "bounce_buf",
-                new CRefStorage(new StorageRequest("proto_block_bounce", DefaultBounceSectors * SectorBytes, BouncePoolAlignBytes))),
+                new CRefStorage(new StorageRequest("proto_block_bounce", DefaultBounceSectors * SectorBytes, ChipCacheGeometry.MinDmaAlignBytes))),
             new CField("bounce_bytes", new CInt(DefaultBounceSectors * SectorBytes, CIntKind.U32)),
             new CField("max_hz", new CInt(50_000_000u, CIntKind.U32)),
             new CField("dma", FamilyDmaCaps.SchemaPrototype)
@@ -78,21 +76,119 @@ public sealed class BlockFamily : IFamilyPackage
 
     private BlockFamily() { }
 
-    public FamilyRef Family => Ref;
+    public override FamilyRef Family => Ref;
 
-    public string CFamilyEnumMacro => "OS_FAMILY_BLOCK";
+    public override string CFamilyEnumMacro => "OS_FAMILY_BLOCK";
 
-    public bool IsSessionParked => true;
+    protected override string DisplayName => "Block";
 
-    public string? ResetFunction => "os_block_family_reset";
+    protected override string StorageBudgetKey => BounceBytesBudgetKey;
 
-    public string? PostBootFunction => "os_block_automount_boot";
+    protected override string StoragePoolSymbol => "g_os_block_bounce_pool";
 
-    public string? PosixBridgePathFunction => "os_block_posix_bridge_path";
+    protected override string SubsetDeviceNoun => "block device(s)";
 
-    public int TeardownOrder => 31;
+    protected override string SubsetStorageNoun => "block bounce byte(s)";
 
-    public string? DescribeDevice(IDeviceNode node)
+    protected override string ZeroDeviceNoun => "block devices";
+
+    public override bool IsSessionParked => true;
+
+    public override string? ResetFunction => "os_block_family_reset";
+
+    public override string? PostBootFunction => "os_block_automount_boot";
+
+    public override string? PosixBridgePathFunction => "os_block_posix_bridge_path";
+
+    public override int TeardownOrder => 31;
+
+    protected override uint GetDefaultStorageBytesPerDevice(uint effectiveAlign) =>
+        DefaultBounceSectors * SectorBytes;
+
+    protected override ulong GetAlsoSupportDefaultStorageBytes(
+        DriverSupport support,
+        ulong supDevices64,
+        uint effectiveAlign) =>
+        SupportUsesDma(support)
+            ? SaturatingMul(supDevices64, DefaultBounceSectors * SectorBytes)
+            : 0UL;
+
+    protected override bool ShouldScaleStorageForExtraDevices(
+        IReadOnlyList<IDeviceNode> mainDevices,
+        IReadOnlyList<DriverSupport> alsoSupport,
+        uint minStorageBytes) =>
+        minStorageBytes > 0u ||
+        mainDevices.Any(d => MatchesFamily(d.Family) && d is IDmaTransportNode { UsesDmaTransport: true }) ||
+        alsoSupport.Any(sup => MatchesFamily(sup.Driver.Family) && SupportUsesDma(sup));
+
+    protected override void ValidateAlsoSupportStorageBytes(
+        DriverSupport support,
+        ulong supDevices64,
+        ulong supStorage64,
+        uint effectiveAlign,
+        SourceRef supSrc,
+        ValidationContext ctx)
+    {
+        ulong maxPerEntryBounce64 = SaturatingMul(supDevices64, (ulong)MaxBounceSectors * SectorBytes);
+
+        if (support.RequestedTransports is { Count: > 0 } reqModes &&
+            !reqModes.Contains(TransportMode.Dma) &&
+            supStorage64 > 0UL)
+        {
+            ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
+                $"Block Firmware.AlsoSupport bounceBytes ({supStorage64}) must be 0 when DMA transport is not requested.");
+        }
+        else if (supStorage64 > uint.MaxValue)
+        {
+            ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
+                $"Block Firmware.AlsoSupport bounceBytes ({supStorage64}) exceeds 32-bit pool limit ({uint.MaxValue} bytes).");
+        }
+        else if (supStorage64 > 0UL &&
+                 (supStorage64 < (ulong)MinBounceSectors * SectorBytes || (supStorage64 % SectorBytes) != 0UL))
+        {
+            ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
+                $"Block Firmware.AlsoSupport bounceBytes ({supStorage64}) must be 0 or an integer multiple of {SectorBytes} bytes (>= {MinBounceSectors * SectorBytes} bytes).");
+        }
+        else if (supStorage64 > 0UL && effectiveAlign > SectorBytes && (supStorage64 % effectiveAlign) != 0UL)
+        {
+            ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
+                $"Block Firmware.AlsoSupport bounceBytes ({supStorage64}) must be a multiple of {effectiveAlign} bytes.");
+        }
+        else if (supDevices64 > 0UL && supStorage64 > maxPerEntryBounce64)
+        {
+            ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
+                $"Block Firmware.AlsoSupport bounceBytes ({supStorage64}) exceeds {MaxBounceSectors} sectors ({MaxBounceSectors * SectorBytes} bytes) per device.");
+        }
+    }
+
+    protected override bool ValidateExplicitCapacityStorageBytes(
+        uint value,
+        uint effectiveAlign,
+        SourceRef src,
+        ValidationContext ctx)
+    {
+        if (value > 0u && (value < MinBounceSectors * SectorBytes || (value % SectorBytes) != 0u))
+        {
+            ctx.Error(src, "OSCFG_DMA_DOMAIN",
+                $"Block Firmware.Capacity bounceBytes ({value}) must be 0 or an integer multiple of {SectorBytes} bytes (>= {MinBounceSectors * SectorBytes} bytes).");
+            return false;
+        }
+
+        if (value > 0u && effectiveAlign > SectorBytes && (value % effectiveAlign) != 0u)
+        {
+            ctx.Error(src, "OSCFG_DMA_DOMAIN",
+                $"Block Firmware.Capacity bounceBytes ({value}) must be a multiple of {effectiveAlign} bytes.");
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool SupportUsesDma(DriverSupport sup) =>
+        sup.ExtraConfigSymbols?.Contains("OS_DMA", StringComparer.Ordinal) == true ||
+        sup.RequestedTransports?.Contains(TransportMode.Dma) == true;
+
+    public override string? DescribeDevice(IDeviceNode node)
     {
         if (node is SdmmcSlotNodeBase sdmmc)
         {
@@ -221,311 +317,7 @@ public sealed class BlockFamily : IFamilyPackage
         return new FamilyCapacity(Ref, limits, new SourceRef(file, member));
     }
 
-    public IReadOnlyDictionary<string, uint> AggregateUsage(IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(devices);
-        var (count64, bounceBytes64) = AggregateUsage64(devices);
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = (uint)Math.Min(count64, uint.MaxValue),
-            [BounceBytesBudgetKey] = (uint)Math.Min(bounceBytes64, uint.MaxValue)
-        };
-    }
-
-    private static (ulong Devices, ulong BounceBytes) AggregateUsage64(IEnumerable<IDeviceNode> devices)
-    {
-        ulong count = 0UL;
-        ulong bounceBytes = 0UL;
-
-        foreach (var device in devices)
-        {
-            if (!IsBlockFamily(device.Family))
-                continue;
-
-            count++;
-            foreach (var st in device.Storage)
-            {
-                if (st is not null && string.IsNullOrWhiteSpace(st.MemoryDomain))
-                    bounceBytes += st.Bytes;
-            }
-        }
-
-        return (count, bounceBytes);
-    }
-
-    public IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource = null)
-    {
-        ArgumentNullException.ThrowIfNull(mainDevices);
-        ArgumentNullException.ThrowIfNull(alsoSupport);
-        ArgumentNullException.ThrowIfNull(explicitCapacities);
-        ArgumentNullException.ThrowIfNull(ctx);
-
-        var defaultSrc = defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-        var (minDevices64, minBounceBytes64) = AggregateUsage64(mainDevices);
-        bool anyMainBlockUsesDma = mainDevices.Any(
-            d => IsBlockFamily(d.Family) && d is IDmaTransportNode { UsesDmaTransport: true });
-        bool anyAlsoSupportUsesDma = false;
-
-        foreach (var sup in alsoSupport)
-        {
-            if (!IsBlockFamily(sup.Driver.Family))
-                continue;
-
-            var supSrc = sup.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.AlsoSupport");
-            if (sup.MaxDevices == 0u)
-            {
-                ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                    $"Block Firmware.AlsoSupport MaxDevices for driver '{sup.Driver.Symbol}' must be greater than 0.");
-            }
-
-            ulong supDevices64 = sup.MaxDevices;
-            if (sup.Budgets is not null && sup.Budgets.TryGetValue(DevicesBudgetKey, out uint explicitSupDevs))
-            {
-                if (explicitSupDevs != sup.MaxDevices)
-                {
-                    ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                        $"Block Firmware.AlsoSupport devices budget ({explicitSupDevs}) must match MaxDevices ({sup.MaxDevices}).");
-                }
-                supDevices64 = Math.Max(supDevices64, explicitSupDevs);
-            }
-            minDevices64 += supDevices64;
-
-            bool supUsesDma =
-                sup.ExtraConfigSymbols?.Contains("OS_DMA", StringComparer.Ordinal) == true ||
-                sup.RequestedTransports?.Contains(TransportMode.Dma) == true;
-            if (supUsesDma)
-                anyAlsoSupportUsesDma = true;
-
-            ulong supBounce64 = sup.Budgets is not null && sup.Budgets.TryGetValue(BounceBytesBudgetKey, out uint b)
-                ? b
-                : (supUsesDma ? supDevices64 * DefaultBounceSectors * SectorBytes : 0UL);
-
-            ulong maxPerEntryBounce64 = supDevices64 * MaxBounceSectors * SectorBytes;
-
-            if (sup.RequestedTransports is { Count: > 0 } reqModes &&
-                !reqModes.Contains(TransportMode.Dma) &&
-                supBounce64 > 0UL)
-            {
-                ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
-                    $"Block Firmware.AlsoSupport bounceBytes ({supBounce64}) must be 0 when DMA transport is not requested.");
-            }
-            else if (supBounce64 > uint.MaxValue)
-            {
-                ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
-                    $"Block Firmware.AlsoSupport bounceBytes ({supBounce64}) exceeds 32-bit pool limit ({uint.MaxValue} bytes).");
-            }
-            else if (supBounce64 > 0UL &&
-                     (supBounce64 < (ulong)MinBounceSectors * SectorBytes || (supBounce64 % SectorBytes) != 0UL))
-            {
-                ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
-                    $"Block Firmware.AlsoSupport bounceBytes ({supBounce64}) must be 0 or an integer multiple of {SectorBytes} bytes (>= {MinBounceSectors * SectorBytes} bytes).");
-            }
-            else if (supDevices64 > 0UL && supBounce64 > maxPerEntryBounce64)
-            {
-                ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
-                    $"Block Firmware.AlsoSupport bounceBytes ({supBounce64}) exceeds {MaxBounceSectors} sectors ({MaxBounceSectors * SectorBytes} bytes) per device.");
-            }
-
-            minBounceBytes64 += supBounce64;
-
-            if (sup.Budgets is not null)
-            {
-                foreach (var key in sup.Budgets.Keys)
-                {
-                    if (key is not (DevicesBudgetKey or BounceBytesBudgetKey))
-                    {
-                        ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                            $"Unknown Block AlsoSupport budget key '{key}'. Expected '{DevicesBudgetKey}' or '{BounceBytesBudgetKey}'.");
-                    }
-                }
-            }
-        }
-
-        if (minDevices64 > uint.MaxValue)
-        {
-            ctx.Error(defaultSrc, "OSCFG_CONFIG_MISSING",
-                $"Total Block devices requirement ({minDevices64}) exceeds 32-bit firmware capacity limit ({uint.MaxValue}).");
-            minDevices64 = uint.MaxValue;
-        }
-
-        if (minBounceBytes64 > uint.MaxValue)
-        {
-            ctx.Error(defaultSrc, "OSCFG_DMA_DOMAIN",
-                $"Total Block bounceBytes requirement ({minBounceBytes64}) exceeds 32-bit firmware pool limit ({uint.MaxValue} bytes).");
-            minBounceBytes64 = uint.MaxValue;
-        }
-
-        uint minDevices = (uint)minDevices64;
-        uint minBounceBytes = (uint)minBounceBytes64;
-        uint finalDevices = minDevices;
-        uint finalBounceBytes = minBounceBytes;
-        bool hasExplicitBounceBytes = false;
-
-        foreach (var cap in explicitCapacities)
-        {
-            if (!IsBlockFamily(cap.Family) || cap.Limits is null)
-                continue;
-
-            var src = cap.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-            foreach (var (key, value) in cap.Limits)
-            {
-                if (key == DevicesBudgetKey)
-                {
-                    if (value < minDevices)
-                    {
-                        ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                            $"Block Firmware.Capacity devices ({value}) cannot be less than main board + AlsoSupport requirement ({minDevices}).");
-                    }
-                    else
-                    {
-                        finalDevices = Math.Max(finalDevices, value);
-                    }
-                }
-                else if (key == BounceBytesBudgetKey)
-                {
-                    hasExplicitBounceBytes = true;
-                    if (value > 0u && (value < MinBounceSectors * SectorBytes || (value % SectorBytes) != 0u))
-                    {
-                        ctx.Error(src, "OSCFG_DMA_DOMAIN",
-                            $"Block Firmware.Capacity bounceBytes ({value}) must be 0 or an integer multiple of {SectorBytes} bytes (>= {MinBounceSectors * SectorBytes} bytes).");
-                    }
-                    else if (value < minBounceBytes)
-                    {
-                        ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                            $"Block Firmware.Capacity bounceBytes ({value}) cannot be less than main board + AlsoSupport requirement ({minBounceBytes}).");
-                    }
-                    else
-                    {
-                        finalBounceBytes = Math.Max(finalBounceBytes, value);
-                    }
-                }
-                else
-                {
-                    ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                        $"Unknown Block capacity budget key '{key}'. Expected '{DevicesBudgetKey}' or '{BounceBytesBudgetKey}'.");
-                }
-            }
-        }
-
-        // [EXP-08] Scale default bounceBytes for extra device slots ONLY when block DMA is used.
-        bool blockUsesDma = minBounceBytes > 0u || anyMainBlockUsesDma || anyAlsoSupportUsesDma;
-        if (!hasExplicitBounceBytes && finalDevices > minDevices && blockUsesDma)
-        {
-            ulong scaledBounce64 = (ulong)finalBounceBytes +
-                (ulong)(finalDevices - minDevices) * DefaultBounceSectors * SectorBytes;
-            if (scaledBounce64 > uint.MaxValue)
-            {
-                ctx.Error(defaultSrc, "OSCFG_DMA_DOMAIN",
-                    $"Total Block bounceBytes requirement ({scaledBounce64}) exceeds 32-bit firmware pool limit ({uint.MaxValue} bytes).");
-                finalBounceBytes = uint.MaxValue;
-            }
-            else
-            {
-                finalBounceBytes = (uint)scaledBounce64;
-            }
-        }
-
-        if (finalDevices == 0u && finalBounceBytes > 0u)
-        {
-            ctx.Error(defaultSrc, "OSCFG_CONFIG_MISSING",
-                $"Block Firmware.Capacity allocates bounceBytes ({finalBounceBytes}) with 0 block devices.");
-        }
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = finalDevices,
-            [BounceBytesBudgetKey] = finalBounceBytes
-        };
-    }
-
-    public bool CheckSubset(
-        IEnumerable<IDeviceNode> boardDevices,
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        ValidationContext ctx,
-        SourceRef boardSource)
-    {
-        ArgumentNullException.ThrowIfNull(boardDevices);
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(ctx);
-        ArgumentNullException.ThrowIfNull(boardSource);
-
-        var (usedDevices64, usedBounceBytes64) = AggregateUsage64(boardDevices);
-        uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        uint maxBounceBytes = firmwareCapacity.GetValueOrDefault(BounceBytesBudgetKey, 0u);
-        bool ok = true;
-
-        if (usedDevices64 > maxDevices)
-        {
-            ctx.Error(boardSource, "OSCFG_CONFIG_MISSING",
-                $"Board uses {usedDevices64} block device(s), exceeding firmware capacity ({maxDevices}).");
-            ok = false;
-        }
-
-        if (usedBounceBytes64 > maxBounceBytes)
-        {
-            ctx.Error(boardSource, "OSCFG_CONFIG_MISSING",
-                $"Board uses {usedBounceBytes64} block bounce byte(s), exceeding firmware capacity ({maxBounceBytes}).");
-            ok = false;
-        }
-
-        return ok;
-    }
-
-    public IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(devices);
-
-        var pools = new List<FamilyStoragePool>();
-        uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (maxDevices == 0u)
-            return pools;
-
-        var devType = devices.FirstOrDefault(d => IsBlockFamily(d.Family))?.Family.DeviceType ?? Ref.DeviceType;
-        pools.Add(new FamilyStoragePool(
-            Symbol: "g_os_block_devs",
-            ElementType: devType,
-            Count: maxDevices,
-            IsDevicePool: true,
-            FamilyName: Ref.Name,
-            CFamilyEnumMacro: CFamilyEnumMacro));
-
-        uint maxBounceBytes = firmwareCapacity.GetValueOrDefault(BounceBytesBudgetKey, 0u);
-        if (maxBounceBytes > 0u)
-        {
-            pools.Add(new FamilyStoragePool(
-                Symbol: "g_os_block_bounce_pool",
-                ElementType: U8Type,
-                Count: maxBounceBytes,
-                Align: BouncePoolAlignBytes,
-                MemoryDomain: null,
-                IsDevicePool: false,
-                FamilyName: Ref.Name,
-                CFamilyEnumMacro: CFamilyEnumMacro));
-        }
-
-        StorageLayoutBuilder.AppendMergedNamedDomainPools(
-            pools,
-            devices,
-            IsBlockFamily,
-            baseSymbol: "g_os_block_storage",
-            elementType: U8Type,
-            minPoolAlign: BouncePoolAlignBytes,
-            familyName: Ref.Name,
-            cFamilyEnumMacro: CFamilyEnumMacro);
-
-        return pools;
-    }
-
-    public IReadOnlyList<IDeviceNode> CompilePlatformDevices(
+    public override IReadOnlyList<IDeviceNode> CompilePlatformDevices(
         IReadOnlyList<IDeviceNode> devices,
         PlatformCompileContext compileCtx,
         ValidationContext ctx)
@@ -548,116 +340,23 @@ public sealed class BlockFamily : IFamilyPackage
         if (bridges.Count == 0)
             return devices;
 
-        var indexByName = new Dictionary<string, int>(StringComparer.Ordinal);
-        var ambiguousNames = new HashSet<string>(StringComparer.Ordinal);
-        for (int i = 0; i < devices.Count; i++)
-        {
-            if (devices[i]?.Name is { Length: > 0 } devName && !indexByName.TryAdd(devName, i))
-                ambiguousNames.Add(devName);
-        }
-
-        var aliasToTarget = new Dictionary<string, string>(StringComparer.Ordinal);
-        var ambiguousAliases = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var e in compileCtx.Aliases)
-        {
-            if (e is null || string.IsNullOrEmpty(e.Name) || e.Target is null)
-                continue;
-            if (!aliasToTarget.TryAdd(e.Name, e.Target))
-                ambiguousAliases.Add(e.Name);
-        }
-
+        var resolver = new ChosenPolicyTargetResolver(devices, compileCtx);
         var bridgedIndices = new HashSet<int>();
         var boardVfsCtx = new ValidationContext();
         var result = devices.ToArray();
-        var fallbackSrc = new SourceRef(compileCtx.BoardSourceFile, nameof(BoardDefinition.Chosen));
-        var pathCmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
         foreach (var bridge in bridges)
         {
             compileCtx.MarkPolicyHandled(bridge);
+            var diagSrc = resolver.ResolveSource(bridge.Source);
 
-            SourceRef diagSrc;
-            if (bridge.Source is null || string.IsNullOrWhiteSpace(bridge.Source.File))
-            {
-                diagSrc = fallbackSrc;
-            }
-            else
-            {
-                var normalized = DiagnosticFormatter.NormalizeSourceRef(bridge.Source, compileCtx.SourceRootDirectory);
-                if (compileCtx.IsDerived && !string.Equals(normalized.File, compileCtx.BoardSourceFile, pathCmp))
-                    diagSrc = fallbackSrc;
-                else
-                    diagSrc = normalized;
-            }
-
-            if (string.IsNullOrWhiteSpace(bridge.Target))
-            {
-                boardVfsCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
-                    $"Block VFS bridge target on board '{compileCtx.BoardName}' must not be empty.");
+            if (!resolver.TryResolveTarget(bridge.Target, diagSrc, "Block VFS bridge", boardVfsCtx, out int targetIndex))
                 continue;
-            }
-
-            string target = bridge.Target;
-            if (ambiguousNames.Contains(target))
-            {
-                boardVfsCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
-                    $"Block VFS bridge target '{target}' is ambiguous (duplicate device name) on board '{compileCtx.BoardName}'.");
-                continue;
-            }
-
-            if (ambiguousAliases.Contains(target))
-            {
-                boardVfsCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
-                    $"Block VFS bridge target '{target}' is ambiguous (duplicate alias) on board '{compileCtx.BoardName}'.");
-                continue;
-            }
-
-            bool hasName = indexByName.TryGetValue(target, out int nameIdx);
-            bool hasAlias = aliasToTarget.TryGetValue(target, out string? aliasTarget);
-            if (hasName && hasAlias && !string.Equals(aliasTarget, devices[nameIdx].Name, StringComparison.Ordinal))
-            {
-                boardVfsCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
-                    $"Block VFS bridge target '{target}' is ambiguous on board '{compileCtx.BoardName}': matches both device '{devices[nameIdx].Name}' and alias '{target}' -> '{aliasTarget}'.");
-                continue;
-            }
-
-            int targetIndex;
-            if (hasName)
-            {
-                targetIndex = nameIdx;
-            }
-            else if (hasAlias)
-            {
-                if (ambiguousNames.Contains(aliasTarget!))
-                {
-                    boardVfsCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
-                        $"Block VFS bridge alias '{target}' resolves to ambiguous device name '{aliasTarget}' on board '{compileCtx.BoardName}'.");
-                    continue;
-                }
-                if (!indexByName.TryGetValue(aliasTarget!, out targetIndex))
-                {
-                    string hint = compileCtx.IsDerived
-                        ? " If this derived board intentionally removes the device, override Chosen to update Policies."
-                        : string.Empty;
-                    boardVfsCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
-                        $"Block VFS bridge target '{target}' was not found on board '{compileCtx.BoardName}'.{hint}");
-                    continue;
-                }
-            }
-            else
-            {
-                string hint = compileCtx.IsDerived
-                    ? " If this derived board intentionally removes the device, override Chosen to update Policies."
-                    : string.Empty;
-                boardVfsCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
-                    $"Block VFS bridge target '{target}' was not found on board '{compileCtx.BoardName}'.{hint}");
-                continue;
-            }
 
             if (devices[targetIndex] is not BlockNodeBase blockDev)
             {
                 boardVfsCtx.Error(diagSrc, "OSCFG_TOPOLOGY",
-                    $"Block VFS bridge target '{target}' (device '{devices[targetIndex].Name}', family '{devices[targetIndex].Family.Name}') is not a block device.");
+                    $"Block VFS bridge target '{bridge.Target}' (device '{devices[targetIndex].Name}', family '{devices[targetIndex].Family.Name}') is not a block device.");
                 continue;
             }
 
@@ -686,25 +385,19 @@ public sealed class BlockFamily : IFamilyPackage
             result[targetIndex] = updated;
         }
 
-        foreach (var d in boardVfsCtx.Diagnostics)
-        {
-            if (d.Severity == DiagnosticSeverity.Error)
-                ctx.Error(d.Source, d.Category, d.Description);
-            else
-                ctx.Warning(d.Source, d.Category, d.Description);
-        }
-
+        ChosenPolicyTargetResolver.CopyDiagnostics(boardVfsCtx, ctx);
         return result;
     }
 
     public static bool IsBlockFamily(FamilyRef? f) =>
-        f is not null && string.Equals(f.Name, "block", StringComparison.OrdinalIgnoreCase);
+        IsFamilyName(f, "block");
 }
 
 public abstract record BlockNodeBase : DeviceNode, IBindableDeviceNode, IDmaTransportNode, IValidatedStorageNode
 {
     // Per-segment inode name ceiling matching NuttX default CONFIG_NAME_MAX (32 chars).
     private const int MaxVfsSegmentChars = 31;
+    private IChip? boundChip;
     private StorageRequest? bounceStorage;
     private (DeviceNode Owner, StorageRequest Request)? lastValidatedStorage;
 
@@ -737,12 +430,13 @@ public abstract record BlockNodeBase : DeviceNode, IBindableDeviceNode, IDmaTran
 
     public uint EffectiveBounceBytes =>
         Transport == TransportMode.Dma &&
+        AllowBounce &&
         EffectiveBounceSectors >= BlockFamily.MinBounceSectors &&
         EffectiveBounceSectors <= BlockFamily.MaxBounceSectors
             ? checked(EffectiveBounceSectors * BlockFamily.SectorBytes)
             : 0u;
 
-    protected virtual IChip? Chip => null;
+    protected virtual IChip? Chip => boundChip;
     protected virtual IReadOnlyList<MemoryWindow> MemoryWindows => Chip?.MemoryWindows ?? [];
     public virtual string? BounceMemoryDomain { get; init; }
     protected virtual uint? TxDmaMasterId => null;
@@ -751,6 +445,8 @@ public abstract record BlockNodeBase : DeviceNode, IBindableDeviceNode, IDmaTran
     protected virtual ushort RxDmaAlignBytes => 4;
     protected virtual uint TxDmaMaxStepBytes => 0;
     protected virtual uint RxDmaMaxStepBytes => 0;
+
+    public uint EffectiveCacheLineBytes => FamilyDmaValidation.ResolveDcacheLineBytes(Chip, MemoryWindows);
 
     private StorageRequest? BounceStorage
     {
@@ -763,23 +459,27 @@ public abstract record BlockNodeBase : DeviceNode, IBindableDeviceNode, IDmaTran
                 ref bounceStorage,
                 $"{Name}_bounce",
                 bytes,
-                BlockFamily.BouncePoolAlignBytes,
+                EffectiveCacheLineBytes,
                 BounceMemoryDomain);
         }
     }
 
     public bool IsStorageValidated(StorageRequest request) =>
-        lastValidatedStorage is { } s && ReferenceEquals(s.Owner, this) && ReferenceEquals(s.Request, request);
+        lastValidatedStorage is { } s && ReferenceEquals(s.Owner, this) && Equals(s.Request, request);
 
     public virtual IDeviceNode Bind(NodeBindContext ctx)
     {
         var clone = ctx.IsRemapOnly ? this with { } : this with { CompiledVfsPath = null };
+        if (ctx.Chip is not null)
+            clone.boundChip = ctx.Chip;
         if (!ctx.IsRemapOnly)
             clone.lastValidatedStorage = null;
         return clone;
     }
 
     public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
+
+    public bool AllowBounce { get; init; } = true;
 
     public FamilyDmaCaps DmaCaps
     {
@@ -795,7 +495,8 @@ public abstract record BlockNodeBase : DeviceNode, IBindableDeviceNode, IDmaTran
                 RxMode: Transport,
                 RxMasterId: (byte)(useRxDma ? RxDmaMasterId!.Value : 0u),
                 RxAlignBytes: RxDmaAlignBytes,
-                RxMaxStepBytes: useRxDma ? RxDmaMaxStepBytes : 0u);
+                RxMaxStepBytes: useRxDma ? RxDmaMaxStepBytes : 0u,
+                AllowBounce: AllowBounce);
         }
     }
 
@@ -840,8 +541,13 @@ public abstract record BlockNodeBase : DeviceNode, IBindableDeviceNode, IDmaTran
         uint effectiveBounceSectors = EffectiveBounceSectors;
         if (Transport == TransportMode.Dma)
         {
-            if (effectiveBounceSectors != 0u &&
-                (effectiveBounceSectors < BlockFamily.MinBounceSectors || effectiveBounceSectors > BlockFamily.MaxBounceSectors))
+            if (!AllowBounce && effectiveBounceSectors != 0u)
+            {
+                ctx.Error(Source, "OSCFG_DMA_DOMAIN",
+                    $"Block device '{Name}' sets AllowBounce=false and must have BounceSectors=0 (got {effectiveBounceSectors}).");
+            }
+            else if (effectiveBounceSectors != 0u &&
+                     (effectiveBounceSectors < BlockFamily.MinBounceSectors || effectiveBounceSectors > BlockFamily.MaxBounceSectors))
             {
                 ctx.Error(Source, "OSCFG_DMA_DOMAIN",
                     $"Block device '{Name}' BounceSectors ({effectiveBounceSectors}) in DMA mode must be 0 or within {BlockFamily.MinBounceSectors}..{BlockFamily.MaxBounceSectors} sectors.");
@@ -898,7 +604,7 @@ public abstract record BlockNodeBase : DeviceNode, IBindableDeviceNode, IDmaTran
     }
 
     /// <summary>
-    /// Validates VFS block node path in lockstep with kernel nuttx/drivers/typed/block/block.c:is_valid_vfs_path
+    /// Validates VFS block node path in lockstep with kernel nuttx/drivers/typed/block/block_core.c:block_is_valid_vfs_path
     /// ('/dev/' prefix, non-empty relative path, reserved '/dev/typed' exclusion, no empty '//' or trailing '/',
     /// no '.' or '..' traversal segments) plus safe ASCII device-name characters [A-Za-z0-9._-] and NuttX
     /// per-inode component length <= 31 (default CONFIG_NAME_MAX = 32).
@@ -983,7 +689,6 @@ public abstract record SdmmcSlotNodeBase : BlockNodeBase, IExtraConfigNode
 {
     public const uint MaxSd3v3HighSpeedHz = 50_000_000u;
     public const uint MaxEmmc3v3HighSpeedHz = 52_000_000u;
-    public const uint Max25BitSectorAlignedBytes = 0x01FFFE00u; // 65535u * 512u ([ARCH-B2-3])
 
     private static readonly string[] DmaExtraConfigSymbols = ["OS_SDMMC", "OS_DMA"];
     private static readonly string[] NonDmaExtraConfigSymbols = ["OS_SDMMC"];
@@ -1003,18 +708,9 @@ public abstract record SdmmcSlotNodeBase : BlockNodeBase, IExtraConfigNode
     public bool Supports1v8Signaling { get; init; } = false;
 
     protected override uint DefaultBounceSectorsForTransport =>
-        Transport == TransportMode.Dma ? BlockFamily.DefaultBounceSectors : 0u;
+        Transport == TransportMode.Dma && AllowBounce ? BlockFamily.DefaultBounceSectors : 0u;
 
     public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
-
-    protected abstract uint? IdmaMasterId { get; }
-
-    protected override uint? TxDmaMasterId => Transport == TransportMode.Dma ? IdmaMasterId : null;
-    protected override uint? RxDmaMasterId => Transport == TransportMode.Dma ? IdmaMasterId : null;
-    protected override ushort TxDmaAlignBytes => 4;
-    protected override ushort RxDmaAlignBytes => 4;
-    protected override uint TxDmaMaxStepBytes => Max25BitSectorAlignedBytes;
-    protected override uint RxDmaMaxStepBytes => Max25BitSectorAlignedBytes;
 
     public virtual IReadOnlyList<string> ExtraConfigSymbols =>
         Transport == TransportMode.Dma ? DmaExtraConfigSymbols : NonDmaExtraConfigSymbols;

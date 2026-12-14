@@ -117,11 +117,14 @@ typedef struct os_spi_backend_ops {
 ## 3. 内核外设族层干什么（三态分流 + 全可缓存 RAM 兜底）
 
 ```c
-// 1. 芯片内存层在普通可缓存 .bss 段自备 32B 独占对齐 Bounce 池（无需链接脚本划 Non-Cacheable 区）
-_Alignas(32) static uint8_t g_stm32h7_axi_bounce[4096];
+// 1. 内核 DMA 层按 os_dma_cache_line_bytes() 对齐约束，通过 os_dma_alloc 从可达可缓存域堆动态分配 Bounce 缓冲（无需链接脚本划 Non-Cacheable 区，也无静态芯片 Bounce 池）
+uint8_t  *bounce_buf = NULL;
+uintptr_t bounce_dma = 0u;
+OS_TRY(os_dma_alloc(master_id, OS_DMA_ALLOC_FAST, chunk_bytes,
+                    os_dma_cache_line_bytes(), &bounce_buf, &bounce_dma));
 
-// 2. Codegen 在 typed_firmware.c 普通可缓存 .bss 段生成全固件共享 UART 接收环池（仅 Irq / Dma 接收端口消耗）
-_Alignas(64) static uint8_t g_os_uart_rx_pool[TOTAL_UART_RX_BYTES];
+// 2. Codegen 在 typed_firmware.c 普通可缓存 .bss 段按 CONFIG_OS_DCACHE_LINE_BYTES 对齐生成全固件共享 UART 接收环池（仅 Irq / Dma 接收端口消耗）
+OS_CACHE_ALIGNED(CONFIG_OS_DCACHE_LINE_BYTES) static uint8_t g_os_uart_rx_pool[TOTAL_UART_RX_BYTES];
 ```
 
 ### 3.1 发送路径（TX：全外设通用）
@@ -129,8 +132,8 @@ _Alignas(64) static uint8_t g_os_uart_rx_pool[TOTAL_UART_RX_BYTES];
 - **`Poll` 模式**：直接在当前调用线程（**保持全局中断开启**，绝不阻塞其他高优先级硬件中断与高优任务抢占）调用 `tx_poll` 轮询寄存器发完，每次循环检查 `deadline` 与跨任务 `abort` 标志。任意内存（`DTCM` / 栈 / Flash）零 Cache 维护、零中断上下文切换。
 - **`Irq` 模式**：直接把调用者缓冲区交给 `tx_irq`（`DTCM` / 栈 / 任意地址均由 CPU 在 ISR 读取，无需刷 Cache），当前线程挂起在信号量上让出 CPU。
 - **`Dma` 模式**（`os_dma_stream_init_tx`）：
-  - 调用者缓冲区在该 DMA 主控可达窗口内且满足硬件对齐：对覆盖的 32B Cache Line 执行 `Clean` 后零拷贝直传。
-  - 调用者缓冲区位于 `DTCM`、片外扩展窗口（如 `OCTOSPI1` `0x90000000` / `FMC_SDRAM1` `0xC0000000` / `FMC_SDRAM2` `0xD0000000`）或未满足对齐：拷入 `_Alignas(32)` Bounce 块，`Clean` 后分片流式发送。
+  - 调用者缓冲区在该 DMA 主控可达窗口内且满足硬件对齐：对覆盖的 Cache Line（按 `os_dma_cache_line_bytes()` 对齐）执行 `Clean` 后零拷贝直传。
+  - 调用者缓冲区位于 `DTCM`、片外扩展窗口（如 `OCTOSPI1` `0x90000000` / `FMC_SDRAM1` `0xC0000000` / `FMC_SDRAM2` `0xD0000000`）或未满足对齐：拷入按 `os_dma_cache_line_bytes()` / `OS_CACHE_ALIGNED(CONFIG_OS_DCACHE_LINE_BYTES)` 对齐的 Bounce 块，`Clean` 后分片流式发送。
 
 ### 3.2 接收模型 A：主控发起、定长瞬态缓冲（SPI / I2C / SDMMC）
 

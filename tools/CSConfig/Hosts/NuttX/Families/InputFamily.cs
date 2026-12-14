@@ -25,7 +25,7 @@ public interface IInputNode : IDeviceNode
     InputTransform Transform { get; }
 }
 
-public sealed class InputFamily : IFamilyPackage
+public sealed class InputFamily : StoragePoolFamilyPackageBase
 {
     public const string FamilyKind = "input";
     public const string DevicesBudgetKey = "devices";
@@ -46,7 +46,6 @@ public sealed class InputFamily : IFamilyPackage
     private const string InputBackendHeader = "<nuttx/typed/backend/input.h>";
     private const string InputStorageHeader = "<nuttx/typed/backend/input_storage.h>";
 
-    private static readonly CType U8Type = new("uint8_t", "<stdint.h>");
     private static readonly CType FamilyConfigStructType =
         new("os_input_family_config_t", InputBackendHeader);
 
@@ -76,17 +75,77 @@ public sealed class InputFamily : IFamilyPackage
 
     private InputFamily() { }
 
-    public FamilyRef Family => Ref;
+    public override FamilyRef Family => Ref;
 
-    public string CFamilyEnumMacro => "OS_FAMILY_INPUT";
+    public override string CFamilyEnumMacro => "OS_FAMILY_INPUT";
 
-    public bool IsSessionParked => true;
+    protected override string DisplayName => "Input";
 
-    public string? ResetFunction => "os_input_family_reset";
+    protected override string StorageBudgetKey => EventBytesBudgetKey;
 
-    public int TeardownOrder => 47;
+    protected override string StoragePoolSymbol => "g_os_input_event_pool";
 
-    public string? DescribeDevice(IDeviceNode node)
+    protected override bool UsesCacheLineAlignment => false;
+
+    protected override uint FixedStorageAlignBytes => EventAlignBytes;
+
+    protected override bool AlignStorageItemsInUsage => false;
+
+    protected override string SubsetStorageNoun => "Input event ring byte(s)";
+
+    protected override string ZeroDeviceNoun => "input devices";
+
+    public override bool IsSessionParked => true;
+
+    public override string? ResetFunction => "os_input_family_reset";
+
+    public override int TeardownOrder => 47;
+
+    protected override uint GetDefaultStorageBytesPerDevice(uint effectiveAlign) =>
+        DefaultEventBytes;
+
+    protected override void ValidateAlsoSupportStorageBytes(
+        DriverSupport support,
+        ulong supDevices64,
+        ulong supStorage64,
+        uint effectiveAlign,
+        SourceRef supSrc,
+        ValidationContext ctx)
+    {
+        if (supStorage64 > uint.MaxValue)
+        {
+            ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
+                $"Input Firmware.AlsoSupport eventBytes ({supStorage64}) exceeds 32-bit firmware pool limit ({uint.MaxValue} bytes).");
+        }
+        else if ((supStorage64 % EventSizeBytes) != 0UL)
+        {
+            ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
+                $"Input Firmware.AlsoSupport eventBytes ({supStorage64}) must be an integer multiple of {EventSizeBytes} bytes (sizeof(os_input_event)).");
+        }
+        else if (supDevices64 > 0UL && supStorage64 < (ulong)MinEventQueueDepth * EventSizeBytes)
+        {
+            ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
+                $"Input Firmware.AlsoSupport eventBytes ({supStorage64}) must be at least {MinEventQueueDepth * EventSizeBytes} bytes ({MinEventQueueDepth} events).");
+        }
+    }
+
+    protected override bool ValidateExplicitCapacityStorageBytes(
+        uint value,
+        uint effectiveAlign,
+        SourceRef src,
+        ValidationContext ctx)
+    {
+        if ((value % EventSizeBytes) != 0u)
+        {
+            ctx.Error(src, "OSCFG_CONFIG_MISSING",
+                $"Input Firmware.Capacity eventBytes ({value}) must be an integer multiple of {EventSizeBytes} bytes (sizeof(os_input_event)).");
+            return false;
+        }
+
+        return true;
+    }
+
+    public override string? DescribeDevice(IDeviceNode node)
     {
         if (node is not IInputNode input)
             return null;
@@ -168,294 +227,8 @@ public sealed class InputFamily : IFamilyPackage
         return new FamilyCapacity(Ref, limits, new SourceRef(file, member));
     }
 
-    public IReadOnlyDictionary<string, uint> AggregateUsage(IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(devices);
-        var (count64, eventBytes64) = AggregateUsage64(devices);
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = (uint)Math.Min(count64, uint.MaxValue),
-            [EventBytesBudgetKey] = (uint)Math.Min(eventBytes64, uint.MaxValue)
-        };
-    }
-
-    private static (ulong Devices, ulong EventBytes) AggregateUsage64(IEnumerable<IDeviceNode> devices)
-    {
-        ulong count = 0UL;
-        ulong eventBytes = 0UL;
-
-        foreach (var device in devices)
-        {
-            if (!IsInputFamily(device.Family))
-                continue;
-
-            count = SaturatingAdd(count, 1UL);
-            foreach (var st in device.Storage)
-            {
-                if (st is not null && string.IsNullOrWhiteSpace(st.MemoryDomain))
-                    eventBytes = SaturatingAdd(eventBytes, st.Bytes);
-            }
-        }
-
-        return (count, eventBytes);
-    }
-
-    public IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource = null)
-    {
-        ArgumentNullException.ThrowIfNull(mainDevices);
-        ArgumentNullException.ThrowIfNull(alsoSupport);
-        ArgumentNullException.ThrowIfNull(explicitCapacities);
-        ArgumentNullException.ThrowIfNull(ctx);
-
-        var defaultSrc = defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-        var (minDevices64, minEventBytes64) = AggregateUsage64(mainDevices);
-
-        foreach (var sup in alsoSupport)
-        {
-            if (!IsInputFamily(sup.Driver.Family))
-                continue;
-
-            var supSrc = sup.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.AlsoSupport");
-            if (sup.MaxDevices == 0u)
-            {
-                ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                    $"Input Firmware.AlsoSupport MaxDevices for driver '{sup.Driver.Symbol}' must be greater than 0.");
-            }
-
-            ulong supDevices64 = sup.MaxDevices;
-            if (sup.Budgets is not null && sup.Budgets.TryGetValue(DevicesBudgetKey, out uint explicitSupDevs))
-            {
-                if (explicitSupDevs != sup.MaxDevices)
-                {
-                    ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                        $"Input Firmware.AlsoSupport devices budget ({explicitSupDevs}) must match MaxDevices ({sup.MaxDevices}).");
-                }
-                supDevices64 = Math.Max(supDevices64, explicitSupDevs);
-            }
-            minDevices64 = SaturatingAdd(minDevices64, supDevices64);
-
-            ulong supEventBytes64 = sup.Budgets is not null && sup.Budgets.TryGetValue(EventBytesBudgetKey, out uint b)
-                ? b
-                : supDevices64 * DefaultEventBytes;
-
-            if (supEventBytes64 > uint.MaxValue)
-            {
-                ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                    $"Input Firmware.AlsoSupport eventBytes ({supEventBytes64}) exceeds 32-bit firmware pool limit ({uint.MaxValue} bytes).");
-            }
-            else if ((supEventBytes64 % EventSizeBytes) != 0UL)
-            {
-                ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                    $"Input Firmware.AlsoSupport eventBytes ({supEventBytes64}) must be an integer multiple of {EventSizeBytes} bytes (sizeof(os_input_event)).");
-            }
-            else if (supDevices64 > 0UL && supEventBytes64 < (ulong)MinEventQueueDepth * EventSizeBytes)
-            {
-                ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                    $"Input Firmware.AlsoSupport eventBytes ({supEventBytes64}) must be at least {MinEventQueueDepth * EventSizeBytes} bytes ({MinEventQueueDepth} events).");
-            }
-
-            minEventBytes64 = SaturatingAdd(minEventBytes64, supEventBytes64);
-
-            if (sup.Budgets is not null)
-            {
-                foreach (var key in sup.Budgets.Keys)
-                {
-                    if (key is not (DevicesBudgetKey or EventBytesBudgetKey))
-                    {
-                        ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                            $"Unknown Input AlsoSupport budget key '{key}'. Expected '{DevicesBudgetKey}' or '{EventBytesBudgetKey}'.");
-                    }
-                }
-            }
-        }
-
-        if (minDevices64 > uint.MaxValue)
-        {
-            ctx.Error(defaultSrc, "OSCFG_CONFIG_MISSING",
-                $"Total Input devices requirement ({minDevices64}) exceeds 32-bit firmware capacity limit ({uint.MaxValue}).");
-            minDevices64 = uint.MaxValue;
-        }
-
-        if (minEventBytes64 > uint.MaxValue)
-        {
-            ctx.Error(defaultSrc, "OSCFG_CONFIG_MISSING",
-                $"Total Input eventBytes requirement ({minEventBytes64}) exceeds 32-bit firmware pool limit ({uint.MaxValue} bytes).");
-            minEventBytes64 = uint.MaxValue;
-        }
-
-        uint minDevices = (uint)minDevices64;
-        uint minEventBytes = (uint)minEventBytes64;
-        uint finalDevices = minDevices;
-        uint finalEventBytes = minEventBytes;
-        bool hasExplicitEventBytes = false;
-
-        foreach (var cap in explicitCapacities)
-        {
-            if (!IsInputFamily(cap.Family) || cap.Limits is null)
-                continue;
-
-            var src = cap.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-            foreach (var (key, value) in cap.Limits)
-            {
-                if (key == DevicesBudgetKey)
-                {
-                    if (value < minDevices)
-                    {
-                        ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                            $"Input Firmware.Capacity devices ({value}) cannot be less than main board + AlsoSupport requirement ({minDevices}).");
-                    }
-                    else
-                    {
-                        finalDevices = Math.Max(finalDevices, value);
-                    }
-                }
-                else if (key == EventBytesBudgetKey)
-                {
-                    hasExplicitEventBytes = true;
-                    if ((value % EventSizeBytes) != 0u)
-                    {
-                        ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                            $"Input Firmware.Capacity eventBytes ({value}) must be an integer multiple of {EventSizeBytes} bytes (sizeof(os_input_event)).");
-                    }
-                    else if (value < minEventBytes)
-                    {
-                        ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                            $"Input Firmware.Capacity eventBytes ({value}) cannot be less than main board + AlsoSupport requirement ({minEventBytes}).");
-                    }
-                    else
-                    {
-                        finalEventBytes = Math.Max(finalEventBytes, value);
-                    }
-                }
-                else
-                {
-                    ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                        $"Unknown Input capacity budget key '{key}'. Expected '{DevicesBudgetKey}' or '{EventBytesBudgetKey}'.");
-                }
-            }
-        }
-
-        if (!hasExplicitEventBytes && finalDevices > minDevices)
-        {
-            ulong scaledEventBytes64 = (ulong)finalEventBytes +
-                (ulong)(finalDevices - minDevices) * DefaultEventBytes;
-            if (scaledEventBytes64 > uint.MaxValue)
-            {
-                ctx.Error(defaultSrc, "OSCFG_CONFIG_MISSING",
-                    $"Total Input eventBytes requirement ({scaledEventBytes64}) exceeds 32-bit firmware pool limit ({uint.MaxValue} bytes).");
-                finalEventBytes = uint.MaxValue;
-            }
-            else
-            {
-                finalEventBytes = (uint)scaledEventBytes64;
-            }
-        }
-
-        if (finalDevices == 0u && finalEventBytes > 0u)
-        {
-            ctx.Error(defaultSrc, "OSCFG_CONFIG_MISSING",
-                $"Input Firmware.Capacity allocates eventBytes ({finalEventBytes}) with 0 input devices.");
-        }
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = finalDevices,
-            [EventBytesBudgetKey] = finalEventBytes
-        };
-    }
-
-    public bool CheckSubset(
-        IEnumerable<IDeviceNode> boardDevices,
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        ValidationContext ctx,
-        SourceRef boardSource)
-    {
-        ArgumentNullException.ThrowIfNull(boardDevices);
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(ctx);
-        ArgumentNullException.ThrowIfNull(boardSource);
-
-        var (usedDevices64, usedEventBytes64) = AggregateUsage64(boardDevices);
-        uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        uint maxEventBytes = firmwareCapacity.GetValueOrDefault(EventBytesBudgetKey, 0u);
-        bool ok = true;
-
-        if (usedDevices64 > maxDevices)
-        {
-            ctx.Error(boardSource, "OSCFG_CONFIG_MISSING",
-                $"Board uses {usedDevices64} Input device(s), exceeding firmware capacity ({maxDevices}).");
-            ok = false;
-        }
-
-        if (usedEventBytes64 > maxEventBytes)
-        {
-            ctx.Error(boardSource, "OSCFG_CONFIG_MISSING",
-                $"Board uses {usedEventBytes64} Input event ring byte(s), exceeding firmware capacity ({maxEventBytes}).");
-            ok = false;
-        }
-
-        return ok;
-    }
-
-    public IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(devices);
-
-        var pools = new List<FamilyStoragePool>();
-        uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (maxDevices == 0u)
-            return pools;
-
-        var devType = devices.FirstOrDefault(d => IsInputFamily(d.Family))?.Family.DeviceType ?? Ref.DeviceType;
-        pools.Add(new FamilyStoragePool(
-            Symbol: "g_os_input_devs",
-            ElementType: devType,
-            Count: maxDevices,
-            IsDevicePool: true,
-            FamilyName: Ref.Name,
-            CFamilyEnumMacro: CFamilyEnumMacro));
-
-        uint maxEventBytes = firmwareCapacity.GetValueOrDefault(EventBytesBudgetKey, 0u);
-        if (maxEventBytes > 0u)
-        {
-            pools.Add(new FamilyStoragePool(
-                Symbol: "g_os_input_event_pool",
-                ElementType: U8Type,
-                Count: maxEventBytes,
-                Align: EventAlignBytes,
-                MemoryDomain: null,
-                IsDevicePool: false,
-                FamilyName: Ref.Name,
-                CFamilyEnumMacro: CFamilyEnumMacro));
-        }
-
-        StorageLayoutBuilder.AppendMergedNamedDomainPools(
-            pools,
-            devices,
-            IsInputFamily,
-            baseSymbol: "g_os_input_storage",
-            elementType: U8Type,
-            minPoolAlign: EventAlignBytes,
-            familyName: Ref.Name,
-            cFamilyEnumMacro: CFamilyEnumMacro);
-
-        return pools;
-    }
-
     public static bool IsInputFamily(FamilyRef? f) =>
-        f is not null && string.Equals(f.Name, FamilyKind, StringComparison.OrdinalIgnoreCase);
-
-    private static ulong SaturatingAdd(ulong a, ulong b) =>
-        a <= ulong.MaxValue - b ? a + b : ulong.MaxValue;
+        IsFamilyName(f, FamilyKind);
 }
 
 public abstract record InputNodeBase : DeviceNode, IInputNode, IBindableDeviceNode

@@ -1,6 +1,4 @@
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
 #include <drivers/typed/jpeg/jpeg_internal.h>
 #include <string.h>
@@ -449,7 +447,7 @@ static os_result mcu_decode_on_chunk(os_jpeg_mcu_consumer *self,
   return OS_RESULT_OK;
 }
 
-void os_jpeg_mcu_decode_ctx_init(os_jpeg_mcu_decode_ctx *ctx,
+bool os_jpeg_mcu_decode_ctx_init(os_jpeg_mcu_decode_ctx *ctx,
                                  uint8_t *dst_base,
                                  uint32_t dst_stride,
                                  os_pixel_format dst_format,
@@ -469,6 +467,11 @@ void os_jpeg_mcu_decode_ctx_init(os_jpeg_mcu_decode_ctx *ctx,
   ctx->chroma = chroma;
   ctx->mcu_bytes = os_jpeg_chroma_mcu_bytes(chroma);
   os_jpeg_chroma_mcu_dims(chroma, &ctx->mcu_w, &ctx->mcu_h);
+  if (ctx->mcu_w == 0u || ctx->mcu_h == 0u || ctx->mcu_bytes == 0u)
+    {
+      return false;
+    }
+
   ctx->img_mcu_cols = ((uint32_t)img_w + ctx->mcu_w - 1u) / ctx->mcu_w;
   ctx->img_mcu_rows = ((uint32_t)img_h + ctx->mcu_h - 1u) / ctx->mcu_h;
   ctx->dst_x = dst_x;
@@ -476,6 +479,7 @@ void os_jpeg_mcu_decode_ctx_init(os_jpeg_mcu_decode_ctx *ctx,
   ctx->copy_w = copy_w;
   ctx->copy_h = copy_h;
   ctx->total_mcus = (uint64_t)ctx->img_mcu_cols * (uint64_t)ctx->img_mcu_rows;
+  return true;
 }
 
 /* =========================================================================
@@ -495,17 +499,77 @@ static inline const uint8_t *src_pixel_clamped(const os_jpeg_mcu_encode_ctx *ctx
   return ctx->src_base + off;
 }
 
+static void encode_ycbcr_subsampled_mcu(const os_jpeg_mcu_encode_ctx *ctx,
+                                        uint8_t *mcu_out,
+                                        uint32_t px_x,
+                                        uint32_t px_y,
+                                        uint32_t bpp,
+                                        uint32_t sub_w,
+                                        uint32_t sub_h,
+                                        uint32_t cb_off,
+                                        uint32_t cr_off)
+{
+  uint32_t shift = (sub_w == 2u ? 1u : 0u) + (sub_h == 2u ? 1u : 0u);
+  uint32_t round = (shift > 0u) ? (UINT32_C(1) << (shift - 1u)) : 0u;
+  uint32_t cy;
+  uint32_t cx;
+
+  for (cy = 0u; cy < 8u; cy++)
+    {
+      uint32_t y0_px = cy * sub_h;
+      uint32_t y_row_blk = (y0_px >= 8u) ? (64u * sub_w) : 0u;
+      uint32_t sub_y = y0_px & 7u;
+
+      for (cx = 0u; cx < 8u; cx++)
+        {
+          uint32_t x0_px = cx * sub_w;
+          uint32_t y_blk = y_row_blk + ((x0_px >= 8u) ? 64u : 0u);
+          uint32_t sub_x = x0_px & 7u;
+          uint32_t cb_sum = 0u;
+          uint32_t cr_sum = 0u;
+          uint32_t dy;
+          uint32_t dx;
+
+          for (dy = 0u; dy < sub_h; dy++)
+            {
+              for (dx = 0u; dx < sub_w; dx++)
+                {
+                  uint8_t r;
+                  uint8_t g;
+                  uint8_t b;
+                  uint8_t yv;
+                  uint8_t cb;
+                  uint8_t cr;
+
+                  load_pixel(src_pixel_clamped(ctx, bpp,
+                                               px_x + x0_px + dx,
+                                               px_y + y0_px + dy),
+                             ctx->src_format, &r, &g, &b);
+                  rgb_to_ycbcr(r, g, b, &yv, &cb, &cr);
+                  mcu_out[y_blk + (sub_y + dy) * 8u + (sub_x + dx)] = yv;
+                  cb_sum += (uint32_t)cb;
+                  cr_sum += (uint32_t)cr;
+                }
+            }
+
+          mcu_out[cb_off + cy * 8u + cx] = (uint8_t)((cb_sum + round) >> shift);
+          mcu_out[cr_off + cy * 8u + cx] = (uint8_t)((cr_sum + round) >> shift);
+        }
+    }
+}
+
 static void encode_one_mcu(const os_jpeg_mcu_encode_ctx *ctx,
                            uint8_t *mcu_out,
                            uint32_t px_x,
                            uint32_t px_y)
 {
   uint32_t bpp = os_pixel_format_bpp(ctx->src_format);
-  uint32_t ly;
-  uint32_t lx;
 
   if (ctx->chroma == OS_JPEG_CHROMA_GRAY)
     {
+      uint32_t ly;
+      uint32_t lx;
+
       for (ly = 0u; ly < 8u; ly++)
         {
           for (lx = 0u; lx < 8u; lx++)
@@ -521,110 +585,18 @@ static void encode_one_mcu(const os_jpeg_mcu_encode_ctx *ctx,
     }
   else if (ctx->chroma == OS_JPEG_CHROMA_444)
     {
-      for (ly = 0u; ly < 8u; ly++)
-        {
-          for (lx = 0u; lx < 8u; lx++)
-            {
-              uint8_t r;
-              uint8_t g;
-              uint8_t b;
-              uint8_t yv;
-              uint8_t cb;
-              uint8_t cr;
-              uint32_t idx = ly * 8u + lx;
-
-              load_pixel(src_pixel_clamped(ctx, bpp, px_x + lx, px_y + ly),
-                         ctx->src_format, &r, &g, &b);
-              rgb_to_ycbcr(r, g, b, &yv, &cb, &cr);
-              mcu_out[idx] = yv;
-              mcu_out[64u + idx] = cb;
-              mcu_out[128u + idx] = cr;
-            }
-        }
+      encode_ycbcr_subsampled_mcu(ctx, mcu_out, px_x, px_y, bpp,
+                                  1u, 1u, 64u, 128u);
     }
   else if (ctx->chroma == OS_JPEG_CHROMA_422)
     {
-      uint32_t cx;
-      for (ly = 0u; ly < 8u; ly++)
-        {
-          for (cx = 0u; cx < 8u; cx++)
-            {
-              uint8_t r0;
-              uint8_t g0;
-              uint8_t b0;
-              uint8_t y0;
-              uint8_t cb0;
-              uint8_t cr0;
-              uint8_t r1;
-              uint8_t g1;
-              uint8_t b1;
-              uint8_t y1;
-              uint8_t cb1;
-              uint8_t cr1;
-              uint32_t x0 = cx * 2u;
-              uint32_t y_blk = (cx >= 4u) ? 64u : 0u;
-              uint32_t sub_x = x0 & 7u;
-
-              load_pixel(src_pixel_clamped(ctx, bpp, px_x + x0, px_y + ly),
-                         ctx->src_format, &r0, &g0, &b0);
-              load_pixel(src_pixel_clamped(ctx, bpp, px_x + x0 + 1u, px_y + ly),
-                         ctx->src_format, &r1, &g1, &b1);
-              rgb_to_ycbcr(r0, g0, b0, &y0, &cb0, &cr0);
-              rgb_to_ycbcr(r1, g1, b1, &y1, &cb1, &cr1);
-
-              mcu_out[y_blk + ly * 8u + sub_x] = y0;
-              mcu_out[y_blk + ly * 8u + sub_x + 1u] = y1;
-              mcu_out[128u + ly * 8u + cx] = (uint8_t)(((uint32_t)cb0 + (uint32_t)cb1 + 1u) >> 1);
-              mcu_out[192u + ly * 8u + cx] = (uint8_t)(((uint32_t)cr0 + (uint32_t)cr1 + 1u) >> 1);
-            }
-        }
+      encode_ycbcr_subsampled_mcu(ctx, mcu_out, px_x, px_y, bpp,
+                                  2u, 1u, 128u, 192u);
     }
   else /* OS_JPEG_CHROMA_420 */
     {
-      uint32_t cy;
-      uint32_t cx;
-      for (cy = 0u; cy < 8u; cy++)
-        {
-          uint32_t y0_px = cy * 2u;
-          uint32_t y_row_blk = (cy >= 4u) ? 128u : 0u;
-          uint32_t sub_y = y0_px & 7u;
-
-          for (cx = 0u; cx < 8u; cx++)
-            {
-              uint32_t x0_px = cx * 2u;
-              uint32_t y_blk = y_row_blk + ((cx >= 4u) ? 64u : 0u);
-              uint32_t sub_x = x0_px & 7u;
-              uint32_t cb_sum = 0u;
-              uint32_t cr_sum = 0u;
-              uint32_t dy;
-              uint32_t dx;
-
-              for (dy = 0u; dy < 2u; dy++)
-                {
-                  for (dx = 0u; dx < 2u; dx++)
-                    {
-                      uint8_t r;
-                      uint8_t g;
-                      uint8_t b;
-                      uint8_t yv;
-                      uint8_t cb;
-                      uint8_t cr;
-
-                      load_pixel(src_pixel_clamped(ctx, bpp,
-                                                   px_x + x0_px + dx,
-                                                   px_y + y0_px + dy),
-                                 ctx->src_format, &r, &g, &b);
-                      rgb_to_ycbcr(r, g, b, &yv, &cb, &cr);
-                      mcu_out[y_blk + (sub_y + dy) * 8u + (sub_x + dx)] = yv;
-                      cb_sum += (uint32_t)cb;
-                      cr_sum += (uint32_t)cr;
-                    }
-                }
-
-              mcu_out[256u + cy * 8u + cx] = (uint8_t)((cb_sum + 2u) >> 2);
-              mcu_out[320u + cy * 8u + cx] = (uint8_t)((cr_sum + 2u) >> 2);
-            }
-        }
+      encode_ycbcr_subsampled_mcu(ctx, mcu_out, px_x, px_y, bpp,
+                                  2u, 2u, 256u, 320u);
     }
 }
 
@@ -692,7 +664,7 @@ static os_result mcu_encode_fill_chunk(os_jpeg_mcu_producer *self,
   return OS_RESULT_OK;
 }
 
-void os_jpeg_mcu_encode_ctx_init(os_jpeg_mcu_encode_ctx *ctx,
+bool os_jpeg_mcu_encode_ctx_init(os_jpeg_mcu_encode_ctx *ctx,
                                  const uint8_t *src_base,
                                  uint32_t src_stride,
                                  os_pixel_format src_format,
@@ -710,6 +682,11 @@ void os_jpeg_mcu_encode_ctx_init(os_jpeg_mcu_encode_ctx *ctx,
   ctx->chroma = chroma;
   ctx->mcu_bytes = os_jpeg_chroma_mcu_bytes(chroma);
   os_jpeg_chroma_mcu_dims(chroma, &ctx->mcu_w, &ctx->mcu_h);
+  if (ctx->mcu_w == 0u || ctx->mcu_h == 0u || ctx->mcu_bytes == 0u)
+    {
+      return false;
+    }
+
   ctx->img_mcu_cols = ((uint32_t)enc_w + ctx->mcu_w - 1u) / ctx->mcu_w;
   ctx->img_mcu_rows = ((uint32_t)enc_h + ctx->mcu_h - 1u) / ctx->mcu_h;
   ctx->src_x = src_x;
@@ -717,4 +694,5 @@ void os_jpeg_mcu_encode_ctx_init(os_jpeg_mcu_encode_ctx *ctx,
   ctx->enc_w = enc_w;
   ctx->enc_h = enc_h;
   ctx->total_mcus = (uint64_t)ctx->img_mcu_cols * (uint64_t)ctx->img_mcu_rows;
+  return true;
 }

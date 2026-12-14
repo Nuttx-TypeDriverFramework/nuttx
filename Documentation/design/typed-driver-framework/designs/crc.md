@@ -1,7 +1,7 @@
 # 强类型硬件流式 CRC 加速外设族（`OS_FAMILY_CRC`）与 STM32H7 CRC 设计规范
 
 > **文档状态**：**DESIGN DRAFT v2（已 100% 闭环 Gate A Round 1 双独立评审全部 15 项意见，待 Round 2 签收）**  
-> **对齐基线**：[PRODUCT-ARCHITECTURE.md](../PRODUCT-ARCHITECTURE.md)、[v2-requirements.md](../v2-requirements.md)（DEC-1..17）、[nuttx/AGENTS.md](../../../AGENTS.md)、[designs/devicetree-dsl-v3.md](devicetree-dsl-v3.md)（DSL v3）  
+> **对齐基线**：[PRODUCT-ARCHITECTURE.md](../PRODUCT-ARCHITECTURE.md)、[v2-requirements.md](../v2-requirements.md)（DEC-1..17）、[nuttx/AGENTS.md](../../../../AGENTS.md)、[designs/devicetree-dsl-v3.md](devicetree-dsl-v3.md)（DSL v3）  
 > **锁定框架标识**：**`OS_FAMILY_CRC = 23u`**（`nuttx/include/nuttx/typed/types.h`：`19u=JPEG, 20u=INPUT, 21u=RTC, 22u=WDT, 23u=CRC`）、**`OS_DOMAIN_CRC = 16u`**（已在 `types.h:60` 预留）、启动层级 **`OS_INIT_LEVEL_BUS = 30u`**、卸载秩 **`TeardownOrder = 50`**、`IsSessionParked = true`  
 > **核心原则**：**调用方自持 32 B 流状态（零堆热路径、零会话池硬顶、零跨块锁持有）、数学证明的 `REV_OUT` 状态域不变量（消除多任务交错静默坏包）、4 KB 抢占分片 + 强异常原子回滚、零 `void*` 100% 跨 ISA 中立 API、100% ST 官方 `HAL_CRC_*`（零裸寄存器写入）、零 `boot.c`/`dtb_decode.c`/`NuttXFamilyRegistry.cs` 改动**。
 

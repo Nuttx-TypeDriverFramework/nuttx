@@ -1,22 +1,14 @@
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
-#include <drivers/typed/core/internal.h>
+#include <drivers/typed/platform/platform_internal.h>
+#include <nuttx/clock.h>
 #include <nuttx/typed/backend/eth.h>
 #include <nuttx/typed/backend/eth_storage.h>
-#ifdef OS_NETDEV_BRIDGE_HOST_TEST
-#  include <drivers/typed/net/netdev_bridge_test.h>
-#endif
 #include <nuttx/typed/eth.h>
 #include <nuttx/typed/platform.h>
+#include <nuttx/wqueue.h>
 #include <string.h>
-
-#ifdef __NuttX__
-#  include <nuttx/clock.h>
-#  include <nuttx/wqueue.h>
-#endif
 
 #define OS_ETH_MIN_FRAME_LEN     14u
 #define OS_ETH_DEFAULT_MTU       1500u
@@ -24,6 +16,7 @@
 #define OS_ETH_MAX_MTU           1500u
 #define OS_ETH_MAX_VLAN_OVERHEAD 18u /* 14B Ethernet header + 4B 802.1Q tag */
 #define OS_ETH_DEFAULT_POLL_MS   500u
+#define OS_ETH_MAX_POLL_MS       3600000u
 #define OS_ETH_MDIO_MAX_ADDR     31u
 #define OS_ETH_MDIO_MAX_REG      31u
 
@@ -31,18 +24,17 @@ typedef struct eth_sync_priv
 {
   os_typed_dev_sync      sync;
   os_typed_listener_slot listener_slot;
-  os_typed_pi_lock       mdio_lock;
-#ifdef __NuttX__
+  os_typed_pi_lock       mac_lock;
+  os_typed_drain_ref     dev_ops;
   struct work_s          link_work;
-#endif
-  bool                   lock_ready;
+  bool                   hw_up;
 } eth_sync_priv;
 
 _Static_assert(sizeof(os_eth) == 4u, "os_eth handle must be 4 bytes");
 _Static_assert(offsetof(eth_sync_priv, sync) == 0u,
                "eth_sync_priv.sync must sit at offset 0");
 _Static_assert(sizeof(eth_sync_priv) <=
-               sizeof(((os_eth_dev *)0)->sync_storage),
+                 sizeof(((os_eth_dev *)0)->sync_storage),
                "os_eth_dev.sync_storage too small");
 _Static_assert(_Alignof(eth_sync_priv) <= _Alignof(uint64_t),
                "os_eth_dev.sync_storage alignment mismatch");
@@ -64,6 +56,11 @@ static inline eth_sync_priv *eth_priv(os_eth_dev *port)
   return (eth_sync_priv *)(uintptr_t)port->sync_storage;
 }
 
+static inline const eth_sync_priv *eth_priv_const(const os_eth_dev *port)
+{
+  return (const eth_sync_priv *)(uintptr_t)port->sync_storage;
+}
+
 static inline os_eth_dev *eth_from_sync(os_typed_dev_sync *sync)
 {
   eth_sync_priv *priv = OS_CONTAINER_OF(sync, eth_sync_priv, sync);
@@ -71,23 +68,19 @@ static inline os_eth_dev *eth_from_sync(os_typed_dev_sync *sync)
                                    offsetof(os_eth_dev, sync_storage));
 }
 
-static inline bool eth_is_initialized_acq(const os_eth_dev *port)
+static inline bool eth_is_ready_acq(const os_eth_dev *port)
 {
   return port != NULL &&
-         __atomic_load_n(&port->initialized, __ATOMIC_ACQUIRE);
+         os_typed_dev_is_ready_acq(&eth_priv_const(port)->sync.slot_state);
 }
 
 static inline bool eth_is_live_locked(const os_eth_dev *port,
                                       const eth_sync_priv *priv)
 {
-  return __atomic_load_n(&port->initialized, __ATOMIC_RELAXED) &&
+  (void)port;
+  return os_typed_dev_is_ready_acq(&priv->sync.slot_state) &&
          priv->sync.session.slot != 0u &&
          !os_typed_session_is_resetting_locked(&priv->sync.session);
-}
-
-static inline void eth_set_initialized_rel(os_eth_dev *port, bool val)
-{
-  __atomic_store_n(&port->initialized, val, __ATOMIC_RELEASE);
 }
 
 static bool is_valid_unicast_mac(const uint8_t mac[6])
@@ -103,22 +96,22 @@ static bool is_valid_unicast_mac(const uint8_t mac[6])
   return or_all != 0u && (mac[0] & 0x01u) == 0u;
 }
 
-/* Pin session.active_ops for device-scoped backend/netdev/MDIO work that may
- * execute even while no observational os_eth handle is open.
+/* Pin device-scoped dev_ops refcount for netdev/PHY/MDIO/notifier work that
+ * may execute even while no observational os_eth handle is open.
  */
-static os_result eth_pin_dev_op_locked(os_eth_dev *port, eth_sync_priv *priv)
+static os_result eth_pin_dev_op_locked(const os_eth_dev *port,
+                                       eth_sync_priv *priv)
 {
   if (!eth_is_live_locked(port, priv))
     {
       return eth_res(OS_UNAVAILABLE);
     }
 
-  if (priv->sync.session.active_ops == UINT32_MAX)
+  if (!os_typed_drain_try_enter_locked(&priv->dev_ops))
     {
       return eth_res(OS_BUSY);
     }
 
-  priv->sync.session.active_ops++;
   return OS_RESULT_OK;
 }
 
@@ -128,7 +121,7 @@ static os_result eth_pin_dev_op(os_eth_dev *port)
   irqstate_t flags;
   os_result res;
 
-  if (!eth_is_initialized_acq(port))
+  if (!eth_is_ready_acq(port))
     {
       return eth_res(OS_UNAVAILABLE);
     }
@@ -140,14 +133,73 @@ static os_result eth_pin_dev_op(os_eth_dev *port)
   return res;
 }
 
-static os_typed_listener_slot *eth_detach_listener_locked(
-  os_typed_dev_sync *sync)
+static inline void eth_unpin_dev_op(os_eth_dev *port)
+{
+  eth_sync_priv *priv = eth_priv(port);
+  os_typed_drain_leave(&priv->dev_ops, &priv->sync.session.lock);
+}
+
+static os_result eth_enter_mac_op(os_eth_dev *port,
+                                  bool require_ifup,
+                                  bool force_lock,
+                                  os_eth_backend **out_hw)
+{
+  eth_sync_priv *priv;
+  irqstate_t flags;
+  os_result res;
+
+  *out_hw = NULL;
+  res = eth_pin_dev_op(port);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  priv = eth_priv(port);
+  if (force_lock)
+    {
+      os_typed_pi_lock_acquire_force(&priv->mac_lock);
+    }
+  else
+    {
+      res = os_typed_pi_lock_acquire(&priv->mac_lock, OS_DEADLINE_INFINITE,
+                                     OS_DOMAIN_NET);
+      if (res.code != OS_OK)
+        {
+          eth_unpin_dev_op(port);
+          return res;
+        }
+    }
+
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  if (!eth_is_live_locked(port, priv) ||
+      (require_ifup && (!port->ifup || !priv->hw_up)) ||
+      port->hw == NULL || port->hw->ops == NULL)
+    {
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      os_typed_pi_lock_release(&priv->mac_lock);
+      eth_unpin_dev_op(port);
+      return eth_res(OS_UNAVAILABLE);
+    }
+  *out_hw = port->hw;
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+  return OS_RESULT_OK;
+}
+
+static inline void eth_leave_mac_op(os_eth_dev *port)
+{
+  eth_sync_priv *priv = eth_priv(port);
+
+  os_typed_pi_lock_release(&priv->mac_lock);
+  eth_unpin_dev_op(port);
+}
+
+static void eth_detach_listener_locked(os_typed_dev_sync *sync)
 {
   os_eth_dev *port = eth_from_sync(sync);
 
   port->listener = NULL;
   port->listener_mask = 0u;
-  return &eth_priv(port)->listener_slot;
 }
 
 static os_typed_listener_slot *eth_get_listener_slot(os_typed_dev_sync *sync)
@@ -157,16 +209,15 @@ static os_typed_listener_slot *eth_get_listener_slot(os_typed_dev_sync *sync)
 
 typedef struct eth_listener_ctx
 {
-  os_typed_listener_update_ctx base;
-  os_eth_listener             *listener;
-  uint32_t                     event_mask;
+  os_typed_cb_ctx  base;
+  os_eth_listener *listener;
+  uint32_t         event_mask;
 } eth_listener_ctx;
 
 static void eth_install_listener_locked(os_typed_dev_sync *sync,
-                                        os_typed_listener_update_ctx *base)
+                                        os_typed_cb_ctx *base)
 {
-  const eth_listener_ctx *ctx =
-    OS_CONTAINER_OF(base, eth_listener_ctx, base);
+  const eth_listener_ctx *ctx = OS_CONTAINER_OF(base, eth_listener_ctx, base);
   os_eth_dev *port = eth_from_sync(sync);
 
   port->listener = ctx->listener;
@@ -175,10 +226,11 @@ static void eth_install_listener_locked(os_typed_dev_sync *sync,
 
 static const os_typed_listener_update_ops g_eth_listener_ops =
 {
-  .get_slot       = eth_get_listener_slot,
-  .check_locked   = NULL,
-  .detach_locked  = eth_detach_listener_locked,
-  .install_locked = eth_install_listener_locked,
+  .get_slot             = eth_get_listener_slot,
+  .check_locked         = NULL,
+  .detach_locked        = eth_detach_listener_locked,
+  .install_locked       = eth_install_listener_locked,
+  .post_change_unlocked = NULL
 };
 
 /* =========================================================================
@@ -190,10 +242,11 @@ static void eth_notify_event(os_eth_dev *port, uint32_t events)
 {
   eth_sync_priv *priv;
   os_eth_listener *cb = NULL;
+  void (*fn)(os_eth_listener *self, uint32_t ev) = NULL;
   uint32_t hit = 0u;
   irqstate_t flags;
 
-  if (!eth_is_initialized_acq(port) || events == 0u)
+  if (!eth_is_ready_acq(port) || events == 0u)
     {
       return;
     }
@@ -201,7 +254,7 @@ static void eth_notify_event(os_eth_dev *port, uint32_t events)
   priv = eth_priv(port);
   flags = spin_lock_irqsave(&priv->sync.session.lock);
   if (eth_is_live_locked(port, priv) &&
-      os_typed_session_is_active_locked(&priv->sync.session) &&
+      os_typed_session_accepts_user_io_locked(&priv->sync.session) &&
       port->listener != NULL && port->listener->on_event != NULL)
     {
       hit = port->listener_mask & events;
@@ -209,17 +262,17 @@ static void eth_notify_event(os_eth_dev *port, uint32_t events)
           os_typed_session_try_enter_listener_locked(&priv->sync.session,
                                                      &priv->listener_slot))
         {
-          cb = port->listener;
+          OS_TYPED_LISTENER_SNAPSHOT(cb, fn, port->listener, on_event);
         }
     }
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  if (cb == NULL)
+  if (fn == NULL)
     {
       return;
     }
 
-  cb->on_event(cb, hit);
+  fn(cb, hit);
   os_typed_session_leave_listener(&priv->sync.session, &priv->listener_slot);
 }
 
@@ -248,7 +301,7 @@ static inline void eth_release_op(os_eth_dev *port)
 }
 
 /* =========================================================================
- * PHY Link Polling Step (LPWORK on NuttX, Direct Step in Host Test)
+ * PHY Link Polling Worker (LPWORK)
  * =========================================================================
  */
 
@@ -267,7 +320,7 @@ static void eth_poll_link_step(os_eth_dev *port)
   bool notify_up = false;
   irqstate_t flags;
 
-  if (!eth_is_initialized_acq(port))
+  if (!eth_is_ready_acq(port))
     {
       return;
     }
@@ -283,17 +336,17 @@ static void eth_poll_link_step(os_eth_dev *port)
       return;
     }
   phy = port->phy;
-  hw = port->hw;
   prev_up = port->link_up;
   prev_duplex = port->full_duplex;
   prev_speed = port->speed_mbps;
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
+  /* Invoke PHY poll_link without mac_lock (it reads MDIO under mac_lock). */
   memset(&status, 0, sizeof(status));
   res = phy->ops->poll_link(phy, &status);
   if (res.code != OS_OK)
     {
-      eth_release_op(port);
+      eth_unpin_dev_op(port);
       return;
     }
 
@@ -309,46 +362,65 @@ static void eth_poll_link_step(os_eth_dev *port)
                      status.speed_mbps != prev_speed));
   if (!params_changed)
     {
-      eth_release_op(port);
+      eth_unpin_dev_op(port);
       return;
     }
 
-  if (hw->ops != NULL && hw->ops->set_link != NULL)
+  res = os_typed_pi_lock_acquire(&priv->mac_lock, OS_DEADLINE_INFINITE,
+                                 OS_DOMAIN_NET);
+  if (res.code != OS_OK)
     {
-      res = hw->ops->set_link(hw, &status);
-      if (res.code != OS_OK && status.link_up)
-        {
-          eth_release_op(port);
-          return;
-        }
+      eth_unpin_dev_op(port);
+      return;
     }
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  if (eth_is_live_locked(port, priv) && port->ifup)
+  if (eth_is_live_locked(port, priv) && port->ifup && priv->hw_up &&
+      port->hw != NULL)
     {
-      bool actual_toggle = (status.link_up != port->link_up);
-      port->link_up = status.link_up;
-      port->full_duplex = status.full_duplex;
-      port->speed_mbps = status.speed_mbps;
-      if (actual_toggle)
-        {
-          port->link_changes++;
-          should_notify = true;
-          notify_up = status.link_up;
-        }
+      hw = port->hw;
     }
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+
+  if (hw != NULL)
+    {
+      bool ok = true;
+      if (hw->ops != NULL && hw->ops->set_link != NULL)
+        {
+          res = hw->ops->set_link(hw, &status);
+          if (res.code != OS_OK && status.link_up)
+            {
+              ok = false;
+            }
+        }
+      if (ok)
+        {
+          flags = spin_lock_irqsave(&priv->sync.session.lock);
+          if (eth_is_live_locked(port, priv) && port->ifup)
+            {
+              bool actual_toggle = (status.link_up != port->link_up);
+              port->link_up = status.link_up;
+              port->full_duplex = status.full_duplex;
+              port->speed_mbps = status.speed_mbps;
+              if (actual_toggle)
+                {
+                  port->link_changes++;
+                  should_notify = true;
+                  notify_up = status.link_up;
+                }
+            }
+          spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+        }
+    }
+
+  os_typed_pi_lock_release(&priv->mac_lock);
 
   if (should_notify)
     {
       os_netdev_bridge_set_carrier(&port->bridge, notify_up);
     }
 
-  /* Release device op pin before dispatching user listener so listener slot
-   * acquires its own paired pin and close/set_listener observe exact callback
-   * lifetime.
-   */
-  eth_release_op(port);
+  eth_unpin_dev_op(port);
 
   if (should_notify)
     {
@@ -357,14 +429,15 @@ static void eth_poll_link_step(os_eth_dev *port)
     }
 }
 
-#ifdef __NuttX__
 static void eth_link_worker(FAR void *arg)
 {
   os_eth_dev *port = (os_eth_dev *)arg;
   eth_sync_priv *priv;
+  clock_t delay = 1;
+  bool schedule = false;
   irqstate_t flags;
 
-  if (!eth_is_initialized_acq(port))
+  if (!eth_is_ready_acq(port))
     {
       return;
     }
@@ -373,43 +446,39 @@ static void eth_link_worker(FAR void *arg)
 
   priv = eth_priv(port);
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  if (eth_is_live_locked(port, priv) && port->ifup && port->phy_attached)
+  if (eth_is_live_locked(port, priv) && port->ifup && port->phy_attached &&
+      eth_pin_dev_op_locked(port, priv).code == OS_OK)
     {
-      uint32_t interval_ms = port->phy_info.poll_interval_ms > 0u
-                               ? port->phy_info.poll_interval_ms
-                               : OS_ETH_DEFAULT_POLL_MS;
-      clock_t delay = MSEC2TICK(interval_ms);
-      if (delay == 0)
+      uint32_t interval_ms = port->phy_info.poll_interval_ms;
+      if (interval_ms == 0u)
+        {
+          interval_ms = OS_ETH_DEFAULT_POLL_MS;
+        }
+      else if (interval_ms > OS_ETH_MAX_POLL_MS)
+        {
+          interval_ms = OS_ETH_MAX_POLL_MS;
+        }
+      delay = (clock_t)MSEC2TICK(interval_ms);
+      if (delay <= 0)
         {
           delay = 1;
         }
-      /* Queue strictly under session.lock so ifdown/reset cannot slip between
-       * checking port->ifup and scheduling the next poll tick.
-       */
-      (void)work_queue(LPWORK, &priv->link_work, eth_link_worker, port, delay);
+      schedule = true;
     }
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+
+  if (schedule)
+    {
+      (void)work_queue(LPWORK, &priv->link_work, eth_link_worker, port, delay);
+      eth_unpin_dev_op(port);
+    }
 }
 
 static void eth_cancel_link_work_sync(eth_sync_priv *priv)
 {
-  /* Double work_cancel_sync handles the SMP multi-worker LPWORK case where a
-   * running eth_link_worker already called work_queue() under session.lock
-   * immediately before ifup became false: pass 1 drains worker #1, pass 2
-   * drains any queued/started worker #2 (which observes !ifup and cannot
-   * re-queue worker #3).
-   */
   (void)work_cancel_sync(LPWORK, &priv->link_work);
   (void)work_cancel_sync(LPWORK, &priv->link_work);
 }
-#endif
-
-#ifdef OS_NETDEV_BRIDGE_HOST_TEST
-void os_eth_host_poll_link_once(os_eth_dev *eth_dev)
-{
-  eth_poll_link_step(eth_dev);
-}
-#endif
 
 /* =========================================================================
  * Unified Netdev Bridge Operations (Zero void*, OS_CONTAINER_OF)
@@ -424,22 +493,17 @@ static os_result eth_bridge_ifup(os_netdev_bridge *bridge)
   os_result res;
   irqstate_t flags;
 
-  /* Pin active_ops BEFORE acquiring mdio_lock so os_eth_family_reset()
-   * quiesces all in-flight ifup/ifdown/mdio callers before destroying
-   * mdio_lock. Lock order: netdev_lock -> mdio_lock -> session.lock.
-   */
   res = eth_pin_dev_op(port);
   if (res.code != OS_OK)
     {
       return res;
     }
 
-  res = os_typed_pi_lock_acquire(&priv->mdio_lock,
-                                 OS_DEADLINE_INFINITE,
+  res = os_typed_pi_lock_acquire(&priv->mac_lock, OS_DEADLINE_INFINITE,
                                  OS_DOMAIN_NET);
   if (res.code != OS_OK)
     {
-      eth_release_op(port);
+      eth_unpin_dev_op(port);
       return res;
     }
 
@@ -450,13 +514,19 @@ static os_result eth_bridge_ifup(os_netdev_bridge *bridge)
     {
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
       res = eth_res(OS_UNAVAILABLE);
-      goto out_unlock_mdio;
+      goto out_unlock_mac;
+    }
+  if (!port->phy_attached)
+    {
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      res = eth_res(OS_BUSY);
+      goto out_unlock_mac;
     }
   if (port->ifup)
     {
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
       res = OS_RESULT_OK;
-      goto out_unlock_mdio;
+      goto out_unlock_mac;
     }
   hw = port->hw;
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
@@ -465,7 +535,7 @@ static os_result eth_bridge_ifup(os_netdev_bridge *bridge)
   if (res.code != OS_OK)
     {
       res = eth_norm_res(res);
-      goto out_unlock_mdio;
+      goto out_unlock_mac;
     }
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
@@ -477,25 +547,23 @@ static os_result eth_bridge_ifup(os_netdev_bridge *bridge)
           hw->ops->ifdown(hw);
         }
       res = eth_res(OS_UNAVAILABLE);
-      goto out_unlock_mdio;
+      goto out_unlock_mac;
     }
+  priv->hw_up = true;
   port->ifup = true;
   port->link_up = false;
   port->full_duplex = false;
   port->speed_mbps = 0u;
   port->rx_pending_valid = false;
-#ifdef __NuttX__
-  /* Queue link_work while still holding session.lock (eliminates race vs
-   * eth_bridge_ifdown's work_cancel_sync).
-   */
-  (void)work_queue(LPWORK, &priv->link_work, eth_link_worker, port, 0);
-#endif
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+
+  /* Queue unlocked while holding dev_ops pin and mac_lock. */
+  (void)work_queue(LPWORK, &priv->link_work, eth_link_worker, port, 0);
   res = OS_RESULT_OK;
 
-out_unlock_mdio:
-  os_typed_pi_lock_release(&priv->mdio_lock);
-  eth_release_op(port);
+out_unlock_mac:
+  os_typed_pi_lock_release(&priv->mac_lock);
+  eth_unpin_dev_op(port);
   return res;
 }
 
@@ -507,7 +575,7 @@ static void eth_bridge_ifdown(os_netdev_bridge *bridge)
   bool pinned;
   irqstate_t flags;
 
-  if (!eth_is_initialized_acq(port))
+  if (!eth_is_ready_acq(port))
     {
       return;
     }
@@ -527,38 +595,44 @@ static void eth_bridge_ifdown(os_netdev_bridge *bridge)
   pinned = (eth_pin_dev_op_locked(port, priv).code == OS_OK);
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-#ifdef __NuttX__
-  /* Cancel link_work strictly BEFORE acquiring mdio_lock to prevent AB-BA
-   * deadlock with eth_link_worker -> phy->poll_link -> os_eth_mdio_read.
-   */
-  eth_cancel_link_work_sync(priv);
-#endif
-
-  os_netdev_bridge_set_carrier(&port->bridge, false);
-
   if (pinned)
     {
       os_eth_backend *hw = NULL;
+      bool still_down;
 
-      /* Serialize hw->ops->ifdown() against os_eth_mdio_read/write() using
-       * mdio_lock (same lock order: netdev_lock -> mdio_lock -> session.lock).
+      /* Cancel link_work strictly before acquiring mac_lock to avoid AB-BA
+       * deadlock with eth_link_worker -> phy->poll_link -> os_eth_mdio_read.
        */
-      os_typed_pi_lock_acquire_force(&priv->mdio_lock);
+      eth_cancel_link_work_sync(priv);
+      os_netdev_bridge_set_carrier(&port->bridge, false);
+
+      os_typed_pi_lock_acquire_force(&priv->mac_lock);
       flags = spin_lock_irqsave(&priv->sync.session.lock);
-      if (eth_is_live_locked(port, priv) && !port->ifup &&
-          port->hw != NULL && port->hw->ops != NULL &&
-          port->hw->ops->ifdown != NULL)
+      if (eth_is_live_locked(port, priv) && !port->ifup && priv->hw_up)
         {
+          priv->hw_up = false;
           hw = port->hw;
         }
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-      if (hw != NULL)
+      if (hw != NULL && hw->ops != NULL && hw->ops->ifdown != NULL)
         {
           hw->ops->ifdown(hw);
         }
-      os_typed_pi_lock_release(&priv->mdio_lock);
-      eth_release_op(port);
+      os_typed_pi_lock_release(&priv->mac_lock);
+
+      flags = spin_lock_irqsave(&priv->sync.session.lock);
+      still_down = !port->ifup;
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      if (still_down)
+        {
+          eth_cancel_link_work_sync(priv);
+        }
+      eth_unpin_dev_op(port);
+    }
+  else
+    {
+      os_netdev_bridge_set_carrier(&port->bridge, false);
     }
 
   if (was_link_up)
@@ -574,17 +648,26 @@ static os_result eth_bridge_tx_begin(os_netdev_bridge *bridge,
 {
   os_eth_dev *port = OS_CONTAINER_OF(bridge, os_eth_dev, bridge);
   eth_sync_priv *priv = eth_priv(port);
-  bool can_tx;
+  os_eth_backend *hw = NULL;
+  bool link_up;
   uint32_t max_frame;
+  os_result res;
   irqstate_t flags;
 
+  res = eth_enter_mac_op(port, true, false, &hw);
+  if (res.code != OS_OK)
+    {
+      return eth_res(OS_BUSY);
+    }
+
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  can_tx = eth_is_live_locked(port, priv) && port->ifup && port->link_up;
+  link_up = port->link_up;
   max_frame = (uint32_t)port->config.mtu + OS_ETH_MAX_VLAN_OVERHEAD;
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  if (!can_tx)
+  if (!link_up)
     {
+      eth_leave_mac_op(port);
       return eth_res(OS_BUSY);
     }
 
@@ -593,11 +676,13 @@ static os_result eth_bridge_tx_begin(os_netdev_bridge *bridge,
       flags = spin_lock_irqsave(&priv->sync.session.lock);
       port->tx_errors++;
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      eth_leave_mac_op(port);
       return eth_res(OS_INVALID_ARGUMENT);
     }
 
-  return eth_norm_res(port->hw->ops->tx_begin(port->hw, frame_len,
-                                              out_dst, out_token));
+  res = eth_norm_res(hw->ops->tx_begin(hw, frame_len, out_dst, out_token));
+  eth_leave_mac_op(port);
+  return res;
 }
 
 static os_result eth_bridge_tx_commit(os_netdev_bridge *bridge,
@@ -606,10 +691,17 @@ static os_result eth_bridge_tx_commit(os_netdev_bridge *bridge,
 {
   os_eth_dev *port = OS_CONTAINER_OF(bridge, os_eth_dev, bridge);
   eth_sync_priv *priv = eth_priv(port);
+  os_eth_backend *hw = NULL;
   os_result res;
   irqstate_t flags;
 
-  res = port->hw->ops->tx_commit(port->hw, frame_len, token);
+  res = eth_enter_mac_op(port, true, true, &hw);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  res = hw->ops->tx_commit(hw, frame_len, token);
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
   if (res.code == OS_OK)
@@ -623,38 +715,44 @@ static os_result eth_bridge_tx_commit(os_netdev_bridge *bridge,
     }
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
+  eth_leave_mac_op(port);
   return eth_norm_res(res);
 }
 
 static void eth_bridge_tx_abort(os_netdev_bridge *bridge, uint32_t token)
 {
   os_eth_dev *port = OS_CONTAINER_OF(bridge, os_eth_dev, bridge);
+  os_eth_backend *hw = NULL;
 
-  if (port->hw != NULL && port->hw->ops != NULL &&
-      port->hw->ops->tx_abort != NULL)
+  if (eth_enter_mac_op(port, true, true, &hw).code != OS_OK)
     {
-      port->hw->ops->tx_abort(port->hw, token);
+      return;
     }
+
+  if (hw->ops->tx_abort != NULL)
+    {
+      hw->ops->tx_abort(hw, token);
+    }
+  eth_leave_mac_op(port);
 }
 
 static uint32_t eth_bridge_tx_reclaim_poll(os_netdev_bridge *bridge)
 {
   os_eth_dev *port = OS_CONTAINER_OF(bridge, os_eth_dev, bridge);
-  eth_sync_priv *priv = eth_priv(port);
-  bool active;
-  irqstate_t flags;
+  os_eth_backend *hw = NULL;
+  uint32_t count = 0u;
 
-  flags = spin_lock_irqsave(&priv->sync.session.lock);
-  active = eth_is_live_locked(port, priv) && port->ifup;
-  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
-
-  if (!active || port->hw == NULL || port->hw->ops == NULL ||
-      port->hw->ops->tx_reclaim_poll == NULL)
+  if (eth_enter_mac_op(port, true, false, &hw).code != OS_OK)
     {
       return 0u;
     }
 
-  return port->hw->ops->tx_reclaim_poll(port->hw);
+  if (hw->ops->tx_reclaim_poll != NULL)
+    {
+      count = hw->ops->tx_reclaim_poll(hw);
+    }
+  eth_leave_mac_op(port);
+  return count;
 }
 
 static bool eth_bridge_rx_peek(os_netdev_bridge *bridge,
@@ -664,45 +762,49 @@ static bool eth_bridge_rx_peek(os_netdev_bridge *bridge,
 {
   os_eth_dev *port = OS_CONTAINER_OF(bridge, os_eth_dev, bridge);
   eth_sync_priv *priv = eth_priv(port);
-  bool active;
-  bool got;
+  os_eth_backend *hw = NULL;
+  bool got = false;
   irqstate_t flags;
 
-  flags = spin_lock_irqsave(&priv->sync.session.lock);
-  active = eth_is_live_locked(port, priv) && port->ifup;
-  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
-
-  if (!active || port->hw == NULL || port->hw->ops == NULL ||
-      port->hw->ops->rx_peek == NULL)
+  if (eth_enter_mac_op(port, true, false, &hw).code != OS_OK)
     {
       return false;
     }
 
-  got = port->hw->ops->rx_peek(port->hw, out_frame, out_len, out_token);
-  if (got)
+  if (hw->ops->rx_peek != NULL)
     {
-      flags = spin_lock_irqsave(&priv->sync.session.lock);
-      port->rx_pending_valid = true;
-      port->rx_pending_len = *out_len;
-      port->rx_pending_token = *out_token;
-      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      got = hw->ops->rx_peek(hw, out_frame, out_len, out_token);
+      if (got)
+        {
+          flags = spin_lock_irqsave(&priv->sync.session.lock);
+          port->rx_pending_valid = true;
+          port->rx_pending_len = *out_len;
+          port->rx_pending_token = *out_token;
+          spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+        }
     }
 
+  eth_leave_mac_op(port);
   return got;
 }
 
-static void eth_bridge_rx_consume(os_netdev_bridge *bridge,
+static bool eth_bridge_rx_consume(os_netdev_bridge *bridge,
                                   uint32_t token,
                                   bool delivered)
 {
   os_eth_dev *port = OS_CONTAINER_OF(bridge, os_eth_dev, bridge);
   eth_sync_priv *priv = eth_priv(port);
+  os_eth_backend *hw = NULL;
   irqstate_t flags;
 
-  if (port->hw != NULL && port->hw->ops != NULL &&
-      port->hw->ops->rx_consume != NULL)
+  if (eth_enter_mac_op(port, true, true, &hw).code != OS_OK)
     {
-      port->hw->ops->rx_consume(port->hw, token, delivered);
+      return false;
+    }
+
+  if (hw->ops->rx_consume != NULL)
+    {
+      hw->ops->rx_consume(hw, token, delivered);
     }
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
@@ -720,6 +822,9 @@ static void eth_bridge_rx_consume(os_netdev_bridge *bridge,
     }
   port->rx_pending_valid = false;
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+
+  eth_leave_mac_op(port);
+  return true;
 }
 
 #ifdef CONFIG_NET_MCASTGROUP
@@ -728,32 +833,20 @@ static os_result eth_bridge_mcast(os_netdev_bridge *bridge,
                                   bool is_add)
 {
   os_eth_dev *port = OS_CONTAINER_OF(bridge, os_eth_dev, bridge);
-  eth_sync_priv *priv = eth_priv(port);
+  os_eth_backend *hw = NULL;
   os_result (*fn)(os_eth_backend *, const uint8_t[6]);
-  bool active;
-  irqstate_t flags;
+  os_result res;
 
-  flags = spin_lock_irqsave(&priv->sync.session.lock);
-  active = eth_is_live_locked(port, priv);
-  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
-
-  if (!active)
+  res = eth_enter_mac_op(port, false, false, &hw);
+  if (res.code != OS_OK)
     {
-      return eth_res(OS_UNAVAILABLE);
+      return res;
     }
 
-  if (port->hw == NULL || port->hw->ops == NULL)
-    {
-      return eth_res(OS_UNSUPPORTED);
-    }
-
-  fn = is_add ? port->hw->ops->addmac : port->hw->ops->rmmac;
-  if (fn == NULL)
-    {
-      return eth_res(OS_UNSUPPORTED);
-    }
-
-  return eth_norm_res(fn(port->hw, mac));
+  fn = is_add ? hw->ops->addmac : hw->ops->rmmac;
+  res = (fn != NULL) ? eth_norm_res(fn(hw, mac)) : eth_res(OS_UNSUPPORTED);
+  eth_leave_mac_op(port);
+  return res;
 }
 
 static os_result eth_bridge_addmac(os_netdev_bridge *bridge,
@@ -790,24 +883,119 @@ static const os_netdev_bridge_ops g_eth_bridge_ops =
  * =========================================================================
  */
 
-os_eth_dev *os_eth_backend_register(const os_device_desc *dev,
-                                    os_eth_backend *hw)
+typedef struct eth_reg_ctx
+{
+  os_typed_cb_ctx               base;
+  os_eth_backend               *hw;
+  const os_eth_family_config_t *cfg;
+  const char                   *prefix;
+  uint8_t                       mac[6];
+} eth_reg_ctx;
+
+static os_result eth_reg_init_inplace(os_typed_dev_sync *s,
+                                      os_typed_cb_ctx *ctx)
+{
+  eth_sync_priv *priv = OS_CONTAINER_OF(s, eth_sync_priv, sync);
+  os_result res;
+
+  (void)ctx;
+  memset(&priv->link_work, 0, sizeof(priv->link_work));
+  res = os_typed_listener_slot_init(&priv->listener_slot);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+  res = os_typed_pi_lock_init(&priv->mac_lock);
+  if (res.code != OS_OK)
+    {
+      os_typed_listener_slot_destroy(&priv->listener_slot);
+      return res;
+    }
+  os_typed_drain_init(&priv->dev_ops);
+  priv->hw_up = false;
+  return OS_RESULT_OK;
+}
+
+static void eth_reg_destroy_inplace(os_typed_dev_sync *s,
+                                    os_typed_cb_ctx *ctx)
+{
+  eth_sync_priv *priv = OS_CONTAINER_OF(s, eth_sync_priv, sync);
+
+  (void)ctx;
+  os_typed_pi_lock_destroy(&priv->mac_lock);
+  os_typed_listener_slot_destroy(&priv->listener_slot);
+}
+
+static bool eth_reg_is_busy_locked(const os_typed_dev_sync *s,
+                                   const os_typed_cb_ctx *ctx)
+{
+  (void)s;
+  (void)ctx;
+  return true;
+}
+
+static os_result eth_reg_apply_locked(os_typed_dev_sync *s,
+                                      os_typed_cb_ctx *base,
+                                      bool is_rereg)
+{
+  const eth_reg_ctx *ctx = OS_CONTAINER_OF(base, eth_reg_ctx, base);
+  os_eth_dev *port = eth_from_sync(s);
+  eth_sync_priv *priv = eth_priv(port);
+  os_eth_dev *cur_owner;
+
+  if (is_rereg)
+    {
+      return eth_res(OS_ALREADY_EXISTS);
+    }
+
+  cur_owner = __atomic_load_n(&ctx->hw->owner, __ATOMIC_ACQUIRE);
+  if (cur_owner != NULL && cur_owner != port)
+    {
+      return eth_res(OS_BUSY);
+    }
+
+  memset(port, 0, offsetof(os_eth_dev, bridge));
+  port->hw = ctx->hw;
+  port->config = *ctx->cfg;
+  port->config.netif_prefix = ctx->prefix;
+  if (port->config.mtu == 0u)
+    {
+      port->config.mtu = OS_ETH_DEFAULT_MTU;
+    }
+  memcpy(port->mac, ctx->mac, 6u);
+  priv->hw_up = false;
+  os_typed_drain_init(&priv->dev_ops);
+  __atomic_store_n(&ctx->hw->owner, port, __ATOMIC_RELEASE);
+  return OS_RESULT_OK;
+}
+
+static const os_typed_reg_ops g_eth_reg_ops =
+{
+  .init_inplace    = eth_reg_init_inplace,
+  .destroy_inplace = eth_reg_destroy_inplace,
+  .is_busy_locked  = eth_reg_is_busy_locked,
+  .apply_locked    = eth_reg_apply_locked
+};
+
+os_result os_eth_register_device(const os_device_desc *dev, os_eth_backend *hw)
 {
   const os_eth_family_config_t *cfg;
   const char *prefix;
   os_eth_dev *port;
   eth_sync_priv *priv;
-  uint8_t mac[6];
+  eth_reg_ctx ctx;
   os_result res;
-  irqstate_t rflags;
-  irqstate_t sflags;
 
-  if (dev == NULL || dev->family != OS_FAMILY_ETH ||
-      dev->runtime == NULL || dev->family_config == NULL ||
-      hw == NULL || hw->ops == NULL)
+  if (os_typed_in_bad_thread_context())
     {
-      return NULL;
+      return eth_res(OS_INVALID_CONTEXT);
     }
+
+  if (dev == NULL || hw == NULL || hw->ops == NULL)
+    {
+      return eth_res(OS_INVALID_ARGUMENT);
+    }
+  OS_TRY(os_typed_validate_reg_dev(dev, OS_FAMILY_ETH, OS_DOMAIN_NET));
 
   if (hw->ops->ifup == NULL || hw->ops->ifdown == NULL ||
       hw->ops->set_link == NULL || hw->ops->tx_begin == NULL ||
@@ -816,10 +1004,10 @@ os_eth_dev *os_eth_backend_register(const os_device_desc *dev,
       hw->ops->mdio_read == NULL || hw->ops->mdio_write == NULL ||
       hw->ops->get_mac == NULL)
     {
-      return NULL;
+      return eth_res(OS_INVALID_ARGUMENT);
     }
 
-  cfg = (const os_eth_family_config_t *)dev->family_config;
+  cfg = (const os_eth_family_config_t *)(uintptr_t)dev->family_config;
   prefix = (cfg->netif_prefix != NULL && cfg->netif_prefix[0] != '\0')
              ? cfg->netif_prefix
              : "eth";
@@ -828,116 +1016,41 @@ os_eth_dev *os_eth_backend_register(const os_device_desc *dev,
       cfg->tx_desc_count > OS_NETDEV_BRIDGE_MAX_TX_SLOTS ||
       cfg->rx_desc_count == 0u)
     {
-      return NULL;
+      return eth_res(OS_INVALID_ARGUMENT);
     }
 
   if (cfg->mtu != 0u &&
       (cfg->mtu < OS_ETH_MIN_MTU || cfg->mtu > OS_ETH_MAX_MTU))
     {
-      return NULL;
+      return eth_res(OS_INVALID_ARGUMENT);
     }
 
   if (cfg->has_mac &&
       (cfg->mac.data == NULL || cfg->mac.len != 6u ||
        !is_valid_unicast_mac(cfg->mac.data)))
     {
-      return NULL;
+      return eth_res(OS_INVALID_ARGUMENT);
     }
 
-  memset(mac, 0, sizeof(mac));
-  res = hw->ops->get_mac(hw, mac);
-  if (res.code != OS_OK || !is_valid_unicast_mac(mac))
+  memset(&ctx, 0, sizeof(ctx));
+  res = hw->ops->get_mac(hw, ctx.mac);
+  if (res.code != OS_OK)
     {
-      return NULL;
+      return eth_norm_res(res);
+    }
+  if (!is_valid_unicast_mac(ctx.mac))
+    {
+      return eth_res(OS_INVALID_ARGUMENT);
     }
 
   port = (os_eth_dev *)(uintptr_t)dev->runtime;
   priv = eth_priv(port);
-
-  rflags = spin_lock_irqsave(&g_eth_reg.lock);
-  if (g_eth_reg.resetting || eth_is_initialized_acq(port))
-    {
-      spin_unlock_irqrestore(&g_eth_reg.lock, rflags);
-      return NULL;
-    }
-
-  if (priv->lock_ready)
-    {
-      sflags = spin_lock_irqsave(&priv->sync.session.lock);
-      if (os_typed_session_is_busy_for_reregister_locked(&priv->sync.session) ||
-          os_typed_listener_slot_is_busy_locked(&priv->listener_slot))
-        {
-          spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-          spin_unlock_irqrestore(&g_eth_reg.lock, rflags);
-          return NULL;
-        }
-      memset(port, 0, offsetof(os_eth_dev, initialized));
-      priv->sync.reg_node.next = NULL;
-      priv->sync.reg_node.slot = 0u;
-      os_typed_session_reinit_locked(&priv->sync.session, 0u);
-      os_typed_session_mark_force_reset_locked(&priv->sync.session);
-      spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-    }
-  else
-    {
-      memset(port, 0, offsetof(os_eth_dev, initialized));
-      priv->sync.reg_node.next = NULL;
-      priv->sync.reg_node.slot = 0u;
-      (void)os_typed_session_init(&priv->sync.session, 0u);
-      sflags = spin_lock_irqsave(&priv->sync.session.lock);
-      os_typed_session_mark_force_reset_locked(&priv->sync.session);
-      spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-      priv->lock_ready = true;
-    }
-
-  eth_set_initialized_rel(port, true);
-  spin_unlock_irqrestore(&g_eth_reg.lock, rflags);
-
-#ifdef __NuttX__
-  memset(&priv->link_work, 0, sizeof(priv->link_work));
-#endif
-  if (os_typed_listener_slot_init(&priv->listener_slot).code != OS_OK)
-    {
-      goto fail_unclaim;
-    }
-  if (os_typed_pi_lock_init(&priv->mdio_lock).code != OS_OK)
-    {
-      os_typed_listener_slot_destroy(&priv->listener_slot);
-      goto fail_unclaim;
-    }
-
-  port->hw = hw;
-  port->config = *cfg;
-  port->config.netif_prefix = prefix;
-  if (port->config.mtu == 0u)
-    {
-      port->config.mtu = OS_ETH_DEFAULT_MTU;
-    }
-  memcpy(port->mac, mac, 6u);
-
-  if (os_typed_reg_publish(&g_eth_reg, &priv->sync,
-                           NULL, OS_DOMAIN_NET).code != OS_OK)
-    {
-      os_typed_pi_lock_destroy(&priv->mdio_lock);
-      os_typed_listener_slot_destroy(&priv->listener_slot);
-      goto fail_unclaim;
-    }
-
-  /* Stage 30: Do NOT register netdev or start link_work yet; wait for Stage 40
-   * PHY driver to complete hardware reset + PHYID check and call
-   * os_eth_attach_phy().
-   */
-  return port;
-
-fail_unclaim:
-  memset(port, 0, offsetof(os_eth_dev, initialized));
-  os_typed_session_destroy(&priv->sync.session);
-  rflags = spin_lock_irqsave(&g_eth_reg.lock);
-  sflags = spin_lock_irqsave(&priv->sync.session.lock);
-  eth_set_initialized_rel(port, false);
-  spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-  spin_unlock_irqrestore(&g_eth_reg.lock, rflags);
-  return NULL;
+  ctx.hw = hw;
+  ctx.cfg = cfg;
+  ctx.prefix = prefix;
+  return os_typed_reg_register_or_update(&g_eth_reg, &priv->sync,
+                                         OS_DOMAIN_NET, &g_eth_reg_ops,
+                                         &ctx.base);
 }
 
 os_eth_dev *os_eth_find_by_device(const os_device_desc *dev)
@@ -953,7 +1066,7 @@ os_eth_dev *os_eth_find_by_device(const os_device_desc *dev)
     }
 
   port = (os_eth_dev *)(uintptr_t)dev->runtime;
-  if (!eth_is_initialized_acq(port))
+  if (!eth_is_ready_acq(port))
     {
       return NULL;
     }
@@ -972,9 +1085,7 @@ static os_result eth_mdio_xfer(os_eth_dev *eth_dev,
                                uint16_t write_val,
                                uint16_t *out_val)
 {
-  eth_sync_priv *priv;
   os_eth_backend *hw = NULL;
-  irqstate_t flags;
   os_result res;
 
   if (os_typed_in_bad_thread_context())
@@ -988,32 +1099,9 @@ static os_result eth_mdio_xfer(os_eth_dev *eth_dev,
       return eth_res(OS_INVALID_ARGUMENT);
     }
 
-  res = eth_pin_dev_op(eth_dev);
-  if (res.code != OS_OK)
-    {
-      return res;
-    }
+  OS_TRY(eth_enter_mac_op(eth_dev, false, false, &hw));
 
-  priv = eth_priv(eth_dev);
-  res = os_typed_pi_lock_acquire(&priv->mdio_lock,
-                                 OS_DEADLINE_INFINITE,
-                                 OS_DOMAIN_NET);
-  if (res.code != OS_OK)
-    {
-      eth_release_op(eth_dev);
-      return res;
-    }
-
-  flags = spin_lock_irqsave(&priv->sync.session.lock);
-  if (eth_is_live_locked(eth_dev, priv) && eth_dev->hw != NULL &&
-      eth_dev->hw->ops != NULL)
-    {
-      hw = eth_dev->hw;
-    }
-  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
-
-  if (hw == NULL ||
-      (is_write ? hw->ops->mdio_write == NULL : hw->ops->mdio_read == NULL))
+  if (is_write ? hw->ops->mdio_write == NULL : hw->ops->mdio_read == NULL)
     {
       res = eth_res(OS_UNAVAILABLE);
     }
@@ -1026,8 +1114,7 @@ static os_result eth_mdio_xfer(os_eth_dev *eth_dev,
       res = eth_norm_res(hw->ops->mdio_read(hw, phy_addr, reg, out_val));
     }
 
-  os_typed_pi_lock_release(&priv->mdio_lock);
-  eth_release_op(eth_dev);
+  eth_leave_mac_op(eth_dev);
   return res;
 }
 
@@ -1068,7 +1155,7 @@ os_result os_eth_attach_phy(os_eth_dev *eth_dev,
       return eth_res(OS_INVALID_ARGUMENT);
     }
 
-  if (!eth_is_initialized_acq(eth_dev))
+  if (!eth_is_ready_acq(eth_dev))
     {
       return eth_res(OS_UNAVAILABLE);
     }
@@ -1091,28 +1178,30 @@ os_result os_eth_attach_phy(os_eth_dev *eth_dev,
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
       return res;
     }
-  /* Publish phy pointer to reserve attachment; phy_attached turns true only
-   * once os_netdev_bridge_register() succeeds and reset has not fired, so
-   * eth_reset_pass2() never races an in-flight bridge registration.
-   */
+
   eth_dev->phy = phy;
   eth_dev->phy_info = *info;
   if (eth_dev->phy_info.poll_interval_ms == 0u)
     {
       eth_dev->phy_info.poll_interval_ms = OS_ETH_DEFAULT_POLL_MS;
     }
+  else if (eth_dev->phy_info.poll_interval_ms > OS_ETH_MAX_POLL_MS)
+    {
+      eth_dev->phy_info.poll_interval_ms = OS_ETH_MAX_POLL_MS;
+    }
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
   memset(&bcfg, 0, sizeof(bcfg));
   bcfg.ifname_prefix = eth_dev->config.netif_prefix;
   memcpy(bcfg.mac, eth_dev->mac, 6u);
+  bcfg.mtu = eth_dev->config.mtu;
   bcfg.tx_quota = eth_dev->config.tx_desc_count <= OS_NETDEV_BRIDGE_MAX_TX_SLOTS
                     ? eth_dev->config.tx_desc_count
                     : OS_NETDEV_BRIDGE_MAX_TX_SLOTS;
-  bcfg.rx_quota = eth_dev->config.rx_desc_count <= OS_NETDEV_BRIDGE_MAX_TX_SLOTS
+  bcfg.rx_quota = eth_dev->config.rx_desc_count <= OS_NETDEV_BRIDGE_MAX_RX_QUOTA
                     ? eth_dev->config.rx_desc_count
-                    : OS_NETDEV_BRIDGE_MAX_TX_SLOTS;
-  bcfg.work_queue = 0u; /* HPWORK */
+                    : OS_NETDEV_BRIDGE_MAX_RX_QUOTA;
+  bcfg.work_queue = OS_NETDEV_BRIDGE_WQ_HPWORK;
   bcfg.err_domain = OS_DOMAIN_NET;
 
   res = os_netdev_bridge_register(&eth_dev->bridge, &g_eth_bridge_ops, &bcfg);
@@ -1121,7 +1210,7 @@ os_result os_eth_attach_phy(os_eth_dev *eth_dev,
     {
       eth_dev->phy_attached = true;
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
-      eth_release_op(eth_dev);
+      eth_unpin_dev_op(eth_dev);
       return OS_RESULT_OK;
     }
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
@@ -1137,7 +1226,7 @@ os_result os_eth_attach_phy(os_eth_dev *eth_dev,
   memset(&eth_dev->phy_info, 0, sizeof(eth_dev->phy_info));
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  eth_release_op(eth_dev);
+  eth_unpin_dev_op(eth_dev);
   return res.code != OS_OK ? eth_norm_res(res) : eth_res(OS_UNAVAILABLE);
 }
 
@@ -1159,18 +1248,13 @@ static void eth_reset_pass1_drain(os_typed_dev_sync *sync)
 {
   os_eth_dev *port = eth_from_sync(sync);
   eth_sync_priv *priv = eth_priv(port);
-  irqstate_t flags;
 
-  if (!eth_is_initialized_acq(port))
+  if (!os_typed_dev_is_ready_acq(&sync->slot_state))
     {
       return;
     }
 
-  flags = spin_lock_irqsave(&sync->session.lock);
-  os_typed_listener_slot_drain_locked(&priv->listener_slot,
-                                      &sync->session.lock,
-                                      &flags);
-  spin_unlock_irqrestore(&sync->session.lock, flags);
+  os_typed_reg_reset_pass1_drain(sync, &priv->listener_slot);
 }
 
 static void eth_reset_pass2(os_typed_dev_sync *sync)
@@ -1180,19 +1264,14 @@ static void eth_reset_pass2(os_typed_dev_sync *sync)
   os_phy_backend *phy;
   os_eth_backend *hw;
   bool unregister_bridge;
+  bool call_ifdown;
   irqstate_t flags;
 
-  if (!eth_is_initialized_acq(port))
+  if (!os_typed_dev_is_ready_acq(&sync->slot_state))
     {
       return;
     }
 
-  /* Unregister netdev bridge strictly BEFORE quiesce / mdio_lock / link_work
-   * cancel / PHY & MAC shutdown (lock order: net_lock -> mdio_lock ->
-   * session.lock; zero AB-BA deadlock). Any racing attach_phy still inside
-   * os_netdev_bridge_register() has phy_attached == false and rolls back its
-   * own bridge before releasing active_ops.
-   */
   flags = spin_lock_irqsave(&sync->session.lock);
   unregister_bridge = port->phy_attached;
   port->phy_attached = false;
@@ -1206,95 +1285,115 @@ static void eth_reset_pass2(os_typed_dev_sync *sync)
   os_typed_session_wait_quiesce_force(&sync->session);
 
   flags = spin_lock_irqsave(&sync->session.lock);
+  os_typed_drain_wait_locked(&priv->dev_ops, &sync->session.lock, &flags);
+  spin_unlock_irqrestore(&sync->session.lock, flags);
+
+  eth_cancel_link_work_sync(priv);
+
+  os_typed_pi_lock_acquire_force(&priv->mac_lock);
+  flags = spin_lock_irqsave(&sync->session.lock);
   phy = port->phy;
   hw = port->hw;
+  call_ifdown = priv->hw_up;
+  priv->hw_up = false;
   spin_unlock_irqrestore(&sync->session.lock, flags);
 
-  os_typed_pi_lock_acquire_force(&priv->mdio_lock);
-  os_typed_pi_lock_release(&priv->mdio_lock);
-
-#ifdef __NuttX__
-  eth_cancel_link_work_sync(priv);
-#endif
-
-  if (phy != NULL && phy->ops != NULL && phy->ops->shutdown != NULL)
+  if (call_ifdown && hw != NULL && hw->ops != NULL && hw->ops->ifdown != NULL)
     {
-      (void)phy->ops->shutdown(phy);
+      hw->ops->ifdown(hw);
     }
+  os_typed_pi_lock_release(&priv->mac_lock);
 
-  if (hw != NULL && hw->ops != NULL && hw->ops->shutdown != NULL)
-    {
-      (void)hw->ops->shutdown(hw);
-    }
+  {
+    bool teardown_ok = true;
 
-  flags = spin_lock_irqsave(&sync->session.lock);
-  os_typed_listener_slot_wait_destroy_ready_locked(&priv->listener_slot,
-                                                   &sync->session.lock,
-                                                   &flags);
-  eth_set_initialized_rel(port, false);
-  spin_unlock_irqrestore(&sync->session.lock, flags);
+    if (phy != NULL && phy->ops != NULL && phy->ops->shutdown != NULL)
+      {
+        if (eth_norm_res(phy->ops->shutdown(phy)).code != OS_OK)
+          {
+            teardown_ok = false;
+          }
+      }
 
-  os_typed_pi_lock_destroy(&priv->mdio_lock);
-  os_typed_listener_slot_destroy(&priv->listener_slot);
+    if (teardown_ok && hw != NULL && hw->ops != NULL &&
+        hw->ops->shutdown != NULL)
+      {
+        if (eth_norm_res(hw->ops->shutdown(hw)).code != OS_OK)
+          {
+            teardown_ok = false;
+          }
+      }
 
-  /* Clear device payload strictly before session_destroy(), preserving atomic
-   * initialized flag, bridge (already unregistered, lock intact for post-reset
-   * queries), and sync_storage (lock intact for late readers).
-   */
-  memset(port, 0, offsetof(os_eth_dev, initialized));
+    os_typed_sync_set_quarantined(sync, !teardown_ok);
+    if (hw != NULL && teardown_ok)
+      {
+        __atomic_store_n(&hw->owner, NULL, __ATOMIC_RELEASE);
+      }
+  }
+
+  os_typed_reg_reset_pass2_destroy_listener(sync, &priv->listener_slot);
+  os_typed_pi_lock_destroy(&priv->mac_lock);
+
+  /* Preserve unregistered bridge and sync_storage (locks intact). */
+  memset(port, 0, offsetof(os_eth_dev, bridge));
   os_typed_session_destroy(&sync->session);
 }
 
 void os_eth_family_reset(void)
 {
-  if (os_typed_in_bad_thread_context())
-    {
-      return;
-    }
-
   os_typed_reg_reset_two_pass(&g_eth_reg,
                               eth_reset_pass1_locked,
                               eth_reset_pass1_drain,
-                              eth_reset_pass2);
+                              eth_reset_pass2,
+                              NULL);
 }
 
 void os_eth_backend_notify_rx(os_eth_dev *dev)
 {
   eth_sync_priv *priv;
+  bool pinned;
   irqstate_t flags;
 
-  if (!eth_is_initialized_acq(dev))
+  if (!eth_is_ready_acq(dev))
     {
       return;
     }
 
   priv = eth_priv(dev);
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  if (eth_is_live_locked(dev, priv) && dev->phy_attached)
-    {
-      /* Lock order: session.lock -> bridge.lock (bridge never locks session). */
-      os_netdev_bridge_rxready(&dev->bridge);
-    }
+  pinned = eth_is_live_locked(dev, priv) && dev->phy_attached && dev->ifup &&
+           eth_pin_dev_op_locked(dev, priv).code == OS_OK;
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+
+  if (pinned)
+    {
+      os_netdev_bridge_rxready(&dev->bridge);
+      eth_unpin_dev_op(dev);
+    }
 }
 
 void os_eth_backend_notify_tx_done(os_eth_dev *dev, uint32_t completed_count)
 {
   eth_sync_priv *priv;
+  bool pinned;
   irqstate_t flags;
 
-  if (!eth_is_initialized_acq(dev))
+  if (!eth_is_ready_acq(dev))
     {
       return;
     }
 
   priv = eth_priv(dev);
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  if (eth_is_live_locked(dev, priv) && dev->phy_attached)
+  pinned = eth_is_live_locked(dev, priv) && dev->phy_attached && dev->ifup &&
+           eth_pin_dev_op_locked(dev, priv).code == OS_OK;
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+
+  if (pinned)
     {
       os_netdev_bridge_txdone_n(&dev->bridge, completed_count);
+      eth_unpin_dev_op(dev);
     }
-  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 }
 
 void os_eth_backend_record_rx_drop(os_eth_dev *dev)
@@ -1302,7 +1401,7 @@ void os_eth_backend_record_rx_drop(os_eth_dev *dev)
   eth_sync_priv *priv;
   irqstate_t flags;
 
-  if (!eth_is_initialized_acq(dev))
+  if (!eth_is_ready_acq(dev))
     {
       return;
     }
@@ -1321,7 +1420,7 @@ void os_eth_backend_record_tx_error(os_eth_dev *dev)
   eth_sync_priv *priv;
   irqstate_t flags;
 
-  if (!eth_is_initialized_acq(dev))
+  if (!eth_is_ready_acq(dev))
     {
       return;
     }
@@ -1347,33 +1446,11 @@ os_result os_eth_open_device(const struct os_device_desc *dev, os_eth *out)
   uint32_t handle_u32 = 0u;
   os_result res;
 
-  if (out != NULL)
-    {
-      *out = OS_ETH_INVALID;
-    }
-
-  if (os_typed_in_bad_thread_context())
-    {
-      return eth_res(OS_INVALID_CONTEXT);
-    }
-
-  if (dev == NULL || out == NULL)
-    {
-      return eth_res(OS_INVALID_ARGUMENT);
-    }
-
-  if (dev->family != OS_FAMILY_ETH)
-    {
-      return eth_res(OS_TYPE_MISMATCH);
-    }
-
-  if (dev->state != OS_DEVICE_STATE_READY || dev->runtime == NULL)
-    {
-      return eth_res(OS_UNAVAILABLE);
-    }
+  OS_TRY(os_typed_open_device_checked(dev, OS_FAMILY_ETH, OS_DOMAIN_NET,
+                                      out != NULL ? &out->v : NULL));
 
   port = (os_eth_dev *)(uintptr_t)dev->runtime;
-  if (!eth_is_initialized_acq(port))
+  if (!eth_is_ready_acq(port))
     {
       return eth_res(OS_UNAVAILABLE);
     }
@@ -1452,9 +1529,6 @@ os_result os_eth_close(os_eth eth, os_deadline deadline)
   OS_TRY(os_typed_reg_begin_close(&g_eth_reg, eth.v, OS_DOMAIN_NET,
                                   NULL, &sync));
 
-  /* Drain active ops (including bounded MDIO diagnostics) and in-flight
-   * listener callbacks up to deadline; on OS_TIMEOUT, listener stays intact.
-   */
   OS_TRY(os_typed_session_wait_quiesce(&sync->session, deadline,
                                        OS_DOMAIN_NET));
 
@@ -1465,8 +1539,6 @@ os_result os_eth_close(os_eth eth, os_deadline deadline)
   spin_unlock_irqrestore(&sync->session.lock, flags);
 
   os_typed_session_finish_close(&sync->session);
-
-  /* Closing the observational/control handle keeps netdev online */
   return OS_RESULT_OK;
 }
 
@@ -1481,10 +1553,10 @@ os_result os_eth_get_info(os_eth eth, os_eth_info *out)
       return eth_res(OS_INVALID_ARGUMENT);
     }
 
+  memset(out, 0, sizeof(*out));
   OS_TRY(eth_acquire_op(eth, true, false, &port));
 
   priv = eth_priv(port);
-  memset(out, 0, sizeof(*out));
   flags = spin_lock_irqsave(&priv->sync.session.lock);
   if (port->phy_attached)
     {
@@ -1515,10 +1587,10 @@ os_result os_eth_get_state(os_eth eth, os_eth_state *out)
       return eth_res(OS_INVALID_ARGUMENT);
     }
 
+  memset(out, 0, sizeof(*out));
   OS_TRY(eth_acquire_op(eth, true, false, &port));
 
   priv = eth_priv(port);
-  memset(out, 0, sizeof(*out));
   flags = spin_lock_irqsave(&priv->sync.session.lock);
   out->ifup = port->ifup;
   out->link_up = port->link_up;
@@ -1541,7 +1613,6 @@ os_result os_eth_set_listener(os_eth eth,
                               os_eth_listener *listener,
                               uint32_t event_mask)
 {
-  bool detach_only = (listener == NULL || (event_mask & OS_ETH_EV_ALL) == 0u);
   eth_listener_ctx ctx;
 
   if (os_typed_in_bad_thread_context())
@@ -1557,8 +1628,9 @@ os_result os_eth_set_listener(os_eth eth,
   ctx.base._tag = 0u;
   ctx.listener = listener;
   ctx.event_mask = event_mask;
-  return os_typed_reg_set_listener(&g_eth_reg, eth.v, detach_only,
-                                   OS_DOMAIN_NET, &g_eth_listener_ops,
+  return os_typed_reg_set_listener(&g_eth_reg, eth.v, OS_DOMAIN_NET,
+                                   event_mask, (uint32_t)OS_ETH_EV_ALL,
+                                   listener != NULL, &g_eth_listener_ops,
                                    &ctx.base);
 }
 

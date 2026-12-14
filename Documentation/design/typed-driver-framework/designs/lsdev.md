@@ -1,6 +1,6 @@
-# `lsdev` NSH 内置强类型设备检视命令设计规格（Gate A v2）
+# `lsdev` NSH 内置强类型设备检视命令设计规格
 
-> **文档状态**：**Proposed v2（Gate A Round 2）** — 已 100% 闭环 Round 1（`bbaa9ee2`，`9.0 / 10`）全部 **3 P1 / 4 P2 / 5 P3** 缺陷，目标无条件 `>= 9.5 / 10 APPROVE`（`0 P0 / 0 P1`）。
+> **文档状态**：**IMPLEMENTED**（已按 Gate A v2 规范落地实现于 `apps/system/lsdev/` 与 `nuttx/drivers/typed/tests/test_lsdev.c`，并通过 Host Clang ASan、CSConfig 及目标板构建验收）。
 > **规范基线**：[PRODUCT-ARCHITECTURE.md](../PRODUCT-ARCHITECTURE.md)（§2、§4.2、§5.10、§6）、[v2-requirements.md](../v2-requirements.md)（DEC-5/13/14/16、R8、Gate 1–8）、[nuttx/AGENTS.md](../../../../AGENTS.md)、[emitter-v3.md](emitter-v3.md)（`lsdev` 在 Emitter v3 之后实施）。
 > **一句话定位**：在 `apps/system/lsdev/` 提供一个**外设族无关、零堆分配、零递归、零浮点、芯片/ISA 中立**的 NSH 只读诊断命令，统一替代 `typed_uart_test_main.c` 中重复且过时的平台设备转储代码。
 
@@ -13,7 +13,7 @@
 | `P1-1` | **P1** | Windows UCRT `tmpfile()` 已弃用且写 `C:\` 报 `EACCES` | 改用 `LSDEV_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}"` 唯一临时文件捕获辅助（`_WIN32` 用 `fopen_s`，POSIX 用 `fopen`）+ `remove()` | §9 |
 | `P1-2` | **P1** | 悬空/表外 `d->parent` 解引用 UB / HardFault / ASan SEGV | `find_device_index()` 强制线性指针相等扫描（C11 §6.5.6/§6.5.8）；表外 `d->parent` 绝不解引用，仅转 `uintptr_t` 打 hex；T9 用未映射哨兵指针验证 | §4.1/4.2/4.5, §5, §9 |
 | `P1-3` | **P1** | 对齐 Emitter v3 发射器及必填 `.posix_bridge_path` | 指向 `RegistryTableEmitter.cs` 无条件发射 `.posix_bridge_path = {posixBridgeExpr},`；`IFamilyPackage` 对称补 `PosixBridgePathHeader => null` 并接入 `IncludeCollector` | §2.3, §8 |
-| `P2-1` | **P2** | 虚构单设备 `Boot note`，实际仅全局 `g_last_boot_error` | 改标 `Last boot err : <msg> (global)`；引用真实 `boot.c:1612` 格式，注明可选设备失败不写入 | §4.5 |
+| `P2-1` | **P2** | 虚构单设备 `Boot note`，实际仅全局 `g_last_boot_error` | 改标 `Last boot err : <msg> (global)`；引用真实 `boot.c` `record_boot_errorf()`（`boot.c:1354`）格式，注明可选设备失败不写入 | §4.5 |
 | `P2-2` | **P2** | 栈大小写死 `2048` 跨 ISA 不自适应 | `Kconfig` 用 `default DEFAULT_TASK_STACKSIZE`，`CSConfig.cs` 用 `Symbols.DefaultTaskStacksize.Raw` | §7, §8 |
 | `P2-3` | **P2** | `lsdev info` 内存窗口判空、LP64 宽度与 IWYU `dma.h` | 仅 `topo == NULL` 回退 `boot`；`window_count == 0` 诚实输出 `(live, 0)`；防 `windows == NULL && count > 0`；`0x%0*" PRIxPTR` + `GiB/MiB/KiB/B` + 通用 3-bit `rwx`；显式 `#include <nuttx/typed/dma.h>` | §2.2, §4.4 |
 | `P2-4` | **P2** | 缺少 `bd->aliases != NULL` 与 `last_boot_error()` 空守卫 | 全路径（含单测桩）显式判 `bd->aliases != NULL` 与 `berr != NULL && berr[0] != '\0'` | §3, §4, §7, §9 |
@@ -28,7 +28,7 @@
 ## 1. 问题定义与非目标
 
 - **为什么不能用 `ls /dev`**：依据 DEC-5 与 `PRODUCT-ARCHITECTURE.md §6`，强类型设备逻辑路径为 `/dev/typed/<name>`（别名 `/dev/typed/<alias>`），且 `fs/inode/fs_typed_namespace.*` **主动禁止**在 VFS `/dev/typed` 下创建 inode。NSH `ls /dev` 仅见极少数 POSIX 桥接节点（如 `/dev/console`、可选 `/dev/sd0`），无法检视拓扑、probe 状态、别名绑定、回退标志与内存窗口。
-- **现状缺陷**：`apps/testing/typed_uart_test/typed_uart_test_main.c` 寄生了过时的平台转储——`family_label()`（`L75-98`）手写 `switch` 仅覆盖 19 个 `os_family_kind` 中的 8 个（其余 11 个折叠为 `"OTHER"`），每增新族都要修补 UART 测试；`cmd_info()`（`L179-247`）硬编码 3 个别名（`debug`/`modbus`/`storage`），缺少树视图、单设备详情与内存窗口视图，且 0 设备返回 `1`。
+- **现状缺陷（已由 `lsdev` 取代）**：原 `apps/testing/typed_uart_test/typed_uart_test_main.c` 寄生了过时的平台转储——`family_label()`（原 `L75-98`）手写 `switch` 仅覆盖当前 26 个外设族 `os_family_kind`（`1..26`，加 `OS_FAMILY_NONE = 0`）中的 8 个（其余 18 个外设族折叠为 `"OTHER"`），每增新族都要修补 UART 测试；`cmd_info()`（原 `L179-247`）硬编码 3 个别名（`debug`/`modbus`/`storage`），缺少树视图、单设备详情与内存窗口视图，且 0 设备返回 `1`。
 - **非目标**：不做写操作/热插拔/重新 probe/`open`/`ioctl`；不做族专属实时硬件遥测（如 SD CID、DMA 堆碎片、CAN 错误计数）；不在 VFS `/dev/typed` 注册伪文件或新增上游接缝；不使用 `malloc`、递归、VLA、浮点格式化或 ANSI 彩色转义。
 
 ---
@@ -39,10 +39,10 @@
 
 `lsdev` 严禁手写 `os_family_kind` 到字符串的 `switch` 表：
 1. `family == OS_FAMILY_NONE`：返回 `"none"`（与 `NoneFamily.Ref.Name` 一致；固件表跳过 `OS_FAMILY_NONE`，故 `os_platform_find_family(OS_FAMILY_NONE)` 返回 `NULL`）；
-2. 其余族：查 `os_platform_find_family(family)`（`platform.h:249`），若 `fam != NULL && fam->name != NULL && fam->name[0] != '\0'` 直接返回 `fam->name`（如 `uart`、`block`、`usb_serial`）；
+2. 其余族：查 `os_platform_find_family(family)`（`<nuttx/typed/platform.h>`，`platform.h:253`），若 `fam != NULL && fam->name != NULL && fam->name[0] != '\0'` 直接返回 `fam->name`（如 `uart`、`block`、`usb_serial`）；
 3. 防御兜底（未注册枚举值）：向调用方 `char fam_buf[16]` 格式化 `"fam#%u"`（无全局可变状态）。
 
-新增第 19、20、… 个外设族时，`lsdev` **0 行改动**。仅对封闭平台枚举（`os_device_state`、`os_init_level`、`os_resource_kind`、`os_memory_access`、`os_cache_policy`）提供小型纯函数映射。
+新增第 27、28、… 个外设族时，`lsdev` **0 行改动**。仅对封闭平台枚举（`os_device_state`、`os_init_level`、`os_resource_kind`、`os_memory_access`、`os_cache_policy`）提供小型纯函数映射。
 
 ### 2.2 极简头文件集合与运行期指纹单一真相源
 
@@ -63,14 +63,14 @@
 
 ### 2.3 POSIX 桥接路径发现：Option A vs Option B 裁决
 
-实查代码库确认：**`os_block_get_state_path()` 在 `nuttx/include/nuttx/typed/block.h` 与 `block.c` 中并不存在**；即便选 Option A 也须改动 `nuttx/` 新增公开 API。
+实查代码库确认：**`os_block_get_state_path()` 在 `nuttx/include/nuttx/typed/block.h` 与 `block_{core,bridge,io,vfs,automount}.c` 中并不存在**；即便选 Option A 也须改动 `nuttx/` 新增公开 API。
 
 | 维度 | Option A：应用侧 `#ifdef CONFIG_OS_BLOCK` 调族 API | **Option B（选定）：`os_family_entry.posix_bridge_path` 只读钩子** |
 |---|---|---|
 | `lsdev` 头文件耦合 | 必须 `#include <nuttx/typed/block.h>` + `#ifdef CONFIG_OS_BLOCK` | **0 个族头文件，0 个 `#ifdef CONFIG_OS_*`** |
 | 新增 VFS 桥接族 | 修改 `lsdev_main.c` 增加 `#ifdef` 分支与 include | **`lsdev` 与 `boot.c` 均 0 行改动** |
-| 架构一致性 | 违反“通用消费者零族扇出”铁律 | 与 `os_family_entry` 既有 `.reset` / `.post_boot` / `.console_ops`（`platform.h:99-101`）完全同构 |
-| `nuttx/` 改动 | `block.h` + `block.c` 新增公开 API | `platform.h` +2、`backend/block.h` +1、`block.c` +22（`boot.c` 0 行） |
+| 架构一致性 | 违反“通用消费者零族扇出”铁律 | 与 `os_family_entry` 既有 `.reset` / `.post_boot` / `.console_ops`（`platform.h:102-104`）完全同构 |
+| `nuttx/` 改动 | `block.h` + `block_{core,bridge,io,vfs,automount}.c` 新增公开 API | `platform.h` +2、`backend/block.h` +1、`block_{core,bridge,io,vfs,automount}.c`（`block_bridge.c`）+22（`boot.c` 0 行） |
 | Host 生成器改动 | 0 行 | `Hosts/NuttX/` 5 文件共 +17 行（通用开源模块 0 行） |
 | DTB / 指纹 / ABI | 无 | **无**（`os_family_entry` 仅驻留单 ELF 内，不入 FDT 与指纹） |
 
@@ -89,13 +89,15 @@
    } os_family_entry;
    ```
    - **契约**：纯只读、非阻塞、零堆、零 `void *`；返回 NUL 结尾的不可变 POSIX VFS 路径（如 `"/dev/sd0"`，有效至下一次族 `reset()`），未桥接或 `dev->state != OS_DEVICE_STATE_READY` 时返回 `NULL`；调用方禁止修改或释放；`NULL` 钩子表示该族无 VFS 路径桥接。
-2. **Console 桥接保持正交**：对比 `d == os_platform_chosen_console()`（`platform.h:250`），天然覆盖 `uart`、`usb_serial` 及任意未来 `OS_FAMILY_FLAG_CONSOLE_CAPABLE` 族，`uart.c` / `usb_serial.c` **0 行改动**。
-3. **`block` 族实现**（`backend/block.h` 声明 1 行，`block.c` 实现）：
+2. **Console 桥接保持正交**：对比 `d == os_platform_chosen_console()`（`<nuttx/typed/platform.h>`，`platform.h:254`），天然覆盖 `uart`、`usb_serial` 及任意未来 `OS_FAMILY_FLAG_CONSOLE_CAPABLE` 族，`uart.c` / `usb_serial.c` **0 行改动**。
+3. **`block` 族实现**（`backend/block.h` 声明 1 行，`block_{core,bridge,io,vfs,automount}.c` 中 `block_bridge.c` 实现）：
    ```c
    const char *os_block_posix_bridge_path(const os_device_desc *dev)
    {
-     const os_block_dev *bdev;
      const os_block_port *port;
+     block_sync_priv *priv;
+     const char *path = NULL;
+     irqstate_t flags;
 
      if (dev == NULL || dev->family != OS_FAMILY_BLOCK ||
          dev->state != OS_DEVICE_STATE_READY || dev->runtime == NULL ||
@@ -104,26 +106,32 @@
          return NULL;
        }
 
-     bdev = (const os_block_dev *)(uintptr_t)dev->runtime;
-     port = &bdev->port;
-     if (!port->initialized || !port->registered || port->dev != dev ||
-         !port->vfs_registered || port->config.vfs_path == NULL ||
-         port->config.vfs_path[0] == '\0')
+     port = &((const os_block_dev *)(uintptr_t)dev->runtime)->port;
+     if (!os_block_port_is_ready_acq(port))
        {
          return NULL;
        }
 
-     return port->config.vfs_path;
+     priv = (block_sync_priv *)(uintptr_t)port->sync_storage;
+     flags = spin_lock_irqsave(&priv->sync.session.lock);
+     if (block_is_port_ready_locked(port) && port->dev == dev &&
+         os_block_port_is_vfs_registered(port) &&
+         port->config.vfs_path != NULL && port->config.vfs_path[0] != '\0')
+       {
+         path = port->config.vfs_path;
+       }
+     spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+     return path;
    }
    ```
-   - **生命周期与并发安全**：`port->config.vfs_path` 指向不可变 DTB 字符串表，于 `os_block_backend_register()`（`block.c:1318-1336`）一次性写入并早于 `port->registered = true` 与 `READY` 发布；`block_vfs.c:423-427` 在 `CONFIG_DISABLE_MOUNTPOINT` 下保持 `vfs_registered == false`，无需 `#ifdef` 即如实反映注册态。单 ELF 运行期 `os_platform_boot_late()` 早于应用任务完成，`os_block_family_reset()` 仅在无并发读者的启动复位 / Host 测试清理期调用。
+   - **生命周期与并发安全**（对齐 `block_bridge.c:929-959` 与 `block_internal.h:131-170`）：入口先通过 `os_block_port_is_ready_acq(port)`（`__ATOMIC_ACQUIRE` 读取 `sync.slot_state`）过滤未就绪槽位，再持 `spin_lock_irqsave(&priv->sync.session.lock)` 二次校验 `block_is_port_ready_locked(port) && port->dev == dev && os_block_port_is_vfs_registered(port)` 后读取 `port->config.vfs_path`（指向不可变 DTB 字符串表，于 `os_block_register_device()` 一次性写入并早于 `READY` 发布）；`block_vfs.c` 在 `CONFIG_DISABLE_MOUNTPOINT` 下保持 `os_block_port_is_vfs_registered(port) == false`，无需 `#ifdef` 即如实反映注册态。
 4. **Emitter v3 集成（`P1-3`，非可选字段）**：
-   - `IFamilyPackage.cs` 新增两个带默认 `null` 的属性：`string? PosixBridgePathFunction => null;` 与 `string? PosixBridgePathHeader => null;`（与 Emitter v3 `ConsoleOpsHeader => null` 对称，见 `emitter-v3.md:714`）；
+   - `IFamilyPackage.cs` 新增两个带默认 `null` 的属性：`string? PosixBridgePathFunction => null;` 与 `string? PosixBridgePathHeader => null;`（与 Emitter v3 `IFamilyPackage.ConsoleOpsHeader => null` 对称，见 `emitter-v3.md` §5.3）；
    - `NuttXFamilyRegistry.cs` 新增 `MapPosixBridgePathFunction(string? familyName)`（未声明时返回 `"NULL"`）；
    - `BlockFamily.cs` 声明 `PosixBridgePathFunction => "os_block_posix_bridge_path"`（`os_block_posix_bridge_path` 已由 `<nuttx/typed/backend/block.h>` 经 `StorageHeader` 导出，故 `BlockFamily.PosixBridgePathHeader` 保持 `null`；未来若某族桥接函数声明于 `StorageHeader` 之外，只需覆盖 `PosixBridgePathHeader`）；
    - `TypedFirmwareEmitter.cs`（组装 `IncludeCollector` + `NuttXIncludeTiers.Classify`）将任意非空 `pkg.PosixBridgePathHeader` 加入 `IncludeCollector`（零文件中部 `extern`）；
    - **`Emitters/Firmware/RegistryTableEmitter.cs`** 在 `g_os_families[]` 的每条记录中**无条件发射** `.posix_bridge_path = {posixBridgeExpr},`（**禁止**省略该字段，否则会静默清零 `BlockFamily` 的钩子）。
-5. **`eth` / `usb_net` 与零回归**：`netdev_bridge.c` 注册的是 BSD Socket 网卡名（`eth0`/`usb0`，由 `ifconfig` 展示），非 `/dev/*` VFS 路径，v1 保持 `.posix_bridge_path = NULL`（`eth.c` / `usb_net.c` 0 行改动）。全仓 16+ 份 Host 单测均使用 C11 指定初始化器，新增尾字段自动零初始化为 `NULL`（`-Wall -Wextra -Werror` 0 告警 0 改动）；`UsbCompilerChecks.cs:78` 子串断言保持兼容；`FirmwareFingerprintEmitter.cs` 与 `*.dtb` 格式 **0 变化**。
+5. **`eth` / `usb_net` 与零回归**：`netdev_bridge.c` 注册的是 BSD Socket 网卡名（`eth0`/`usb0`，由 `ifconfig` 展示），非 `/dev/*` VFS 路径，v1 保持 `.posix_bridge_path = NULL`（`eth.c` / `usb_net.c` 0 行改动）。全仓 16+ 份 Host 单测均使用 C11 指定初始化器，新增尾字段自动零初始化为 `NULL`（`-Wall -Wextra -Werror` 0 告警 0 改动）；`UsbCompilerChecks.cs` 中对 `typed_firmware.c` 的 `.console_ops` 子串断言保持兼容；`FirmwareFingerprintEmitter.cs` 与 `*.dtb` 格式 **0 变化**。
 
 ---
 
@@ -149,12 +157,12 @@ lsdev -h|--help|help   Show this usage message
 
 **`<target>` 单一解析流水线（`P3-1` / `P3-2`，别名优先，零 `path_buf` 冗余）**：
 
-> **为何不包装 `os_platform_resolve_path()`**：`boot.c:404,422` 强制要求 `state == OS_DEVICE_STATE_READY`，否则返回 `OS_UNAVAILABLE` 且置 `*out_dev = NULL`。先调它再回退会复制同一套别名+设备名扫描并白耗 `path_buf[112]` 栈空间。单一路径与 `boot.c:390-428` 保持**完全相同的别名优先语义**，仅去掉 `READY` 过滤以便诊断故障设备，且天然支持任意长度名称零截断：
+> **为何不包装 `os_platform_resolve_path()`**：`boot.c` 的 `check_device_ready_locked()`（`boot.c:194`）强制要求 `state == OS_DEVICE_STATE_READY`，否则返回 `OS_UNAVAILABLE` 且置 `*out_dev = NULL`。先调它再回退会复制同一套别名+设备名扫描并白耗 `path_buf[112]` 栈空间。单一路径与 `resolve_alias_locked()` / `resolve_path_locked()`（`boot.c:199-233`）及 `os_platform_resolve_path()`（`boot.c:491-507`）保持**完全相同的别名优先语义**，仅去掉 `READY` 过滤以便诊断故障设备，且天然支持任意长度名称零截断：
 
 1. **语法校验**：拒绝 `arg == NULL || arg[0] == '\0'`（返 `2`）。若前缀为 `"/dev/typed/"` 则取 `leaf = arg + 11u`；否则若含 `'/'` 则返回 `2`；否则取 `leaf = arg`。随后若 `leaf[0] == '\0'` 或 `strchr(leaf, '/') != NULL`，返回 `2`。
 2. **别名优先查找**：若 `bd->aliases != NULL`，遍历 `bd->aliases[0..bd->alias_count-1]` 匹配 `ae->alias != NULL && strcmp(ae->alias, leaf) == 0`：
    - `ae->target != NULL`：打印 `ae->target` 详情（覆盖 `READY` / `FAILED` / `UNPROBED`）并返回 **`0`**；
-   - `ae->target == NULL`：向 `err` 输出 `lsdev: alias '<leaf>' (family=<fam>, optional|required) is unbound` 并返回 **`1`**（与 `boot.c:395` 一致，不穿透同名物理设备）。
+   - `ae->target == NULL`：向 `err` 输出 `lsdev: alias '<leaf>' (family=<fam>, optional|required) is unbound` 并返回 **`1`**（与 `resolve_alias_locked()`（`boot.c:211-218`）一致，不穿透同名物理设备）。
 3. **物理设备名查找**：调用 `dev = os_platform_find_by_name(leaf)`：
    - 非 `NULL`：打印 `dev` 详情（覆盖 `READY` / `FAILED` / `UNPROBED`）并返回 **`0`**；
    - `NULL`：向 `err` 输出 `lsdev: device '<arg>' not found` 并返回 **`1`**。
@@ -229,7 +237,7 @@ Total: 8 aliases (7 bound, 1 unbound)
   - 若 `topo != NULL`：取 `source = "live"`、`windows = topo->windows`、`win_count = topo->window_count`（当 `win_count == 0u` 时诚实输出 `Memory windows (live, 0):` 与 `  (none)`，不悄悄回退掩盖空实时拓扑）；
   - 仅当 `topo == NULL`（或未启用 `CONFIG_OS_DMA`）时回退 `source = "boot"`、`windows = os_platform_memory_windows(&win_count)`；
   - 若 `windows == NULL && win_count > 0u`，打印 `  (table unavailable)` 而不解引用；
-  - *并发假设*：`dma_topology.c:845` 返回启动后常驻的拓扑副本指针，`os_dma_update_window_policy()` 仅原地更新标量字段 `access`/`cache_policy`/`cache_line_bytes`（不重分配/释放数组），`os_dma_reset()` 仅在无并发读者的复位/测试清理期运行。
+  - *并发保证*：`os_dma_get_memory_topology()`（`dma.h:242-244`、`dma_topology.c:1047`）将当前 `dma_topo_view` 钉住为永久不可变已暴露视图并返回该指针（线程态与 ISR 态均安全）；后续 `os_dma_update_window_policy()`（`dma.h:323-326`、`dma_topology.c:1096`）仅在视图尚未暴露时原地更新标量字段，一旦已暴露则走写时复制（copy-on-write，需线程上下文）克隆新视图并退役旧视图，绝不就地改写已暴露视图内容；`os_dma_reset()` 仅在无并发读者的复位/测试清理期运行。
 - **跨 ISA 格式化**：`CPU_BASE` / `DMA_BASE` 使用 `0x%0*" PRIxPTR`（宽度 `w = (int)(sizeof(uintptr_t) * 2u)`：ILP32 为 8 位 hex、LP64 为 16 位 hex，表头同步按 `2 + w` 补齐，零 `#ifdef`）；`SIZE` 整数单位阶梯为 `GiB`（`1ULL<<30`）→ `MiB`（`1ULL<<20`）→ `KiB`（`1ULL<<10`）→ `B`（`0` 记 `0 B`）；`ACCESS` 按通用 3-bit 掩码逐位输出 `r/-`、`w/-`、`x/-`（完整覆盖全部 8 种组合 `---`..`rwx`）；`CACHE` 为 `nc`/`wt`/`wb`/`?`。
 
 ```text
@@ -284,8 +292,8 @@ Resources     : 1 (clock=0, pin=0, irq=1, dma=0)
   [0] irq    provider=soc_irq      cfg=8 B
 ```
 
-- **全局错误诚实标注（`P2-1`）**：`boot.c:70` 仅维护**单一全局** `g_last_boot_error[160]`（可选设备 probe 失败不会写单设备错误信息）。仅当 `dev->state != OS_DEVICE_STATE_READY` 且 `berr = os_platform_last_boot_error()` 非 `NULL` 非空时追加一行：
-  `Last boot err : required alias '<alias>' target device failed to probe (global)`（如 `boot.c:1612` / `1622` 真实记录）。
+- **全局错误诚实标注（`P2-1`）**：`boot.c:73` 仅维护**单一全局** `g_last_boot_error[160]`（可选设备 probe 失败不会写单设备错误信息）。仅当 `dev->state != OS_DEVICE_STATE_READY` 且 `berr = os_platform_last_boot_error()` 非 `NULL` 非空时追加一行：
+  `Last boot err : required alias '<alias>' target device failed to probe (global)`（如 `boot.c:1354` / `1363` `record_boot_errorf()` 真实记录）。
 - **边界标签（`P1-2` / `P3-4`）**：`Path` 缺名用 `?`；`Compatible` 为 `NULL`/空用 `(none)`；`Stage` 未知值用 `%" PRIu32 " (unknown)`；`Parent` 表外悬空指针用 `(orphan 0x%" PRIxPTR ")`（**绝不解引用**）；`Driver` 在 `dev->driver == NULL` 时用 `(none)`（`driver->name == NULL` 用 `?`）；`POSIX` 将控制台（就绪 `/dev/console`、未就绪 `/dev/console (not-ready)`）与非空 `posix_bridge_path(dev)` 以 `", "` 拼接，均无则 `(none)`；`Resources` 未知 `kind >= 4` 归入 `other` 并打印 `kind#%u`（零越界），`r->provider == NULL || r->provider->symbol == NULL || r->provider->symbol[0] == '\0'` 打印 `provider=?`，`resources == NULL && resource_count > 0` 打印 `(table unavailable)`；**绝不**解引用或打印 `hw_config`、`family_config`、`runtime`、`drv_priv`、`r->config`。
 - `lsdev -h` / `--help` / `help` 输出 §3 用法块 + `Exit: 0=ok, 1=runtime/not-found, 2=usage`，返 `0`。
 
@@ -363,10 +371,10 @@ typedef enum lsdev_root_kind
 | `apps/system/lsdev/CSConfig.cs` | 新增 | ~37 | `Nuttx.ConfigDescriptions.Apps.System.Lsdev.LsdevMenu`（`.Default(static () => Symbols.DefaultTaskStacksize.Raw)`）；自动发现，不改 `ApplicationMenus.cs` / `SidecarIndex.g.cs` |
 | `apps/system/lsdev/CMakeLists.txt` | 新增 | ~12 | `nuttx_add_application(NAME ${CONFIG_SYSTEM_LSDEV_PROGNAME} ...)`，含 `-Wall -Wextra -Werror -Wshadow` |
 | `apps/system/lsdev/Makefile` & `Make.defs` | 新增 | ~18 / ~8 | 对齐 `apps/system/` 上游规范（wildcard 自动收录） |
-| `apps/system/lsdev/lsdev_main.c` | 新增 | ~340 | `lsdev_run` + `#ifndef LSDEV_HOST_TEST` `main` |
+| `apps/system/lsdev/lsdev_main.c` | 新增 | 1,481 | `lsdev_run` + `#ifndef LSDEV_HOST_TEST` `main`（实装行数） |
 | `nuttx/include/nuttx/typed/platform.h` | 修改 | +2 | 前置声明 `struct os_device_desc;`；`os_family_entry` 尾增 `posix_bridge_path` |
 | `nuttx/include/nuttx/typed/backend/block.h` | 修改 | +1 | 声明 `os_block_posix_bridge_path` |
-| `nuttx/drivers/typed/block/block.c` | 修改 | +22 | 实现 `os_block_posix_bridge_path` |
+| `nuttx/drivers/typed/block/block_{core,bridge,io,vfs,automount}.c`（`block_bridge.c`） | 修改 | +22 | 实现 `os_block_posix_bridge_path` |
 | `nuttx/tools/CSConfig/Hosts/NuttX/Families/IFamilyPackage.cs` | 修改 | +3 | `PosixBridgePathFunction => null` 与 `PosixBridgePathHeader => null` |
 | `nuttx/tools/CSConfig/Hosts/NuttX/Families/NuttXFamilyRegistry.cs` | 修改 | +5 | `MapPosixBridgePathFunction()` |
 | `nuttx/tools/CSConfig/Hosts/NuttX/Families/BlockFamily.cs` | 修改 | +2 | `PosixBridgePathFunction => "os_block_posix_bridge_path"` |
@@ -376,7 +384,7 @@ typedef enum lsdev_root_kind
 | `modules/ICS/boards/ics-stm32h743xi/configs/nsh.csconfig` | 修改 | +1 | `"CONFIG_SYSTEM_LSDEV": true` |
 | `modules/ICS/boards/ics-stm32h723zg/configs/nsh.csconfig` | 修改 | +1 | `"CONFIG_SYSTEM_LSDEV": true` |
 | `nuttx/boards/sim/sim/sim/configs/nsh/defconfig` | **不改** | **0** | 上游非强类型基线，未启 `TYPED_DRIVER_FRAMEWORK`，无 `board.cs`/`typed_firmware.c`；自动门控关闭，保留作回归目标 |
-| `nuttx/drivers/typed/tests/test_lsdev.c` | 新增 | ~280 | Clang ASan 独立单测（目标名 `typed_lsdev`，13 组用例） |
+| `nuttx/drivers/typed/tests/test_lsdev.c` | 新增 | 948 | Clang ASan 独立单测（目标名 `typed_lsdev`，T1–T13 共 13 组用例，实装行数） |
 | `nuttx/drivers/typed/tests/CMakeLists.txt` | 修改 | +10 | 注册 `typed_lsdev`（见 §9） |
 | `nuttx/drivers/typed/tests/test_block_family.c` | 修改 | +25 | 验证真实 `os_block_posix_bridge_path()` |
 | `nuttx/Documentation/design/typed-driver-framework/API-INDEX.md` | 生成 | ~+2 | Gate B 由 `generate_typed_api_index.py` 同步 |

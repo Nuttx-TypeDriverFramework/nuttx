@@ -1,5 +1,11 @@
 /* Comprehensive Host Clang ASan test suite for os_waitset (WS-T01..WS-T11). */
 
+#ifndef _WIN32
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#endif
+
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
@@ -7,16 +13,19 @@
 #  include <Windows.h>
 #else
 #  include <pthread.h>
-#  include <unistd.h>
+#  include <time.h>
 #endif
 
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 
-#include <drivers/typed/core/internal.h>
-#ifdef OS_NETDEV_BRIDGE_HOST_TEST
-#  include <drivers/typed/net/netdev_bridge_test.h>
-#endif
-#include <drivers/typed/tests/host_runtime.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
 #include <nuttx/irq.h>
 #include <nuttx/semaphore.h>
 #include <nuttx/spinlock.h>
@@ -55,17 +64,10 @@
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/waitset_adapters.h>
 
-#include <stdatomic.h>
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-extern bool g_host_in_isr;
-extern void os_eth_host_poll_link_once(os_eth_dev *eth_dev);
-extern void os_platform_reset(void);
+#include <drivers/typed/platform/platform_internal.h>
+#include <drivers/typed/tests/host_netdev_bridge.h>
+#include <drivers/typed/tests/host_runtime.h>
+#include <drivers/typed/tests/host_wqueue.h>
 
 #define TEST_CHECK(cond) \
   do \
@@ -123,7 +125,10 @@ static bool test_thread_join(test_thread_t t)
 
 static void test_sleep_ms(uint32_t ms)
 {
-  usleep((useconds_t)ms * 1000u);
+  struct timespec ts;
+  ts.tv_sec = (time_t)(ms / 1000u);
+  ts.tv_nsec = (long)((ms % 1000u) * 1000000u);
+  (void)nanosleep(&ts, NULL);
 }
 #endif
 
@@ -1342,7 +1347,9 @@ static int test_ws_t10_adapter_mask_validation_and_out_initial(void)
     TEST_CHECK(os_waitset_block_watch_bind_path(&ws, &wb, "/blk0", bad_hi, 1u, 0u, &blk_init).code == OS_INVALID_ARGUMENT);
     TEST_CHECK(is_all_zero(&blk_init, sizeof(blk_init)));
 
-    TEST_CHECK(os_waitset_block_watch_bind_device(&ws, &wb, &dummy_dev, bad_hi, 1u, 0u).code == OS_INVALID_ARGUMENT);
+    memset(&blk_init, 0xAA, sizeof(blk_init));
+    TEST_CHECK(os_waitset_block_watch_bind_device(&ws, &wb, &dummy_dev, bad_hi, 1u, 0u, &blk_init).code == OS_INVALID_ARGUMENT);
+    TEST_CHECK(is_all_zero(&blk_init, sizeof(blk_init)));
   }
 
   TEST_CHECK(os_waitset_get_state(&ws, &st).code == OS_OK);
@@ -1424,11 +1431,9 @@ typedef struct m_can_hw
   os_can_bus_state hw_bus_state;
 } m_can_hw;
 
-static os_result m_can_open(os_can_backend *hw, os_can_frame **ring, uint32_t *n)
+static os_result m_can_open(os_can_backend *hw)
 {
-  m_can_hw *m = OS_CONTAINER_OF(hw, m_can_hw, base);
-  *ring = m->ring;
-  *n = 8u;
+  (void)hw;
   return OS_RESULT_OK;
 }
 static os_result m_can_start(os_can_backend *hw) { (void)hw; return OS_RESULT_OK; }
@@ -1953,7 +1958,8 @@ static os_result fdt_blk_probe(const os_device_desc *dev)
   g_blk_hw.base.ops = &g_m_blk_ops;
   g_blk_hw.present = true;
   g_blk_hw.gen = 1u;
-  g_blk_hw.port = os_block_backend_register(dev, &g_blk_hw.base);
+  os_result r = os_block_register_device(dev, &g_blk_hw.base);
+  g_blk_hw.port = (r.code == OS_OK) ? g_blk_hw.base.owner : NULL;
   return g_blk_hw.port != NULL ? OS_RESULT_OK : os_core_res(OS_IO_ERROR);
 }
 
@@ -1987,7 +1993,7 @@ static int boot_fdt_block_alias(void)
     {
       "max-hz", OS_DTB_FIELD_U32,
       (uint16_t)offsetof(os_block_family_config_t, max_hz),
-      sizeof(uint32_t), NULL, 0u, 0u, 0u
+      sizeof(uint32_t), NULL, 0u, 0u, 0u, 0u
     }
   };
   static os_family_entry fams[1];
@@ -2002,6 +2008,7 @@ static int boot_fdt_block_alias(void)
   fams[0].family_config_align = _Alignof(os_block_family_config_t);
   fams[0].family_fields = blk_fields;
   fams[0].family_field_count = 1u;
+  fams[0].dev_align = _Alignof(os_block_dev);
   fams[0].dev_pool = (uint8_t *)&g_blk_st;
   fams[0].dev_stride = sizeof(os_block_dev);
   fams[0].dev_capacity = 1u;
@@ -2075,7 +2082,7 @@ static int boot_fdt_block_alias(void)
   memcpy(g_fdt_blob + 56u, sblk, slen);
   memcpy(g_fdt_blob + 56u + slen, strs, str_len);
   crc_off = 56u + crc_sblk_off;
-  crc = os_typed_crc32_ieee(g_fdt_blob, tot);
+  crc = ~os_typed_crc32_ieee_update(UINT32_C(0xFFFFFFFF), g_fdt_blob, tot);
   g_fdt_blob[crc_off + 0u] = (uint8_t)(crc >> 24);
   g_fdt_blob[crc_off + 1u] = (uint8_t)(crc >> 16);
   g_fdt_blob[crc_off + 2u] = (uint8_t)(crc >> 8);
@@ -2114,6 +2121,15 @@ static test_thread_ret_t TEST_THREAD_CALL close_uart_thread_fn(void *p)
   close_thread_arg *a = (close_thread_arg *)p;
   a->res = os_uart_close(a->h, OS_DEADLINE_MS(2000u));
   return TEST_THREAD_RET_ZERO;
+}
+
+static os_uart_listener *test_uart_listener_locked(os_uart_port *port)
+{
+  os_typed_dev_sync *sync = (os_typed_dev_sync *)(uintptr_t)port->sync_storage;
+  irqstate_t flags = spin_lock_irqsave(&sync->session.lock);
+  os_uart_listener *listener = port->listener;
+  spin_unlock_irqrestore(&sync->session.lock, flags);
+  return listener;
 }
 
 static int test_ws_t11_all_17_families_and_fail_closed(void)
@@ -2155,7 +2171,9 @@ static int test_ws_t11_all_17_families_and_fail_closed(void)
     g_uart_dd.family_config = (uint8_t *)&g_uart_fc;
     g_uart_dd.runtime = (uint8_t *)&g_uart_st;
     g_uart_hw.base.ops = &g_m_uart_ops;
-    g_uart_hw.port = os_uart_backend_register(&g_uart_dd, &g_uart_hw.base);
+    g_uart_hw.port = (os_uart_register_device(&g_uart_dd, &g_uart_hw.base).code == OS_OK)
+                     ? g_uart_hw.base.owner
+                     : NULL;
     TEST_CHECK(g_uart_hw.port != NULL);
 
     TEST_CHECK(os_uart_open_device(&g_uart_dd, &h).code == OS_OK);
@@ -2219,8 +2237,7 @@ static int test_ws_t11_all_17_families_and_fail_closed(void)
         bool listener_cleared = false;
         while (os_typed_now_ns() < end)
           {
-            if (__atomic_load_n(&g_uart_hw.port->listener,
-                                __ATOMIC_ACQUIRE) == NULL)
+            if (test_uart_listener_locked(g_uart_hw.port) == NULL)
               {
                 listener_cleared = true;
                 break;
@@ -2284,6 +2301,7 @@ static int test_ws_t11_all_17_families_and_fail_closed(void)
     memset(&g_can_hw, 0, sizeof(g_can_hw));
     g_can_fc.nominal_bps = 500000u;
     g_can_fc.max_payload_bytes = 8u;
+    g_can_fc.rx_ring_buf = g_can_hw.ring;
     g_can_fc.sw_rx_ring_frames = 8u;
     g_can_fc.initial_mode = OS_CAN_MODE_NORMAL;
     g_can_dd.name = "can0";
@@ -2293,7 +2311,8 @@ static int test_ws_t11_all_17_families_and_fail_closed(void)
     g_can_dd.runtime = (uint8_t *)&g_can_st;
     g_can_hw.base.ops = &g_m_can_ops;
     g_can_hw.hw_bus_state = OS_CAN_STATE_BUS_OFF;
-    g_can_hw.dev = os_can_backend_register(&g_can_dd, &g_can_hw.base);
+    TEST_CHECK(os_can_register_device(&g_can_dd, &g_can_hw.base).code == OS_OK);
+    g_can_hw.dev = g_can_hw.base.owner;
     TEST_CHECK(g_can_hw.dev != NULL);
 
     TEST_CHECK(os_can_open_device(&g_can_dd, &h).code == OS_OK);
@@ -2321,6 +2340,8 @@ static int test_ws_t11_all_17_families_and_fail_closed(void)
 
   /* === 3. ADC Stream: queued_frames initial snapshot & live ISR === */
   {
+    static os_memory_window adcs_win;
+    static os_memory_topology adcs_topo;
     os_adc_stream h = OS_ADC_STREAM_INVALID;
     os_waitset_adc_stream w;
     os_adc_stream_state ast;
@@ -2336,14 +2357,29 @@ static int test_ws_t11_all_17_families_and_fail_closed(void)
     g_adcs_fc.vref_uv = 3300000u;
     g_adcs_fc.actual_sample_hz = 10000u;
     g_adcs_fc.ring_frames = 16u;
+    g_adcs_fc.dma_master_id = 1u;
     g_adcs_dd.name = "adcs0";
     g_adcs_dd.family = OS_FAMILY_ADC_STREAM;
     g_adcs_dd.state = OS_DEVICE_STATE_READY;
     g_adcs_dd.family_config = (uint8_t *)&g_adcs_fc;
     g_adcs_dd.runtime = (uint8_t *)&g_adcs_st;
     g_adcs_hw.base.ops = &g_m_adcs_ops;
-    g_adcs_hw.dev = os_adc_stream_backend_register(&g_adcs_dd, &g_adcs_hw.base);
+    TEST_CHECK(os_adc_stream_register_device(&g_adcs_dd, &g_adcs_hw.base).code == OS_OK);
+    g_adcs_hw.dev = g_adcs_hw.base.owner;
     TEST_CHECK(g_adcs_hw.dev != NULL);
+
+    os_dma_reset();
+    memset(&adcs_win, 0, sizeof(adcs_win));
+    memset(&adcs_topo, 0, sizeof(adcs_topo));
+    adcs_win.name = "WS_ADCS_RING";
+    adcs_win.cpu_base = (uintptr_t)g_adcs_hw.ring;
+    adcs_win.dma_base = (uintptr_t)g_adcs_hw.ring;
+    adcs_win.size = sizeof(g_adcs_hw.ring);
+    adcs_win.master_mask = UINT64_C(1) << 1;
+    adcs_win.access = OS_MEMORY_ACCESS_RW;
+    adcs_topo.windows = &adcs_win;
+    adcs_topo.window_count = 1u;
+    TEST_CHECK(os_dma_set_memory_topology(&adcs_topo).code == OS_OK);
 
     TEST_CHECK(os_adc_stream_open_device(&g_adcs_dd, &h).code == OS_OK);
     os_adc_stream_backend_notify_half(g_adcs_hw.dev, false);
@@ -2447,7 +2483,8 @@ static int test_ws_t11_all_17_families_and_fail_closed(void)
     g_udev_dd.family_config = (uint8_t *)&g_udev_fc;
     g_udev_dd.runtime = (uint8_t *)&g_udev_inst;
     g_udc_hw.base.ops = &g_m_udc_ops;
-    g_udc_hw.port = os_usb_udc_register(&g_udev_dd, &g_udc_hw.base);
+    TEST_CHECK(os_usb_dev_register_device(&g_udev_dd, &g_udc_hw.base).code == OS_OK);
+    g_udc_hw.port = g_udc_hw.base.owner;
     TEST_CHECK(g_udc_hw.port != NULL);
 
     memset(&g_user_inst, 0, sizeof(g_user_inst));
@@ -2504,6 +2541,7 @@ static int test_ws_t11_all_17_families_and_fail_closed(void)
     TEST_CHECK(os_usb_dev_open_device(&g_udev_dd, &udev_h).code == OS_OK);
     TEST_CHECK(os_usb_dev_connect(udev_h).code == OS_OK);
     os_usb_udc_on_reset(g_udc_hw.port, OS_USB_SPEED_FULL);
+    udc_send_setup_no_data(&g_udc_hw, 0x00u, OS_USB_REQ_SET_ADDRESS, 1u, 0u);
     udc_send_setup_no_data(&g_udc_hw, 0x00u, OS_USB_REQ_SET_CONFIGURATION, 1u, 0u);
 
     TEST_CHECK(os_waitset_wait(&ws, &ev, 1u, &cnt, OS_DEADLINE_IMMEDIATE).code == OS_OK);
@@ -2604,14 +2642,15 @@ static int test_ws_t11_all_17_families_and_fail_closed(void)
     g_gpio_dd.family_config = (uint8_t *)&g_gpio_fc;
     g_gpio_dd.runtime = (uint8_t *)&g_gpio_st;
     g_gpio_hw.base.ops = &g_m_gpio_ops;
-    g_gpio_hw.dev = os_gpio_backend_register(&g_gpio_dd, &g_gpio_hw.base);
+    TEST_CHECK(os_gpio_register_device(&g_gpio_dd, &g_gpio_hw.base).code == OS_OK);
+    g_gpio_hw.dev = g_gpio_hw.base.owner;
     TEST_CHECK(g_gpio_hw.dev != NULL);
 
     TEST_CHECK(os_gpio_open_device(&g_gpio_dd, &h).code == OS_OK);
     memset(&w, 0, sizeof(w));
     TEST_CHECK(os_waitset_gpio_bind(&ws, &w, h, OS_GPIO_EDGE_BOTH, 1008u, 0u).code == OS_OK);
     g_gpio_hw.high = true;
-    os_gpio_backend_irq_event(g_gpio_hw.dev, true);
+    os_gpio_backend_irq_event(g_gpio_hw.dev, OS_GPIO_PHYS_EDGE_NONE, true);
     TEST_CHECK(os_waitset_wait(&ws, &ev, 1u, &cnt, OS_DEADLINE_IMMEDIATE).code == OS_OK);
     TEST_CHECK(ev.source_kind == OS_FAMILY_GPIO && ev.events == OS_GPIO_EDGE_ACTIVATE);
 
@@ -2717,17 +2756,39 @@ static int test_ws_t11_all_17_families_and_fail_closed(void)
     g_dac_dd.family_config = (uint8_t *)&g_dac_fc;
     g_dac_dd.runtime = (uint8_t *)&g_dac_st;
     g_dac_hw.base.ops = &g_m_dac_ops;
-    g_dac_hw.dev = os_dac_backend_register(&g_dac_dd, &g_dac_hw.base);
+    TEST_CHECK(os_dac_register_device(&g_dac_dd, &g_dac_hw.base).code == OS_OK);
+    g_dac_hw.dev = g_dac_hw.base.owner;
     TEST_CHECK(g_dac_hw.dev != NULL);
 
     TEST_CHECK(os_dac_open_device(&g_dac_dd, &h).code == OS_OK);
-    memset(&w, 0, sizeof(w));
-    TEST_CHECK(os_waitset_dac_bind(&ws, &w, h, OS_DAC_EV_HALF_COMPLETE | OS_DAC_EV_COMPLETE,
-                                   1011u, 0u).code == OS_OK);
+    {
+      static _Alignas(32) uint16_t dac_buf[16];
+      static os_memory_window dac_win;
+      static os_memory_topology dac_topo;
+
+      os_dma_reset();
+      memset(&dac_win, 0, sizeof(dac_win));
+      memset(&dac_topo, 0, sizeof(dac_topo));
+      dac_win.name = "WS_DAC_BUF";
+      dac_win.cpu_base = (uintptr_t)dac_buf;
+      dac_win.dma_base = (uintptr_t)dac_buf;
+      dac_win.size = sizeof(dac_buf);
+      dac_win.master_mask = UINT64_C(1) << 1;
+      dac_win.access = OS_MEMORY_ACCESS_RW;
+      dac_topo.windows = &dac_win;
+      dac_topo.window_count = 1u;
+      TEST_CHECK(os_dma_set_memory_topology(&dac_topo).code == OS_OK);
+      memset(&w, 0, sizeof(w));
+      TEST_CHECK(os_waitset_dac_bind(&ws, &w, h, OS_DAC_EV_HALF_COMPLETE | OS_DAC_EV_COMPLETE,
+                                     1011u, 0u).code == OS_OK);
+      TEST_CHECK(os_dac_stream_start_u16(h, 0u, dac_buf, 16u,
+                                         OS_DAC_STREAM_CIRCULAR).code == OS_OK);
+    }
     os_dac_backend_notify_stream_event(g_dac_hw.dev, OS_DAC_EV_HALF_COMPLETE);
     TEST_CHECK(os_waitset_wait(&ws, &ev, 1u, &cnt, OS_DEADLINE_IMMEDIATE).code == OS_OK);
     TEST_CHECK(ev.source_kind == OS_FAMILY_DAC && ev.events == OS_DAC_EV_HALF_COMPLETE);
 
+    TEST_CHECK(os_dac_stream_stop(h, OS_DEADLINE_MS(500u)).code == OS_OK);
     TEST_CHECK(os_waitset_dac_unbind(&w).code == OS_OK);
     TEST_CHECK(os_dac_close(h, OS_DEADLINE_MS(500u)).code == OS_OK);
   }
@@ -2791,7 +2852,8 @@ static int test_ws_t11_all_17_families_and_fail_closed(void)
     g_eth_dd.runtime = (uint8_t *)&g_eth_st;
     memcpy(g_eth_hw.mac, k_test_mac, 6u);
     g_eth_hw.base.ops = &g_m_eth_ops;
-    g_eth_hw.dev = os_eth_backend_register(&g_eth_dd, &g_eth_hw.base);
+    TEST_CHECK(os_eth_register_device(&g_eth_dd, &g_eth_hw.base).code == OS_OK);
+    g_eth_hw.dev = g_eth_hw.base.owner;
     TEST_CHECK(g_eth_hw.dev != NULL);
     g_phy_hw.base.ops = &g_m_phy_ops;
     TEST_CHECK(os_eth_attach_phy(g_eth_hw.dev, &g_phy_hw.base, &pinfo).code == OS_OK);
@@ -2799,13 +2861,11 @@ static int test_ws_t11_all_17_families_and_fail_closed(void)
     TEST_CHECK(os_eth_open_device(&g_eth_dd, &h).code == OS_OK);
     memset(&w, 0, sizeof(w));
     TEST_CHECK(os_waitset_eth_bind(&ws, &w, h, OS_ETH_EV_ALL, 1013u, 0u).code == OS_OK);
-#ifdef OS_NETDEV_BRIDGE_HOST_TEST
     TEST_CHECK(os_netdev_bridge_host_ifup(&g_eth_hw.dev->bridge) == 0);
-#endif
     g_phy_hw.desired.link_up = true;
     g_phy_hw.desired.full_duplex = true;
     g_phy_hw.desired.speed_mbps = 100u;
-    os_eth_host_poll_link_once(g_eth_hw.dev);
+    TEST_CHECK(os_host_lpwork_pump_once(g_eth_hw.dev));
     TEST_CHECK(os_waitset_wait(&ws, &ev, 1u, &cnt, OS_DEADLINE_IMMEDIATE).code == OS_OK);
     TEST_CHECK(ev.source_kind == OS_FAMILY_ETH && ev.events == OS_ETH_EV_LINK_UP);
 
@@ -2824,7 +2884,8 @@ static int test_ws_t11_all_17_families_and_fail_closed(void)
     memset(&g_udev_inst, 0, sizeof(g_udev_inst));
     memset(&g_udc_hw, 0, sizeof(g_udc_hw));
     g_udc_hw.base.ops = &g_m_udc_ops;
-    g_udc_hw.port = os_usb_udc_register(&g_udev_dd, &g_udc_hw.base);
+    TEST_CHECK(os_usb_dev_register_device(&g_udev_dd, &g_udc_hw.base).code == OS_OK);
+    g_udc_hw.port = g_udc_hw.base.owner;
     TEST_CHECK(g_udc_hw.port != NULL);
 
     memset(&g_unet_inst, 0, sizeof(g_unet_inst));
@@ -2863,6 +2924,7 @@ static int test_ws_t11_all_17_families_and_fail_closed(void)
     TEST_CHECK(os_usb_dev_open_device(&g_udev_dd, &udev_h).code == OS_OK);
     TEST_CHECK(os_usb_dev_connect(udev_h).code == OS_OK);
     os_usb_udc_on_reset(g_udc_hw.port, OS_USB_SPEED_FULL);
+    udc_send_setup_no_data(&g_udc_hw, 0x00u, OS_USB_REQ_SET_ADDRESS, 1u, 0u);
     udc_send_setup_no_data(&g_udc_hw, 0x00u, OS_USB_REQ_SET_CONFIGURATION, 1u, 0u);
     /* SET_INTERFACE(Data IF = 1, Alt = 1) activates NCM link -> OS_USB_NET_EV_LINK_UP */
     udc_send_setup_no_data(&g_udc_hw, 0x01u, OS_USB_REQ_SET_INTERFACE, 1u, 1u);
@@ -2901,7 +2963,8 @@ static int test_ws_t11_all_17_families_and_fail_closed(void)
     g_blk_hw.base.ops = &g_m_blk_ops;
     g_blk_hw.present = true;
     g_blk_hw.gen = 1u;
-    g_blk_hw.port = os_block_backend_register(&g_blk_dd, &g_blk_hw.base);
+    TEST_CHECK(os_block_register_device(&g_blk_dd, &g_blk_hw.base).code == OS_OK);
+    g_blk_hw.port = g_blk_hw.base.owner;
     TEST_CHECK(g_blk_hw.port != NULL);
 
     /* 17a. Block exclusive session + 17b. Block non-exclusive media watch */
@@ -2910,9 +2973,15 @@ static int test_ws_t11_all_17_families_and_fail_closed(void)
     memset(&w_bwatch, 0, sizeof(w_bwatch));
     TEST_CHECK(os_waitset_block_bind(&ws, &w_blk, blk_h, OS_BLOCK_EV_IO_ERROR,
                                      1017u, 0u).code == OS_OK);
-    TEST_CHECK(os_waitset_block_watch_bind_device(&ws, &w_bwatch, &g_blk_dd,
-                                                  OS_BLOCK_EV_MEDIA_REMOVED,
-                                                  1018u, 0u).code == OS_OK);
+    {
+      os_block_media_state dev_init;
+      memset(&dev_init, 0xAA, sizeof(dev_init));
+      TEST_CHECK(os_waitset_block_watch_bind_device(&ws, &w_bwatch, &g_blk_dd,
+                                                    OS_BLOCK_EV_MEDIA_REMOVED,
+                                                    1018u, 0u,
+                                                    &dev_init).code == OS_OK);
+      TEST_CHECK(dev_init.present && !dev_init.vfs_mounted);
+    }
 
     os_block_backend_notify_event(g_blk_hw.port, OS_BLOCK_EV_IO_ERROR);
     os_block_backend_notify_event(g_blk_hw.port, OS_BLOCK_EV_MEDIA_REMOVED);
@@ -2974,7 +3043,8 @@ static int test_ws_t11_all_17_families_and_fail_closed(void)
     memset(&g_udev_inst, 0, sizeof(g_udev_inst));
     memset(&g_udc_hw, 0, sizeof(g_udc_hw));
     g_udc_hw.base.ops = &g_m_udc_ops;
-    g_udc_hw.port = os_usb_udc_register(&g_udev_dd, &g_udc_hw.base);
+    TEST_CHECK(os_usb_dev_register_device(&g_udev_dd, &g_udc_hw.base).code == OS_OK);
+    g_udc_hw.port = g_udc_hw.base.owner;
     TEST_CHECK(g_udc_hw.port != NULL);
 
     memset(&g_umsc_inst, 0, sizeof(g_umsc_inst));
@@ -3008,6 +3078,7 @@ static int test_ws_t11_all_17_families_and_fail_closed(void)
     TEST_CHECK(os_usb_dev_open_device(&g_udev_dd, &udev_h).code == OS_OK);
     TEST_CHECK(os_usb_dev_connect(udev_h).code == OS_OK);
     os_usb_udc_on_reset(g_udc_hw.port, OS_USB_SPEED_FULL);
+    udc_send_setup_no_data(&g_udc_hw, 0x00u, OS_USB_REQ_SET_ADDRESS, 1u, 0u);
     udc_send_setup_no_data(&g_udc_hw, 0x00u, OS_USB_REQ_SET_CONFIGURATION, 1u, 0u);
     os_usb_udc_on_disconnect(g_udc_hw.port);
 
@@ -3088,7 +3159,9 @@ static int test_ws_t11b_vector_a_close_before_unbind_fail_closed(void)
   g_uart_dd.family_config = (uint8_t *)&g_uart_fc;
   g_uart_dd.runtime = (uint8_t *)&g_uart_st;
   g_uart_hw.base.ops = &g_m_uart_ops;
-  g_uart_hw.port = os_uart_backend_register(&g_uart_dd, &g_uart_hw.base);
+  g_uart_hw.port = (os_uart_register_device(&g_uart_dd, &g_uart_hw.base).code == OS_OK)
+                     ? g_uart_hw.base.owner
+                     : NULL;
   TEST_CHECK(g_uart_hw.port != NULL);
 
   TEST_CHECK(nxsem_init(&g_cb_in_sem, 0, 0) == 0);

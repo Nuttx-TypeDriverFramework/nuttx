@@ -38,12 +38,14 @@ typedef enum os_usb_bulk_event_mask
   OS_USB_BULK_EV_RX_READY     = 1u << 0,
   OS_USB_BULK_EV_TX_DONE      = 1u << 1,
   OS_USB_BULK_EV_CONNECTED    = 1u << 2,
-  OS_USB_BULK_EV_DISCONNECTED = 1u << 3
+  OS_USB_BULK_EV_DISCONNECTED = 1u << 3,
+  OS_USB_BULK_EV_ERROR        = 1u << 4
 } os_usb_bulk_event_mask;
 
 #define OS_USB_BULK_EV_ALL \
   (OS_USB_BULK_EV_RX_READY | OS_USB_BULK_EV_TX_DONE | \
-   OS_USB_BULK_EV_CONNECTED | OS_USB_BULK_EV_DISCONNECTED)
+   OS_USB_BULK_EV_CONNECTED | OS_USB_BULK_EV_DISCONNECTED | \
+   OS_USB_BULK_EV_ERROR)
 
 /* Static USB Vendor Bulk endpoint and buffer configuration snapshot */
 
@@ -65,6 +67,7 @@ typedef struct os_usb_bulk_state
   uint32_t rx_packet_len;
   uint64_t rx_bytes;
   uint64_t tx_bytes;
+  uint32_t rx_error_count;
 } os_usb_bulk_state;
 
 typedef struct os_usb_bulk_listener
@@ -89,6 +92,7 @@ os_result os_usb_bulk_recv_packet(os_usb_bulk bulk,
                                   uint32_t cap,
                                   os_deadline deadline,
                                   uint32_t *out_len);
+/* ISR-safe: wakes waiting threads and requests non-blocking Bulk IN abort. */
 os_result os_usb_bulk_abort(os_usb_bulk bulk);
 os_result os_usb_bulk_get_info(os_usb_bulk bulk, os_usb_bulk_info *out);
 os_result os_usb_bulk_get_state(os_usb_bulk bulk, os_usb_bulk_state *out);

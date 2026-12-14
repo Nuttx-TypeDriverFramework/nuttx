@@ -1,6 +1,4 @@
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
 #include "sdmmc_internal.h"
 
@@ -10,14 +8,20 @@
 #define SD_OCR_XPC             UINT32_C(0x10000000)
 #define SD_OCR_HCS             UINT32_C(0x40000000)
 #define SD_OCR_CCS             UINT32_C(0x40000000)
-#define SD_R6_ERROR_MASK       UINT32_C(0x0000E000)
 #define SD_CMD6_CHECK_HS       UINT32_C(0x00FFFFF1)
 #define SD_CMD6_SWITCH_HS      UINT32_C(0x80FFFFF1)
 #define SD_SDHC_MAX_SECTORS    UINT64_C(67108864) /* 32 GB in 512B sectors */
 
-static os_result sd_parse_csd(os_sdmmc_slot *slot, const uint32_t csd[4],
-                              bool ccs)
+typedef struct sd_csd_ctx
 {
+  os_typed_cb_ctx base;
+  bool            ccs;
+} sd_csd_ctx;
+
+static os_result sd_parse_csd(os_sdmmc_slot *slot, const uint32_t csd[4],
+                              os_block_info *staged_info, os_typed_cb_ctx *ctx)
+{
+  const sd_csd_ctx *sctx = OS_CONTAINER_OF(ctx, sd_csd_ctx, base);
   uint32_t csd_structure = sdmmc_r2_bits(csd, 127u, 126u);
 
   sdmmc_record_csd_write_protect(slot, csd);
@@ -27,34 +31,34 @@ static os_result sd_parse_csd(os_sdmmc_slot *slot, const uint32_t csd[4],
       uint32_t erase_blk_en = sdmmc_r2_bits(csd, 46u, 46u);
       uint32_t sector_size = sdmmc_r2_bits(csd, 45u, 39u) + 1u;
 
-      OS_TRY(sdmmc_parse_csd_v1_sectors(csd, &slot->info.sector_count));
+      OS_TRY(sdmmc_parse_csd_v1_sectors(csd, &staged_info->sector_count));
       slot->high_capacity_lba = false;
-      slot->info.media_kind = OS_BLOCK_MEDIA_SDSC;
-      slot->info.optimal_io_sectors =
+      staged_info->media_kind = OS_BLOCK_MEDIA_SDSC;
+      staged_info->optimal_io_sectors =
         sector_size > 128u ? 128u : (sector_size >= 8u ? sector_size : 8u);
       if (erase_blk_en != 0u)
         {
-          slot->info.flags |= OS_BLOCK_FLAG_SUPPORTS_TRIM;
+          staged_info->flags |= OS_BLOCK_FLAG_SUPPORTS_TRIM;
         }
       return OS_RESULT_OK;
     }
 
   if (csd_structure == 1u)
     {
-      uint64_t sectors =
-        ((uint64_t)sdmmc_r2_bits(csd, 69u, 48u) + UINT64_C(1)) *
-        UINT64_C(1024);
+      uint64_t sectors;
 
-      if (sectors == 0u)
+      if (!sctx->ccs)
         {
           return sdmmc_res(OS_IO_ERROR);
         }
-      slot->info.sector_count = sectors;
-      slot->high_capacity_lba = ccs;
-      slot->info.media_kind = sectors > SD_SDHC_MAX_SECTORS
-                                ? OS_BLOCK_MEDIA_SDXC : OS_BLOCK_MEDIA_SDHC;
-      slot->info.optimal_io_sectors = 64u;
-      slot->info.flags |= OS_BLOCK_FLAG_SUPPORTS_TRIM;
+      sectors = ((uint64_t)sdmmc_r2_bits(csd, 69u, 48u) + UINT64_C(1)) *
+                UINT64_C(1024);
+      staged_info->sector_count = sectors;
+      slot->high_capacity_lba = true;
+      staged_info->media_kind = sectors > SD_SDHC_MAX_SECTORS
+                                  ? OS_BLOCK_MEDIA_SDXC : OS_BLOCK_MEDIA_SDHC;
+      staged_info->optimal_io_sectors = 64u;
+      staged_info->flags |= OS_BLOCK_FLAG_SUPPORTS_TRIM;
       return OS_RESULT_OK;
     }
 
@@ -80,15 +84,14 @@ static os_result sd_no_media(bool *out_no_response)
 }
 
 os_result sdmmc_init_sd(os_sdmmc_slot *slot, os_deadline deadline,
-                        bool *out_no_response)
+                        os_block_info *staged_info, bool *out_no_response)
 {
   const os_block_family_config_t *fcfg = sdmmc_slot_fcfg(slot);
   os_sdmmc_bus_config bcfg;
   os_sdmmc_cmd cmd;
   os_deadline ident_dl;
+  sd_csd_ctx csd_ctx;
   uint32_t acmd41_arg;
-  uint32_t ds_hz;
-  uint32_t attempt;
   uint8_t sd_spec;
   bool sd_v2 = false;
   bool ccs = false;
@@ -120,7 +123,7 @@ os_result sdmmc_init_sd(os_sdmmc_slot *slot, os_deadline deadline,
     }
   else if (res.code == OS_TIMEOUT)
     {
-      /* [EXP-10] Re-issue CMD0 to clear latched ILLEGAL_COMMAND on SD v1.x */
+      /* Re-issue CMD0 to clear latched ILLEGAL_COMMAND on SD v1.x */
       OS_TRY(sdmmc_cmd_go_idle(slot, deadline));
     }
   else
@@ -167,41 +170,12 @@ os_result sdmmc_init_sd(os_sdmmc_slot *slot, os_deadline deadline,
       sdmmc_sleep_bounded_us(ident_dl, 200u);
     }
 
-  /* 3. CMD2: ALL_SEND_CID (R2) */
-  sdmmc_cmd_init(&cmd, SDMMC_CMD_ALL_SEND_CID, OS_SDMMC_RESP_R2,
-                 OS_SDMMC_CMD_FLAG_NONE, 0u);
-  OS_TRY(sdmmc_exec_cmd(slot, &cmd, deadline));
-  slot->info.manufacturer_id = (uint8_t)sdmmc_r2_bits(cmd.resp, 127u, 120u);
-  sdmmc_extract_ascii_pnm(cmd.resp, 103u, 5u, slot->info.product_name);
-
-  /* 4. CMD3: SEND_RELATIVE_ADDR (R6) — retry once if RCA == 0 */
-  slot->rca = 0u;
-  for (attempt = 0u; attempt < 2u && slot->rca == 0u; attempt++)
-    {
-      sdmmc_cmd_init(&cmd, SDMMC_CMD_SEND_RELATIVE_ADDR, OS_SDMMC_RESP_R6,
-                     OS_SDMMC_CMD_FLAG_NONE, 0u);
-      OS_TRY(sdmmc_exec_cmd(slot, &cmd, deadline));
-      if ((cmd.resp[0] & SD_R6_ERROR_MASK) != 0u)
-        {
-          return sdmmc_res_detail(OS_IO_ERROR, cmd.resp[0]);
-        }
-      slot->rca = (cmd.resp[0] >> 16u) & 0xFFFFu;
-    }
-  if (slot->rca == 0u)
-    {
-      return sdmmc_res(OS_IO_ERROR);
-    }
-
-  /* 5. CMD9 (CSD) + CMD7 (select) + 25 MHz DS + CMD16 (512B block len) */
-  sdmmc_cmd_init(&cmd, SDMMC_CMD_SEND_CSD, OS_SDMMC_RESP_R2,
-                 OS_SDMMC_CMD_FLAG_NONE, slot->rca << 16u);
-  OS_TRY(sdmmc_exec_cmd(slot, &cmd, deadline));
-  OS_TRY(sd_parse_csd(slot, cmd.resp, ccs));
-  OS_TRY(sdmmc_cmd_select_card(slot, deadline));
-
-  ds_hz = fcfg->max_hz < SDMMC_SD_DS_HZ ? fcfg->max_hz : SDMMC_SD_DS_HZ;
-  OS_TRY(sdmmc_apply_bus(slot, &bcfg, ds_hz, OS_SDMMC_BUS_WIDTH_1B,
-                         OS_SDMMC_TIMING_DS, false));
+  /* 3-5. CMD2 (CID), CMD3 (RCA), CMD9 (CSD), CMD7 (select), 25 MHz DS */
+  csd_ctx.base._tag = 0u;
+  csd_ctx.ccs = ccs;
+  OS_TRY(sdmmc_finish_card_ident(slot, false, SDMMC_SD_DS_HZ, &bcfg,
+                                 staged_info, sd_parse_csd, &csd_ctx.base,
+                                 deadline));
   OS_TRY(sdmmc_exec_cmd_r1(slot, SDMMC_CMD_SET_BLOCKLEN, OS_SDMMC_RESP_R1,
                            OS_SDMMC_SECTOR_BYTES, false, deadline));
 
@@ -223,7 +197,7 @@ os_result sdmmc_init_sd(os_sdmmc_slot *slot, os_deadline deadline,
                                 SDMMC_ACMD_SET_CLR_CARD_DETECT, 0u, deadline));
       OS_TRY(sdmmc_exec_acmd_r1(slot, slot->rca,
                                 SDMMC_ACMD_SET_BUS_WIDTH, 2u, deadline));
-      OS_TRY(sdmmc_apply_bus(slot, &bcfg, bcfg.target_hz,
+      OS_TRY(sdmmc_apply_bus(slot, &bcfg, staged_info, bcfg.target_hz,
                              OS_SDMMC_BUS_WIDTH_4B, bcfg.timing, false));
     }
 
@@ -247,11 +221,11 @@ os_result sdmmc_init_sd(os_sdmmc_slot *slot, os_deadline deadline,
             }
           OS_TRY(sdmmc_wait_busy(slot, deadline));
 
-          /* [EXP-02] SD Spec §4.3.10.4: >= 8 continuous clocks post-CMD6. */
+          /* SD Spec §4.3.10.4: >= 8 continuous clocks post-CMD6. */
           OS_TRY(sdmmc_check_deadline(slot, deadline));
           sdmmc_sleep_bounded_us(deadline, 5u);
           OS_TRY(sdmmc_check_deadline(slot, deadline));
-          OS_TRY(sdmmc_apply_bus(slot, &bcfg, hs_hz, bcfg.width,
+          OS_TRY(sdmmc_apply_bus(slot, &bcfg, staged_info, hs_hz, bcfg.width,
                                  OS_SDMMC_TIMING_HS, false));
         }
       else if (res.code != OS_OK &&

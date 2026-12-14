@@ -95,8 +95,7 @@ struct os_display_dev
   os_display_listener        *listener;
   uint32_t                    listener_mask;
 
-  /* Preserved across reset: atomic flag + sync locks */
-  bool                        initialized;
+  /* Preserved across reset: atomic slot_state + sync locks */
   _Alignas(uint64_t) uint64_t sync_storage[32];
 };
 

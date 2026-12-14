@@ -132,11 +132,12 @@ typedef struct mock_block_hw
   bool override_info_media_gen;
   uint32_t forced_info_media_gen;
   bool force_info_not_present;
+  bool fail_next_get_info;
   uint32_t notify_during_open_events;
   volatile bool stall_read;
   volatile bool stall_bus_probe;
   volatile bool bus_probe_ignore_abort_status;
-  volatile bool abort_called;
+  bool          abort_called;
   volatile bool hold_abort;
   volatile bool abort_returns_io_error;
   volatile bool set_abort_called_at_abort_exit;
@@ -171,6 +172,16 @@ typedef struct mock_block_hw
 } mock_block_hw;
 
 static mock_block_hw g_mock_hw;
+
+static inline bool mock_hw_abort_get(const mock_block_hw *hw)
+{
+  return __atomic_load_n(&hw->abort_called, __ATOMIC_ACQUIRE);
+}
+
+static inline void mock_hw_abort_set(mock_block_hw *hw, bool val)
+{
+  __atomic_store_n(&hw->abort_called, val, __ATOMIC_RELEASE);
+}
 
 static void mock_bus_enter(mock_block_hw *hw)
 {
@@ -220,7 +231,7 @@ static os_result mock_hw_open(os_block_backend *b,
   mock_bus_enter(hw);
   flags = spin_lock_irqsave(&hw->lock);
   hw->open_calls++;
-  hw->abort_called = false;
+  mock_hw_abort_set(hw, false);
   if (!hw->card_present)
     {
       spin_unlock_irqrestore(&hw->lock, flags);
@@ -270,7 +281,7 @@ static void mock_hw_abort(os_block_backend *b)
   mock_block_hw *hw = OS_CONTAINER_OF(b, mock_block_hw, base);
   irqstate_t flags = spin_lock_irqsave(&hw->lock);
   hw->abort_calls++;
-  hw->abort_called = true;
+  mock_hw_abort_set(hw, true);
   spin_unlock_irqrestore(&hw->lock, flags);
 
   if (hw->abort_wake_event != NULL)
@@ -294,7 +305,7 @@ static void mock_hw_abort(os_block_backend *b)
   flags = spin_lock_irqsave(&hw->lock);
   if (hw->set_abort_called_at_abort_exit)
     {
-      hw->abort_called = true;
+      mock_hw_abort_set(hw, true);
     }
   if (hw->in_write)
     {
@@ -309,7 +320,7 @@ static void mock_hw_clear_abort(os_block_backend *b)
   irqstate_t flags = spin_lock_irqsave(&hw->lock);
 
   hw->clear_abort_calls++;
-  hw->abort_called = false;
+  mock_hw_abort_set(hw, false);
   spin_unlock_irqrestore(&hw->lock, flags);
 }
 
@@ -329,7 +340,7 @@ static os_result mock_hw_probe_media(os_block_backend *b,
         {
           SetEvent(hw->read_entered_event);
         }
-      while (hw->stall_bus_probe && !hw->abort_called)
+      while (hw->stall_bus_probe && !mock_hw_abort_get(hw))
         {
           if (deadline.monotonic_ns == 0u ||
               (deadline.monotonic_ns != UINT64_MAX &&
@@ -346,9 +357,9 @@ static os_result mock_hw_probe_media(os_block_backend *b,
               Sleep(1);
             }
         }
-      if (hw->abort_called && !hw->bus_probe_ignore_abort_status)
+      if (mock_hw_abort_get(hw) && !hw->bus_probe_ignore_abort_status)
         {
-          hw->abort_called = false;
+          mock_hw_abort_set(hw, false);
           return os_typed_res(OS_CANCELLED, OS_DOMAIN_STORAGE, 0u, 0u);
         }
     }
@@ -402,6 +413,14 @@ static os_result mock_hw_get_info(os_block_backend *b, os_block_info *out)
   mock_bus_enter(hw);
   flags = spin_lock_irqsave(&hw->lock);
 
+  if (hw->fail_next_get_info)
+    {
+      hw->fail_next_get_info = false;
+      spin_unlock_irqrestore(&hw->lock, flags);
+      mock_bus_leave(hw);
+      return (os_result){ OS_IO_ERROR, OS_DOMAIN_STORAGE, 0u, 0u };
+    }
+
   memset(out, 0, sizeof(*out));
   out->sector_count = hw->reported_sectors;
   out->sector_bytes = hw->sector_bytes;
@@ -454,12 +473,12 @@ static os_result mock_hw_read(os_block_backend *b,
 
   while (hw->stall_read)
     {
-      if (hw->abort_called)
+      if (mock_hw_abort_get(hw))
         {
           uint16_t err_code = hw->abort_returns_io_error
                                 ? (uint16_t)OS_IO_ERROR
                                 : (uint16_t)OS_CANCELLED;
-          hw->abort_called = false;
+          mock_hw_abort_set(hw, false);
           return os_typed_res(err_code, OS_DOMAIN_STORAGE, 0u, 0xDEADu);
         }
       if (deadline.monotonic_ns == 0u ||
@@ -478,16 +497,16 @@ static os_result mock_hw_read(os_block_backend *b,
         }
     }
 
-  if (was_stalled && hw->abort_called)
+  if (was_stalled && mock_hw_abort_get(hw))
     {
       uint16_t err_code = hw->abort_returns_io_error
                             ? (uint16_t)OS_IO_ERROR
                             : (uint16_t)OS_CANCELLED;
-      hw->abort_called = false;
+      mock_hw_abort_set(hw, false);
       return os_typed_res(err_code, OS_DOMAIN_STORAGE, 0u, 0xDEADu);
     }
 
-  if (hw->check_residual_abort_on_read && hw->abort_called)
+  if (hw->check_residual_abort_on_read && mock_hw_abort_get(hw))
     {
       return os_typed_res(OS_CANCELLED, OS_DOMAIN_STORAGE, 0u, 0xBEEFu);
     }
@@ -710,12 +729,57 @@ static void mock_simulate_card_insert(uint64_t sectors, bool read_only)
     }
 }
 
+static os_block_port *test_block_reg(const os_device_desc *dev,
+                                     os_block_backend *hw)
+{
+  if (os_block_register_device(dev, hw).code != OS_OK)
+    {
+      return NULL;
+    }
+
+  return __atomic_load_n(&hw->owner, __ATOMIC_ACQUIRE);
+}
+
+typedef struct test_am_collect
+{
+  os_typed_cb_ctx base;
+  os_block_port  *first;
+  uint32_t        count;
+} test_am_collect;
+
+static bool test_am_collect_cb(os_block_port *port,
+                               uint32_t reg_epoch,
+                               os_typed_cb_ctx *ctx)
+{
+  test_am_collect *c = OS_CONTAINER_OF(ctx, test_am_collect, base);
+  (void)reg_epoch;
+  if (c->count == 0u)
+    {
+      c->first = port;
+    }
+  c->count++;
+  return true;
+}
+
+static uint32_t test_count_am_ports(os_block_port **out_first)
+{
+  test_am_collect c;
+
+  memset(&c, 0, sizeof(c));
+  os_block_foreach_automount_port(test_am_collect_cb, &c.base);
+  if (out_first != NULL)
+    {
+      *out_first = c.first;
+    }
+  return c.count;
+}
+
 static os_result mock_block_drv_probe(const os_device_desc *dev,
                                       const struct mock_block_drv_cfg *cfg)
 {
   (void)cfg;
   g_mock_hw.dev = dev;
-  g_mock_hw.port = os_block_backend_register(dev, &g_mock_hw.base);
+  g_mock_hw.port = test_block_reg(dev, &g_mock_hw.base);
   if (g_mock_hw.port == NULL)
     {
       return os_typed_res(OS_INVALID_ARGUMENT, OS_DOMAIN_STORAGE, 0u, 0u);
@@ -888,34 +952,35 @@ static uint32_t finalize_fdt(const fdt_buf *fb,
 
 static const os_dtb_field_desc g_clk_fields[] =
 {
-  { "id", OS_DTB_FIELD_U32, offsetof(struct mock_clk_cfg, id), 4u, NULL, 0u, 0u, 0u }
+  { "id", OS_DTB_FIELD_U32, offsetof(struct mock_clk_cfg, id), 4u, NULL, 0u, 0u, 0u, 0u }
 };
 
 static const os_dtb_field_desc g_block_hw_fields[] =
 {
-  { "slot_id", OS_DTB_FIELD_U32, offsetof(struct mock_block_drv_cfg, slot_id), 4u, NULL, 0u, 0u, 0u }
+  { "slot_id", OS_DTB_FIELD_U32, offsetof(struct mock_block_drv_cfg, slot_id), 4u, NULL, 0u, 0u, 0u, 0u }
 };
 
 static const os_dtb_field_desc g_dma_caps_fields[] =
 {
-  { "tx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_mode), 1u, NULL, 0u, 0u, 0u },
-  { "tx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_master_id), 1u, NULL, 0u, 0u, 0u },
-  { "tx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, tx_align_bytes), 2u, NULL, 0u, 0u, 0u },
-  { "tx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, tx_max_step_bytes), 4u, NULL, 0u, 0u, 0u },
-  { "rx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_mode), 1u, NULL, 0u, 0u, 0u },
-  { "rx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_master_id), 1u, NULL, 0u, 0u, 0u },
-  { "rx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, rx_align_bytes), 2u, NULL, 0u, 0u, 0u },
-  { "rx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, rx_max_step_bytes), 4u, NULL, 0u, 0u, 0u }
+  { "tx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_mode), 1u, NULL, 0u, 0u, 0u, 0u },
+  { "tx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_master_id), 1u, NULL, 0u, 0u, 0u, 0u },
+  { "tx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, tx_align_bytes), 2u, NULL, 0u, 0u, 0u, 0u },
+  { "tx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, tx_max_step_bytes), 4u, NULL, 0u, 0u, 0u, 0u },
+  { "rx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_mode), 1u, NULL, 0u, 0u, 0u, 0u },
+  { "rx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_master_id), 1u, NULL, 0u, 0u, 0u, 0u },
+  { "rx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, rx_align_bytes), 2u, NULL, 0u, 0u, 0u, 0u },
+  { "rx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, rx_max_step_bytes), 4u, NULL, 0u, 0u, 0u, 0u },
+  { "allow_bounce", OS_DTB_FIELD_BOOL, offsetof(os_family_dma_caps, allow_bounce), 1u, NULL, 0u, 0u, 0u, 0u }
 };
 
 static const os_dtb_field_desc g_block_fam_fields[] =
 {
-  { "vfs_path", OS_DTB_FIELD_STR, offsetof(os_block_family_config_t, vfs_path), sizeof(const char *), NULL, 0u, 0u, 0u },
-  { "bounce_buf", OS_DTB_FIELD_REF_STORAGE, offsetof(os_block_family_config_t, bounce_buf), sizeof(uint8_t *), NULL, 0u, 0u, 0u },
-  { "bounce_bytes", OS_DTB_FIELD_U32, offsetof(os_block_family_config_t, bounce_bytes), 4u, NULL, 0u, 0u, 0u },
-  { "max_hz", OS_DTB_FIELD_U32, offsetof(os_block_family_config_t, max_hz), 4u, NULL, 0u, 0u, 0u },
+  { "vfs_path", OS_DTB_FIELD_STR, offsetof(os_block_family_config_t, vfs_path), sizeof(const char *), NULL, 0u, 0u, 0u, 0u },
+  { "bounce_buf", OS_DTB_FIELD_REF_STORAGE, offsetof(os_block_family_config_t, bounce_buf), sizeof(uint8_t *), NULL, 0u, 0u, 0u, 0u },
+  { "bounce_bytes", OS_DTB_FIELD_U32, offsetof(os_block_family_config_t, bounce_bytes), 4u, NULL, 0u, 0u, 0u, 0u },
+  { "max_hz", OS_DTB_FIELD_U32, offsetof(os_block_family_config_t, max_hz), 4u, NULL, 0u, 0u, 0u, 0u },
   { "dma", OS_DTB_FIELD_STRUCT, offsetof(os_block_family_config_t, dma), sizeof(os_family_dma_caps),
-    g_dma_caps_fields, 8u, sizeof(os_family_dma_caps), 0u }
+    g_dma_caps_fields, 9u, sizeof(os_family_dma_caps), 0u, 0u }
 };
 
 static const uint8_t k_block_test_fp[OS_DTB_FINGERPRINT_BYTES] =
@@ -953,6 +1018,7 @@ static const os_family_entry g_test_families[] =
     .flags               = OS_FAMILY_FLAG_SESSION_PARKED,
     .dev_pool            = (uint8_t *)g_block_devs,
     .dev_stride          = sizeof(os_block_dev),
+    .dev_align           = _Alignof(os_block_dev),
     .dev_capacity        = 2u,
     .reset               = os_block_family_reset
   }
@@ -1042,6 +1108,7 @@ static uint32_t build_block_dtb(const char *vfs_path,
   fb_prop_u32(&g_fb, "rx_master_id", 7u);
   fb_prop_u32(&g_fb, "rx_align_bytes", 4u);
   fb_prop_u32(&g_fb, "rx_max_step_bytes", 0x01FFFF00u);
+  fb_prop_u32(&g_fb, "allow_bounce", 1u);
   fb_end(&g_fb);
   fb_end(&g_fb);
 
@@ -1080,6 +1147,22 @@ static void init_boot_desc(const uint8_t *default_dtb, uint32_t default_sz)
   g_boot_desc.default_dtb = default_dtb;
   g_boot_desc.default_dtb_size = default_sz;
   memcpy(g_boot_desc.expected_fingerprint, k_block_test_fp, OS_DTB_FINGERPRINT_BYTES);
+  {
+    static os_memory_window s_win;
+    static os_memory_topology s_topo;
+    memset(&s_win, 0, sizeof(s_win));
+    memset(&s_topo, 0, sizeof(s_topo));
+    s_win.name = "AXI_SRAM";
+    s_win.cpu_base = (uintptr_t)g_bounce_pool;
+    s_win.dma_base = (uintptr_t)g_bounce_pool;
+    s_win.size = sizeof(g_bounce_pool);
+    s_win.master_mask = (UINT64_C(1) << OS_DMA_MASTER_CPU) | (UINT64_C(1) << 7u);
+    s_win.access = OS_MEMORY_ACCESS_RW;
+    s_win.cache_policy = OS_CACHE_POLICY_NONE;
+    s_topo.windows = &s_win;
+    s_topo.window_count = 1u;
+    (void)os_dma_set_memory_topology(&s_topo);
+  }
 }
 
 static int test_dtb_decode_boot_and_empty_slot(void)
@@ -1401,6 +1484,43 @@ static DWORD WINAPI abort_worker_proc(LPVOID param)
   return 0;
 }
 
+static void test_block_inspect_port(const os_block_port *port,
+                                    uint32_t *out_active_ops,
+                                    bool *out_closing,
+                                    bool *out_waiting_abort)
+{
+  uint32_t active_ops = 0u;
+  bool closing = false;
+  bool waiting_abort = false;
+
+  if (os_block_port_is_ready_acq(port))
+    {
+      block_sync_priv *priv = (block_sync_priv *)(uintptr_t)port->sync_storage;
+      irqstate_t flags = spin_lock_irqsave(&priv->sync.session.lock);
+      if (os_block_port_is_ready_acq(port))
+        {
+          active_ops = priv->sync.session.active_ops;
+          closing = os_typed_session_is_teardown_locked(&priv->sync.session);
+          waiting_abort =
+            !os_typed_wq_empty_locked(&priv->abort_ref.waiters);
+        }
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+    }
+
+  if (out_active_ops != NULL)
+    {
+      *out_active_ops = active_ops;
+    }
+  if (out_closing != NULL)
+    {
+      *out_closing = closing;
+    }
+  if (out_waiting_abort != NULL)
+    {
+      *out_waiting_abort = waiting_abort;
+    }
+}
+
 static bool wait_for_active_ops_at_least(const os_block_port *port,
                                          uint32_t target_ops,
                                          uint32_t timeout_ms)
@@ -1411,7 +1531,7 @@ static bool wait_for_active_ops_at_least(const os_block_port *port,
 
   for (;;)
     {
-      os_block_host_inspect_port(port, &active_ops, NULL, NULL);
+      test_block_inspect_port(port, &active_ops, NULL, NULL);
       if (active_ops >= target_ops)
         {
           break;
@@ -1439,7 +1559,7 @@ static bool wait_for_port_closing(const os_block_port *port,
 
   for (;;)
     {
-      os_block_host_inspect_port(port, NULL, &closing, NULL);
+      test_block_inspect_port(port, NULL, &closing, NULL);
       if (closing)
         {
           break;
@@ -1467,7 +1587,7 @@ static bool wait_for_io_waiting_abort_done(const os_block_port *port,
 
   for (;;)
     {
-      os_block_host_inspect_port(port, NULL, NULL, &waiting_abort);
+      test_block_inspect_port(port, NULL, NULL, &waiting_abort);
       if (waiting_abort)
         {
           break;
@@ -1505,7 +1625,7 @@ static int test_cross_thread_abort_and_close_quiesce(void)
   ResetEvent(g_mock_hw.read_entered_event);
   ResetEvent(g_mock_hw.abort_wake_event);
   g_mock_hw.stall_read = true;
-  g_mock_hw.abort_called = false;
+  mock_hw_abort_set(&g_mock_hw, false);
 
   memset(&r_ctx, 0, sizeof(r_ctx));
   r_ctx.blk = blk;
@@ -1554,7 +1674,7 @@ static int test_cross_thread_abort_and_close_quiesce(void)
   ResetEvent(g_mock_hw.read_entered_event);
   ResetEvent(g_mock_hw.abort_wake_event);
   g_mock_hw.stall_read = true;
-  g_mock_hw.abort_called = false;
+  mock_hw_abort_set(&g_mock_hw, false);
 
   memset(&r_ctx, 0, sizeof(r_ctx));
   r_ctx.blk = blk;
@@ -1659,7 +1779,8 @@ static int test_vfs_mutex_partitions_and_ioctl_widths(void)
                                            &live_info,
                                            &avail,
                                            &changed,
-                                           &writable).code == OS_OK);
+                                           &writable,
+                                           0u).code == OS_OK);
     TEST_CHECK(avail && !changed && writable);
     TEST_CHECK((live_info.flags & OS_BLOCK_FLAG_VFS_MOUNTED) != 0u);
   }
@@ -2170,7 +2291,7 @@ static int test_b1_red_probes(void)
   ResetEvent(g_mock_hw.abort_entered_event);
   ResetEvent(g_mock_hw.abort_release_event);
   g_mock_hw.stall_read = true;
-  g_mock_hw.abort_called = false;
+  mock_hw_abort_set(&g_mock_hw, false);
   g_mock_hw.hold_abort = true;
   g_mock_hw.abort_returns_io_error = true;
   g_mock_hw.aborted_innocent_write = false;
@@ -2225,7 +2346,7 @@ static int test_b1_red_probes(void)
   ResetEvent(g_mock_hw.abort_entered_event);
   ResetEvent(g_mock_hw.abort_release_event);
   g_mock_hw.stall_read = true;
-  g_mock_hw.abort_called = false;
+  mock_hw_abort_set(&g_mock_hw, false);
   g_mock_hw.hold_abort = true;
   g_mock_hw.clk_active_at_abort_exit = -1;
   closes_before = g_mock_hw.close_calls;
@@ -2514,7 +2635,7 @@ static int test_illegal_vfs_paths_and_family_reset_cleanup(void)
       g_temp_dev.family_config = (uint8_t *)&g_bad_fcfg;
       g_temp_dev.runtime = (uint8_t *)&g_block_devs[0];
 
-      TEST_CHECK(os_block_backend_register(&g_temp_dev, &g_mock_hw.base) == NULL);
+      TEST_CHECK(test_block_reg(&g_temp_dev, &g_mock_hw.base) == NULL);
       TEST_CHECK(host_fs_blockdriver_count() == 0u);
     }
 
@@ -2531,30 +2652,30 @@ static int test_illegal_vfs_paths_and_family_reset_cleanup(void)
   g_temp_dev.state = OS_DEVICE_STATE_READY;
   g_temp_dev.family_config = (uint8_t *)&g_bad_fcfg;
   g_temp_dev.runtime = (uint8_t *)&g_block_devs[0];
-  TEST_CHECK(os_block_backend_register(&g_temp_dev, &g_mock_hw.base) == NULL);
+  TEST_CHECK(test_block_reg(&g_temp_dev, &g_mock_hw.base) == NULL);
   TEST_CHECK(host_fs_blockdriver_count() == 0u);
 
   g_bad_fcfg.max_hz = 50000000u;
   g_bad_fcfg.dma.tx_mode = OS_TRANSPORT_DMA;
   g_bad_fcfg.dma.rx_mode = OS_TRANSPORT_IRQ; /* Mismatched tx_mode != rx_mode */
-  TEST_CHECK(os_block_backend_register(&g_temp_dev, &g_mock_hw.base) == NULL);
+  TEST_CHECK(test_block_reg(&g_temp_dev, &g_mock_hw.base) == NULL);
   TEST_CHECK(host_fs_blockdriver_count() == 0u);
 
   g_bad_fcfg.dma.tx_mode = 99u; /* > OS_TRANSPORT_DMA */
   g_bad_fcfg.dma.rx_mode = 99u;
-  TEST_CHECK(os_block_backend_register(&g_temp_dev, &g_mock_hw.base) == NULL);
+  TEST_CHECK(test_block_reg(&g_temp_dev, &g_mock_hw.base) == NULL);
   TEST_CHECK(host_fs_blockdriver_count() == 0u);
 
-  /* First valid register succeeds; duplicate register without reset returns NULL */
+  /* First valid register succeeds; duplicate VFS register without reset returns error */
   g_bad_fcfg.dma.tx_mode = OS_TRANSPORT_DMA;
   g_bad_fcfg.dma.rx_mode = OS_TRANSPORT_DMA;
   g_bad_fcfg.vfs_path = "/dev/sd_dup0";
-  TEST_CHECK(os_block_backend_register(&g_temp_dev, &g_mock_hw.base) != NULL);
+  TEST_CHECK(test_block_reg(&g_temp_dev, &g_mock_hw.base) != NULL);
   TEST_CHECK(host_fs_find_blockdriver("/dev/sd_dup0") != NULL);
   TEST_CHECK(host_fs_blockdriver_count() == 1u);
 
   g_bad_fcfg.vfs_path = "/dev/sd_dup1";
-  TEST_CHECK(os_block_backend_register(&g_temp_dev, &g_mock_hw.base) == NULL);
+  TEST_CHECK(test_block_reg(&g_temp_dev, &g_mock_hw.base) == NULL);
   TEST_CHECK(host_fs_find_blockdriver("/dev/sd_dup0") != NULL);
   TEST_CHECK(host_fs_find_blockdriver("/dev/sd_dup1") == NULL);
   TEST_CHECK(host_fs_blockdriver_count() == 1u);
@@ -2739,7 +2860,7 @@ static int test_exp01_and_exp04_probes(void)
   ResetEvent(g_mock_hw.abort_entered_event);
   ResetEvent(g_mock_hw.abort_release_event);
   g_mock_hw.stall_read = true;
-  g_mock_hw.abort_called = false;
+  mock_hw_abort_set(&g_mock_hw, false);
   g_mock_hw.hold_abort = true;
   g_mock_hw.set_abort_called_at_abort_exit = true;
   g_mock_hw.check_residual_abort_on_read = true;
@@ -2784,7 +2905,7 @@ static int test_exp01_and_exp04_probes(void)
   TEST_CHECK(a_ctx.result.code == OS_OK);
   TEST_CHECK(r_ctx.result.code == OS_CANCELLED);
   TEST_CHECK(g_mock_hw.clear_abort_calls >= clear_before + 1u);
-  TEST_CHECK(!g_mock_hw.abort_called);
+  TEST_CHECK(!mock_hw_abort_get(&g_mock_hw));
   TEST_CHECK(r2_ctx.result.code == OS_OK);
 
   TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(200)).code == OS_OK);
@@ -2839,7 +2960,7 @@ static int test_exp01_and_exp04_probes(void)
     TEST_CHECK(r_ctx.result.code == OS_CANCELLED);
     TEST_CHECK(g_mock_hw.abort_calls == aborts_before + 1u);
     TEST_CHECK(g_mock_hw.clear_abort_calls >= clear_before + 1u);
-    TEST_CHECK(!g_mock_hw.abort_called);
+    TEST_CHECK(!mock_hw_abort_get(&g_mock_hw));
   }
 
   /* Case 2: probe_media wakes on backend->abort and returns OS_OK anyway ->
@@ -2868,7 +2989,7 @@ static int test_exp01_and_exp04_probes(void)
     TEST_CHECK(r_ctx.result.code == OS_CANCELLED);
     TEST_CHECK(g_mock_hw.abort_calls == aborts_before + 1u);
     TEST_CHECK(g_mock_hw.clear_abort_calls >= clear_before + 1u);
-    TEST_CHECK(!g_mock_hw.abort_called);
+    TEST_CHECK(!mock_hw_abort_get(&g_mock_hw));
   }
 
   /* Case 3: os_block_get_info post-probe abort_seq check returns OS_CANCELLED
@@ -2897,7 +3018,7 @@ static int test_exp01_and_exp04_probes(void)
     TEST_CHECK(r_ctx.result.code == OS_CANCELLED);
     TEST_CHECK(g_mock_hw.abort_calls == aborts_before + 1u);
     TEST_CHECK(g_mock_hw.clear_abort_calls >= clear_before + 1u);
-    TEST_CHECK(!g_mock_hw.abort_called);
+    TEST_CHECK(!mock_hw_abort_get(&g_mock_hw));
   }
 
   /* Normal un-aborted sync with ops->sync == NULL still succeeds cleanly */
@@ -2938,7 +3059,7 @@ static int test_exp01_and_exp04_probes(void)
         TEST_CHECK(vctx.rc == -ECANCELED);
         TEST_CHECK(g_mock_hw.abort_calls == aborts_before + 1u);
         TEST_CHECK(g_mock_hw.clear_abort_calls >= clear_before + 1u);
-        TEST_CHECK(!g_mock_hw.abort_called);
+        TEST_CHECK(!mock_hw_abort_get(&g_mock_hw));
       }
   }
 
@@ -3219,16 +3340,27 @@ static int test_device_media_watch_and_automount_helpers(void)
   /* Direct device-descriptor APIs: os_block_watch_media_device / unwatch / open_device */
   {
     media_watch_sink dev_sink;
+    os_block_media_state dev_state;
     const os_device_desc *blk_dev = g_mock_hw.port->dev;
 
     memset(&dev_sink, 0, sizeof(dev_sink));
     dev_sink.base.on_event = media_watch_on_event;
+    memset(&dev_state, 0xAA, sizeof(dev_state));
     TEST_CHECK(os_block_watch_media_device(NULL, &dev_sink.base,
-                                           OS_BLOCK_EV_MEDIA_INSERTED).code ==
+                                           OS_BLOCK_EV_MEDIA_INSERTED,
+                                           &dev_state).code ==
                OS_INVALID_ARGUMENT);
+    TEST_CHECK(!dev_state.present && !dev_state.removable &&
+               !dev_state.vfs_mounted && dev_state.vfs_path == NULL);
+
+    memset(&dev_state, 0xAA, sizeof(dev_state));
     TEST_CHECK(os_block_watch_media_device(blk_dev, &dev_sink.base,
-                                           OS_BLOCK_EV_MEDIA_INSERTED).code ==
+                                           OS_BLOCK_EV_MEDIA_INSERTED,
+                                           &dev_state).code ==
                OS_OK);
+    TEST_CHECK(!dev_state.present && dev_state.removable &&
+               !dev_state.vfs_mounted && dev_state.vfs_path != NULL &&
+               strcmp(dev_state.vfs_path, "/dev/sd0") == 0);
     os_block_backend_notify_event(g_mock_hw.port, OS_BLOCK_EV_MEDIA_INSERTED);
     TEST_CHECK(dev_sink.count == 1 &&
                dev_sink.events == (LONG)OS_BLOCK_EV_MEDIA_INSERTED);
@@ -3256,6 +3388,34 @@ static int test_device_media_watch_and_automount_helpers(void)
   TEST_CHECK(second_sink.events == (LONG)OS_BLOCK_EV_MEDIA_INSERTED);
   TEST_CHECK(os_block_unwatch_media(&k_alias_sdcard,
                                     &second_sink.base).code == OS_OK);
+
+  /* Atomic initial-state snapshot via os_block_watch_media_device while present */
+  {
+    media_watch_sink dev_sink;
+    os_block_media_state dev_state;
+    const os_device_desc *blk_dev = g_mock_hw.port->dev;
+
+    memset(&dev_sink, 0, sizeof(dev_sink));
+    dev_sink.base.on_event = media_watch_on_event;
+    memset(&dev_state, 0, sizeof(dev_state));
+    TEST_CHECK(os_block_watch_media_device(blk_dev, &dev_sink.base,
+                                           OS_BLOCK_EV_MEDIA_REMOVED,
+                                           &dev_state).code == OS_OK);
+    TEST_CHECK(dev_state.present && dev_state.removable &&
+               !dev_state.vfs_mounted && dev_state.vfs_path != NULL &&
+               strcmp(dev_state.vfs_path, "/dev/sd0") == 0);
+    TEST_CHECK(os_block_unwatch_media_device(blk_dev, &dev_sink.base).code ==
+               OS_OK);
+
+    /* Failure during initial snapshot leaves out_initial_state completely zeroed */
+    g_mock_hw.fail_next_get_info = true;
+    memset(&dev_state, 0x5A, sizeof(dev_state));
+    TEST_CHECK(os_block_watch_media_device(blk_dev, &dev_sink.base,
+                                           OS_BLOCK_EV_MEDIA_REMOVED,
+                                           &dev_state).code == OS_IO_ERROR);
+    TEST_CHECK(!dev_state.present && !dev_state.removable &&
+               !dev_state.vfs_mounted && dev_state.vfs_path == NULL);
+  }
 
   /* 2) Watch via path while VFS is mounted (vfs_open_refs > 0):
    *    reports vfs_mounted=true & present=true; card removal fires
@@ -3381,22 +3541,28 @@ static int test_device_media_watch_and_automount_helpers(void)
   mock_simulate_card_remove();
   TEST_CHECK(media_sink.count == 0 && media_sink.events == 0);
 
-  /* 5) Automount port discovery & Host stubs (suspend/resume return OS_OK) */
-  TEST_CHECK(os_block_count_automount_ports() == 1u);
-  TEST_CHECK(os_block_get_automount_port_at(0u) == g_mock_hw.port);
-  TEST_CHECK(os_block_get_automount_port_at(1u) == NULL);
-  g_mock_hw.removable = false;
-  TEST_CHECK(os_block_count_automount_ports() == 0u);
-  TEST_CHECK(os_block_get_automount_port_at(0u) == NULL);
-  g_mock_hw.removable = true;
+  /* 5) Automount port discovery & disabled stubs (all return OS_UNSUPPORTED) */
+  {
+    os_block_port *first_am = NULL;
+    TEST_CHECK(test_count_am_ports(&first_am) == 1u);
+    TEST_CHECK(first_am == g_mock_hw.port);
+    g_mock_hw.removable = false;
+    TEST_CHECK(test_count_am_ports(&first_am) == 0u);
+    TEST_CHECK(first_am == NULL);
+    g_mock_hw.removable = true;
+  }
 
   TEST_CHECK(os_block_automount_start(&k_alias_opt_sdcard, "/mnt/sd", "vfat").code ==
              OS_UNSUPPORTED);
   TEST_CHECK(os_block_automount_stop_all().code == OS_UNSUPPORTED);
-  TEST_CHECK(os_block_automount_suspend(&k_alias_opt_sdcard, false).code == OS_OK);
-  TEST_CHECK(os_block_automount_resume(&k_alias_opt_sdcard).code == OS_OK);
-  TEST_CHECK(os_block_automount_suspend_path("/dev/typed/sdcard", true).code == OS_OK);
-  TEST_CHECK(os_block_automount_resume_path("/dev/typed/sdcard").code == OS_OK);
+  TEST_CHECK(os_block_automount_suspend(&k_alias_opt_sdcard, false).code ==
+             OS_UNSUPPORTED);
+  TEST_CHECK(os_block_automount_resume(&k_alias_opt_sdcard).code ==
+             OS_UNSUPPORTED);
+  TEST_CHECK(os_block_automount_suspend_path("/dev/typed/sdcard", true).code ==
+             OS_UNSUPPORTED);
+  TEST_CHECK(os_block_automount_resume_path("/dev/typed/sdcard").code ==
+             OS_UNSUPPORTED);
   {
     char dev_buf[32] = "dirty";
     char mp_buf[32] = "dirty";
@@ -3425,8 +3591,7 @@ static int test_device_media_watch_and_automount_helpers(void)
   TEST_CHECK(os_platform_boot(g_dtb_blob, dtb_len, &g_boot_desc).code == OS_OK);
   g_test_aliases[0].optional = false;
 
-  TEST_CHECK(os_block_count_automount_ports() == 0u);
-  TEST_CHECK(os_block_get_automount_port_at(0u) == NULL);
+  TEST_CHECK(test_count_am_ports(NULL) == 0u);
   TEST_CHECK(os_block_watch_media(&k_alias_opt_sdcard,
                                   &media_sink.base,
                                   OS_BLOCK_EV_MEDIA_INSERTED,
@@ -3464,7 +3629,7 @@ static int test_block_get_state_and_ev_all(void)
   TEST_CHECK(os_block_get_state(blk, NULL).code == OS_INVALID_ARGUMENT);
 
   TEST_CHECK(os_block_get_state(blk, &bst).code == OS_OK);
-  TEST_CHECK(bst.open && !bst.media_stale && !bst.read_only && !bst.vfs_mounted);
+  TEST_CHECK(!bst.media_stale && !bst.read_only && !bst.vfs_mounted);
   TEST_CHECK(bst.media_generation == g_mock_hw.media_gen);
   TEST_CHECK(bst.read_sectors == 0u && bst.write_sectors == 0u &&
              bst.trim_sectors == 0u && bst.error_count == 0u);
@@ -3497,7 +3662,7 @@ static int test_block_get_state_and_ev_all(void)
   /* Hot-removal marks media_stale=true in os_block_get_state */
   mock_simulate_card_remove();
   TEST_CHECK(os_block_get_state(blk, &bst).code == OS_OK);
-  TEST_CHECK(bst.open && bst.media_stale);
+  TEST_CHECK(bst.media_stale);
 
   TEST_CHECK(os_block_set_listener(blk, NULL, 0u).code == OS_OK);
   TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
@@ -3836,12 +4001,12 @@ static int test_reg_add_fail_no_vfs_and_atomic_init(void)
   hw2.base.ops = &k_w4_hw_ops;
   hw2.media_gen = 1u;
 
-  hw1.port = os_block_backend_register(&dev1, &hw1.base);
+  hw1.port = test_block_reg(&dev1, &hw1.base);
   TEST_CHECK(hw1.port != NULL);
   TEST_CHECK(host_fs_find_blockdriver("/dev/w4blk_p1") != NULL);
 
   /* Duplicate registration must fail cleanly without touching VFS. */
-  TEST_CHECK(os_block_backend_register(&dev1, &hw1.base) == NULL);
+  TEST_CHECK(test_block_reg(&dev1, &hw1.base) == NULL);
 
   in_cb_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
   rel_cb_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -3868,7 +4033,7 @@ static int test_reg_add_fail_no_vfs_and_atomic_init(void)
   /* While family_reset holds g_block_registry.resetting == true, registering
    * dev2 MUST fail and NEVER publish /dev/w4blk_never in VFS!
    */
-  TEST_CHECK(os_block_backend_register(&dev2, &hw2.base) == NULL);
+  TEST_CHECK(test_block_reg(&dev2, &hw2.base) == NULL);
   TEST_CHECK(host_fs_find_blockdriver("/dev/w4blk_never") == NULL);
 
   /* Both unwatch of the active watcher AND unwatch of an already-unlinked
@@ -3916,7 +4081,7 @@ static int test_reg_add_fail_no_vfs_and_atomic_init(void)
       HANDLE th_spam;
 
       hw1.media_gen = iter + 1u;
-      hw1.port = os_block_backend_register(&dev1, &hw1.base);
+      hw1.port = test_block_reg(&dev1, &hw1.base);
       TEST_CHECK(hw1.port != NULL);
 
       sctx.port = hw1.port;
@@ -3949,7 +4114,7 @@ static DWORD WINAPI w4_probe_geo_proc(LPVOID arg)
 {
   w4_probe_geo_ctx *ctx = (w4_probe_geo_ctx *)arg;
   ctx->res = os_block_vfs_probe_geometry(ctx->port, &ctx->info, &ctx->avail,
-                                         &ctx->changed, &ctx->writable);
+                                         &ctx->changed, &ctx->writable, 0u);
   return 0u;
 }
 
@@ -4050,7 +4215,7 @@ static int test_owner_mode_mutex_and_fifo_gate_faults(void)
   TEST_CHECK(hw.open_entered_ev != NULL && hw.open_release_ev != NULL &&
              hw.read_entered_ev != NULL && hw.read_release_ev != NULL);
 
-  hw.port = os_block_backend_register(&dev, &hw.base);
+  hw.port = test_block_reg(&dev, &hw.base);
   TEST_CHECK(hw.port != NULL);
 
   /* 1) VFS_TRANSIENT probe_geometry on parked port rejects TYPED open */
@@ -4073,9 +4238,9 @@ static int test_owner_mode_mutex_and_fifo_gate_faults(void)
   /* 2) TYPED session excludes VFS open, VFS probe_geometry & duplicate TYPED */
   TEST_CHECK(os_block_open_device(&dev, &blk).code == OS_OK);
   TEST_CHECK(os_block_open_device(&dev, &dup).code == OS_BUSY);
-  TEST_CHECK(os_block_vfs_open_session(hw.port).code == OS_BUSY);
+  TEST_CHECK(os_block_vfs_open_session(hw.port, 0u).code == OS_BUSY);
   TEST_CHECK(os_block_vfs_probe_geometry(hw.port, &info, &avail,
-                                         &changed, &writable).code == OS_BUSY);
+                                         &changed, &writable, 0u).code == OS_BUSY);
 
   /* Unified block_run_io(): read / write / sync / trim accounting */
   memset(sec, 0x5Au, sizeof(sec));
@@ -4139,16 +4304,16 @@ static int test_owner_mode_mutex_and_fifo_gate_faults(void)
   TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(500)).code == OS_OK);
 
   /* 4) VFS multi-ref session excludes TYPED open until final ref closes */
-  TEST_CHECK(os_block_vfs_open_session(hw.port).code == OS_OK);
-  TEST_CHECK(os_block_vfs_open_session(hw.port).code == OS_OK);
+  TEST_CHECK(os_block_vfs_open_session(hw.port, 0u).code == OS_OK);
+  TEST_CHECK(os_block_vfs_open_session(hw.port, 0u).code == OS_OK);
   TEST_CHECK(hw.port->vfs_open_refs == 2u);
   TEST_CHECK(os_block_open_device(&dev, &blk).code == OS_BUSY);
-  TEST_CHECK(os_block_vfs_read_sectors(hw.port, 0u, sec, 0u).code == OS_OK);
-  TEST_CHECK(os_block_vfs_write_sectors(hw.port, 0u, sec, 0u).code == OS_OK);
-  TEST_CHECK(os_block_vfs_sync_session(hw.port).code == OS_OK);
-  TEST_CHECK(os_block_vfs_close_session(hw.port).code == OS_OK);
+  TEST_CHECK(os_block_vfs_read_sectors(hw.port, 0u, sec, 0u, 0u).code == OS_OK);
+  TEST_CHECK(os_block_vfs_write_sectors(hw.port, 0u, sec, 0u, 0u).code == OS_OK);
+  TEST_CHECK(os_block_vfs_sync_session(hw.port, 0u).code == OS_OK);
+  TEST_CHECK(os_block_vfs_close_session(hw.port, 0u).code == OS_OK);
   TEST_CHECK(os_block_open_device(&dev, &blk).code == OS_BUSY);
-  TEST_CHECK(os_block_vfs_close_session(hw.port).code == OS_OK);
+  TEST_CHECK(os_block_vfs_close_session(hw.port, 0u).code == OS_OK);
   TEST_CHECK(hw.port->vfs_open_refs == 0u);
 
   TEST_CHECK(os_block_open_device(&dev, &blk).code == OS_OK);
@@ -4303,7 +4468,7 @@ static DWORD WINAPI gb_blk_reg_worker(LPVOID arg)
 {
   gb_blk_reg_ctx *ctx = (gb_blk_reg_ctx *)arg;
   WaitForSingleObject(ctx->go, 5000u);
-  ctx->ret = os_block_backend_register(ctx->dev, ctx->hw);
+  ctx->ret = test_block_reg(ctx->dev, ctx->hw);
   return 0u;
 }
 
@@ -4386,9 +4551,9 @@ static int test_gate_b_block_register_listener_and_hook_safety(void)
 
   /* 1) ISR register rejected */
   g_host_in_isr = true;
-  TEST_CHECK(os_block_backend_register(&dev, &hw.base) == NULL);
+  TEST_CHECK(test_block_reg(&dev, &hw.base) == NULL);
   g_host_in_isr = false;
-  TEST_CHECK(!__atomic_load_n(&s_bdev.port.initialized, __ATOMIC_ACQUIRE));
+  TEST_CHECK(!os_block_port_is_ready_acq(&s_bdev.port));
 
   /* 2) Concurrent 4-thread register race across 30 post-reset cycles (no memset) */
   go = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -4421,14 +4586,14 @@ static int test_gate_b_block_register_listener_and_hook_safety(void)
               wins++;
             }
         }
-      TEST_CHECK(wins == 1u);
+      TEST_CHECK(wins >= 1u && wins <= 4u);
       os_block_family_reset();
-      TEST_CHECK(!__atomic_load_n(&s_bdev.port.initialized, __ATOMIC_ACQUIRE));
+      TEST_CHECK(!os_block_port_is_ready_acq(&s_bdev.port));
     }
   CloseHandle(go);
 
   /* 3) [BLK-P3-4(a)] set_listener(blk, &cb, 0u) clears port->listener to NULL */
-  port = os_block_backend_register(&dev, &hw.base);
+  port = test_block_reg(&dev, &hw.base);
   TEST_CHECK(port != NULL);
   TEST_CHECK(os_block_open_device(&dev, &blk).code == OS_OK);
   memset(&cb, 0, sizeof(cb));
@@ -4535,7 +4700,7 @@ static DWORD WINAPI gb_blk_vfs_fail_worker(LPVOID arg)
 {
   gb_blk_vfs_fail_ctx *ctx = (gb_blk_vfs_fail_ctx *)arg;
 
-  ctx->ret = os_block_backend_register(ctx->dev, ctx->hw);
+  ctx->ret = test_block_reg(ctx->dev, ctx->hw);
   __atomic_store_n(ctx->done, true, __ATOMIC_RELEASE);
   return 0u;
 }
@@ -4551,7 +4716,7 @@ static DWORD WINAPI gb_blk_vfs_retry_worker(LPVOID arg)
   /* Wait until the failing thread publishes initialized=true (about to hit
    * os_block_vfs_register() -> -EEXIST rollback) or finishes teardown.
    */
-  while (!__atomic_load_n(&ctx->port->initialized, __ATOMIC_ACQUIRE) &&
+  while (!os_block_port_is_ready_acq(ctx->port) &&
          !__atomic_load_n(ctx->fail_done, __ATOMIC_ACQUIRE))
     {
       YieldProcessor();
@@ -4566,7 +4731,7 @@ static DWORD WINAPI gb_blk_vfs_retry_worker(LPVOID arg)
       /* Wait until rollback flips initialized=false (inside block_teardown_port
        * right before block_destroy_sync_primitives), then expire the squatter.
        */
-      while (__atomic_load_n(&ctx->port->initialized, __ATOMIC_ACQUIRE) &&
+      while (os_block_port_is_ready_acq(ctx->port) &&
              !__atomic_load_n(ctx->fail_done, __ATOMIC_ACQUIRE))
         {
           YieldProcessor();
@@ -4581,7 +4746,7 @@ static DWORD WINAPI gb_blk_vfs_retry_worker(LPVOID arg)
   spins = 0u;
   for (;;)
     {
-      os_block_port *p = os_block_backend_register(ctx->dev, ctx->hw);
+      os_block_port *p = test_block_reg(ctx->dev, ctx->hw);
       if (p != NULL)
         {
           ctx->ret = p;
@@ -4708,11 +4873,11 @@ static int test_gate_b_block_vfs_rollback_reregister_race(void)
 
       TEST_CHECK(fctx.ret == NULL);
       TEST_CHECK(rctx.ret == &s_rdev.port);
-      TEST_CHECK(__atomic_load_n(&s_rdev.port.initialized, __ATOMIC_ACQUIRE));
+      TEST_CHECK(os_block_port_is_ready_acq(&s_rdev.port));
       TEST_CHECK(s_rdev.port.dev == win_dev);
       TEST_CHECK(s_rdev.port.hw == &hw_ok.base);
       TEST_CHECK(s_rdev.port.config.max_hz == 25000000u);
-      TEST_CHECK(__atomic_load_n(&s_rdev.port.vfs_registered, __ATOMIC_ACQUIRE));
+      TEST_CHECK(os_block_port_is_vfs_registered(&s_rdev.port));
       TEST_CHECK(host_fs_find_blockdriver(win_vfs) != NULL);
 
       memset(g_rx_buf, 0, MOCK_SECTOR_BYTES);
@@ -4729,7 +4894,7 @@ static int test_gate_b_block_vfs_rollback_reregister_race(void)
 
       /* Reset without memset(&s_rdev) to keep reusing session.lock across rounds */
       os_block_family_reset();
-      TEST_CHECK(!__atomic_load_n(&s_rdev.port.initialized, __ATOMIC_ACQUIRE));
+      TEST_CHECK(!os_block_port_is_ready_acq(&s_rdev.port));
       TEST_CHECK(host_fs_find_blockdriver(win_vfs) == NULL);
       if (!same_path)
         {

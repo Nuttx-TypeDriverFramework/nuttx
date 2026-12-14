@@ -9,8 +9,5 @@ if(CONFIG_OS_TIMER)
         "OS_FAMILY_TIMER (CONFIG_OS_TIMER) cannot coexist with legacy upper-half driver ${_legacy_timer_owner}")
     endif()
   endforeach()
-endif()
-
-if(CONFIG_OS_TIMER OR TYPED_HOST_ALL_FAMILIES)
   list(APPEND TYPED_FAMILY_SRCS "${CMAKE_CURRENT_LIST_DIR}/timer.c")
 endif()

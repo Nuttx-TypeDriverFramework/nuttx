@@ -131,14 +131,14 @@ try
         "stm32h7_dma provider must emit non-NULL cfg_fields.");
     Assert(dmaSupFwC.Contains("g_os_uart_devs[2u]", StringComparison.Ordinal) &&
            dmaSupFwC.Contains("g_os_uart_rx_pool[1024u]", StringComparison.Ordinal) &&
-           dmaSupFwC.Contains("_Alignas(64u)", StringComparison.Ordinal) &&
+           dmaSupFwC.Contains("_Alignas(32u)", StringComparison.Ordinal) &&
            !dmaSupFwC.Contains("dma_nc_", StringComparison.Ordinal),
-        "typed_firmware.c must allocate g_os_uart_devs[2u] and _Alignas(64u) g_os_uart_rx_pool[1024u] in normal Cacheable SRAM with zero .bss.dma_nc_* sections.");
+        "typed_firmware.c must allocate g_os_uart_devs[2u] and _Alignas(32u) g_os_uart_rx_pool[1024u] in normal Cacheable SRAM with zero .bss.dma_nc_* sections.");
 
     string multiFwC = File.ReadAllText(Path.Combine(multiDirA, "generated", "typed", "typed_firmware.c"));
     Assert(multiFwC.Contains("g_os_uart_devs[5u]", StringComparison.Ordinal) &&
            multiFwC.Contains("g_os_uart_rx_pool[2560u]", StringComparison.Ordinal) &&
-           multiFwC.Contains("_Alignas(64u)", StringComparison.Ordinal) &&
+           multiFwC.Contains("_Alignas(32u)", StringComparison.Ordinal) &&
            multiFwC.Contains("g_os_fields_type_os_family_dma_caps", StringComparison.Ordinal) &&
            !multiFwC.Contains("dma_nc_", StringComparison.Ordinal),
         "MultiInstanceUartTestBoard must allocate g_os_uart_devs[5u] and g_os_uart_rx_pool[2560u] with zero dma_nc_ sections.");
@@ -252,7 +252,7 @@ try
         "tx_max_step_bytes");
     VerifyNegativeDeletedField(
         armGcc, repoRoot, realHeaderRoot, multiDirA, work.FullName, "neg7-clock-cfg-field",
-        Path.Combine("arch", "chip", "stm32h7_variant.h"),
+        Path.Combine("arch", "chip", "stm32h7_clock.h"),
         "  uint32_t pll1_n;\n",
         "pll1_n");
     VerifyNegativeDeletedField(
@@ -572,6 +572,11 @@ static void CompileRealBoardBlockConsumerWithArmGcc(string armGcc, string repoRo
 static string StageRealHeaders(string repoRoot, string dstDir)
 {
     Directory.CreateDirectory(dstDir);
+    Directory.CreateDirectory(Path.Combine(dstDir, "nuttx"));
+    File.WriteAllText(
+        Path.Combine(dstDir, "nuttx", "config.h"),
+        "#ifndef __INCLUDE_NUTTX_CONFIG_H\n#define __INCLUDE_NUTTX_CONFIG_H\n#endif\n",
+        new UTF8Encoding(false));
     CopyDirectory(
         Path.Combine(repoRoot, "nuttx", "include", "nuttx", "typed"),
         Path.Combine(dstDir, "nuttx", "typed"));

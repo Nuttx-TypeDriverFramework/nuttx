@@ -59,6 +59,10 @@ int register_blockdriver(FAR const char *path,
 #endif
 
 int unregister_blockdriver(FAR const char *path);
+int nx_mount(FAR const char *source, FAR const char *target,
+             FAR const char *filesystemtype, unsigned long mountflags,
+             FAR const void *data);
+int nx_umount2(FAR const char *target, unsigned int flags);
 
 /* Host test inspection helpers for the in-memory block driver table */
 FAR struct inode *host_fs_find_blockdriver(FAR const char *path);

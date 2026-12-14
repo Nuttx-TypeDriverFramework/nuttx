@@ -22,7 +22,9 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         string Catalog,
         ProjectIdentity? Project = null,
         string? CatalogDefinition = null,
-        string? DefinitionId = null);
+        string? DefinitionId = null,
+        string? CatalogCachePath = null,
+        string? CatalogSha256 = null);
 
     internal sealed record Inputs(
         string NuttxRoot,
@@ -83,7 +85,9 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
     private readonly Inputs selection;
     private string catalog;
     private string? catalogDefinition;
-    private readonly string? definitionId;
+    private string? definitionId;
+    private string? catalogCachePath;
+    private string? catalogSha256;
 
     private static (string BoardManifest, string SocManifest, string[] ExtraManifests)? ResolveBoardManifests(Inputs selected)
     {
@@ -108,17 +112,6 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         return (board.Manifest, soc.Manifest, extraManifests);
     }
 
-    private static SelectedProject? BuildSelectedProject(Inputs selected)
-    {
-        if (selected.Project == null)
-            return null;
-        var packages = selected.Project.AllPackages()
-            .Select(p => new PackageVersion(p.Id, p.Version))
-            .OrderBy(p => p.Id, StringComparer.Ordinal)
-            .ToArray();
-        return new SelectedProject(selected.Project.Board.Id, selected.Project.Board.Profile, packages);
-    }
-
     private static string DeriveBuiltinBoardConfig(Board board)
     {
         int dot = board.Id.IndexOf('.');
@@ -130,7 +123,7 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
     {
         if (ResolveBoardManifests(selection) is not var (selBoard, selSoc, extraManifests))
             return null;
-        return BoardTreeLoader.Load(selBoard, selSoc, BuildSelectedProject(selection), extraManifests);
+        return BoardTreeLoader.Load(selBoard, selSoc, SelectedProject.From(selection.Project), extraManifests);
     }
 
     internal IReadOnlyList<(string LogicalPrefix, string DirectoryPath)> GetModuleSidecarRoots() =>
@@ -183,9 +176,8 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
     public string? HardwareMetadataFile => HardwareCmakeFile;
     public string GeneratedOutputDirectory => PlatformArtifacts.OutputDirectory(WorkspaceDirectory);
 
-    public static FileStream LockPublication(string directory) => new(
-        Path.Combine(directory, ".csconfig-publish.lock"),
-        FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+    public static IDisposable LockPublication(string directory) =>
+        ArtifactStaging.AcquireLock(Path.Combine(directory, ".csconfig-publish.lock"));
 
     IDisposable IWorkspaceSession.LockPublication() => LockPublication(WorkspaceDirectory);
 
@@ -197,7 +189,9 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         string catalog,
         ProjectIdentity? project = null,
         string? catalogDefinition = null,
-        string? definitionId = null)
+        string? definitionId = null,
+        string? catalogCachePath = null,
+        string? catalogSha256 = null)
     {
         WorkspaceDirectory = Path.GetFullPath(directory);
         SourceRoot = sourceRoot;
@@ -207,6 +201,8 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         this.catalog = catalog;
         this.catalogDefinition = catalogDefinition;
         this.definitionId = definitionId;
+        this.catalogCachePath = catalogCachePath;
+        this.catalogSha256 = catalogSha256;
         CSConfigCache.ActiveWorkspaceCacheDir = Path.Combine(WorkspaceDirectory, ".cache");
     }
 
@@ -246,7 +242,9 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
             catalogRel,
             data.Project,
             data.CatalogDefinition,
-            data.DefinitionId);
+            data.DefinitionId,
+            data.CatalogCachePath,
+            data.CatalogSha256);
     }
 
     internal static ConfigWorkspace ConfigureSelected(string directory, string inputFile, bool resetOnBoardChange = false)
@@ -273,12 +271,13 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
     {
         string fullDir = Path.GetFullPath(directory);
         Directory.CreateDirectory(fullDir);
+        using var publication = LockPublication(fullDir);
         CSConfigCache.ActiveWorkspaceCacheDir = Path.Combine(fullDir, ".cache");
 
         HardwareProfile? hardware = null;
         if (ResolveBoardManifests(selected) is var (selBoard, selSoc, extraManifests))
         {
-            hardware = BoardTreeLoader.Load(selBoard, selSoc, BuildSelectedProject(selected), extraManifests);
+            hardware = BoardTreeLoader.Load(selBoard, selSoc, SelectedProject.From(selected.Project), extraManifests);
         }
 
         // Derive BoardConfig strictly from BoardDefinition.Name (hardware.BoardId) after loading board.cs,
@@ -291,12 +290,11 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         var previous = File.Exists(path)
             ? JsonSerializer.Deserialize(File.ReadAllBytes(path), FormattedJson.Descriptor)
             : null;
+        bool shouldReset = false;
         if (previous != null)
         {
             var prior = previous.Selection;
-            bool sameProject = prior != null &&
-                ((prior.Project == null && selected.Project == null) ||
-                 (prior.Project != null && prior.Project.Matches(selected.Project)));
+            bool sameProject = prior != null && ProjectMatches(prior.Project, selected.Project);
             bool incompatible = prior == null ||
                 prior.Board == null ||
                 previous.BoardConfig != profile ||
@@ -309,22 +307,7 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
             {
                 if (!resetOnBoardChange)
                     throw new InvalidOperationException($"This build directory belongs to {previous.BoardConfig} at {previous.SourceRoot}. Use a new build directory for a different kernel, apps tree or board.");
-
-                File.Delete(path);
-                string prevUser = Path.Combine(fullDir, "product.csconfig");
-                string prevSnapshot = Path.Combine(fullDir, ConvertedConfig.DiagnosticSnapshotFileName);
-                string prevHeader = Path.Combine(fullDir, "include", "nuttx", "config.h");
-                string prevDotConfig = Path.Combine(fullDir, ".config");
-                string prevHwCmake = Path.Combine(fullDir, "hardware.cmake");
-                if (File.Exists(prevUser)) File.Delete(prevUser);
-                if (File.Exists(prevSnapshot)) File.Delete(prevSnapshot);
-                if (File.Exists(prevHeader)) File.Delete(prevHeader);
-                if (File.Exists(prevDotConfig)) File.Delete(prevDotConfig);
-                if (File.Exists(prevHwCmake)) File.Delete(prevHwCmake);
-                PlatformArtifacts.Invalidate(fullDir);
-                if (previous.Catalog != null && File.Exists(Path.Combine(fullDir, previous.Catalog)))
-                    File.Delete(Path.Combine(fullDir, previous.Catalog));
-                previous = null;
+                shouldReset = true;
             }
         }
 
@@ -332,35 +315,38 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         string externalSymbolsFile = ResolveExternalSymbolsFile(selected);
 
         var builtCatalog = NuttXSidecarProvider.BuildSelectedCatalog(roots, externalSymbolsFile, selected.Board.Baseline);
-        string catalogDir = Path.Combine(fullDir, "catalog");
-        Directory.CreateDirectory(catalogDir);
-        File.WriteAllLines(Path.Combine(catalogDir, "software-inputs.txt"), builtCatalog.SoftwareInputPaths, new UTF8Encoding(false));
-        File.WriteAllText(Path.Combine(catalogDir, "definition-id.txt"), builtCatalog.RulesId, new UTF8Encoding(false));
-        File.WriteAllText(Path.Combine(catalogDir, "cached-sidecar-dll.txt"), builtCatalog.CachedDllPath, new UTF8Encoding(false));
-
         string dll = Path.Combine("catalog", builtCatalog.RulesId[..16] + ".dll");
         string destination = Path.Combine(fullDir, dll);
         string rulesId = builtCatalog.RulesId;
+        string cachePath = Path.GetFullPath(builtCatalog.CachedDllPath);
+        string catalogSha = SidecarCompiler.ComputeFileSha256Hex(cachePath);
 
         var identity = selected.Project;
         identity?.Validate();
         string defId = DefinitionId(rulesId, hardware);
-        if (!File.Exists(destination))
-            File.Copy(builtCatalog.CachedDllPath, destination, overwrite: true);
 
-        var workspace = new ConfigWorkspace(fullDir, sourceRoot, profile, selected, dll, identity, rulesId, defId);
+        var workspace = new ConfigWorkspace(fullDir, sourceRoot, profile, selected, dll, identity, rulesId, defId, cachePath, catalogSha);
         workspace.LoadModel(out var warnings, null, false, hardware, builtCatalog.Modules);
         foreach (string warning in warnings)
             Console.Error.WriteLine("Warning: " + warning);
 
-        var descriptor = new Descriptor(CurrentFormatVersion, sourceRoot, profile, selected, dll, identity, rulesId, defId);
+        if (shouldReset)
+        {
+            WorkspacePublication.InvalidateHeaderOutputs(workspace);
+            NuttXFirmwareGenerator.Instance.Invalidate(workspace);
+            WorkspacePublication.TryDeleteFile(workspace.UserFile);
+            WorkspacePublication.TryDeleteFile(path);
+        }
+
+        PublishCatalogFiles(fullDir, builtCatalog, destination, catalogSha);
+
+        var descriptor = new Descriptor(CurrentFormatVersion, sourceRoot, profile, selected, dll, identity, rulesId, defId, cachePath, catalogSha);
         ArtifactStaging.WriteIfChanged(path, JsonSerializer.Serialize(descriptor, FormattedJson.Descriptor) + "\n");
 
         if (previous?.Catalog != null && !string.Equals(previous.Catalog, dll, StringComparison.Ordinal))
         {
             string oldCatPath = Path.Combine(fullDir, previous.Catalog);
-            if (File.Exists(oldCatPath))
-                File.Delete(oldCatPath);
+            WorkspacePublication.TryDeleteFile(oldCatPath);
         }
         return workspace;
     }
@@ -380,40 +366,56 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
     private static string ResolveExternalSymbolsFile(Inputs selected)
     {
         string externalSymbolsFile = Path.Combine(selected.NuttxRoot, "tools", "CSConfig", "Convert", "ExternalSymbols.txt");
-        if (!File.Exists(externalSymbolsFile))
-            externalSymbolsFile = Path.Combine(NuttXSidecarProvider.DefaultRepoRoot, "nuttx", "tools", "CSConfig", "Convert", "ExternalSymbols.txt");
+        if (!File.Exists(externalSymbolsFile) && NuttXSidecarProvider.TryResolveDefaultRepoRoot() is { } fallbackRepo)
+        {
+            string fallback = Path.Combine(fallbackRepo, "nuttx", "tools", "CSConfig", "Convert", "ExternalSymbols.txt");
+            if (File.Exists(fallback))
+                return fallback;
+        }
         return externalSymbolsFile;
     }
 
-    private ConfigModule[] RefreshSourceCatalogIfNeeded()
+    private static bool FileMatchesSha256(string path, string expectedSha256)
     {
-        var builtCatalog = NuttXSidecarProvider.BuildSelectedCatalog(
-            BuildSidecarRoots(selection),
-            ResolveExternalSymbolsFile(selection),
-            selection.Board.Baseline);
-
-        string newCatalogRel = Path.Combine("catalog", builtCatalog.RulesId[..16] + ".dll");
-        string destination = Path.Combine(WorkspaceDirectory, newCatalogRel);
-        if (string.Equals(builtCatalog.RulesId, catalogDefinition, StringComparison.Ordinal) &&
-            string.Equals(newCatalogRel, catalog, StringComparison.Ordinal) &&
-            File.Exists(destination))
+        if (!File.Exists(path))
+            return false;
+        try
         {
-            return builtCatalog.Modules;
+            return string.Equals(
+                SidecarCompiler.ComputeFileSha256Hex(path),
+                expectedSha256,
+                StringComparison.Ordinal);
         }
+        catch (IOException)
+        {
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
 
-        string catalogDir = Path.Combine(WorkspaceDirectory, "catalog");
+    private static void PublishCatalogFiles(
+        string workspaceDirectory,
+        CatalogBuildResult builtCatalog,
+        string destination,
+        string expectedCatalogSha256)
+    {
+        string catalogDir = Path.Combine(workspaceDirectory, "catalog");
         Directory.CreateDirectory(catalogDir);
-        if (!File.Exists(destination))
+        bool needsCopy = !FileMatchesSha256(destination, expectedCatalogSha256);
+        if (needsCopy)
         {
             string tmpDll = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.Copy(builtCatalog.CachedDllPath, tmpDll, overwrite: true);
             try
             {
+                File.Copy(builtCatalog.CachedDllPath, tmpDll, overwrite: true);
                 File.Move(tmpDll, destination, overwrite: true);
             }
-            catch when (File.Exists(destination))
+            finally
             {
-                try { File.Delete(tmpDll); } catch { }
+                WorkspacePublication.TryDeleteFile(tmpDll);
             }
         }
 
@@ -423,13 +425,67 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         ArtifactStaging.WriteIfChanged(
             Path.Combine(catalogDir, "definition-id.txt"),
             builtCatalog.RulesId);
-        ArtifactStaging.WriteIfChanged(
-            Path.Combine(catalogDir, "cached-sidecar-dll.txt"),
-            builtCatalog.CachedDllPath);
+        WorkspacePublication.TryDeleteFile(Path.Combine(catalogDir, "cached-sidecar-dll.txt"));
+    }
+
+    private ConfigModule[] RefreshSourceCatalogIfNeeded(HardwareProfile? hardware)
+    {
+        using var publication = LockPublication(WorkspaceDirectory);
+
+        string descriptorPath = Path.Combine(WorkspaceDirectory, DescriptorName);
+        if (File.Exists(Path.Combine(WorkspaceDirectory, "csconfig-configuring")) || !File.Exists(descriptorPath))
+            throw new InvalidOperationException("The build directory was reconfigured. Reopen it before loading.");
+
+        Descriptor? onDisk;
+        try
+        {
+            onDisk = JsonSerializer.Deserialize(File.ReadAllBytes(descriptorPath), FormattedJson.Descriptor);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            throw new InvalidOperationException("The build directory was reconfigured. Reopen it before loading.", ex);
+        }
+        if (onDisk is not { FormatVersion: CurrentFormatVersion, Selection: { } diskSelection } ||
+            !string.Equals(onDisk.BoardConfig, BoardConfig, StringComparison.Ordinal) ||
+            !ProjectMatches(onDisk.Project, Project) ||
+            !SelectionMatches(diskSelection, selection))
+        {
+            throw new InvalidOperationException("The build directory was reconfigured. Reopen it before loading.");
+        }
+        catalog = onDisk.Catalog;
+        catalogDefinition = onDisk.CatalogDefinition;
+        definitionId = onDisk.DefinitionId;
+        catalogCachePath = onDisk.CatalogCachePath;
+        catalogSha256 = onDisk.CatalogSha256;
+
+        var builtCatalog = NuttXSidecarProvider.BuildSelectedCatalog(
+            BuildSidecarRoots(selection),
+            ResolveExternalSymbolsFile(selection),
+            selection.Board.Baseline);
+
+        string newCatalogRel = Path.Combine("catalog", builtCatalog.RulesId[..16] + ".dll");
+        string destination = Path.Combine(WorkspaceDirectory, newCatalogRel);
+        string newDefinitionId = DefinitionId(builtCatalog.RulesId, hardware);
+        string newCachePath = Path.GetFullPath(builtCatalog.CachedDllPath);
+        string newCatalogSha256 = SidecarCompiler.ComputeFileSha256Hex(newCachePath);
+        if (string.Equals(builtCatalog.RulesId, catalogDefinition, StringComparison.Ordinal) &&
+            string.Equals(newCatalogRel, catalog, StringComparison.Ordinal) &&
+            string.Equals(newDefinitionId, definitionId, StringComparison.Ordinal) &&
+            string.Equals(newCachePath, catalogCachePath, StringComparison.Ordinal) &&
+            string.Equals(newCatalogSha256, catalogSha256, StringComparison.Ordinal) &&
+            FileMatchesSha256(destination, newCatalogSha256))
+        {
+            return builtCatalog.Modules;
+        }
+
+        PublishCatalogFiles(WorkspaceDirectory, builtCatalog, destination, newCatalogSha256);
 
         string previousCatalog = catalog;
         catalog = newCatalogRel;
         catalogDefinition = builtCatalog.RulesId;
+        definitionId = newDefinitionId;
+        catalogCachePath = newCachePath;
+        catalogSha256 = newCatalogSha256;
 
         var descriptor = new Descriptor(
             CurrentFormatVersion,
@@ -439,24 +495,31 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
             catalog,
             Project,
             catalogDefinition,
-            definitionId);
+            definitionId,
+            catalogCachePath,
+            catalogSha256);
         ArtifactStaging.WriteIfChanged(
-            Path.Combine(WorkspaceDirectory, DescriptorName),
+            descriptorPath,
             JsonSerializer.Serialize(descriptor, FormattedJson.Descriptor) + "\n");
 
         if (!string.Equals(previousCatalog, catalog, StringComparison.Ordinal))
         {
             string oldCatPath = Path.Combine(WorkspaceDirectory, previousCatalog);
-            try
-            {
-                if (File.Exists(oldCatPath))
-                    File.Delete(oldCatPath);
-            }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            WorkspacePublication.TryDeleteFile(oldCatPath);
         }
 
         return builtCatalog.Modules;
+    }
+
+    private ConfigModule[] LoadWorkspaceModules(HardwareProfile? hardware)
+    {
+        if (Project == null)
+            return RefreshSourceCatalogIfNeeded(hardware);
+
+        string workspaceCatalogDll = Path.Combine(WorkspaceDirectory, catalog);
+        if (!File.Exists(workspaceCatalogDll))
+            throw new FileNotFoundException("The compiled configuration catalog is missing. Reconfigure this project.");
+        return NuttXSidecarProvider.LoadModulesFromDllPath(workspaceCatalogDll, catalogCachePath, catalogSha256);
     }
 
     // Advance the projection version when the mapping from hardware to software changes.
@@ -469,45 +532,120 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         Path.GetFullPath(b),
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
+    private static bool SameOptionalPath(string? a, string? b) =>
+        (string.IsNullOrWhiteSpace(a) && string.IsNullOrWhiteSpace(b)) ||
+        (!string.IsNullOrWhiteSpace(a) && !string.IsNullOrWhiteSpace(b) && SamePath(a, b));
+
+    private static bool ProjectMatches(ProjectIdentity? a, ProjectIdentity? b) =>
+        (a == null && b == null) || (a != null && a.Matches(b));
+
+    private static bool SelectionMatches(Inputs a, Inputs b)
+    {
+        if (!SamePath(a.NuttxRoot, b.NuttxRoot) ||
+            !SamePath(a.AppsRoot, b.AppsRoot) ||
+            !ProjectMatches(a.Project, b.Project) ||
+            !string.Equals(a.Board.Id, b.Board.Id, StringComparison.Ordinal) ||
+            !string.Equals(a.Board.Profile, b.Board.Profile, StringComparison.Ordinal) ||
+            !SamePath(a.Board.Baseline, b.Board.Baseline) ||
+            !string.Equals(a.Board.Module, b.Board.Module, StringComparison.Ordinal) ||
+            !SameOptionalPath(a.Board.DeviceTreeAuthor, b.Board.DeviceTreeAuthor) ||
+            !SameOptionalPath(a.Board.ConfigsDir, b.Board.ConfigsDir) ||
+            !SameOptionalPath(a.Board.LinkerScript, b.Board.LinkerScript) ||
+            !SameOptionalPath(a.Board.ToolchainFile, b.Board.ToolchainFile) ||
+            a.Modules.Length != b.Modules.Length)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < a.Modules.Length; i++)
+        {
+            var ma = a.Modules[i];
+            var mb = b.Modules[i];
+            if (!string.Equals(ma.Id, mb.Id, StringComparison.Ordinal) ||
+                !string.Equals(ma.Kind, mb.Kind, StringComparison.Ordinal) ||
+                !string.Equals(ma.Version, mb.Version, StringComparison.Ordinal) ||
+                !SamePath(ma.Root, mb.Root) ||
+                !SamePath(ma.Manifest, mb.Manifest) ||
+                !string.Equals(ma.CmakeTarget, mb.CmakeTarget, StringComparison.Ordinal) ||
+                !Equals(ma.Package, mb.Package) ||
+                !SameOptionalPath(ma.NativeDir, mb.NativeDir) ||
+                !SameOptionalPath(ma.IncludeDir, mb.IncludeDir) ||
+                !SameOptionalPath(ma.HostDir, mb.HostDir) ||
+                !SameOptionalPath(ma.DeviceTreeRoot, mb.DeviceTreeRoot) ||
+                !SameOptionalPath(ma.DeviceTreeAuthor, mb.DeviceTreeAuthor) ||
+                !SameOptionalPath(ma.ConfigsDir, mb.ConfigsDir) ||
+                !SameOptionalPath(ma.LinkerScript, mb.LinkerScript) ||
+                !SameOptionalPath(ma.ToolchainFile, mb.ToolchainFile) ||
+                !SameOptionalPath(ma.Csconfig, mb.Csconfig))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     public void RequireRegisteredProject()
     {
         if (Project == null)
             throw new InvalidOperationException("This workspace has no registered kernel/apps identity. Configure a registered project with the current tools to create an editable .csconfig file.");
     }
 
+    public void VerifyFreshLocked(ConvertedConfig? model = null) =>
+        VerifyWorkspaceFreshLocked(model);
+
+    private void VerifyWorkspaceFreshLocked(ConvertedConfig? model = null)
+    {
+        var current = Open(WorkspaceDirectory);
+        if (!string.Equals(current.BoardConfig, BoardConfig, StringComparison.Ordinal) ||
+            !string.Equals(current.catalog, catalog, StringComparison.Ordinal) ||
+            !string.Equals(current.catalogDefinition, catalogDefinition, StringComparison.Ordinal) ||
+            !string.Equals(current.definitionId, definitionId, StringComparison.Ordinal) ||
+            !string.Equals(current.catalogSha256, catalogSha256, StringComparison.Ordinal) ||
+            !ProjectMatches(current.Project, Project) ||
+            !SelectionMatches(current.selection, selection))
+        {
+            throw new InvalidOperationException("The build directory was reconfigured. Reopen it before saving.");
+        }
+        if (model != null && current.Project != null)
+            current.Project.RequireMatch(model.ProjectIdentity);
+    }
+
     public void SaveUserConfig(ConvertedConfig model, string? path = null)
     {
+        ArgumentNullException.ThrowIfNull(model);
         if (Project != null)
             Project.RequireMatch(model.ProjectIdentity);
-        var current = Open(WorkspaceDirectory);
-        if (current.BoardConfig != BoardConfig || current.catalog != catalog)
-            throw new InvalidOperationException("The build directory was reconfigured. Reopen it before saving.");
-        model.SaveUserConfig(path ?? UserFile);
-        if (SnapshotFile != null)
-            model.SaveDiagnosticSnapshot(SnapshotFile);
+        using var publication = LockPublication(WorkspaceDirectory);
+        VerifyWorkspaceFreshLocked(model);
+        string target = string.IsNullOrWhiteSpace(path) ? UserFile : path;
+        bool savingWorkspaceUserFile = SamePath(target, UserFile);
+        model.SaveUserConfig(target);
+        if (savingWorkspaceUserFile && SnapshotFile != null)
+        {
+            try
+            {
+                model.SaveDiagnosticSnapshot(SnapshotFile);
+            }
+            catch
+            {
+                WorkspacePublication.TryDeleteFile(SnapshotFile);
+                throw;
+            }
+        }
     }
 
     public void SaveBaseline(ConvertedConfig model, string? path = null)
     {
         ArgumentNullException.ThrowIfNull(model);
+        if (Project != null)
+            Project.RequireMatch(model.ProjectIdentity);
         string targetPath = Path.GetFullPath(path ?? selection.Board.Baseline);
 
-        ConfigModule[] modules;
-        if (Project == null)
-        {
-            modules = RefreshSourceCatalogIfNeeded();
-        }
-        else
-        {
-            string workspaceCatalogDll = Path.Combine(WorkspaceDirectory, catalog);
-            string pointerFile = Path.Combine(WorkspaceDirectory, "catalog", "cached-sidecar-dll.txt");
-            string? cachedDll = File.Exists(pointerFile) ? File.ReadAllText(pointerFile, Encoding.UTF8).Trim() : null;
-            if (!File.Exists(workspaceCatalogDll))
-                throw new FileNotFoundException("The compiled configuration catalog is missing. Reconfigure this project.");
-            modules = NuttXSidecarProvider.LoadModulesFromDllPath(workspaceCatalogDll, cachedDll);
-        }
-
+        using var publication = LockPublication(WorkspaceDirectory);
+        VerifyWorkspaceFreshLocked(model);
         var profile = LoadBoardProfileInProcess();
+        var modules = LoadWorkspaceModules(profile);
         var sidecarRoots = GetModuleSidecarRoots();
         model.SaveBaseline(
             targetPath,
@@ -532,25 +670,8 @@ public sealed partial class ConfigWorkspace : IWorkspaceSession
         HardwareProfile? configuredHardware,
         ConfigModule[]? preloadedModules)
     {
-        ConfigModule[]? modules = preloadedModules;
-        if (modules == null)
-        {
-            if (Project == null)
-            {
-                modules = RefreshSourceCatalogIfNeeded();
-            }
-            else
-            {
-                string workspaceCatalogDll = Path.Combine(WorkspaceDirectory, catalog);
-                string pointerFile = Path.Combine(WorkspaceDirectory, "catalog", "cached-sidecar-dll.txt");
-                string? cachedDll = File.Exists(pointerFile) ? File.ReadAllText(pointerFile, Encoding.UTF8).Trim() : null;
-                if (!File.Exists(workspaceCatalogDll))
-                    throw new FileNotFoundException("The compiled configuration catalog is missing. Reconfigure this project.");
-                modules = NuttXSidecarProvider.LoadModulesFromDllPath(workspaceCatalogDll, cachedDll);
-            }
-        }
-
         var profile = configuredHardware ?? LoadBoardProfileInProcess();
+        ConfigModule[] modules = preloadedModules ?? LoadWorkspaceModules(profile);
         if (profile != null && Project != null)
         {
             var selected = profile.Project;
@@ -597,33 +718,11 @@ public sealed class NuttXWorkspaceService : IWorkspaceService
             ? NuttXConfigExporter.Instance.ReadBaseline(baselinePath, normalizeHostBaseline: false)
             : null;
 
-        return ConvertedConfig.Load(new SidecarLoadOptions
-        {
-            EntrySource = "nuttx/CSConfig.cs",
-            Roots = NuttXSidecarProvider.CreateRepoRoots(resolvedRoot),
-            ExternalSymbolsPath = NuttXSidecarProvider.GetExternalSymbolsPath(resolvedRoot),
-            BaselineSettings = loadedBaseline?.Values,
-            BaselineRawSettings = loadedBaseline?.RawSettings,
-            BaselineJsonValues = loadedBaseline?.JsonValues,
-            BaselineChoices = loadedBaseline?.Choices,
-            BaselineValuesAreDecoded = loadedBaseline?.ValuesAreDecoded ?? false,
-            EnforceHardwareLocksOnBaseline = false,
-            SymbolFormat = NuttXSymbolFormat.Instance,
-            OriginResolver = NuttXSourceOriginMapper.Instance,
-            SourceRootForOriginMapping = !string.IsNullOrWhiteSpace(sourceRoot) ? Path.GetFullPath(sourceRoot) : null,
-            MountPrefixes = new Dictionary<ConfigMount, string>
-            {
-                [ConfigMount.Applications] = "apps/"
-            },
-            MountFallbackSources = new Dictionary<ConfigMount, string>
-            {
-                [ConfigMount.ExternalKernel] = "nuttx/dummy/CSConfig.cs",
-                [ConfigMount.ExternalApplications] = "nuttx/dummy/CSConfig.cs"
-            },
-            AdditionalRootPrefixes = ["modules/"],
-            DirectoryMenuTitles = NuttXSourceOriginMapper.Instance.GetDirectoryMenuTitles(),
-            DirectoryMenuSource = NuttXSourceOriginMapper.Instance.DirectoryMenuSource
-        });
+        return ConvertedConfig.Load(BoardProfiles.CreateLoadOptions(
+            repoRoot: resolvedRoot,
+            precompiledModules: null,
+            loadedBaseline: loadedBaseline,
+            sourceRootForOriginMapping: !string.IsNullOrWhiteSpace(sourceRoot) ? Path.GetFullPath(sourceRoot) : null));
     }
 
     public IDisposable LockPublication(string workspaceDirectory) =>

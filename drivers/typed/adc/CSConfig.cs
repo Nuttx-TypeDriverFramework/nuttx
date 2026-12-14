@@ -12,7 +12,10 @@ internal sealed class AdcMenu : Menu
         OsAdc = this.Config<bool>("OS_ADC")
             .Default(false);
 
-        OsAdcStream = this.Config<bool>("OS_ADC_STREAM")
-            .Default(false);
+        if (Symbols.OsDma.Value)
+        {
+            OsAdcStream = this.Config<bool>("OS_ADC_STREAM")
+                .Default(false);
+        }
     }
 }

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using CSConfig.Hardware;
 
 namespace CSConfig.Codegen;
 
@@ -7,6 +8,35 @@ public static class ArtifactStaging
 {
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly TimeSpan LockTimeout = TimeSpan.FromMinutes(2);
+
+    [ThreadStatic]
+    private static Dictionary<string, ReentrantLockEntry>? t_heldLocks;
+
+    private sealed class ReentrantLockEntry(FileStream stream)
+    {
+        public FileStream Stream { get; } = stream;
+        public int Depth = 1;
+    }
+
+    private sealed class ReentrantLockHandle(string canonicalKey, ReentrantLockEntry entry) : IDisposable
+    {
+        private int disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) != 0)
+                return;
+
+            int remaining = Interlocked.Decrement(ref entry.Depth);
+            if (remaining <= 0)
+            {
+                var map = t_heldLocks;
+                if (map != null && map.TryGetValue(canonicalKey, out var current) && ReferenceEquals(current, entry))
+                    map.Remove(canonicalKey);
+                entry.Stream.Dispose();
+            }
+        }
+    }
 
     public static bool WriteIfChanged(string filePath, ReadOnlySpan<byte> bytes)
     {
@@ -28,8 +58,7 @@ public static class ArtifactStaging
         }
         finally
         {
-            if (File.Exists(temporary))
-                File.Delete(temporary);
+            TryDeleteFile(temporary);
         }
     }
 
@@ -37,6 +66,24 @@ public static class ArtifactStaging
     {
         ArgumentNullException.ThrowIfNull(utf8Content);
         return WriteIfChanged(filePath, Utf8NoBom.GetBytes(utf8Content));
+    }
+
+    public static string ResolveLockFilePath(string targetDirectory, string? lockFilePath = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetDirectory);
+
+        string published = Path.GetFullPath(targetDirectory)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string dirName = Path.GetFileName(published);
+        if (string.IsNullOrEmpty(dirName))
+            throw new ArgumentException("Target directory must have a directory name.", nameof(targetDirectory));
+
+        string parent = Path.GetDirectoryName(published)
+            ?? throw new ArgumentException("Target directory must have a parent directory.", nameof(targetDirectory));
+
+        return string.IsNullOrWhiteSpace(lockFilePath)
+            ? Path.Combine(parent, $".{dirName}-publish.lock")
+            : Path.GetFullPath(lockFilePath);
     }
 
     public static IReadOnlyList<string> PublishDirectory(
@@ -58,9 +105,7 @@ public static class ArtifactStaging
             ?? throw new ArgumentException("Target directory must have a parent directory.", nameof(targetDirectory));
         Directory.CreateDirectory(parent);
 
-        string resolvedLock = string.IsNullOrWhiteSpace(lockFilePath)
-            ? Path.Combine(parent, $".{dirName}-publish.lock")
-            : Path.GetFullPath(lockFilePath);
+        string resolvedLock = ResolveLockFilePath(published, lockFilePath);
         if (Path.GetDirectoryName(resolvedLock) is { Length: > 0 } lockDir)
             Directory.CreateDirectory(lockDir);
 
@@ -100,13 +145,12 @@ public static class ArtifactStaging
         catch
         {
             if (retireOnFailure)
-                Retire(published);
+                TryRetire(published);
             throw;
         }
         finally
         {
-            if (Directory.Exists(staging))
-                Directory.Delete(staging, recursive: true);
+            TryDeleteDirectory(staging);
         }
     }
 
@@ -118,30 +162,62 @@ public static class ArtifactStaging
             .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         string dirName = Path.GetFileName(published);
         string? parent = Path.GetDirectoryName(published);
-        if (string.IsNullOrEmpty(parent) || string.IsNullOrEmpty(dirName) || !Directory.Exists(parent))
+        if (string.IsNullOrEmpty(parent) || string.IsNullOrEmpty(dirName))
             return;
 
-        string resolvedLock = string.IsNullOrWhiteSpace(lockFilePath)
-            ? Path.Combine(parent, $".{dirName}-publish.lock")
-            : Path.GetFullPath(lockFilePath);
+        string resolvedLock = ResolveLockFilePath(published, lockFilePath);
 
         if (!Directory.Exists(published) && !File.Exists(resolvedLock))
             return;
 
+        if (Path.GetDirectoryName(resolvedLock) is { Length: > 0 } lockDir && !Directory.Exists(lockDir))
+            Directory.CreateDirectory(lockDir);
+
         using var publishLock = Lock(resolvedLock);
-        Retire(published);
+        try
+        {
+            Retire(published);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            CleanupUnlockedEntries(published);
+            if (Directory.Exists(published))
+                throw;
+        }
     }
 
-    private static FileStream Lock(string lockPath)
+    public static IDisposable AcquireLock(string lockPath)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(lockPath);
+        return Lock(lockPath);
+    }
+
+    private static IDisposable Lock(string lockPath)
+    {
+        string canonicalPath = Path.GetFullPath(lockPath);
+        var map = t_heldLocks ??= new Dictionary<string, ReentrantLockEntry>(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        if (map.TryGetValue(canonicalPath, out var existing))
+        {
+            if (Volatile.Read(ref existing.Depth) > 0)
+            {
+                Interlocked.Increment(ref existing.Depth);
+                return new ReentrantLockHandle(canonicalPath, existing);
+            }
+            map.Remove(canonicalPath);
+        }
+
         var sw = Stopwatch.StartNew();
         while (true)
         {
             try
             {
-                return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                var stream = new FileStream(canonicalPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                var entry = new ReentrantLockEntry(stream);
+                map[canonicalPath] = entry;
+                return new ReentrantLockHandle(canonicalPath, entry);
             }
-            catch (IOException ex) when (ex is not (DirectoryNotFoundException or PathTooLongException or DriveNotFoundException) && sw.Elapsed < LockTimeout)
+            catch (IOException ex) when (FileLockPolicy.IsLockContention(ex) && sw.Elapsed < LockTimeout)
             {
                 Thread.Sleep(15);
             }
@@ -154,6 +230,75 @@ public static class ArtifactStaging
             return;
         string retired = published + ".retired-" + Guid.NewGuid().ToString("N");
         Directory.Move(published, retired);
-        Directory.Delete(retired, recursive: true);
+        TryDeleteDirectory(retired);
+    }
+
+    private static void TryRetire(string published)
+    {
+        try
+        {
+            Retire(published);
+            return;
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+
+        // Best-effort cleanup when a file inside published is held exclusively open:
+        // remove unlocked sibling files without ever masking the primary exception.
+        CleanupUnlockedEntries(published);
+    }
+
+    private static void CleanupUnlockedEntries(string directory)
+    {
+        try
+        {
+            if (!Directory.Exists(directory))
+                return;
+            foreach (string subDir in Directory.GetDirectories(directory))
+                CleanupUnlockedEntries(subDir);
+            foreach (string file in Directory.GetFiles(directory))
+                TryDeleteFile(file);
+            TryDeleteDirectory(directory);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+                Directory.Delete(path, recursive: true);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
     }
 }

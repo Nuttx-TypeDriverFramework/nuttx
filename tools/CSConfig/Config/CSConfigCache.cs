@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 
 namespace CSConfig.Runtime;
@@ -8,7 +9,33 @@ public static class CSConfigCache
     public static string? ActiveWorkspaceCacheDir { get; set; }
     public static string Root => ResolveRoot();
 
+    private static readonly string ReadyToRunHostIdentity = ComputeReadyToRunHostIdentity();
     private static readonly Lazy<(string? Crossgen2Exe, string SharedNetCoreDir)> LocalR2R = new(DiscoverLocalCrossgen2);
+
+    internal static IComparer<string?> VersionNameComparer { get; } =
+        Comparer<string?>.Create((left, right) => ParseVersionSortKey(left).CompareTo(ParseVersionSortKey(right)));
+
+    public static string GetReadyToRunHostIdentity() => ReadyToRunHostIdentity;
+
+    private static string ComputeReadyToRunHostIdentity()
+    {
+        string os = OperatingSystem.IsWindows() ? "win"
+            : OperatingSystem.IsLinux() ? "linux"
+            : OperatingSystem.IsMacOS() ? "osx"
+            : "other";
+        string arch = RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
+        string coreLibMvid = typeof(object).Assembly.ManifestModule.ModuleVersionId.ToString("N")[..12];
+        return $"{os}-{arch}-{coreLibMvid}";
+    }
+
+    public static string GetDllPath(string category, string sha256, bool enableReadyToRun)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(category);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sha256);
+        return enableReadyToRun
+            ? Path.Combine(Root, category, "r2r-" + GetReadyToRunHostIdentity(), sha256 + ".dll")
+            : Path.Combine(Root, category, sha256 + ".dll");
+    }
 
     public static string ResolveRoot()
     {
@@ -48,11 +75,11 @@ public static class CSConfigCache
         bool enableReadyToRun = false,
         IEnumerable<string>? extraR2RReferences = null)
     {
-        string dir = Path.Combine(Root, category);
-        string dllPath = Path.Combine(dir, sha256 + ".dll");
+        string dllPath = GetDllPath(category, sha256, enableReadyToRun);
         if (File.Exists(dllPath))
             return dllPath;
 
+        string dir = Path.GetDirectoryName(dllPath)!;
         Directory.CreateDirectory(dir);
         string lockPath = Path.Combine(dir, "." + sha256 + ".lock");
         using var lockStream = AcquireFileLock(lockPath);
@@ -63,8 +90,9 @@ public static class CSConfigCache
         using var ms = new MemoryStream();
         emitPeStream(ms);
 
-        string tmpIlPath = dllPath + "." + Guid.NewGuid().ToString("N") + ".il.dll";
-        string tmpR2RPath = dllPath + "." + Guid.NewGuid().ToString("N") + ".r2r.dll";
+        string tmpToken = Guid.NewGuid().ToString("N");
+        string tmpIlPath = Path.Combine(dir, "." + tmpToken + ".il.dll");
+        string tmpR2RPath = Path.Combine(dir, "." + tmpToken + ".r2r.dll");
         try
         {
             using (var file = new FileStream(tmpIlPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -131,9 +159,11 @@ public static class CSConfigCache
 
             using var proc = Process.Start(psi);
             if (proc == null) return false;
-            _ = proc.StandardOutput.ReadToEndAsync();
-            _ = proc.StandardError.ReadToEndAsync();
+            Task<string> outTask = proc.StandardOutput.ReadToEndAsync();
+            Task<string> errTask = proc.StandardError.ReadToEndAsync();
             proc.WaitForExit();
+            try { Task.WaitAll(outTask, errTask); }
+            catch { }
             return proc.ExitCode == 0 && File.Exists(outPath);
         }
         catch
@@ -162,8 +192,10 @@ public static class CSConfigCache
                 return (null, sharedFxDir);
 
             string exeName = OperatingSystem.IsWindows() ? "crossgen2.exe" : "crossgen2";
-            string nugetRoot = Environment.GetEnvironmentVariable("NUGET_PACKAGES")
-                ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
+            string? envNuget = Environment.GetEnvironmentVariable("NUGET_PACKAGES");
+            string nugetRoot = !string.IsNullOrWhiteSpace(envNuget)
+                ? envNuget.Trim()
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
             string pkgDir = Path.Combine(nugetRoot, "microsoft.netcore.app.crossgen2." + rid);
             if (!Directory.Exists(pkgDir))
                 return (null, sharedFxDir);
@@ -175,7 +207,7 @@ public static class CSConfigCache
             string majorPrefix = fxVersion.Split('.')[0] + ".";
             string? fallback = Directory.GetDirectories(pkgDir)
                 .Where(d => Path.GetFileName(d).StartsWith(majorPrefix, StringComparison.Ordinal))
-                .OrderByDescending(Path.GetFileName, StringComparer.Ordinal)
+                .OrderByDescending(Path.GetFileName, VersionNameComparer)
                 .Select(d => Path.Combine(d, "tools", exeName))
                 .FirstOrDefault(File.Exists);
             return (fallback, sharedFxDir);
@@ -186,11 +218,134 @@ public static class CSConfigCache
         }
     }
 
+    internal readonly record struct VersionSortKey(
+        bool HasNumericVersion,
+        int Major,
+        int Minor,
+        int Build,
+        int Revision,
+        bool IsStable,
+        string PreRelease,
+        string RawName) : IComparable<VersionSortKey>
+    {
+        public int CompareTo(VersionSortKey other)
+        {
+            int cmp = HasNumericVersion.CompareTo(other.HasNumericVersion);
+            if (cmp != 0)
+                return cmp;
+
+            if (HasNumericVersion)
+            {
+                cmp = Major.CompareTo(other.Major);
+                if (cmp != 0) return cmp;
+                cmp = Minor.CompareTo(other.Minor);
+                if (cmp != 0) return cmp;
+                cmp = Build.CompareTo(other.Build);
+                if (cmp != 0) return cmp;
+                cmp = Revision.CompareTo(other.Revision);
+                if (cmp != 0) return cmp;
+                cmp = IsStable.CompareTo(other.IsStable);
+                if (cmp != 0) return cmp;
+                cmp = ComparePreRelease(PreRelease, other.PreRelease);
+                if (cmp != 0) return cmp;
+            }
+
+            return StringComparer.Ordinal.Compare(RawName, other.RawName);
+        }
+    }
+
+    internal static VersionSortKey ParseVersionSortKey(string? name)
+    {
+        string raw = name ?? "";
+        int plusIdx = raw.IndexOf('+');
+        string core = plusIdx >= 0 ? raw[..plusIdx] : raw;
+        int dashIdx = core.IndexOf('-');
+        string numericPart = dashIdx >= 0 ? core[..dashIdx] : core;
+        bool isStable = dashIdx < 0;
+        string preRelease = dashIdx >= 0 ? core[(dashIdx + 1)..] : "";
+
+        if (Version.TryParse(numericPart, out Version? parsed))
+        {
+            return new VersionSortKey(
+                HasNumericVersion: true,
+                Major: parsed.Major,
+                Minor: parsed.Minor,
+                Build: Math.Max(parsed.Build, 0),
+                Revision: Math.Max(parsed.Revision, 0),
+                IsStable: isStable,
+                PreRelease: preRelease,
+                RawName: raw);
+        }
+
+        return new VersionSortKey(
+            HasNumericVersion: false,
+            Major: 0,
+            Minor: 0,
+            Build: 0,
+            Revision: 0,
+            IsStable: false,
+            PreRelease: "",
+            RawName: raw);
+    }
+
+    private static int ComparePreRelease(string left, string right)
+    {
+        if (string.Equals(left, right, StringComparison.Ordinal))
+            return 0;
+
+        string[] a = left.Split('.');
+        string[] b = right.Split('.');
+        int min = Math.Min(a.Length, b.Length);
+        for (int i = 0; i < min; i++)
+        {
+            bool aNum = long.TryParse(a[i], NumberStyles.None, CultureInfo.InvariantCulture, out long av);
+            bool bNum = long.TryParse(b[i], NumberStyles.None, CultureInfo.InvariantCulture, out long bv);
+            int cmp = (aNum, bNum) switch
+            {
+                (true, true) => av.CompareTo(bv),
+                (true, false) => -1,
+                (false, true) => 1,
+                (false, false) => StringComparer.Ordinal.Compare(a[i], b[i])
+            };
+            if (cmp != 0)
+                return cmp;
+        }
+
+        return a.Length.CompareTo(b.Length);
+    }
+
     private static void TryDelete(string path)
     {
         try { if (File.Exists(path)) File.Delete(path); }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
+    }
+
+    public static bool IsLockContention(IOException ex)
+    {
+        ArgumentNullException.ThrowIfNull(ex);
+        const int HResultSharingViolation = unchecked((int)0x80070020);
+        const int HResultLockViolation = unchecked((int)0x80070021);
+
+        if (ex is DirectoryNotFoundException
+            or FileNotFoundException
+            or PathTooLongException
+            or DriveNotFoundException
+            or EndOfStreamException)
+        {
+            return false;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            return ex.HResult == HResultSharingViolation
+                || ex.HResult == HResultLockViolation; // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33)
+        }
+
+        int eagain = OperatingSystem.IsMacOS() ? 35 : 11; // EAGAIN / EWOULDBLOCK
+        return ex.HResult == eagain
+            || ex.HResult == HResultSharingViolation
+            || ex.HResult == HResultLockViolation;
     }
 
     private static FileStream AcquireFileLock(string lockPath)
@@ -202,7 +357,7 @@ public static class CSConfigCache
             {
                 return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             }
-            catch (IOException) when (sw.Elapsed < TimeSpan.FromMinutes(2))
+            catch (IOException ex) when (IsLockContention(ex) && sw.Elapsed < TimeSpan.FromMinutes(2))
             {
                 Thread.Sleep(15);
             }

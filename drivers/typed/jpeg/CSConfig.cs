@@ -8,7 +8,10 @@ internal sealed class JpegMenu : Menu
 
     internal JpegMenu()
     {
-        OsJpeg = this.Config<bool>("OS_JPEG")
-            .Default(false);
+        if (Symbols.OsDma.Value)
+        {
+            OsJpeg = this.Config<bool>("OS_JPEG")
+                .Default(false);
+        }
     }
 }

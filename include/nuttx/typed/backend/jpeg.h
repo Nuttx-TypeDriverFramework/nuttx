@@ -115,6 +115,10 @@ typedef struct os_jpeg_backend_ops
   /* Mode-specific synchronous-with-deadline job executors (thread context,
    * serialized by family hw_owner FIFO queue; no spinlock held).
    * Backends poll os_jpeg_backend_is_cancelled(backend) for abort requests.
+   * On OS_OK, encode_mcu()/encode_rgb() MUST produce a JPEG bitstream ending
+   * cleanly with the 0xFF 0xD9 EOI marker and no trailing padding bytes (the
+   * core defensively strips trailing 0x00/0xFF alignment pad bytes back to
+   * 0xFF 0xD9 and rejects output lacking EOI with OS_IO_ERROR).
    */
   os_result (*decode_mcu)(os_jpeg_backend *backend,
                           const os_jpeg_decode_mcu_req *req,
@@ -133,9 +137,10 @@ typedef struct os_jpeg_backend_ops
                           size_t *out_len,
                           os_deadline deadline);
 
-  /* Optional ISR-safe wakeup hook invoked from os_jpeg_abort() under family
-   * priv->lock: MUST NOT store sticky cancel state; only wakes any blocked
-   * backend semaphore (< 5 us latency).
+  /* Optional ISR-safe wakeup hook invoked unlocked (no family spinlock held,
+   * device pinned by lifecycle_ref) after os_jpeg_abort() latches cancel state:
+   * MUST NOT store sticky cancel state; only wakes any blocked backend
+   * semaphore (< 5 us latency).
    */
   void      (*signal_abort)(os_jpeg_backend *backend);
 
@@ -151,7 +156,7 @@ typedef struct os_jpeg_backend_ops
 struct os_jpeg_backend
 {
   const os_jpeg_backend_ops *ops;
-  os_jpeg_info               info;          /* Core clamps surface_align_bytes & src_align_bytes */
+  os_jpeg_info               info;          /* Immutable backend capabilities (core never mutates) */
   os_jpeg_backend_mode       mode;
   uint8_t                    dma_master_id; /* Bus master ID for surface & DMA resolution */
   struct os_jpeg_dev        *owner;         /* Bound by os_jpeg_register_device() */

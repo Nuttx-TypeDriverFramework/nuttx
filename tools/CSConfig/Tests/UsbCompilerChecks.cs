@@ -16,14 +16,14 @@ TestCBytesBoundsAndRoundTrip();
 TestCBytesSchemaMergeValidationAndFingerprint();
 TestCBytesArenaBudgetRegressions();
 TestImmutableBaseDeviceAcrossDerivedBoards();
-TestManualAndAutoEndpointsAndGapFifoAccounting();
+TestManualAndAutoEndpoints();
 TestManualEndpointConflictsAndOutOfRange();
 TestDuplicateControllerInstanceRejected();
 TestEmptyUsbFunctionsRejected();
 TestDualSpeedFsHsDescriptorsAndWinUsbMsOs20();
 TestSingleInterfaceNonCompositeWinUsbMsOs20();
 TestSingleFunctionNonCompositeCdcNcmMsOs20();
-TestFifoOverflowNegativesFsHsDma();
+TestControllerNeutralFifoPlannerSeam();
 TestUsbDevFamilyRegistrationAndCodegen();
 TestUsbSerialAndBulkFamiliesEndToEnd();
 TestUsbMscFamilyEndToEnd();
@@ -31,9 +31,102 @@ TestUsbNetAndFourInOneCompositeEndToEnd();
 TestSynthetic64ByteAndUncachedChipCacheLinePortability();
 TestTransportAgnosticConsoleAndExternalDeviceAliases();
 TestUser2NeutralUsbDefaults();
+TestCommonV3UsbInvariants();
 
-Console.WriteLine("All UsbCompilerChecks (Batch 1 + Batch 2A + Batch 3 + Batch 4 + Batch 5 4-in-1 UsbNet + 64B CacheLine + Console/ExternalAliases) passed.");
+Console.WriteLine("All UsbCompilerChecks (Batch 1 + Batch 2A + Batch 3 + Batch 4 + Batch 5 4-in-1 UsbNet + 64B CacheLine + Console/ExternalAliases + CommonV3) passed.");
 return 0;
+
+static void TestCommonV3UsbInvariants([CallerFilePath] string thisFile = "")
+{
+    string repoRoot = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(thisFile)!, "..", "..", "..", ".."));
+
+    // 1. UsbDevFamily emits allow_bounce = false for DMA controller configurations.
+    var dmaProfile = HardwareProfile.From(
+        new UsbConsoleAndExternalAliasBoard(),
+        mainSourceFile: "board_usb_v3_bounce.cs");
+    dmaProfile.Validate();
+    string usbDevFamilyCs = File.ReadAllText(Path.Combine(
+        repoRoot, "nuttx", "tools", "CSConfig", "Hosts", "NuttX", "Families", "Usb", "UsbDevFamily.cs"));
+    Assert(usbDevFamilyCs.Contains("AllowBounce: false", StringComparison.Ordinal),
+        "UsbDevFamily.cs must pin AllowBounce: false for zero-bounce USB DMA.");
+
+    // 2. USB Kconfig and CSConfig.cs mirror the 7 MSC tuning knobs and align OS_USB_NET to SCHED_HPWORK.
+    string usbKconfig = File.ReadAllText(Path.Combine(repoRoot, "nuttx", "drivers", "typed", "usb", "Kconfig"));
+    string usbCsConfig = File.ReadAllText(Path.Combine(repoRoot, "nuttx", "drivers", "typed", "usb", "CSConfig.cs"));
+    string[] mscKconfigKnobs =
+    [
+        "config OS_USB_MSC_DEFAULT_SVC_PRIO",
+        "config OS_USB_MSC_DEFAULT_SVC_STACK",
+        "config OS_USB_MSC_IO_TIMEOUT_MS",
+        "config OS_USB_MSC_OPEN_HANDOFF_TIMEOUT_MS",
+        "config OS_USB_MSC_SVC_IDLE_WAIT_MS",
+        "config OS_USB_MSC_MEDIA_CLOSE_TIMEOUT_MS",
+        "config OS_USB_MSC_WRITE_TAIL_GRACE_MS"
+    ];
+    foreach (string knob in mscKconfigKnobs)
+    {
+        Assert(usbKconfig.Contains(knob, StringComparison.Ordinal),
+            $"nuttx/drivers/typed/usb/Kconfig missing '{knob}'.");
+        string sym = knob["config ".Length..];
+        Assert(usbCsConfig.Contains($"\"{sym}\"", StringComparison.Ordinal),
+            $"nuttx/drivers/typed/usb/CSConfig.cs missing symbol \"{sym}\".");
+    }
+
+    Assert(!usbKconfig.Contains("SCHED_LPWORK", StringComparison.Ordinal) &&
+           usbKconfig.Contains("depends on NET && NET_ETHERNET && !NET_VLAN && MM_IOB && SCHED_HPWORK", StringComparison.Ordinal),
+        "OS_USB_NET in usb/Kconfig must depend on !NET_VLAN and SCHED_HPWORK (not SCHED_LPWORK).");
+    Assert(!usbCsConfig.Contains("SchedLpwork", StringComparison.Ordinal) &&
+           usbCsConfig.Contains("Symbols.SchedHpwork.Value", StringComparison.Ordinal),
+        "OS_USB_NET in usb/CSConfig.cs must gate on Symbols.SchedHpwork.Value (not SchedLpwork).");
+
+    // 3. [GB1 #13] Ep0BufBytes must be a multiple of max(64, cacheLine): 96B on 32B cache line rejected.
+    {
+        var chip32 = new StubChip();
+        var id = new UsbDeviceIdentity(0x1209, 0x72E0, 0x0100, "ICS", "EP0 Align", "ICS-EP0");
+        var badEp0Usb = new TestRealUsbDevNode("usb_ep0_96", chip32, UsbPhyKind.EmbeddedFs, TransportMode.Dma, id)
+        {
+            Ep0BufBytes = 96u
+        };
+        var ctx = new ValidationContext();
+        badEp0Usb.Validate(ctx);
+        Assert(ctx.Errors.Any(e => e.Category == "OSCFG_VALUE_RANGE" &&
+                                   e.Description.Contains("multiple of 64", StringComparison.Ordinal)),
+            $"Ep0BufBytes=96 on 32B cache line must fail OSCFG_VALUE_RANGE (multiple of 64), got: {FormatErrors(ctx)}");
+    }
+
+    // 4. [GB1 #19a] TransportMode.Irq rejects non-null TxDmaMasterId / RxDmaMasterId.
+    {
+        var chip32 = new StubChip();
+        var id = new UsbDeviceIdentity(0x1209, 0x72E1, 0x0100, "ICS", "IRQ DMA Master", "ICS-IRQDMA");
+        var badIrqUsb = new TestRealUsbDevNode(
+            "usb_irq_dma_master", chip32, UsbPhyKind.EmbeddedFs, TransportMode.Irq, id,
+            txMasterOverride: 3u, rxMasterOverride: 3u);
+        var ctx = new ValidationContext();
+        badIrqUsb.Validate(ctx);
+        Assert(ctx.Errors.Any(e => e.Category == "OSCFG_CONFIG_MISSING" &&
+                                   e.Description.Contains("TransportMode.Irq", StringComparison.Ordinal)),
+            $"IRQ-mode USB node declaring DMA master IDs must fail OSCFG_CONFIG_MISSING, got: {FormatErrors(ctx)}");
+    }
+
+    // 5. [GB1 #19b] UsbDevNodeBase implements IValidatedStorageNode so invalid BufferMemoryDomain
+    //    produces a single OSCFG_DMA_DOMAIN error without duplicate storage diagnostics.
+    {
+        var badDomBoard = new BadUsbDmaDomainBoard();
+        string? errMsg = null;
+        try
+        {
+            _ = HardwareProfile.From(badDomBoard, mainSourceFile: "board_bad_usb_dom.cs");
+        }
+        catch (InvalidDataException ex)
+        {
+            errMsg = ex.Message;
+        }
+        Assert(errMsg is not null, "BadUsbDmaDomainBoard must fail validation.");
+        int domainErrs = errMsg!.Split("OSCFG_DMA_DOMAIN", StringSplitOptions.None).Length - 1;
+        Assert(domainErrs == 1,
+            $"IValidatedStorageNode must deduplicate Setup/EP0 storage diagnostics to 1 OSCFG_DMA_DOMAIN error, got {domainErrs}:\n{errMsg}");
+    }
+}
 
 static void TestTransportAgnosticConsoleAndExternalDeviceAliases()
 {
@@ -240,10 +333,10 @@ static void TestUsbNetAndFourInOneCompositeEndToEnd()
     var mainMsc = profile.MainPlatform.Devices.OfType<UsbMsc>().Single();
     var mainNet = profile.MainPlatform.Devices.OfType<UsbNet>().Single();
 
-    Assert(mainDev.CompiledTopology is { TotalAllocatedFifoWords: <= 1024 } &&
+    Assert(mainDev.CompiledTopology is { FifoPlan: null } &&
            mainDev.CompiledTopology.MsOs20Desc.Length > 0 &&
            mainDev.CompiledTopology.BosDesc.Length == 40,
-        "4-in-1 FS composite must compile BOS + MS OS 2.0 and fit within 1024-word FIFO.");
+        "4-in-1 FS composite on generic non-DWC2 controller must compile BOS + MS OS 2.0 with null FifoPlan.");
     // Sorted order: usb_bulk0 (IF 0), usb_cdc0 (IF 1..2), usb_msc0 (IF 3), usb_net0 (IF 4..5) -> 6 interfaces!
     Assert(mainBulk.CompiledAllocation is { FirstInterface: 0, InterfaceCount: 1 },
         $"Unexpected 4-in-1 bulk IF: {mainBulk.CompiledAllocation}");
@@ -264,10 +357,10 @@ static void TestUsbNetAndFourInOneCompositeEndToEnd()
     var hsDev = profile.DerivedBoards[0].Platform.Devices.OfType<IUsbDeviceNode>().Single();
     var hsBulk = profile.DerivedBoards[0].Platform.Devices.OfType<UsbBulk>().Single();
     var hsNet = profile.DerivedBoards[0].Platform.Devices.OfType<UsbNet>().Single();
-    Assert(hsDev.CompiledTopology is { HsCapable: true, TotalAllocatedFifoWords: <= 1024 } &&
+    Assert(hsDev.CompiledTopology is { HsCapable: true, FifoPlan: null } &&
            hsDev.CompiledTopology.HsConfigDesc.Length > 0 &&
            hsDev.CompiledTopology.DeviceQualifierDesc.Length == 10,
-        "4-in-1 HS derived board must compile dual-speed descriptors and fit FIFO budget.");
+        "4-in-1 HS derived board on generic non-DWC2 controller must compile dual-speed descriptors with null FifoPlan.");
     Assert(hsNet.CompiledAllocation is { FsMps: 64, HsMps: 512, MacBytes: [0x02, 0x49, 0x43, 0x53, 0x72, 0x31] },
         "4-in-1 HS derived UsbNet must have HsMps=512 and single-source compiled MAC bytes.");
     VerifyBosAndMsOs20(
@@ -858,10 +951,10 @@ static void TestImmutableBaseDeviceAcrossDerivedBoards()
         "Main board compiled topology must remain completely unaffected by derived board compilation.");
 }
 
-static void TestManualAndAutoEndpointsAndGapFifoAccounting()
+static void TestManualAndAutoEndpoints()
 {
-    // Mix manual EPs with gap (EP1 unused, EP2 manual Int, EP4 manual Bulk IN, EP5 manual Bulk OUT -> gap at EP1 & EP3!)
-    // plus an auto-allocated MSC function that should fill the lowest free EP1!
+    // Mix manual EPs with gap (EP1 unused, EP2 manual Bulk, EP5 manual Bulk -> gap at EP4)
+    // plus an auto-allocated CDC function that fills lowest free endpoints (Int EP1, Bulk EP3).
     var usb0 = new MockUsbDevNode("usb0", UsbPhyKind.EmbeddedFs, TransportMode.Irq);
     var bulkManual = new MockUsbBulkNode("z_bulk", usb0, "Manual Bulk", null, manualBulkInEp: 5, manualBulkOutEp: 5);
     var mscManualGap = new MockUsbMscNode("a_msc", usb0, "Gap MSC", manualBulkInEp: 2, manualBulkOutEp: 2);
@@ -872,6 +965,7 @@ static void TestManualAndAutoEndpointsAndGapFifoAccounting()
     Assert(!ctx.HasErrors, $"Mixed manual+auto compile failed: {FormatErrors(ctx)}");
 
     var topo = compiled.OfType<MockUsbDevNode>().Single().CompiledTopology!;
+    Assert(topo.FifoPlan is null, "Generic non-DWC2 USB controller without FifoPlanner must leave FifoPlan == null.");
     // Deterministic lexicographic interface order: a_msc (IF 0), m_cdc (IF 1..2), z_bulk (IF 3)
     var aMsc = topo.Allocations["a_msc"];
     var mCdc = topo.Allocations["m_cdc"];
@@ -881,23 +975,6 @@ static void TestManualAndAutoEndpointsAndGapFifoAccounting()
            mCdc.EpIntIn == 1 && mCdc.EpBulkIn == 3 && mCdc.EpBulkOut == 3,
         $"m_cdc auto allocation expected Int=1,BulkIn=3,BulkOut=3; got Int={mCdc.EpIntIn},In={mCdc.EpBulkIn},Out={mCdc.EpBulkOut}.");
     Assert(zBulk.FirstInterface == 3 && zBulk.EpBulkIn == 5 && zBulk.EpBulkOut == 5, "z_bulk manual allocation mismatch.");
-
-    // EP4 is an unallocated gap between EP3 and EP5 -> tx_fifo_count = 6 (EP0..EP5), and TxFifoWords[4] MUST be 16w!
-    Assert(topo.TxFifoWords.Length == 6, $"Expected tx_fifo_count=6 (EP0..EP5), got {topo.TxFifoWords.Length}.");
-    Assert(topo.TxFifoWords[4] == 16, $"Gap slot EP4 MUST be padded to 16 words, got {topo.TxFifoWords[4]}.");
-    int expectedSum = topo.RxFifoWords + topo.TxFifoWords.Sum(w => (int)w);
-    Assert(topo.TotalAllocatedFifoWords == expectedSum, "TotalAllocatedFifoWords must include gap slot 16w.");
-
-    // Pure manual skip test: ONLY EP1 and EP3 used (EP2 gap) -> tx_fifo_count=4, TxFifoWords[2]==16
-    var usbGap = new MockUsbDevNode("usb_gap", UsbPhyKind.EmbeddedFs, TransportMode.Irq);
-    var fn1 = new MockUsbBulkNode("b1", usbGap, "B1", null, manualBulkInEp: 1, manualBulkOutEp: 1);
-    var fn2 = new MockUsbBulkNode("b2", usbGap, "B2", null, manualBulkInEp: 3, manualBulkOutEp: 3);
-    var ctxGap = new ValidationContext();
-    var compiledGap = UsbCompositeCompiler.CompilePlatform([usbGap, fn1, fn2], ctxGap);
-    Assert(!ctxGap.HasErrors, $"Gap compile failed: {FormatErrors(ctxGap)}");
-    var gapTopo = compiledGap.OfType<MockUsbDevNode>().Single().CompiledTopology!;
-    Assert(gapTopo.TxFifoWords.Length == 4 && gapTopo.TxFifoWords[2] == 16,
-        $"Pure manual gap EP2 expected 16w with count=4, got count={gapTopo.TxFifoWords.Length}, slot2={gapTopo.TxFifoWords[2]}.");
 }
 
 static void TestManualEndpointConflictsAndOutOfRange()
@@ -981,9 +1058,7 @@ static void TestDualSpeedFsHsDescriptorsAndWinUsbMsOs20()
         Assert(topo.FsConfigDesc.Length > 9 && topo.FsConfigDesc[4] == 6,
             $"Quad FS config expected 6 interfaces, got {topo.FsConfigDesc[4]}.");
 
-        // Design §3.3 FS quad table exact verification: Rx=224w, Total=768w <= 1024w
-        Assert(topo.RxFifoWords == 224 && topo.TotalAllocatedFifoWords == 768 && topo.DmaOverheadWords == 0,
-            $"Quad FS FIFO mismatch: Rx={topo.RxFifoWords}, Total={topo.TotalAllocatedFifoWords}, Dma={topo.DmaOverheadWords}.");
+        Assert(topo.FifoPlan is null, "Generic FS USB controller without FifoPlanner must emit FifoPlan == null.");
 
         // Verify BOS (40B, 2 caps, MS OS 2.0 UUID) and MS OS 2.0 (bConfigurationValue==0, WINUSB + WINNCM Function Subsets)
         VerifyBosAndMsOs20(
@@ -1027,9 +1102,7 @@ static void TestDualSpeedFsHsDescriptorsAndWinUsbMsOs20()
         Assert(fsEps.Where(e => e.Attr == 0x03).All(e => e.Interval == 16), "All FS Int EPs must have bInterval=16.");
         Assert(hsEps.Where(e => e.Attr == 0x03).All(e => e.Interval == 8), "All HS Int EPs must have bInterval=8.");
 
-        // Design §3.3 HS quad table exact verification: Rx=280w, Total=856w, DMA overhead=18w (856+18=874 <= 1024)
-        Assert(topo.RxFifoWords == 280 && topo.TotalAllocatedFifoWords == 856 && topo.DmaOverheadWords == 18,
-            $"Quad HS FIFO mismatch: Rx={topo.RxFifoWords}, Total={topo.TotalAllocatedFifoWords}, Dma={topo.DmaOverheadWords}.");
+        Assert(topo.FifoPlan is null, "Generic HS USB controller without FifoPlanner must emit FifoPlan == null.");
 
         VerifyBosAndMsOs20(
             topo,
@@ -1039,48 +1112,48 @@ static void TestDualSpeedFsHsDescriptorsAndWinUsbMsOs20()
     }
 }
 
-static void TestFifoOverflowNegativesFsHsDma()
+static void TestControllerNeutralFifoPlannerSeam()
 {
-    // 1. HS + DMA overflow: 6 Bulk functions on 1024w chip (DMA overhead 18w -> 1006w avail; min = Rx(283) + EP0(16) + 6*128(768) = 1067w > 1006w)
+    // 1. Generic non-DWC2 controller (FifoPlanner == null): 6 HS Bulk endpoints compile cleanly with ZERO DWC2 FIFO limits!
     {
-        var usbHs = new MockUsbDevNode("usb0", UsbPhyKind.ExternalUlpiHs, TransportMode.Dma, maxEps: 9, totalFifoWords: 1024);
+        var usbHs = new MockUsbDevNode("usb_generic_hs", UsbPhyKind.ExternalUlpiHs, TransportMode.Dma, maxEps: 9);
         var fns = Enumerable.Range(0, 6)
             .Select(i => (IDeviceNode)new MockUsbBulkNode($"bulk{i}", usbHs, $"Bulk {i}", null))
             .ToArray();
         var ctx = new ValidationContext();
-        _ = UsbCompositeCompiler.CompilePlatform([usbHs, .. fns], ctx);
+        var compiled = UsbCompositeCompiler.CompilePlatform([usbHs, .. fns], ctx);
+        Assert(!ctx.HasErrors, $"Non-DWC2 HS controller with 6 Bulk EPs must pass pure USB-2.0 compilation, got: {FormatErrors(ctx)}");
+        var topo = compiled.OfType<MockUsbDevNode>().Single().CompiledTopology!;
+        Assert(topo.FifoPlan is null && topo.Allocations.Count == 6 && topo.HsCapable,
+            "Non-DWC2 HS controller must produce FifoPlan == null and 6 compiled bulk allocations.");
+    }
+
+    // 2. Optional IUsbFifoPlanner seam: receives exact UsbFifoPlanInput and attaches opaque IUsbFifoPlan to CompiledUsbTopology
+    {
+        var planner = new SyntheticTestFifoPlanner(maxFunctions: 4);
+        var usb = new MockUsbDevNode("usb_custom_fifo", UsbPhyKind.ExternalUlpiHs, TransportMode.Dma, maxEps: 9, fifoPlanner: planner);
+        var fns = BuildQuadFunctions(usb, "{7B8F4C10-5E21-4A92-9D17-8B3F2201C723}");
+        var ctx = new ValidationContext();
+        var compiled = UsbCompositeCompiler.CompilePlatform([usb, .. fns], ctx);
+        Assert(!ctx.HasErrors, $"Custom IUsbFifoPlanner valid topology failed: {FormatErrors(ctx)}");
+        var topo = compiled.OfType<MockUsbDevNode>().Single().CompiledTopology!;
+        Assert(topo.FifoPlan is SyntheticTestFifoPlan { DeviceName: "usb_custom_fifo", FunctionCount: 4, HsCapable: true },
+            $"Expected SyntheticTestFifoPlan attached to CompiledUsbTopology.FifoPlan, got: {topo.FifoPlan}");
+    }
+
+    // 3. Optional IUsbFifoPlanner emitting error aborts topology compilation cleanly
+    {
+        var planner = new SyntheticTestFifoPlanner(maxFunctions: 2);
+        var usb = new MockUsbDevNode("usb_custom_overflow", UsbPhyKind.EmbeddedFs, TransportMode.Irq, maxEps: 9, fifoPlanner: planner);
+        var fns = Enumerable.Range(0, 3)
+            .Select(i => (IDeviceNode)new MockUsbBulkNode($"b{i}", usb, $"B{i}", null))
+            .ToArray();
+        var ctx = new ValidationContext();
+        var compiled = UsbCompositeCompiler.CompilePlatform([usb, .. fns], ctx);
         Assert(ctx.Errors.Any(e => e.Category == "OSCFG_USB_FIFO_OVERFLOW"),
-            $"HS+DMA 6 Bulk EPs must fail OSCFG_USB_FIFO_OVERFLOW, got: {FormatErrors(ctx)}");
-    }
-
-    // 2. DMA 18-word overhead boundary test: exact chip FIFO where Slave fits but DMA overflows!
-    //    Single HS Bulk: RxMin = 11 + 2*(128+1) + 2*2 = 273w; EP0 min=16w; Bulk IN min=128w -> minSum = 417w.
-    //    With TotalFifoWords = 425: Slave (417 <= 425) PASSES; DMA (417 + 18 = 435 > 425) FAILS OSCFG_USB_FIFO_OVERFLOW!
-    {
-        var usbSlave = new MockUsbDevNode("usb_s", UsbPhyKind.ExternalUlpiHs, TransportMode.Irq, maxEps: 9, totalFifoWords: 425);
-        var fnSlave = new MockUsbBulkNode("b0", usbSlave, "B0", null);
-        var ctxSlave = new ValidationContext();
-        var resSlave = UsbCompositeCompiler.CompilePlatform([usbSlave, fnSlave], ctxSlave);
-        Assert(!ctxSlave.HasErrors && resSlave.OfType<MockUsbDevNode>().Single().CompiledTopology is not null,
-            $"HS Slave within 425w should pass, got: {FormatErrors(ctxSlave)}");
-
-        var usbDma = new MockUsbDevNode("usb_d", UsbPhyKind.ExternalUlpiHs, TransportMode.Dma, maxEps: 9, totalFifoWords: 425);
-        var fnDma = new MockUsbBulkNode("b0", usbDma, "B0", null);
-        var ctxDma = new ValidationContext();
-        _ = UsbCompositeCompiler.CompilePlatform([usbDma, fnDma], ctxDma);
-        Assert(ctxDma.Errors.Any(e => e.Category == "OSCFG_USB_FIFO_OVERFLOW"),
-            $"HS DMA exceeding 425w due to 18w overhead must report OSCFG_USB_FIFO_OVERFLOW, got: {FormatErrors(ctxDma)}");
-    }
-
-    // 3. FS overflow on constrained FIFO + manual gap slots pushing over budget
-    {
-        // Manual Bulk at EP8 creates 7 gap slots (EP1..EP7 = 7*16 = 112w) + EP0(16) + EP8(16) + RxMin(49) = 193w > 180w!
-        var usbFs = new MockUsbDevNode("usb_fs", UsbPhyKind.EmbeddedFs, TransportMode.Irq, maxEps: 9, totalFifoWords: 180);
-        var fnGap = new MockUsbBulkNode("b8", usbFs, "B8", null, manualBulkInEp: 8, manualBulkOutEp: 8);
-        var ctxFs = new ValidationContext();
-        _ = UsbCompositeCompiler.CompilePlatform([usbFs, fnGap], ctxFs);
-        Assert(ctxFs.Errors.Any(e => e.Category == "OSCFG_USB_FIFO_OVERFLOW"),
-            $"FS manual gap slots overflowing 180w must report OSCFG_USB_FIFO_OVERFLOW, got: {FormatErrors(ctxFs)}");
+            $"Custom IUsbFifoPlanner error must propagate OSCFG_USB_FIFO_OVERFLOW, got: {FormatErrors(ctx)}");
+        Assert(compiled.OfType<MockUsbDevNode>().Single().CompiledTopology is null,
+            "Failed IUsbFifoPlanner must abort CompiledTopology attachment.");
     }
 }
 
@@ -1520,14 +1593,14 @@ sealed class MockUsbDevNode : IUsbDeviceNode
         UsbPhyKind phy,
         TransportMode transport,
         byte maxEps = 9,
-        ushort totalFifoWords = 1024,
+        IUsbFifoPlanner? fifoPlanner = null,
         CompiledUsbTopology? compiled = null)
     {
         Name = name;
         Phy = phy;
         Transport = transport;
         MaxDeviceEndpoints = maxEps;
-        TotalFifoWords = totalFifoWords;
+        FifoPlanner = fifoPlanner;
         CompiledTopology = compiled;
     }
 
@@ -1546,7 +1619,7 @@ sealed class MockUsbDevNode : IUsbDeviceNode
     public UsbPhyKind Phy { get; }
     public TransportMode Transport { get; }
     public byte MaxDeviceEndpoints { get; }
-    public ushort TotalFifoWords { get; }
+    public IUsbFifoPlanner? FifoPlanner { get; }
     public UsbDeviceIdentity Identity { get; } = new(
         VendorId: 0x1209,
         ProductId: 0x7230,
@@ -1559,7 +1632,23 @@ sealed class MockUsbDevNode : IUsbDeviceNode
     public CompiledUsbTopology? CompiledTopology { get; }
 
     public IUsbDeviceNode WithCompiledTopology(CompiledUsbTopology topology) =>
-        new MockUsbDevNode(Name, Phy, Transport, MaxDeviceEndpoints, TotalFifoWords, topology);
+        new MockUsbDevNode(Name, Phy, Transport, MaxDeviceEndpoints, FifoPlanner, topology);
+}
+
+sealed record SyntheticTestFifoPlan(string DeviceName, int FunctionCount, bool HsCapable) : IUsbFifoPlan;
+
+sealed class SyntheticTestFifoPlanner(int maxFunctions) : IUsbFifoPlanner
+{
+    public IUsbFifoPlan? Plan(UsbFifoPlanInput input, ValidationContext ctx, SourceRef source, string deviceName)
+    {
+        if (input.Allocations.Count > maxFunctions)
+        {
+            ctx.Error(source, "OSCFG_USB_FIFO_OVERFLOW",
+                $"Synthetic planner: '{deviceName}' function count {input.Allocations.Count} exceeds {maxFunctions}.");
+            return null;
+        }
+        return new SyntheticTestFifoPlan(deviceName, input.Allocations.Count, input.HsCapable);
+    }
 }
 
 abstract class MockUsbFuncNodeBase(
@@ -1682,6 +1771,8 @@ sealed record TestRealUsbDevNode : UsbDevNodeBase
     private readonly IChip chip;
     private readonly UsbPhyKind phyKind;
     private readonly TransportMode transport;
+    private readonly uint? txMasterOverride;
+    private readonly uint? rxMasterOverride;
 
     [System.Diagnostics.CodeAnalysis.SetsRequiredMembers]
     public TestRealUsbDevNode(
@@ -1690,12 +1781,16 @@ sealed record TestRealUsbDevNode : UsbDevNodeBase
         UsbPhyKind phy,
         TransportMode transport,
         UsbDeviceIdentity identity,
-        CompiledUsbTopology? compiled = null)
+        CompiledUsbTopology? compiled = null,
+        uint? txMasterOverride = null,
+        uint? rxMasterOverride = null)
         : base(name)
     {
         this.chip = chip;
         this.phyKind = phy;
         this.transport = transport;
+        this.txMasterOverride = txMasterOverride;
+        this.rxMasterOverride = rxMasterOverride;
         Identity = identity;
         CompiledTopology = compiled;
     }
@@ -1704,10 +1799,9 @@ sealed record TestRealUsbDevNode : UsbDevNodeBase
     public override UsbPhyKind PhyKind => phyKind;
     public override TransportMode Transport => transport;
     public override byte MaxDeviceEndpoints => 9;
-    public override ushort TotalFifoWords => 1024;
     protected override IChip? Chip => chip;
-    protected override uint? TxDmaMasterId => Transport == TransportMode.Dma ? 3u : null;
-    protected override uint? RxDmaMasterId => Transport == TransportMode.Dma ? 3u : null;
+    protected override uint? TxDmaMasterId => txMasterOverride ?? (Transport == TransportMode.Dma ? 3u : null);
+    protected override uint? RxDmaMasterId => rxMasterOverride ?? (Transport == TransportMode.Dma ? 3u : null);
     public override IEnumerable<ResourceUse> Resources => [new ResourceUse(chip.Providers[0], CNull.Value, [])];
     public override CValue HwConfig => new CStruct(TestUsbDrv.ConfigType,
     [
@@ -2289,6 +2383,7 @@ sealed record SyntheticAdcStreamNode : AdcStreamNodeBase
     }
 
     public override DriverRef Driver => SynthAdcStreamDrv;
+    public override byte DmaMasterId => 1;
     public override byte ResolutionBits => 16;
     public override byte ChannelCount => 1;
     public override AdcInputMode InputMode => AdcInputMode.SingleEnded;
@@ -2507,5 +2602,31 @@ sealed class BadBulkConsoleBoard : BoardDefinition
         }
     }
     public override Chosen Chosen => new() { Console = "usb_bulk0" };
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080F0000, 16384) };
+}
+
+sealed class BadUsbDmaDomainBoard : BoardDefinition
+{
+    private static readonly StubChip UsbChip = new();
+    private static readonly StubClock UsbClock = new();
+    private static readonly UsbDeviceIdentity Id = new(0x1209, 0x72E2, 0x0100, "ICS", "Bad USB Domain", "ICS-BDOM");
+
+    public override IChip Chip => UsbChip;
+    public override IClockPlan Clock => UsbClock;
+    public override IEnumerable<IDeviceNode> Devices
+    {
+        get
+        {
+            var usb0 = new TestRealUsbDevNode("usb0", UsbChip, UsbPhyKind.EmbeddedFs, TransportMode.Dma, Id)
+            {
+                BufferMemoryDomain = "NO_SUCH_SRAM"
+            };
+            return
+            [
+                usb0,
+                new UsbSerial("usb_cdc0") { Parent = usb0 }
+            ];
+        }
+    }
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080F0000, 16384) };
 }

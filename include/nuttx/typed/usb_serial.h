@@ -51,13 +51,15 @@ typedef enum os_usb_serial_event_mask
   OS_USB_SERIAL_EV_LINE_STATE   = 1u << 2,
   OS_USB_SERIAL_EV_LINE_CODING  = 1u << 3,
   OS_USB_SERIAL_EV_CONNECTED    = 1u << 4,
-  OS_USB_SERIAL_EV_DISCONNECTED = 1u << 5
+  OS_USB_SERIAL_EV_DISCONNECTED = 1u << 5,
+  OS_USB_SERIAL_EV_ERROR        = 1u << 6
 } os_usb_serial_event_mask;
 
 #define OS_USB_SERIAL_EV_ALL \
   (OS_USB_SERIAL_EV_RX_READY | OS_USB_SERIAL_EV_TX_DONE | \
    OS_USB_SERIAL_EV_LINE_STATE | OS_USB_SERIAL_EV_LINE_CODING | \
-   OS_USB_SERIAL_EV_CONNECTED | OS_USB_SERIAL_EV_DISCONNECTED)
+   OS_USB_SERIAL_EV_CONNECTED | OS_USB_SERIAL_EV_DISCONNECTED | \
+   OS_USB_SERIAL_EV_ERROR)
 
 /* Static USB CDC-ACM endpoint and buffer configuration snapshot */
 
@@ -81,6 +83,7 @@ typedef struct os_usb_serial_state
   os_usb_serial_line_coding line;
   uint32_t                  rx_buffered;
   uint32_t                  rx_backpressure_count;
+  uint32_t                  rx_error_count;
   uint64_t                  rx_bytes;
   uint64_t                  tx_bytes;
 } os_usb_serial_state;
@@ -108,6 +111,7 @@ os_result os_usb_serial_write(os_usb_serial ser,
                               os_deadline deadline,
                               uint32_t *out_written);
 os_result os_usb_serial_drain(os_usb_serial ser, os_deadline deadline);
+/* ISR-safe: wakes waiting threads and requests non-blocking Bulk IN abort. */
 os_result os_usb_serial_abort(os_usb_serial ser);
 os_result os_usb_serial_get_info(os_usb_serial ser,
                                  os_usb_serial_info *out);

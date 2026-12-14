@@ -44,15 +44,16 @@ typedef enum os_usb_ep0_stage
 } os_usb_ep0_stage;
 
 /* Cohesive non-EP0 endpoint slot.
- * Invariant: owner != NULL ==> hw_open == true.
- * hw_open && owner == NULL occurs ONLY in RESETTING after a racing child
- * unregister_function() clears its pointer before family_reset() closes HW.
+ * Invariant: owner != NULL <=> hw_open == true.
  */
 typedef struct os_usb_ep_slot
 {
   os_usb_function *owner;
   os_dma_mapping   dma;
   bool             hw_open;
+  uint32_t         xfer_len;
+  uint32_t         open_gen;
+  uint32_t         halt_seq;
 } os_usb_ep_slot;
 
 struct os_usb_dev_port
@@ -70,6 +71,8 @@ struct os_usb_dev_port
   bool                       use_dma;
   bool                       remote_wakeup_enabled;
   bool                       self_powered;
+  uint8_t                    pending_address;
+  bool                       has_pending_address;
 
   /* Connection-scoped persistent DMA mappings (bound once in connect()) */
   os_dma_mapping             setup_dma_map;
@@ -85,6 +88,7 @@ struct os_usb_dev_port
   uint32_t                   reset_count;
   uint32_t                   ep0_setup_count;
   uint32_t                   ep0_stall_count;
+  uint32_t                   ep_error_count;
 
   /* Composite functions & unified endpoint slots (index 0 unused; EP0 dedicated) */
   os_usb_function           *functions[OS_USB_DEV_MAX_FUNCTIONS];

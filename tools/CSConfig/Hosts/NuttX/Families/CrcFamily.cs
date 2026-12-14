@@ -8,7 +8,7 @@ public interface ICrcNode : IDeviceNode
     uint Flags { get; }
 }
 
-public sealed class CrcFamily : IFamilyPackage
+public sealed class CrcFamily : DeviceCountFamilyPackageBase
 {
     public const string FamilyKind = "crc";
     public const string DevicesBudgetKey = "devices";
@@ -39,17 +39,19 @@ public sealed class CrcFamily : IFamilyPackage
 
     private CrcFamily() { }
 
-    public FamilyRef Family => Ref;
+    public override FamilyRef Family => Ref;
 
-    public string CFamilyEnumMacro => "OS_FAMILY_CRC";
+    public override string CFamilyEnumMacro => "OS_FAMILY_CRC";
 
-    public bool IsSessionParked => true;
+    protected override string DisplayName => "CRC";
 
-    public string? ResetFunction => "os_crc_family_reset";
+    public override bool IsSessionParked => true;
 
-    public int TeardownOrder => 50;
+    public override string? ResetFunction => "os_crc_family_reset";
 
-    public string? DescribeDevice(IDeviceNode node) =>
+    public override int TeardownOrder => 50;
+
+    public override string? DescribeDevice(IDeviceNode node) =>
         node is ICrcNode ? "hardware CRC accelerator" : null;
 
     public static DriverSupport Support(
@@ -93,177 +95,8 @@ public sealed class CrcFamily : IFamilyPackage
             new Dictionary<string, uint>(StringComparer.Ordinal) { [DevicesBudgetKey] = devices },
             new SourceRef(file, member));
 
-    public IReadOnlyDictionary<string, uint> AggregateUsage(IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(devices);
-        ulong count64 = AggregateUsage64(devices);
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = (uint)Math.Min(count64, uint.MaxValue)
-        };
-    }
-
-    private static ulong AggregateUsage64(IEnumerable<IDeviceNode> devices)
-    {
-        ulong count = 0UL;
-        foreach (var d in devices)
-        {
-            if (IsCrcFamily(d.Family))
-                count = SaturatingAdd(count, 1UL);
-        }
-
-        return count;
-    }
-
-    public IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource = null)
-    {
-        ArgumentNullException.ThrowIfNull(mainDevices);
-        ArgumentNullException.ThrowIfNull(alsoSupport);
-        ArgumentNullException.ThrowIfNull(explicitCapacities);
-        ArgumentNullException.ThrowIfNull(ctx);
-
-        var defaultSrc = defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-        ulong minDevices64 = AggregateUsage64(mainDevices);
-
-        foreach (var sup in alsoSupport)
-        {
-            if (!IsCrcFamily(sup.Driver.Family))
-                continue;
-
-            var supSrc = sup.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.AlsoSupport");
-            if (sup.MaxDevices == 0u)
-            {
-                ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                    $"CRC Firmware.AlsoSupport MaxDevices for driver '{sup.Driver.Symbol}' must be greater than 0.");
-            }
-
-            ulong supDevices64 = sup.MaxDevices;
-            if (sup.Budgets is not null)
-            {
-                foreach (var (key, value) in sup.Budgets)
-                {
-                    if (key == DevicesBudgetKey)
-                    {
-                        if (value != sup.MaxDevices)
-                        {
-                            ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                                $"CRC Firmware.AlsoSupport devices budget ({value}) must match MaxDevices ({sup.MaxDevices}).");
-                        }
-                        supDevices64 = Math.Max(supDevices64, value);
-                    }
-                    else
-                    {
-                        ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                            $"Unknown CRC AlsoSupport budget key '{key}'. Expected '{DevicesBudgetKey}'.");
-                    }
-                }
-            }
-
-            minDevices64 = SaturatingAdd(minDevices64, supDevices64);
-        }
-
-        if (minDevices64 > uint.MaxValue)
-        {
-            ctx.Error(defaultSrc, "OSCFG_VALUE_RANGE",
-                $"Total CRC devices requirement ({minDevices64}) exceeds 32-bit firmware capacity limit ({uint.MaxValue}).");
-            minDevices64 = uint.MaxValue;
-        }
-
-        uint minDevices = (uint)minDevices64;
-        uint finalDevices = minDevices;
-
-        foreach (var cap in explicitCapacities)
-        {
-            if (!IsCrcFamily(cap.Family) || cap.Limits is null)
-                continue;
-
-            var src = cap.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-            foreach (var (key, value) in cap.Limits)
-            {
-                if (key == DevicesBudgetKey)
-                {
-                    if (value < minDevices)
-                    {
-                        ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                            $"CRC Firmware.Capacity devices ({value}) cannot be less than main board + AlsoSupport requirement ({minDevices}).");
-                    }
-                    else
-                    {
-                        finalDevices = Math.Max(finalDevices, value);
-                    }
-                }
-                else
-                {
-                    ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                        $"Unknown CRC capacity budget key '{key}'. Expected '{DevicesBudgetKey}'.");
-                }
-            }
-        }
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = finalDevices
-        };
-    }
-
-    public bool CheckSubset(
-        IEnumerable<IDeviceNode> boardDevices,
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        ValidationContext ctx,
-        SourceRef boardSource)
-    {
-        ArgumentNullException.ThrowIfNull(boardDevices);
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(ctx);
-        ArgumentNullException.ThrowIfNull(boardSource);
-
-        ulong used = AggregateUsage64(boardDevices);
-        uint max = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (used > max)
-        {
-            ctx.Error(boardSource, "OSCFG_CONFIG_MISSING",
-                $"Board uses {used} CRC device(s), exceeding firmware capacity ({max}).");
-            return false;
-        }
-
-        return true;
-    }
-
-    public IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(devices);
-
-        uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (maxDevices == 0u)
-            return [];
-
-        var devType = devices.FirstOrDefault(d => IsCrcFamily(d.Family))?.Family.DeviceType ?? Ref.DeviceType;
-        return
-        [
-            new FamilyStoragePool(
-                Symbol: "g_os_crc_devs",
-                ElementType: devType,
-                Count: maxDevices,
-                IsDevicePool: true,
-                FamilyName: Ref.Name,
-                CFamilyEnumMacro: CFamilyEnumMacro)
-        ];
-    }
-
     public static bool IsCrcFamily(FamilyRef? f) =>
-        f is not null && string.Equals(f.Name, FamilyKind, StringComparison.OrdinalIgnoreCase);
-
-    private static ulong SaturatingAdd(ulong a, ulong b) =>
-        a <= ulong.MaxValue - b ? a + b : ulong.MaxValue;
+        IsFamilyName(f, FamilyKind);
 }
 
 public abstract record CrcNodeBase : DeviceNode, ICrcNode, IBindableDeviceNode

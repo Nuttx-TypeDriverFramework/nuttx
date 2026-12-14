@@ -1,9 +1,7 @@
 #ifndef __INCLUDE_NUTTX_TYPED_BACKEND_ETH_H
 #define __INCLUDE_NUTTX_TYPED_BACKEND_ETH_H
 
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 #include <nuttx/typed/eth.h>
 #include <nuttx/typed/platform.h>
 #include <nuttx/typed/types.h>
@@ -54,6 +52,10 @@ struct os_phy_backend
   const os_phy_backend_ops *ops;
 };
 
+/* All non-ISR backend callbacks and MDIO operations are serialized by the ETH
+ * family mac_lock. Buffers returned by tx_begin() must remain valid across a
+ * concurrent set_link() call until tx_commit() or tx_abort() completes.
+ */
 typedef struct os_eth_backend_ops
 {
   os_result (*ifup)(os_eth_backend *hw);
@@ -83,10 +85,11 @@ typedef struct os_eth_backend_ops
 struct os_eth_backend
 {
   const os_eth_backend_ops *ops;
+  os_eth_dev               *owner;
 };
 
-os_eth_dev *os_eth_backend_register(const os_device_desc *dev,
-                                    os_eth_backend *hw);
+os_result   os_eth_register_device(const os_device_desc *dev,
+                                   os_eth_backend *hw);
 os_eth_dev *os_eth_find_by_device(const os_device_desc *dev);
 os_result   os_eth_mdio_read(os_eth_dev *eth_dev, uint8_t phy_addr,
                              uint8_t reg, uint16_t *out_val);

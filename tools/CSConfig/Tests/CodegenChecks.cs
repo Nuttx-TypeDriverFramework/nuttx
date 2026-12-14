@@ -43,6 +43,7 @@ try
 
     TestRealBoardDtbRoundtrip(repoRoot, work.FullName, cliDll, roundtripExe);
     TestMultiDeviceTopologyDtbRoundtrip(work.FullName, cliDll, roundtripExe);
+    TestV3CountFieldAndDmaCaps(repoRoot);
 
     Console.WriteLine("All CodegenChecks (§8.1 Tests 1 & 3) passed.");
     return 0;
@@ -389,6 +390,21 @@ static void TestArtifactStagingAndDeterminism(string workDir)
     Assert(!ArtifactStaging.WriteIfChanged(file, "const int x = 1;\n"), "Unchanged write must return false.");
     Assert(File.GetLastWriteTimeUtc(file) == mtime, "Unchanged WriteIfChanged must preserve mtime.");
     Assert(ArtifactStaging.WriteIfChanged(file, "const int x = 2;\n"), "Changed write must return true.");
+
+    // [D3-P3-2] InvalidateDirectory with a custom lockFilePath outside parent whose directory does not exist yet
+    string pubDir = Path.Combine(workDir, "custom-lock-pub");
+    Directory.CreateDirectory(pubDir);
+    File.WriteAllText(Path.Combine(pubDir, "stale.txt"), "stale\n");
+    string customLockDir = Path.Combine(workDir, "external-locks", "nested");
+    string customLock = Path.Combine(customLockDir, "custom.lock");
+    ArtifactStaging.InvalidateDirectory(pubDir, customLock);
+    Assert(!Directory.Exists(pubDir), "InvalidateDirectory with external custom lockFilePath must retire published directory.");
+
+    // Non-existent published directory & non-existent custom lock must be a no-op without creating customLockDir
+    string missingPub = Path.Combine(workDir, "never-published");
+    string missingLockDir = Path.Combine(workDir, "never-created-lock-dir");
+    ArtifactStaging.InvalidateDirectory(missingPub, Path.Combine(missingLockDir, "noop.lock"));
+    Assert(!Directory.Exists(missingLockDir), "InvalidateDirectory must not create external lock dir when nothing exists to retire.");
 }
 
 static void TestRealBoardDtbRoundtrip(string repoRoot, string workDir, string cliDll, string roundtripExe)
@@ -922,6 +938,106 @@ static (int ExitCode, string Stdout, string Stderr) RunProcess(string fileName, 
     return (proc.ExitCode, stdout, stderr);
 }
 
+static void TestV3CountFieldAndDmaCaps(string repoRoot)
+{
+    // 1. FamilyDmaCaps.AllowBounce default true + prototype + explicit false
+    var defCaps = new FamilyDmaCaps();
+    Assert(defCaps.AllowBounce, "FamilyDmaCaps.AllowBounce must default to true.");
+    var protoBounce = FamilyDmaCaps.SchemaPrototype.Fields.Single(f => f.Name == "allow_bounce");
+    Assert(protoBounce.Value is CBool { Value: true }, "SchemaPrototype allow_bounce must be true.");
+    var noBounce = new FamilyDmaCaps(AllowBounce: false).ToCStruct().Fields.Single(f => f.Name == "allow_bounce");
+    Assert(noBounce.Value is CBool { Value: false }, "ToCStruct(AllowBounce: false) must emit false.");
+
+    var u32 = new CType("uint32_t", "<stdint.h>");
+    var cfgType = new CType("test_cf_cfg_t", "<test_cf.h>");
+    var fam = new FamilyRef("uart", "OS_UART", new CType("os_uart_dev", "<nuttx/typed/backend/uart_storage.h>"),
+        new CType("os_uart_family_config_t", "<nuttx/typed/backend/uart.h>"), "<nuttx/typed/uart.h>",
+        "<nuttx/typed/backend/uart_storage.h>");
+
+    static HardwareProfile MakeProfile(params IDeviceNode[] devices) =>
+        HardwareProfile.From(new CustomCfBoard(devices));
+
+    CStruct MakeCfg(string? countField, int arrLen, ulong countVal, CIntKind countKind = CIntKind.U32, string countName = "item_count")
+    {
+        var items = Enumerable.Range(1, arrLen).Select(i => (CValue)new CInt((ulong)i, CIntKind.U32)).ToArray();
+        return new CStruct(cfgType,
+        [
+            new CField("items", new CArray(u32, items, CountField: countField)),
+            new CField(countName, new CInt(countVal, countKind))
+        ]);
+    }
+
+    // 2. Prototype exemption (proto has 3 items with item_count=1; instance has 2 items with item_count=2)
+    var proto = MakeCfg("item_count", arrLen: 3, countVal: 1);
+    var drvWithCf = new DriverRef("drv_cf_a", "test,cf-a", "<test_cf.h>", "DRV_CF_A", fam, ConfigSchema: proto);
+    var drvNoCf = new DriverRef("drv_cf_b", "test,cf-b", "<test_cf.h>", "DRV_CF_B", fam);
+    var pWithCf = MakeProfile(new CustomDriverHwDevice("d0", drvWithCf, MakeCfg("item_count", 2, 2)));
+    var pNoCf = MakeProfile(new CustomDriverHwDevice("d0", drvNoCf, MakeCfg(null, 2, 2)));
+
+    string emittedCf = TypedFirmwareEmitter.Emit(pWithCf, 256u);
+    Assert(emittedCf.Contains(".count_field_idx_plus1 = (uint16_t)(cidx1)", StringComparison.Ordinal),
+        "DecodeTableEmitter must emit .count_field_idx_plus1 in OS_FIELD_RAW.");
+    Assert(emittedCf.Contains(".dev_align = (uint32_t)_Alignof(os_uart_dev),", StringComparison.Ordinal),
+        "RegistryTableEmitter must emit .dev_align immediately after .flags.");
+    Assert(emittedCf.Contains("OS_FIELD_SARRAY(drv_cf_a_config_t, items, uint32_t, U32, 3u, 2u)", StringComparison.Ordinal),
+        $"Expected cidx1=2u on items array:\n{emittedCf}");
+
+    // 3. BuildSchemaKey deduplication isolation when CountField differs on identical CType
+    var pBoth = MakeProfile(
+        new CustomDriverHwDevice("d0", drvWithCf, MakeCfg("item_count", 3, 3)),
+        new CustomDriverHwDevice("d1", drvNoCf, MakeCfg(null, 3, 3)));
+    string emittedBoth = TypedFirmwareEmitter.Emit(pBoth, 256u);
+    Assert(emittedBoth.Contains("g_os_fields_drv_drv_cf_a", StringComparison.Ordinal) &&
+           emittedBoth.Contains("g_os_fields_drv_drv_cf_b", StringComparison.Ordinal),
+        "Decode tables with distinct CountField annotations must not be deduplicated together.");
+
+    // 4. FirmwareFingerprintEmitter rotates when CountField changes
+    var pSameDrvWithCf = MakeProfile(new CustomDriverHwDevice("d0", drvNoCf, MakeCfg("item_count", 2, 2)));
+    string fpNoCf = FirmwareFingerprintEmitter.ComputeHex(pNoCf);
+    string fpWithCf = FirmwareFingerprintEmitter.ComputeHex(pSameDrvWithCf);
+    Assert(fpNoCf != fpWithCf, "Firmware fingerprint must rotate when CArray.CountField changes.");
+
+    // 5. Validation rejections: missing sibling, signed sibling, self-ref -> OSCFG_CONFIG_MISSING; mismatch -> OSCFG_VALUE_RANGE
+    void ExpectEmitError(CStruct badCfg, string expectedCode, string label)
+    {
+        try
+        {
+            var p = MakeProfile(new CustomDriverHwDevice("d0", drvNoCf, badCfg));
+            _ = TypedFirmwareEmitter.Emit(p, 256u);
+        }
+        catch (InvalidDataException ex) when (ex.Message.Contains(expectedCode, StringComparison.Ordinal))
+        {
+            return;
+        }
+        throw new InvalidOperationException($"Expected InvalidDataException({expectedCode}) for {label}.");
+    }
+
+    ExpectEmitError(MakeCfg("missing_cnt", 2, 2), "OSCFG_CONFIG_MISSING", "missing CountField sibling");
+    ExpectEmitError(MakeCfg("item_count", 2, 2, CIntKind.I32), "OSCFG_CONFIG_MISSING", "signed CountField sibling");
+    ExpectEmitError(MakeCfg("items", 2, 2), "OSCFG_CONFIG_MISSING", "self-referential CountField");
+    ExpectEmitError(MakeCfg("item_count", 2, 3), "OSCFG_VALUE_RANGE", "mismatched runtime array count");
+
+    // 6. Real H723 board firmware emission includes .dev_align and annotated CountField indices
+    string boardManifest = Path.Combine(repoRoot, "modules", "ICS", "boards", "ics-stm32h723zg", "module.json");
+    string socManifest = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "module.json");
+    var profile = BoardTreeLoader.Load(boardManifest, socManifest);
+    string h7Fw = TypedFirmwareEmitter.Emit(profile, 4096u);
+    Assert(h7Fw.Contains(".dev_align = (uint32_t)_Alignof(", StringComparison.Ordinal),
+        "Real H723 firmware emission missing .dev_align.");
+    Assert(h7Fw.Contains("pins, uint32_t, U32,", StringComparison.Ordinal) &&
+           h7Fw.Contains(", 2u)", StringComparison.Ordinal),
+        "Real H723 pins decode entry missing non-zero count_field_idx_plus1.");
+}
+
+sealed class CustomCfBoard(IReadOnlyList<IDeviceNode> devices) : BoardDefinition
+{
+    public override string Name => "cf-board";
+    public override IChip Chip => new TestChip();
+    public override IClockPlan Clock => new TestClockPlan();
+    public override IEnumerable<IDeviceNode> Devices => devices;
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 64 * 1024) };
+}
+
 sealed record TestProvider(string Symbol, string Header, ResourceKind Kind) : IProviderNode;
 
 sealed class TestDevice(string name) : IDeviceNode
@@ -1008,6 +1124,21 @@ sealed class TestTopoPlatform(
     public Chosen Chosen => chosen;
     public IReadOnlyList<DriverRef> IncludedDrivers => devices.Select(d => d.Driver).Distinct().ToArray();
     public IReadOnlyList<FamilyRef> IncludedFamilies => devices.Select(d => d.Family).Distinct().ToArray();
+    public void Validate(ValidationContext ctx) { }
+}
+
+sealed class CustomDriverHwDevice(string name, DriverRef drv, CValue hwConfig) : IDeviceNode
+{
+    public string Name => name;
+    public IDeviceNode? Parent => null;
+    public FamilyRef Family => drv.Family;
+    public DriverRef Driver => drv;
+    public SourceRef Source => new("board.cs", name);
+    public InitLevel Level => InitLevel.Bus;
+    public IEnumerable<ResourceUse> Resources => [];
+    public CValue HwConfig => hwConfig;
+    public CValue FamilyConfig => CNull.Value;
+    public IEnumerable<StorageRequest> Storage => [];
     public void Validate(ValidationContext ctx) { }
 }
 

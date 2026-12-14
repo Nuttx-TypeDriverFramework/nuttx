@@ -82,8 +82,8 @@ typedef struct os_usb_msc_listener
 
 typedef struct os_usb_msc_service_config
 {
-  int      priority;    /* 0 -> default (120) */
-  uint32_t stack_bytes; /* 0 -> default (4096) */
+  int      priority;    /* 0 -> CONFIG_OS_USB_MSC_DEFAULT_SVC_PRIO (120) */
+  uint32_t stack_bytes; /* 0 -> CONFIG_OS_USB_MSC_DEFAULT_SVC_STACK (4096) */
 } os_usb_msc_service_config;
 
 os_result os_usb_msc_open(const os_usb_msc_alias *alias, os_usb_msc *out);
@@ -101,6 +101,7 @@ os_result os_usb_msc_attach_media_path(os_usb_msc msc,
 os_result os_usb_msc_detach_media(os_usb_msc msc, os_deadline deadline);
 
 os_result os_usb_msc_poll_step(os_usb_msc msc, os_deadline deadline);
+/* ISR-safe: cancels pending BOT waits and aborts any active block I/O. */
 os_result os_usb_msc_abort(os_usb_msc msc);
 
 os_result os_usb_msc_service_start(os_usb_msc msc,

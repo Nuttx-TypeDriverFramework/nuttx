@@ -48,8 +48,8 @@ var h723 = STM32H723ZGT6.Chip;
             "V1.3 g_stm32h7_clock_config must emit pll2_p=8u (50 MHz kernel -> 25 MHz f_ADC) and adc_source=STM32H7_ADC_CLK_PLL2P.");
 
         var devicesNode = mainDoc.RootElement.GetProperty("root").GetProperty("nodes").GetProperty("devices");
-        Check(devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() == 34u,
-            "V1.3 board must decode 34 devices (incl. ADC/ADC_STREAM, dual FDCAN, eth0/phy0, ospi0, gfx0).");
+        Check(devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() == 43u,
+            "V1.3 board must decode 43 devices (incl. GPIO, I2C, TIM/PWM, ADC/ADC_STREAM, DAC, TIMER, FDCAN, ETH/PHY, OSPI, GFX2D, CRC, RNG, IWDG, WWDG, RTC).");
 
         var nodes = devicesNode.GetProperty("nodes");
 
@@ -517,6 +517,41 @@ var h723 = STM32H723ZGT6.Chip;
     Check(threwArgNull, "AdcTrigger.TimTrgo(null!) must throw ArgumentNullException.");
 }
 
+// 14. [D4] AdcStreamNodeBase compile-time DMA reachability & IValidatedStorageNode deduplication
+{
+    var clk = CreateH723AdcClockPlan();
+
+    // (a) Unsupported SupportedMasterMask -> OSCFG_DMA_DOMAIN
+    ExpectProfileError("AdcStreamNodeBase unsupported DMA master mask", new CustomAdcBoard(clk,
+    [
+        new SyntheticDmaCheckAdcStreamNode("adc_bad_mask", h723, masterId: 5, supportedMask: 1UL << 1) { RingFrames = 64 }
+    ]), "OSCFG_DMA_DOMAIN");
+
+    // (b) Static .bss ring with DMA master that cannot reach default AXI_SRAM (.bss) -> single OSCFG_DMA_DOMAIN (IValidatedStorageNode dedup)
+    string? unreachErr = null;
+    try
+    {
+        _ = HardwareProfile.From(new CustomAdcBoard(clk,
+        [
+            new SyntheticDmaCheckAdcStreamNode("adc_unreach_bss", h723, masterId: (byte)PartSelection.BdmaMasterId, supportedMask: 1UL << (int)PartSelection.BdmaMasterId)
+            {
+                RingFrames = 64
+            }
+        ]));
+    }
+    catch (InvalidDataException ex)
+    {
+        unreachErr = ex.Message;
+    }
+    Check(unreachErr is not null &&
+          unreachErr.Contains("OSCFG_DMA_DOMAIN", StringComparison.Ordinal) &&
+          unreachErr.Contains("cannot reach default RAM window", StringComparison.Ordinal),
+        $"Expected OSCFG_DMA_DOMAIN unreachable .bss error, got: {unreachErr ?? "<none>"}");
+    int errCount = unreachErr!.Split("OSCFG_DMA_DOMAIN", StringSplitOptions.None).Length - 1;
+    Check(errCount == 1,
+        $"IValidatedStorageNode must deduplicate AdcStream ring storage diagnostics to 1 OSCFG_DMA_DOMAIN error, got {errCount}:\n{unreachErr}");
+}
+
 Console.WriteLine("AdcFamilyChecks passed.");
 
 static H723ClockPlan CreateH723AdcClockPlan() => new()
@@ -641,4 +676,43 @@ sealed class DerivedReservedAdcBoard : DerivedBoard<ReservedAdcMainBoard>
         Alias.Bind("vrefint", "ain_vrefint"),
         Alias.Bind("wave_in", "adc1_wave")
     ];
+}
+
+sealed record SyntheticDmaCheckAdcStreamNode : AdcStreamNodeBase
+{
+    private readonly IChip chip;
+    private readonly DriverRef driver;
+    private readonly byte masterId;
+
+    public SyntheticDmaCheckAdcStreamNode(string name, IChip chip, byte masterId, ulong supportedMask)
+        : base(name)
+    {
+        this.chip = chip;
+        this.masterId = masterId;
+        driver = new DriverRef(
+            Symbol: "synth_adc_stream_drv",
+            Compatible: "test,synth-adc-stream",
+            Header: "<stdint.h>",
+            ConfigSymbol: "SYNTH_ADC_STREAM",
+            Family: AdcStreamFamily.Ref,
+            ConfigSchema: new CStruct(new CType("synth_adc_stream_cfg_t", "<stdint.h>"), [new CField("id", new CInt(0u, CIntKind.U32))]),
+            SupportsPoll: false,
+            SupportsIrq: false,
+            SupportsDma: true,
+            SupportedMasterMask: supportedMask);
+    }
+
+    public override DriverRef Driver => driver;
+    public override InitLevel Level => InitLevel.Bus;
+    public override IEnumerable<ResourceUse> Resources => [];
+    public override CValue HwConfig => new CStruct(driver.ConfigType, [new CField("id", new CInt(0u, CIntKind.U32))]);
+    public override byte ResolutionBits => 16;
+    public override byte ChannelCount => 1;
+    public override byte DmaMasterId => masterId;
+    public override AdcInputMode InputMode => AdcInputMode.SingleEnded;
+    public override uint FullScaleCode => 65535u;
+    public override uint VrefUv => 3_300_000u;
+    public override uint ActualSampleHz => 20_000u;
+    protected override IChip? Chip => chip;
+    public override int GetHashCode() => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this);
 }

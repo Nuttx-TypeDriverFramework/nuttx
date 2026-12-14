@@ -58,13 +58,13 @@
 | `<nuttx/typed/backend/input.h>` | Backend contract for input (`os_input_dev`, `os_input_backend`, `os_input_error_event`). |
 | `<nuttx/typed/backend/jpeg.h>` | Backend contract for jpeg (`os_jpeg_dev`, `os_jpeg_backend`, `os_jpeg_family_config_t`). |
 | `<nuttx/typed/backend/mtd.h>` | Backend contract for mtd (`os_mtd_family_config_t`, `os_mtd_port`, `os_mtd_backend`). |
-| `<nuttx/typed/backend/netdev_bridge.h>` | Backend contract for netdev bridge (`os_netdev_bridge`, `os_netdev_bridge_ops`, `os_netdev_bridge_config`). |
+| `<nuttx/typed/backend/netdev_bridge.h>` | Backend contract for netdev bridge (`os_netdev_bridge_wq`, `os_netdev_bridge`, `os_netdev_bridge_ops`). |
 | `<nuttx/typed/backend/pwm.h>` | Backend contract for pwm (`os_pwm_family_config_t`, `os_pwm_dev`, `os_pwm_backend`). |
 | `<nuttx/typed/backend/rng.h>` | Backend contract for rng (`os_rng_dev`, `os_rng_backend`, `os_rng_family_config_t`). |
 | `<nuttx/typed/backend/rtc.h>` | Backend contract for rtc (`os_rtc_family_config_t`, `os_rtc_backend`, `os_rtc_backend_ops`). |
 | `<nuttx/typed/backend/sdmmc.h>` | Backend contract for sdmmc (`os_sdmmc_bus_width`, `os_sdmmc_timing`, `os_sdmmc_media_policy`). |
 | `<nuttx/typed/backend/spi.h>` | Backend contract for spi (`os_spi_family_config_t`, `os_spi_bus`, `os_spi_backend`). |
-| `<nuttx/typed/backend/surface.h>` | Backend contract for surface (`os_surface_cpu_addr_uptr`, `os_surface_effective_align`, `os_surface_alloc_for_master`). |
+| `<nuttx/typed/backend/surface.h>` | Backend contract for surface (`os_surface_cpu_addr_uptr`, `os_surface_effective_align`, `os_surface_format_align`). |
 | `<nuttx/typed/backend/sync.h>` | Backend contract for sync (`os_typed_sem_wait_deadline`, `os_typed_sem_drain`). |
 | `<nuttx/typed/backend/timer.h>` | Backend contract for timer (`os_timer_dev`, `os_timer_backend`, `os_timer_family_config_t`). |
 | `<nuttx/typed/backend/uart.h>` | Backend contract for uart (`os_uart_rx_mode`, `os_uart_delimiter`, `os_uart_family_config_t`). |
@@ -156,7 +156,7 @@ Public typed block API (`os_block`, `os_block_alias`, `os_block_media_kind`).
   - `os_block_set_listener(os_block blk, os_block_listener *listener, uint32_t event_mask)`
   - `os_block_watch_media(const os_block_alias *alias, os_block_listener *listener, uint32_t event_mask, os_block_media_state *out_initial_state)`
   - `os_block_watch_media_path(const char *path, os_block_listener *listener, uint32_t event_mask, os_block_media_state *out_initial_state)`
-  - `os_block_watch_media_device(const struct os_device_desc *dev, os_block_listener *listener, uint32_t event_mask)`
+  - `os_block_watch_media_device(const struct os_device_desc *dev, os_block_listener *listener, uint32_t event_mask, os_block_media_state *out_initial_state)`
   - `os_block_unwatch_media(const os_block_alias *alias, os_block_listener *listener)`
   - `os_block_unwatch_media_path(const char *path, os_block_listener *listener)`
   - `os_block_unwatch_media_device(const struct os_device_desc *dev, os_block_listener *listener)`
@@ -313,7 +313,7 @@ Public typed dma API (`os_dma_dir`, `os_dma_heap_tier`, `os_dma_alloc_policy`).
   - `os_dma_sync_range(uintptr_t cpu_addr, size_t len, os_dma_sync_op op)`
   - `os_dma_alloc_from_heap(const char *heap_name, size_t bytes, size_t align, uint8_t **out_cpu_addr, uintptr_t *out_dma_addr)`
   - `os_dma_free(uint8_t *cpu_addr)`
-  - `os_dma_update_window_policy(uintptr_t cpu_base, size_t size, uint8_t access, uint8_t cache_policy, uint16_t cache_line_bytes)`
+  - `os_dma_update_window_policy(uintptr_t cpu_base, size_t size, uint8_t access, os_cache_policy cache_policy, uint16_t cache_line_bytes)`
   - `os_dma_heap_count(void)`
   - `os_dma_get_heap_info(uint32_t index, os_dma_heap_info *out, char *name_buf, size_t name_buf_size)`
   - `os_dma_reset_heaps(void)`
@@ -328,9 +328,8 @@ Public typed dma API (`os_dma_dir`, `os_dma_heap_tier`, `os_dma_alloc_policy`).
   - `os_dma_stream_complete_step(os_dma_stream *stream, uint32_t valid_bytes, bool hardware_quiesced)`
   - `os_dma_stream_close(os_dma_stream *stream)`
   - `os_dma_prepare_circular_rx(uint8_t master_id, uint8_t *ring_cpu, uint32_t ring_bytes, uint16_t align_bytes, uint32_t max_step_bytes, uintptr_t *out_bus_addr)`
-  - `os_dma_rearm_circular_rx(const uint8_t *ring_cpu, uint32_t ring_bytes)`
   - `os_dma_invalidate_circular_range(const uint8_t *ring_cpu, uint32_t ring_bytes, uint32_t offset, uint32_t count)`
-  - `os_dma_prepare_fixed_byte(uint8_t master_id, uint8_t dir, uint8_t *local_line, uint32_t local_bytes, uint8_t fill_byte, uint16_t align_bytes, uintptr_t *out_bus_addr, os_dma_mapping *out_fallback_mapping)`
+  - `os_dma_prepare_fixed_byte(uint8_t master_id, os_dma_dir dir, uint8_t *local_line, uint32_t local_bytes, uint8_t fill_byte, uint16_t align_bytes, uintptr_t *out_bus_addr, os_dma_mapping *out_fallback_mapping)`
 
 ## `<nuttx/typed/driver.h>`
 
@@ -548,7 +547,7 @@ Public typed provider API (`os_resource_kind`, `os_provider`, `os_resource`).
 Public typed pwm API (`os_pwm`, `os_pwm_alias`, `os_pwm_polarity`).
 
 - **Types**: `os_pwm`, `os_pwm_alias`, `os_pwm_polarity`, `os_pwm_idle_level`, `os_pwm_info`, `os_pwm_state`
-- **Macros**: `OS_PWM_DUTY_PPM_MAX`, `OS_PWM_FREQ_HZ(hz)`, `OS_PWM_INVALID`
+- **Macros**: `OS_PWM_DUTY_PPM_MAX`, `OS_PWM_INVALID`
 - **Functions**:
   - `os_pwm_open(const os_pwm_alias *alias, os_pwm *out)`
   - `os_pwm_open_path(const char *path, os_pwm *out)`
@@ -659,7 +658,7 @@ Public typed surface API (`os_pixel_format`, `os_surface_flags`, `os_surface_map
 Public typed timer API (`os_timer`, `os_timer_alias`, `os_timer_caps`).
 
 - **Types**: `os_timer`, `os_timer_alias`, `os_timer_caps`, `os_timer_mode`, `os_timer_trgo`, `os_timer_encoder_scale`, `os_timer_dir`, `os_timer_capture_mode`, `os_timer_capture_edge`, `os_timer_event_mask`, `os_timer_error_detail`, `os_timer_event`, `os_timer_listener`, `os_timer_encoder_sample`, `os_timer_capture_sample`, `os_timer_info`, `os_timer_state`
-- **Macros**: `OS_TIMER_DUTY_PPM_MAX`, `OS_TIMER_FREQ_HZ(hz)`, `OS_TIMER_INVALID`, `OS_TIMER_CAP_ALL_MASK`, `OS_TIMER_EV_ALL`
+- **Macros**: `OS_TIMER_DUTY_PPM_MAX`, `OS_TIMER_INVALID`, `OS_TIMER_CAP_ALL_MASK`, `OS_TIMER_EV_ALL`
 - **Functions**:
   - `os_timer_result_detail(os_result res)`
   - `os_timer_open(const os_timer_alias *alias, os_timer *out)`
@@ -691,7 +690,7 @@ Public typed types API (`os_status_code`, `os_error_domain`, `os_init_level`).
 - **Functions**:
   - `os_typed_now_ns(void)`
   - `os_typed_sleep_us(uint32_t us)`
-  - `os_deadline_after_ms(uint32_t ms)`
+  - `os_typed_freq_hz_to_period_ns(uint64_t hz)`
   - `os_typed_deadline_after_ms(uint32_t ms)`
   - `os_typed_deadline_expired(os_deadline dl)`
 
@@ -904,7 +903,7 @@ Header-only static inline adapters binding all 17 event-producing typed families
   - `os_waitset_block_unbind(os_waitset_block *w)`
   - `os_waitset_block_watch_bind(os_waitset *ws, os_waitset_block_watch *w, const os_block_alias *alias, uint32_t event_mask, uint64_t user_key, uint32_t flags, os_block_media_state *out_initial)`
   - `os_waitset_block_watch_bind_path(os_waitset *ws, os_waitset_block_watch *w, const char *path, uint32_t event_mask, uint64_t user_key, uint32_t flags, os_block_media_state *out_initial)`
-  - `os_waitset_block_watch_bind_device(os_waitset *ws, os_waitset_block_watch *w, const struct os_device_desc *dev, uint32_t event_mask, uint64_t user_key, uint32_t flags)`
+  - `os_waitset_block_watch_bind_device(os_waitset *ws, os_waitset_block_watch *w, const struct os_device_desc *dev, uint32_t event_mask, uint64_t user_key, uint32_t flags, os_block_media_state *out_initial)`
   - `os_waitset_block_watch_unbind(os_waitset_block_watch *w)`
 
 ## `<nuttx/typed/wdt.h>`
@@ -932,8 +931,9 @@ Backend contract for adc (`os_adc_family_config_t`, `os_adc_dev`, `os_adc_backen
 
 - **Types**: `os_adc_family_config_t`, `os_adc_dev`, `os_adc_backend`, `os_adc_backend_ops`
 - **Functions**:
-  - `os_adc_backend_register(const os_device_desc *dev, os_adc_backend *hw)`
+  - `os_adc_register_device(const os_device_desc *dev, os_adc_backend *hw)`
   - `os_adc_family_reset(void)`
+  - `os_adc_backend_is_cancelled(const os_adc_backend *hw)`
 
 ## `<nuttx/typed/backend/adc_stream.h>`
 
@@ -941,7 +941,7 @@ Backend contract for adc stream (`os_adc_stream_family_config_t`, `os_adc_stream
 
 - **Types**: `os_adc_stream_family_config_t`, `os_adc_stream_dev`, `os_adc_stream_backend`, `os_adc_stream_backend_ops`
 - **Functions**:
-  - `os_adc_stream_backend_register(const os_device_desc *dev, os_adc_stream_backend *hw)`
+  - `os_adc_stream_register_device(const os_device_desc *dev, os_adc_stream_backend *hw)`
   - `os_adc_stream_family_reset(void)`
   - `os_adc_stream_backend_notify_half(os_adc_stream_dev *dev, bool is_second_half)`
   - `os_adc_stream_backend_notify_error(os_adc_stream_dev *dev, uint32_t flags)`
@@ -952,7 +952,7 @@ Backend contract for block (`os_block_family_config_t`, `os_block_port`, `os_blo
 
 - **Types**: `os_block_family_config_t`, `os_block_port`, `os_block_backend`, `os_block_backend_ops`, `os_block_reset_hook`
 - **Functions**:
-  - `os_block_backend_register(const os_device_desc *dev, os_block_backend *hw)`
+  - `os_block_register_device(const os_device_desc *dev, os_block_backend *hw)`
   - `os_block_backend_notify_event(os_block_port *port, uint32_t events)`
   - `os_block_register_reset_hook(os_block_reset_hook *hook)`
   - `os_block_unregister_reset_hook(os_block_reset_hook *hook)`
@@ -966,7 +966,7 @@ Backend contract for can (`os_can_family_config_t`, `os_can_dev`, `os_can_backen
 
 - **Types**: `os_can_family_config_t`, `os_can_dev`, `os_can_backend`, `os_can_hw_state`, `os_can_backend_ops`
 - **Functions**:
-  - `os_can_backend_register(const os_device_desc *dev, os_can_backend *hw)`
+  - `os_can_register_device(const os_device_desc *dev, os_can_backend *hw)`
   - `os_can_family_reset(void)`
   - `os_can_backend_notify_rx(os_can_dev *dev, const os_can_frame *frame)`
   - `os_can_backend_notify_tx_space(os_can_dev *dev, uint32_t completed_count)`
@@ -976,7 +976,7 @@ Backend contract for can (`os_can_family_config_t`, `os_can_dev`, `os_can_backen
 
 Transport-agnostic byte-stream contract for /dev/console (zero void*).
 
-- **Types**: `os_console_rx_listener`, `os_console_transport_caps`, `os_console_transport_ops`
+- **Types**: `os_console_rx_listener`, `os_console_transport_caps`, `os_console_transport_ctx`, `os_console_transport_ops`
 
 ## `<nuttx/typed/backend/crc.h>`
 
@@ -994,7 +994,7 @@ Backend contract for dac (`os_dac_dev`, `os_dac_backend`, `os_dac_family_config_
 - **Types**: `os_dac_dev`, `os_dac_backend`, `os_dac_family_config_t`, `os_dac_backend_ops`
 - **Functions**:
   - `os_dac_unpack_output_mode(uint32_t packed, uint8_t ch)`
-  - `os_dac_backend_register(const os_device_desc *dev, os_dac_backend *hw)`
+  - `os_dac_register_device(const os_device_desc *dev, os_dac_backend *hw)`
   - `os_dac_family_reset(void)`
   - `os_dac_backend_notify_stream_event(os_dac_dev *dev, uint32_t events)`
 
@@ -1016,7 +1016,7 @@ Backend contract for eth (`os_eth_family_config_t`, `os_eth_dev`, `os_eth_backen
 
 - **Types**: `os_eth_family_config_t`, `os_eth_dev`, `os_eth_backend`, `os_phy_backend`, `os_phy_link_status`, `os_phy_info`, `os_phy_backend_ops`, `os_eth_backend_ops`
 - **Functions**:
-  - `os_eth_backend_register(const os_device_desc *dev, os_eth_backend *hw)`
+  - `os_eth_register_device(const os_device_desc *dev, os_eth_backend *hw)`
   - `os_eth_find_by_device(const os_device_desc *dev)`
   - `os_eth_mdio_read(os_eth_dev *eth_dev, uint8_t phy_addr, uint8_t reg, uint16_t *out_val)`
   - `os_eth_mdio_write(os_eth_dev *eth_dev, uint8_t phy_addr, uint8_t reg, uint16_t val)`
@@ -1043,8 +1043,8 @@ Backend contract for gpio (`os_gpio_phys_edge`, `os_gpio_family_config_t`, `os_g
 
 - **Types**: `os_gpio_phys_edge`, `os_gpio_family_config_t`, `os_gpio_dev`, `os_gpio_backend`, `os_gpio_backend_ops`
 - **Functions**:
-  - `os_gpio_backend_register(const os_device_desc *dev, os_gpio_backend *hw)`
-  - `os_gpio_backend_irq_event(os_gpio_dev *line, bool current_phys_high)`
+  - `os_gpio_register_device(const os_device_desc *dev, os_gpio_backend *hw)`
+  - `os_gpio_backend_irq_event(os_gpio_dev *line, os_gpio_phys_edge latched_edge, bool current_phys_high)`
   - `os_gpio_family_reset(void)`
 
 ## `<nuttx/typed/backend/i2c.h>`
@@ -1054,7 +1054,7 @@ Backend contract for i2c (`os_i2c_family_config_t`, `os_i2c_step_flags`, `os_i2c
 - **Types**: `os_i2c_family_config_t`, `os_i2c_step_flags`, `os_i2c_step_desc`, `os_i2c_bus`, `os_i2c_backend`, `os_i2c_backend_ops`
 - **Macros**: `OS_I2C_DMA_MIN_BYTES`
 - **Functions**:
-  - `os_i2c_backend_register(const os_device_desc *dev, os_i2c_backend *hw)`
+  - `os_i2c_register_device(const os_device_desc *dev, os_i2c_backend *hw)`
   - `os_i2c_backend_step_done(os_i2c_bus *bus, os_result status)`
   - `os_i2c_family_reset(void)`
 
@@ -1087,16 +1087,16 @@ Backend contract for mtd (`os_mtd_family_config_t`, `os_mtd_port`, `os_mtd_backe
 
 - **Types**: `os_mtd_family_config_t`, `os_mtd_port`, `os_mtd_backend`, `os_mtd_backend_ops`
 - **Functions**:
-  - `os_mtd_backend_register(const os_device_desc *dev, os_mtd_backend *hw)`
+  - `os_mtd_register_device(const os_device_desc *dev, os_mtd_backend *hw)`
   - `os_mtd_backend_is_closing(const os_mtd_port *port)`
   - `os_mtd_family_reset(void)`
 
 ## `<nuttx/typed/backend/netdev_bridge.h>`
 
-Backend contract for netdev bridge (`os_netdev_bridge`, `os_netdev_bridge_ops`, `os_netdev_bridge_config`).
+Backend contract for netdev bridge (`os_netdev_bridge_wq`, `os_netdev_bridge`, `os_netdev_bridge_ops`).
 
-- **Types**: `os_netdev_bridge`, `os_netdev_bridge_ops`, `os_netdev_bridge_config`, `os_netdev_bridge_state`
-- **Macros**: `CONFIG_OS_NETDEV_BRIDGE_MAX_TX_SLOTS`, `OS_NETDEV_BRIDGE_MAX_TX_SLOTS`
+- **Types**: `os_netdev_bridge_wq`, `os_netdev_bridge`, `os_netdev_bridge_ops`, `os_netdev_bridge_config`, `os_netdev_bridge_state`
+- **Macros**: `CONFIG_OS_NETDEV_BRIDGE_MAX_TX_SLOTS`, `OS_NETDEV_BRIDGE_MAX_TX_SLOTS`, `OS_NETDEV_BRIDGE_MAX_RX_QUOTA`
 - **Functions**:
   - `os_netdev_bridge_is_valid_prefix(const char *prefix)`
   - `os_netdev_bridge_is_registered(const os_netdev_bridge *bridge)`
@@ -1113,7 +1113,7 @@ Backend contract for pwm (`os_pwm_family_config_t`, `os_pwm_dev`, `os_pwm_backen
 
 - **Types**: `os_pwm_family_config_t`, `os_pwm_dev`, `os_pwm_backend`, `os_pwm_backend_ops`
 - **Functions**:
-  - `os_pwm_backend_register(const os_device_desc *dev, os_pwm_backend *hw)`
+  - `os_pwm_register_device(const os_device_desc *dev, os_pwm_backend *hw)`
   - `os_pwm_family_reset(void)`
 
 ## `<nuttx/typed/backend/rng.h>`
@@ -1135,7 +1135,6 @@ Backend contract for rtc (`os_rtc_family_config_t`, `os_rtc_backend`, `os_rtc_ba
   - `os_rtc_family_reset(void)`
   - `os_rtc_post_boot(void)`
   - `os_rtc_backend_on_alarm(os_rtc_backend *backend, uint8_t alarm_id)`
-  - `os_rtc_host_set_clock_hook(os_rtc_host_clock_settime_fn fn)`
 
 ## `<nuttx/typed/backend/sdmmc.h>`
 
@@ -1156,18 +1155,19 @@ Backend contract for spi (`os_spi_family_config_t`, `os_spi_bus`, `os_spi_backen
 - **Types**: `os_spi_family_config_t`, `os_spi_bus`, `os_spi_backend`, `os_spi_backend_ops`
 - **Macros**: `OS_SPI_POLL_FASTPATH_BYTES`
 - **Functions**:
-  - `os_spi_backend_register(const os_device_desc *dev, os_spi_backend *hw)`
+  - `os_spi_register_device(const os_device_desc *dev, os_spi_backend *hw)`
   - `os_spi_backend_transfer_done(os_spi_bus *bus, os_result status)`
   - `os_spi_family_reset(void)`
 
 ## `<nuttx/typed/backend/surface.h>`
 
-Backend contract for surface (`os_surface_cpu_addr_uptr`, `os_surface_effective_align`, `os_surface_alloc_for_master`).
+Backend contract for surface (`os_surface_cpu_addr_uptr`, `os_surface_effective_align`, `os_surface_format_align`).
 
-- **Macros**: `OS_SURFACE_MAP_STATE_NONE`, `OS_SURFACE_MAP_STATE_RW`, `OS_SURFACE_MAP_STATE_RO`, `OS_SURFACE_VALID_FLAGS`
+- **Macros**: `OS_SURFACE_MAP_STATE_NONE`, `OS_SURFACE_MAP_STATE_RW`, `OS_SURFACE_MAP_STATE_RO`, `OS_SURFACE_VALID_FLAGS`, `OS_PIXEL_FMT_KNOWN_MASK`
 - **Functions**:
   - `os_surface_cpu_addr_uptr(const os_surface *s)`
   - `os_surface_effective_align(uint32_t hw_align_bytes)`
+  - `os_surface_format_align(uint32_t hw_align_bytes, os_pixel_format fmt)`
   - `os_surface_alloc_for_master(uint8_t master_id, os_dma_alloc_policy policy, uint16_t hw_align_bytes, const os_surface_spec *spec, uint8_t extra_flags, uint8_t domain, os_surface *out_surf)`
   - `os_surface_wrap_for_master(uint8_t master_id, uint16_t hw_align_bytes, uint8_t *cpu_addr, uint32_t size_bytes, uint32_t stride_bytes, const os_surface_spec *spec, uint8_t extra_flags, uint8_t domain, os_surface *out_surf)`
   - `os_surface_free_internal(os_surface *s, uint8_t domain)`
@@ -1197,6 +1197,7 @@ Backend contract for timer (`os_timer_dev`, `os_timer_backend`, `os_timer_family
   - `os_timer_hw_notify_expire(os_timer_backend *hw, bool oneshot_stopped)`
   - `os_timer_hw_notify_overflow(os_timer_backend *hw, uint64_t raw_cnt)`
   - `os_timer_hw_notify_capture(os_timer_backend *hw, const os_timer_capture_sample *sample, bool overcaptured)`
+  - `os_timer_hw_notify_overcapture(os_timer_backend *hw)`
 
 ## `<nuttx/typed/backend/uart.h>`
 
@@ -1204,7 +1205,7 @@ Backend contract for uart (`os_uart_rx_mode`, `os_uart_delimiter`, `os_uart_fami
 
 - **Types**: `os_uart_rx_mode`, `os_uart_delimiter`, `os_uart_family_config_t`, `os_uart_port`, `os_uart_backend`, `os_uart_backend_ops`
 - **Functions**:
-  - `os_uart_backend_register(const os_device_desc *dev, os_uart_backend *hw)`
+  - `os_uart_register_device(const os_device_desc *dev, os_uart_backend *hw)`
   - `os_uart_backend_rx_free_space(const os_uart_port *port)`
   - `os_uart_backend_rx_push(os_uart_port *port, const uint8_t *data, uint32_t len, uint32_t flags)`
   - `os_uart_backend_rx_event(os_uart_port *port, uint32_t flags)`
@@ -1220,12 +1221,13 @@ Backend contract for usb dev (`os_usb_dev_family_config_t`, `os_usb_dev_port`, `
 - **Types**: `os_usb_dev_family_config_t`, `os_usb_dev_port`, `os_usb_udc_backend`, `os_usb_function`, `os_usb_udc_backend_ops`, `os_usb_function_ops`
 - **Macros**: `CONFIG_OS_USB_DEV_MAX_FUNCTIONS`, `CONFIG_OS_USB_DEV_MAX_SERIAL_LEN`, `OS_USB_DEV_MAX_ENDPOINTS`, `OS_USB_DEV_MAX_FUNCTIONS`, `OS_USB_DEV_MAX_SERIAL_LEN`, `OS_USB_SETUP_PKT_BYTES`
 - **Functions**:
-  - `os_usb_udc_register(const os_device_desc *dev, os_usb_udc_backend *hw)`
+  - `os_usb_dev_register_device(const os_device_desc *dev, os_usb_udc_backend *hw)`
   - `os_usb_udc_on_reset(os_usb_dev_port *port, os_usb_speed speed)`
   - `os_usb_udc_on_disconnect(os_usb_dev_port *port)`
   - `os_usb_udc_on_suspend(os_usb_dev_port *port)`
   - `os_usb_udc_on_resume(os_usb_dev_port *port)`
-  - `os_usb_udc_on_setup(os_usb_dev_port *port, const uint8_t *setup_8b)`
+  - `os_usb_udc_on_setup(os_usb_dev_port *port, const uint8_t setup_8b[OS_USB_SETUP_PKT_BYTES])`
+  - `os_usb_udc_on_setup_dma(os_usb_dev_port *port, uintptr_t setup_bus_addr)`
   - `os_usb_udc_on_ep_in_done(os_usb_dev_port *port, uint8_t ep_in, uint32_t xferred)`
   - `os_usb_udc_on_ep_out_done(os_usb_dev_port *port, uint8_t ep_out, uint32_t xferred)`
   - `os_usb_dev_family_reset(void)`
@@ -1238,12 +1240,13 @@ Backend contract for usb dev (`os_usb_dev_family_config_t`, `os_usb_dev_port`, `
   - `os_usb_dev_unregister_function(os_usb_dev_port *port, os_usb_function *fn)`
   - `os_usb_dev_get_speed(const os_usb_dev_port *port)`
   - `os_usb_dev_is_configured(const os_usb_dev_port *port)`
-  - `os_usb_dev_ep_open(os_usb_dev_port *port, os_usb_function *owner, uint8_t ep_addr, os_usb_ep_type type, uint16_t mps)`
-  - `os_usb_dev_ep_close(os_usb_dev_port *port, uint8_t ep_addr)`
-  - `os_usb_dev_ep_tx(os_usb_dev_port *port, uint8_t ep_in, const uint8_t *buf, uint32_t len)`
-  - `os_usb_dev_ep_rx(os_usb_dev_port *port, uint8_t ep_out, uint8_t *buf, uint32_t max_len)`
-  - `os_usb_dev_ep_stall(os_usb_dev_port *port, uint8_t ep_addr, bool stall)`
-  - `os_usb_dev_ep_abort(os_usb_dev_port *port, uint8_t ep_addr)`
+  - `os_usb_dev_uses_dma(const os_usb_dev_port *port)`
+  - `os_usb_dev_ep_open(os_usb_dev_port *port, os_usb_function *owner, uint8_t ep_addr, os_usb_ep_type type, uint16_t mps, uint32_t *out_ep_gen)`
+  - `os_usb_dev_ep_close(os_usb_dev_port *port, uint8_t ep_addr, uint32_t ep_gen)`
+  - `os_usb_dev_ep_tx(os_usb_dev_port *port, uint8_t ep_in, uint32_t ep_gen, const uint8_t *buf, uint32_t len)`
+  - `os_usb_dev_ep_rx(os_usb_dev_port *port, uint8_t ep_out, uint32_t ep_gen, uint8_t *buf, uint32_t max_len)`
+  - `os_usb_dev_ep_stall(os_usb_dev_port *port, uint8_t ep_addr, uint32_t ep_gen, bool stall)`
+  - `os_usb_dev_ep_abort(os_usb_dev_port *port, uint8_t ep_addr, uint32_t ep_gen)`
 
 ## `<nuttx/typed/backend/wdt.h>`
 
@@ -1341,6 +1344,7 @@ Static storage definition `struct os_jpeg_dev` (restricted to generated `typed_f
 Static storage definition `struct os_mtd_port` (restricted to generated `typed_firmware.c` and MTD family runtime).
 
 - **Types**: `struct os_mtd_port`, `os_mtd_dev`
+- **Macros**: `OS_MTD_SYNC_STORAGE_WORDS`
 
 ## `<nuttx/typed/backend/pwm_storage.h>`
 

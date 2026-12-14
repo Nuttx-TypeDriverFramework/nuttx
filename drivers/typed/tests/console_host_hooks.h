@@ -1,13 +1,39 @@
-#ifndef __DRIVERS_TYPED_CONSOLE_HOST_HOOKS_H
-#define __DRIVERS_TYPED_CONSOLE_HOST_HOOKS_H
+#ifndef __DRIVERS_TYPED_TESTS_CONSOLE_HOST_HOOKS_H
+#define __DRIVERS_TYPED_TESTS_CONSOLE_HOST_HOOKS_H
 
-/* Host-only test hooks included strictly when OS_CONSOLE_HOST_TEST is set.
- * Keeps production console.c free of test teardown/capture code while
- * typed_console_transport links console.c directly.
+/* Host-only test hooks compiled strictly through tests/console_host_tu.c so
+ * production console.c contains zero host-test scaffolding.
  */
 
-void os_console_host_set_lowputc(void (*fn)(uint8_t ch));
-ssize_t os_console_host_syslog_write(const char *buf, size_t buflen);
+#include <drivers/typed/tests/console_host_api.h>
+
+typedef void (*console_host_lowputc_fn)(uint8_t ch);
+
+static console_host_lowputc_fn g_host_lowputc;
+static FAR syslog_channel_t *g_host_syslog_channel;
+
+int up_putc(int ch)
+{
+  console_host_lowputc_fn fn =
+    __atomic_load_n(&g_host_lowputc, __ATOMIC_ACQUIRE);
+
+  if (fn != NULL)
+    {
+      fn((uint8_t)ch);
+    }
+  return ch;
+}
+
+int syslog_channel_register(FAR syslog_channel_t *channel)
+{
+  __atomic_store_n(&g_host_syslog_channel, channel, __ATOMIC_RELEASE);
+  return 0;
+}
+
+void os_console_host_set_lowputc(void (*fn)(uint8_t ch))
+{
+  __atomic_store_n(&g_host_lowputc, fn, __ATOMIC_RELEASE);
+}
 
 void os_console_host_reset(void)
 {
@@ -31,23 +57,19 @@ void os_console_host_reset(void)
       s_sync_inited = true;
     }
 
-#ifdef CONFIG_OS_CONSOLE
-  console_tx_lock_force();
-#else
   os_typed_mutex_lock_force(&g_console.tx_lock);
-#endif
   os_typed_mutex_lock_force(&g_console.rx_lock);
 
 #ifdef CONFIG_OS_CONSOLE
-  (void)atomic_fetch_add_explicit(&g_host_session_epoch, 1u,
-                                  memory_order_release);
+  g_console.session_epoch++;
   if (console_is_handed_off())
     {
       old_ops = g_console.ops;
       old_handle = g_console.handle;
       old_has_listener = g_console.rx_has_listener;
     }
-  atomic_store_explicit(&g_console.handed_off, false, memory_order_release);
+  __atomic_store_n(&g_console.handed_off, false, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_console.handoff_in_progress, false, __ATOMIC_RELEASE);
   g_console.ops = NULL;
   g_console.handle = 0u;
   g_console.rx_len = 0u;
@@ -55,18 +77,20 @@ void os_console_host_reset(void)
   g_console.rx_disabled = false;
   g_console.rx_has_listener = false;
   g_console.rx_blocking_read = false;
+  g_console.rx_maybe_more = false;
   memset(g_console.tx_buf, 0, sizeof(g_console.tx_buf));
   memset(g_console.rx_buf, 0, sizeof(g_console.rx_buf));
   memset(g_console.src_span_bits, 0, sizeof(g_console.src_span_bits));
 #else
-  atomic_store_explicit(&g_console.handed_off, false, memory_order_release);
+  __atomic_store_n(&g_console.handed_off, false, __ATOMIC_RELEASE);
 #endif
   g_console.tc = k_default_termios;
-  atomic_store_explicit(&g_console.oflag, k_default_termios.c_oflag,
-                        memory_order_release);
+  __atomic_store_n(&g_console.oflag, k_default_termios.c_oflag,
+                   __ATOMIC_RELEASE);
   g_console.escape = 0u;
   g_console.early_registered = false;
-  atomic_store_explicit(&g_host_lowputc, NULL, memory_order_release);
+  os_console_host_set_lowputc(NULL);
+  __atomic_store_n(&g_host_syslog_channel, NULL, __ATOMIC_RELEASE);
 
   flags = spin_lock_irqsave(&g_console.poll_lock);
   memset(g_console.fds, 0, sizeof(g_console.fds));
@@ -76,27 +100,27 @@ void os_console_host_reset(void)
     {
     }
   (void)nxmutex_unlock(&g_console.rx_lock);
+  (void)nxmutex_unlock(&g_console.tx_lock);
 
 #ifdef CONFIG_OS_CONSOLE
-  console_tx_unlock();
   if (old_ops != NULL && old_handle != 0u)
     {
       if (old_has_listener && old_ops->set_rx_listener != NULL)
         {
-          (void)old_ops->set_rx_listener(old_handle, NULL);
+          (void)old_ops->set_rx_listener(&g_console.transport_ctx, old_handle,
+                                         NULL);
         }
       if (old_ops->close != NULL)
         {
           (void)old_ops->close(
-              old_handle,
-              os_typed_deadline_after_ms(CONSOLE_CLOSE_TIMEOUT_MS));
+            &g_console.transport_ctx, old_handle,
+            os_typed_deadline_after_ms(CONSOLE_CLOSE_TIMEOUT_MS));
         }
       while (nxsem_trywait(&g_console.rx_sem) == 0)
         {
         }
     }
-#else
-  (void)nxmutex_unlock(&g_console.tx_lock);
+  memset(&g_console.transport_ctx, 0, sizeof(g_console.transport_ctx));
 #endif
 }
 
@@ -105,14 +129,16 @@ const struct file_operations *os_console_host_fops(void)
   return &g_console_fops;
 }
 
-void os_console_host_set_lowputc(void (*fn)(uint8_t ch))
-{
-  atomic_store_explicit(&g_host_lowputc, fn, memory_order_release);
-}
-
 ssize_t os_console_host_syslog_write(const char *buf, size_t buflen)
 {
-#ifdef CONFIG_OS_CONSOLE
+#if defined(CONFIG_OS_CONSOLE) && defined(CONFIG_SYSLOG_REGISTER)
+  FAR syslog_channel_t *ch =
+    __atomic_load_n(&g_host_syslog_channel, __ATOMIC_ACQUIRE);
+
+  if (ch != NULL && ch->sc_ops != NULL && ch->sc_ops->sc_write != NULL)
+    {
+      return ch->sc_ops->sc_write(ch, buf, buflen);
+    }
   return console_syslog_write_bytes(buf, buflen);
 #else
   (void)buf;
@@ -121,4 +147,4 @@ ssize_t os_console_host_syslog_write(const char *buf, size_t buflen)
 #endif
 }
 
-#endif /* __DRIVERS_TYPED_CONSOLE_HOST_HOOKS_H */
+#endif /* __DRIVERS_TYPED_TESTS_CONSOLE_HOST_HOOKS_H */

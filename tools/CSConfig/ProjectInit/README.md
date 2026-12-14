@@ -5,13 +5,13 @@ Windows 上需要 Python 3.10 或更新版本、.NET 10 SDK、CMake 和 Ninja。
 ## 注册、初始化、配置与构建
 
 ```powershell
-$sdk = 'D:/Project/ICS_NUTTX_NATIVEAOT_CUSTOMER'
+$sdk = '<path-to-workspace>'
 $cli = "$sdk/nuttx/tools/CSConfig/ProjectInit/project.py"
-python -B $cli register "$sdk/nuttx" "$sdk/apps" "$sdk/modules/ST" "$sdk/modules/Memory" "$sdk/modules/Network" "$sdk/modules/ICS"
+python -B $cli register "$sdk/nuttx" "$sdk/apps" "$sdk/modules/Acme" "$sdk/modules/Memory" "$sdk/modules/Network" "$sdk/modules/Vendor"
 python -B $cli list --modules
 
-$product = "$env:TEMP/MyH723Product"
-python -B $cli init $product --kernel NuttX-ICS@1.0.0 --apps NuttX-Apps@1.0.0 --board ICS.stm32h723zg --config nsh
+$product = "$env:TEMP/MyProduct"
+python -B $cli init $product --kernel NuttX-Kernel@1.0.0 --apps NuttX-Apps@1.0.0 --board Vendor.myboard --config nsh
 cmake -S $product -B "$product/build" -G Ninja
 cmake --build "$product/build" --target menuconfig
 cmake --build "$product/build" --target dtb
@@ -41,16 +41,16 @@ cmake --build "$product/build"
 
 ### 2. `module.json`（极简自包含）
 
-模块目录中的 `module.json` 声明规范发布者身份 `id`（强制以所属包名 `<PackageId>.` 为前缀，如 `ST.stm32h7`、`Memory.w25qxx`、`ICS.stm32h723zg`）、`kind`（`soc` / `board` / `driver` / `service`）以及可选字符串数组 `depends`（如 `["ST.stm32h7", "Memory.w25qxx", "Network.yt8512h"]`，支持 `"<id> >=<ver>"` 最低版本约束）：
+模块目录中的 `module.json` 声明规范发布者身份 `id`（强制以所属包名 `<PackageId>.` 为前缀，如 `Acme.soc1`、`Memory.norflash`、`Vendor.myboard`）、`kind`（`soc` / `board` / `driver` / `service`）以及可选字符串数组 `depends`（如 `["Acme.soc1", "Memory.norflash", "Network.ethphy"]`，支持 `"<id> >=<ver>"` 最低版本约束）：
 
 ```json
 {
-  "id": "ICS.stm32h723zg",
+  "id": "Vendor.myboard",
   "kind": "board",
   "depends": [
-    "ST.stm32h7",
-    "Memory.w25qxx",
-    "Network.yt8512h"
+    "Acme.soc1",
+    "Memory.norflash",
+    "Network.ethphy"
   ]
 }
 ```
@@ -65,7 +65,7 @@ cmake --build "$product/build"
 
 `init` 在空目录中创建极简 `CMakeLists.txt`（引入注册表根的 `csconfig-bootstrap.cmake` 并调用 `csconfig_project()`）与 `csconfig-project.json`。也可运行 `python -B $cli init $product` 交互选择：
 
-- 内置 sim 参数为 `--board sim --config nsh`（在工程文件中记为 `{"id": "NuttX-ICS.sim", "profile": "nsh"}`）。
+- 内置 sim 参数为 `--board sim --config nsh`（在工程文件中记为 `{"id": "NuttX-Kernel.sim", "profile": "nsh"}`）。
 - 存在同名包多版本时，通过 `<PackageId>@<version>` 或 `<PackageId>.<slug>@<version>` 显式消歧。
 - 可选功能模块通过 `--feature` 加入，工程文件在 `features` 数组中记录规范模块 ID 并锁定其提供包版本。
 
@@ -73,15 +73,15 @@ cmake --build "$product/build"
 
 ```json
 {
-  "kernel": { "id": "NuttX-ICS", "version": "1.0.0" },
+  "kernel": { "id": "NuttX-Kernel", "version": "1.0.0" },
   "apps": { "id": "NuttX-Apps", "version": "1.0.0" },
   "packages": {
-    "ICS": "1.0.0",
+    "Acme": "1.0.0",
     "Memory": "1.0.0",
     "Network": "1.0.0",
-    "ST": "1.0.0"
+    "Vendor": "1.0.0"
   },
-  "board": { "id": "ICS.stm32h723zg", "profile": "nsh" }
+  "board": { "id": "Vendor.myboard", "profile": "nsh" }
 }
 ```
 
@@ -107,11 +107,11 @@ Windows 默认将注册表保存在 `%LOCALAPPDATA%/NuttX/cmake-packages/csconfi
 - `relocate <dir>...`：原路径已移走时，原子替换登记路径（批次中任一包校验失败则回滚整个批次）：
 
 ```powershell
-python -B $cli relocate "$sdk/modules/ST" "$sdk/modules/ICS"
+python -B $cli relocate "$sdk/modules/Acme" "$sdk/modules/Vendor"
 python -B $cli list modules --modules
 ```
 
-## H723 独立产物生成、CLI 与固件构建
+## 独立产物生成、CLI 与固件构建
 
 便携工程在 `cmake -S` 时仅准备宿主工具并初始化工作区描述符，不预先写出 `.config`、`config.h` 或 `generated/typed/*`，且配置阶段无需交叉编译器。可按需独立运行以下构建目标：
 
@@ -130,7 +130,7 @@ $userFile = "$build/product.csconfig"
 '{"CONFIG_SYSTEM_DD": false}' | Set-Content -Encoding utf8 "$product/edits.json"
 & $hostCli --host nuttx save-user --workspace $build --output $userFile --edits "$product/edits.json"
 & $hostCli --host nuttx save-baseline --workspace $build
-& $hostCli --host nuttx decode-dtb "$build/dtb/ics-stm32h723zg.dtb" --output "$build/board.decoded.json"
+& $hostCli --host nuttx decode-dtb "$build/dtb/myboard.dtb" --output "$build/board.decoded.json"
 ```
 
 固件始终走唯一启动路径：主板与衍生板均输出 100% 纯标准 FDT（`0xd00dfeed`），主板默认 DTB 内嵌进固件，外部 DTB 及烧录用 `.hex` 统一输出到 `build/dtb/`（按字节级 Write-If-Changed 更新）。
@@ -138,7 +138,7 @@ $userFile = "$build/product.csconfig"
 在 Monorepo 源码根直接构建时，无需预先注册 SQLite 注册表，直接执行：
 
 ```powershell
-cmake -S . -B build -G Ninja -DBOARD=ics-stm32h723zg
+cmake -S . -B build -G Ninja -DBOARD=myboard
 cmake --build build --target menuconfig
 cmake --build build --target dtb
 cmake --build build

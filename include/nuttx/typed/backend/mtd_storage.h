@@ -14,6 +14,8 @@
 extern "C" {
 #endif
 
+#define OS_MTD_SYNC_STORAGE_WORDS (sizeof(uintptr_t) == 4u ? 20u : 28u)
+
 struct os_mtd_port
 {
   const os_device_desc *dev;
@@ -23,13 +25,9 @@ struct os_mtd_port
   uint64_t write_bytes;
   uint64_t erase_bytes;
   uint32_t error_count;
-  bool initialized;
-  _Alignas(uint64_t) uint64_t sync_storage[32];
+  _Alignas(uint64_t) uint64_t sync_storage[OS_MTD_SYNC_STORAGE_WORDS];
 };
 
-_Static_assert(sizeof(((struct os_mtd_port *)0)->sync_storage) ==
-                 32u * sizeof(uint64_t),
-               "os_mtd_port.sync_storage must be 256 bytes");
 _Static_assert((offsetof(struct os_mtd_port, sync_storage) %
                  _Alignof(uint64_t)) == 0u,
                "os_mtd_port.sync_storage must be 8-byte aligned");

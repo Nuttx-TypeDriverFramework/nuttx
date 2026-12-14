@@ -9,7 +9,7 @@
 
 ## 决策
 
-1. **完整总线矩阵建模与实况核验**：芯片模型生成包含 `cpu_base`、`dma_base`、`size`、`master_mask`、读写权限与 `cache_policy` 的 `os_memory_window` 表；启动期 `stm32h7_query_sram_cache_policy` 实时回读 `SCB` 与 `MPU` 寄存器核验各窗口生效策略，出现半截重叠立即返回 `OS_CONFIG_CONFLICT`。
+1. **完整总线矩阵建模与实况核验**：芯片模型生成包含 `cpu_base`、`dma_base`、`size`、`master_mask`、读写权限与 `cache_policy` 的 `os_memory_window` 表；启动期 `stm32h7_query_mpu_window_policy` 实时回读 `SCB` 与 `MPU` 寄存器核验各窗口生效策略，出现半截重叠立即返回 `OS_CONFIG_CONFLICT`。
 2. **全可缓存内存下的 Cache Line 独占隔离与内部对齐池（已由 [ADR-005](ADR-005-framework-managed-dma-ioc-and-split-backend-ops.md) 取代旧 Non-Cacheable 链接段方案）**：全片保持标准可缓存内存布局，无需在链接脚本中单独切分 Non-Cacheable 段；内核 Bounce 槽与流式接收微环均采用普通可缓存 `.bss` 内的 `_Alignas(cache_line_bytes)` 独占对齐块，通过显式 `Clean` / `Invalidate` 与“循环接收期 CPU 只读不写”铁律消除脏行写回与同行污染。
 3. **调用者缓冲区统一决策矩阵（`os_dma_prepare_tx` / `os_dma_prepare_rx` / `os_dma_stream`）**：
    - **TX**：可读可达 Non-Cacheable / Write-Through（含 Flash `.rodata`）零拷贝直传；Write-Back 执行 `Clean` 后零拷贝直传；不可达域（如 `DTCM`）经所属主控域 Bounce 槽分片搬运。

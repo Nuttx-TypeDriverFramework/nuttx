@@ -18,13 +18,23 @@ public sealed class NuttXFirmwareGenerator : IFirmwareGenerator
         if (request.Hardware is not NuttXLoadedHardware nuttxHw)
             throw new ArgumentException("Expected NuttXLoadedHardware.", nameof(request));
 
-        var bundle = PlatformArtifacts.BuildBundle(nuttxHw.Profile);
-
         string hwCmake = Path.Combine(request.Workspace.WorkspaceDirectory, "hardware.cmake");
-        ArtifactStaging.WriteIfChanged(hwCmake, FormatHardwareCmake(bundle));
-        PlatformArtifacts.Write(request.Workspace.WorkspaceDirectory, bundle);
-        if (!string.IsNullOrWhiteSpace(request.DtbOutputDirectory))
-            PlatformArtifacts.WriteDtbBundle(request.DtbOutputDirectory, bundle);
+        FirmwareArtifactBundle bundle;
+        try
+        {
+            bundle = PlatformArtifacts.BuildBundle(nuttxHw.Profile);
+            PlatformArtifacts.Write(request.Workspace.WorkspaceDirectory, bundle);
+            if (!string.IsNullOrWhiteSpace(request.DtbOutputDirectory))
+                PlatformArtifacts.WriteDtbBundle(request.DtbOutputDirectory, bundle);
+            ArtifactStaging.WriteIfChanged(hwCmake, FormatHardwareCmake(bundle));
+        }
+        catch
+        {
+            Invalidate(request.Workspace);
+            if (!string.IsNullOrWhiteSpace(request.DtbOutputDirectory))
+                WorkspacePublication.TryInvalidate(() => ArtifactStaging.InvalidateDirectory(request.DtbOutputDirectory));
+            throw;
+        }
 
         string outputDir = PlatformArtifacts.OutputDirectory(request.Workspace.WorkspaceDirectory);
         string[] files = Directory.Exists(outputDir)
@@ -38,9 +48,8 @@ public sealed class NuttXFirmwareGenerator : IFirmwareGenerator
     {
         ArgumentNullException.ThrowIfNull(workspace);
         string hwCmake = Path.Combine(workspace.WorkspaceDirectory, "hardware.cmake");
-        if (File.Exists(hwCmake))
-            File.Delete(hwCmake);
-        PlatformArtifacts.Invalidate(workspace.WorkspaceDirectory);
+        WorkspacePublication.TryDeleteFile(hwCmake);
+        WorkspacePublication.TryInvalidate(() => PlatformArtifacts.Invalidate(workspace.WorkspaceDirectory));
     }
 
     public string ComputeInputsDigest(IWorkspaceSession workspace)

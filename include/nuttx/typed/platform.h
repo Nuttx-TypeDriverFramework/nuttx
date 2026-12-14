@@ -77,6 +77,7 @@ typedef struct os_dtb_field_desc
   uint16_t subfield_count;
   uint16_t elem_size;
   uint16_t max_count;
+  uint16_t count_field_idx_plus1;
 } os_dtb_field_desc;
 
 #define OS_FAMILY_FLAG_SESSION_PARKED  UINT8_C(1u << 0)
@@ -94,6 +95,7 @@ typedef struct os_family_entry
   const os_dtb_field_desc *family_fields;
   uint16_t family_field_count;
   uint8_t flags;
+  uint32_t dev_align;
   uint8_t *dev_pool;
   uint32_t dev_stride;
   uint32_t dev_capacity;

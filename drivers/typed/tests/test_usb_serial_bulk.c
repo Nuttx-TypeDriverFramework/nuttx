@@ -48,11 +48,6 @@ _Static_assert(OS_FAMILY_USB_BULK == 8u, "OS_FAMILY_USB_BULK must be 8u");
  * Mock Clock / IRQ Providers
  * ========================================================================= */
 
-struct mock_prov_cfg
-{
-  uint32_t id;
-};
-
 static os_result mock_clk_en(const os_clock_provider *self, const uint8_t *c)
 {
   (void)self;
@@ -118,6 +113,7 @@ typedef struct ep_tx_slot
   bool     armed;
   uint16_t mps;
   uint32_t tx_submit_count;
+  uint32_t abort_count;
   uint32_t zlp_count;
   uint32_t total_bytes;
   uint8_t  capture[TX_CAPTURE_MAX];
@@ -133,6 +129,7 @@ typedef struct ep_rx_slot
   uint8_t *buf;
   uint32_t max_len;
   uint32_t arm_count;
+  uint32_t fail_rx_count;
 } ep_rx_slot;
 
 typedef struct mock_udc
@@ -176,6 +173,7 @@ static DWORD WINAPI mock_tx_complete_worker(LPVOID arg)
       pending_tx_item item;
       bool have_item = false;
       bool should_stop = false;
+      HANDLE ev = NULL;
       irqstate_t flags;
 
       flags = spin_lock_irqsave(&u->lock);
@@ -193,6 +191,7 @@ static DWORD WINAPI mock_tx_complete_worker(LPVOID arg)
       else
         {
           should_stop = u->tx_stop;
+          ev = u->tx_ev;
         }
       spin_unlock_irqrestore(&u->lock, flags);
 
@@ -207,7 +206,10 @@ static DWORD WINAPI mock_tx_complete_worker(LPVOID arg)
           break;
         }
 
-      (void)WaitForSingleObject(u->tx_ev, 50u);
+      if (ev != NULL)
+        {
+          (void)WaitForSingleObject(ev, 50u);
+        }
     }
 
   return 0u;
@@ -216,19 +218,25 @@ static DWORD WINAPI mock_tx_complete_worker(LPVOID arg)
 static os_result mock_start(os_usb_udc_backend *hw, uintptr_t setup_dma_addr)
 {
   mock_udc *u = OS_CONTAINER_OF(hw, mock_udc, base);
+  HANDLE ev;
+  HANDLE th;
   irqstate_t flags;
   (void)setup_dma_addr;
 
+  ev = CreateEventW(NULL, FALSE, FALSE, NULL);
   flags = spin_lock_irqsave(&u->lock);
   u->started = true;
   u->tx_stop = false;
   u->tx_q_head = 0u;
   u->tx_q_tail = 0u;
   u->tx_q_count = 0u;
+  u->tx_ev = ev;
   spin_unlock_irqrestore(&u->lock, flags);
 
-  u->tx_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-  u->tx_thread = CreateThread(NULL, 0, mock_tx_complete_worker, u, 0, NULL);
+  th = CreateThread(NULL, 0, mock_tx_complete_worker, u, 0, NULL);
+  flags = spin_lock_irqsave(&u->lock);
+  u->tx_thread = th;
+  spin_unlock_irqrestore(&u->lock, flags);
   return OS_RESULT_OK;
 }
 
@@ -363,6 +371,7 @@ static os_result mock_ep_tx_irq(os_usb_udc_backend *hw,
   mock_udc *u = OS_CONTAINER_OF(hw, mock_udc, base);
   uint8_t n = os_usb_ep_num(ep_in);
   bool complete_now = false;
+  HANDLE ev = NULL;
   irqstate_t flags;
 
   if (n == 0u)
@@ -402,11 +411,15 @@ static os_result mock_ep_tx_irq(os_usb_udc_backend *hw,
       u->tx_q_tail = (u->tx_q_tail + 1u) % TX_QUEUE_CAP;
       u->tx_q_count++;
     }
+  if (complete_now)
+    {
+      ev = u->tx_ev;
+    }
   spin_unlock_irqrestore(&u->lock, flags);
 
-  if (complete_now && u->tx_ev != NULL)
+  if (ev != NULL)
     {
-      SetEvent(u->tx_ev);
+      SetEvent(ev);
     }
   return OS_RESULT_OK;
 }
@@ -429,6 +442,17 @@ static os_result mock_ep_rx_irq(os_usb_udc_backend *hw,
     }
 
   flags = spin_lock_irqsave(&u->lock);
+  if (u->out[n].stalled)
+    {
+      spin_unlock_irqrestore(&u->lock, flags);
+      return os_typed_res(OS_IO_ERROR, OS_DOMAIN_USB, 0u, 0u);
+    }
+  if (u->out[n].fail_rx_count > 0u)
+    {
+      u->out[n].fail_rx_count--;
+      spin_unlock_irqrestore(&u->lock, flags);
+      return os_typed_res(OS_IO_ERROR, OS_DOMAIN_USB, 0u, 0u);
+    }
   u->out[n].armed = true;
   u->out[n].buf = buf;
   u->out[n].max_len = max_len;
@@ -450,6 +474,7 @@ static void mock_ep_abort(os_usb_udc_backend *hw, uint8_t ep_addr)
   else if (os_usb_ep_is_in(ep_addr))
     {
       u->in[n].armed = false;
+      u->in[n].abort_count++;
     }
   else
     {
@@ -621,6 +646,7 @@ static _Alignas(32) uint8_t g_bulk_tx_buf[2048];
 static os_usb_dev_family_config_t    g_usb_fcfg;
 static os_usb_serial_family_config_t g_ser_fcfg;
 static os_usb_bulk_family_config_t   g_bulk_fcfg;
+static bool                          g_swap_ser_bulk_ifaces;
 
 static os_usb_dev_instance    g_usb_inst[1];
 static os_usb_serial_instance g_ser_inst[1];
@@ -676,10 +702,14 @@ static os_result mock_udc_probe(const os_device_desc *dev,
                                 const struct dummy_hw_cfg *cfg)
 {
   os_device_desc *mdev = (os_device_desc *)(uintptr_t)dev;
+  os_result res;
   (void)cfg;
   mdev->family_config = (uint8_t *)&g_usb_fcfg;
-  g_udc.port = os_usb_udc_register(dev, &g_udc.base);
-  return g_udc.port != NULL
+  res = os_usb_dev_register_device(dev, &g_udc.base);
+  g_udc.port = (res.code == OS_OK)
+                 ? __atomic_load_n(&g_udc.base.owner, __ATOMIC_ACQUIRE)
+                 : NULL;
+  return res.code == OS_OK && g_udc.port != NULL
            ? OS_RESULT_OK
            : os_typed_res(OS_INVALID_ARGUMENT, OS_DOMAIN_USB, 0u, 0u);
 }
@@ -727,6 +757,7 @@ static const os_family_entry g_fam_entries[3] =
     .flags = OS_FAMILY_FLAG_SESSION_PARKED,
     .dev_pool = (uint8_t *)g_usb_inst,
     .dev_stride = (uint32_t)sizeof(os_usb_dev_instance),
+    .dev_align = (uint32_t)_Alignof(os_usb_dev_instance),
     .dev_capacity = 1u,
     .reset = os_usb_dev_family_reset
   },
@@ -740,6 +771,7 @@ static const os_family_entry g_fam_entries[3] =
     .flags = OS_FAMILY_FLAG_CONSOLE_CAPABLE,
     .dev_pool = (uint8_t *)g_ser_inst,
     .dev_stride = (uint32_t)sizeof(os_usb_serial_instance),
+    .dev_align = (uint32_t)_Alignof(os_usb_serial_instance),
     .dev_capacity = 1u,
     .reset = os_usb_serial_family_reset,
     .console_ops = &g_os_usb_serial_console_ops
@@ -754,6 +786,7 @@ static const os_family_entry g_fam_entries[3] =
     .flags = 0u,
     .dev_pool = (uint8_t *)g_bulk_inst,
     .dev_stride = (uint32_t)sizeof(os_usb_bulk_instance),
+    .dev_align = (uint32_t)_Alignof(os_usb_bulk_instance),
     .dev_capacity = 1u,
     .reset = os_usb_bulk_family_reset
   }
@@ -827,7 +860,7 @@ static os_result boot_usb_composite(bool hs_capable,
   g_ser_fcfg.tx_buf_bytes = sizeof(g_ser_tx_buf);
   g_ser_fcfg.fs_mps = 64u;
   g_ser_fcfg.hs_mps = hs_capable ? 512u : 64u;
-  g_ser_fcfg.first_interface = 0u;
+  g_ser_fcfg.first_interface = g_swap_ser_bulk_ifaces ? 2u : 0u;
   g_ser_fcfg.interface_count = 2u;
   g_ser_fcfg.ep_int_in = 1u;
   g_ser_fcfg.ep_bulk_in = 2u;
@@ -841,7 +874,7 @@ static os_result boot_usb_composite(bool hs_capable,
   g_bulk_fcfg.tx_buf_bytes = sizeof(g_bulk_tx_buf);
   g_bulk_fcfg.fs_mps = 64u;
   g_bulk_fcfg.hs_mps = hs_capable ? 512u : 64u;
-  g_bulk_fcfg.first_interface = 2u;
+  g_bulk_fcfg.first_interface = g_swap_ser_bulk_ifaces ? 0u : 2u;
   g_bulk_fcfg.ep_bulk_in = 3u;
   g_bulk_fcfg.ep_bulk_out = 3u;
 
@@ -960,6 +993,7 @@ static const os_usb_bulk_alias   k_alias_bulk = { "usb_bulk", false };
 
 static bool connect_and_configure(os_usb_speed speed)
 {
+  static const uint8_t k_set_addr1[8] = { 0x00, 0x05, 1, 0, 0, 0, 0, 0 };
   static const uint8_t k_set_cfg1[8] = { 0x00, 0x09, 1, 0, 0, 0, 0, 0 };
   os_usb_dev udev = OS_USB_DEV_INVALID;
 
@@ -975,6 +1009,10 @@ static bool connect_and_configure(os_usb_speed speed)
   (void)os_usb_dev_close(udev, OS_DEADLINE_MS(500u));
 
   os_usb_udc_on_reset(g_udc.port, speed);
+  if (!host_ep0_out_request(&g_udc, k_set_addr1, NULL, 0u))
+    {
+      return false;
+    }
   return host_ep0_out_request(&g_udc, k_set_cfg1, NULL, 0u);
 }
 
@@ -1922,8 +1960,10 @@ static DWORD WINAPI w5_fire_ser_rx_thread(LPVOID arg)
 
 static DWORD WINAPI w5_fire_set_cfg1_thread(LPVOID arg)
 {
+  static const uint8_t k_set_addr1[8] = { 0x00, 0x05, 1, 0, 0, 0, 0, 0 };
   static const uint8_t k_set_cfg1[8] = { 0x00, 0x09, 1, 0, 0, 0, 0, 0 };
   (void)arg;
+  (void)host_ep0_out_request(&g_udc, k_set_addr1, NULL, 0u);
   (void)host_ep0_out_request(&g_udc, k_set_cfg1, NULL, 0u);
   return 0u;
 }
@@ -2122,7 +2162,8 @@ static int run_serial_disconnect_first_reset_test(void)
   TEST_CHECK(rctx.worker_hits > 0u);
   TEST_CHECK(!g_udc.started);
   TEST_CHECK(!g_udc.in[2].open && !g_udc.out[2].open);
-  TEST_CHECK(!g_ser_inst[0].port.initialized);
+  TEST_CHECK(!os_typed_dev_is_ready_acq(
+    &((const os_typed_dev_sync *)(uintptr_t)g_ser_inst[0].port.sync_storage)->slot_state));
 
   CloseHandle(cb->entered_ev);
   CloseHandle(cb->release_ev);
@@ -2174,7 +2215,8 @@ static int run_serial_disconnect_first_reset_test(void)
   TEST_CHECK(WaitForSingleObject(rst_th, 3000u) == WAIT_OBJECT_0);
   TEST_CHECK(InterlockedCompareExchange(&cb->cb_done, 0, 0) == 1);
   TEST_CHECK(rctx.worker_hits > 0u);
-  TEST_CHECK(!g_udc.started && !g_ser_inst[0].port.initialized);
+  TEST_CHECK(!g_udc.started && !os_typed_dev_is_ready_acq(
+    &((const os_typed_dev_sync *)(uintptr_t)g_ser_inst[0].port.sync_storage)->slot_state));
 
   CloseHandle(cb->entered_ev);
   CloseHandle(cb->release_ev);
@@ -2211,7 +2253,8 @@ static int run_serial_disconnect_first_reset_test(void)
     TEST_CHECK(wctx.res.code == OS_CANCELLED ||
                wctx.res.code == OS_DISCONNECTED);
     TEST_CHECK(!g_udc.started && !g_udc.in[2].open);
-    TEST_CHECK(!g_ser_inst[0].port.initialized);
+    TEST_CHECK(!os_typed_dev_is_ready_acq(
+      &((const os_typed_dev_sync *)(uintptr_t)g_ser_inst[0].port.sync_storage)->slot_state));
     os_platform_reset();
   }
 
@@ -2451,7 +2494,8 @@ static int run_bulk_disconnect_first_reset_test(void)
   TEST_CHECK(rctx.worker_hits > 0u);
   TEST_CHECK(!g_udc.started);
   TEST_CHECK(!g_udc.in[3].open && !g_udc.out[3].open);
-  TEST_CHECK(!g_bulk_inst[0].port.initialized);
+  TEST_CHECK(!os_typed_dev_is_ready_acq(
+    &((const os_typed_dev_sync *)(uintptr_t)g_bulk_inst[0].port.sync_storage)->slot_state));
 
   CloseHandle(cb->entered_ev);
   CloseHandle(cb->release_ev);
@@ -2495,7 +2539,8 @@ static int run_bulk_disconnect_first_reset_test(void)
     TEST_CHECK(wctx.res.code == OS_CANCELLED ||
                wctx.res.code == OS_DISCONNECTED);
     TEST_CHECK(!g_udc.started && !g_udc.in[3].open);
-    TEST_CHECK(!g_bulk_inst[0].port.initialized);
+    TEST_CHECK(!os_typed_dev_is_ready_acq(
+      &((const os_typed_dev_sync *)(uintptr_t)g_bulk_inst[0].port.sync_storage)->slot_state));
     os_platform_reset();
   }
 
@@ -2973,6 +3018,721 @@ static int test_r2_usb_serial_bulk_probe_race_and_lock_reuse(void)
   return 0;
 }
 
+typedef struct gb1_ser_tx_arg
+{
+  os_usb_serial ser;
+  uint32_t      written;
+  os_result     res;
+} gb1_ser_tx_arg;
+
+static DWORD WINAPI gb1_ser_tx_worker(LPVOID arg)
+{
+  gb1_ser_tx_arg *a = (gb1_ser_tx_arg *)arg;
+  static const uint8_t k_msg[16] = "GB1_SERIAL_TX!!";
+  a->res = os_usb_serial_write(a->ser, k_msg, sizeof(k_msg),
+                               OS_DEADLINE_MS(2000u), &a->written);
+  return 0u;
+}
+
+typedef struct gb1_bulk_tx_arg
+{
+  os_usb_bulk bulk;
+  uint32_t    sent;
+  os_result   res;
+} gb1_bulk_tx_arg;
+
+static DWORD WINAPI gb1_bulk_tx_worker(LPVOID arg)
+{
+  gb1_bulk_tx_arg *a = (gb1_bulk_tx_arg *)arg;
+  static const uint8_t k_msg[16] = "GB1_BULK_TX!!!!";
+  a->res = os_usb_bulk_send_packet(a->bulk, k_msg, sizeof(k_msg),
+                                   OS_USB_BULK_TX_NONE,
+                                   OS_DEADLINE_MS(2000u), &a->sent);
+  return 0u;
+}
+
+static int test_gb1_abort_single_tx_gate_ep_abort(void)
+{
+  os_usb_serial ser = OS_USB_SERIAL_INVALID;
+  os_usb_bulk bulk = OS_USB_BULK_INVALID;
+  const uint8_t set_cls_on[8] = { 0x21u, 0x22u, 0x03u, 0u, 0u, 0u, 0u, 0u };
+  uint32_t waited;
+  uint32_t out_n = 0u;
+
+  printf("[test] GB1 abort single tx_gate-owned ep_abort (serial & bulk)...\n");
+  TEST_CHECK(boot_usb_composite(false, 256u, false).code == OS_OK);
+  TEST_CHECK(connect_and_configure(OS_USB_SPEED_FULL));
+  TEST_CHECK(host_ep0_out_request(&g_udc, set_cls_on, NULL, 0u));
+
+  TEST_CHECK(os_usb_serial_open(&k_alias_cdc, &ser).code == OS_OK);
+  TEST_CHECK(os_usb_bulk_open(&k_alias_bulk, &bulk).code == OS_OK);
+
+  /* Idle abort must NOT call ep_abort directly on Bulk IN */
+  g_udc.in[2].abort_count = 0u;
+  g_udc.in[3].abort_count = 0u;
+  TEST_CHECK(os_usb_serial_abort(ser).code == OS_OK);
+  TEST_CHECK(os_usb_bulk_abort(bulk).code == OS_OK);
+  TEST_CHECK(g_udc.in[2].abort_count == 0u && g_udc.in[3].abort_count == 0u);
+
+  /* Blocked serial TX: abort() wakes waiter -> strictly ONE ep_abort (by tx_gate owner) */
+  {
+    gb1_ser_tx_arg sarg;
+    HANDLE th;
+
+    g_udc.auto_complete_data_in = false;
+    memset(&sarg, 0, sizeof(sarg));
+    sarg.ser = ser;
+    th = CreateThread(NULL, 0, gb1_ser_tx_worker, &sarg, 0, NULL);
+    TEST_CHECK(th != NULL);
+
+    for (waited = 0u; waited < 500u; waited++)
+      {
+        bool armed;
+        irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
+        armed = g_udc.in[2].armed;
+        spin_unlock_irqrestore(&g_udc.lock, flags);
+        if (armed)
+          {
+            break;
+          }
+        Sleep(1);
+      }
+    TEST_CHECK(waited < 500u);
+
+    TEST_CHECK(os_usb_serial_abort(ser).code == OS_OK);
+    TEST_CHECK(WaitForSingleObject(th, 3000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    TEST_CHECK(sarg.res.code == OS_CANCELLED);
+    TEST_CHECK(g_udc.in[2].abort_count == 1u);
+
+    g_udc.auto_complete_data_in = true;
+    TEST_CHECK(os_usb_serial_write(ser, (const uint8_t *)"OK", 2u,
+                                   OS_DEADLINE_MS(500u), &out_n).code == OS_OK);
+    TEST_CHECK(out_n == 2u && g_udc.in[2].abort_count == 1u);
+  }
+
+  /* Blocked bulk TX: abort() wakes waiter -> strictly ONE ep_abort (by tx_gate owner) */
+  {
+    gb1_bulk_tx_arg barg;
+    HANDLE th;
+
+    g_udc.auto_complete_data_in = false;
+    memset(&barg, 0, sizeof(barg));
+    barg.bulk = bulk;
+    th = CreateThread(NULL, 0, gb1_bulk_tx_worker, &barg, 0, NULL);
+    TEST_CHECK(th != NULL);
+
+    for (waited = 0u; waited < 500u; waited++)
+      {
+        bool armed;
+        irqstate_t flags = spin_lock_irqsave(&g_udc.lock);
+        armed = g_udc.in[3].armed;
+        spin_unlock_irqrestore(&g_udc.lock, flags);
+        if (armed)
+          {
+            break;
+          }
+        Sleep(1);
+      }
+    TEST_CHECK(waited < 500u);
+
+    TEST_CHECK(os_usb_bulk_abort(bulk).code == OS_OK);
+    TEST_CHECK(WaitForSingleObject(th, 3000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    TEST_CHECK(barg.res.code == OS_CANCELLED);
+    TEST_CHECK(g_udc.in[3].abort_count == 1u);
+
+    g_udc.auto_complete_data_in = true;
+    TEST_CHECK(os_usb_bulk_send_packet(bulk, (const uint8_t *)"OK", 2u,
+                                       OS_USB_BULK_TX_NONE,
+                                       OS_DEADLINE_MS(500u), &out_n).code == OS_OK);
+    TEST_CHECK(out_n == 2u && g_udc.in[3].abort_count == 1u);
+  }
+
+  TEST_CHECK(os_usb_serial_close(ser, OS_DEADLINE_MS(500u)).code == OS_OK);
+  TEST_CHECK(os_usb_bulk_close(bulk, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+static int test_d3_p2_cdc_recipient_and_wvalue_validation(void)
+{
+  os_usb_serial ser = OS_USB_SERIAL_INVALID;
+  os_usb_serial_state st;
+  uint8_t lc_ok[7];
+  uint8_t lc_bad[7];
+  uint8_t lc_rb[16];
+  uint32_t lc_len = 0u;
+  /* first_interface == 2u == ep_bulk_out (0x02), so endpoint-recipient class
+   * SETUP with wIndex == 0x0002 routes via usb_dev_find_function_by_ep() into
+   * serial_fn_class_setup() and MUST be rejected without dropping DTR/RTS.
+   */
+  const uint8_t set_cls_iface_on[8]  = { 0x21u, 0x22u, 0x03u, 0u, 2u, 0u, 0u, 0u };
+  const uint8_t set_cls_ep_drop[8]   = { 0x22u, 0x22u, 0x00u, 0u, 2u, 0u, 0u, 0u };
+  const uint8_t set_lc_valid[8]      = { 0x21u, 0x20u, 0x00u, 0u, 2u, 0u, 7u, 0u };
+  const uint8_t set_lc_bad_wval[8]   = { 0x21u, 0x20u, 0x01u, 0u, 2u, 0u, 7u, 0u };
+  const uint8_t get_lc_valid[8]      = { 0xA1u, 0x21u, 0x00u, 0u, 2u, 0u, 7u, 0u };
+  const uint8_t get_lc_bad_wval[8]   = { 0xA1u, 0x21u, 0x01u, 0u, 2u, 0u, 7u, 0u };
+
+  printf("[test] D3-P2 CDC recipient & wValue==0 validation...\n");
+  g_swap_ser_bulk_ifaces = true;
+  TEST_CHECK(boot_usb_composite(false, 256u, true).code == OS_OK);
+  g_swap_ser_bulk_ifaces = false;
+  TEST_CHECK(connect_and_configure(OS_USB_SPEED_FULL));
+  TEST_CHECK(os_usb_serial_open(&k_alias_cdc, &ser).code == OS_OK);
+
+  /* Enable DTR+RTS via valid interface-recipient SETUP */
+  TEST_CHECK(host_ep0_out_request(&g_udc, set_cls_iface_on, NULL, 0u));
+  TEST_CHECK(os_usb_serial_get_state(ser, &st).code == OS_OK);
+  TEST_CHECK(st.dtr && st.rts);
+
+  /* Endpoint-recipient class SETUP with wIndex == first_interface MUST STALL
+   * and MUST NOT drop DTR or RTS.
+   */
+  TEST_CHECK(!host_ep0_out_request(&g_udc, set_cls_ep_drop, NULL, 0u));
+  TEST_CHECK(g_udc.ep0_stall_events > 0u);
+  TEST_CHECK(os_usb_serial_get_state(ser, &st).code == OS_OK);
+  TEST_CHECK(st.dtr && st.rts);
+
+  /* Valid SET_LINE_CODING (wValue == 0) commits 115200 8N1 */
+  os_usb_put_le32(&lc_ok[0], UINT32_C(115200));
+  lc_ok[4] = 0u;
+  lc_ok[5] = (uint8_t)OS_USB_SERIAL_PARITY_NONE;
+  lc_ok[6] = 8u;
+  TEST_CHECK(host_ep0_out_request(&g_udc, set_lc_valid, lc_ok, 7u));
+
+  /* Non-zero wValue on SET_LINE_CODING MUST STALL without mutating line coding */
+  os_usb_put_le32(&lc_bad[0], UINT32_C(9600));
+  lc_bad[4] = 2u;
+  lc_bad[5] = (uint8_t)OS_USB_SERIAL_PARITY_ODD;
+  lc_bad[6] = 7u;
+  TEST_CHECK(!host_ep0_out_request(&g_udc, set_lc_bad_wval, lc_bad, 7u));
+  TEST_CHECK(g_udc.ep0_stall_events > 0u);
+  TEST_CHECK(os_usb_serial_get_state(ser, &st).code == OS_OK);
+  TEST_CHECK(st.line.baudrate == UINT32_C(115200) &&
+             st.line.stop_bits == 0u &&
+             st.line.parity == OS_USB_SERIAL_PARITY_NONE &&
+             st.line.data_bits == 8u);
+
+  /* Non-zero wValue on GET_LINE_CODING MUST STALL */
+  TEST_CHECK(!host_ep0_in_request(&g_udc, get_lc_bad_wval, lc_rb,
+                                  sizeof(lc_rb), &lc_len));
+  TEST_CHECK(g_udc.ep0_stall_events > 0u);
+
+  /* Valid GET_LINE_CODING (wValue == 0) still succeeds */
+  TEST_CHECK(host_ep0_in_request(&g_udc, get_lc_valid, lc_rb,
+                                 sizeof(lc_rb), &lc_len));
+  TEST_CHECK(lc_len == 7u && memcmp(lc_rb, lc_ok, 7u) == 0);
+
+  TEST_CHECK(os_usb_serial_close(ser, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+typedef struct d3_f1_rx_worker_ctx
+{
+  os_usb_serial ser;
+  uint8_t       buf[32];
+  uint32_t      nread;
+  os_result     res;
+} d3_f1_rx_worker_ctx;
+
+static DWORD WINAPI d3_f1_serial_rx_worker(LPVOID arg)
+{
+  d3_f1_rx_worker_ctx *ctx = (d3_f1_rx_worker_ctx *)arg;
+  ctx->res = os_usb_serial_read(ctx->ser, ctx->buf, sizeof(ctx->buf),
+                                OS_DEADLINE_MS(1000u), &ctx->nread);
+  return 0u;
+}
+
+static int test_d3_f1_serial_rx_starvation_recovery(void)
+{
+  os_usb_serial ser = OS_USB_SERIAL_INVALID;
+  os_usb_serial_state st;
+  d3_f1_rx_worker_ctx rctx;
+  HANDLE rth;
+  uint8_t buf[32];
+  uint32_t nread = 0u;
+  uint32_t err_before;
+  const uint8_t msg1[] = "RECOVERED";
+  const uint8_t msg2[] = "UNHALTED";
+  const uint8_t clear_halt_ep2_out[8] =
+  {
+    0x02u, 0x01u, 0x00u, 0x00u, 0x02u, 0x00u, 0x00u, 0x00u
+  };
+
+  printf("[test] D3-F1 usb_serial Bulk OUT RX starvation recovery & clear-halt...\n");
+  TEST_CHECK(boot_usb_composite(false, 256u, false).code == OS_OK);
+
+  /* 1. Inject transient ep_rx() failure on SET_CONFIGURATION -> rx_count==0,
+   *    rx_paused==true, rx_armed==false.
+   */
+  g_udc.out[2].fail_rx_count = 1u;
+  TEST_CHECK(connect_and_configure(OS_USB_SPEED_FULL));
+  TEST_CHECK(os_usb_serial_open(&k_alias_cdc, &ser).code == OS_OK);
+  TEST_CHECK(os_usb_serial_get_state(ser, &st).code == OS_OK);
+  TEST_CHECK(st.configured && st.rx_buffered == 0u && st.rx_error_count == 1u);
+  TEST_CHECK(!g_udc.out[2].armed);
+
+  /* Subsequent os_usb_serial_read() MUST re-arm Bulk OUT and receive host data */
+  memset(&rctx, 0, sizeof(rctx));
+  rctx.ser = ser;
+  rth = CreateThread(NULL, 0u, d3_f1_serial_rx_worker, &rctx, 0u, NULL);
+  TEST_CHECK(rth != NULL);
+  TEST_CHECK(host_wait_out_armed(&g_udc, 2u, 500u));
+  TEST_CHECK(host_inject_out_packet(&g_udc, 2u, msg1, (uint32_t)sizeof(msg1) - 1u));
+  TEST_CHECK(WaitForSingleObject(rth, 2000u) == WAIT_OBJECT_0);
+  CloseHandle(rth);
+  TEST_CHECK(rctx.res.code == OS_OK &&
+             rctx.nread == (uint32_t)sizeof(msg1) - 1u &&
+             memcmp(rctx.buf, msg1, rctx.nread) == 0);
+
+  /* 2. Persistent ep_rx() failure MUST NOT hot-spin os_usb_serial_read() and
+   *    MUST return the submit error immediately (no spurious OS_TIMEOUT).
+   */
+  TEST_CHECK(host_wait_out_armed(&g_udc, 2u, 500u));
+  g_udc.out[2].fail_rx_count = 100u;
+  TEST_CHECK(host_inject_out_packet(&g_udc, 2u, (const uint8_t *)"X", 1u));
+  TEST_CHECK(os_usb_serial_read(ser, buf, sizeof(buf),
+                                OS_DEADLINE_MS(200u), &nread).code == OS_OK);
+  TEST_CHECK(nread == 1u && !g_udc.out[2].armed);
+
+  TEST_CHECK(os_usb_serial_get_state(ser, &st).code == OS_OK);
+  err_before = st.rx_error_count;
+  TEST_CHECK(os_usb_serial_read(ser, buf, sizeof(buf),
+                                OS_DEADLINE_MS(30u), &nread).code ==
+             OS_IO_ERROR);
+  TEST_CHECK(nread == 0u);
+  TEST_CHECK(os_usb_serial_get_state(ser, &st).code == OS_OK);
+  TEST_CHECK(st.rx_error_count == err_before + 1u);
+  g_udc.out[2].fail_rx_count = 0u;
+
+  /* 3. CLEAR_FEATURE(ENDPOINT_HALT) on Bulk OUT immediately re-arms RX via
+   *    serial_fn_on_ep_clear_halt() without needing a read() retry first.
+   */
+  TEST_CHECK(!g_udc.out[2].armed);
+  TEST_CHECK(host_ep0_out_request(&g_udc, clear_halt_ep2_out, NULL, 0u));
+  TEST_CHECK(host_wait_out_armed(&g_udc, 2u, 500u));
+  TEST_CHECK(host_inject_out_packet(&g_udc, 2u, msg2, (uint32_t)sizeof(msg2) - 1u));
+  TEST_CHECK(os_usb_serial_read(ser, buf, sizeof(buf),
+                                OS_DEADLINE_MS(500u), &nread).code == OS_OK);
+  TEST_CHECK(nread == (uint32_t)sizeof(msg2) - 1u &&
+             memcmp(buf, msg2, nread) == 0);
+
+  TEST_CHECK(os_usb_serial_close(ser, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+static int test_d3_f1_bulk_clear_halt_and_rx_submit_errors(void)
+{
+  os_usb_bulk bulk = OS_USB_BULK_INVALID;
+  os_usb_bulk_state st;
+  bulk_ev_capture ev;
+  uint8_t rx[128];
+  uint8_t pkt[64];
+  uint32_t out_len = 0u;
+  os_result res;
+  const uint8_t set_halt_ep3_out[8] =
+  {
+    0x02u, 0x03u, 0x00u, 0x00u, 0x03u, 0x00u, 0x00u, 0x00u
+  };
+  const uint8_t clear_halt_ep3_out[8] =
+  {
+    0x02u, 0x01u, 0x00u, 0x00u, 0x03u, 0x00u, 0x00u, 0x00u
+  };
+  const uint8_t clear_halt_ep3_in[8] =
+  {
+    0x02u, 0x01u, 0x00u, 0x00u, 0x83u, 0x00u, 0x00u, 0x00u
+  };
+  const uint8_t msg_pre[] = "PRE_HALT";
+  const uint8_t msg_unhalt[] = "UNHALT_BULK";
+  const uint8_t msg_woken[] = "WOKEN_UNHALT";
+  const uint8_t msg_b1[] = "AFTER_B1";
+  const uint8_t msg_b2[] = "AFTER_B2";
+
+  printf("[test] D3-F1 usb_bulk clear-halt recovery & RX submit error handling...\n");
+
+  /* Trigger A1: Bulk OUT re-arm fails while halted -> CLEAR_FEATURE(ENDPOINT_HALT)
+   * re-arms Bulk OUT via bulk_fn_on_ep_clear_halt so listener EV_RX_READY and
+   * recv_packet() resume immediately.
+   */
+  TEST_CHECK(boot_usb_composite(false, 256u, false).code == OS_OK);
+  TEST_CHECK(connect_and_configure(OS_USB_SPEED_FULL));
+  TEST_CHECK(os_usb_bulk_open(&k_alias_bulk, &bulk).code == OS_OK);
+  memset(&ev, 0, sizeof(ev));
+  ev.base.on_event = on_bulk_event;
+  TEST_CHECK(os_usb_bulk_set_listener(bulk, &ev.base,
+                                      OS_USB_BULK_EV_ALL).code == OS_OK);
+  TEST_CHECK(g_udc.out[3].armed);
+
+  TEST_CHECK(host_ep0_out_request(&g_udc, set_halt_ep3_out, NULL, 0u));
+  TEST_CHECK(g_udc.out[3].stalled);
+
+  /* Consume a completed short packet while halted: current packet still
+   * succeeds, while speculative next-message re-arm fails cleanly.
+   */
+  TEST_CHECK(host_inject_out_packet(&g_udc, 3u, msg_pre,
+                                    (uint32_t)sizeof(msg_pre) - 1u));
+  TEST_CHECK(os_usb_bulk_recv_packet(bulk, rx, sizeof(rx),
+                                     OS_DEADLINE_MS(500u), &out_len).code ==
+             OS_OK);
+  TEST_CHECK(out_len == (uint32_t)sizeof(msg_pre) - 1u &&
+             memcmp(rx, msg_pre, out_len) == 0);
+  TEST_CHECK(!g_udc.out[3].armed);
+  TEST_CHECK((ev.events & OS_USB_BULK_EV_ERROR) != 0u);
+  TEST_CHECK(os_usb_bulk_get_state(bulk, &st).code == OS_OK &&
+             st.rx_error_count == 1u);
+
+  /* Clearing halt on Bulk IN must not spuriously arm Bulk OUT */
+  TEST_CHECK(host_ep0_out_request(&g_udc, clear_halt_ep3_in, NULL, 0u));
+  TEST_CHECK(!g_udc.out[3].armed);
+
+  /* CLEAR_FEATURE(ENDPOINT_HALT) on Bulk OUT re-arms RX immediately */
+  ev.events = 0u;
+  TEST_CHECK(host_ep0_out_request(&g_udc, clear_halt_ep3_out, NULL, 0u));
+  TEST_CHECK(!g_udc.out[3].stalled);
+  TEST_CHECK(host_wait_out_armed(&g_udc, 3u, 500u));
+
+  TEST_CHECK(host_inject_out_packet(&g_udc, 3u, msg_unhalt,
+                                    (uint32_t)sizeof(msg_unhalt) - 1u));
+  TEST_CHECK((ev.events & OS_USB_BULK_EV_RX_READY) != 0u);
+  TEST_CHECK(os_usb_bulk_recv_packet(bulk, rx, sizeof(rx),
+                                     OS_DEADLINE_MS(500u), &out_len).code ==
+             OS_OK);
+  TEST_CHECK(out_len == (uint32_t)sizeof(msg_unhalt) - 1u &&
+             memcmp(rx, msg_unhalt, out_len) == 0);
+  TEST_CHECK(host_wait_out_armed(&g_udc, 3u, 500u));
+
+  /* Trigger A2: Blocked recv_packet() waiter wakes immediately with OS_IO_ERROR
+   * when an error completion + halted re-arm fails, and CLEAR_FEATURE(HALT)
+   * re-arms Bulk OUT so the next recv_packet() receives data cleanly.
+   */
+  {
+    bulk_recv_thread_ctx rctx;
+    HANDLE th;
+    irqstate_t flags;
+
+    memset(&rctx, 0, sizeof(rctx));
+    rctx.bulk = bulk;
+    rctx.buf = rx;
+    rctx.cap = sizeof(rx);
+    th = CreateThread(NULL, 0u, bulk_recv_thread, &rctx, 0u, NULL);
+    TEST_CHECK(th != NULL);
+    while (InterlockedCompareExchange(&rctx.entered, 0, 0) == 0)
+      {
+        Sleep(1u);
+      }
+    Sleep(15u);
+
+    TEST_CHECK(host_ep0_out_request(&g_udc, set_halt_ep3_out, NULL, 0u));
+    flags = spin_lock_irqsave(&g_udc.lock);
+    g_udc.out[3].armed = false;
+    spin_unlock_irqrestore(&g_udc.lock, flags);
+    /* Oversized xferred forces OS_IO_ERROR into bulk_fn_on_ep_out_done */
+    os_usb_udc_on_ep_out_done(g_udc.port, os_usb_ep_addr_out(3u), 9999u);
+    TEST_CHECK(!g_udc.out[3].armed);
+
+    TEST_CHECK(WaitForSingleObject(th, 3000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    TEST_CHECK(rctx.res.code == OS_IO_ERROR && rctx.res.domain == OS_DOMAIN_USB &&
+               rctx.out_len == 0u);
+
+    TEST_CHECK(host_ep0_out_request(&g_udc, clear_halt_ep3_out, NULL, 0u));
+    TEST_CHECK(host_wait_out_armed(&g_udc, 3u, 500u));
+    TEST_CHECK(host_inject_out_packet(&g_udc, 3u, msg_woken,
+                                      (uint32_t)sizeof(msg_woken) - 1u));
+    TEST_CHECK(os_usb_bulk_recv_packet(bulk, rx, sizeof(rx),
+                                       OS_DEADLINE_MS(500u), &out_len).code ==
+               OS_OK);
+    TEST_CHECK(out_len == (uint32_t)sizeof(msg_woken) - 1u &&
+               memcmp(rx, msg_woken, out_len) == 0);
+  }
+
+  TEST_CHECK(os_usb_bulk_set_listener(bulk, NULL, 0u).code == OS_OK);
+  TEST_CHECK(os_usb_bulk_close(bulk, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_platform_reset();
+
+  /* Trigger B1: Synchronous os_usb_dev_ep_rx() failure on recv_packet() entry
+   * MUST return OS_IO_ERROR immediately even with OS_DEADLINE_INFINITE.
+   */
+  TEST_CHECK(boot_usb_composite(false, 256u, false).code == OS_OK);
+  g_udc.out[3].fail_rx_count = 2u;
+  TEST_CHECK(connect_and_configure(OS_USB_SPEED_FULL));
+  TEST_CHECK(os_usb_bulk_open(&k_alias_bulk, &bulk).code == OS_OK);
+  TEST_CHECK(!g_udc.out[3].armed);
+
+  out_len = 99u;
+  res = os_usb_bulk_recv_packet(bulk, rx, sizeof(rx), OS_DEADLINE_INFINITE,
+                                &out_len);
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_USB &&
+             out_len == 0u);
+  TEST_CHECK(!g_udc.out[3].armed);
+  TEST_CHECK(os_usb_bulk_get_state(bulk, &st).code == OS_OK &&
+             st.rx_error_count == 2u);
+
+  /* Verify rx_gate was released cleanly and subsequent recv_packet works */
+  {
+    bulk_recv_thread_ctx rctx;
+    HANDLE th;
+
+    memset(&rctx, 0, sizeof(rctx));
+    rctx.bulk = bulk;
+    rctx.buf = rx;
+    rctx.cap = sizeof(rx);
+    th = CreateThread(NULL, 0u, bulk_recv_thread, &rctx, 0u, NULL);
+    TEST_CHECK(th != NULL);
+    TEST_CHECK(host_wait_out_armed(&g_udc, 3u, 500u));
+    TEST_CHECK(host_inject_out_packet(&g_udc, 3u, msg_b1,
+                                      (uint32_t)sizeof(msg_b1) - 1u));
+    TEST_CHECK(WaitForSingleObject(th, 3000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    TEST_CHECK(rctx.res.code == OS_OK &&
+               rctx.out_len == (uint32_t)sizeof(msg_b1) - 1u &&
+               memcmp(rx, msg_b1, rctx.out_len) == 0);
+  }
+
+  /* Trigger B2: Mid-packet continuation os_usb_dev_ep_rx() failure MUST return
+   * OS_IO_ERROR immediately on OS_DEADLINE_INFINITE instead of deadlocking.
+   */
+  TEST_CHECK(host_wait_out_armed(&g_udc, 3u, 500u));
+  memset(pkt, 0x5Au, sizeof(pkt));
+  g_udc.out[3].fail_rx_count = 1u;
+  TEST_CHECK(host_inject_out_packet(&g_udc, 3u, pkt, sizeof(pkt)));
+
+  out_len = 99u;
+  res = os_usb_bulk_recv_packet(bulk, rx, sizeof(rx), OS_DEADLINE_INFINITE,
+                                &out_len);
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_USB &&
+             out_len == 0u);
+  TEST_CHECK(!g_udc.out[3].armed);
+
+  /* Subsequent recv_packet still recovers cleanly */
+  {
+    bulk_recv_thread_ctx rctx;
+    HANDLE th;
+
+    memset(&rctx, 0, sizeof(rctx));
+    rctx.bulk = bulk;
+    rctx.buf = rx;
+    rctx.cap = sizeof(rx);
+    th = CreateThread(NULL, 0u, bulk_recv_thread, &rctx, 0u, NULL);
+    TEST_CHECK(th != NULL);
+    TEST_CHECK(host_wait_out_armed(&g_udc, 3u, 500u));
+    TEST_CHECK(host_inject_out_packet(&g_udc, 3u, msg_b2,
+                                      (uint32_t)sizeof(msg_b2) - 1u));
+    TEST_CHECK(WaitForSingleObject(th, 3000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    TEST_CHECK(rctx.res.code == OS_OK &&
+               rctx.out_len == (uint32_t)sizeof(msg_b2) - 1u &&
+               memcmp(rx, msg_b2, rctx.out_len) == 0);
+  }
+
+  TEST_CHECK(os_usb_bulk_close(bulk, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
+typedef struct inf_serial_rx_ctx
+{
+  os_usb_serial ser;
+  uint8_t       buf[32];
+  uint32_t      nread;
+  volatile LONG entered;
+  os_result     res;
+} inf_serial_rx_ctx;
+
+static DWORD WINAPI inf_serial_rx_worker(LPVOID arg)
+{
+  inf_serial_rx_ctx *ctx = (inf_serial_rx_ctx *)arg;
+  InterlockedExchange(&ctx->entered, 1);
+  ctx->res = os_usb_serial_read(ctx->ser, ctx->buf, sizeof(ctx->buf),
+                                OS_DEADLINE_INFINITE, &ctx->nread);
+  return 0u;
+}
+
+typedef struct inf_bulk_rx_ctx
+{
+  os_usb_bulk   bulk;
+  uint8_t       buf[64];
+  uint32_t      out_len;
+  volatile LONG entered;
+  os_result     res;
+} inf_bulk_rx_ctx;
+
+static DWORD WINAPI inf_bulk_rx_worker(LPVOID arg)
+{
+  inf_bulk_rx_ctx *ctx = (inf_bulk_rx_ctx *)arg;
+  InterlockedExchange(&ctx->entered, 1);
+  ctx->res = os_usb_bulk_recv_packet(ctx->bulk, ctx->buf, sizeof(ctx->buf),
+                                     OS_DEADLINE_INFINITE, &ctx->out_len);
+  return 0u;
+}
+
+static int test_d3_f01_f02_rx_arm_failure_wakes_infinite_readers(void)
+{
+  os_usb_serial ser = OS_USB_SERIAL_INVALID;
+  os_usb_bulk bulk = OS_USB_BULK_INVALID;
+  uint8_t buf[64];
+  uint32_t nread = 0u;
+  os_result res;
+  const uint8_t ok_ser[] = "SER_OK";
+  const uint8_t ok_blk[] = "BLK_OK";
+
+  printf("[test] D3-F01/F02 usb_serial & usb_bulk RX arm failure wakes OS_DEADLINE_INFINITE readers...\n");
+
+  /* [D3 F-01](a): Sync entry ep_rx() failure inside os_usb_serial_read(...,
+   * OS_DEADLINE_INFINITE) returns OS_IO_ERROR immediately instead of deadlocking.
+   */
+  TEST_CHECK(boot_usb_composite(false, 256u, false).code == OS_OK);
+  g_udc.out[2].fail_rx_count = 2u; /* fail SET_CONFIG + sync entry read */
+  TEST_CHECK(connect_and_configure(OS_USB_SPEED_FULL));
+  TEST_CHECK(os_usb_serial_open(&k_alias_cdc, &ser).code == OS_OK);
+  TEST_CHECK(!g_udc.out[2].armed);
+
+  nread = 77u;
+  res = os_usb_serial_read(ser, buf, sizeof(buf), OS_DEADLINE_INFINITE, &nread);
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_USB &&
+             nread == 0u);
+  TEST_CHECK(!g_udc.out[2].armed);
+
+  /* [D3 F-01](b1): Async ISR serial_fn_on_ep_out_done() error completion +
+   * failing re-arm wakes an already-blocked OS_DEADLINE_INFINITE reader!
+   */
+  {
+    inf_serial_rx_ctx rctx;
+    HANDLE th;
+    irqstate_t flags;
+
+    memset(&rctx, 0, sizeof(rctx));
+    rctx.ser = ser;
+    rctx.nread = 55u;
+    th = CreateThread(NULL, 0u, inf_serial_rx_worker, &rctx, 0u, NULL);
+    TEST_CHECK(th != NULL);
+    TEST_CHECK(host_wait_out_armed(&g_udc, 2u, 500u));
+    Sleep(15u);
+
+    flags = spin_lock_irqsave(&g_udc.lock);
+    g_udc.out[2].fail_rx_count = 1u;
+    g_udc.out[2].armed = false;
+    spin_unlock_irqrestore(&g_udc.lock, flags);
+    os_usb_udc_on_ep_out_done(g_udc.port, os_usb_ep_addr_out(2u), 9999u);
+
+    TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    TEST_CHECK(rctx.res.code == OS_IO_ERROR &&
+               rctx.res.domain == OS_DOMAIN_USB &&
+               rctx.nread == 0u);
+  }
+
+  /* [D3 F-01](b2): Async ISR serial_fn_on_ep_out_done() ZLP completion +
+   * failing re-arm wakes an already-blocked OS_DEADLINE_INFINITE reader!
+   */
+  {
+    inf_serial_rx_ctx rctx;
+    HANDLE th;
+    irqstate_t flags;
+
+    memset(&rctx, 0, sizeof(rctx));
+    rctx.ser = ser;
+    rctx.nread = 55u;
+    th = CreateThread(NULL, 0u, inf_serial_rx_worker, &rctx, 0u, NULL);
+    TEST_CHECK(th != NULL);
+    TEST_CHECK(host_wait_out_armed(&g_udc, 2u, 500u));
+    Sleep(15u);
+
+    flags = spin_lock_irqsave(&g_udc.lock);
+    g_udc.out[2].fail_rx_count = 1u;
+    g_udc.out[2].armed = false;
+    spin_unlock_irqrestore(&g_udc.lock, flags);
+    os_usb_udc_on_ep_out_done(g_udc.port, os_usb_ep_addr_out(2u), 0u);
+
+    TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    TEST_CHECK(rctx.res.code == OS_IO_ERROR &&
+               rctx.res.domain == OS_DOMAIN_USB &&
+               rctx.nread == 0u);
+  }
+
+  /* Recovery: next os_usb_serial_read() retries entry re-arm and succeeds */
+  {
+    inf_serial_rx_ctx rctx;
+    HANDLE th;
+
+    memset(&rctx, 0, sizeof(rctx));
+    rctx.ser = ser;
+    th = CreateThread(NULL, 0u, inf_serial_rx_worker, &rctx, 0u, NULL);
+    TEST_CHECK(th != NULL);
+    TEST_CHECK(host_wait_out_armed(&g_udc, 2u, 500u));
+    TEST_CHECK(host_inject_out_packet(&g_udc, 2u, ok_ser,
+                                      (uint32_t)sizeof(ok_ser) - 1u));
+    TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    TEST_CHECK(rctx.res.code == OS_OK &&
+               rctx.nread == (uint32_t)sizeof(ok_ser) - 1u &&
+               memcmp(rctx.buf, ok_ser, rctx.nread) == 0);
+  }
+
+  /* [D3 F-02]: Async ISR bulk_fn_on_ep_out_done() error completion + failing
+   * bulk_arm_rx() wakes an already-blocked OS_DEADLINE_INFINITE reader!
+   */
+  TEST_CHECK(os_usb_bulk_open(&k_alias_bulk, &bulk).code == OS_OK);
+  TEST_CHECK(host_wait_out_armed(&g_udc, 3u, 500u));
+  {
+    inf_bulk_rx_ctx bctx;
+    HANDLE th;
+    irqstate_t flags;
+
+    memset(&bctx, 0, sizeof(bctx));
+    bctx.bulk = bulk;
+    bctx.out_len = 88u;
+    th = CreateThread(NULL, 0u, inf_bulk_rx_worker, &bctx, 0u, NULL);
+    TEST_CHECK(th != NULL);
+    while (InterlockedCompareExchange(&bctx.entered, 0, 0) == 0)
+      {
+        Sleep(1u);
+      }
+    Sleep(15u);
+
+    flags = spin_lock_irqsave(&g_udc.lock);
+    g_udc.out[3].fail_rx_count = 1u;
+    g_udc.out[3].armed = false;
+    spin_unlock_irqrestore(&g_udc.lock, flags);
+    os_usb_udc_on_ep_out_done(g_udc.port, os_usb_ep_addr_out(3u), 9999u);
+
+    TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    TEST_CHECK(bctx.res.code == OS_IO_ERROR &&
+               bctx.res.domain == OS_DOMAIN_USB &&
+               bctx.out_len == 0u);
+    TEST_CHECK(!g_udc.out[3].armed);
+  }
+
+  /* Recovery: subsequent recv_packet() re-arms cleanly and receives data */
+  {
+    inf_bulk_rx_ctx bctx;
+    HANDLE th;
+
+    memset(&bctx, 0, sizeof(bctx));
+    bctx.bulk = bulk;
+    th = CreateThread(NULL, 0u, inf_bulk_rx_worker, &bctx, 0u, NULL);
+    TEST_CHECK(th != NULL);
+    TEST_CHECK(host_wait_out_armed(&g_udc, 3u, 500u));
+    TEST_CHECK(host_inject_out_packet(&g_udc, 3u, ok_blk,
+                                      (uint32_t)sizeof(ok_blk) - 1u));
+    TEST_CHECK(WaitForSingleObject(th, 2000u) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    TEST_CHECK(bctx.res.code == OS_OK &&
+               bctx.out_len == (uint32_t)sizeof(ok_blk) - 1u &&
+               memcmp(bctx.buf, ok_blk, bctx.out_len) == 0);
+  }
+
+  TEST_CHECK(os_usb_bulk_close(bulk, OS_DEADLINE_MS(500u)).code == OS_OK);
+  TEST_CHECK(os_usb_serial_close(ser, OS_DEADLINE_MS(500u)).code == OS_OK);
+  os_platform_reset();
+  return 0;
+}
+
 int main(void)
 {
   if (run_serial_suite(false) != 0)
@@ -3027,7 +3787,27 @@ int main(void)
     {
       return 1;
     }
+  if (test_gb1_abort_single_tx_gate_ep_abort() != 0)
+    {
+      return 1;
+    }
+  if (test_d3_p2_cdc_recipient_and_wvalue_validation() != 0)
+    {
+      return 1;
+    }
+  if (test_d3_f1_serial_rx_starvation_recovery() != 0)
+    {
+      return 1;
+    }
+  if (test_d3_f1_bulk_clear_halt_and_rx_submit_errors() != 0)
+    {
+      return 1;
+    }
+  if (test_d3_f01_f02_rx_arm_failure_wakes_infinite_readers() != 0)
+    {
+      return 1;
+    }
 
-  printf("PASS: test_usb_serial_bulk (FS 64B + HS 512B + reverse reset + Wave 5B + B4 + R2)\n");
+  printf("PASS: test_usb_serial_bulk (FS 64B + HS 512B + reverse reset + Wave 5B + B4 + R2 + GB1 + D3-P2 + D3-F1)\n");
   return 0;
 }

@@ -5,7 +5,7 @@
 > **对齐基线**：
 > - [PRODUCT-ARCHITECTURE.md](../PRODUCT-ARCHITECTURE.md)（#1 权威总纲，Gate 1–8，§5.9 低频控制面有界纯元数据动态分配）
 > - [v2-requirements.md](../v2-requirements.md)（DEC-1 至 DEC-17，ADR-005 全可缓存内存 + 内核全托管 DMA）
-> - [nuttx/AGENTS.md](../../../AGENTS.md)（逻辑 `#include <...>`、零 `../`、零裸 `void*`、零向后兼容、最小化侵入上游）
+> - [nuttx/AGENTS.md](../../../../AGENTS.md)（逻辑 `#include <...>`、零 `../`、零裸 `void*`、零向后兼容、最小化侵入上游）
 > - [usb-dev-v3.md](usb-dev-v3.md)（Wave 0 `usb_dev` v3 已达 9.7/10；统一 `os_typed_waiter` + `os_typed_drain_*` 零适配复用）  
 > **目标分数**：`core` `6.7 → 9.7+`、`surface` `9.1 → 9.7+`、`waitset` `7.1 → 9.7+`  
 > **Wave 1 净瘦身**：`core/` + `surface` + `waitset` + `dma_topology.c` 去重净删 **~2,250 LOC**（`6,831 → ~4,634 LOC` 外加 `dma_topology.c` −55 LOC），并为 Waves 2–6 提供全部正交基座（全框架累计净删 **> 22,000 LOC**）。
@@ -72,15 +72,19 @@ flowchart TB
 
 ### 2.2 涉及的 `CMakeLists.txt` 精确变更清单
 
-1. **`nuttx/drivers/typed/CMakeLists.txt`**：在 `surface.c` 条件块（`L15-18`）后新增：
+1. **`nuttx/drivers/typed/CMakeLists.txt`**：各外设族 `*/family.cmake` 仅检查自身的 `CONFIG_OS_*` 并按需声明 `TYPED_NEED_SURFACE` / `TYPED_NEED_MULTI_SESSION` / `TYPED_NEED_SHARED_BUS`（Host 单元测试在 `tests/CMakeLists.txt` 测试作用域内直接置位所需 `CONFIG_OS_*`，全仓零测试胶水开关）；`CMakeLists.txt` 在遍历加载全部 `*/family.cmake` 后按需聚合基础原语：
    ```cmake
-   if(CONFIG_OS_CRC OR CONFIG_OS_RNG OR CONFIG_OS_GFX2D OR CONFIG_OS_JPEG OR
-      CONFIG_OS_RTC OR CONFIG_OS_SPI OR CONFIG_OS_I2C OR TYPED_HOST_ALL_FAMILIES)
+   if(TYPED_NEED_SURFACE)
+     list(APPEND TYPED_FAMILY_SRCS
+       "${CMAKE_CURRENT_LIST_DIR}/platform/surface.c")
+   endif()
+
+   if(TYPED_NEED_MULTI_SESSION)
      list(APPEND TYPED_FAMILY_SRCS
        "${CMAKE_CURRENT_LIST_DIR}/core/multi_session.c")
    endif()
 
-   if(CONFIG_OS_SPI OR CONFIG_OS_I2C OR TYPED_HOST_ALL_FAMILIES)
+   if(TYPED_NEED_SHARED_BUS)
      list(APPEND TYPED_FAMILY_SRCS
        "${CMAKE_CURRENT_LIST_DIR}/core/shared_bus.c")
    endif()

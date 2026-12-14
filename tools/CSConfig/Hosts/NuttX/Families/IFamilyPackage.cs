@@ -20,7 +20,8 @@ public sealed record FamilyDmaCaps(
     TransportMode RxMode = TransportMode.Irq,
     byte RxMasterId = 0,
     ushort RxAlignBytes = 1,
-    uint RxMaxStepBytes = 0)
+    uint RxMaxStepBytes = 0,
+    bool AllowBounce = true)
 {
     public static readonly CType CStructType = new("os_family_dma_caps", "<nuttx/typed/dma.h>");
 
@@ -34,7 +35,8 @@ public sealed record FamilyDmaCaps(
             new CField("rx_mode", MapTransportMode(TransportMode.Irq)),
             new CField("rx_master_id", new CInt(0, CIntKind.U8)),
             new CField("rx_align_bytes", new CInt(1, CIntKind.U16)),
-            new CField("rx_max_step_bytes", new CInt(0, CIntKind.U32))
+            new CField("rx_max_step_bytes", new CInt(0, CIntKind.U32)),
+            new CField("allow_bounce", new CBool(true))
         ]);
 
     public CStruct ToCStruct() => new(
@@ -47,7 +49,8 @@ public sealed record FamilyDmaCaps(
             new CField("rx_mode", MapTransportMode(RxMode)),
             new CField("rx_master_id", new CInt(RxMasterId, CIntKind.U8)),
             new CField("rx_align_bytes", new CInt(RxAlignBytes > 0 ? RxAlignBytes : 1u, CIntKind.U16)),
-            new CField("rx_max_step_bytes", new CInt(RxMaxStepBytes, CIntKind.U32))
+            new CField("rx_max_step_bytes", new CInt(RxMaxStepBytes, CIntKind.U32)),
+            new CField("allow_bounce", new CBool(AllowBounce))
         ]);
 
     public static CIdent MapTransportMode(TransportMode mode) => mode switch

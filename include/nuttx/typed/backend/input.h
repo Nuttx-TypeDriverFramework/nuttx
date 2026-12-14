@@ -87,8 +87,9 @@ typedef struct os_input_backend_ops
 struct os_input_backend
 {
   const os_input_backend_ops *ops;
-  os_input_info               info;  /* Backend fills caps/kinds/vendor/product/fw_ver;
-                                      * core fills queue_capacity/raw_w/raw_h/max_contacts/xform */
+  os_input_info               info;  /* Read-only / immutable post-registration;
+                                      * backend supplies caps/kinds/vendor/product/fw_ver,
+                                      * effective normalized metadata is via os_input_get_info(). */
   os_input_dev               *owner; /* Bound by os_input_register_device() */
 };
 

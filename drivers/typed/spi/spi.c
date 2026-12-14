@@ -1,9 +1,8 @@
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 #include <drivers/typed/core/shared_bus.h>
+#include <drivers/typed/platform/platform_internal.h>
 
 #include <nuttx/typed/backend/spi.h>
 #include <nuttx/typed/backend/spi_storage.h>
@@ -25,7 +24,7 @@ typedef struct spi_sync_priv
 
 typedef struct spi_reg_pending
 {
-  os_typed_msess_reg_ctx        base;
+  os_typed_cb_ctx               base;
   os_spi_bus                   *bus;
   const os_device_desc         *dev;
   os_spi_backend               *hw;
@@ -65,7 +64,7 @@ static inline os_spi_bus *bus_from_shared(os_typed_shared_bus *shared)
 
 static inline os_spi_bus *bus_from_msess(os_typed_msess_dev *msess)
 {
-  return bus_from_shared(OS_CONTAINER_OF(msess, os_typed_shared_bus, msess));
+  return bus_from_shared(os_typed_shared_bus_from_msess(msess));
 }
 
 static inline os_spi_slave_session *sess_from_node(os_typed_msess_node *node)
@@ -100,6 +99,21 @@ static bool same_bus_format(const os_spi_slave_config *a,
          a->mode == b->mode &&
          bpw_a == bpw_b &&
          a->lsb_first == b->lsb_first;
+}
+
+static os_spi_slave_config spi_effective_slave(
+  const os_spi_bus *bus,
+  const os_spi_slave_session *s)
+{
+  os_spi_slave_config cfg = s->slave;
+
+  if (bus->config.max_hz != 0u &&
+      (cfg.max_hz == 0u || cfg.max_hz > bus->config.max_hz))
+    {
+      cfg.max_hz = bus->config.max_hz;
+    }
+
+  return cfg;
 }
 
 static os_result check_spi_cpu_access(const uint8_t *tx_buf,
@@ -142,10 +156,11 @@ static os_result acquire_session_op(os_spi h,
 
 static void release_session_op(os_spi_bus *bus, os_spi_slave_session *session)
 {
-  os_typed_msess_release_op(&bus_priv(bus)->shared.msess, &session->base);
+  os_typed_msess_release_op(&bus_priv(bus)->shared.gate_dev.msess,
+                            &session->base);
 }
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+#ifdef CONFIG_OS_DMA
 static void cleanup_dma_mappings_quiesced(os_spi_bus *bus)
 {
   if (os_dma_mapping_is_active(&bus->duplex_tx_map))
@@ -213,6 +228,7 @@ static os_result setup_spi_dma_streams(os_spi_bus *bus,
                       ? bus->config.dma.rx_max_step_bytes
                       : UINT32_MAX;
   uint32_t max_step = tx_max < rx_max ? tx_max : rx_max;
+  bool allow_bounce = bus->config.dma.allow_bounce;
   os_result res;
 
   bus->xfer_tx_buf = tx_buf;
@@ -246,7 +262,7 @@ static os_result setup_spi_dma_streams(os_spi_bus *bus,
                                        len,
                                        bus->config.dma.rx_align_bytes,
                                        max_step,
-                                       true));
+                                       allow_bounce));
           rx_head = bus->rx_stream.mid_start;
           os_dma_stream_close(&bus->rx_stream);
 
@@ -257,13 +273,18 @@ static os_result setup_spi_dma_streams(os_spi_bus *bus,
                                        len,
                                        bus->config.dma.tx_align_bytes,
                                        tx_max,
-                                       true));
+                                       allow_bounce));
           tx_bounces = (bus->tx_stream.mid_start > 0u ||
                         bus->tx_stream.mid_end < len);
           os_dma_stream_close(&bus->tx_stream);
 
           if (tx_bounces || (tx_align > 1u && (rx_head % tx_align) != 0u))
             {
+              if (!allow_bounce)
+                {
+                  return os_typed_res(OS_ALIGNMENT_ERROR, OS_DOMAIN_MEMORY,
+                                      0u, 0u);
+                }
               OS_TRY(spi_clamp_tx_bounce_cap(bus, tx_align, &max_step));
             }
           else if (tx_align > 1u && len > max_step &&
@@ -272,6 +293,11 @@ static os_result setup_spi_dma_streams(os_spi_bus *bus,
               if (max_step >= tx_align)
                 {
                   max_step = (max_step / tx_align) * tx_align;
+                }
+              else if (!allow_bounce)
+                {
+                  return os_typed_res(OS_ALIGNMENT_ERROR, OS_DOMAIN_MEMORY,
+                                      0u, 0u);
                 }
               else
                 {
@@ -298,7 +324,7 @@ static os_result setup_spi_dma_streams(os_spi_bus *bus,
                                   len,
                                   bus->config.dma.rx_align_bytes,
                                   max_step,
-                                  true);
+                                  allow_bounce);
       if (res.code != OS_OK)
         {
           cleanup_dma_mappings_quiesced(bus);
@@ -324,7 +350,7 @@ static os_result setup_spi_dma_streams(os_spi_bus *bus,
                               len,
                               bus->config.dma.tx_align_bytes,
                               max_step,
-                              true);
+                              allow_bounce);
   if (res.code != OS_OK)
     {
       cleanup_dma_mappings_quiesced(bus);
@@ -364,7 +390,7 @@ static os_result prepare_next_dma_step(os_spi_bus *bus,
                                    bus->xfer_tx_buf + bus->xfer_done,
                                    step,
                                    bus->config.dma.tx_align_bytes,
-                                   true,
+                                   bus->config.dma.allow_bounce,
                                    &bus->duplex_tx_map));
           res = os_dma_mapping_get_info(&bus->duplex_tx_map, &bus->tx_seg);
           if (res.code != OS_OK)
@@ -463,6 +489,7 @@ static os_result complete_current_dma_step(os_spi_bus *bus)
 static os_result spi_can_open_locked(os_typed_shared_bus *shared,
                                      const os_typed_msess_node *cand)
 {
+  os_spi_bus *bus = bus_from_shared(shared);
   const os_spi_slave_session *c =
     OS_CONTAINER_OF(cand, os_spi_slave_session, base);
   const os_typed_msess_node *cur;
@@ -472,7 +499,12 @@ static os_result spi_can_open_locked(os_typed_shared_bus *shared,
       return OS_RESULT_OK;
     }
 
-  for (cur = shared->msess.sessions_head; cur != NULL; cur = cur->next)
+  if (bus->hw == NULL || bus->hw->ops == NULL || bus->hw->ops->set_cs == NULL)
+    {
+      return spi_res(OS_UNSUPPORTED);
+    }
+
+  for (cur = shared->gate_dev.msess.sessions_head; cur != NULL; cur = cur->next)
     {
       const os_spi_slave_session *s =
         OS_CONTAINER_OF(cur, os_spi_slave_session, base);
@@ -490,14 +522,10 @@ static os_result spi_on_first_open(os_typed_shared_bus *shared,
 {
   os_spi_bus *bus = bus_from_shared(shared);
   os_spi_slave_session *first = sess_from_node(first_node);
+  os_spi_slave_config eff_slave = spi_effective_slave(bus, first);
   uint32_t actual_hz = 0u;
   irqstate_t flags;
   os_result res;
-
-  if (first->slave.max_hz > bus->config.max_hz)
-    {
-      first->slave.max_hz = bus->config.max_hz;
-    }
 
   res = os_typed_norm_res(os_device_clock_enable(bus->dev), OS_DOMAIN_SPI);
   if (res.code != OS_OK)
@@ -513,7 +541,7 @@ static os_result spi_on_first_open(os_typed_shared_bus *shared,
     }
 
   res = os_typed_norm_res(
-    bus->hw->ops->configure(bus->hw, &first->slave, &actual_hz),
+    bus->hw->ops->configure(bus->hw, &eff_slave, &actual_hz),
     OS_DOMAIN_SPI);
   if (res.code != OS_OK)
     {
@@ -527,46 +555,65 @@ static os_result spi_on_first_open(os_typed_shared_bus *shared,
       res = os_typed_norm_res(os_device_irq_enable(bus->dev), OS_DOMAIN_SPI);
       if (res.code != OS_OK)
         {
-          (void)bus->hw->ops->shutdown(bus->hw);
-          os_device_dma_release(bus->dev);
-          os_device_clock_disable(bus->dev);
+          os_result sres = (bus->hw->ops->shutdown != NULL)
+                             ? os_typed_norm_res(
+                                 bus->hw->ops->shutdown(bus->hw),
+                                 OS_DOMAIN_SPI)
+                             : OS_RESULT_OK;
+          os_typed_msess_set_quarantined(&shared->gate_dev.msess,
+                                         sres.code != OS_OK);
+          if (sres.code == OS_OK)
+            {
+              os_device_dma_release(bus->dev);
+              os_device_clock_disable(bus->dev);
+            }
           return res;
         }
     }
 
   os_typed_sem_drain(&shared->xfer_done_sem);
 
-  flags = spin_lock_irqsave(&shared->msess.lock);
-  bus->applied_slave = first->slave;
+  flags = spin_lock_irqsave(&shared->gate_dev.msess.lock);
+  bus->applied_slave = eff_slave;
   bus->actual_hz = actual_hz;
   bus->tx_bytes = 0u;
   bus->rx_bytes = 0u;
   bus->transfers = 0u;
   bus->error_count = 0u;
   bus->has_applied_slave = true;
-  spin_unlock_irqrestore(&shared->msess.lock, flags);
+  spin_unlock_irqrestore(&shared->gate_dev.msess.lock, flags);
   return OS_RESULT_OK;
 }
 
 static void spi_on_last_close(os_typed_shared_bus *shared)
 {
   os_spi_bus *bus = bus_from_shared(shared);
+  os_result sres = OS_RESULT_OK;
   irqstate_t flags;
 
-  flags = spin_lock_irqsave(&shared->msess.lock);
+  flags = spin_lock_irqsave(&shared->gate_dev.msess.lock);
   bus->has_applied_slave = false;
-  spin_unlock_irqrestore(&shared->msess.lock, flags);
+  spin_unlock_irqrestore(&shared->gate_dev.msess.lock, flags);
 
+  if (bus->hw != NULL && bus->hw->ops != NULL &&
+      bus->hw->ops->shutdown != NULL)
+    {
+      sres = os_typed_norm_res(bus->hw->ops->shutdown(bus->hw), OS_DOMAIN_SPI);
+    }
+
+  os_typed_msess_set_quarantined(&shared->gate_dev.msess, sres.code != OS_OK);
+
+  if (sres.code != OS_OK)
+    {
+      return;
+    }
+
+#ifdef CONFIG_OS_DMA
   if (bus->hw != NULL && bus->hw->ops != NULL)
     {
-#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
       cleanup_dma_mappings_quiesced(bus);
-#endif
-      if (bus->hw->ops->shutdown != NULL)
-        {
-          (void)bus->hw->ops->shutdown(bus->hw);
-        }
     }
+#endif
 
   if (bus->dev != NULL)
     {
@@ -593,7 +640,13 @@ static void spi_on_reset_destroy(os_typed_shared_bus *shared)
 {
   os_spi_bus *bus = bus_from_shared(shared);
 
-  /* Preserve sync_storage: concurrent ISRs may still observe msess.lock */
+  if (bus->hw != NULL &&
+      !os_typed_msess_is_quarantined(&shared->gate_dev.msess))
+    {
+      __atomic_store_n(&bus->hw->owner, NULL, __ATOMIC_RELEASE);
+    }
+
+  /* Preserve sync_storage (incl. msess.lock and sticky hw_quarantined). */
   memset(bus, 0, offsetof(struct os_spi_bus, sync_storage));
 }
 
@@ -607,12 +660,28 @@ static const os_typed_shared_bus_ops g_spi_bus_ops =
 };
 
 static os_result spi_apply_register_locked(os_typed_msess_dev *msess,
-                                           os_typed_msess_reg_ctx *ctx)
+                                           os_typed_cb_ctx *ctx,
+                                           bool is_rereg)
 {
   const spi_reg_pending *p = OS_CONTAINER_OF(ctx, spi_reg_pending, base);
   os_spi_bus *bus = p->bus;
+  os_spi_bus *cur_owner;
 
-  if (!__atomic_load_n(&msess->initialized, __ATOMIC_RELAXED))
+  (void)msess;
+  cur_owner = __atomic_load_n(&p->hw->owner, __ATOMIC_ACQUIRE);
+  if (cur_owner != NULL && cur_owner != bus)
+    {
+      return spi_res(OS_BUSY);
+    }
+
+  if (is_rereg)
+    {
+      if (bus->hw != NULL && bus->hw != p->hw)
+        {
+          __atomic_store_n(&bus->hw->owner, NULL, __ATOMIC_RELEASE);
+        }
+    }
+  else
     {
       memset(bus, 0, offsetof(struct os_spi_bus, sync_storage));
     }
@@ -621,8 +690,17 @@ static os_result spi_apply_register_locked(os_typed_msess_dev *msess,
   bus->hw = p->hw;
   bus->config = *p->fcfg;
   bus->has_applied_slave = false;
+  __atomic_store_n(&p->hw->owner, bus, __ATOMIC_RELEASE);
   return OS_RESULT_OK;
 }
+
+static const os_typed_msess_reg_ops g_spi_reg_ops =
+{
+  .init_inplace    = NULL,
+  .destroy_inplace = NULL,
+  .is_busy_locked  = NULL,
+  .apply_locked    = spi_apply_register_locked
+};
 
 /* =========================================================================
  * Backend Registration, ISR Completion & Family Reset
@@ -631,39 +709,33 @@ static os_result spi_apply_register_locked(os_typed_msess_dev *msess,
 
 void os_spi_family_reset(void)
 {
-  if (os_typed_in_bad_thread_context())
-    {
-      return;
-    }
-
   os_typed_msess_family_reset(&g_spi_registry);
 }
 
-os_spi_bus *os_spi_backend_register(const os_device_desc *dev,
-                                    os_spi_backend *hw)
+os_result os_spi_register_device(const os_device_desc *dev,
+                                 os_spi_backend *hw)
 {
   os_spi_dev *sdev;
   os_spi_bus *bus;
   const os_spi_family_config_t *fcfg;
   const os_spi_backend_ops *ops;
   spi_reg_pending pending;
-  os_result res;
-
-  if (dev == NULL || dev->runtime == NULL || dev->family_config == NULL ||
-      dev->family != OS_FAMILY_SPI || hw == NULL || hw->ops == NULL)
-    {
-      return NULL;
-    }
 
   if (os_typed_in_bad_thread_context())
     {
-      return NULL;
+      return spi_res(OS_INVALID_CONTEXT);
     }
+
+  if (dev == NULL || hw == NULL || hw->ops == NULL)
+    {
+      return spi_res(OS_INVALID_ARGUMENT);
+    }
+  OS_TRY(os_typed_validate_reg_dev(dev, OS_FAMILY_SPI, OS_DOMAIN_SPI));
 
   ops = hw->ops;
   if (ops->configure == NULL || ops->shutdown == NULL)
     {
-      return NULL;
+      return spi_res(OS_INVALID_ARGUMENT);
     }
 
   fcfg = (const os_spi_family_config_t *)(uintptr_t)dev->family_config;
@@ -671,13 +743,13 @@ os_spi_bus *os_spi_backend_register(const os_device_desc *dev,
       fcfg->dma.tx_mode > OS_TRANSPORT_DMA ||
       fcfg->dma.tx_mode != fcfg->dma.rx_mode)
     {
-      return NULL;
+      return spi_res(OS_INVALID_ARGUMENT);
     }
 
-#if defined(__NuttX__) && !defined(CONFIG_OS_DMA)
+#ifndef CONFIG_OS_DMA
   if (fcfg->dma.tx_mode == OS_TRANSPORT_DMA)
     {
-      return NULL;
+      return spi_res(OS_UNSUPPORTED);
     }
 #endif
 
@@ -685,19 +757,19 @@ os_spi_bus *os_spi_backend_register(const os_device_desc *dev,
     {
       if (ops->xfer_poll == NULL)
         {
-          return NULL;
+          return spi_res(OS_INVALID_ARGUMENT);
         }
     }
   else if (fcfg->dma.tx_mode == OS_TRANSPORT_IRQ)
     {
       if (ops->xfer_irq == NULL || ops->abort == NULL)
         {
-          return NULL;
+          return spi_res(OS_INVALID_ARGUMENT);
         }
     }
   else if (ops->xfer_dma == NULL || ops->abort == NULL)
     {
-      return NULL;
+      return spi_res(OS_INVALID_ARGUMENT);
     }
 
   sdev = (os_spi_dev *)(uintptr_t)dev->runtime;
@@ -709,15 +781,13 @@ os_spi_bus *os_spi_backend_register(const os_device_desc *dev,
   pending.hw = hw;
   pending.fcfg = fcfg;
 
-  res = os_typed_shared_bus_register_or_update(&g_spi_registry,
-                                               &bus_priv(bus)->shared,
-                                               &g_spi_bus_ops,
-                                               fcfg->max_sessions,
-                                               OS_DOMAIN_SPI,
-                                               spi_apply_register_locked,
-                                               &pending.base);
-
-  return res.code == OS_OK ? bus : NULL;
+  return os_typed_shared_bus_register_or_update(&g_spi_registry,
+                                                &bus_priv(bus)->shared,
+                                                &g_spi_bus_ops,
+                                                fcfg->max_sessions,
+                                                OS_DOMAIN_SPI,
+                                                &g_spi_reg_ops,
+                                                &pending.base);
 }
 
 void os_spi_backend_transfer_done(os_spi_bus *bus, os_result status)
@@ -746,32 +816,18 @@ os_result os_spi_open_device(const struct os_device_desc *bus_dev,
   uint32_t handle_u32 = 0u;
   os_result res;
 
-  if (out != NULL)
-    {
-      *out = OS_SPI_INVALID;
-    }
-  if (bus_dev == NULL || out == NULL || !valid_slave_config(slave))
+  OS_TRY(os_typed_open_device_checked(bus_dev, OS_FAMILY_SPI, OS_DOMAIN_SPI,
+                                      out != NULL ? &out->v : NULL));
+  if (!valid_slave_config(slave))
     {
       return spi_res(OS_INVALID_ARGUMENT);
-    }
-  if (os_typed_in_bad_thread_context())
-    {
-      return spi_res(OS_INVALID_CONTEXT);
-    }
-  if (bus_dev->family != OS_FAMILY_SPI)
-    {
-      return spi_res(OS_TYPE_MISMATCH);
-    }
-  if (bus_dev->state != OS_DEVICE_STATE_READY || bus_dev->runtime == NULL)
-    {
-      return spi_res(OS_UNAVAILABLE);
     }
 
   sdev = (os_spi_dev *)(uintptr_t)bus_dev->runtime;
   bus = &sdev->bus;
   shared = &bus_priv(bus)->shared;
 
-  if (!__atomic_load_n(&shared->msess.initialized, __ATOMIC_ACQUIRE))
+  if (!os_typed_dev_is_ready_acq(&shared->gate_dev.msess.slot_state))
     {
       return spi_res(OS_UNAVAILABLE);
     }
@@ -788,7 +844,7 @@ os_result os_spi_open_device(const struct os_device_desc *bus_dev,
       session->slave.bits_per_word = 8u;
     }
 
-  res = os_typed_msess_open(&g_spi_registry, &shared->msess,
+  res = os_typed_msess_open(&g_spi_registry, &shared->gate_dev.msess,
                             &session->base, &handle_u32);
   if (res.code != OS_OK)
     {
@@ -810,14 +866,14 @@ os_result os_spi_open(const os_spi_alias *alias,
     {
       *out = OS_SPI_INVALID;
     }
+  if (os_typed_in_bad_thread_context())
+    {
+      return spi_res(OS_INVALID_CONTEXT);
+    }
   if (alias == NULL || alias->name == NULL || alias->name[0] == '\0' ||
       out == NULL)
     {
       return spi_res(OS_INVALID_ARGUMENT);
-    }
-  if (os_typed_in_bad_thread_context())
-    {
-      return spi_res(OS_INVALID_CONTEXT);
     }
 
   OS_TRY(os_typed_resolve_alias_checked(alias->name, alias->optional,
@@ -835,13 +891,13 @@ os_result os_spi_open_path(const char *path,
     {
       *out = OS_SPI_INVALID;
     }
-  if (path == NULL || path[0] == '\0' || out == NULL)
-    {
-      return spi_res(OS_INVALID_ARGUMENT);
-    }
   if (os_typed_in_bad_thread_context())
     {
       return spi_res(OS_INVALID_CONTEXT);
+    }
+  if (path == NULL || path[0] == '\0' || out == NULL)
+    {
+      return spi_res(OS_INVALID_ARGUMENT);
     }
 
   OS_TRY(os_typed_resolve_path_checked(path, OS_FAMILY_SPI,
@@ -868,6 +924,7 @@ os_result os_spi_get_info(os_spi spi, os_spi_info *out)
 {
   os_spi_bus *bus = NULL;
   os_spi_slave_session *session = NULL;
+  os_spi_slave_config eff_slave;
 
   if (out == NULL)
     {
@@ -876,15 +933,14 @@ os_result os_spi_get_info(os_spi spi, os_spi_info *out)
 
   memset(out, 0, sizeof(*out));
   OS_TRY(acquire_session_op(spi, true, NULL, &bus, &session));
+  eff_slave = spi_effective_slave(bus, session);
 
   out->bus_max_hz = bus->config.max_hz;
-  out->max_hz = session->slave.max_hz > bus->config.max_hz
-                  ? bus->config.max_hz
-                  : session->slave.max_hz;
-  out->cs_id = session->slave.cs_id;
-  out->mode = session->slave.mode;
-  out->bits_per_word = session->slave.bits_per_word;
-  out->lsb_first = session->slave.lsb_first;
+  out->max_hz = eff_slave.max_hz;
+  out->cs_id = eff_slave.cs_id;
+  out->mode = eff_slave.mode;
+  out->bits_per_word = eff_slave.bits_per_word;
+  out->lsb_first = eff_slave.lsb_first;
 
   release_session_op(bus, session);
   return OS_RESULT_OK;
@@ -906,16 +962,16 @@ os_result os_spi_get_state(os_spi spi, os_spi_state *out)
   OS_TRY(acquire_session_op(spi, true, NULL, &bus, &session));
   shared = &bus_priv(bus)->shared;
 
-  flags = spin_lock_irqsave(&shared->msess.lock);
+  flags = spin_lock_irqsave(&shared->gate_dev.msess.lock);
   out->tx_bytes = bus->tx_bytes;
   out->rx_bytes = bus->rx_bytes;
   out->transfers = bus->transfers;
   out->error_count = bus->error_count;
   out->actual_hz = bus->actual_hz;
-  out->active_sessions = shared->msess.open_count;
-  out->busy = shared->xfer_active || os_typed_fifo_gate_is_locked(&shared->gate);
-  out->open = (session->base.state == OS_TYPED_MSESS_OPEN);
-  spin_unlock_irqrestore(&shared->msess.lock, flags);
+  out->active_sessions = shared->gate_dev.msess.open_count;
+  out->busy = shared->xfer_active ||
+              os_typed_fifo_gate_is_locked(&shared->gate_dev.gate);
+  spin_unlock_irqrestore(&shared->gate_dev.msess.lock, flags);
 
   release_session_op(bus, session);
   return OS_RESULT_OK;
@@ -972,7 +1028,7 @@ static os_result spi_exec_seg_irq(os_spi_bus *bus,
                                        start_abort_seq, deadline);
 }
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+#ifdef CONFIG_OS_DMA
 static os_result spi_exec_seg_dma(os_spi_bus *bus,
                                   os_spi_slave_session *session,
                                   const os_spi_transfer_desc *seg,
@@ -1083,6 +1139,18 @@ os_result os_spi_transfer_seq(os_spi spi,
     }
 
   OS_TRY(acquire_session_op(spi, false, &start_abort_seq, &bus, &session));
+  if (session->slave.bits_per_word == 16u)
+    {
+      for (s = 0u; s < seg_count; s++)
+        {
+          if ((segs[s].len & 1u) != 0u)
+            {
+              release_session_op(bus, session);
+              return spi_res(OS_INVALID_ARGUMENT);
+            }
+        }
+    }
+
   shared = &bus_priv(bus)->shared;
   mode = bus->config.dma.tx_mode;
 
@@ -1093,19 +1161,15 @@ os_result os_spi_transfer_seq(os_spi spi,
     {
       if (res.code != OS_CANCELLED)
         {
-          flags = spin_lock_irqsave(&shared->msess.lock);
+          flags = spin_lock_irqsave(&shared->gate_dev.msess.lock);
           bus->error_count = os_typed_sat_add_u32(bus->error_count, 1u);
-          spin_unlock_irqrestore(&shared->msess.lock, flags);
+          spin_unlock_irqrestore(&shared->gate_dev.msess.lock, flags);
         }
       release_session_op(bus, session);
       return res;
     }
 
-  eff_slave = session->slave;
-  if (eff_slave.max_hz > bus->config.max_hz)
-    {
-      eff_slave.max_hz = bus->config.max_hz;
-    }
+  eff_slave = spi_effective_slave(bus, session);
 
   if (!bus->has_applied_slave ||
       !same_bus_format(&bus->applied_slave, &eff_slave))
@@ -1114,15 +1178,17 @@ os_result os_spi_transfer_seq(os_spi spi,
       res = os_typed_norm_res(
         bus->hw->ops->configure(bus->hw, &eff_slave, &actual_hz),
         OS_DOMAIN_SPI);
+      flags = spin_lock_irqsave(&shared->gate_dev.msess.lock);
       if (res.code != OS_OK)
         {
+          bus->has_applied_slave = false;
+          spin_unlock_irqrestore(&shared->gate_dev.msess.lock, flags);
           goto out_unlock;
         }
-      flags = spin_lock_irqsave(&shared->msess.lock);
       bus->applied_slave = eff_slave;
       bus->actual_hz = actual_hz;
       bus->has_applied_slave = true;
-      spin_unlock_irqrestore(&shared->msess.lock, flags);
+      spin_unlock_irqrestore(&shared->gate_dev.msess.lock, flags);
     }
 
   for (s = 0u; s < seg_count; s++)
@@ -1154,7 +1220,7 @@ os_result os_spi_transfer_seq(os_spi spi,
         }
       else if (mode == OS_TRANSPORT_DMA)
         {
-#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+#ifdef CONFIG_OS_DMA
           res = spi_exec_seg_dma(bus, session, seg, start_abort_seq, deadline);
 #else
           res = spi_res(OS_UNSUPPORTED);
@@ -1167,6 +1233,9 @@ os_result os_spi_transfer_seq(os_spi spi,
 
       if (res.code != OS_OK)
         {
+          flags = spin_lock_irqsave(&shared->gate_dev.msess.lock);
+          bus->has_applied_slave = false;
+          spin_unlock_irqrestore(&shared->gate_dev.msess.lock, flags);
           goto out_unlock;
         }
 
@@ -1184,8 +1253,14 @@ os_result os_spi_transfer_seq(os_spi spi,
           eff_slave.cs_id != OS_SPI_CS_NONE &&
           bus->hw->ops->set_cs != NULL)
         {
-          (void)bus->hw->ops->set_cs(bus->hw, eff_slave.cs_id, false);
+          res = os_typed_norm_res(
+            bus->hw->ops->set_cs(bus->hw, eff_slave.cs_id, false),
+            OS_DOMAIN_SPI);
           cs_asserted = false;
+          if (res.code != OS_OK)
+            {
+              goto out_unlock;
+            }
         }
     }
 
@@ -1197,7 +1272,7 @@ out_unlock:
       (void)bus->hw->ops->set_cs(bus->hw, eff_slave.cs_id, false);
     }
 
-  flags = spin_lock_irqsave(&shared->msess.lock);
+  flags = spin_lock_irqsave(&shared->gate_dev.msess.lock);
   bus->tx_bytes += seq_tx_bytes;
   bus->rx_bytes += seq_rx_bytes;
   if (res.code == OS_OK)
@@ -1208,7 +1283,7 @@ out_unlock:
     {
       bus->error_count = os_typed_sat_add_u32(bus->error_count, 1u);
     }
-  spin_unlock_irqrestore(&shared->msess.lock, flags);
+  spin_unlock_irqrestore(&shared->gate_dev.msess.lock, flags);
 
   os_typed_shared_bus_release_gate(shared);
   release_session_op(bus, session);
@@ -1237,6 +1312,10 @@ os_result os_spi_send(os_spi spi,
                       uint32_t len,
                       os_deadline deadline)
 {
+  if (os_typed_in_bad_thread_context())
+    {
+      return spi_res(OS_INVALID_CONTEXT);
+    }
   if (tx_buf == NULL)
     {
       return spi_res(OS_INVALID_ARGUMENT);
@@ -1250,6 +1329,10 @@ os_result os_spi_recv(os_spi spi,
                       uint32_t len,
                       os_deadline deadline)
 {
+  if (os_typed_in_bad_thread_context())
+    {
+      return spi_res(OS_INVALID_CONTEXT);
+    }
   if (rx_buf == NULL)
     {
       return spi_res(OS_INVALID_ARGUMENT);

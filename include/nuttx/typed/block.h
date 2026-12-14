@@ -79,7 +79,6 @@ typedef struct os_block_state
   uint64_t trim_sectors;
   uint32_t error_count;
   uint32_t media_generation;
-  bool     open;
   bool     media_stale;
   bool     read_only;
   bool     vfs_mounted;
@@ -161,7 +160,8 @@ os_result os_block_watch_media_path(const char *path,
 
 os_result os_block_watch_media_device(const struct os_device_desc *dev,
                                       os_block_listener *listener,
-                                      uint32_t event_mask);
+                                      uint32_t event_mask,
+                                      os_block_media_state *out_initial_state);
 
 os_result os_block_unwatch_media(const os_block_alias *alias,
                                  os_block_listener *listener);

@@ -1,7 +1,7 @@
 # 强类型零堆 I/O 多路复用引擎（`os_waitset`）设计规范
 
 > **文档状态**：**Design Specification v2**（已闭环 Gate A Round 1 全部 20 项评审意见：1 P0 / 8 P1 / 6 P2 / 5 P3，待 Gate A Round 2 终审）
-> **对齐基线**：[PRODUCT-ARCHITECTURE.md](../PRODUCT-ARCHITECTURE.md)、[v2-requirements.md](../v2-requirements.md)（DEC-1..17）、[nuttx/AGENTS.md](../../../AGENTS.md)、[designs/timer.md](timer.md)（栈局部等待者零 UAF / 锁序约定）、[designs/rtc.md](rtc.md)（多观察者 Detach → Drain 契约）
+> **对齐基线**：[PRODUCT-ARCHITECTURE.md](../PRODUCT-ARCHITECTURE.md)、[v2-requirements.md](../v2-requirements.md)（DEC-1..17）、[nuttx/AGENTS.md](../../../../AGENTS.md)、[designs/timer.md](timer.md)（栈局部等待者零 UAF / 锁序约定）、[designs/rtc.md](rtc.md)（多观察者 Detach → Drain 契约）
 > **模块定位**：强类型驱动框架核心运行时原语（**非硬件外设族**）——不新增 `OS_FAMILY_*`、不新增 `os_error_domain`（复用 `OS_DOMAIN_CORE = 1u`）、不修改 `boot.c` / `dtb_decode.c` / `NuttXFamilyRegistry.cs` / 上游 NuttX 核心、**零修改任何 `modules/` 芯片或片外器件驱动**。
 > **核心原则**：**零 VFS · 零 `fd` · 零堆分配（`malloc`）· 零裸 `void*` · 零 `MAX_N` 静态上限 · 零后台框架线程 · $O(1)$ ISR 安全发信 · $O(k)$ 公平 FIFO 就绪队列消费 · 零丢边沿 / 零丢唤醒 · 多等待者栈局部零 UAF 会合协议 · 无损原生族事件位掩码 · 头文件纯 `static inline` 全 17 个产事件外设族正交适配器（零未用符号链接膨胀）· 精确 24 B 零填充 Blittable ABI（原生支持 .NET NativeAOT `async`/`await`）**。
 

@@ -43,7 +43,7 @@ typedef struct os_crc_backend_ops
 struct os_crc_backend
 {
   const os_crc_backend_ops *ops;
-  os_crc_info               info;  /* Core fills slice_bytes; validates width_mask & caps */
+  os_crc_info               info;  /* Immutable metadata populated before register; core reads width_mask & caps */
   struct os_crc_dev        *owner; /* Bound by os_crc_register_device() */
 };
 

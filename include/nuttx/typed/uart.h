@@ -86,7 +86,6 @@ typedef struct os_uart_state
   uint32_t error_count;
   uint32_t dropped_bytes;
   uint32_t rx_unread_bytes;
-  bool open;
 } os_uart_state;
 
 _Static_assert(sizeof(os_uart_state) == 48u,

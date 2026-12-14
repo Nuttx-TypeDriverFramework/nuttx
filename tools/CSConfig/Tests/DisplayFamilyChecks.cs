@@ -227,20 +227,22 @@ using CSConfig.NuttX.Families;
     Assert(levelThrew, "CRefNode targeting higher InitLevel must fail with OSCFG_TOPOLOGY.");
 }
 
-// 7. DisplayFamily.Support() must derive OS_DMA from driver.SupportsDma (unblocking non-DMA SPI LCDs)
+// 7. DisplayFamily.Support() must unconditionally emit OS_DMA (display depends on surface/DMA core)
+//    while leaving RequestedTransports null when driver.SupportsDma == false
 {
     var nonDmaSpiLcdDriver = new DriverRef(
         "fake_nodma_spilcd", "test,fake-nodma-spilcd", "<stdint.h>", "FAKE_NODMA_SPILCD", DisplayFamily.Ref,
         SupportsDma: false);
     var nonDmaSupport = DisplayFamily.Support(nonDmaSpiLcdDriver);
-    Assert(nonDmaSupport.ExtraConfigSymbols is null or { Count: 0 } &&
+    Assert(nonDmaSupport.ExtraConfigSymbols is not null &&
+           nonDmaSupport.ExtraConfigSymbols.Contains("OS_DMA", StringComparer.Ordinal) &&
            nonDmaSupport.RequestedTransports is null,
-        "DisplayFamily.Support() must not force OS_DMA when driver.SupportsDma == false.");
+        "DisplayFamily.Support() must emit OS_DMA unconditionally while leaving RequestedTransports null when driver.SupportsDma == false.");
 
     var dmaSupport = DisplayFamily.Support(FakeLtdcNode.LtdcDriver);
     Assert(dmaSupport.ExtraConfigSymbols is not null &&
            dmaSupport.ExtraConfigSymbols.Contains("OS_DMA", StringComparer.Ordinal),
-        "DisplayFamily.Support() must default to OS_DMA when driver.SupportsDma == true.");
+        "DisplayFamily.Support() must emit OS_DMA when driver.SupportsDma == true.");
 }
 
 // 8. Multi-layer MaxLayers ABI bounds, DescribeDevice formatting, non-scanout rejection, and fingerprint invariance

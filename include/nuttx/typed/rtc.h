@@ -31,7 +31,6 @@ typedef enum os_rtc_caps
   OS_RTC_CAP_NONE         = 0u,
   OS_RTC_CAP_SUBSECOND    = 1u << 0, /* os_rtc_time.subsec_ns populated */
   OS_RTC_CAP_ALARM        = 1u << 1, /* Hardware alarm(s), alarm_count >= 1 */
-  OS_RTC_CAP_WAKEUP_TIMER = 1u << 2, /* Reserved for low-power wakeup timer */
   OS_RTC_CAP_BACKUP_REG   = 1u << 3, /* Battery-backed 32-bit registers */
   OS_RTC_CAP_CALIBRATION  = 1u << 4, /* Smooth digital frequency calibration */
   OS_RTC_CAP_EXTERNAL_I2C = 1u << 5  /* External I2C bus-attached RTC chip */
@@ -180,6 +179,11 @@ os_result os_rtc_open(const os_rtc_alias *alias, os_rtc *out);
 os_result os_rtc_open_path(const char *path, os_rtc *out);
 os_result os_rtc_open_device(const struct os_device_desc *dev, os_rtc *out);
 os_result os_rtc_close(os_rtc rtc, os_deadline deadline);
+/* Cancels blocked os_rtc_wait_alarm() calls and threads queued waiting for the
+ * device hardware lock (get/set_time, set/cancel_alarm, backup_read/write,
+ * get/set_calibration_ppb) on this session; does not preempt an already-running
+ * backend transaction. ISR-safe.
+ */
 os_result os_rtc_abort(os_rtc rtc);
 
 /* Metadata & status snapshots */

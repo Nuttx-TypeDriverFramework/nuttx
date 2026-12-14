@@ -84,10 +84,11 @@ typedef struct os_uart_backend_ops
 struct os_uart_backend
 {
   const os_uart_backend_ops *ops;
+  os_uart_port *owner;
 };
 
-os_uart_port *os_uart_backend_register(const os_device_desc *dev,
-                                       os_uart_backend *hw);
+os_result os_uart_register_device(const os_device_desc *dev,
+                                  os_uart_backend *hw);
 uint32_t os_uart_backend_rx_free_space(const os_uart_port *port);
 void os_uart_backend_rx_push(os_uart_port *port,
                              const uint8_t *data,

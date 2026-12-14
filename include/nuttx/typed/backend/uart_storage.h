@@ -45,7 +45,6 @@ struct os_uart_port
   uint64_t tx_total;
   volatile bool tx_poll_abort;
   volatile bool rx_poll_abort;
-  bool initialized;
   _Alignas(uint64_t) uint64_t sync_storage[32];
 };
 

@@ -376,12 +376,25 @@ static size_t build_test_jpeg(uint8_t *out,
 
   if (with_dht)
     {
+      uint8_t tbl_count = (nf == 3u) ? 4u : 2u;
       jb_u8(&jb, 0xFFu);
       jb_u8(&jb, 0xC4u);
-      jb_be16(&jb, 20u);
-      jb_u8(&jb, 0x00u);
+      jb_be16(&jb, (uint16_t)(2u + 18u * tbl_count));
+      jb_u8(&jb, 0x00u); /* DC table 0 */
       jb_bytes(&jb, dummy_dht_counts, 16u);
       jb_u8(&jb, 0x00u);
+      jb_u8(&jb, 0x10u); /* AC table 0 */
+      jb_bytes(&jb, dummy_dht_counts, 16u);
+      jb_u8(&jb, 0x00u);
+      if (nf == 3u)
+        {
+          jb_u8(&jb, 0x01u); /* DC table 1 */
+          jb_bytes(&jb, dummy_dht_counts, 16u);
+          jb_u8(&jb, 0x00u);
+          jb_u8(&jb, 0x11u); /* AC table 1 */
+          jb_bytes(&jb, dummy_dht_counts, 16u);
+          jb_u8(&jb, 0x00u);
+        }
     }
 
   /* SOS */
@@ -445,11 +458,14 @@ typedef struct mock_jpeg_backend
   os_jpeg_backend base;
 
   uint32_t session_open_calls;
+  uint32_t session_open_ok_calls;
   uint32_t session_close_calls;
   uint32_t decode_calls;
   uint32_t encode_calls;
   uint32_t signal_abort_calls;
   uint32_t abort_hw_calls;
+  uint32_t lifecycle_seq_count;
+  uint8_t  lifecycle_seq[16];
 
   /* Observed request fields */
   size_t          last_sos_offset;
@@ -466,6 +482,8 @@ typedef struct mock_jpeg_backend
   /* Behavioral hooks */
   bool            drop_last_mcu;
   bool            fail_abort_hw;
+  bool            fail_session_open;
+  bool            saw_faulted_in_session_close;
   bool            saw_cancelled_in_job;
   bool            check_dst_mapped_in_abort;
   os_surface     *watch_dst;
@@ -474,9 +492,13 @@ typedef struct mock_jpeg_backend
 
   /* Blocking / synchronization for multi-session & abort tests */
   bool            block_in_decode;
+  bool            hold_signal_abort;
   sem_t           entered_sem;
   sem_t           gate_sem;
+  sem_t           sig_abort_entered_sem;
+  sem_t           sig_abort_release_sem;
   bool            sems_init;
+  bool            sig_abort_sems_init;
 
   /* Raw MCU capture buffer for encode -> decode lossless MCU loopback */
   uint8_t        *captured_mcus;
@@ -497,10 +519,24 @@ static uint32_t mock_mcu_bytes(os_jpeg_chroma c)
     }
 }
 
+static void mock_record_lifecycle(mock_jpeg_backend *m, uint8_t ev)
+{
+  if (m->lifecycle_seq_count < 16u)
+    {
+      m->lifecycle_seq[m->lifecycle_seq_count++] = ev;
+    }
+}
+
 static os_result mock_session_open(os_jpeg_backend *b)
 {
   mock_jpeg_backend *m = OS_CONTAINER_OF(b, mock_jpeg_backend, base);
   m->session_open_calls++;
+  mock_record_lifecycle(m, 1u);
+  if (m->fail_session_open)
+    {
+      return (os_result){ OS_IO_ERROR, OS_DOMAIN_JPEG, 0u, 0u };
+    }
+  m->session_open_ok_calls++;
   return OS_RESULT_OK;
 }
 
@@ -508,12 +544,22 @@ static void mock_session_close(os_jpeg_backend *b)
 {
   mock_jpeg_backend *m = OS_CONTAINER_OF(b, mock_jpeg_backend, base);
   m->session_close_calls++;
+  mock_record_lifecycle(m, 2u);
+  if (b->owner != NULL)
+    {
+      m->saw_faulted_in_session_close = b->owner->faulted;
+    }
 }
 
 static void mock_signal_abort(os_jpeg_backend *b)
 {
   mock_jpeg_backend *m = OS_CONTAINER_OF(b, mock_jpeg_backend, base);
   m->signal_abort_calls++;
+  if (m->hold_signal_abort && m->sig_abort_sems_init)
+    {
+      (void)nxsem_post(&m->sig_abort_entered_sem);
+      (void)nxsem_wait(&m->sig_abort_release_sem);
+    }
   if (m->sems_init && !m->ignore_cancel_until_release)
     {
       (void)nxsem_post(&m->gate_sem);
@@ -524,6 +570,7 @@ static os_result mock_abort_hw(os_jpeg_backend *b)
 {
   mock_jpeg_backend *m = OS_CONTAINER_OF(b, mock_jpeg_backend, base);
   m->abort_hw_calls++;
+  mock_record_lifecycle(m, 3u);
   if (m->check_dst_mapped_in_abort && m->watch_dst != NULL)
     {
       m->abort_saw_dst_mapped = (m->watch_dst->_map_state == OS_SURFACE_MAP_STATE_RW);
@@ -2242,8 +2289,7 @@ static int test_w2_jpg_2_reregister_isr_direct_rgb_and_chroma(void)
   TEST_CHECK(os_jpeg_register_device(&g_dev_desc, &alt_mock.base).code == OS_OK);
   TEST_CHECK(g_mock.base.owner == NULL &&
              !os_jpeg_backend_is_cancelled(&g_mock.base));
-  TEST_CHECK(alt_mock.base.owner == &g_dev_storage &&
-             alt_mock.base.info.mcu_buf_bytes == 0u);
+  TEST_CHECK(alt_mock.base.owner == &g_dev_storage);
   /* Detached old backend can be registered cleanly onto a second device */
   {
     static os_jpeg_dev dev2_storage;
@@ -2257,7 +2303,8 @@ static int test_w2_jpg_2_reregister_isr_direct_rgb_and_chroma(void)
   TEST_CHECK(os_jpeg_open_device(&g_dev_desc, &h).code == OS_OK);
   TEST_CHECK(alt_mock.session_open_calls == 1u);
   TEST_CHECK(os_jpeg_get_info(h, &info).code == OS_OK &&
-             info.clock_hz == 111222333u);
+             info.clock_hz == 111222333u &&
+             info.mcu_buf_bytes == 0u);
   TEST_CHECK(os_jpeg_close(h, OS_DEADLINE_INFINITE).code == OS_OK);
   TEST_CHECK(alt_mock.session_close_calls == 1u);
   os_jpeg_family_reset();
@@ -2312,6 +2359,275 @@ static int test_w2_jpg_2_reregister_isr_direct_rgb_and_chroma(void)
   return 0;
 }
 
+typedef struct gb1_jpeg_abort_arg
+{
+  os_jpeg   h;
+  os_result res;
+} gb1_jpeg_abort_arg;
+
+static test_thread_ret_t TEST_THREAD_CALL gb1_jpeg_abort_worker(void *arg)
+{
+  gb1_jpeg_abort_arg *a = (gb1_jpeg_abort_arg *)arg;
+  a->res = os_jpeg_abort(a->h);
+  return TEST_THREAD_RET_ZERO;
+}
+
+typedef struct gb1_jpeg_close_arg
+{
+  os_jpeg   h;
+  os_result res;
+} gb1_jpeg_close_arg;
+
+static test_thread_ret_t TEST_THREAD_CALL gb1_jpeg_close_worker(void *arg)
+{
+  gb1_jpeg_close_arg *a = (gb1_jpeg_close_arg *)arg;
+  a->res = os_jpeg_close(a->h, OS_DEADLINE_MS(2000));
+  return TEST_THREAD_RET_ZERO;
+}
+
+static int test_gb1_jpeg_abort_drain_before_session_close(void)
+{
+  uint8_t jpg[512];
+  size_t jpg_len;
+  os_jpeg h = OS_JPEG_INVALID;
+  os_surface surf;
+  os_surface_spec sp = { 16u, 16u, OS_PIXEL_FMT_RGB565 };
+  decode_thread_arg da;
+  gb1_jpeg_abort_arg aa;
+  gb1_jpeg_close_arg ca;
+  test_thread_t t_dec;
+  test_thread_t t_abort;
+  test_thread_t t_close;
+
+  TEST_CHECK(setup_topology() == 0);
+  init_mock_device(OS_JPEG_BACKEND_MCU_YCBCR, FULL_MCU_CAPS, 4096u, 4096u);
+  TEST_CHECK(nxsem_init(&g_mock.entered_sem, 0, 0) == 0);
+  TEST_CHECK(nxsem_init(&g_mock.gate_sem, 0, 0) == 0);
+  TEST_CHECK(nxsem_init(&g_mock.sig_abort_entered_sem, 0, 0) == 0);
+  TEST_CHECK(nxsem_init(&g_mock.sig_abort_release_sem, 0, 0) == 0);
+  g_mock.sems_init = true;
+  g_mock.sig_abort_sems_init = true;
+
+  TEST_CHECK(os_jpeg_register_device(&g_dev_desc, &g_mock.base).code == OS_OK);
+  TEST_CHECK(os_jpeg_open_device(&g_dev_desc, &h).code == OS_OK);
+  TEST_CHECK(os_jpeg_surface_alloc(h, &sp, OS_DMA_ALLOC_FAST, &surf).code == OS_OK);
+  jpg_len = build_test_jpeg(jpg, sizeof(jpg), 16u, 16u, OS_JPEG_CHROMA_420,
+                            0xC0u, true, false, true, false, true, 0u,
+                            NULL, 0u, NULL);
+
+  /* Block decode thread, then pause os_jpeg_abort() inside signal_abort() */
+  g_mock.block_in_decode = true;
+  g_mock.ignore_cancel_until_release = true;
+  g_mock.hold_signal_abort = true;
+
+  memset(&da, 0, sizeof(da));
+  da.h = h;
+  da.jpg = jpg;
+  da.jpg_len = jpg_len;
+  da.dst = &surf;
+  da.deadline = OS_DEADLINE_INFINITE;
+  TEST_CHECK(test_thread_start(&t_dec, decode_worker, &da));
+  TEST_CHECK(nxsem_wait(&g_mock.entered_sem) == 0);
+
+  memset(&aa, 0, sizeof(aa));
+  aa.h = h;
+  TEST_CHECK(test_thread_start(&t_abort, gb1_jpeg_abort_worker, &aa));
+  TEST_CHECK(nxsem_wait(&g_mock.sig_abort_entered_sem) == 0);
+
+  /* Unblock decode thread so it exits with OS_CANCELLED while signal_abort is still running */
+  (void)nxsem_post(&g_mock.gate_sem);
+  TEST_CHECK(test_thread_join(t_dec));
+  TEST_CHECK(da.res.code == OS_CANCELLED);
+
+  /* Last close MUST wait for in-flight signal_abort() before calling session_close() */
+  memset(&ca, 0, sizeof(ca));
+  ca.h = h;
+  TEST_CHECK(test_thread_start(&t_close, gb1_jpeg_close_worker, &ca));
+  test_sleep_ms(30u);
+  TEST_CHECK(g_mock.session_close_calls == 0u);
+
+  /* Release signal_abort() -> close finishes and invokes session_close() once */
+  (void)nxsem_post(&g_mock.sig_abort_release_sem);
+  TEST_CHECK(test_thread_join(t_abort));
+  TEST_CHECK(test_thread_join(t_close));
+  TEST_CHECK(aa.res.code == OS_OK);
+  TEST_CHECK(ca.res.code == OS_OK);
+  TEST_CHECK(g_mock.session_close_calls == 1u);
+
+  TEST_CHECK(os_surface_free(&surf).code == OS_OK);
+  g_mock.hold_signal_abort = false;
+  g_mock.sems_init = false;
+  g_mock.sig_abort_sems_init = false;
+  (void)nxsem_destroy(&g_mock.entered_sem);
+  (void)nxsem_destroy(&g_mock.gate_sem);
+  (void)nxsem_destroy(&g_mock.sig_abort_entered_sem);
+  (void)nxsem_destroy(&g_mock.sig_abort_release_sem);
+  return 0;
+}
+
+static int test_f8_jpeg_fail_closed_last_close_and_faulted_open(void)
+{
+  os_jpeg h = OS_JPEG_INVALID;
+  os_jpeg h2 = OS_JPEG_INVALID;
+  os_jpeg_state st;
+  uint32_t open_before;
+
+  TEST_CHECK(setup_topology() == 0);
+  init_mock_device(OS_JPEG_BACKEND_MCU_YCBCR, FULL_MCU_CAPS, 4096u, 4096u);
+  TEST_CHECK(os_jpeg_register_device(&g_dev_desc, &g_mock.base).code == OS_OK);
+  TEST_CHECK(os_jpeg_open_device(&g_dev_desc, &h).code == OS_OK);
+
+  /* Latch faulted state and make abort_hw() fail */
+  g_dev_storage.faulted = true;
+  g_mock.fail_abort_hw = true;
+  g_mock.abort_hw_calls = 0u;
+  g_mock.session_close_calls = 0u;
+
+  /* Last close MUST invoke abort_hw(), skip session_close(), keep faulted */
+  TEST_CHECK(os_jpeg_close(h, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(g_mock.abort_hw_calls == 1u &&
+             g_mock.session_close_calls == 0u &&
+             g_dev_storage.faulted);
+
+  /* First open while abort_hw() still fails MUST fail OS_IO_ERROR without session_open() */
+  open_before = g_mock.session_open_calls;
+  TEST_CHECK(os_jpeg_open_device(&g_dev_desc, &h2).code == OS_IO_ERROR);
+  TEST_CHECK(g_mock.abort_hw_calls == 2u &&
+             g_mock.session_open_calls == open_before &&
+             g_dev_storage.faulted);
+
+  /* Once abort_hw() succeeds, open closes the deferred prior session,
+   * clears faulted, and then opens the new session cleanly.
+   */
+  g_mock.fail_abort_hw = false;
+  TEST_CHECK(os_jpeg_open_device(&g_dev_desc, &h2).code == OS_OK);
+  TEST_CHECK(g_mock.abort_hw_calls == 3u &&
+             g_mock.session_close_calls == 1u &&
+             g_mock.session_open_calls == open_before + 1u &&
+             g_mock.session_open_ok_calls == open_before + 1u &&
+             g_mock.saw_faulted_in_session_close &&
+             !g_dev_storage.faulted);
+  TEST_CHECK(os_jpeg_get_state(h2, &st).code == OS_OK && !st.faulted);
+
+  /* Faulted last close when abort_hw() succeeds calls session_close() & clears faulted */
+  g_dev_storage.faulted = true;
+  TEST_CHECK(os_jpeg_close(h2, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(g_mock.abort_hw_calls == 4u &&
+             g_mock.session_close_calls == 2u &&
+             g_mock.session_open_ok_calls == 2u &&
+             !g_dev_storage.faulted);
+
+  /* [C-Q1] family_reset while faulted & abort_hw() fails latches sticky
+   * quarantine, retains hw->owner + faulted, and rejects re-registration.
+   */
+  TEST_CHECK(os_jpeg_open_device(&g_dev_desc, &h2).code == OS_OK);
+  g_dev_storage.faulted = true;
+  g_mock.fail_abort_hw = true;
+  g_mock.session_close_calls = 0u;
+  os_jpeg_family_reset();
+  TEST_CHECK(g_mock.session_close_calls == 0u);
+  TEST_CHECK(g_dev_storage.faulted);
+  TEST_CHECK(g_mock.base.owner == &g_dev_storage);
+  TEST_CHECK(os_jpeg_register_device(&g_dev_desc, &g_mock.base).code == OS_BUSY);
+
+  g_mock.fail_abort_hw = false;
+  g_mock.base.owner = NULL;
+  memset(&g_dev_storage, 0, sizeof(g_dev_storage));
+  os_jpeg_family_reset();
+  return 0;
+}
+
+static int test_d2_p1_2_faulted_recovery_session_balance(void)
+{
+  os_jpeg h1 = OS_JPEG_INVALID;
+  os_jpeg h2 = OS_JPEG_INVALID;
+  os_jpeg_state st;
+
+  /* (a) Faulted on_last_close (skipped session_close) followed by successful
+   * recovery on_first_open invokes abort_hw -> session_close -> session_open
+   * and maintains exact 1:1 session open/close balance.
+   */
+  TEST_CHECK(setup_topology() == 0);
+  init_mock_device(OS_JPEG_BACKEND_MCU_YCBCR, FULL_MCU_CAPS, 4096u, 4096u);
+  TEST_CHECK(os_jpeg_register_device(&g_dev_desc, &g_mock.base).code == OS_OK);
+  TEST_CHECK(os_jpeg_open_device(&g_dev_desc, &h1).code == OS_OK);
+  TEST_CHECK(g_mock.session_open_ok_calls == 1u &&
+             g_mock.session_close_calls == 0u);
+
+  g_dev_storage.faulted = true;
+  g_mock.fail_abort_hw = true;
+  TEST_CHECK(os_jpeg_close(h1, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(g_mock.session_open_ok_calls == 1u &&
+             g_mock.session_close_calls == 0u &&
+             g_dev_storage.faulted);
+
+  g_mock.lifecycle_seq_count = 0u;
+  g_mock.saw_faulted_in_session_close = false;
+  g_mock.fail_abort_hw = false;
+  TEST_CHECK(os_jpeg_open_device(&g_dev_desc, &h2).code == OS_OK);
+  TEST_CHECK(g_mock.lifecycle_seq_count == 3u &&
+             g_mock.lifecycle_seq[0] == 3u &&
+             g_mock.lifecycle_seq[1] == 2u &&
+             g_mock.lifecycle_seq[2] == 1u);
+  TEST_CHECK(g_mock.saw_faulted_in_session_close && !g_dev_storage.faulted);
+  TEST_CHECK(g_mock.session_open_calls == 2u &&
+             g_mock.session_open_ok_calls == 2u &&
+             g_mock.session_close_calls == 1u);
+  TEST_CHECK(os_jpeg_get_state(h2, &st).code == OS_OK && !st.faulted);
+
+  TEST_CHECK(os_jpeg_close(h2, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(g_mock.session_open_calls == 2u &&
+             g_mock.session_open_ok_calls == 2u &&
+             g_mock.session_close_calls == 2u);
+
+  /* (b) Faulted on_last_close followed by recovery on_first_open where
+   * session_open() fails: prior session MUST already be cleanly closed
+   * (balanced session_open_ok_calls == session_close_calls) with zero leak
+   * across os_jpeg_family_reset().
+   */
+  TEST_CHECK(os_jpeg_open_device(&g_dev_desc, &h1).code == OS_OK);
+  TEST_CHECK(g_mock.session_open_ok_calls == 3u &&
+             g_mock.session_close_calls == 2u);
+
+  g_dev_storage.faulted = true;
+  g_mock.fail_abort_hw = true;
+  TEST_CHECK(os_jpeg_close(h1, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(g_mock.session_open_ok_calls == 3u &&
+             g_mock.session_close_calls == 2u &&
+             g_dev_storage.faulted);
+
+  g_mock.lifecycle_seq_count = 0u;
+  g_mock.saw_faulted_in_session_close = false;
+  g_mock.fail_abort_hw = false;
+  g_mock.fail_session_open = true;
+  TEST_CHECK(os_jpeg_open_device(&g_dev_desc, &h2).code == OS_IO_ERROR);
+  TEST_CHECK(h2.v == 0u);
+  TEST_CHECK(g_mock.lifecycle_seq_count == 3u &&
+             g_mock.lifecycle_seq[0] == 3u &&
+             g_mock.lifecycle_seq[1] == 2u &&
+             g_mock.lifecycle_seq[2] == 1u);
+  TEST_CHECK(g_mock.saw_faulted_in_session_close && !g_dev_storage.faulted);
+  TEST_CHECK(g_mock.session_open_ok_calls == 3u &&
+             g_mock.session_close_calls == 3u);
+
+  /* family_reset must NOT double-close or quarantine after clean prior close */
+  os_jpeg_family_reset();
+  TEST_CHECK(g_mock.session_open_ok_calls == 3u &&
+             g_mock.session_close_calls == 3u &&
+             g_mock.base.owner == NULL);
+
+  /* Fresh re-register + open + close maintains exact 1:1 balance */
+  g_mock.fail_session_open = false;
+  TEST_CHECK(os_jpeg_register_device(&g_dev_desc, &g_mock.base).code == OS_OK);
+  TEST_CHECK(os_jpeg_open_device(&g_dev_desc, &h2).code == OS_OK);
+  TEST_CHECK(os_jpeg_close(h2, OS_DEADLINE_MS(200)).code == OS_OK);
+  TEST_CHECK(g_mock.session_open_ok_calls == 4u &&
+             g_mock.session_close_calls == 4u);
+
+  os_jpeg_family_reset();
+  return 0;
+}
+
 int main(void)
 {
   if (test_registration_and_info() != 0)
@@ -2339,6 +2655,18 @@ int main(void)
       return 1;
     }
   if (test_w2_jpg_2_reregister_isr_direct_rgb_and_chroma() != 0)
+    {
+      return 1;
+    }
+  if (test_gb1_jpeg_abort_drain_before_session_close() != 0)
+    {
+      return 1;
+    }
+  if (test_f8_jpeg_fail_closed_last_close_and_faulted_open() != 0)
+    {
+      return 1;
+    }
+  if (test_d2_p1_2_faulted_recovery_session_balance() != 0)
     {
       return 1;
     }

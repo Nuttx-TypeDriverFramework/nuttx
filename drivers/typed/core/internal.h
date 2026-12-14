@@ -1,19 +1,28 @@
 #ifndef __DRIVERS_TYPED_CORE_INTERNAL_H
 #define __DRIVERS_TYPED_CORE_INTERNAL_H
 
+#ifdef __NuttX__
+#  include <nuttx/config.h>
+#endif
+
+#if defined(__NuttX__) && defined(CONFIG_SMP)
+#  error "nuttx/drivers/typed requires CONFIG_SMP=n (UP interrupt-masked spinlocks)"
+#endif
+
+#include <assert.h>
 #include <nuttx/irq.h>
 #include <nuttx/mutex.h>
 #include <nuttx/semaphore.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/typed/backend/sync.h>
-#include <nuttx/typed/dma.h>
-#include <nuttx/typed/platform.h>
 #include <nuttx/typed/types.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#define OS_DMA_MAX_MASTERS UINT8_C(64)
+#ifndef DEBUGASSERT
+#  define DEBUGASSERT(expr) assert(expr)
+#endif
 
 static inline os_result os_typed_res(uint16_t code,
                                      uint8_t domain,
@@ -33,16 +42,13 @@ static inline os_result os_core_res(uint16_t code)
   return os_typed_res(code, OS_DOMAIN_CORE, 0u, 0u);
 }
 
-static inline os_result os_plat_res(uint16_t code)
-{
-  return os_typed_res(code, OS_DOMAIN_PLATFORM, 0u, 0u);
-}
-
 static inline uint16_t os_handle_next_gen(uint16_t gen)
 {
   uint16_t next = (uint16_t)(gen + 1u);
   return next == 0u ? 1u : next;
 }
+
+uint32_t os_typed_seq_bump_nonzero_u32_atomic(uint32_t *seq);
 
 static inline uint32_t os_handle_pack(uint16_t slot, uint16_t gen)
 {
@@ -54,87 +60,36 @@ static inline uint32_t os_handle_pack(uint16_t slot, uint16_t gen)
   return ((uint32_t)gen << 16) | (uint32_t)slot;
 }
 
-static inline bool os_handle_unpack(uint32_t raw,
-                                    uint16_t *out_slot,
-                                    uint16_t *out_gen)
-{
-  uint16_t gen = (uint16_t)(raw >> 16);
-  if (raw == 0u || gen == 0u || out_slot == NULL || out_gen == NULL)
-    {
-      return false;
-    }
+bool os_handle_unpack(uint32_t raw,
+                      uint16_t *out_slot,
+                      uint16_t *out_gen);
 
-  *out_slot = (uint16_t)(raw & 0xFFFFu);
-  *out_gen = gen;
-  return true;
-}
-
-static inline os_result os_typed_norm_res(os_result res, uint8_t domain)
-{
-  if (res.code != OS_OK && res.domain == 0u)
-    {
-      res.domain = domain;
-    }
-
-  return res;
-}
+os_result os_typed_norm_res(os_result res, uint8_t domain);
 
 static inline uint32_t os_typed_sat_add_u32(uint32_t a, uint32_t b)
 {
   return (b > UINT32_MAX - a) ? UINT32_MAX : (a + b);
 }
 
+size_t os_typed_next_pow2_size(size_t v);
+
 static inline uint32_t os_typed_next_pow2_u32(uint32_t v)
 {
-  uint32_t p = 1u;
-
-  if (v <= 1u)
+  if (v > (UINT32_MAX / 2u + 1u))
     {
-      return 1u;
+      return 0u;
     }
 
-  if ((v & (v - 1u)) == 0u)
-    {
-      return v;
-    }
-
-  while (p < v)
-    {
-      if (p > (UINT32_MAX / 2u))
-        {
-          return 0u;
-        }
-      p <<= 1u;
-    }
-
-  return p;
+  return (uint32_t)os_typed_next_pow2_size((size_t)v);
 }
 
-static inline size_t os_typed_next_pow2_size(size_t v)
-{
-  size_t p = 1u;
+bool os_typed_spans_overlap(uintptr_t a,
+                            size_t a_len,
+                            uintptr_t b,
+                            size_t b_len);
 
-  if (v <= 1u)
-    {
-      return 1u;
-    }
-
-  if ((v & (v - 1u)) == 0u)
-    {
-      return v;
-    }
-
-  while (p < v)
-    {
-      if (p > (SIZE_MAX / 2u))
-        {
-          return 0u;
-        }
-      p <<= 1u;
-    }
-
-  return p;
-}
+os_deadline os_typed_poll_slice_deadline(os_deadline deadline,
+                                         uint64_t slice_ns);
 
 static inline bool os_typed_is_pow2_or_zero_u16(uint16_t v)
 {
@@ -142,19 +97,14 @@ static inline bool os_typed_is_pow2_or_zero_u16(uint16_t v)
 }
 
 bool os_typed_irqs_disabled(void);
-
-static inline bool os_typed_in_bad_thread_context(void)
-{
-  return up_interrupt_context() || os_typed_irqs_disabled();
-}
+bool os_typed_in_bad_thread_context(void);
 
 void *os_typed_malloc(size_t size);
 void *os_typed_zalloc(size_t size);
 void os_typed_free(void *ptr);
-uint32_t os_typed_dma_align_bytes(void);
+
 void os_typed_force_wait_backoff(void);
 void os_typed_mutex_lock_force(mutex_t *m);
-void os_typed_sem_post_n(sem_t *sem, uint32_t count);
 void os_typed_sem_drain_guaranteed_post(sem_t *sem);
 
 /* =========================================================================
@@ -270,6 +220,39 @@ static inline bool os_typed_drain_is_idle_locked(const os_typed_drain_ref *r)
   return r == NULL || r->count == 0u;
 }
 
+static inline os_typed_waiter *os_typed_drain_harvest_all_locked(
+  os_typed_drain_ref *ref,
+  os_typed_wait_outcome outcome)
+{
+  return os_typed_wq_harvest_all_locked(&ref->waiters, outcome);
+}
+
+static inline void os_typed_drain_harvest_tag_locked(
+  os_typed_drain_ref *ref,
+  uintptr_t tag,
+  bool match_equal,
+  os_typed_wait_outcome outcome,
+  os_typed_waiter **ready_head)
+{
+  os_typed_wq_harvest_tag_locked(&ref->waiters, tag, match_equal,
+                                 outcome, ready_head);
+}
+
+static inline os_result os_typed_drain_wait_pred_deadline_locked(
+  os_typed_drain_ref *ref,
+  spinlock_t *lock,
+  irqstate_t *flags_io,
+  uintptr_t tag,
+  os_typed_wait_pred_fn still_busy_locked,
+  uintptr_t arg,
+  os_deadline deadline,
+  uint8_t domain)
+{
+  return os_typed_wq_wait_deadline_locked(&ref->waiters, lock, flags_io, tag,
+                                          still_busy_locked, arg, deadline,
+                                          domain);
+}
+
 bool os_typed_drain_try_enter_locked(os_typed_drain_ref *r);
 os_typed_waiter *os_typed_drain_leave_locked(os_typed_drain_ref *r);
 
@@ -295,28 +278,28 @@ os_result os_typed_drain_wait_deadline_locked(os_typed_drain_ref *r,
 
 typedef struct os_typed_fifo_gate
 {
-  os_typed_waiter *head;
-  os_typed_waiter *tail;
-  uintptr_t        owner_tag;
-  bool             locked;
+  os_typed_wait_queue q;
+  os_typed_waiter    *tail;
+  uintptr_t           owner_tag;
+  bool                locked;
 } os_typed_fifo_gate;
 
+struct os_typed_cb_ctx;
 typedef os_result (*os_typed_fifo_gate_check_fn)(os_typed_fifo_gate *gate,
                                                  uintptr_t tag,
                                                  uint32_t check_arg,
                                                  bool post_grant);
+typedef os_result (*os_typed_fifo_gate_check_ctx_fn)(
+  os_typed_fifo_gate *gate,
+  uintptr_t tag,
+  struct os_typed_cb_ctx *ctx,
+  bool post_grant);
 
 void os_typed_fifo_gate_init(os_typed_fifo_gate *g);
 
 static inline bool os_typed_fifo_gate_is_locked(const os_typed_fifo_gate *g)
 {
   return g != NULL && g->locked;
-}
-
-static inline uintptr_t os_typed_fifo_gate_owner_locked(
-  const os_typed_fifo_gate *g)
-{
-  return (g != NULL && g->locked) ? g->owner_tag : 0u;
 }
 
 os_result os_typed_fifo_gate_acquire(os_typed_fifo_gate *g,
@@ -326,6 +309,14 @@ os_result os_typed_fifo_gate_acquire(os_typed_fifo_gate *g,
                                      os_deadline deadline,
                                      uint8_t domain,
                                      os_typed_fifo_gate_check_fn check_fn);
+os_result os_typed_fifo_gate_acquire_ctx(
+  os_typed_fifo_gate *g,
+  spinlock_t *lock,
+  uintptr_t tag,
+  os_deadline deadline,
+  uint8_t domain,
+  os_typed_fifo_gate_check_ctx_fn check_fn,
+  struct os_typed_cb_ctx *ctx);
 os_typed_waiter *os_typed_fifo_gate_release_locked(os_typed_fifo_gate *g);
 void os_typed_fifo_gate_release(os_typed_fifo_gate *g, spinlock_t *lock);
 os_typed_waiter *os_typed_fifo_gate_abort_all_locked(
@@ -342,6 +333,19 @@ os_typed_waiter *os_typed_fifo_gate_abort_tag_locked(
  * =========================================================================
  */
 
+typedef enum os_typed_slot_state
+{
+  OS_TYPED_SLOT_EMPTY   = 0u,
+  OS_TYPED_SLOT_INITING = 1u,
+  OS_TYPED_SLOT_READY   = 2u
+} os_typed_slot_state;
+
+/* Single neutral intrusive callback-context base across all core/ APIs. */
+typedef struct os_typed_cb_ctx
+{
+  uint8_t _tag;
+} os_typed_cb_ctx;
+
 typedef struct os_typed_reg_node
 {
   struct os_typed_reg_node *next;
@@ -353,18 +357,25 @@ typedef struct os_typed_registry
   spinlock_t          lock;
   os_typed_reg_node  *head;
   os_typed_wait_queue reset_waiters;
+  os_typed_drain_ref  initing_ref;
   uint16_t            next_slot;
+  uint16_t            last_gen;
   bool                resetting;
 } os_typed_registry;
 
 #ifdef __NuttX__
-#  define OS_TYPED_REGISTRY_INIT { SP_UNLOCKED, NULL, { NULL }, 0u, false }
+#  define OS_TYPED_REGISTRY_INIT \
+     { SP_UNLOCKED, NULL, { NULL }, { { NULL }, 0u }, 0u, 0u, false }
 #else
-#  define OS_TYPED_REGISTRY_INIT { { 0u }, NULL, { NULL }, 0u, false }
+#  define OS_TYPED_REGISTRY_INIT \
+     { { 0u }, NULL, { NULL }, { { NULL }, 0u }, 0u, 0u, false }
 #endif
 
+bool os_typed_dev_is_ready_acq(const uint8_t *slot_state);
+
+bool os_typed_dev_is_inited_or_ready_acq(const uint8_t *slot_state);
+
 bool os_typed_reg_is_resetting_locked(os_typed_wait_queue *q, uintptr_t arg);
-os_result os_typed_reg_add(os_typed_registry *reg, os_typed_reg_node *node);
 os_typed_reg_node *os_typed_reg_find_locked(const os_typed_registry *reg,
                                             uint16_t slot);
 
@@ -383,48 +394,50 @@ typedef enum os_typed_session_state
 
 typedef struct os_typed_session
 {
-  spinlock_t             lock;
-  os_typed_wait_queue    _quiesce_waiters; /* tag=0: ops==0; tag=1: full quiesce */
-  uint32_t               active_ops;
-  uint32_t               abort_seq;
-  uint16_t               slot;
-  uint16_t               generation;
-  os_typed_session_state _state;
-  bool                   _force_reset;
+  spinlock_t          lock;
+  os_typed_wait_queue _quiesce_waiters; /* tag=0: ops==0; tag=1: full quiesce */
+  uint32_t            active_ops;
+  uint32_t            abort_seq;
+  uint16_t            slot;
+  uint16_t            generation;
+  uint8_t             _state;           /* os_typed_session_state (0..3) */
+  bool                _force_reset;
 } os_typed_session;
 
 typedef struct os_typed_dev_sync
 {
   os_typed_reg_node reg_node;
   os_typed_session  session;
+  uint8_t           slot_state;     /* Written only under reg->lock via __ATOMIC_RELEASE */
+  bool              lock_ready;     /* Set once; preserved across family_reset */
+  bool              hw_quarantined; /* Sticky teardown-failure latch (__ATOMIC_ACQ/REL) */
 } os_typed_dev_sync;
+
+bool os_typed_sync_is_quarantined(const os_typed_dev_sync *s);
+void os_typed_sync_set_quarantined(os_typed_dev_sync *s, bool quarantined);
+
+typedef struct os_typed_reg_ops
+{
+  os_result (*init_inplace)(os_typed_dev_sync *s, os_typed_cb_ctx *ctx);
+  void      (*destroy_inplace)(os_typed_dev_sync *s, os_typed_cb_ctx *ctx);
+  bool      (*is_busy_locked)(const os_typed_dev_sync *s,
+                              const os_typed_cb_ctx *ctx);
+  os_result (*apply_locked)(os_typed_dev_sync *s,
+                            os_typed_cb_ctx *ctx,
+                            bool is_rereg);
+} os_typed_reg_ops;
 
 static inline os_typed_session_state os_typed_session_state_locked(
   const os_typed_session *s)
 {
-  return s != NULL ? s->_state : OS_TYPED_SESS_CLOSED;
+  return s != NULL ? (os_typed_session_state)s->_state : OS_TYPED_SESS_CLOSED;
 }
 
-static inline bool os_typed_session_has_handle_locked(
-  const os_typed_session *s)
-{
-  return s != NULL && s->_state != OS_TYPED_SESS_CLOSED;
-}
+bool os_typed_session_accepts_user_io_locked(const os_typed_session *s);
 
-static inline bool os_typed_session_is_active_locked(
-  const os_typed_session *s)
-{
-  return s != NULL && s->_state == OS_TYPED_SESS_OPEN && !s->_force_reset;
-}
+bool os_typed_session_tracks_hw_locked(const os_typed_session *s);
 
-static inline bool os_typed_session_is_closing_locked(
-  const os_typed_session *s)
-{
-  return s == NULL ||
-         s->_state == OS_TYPED_SESS_OPENING ||
-         s->_state == OS_TYPED_SESS_CLOSING ||
-         s->_force_reset;
-}
+bool os_typed_session_is_teardown_locked(const os_typed_session *s);
 
 static inline bool os_typed_session_is_resetting_locked(
   const os_typed_session *s)
@@ -432,56 +445,10 @@ static inline bool os_typed_session_is_resetting_locked(
   return s != NULL && s->_force_reset;
 }
 
-static inline bool os_typed_session_is_isr_live_locked(
-  const os_typed_session *s)
-{
-  return s != NULL &&
-         (s->_state == OS_TYPED_SESS_OPEN ||
-          s->_state == OS_TYPED_SESS_OPENING) &&
-         !s->_force_reset;
-}
+bool os_typed_session_is_aborted_locked(const os_typed_session *s,
+                                        uint32_t start_abort_seq);
 
-static inline bool os_typed_session_is_in_transition_locked(
-  const os_typed_session *s)
-{
-  return s != NULL &&
-         (s->_state == OS_TYPED_SESS_OPENING ||
-          s->_state == OS_TYPED_SESS_CLOSING);
-}
-
-static inline bool os_typed_session_is_busy_for_reregister_locked(
-  const os_typed_session *s)
-{
-  return s != NULL &&
-         (s->_state != OS_TYPED_SESS_CLOSED ||
-          s->active_ops > 0u ||
-          (s->_force_reset && s->slot != 0u) ||
-          !os_typed_wq_empty_locked(&s->_quiesce_waiters));
-}
-
-static inline bool os_typed_session_is_aborted_locked(
-  const os_typed_session *s,
-  uint32_t start_abort_seq)
-{
-  return os_typed_session_is_closing_locked(s) ||
-         s->abort_seq != start_abort_seq;
-}
-
-static inline bool os_typed_session_has_waiters_locked(
-  const os_typed_session *s)
-{
-  return s != NULL && !os_typed_wq_empty_locked(&s->_quiesce_waiters);
-}
-
-os_result os_typed_session_init(os_typed_session *s, uint16_t slot);
-void os_typed_session_reinit_locked(os_typed_session *s, uint16_t slot);
 void os_typed_session_destroy(os_typed_session *s);
-os_result os_typed_session_begin_open(os_typed_session *s,
-                                      uint32_t *out_handle_u32,
-                                      uint8_t domain);
-os_result os_typed_session_open_immediate(os_typed_session *s,
-                                          uint32_t *out_handle_u32,
-                                          uint8_t domain);
 bool os_typed_session_commit_open(os_typed_session *s);
 void os_typed_session_abort_open(os_typed_session *s);
 void os_typed_session_mark_force_reset_locked(os_typed_session *s);
@@ -490,16 +457,9 @@ os_result os_typed_session_acquire_op(os_typed_session *s,
                                       uint8_t domain,
                                       bool allow_isr,
                                       uint32_t *out_abort_seq);
-os_result os_typed_session_acquire_op_cancel_on_close(
-  os_typed_session *s,
-  uint32_t handle_u32,
-  uint8_t domain,
-  bool allow_isr,
-  uint32_t *out_abort_seq);
 void os_typed_session_release_op(os_typed_session *s);
 bool os_typed_session_try_enter_op_locked(os_typed_session *s);
 os_typed_waiter *os_typed_session_leave_op_locked(os_typed_session *s);
-bool os_typed_session_is_idle_locked(const os_typed_session *s);
 os_result os_typed_session_abort(os_typed_session *s,
                                  uint32_t handle_u32,
                                  uint8_t domain);
@@ -532,6 +492,11 @@ typedef struct os_typed_pi_lock
 
 os_result os_typed_pi_lock_init(os_typed_pi_lock *l);
 void os_typed_pi_lock_destroy(os_typed_pi_lock *l);
+/* When deadline.monotonic_ns == 0u (OS_DEADLINE_IMMEDIATE), performs a
+ * non-blocking nxsem_trywait() returning OS_BUSY on contention (OS_IO_ERROR
+ * on unexpected errno). Any non-zero already-expired deadline returns
+ * OS_TIMEOUT.
+ */
 os_result os_typed_pi_lock_acquire(os_typed_pi_lock *l,
                                    os_deadline deadline,
                                    uint8_t domain);
@@ -553,106 +518,76 @@ typedef struct os_typed_listener_slot
 
 os_result os_typed_listener_slot_init(os_typed_listener_slot *slot);
 void os_typed_listener_slot_destroy(os_typed_listener_slot *slot);
-bool os_typed_listener_slot_enter_locked(os_typed_listener_slot *slot);
-os_typed_waiter *os_typed_listener_slot_leave_locked(
-  os_typed_listener_slot *slot);
-void os_typed_listener_slot_leave(os_typed_listener_slot *slot,
-                                  spinlock_t *lock);
-bool os_typed_listener_slot_is_idle_locked(
-  const os_typed_listener_slot *slot);
 
-static inline bool os_typed_listener_slot_is_busy_locked(
-  const os_typed_listener_slot *slot)
-{
-  return slot != NULL &&
-         (!os_typed_drain_is_idle_locked(&slot->callbacks) ||
-          !os_typed_drain_is_idle_locked(&slot->drain_pins) ||
-          slot->updating ||
-          !os_typed_wq_empty_locked(&slot->update_waiters));
-}
+bool os_typed_listener_slot_is_busy_locked(const os_typed_listener_slot *slot);
+
 os_result os_typed_listener_slot_wait_quiesce_locked(
   os_typed_listener_slot *slot,
   spinlock_t *lock,
   irqstate_t *flags_io,
   os_deadline deadline,
   uint8_t domain);
-os_result os_typed_listener_slot_lock_update(os_typed_listener_slot *slot,
-                                             spinlock_t *lock,
-                                             uint8_t domain,
-                                             irqstate_t *out_flags);
-os_result os_typed_listener_slot_begin_update(os_typed_listener_slot *slot,
-                                              os_typed_session *session,
-                                              uint8_t domain,
-                                              irqstate_t *out_flags);
 void os_typed_listener_slot_drain_locked(os_typed_listener_slot *slot,
                                          spinlock_t *lock,
                                          irqstate_t *io_flags);
-bool os_typed_listener_slot_pin_drain_locked(os_typed_listener_slot *slot);
-os_typed_waiter *os_typed_listener_slot_unpin_drain_locked(
-  os_typed_listener_slot *slot);
-void os_typed_listener_slot_drain_and_unpin_unlock(
-  os_typed_listener_slot *slot,
-  spinlock_t *lock,
-  irqstate_t flags);
-void os_typed_listener_slot_drain_and_unpin(os_typed_listener_slot *slot,
-                                            spinlock_t *lock);
-void os_typed_listener_slot_wait_destroy_ready_locked(
-  os_typed_listener_slot *slot,
-  spinlock_t *lock,
-  irqstate_t *flags_io);
-void os_typed_listener_slot_end_update(os_typed_listener_slot *slot,
-                                       spinlock_t *lock,
-                                       irqstate_t flags);
 
 bool os_typed_session_try_enter_listener_locked(os_typed_session *s,
                                                 os_typed_listener_slot *slot);
 void os_typed_session_leave_listener(os_typed_session *s,
                                      os_typed_listener_slot *slot);
 
+/* Capture both listener pointer and callback field while holding session.lock;
+ * pair strictly with os_typed_session_{try_enter_listener_locked,leave_listener}
+ * and test (dst_fn != NULL) before invoking outside the lock.
+ */
+#define OS_TYPED_LISTENER_SNAPSHOT(dst_cb, dst_fn, src_cb, fn_field) \
+  do                                                                 \
+    {                                                                \
+      (dst_cb) = (src_cb);                                           \
+      (dst_fn) = ((dst_cb) != NULL) ? (dst_cb)->fn_field : NULL;     \
+    }                                                                \
+  while (0)
+
 /* =========================================================================
  * Registry + Session Combined Helpers (strict lock order: reg -> session)
  * =========================================================================
  */
 
-typedef void (*os_typed_reg_post_slot_fn)(os_typed_dev_sync *sync);
 typedef os_result (*os_typed_close_guard_fn)(os_typed_dev_sync *sync);
-typedef os_typed_listener_slot *(*os_typed_listener_detach_fn)(
-  os_typed_dev_sync *sync);
 typedef os_typed_listener_slot *(*os_typed_listener_slot_fn)(
   os_typed_dev_sync *sync);
-
-/* Intrusive base embedded in caller stack-local listener update context
- * (zero void*; recover concrete fields via OS_CONTAINER_OF).
- */
-typedef struct os_typed_listener_update_ctx
-{
-  uint8_t _tag;
-} os_typed_listener_update_ctx;
-
-typedef os_result (*os_typed_listener_check_fn)(
-  os_typed_dev_sync *sync,
-  const os_typed_listener_update_ctx *ctx);
-typedef void (*os_typed_listener_install_fn)(
-  os_typed_dev_sync *sync,
-  os_typed_listener_update_ctx *ctx);
+typedef os_typed_pi_lock *(*os_typed_ctrl_lock_fn)(os_typed_dev_sync *sync);
 
 typedef struct os_typed_listener_update_ops
 {
-  os_typed_listener_slot_fn    get_slot;
-  os_typed_listener_check_fn   check_locked;   /* Optional install precheck */
-  os_typed_listener_detach_fn  detach_locked;  /* Must return device slot */
-  os_typed_listener_install_fn install_locked; /* Required if !detach_only */
+  os_typed_listener_slot_fn get_slot;
+  os_result (*check_locked)(os_typed_dev_sync *s,
+                            const os_typed_cb_ctx *ctx,
+                            bool detach_only);
+  void      (*detach_locked)(os_typed_dev_sync *s);
+  void      (*install_locked)(os_typed_dev_sync *s, os_typed_cb_ctx *ctx);
+  os_result (*post_change_unlocked)(os_typed_dev_sync *s,
+                                    os_typed_cb_ctx *ctx);
 } os_typed_listener_update_ops;
 
 typedef os_typed_waiter *(*os_typed_reset_pass1_locked_fn)(
   os_typed_dev_sync *sync);
 typedef void (*os_typed_reset_pass1_drain_fn)(os_typed_dev_sync *sync);
 typedef void (*os_typed_reset_pass2_fn)(os_typed_dev_sync *sync);
+typedef void (*os_typed_reset_post_fn)(void);
 
-os_result os_typed_reg_publish(os_typed_registry *reg,
-                               os_typed_dev_sync *sync,
-                               os_typed_reg_post_slot_fn post_slot_locked_fn,
-                               uint8_t domain);
+os_result os_typed_reg_register_or_update(os_typed_registry *reg,
+                                          os_typed_dev_sync *sync,
+                                          uint8_t domain,
+                                          const os_typed_reg_ops *ops,
+                                          os_typed_cb_ctx *ctx);
+bool os_typed_reg_lookup_and_lock(os_typed_registry *reg,
+                                  uint32_t handle_u32,
+                                  uint16_t *out_slot,
+                                  uint16_t *out_gen,
+                                  os_typed_dev_sync **out_sync,
+                                  irqstate_t *out_rflags,
+                                  irqstate_t *out_sflags);
 os_result os_typed_reg_begin_open(os_typed_registry *reg,
                                   os_typed_dev_sync *sync,
                                   uint8_t domain,
@@ -673,113 +608,31 @@ os_result os_typed_reg_acquire_op(os_typed_registry *reg,
                                   bool cancel_on_close,
                                   uint32_t *out_abort_seq,
                                   os_typed_dev_sync **out_sync);
-/* Entry: caller holds an active op on sync->session (lock NOT held).
- * Exit on OS_OK: sync->session.lock is HELD (*out_flags) with slot->updating
- * set; caller must release via os_typed_listener_slot_end_update().
- * Exit on error: lock NOT held; if detach_only and failure is OS_CANCELLED or
- * OS_UNAVAILABLE, detach_locked_fn has executed and callbacks are drained.
- */
-os_result os_typed_listener_slot_begin_update_or_drain_locked(
-  os_typed_listener_slot *slot,
-  os_typed_dev_sync *sync,
-  bool detach_only,
-  os_typed_listener_detach_fn detach_locked_fn,
-  uint8_t domain,
-  irqstate_t *out_flags);
-os_result os_typed_reg_classify_teardown_res(os_typed_registry *reg,
-                                             uint32_t handle_u32,
-                                             uint8_t domain,
-                                             os_result fallback);
-os_result os_typed_reg_drain_listener_on_teardown(
-  os_typed_registry *reg,
-  uint32_t handle_u32,
-  uint8_t domain,
-  os_typed_listener_detach_fn detach_locked_fn);
-os_result os_typed_reg_set_listener(
-  os_typed_registry *reg,
-  uint32_t handle_u32,
-  bool detach_only,
-  uint8_t domain,
-  const os_typed_listener_update_ops *ops,
-  os_typed_listener_update_ctx *ctx);
+os_result os_typed_reg_enter_ctrl_op(os_typed_registry *reg,
+                                     uint32_t handle_u32,
+                                     uint8_t domain,
+                                     os_typed_ctrl_lock_fn get_lock,
+                                     os_deadline deadline,
+                                     uint32_t *out_abort_seq,
+                                     os_typed_dev_sync **out_sync);
+os_result os_typed_reg_set_listener(os_typed_registry *reg,
+                                    uint32_t handle_u32,
+                                    uint8_t domain,
+                                    uint32_t event_mask,
+                                    uint32_t valid_mask,
+                                    bool has_listener,
+                                    const os_typed_listener_update_ops *ops,
+                                    os_typed_cb_ctx *ctx);
+void os_typed_reg_reset_pass1_drain(os_typed_dev_sync *sync,
+                                    os_typed_listener_slot *slot);
+void os_typed_reg_reset_pass2_destroy_listener(os_typed_dev_sync *sync,
+                                               os_typed_listener_slot *slot);
 void os_typed_reg_reset_two_pass(
   os_typed_registry *reg,
   os_typed_reset_pass1_locked_fn pass1_locked_fn,
   os_typed_reset_pass1_drain_fn pass1_drain_fn,
-  os_typed_reset_pass2_fn pass2_fn);
-
-/* Kept static inline so minimal-link test targets compiling core.c without
- * platform/boot.c (e.g. typed_stm32h7_redteam_regressions) stay decoupled
- * from os_platform_resolve_{alias,path}.
- */
-static inline os_result os_typed_resolve_alias_checked(
-  const char *alias_name,
-  bool optional,
-  os_family_kind family,
-  uint8_t domain,
-  const struct os_device_desc **out_dev)
-{
-  const os_device_desc *dev = NULL;
-  os_result res;
-
-  if (out_dev != NULL)
-    {
-      *out_dev = NULL;
-    }
-
-  if (alias_name == NULL || alias_name[0] == '\0' || out_dev == NULL)
-    {
-      return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
-    }
-
-  if (os_typed_in_bad_thread_context())
-    {
-      return os_typed_res(OS_INVALID_CONTEXT, domain, 0u, 0u);
-    }
-
-  res = os_platform_resolve_alias(alias_name, optional, family, &dev);
-  if (res.code != OS_OK)
-    {
-      return os_typed_res(res.code, domain, res.flags, res.detail);
-    }
-
-  *out_dev = dev;
-  return OS_RESULT_OK;
-}
-
-static inline os_result os_typed_resolve_path_checked(
-  const char *path,
-  os_family_kind family,
-  uint8_t domain,
-  const struct os_device_desc **out_dev)
-{
-  const os_device_desc *dev = NULL;
-  os_result res;
-
-  if (out_dev != NULL)
-    {
-      *out_dev = NULL;
-    }
-
-  if (path == NULL || path[0] == '\0' || out_dev == NULL)
-    {
-      return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
-    }
-
-  if (os_typed_in_bad_thread_context())
-    {
-      return os_typed_res(OS_INVALID_CONTEXT, domain, 0u, 0u);
-    }
-
-  res = os_platform_resolve_path(path, family, &dev);
-  if (res.code != OS_OK)
-    {
-      return os_typed_res(res.code, domain, res.flags, res.detail);
-    }
-
-  *out_dev = dev;
-  return OS_RESULT_OK;
-}
+  os_typed_reset_pass2_fn pass2_fn,
+  os_typed_reset_post_fn post_pass2_unlocked);
 
 /* =========================================================================
  * ISR-Safe Intrusive Multi-Watcher List
@@ -852,7 +705,7 @@ void os_typed_watcher_cursor_end_unlock(os_typed_watcher_list *list,
                                         irqstate_t flags);
 
 /* =========================================================================
- * Misc Helpers & Memory Window Validation
+ * Misc Helpers
  * =========================================================================
  */
 
@@ -860,20 +713,5 @@ bool os_typed_ascii_ieq(const char *a, const char *b);
 uint32_t os_typed_crc32_ieee_update(uint32_t crc,
                                     const uint8_t *data,
                                     size_t len);
-uint32_t os_typed_crc32_ieee(const uint8_t *data, size_t len);
-
-os_result os_typed_validate_cpu_span_in_windows(
-  const os_memory_window *windows,
-  uint32_t window_count,
-  uintptr_t addr,
-  size_t len,
-  uint8_t req_access);
-
-void os_platform_set_console_boot_clock_hold(bool enable);
-void os_platform_release_console_boot_clock(void);
-void os_platform_reset(void);
-os_result os_dma_validate_cpu_span_access(uintptr_t addr,
-                                          size_t len,
-                                          uint8_t req_access);
 
 #endif /* __DRIVERS_TYPED_CORE_INTERNAL_H */

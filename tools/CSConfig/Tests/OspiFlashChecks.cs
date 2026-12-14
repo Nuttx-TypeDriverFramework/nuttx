@@ -56,11 +56,13 @@ var h723 = STM32H723ZGT6.Chip;
     Check(mainOspiWin.CpuBase == 0x90000000UL &&
           mainOspiWin.DmaBase == 0x90000000UL &&
           mainOspiWin.Size == 64UL * 1024UL * 1024UL &&
-          mainOspiWin.MasterMask == ((1UL << (int)PartSelection.MdmaMasterId) | (1UL << (int)PartSelection.Dma2dMasterId)) &&
+          mainOspiWin.MasterMask == ((1UL << (int)PartSelection.MdmaMasterId) |
+                                     (1UL << (int)PartSelection.Dma2dMasterId) |
+                                     (1UL << (int)PartSelection.LtdcMasterId)) &&
           mainOspiWin.Access == MemoryAccess.ReadExecute &&
           mainOspiWin.CachePolicy == CachePolicy.WriteThrough &&
           mainOspiWin.CacheLineBytes == 32u,
-        "V1.3 ospi0 must automatically contribute OCTOSPI1 0x90000000 64 MB MDMA ReadExecute WT 32B memory window.");
+        "V1.3 ospi0 must automatically contribute OCTOSPI1 0x90000000 64 MB MDMA|DMA2D|LTDC ReadExecute WT 32B memory window.");
 
     var boardB = profile.DerivedBoards.Single(d => d.Platform.BoardName == "ics-stm32h723zg-b");
     Check(!boardB.Platform.Devices.Any(d => d.Driver.Compatible == "st,stm32h7-ospi-flash"),
@@ -113,6 +115,7 @@ var h723 = STM32H723ZGT6.Chip;
               ospiHw.GetProperty("io_port").GetProperty("value").GetUInt32() == 1u &&
               ospiHw.GetProperty("mpu_region").GetProperty("value").GetUInt32() == 12u &&
               ospiHw.GetProperty("device_size_pow2").GetProperty("value").GetUInt32() == 26u &&
+              ospiHw.GetProperty("cs_high_time_cycles").GetProperty("value").GetUInt32() == 6u &&
               ospiHw.GetProperty("quad_read_cmd").GetProperty("value").GetUInt32() == 0x6Cu &&
               ospiHw.GetProperty("quad_read_dummy").GetProperty("value").GetUInt32() == 8u &&
               ospiHw.GetProperty("quad_prog_cmd").GetProperty("value").GetUInt32() == 0x34u &&
@@ -403,12 +406,13 @@ var h723 = STM32H723ZGT6.Chip;
     // Source guard on stm32h7_ospi_flash.c: zero single-instance OCTOSPI1/R12 runtime hardcoding,
     // plus paired Gate-6 validation for both OCTOSPI1 (R12) and OCTOSPI2 (R13).
     string ospiSrc = File.ReadAllText(Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "native", "chip", "typed", "stm32h7_ospi_flash.c"));
+    string xspiCommonSrc = File.ReadAllText(Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "native", "chip", "typed", "stm32h7_xspi_nor_common.c"));
     Check(!ospiSrc.Contains("OCTOSPI1_R_BASE", StringComparison.Ordinal) &&
           !ospiSrc.Contains("OCTOSPI1_BASE", StringComparison.Ordinal),
         "stm32h7_ospi_flash.c must not hardcode OCTOSPI1_R_BASE or OCTOSPI1_BASE.");
-    Check(ospiSrc.Contains("stm32h7_mpu_config_external_flash(st->cfg->mpu_region", StringComparison.Ordinal) &&
-          ospiSrc.Contains("stm32h7_mpu_disable_region(st->cfg->mpu_region", StringComparison.Ordinal),
-        "stm32h7_ospi_flash.c must drive MPU enable/disable dynamically from st->cfg->mpu_region.");
+    Check(xspiCommonSrc.Contains("stm32h7_mpu_config_external_flash(nor->cfg.mpu_region", StringComparison.Ordinal) &&
+          xspiCommonSrc.Contains("stm32h7_mpu_disable_region(nor->cfg.mpu_region", StringComparison.Ordinal),
+        "stm32h7_xspi_nor_common.c must drive MPU enable/disable dynamically from nor->cfg.mpu_region.");
     Check(ospiSrc.Contains("MPU_REGION_NUMBER12", StringComparison.Ordinal) &&
           ospiSrc.Contains("MPU_REGION_NUMBER13", StringComparison.Ordinal) &&
           ospiSrc.Contains("OCTOSPI1_IRQn", StringComparison.Ordinal) &&
@@ -518,6 +522,7 @@ static void CrossCompileDualOspi(string repoRoot, string workDir, string fwCPath
         #define CONFIG_ARCH_CORTEXM7 1
         #define CONFIG_ARCH_CHIP_STM32H7 1
         #define CONFIG_ARCH_CHIP_STM32H723ZG 1
+        #define CONFIG_STM32H7_EXT_IRQ_COUNT 163
         #define CONFIG_ARCH_FPU 1
         #define CONFIG_ARCH_DPFPU 1
         #define CONFIG_ARMV7M_ICACHE 1
@@ -559,11 +564,11 @@ static void CrossCompileDualOspi(string repoRoot, string workDir, string fwCPath
     string[] baseArgs =
     [
         "-c", "-mcpu=cortex-m7", "-mthumb", "-mfpu=fpv5-d16", "-mfloat-abi=hard",
-        "-Og", "-std=c11", "--param=min-pagesize=0",
+        "-Og", "-std=c11", "-fno-short-enums", "--param=min-pagesize=0",
         "-ffunction-sections", "-fdata-sections",
         "-D__NuttX__", "-D__KERNEL__", "-DUSE_HAL_DRIVER", "-DSTM32H723xx",
         "-nostdinc",
-        "-include", Path.Combine(h7Root, "native", "chip", "stm32h7_cmsis.h"),
+        "-include", Path.Combine(h7Root, "native", "include", "stm32h7_cmsis.h"),
         "-I" + workDir,
         "-I" + incStage,
         "-I" + Path.Combine(repoRoot, "nuttx"),
@@ -579,7 +584,9 @@ static void CrossCompileDualOspi(string repoRoot, string workDir, string fwCPath
     string[] vendorFlags = [..baseArgs, "-Wall", "-Werror"];
 
     RunToolCapture("arm-none-eabi-gcc", [..ownFlags, fwCPath, "-o", Path.Combine(workDir, "typed_firmware.o")]);
+    RunToolCapture("arm-none-eabi-gcc", [..ownFlags, Path.Combine(h7Root, "native", "chip", "typed", "stm32h7_xspi_nor_common.c"), "-o", Path.Combine(workDir, "stm32h7_xspi_nor_common.o")]);
     RunToolCapture("arm-none-eabi-gcc", [..ownFlags, Path.Combine(h7Root, "native", "chip", "typed", "stm32h7_ospi_flash.c"), "-o", Path.Combine(workDir, "stm32h7_ospi_flash.o")]);
+    RunToolCapture("arm-none-eabi-gcc", [..ownFlags, Path.Combine(h7Root, "native", "chip", "stm32h7_mpu.c"), "-o", Path.Combine(workDir, "stm32h7_mpu.o")]);
     RunToolCapture("arm-none-eabi-gcc", [..ownFlags, Path.Combine(h7Root, "native", "chip", "stm32h7_start.c"), "-o", Path.Combine(workDir, "stm32h7_start.o")]);
     RunToolCapture("arm-none-eabi-gcc", [..vendorFlags, Path.Combine(halSrc, "stm32h7xx_hal_ospi.c"), "-o", Path.Combine(workDir, "stm32h7xx_hal_ospi.o")]);
 }

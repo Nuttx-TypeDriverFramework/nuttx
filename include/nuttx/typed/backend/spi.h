@@ -57,10 +57,11 @@ typedef struct os_spi_backend_ops
 struct os_spi_backend
 {
   const os_spi_backend_ops *ops;
+  os_spi_bus               *owner; /* Bound by os_spi_register_device() */
 };
 
-os_spi_bus *os_spi_backend_register(const os_device_desc *dev,
-                                    os_spi_backend *hw);
+os_result os_spi_register_device(const os_device_desc *dev,
+                                 os_spi_backend *hw);
 void os_spi_backend_transfer_done(os_spi_bus *bus, os_result status);
 void os_spi_family_reset(void);
 

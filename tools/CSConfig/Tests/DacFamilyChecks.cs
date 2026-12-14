@@ -262,6 +262,19 @@ using ST.STM32.STM32H7.STM32H743;
     }
 }
 
+// 8. [D4] DacNodeBase compile-time DMA master validation (unsupported SupportedMasterMask & unreachable RW memory window)
+{
+    ExpectValidationError(
+        () => HardwareProfile.From(new SyntheticDacDmaBoard(masterId: 5, supportedMask: 1UL << 1)),
+        "OSCFG_DMA_DOMAIN",
+        "DacNodeBase must reject DmaMasterId not included in Driver.SupportedMasterMask.");
+
+    ExpectValidationError(
+        () => HardwareProfile.From(new SyntheticDacDmaBoard(masterId: 7, supportedMask: 1UL << 7)),
+        "OSCFG_DMA_DOMAIN",
+        "DacNodeBase must reject DmaMasterId that cannot reach any read-write memory window on chip.");
+}
+
 Console.WriteLine("PASS: DacFamilyChecks");
 return 0;
 
@@ -412,6 +425,52 @@ sealed class FakeDacDerivedOmittedBoard : DerivedBoard<FakeDacMainBoard>
 {
     public override IEnumerable<IDeviceNode> Devices => [];
     public override Aliases Aliases => Aliases.Empty;
+}
+
+sealed record SyntheticDmaDacNode : DacNodeBase
+{
+    private readonly DriverRef driver;
+    private readonly byte masterId;
+
+    public SyntheticDmaDacNode(string name, byte masterId, ulong supportedMask) : base(name)
+    {
+        this.masterId = masterId;
+        driver = new DriverRef(
+            Symbol: "synth_dma_dac_driver",
+            Compatible: "test,synth-dma-dac",
+            Header: "<stdint.h>",
+            ConfigSymbol: "SYNTH_DMA_DAC",
+            Family: DacFamily.Ref,
+            ConfigSchema: new CStruct(new CType("synth_dma_dac_cfg_t", "<stdint.h>"), [new CField("id", new CInt(0UL, CIntKind.U32))]),
+            SupportsPoll: true,
+            SupportsIrq: false,
+            SupportsDma: true,
+            SupportedMasterMask: supportedMask);
+    }
+
+    public override DriverRef Driver => driver;
+    public override byte ResolutionBits => 12;
+    public override byte ChannelCount => 1;
+    public override uint FullScaleCode => 4095u;
+    public override uint VrefMv => 3300u;
+    public override uint StreamSampleHz => 48_000u;
+    public override uint MaxStreamSamples => 1024u;
+    public override DacCaps Caps => DacCaps.Readback | DacCaps.DmaStream;
+    public override byte StreamChannelMask => 0x01;
+    public override byte DmaMasterId => masterId;
+    public override IReadOnlyList<DacOutputMode> ChannelOutputModes => [DacOutputMode.Buffered];
+    public override IEnumerable<ResourceUse> Resources => [];
+    public override CValue HwConfig => new CStruct(driver.ConfigType, [new CField("id", new CInt(0UL, CIntKind.U32))]);
+    protected override IChip? Chip => FakeDacChip.Instance;
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
+}
+
+sealed class SyntheticDacDmaBoard(byte masterId, ulong supportedMask) : BoardDefinition
+{
+    public override IChip Chip => FakeDacChip.Instance;
+    public override IClockPlan Clock => new FakeDacClockPlan();
+    public override IEnumerable<IDeviceNode> Devices => [new SyntheticDmaDacNode("dac_dma0", masterId, supportedMask)];
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000UL, 0x20000UL) };
 }
 
 static class H7TestClocks

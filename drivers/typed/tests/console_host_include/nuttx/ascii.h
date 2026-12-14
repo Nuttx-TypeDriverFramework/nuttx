@@ -1,0 +1,9 @@
+#ifndef __CONSOLE_HOST_INCLUDE_NUTTX_ASCII_H
+#define __CONSOLE_HOST_INCLUDE_NUTTX_ASCII_H
+
+#define ASCII_BS       0x08
+#define ASCII_DEL      0x7f
+#define ASCII_ESC      0x1b
+#define ASCII_LBRACKET '['
+
+#endif /* __CONSOLE_HOST_INCLUDE_NUTTX_ASCII_H */

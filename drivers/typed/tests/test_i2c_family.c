@@ -15,6 +15,15 @@
 #include <nuttx/typed/driver.h>
 #include <nuttx/typed/i2c.h>
 #include <nuttx/typed/platform.h>
+
+static os_i2c_bus *test_i2c_reg(const os_device_desc *dev, os_i2c_backend *hw)
+{
+  if (os_i2c_register_device(dev, hw).code != OS_OK)
+    {
+      return NULL;
+    }
+  return __atomic_load_n(&hw->owner, __ATOMIC_ACQUIRE);
+}
 #include <nuttx/typed/provider.h>
 #include <nuttx/typed/types.h>
 
@@ -523,8 +532,10 @@ static os_result mock_i2c_step_dma(os_i2c_backend *b,
   return OS_RESULT_OK;
 }
 
-static os_result mock_i2c_recover_bus(os_i2c_backend *b, os_deadline deadline)
+static os_result mock_i2c_recover_bus(os_i2c_backend *b, os_deadline deadline,
+                                       const volatile bool *abort_flag)
 {
+  (void)abort_flag;
   mock_i2c_hw *hw = OS_CONTAINER_OF(b, mock_i2c_hw, base);
   irqstate_t flags = spin_lock_irqsave(&hw->lock);
   (void)deadline;
@@ -623,7 +634,7 @@ static os_result mock_i2c_probe(const os_device_desc *dev,
 {
   (void)cfg;
   g_mock_i2c.base.ops = &g_mock_i2c_full_ops;
-  g_mock_i2c.bus = os_i2c_backend_register(dev, &g_mock_i2c.base);
+  g_mock_i2c.bus = test_i2c_reg(dev, &g_mock_i2c.base);
   return g_mock_i2c.bus != NULL ?
          OS_RESULT_OK :
          ((os_result){ OS_CONFIG_CONFLICT, OS_DOMAIN_I2C, 0u, 0u });
@@ -740,21 +751,21 @@ static int test_i2c_sessions_and_lifecycle(void)
   bad_cfg = fam_cfg;
   bad_cfg.speed_hz = 0u;
   bus_dev.family_config = (uint8_t *)&bad_cfg;
-  TEST_CHECK(os_i2c_backend_register(&bus_dev, &g_mock_i2c.base) == NULL);
+  TEST_CHECK(test_i2c_reg(&bus_dev, &g_mock_i2c.base) == NULL);
 
   bad_cfg = fam_cfg;
   bad_cfg.dma.tx_mode = OS_TRANSPORT_DMA;
   bad_cfg.dma.rx_mode = OS_TRANSPORT_IRQ;
   bus_dev.family_config = (uint8_t *)&bad_cfg;
-  TEST_CHECK(os_i2c_backend_register(&bus_dev, &g_mock_i2c.base) == NULL);
+  TEST_CHECK(test_i2c_reg(&bus_dev, &g_mock_i2c.base) == NULL);
 
   g_mock_i2c.base.ops = &g_mock_i2c_poll_only_ops; /* step_irq == NULL */
   bus_dev.family_config = (uint8_t *)&fam_cfg;
-  TEST_CHECK(os_i2c_backend_register(&bus_dev, &g_mock_i2c.base) == NULL);
+  TEST_CHECK(test_i2c_reg(&bus_dev, &g_mock_i2c.base) == NULL);
 
   /* Valid registration */
   g_mock_i2c.base.ops = &g_mock_i2c_full_ops;
-  g_mock_i2c.bus = os_i2c_backend_register(&bus_dev, &g_mock_i2c.base);
+  g_mock_i2c.bus = test_i2c_reg(&bus_dev, &g_mock_i2c.base);
   TEST_CHECK(g_mock_i2c.bus != NULL);
 
   /* Reserved 7-bit address rejection */
@@ -831,7 +842,7 @@ static int test_i2c_framing_and_eeprom_nostart(void)
     .speed_hz = 400000u,
     .max_sessions = 4u,
     .auto_recover = false,
-    .dma = { OS_TRANSPORT_IRQ, 0u, 1u, 0u, OS_TRANSPORT_IRQ, 0u, 1u, 0u }
+    .dma = { OS_TRANSPORT_IRQ, 0u, 1u, 0u, OS_TRANSPORT_IRQ, 0u, 1u, 0u, true }
   };
   os_device_desc bus_dev;
   os_i2c_slave_config slv_eep = { I2C_ADDR_EEPROM };
@@ -862,7 +873,7 @@ static int test_i2c_framing_and_eeprom_nostart(void)
   bus_dev.runtime = (uint8_t *)&i2c_storage;
   bus_dev.state = OS_DEVICE_STATE_READY;
 
-  g_mock_i2c.bus = os_i2c_backend_register(&bus_dev, &g_mock_i2c.base);
+  g_mock_i2c.bus = test_i2c_reg(&bus_dev, &g_mock_i2c.base);
   TEST_CHECK(g_mock_i2c.bus != NULL);
 
   TEST_CHECK(os_i2c_open_device(&bus_dev, &slv_eep, &h_eep).code == OS_OK);
@@ -975,7 +986,8 @@ static int test_i2c_dma_tiers_bounce_reload_and_canaries(void)
       .rx_mode = OS_TRANSPORT_DMA,
       .rx_master_id = 1u,
       .rx_align_bytes = 1u,
-      .rx_max_step_bytes = 65535u
+      .rx_max_step_bytes = 65535u,
+      .allow_bounce = true
     }
   };
   os_device_desc bus_dev;
@@ -1049,7 +1061,7 @@ static int test_i2c_dma_tiers_bounce_reload_and_canaries(void)
   bus_dev.runtime = (uint8_t *)&g_i2c_cpu_cache.i2c_dev;
   bus_dev.state = OS_DEVICE_STATE_READY;
 
-  g_mock_i2c.bus = os_i2c_backend_register(&bus_dev, &g_mock_i2c.base);
+  g_mock_i2c.bus = test_i2c_reg(&bus_dev, &g_mock_i2c.base);
   TEST_CHECK(g_mock_i2c.bus != NULL);
   TEST_CHECK(os_i2c_open_device(&bus_dev, &slv_eep, &h_eep).code == OS_OK);
   TEST_CHECK(os_i2c_open_device(&bus_dev, &slv_sen, &h_sen).code == OS_OK);
@@ -1086,13 +1098,15 @@ static int test_i2c_dma_tiers_bounce_reload_and_canaries(void)
   TEST_CHECK(g_mock_i2c.captured_tx_len == 17u);
   TEST_CHECK(memcmp(g_mock_i2c.captured_tx, g_i2c_cpu_cache.wb_tx, 17u) == 0);
 
-  /* 3. Hybrid NO_START EEPROM page write: 2B addr (step_irq START|RELOAD) + 64B WB data (step_dma STOP) */
-  msgs[0] = (os_i2c_msg){ OS_I2C_DIR_WRITE, OS_I2C_MSG_NONE,     word_addr,             NULL, 2u };
+  /* 3. Uniform-tier NO_START EEPROM page write (v3 C2-P2-14): 2B addr + 64B WB data both use step_dma */
+  g_i2c_dtcm[0] = word_addr[0];
+  g_i2c_dtcm[1] = word_addr[1];
+  msgs[0] = (os_i2c_msg){ OS_I2C_DIR_WRITE, OS_I2C_MSG_NONE,     g_i2c_dtcm,            NULL, 2u };
   msgs[1] = (os_i2c_msg){ OS_I2C_DIR_WRITE, OS_I2C_MSG_NO_START, g_i2c_cpu_cache.wb_tx, NULL, 64u };
   g_mock_i2c.log_len = 0u;
   TEST_CHECK(os_i2c_transfer(h_eep, msgs, 2u, OS_DEADLINE_MS(100)).code == OS_OK);
   TEST_CHECK(g_mock_i2c.log_len == 2u);
-  TEST_CHECK(g_mock_i2c.log[0].tier == 1u &&
+  TEST_CHECK(g_mock_i2c.log[0].tier == 2u &&
              g_mock_i2c.log[0].step_flags == (OS_I2C_STEP_START | OS_I2C_STEP_RELOAD) &&
              g_mock_i2c.log[0].len == 2u);
   TEST_CHECK(g_mock_i2c.log[1].tier == 2u &&
@@ -1250,7 +1264,7 @@ static int test_i2c_dma_tiers_bounce_reload_and_canaries(void)
   reset_mock_i2c();
   g_mock_i2c.base.ops = &g_mock_i2c_dma_poll_fallback_ops;
   memset(&g_i2c_cpu_cache.i2c_dev, 0, sizeof(g_i2c_cpu_cache.i2c_dev));
-  g_mock_i2c.bus = os_i2c_backend_register(&bus_dev, &g_mock_i2c.base);
+  g_mock_i2c.bus = test_i2c_reg(&bus_dev, &g_mock_i2c.base);
   TEST_CHECK(g_mock_i2c.bus != NULL);
   TEST_CHECK(os_i2c_open_device(&bus_dev, &slv_sen, &h_sen).code == OS_OK);
 
@@ -1283,14 +1297,14 @@ static int test_i2c_errors_auto_recover_and_no_replay(void)
     .speed_hz = 100000u,
     .max_sessions = 4u,
     .auto_recover = true,
-    .dma = { OS_TRANSPORT_IRQ, 0u, 1u, 0u, OS_TRANSPORT_IRQ, 0u, 1u, 0u }
+    .dma = { OS_TRANSPORT_IRQ, 0u, 1u, 0u, OS_TRANSPORT_IRQ, 0u, 1u, 0u, true }
   };
   os_i2c_family_config_t cfg_manual =
   {
     .speed_hz = 100000u,
     .max_sessions = 4u,
     .auto_recover = false,
-    .dma = { OS_TRANSPORT_IRQ, 0u, 1u, 0u, OS_TRANSPORT_IRQ, 0u, 1u, 0u }
+    .dma = { OS_TRANSPORT_IRQ, 0u, 1u, 0u, OS_TRANSPORT_IRQ, 0u, 1u, 0u, true }
   };
   os_device_desc bus_dev;
   os_i2c_slave_config slv = { I2C_ADDR_SENSOR };
@@ -1316,7 +1330,7 @@ static int test_i2c_errors_auto_recover_and_no_replay(void)
   bus_dev.runtime = (uint8_t *)&i2c_storage;
   bus_dev.state = OS_DEVICE_STATE_READY;
 
-  g_mock_i2c.bus = os_i2c_backend_register(&bus_dev, &g_mock_i2c.base);
+  g_mock_i2c.bus = test_i2c_reg(&bus_dev, &g_mock_i2c.base);
   TEST_CHECK(g_mock_i2c.bus != NULL);
 
   /* 1. first_open on stuck bus -> auto-recovers 1 time */
@@ -1389,7 +1403,12 @@ static int test_i2c_errors_auto_recover_and_no_replay(void)
   TEST_CHECK(res.code == OS_TIMEOUT);
   TEST_CHECK(g_mock_i2c.irq_calls == 1u);     /* NEVER replayed! */
   TEST_CHECK(g_mock_i2c.abort_calls == 1u);
-  TEST_CHECK(g_mock_i2c.recover_calls == 1u); /* Bus restored to clean IDLE */
+  /* v3 C2-P2-15: expired deadline skips immediate recovery in i2c_handle_fail */
+  TEST_CHECK(g_mock_i2c.recover_calls == 0u);
+  TEST_CHECK(g_mock_i2c.bus_stuck);
+  /* Explicit or deferred pre-recovery restores bus to clean IDLE */
+  TEST_CHECK(os_i2c_recover_bus(h, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(g_mock_i2c.recover_calls == 1u);
   TEST_CHECK(!g_mock_i2c.bus_stuck);
 
   /* Verify state counters */
@@ -1412,7 +1431,7 @@ static int test_i2c_errors_auto_recover_and_no_replay(void)
   reset_mock_i2c();
   memset(&i2c_storage, 0, sizeof(i2c_storage));
   bus_dev.family_config = (uint8_t *)&cfg_manual;
-  g_mock_i2c.bus = os_i2c_backend_register(&bus_dev, &g_mock_i2c.base);
+  g_mock_i2c.bus = test_i2c_reg(&bus_dev, &g_mock_i2c.base);
   TEST_CHECK(g_mock_i2c.bus != NULL);
 
   g_mock_i2c.bus_stuck = true;
@@ -1447,14 +1466,14 @@ static int test_i2c_arbitration_abort_and_close_quiesce(void)
     .speed_hz = 400000u,
     .max_sessions = 4u,
     .auto_recover = true,
-    .dma = { OS_TRANSPORT_IRQ, 0u, 1u, 0u, OS_TRANSPORT_IRQ, 0u, 1u, 0u }
+    .dma = { OS_TRANSPORT_IRQ, 0u, 1u, 0u, OS_TRANSPORT_IRQ, 0u, 1u, 0u, true }
   };
   os_i2c_family_config_t poll_cfg =
   {
     .speed_hz = 100000u,
     .max_sessions = 2u,
     .auto_recover = false,
-    .dma = { OS_TRANSPORT_POLL, 0u, 1u, 0u, OS_TRANSPORT_POLL, 0u, 1u, 0u }
+    .dma = { OS_TRANSPORT_POLL, 0u, 1u, 0u, OS_TRANSPORT_POLL, 0u, 1u, 0u, true }
   };
   os_device_desc bus_dev;
   os_i2c_slave_config slv_a = { I2C_ADDR_RTC };
@@ -1480,7 +1499,7 @@ static int test_i2c_arbitration_abort_and_close_quiesce(void)
   bus_dev.runtime = (uint8_t *)&i2c_storage;
   bus_dev.state = OS_DEVICE_STATE_READY;
 
-  g_mock_i2c.bus = os_i2c_backend_register(&bus_dev, &g_mock_i2c.base);
+  g_mock_i2c.bus = test_i2c_reg(&bus_dev, &g_mock_i2c.base);
   TEST_CHECK(g_mock_i2c.bus != NULL);
   TEST_CHECK(os_i2c_open_device(&bus_dev, &slv_a, &h_a).code == OS_OK);
   TEST_CHECK(os_i2c_open_device(&bus_dev, &slv_b, &h_b).code == OS_OK);
@@ -1595,7 +1614,7 @@ static int test_i2c_arbitration_abort_and_close_quiesce(void)
   g_mock_i2c.base.ops = &g_mock_i2c_poll_only_ops;
   memset(&i2c_storage, 0, sizeof(i2c_storage));
   bus_dev.family_config = (uint8_t *)&poll_cfg;
-  g_mock_i2c.bus = os_i2c_backend_register(&bus_dev, &g_mock_i2c.base);
+  g_mock_i2c.bus = test_i2c_reg(&bus_dev, &g_mock_i2c.base);
   TEST_CHECK(g_mock_i2c.bus != NULL);
   TEST_CHECK(os_i2c_open_device(&bus_dev, &slv_b, &h_b).code == OS_OK);
 
@@ -1779,32 +1798,32 @@ static uint32_t finalize_fdt(const fdt_buf *fb,
 
 static const os_dtb_field_desc g_i2c_clk_fields[] =
 {
-  { "id", OS_DTB_FIELD_U32, offsetof(struct mock_i2c_clk_cfg, id), sizeof(uint32_t), NULL, 0u, 0u, 0u }
+  { "id", OS_DTB_FIELD_U32, offsetof(struct mock_i2c_clk_cfg, id), sizeof(uint32_t), NULL, 0u, 0u, 0u, 0u }
 };
 
 static const os_dtb_field_desc g_i2c_hw_fields[] =
 {
-  { "id", OS_DTB_FIELD_U32, offsetof(struct mock_i2c_drv_cfg, id), sizeof(uint32_t), NULL, 0u, 0u, 0u }
+  { "id", OS_DTB_FIELD_U32, offsetof(struct mock_i2c_drv_cfg, id), sizeof(uint32_t), NULL, 0u, 0u, 0u, 0u }
 };
 
 static const os_dtb_field_desc g_i2c_dma_fields[] =
 {
-  { "tx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_mode), sizeof(uint8_t), NULL, 0u, 0u, 0u },
-  { "tx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_master_id), sizeof(uint8_t), NULL, 0u, 0u, 0u },
-  { "tx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, tx_align_bytes), sizeof(uint16_t), NULL, 0u, 0u, 0u },
-  { "tx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, tx_max_step_bytes), sizeof(uint32_t), NULL, 0u, 0u, 0u },
-  { "rx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_mode), sizeof(uint8_t), NULL, 0u, 0u, 0u },
-  { "rx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_master_id), sizeof(uint8_t), NULL, 0u, 0u, 0u },
-  { "rx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, rx_align_bytes), sizeof(uint16_t), NULL, 0u, 0u, 0u },
-  { "rx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, rx_max_step_bytes), sizeof(uint32_t), NULL, 0u, 0u, 0u }
+  { "tx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_mode), sizeof(uint8_t), NULL, 0u, 0u, 0u, 0u },
+  { "tx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_master_id), sizeof(uint8_t), NULL, 0u, 0u, 0u, 0u },
+  { "tx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, tx_align_bytes), sizeof(uint16_t), NULL, 0u, 0u, 0u, 0u },
+  { "tx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, tx_max_step_bytes), sizeof(uint32_t), NULL, 0u, 0u, 0u, 0u },
+  { "rx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_mode), sizeof(uint8_t), NULL, 0u, 0u, 0u, 0u },
+  { "rx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_master_id), sizeof(uint8_t), NULL, 0u, 0u, 0u, 0u },
+  { "rx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, rx_align_bytes), sizeof(uint16_t), NULL, 0u, 0u, 0u, 0u },
+  { "rx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, rx_max_step_bytes), sizeof(uint32_t), NULL, 0u, 0u, 0u, 0u }
 };
 
 static const os_dtb_field_desc g_i2c_fam_fields[] =
 {
-  { "speed_hz", OS_DTB_FIELD_U32, offsetof(os_i2c_family_config_t, speed_hz), sizeof(uint32_t), NULL, 0u, 0u, 0u },
-  { "max_sessions", OS_DTB_FIELD_U32, offsetof(os_i2c_family_config_t, max_sessions), sizeof(uint32_t), NULL, 0u, 0u, 0u },
-  { "auto_recover", OS_DTB_FIELD_BOOL, offsetof(os_i2c_family_config_t, auto_recover), sizeof(bool), NULL, 0u, 0u, 0u },
-  { "dma", OS_DTB_FIELD_STRUCT, offsetof(os_i2c_family_config_t, dma), sizeof(os_family_dma_caps), g_i2c_dma_fields, 8u, sizeof(os_family_dma_caps), 0u }
+  { "speed_hz", OS_DTB_FIELD_U32, offsetof(os_i2c_family_config_t, speed_hz), sizeof(uint32_t), NULL, 0u, 0u, 0u, 0u },
+  { "max_sessions", OS_DTB_FIELD_U32, offsetof(os_i2c_family_config_t, max_sessions), sizeof(uint32_t), NULL, 0u, 0u, 0u, 0u },
+  { "auto_recover", OS_DTB_FIELD_BOOL, offsetof(os_i2c_family_config_t, auto_recover), sizeof(bool), NULL, 0u, 0u, 0u, 0u },
+  { "dma", OS_DTB_FIELD_STRUCT, offsetof(os_i2c_family_config_t, dma), sizeof(os_family_dma_caps), g_i2c_dma_fields, 8u, sizeof(os_family_dma_caps), 0u, 0u }
 };
 
 static const uint8_t k_i2c_test_fp[OS_DTB_FINGERPRINT_BYTES] =
@@ -1845,6 +1864,7 @@ static int test_i2c_dtb_boot_alias_and_path(void)
       .family_field_count = 4u,
       .flags = OS_FAMILY_FLAG_SESSION_PARKED,
       .dev_pool = (uint8_t *)i2c_pool,
+      .dev_align = _Alignof(os_i2c_bus),
       .dev_stride = sizeof(os_i2c_bus),
       .dev_capacity = 2u,
       .reset = os_i2c_family_reset
@@ -2021,7 +2041,7 @@ static int test_i2c_concurrent_dual_close_no_lost_wakeup(void)
     .speed_hz = 400000u,
     .max_sessions = 4u,
     .auto_recover = false,
-    .dma = { OS_TRANSPORT_IRQ, 0u, 1u, 0u, OS_TRANSPORT_IRQ, 0u, 1u, 0u }
+    .dma = { OS_TRANSPORT_IRQ, 0u, 1u, 0u, OS_TRANSPORT_IRQ, 0u, 1u, 0u, true }
   };
   os_device_desc bus_dev;
   os_i2c_slave_config slv_a = { I2C_ADDR_RTC };
@@ -2063,7 +2083,7 @@ static int test_i2c_concurrent_dual_close_no_lost_wakeup(void)
     bus_dev.runtime = (uint8_t *)&i2c_storage;
     bus_dev.state = OS_DEVICE_STATE_READY;
 
-    g_mock_i2c.bus = os_i2c_backend_register(&bus_dev, &g_mock_i2c.base);
+    g_mock_i2c.bus = test_i2c_reg(&bus_dev, &g_mock_i2c.base);
     TEST_CHECK(g_mock_i2c.bus != NULL);
     TEST_CHECK(os_i2c_open_device(&bus_dev, &slv_a, &h_a).code == OS_OK);
     TEST_CHECK(os_i2c_open_device(&bus_dev, &slv_b, &h_b).code == OS_OK);
@@ -2164,7 +2184,7 @@ static int test_i2c_concurrent_dual_close_no_lost_wakeup(void)
       bus_dev.runtime = (uint8_t *)&i2c_storage;
       bus_dev.state = OS_DEVICE_STATE_READY;
 
-      g_mock_i2c.bus = os_i2c_backend_register(&bus_dev, &g_mock_i2c.base);
+      g_mock_i2c.bus = test_i2c_reg(&bus_dev, &g_mock_i2c.base);
       TEST_CHECK(g_mock_i2c.bus != NULL);
       TEST_CHECK(os_i2c_open_device(&bus_dev, &slv_a, &h_a).code == OS_OK);
       TEST_CHECK(os_i2c_open_device(&bus_dev, &slv_b, &h_b).code == OS_OK);
@@ -2334,7 +2354,7 @@ static int test_i2c_unlimited_16_slaves_stress(void)
   bus_dev.state = OS_DEVICE_STATE_READY;
 
   g_mock_i2c.base.ops = &g_mock_i2c_full_ops;
-  g_mock_i2c.bus = os_i2c_backend_register(&bus_dev, &g_mock_i2c.base);
+  g_mock_i2c.bus = test_i2c_reg(&bus_dev, &g_mock_i2c.base);
   TEST_CHECK(g_mock_i2c.bus != NULL);
 
   /* Open 16 distinct 7-bit slave addresses simultaneously on the same I2C bus */
@@ -2482,10 +2502,13 @@ static bool w4_i2c_is_busy(os_i2c_backend *base)
   return __atomic_load_n(&hw->bus_stuck, __ATOMIC_ACQUIRE);
 }
 
-static os_result w4_i2c_recover(os_i2c_backend *base, os_deadline deadline)
+static os_result w4_i2c_recover(os_i2c_backend *base,
+                                os_deadline deadline,
+                                const volatile bool *abort_flag)
 {
   w4_i2c_hw *hw = OS_CONTAINER_OF(base, w4_i2c_hw, base);
   (void)deadline;
+  (void)abort_flag;
   __atomic_fetch_add(&hw->recover_calls, 1u, __ATOMIC_RELAXED);
   if (hw->hold_recover)
     {
@@ -2732,7 +2755,7 @@ static int test_i2c_first_open_slow_recover_reset_rollback_and_counters(void)
   hw.release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
   TEST_CHECK(hw.entered_ev != NULL && hw.release_ev != NULL);
 
-  hw.bus = os_i2c_backend_register(&dev, &hw.base);
+  hw.bus = test_i2c_reg(&dev, &hw.base);
   TEST_CHECK(hw.bus != NULL);
 
   memset(&octx, 0, sizeof(octx));
@@ -2759,10 +2782,10 @@ static int test_i2c_first_open_slow_recover_reset_rollback_and_counters(void)
   /* Re-register without zeroing idev; verify counters saturate & reset on reopen */
   hw.hold_recover = false;
   hw.bus_stuck = false;
-  hw.bus = os_i2c_backend_register(&dev, &hw.base);
+  hw.bus = test_i2c_reg(&dev, &hw.base);
   TEST_CHECK(hw.bus != NULL);
   TEST_CHECK(os_i2c_open_device(&dev, &scfg, &h).code == OS_OK);
-  TEST_CHECK(os_i2c_backend_register(&dev, &hw.base) == NULL);
+  TEST_CHECK(test_i2c_reg(&dev, &hw.base) == NULL);
 
   idev.bus.tx_count = UINT32_MAX;
   idev.bus.nack_addr_count = UINT32_MAX;
@@ -2932,7 +2955,7 @@ static int test_i2c_cancel_no_recover_padding_poll_abort_and_domain_norm(void)
   hw.release_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
   TEST_CHECK(hw.entered_ev != NULL && hw.release_ev != NULL);
 
-  hw.bus = os_i2c_backend_register(&dev, &hw.base);
+  hw.bus = test_i2c_reg(&dev, &hw.base);
   TEST_CHECK(hw.bus != NULL);
   TEST_CHECK(os_i2c_open_device(&dev, &cfg_a, &h_a).code == OS_OK);
 
@@ -3007,7 +3030,7 @@ static int test_i2c_cancel_no_recover_padding_poll_abort_and_domain_norm(void)
   ResetEvent(hw.entered_ev);
   ResetEvent(hw.release_ev);
 
-  hw.bus = os_i2c_backend_register(&dev, &hw.base);
+  hw.bus = test_i2c_reg(&dev, &hw.base);
   TEST_CHECK(hw.bus != NULL);
   shared = (os_typed_shared_bus *)(uintptr_t)hw.bus->sync_storage;
   TEST_CHECK(os_i2c_open_device(&dev, &cfg_a, &h_a).code == OS_OK);
@@ -3076,6 +3099,90 @@ static int test_i2c_cancel_no_recover_padding_poll_abort_and_domain_norm(void)
   return 0;
 }
 
+typedef struct v3_i2c_q_hw
+{
+  os_i2c_backend base;
+  os_result      shutdown_res;
+  uint32_t       shutdown_calls;
+} v3_i2c_q_hw;
+
+static os_result v3_i2c_step_poll(os_i2c_backend *hw,
+                                  const os_i2c_step_desc *step,
+                                  const uint8_t *tx, uint8_t *rx,
+                                  os_deadline deadline,
+                                  const volatile bool *abort_flag)
+{
+  (void)hw; (void)step; (void)tx; (void)rx; (void)deadline; (void)abort_flag;
+  return OS_RESULT_OK;
+}
+
+static bool v3_i2c_busy(os_i2c_backend *hw)
+{
+  (void)hw;
+  return false;
+}
+
+static void v3_i2c_abort(os_i2c_backend *hw)
+{
+  (void)hw;
+}
+
+static os_result v3_i2c_shutdown(os_i2c_backend *hw)
+{
+  v3_i2c_q_hw *q = OS_CONTAINER_OF(hw, v3_i2c_q_hw, base);
+  q->shutdown_calls++;
+  return q->shutdown_res;
+}
+
+static int test_v3_i2c_shutdown_quarantine(void)
+{
+  static const os_i2c_backend_ops k_ops =
+  {
+    .step_poll   = v3_i2c_step_poll,
+    .is_bus_busy = v3_i2c_busy,
+    .abort       = v3_i2c_abort,
+    .shutdown    = v3_i2c_shutdown
+  };
+  static os_i2c_dev dev_store;
+  v3_i2c_q_hw hw;
+  os_i2c_family_config_t fcfg;
+  os_device_desc desc;
+  os_i2c_slave_config slv = { .addr = 0x50u };
+  os_i2c h = OS_I2C_INVALID;
+
+  os_i2c_family_reset();
+  memset(&dev_store, 0, sizeof(dev_store));
+  memset(&hw, 0, sizeof(hw));
+  memset(&fcfg, 0, sizeof(fcfg));
+  memset(&desc, 0, sizeof(desc));
+  hw.base.ops = &k_ops;
+  hw.shutdown_res = (os_result){ OS_BUSY, OS_DOMAIN_I2C, 0u, 0u };
+  fcfg.speed_hz = 100000u;
+  fcfg.max_sessions = 2u;
+  fcfg.dma.tx_mode = OS_TRANSPORT_POLL;
+  fcfg.dma.rx_mode = OS_TRANSPORT_POLL;
+
+  desc.name = "v3_i2c_q";
+  desc.family = OS_FAMILY_I2C;
+  desc.state = OS_DEVICE_STATE_READY;
+  desc.family_config = (uint8_t *)&fcfg;
+  desc.runtime = (uint8_t *)&dev_store;
+
+  TEST_CHECK(os_i2c_register_device(&desc, &hw.base).code == OS_OK);
+  TEST_CHECK(os_i2c_open_device(&desc, &slv, &h).code == OS_OK);
+  TEST_CHECK(os_i2c_close(h, OS_DEADLINE_MS(50)).code == OS_OK);
+  TEST_CHECK(os_i2c_open_device(&desc, &slv, &h).code == OS_BUSY);
+  TEST_CHECK(os_i2c_register_device(&desc, &hw.base).code == OS_BUSY);
+  TEST_CHECK(hw.base.owner == &dev_store.bus);
+  hw.shutdown_res = OS_RESULT_OK;
+  os_i2c_family_reset();
+  TEST_CHECK(hw.base.owner == NULL);
+  TEST_CHECK(os_i2c_register_device(&desc, &hw.base).code == OS_OK);
+  os_i2c_family_reset();
+  TEST_CHECK(hw.base.owner == NULL);
+  return 0;
+}
+
 int main(void)
 {
   if (test_i2c_sessions_and_lifecycle() != 0)
@@ -3124,6 +3231,11 @@ int main(void)
     }
 
   if (test_i2c_cancel_no_recover_padding_poll_abort_and_domain_norm() != 0)
+    {
+      return 1;
+    }
+
+  if (test_v3_i2c_shutdown_quarantine() != 0)
     {
       return 1;
     }

@@ -1,8 +1,6 @@
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
-#include <drivers/typed/core/internal.h>
+#include <drivers/typed/platform/platform_internal.h>
 
 #include <nuttx/typed/backend/surface.h>
 #include <nuttx/typed/dma.h>
@@ -103,41 +101,71 @@ static void surface_init_desc(os_surface *out_surf,
   out_surf->_cpu_band_croppable = false;
 }
 
-static os_result surface_validate_wrap_geom(uintptr_t cpu_addr,
-                                            uint32_t size_bytes,
-                                            uint32_t stride_bytes,
-                                            const os_surface_spec *spec,
-                                            uint8_t domain)
+static os_result surface_validate_geom(uintptr_t cpu_addr,
+                                       uint32_t size_bytes,
+                                       uint32_t stride_bytes,
+                                       os_pixel_format format,
+                                       uint16_t width,
+                                       uint16_t height,
+                                       uint8_t domain,
+                                       uint32_t *out_bpp,
+                                       uint32_t *out_used_bytes)
 {
   uint32_t bpp;
   uint32_t used_bytes;
 
-  if (cpu_addr == 0u || spec == NULL || size_bytes == 0u ||
-      stride_bytes == 0u || spec->width == 0u || spec->height == 0u)
+  if (cpu_addr == 0u || size_bytes == 0u || stride_bytes == 0u ||
+      width == 0u || height == 0u)
     {
       return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
     }
 
-  bpp = os_pixel_format_bpp(spec->format);
+  bpp = os_pixel_format_bpp(format);
   if (bpp == 0u)
     {
       return os_typed_res(OS_UNSUPPORTED, domain, 0u, 0u);
     }
 
-  if (stride_bytes < (uint32_t)spec->width * bpp ||
-      stride_bytes > (UINT32_MAX / (uint32_t)spec->height))
+  if (stride_bytes < (uint32_t)width * bpp ||
+      stride_bytes > (UINT32_MAX / (uint32_t)height))
     {
       return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
     }
 
-  used_bytes = stride_bytes * (uint32_t)spec->height;
+  used_bytes = stride_bytes * (uint32_t)height;
   if (size_bytes < used_bytes ||
       cpu_addr > UINTPTR_MAX - (uintptr_t)(size_bytes - 1u))
     {
       return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
     }
 
+  if (out_bpp != NULL)
+    {
+      *out_bpp = bpp;
+    }
+
+  if (out_used_bytes != NULL)
+    {
+      *out_used_bytes = used_bytes;
+    }
+
   return OS_RESULT_OK;
+}
+
+static os_result surface_validate_wrap_geom(uintptr_t cpu_addr,
+                                            uint32_t size_bytes,
+                                            uint32_t stride_bytes,
+                                            const os_surface_spec *spec,
+                                            uint8_t domain)
+{
+  if (spec == NULL)
+    {
+      return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
+    }
+
+  return surface_validate_geom(cpu_addr, size_bytes, stride_bytes,
+                               spec->format, spec->width, spec->height,
+                               domain, NULL, NULL);
 }
 
 static os_result sync_row_band(const os_surface *s,
@@ -179,20 +207,27 @@ static os_result surface_invalidate_hw_band(os_surface *s, uint8_t domain)
   return res;
 }
 
-static uint32_t surface_align_for_format(uint32_t hw_align_bytes,
-                                         os_pixel_format fmt)
+uint32_t os_surface_format_align(uint32_t hw_align_bytes,
+                                 os_pixel_format fmt)
 {
   uint32_t eff_align = os_surface_effective_align(hw_align_bytes);
   uint32_t nat_align = os_pixel_format_natural_align(fmt);
 
-  if (eff_align == 0u || nat_align == 0u) { return 0u; }
+  if (eff_align == 0u || nat_align == 0u)
+    {
+      return 0u;
+    }
+
   return nat_align > eff_align ? nat_align : eff_align;
 }
 
 static os_result surface_check_map_gate(const os_surface *surf,
                                         bool require_writable)
 {
-  if (up_interrupt_context()) { return os_core_res(OS_INVALID_CONTEXT); }
+  if (os_typed_in_bad_thread_context())
+    {
+      return os_core_res(OS_INVALID_CONTEXT);
+    }
   if (require_writable && (surf->flags & OS_SURFACE_READ_ONLY) != 0u)
     {
       return os_core_res(OS_PERMISSION_DENIED);
@@ -213,7 +248,7 @@ static os_result surface_free_impl(os_surface *s,
     {
       return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
     }
-  if (up_interrupt_context())
+  if (os_typed_in_bad_thread_context())
     {
       return os_typed_res(OS_INVALID_CONTEXT, domain, 0u, 0u);
     }
@@ -259,28 +294,16 @@ bool os_surface_desc_valid(const os_surface *s,
   if (s == NULL || (s->flags & ~OS_SURFACE_VALID_FLAGS) != 0u ||
       s->_map_state > OS_SURFACE_MAP_STATE_RO ||
       ((s->flags & OS_SURFACE_READ_ONLY) != 0u &&
-       (s->flags & OS_SURFACE_EXTERNAL) == 0u))
+       ((s->flags & OS_SURFACE_EXTERNAL) == 0u ||
+        s->_map_state == OS_SURFACE_MAP_STATE_RW)))
     {
       return false;
     }
 
   base = os_surface_cpu_addr_uptr(s);
-  bpp = os_pixel_format_bpp(s->format);
-  if (base == 0u || bpp == 0u || s->width == 0u || s->height == 0u ||
-      s->stride_bytes == 0u || s->size_bytes == 0u)
-    {
-      return false;
-    }
-
-  if (s->stride_bytes < (uint32_t)s->width * bpp ||
-      s->stride_bytes > (UINT32_MAX / (uint32_t)s->height))
-    {
-      return false;
-    }
-
-  used = s->stride_bytes * (uint32_t)s->height;
-  if (s->size_bytes < used ||
-      base > UINTPTR_MAX - (uintptr_t)(s->size_bytes - 1u))
+  if (surface_validate_geom(base, s->size_bytes, s->stride_bytes, s->format,
+                            s->width, s->height, OS_DOMAIN_CORE,
+                            &bpp, &used).code != OS_OK)
     {
       return false;
     }
@@ -288,7 +311,12 @@ bool os_surface_desc_valid(const os_surface *s,
   if (!band_is_canonical(s->_cpu_dirty_y0, s->_cpu_dirty_y1, s->height) ||
       !band_is_canonical(s->_hw_dirty_y0, s->_hw_dirty_y1, s->height) ||
       bands_overlap(s->_cpu_dirty_y0, s->_cpu_dirty_y1,
-                    s->_hw_dirty_y0, s->_hw_dirty_y1))
+                    s->_hw_dirty_y0, s->_hw_dirty_y1) ||
+      (s->_map_state == OS_SURFACE_MAP_STATE_RW &&
+       !band_nonempty(s->_cpu_dirty_y0, s->_cpu_dirty_y1)) ||
+      (s->_cpu_band_croppable &&
+       (s->_cpu_dirty_y0 != 0u || s->_cpu_dirty_y1 != s->height ||
+        band_nonempty(s->_hw_dirty_y0, s->_hw_dirty_y1))))
     {
       return false;
     }
@@ -404,7 +432,7 @@ os_result os_surface_alloc_for_master(uint8_t master_id,
   bpp = os_pixel_format_bpp(spec->format);
   if (bpp == 0u) { return os_typed_res(OS_UNSUPPORTED, domain, 0u, 0u); }
 
-  eff_align = surface_align_for_format((uint32_t)hw_align_bytes, spec->format);
+  eff_align = os_surface_format_align((uint32_t)hw_align_bytes, spec->format);
   row_bytes = (uint32_t)spec->width * bpp;
   if (eff_align == 0u || row_bytes > UINT32_MAX - (eff_align - 1u))
     {
@@ -465,7 +493,7 @@ os_result os_surface_wrap_for_master(uint8_t master_id,
                                    stride_bytes, spec, domain);
   if (res.code != OS_OK) { return res; }
 
-  eff_align = surface_align_for_format((uint32_t)hw_align_bytes, spec->format);
+  eff_align = os_surface_format_align((uint32_t)hw_align_bytes, spec->format);
   if (eff_align == 0u) { return os_typed_res(OS_NO_MEMORY, domain, 0u, 0u); }
   if (((uintptr_t)cpu_addr % (uintptr_t)eff_align) != 0u ||
       (stride_bytes % eff_align) != 0u)
@@ -783,7 +811,10 @@ os_result os_surface_unmap_cpu(os_surface *surf)
     {
       return os_core_res(OS_INVALID_ARGUMENT);
     }
-  if (up_interrupt_context()) { return os_core_res(OS_INVALID_CONTEXT); }
+  if (os_typed_in_bad_thread_context())
+    {
+      return os_core_res(OS_INVALID_CONTEXT);
+    }
   if (surf->_map_state == OS_SURFACE_MAP_STATE_NONE)
     {
       return os_core_res(OS_INVALID_ARGUMENT);

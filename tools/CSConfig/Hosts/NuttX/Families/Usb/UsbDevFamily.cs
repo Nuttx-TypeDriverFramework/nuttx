@@ -4,7 +4,7 @@ using CSConfig.Hardware;
 
 namespace CSConfig.NuttX.Families.Usb;
 
-public sealed class UsbDevFamily : IFamilyPackage
+public sealed class UsbDevFamily : StoragePoolFamilyPackageBase
 {
     public const string DevicesBudgetKey = "devices";
     public const string StorageBytesBudgetKey = "storageBytes";
@@ -20,7 +20,6 @@ public sealed class UsbDevFamily : IFamilyPackage
     public static uint ComputeDefaultStorageBytesPerDevice(uint cacheLineBytes) =>
         checked(ComputeSetupDmaBufBytes(cacheLineBytes) + DefaultEp0BufBytes);
 
-    private static readonly CType U8Type = new("uint8_t", "<stdint.h>");
     private static readonly CType FamilyConfigStructType =
         new("os_usb_dev_family_config_t", "<nuttx/typed/backend/usb_dev.h>");
 
@@ -57,17 +56,30 @@ public sealed class UsbDevFamily : IFamilyPackage
 
     private UsbDevFamily() { }
 
-    public FamilyRef Family => Ref;
+    public override FamilyRef Family => Ref;
 
-    public string CFamilyEnumMacro => "OS_FAMILY_USB_DEV";
+    public override string CFamilyEnumMacro => "OS_FAMILY_USB_DEV";
 
-    public bool IsSessionParked => true;
+    protected override string DisplayName => "USB device";
 
-    public string? ResetFunction => "os_usb_dev_family_reset";
+    protected override string StorageBudgetKey => StorageBytesBudgetKey;
 
-    public int TeardownOrder => 32;
+    protected override string StoragePoolSymbol => "g_os_usb_dev_storage_pool";
 
-    public IReadOnlyList<IDeviceNode> CompilePlatformDevices(
+    protected override string SubsetDeviceNoun => "usb_dev controller(s)";
+
+    protected override string ZeroDeviceNoun => "USB devices";
+
+    public override bool IsSessionParked => true;
+
+    public override string? ResetFunction => "os_usb_dev_family_reset";
+
+    public override int TeardownOrder => 32;
+
+    protected override uint GetDefaultStorageBytesPerDevice(uint effectiveAlign) =>
+        ComputeDefaultStorageBytesPerDevice(effectiveAlign);
+
+    public override IReadOnlyList<IDeviceNode> CompilePlatformDevices(
         IReadOnlyList<IDeviceNode> devices,
         PlatformCompileContext compileCtx,
         ValidationContext ctx) =>
@@ -78,7 +90,7 @@ public sealed class UsbDevFamily : IFamilyPackage
             compileCtx.SourceRootDirectory,
             compileCtx);
 
-    public string? DescribeDevice(IDeviceNode node)
+    public override string? DescribeDevice(IDeviceNode node)
     {
         if (node is IUsbDeviceNode usb)
         {
@@ -164,313 +176,16 @@ public sealed class UsbDevFamily : IFamilyPackage
         return new FamilyCapacity(Ref, limits, new SourceRef(file, member));
     }
 
-    public IReadOnlyDictionary<string, uint> AggregateUsage(IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(devices);
-        var (count64, storageBytes64) = AggregateUsage64(devices);
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = (uint)Math.Min(count64, uint.MaxValue),
-            [StorageBytesBudgetKey] = (uint)Math.Min(storageBytes64, uint.MaxValue)
-        };
-    }
-
-    private static (ulong Devices, ulong StorageBytes) AggregateUsage64(
-        IEnumerable<IDeviceNode> devices,
-        uint cacheLineBytes = 0u)
-    {
-        ulong count = 0UL;
-        ulong storageBytes = 0UL;
-        ulong minAlign = Math.Max(ChipCacheGeometry.MinDmaAlignBytes, cacheLineBytes);
-
-        foreach (var device in devices)
-        {
-            if (!IsUsbDevFamily(device.Family))
-                continue;
-
-            count++;
-            foreach (var st in device.Storage)
-            {
-                if (st is not null && string.IsNullOrWhiteSpace(st.MemoryDomain))
-                    storageBytes += AlignUp(st.Bytes, Math.Max(minAlign, st.Align));
-            }
-        }
-
-        return (count, storageBytes);
-    }
-
-    public IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource = null) =>
-        MergeCapacity(mainDevices, alsoSupport, explicitCapacities, ctx, defaultCapacitySource, cacheLineBytes: 0u);
-
-    public IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource,
-        uint cacheLineBytes)
-    {
-        ArgumentNullException.ThrowIfNull(mainDevices);
-        ArgumentNullException.ThrowIfNull(alsoSupport);
-        ArgumentNullException.ThrowIfNull(explicitCapacities);
-        ArgumentNullException.ThrowIfNull(ctx);
-
-        var mainDeviceList = mainDevices as IReadOnlyList<IDeviceNode> ?? mainDevices.ToArray();
-        uint effectiveCacheLine = FamilyDmaValidation.ResolveFamilyCacheLineBytes(cacheLineBytes, mainDeviceList);
-        uint defaultStoragePerDevice = ComputeDefaultStorageBytesPerDevice(effectiveCacheLine);
-
-        var defaultSrc = defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-        var (minDevices64, minStorageBytes64) = AggregateUsage64(mainDeviceList, effectiveCacheLine);
-
-        foreach (var sup in alsoSupport)
-        {
-            if (!IsUsbDevFamily(sup.Driver.Family))
-                continue;
-
-            var supSrc = sup.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.AlsoSupport");
-            if (sup.MaxDevices == 0u)
-            {
-                ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                    $"USB device Firmware.AlsoSupport MaxDevices for driver '{sup.Driver.Symbol}' must be greater than 0.");
-            }
-
-            ulong supDevices64 = sup.MaxDevices;
-            if (sup.Budgets is not null && sup.Budgets.TryGetValue(DevicesBudgetKey, out uint explicitSupDevs))
-            {
-                if (explicitSupDevs != sup.MaxDevices)
-                {
-                    ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                        $"USB device Firmware.AlsoSupport devices budget ({explicitSupDevs}) must match MaxDevices ({sup.MaxDevices}).");
-                }
-                supDevices64 = Math.Max(supDevices64, explicitSupDevs);
-            }
-            minDevices64 += supDevices64;
-
-            ulong supStorage64 = sup.Budgets is not null && sup.Budgets.TryGetValue(StorageBytesBudgetKey, out uint sb)
-                ? sb
-                : supDevices64 * defaultStoragePerDevice;
-
-            if (supStorage64 > uint.MaxValue)
-            {
-                ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
-                    $"USB device Firmware.AlsoSupport storageBytes ({supStorage64}) exceeds 32-bit pool limit.");
-            }
-            else if (supStorage64 > 0UL && (supStorage64 % effectiveCacheLine) != 0UL)
-            {
-                ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
-                    $"USB device Firmware.AlsoSupport storageBytes ({supStorage64}) must be a multiple of {effectiveCacheLine} bytes.");
-            }
-            minStorageBytes64 += supStorage64;
-
-            if (sup.Budgets is not null)
-            {
-                foreach (var key in sup.Budgets.Keys)
-                {
-                    if (key is not (DevicesBudgetKey or StorageBytesBudgetKey))
-                    {
-                        ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                            $"Unknown USB device AlsoSupport budget key '{key}'. Expected '{DevicesBudgetKey}' or '{StorageBytesBudgetKey}'.");
-                    }
-                }
-            }
-        }
-
-        uint minDevices = (uint)Math.Min(minDevices64, uint.MaxValue);
-        uint minStorageBytes = (uint)Math.Min(minStorageBytes64, uint.MaxValue);
-        uint finalDevices = minDevices;
-        uint finalStorageBytes = minStorageBytes;
-        bool hasExplicitStorage = false;
-
-        foreach (var cap in explicitCapacities)
-        {
-            if (!IsUsbDevFamily(cap.Family) || cap.Limits is null)
-                continue;
-
-            var src = cap.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-            foreach (var (key, value) in cap.Limits)
-            {
-                if (key == DevicesBudgetKey)
-                {
-                    if (value < minDevices)
-                    {
-                        ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                            $"USB device Firmware.Capacity devices ({value}) cannot be less than main board + AlsoSupport requirement ({minDevices}).");
-                    }
-                    else
-                    {
-                        finalDevices = Math.Max(finalDevices, value);
-                    }
-                }
-                else if (key == StorageBytesBudgetKey)
-                {
-                    hasExplicitStorage = true;
-                    if (value > 0u && (value % effectiveCacheLine) != 0u)
-                    {
-                        ctx.Error(src, "OSCFG_DMA_DOMAIN",
-                            $"USB device Firmware.Capacity storageBytes ({value}) must be a multiple of {effectiveCacheLine} bytes.");
-                    }
-                    else if (value < minStorageBytes)
-                    {
-                        ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                            $"USB device Firmware.Capacity storageBytes ({value}) cannot be less than main board + AlsoSupport requirement ({minStorageBytes}).");
-                    }
-                    else
-                    {
-                        finalStorageBytes = Math.Max(finalStorageBytes, value);
-                    }
-                }
-                else
-                {
-                    ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                        $"Unknown USB device capacity budget key '{key}'. Expected '{DevicesBudgetKey}' or '{StorageBytesBudgetKey}'.");
-                }
-            }
-        }
-
-        if (!hasExplicitStorage && finalDevices > minDevices)
-        {
-            ulong scaled64 = (ulong)finalStorageBytes +
-                (ulong)(finalDevices - minDevices) * defaultStoragePerDevice;
-            if (scaled64 > uint.MaxValue)
-            {
-                ctx.Error(defaultSrc, "OSCFG_DMA_DOMAIN",
-                    $"Total USB device storageBytes requirement ({scaled64}) exceeds 32-bit pool limit.");
-                finalStorageBytes = uint.MaxValue;
-            }
-            else
-            {
-                finalStorageBytes = (uint)scaled64;
-            }
-        }
-
-        if (finalDevices == 0u && finalStorageBytes > 0u)
-        {
-            ctx.Error(defaultSrc, "OSCFG_CONFIG_MISSING",
-                $"USB device Firmware.Capacity allocates storageBytes ({finalStorageBytes}) with 0 USB devices.");
-        }
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = finalDevices,
-            [StorageBytesBudgetKey] = finalStorageBytes
-        };
-    }
-
-    public bool CheckSubset(
-        IEnumerable<IDeviceNode> boardDevices,
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        ValidationContext ctx,
-        SourceRef boardSource) =>
-        CheckSubset(boardDevices, firmwareCapacity, ctx, boardSource, cacheLineBytes: 0u);
-
-    public bool CheckSubset(
-        IEnumerable<IDeviceNode> boardDevices,
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        ValidationContext ctx,
-        SourceRef boardSource,
-        uint cacheLineBytes)
-    {
-        ArgumentNullException.ThrowIfNull(boardDevices);
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(ctx);
-        ArgumentNullException.ThrowIfNull(boardSource);
-
-        var (usedDevices64, usedStorageBytes64) = AggregateUsage64(boardDevices, cacheLineBytes);
-        uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        uint maxStorageBytes = firmwareCapacity.GetValueOrDefault(StorageBytesBudgetKey, 0u);
-        bool ok = true;
-
-        if (usedDevices64 > maxDevices)
-        {
-            ctx.Error(boardSource, "OSCFG_CONFIG_MISSING",
-                $"Board uses {usedDevices64} usb_dev controller(s), exceeding firmware capacity ({maxDevices}).");
-            ok = false;
-        }
-
-        if (usedStorageBytes64 > maxStorageBytes)
-        {
-            ctx.Error(boardSource, "OSCFG_CONFIG_MISSING",
-                $"Board uses {usedStorageBytes64} usb_dev storage byte(s), exceeding firmware capacity ({maxStorageBytes}).");
-            ok = false;
-        }
-
-        return ok;
-    }
-
-    public IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices) =>
-        BuildStoragePools(firmwareCapacity, devices, cacheLineBytes: 0u);
-
-    public IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices,
-        uint cacheLineBytes)
-    {
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(devices);
-
-        var deviceList = devices as IReadOnlyList<IDeviceNode> ?? devices.ToArray();
-        uint effectiveCacheLine = FamilyDmaValidation.ResolveFamilyCacheLineBytes(cacheLineBytes, deviceList);
-
-        var pools = new List<FamilyStoragePool>();
-        uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (maxDevices == 0u)
-            return pools;
-
-        var devType = deviceList.FirstOrDefault(d => IsUsbDevFamily(d.Family))?.Family.DeviceType ?? Ref.DeviceType;
-        pools.Add(new FamilyStoragePool(
-            Symbol: "g_os_usb_dev_devs",
-            ElementType: devType,
-            Count: maxDevices,
-            IsDevicePool: true,
-            FamilyName: Ref.Name,
-            CFamilyEnumMacro: CFamilyEnumMacro));
-
-        uint maxStorageBytes = firmwareCapacity.GetValueOrDefault(StorageBytesBudgetKey, 0u);
-        if (maxStorageBytes > 0u)
-        {
-            pools.Add(new FamilyStoragePool(
-                Symbol: "g_os_usb_dev_storage_pool",
-                ElementType: U8Type,
-                Count: maxStorageBytes,
-                Align: effectiveCacheLine,
-                MemoryDomain: null,
-                IsDevicePool: false,
-                FamilyName: Ref.Name,
-                CFamilyEnumMacro: CFamilyEnumMacro));
-        }
-
-        StorageLayoutBuilder.AppendMergedNamedDomainPools(
-            pools,
-            deviceList,
-            IsUsbDevFamily,
-            baseSymbol: "g_os_usb_dev_storage",
-            elementType: U8Type,
-            minPoolAlign: effectiveCacheLine,
-            familyName: Ref.Name,
-            cFamilyEnumMacro: CFamilyEnumMacro);
-
-        return pools;
-    }
-
     public static bool IsUsbDevFamily(FamilyRef? f) =>
-        f is not null && string.Equals(f.Name, "usb_dev", StringComparison.OrdinalIgnoreCase);
-
-    private static ulong AlignUp(ulong value, ulong align) =>
-        ((value + align - 1UL) / align) * align;
+        IsFamilyName(f, "usb_dev");
 }
 
-public abstract record UsbDevNodeBase : DeviceNode, IUsbDeviceNode, IBindableDeviceNode, IDmaTransportNode
+public abstract record UsbDevNodeBase : DeviceNode, IUsbDeviceNode, IBindableDeviceNode, IDmaTransportNode, IValidatedStorageNode
 {
+    private IChip? boundChip;
     private StorageRequest? setupDmaStorage;
     private StorageRequest? ep0Storage;
+    private (DeviceNode Owner, StorageRequest Setup, StorageRequest Ep0)? lastValidatedStorage;
 
     protected UsbDevNodeBase(
         string name,
@@ -493,7 +208,7 @@ public abstract record UsbDevNodeBase : DeviceNode, IUsbDeviceNode, IBindableDev
     public CompiledUsbTopology? CompiledTopology { get; init; }
 
     public abstract byte MaxDeviceEndpoints { get; }
-    public abstract ushort TotalFifoWords { get; }
+    public virtual IUsbFifoPlanner? FifoPlanner => null;
 
     public virtual IUsbDeviceNode WithCompiledTopology(CompiledUsbTopology topology)
     {
@@ -501,14 +216,26 @@ public abstract record UsbDevNodeBase : DeviceNode, IUsbDeviceNode, IBindableDev
         return this with { CompiledTopology = topology };
     }
 
-    public virtual IDeviceNode Bind(NodeBindContext ctx) =>
-        ctx.IsRemapOnly ? this with { } : this with { CompiledTopology = null };
+    public bool IsStorageValidated(StorageRequest request) =>
+        lastValidatedStorage is { } s &&
+        ReferenceEquals(s.Owner, this) &&
+        (Equals(s.Setup, request) || Equals(s.Ep0, request));
+
+    public virtual IDeviceNode Bind(NodeBindContext ctx)
+    {
+        var clone = ctx.IsRemapOnly ? this with { } : this with { CompiledTopology = null };
+        if (ctx.Chip is not null)
+            clone.boundChip = ctx.Chip;
+        if (!ctx.IsRemapOnly)
+            clone.lastValidatedStorage = null;
+        return clone;
+    }
 
     public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
     public bool UsesDmaTransport => Transport == TransportMode.Dma;
 
-    protected virtual IChip? Chip => null;
+    protected virtual IChip? Chip => boundChip;
     protected virtual IReadOnlyList<MemoryWindow> MemoryWindows => Chip?.MemoryWindows ?? [];
     public virtual string? BufferMemoryDomain { get; init; }
     protected virtual uint? TxDmaMasterId => null;
@@ -553,7 +280,8 @@ public abstract record UsbDevNodeBase : DeviceNode, IUsbDeviceNode, IBindableDev
                 RxMode: Transport,
                 RxMasterId: (byte)(useRxDma ? RxDmaMasterId!.Value : 0u),
                 RxAlignBytes: RxDmaAlignBytes,
-                RxMaxStepBytes: useRxDma ? RxDmaMaxStepBytes : 0u);
+                RxMaxStepBytes: useRxDma ? RxDmaMaxStepBytes : 0u,
+                AllowBounce: false);
         }
     }
 
@@ -602,12 +330,13 @@ public abstract record UsbDevNodeBase : DeviceNode, IUsbDeviceNode, IBindableDev
         }
 
         uint cacheLine = CacheLineBytes;
+        uint alignUnit = Math.Max(UsbDevFamily.MinEp0BufBytes, cacheLine);
         if (Ep0BufBytes < UsbDevFamily.MinEp0BufBytes ||
             Ep0BufBytes > UsbDevFamily.MaxEp0BufBytes ||
-            (Ep0BufBytes % cacheLine) != 0u)
+            (Ep0BufBytes % alignUnit) != 0u)
         {
             ctx.Error(Source, "OSCFG_VALUE_RANGE",
-                $"USB device '{Name}' Ep0BufBytes ({Ep0BufBytes}) must be a multiple of {cacheLine} within [{UsbDevFamily.MinEp0BufBytes}, {UsbDevFamily.MaxEp0BufBytes}].");
+                $"USB device '{Name}' Ep0BufBytes ({Ep0BufBytes}) must be a multiple of {alignUnit} within [{UsbDevFamily.MinEp0BufBytes}, {UsbDevFamily.MaxEp0BufBytes}].");
         }
 
         if (MaxDeviceEndpoints < 2 || MaxDeviceEndpoints > 16)
@@ -634,11 +363,20 @@ public abstract record UsbDevNodeBase : DeviceNode, IUsbDeviceNode, IBindableDev
 
                 ulong masterMask = (TxDmaMasterId.Value < 64u ? (1UL << (int)TxDmaMasterId.Value) : 0UL) |
                                    (RxDmaMasterId.Value < 64u ? (1UL << (int)RxDmaMasterId.Value) : 0UL);
+                lastValidatedStorage = (this, SetupDmaStorage, Ep0Storage);
                 FamilyDmaValidation.ValidateBufferPoolReachability(
                     ctx, Source, $"USB device '{Name}'", "EP0/Setup DMA buffer",
                     Chip, MemoryWindows, BufferMemoryDomain, masterMask,
                     $"USB DMA master(s) ({TxDmaMasterId.Value}/{RxDmaMasterId.Value})",
                     (ulong)Ep0BufBytes + EffectiveSetupDmaBufBytes);
+            }
+        }
+        else if (Transport == TransportMode.Irq)
+        {
+            if (TxDmaMasterId is not null || RxDmaMasterId is not null)
+            {
+                ctx.Error(Source, "OSCFG_CONFIG_MISSING",
+                    $"USB device '{Name}' uses TransportMode.Irq and must not bind DMA master IDs.");
             }
         }
 

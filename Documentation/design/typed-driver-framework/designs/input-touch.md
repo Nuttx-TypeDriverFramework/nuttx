@@ -800,9 +800,9 @@ _Static_assert((offsetof(struct os_input_dev, sync_storage) %
 
 ### 3.5 自动发现与零平台侵入清单
 
-- `nuttx/drivers/typed/input/family.cmake`（3 行，由 `nuttx/drivers/typed/CMakeLists.txt:19` `GLOB */family.cmake` 自动收录）：
+- `nuttx/drivers/typed/input/family.cmake`（3 行，由 `nuttx/drivers/typed/CMakeLists.txt` `GLOB */family.cmake` 自动收录，仅检查 `CONFIG_OS_INPUT`，Host 测试在 `tests/CMakeLists.txt` 测试作用域内直接启用 `CONFIG_OS_*`）：
   ```cmake
-  if(CONFIG_OS_INPUT OR TYPED_HOST_ALL_FAMILIES)
+  if(CONFIG_OS_INPUT)
     list(APPEND TYPED_FAMILY_SRCS "${CMAKE_CURRENT_LIST_DIR}/input.c")
   endif()
   ```

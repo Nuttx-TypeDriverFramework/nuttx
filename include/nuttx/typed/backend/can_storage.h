@@ -37,7 +37,6 @@ struct os_can_dev
   os_can_mode             current_mode;
   bool                    bus_off;
   bool                    reader_busy;
-  bool                    initialized;
   _Alignas(uint64_t) uint64_t sync_storage[32];
 };
 

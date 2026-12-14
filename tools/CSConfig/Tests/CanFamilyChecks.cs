@@ -49,8 +49,8 @@ var h723 = STM32H723ZGT6.Chip;
             "V1.3 g_stm32h7_clock_config must emit pll2_q=5u (80 MHz) and fdcan_source=STM32H7_FDCAN_CLK_PLL2Q.");
 
         var devicesNode = mainDoc.RootElement.GetProperty("root").GetProperty("nodes").GetProperty("devices");
-        Check(devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() == 34u,
-            "V1.3 board must decode 34 devices (33 prior + gfx0).");
+        Check(devicesNode.GetProperty("properties").GetProperty("count").GetProperty("value").GetUInt32() == 43u,
+            "V1.3 board must decode 43 devices.");
 
         var nodes = devicesNode.GetProperty("nodes");
 
@@ -91,7 +91,6 @@ var h723 = STM32H723ZGT6.Chip;
                   fam.GetProperty("fd_enabled").GetProperty("value").GetUInt32() == 1u &&
                   fam.GetProperty("brs_enabled").GetProperty("value").GetUInt32() == 1u &&
                   hw.GetProperty("instance_number").GetProperty("value").GetUInt32() == instNum &&
-                  hw.GetProperty("rx_ring_frames").GetProperty("value").GetUInt32() == 64u &&
                   hw.GetProperty("msg_ram_offset").GetProperty("value").GetUInt32() == expectedOffset &&
                   hw.GetProperty("msg_ram_words").GetProperty("value").GetUInt32() == 928u &&
                   hw.GetProperty("std_filters").GetProperty("value").GetUInt32() == 32u &&

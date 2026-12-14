@@ -2,12 +2,15 @@
 #:project ../Hosts/NuttX/CSConfig.NuttX.csproj
 #:property PublishAot=false
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using CSConfig.Hardware;
+using CSConfig.NuttX;
 using CSConfig.NuttX.Families;
 
 TestUartFamilyRefAndPackageContract();
 TestUartNodeBaseFamilyConfigAndDmaCaps();
 TestDynamicCacheLinePortability64BAndUncached();
+TestC3Platform64ByteExternalMemoryWindowEndToEnd();
 TestLineAndDelimitedValidationMatrix();
 TestDmaDirectionMasterReachabilityAndDriverCaps();
 TestCapacityAggregationAndDerivedBoardSubset();
@@ -243,6 +246,47 @@ static void TestDynamicCacheLinePortability64BAndUncached()
     AssertValid(delim4);
     AssertValid(new StubUartNode("u4_ok520", UartFamily.Line(115200), UartRx.Raw(ringBytes: 520), windows: windowsUncached));
     AssertError(new StubUartNode("u4_bad522", UartFamily.Line(115200), UartRx.Raw(ringBytes: 522), windows: windowsUncached), "OSCFG_DMA_DOMAIN:");
+}
+
+static void TestC3Platform64ByteExternalMemoryWindowEndToEnd()
+{
+    // C3: Chip internal SRAM has 32B cache line while board ExternalMemoryWindows adds a 64B cache-line region.
+    // A UartNodeBase that does NOT override Chip or MemoryWindows must resolve 64B consistently across
+    // HardwareProfile.From (config.h OS_DCACHE_LINE_BYTES & capacity), NuttXDtbEmitter (board.dtb),
+    // TypedFirmwareEmitter (g_os_uart_rx_pool), FirmwareFingerprintEmitter, and derived board subset checks.
+    var mainBoard = new C3Board64BExtWindow();
+    var derivedOk = new C3DerivedBoard64B(UartRx.Delimited(600, UartRxDelimiter.Lf));
+    var profile = HardwareProfile.From(
+        mainBoard,
+        derivedBoards: [(derivedOk, "devicetree/derived_64b_ok.cs")],
+        mainSourceFile: "devicetree/board_64b.cs");
+
+    Assert(profile.ConfigSymbols.TryGetValue("OS_DCACHE_LINE_BYTES", out var dcSym) && dcSym.Value == "64",
+        $"C3: Expected CONFIG_OS_DCACHE_LINE_BYTES=64, got '{dcSym?.Value ?? "<missing>"}'.");
+
+    var uartCap = profile.GetFamilyCapacity(UartFamily.Ref);
+    Assert(uartCap[UartFamily.RxBytesBudgetKey] == 640u,
+        $"C3: Expected delimited 600B UART RX budget rounded to 64B -> 640u, got {uartCap[UartFamily.RxBytesBudgetKey]}.");
+
+    byte[] fp = FirmwareFingerprintEmitter.ComputeBytes(profile);
+    byte[] dtb = NuttXDtbEmitter.EmitDtb(profile.MainPlatform, fp);
+    using var decodedDoc = JsonDocument.Parse(FdtDecoder.DecodeToJson(dtb));
+    var uartDtbNode = decodedDoc.RootElement.GetProperty("root").GetProperty("nodes")
+        .GetProperty("devices").GetProperty("nodes").GetProperty("uart0");
+    uint dtbRxRingBytes = uartDtbNode.GetProperty("nodes").GetProperty("family-config")
+        .GetProperty("properties").GetProperty("rx_ring_bytes").GetProperty("value").GetUInt32();
+    Assert(dtbRxRingBytes == 640u,
+        $"C3: Expected board.dtb /devices/uart0 family-config rx_ring_bytes=640 (matching 64B external window), got {dtbRxRingBytes}.");
+
+    string fw = TypedFirmwareEmitter.Emit(profile, (uint)dtb.Length);
+    Assert(fw.Contains("_Alignas(64u) static uint8_t g_os_uart_rx_pool[640u];", StringComparison.Ordinal),
+        "C3: Expected typed_firmware.c to emit 64-byte aligned g_os_uart_rx_pool[640u].");
+
+    // Derived board requesting 608B (32B-aligned, NOT 64B-aligned) must be rejected under 64B platform scope!
+    var derivedBad = new C3DerivedBoard64B(UartRx.Raw(ringBytes: 608));
+    AssertThrows<InvalidDataException>(
+        () => HardwareProfile.From(mainBoard, derivedBoards: [(derivedBad, "devicetree/derived_64b_bad.cs")], mainSourceFile: "devicetree/board_64b.cs"),
+        "C3: Derived board with 608B ring (not 64B aligned) must be rejected when board has 64B external memory window.");
 }
 
 static void TestLineAndDelimitedValidationMatrix()
@@ -498,7 +542,7 @@ static void TestCapacityAggregationAndDerivedBoardSubset()
     Assert(unknownKeyCtx.Errors.Any(e => e.Category == "OSCFG_CONFIG_MISSING"),
         "Unknown capacity key must be rejected with OSCFG_CONFIG_MISSING.");
 
-    // BuildStoragePools emits g_os_uart_devs + _Alignas(64) g_os_uart_rx_pool in normal Cacheable SRAM (zero .bss.dma_nc_*)
+    // BuildStoragePools emits g_os_uart_devs + cache-line-aligned g_os_uart_rx_pool in normal Cacheable SRAM (zero .bss.dma_nc_*)
     var pools = pkg.BuildStoragePools(merged, mainDevices);
     Assert(pools.Count == 2 &&
            pools[0].Symbol == "g_os_uart_devs" &&
@@ -507,9 +551,20 @@ static void TestCapacityAggregationAndDerivedBoardSubset()
            pools[0].MemoryDomain is null &&
            pools[1].Symbol == "g_os_uart_rx_pool" &&
            pools[1].Count == 1536 &&
-           pools[1].Align == 64 &&
+           pools[1].Align == 32 &&
            pools[1].MemoryDomain is null,
-        "BuildStoragePools must emit g_os_uart_devs and _Alignas(64) g_os_uart_rx_pool in normal Cacheable SRAM.");
+        $"BuildStoragePools must emit g_os_uart_devs and 32B cache-line-aligned g_os_uart_rx_pool (got align={pools[1].Align}).");
+
+    // Explicit 64B and 128B cache lines and uncached 4B floor propagate directly without hardcoded 64B floor
+    var pools64 = pkg.BuildStoragePools(merged, mainDevices, cacheLineBytes: 64u);
+    Assert(pools64.Count == 2 && pools64[1].Align == 64u,
+        $"Expected 64B pool alignment for cacheLineBytes=64, got {pools64[1].Align}.");
+    var pools128 = pkg.BuildStoragePools(merged, mainDevices, cacheLineBytes: 128u);
+    Assert(pools128.Count == 2 && pools128[1].Align == 128u,
+        $"Expected 128B pool alignment for cacheLineBytes=128, got {pools128[1].Align}.");
+    var pools4 = pkg.BuildStoragePools(merged, mainDevices, cacheLineBytes: 4u);
+    Assert(pools4.Count == 2 && pools4[1].Align == ChipCacheGeometry.MinDmaAlignBytes,
+        $"Expected {ChipCacheGeometry.MinDmaAlignBytes}B pool alignment for uncached cacheLineBytes=4, got {pools4[1].Align}.");
 
     // TX-only / Poll RX firmware (rxBytes=0) omits g_os_uart_rx_pool cleanly
     var txOnlyCap = new Dictionary<string, uint> { ["devices"] = 1, ["rxBytes"] = 0 };
@@ -602,4 +657,90 @@ sealed record StubUartNode : UartNodeBase
     protected override uint TxDmaMaxStepBytes => txMaxStepBytes;
     protected override uint RxDmaMaxStepBytes => rxMaxStepBytes;
     public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
+}
+
+sealed class C3Chip32BInternal : IChip
+{
+    public string Name => "c3_stub_32b";
+    public string Architecture => "arm";
+    public IReadOnlyDictionary<string, string> Identity { get; } = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["arch_family"] = "armv7-m",
+        ["chip_id"] = "c3_stub",
+        ["part"] = "c3_stub_32b",
+        ["core"] = "cortex-m7",
+        ["isa"] = "thumb",
+        ["flash_bytes"] = "1048576"
+    };
+    public IReadOnlyList<MemoryWindow> MemoryWindows { get; } =
+    [
+        new MemoryWindow("FLASH", 0x08000000UL, 0x08000000UL, 1024UL * 1024, 0b0001UL, MemoryAccess.ReadExecute, CachePolicy.WriteThrough, 32u),
+        new MemoryWindow("SRAM",  0x24000000UL, 0x24000000UL,  512UL * 1024, 0b0011UL, MemoryAccess.ReadWrite,   CachePolicy.WriteBack,    32u)
+    ];
+    public IReadOnlyList<IProviderNode> Providers => [];
+}
+
+sealed class C3ClockPlan : IClockPlan
+{
+    public ulong SystemClockHz => 400_000_000UL;
+    public CValue Config => new CStruct(new CType("c3_clock_cfg", "<c3_clock.h>"), [new CField("sysclk_hz", new CInt(400_000_000UL, CIntKind.U32))]);
+    public void Validate(ValidationContext ctx, IChip chip) { }
+}
+
+sealed record C3ScopeUartNode : UartNodeBase
+{
+    private static readonly DriverRef C3UartDriver = new(
+        "c3_uart_driver", "stub,c3-uart", "<c3_uart.h>", "C3_UART", UartFamily.Ref);
+
+    public C3ScopeUartNode(string name, UartRxMode rxMode) : base(name)
+    {
+        Line = UartFamily.Line(115200);
+        RxMode = rxMode;
+    }
+
+    // Deliberately does NOT override Chip or MemoryWindows: relies on Bind(ctx.Chip) + FamilyDmaValidation platform scope!
+    public override TransportMode TxTransport => TransportMode.Dma;
+    public override TransportMode RxTransport => TransportMode.Dma;
+    public override DriverRef Driver => C3UartDriver;
+    public override IEnumerable<ResourceUse> Resources => [];
+    public override CValue HwConfig => new CStruct(C3UartDriver.ConfigType, [new CField("base", new CInt(0x40011000UL, CIntKind.U32))]);
+    protected override uint? TxDmaMasterId => 0u;
+    protected override uint? RxDmaMasterId => 1u;
+    protected override ushort TxDmaAlignBytes => 1;
+    protected override ushort RxDmaAlignBytes => 1;
+    protected override uint TxDmaMaxStepBytes => 65535u;
+    protected override uint RxDmaMaxStepBytes => 65535u;
+}
+
+sealed class C3Board64BExtWindow : BoardDefinition
+{
+    private static readonly IChip Chip32B = new C3Chip32BInternal();
+    private static readonly IClockPlan ClockObj = new C3ClockPlan();
+
+    public override string Name => "c3-board-64b-ext";
+    public override IChip Chip => Chip32B;
+    public override IClockPlan Clock => ClockObj;
+    public override IReadOnlyList<MemoryWindow> ExternalMemoryWindows { get; } =
+    [
+        new MemoryWindow("EXT_SDRAM_64B", 0xC0000000UL, 0xC0000000UL, 16UL * 1024 * 1024, 0b0011UL, MemoryAccess.ReadWrite, CachePolicy.WriteBack, 64u)
+    ];
+    public override IEnumerable<IDeviceNode> Devices =>
+    [
+        new C3ScopeUartNode("uart0", UartRx.Delimited(600, UartRxDelimiter.Lf))
+    ];
+    public override Aliases Aliases => [Alias.Required("debug", "uart0")];
+    public override Chosen Chosen => new() { Console = "uart0" };
+    public override FirmwareDecl Firmware => new()
+    {
+        Dtb = DtbPartition.Flash(0x080E0000UL, 16u * 1024u)
+    };
+}
+
+sealed class C3DerivedBoard64B(UartRxMode rxMode) : DerivedBoard<C3Board64BExtWindow>
+{
+    public override string Name => "c3-derived-64b";
+    public override IEnumerable<IDeviceNode> Devices =>
+    [
+        new C3ScopeUartNode("uart0", rxMode)
+    ];
 }

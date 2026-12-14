@@ -1,3 +1,4 @@
 config OS_RTC
 	bool
 	default n
+	depends on !RTC

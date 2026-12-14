@@ -33,8 +33,6 @@ struct os_block_port
   bool session_read_only;
   bool session_supports_trim;
   bool io_in_backend;
-  bool vfs_registered;
-  bool initialized;
   _Alignas(uint64_t) uint64_t sync_storage[32];
 };
 

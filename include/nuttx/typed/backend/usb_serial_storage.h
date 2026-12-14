@@ -71,10 +71,8 @@ struct os_usb_serial_port
 
   os_usb_serial_listener        *listener;
   uint32_t                       listener_mask;
-  os_usb_serial_listener         console_usb_listener;
 
-  /* Preserved across reset: atomic flag + sync locks */
-  bool                           initialized;
+  /* Preserved across reset: opaque kernel synchronization storage */
   _Alignas(uint64_t) uint64_t    sync_storage[32];
 };
 

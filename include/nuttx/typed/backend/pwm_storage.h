@@ -19,7 +19,6 @@ struct os_pwm_dev
   os_pwm_backend         *hw;
   os_pwm_family_config_t  config;
   bool                    running;
-  bool                    initialized;
   _Alignas(uint64_t) uint64_t sync_storage[16];
 };
 

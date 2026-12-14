@@ -203,7 +203,8 @@ int main(void)
   g_uart_dev.family_config = (uint8_t *)&g_uart_fcfg;
   g_uart_dev.runtime = (uint8_t *)&g_uart_storage;
   g_uart_hw.base.ops = &g_iso_uart_ops;
-  g_uart_hw.port = os_uart_backend_register(&g_uart_dev, &g_uart_hw.base);
+  TEST_CHECK(os_uart_register_device(&g_uart_dev, &g_uart_hw.base).code == OS_OK);
+  g_uart_hw.port = g_uart_hw.base.owner;
   TEST_CHECK(g_uart_hw.port != NULL);
 
   memset(&g_timer_storage, 0, sizeof(g_timer_storage));

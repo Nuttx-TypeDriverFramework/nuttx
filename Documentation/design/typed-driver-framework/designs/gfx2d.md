@@ -1,6 +1,6 @@
 # 强类型 2D 图形加速外设族（`OS_FAMILY_GFX2D`）与 STM32H7 DMA2D 设计规范
 
-> **文档状态**：**DESIGN DRAFT v2（已闭环 Gate A Round 1 全部 27 项审计意见，待双重独立复审签收）**  
+> **文档状态**：**IMPLEMENTED**（已按 Gate A v2 规范落地实现于 `nuttx/drivers/typed/gfx2d/` 与 `modules/ST/soc/stm32/h7/native/chip/typed/stm32h7_dma2d.c`，并通过 Host Clang ASan、CSConfig 及实板验收）  
 > **对齐基线**：[PRODUCT-ARCHITECTURE.md](../PRODUCT-ARCHITECTURE.md)、[v2-requirements.md](../v2-requirements.md)（DEC-1..17 & ADR-005 全可缓存内存 + 内核全托管 DMA）、[designs/display-ltdc.md](display-ltdc.md)（`OS_FAMILY_DISPLAY = 17u` 与自动写域所有权）、[designs/memory-manager.md](memory-manager.md)（双表正交 + 多域独立堆）、[designs/sdram-runtime-partitioning.md](sdram-runtime-partitioning.md)（路径 B 运行期 SDRAM 切分）  
 > **核心标识**：**`OS_FAMILY_GFX2D = 18u`**、错误域 **`OS_DOMAIN_GFX2D = 20u`**、STM32H7 总线主控 **`STM32H7_DMA2D_MASTER_ID = 11u`**（`AXI INI5`）、启动层级 **`OS_INIT_LEVEL_BUS = 30u`**、逆序卸载秩 **`TeardownOrder = 45`**（追加于 `usb_net = 44` 之后，逆序卸载时早于 `usb_*`、`DisplayFamily = 40` 与 DMA/GPIO 停止）  
 > **核心原则**：**零耦合共享表面契约（`<nuttx/typed/surface.h>`，`<= 32 B` on 32-bit / `<= 40 B` on 64-bit，100% ISA 无关）、双行带自动写域缓存状态机（零手工 `NO_CACHE_SYNC` 陷阱）、代数命令联合（零 `void*` / 零互斥双空指针）、共享多会话 + ISR 链式同步批处理、100% ST 官方 `HAL_DMA2D_*` + 官方 `LL_DMA2D_Get*`（零裸寄存器写入）**，统一覆盖 **STM32H743 / H723 `DMA2D`（Chrom-ART v2）**、**NXP i.MX RT `PXP`**、**ESP32-P4 `PPA`**、**Renesas `DRW`** 与 **无头软件 Mock**。
@@ -32,7 +32,7 @@ flowchart TB
     CApp["C 应用 / LVGL v9 lv_draw_dma2d / typed_gfx2d_test\n(OS_ALIAS_GFX2D -> os_gfx2d_open)"]
   end
 
-  subgraph Shared["零依赖共享像素表面契约 (<nuttx/typed/surface.h>, core/surface.c)"]
+  subgraph Shared["零依赖共享像素表面契约 (<nuttx/typed/surface.h>, platform/surface.c)"]
     SURF["os_pixel_format · os_rect · os_surface (<=32 B 32-bit / <=40 B 64-bit)\n双行带自动写域状态机: cpu_dirty [y0,y1) ∩ hw_dirty [y0,y1) = ∅\nos_surface_map_cpu / map_cpu_rect / map_cpu_ro / unmap_cpu / wrap_ro / free"]
   end
 
@@ -70,9 +70,9 @@ flowchart TB
 
 | 铁律 | 本设计中的强制落位措施 |
 | --- | --- |
-| **纯声明式真相** | `board.cs` 仅需 **1 行** `Stm32H7Dma2d.Create("gfx0", H743, H743.DMA2D)`；0 GPIO 引脚、无需传 `ClockPlan`（固定直连 `HCLK3`，无核时钟 MUX）；`AHB3` RCC 时钟（`hal_periph_clk = 0UL`）、`DMA2D_IRQn = 90`（`stm32h7_irq`）与 `STM32H7_DMA2D_MASTER_ID = 11u` 由芯片路由表自动推导。 |
+| **纯声明式真相** | `board.cs` 仅需 **1 行** `new Dma2d("gfx0", H743.DMA2D)`；0 GPIO 引脚、无需传 `ClockPlan`（固定直连 `HCLK3`，无核时钟 MUX）；`AHB3` RCC 时钟（`hal_periph_clk = 0UL`）、`DMA2D_IRQn = 90`（`stm32h7_irq`）与 `STM32H7_DMA2D_MASTER_ID = 11u` 由芯片路由表自动推导。 |
 | **零防呆标志（Zero Footgun Flags）** | 彻底拒绝 `NO_CACHE_CLEAN` / `SKIP_INVALIDATE` 等手工标志；`os_surface` 内建双行带 `[cpu_dirty_y0, y1)` + `[hw_dirty_y0, y1)` + `_cpu_band_croppable` 自动维护一致性。拒绝 `bg == NULL` 隐式双含义，拒绝 `alpha = 0` 零初始化隐形陷阱（`alpha_mode = OS_GFX2D_ALPHA_PASSTHROUGH = 0`）。 |
-| **绝对正交分层、零实现泄露** | `gfx2d.c` 与 `display.c` **零相互 `#include`、零 `#ifdef CONFIG_OS_DISPLAY` / `CONFIG_OS_GFX2D`**；`os_surface` 零 `_dma_addr` 残留且标志采用族无关 `OS_SURFACE_DEVICE_MANAGED`；公开头零 `void*`、零 ST 专有概念（无 `FGPFCCR` / `LOM` / `OCOLR` / `RedBlueSwap` / `DeadTime`）；`boot.c` 与 `NuttXFamilyRegistry.cs` **0 行改动**；后端虚表严格拆离 ISR 安全非阻塞 `start()`（返回 `OS_PENDING` / `OS_OK`）与线程态阻塞 `abort_hw()`。 |
+| **绝对正交分层、零实现泄露** | `gfx2d.c` 与 `display_{core,commit,fb}.c` **零相互 `#include`、零 `#ifdef CONFIG_OS_DISPLAY` / `CONFIG_OS_GFX2D`**；`os_surface` 零 `_dma_addr` 残留且标志采用族无关 `OS_SURFACE_DEVICE_MANAGED`；公开头零 `void*`、零 ST 专有概念（无 `FGPFCCR` / `LOM` / `OCOLR` / `RedBlueSwap` / `DeadTime`）；`boot.c` 与 `NuttXFamilyRegistry.cs` **0 行改动**；后端虚表严格拆离 ISR 安全非阻塞 `start()`（返回 `OS_PENDING` / `OS_OK`）与线程态阻塞 `abort_hw()`。 |
 | **Delete-First & 零拷贝粘贴** | 直接删除 `display.h` 中重复的 `os_display_fb` / `os_display_pixel_format` / `os_display_rect` / `os_display_fb_map_cpu`（零兼容性 typedef 包装层）；H743 与 H723 100% 共享同一份 `stm32h7_dma2d.c`；6 个 `static inline` 便捷函数与 6 个 `os_gfx2d_op` 严格 1:1 对称，底层只有 **1 套** `os_gfx2d_submit_batch()` 执行引擎。 |
 | **优先官方 HAL，零裸寄存器** | `stm32h7_dma2d.c` **100% 使用 ST 官方 `HAL_DMA2D_*` API、官方 `__HAL_DMA2D_*` 宏、`<stm32h7xx_ll_dma2d.h>` 只读 `LL_DMA2D_Get*` 探针与既有加锁 `stm32h7_ll_bus_clock_control()`**，零手写 `WRITE_REG` / `MODIFY_REG` / 裸位域操作；`AXI INI5` 保持硬件复位默认 QoS `0`（低于 LTDC `INI6 = 15`），无需直写 `GPV`。 |
 | **架构优雅优先于极致省字节** | `os_surface` 删除 `_dma_addr` 后自然收敛为 **32 B**（32 位目标）/ **40 B**（64 位目标）；`os_gfx2d_hw_op` 传递完整 `uint32_t *_stride_bytes`（32 位 `40 B` / 64 位 `56 B`）保持跨 ISA 与跨 SoC 通用性；`chunk_ops[CONFIG_OS_GFX2D_BATCH_CHUNK]`（默认 `16 × 40 = 640 B` @ 32-bit）驻留 `os_gfx2d_dev` 池，零栈污染。 |
@@ -109,20 +109,20 @@ flowchart TB
 | --- | --- | --- | --- | --- |
 | **方案 1：双份类型 + `#ifdef` 互调** | `gfx2d.h` 另造 `os_gfx2d_pixel_format` 与 `os_gfx2d_buf`，`gfx2d.c` 内 `#ifdef CONFIG_OS_DISPLAY` 调 `os_display_fb_begin_hw_write()` | 不改 `display.h` | ① `gfx2d` 反向耦合 `display`；② 像素格式枚举与 `bpp` 表重复维护；③ 应用需手工互转或调两套 `map_cpu`；④ 未来 `camera` / `jpeg` 接入时退化为 $O(N^2)$ `#ifdef` 蜘蛛网。 | **否决** |
 | **方案 3：非拥有视图 + 外部投影** | `os_gfx2d_surface` 作为轻量非拥有视图，提供 `os_gfx2d_from_display_fb()` 投影 | 表面上不改 `display.h` | **写域所有权分裂！** 投影副本无法自动把 `HW_DIRTY` 回写至原 `os_display_fb`（否则必须藏回指 `uint8_t *_domain_ptr` 破坏平坦值类型语义、引入悬垂指针风险并让 C# NativeAOT 无法安全 blittable 传递）。 | **否决** |
-| **方案 2：共享 `<nuttx/typed/surface.h>`（Delete-First）** | 提炼极简零依赖共享值对象 `os_surface`（**32 B**）、`os_pixel_format`、`os_rect` 及双行带自动写域状态机（`core/surface.c`）；`display.h` 直接采用并删除重复定义 | ① **`display.c` ↔ `gfx2d.c` 绝对零耦合**；② 无头板（`CONFIG_OS_DISPLAY=n`）原生可用；③ 同一 `os_surface` 无缝贯穿 `display` / `gfx2d` / 未来 `camera` / `jpeg`，**0 强转、0 适配、0 手工同步**；④ C# NativeAOT 单一平坦值类型；⑤ 复用统一 `alloc/wrap` 校验代码。 | 需一次性升级既有 `display` 及构建/测试配套文件（零兼容性 typedef 残留）。 | **采纳** |
+| **方案 2：共享 `<nuttx/typed/surface.h>`（Delete-First）** | 提炼极简零依赖共享值对象 `os_surface`（**32 B**）、`os_pixel_format`、`os_rect` 及双行带自动写域状态机（`platform/surface.c`）；`display.h` 直接采用并删除重复定义 | ① **`display_{core,commit,fb}.c` ↔ `gfx2d.c` 绝对零耦合**；② 无头板（`CONFIG_OS_DISPLAY=n`）原生可用；③ 同一 `os_surface` 无缝贯穿 `display` / `gfx2d` / 未来 `camera` / `jpeg`，**0 强转、0 适配、0 手工同步**；④ C# NativeAOT 单一平坦值类型；⑤ 复用统一 `alloc/wrap` 校验代码。 | 需一次性升级既有 `display` 及构建/测试配套文件（零兼容性 typedef 残留）。 | **采纳** |
 
 **实查精确 Delete-First 影响面（完整清单，零遗漏）**：
 1. `nuttx/include/nuttx/typed/display.h`（采用 `os_surface` / `os_pixel_format` / `os_rect` / `os_surface_spec`，删除旧重复类型与 `os_display_fb_map_cpu`/`unmap_cpu`）
-2. `nuttx/include/nuttx/typed/backend/display.h`（`start_scanout` / `submit_scanout` 新增 `uintptr_t dma_addr` 参数，删除 `os_display_fb_begin_hw_write`/`end_hw_write`）
-3. `nuttx/include/nuttx/typed/backend/display_storage.h`（3 槽扫描邮箱改为内部 `os_display_scanout_slot { os_surface surf; uintptr_t dma_addr; }`）
-4. `nuttx/drivers/typed/display/display.c`（复用 `os_surface_*_for_master` / `os_surface_clean_cpu_band` / `os_surface_sync_for_cpu_read`，`present()` 现场 `os_dma_resolve_range` 并校验 `OS_SURFACE_DEVICE_MANAGED | OS_SURFACE_EXTERNAL`）
-5. `modules/ST/soc/stm32/h7/native/chip/typed/stm32h7_ltdc.c`（仅 **4 行** `fb->_dma_addr` 改读参数 `dma_addr`：`:288, :293, :359, :768`）
+2. `nuttx/include/nuttx/typed/backend/display.h`（`start_scanout` / `submit_layers` 经 `os_display_layer_hw` 携带解析后的 `uintptr_t dma_addr`，删除 `os_display_fb_begin_hw_write`/`end_hw_write`）
+3. `nuttx/include/nuttx/typed/backend/display_storage.h`（多层 3 槽扫描邮箱使用内部 `os_display_layer_slot { os_surface surf; uintptr_t dma_addr; ... }`）
+4. `nuttx/drivers/typed/display/display_{core,commit,fb}.c`（及 `display_internal.h`，复用 `os_surface_*_for_master` / `os_surface_clean_cpu_band` / `os_surface_sync_for_cpu_read`，`present()` / `commit()` 现场 `os_dma_resolve_range` 并校验 `OS_SURFACE_DEVICE_MANAGED | OS_SURFACE_EXTERNAL`）
+5. `modules/ST/soc/stm32/h7/native/chip/typed/stm32h7_ltdc.c`（从 `os_display_layer_hw.dma_addr` 读取解析后的总线地址，零 `fb->_dma_addr` 残留）
 6. `nuttx/drivers/typed/tests/test_display_family.c`（迁移类型名；更新 `:580-584` 惰性 `CPU_DIRTY` 断言；更新 `:595` Flash RO 开机图改用 `os_surface_wrap_ro()`）
 7. `apps/testing/typed_display_test/typed_display_test_main.c`（迁移 `os_surface` / `os_pixel_format` / `os_surface_map_cpu`）
-8. `nuttx/drivers/typed/tests/CMakeLists.txt`（`:65-72` 将 `core/surface.c` 加入 `TYPED_FAMILY_SRCS`）
+8. `nuttx/drivers/typed/tests/CMakeLists.txt`（按 `TYPED_NEED_SURFACE` 将 `platform/surface.c` 加入 `TYPED_FAMILY_SRCS`）
 9. `nuttx/drivers/typed/Kconfig` + 新增 `nuttx/drivers/typed/gfx2d/Kconfig`（保持上游 `Kconfig` 与 `convert.py --sync-upstream` 同步）
 10. Host C#：`nuttx/tools/CSConfig/Hosts/NuttX/Families/DisplayFamily.cs`（`MapPixelFormat` 宏名改为 `OS_PIXEL_FMT_*`，**底层枚举数值 `1..4` 不变**）、`nuttx/tools/CSConfig/Tests/DisplayFamilyChecks.cs`、`nuttx/tools/CSConfig/Tests/BlockFamilyChecks.cs`（`:65-91` 期望包序追加于 `"usb_net"` (`44`) 之后加入 `"gfx2d"`，映射表加入 `("gfx2d", "OS_FAMILY_GFX2D")`）
-11. *(可选诊断同步)* `apps/testing/typed_uart_test/typed_uart_test_main.c`（`:91` `family_label()` 补 `case OS_FAMILY_GFX2D: return "GFX2D";`）
+11. *(诊断检视)* NSH 统一检视命令 `lsdev`（`apps/system/lsdev/lsdev_main.c`，见 [designs/lsdev.md](lsdev.md)）经 `os_platform_find_family()` 动态解析 `OS_FAMILY_GFX2D` 族名，零硬编码 `switch` 表
 
 > **零兼容性包袱铁律**：不保留 `typedef os_surface os_display_fb;` 或旧 `OS_DISPLAY_FMT_*` 兼容宏别名，WP1 一步到位收敛为全仓唯一真相源。
 
@@ -180,7 +180,7 @@ typedef struct os_surface
 ```
 
 **五项关键优雅设计**：
-1. **显示 3 槽邮箱独占解析后 `dma_addr`**：`os_display_present()` 在线程态调用 `os_dma_resolve_range(d->hw->dma_master_id, os_surface_cpu_addr_uptr(fb), frame_bytes, OS_MEMORY_ACCESS_READ, &dma_addr)` 并校验 `(dma_addr % eff_align) == 0`，将 `{ os_surface surf; uintptr_t dma_addr; }` 存入 `os_display_dev` 内部 3 槽邮箱（`fb_front` / `fb_pending` / `fb_queued`），在 `start_scanout(backend, fb, dma_addr, bg)` 与 ISR 安全 `submit_scanout(backend, fb, dma_addr)` 中直接传给 `stm32h7_ltdc.c`（`:288, :293, :359, :768` 仅改 4 行！）。
+1. **显示多层 3 槽邮箱独占解析后 `dma_addr`**：`os_display_commit()` / `os_display_present()` 在线程态调用 `os_dma_resolve_range(d->hw->dma_master_id, os_surface_cpu_addr_uptr(fb), frame_bytes, OS_MEMORY_ACCESS_READ, &dma_addr)` 并校验 `(dma_addr % eff_align) == 0`，将 `os_display_layer_slot`（含按值 `os_surface surf` 与解析后 `uintptr_t dma_addr`）存入 `os_display_dev` 内部多层 3 槽邮箱（`layers[i].{front,pending,queued}`），在 `start_scanout(backend, initial_layers, layer_count, bg)` 与 ISR 安全 `submit_layers(backend, layers, layer_count)` 中经 `os_display_layer_hw.dma_addr` 直接传给 `stm32h7_ltdc.c`。
 2. **消灭冗余 `_domain` 影子字段**：`os_surface_domain` 直接由两行带派生（`os_surface_domain_get(s)`）：
    - `cpu_empty && hw_empty` → `OS_SURFACE_DOMAIN_CLEAN`
    - `!cpu_empty && hw_empty` → `OS_SURFACE_DOMAIN_CPU_DIRTY`
@@ -198,8 +198,8 @@ typedef struct os_surface
      2. **第一步（硬拦截）**：调用 `os_dma_resolve_range(OS_DMA_MASTER_CPU, (uintptr_t)cpu_addr, size_bytes, OS_MEMORY_ACCESS_READ, NULL)` — 拒绝野指针（`OS_DMA_UNREACHABLE`）、`OS_MEMORY_ACCESS_NONE` 保护窗（`OS_PERMISSION_DENIED`）与地址溢出（`OS_INVALID_ARGUMENT`）；
      3. **第二步（只读 vs RAM 分类）**：调用 `os_dma_resolve_range(OS_DMA_MASTER_CPU, (uintptr_t)cpu_addr, size_bytes, OS_MEMORY_ACCESS_WRITE, NULL)` — 若失败（Flash `0x08000000` / OSPI XIP `0x90000000` 只读窗），置 `C = ∅`（永久 `CLEAN`，后续 0 次同步）；若成功（可写 RAM，如刚解码 PNG 或 FreeType 动态字形），置 `C = [0, height)`、`_cpu_band_croppable = false`（首次读取自动 `CLEAN` 一次后转 `∅`）。
    - **FreeType / LVGL 动态紧排 RAM `A8` 字形工作流**：对非 32 B 对齐步长（如 `width = 13, stride = 13`）的临时软件光栅化字形，CPU 写完后以零分配 `os_surface_wrap_ro()` 包装（1 B 自然对齐、免 Cache-Line 步长要求），`submit_batch()` 自动向外安全 `CLEAN` 并通过 `OP_MASK_BLEND` 渲染；若复用同一块 RAM 写入下一个字形，重新调用一次 `os_surface_wrap_ro()` 即可重置 `C = [0, height)`（或改用 `os_gfx2d_surface_alloc()` 分配 32 B 对齐的持久 `A8` 图集 + `map_cpu_rect()`）。
-5. **与现役 `display.c:1546-1548` 行为差异的诚实说明（惰性优化）**：
-   - 实查 `nuttx/drivers/typed/display/display.c:1546-1548`：现役 `os_display_fb_wrap()` 在调用 `fb_fill_desc()` **之前已急切执行**了一次全帧 `os_dma_sync_range(..., OS_DMA_SYNC_CLEAN)`（并由 `test_display_family.c:580-584` 断言）。
+5. **与迁入 `os_surface` 前 `display_fb.c` 行为差异的诚实说明（惰性优化）**：
+   - 实查 `nuttx/drivers/typed/display/display_{core,commit,fb}.c` 迁入前行为：旧版 `os_display_fb_wrap()` 在调用 `fb_fill_desc()` **之前曾急切执行**了一次全帧 `os_dma_sync_range(..., OS_DMA_SYNC_CLEAN)`（并由 `test_display_family.c:580-584` 断言）。
    - 统一迁移至 `os_surface_wrap_for_master()` 后，改为**惰性初始化 `C = [0, height)`、`_cpu_band_croppable = false`**（不立即刷 Cache）：这并非修复漏 Clean，而是一项**零副作用性能优化**——当外部缓冲紧接着被 `GFX2D(dst)` 覆盖或 `map_cpu(WRITE_DISCARD)` 重绘时，省去无意义的首次全帧 Clean；若直接 `present()`，仍保证 100% 刷出整帧（同步更新 `test_display_family.c:580-584`）。
 
 #### 三条显式所有权与生命周期契约
@@ -1047,22 +1047,22 @@ static inline os_result os_gfx2d_draw_mask(os_gfx2d gfx,
 | 维度 | 单会话独占（如 `UART` / `DISPLAY`） | **共享多会话（采用，对齐 `spi.c` / `i2c.c`）** |
 | --- | --- | --- |
 | 典型场景 | 物理面板扫描 / 串口字节流 | 无状态内存计算引擎：UI 线程 + 后台图像缩略图/转码 + 副屏 SPI LCD 瓦片渲染 + `typed_gfx2d_test` 并发打开 |
-| 会话上限 | 1 | **无限动态会话**（低频 `open()` 调 `os_typed_zalloc`，零 `MAX_N`；16-bit `session_id` 回绕时跳过仍在链表中的活跃会话 ID，避免句柄碰撞） |
-| 电源门控 | 开关即开/关钟 | **引用计数首开/末关**：`open_count: 0 → 1` 调 `session_open()`，`1 → 0` 调 `session_close()` 并在成功后清 `d->faulted = false` |
-| 硬件仲裁与 `abort(h)` | 单锁 | **栈上侵入式 FIFO 等待队列 `gfx2d_hw_waiter`（复用 `spi.c:34-42` `poster_claiming` 无 UAF 握手）**：`os_gfx2d_abort(sess_B)` 仅精准唤醒 `sess_B`，**绝不误杀 `sess_A` 正在执行的 DMA2D 传输** |
+| 会话上限 | 1 | **无限动态会话**（复用 `<drivers/typed/core/multi_session.h>` 的 `os_typed_msess_registry` 与动态扩展 `os_typed_msess_slot` 代际槽表，低频 `open()` 调 `os_typed_zalloc(sizeof(os_typed_msess_node))`，零 `MAX_N`） |
+| 电源门控 | 开关即开/关钟 | **引用计数首开/末关**：由 `os_typed_msess_ops` 的 `gfx2d_on_first_open`（`gate.msess.open_count: 0 → 1` 调 `session_open()`）与 `gfx2d_on_last_close`（`1 → 0` 调 `session_close()` 并在成功后清 `d->faulted = false`）统一托管 |
+| 硬件仲裁与 `abort(h)` | 单锁 | **共享 FIFO 硬件仲裁门 `os_typed_msess_gate`（`<drivers/typed/core/multi_session.h>`，栈上侵入式 `os_typed_waiter`）**：`os_gfx2d_abort(sess_B)` 经 `os_typed_msess_abort(&g_gfx2d_reg, ...)` + `gfx2d_on_abort_session_locked()` 仅精准唤醒 `sess_B`，**绝不误杀 `sess_A` 正在执行的 DMA2D 传输** |
 
 ### 4.2 严格全序锁层级（死锁自由证明）
 
-全路径严格遵守**包含全局注册表锁的 5 级全序锁层级**：
+全路径严格遵守**包含全局注册表锁的 5 级全序锁层级**（见 `gfx2d.c:16-19`）：
 
-$$\texttt{lifecycle\_lock}\;(\text{pi\_lock}) \;\prec\; \texttt{hw\_owner}\;(\text{FIFO}) \;\prec\; \texttt{g\_gfx2d\_registry.lock} \;\prec\; \texttt{priv->lock} \;\prec\; \texttt{st->lock}$$
+$$\texttt{gate.msess.lifecycle\_lock}\;(\text{pi\_lock}) \;\prec\; \texttt{gate.gate}\;(\text{FIFO}) \;\prec\; \texttt{g\_gfx2d\_reg.reg.lock} \;\prec\; \texttt{gate.msess.lock} \;\prec\; \texttt{st->lock}$$
 
-- **绝不反向持锁**：`stm32h7_dma2d.c` 的 `on_hal_cplt()` / `on_hal_error()` **先释放 `st->lock`**，再回调 `os_gfx2d_backend_on_done()`（后者获取 `priv->lock`）；
+- **绝不反向持锁**：`stm32h7_dma2d.c` 的 `on_hal_cplt()` / `on_hal_error()` **先释放 `st->lock`**，再回调 `os_gfx2d_backend_on_done()`（后者获取 `priv->gate.msess.lock`）；
 - **绝不持自旋锁做慢操作**：`os_dma_sync_range`、`os_dma_resolve_range`、信号量阻塞等待与 `backend->ops->abort_hw()` **一律在所有自旋锁之外、开中断的线程态执行**；
-- **`os_gfx2d_close()` 锁粒度**：等待 `sess->active_ops == 0` **绝不持有 `lifecycle_lock`**（避免阻塞其他并发会话的 `open()`/`close()`！）：
-  1. 持 `g_gfx2d_registry.lock` → `priv->lock` 查找会话：若已有另一个线程正在 `close()`（`sess->close_waiter != NULL`）立即返回 **`OS_BUSY`**；否则置 `sess->closing = true`、递增 `abort_seq`、登记栈上 `close_waiter` 并唤醒该会话排队或运行中的操作；
-  2. 释放自旋锁，在 **`lifecycle_lock` 之外**带 `deadline` 等待 `sess->active_ops == 0`（遵循 `poster_claiming` 握手）；若超时则摘除 `close_waiter`、保留 `closing = true` 并返回 **`OS_TIMEOUT`**（**允许调用方后续再次调用 `os_gfx2d_close()` 重试排空！** 绝不 UAF 释放活跃会话）；
-  3. 归零后获取 `lifecycle_lock`，持 `priv->lock` 摘链并递减 `open_count`，释放 `priv->lock` 与 `sess`；仅当 `open_count == 0` 时在 `lifecycle_lock` 下调 `backend->ops->session_close(d->hw)` 并置 `d->faulted = false`；释放 `lifecycle_lock`。
+- **`os_gfx2d_close()` 锁粒度**（委托共享 `os_typed_msess_close(&g_gfx2d_reg, ...)`，策略 `OS_TYPED_MSESS_KEEP_CLOSING`）：等待会话在途操作 `node->ops` 排空**绝不持有 `gate.msess.lifecycle_lock`**（避免阻塞其他并发会话的 `open()`/`close()`！）：
+  1. **Phase 1（`lifecycle_lock` 之外）**：持 `g_gfx2d_reg.reg.lock` → `gate.msess.lock` 经 O(1) 槽表查找到 `node`，固定 `gate.msess.lifecycle_ref`，置 `node->state = OS_TYPED_MSESS_CLOSING`、`node->close_in_progress = true`、递增 `node->abort_seq++`，并通过 `gfx2d_on_abort_session_locked()` 收割该会话在 `priv->gate` 或 `priv->batch_waiters` 上的栈上 `os_typed_waiter`，解锁后 `os_typed_wq_post()` 唤醒；
+  2. **Phase 2（严格在 `lifecycle_lock` 之外）**：持 `gate.msess.lock` 调用 `os_typed_drain_wait_deadline_locked(&node->ops, ...)` 带 `deadline` 排空该会话在途操作；若超时则按 `OS_TYPED_MSESS_KEEP_CLOSING` 清除 `close_in_progress`、保留 `CLOSING` 状态并返回 **`OS_TIMEOUT`**（**允许调用方后续再次调用 `os_gfx2d_close()` 重试排空！** 绝不 UAF 释放活跃会话）；
+  3. **Phase 3**：归零后获取 `gate.msess.lifecycle_lock`，持 `g_gfx2d_reg.reg.lock` → `gate.msess.lock` 摘链、回收槽位并递减 `gate.msess.open_count`，唤醒 `close_waiters`；仅当 `open_count == 0` 时在 `lifecycle_lock` 下调 `gfx2d_on_last_close()`（必要时先 `abort_hw()`，再 `session_close(d->hw)` 并清 `d->faulted = false`）；释放 `lifecycle_lock` 后释放 `node` 并 `os_typed_drain_leave(&lifecycle_ref)`。
 
 ### 4.3 三阶段 ISR 链式同步批处理与 `OS_PENDING` / `OS_OK` 迭代协议
 
@@ -1074,22 +1074,21 @@ sequenceDiagram
   participant IRQ as DMA2D_IRQn (90)
 
   T->>C: os_gfx2d_submit_batch(h, cmds, count, &done, deadline)
-  Note over C: 入口快检: 非 ISR、句柄有效、纯几何/枚举/CAP 合法
-  C->>C: 获取 hw_owner (FIFO 队列, 支持按会话 abort 与 deadline)
+  Note over C: 入口快检: 非 ISR、os_typed_msess_acquire_op 校验句柄
+  C->>C: os_typed_msess_gate_acquire(&priv->gate) (FIFO 门, 支持按会话 abort 与 deadline)
   Note over C: Phase 1: 原子全批校验 + 单块(<=CHUNK)直接填充 chunk_ops[0..count-1]
   Note over C: Phase 2: Pass A dst CLEAN_INVALIDATE -> Pass B src CLEAN (失败零副作用)
   loop offset = 0; offset < count; offset += chunk_len (<= BATCH_CHUNK)
     Note over C: 若 offset > 0: 线程态重验几何/_map_state/对齐/重叠并重跑 resolve_range
-    C->>C: os_typed_sem_drain(batch_done_sem)
-    C->>H: [持 priv->lock] 迭代 start(&chunk_ops[idx]): OS_OK 续循环, OS_PENDING 挂起等待
-    C->>T: for(;;) wait(batch_done_sem, deadline) 直至 !hw_running || cancel_req || timeout
-    IRQ->>H: TCIF #0 -> HAL_DMA2D_IRQHandler -> on_hal_cplt (__DSB 后退 IRQ)
+    C->>H: [持 gate.msess.lock] 迭代 launch_ops_locked(): OS_OK 续循环, OS_PENDING 挂起等待
+    C->>T: os_typed_wq_wait_deadline_locked(&priv->batch_waiters, ...) 直至 !batch_hw_running || batch_cancel_req || timeout
+    IRQ->>H: TCIF #0 -> HAL_DMA2D_IRQHandler -> on_hal_cplt (由 stm32h7_irq_trampoline 统一 __DSB 后退 IRQ)
     H->>C: [已释 st->lock] os_gfx2d_backend_on_done(OK)
-    C->>H: [持 priv->lock] 迭代链式 start(&chunk_ops[++idx]); 若出错立即设 batch_err + post!
+    C->>H: [持 gate.msess.lock] 迭代链式 launch_ops_locked(); 若出错立即设 batch_err + 收割 batch_waiters!
     IRQ->>H: TCIF #(chunk_len-1) -> on_hal_cplt
-    H->>C: os_gfx2d_backend_on_done(OK) -> batch_hw_running=false, nxsem_post(batch_done_sem)
+    H->>C: os_gfx2d_backend_on_done(OK) -> batch_hw_running=false, harvest(batch_waiters) + os_typed_wq_post()
   end
-  C->>C: 释放 hw_owner 并唤醒 wait_head 下一个会话
+  C->>C: os_typed_msess_gate_release(&priv->gate) 接力唤醒下一排队会话
   C-->>T: OS_RESULT_OK (*out_completed = count)
 ```
 
@@ -1114,29 +1113,28 @@ sequenceDiagram
      - 返回 **`OS_OK`**：后端已**同步原地完成**（如 Host 软件 Mock），**严禁**再调用 `os_gfx2d_backend_on_done()`！核层用简单的 `while (chunk_index < chunk_len && !batch_cancel_req)` 循环顺序推进（**0 递归、0 自旋锁重入！**）；
      - 返回其他错误码：启动失败，不触发 `on_done()`。
 4. **ISR 链式 `start()` 失败防挂死**：
-   - 在 `os_gfx2d_backend_on_done()` 中推进 `chunk_ops[idx]` 时，若某次 `start()` 返回既非 `OS_OK` 也非 `OS_PENDING` 的错误码，立即设 `batch_hw_running = false`、锁存 `batch_err = res`、累加 `error_count`、释放 `priv->lock` 并 **`nxsem_post(&priv->batch_done_sem)`**，绝不让等待线程死等 `deadline`！
-5. **`batch_done_sem` 防双投递与陈旧令牌**：
-   - 每块启动前调用 `os_typed_sem_drain(&priv->batch_done_sem)`；
-   - `os_gfx2d_abort()` **仅在 `batch_cancel_req: false -> true` 上升沿**投递一次 `nxsem_post(&priv->batch_done_sem)`；
-   - 拥有者线程以 `for (;;)` 循环调用 `os_typed_sem_wait_deadline()`，每次醒来持 `priv->lock` 重检 `!batch_hw_running || batch_cancel_req || wait_res.code != OS_OK`。
+   - 在 `os_gfx2d_backend_on_done()` 中经 `launch_ops_locked()` 推进 `chunk_ops[idx]` 时，若某次 `start()` 返回既非 `OS_OK` 也非 `OS_PENDING` 的错误码，立即设 `batch_hw_running = false`、锁存 `batch_err = res`、累加 `error_count`，在 `gate.msess.lock` 下经 `os_typed_wq_harvest_all_locked(&priv->batch_waiters, OS_TYPED_WAIT_WOKEN)` 收割等待者，释放锁后调 **`os_typed_wq_post(wake)`**，绝不让等待线程死等 `deadline`！
+5. **`os_typed_wait_queue batch_waiters` 防双投递与陈旧令牌**：
+   - 不持有持久 `sem_t`，彻底消灭跨块残留令牌：`execute_chunk()` 通过 `os_typed_wq_wait_deadline_locked(&priv->batch_waiters, &priv->gate.msess.lock, &flags, 0u, batch_still_running_locked, (uintptr_t)d, deadline, OS_DOMAIN_GFX2D)` 挂入栈上临时 `os_typed_waiter`，谓词 `batch_still_running_locked` 持续核验 `d->batch_hw_running && !d->batch_cancel_req`；
+   - `gfx2d_on_abort_session_locked()` **仅在当前门持有者 `was_owner && d->batch_active && !d->batch_cancel_req` 上升沿**置 `d->batch_cancel_req = true` 并经 `os_typed_wq_harvest_all_locked(&priv->batch_waiters, OS_TYPED_WAIT_CANCELLED)` 收割等待者，解锁后由 `os_typed_wq_post()` 单次唤醒；
+   - 无论唤醒来自 `on_done()`、跨任务 `abort()` 还是 `deadline` 超时，`os_typed_wq_wait_deadline_locked()` 均严格完成等待者摘链/收割握手后才销毁栈上 `os_typed_waiter`。
 
 ### 4.4 中途错误、超时、跨任务 `abort()`、`family_reset()` 与故障恢复
 
-- **跨任务 `os_gfx2d_abort(sess)`（非阻塞、ISR 安全）**：
-  - 持 `g_gfx2d_registry.lock` → `priv->lock` 递增 `sess->abort_seq++`；
-  - 若 `sess` 在 `wait_head` 排队：按 `poster_claiming` 握手仅唤醒 `sess`（`*out_completed = 0`，返 `OS_CANCELLED`）；
-  - 若 `priv->hw_owner == sess && priv->batch_active`：若 `!priv->batch_cancel_req` 则置 `true` 并 `nxsem_post(&priv->batch_done_sem)`；**不在 `abort()` 中直接调 `abort_hw()`**。
+- **跨任务 `os_gfx2d_abort(gfx)`（非阻塞、ISR 安全）**：
+  - 委托 `os_typed_msess_abort(&g_gfx2d_reg, gfx.v, OS_DOMAIN_GFX2D)`：持 `g_gfx2d_reg.reg.lock` → `gate.msess.lock` 递增 `node->abort_seq++` 并调用 `gfx2d_on_abort_session_locked()`；
+  - 经 `os_typed_msess_gate_abort_session_locked(&priv->gate, node, &was_owner)`：若该会话正在 `priv->gate.gate` FIFO 门排队，精准摘除并收割其栈上 `os_typed_waiter`（解锁后 `os_typed_wq_post()` 唤醒，`*out_completed = 0`，返 `OS_CANCELLED`）；
+  - 若 `was_owner && d->batch_active && !d->batch_cancel_req`：置 `d->batch_cancel_req = true` 并收割 `priv->batch_waiters`（`OS_TYPED_WAIT_CANCELLED`，解锁后 `os_typed_wq_post()` 唤醒）；**不在 `abort()` 中直接调 `abort_hw()`**。
 - **拥有者线程唤醒后的确定性收尾**：
-  1. 持 `priv->lock`：若 `batch_hw_running == true`（超时或取消时有 1 条 op 在途），置 `batch_cancel_req = true`，释放 `priv->lock`，在**线程态开中断无自旋锁**下调用 `backend->ops->abort_hw(d->hw)`；
-  2. **`abort_hw()` 返回后重新获取 `priv->lock`**，读取**最终 `d->chunk_completed`**（精准计入在 `abort_hw()` 进入 `st->lock` 前最后一纳秒抢先完成的 `TCIF`！），随后原子复位 `batch_hw_running = false; batch_active = false; batch_cancel_req = false;`；
-  3. 若 `abort_hw()` 返回 `OS_TIMEOUT`：锁存 `d->faulted = true`，累加 `error_count`，返回 `OS_IO_ERROR`（`OS_GFX2D_ERR_ABORT_TIMEOUT`）；后续提交快速失败，直至末会话关闭触发加锁 RCC 脉冲复位并清 `d->faulted = false`；
+  1. 持 `gate.msess.lock`：若 `batch_hw_running == true`（超时或取消时有 1 条 op 在途），置 `batch_cancel_req = true`，释放 `gate.msess.lock`，在**线程态开中断无自旋锁**下调用 `backend->ops->abort_hw(d->hw)`；
+  2. **`abort_hw()` 返回后重新获取 `gate.msess.lock`**，读取**最终 `d->chunk_completed`**（精准计入在 `abort_hw()` 进入 `st->lock` 前最后一纳秒抢先完成的 `TCIF`！），随后原子复位 `batch_hw_running = false; batch_active = false; batch_cancel_req = false;`；
+  3. 若 `abort_hw()` 返回 `OS_TIMEOUT`：锁存 `d->faulted = true`，累加 `error_count`，返回 `OS_IO_ERROR`（`OS_GFX2D_ERR_ABORT_TIMEOUT`）；后续提交快速失败，直至末会话关闭调用 `gfx2d_on_last_close()`（或再次首开 `gfx2d_on_first_open()` 复位恢复）触发加锁 RCC 脉冲复位并清 `d->faulted = false`；
   4. 若最终 `completed == count && batch_err.code == OS_OK`（竞态下整批恰好 100% 完成）：诚实返回 `OS_RESULT_OK`；否则返回 `batch_err` / `OS_CANCELLED` / `OS_TIMEOUT` 及精确 `*out_completed = completed`。
-- **`os_gfx2d_family_reset()`（启动回退 / Host 测试复位，对齐 `spi.c:576-630`）**：
-  1. `cur = os_typed_reg_reset(&g_gfx2d_registry)`；
-  2. 对每个已初始化 `d`：持 `priv->lock` 置 `d->batch_cancel_req = true; d->batch_active = false; d->initialized = false; bool was_open = (d->open_count > 0u);` 释放 `priv->lock`；
-  3. **仅当 `was_open == true`（时钟已开！）** 才调用 `abort_hw()` 与 `session_close()`，避免对已停钟外设访问寄存器；
-  4. 释放链表上全部动态 `os_gfx2d_session`（`os_typed_free`），清空 `d->hw->owner = NULL`，销毁 `batch_done_sem` 与 `lifecycle_lock`；
-  5. 重置全局 `g_gfx2d_next_session_id = 0u; g_gfx2d_next_session_gen = 0u;`。
+- **`os_gfx2d_family_reset()`（一行委托共享 `os_typed_msess_family_reset(&g_gfx2d_reg)`，`gfx2d.c:1089-1091`）**：
+  1. Pass 1a 标全部设备 `msess.registered = false`，置活跃会话为 `OS_TYPED_MSESS_CLOSING` 并调用 `gfx2d_on_abort_session_locked()` 收割唤醒所有排队与 `priv->batch_waiters` 等待者；
+  2. Phase B 依次排空全部 `close_in_progress` 与活跃 `node->ops`；Phase C 密封 `slot_state = OS_TYPED_SLOT_EMPTY` 并排空 `lifecycle_ref`；
+  3. 持 `lifecycle_lock`，**仅当 `open_count > 0u`、设备已被隔离（`quarantined`）或 `gfx2d_needs_reset_close()` 返回 `true`（`d->faulted`）** 时才调用 `gfx2d_on_last_close()`（先 `abort_hw()`，成功再 `session_close()`，失败则保持 `d->faulted` 与隔离闩锁，避免对已停钟外设误访问寄存器）；
+  4. 释放链表上全部动态 `os_typed_msess_node` 与动态槽表 `g_gfx2d_reg.slots`；调用 `gfx2d_on_reset_destroy()` 重置 `priv->gate.gate` / `priv->batch_waiters` 并在未隔离时清空 `d->hw->owner = NULL` / `d->hw = NULL`，最后销毁 `lifecycle_lock`。
 
 ### 4.5 栈帧与静态内存审计（遵循 `cpp-no-large-stack-temporaries`）
 
@@ -1147,7 +1145,7 @@ sequenceDiagram
 | 后端已解析 op | `os_gfx2d_hw_op` | **40 B**（64-bit: `56 B`） | `os_gfx2d_dev.chunk_ops[]` | **0 B 栈占用** |
 | 族运行期对象 | `os_gfx2d_dev`（含 `chunk_ops[16] = 640 B` + `sync_storage = 192 B`） | **~960 B** | CSConfig `dev_pool`（`.bss`） | 精准按板计数；未启用 **0 B** |
 | 芯片私有对象 | `stm32h7_dma2d_state`（含 `DMA2D_HandleTypeDef` `104..108 B`） | **~192 B**（槽 `224 B`） | `g_os_drv_priv_stm32h7_dma2d[EXACT_N]` | 零静态 `MAX_N` |
-| 调用线程栈帧 | `os_gfx2d_submit_batch()`（含 `gfx2d_hw_waiter ≈ 28 B`） | **< 192 B** | 调用线程栈 | `<< 1024 B` 红线 |
+| 调用线程栈帧 | `os_gfx2d_submit_batch()`（含栈上 `os_typed_waiter`） | **< 192 B** | 调用线程栈 | `<< 1024 B` 红线 |
 | ISR 栈帧 | `DMA2D_IRQHandler -> HAL_DMA2D_IRQHandler -> on_hal_cplt -> start` | **< 160 B** | MSP / ISR 栈 | 零 VLA、零 `Init`/`LayerCfg` 栈副本 |
 
 > **关键纪律**：`stm32h7_dma2d_start()` 直接原地逐字段写入 `st->hdma2d.Init` 与 `st->hdma2d.LayerCfg[0/1]`，**禁止**整结构复合字面量赋值物化大栈临时对象。
@@ -1259,9 +1257,7 @@ void      os_gfx2d_backend_on_done(os_gfx2d_backend *backend, os_result status);
 #  error "<nuttx/typed/backend/gfx2d_storage.h> may only be included by generated firmware code or the kernel gfx2d family runtime."
 #endif
 
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
 #include <nuttx/typed/backend/gfx2d.h>
 #include <stdbool.h>
@@ -1280,40 +1276,31 @@ _Static_assert((CONFIG_OS_GFX2D_BATCH_CHUNK >= 1u) &&
 extern "C" {
 #endif
 
-struct os_gfx2d_session;
-
 struct os_gfx2d_dev
 {
-  const os_device_desc    *dev;
-  os_gfx2d_backend        *hw;
-  os_gfx2d_family_config_t config;
-  os_gfx2d_info            info;
+  os_gfx2d_backend *hw;
+  os_gfx2d_info     info;
+  bool              faulted;
 
-  struct os_gfx2d_session *sessions_head;
-  uint16_t                 open_count;
-  bool                     initialized;
-  bool                     registered;
-  bool                     faulted;
+  /* Active ISR-chained chunk state (guarded by priv->msess.lock) */
+  uint32_t          chunk_index;
+  uint32_t          chunk_len;
+  uint32_t          chunk_completed;
+  bool              batch_active;
+  bool              batch_hw_running;
+  bool              batch_cancel_req;
+  os_result         batch_err;
 
-  /* Active ISR-chained chunk state (guarded by priv->lock) */
-  uint32_t                 chunk_index;
-  uint32_t                 chunk_len;
-  uint32_t                 chunk_completed;
-  bool                     batch_active;
-  bool                     batch_hw_running;
-  bool                     batch_cancel_req;
-  os_result                batch_err;
-
-  /* Cumulative runtime telemetry */
-  uint64_t                 op_count;
-  uint64_t                 batch_count;
-  uint64_t                 pixel_count;
-  uint32_t                 error_count;
-  uint32_t                 abort_count;
-  uint32_t                 timeout_count;
+  /* Cumulative runtime telemetry (guarded by priv->msess.lock) */
+  uint64_t          op_count;
+  uint64_t          batch_count;
+  uint64_t          pixel_count;
+  uint32_t          error_count;
+  uint32_t          abort_count;
+  uint32_t          timeout_count;
 
   /* Device-owned resolved chunk window (zero stack/heap on hot path) */
-  os_gfx2d_hw_op           chunk_ops[CONFIG_OS_GFX2D_BATCH_CHUNK];
+  os_gfx2d_hw_op    chunk_ops[CONFIG_OS_GFX2D_BATCH_CHUNK];
 
   _Alignas(uint64_t) uint64_t sync_storage[24];
 };
@@ -1332,6 +1319,8 @@ _Static_assert((offsetof(struct os_gfx2d_dev, sync_storage) %
 #endif /* __INCLUDE_NUTTX_TYPED_BACKEND_GFX2D_STORAGE_H */
 ```
 
+> **共享多会话内核布局注记**：设备注册槽位、会话链表（`sessions_head`）、`open_count`、`registered`/`slot_state` 与 FIFO 硬件仲裁门已统一收口至 `<drivers/typed/core/multi_session.h>`，并由 `gfx2d.c` 通过 `gfx2d_sync_priv { os_typed_msess_gate gate; os_typed_wait_queue batch_waiters; uint16_t hw_surface_align; }` 托管于 `os_gfx2d_dev.sync_storage[24]` 内（`_Static_assert` 校验对齐与容量）。
+
 ---
 
 ## 5. STM32H7 `DMA2D` 后端（100% 官方 `HAL_DMA2D_*`）与硅片级红线
@@ -1344,7 +1333,7 @@ _Static_assert((offsetof(struct os_gfx2d_dev, sync_storage) %
 | --- | --- | --- |
 | 寄存器基址 | `DMA2D_BASE = 0x52001000` (`D1_AHB1PERIPH_BASE + 0x1000UL`) | `stm32h743xx.h` & `stm32h723xx.h` |
 | RCC 时钟门控 | `STM32H7_LL_BUS_AHB3_GRP1 (3u)` / `LL_AHB3_GRP1_PERIPH_DMA2D` (`RCC_AHB3ENR_DMA2DEN = 0x00000010UL`) | `stm32h743xx.h:15318`, `stm32h7_variant.h:51` |
-| 核时钟源 | **无独立 MUX**（`hal_periph_clk = 0UL`），直连 `HCLK3`；运行期通过 `os_device_clock_rate_hz()` / `HAL_RCC_GetHCLKFreq()` 实测读取（`240 MHz` H743 / `275 MHz` H723） | `platform.h:272`, `stm32h7xx_hal_rcc.h:7985` |
+| 核时钟源 | **无独立 MUX**（`hal_periph_clk = 0UL`），直连 `HCLK3`；运行期通过 `os_device_clock_rate_hz()` / `HAL_RCC_GetHCLKFreq()` 实测读取（`240 MHz` H743 / `275 MHz` H723） | `platform.h:276`, `stm32h7xx_hal_rcc.h:7985` |
 | NVIC 中断号 | `DMA2D_IRQn = 90`（`stm32h7_irq` Provider，单线全局中断覆盖 `TC`/`TE`/`CE`） | `stm32h743xx.h` & `stm32h723xx.h` |
 | GPIO 引脚 | **0 根**（纯片内内存加速器） | — |
 | AXI 主口 & ID | **`AXI INI5`**（复位默认 QoS = `0`），`STM32H7_DMA2D_MASTER_ID = 11u` | `stm32h7_variant.h:44` |
@@ -1448,8 +1437,6 @@ struct stm32h7_dma2d_driver_config
   uint8_t        dead_time_cycles; /* 0 = disabled, 1..255 HCLK3 cycles */
 };
 
-typedef struct stm32h7_dma2d_driver_config stm32h7_dma2d_driver_config_t;
-
 typedef struct stm32h7_dma2d_priv_storage
 {
   _Alignas(8) uint8_t opaque[224]; /* _Static_assert >= sizeof(stm32h7_dma2d_state) (~192 B) */
@@ -1496,7 +1483,7 @@ OS_DRIVER_DECLARE(stm32h7_dma2d_driver, struct stm32h7_dma2d_driver_config);
   - 持 `st->lock`：检查 `st->clock_enabled && !st->faulted && !st->hw_active`；原地写入 `st->hdma2d.Init` 与所需 `LayerCfg[0/1]`；校验每一步 `HAL_DMA2D_Init()` / `HAL_DMA2D_ConfigLayer()` 返回 `HAL_OK`；调 `__HAL_DMA2D_CLEAR_FLAG(&st->hdma2d, STM32H7_DMA2D_ALL_FLAGS)`；**置 `st->hw_active = true`**；调用 `HAL_DMA2D_Start_IT()` / `HAL_DMA2D_BlendingStart_IT()`；若失败则回滚 `st->hw_active = false` + 掩码中断并返回 `OS_IO_ERROR`；成功释放 `st->lock` 并返回 **`OS_PENDING`**！
 - **`abort_hw(backend)`（线程态、无自旋锁、开中断）**：
   - 持 `st->lock` 清 `st->hw_active = false` + `__HAL_DMA2D_DISABLE_IT(TC|TE|CE)` → 解锁 → `hal_rc = HAL_DMA2D_Abort(&st->hdma2d)` → `__HAL_DMA2D_CLEAR_FLAG(&st->hdma2d, STM32H7_DMA2D_ALL_FLAGS)` → 若 `hal_rc != HAL_OK` 则 `st->faulted = true` 返 `OS_TIMEOUT`。
-- **`stm32h7_dma2d_isr`**：调用 `HAL_DMA2D_IRQHandler(&st->hdma2d)`，回调内按 §5.3 #4 幂等门控后**先释放 `st->lock`** 再调 `os_gfx2d_backend_on_done()`；**退出 ISR 前执行 `__DSB()`**（ARM Application Note AN321 §4.2，确保 `IFCR` 写透缓冲后再退中断，杜绝 Cortex-M7 背靠背虚假重入！）。
+- **`stm32h7_dma2d_isr`**：调用 `HAL_DMA2D_IRQHandler(&st->hdma2d)`，回调内按 §5.3 #4 幂等门控后**先释放 `st->lock`** 再调 `os_gfx2d_backend_on_done()`；`stm32h7_dma2d_isr` 本身不直接调用 `__DSB()`，退出中断的 Cortex-M7 AN321 `__DSB()`（确保 `IFCR` 写透缓冲后再退中断，杜绝背靠背虚假重入）集中托管于共享 `stm32h7_irq_trampoline()`（`stm32h7_dma2d.c:413-425`、`stm32h7_irq_provider.c:43`）。
 - **Weak `HAL_DMA2D_MspInit` / `MspDeInit`**：复用 `stm32h7xx_hal_dma2d.c:405,421` 弱空实现，不覆写。
 
 ### 5.5 HAL 编译门控（3 处最小增量）
@@ -1528,24 +1515,24 @@ OS_DRIVER_DECLARE(stm32h7_dma2d_driver, struct stm32h7_dma2d_driver_config);
 
 1. **`modules/ST/soc/stm32/h7/host/Stm32H7Chip.cs`**：新增 `public const uint Dma2dMasterId = 11u;` 与 `Dma2dMask = 1UL << 11`，并入 `FlashMastersMask`（`:37`）、`AxiSramMastersMask`（`:38`，同步覆盖 `FmcMastersMask` `:42`）、`D2SramMastersMask`（`:39`）与 `SdramHeapMastersMask`（`:43-44`）；**严禁**加入 `D3SramMastersMask`（`:40`）或 `ITCM`/`DTCM`。
 2. **`modules/ST/soc/stm32/h7/native/chip/typed/stm32h7_memory.c`**：将 `(UINT64_C(1) << STM32H7_DMA2D_MASTER_ID)` 加入 `STM32H7_KRN_HEAP_MASTERS_MASK`（`:21-28`），并在 `:40` 下新增 `_Static_assert(STM32H7_DMA2D_MASTER_ID == 11u, "DMA2D MasterId mismatch");`。
-3. **`modules/ST/soc/stm32/h7/host/Stm32H7OspiFlashNode.cs`**（`:264`）：将 XIP 窗口 `MasterMask` 扩展为 `(1UL << MdmaMasterId) | (1UL << Dma2dMasterId)`（只读窗口，写请求仍被 `os_dma_resolve_range` 拒收 `OS_PERMISSION_DENIED`）。
+3. **`modules/ST/soc/stm32/h7/host/OspiFlash.cs`**（结合 `XspiFlashValidation.XipMasterMask`）：将 XIP 窗口 `MasterMask` 扩展为 `(1UL << MdmaMasterId) | (1UL << Dma2dMasterId)`（只读窗口，写请求仍被 `os_dma_resolve_range` 拒收 `OS_PERMISSION_DENIED`）。
 
 ### 6.3 LTDC + DMA2D AXI 总线带宽共存与零 Underrun 保障
 
-以 `ics-stm32h743xi`（32-bit `IS42S32800J-7BLI` SDRAM @ 100 MHz，`WKS70WSV078-WCT` `1024×600 RGB888 @ 60.2 Hz`，单帧 `1.76 MB`）为基准（计入 LTDC 并发与 SDRAM 读写换行损耗）：
+以 `ics-stm32h743xi`（32-bit `IS42S32800J-7BLI` SDRAM @ 100 MHz，`WKS70WSV078-WCT` `1024×600 RGB888 @ 59.995 Hz`，单帧 `1.76 MB`）为基准（计入 LTDC 并发与 SDRAM 读写换行损耗）：
 
 | 指标 | 实算值 | 备注 |
 | --- | :---: | --- |
 | SDRAM 理论峰值 / 保守持续有效带宽 | `400 MB/s` / **`~260 MB/s`** | 混合读写 + 换行约 `160–220 MB/s` |
-| LTDC 有效行期峰值 / 全帧平均带宽 | **`154.3 MB/s`**（59%）/ **`110.6 MB/s`**（43%） | $51.429\,\text{MHz} \times 3\,\text{B}$ |
-| DMA2D 可用 SDRAM 裕量（行期 / 平均） | **`~105 MB/s`** / **`~150 MB/s`** | 垂直消隐期（35 行 ≈ 0.9 ms）可用全速 `~260 MB/s` |
+| LTDC 有效行期峰值 / 全帧平均带宽 | **`153.6 MB/s`**（59%）/ **`110.6 MB/s`**（43%） | $51.202\,\text{MHz} \times 3\,\text{B}$ |
+| DMA2D 可用 SDRAM 裕量（行期 / 平均） | **`~106 MB/s`** / **`~150 MB/s`** | 垂直消隐期（35 行 ≈ 0.9 ms）可用全速 `~260 MB/s` |
 | 全屏 `1.76 MB` `R2M FILL`（LTDC 并发） | **`~12–17 ms`** | `AXI_SRAM` 热瓦片 `FILL` 仅 `< 0.1 ms`（> 1.5 GB/s） |
 | 全屏 `1.76 MB` 3 流 `M2M_BLEND`（`FG+BG->DST` = `5.28 MB` 流量，LTDC 并发） | **`~35–55 ms`** | **建议全屏 SDRAM 混合调用方 `deadline >= 100 ms`！** |
 
 **三重硬件防饿死机制（保证 `underrun_count == 0`）**：
-1. **AXI GPV QoS 严格分层**：LTDC（`INI6`）在 `stm32h7_ltdc.c:890` 已设 **`GPV->AXI_INI6_READ_QOS = 0x0Fu`**；DMA2D（`INI5`）**保持硬件复位默认 `READ_QOS = 0` / `WRITE_QOS = 0`**，绝对让位于 LTDC 行突发，无需裸写 `GPV`。
+1. **AXI GPV QoS 严格分层**：LTDC（`INI6`）在 `stm32h7_ltdc.c:856, 1116` 已设 **`GPV->AXI_INI6_READ_QOS = 0x0Fu`**；DMA2D（`INI5`）**保持硬件复位默认 `READ_QOS = 0` / `WRITE_QOS = 0`**，绝对让位于 LTDC 行突发，无需裸写 `GPV`。
 2. **可声明 `deadTimeCycles`（`AMTCR`）**：通过 `HAL_DMA2D_ConfigDeadTime()` / `HAL_DMA2D_EnableDeadTime()` 插入 `0..255` 个 `HCLK3` 周期突发间隔（默认 `0`；若实板 60 秒 3 流全屏压测出现任何 `FUIF`，仅调 `board.cs` 重刷 DTB 即可调优，零 C 代码改动）。
-3. **NVIC 优先级分层**：`Stm32H7Dma2d` 默认 `nvicPriority = 11`（严格低于 LTDC 的 `10`）。
+3. **NVIC 优先级分层**：`Dma2d` 默认 `NvicPriority = 11`（严格低于 LTDC 的 `10`）。
 
 ---
 
@@ -1555,22 +1542,21 @@ OS_DRIVER_DECLARE(stm32h7_dma2d_driver, struct stm32h7_dma2d_driver_config);
 
 - 实现 `IFamilyPackage`（由 `NuttXFamilyRegistry.cs` 反射自动发现，**0 行改动**）：
   - `Name = "gfx2d"`、`ConfigSymbol = "OS_GFX2D"`、`CFamilyEnumMacro = "OS_FAMILY_GFX2D"`
-  - `FingerprintCapTag = "gfx2d_cap"`
   - `IsSessionParked => true`（`boot.c` probe 后自动停钟，**0 行改动**）
   - `ResetFunction => "os_gfx2d_family_reset"`
-  - **`TeardownOrder => 45`**：依据 `IFamilyPackage.cs:80-83`（`g_os_families[]` 升序发射、`boot.c` **逆序**重置），`45` 精确追加于 **`usb_net` (`44`)** 之后（紧接 `display (40)`、`usb_serial (41)`、`usb_bulk (42)`、`usb_msc (43)`、`usb_net (44)`），确保逆序卸载时最先中止 DMA2D 写总线，再关闭 USB、LTDC 扫描与底层资源！（同步更新 `BlockFamilyChecks.cs:65-91`。）
+  - **`TeardownOrder => 45`**：依据 `IFamilyPackage.cs:140-144`（`g_os_families[]` 升序发射、`boot.c` **逆序**重置），`45` 精确追加于 **`usb_net` (`44`)** 之后（紧接 `display (40)`、`usb_serial (41)`、`usb_bulk (42)`、`usb_msc (43)`、`usb_net (44)`），确保逆序卸载时最先中止 DMA2D 写总线，再关闭 USB、LTDC 扫描与底层资源！（同步更新 `BlockFamilyChecks.cs:65-91`。）
 - 提供 `IGfx2dNode : IDeviceNode`、`Gfx2dNodeBase : IGfx2dNode, IDmaTransportNode`（`UsesDmaTransport => true`）、`Gfx2dFamily.Support(...)`（自动注入 `["OS_DMA"]`，对齐 `DisplayFamily.cs:273`）与 `Gfx2dFamily.Max(devices: N)`。
 
-### 7.2 `Stm32H7Dma2dNode.cs` 与芯片路由补全
+### 7.2 `Dma2d.cs` 与芯片路由补全
 
 - **`Stm32H7BaseRoutes.cs`**：新增 `Dma2dRoute` 记录与 `CommonDma2d`：
   `0x52001000u, 90, "DMA2D_IRQn", PartSelection.Dma2dMasterId, "STM32H7_LL_BUS_AHB3_GRP1", 3UL, "LL_AHB3_GRP1_PERIPH_DMA2D", 0x00000010UL`（H743 与 H723 默认继承）。
 - **`Resources.cs:121` & `STM32H7.cs:248`**：补全既有 `DMA2DPeripheral` 占位类属性（`RegisterBase`, `InterruptNumber`, `IrqMacro`, `DmaMasterId`, `BusGroupMacro/Val`, `BusPeriphMacro/Val`）。
-- **`Stm32H7Dma2dNode.cs`**：
+- **`Dma2d.cs`**：
   - `Compatible = "st,stm32h7-dma2d"`、`Symbol = "stm32h7_dma2d_driver"`、`ConfigSymbol = "STM32H7_DMA2D"`、`SupportsDma = true`、`SupportedMasterMask = 1UL << 11`、`PrivStateType = stm32h7_dma2d_priv_storage`；
   - `Level => InitLevel.Bus`（Stage 30）；
-  - `Resources`：1 条 **`Stm32H7Providers.Rcc`**（`stm32h7_rcc`，含 `bus_group = STM32H7_LL_BUS_AHB3_GRP1`、`periph_mask = LL_AHB3_GRP1_PERIPH_DMA2D`、显式 **`hal_periph_clk = 0UL`**）+ 1 条 **`Stm32H7Providers.Irq`**（**`stm32h7_irq`**，`DMA2D_IRQn = 90`, `nvicPriority` 校验 `8..15` 默认 `11`）+ 唯一 `ResourceKey("peripheral", "DMA2D")`；**0 条 GPIO 资源**；
-  - `HwConfig`（DTB 解码表校验）：**`instance = new CIdent("DMA2D_BASE", HalHeader, 0x52001000UL, CIntKind.UIntPtr)`**（对齐 `Stm32H7LtdcNode.cs:146`）、`dma_master_id = 11u`（`CIntKind.U32`）、`dead_time_cycles = 0..255`（`CIntKind.U8`）。
+  - `Resources`：1 条 **`Stm32H7Providers.Rcc`**（`stm32h7_rcc`，含 `bus_group = STM32H7_LL_BUS_AHB3_GRP1`、`ll_bus_periph = LL_AHB3_GRP1_PERIPH_DMA2D`、显式 **`hal_periph_clk = 0UL`**）+ 1 条 **`Stm32H7Providers.Irq`**（**`stm32h7_irq`**，`DMA2D_IRQn = 90`, `nvicPriority` 校验 `8..15` 默认 `11`）+ 唯一 `new ResourceKey("dma2d", Instance.Name)`（`Dma2d.cs:81, 133`）；**0 条 GPIO 资源**；
+  - `HwConfig`（DTB 解码表校验）：**`instance = new CIdent("DMA2D_BASE", HalHeader, 0x52001000UL, CIntKind.UIntPtr)`**（对齐 `Ltdc.cs`）、`dma_master_id = 11u`（`CIntKind.U32`）、`dead_time_cycles = 0..255`（`CIntKind.U8`）。
 
 ### 7.3 内核 `CSConfig.cs`、`Kconfig` 与 `family.cmake`
 
@@ -1587,16 +1573,19 @@ internal sealed class Gfx2dMenu : Menu
 
     internal Gfx2dMenu()
     {
-        OsGfx2d = this.Config<bool>("OS_GFX2D")
-            .Default(false);
-
-        if (OsGfx2d.Value)
+        if (Symbols.OsDma.Value)
         {
-            OsGfx2dBatchChunk = this.Config<int>("OS_GFX2D_BATCH_CHUNK")
-                .Prompt("Gfx2d ISR-chained batch chunk size")
-                .Default(16)
-                .Range(static () => RuleValue.From("1"), static () => RuleValue.From("64"))
-                .Help("Pre-resolved hardware ops chained per thread wakeup in os_gfx2d_submit_batch().");
+            OsGfx2d = this.Config<bool>("OS_GFX2D")
+                .Default(false);
+
+            if (OsGfx2d.Value)
+            {
+                OsGfx2dBatchChunk = this.Config<int>("OS_GFX2D_BATCH_CHUNK")
+                    .Prompt("Gfx2d ISR-chained batch chunk size")
+                    .Default(16)
+                    .Range(static () => RuleValue.From("1"), static () => RuleValue.From("64"))
+                    .Help("Pre-resolved hardware ops chained per thread wakeup in os_gfx2d_submit_batch().");
+            }
         }
     }
 }
@@ -1604,34 +1593,33 @@ internal sealed class Gfx2dMenu : Menu
 
 - 同步提供 `nuttx/drivers/typed/gfx2d/Kconfig` 并在 `nuttx/drivers/typed/Kconfig` 中 `source`（与 `convert.py --sync-upstream` 保持一致）。
 - `nuttx/drivers/typed/CSConfig.cs`：新增 1 行 `this.Include<global::Nuttx.ConfigDescriptions.Nuttx.Drivers.Typed.Gfx2d.Gfx2dMenu>();`。
-- `nuttx/drivers/typed/gfx2d/family.cmake`（被既有 `file(GLOB ... "*/family.cmake")` 自动加载）：
+- `nuttx/drivers/typed/gfx2d/family.cmake`（被既有 `file(GLOB ... "*/family.cmake")` 自动加载，仅检查 `CONFIG_OS_GFX2D` 并声明所需的公共原语标志）：
   ```cmake
-  if(CONFIG_OS_GFX2D OR TYPED_HOST_ALL_FAMILIES)
+  if(CONFIG_OS_GFX2D)
+    set(TYPED_NEED_SURFACE ON)
+    set(TYPED_NEED_MULTI_SESSION ON)
     list(APPEND TYPED_FAMILY_SRCS "${CMAKE_CURRENT_LIST_DIR}/gfx2d.c")
   endif()
   ```
-- `nuttx/drivers/typed/CMakeLists.txt`：当 `CONFIG_OS_DISPLAY OR CONFIG_OS_GFX2D OR TYPED_HOST_ALL_FAMILIES` 时加入 `core/surface.c`（纯串口/CAN 板 0 B Flash 增量！）；同步在 `nuttx/drivers/typed/tests/CMakeLists.txt:65-72` 加入 `core/surface.c`。
+- `nuttx/drivers/typed/CMakeLists.txt`：由各 `*/family.cmake` 置位 `TYPED_NEED_SURFACE` / `TYPED_NEED_MULTI_SESSION` / `TYPED_NEED_SHARED_BUS` 后按需加入 `platform/surface.c` 与 `core/multi_session.c`（纯串口/CAN 板 0 B Flash 增量！）；Host 测试作用域在 `nuttx/drivers/typed/tests/CMakeLists.txt` 中直接启用所需 `CONFIG_OS_*`。
 
 ### 7.4 `board.cs` 1 行声明示例（对齐真实 `ics-stm32h743xi/devicetree/board.cs`）
 
 ```csharp
 // 有屏主板 modules/ICS/boards/ics-stm32h743xi/devicetree/board.cs（仅增 1 行设备 + 1 行别名！）
-Stm32H7Dma2d.Create("gfx0", H743, H743.DMA2D),
-// 可选带宽调优: Stm32H7Dma2d.Create("gfx0", H743, H743.DMA2D, deadTimeCycles: 8, nvicPriority: 11),
+new Dma2d("gfx0", H743.DMA2D),
+// 可选带宽调优: new Dma2d("gfx0", H743.DMA2D) { DeadTimeCycles = 8, NvicPriority = 11 },
 
 // Aliases:
-["gfx2d"] = "gfx0",
-
-// OptionalAliases（Gate 1：衍生板可按需省略 gfx0 仍共用同一固件！）:
-("gfx2d", Gfx2dFamily.Ref),
+Alias.Optional("gfx2d", "gfx0"),
 ```
 
 ```csharp
 // 无头板（CONFIG_OS_DISPLAY=n）如 ics-stm32h723zg — 完全相同的 1 行！
-Stm32H7Dma2d.Create("gfx0", H723, H723.DMA2D),
+new Dma2d("gfx0", H723.DMA2D),
 
 // 预留模式（主板未声明，供衍生板启用）:
-AlsoSupport = [ Stm32H7Dma2d.Support() ],
+AlsoSupport = [ Dma2d.Support() ],
 ```
 
 ---
@@ -1727,11 +1715,11 @@ disp.Present(ref fb.Raw, default, OsDisplayPresentMode.Sync, ct, deadlineMs: 100
 
 | 工作包 | 核心范围与产物 | 验收门槛 |
 | --- | --- | --- |
-| **WP1：共享表面契约（Delete-First）** | 新增 `surface.h`、`backend/surface.h`、`core/surface.c`（`32 B` `os_surface` 无 `_dma_addr`、`_cpu_band_croppable`、`OS_SURFACE_DEVICE_MANAGED`、两步 `resolve_range` `wrap_ro`、无 `zero_init`）；升级 `display.h` / `backend/display.h` / `display_storage.h` / `display.c` / `stm32h7_ltdc.c`（`:288,:293,:359,:768` 4 行） / `typed_display_test_main.c` / `test_display_family.c`（更新 `:580-584` 惰性断言 & `:595` 改用 `os_surface_wrap_ro()`） / `tests/CMakeLists.txt:65-72` / `DisplayFamily.cs` / `DisplayFamilyChecks.cs` | `test_display_family`（ASan）与 `DisplayFamilyChecks` 全绿 |
-| **WP2：`OS_FAMILY_GFX2D` 核内族层** | `types.h`（`18u` / `20u`）；新增 `gfx2d.h`（6 个 `static inline`）、`backend/gfx2d.h`（`OS_PENDING`/`OS_OK`）、`backend/gfx2d_storage.h`、`drivers/typed/gfx2d/{gfx2d.c, CSConfig.cs, Kconfig, family.cmake}`；`drivers/typed/{CSConfig.cs, Kconfig, CMakeLists.txt}` 注册（`boot.c` **0 行**）；可选 `typed_uart_test_main.c:91` `family_label()` | `-Wall -Wextra -Werror` 零警告 |
-| **WP3：CSConfig 族包 + STM32H7 后端** | 新增 `Gfx2dFamily.cs`、`Stm32H7Dma2dNode.cs`（`stm32h7_irq`, `hal_periph_clk=0UL`, `DMA2D_BASE`）、`stm32h7_dma2d.{h,c}`（`#ifdef USE_HAL_DRIVER`、100% HAL + `LL_DMA2D_Get*` 探针、`stm32h7_ll_bus_clock_control` 故障复位、`__DSB()` 退中断）；更新 `Stm32H7Chip.cs`、`Stm32H7BaseRoutes.cs`、`Resources.cs`、`STM32H7.cs`、`Stm32H7OspiFlashNode.cs`、`stm32h7_memory.c`（`KRN_HEAP` + `_Static_assert`）、`stm32h7xx_hal_conf.h`、`chip/CMakeLists.txt`、`h7/CSConfig.cs`、`BlockFamilyChecks.cs:65-91`、`ics-stm32h743xi/board.cs` | 静态 grep 断言 `stm32h7_dma2d.c` 零 `WRITE_REG` / `MODIFY_REG` / 直接 `DMA2D->` 写操作 |
+| **WP1：共享表面契约（Delete-First）** | 新增 `surface.h`、`backend/surface.h`、`platform/surface.c`（`32 B` `os_surface` 无 `_dma_addr`、`_cpu_band_croppable`、`OS_SURFACE_DEVICE_MANAGED`、两步 `resolve_range` `wrap_ro`、无 `zero_init`）；升级 `display.h` / `backend/display.h` / `display_storage.h` / `display_internal.h` / `display_{core,commit,fb}.c` / `stm32h7_ltdc.c`（`:288,:293,:359,:768` 4 行） / `typed_display_test_main.c` / `test_display_family.c`（更新 `:580-584` 惰性断言 & `:595` 改用 `os_surface_wrap_ro()`） / `tests/CMakeLists.txt` / `DisplayFamily.cs` / `DisplayFamilyChecks.cs` | `test_display_family`（ASan）与 `DisplayFamilyChecks` 全绿 |
+| **WP2：`OS_FAMILY_GFX2D` 核内族层** | `types.h`（`18u` / `20u`）；新增 `gfx2d.h`（6 个 `static inline`）、`backend/gfx2d.h`（`OS_PENDING`/`OS_OK`）、`backend/gfx2d_storage.h`、`drivers/typed/gfx2d/{gfx2d.c, CSConfig.cs, Kconfig, family.cmake}`；`drivers/typed/{CSConfig.cs, Kconfig, CMakeLists.txt}` 注册（`boot.c` **0 行**）；由统一检视命令 `lsdev`（`apps/system/lsdev/lsdev_main.c`）动态解析族名 | `-Wall -Wextra -Werror` 零警告 |
+| **WP3：CSConfig 族包 + STM32H7 后端** | 新增 `Gfx2dFamily.cs`、`Dma2d.cs`（`stm32h7_irq`, `hal_periph_clk=0UL`, `DMA2D_BASE`）、`stm32h7_dma2d.{h,c}`（`#ifdef USE_HAL_DRIVER`、100% HAL + `LL_DMA2D_Get*` 探针、`stm32h7_ll_bus_clock_control` 故障复位、退中断 AN321 `__DSB()` 交由共享 `stm32h7_irq_trampoline()` 统一执行）；更新 `Stm32H7Chip.cs`、`Stm32H7BaseRoutes.cs`、`Resources.cs`、`STM32H7.cs`、`OspiFlash.cs`、`stm32h7_memory.c`（`KRN_HEAP` + `_Static_assert`）、`stm32h7xx_hal_conf.h`、`chip/CMakeLists.txt`、`h7/CSConfig.cs`、`BlockFamilyChecks.cs:65-91`、`modules/ICS/boards/ics-stm32h743xi/devicetree/board.cs` | 静态 grep 断言 `stm32h7_dma2d.c` 零 `WRITE_REG` / `MODIFY_REG` / 直接 `DMA2D->` 写操作 |
 | **WP4：Host 单测 + 真板测试应用** | 新增 `test_surface.c`、`test_gfx2d_family.c`（Clang ASan，覆盖同步 `OS_OK` 与异步 `OS_PENDING` 双模式 Mock）；新增 `Gfx2dFamilyChecks.cs`；新增 `apps/testing/typed_gfx2d_test/`（11 个子命令） | 全用例 100% PASS，ASan 0 leak / 0 UAF |
-| **WP5：三目标构建、门禁与 Gate B** | 构建 `ics-stm32h743xi`、`ics-stm32h723zg`、`sim:nsh`；跑 `python -B nuttx/tools/CSConfig/Tests/check_architecture_boundaries.py`、更新 `display-ltdc.md` / `ARCHITECTURE-OVERVIEW.md` / `API-INDEX.md` / `README.md` 后跑 `python -B nuttx/tools/check_typed_doc_symbols.py`；复核 `.su` 栈使用；执行 **Gate B 独立设计评审委员会复审（>= 9.0/10 APPROVE）** | 全绿 + Gate B 无条件 `APPROVE` |
+| **WP5：三目标构建、门禁与 Gate B** | 构建 `ics-stm32h743xi`、`ics-stm32h723zg`、`sim:nsh`；跑 `python -B nuttx/tools/CSConfig/Tests/check_architecture_boundaries.py`、更新 `display-ltdc.md` / `ARCHITECTURE-OVERVIEW.md` / `API-INDEX.md` / `README.md` 后跑 `python -B nuttx/tools/check_typed_doc_symbols.py`；复核 `.su` 栈使用；执行 **Gate B 独立设计评审委员会复审（>= 9.5/10 APPROVE）** | 全绿 + Gate B 无条件 `APPROVE` |
 
 ### 9.2 Host 自动化验证矩阵
 
@@ -1758,12 +1746,12 @@ disp.Present(ref fb.Raw, default, OsDisplayPresentMode.Sync, ct, deadlineMs: 100
 | `typed_gfx2d_test batch` | 一次提交 128 条混合命令，核对 `*out_completed == 128` 与单批 `fill(offscreen) -> blit(offscreen -> fb)` 0 中间同步 |
 | `typed_gfx2d_test bench` | `AXI_SRAM` & `SDRAM` 上 DMA2D vs CPU `memcpy`/`memset`/软件混合吞吐量（MB/s）与 LTDC 并发耗时（校核 `FILL ~12–17 ms`, `BLEND ~35–55 ms`） |
 | `typed_gfx2d_test coherency` | 实板核验 `CPU[10..20) + DMA2D[100..120)`、`CPU[200..210) + DMA2D[10..20)&[500..510)`、`wrap_rw + partial present` 与 `DMA2D -> CPU` 读回 0 失真 |
-| **`typed_gfx2d_test stress`** | **核心红线**：LTDC `1024×600 RGB888 @ 60.2 Hz` 连续翻页的同时，DMA2D 满载循环执行全屏 `FILL`/`BLIT`/`BLEND` + `A8` 字形批处理 **60 秒**（`deadline >= 100 ms`），断言 **`display.underrun_count == 0`、`display.tx_error_count == 0`、`gfx2d.error_count == 0`** |
+| **`typed_gfx2d_test stress`** | **核心红线**：LTDC `1024×600 RGB888 @ 59.995 Hz` 连续翻页的同时，DMA2D 满载循环执行全屏 `FILL`/`BLIT`/`BLEND` + `A8` 字形批处理 **60 秒**（`deadline >= 100 ms`），断言 **`display.underrun_count == 0`、`display.tx_error_count == 0`、`gfx2d.error_count == 0`** |
 | `typed_gfx2d_test lifecycle` | 20 轮双会话并发 `open -> alloc -> submit/abort -> close -> free`，核验 `sdram_heap` / `axi_heap` `alloc_count == 0` |
 
 ### 9.4 文档符号卫生说明
 
-实查 `nuttx/tools/check_typed_doc_symbols.py:161-166`：该脚本扫描 `ARCHITECTURE-OVERVIEW.md`、`API-INDEX.md`、`README.md` 及 `adr/*.md`，**不扫描 `designs/*.md`**，因此本设计文档不会在实现前破坏 CI 门禁，且全文**零引用**任何已删除的 v1 废弃符号。WP5 落地源码后同步更新顶层文档并执行 `python -B nuttx/tools/check_typed_doc_symbols.py`。
+实查 `nuttx/tools/check_typed_doc_symbols.py:193-199`：该脚本扫描 `ARCHITECTURE-OVERVIEW.md`、`API-INDEX.md`、`README.md`、`ROADMAP.md` 及 `adr/*.md`，**不扫描 `designs/*.md`**，因此本设计文档不会在实现前破坏 CI 门禁，且全文**零引用**任何已删除的 v1 废弃符号。WP5 落地源码后同步更新顶层文档并执行 `python -B nuttx/tools/check_typed_doc_symbols.py`。
 
 ---
 
@@ -1773,6 +1761,6 @@ disp.Present(ref fb.Raw, default, OsDisplayPresentMode.Sync, ct, deadlineMs: 100
 2. **零耦合共享表面 `<nuttx/typed/surface.h>`（Delete-First，`<= 32 B` 32-bit / `<= 40 B` 64-bit）**：彻底删除 `_dma_addr`（`os_display_present` 在线程态解析并存于 3 槽内部邮箱）；族无关 `OS_SURFACE_DEVICE_MANAGED` + `os_display_present()` 白名单根除扫描 UAF；两步 `os_dma_resolve_range()` `wrap_ro()` 拦截野指针；复用 `os_dma_alloc()` 内置清零+Clean（删除冗余 `zero_init`）；10 种显式内存字节序自描述 RGB/BGR+`A8` 格式 + 自然对齐（`1/2/4 B`，可写 `dst` 统一取 `max(eff_align, os_pixel_format_natural_align(fmt))`，多行 `src` 校验 `(height == 1u) || (stride_bytes % max(info.src_align_bytes, nat_align) == 0u)`）；`display` `fb_wrap` 由急切 Clean 升级为惰性 `CPU_DIRTY`。
 3. **双行带自动写域状态机（$C \cap H = \emptyset$ + `_cpu_band_croppable`）**：消灭冗余 `_domain` 影子字段与 `NO_CACHE_SYNC` 标志；`_cpu_band_croppable` 彻底封堵 `wrap_rw()` 与双 `map_cpu_rect()` 包围盒合并的漏 Clean 隐患；`map_cpu_rect()` 重叠时全量 `INVALIDATE(H)` 且禁用 `WRITE_DISCARD`；`sync_for_cpu_read()` 不跳过 `RW` 态；纯 DMA2D → LTDC **0 B Clean（< 1 µs）**。
 4. **六元代数命令联合 `os_gfx2d_cmd`（`40 B` 32-bit / `56 B` 64-bit）**：与 6 个 `static inline` 便捷函数（含 `os_gfx2d_blend_bg`）1:1 对称；直通 SrcOver 明确 $A_{\text{out}} = 0 \implies A = 0$ 且 RGB 由硬件定义（H743 Rev V Chrom-ART 实片除零饱和为 `0x00FFFFFF`），单级定点 **±1 LSB**、两级 `COMBINE_ALPHA` 截断 **±2 LSB**；溢出安全闭区间物理地址重叠检测（`OS_GFX2D_ERR_OVERLAP_HAZARD`）。
-5. **共享多会话 + `OS_PENDING`/`OS_OK` 迭代/ISR 链式批处理**：无限动态会话 + 5 级全序锁 `lifecycle_lock ≺ hw_owner ≺ g_gfx2d_registry.lock ≺ priv->lock ≺ st->lock` + `close()` 锁外排空可重试 + 单块快径零二次解析 + 多块逐块防 TOCTOU 重验 + 链式 `start()` 失败立即唤醒 + 上升沿单次 `abort` post + `abort_hw()` 后重读最终 `chunk_completed`。
-6. **100% 官方 ST `HAL_DMA2D_*` + `LL_DMA2D_Get*`（零裸寄存器）**：`probe()` 内置 pre-Rev-V 硅片能力回读探针（`LOM`/`MODE[2]`/`LO[15:0]`）Fail-Closed 拦截；`cfg_color_layer()` 优先判 `dst_is_xrgb`；`session_close()` 故障态先调加锁 `stm32h7_ll_bus_clock_control(..., true, true)` 避免二次 1 s 阻塞再 `HAL_DMA2D_DeInit()` 后关钟；全 6 位 `IFCR` 清标志（含 `TW`）+ `__DSB()` 退中断；记录 ES0392 §2.2.29 `OPFCCR.SB` 勘误；实测 `HCLK`；`stm32h7_irq` + `hal_periph_clk = 0UL` + `DMA2D_BASE`。
-7. **多主控三处同步 & LTDC 零 Underrun 共存**：`STM32H7_DMA2D_MASTER_ID = 11u` 同步写入 `Stm32H7Chip.cs`、`stm32h7_memory.c`（`STM32H7_KRN_HEAP_MASTERS_MASK` + `_Static_assert`）与 `Stm32H7OspiFlashNode.cs`（排除 `ITCM`/`DTCM`/`D3_SRAM4`）；`AXI INI5` 默认 QoS `0`、`nvicPriority = 11`、`deadTimeCycles` `0..255` 纯 DTB 可调、校准并发耗时（`FILL ~12–17 ms`, `BLEND ~35–55 ms`, `deadline >= 100 ms`）。
+5. **共享多会话 + `OS_PENDING`/`OS_OK` 迭代/ISR 链式批处理**：基于 `<drivers/typed/core/multi_session.h>`（`g_gfx2d_reg` + `os_typed_msess_gate` + `os_typed_wait_queue batch_waiters`）的无限动态会话 + 5 级全序锁 `gate.msess.lifecycle_lock ≺ gate.gate ≺ g_gfx2d_reg.reg.lock ≺ gate.msess.lock ≺ st->lock` + `close()` 锁外排空可重试（`OS_TYPED_MSESS_KEEP_CLOSING`）+ 单块快径零二次解析 + 多块逐块防 TOCTOU 重验 + 链式 `start()` 失败立即收割唤醒 + 上升沿单次 `abort` 收割 + `abort_hw()` 后重读最终 `chunk_completed`。
+6. **100% 官方 ST `HAL_DMA2D_*` + `LL_DMA2D_Get*`（零裸寄存器）**：`probe()` 内置 pre-Rev-V 硅片能力回读探针（`LOM`/`MODE[2]`/`LO[15:0]`）Fail-Closed 拦截；`cfg_color_layer()` 优先判 `dst_is_xrgb`；`session_close()` 故障态先调加锁 `stm32h7_ll_bus_clock_control(..., true, true)` 避免二次 1 s 阻塞再 `HAL_DMA2D_DeInit()` 后关钟；全 6 位 `IFCR` 清标志（含 `TW`），退中断 AN321 `__DSB()` 交由共享 `stm32h7_irq_trampoline()` 统一执行；记录 ES0392 §2.2.29 `OPFCCR.SB` 勘误；实测 `HCLK`；`stm32h7_irq` + `hal_periph_clk = 0UL` + `DMA2D_BASE`。
+7. **多主控三处同步 & LTDC 零 Underrun 共存**：`STM32H7_DMA2D_MASTER_ID = 11u` 同步写入 `Stm32H7Chip.cs`、`stm32h7_memory.c`（`STM32H7_KRN_HEAP_MASTERS_MASK` + `_Static_assert`）与 `OspiFlash.cs`（结合 `XspiFlashValidation.XipMasterMask`，排除 `ITCM`/`DTCM`/`D3_SRAM4`）；`AXI INI5` 默认 QoS `0`、`nvicPriority = 11`、`deadTimeCycles` `0..255` 纯 DTB 可调、校准并发耗时（`FILL ~12–17 ms`, `BLEND ~35–55 ms`, `deadline >= 100 ms`）。

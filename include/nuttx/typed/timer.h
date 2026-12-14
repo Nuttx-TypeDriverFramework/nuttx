@@ -12,7 +12,6 @@ extern "C" {
 struct os_device_desc;
 
 #define OS_TIMER_DUTY_PPM_MAX UINT32_C(1000000)
-#define OS_TIMER_FREQ_HZ(hz)  (UINT64_C(1000000000) / (uint64_t)(hz))
 
 typedef struct os_timer
 {

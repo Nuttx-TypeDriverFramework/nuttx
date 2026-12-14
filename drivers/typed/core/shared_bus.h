@@ -20,14 +20,22 @@ typedef struct os_typed_shared_bus_ops
 
 typedef struct os_typed_shared_bus
 {
-  os_typed_msess_dev             msess;         /* First member; carries initialized */
-  os_typed_fifo_gate             gate;          /* Fair FIFO gate (tag = (uintptr_t)sess) */
-  sem_t                          xfer_done_sem; /* SEM_PRIO_NONE; pinned via msess.lifecycle_ref */
+  os_typed_msess_gate            gate_dev;         /* First member; msess + FIFO gate */
+  sem_t                          xfer_done_sem;    /* SEM_PRIO_NONE; pinned via lifecycle_ref */
   const os_typed_shared_bus_ops *bus_ops;
   os_result                      xfer_status;
-  bool                           xfer_active;   /* true only during IRQ/DMA step */
-  volatile bool                  poll_abort;    /* __atomic_store/load; const volatile bool* ABI */
+  bool                           xfer_active;      /* true only during IRQ/DMA step */
+  volatile bool                  poll_abort;       /* __atomic_store/load; const volatile bool* ABI */
 } os_typed_shared_bus;
+
+static inline os_typed_shared_bus *os_typed_shared_bus_from_msess(
+  os_typed_msess_dev *dev)
+{
+  return dev != NULL
+           ? OS_CONTAINER_OF(OS_CONTAINER_OF(dev, os_typed_msess_gate, msess),
+                             os_typed_shared_bus, gate_dev)
+           : NULL;
+}
 
 static inline const volatile bool *os_typed_shared_bus_poll_abort_ptr(
   const os_typed_shared_bus *bus)
@@ -41,8 +49,8 @@ os_result os_typed_shared_bus_register_or_update(
   const os_typed_shared_bus_ops *bus_ops,
   uint32_t max_sessions,
   uint8_t domain,
-  os_typed_msess_update_fn update_locked_fn,
-  os_typed_msess_reg_ctx *ctx);
+  const os_typed_msess_reg_ops *reg_ops,
+  os_typed_cb_ctx *ctx);
 
 os_result os_typed_shared_bus_acquire_gate(os_typed_shared_bus *bus,
                                            os_typed_msess_node *sess,

@@ -131,6 +131,8 @@ public sealed partial class ConvertedConfig
                 if (hint > rank) { rank = hint; origin = "implied"; }
             }
             int floor = ReadFloor(name, implied: false);
+            if (HardwareFacts?.Requirements.TryGetValue(name, out var hwReq) == true && hwReq.Required)
+                floor = Math.Max(floor, 2);
             if (floor > 0 && floor >= rank) origin = "rule";
             rank = Math.Max(rank, floor);
             value = RuleContext.Tri(rank == 1 && (type == "bool" || !Modules) ? 2 : rank);

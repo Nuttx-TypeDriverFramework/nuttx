@@ -1,10 +1,7 @@
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
 #include <drivers/typed/core/internal.h>
 #include <nuttx/typed/waitset.h>
-#include <stdatomic.h>
 #include <string.h>
 
 #define OS_WAITSET_MAGIC UINT32_C(0x57534554) /* 'WSET' */
@@ -18,7 +15,7 @@ typedef struct waitset_waiter
 typedef struct waitset_entry_priv
 {
   _Alignas(8) uint64_t       user_key;       /* 0..7 */
-  _Atomic(os_waitset *)      ws;             /* 8..11 (32b) / 8..15 (64b) */
+  os_waitset                *ws;             /* 8..11 (32b) / 8..15 (64b); __atomic_* */
   struct waitset_entry_priv *ready_next;     /* 12..15 (32b) / 16..23 (64b) */
   struct waitset_entry_priv *ready_prev;     /* 16..19 (32b) / 24..31 (64b) */
   uint32_t                   source_kind;    /* 20..23 (32b) / 32..35 (64b) */
@@ -36,7 +33,7 @@ typedef struct waitset_priv
   waitset_entry_priv *ready_tail;     /* 4 B / 8 B */
   waitset_waiter     *waiters_head;   /* 4 B / 8 B */
   waitset_waiter     *waiters_tail;   /* 4 B / 8 B */
-  _Atomic uint32_t    magic;          /* 4 B */
+  uint32_t            magic;          /* 4 B; __atomic_* */
   uint32_t            bound_count;    /* 4 B */
   uint32_t            ready_count;    /* 4 B */
   uint32_t            active_waiters; /* 4 B */
@@ -49,9 +46,9 @@ typedef struct waitset_priv
 
 _Static_assert(offsetof(waitset_waiter, base) == 0u,
                "waitset_waiter.base must be the first member");
-_Static_assert(sizeof(_Atomic uint32_t) == sizeof(uint32_t) &&
-               sizeof(_Atomic(os_waitset *)) == sizeof(os_waitset *),
-               "C11 atomics must remain native lock-free word sizes");
+_Static_assert(sizeof(((waitset_priv *)0)->magic) == sizeof(uint32_t) &&
+               sizeof(((waitset_entry_priv *)0)->ws) == sizeof(os_waitset *),
+               "waitset atomic fields must remain native lock-free word sizes");
 _Static_assert(sizeof(waitset_priv) <= sizeof(os_waitset) &&
                _Alignof(waitset_priv) <= _Alignof(os_waitset),
                "os_waitset storage too small or under-aligned for waitset_priv");
@@ -89,15 +86,13 @@ static inline bool ws_lock_valid(os_waitset *ws,
     }
 
   priv = ws_priv(ws);
-  if (atomic_load_explicit(&priv->magic, memory_order_acquire) !=
-      OS_WAITSET_MAGIC)
+  if (__atomic_load_n(&priv->magic, __ATOMIC_ACQUIRE) != OS_WAITSET_MAGIC)
     {
       return false;
     }
 
   flags = spin_lock_irqsave(&priv->lock);
-  if (atomic_load_explicit(&priv->magic, memory_order_acquire) !=
-      OS_WAITSET_MAGIC)
+  if (__atomic_load_n(&priv->magic, __ATOMIC_ACQUIRE) != OS_WAITSET_MAGIC)
     {
       spin_unlock_irqrestore(&priv->lock, flags);
       return false;
@@ -114,7 +109,7 @@ static inline bool entry_lock_valid(os_waitset_entry *entry,
                                     irqstate_t *out_flags)
 {
   waitset_entry_priv *ep = entry_priv(entry);
-  os_waitset *ws = atomic_load_explicit(&ep->ws, memory_order_acquire);
+  os_waitset *ws = __atomic_load_n(&ep->ws, __ATOMIC_ACQUIRE);
   waitset_priv *priv;
   irqstate_t flags;
 
@@ -123,7 +118,7 @@ static inline bool entry_lock_valid(os_waitset_entry *entry,
       return false;
     }
 
-  if (atomic_load_explicit(&ep->ws, memory_order_acquire) != ws)
+  if (__atomic_load_n(&ep->ws, __ATOMIC_ACQUIRE) != ws)
     {
       spin_unlock_irqrestore(&priv->lock, flags);
       return false;
@@ -336,7 +331,7 @@ os_result os_waitset_init(os_waitset *ws)
   memset(ws, 0, sizeof(*ws));
   priv = ws_priv(ws);
   spin_lock_init(&priv->lock);
-  atomic_store_explicit(&priv->magic, OS_WAITSET_MAGIC, memory_order_release);
+  __atomic_store_n(&priv->magic, OS_WAITSET_MAGIC, __ATOMIC_RELEASE);
   return OS_RESULT_OK;
 }
 
@@ -361,7 +356,7 @@ os_result os_waitset_destroy(os_waitset *ws)
       return os_core_res(OS_BUSY);
     }
 
-  atomic_store_explicit(&priv->magic, 0u, memory_order_release);
+  __atomic_store_n(&priv->magic, 0u, __ATOMIC_RELEASE);
   spin_unlock_irqrestore(&priv->lock, irq_flags);
   return OS_RESULT_OK;
 }
@@ -412,9 +407,8 @@ os_result os_waitset_attach(os_waitset *ws,
     }
 
   ep = entry_priv(entry);
-  if (!atomic_compare_exchange_strong_explicit(&ep->ws, &expected_ws, ws,
-                                               memory_order_acq_rel,
-                                               memory_order_acquire))
+  if (!__atomic_compare_exchange_n(&ep->ws, &expected_ws, ws, false,
+                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
     {
       spin_unlock_irqrestore(&priv->lock, irq_flags);
       return os_core_res(OS_ALREADY_EXISTS);
@@ -461,7 +455,7 @@ os_result os_waitset_detach(os_waitset_entry *entry)
     }
 
   clear_entry_fields_except_ws(ep);
-  atomic_store_explicit(&ep->ws, NULL, memory_order_release);
+  __atomic_store_n(&ep->ws, NULL, __ATOMIC_RELEASE);
   spin_unlock_irqrestore(&priv->lock, irq_flags);
   return OS_RESULT_OK;
 }
@@ -531,6 +525,42 @@ os_result os_waitset_rearm(os_waitset_entry *entry)
   return OS_RESULT_OK;
 }
 
+static bool try_harvest_or_fail_locked(waitset_priv *priv,
+                                       os_waitset_event *out_events,
+                                       uint32_t max_events,
+                                       os_deadline deadline,
+                                       uint32_t *out_count,
+                                       os_typed_waiter **out_relay,
+                                       os_result *out_res)
+{
+  uint32_t count;
+
+  if (priv->aborted)
+    {
+      *out_count = 0u;
+      *out_res = os_core_res(OS_CANCELLED);
+      return true;
+    }
+
+  count = harvest_and_relay_locked(priv, out_events, max_events, out_relay);
+  if (count > 0u)
+    {
+      *out_count = count;
+      *out_res = OS_RESULT_OK;
+      return true;
+    }
+
+  if (deadline.monotonic_ns == 0u || os_typed_deadline_expired(deadline))
+    {
+      *out_count = 0u;
+      *out_res = os_core_res(OS_TIMEOUT);
+      return true;
+    }
+
+  *out_count = 0u;
+  return false;
+}
+
 os_result os_waitset_wait(os_waitset *ws,
                           os_waitset_event *out_events,
                           uint32_t max_events,
@@ -542,7 +572,7 @@ os_result os_waitset_wait(os_waitset *ws,
   os_typed_waiter *relay = NULL;
   os_result ret = OS_RESULT_OK;
   irqstate_t irq_flags;
-  uint32_t count;
+  uint32_t count = 0u;
 
   if (os_typed_in_bad_thread_context())
     {
@@ -566,25 +596,13 @@ os_result os_waitset_wait(os_waitset *ws,
       return os_core_res(OS_INVALID_ARGUMENT);
     }
 
-  if (priv->aborted)
-    {
-      spin_unlock_irqrestore(&priv->lock, irq_flags);
-      return os_core_res(OS_CANCELLED);
-    }
-
-  count = harvest_and_relay_locked(priv, out_events, max_events, &relay);
-  if (count > 0u)
+  if (try_harvest_or_fail_locked(priv, out_events, max_events, deadline,
+                                 &count, &relay, &ret))
     {
       spin_unlock_irqrestore(&priv->lock, irq_flags);
       os_typed_wq_post(relay);
       *out_count = count;
-      return OS_RESULT_OK;
-    }
-
-  if (deadline.monotonic_ns == 0u || os_typed_deadline_expired(deadline))
-    {
-      spin_unlock_irqrestore(&priv->lock, irq_flags);
-      return os_core_res(OS_TIMEOUT);
+      return ret;
     }
 
   if (priv->active_waiters == UINT32_MAX)
@@ -607,22 +625,9 @@ os_result os_waitset_wait(os_waitset *ws,
     }
 
   irq_flags = spin_lock_irqsave(&priv->lock);
-  if (priv->aborted)
+  if (try_harvest_or_fail_locked(priv, out_events, max_events, deadline,
+                                 &count, &relay, &ret))
     {
-      ret = os_core_res(OS_CANCELLED);
-      goto out_unlock;
-    }
-
-  count = harvest_and_relay_locked(priv, out_events, max_events, &relay);
-  if (count > 0u)
-    {
-      ret = OS_RESULT_OK;
-      goto out_unlock;
-    }
-
-  if (os_typed_deadline_expired(deadline))
-    {
-      ret = os_core_res(OS_TIMEOUT);
       goto out_unlock;
     }
 

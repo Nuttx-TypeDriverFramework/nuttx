@@ -23,7 +23,7 @@
   - 16-bit 定时器 `ARR_MAX = 65534`（`0xFFFE`）零毛刺 100% 满占空比；
   - `UDIS = 1` 原子调频+占空比更新（仅限 `period_mutable = true` 的独占 TIM）；
   - 通用/高级 TIM 停波强钳位安全空闲电平；
-  - **纯非阻塞寄存器控制，零中断、零 `os_pwm_listener`、零 `abort`，`os_pwm_close(os_pwm pwm)` 不带 `os_deadline`**。
+  - **纯非阻塞寄存器控制，零中断、零 `os_pwm_listener`、零 `abort`，`os_pwm_close(os_pwm pwm, os_deadline deadline)` 遵守全族统一截止期签名以安全排空并对称收口**。
 - **二期电力电子与电机联动扩展（明确迁出，一期零冗余字段）**：
   - 互补输出 `CHxN`、硬件死区 `DTG`、中心对齐（`Center-Aligned`）、硬件刹车 `BKIN/BKIN2`（`BDTR.AOE = 0` 锁存 + `os_pwm_listener` + `os_pwm_clear_fault`）；
   - 同 TIM 多通道批量原子更新组 `os_pwm_group` + `TIM1_TRGO -> ADC1` 三相电机电流环联动；
@@ -37,7 +37,7 @@
   - 零 `void*`、零内核浮点、带代际号值句柄 `os_pwm`（强制 `_Static_assert(sizeof(os_pwm) == 4u)` 与 `OS_PWM_INVALID`）、单通道单会话独占；
   - 强制标配 `os_pwm_open_path(const char *path, os_pwm *out)`，供未来 C# NativeAOT 通过 CSConfig 生成的 `Devices.g.cs` UTF-8 路径零胶水直调；
   - **`os_pwm_info`（静态 `timer_clk_hz` / `polarity` / `idle_level` / `period_mutable`）与 `os_pwm_state`（动态 `actual_period_ns` / `actual_pulse_ns` / `actual_duty_ppm` / `resolution_steps` / `running`）严格分家**，彻底删掉无用 `bool open` 字段；
-  - **遵守 `close()` 二元铁律**：一期 PWM 为纯非阻塞寄存器控制且无 `abort`，`os_pwm_close(os_pwm pwm)` **不带 `os_deadline`**；
+  - **遵守 `close()` 统一截止期铁律**：`os_pwm_close(os_pwm pwm, os_deadline deadline)` 统一携带 `os_deadline` 参数，以与全平台外设族保持签名对称并安全排空在途操作；
   - 统一参数顺序：`handle`, 输入参数..., 输出缓冲/指针...。
 - **硬件无毛刺与安全铁律**：
   - 周期统一用 **`uint64_t period_ns`**（兼容 200 kHz+ 开关电源到 32-bit TIM 超长 15 s 周期）；
@@ -106,10 +106,10 @@ typedef struct os_pwm_state
   bool     running;
 } os_pwm_state;
 
-/* 生命周期（纯非阻塞寄存器控制，无 abort，close 不带 deadline） */
+/* 生命周期（单通道独占；close 统一携带 os_deadline 以安全排空在途操作） */
 os_result os_pwm_open(const os_pwm_alias *alias, os_pwm *out);
 os_result os_pwm_open_path(const char *path, os_pwm *out);
-os_result os_pwm_close(os_pwm pwm);
+os_result os_pwm_close(os_pwm pwm, os_deadline deadline);
 
 /* 启停与占空比 */
 os_result os_pwm_start(os_pwm pwm);
@@ -195,7 +195,7 @@ var tim6 = Stm32H7Tim.CreateTrigger("tim6", H723, ClockPlan, H723.TIM6, triggerH
 
 ## 6. 已拍板架构决策（Locked Decisions）
 
-1. **一期极致瘦身**：锁定一期仅落地 `Stm32H7Tim`（`OS_FAMILY_NONE`, Stage 20）+ 单通道通用 PWM（`OS_FAMILY_PWM`, Stage 30：`duty_ppm` + `pulse_ns`、`polarity`、`idle_level`、`ARR_MAX = 65534` 零毛刺 100%、`UDIS` 原子调频、安全强钳位停波）；零中断、零 `listener`、`os_pwm_close(os_pwm pwm)` 不带 `os_deadline`。
+1. **一期极致瘦身**：锁定一期仅落地 `Stm32H7Tim`（`OS_FAMILY_NONE`, Stage 20）+ 单通道通用 PWM（`OS_FAMILY_PWM`, Stage 30：`duty_ppm` + `pulse_ns`、`polarity`、`idle_level`、`ARR_MAX = 65534` 零毛刺 100%、`UDIS` 原子调频、安全强钳位停波）；零中断、零 `listener`、`os_pwm_close(os_pwm pwm, os_deadline deadline)` 遵守全族统一截止期签名。
 2. **电力电子与电机联动划入二期**：互补 `CHxN`、死区 `DTG`、中心对齐、`BKIN/BKIN2` 刹车（`AOE = 0` 锁存）、`os_pwm_listener`、`clear_fault` 整体迁入二期，与 `os_pwm_group` + `TIM1_TRGO -> ADC1` 电流环同步闭环。
 3. **周期位宽与 100% 零毛刺**：锁定 `uint64_t period_ns`；16-bit TIM 约束 `ARR_MAX = 65534`，统一以 `CCR = ARR + 1` 实现 UEV 边界无毛刺 100% 输出。
 4. **全芯片共享 `Stm32H7Tim` 与容量治理**：显式 `Stm32H7Tim` + `Stm32H7Pwm` 双层拓扑；`Stm32H7Tim` 通过 `Firmware.Capacity` 按 `DriverRef` 管控静态池上限，并作为全芯片共享定时器宿主供 `OS_FAMILY_ADC_STREAM` 通过 `CRefNode` 复用。

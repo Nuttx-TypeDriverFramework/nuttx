@@ -64,11 +64,14 @@ public sealed partial class ConfigWorkspace
         }
     }
 
-    private static string ResolveProjectInitScript()
+    internal static string ResolveProjectInitScript()
     {
-        string inRepo = Path.Combine(NuttXSidecarProvider.DefaultRepoRoot, "nuttx", "tools", "CSConfig", "ProjectInit", "project.py");
-        if (File.Exists(inRepo))
-            return inRepo;
+        if (NuttXSidecarProvider.TryResolveDefaultRepoRoot() is { } repoRoot)
+        {
+            string inRepo = Path.Combine(repoRoot, "nuttx", "tools", "CSConfig", "ProjectInit", "project.py");
+            if (File.Exists(inRepo))
+                return inRepo;
+        }
 
         for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
         {
@@ -80,7 +83,9 @@ public sealed partial class ConfigWorkspace
                 return viaTools;
         }
 
-        throw new FileNotFoundException("Cannot locate ProjectInit/project.py for portable project resolution.", inRepo);
+        throw new FileNotFoundException(
+            "Cannot locate ProjectInit/project.py for portable project resolution.",
+            Path.Combine(AppContext.BaseDirectory, "ProjectInit", "project.py"));
     }
 
     private static string FindPythonExecutable()

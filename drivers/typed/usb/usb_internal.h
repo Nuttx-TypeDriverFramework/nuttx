@@ -1,12 +1,19 @@
 #ifndef __DRIVERS_TYPED_USB_USB_INTERNAL_H
 #define __DRIVERS_TYPED_USB_USB_INTERNAL_H
 
-#include <drivers/typed/core/internal.h>
+#include <drivers/typed/platform/platform_internal.h>
+#include <drivers/typed/usb/usb_ep_halt_internal.h>
 #include <nuttx/typed/backend/usb_dev.h>
 #include <nuttx/typed/backend/usb_dev_storage.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#ifdef CONFIG_OS_DMA
+#  define USB_DEV_HAVE_DMA 1
+#else
+#  define USB_DEV_HAVE_DMA 0
+#endif
 
 _Static_assert(sizeof(os_usb_device_state) == 1u ||
                sizeof(os_usb_device_state) == 2u ||
@@ -29,20 +36,17 @@ typedef struct usb_dev_event_waiter
   bool                         reset_aborted;
 } usb_dev_event_waiter;
 
-#define USB_DEV_SYNC_LOCK_MAGIC UINT32_C(0x5553424C)
-
 typedef struct usb_dev_sync_priv
 {
+  os_typed_dev_sync     sync;            /* MUST remain first member */
   spinlock_t            lock;
-  os_typed_session      session;
   os_typed_pi_lock      lifecycle_lock;
-  os_typed_drain_ref    bus_ref;   /* ISR upcalls + non-EP0 DMA prepare/release */
-  os_typed_drain_ref    port_ref;  /* Lifecycle/waiter callers + ISR get_info() */
-  os_typed_reg_node     reg_node;
+  os_typed_drain_ref    bus_ref;         /* ISR upcalls + non-EP0 DMA prepare/release */
+  os_typed_drain_ref    port_ref;        /* Lifecycle/waiter callers + ISR get_info() */
   os_typed_watcher_list watchers;
   usb_dev_event_waiter *waiters_head;
   uint32_t              last_event_mask;
-  uint32_t              lock_inited; /* USB_DEV_SYNC_LOCK_MAGIC once initialized */
+  bool                  port_lock_ready;
 } usb_dev_sync_priv;
 
 static inline os_result usb_dev_res(uint16_t code)
@@ -65,6 +69,15 @@ static inline os_usb_dev_port *usb_dev_port_from_priv(usb_dev_sync_priv *priv)
   return (os_usb_dev_port *)(uintptr_t)(
     (uintptr_t)priv - offsetof(struct os_usb_dev_port, sync_storage));
 }
+
+static inline os_usb_dev_port *usb_dev_port_from_sync(os_typed_dev_sync *sync)
+{
+  return usb_dev_port_from_priv(OS_CONTAINER_OF(sync, usb_dev_sync_priv, sync));
+}
+
+os_result usb_dev_dma_release(os_dma_mapping *map,
+                              bool complete,
+                              uint32_t valid_bytes);
 
 /* Unified atomic accessors (ALL reads/writes of phase, state, speed use these) */
 
@@ -118,25 +131,7 @@ static inline bool usb_dev_is_connected(const os_usb_dev_port *port)
          usb_dev_phase_load_acq(port) == OS_USB_DEV_PHASE_CONNECTED;
 }
 
-static inline bool usb_dev_bus_enter(os_usb_dev_port *port)
-{
-  usb_dev_sync_priv *priv;
-  irqstate_t flags;
-  bool ok;
-
-  if (port == NULL ||
-      usb_dev_phase_load_acq(port) != OS_USB_DEV_PHASE_CONNECTED)
-    {
-      return false;
-    }
-
-  priv = usb_dev_priv(port);
-  flags = spin_lock_irqsave(&priv->lock);
-  ok = (usb_dev_phase_load_rlx(port) == OS_USB_DEV_PHASE_CONNECTED) &&
-       os_typed_drain_try_enter_locked(&priv->bus_ref);
-  spin_unlock_irqrestore(&priv->lock, flags);
-  return ok;
-}
+bool usb_dev_bus_enter(os_usb_dev_port *port);
 
 static inline void usb_dev_bus_leave(os_usb_dev_port *port)
 {
@@ -154,52 +149,30 @@ static inline os_usb_ep_slot *usb_dev_ep_slot_ptr(os_usb_dev_port *port,
   return is_in ? &port->ep_in[ep_num] : &port->ep_out[ep_num];
 }
 
-static inline bool usb_dev_ep_ready_locked(const os_usb_dev_port *port,
-                                           bool is_in,
-                                           uint8_t ep_num)
+bool usb_dev_ep_ready_locked(const os_usb_dev_port *port,
+                             bool is_in,
+                             uint8_t ep_num);
+void usb_dev_ep0_abort_locked(os_usb_dev_port *port,
+                              bool abort_in,
+                              bool abort_out);
+
+static inline void usb_dev_sat_inc_ep_error_locked(os_usb_dev_port *port)
 {
-  const os_usb_ep_slot *slot;
-
-  if (port == NULL ||
-      usb_dev_phase_load_rlx(port) != OS_USB_DEV_PHASE_CONNECTED ||
-      port->hw == NULL || port->hw->ops == NULL)
+  if (port->ep_error_count < UINT32_MAX)
     {
-      return false;
-    }
-
-  if (ep_num == 0u)
-    {
-      return true;
-    }
-
-  slot = is_in ? &port->ep_in[ep_num] : &port->ep_out[ep_num];
-  return slot->hw_open && slot->owner != NULL;
-}
-
-static inline void usb_dev_ep0_abort_locked(os_usb_dev_port *port,
-                                            bool abort_in,
-                                            bool abort_out)
-{
-  if (port != NULL &&
-      usb_dev_phase_load_rlx(port) != OS_USB_DEV_PHASE_UNINIT &&
-      port->hw != NULL && port->hw->ops != NULL &&
-      port->hw->ops->ep_abort != NULL)
-    {
-      if (abort_in)
-        {
-          port->hw->ops->ep_abort(port->hw, os_usb_ep_addr_in(0u));
-        }
-      if (abort_out)
-        {
-          port->hw->ops->ep_abort(port->hw, os_usb_ep_addr_out(0u));
-        }
+      port->ep_error_count++;
     }
 }
 
-/* Internal helpers implemented in usb_dev.c (shared with usb_ep0.c) */
+/* Internal helpers implemented in usb_dev.c */
 
+os_result usb_dev_dma_sync(uintptr_t cpu_addr,
+                           size_t len,
+                           os_dma_sync_op op);
+os_result usb_dev_ep0_invalidate_rx_chunk(const os_usb_dev_port *port,
+                                          uint32_t off,
+                                          uint32_t len);
 void usb_dev_notify_events(os_usb_dev_port *port, uint32_t events);
-void usb_dev_close_all_non_ep0(os_usb_dev_port *port);
 os_result usb_dev_arm_setup(os_usb_dev_port *port);
 os_result usb_dev_ep0_tx(os_usb_dev_port *port,
                          const uint8_t *buf,
@@ -213,9 +186,27 @@ os_usb_function *usb_dev_find_function_by_iface(const os_usb_dev_port *port,
 os_usb_function *usb_dev_find_function_by_ep(const os_usb_dev_port *port,
                                              uint8_t ep_addr);
 
+/* Internal non-EP0 slot helpers implemented in usb_dev_ep.c */
+
+void usb_dev_detach_slot_locked(os_usb_dev_port *port,
+                                bool is_in,
+                                uint8_t ep_num,
+                                bool pin_bus_ref,
+                                os_dma_mapping *out_map,
+                                bool *out_has_bus_ref);
+void usb_dev_close_all_non_ep0(os_usb_dev_port *port);
+os_result usb_dev_ep_feature_halt_ep0(
+  os_usb_dev_port *port,
+  uint8_t ep_addr,
+  bool set,
+  os_usb_function **out_owner,
+  void (**out_clear_cb)(os_usb_function *fn, uint8_t ep_addr));
+
 /* EP0 state machine entrypoints implemented in usb_ep0.c */
 
-void usb_ep0_reset_locked(os_usb_dev_port *port, bool clear_setup_armed);
+void usb_ep0_reset_locked(os_usb_dev_port *port,
+                          bool clear_setup_armed,
+                          bool restore_pending_addr);
 void usb_ep0_stall(os_usb_dev_port *port);
 void usb_ep0_handle_setup(os_usb_dev_port *port, const uint8_t setup_8b[8]);
 void usb_ep0_on_in_done(os_usb_dev_port *port, uint32_t xferred);

@@ -85,7 +85,7 @@ public sealed record CBytes(byte[] Data, uint MaxBytes = 0u) : CValue
 public sealed record CIdent(string Name, string? Header = null, ulong? NumericValue = null, CIntKind NumericKind = CIntKind.U32) : CValue;
 public sealed record CField(string Name, CValue Value);
 public sealed record CStruct(CType Type, IReadOnlyList<CField> Fields) : CValue;
-public sealed record CArray(CType Element, IReadOnlyList<CValue> Items) : CValue;
+public sealed record CArray(CType Element, IReadOnlyList<CValue> Items, string? CountField = null) : CValue;
 
 public sealed record CNull : CValue
 {

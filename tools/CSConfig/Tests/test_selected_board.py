@@ -113,9 +113,8 @@ internal sealed class NativeRule : Menu
             self.assertNotIn("snapshot", saved_doc)
             self.assertNotIn("definitionId", saved_doc["project"])
             self.assertEqual(saved_doc["project"]["board"], {"id": "LabBoards.lab-h723", "profile": "nsh"})
-            diag_doc = json.loads((build / "config-snapshot.json").read_text(encoding="utf-8"))
-            rule = diag_doc["symbols"]["CONFIG_SOURCE_REQUIRED"]
-            self.assertEqual(rule["reasons"][0]["location"], "modules/ST.stm32h7/source-check/CSConfig.cs:11")
+            # External save-user ("Save As...") must not pollute build/config-snapshot.json (U6-F2).
+            self.assertFalse((build / "config-snapshot.json").exists())
 
             published = build / "generated/typed"
             dt_export = ["cmake", "--build", str(build), "--target", "devicetree"]
@@ -158,6 +157,9 @@ internal sealed class NativeRule : Menu
             self.assertIn("lab_uart", decoded["root"]["nodes"]["devices"]["nodes"])
 
             subprocess.run(cfg_export, env=env, check=True)
+            diag_doc = json.loads((build / "config-snapshot.json").read_text(encoding="utf-8"))
+            rule = diag_doc["symbols"]["CONFIG_SOURCE_REQUIRED"]
+            self.assertEqual(rule["reasons"][0]["location"], "modules/ST.stm32h7/source-check/CSConfig.cs:11")
             config = build / ".config"
             header = build / "include/nuttx/config.h"
             self.assertIn("CONFIG_SYSTEM_DD=y", config.read_text())

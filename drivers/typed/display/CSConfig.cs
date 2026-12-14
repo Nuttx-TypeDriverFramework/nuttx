@@ -9,16 +9,19 @@ internal sealed class DisplayMenu : Menu
 
     internal DisplayMenu()
     {
-        OsDisplay = this.Config<bool>("OS_DISPLAY")
-            .Default(false);
-
-        if (OsDisplay.Value)
+        if (Symbols.OsDma.Value)
         {
-            OsDisplayMaxDirtyRects = this.Config<int>("OS_DISPLAY_MAX_DIRTY_RECTS")
-                .Prompt("Display dirty-rect full-frame coalescing threshold")
-                .Default(16)
-                .Range(static () => RuleValue.From("1"), static () => RuleValue.From("64"))
-                .Help("Dirty rectangle count above which OS_FAMILY_DISPLAY automatically coalesces cache maintenance into a single full-frame clean.");
+            OsDisplay = this.Config<bool>("OS_DISPLAY")
+                .Default(false);
+
+            if (OsDisplay.Value)
+            {
+                OsDisplayMaxDirtyRects = this.Config<int>("OS_DISPLAY_MAX_DIRTY_RECTS")
+                    .Prompt("Display dirty-rect full-frame coalescing threshold")
+                    .Default(16)
+                    .Range(static () => RuleValue.From("1"), static () => RuleValue.From("64"))
+                    .Help("Dirty rectangle count above which OS_FAMILY_DISPLAY automatically coalesces cache maintenance into a single full-frame clean.");
+            }
         }
     }
 }

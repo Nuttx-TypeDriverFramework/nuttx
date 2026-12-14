@@ -1,3 +1,4 @@
+#include <nuttx/config.h>
 #include "dma_internal.h"
 
 #include <string.h>
@@ -61,7 +62,8 @@ static os_result dma_alloc_bounce_buf(uint8_t master_id, uint8_t dir,
                                       const os_cache_ops **out_cache_ops,
                                       uint8_t **out_cpu_buf,
                                       uintptr_t *out_bus_addr,
-                                      uint32_t *out_span)
+                                      uint32_t *out_span,
+                                      uint64_t *out_topo_seq)
 {
   uint32_t base_span;
   uint32_t alloc_align;
@@ -88,10 +90,11 @@ static os_result dma_alloc_bounce_buf(uint8_t master_id, uint8_t dir,
       uintptr_t bus_addr = 0u;
       size_t alloc_bytes = 0u;
       uint32_t span = base_span;
+      uint64_t snap_seq = 0ULL;
       os_result res;
 
       res = os_dma_priv_alloc(master_id, OS_DMA_ALLOC_FAST, (size_t)span,
-                              (size_t)alloc_align, &dma_buf, &bus_addr,
+                              (size_t)alloc_align, false, &dma_buf, &bus_addr,
                               &alloc_bytes);
       if (res.code != OS_OK)
         {
@@ -101,7 +104,8 @@ static os_result dma_alloc_bounce_buf(uint8_t master_id, uint8_t dir,
       memset(out_win, 0, sizeof(*out_win));
       if ((bus_addr % hw_align) != 0u ||
           !os_dma_priv_lookup_live_window_snapshot(
-            (uintptr_t)dma_buf, (size_t)span, out_win, out_cache_ops, NULL))
+            (uintptr_t)dma_buf, (size_t)span, out_win, out_cache_ops, NULL,
+            &snap_seq))
         {
           (void)os_dma_free(dma_buf);
           return dma_res(OS_ALIGNMENT_ERROR);
@@ -160,6 +164,10 @@ static os_result dma_alloc_bounce_buf(uint8_t master_id, uint8_t dir,
       *out_cpu_buf = dma_buf;
       *out_bus_addr = bus_addr;
       *out_span = span;
+      if (out_topo_seq != NULL)
+        {
+          *out_topo_seq = snap_seq;
+        }
       return OS_RESULT_OK;
     }
 
@@ -171,7 +179,8 @@ static os_result dma_commit_mapping(os_dma_mapping *out_mapping,
                                     uintptr_t bus_addr, uint32_t length,
                                     uint32_t dma_span,
                                     const os_memory_window *win, uint8_t dir,
-                                    uint8_t master_id, bool bounced)
+                                    uint8_t master_id, bool bounced,
+                                    uint64_t snap_seq)
 {
   irqstate_t flags = spin_lock_irqsave(&g_os_dma_lock);
 
@@ -182,6 +191,10 @@ static os_result dma_commit_mapping(os_dma_mapping *out_mapping,
   if (!g_os_dma_has_topology)
     {
       return dma_unlock_res(flags, OS_UNAVAILABLE);
+    }
+  if (os_dma_priv_topo_seq_locked() != snap_seq)
+    {
+      return dma_unlock_res(flags, OS_BUSY);
     }
   if (g_os_dma_active_mappings == UINT32_MAX)
     {
@@ -225,7 +238,7 @@ os_result os_dma_sync_range(uintptr_t cpu_addr, size_t len, os_dma_sync_op op)
 
   memset(&win, 0, sizeof(win));
   if (!os_dma_priv_lookup_live_window_snapshot(cpu_addr, len, &win,
-                                               &cache_ops, &has_topo))
+                                               &cache_ops, &has_topo, NULL))
     {
       return dma_res(has_topo ? OS_DMA_UNREACHABLE : OS_UNAVAILABLE);
     }
@@ -293,6 +306,7 @@ static os_result prepare_internal(uint8_t dir, uint8_t master_id,
   uint8_t *dma_buf = NULL;
   uint32_t dma_span = len;
   uint32_t align = align_bytes > 1u ? (uint32_t)align_bytes : 1u;
+  uint64_t snap_seq = 0ULL;
   bool reachable;
   bool hw_aligned;
   bool rx_unaligned;
@@ -314,7 +328,7 @@ static os_result prepare_internal(uint8_t dir, uint8_t master_id,
   memset(&caller_win, 0, sizeof(caller_win));
   if (!os_dma_priv_lookup_live_window_snapshot(caller_addr, (size_t)len,
                                                &caller_win, &cache_ops,
-                                               &has_topo))
+                                               &has_topo, &snap_seq))
     {
       return dma_res(has_topo ? OS_DMA_UNREACHABLE : OS_UNAVAILABLE);
     }
@@ -340,9 +354,15 @@ static os_result prepare_internal(uint8_t dir, uint8_t master_id,
       if (dma_win.cache_policy != OS_CACHE_POLICY_NONE)
         {
           irqstate_t flags = spin_lock_irqsave(&g_os_dma_lock);
+          bool cur_has_topo = g_os_dma_has_topology;
           bool updating = g_os_dma_topology_updating;
+          uint64_t cur_seq = os_dma_priv_topo_seq_locked();
           spin_unlock_irqrestore(&g_os_dma_lock, flags);
-          if (updating)
+          if (!cur_has_topo)
+            {
+              return dma_res(OS_UNAVAILABLE);
+            }
+          if (updating || cur_seq != snap_seq)
             {
               return dma_res(OS_BUSY);
             }
@@ -356,17 +376,46 @@ static os_result prepare_internal(uint8_t dir, uint8_t master_id,
     }
   else
     {
+      uint64_t bounce_seq = 0ULL;
+
       if (!allow_bounce)
         {
           return dma_res(!reachable ? OS_DMA_UNREACHABLE : OS_ALIGNMENT_ERROR);
         }
       res = dma_alloc_bounce_buf(master_id, dir, len, align, align, false,
                                  &dma_win, &cache_ops, &dma_buf,
-                                 &bus_addr, &dma_span);
+                                 &bus_addr, &dma_span, &bounce_seq);
       if (res.code != OS_OK)
         {
           return res;
         }
+      if (bounce_seq != snap_seq)
+        {
+          os_memory_window recheck_win;
+          bool recheck_topo = false;
+          uint64_t recheck_seq = 0ULL;
+
+          memset(&recheck_win, 0, sizeof(recheck_win));
+          if (!os_dma_priv_lookup_live_window_snapshot(
+                caller_addr, (size_t)len, &recheck_win, NULL, &recheck_topo,
+                &recheck_seq))
+            {
+              (void)os_dma_free(dma_buf);
+              return dma_res(recheck_topo ? OS_DMA_UNREACHABLE
+                                          : OS_UNAVAILABLE);
+            }
+          if (!dma_window_allows_dir(&recheck_win, dir))
+            {
+              (void)os_dma_free(dma_buf);
+              return dma_res(OS_PERMISSION_DENIED);
+            }
+          if (recheck_seq != bounce_seq)
+            {
+              (void)os_dma_free(dma_buf);
+              return dma_res(OS_BUSY);
+            }
+        }
+      snap_seq = bounce_seq;
       bounced = true;
       if (dir == OS_DMA_DIR_TX)
         {
@@ -387,7 +436,7 @@ static os_result prepare_internal(uint8_t dir, uint8_t master_id,
 
   res = dma_commit_mapping(out_mapping, (uint8_t *)caller_addr,
                            dma_buf, bus_addr, len, dma_span,
-                           &dma_win, dir, master_id, bounced);
+                           &dma_win, dir, master_id, bounced, snap_seq);
   if (res.code != OS_OK && bounced)
     {
       (void)os_dma_free(dma_buf);
@@ -426,7 +475,7 @@ os_result os_dma_mapping_get_info(const os_dma_mapping *mapping,
     }
 
   flags = spin_lock_irqsave(&g_os_dma_lock);
-  if (!os_dma_priv_mapping_active(mapping))
+  if (!os_dma_mapping_is_active(mapping))
     {
       return dma_unlock_res(flags, OS_NOT_FOUND);
     }
@@ -450,8 +499,11 @@ os_result os_dma_mapping_complete(os_dma_mapping *mapping,
   uint8_t *rx_caller;
   uint8_t *dma_buf;
   size_t inv_len;
+  uintptr_t c_start = 0u;
+  size_t c_len = 0u;
   uint8_t dir;
   bool bounced;
+  bool need_inv;
 
   if (!hardware_quiesced)
     {
@@ -463,7 +515,7 @@ os_result os_dma_mapping_complete(os_dma_mapping *mapping,
     }
 
   flags = spin_lock_irqsave(&g_os_dma_lock);
-  if (!os_dma_priv_mapping_active(mapping))
+  if (!os_dma_mapping_is_active(mapping))
     {
       return dma_unlock_res(flags, OS_NOT_FOUND);
     }
@@ -476,7 +528,6 @@ os_result os_dma_mapping_complete(os_dma_mapping *mapping,
       return dma_unlock_res(flags, OS_OK);
     }
 
-  mapping->flags |= OS_DMA_MAP_FLAG_COMPLETED;
   cache_ops = g_os_dma_has_topology ? g_os_dma_cache_ops : NULL;
   policy = mapping->cache_policy;
   line = mapping->cache_line_bytes;
@@ -485,17 +536,26 @@ os_result os_dma_mapping_complete(os_dma_mapping *mapping,
   dir = mapping->direction;
   bounced = (mapping->flags & OS_DMA_MAP_FLAG_BOUNCED) != 0u;
   inv_len = bounced ? (size_t)mapping->dma_span : (size_t)mapping->length;
+  need_inv = (dir == OS_DMA_DIR_RX && valid_bytes > 0u &&
+              (!bounced || rx_caller != NULL) &&
+              policy != OS_CACHE_POLICY_NONE);
+  if (need_inv &&
+      (!g_os_dma_has_topology || cache_ops == NULL ||
+       cache_ops->invalidate == NULL ||
+       !os_dma_priv_cache_align_range((uintptr_t)dma_buf, inv_len,
+                                      line, &c_start, &c_len)))
+    {
+      return dma_unlock_res(flags, g_os_dma_has_topology
+                                     ? OS_CONFIG_CONFLICT
+                                     : OS_UNAVAILABLE);
+    }
+  mapping->flags |= OS_DMA_MAP_FLAG_COMPLETED;
   spin_unlock_irqrestore(&g_os_dma_lock, flags);
 
   if (dir == OS_DMA_DIR_RX && valid_bytes > 0u &&
       (!bounced || rx_caller != NULL))
     {
-      uintptr_t c_start = 0u;
-      size_t c_len = 0u;
-      if (policy != OS_CACHE_POLICY_NONE &&
-          cache_ops != NULL && cache_ops->invalidate != NULL &&
-          os_dma_priv_cache_align_range((uintptr_t)dma_buf, inv_len,
-                                        line, &c_start, &c_len))
+      if (need_inv)
         {
           cache_ops->invalidate(c_start, c_len);
         }
@@ -521,7 +581,7 @@ os_result os_dma_mapping_release(os_dma_mapping *mapping)
   /* Sample IRQ/ISR state before spin_lock_irqsave() disables interrupts. */
   bad_ctx = os_typed_in_bad_thread_context();
   flags = spin_lock_irqsave(&g_os_dma_lock);
-  if (!os_dma_priv_mapping_active(mapping))
+  if (!os_dma_mapping_is_active(mapping))
     {
       return dma_unlock_res(flags, OS_NOT_FOUND);
     }
@@ -569,6 +629,7 @@ static os_result stream_init_common(os_dma_stream *stream, uint8_t dir,
   bool has_topo = false;
   uintptr_t addr;
   uint32_t align = align_bytes > 1u ? (uint32_t)align_bytes : 1u;
+  uint32_t max_step = max_step_bytes > 0u ? max_step_bytes : UINT32_MAX;
   uint32_t mid_start = 0u;
   uint32_t mid_end = 0u;
   bool reachable;
@@ -586,7 +647,7 @@ static os_result stream_init_common(os_dma_stream *stream, uint8_t dir,
   addr = (dir == OS_DMA_DIR_TX) ? (uintptr_t)tx_buf : (uintptr_t)rx_buf;
   memset(&win, 0, sizeof(win));
   if (!os_dma_priv_lookup_live_window_snapshot(addr, (size_t)len,
-                                               &win, NULL, &has_topo))
+                                               &win, NULL, &has_topo, NULL))
     {
       return dma_res(has_topo ? OS_DMA_UNREACHABLE : OS_UNAVAILABLE);
     }
@@ -629,7 +690,8 @@ static os_result stream_init_common(os_dma_stream *stream, uint8_t dir,
         {
           return dma_res(OS_CONFIG_CONFLICT);
         }
-      if (hw_aligned && dma_span_line_aligned(addr, (size_t)len, line))
+      if (hw_aligned && max_step >= (uint32_t)line &&
+          dma_span_line_aligned(addr, (size_t)len, line))
         {
           mid_end = len;
         }
@@ -645,7 +707,8 @@ static os_result stream_init_common(os_dma_stream *stream, uint8_t dir,
             {
               return res;
             }
-          if (a_end > a_start && (a_end - a_start) >= (uintptr_t)line &&
+          if (max_step >= (uint32_t)line &&
+              a_end > a_start && (a_end - a_start) >= (uintptr_t)line &&
               ((uint32_t)line % align) == 0u &&
               ((a_start - addr) % align) == 0u &&
               ((end - a_end) % align) == 0u &&
@@ -668,7 +731,7 @@ static os_result stream_init_common(os_dma_stream *stream, uint8_t dir,
   stream->total_len = len;
   stream->mid_start = mid_start;
   stream->mid_end = mid_end;
-  stream->max_step_bytes = max_step_bytes > 0u ? max_step_bytes : UINT32_MAX;
+  stream->max_step_bytes = max_step;
   stream->align_bytes = align_bytes > 1u ? align_bytes : 1u;
   stream->master_id = master_id;
   stream->dir = dir;
@@ -708,7 +771,7 @@ os_result os_dma_stream_next(os_dma_stream *stream,
     {
       return dma_res(OS_INVALID_ARGUMENT);
     }
-  if (os_dma_priv_mapping_active(&stream->active_mapping))
+  if (os_dma_mapping_is_active(&stream->active_mapping))
     {
       return dma_res(OS_BUSY);
     }
@@ -742,7 +805,7 @@ os_result os_dma_stream_next(os_dma_stream *stream,
           uint32_t gran = align;
           if (stream->dir == OS_DMA_DIR_RX &&
               os_dma_priv_lookup_live_window_snapshot(cur, step_len,
-                                                      &w, NULL, NULL) &&
+                                                      &w, NULL, NULL, NULL) &&
               w.cache_policy != OS_CACHE_POLICY_NONE &&
               w.cache_line_bytes > gran)
             {
@@ -823,12 +886,19 @@ os_result os_dma_stream_complete_step(os_dma_stream *stream,
                                       uint32_t valid_bytes,
                                       bool hardware_quiesced)
 {
+  uint32_t mapping_len;
+  uint16_t mapping_line;
   os_result res;
 
   if (stream == NULL || stream->active_mapping.state_magic == 0u)
     {
       return dma_res(OS_INVALID_ARGUMENT);
     }
+  mapping_len = stream->active_mapping.length;
+  mapping_line = (stream->dir == OS_DMA_DIR_RX &&
+                  stream->active_mapping.cache_policy != OS_CACHE_POLICY_NONE)
+                   ? stream->active_mapping.cache_line_bytes
+                   : 0u;
   res = os_dma_mapping_complete(&stream->active_mapping,
                                 valid_bytes, hardware_quiesced);
   if (res.code != OS_OK)
@@ -841,12 +911,30 @@ os_result os_dma_stream_complete_step(os_dma_stream *stream,
       return res;
     }
   stream->offset += valid_bytes;
+  if (stream->allow_bounce && valid_bytes < mapping_len &&
+      stream->mid_end > stream->mid_start &&
+      stream->offset > stream->mid_start &&
+      stream->offset < stream->mid_end)
+    {
+      uintptr_t base = (stream->dir == OS_DMA_DIR_TX)
+                         ? (uintptr_t)stream->buf.tx
+                         : (uintptr_t)stream->buf.rx;
+      uintptr_t cur_addr = base + (uintptr_t)stream->offset;
+
+      if ((stream->align_bytes > 1u &&
+           ((stream->offset - stream->mid_start) % stream->align_bytes) != 0u) ||
+          (mapping_line > 1u && (cur_addr % (uintptr_t)mapping_line) != 0u))
+        {
+          stream->mid_start = 0u;
+          stream->mid_end = 0u;
+        }
+    }
   return OS_RESULT_OK;
 }
 
 void os_dma_stream_close(os_dma_stream *stream)
 {
-  if (stream != NULL && os_dma_priv_mapping_active(&stream->active_mapping))
+  if (stream != NULL && os_dma_mapping_is_active(&stream->active_mapping))
     {
       (void)os_dma_mapping_release(&stream->active_mapping);
     }
@@ -859,10 +947,12 @@ os_result os_dma_prepare_circular_rx(uint8_t master_id, uint8_t *ring_cpu,
 {
   os_memory_window ring_win;
   const os_cache_ops *cache_ops = NULL;
+  uint64_t snap_seq = 0ULL;
   bool has_topo = false;
   uint32_t align = align_bytes > 1u ? (uint32_t)align_bytes : 1u;
   uint32_t max_step = max_step_bytes > 0u ? max_step_bytes : UINT32_MAX;
   uintptr_t bus_addr;
+  irqstate_t flags;
   os_result res;
 
   if (out_bus_addr != NULL)
@@ -879,7 +969,7 @@ os_result os_dma_prepare_circular_rx(uint8_t master_id, uint8_t *ring_cpu,
   if (!os_dma_priv_lookup_live_window_snapshot((uintptr_t)ring_cpu,
                                                (size_t)ring_bytes,
                                                &ring_win, &cache_ops,
-                                               &has_topo))
+                                               &has_topo, &snap_seq))
     {
       return dma_res(has_topo ? OS_DMA_UNREACHABLE : OS_UNAVAILABLE);
     }
@@ -902,30 +992,30 @@ os_result os_dma_prepare_circular_rx(uint8_t master_id, uint8_t *ring_cpu,
       return dma_res(OS_ALIGNMENT_ERROR);
     }
 
+  if (!os_dma_priv_validate_cache_ops_for_policy(cache_ops,
+                                                 ring_win.cache_policy))
+    {
+      return dma_res(OS_CONFIG_CONFLICT);
+    }
+
   res = os_dma_priv_cache_clean_invalidate_span(cache_ops, &ring_win,
                                                 (uintptr_t)ring_cpu,
                                                 (size_t)ring_bytes);
   if (res.code == OS_OK)
     {
+      bool seq_ok;
+
+      flags = spin_lock_irqsave(&g_os_dma_lock);
+      seq_ok = g_os_dma_has_topology && !g_os_dma_topology_updating &&
+               os_dma_priv_topo_seq_locked() == snap_seq;
+      spin_unlock_irqrestore(&g_os_dma_lock, flags);
+      if (!seq_ok)
+        {
+          return dma_res(OS_BUSY);
+        }
       *out_bus_addr = bus_addr;
     }
   return res;
-}
-
-void os_dma_rearm_circular_rx(const uint8_t *ring_cpu, uint32_t ring_bytes)
-{
-  os_memory_window win;
-  const os_cache_ops *cache_ops = NULL;
-
-  if (ring_cpu != NULL && ring_bytes > 0u &&
-      os_dma_priv_lookup_live_window_snapshot((uintptr_t)ring_cpu,
-                                              (size_t)ring_bytes,
-                                              &win, &cache_ops, NULL))
-    {
-      (void)os_dma_priv_cache_clean_invalidate_span(cache_ops, &win,
-                                                    (uintptr_t)ring_cpu,
-                                                    (size_t)ring_bytes);
-    }
 }
 
 void os_dma_invalidate_circular_range(const uint8_t *ring_cpu,
@@ -941,9 +1031,11 @@ void os_dma_invalidate_circular_range(const uint8_t *ring_cpu,
   if (ring_cpu == NULL || ring_bytes == 0u || count == 0u ||
       !os_dma_priv_lookup_live_window_snapshot((uintptr_t)ring_cpu,
                                                (size_t)ring_bytes,
-                                               &win, &cache_ops, NULL) ||
+                                               &win, &cache_ops, NULL, NULL) ||
       win.cache_policy == OS_CACHE_POLICY_NONE ||
-      cache_ops == NULL || cache_ops->invalidate == NULL)
+      cache_ops == NULL || cache_ops->invalidate == NULL ||
+      !dma_span_line_aligned((uintptr_t)ring_cpu, (size_t)ring_bytes,
+                             win.cache_line_bytes))
     {
       return;
     }
@@ -974,7 +1066,7 @@ void os_dma_invalidate_circular_range(const uint8_t *ring_cpu,
     }
 }
 
-os_result os_dma_prepare_fixed_byte(uint8_t master_id, uint8_t dir,
+os_result os_dma_prepare_fixed_byte(uint8_t master_id, os_dma_dir dir,
                                     uint8_t *local_line, uint32_t local_bytes,
                                     uint8_t fill_byte, uint16_t align_bytes,
                                     uintptr_t *out_bus_addr,
@@ -985,11 +1077,17 @@ os_result os_dma_prepare_fixed_byte(uint8_t master_id, uint8_t dir,
   uint8_t *b_cpu = NULL;
   uintptr_t b_bus = 0u;
   uint32_t b_bytes = 0u;
+  uint64_t snap_seq = 0ULL;
   uint32_t align = align_bytes > 1u ? (uint32_t)align_bytes : 1u;
+  uint8_t dir_u8;
   irqstate_t flags;
   bool has_topo;
   os_result res;
 
+  if (out_bus_addr != NULL)
+    {
+      *out_bus_addr = 0u;
+    }
   if (out_fallback_mapping != NULL)
     {
       *out_fallback_mapping = OS_DMA_MAPPING_NONE;
@@ -1000,6 +1098,7 @@ os_result os_dma_prepare_fixed_byte(uint8_t master_id, uint8_t dir,
     {
       return dma_res(OS_INVALID_ARGUMENT);
     }
+  dir_u8 = (uint8_t)dir;
 
   flags = spin_lock_irqsave(&g_os_dma_lock);
   has_topo = g_os_dma_has_topology;
@@ -1012,7 +1111,8 @@ os_result os_dma_prepare_fixed_byte(uint8_t master_id, uint8_t dir,
   if (local_line != NULL && local_bytes >= align &&
       os_dma_priv_lookup_live_window_snapshot((uintptr_t)local_line,
                                               (size_t)local_bytes,
-                                              &win, &cache_ops, NULL) &&
+                                              &win, &cache_ops, NULL,
+                                              &snap_seq) &&
       (win.access & OS_MEMORY_ACCESS_RW) == OS_MEMORY_ACCESS_RW &&
       (win.master_mask & (UINT64_C(1) << master_id)) != 0ULL)
     {
@@ -1026,10 +1126,21 @@ os_result os_dma_prepare_fixed_byte(uint8_t master_id, uint8_t dir,
             {
               memset(local_line, fill_byte, align);
             }
-          res = dma_sync_dir_span(cache_ops, &win, dir, (uintptr_t)local_line,
-                                  (size_t)local_bytes, false);
+          res = dma_sync_dir_span(cache_ops, &win, dir_u8,
+                                  (uintptr_t)local_line, (size_t)local_bytes,
+                                  false);
           if (res.code == OS_OK)
             {
+              bool seq_ok;
+
+              flags = spin_lock_irqsave(&g_os_dma_lock);
+              seq_ok = g_os_dma_has_topology && !g_os_dma_topology_updating &&
+                       os_dma_priv_topo_seq_locked() == snap_seq;
+              spin_unlock_irqrestore(&g_os_dma_lock, flags);
+              if (!seq_ok)
+                {
+                  return dma_res(OS_BUSY);
+                }
               *out_bus_addr = bus;
             }
           return res;
@@ -1040,8 +1151,9 @@ os_result os_dma_prepare_fixed_byte(uint8_t master_id, uint8_t dir,
     uint32_t line = os_dma_cache_line_bytes();
     uint32_t bounce_align = line > align ? line : align;
 
-    res = dma_alloc_bounce_buf(master_id, dir, align, align, bounce_align, true,
-                               &win, &cache_ops, &b_cpu, &b_bus, &b_bytes);
+    res = dma_alloc_bounce_buf(master_id, dir_u8, align, align, bounce_align,
+                               true, &win, &cache_ops, &b_cpu, &b_bus,
+                               &b_bytes, &snap_seq);
   }
   if (res.code != OS_OK)
     {
@@ -1051,12 +1163,13 @@ os_result os_dma_prepare_fixed_byte(uint8_t master_id, uint8_t dir,
     {
       memset(b_cpu, fill_byte, b_bytes);
     }
-  res = dma_sync_dir_span(cache_ops, &win, dir, (uintptr_t)b_cpu,
+  res = dma_sync_dir_span(cache_ops, &win, dir_u8, (uintptr_t)b_cpu,
                           (size_t)b_bytes, false);
   if (res.code == OS_OK)
     {
       res = dma_commit_mapping(out_fallback_mapping, NULL, b_cpu, b_bus,
-                               b_bytes, b_bytes, &win, dir, master_id, true);
+                               b_bytes, b_bytes, &win, dir_u8, master_id, true,
+                               snap_seq);
     }
   if (res.code != OS_OK)
     {

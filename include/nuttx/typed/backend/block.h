@@ -60,6 +60,7 @@ typedef struct os_block_backend_ops
 struct os_block_backend
 {
   const os_block_backend_ops *ops;
+  os_block_port              *owner;
 };
 
 /* Data-driven family reset hooks (idempotent intrusive list, zero static cap).
@@ -72,8 +73,8 @@ typedef struct os_block_reset_hook
   void (*on_reset)(void);
 } os_block_reset_hook;
 
-os_block_port *os_block_backend_register(const os_device_desc *dev,
-                                         os_block_backend *hw);
+os_result os_block_register_device(const os_device_desc *dev,
+                                   os_block_backend *hw);
 void os_block_backend_notify_event(os_block_port *port, uint32_t events);
 void os_block_register_reset_hook(os_block_reset_hook *hook);
 void os_block_unregister_reset_hook(os_block_reset_hook *hook);

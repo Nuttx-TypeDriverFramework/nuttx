@@ -1,25 +1,20 @@
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
-#include <drivers/typed/core/internal.h>
 #include <drivers/typed/platform/dtb_decode.h>
+#include <drivers/typed/platform/platform_internal.h>
 
 #include <nuttx/typed/platform.h>
-#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+#ifdef CONFIG_OS_DMA
 #  include <nuttx/typed/dma.h>
 #endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <syslog.h>
 
 #ifdef __NuttX__
 #  include <assert.h>
 #  include <nuttx/board.h>
-#  include <syslog.h>
-#  ifdef CONFIG_DEV_CONSOLE
-#    include <nuttx/typed/console.h>
-#  endif
 #  if defined(CONFIG_FS_PROCFS) && !defined(CONFIG_DISABLE_MOUNTPOINT)
 #    include <errno.h>
 #    include <nuttx/fs/fs.h>
@@ -65,19 +60,11 @@ static const os_init_level k_boot_stages[6] =
 static spinlock_t g_boot_lock = SP_UNLOCKED;
 static bool g_boot_running;
 static uint32_t g_boot_flags;
-#if defined(__NuttX__) && defined(CONFIG_OS_CONSOLE) && defined(CONFIG_DEV_CONSOLE)
-static bool g_hold_console_boot_clock = true;
-#else
 static bool g_hold_console_boot_clock = false;
-#endif
 static const os_device_desc *g_console_boot_clock_dev;
 static os_platform_memory_init_fn g_memory_init_fn;
 static os_platform_memory_sync_fn g_memory_sync_fn;
-#if defined(__NuttX__) && defined(CONFIG_DEV_CONSOLE)
-static os_platform_console_handoff_fn g_console_handoff_fn = os_console_late_initialize;
-#else
-static os_platform_console_handoff_fn g_console_handoff_fn;
-#endif
+static os_platform_console_handoff_fn g_console_handoff_fn = NULL;
 static os_platform_early_retire_fn g_early_retire_fn;
 static os_platform_board_late_fn g_board_late_fn;
 static os_platform_boot_desc g_active_boot_copy;
@@ -135,19 +122,24 @@ static void set_device_state(os_device_desc *dev, os_device_state state)
 
 static void record_boot_errorf(const char *fmt, ...)
 {
+  char tmp[sizeof(g_last_boot_error)];
   irqstate_t irq;
   va_list ap;
 
-  if (fmt == NULL || fmt[0] == '\0') return;
+  if (fmt == NULL || fmt[0] == '\0')
+    {
+      return;
+    }
+
+  tmp[0] = '\0';
+  va_start(ap, fmt);
+  vsnprintf(tmp, sizeof(tmp), fmt, ap);
+  va_end(ap);
 
   irq = spin_lock_irqsave(&g_boot_lock);
-  va_start(ap, fmt);
-  vsnprintf(g_last_boot_error, sizeof(g_last_boot_error), fmt, ap);
-  va_end(ap);
+  memcpy(g_last_boot_error, tmp, sizeof(g_last_boot_error));
   spin_unlock_irqrestore(&g_boot_lock, irq);
-#ifdef __NuttX__
-  syslog(LOG_ERR, "typed boot error: %s\n", g_last_boot_error);
-#endif
+  syslog(LOG_ERR, "typed boot error: %s\n", tmp);
 }
 
 static const os_family_entry *find_family_in_table(const os_family_entry *families,
@@ -713,6 +705,24 @@ void os_device_irq_disable(const os_device_desc *dev)
   if (dev != NULL) device_res_undo_prefix(dev, OS_RESOURCE_IRQ, dev->resource_count);
 }
 
+static void device_irq_detach_all(const os_device_desc *dev)
+{
+  uint32_t r;
+
+  if (dev == NULL || dev->resources == NULL) return;
+  for (r = dev->resource_count; r > 0u; )
+    {
+      const os_resource *res = &dev->resources[--r];
+      if (res->kind == OS_RESOURCE_IRQ && res->provider != NULL)
+        {
+          const os_irq_provider *ip =
+            OS_CONTAINER_OF(res->provider, const os_irq_provider, base);
+          if (ip->disable != NULL) (void)ip->disable(ip, res->config);
+          if (ip->attach != NULL) (void)ip->attach(ip, res->config, NULL);
+        }
+    }
+}
+
 /* Serialized DMA stream binding gate (eliminates reserve/release TOCTOU) */
 
 static bool dma_op_busy_pred(os_typed_wait_queue *q, uintptr_t arg)
@@ -941,7 +951,7 @@ static void probe_one_device(const os_platform_boot_desc *boot_desc,
   /* Phase B: Probe driver while device IRQ remains masked */
   if (dev->driver->probe(dev, dev->hw_config).code != OS_OK)
     {
-      os_device_irq_disable(dev);
+      device_irq_detach_all(dev);
       goto fail_dma;
     }
 
@@ -963,6 +973,7 @@ static void probe_one_device(const os_platform_boot_desc *boot_desc,
     }
   else if (os_device_irq_enable(dev).code != OS_OK)
     {
+      device_irq_detach_all(dev);
       goto fail_dma;
     }
 
@@ -1107,9 +1118,9 @@ static os_result allocate_dma_bindings(const os_platform_boot_desc *boot_desc,
   return OS_RESULT_OK;
 }
 
-/* [EXP-14] Tear down active family sessions in reverse init order and release
+/* Tear down active family sessions in reverse init order and release
  * all READY devices' claimed IRQs, DMAs, pins, and non-parked clocks in
- * reverse probe order before clearing g_dma_bindings or overwriting pools.
+ * reverse descriptor-array index before clearing g_dma_bindings or overwriting pools.
  */
 static void teardown_active_boot_resources(bool reset_dma_heaps,
                                            const os_platform_boot_desc *fallback_desc)
@@ -1169,7 +1180,7 @@ static void teardown_active_boot_resources(bool reset_dma_heaps,
       if (dev->state == OS_DEVICE_STATE_READY)
         {
           bool parked = is_session_parked_family(active_fams, active_fam_count, dev->family);
-          if (!parked) os_device_irq_disable(dev);
+          device_irq_detach_all(dev);
           dma_op_lock();
           release_dma_bindings_filtered(dev, UINT32_MAX, true);
           dma_op_unlock();
@@ -1190,7 +1201,7 @@ static void teardown_active_boot_resources(bool reset_dma_heaps,
 
   if (old_bindings != NULL) os_typed_free(old_bindings);
 
-#if !defined(__NuttX__) || defined(CONFIG_OS_DMA)
+#ifdef CONFIG_OS_DMA
   if (reset_dma_heaps) os_dma_reset_heaps();
 #else
   (void)reset_dma_heaps;
@@ -1260,23 +1271,29 @@ static os_result boot_from_blob_locked(const uint8_t *blob, uint32_t blob_bytes,
       info.did_teardown = true;
     }
 
-  res = os_dtb_decode_into_pools(blob, blob_bytes, boot_desc, &meta,
-                                 g_last_boot_error, sizeof(g_last_boot_error));
-  if (res.code != OS_OK)
-    {
-      uint32_t dflags = res.detail &
-        (OS_BOOT_FLAG_FALLBACK_DTB | OS_BOOT_FLAG_FINGERPRINT_MISMATCH);
-      info.flags = dflags != 0u ? dflags : OS_BOOT_FLAG_FALLBACK_DTB;
-      info.decode_failed = true;
-      res.detail = 0u;
-#ifdef __NuttX__
-      if (g_last_boot_error[0] != '\0')
-        {
-          syslog(LOG_ERR, "typed boot error: %s\n", g_last_boot_error);
-        }
-#endif
-      goto done;
-    }
+  {
+    char err_buf[sizeof(g_last_boot_error)];
+
+    err_buf[0] = '\0';
+    res = os_dtb_decode_into_pools(blob, blob_bytes, boot_desc, &meta,
+                                   err_buf, sizeof(err_buf));
+    if (res.code != OS_OK)
+      {
+        uint32_t dflags = res.detail &
+          (OS_BOOT_FLAG_FALLBACK_DTB | OS_BOOT_FLAG_FINGERPRINT_MISMATCH);
+        irq = spin_lock_irqsave(&g_boot_lock);
+        memcpy(g_last_boot_error, err_buf, sizeof(g_last_boot_error));
+        spin_unlock_irqrestore(&g_boot_lock, irq);
+        info.flags = dflags != 0u ? dflags : OS_BOOT_FLAG_FALLBACK_DTB;
+        info.decode_failed = true;
+        res.detail = 0u;
+        if (err_buf[0] != '\0')
+          {
+            syslog(LOG_ERR, "typed boot error: %s\n", err_buf);
+          }
+        goto done;
+      }
+  }
 
   irq = spin_lock_irqsave(&g_boot_lock);
   g_active_boot_copy = *boot_desc;
@@ -1353,7 +1370,14 @@ static os_result boot_from_blob_locked(const uint8_t *blob, uint32_t blob_bytes,
   res = OS_RESULT_OK;
 
 done:
-  if (out_info != NULL) *out_info = info;
+  if (res.code != OS_OK)
+    {
+      os_platform_release_console_boot_clock();
+    }
+  if (out_info != NULL)
+    {
+      *out_info = info;
+    }
   return res;
 }
 
@@ -1470,7 +1494,6 @@ os_result os_platform_boot_late(const uint8_t *partition_blob,
   if (retire_fn != NULL) retire_fn();
 
   /* Step 5: Diagnostic banner, family post_boot hooks, and optional board hook */
-#ifdef __NuttX__
   {
     uint32_t bflags = os_platform_get_boot_flags();
     if ((bflags & OS_BOOT_FLAG_FALLBACK_DTB) != 0u)
@@ -1489,7 +1512,6 @@ os_result os_platform_boot_late(const uint8_t *partition_blob,
                (unsigned long long)os_platform_system_clock_hz());
       }
   }
-#endif
 
   if (boot_desc->families != NULL)
     {
@@ -1519,6 +1541,204 @@ out:
   boot_end();
   return res;
 }
+
+#define OS_PLAT_VALID_ACCESS_MASK \
+  ((uint8_t)(OS_MEMORY_ACCESS_RW | OS_MEMORY_ACCESS_EXECUTE))
+
+os_result os_typed_validate_cpu_span_in_windows(
+  const os_memory_window *windows,
+  uint32_t window_count,
+  uintptr_t addr,
+  size_t len,
+  uint8_t req_access)
+{
+  uintptr_t cur = addr;
+  size_t rem = len;
+
+  if (len == 0u)
+    {
+      return OS_RESULT_OK;
+    }
+
+  if (req_access == 0u || (req_access & ~OS_PLAT_VALID_ACCESS_MASK) != 0u ||
+      addr == 0u || addr > UINTPTR_MAX - (len - 1u))
+    {
+      return os_typed_res(OS_INVALID_ARGUMENT, OS_DOMAIN_MEMORY, 0u, 0u);
+    }
+
+  if (windows == NULL || window_count == 0u)
+    {
+      return OS_RESULT_OK;
+    }
+
+  while (rem > 0u)
+    {
+      size_t best_step = 0u;
+      bool saw_denied = false;
+      uint32_t i;
+
+      for (i = 0u; i < window_count; i++)
+        {
+          const os_memory_window *w = &windows[i];
+          size_t avail;
+
+          if (w->size == 0u || w->cpu_base > UINTPTR_MAX - (w->size - 1u))
+            {
+              continue;
+            }
+          if (cur < w->cpu_base || (cur - w->cpu_base) >= w->size)
+            {
+              continue;
+            }
+          if ((w->access & req_access) != req_access)
+            {
+              saw_denied = true;
+              continue;
+            }
+
+          avail = w->size - (size_t)(cur - w->cpu_base);
+          if (avail > rem)
+            {
+              avail = rem;
+            }
+          if (avail > best_step)
+            {
+              best_step = avail;
+            }
+        }
+
+      if (best_step == 0u)
+        {
+          return os_typed_res(saw_denied ? OS_PERMISSION_DENIED
+                                         : OS_DMA_UNREACHABLE,
+                              OS_DOMAIN_MEMORY, 0u, 0u);
+        }
+
+      rem -= best_step;
+      if (rem == 0u)
+        {
+          break;
+        }
+      cur += best_step;
+    }
+
+  return OS_RESULT_OK;
+}
+
+os_result os_typed_check_cpu_span_overlap(
+  const os_memory_window *windows,
+  uint32_t window_count,
+  uintptr_t addr,
+  size_t len,
+  uint8_t req_access)
+{
+  uint32_t i;
+
+  if (len == 0u || req_access == 0u)
+    {
+      return OS_RESULT_OK;
+    }
+
+  if ((req_access & ~OS_PLAT_VALID_ACCESS_MASK) != 0u ||
+      addr > UINTPTR_MAX - (len - 1u))
+    {
+      return os_typed_res(OS_INVALID_ARGUMENT, OS_DOMAIN_MEMORY, 0u, 0u);
+    }
+
+  if (windows == NULL || window_count == 0u)
+    {
+      return OS_RESULT_OK;
+    }
+
+  for (i = 0u; i < window_count; i++)
+    {
+      const os_memory_window *w = &windows[i];
+
+      if (w->size == 0u || w->cpu_base > UINTPTR_MAX - (w->size - 1u))
+        {
+          continue;
+        }
+
+      if (os_typed_spans_overlap(addr, len, w->cpu_base, w->size) &&
+          (w->access & req_access) != req_access)
+        {
+          return os_typed_res(OS_PERMISSION_DENIED, OS_DOMAIN_MEMORY, 0u, 0u);
+        }
+    }
+
+  return OS_RESULT_OK;
+}
+
+os_result os_typed_validate_window_policy_fields(uintptr_t cpu_base,
+                                                 size_t size,
+                                                 uint8_t access,
+                                                 uint8_t cache_policy,
+                                                 uint32_t cache_line_bytes,
+                                                 uint8_t domain)
+{
+  bool is_pow2;
+
+  if (size == 0u || cpu_base > UINTPTR_MAX - (size - 1u) ||
+      (access & ~OS_PLAT_VALID_ACCESS_MASK) != 0u ||
+      cache_policy > OS_CACHE_POLICY_WRITE_BACK ||
+      cache_line_bytes > UINT16_MAX)
+    {
+      return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
+    }
+
+  is_pow2 = cache_line_bytes != 0u &&
+            (cache_line_bytes & (cache_line_bytes - 1u)) == 0u;
+  if (cache_policy != OS_CACHE_POLICY_NONE)
+    {
+      uintptr_t mask = (uintptr_t)cache_line_bytes - 1u;
+
+      if (!is_pow2)
+        {
+          return os_typed_res(OS_ALIGNMENT_ERROR, domain, 0u, 0u);
+        }
+
+      if (cpu_base > UINTPTR_MAX - size ||
+          (cpu_base + size) > UINTPTR_MAX - mask)
+        {
+          return os_typed_res(OS_CONFIG_CONFLICT, domain, 0u, 0u);
+        }
+
+      return OS_RESULT_OK;
+    }
+
+  if (cache_line_bytes != 0u && !is_pow2)
+    {
+      return os_typed_res(OS_ALIGNMENT_ERROR, domain, 0u, 0u);
+    }
+
+  return OS_RESULT_OK;
+}
+
+#ifndef CONFIG_OS_DMA
+os_result os_dma_check_cpu_access(uintptr_t addr,
+                                  size_t len,
+                                  uint8_t req_access)
+{
+  const os_memory_window *windows = NULL;
+  uint32_t window_count = 0u;
+
+  windows = os_platform_memory_windows(&window_count);
+  return os_typed_check_cpu_span_overlap(windows, window_count,
+                                         addr, len, req_access);
+}
+
+os_result os_dma_validate_cpu_span_access(uintptr_t addr,
+                                          size_t len,
+                                          uint8_t req_access)
+{
+  const os_memory_window *windows = NULL;
+  uint32_t window_count = 0u;
+
+  windows = os_platform_memory_windows(&window_count);
+  return os_typed_validate_cpu_span_in_windows(windows, window_count,
+                                               addr, len, req_access);
+}
+#endif
 
 #if defined(__NuttX__) && defined(CONFIG_TYPED_DRIVER_FRAMEWORK) && \
     defined(CONFIG_BOARD_LATE_INITIALIZE)

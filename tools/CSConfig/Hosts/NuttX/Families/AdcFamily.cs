@@ -28,7 +28,7 @@ public interface IAdcChannelNode : IDeviceNode
     uint VrefUv { get; }
 }
 
-public sealed class AdcFamily : IFamilyPackage
+public sealed class AdcFamily : DeviceCountFamilyPackageBase
 {
     public const string DevicesBudgetKey = "devices";
 
@@ -63,15 +63,19 @@ public sealed class AdcFamily : IFamilyPackage
 
     private AdcFamily() { }
 
-    public FamilyRef Family => Ref;
+    public override FamilyRef Family => Ref;
 
-    public string CFamilyEnumMacro => "OS_FAMILY_ADC";
+    public override string CFamilyEnumMacro => "OS_FAMILY_ADC";
 
-    public string? ResetFunction => "os_adc_family_reset";
+    protected override string DisplayName => "ADC";
 
-    public int TeardownOrder => 24;
+    protected override string SubsetDeviceNoun => "ADC channel device(s)";
 
-    public string? DescribeDevice(IDeviceNode node)
+    public override string? ResetFunction => "os_adc_family_reset";
+
+    public override int TeardownOrder => 24;
+
+    public override string? DescribeDevice(IDeviceNode node)
     {
         if (node is not IAdcChannelNode ch)
             return null;
@@ -126,125 +130,8 @@ public sealed class AdcFamily : IFamilyPackage
             new SourceRef(file, member));
     }
 
-    public IReadOnlyDictionary<string, uint> AggregateUsage(IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(devices);
-        uint count = 0;
-        foreach (var d in devices)
-        {
-            if (IsAdcFamily(d.Family))
-                checked { count++; }
-        }
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = count
-        };
-    }
-
-    public IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource = null)
-    {
-        ArgumentNullException.ThrowIfNull(mainDevices);
-        ArgumentNullException.ThrowIfNull(alsoSupport);
-        ArgumentNullException.ThrowIfNull(explicitCapacities);
-        ArgumentNullException.ThrowIfNull(ctx);
-
-        uint minDevices = AggregateUsage(mainDevices)[DevicesBudgetKey];
-        foreach (var sup in alsoSupport)
-        {
-            if (IsAdcFamily(sup.Driver.Family))
-                checked { minDevices += sup.MaxDevices; }
-        }
-
-        uint finalDevices = minDevices;
-        foreach (var cap in explicitCapacities)
-        {
-            if (!IsAdcFamily(cap.Family) || cap.Limits is null)
-                continue;
-
-            var src = cap.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-            foreach (var (key, value) in cap.Limits)
-            {
-                if (key == DevicesBudgetKey)
-                {
-                    if (value < minDevices)
-                    {
-                        ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                            $"ADC Firmware.Capacity devices ({value}) cannot be less than main board + AlsoSupport requirement ({minDevices}).");
-                    }
-                    else
-                    {
-                        finalDevices = Math.Max(finalDevices, value);
-                    }
-                }
-                else
-                {
-                    ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                        $"Unknown ADC capacity budget key '{key}'. Expected '{DevicesBudgetKey}'.");
-                }
-            }
-        }
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = finalDevices
-        };
-    }
-
-    public bool CheckSubset(
-        IEnumerable<IDeviceNode> boardDevices,
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        ValidationContext ctx,
-        SourceRef boardSource)
-    {
-        ArgumentNullException.ThrowIfNull(boardDevices);
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(ctx);
-        ArgumentNullException.ThrowIfNull(boardSource);
-
-        uint used = AggregateUsage(boardDevices)[DevicesBudgetKey];
-        uint max = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (used > max)
-        {
-            ctx.Error(boardSource, "OSCFG_CONFIG_MISSING",
-                $"Board uses {used} ADC channel device(s), exceeding firmware capacity ({max}).");
-            return false;
-        }
-
-        return true;
-    }
-
-    public IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(devices);
-
-        uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (maxDevices == 0u)
-            return [];
-
-        var devType = devices.FirstOrDefault(d => IsAdcFamily(d.Family))?.Family.DeviceType ?? Ref.DeviceType;
-        return
-        [
-            new FamilyStoragePool(
-                Symbol: "g_os_adc_devs",
-                ElementType: devType,
-                Count: maxDevices,
-                IsDevicePool: true,
-                FamilyName: Ref.Name,
-                CFamilyEnumMacro: CFamilyEnumMacro)
-        ];
-    }
-
     public static bool IsAdcFamily(FamilyRef? f) =>
-        f is not null && string.Equals(f.Name, "adc", StringComparison.OrdinalIgnoreCase);
+        IsFamilyName(f, "adc");
 
     internal static CIdent MapInputMode(AdcInputMode mode) => mode switch
     {

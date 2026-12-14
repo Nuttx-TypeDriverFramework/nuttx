@@ -28,6 +28,7 @@ internal sealed class FirmwareEmitContext
     {
         ArgumentNullException.ThrowIfNull(profile);
         var main = profile.MainPlatform;
+        using var _ = FamilyDmaValidation.UsePlatformValidationScope(main.Chip, main.MemoryWindows);
 
         var rawObjects = main.Chip.BuildFirmwareObjects(main, main.Devices);
         var seenObjSymbols = new HashSet<string>(StringComparer.Ordinal);

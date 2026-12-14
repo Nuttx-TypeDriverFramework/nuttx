@@ -70,10 +70,14 @@ typedef struct os_usb_dev_state_info
   uint32_t reset_count;
   uint32_t ep0_setup_count;
   uint32_t ep0_stall_count;
+  uint32_t ep_error_count;
 } os_usb_dev_state_info;
 
 typedef struct os_usb_dev_listener
 {
+  /* Invoked strictly non-blocking and non-reentrant with respect to
+   * os_usb_dev_{watch,unwatch,open,close,connect,disconnect}.
+   */
   void (*on_event)(struct os_usb_dev_listener *self, uint32_t events);
   os_watcher_node node; /* Framework-managed; zero-init before watch */
 } os_usb_dev_listener;

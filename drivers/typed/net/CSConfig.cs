@@ -10,12 +10,16 @@ internal sealed class NetMenu : Menu
     internal NetMenu()
     {
         if (Symbols.Net.Value && Symbols.NetEthernet.Value &&
-            Symbols.MmIob.Value && Symbols.SchedLpwork.Value)
+            !Symbols.NetVlan.Value && Symbols.MmIob.Value)
         {
-            OsEth = this.Config<bool>("OS_ETH")
-                .Default(false);
+            if (Symbols.SchedHpwork.Value && Symbols.SchedLpwork.Value)
+            {
+                OsEth = this.Config<bool>("OS_ETH")
+                    .Default(false);
+            }
 
-            if (OsEth.Value || Symbols.OsUsbNet.Value)
+            if ((Symbols.SchedHpwork.Value || Symbols.SchedLpwork.Value) &&
+                ((OsEth != null && OsEth.Value) || Symbols.OsUsbNet.Value))
             {
                 OsNetdevBridgeMaxTxSlots = this.Config<int>("OS_NETDEV_BRIDGE_MAX_TX_SLOTS")
                     .Prompt("Maximum in-flight TX slots in typed netdev bridge")

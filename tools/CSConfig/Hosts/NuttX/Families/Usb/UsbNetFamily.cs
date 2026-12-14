@@ -4,7 +4,7 @@ using CSConfig.Hardware;
 
 namespace CSConfig.NuttX.Families.Usb;
 
-public sealed class UsbNetFamily : IFamilyPackage
+public sealed class UsbNetFamily : StoragePoolFamilyPackageBase
 {
     public const string DevicesBudgetKey = "devices";
     public const string StorageBytesBudgetKey = "storageBytes";
@@ -23,7 +23,6 @@ public sealed class UsbNetFamily : IFamilyPackage
     public static uint ComputeDefaultStorageBytesPerDevice(uint cacheLineBytes) =>
         checked(DefaultNtbInMaxBytes + DefaultNtbOutMaxBytes + ComputeNotifyBufBytes(cacheLineBytes));
 
-    private static readonly CType U8Type = new("uint8_t", "<stdint.h>");
     private static readonly CType FamilyConfigStructType =
         new("os_usb_net_family_config_t", "<nuttx/typed/backend/usb_net_storage.h>");
 
@@ -70,15 +69,26 @@ public sealed class UsbNetFamily : IFamilyPackage
 
     private UsbNetFamily() { }
 
-    public FamilyRef Family => Ref;
+    public override FamilyRef Family => Ref;
 
-    public string CFamilyEnumMacro => "OS_FAMILY_USB_NET";
+    public override string CFamilyEnumMacro => "OS_FAMILY_USB_NET";
 
-    public string? ResetFunction => "os_usb_net_family_reset";
+    protected override string DisplayName => "USB NET";
 
-    public int TeardownOrder => 44;
+    protected override string StorageBudgetKey => StorageBytesBudgetKey;
 
-    public string? DescribeDevice(IDeviceNode node)
+    protected override string StoragePoolSymbol => "g_os_usb_net_storage_pool";
+
+    protected override string SubsetDeviceNoun => "usb_net function(s)";
+
+    public override string? ResetFunction => "os_usb_net_family_reset";
+
+    public override int TeardownOrder => 44;
+
+    protected override uint GetDefaultStorageBytesPerDevice(uint effectiveAlign) =>
+        ComputeDefaultStorageBytesPerDevice(effectiveAlign);
+
+    public override string? DescribeDevice(IDeviceNode node)
     {
         if (node is UsbNet net)
         {
@@ -154,316 +164,17 @@ public sealed class UsbNetFamily : IFamilyPackage
         return new FamilyCapacity(Ref, limits, new SourceRef(file, member));
     }
 
-    public IReadOnlyDictionary<string, uint> AggregateUsage(IEnumerable<IDeviceNode> devices)
-    {
-        ArgumentNullException.ThrowIfNull(devices);
-        var (count64, storageBytes64) = AggregateUsage64(devices);
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = (uint)Math.Min(count64, uint.MaxValue),
-            [StorageBytesBudgetKey] = (uint)Math.Min(storageBytes64, uint.MaxValue)
-        };
-    }
-
-    private static (ulong Devices, ulong StorageBytes) AggregateUsage64(
-        IEnumerable<IDeviceNode> devices,
-        uint cacheLineBytes = 0u)
-    {
-        ulong count = 0UL;
-        ulong storageBytes = 0UL;
-        ulong minAlign = Math.Max(ChipCacheGeometry.MinDmaAlignBytes, cacheLineBytes);
-
-        foreach (var device in devices)
-        {
-            if (!IsUsbNetFamily(device.Family))
-                continue;
-
-            count++;
-            foreach (var st in device.Storage)
-            {
-                if (st is not null && string.IsNullOrWhiteSpace(st.MemoryDomain))
-                    storageBytes += AlignUp(st.Bytes, Math.Max(minAlign, st.Align));
-            }
-        }
-
-        return (count, storageBytes);
-    }
-
-    public IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource = null) =>
-        MergeCapacity(mainDevices, alsoSupport, explicitCapacities, ctx, defaultCapacitySource, cacheLineBytes: 0u);
-
-    public IReadOnlyDictionary<string, uint> MergeCapacity(
-        IEnumerable<IDeviceNode> mainDevices,
-        IEnumerable<DriverSupport> alsoSupport,
-        IEnumerable<FamilyCapacity> explicitCapacities,
-        ValidationContext ctx,
-        SourceRef? defaultCapacitySource,
-        uint cacheLineBytes)
-    {
-        ArgumentNullException.ThrowIfNull(mainDevices);
-        ArgumentNullException.ThrowIfNull(alsoSupport);
-        ArgumentNullException.ThrowIfNull(explicitCapacities);
-        ArgumentNullException.ThrowIfNull(ctx);
-
-        var mainDeviceList = mainDevices as IReadOnlyList<IDeviceNode> ?? mainDevices.ToArray();
-        uint effectiveCacheLine = FamilyDmaValidation.ResolveFamilyCacheLineBytes(cacheLineBytes, mainDeviceList);
-        uint defaultStoragePerDevice = ComputeDefaultStorageBytesPerDevice(effectiveCacheLine);
-
-        var defaultSrc = defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-        var (minDevices64, minStorageBytes64) = AggregateUsage64(mainDeviceList, effectiveCacheLine);
-
-        foreach (var sup in alsoSupport)
-        {
-            if (!IsUsbNetFamily(sup.Driver.Family))
-                continue;
-
-            var supSrc = sup.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.AlsoSupport");
-            if (sup.MaxDevices == 0u)
-            {
-                ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                    $"USB NET Firmware.AlsoSupport MaxDevices for driver '{sup.Driver.Symbol}' must be greater than 0.");
-            }
-
-            ulong supDevices64 = sup.MaxDevices;
-            if (sup.Budgets is not null && sup.Budgets.TryGetValue(DevicesBudgetKey, out uint explicitSupDevs))
-            {
-                if (explicitSupDevs != sup.MaxDevices)
-                {
-                    ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                        $"USB NET Firmware.AlsoSupport devices budget ({explicitSupDevs}) must match MaxDevices ({sup.MaxDevices}).");
-                }
-                supDevices64 = Math.Max(supDevices64, explicitSupDevs);
-            }
-            minDevices64 += supDevices64;
-
-            ulong supStorage64 = sup.Budgets is not null && sup.Budgets.TryGetValue(StorageBytesBudgetKey, out uint sb)
-                ? sb
-                : supDevices64 * defaultStoragePerDevice;
-
-            if (supStorage64 > uint.MaxValue)
-            {
-                ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
-                    $"USB NET Firmware.AlsoSupport storageBytes ({supStorage64}) exceeds 32-bit pool limit.");
-            }
-            else if (supStorage64 > 0UL && (supStorage64 % effectiveCacheLine) != 0UL)
-            {
-                ctx.Error(supSrc, "OSCFG_DMA_DOMAIN",
-                    $"USB NET Firmware.AlsoSupport storageBytes ({supStorage64}) must be a multiple of {effectiveCacheLine} bytes.");
-            }
-            minStorageBytes64 += supStorage64;
-
-            if (sup.Budgets is not null)
-            {
-                foreach (var key in sup.Budgets.Keys)
-                {
-                    if (key is not (DevicesBudgetKey or StorageBytesBudgetKey))
-                    {
-                        ctx.Error(supSrc, "OSCFG_CONFIG_MISSING",
-                            $"Unknown USB NET AlsoSupport budget key '{key}'. Expected '{DevicesBudgetKey}' or '{StorageBytesBudgetKey}'.");
-                    }
-                }
-            }
-        }
-
-        uint minDevices = (uint)Math.Min(minDevices64, uint.MaxValue);
-        uint minStorageBytes = (uint)Math.Min(minStorageBytes64, uint.MaxValue);
-        uint finalDevices = minDevices;
-        uint finalStorageBytes = minStorageBytes;
-        bool hasExplicitStorage = false;
-
-        foreach (var cap in explicitCapacities)
-        {
-            if (!IsUsbNetFamily(cap.Family) || cap.Limits is null)
-                continue;
-
-            var src = cap.Source ?? defaultCapacitySource ?? new SourceRef("board.cs", "Firmware.Capacity");
-            foreach (var (key, value) in cap.Limits)
-            {
-                if (key == DevicesBudgetKey)
-                {
-                    if (value < minDevices)
-                    {
-                        ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                            $"USB NET Firmware.Capacity devices ({value}) cannot be less than main board + AlsoSupport requirement ({minDevices}).");
-                    }
-                    else
-                    {
-                        finalDevices = Math.Max(finalDevices, value);
-                    }
-                }
-                else if (key == StorageBytesBudgetKey)
-                {
-                    hasExplicitStorage = true;
-                    if (value > 0u && (value % effectiveCacheLine) != 0u)
-                    {
-                        ctx.Error(src, "OSCFG_DMA_DOMAIN",
-                            $"USB NET Firmware.Capacity storageBytes ({value}) must be a multiple of {effectiveCacheLine} bytes.");
-                    }
-                    else if (value < minStorageBytes)
-                    {
-                        ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                            $"USB NET Firmware.Capacity storageBytes ({value}) cannot be less than main board + AlsoSupport requirement ({minStorageBytes}).");
-                    }
-                    else
-                    {
-                        finalStorageBytes = Math.Max(finalStorageBytes, value);
-                    }
-                }
-                else
-                {
-                    ctx.Error(src, "OSCFG_CONFIG_MISSING",
-                        $"Unknown USB NET capacity budget key '{key}'. Expected '{DevicesBudgetKey}' or '{StorageBytesBudgetKey}'.");
-                }
-            }
-        }
-
-        if (!hasExplicitStorage && finalDevices > minDevices)
-        {
-            ulong scaled64 = (ulong)finalStorageBytes +
-                (ulong)(finalDevices - minDevices) * defaultStoragePerDevice;
-            if (scaled64 > uint.MaxValue)
-            {
-                ctx.Error(defaultSrc, "OSCFG_DMA_DOMAIN",
-                    $"Total USB NET storageBytes requirement ({scaled64}) exceeds 32-bit pool limit.");
-                finalStorageBytes = uint.MaxValue;
-            }
-            else
-            {
-                finalStorageBytes = (uint)scaled64;
-            }
-        }
-
-        if (finalDevices == 0u && finalStorageBytes > 0u)
-        {
-            ctx.Error(defaultSrc, "OSCFG_CONFIG_MISSING",
-                $"USB NET Firmware.Capacity allocates storageBytes ({finalStorageBytes}) with 0 USB NET devices.");
-        }
-
-        return new Dictionary<string, uint>(StringComparer.Ordinal)
-        {
-            [DevicesBudgetKey] = finalDevices,
-            [StorageBytesBudgetKey] = finalStorageBytes
-        };
-    }
-
-    public bool CheckSubset(
-        IEnumerable<IDeviceNode> boardDevices,
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        ValidationContext ctx,
-        SourceRef boardSource) =>
-        CheckSubset(boardDevices, firmwareCapacity, ctx, boardSource, cacheLineBytes: 0u);
-
-    public bool CheckSubset(
-        IEnumerable<IDeviceNode> boardDevices,
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        ValidationContext ctx,
-        SourceRef boardSource,
-        uint cacheLineBytes)
-    {
-        ArgumentNullException.ThrowIfNull(boardDevices);
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(ctx);
-        ArgumentNullException.ThrowIfNull(boardSource);
-
-        var (usedDevices64, usedStorageBytes64) = AggregateUsage64(boardDevices, cacheLineBytes);
-        uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        uint maxStorageBytes = firmwareCapacity.GetValueOrDefault(StorageBytesBudgetKey, 0u);
-        bool ok = true;
-
-        if (usedDevices64 > maxDevices)
-        {
-            ctx.Error(boardSource, "OSCFG_CONFIG_MISSING",
-                $"Board uses {usedDevices64} usb_net function(s), exceeding firmware capacity ({maxDevices}).");
-            ok = false;
-        }
-
-        if (usedStorageBytes64 > maxStorageBytes)
-        {
-            ctx.Error(boardSource, "OSCFG_CONFIG_MISSING",
-                $"Board uses {usedStorageBytes64} usb_net storage byte(s), exceeding firmware capacity ({maxStorageBytes}).");
-            ok = false;
-        }
-
-        return ok;
-    }
-
-    public IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices) =>
-        BuildStoragePools(firmwareCapacity, devices, cacheLineBytes: 0u);
-
-    public IReadOnlyList<FamilyStoragePool> BuildStoragePools(
-        IReadOnlyDictionary<string, uint> firmwareCapacity,
-        IEnumerable<IDeviceNode> devices,
-        uint cacheLineBytes)
-    {
-        ArgumentNullException.ThrowIfNull(firmwareCapacity);
-        ArgumentNullException.ThrowIfNull(devices);
-
-        var deviceList = devices as IReadOnlyList<IDeviceNode> ?? devices.ToArray();
-        uint effectiveCacheLine = FamilyDmaValidation.ResolveFamilyCacheLineBytes(cacheLineBytes, deviceList);
-
-        var pools = new List<FamilyStoragePool>();
-        uint maxDevices = firmwareCapacity.GetValueOrDefault(DevicesBudgetKey, 0u);
-        if (maxDevices == 0u)
-            return pools;
-
-        var devType = deviceList.FirstOrDefault(d => IsUsbNetFamily(d.Family))?.Family.DeviceType ?? Ref.DeviceType;
-        pools.Add(new FamilyStoragePool(
-            Symbol: "g_os_usb_net_devs",
-            ElementType: devType,
-            Count: maxDevices,
-            IsDevicePool: true,
-            FamilyName: Ref.Name,
-            CFamilyEnumMacro: CFamilyEnumMacro));
-
-        uint maxStorageBytes = firmwareCapacity.GetValueOrDefault(StorageBytesBudgetKey, 0u);
-        if (maxStorageBytes > 0u)
-        {
-            pools.Add(new FamilyStoragePool(
-                Symbol: "g_os_usb_net_storage_pool",
-                ElementType: U8Type,
-                Count: maxStorageBytes,
-                Align: effectiveCacheLine,
-                MemoryDomain: null,
-                IsDevicePool: false,
-                FamilyName: Ref.Name,
-                CFamilyEnumMacro: CFamilyEnumMacro));
-        }
-
-        StorageLayoutBuilder.AppendMergedNamedDomainPools(
-            pools,
-            deviceList,
-            IsUsbNetFamily,
-            baseSymbol: "g_os_usb_net_storage",
-            elementType: U8Type,
-            minPoolAlign: effectiveCacheLine,
-            familyName: Ref.Name,
-            cFamilyEnumMacro: CFamilyEnumMacro);
-
-        return pools;
-    }
-
     public static bool IsUsbNetFamily(FamilyRef? f) =>
-        f is not null && string.Equals(f.Name, "usb_net", StringComparison.OrdinalIgnoreCase);
+        IsFamilyName(f, "usb_net");
 
     internal static uint AlignUpU32(uint value, uint align)
     {
         ulong aligned = ((value + (ulong)align - 1UL) / align) * align;
         return checked((uint)aligned);
     }
-
-    private static ulong AlignUp(ulong value, ulong align) =>
-        ((value + align - 1UL) / align) * align;
 }
 
-public sealed record UsbNet : DeviceNode, IUsbNetFunctionNode, IBindableDeviceNode
+public sealed record UsbNet : UsbClassFunctionNodeBase, IUsbNetFunctionNode
 {
     private StorageRequest? ntbRxStorage;
     private StorageRequest? ntbTxStorage;
@@ -473,35 +184,28 @@ public sealed record UsbNet : DeviceNode, IUsbNetFunctionNode, IBindableDeviceNo
         string name,
         [CallerFilePath] string callerFile = "",
         [CallerMemberName] string callerMember = "")
-        : base(name, callerFile, callerMember)
+        : base(name, "USB Ethernet (NCM)", callerFile, callerMember)
     {
     }
 
-    public IUsbDeviceNode? Parent { get; init; }
-    protected override IDeviceNode? ParentNode => Parent;
     public override FamilyRef Family => UsbNetFamily.Ref;
     public override DriverRef Driver => UsbNetFamily.BuiltInDriver;
-    public override InitLevel Level => InitLevel.External;
-    public override IEnumerable<ResourceUse> Resources => [];
-    public override CValue HwConfig => CNull.Value;
+    public override UsbFunctionKind FunctionKind => UsbFunctionKind.CdcNcm;
+    protected override string FunctionLabel => "NET";
 
-    public UsbFunctionKind FunctionKind => UsbFunctionKind.CdcNcm;
-    public string InterfaceName { get; init; } = "USB Ethernet (NCM)";
     public string MacAddress { get; init; } = "02:00:00:00:00:01";
     public ushort MaxSegmentSize => UsbNetFamily.DefaultMaxSegmentSize;
     public string NetifPrefix { get; init; } = "usb";
     public uint NtbInMaxBytes { get; init; } = UsbNetFamily.DefaultNtbInMaxBytes;
     public uint NtbOutMaxBytes { get; init; } = UsbNetFamily.DefaultNtbOutMaxBytes;
     public byte? ManualIntInEp { get; init; }
-    public byte? ManualBulkInEp { get; init; }
-    public byte? ManualBulkOutEp { get; init; }
-    public CompiledUsbFunctionAllocation? CompiledAllocation { get; init; }
+    protected override byte? GetManualIntInEp() => ManualIntInEp;
 
     public uint NtbRxBytes
     {
         get
         {
-            uint alignUnit = Math.Max(ResolveMaxMps(Parent, CompiledAllocation), ResolveCacheLineBytes(Parent));
+            uint alignUnit = Math.Max(UsbClassHelpers.ResolveMaxMps(Parent, CompiledAllocation), UsbClassHelpers.ResolveCacheLineBytes(Parent));
             return NtbOutMaxBytes >= UsbNetFamily.MinNtbBytes && NtbOutMaxBytes <= UsbNetFamily.MaxNtbBytes
                 ? UsbNetFamily.AlignUpU32(NtbOutMaxBytes, alignUnit)
                 : UsbNetFamily.DefaultNtbOutMaxBytes;
@@ -512,48 +216,25 @@ public sealed record UsbNet : DeviceNode, IUsbNetFunctionNode, IBindableDeviceNo
     {
         get
         {
-            uint alignUnit = Math.Max(ResolveMaxMps(Parent, CompiledAllocation), ResolveCacheLineBytes(Parent));
+            uint alignUnit = Math.Max(UsbClassHelpers.ResolveMaxMps(Parent, CompiledAllocation), UsbClassHelpers.ResolveCacheLineBytes(Parent));
             return NtbInMaxBytes >= UsbNetFamily.MinNtbBytes && NtbInMaxBytes <= UsbNetFamily.MaxNtbBytes
                 ? UsbNetFamily.AlignUpU32(NtbInMaxBytes, alignUnit)
                 : UsbNetFamily.DefaultNtbInMaxBytes;
         }
     }
 
-    public uint NotifyBufBytes => UsbNetFamily.ComputeNotifyBufBytes(ResolveCacheLineBytes(Parent));
+    public uint NotifyBufBytes => UsbNetFamily.ComputeNotifyBufBytes(UsbClassHelpers.ResolveCacheLineBytes(Parent));
 
     private StorageRequest NtbRxStorage =>
-        StorageRequest.GetOrRebuild(ref ntbRxStorage, $"{Name}_ntb_rx_buf", NtbRxBytes, ResolveCacheLineBytes(Parent));
+        StorageRequest.GetOrRebuild(ref ntbRxStorage, $"{Name}_ntb_rx_buf", NtbRxBytes, UsbClassHelpers.ResolveCacheLineBytes(Parent));
 
     private StorageRequest NtbTxStorage =>
-        StorageRequest.GetOrRebuild(ref ntbTxStorage, $"{Name}_ntb_tx_buf", NtbTxBytes, ResolveCacheLineBytes(Parent));
+        StorageRequest.GetOrRebuild(ref ntbTxStorage, $"{Name}_ntb_tx_buf", NtbTxBytes, UsbClassHelpers.ResolveCacheLineBytes(Parent));
 
     private StorageRequest NotifyStorage =>
-        StorageRequest.GetOrRebuild(ref notifyStorage, $"{Name}_notify_buf", NotifyBufBytes, ResolveCacheLineBytes(Parent));
+        StorageRequest.GetOrRebuild(ref notifyStorage, $"{Name}_notify_buf", NotifyBufBytes, UsbClassHelpers.ResolveCacheLineBytes(Parent));
 
     public override IEnumerable<StorageRequest> Storage => [NtbRxStorage, NtbTxStorage, NotifyStorage];
-
-    public IUsbFunctionNode WithCompiledAllocation(IUsbDeviceNode compiledParent, CompiledUsbFunctionAllocation allocation)
-    {
-        ArgumentNullException.ThrowIfNull(compiledParent);
-        ArgumentNullException.ThrowIfNull(allocation);
-        return this with { Parent = compiledParent, CompiledAllocation = allocation };
-    }
-
-    public IDeviceNode Bind(NodeBindContext ctx)
-    {
-        IDeviceNode? effectiveParent = ctx.AssignedParent ?? ctx.ResolveOrNull(Parent);
-        if (ctx.IsRemapOnly)
-            return this with { Parent = effectiveParent as IUsbDeviceNode ?? Parent };
-
-        if (effectiveParent is not IUsbDeviceNode usbParent)
-        {
-            ctx.Error(Source, "OSCFG_TOPOLOGY",
-                $"USB NET function '{Name}' parent must be an IUsbDeviceNode.");
-            return this with { Parent = null, CompiledAllocation = null };
-        }
-
-        return this with { Parent = usbParent, CompiledAllocation = null };
-    }
 
     public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 
@@ -563,7 +244,7 @@ public sealed record UsbNet : DeviceNode, IUsbNetFunctionNode, IBindableDeviceNo
         {
             var alloc = CompiledAllocation;
             ushort fsMps = alloc?.FsMps ?? UsbDescriptorLimits.FsMaxPacketSize;
-            ushort hsMps = alloc?.HsMps ?? (ushort)ResolveMaxMps(Parent, alloc);
+            ushort hsMps = alloc?.HsMps ?? (ushort)UsbClassHelpers.ResolveMaxMps(Parent, alloc);
             // Single-source MAC bytes compiled by UsbCompositeCompiler (zero duplicate MAC parsing)
             byte[] macBytes = alloc?.MacBytes is { Length: 6 } mb ? mb : [];
             return new CStruct(
@@ -592,15 +273,7 @@ public sealed record UsbNet : DeviceNode, IUsbNetFunctionNode, IBindableDeviceNo
 
     public override void Validate(ValidationContext ctx)
     {
-        ArgumentNullException.ThrowIfNull(ctx);
-
-        FamilyDmaValidation.ValidateStandaloneDeviceName(ctx, Source, Name);
-
-        if (Parent is null)
-        {
-            ctx.Error(Source, "OSCFG_TOPOLOGY",
-                $"USB NET function '{Name}' parent must be an IUsbDeviceNode.");
-        }
+        ValidateBase(ctx);
 
         if (string.IsNullOrEmpty(NetifPrefix) || NetifPrefix.Length > 10 ||
             !NetifPrefix.All(static c => c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z')))
@@ -621,30 +294,12 @@ public sealed record UsbNet : DeviceNode, IUsbNetFunctionNode, IBindableDeviceNo
                 $"USB NET function '{Name}' ntbOutMaxBytes ({NtbOutMaxBytes}) must be within [{UsbNetFamily.MinNtbBytes}, {UsbNetFamily.MaxNtbBytes}].");
         }
 
-        if (CompiledAllocation is null)
-        {
-            ctx.Error(Source, "OSCFG_CONFIG_MISSING",
-                $"USB NET function '{Name}' has not been compiled by UsbCompositeCompiler.");
-        }
-        else if (CompiledAllocation.MacBytes is not { Length: 6 } mac || (mac[0] & 0x03) != 0x02)
+        ValidateCompiledAllocation(ctx);
+        if (CompiledAllocation is not null &&
+            (CompiledAllocation.MacBytes is not { Length: 6 } mac || (mac[0] & 0x03) != 0x02))
         {
             ctx.Error(Source, "OSCFG_VALUE_RANGE",
                 $"USB NET function '{Name}' compiled MAC bytes must be a 6-byte locally administered unicast address.");
         }
-    }
-
-    private static uint ResolveCacheLineBytes(IUsbDeviceNode? parent) =>
-        parent is not null
-            ? parent.CacheLineBytes
-            : FamilyDmaValidation.ResolveDcacheLineBytes(null);
-
-    private static uint ResolveMaxMps(IUsbDeviceNode? parent, CompiledUsbFunctionAllocation? alloc)
-    {
-        if (alloc is not null)
-            return Math.Max((uint)alloc.HsMps, (uint)alloc.FsMps);
-
-        return parent is not null && parent.Phy == UsbPhyKind.ExternalUlpiHs
-            ? UsbDescriptorLimits.HsMaxPacketSize
-            : UsbDescriptorLimits.FsMaxPacketSize;
     }
 }

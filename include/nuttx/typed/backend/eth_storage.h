@@ -48,8 +48,7 @@ struct os_eth_dev
   os_eth_listener        *listener;
   uint32_t                listener_mask;
 
-  /* Preserved across reset: atomic flag, unregistered bridge, sync locks */
-  bool                    initialized;
+  /* Preserved across reset: unregistered bridge and sync locks */
   os_netdev_bridge        bridge;
   _Alignas(uint64_t) uint64_t sync_storage[32];
 };

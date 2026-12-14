@@ -274,7 +274,7 @@ $$\text{block\_bytes} = \begin{cases} 256 & \text{if } \text{addr\_bytes} = 1 \\
 
 ### 3.3 规范 ACK Polling（`os_i2c_probe`）、100 Hz Tick 量化免疫与 `write_pending` 排空
 
-已逐行核验 [`nuttx/drivers/typed/i2c/i2c.c`](../../../../drivers/typed/i2c/i2c.c)（L229-236, L1432-1445, L1941-2008）与 [`modules/ST/soc/stm32/h7/native/chip/typed/stm32h7_i2c.c`](../../../../modules/ST/soc/stm32/h7/native/chip/typed/stm32h7_i2c.c)（L348-351, L532-648, L893-1139）：
+已逐行核验 [`nuttx/drivers/typed/i2c/i2c.c`](../../../../drivers/typed/i2c/i2c.c)（L229-236, L1432-1445, L1941-2008）与 `modules/ST/soc/stm32/h7/native/chip/typed/stm32h7_i2c.c`（L348-351, L532-648, L893-1139）：
 
 1. **线序 100% 等价于数据手册 Acknowledge Polling**：
    `os_i2c_probe(i2c, probe_dl)` 发出单段 0 字节 `OS_I2C_DIR_WRITE | OS_I2C_MSG_STOP`（即 **`START + SLA+W + STOP`**）：

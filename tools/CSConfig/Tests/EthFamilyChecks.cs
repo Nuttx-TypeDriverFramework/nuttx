@@ -489,6 +489,30 @@ HardwareProfile LoadYtTestBoard(string boardCs, string? derivedCs = null)
         "Reserved ETH + YT8512H via AlsoSupport must derive read-only OS_ETH/STM32H7_ETH/YT8512H/OS_DMA=y.");
 }
 
+// 8. [GB1 #5] EthFamily.Support() preserves OS_DMA when extraConfigSymbols is supplied,
+//    and BoardProfiles.DeriveRequirements() derives OS_DMA from RequestedTransports.Contains(Dma).
+{
+    var mergedSupport = EthFamily.Support(
+        Eth.DriverRef,
+        maxDevices: 1,
+        extraConfigSymbols: ["NET_IGMP"]);
+    Check(mergedSupport.ExtraConfigSymbols is not null &&
+          mergedSupport.ExtraConfigSymbols.Contains("OS_DMA", StringComparer.Ordinal) &&
+          mergedSupport.ExtraConfigSymbols.Contains("NET_IGMP", StringComparer.Ordinal),
+        "EthFamily.Support() with caller extraConfigSymbols must merge OS_DMA.");
+
+    var dmaOnlySupport = new DriverSupport(
+        Eth.DriverRef,
+        1u,
+        new Dictionary<string, uint>(StringComparer.Ordinal) { [EthFamily.DevicesBudgetKey] = 1u },
+        ExtraConfigSymbols: null,
+        Source: new SourceRef("EthFamilyChecks.cs", "DmaTransportSupport"),
+        RequestedTransports: [TransportMode.Dma]);
+    var dmaOnlyProfile = HardwareProfile.From(new CustomEthSupportBoard(CreateH723EthClockPlan(), [dmaOnlySupport]));
+    Check(dmaOnlyProfile.ConfigRequirements.Any(r => r.Symbol == "OS_DMA" && r.Required),
+        "BoardProfiles.DeriveRequirements() must derive OS_DMA when DriverSupport.RequestedTransports includes TransportMode.Dma.");
+}
+
 Console.WriteLine("EthFamilyChecks passed.");
 
 static H723ClockPlan CreateH723EthClockPlan() => new()
@@ -542,4 +566,17 @@ sealed class CustomEthBoard(H723ClockPlan clock, IReadOnlyList<IDeviceNode> devi
     public override IClockPlan Clock => clock;
     public override IEnumerable<IDeviceNode> Devices => devices;
     public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024) };
+}
+
+sealed class CustomEthSupportBoard(H723ClockPlan clock, IReadOnlyList<DriverSupport> alsoSupport) : BoardDefinition
+{
+    public override string Name => "eth-support-board";
+    public override IChip Chip => STM32H723ZGT6.Chip;
+    public override IClockPlan Clock => clock;
+    public override IEnumerable<IDeviceNode> Devices => [];
+    public override FirmwareDecl Firmware => new()
+    {
+        Dtb = DtbPartition.Flash(0x080E0000, 32 * 1024),
+        AlsoSupport = alsoSupport
+    };
 }

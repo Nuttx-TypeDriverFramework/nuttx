@@ -33,6 +33,12 @@ typedef struct os_gpio_family_config_t
 typedef struct os_gpio_dev os_gpio_dev;
 typedef struct os_gpio_backend os_gpio_backend;
 
+/* read_phys, write_phys, and toggle_phys execute with allow_isr = true.
+ * When toggle_phys == NULL, the family core holds a leaf spinlock across
+ * read_phys and write_phys for read-modify-write atomicity. read_phys may
+ * also execute from timer-ISR context during software debounce evaluation.
+ * set_irq_edge and shutdown are invoked strictly in thread context.
+ */
 typedef struct os_gpio_backend_ops
 {
   os_result (*read_phys)(os_gpio_backend *hw, bool *out_high);
@@ -45,11 +51,21 @@ typedef struct os_gpio_backend_ops
 struct os_gpio_backend
 {
   const os_gpio_backend_ops *ops;
+  os_gpio_dev               *owner; /* Bound by os_gpio_register_device() */
 };
 
-os_gpio_dev *os_gpio_backend_register(const os_device_desc *dev,
-                                      os_gpio_backend *hw);
-void os_gpio_backend_irq_event(os_gpio_dev *line, bool current_phys_high);
+os_result os_gpio_register_device(const os_device_desc *dev,
+                                  os_gpio_backend *hw);
+
+/* ISR-safe edge notification. Pass OS_GPIO_PHYS_EDGE_RISING or
+ * OS_GPIO_PHYS_EDGE_FALLING when hardware latched a distinct single edge so
+ * narrow pulses (debounce_ms == 0) are not dropped; pass
+ * OS_GPIO_PHYS_EDGE_NONE on shared dual-edge pending hardware to infer from
+ * current_phys_high.
+ */
+void os_gpio_backend_irq_event(os_gpio_dev *line,
+                               os_gpio_phys_edge latched_edge,
+                               bool current_phys_high);
 void os_gpio_family_reset(void);
 
 #ifdef __cplusplus

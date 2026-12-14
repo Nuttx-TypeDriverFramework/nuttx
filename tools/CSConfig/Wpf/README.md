@@ -14,7 +14,7 @@ dotnet run --project Wpf/CSConfig.Wpf.csproj
 2. 通过环境变量 `CSCONFIG_HOST_PLUGIN` 指定插件 ID、目录或程序集路径。
 3. 自动扫描程序集目录旁的 `hosts/*/*.dll` 或 `CSConfig.*.dll`。
 
-当未加载宿主插件时，仍可通过 `C# 计算示例` 或独立运行模式浏览和编辑内置示例配置。
+当未加载宿主插件时，`CSConfig.Wpf.exe` 支持以只读快照视图浏览已保存的 `.csconfig` 配置文件（及同目录可选 `config-snapshot.json`）；无宿主插件的 `C# 计算示例` 交互运行由独立自检入口 `Wpf/Tests/HostChecks.csproj -- --standalone`（内部以 `new CatalogWindow(..., demo: true)` 启动）驱动。
 
 ## 配置文件与工作区
 

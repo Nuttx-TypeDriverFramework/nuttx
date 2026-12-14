@@ -1,7 +1,7 @@
 # 强类型硬件看门狗外设族（`OS_FAMILY_WDT`）与 STM32H7 IWDG/WWDG 设计规范
 
 > **文档状态**：**Gate A Design Specification v2（已 100% 闭环 Round 1 双独立评审全部 3 P0 / 5 P1 / 3 P2 / 1 P3 缺陷）**  
-> **对齐基线**：[PRODUCT-ARCHITECTURE.md](../PRODUCT-ARCHITECTURE.md)、[v2-requirements.md](../v2-requirements.md)（DEC-1..17）、[nuttx/AGENTS.md](../../../AGENTS.md)、[devicetree-dsl-v3.md](devicetree-dsl-v3.md)  
+> **对齐基线**：[PRODUCT-ARCHITECTURE.md](../PRODUCT-ARCHITECTURE.md)、[v2-requirements.md](../v2-requirements.md)（DEC-1..17）、[nuttx/AGENTS.md](../../../../AGENTS.md)、[devicetree-dsl-v3.md](devicetree-dsl-v3.md)  
 > **锁定标识**：**`OS_FAMILY_WDT = 22u`**（`<nuttx/typed/types.h>`，与 `19u=JPEG` / `20u=INPUT` / `21u=RTC` / `23u=CRC` 正交无冲突）、错误域 **`OS_DOMAIN_WDT = 15u`**（已在 `types.h:59` 预留）、启动层级 **`OS_INIT_LEVEL_BUS = 30u`**、会话停泊 **`IsSessionParked = true`**、逆序卸载秩 **`TeardownOrder = 52`**（逆序复位时先于全部总线/显示/外设停止可停看门狗）  
 > **核心原则**：**安全优先（Fail-Closed）**、**100% 跨 ISA 中立与零 `void *`**、**单叶自旋锁 `session.lock` + 零死锁生命周期全序**、**双计数零 UAF 预警回调**、**100% ST 官方 `HAL_IWDG_*` / `HAL_WWDG_*` / `__HAL_DBGMCU_*` / `LL_RCC_GetAPB3Prescaler()`（零裸寄存器写入、零未编符号依赖）**、**`boot.c` / `dtb_decode.c` / `NuttXFamilyRegistry.cs` 零行改动**。
 

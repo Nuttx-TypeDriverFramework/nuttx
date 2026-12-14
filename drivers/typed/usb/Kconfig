@@ -33,10 +33,70 @@ config OS_USB_MSC
 	default n
 	depends on OS_BLOCK
 
+if OS_USB_MSC
+
+config OS_USB_MSC_DEFAULT_SVC_PRIO
+	int "Default USB MSC service thread priority"
+	default 120
+	range 1 255
+	help
+	  Default scheduling priority for the managed USB Mass Storage
+	  service thread when os_usb_msc_service_config.priority is 0.
+
+config OS_USB_MSC_DEFAULT_SVC_STACK
+	int "Default USB MSC service thread stack size (bytes)"
+	default 4096
+	range 1024 16384
+	help
+	  Default stack size in bytes for the managed USB Mass Storage
+	  service thread when os_usb_msc_service_config.stack_bytes is 0.
+
+config OS_USB_MSC_IO_TIMEOUT_MS
+	int "USB MSC block and bulk I/O timeout (ms)"
+	default 5000
+	range 1 60000
+	help
+	  Timeout in milliseconds applied to USB MSC block media and bulk
+	  transfer operations.
+
+config OS_USB_MSC_OPEN_HANDOFF_TIMEOUT_MS
+	int "USB MSC open idle-CBW handoff timeout (ms)"
+	default 50
+	range 1 60000
+	help
+	  Timeout in milliseconds waiting for an idle-responder CBW to
+	  finish handing off when opening a USB MSC device handle.
+
+config OS_USB_MSC_SVC_IDLE_WAIT_MS
+	int "USB MSC service loop idle poll wait (ms)"
+	default 50
+	range 1 60000
+	help
+	  Idle wait slice in milliseconds inside the managed USB MSC
+	  service thread loop.
+
+config OS_USB_MSC_MEDIA_CLOSE_TIMEOUT_MS
+	int "USB MSC media-lost block close timeout (ms)"
+	default 200
+	range 1 60000
+	help
+	  Timeout in milliseconds for closing the backing block handle
+	  after asynchronous USB MSC media removal.
+
+config OS_USB_MSC_WRITE_TAIL_GRACE_MS
+	int "USB MSC WRITE(10) short tail drain grace timeout (ms)"
+	default 25
+	range 1 60000
+	help
+	  Grace timeout in milliseconds to wait for an in-flight Bulk OUT
+	  chunk during WRITE(10) error tail draining before aborting.
+
+endif # OS_USB_MSC
+
 config OS_USB_NET
 	bool
 	default n
-	depends on NET && NET_ETHERNET && MM_IOB && SCHED_LPWORK
+	depends on NET && NET_ETHERNET && !NET_VLAN && MM_IOB && SCHED_HPWORK
 
 if OS_USB_NET
 

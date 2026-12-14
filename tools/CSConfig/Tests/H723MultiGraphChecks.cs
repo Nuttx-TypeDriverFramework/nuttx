@@ -154,6 +154,7 @@ try
                         [
                             Base.Device("uart0"),
                             Base.Device("sd0"),
+                            Base.Device("rtc0"),
                             new Uart("uart2", h7.USART3)
                             {
                                 Tx = h7.PB10, Rx = h7.PB11,
@@ -458,7 +459,7 @@ static void RunRoslynTest5HostValidation(string boardManifestTemplate, string so
             devicesBody: """
                 new Uart("uart0", h7.USART1) { Tx = h7.PA9, Rx = h7.PA10, Nvic = new UartNvic(Uart: 7) }
                 """) },
-        "devicetree/board.cs", "Devices", "OSCFG_CLOCK_CONFLICT", "8..15");
+        "devicetree/board.cs", "Devices", "OSCFG_IRQ_CONFLICT", "8..15");
 
     // 5.7b NVIC priority > 15
     ExpectRoslynBoardError("5.7b NVIC priority > 15", boardManifestTemplate, socManifest,
@@ -466,7 +467,7 @@ static void RunRoslynTest5HostValidation(string boardManifestTemplate, string so
             devicesBody: """
                 new Uart("uart0", h7.USART1) { Tx = h7.PA9, Rx = h7.PA10, TxIo = Io.Dma(h7.DMA1.Stream1), RxIo = Io.Dma(h7.DMA1.Stream0), Nvic = new UartNvic(RxDma: 16) }
                 """) },
-        "devicetree/board.cs", "Devices", "OSCFG_CLOCK_CONFLICT", "8..15");
+        "devicetree/board.cs", "Devices", "OSCFG_IRQ_CONFLICT", "8..15");
 
     // 5.8a Shared RCC mux conflict Usart16910
     ExpectRoslynBoardError("5.8a shared RCC mux Usart16910", boardManifestTemplate, socManifest,
@@ -589,7 +590,7 @@ static void RunRoslynTest5HostValidation(string boardManifestTemplate, string so
                     public override IEnumerable<ResourceUse> Resources => [];
                     public override CValue HwConfig => CNull.Value;
                     protected override IChip? Chip => chip;
-                    protected override uint? RxDmaMasterId => 4u; // BDMA not in SupportedMasterMask
+                    protected override uint? RxDmaMasterId => PartSelection.EthDmaMasterId; // ETH DMA (8u) not in SupportedMasterMask
                     public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
                 }
                 """,
@@ -1936,6 +1937,7 @@ static void RunSdmmcGraphAndCrossCompileChecks(
             #define CONFIG_ARCH_CORTEXM7 1
             #define CONFIG_ARCH_CHIP_STM32H7 1
             #define CONFIG_ARCH_CHIP_STM32H723ZG 1
+            #define CONFIG_STM32H7_EXT_IRQ_COUNT 163
             #define CONFIG_ARCH_FPU 1
             #define CONFIG_ARCH_DPFPU 1
             #define CONFIG_ARMV7M_ICACHE 1
@@ -1974,11 +1976,11 @@ static void RunSdmmcGraphAndCrossCompileChecks(
         string[] commonArgs =
         [
             "-c", "-mcpu=cortex-m7", "-mthumb", "-mfpu=fpv5-d16", "-mfloat-abi=hard",
-            "-Og", "-std=c11", "--param=min-pagesize=0",
+            "-Og", "-std=c11", "-fno-short-enums", "--param=min-pagesize=0",
             "-Wundef", "-Wall", "-Wextra", "-Werror",
             "-D__NuttX__", "-D__KERNEL__", "-DUSE_HAL_DRIVER", "-DSTM32H723xx",
             "-nostdinc",
-            "-include", Path.Combine(h7Root, "native", "chip", "stm32h7_cmsis.h"),
+            "-include", Path.Combine(h7Root, "native", "include", "stm32h7_cmsis.h"),
             "-I" + ccTemp.FullName,
             "-I" + incStage,
             "-I" + Path.Combine(repoRoot, "nuttx", "include"),

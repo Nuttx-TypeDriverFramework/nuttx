@@ -1,8 +1,7 @@
-#ifndef __DRIVERS_TYPED_NET_NETDEV_BRIDGE_TEST_H
-#define __DRIVERS_TYPED_NET_NETDEV_BRIDGE_TEST_H
+#ifndef __DRIVERS_TYPED_TESTS_HOST_NETDEV_BRIDGE_H
+#define __DRIVERS_TYPED_TESTS_HOST_NETDEV_BRIDGE_H
 
-#ifdef OS_NETDEV_BRIDGE_HOST_TEST
-
+#include <drivers/typed/tests/host_wqueue.h>
 #include <nuttx/typed/backend/eth.h>
 #include <nuttx/typed/backend/netdev_bridge.h>
 #include <stdbool.h>
@@ -58,12 +57,8 @@ int  os_netdev_bridge_host_rmmac(os_netdev_bridge *bridge,
                                  const uint8_t mac[6]);
 #endif
 
-void os_eth_host_poll_link_once(os_eth_dev *eth_dev);
-
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* OS_NETDEV_BRIDGE_HOST_TEST */
-
-#endif /* __DRIVERS_TYPED_NET_NETDEV_BRIDGE_TEST_H */
+#endif /* __DRIVERS_TYPED_TESTS_HOST_NETDEV_BRIDGE_H */

@@ -103,79 +103,79 @@ OS_DRIVER(g_fz_drv, struct fuzz_drv_cfg, fz_probe);
 
 static const os_dtb_field_desc g_fz_clk_f[] =
 {
-  { "id", OS_DTB_FIELD_U32, offsetof(struct fuzz_clk_cfg, id), 4u, NULL, 0u, 0u, 0u }
+  { "id", OS_DTB_FIELD_U32, offsetof(struct fuzz_clk_cfg, id), 4u, NULL, 0u, 0u, 0u, 0u }
 };
 
 static const os_dtb_field_desc g_fz_pin_item_f[] =
 {
-  { "port", OS_DTB_FIELD_UINTPTR, offsetof(struct fuzz_pin_entry, port), sizeof(uintptr_t), NULL, 0u, 0u, 0u },
-  { "mask", OS_DTB_FIELD_U32, offsetof(struct fuzz_pin_entry, mask), 4u, NULL, 0u, 0u, 0u }
+  { "port", OS_DTB_FIELD_UINTPTR, offsetof(struct fuzz_pin_entry, port), sizeof(uintptr_t), NULL, 0u, 0u, 0u, 0u },
+  { "mask", OS_DTB_FIELD_U32, offsetof(struct fuzz_pin_entry, mask), 4u, NULL, 0u, 0u, 0u, 0u }
 };
 
 static const os_dtb_field_desc g_fz_pin_f[] =
 {
   { "entries", OS_DTB_FIELD_ARRAY, offsetof(struct fuzz_pin_cfg, entries), sizeof(const struct fuzz_pin_entry *),
-    g_fz_pin_item_f, 2u, sizeof(struct fuzz_pin_entry), 8u },
-  { "entry_count", OS_DTB_FIELD_U32, offsetof(struct fuzz_pin_cfg, entry_count), 4u, NULL, 0u, 0u, 0u }
+    g_fz_pin_item_f, 2u, sizeof(struct fuzz_pin_entry), 8u, 2u },
+  { "entry_count", OS_DTB_FIELD_U32, offsetof(struct fuzz_pin_cfg, entry_count), 4u, NULL, 0u, 0u, 0u, 0u }
 };
 
 static const os_dtb_field_desc g_fz_dma_f[] =
 {
-  { "stream", OS_DTB_FIELD_U32, offsetof(struct fuzz_dma_cfg, stream), 4u, NULL, 0u, 0u, 0u },
-  { "master_id", OS_DTB_FIELD_U32, offsetof(struct fuzz_dma_cfg, master_id), 4u, NULL, 0u, 0u, 0u }
+  { "stream", OS_DTB_FIELD_U32, offsetof(struct fuzz_dma_cfg, stream), 4u, NULL, 0u, 0u, 0u, 0u },
+  { "master_id", OS_DTB_FIELD_U32, offsetof(struct fuzz_dma_cfg, master_id), 4u, NULL, 0u, 0u, 0u, 0u }
 };
 
 static const os_dtb_field_desc g_fz_drv_f[] =
 {
-  { "base", OS_DTB_FIELD_UINTPTR, offsetof(struct fuzz_drv_cfg, base), sizeof(uintptr_t), NULL, 0u, 0u, 0u },
-  { "label", OS_DTB_FIELD_STR, offsetof(struct fuzz_drv_cfg, label), sizeof(const char *), NULL, 0u, 0u, 0u },
+  { "base", OS_DTB_FIELD_UINTPTR, offsetof(struct fuzz_drv_cfg, base), sizeof(uintptr_t), NULL, 0u, 0u, 0u, 0u },
+  { "label", OS_DTB_FIELD_STR, offsetof(struct fuzz_drv_cfg, label), sizeof(const char *), NULL, 0u, 0u, 0u, 0u },
   { "dma", OS_DTB_FIELD_PTR_OR_NULL, offsetof(struct fuzz_drv_cfg, dma), sizeof(const struct fuzz_dma_cfg *),
-    g_fz_dma_f, 2u, sizeof(struct fuzz_dma_cfg), 0u },
-  { "flag", OS_DTB_FIELD_BOOL, offsetof(struct fuzz_drv_cfg, flag), sizeof(bool), NULL, 0u, 0u, 0u },
-  { "blob", OS_DTB_FIELD_BYTES, offsetof(struct fuzz_drv_cfg, blob), sizeof(os_dtb_bytes), NULL, 0u, 0u, 256u }
+    g_fz_dma_f, 2u, sizeof(struct fuzz_dma_cfg), 0u, 0u },
+  { "flag", OS_DTB_FIELD_BOOL, offsetof(struct fuzz_drv_cfg, flag), sizeof(bool), NULL, 0u, 0u, 0u, 0u },
+  { "blob", OS_DTB_FIELD_BYTES, offsetof(struct fuzz_drv_cfg, blob), sizeof(os_dtb_bytes), NULL, 0u, 0u, 256u, 0u }
 };
 
 static const os_dtb_field_desc g_fz_line_f[] =
 {
-  { "baudrate", OS_DTB_FIELD_U32, offsetof(os_uart_line, baudrate), 4u, NULL, 0u, 0u, 0u },
-  { "data_bits", OS_DTB_FIELD_U8, offsetof(os_uart_line, data_bits), 1u, NULL, 0u, 0u, 0u },
-  { "parity", OS_DTB_FIELD_U32, offsetof(os_uart_line, parity), sizeof(os_uart_parity), NULL, 0u, 0u, 0u },
-  { "stop_half_bits", OS_DTB_FIELD_U8, offsetof(os_uart_line, stop_half_bits), 1u, NULL, 0u, 0u, 0u }
+  { "baudrate", OS_DTB_FIELD_U32, offsetof(os_uart_line, baudrate), 4u, NULL, 0u, 0u, 0u, 0u },
+  { "data_bits", OS_DTB_FIELD_U8, offsetof(os_uart_line, data_bits), 1u, NULL, 0u, 0u, 0u, 0u },
+  { "parity", OS_DTB_FIELD_U32, offsetof(os_uart_line, parity), sizeof(os_uart_parity), NULL, 0u, 0u, 0u, 0u },
+  { "stop_half_bits", OS_DTB_FIELD_U8, offsetof(os_uart_line, stop_half_bits), 1u, NULL, 0u, 0u, 0u, 0u }
 };
 
 static const os_dtb_field_desc g_fz_dma_caps_f[] =
 {
-  { "tx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_mode), 1u, NULL, 0u, 0u, 0u },
-  { "tx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_master_id), 1u, NULL, 0u, 0u, 0u },
-  { "tx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, tx_align_bytes), 2u, NULL, 0u, 0u, 0u },
-  { "tx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, tx_max_step_bytes), 4u, NULL, 0u, 0u, 0u },
-  { "rx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_mode), 1u, NULL, 0u, 0u, 0u },
-  { "rx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_master_id), 1u, NULL, 0u, 0u, 0u },
-  { "rx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, rx_align_bytes), 2u, NULL, 0u, 0u, 0u },
-  { "rx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, rx_max_step_bytes), 4u, NULL, 0u, 0u, 0u }
+  { "tx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_mode), 1u, NULL, 0u, 0u, 0u, 0u },
+  { "tx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, tx_master_id), 1u, NULL, 0u, 0u, 0u, 0u },
+  { "tx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, tx_align_bytes), 2u, NULL, 0u, 0u, 0u, 0u },
+  { "tx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, tx_max_step_bytes), 4u, NULL, 0u, 0u, 0u, 0u },
+  { "rx_mode", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_mode), 1u, NULL, 0u, 0u, 0u, 0u },
+  { "rx_master_id", OS_DTB_FIELD_U8, offsetof(os_family_dma_caps, rx_master_id), 1u, NULL, 0u, 0u, 0u, 0u },
+  { "rx_align_bytes", OS_DTB_FIELD_U16, offsetof(os_family_dma_caps, rx_align_bytes), 2u, NULL, 0u, 0u, 0u, 0u },
+  { "rx_max_step_bytes", OS_DTB_FIELD_U32, offsetof(os_family_dma_caps, rx_max_step_bytes), 4u, NULL, 0u, 0u, 0u, 0u }
 };
 
 static const os_dtb_field_desc g_fz_ufam_f[] =
 {
   { "initial_line", OS_DTB_FIELD_STRUCT, offsetof(os_uart_family_config_t, initial_line), sizeof(os_uart_line),
-    g_fz_line_f, 4u, sizeof(os_uart_line), 0u },
-  { "rx_ring", OS_DTB_FIELD_REF_STORAGE, offsetof(os_uart_family_config_t, rx_ring), sizeof(uint8_t *), NULL, 0u, 0u, 0u },
-  { "rx_ring_bytes", OS_DTB_FIELD_U32, offsetof(os_uart_family_config_t, rx_ring_bytes), 4u, NULL, 0u, 0u, 0u },
-  { "rx_mode", OS_DTB_FIELD_U32, offsetof(os_uart_family_config_t, rx_mode), sizeof(os_uart_rx_mode), NULL, 0u, 0u, 0u },
-  { "delimiter", OS_DTB_FIELD_U32, offsetof(os_uart_family_config_t, delimiter), sizeof(os_uart_delimiter), NULL, 0u, 0u, 0u },
-  { "max_packet_bytes", OS_DTB_FIELD_U32, offsetof(os_uart_family_config_t, max_packet_bytes), 4u, NULL, 0u, 0u, 0u },
+    g_fz_line_f, 4u, sizeof(os_uart_line), 0u, 0u },
+  { "rx_ring", OS_DTB_FIELD_REF_STORAGE, offsetof(os_uart_family_config_t, rx_ring), sizeof(uint8_t *), NULL, 0u, 0u, 0u, 0u },
+  { "rx_ring_bytes", OS_DTB_FIELD_U32, offsetof(os_uart_family_config_t, rx_ring_bytes), 4u, NULL, 0u, 0u, 0u, 0u },
+  { "rx_mode", OS_DTB_FIELD_U32, offsetof(os_uart_family_config_t, rx_mode), sizeof(os_uart_rx_mode), NULL, 0u, 0u, 0u, 0u },
+  { "delimiter", OS_DTB_FIELD_U32, offsetof(os_uart_family_config_t, delimiter), sizeof(os_uart_delimiter), NULL, 0u, 0u, 0u, 0u },
+  { "max_packet_bytes", OS_DTB_FIELD_U32, offsetof(os_uart_family_config_t, max_packet_bytes), 4u, NULL, 0u, 0u, 0u, 0u },
   { "dma", OS_DTB_FIELD_STRUCT, offsetof(os_uart_family_config_t, dma), sizeof(os_family_dma_caps),
-    g_fz_dma_caps_f, 8u, sizeof(os_family_dma_caps), 0u }
+    g_fz_dma_caps_f, 8u, sizeof(os_family_dma_caps), 0u, 0u }
 };
 
 static const os_dtb_field_desc g_fz_bfam_f[] =
 {
-  { "vfs_path", OS_DTB_FIELD_STR, offsetof(os_block_family_config_t, vfs_path), sizeof(const char *), NULL, 0u, 0u, 0u },
-  { "bounce_buf", OS_DTB_FIELD_REF_STORAGE, offsetof(os_block_family_config_t, bounce_buf), sizeof(uint8_t *), NULL, 0u, 0u, 0u },
-  { "bounce_bytes", OS_DTB_FIELD_U32, offsetof(os_block_family_config_t, bounce_bytes), 4u, NULL, 0u, 0u, 0u },
-  { "max_hz", OS_DTB_FIELD_U32, offsetof(os_block_family_config_t, max_hz), 4u, NULL, 0u, 0u, 0u },
+  { "vfs_path", OS_DTB_FIELD_STR, offsetof(os_block_family_config_t, vfs_path), sizeof(const char *), NULL, 0u, 0u, 0u, 0u },
+  { "bounce_buf", OS_DTB_FIELD_REF_STORAGE, offsetof(os_block_family_config_t, bounce_buf), sizeof(uint8_t *), NULL, 0u, 0u, 0u, 0u },
+  { "bounce_bytes", OS_DTB_FIELD_U32, offsetof(os_block_family_config_t, bounce_bytes), 4u, NULL, 0u, 0u, 0u, 0u },
+  { "max_hz", OS_DTB_FIELD_U32, offsetof(os_block_family_config_t, max_hz), 4u, NULL, 0u, 0u, 0u, 0u },
   { "dma", OS_DTB_FIELD_STRUCT, offsetof(os_block_family_config_t, dma), sizeof(os_family_dma_caps),
-    g_fz_dma_caps_f, 8u, sizeof(os_family_dma_caps), 0u }
+    g_fz_dma_caps_f, 8u, sizeof(os_family_dma_caps), 0u, 0u }
 };
 
 static _Alignas(32) uint8_t g_fz_pool[1024];
@@ -207,6 +207,7 @@ static const os_family_entry g_fz_fams[] =
     .family_fields = g_fz_ufam_f,
     .family_field_count = 7u,
     .flags = OS_FAMILY_FLAG_SESSION_PARKED | OS_FAMILY_FLAG_CONSOLE_CAPABLE,
+    .dev_align = _Alignof(os_uart_dev),
     .dev_pool = (uint8_t *)g_fz_udevs,
     .dev_stride = sizeof(os_uart_dev),
     .dev_capacity = 4u,
@@ -221,6 +222,7 @@ static const os_family_entry g_fz_fams[] =
     .family_fields = g_fz_bfam_f,
     .family_field_count = 5u,
     .flags = OS_FAMILY_FLAG_SESSION_PARKED,
+    .dev_align = _Alignof(os_block_dev),
     .dev_pool = (uint8_t *)g_fz_bdevs,
     .dev_stride = sizeof(os_block_dev),
     .dev_capacity = 2u,
@@ -234,6 +236,7 @@ static const os_family_entry g_fz_fams[] =
     .family_fields = NULL,
     .family_field_count = 0u,
     .flags = OS_FAMILY_FLAG_SESSION_PARKED,
+    .dev_align = 0u,
     .dev_pool = NULL,
     .dev_stride = 0u,
     .dev_capacity = 0u,
@@ -431,7 +434,7 @@ static uint32_t build_framed_fdt(const uint8_t *body_tokens,
 static uint32_t build_valid_default_dtb(uint8_t *out, size_t out_cap)
 {
   /* Minimal valid platform FDT: chosen{}, aliases{}, providers{count=0}, devices{count=0} */
-  uint8_t body[128];
+  uint8_t body[128] = { 0u };
   size_t p = 0u;
 
   /* chosen {} */

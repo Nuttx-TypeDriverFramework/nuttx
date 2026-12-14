@@ -1,9 +1,7 @@
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
-#include <drivers/typed/core/internal.h>
+#include <drivers/typed/platform/platform_internal.h>
 
 #include <nuttx/typed/backend/can.h>
 #include <nuttx/typed/backend/can_storage.h>
@@ -47,8 +45,16 @@ typedef struct can_sync_priv
   os_typed_dev_sync      sync;
   os_typed_listener_slot listener_slot;
   can_gate               gate;
-  bool                   lock_ready;
+  uint32_t               bus_off_seq;
+  volatile bool          recover_abort;
 } can_sync_priv;
+
+typedef struct can_reg_ctx
+{
+  os_typed_cb_ctx               base;
+  os_can_backend               *hw;
+  const os_can_family_config_t *fcfg;
+} can_reg_ctx;
 
 _Static_assert(offsetof(can_sync_priv, sync) == 0u,
                "can_sync_priv.sync must be first member");
@@ -97,6 +103,11 @@ static inline can_sync_priv *dev_priv(os_can_dev *st)
   return (can_sync_priv *)(uintptr_t)st->sync_storage;
 }
 
+static inline const can_sync_priv *dev_priv_const(const os_can_dev *st)
+{
+  return (const can_sync_priv *)(uintptr_t)st->sync_storage;
+}
+
 static inline os_can_dev *can_from_sync(os_typed_dev_sync *sync)
 {
   can_sync_priv *priv = OS_CONTAINER_OF(sync, can_sync_priv, sync);
@@ -114,19 +125,7 @@ static inline bool valid_can_mode(os_can_mode mode)
 
 static inline os_deadline bounded_poll_deadline(os_deadline deadline)
 {
-  os_deadline slice;
-  uint64_t now = os_typed_now_ns();
-  uint64_t target = (now <= UINT64_MAX - OS_CAN_POLL_SLICE_NS)
-                      ? (now + OS_CAN_POLL_SLICE_NS)
-                      : UINT64_MAX;
-
-  if (deadline.monotonic_ns == UINT64_MAX || target < deadline.monotonic_ns)
-    {
-      slice.monotonic_ns = target;
-      return slice;
-    }
-
-  return deadline;
+  return os_typed_poll_slice_deadline(deadline, OS_CAN_POLL_SLICE_NS);
 }
 
 static void can_gate_init(can_gate *g)
@@ -170,6 +169,8 @@ static void can_reset_session_state_locked(os_can_dev *st,
   st->listener_mask = 0u;
   st->current_mode = st->config.initial_mode;
   st->bus_off = false;
+  priv->bus_off_seq = 0u;
+  __atomic_store_n(&priv->recover_abort, false, __ATOMIC_RELEASE);
 }
 
 static os_result can_exec_hw_tx_abort(os_can_dev *st)
@@ -225,7 +226,7 @@ static os_typed_waiter *can_wake_locked(can_sync_priv *priv,
       os_typed_wq_splice(&tail,
         os_typed_fifo_gate_abort_all_locked(&priv->gate.ctrl_gate, outcome));
       os_typed_wq_splice(&tail,
-        os_typed_wq_harvest_all_locked(&priv->gate.hw_io.waiters, outcome));
+        os_typed_drain_harvest_all_locked(&priv->gate.hw_io, outcome));
     }
   else if ((mask & CAN_WAKE_CTRL_ABORTABLE) != 0u)
     {
@@ -233,8 +234,8 @@ static os_typed_waiter *can_wake_locked(can_sync_priv *priv,
       os_typed_wq_splice(&tail,
         os_typed_fifo_gate_abort_tag_locked(&priv->gate.ctrl_gate, 1u, true,
                                             outcome));
-      os_typed_wq_harvest_tag_locked(&priv->gate.hw_io.waiters, 1u, true,
-                                     outcome, &io_q);
+      os_typed_drain_harvest_tag_locked(&priv->gate.hw_io, 1u, true,
+                                        outcome, &io_q);
       os_typed_wq_splice(&tail, io_q);
     }
 
@@ -314,24 +315,34 @@ static os_result acquire_tx_lock(os_can_dev *st,
   can_sync_priv *priv = dev_priv(st);
   os_result res;
 
-  res = os_typed_fifo_gate_acquire(&priv->gate.tx_gate,
-                                   &priv->sync.session.lock,
-                                   0u, start_abort_seq, deadline,
-                                   OS_DOMAIN_CAN,
-                                   can_tx_gate_check_locked);
-  if (res.code == OS_CANCELLED)
+  for (; ; )
     {
-      irqstate_t flags = spin_lock_irqsave(&priv->sync.session.lock);
-      os_result st_res = can_check_tx_ready_locked(st, start_abort_seq,
-                                                   true, true);
-      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
-      if (st_res.code != OS_OK)
+      res = os_typed_fifo_gate_acquire(&priv->gate.tx_gate,
+                                       &priv->sync.session.lock,
+                                       0u, start_abort_seq, deadline,
+                                       OS_DOMAIN_CAN,
+                                       can_tx_gate_check_locked);
+      if (res.code != OS_CANCELLED)
         {
-          return st_res;
+          return res;
+        }
+
+      {
+        irqstate_t flags = spin_lock_irqsave(&priv->sync.session.lock);
+        os_result st_res = can_check_tx_ready_locked(st, start_abort_seq,
+                                                     true, true);
+        spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+        if (st_res.code != OS_OK)
+          {
+            return st_res;
+          }
+      }
+
+      if (os_typed_deadline_expired(deadline))
+        {
+          return can_res(OS_TIMEOUT);
         }
     }
-
-  return res;
 }
 
 static inline void release_tx_lock(can_sync_priv *priv)
@@ -403,7 +414,7 @@ static inline bool can_ctrl_cancelled_locked(const can_sync_priv *priv,
                                              uint32_t start_abort_seq,
                                              bool honor_abort)
 {
-  return os_typed_session_is_closing_locked(&priv->sync.session) ||
+  return os_typed_session_is_teardown_locked(&priv->sync.session) ||
          (honor_abort && priv->sync.session.abort_seq != start_abort_seq);
 }
 
@@ -448,7 +459,7 @@ static void release_ctrl_quiesce(os_can_dev *st)
     {
       flags = spin_lock_irqsave(&priv->sync.session.lock);
       if (priv->gate.pending_tx_abort &&
-          !os_typed_session_is_closing_locked(&priv->sync.session) &&
+          !os_typed_session_is_teardown_locked(&priv->sync.session) &&
           st->hw != NULL && st->hw->ops != NULL &&
           st->hw->ops->tx_abort_all != NULL)
         {
@@ -505,12 +516,13 @@ static os_result acquire_ctrl_quiesce(os_can_dev *st,
     }
   else
     {
-      res = os_typed_wq_wait_deadline_locked(&priv->gate.hw_io.waiters,
-                                             &priv->sync.session.lock,
-                                             &flags, tag,
-                                             can_ctrl_drain_busy_locked,
-                                             (uintptr_t)&pred,
-                                             deadline, OS_DOMAIN_CAN);
+      res = os_typed_drain_wait_pred_deadline_locked(
+        &priv->gate.hw_io,
+        &priv->sync.session.lock,
+        &flags, tag,
+        can_ctrl_drain_busy_locked,
+        (uintptr_t)&pred,
+        deadline, OS_DOMAIN_CAN);
       if (res.code == OS_OK &&
           can_ctrl_cancelled_locked(priv, start_abort_seq, honor_abort))
         {
@@ -600,9 +612,9 @@ static os_result can_wait_tx_seq_locked(os_can_dev *st,
 
 typedef struct can_listener_ctx
 {
-  os_typed_listener_update_ctx base;
-  os_can_listener             *listener;
-  uint32_t                     event_mask;
+  os_typed_cb_ctx  base;
+  os_can_listener *listener;
+  uint32_t         event_mask;
 } can_listener_ctx;
 
 static os_typed_listener_slot *can_get_listener_slot(os_typed_dev_sync *sync)
@@ -610,18 +622,16 @@ static os_typed_listener_slot *can_get_listener_slot(os_typed_dev_sync *sync)
   return &OS_CONTAINER_OF(sync, can_sync_priv, sync)->listener_slot;
 }
 
-static os_typed_listener_slot *can_detach_listener_locked(
-  os_typed_dev_sync *sync)
+static void can_detach_listener_locked(os_typed_dev_sync *sync)
 {
   os_can_dev *st = can_from_sync(sync);
 
   st->listener = NULL;
   st->listener_mask = 0u;
-  return can_get_listener_slot(sync);
 }
 
 static void can_install_listener_locked(os_typed_dev_sync *sync,
-                                        os_typed_listener_update_ctx *base)
+                                        os_typed_cb_ctx *base)
 {
   os_can_dev *st = can_from_sync(sync);
   can_listener_ctx *ctx = OS_CONTAINER_OF(base, can_listener_ctx, base);
@@ -632,10 +642,11 @@ static void can_install_listener_locked(os_typed_dev_sync *sync,
 
 static const os_typed_listener_update_ops g_can_listener_ops =
 {
-  .get_slot       = can_get_listener_slot,
-  .check_locked   = NULL,
-  .detach_locked  = can_detach_listener_locked,
-  .install_locked = can_install_listener_locked
+  .get_slot             = can_get_listener_slot,
+  .check_locked         = NULL,
+  .detach_locked        = can_detach_listener_locked,
+  .install_locked       = can_install_listener_locked,
+  .post_change_unlocked = NULL
 };
 
 /* =========================================================================
@@ -650,35 +661,33 @@ static os_typed_waiter *can_reset_pass1_locked(os_typed_dev_sync *sync)
 
   dev->listener = NULL;
   dev->listener_mask = 0u;
+  __atomic_store_n(&priv->recover_abort, true, __ATOMIC_RELEASE);
   return can_wake_locked(priv, CAN_WAKE_ALL, OS_TYPED_WAIT_CANCELLED);
 }
 
 static void can_reset_pass1_drain(os_typed_dev_sync *sync)
 {
-  os_can_dev *dev = can_from_sync(sync);
   can_sync_priv *priv = OS_CONTAINER_OF(sync, can_sync_priv, sync);
-  irqstate_t flags;
 
-  if (!__atomic_load_n(&dev->initialized, __ATOMIC_ACQUIRE))
+  if (!os_typed_dev_is_ready_acq(&sync->slot_state))
     {
       return;
     }
 
-  flags = spin_lock_irqsave(&sync->session.lock);
-  os_typed_listener_slot_drain_locked(&priv->listener_slot,
-                                      &sync->session.lock,
-                                      &flags);
-  spin_unlock_irqrestore(&sync->session.lock, flags);
+  os_typed_reg_reset_pass1_drain(sync, &priv->listener_slot);
 }
 
 static void can_reset_pass2(os_typed_dev_sync *sync)
 {
   os_can_dev *dev = can_from_sync(sync);
   can_sync_priv *priv = OS_CONTAINER_OF(sync, can_sync_priv, sync);
+  os_can_backend *hw;
   irqstate_t flags;
   bool was_open;
+  bool was_quarantined;
+  bool teardown_ok = true;
 
-  if (!__atomic_load_n(&dev->initialized, __ATOMIC_ACQUIRE))
+  if (!os_typed_dev_is_ready_acq(&sync->slot_state))
     {
       return;
     }
@@ -686,72 +695,165 @@ static void can_reset_pass2(os_typed_dev_sync *sync)
   os_typed_session_wait_quiesce_force(&sync->session);
 
   flags = spin_lock_irqsave(&sync->session.lock);
-  was_open = os_typed_session_has_handle_locked(&sync->session);
+  was_open = os_typed_session_state_locked(&sync->session) !=
+             OS_TYPED_SESS_CLOSED;
+  was_quarantined = os_typed_sync_is_quarantined(sync);
+  hw = dev->hw;
   spin_unlock_irqrestore(&sync->session.lock, flags);
 
-  if (dev->hw != NULL && dev->hw->ops != NULL)
+  if (hw != NULL && hw->ops != NULL)
     {
-      if (was_open && dev->hw->ops->close != NULL)
+      if ((was_open || was_quarantined) && hw->ops->close != NULL)
         {
-          (void)dev->hw->ops->close(dev->hw, OS_DEADLINE_IMMEDIATE);
+          if (os_typed_norm_res(hw->ops->close(hw, OS_DEADLINE_MS(100u)),
+                                OS_DOMAIN_CAN).code != OS_OK)
+            {
+              teardown_ok = false;
+            }
         }
-      if (dev->hw->ops->shutdown != NULL)
+      if (teardown_ok && hw->ops->shutdown != NULL)
         {
-          (void)dev->hw->ops->shutdown(dev->hw);
+          if (os_typed_norm_res(hw->ops->shutdown(hw),
+                                OS_DOMAIN_CAN).code != OS_OK)
+            {
+              teardown_ok = false;
+            }
         }
     }
 
-  flags = spin_lock_irqsave(&sync->session.lock);
-  os_typed_listener_slot_wait_destroy_ready_locked(&priv->listener_slot,
-                                                   &sync->session.lock,
-                                                   &flags);
-  __atomic_store_n(&dev->initialized, false, __ATOMIC_RELEASE);
-  spin_unlock_irqrestore(&sync->session.lock, flags);
+  os_typed_sync_set_quarantined(sync, !teardown_ok);
+  if (hw != NULL && teardown_ok)
+    {
+      __atomic_store_n(&hw->owner, NULL, __ATOMIC_RELEASE);
+    }
 
-  os_typed_listener_slot_destroy(&priv->listener_slot);
+  os_typed_reg_reset_pass2_destroy_listener(sync, &priv->listener_slot);
   os_typed_session_destroy(&sync->session);
-  memset(dev, 0, offsetof(struct os_can_dev, initialized));
+  /* Preserve sync_storage (including hw_quarantined and spinlock). */
+  memset(dev, 0, offsetof(struct os_can_dev, sync_storage));
 }
 
 void os_can_family_reset(void)
 {
-  if (os_typed_in_bad_thread_context())
-    {
-      return;
-    }
-
   os_typed_reg_reset_two_pass(&g_can_registry,
                               can_reset_pass1_locked,
                               can_reset_pass1_drain,
-                              can_reset_pass2);
+                              can_reset_pass2,
+                              NULL);
 }
 
-os_can_dev *os_can_backend_register(const os_device_desc *dev,
-                                    os_can_backend *hw)
+static os_result can_reg_init_inplace(os_typed_dev_sync *sync,
+                                      os_typed_cb_ctx *base)
+{
+  can_sync_priv *priv = OS_CONTAINER_OF(sync, can_sync_priv, sync);
+  os_result res;
+  (void)base;
+
+  res = os_typed_listener_slot_init(&priv->listener_slot);
+  if (res.code != OS_OK)
+    {
+      return res;
+    }
+
+  can_gate_init(&priv->gate);
+  priv->bus_off_seq = 0u;
+  __atomic_store_n(&priv->recover_abort, false, __ATOMIC_RELEASE);
+  return OS_RESULT_OK;
+}
+
+static void can_reg_destroy_inplace(os_typed_dev_sync *sync,
+                                    os_typed_cb_ctx *base)
+{
+  can_sync_priv *priv = OS_CONTAINER_OF(sync, can_sync_priv, sync);
+  (void)base;
+
+  os_typed_listener_slot_destroy(&priv->listener_slot);
+}
+
+static bool can_reg_is_busy_locked(const os_typed_dev_sync *sync,
+                                   const os_typed_cb_ctx *base)
+{
+  const can_sync_priv *priv =
+    OS_CONTAINER_OF(sync, const can_sync_priv, sync);
+  (void)base;
+
+  return os_typed_listener_slot_is_busy_locked(&priv->listener_slot);
+}
+
+static os_result can_reg_apply_locked(os_typed_dev_sync *sync,
+                                      os_typed_cb_ctx *base,
+                                      bool is_rereg)
+{
+  os_can_dev *st = can_from_sync(sync);
+  can_reg_ctx *ctx = OS_CONTAINER_OF(base, can_reg_ctx, base);
+  os_can_dev *cur_owner;
+
+  cur_owner = __atomic_load_n(&ctx->hw->owner, __ATOMIC_ACQUIRE);
+
+  if (cur_owner != NULL && cur_owner != st)
+    {
+      return can_res(OS_BUSY);
+    }
+
+  if (is_rereg)
+    {
+      if (st->hw != NULL && st->hw != ctx->hw)
+        {
+          __atomic_store_n(&st->hw->owner, NULL, __ATOMIC_RELEASE);
+        }
+    }
+  else
+    {
+      memset(st, 0, offsetof(struct os_can_dev, sync_storage));
+    }
+
+  st->hw = ctx->hw;
+  st->config = *ctx->fcfg;
+  st->current_mode = ctx->fcfg->initial_mode;
+  __atomic_store_n(&ctx->hw->owner, st, __ATOMIC_RELEASE);
+  return OS_RESULT_OK;
+}
+
+static const os_typed_reg_ops g_can_reg_ops =
+{
+  .init_inplace    = can_reg_init_inplace,
+  .destroy_inplace = can_reg_destroy_inplace,
+  .is_busy_locked  = can_reg_is_busy_locked,
+  .apply_locked    = can_reg_apply_locked
+};
+
+os_result os_can_register_device(const os_device_desc *dev,
+                                 os_can_backend *hw)
 {
   const os_can_family_config_t *fcfg;
   const os_can_backend_ops *ops;
   os_can_dev *st;
   can_sync_priv *priv;
-  irqstate_t rflags;
-  irqstate_t sflags;
+  can_reg_ctx ctx;
   uint8_t dummy_dlc = 0u;
 
-  if (dev == NULL || dev->runtime == NULL || dev->family_config == NULL ||
-      dev->family != OS_FAMILY_CAN || hw == NULL || hw->ops == NULL)
+  if (os_typed_in_bad_thread_context())
     {
-      return NULL;
+      return can_res(OS_INVALID_CONTEXT);
     }
+
+  if (dev == NULL || hw == NULL || hw->ops == NULL)
+    {
+      return can_res(OS_INVALID_ARGUMENT);
+    }
+  OS_TRY(os_typed_validate_reg_dev(dev, OS_FAMILY_CAN, OS_DOMAIN_CAN));
 
   ops = hw->ops;
   if (ops->open == NULL || ops->start == NULL || ops->close == NULL ||
       ops->tx_try_enqueue == NULL || ops->tx_is_idle == NULL)
     {
-      return NULL;
+      return can_res(OS_INVALID_ARGUMENT);
     }
 
   fcfg = (const os_can_family_config_t *)(uintptr_t)dev->family_config;
-  if (fcfg->nominal_bps == 0u ||
+  if (fcfg->rx_ring_buf == NULL ||
+      ((uintptr_t)fcfg->rx_ring_buf % _Alignof(os_can_frame)) != 0u ||
+      fcfg->nominal_bps == 0u ||
       fcfg->sw_rx_ring_frames < 2u ||
       !valid_can_mode(fcfg->initial_mode) ||
       (fcfg->brs_enabled &&
@@ -759,97 +861,17 @@ os_can_dev *os_can_backend_register(const os_device_desc *dev,
       fcfg->max_payload_bytes == 0u ||
       !os_can_len_to_dlc(fcfg->max_payload_bytes, fcfg->fd_enabled, &dummy_dlc))
     {
-      return NULL;
+      return can_res(OS_INVALID_ARGUMENT);
     }
 
   st = (os_can_dev *)(uintptr_t)dev->runtime;
   priv = dev_priv(st);
-
-  rflags = spin_lock_irqsave(&g_can_registry.lock);
-  if (g_can_registry.resetting)
-    {
-      spin_unlock_irqrestore(&g_can_registry.lock, rflags);
-      return NULL;
-    }
-
-  if (__atomic_load_n(&st->initialized, __ATOMIC_ACQUIRE))
-    {
-      bool in_reg = priv->sync.reg_node.slot != 0u &&
-                    os_typed_reg_find_locked(&g_can_registry,
-                                             priv->sync.reg_node.slot) ==
-                      &priv->sync.reg_node;
-      if (!in_reg)
-        {
-          spin_unlock_irqrestore(&g_can_registry.lock, rflags);
-          return NULL;
-        }
-
-      sflags = spin_lock_irqsave(&priv->sync.session.lock);
-      if (priv->sync.session.slot == 0u ||
-          os_typed_session_is_busy_for_reregister_locked(&priv->sync.session) ||
-          os_typed_listener_slot_is_busy_locked(&priv->listener_slot))
-        {
-          spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-          spin_unlock_irqrestore(&g_can_registry.lock, rflags);
-          return NULL;
-        }
-
-      st->hw = hw;
-      st->config = *fcfg;
-      st->current_mode = fcfg->initial_mode;
-      spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-      spin_unlock_irqrestore(&g_can_registry.lock, rflags);
-      return st;
-    }
-
-  /* First-time (or post-reset) claim serialized inside g_can_registry.lock */
-  memset(st, 0, offsetof(struct os_can_dev, initialized));
-  priv->sync.reg_node.next = NULL;
-  priv->sync.reg_node.slot = 0u;
-  if (!priv->lock_ready)
-    {
-      (void)os_typed_session_init(&priv->sync.session, 0u);
-      os_typed_session_mark_force_reset_locked(&priv->sync.session);
-      priv->lock_ready = true;
-    }
-  else
-    {
-      sflags = spin_lock_irqsave(&priv->sync.session.lock);
-      os_typed_session_reinit_locked(&priv->sync.session, 0u);
-      os_typed_session_mark_force_reset_locked(&priv->sync.session);
-      spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-    }
-
-  __atomic_store_n(&st->initialized, true, __ATOMIC_RELEASE);
-  spin_unlock_irqrestore(&g_can_registry.lock, rflags);
-
-  if (os_typed_listener_slot_init(&priv->listener_slot).code != OS_OK)
-    {
-      goto fail_unclaim;
-    }
-
-  can_gate_init(&priv->gate);
-  st->hw = hw;
-  st->config = *fcfg;
-  st->current_mode = fcfg->initial_mode;
-
-  if (os_typed_reg_publish(&g_can_registry, &priv->sync, NULL,
-                           OS_DOMAIN_CAN).code != OS_OK)
-    {
-      os_typed_listener_slot_destroy(&priv->listener_slot);
-      goto fail_unclaim;
-    }
-
-  return st;
-
-fail_unclaim:
-  os_typed_session_destroy(&priv->sync.session);
-  rflags = spin_lock_irqsave(&g_can_registry.lock);
-  sflags = spin_lock_irqsave(&priv->sync.session.lock);
-  __atomic_store_n(&st->initialized, false, __ATOMIC_RELEASE);
-  spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
-  spin_unlock_irqrestore(&g_can_registry.lock, rflags);
-  return NULL;
+  ctx.base._tag = 0u;
+  ctx.hw = hw;
+  ctx.fcfg = fcfg;
+  return os_typed_reg_register_or_update(&g_can_registry, &priv->sync,
+                                         OS_DOMAIN_CAN, &g_can_reg_ops,
+                                         &ctx.base);
 }
 
 static bool can_isr_lock_live(os_can_dev *dev,
@@ -860,15 +882,16 @@ static bool can_isr_lock_live(os_can_dev *dev,
   can_sync_priv *priv;
   irqstate_t flags;
 
-  if (dev == NULL || !__atomic_load_n(&dev->initialized, __ATOMIC_ACQUIRE))
+  if (dev == NULL ||
+      !os_typed_dev_is_ready_acq(&dev_priv_const(dev)->sync.slot_state))
     {
       return false;
     }
 
   priv = dev_priv(dev);
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  if (!os_typed_session_is_isr_live_locked(&priv->sync.session) ||
-      !__atomic_load_n(&dev->initialized, __ATOMIC_ACQUIRE) ||
+  if (!os_typed_dev_is_ready_acq(&priv->sync.slot_state) ||
+      !os_typed_session_tracks_hw_locked(&priv->sync.session) ||
       dev->rx_ring == NULL ||
       (require_ring_min2 && dev->rx_ring_frames < 2u))
     {
@@ -903,12 +926,11 @@ static void can_arm_listener_locked(os_can_dev *dev,
 
   matched = raw_events & dev->listener_mask;
   if (matched != 0u &&
-      os_typed_session_is_active_locked(&priv->sync.session) &&
+      os_typed_session_accepts_user_io_locked(&priv->sync.session) &&
       os_typed_session_try_enter_listener_locked(&priv->sync.session,
                                                  &priv->listener_slot))
     {
-      *out_cb = dev->listener;
-      *out_fn = dev->listener->on_event;
+      OS_TYPED_LISTENER_SNAPSHOT(*out_cb, *out_fn, dev->listener, on_event);
       *out_matched = matched;
     }
 }
@@ -1029,6 +1051,7 @@ void os_can_backend_notify_event(os_can_dev *dev, uint32_t events)
     {
       dev->bus_off_count = os_typed_sat_add_u32(dev->bus_off_count, 1u);
       dev->bus_off = true;
+      priv->bus_off_seq++;
       ready = can_wake_locked(priv,
                               CAN_WAKE_TX | CAN_WAKE_TX_GATE |
                               CAN_WAKE_DRAIN | CAN_WAKE_HW_IO_WAIT,
@@ -1050,36 +1073,12 @@ os_result os_can_open_device(const os_device_desc *dev, os_can *out)
 {
   os_can_dev *st;
   can_sync_priv *priv;
-  os_can_frame *rx_ring = NULL;
-  uint32_t rx_ring_frames = 0u;
   uint32_t handle_u32 = 0u;
   irqstate_t flags;
   os_result res;
 
-  if (out != NULL)
-    {
-      *out = OS_CAN_INVALID;
-    }
-
-  if (os_typed_in_bad_thread_context())
-    {
-      return can_res(OS_INVALID_CONTEXT);
-    }
-
-  if (dev == NULL || out == NULL)
-    {
-      return can_res(OS_INVALID_ARGUMENT);
-    }
-
-  if (dev->family != OS_FAMILY_CAN)
-    {
-      return can_res(OS_TYPE_MISMATCH);
-    }
-
-  if (dev->state != OS_DEVICE_STATE_READY || dev->runtime == NULL)
-    {
-      return can_res(OS_UNAVAILABLE);
-    }
+  OS_TRY(os_typed_open_device_checked(dev, OS_FAMILY_CAN, OS_DOMAIN_CAN,
+                                      out != NULL ? &out->v : NULL));
 
   st = (os_can_dev *)(uintptr_t)dev->runtime;
   priv = dev_priv(st);
@@ -1094,17 +1093,10 @@ os_result os_can_open_device(const os_device_desc *dev, os_can *out)
   can_reset_session_state_locked(st, priv);
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  res = st->hw->ops->open(st->hw, &rx_ring, &rx_ring_frames);
+  res = st->hw->ops->open(st->hw);
   if (res.code != OS_OK)
     {
       goto fail_abort;
-    }
-
-  if (rx_ring == NULL ||
-      rx_ring_frames != (uint32_t)st->config.sw_rx_ring_frames)
-    {
-      res = can_res(OS_INVALID_ARGUMENT);
-      goto fail_close;
     }
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
@@ -1114,8 +1106,8 @@ os_result os_can_open_device(const os_device_desc *dev, os_can *out)
       res = can_res(OS_UNAVAILABLE);
       goto fail_close;
     }
-  st->rx_ring = rx_ring;
-  st->rx_ring_frames = rx_ring_frames;
+  st->rx_ring = st->config.rx_ring_buf;
+  st->rx_ring_frames = (uint32_t)st->config.sw_rx_ring_frames;
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
   /* Stay OPENING across hw->ops->start(): startup ISRs are live while external
@@ -1142,7 +1134,11 @@ fail_close:
   st->rx_ring_frames = 0u;
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  (void)st->hw->ops->close(st->hw, OS_DEADLINE_IMMEDIATE);
+  if (os_typed_norm_res(st->hw->ops->close(st->hw, OS_DEADLINE_MS(100u)),
+                        OS_DOMAIN_CAN).code != OS_OK)
+    {
+      os_typed_sync_set_quarantined(&priv->sync, true);
+    }
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
   can_reset_session_state_locked(st, priv);
@@ -1221,30 +1217,40 @@ os_result os_can_close(os_can can, os_deadline deadline)
   priv = OS_CONTAINER_OF(sync, can_sync_priv, sync);
 
   flags = spin_lock_irqsave(&sync->session.lock);
+  __atomic_store_n(&priv->recover_abort, true, __ATOMIC_RELEASE);
   ready = can_wake_locked(priv, CAN_WAKE_ALL, OS_TYPED_WAIT_CANCELLED);
   spin_unlock_irqrestore(&sync->session.lock, flags);
   os_typed_wq_post(ready);
 
-  /* Keep st->listener intact until quiesce succeeds so timeout rollback never
-   * resurrects a listener detached concurrently by set_listener(NULL).
+  /* Keep st->listener and ring/gate intact until hw->ops->close() succeeds so
+   * failed quiesce or failed close rolls back cleanly for retry without
+   * letting a new session attach to unquiesced hardware.
    */
   OS_TRY(os_typed_session_wait_quiesce(&sync->session, deadline,
                                        OS_DOMAIN_CAN));
 
+  close_res = os_typed_norm_res(st->hw->ops->close(st->hw, deadline),
+                                OS_DOMAIN_CAN);
+  if (close_res.code != OS_OK)
+    {
+      os_typed_waiter *wake;
+
+      flags = spin_lock_irqsave(&sync->session.lock);
+      __atomic_store_n(&priv->recover_abort, false, __ATOMIC_RELEASE);
+      wake = os_typed_session_cancel_close_locked(&sync->session);
+      spin_unlock_irqrestore(&sync->session.lock, flags);
+      os_typed_wq_post(wake);
+      return close_res;
+    }
+
   flags = spin_lock_irqsave(&sync->session.lock);
   st->listener = NULL;
   st->listener_mask = 0u;
-  spin_unlock_irqrestore(&sync->session.lock, flags);
-
-  close_res = os_typed_norm_res(st->hw->ops->close(st->hw, deadline),
-                                OS_DOMAIN_CAN);
-
-  flags = spin_lock_irqsave(&sync->session.lock);
   can_reset_ring_and_gate_locked(st, priv);
   spin_unlock_irqrestore(&sync->session.lock, flags);
 
   os_typed_session_finish_close(&sync->session);
-  return close_res;
+  return OS_RESULT_OK;
 }
 
 /* =========================================================================
@@ -1481,13 +1487,19 @@ os_result os_can_drain(os_can can, os_deadline deadline)
           break;
         }
 
+      flags = spin_lock_irqsave(&priv->sync.session.lock);
+      res = can_check_tx_ready_locked(st, start_abort_seq, false, true);
+      if (res.code != OS_OK)
+        {
+          spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+          break;
+        }
       if (os_typed_deadline_expired(deadline))
         {
+          spin_unlock_irqrestore(&priv->sync.session.lock, flags);
           res = can_res(OS_TIMEOUT);
           break;
         }
-
-      flags = spin_lock_irqsave(&priv->sync.session.lock);
       res = can_wait_tx_seq_locked(st, &priv->gate.drain_waiters,
                                    start_abort_seq, seq_before,
                                    false, deadline, &flags);
@@ -1711,9 +1723,10 @@ os_result os_can_abort(os_can can)
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
   priv->sync.session.abort_seq++;
+  __atomic_store_n(&priv->recover_abort, true, __ATOMIC_RELEASE);
   ready = can_wake_locked(priv, CAN_WAKE_ABORT, OS_TYPED_WAIT_CANCELLED);
   if (st->hw->ops->tx_abort_all != NULL &&
-      !os_typed_session_is_closing_locked(&priv->sync.session))
+      !os_typed_session_is_teardown_locked(&priv->sync.session))
     {
       if (os_typed_fifo_gate_is_locked(&priv->gate.ctrl_gate))
         {
@@ -1752,25 +1765,23 @@ os_result os_can_set_listener(os_can can,
                               uint32_t event_mask)
 {
   can_listener_ctx ctx;
-  bool detaching;
 
   if (os_typed_in_bad_thread_context())
     {
       return can_res(OS_INVALID_CONTEXT);
     }
 
-  if ((event_mask & ~(uint32_t)OS_CAN_EV_ALL) != 0u ||
-      (listener != NULL && listener->on_event == NULL))
+  if (listener != NULL && listener->on_event == NULL)
     {
       return can_res(OS_INVALID_ARGUMENT);
     }
 
-  detaching = (listener == NULL || event_mask == 0u);
   ctx.base._tag = 0u;
   ctx.listener = listener;
   ctx.event_mask = event_mask;
-  return os_typed_reg_set_listener(&g_can_registry, can.v, detaching,
-                                   OS_DOMAIN_CAN, &g_can_listener_ops,
+  return os_typed_reg_set_listener(&g_can_registry, can.v, OS_DOMAIN_CAN,
+                                   event_mask, (uint32_t)OS_CAN_EV_ALL,
+                                   listener != NULL, &g_can_listener_ops,
                                    &ctx.base);
 }
 
@@ -1862,10 +1873,20 @@ os_result os_can_set_filters(os_can can,
   res = acquire_ctrl_quiesce(st, 0u, false, OS_DEADLINE_INFINITE);
   if (res.code == OS_OK)
     {
+      can_sync_priv *priv = dev_priv(st);
+      os_typed_waiter *ready;
+      irqstate_t flags;
+
       res = os_typed_norm_res(
         st->hw->ops->set_filters(st->hw, filters, count, global_policy),
         OS_DOMAIN_CAN);
+      flags = spin_lock_irqsave(&priv->sync.session.lock);
+      st->tx_space_seq++;
+      ready = can_wake_locked(priv, CAN_WAKE_TX | CAN_WAKE_DRAIN,
+                              OS_TYPED_WAIT_WOKEN);
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
       release_ctrl_quiesce(st);
+      os_typed_wq_post(ready);
     }
 
 out_release:
@@ -1906,19 +1927,31 @@ os_result os_can_set_mode(os_can can, os_can_mode mode)
     }
 
   res = os_typed_norm_res(st->hw->ops->set_mode(st->hw, mode), OS_DOMAIN_CAN);
-  if (res.code == OS_OK)
-    {
-      irqstate_t flags = spin_lock_irqsave(&priv->sync.session.lock);
-      st->current_mode = mode;
-      if (mode == OS_CAN_MODE_LISTEN_ONLY)
-        {
-          ready = can_wake_locked(priv,
-                                  CAN_WAKE_TX | CAN_WAKE_TX_GATE |
-                                  CAN_WAKE_HW_IO_WAIT,
-                                  OS_TYPED_WAIT_CANCELLED);
-        }
-      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
-    }
+  {
+    os_typed_waiter **tail = &ready;
+    irqstate_t flags = spin_lock_irqsave(&priv->sync.session.lock);
+    st->tx_space_seq++;
+    if (res.code == OS_OK)
+      {
+        st->current_mode = mode;
+      }
+    if (res.code == OS_OK && mode == OS_CAN_MODE_LISTEN_ONLY)
+      {
+        os_typed_wq_splice(&tail,
+          can_wake_locked(priv,
+                          CAN_WAKE_TX | CAN_WAKE_TX_GATE | CAN_WAKE_HW_IO_WAIT,
+                          OS_TYPED_WAIT_CANCELLED));
+        os_typed_wq_splice(&tail,
+          can_wake_locked(priv, CAN_WAKE_DRAIN, OS_TYPED_WAIT_WOKEN));
+      }
+    else
+      {
+        os_typed_wq_splice(&tail,
+          can_wake_locked(priv, CAN_WAKE_TX | CAN_WAKE_DRAIN,
+                          OS_TYPED_WAIT_WOKEN));
+      }
+    spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+  }
 
   release_ctrl_quiesce(st);
   os_typed_wq_post(ready);
@@ -1933,6 +1966,7 @@ os_result os_can_recover_bus_off(os_can can, os_deadline deadline)
   os_can_dev *st = NULL;
   can_sync_priv *priv;
   uint32_t start_abort_seq = 0u;
+  uint32_t bo_seq;
   irqstate_t flags;
   os_result res;
 
@@ -1956,12 +1990,28 @@ os_result os_can_recover_bus_off(os_can can, os_deadline deadline)
       goto out_release;
     }
 
-  res = os_typed_norm_res(st->hw->ops->recover_bus_off(st->hw, deadline),
-                          OS_DOMAIN_CAN);
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  if (os_typed_session_is_aborted_locked(&priv->sync.session, start_abort_seq))
+    {
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      release_ctrl_quiesce(st);
+      res = can_res(OS_CANCELLED);
+      goto out_release;
+    }
+  bo_seq = priv->bus_off_seq;
+  __atomic_store_n(&priv->recover_abort, false, __ATOMIC_RELEASE);
+  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+
+  res = os_typed_norm_res(
+    st->hw->ops->recover_bus_off(st->hw, deadline, &priv->recover_abort),
+    OS_DOMAIN_CAN);
   flags = spin_lock_irqsave(&priv->sync.session.lock);
   if (res.code == OS_OK)
     {
-      st->bus_off = false;
+      if (priv->bus_off_seq == bo_seq)
+        {
+          st->bus_off = false;
+        }
     }
   else if (os_typed_session_is_aborted_locked(&priv->sync.session,
                                               start_abort_seq))

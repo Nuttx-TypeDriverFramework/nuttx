@@ -1,36 +1,31 @@
 #include <nuttx/config.h>
 
-#include <drivers/typed/core/internal.h>
+#include <drivers/typed/platform/platform_internal.h>
 
 #include <ctype.h>
 #include <errno.h>
-#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
-#ifdef OS_CONSOLE_HOST_TEST
-#  include <drivers/typed/tests/console_host_shims.h>
-#else
-#  include <fcntl.h>
-#  include <poll.h>
-#  include <termios.h>
-#  include <nuttx/arch.h>
-#  include <nuttx/ascii.h>
-#  include <nuttx/compiler.h>
-#  include <nuttx/fs/fs.h>
-#  include <nuttx/fs/ioctl.h>
-#  include <nuttx/init.h>
-#  include <nuttx/irq.h>
-#  include <nuttx/mutex.h>
-#  include <nuttx/sched.h>
-#  include <nuttx/semaphore.h>
-#  include <nuttx/serial/tioctl.h>
-#  include <nuttx/signal.h>
-#  include <nuttx/spinlock.h>
-#  include <nuttx/syslog/syslog.h>
-#endif
+#include <fcntl.h>
+#include <poll.h>
+#include <termios.h>
+#include <nuttx/arch.h>
+#include <nuttx/ascii.h>
+#include <nuttx/compiler.h>
+#include <nuttx/fs/fs.h>
+#include <nuttx/fs/ioctl.h>
+#include <nuttx/init.h>
+#include <nuttx/irq.h>
+#include <nuttx/mutex.h>
+#include <nuttx/sched.h>
+#include <nuttx/semaphore.h>
+#include <nuttx/serial/tioctl.h>
+#include <nuttx/signal.h>
+#include <nuttx/spinlock.h>
+#include <nuttx/syslog/syslog.h>
 #include <nuttx/typed/backend/console_transport.h>
 #include <nuttx/typed/console.h>
 #include <nuttx/typed/platform.h>
@@ -46,6 +41,7 @@ _Static_assert(CONFIG_OS_CONSOLE_MAX_POLLWAITERS > 0,
 #define CONSOLE_TX_BUF_BYTES     256u
 #define CONSOLE_RX_BUF_BYTES     64u
 #define CONSOLE_ECHO_BUF_BYTES   64u
+#define CONSOLE_FLUSH_MAX_CHUNKS 256u
 #define CONSOLE_TX_TIMEOUT_MS    1000u
 #define CONSOLE_CLOSE_TIMEOUT_MS 200u
 #define CONSOLE_DEFAULT_OFLAG    (OPOST | ONLCR)
@@ -66,15 +62,17 @@ struct os_console_state
   spinlock_t         poll_lock;
   sem_t              rx_sem;
   struct termios     tc;
-  _Atomic tcflag_t   oflag;
-  _Atomic bool       handed_off;
+  tcflag_t           oflag;
+  bool               handed_off;
   uint8_t            escape;
   bool               early_registered;
   FAR struct pollfd *fds[CONFIG_OS_CONSOLE_MAX_POLLWAITERS];
 #ifdef CONFIG_OS_CONSOLE
   const os_console_transport_ops *ops;
   uint32_t                        handle;
+  uint32_t                        session_epoch;
   os_console_rx_listener          rx_listener;
+  os_console_transport_ctx        transport_ctx;
   uint8_t                         tx_buf[CONSOLE_TX_BUF_BYTES];
   uint8_t                         rx_buf[CONSOLE_RX_BUF_BYTES];
   uint8_t                         src_span_bits[(CONSOLE_TX_BUF_BYTES + 7u) / 8u];
@@ -83,6 +81,8 @@ struct os_console_state
   bool                            rx_disabled;
   bool                            rx_has_listener;
   bool                            rx_blocking_read;
+  bool                            rx_maybe_more;
+  bool                            handoff_in_progress;
 #endif
 };
 
@@ -108,66 +108,60 @@ static struct os_console_state g_console =
 #endif
 };
 
-#ifdef OS_CONSOLE_HOST_TEST
-typedef void (*console_host_lowputc_fn)(uint8_t ch);
-static _Atomic console_host_lowputc_fn g_host_lowputc;
-#  ifdef CONFIG_OS_CONSOLE
-static _Atomic uint32_t                g_host_session_epoch;
-static _Thread_local bool              g_host_holds_tx_lock;
-#  endif
-#endif
-
-#if defined(CONFIG_OS_CONSOLE) || defined(CONFIG_ARCH_LOWPUTC) || \
-    defined(OS_CONSOLE_HOST_TEST)
+#if defined(CONFIG_OS_CONSOLE) || defined(CONFIG_ARCH_LOWPUTC)
 static inline bool console_format_tx_char(char *ch, tcflag_t oflag)
 {
   if (*ch == '\r' && (oflag & OCRNL) != 0u)
     {
       *ch = '\n';
     }
-  return *ch == '\n' && (oflag & (ONLCR | ONLRET)) != 0u;
+  return *ch == '\n' && (oflag & ONLCR) != 0u;
 }
 #endif
 
 static void console_lowputc(const char *buf, size_t len,
                             tcflag_t oflag, bool crlf_dedup)
 {
-#if defined(CONFIG_ARCH_LOWPUTC) || defined(OS_CONSOLE_HOST_TEST)
-  irqstate_t flags;
+#ifdef CONFIG_ARCH_LOWPUTC
+  irqstate_t flags = 0u;
+  bool per_char_irq;
   char prev = '\0';
-#  ifdef CONFIG_ARCH_LOWPUTC
-#    define CONSOLE_PUTC(c) up_putc((unsigned char)(c))
-#  else
-  console_host_lowputc_fn fn =
-      atomic_load_explicit(&g_host_lowputc, memory_order_acquire);
-#    define CONSOLE_PUTC(c) fn((uint8_t)(c))
-  if (fn == NULL)
-    {
-      return;
-    }
-#  endif
 
   if (buf == NULL || len == 0u)
     {
       return;
     }
 
-  flags = up_irq_save();
+  per_char_irq = !up_interrupt_context() && !OSINIT_IS_PANIC();
+  if (!per_char_irq)
+    {
+      flags = up_irq_save();
+    }
   for (size_t i = 0u; i < len; i++)
     {
       char ch = buf[i];
       bool cr = crlf_dedup ? (ch == '\n' && prev != '\r')
                            : ((oflag & OPOST) != 0u &&
                               console_format_tx_char(&ch, oflag));
+      if (per_char_irq)
+        {
+          flags = up_irq_save();
+        }
       if (cr)
         {
-          CONSOLE_PUTC('\r');
+          up_putc((unsigned char)'\r');
         }
-      CONSOLE_PUTC(ch);
+      up_putc((unsigned char)ch);
+      if (per_char_irq)
+        {
+          up_irq_restore(flags);
+        }
       prev = ch;
     }
-  up_irq_restore(flags);
-#  undef CONSOLE_PUTC
+  if (!per_char_irq)
+    {
+      up_irq_restore(flags);
+    }
 #else
   (void)buf;
   (void)len;
@@ -179,38 +173,8 @@ static void console_lowputc(const char *buf, size_t len,
 #ifdef CONFIG_OS_CONSOLE
 static inline bool console_is_handed_off(void)
 {
-  return atomic_load_explicit(&g_console.handed_off, memory_order_acquire);
+  return __atomic_load_n(&g_console.handed_off, __ATOMIC_ACQUIRE);
 }
-
-#  ifdef OS_CONSOLE_HOST_TEST
-static inline int console_tx_lock(void)
-{
-  int ret = nxmutex_lock(&g_console.tx_lock);
-  if (ret == 0)
-    {
-      g_host_holds_tx_lock = true;
-    }
-  return ret;
-}
-
-static inline void console_tx_lock_force(void)
-{
-  os_typed_mutex_lock_force(&g_console.tx_lock);
-  g_host_holds_tx_lock = true;
-}
-
-static inline void console_tx_unlock(void)
-{
-  g_host_holds_tx_lock = false;
-  (void)nxmutex_unlock(&g_console.tx_lock);
-}
-#    define console_tx_self_held() (g_host_holds_tx_lock)
-#  else
-#    define console_tx_lock()       nxmutex_lock(&g_console.tx_lock)
-#    define console_tx_lock_force() os_typed_mutex_lock_force(&g_console.tx_lock)
-#    define console_tx_unlock()     ((void)nxmutex_unlock(&g_console.tx_lock))
-#    define console_tx_self_held()  nxmutex_is_hold(&g_console.tx_lock)
-#  endif
 
 static bool console_can_use_typed_tx(void)
 {
@@ -227,7 +191,7 @@ static bool console_can_use_typed_tx(void)
          !os_typed_in_bad_thread_context() &&
          sched_lockcount() == 0 &&
          !sched_idletask() &&
-         !console_tx_self_held();
+         !nxmutex_is_hold(&g_console.tx_lock);
 }
 
 static int map_os_tx_error(uint32_t code)
@@ -262,7 +226,7 @@ static int console_send_typed_locked(const uint8_t *bytes, uint32_t len,
                          ? CONSOLE_TX_BUF_BYTES : (len - offset);
       uint32_t sent = 0u;
       os_result res = g_console.ops->write(
-          g_console.handle, bytes + offset, chunk,
+          &g_console.transport_ctx, g_console.handle, bytes + offset, chunk,
           os_typed_deadline_after_ms(CONSOLE_TX_TIMEOUT_MS), &sent);
 
       if (sent > chunk)
@@ -367,7 +331,7 @@ static void console_echo_raw(const char *buf, size_t len)
     {
       return;
     }
-  if (console_can_use_typed_tx() && console_tx_lock() >= 0)
+  if (console_can_use_typed_tx() && nxmutex_lock(&g_console.tx_lock) >= 0)
     {
       bool ok = console_is_handed_off();
       if (ok)
@@ -375,7 +339,7 @@ static void console_echo_raw(const char *buf, size_t len)
           (void)console_send_typed_locked((const uint8_t *)buf,
                                           (uint32_t)len, NULL);
         }
-      console_tx_unlock();
+      (void)nxmutex_unlock(&g_console.tx_lock);
       if (ok)
         {
           return;
@@ -412,19 +376,23 @@ static void console_on_rx_ready(os_console_rx_listener *self)
 
 static void console_flush_rx_locked(void)
 {
-  uint32_t got = 0u;
-
   g_console.rx_len = 0u;
   g_console.rx_offset = 0u;
+  g_console.rx_maybe_more = false;
   g_console.escape = 0u;
   if (console_is_handed_off() &&
       !g_console.rx_disabled && !g_console.rx_blocking_read)
     {
-      while (g_console.ops->read(g_console.handle, g_console.rx_buf,
-                                 CONSOLE_RX_BUF_BYTES,
-                                 OS_DEADLINE_IMMEDIATE, &got).code == OS_OK &&
-             got > 0u)
+      for (uint32_t i = 0u; i < CONSOLE_FLUSH_MAX_CHUNKS; i++)
         {
+          uint32_t got = 0u;
+          os_result res = g_console.ops->read(
+              &g_console.transport_ctx, g_console.handle, g_console.rx_buf,
+              CONSOLE_RX_BUF_BYTES, OS_DEADLINE_IMMEDIATE, &got);
+          if (res.code != OS_OK || got == 0u)
+            {
+              break;
+            }
         }
     }
 }
@@ -441,19 +409,22 @@ static bool console_try_fill_rx_locked(void)
 
   g_console.rx_len = 0u;
   g_console.rx_offset = 0u;
+  g_console.rx_maybe_more = false;
   if (g_console.rx_blocking_read || !console_is_handed_off() ||
       g_console.rx_disabled)
     {
       return false;
     }
 
-  res = g_console.ops->read(g_console.handle, g_console.rx_buf,
-                            CONSOLE_RX_BUF_BYTES, OS_DEADLINE_IMMEDIATE, &got);
+  res = g_console.ops->read(&g_console.transport_ctx, g_console.handle,
+                            g_console.rx_buf, CONSOLE_RX_BUF_BYTES,
+                            OS_DEADLINE_IMMEDIATE, &got);
   if (res.code != OS_OK || got == 0u)
     {
       return false;
     }
 
+  g_console.rx_maybe_more = (got >= CONSOLE_RX_BUF_BYTES);
   g_console.rx_len = got > CONSOLE_RX_BUF_BYTES ? CONSOLE_RX_BUF_BYTES : got;
   return true;
 }
@@ -511,29 +482,24 @@ static noinline_function bool console_read_blocking_locked(int *out_err)
   uint8_t read_buf[CONSOLE_RX_BUF_BYTES];
   const os_console_transport_ops *ops = g_console.ops;
   uint32_t handle = g_console.handle;
+  uint32_t epoch = g_console.session_epoch;
   uint32_t got = 0u;
-#  ifdef OS_CONSOLE_HOST_TEST
-  uint32_t epoch = atomic_load_explicit(&g_host_session_epoch,
-                                        memory_order_acquire);
-#  endif
   bool same;
   os_result rres;
 
   g_console.rx_blocking_read = true;
   (void)nxmutex_unlock(&g_console.rx_lock);
-  rres = ops->read(handle, read_buf, CONSOLE_RX_BUF_BYTES,
-                   OS_DEADLINE_INFINITE, &got);
+  rres = ops->read(&g_console.transport_ctx, handle, read_buf,
+                   CONSOLE_RX_BUF_BYTES, OS_DEADLINE_INFINITE, &got);
 
   os_typed_mutex_lock_force(&g_console.rx_lock);
   same = console_is_handed_off() &&
-         g_console.ops == ops && g_console.handle == handle;
-#  ifdef OS_CONSOLE_HOST_TEST
-  same = same && atomic_load_explicit(&g_host_session_epoch,
-                                      memory_order_acquire) == epoch;
-#  endif
+         g_console.ops == ops && g_console.handle == handle &&
+         g_console.session_epoch == epoch;
   if (same)
     {
       g_console.rx_blocking_read = false;
+      g_console.rx_maybe_more = (got >= CONSOLE_RX_BUF_BYTES);
       if (got > 0u)
         {
           if (got > CONSOLE_RX_BUF_BYTES)
@@ -734,20 +700,11 @@ static ssize_t console_read(FAR struct file *filep, FAR char *buffer,
                   return (ssize_t)recvd;
                 }
               if (ch == '\n' &&
-                  ((oflag & OPOST) == 0u || (oflag & ONLCR) != 0u))
+                  (oflag & OPOST) != 0u && (oflag & ONLCR) != 0u)
                 {
                   echo_buf[echo_len++] = '\r';
                 }
               echo_buf[echo_len++] = ch;
-              if (canonical && ch != '\n' && recvd < buflen)
-                {
-                  if (console_flush_echo_locked(echo_buf, &echo_len,
-                                                NULL, 0u) < 0)
-                    {
-                      return (ssize_t)recvd;
-                    }
-                  continue;
-                }
             }
         }
 
@@ -757,7 +714,7 @@ static ssize_t console_read(FAR struct file *filep, FAR char *buffer,
         }
     }
 
-  if (g_console.rx_offset < g_console.rx_len)
+  if (g_console.rx_offset < g_console.rx_len || g_console.rx_maybe_more)
     {
       console_signal_rx_sem();
     }
@@ -790,7 +747,7 @@ static ssize_t console_write(FAR struct file *filep, FAR const char *buffer,
 #ifdef CONFIG_OS_CONSOLE
   if (console_can_use_typed_tx())
     {
-      int ret = console_tx_lock();
+      int ret = nxmutex_lock(&g_console.tx_lock);
       if (ret < 0)
         {
           return (ssize_t)ret;
@@ -798,7 +755,7 @@ static ssize_t console_write(FAR struct file *filep, FAR const char *buffer,
       if (console_is_handed_off())
         {
           ssize_t out;
-          oflag = atomic_load_explicit(&g_console.oflag, memory_order_acquire);
+          oflag = __atomic_load_n(&g_console.oflag, __ATOMIC_ACQUIRE);
           if ((oflag & OPOST) != 0u)
             {
               out = console_tx_stream_locked(buffer, buflen, oflag, false);
@@ -809,8 +766,8 @@ static ssize_t console_write(FAR struct file *filep, FAR const char *buffer,
               int rc = 0;
               while (off < buflen)
                 {
-                  uint32_t step = (buflen - off) > CONSOLE_TX_BUF_BYTES
-                                    ? CONSOLE_TX_BUF_BYTES
+                  uint32_t step = (buflen - off) > (size_t)UINT32_MAX
+                                    ? UINT32_MAX
                                     : (uint32_t)(buflen - off);
                   uint32_t sent = 0u;
                   rc = console_send_typed_locked(
@@ -823,14 +780,14 @@ static ssize_t console_write(FAR struct file *filep, FAR const char *buffer,
                 }
               out = (rc < 0 && off == 0u) ? (ssize_t)rc : (ssize_t)off;
             }
-          console_tx_unlock();
+          (void)nxmutex_unlock(&g_console.tx_lock);
           return out;
         }
-      console_tx_unlock();
+      (void)nxmutex_unlock(&g_console.tx_lock);
     }
 #endif
 
-  oflag = atomic_load_explicit(&g_console.oflag, memory_order_acquire);
+  oflag = __atomic_load_n(&g_console.oflag, __ATOMIC_ACQUIRE);
   console_lowputc(buffer, buflen, oflag, false);
   return (ssize_t)buflen;
 }
@@ -875,7 +832,7 @@ static int console_ioctl(FAR struct file *filep, int cmd, unsigned long arg)
 #ifdef CONFIG_OS_CONSOLE
           if ((cmd == TCSETSW || cmd == TCSETSF) && console_can_use_typed_tx())
             {
-              ret = console_tx_lock();
+              ret = nxmutex_lock(&g_console.tx_lock);
               if (ret < 0)
                 {
                   return ret;
@@ -883,9 +840,14 @@ static int console_ioctl(FAR struct file *filep, int cmd, unsigned long arg)
               held_tx = true;
               if (console_is_handed_off() && g_console.ops->drain != NULL)
                 {
-                  (void)g_console.ops->drain(
-                      g_console.handle,
+                  os_result dres = g_console.ops->drain(
+                      &g_console.transport_ctx, g_console.handle,
                       os_typed_deadline_after_ms(CONSOLE_TX_TIMEOUT_MS));
+                  if (dres.code != OS_OK)
+                    {
+                      (void)nxmutex_unlock(&g_console.tx_lock);
+                      return map_os_tx_error(dres.code);
+                    }
                 }
             }
 #endif
@@ -899,14 +861,14 @@ static int console_ioctl(FAR struct file *filep, int cmd, unsigned long arg)
                 }
 #endif
               g_console.tc = *in;
-              atomic_store_explicit(&g_console.oflag, in->c_oflag,
-                                    memory_order_release);
+              __atomic_store_n(&g_console.oflag, in->c_oflag,
+                               __ATOMIC_RELEASE);
               (void)nxmutex_unlock(&g_console.rx_lock);
             }
 #ifdef CONFIG_OS_CONSOLE
           if (held_tx)
             {
-              console_tx_unlock();
+              (void)nxmutex_unlock(&g_console.tx_lock);
             }
 #endif
           return ret;
@@ -1048,12 +1010,15 @@ void os_console_early_initialize(void)
                           &g_console) == 0)
         {
           g_console.early_registered = true;
+          os_platform_set_console_handoff_hook(os_console_late_initialize);
+#ifdef CONFIG_OS_CONSOLE
+          os_platform_set_console_boot_clock_hold(true);
+#endif
         }
     }
 }
 
-#if defined(CONFIG_OS_CONSOLE) && \
-    (defined(CONFIG_SYSLOG_REGISTER) || defined(OS_CONSOLE_HOST_TEST))
+#if defined(CONFIG_OS_CONSOLE) && defined(CONFIG_SYSLOG_REGISTER)
 static ssize_t console_syslog_write_bytes(FAR const char *buf, size_t buflen)
 {
   if (buflen == 0u)
@@ -1064,22 +1029,21 @@ static ssize_t console_syslog_write_bytes(FAR const char *buf, size_t buflen)
     {
       return -EINVAL;
     }
-  if (console_can_use_typed_tx() && console_tx_lock() >= 0)
+  if (console_can_use_typed_tx() && nxmutex_lock(&g_console.tx_lock) >= 0)
     {
       if (console_is_handed_off())
         {
           ssize_t n = console_tx_stream_locked(buf, buflen, 0u, true);
-          console_tx_unlock();
+          (void)nxmutex_unlock(&g_console.tx_lock);
           return n;
         }
-      console_tx_unlock();
+      (void)nxmutex_unlock(&g_console.tx_lock);
     }
 
   console_lowputc(buf, buflen, 0u, true);
   return (ssize_t)buflen;
 }
 
-#  ifdef CONFIG_SYSLOG_REGISTER
 static ssize_t console_syslog_write_force(FAR syslog_channel_t *channel,
                                           FAR const char *buf, size_t buflen)
 {
@@ -1120,15 +1084,14 @@ static const struct syslog_channel_ops_s g_console_syslog_ops =
 static syslog_channel_t g_console_syslog_channel =
 {
   .sc_ops = &g_console_syslog_ops
-#    ifdef CONFIG_SYSLOG_IOCTL
+#  ifdef CONFIG_SYSLOG_IOCTL
   , .sc_name = "typed-console"
-#    endif
-#    if defined(CONFIG_SYSLOG_IOCTL) || defined(CONFIG_SYSLOG_CRLF)
+#  endif
+#  if defined(CONFIG_SYSLOG_IOCTL) || defined(CONFIG_SYSLOG_CRLF)
   , .sc_state = SYSLOG_CHANNEL_DISABLE_CRLF
-#    endif
+#  endif
 };
-#  endif /* CONFIG_SYSLOG_REGISTER */
-#endif
+#endif /* CONFIG_OS_CONSOLE && CONFIG_SYSLOG_REGISTER */
 
 os_result os_console_late_initialize(void)
 {
@@ -1144,6 +1107,11 @@ os_result os_console_late_initialize(void)
     {
       return os_plat_res(OS_INVALID_CONTEXT);
     }
+  if (__atomic_exchange_n(&g_console.handoff_in_progress, true,
+                          __ATOMIC_ACQ_REL))
+    {
+      return os_plat_res(OS_BUSY);
+    }
   if (console_is_handed_off() || (dev = os_platform_chosen_console()) == NULL)
     {
       goto out;
@@ -1158,7 +1126,8 @@ os_result os_console_late_initialize(void)
     }
 
   memset(&caps, 0, sizeof(caps));
-  res = ops->open_device(dev, &handle, &caps);
+  memset(&g_console.transport_ctx, 0, sizeof(g_console.transport_ctx));
+  res = ops->open_device(&g_console.transport_ctx, dev, &handle, &caps);
   if (res.code != OS_OK)
     {
       goto out;
@@ -1169,9 +1138,10 @@ os_result os_console_late_initialize(void)
       goto out;
     }
 
-  if (ops->set_rx_listener != NULL)
+  if (caps.rx_enabled && ops->set_rx_listener != NULL)
     {
-      res = ops->set_rx_listener(handle, &g_console.rx_listener);
+      res = ops->set_rx_listener(&g_console.transport_ctx, handle,
+                                 &g_console.rx_listener);
       if (res.code == OS_OK)
         {
           rx_has_listener = true;
@@ -1182,41 +1152,31 @@ os_result os_console_late_initialize(void)
         }
       else
         {
-          (void)ops->close(handle,
+          (void)ops->close(&g_console.transport_ctx, handle,
                            os_typed_deadline_after_ms(CONSOLE_CLOSE_TIMEOUT_MS));
           goto out;
         }
     }
 
-  console_tx_lock_force();
+  os_typed_mutex_lock_force(&g_console.tx_lock);
   os_typed_mutex_lock_force(&g_console.rx_lock);
-  if (console_is_handed_off())
-    {
-      (void)nxmutex_unlock(&g_console.rx_lock);
-      console_tx_unlock();
-      if (rx_has_listener && ops->set_rx_listener != NULL)
-        {
-          (void)ops->set_rx_listener(handle, NULL);
-        }
-      (void)ops->close(handle,
-                       os_typed_deadline_after_ms(CONSOLE_CLOSE_TIMEOUT_MS));
-      goto out;
-    }
 
   g_console.ops = ops;
   g_console.handle = handle;
+  g_console.session_epoch++;
   g_console.rx_len = 0u;
   g_console.rx_offset = 0u;
   g_console.rx_disabled = !caps.rx_enabled;
   g_console.rx_has_listener = rx_has_listener;
   g_console.rx_blocking_read = false;
+  g_console.rx_maybe_more = false;
   if (caps.baudrate != 0u)
     {
       g_console.tc.c_speed = (speed_t)caps.baudrate;
     }
-  atomic_store_explicit(&g_console.handed_off, true, memory_order_release);
+  __atomic_store_n(&g_console.handed_off, true, __ATOMIC_RELEASE);
   (void)nxmutex_unlock(&g_console.rx_lock);
-  console_tx_unlock();
+  (void)nxmutex_unlock(&g_console.tx_lock);
 
 #  ifdef CONFIG_SYSLOG_REGISTER
   (void)syslog_channel_register(&g_console_syslog_channel);
@@ -1224,11 +1184,10 @@ os_result os_console_late_initialize(void)
   console_wake_rx_waiters(&g_console);
 
 out:
-#endif
   os_platform_release_console_boot_clock();
+  __atomic_store_n(&g_console.handoff_in_progress, false, __ATOMIC_RELEASE);
+#else
+  os_platform_release_console_boot_clock();
+#endif
   return res;
 }
-
-#ifdef OS_CONSOLE_HOST_TEST
-#  include "console_host_hooks.h"
-#endif

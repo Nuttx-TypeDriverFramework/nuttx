@@ -271,7 +271,7 @@ static int test_register_fail_closed(void)
   /* Wrong family */
   init_mock_dev(&desc, &storage, &fcfg, &hw, "wdt_bad", 0u, &g_nonstoppable_ops);
   desc.family = OS_FAMILY_PWM;
-  TEST_CHECK(os_wdt_register_device(&desc, &hw.base).code == OS_INVALID_ARGUMENT);
+  TEST_CHECK(os_wdt_register_device(&desc, &hw.base).code == OS_TYPE_MISMATCH);
 
   os_wdt_family_reset();
   return 0;
@@ -1454,7 +1454,8 @@ static int test_w3_wdt_pretimeout_reset_gate_and_close_guard(void)
     (void)nxsem_post(&bar.release);
     TEST_CHECK(w3_wdt_join(&t_isr) == 0);
     TEST_CHECK(w3_wdt_join(&t_rst) == 0);
-    TEST_CHECK(!storage.initialized && storage.pretimeout_count == 0u);
+    TEST_CHECK(storage.hw == NULL && hw.base.owner == NULL &&
+               storage.pretimeout_count == 0u);
     (void)nxsem_destroy(&bar.entered);
     (void)nxsem_destroy(&bar.release);
   }
@@ -1589,6 +1590,189 @@ static int test_w3_wdt_pretimeout_reset_gate_and_close_guard(void)
   return 0;
 }
 
+typedef struct v3_wdt_mock
+{
+  os_wdt_backend base;
+  uint32_t       session_close_calls;
+} v3_wdt_mock;
+
+static os_result v3_wdt_sopen(os_wdt_backend *b)
+{
+  (void)b;
+  return OS_RESULT_OK;
+}
+
+static void v3_wdt_sclose(os_wdt_backend *b)
+{
+  OS_CONTAINER_OF(b, v3_wdt_mock, base)->session_close_calls++;
+}
+
+static os_result v3_wdt_start(os_wdt_backend *b, const os_wdt_config *cfg,
+                              os_wdt_hw_timing *out)
+{
+  (void)b;
+  memset(out, 0, sizeof(*out));
+  out->actual_timeout_us = cfg->timeout_us;
+  return OS_RESULT_OK;
+}
+
+static os_result v3_wdt_feed(os_wdt_backend *b)
+{
+  (void)b;
+  return OS_RESULT_OK;
+}
+
+static os_result v3_wdt_stop_fail(os_wdt_backend *b)
+{
+  (void)b;
+  return (os_result){ OS_IO_ERROR, OS_DOMAIN_WDT, 0u, 1u };
+}
+
+static int test_v3_wdt_reset_skips_session_close_on_stop_fail(void)
+{
+  static const os_wdt_backend_ops k_ops =
+  {
+    .session_open  = v3_wdt_sopen,
+    .session_close = v3_wdt_sclose,
+    .start         = v3_wdt_start,
+    .feed          = v3_wdt_feed,
+    .stop          = v3_wdt_stop_fail
+  };
+  os_wdt_dev rt1;
+  os_wdt_dev rt2;
+  os_wdt_family_config_t fcfg;
+  os_device_desc d1;
+  os_device_desc d2;
+  v3_wdt_mock hw;
+  os_wdt h = OS_WDT_INVALID;
+  os_wdt_config cfg;
+
+  os_wdt_family_reset();
+  memset(&rt1, 0, sizeof(rt1));
+  memset(&rt2, 0, sizeof(rt2));
+  memset(&fcfg, 0, sizeof(fcfg));
+  memset(&d1, 0, sizeof(d1));
+  memset(&hw, 0, sizeof(hw));
+  hw.base.ops = &k_ops;
+  hw.base.info.caps = OS_WDT_CAP_STOPPABLE;
+  hw.base.info.min_timeout_us = 1000u;
+  hw.base.info.max_timeout_us = 1000000u;
+  hw.base.info.clock_hz = 32000u;
+  d1.name = "v3_wdt1";
+  d1.family = OS_FAMILY_WDT;
+  d1.state = OS_DEVICE_STATE_READY;
+  d1.runtime = (uint8_t *)&rt1;
+  d1.family_config = (uint8_t *)&fcfg;
+  d2 = d1;
+  d2.name = "v3_wdt2";
+  d2.runtime = (uint8_t *)&rt2;
+
+  TEST_CHECK(os_wdt_register_device(&d1, &hw.base).code == OS_OK);
+  TEST_CHECK(os_wdt_register_device(&d2, &hw.base).code == OS_BUSY);
+  TEST_CHECK(os_wdt_open_device(&d1, &h).code == OS_OK);
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.timeout_us = 50000u;
+  TEST_CHECK(os_wdt_start(h, &cfg).code == OS_OK);
+  os_wdt_family_reset();
+  /* C3-P3-7 + C-Q1: stop() failure keeps running armed, skips session_close(),
+   * retains hw->owner, and latches sticky quarantine rejecting re-registration.
+   */
+  TEST_CHECK(hw.session_close_calls == 0u);
+  TEST_CHECK(hw.base.owner == &rt1);
+  TEST_CHECK(os_wdt_register_device(&d1, &hw.base).code == OS_BUSY);
+  TEST_CHECK(os_wdt_register_device(&d2, &hw.base).code == OS_BUSY);
+  return 0;
+}
+
+typedef struct d1_f03_wdt_mock
+{
+  os_wdt_backend base;
+  uint32_t       session_open_calls;
+} d1_f03_wdt_mock;
+
+static os_result d1_f03_wdt_sopen(os_wdt_backend *b)
+{
+  OS_CONTAINER_OF(b, d1_f03_wdt_mock, base)->session_open_calls++;
+  return OS_RESULT_OK;
+}
+
+static os_result d1_f03_wdt_stop_ok(os_wdt_backend *b)
+{
+  (void)b;
+  return OS_RESULT_OK;
+}
+
+static int test_d1_f03_rereg_backend_resets_hw_powered_and_counters(void)
+{
+  static const os_wdt_backend_ops k_no_sclose_ops =
+  {
+    .session_open  = d1_f03_wdt_sopen,
+    .session_close = NULL,
+    .start         = v3_wdt_start,
+    .feed          = v3_wdt_feed,
+    .stop          = d1_f03_wdt_stop_ok
+  };
+  os_wdt_dev rt;
+  os_wdt_family_config_t fcfg;
+  os_device_desc desc;
+  d1_f03_wdt_mock hw1;
+  d1_f03_wdt_mock hw2;
+  os_wdt h = OS_WDT_INVALID;
+  os_wdt_config cfg;
+  os_wdt_state st;
+
+  os_wdt_family_reset();
+  memset(&rt, 0, sizeof(rt));
+  memset(&fcfg, 0, sizeof(fcfg));
+  memset(&desc, 0, sizeof(desc));
+  memset(&hw1, 0, sizeof(hw1));
+  memset(&hw2, 0, sizeof(hw2));
+  hw1.base.ops = &k_no_sclose_ops;
+  hw1.base.info.caps = OS_WDT_CAP_STOPPABLE | OS_WDT_CAP_PRETIMEOUT_IRQ;
+  hw1.base.info.min_timeout_us = 1000u;
+  hw1.base.info.max_timeout_us = 1000000u;
+  hw1.base.info.clock_hz = 32000u;
+  hw2.base.ops = &k_no_sclose_ops;
+  hw2.base.info = hw1.base.info;
+
+  desc.name = "d1_f03_wdt";
+  desc.family = OS_FAMILY_WDT;
+  desc.state = OS_DEVICE_STATE_READY;
+  desc.runtime = (uint8_t *)&rt;
+  desc.family_config = (uint8_t *)&fcfg;
+
+  /* 1. Register hw1 (session_close == NULL), open/start/feed/stop/close so
+   *    hw_powered stays true and counters are non-zero.
+   */
+  TEST_CHECK(os_wdt_register_device(&desc, &hw1.base).code == OS_OK);
+  TEST_CHECK(os_wdt_open_device(&desc, &h).code == OS_OK);
+  TEST_CHECK(hw1.session_open_calls == 1u);
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.timeout_us = 50000u;
+  TEST_CHECK(os_wdt_start(h, &cfg).code == OS_OK);
+  TEST_CHECK(os_wdt_feed(h).code == OS_OK);
+  os_wdt_backend_on_pretimeout(&hw1.base);
+  TEST_CHECK(os_wdt_stop(h).code == OS_OK);
+  TEST_CHECK(os_wdt_close(h, OS_DEADLINE_MS(200u)).code == OS_OK);
+  TEST_CHECK(rt.hw_powered && rt.feed_count == 1u && rt.pretimeout_count == 1u);
+
+  /* 2. Replace with hw2 -> hw_powered and runtime counters MUST reset so
+   *    hw2->ops->session_open() is called on open!
+   */
+  TEST_CHECK(os_wdt_register_device(&desc, &hw2.base).code == OS_OK);
+  TEST_CHECK(hw1.base.owner == NULL && hw2.base.owner == &rt);
+  TEST_CHECK(!rt.hw_powered);
+  TEST_CHECK(os_wdt_open_device(&desc, &h).code == OS_OK);
+  TEST_CHECK(hw2.session_open_calls == 1u);
+  TEST_CHECK(os_wdt_get_state(h, &st).code == OS_OK);
+  TEST_CHECK(st.feed_count == 0u && st.pretimeout_count == 0u &&
+             st.last_feed_us == 0u);
+  TEST_CHECK(os_wdt_close(h, OS_DEADLINE_MS(200u)).code == OS_OK);
+
+  os_wdt_family_reset();
+  return 0;
+}
+
 int main(void)
 {
   if (test_register_fail_closed() != 0 ||
@@ -1598,7 +1782,9 @@ int main(void)
       test_close_timeout_rollback_and_drain() != 0 ||
       test_stm32h7_solvers() != 0 ||
       test_w3_wdt_reset_cancel_and_listener_concurrency() != 0 ||
-      test_w3_wdt_pretimeout_reset_gate_and_close_guard() != 0)
+      test_w3_wdt_pretimeout_reset_gate_and_close_guard() != 0 ||
+      test_v3_wdt_reset_skips_session_close_on_stop_fail() != 0 ||
+      test_d1_f03_rereg_backend_resets_hw_powered_and_counters() != 0)
     {
       return 1;
     }

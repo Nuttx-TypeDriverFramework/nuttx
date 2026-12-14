@@ -37,8 +37,6 @@
 #  define ENOMEM 12
 #endif
 
-extern bool g_host_in_isr;
-
 #define TEST_CHECK(cond) \
   do \
     { \
@@ -70,6 +68,7 @@ typedef struct mock_timer_hw
   bool             fail_next_start;
   bool             fail_next_stop;
   bool             fail_next_open;
+  bool             fail_next_close;
   bool             hold_in_start;
   atomic_bool      in_start;
   atomic_bool      release_start;
@@ -158,6 +157,14 @@ static os_result mock_close(os_timer_backend *b)
   irqstate_t flags = spin_lock_irqsave(&hw->lock);
 
   hw->close_calls++;
+  if (hw->fail_next_close)
+    {
+      hw->fail_next_close = false;
+      spin_unlock_irqrestore(&hw->lock, flags);
+      return (os_result){ OS_IO_ERROR, OS_DOMAIN_TIMER, 0u,
+                          (uint32_t)OS_TIMER_ERR_HW_FAULT };
+    }
+
   hw->hw_open = false;
   hw->hw_running = false;
   spin_unlock_irqrestore(&hw->lock, flags);
@@ -350,6 +357,18 @@ static os_result mock_encoder_reset(os_timer_backend *b,
   return OS_RESULT_OK;
 }
 
+static const os_timer_backend_ops g_no_enc_ops =
+{
+  .open          = mock_open,
+  .close         = mock_close,
+  .start         = mock_start,
+  .stop          = mock_stop,
+  .get_counter   = mock_get_counter,
+  .set_period_ns = mock_set_period_ns,
+  .encoder_read  = NULL,
+  .encoder_reset = NULL
+};
+
 static const os_timer_backend_ops g_full_ops =
 {
   .open          = mock_open,
@@ -380,7 +399,7 @@ static void init_counter_dev(os_device_desc *desc,
   fcfg->trgo = OS_TIMER_TRGO_UPDATE;
   fcfg->period_mutable = mutable_period;
 
-  hw->base.ops = &g_full_ops;
+  hw->base.ops = &g_no_enc_ops;
   hw->base.info.caps = OS_TIMER_CAP_PERIODIC | OS_TIMER_CAP_ONESHOT |
                        OS_TIMER_CAP_WIDTH_32BIT | OS_TIMER_CAP_TRGO;
   hw->base.info.default_mode = OS_TIMER_MODE_PERIODIC;
@@ -456,7 +475,7 @@ static void init_capture_dev(os_device_desc *desc,
   fcfg->input_filter = 2u;
   fcfg->input_prescaler = 1u;
 
-  hw->base.ops = &g_full_ops;
+  hw->base.ops = &g_no_enc_ops;
   hw->base.info.caps = OS_TIMER_CAP_CAPTURE | OS_TIMER_CAP_CAPTURE_PWM_IN;
   hw->base.info.default_mode = OS_TIMER_MODE_CAPTURE;
   hw->base.info.timer_clk_hz = 240000000u;
@@ -541,10 +560,10 @@ static int test_registration_validation(void)
   hw.base.info.trgo = OS_TIMER_TRGO_NONE;
   TEST_CHECK(os_timer_register_device(&desc, &hw.base).code == OS_INVALID_ARGUMENT);
 
-  /* Valid registration succeeds, duplicate returns OS_BUSY */
+  /* Valid registration succeeds, idle re-registration succeeds (C3-P2-10) */
   init_counter_dev(&desc, &storage, &fcfg, &hw, "tim0", true);
   TEST_CHECK(os_timer_register_device(&desc, &hw.base).code == OS_OK);
-  TEST_CHECK(os_timer_register_device(&desc, &hw.base).code == OS_BUSY);
+  TEST_CHECK(os_timer_register_device(&desc, &hw.base).code == OS_OK);
 
   os_timer_family_reset();
   TEST_CHECK(hw.base.owner == NULL);
@@ -971,8 +990,8 @@ static int test_mode_and_isr_gates(void)
   res = os_timer_set_listener(t_cap, &lst, OS_TIMER_EV_EXPIRE);
   TEST_CHECK(res.code == OS_UNSUPPORTED && os_timer_result_detail(res) == OS_TIMER_ERR_MODE_MISMATCH);
 
-  /* Invalid listener args */
-  TEST_CHECK(os_timer_set_listener(t_cnt, &lst, 0u).code == OS_INVALID_ARGUMENT);
+  /* Unified listener mask rules (C3-P2-10): (non-NULL, 0) detaches cleanly */
+  TEST_CHECK(os_timer_set_listener(t_cnt, &lst, 0u).code == OS_OK);
   TEST_CHECK(os_timer_set_listener(t_cnt, &lst, (1u << 16)).code == OS_INVALID_ARGUMENT);
 
   /* ISR context gate */
@@ -1002,14 +1021,18 @@ static int test_mode_and_isr_gates(void)
   TEST_CHECK(os_timer_abort(t_cnt).code == OS_OK);
   g_host_in_isr = false;
 
-  /* Close propagates backend stop failure while still completing session close */
+  /* Close propagates backend stop failure and fails closed (session stays open) */
   TEST_CHECK(os_timer_start(t_cnt).code == OS_OK);
   h_cnt.fail_next_stop = true;
   TEST_CHECK(os_timer_close(t_cnt, OS_DEADLINE_MS(500)).code == OS_IO_ERROR);
-  /* Re-open succeeds (session finished close) and error_count incremented */
-  TEST_CHECK(os_timer_open_device(&d_cnt, &t_cnt).code == OS_OK);
+  {
+    os_timer dup = OS_TIMER_INVALID;
+    TEST_CHECK(os_timer_open_device(&d_cnt, &dup).code == OS_BUSY);
+  }
   TEST_CHECK(os_timer_get_state(t_cnt, &state).code == OS_OK);
-  TEST_CHECK(state.error_count >= 1u);
+  TEST_CHECK(state.running && state.error_count >= 1u);
+  TEST_CHECK(os_timer_close(t_cnt, OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(os_timer_open_device(&d_cnt, &t_cnt).code == OS_OK);
   TEST_CHECK(os_timer_close(t_cnt, OS_DEADLINE_MS(500)).code == OS_OK);
   TEST_CHECK(os_timer_close(t_enc, OS_DEADLINE_MS(500)).code == OS_OK);
   TEST_CHECK(os_timer_close(t_cap, OS_DEADLINE_MS(500)).code == OS_OK);
@@ -1868,8 +1891,8 @@ static int test_gb_tmr_publish_no_slot_alias_and_isr_reset(void)
           memset(&hw2, 0, sizeof(hw2));
           spin_lock_init(&hw1.lock);
           spin_lock_init(&hw2.lock);
-          hw1.base.ops = &g_full_ops;
-          hw2.base.ops = &g_full_ops;
+          hw1.base.ops = &g_no_enc_ops;
+          hw2.base.ops = &g_no_enc_ops;
           hw1.base.info = saved1;
           hw2.base.info = saved2;
         }
@@ -1945,10 +1968,10 @@ static int test_gb_tmr_publish_no_slot_alias_and_isr_reset(void)
       TEST_CHECK(info1.timer_clk_hz == UINT32_C(1000000));
       TEST_CHECK(info2.timer_clk_hz == UINT32_C(2000000));
 
-      /* Re-entrant registration rejected with OS_BUSY (open & closed) */
+      /* Re-entrant registration rejected while open, succeeds when idle (C3-P2-10) */
       TEST_CHECK(os_timer_register_device(&d1, &hw1.base).code == OS_BUSY);
       TEST_CHECK(os_timer_close(o1.handle, OS_DEADLINE_MS(200)).code == OS_OK);
-      TEST_CHECK(os_timer_register_device(&d1, &hw1.base).code == OS_BUSY);
+      TEST_CHECK(os_timer_register_device(&d1, &hw1.base).code == OS_OK);
 
       /* [GB-P3-TMR-P2-2]: ISR family_reset must be ignored as a no-op */
       if (round == 0u)
@@ -1971,6 +1994,153 @@ static int test_gb_tmr_publish_no_slot_alias_and_isr_reset(void)
   return 0;
 }
 
+typedef struct v3_tmr_lst
+{
+  os_timer_listener base;
+  uint32_t          events;
+} v3_tmr_lst;
+
+static void v3_tmr_on_ev(os_timer_listener *self, const os_timer_event *ev)
+{
+  v3_tmr_lst *l = OS_CONTAINER_OF(self, v3_tmr_lst, base);
+  l->events |= ev->events;
+}
+
+static int test_v3_timer_regressions(void)
+{
+  os_device_desc d1;
+  os_device_desc d2;
+  os_timer_dev s1;
+  os_timer_dev s2;
+  os_timer_family_config_t fcfg;
+  mock_timer_hw hw;
+  os_timer h = OS_TIMER_INVALID;
+  os_timer_state st;
+  os_timer_capture_sample smp;
+  v3_tmr_lst lst;
+
+  os_timer_family_reset();
+  init_capture_dev(&d1, &s1, &fcfg, &hw, "v3_cap1", OS_TIMER_CAPTURE_PULSE_WIDTH);
+  init_capture_dev(&d2, &s2, &fcfg, &hw, "v3_cap2", OS_TIMER_CAPTURE_PULSE_WIDTH);
+
+  /* C3-P3-5: counter_bits vs WIDTH_32BIT and ENCODER vs ops parity enforced */
+  hw.base.info.counter_bits = 32u;
+  TEST_CHECK(os_timer_register_device(&d1, &hw.base).code == OS_INVALID_ARGUMENT);
+  hw.base.info.counter_bits = 16u;
+  hw.base.ops = &g_full_ops;
+  TEST_CHECK(os_timer_register_device(&d1, &hw.base).code == OS_INVALID_ARGUMENT);
+  hw.base.ops = &g_no_enc_ops;
+
+  /* Duplicate hw->owner rejected with OS_BUSY */
+  TEST_CHECK(os_timer_register_device(&d1, &hw.base).code == OS_OK);
+  TEST_CHECK(os_timer_register_device(&d2, &hw.base).code == OS_BUSY);
+
+  /* H3-P2-6: os_timer_hw_notify_overcapture() when running increments counter & notifies */
+  os_timer_hw_notify_overcapture(&hw.base);
+  TEST_CHECK(os_timer_open_device(&d1, &h).code == OS_OK);
+  os_timer_hw_notify_overcapture(&hw.base);
+  TEST_CHECK(os_timer_get_state(h, &st).code == OS_OK && st.overcapture_count == 0u);
+  memset(&lst, 0, sizeof(lst));
+  lst.base.on_event = v3_tmr_on_ev;
+  TEST_CHECK(os_timer_set_listener(h, &lst.base, OS_TIMER_EV_OVERCAPTURE).code == OS_OK);
+  TEST_CHECK(os_timer_start(h).code == OS_OK);
+  os_timer_hw_notify_overcapture(&hw.base);
+  TEST_CHECK(os_timer_get_state(h, &st).code == OS_OK &&
+             st.overcapture_count == 1u &&
+             (lst.events & OS_TIMER_EV_OVERCAPTURE) != 0u);
+  TEST_CHECK(os_timer_capture_wait(h, &smp, OS_DEADLINE_IMMEDIATE).code == OS_TIMEOUT);
+
+  /* C3-P3-5: restart resets overflow_count and overcapture_count */
+  TEST_CHECK(os_timer_stop(h).code == OS_OK);
+  TEST_CHECK(os_timer_start(h).code == OS_OK);
+  TEST_CHECK(os_timer_get_state(h, &st).code == OS_OK &&
+             st.overcapture_count == 0u && st.overflow_count == 0u);
+
+  /* [GB1 #18] Failed restart MUST preserve unread capture sample */
+  {
+    os_timer_capture_sample raw_s;
+    memset(&raw_s, 0, sizeof(raw_s));
+    raw_s.pulse_ticks = 333u;
+    raw_s.pulse_ns = 333000u;
+    raw_s.duty_ppm = 333000u;
+    os_timer_hw_notify_capture(&hw.base, &raw_s, false);
+    TEST_CHECK(os_timer_stop(h).code == OS_OK);
+    hw.fail_next_start = true;
+    TEST_CHECK(os_timer_start(h).code != OS_OK);
+    TEST_CHECK(os_timer_capture_wait(h, &smp, OS_DEADLINE_IMMEDIATE).code == OS_OK);
+    TEST_CHECK(smp.duty_ppm == 333000u && smp.pulse_ticks == 333u);
+  }
+
+  TEST_CHECK(os_timer_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_timer_family_reset();
+  return 0;
+}
+
+static int test_d1_timer_fail_closed_close(void)
+{
+  os_device_desc desc;
+  os_timer_dev store;
+  os_timer_family_config_t fcfg;
+  mock_timer_hw hw;
+  os_timer h = OS_TIMER_INVALID;
+  os_timer h2 = OS_TIMER_INVALID;
+  os_timer_state st;
+  v3_tmr_lst lst;
+  uint32_t close_before;
+  os_result res;
+
+  os_timer_family_reset();
+  init_capture_dev(&desc, &store, &fcfg, &hw, "d1_tmr",
+                   OS_TIMER_CAPTURE_PULSE_WIDTH);
+  TEST_CHECK(os_timer_register_device(&desc, &hw.base).code == OS_OK);
+  TEST_CHECK(os_timer_open_device(&desc, &h).code == OS_OK);
+
+  memset(&lst, 0, sizeof(lst));
+  lst.base.on_event = v3_tmr_on_ev;
+  TEST_CHECK(os_timer_set_listener(h, &lst.base,
+                                   OS_TIMER_EV_OVERCAPTURE).code == OS_OK);
+  TEST_CHECK(os_timer_start(h).code == OS_OK);
+
+  /* 1. stop() fails -> skips ops->close(), preserves running + listener, blocks reopen */
+  close_before = hw.close_calls;
+  hw.fail_next_stop = true;
+  res = os_timer_close(h, OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_TIMER);
+  TEST_CHECK(hw.close_calls == close_before);
+  TEST_CHECK(os_timer_open_device(&desc, &h2).code == OS_BUSY);
+  TEST_CHECK(os_timer_get_state(h, &st).code == OS_OK && st.running);
+  os_timer_hw_notify_overcapture(&hw.base);
+  TEST_CHECK((lst.events & OS_TIMER_EV_OVERCAPTURE) != 0u);
+
+  /* 2. stop() succeeds, ops->close() fails -> running=false, listener preserved, blocks reopen */
+  hw.fail_next_close = true;
+  res = os_timer_close(h, OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_TIMER);
+  TEST_CHECK(hw.hw_open && !hw.hw_running);
+  TEST_CHECK(os_timer_open_device(&desc, &h2).code == OS_BUSY);
+  TEST_CHECK(os_timer_get_state(h, &st).code == OS_OK && !st.running);
+  TEST_CHECK(store.listener == &lst.base &&
+             store.listener_mask == OS_TIMER_EV_OVERCAPTURE);
+
+  /* 3. Retry close succeeds; stale handle rejected; reopen succeeds */
+  TEST_CHECK(os_timer_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(!hw.hw_open && store.listener == NULL);
+  TEST_CHECK(os_timer_close(h, OS_DEADLINE_MS(100)).code == OS_NOT_FOUND);
+  TEST_CHECK(os_timer_open_device(&desc, &h2).code == OS_OK);
+
+  /* 4. [C-Q1] timer_reset_pass2(): stop() failure skips close(), retains
+   *    hw->owner, and latches sticky quarantine rejecting re-registration.
+   */
+  TEST_CHECK(os_timer_start(h2).code == OS_OK);
+  close_before = hw.close_calls;
+  hw.fail_next_stop = true;
+  os_timer_family_reset();
+  TEST_CHECK(hw.close_calls == close_before);
+  TEST_CHECK(hw.base.owner == &store);
+  TEST_CHECK(os_timer_register_device(&desc, &hw.base).code == OS_BUSY);
+  return 0;
+}
+
 int main(void)
 {
   if (test_registration_validation() != 0 ||
@@ -1981,7 +2151,9 @@ int main(void)
       test_listener_and_close_rollback() != 0 ||
       test_w3_tmr1_reset_cancel_and_listener_semantics() != 0 ||
       test_w3_tmr2_concurrent_lifecycle_and_fault_inject() != 0 ||
-      test_gb_tmr_publish_no_slot_alias_and_isr_reset() != 0)
+      test_gb_tmr_publish_no_slot_alias_and_isr_reset() != 0 ||
+      test_v3_timer_regressions() != 0 ||
+      test_d1_timer_fail_closed_close() != 0)
     {
       return 1;
     }

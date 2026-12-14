@@ -85,9 +85,7 @@ public static class PlatformArtifacts
     public static void Write(string outputDirectory, FirmwareArtifactBundle bundle)
     {
         ArgumentNullException.ThrowIfNull(bundle);
-        string generatedParent = Path.Combine(Path.GetFullPath(outputDirectory), "generated");
-        string published = Path.Combine(generatedParent, "typed");
-        string lockFile = Path.Combine(generatedParent, ".typed-publish.lock");
+        string published = OutputDirectory(outputDirectory);
 
         ArtifactStaging.PublishDirectory(published, staging =>
         {
@@ -140,7 +138,7 @@ public static class PlatformArtifacts
                 File.WriteAllBytes(Path.Combine(staging, derived.FileStem + ".dtb"), derived.DtbBytes);
                 File.WriteAllText(Path.Combine(staging, derived.FileStem + "-dtb.hex"), derived.IntelHex, Utf8NoBom);
             }
-        }, lockFilePath: lockFile, retireOnFailure: true);
+        }, retireOnFailure: true);
     }
 
     public static void WriteDtbBundle(string dtbDirectory, HardwareProfile profile)
@@ -152,11 +150,7 @@ public static class PlatformArtifacts
     public static void WriteDtbBundle(string dtbDirectory, FirmwareArtifactBundle bundle)
     {
         ArgumentNullException.ThrowIfNull(bundle);
-        string published = Path.GetFullPath(dtbDirectory);
-        string parent = Path.GetDirectoryName(published) ?? published;
-        string lockFile = Path.Combine(parent, ".dtb-publish.lock");
-
-        ArtifactStaging.PublishDirectory(published, staging =>
+        ArtifactStaging.PublishDirectory(dtbDirectory, staging =>
         {
             string mainStem = HardwareProfile.SanitizeFileName(bundle.Profile.MainPlatform.BoardName);
             File.WriteAllBytes(Path.Combine(staging, mainStem + ".dtb"), bundle.MainDtb);
@@ -167,14 +161,11 @@ public static class PlatformArtifacts
                 File.WriteAllBytes(Path.Combine(staging, derived.FileStem + ".dtb"), derived.DtbBytes);
                 File.WriteAllText(Path.Combine(staging, derived.FileStem + "-dtb.hex"), derived.IntelHex, Utf8NoBom);
             }
-        }, lockFilePath: lockFile, retireOnFailure: true);
+        }, retireOnFailure: true);
     }
 
     public static void Invalidate(string outputDirectory)
     {
-        string generatedParent = Path.Combine(Path.GetFullPath(outputDirectory), "generated");
-        string published = Path.Combine(generatedParent, "typed");
-        string lockFile = Path.Combine(generatedParent, ".typed-publish.lock");
-        ArtifactStaging.InvalidateDirectory(published, lockFilePath: lockFile);
+        ArtifactStaging.InvalidateDirectory(OutputDirectory(outputDirectory));
     }
 }

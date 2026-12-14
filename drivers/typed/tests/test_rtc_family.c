@@ -10,6 +10,8 @@
 
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 #include <drivers/typed/core/internal.h>
+#include <drivers/typed/tests/host_runtime.h>
+#include <nuttx/irq.h>
 #include <nuttx/semaphore.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/typed/backend/rtc.h>
@@ -27,8 +29,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-extern bool g_host_in_isr;
 
 #define TEST_CHECK(cond) \
   do \
@@ -114,7 +114,7 @@ static void reset_wallclock_hook(int ret)
   g_wc_last_sec = 0;
   g_wc_last_nsec = 0u;
   g_wc_ret = ret;
-  os_rtc_host_set_clock_hook(mock_wallclock_hook);
+  host_set_clock_settime_hook(mock_wallclock_hook);
 }
 
 typedef struct mock_rtc_hw
@@ -910,7 +910,7 @@ static int test_post_boot_wallclock(void)
   TEST_CHECK(g_wc_last_nsec == 250000000u);
 
   os_rtc_family_reset();
-  os_rtc_host_set_clock_hook(NULL);
+  host_set_clock_settime_hook(NULL);
   return 0;
 }
 
@@ -1455,6 +1455,121 @@ static int test_rtc_r2_p3_1_backend_swap_rejects_stale_alarm(void)
   return 0;
 }
 
+typedef struct v3_rtc_mock
+{
+  os_rtc_backend base;
+  bool           fail_cancel;
+  bool           fail_set;
+} v3_rtc_mock;
+
+static os_result v3_rtc_get_time(os_rtc_backend *b, os_rtc_time *out, os_deadline dl)
+{
+  (void)b;
+  (void)dl;
+  memset(out, 0, sizeof(*out));
+  out->year = 2026u;
+  out->month = 6u;
+  out->day = 1u;
+  out->weekday = 1u;
+  return OS_RESULT_OK;
+}
+
+static os_result v3_rtc_set_time(os_rtc_backend *b, const os_rtc_time *t, os_deadline dl)
+{
+  (void)b;
+  (void)t;
+  (void)dl;
+  return OS_RESULT_OK;
+}
+
+static os_result v3_rtc_set_alarm(os_rtc_backend *b, uint8_t id,
+                                  const os_rtc_alarm_config *cfg,
+                                  os_deadline dl, bool *out_due)
+{
+  v3_rtc_mock *m = OS_CONTAINER_OF(b, v3_rtc_mock, base);
+  (void)id;
+  (void)cfg;
+  (void)dl;
+  *out_due = false;
+  return m->fail_set ? (os_result){ OS_IO_ERROR, OS_DOMAIN_RTC, 0u, 1u } : OS_RESULT_OK;
+}
+
+static os_result v3_rtc_cancel_alarm(os_rtc_backend *b, uint8_t id, os_deadline dl)
+{
+  v3_rtc_mock *m = OS_CONTAINER_OF(b, v3_rtc_mock, base);
+  (void)id;
+  (void)dl;
+  return m->fail_cancel ? (os_result){ OS_IO_ERROR, OS_DOMAIN_RTC, 0u, 2u } : OS_RESULT_OK;
+}
+
+static int test_v3_rtc_alarm_rearm_failure_semantics(void)
+{
+  static const os_rtc_backend_ops k_ops =
+  {
+    .get_time     = v3_rtc_get_time,
+    .set_time     = v3_rtc_set_time,
+    .set_alarm    = v3_rtc_set_alarm,
+    .cancel_alarm = v3_rtc_cancel_alarm
+  };
+  os_rtc_dev rt;
+  os_rtc_family_config_t fcfg;
+  os_device_desc desc;
+  v3_rtc_mock hw;
+  os_rtc h = OS_RTC_INVALID;
+  os_rtc_alarm_config acfg;
+  os_rtc_state st;
+
+  os_rtc_family_reset();
+  memset(&rt, 0, sizeof(rt));
+  memset(&fcfg, 0, sizeof(fcfg));
+  memset(&desc, 0, sizeof(desc));
+  memset(&hw, 0, sizeof(hw));
+  hw.base.ops = &k_ops;
+  hw.base.info.caps = OS_RTC_CAP_ALARM;
+  hw.base.info.min_year = 2000u;
+  hw.base.info.max_year = 2099u;
+  hw.base.info.alarm_count = 1u;
+  desc.name = "v3_rtc";
+  desc.family = OS_FAMILY_RTC;
+  desc.state = OS_DEVICE_STATE_READY;
+  desc.runtime = (uint8_t *)&rt;
+  desc.family_config = (uint8_t *)&fcfg;
+  TEST_CHECK(os_rtc_register_device(&desc, &hw.base).code == OS_OK);
+  TEST_CHECK(os_rtc_open_device(&desc, &h).code == OS_OK);
+
+  {
+    os_rtc_time now;
+    memset(&now, 0, sizeof(now));
+    now.year = 2026u;
+    now.month = 6u;
+    now.day = 1u;
+    TEST_CHECK(os_rtc_set_time(h, &now, OS_DEADLINE_MS(100)).code == OS_OK);
+  }
+
+  memset(&acfg, 0, sizeof(acfg));
+  acfg.mode = OS_RTC_ALARM_ONCE_AT;
+  acfg.time.year = 2026u;
+  acfg.time.month = 6u;
+  acfg.time.day = 2u;
+  TEST_CHECK(os_rtc_set_alarm(h, 0u, &acfg, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_rtc_get_state(h, &st).code == OS_OK && st.alarm_armed_mask == 1u);
+
+  /* C3-P1-6: failing cancel_alarm during re-arm leaves alarm_armed_mask intact */
+  hw.fail_cancel = true;
+  TEST_CHECK(os_rtc_set_alarm(h, 0u, &acfg, OS_DEADLINE_MS(100)).code == OS_IO_ERROR);
+  TEST_CHECK(os_rtc_get_state(h, &st).code == OS_OK && st.alarm_armed_mask == 1u);
+
+  /* C3-P1-6: cancel succeeds then set_alarm fails -> alarm_armed_mask cleared */
+  hw.fail_cancel = false;
+  hw.fail_set = true;
+  TEST_CHECK(os_rtc_set_alarm(h, 0u, &acfg, OS_DEADLINE_MS(100)).code == OS_IO_ERROR);
+  TEST_CHECK(os_rtc_get_state(h, &st).code == OS_OK && st.alarm_armed_mask == 0u);
+
+  TEST_CHECK(os_rtc_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_rtc_family_reset();
+  return 0;
+}
+
 int main(void)
 {
   if (test_calendar_math() != 0)
@@ -1503,6 +1618,11 @@ int main(void)
     }
 
   if (test_rtc_r2_p3_1_backend_swap_rejects_stale_alarm() != 0)
+    {
+      return 1;
+    }
+
+  if (test_v3_rtc_alarm_rearm_failure_semantics() != 0)
     {
       return 1;
     }

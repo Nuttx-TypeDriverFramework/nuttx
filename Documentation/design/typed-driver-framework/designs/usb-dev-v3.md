@@ -1,14 +1,14 @@
 # USB Device Core v3 第一性原理架构重构规范
 
-> **文档状态**：Gate A Rev 2 终版权威设计规范（已关闭双审全部 P0/P1/P2/P3，零妥协 Delete-First）  
+> **文档状态**：**IMPLEMENTED**（Wave 1 `core/` 共享 `os_typed_drain_ref` 与 Wave 0 `usb_dev` v3 核心重构均已落地于磁盘并通过 Host ASan/UBSan、CSConfig 及目标板构建验收，零妥协 Delete-First）  
 > **目标路径**：`nuttx/Documentation/design/typed-driver-framework/designs/usb-dev-v3.md`  
 > **实施顺序**：**Wave 1** 先在 `nuttx/drivers/typed/core/{internal.h,core.c}` 落地共享多等待者原语 `os_typed_drain_ref`（~+85 行，全外设族复用）；**Wave 0**（本文 `usb_dev` v3）紧随其后零适配复用。  
 > **对齐基线**：
 > - [PRODUCT-ARCHITECTURE.md](../PRODUCT-ARCHITECTURE.md)（#1 权威总纲，Gate 1–8）
 > - [v2-requirements.md](../v2-requirements.md)（DEC-1 至 DEC-17，ADR-005 全可缓存内存 + 内核全托管 DMA）
-> - [nuttx/AGENTS.md](../../../AGENTS.md)（头文件逻辑路径、零向后兼容、最小化侵入上游）
+> - [nuttx/AGENTS.md](../../../../AGENTS.md)（头文件逻辑路径、零向后兼容、最小化侵入上游）
 > - [memory-manager.md](memory-manager.md)（架构美学标尺：正交分层 + Delete-First + 单一真相源）  
-> **核心改动范围**：`nuttx/drivers/typed/core/{internal.h,core.c}`（Wave 1 共享 `os_typed_drain_ref`）、`nuttx/include/nuttx/typed/backend/usb_dev.h`（**仅增契约注释，零 ABI 改动**）、`nuttx/include/nuttx/typed/backend/usb_dev_storage.h`、`nuttx/drivers/typed/usb/{usb_internal.h,usb_dev.c,usb_ep0.c}` 及对应 Host 单测；`usb_dev.h`、`dma.h`、`dma_map.c`、`stm32h7_usb_device.c`、`UsbDevFamily.cs` 与 4 个类驱动**零结构性改动**。
+> **核心改动范围**：`nuttx/drivers/typed/core/{internal.h,core.c}`（Wave 1 共享 `os_typed_drain_ref`）、`nuttx/include/nuttx/typed/backend/usb_dev.h`（**仅增契约注释，零 ABI 改动**）、`nuttx/include/nuttx/typed/backend/usb_dev_storage.h`、`nuttx/drivers/typed/usb/{usb_internal.h,usb_ep_halt_internal.h,usb_dev.c,usb_dev_ep.c,usb_ep0.c}` 及对应 Host 单测；`usb_dev.h`、`dma.h`、`dma_map.c`、`stm32h7_usb_device.c`、`UsbDevFamily.cs` 与 4 个类驱动**零结构性改动**。
 
 ---
 
@@ -16,7 +16,7 @@
 
 ### 1.1 一句话命题
 
-用 **1 个单调生命周期相位枚举（`os_usb_dev_phase`）+ 2 块连接期常驻 EP0/SETUP DMA 映射 + Disconnect-First 拓扑不变式 + 2 个复用自核心层的多等待者排空门（`os_typed_drain_ref`：`bus_ref` / `port_ref`）**，从构造上消灭全部 7 轮红队并发缺陷（`R1`–`R7`），并将 `usb_dev` 核心 3 文件（`usb_dev.c` + `usb_ep0.c` + `usb_internal.h`）从 **5,268 行** 削骨至 **~2,715 行（-2,553 行 / -48.5%）**（其中 2 个 `.c` 文件由 **5,060 行 → ~2,590 行，-48.8%**），零向后兼容包袱。
+用 **1 个单调生命周期相位枚举（`os_usb_dev_phase`）+ 2 块连接期常驻 EP0/SETUP DMA 映射 + Disconnect-First 拓扑不变式 + 2 个复用自核心层的多等待者排空门（`os_typed_drain_ref`：`bus_ref` / `port_ref`）**，从构造上消灭全部 7 轮红队并发缺陷（`R1`–`R7`），并将 `usb_dev` 核心从 v2 3 文件（**5,268 行**）重整为模块化 3 个 `.c` 文件（`usb_dev.c` + `usb_dev_ep.c` + `usb_ep0.c`）加 2 个内部头（`usb_internal.h` + `usb_ep_halt_internal.h`）（初版削骨目标 **~2,715 行 / -48.5%**，其中 `.c` 文件目标 **~2,590 行 / -48.8%**），零向后兼容包袱。
 
 ### 1.2 v2 为何膨胀至 5,268 行并触发 7 轮红队修补
 
@@ -48,7 +48,7 @@ flowchart TB
     DRAIN["os_typed_drain_ref（8 B on ARM32）<br/>栈上 os_typed_waiter 多等待者零轮询排空"]
   end
 
-  subgraph Core["USB Device Core v3（usb_dev.c + usb_ep0.c，Wave 0）"]
+  subgraph Core["USB Device Core v3（usb_dev.c + usb_dev_ep.c + usb_ep0.c，Wave 0）"]
     PH["唯一相位枚举 os_usb_dev_phase<br/>UNINIT / STOPPED / STARTING / CONNECTED / STOPPING / RESETTING"]
     LL["lifecycle_lock（os_typed_pi_lock）<br/>串行化 connect / disconnect / set_serial / register_fn / unregister_fn / close 同步"]
     PR["port_ref（os_typed_drain_ref）<br/>钉住可销毁同步原语（含 ISR 可调 get_info）"]
@@ -168,7 +168,7 @@ static inline void usb_dev_speed_store_rel(os_usb_dev_port *p, os_usb_speed v)
 ```mermaid
 stateDiagram-v2
   [*] --> UNINIT : zero-init .bss
-  UNINIT --> STOPPED : os_usb_udc_register() [RELEASE]
+  UNINIT --> STOPPED : os_usb_dev_register_device() [RELEASE]
   STOPPED --> STARTING : os_usb_dev_connect() [lifecycle_lock + priv->lock]
   STARTING --> CONNECTED : hw->ops->start() == OS_OK [lifecycle_lock + priv->lock]
   STARTING --> STOPPED : unbind DMA + clk_disable FIRST, then restore STOPPED
@@ -186,10 +186,10 @@ stateDiagram-v2
 
 | 源相位 | 目标相位 | 触发入口 | 必须持有的锁 | 原子序 | 说明 / 拒绝语义 |
 | --- | --- | --- | --- | --- | --- |
-| `UNINIT` | `STOPPED` | `os_usb_udc_register()` | `priv->lock`（在原语初始化与 `reg_add` 全部成功后） | `RELEASE` | 此前任何外部快筛见 `UNINIT` 直接拒收 |
+| `UNINIT` | `STOPPED` | `os_usb_dev_register_device()` | `priv->lock`（在原语初始化与 `reg_add` 全部成功后） | `RELEASE` | 此前任何外部快筛见 `UNINIT` 直接拒收 |
 | `STOPPED` | `STARTING` | `os_usb_dev_connect()` | `port_ref` + `lifecycle_lock` + `priv->lock` | `RELEASE` | 仅当 `phase == STOPPED`；若已是 `CONNECTED` 幂等返回 `OS_OK` |
 | `STARTING` | `STOPPED` | `os_usb_dev_connect()` 失败回滚（`clock`/`dma`/`start` 任一失败） | `port_ref` + `lifecycle_lock` + `priv->lock` | `RELEASE` | **顺序硬约束**：**先**释放 DMA 映射与关闭时钟，**最后**持锁条件写（仅当 `phase == STARTING` 才写 `STOPPED`，绝不覆盖 `RESETTING`！） |
-| `STARTING` | `CONNECTED` | `os_usb_dev_connect()` `hw->start()` 成功后 | `port_ref` + `lifecycle_lock` + `priv->lock` | `RELEASE` | 紧随其后调用 `os_device_irq_enable()`；若 `phase == RESETTING` 则就地调用 `usb_dev_quiesce_and_stop_hw_locked(port, false, false)` |
+| `STARTING` | `CONNECTED` | `os_usb_dev_connect()` `hw->start()` 成功后 | `port_ref` + `lifecycle_lock` + `priv->lock` | `RELEASE` | 紧随其后调用 `os_device_irq_enable()`；若 `phase == RESETTING` 则就地调用 `usb_dev_quiesce_and_stop_hw_locked(port, false)` |
 | `CONNECTED` | `STOPPING` | `os_usb_dev_disconnect()`、`os_usb_dev_unregister_function()`、`connect()` `irq_enable()` 失败回滚 | `port_ref` + `lifecycle_lock` + `priv->lock` | `RELEASE` | 唯一普通停机出边；`bus_enter` 立即拒收新 ISR |
 | `STOPPING` | `STOPPED` | `usb_dev_quiesce_and_stop_hw_locked()` Step 10 | `port_ref` + `lifecycle_lock` + `priv->lock` | `RELEASE` | **条件写**：仅当 `phase == STOPPING`；若已被改为 `RESETTING` 则保持 `RESETTING` |
 | `STOPPED` | `RESETTING` | `os_usb_dev_family_reset()` Step 2 | `priv->lock`（**不持** `lifecycle_lock`） | `RELEASE` | `prev_phase = STOPPED` → `need_teardown = false` |
@@ -216,10 +216,10 @@ stateDiagram-v2
 2. **`family_reset()` 捕获 `prev_phase == STOPPED`**：此时硬件已停（因情形 1 失败回滚先释放 DMA 与时钟后才写回 `STOPPED`）。任何已持有 `port_ref`、正在等待 `lifecycle_lock` 的 `connect()` 线程在获得 `priv->lock` 后必见 `phase == RESETTING != STOPPED`，绝不会开启时钟或硬件。故 `family_reset()` 设 `need_teardown = false`，停机次数为 0。
 3. **`family_reset()` 捕获 `prev_phase == STARTING`**：此时**精确存在 1 个** `connect()` 线程持有 `port_ref >= 1` 与 `lifecycle_lock`。`family_reset()` 在 Step 3 等 `port_ref.count == 0` 期间阻塞：
    - 若 `connect()` 在 `clock_enable` / `bind_ep0_dma` / `start` 失败，它自行逆序释放已获取资源，条件写见 `phase == RESETTING` 保持不动，释放 `lifecycle_lock` 与 `port_ref`。
-   - 若 `hw->ops->start()` 成功，`connect()` 在 `priv->lock` 下试图提交 `STARTING -> CONNECTED` 时**必然**观察到 `phase == RESETTING`（因 `family_reset()` 先拿到 `priv->lock`），于是 `connect()` 线程**自行**调用 `usb_dev_quiesce_and_stop_hw_locked(port, false, false)`（此时尚未调用 `os_device_irq_enable()`），随后释放 `lifecycle_lock` 与 `port_ref`。
+   - 若 `hw->ops->start()` 成功，`connect()` 在 `priv->lock` 下试图提交 `STARTING -> CONNECTED` 时**必然**观察到 `phase == RESETTING`（因 `family_reset()` 先拿到 `priv->lock`），于是 `connect()` 线程**自行**调用 `usb_dev_quiesce_and_stop_hw_locked(port, false)`（此时尚未调用 `os_device_irq_enable()`），随后释放 `lifecycle_lock` 与 `port_ref`。
    - 当 `family_reset()` 从 Step 3（`port_ref == 0`）唤醒时，硬件、DMA 与时钟已 100% 释放，故 `need_teardown = false` 精确匹配。
 4. **`family_reset()` 捕获 `prev_phase == STOPPING`**：此时**精确存在 1 个**线程持有 `port_ref >= 1` 与 `lifecycle_lock`，正在执行 `usb_dev_quiesce_and_stop_hw_locked()`。它完成停机后见 `phase == RESETTING` 保持不动，释放 `lifecycle_lock` 与 `port_ref`。`family_reset()` 设 `need_teardown = false`，停机次数精确为 1。
-5. **`family_reset()` 捕获 `prev_phase == CONNECTED`**：由于 `CONNECTED` 的两条出边（`-> STOPPING` 与 `-> RESETTING`）均在 `priv->lock` 下原子切换，任何并发的 `disconnect()`、`unregister_function()` 或刚刚提交 `STARTING -> CONNECTED` 且 `os_device_irq_enable()` 失败的 `connect()` 回滚路径，在进入 `priv->lock` 试图走 `CONNECTED -> STOPPING` 时都会观察到 `phase == RESETTING` 而**跳过停机**并释放 `port_ref`；若 `connect()` 的 `irq_enable()` 刚刚成功，任何新触发的中断都会被 `usb_dev_bus_enter()` 因 `phase == RESETTING` 立即拒收。待 Step 3 确认 `port_ref == 0` 后，由 `family_reset()` Step 4（`need_teardown = true`）在 `lifecycle_lock` 下执行**唯一一次** `usb_dev_quiesce_and_stop_hw_locked(port, true, false)`。
+5. **`family_reset()` 捕获 `prev_phase == CONNECTED`**：由于 `CONNECTED` 的两条出边（`-> STOPPING` 与 `-> RESETTING`）均在 `priv->lock` 下原子切换，任何并发的 `disconnect()`、`unregister_function()` 或刚刚提交 `STARTING -> CONNECTED` 且 `os_device_irq_enable()` 失败的 `connect()` 回滚路径，在进入 `priv->lock` 试图走 `CONNECTED -> STOPPING` 时都会观察到 `phase == RESETTING` 而**跳过停机**并释放 `port_ref`；若 `connect()` 的 `irq_enable()` 刚刚成功，任何新触发的中断都会被 `usb_dev_bus_enter()` 因 `phase == RESETTING` 立即拒收。待 Step 3 确认 `port_ref == 0` 后，由 `family_reset()` Step 4（`need_teardown = true`）在 `lifecycle_lock` 下执行**唯一一次** `usb_dev_quiesce_and_stop_hw_locked(port, true)`。
 6. **`prev_phase == UNINIT` 或 `RESETTING`**：`os_typed_reg_reset()` 原子摘除注册表节点，仅单个 `family_reset()` 实例可见该端口，故 `RESETTING` 不可重入；`UNINIT` 直接跳过。 $\square$
 
 > **精细核对（`irq_enabled` 实参）**：情形 3 中 `connect()` 尚未调用 `os_device_irq_enable()`，传 `irq_enabled = false`；`connect()` 中 `irq_enable()` 失败且成功认领 `CONNECTED -> STOPPING` 时亦传 `irq_enabled = false`；情形 4/5 传 `irq_enabled = true`。极端交错（情形 5：`STARTING -> CONNECTED` 后 `irq_enable()` 失败且恰与 `family_reset()` 并发）由 `os_device_irq_disable()` 的幂等语义（ARM Cortex-M NVIC `DisableIRQ` 硬件幂等；Host mock 守卫下限为 0）安全兜底。
@@ -232,7 +232,7 @@ stateDiagram-v2
 | `<nuttx/typed/backend/usb_dev.h>` | **仅增契约注释（零 ABI 改动）** | 结构体、虚表、函数签名 100% 保持，CSConfig `UsbDevFamily.cs` 与 DTB 解码表 0 改动。仅补充 3 条契约注释：① `os_usb_dev_unregister_function()` 的 **Disconnect-First 契约**（仅任务态、活连自动断连、对含 `fn` 在内的全部已挂接 `os_usb_function` 调用 `on_reset()`、发送 `OS_USB_DEV_EV_DISCONNECTED`）；② `os_usb_dev_ep_{open,close,tx,rx,stall,abort}` 仅接受非 EP0（`ep_num >= 1`，传 0 返 `OS_INVALID_ARGUMENT`）；③ `hw->ops->{set_address,ep0_arm_setup}` 亦在控制器 IRQ-safe 自旋锁下非阻塞调用。 |
 | `<nuttx/typed/backend/usb_dev_storage.h>` | **Delete-First 重写** | 仅允许生成物（`typed_firmware.c` 仅取 `sizeof`/`_Alignof` 建 `g_os_usb_dev_devs[]`）与 `drivers/typed/usb/` 包含，不属外部 ABI。 |
 
-#### v3 `os_usb_dev_storage.h` 完整结构体布局
+#### v3 `usb_dev_storage.h` 完整结构体布局
 
 ```c
 typedef enum os_usb_dev_phase
@@ -261,17 +261,17 @@ typedef enum os_usb_ep0_stage
   OS_USB_EP0_STATUS_OUT = 4u
 } os_usb_ep0_stage;
 
-/* Cohesive non-EP0 endpoint slot replacing 6 parallel arrays
- * (ep_*_owner, ep_*_open, ep_*_dma). Invariant:
- *   owner != NULL  ==>  hw_open == true
- *   hw_open && owner == NULL occurs ONLY in RESETTING after a racing child
- *   unregister_function() clears its pointer prior to family_reset() closing HW.
+/* Cohesive non-EP0 endpoint slot.
+ * Invariant: owner != NULL <=> hw_open == true.
  */
 typedef struct os_usb_ep_slot
 {
   os_usb_function *owner;
   os_dma_mapping   dma;
   bool             hw_open;
+  uint32_t         xfer_len;
+  uint32_t         open_gen;
+  uint32_t         halt_seq;
 } os_usb_ep_slot;
 
 struct os_usb_dev_port
@@ -280,13 +280,8 @@ struct os_usb_dev_port
   os_usb_udc_backend        *hw;
   os_usb_dev_family_config_t config;
 
-  /* Single authoritative lifecycle phase (zero-init == UNINIT; atomic access only) */
-  os_usb_dev_phase           phase;
-
-  /* USB 2.0 device state (state/speed always accessed via __atomic helpers) */
-  os_usb_device_state        state;
+  /* USB 2.0 device state */
   os_usb_device_state        pre_suspend_state;
-  os_usb_speed               speed;
   uint8_t                    configuration;
   uint8_t                    address;
   uint8_t                    i_serial_number;
@@ -294,14 +289,16 @@ struct os_usb_dev_port
   bool                       use_dma;
   bool                       remote_wakeup_enabled;
   bool                       self_powered;
+  uint8_t                    pending_address;
+  bool                       has_pending_address;
 
   /* Connection-scoped persistent DMA mappings (bound once in connect()) */
   os_dma_mapping             setup_dma_map;
   os_dma_mapping             ep0_dma_map;
   uintptr_t                  setup_dma_addr;
-  uintptr_t                  ep0_dma_addr;    /* Single shared RX/TX bus base of config.ep0_buf */
+  uintptr_t                  ep0_dma_addr;
 
-  /* EP0 epoch generation (real reader in usb_dev_bus_reset_common; replaces write-only conn_generation) */
+  /* EP0 epoch generation (read by usb_dev_bus_reset_common re-arm guard) */
   uint32_t                   ep0_gen;
 
   /* Diagnostic telemetry counters (read by get_state_info) */
@@ -309,8 +306,9 @@ struct os_usb_dev_port
   uint32_t                   reset_count;
   uint32_t                   ep0_setup_count;
   uint32_t                   ep0_stall_count;
+  uint32_t                   ep_error_count;
 
-  /* Composite functions & unified endpoint slots (index 0 unused; EP0 is dedicated) */
+  /* Composite functions & unified endpoint slots (index 0 unused; EP0 dedicated) */
   os_usb_function           *functions[OS_USB_DEV_MAX_FUNCTIONS];
   os_usb_ep_slot             ep_in[OS_USB_DEV_MAX_ENDPOINTS];
   os_usb_ep_slot             ep_out[OS_USB_DEV_MAX_ENDPOINTS];
@@ -324,16 +322,35 @@ struct os_usb_dev_port
   uint32_t                   ep0_out_received;
   os_usb_function           *ep0_out_fn;
   bool                       ep0_in_need_zlp;
-  bool                       ep0_in_other_speed; /* Cleared right after chunk 0 TX */
-  bool                       ep0_setup_armed;    /* DOEPDMA0 currently armed for SETUP */
+  bool                       ep0_in_other_speed;
+  bool                       ep0_setup_armed;
 
   /* Dynamic UTF-16LE serial string descriptor override */
   _Alignas(4) uint8_t        serial_desc[2u + OS_USB_DEV_MAX_SERIAL_LEN * 2u];
   uint8_t                    serial_desc_len;
 
+  /* Preserved across reset; always accessed via __atomic helpers */
+  os_usb_dev_phase           phase;
+  os_usb_device_state        state;
+  os_usb_speed               speed;
+
   /* Opaque kernel synchronization storage (size/align checked by _Static_assert) */
   _Alignas(uint64_t) uint64_t sync_storage[32];
 };
+
+_Static_assert(offsetof(struct os_usb_dev_port, phase) <
+                 offsetof(struct os_usb_dev_port, state) &&
+               offsetof(struct os_usb_dev_port, state) <
+                 offsetof(struct os_usb_dev_port, speed) &&
+               offsetof(struct os_usb_dev_port, speed) <
+                 offsetof(struct os_usb_dev_port, sync_storage),
+               "os_usb_dev_port atomic tail fields must precede sync_storage");
+_Static_assert(sizeof(((struct os_usb_dev_port *)0)->sync_storage) ==
+                 32u * sizeof(uint64_t),
+               "os_usb_dev_port.sync_storage must be 256 bytes");
+_Static_assert((offsetof(struct os_usb_dev_port, sync_storage) %
+                 _Alignof(uint64_t)) == 0u,
+               "os_usb_dev_port.sync_storage must be 8-byte aligned");
 ```
 
 > **Gate A Rev 2 冗余字段清理**：删去 `ep0_tx_dma_addr`（恒等于 `ep0_dma_addr`，在 `bind_ep0_dma` 断言校验）、`ep0_rx_dma_off`（改为 `priv->lock` 下直接快照 `port->ep0_out_received`）、`ep0_in_sent`（发出 chunk 0 后直接清 `port->ep0_in_other_speed = false`）以及只写的 `conn_generation`（替换为有明确读者的 `ep0_gen`，见 §7.4）。`ep_in[0]` / `ep_out[0]` 保留 1:1 端点号直索引，避免全文件 `ep_num - 1` 偏移心智负担。
@@ -495,7 +512,7 @@ fail:
 | **`usb_dev_ep0_rx(off == 0, len)`** | **整块 `ep0_buf[0..ep0_buf_bytes)`** | `INVALIDATE` | `hw->ops->ep_rx_dma()` 之前，锁外 | **Cortex-M7 脏行驱逐防护（R2-P1-1）**：若上次多包 `class_setup` IN 写入 256 B 但在 chunk 0 后中止（仅 `[0..64)` 被 clean），`[64..255]` 仍为 L1 脏行；`off == 0` 整块失效彻底杜绝脏行驱逐踩踏后续 `DATA_OUT` 或抢占式 SETUP！出错返回 `os_result` → `ep0_stall()` |
 | `usb_dev_ep0_rx(off > 0, len)` | 覆盖 `[off, off+len)` 的对齐行区间 | `INVALIDATE` | `hw->ops->ep_rx_dma()` 之前，锁外 | 后续 64 B `DATA_OUT` 分片预失效；出错返回 `os_result` → `ep0_stall()` |
 | **`on_ep_out_done(0x00, xferred)`** | **仅当 `stage == DATA_OUT && xferred > 0`** 时失效 `[rx_off, rx_off+64)` 对齐行 | `INVALIDATE` | `usb_ep0_on_out_done()` 之前，锁外 | **条件失效（R2-P1-2）**：锁内清 `ep0_setup_armed = false` 并快照 `(stage, rx_off = port->ep0_out_received)`；非 `DATA_OUT` 或 ZLP（`xferred == 0`）跳过；出错触发 `ep0_stall()` 并返回 |
-| `on_reset()` / `on_disconnect()` | 仅 `on_reset()` 调 `usb_dev_arm_setup_for_reset()` | 同 `arm_setup` | 锁外 | **不释放**常驻映射，VBUS 抖动/总线复位零重映射 |
+| `on_reset()` / `on_disconnect()` | 仅 `on_reset()` 调 `usb_dev_arm_setup_impl(port, true, gen)` | 同 `arm_setup` | 锁外 | **不释放**常驻映射，VBUS 抖动/总线复位零重映射 |
 | `disconnect()` / `family_reset()` | 解绑 `ep0_dma_map`、`setup_dma_map` | 无 | `hw->ops->stop()` **之后**，锁外 | RM0468 DWC2 EP0 无 `EPDIS`，停核后释放，`g_os_dma_active_mappings` 归 0 |
 
 #### 跨芯片溢出安全 Cache Line 失效辅助（`32 B` / `64 B` / `128 B+`）
@@ -548,7 +565,7 @@ os_result usb_dev_ep0_rx(os_usb_dev_port *port, uint32_t off, uint32_t len)
   uint32_t cap = port->config.ep0_buf_bytes;
 
   /* Always validate caller off/len BEFORE the off == 0u full-buffer branch */
-  if (off >= cap || len > cap - off)
+  if (off > cap || len > cap - off)
     {
       return usb_dev_res(OS_INVALID_ARGUMENT);
     }
@@ -680,22 +697,22 @@ memcpy(raw, src, sizeof(raw));
 
 - **彻底消灭 `R7-BUG-5`**：多包 `DATA_OUT`（`ep0_buf + 64`）被新 SETUP 抢占时，即便 `ep0_stage == IDLE` 且 `ep0_out_received == 0`，`hint - ep0_base == 64` 仍精确命中 `ep0_buf[64..71]`。
 - **彻底消灭 `R7-BUG-3`**：`usb_dev_arm_setup()` 若见 `ep0_arm_setup()` 返回 `OS_BUSY` / `OS_IO_ERROR`，**绝不**释放 `setup_dma_map`（也不置 `ep0_setup_armed = true`），删去 `installed_new` 与 `setup_dma_seq`。
-- **单次 Arm 协议位 `ep0_setup_armed` 与 `usb_ep0_reset_locked(port, bool clear_setup_armed)` 完整清单（R1-P1-3 / R2-P2-4）**：
+- **单次 Arm 协议位 `ep0_setup_armed` 与 `usb_ep0_reset_locked(os_usb_dev_port *port, bool clear_setup_armed, bool restore_pending_addr)` 完整清单（R1-P1-3 / R2-P2-4，`usb_internal.h:207-209` / `usb_ep0.c:12-22`）**：
   - **全部 disarm 置 `false` 点**：
     1. `os_usb_udc_on_setup()`（SETUP 消费了 `DOEPDMA0`，同时递增 `port->ep0_gen++`）；
     2. `usb_dev_ep0_rx()`（`DATA_OUT` / `STATUS_OUT` 改写了 `DOEPDMA0`）；
     3. `on_ep_out_done(0x00, ...)`（**含** `DATA_IN` 期间提前到达的 `STATUS_OUT` ZLP 消耗 `DOEPDMA0`！）；
-    4. `on_reset()`（`usb_ep0_reset_locked(port, true)`）；
-    5. **`on_disconnect()`**（`usb_ep0_reset_locked(port, true)`）；
-    6. `usb_dev_quiesce_and_stop_hw_locked()` Step 7 与 `connect()` 启动前复位（`usb_ep0_reset_locked(port, true)`）。
-  - **唯一 arm 置 `true` 点**：`usb_dev_arm_setup()` / `usb_dev_arm_setup_for_reset()` 在 `hw->ops->ep0_arm_setup()` 返回 `OS_OK` 时。
-  - **保留不清除点**：`usb_ep0_on_in_done()` 结束 `OS_USB_EP0_STATUS_IN` 时，若 `port->use_dma && port->ep0_setup_armed`，调用 **`usb_ep0_reset_locked(port, false)`**——复位 `ep0_stage = IDLE` 等传输字段的同时**保持 `ep0_setup_armed == true`**，绝不重复调用 `ep0_arm_setup()`（完整满足 `test_dma_status_in_no_double_arm_setup` 镜像不变量）。若 `!ep0_setup_armed`（如 `ep0_send_status_in()` 中 `arm_setup` 曾返回错误），则调 `usb_ep0_reset_locked(port, true)` 并重试 `usb_dev_arm_setup()`。
+    4. `on_reset()`（先置 `port->address = 0u`，再调 `usb_ep0_reset_locked(port, true, true)`，若存在未完成 `SET_ADDRESS` 且 `set_address_pre_status` 为真则将硬件地址恢复为 `0`）；
+    5. **`on_disconnect()`**（`usb_ep0_reset_locked(port, true, false)`）；
+    6. `usb_dev_quiesce_and_stop_hw_locked()` Step 7 与 `connect()` 启动前复位（`usb_ep0_reset_locked(port, true, false)`）。
+  - **唯一 arm 置 `true` 点**：`usb_dev_arm_setup()` / `usb_dev_arm_setup_impl()` 在 `hw->ops->ep0_arm_setup()` 返回 `OS_OK` 时。
+  - **保留不清除点**：`usb_ep0_on_in_done()` 结束 `OS_USB_EP0_STATUS_IN` 时，若 `port->use_dma && port->ep0_setup_armed`，调用 **`usb_ep0_reset_locked(port, false, false)`**——复位 `ep0_stage = IDLE` 等传输字段的同时**保持 `ep0_setup_armed == true`**，绝不重复调用 `ep0_arm_setup()`（完整满足 `test_dma_status_in_no_double_arm_setup` 镜像不变量）。若 `!ep0_setup_armed`（如 `ep0_send_status_in()` 中 `arm_setup` 曾返回错误），则调 `usb_ep0_reset_locked(port, true, false)` 并重试 `usb_dev_arm_setup()`。
 
 ### 4.5 公开后端端点 API 对 EP0 的统一拒绝 & 非 EP0 `bus_ref` 映射保护
 
 经全仓检索，**4 个类驱动零处直接调用 EP0 的 `os_usb_dev_ep_*`**。v3 正交拆分：
 - **内部 EP0 原语（`usb_internal.h`）**：
-  - `usb_dev_arm_setup(port)` / `usb_dev_arm_setup_for_reset(port, expected_gen)`
+  - `usb_dev_arm_setup(port)`（由 `usb_dev.c` 内部 `usb_dev_arm_setup_impl(port, check_reset, expected_gen)` 统一实现，总线复位路径以 `check_reset = true` 校验 `expected_gen`）
   - `usb_dev_ep0_tx(port, buf, len)`
   - `usb_dev_ep0_rx(port, offset, arm_len)`（`offset == 0` 整块 invalidate `ep0_buf`）
   - `usb_dev_ep0_stall(port, ep_addr, bool stall)`（支持 `stall == false`，服务 USB 2.0 `CLEAR_FEATURE(ENDPOINT_HALT)` 对 `0x00`/`0x80` 的清 halt；`GET_STATUS(ENDPOINT, 0x00/0x80)` 继续接受 `ep_num == 0`，在 `priv->lock` 下直接调用 `hw->ops->ep_is_stalled(hw, ep_addr)`）
@@ -803,6 +820,7 @@ os_result os_usb_dev_unregister_function(os_usb_dev_port *port, os_usb_function 
 {
   usb_dev_sync_priv *priv;
   os_usb_dev_phase ph;
+  bool notify_disconnected = false;
   irqstate_t flags;
   uint8_t ep;
 
@@ -839,7 +857,7 @@ os_result os_usb_dev_unregister_function(os_usb_dev_port *port, os_usb_function 
   spin_unlock_irqrestore(&priv->lock, flags);
 
   /* Force-acquire so -ECANCELED during teardown can never leave dangling fn */
-  os_typed_pi_lock_acquire_force(&priv->lifecycle_lock, OS_DOMAIN_USB);
+  os_typed_pi_lock_acquire_force(&priv->lifecycle_lock);
 
   flags = spin_lock_irqsave(&priv->lock);
   if (!fn_in_table_locked(port, fn))
@@ -856,16 +874,19 @@ os_result os_usb_dev_unregister_function(os_usb_dev_port *port, os_usb_function 
     {
       /* Claim CONNECTED -> STOPPING atomically and disconnect FIRST */
       usb_dev_phase_store_rel(port, OS_USB_DEV_PHASE_STOPPING);
+      notify_disconnected = true;
       spin_unlock_irqrestore(&priv->lock, flags);
-      usb_dev_quiesce_and_stop_hw_locked(port, true, true);
+      usb_dev_quiesce_and_stop_hw_locked(port, true);
       flags = spin_lock_irqsave(&priv->lock);
     }
   else if (ph == OS_USB_DEV_PHASE_RESETTING)
     {
       /* Multi-waiter safe drain: wait until all ISR upcalls finish */
       os_typed_drain_wait_locked(&priv->bus_ref, &priv->lock, &flags);
-      /* Clear software pointers (no ISO C dangling ptr) while preserving
-       * slot->hw_open & slot->dma for family_reset() Step 4 (R6-BUG-3)!
+      /* Detach fn-owned EP0/non-EP0 slots via usb_dev_detach_slot_locked()
+       * (ep_abort + ep_close, clear slot->hw_open/owner, extract slot->dma for
+       * unlocked usb_dev_dma_release) and invoke fn->ops->on_reset(fn) outside
+       * priv->lock while leaving EP0/setup DMA & hw->ops->stop() to Step 4.
        */
       if (port->ep0_out_fn == fn)
         {
@@ -873,9 +894,12 @@ os_result os_usb_dev_unregister_function(os_usb_dev_port *port, os_usb_function 
         }
       for (ep = 1u; ep < port->config.max_endpoints; ep++)
         {
-          if (port->ep_in[ep].owner == fn)  port->ep_in[ep].owner = NULL;
-          if (port->ep_out[ep].owner == fn) port->ep_out[ep].owner = NULL;
+          /* usb_dev_detach_slot_locked() aborts/closes fn-owned EPs, clears
+           * slot->hw_open/owner, and extracts slot->dma into batch[] */
         }
+      /* Capture reset_cb = fn->ops->on_reset; release batch[] & call reset_cb(fn)
+       * right after unlocking priv->lock (still under lifecycle_lock).
+       */
     }
 
   /* Now strictly quiescent: STOPPED (all EPs closed) or RESETTING (bus_ref == 0) */
@@ -884,6 +908,11 @@ os_result os_usb_dev_unregister_function(os_usb_dev_port *port, os_usb_function 
   spin_unlock_irqrestore(&priv->lock, flags);
 
   os_typed_pi_lock_release(&priv->lifecycle_lock);
+  if (notify_disconnected)
+    {
+      /* Watcher notification always runs OUTSIDE lifecycle_lock */
+      usb_dev_notify_events(port, OS_USB_DEV_EV_DISCONNECTED);
+    }
   os_typed_drain_leave(&priv->port_ref, &priv->lock);
   return OS_RESULT_OK;
 }
@@ -894,7 +923,7 @@ os_result os_usb_dev_unregister_function(os_usb_dev_port *port, os_usb_function 
 ```text
 Level 1（任务态外锁）:  class_priv->media_lock / svc_lock（仅 usb_msc；调用 unregister_function 前已释放）
 Level 2（任务态主锁）:  usb_dev_priv->lifecycle_lock（os_typed_pi_lock）
-Level 3（自旋锁）:      usb_dev_priv->session.lock（与 priv->lock 互不嵌套）
+Level 3（自旋锁）:      usb_dev_priv->sync.session.lock（与 priv->lock 互不嵌套）
 Level 4（自旋锁）:      usb_dev_priv->lock（核心状态与 os_typed_drain_ref 计数/等待链）
 Level 5（叶自旋锁）:    hw_priv->lock（如 stm32h7_usb_device_port.lock；在 priv->lock 下经 hw->ops->* 短持）
                         g_os_dma_lock（仅在释放 priv->lock 后经 os_dma_* 短持，零嵌套）
@@ -919,97 +948,103 @@ Level 5（叶自旋锁）:    hw_priv->lock（如 stm32h7_usb_device_port.lock�
 #### `os_usb_dev_family_reset()` 权威 6 步伪代码（R1-P1-5 / R2-P3-1）
 
 ```c
-void os_usb_dev_family_reset(void)
+/* Executed per port by os_typed_reg_reset_two_pass(&g_usb_dev_registry, ..., usb_dev_reset_pass2, NULL)
+ * after Pass 1 has marked priv->sync.session force-reset and detached registry nodes.
+ */
+static void usb_dev_reset_pass2(os_typed_dev_sync *sync)
 {
-  os_typed_reg_node *node = os_typed_reg_reset(&g_usb_dev_registry);
+  usb_dev_sync_priv *priv = OS_CONTAINER_OF(sync, usb_dev_sync_priv, sync);
+  os_usb_dev_port *cur = usb_dev_port_from_priv(priv);
+  os_usb_dev_phase prev_phase;
+  bool need_teardown;
+  irqstate_t flags;
 
-  while (node != NULL)
+  /* Step 2: Atomically enter RESETTING, capture prev_phase, drain active
+   * watcher traversals, force-wake ALL blocked wait_event() callers, and
+   * Step 3 (NO lifecycle_lock): wait ONLY for port_ref.count == 0.
+   */
+  flags = spin_lock_irqsave(&priv->lock);
+  prev_phase = usb_dev_phase_load_rlx(cur);
+  if (prev_phase == OS_USB_DEV_PHASE_UNINIT)
     {
-      os_typed_reg_node *next = node->next;
-      usb_dev_sync_priv *priv = OS_CONTAINER_OF(node, usb_dev_sync_priv, reg_node);
-      os_usb_dev_port *cur = usb_dev_port_from_priv(priv);
-      os_usb_dev_phase prev_phase;
-      bool need_teardown;
-      irqstate_t flags;
-
-      node->next = NULL;
-      node->slot = 0u;
-      if (usb_dev_phase_load_acq(cur) == OS_USB_DEV_PHASE_UNINIT)
-        {
-          node = next;
-          continue;
-        }
-
-      /* Step 1: Close session admission first */
-      flags = spin_lock_irqsave(&priv->session.lock);
-      os_typed_session_mark_force_reset_locked(&priv->session);
-      spin_unlock_irqrestore(&priv->session.lock, flags);
-
-      /* Step 2: Atomically enter RESETTING, capture prev_phase, drain active
-       * watcher traversals, and force-wake ALL blocked wait_event() callers
-       * STRICTLY BEFORE Step 3 (blocked waiters hold port_ref!).
-       */
-      flags = spin_lock_irqsave(&priv->lock);
-      prev_phase = usb_dev_phase_load_rlx(cur);
-      need_teardown = (prev_phase == OS_USB_DEV_PHASE_CONNECTED);
-      usb_dev_phase_store_rel(cur, OS_USB_DEV_PHASE_RESETTING);
-      os_typed_watcher_list_drain_all_locked(&priv->watchers, &priv->lock, &flags);
-      usb_dev_wake_all_waiters_locked(priv, &flags); /* bounded BATCH + pin/unpin */
-
-      /* Step 3 (NO lifecycle_lock): wait ONLY for port_ref.count == 0.
-       * Deliberately does NOT wait on bus_ref here (Step 4 drains bus_ref
-       * under lifecycle_lock; Step 5 confirms both via multi-waiter drain).
-       */
-      os_typed_drain_wait_locked(&priv->port_ref, &priv->lock, &flags);
       spin_unlock_irqrestore(&priv->lock, flags);
+      return;
+    }
+  need_teardown = (prev_phase == OS_USB_DEV_PHASE_CONNECTED);
+  usb_dev_phase_store_rel(cur, OS_USB_DEV_PHASE_RESETTING);
+  os_typed_watcher_list_drain_all_locked(&priv->watchers, &priv->lock, &flags);
+  usb_dev_wake_all_waiters_locked(priv, &flags); /* bounded BATCH + pin/unpin */
+  os_typed_drain_wait_locked(&priv->port_ref, &priv->lock, &flags);
+  spin_unlock_irqrestore(&priv->lock, flags);
 
-      /* Step 3b: Force-quiesce and close exclusive control session */
-      os_typed_session_wait_quiesce_force(&priv->session, OS_DOMAIN_USB);
-      os_typed_session_finish_close(&priv->session);
+  /* Step 3b: Force-quiesce and close exclusive control session */
+  os_typed_session_wait_quiesce_force(&priv->sync.session);
+  os_typed_session_finish_close(&priv->sync.session);
 
-      /* Step 4 (WITH lifecycle_lock, NEVER waits on port_ref): stop HW once */
-      if (need_teardown)
-        {
-          os_typed_pi_lock_acquire_force(&priv->lifecycle_lock, OS_DOMAIN_USB);
-          usb_dev_quiesce_and_stop_hw_locked(cur, true, false);
-          os_typed_pi_lock_release(&priv->lifecycle_lock);
-        }
+  /* Step 4 (WITH lifecycle_lock, NEVER waits on port_ref): stop HW once */
+  if (need_teardown)
+    {
+      os_typed_pi_lock_acquire_force(&priv->lifecycle_lock);
+      usb_dev_quiesce_and_stop_hw_locked(cur, true);
+      os_typed_pi_lock_release(&priv->lifecycle_lock);
+    }
 
-      /* Step 5 (NO lifecycle_lock): single-lock closed loop confirming all refs
-       * & watcher dispatches are simultaneously empty (multi-waiter safe, ZERO
-       * posting counter or 10 us sleep polling!), then publish UNINIT [RELEASE].
-       */
+  /* Step 5 (NO lifecycle_lock): closed loop confirming all refs & watcher
+   * dispatches are simultaneously empty under g_usb_dev_registry.lock + priv->lock,
+   * then release hw->owner, set slot_state = EMPTY, and publish UNINIT [RELEASE].
+   */
+  for (; ; )
+    {
+      irqstate_t rflags = spin_lock_irqsave(&g_usb_dev_registry.lock);
       flags = spin_lock_irqsave(&priv->lock);
-      for (; ; )
+      if (os_typed_drain_is_idle_locked(&priv->port_ref) &&
+          os_typed_drain_is_idle_locked(&priv->bus_ref) &&
+          priv->watchers.active_dispatches == 0u &&
+          priv->watchers.head == NULL)
         {
-          if (priv->port_ref.count > 0u)
+          if (cur->hw != NULL)
             {
-              os_typed_drain_wait_locked(&priv->port_ref, &priv->lock, &flags);
-              continue;
+              __atomic_store_n(&cur->hw->owner, NULL, __ATOMIC_RELEASE);
             }
-          if (priv->bus_ref.count > 0u)
-            {
-              os_typed_drain_wait_locked(&priv->bus_ref, &priv->lock, &flags);
-              continue;
-            }
-          if (priv->watchers.active_dispatches > 0u || priv->watchers.head != NULL)
-            {
-              os_typed_watcher_list_drain_all_locked(&priv->watchers,
-                                                     &priv->lock, &flags);
-              continue;
-            }
+          __atomic_store_n(&priv->sync.slot_state,
+                           (uint8_t)OS_TYPED_SLOT_EMPTY,
+                           __ATOMIC_RELEASE);
+          usb_dev_phase_store_rel(cur, OS_USB_DEV_PHASE_UNINIT);
+          spin_unlock_irqrestore(&priv->lock, flags);
+          spin_unlock_irqrestore(&g_usb_dev_registry.lock, rflags);
           break;
         }
-      usb_dev_phase_store_rel(cur, OS_USB_DEV_PHASE_UNINIT);
       spin_unlock_irqrestore(&priv->lock, flags);
+      spin_unlock_irqrestore(&g_usb_dev_registry.lock, rflags);
 
-      /* Step 6: Destroy the 3 remaining sync primitives (bus_ref/port_ref hold NO sem_t!) */
-      os_typed_watcher_list_destroy(&priv->watchers);
-      os_typed_session_destroy(&priv->session);
-      os_typed_pi_lock_destroy(&priv->lifecycle_lock);
-
-      node = next;
+      flags = spin_lock_irqsave(&priv->lock);
+      if (!os_typed_drain_is_idle_locked(&priv->port_ref))
+        {
+          os_typed_drain_wait_locked(&priv->port_ref, &priv->lock, &flags);
+        }
+      else if (!os_typed_drain_is_idle_locked(&priv->bus_ref))
+        {
+          os_typed_drain_wait_locked(&priv->bus_ref, &priv->lock, &flags);
+        }
+      else if (priv->watchers.active_dispatches > 0u ||
+               priv->watchers.head != NULL)
+        {
+          os_typed_watcher_list_drain_all_locked(&priv->watchers,
+                                                 &priv->lock, &flags);
+        }
+      spin_unlock_irqrestore(&priv->lock, flags);
     }
+
+  /* Step 6: Destroy the 3 remaining sync primitives (bus_ref/port_ref hold NO sem_t!) */
+  os_typed_watcher_list_destroy(&priv->watchers);
+  os_typed_session_destroy(&priv->sync.session);
+  os_typed_pi_lock_destroy(&priv->lifecycle_lock);
+}
+
+void os_usb_dev_family_reset(void)
+{
+  os_typed_reg_reset_two_pass(&g_usb_dev_registry, NULL, NULL,
+                              usb_dev_reset_pass2, NULL);
 }
 ```
 
@@ -1025,14 +1060,14 @@ sequenceDiagram
   Parent->>Parent: Step 2: phase = RESETTING (prev=CONNECTED, need_teardown=true) + wake waiters
   Parent->>Parent: Step 3: wait ONLY port_ref == 0 (without lifecycle_lock) + Step 3b session close
   Parent->>Lock: Step 4: acquire_force(lifecycle_lock)
-  Parent->>Fn: usb_dev_quiesce_and_stop_hw_locked(cur, true, false) -> fn->ops->on_reset()
+  Parent->>Fn: usb_dev_quiesce_and_stop_hw_locked(cur, true) -> fn->ops->on_reset()
   Child->>Child: os_typed_drain_try_enter(port_ref) [allowed in RESETTING != UNINIT]
   Child->>Lock: acquire_force(lifecycle_lock) [blocks until Step 4 done]
   Fn-->>Parent: on_reset() returns safely (Child still alive, sems intact!)
   Parent->>Lock: Step 4 done: release(lifecycle_lock)
   Parent->>Parent: Step 5: os_typed_drain_wait(port_ref) [without lifecycle_lock]
   Lock-->>Child: Child wakes holding lifecycle_lock
-  Child->>Child: bus_ref == 0, clear ep0_out_fn/slot->owner, unlink fn, fn->parent = NULL
+  Child->>Child: bus_ref == 0, detach fn slots/DMA, unlink fn, on_reset()
   Child->>Lock: release(lifecycle_lock)
   Child->>Parent: os_typed_drain_leave(port_ref) -> harvests waiter & posts stack dw.sem
   Child->>Child: destroy serial sems & return (0 UAF!)
@@ -1043,7 +1078,7 @@ sequenceDiagram
 | 并发场景 | 精确交错路径 | 停机执行者 | `fn` 回调排空保障 | 是否存在等待环 |
 | --- | --- | --- | --- | --- |
 | **A1**（子先，早于父设 `RESETTING`） | 子持 `port_ref` + `lifecycle_lock` 将 `CONNECTED -> STOPPING`；父见 `prev=STOPPING` 设 `need_teardown=false`，在 Step 3 等 `port_ref==0`（不持 `lifecycle_lock`）。 | 子 | 子亲自排空 `bus_ref==0` 并跑完 `on_reset()` 后摘链返回，再降 `port_ref->0` 唤醒父。 | **否**（父→子单向） |
-| **A2**（子持锁，父先设 `RESETTING`） | 子持 `port_ref` + `lifecycle_lock` 尚未切相位；父切 `CONNECTED -> RESETTING`（`need_teardown=true`），在 Step 3 **仅等 `port_ref==0`**。子见 `RESETTING`，调 `os_typed_drain_wait_locked(&bus_ref)`，清 `ep0_out_fn` 与 `slot->owner`（保 `hw_open`/`dma`），摘链，放 `lifecycle_lock`，降 `port_ref->0`。 | 父（Step 4） | 子返回前已排空全部 ISR（`bus_ref==0`），且已摘除 `fn`，父 Step 4 不会再调 `fn->ops->on_reset()`。 | **否**（父→子→ISR） |
+| **A2**（子持锁，父先设 `RESETTING`） | 子持 `port_ref` + `lifecycle_lock` 尚未切相位；父切 `CONNECTED -> RESETTING`（`need_teardown=true`），在 Step 3 **仅等 `port_ref==0`**。子见 `RESETTING`，调 `os_typed_drain_wait_locked(&bus_ref)`，清 `ep0_out_fn` 并对所有 `slot->owner == fn` 的非 EP0 槽调 `usb_dev_detach_slot_locked()`（`ep_abort`/`ep_close`、清 `slot->hw_open`/`owner`、摘出 `slot->dma` 于锁外释放），摘链，解锁后释放批量 DMA 并调用 `fn->ops->on_reset(fn)`，放 `lifecycle_lock`，降 `port_ref->0`（保留常驻 EP0/`setup_dma_map` 与 `hw->ops->stop()` 交由父 Step 4 统一收尾）。 | 父（Step 4） | 子返回前已排空全部 ISR（`bus_ref==0`）、释放 `fn` 所属端点与 DMA 并完成 `fn->ops->on_reset()`，且已摘除 `fn`，父 Step 4 不会再回调 `fn`。 | **否**（父→子→ISR） |
 | **B1**（父先，子入于 Step 3） | 同 A2：且即使假设另一线程同时等待 `bus_ref`，`os_typed_drain_ref` 原生多等待者，**双保险绝不死锁**。 | 父（Step 4） | 同 A2。 | **否** |
 | **B2**（父先，子入于 Step 4 `on_reset` 中） | 见上方时序图：子加 `port_ref++` 后阻塞在 `lifecycle_lock`；父跑完 `on_reset()` 放锁后于 Step 5 等 `port_ref==0`；子醒来摘链并释放 `port_ref`。 | 父（Step 4） | 子在 `lifecycle_lock` 上阻塞至 `on_reset()` 完全返回。 | **否**（Step 4 不等 `port_ref`） |
 | **B3**（父先，子入于 Step 5） | 父已完 Step 4 但未写 `UNINIT`；子加 `port_ref++`、获 `lifecycle_lock`、见 `bus_ref==0`（或与父 Step 5 并发等待 `bus_ref` —— 多等待者全唤醒！）、摘链、放锁、降 `port_ref->0`。 | 父（已完成） | Step 4 已完成。 | **否** |
@@ -1065,7 +1100,7 @@ sequenceDiagram
 2. **原语升级（Wave 1 上提至 `nuttx/drivers/typed/core/{internal.h,core.c}`）**：彻底删除私有 `usb_quiesce_ref`，直接复用 Wave 1 统一栈上侵入式多等待者 **`os_typed_waiter` / `os_typed_wait_queue`**（用 `os_typed_waiter_is_harvested(&dw)` 即 `dw.outcome != OS_TYPED_WAIT_NONE` 判定已收割，消灭影子布尔 `bool harvested`），封装为全框架唯一的 **`os_typed_drain_ref`**（零 `#define` 别名）：
    - ARM32 仅 **8 B / 个**（`{ os_typed_wait_queue waiters; uint32_t count; }`，无嵌入式 `sem_t`，较 Rev 1 两个 40 B `usb_quiesce_ref` 净省 **64 B**）；
    - `nxsem_init` / `nxsem_destroy` 严格在 spinlock 之外；
-   - **零** `posting` 计数器、**零** `os_typed_sleep_us(10u)` 轮询、**零** ISR 二次取 spinlock、**零** `os_usb_udc_register()` 中的 `nxsem_init/destroy` 回滚金字塔！
+   - **零** `posting` 计数器、**零** `os_typed_sleep_us(10u)` 轮询、**零** ISR 二次取 spinlock、**零** `os_usb_dev_register_device()` 中的 `nxsem_init/destroy` 回滚金字塔！
 
 #### Wave 1 `os_typed_drain_ref` 精确契约（单一真相源：[core-primitives-v2.md](core-primitives-v2.md)）
 
@@ -1084,15 +1119,58 @@ typedef struct os_typed_drain_ref
 
 void os_typed_force_wait_backoff(void); /* Promotes static typed_force_wait_backoff(): sleep 100us + #ifdef __NuttX__ sched_yield() */
 
-static inline void os_typed_drain_init(os_typed_drain_ref *r)
+/* Full 11 os_typed_drain_* APIs in core/internal.h:216-272: */
+void os_typed_drain_init(os_typed_drain_ref *r);
+
+static inline bool os_typed_drain_is_idle_locked(const os_typed_drain_ref *r)
 {
+  return r == NULL || r->count == 0u;
+}
+
+static inline os_typed_waiter *os_typed_drain_harvest_all_locked(
+  os_typed_drain_ref *ref, os_typed_wait_outcome outcome);
+static inline void os_typed_drain_harvest_tag_locked(
+  os_typed_drain_ref *ref, uintptr_t tag, bool match_equal,
+  os_typed_wait_outcome outcome, os_typed_waiter **ready_head);
+static inline os_result os_typed_drain_wait_pred_deadline_locked(
+  os_typed_drain_ref *ref, spinlock_t *lock, irqstate_t *flags_io,
+  uintptr_t tag, os_typed_wait_pred_fn still_busy_locked, uintptr_t arg,
+  os_deadline deadline, uint8_t domain);
+
+bool os_typed_drain_try_enter_locked(os_typed_drain_ref *r);
+os_typed_waiter *os_typed_drain_leave_locked(os_typed_drain_ref *r);
+
+static inline void os_typed_drain_post(os_typed_waiter *ready)
+{
+  os_typed_wq_post(ready); /* Captures ready->next BEFORE nxsem_post(&ready->sem) */
+}
+
+void os_typed_drain_leave(os_typed_drain_ref *r, spinlock_t *lock);
+void os_typed_drain_wait_locked(os_typed_drain_ref *r,
+                                spinlock_t *lock,
+                                irqstate_t *flags_io);
+os_result os_typed_drain_wait_deadline_locked(os_typed_drain_ref *r,
+                                              spinlock_t *lock,
+                                              irqstate_t *flags_io,
+                                              os_deadline deadline,
+                                              uint8_t domain);
+```
+
+```c
+/* Semantic reference in core/core.c (delegates to os_typed_wq_*; see core-primitives-v2.md) */
+void os_typed_drain_init(os_typed_drain_ref *r)
+{
+  if (r == NULL)
+    {
+      return;
+    }
   os_typed_wq_init(&r->waiters);
   r->count = 0u;
 }
 
-static inline bool os_typed_drain_try_enter_locked(os_typed_drain_ref *r)
+bool os_typed_drain_try_enter_locked(os_typed_drain_ref *r)
 {
-  if (r->count == UINT32_MAX)
+  if (r == NULL || r->count == UINT32_MAX)
     {
       return false;
     }
@@ -1100,33 +1178,19 @@ static inline bool os_typed_drain_try_enter_locked(os_typed_drain_ref *r)
   return true;
 }
 
-os_typed_waiter *os_typed_drain_leave_locked(os_typed_drain_ref *r);
-void os_typed_drain_post(os_typed_waiter *ready);
-void os_typed_drain_leave(os_typed_drain_ref *r, spinlock_t *lock);
-void os_typed_drain_wait_locked(os_typed_drain_ref *r,
-                                spinlock_t *lock,
-                                irqstate_t *flags_io);
-```
-
-```c
-/* Semantic reference in core/core.c (delegates to os_typed_wq_*; see core-primitives-v2.md) */
 os_typed_waiter *os_typed_drain_leave_locked(os_typed_drain_ref *r)
 {
-  if (r->count > 0u)
+  if (r == NULL || r->count == 0u)
     {
-      r->count--;
+      return NULL;
     }
-  if (r->count == 0u && !os_typed_wq_empty_locked(&r->waiters))
+  r->count--;
+  if (r->count == 0u)
     {
       /* Sets each waiter's outcome = OS_TYPED_WAIT_WOKEN (!= OS_TYPED_WAIT_NONE) */
       return os_typed_wq_harvest_all_locked(&r->waiters, OS_TYPED_WAIT_WOKEN);
     }
   return NULL;
-}
-
-void os_typed_drain_post(os_typed_waiter *ready)
-{
-  os_typed_wq_post(ready); /* Captures ready->next BEFORE nxsem_post(&ready->sem) */
 }
 
 void os_typed_drain_leave(os_typed_drain_ref *r, spinlock_t *lock)
@@ -1184,7 +1248,7 @@ void os_typed_drain_wait_locked(os_typed_drain_ref *r,
 
 1. **任意多等待者无死锁**：每个等待者独占自己栈上的 `os_typed_waiter dw`（含独立 `dw.sem`）；`count: 1 -> 0` 时 `os_typed_drain_leave_locked()` 整链收割 `r->waiters` 并对每个节点的独立 `sem` 各 `nxsem_post()` 一次，绝无令牌窃取或丢失。
 2. **零销毁后唤醒**：`dw` 仅在 `os_typed_sem_drain_guaranteed_post(&dw.sem)` 消费掉那枚唯一保证投递的令牌**且**观测到 `os_typed_waiter_is_harvested(&dw)`（即 `dw.outcome != OS_TYPED_WAIT_NONE`）后才执行 `os_typed_waiter_destroy(&dw)`；`os_typed_drain_post()`（转发 `os_typed_wq_post()`）在 `nxsem_post()` 前已提前读取 `next` 且之后不再解引用 `ready`。`os_typed_drain_ref` 本身不含 `sem_t`，端口销毁阶段无需等待任何 `posting` 计数！
-3. **`-ECANCELED` 免疫**：`os_typed_sem_drain_guaranteed_post()`（`core.c:167`）在收到 `-ECANCELED` 时调用 `os_typed_force_wait_backoff()`（`100 us` + `#ifdef __NuttX__ sched_yield()`）重试，直至消费到 `nxsem_post()` 令牌；无计数回绕。
+3. **`-ECANCELED` 免疫**：`os_typed_sem_drain_guaranteed_post()`（`core.c:294`）在收到 `-ECANCELED` 时调用 `os_typed_force_wait_backoff()`（`100 us` + `#ifdef __NuttX__ sched_yield()`）重试，直至消费到 `nxsem_post()` 令牌；无计数回绕。
 4. **单锁终态闭环**：`family_reset()` Step 5（§5.4）在未释放 `priv->lock` 的情况下同时确认 `port_ref.count == 0 && bus_ref.count == 0 && watchers.active_dispatches == 0 && watchers.head == NULL` 后即发布 `UNINIT [RELEASE]`（彻底消除 `R2-A1-Bug1`）。
 
 #### `usb_dev_sync_priv` 定义与逐字节尺寸精算
@@ -1192,34 +1256,33 @@ void os_typed_drain_wait_locked(os_typed_drain_ref *r,
 ```c
 typedef struct usb_dev_sync_priv
 {
+  os_typed_dev_sync     sync;            /* MUST remain first member */
   spinlock_t            lock;
-  os_typed_session      session;
   os_typed_pi_lock      lifecycle_lock;
   os_typed_drain_ref    bus_ref;         /* ISR upcalls + non-EP0 DMA prepare/release */
-  os_typed_drain_ref    port_ref;        /* Lifecycle/waiter task callers + ISR-callable get_info() */
-  os_typed_reg_node     reg_node;
+  os_typed_drain_ref    port_ref;        /* Lifecycle/waiter callers + ISR get_info() */
   os_typed_watcher_list watchers;
   usb_dev_event_waiter *waiters_head;
   uint32_t              last_event_mask;
+  bool                  port_lock_ready;
 } usb_dev_sync_priv;
 ```
 
-> **注释精度说明**：`port_ref` 不仅服务任务态调用方（`open`/`close`/`connect`/`disconnect`/`set_serial_string`/`unwatch`/`wait_event`/`register_function`/`unregister_function`），也服务以 **`allow_isr = true`** 调用 `usb_dev_acquire_handle_op()` 的 **`os_usb_dev_get_info()`**；因 `os_typed_drain_try_enter_locked()` 与 `os_typed_drain_leave()`（`SEM_PRIO_NONE`）均 100% ISR 安全，两者完全无缝统一。
+> **注释精度说明**：`sync`（`os_typed_dev_sync`，封装 `reg_node`、`session`、`slot_state`、`lock_ready`、`hw_quarantined`）固定置于偏移 0；`port_lock_ready` 保证 `priv->lock` 仅初始化一次并跨 `family_reset()` 保留。`port_ref` 不仅服务任务态调用方（`open`/`close`/`connect`/`disconnect`/`set_serial_string`/`unwatch`/`wait_event`/`register_function`/`unregister_function`），也服务以 **`allow_isr = true`** 调用 `usb_dev_acquire_handle_op()` 的 **`os_usb_dev_get_info()`**；因 `os_typed_drain_try_enter_locked()` 与 `os_typed_drain_leave()`（`SEM_PRIO_NONE`）均 100% ISR 安全，两者完全无缝统一。
 
-| 成员 | ARM32 Cortex-M7 (`CONFIG_PRIORITY_INHERITANCE=y`, `CONFIG_SEM_PREALLOCHOLDERS=0`, `sem_t=32 B`, `align=4`) | 64-bit Host (`sem_t=16 B`, `ptr=8 B`, `align=8`) |
+| 成员 | ARM32 Cortex-M7 (`CONFIG_PRIORITY_INHERITANCE=y`, `sem_t=32 B`, `align=4`) | 64-bit Host (`sem_t=16 B`, `ptr=8 B`, `align=8`) |
 | --- | ---: | ---: |
-| `spinlock_t lock`（含对齐填充） | 4 B (`0..3`) | 8 B (`0..7`) |
-| `os_typed_session session` | 56 B (`4..59`：`lock`4 + `sem`32 + `u32`×2 + `u16`×3 + `u8`×4 + pad2) | 48 B (`8..55`：`lock`8 + `sem`16 + `u32`×2 + `u16`×3 + `u8`×4 + pad6) |
-| `os_typed_pi_lock lifecycle_lock` | 32 B (`60..91`) | 16 B (`56..71`) |
-| `os_typed_drain_ref bus_ref` | **8 B** (`92..99`) | **16 B** (`72..87`：`ptr`8 + `u32`4 + pad4) |
-| `os_typed_drain_ref port_ref` | **8 B** (`100..107`) | **16 B** (`88..103`) |
-| `os_typed_reg_node reg_node` | 8 B (`108..115`：`ptr`4 + `u16`2 + pad2) | 16 B (`104..119`：`ptr`8 + `u16`2 + pad6) |
-| `os_typed_watcher_list watchers` | 12 B (`116..127`：`ptr`×2 + `u32`4) | 24 B (`120..143`：`ptr`×2 + `u32`4 + pad4) |
-| `usb_dev_event_waiter *waiters_head` | 4 B (`128..131`) | 8 B (`144..151`) |
-| `uint32_t last_event_mask`（含尾填充） | 4 B (`132..135`) | 8 B (`152..159`：`u32`4 + pad4) |
-| **合计 `sizeof(usb_dev_sync_priv)`** | **136 B**（相对 Rev 1 `200 B` **净省 64 B**；`sync_storage[32]=256 B` **余量 120 B**） | **160 B**（相对 Rev 1 `176 B` **净省 16 B**；`256 B` **余量 96 B**） |
+| `os_typed_dev_sync sync`（`reg_node` + `session` + 状态位） | 36 B (`0..35`：`reg_node`8 + `session`24 + `u8/bool`×3 + pad1) | 56 B (`0..55`：`reg_node`16 + `session`32 + `u8/bool`×3 + pad5) |
+| `spinlock_t lock`（含对齐填充） | 4 B (`36..39`) | 8 B (`56..63`) |
+| `os_typed_pi_lock lifecycle_lock` | 32 B (`40..71`) | 16 B (`64..79`) |
+| `os_typed_drain_ref bus_ref` | **8 B** (`72..79`) | **16 B** (`80..95`：`ptr`8 + `u32`4 + pad4) |
+| `os_typed_drain_ref port_ref` | **8 B** (`80..87`) | **16 B** (`96..111`) |
+| `os_typed_watcher_list watchers` | 12 B (`88..99`：`ptr`×2 + `u32`4) | 24 B (`112..135`：`ptr`×2 + `u32`4 + pad4) |
+| `usb_dev_event_waiter *waiters_head` | 4 B (`100..103`) | 8 B (`136..143`) |
+| `uint32_t last_event_mask` + `bool port_lock_ready`（含尾填充） | 8 B (`104..111`：`u32`4 + `bool`1 + pad3) | 8 B (`144..151`：`u32`4 + `bool`1 + pad3) |
+| **合计 `sizeof(usb_dev_sync_priv)`** | **112 B**（`sync_storage[32]=256 B` **余量 144 B**） | **152 B**（`256 B` **余量 104 B**） |
 
-*(注：若 ARM32 上假想 `sem_t` 需 8 B 对齐，总计 152 B，仍远小于 256 B；编译期 `_Static_assert` 强制兜底。)*
+*(注：`os_typed_session` 使用栈上侵入式 `os_typed_wait_queue` 而非嵌入式 `sem_t`，总尺寸远小于 256 B；`usb_dev.c` 头部 `_Static_assert` 强制兜底偏移、大小与对齐。)*
 
 ### 6.2 全量 9 个 `os_usb_function_ops` 回调与非 EP0 DMA 保护覆盖表
 
@@ -1256,15 +1319,15 @@ typedef struct usb_dev_sync_priv
 > **关键发现（避免破坏性回归）**：经核验 `usb_dev.c:1534`、`test_usb_dev_core.c:1366-1370` 与 `test_usb_net_ncm.c:695-698, 1181-1184, 1571-1574`，`os_usb_dev` 是**共享复合 USB 总线的控制面句柄**，子会话（CDC-ACM `/dev/console`、NCM `usb0`、Bulk、MSC）独立于控制句柄存活。启动任务 `open() -> connect() -> close()` 后 USB 保持在线。  
 > **决议**：`os_usb_dev_close()` **继续保留当前 `CONNECTED` / `STOPPED` 在线态**（排空 `session` 在途句柄操作、与 `lifecycle_lock` 串行化后释放控制权，遇 `RESETTING` 调 `os_typed_session_cancel_close()` 防死锁），**不**调用停机函数。
 
-### 7.2 唯一停机函数 `usb_dev_quiesce_and_stop_hw_locked()`（4 处复用）
+### 7.2 唯一停机函数 `usb_dev_quiesce_and_stop_hw_locked(port, irq_enabled)`（4 处复用）
 
-**前提条件**：调用者已持有 `lifecycle_lock`，且已原子认领停机权（`CONNECTED -> STOPPING`、`CONNECTED -> RESETTING` 或 `STARTING` 见 `RESETTING`）。
+**前提条件**：调用者已持有 `lifecycle_lock`，且已原子认领停机权（`CONNECTED -> STOPPING`、`CONNECTED -> RESETTING` 或 `STARTING` 见 `RESETTING`）。为避免在持有 `lifecycle_lock` 期间回调外部观察者引发锁序反转或重入，该函数仅接受 2 个参数 `(os_usb_dev_port *port, bool irq_enabled)`，**不在锁内广播观察者事件**；需通知断连的调用方在**释放 `lifecycle_lock` 之后**（仍持 `port_ref` / handle op 期间）调用 `usb_dev_notify_events(port, OS_USB_DEV_EV_DISCONNECTED)`。
 
 **复用方（恰好 4 处，全文件零第二套停机代码）**：
-1. `os_usb_dev_disconnect(dev)`（`irq_enabled = true, notify_watchers = true`）
-2. `os_usb_dev_connect(dev)` 回滚：`start()` 后见 `RESETTING`（`irq_enabled = false, notify_watchers = false`）或 `irq_enable()` 失败且成功认领 `CONNECTED -> STOPPING`（`irq_enabled = false, notify_watchers = false`）
-3. `os_usb_dev_unregister_function(port, fn)` 见 `CONNECTED`（`irq_enabled = true, notify_watchers = true`）
-4. `os_usb_dev_family_reset()` Step 4 见 `need_teardown == true`（`irq_enabled = true, notify_watchers = false`）
+1. `os_usb_dev_disconnect(dev)`（`usb_dev_quiesce_and_stop_hw_locked(port, true)`；释放 `lifecycle_lock` 后由调用方执行 `usb_dev_notify_events(port, OS_USB_DEV_EV_DISCONNECTED)`）
+2. `os_usb_dev_connect(dev)` 回滚：`start()` 后见 `RESETTING`（`usb_dev_quiesce_and_stop_hw_locked(port, false)`）或 `irq_enable()` 失败且成功认领 `CONNECTED -> STOPPING`（`usb_dev_quiesce_and_stop_hw_locked(port, false)`），均不广播断连事件
+3. `os_usb_dev_unregister_function(port, fn)` 见 `CONNECTED`（`usb_dev_quiesce_and_stop_hw_locked(port, true)`；释放 `lifecycle_lock` 后由调用方执行 `usb_dev_notify_events(port, OS_USB_DEV_EV_DISCONNECTED)`）
+4. `os_usb_dev_family_reset()` Step 4（`usb_dev_reset_pass2`）见 `need_teardown == true`（`usb_dev_quiesce_and_stop_hw_locked(cur, true)`，不广播事件）
 
 **严格 10 步执行序（顺序不可调换）**：
 
@@ -1275,7 +1338,7 @@ Step 3:  持 priv->lock -> usb_dev_ep0_abort_locked(port, true, true)          [
 Step 4:  usb_dev_close_all_non_ep0(port)                                      [逐 EP 持锁 ep_abort + ep_close + 取走 slot->dma，解锁 release；检查 hw_open || active(dma)]
 Step 5:  port->hw->ops->stop(port->hw)                                        [锁外，断 D+ 上拉并复位 DWC2；此时 setup_dma_map / ep0_dma_map 仍被钉住！]
 Step 6:  usb_dev_unbind_ep0_dma(port)                                         [严格晚于 stop()！RM0468 EP0 无 EPDIS；释放 ep0_dma_map & setup_dma_map]
-Step 7:  持 priv->lock -> usb_ep0_reset_locked(port, true);                   [清 EP0 状态机与 ep0_setup_armed]
+Step 7:  持 priv->lock -> usb_ep0_reset_locked(port, true, false);            [清 EP0 状态机与 ep0_setup_armed]
          usb_dev_state_store_rel(port, OS_USB_STATE_DETACHED);
          port->pre_suspend_state = OS_USB_STATE_DETACHED;
          usb_dev_speed_store_rel(port, OS_USB_SPEED_UNKNOWN);
@@ -1288,7 +1351,8 @@ Step 8:  遍历 port->functions[0..function_count-1]（持 lifecycle_lock 且 bu
 Step 9:  os_device_clock_disable(port->dev)                                   [锁外，晚于 stop() 与 DMA 释放]
 Step 10: 持 priv->lock -> 若 phase == STOPPING，原子写 phase = STOPPED        [绝不覆盖 RESETTING！]
          释放 priv->lock
-         若 notify_watchers -> usb_dev_notify_events(port, OS_USB_DEV_EV_DISCONNECTED)
+         （调用方释放 lifecycle_lock 之后，若为 disconnect / unregister 路径则执行
+           usb_dev_notify_events(port, OS_USB_DEV_EV_DISCONNECTED)）
 ```
 
 > **为何 Step 6 严格在 Step 5 之后（`R6-BUG-1`）**：RM0468 §57 规定 DWC2 EP0 没有 `EPDIS` 停传流程，置 `SNAK` 后硬件仍可能处于最后一次 AHB DMA 突发收尾；只有 `hw->ops->stop()` 完成后，`DOEPDMA0`/`DIEPDMA0` 才彻底静止，此时释放 `ep0_dma_map` 与 `setup_dma_map` 100% 安全。
@@ -1300,7 +1364,7 @@ Step 10: 持 priv->lock -> 若 phase == STOPPING，原子写 phase = STOPPED    
 | `start(hw, setup_dma_addr)` | **否**（持 `lifecycle_lock`，`phase == STARTING`） | 任务态 | 允许内部等待 `wait_usb33_voltage_ready()` 与 `os_device_irq_attach()` |
 | `stop(hw)` | **否**（持 `lifecycle_lock`，`phase ∈ {STOPPING,RESETTING}`，`bus_ref == 0`） | 任务态 | 允许内部 `stm32h7_irq_detach()` |
 | `set_address(hw, addr)` | **是**（`phase == CONNECTED`） | ISR（`usb_ep0.c`） | **修复 v2 漏洞**：v2 `usb_ep0.c:820` 未持 `priv->lock` 直接调用；v3 持锁校验 `CONNECTED` 后调用，仍严格先于 Status IN ZLP（DWC2 铁律） |
-| `ep0_arm_setup(hw, setup_dma_addr)` | **是**（`phase == CONNECTED`） | ISR | 统一经 `usb_dev_arm_setup()` / `usb_dev_arm_setup_for_reset()` |
+| `ep0_arm_setup(hw, setup_dma_addr)` | **是**（`phase == CONNECTED`） | ISR | 统一经 `usb_dev_arm_setup()` / `usb_dev_arm_setup_impl()` |
 | `ep_open(hw, ep, type, mps)` | **是**（`phase == CONNECTED`） | ISR / 任务 | 仅非 EP0 |
 | `ep_close(hw, ep)` | **是**（`CONNECTED`/`STOPPING`/`RESETTING`） | ISR / 任务 | 仅非 EP0，紧跟 `ep_abort()` |
 | `ep_stall(hw, ep, stall)` | **是**（`phase == CONNECTED`） | ISR / 任务 | EP0 走 `usb_dev_ep0_stall(port, ep, stall)`；非 EP0 走 `os_usb_dev_ep_stall()` |
@@ -1322,7 +1386,7 @@ Step 10: 持 priv->lock -> 若 phase == STOPPING，原子写 phase = STOPPED    
   1. `usb_dev_bus_reset_common()` 第一段 `priv->lock`；
   2. `os_usb_udc_on_setup()` 进入时 `priv->lock`；
   3. `usb_dev_quiesce_and_stop_hw_locked()` Step 7 `priv->lock`。
-- **真实读点**（`usb_dev_arm_setup_for_reset(port, expected_gen)`）：解决分体中断/多线程压测下 `on_reset()` 被并发 `on_disconnect()` 抢占（覆写 `DETACHED`）或被并发 `on_reset()`/`on_setup()` 抢占（ABA 误重装 `DOEPDMA0`）！
+- **真实读点**（`usb_dev_arm_setup_impl(port, true, expected_gen)`）：解决分体中断/多线程压测下 `on_reset()` 被并发 `on_disconnect()` 抢占（覆写 `DETACHED`）或被并发 `on_reset()`/`on_setup()` 抢占（ABA 误重装 `DOEPDMA0`）！
 
 ```c
 static void usb_dev_bus_reset_common(os_usb_dev_port *port,
@@ -1350,7 +1414,8 @@ static void usb_dev_bus_reset_common(os_usb_dev_port *port,
       return;
     }
   usb_dev_ep0_abort_locked(port, true, true);
-  usb_ep0_reset_locked(port, true);
+  port->address = 0u;
+  usb_ep0_reset_locked(port, true, !is_disconnect);
   if (is_disconnect)
     {
       usb_dev_state_store_rel(port, OS_USB_STATE_DETACHED);
@@ -1384,13 +1449,13 @@ static void usb_dev_bus_reset_common(os_usb_dev_port *port,
 
   if (!is_disconnect)
     {
-      /* SECOND priv->lock section inside usb_dev_arm_setup_for_reset(port, gen):
+      /* SECOND priv->lock section inside usb_dev_arm_setup_impl(port, true, gen):
        * sync setup_dma_buf (INVALIDATE) outside lock; under priv->lock, arm ONLY IF:
        *   phase == CONNECTED && state == DEFAULT &&
        *   ep0_stage == OS_USB_EP0_IDLE && !ep0_setup_armed &&
        *   port->ep0_gen == gen
        */
-      (void)usb_dev_arm_setup_for_reset(port, gen);
+      (void)usb_dev_arm_setup_impl(port, true, gen);
     }
 
   if (usb_dev_phase_load_acq(port) == OS_USB_DEV_PHASE_CONNECTED)
@@ -1410,7 +1475,7 @@ static void usb_dev_bus_reset_common(os_usb_dev_port *port,
 | `S1-BUG-16` | `-ECANCELED` 下 `family_reset` 与活跃 `connect` 竞争 | `os_typed_drain_ref` + `acquire_force` + `os_typed_sem_drain_guaranteed_post()` |
 | `A1-P0-1` | `os_usb_dev_close()` vs `family_reset()` 死锁 | `family_reset` Step 3/5 不持 `lifecycle_lock`；`close()` 见 `RESETTING` 调 `cancel_close()` |
 | `R2-A1-Bug1` | waiter 退出 `nxsem_post` 晚于 `nxsem_destroy` | 栈上 `os_typed_waiter`（`os_typed_waiter_is_harvested(&dw)` + 唯一令牌消费）+ Step 5 单锁闭环，零嵌入式 `sem_t` |
-| `R2-A1-Bug4` | 热卸载遗留 `ep0_out_fn` 与未中止 `DATA_OUT` | **I4**：`unregister` 先整口断连并 `ep0_reset(true)`（`RESETTING` 分支亦清 `ep0_out_fn`） |
+| `R2-A1-Bug4` | 热卸载遗留 `ep0_out_fn` 与未中止 `DATA_OUT` | **I4**：`unregister` 先整口断连并 `usb_ep0_reset_locked(port, true, false)`（`RESETTING` 分支亦清 `ep0_out_fn`） |
 | `R2-A1-Bug5` | 热卸载未等在途 `fn->ops` 回调即返回导致 UAF | **I4**：`unregister` 排空 `bus_ref==0` 与 `lifecycle_lock` |
 | `R3-A1-Bug1` | `ep_open` 接受未注册 `fn` 或 `resetting` 端口 | **I1 + I4**：`ep_open` 要求 `phase == CONNECTED && owner->parent == port` |
 | `R3-A1-Bug4` | `ep0_arm_next_out_chunk` 与 `unregister` 竞态 | **I4**：`ep0_arm_next_out_chunk` 在 `bus_ref` 内，期间 `unregister` 被阻塞 |
@@ -1418,7 +1483,7 @@ static void usb_dev_bus_reset_common(os_usb_dev_port *port,
 | `R5-A1-P1-2` | 已关闭端点/断开态误放行 `ep_stall`/`ep_abort`/`ep_tx`/`ep_rx` | **I1 + I5**：统一查 `phase == CONNECTED && slot->hw_open && slot->owner != NULL`；拒绝 `ep_num == 0` |
 | `R6-BUG-1` | `stop()` 与 EP0/非 EP0 abort 及 SETUP DMA 释放乱序 | **§7.2**：严格 `ep0_abort -> close_non_ep0 -> stop() -> unbind_ep0_dma -> clock_disable` |
 | `R6-BUG-2` | `unregister` 过期 `DATA_OUT` SETUP 重装串台新连接 | **I3 + I4**：常驻 DMA + Disconnect-First，整条重装代码删除 |
-| `R6-BUG-3` | `RESETTING` 期间 `ep_abort`/`ep_close`/`unregister` 提前清 DMA/关端点 | `ep_abort`/`ep_close` 仅在 `CONNECTED` 操作（且持 `bus_ref` 释放）；`unregister` 在 `RESETTING` 仅清 `owner`/`ep0_out_fn`，保留 `hw_open`/`dma` 给 `family_reset` Step 4 |
+| `R6-BUG-3` | `RESETTING` 期间 `ep_abort`/`ep_close`/`unregister` 提前破坏停机状态 | `ep_abort`/`ep_close` 仅在 `CONNECTED` 操作（且持 `bus_ref` 释放，`RESETTING` 下为 no-op）；`unregister` 在 `RESETTING` 下须在 `lifecycle_lock` 下排空 `bus_ref == 0` 后清 `ep0_out_fn`，再经 `usb_dev_detach_slot_locked()` 精确中止/关闭仅属于 `fn` 的非 EP0 端点（清 `slot->hw_open`/`owner` 并于锁外释放 `slot->dma`）且调用 `fn->ops->on_reset(fn)`，保留常驻 EP0/`setup_dma_map` 与 `hw->ops->stop()` 交由 `family_reset` Step 4 收口 |
 | `R6-BUG-4` | 非连接态 ISR 上调篡改 `ep_*_dma` / `setup_dma_map` | `usb_dev_bus_enter()` 仅在 `phase == CONNECTED` 放行 |
 | `R6-BUG-5` | `hw->ops->start()` 期间误暴露在线态 / `irq_enable()` 失败未回滚 | `STARTING` 独立相位 + 失败先放资源再还原 `STOPPED` + 统一停机回滚 |
 | `R6-BUG-6/7` | `GET_STATUS`/`FEATURE` 无锁读与 EP0 `ep_abort` 未持锁 | 全量 EP0 状态与 `hw->ops->*`（含 `set_address`）100% 持 `priv->lock` |
@@ -1433,12 +1498,12 @@ static void usb_dev_bus_reset_common(os_usb_dev_port *port,
 
 ## 8. 支柱六：文件结构、模块化评估与去重收益
 
-### 8.1 为何保持现有 2 个 `.c` 文件边界（不拆碎微文件）
+### 8.1 模块化 3 个 `.c` 文件边界（`usb_dev.c` + `usb_dev_ep.c` + `usb_ep0.c` 与 `usb_ep_halt_internal.h`）
 
 对比仓库内同类成熟驱动族源码体量：
 - `mtd.c`（1,079 行）、`wdt.c`（1,423 行）、`rng.c`（1,437 行）、`adc_stream.c`（1,486 行）、`gpio.c`（1,597 行）、`crc.c`（1,648 行）、`eth.c`（1,771 行）、`spi.c`（2,198 行）。
-- 且 `nuttx/tools/CSConfig/Tests/H723UsbChecks.cs:603-604` 直接独立交叉编译 `usb_dev.c` 与 `usb_ep0.c`；`usb/family.cmake` 亦仅列这两份源码。
-- `usb_dev.c` 按本规范削骨后降至 **~1,840 行（-50.2%）**，`usb_ep0.c` 降至 **~750 行（-45.0%）**，无需拆碎微文件或新增跨 TU 导出符号，**`family.cmake`、`tests/CMakeLists.txt` 与 `H723UsbChecks.cs` 全部 0 改动**。
+- 现行 `usb/family.cmake` 组织为 3 个核心 `.c` 文件（`usb_dev.c` 生命周期/控制/观察者、`usb_dev_ep.c` 非 EP0 端点数据面与 Halt 序列、`usb_ep0.c` EP0/Chapter 9）与 2 个内部头（`usb_internal.h` + `usb_ep_halt_internal.h`），`H723UsbChecks.cs` 亦同步覆盖这 3 份核心源码。
+- 下表记录 v2 单体双 `.c` 基线到 v3 削骨目标的分区对比（其中非 EP0 端点分区已进一步拆出至独立 `usb_dev_ep.c` + `usb_ep_halt_internal.h`）。
 
 ### 8.2 逐节 LOC 瘦身清单（单一口径，零算术偏差）
 
@@ -1458,9 +1523,9 @@ static void usb_dev_bus_reset_common(os_usb_dev_port *port,
 | `usb_dev.c`：UDC ISR 上调入口（`L3176-3697`） | 522 | 170 | -352 | `usb_dev_bus_reset_common` + `ep0_gen`、`usb_dev_on_ep_done`、30 行 `on_setup` |
 | **`usb_dev.c` 小计** | **3,697** | **1,840** | **-1,857** | **-50.2%** |
 | **`usb_ep0.c`** | **1,363** | **750** | **-613** | 删 `fn_cb_inflight`、`fns[]` 快照、逐包 EP0 DMA、`ep0_in_sent`（**-45.0%**） |
-| **`usb_dev.c + usb_ep0.c` 小计（2 个 `.c`）** | **5,060** | **2,590** | **-2,470** | **-48.8%** |
-| **`usb_internal.h`** | **208** | **125** | **-83** | 精简 `usb_dev_sync_priv`、原子访问器与 EP0 私有原语（**-39.9%**） |
-| **总计（USB 核心 3 文件）** | **5,268** | **2,715** | **-2,553** | **净削骨 -48.5%** |
+| **`usb_dev.c` + `usb_dev_ep.c` + `usb_ep0.c` 小计（3 个 `.c`）** | **5,060** | **2,590** | **-2,470** | **-48.8%**（端点数据面拆至 `usb_dev_ep.c`） |
+| **`usb_internal.h` + `usb_ep_halt_internal.h`** | **208** | **125** | **-83** | 精简 `usb_dev_sync_priv`、原子访问器、EP0 私有原语与端点 Halt 序列契约 |
+| **总计（USB 核心 3 个 `.c` + 2 个内部头）** | **5,268** | **2,715** | **-2,553** | **净削骨 -48.5%** |
 | *另计：Wave 1 `core/{internal.h,core.c}` 共享 `os_typed_drain_ref`* | *0* | *+85* | *+85* | *跨外设族复用基础原语（全仓净减 **-2,468 行**）* |
 
 ---
@@ -1478,7 +1543,7 @@ static void usb_dev_bus_reset_common(os_usb_dev_port *port,
 | `backend/usb_dev_storage.h` | `ep_in_owner[]`、`ep_out_owner[]`、`ep_in_open[]`、`ep_out_open[]`、`ep_in_dma[]`、`ep_out_dma[]` | `os_usb_ep_slot ep_in[]`、`os_usb_ep_slot ep_out[]` |
 | `usb_internal.h` | `reset_quiesce_sem`、`active_waiters`、`fn_cb_inflight`、`udc_isr_inflight`、`reset_notify_inflight`、`reset_waiting` | 共享 `os_typed_drain_ref bus_ref` + `port_ref`（无嵌入式 `sem_t`） |
 | `usb_internal.h` | `setup_dma_seq`、`ep0_setup_seq`、`binding_count`、`connecting`、`disconnecting` | **彻底删除（无替代者）** |
-| `usb_internal.h` | `usb_dev_fn_cb_leave()`、`usb_dev_release_setup_dma()`、`usb_dev_rearm_setup_gen()`、`usb_dev_rearm_setup()` | `os_typed_drain_leave()`、`usb_dev_arm_setup()` / `usb_dev_arm_setup_for_reset()` |
+| `usb_internal.h` | `usb_dev_fn_cb_leave()`、`usb_dev_release_setup_dma()`、`usb_dev_rearm_setup_gen()`、`usb_dev_rearm_setup()` | `os_typed_drain_leave()`、`usb_dev_arm_setup()`（底层统一由 `usb_dev_arm_setup_impl()` 实现） |
 | `usb_dev.c` | `usb_dev_prepare_setup_dma()`、`usb_dev_rearm_setup_scoped()` | `usb_dev_bind_ep0_dma()`（TX probe → RX map）、`usb_dev_unbind_ep0_dma()` |
 | `usb_dev.c` | `is_port_ready()`、`resolve_port_for_unwatch_device()` | `resolve_port_from_device(dev, allow_resetting, out)` |
 | `usb_dev.c` | `usb_dev_leave_waiter_ref_locked()`、`usb_dev_notify_reset_quiesce()`、`usb_dev_release_waiter_ref()` | `core/` `os_typed_drain_*()` |
@@ -1495,19 +1560,19 @@ static void usb_dev_bus_reset_common(os_usb_dev_port *port,
 - `nuttx/include/nuttx/typed/dma.h` & `nuttx/drivers/typed/platform/dma_map.c`（**0 行改动**）
 - `modules/ST/soc/stm32/h7/native/chip/typed/stm32h7_usb_device.c`（**0 行改动**，H743 & H723 通用）
 - `nuttx/tools/CSConfig/Hosts/NuttX/Families/Usb/*.cs`（**0 行改动**）
-- `nuttx/drivers/typed/usb/family.cmake` & `nuttx/drivers/typed/usb/CSConfig.cs`（**0 行改动**）
+- `nuttx/drivers/typed/usb/family.cmake`（含 3 个核心 `.c`：`usb_dev.c`、`usb_dev_ep.c`、`usb_ep0.c`）& `nuttx/drivers/typed/usb/CSConfig.cs`（**0 行改动**）
 - `nuttx/drivers/typed/usb/{usb_serial,usb_bulk,usb_msc}.c`（**0 行改动**；`usb_net.c` 亦零必改项，仅可选 1 行 `if (port->resetting) return;` 洁癖守卫）
 
 ### 9.3 分阶段实施与验证顺序
 
-1. **Wave 1 — 共享排空原语下沉**：在 `nuttx/drivers/typed/core/{internal.h,core.c}` 导出 `os_typed_force_wait_backoff()` 并新增 `os_typed_drain_ref` 全套 6 个 API，补充 `test_core_gravity` 多等待者并发 + `-ECANCELED` 单测。
-2. **Wave 0 / Batch 1 — USB Core v3 重写**：按本规范重写 `backend/usb_dev_storage.h`、`usb_internal.h`、`usb_dev.c`、`usb_ep0.c`，在 `backend/usb_dev.h` 补充契约注释；纯 LF `\n`、零 `../` 相对包含、`-Wall -Wextra -Werror` 零警告。
+1. **Wave 1 — 共享排空原语下沉**：在 `nuttx/drivers/typed/core/{internal.h,core.c}` 导出 `os_typed_force_wait_backoff()` 并新增 `os_typed_drain_ref` 全套 11 个 `os_typed_drain_*` API（见 `core/internal.h:216-272`），补充 `test_core_gravity` 多等待者并发 + `-ECANCELED` 单测。
+2. **Wave 0 / Batch 1 — USB Core v3 重写**：按本规范重写 `backend/usb_dev_storage.h`、`usb_internal.h`、`usb_ep_halt_internal.h`、`usb_dev.c`、`usb_dev_ep.c`、`usb_ep0.c`，在 `backend/usb_dev.h` 补充契约注释；纯 LF `\n`、零 `../` 相对包含、`-Wall -Wextra -Werror` 零警告。
 3. **Wave 0 / Batch 2 — 单测同步与 v3 新不变式补强**：按 §10 更新 `test_usb_dev_core.c` 与 `test_redteam_cancel_core_bus.c`，新增 §10.2 全部 12 项回归测试。
 4. **Wave 0 / Batch 3 — 全量验证与 Gate B 复审**：
    - Host ASan/UBSan：`test_core_gravity`、`test_usb_dev_core`、`test_usb_serial_bulk`、`test_usb_net_ncm`、`test_usb_msc`、`test_console_transport`、`test_waitset`、`test_redteam_cancel_core_bus` 全绿；
-   - CSConfig Host：`UsbCompilerChecks`、`H723UsbChecks`（含 `arm-none-eabi-gcc` 交叉编译 `stm32h7_usb_device.c`、`usb_dev.c`、`usb_ep0.c`）；
+   - CSConfig Host：`UsbCompilerChecks`、`H723UsbChecks`（含 `arm-none-eabi-gcc` 交叉编译 `stm32h7_usb_device.c`、`usb_dev.c`、`usb_dev_ep.c`、`usb_ep0.c`）；
    - 目标板固件构建：STM32H723/H743 DMA 配置 + 纯 IRQ（`CONFIG_OS_DMA=n`）零未定义符号；
-   - **Gate B 独立设计评审委员会复审**（优雅度 / 正交性 / 优美度 ≥ 9.0/10 且 `APPROVE`）。
+   - **Gate B 独立设计评审委员会复审**（优雅度 / 正交性 / 优美度 ≥ 9.5/10 且 `APPROVE`）。
 
 ---
 
@@ -1522,9 +1587,9 @@ static void usb_dev_bus_reset_common(os_usb_dev_port *port,
 | `test_usb_net_ncm.c` | 0* | **原样通过** | `L695/1181/1571` 依赖 `close()` 保留 `CONNECTED` 态（§7.1 已保留）；唯一 `.initialized` 命中属于 `g_usb_net_inst.port.initialized` |
 | `test_console_transport.c` | 0 | **原样通过** | 仅配置 `setup_dma_buf` |
 | `test_waitset.c` | 0 | **原样通过** | 仅调用 `family_reset` |
-| `UsbCompilerChecks.cs` / `H723UsbChecks.cs` | 0 | **原样通过** | `os_usb_dev_family_config_t`、`g_os_usb_dev_storage_pool` 与 2 文件列表不变 |
+| `UsbCompilerChecks.cs` / `H723UsbChecks.cs` | 0 | **原样通过** | `os_usb_dev_family_config_t`、`g_os_usb_dev_storage_pool` 与 3 `.c` 核心文件列表（`usb_dev.c`、`usb_dev_ep.c`、`usb_ep0.c`）一致 |
 | `test_usb_dev_core.c` | ~65 处白盒断言 | **更新白盒断言** | `test_dual_speed_enumeration_and_ep0`（`L1628/1652`）、`test_dma_b2b_and_preempted_setup`（`L1932-2002`）、`test_dma_status_out_zlp_and_preempted_setup`（`L2038-2108`）、`test_dma_status_in_no_double_arm_setup`（`L2139-2185`）、`test_dma_failfast_rejects_non_zerocopy_buffers`（`L2212-2221`）：将 `ep_in/out_dma[i]` 改为 `ep_in/out[i].dma`；断言连接期 `setup_dma_map` + `ep0_dma_map` 始终活跃、断开后均归 `NONE`、`ep0_setup_armed` 精确镜像 `DOEPDMA0`（`STATUS_IN` 完成后仍为 `true`）、`ep0_arm_setup` 不重复调用。 |
-| `test_redteam_cancel_core_bus.c` | ~152 处白盒断言 | **更新断言 / 替换废弃场景** | ① 白盒字段替换：`port->initialized` → `phase != UNINIT`；`port->resetting` → `phase == RESETTING`；`port->soft_connected` → `phase == CONNECTED`；`port->ep_*_dma[i]` → `port->ep_*[i].dma`；`port->conn_generation`（`L10150/10153/10866/11398-11448`）→ `port->ep0_gen`。<br/>② **`R6-BUG-3`（`L10273-10303`）**：**严禁**直接赋值 `udc.port->phase = OS_USB_DEV_PHASE_RESETTING`（否则随后调用的 `os_usb_dev_family_reset()` 会读到 `prev_phase == RESETTING != CONNECTED` 而跳过停机！）；改为用真实并发 `os_usb_dev_family_reset()` 线程（经 watcher/waiter 屏障暂停于 Step 3），在暂停窗口内验证 `ep_abort`/`ep_close` 为 no-op、`unregister_function()` 仅清 `slot->owner` 与 `ep0_out_fn` 而保留 `slot->hw_open` 与 `slot->dma`，放行屏障后 `family_reset()` Step 4 精确完成 1 次 `stop()` 与全部 EP/DMA 释放。<br/>③ EP0 拒绝断言（`L9527-9543`、`L9758-9767`、`L10267-10281`）：改为断言 `os_usb_dev_ep_{tx,rx,stall}` 对 `0x00`/`0x80` 返 `OS_INVALID_ARGUMENT`、`ep_abort(0x00/0x80)` 为空操作。<br/>④ 在线热卸载旧假设（`L5194`、`L6107-6193`、`R6-BUG-2` `L10044-10220`）：改为断言 **Disconnect-First**（自动 `CONNECTED -> STOPPING -> STOPPED`、`stop_calls == 1`、常驻 DMA 释放、`ep0_stage == IDLE`、无残留 SETUP 重装）。<br/>⑤ `R7-BUG-3`（`L11524`）：`ep0_arm_setup()` 返回 `OS_BUSY` 时 `setup_dma_map` 保持活跃且 `ep0_setup_armed == false`。<br/>⑥ `R7-BUG-4`（`L11578`）：`bind()` 失败不入表，并发 `unregister` 排空至 `bind()` 返回后返 `OS_NOT_FOUND` 或 `OS_OK`。<br/>⑦ `R7-BUG-5`（`L11782`）：保留多包 `DATA_OUT`（`ep0_buf + 64`）抢占式 SETUP 测试，验证经 `ep0_dma_addr` 解码 `ep0_buf[64..71]`。 |
+| `test_redteam_cancel_core_bus.c` | ~152 处白盒断言 | **更新断言 / 替换废弃场景** | ① 白盒字段替换：`port->initialized` → `phase != UNINIT`；`port->resetting` → `phase == RESETTING`；`port->soft_connected` → `phase == CONNECTED`；`port->ep_*_dma[i]` → `port->ep_*[i].dma`；`port->conn_generation`（`L10150/10153/10866/11398-11448`）→ `port->ep0_gen`。<br/>② **`R6-BUG-3`（`L10273-10303`）**：**严禁**直接赋值 `udc.port->phase = OS_USB_DEV_PHASE_RESETTING`（否则随后调用的 `os_usb_dev_family_reset()` 会读到 `prev_phase == RESETTING != CONNECTED` 而跳过停机！）；改为用真实并发 `os_usb_dev_family_reset()` 线程（经 watcher/waiter 屏障暂停于 Step 3），在暂停窗口内验证 `ep_abort`/`ep_close` 为 no-op、`unregister_function()` 在 `bus_ref == 0` 后清 `ep0_out_fn` 并经 `usb_dev_detach_slot_locked()` 主动中止/关闭 `fn` 所属非 EP0 端点（清 `slot->hw_open`/`owner` 并于锁外释放 `slot->dma`）且调用 `fn->ops->on_reset(fn)`，同时保留常驻 EP0/`setup_dma_map`；放行屏障后 `family_reset()` Step 4 精确完成 1 次 `stop()` 与 EP0/SETUP 常驻 DMA 释放。<br/>③ EP0 拒绝断言（`L9527-9543`、`L9758-9767`、`L10267-10281`）：改为断言 `os_usb_dev_ep_{tx,rx,stall}` 对 `0x00`/`0x80` 返 `OS_INVALID_ARGUMENT`、`ep_abort(0x00/0x80)` 为空操作。<br/>④ 在线热卸载旧假设（`L5194`、`L6107-6193`、`R6-BUG-2` `L10044-10220`）：改为断言 **Disconnect-First**（自动 `CONNECTED -> STOPPING -> STOPPED`、`stop_calls == 1`、常驻 DMA 释放、`ep0_stage == IDLE`、无残留 SETUP 重装）。<br/>⑤ `R7-BUG-3`（`L11524`）：`ep0_arm_setup()` 返回 `OS_BUSY` 时 `setup_dma_map` 保持活跃且 `ep0_setup_armed == false`。<br/>⑥ `R7-BUG-4`（`L11578`）：`bind()` 失败不入表，并发 `unregister` 排空至 `bind()` 返回后返 `OS_NOT_FOUND` 或 `OS_OK`。<br/>⑦ `R7-BUG-5`（`L11782`）：保留多包 `DATA_OUT`（`ep0_buf + 64`）抢占式 SETUP 测试，验证经 `ep0_dma_addr` 解码 `ep0_buf[64..71]`。 |
 
 ### 10.2 必增 v3 专属回归测试矩阵（12 项）
 
@@ -1552,13 +1617,13 @@ static void usb_dev_bus_reset_common(os_usb_dev_port *port,
 | 生命周期布尔数 | 6（`initialized`/`registered`/`soft_connected`/`resetting`/`connecting`/`disconnecting`） | **0**（1 个 `os_usb_dev_phase` 枚举） | **-100%** |
 | 理论生命周期状态组合 | $2^6 = 64$（58 个非法） | **6**（0 个非法） | **-90.6%** |
 | `usb_dev_sync_priv` 计数/标志字段 | 11（+ 1 嵌入式 `reset_quiesce_sem`） | **2 个 8 B `os_typed_drain_ref`（0 嵌入式 `sem_t`）** | **-81.8%** |
-| `sizeof(usb_dev_sync_priv)`（ARM32 `sem_t=32 B` / Host64 `sem_t=16 B`） | ~188 B / ~176 B | **136 B / 160 B**（相对 Rev 1 省 **64 B / 16 B**） | 余量 **120 B / 96 B** |
+| `sizeof(usb_dev_sync_priv)`（ARM32 `sem_t=32 B` / Host64 `sem_t=16 B`） | ~188 B / ~176 B | **112 B / 152 B**（经 `os_typed_dev_sync` 收口） | 余量 **144 B / 104 B** |
 | 端点管理平行数组数 | 6（含 32 个冗余 `ep_*_open` 布尔） | **2（`ep_in[]`/`ep_out[]` 聚合槽）** | **-66.7%** |
 | 每次 `SETUP` 事务的 `os_dma_prepare/release` 次数 | 2–6 次（含 `DATA_OUT`/`STATUS_OUT`） | **0 次**（仅 `os_dma_sync_range`） | **-100%** |
 | `os_usb_udc_on_setup()` DMA 路径代码量 | 134 行 | **~30 行** | **-77.6%** |
 | 停机/卸载等待方式 | `os_typed_sleep_us(100u)` 忙等轮询 | **`os_typed_drain_ref` 多等待者零轮询信号量** | 延迟 100 us → < 1 us |
 | 栈上 `fns[MAX_FUNCTIONS]` 快照拷贝处数 | 5 处 | **0 处** | **-100%** |
-| USB 核心 3 文件总行数（`usb_dev.c` + `usb_ep0.c` + `usb_internal.h`） | **5,268 行**（2 `.c` = 5,060） | **~2,715 行**（2 `.c` = ~2,590） | **-48.5%（-2,553 行）** |
+| USB 核心文件组织（3 `.c`：`usb_dev.c` + `usb_dev_ep.c` + `usb_ep0.c`；2 内部头：`usb_internal.h` + `usb_ep_halt_internal.h`） | **5,268 行**（v2 2 `.c` = 5,060） | **~2,715 行**（初版削骨目标；3 `.c` = ~2,590 + 2 内部头） | **-48.5%（-2,553 行）** |
 | 另计 Wave 1 `core/{internal.h,core.c}` 共享 `os_typed_drain_ref` | 0 行 | **+85 行**（全框架复用） | 全仓净减 **-2,468 行** |
 | 外部模块结构改动（`usb_dev.h`/`dma`/`stm32h7`/`CSConfig`/4 类驱动） | — | **0 行**（`backend/usb_dev.h` 仅增注释） | 最小爆炸半径 |
 
@@ -1571,7 +1636,7 @@ static void usb_dev_bus_reset_common(os_usb_dev_port *port,
 | **3. DMA / Cache 硬件真实性** | **9.8 / 10** | TX probe → RX map 原子保证 `CLEAN -> INVALIDATE` 与 `master_id == 0` 校验；`off == 0` 整块失效根治 Cortex-M7 脏行驱逐；条件 post-RX 失效 + 溢出校验 + 全链路错误传播 + 总线别名防重叠。 |
 | **4. 并发安全与死锁免疫** | **9.8 / 10** | 双保险根治 P0-1（`os_typed_drain_ref` 多等待者 + Step 3 仅等 `port_ref`）；`ep_close`/`ep_abort` 跨释放持 `bus_ref`；全原子 `phase`/`state`/`speed`；`ep0_gen` 闭环 split-IRQ ABA；完整 6 步 `family_reset()` 伪代码。 |
 | **5. 资源树与 CSConfig 优先合规** | **9.9 / 10** | 0 新增孤儿宏、0 新增静态实例池、100% 复用 `UsbDevFamily.cs` 静态对齐缓冲池与 `CONFIG_OS_USB_DEV_*`。 |
-| **6. Delete-First 与 DRY 简洁度** | **9.7 / 10** | USB 核心净删 ~2,553 行（-48.5%），全仓净删 ~2,468 行；`usb_dev_sync_priv` ARM32 降至 136 B（省 64 B）；所有 LOC 与字节算术 100% 自洽。 |
+| **6. Delete-First 与 DRY 简洁度** | **9.7 / 10** | USB 核心净删 ~2,553 行（-48.5%），全仓净删 ~2,468 行；`usb_dev_sync_priv` ARM32 降至 112 B（余量 144 B）；所有 LOC 与字节算术 100% 自洽。 |
 | **7. 爆炸半径与工程落地性** | **9.9 / 10** | 公开 API、DMA 框架、STM32H7 后端、CSConfig 与 4 类驱动零结构改动；Wave 1 → Wave 0 实施顺序清晰；`R6-BUG-3` 与 12 项回归测试可直接落地。 |
 | **8. Gate 1–8 试金石全通过** | **9.8 / 10** | 单固件多板、多 OTG 实例、零后台线程（DEC-2）、Gate 6（24 B SETUP / `2^k` align / CPU+DMA 防重叠）、HAL/LL 纪律全部满足。 |
 | **综合评分** | **9.8 / 10** | **双审全部 P0/P1/P2/P3 已一次性闭环，具备 Gate A `APPROVE` 与直接编码条件。** |

@@ -459,86 +459,86 @@ static int test_register_fail_closed(void)
   init_desc(&desc, "dac0", &cfg, &rt);
 
   /* NULL & family checks */
-  TEST_CHECK(os_dac_backend_register(NULL, &hw.base) == NULL);
-  TEST_CHECK(os_dac_backend_register(&desc, NULL) == NULL);
+  TEST_CHECK(os_dac_register_device(NULL, &hw.base).code != OS_OK);
+  TEST_CHECK(os_dac_register_device(&desc, NULL).code != OS_OK);
   desc.family = OS_FAMILY_RNG;
-  TEST_CHECK(os_dac_backend_register(&desc, &hw.base) == NULL);
+  TEST_CHECK(os_dac_register_device(&desc, &hw.base).code != OS_OK);
   desc.family = OS_FAMILY_DAC;
 
   /* Missing required ops */
   bad_ops = g_full_ops;
   bad_ops.write_raw = NULL;
   hw.base.ops = &bad_ops;
-  TEST_CHECK(os_dac_backend_register(&desc, &hw.base) == NULL);
+  TEST_CHECK(os_dac_register_device(&desc, &hw.base).code != OS_OK);
   hw.base.ops = &g_full_ops;
 
   /* Unknown cap bit */
   cfg = make_full_cfg();
   cfg.caps |= (1u << 15);
-  TEST_CHECK(os_dac_backend_register(&desc, &hw.base) == NULL);
+  TEST_CHECK(os_dac_register_device(&desc, &hw.base).code != OS_OK);
 
   /* Unused output_modes_packed byte non-zero */
   cfg = make_full_cfg();
   cfg.output_modes_packed |= (1u << 16);
-  TEST_CHECK(os_dac_backend_register(&desc, &hw.base) == NULL);
+  TEST_CHECK(os_dac_register_device(&desc, &hw.base).code != OS_OK);
 
   /* Invalid active channel output mode */
   cfg = make_full_cfg();
   cfg.output_modes_packed = pack_modes2(4u, OS_DAC_OUTPUT_BUFFERED);
-  TEST_CHECK(os_dac_backend_register(&desc, &hw.base) == NULL);
+  TEST_CHECK(os_dac_register_device(&desc, &hw.base).code != OS_OK);
 
   /* SELF_CALIBRATE with no BUFFERED channel */
   cfg = make_full_cfg();
   cfg.output_modes_packed = pack_modes2(OS_DAC_OUTPUT_INTERNAL_ONLY,
                                         OS_DAC_OUTPUT_INTERNAL_ONLY);
-  TEST_CHECK(os_dac_backend_register(&desc, &hw.base) == NULL);
+  TEST_CHECK(os_dac_register_device(&desc, &hw.base).code != OS_OK);
 
   /* DMA with resolution_bits > 16 */
   cfg = make_full_cfg();
   cfg.resolution_bits = 20u;
   cfg.full_scale_code = (1u << 20) - 1u;
-  TEST_CHECK(os_dac_backend_register(&desc, &hw.base) == NULL);
+  TEST_CHECK(os_dac_register_device(&desc, &hw.base).code != OS_OK);
 
   /* full_scale_code > (1 << bits) - 1 */
   cfg = make_full_cfg();
   cfg.full_scale_code = 4096u;
-  TEST_CHECK(os_dac_backend_register(&desc, &hw.base) == NULL);
+  TEST_CHECK(os_dac_register_device(&desc, &hw.base).code != OS_OK);
 
   /* dma_master_id == 0 or >= 64 with DMA */
   cfg = make_full_cfg();
   cfg.dma_master_id = 0u;
-  TEST_CHECK(os_dac_backend_register(&desc, &hw.base) == NULL);
+  TEST_CHECK(os_dac_register_device(&desc, &hw.base).code != OS_OK);
   cfg.dma_master_id = 64u;
-  TEST_CHECK(os_dac_backend_register(&desc, &hw.base) == NULL);
+  TEST_CHECK(os_dac_register_device(&desc, &hw.base).code != OS_OK);
 
   /* max_stream_samples > UINT32_MAX / 4 */
   cfg = make_full_cfg();
   cfg.max_stream_samples = (UINT32_MAX / 4u) + 1u;
-  TEST_CHECK(os_dac_backend_register(&desc, &hw.base) == NULL);
+  TEST_CHECK(os_dac_register_device(&desc, &hw.base).code != OS_OK);
 
   /* No DMA cap with stream_channel_mask or DUAL_STREAM */
   cfg = make_full_cfg();
   cfg.caps &= ~(OS_DAC_CAP_DMA_STREAM | OS_DAC_CAP_DUAL_STREAM);
   cfg.stream_channel_mask = 0x01u;
-  TEST_CHECK(os_dac_backend_register(&desc, &hw.base) == NULL);
+  TEST_CHECK(os_dac_register_device(&desc, &hw.base).code != OS_OK);
 
   /* stream_channel_mask bit out of channel_count range */
   cfg = make_full_cfg();
   cfg.stream_channel_mask = 0x04u;
-  TEST_CHECK(os_dac_backend_register(&desc, &hw.base) == NULL);
+  TEST_CHECK(os_dac_register_device(&desc, &hw.base).code != OS_OK);
 
   /* Valid registration succeeds */
   cfg = make_full_cfg();
-  reg = os_dac_backend_register(&desc, &hw.base);
+  reg = (os_dac_register_device(&desc, &hw.base).code == OS_OK) ? hw.base.owner : NULL;
   TEST_CHECK(reg == &rt);
 
   /* Active session blocks re-registration */
   TEST_CHECK(os_dac_open_device(&desc, &h).code == OS_OK);
-  TEST_CHECK(os_dac_backend_register(&desc, &hw.base) == NULL);
+  TEST_CHECK(os_dac_register_device(&desc, &hw.base).code != OS_OK);
   TEST_CHECK(os_dac_close(h, OS_DEADLINE_INFINITE).code == OS_OK);
 
   /* After close, re-registration succeeds */
-  TEST_CHECK(os_dac_backend_register(&desc, &hw.base) == &rt);
+  TEST_CHECK(os_dac_register_device(&desc, &hw.base).code == OS_OK && hw.base.owner == &rt);
 
   os_dac_family_reset();
   return 0;
@@ -580,7 +580,7 @@ static int test_core_ops_and_isr_matrix(void)
   init_mock_hw(&hw, &g_full_ops);
   cfg = make_full_cfg();
   init_desc(&desc, "dac0", &cfg, &rt);
-  TEST_CHECK(os_dac_backend_register(&desc, &hw.base) == &rt);
+  TEST_CHECK(os_dac_register_device(&desc, &hw.base).code == OS_OK && hw.base.owner == &rt);
 
   /* Minimal single-channel non-DMA device */
   init_mock_hw(&min_hw, &g_minimal_ops);
@@ -592,7 +592,7 @@ static int test_core_ops_and_isr_matrix(void)
   min_cfg.resolution_bits = 12u;
   min_cfg.channel_count = 1u;
   init_desc(&min_desc, "dac1", &min_cfg, &min_rt);
-  TEST_CHECK(os_dac_backend_register(&min_desc, &min_hw.base) == &min_rt);
+  TEST_CHECK(os_dac_register_device(&min_desc, &min_hw.base).code == OS_OK && min_hw.base.owner == &min_rt);
 
   /* Open failure rolls back cleanly */
   hw.fail_next_open = true;
@@ -726,12 +726,15 @@ static int test_core_ops_and_isr_matrix(void)
   TEST_CHECK(os_dac_close(h, OS_DEADLINE_INFINITE).code == OS_INVALID_CONTEXT);
   g_host_in_isr = false;
 
-  /* Close with backend error still unconditionally finishes close (no zombie) */
+  /* D5: close with backend error is fail-closed (cancels close for retry) */
   hw.fail_next_close = true;
   TEST_CHECK(os_dac_close(h, OS_DEADLINE_INFINITE).code == OS_IO_ERROR);
+  TEST_CHECK(os_dac_open_device(&desc, &h2).code == OS_BUSY);
+  /* Retry close succeeds once backend close succeeds */
+  TEST_CHECK(os_dac_close(h, OS_DEADLINE_INFINITE).code == OS_OK);
   /* Stale generation handle must return OS_NOT_FOUND */
   TEST_CHECK(os_dac_write_raw(h, 0u, 1u).code == OS_NOT_FOUND);
-  /* Re-open succeeds immediately and resets telemetry while syncing calibrated_mask */
+  /* Re-open succeeds and resets telemetry while syncing calibrated_mask */
   TEST_CHECK(os_dac_open_device(&desc, &h2).code == OS_OK);
   TEST_CHECK(h2.v != h.v);
   TEST_CHECK(os_dac_get_state(h2, &st).code == OS_OK);
@@ -795,7 +798,7 @@ static int test_dma_streaming_and_states(void)
   init_mock_hw(&hw, &g_full_ops);
   cfg = make_full_cfg();
   init_desc(&desc, "dac0", &cfg, &rt);
-  reg = os_dac_backend_register(&desc, &hw.base);
+  reg = (os_dac_register_device(&desc, &hw.base).code == OS_OK) ? hw.base.owner : NULL;
   TEST_CHECK(reg == &rt);
   TEST_CHECK(os_dac_open_device(&desc, &h).code == OS_OK);
 
@@ -888,12 +891,12 @@ static int test_dma_streaming_and_states(void)
   TEST_CHECK(os_dac_get_state(h, &st).code == OS_OK);
   TEST_CHECK(st.stream_state == OS_DAC_STREAM_HALTED && st.underrun_count == 1u);
 
-  /* In HALTED: write/calibrate/start -> OS_BUSY, commit_region -> OS_INVALID_CONTEXT,
+  /* In HALTED: write/calibrate/start/commit_region -> OS_BUSY,
    * readback still succeeds, stream_stop transitions to IDLE and is idempotent.
    */
   TEST_CHECK(os_dac_write_raw(h, 0u, 10u).code == OS_BUSY);
   TEST_CHECK(os_dac_calibrate(h, OS_DEADLINE_INFINITE).code == OS_BUSY);
-  TEST_CHECK(os_dac_stream_commit_region(h, 0u, 16u).code == OS_INVALID_CONTEXT);
+  TEST_CHECK(os_dac_stream_commit_region(h, 0u, 16u).code == OS_BUSY);
   TEST_CHECK(os_dac_read_output_raw(h, 0u, &raw_val).code == OS_OK);
   TEST_CHECK(os_dac_stream_stop(h, OS_DEADLINE_INFINITE).code == OS_OK);
   TEST_CHECK(os_dac_get_state(h, &st).code == OS_OK && st.stream_state == OS_DAC_STREAM_IDLE);
@@ -999,7 +1002,7 @@ static int test_concurrency_drain_and_close_rollback(void)
 
   cfg = make_full_cfg();
   init_desc(&desc, "dac0", &cfg, &rt);
-  reg = os_dac_backend_register(&desc, &hw.base);
+  reg = (os_dac_register_device(&desc, &hw.base).code == OS_OK) ? hw.base.owner : NULL;
   TEST_CHECK(reg == &rt);
   TEST_CHECK(os_dac_open_device(&desc, &h).code == OS_OK);
 
@@ -1230,7 +1233,7 @@ static int test_w3_dac_1_listener_unblocked_and_cal_abort(void)
 
   cfg = make_full_cfg();
   init_desc(&desc, "dac_w3_1", &cfg, &rt);
-  TEST_CHECK(os_dac_backend_register(&desc, &hw.base) == &rt);
+  TEST_CHECK(os_dac_register_device(&desc, &hw.base).code == OS_OK && hw.base.owner == &rt);
   TEST_CHECK(os_dac_open_device(&desc, &h).code == OS_OK);
 
   memset(&lctx, 0, sizeof(lctx));
@@ -1304,7 +1307,7 @@ static int test_w3_dac_1_listener_unblocked_and_cal_abort(void)
                                         OS_DAC_OUTPUT_UNBUFFERED);
   hw.persisted_cal_mask = 0u;
   hw.calibrated_channels_mask = 0u;
-  TEST_CHECK(os_dac_backend_register(&desc, &hw.base) == &rt);
+  TEST_CHECK(os_dac_register_device(&desc, &hw.base).code == OS_OK && hw.base.owner == &rt);
   TEST_CHECK(os_dac_open_device(&desc, &h).code == OS_OK);
   hw.abort_after_first_cal = true;
   hw.abort_target_handle = h;
@@ -1351,7 +1354,7 @@ static void *dac_op_churn_worker(void *arg)
       (void)os_dac_abort(a->handle);
       if (atomic_load(&a->allow_rereg))
         {
-          if (os_dac_backend_register(a->desc, a->alt_hw) != NULL)
+          if (os_dac_register_device(a->desc, a->alt_hw).code == OS_OK)
             {
               atomic_store(&a->rereg_unexpected_ok, true);
             }
@@ -1388,7 +1391,7 @@ static int test_w3_dac_2_reset_race_and_notify_gate(void)
   TEST_CHECK(nxsem_init(&hw.write_release_sem, 0, 0) == 0);
   cfg = make_full_cfg();
   init_desc(&desc, "dac_w3_2a", &cfg, &rt);
-  reg = os_dac_backend_register(&desc, &hw.base);
+  reg = (os_dac_register_device(&desc, &hw.base).code == OS_OK) ? hw.base.owner : NULL;
   TEST_CHECK(reg == &rt);
 
   /* Closed: must NOT pollute counters or stream_state */
@@ -1465,7 +1468,7 @@ static int test_w3_dac_2_reset_race_and_notify_gate(void)
       TEST_CHECK(nxsem_init(&hw.write_entered_sem, 0, 0) == 0);
       TEST_CHECK(nxsem_init(&hw.write_release_sem, 0, 0) == 0);
       init_desc(&desc, "dac_w3_2b", &cfg, &rt);
-      reg = os_dac_backend_register(&desc, &hw.base);
+      reg = (os_dac_register_device(&desc, &hw.base).code == OS_OK) ? hw.base.owner : NULL;
       TEST_CHECK(reg == &rt);
       TEST_CHECK(os_dac_open_device(&desc, &h).code == OS_OK);
 
@@ -1519,6 +1522,238 @@ static int test_w3_dac_2_reset_race_and_notify_gate(void)
   return 0;
 }
 
+typedef struct v3_dac_mock
+{
+  os_dac_backend base;
+  bool           fail_stop;
+  bool           fail_close;
+  uint32_t       stop_calls;
+  uint32_t       close_calls;
+  uint32_t       shutdown_calls;
+} v3_dac_mock;
+
+typedef struct v3_dac_listener_spy
+{
+  os_dac_listener base;
+  uint32_t        events;
+} v3_dac_listener_spy;
+
+static void v3_dac_on_event(os_dac_listener *self, uint32_t events)
+{
+  v3_dac_listener_spy *spy = OS_CONTAINER_OF(self, v3_dac_listener_spy, base);
+  spy->events |= events;
+}
+
+static os_result v3_dac_open(os_dac_backend *hw, uint8_t *out_cal)
+{
+  (void)hw;
+  *out_cal = 0u;
+  return OS_RESULT_OK;
+}
+
+static os_result v3_dac_close(os_dac_backend *hw, os_deadline dl)
+{
+  v3_dac_mock *m = OS_CONTAINER_OF(hw, v3_dac_mock, base);
+  (void)dl;
+  m->close_calls++;
+  return m->fail_close
+           ? (os_result){ OS_IO_ERROR, 0u, 0u, 0x55u }
+           : OS_RESULT_OK;
+}
+
+static os_result v3_dac_shutdown(os_dac_backend *hw)
+{
+  v3_dac_mock *m = OS_CONTAINER_OF(hw, v3_dac_mock, base);
+  m->shutdown_calls++;
+  return OS_RESULT_OK;
+}
+
+static os_result v3_dac_write_raw(os_dac_backend *hw, uint8_t ch, uint32_t code)
+{
+  (void)hw;
+  (void)ch;
+  (void)code;
+  return OS_RESULT_OK;
+}
+
+static os_result v3_dac_stream_start(os_dac_backend *hw, uint8_t ch, bool dual,
+                                     uintptr_t bus, uint32_t cnt,
+                                     os_dac_stream_mode mode)
+{
+  (void)hw;
+  (void)ch;
+  (void)dual;
+  (void)bus;
+  (void)cnt;
+  (void)mode;
+  return OS_RESULT_OK;
+}
+
+static os_result v3_dac_stream_stop(os_dac_backend *hw, os_deadline dl)
+{
+  v3_dac_mock *m = OS_CONTAINER_OF(hw, v3_dac_mock, base);
+  (void)dl;
+  m->stop_calls++;
+  return m->fail_stop
+           ? (os_result){ OS_IO_ERROR, 0u, 0u, 0x44u }
+           : OS_RESULT_OK;
+}
+
+static int test_v3_dac_regressions(void)
+{
+  static const os_dac_backend_ops k_ops =
+  {
+    .open         = v3_dac_open,
+    .close        = v3_dac_close,
+    .write_raw    = v3_dac_write_raw,
+    .stream_start = v3_dac_stream_start,
+    .stream_stop  = v3_dac_stream_stop,
+    .shutdown     = v3_dac_shutdown
+  };
+  os_dac_family_config_t cfg;
+  os_dac_dev rt1;
+  os_dac_dev rt2;
+  os_device_desc d1;
+  os_device_desc d2;
+  v3_dac_mock hw;
+  os_dac h = OS_DAC_INVALID;
+  uint16_t *buf = NULL;
+  os_dac_state st;
+
+  TEST_CHECK(setup_dma_topology() == 0);
+  os_dac_family_reset();
+  memset(&hw, 0, sizeof(hw));
+  hw.base.ops = &k_ops;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.resolution_bits = 12u;
+  cfg.channel_count = 1u;
+  cfg.full_scale_code = 4095u;
+  cfg.vref_mv = 3300u;
+  cfg.stream_sample_hz = 48000u;
+  cfg.caps = OS_DAC_CAP_DMA_STREAM;
+  cfg.output_modes_packed = (uint32_t)OS_DAC_OUTPUT_BUFFERED;
+  cfg.dma_master_id = TEST_MASTER_DMA1;
+  cfg.stream_channel_mask = 0x01u;
+  cfg.max_stream_samples = 64u;
+  init_desc(&d1, "v3_dac1", &cfg, &rt1);
+  init_desc(&d2, "v3_dac2", &cfg, &rt2);
+
+  /* Duplicate hw->owner rejected with OS_BUSY */
+  TEST_CHECK(os_dac_register_device(&d1, &hw.base).code == OS_OK);
+  TEST_CHECK(os_dac_register_device(&d2, &hw.base).code == OS_BUSY);
+  TEST_CHECK(os_dac_open_device(&d1, &h).code == OS_OK);
+
+  /* C3-P2-4(a): delayed ISR while OPEN and stream IDLE is ignored */
+  os_dac_backend_notify_stream_event(hw.base.owner, OS_DAC_EV_ALL);
+  TEST_CHECK(os_dac_get_state(h, &st).code == OS_OK &&
+             st.stream_state == OS_DAC_STREAM_IDLE &&
+             st.stream_half_count == 0u && st.underrun_count == 0u &&
+             st.dma_error_count == 0u);
+
+  /* C3-P1-3: failing stream_stop preserves stream_state until retry succeeds */
+  TEST_CHECK(os_dac_stream_alloc_u16(h, 32u, &buf).code == OS_OK);
+  TEST_CHECK(os_dac_stream_start_u16(h, 0u, buf, 32u,
+                                     OS_DAC_STREAM_CIRCULAR).code == OS_OK);
+  hw.fail_stop = true;
+  TEST_CHECK(os_dac_stream_stop(h, OS_DEADLINE_MS(100)).code == OS_IO_ERROR);
+  TEST_CHECK(os_dac_get_state(h, &st).code == OS_OK &&
+             st.stream_state == OS_DAC_STREAM_RUNNING);
+  hw.fail_stop = false;
+  TEST_CHECK(os_dac_stream_stop(h, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(os_dac_get_state(h, &st).code == OS_OK &&
+             st.stream_state == OS_DAC_STREAM_IDLE);
+
+  /* D5: fail-closed close() preserves stream/listener and blocks reopen */
+  {
+    v3_dac_listener_spy spy;
+    os_dac h2 = OS_DAC_INVALID;
+
+    memset(&spy, 0, sizeof(spy));
+    spy.base.on_event = v3_dac_on_event;
+    TEST_CHECK(os_dac_stream_set_listener(h, &spy.base, OS_DAC_EV_ALL).code ==
+               OS_OK);
+    TEST_CHECK(os_dac_stream_start_u16(h, 0u, buf, 32u,
+                                       OS_DAC_STREAM_CIRCULAR).code == OS_OK);
+
+    /* Case 1: stream_stop fails inside os_dac_close */
+    hw.fail_stop = true;
+    TEST_CHECK(os_dac_close(h, OS_DEADLINE_MS(100)).code == OS_IO_ERROR);
+    TEST_CHECK(os_dac_open_device(&d1, &h2).code == OS_BUSY);
+    TEST_CHECK(os_dac_get_state(h, &st).code == OS_OK &&
+               st.stream_state == OS_DAC_STREAM_RUNNING);
+    os_dac_backend_notify_stream_event(hw.base.owner, OS_DAC_EV_HALF_COMPLETE);
+    TEST_CHECK((spy.events & OS_DAC_EV_HALF_COMPLETE) != 0u);
+
+    /* Case 2 (C7): stream_stop succeeds, hw->ops->close fails -> stream_state
+     * is immediately cleared to IDLE (ignoring stale stream ISRs), session
+     * stays open blocking reopen, and retry close skips stream_stop().
+     */
+    hw.fail_stop = false;
+    hw.fail_close = true;
+    hw.stop_calls = 0u;
+    spy.events = 0u;
+    TEST_CHECK(os_dac_close(h, OS_DEADLINE_MS(100)).code == OS_IO_ERROR);
+    TEST_CHECK(hw.stop_calls == 1u);
+    TEST_CHECK(os_dac_open_device(&d1, &h2).code == OS_BUSY);
+    TEST_CHECK(os_dac_get_state(h, &st).code == OS_OK &&
+               st.stream_state == OS_DAC_STREAM_IDLE);
+    os_dac_backend_notify_stream_event(hw.base.owner, OS_DAC_EV_COMPLETE);
+    TEST_CHECK(spy.events == 0u);
+
+    /* Case 3: retry close succeeds without re-invoking stream_stop, old handle invalid */
+    hw.fail_close = false;
+    TEST_CHECK(os_dac_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+    TEST_CHECK(hw.stop_calls == 1u);
+    TEST_CHECK(os_dac_get_state(h, &st).code == OS_NOT_FOUND);
+    TEST_CHECK(os_dac_open_device(&d1, &h2).code == OS_OK);
+    TEST_CHECK(os_dac_close(h2, OS_DEADLINE_MS(100)).code == OS_OK);
+
+    /* [F8 + C-Q1] dac_reset_pass2() fail-closed gating & sticky quarantine:
+     * (a) stream_stop() fails -> neither close() nor shutdown() is called,
+     *     hw->owner is retained, and re-registration is rejected with OS_BUSY.
+     */
+    TEST_CHECK(os_dac_open_device(&d1, &h2).code == OS_OK);
+    TEST_CHECK(os_dac_stream_start_u16(h2, 0u, buf, 32u,
+                                       OS_DAC_STREAM_CIRCULAR).code == OS_OK);
+    hw.fail_stop = true;
+    hw.fail_close = false;
+    hw.stop_calls = 0u;
+    hw.close_calls = 0u;
+    hw.shutdown_calls = 0u;
+    os_dac_family_reset();
+    TEST_CHECK(hw.stop_calls == 1u && hw.close_calls == 0u &&
+               hw.shutdown_calls == 0u);
+    TEST_CHECK(hw.base.owner == &rt1);
+    TEST_CHECK(os_dac_register_device(&d1, &hw.base).code == OS_BUSY);
+    TEST_CHECK(os_dac_register_device(&d2, &hw.base).code == OS_BUSY);
+
+    /* (b) stream_stop() succeeds, close() fails -> shutdown() is NOT called,
+     *     hw->owner retained and slot quarantined.
+     */
+    memset(&rt1, 0, sizeof(rt1));
+    hw.base.owner = NULL;
+    hw.fail_stop = false;
+    hw.fail_close = true;
+    hw.stop_calls = 0u;
+    hw.close_calls = 0u;
+    hw.shutdown_calls = 0u;
+    TEST_CHECK(os_dac_register_device(&d1, &hw.base).code == OS_OK);
+    TEST_CHECK(os_dac_open_device(&d1, &h2).code == OS_OK);
+    TEST_CHECK(os_dac_stream_start_u16(h2, 0u, buf, 32u,
+                                       OS_DAC_STREAM_CIRCULAR).code == OS_OK);
+    os_dac_family_reset();
+    TEST_CHECK(hw.stop_calls == 1u && hw.close_calls == 1u &&
+               hw.shutdown_calls == 0u);
+    TEST_CHECK(hw.base.owner == &rt1);
+    TEST_CHECK(os_dac_register_device(&d1, &hw.base).code == OS_BUSY);
+    TEST_CHECK(os_dac_register_device(&d2, &hw.base).code == OS_BUSY);
+  }
+
+  TEST_CHECK(os_dac_stream_free_u16(buf).code == OS_OK);
+  os_dac_family_reset();
+  return 0;
+}
+
 int main(void)
 {
   if (test_register_fail_closed() != 0)
@@ -1547,6 +1782,11 @@ int main(void)
     }
 
   if (test_w3_dac_2_reset_race_and_notify_gate() != 0)
+    {
+      return 1;
+    }
+
+  if (test_v3_dac_regressions() != 0)
     {
       return 1;
     }

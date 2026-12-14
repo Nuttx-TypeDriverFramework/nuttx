@@ -1,6 +1,4 @@
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
 #include <drivers/typed/core/internal.h>
 #include <nuttx/typed/backend/netdev_bridge.h>
@@ -8,7 +6,10 @@
 #include <stdio.h>
 #include <string.h>
 
-#define NETDEV_BRIDGE_FREE_BATCH 8u
+#define NETDEV_BRIDGE_FREE_BATCH  8u
+#define NETDEV_BRIDGE_DEFAULT_MTU 1500u
+#define NETDEV_BRIDGE_MIN_MTU     68u
+#define NETDEV_BRIDGE_MAX_MTU     1500u
 
 static inline uint8_t bridge_err_domain(const os_netdev_bridge_config *cfg)
 {
@@ -17,10 +18,80 @@ static inline uint8_t bridge_err_domain(const os_netdev_bridge_config *cfg)
            : OS_DOMAIN_NET;
 }
 
-static inline void bridge_set_registered_rel(os_netdev_bridge *bridge,
-                                             bool reg)
+static inline bool bridge_is_valid_args(const os_netdev_bridge *bridge,
+                                        const os_netdev_bridge_ops *ops,
+                                        const os_netdev_bridge_config *cfg)
 {
-  __atomic_store_n(&bridge->registered, reg, __ATOMIC_RELEASE);
+  uint16_t eff_mtu;
+
+  if (bridge == NULL || ops == NULL || cfg == NULL ||
+      !os_netdev_bridge_is_valid_prefix(cfg->ifname_prefix) ||
+      cfg->tx_quota == 0u || cfg->tx_quota > OS_NETDEV_BRIDGE_MAX_TX_SLOTS ||
+      cfg->rx_quota == 0u || cfg->rx_quota > OS_NETDEV_BRIDGE_MAX_RX_QUOTA ||
+      (cfg->work_queue != OS_NETDEV_BRIDGE_WQ_HPWORK &&
+       cfg->work_queue != OS_NETDEV_BRIDGE_WQ_LPWORK))
+    {
+      return false;
+    }
+
+  eff_mtu = (cfg->mtu == 0u) ? NETDEV_BRIDGE_DEFAULT_MTU : cfg->mtu;
+  if (eff_mtu < NETDEV_BRIDGE_MIN_MTU || eff_mtu > NETDEV_BRIDGE_MAX_MTU)
+    {
+      return false;
+    }
+
+  return ops->tx_begin != NULL && ops->tx_commit != NULL &&
+         ops->rx_peek != NULL && ops->rx_consume != NULL;
+}
+
+#if defined(CONFIG_NET) && defined(CONFIG_NET_ETHERNET) && \
+    defined(CONFIG_MM_IOB)
+
+#ifdef CONFIG_NET_VLAN
+#  error "os_netdev_bridge does not support CONFIG_NET_VLAN"
+#endif
+
+#include <net/if.h>
+#include <nuttx/net/netdev_lowerhalf.h>
+#include <nuttx/wqueue.h>
+
+typedef struct netdev_bridge_priv
+{
+  struct netdev_lowerhalf_s  lower;
+  struct work_s              carrier_work;
+  os_netdev_bridge          *bridge;
+  FAR netpkt_t              *tx_ring[OS_NETDEV_BRIDGE_MAX_TX_SLOTS];
+  os_typed_drain_ref         notify_ref;
+  os_typed_drain_ref         cb_ref;
+  os_typed_drain_ref         tx_active;
+  uint8_t                    tx_head;
+  uint8_t                    tx_tail;
+  uint8_t                    tx_count;
+  uint8_t                    tx_done_ready;
+  uint8_t                    tx_quota;
+  bool                       desired_carrier;
+  bool                       applied_carrier;
+  bool                       ifup;
+  bool                       unregistered;
+  bool                       lock_ready;
+  spinlock_t                 lock;
+} netdev_bridge_priv;
+
+_Static_assert(sizeof(netdev_bridge_priv) <=
+                 sizeof(((os_netdev_bridge *)0)->priv_storage),
+               "os_netdev_bridge.priv_storage too small for netdev_bridge_priv");
+_Static_assert(_Alignof(netdev_bridge_priv) <= _Alignof(uint64_t),
+               "os_netdev_bridge.priv_storage alignment mismatch");
+
+static inline netdev_bridge_priv *bridge_priv(os_netdev_bridge *bridge)
+{
+  return (netdev_bridge_priv *)(uintptr_t)bridge->priv_storage;
+}
+
+static inline netdev_bridge_priv *bridge_from_lower(
+  FAR struct netdev_lowerhalf_s *dev)
+{
+  return OS_CONTAINER_OF(dev, netdev_bridge_priv, lower);
 }
 
 static inline bool bridge_try_claim_state(os_netdev_bridge *bridge,
@@ -41,71 +112,96 @@ static inline void bridge_zero_payload(os_netdev_bridge *bridge)
 {
   bridge->ops = NULL;
   memset(bridge->ifname, 0, sizeof(bridge->ifname));
-  __atomic_store_n(&bridge->registered, false, __ATOMIC_RELAXED);
-  memset(bridge->priv_storage, 0, sizeof(bridge->priv_storage));
+  memset(bridge_priv(bridge), 0, offsetof(netdev_bridge_priv, lock_ready));
 }
 
-static bool is_valid_bridge_args(const os_netdev_bridge *bridge,
-                                 const os_netdev_bridge_ops *ops,
-                                 const os_netdev_bridge_config *cfg)
+static inline bool bridge_is_reg_locked(const os_netdev_bridge *bridge,
+                                        const netdev_bridge_priv *b)
 {
-  if (bridge == NULL || ops == NULL || cfg == NULL ||
-      !os_netdev_bridge_is_valid_prefix(cfg->ifname_prefix) ||
-      cfg->tx_quota == 0u || cfg->tx_quota > OS_NETDEV_BRIDGE_MAX_TX_SLOTS ||
-      cfg->rx_quota == 0u || cfg->rx_quota > OS_NETDEV_BRIDGE_MAX_TX_SLOTS ||
-      cfg->work_queue > 1u)
+  return bridge != NULL && b->bridge == bridge &&
+         __atomic_load_n(&bridge->reg_state, __ATOMIC_ACQUIRE) ==
+           (uint8_t)OS_NETDEV_BRIDGE_REGISTERED &&
+         !b->unregistered;
+}
+
+static int bridge_enter_cb(FAR struct netdev_lowerhalf_s *dev,
+                           netdev_bridge_priv **out_b,
+                           os_netdev_bridge **out_bridge,
+                           const os_netdev_bridge_ops **out_ops)
+{
+  netdev_bridge_priv *b;
+  os_netdev_bridge *br;
+  irqstate_t flags;
+
+  if (dev == NULL)
     {
-      return false;
+      return -EINVAL;
     }
 
-  return ops->tx_begin != NULL && ops->tx_commit != NULL &&
-         ops->rx_peek != NULL && ops->rx_consume != NULL;
+  b = bridge_from_lower(dev);
+  flags = spin_lock_irqsave(&b->lock);
+  br = b->bridge;
+  if (!bridge_is_reg_locked(br, b) || br->ops == NULL)
+    {
+      spin_unlock_irqrestore(&b->lock, flags);
+      return -ENODEV;
+    }
+  if (!os_typed_drain_try_enter_locked(&b->cb_ref))
+    {
+      spin_unlock_irqrestore(&b->lock, flags);
+      return -EBUSY;
+    }
+  *out_b = b;
+  *out_bridge = br;
+  *out_ops = br->ops;
+  spin_unlock_irqrestore(&b->lock, flags);
+  return OK;
 }
 
-#if defined(__NuttX__) && defined(CONFIG_NET) && \
-    defined(CONFIG_NET_ETHERNET) && defined(CONFIG_MM_IOB)
+static void bridge_carrier_worker(FAR void *arg);
 
-#include <net/if.h>
-#include <nuttx/net/netdev_lowerhalf.h>
-#include <nuttx/wqueue.h>
-
-typedef struct netdev_bridge_priv
+static void bridge_queue_carrier_work(netdev_bridge_priv *b)
 {
-  struct netdev_lowerhalf_s  lower;
-  struct work_s              carrier_work;
-  os_netdev_bridge          *bridge;
-  FAR netpkt_t              *tx_ring[OS_NETDEV_BRIDGE_MAX_TX_SLOTS];
-  uint8_t                    tx_head;
-  uint8_t                    tx_tail;
-  uint8_t                    tx_count;
-  uint8_t                    tx_done_ready;
-  uint8_t                    tx_quota;
-  bool                       desired_carrier;
-  bool                       applied_carrier;
-  spinlock_t                 lock;
-} netdev_bridge_priv;
-
-_Static_assert(sizeof(netdev_bridge_priv) <=
-               sizeof(((os_netdev_bridge *)0)->priv_storage),
-               "os_netdev_bridge.priv_storage too small for netdev_bridge_priv");
-_Static_assert(_Alignof(netdev_bridge_priv) <= _Alignof(uint64_t),
-               "os_netdev_bridge.priv_storage alignment mismatch");
-
-static inline netdev_bridge_priv *bridge_priv(os_netdev_bridge *bridge)
-{
-  return (netdev_bridge_priv *)(uintptr_t)bridge->priv_storage;
+#ifdef CONFIG_SCHED_HPWORK
+  if (b->lower.priority == HPWORK)
+    {
+      (void)work_queue(HPWORK, &b->carrier_work, bridge_carrier_worker, b, 0);
+    }
+#  ifdef CONFIG_SCHED_LPWORK
+  else
+#  endif
+#endif
+#ifdef CONFIG_SCHED_LPWORK
+  if (b->lower.priority == LPWORK)
+    {
+      (void)work_queue(LPWORK, &b->carrier_work, bridge_carrier_worker, b, 0);
+    }
+#endif
+#if !defined(CONFIG_SCHED_HPWORK) && !defined(CONFIG_SCHED_LPWORK)
+  (void)b;
+#endif
 }
 
-static inline netdev_bridge_priv *bridge_from_lower(
-    FAR struct netdev_lowerhalf_s *dev)
+static void bridge_cancel_carrier_work_sync(netdev_bridge_priv *b)
 {
-  return OS_CONTAINER_OF(dev, netdev_bridge_priv, lower);
-}
-
-static inline bool bridge_is_reg_locked(const netdev_bridge_priv *b)
-{
-  return b->bridge != NULL &&
-         __atomic_load_n(&b->bridge->registered, __ATOMIC_RELAXED);
+#ifdef CONFIG_SCHED_HPWORK
+  if (b->lower.priority == HPWORK)
+    {
+      (void)work_cancel_sync(HPWORK, &b->carrier_work);
+    }
+#  ifdef CONFIG_SCHED_LPWORK
+  else
+#  endif
+#endif
+#ifdef CONFIG_SCHED_LPWORK
+  if (b->lower.priority == LPWORK)
+    {
+      (void)work_cancel_sync(LPWORK, &b->carrier_work);
+    }
+#endif
+#if !defined(CONFIG_SCHED_HPWORK) && !defined(CONFIG_SCHED_LPWORK)
+  (void)b;
+#endif
 }
 
 static inline void bridge_advance_tx_done_locked(netdev_bridge_priv *b,
@@ -123,7 +219,7 @@ static void bridge_free_tx_loop(netdev_bridge_priv *b,
                                 bool drain_all,
                                 uint32_t polled)
 {
-  for (;;)
+  for (; ; )
     {
       FAR netpkt_t *batch[NETDEV_BRIDGE_FREE_BATCH];
       uint32_t free_count = 0u;
@@ -180,99 +276,149 @@ static void bridge_free_tx_loop(netdev_bridge_priv *b,
     }
 }
 
-/* Note: Upstream NuttX netdev_upper_can_tx() invokes lower->ops->reclaim()
- * lazily only when quota[NETPKT_TX] <= 0. With multi-slot TX (tx_quota > 1),
- * up to (tx_quota - 1) completed netpkt_t buffers may stay parked in tx_ring
- * during idle periods until the next bridge_lower_transmit(), ifdown(), or
- * unregister(), keeping the upper-half seam unmodified.
- */
-static void bridge_lower_reclaim(FAR struct netdev_lowerhalf_s *dev)
+static void bridge_reclaim_pinned(netdev_bridge_priv *b,
+                                  os_netdev_bridge *br,
+                                  const os_netdev_bridge_ops *ops)
 {
-  netdev_bridge_priv *b;
   uint32_t polled = 0u;
 
-  if (dev == NULL)
+  if (ops->tx_reclaim_poll != NULL)
+    {
+      polled = ops->tx_reclaim_poll(br);
+    }
+  bridge_free_tx_loop(b, false, polled);
+}
+
+static void bridge_lower_reclaim(FAR struct netdev_lowerhalf_s *dev)
+{
+  netdev_bridge_priv *b = NULL;
+  os_netdev_bridge *br = NULL;
+  const os_netdev_bridge_ops *ops = NULL;
+
+  if (bridge_enter_cb(dev, &b, &br, &ops) != OK)
     {
       return;
     }
 
-  b = bridge_from_lower(dev);
-  if (b->bridge != NULL && b->bridge->ops != NULL &&
-      b->bridge->ops->tx_reclaim_poll != NULL)
-    {
-      polled = b->bridge->ops->tx_reclaim_poll(b->bridge);
-    }
-
-  bridge_free_tx_loop(b, false, polled);
+  bridge_reclaim_pinned(b, br, ops);
+  os_typed_drain_leave(&b->cb_ref, &b->lock);
 }
 
 static int bridge_lower_ifup(FAR struct netdev_lowerhalf_s *dev)
 {
-  netdev_bridge_priv *b = bridge_from_lower(dev);
+  netdev_bridge_priv *b = NULL;
+  os_netdev_bridge *br = NULL;
+  const os_netdev_bridge_ops *ops = NULL;
   os_result res;
-  bool reg;
+  bool need_sync;
   irqstate_t flags;
+  int ret;
+
+  ret = bridge_enter_cb(dev, &b, &br, &ops);
+  if (ret != OK)
+    {
+      return ret;
+    }
+
+  res = (ops->ifup != NULL) ? ops->ifup(br) : OS_RESULT_OK;
+  if (res.code != OS_OK)
+    {
+      os_typed_drain_leave(&b->cb_ref, &b->lock);
+      if (res.code == OS_NO_MEMORY)
+        {
+          return -ENOMEM;
+        }
+      if (res.code == OS_BUSY)
+        {
+          return -EBUSY;
+        }
+      return -EIO;
+    }
 
   flags = spin_lock_irqsave(&b->lock);
-  reg = bridge_is_reg_locked(b);
-  spin_unlock_irqrestore(&b->lock, flags);
-  if (!reg)
+  if (b->unregistered)
     {
+      spin_unlock_irqrestore(&b->lock, flags);
+      if (ops->ifdown != NULL)
+        {
+          ops->ifdown(br);
+        }
+      os_typed_drain_leave(&b->cb_ref, &b->lock);
       return -ENODEV;
     }
+  b->ifup = true;
+  b->applied_carrier = true;
+  need_sync = !b->desired_carrier;
+  spin_unlock_irqrestore(&b->lock, flags);
 
-  if (b->bridge == NULL || b->bridge->ops == NULL)
+  if (need_sync)
     {
-      return -EINVAL;
-    }
-
-  if (b->bridge->ops->ifup == NULL)
-    {
-      return OK;
-    }
-
-  res = b->bridge->ops->ifup(b->bridge);
-  if (res.code == OS_OK)
-    {
-      return OK;
-    }
-  if (res.code == OS_NO_MEMORY)
-    {
-      return -ENOMEM;
-    }
-  if (res.code == OS_BUSY)
-    {
-      return -EBUSY;
+      bridge_queue_carrier_work(b);
     }
 
-  return -EIO;
+  netdev_lower_rxready(&b->lower);
+  os_typed_drain_leave(&b->cb_ref, &b->lock);
+  return OK;
 }
 
 static int bridge_lower_ifdown(FAR struct netdev_lowerhalf_s *dev)
 {
-  netdev_bridge_priv *b = bridge_from_lower(dev);
+  netdev_bridge_priv *b = NULL;
+  os_netdev_bridge *br = NULL;
+  const os_netdev_bridge_ops *ops = NULL;
+  bool was_up;
+  irqstate_t flags;
 
-  if (b->bridge != NULL && b->bridge->ops != NULL &&
-      b->bridge->ops->ifdown != NULL)
+  if (bridge_enter_cb(dev, &b, &br, &ops) != OK)
     {
-      b->bridge->ops->ifdown(b->bridge);
+      return OK;
+    }
+
+  flags = spin_lock_irqsave(&b->lock);
+  was_up = b->ifup;
+  b->ifup = false;
+  b->applied_carrier = false;
+  os_typed_drain_wait_locked(&b->tx_active, &b->lock, &flags);
+  spin_unlock_irqrestore(&b->lock, flags);
+
+  if (was_up && ops->ifdown != NULL)
+    {
+      ops->ifdown(br);
     }
 
   bridge_free_tx_loop(b, true, 0u);
+  os_typed_drain_leave(&b->cb_ref, &b->lock);
   return OK;
+}
+
+static int map_tx_begin_error(uint16_t code)
+{
+  switch (code)
+    {
+      case OS_BUSY:
+        return -EBUSY;
+      case OS_INVALID_ARGUMENT:
+        return -EMSGSIZE;
+      case OS_DISCONNECTED:
+      case OS_UNAVAILABLE:
+        return -ENETDOWN;
+      default:
+        return -EIO;
+    }
 }
 
 static int bridge_lower_transmit(FAR struct netdev_lowerhalf_s *dev,
                                  FAR netpkt_t *pkt)
 {
-  netdev_bridge_priv *b;
-  const os_netdev_bridge_ops *ops;
+  netdev_bridge_priv *b = NULL;
+  os_netdev_bridge *br = NULL;
+  const os_netdev_bridge_ops *ops = NULL;
   unsigned int frame_len;
   uint8_t *dst = NULL;
   uint32_t token = 0u;
   os_result res;
   irqstate_t flags;
-  bool ring_full;
+  bool can_tx;
   int ret;
 
   if (dev == NULL || pkt == NULL)
@@ -280,41 +426,40 @@ static int bridge_lower_transmit(FAR struct netdev_lowerhalf_s *dev,
       return -EINVAL;
     }
 
-  b = bridge_from_lower(dev);
-  if (b->bridge == NULL || b->bridge->ops == NULL)
+  ret = bridge_enter_cb(dev, &b, &br, &ops);
+  if (ret != OK)
     {
-      return -EINVAL;
+      return ret == -EBUSY ? -EBUSY : -ENODEV;
     }
-  ops = b->bridge->ops;
 
-  bridge_lower_reclaim(dev);
+  bridge_reclaim_pinned(b, br, ops);
 
   flags = spin_lock_irqsave(&b->lock);
-  ring_full = (!bridge_is_reg_locked(b) || b->tx_count >= b->tx_quota);
+  can_tx = bridge_is_reg_locked(br, b) && b->ifup &&
+           b->tx_count < b->tx_quota &&
+           os_typed_drain_try_enter_locked(&b->tx_active);
   spin_unlock_irqrestore(&b->lock, flags);
-  if (ring_full)
+  if (!can_tx)
     {
-      /* MUST return -EBUSY without freeing pkt so upper half retries later */
-      return -EBUSY;
+      ret = -EBUSY;
+      goto out_cb;
     }
 
   frame_len = netpkt_getdatalen(dev, pkt);
-  res = ops->tx_begin(b->bridge, (uint32_t)frame_len, &dst, &token);
-  if (res.code == OS_BUSY)
-    {
-      return -EBUSY;
-    }
+  res = ops->tx_begin(br, (uint32_t)frame_len, &dst, &token);
   if (res.code != OS_OK)
     {
-      return -EMSGSIZE;
+      ret = map_tx_begin_error(res.code);
+      goto out_tx;
     }
   if (dst == NULL)
     {
       if (ops->tx_abort != NULL)
         {
-          ops->tx_abort(b->bridge, token);
+          ops->tx_abort(br, token);
         }
-      return -EINVAL;
+      ret = -EINVAL;
+      goto out_tx;
     }
 
   ret = netpkt_copyout(dev, dst, pkt, frame_len, 0);
@@ -322,27 +467,29 @@ static int bridge_lower_transmit(FAR struct netdev_lowerhalf_s *dev,
     {
       if (ops->tx_abort != NULL)
         {
-          ops->tx_abort(b->bridge, token);
+          ops->tx_abort(br, token);
         }
-      return ret;
+      goto out_tx;
     }
 
   flags = spin_lock_irqsave(&b->lock);
-  if (!bridge_is_reg_locked(b) || b->tx_count >= b->tx_quota)
+  if (!bridge_is_reg_locked(br, b) || !b->ifup || b->tx_count >= b->tx_quota)
     {
       spin_unlock_irqrestore(&b->lock, flags);
       if (ops->tx_abort != NULL)
         {
-          ops->tx_abort(b->bridge, token);
+          ops->tx_abort(br, token);
         }
-      return -EBUSY;
+      ret = -EBUSY;
+      goto out_tx;
     }
   b->tx_ring[b->tx_tail] = pkt;
   b->tx_tail = (uint8_t)((b->tx_tail + 1u) % OS_NETDEV_BRIDGE_MAX_TX_SLOTS);
   b->tx_count++;
   spin_unlock_irqrestore(&b->lock, flags);
 
-  res = ops->tx_commit(b->bridge, (uint32_t)frame_len, token);
+  /* tx_commit() always consumes token regardless of return status. */
+  res = ops->tx_commit(br, (uint32_t)frame_len, token);
   if (res.code != OS_OK)
     {
       flags = spin_lock_irqsave(&b->lock);
@@ -363,31 +510,32 @@ static int bridge_lower_transmit(FAR struct netdev_lowerhalf_s *dev,
             }
         }
       spin_unlock_irqrestore(&b->lock, flags);
-      /* Upper half retains pkt ownership on non-OK return */
-      return -EBUSY;
+      ret = -EBUSY;
+      goto out_tx;
     }
 
-  return OK;
+  ret = OK;
+
+out_tx:
+  os_typed_drain_leave(&b->tx_active, &b->lock);
+out_cb:
+  os_typed_drain_leave(&b->cb_ref, &b->lock);
+  return ret;
 }
 
 static FAR netpkt_t *bridge_lower_receive(FAR struct netdev_lowerhalf_s *dev)
 {
-  netdev_bridge_priv *b;
-  const os_netdev_bridge_ops *ops;
+  netdev_bridge_priv *b = NULL;
+  os_netdev_bridge *br = NULL;
+  const os_netdev_bridge_ops *ops = NULL;
+  FAR netpkt_t *out_pkt = NULL;
 
-  if (dev == NULL)
+  if (bridge_enter_cb(dev, &b, &br, &ops) != OK)
     {
       return NULL;
     }
 
-  b = bridge_from_lower(dev);
-  if (b->bridge == NULL || b->bridge->ops == NULL)
-    {
-      return NULL;
-    }
-  ops = b->bridge->ops;
-
-  for (;;)
+  for (; ; )
     {
       const uint8_t *frame = NULL;
       uint16_t len = 0u;
@@ -395,21 +543,21 @@ static FAR netpkt_t *bridge_lower_receive(FAR struct netdev_lowerhalf_s *dev)
       FAR netpkt_t *pkt;
       int ret;
 
-      if (!ops->rx_peek(b->bridge, &frame, &len, &token))
+      if (!ops->rx_peek(br, &frame, &len, &token))
         {
-          return NULL;
+          break;
         }
 
       if (frame == NULL || len == 0u)
         {
-          ops->rx_consume(b->bridge, token, false);
+          (void)ops->rx_consume(br, token, false);
           continue;
         }
 
       pkt = netpkt_alloc(dev, NETPKT_RX);
       if (pkt == NULL)
         {
-          ops->rx_consume(b->bridge, token, false);
+          (void)ops->rx_consume(br, token, false);
           continue;
         }
 
@@ -417,13 +565,22 @@ static FAR netpkt_t *bridge_lower_receive(FAR struct netdev_lowerhalf_s *dev)
       if (ret < 0)
         {
           netpkt_free(dev, pkt, NETPKT_RX);
-          ops->rx_consume(b->bridge, token, false);
+          (void)ops->rx_consume(br, token, false);
           continue;
         }
 
-      ops->rx_consume(b->bridge, token, true);
-      return pkt;
+      if (!ops->rx_consume(br, token, true))
+        {
+          netpkt_free(dev, pkt, NETPKT_RX);
+          continue;
+        }
+
+      out_pkt = pkt;
+      break;
     }
+
+  os_typed_drain_leave(&b->cb_ref, &b->lock);
+  return out_pkt;
 }
 
 #ifdef CONFIG_NET_MCASTGROUP
@@ -431,22 +588,33 @@ static int bridge_lower_mcast(FAR struct netdev_lowerhalf_s *dev,
                               FAR const uint8_t *mac,
                               bool is_add)
 {
-  netdev_bridge_priv *b = bridge_from_lower(dev);
+  netdev_bridge_priv *b = NULL;
+  os_netdev_bridge *br = NULL;
+  const os_netdev_bridge_ops *ops = NULL;
   os_result (*fn)(os_netdev_bridge *, const uint8_t[6]);
   os_result res;
+  int ret;
 
-  if (b->bridge == NULL || b->bridge->ops == NULL || mac == NULL)
+  if (mac == NULL)
     {
       return -EINVAL;
     }
 
-  fn = is_add ? b->bridge->ops->addmac : b->bridge->ops->rmmac;
+  ret = bridge_enter_cb(dev, &b, &br, &ops);
+  if (ret != OK)
+    {
+      return ret;
+    }
+
+  fn = is_add ? ops->addmac : ops->rmmac;
   if (fn == NULL)
     {
+      os_typed_drain_leave(&b->cb_ref, &b->lock);
       return -ENOSYS;
     }
 
-  res = fn(b->bridge, mac);
+  res = fn(br, mac);
+  os_typed_drain_leave(&b->cb_ref, &b->lock);
   return res.code == OS_OK ? OK : -EIO;
 }
 
@@ -480,18 +648,16 @@ static void bridge_carrier_worker(FAR void *arg)
 {
   netdev_bridge_priv *b = (netdev_bridge_priv *)arg;
 
-  for (;;)
+  for (; ; )
     {
-      bool registered;
       bool desired;
       bool applied;
       irqstate_t flags;
 
       flags = spin_lock_irqsave(&b->lock);
-      registered = bridge_is_reg_locked(b);
       desired = b->desired_carrier;
       applied = b->applied_carrier;
-      if (!registered || desired == applied)
+      if (!bridge_is_reg_locked(b->bridge, b) || desired == applied)
         {
           spin_unlock_irqrestore(&b->lock, flags);
           return;
@@ -516,12 +682,33 @@ os_result os_netdev_bridge_register(os_netdev_bridge *bridge,
 {
   netdev_bridge_priv *b;
   uint8_t dom = bridge_err_domain(cfg);
+  uint16_t eff_mtu;
   irqstate_t flags;
   int ret;
 
-  if (!is_valid_bridge_args(bridge, ops, cfg))
+  if (!bridge_is_valid_args(bridge, ops, cfg))
     {
       return os_typed_res(OS_INVALID_ARGUMENT, dom, 0u, 0u);
+    }
+
+  eff_mtu = (cfg->mtu == 0u) ? NETDEV_BRIDGE_DEFAULT_MTU : cfg->mtu;
+  if ((uint32_t)eff_mtu + (uint32_t)ETH_HDRLEN >
+      (uint32_t)CONFIG_NET_ETH_PKTSIZE)
+    {
+      return os_typed_res(OS_INVALID_ARGUMENT, dom, 0u, 0u);
+    }
+
+  if (cfg->work_queue == OS_NETDEV_BRIDGE_WQ_HPWORK)
+    {
+#ifndef CONFIG_SCHED_HPWORK
+      return os_typed_res(OS_UNSUPPORTED, dom, 0u, 0u);
+#endif
+    }
+  else
+    {
+#ifndef CONFIG_SCHED_LPWORK
+      return os_typed_res(OS_UNSUPPORTED, dom, 0u, 0u);
+#endif
     }
 
   if (!bridge_try_claim_state(bridge, (uint8_t)OS_NETDEV_BRIDGE_IDLE))
@@ -529,26 +716,54 @@ os_result os_netdev_bridge_register(os_netdev_bridge *bridge,
       return os_typed_res(OS_BUSY, dom, 0u, 0u);
     }
 
-  bridge_zero_payload(bridge);
-  bridge->ops = ops;
-
   b = bridge_priv(bridge);
-  spin_lock_init(&b->lock);
+  if (!b->lock_ready)
+    {
+      spin_lock_init(&b->lock);
+      b->lock_ready = true;
+    }
+
+  flags = spin_lock_irqsave(&b->lock);
+  bridge_zero_payload(bridge);
+  os_typed_drain_init(&b->notify_ref);
+  os_typed_drain_init(&b->cb_ref);
+  os_typed_drain_init(&b->tx_active);
+  bridge->ops = ops;
   b->bridge = bridge;
   b->tx_quota = cfg->tx_quota;
+  b->desired_carrier = false;
+  b->applied_carrier = false;
+  b->ifup = false;
+  b->unregistered = false;
+  spin_unlock_irqrestore(&b->lock, flags);
 
   snprintf(b->lower.netdev.d_ifname, IFNAMSIZ, "%s%%d", cfg->ifname_prefix);
+  b->lower.netdev.d_pktsize = (uint16_t)(eff_mtu + (uint16_t)ETH_HDRLEN);
   b->lower.ops = &g_netdev_bridge_lower_ops;
   atomic_set(&b->lower.quota[NETPKT_TX], (int)cfg->tx_quota);
   atomic_set(&b->lower.quota[NETPKT_RX], (int)cfg->rx_quota);
   b->lower.rxtype = NETDEV_RX_WORK;
-  b->lower.priority = (cfg->work_queue == 0u) ? HPWORK : LPWORK;
+  if (cfg->work_queue == OS_NETDEV_BRIDGE_WQ_HPWORK)
+    {
+#ifdef CONFIG_SCHED_HPWORK
+      b->lower.priority = HPWORK;
+#endif
+    }
+  else
+    {
+#ifdef CONFIG_SCHED_LPWORK
+      b->lower.priority = LPWORK;
+#endif
+    }
   memcpy(b->lower.netdev.d_mac.ether.ether_addr_octet, cfg->mac, 6u);
 
   ret = netdev_lower_register(&b->lower, NET_LL_ETHERNET);
   if (ret < 0)
     {
+      flags = spin_lock_irqsave(&b->lock);
+      b->unregistered = true;
       bridge->ops = NULL;
+      spin_unlock_irqrestore(&b->lock, flags);
       bridge_store_state_rel(bridge, (uint8_t)OS_NETDEV_BRIDGE_IDLE);
       return os_typed_res(OS_IO_ERROR, dom, 0u, (uint32_t)(-ret));
     }
@@ -559,8 +774,8 @@ os_result os_netdev_bridge_register(os_netdev_bridge *bridge,
   flags = spin_lock_irqsave(&b->lock);
   b->desired_carrier = false;
   b->applied_carrier = false;
+  b->unregistered = false;
   bridge_store_state_rel(bridge, (uint8_t)OS_NETDEV_BRIDGE_REGISTERED);
-  bridge_set_registered_rel(bridge, true);
   spin_unlock_irqrestore(&b->lock, flags);
 
   return OS_RESULT_OK;
@@ -569,6 +784,8 @@ os_result os_netdev_bridge_register(os_netdev_bridge *bridge,
 void os_netdev_bridge_unregister(os_netdev_bridge *bridge)
 {
   netdev_bridge_priv *b;
+  const os_netdev_bridge_ops *ops;
+  bool was_up;
   irqstate_t flags;
 
   if (bridge == NULL ||
@@ -579,22 +796,36 @@ void os_netdev_bridge_unregister(os_netdev_bridge *bridge)
 
   b = bridge_priv(bridge);
   flags = spin_lock_irqsave(&b->lock);
-  bridge_set_registered_rel(bridge, false);
+  b->unregistered = true;
+  ops = bridge->ops;
+  os_typed_drain_wait_locked(&b->notify_ref, &b->lock, &flags);
+  os_typed_drain_wait_locked(&b->cb_ref, &b->lock, &flags);
+  was_up = b->ifup;
+  b->ifup = false;
+  os_typed_drain_wait_locked(&b->tx_active, &b->lock, &flags);
   spin_unlock_irqrestore(&b->lock, flags);
 
-  /* Single work_cancel_sync is exact: work_queue() in set_carrier() runs only
-   * under b->lock while bridge->registered is true, and bridge_carrier_worker
-   * loops internally without ever re-queuing itself.
-   */
-  (void)work_cancel_sync(LPWORK, &b->carrier_work);
-
+  bridge_cancel_carrier_work_sync(b);
   netdev_lower_carrier_off(&b->lower);
-  (void)netdev_ifdown(&b->lower.netdev);
-  (void)netdev_lower_unregister(&b->lower);
 
+  if (was_up && ops != NULL && ops->ifdown != NULL)
+    {
+      ops->ifdown(bridge);
+    }
+
+  (void)netdev_ifdown(&b->lower.netdev);
+  if (b->lower.netdev.d_ifdown != NULL)
+    {
+      (void)b->lower.netdev.d_ifdown(&b->lower.netdev);
+    }
+
+  (void)netdev_lower_unregister(&b->lower);
   bridge_free_tx_loop(b, true, 0u);
+
+  flags = spin_lock_irqsave(&b->lock);
   bridge->ifname[0] = '\0';
   bridge->ops = NULL;
+  spin_unlock_irqrestore(&b->lock, flags);
   bridge_store_state_rel(bridge, (uint8_t)OS_NETDEV_BRIDGE_IDLE);
 }
 
@@ -610,12 +841,17 @@ void os_netdev_bridge_set_carrier(os_netdev_bridge *bridge, bool up)
 
   b = bridge_priv(bridge);
   flags = spin_lock_irqsave(&b->lock);
-  b->desired_carrier = up;
-  if (bridge_is_reg_locked(b))
+  if (!bridge_is_reg_locked(bridge, b) ||
+      !os_typed_drain_try_enter_locked(&b->notify_ref))
     {
-      (void)work_queue(LPWORK, &b->carrier_work, bridge_carrier_worker, b, 0);
+      spin_unlock_irqrestore(&b->lock, flags);
+      return;
     }
+  b->desired_carrier = up;
   spin_unlock_irqrestore(&b->lock, flags);
+
+  bridge_queue_carrier_work(b);
+  os_typed_drain_leave(&b->notify_ref, &b->lock);
 }
 
 void os_netdev_bridge_rxready(os_netdev_bridge *bridge)
@@ -630,11 +866,16 @@ void os_netdev_bridge_rxready(os_netdev_bridge *bridge)
 
   b = bridge_priv(bridge);
   flags = spin_lock_irqsave(&b->lock);
-  if (bridge_is_reg_locked(b))
+  if (!bridge_is_reg_locked(bridge, b) || !b->ifup ||
+      !os_typed_drain_try_enter_locked(&b->notify_ref))
     {
-      netdev_lower_rxready(&b->lower);
+      spin_unlock_irqrestore(&b->lock, flags);
+      return;
     }
   spin_unlock_irqrestore(&b->lock, flags);
+
+  netdev_lower_rxready(&b->lower);
+  os_typed_drain_leave(&b->notify_ref, &b->lock);
 }
 
 void os_netdev_bridge_txdone_n(os_netdev_bridge *bridge, uint32_t count)
@@ -649,12 +890,17 @@ void os_netdev_bridge_txdone_n(os_netdev_bridge *bridge, uint32_t count)
 
   b = bridge_priv(bridge);
   flags = spin_lock_irqsave(&b->lock);
-  bridge_advance_tx_done_locked(b, count);
-  if (bridge_is_reg_locked(b))
+  if (!bridge_is_reg_locked(bridge, b) || !b->ifup ||
+      !os_typed_drain_try_enter_locked(&b->notify_ref))
     {
-      netdev_lower_txdone(&b->lower);
+      spin_unlock_irqrestore(&b->lock, flags);
+      return;
     }
+  bridge_advance_tx_done_locked(b, count);
   spin_unlock_irqrestore(&b->lock, flags);
+
+  netdev_lower_txdone(&b->lower);
+  os_typed_drain_leave(&b->notify_ref, &b->lock);
 }
 
 void os_netdev_bridge_txdone(os_netdev_bridge *bridge)
@@ -670,36 +916,22 @@ os_result os_netdev_bridge_register(os_netdev_bridge *bridge,
 {
   uint8_t dom = bridge_err_domain(cfg);
 
-  if (!is_valid_bridge_args(bridge, ops, cfg))
+  if (!bridge_is_valid_args(bridge, ops, cfg))
     {
       return os_typed_res(OS_INVALID_ARGUMENT, dom, 0u, 0u);
     }
 
-  if (!bridge_try_claim_state(bridge, (uint8_t)OS_NETDEV_BRIDGE_IDLE))
-    {
-      return os_typed_res(OS_BUSY, dom, 0u, 0u);
-    }
-
-  bridge_zero_payload(bridge);
-  bridge->ops = ops;
-  bridge_set_registered_rel(bridge, false);
-  snprintf(bridge->ifname, sizeof(bridge->ifname), "%s0", cfg->ifname_prefix);
-  bridge_store_state_rel(bridge, (uint8_t)OS_NETDEV_BRIDGE_REGISTERED);
-  return OS_RESULT_OK;
+  bridge->ops = NULL;
+  memset(bridge->ifname, 0, sizeof(bridge->ifname));
+  memset(bridge->priv_storage, 0, sizeof(bridge->priv_storage));
+  __atomic_store_n(&bridge->reg_state, (uint8_t)OS_NETDEV_BRIDGE_IDLE,
+                   __ATOMIC_RELEASE);
+  return os_typed_res(OS_UNSUPPORTED, dom, 0u, 0u);
 }
 
 void os_netdev_bridge_unregister(os_netdev_bridge *bridge)
 {
-  if (bridge == NULL ||
-      !bridge_try_claim_state(bridge, (uint8_t)OS_NETDEV_BRIDGE_REGISTERED))
-    {
-      return;
-    }
-
-  bridge_set_registered_rel(bridge, false);
-  bridge->ifname[0] = '\0';
-  bridge->ops = NULL;
-  bridge_store_state_rel(bridge, (uint8_t)OS_NETDEV_BRIDGE_IDLE);
+  (void)bridge;
 }
 
 void os_netdev_bridge_set_carrier(os_netdev_bridge *bridge, bool up)

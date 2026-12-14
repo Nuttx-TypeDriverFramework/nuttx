@@ -85,15 +85,23 @@ class WorkspaceTest(unittest.TestCase):
             self.assertEqual(descriptor.read_bytes(), original)
 
             export = [str(runtime), "export-header", "--workspace", str(build), "--user-config"]
+            default_export = [str(runtime), "export-header", "--workspace", str(build)]
             alternate = build.parent / "alternate.csconfig"
             content["values"]["CONFIG_SYSTEM_DD"] = False
             alternate.write_text(json.dumps(content))
             unregistered = subprocess.run([*export, str(alternate)], capture_output=True, text=True)
             self.assertNotEqual(unregistered.returncode, 0)
             self.assertIn("no registered kernel/apps identity", unregistered.stderr)
-            self.assertEqual(header.read_text(), uart)
+            self.assertFalse(header.exists())
+            self.assertFalse((build / ".config").exists())
+            self.assertFalse((build / "config-snapshot.json").exists())
             self.assertEqual(selections.read_bytes(), choices)
             self.assertEqual(json.loads(alternate.read_bytes()), content)
+
+            subprocess.run(default_export, check=True)
+            self.assertEqual(header.read_text(), uart)
+            self.assertTrue((build / ".config").is_file())
+            self.assertTrue((build / "config-snapshot.json").is_file())
 
             mismatched = dict(content, project={
                 "kernel": {"id": "NuttX-ICS", "version": "1.0.0"},
@@ -102,16 +110,19 @@ class WorkspaceTest(unittest.TestCase):
                 "board": {"id": "NuttX-ICS.sim", "profile": "nsh"},
             })
             selections.write_text(json.dumps(mismatched))
-            default_export = [str(runtime), "export-header", "--workspace", str(build)]
             mismatch = subprocess.run(default_export, capture_output=True, text=True)
             self.assertNotEqual(mismatch.returncode, 0)
             self.assertIn("NuttX-ICS.sim:nsh", mismatch.stderr)
-            self.assertEqual(header.read_text(), uart)
+            self.assertFalse(header.exists())
+            self.assertFalse((build / ".config").exists())
+            self.assertFalse((build / "config-snapshot.json").exists())
             selections.write_bytes(alternate.read_bytes())
             subprocess.run(default_export, check=True)
             updated_header = header.read_text()
             self.assertNotIn("#define CONFIG_SYSTEM_DD 1", updated_header)
             self.assertIn("#define CONFIG_OS_DMA 1", updated_header)
+            self.assertTrue((build / ".config").is_file())
+            self.assertTrue((build / "config-snapshot.json").is_file())
 
 
 if __name__ == "__main__":

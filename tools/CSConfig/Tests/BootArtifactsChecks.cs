@@ -1,5 +1,6 @@
 #:project ../Hosts/NuttX/CSConfig.NuttX.csproj
 #:project ../../../../modules/ST/soc/stm32/h7/host/Stm32H7Host.csproj
+using CSConfig.Codegen;
 using CSConfig.Hardware;
 using CSConfig.NuttX;
 using CSConfig.NuttX.Families;
@@ -443,10 +444,10 @@ try
             uint realArena = ExtractBracketUInt(typedFwMainCheck, "static uint8_t g_os_config_arena[");
             byte[] derivedBDtbBytes = File.ReadAllBytes(Path.Combine(boot, "ics-stm32h723zg-b.dtb"));
             Console.WriteLine($"[INFO] 43-device ics-stm32h723zg: board.dtb={mainDtbBytes.Length} B, board_b.dtb={derivedBDtbBytes.Length} B, g_os_resource_pool={realResPool}, g_os_config_arena={realArena} B.");
-            if (mainDtbBytes.Length != 37_112)
-                throw new Exception($"Expected emitter v3 4B-aligned standard FDT board.dtb == 37112 B, got {mainDtbBytes.Length} B.");
-            if (derivedBDtbBytes.Length != 8_044)
-                throw new Exception($"Expected Wave C slimmed standard FDT ics-stm32h723zg-b.dtb == 8044 B (was 12906 B), got {derivedBDtbBytes.Length} B.");
+            if (mainDtbBytes.Length != 37_196)
+                throw new Exception($"Expected emitter v3 4B-aligned standard FDT board.dtb == 37196 B, got {mainDtbBytes.Length} B.");
+            if (derivedBDtbBytes.Length != 8_124)
+                throw new Exception($"Expected Wave C slimmed standard FDT ics-stm32h723zg-b.dtb == 8124 B, got {derivedBDtbBytes.Length} B.");
             if (realResPool > 96u)
                 throw new Exception($"Expected slimmed 43-device ics-stm32h723zg g_os_resource_pool <= 96, got {realResPool}.");
             if (realArena > 13_500u)
@@ -655,6 +656,29 @@ try
         string h723DtbBundleDir = Path.Combine(temp.FullName, "h723-dtb-bundle");
         PlatformArtifacts.WriteDtbBundle(h723DtbBundleDir, profile);
 
+        // C-Q4: Trailing directory separators ('\\' and '/') must resolve to the exact same sibling lock file
+        // across WriteDtbBundle and ArtifactStaging.InvalidateDirectory (never placing a lock file inside target dir).
+        foreach (string suffix in new[] { "\\", "/" })
+        {
+            string slashDir = Path.Combine(temp.FullName, suffix == "\\" ? "dtb-trailing-backslash" : "dtb-trailing-slash");
+            string dirWithSuffix = slashDir + suffix;
+            string expectedLock = ArtifactStaging.ResolveLockFilePath(slashDir);
+            if (!string.Equals(ArtifactStaging.ResolveLockFilePath(dirWithSuffix), expectedLock, StringComparison.Ordinal))
+                throw new Exception($"ResolveLockFilePath mismatch for trailing separator '{suffix}'.");
+            if (expectedLock.StartsWith(slashDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                throw new Exception($"Lock file must be outside target directory, got '{expectedLock}'.");
+
+            PlatformArtifacts.WriteDtbBundle(dirWithSuffix, h743Bundle);
+            if (!File.Exists(Path.Combine(slashDir, "ics-stm32h743xi.dtb")))
+                throw new Exception($"WriteDtbBundle with trailing '{suffix}' failed to emit DTB.");
+            if (File.Exists(Path.Combine(slashDir, ".csconfig-publish.lock")))
+                throw new Exception($"WriteDtbBundle with trailing '{suffix}' leaked lock file inside target directory.");
+
+            ArtifactStaging.InvalidateDirectory(dirWithSuffix);
+            if (File.Exists(Path.Combine(slashDir, "ics-stm32h743xi.dtb")))
+                throw new Exception($"InvalidateDirectory with trailing '{suffix}' failed to retire DTB.");
+        }
+
         // dtb/board.{dtb,hex} must NOT be written in DTB bundle directories
         if (File.Exists(Path.Combine(h743DtbBundleDir, "board.dtb")) ||
             File.Exists(Path.Combine(h743DtbBundleDir, "board-dtb.hex")) ||
@@ -668,12 +692,12 @@ try
         byte[] h743Dtb = File.ReadAllBytes(Path.Combine(h743Dir, "generated", "typed", "board.dtb"));
         byte[] h723Dtb = File.ReadAllBytes(Path.Combine(boot, "board.dtb"));
         byte[] h723DerivedDtb = File.ReadAllBytes(Path.Combine(boot, "ics-stm32h723zg-b.dtb"));
-        if (h743Dtb.Length != 30_636 || h743Dtb.Length % 4 != 0)
-            throw new Exception($"Expected H743 board.dtb == 30636 B (%4==0), got {h743Dtb.Length} B.");
-        if (h723Dtb.Length != 37_112 || h723Dtb.Length % 4 != 0)
-            throw new Exception($"Expected H723 board.dtb == 37112 B (%4==0), got {h723Dtb.Length} B.");
-        if (h723DerivedDtb.Length != 8_044 || h723DerivedDtb.Length % 4 != 0)
-            throw new Exception($"Expected H723-B DTB == 8044 B (%4==0), got {h723DerivedDtb.Length} B.");
+        if (h743Dtb.Length != 30_712 || h743Dtb.Length % 4 != 0)
+            throw new Exception($"Expected H743 board.dtb == 30712 B (%4==0), got {h743Dtb.Length} B.");
+        if (h723Dtb.Length != 37_196 || h723Dtb.Length % 4 != 0)
+            throw new Exception($"Expected H723 board.dtb == 37196 B (%4==0), got {h723Dtb.Length} B.");
+        if (h723DerivedDtb.Length != 8_124 || h723DerivedDtb.Length % 4 != 0)
+            throw new Exception($"Expected H723-B DTB == 8124 B (%4==0), got {h723DerivedDtb.Length} B.");
 
         // H743 has 0 derived boards -> no derived_constants_check.c
         string h743Gen = Path.Combine(h743Dir, "generated", "typed");
@@ -802,6 +826,386 @@ try
         }
         if (fwInv != fwFr)
             throw new Exception("TypedFirmwareEmitter.Emit must be byte-for-byte invariant under fr-FR CurrentCulture.");
+    }
+
+    // [F5] NuttXFirmwareGenerator.Generate writes typed artifacts + DTB bundle BEFORE hardware.cmake
+    // and invalidates all outputs if DTB bundle publication fails (no orphaned hardware.cmake).
+    {
+        var f5WsDir = Path.Combine(temp.FullName, "f5-gen-fail-ws");
+        Directory.CreateDirectory(f5WsDir);
+        string blockingFile = Path.Combine(temp.FullName, "f5-dtb-out-is-file");
+        File.WriteAllText(blockingFile, "not-a-directory");
+
+        // Seed stale hardware.cmake and generated/typed to verify Generate rollback wipes them.
+        string f5HwCmake = Path.Combine(f5WsDir, "hardware.cmake");
+        File.WriteAllText(f5HwCmake, "# stale\n");
+        PlatformArtifacts.Write(f5WsDir, profile);
+        if (!File.Exists(f5HwCmake) || !Directory.Exists(PlatformArtifacts.OutputDirectory(f5WsDir)))
+            throw new Exception("F5 setup failed to seed stale artifacts.");
+
+        var f5Req = new CSConfig.Hosting.FirmwareGenerationRequest(
+            new FakeGenerateWorkspaceSession(f5WsDir),
+            Model: null!,
+            Hardware: NuttXHardwareLoader.Instance.Load(
+                new CSConfig.Hosting.HardwareLoadRequest(boardManifest, socManifest, "nsh")),
+            DtbOutputDirectory: blockingFile);
+        bool threw = false;
+        try
+        {
+            NuttXFirmwareGenerator.Instance.Generate(f5Req);
+        }
+        catch (Exception)
+        {
+            threw = true;
+        }
+        if (!threw)
+            throw new Exception("F5: Expected NuttXFirmwareGenerator.Generate to fail when DtbOutputDirectory is an existing file.");
+        if (File.Exists(f5HwCmake) || Directory.Exists(PlatformArtifacts.OutputDirectory(f5WsDir)))
+            throw new Exception("F5: Failed NuttXFirmwareGenerator.Generate left orphaned hardware.cmake or generated/typed directory.");
+    }
+
+    // [D3] ConfigWorkspace.LockPublication uses ArtifactStaging.AcquireLock retry/backoff:
+    // concurrent acquisition serializes cleanly behind an active holder instead of failing immediately,
+    // while nonexistent directories still fail fast with DirectoryNotFoundException.
+    {
+        string lockDir = Path.Combine(temp.FullName, "concurrent-pub-lock");
+        Directory.CreateDirectory(lockDir);
+        using (var holder = ConfigWorkspace.LockPublication(lockDir))
+        {
+            // Same-thread re-entry must succeed without deadlocking, and releasing inner must keep outer held.
+            using (var reentrant = ConfigWorkspace.LockPublication(lockDir))
+            {
+                _ = reentrant;
+            }
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            long acquiredAfterMs = -1;
+            using var waiterStarted = new ManualResetEventSlim(false);
+            var waiterTask = Task.Run(() =>
+            {
+                waiterStarted.Set();
+                using var second = ConfigWorkspace.LockPublication(lockDir);
+                acquiredAfterMs = sw.ElapsedMilliseconds;
+            });
+            if (!waiterStarted.Wait(TimeSpan.FromSeconds(5)))
+                throw new Exception("D3: Concurrent lock waiter task failed to start.");
+            Thread.Sleep(120);
+            if (waiterTask.IsCompleted)
+                throw new Exception("D3: ConfigWorkspace.LockPublication must wait while lock is held.");
+            holder.Dispose();
+            if (!waiterTask.Wait(TimeSpan.FromSeconds(10)))
+                throw new Exception("D3: ConfigWorkspace.LockPublication did not acquire lock after holder release.");
+            if (acquiredAfterMs < 80)
+                throw new Exception($"D3: ConfigWorkspace.LockPublication acquired unexpectedly early ({acquiredAfterMs} ms).");
+        }
+
+        string missingLockDir = Path.Combine(temp.FullName, "nonexistent-pub-lock-dir");
+        bool gotDirNotFound = false;
+        try
+        {
+            using var _ = ConfigWorkspace.LockPublication(missingLockDir);
+        }
+        catch (DirectoryNotFoundException)
+        {
+            gotDirNotFound = true;
+        }
+        if (!gotDirNotFound)
+            throw new Exception("D3: ConfigWorkspace.LockPublication must fail fast with DirectoryNotFoundException on missing directory.");
+    }
+
+    // [Macro #1] WorkspacePublication.PublishHeaderOutputs writes HeaderFile + ResolvedConfigFile + SnapshotFile,
+    // fails closed deleting all 3 on any write failure, and InvalidateHeaderOutputs stays resilient across per-file errors.
+    {
+        var miniCfg = CSConfig.Runtime.ConvertedConfig.FromModule(
+            new CSConfig.Runtime.ConfigModule("macro1/CSConfig.cs", m =>
+            {
+                m.Menu("Macro1 Test", menu =>
+                {
+                    _ = menu.Config("MACRO1_TEST_FLAG", "Macro1 Test Flag", true);
+                });
+            }));
+
+        string pubDir = Path.Combine(temp.FullName, "macro1-pub");
+        Directory.CreateDirectory(pubDir);
+        var pubSession = new FakePublishWorkspaceSession(pubDir);
+        var macroHost = new NuttXHostAdapter();
+
+        // 1) Happy path: writes all 3 outputs
+        CSConfig.Hosting.WorkspacePublication.PublishHeaderOutputs(
+            macroHost, pubSession, miniCfg);
+        if (!File.Exists(pubSession.HeaderFile) ||
+            !File.Exists(pubSession.ResolvedConfigFile!) ||
+            !File.Exists(pubSession.SnapshotFile!))
+        {
+            throw new Exception("Macro #1: PublishHeaderOutputs must write HeaderFile, ResolvedConfigFile, and SnapshotFile.");
+        }
+
+        // 2) Fail-closed when SnapshotFile write throws (directory blocking SnapshotFile)
+        File.Delete(pubSession.SnapshotFile!);
+        Directory.CreateDirectory(pubSession.SnapshotFile!);
+        bool snapThrew = false;
+        try
+        {
+            CSConfig.Hosting.WorkspacePublication.PublishHeaderOutputs(
+                macroHost, pubSession, miniCfg);
+        }
+        catch (Exception)
+        {
+            snapThrew = true;
+        }
+        if (!snapThrew)
+            throw new Exception("Macro #1: PublishHeaderOutputs must throw when SnapshotFile cannot be written.");
+        if (File.Exists(pubSession.HeaderFile) || File.Exists(pubSession.ResolvedConfigFile!))
+            throw new Exception("Macro #1: PublishHeaderOutputs must fail closed deleting HeaderFile and ResolvedConfigFile on SnapshotFile error.");
+        Directory.Delete(pubSession.SnapshotFile!);
+
+        // 3) Fail-closed when ConfigExporter.Export throws mid-write (deletes all 3 stale outputs)
+        File.WriteAllText(pubSession.HeaderFile, "stale-h");
+        File.WriteAllText(pubSession.ResolvedConfigFile!, "stale-cfg");
+        File.WriteAllText(pubSession.SnapshotFile!, "stale-snap");
+        var throwingHost = new FailingExporterHostAdapter(macroHost);
+        bool exportThrew = false;
+        try
+        {
+            CSConfig.Hosting.WorkspacePublication.PublishHeaderOutputs(
+                throwingHost, pubSession, miniCfg);
+        }
+        catch (IOException)
+        {
+            exportThrew = true;
+        }
+        if (!exportThrew)
+            throw new Exception("Macro #1: PublishHeaderOutputs must rethrow ConfigExporter.Export failure.");
+        if (File.Exists(pubSession.HeaderFile) ||
+            File.Exists(pubSession.ResolvedConfigFile!) ||
+            File.Exists(pubSession.SnapshotFile!))
+        {
+            throw new Exception("Macro #1: PublishHeaderOutputs must delete HeaderFile, ResolvedConfigFile, and SnapshotFile when Export throws.");
+        }
+
+        // 4) Resilient InvalidateHeaderOutputs: an IOException deleting one locked file must NOT skip deleting remaining outputs
+        File.WriteAllText(pubSession.HeaderFile, "locked-h");
+        File.WriteAllText(pubSession.ResolvedConfigFile!, "stale-cfg");
+        File.WriteAllText(pubSession.SnapshotFile!, "stale-snap");
+        using (var held = new FileStream(pubSession.HeaderFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            CSConfig.Hosting.WorkspacePublication.InvalidateHeaderOutputs(pubSession);
+            if (File.Exists(pubSession.ResolvedConfigFile!) || File.Exists(pubSession.SnapshotFile!))
+                throw new Exception("Macro #1: InvalidateHeaderOutputs must still delete remaining outputs when HeaderFile deletion fails.");
+        }
+        CSConfig.Hosting.WorkspacePublication.InvalidateHeaderOutputs(pubSession);
+        if (File.Exists(pubSession.HeaderFile))
+            throw new Exception("Macro #1: InvalidateHeaderOutputs must delete HeaderFile once unlocked.");
+    }
+
+    // [Macro F3 + D3-F3 + D3-F7] ArtifactStaging.PublishDirectory rollback on failure must NEVER mask
+    // a domain primary exception (e.g. InvalidDataException) even when a file inside published is held exclusively open.
+    {
+        string f3Parent = Path.Combine(temp.FullName, "f3-locked-rollback");
+        string f3Published = Path.Combine(f3Parent, "published");
+        Directory.CreateDirectory(f3Published);
+        string lockedFile = Path.Combine(f3Published, "locked.bin");
+        string staleSibling = Path.Combine(f3Published, "stale.bin");
+        File.WriteAllText(lockedFile, "locked");
+        File.WriteAllText(staleSibling, "stale");
+
+        const string primaryMsg = "Primary domain validation error must remain unmasked.";
+        InvalidDataException? caughtDomain = null;
+        using (var held = new FileStream(lockedFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            try
+            {
+                ArtifactStaging.PublishDirectory(
+                    f3Published,
+                    staging =>
+                    {
+                        File.WriteAllText(Path.Combine(staging, "partial.bin"), "partial");
+                        throw new InvalidDataException(primaryMsg);
+                    },
+                    retireOnFailure: true);
+            }
+            catch (InvalidDataException ex)
+            {
+                caughtDomain = ex;
+            }
+        }
+        if (caughtDomain == null || caughtDomain.Message != primaryMsg)
+            throw new Exception($"F3: PublishDirectory masked primary InvalidDataException when published contained a locked file (got {caughtDomain?.Message ?? "<none>"}).");
+        if (File.Exists(staleSibling))
+            throw new Exception("F3: Best-effort rollback in PublishDirectory should delete unlocked stale sibling files.");
+        if (Directory.GetDirectories(f3Parent, ".published-*").Length != 0)
+            throw new Exception("F3: PublishDirectory left stray staging directories behind after failure.");
+    }
+
+    // [D3-E P2-1] DerivedBoard whose sanitized Name collides with MainBoard's sanitized Name must fail OSCFG_TOPOLOGY
+    // instead of silently overwriting <mainStem>.dtb and <mainStem>-dtb.hex in WriteDtbBundle.
+    {
+        bool collided = false;
+        try
+        {
+            _ = HardwareProfile.From(
+                new MainDtbStemBoard(),
+                [(new CollidingDerivedDtbStemBoard(), "derived/collide_main_stem.cs")]);
+        }
+        catch (InvalidDataException ex) when (
+            ex.Message.Contains("OSCFG_TOPOLOGY", StringComparison.Ordinal) &&
+            ex.Message.Contains("dtb_stem_main.dtb", StringComparison.OrdinalIgnoreCase))
+        {
+            collided = true;
+        }
+        if (!collided)
+            throw new Exception("D3-E P2-1: DerivedBoard whose sanitized Name collides with MainBoard must fail OSCFG_TOPOLOGY.");
+    }
+
+    // [Macro P2] When hardware.cmake is held exclusively open (locked), rollback invalidation
+    // (NuttXFirmwareGenerator.Invalidate + WorkspacePublication.InvalidateHeaderOutputs + DTB dir invalidation)
+    // must still delete generated/typed/*, config.h, .config, config-snapshot.json, and dtb/* without throwing or masking.
+    {
+        string p2Dir = Path.Combine(temp.FullName, "macro-p2-locked-hwcmake");
+        string p2DtbDir = Path.Combine(temp.FullName, "macro-p2-dtb");
+        Directory.CreateDirectory(p2Dir);
+        var p2Session = new FakePublishWorkspaceSession(p2Dir);
+        string p2HwCmake = Path.Combine(p2Dir, "hardware.cmake");
+        string p2GenTyped = PlatformArtifacts.OutputDirectory(p2Dir);
+
+        File.WriteAllText(p2HwCmake, "# locked stale hardware.cmake\n");
+        PlatformArtifacts.Write(p2Dir, profile);
+        PlatformArtifacts.WriteDtbBundle(p2DtbDir, profile);
+        File.WriteAllText(p2Session.HeaderFile, "stale-h\n");
+        File.WriteAllText(p2Session.ResolvedConfigFile!, "stale-cfg\n");
+        File.WriteAllText(p2Session.SnapshotFile!, "stale-snap\n");
+
+        using (var heldHw = new FileStream(p2HwCmake, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            NuttXFirmwareGenerator.Instance.Invalidate(p2Session);
+            CSConfig.Hosting.WorkspacePublication.InvalidateHeaderOutputs(p2Session);
+            CSConfig.Hosting.WorkspacePublication.TryInvalidate(() => ArtifactStaging.InvalidateDirectory(p2DtbDir));
+
+            if (Directory.Exists(p2GenTyped) ||
+                File.Exists(p2Session.HeaderFile) ||
+                File.Exists(p2Session.ResolvedConfigFile!) ||
+                File.Exists(p2Session.SnapshotFile!) ||
+                Directory.Exists(p2DtbDir))
+            {
+                throw new Exception("Macro P2: Locked hardware.cmake must not block deleting generated/typed, config.h, .config, config-snapshot.json, or dtb/* during rollback invalidation.");
+            }
+
+            // Also verify NuttXFirmwareGenerator.Generate rollback when hardware.cmake is exclusively locked:
+            // primary IOException propagates while generated/typed and dtb output are still retired cleanly.
+            var p2Req = new CSConfig.Hosting.FirmwareGenerationRequest(
+                p2Session,
+                Model: null!,
+                Hardware: NuttXHardwareLoader.Instance.Load(
+                    new CSConfig.Hosting.HardwareLoadRequest(boardManifest, socManifest, "nsh")),
+                DtbOutputDirectory: p2DtbDir);
+            bool genThrewIo = false;
+            try
+            {
+                NuttXFirmwareGenerator.Instance.Generate(p2Req);
+            }
+            catch (IOException)
+            {
+                genThrewIo = true;
+            }
+            if (!genThrewIo)
+                throw new Exception("Macro P2: Expected NuttXFirmwareGenerator.Generate to propagate IOException when hardware.cmake is locked.");
+            if (Directory.Exists(p2GenTyped) || Directory.Exists(p2DtbDir))
+                throw new Exception("Macro P2: Failed Generate with locked hardware.cmake must still retire generated/typed and dtb output.");
+        }
+
+        NuttXFirmwareGenerator.Instance.Invalidate(p2Session);
+        if (File.Exists(p2HwCmake))
+            throw new Exception("Macro P2: NuttXFirmwareGenerator.Invalidate must delete hardware.cmake once unlocked.");
+    }
+
+    // [Macro F2] When ONE file inside generated/typed/ (e.g. board.dtb) or dtbOut is held exclusively open,
+    // InvalidateDirectory() must still delete ALL unlocked sibling artifacts before rethrowing the lock IOException,
+    // so both direct callers and WorkspacePublication.TryInvalidate leave zero unlocked stale siblings behind.
+    {
+        string f2WsDir = Path.Combine(temp.FullName, "macro-f2-locked-sibling");
+        string f2DtbDir = Path.Combine(temp.FullName, "macro-f2-dtb");
+        Directory.CreateDirectory(f2WsDir);
+        var f2Session = new FakePublishWorkspaceSession(f2WsDir);
+        string f2GenTyped = PlatformArtifacts.OutputDirectory(f2WsDir);
+
+        PlatformArtifacts.Write(f2WsDir, profile);
+        PlatformArtifacts.WriteDtbBundle(f2DtbDir, profile);
+        File.WriteAllText(Path.Combine(f2WsDir, "hardware.cmake"), "# stale\n");
+
+        string lockedBoardDtb = Path.Combine(f2GenTyped, "board.dtb");
+        string lockedOutDtb = Path.Combine(f2DtbDir, "ics-stm32h723zg.dtb");
+        string[] expectedCleanedGenFiles =
+        [
+            "devices.h",
+            "typed_firmware.c",
+            "firmware_fingerprint.h",
+            "default_dtb.c",
+            "onchip_heap_spec.json",
+            "firmware_layout.ld",
+            "firmware_memory.ld",
+            "derived_constants_check.c",
+            "board-dtb.hex",
+            "ics-stm32h723zg-b.dtb",
+            "ics-stm32h723zg-b-dtb.hex"
+        ];
+        string[] expectedCleanedDtbOutFiles =
+        [
+            "ics-stm32h723zg-dtb.hex",
+            "ics-stm32h723zg-b.dtb",
+            "ics-stm32h723zg-b-dtb.hex"
+        ];
+
+        using (var heldGen = new FileStream(lockedBoardDtb, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        using (var heldDtb = new FileStream(lockedOutDtb, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            // Direct ArtifactStaging.InvalidateDirectory must clean unlocked siblings AND propagate IOException for the locked file.
+            bool directThrew = false;
+            try
+            {
+                ArtifactStaging.InvalidateDirectory(f2GenTyped);
+            }
+            catch (IOException)
+            {
+                directThrew = true;
+            }
+            if (!directThrew)
+                throw new Exception("Macro F2: Direct InvalidateDirectory must propagate IOException when board.dtb remains locked.");
+            foreach (string sibling in expectedCleanedGenFiles)
+            {
+                if (File.Exists(Path.Combine(f2GenTyped, sibling)))
+                    throw new Exception($"Macro F2: Direct InvalidateDirectory left unlocked sibling '{sibling}' behind while board.dtb was locked.");
+            }
+
+            // Re-seed unlocked siblings and verify NuttXFirmwareGenerator.Invalidate + WorkspacePublication.TryInvalidate clean all of them!
+            File.WriteAllText(Path.Combine(f2GenTyped, "devices.h"), "// stale\n");
+            File.WriteAllText(Path.Combine(f2GenTyped, "typed_firmware.c"), "// stale\n");
+            File.WriteAllText(Path.Combine(f2GenTyped, "firmware_fingerprint.h"), "// stale\n");
+            File.WriteAllText(Path.Combine(f2GenTyped, "default_dtb.c"), "// stale\n");
+            File.WriteAllText(Path.Combine(f2GenTyped, "onchip_heap_spec.json"), "{}\n");
+            File.WriteAllText(Path.Combine(f2GenTyped, "ics-stm32h723zg-b.dtb"), "stale");
+
+            NuttXFirmwareGenerator.Instance.Invalidate(f2Session);
+            CSConfig.Hosting.WorkspacePublication.TryInvalidate(() => ArtifactStaging.InvalidateDirectory(f2DtbDir));
+
+            if (File.Exists(Path.Combine(f2WsDir, "hardware.cmake")))
+                throw new Exception("Macro F2: NuttXFirmwareGenerator.Invalidate failed to delete hardware.cmake.");
+            foreach (string sibling in expectedCleanedGenFiles)
+            {
+                if (File.Exists(Path.Combine(f2GenTyped, sibling)))
+                    throw new Exception($"Macro F2: NuttXFirmwareGenerator.Invalidate left unlocked sibling '{sibling}' behind while board.dtb was locked.");
+            }
+            foreach (string sibling in expectedCleanedDtbOutFiles)
+            {
+                if (File.Exists(Path.Combine(f2DtbDir, sibling)))
+                    throw new Exception($"Macro F2: TryInvalidate(InvalidateDirectory(dtbDir)) left unlocked sibling '{sibling}' behind while main .dtb was locked.");
+            }
+        }
+
+        // Once unlocked, invalidation removes the previously locked files and directories completely.
+        NuttXFirmwareGenerator.Instance.Invalidate(f2Session);
+        ArtifactStaging.InvalidateDirectory(f2DtbDir);
+        if (Directory.Exists(f2GenTyped) || Directory.Exists(f2DtbDir))
+            throw new Exception("Macro F2: Directories must be completely removed once locked files are released.");
     }
 
     Console.WriteLine("In-process BootArtifactsChecks passed.");
@@ -1290,6 +1694,21 @@ sealed class ArenaCapTestOverflowDerivedBoard : DerivedBoard<ArenaCapTestMainBoa
     public override IEnumerable<IDeviceNode> Devices => [new ArenaCapStringNode("n0", new string('A', 4096))];
 }
 
+sealed class MainDtbStemBoard : BoardDefinition
+{
+    public override string Name => "dtb_stem_main";
+    public override IChip Chip => SwappedNonePrivBoard.H723;
+    public override IClockPlan Clock => SwappedNonePrivBoard.Clk;
+    public override IEnumerable<IDeviceNode> Devices => [];
+    public override FirmwareDecl Firmware => new() { Dtb = DtbPartition.Flash(0x080E0000, 16 * 1024) };
+}
+
+sealed class CollidingDerivedDtbStemBoard : DerivedBoard<MainDtbStemBoard>
+{
+    public override string Name => "DTB/STEM/MAIN";
+    public override IEnumerable<IDeviceNode> Devices => [];
+}
+
 sealed class RamOnlyPlusWindowChip : IChip
 {
     public string Name => "RAMONLY_CHIP";
@@ -1328,4 +1747,74 @@ sealed class RamOnlyPlusWindowBoard : BoardDefinition
     public override IClockPlan Clock { get; } = new RamOnlyClockPlan();
     public override IEnumerable<IDeviceNode> Devices => [];
     public override FirmwareDecl Firmware { get; } = new() { Dtb = DtbPartition.Flash(0x24030000UL, 64 * 1024) };
+}
+
+sealed class FakeGenerateWorkspaceSession(string workspaceDir) : CSConfig.Hosting.IWorkspaceSession
+{
+    public string WorkspaceDirectory => workspaceDir;
+    public string SourceRoot => workspaceDir;
+    public string Profile => "ics-stm32h723zg:nsh";
+    public string UserConfigFile => Path.Combine(workspaceDir, "user.csconfig");
+    public string? SnapshotFile => null;
+    public string? BaselineFile => null;
+    public string HeaderFile => Path.Combine(workspaceDir, "config.h");
+    public string? ResolvedConfigFile => Path.Combine(workspaceDir, ".config");
+    public string? HardwareMetadataFile => null;
+    public string GeneratedOutputDirectory => PlatformArtifacts.OutputDirectory(workspaceDir);
+    public string SourceSummary => "test";
+    public bool HasHardware => true;
+    public CSConfig.Runtime.ProjectIdentity? Project => null;
+    public string? ResolveSource(string key) => null;
+    public void RequireRegisteredProject() => throw new NotSupportedException();
+    public IDisposable LockPublication() => ConfigWorkspace.LockPublication(workspaceDir);
+    public CSConfig.Runtime.ConvertedConfig LoadModel(out IReadOnlyList<string> warnings, string? userFile = null, bool loadDefaultUserFile = true) =>
+        throw new NotSupportedException();
+    public void SaveUserConfig(CSConfig.Runtime.ConvertedConfig model, string? path = null) => throw new NotSupportedException();
+    public void SaveBaseline(CSConfig.Runtime.ConvertedConfig model, string? path = null) => throw new NotSupportedException();
+}
+
+sealed class FakePublishWorkspaceSession(string workspaceDir) : CSConfig.Hosting.IWorkspaceSession
+{
+    public string WorkspaceDirectory => workspaceDir;
+    public string SourceRoot => workspaceDir;
+    public string Profile => "macro1:test";
+    public string UserConfigFile => Path.Combine(workspaceDir, "product.csconfig");
+    public string? SnapshotFile => Path.Combine(workspaceDir, CSConfig.Runtime.ConvertedConfig.DiagnosticSnapshotFileName);
+    public string? BaselineFile => null;
+    public string HeaderFile => Path.Combine(workspaceDir, "config.h");
+    public string? ResolvedConfigFile => Path.Combine(workspaceDir, ".config");
+    public string? HardwareMetadataFile => null;
+    public string GeneratedOutputDirectory => PlatformArtifacts.OutputDirectory(workspaceDir);
+    public string SourceSummary => "macro1";
+    public bool HasHardware => false;
+    public CSConfig.Runtime.ProjectIdentity? Project => null;
+    public string? ResolveSource(string key) => null;
+    public void RequireRegisteredProject() => throw new NotSupportedException();
+    public IDisposable LockPublication() => ConfigWorkspace.LockPublication(workspaceDir);
+    public CSConfig.Runtime.ConvertedConfig LoadModel(out IReadOnlyList<string> warnings, string? userFile = null, bool loadDefaultUserFile = true) =>
+        throw new NotSupportedException();
+    public void SaveUserConfig(CSConfig.Runtime.ConvertedConfig model, string? path = null) => throw new NotSupportedException();
+    public void SaveBaseline(CSConfig.Runtime.ConvertedConfig model, string? path = null) => throw new NotSupportedException();
+}
+
+sealed class FailingExporterHostAdapter(CSConfig.Hosting.IHostAdapter inner) : CSConfig.Hosting.IHostAdapter
+{
+    public CSConfig.Hosting.HostMetadata Metadata => inner.Metadata;
+    public CSConfig.Hosting.IWorkspaceService Workspace => inner.Workspace;
+    public CSConfig.Hosting.IHardwareLoader Hardware => inner.Hardware;
+    public CSConfig.Hosting.IConfigExporter ConfigExporter { get; } = new ThrowingExporter(inner.ConfigExporter);
+    public CSConfig.Hosting.IFirmwareGenerator FirmwareGenerator => inner.FirmwareGenerator;
+    public CSConfig.Hosting.ISourceOriginMapper SourceOrigins => inner.SourceOrigins;
+
+    sealed class ThrowingExporter(CSConfig.Hosting.IConfigExporter innerExporter) : CSConfig.Hosting.IConfigExporter
+    {
+        public CSConfig.Config.ISymbolFormat SymbolFormat => innerExporter.SymbolFormat;
+        public IReadOnlySet<string> BaselineExcludedSymbols => innerExporter.BaselineExcludedSymbols;
+        public void Export(CSConfig.Runtime.ConvertedConfig model, CSConfig.Hosting.ConfigExportOptions options)
+        {
+            File.WriteAllText(options.HeaderPath, "partial");
+            throw new IOException("Simulated header export failure.");
+        }
+        public CSConfig.Config.LoadedBaseline ReadBaseline(string baselinePath) => innerExporter.ReadBaseline(baselinePath);
+    }
 }

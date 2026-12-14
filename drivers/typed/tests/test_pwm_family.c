@@ -1,6 +1,6 @@
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 
-#include <drivers/typed/core/internal.h>
+#include <drivers/typed/platform/platform_internal.h>
 #include <drivers/typed/tests/host_runtime.h>
 #include <host_fault_inject.h>
 #include <nuttx/irq.h>
@@ -58,6 +58,8 @@ typedef struct mock_pwm_hw
   bool           is_open;
   bool           is_running;
   bool           fail_next_open;
+  bool           fail_next_stop;
+  bool           fail_next_close;
   bool           block_next_set_duty;
   sem_t          duty_entered_sem;
   sem_t          duty_release_sem;
@@ -121,6 +123,13 @@ static os_result mock_pwm_close(os_pwm_backend *b)
   irqstate_t flags = spin_lock_irqsave(&hw->lock);
 
   hw->close_calls++;
+  if (hw->fail_next_close)
+    {
+      hw->fail_next_close = false;
+      spin_unlock_irqrestore(&hw->lock, flags);
+      return (os_result){ OS_IO_ERROR, OS_DOMAIN_PWM, 0u, 0u };
+    }
+
   hw->is_open = false;
   spin_unlock_irqrestore(&hw->lock, flags);
   return OS_RESULT_OK;
@@ -143,6 +152,13 @@ static os_result mock_pwm_stop(os_pwm_backend *b)
   irqstate_t flags = spin_lock_irqsave(&hw->lock);
 
   hw->stop_calls++;
+  if (hw->fail_next_stop)
+    {
+      hw->fail_next_stop = false;
+      spin_unlock_irqrestore(&hw->lock, flags);
+      return (os_result){ OS_IO_ERROR, OS_DOMAIN_PWM, 0u, 0u };
+    }
+
   hw->is_running = false;
   spin_unlock_irqrestore(&hw->lock, flags);
   return OS_RESULT_OK;
@@ -337,9 +353,12 @@ static os_result mock_pwm_probe(const os_device_desc *d, const uint8_t *c)
     }
 
   ((os_device_desc *)(uintptr_t)d)->family_config = (uint8_t *)&g_fcfg[idx];
-  g_hw[idx].ch = os_pwm_backend_register(d, &g_hw[idx].base);
-  return g_hw[idx].ch != NULL ? OS_RESULT_OK :
-         (os_result){ OS_INVALID_ARGUMENT, OS_DOMAIN_PWM, 0u, 0u };
+  if (os_pwm_register_device(d, &g_hw[idx].base).code != OS_OK)
+    {
+      return (os_result){ OS_INVALID_ARGUMENT, OS_DOMAIN_PWM, 0u, 0u };
+    }
+  g_hw[idx].ch = g_hw[idx].base.owner;
+  return OS_RESULT_OK;
 }
 
 static const os_driver g_mock_drv =
@@ -364,6 +383,7 @@ static const os_family_entry g_fam_entries[1] =
     .flags = 0u,
     .dev_pool = (uint8_t *)g_pwm_devs,
     .dev_stride = sizeof(os_pwm_dev),
+    .dev_align = _Alignof(os_pwm_dev),
     .dev_capacity = MOCK_PWM_COUNT,
     .reset = os_pwm_family_reset
   }
@@ -406,7 +426,7 @@ static int setup_mock_pwm_platform(void)
     }
 
   /* 0: pwm_led - mutable 1 kHz (1,000,000 ns), ACTIVE_HIGH, IDLE_LOW */
-  g_fcfg[0].initial_period_ns = OS_PWM_FREQ_HZ(1000u);
+  g_fcfg[0].initial_period_ns = os_typed_freq_hz_to_period_ns(1000u);
   g_fcfg[0].initial_duty_ppm  = 0u;
   g_fcfg[0].polarity          = OS_PWM_POLARITY_ACTIVE_HIGH;
   g_fcfg[0].idle_level        = OS_PWM_IDLE_LOW;
@@ -419,7 +439,7 @@ static int setup_mock_pwm_platform(void)
                                                       g_hw[0].period_ns);
 
   /* 1: pwm_ch1 - fixed 20 kHz (50,000 ns), ACTIVE_HIGH, IDLE_LOW */
-  g_fcfg[1].initial_period_ns = OS_PWM_FREQ_HZ(20000u);
+  g_fcfg[1].initial_period_ns = os_typed_freq_hz_to_period_ns(20000u);
   g_fcfg[1].initial_duty_ppm  = UINT32_C(250000);
   g_fcfg[1].polarity          = OS_PWM_POLARITY_ACTIVE_HIGH;
   g_fcfg[1].idle_level        = OS_PWM_IDLE_LOW;
@@ -433,7 +453,7 @@ static int setup_mock_pwm_platform(void)
                                                       g_hw[1].period_ns);
 
   /* 2: pwm_ch2 - fixed 20 kHz (50,000 ns), ACTIVE_LOW, IDLE_HIGH */
-  g_fcfg[2].initial_period_ns = OS_PWM_FREQ_HZ(20000u);
+  g_fcfg[2].initial_period_ns = os_typed_freq_hz_to_period_ns(20000u);
   g_fcfg[2].initial_duty_ppm  = UINT32_C(500000);
   g_fcfg[2].polarity          = OS_PWM_POLARITY_ACTIVE_LOW;
   g_fcfg[2].idle_level        = OS_PWM_IDLE_HIGH;
@@ -811,13 +831,13 @@ static int test_period_policy_and_updates(void)
   TEST_CHECK(os_pwm_open(&k_aux, &aux).code == OS_OK);
 
   /* Fixed-period channels MUST return OS_PERMISSION_DENIED even if backend has ops */
-  TEST_CHECK(os_pwm_set_period_duty(fan, OS_PWM_FREQ_HZ(10000u), UINT32_C(500000)).code ==
+  TEST_CHECK(os_pwm_set_period_duty(fan, os_typed_freq_hz_to_period_ns(10000u), UINT32_C(500000)).code ==
              OS_PERMISSION_DENIED);
-  TEST_CHECK(os_pwm_set_period_pulse(fan, OS_PWM_FREQ_HZ(10000u), UINT64_C(50000)).code ==
+  TEST_CHECK(os_pwm_set_period_pulse(fan, os_typed_freq_hz_to_period_ns(10000u), UINT64_C(50000)).code ==
              OS_PERMISSION_DENIED);
-  TEST_CHECK(os_pwm_set_period_duty(aux, OS_PWM_FREQ_HZ(10000u), UINT32_C(500000)).code ==
+  TEST_CHECK(os_pwm_set_period_duty(aux, os_typed_freq_hz_to_period_ns(10000u), UINT32_C(500000)).code ==
              OS_PERMISSION_DENIED);
-  TEST_CHECK(os_pwm_set_period_pulse(aux, OS_PWM_FREQ_HZ(10000u), UINT64_C(50000)).code ==
+  TEST_CHECK(os_pwm_set_period_pulse(aux, os_typed_freq_hz_to_period_ns(10000u), UINT64_C(50000)).code ==
              OS_PERMISSION_DENIED);
   TEST_CHECK(g_hw[2].set_period_duty_calls == 0u);
   TEST_CHECK(g_hw[2].set_period_pulse_calls == 0u);
@@ -834,7 +854,7 @@ static int test_period_policy_and_updates(void)
   TEST_CHECK(g_hw[0].set_period_pulse_calls == 0u);
 
   /* Mutable-period channel: set_period_duty -> 5 kHz (200,000 ns), 40% */
-  TEST_CHECK(os_pwm_set_period_duty(led, OS_PWM_FREQ_HZ(5000u), UINT32_C(400000)).code ==
+  TEST_CHECK(os_pwm_set_period_duty(led, os_typed_freq_hz_to_period_ns(5000u), UINT32_C(400000)).code ==
              OS_OK);
   TEST_CHECK(g_hw[0].set_period_duty_calls == 1u);
   TEST_CHECK(os_pwm_get_state(led, &st).code == OS_OK);
@@ -925,7 +945,7 @@ static int test_get_info_and_get_state(void)
 }
 
 /* ------------------------------------------------------------------------
- * Test 6: Untrusted DTB validation in os_pwm_backend_register & family reset
+ * Test 6: Untrusted DTB validation in os_pwm_register_device & family reset
  * ------------------------------------------------------------------------ */
 static int test_untrusted_dtb_and_family_reset(void)
 {
@@ -954,60 +974,60 @@ static int test_untrusted_dtb_and_family_reset(void)
   cfg.initial_duty_ppm  = 0u;
   cfg.polarity          = OS_PWM_POLARITY_ACTIVE_HIGH;
   cfg.idle_level        = OS_PWM_IDLE_LOW;
-  TEST_CHECK(os_pwm_backend_register(&desc, &tmp_hw.base) == NULL);
+  TEST_CHECK(os_pwm_register_device(&desc, &tmp_hw.base).code != OS_OK);
 
   /* 2. initial_duty_ppm > OS_PWM_DUTY_PPM_MAX must be rejected */
   memset(&cfg, 0, sizeof(cfg));
-  cfg.initial_period_ns = OS_PWM_FREQ_HZ(1000u);
+  cfg.initial_period_ns = os_typed_freq_hz_to_period_ns(1000u);
   cfg.initial_duty_ppm  = OS_PWM_DUTY_PPM_MAX + 1u;
   cfg.polarity          = OS_PWM_POLARITY_ACTIVE_HIGH;
   cfg.idle_level        = OS_PWM_IDLE_LOW;
-  TEST_CHECK(os_pwm_backend_register(&desc, &tmp_hw.base) == NULL);
+  TEST_CHECK(os_pwm_register_device(&desc, &tmp_hw.base).code != OS_OK);
 
   /* 3. Invalid polarity enum must be rejected */
   memset(&cfg, 0, sizeof(cfg));
-  cfg.initial_period_ns = OS_PWM_FREQ_HZ(1000u);
+  cfg.initial_period_ns = os_typed_freq_hz_to_period_ns(1000u);
   cfg.initial_duty_ppm  = 0u;
   cfg.polarity          = (os_pwm_polarity)2u;
   cfg.idle_level        = OS_PWM_IDLE_LOW;
-  TEST_CHECK(os_pwm_backend_register(&desc, &tmp_hw.base) == NULL);
+  TEST_CHECK(os_pwm_register_device(&desc, &tmp_hw.base).code != OS_OK);
 
   /* 4. Invalid idle_level enum must be rejected */
   memset(&cfg, 0, sizeof(cfg));
-  cfg.initial_period_ns = OS_PWM_FREQ_HZ(1000u);
+  cfg.initial_period_ns = os_typed_freq_hz_to_period_ns(1000u);
   cfg.initial_duty_ppm  = 0u;
   cfg.polarity          = OS_PWM_POLARITY_ACTIVE_HIGH;
   cfg.idle_level        = (os_pwm_idle_level)99u;
-  TEST_CHECK(os_pwm_backend_register(&desc, &tmp_hw.base) == NULL);
+  TEST_CHECK(os_pwm_register_device(&desc, &tmp_hw.base).code != OS_OK);
 
   /* 5. Wrong device family must be rejected */
   memset(&cfg, 0, sizeof(cfg));
-  cfg.initial_period_ns = OS_PWM_FREQ_HZ(1000u);
+  cfg.initial_period_ns = os_typed_freq_hz_to_period_ns(1000u);
   cfg.initial_duty_ppm  = OS_PWM_DUTY_PPM_MAX;
   cfg.polarity          = OS_PWM_POLARITY_ACTIVE_HIGH;
   cfg.idle_level        = OS_PWM_IDLE_LOW;
   desc.family = OS_FAMILY_GPIO;
-  TEST_CHECK(os_pwm_backend_register(&desc, &tmp_hw.base) == NULL);
+  TEST_CHECK(os_pwm_register_device(&desc, &tmp_hw.base).code != OS_OK);
   desc.family = OS_FAMILY_PWM;
 
   /* 6. period_mutable == true without set_period_* ops must be rejected */
   cfg.period_mutable = true;
   tmp_hw.base.ops = &g_mock_ops_fixed_only;
-  TEST_CHECK(os_pwm_backend_register(&desc, &tmp_hw.base) == NULL);
+  TEST_CHECK(os_pwm_register_device(&desc, &tmp_hw.base).code != OS_OK);
 
   /* 7. Missing mandatory ops (e.g. start == NULL) must be rejected */
   broken_ops = g_mock_ops_full;
   broken_ops.start = NULL;
   tmp_hw.base.ops = &broken_ops;
-  TEST_CHECK(os_pwm_backend_register(&desc, &tmp_hw.base) == NULL);
+  TEST_CHECK(os_pwm_register_device(&desc, &tmp_hw.base).code != OS_OK);
 
   /* 8. Valid boundary config (duty == MAX, mutable with full ops) succeeds */
   tmp_hw.base.ops = &g_mock_ops_full;
-  TEST_CHECK(os_pwm_backend_register(&desc, &tmp_hw.base) == &tmp_dev);
+  TEST_CHECK(os_pwm_register_device(&desc, &tmp_hw.base).code == OS_OK && tmp_hw.base.owner == &tmp_dev);
 
   os_pwm_family_reset();
   TEST_CHECK(tmp_hw.shutdown_calls == 1u);
-  TEST_CHECK(!tmp_dev.initialized);
+  TEST_CHECK(tmp_dev.hw == NULL && tmp_hw.base.owner == NULL);
 
   /* 9. Running channel during os_platform_reset() auto-stops, closes & shuts down */
   {
@@ -1533,17 +1553,17 @@ static int test_w3_pwm_concurrent_reset_and_reregister(void)
   /* Part A: Active-session re-registration returns NULL (busy) without mutating
    * hw/config/current_period_ns; idle re-registration after close succeeds.
    */
-  TEST_CHECK(os_pwm_backend_register(&desc, &mock.base) == &dev_store);
+  TEST_CHECK(os_pwm_register_device(&desc, &mock.base).code == OS_OK && mock.base.owner == &dev_store);
   TEST_CHECK(os_pwm_open_device(&desc, &h).code == OS_OK);
 
   desc.family_config = (uint8_t *)&alt_fcfg;
-  TEST_CHECK(os_pwm_backend_register(&desc, &alt_mock.base) == NULL);
+  TEST_CHECK(os_pwm_register_device(&desc, &alt_mock.base).code == OS_BUSY);
   TEST_CHECK(dev_store.hw == &mock.base);
   TEST_CHECK(dev_store.config.initial_period_ns == UINT64_C(1000000));
   TEST_CHECK(os_pwm_set_pulse_ns(h, UINT64_C(500000)).code == OS_OK);
 
   TEST_CHECK(os_pwm_close(h, OS_DEADLINE_MS(500)).code == OS_OK);
-  TEST_CHECK(os_pwm_backend_register(&desc, &alt_mock.base) == &dev_store);
+  TEST_CHECK(os_pwm_register_device(&desc, &alt_mock.base).code == OS_OK && alt_mock.base.owner == &dev_store);
   TEST_CHECK(dev_store.hw == &alt_mock.base);
   TEST_CHECK(dev_store.config.initial_period_ns == UINT64_C(200000));
   TEST_CHECK(os_pwm_open_device(&desc, &h).code == OS_OK);
@@ -1575,7 +1595,7 @@ static int test_w3_pwm_concurrent_reset_and_reregister(void)
       mock.base.ops = &g_w3_pwm_ops;
       atomic_store(&mock.block_open, true);
       atomic_store(&mock.fail_open, fail_open);
-      TEST_CHECK(os_pwm_backend_register(&desc, &mock.base) == &dev_store);
+      TEST_CHECK(os_pwm_register_device(&desc, &mock.base).code == OS_OK && mock.base.owner == &dev_store);
 
       memset(&w_open, 0, sizeof(w_open));
       w_open.desc = &desc;
@@ -1585,7 +1605,7 @@ static int test_w3_pwm_concurrent_reset_and_reregister(void)
 
       /* Re-register during OPENING must be rejected as busy */
       desc.family_config = (uint8_t *)&alt_fcfg;
-      TEST_CHECK(os_pwm_backend_register(&desc, &alt_mock.base) == NULL);
+      TEST_CHECK(os_pwm_register_device(&desc, &alt_mock.base).code == OS_BUSY);
       TEST_CHECK(dev_store.hw == &mock.base);
       desc.family_config = (uint8_t *)&fcfg;
 
@@ -1607,7 +1627,7 @@ static int test_w3_pwm_concurrent_reset_and_reregister(void)
       TEST_CHECK(atomic_load(&mock.shutdown_calls) == 1u);
       TEST_CHECK(atomic_load(&mock.double_shutdown) == 0u);
       TEST_CHECK(atomic_load(&mock.close_before_open_ret) == 0u);
-      TEST_CHECK(!dev_store.initialized);
+      TEST_CHECK(dev_store.hw == NULL && mock.base.owner == NULL);
       reset_hits += w_rst.worker_hits;
     }
   TEST_CHECK(reset_hits > 0u);
@@ -1632,7 +1652,7 @@ static int test_w3_pwm_concurrent_reset_and_reregister(void)
       memset(&mock, 0, sizeof(mock));
       mock.base.ops = &g_w3_pwm_ops;
       atomic_store(&mock.block_duty, true);
-      TEST_CHECK(os_pwm_backend_register(&desc, &mock.base) == &dev_store);
+      TEST_CHECK(os_pwm_register_device(&desc, &mock.base).code == OS_OK && mock.base.owner == &dev_store);
       TEST_CHECK(os_pwm_open_device(&desc, &h).code == OS_OK);
 
       memset(&w_duty, 0, sizeof(w_duty));
@@ -1666,7 +1686,7 @@ static int test_w3_pwm_concurrent_reset_and_reregister(void)
       TEST_CHECK(atomic_load(&mock.close_calls) == 1u);
       TEST_CHECK(atomic_load(&mock.shutdown_calls) == 1u);
       TEST_CHECK(atomic_load(&mock.double_shutdown) == 0u);
-      TEST_CHECK(!dev_store.initialized);
+      TEST_CHECK(dev_store.hw == NULL && mock.base.owner == NULL);
       close_hits += w_close.worker_hits;
     }
   TEST_CHECK(close_hits > 0u);
@@ -1738,7 +1758,7 @@ static int test_w3_pwm_bad_context_and_domain_norm(void)
   desc.state = OS_DEVICE_STATE_READY;
   desc.runtime = (uint8_t *)&dev_store;
   desc.family_config = (uint8_t *)&fcfg;
-  TEST_CHECK(os_pwm_backend_register(&desc, &mock.base) == &dev_store);
+  TEST_CHECK(os_pwm_register_device(&desc, &mock.base).code == OS_OK && mock.base.owner == &dev_store);
 
   atomic_store(&mock.inject_err, true);
   res = os_pwm_open_device(&desc, &h);
@@ -1784,16 +1804,95 @@ static int test_w3_pwm_bad_context_and_domain_norm(void)
   TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_PWM &&
              res.detail == 0x33u);
 
-  /* close() op domain normalization */
+  /* Failed stop() cancels close -> reopen blocked until retry close succeeds */
   atomic_store(&mock.fail_stop_only, false);
   atomic_store(&mock.inject_err, false);
+  TEST_CHECK(os_pwm_open_device(&desc, &h_bad).code == OS_BUSY);
+  TEST_CHECK(os_pwm_close(h, OS_DEADLINE_MS(500)).code == OS_OK);
+
+  /* close() op domain normalization + fail-closed rollback */
   TEST_CHECK(os_pwm_open_device(&desc, &h).code == OS_OK);
   atomic_store(&mock.inject_err, true);
   res = os_pwm_close(h, OS_DEADLINE_MS(500));
   TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_PWM &&
              res.detail == 0x33u);
+  atomic_store(&mock.inject_err, false);
+  TEST_CHECK(os_pwm_open_device(&desc, &h_bad).code == OS_BUSY);
+  TEST_CHECK(os_pwm_close(h, OS_DEADLINE_MS(500)).code == OS_OK);
 
   os_pwm_family_reset();
+  return 0;
+}
+
+static int test_d1_pwm_fail_closed_close(void)
+{
+  static const os_pwm_alias k_led = { "led_pwm", false };
+  os_pwm h = OS_PWM_INVALID;
+  os_pwm h2 = OS_PWM_INVALID;
+  os_pwm_state st;
+  uint32_t close_before;
+  os_result res;
+
+  TEST_CHECK(setup_mock_pwm_platform() == 0);
+  TEST_CHECK(os_pwm_open(&k_led, &h).code == OS_OK);
+  TEST_CHECK(os_pwm_start(h).code == OS_OK);
+
+  /* 1. Failed stop() keeps ch->running == true, skips ops->close(), blocks reopen */
+  close_before = g_hw[0].close_calls;
+  g_hw[0].fail_next_stop = true;
+  res = os_pwm_close(h, OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_PWM);
+  TEST_CHECK(g_hw[0].close_calls == close_before);
+  TEST_CHECK(g_pwm_devs[0].running);
+  TEST_CHECK(os_pwm_open(&k_led, &h2).code == OS_BUSY);
+  TEST_CHECK(os_pwm_get_state(h, &st).code == OS_OK && st.running);
+
+  /* 2. Stop succeeds, ops->close() fails -> ch->running == false, close cancelled */
+  g_hw[0].fail_next_close = true;
+  res = os_pwm_close(h, OS_DEADLINE_MS(100));
+  TEST_CHECK(res.code == OS_IO_ERROR && res.domain == OS_DOMAIN_PWM);
+  TEST_CHECK(!g_pwm_devs[0].running);
+  TEST_CHECK(g_hw[0].is_open);
+  TEST_CHECK(os_pwm_open(&k_led, &h2).code == OS_BUSY);
+
+  /* 3. Retry close succeeds cleanly; stale handle invalid; reopen succeeds */
+  TEST_CHECK(os_pwm_close(h, OS_DEADLINE_MS(100)).code == OS_OK);
+  TEST_CHECK(!g_hw[0].is_open);
+  TEST_CHECK(os_pwm_close(h, OS_DEADLINE_MS(100)).code == OS_NOT_FOUND);
+  TEST_CHECK(os_pwm_open(&k_led, &h2).code == OS_OK);
+  TEST_CHECK(os_pwm_close(h2, OS_DEADLINE_MS(100)).code == OS_OK);
+  os_platform_reset();
+
+  /* [F8 + C-Q1] pwm_reset_pass2() fail-closed gating & sticky quarantine:
+   * (a) stop() fails -> neither close() nor shutdown() is called,
+   *     hw->owner is retained, and re-registration is rejected with OS_BUSY.
+   */
+  TEST_CHECK(setup_mock_pwm_platform() == 0);
+  TEST_CHECK(os_pwm_open(&k_led, &h).code == OS_OK);
+  TEST_CHECK(os_pwm_start(h).code == OS_OK);
+  g_hw[0].close_calls = 0u;
+  g_hw[0].shutdown_calls = 0u;
+  g_hw[0].fail_next_stop = true;
+  os_pwm_family_reset();
+  TEST_CHECK(g_hw[0].close_calls == 0u && g_hw[0].shutdown_calls == 0u);
+  TEST_CHECK(g_hw[0].base.owner == &g_pwm_devs[0]);
+  TEST_CHECK(os_pwm_register_device(&g_devs[0], &g_hw[0].base).code == OS_BUSY);
+  os_platform_reset();
+
+  /* (b) stop() succeeds, close() fails -> shutdown() is NOT called,
+   *     hw->owner is retained, and re-registration is rejected with OS_BUSY.
+   */
+  TEST_CHECK(setup_mock_pwm_platform() == 0);
+  TEST_CHECK(os_pwm_open(&k_led, &h).code == OS_OK);
+  TEST_CHECK(os_pwm_start(h).code == OS_OK);
+  g_hw[0].close_calls = 0u;
+  g_hw[0].shutdown_calls = 0u;
+  g_hw[0].fail_next_close = true;
+  os_pwm_family_reset();
+  TEST_CHECK(g_hw[0].close_calls == 1u && g_hw[0].shutdown_calls == 0u);
+  TEST_CHECK(g_hw[0].base.owner == &g_pwm_devs[0]);
+  TEST_CHECK(os_pwm_register_device(&g_devs[0], &g_hw[0].base).code == OS_BUSY);
+  os_platform_reset();
   return 0;
 }
 
@@ -1836,6 +1935,10 @@ int main(void)
       return 1;
     }
   if (test_w3_pwm_bad_context_and_domain_norm() != 0)
+    {
+      return 1;
+    }
+  if (test_d1_pwm_fail_closed_close() != 0)
     {
       return 1;
     }

@@ -1,9 +1,7 @@
 #ifndef __INCLUDE_NUTTX_TYPED_BACKEND_USB_DEV_H
 #define __INCLUDE_NUTTX_TYPED_BACKEND_USB_DEV_H
 
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
 #include <nuttx/typed/dma.h>
 #include <nuttx/typed/backend/console_transport.h>
@@ -80,6 +78,11 @@ typedef struct os_usb_udc_backend_ops
                          uint8_t ep_out,
                          uint8_t *buf,
                          uint32_t max_len);
+  /* DMA endpoint submissions pass safe_dma_addr == 0u with len == 0u for ZLPs
+   * (no DMA mapping is created for zero-length transfers). For lengths above
+   * the endpoint MPS, backends MUST perform multi-packet segmentation (IN)
+   * and coalescing (OUT) up to the requested length / max_len.
+   */
   os_result (*ep_tx_dma)(os_usb_udc_backend *hw,
                          uint8_t ep_in,
                          uintptr_t safe_dma_addr,
@@ -94,13 +97,17 @@ typedef struct os_usb_udc_backend_ops
 struct os_usb_udc_backend
 {
   const os_usb_udc_backend_ops *ops;
+  os_usb_dev_port              *owner;
+  uint8_t                       min_setup_slots;
+  bool                          set_address_pre_status;
 };
 
 /* Composite function callbacks (all MUST be non-reentrant with respect to
  * os_usb_dev_{register,unregister}_function, connect, and disconnect; bind()
  * runs in task context under lifecycle_lock, all other callbacks run either
- * in UDC ISR context under bus_ref or, for on_reset(), in task teardown under
- * lifecycle_lock after bus_ref drains to zero).
+ * in serialized UDC ISR context under bus_ref or, for on_reset(), in task
+ * teardown after bus_ref drains to zero. on_reset() MUST be idempotent and
+ * MUST NOT assume fn->parent != NULL).
  */
 typedef struct os_usb_function_ops
 {
@@ -113,8 +120,14 @@ typedef struct os_usb_function_ops
                            uint8_t *data,
                            uint32_t data_len,
                            uint32_t *out_len);
-  void      (*on_ep_in_done)(os_usb_function *fn, uint8_t ep_in, uint32_t xferred);
-  void      (*on_ep_out_done)(os_usb_function *fn, uint8_t ep_out, uint32_t xferred);
+  void      (*on_ep_in_done)(os_usb_function *fn,
+                             uint8_t ep_in,
+                             uint32_t xferred,
+                             os_result status);
+  void      (*on_ep_out_done)(os_usb_function *fn,
+                              uint8_t ep_out,
+                              uint32_t xferred,
+                              os_result status);
   void      (*on_ep_clear_halt)(os_usb_function *fn, uint8_t ep_addr);
   void      (*on_reset)(os_usb_function *fn);
 } os_usb_function_ops;
@@ -127,16 +140,22 @@ struct os_usb_function
   uint8_t                    interface_count;
 };
 
-/* UDC backend registration and ISR-upcall entrypoints */
+/* UDC backend registration and serialized ISR-upcall entrypoints.
+ * Backends MUST serialize all os_usb_udc_on_*() upcalls per controller port.
+ */
 
-os_usb_dev_port *os_usb_udc_register(const os_device_desc *dev,
+os_result os_usb_dev_register_device(const os_device_desc *dev,
                                      os_usb_udc_backend *hw);
 
 void os_usb_udc_on_reset(os_usb_dev_port *port, os_usb_speed speed);
 void os_usb_udc_on_disconnect(os_usb_dev_port *port);
 void os_usb_udc_on_suspend(os_usb_dev_port *port);
 void os_usb_udc_on_resume(os_usb_dev_port *port);
-void os_usb_udc_on_setup(os_usb_dev_port *port, const uint8_t *setup_8b);
+/* IRQ/FIFO-mode SETUP upcall (rejected when the port operates in DMA mode). */
+void os_usb_udc_on_setup(os_usb_dev_port *port,
+                         const uint8_t setup_8b[OS_USB_SETUP_PKT_BYTES]);
+/* DMA-mode SETUP upcall passing the bus address of the completed 8-byte slot. */
+void os_usb_udc_on_setup_dma(os_usb_dev_port *port, uintptr_t setup_bus_addr);
 void os_usb_udc_on_ep_in_done(os_usb_dev_port *port,
                               uint8_t ep_in,
                               uint32_t xferred);
@@ -172,6 +191,7 @@ os_result os_usb_dev_unregister_function(os_usb_dev_port *port,
                                          os_usb_function *fn);
 os_usb_speed os_usb_dev_get_speed(const os_usb_dev_port *port);
 bool os_usb_dev_is_configured(const os_usb_dev_port *port);
+bool os_usb_dev_uses_dma(const os_usb_dev_port *port);
 
 /* Non-EP0 endpoint transport API (ep_num MUST be in [1, max_endpoints - 1]).
  * EP0 (0x00 / 0x80) is owned exclusively by the USB device core; passing
@@ -181,20 +201,28 @@ os_result os_usb_dev_ep_open(os_usb_dev_port *port,
                              os_usb_function *owner,
                              uint8_t ep_addr,
                              os_usb_ep_type type,
-                             uint16_t mps);
-void      os_usb_dev_ep_close(os_usb_dev_port *port, uint8_t ep_addr);
+                             uint16_t mps,
+                             uint32_t *out_ep_gen);
+void      os_usb_dev_ep_close(os_usb_dev_port *port,
+                              uint8_t ep_addr,
+                              uint32_t ep_gen);
 os_result os_usb_dev_ep_tx(os_usb_dev_port *port,
                            uint8_t ep_in,
+                           uint32_t ep_gen,
                            const uint8_t *buf,
                            uint32_t len);
 os_result os_usb_dev_ep_rx(os_usb_dev_port *port,
                            uint8_t ep_out,
+                           uint32_t ep_gen,
                            uint8_t *buf,
                            uint32_t max_len);
 os_result os_usb_dev_ep_stall(os_usb_dev_port *port,
                               uint8_t ep_addr,
+                              uint32_t ep_gen,
                               bool stall);
-void      os_usb_dev_ep_abort(os_usb_dev_port *port, uint8_t ep_addr);
+void      os_usb_dev_ep_abort(os_usb_dev_port *port,
+                              uint8_t ep_addr,
+                              uint32_t ep_gen);
 
 #ifdef __cplusplus
 }

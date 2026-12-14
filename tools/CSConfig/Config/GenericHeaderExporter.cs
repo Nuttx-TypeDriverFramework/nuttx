@@ -96,7 +96,7 @@ public sealed partial class ConvertedConfig
                 reason = string.IsNullOrWhiteSpace(sym.Source) ? "hardware fact" : sym.Source;
                 return true;
             }
-            if (HardwareFacts.Requirements.TryGetValue(name, out var req))
+            if (HardwareFacts.Requirements.TryGetValue(name, out var req) && req.Required)
             {
                 reason = req.Reason ?? "hardware requirement";
                 return true;

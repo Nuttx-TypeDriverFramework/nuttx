@@ -46,22 +46,25 @@ struct os_usb_bulk_port
   bool                         rx_armed;
   bool                         rx_pkt_ready;
   uint32_t                     rx_pkt_len;
+  uint32_t                     rx_error_count;
   uint64_t                     rx_bytes;
 
   /* Packet-framed TX state */
   bool                         tx_ep_busy;
   bool                         tx_completed;
   bool                         tx_disconnected;
+  os_result                    tx_status;
   uint64_t                     tx_bytes;
 
-  /* Connection epoch */
+  /* Connection and endpoint open epochs */
   uint32_t                     conn_gen;
+  uint32_t                     ep_in_gen;
+  uint32_t                     ep_out_gen;
 
   os_usb_bulk_listener        *listener;
   uint32_t                     listener_mask;
 
-  /* Preserved across reset: atomic flag + sync locks */
-  bool                         initialized;
+  /* Preserved across reset: opaque kernel synchronization storage */
   _Alignas(uint64_t) uint64_t  sync_storage[24];
 };
 

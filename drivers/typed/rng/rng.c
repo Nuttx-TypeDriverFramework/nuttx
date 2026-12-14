@@ -1,9 +1,8 @@
-#ifdef __NuttX__
-#  include <nuttx/config.h>
-#endif
+#include <nuttx/config.h>
 
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
 #include <drivers/typed/core/multi_session.h>
+#include <drivers/typed/platform/platform_internal.h>
 
 #include <nuttx/typed/backend/rng.h>
 #include <nuttx/typed/backend/rng_storage.h>
@@ -29,15 +28,21 @@ typedef struct rng_sync_priv
   os_typed_pi_lock   hw_lock;
 } rng_sync_priv;
 
-typedef struct rng_reg_pending
+typedef struct rng_reg_ctx
 {
-  os_typed_msess_reg_ctx base;
-  os_rng_dev            *dev;
-  os_rng_backend        *backend;
-  os_typed_pi_lock       hw_lock;
-  bool                   have_hw_lock;
-  bool                   hw_lock_consumed;
-} rng_reg_pending;
+  os_typed_cb_ctx base;
+  os_rng_dev     *dev;
+  os_rng_backend *backend;
+} rng_reg_ctx;
+
+typedef struct rng_slice_ctx
+{
+  os_typed_cb_ctx base;
+  uint8_t        *buf;
+  size_t          len;
+  size_t          off;
+  size_t          slice_cap;
+} rng_slice_ctx;
 
 _Static_assert(CONFIG_OS_RNG_SLICE_BYTES > 0u,
                "CONFIG_OS_RNG_SLICE_BYTES must be positive");
@@ -142,22 +147,16 @@ static void rng_account_slice_locked(os_rng_dev *d,
     }
 }
 
-static bool rng_check_cancel(os_rng_dev *d,
-                             os_typed_msess_dev *msess,
-                             const os_typed_msess_node *node,
-                             uint32_t start_abort_seq)
+static void rng_reset_stats_locked(os_rng_dev *d)
 {
-  irqstate_t flags = spin_lock_irqsave(&msess->lock);
-  bool cancelled = !msess->registered ||
-                   os_typed_msess_is_aborted_locked(node, start_abort_seq);
-
-  if (cancelled)
-    {
-      d->cancel_count = os_typed_sat_add_u32(d->cancel_count, 1u);
-    }
-
-  spin_unlock_irqrestore(&msess->lock, flags);
-  return cancelled;
+  d->total_bytes = 0u;
+  d->op_count = 0u;
+  d->slice_count = 0u;
+  d->seed_error_count = 0u;
+  d->clock_error_count = 0u;
+  d->error_count = 0u;
+  d->cancel_count = 0u;
+  d->timeout_count = 0u;
 }
 
 /* =========================================================================
@@ -211,53 +210,62 @@ static const os_typed_msess_ops g_rng_msess_ops =
   .timeout_policy   = OS_TYPED_MSESS_KEEP_CLOSING
 };
 
-static os_result rng_apply_register_locked(os_typed_msess_dev *msess,
-                                           os_typed_msess_reg_ctx *ctx)
+static os_result rng_reg_init_inplace(os_typed_msess_dev *msess,
+                                      os_typed_cb_ctx *ctx)
 {
-  rng_reg_pending *p = OS_CONTAINER_OF(ctx, rng_reg_pending, base);
+  (void)ctx;
+  return os_typed_pi_lock_init(&priv_from_msess(msess)->hw_lock);
+}
+
+static void rng_reg_destroy_inplace(os_typed_msess_dev *msess,
+                                    os_typed_cb_ctx *ctx)
+{
+  (void)ctx;
+  os_typed_pi_lock_destroy(&priv_from_msess(msess)->hw_lock);
+}
+
+static os_result rng_reg_apply_locked(os_typed_msess_dev *msess,
+                                      os_typed_cb_ctx *ctx,
+                                      bool is_rereg)
+{
+  rng_reg_ctx *p = OS_CONTAINER_OF(ctx, rng_reg_ctx, base);
   os_rng_dev *d = p->dev;
   os_rng_dev *owner = __atomic_load_n(&p->backend->owner, __ATOMIC_ACQUIRE);
-  rng_sync_priv *priv = priv_from_msess(msess);
   os_rng_backend *old_hw;
 
+  (void)msess;
   if (owner != NULL && owner != d)
     {
       return rng_res(OS_BUSY);
     }
 
-  if (!__atomic_load_n(&msess->initialized, __ATOMIC_RELAXED))
+  if (!is_rereg)
     {
-      if (!p->have_hw_lock)
-        {
-          return rng_res(OS_BUSY);
-        }
-
       d->hw = NULL;
-      d->total_bytes = 0u;
-      d->op_count = 0u;
-      d->slice_count = 0u;
-      d->seed_error_count = 0u;
-      d->clock_error_count = 0u;
-      d->error_count = 0u;
-      d->cancel_count = 0u;
-      d->timeout_count = 0u;
-      priv->hw_lock = p->hw_lock;
-      p->hw_lock_consumed = true;
+      rng_reset_stats_locked(d);
     }
 
   old_hw = d->hw;
   if (old_hw != NULL && old_hw != p->backend)
     {
       __atomic_store_n(&old_hw->owner, NULL, __ATOMIC_RELEASE);
+      rng_reset_stats_locked(d);
     }
 
   d->hw = p->backend;
   d->info = p->backend->info;
   d->info.slice_bytes = (uint32_t)CONFIG_OS_RNG_SLICE_BYTES;
-  p->backend->info.slice_bytes = d->info.slice_bytes;
   __atomic_store_n(&p->backend->owner, d, __ATOMIC_RELEASE);
   return OS_RESULT_OK;
 }
+
+static const os_typed_msess_reg_ops g_rng_reg_ops =
+{
+  .init_inplace    = rng_reg_init_inplace,
+  .destroy_inplace = rng_reg_destroy_inplace,
+  .is_busy_locked  = NULL,
+  .apply_locked    = rng_reg_apply_locked
+};
 
 /* =========================================================================
  * Backend Registration & Family Reset
@@ -274,21 +282,21 @@ os_result os_rng_register_device(const os_device_desc *dev,
 {
   os_rng_dev *d;
   const os_rng_family_config_t *fcfg;
-  rng_sync_priv *priv;
-  os_rng_dev *owner;
-  rng_reg_pending pending;
-  os_result res;
-
-  if (dev == NULL || dev->runtime == NULL || dev->family_config == NULL ||
-      dev->family != OS_FAMILY_RNG || backend == NULL ||
-      backend->ops == NULL || backend->ops->generate == NULL)
-    {
-      return rng_res(OS_INVALID_ARGUMENT);
-    }
+  rng_reg_ctx ctx;
 
   if (os_typed_in_bad_thread_context())
     {
       return rng_res(OS_INVALID_CONTEXT);
+    }
+
+  if (dev == NULL || backend == NULL || backend->ops == NULL)
+    {
+      return rng_res(OS_INVALID_ARGUMENT);
+    }
+  OS_TRY(os_typed_validate_reg_dev(dev, OS_FAMILY_RNG, OS_DOMAIN_RNG));
+  if (backend->ops->generate == NULL)
+    {
+      return rng_res(OS_INVALID_ARGUMENT);
     }
 
   fcfg = (const os_rng_family_config_t *)(uintptr_t)dev->family_config;
@@ -301,41 +309,15 @@ os_result os_rng_register_device(const os_device_desc *dev,
     }
 
   d = (os_rng_dev *)(uintptr_t)dev->runtime;
-  owner = __atomic_load_n(&backend->owner, __ATOMIC_ACQUIRE);
-  if (owner != NULL && owner != d)
-    {
-      return rng_res(OS_BUSY);
-    }
-
-  priv = dev_priv(d);
-  pending.base._tag = 0u;
-  pending.dev = d;
-  pending.backend = backend;
-  pending.have_hw_lock = false;
-  pending.hw_lock_consumed = false;
-  if (!__atomic_load_n(&priv->msess.initialized, __ATOMIC_ACQUIRE))
-    {
-      res = os_typed_pi_lock_init(&pending.hw_lock);
-      if (res.code != OS_OK)
-        {
-          return rng_res(res.code);
-        }
-      pending.have_hw_lock = true;
-    }
-
-  res = os_typed_msess_register_or_update(&g_rng_registry, &priv->msess,
-                                          &g_rng_msess_ops,
-                                          (uint32_t)UINT16_MAX,
-                                          OS_DOMAIN_RNG,
-                                          rng_apply_register_locked,
-                                          &pending.base);
-
-  if (pending.have_hw_lock && !pending.hw_lock_consumed)
-    {
-      os_typed_pi_lock_destroy(&pending.hw_lock);
-    }
-
-  return res;
+  ctx.base._tag = 0u;
+  ctx.dev = d;
+  ctx.backend = backend;
+  return os_typed_msess_register_or_update(&g_rng_registry,
+                                           &dev_priv(d)->msess,
+                                           &g_rng_msess_ops, 0u,
+                                           OS_DOMAIN_RNG,
+                                           &g_rng_reg_ops,
+                                           &ctx.base);
 }
 
 /* =========================================================================
@@ -348,6 +330,7 @@ os_result os_rng_open_device(const struct os_device_desc *dev, os_rng *out)
   os_rng_dev *d;
   rng_sync_priv *priv;
   os_typed_msess_node *node;
+  uint32_t handle_u32 = 0u;
   os_result res;
 
   if (out != NULL)
@@ -355,29 +338,12 @@ os_result os_rng_open_device(const struct os_device_desc *dev, os_rng *out)
       *out = OS_RNG_INVALID;
     }
 
-  if (dev == NULL || out == NULL)
-    {
-      return rng_res(OS_INVALID_ARGUMENT);
-    }
-
-  if (os_typed_in_bad_thread_context())
-    {
-      return rng_res(OS_INVALID_CONTEXT);
-    }
-
-  if (dev->family != OS_FAMILY_RNG)
-    {
-      return rng_res(OS_TYPE_MISMATCH);
-    }
-
-  if (dev->state != OS_DEVICE_STATE_READY || dev->runtime == NULL)
-    {
-      return rng_res(OS_UNAVAILABLE);
-    }
+  OS_TRY(os_typed_open_device_checked(dev, OS_FAMILY_RNG, OS_DOMAIN_RNG,
+                                      out != NULL ? &handle_u32 : NULL));
 
   d = (os_rng_dev *)(uintptr_t)dev->runtime;
   priv = dev_priv(d);
-  if (!__atomic_load_n(&priv->msess.initialized, __ATOMIC_ACQUIRE))
+  if (!os_typed_dev_is_ready_acq(&priv->msess.slot_state))
     {
       return rng_res(OS_UNAVAILABLE);
     }
@@ -406,14 +372,14 @@ os_result os_rng_open(const os_rng_alias *alias, os_rng *out)
       *out = OS_RNG_INVALID;
     }
 
-  if (alias == NULL || out == NULL)
-    {
-      return rng_res(OS_INVALID_ARGUMENT);
-    }
-
   if (os_typed_in_bad_thread_context())
     {
       return rng_res(OS_INVALID_CONTEXT);
+    }
+
+  if (alias == NULL || out == NULL)
+    {
+      return rng_res(OS_INVALID_ARGUMENT);
     }
 
   OS_TRY(os_typed_resolve_alias_checked(alias->name, alias->optional,
@@ -430,14 +396,14 @@ os_result os_rng_open_path(const char *path, os_rng *out)
       *out = OS_RNG_INVALID;
     }
 
-  if (path == NULL || out == NULL)
-    {
-      return rng_res(OS_INVALID_ARGUMENT);
-    }
-
   if (os_typed_in_bad_thread_context())
     {
       return rng_res(OS_INVALID_CONTEXT);
+    }
+
+  if (path == NULL || out == NULL)
+    {
+      return rng_res(OS_INVALID_ARGUMENT);
     }
 
   OS_TRY(os_typed_resolve_path_checked(path, OS_FAMILY_RNG,
@@ -470,25 +436,26 @@ os_result os_rng_get_info(os_rng rng, os_rng_info *out)
   os_typed_msess_dev *msess = NULL;
   os_typed_msess_node *node = NULL;
   os_rng_dev *d;
-  irqstate_t flags;
+
+  if (out != NULL)
+    {
+      memset(out, 0, sizeof(*out));
+    }
+
+  if (os_typed_in_bad_thread_context())
+    {
+      return rng_res(OS_INVALID_CONTEXT);
+    }
 
   if (out == NULL)
     {
       return rng_res(OS_INVALID_ARGUMENT);
     }
 
-  memset(out, 0, sizeof(*out));
-  if (os_typed_in_bad_thread_context())
-    {
-      return rng_res(OS_INVALID_CONTEXT);
-    }
-
   OS_TRY(os_typed_msess_acquire_op(&g_rng_registry, rng.v, OS_DOMAIN_RNG,
                                    false, false, NULL, &msess, &node));
   d = dev_from_msess(msess);
-  flags = spin_lock_irqsave(&msess->lock);
   *out = d->info;
-  spin_unlock_irqrestore(&msess->lock, flags);
   os_typed_msess_release_op(msess, node);
   return OS_RESULT_OK;
 }
@@ -500,15 +467,19 @@ os_result os_rng_get_state(os_rng rng, os_rng_state *out)
   os_rng_dev *d;
   irqstate_t flags;
 
-  if (out == NULL)
+  if (out != NULL)
     {
-      return rng_res(OS_INVALID_ARGUMENT);
+      memset(out, 0, sizeof(*out));
     }
 
-  memset(out, 0, sizeof(*out));
   if (os_typed_in_bad_thread_context())
     {
       return rng_res(OS_INVALID_CONTEXT);
+    }
+
+  if (out == NULL)
+    {
+      return rng_res(OS_INVALID_ARGUMENT);
     }
 
   OS_TRY(os_typed_msess_acquire_op(&g_rng_registry, rng.v, OS_DOMAIN_RNG,
@@ -534,6 +505,57 @@ os_result os_rng_get_state(os_rng rng, os_rng_state *out)
  * =========================================================================
  */
 
+static os_typed_pi_lock *rng_sliced_get_hw_lock(os_typed_msess_dev *msess)
+{
+  return &priv_from_msess(msess)->hw_lock;
+}
+
+static os_result rng_sliced_step_locked(os_typed_msess_dev *msess,
+                                        os_typed_msess_node *node,
+                                        os_typed_cb_ctx *base,
+                                        os_deadline deadline,
+                                        bool *out_done)
+{
+  os_rng_dev *d = dev_from_msess(msess);
+  rng_slice_ctx *sctx = OS_CONTAINER_OF(base, rng_slice_ctx, base);
+  size_t rem = sctx->len - sctx->off;
+  size_t slice_len = (rem > sctx->slice_cap) ? sctx->slice_cap : rem;
+  os_rng_slice_diag diag = { 0u, 0u };
+  irqstate_t flags;
+  os_result res;
+
+  (void)node;
+  res = os_typed_norm_res(
+    d->hw->ops->generate(d->hw, sctx->buf + sctx->off, slice_len,
+                         deadline, &diag),
+    OS_DOMAIN_RNG);
+
+  flags = spin_lock_irqsave(&msess->lock);
+  rng_account_slice_locked(d, res, &diag);
+  spin_unlock_irqrestore(&msess->lock, flags);
+
+  if (res.code == OS_OK)
+    {
+      sctx->off += slice_len;
+      *out_done = (sctx->off >= sctx->len);
+    }
+
+  return res;
+}
+
+static void rng_sliced_on_error_locked(os_typed_msess_dev *msess,
+                                       uint16_t err_code)
+{
+  rng_account_error_locked(dev_from_msess(msess), err_code);
+}
+
+static const os_typed_sliced_msess_ops g_rng_sliced_ops =
+{
+  .get_hw_lock     = rng_sliced_get_hw_lock,
+  .step_locked     = rng_sliced_step_locked,
+  .on_error_locked = rng_sliced_on_error_locked
+};
+
 os_result os_rng_fill(os_rng rng,
                       uint8_t *buf,
                       size_t len,
@@ -542,10 +564,8 @@ os_result os_rng_fill(os_rng rng,
   os_typed_msess_dev *msess = NULL;
   os_typed_msess_node *node = NULL;
   os_rng_dev *d;
-  rng_sync_priv *priv;
   uint32_t start_abort_seq = 0u;
-  size_t off = 0u;
-  size_t slice_cap;
+  rng_slice_ctx sctx;
   os_result res;
   irqstate_t flags;
 
@@ -579,63 +599,14 @@ os_result os_rng_fill(os_rng rng,
     }
 
   d = dev_from_msess(msess);
-  priv = priv_from_msess(msess);
-  slice_cap = (size_t)d->info.slice_bytes;
-  res = OS_RESULT_OK;
+  sctx.base._tag = 0u;
+  sctx.buf = buf;
+  sctx.len = len;
+  sctx.off = 0u;
+  sctx.slice_cap = (size_t)d->info.slice_bytes;
 
-  while (off < len)
-    {
-      size_t rem = len - off;
-      size_t slice_len = (rem > slice_cap) ? slice_cap : rem;
-      os_rng_slice_diag diag = { 0u, 0u };
-
-      if (rng_check_cancel(d, msess, node, start_abort_seq))
-        {
-          res = rng_res(OS_CANCELLED);
-          break;
-        }
-
-      if (deadline.monotonic_ns != 0u && os_typed_deadline_expired(deadline))
-        {
-          flags = spin_lock_irqsave(&msess->lock);
-          d->timeout_count = os_typed_sat_add_u32(d->timeout_count, 1u);
-          spin_unlock_irqrestore(&msess->lock, flags);
-          res = rng_res(OS_TIMEOUT);
-          break;
-        }
-
-      res = os_typed_pi_lock_acquire(&priv->hw_lock, deadline, OS_DOMAIN_RNG);
-      if (res.code != OS_OK)
-        {
-          flags = spin_lock_irqsave(&msess->lock);
-          rng_account_error_locked(d, res.code);
-          spin_unlock_irqrestore(&msess->lock, flags);
-          break;
-        }
-
-      if (rng_check_cancel(d, msess, node, start_abort_seq))
-        {
-          os_typed_pi_lock_release(&priv->hw_lock);
-          res = rng_res(OS_CANCELLED);
-          break;
-        }
-
-      res = os_typed_norm_res(
-        d->hw->ops->generate(d->hw, buf + off, slice_len, deadline, &diag),
-        OS_DOMAIN_RNG);
-      os_typed_pi_lock_release(&priv->hw_lock);
-
-      flags = spin_lock_irqsave(&msess->lock);
-      rng_account_slice_locked(d, res, &diag);
-      spin_unlock_irqrestore(&msess->lock, flags);
-
-      if (res.code != OS_OK)
-        {
-          break;
-        }
-
-      off += slice_len;
-    }
+  res = os_typed_sliced_msess_run(msess, node, start_abort_seq, OS_DOMAIN_RNG,
+                                  deadline, &g_rng_sliced_ops, &sctx.base);
 
   /* Strong atomic commit vs unconditional cryptographic zeroize on failure */
   if (res.code == OS_OK)

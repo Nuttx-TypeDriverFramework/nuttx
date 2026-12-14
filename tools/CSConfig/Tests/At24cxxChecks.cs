@@ -574,7 +574,7 @@ foreach (ushort clashAddr in new ushort[] { 0x51, 0x54, 0x57 })
         string halRoot = Path.Combine(repoRoot, "modules", "ST", "soc", "stm32", "h7", "hal");
         RunChecked("arm-none-eabi-gcc",
         [
-            "-c", "-mcpu=cortex-m7", "-mthumb", "-std=c11",
+            "-c", "-mcpu=cortex-m7", "-mthumb", "-std=c11", "-fno-short-enums",
             "-Wall", "-Wextra", "-Werror",
             "-DUSE_HAL_DRIVER", "-DSTM32H723xx",
             "-I", stagedInc,
@@ -597,7 +597,7 @@ foreach (ushort clashAddr in new ushort[] { 0x51, 0x54, 0x57 })
 
         RunChecked("arm-none-eabi-gcc",
         [
-            "-c", "-mcpu=cortex-m7", "-mthumb", "-std=c11",
+            "-c", "-mcpu=cortex-m7", "-mthumb", "-std=c11", "-fno-short-enums",
             "-Wall", "-Wextra", "-Wshadow", "-Wundef", "-Werror",
             "-I", pureInc,
             Path.Combine(at24Root, "native", "at24cxx.c"),

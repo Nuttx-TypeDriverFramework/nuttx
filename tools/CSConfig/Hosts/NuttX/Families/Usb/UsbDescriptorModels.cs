@@ -30,8 +30,24 @@ public static class UsbDescriptorLimits
     public const ushort FsMaxPacketSize = 64;
     public const ushort HsMaxPacketSize = 512;
     public const ushort IntMaxPacketSize = 16;
-    public const ushort Dwc2MinTxFifoWords = 16;
-    public const ushort Dwc2DmaOverheadWords = 18;
+}
+
+public interface IUsbFifoPlan { }
+
+public sealed record UsbFifoPlanInput(
+    UsbPhyKind Phy,
+    TransportMode Transport,
+    bool HsCapable,
+    byte MaxDeviceEndpoints,
+    IReadOnlyDictionary<string, CompiledUsbFunctionAllocation> Allocations);
+
+public interface IUsbFifoPlanner
+{
+    IUsbFifoPlan? Plan(
+        UsbFifoPlanInput input,
+        ValidationContext ctx,
+        SourceRef source,
+        string deviceName);
 }
 
 public sealed record UsbDeviceIdentity(
@@ -70,21 +86,18 @@ public sealed record CompiledUsbTopology(
     byte[] BosDesc,
     byte[] MsOs20Desc,
     byte[] StringTable,
-    ushort RxFifoWords,
-    ushort[] TxFifoWords,
-    ushort TotalAllocatedFifoWords,
-    ushort DmaOverheadWords,
-    IReadOnlyDictionary<string, CompiledUsbFunctionAllocation> Allocations);
+    IReadOnlyDictionary<string, CompiledUsbFunctionAllocation> Allocations,
+    IUsbFifoPlan? FifoPlan = null);
 
 public interface IUsbDeviceNode : IDeviceNode
 {
     UsbPhyKind Phy { get; }
     TransportMode Transport { get; }
     byte MaxDeviceEndpoints { get; }
-    ushort TotalFifoWords { get; }
     UsbDeviceIdentity Identity { get; }
     byte MsOs20VendorCode => UsbDescriptorLimits.DefaultMsOs20VendorCode;
     uint CacheLineBytes => ChipCacheGeometry.MinDmaAlignBytes;
+    IUsbFifoPlanner? FifoPlanner => null;
     CompiledUsbTopology? CompiledTopology { get; }
 
     IUsbDeviceNode WithCompiledTopology(CompiledUsbTopology topology);
@@ -111,4 +124,22 @@ public interface IUsbNetFunctionNode : IUsbFunctionNode
 {
     string MacAddress { get; }
     ushort MaxSegmentSize { get; }
+}
+
+internal static class UsbClassHelpers
+{
+    public static uint ResolveCacheLineBytes(IUsbDeviceNode? parent) =>
+        parent is not null
+            ? parent.CacheLineBytes
+            : FamilyDmaValidation.ResolveDcacheLineBytes(null);
+
+    public static uint ResolveMaxMps(IUsbDeviceNode? parent, CompiledUsbFunctionAllocation? alloc)
+    {
+        if (alloc is not null)
+            return Math.Max((uint)alloc.HsMps, (uint)alloc.FsMps);
+
+        return parent is not null && parent.Phy == UsbPhyKind.ExternalUlpiHs
+            ? UsbDescriptorLimits.HsMaxPacketSize
+            : UsbDescriptorLimits.FsMaxPacketSize;
+    }
 }

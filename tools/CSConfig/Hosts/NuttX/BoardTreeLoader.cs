@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Globalization;
+using System.IO.Enumeration;
 using System.Reflection;
 using System.Runtime.Loader;
 using System.Security.Cryptography;
@@ -20,6 +22,18 @@ public static class BoardTreeLoader
         Type MainType,
         string MainSourceFile,
         IReadOnlyList<(Type DerivedType, string SourceFile)> DerivedTypes);
+
+    internal readonly record struct DirStat(string FullPath, long LastWriteTimeUtcTicks);
+    internal readonly record struct FileStat(string FullPath, long Length, long LastWriteTimeUtcTicks);
+    private readonly record struct ReadFileSnapshot(string FullPath, byte[] Bytes, long PreReadLength, long PreReadLastWriteTimeUtcTicks);
+
+    internal readonly record struct SocStatSnapshot(
+        IReadOnlyList<string> AbsentDirs,
+        IReadOnlyList<DirStat> VisitedDirs,
+        IReadOnlyList<FileStat> Files);
+
+    private const string SocCacheCategory = "soc";
+    private const bool SocEnableReadyToRun = true;
 
     private static readonly AssemblyLoadContext HostAlc =
         AssemblyLoadContext.GetLoadContext(typeof(BoardTreeLoader).Assembly) ?? AssemblyLoadContext.Default;
@@ -144,7 +158,13 @@ public static class BoardTreeLoader
 
         var (socAssembly, socDllPath) = GetOrLoadSocAssembly(socRoot, socManifest, socTreeDir, socHostDir);
 
-        var deviceAssemblies = LoadDependentDeviceAssemblies(boardManifest, socManifest, boardJson, socJson, extraModuleManifests);
+        var selectedModuleRoots = new List<(string LogicalPrefix, string DirectoryPath)>();
+        string socModId = TryGetNonEmptyString(socJson, "id") ?? Path.GetFileName(socRoot);
+        string boardModId = TryGetNonEmptyString(boardJson, "id") ?? Path.GetFileName(boardRoot);
+        selectedModuleRoots.Add(("modules/" + socModId, socRoot));
+        selectedModuleRoots.Add(("modules/" + boardModId, boardRoot));
+
+        var deviceAssemblies = LoadDependentDeviceAssemblies(boardManifest, socManifest, boardJson, socJson, extraModuleManifests, selectedModuleRoots);
 
         IEnumerable<string> boardCsSources = CollectFiles(authorDir, "*.cs").Append(authorFile);
         if (boardHostDir != null)
@@ -171,7 +191,8 @@ public static class BoardTreeLoader
             linkerScript: linkerScript,
             project: project,
             mainSourceFile: loadedTypes.MainSourceFile,
-            sourceRootDirectory: boardRoot);
+            sourceRootDirectory: boardRoot,
+            selectedModuleRoots: selectedModuleRoots);
     }
 
     private static BoardDefinition InstantiateBoard(Type boardType, string sourceFile, string boardRoot)
@@ -195,7 +216,7 @@ public static class BoardTreeLoader
     private static (Assembly Assembly, string DllPath) GetOrLoadSocAssembly(
         string socRoot, string socManifest, string socTreeDir, string socHostDir)
     {
-        if (TryHitSocStat(socRoot, socManifest, out string fastSocHash, out string fastSocDll))
+        if (TryHitSocStat(socRoot, socManifest, socTreeDir, socHostDir, out string fastSocHash, out string fastSocDll))
         {
             return LoadedSocAssemblies.GetOrAdd(fastSocHash, _ =>
             {
@@ -206,148 +227,233 @@ public static class BoardTreeLoader
         }
 
         var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        string[] socCsFiles = CollectFiles(socTreeDir, "*.cs")
-            .Concat(CollectFiles(socHostDir, "*.cs", excludeSubdir: "tools"))
+        bool ignoreCase = OperatingSystem.IsWindows();
+        var absentDirs = new List<string>();
+        var visitedDirs = new List<DirStat>();
+        var seenDirs = new HashSet<string>(cmp);
+        var seenAbsent = new HashSet<string>(cmp);
+        var csPaths = new List<string>();
+        var resPaths = new List<string>();
+
+        WalkDirectoryTree(
+            socTreeDir,
+            excludeTopLevelSubdir: null,
+            file =>
+            {
+                string name = Path.GetFileName(file);
+                if (FileSystemName.MatchesSimpleExpression("*.cs", name, ignoreCase))
+                    csPaths.Add(file);
+                else if (FileSystemName.MatchesSimpleExpression("*.xml", name, ignoreCase))
+                    resPaths.Add(file);
+            },
+            visitedDirs,
+            absentDirs,
+            seenDirs,
+            seenAbsent);
+
+        WalkDirectoryTree(
+            socHostDir,
+            excludeTopLevelSubdir: "tools",
+            file =>
+            {
+                string name = Path.GetFileName(file);
+                if (FileSystemName.MatchesSimpleExpression("*.cs", name, ignoreCase))
+                    csPaths.Add(file);
+                else if (FileSystemName.MatchesSimpleExpression("*.in", name, ignoreCase))
+                    resPaths.Add(file);
+            },
+            visitedDirs,
+            absentDirs,
+            seenDirs,
+            seenAbsent);
+
+        string[] socCsFiles = csPaths
             .Distinct(cmp)
             .OrderBy(p => Path.GetRelativePath(socRoot, p).Replace('\\', '/'), StringComparer.Ordinal)
             .ToArray();
 
-        string[] socResourceFiles = CollectFiles(socTreeDir, "*.xml")
-            .Concat(CollectFiles(socHostDir, "*.in", excludeSubdir: "tools"))
+        string[] socResourceFiles = resPaths
             .Distinct(cmp)
             .OrderBy(p => Path.GetFileName(p), StringComparer.Ordinal)
             .ToArray();
+
+        var manifestSnap = ReadFileOnce(socManifest);
+        var socCsSnapshots = new ReadFileSnapshot[socCsFiles.Length];
+        for (int i = 0; i < socCsFiles.Length; i++)
+            socCsSnapshots[i] = ReadFileOnce(socCsFiles[i]);
+        var socResSnapshots = new ReadFileSnapshot[socResourceFiles.Length];
+        for (int i = 0; i < socResourceFiles.Length; i++)
+            socResSnapshots[i] = ReadFileOnce(socResourceFiles[i]);
 
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         AppendText(sha, "CSConfig.SocHost.v7");
         AppendText(sha, typeof(IChip).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendText(sha, typeof(NuttXFamilyRegistry).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
-        AppendFile(sha, "module.json", socManifest);
-        foreach (string f in socCsFiles)
-            AppendFile(sha, Path.GetRelativePath(socRoot, f).Replace('\\', '/'), f);
-        foreach (string r in socResourceFiles)
-            AppendFile(sha, "res:" + Path.GetFileName(r), r);
+        AppendFileSnapshot(sha, "module.json", manifestSnap);
+        foreach (var snap in socCsSnapshots)
+            AppendFileSnapshot(sha, Path.GetRelativePath(socRoot, snap.FullPath).Replace('\\', '/'), snap);
+        foreach (var snap in socResSnapshots)
+            AppendFileSnapshot(sha, "res:" + Path.GetFileName(snap.FullPath), snap);
         string socHash = Convert.ToHexStringLower(sha.GetHashAndReset());
 
         var result = LoadedSocAssemblies.GetOrAdd(socHash, hash =>
         {
             var bridgeRefs = HostBridgeReferences();
-            string dllPath = CSConfigCache.GetOrBuildDll("soc", hash, peStream =>
+            string dllPath = CSConfigCache.GetOrBuildDll(SocCacheCategory, hash, peStream =>
             {
-                var trees = new SyntaxTree[socCsFiles.Length];
-                Parallel.For(0, socCsFiles.Length, i =>
+                var trees = new SyntaxTree[socCsSnapshots.Length];
+                Parallel.For(0, socCsSnapshots.Length, i =>
                 {
-                    string file = socCsFiles[i];
-                    string relPath = Path.GetRelativePath(socRoot, file).Replace('\\', '/');
-                    string text = File.ReadAllText(file, Encoding.UTF8);
-                    trees[i] = CSharpSyntaxTree.ParseText(
-                        SourceText.From(text, Encoding.UTF8),
-                        RoslynCompiler.ParseOptions,
-                        path: relPath);
+                    var snap = socCsSnapshots[i];
+                    string relPath = Path.GetRelativePath(socRoot, snap.FullPath).Replace('\\', '/');
+                    trees[i] = ParseUtf8SyntaxTree(snap.Bytes, relPath);
                 });
 
-                var resources = socResourceFiles.Select(r =>
+                var resources = socResSnapshots.Select(snap =>
                 {
-                    byte[] bytes = File.ReadAllBytes(r);
+                    byte[] bytes = snap.Bytes;
                     return new ResourceDescription(
-                        Path.GetFileName(r),
+                        Path.GetFileName(snap.FullPath),
                         () => new MemoryStream(bytes, writable: false),
                         isPublic: true);
                 }).ToArray();
 
                 RoslynCompiler.EmitAssembly($"SocHost_{hash[..12]}", trees, bridgeRefs, resources, peStream, systemReferencesOnly: true);
-            }, enableReadyToRun: true, extraR2RReferences: [typeof(IChip).Assembly.Location, typeof(NuttXFamilyRegistry).Assembly.Location]);
+            }, enableReadyToRun: SocEnableReadyToRun, extraR2RReferences: [typeof(IChip).Assembly.Location, typeof(NuttXFamilyRegistry).Assembly.Location]);
 
             var asm = HostAlc.LoadFromAssemblyPath(Path.GetFullPath(dllPath));
             SocByAssemblySimpleName[asm.GetName().Name!] = asm;
             return (asm, dllPath);
         });
 
-        WriteSocStat(socRoot, socManifest, [socTreeDir, socHostDir], socCsFiles, socResourceFiles, socHash);
+        var fileStats = new List<FileStat>(1 + socCsSnapshots.Length + socResSnapshots.Length)
+        {
+            new(manifestSnap.FullPath, manifestSnap.PreReadLength, manifestSnap.PreReadLastWriteTimeUtcTicks)
+        };
+        foreach (var snap in socCsSnapshots)
+            fileStats.Add(new(snap.FullPath, snap.PreReadLength, snap.PreReadLastWriteTimeUtcTicks));
+        foreach (var snap in socResSnapshots)
+            fileStats.Add(new(snap.FullPath, snap.PreReadLength, snap.PreReadLastWriteTimeUtcTicks));
+
+        var statSnapshot = new SocStatSnapshot(absentDirs, visitedDirs, fileStats);
+        WriteSocStat(socRoot, socManifest, socTreeDir, socHostDir, statSnapshot, socHash);
         return result;
     }
 
-    private static string ComputeSocStatPath(string socRoot, string socManifest)
+    private static string ComputeSocStatPath(string socRoot, string socManifest, string socTreeDir, string socHostDir)
     {
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        AppendText(sha, "CSConfig.SocStat.v6");
+        AppendText(sha, "CSConfig.SocStat.v9");
         AppendText(sha, typeof(IChip).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendText(sha, typeof(NuttXFamilyRegistry).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
+        AppendText(sha, CSConfigCache.GetReadyToRunHostIdentity());
         AppendText(sha, Path.GetFullPath(socRoot));
         AppendText(sha, Path.GetFullPath(socManifest));
+        AppendText(sha, Path.GetFullPath(socTreeDir));
+        AppendText(sha, Path.GetFullPath(socHostDir));
         string key = Convert.ToHexStringLower(sha.GetHashAndReset());
-        return Path.Combine(CSConfigCache.Root, "soc", "stat-" + key + ".txt");
+        return Path.Combine(CSConfigCache.Root, SocCacheCategory, "stat-" + key + ".txt");
     }
 
-    private static bool TryHitSocStat(string socRoot, string socManifest, out string socHash, out string dllPath)
+    internal static bool IsSocStatSnapshotCurrent(SocStatSnapshot snapshot)
+    {
+        foreach (string absentDir in snapshot.AbsentDirs)
+        {
+            if (Directory.Exists(absentDir))
+                return false;
+        }
+        foreach (var dir in snapshot.VisitedDirs)
+        {
+            if (!Directory.Exists(dir.FullPath) ||
+                Directory.GetLastWriteTimeUtc(dir.FullPath).Ticks != dir.LastWriteTimeUtcTicks)
+                return false;
+        }
+        foreach (var file in snapshot.Files)
+        {
+            var fi = new FileInfo(file.FullPath);
+            if (!fi.Exists ||
+                fi.Length != file.Length ||
+                fi.LastWriteTimeUtc.Ticks != file.LastWriteTimeUtcTicks)
+                return false;
+        }
+        return true;
+    }
+
+    private static bool TryHitSocStat(
+        string socRoot, string socManifest, string socTreeDir, string socHostDir, out string socHash, out string dllPath)
     {
         socHash = "";
         dllPath = "";
         try
         {
-            string statPath = ComputeSocStatPath(socRoot, socManifest);
+            string statPath = ComputeSocStatPath(socRoot, socManifest, socTreeDir, socHostDir);
             if (!File.Exists(statPath)) return false;
             string[] lines = File.ReadAllLines(statPath, Encoding.UTF8);
             if (lines.Length < 2 || lines[0].Length == 0) return false;
             socHash = lines[0];
-            dllPath = Path.Combine(CSConfigCache.Root, "soc", socHash + ".dll");
+            dllPath = CSConfigCache.GetDllPath(SocCacheCategory, socHash, SocEnableReadyToRun);
             if (!File.Exists(dllPath)) return false;
+            var absentDirs = new List<string>();
+            var visitedDirs = new List<DirStat>();
+            var files = new List<FileStat>();
             for (int i = 1; i < lines.Length; i++)
             {
                 string[] parts = lines[i].Split('|');
-                if (parts[0] == "DIR" && parts.Length == 3)
-                {
-                    if (!Directory.Exists(parts[1]) ||
-                        Directory.GetLastWriteTimeUtc(parts[1]).Ticks != long.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture))
-                        return false;
-                }
+                if (parts[0] == "ABSENT" && parts.Length == 2)
+                    absentDirs.Add(parts[1]);
+                else if (parts[0] == "DIR" && parts.Length == 3)
+                    visitedDirs.Add(new DirStat(parts[1], long.Parse(parts[2], CultureInfo.InvariantCulture)));
                 else if (parts[0] == "FILE" && parts.Length == 4)
-                {
-                    var fi = new FileInfo(parts[1]);
-                    if (!fi.Exists ||
-                        fi.Length != long.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture) ||
-                        fi.LastWriteTimeUtc.Ticks != long.Parse(parts[3], System.Globalization.CultureInfo.InvariantCulture))
-                        return false;
-                }
-                else return false;
+                    files.Add(new FileStat(parts[1], long.Parse(parts[2], CultureInfo.InvariantCulture), long.Parse(parts[3], CultureInfo.InvariantCulture)));
+                else
+                    return false;
             }
-            return true;
+            return IsSocStatSnapshotCurrent(new SocStatSnapshot(absentDirs, visitedDirs, files));
         }
         catch { return false; }
     }
 
     private static void WriteSocStat(
-        string socRoot, string socManifest, string[] rootDirs, string[] csFiles, string[] resFiles, string socHash)
+        string socRoot, string socManifest, string socTreeDir, string socHostDir, SocStatSnapshot snapshot, string socHash)
     {
         try
         {
-            string statPath = ComputeSocStatPath(socRoot, socManifest);
+            if (!IsSocStatSnapshotCurrent(snapshot))
+                return;
+
+            string statPath = ComputeSocStatPath(socRoot, socManifest, socTreeDir, socHostDir);
             Directory.CreateDirectory(Path.GetDirectoryName(statPath)!);
             var sb = new StringBuilder();
             sb.Append(socHash).Append('\n');
-            foreach (string rootDir in rootDirs.Where(Directory.Exists))
-            {
-                sb.Append("DIR|").Append(rootDir).Append('|').Append(Directory.GetLastWriteTimeUtc(rootDir).Ticks).Append('\n');
-                foreach (string sub in Directory.EnumerateDirectories(rootDir, "*", SearchOption.AllDirectories))
-                {
-                    string name = Path.GetFileName(sub);
-                    if (name.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
-                        name.Equals("obj", StringComparison.OrdinalIgnoreCase) ||
-                        name.Equals("tools", StringComparison.OrdinalIgnoreCase))
-                        continue;
-                    sb.Append("DIR|").Append(sub).Append('|').Append(Directory.GetLastWriteTimeUtc(sub).Ticks).Append('\n');
-                }
-            }
-            foreach (string f in new[] { socManifest }.Concat(csFiles).Concat(resFiles))
-            {
-                var fi = new FileInfo(f);
-                sb.Append("FILE|").Append(fi.FullName).Append('|').Append(fi.Length).Append('|').Append(fi.LastWriteTimeUtc.Ticks).Append('\n');
-            }
+            foreach (string absentDir in snapshot.AbsentDirs)
+                sb.Append("ABSENT|").Append(absentDir).Append('\n');
+            foreach (var dir in snapshot.VisitedDirs)
+                sb.Append("DIR|").Append(dir.FullPath).Append('|').Append(dir.LastWriteTimeUtcTicks).Append('\n');
+            foreach (var file in snapshot.Files)
+                sb.Append("FILE|").Append(file.FullPath).Append('|').Append(file.Length).Append('|').Append(file.LastWriteTimeUtcTicks).Append('\n');
             string tmp = statPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
-            File.Move(tmp, statPath, overwrite: true);
+            try
+            {
+                File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+                File.Move(tmp, statPath, overwrite: true);
+            }
+            finally
+            {
+                TryDeleteTemp(tmp);
+            }
         }
         catch { }
+    }
+
+    private static void TryDeleteTemp(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     private static IReadOnlyList<(Assembly Assembly, string DllPath)> LoadDependentDeviceAssemblies(
@@ -355,7 +461,8 @@ public static class BoardTreeLoader
         string socManifest,
         JsonElement boardJson,
         JsonElement socJson,
-        IReadOnlyList<string>? extraModuleManifests)
+        IReadOnlyList<string>? extraModuleManifests,
+        List<(string LogicalPrefix, string DirectoryPath)> selectedModuleRoots)
     {
         var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         var candidateManifests = new List<string>();
@@ -386,10 +493,15 @@ public static class BoardTreeLoader
                 var searchRoots = new List<string>();
                 string? socModulesParent = TryResolveModulesRoot(socManifest);
                 if (socModulesParent != null && Directory.Exists(socModulesParent))
+                {
                     searchRoots.Add(socModulesParent);
-                string defaultModulesDir = Path.Combine(NuttXSidecarProvider.DefaultRepoRoot, "modules");
-                if (Directory.Exists(defaultModulesDir) && !searchRoots.Contains(defaultModulesDir, cmp))
-                    searchRoots.Add(defaultModulesDir);
+                }
+                else if (NuttXSidecarProvider.TryResolveDefaultRepoRoot() is { } repoRoot)
+                {
+                    string defaultModulesDir = Path.Combine(repoRoot, "modules");
+                    if (Directory.Exists(defaultModulesDir))
+                        searchRoots.Add(defaultModulesDir);
+                }
 
                 foreach (string root in searchRoots)
                 {
@@ -423,6 +535,8 @@ public static class BoardTreeLoader
             if (kind is "board" or "soc")
                 continue;
             string modRoot = Path.GetDirectoryName(mf)!;
+            string modId = TryGetNonEmptyString(root, "id") ?? Path.GetFileName(modRoot);
+            selectedModuleRoots.Add(("modules/" + modId, modRoot));
             string? hostDir = ResolveOptionalDir(modRoot, root, "hostDir", "host");
             if (hostDir == null || !CollectFiles(hostDir, "*.cs", excludeSubdir: "tools").Any())
                 continue;
@@ -440,13 +554,18 @@ public static class BoardTreeLoader
             .OrderBy(p => Path.GetRelativePath(modRoot, p).Replace('\\', '/'), StringComparer.Ordinal)
             .ToArray();
 
+        var manifestSnap = ReadFileOnce(manifestPath);
+        var csSnapshots = new ReadFileSnapshot[csFiles.Length];
+        for (int i = 0; i < csFiles.Length; i++)
+            csSnapshots[i] = ReadFileOnce(csFiles[i]);
+
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         AppendText(sha, "CSConfig.DeviceHost.v3");
         AppendText(sha, typeof(IChip).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
         AppendText(sha, typeof(NuttXFamilyRegistry).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
-        AppendFile(sha, "module.json", manifestPath);
-        foreach (string f in csFiles)
-            AppendFile(sha, Path.GetRelativePath(modRoot, f).Replace('\\', '/'), f);
+        AppendFileSnapshot(sha, "module.json", manifestSnap);
+        foreach (var snap in csSnapshots)
+            AppendFileSnapshot(sha, Path.GetRelativePath(modRoot, snap.FullPath).Replace('\\', '/'), snap);
         string devHash = Convert.ToHexStringLower(sha.GetHashAndReset());
 
         return LoadedDeviceAssemblies.GetOrAdd(devHash, hash =>
@@ -455,14 +574,10 @@ public static class BoardTreeLoader
             var bridgeRefs = HostBridgeReferences();
             string dllPath = CSConfigCache.GetOrBuildDll("device", hash, peStream =>
             {
-                var trees = csFiles.Select(file =>
+                var trees = csSnapshots.Select(snap =>
                 {
-                    string relPath = Path.GetRelativePath(modRoot, file).Replace('\\', '/');
-                    string text = File.ReadAllText(file, Encoding.UTF8);
-                    return CSharpSyntaxTree.ParseText(
-                        SourceText.From(text, Encoding.UTF8),
-                        RoslynCompiler.ParseOptions,
-                        path: relPath);
+                    string relPath = Path.GetRelativePath(modRoot, snap.FullPath).Replace('\\', '/');
+                    return ParseUtf8SyntaxTree(snap.Bytes, relPath);
                 }).ToArray();
                 RoslynCompiler.EmitAssembly($"DeviceHost_{hash[..12]}", trees, bridgeRefs, null, peStream, systemReferencesOnly: true);
             });
@@ -481,6 +596,11 @@ public static class BoardTreeLoader
         string socDllPath,
         IReadOnlyList<(Assembly Assembly, string DllPath)> deviceAssemblies)
     {
+        var manifestSnap = ReadFileOnce(boardManifest);
+        var boardCsSnapshots = new ReadFileSnapshot[boardCsFiles.Length];
+        for (int i = 0; i < boardCsFiles.Length; i++)
+            boardCsSnapshots[i] = ReadFileOnce(boardCsFiles[i]);
+
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         AppendText(sha, "CSConfig.BoardAuthor.v6");
         AppendText(sha, typeof(IChip).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
@@ -488,21 +608,17 @@ public static class BoardTreeLoader
         AppendText(sha, socAssembly.ManifestModule.ModuleVersionId.ToString("N"));
         foreach (var (devAsm, _) in deviceAssemblies)
             AppendText(sha, devAsm.ManifestModule.ModuleVersionId.ToString("N"));
-        AppendFile(sha, "module.json", boardManifest);
-        foreach (string f in boardCsFiles)
-            AppendFile(sha, Path.GetRelativePath(boardRoot, f).Replace('\\', '/'), f);
+        AppendFileSnapshot(sha, "module.json", manifestSnap);
+        foreach (var snap in boardCsSnapshots)
+            AppendFileSnapshot(sha, Path.GetRelativePath(boardRoot, snap.FullPath).Replace('\\', '/'), snap);
         string boardHash = Convert.ToHexStringLower(sha.GetHashAndReset());
 
         return LoadedBoardTypes.GetOrAdd(boardHash, hash =>
         {
-            var trees = boardCsFiles.Select(file =>
+            var trees = boardCsSnapshots.Select(snap =>
             {
-                string relPath = Path.GetRelativePath(boardRoot, file).Replace('\\', '/');
-                string text = File.ReadAllText(file, Encoding.UTF8);
-                return CSharpSyntaxTree.ParseText(
-                    SourceText.From(text, Encoding.UTF8),
-                    RoslynCompiler.ParseOptions,
-                    path: relPath);
+                string relPath = Path.GetRelativePath(boardRoot, snap.FullPath).Replace('\\', '/');
+                return ParseUtf8SyntaxTree(snap.Bytes, relPath);
             }).ToArray();
 
             foreach (var tree in trees)
@@ -701,24 +817,104 @@ public static class BoardTreeLoader
         return null;
     }
 
+    private static bool IsAlwaysPrunedDirName(string name) =>
+        name.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("obj", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals(".git", StringComparison.OrdinalIgnoreCase);
+
+    private static bool ShouldPruneSubdir(string subFullPath, string? excludedTopLevelFullPath, StringComparer pathComparer)
+    {
+        string name = Path.GetFileName(subFullPath);
+        if (IsAlwaysPrunedDirName(name))
+            return true;
+        if (excludedTopLevelFullPath != null && pathComparer.Equals(subFullPath, excludedTopLevelFullPath))
+            return true;
+        return false;
+    }
+
+    private static void WalkDirectoryTree(
+        string directory,
+        string? excludeTopLevelSubdir,
+        Action<string> onFile,
+        List<DirStat>? visitedDirs = null,
+        List<string>? absentDirs = null,
+        HashSet<string>? seenDirs = null,
+        HashSet<string>? seenAbsent = null)
+    {
+        var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        string fullRoot = Path.GetFullPath(directory);
+        if (!Directory.Exists(fullRoot))
+        {
+            if (absentDirs != null && (seenAbsent == null || seenAbsent.Add(fullRoot)))
+                absentDirs.Add(fullRoot);
+            return;
+        }
+
+        string? excludedTopLevelFullPath = string.IsNullOrEmpty(excludeTopLevelSubdir)
+            ? null
+            : Path.GetFullPath(Path.Combine(fullRoot, excludeTopLevelSubdir));
+
+        var stack = new Stack<string>();
+        stack.Push(fullRoot);
+        while (stack.Count > 0)
+        {
+            string dir = stack.Pop();
+            if (visitedDirs != null && (seenDirs == null || seenDirs.Add(dir)))
+                visitedDirs.Add(new DirStat(dir, Directory.GetLastWriteTimeUtc(dir).Ticks));
+
+            string[] subdirs = Directory.GetDirectories(dir);
+            Array.Sort(subdirs, (a, b) => string.CompareOrdinal(Path.GetFileName(a), Path.GetFileName(b)));
+            for (int i = subdirs.Length - 1; i >= 0; i--)
+            {
+                string sub = Path.GetFullPath(subdirs[i]);
+                if (ShouldPruneSubdir(sub, excludedTopLevelFullPath, cmp))
+                    continue;
+                stack.Push(sub);
+            }
+
+            string[] dirFiles = Directory.GetFiles(dir);
+            Array.Sort(dirFiles, (a, b) => string.CompareOrdinal(Path.GetFileName(a), Path.GetFileName(b)));
+            foreach (string file in dirFiles)
+                onFile(Path.GetFullPath(file));
+        }
+    }
+
     private static IEnumerable<string> CollectFiles(string directory, string pattern, string? excludeSubdir = null)
     {
-        if (!Directory.Exists(directory)) yield break;
-        string? excludedPrefix = excludeSubdir == null
-            ? null
-            : Path.GetFullPath(Path.Combine(directory, excludeSubdir)) + Path.DirectorySeparatorChar;
-        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        foreach (string file in Directory.EnumerateFiles(directory, pattern, SearchOption.AllDirectories))
-        {
-            string full = Path.GetFullPath(file);
-            if (excludedPrefix != null && full.StartsWith(excludedPrefix, cmp)) continue;
-            string rel = Path.GetRelativePath(directory, full);
-            var segments = rel.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            if (segments.Any(s => s.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
-                                  s.Equals("obj", StringComparison.OrdinalIgnoreCase)))
-                continue;
-            yield return full;
-        }
+        var matched = new List<string>();
+        bool ignoreCase = OperatingSystem.IsWindows();
+        WalkDirectoryTree(
+            directory,
+            excludeSubdir,
+            file =>
+            {
+                if (FileSystemName.MatchesSimpleExpression(pattern, Path.GetFileName(file), ignoreCase))
+                    matched.Add(file);
+            });
+        return matched;
+    }
+
+    private static ReadFileSnapshot ReadFileOnce(string filePath)
+    {
+        string full = Path.GetFullPath(filePath);
+        var fi = new FileInfo(full);
+        long preLen = fi.Length;
+        long preTicks = fi.LastWriteTimeUtc.Ticks;
+        byte[] bytes = File.ReadAllBytes(full);
+        return new ReadFileSnapshot(full, bytes, preLen, preTicks);
+    }
+
+    private static SyntaxTree ParseUtf8SyntaxTree(byte[] bytes, string path)
+    {
+        using var reader = new StreamReader(
+            new MemoryStream(bytes, writable: false),
+            Encoding.UTF8,
+            detectEncodingFromByteOrderMarks: true);
+        string text = reader.ReadToEnd();
+        return CSharpSyntaxTree.ParseText(
+            SourceText.From(text, Encoding.UTF8),
+            RoslynCompiler.ParseOptions,
+            path: path);
     }
 
     private static void AppendText(IncrementalHash sha, string text)
@@ -727,9 +923,9 @@ public static class BoardTreeLoader
         sha.AppendData([0]);
     }
 
-    private static void AppendFile(IncrementalHash sha, string label, string file)
+    private static void AppendFileSnapshot(IncrementalHash sha, string label, ReadFileSnapshot snapshot)
     {
         AppendText(sha, label);
-        sha.AppendData(SHA256.HashData(File.ReadAllBytes(file)));
+        sha.AppendData(SHA256.HashData(snapshot.Bytes));
     }
 }

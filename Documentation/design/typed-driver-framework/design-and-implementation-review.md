@@ -36,7 +36,7 @@
 | [platform.h](../../../include/nuttx/typed/platform.h) `os_device_boot_desc` | `const void *hw_config`、`const void *family_config` |
 | [provider.h](../../../include/nuttx/typed/provider.h) `os_device_resource` | `const void *config`；所有 provider ops 的参数都是 `(void *context, const void *config)` |
 | [dma.h](../../../include/nuttx/typed/dma.h) `os_dma_link_desc` | `const void *hw_config`；DMA token 是 `void **out_token` |
-| [device.h](../../../include/nuttx/typed/device.h) `os_unknown_query_interface` | `const os_interface_id *iid`（16 字节 GUID）加 `void **out` |
+| `device.h` `os_unknown_query_interface` | `const os_interface_id *iid`（16 字节 GUID）加 `void **out` |
 | [uart.h](../../../include/nuttx/typed/uart.h) 中的各种枚举 | `parity`、`flow_control`、`mode`、`delimiter`、`state` 全是 `uint32_t` 加 `#define`，C 层面没有类型区分 |
 
 **后果**：生成器产出的 `stm32h7_uart_hw_config` 和驱动里强转的类型对不对得上，编译器无法检查。第 I3 条的“生成物与头文件不同步”就是这种结构的直接产物，好在这次碰巧在字段名上编译失败了，换成字段顺序或类型漂移就会静默出错。
@@ -52,8 +52,8 @@
 |---|---|---|
 | 用 `strcmp(compatible)` 在 `.os_driver_reg` 里匹配驱动 | [boot.c:109](../../../drivers/typed/platform/boot.c) | 每个节点用哪个驱动 |
 | 用魔数 100–103 查找 Provider | [stm32h7_variant.h:39-42](../../../../modules/ST/soc/stm32/h7/native/include/stm32h7_variant.h)，同一组数字在 C# 里也写了一份 | 每个资源由哪个 Provider 管理 |
-| backend 每次上报都按 `os_device_id` 查端口：`os_uart_backend_report_rx(device_id, …)` → `uart_find_port(device_id)`，而且发生在中断热路径上 | [uart_rx.c:566](../../../drivers/typed/uart/uart_rx.c) | backend 和端口的一一对应关系 |
-| 应用用路径字符串 `os_uart_open("/dev/uart0")` 打开设备 | [session.c:328](../../../drivers/typed/core/session.c) | 板子上存在哪些设备 |
+| backend 每次上报都按 `os_device_id` 查端口：`os_uart_backend_report_rx(device_id, …)` → `uart_find_port(device_id)`，而且发生在中断热路径上 | `uart_rx.c:566` | backend 和端口的一一对应关系 |
+| 应用用路径字符串 `os_uart_open("/dev/uart0")` 打开设备 | `session.c:328` | 板子上存在哪些设备 |
 | `.os_driver_reg` 和 `.os_init.*` 都用 `KEEP` 保留，还需要 CMake 扫描源码生成 `-Wl,-u` | `flash.ld`、[nuttx_module_native.cmake:240-263](../../../cmake/nuttx_module_native.cmake) | 哪些驱动会被用到 |
 
 **后果**：
@@ -69,10 +69,10 @@
 
 ### D3. COM 式的 `os_unknown` 与“每个设备只有一个会话”的约束互相矛盾
 
-- [session.c:399](../../../drivers/typed/core/session.c)：同一个设备已经有会话时，再 open 会返回 `OS_BUSY`。也就是说，**每个设备只能有一个会话**。
+- `session.c:399`：同一个设备已经有会话时，再 open 会返回 `OS_BUSY`。也就是说，**每个设备只能有一个会话**。
 - 在这个约束下，下面这些机制都失去了存在意义：
   - `os_unknown` 加 16 字节 IID 的 QI：每个会话只有一个 `primary_iid`，每次 QI 都会额外占用一个 handle 槽（总共 24 个），而且无法从强类型句柄再查回 `os_unknown`。
-  - `OS_OPEN_CONFIG_OWNER`：只有一个会话时，“配置所有者”永远是它自己。另外 `os_uart_open` 不校验 flags，而 `os_device_open` 会校验（[session.c:797](../../../drivers/typed/core/session.c)），两者不一致。
+  - `OS_OPEN_CONFIG_OWNER`：只有一个会话时，“配置所有者”永远是它自己。另外 `os_uart_open` 不校验 flags，而 `os_device_open` 会校验（`session.c:797`），两者不一致。
   - `handle_refs` 和多 handle 引用计数。
   - 两条打开路径并存：`os_uart_open` 和 `os_device_open → os_unknown_query_uart`。
 - 在单个静态 ELF 内，GUID 式的接口 ID 本来就是没有收益的仪式。
@@ -81,7 +81,7 @@
 
 ### D4. 两个全局线程加回调的执行模型
 
-- [workers.c](../../../drivers/typed/core/workers.c) 只有两个全局内核线程：`typed_engine`（优先级 100）和 `typed_dispatch`（优先级 98）。
+- `workers.c` 只有两个全局内核线程：`typed_engine`（优先级 100）和 `typed_dispatch`（优先级 98）。
   - engine 负责所有会话的 RX 组包和租约准备、所有 TX 推进、所有请求的超时取消；
   - dispatch 负责所有请求的完成回调和所有订阅回调。
 - **后果**：
@@ -89,12 +89,12 @@
   - 优先级是全局写死的，应用无法让某个串口的处理比另一个更优先。
   - 回调运行在框架线程里，应用的业务代码跑在自己无法控制的上下文中。很多 API 禁止在 engine 或 dispatch 线程里调用（返回 `INVALID_CONTEXT`），回调里能做的事因此受到限制。
   - RX 补充下一个 slot 依赖 engine 线程及时调度（见 D17），实时性和一个全局线程的负载耦合在一起。
-  - 两个线程在第一次 open 时才懒启动；如果两个线程并发 open，后来的一个会直接收到 `OS_BUSY`（[workers.c:147](../../../drivers/typed/core/workers.c)）。
+  - 两个线程在第一次 open 时才懒启动；如果两个线程并发 open，后来的一个会直接收到 `OS_BUSY`（`workers.c:147`）。
 - **定稿方案（见 v2 DEC-2、DEC-16、6.5）**：删除 `typed_engine`、`typed_dispatch` 两个后台线程，删除重型 `os_request` 和 16KB `os_subscription` 事件环；常规读写采用同步阻塞 + `deadline` + 跨任务 `abort`（串口接收通过 `os_uart_read` 直接拷入用户的 `uint8_t *buf`）；同时提供零后台线程、零 `void*` 的侵入式轻量底层事件回调 `os_*_listener`（供任务发信号量或 `/dev/console` 唤醒使用）。
 
 ### D5. 句柄没有代际校验，类型安全在运行期失效
 
-- handle、request、subscription、DMA mapping、UART lease 的校验都只检查三件事：“指针落在池数组内、按元素大小对齐、`in_use` 为真”（[session.c:485](../../../drivers/typed/core/session.c)、[request.c:149](../../../drivers/typed/core/request.c)、`dma.c` 的 `validate_mapping_locked`）。
+- handle、request、subscription、DMA mapping、UART lease 的校验都只检查三件事：“指针落在池数组内、按元素大小对齐、`in_use` 为真”（`session.c:485`、`request.c:149`、`dma.c` 的 `validate_mapping_locked`）。
 - 槽位被复用后，旧指针**仍然能通过校验**，并操作到别人的对象上，这就是 ABA 和 use-after-free。lease 内嵌在 slot 里，release 之后同一个指针可能被下一个 lease 复用，拿旧指针调用 `get_view` 会读到新数据。
 - **建议**：所有对外句柄改成 `{槽位下标, generation}` 编码，或者在对象里放 `generation` 字段，并让公开句柄同时携带它；槽位每次回收时 `generation++`。
 
@@ -117,9 +117,9 @@
 | 问题 | 位置 |
 |---|---|
 | `os_platform_boot(desc, deadline)` 的 deadline 被 `(void)` 掉 | [boot.c:612](../../../drivers/typed/platform/boot.c) |
-| `family_open_handle` 的 deadline 被 `(void)` 掉，`os_uart_open` 也固定传 INFINITE | [session.c:345](../../../drivers/typed/core/session.c) |
+| `family_open_handle` 的 deadline 被 `(void)` 掉，`os_uart_open` 也固定传 INFINITE | `session.c:345` |
 | 设备 probe 失败只记录在注册表里，不会让 boot 失败，固件照常启动、设备静默缺失 | boot.c:536-609 |
-| close 超时后会话一直停留在 CLOSING，没有强制回收或重新打开的路径 | [session.c:215](../../../drivers/typed/core/session.c) |
+| close 超时后会话一直停留在 CLOSING，没有强制回收或重新打开的路径 | `session.c:215` |
 | 设备状态在 boot 之后永远不会再变化，运行期出现的硬件故障无法体现在设备状态上 | 整个 registry |
 
 **建议**：
@@ -129,11 +129,11 @@
 
 ### D9. 容量模型分在三处，彼此不一致
 
-1. 编译期宏，例如 `OS_CFG_UART_RX_POOL_BYTES=2048`：决定每个端口物理分配多少内存，**所有端口都按最大值分配**（[uart_internal.h:9-35](../../../drivers/typed/uart/uart_internal.h)）；
+1. 编译期宏，例如 `OS_CFG_UART_RX_POOL_BYTES=2048`：决定每个端口物理分配多少内存，**所有端口都按最大值分配**（`uart_internal.h:9-35`）；
 2. 每个端口 `family_config` 里的 `capacity`：只能把用量收紧到宏以下；
-3. backend 的 `describe` 能力值：H7 报 ring 65536、requests 16，在 core 里会被静默 clamp，但 `os_uart_get_capabilities` 返回的是 clamp 之前的原值（[uart_core.c:933](../../../drivers/typed/uart/uart_core.c)），会误导调用方。
+3. backend 的 `describe` 能力值：H7 报 ring 65536、requests 16，在 core 里会被静默 clamp，但 `os_uart_get_capabilities` 返回的是 clamp 之前的原值（`uart_core.c:933`），会误导调用方。
 
-另外，`OS_CFG_UARTS_COUNT` 在 core（[uart_internal.h:9](../../../drivers/typed/uart/uart_internal.h)）和 H7（stm32h7_uart.c:23）各有一个默认值，H7 和 core 各自维护一张端口表。
+另外，`OS_CFG_UARTS_COUNT` 在 core（`uart_internal.h:9`）和 H7（stm32h7_uart.c:23）各有一个默认值，H7 和 core 各自维护一张端口表。
 
 **建议**：让生成器为**每个端口**分别生成大小精确的存储（例如 `static uint8_t g_uart0_rx[...]`），通过描述符传给族层。删掉宏层的“最大值”分配；`get_capabilities` 返回实际生效的值。
 
@@ -158,18 +158,18 @@
 ### D11. 硬件描述与软件策略混在一起，而且出现了反向依赖
 
 - [board.cs:13](../../../../modules/ICS/boards/ics-stm32h723zg/devicetree/board.cs)：`bool useDma = context.ConfigName == "typed-dma";`。**硬件描述反过来依赖软件配置的名字**，是一个反向依赖。
-- [BoardUart](../../../../modules/ST/soc/stm32/h7/host/BoardDeviceTree.cs) 里装着大量软件策略：`RxRingBytes`、`RxChunkBytes`、`PacketSlots`、`SessionSlots`、`RequestSlots`、`Subscribers`、`CopyTxBytes`、`RxEvents`、`Rx/TxTransport`、`AllowBounce`、NVIC 优先级、波特率。
+- `BoardUart` 里装着大量软件策略：`RxRingBytes`、`RxChunkBytes`、`PacketSlots`、`SessionSlots`、`RequestSlots`、`Subscribers`、`CopyTxBytes`、`RxEvents`、`Rx/TxTransport`、`AllowBounce`、NVIC 优先级、波特率。
 - 这与总纲 4.4 节“设备树只描述客观物理事实与能力存在性”直接矛盾。
 - **定稿方案（见 v2 DEC-7、DEC-8、DEC-15）**：删除 `ConfigName` 分支以及会话/请求配额字段；一份固件由单一主板文件 `board.cs` 定义（设备级参数随 DTB 下发，显式设备自动推导驱动 + `Firmware.AlsoSupport` 预留驱动），内核软件配置归 CSConfig。
 
 ### D12. 扩展性只在节点层成立，在作者层和 SoC 导出层又写死了
 
 - `IDeviceNode` 本身是可扩展的，但：
-  - [BoardDeviceTree](../../../../modules/ST/soc/stm32/h7/host/BoardDeviceTree.cs#L74) 有固定的 `IReadOnlyList<BoardUart> Uarts` 属性；
-  - [FrozenHardware.cs](../../../../modules/ST/soc/stm32/h7/host/FrozenHardware.cs) 里只有 `FreezeUart`，`FreezeConfigRequirements(UartDeviceNode[] …)` 的签名也是 UART 专用的；
-  - [Stm32H7ConfigEmitter.cs:16](../../../../modules/ST/soc/stm32/h7/host/export/Stm32H7ConfigEmitter.cs) 直接写 `EnabledNodesOfType<UartDeviceNode>()`。
+  - `BoardDeviceTree` 有固定的 `IReadOnlyList<BoardUart> Uarts` 属性；
+  - `FrozenHardware.cs` 里只有 `FreezeUart`，`FreezeConfigRequirements(UartDeviceNode[] …)` 的签名也是 UART 专用的；
+  - `Stm32H7ConfigEmitter.cs:16` 直接写 `EnabledNodesOfType<UartDeviceNode>()`。
   - 结果是新增 SPI 时，这几处 SoC 包代码都得改。
-- 更根本的问题是：**通用的 `IDeviceNode` 没有生成 C 代码的契约**。C 生成要求节点实现 `IStm32H7DeviceNode`（[Stm32H7PlatformDescriptionEmitter.cs:47,83](../../../../modules/ST/soc/stm32/h7/host/export/Stm32H7PlatformDescriptionEmitter.cs)）。
+- 更根本的问题是：**通用的 `IDeviceNode` 没有生成 C 代码的契约**。C 生成要求节点实现 `IStm32H7DeviceNode`（`Stm32H7PlatformDescriptionEmitter.cs:47,83`）。
   - 这意味着 W25Qxx 这类片外器件节点必须实现某个 SoC 专属接口，**做不成与芯片无关、可以跨芯片复用的器件包**；每多支持一颗芯片，每个器件节点都要再实现一遍。
   - 总纲 4.2 节描述的 `ContributeConfig(IMenu)`、`EmitC(...)` 在代码中并不存在。
 - **建议**：
@@ -178,7 +178,7 @@
 
 ### D13. 通用契约中混进了 STM32/ARM 概念，还有双向依赖
 
-- [DeviceTreeContracts.cs](../../../tools/DeviceTree/DeviceTreeContracts.cs) 本应是芯片无关的通用契约，里面却有：
+- `DeviceTreeContracts.cs` 本应是芯片无关的通用契约，里面却有：
   - `DmaSelection(Controller, Stream, Request, RequestNumber, …)`：这是 STM32 DMA/DMAMUX 特有的模型；
   - `IPlatformHardware.CmsisPartDefine`、`Isa`、`CpuFlags`：这是 ARM/CMSIS 特有的；
   - 传输方式用字符串 `"dma"/"irq"/"pio"`（`IsTransportMode`），资源种类用字符串 `(Kind, Id)`；
@@ -257,7 +257,7 @@
 ### D21. RX DMA 采用逐 chunk 单次发起的设计
 
 - RX DMA 不是循环模式：每个 chunk 单独发起一次 DMA；遇到 IDLE、chunk 写满或出错时，执行 `abort_async`，再经由 HPWORK 等待 DMA 稳定后收尾，然后在下一个 slot 上重新发起（[stm32h7_uart.c:160, 841](../../../../modules/ST/soc/stm32/h7/native/chip/typed/stm32h7_uart.c)）。
-- 补充 slot 只有一个滚动槽，而且只能使用 engine 线程预先准备好的 PREPARED slot（[uart_rx.c:1087](../../../drivers/typed/uart/uart_rx.c)）。如果拿不到，整个 RX 计划就会停止，等 engine 用新的 marker 重新启动；两次之间到达的字节只能靠硬件 FIFO 兜住，否则就会 ORE 丢失。
+- 补充 slot 只有一个滚动槽，而且只能使用 engine 线程预先准备好的 PREPARED slot（`uart_rx.c:1087`）。如果拿不到，整个 RX 计划就会停止，等 engine 用新的 marker 重新启动；两次之间到达的字节只能靠硬件 FIFO 兜住，否则就会 ORE 丢失。
 - **后果**：在高波特率或连续数据流下，RX 的可靠性取决于 engine 线程和 HPWORK 的调度延迟，这是一个结构性的实时风险。
 - **定稿方案（见 v2 DEC-11、DEC-16、6.5）**：RX 改用**循环 DMA + 半传输/传输完成/IDLE 三个中断**，由硬件剩余计数（`NDTR`）换算写位置，硬件启动后不再停止，也不依赖任何线程调度；应用层通过 `os_uart_read` 直接从环形缓冲拷入用户的 `uint8_t *buf`，废除 `chunk_slot` 与 `lease` 机制。
 

@@ -93,6 +93,7 @@ typedef struct os_family_dma_caps
   uint8_t rx_master_id;
   uint16_t rx_align_bytes;
   uint32_t rx_max_step_bytes;
+  bool allow_bounce;
 } os_family_dma_caps;
 
 typedef struct os_dma_heap_desc
@@ -238,12 +239,9 @@ os_result os_dma_set_memory_topology(const os_memory_topology *topo);
 /* Returns immutable boot-installed windows & cache_ops view only
  * (heaps == NULL, heap_count == 0u); query dynamic heaps via
  * os_dma_heap_count() + os_dma_get_heap_info().
- * Lifetime: NuttX and ISR callers receive a pinned, permanently immutable
- * view pointer (subsequent policy/topology updates retire it via
- * copy-on-write without mutating its contents). On Host thread context,
- * each thread caches one reusable TLS snapshot that stays valid until the
- * next os_dma_get_memory_topology() call on the same thread, which may
- * overwrite or reallocate that thread's snapshot after a topology change.
+ * Lifetime: returns a pinned, permanently immutable view pointer safe across
+ * both thread and ISR contexts; subsequent policy or topology updates retire
+ * previously exposed views via copy-on-write without mutating their contents.
  */
 const os_memory_topology *os_dma_get_memory_topology(void);
 uint32_t os_dma_cache_line_bytes(void);
@@ -265,7 +263,7 @@ os_result os_dma_apply_onchip_heaps(
     const os_onchip_heap_table_header *hdr);
 
 /* Dynamically mount/unmount an independent domain heap at runtime
- * (e.g. a sub-range sdram_heap after Stage 10 FMC SDRAM initialization).
+ * (e.g. a sub-range sdram_heap after external SDRAM controller initialization).
  */
 os_result os_dma_register_heap(const os_dma_heap_desc *desc);
 os_result os_dma_unregister_heap(const char *heap_name);
@@ -330,7 +328,7 @@ os_result os_dma_free(uint8_t *cpu_addr);
 os_result os_dma_update_window_policy(uintptr_t cpu_base,
                                       size_t size,
                                       uint8_t access,
-                                      uint8_t cache_policy,
+                                      os_cache_policy cache_policy,
                                       uint16_t cache_line_bytes);
 
 /* Query live usage statistics for registered independent DMA heaps.
@@ -394,13 +392,12 @@ os_result os_dma_prepare_circular_rx(uint8_t master_id,
                                      uint16_t align_bytes,
                                      uint32_t max_step_bytes,
                                      uintptr_t *out_bus_addr);
-void os_dma_rearm_circular_rx(const uint8_t *ring_cpu, uint32_t ring_bytes);
 void os_dma_invalidate_circular_range(const uint8_t *ring_cpu,
                                       uint32_t ring_bytes,
                                       uint32_t offset,
                                       uint32_t count);
 os_result os_dma_prepare_fixed_byte(uint8_t master_id,
-                                    uint8_t dir,
+                                    os_dma_dir dir,
                                     uint8_t *local_line,
                                     uint32_t local_bytes,
                                     uint8_t fill_byte,

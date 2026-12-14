@@ -31,9 +31,7 @@ struct os_adc_stream_dev
   uint32_t                       listener_mask;
   bool                           expected_second_half;
   bool                           reader_busy;
-  bool                           reader_waiting;
   bool                           stream_active;
-  bool                           initialized;
   _Alignas(uint64_t) uint64_t    sync_storage[24];
 };
 

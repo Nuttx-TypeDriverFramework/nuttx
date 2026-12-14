@@ -2,6 +2,26 @@ config OS_BLOCK
 	bool
 	default n
 
+if OS_BLOCK
+
+config OS_BLOCK_OPEN_TIMEOUT_MS
+	int "Block session open timeout (ms)"
+	default 2000
+	range 1 60000
+	help
+	  Timeout in milliseconds when opening a block backend session or
+	  performing a transient VFS geometry probe.
+
+config OS_BLOCK_VFS_IO_TIMEOUT_MS
+	int "Block VFS I/O and live probe timeout (ms)"
+	default 5000
+	range 1 60000
+	help
+	  Timeout in milliseconds for VFS block I/O requests and live media
+	  geometry probes once the block I/O gate is acquired.
+
+endif # OS_BLOCK
+
 config OS_BLOCK_AUTOMOUNT
 	bool "Event-driven block device auto-mount service"
 	depends on OS_BLOCK && !DISABLE_MOUNTPOINT

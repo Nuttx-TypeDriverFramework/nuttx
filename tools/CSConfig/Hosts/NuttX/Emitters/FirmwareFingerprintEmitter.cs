@@ -57,6 +57,8 @@ public static class FirmwareFingerprintEmitter
         ArgumentNullException.ThrowIfNull(familyCapacities);
         ArgumentNullException.ThrowIfNull(driverCapacities);
 
+        using var _ = FamilyDmaValidation.UsePlatformValidationScope(mainPlatform.Chip, mainPlatform.MemoryWindows);
+
         IReadOnlyDictionary<string, uint> GetCap(FamilyRef fam) =>
             familyCapacities.TryGetValue(fam.Name, out var c) ? c : EmptyCapacity;
 
@@ -166,6 +168,7 @@ public static class FirmwareFingerprintEmitter
                 AppendStr(field.ElementCType ?? string.Empty);
                 AppendBool(field.ArrayElementIsBool);
                 AppendU32(field.MaxCount);
+                AppendStr(field.CountField ?? string.Empty);
                 AppendSchema(field.NestedStruct);
                 AppendSchema(field.ArrayElementStruct);
             }
@@ -222,6 +225,7 @@ public static class FirmwareFingerprintEmitter
                     AppendU32(7u);
                     AppendStr(arr.Element.Name);
                     AppendStr(arr.Element.Header);
+                    AppendStr(arr.CountField ?? string.Empty);
                     AppendU32(checked((uint)arr.Items.Count));
                     foreach (var item in arr.Items)
                         AppendCValue(item);

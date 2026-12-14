@@ -2,7 +2,6 @@ using System.CommandLine;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Text;
 using System.Windows;
 using System.Windows.Automation;
@@ -10,7 +9,6 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
-using CSConfig.Codegen;
 using CSConfig.Config;
 using CSConfig.Hosting;
 using CSConfig.Runtime;
@@ -297,15 +295,21 @@ public partial class CatalogWindow : Window
                 if (buildDirectory == null && userFile == null)
                 {
                     if (loadExample)
-                        return LoadAuthoringExample();
+                        return AuthoringExampleLoader.Load();
                     var activeHost = EnsureHost();
                     return activeHost.Workspace.LoadCatalog(customerRoot, path);
                 }
                 var wsHost = EnsureHost();
-                nextWorkspace = buildDirectory != null
-                    ? wsHost.Workspace.Open(buildDirectory)
-                    : wsHost.Workspace.OpenForUserFile(userFile!);
-                return nextWorkspace.LoadModel(out warnings, userFile, loadDefaultUserFile: false);
+                if (buildDirectory != null)
+                {
+                    using var _ = wsHost.Workspace.LockPublication(buildDirectory);
+                    nextWorkspace = wsHost.Workspace.Open(buildDirectory);
+                    return nextWorkspace.LoadModel(out warnings, userFile, loadDefaultUserFile: false);
+                }
+
+                nextWorkspace = wsHost.Workspace.OpenForUserFile(userFile!);
+                using (nextWorkspace.LockPublication())
+                    return nextWorkspace.LoadModel(out warnings, userFile, loadDefaultUserFile: false);
             });
             workspace = nextWorkspace;
             if (workspace != null) customerRoot = workspace.SourceRoot;
@@ -384,25 +388,6 @@ public partial class CatalogWindow : Window
             IsEnabled = true;
             CommandManager.InvalidateRequerySuggested();
         }
-    }
-
-    private static ConvertedConfig LoadAuthoringExample()
-    {
-        using var stream = typeof(CatalogWindow).Assembly.GetManifestResourceStream("CSConfig.AuthoringExample.cs")
-            ?? throw new InvalidOperationException("Embedded authoring example resource is missing.");
-        using var reader = new StreamReader(stream, Encoding.UTF8);
-        string sourceText = reader.ReadToEnd();
-        string hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(sourceText)))[..12];
-        string exampleDir = Path.Combine(CSConfigCache.Root, "examples", "sum-" + hash);
-        string examplePath = Path.Combine(exampleDir, "CSConfig.cs");
-        ArtifactStaging.PublishDirectory(exampleDir, staging =>
-            File.WriteAllText(Path.Combine(staging, "CSConfig.cs"), sourceText, new UTF8Encoding(false)));
-        var module = SidecarCompiler.CompileSingleFile(examplePath, "examples/Sum/CSConfig.cs");
-        return ConvertedConfig.Load(new SidecarLoadOptions
-        {
-            EntrySource = module.Source,
-            PrecompiledModules = [module]
-        });
     }
 
     private void UpdateHardwareView(IHardwareFacts? facts)
@@ -604,7 +589,7 @@ public partial class CatalogWindow : Window
         items = Flatten(menus).Concat(Flatten(unreachableRoots)).ToArray();
         var bySource = items.Where(x => !string.IsNullOrEmpty(x.Source)).ToLookup(x => x.Source!);
         files = next.Sources.Union(bySource.Select(group => group.Key), StringComparer.Ordinal).Order(StringComparer.Ordinal).Select(file =>
-            new CatalogEntry(file, null, file, bySource[file].ToArray())).ToArray();
+            new CatalogEntry(FormatSourceDisplay(file), null, file, bySource[file].ToArray())).ToArray();
         var unreachable = next.UnreachableSources.ToHashSet(StringComparer.Ordinal);
         if (unreachable.Count > 0)
         {
@@ -1034,16 +1019,22 @@ public partial class CatalogWindow : Window
             query = query[prefix.Length..];
         sourceNode = query.Length == 0 ? node : node?.Options.FirstOrDefault(option => string.Equals(option.Name, query, StringComparison.OrdinalIgnoreCase)
             || string.Equals(option.Prompt, query, StringComparison.OrdinalIgnoreCase)) ?? node;
+        string? effectiveSource = sourceNode?.Source ?? entry?.Source;
+        bool isVirtualSource = IsVirtualSource(effectiveSource);
         bool plainMenu = node?.Kind == "menu";
         bool isComment = node?.Kind == "comment";
         Kind.Visibility = State.Visibility = plainMenu ? Visibility.Collapsed : Visibility.Visible;
-        SourcePanel.Visibility = entry?.Source is null ? Visibility.Collapsed : Visibility.Visible;
+        SourcePanel.Visibility = effectiveSource is null || isVirtualSource ? Visibility.Collapsed : Visibility.Visible;
+        if (isVirtualSource) SourcePanel.IsExpanded = false;
         bool hasOrigin = host != null && !example;
         OriginalTab.Visibility = hasOrigin ? Visibility.Visible : Visibility.Collapsed;
         OriginalTab.IsEnabled = hasOrigin && customerRoot != null;
         if (!OriginalTab.IsEnabled) ConvertedTab.IsSelected = true;
         if (SourcePanel.IsExpanded && SourcePanel.Visibility == Visibility.Visible) ShowSource();
-        Kind.Text = isComment ? "分段注释" : (node?.Kind.ToUpperInvariant() ?? (entry is null ? (host?.Metadata.DisplayName ?? "配置") : "源文件"));
+        Kind.Text = isComment ? "分段注释"
+            : node?.Kind.ToUpperInvariant() ?? (entry is null
+                ? (host?.Metadata.DisplayName ?? "配置")
+                : IsVirtualSource(entry.Source) ? "虚拟来源" : "源文件");
         Heading.Text = node is null ? entry?.Title ?? "配置目录" : string.IsNullOrEmpty(node.Prompt) ? node.Name ?? node.Kind : node.Prompt;
         CopyTitleButton.Visibility = entry is null ? Visibility.Collapsed : Visibility.Visible;
         string fullMacro = !string.IsNullOrEmpty(node?.Name) ? SymbolFormat.FormatSymbol(node.Name) : "";
@@ -1053,14 +1044,12 @@ public partial class CatalogWindow : Window
         Breadcrumb.Text = field == null ? "" : string.Join("  ›  ", field.Path);
         Breadcrumb.Visibility = string.IsNullOrEmpty(Breadcrumb.Text) ? Visibility.Collapsed : Visibility.Visible;
 
-        string? symSource = node?.Name != null &&
-            config?.HardwareFacts?.Symbols.TryGetValue(node.Name, out var symFact) == true &&
-            !string.IsNullOrEmpty(symFact.Source) &&
-            string.Equals(sourceNode?.Source ?? entry?.Source, "@hardware/symbols", StringComparison.Ordinal)
-            ? symFact.Source
+        string? symSource = string.Equals(effectiveSource, "@hardware/symbols", StringComparison.Ordinal)
+            ? ResolveHardwareProvenance(node?.Name, config?.HardwareFacts)
             : null;
-        Location.Text = symSource ?? sourceNode?.Source ?? entry?.Source ?? workspace?.SourceSummary ?? customerRoot ?? "已加载编译的 C# 配置";
-        if (symSource == null && sourceNode?.CsLine > 0) Location.Text += $"   ·   第 {sourceNode.CsLine} 行";
+        string? displaySource = symSource ?? (effectiveSource != null ? FormatSourceDisplay(effectiveSource) : null);
+        Location.Text = displaySource ?? workspace?.SourceSummary ?? customerRoot ?? "已加载编译的 C# 配置";
+        if (symSource == null && !isVirtualSource && sourceNode?.CsLine > 0) Location.Text += $"   ·   第 {sourceNode.CsLine} 行";
 
         Fields.Bind(node, EditValue, UpdateStatus, config?.Session);
         Fields.Refresh(ShowHidden.IsChecked == true, config?.ModulesEnabled ?? false);
@@ -1081,12 +1070,41 @@ public partial class CatalogWindow : Window
         }
         if (node is null && entry?.Source is string file)
         {
-            State.Text = config!.UnreachableSources.Contains(file)
-                ? "该文件未接入当前配置树，可展开上方源码对照。"
-                : $"此列表显示该文件中的 {entry.Children.Count:N0} 个节点。";
+            State.Text = IsVirtualSource(file)
+                ? $"此列表显示自动合成的 {entry.Children.Count:N0} 个节点。"
+                : config!.UnreachableSources.Contains(file)
+                    ? "该文件未接入当前配置树，可展开上方源码对照。"
+                    : $"此列表显示该文件中的 {entry.Children.Count:N0} 个节点。";
         }
         if (!loading && config != null)
             UpdateStatus();
+    }
+
+    private static bool IsVirtualSource(string? source) =>
+        !string.IsNullOrEmpty(source) && source[0] == '@';
+
+    private static string FormatSourceDisplay(string source) => source switch
+    {
+        "@hardware/symbols" => "硬件约束（自动合成）",
+        "@directory/menu" => "目录菜单（自动合成）",
+        "@hardware/summary" => "硬件摘要（自动合成）",
+        _ when IsVirtualSource(source) => $"自动合成（{source}）",
+        _ => source
+    };
+
+    private static string? ResolveHardwareProvenance(string? symbolName, IHardwareFacts? facts)
+    {
+        if (string.IsNullOrEmpty(symbolName) || facts == null)
+            return null;
+        if (facts.Symbols.TryGetValue(symbolName, out var symFact) && !string.IsNullOrEmpty(symFact.Source))
+            return symFact.Source;
+        if (facts.Requirements.TryGetValue(symbolName, out var reqFact) && reqFact.Sources.Count > 0)
+        {
+            string joined = string.Join(", ", reqFact.Sources.Where(s => !string.IsNullOrWhiteSpace(s)));
+            if (joined.Length > 0)
+                return joined;
+        }
+        return null;
     }
 
     private void ExpandSource(object sender, RoutedEventArgs e) => ShowSource();
@@ -1096,7 +1114,12 @@ public partial class CatalogWindow : Window
 
     private void ShowSource()
     {
-        if ((sourceNode?.Source ?? detail?.Source) is not string source) return;
+        if ((sourceNode?.Source ?? detail?.Source) is not string source || IsVirtualSource(source))
+        {
+            SourcePanel.Visibility = Visibility.Collapsed;
+            SourcePanel.IsExpanded = false;
+            return;
+        }
         ConvertedTab.Header = Path.GetFileName(source);
         string? path = ResolveSource(source);
         bool available = File.Exists(path);
@@ -1110,7 +1133,7 @@ public partial class CatalogWindow : Window
 
     private void ShowOriginal()
     {
-        if (host == null || (sourceNode?.Source ?? detail?.Source) is not string source || customerRoot is null || !OriginalTab.IsSelected) return;
+        if (host == null || (sourceNode?.Source ?? detail?.Source) is not string source || IsVirtualSource(source) || customerRoot is null || !OriginalTab.IsSelected) return;
         string? original = host.SourceOrigins.OriginalSource(source);
         string? path = original == null ? null : ResolveSource(original);
         if (!File.Exists(path))
@@ -1455,6 +1478,7 @@ public partial class CatalogWindow : Window
         if (dialog.ShowDialog(this) != true) return;
         try
         {
+            using var publication = workspace.LockPublication();
             workspace.SaveBaseline(config, dialog.FileName);
             Status.Foreground = Brushes.DarkSlateGray;
             Status.Text = $"已保存板级默认基线  {dialog.FileName}";
@@ -1481,27 +1505,18 @@ public partial class CatalogWindow : Window
 
     private void Export(object sender, RoutedEventArgs e)
     {
-        if (config is null || !Fields.Valid) return;
+        if (config is null || !Fields.Valid || workspace != null) return;
         try
         {
-            string? directory = workspace == null ? null : Path.GetDirectoryName(workspace.HeaderFile);
-            if (directory != null) Directory.CreateDirectory(directory);
             string defaultHeader = host?.Metadata.DefaultHeaderFileName ?? "csconfig.h";
             var dialog = new SaveFileDialog
             {
                 Title = "导出当前求值结果",
-                InitialDirectory = directory ?? "",
-                FileName = workspace == null ? defaultHeader : Path.GetFileName(workspace.HeaderFile),
+                FileName = defaultHeader,
                 Filter = host?.Metadata.HeaderDialogFilter ?? "C 头文件|*.h"
             };
             if (dialog.ShowDialog(this) != true) return;
-            if (workspace != null && host != null && string.Equals(Path.GetFullPath(dialog.FileName), workspace.HeaderFile,
-                StringComparison.OrdinalIgnoreCase))
-            {
-                using var publication = workspace.LockPublication();
-                host.ConfigExporter.Export(config, new ConfigExportOptions(workspace.HeaderFile, workspace.ResolvedConfigFile));
-            }
-            else if (host != null)
+            if (host != null)
             {
                 host.ConfigExporter.Export(config, new ConfigExportOptions(dialog.FileName));
             }

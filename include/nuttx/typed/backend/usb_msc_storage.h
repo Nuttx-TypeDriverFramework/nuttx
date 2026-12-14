@@ -88,7 +88,6 @@ struct os_usb_msc_port
 
   /* Sticky event bitmap (independent from single-slot listener) */
   uint32_t                    pending_events;
-  uint32_t                    bot_waiters;
 
   /* Statistics */
   uint64_t                    read_sectors;
@@ -99,13 +98,14 @@ struct os_usb_msc_port
 
   /* Synchronization & idle-responder tracking */
   uint32_t                    conn_gen;
+  uint32_t                    ep_in_gen;
+  uint32_t                    ep_out_gen;
   uint32_t                    idle_cbw_running;
 
   os_usb_msc_listener        *listener;
   uint32_t                    listener_mask;
 
-  /* Preserved across reset: atomic flag + sync locks */
-  bool                        initialized;
+  /* Preserved across reset: opaque kernel synchronization storage */
   _Alignas(uint64_t) uint64_t sync_storage[48];
 };
 

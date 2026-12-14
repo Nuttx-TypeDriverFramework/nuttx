@@ -89,12 +89,54 @@ public sealed partial class ConvertedConfig
         foreach (var group in groups.Distinct()) Session.DirtyRule(choiceCells[group]);
     }
 
+    void ValidateHardwareRequirements()
+    {
+        if (HardwareFacts == null || HardwareFacts.Requirements.Count == 0)
+            return;
+
+        foreach (var (name, req) in HardwareFacts.Requirements)
+        {
+            if (!req.Required || !symbols.TryGetValue(name, out var defs) || defs.Count == 0)
+                continue;
+
+            int active = 0;
+            string? unsatisfiedReason = null;
+            foreach (var node in defs)
+            {
+                var scope = ReadScope(node);
+                if (scope.Active > active)
+                    active = scope.Active;
+                if (scope.Active == 0 && unsatisfiedReason == null && scope.Reason.Length > 0)
+                    unsatisfiedReason = scope.Reason;
+            }
+
+            if (active == 0)
+            {
+                string sources = req.Sources.Count > 0 ? $" (required by {string.Join(", ", req.Sources)})" : "";
+                string detail = !string.IsNullOrEmpty(unsatisfiedReason)
+                    ? $"unsatisfied prerequisite {unsatisfiedReason}"
+                    : "unsatisfied dependency";
+                throw new ArgumentException(
+                    $"Hardware requirement {SymbolFormat.FormatSymbol(name)} cannot be enabled{sources}: {detail}.");
+            }
+
+            string effectiveValue = EffectiveSymbol(name).Value;
+            if (effectiveValue != "y")
+            {
+                string sources = req.Sources.Count > 0 ? $" (required by {string.Join(", ", req.Sources)})" : "";
+                throw new ArgumentException(
+                    $"Hardware requirement {SymbolFormat.FormatSymbol(name)} must evaluate to 'y'{sources}, got '{effectiveValue}'.");
+            }
+        }
+    }
+
     void RunGraphEdit(Action action, bool loading = false, Action? validate = null)
     {
         Session.Transaction(action, loading, validate: () =>
         {
             if (waitingForChoice.Count > 0) throw new InvalidOperationException(waitingForChoice.Values.First());
             if (violations.Count > 0) throw new ArgumentException(violations.Values.First());
+            ValidateHardwareRequirements();
             validateInvariants?.Invoke(ReadSymbol);
             validate?.Invoke();
         });

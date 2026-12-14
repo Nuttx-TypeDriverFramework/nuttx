@@ -19,7 +19,7 @@ public static class PlatformGraphBinder
         ArgumentNullException.ThrowIfNull(ctx);
 
         string effectiveFile = string.IsNullOrWhiteSpace(fallbackSourceFile) ? "board.cs" : fallbackSourceFile;
-        SourceRef devicesSrc = NormalizeSourceRef(new SourceRef(effectiveFile, nameof(BoardDefinition.Devices)), sourceRootDir);
+        SourceRef devicesSrc = new SourceRef(effectiveFile, nameof(BoardDefinition.Devices)).Normalize(sourceRootDir);
 
         if (roots is null)
         {
@@ -41,7 +41,7 @@ public static class PlatformGraphBinder
             try
             {
                 return node.Source is { } src
-                    ? NormalizeSourceRef(src, sourceRootDir)
+                    ? src.Normalize(sourceRootDir)
                     : devicesSrc;
             }
             catch
@@ -186,7 +186,7 @@ public static class PlatformGraphBinder
                 }
                 else
                 {
-                    devErrSrc = NormalizeSourceRef(dev.Source, sourceRootDir);
+                    devErrSrc = dev.Source.Normalize(sourceRootDir);
                 }
 
                 string? devName = dev.Name;
@@ -488,39 +488,6 @@ public static class PlatformGraphBinder
         for (int i = 0; i < count; i++)
             result[i] = affected.Contains(i) && remap.TryGetValue(devices[i], out var updated) ? updated : devices[i];
         return result;
-    }
-
-    private static SourceRef NormalizeSourceRef(SourceRef src, string? sourceRootDirectory)
-    {
-        string file = string.IsNullOrWhiteSpace(src.File) ? "board.cs" : src.File;
-        string member = string.IsNullOrWhiteSpace(src.Member) ? nameof(BoardDefinition) : src.Member;
-
-        if (!string.IsNullOrWhiteSpace(sourceRootDirectory) && Path.IsPathRooted(file))
-        {
-            try
-            {
-                string rootFull = Path.GetFullPath(sourceRootDirectory)
-                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                string fileFull = Path.GetFullPath(file);
-                var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-                if (fileFull.Equals(rootFull, cmp) ||
-                    fileFull.StartsWith(rootFull + Path.DirectorySeparatorChar, cmp) ||
-                    fileFull.StartsWith(rootFull + Path.AltDirectorySeparatorChar, cmp))
-                {
-                    file = Path.GetRelativePath(rootFull, fileFull).Replace('\\', '/');
-                }
-            }
-            catch
-            {
-                // Preserve original path if not a valid filesystem path.
-            }
-        }
-        else if (file.Contains('\\'))
-        {
-            file = file.Replace('\\', '/');
-        }
-
-        return new SourceRef(file, member);
     }
 
     private static string UnwrapMessage(Exception ex)

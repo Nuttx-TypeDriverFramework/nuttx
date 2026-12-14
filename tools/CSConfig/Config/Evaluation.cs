@@ -79,6 +79,8 @@ public sealed partial class ConvertedConfig
                 var defs = symbols[n.Name!];
                 if (HardwareFacts?.Symbols.ContainsKey(n.Name!) == true)
                     throw new ArgumentException("Derived from hardware device tree: " + name);
+                if (HardwareFacts?.Requirements.TryGetValue(n.Name!, out var hwReq) == true && hwReq.Required)
+                    throw new ArgumentException("Required by hardware device tree: " + name);
                 if (defs.Any(d => d.Computed)) throw new ArgumentException("Calculated from other settings: " + name);
                 var typed = defs.FirstOrDefault(d => d.Type.Length != 0) ?? n;
                 string value = Normalize(typed, raw);

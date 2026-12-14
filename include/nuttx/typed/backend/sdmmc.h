@@ -89,7 +89,7 @@ typedef struct os_sdmmc_hc_backend os_sdmmc_hc_backend;
 
 typedef struct os_sdmmc_hc_backend_ops
 {
-  /* 总线硬件生命周期所有权（[D-3]）：
+  /* 总线硬件生命周期所有权：
    * acquire_bus_hw: 开启 os_device_clock_enable(dev)，非 Poll 模式再调 os_device_irq_enable(dev)（失败回滚关时钟）；
    * release_bus_hw: 先执行 abort_halt + power_off，再逆序配对 os_device_irq_disable(dev) + os_device_clock_disable(dev)。 */
   os_result (*acquire_bus_hw)(os_sdmmc_hc_backend *hc);
@@ -131,7 +131,8 @@ typedef struct os_sdmmc_hc_backend_ops
                         uint8_t *rx_buf,
                         uint32_t byte_len,
                         uint8_t block_size_log2,
-                        uint32_t data_timeout_ms);
+                        uint32_t data_timeout_ms,
+                        os_deadline deadline);
 
   os_result (*xfer_dma)(os_sdmmc_hc_backend *hc,
                         os_sdmmc_cmd *cmd,
@@ -139,7 +140,8 @@ typedef struct os_sdmmc_hc_backend_ops
                         bool is_rx,
                         uint32_t byte_len,
                         uint8_t block_size_log2,
-                        uint32_t data_timeout_ms);
+                        uint32_t data_timeout_ms,
+                        os_deadline deadline);
 
   void      (*abort_halt)(os_sdmmc_hc_backend *hc);
   void      (*wake_waiters)(os_sdmmc_hc_backend *hc);

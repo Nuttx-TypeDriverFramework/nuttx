@@ -6,9 +6,11 @@
 
 #include <drivers/typed/block/block_internal.h>
 #include <drivers/typed/core/internal.h>
+#include <drivers/typed/tests/host_runtime.h>
 #include <errno.h>
 #include <host_fault_inject.h>
 #include <nuttx/fs/fs.h>
+#include <sys/mount.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/typed/backend/block.h>
 #include <nuttx/typed/backend/block_storage.h>
@@ -116,14 +118,17 @@ static bool vfs_sim_is_mounted(const char *target)
   return mounted;
 }
 
-int os_block_am_host_mount(const char *source, const char *target,
-                           const char *fstype)
+static int vfs_sim_mount(const char *source, const char *target,
+                         const char *fstype, unsigned long mountflags,
+                         const void *data)
 {
   irqstate_t flags;
   vfs_sim_mount_slot *slot;
   bool arm_worker_eintr = false;
   bool capture_worker_hits = false;
   (void)fstype;
+  (void)mountflags;
+  (void)data;
 
   flags = spin_lock_irqsave(&g_vfs_sim_lock);
   slot = vfs_sim_find_or_alloc_locked(target);
@@ -176,7 +181,7 @@ int os_block_am_host_mount(const char *source, const char *target,
   return 0;
 }
 
-int os_block_am_host_umount2(const char *target, unsigned int mnt_flags)
+static int vfs_sim_umount2(const char *target, unsigned int mnt_flags)
 {
   irqstate_t flags;
   vfs_sim_mount_slot *slot;
@@ -353,10 +358,11 @@ static os_result am_mock_probe(const os_device_desc *dev,
 {
   am_mock_hw *hw = (cfg->slot == 0u) ? &g_hw0 : &g_hw1;
   hw->base.ops = &g_mock_bops;
-  hw->port = os_block_backend_register(dev, &hw->base);
-  return hw->port != NULL
-           ? OS_RESULT_OK
-           : os_typed_res(OS_IO_ERROR, OS_DOMAIN_STORAGE, 0u, 0u);
+  os_result res = os_block_register_device(dev, &hw->base);
+  hw->port = (res.code == OS_OK)
+               ? __atomic_load_n(&hw->base.owner, __ATOMIC_ACQUIRE)
+               : NULL;
+  return res.code == OS_OK ? OS_RESULT_OK : res;
 }
 
 OS_DRIVER(g_am_mock_drv, struct am_drv_hw_cfg, am_mock_probe);
@@ -434,6 +440,7 @@ static const os_family_entry k_fam_tbl[] =
     .flags = OS_FAMILY_FLAG_SESSION_PARKED,
     .dev_pool = (uint8_t *)g_bdevs,
     .dev_stride = (uint32_t)sizeof(os_block_dev),
+    .dev_align = (uint32_t)_Alignof(os_block_dev),
     .dev_capacity = 2u,
     .reset = os_block_family_reset
   }
@@ -742,12 +749,13 @@ static int test_automount_stop_worker_ecanceled_s1_bug_15(void)
   uint32_t hits;
 
   os_block_automount_reset();
+  host_thread_reset_spawn_count();
   g_hw0.present = true;
   g_hw0.media_gen++;
 
   TEST_CHECK(os_block_automount_start(&k_sd, "/mnt/sd", "vfat").code == OS_OK);
   TEST_CHECK(wait_condition_ms(pred_mounted, 1000u));
-  spawns_before = os_block_automount_worker_spawn_count();
+  spawns_before = host_thread_spawn_count("blk_automount");
   TEST_CHECK(spawns_before == 1u);
 
   /* S1-BUG-15: inject -ECANCELED (count=5) on automount_stop_worker_locked()
@@ -766,7 +774,7 @@ static int test_automount_stop_worker_ecanceled_s1_bug_15(void)
   /* Re-start and also test os_block_automount_reset() under -ECANCELED */
   TEST_CHECK(os_block_automount_start(&k_sd, "/mnt/sd", "vfat").code == OS_OK);
   TEST_CHECK(wait_condition_ms(pred_mounted, 1000u));
-  TEST_CHECK(os_block_automount_worker_spawn_count() == spawns_before + 1u);
+  TEST_CHECK(host_thread_spawn_count("blk_automount") == spawns_before + 1u);
 
   host_fault_inject_reset();
   host_fault_inject_sem_wait_err(-ECANCELED, 5u);
@@ -843,17 +851,19 @@ static int test_automount_reset_mutex_cancel_a1_p1_3(void)
   uint32_t mtx_hits;
 
   os_block_automount_reset();
+  host_thread_reset_spawn_count();
   g_hw0.present = true;
   g_hw0.media_gen++;
 
   /* Part 1: os_block_automount_reset() with -EINTR on ctrl_lock & mount_lock */
   TEST_CHECK(os_block_automount_start(&k_sd, "/mnt/sd", "vfat").code == OS_OK);
   TEST_CHECK(wait_condition_ms(pred_mounted, 1000u));
-  TEST_CHECK(os_block_automount_worker_spawn_count() == 1u);
+  TEST_CHECK(host_thread_spawn_count("blk_automount") == 1u);
 
   host_fault_inject_reset();
   host_fault_inject_mutex_lock_err(-EINTR, 5u);
   os_block_automount_reset();
+  host_thread_reset_spawn_count();
   mtx_hits = host_fault_inject_mutex_lock_hits();
   host_fault_inject_reset();
 
@@ -864,7 +874,7 @@ static int test_automount_reset_mutex_cancel_a1_p1_3(void)
   /* Part 2: os_block_automount_stop_all() with -ECANCELED on ctrl_lock & mount_lock */
   TEST_CHECK(os_block_automount_start(&k_sd, "/mnt/sd", "vfat").code == OS_OK);
   TEST_CHECK(wait_condition_ms(pred_mounted, 1000u));
-  TEST_CHECK(os_block_automount_worker_spawn_count() == 1u);
+  TEST_CHECK(host_thread_spawn_count("blk_automount") == 1u);
 
   host_fault_inject_reset();
   host_fault_inject_mutex_lock_err(-ECANCELED, 5u);
@@ -879,7 +889,7 @@ static int test_automount_reset_mutex_cancel_a1_p1_3(void)
   /* Confirm worker truly stopped by verifying a fresh start spawns worker #2 */
   TEST_CHECK(os_block_automount_start(&k_sd, "/mnt/sd", "vfat").code == OS_OK);
   TEST_CHECK(wait_condition_ms(pred_mounted, 1000u));
-  TEST_CHECK(os_block_automount_worker_spawn_count() == 2u);
+  TEST_CHECK(host_thread_spawn_count("blk_automount") == 2u);
 
   os_block_automount_reset();
   TEST_CHECK(os_block_automount_count() == 0u);
@@ -989,6 +999,7 @@ static int test_family_reset_vs_automount_start_race(uint32_t dtb_len)
 
   /* Verify clean post-stress reboot and fresh single-worker restart. */
   os_platform_reset();
+  host_thread_reset_spawn_count();
   host_fs_reset_blockdrivers();
   g_hw0.present = true;
   g_hw0.media_gen++;
@@ -996,7 +1007,7 @@ static int test_family_reset_vs_automount_start_race(uint32_t dtb_len)
   TEST_CHECK(os_platform_boot(g_dtb_buf, dtb_len, &g_boot_desc).code == OS_OK);
   TEST_CHECK(os_block_automount_start(&k_sd, "/mnt/sd", "vfat").code == OS_OK);
   TEST_CHECK(wait_condition_ms(pred_mounted, 1000u));
-  TEST_CHECK(os_block_automount_worker_spawn_count() == 1u);
+  TEST_CHECK(host_thread_spawn_count("blk_automount") == 1u);
   TEST_CHECK(os_block_automount_stop_all().code == OS_OK);
   return 0;
 }
@@ -1108,7 +1119,16 @@ static int test_automount_teardown_stop_and_uniform_suspend_resume(
   TEST_CHECK(th_rst != NULL);
   for (waited = 0u; waited < 2000u; waited += 1u)
     {
-      os_block_host_inspect_port(g_hw0.port, NULL, &closing, NULL);
+      if (os_block_port_is_ready_acq(g_hw0.port))
+        {
+          block_sync_priv *priv = block_port_priv(g_hw0.port);
+          irqstate_t flags = spin_lock_irqsave(&priv->sync.session.lock);
+          if (os_block_port_is_ready_acq(g_hw0.port))
+            {
+              closing = os_typed_session_is_teardown_locked(&priv->sync.session);
+            }
+          spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+        }
       if (closing)
         {
           break;
@@ -1141,6 +1161,9 @@ int main(void)
   static const os_block_alias k_aux = { "auxcard", false };
   uint32_t dtb_len;
   os_block_automount_info info;
+
+  host_fs_set_mount_hooks(vfs_sim_mount, vfs_sim_umount2);
+  host_thread_reset_spawn_count();
 
   g_hw0.present = true;
   g_hw0.media_gen = 1u;
@@ -1278,12 +1301,13 @@ int main(void)
    *     /mnt/sd0 + /mnt/sd1 sharing ONE single event-driven worker thread!)
    * ======================================================================= */
   os_block_automount_reset();
+  host_thread_reset_spawn_count();
   g_hw0.present = true;
   g_hw1.present = true;
   os_block_automount_boot();
 
   TEST_CHECK(os_block_automount_count() == 2u);
-  TEST_CHECK(os_block_automount_worker_spawn_count() == 1u);
+  TEST_CHECK(host_thread_spawn_count("blk_automount") == 1u);
   TEST_CHECK(wait_condition_ms(pred_both_cards_mounted, 1000u));
 
   {
@@ -1393,7 +1417,7 @@ int main(void)
   /* Resume card 1 -> remounts at /mnt/sd1 without disturbing /mnt/sd0 */
   TEST_CHECK(os_block_automount_resume(&k_aux).code == OS_OK);
   TEST_CHECK(vfs_sim_is_mounted("/mnt/sd0") && vfs_sim_is_mounted("/mnt/sd1"));
-  TEST_CHECK(os_block_automount_worker_spawn_count() == 1u);
+  TEST_CHECK(host_thread_spawn_count("blk_automount") == 1u);
 
   /* 13) Stop ONLY card 0 -> card 1 keeps running on the SAME shared worker!
    *     Also verify P1-1 snapshot safety under ASan: info captured BEFORE
@@ -1429,7 +1453,7 @@ int main(void)
   os_block_backend_notify_event(g_hw1.port, OS_BLOCK_EV_MEDIA_REMOVED);
   TEST_CHECK(wait_condition_ms(pred_aux_removed_three, 1000u));
   TEST_CHECK(!vfs_sim_is_mounted("/mnt/sd1"));
-  TEST_CHECK(os_block_automount_worker_spawn_count() == 1u);
+  TEST_CHECK(host_thread_spawn_count("blk_automount") == 1u);
 
   /* Stop last remaining card -> worker cleanly exits */
   TEST_CHECK(os_block_automount_stop_path("/dev/typed/auxcard").code == OS_OK);
@@ -1445,7 +1469,7 @@ int main(void)
   TEST_CHECK(os_block_automount_start_path("/dev/typed/auxcard", "/mnt/sd1",
                                            "vfat").code == OS_OK);
   TEST_CHECK(os_block_automount_count() == 2u);
-  TEST_CHECK(os_block_automount_worker_spawn_count() == 2u);
+  TEST_CHECK(host_thread_spawn_count("blk_automount") == 2u);
   TEST_CHECK(wait_condition_ms(pred_both_cards_mounted, 1000u));
   {
     os_block_automount_info snap0;
