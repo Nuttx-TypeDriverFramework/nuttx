@@ -1034,6 +1034,17 @@ static os_result finish_active_job(os_jpeg_dev *d,
   irqstate_t flags;
 
   job_res = os_typed_norm_res(job_res, OS_DOMAIN_JPEG);
+
+  flags = spin_lock_irqsave(&priv->gate.msess.lock);
+  d->job_active = false;
+  /* Seal out new signal_abort() entries and drain all racing aborters
+   * before calling abort_hw() and clearing cancel_flag.
+   */
+  os_typed_drain_wait_locked(&priv->abort_ref,
+                             &priv->gate.msess.lock,
+                             &flags);
+  spin_unlock_irqrestore(&priv->gate.msess.lock, flags);
+
   if (job_res.code != OS_OK && hw_invoked)
     {
       if (d->hw->ops->abort_hw(d->hw).code != OS_OK)
@@ -1044,7 +1055,6 @@ static os_result finish_active_job(os_jpeg_dev *d,
     }
 
   flags = spin_lock_irqsave(&priv->gate.msess.lock);
-  d->job_active = false;
   set_cancel_flag(priv, false);
   if (latch_fault) { d->faulted = true; }
 

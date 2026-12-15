@@ -57,7 +57,7 @@ typedef struct vfs_sim_mount_slot
   uint32_t umount_force_calls;
 } vfs_sim_mount_slot;
 
-static spinlock_t g_vfs_sim_lock = SP_UNLOCKED;
+static spinlock_t g_vfs_sim_lock = OS_TYPED_SPINLOCK_STATIC_INIT;
 static vfs_sim_mount_slot g_vfs_sim_slots[VFS_SIM_MAX_MOUNTS];
 static uint32_t g_vfs_mount_calls;
 static uint32_t g_vfs_umount_calls;

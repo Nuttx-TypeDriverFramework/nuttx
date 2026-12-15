@@ -798,6 +798,7 @@ static os_result msc_fn_class_setup(os_usb_function *fn,
 
 static void msc_fn_on_ep_in_done(os_usb_function *fn,
                                  uint8_t ep_in,
+                                 uint32_t ep_gen,
                                  uint32_t xferred,
                                  os_result status)
 {
@@ -823,7 +824,7 @@ static void msc_fn_on_ep_in_done(os_usb_function *fn,
     }
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  if (!port->configured)
+  if (!port->configured || port->ep_in_gen != ep_gen)
     {
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
       return;
@@ -898,6 +899,7 @@ static void msc_fn_on_ep_in_done(os_usb_function *fn,
 
 static void msc_fn_on_ep_out_done(os_usb_function *fn,
                                   uint8_t ep_out,
+                                  uint32_t ep_gen,
                                   uint32_t xferred,
                                   os_result status)
 {
@@ -918,13 +920,13 @@ static void msc_fn_on_ep_out_done(os_usb_function *fn,
     }
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  priv->ep_out_armed = false;
-  if (!port->configured ||
+  if (!port->configured || port->ep_out_gen != ep_gen ||
       os_typed_session_is_resetting_locked(&priv->sync.session))
     {
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
       return;
     }
+  priv->ep_out_armed = false;
 
   if (status.code != OS_OK)
     {

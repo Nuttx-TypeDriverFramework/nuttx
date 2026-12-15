@@ -253,7 +253,21 @@ const os_device_desc *os_platform_find_by_name(const char *name);
 const os_family_entry *os_platform_find_family(os_family_kind family);
 const os_device_desc *os_platform_chosen_console(void);
 const struct os_console_transport_ops *os_platform_chosen_console_ops(void);
+/* Post-boot / single-boot-owner diagnostic string (not concurrent with
+ * os_platform_boot() / os_platform_boot_partition() / os_platform_boot_late()).
+ */
 const char *os_platform_last_boot_error(void);
+
+/* Acquire-load a device's published lifecycle state (paired with release store
+ * in platform/boot.c). Safe locklessly from thread and ISR contexts.
+ */
+static inline os_device_state os_device_state_load_acq(
+  const os_device_desc *dev)
+{
+  return (dev != NULL)
+           ? __atomic_load_n(&dev->state, __ATOMIC_ACQUIRE)
+           : OS_DEVICE_STATE_UNPROBED;
+}
 
 os_result os_platform_resolve_alias(const char *alias_name,
                                     bool optional,
@@ -269,7 +283,24 @@ os_result os_platform_resolve_device_path(const char *path,
                                           const char *expected_compatible,
                                           const os_device_desc **out_dev);
 
-/* Device resource helpers */
+/* Device resource helpers
+ *
+ * Canonical SMP Backend IRQ-Quiesce Contract:
+ * - Thread-context teardown, stop, abort, close, shutdown, cancel, or re-arm
+ *   backend hooks that hand back buffers, unmap DMA/framebuffers, stop rings,
+ *   or disable hardware MUST mask the affected hardware interrupt source(s)
+ *   and invoke os_device_irq_synchronize_all(dev) before returning.
+ * - ISR-callable or spinlock-held abort/wakeup backend hooks MUST stay
+ *   strictly non-blocking and MUST NOT invoke os_device_irq_synchronize*();
+ *   cross-CPU IRQ quiesce is handled by their thread-context counterparts.
+ * - os_device_irq_{attach,detach,synchronize,synchronize_all} are thread-only
+ *   (return OS_INVALID_CONTEXT in ISR or with IRQs disabled). Under
+ *   CONFIG_SMP=y, all IRQ providers MUST supply non-NULL .synchronize
+ *   (otherwise attach/enable/detach/synchronize/synchronize_all fail closed
+ *   with OS_UNSUPPORTED before mutating hardware). Under CONFIG_SMP=n,
+ *   os_device_irq_synchronize*() validates context/index and returns
+ *   OS_RESULT_OK when .synchronize == NULL.
+ */
 
 os_result os_device_clock_enable(const os_device_desc *dev);
 void os_device_clock_disable(const os_device_desc *dev);
@@ -284,6 +315,8 @@ os_result os_device_irq_attach(const os_device_desc *dev,
 os_result os_device_irq_detach(const os_device_desc *dev, uint32_t index);
 os_result os_device_irq_enable(const os_device_desc *dev);
 void os_device_irq_disable(const os_device_desc *dev);
+os_result os_device_irq_synchronize(const os_device_desc *dev, uint32_t index);
+os_result os_device_irq_synchronize_all(const os_device_desc *dev);
 os_result os_device_dma_reserve(const os_device_desc *dev);
 void os_device_dma_release(const os_device_desc *dev);
 os_result os_device_dma_token(const os_device_desc *dev,

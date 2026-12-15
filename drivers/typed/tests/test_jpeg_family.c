@@ -2434,24 +2434,30 @@ static int test_gb1_jpeg_abort_drain_before_session_close(void)
   TEST_CHECK(test_thread_start(&t_abort, gb1_jpeg_abort_worker, &aa));
   TEST_CHECK(nxsem_wait(&g_mock.sig_abort_entered_sem) == 0);
 
-  /* Unblock decode thread so it exits with OS_CANCELLED while signal_abort is still running */
+  /* Unblock decode thread: finish_active_job() MUST drain in-flight
+   * signal_abort() before calling abort_hw(), and last close MUST wait
+   * before calling session_close().
+   */
   (void)nxsem_post(&g_mock.gate_sem);
-  TEST_CHECK(test_thread_join(t_dec));
-  TEST_CHECK(da.res.code == OS_CANCELLED);
-
-  /* Last close MUST wait for in-flight signal_abort() before calling session_close() */
   memset(&ca, 0, sizeof(ca));
   ca.h = h;
   TEST_CHECK(test_thread_start(&t_close, gb1_jpeg_close_worker, &ca));
   test_sleep_ms(30u);
-  TEST_CHECK(g_mock.session_close_calls == 0u);
+  TEST_CHECK(__atomic_load_n(&g_mock.abort_hw_calls, __ATOMIC_ACQUIRE) == 0u);
+  TEST_CHECK(__atomic_load_n(&g_mock.session_close_calls,
+                             __ATOMIC_ACQUIRE) == 0u);
 
-  /* Release signal_abort() -> close finishes and invokes session_close() once */
+  /* Release signal_abort() -> decode drains abort_ref, invokes abort_hw(),
+   * exits with OS_CANCELLED, and close finishes calling session_close() once.
+   */
   (void)nxsem_post(&g_mock.sig_abort_release_sem);
   TEST_CHECK(test_thread_join(t_abort));
+  TEST_CHECK(test_thread_join(t_dec));
   TEST_CHECK(test_thread_join(t_close));
+  TEST_CHECK(da.res.code == OS_CANCELLED);
   TEST_CHECK(aa.res.code == OS_OK);
   TEST_CHECK(ca.res.code == OS_OK);
+  TEST_CHECK(g_mock.abort_hw_calls == 1u);
   TEST_CHECK(g_mock.session_close_calls == 1u);
 
   TEST_CHECK(os_surface_free(&surf).code == OS_OK);

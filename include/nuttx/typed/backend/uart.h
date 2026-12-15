@@ -48,7 +48,11 @@ typedef struct os_uart_backend_ops
                          const os_uart_line *line,
                          os_uart_line *actual);
 
-  /* TX three-tier primitives: unused transport slots may be NULL */
+  /* TX three-tier primitives: unused transport slots may be NULL.
+   * tx_poll() and rx_poll() MUST poll abort_flag via
+   * os_typed_abort_requested(abort_flag) (<nuttx/typed/backend/sync.h>) for
+   * SMP acquire visibility.
+   */
   os_result (*tx_poll)(os_uart_backend *hw,
                        const uint8_t *buf,
                        uint32_t len,
@@ -62,6 +66,12 @@ typedef struct os_uart_backend_ops
                       uintptr_t safe_dma_addr,
                       uint32_t len,
                       bool is_last_chunk);
+  /* Thread-context SMP Backend IRQ-Quiesce Contract (see platform.h):
+   * tx_abort(), rx_stop() (also invoked live during os_uart_configure() while
+   * device IRQs remain enabled), and shutdown() MUST mask affected hardware
+   * interrupt source(s) and invoke os_device_irq_synchronize_all(dev) before
+   * returning.
+   */
   uint32_t (*tx_abort)(os_uart_backend *hw);
 
   /* RX three-tier primitives: unused transport slots may be NULL */

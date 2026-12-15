@@ -36,12 +36,12 @@ struct os_crc_dev
   uint32_t        cancel_count;
   uint32_t        timeout_count;
 
-  _Alignas(uint64_t) uint64_t sync_storage[24];
+  _Alignas(uint64_t) uint64_t sync_storage[sizeof(uintptr_t) == 4u ? 24u : 30u];
 };
 
 _Static_assert(sizeof(((struct os_crc_dev *)0)->sync_storage) ==
-                 24u * sizeof(uint64_t),
-               "os_crc_dev.sync_storage must be 192 bytes");
+                 (sizeof(uintptr_t) == 4u ? 24u : 30u) * sizeof(uint64_t),
+               "os_crc_dev.sync_storage size mismatch");
 _Static_assert((offsetof(struct os_crc_dev, sync_storage) %
                 _Alignof(uint64_t)) == 0u,
                "os_crc_dev.sync_storage must be 8-byte aligned");

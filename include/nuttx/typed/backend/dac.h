@@ -43,6 +43,9 @@ typedef struct os_dac_backend_ops
 {
   /* Required: exclusive session hardware power-up / clock-park teardown.
    * open() reports hardware-persisted calibration bitmask in *out_calibrated_mask (may be 0).
+   * SMP Backend IRQ-Quiesce Contract (see platform.h): close(), stream_stop(),
+   * and shutdown() (thread context only) MUST mask affected hardware/DMA IRQ
+   * source(s) and invoke os_device_irq_synchronize_all(dev) before returning.
    */
   os_result (*open)(os_dac_backend *hw, uint8_t *out_calibrated_mask);
   os_result (*close)(os_dac_backend *hw, os_deadline deadline);

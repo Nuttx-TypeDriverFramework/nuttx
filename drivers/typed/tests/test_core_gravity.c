@@ -356,7 +356,8 @@ static int test_session_lifecycle(void)
   /* Closed session rejects ops, abort, close */
   TEST_CHECK(os_typed_session_acquire_op(sp, 0u, OS_DOMAIN_UART, false, NULL).code ==
              OS_NOT_FOUND);
-  TEST_CHECK(os_typed_session_abort(sp, os_handle_pack(7u, 1u), OS_DOMAIN_UART).code ==
+  TEST_CHECK(os_typed_session_abort(sp, os_handle_pack(7u, 1u), OS_DOMAIN_UART,
+                                    NULL, NULL).code ==
              OS_NOT_FOUND);
   TEST_CHECK(os_typed_session_begin_close(sp, os_handle_pack(7u, 1u), OS_DOMAIN_UART).code ==
              OS_NOT_FOUND);
@@ -395,7 +396,7 @@ static int test_session_lifecycle(void)
   os_typed_session_release_op(sp);
 
   /* ISR abort succeeds and bumps abort_seq */
-  res = os_typed_session_abort(sp, h1, OS_DOMAIN_UART);
+  res = os_typed_session_abort(sp, h1, OS_DOMAIN_UART, NULL, NULL);
   TEST_CHECK(res.code == OS_OK);
   res = os_typed_session_begin_close(sp, h1, OS_DOMAIN_UART);
   TEST_CHECK(res.code == OS_INVALID_CONTEXT && res.domain == OS_DOMAIN_UART);
@@ -478,7 +479,8 @@ static int test_session_lifecycle(void)
   /* Stale handle h1 still rejected while h2 is open */
   TEST_CHECK(os_typed_session_acquire_op(sp, h1, OS_DOMAIN_UART, false, NULL).code ==
              OS_NOT_FOUND);
-  TEST_CHECK(os_typed_session_abort(sp, h1, OS_DOMAIN_UART).code ==
+  TEST_CHECK(os_typed_session_abort(sp, h1, OS_DOMAIN_UART,
+                                    NULL, NULL).code ==
              OS_NOT_FOUND);
   TEST_CHECK(os_typed_session_acquire_op(sp, h2, OS_DOMAIN_UART, false, NULL).code ==
              OS_OK);

@@ -43,7 +43,11 @@ typedef struct os_i2c_backend os_i2c_backend;
 
 typedef struct os_i2c_backend_ops
 {
-  /* Three-tier transfer step primitives: unused transport slots may be NULL */
+  /* Three-tier transfer step primitives: unused transport slots may be NULL.
+   * step_poll() and recover_bus() MUST poll abort_flag via
+   * os_typed_abort_requested(abort_flag) (<nuttx/typed/backend/sync.h>) for
+   * SMP acquire visibility.
+   */
   os_result (*step_poll)(os_i2c_backend *hw,
                          const os_i2c_step_desc *step,
                          const uint8_t *tx_buf,
@@ -63,6 +67,10 @@ typedef struct os_i2c_backend_ops
                            const volatile bool *abort_flag);
   /* allow_isr = true: may be called without holding the bus FIFO gate. */
   bool (*is_bus_busy)(os_i2c_backend *hw);
+  /* Thread-context SMP Backend IRQ-Quiesce Contract (see platform.h):
+   * abort() and shutdown() MUST mask affected hardware interrupt source(s)
+   * and invoke os_device_irq_synchronize_all(dev) before returning.
+   */
   void (*abort)(os_i2c_backend *hw);
   os_result (*shutdown)(os_i2c_backend *hw);
 } os_i2c_backend_ops;

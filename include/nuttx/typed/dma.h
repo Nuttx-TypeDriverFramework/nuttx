@@ -69,6 +69,13 @@ typedef struct os_memory_window
   uint16_t cache_line_bytes;
 } os_memory_window;
 
+/* SMP Cache Maintenance Contract:
+ * - Each callback MUST be Inner-Shareable / cluster-wide across all CPUs (or
+ *   issue an IPI cache shootdown on non-broadcast SMP architectures).
+ * - Each callback MUST enforce full barrier completion (e.g. DSB SY) before
+ *   returning so DMA masters and peer CPUs observe the maintenance result.
+ * - The registered os_cache_ops table MUST have static/immortal lifetime.
+ */
 typedef struct os_cache_ops
 {
   void (*clean)(uintptr_t addr, size_t len);
@@ -166,6 +173,10 @@ typedef struct os_memory_topology
   uint32_t                heap_count;
 } os_memory_topology;
 
+/* Single-owner / caller-serialized DMA mapping handle: callers MUST serialize
+ * os_dma_mapping_complete() and os_dma_mapping_release() across CPUs (never
+ * invoke concurrently on the same os_dma_mapping instance).
+ */
 typedef struct os_dma_mapping
 {
   uint8_t   *caller_buf;

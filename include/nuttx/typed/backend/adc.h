@@ -26,7 +26,11 @@ typedef struct os_adc_backend os_adc_backend;
 
 typedef struct os_adc_backend_ops
 {
-  /* Optional: thread-context exclusive open/close/shutdown (unlocked). */
+  /* Optional: thread-context exclusive open/close/shutdown (unlocked).
+   * SMP Backend IRQ-Quiesce Contract (see platform.h): close() and shutdown()
+   * MUST mask affected hardware/DMA IRQ source(s) and invoke
+   * os_device_irq_synchronize_all(dev) before returning.
+   */
   os_result (*open)(os_adc_backend *hw);
   os_result (*close)(os_adc_backend *hw, os_deadline deadline);
 
@@ -43,7 +47,8 @@ typedef struct os_adc_backend_ops
    * outside all family spinlocks. Pinned only by device registration (may run
    * concurrently with or after close() until family_reset() completes or
    * shutdown() runs). MUST NOT latch sticky cancel state, access clock-gated
-   * registers, or touch session-scoped primitives destroyed in close().
+   * registers, touch session-scoped primitives destroyed in close(), or invoke
+   * os_device_irq_synchronize_all(dev).
    */
   void (*signal_abort)(os_adc_backend *hw);
 

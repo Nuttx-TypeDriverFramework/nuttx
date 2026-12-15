@@ -65,6 +65,16 @@ typedef struct os_irq_provider
   os_result (*attach)(const struct os_irq_provider *self,
                       const uint8_t *config,
                       os_irq_listener *listener);
+  /* Thread-only: wait until every CPU executing an attached listener for this
+   * IRQ that entered prior to this call has exited. Mandatory (non-NULL) when
+   * CONFIG_SMP=y; NULL permitted on UP. MUST be safe to call BOTH after
+   * disable() (teardown) AND while the IRQ remains enabled (live sub-source
+   * abort such as UART tx_abort/rx_stop or USB ep_abort): MUST NOT mask/disable
+   * the IRQ or assert disabled state, and MUST NOT livelock under continuous
+   * unrelated interrupts on the same IRQ line.
+   */
+  os_result (*synchronize)(const struct os_irq_provider *self,
+                           const uint8_t *config);
 } os_irq_provider;
 
 typedef struct os_dma_token
@@ -145,6 +155,9 @@ typedef struct os_dma_provider
     .release = _os_pin_rel_##sym \
   }
 
+/* UP-only 5-arg IRQ provider macro (sets .synchronize = NULL; rejected with
+ * OS_UNSUPPORTED on CONFIG_SMP=y). Use OS_IRQ_PROVIDER_SMP for SMP providers.
+ */
 #define OS_IRQ_PROVIDER(sym, cfg_type, enable_fn, disable_fn, attach_fn) \
   static os_result _os_irq_en_##sym(const os_irq_provider *self, const uint8_t *raw) \
   { \
@@ -167,7 +180,40 @@ typedef struct os_dma_provider
     .base = { #sym, OS_RESOURCE_IRQ, sizeof(cfg_type), _Alignof(cfg_type) }, \
     .enable = _os_irq_en_##sym, \
     .disable = _os_irq_dis_##sym, \
-    .attach = _os_irq_att_##sym \
+    .attach = _os_irq_att_##sym, \
+    .synchronize = NULL \
+  }
+
+/* SMP-capable 6-arg IRQ provider macro binding non-NULL synchronize callback. */
+#define OS_IRQ_PROVIDER_SMP(sym, cfg_type, enable_fn, disable_fn, attach_fn, sync_fn) \
+  static os_result _os_irq_en_##sym(const os_irq_provider *self, const uint8_t *raw) \
+  { \
+    (void)self; \
+    return enable_fn((const cfg_type *)(uintptr_t)raw); \
+  } \
+  static os_result _os_irq_dis_##sym(const os_irq_provider *self, const uint8_t *raw) \
+  { \
+    (void)self; \
+    return disable_fn((const cfg_type *)(uintptr_t)raw); \
+  } \
+  static os_result _os_irq_att_##sym(const os_irq_provider *self, \
+                                     const uint8_t *raw, os_irq_listener *listener) \
+  { \
+    (void)self; \
+    return attach_fn((const cfg_type *)(uintptr_t)raw, listener); \
+  } \
+  static os_result _os_irq_sync_##sym(const os_irq_provider *self, const uint8_t *raw) \
+  { \
+    (void)self; \
+    return sync_fn((const cfg_type *)(uintptr_t)raw); \
+  } \
+  const os_irq_provider sym = \
+  { \
+    .base = { #sym, OS_RESOURCE_IRQ, sizeof(cfg_type), _Alignof(cfg_type) }, \
+    .enable = _os_irq_en_##sym, \
+    .disable = _os_irq_dis_##sym, \
+    .attach = _os_irq_att_##sym, \
+    .synchronize = _os_irq_sync_##sym \
   }
 
 #define OS_DMA_PROVIDER(sym, cfg_type, reserve_fn, release_fn) \

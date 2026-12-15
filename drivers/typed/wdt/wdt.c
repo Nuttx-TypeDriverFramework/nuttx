@@ -14,6 +14,7 @@ typedef struct wdt_sync_state
   os_typed_dev_sync      sync;
   os_typed_pi_lock       lifecycle_lock;
   os_typed_listener_slot listener_slot;
+  bool                   starting;
 } wdt_sync_state;
 
 typedef struct wdt_reg_ctx
@@ -258,6 +259,7 @@ static os_result wdt_reg_apply_locked(os_typed_dev_sync *sync,
 
   wdev->hw = ctx->backend;
   wdev->info = ctx->backend->info;
+  dev_priv(wdev)->starting = false;
   __atomic_store_n(&ctx->backend->owner, wdev, __ATOMIC_RELEASE);
   return OS_RESULT_OK;
 }
@@ -359,6 +361,8 @@ void os_wdt_backend_on_pretimeout(os_wdt_backend *backend)
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
   if (!os_typed_dev_is_ready_acq(&priv->sync.slot_state) ||
+      wdev->hw != backend ||
+      !(wdev->running || priv->starting) ||
       os_typed_session_is_resetting_locked(&priv->sync.session))
     {
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
@@ -453,6 +457,7 @@ static void wdt_reset_pass2(os_typed_dev_sync *sync)
   os_typed_pi_lock_release(&priv->lifecycle_lock);
 
   os_typed_reg_reset_pass2_destroy_listener(&priv->sync, &priv->listener_slot);
+  priv->starting = false;
   os_typed_pi_lock_destroy(&priv->lifecycle_lock);
   os_typed_session_destroy(&sync->session);
   /* Preserve sync_storage (including hw_quarantined and spinlock). */
@@ -807,6 +812,7 @@ os_result os_wdt_start(os_wdt wdt, const os_wdt_config *cfg)
     {
       wdev->reconfiguring = true;
     }
+  priv->starting = true;
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
   timing.actual_timeout_us = 0u;
@@ -817,6 +823,7 @@ os_result os_wdt_start(os_wdt wdt, const os_wdt_config *cfg)
 
   now_us = (res.code == OS_OK) ? (os_typed_now_ns() / UINT64_C(1000)) : 0u;
   flags = spin_lock_irqsave(&priv->sync.session.lock);
+  priv->starting = false;
   wdev->reconfiguring = false;
   if (res.code == OS_OK)
     {
@@ -910,6 +917,9 @@ os_result os_wdt_stop(os_wdt wdt)
       wdev->actual_timeout_us = 0u;
       wdev->actual_window_min_us = 0u;
       wdev->actual_pretimeout_us = 0u;
+      os_typed_listener_slot_drain_locked(&priv->listener_slot,
+                                          &priv->sync.session.lock,
+                                          &flags);
     }
 
 out_unlock:

@@ -46,6 +46,11 @@ _Static_assert(sizeof(uintptr_t) != 8u || sizeof(os_display_layer_hw) <= 40u,
 
 typedef struct os_display_backend_ops
 {
+  /* Thread-context SMP Backend IRQ-Quiesce Contract (see platform.h):
+   * session_close() and stop_scanout() MUST mask affected hardware interrupt
+   * source(s) and invoke os_device_irq_synchronize_all(dev) before returning
+   * (prior to unmapping/releasing framebuffers or parking clocks).
+   */
   os_result (*session_open)(os_display_backend *backend);
   void      (*session_close)(os_display_backend *backend);
 

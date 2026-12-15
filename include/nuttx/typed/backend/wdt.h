@@ -31,6 +31,9 @@ typedef struct os_wdt_backend_ops
    * Core invokes session_open() ONLY when !hw_powered (idempotent across
    * non-stoppable detach/re-open), and session_close() ONLY when
    * hw_powered && !running (never gates clock/IRQ of an armed watchdog).
+   * SMP Backend IRQ-Quiesce Contract (see platform.h): session_close() MUST
+   * mask affected hardware IRQ source(s) and invoke
+   * os_device_irq_synchronize_all(dev) before returning.
    */
 
   os_result (*session_open)(struct os_wdt_backend *backend);
@@ -49,7 +52,9 @@ typedef struct os_wdt_backend_ops
   os_result (*feed)(struct os_wdt_backend *backend);
 
   /* Required iff OS_WDT_CAP_STOPPABLE is set; MUST be NULL otherwise.
-   * Thread context only.
+   * Thread context only. Per SMP Backend IRQ-Quiesce Contract (platform.h),
+   * MUST mask affected hardware pretimeout IRQ source(s) and invoke
+   * os_device_irq_synchronize_all(dev) before returning.
    */
 
   os_result (*stop)(struct os_wdt_backend *backend);

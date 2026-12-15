@@ -20,9 +20,13 @@ typedef struct os_typed_thread_task
 
 typedef struct os_typed_thread
 {
-  uint64_t opaque[6]; /* NuttX: exit_sem + task ptr; host: OS thread handle */
+  _Alignas(uint64_t) uint64_t opaque[sizeof(uintptr_t) == 4u ? 6u : 12u]; /* NuttX: exit_sem + task ptr + exited; host: OS thread handle */
   bool     active;
 } os_typed_thread;
+
+_Static_assert(sizeof(((struct os_typed_thread *)0)->opaque) ==
+                 (sizeof(uintptr_t) == 4u ? 6u : 12u) * sizeof(uint64_t),
+               "os_typed_thread.opaque size mismatch");
 
 bool      os_typed_thread_priority_valid(int priority);
 bool      os_typed_thread_spawn(os_typed_thread *th,

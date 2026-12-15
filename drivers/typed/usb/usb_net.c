@@ -20,6 +20,7 @@ typedef struct usb_net_sync_priv
   os_typed_dev_sync      sync;
   os_typed_listener_slot listener_slot;
   uint32_t               tx_pending_ep_gen;
+  uint32_t               rx_parsing;
   bool                   tx_submitting;
   bool                   rx_peeking;
   bool                   rx_draining;
@@ -192,7 +193,7 @@ static inline bool net_need_rx_rearm_locked(struct os_usb_net_port *port)
   const usb_net_sync_priv *priv = net_priv(port);
 
   return port->configured && port->link_up && !port->rx_armed &&
-         !priv->rx_peeking &&
+         !priv->rx_peeking && priv->rx_parsing == 0u &&
          (priv->rx_draining || port->rx_dgram_count == 0u);
 }
 
@@ -730,11 +731,9 @@ static bool usb_net_bridge_rx_consume(os_netdev_bridge *bridge,
       os_typed_session_is_resetting_locked(&priv->sync.session) ||
       port->rx_dgram_head >= port->rx_dgram_count)
     {
-      should_rearm = port->configured && port->link_up &&
-                     !os_typed_session_is_resetting_locked(
+      should_rearm = !os_typed_session_is_resetting_locked(
                        &priv->sync.session) &&
-                     !port->rx_armed &&
-                     (priv->rx_draining || port->rx_dgram_count == 0u);
+                     net_need_rx_rearm_locked(port);
     }
   else
     {
@@ -755,7 +754,9 @@ static bool usb_net_bridge_rx_consume(os_netdev_bridge *bridge,
         {
           port->rx_dgram_head = 0u;
           port->rx_dgram_count = 0u;
-          should_rearm = port->configured && port->link_up;
+          should_rearm = !os_typed_session_is_resetting_locked(
+                           &priv->sync.session) &&
+                         net_need_rx_rearm_locked(port);
         }
     }
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
@@ -1306,6 +1307,7 @@ static os_result net_fn_class_setup(os_usb_function *fn,
 
 static void net_fn_on_ep_in_done(os_usb_function *fn,
                                  uint8_t ep_in,
+                                 uint32_t ep_gen,
                                  uint32_t xferred,
                                  os_result status)
 {
@@ -1331,6 +1333,11 @@ static void net_fn_on_ep_in_done(os_usb_function *fn,
       bool send_conn = false;
 
       flags = spin_lock_irqsave(&priv->sync.session.lock);
+      if (port->ep_int_gen != ep_gen)
+        {
+          spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+          return;
+        }
       if (status.code != OS_OK)
         {
           port->notify_stage = OS_USB_NET_NOTIFY_IDLE;
@@ -1360,6 +1367,11 @@ static void net_fn_on_ep_in_done(os_usb_function *fn,
     }
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
+  if (port->ep_in_gen != ep_gen)
+    {
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      return;
+    }
   if (status.code != OS_OK || !port->configured || !port->link_up)
     {
       notify_txdone = port->tx_busy;
@@ -1418,15 +1430,25 @@ static void net_fn_on_ep_in_done(os_usb_function *fn,
     }
 }
 
+typedef enum net_rx_stage_result
+{
+  NET_RX_STAGE_COMPLETE     = 0, /* NTB ready; caller holds rx_parsing */
+  NET_RX_STAGE_ZLP_OR_ABORT = 1, /* absorb/stale; caller releases rx_parsing */
+  NET_RX_STAGE_MALFORMED    = 2, /* bump malformed; caller releases rx_parsing */
+  NET_RX_STAGE_STAGE2_ARMED = 3  /* rx_parsing released atomically with Stage 2 */
+} net_rx_stage_result;
+
 /* Stage 1 (initial active_mps packet): validate NTH16, arm MPS-aligned Stage 2
  * when more data remains, or output total_len when the NTB is complete.
+ * Caller holds priv->rx_parsing reference; released here ONLY when returning
+ * NET_RX_STAGE_STAGE2_ARMED.
  */
-static bool net_rx_handle_stage1(struct os_usb_net_port *port,
-                                 uint8_t ep_out,
-                                 uint16_t active_mps,
-                                 uint32_t gen,
-                                 uint32_t xferred,
-                                 uint32_t *out_total_len)
+static net_rx_stage_result net_rx_handle_stage1(struct os_usb_net_port *port,
+                                                uint8_t ep_out,
+                                                uint16_t active_mps,
+                                                uint32_t gen,
+                                                uint32_t xferred,
+                                                uint32_t *out_total_len)
 {
   usb_net_sync_priv *priv = net_priv(port);
   uint32_t sig;
@@ -1438,14 +1460,12 @@ static bool net_rx_handle_stage1(struct os_usb_net_port *port,
   if (xferred == 0u)
     {
       /* Stray trailing ZLP (Linux/macOS/Win11): absorb and re-arm Stage 1 */
-      net_arm_rx(port);
-      return false;
+      return NET_RX_STAGE_ZLP_OR_ABORT;
     }
 
   if (xferred < OS_USB_NCM_NTH16_LEN || xferred > port->config.ntb_rx_bytes)
     {
-      net_record_malformed_and_rearm(port);
-      return false;
+      return NET_RX_STAGE_MALFORMED;
     }
 
   sig = os_usb_get_le32(&port->config.ntb_rx_buf[0]);
@@ -1456,8 +1476,7 @@ static bool net_rx_handle_stage1(struct os_usb_net_port *port,
       hdr_len != OS_USB_NCM_NTH16_LEN ||
       (block_len > 0u && block_len < OS_USB_NCM_NTH16_LEN))
     {
-      net_record_malformed_and_rearm(port);
-      return false;
+      return NET_RX_STAGE_MALFORMED;
     }
 
   if ((uint32_t)block_len > port->config.ntb_out_max_bytes)
@@ -1471,8 +1490,7 @@ static bool net_rx_handle_stage1(struct os_usb_net_port *port,
             }
           spin_unlock_irqrestore(&priv->sync.session.lock, flags);
         }
-      net_record_malformed_and_rearm(port);
-      return false;
+      return NET_RX_STAGE_MALFORMED;
     }
 
   if (xferred == (uint32_t)active_mps &&
@@ -1508,6 +1526,10 @@ static bool net_rx_handle_stage1(struct os_usb_net_port *port,
       if (port->conn_gen == gen && port->configured &&
           port->link_up && !port->rx_armed && !priv->rx_peeking)
         {
+          if (priv->rx_parsing > 0u)
+            {
+              priv->rx_parsing--;
+            }
           port->rx_accum_len = xferred;
           port->rx_expected_len = next_expected;
           port->rx_armed = true;
@@ -1516,8 +1538,12 @@ static bool net_rx_handle_stage1(struct os_usb_net_port *port,
         }
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-      if (arm_stage2 &&
-          os_usb_dev_ep_rx(port->parent, ep_out, ep_out_gen,
+      if (!arm_stage2)
+        {
+          return NET_RX_STAGE_ZLP_OR_ABORT;
+        }
+
+      if (os_usb_dev_ep_rx(port->parent, ep_out, ep_out_gen,
                            port->config.ntb_rx_buf + xferred,
                            arm_rem).code != OS_OK)
         {
@@ -1531,48 +1557,48 @@ static bool net_rx_handle_stage1(struct os_usb_net_port *port,
           spin_unlock_irqrestore(&priv->sync.session.lock, flags);
           (void)net_arm_rx(port);
         }
-      return false;
+      return NET_RX_STAGE_STAGE2_ARMED;
     }
 
   *out_total_len = xferred;
-  return true;
+  return NET_RX_STAGE_COMPLETE;
 }
 
-static bool net_rx_handle_stage2(struct os_usb_net_port *port,
-                                 uint32_t accum,
-                                 uint32_t expected,
-                                 uint32_t xferred,
-                                 uint32_t *out_total_len)
+static net_rx_stage_result net_rx_handle_stage2(struct os_usb_net_port *port,
+                                                uint32_t accum,
+                                                uint32_t expected,
+                                                uint32_t xferred,
+                                                uint32_t *out_total_len)
 {
   uint32_t total_len;
 
   if (accum > port->config.ntb_rx_bytes ||
       xferred > port->config.ntb_rx_bytes - accum)
     {
-      net_record_malformed_and_rearm(port);
-      return false;
+      return NET_RX_STAGE_MALFORMED;
     }
 
   total_len = accum + xferred;
   if ((expected > 0u && total_len < expected) ||
       (expected == 0u && total_len > port->config.ntb_out_max_bytes))
     {
-      net_record_malformed_and_rearm(port);
-      return false;
+      return NET_RX_STAGE_MALFORMED;
     }
 
   *out_total_len = total_len;
-  return true;
+  return NET_RX_STAGE_COMPLETE;
 }
 
 static void net_fn_on_ep_out_done(os_usb_function *fn,
                                   uint8_t ep_out,
+                                  uint32_t ep_gen,
                                   uint32_t xferred,
                                   os_result status)
 {
   struct os_usb_net_port *port =
     OS_CONTAINER_OF(fn, struct os_usb_net_port, fn);
   usb_net_sync_priv *priv = net_priv(port);
+  os_usb_net_rx_dgram parsed[OS_USB_NET_MAX_RX_DATAGRAMS];
   uint8_t count = 0u;
   uint32_t dropped = 0u;
   uint32_t accum;
@@ -1582,7 +1608,10 @@ static void net_fn_on_ep_out_done(os_usb_function *fn,
   uint32_t gen;
   bool active;
   bool draining;
-  bool ready;
+  bool parse_ok = false;
+  bool notify_rxready = false;
+  bool should_rearm = false;
+  net_rx_stage_result stage_res;
   irqstate_t flags;
 
   if (!os_typed_dev_is_ready_acq(&priv->sync.slot_state) ||
@@ -1592,6 +1621,11 @@ static void net_fn_on_ep_out_done(os_usb_function *fn,
     }
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
+  if (port->ep_out_gen != ep_gen)
+    {
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+      return;
+    }
   port->rx_armed = false;
   active = port->configured && port->link_up;
   draining = priv->rx_draining;
@@ -1607,6 +1641,10 @@ static void net_fn_on_ep_out_done(os_usb_function *fn,
         {
           priv->rx_draining = false;
         }
+    }
+  if (active && active_mps > 0u && status.code == OS_OK && !draining)
+    {
+      priv->rx_parsing++;
     }
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
@@ -1636,50 +1674,68 @@ static void net_fn_on_ep_out_done(os_usb_function *fn,
       return;
     }
 
-  ready = (accum == 0u)
-            ? net_rx_handle_stage1(port, ep_out, active_mps, gen, xferred,
-                                   &total_len)
-            : net_rx_handle_stage2(port, accum, expected, xferred,
-                                   &total_len);
-  if (!ready)
+  stage_res = (accum == 0u)
+                ? net_rx_handle_stage1(port, ep_out, active_mps, gen, xferred,
+                                       &total_len)
+                : net_rx_handle_stage2(port, accum, expected, xferred,
+                                       &total_len);
+  if (stage_res == NET_RX_STAGE_STAGE2_ARMED)
     {
       return;
     }
 
-  if (!net_parse_ntb16(port->config.ntb_rx_buf, total_len,
-                       port->rx_dgrams, &count, &dropped))
+  if (stage_res == NET_RX_STAGE_COMPLETE)
     {
-      flags = spin_lock_irqsave(&priv->sync.session.lock);
-      if (port->conn_gen == gen)
-        {
-          port->rx_dgram_head = 0u;
-          port->rx_dgram_count = 0u;
-        }
-      port->rx_malformed_ntb = os_typed_sat_add_u32(port->rx_malformed_ntb, 1u);
-      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
-      (void)net_arm_rx(port);
-      return;
+      parse_ok = net_parse_ntb16(port->config.ntb_rx_buf, total_len,
+                                 parsed, &count, &dropped);
     }
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  if (port->conn_gen != gen || !port->configured || !port->link_up)
+  if (stage_res == NET_RX_STAGE_MALFORMED)
     {
-      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
-      return;
+      port->rx_malformed_ntb =
+        os_typed_sat_add_u32(port->rx_malformed_ntb, 1u);
+    }
+  else if (stage_res == NET_RX_STAGE_COMPLETE)
+    {
+      if (!parse_ok)
+        {
+          if (port->conn_gen == gen)
+            {
+              port->rx_dgram_head = 0u;
+              port->rx_dgram_count = 0u;
+            }
+          port->rx_malformed_ntb =
+            os_typed_sat_add_u32(port->rx_malformed_ntb, 1u);
+        }
+      else if (port->conn_gen == gen && port->configured && port->link_up)
+        {
+          port->rx_ntb_count = os_typed_sat_add_u32(port->rx_ntb_count, 1u);
+          port->rx_dropped_frames =
+            os_typed_sat_add_u32(port->rx_dropped_frames, dropped);
+          if (count > 0u)
+            {
+              memcpy(port->rx_dgrams, parsed,
+                     (size_t)count * sizeof(parsed[0]));
+            }
+          port->rx_dgram_head = 0u;
+          port->rx_dgram_count = count;
+          notify_rxready = (count > 0u);
+        }
     }
 
-  port->rx_ntb_count = os_typed_sat_add_u32(port->rx_ntb_count, 1u);
-  port->rx_dropped_frames =
-    os_typed_sat_add_u32(port->rx_dropped_frames, dropped);
-  port->rx_dgram_head = 0u;
-  port->rx_dgram_count = count;
+  if (priv->rx_parsing > 0u)
+    {
+      priv->rx_parsing--;
+    }
+  should_rearm = (priv->rx_parsing == 0u) && net_need_rx_rearm_locked(port);
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  if (count > 0u)
+  if (notify_rxready)
     {
       os_netdev_bridge_rxready(&port->bridge);
     }
-  else
+  else if (should_rearm)
     {
       (void)net_arm_rx(port);
     }
@@ -1787,6 +1843,7 @@ static os_result net_probe_init_port(os_typed_dev_sync *sync,
   os_netdev_bridge_config bcfg;
 
   priv->tx_pending_ep_gen = 0u;
+  priv->rx_parsing = 0u;
   priv->tx_submitting = false;
   priv->rx_peeking = false;
   priv->rx_draining = false;

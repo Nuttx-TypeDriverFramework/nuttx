@@ -612,6 +612,7 @@ static bool timer_isr_lock_running(os_timer_backend *hw,
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
   if (!os_typed_dev_is_ready_acq(&priv->sync.slot_state) ||
+      d->hw != hw ||
       !os_typed_session_tracks_hw_locked(&priv->sync.session) ||
       !d->running)
     {
@@ -1370,6 +1371,9 @@ os_result os_timer_stop(os_timer timer)
 
   if (!d->running)
     {
+      os_typed_listener_slot_drain_locked(&priv->listener_slot,
+                                          &priv->sync.session.lock,
+                                          &flags);
       goto out_unlock;
     }
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
@@ -1384,6 +1388,9 @@ os_result os_timer_stop(os_timer timer)
     }
 
   d->running = false;
+  os_typed_listener_slot_drain_locked(&priv->listener_slot,
+                                      &priv->sync.session.lock,
+                                      &flags);
   priv->sync.session.abort_seq++;
   ready = os_typed_wq_harvest_all_locked(&priv->waiters,
                                          OS_TYPED_WAIT_CANCELLED);

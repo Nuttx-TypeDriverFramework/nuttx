@@ -34,6 +34,7 @@
 #include <nuttx/typed/usb_dev.h>
 #include <nuttx/typed/usb_spec.h>
 
+#include <drivers/typed/core/internal.h>
 #include <drivers/typed/platform/platform_internal.h>
 #include <drivers/typed/tests/console_host_api.h>
 #include <host_fault_inject.h>
@@ -63,7 +64,7 @@
 
 static uint32_t g_register_driver_calls;
 static char g_registered_path[32];
-static spinlock_t g_poll_trace_lock = SP_UNLOCKED;
+static spinlock_t g_poll_trace_lock = OS_TYPED_SPINLOCK_STATIC_INIT;
 
 int nxsig_usleep(uint32_t usec)
 {

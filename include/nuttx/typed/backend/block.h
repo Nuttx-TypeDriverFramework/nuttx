@@ -26,6 +26,14 @@ typedef struct os_block_backend os_block_backend;
 
 typedef struct os_block_backend_ops
 {
+  /* SMP Backend IRQ-Quiesce Contract (see platform.h):
+   * - close() (and protocol reset hooks; thread context only): MUST mask
+   *   affected hardware IRQ source(s) and invoke
+   *   os_device_irq_synchronize_all(dev) before returning.
+   * - abort() (ISR-callable / spinlock-safe): strictly non-blocking; MUST NOT
+   *   invoke os_device_irq_synchronize_all(dev) (cross-CPU IRQ quiesce is
+   *   performed by thread-context close() and protocol reset hooks).
+   */
   os_result (*open)(os_block_backend *hw,
                     os_deadline deadline,
                     uint32_t *out_media_gen);

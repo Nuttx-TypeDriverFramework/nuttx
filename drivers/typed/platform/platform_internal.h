@@ -68,6 +68,10 @@ os_result os_typed_validate_window_policy_fields(uintptr_t cpu_base,
                                                  uint8_t cache_policy,
                                                  uint32_t cache_line_bytes,
                                                  uint8_t domain);
+os_result os_platform_check_memory_window(uintptr_t addr,
+                                          size_t len,
+                                          uint8_t req_access,
+                                          bool full_coverage);
 
 typedef struct os_dma_range_info
 {

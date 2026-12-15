@@ -595,6 +595,12 @@ static void spi_on_last_close(os_typed_shared_bus *shared)
   bus->has_applied_slave = false;
   spin_unlock_irqrestore(&shared->gate_dev.msess.lock, flags);
 
+  if (bus->dev != NULL && spi_needs_irq(bus))
+    {
+      os_device_irq_disable(bus->dev);
+      (void)os_device_irq_synchronize_all(bus->dev);
+    }
+
   if (bus->hw != NULL && bus->hw->ops != NULL &&
       bus->hw->ops->shutdown != NULL)
     {
@@ -617,10 +623,6 @@ static void spi_on_last_close(os_typed_shared_bus *shared)
 
   if (bus->dev != NULL)
     {
-      if (spi_needs_irq(bus))
-        {
-          os_device_irq_disable(bus->dev);
-        }
       os_device_dma_release(bus->dev);
       os_device_clock_disable(bus->dev);
     }

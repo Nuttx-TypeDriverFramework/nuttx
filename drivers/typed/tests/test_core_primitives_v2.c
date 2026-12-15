@@ -1454,7 +1454,6 @@ static int test_t6_fifo_gate(void)
     os_typed_waiter a;
     os_typed_waiter b;
     os_typed_waiter c;
-    os_typed_waiter *aborted;
 
     TEST_CHECK(os_typed_fifo_gate_acquire(&env.gate, &env.lock, 99u, 0u,
                                           OS_DEADLINE_IMMEDIATE, OS_DOMAIN_SPI,
@@ -1483,20 +1482,30 @@ static int test_t6_fifo_gate(void)
     env.gate.q.head = &a;
     env.gate.tail = &c;
     /* Delete middle (2) */
-    aborted = os_typed_fifo_gate_abort_tag_locked(&env.gate, 2u, true,
-                                                  OS_TYPED_WAIT_REJECTED);
-    TEST_CHECK(aborted == &b && b.outcome == (uint8_t)OS_TYPED_WAIT_REJECTED);
-    TEST_CHECK(env.gate.q.head == &a && env.gate.tail == &c && a.next == &c);
-    /* Delete tail (3) */
-    aborted = os_typed_fifo_gate_abort_tag_locked(&env.gate, 3u, true,
-                                                  OS_TYPED_WAIT_CANCELLED);
-    TEST_CHECK(aborted == &c && env.gate.q.head == &a && env.gate.tail == &a &&
-               a.next == NULL);
-    /* Delete head/last (1) */
-    aborted = os_typed_fifo_gate_abort_all_locked(&env.gate,
-                                                  OS_TYPED_WAIT_CANCELLED);
-    TEST_CHECK(aborted == &a && env.gate.q.head == NULL && env.gate.tail == NULL);
-    spin_unlock_irqrestore(&env.lock, flags);
+    {
+      os_typed_waiter *aborted_b;
+      os_typed_waiter *aborted_c;
+      os_typed_waiter *aborted_a;
+
+      aborted_b = os_typed_fifo_gate_abort_tag_locked(&env.gate, 2u, true,
+                                                      OS_TYPED_WAIT_REJECTED);
+      TEST_CHECK(aborted_b == &b && b.outcome == (uint8_t)OS_TYPED_WAIT_REJECTED);
+      TEST_CHECK(env.gate.q.head == &a && env.gate.tail == &c && a.next == &c);
+      /* Delete tail (3) */
+      aborted_c = os_typed_fifo_gate_abort_tag_locked(&env.gate, 3u, true,
+                                                      OS_TYPED_WAIT_CANCELLED);
+      TEST_CHECK(aborted_c == &c && env.gate.q.head == &a &&
+                 env.gate.tail == &a && a.next == NULL);
+      /* Delete head/last (1) */
+      aborted_a = os_typed_fifo_gate_abort_all_locked(&env.gate,
+                                                      OS_TYPED_WAIT_CANCELLED);
+      TEST_CHECK(aborted_a == &a && env.gate.q.head == NULL &&
+                 env.gate.tail == NULL);
+      spin_unlock_irqrestore(&env.lock, flags);
+      os_typed_wq_post(aborted_a);
+      os_typed_wq_post(aborted_b);
+      os_typed_wq_post(aborted_c);
+    }
     os_typed_waiter_destroy(&a);
     os_typed_waiter_destroy(&b);
     os_typed_waiter_destroy(&c);

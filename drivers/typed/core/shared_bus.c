@@ -371,6 +371,7 @@ os_result os_typed_shared_bus_wait_step(os_typed_shared_bus *bus,
       if (!bus->gate_dev.msess.registered ||
           os_typed_msess_is_aborted_locked(sess, start_abort_seq))
         {
+          bus->xfer_active = false;
           out_res = os_typed_res(OS_CANCELLED, domain, 0u, 0u);
           hw_abort = (bus->bus_ops != NULL)
                        ? bus->bus_ops->hw_abort_xfer
@@ -391,6 +392,7 @@ os_result os_typed_shared_bus_wait_step(os_typed_shared_bus *bus,
               return st;
             }
 
+          bus->xfer_active = false;
           out_res = (!bus->gate_dev.msess.registered ||
                      os_typed_msess_is_aborted_locked(sess, start_abort_seq))
                       ? os_typed_res(OS_CANCELLED, domain, 0u, 0u)

@@ -21,6 +21,11 @@ typedef struct os_mtd_backend os_mtd_backend;
 
 typedef struct os_mtd_backend_ops
 {
+  /* Thread-context SMP Backend IRQ-Quiesce Contract (see platform.h):
+   * close() (and thread-context abort() when hardware DMA/IRQs are halted)
+   * MUST mask affected hardware IRQ source(s) and invoke
+   * os_device_irq_synchronize_all(dev) before returning.
+   */
   os_result (*open)(os_mtd_backend *hw);
   void (*close)(os_mtd_backend *hw);
   /* Optional: called unlocked to cancel an in-flight indirect read/write/erase.

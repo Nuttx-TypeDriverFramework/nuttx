@@ -114,11 +114,12 @@ typedef enum os_typed_wait_outcome
  */
 typedef struct os_typed_waiter
 {
-  struct os_typed_waiter *next;    /* 在队时为队列指针；摘链后复用为 ready 链指针 */
-  sem_t                   sem;     /* 栈上 SEM_PRIO_NONE；init/destroy 严格在 spinlock 外 */
-  uintptr_t               tag;     /* 可选过滤键 (node/session 指针或操作类型)；0 = 无标签 */
-  uint8_t                 outcome; /* os_typed_wait_outcome；!= NONE <=> 已被生产者摘链 */
-  bool                    linked;  /* true <=> 当前挂在某个 wait_queue 或 fifo_gate 上 */
+  struct os_typed_waiter *next;      /* 在队时为队列指针；摘链后复用为 ready 链指针 */
+  sem_t                   sem;       /* 栈上 SEM_PRIO_NONE；init/destroy 严格在 spinlock 外 */
+  uintptr_t               tag;       /* 可选过滤键 (node/session 指针或操作类型)；0 = 无标签 */
+  uint8_t                 outcome;   /* os_typed_wait_outcome；!= NONE <=> 已被生产者摘链 */
+  bool                    linked;    /* true <=> 当前挂在某个 wait_queue 或 fifo_gate 上 */
+  uint8_t                 post_done; /* SMP 释放栅栏：1 <=> 生产者已完成 nxsem_post(&sem) */
 } os_typed_waiter;
 
 typedef struct os_typed_wait_queue
@@ -211,9 +212,12 @@ void os_typed_wq_post(os_typed_waiter *ready)
   while (ready != NULL)
     {
       os_typed_waiter *next = ready->next;
-      ready->next = NULL; /* 必须在 nxsem_post 之前完成对 *ready 的全部读写 */
+      ready->next = NULL; /* 必须在 nxsem_post 之前完成对 *ready 的全部非栅栏读写 */
+      sched_lock();       /* ISR 中为 no-op；防同核高优抢占拖延 post_done 发布 */
       (void)nxsem_post(&ready->sem);
-      ready = next;       /* 严禁在此之后解引用已 post 的节点！ */
+      __atomic_store_n(&ready->post_done, 1u, __ATOMIC_RELEASE);
+      sched_unlock();
+      ready = next;       /* 严禁在此之后解引用已发布 post_done 的节点！ */
     }
 }
 
@@ -421,15 +425,13 @@ stateDiagram-v2
 6. **并发 `wake_all`**：同一 `*lock` 下 `harvest_*` 将 `w` 摘链并置 `linked = false; outcome != NONE;`，严格保证 **at-most-one poster**。
 7. **`force` 不可取消排干**：不摘链，循环 `drain_guaranteed_post` 并重锁验 `while (!os_typed_waiter_is_harvested(&w))`。
 8. **等待者复用（`waitset.c` 慢路径）**：每次 `wait_finish_locked` 返回后 `w.sem` 计数归 `0` 且 `w.linked == false`；再次入队时 `push_*` 自动复位 `outcome = NONE; linked = true;`。
-9. **底层 `nxsem_post` / `nxsem_trywait` 返回窗口实码核验与 `CONFIG_SMP` 编译期硬守卫**：
-   - **Win32 Host（`host_runtime.c:303-314`）**：`nxsem_post` 在 `ReleaseSemaphore(h, 1, NULL)` 前完成 `h = (HANDLE)sem->opaque[0]` 快照，之后绝不再访问 `sem` 栈内存；内核对象引用保证并发 `CloseHandle(h)` 安全。
-   - **NuttX UP（Cortex-M7 H723/H743，`sched/semaphore/sem_post.c:89-264`）**：`nxsem_post_slow` 全程持 `enter_critical_section()`（关中断），`SEM_PRIO_NONE` 跳过 `L242-259` 优先级恢复，切回后仅 `leave_critical_section(flags)` 不再触碰 `sem`。
-   - **`CONFIG_SMP=y` 实码核验（硬守卫）**：经核查上游 `nuttx/libs/libc/semaphore/sem_trywait.c:110-165`（及同目录 `sem_wait.c` / `sem_post.c`），**当前上游已对 `SEM_PRIO_NONE` 默认启用无锁原子快径**（`fastpath = true`）。在真多核 SMP 下，CPU 2 无锁 `nxsem_trywait` 将计数 `1 → 0` 并销毁栈帧可能与 CPU 1 `sem_post_slow:177` 读取 `sem->flags` 竞争（stack-UAF）。因此**必须在 `core/core.c` 顶部加编译期硬拦截**：
-     ```c
-     #if defined(__NuttX__) && defined(CONFIG_SMP)
-     #  error "Typed driver stack-local os_typed_waiter requires UP (upstream SEM_PRIO_NONE fastpath races sem_post_slow on SMP)"
-     #endif
-     ```
+9. **底层 `nxsem_post` / `nxsem_trywait` 返回窗口实码核验与 `CONFIG_SMP=y` 释放栅栏协议（v2.3 升级）**：
+   - **问题根因**：上游 `nuttx/libs/libc/semaphore/sem_wait.c` 与 `sem_trywait.c` 对 `SEM_PRIO_NONE` 启用无锁原子 CAS 快径。在真多核 `CONFIG_SMP=y` 下，等待核可能观测到 `semcount` `0 → 1` 并立即退栈销毁 `w.sem`，而发布核仍处于 `nxsem_post_slow()` 返回路径中读取 `sem->flags` / `nxsem_release_holder()`（stack-UAF）。
+   - **单一所有权释放栅栏（0 字节结构增长）**：利用 `os_typed_waiter` 尾部对齐填充嵌入 `uint8_t post_done`（`os_typed_waiter_init()` 置 `0u`，`os_typed_wq_push_head_locked()` 与 `fifo_gate` 入队时复位 `0u`）。
+     - **发布侧 (`os_typed_wq_post`)**：在 `sched_lock()` / `sched_unlock()` 内先执行 `nxsem_post(&cur->sem)`，随后以 `__ATOMIC_RELEASE` 写入 `cur->post_done = 1u`，之后永不再解引用 `cur`。
+     - **销毁侧 (`os_typed_waiter_destroy`)**：遵循 **Harvest-Post 不变式**（任何已被摘链的 waiter 必须交由 `os_typed_wq_post()` 发布后再销毁），在解锁且开中断状态下若 `os_typed_waiter_is_harvested(w)` 为真，自旋调用 `os_typed_cpu_relax()`（定义于 `<nuttx/typed/backend/sync.h>`）直至 `__atomic_load_n(&w->post_done, __ATOMIC_ACQUIRE) != 0u`，再执行 `nxsem_destroy(&w->sem)`。所有单次栈上等待者（`core.c`、`fifo_gate.c`、`display_core.c`、`rtc.c`、`timer.c`、`usb_dev.c`）自动受保护，零样板代码。
+     - **循环复用等待者 (`core/waitset.c` `os_waitset_wait`)**：唤醒重锁后若 `!w.base.linked && os_typed_waiter_is_harvested(&w.base)`，先释放 `priv->lock`，必要时执行 `os_typed_sem_drain_guaranteed_post(&w.base.sem)`，再在无锁状态下等待 `w.base.post_done != 0u`（`__ATOMIC_ACQUIRE`）后重锁进入后续判定；`w.base.outcome` 与 `w.base.post_done` 仅在再次入队时复位。
+     - **线程退出栅栏 (`os_typed_thread_join`)**：`typed_nx_thread_state` 增设 `uint8_t exited`；`typed_kthread_trampoline` 在 `sched_lock()` 内先 `nxsem_post(&st->exit_sem)` 再 `__atomic_store_n(&st->exited, 1u, __ATOMIC_RELEASE)`；`os_typed_thread_join()` 在 `os_typed_sem_drain_guaranteed_post(&st->exit_sem)` 返回后自旋等待 `__atomic_load_n(&st->exited, __ATOMIC_ACQUIRE) != 0u`，再销毁 `st->exit_sem` 并清零 `th`。原 `#error` 编译阻断已正式移除。
 
 **彻底删除的旧机制**：`session.quiesce_sem`、`session.quiesce_posting`、`session.quiesce_waiters`、`listener_slot.quiesce_sem`、`listener_slot.notify_inflight`（及 `<stdatomic.h>` CAS 循环 `core.c:1171-1182`）、`listener_slot.quiesce_waiters`、`os_typed_listener_waiter`、`os_typed_watcher_waiter`、`watcher_harvest_waiters_locked`、`watcher_post_waiters`、`watcher_wait_drain_locked`，以及 `core.c` 内全部正常路径 `100 us` 轮询。
 
@@ -628,14 +630,31 @@ typedef struct os_typed_registry
   bool                resetting;     /* Pass 1 开始置 true，Pass 2 全部完成后清 false */
 } os_typed_registry;
 
-#ifdef __NuttX__
-#  define OS_TYPED_REGISTRY_INIT { SP_UNLOCKED, NULL, { NULL }, 0u, false }
-#else
-#  define OS_TYPED_REGISTRY_INIT { { 0u }, NULL, { NULL }, 0u, false }
-#endif
+#define OS_TYPED_REGISTRY_INIT { OS_TYPED_SPINLOCK_STATIC_INIT, NULL, { NULL }, 0u, false }
 ```
 
-**全局唯一锁序（零环路）**：`family_ctrl/op_lock (pi_lock) < reg->lock (spinlock) < sync->session.lock (spinlock)`。
+**全局严格 5 级单调 SMP 锁序（零环路，全核强制）**：
+1. **Level 1 — 可休眠控制/操作锁**：`os_typed_pi_lock`、`g_console.tx_lock`、`g_console.rx_lock`、`msess.lifecycle_lock`、`fifo_gate`；
+2. **Level 2 — NuttX 全局 SMP 临界区**：`enter_critical_section()`（`g_cpu_irqlock`，覆盖 `wd_start`/`wd_cancel`/`wd_expiration`、`nxsem_post_slow`、`work_queue`、`poll_notify`）；
+3. **Level 3 — 全局注册表 / 平台 / DMA 自旋锁**：`g_boot_lock`、外设族 `reg->lock`、`g_os_dma_lock`；
+4. **Level 4 — 单设备 / 单会话自旋锁**：`sync->session.lock`、`msess->lock`、`ws->lock`、`usb_dev priv->lock`、`netdev_bridge b->lock`、`g_console.lowputc_lock`；
+5. **Level 5 — 后端私有硬件自旋锁**（如存在）。
+
+> **硬约束**：持有任何 Level-3 / Level-4 / Level-5 `spinlock_t` 期间**严禁**调用 `enter_critical_section()`、`nxsem_post()`、`wd_start()`、`wd_cancel()`、`work_queue()`、`poll_notify()` 或任何阻塞/分配原语；所有等待者摘链在自旋锁内完成，所有 `os_typed_wq_post()` 严格在释放全部自旋锁后执行。
+
+**单锁原子会话中止 (`os_typed_session_abort`)**：
+```c
+typedef os_typed_waiter *(*os_typed_session_abort_hook_fn)(
+  os_typed_session *sess,
+  os_typed_cb_ctx *ctx);
+
+os_result os_typed_session_abort(os_typed_session *sess,
+                                 uint32_t handle_u32,
+                                 uint8_t domain,
+                                 os_typed_session_abort_hook_fn hook_locked,
+                                 os_typed_cb_ctx *hook_ctx);
+```
+在单次 `sess->lock` 持有期内原子执行句柄核验、`abort_seq++` 与可选 `hook_locked(sess, hook_ctx)`（供 `uart`、`usb_serial`、`usb_bulk`、`usb_msc` 同锁置位 `poll_abort` 并摘取族内等待队列），解锁后统一执行 `os_typed_wq_post(ready)`，彻底消除拆锁中止窗口导致的新传输伪 `OS_CANCELLED`。
 
 ### 6.2 `os_typed_reg_*` 与路径/别名解析 API
 
@@ -1331,9 +1350,9 @@ static inline os_result os_waitset_uart_unbind(os_waitset_uart *w)
 
 ### 14.2 自动化门禁命令
 
-1. **Host Clang ASan 全量回归（47/47，3× 拷机）**：`-DTYPED_HOST_ENABLE_ASAN=ON` `-Wall -Wextra -Werror` 0 告警 + `ctest --output-on-failure --repeat until-fail:3`。
+1. **Host Clang ASan 全量回归（50/50，3× 拷机）**：`-DTYPED_HOST_ENABLE_ASAN=ON` `-Wall -Wextra -Werror` 0 告警 + `ctest --output-on-failure --repeat until-fail:3`。
 2. **文档与 API 索引零漂移**：`python nuttx/tools/generate_typed_api_index.py`（仅新增 `os_surface_desc_valid`，`waitset_adapters.h` 节 **0 行 diff**）→ `--check`；`check_typed_doc_symbols.py`；`nuttx/tools/CSConfig/Tests/check_architecture_boundaries.py`。
-3. **双板 ARM 交叉编译（0 warnings）**：H743 + H723 + `CONFIG_OS_DMA=n` 链接核验 + 验证 `CONFIG_SMP=y` 触发 `#error`。
+3. **双板 ARM 交叉编译 + SMP 编译矩阵（0 warnings）**：H743 + H723 + `CONFIG_OS_DMA=n` 链接核验 + 32 位 `CONFIG_SMP=y`（`CONFIG_TICKET_SPINLOCK=y` + PI + `CUSTOM_SEMAPHORE_MAXVALUE` + `PRIORITY_PROTECT`）与 64 位 `CONFIG_SMP=y`（`spinlock_t = 8 B`, `sem_t = 72 B`）全 TU 布局 `_Static_assert` 编译核验 + 多核对抗测试 `typed_smp_concurrency`。
 4. **卫生检查**：`0` 处 `#include "../"`、`0` 处公开头裸 `void *`、`0` 处 ISA/SoC `#ifdef`、`0` 处 `\r\n`。
 
 ---
@@ -1350,3 +1369,37 @@ static inline os_result os_waitset_uart_unbind(os_waitset_uart *w)
 | **6. 架构优雅优先于极致省内存** | 保留清晰强类型枚举，自然收获 `drain_ref` 8 B（为 `usb_dev` v3 省 64 B）、`session` 28 B、26 份 `*_storage.h` 零扩容（全部字节算术经实码复核无误差）；`close()` `total_open==0` 自动回收 `slots` 峰值堆。 | **9.8 / 10** |
 | **7. 形式化验证 & 双重独立门禁** | 全部 `2 P0 / 10 P1 / 18 P2 / 12 P3` 逐条闭环：给出 `wait_*_locked` `continue;` 完整伪码、`multi_session` 防双重 Heap-UAF 证明、`listener_slot` `lock_update` 自钉证明、`fifo_gate` 专属 `tail` 摘链与 `post_grant` 对称语义、14 族精确行号迁移表与 11 组 ASan 回归测试。 | **9.8 / 10** |
 | **综合自审分** | *（7 项算术均值）* | **9.81 / 10** |
+
+---
+
+## 16. `CONFIG_SMP=y` 跨核中断排干与同步扩展（v2.3 SMP 定稿）
+
+### 16.1 声明式中断 Provider 契约与 `os_irq_smp_slot`（`<nuttx/typed/provider.h>`、`<nuttx/typed/backend/irq_smp.h>`）
+
+上游 NuttX `irq_dispatch()` 无锁调用中断处理函数且 `irq_detach()` 不等待对端核心 ISR 退出。强类型驱动框架以零架构 `#ifdef`、ISR 100% 无锁的 **双桶交替纪元（2-Bucket Alternating-Epoch Dekker `__ATOMIC_SEQ_CST`）** 协议补齐跨核中断排干：
+
+- **Provider 契约扩展 (`<nuttx/typed/provider.h>`)**：
+  - `os_irq_provider` 新增线程态可选回调 `os_result (*synchronize)(const struct os_irq_provider *self, const uint8_t *config)`；在 `CONFIG_SMP=y` 下为必填（`NULL` 时平台层 5 个 IRQ API 在触碰硬件前即 fail-closed 返回 `OS_UNSUPPORTED`）。
+  - 保留 5 参 UP 宏 `OS_IRQ_PROVIDER(sym, cfg, en, dis, att)`（`.synchronize = NULL`），新增 6 参 SMP 宏 `OS_IRQ_PROVIDER_SMP(sym, cfg, en, dis, att, sync)`。
+  - 平台层导出 `os_device_irq_synchronize(dev, index)` 与 `os_device_irq_synchronize_all(dev)`，并在 `os_device_irq_detach()` / `device_irq_detach_all()` 及 `os_device_irq_enable()` 失败回滚路径强制执行 `disable -> synchronize -> detach`。
+- **双桶交替纪元无锁槽位 (`<nuttx/typed/backend/irq_smp.h>`)**：
+  ```c
+  typedef struct os_irq_smp_slot
+  {
+    os_irq_listener *listener;
+    uint32_t         inflight[2];
+    uint32_t         epoch;
+    uint8_t          enabled;
+    uint8_t          sync_busy;
+  } os_irq_smp_slot;
+  ```
+  - `os_irq_smp_attach(slot, listener)`：拒绝空指针/空回调（`OS_INVALID_ARGUMENT`），以 `ACQ_REL` CAS 从 `NULL` 抢占写入，并发冲突 fail-closed 返回 `OS_BUSY`。
+  - `os_irq_smp_enable(slot)` / `os_irq_smp_disable(slot)`：`__ATOMIC_SEQ_CST` 读写 `enabled`（`.bss` 零初始化为 `0u` 即默认关闭），与 ISR 形成严格 Dekker 栅栏。
+  - `os_irq_smp_dispatch(slot)`（ISR 100% 无锁，绝不触碰 `sync_busy`）：循环读 `e = epoch (SEQ_CST)` → `inflight[e & 1]++ (SEQ_CST)` → 复核 `epoch == e`（否则减回重试）→ 若 `enabled != 0u (SEQ_CST)` 且 `listener != NULL` 则调用 `listener->on_irq(listener)` → `inflight[e & 1]-- (RELEASE)`。
+  - `os_irq_smp_synchronize(slot)`（仅线程态，支持停机后与使能中热中止两种调用，绝不屏蔽 IRQ 也不活锁）：在 `sched_lock()` 下自旋获取 `sync_busy`（重试间隔释放 `sched_lock()` + `os_typed_cpu_relax()` 消除本地优先级反转），翻转 `epoch = old_e + 1 (SEQ_CST)` 将后续新到达 ISR 路由至交替桶，自旋等待旧桶 `inflight[old_e & 1] == 0u (SEQ_CST)`，随后释放 `sync_busy (RELEASE)` 与 `sched_unlock()`。
+  - `os_irq_smp_detach(slot)`（硬件屏蔽后线程态调用）：置 `enabled = 0u (SEQ_CST)` → `os_irq_smp_synchronize(slot)` → 排干完成后方将 `listener` 置 `NULL (RELEASE)`，杜绝并发 `attach` 提前复用槽位。
+
+### 16.2 跨配置静态同步初始化器与 32/64 位 SMP 存储尺寸
+
+- `core/internal.h` 统一提供 `OS_TYPED_SPINLOCK_STATIC_INIT`（`CONFIG_TICKET_SPINLOCK` 下为 `{ 0u, 0u }`，Host 默认 `{ 0u }`，其余为 `SP_UNLOCKED`）、`OS_TYPED_SEM_STATIC_INIT(c, f)` 与 `OS_TYPED_MUTEX_STATIC_INIT`（C11 指定成员初始化器，严格通过 `-std=c11 -Wall -Wextra -Werror -Wpedantic`）。
+- 13 份受 `sizeof(sem_t) == 72 B`（64 位 SMP + PI + `CUSTOM_SEMAPHORE_MAXVALUE` + `PRIORITY_PROTECT`）影响的存储头及 `os_typed_thread.opaque` 采用 `(sizeof(uintptr_t) == 4u ? <32b> : <64b>)` 表达式，保持 32 位 MCU 零 RAM/Flash 增长同时确保 64 位 SMP 全量 `_Static_assert` 充裕通过。

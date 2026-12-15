@@ -803,7 +803,8 @@ uint32_t os_block_foreach_automount_port(os_block_port_visit_fn visitor,
     {
       const os_device_desc *d = os_platform_device_at(i);
       if (d != NULL && d->family == OS_FAMILY_BLOCK &&
-          d->state == OS_DEVICE_STATE_READY && d->runtime != NULL)
+          os_device_state_load_acq(d) == OS_DEVICE_STATE_READY &&
+          d->runtime != NULL)
         {
           os_block_port *port = &((os_block_dev *)(uintptr_t)d->runtime)->port;
           if (os_block_query_automount_eligible(port, NULL, 0u, NULL).code ==
@@ -934,7 +935,8 @@ const char *os_block_posix_bridge_path(const os_device_desc *dev)
   irqstate_t flags;
 
   if (dev == NULL || dev->family != OS_FAMILY_BLOCK ||
-      dev->state != OS_DEVICE_STATE_READY || dev->runtime == NULL ||
+      os_device_state_load_acq(dev) != OS_DEVICE_STATE_READY ||
+      dev->runtime == NULL ||
       (((uintptr_t)dev->runtime) % _Alignof(os_block_dev)) != 0u)
     {
       return NULL;

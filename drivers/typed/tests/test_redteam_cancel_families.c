@@ -10804,12 +10804,14 @@ static int test_r4_set_listener_null_drain_vs_close_reset(void)
         os_wdt h = OS_WDT_INVALID;
         r4_wdt_lctx lctx;
 
+        os_wdt_backend_ops r4_wdt_ops = g_r3_wdt_ops;
+        r4_wdt_ops.stop = NULL;
         os_wdt_family_reset();
         memset(&dev_store, 0, sizeof(dev_store));
         memset(&fcfg, 0, sizeof(fcfg));
         memset(&mock, 0, sizeof(mock));
-        mock.base.ops = &g_r3_wdt_ops;
-        mock.base.info.caps = OS_WDT_CAP_PRETIMEOUT_IRQ | OS_WDT_CAP_STOPPABLE;
+        mock.base.ops = &r4_wdt_ops;
+        mock.base.info.caps = OS_WDT_CAP_PRETIMEOUT_IRQ;
         mock.base.info.min_timeout_us = 1000u;
         mock.base.info.max_timeout_us = 10000000u;
         mock.base.info.clock_hz = 32000u;
@@ -10822,6 +10824,13 @@ static int test_r4_set_listener_null_drain_vs_close_reset(void)
         lctx.l.on_pretimeout = r4_wdt_on_pretimeout;
         r4_cb_barrier_init(&lctx.bar);
         TEST_CHECK(os_wdt_set_pretimeout_listener(h, &lctx.l).code == OS_OK);
+        {
+          os_wdt_config wstart;
+          memset(&wstart, 0, sizeof(wstart));
+          wstart.timeout_us = 100000u;
+          wstart.pretimeout_us = 10000u;
+          TEST_CHECK(os_wdt_start(h, &wstart).code == OS_OK);
+        }
         TEST_CHECK(r4_run_listener_drain_case(R4_FAM_WDT, h.v, &mock.base,
                                               &lctx.bar, do_reset) == 0);
         os_wdt_family_reset();
@@ -12357,12 +12366,14 @@ static int test_r5_set_listener_null_reopen_no_spurious_busy(void)
         os_wdt h = OS_WDT_INVALID;
         r4_wdt_lctx lctx;
 
+        os_wdt_backend_ops r5_wdt_ops = g_r3_wdt_ops;
+        r5_wdt_ops.stop = NULL;
         os_wdt_family_reset();
         memset(&dev_store, 0, sizeof(dev_store));
         memset(&fcfg, 0, sizeof(fcfg));
         memset(&mock, 0, sizeof(mock));
-        mock.base.ops = &g_r3_wdt_ops;
-        mock.base.info.caps = OS_WDT_CAP_PRETIMEOUT_IRQ | OS_WDT_CAP_STOPPABLE;
+        mock.base.ops = &r5_wdt_ops;
+        mock.base.info.caps = OS_WDT_CAP_PRETIMEOUT_IRQ;
         mock.base.info.min_timeout_us = 1000u;
         mock.base.info.max_timeout_us = 10000000u;
         mock.base.info.clock_hz = 32000u;
@@ -12375,6 +12386,13 @@ static int test_r5_set_listener_null_reopen_no_spurious_busy(void)
         lctx.l.on_pretimeout = r4_wdt_on_pretimeout;
         r4_cb_barrier_init(&lctx.bar);
         TEST_CHECK(os_wdt_set_pretimeout_listener(h, &lctx.l).code == OS_OK);
+        {
+          os_wdt_config wstart;
+          memset(&wstart, 0, sizeof(wstart));
+          wstart.timeout_us = 100000u;
+          wstart.pretimeout_us = 10000u;
+          TEST_CHECK(os_wdt_start(h, &wstart).code == OS_OK);
+        }
         TEST_CHECK(r5_run_reopen_after_null_drain(R4_FAM_WDT, &desc, h.v,
                                                   &mock.base, &lctx.bar) == 0);
         os_wdt_family_reset();

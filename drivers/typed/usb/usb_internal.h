@@ -1,6 +1,7 @@
 #ifndef __DRIVERS_TYPED_USB_USB_INTERNAL_H
 #define __DRIVERS_TYPED_USB_USB_INTERNAL_H
 
+#include <drivers/typed/core/thread_internal.h>
 #include <drivers/typed/platform/platform_internal.h>
 #include <drivers/typed/usb/usb_ep_halt_internal.h>
 #include <nuttx/typed/backend/usb_dev.h>
@@ -27,9 +28,9 @@ _Static_assert(sizeof(os_usb_speed) == 1u ||
 typedef struct usb_dev_event_waiter
 {
   os_usb_dev_listener          listener;
+  os_typed_waiter              base;
   struct usb_dev_event_waiter *next_waiter;
   os_usb_dev_port             *port;
-  sem_t                        sem;
   uint32_t                     captured_events;
   uint32_t                     captured_seq;
   bool                         signaled;
@@ -44,9 +45,14 @@ typedef struct usb_dev_sync_priv
   os_typed_drain_ref    bus_ref;         /* ISR upcalls + non-EP0 DMA prepare/release */
   os_typed_drain_ref    port_ref;        /* Lifecycle/waiter callers + ISR get_info() */
   os_typed_watcher_list watchers;
+  os_typed_wait_queue   ep_stop_waiters;
   usb_dev_event_waiter *waiters_head;
+  uintptr_t             upcall_tid;
   uint32_t              last_event_mask;
+  uint16_t              upcall_depth;
   bool                  port_lock_ready;
+  bool                  ep_teardown_active;
+  uint8_t               max_endpoints_atomic;
 } usb_dev_sync_priv;
 
 static inline os_result usb_dev_res(uint16_t code)
@@ -62,6 +68,12 @@ static inline os_result usb_dev_norm_res(os_result res)
 static inline usb_dev_sync_priv *usb_dev_priv(os_usb_dev_port *port)
 {
   return (usb_dev_sync_priv *)(uintptr_t)port->sync_storage;
+}
+
+static inline const usb_dev_sync_priv *usb_dev_priv_const(
+  const os_usb_dev_port *port)
+{
+  return (const usb_dev_sync_priv *)(uintptr_t)port->sync_storage;
 }
 
 static inline os_usb_dev_port *usb_dev_port_from_priv(usb_dev_sync_priv *priv)
@@ -95,6 +107,13 @@ static inline void usb_dev_phase_store_rel(os_usb_dev_port *p,
                                            os_usb_dev_phase v)
 {
   __atomic_store_n(&p->phase, v, __ATOMIC_RELEASE);
+}
+
+static inline void usb_dev_begin_stopping_locked(os_usb_dev_port *port,
+                                                 usb_dev_sync_priv *priv)
+{
+  priv->ep_teardown_active = true;
+  usb_dev_phase_store_rel(port, OS_USB_DEV_PHASE_STOPPING);
 }
 
 static inline os_usb_device_state usb_dev_state_load_acq(
@@ -132,15 +151,7 @@ static inline bool usb_dev_is_connected(const os_usb_dev_port *port)
 }
 
 bool usb_dev_bus_enter(os_usb_dev_port *port);
-
-static inline void usb_dev_bus_leave(os_usb_dev_port *port)
-{
-  if (port != NULL)
-    {
-      usb_dev_sync_priv *priv = usb_dev_priv(port);
-      os_typed_drain_leave(&priv->bus_ref, &priv->lock);
-    }
-}
+void usb_dev_bus_leave(os_usb_dev_port *port);
 
 static inline os_usb_ep_slot *usb_dev_ep_slot_ptr(os_usb_dev_port *port,
                                                   bool is_in,

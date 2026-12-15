@@ -8,10 +8,21 @@
 #  define SEM_PRIO_NONE 0
 #endif
 
+#ifdef HOST_SEM_TEST_BYTES
+#  define HOST_SEM_OPAQUE_WORDS ((HOST_SEM_TEST_BYTES) / sizeof(uintptr_t))
+#else
+#  define HOST_SEM_OPAQUE_WORDS 2u
+#endif
+
 typedef struct host_sem_s
 {
-  uintptr_t opaque[2];
+  uintptr_t opaque[HOST_SEM_OPAQUE_WORDS];
 } sem_t;
+
+#ifdef HOST_SEM_TEST_BYTES
+_Static_assert(sizeof(sem_t) == (HOST_SEM_TEST_BYTES),
+               "sem_t size must match HOST_SEM_TEST_BYTES");
+#endif
 
 int nxsem_init(sem_t *sem, int pshared, int32_t value);
 int nxsem_destroy(sem_t *sem);

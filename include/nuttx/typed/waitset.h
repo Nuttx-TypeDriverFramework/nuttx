@@ -121,7 +121,11 @@ typedef struct os_waitset_state
 _Static_assert(sizeof(os_waitset_state) == 24u,
                "os_waitset_state must be exact 24 bytes");
 
-/* Lifecycle (thread-only; destroy fails closed with OS_BUSY if bound_count > 0 or active_waiters > 0) */
+/* Lifecycle (thread-only; destroy fails closed with OS_BUSY if bound_count > 0 or active_waiters > 0).
+ * SMP Producer-Quiesce Contract: all direct os_waitset_signal() producers on
+ * peer CPUs MUST be quiesced before os_waitset_detach() + os_waitset_destroy()
+ * + freeing ws or its entries.
+ */
 os_result os_waitset_init(os_waitset *ws);
 os_result os_waitset_destroy(os_waitset *ws);
 
@@ -133,7 +137,9 @@ os_result os_waitset_attach(os_waitset *ws,
                             uint32_t flags);
 os_result os_waitset_detach(os_waitset_entry *entry);
 
-/* Signaling & ONESHOT re-arm (100% ISR-safe and thread-safe, O(1), non-blocking) */
+/* Signaling & ONESHOT re-arm (100% ISR-safe and thread-safe, O(1), non-blocking;
+ * callers MUST quiesce peer-CPU signal producers before detach + destroy + free)
+ */
 os_result os_waitset_signal(os_waitset_entry *entry, uint32_t events);
 os_result os_waitset_rearm(os_waitset_entry *entry);
 

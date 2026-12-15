@@ -39,8 +39,11 @@ _Static_assert(_Alignof(os_timer_family_config_t) == 8u,
 typedef struct os_timer_backend_ops
 {
   /* Required lifecycle: open enables clock + hardware init + IRQ attach/enable;
-   * close stops hardware + disables/detaches IRQ + hardware deinit + disables clock.
-   * Called in THREAD context under ctrl_lock, NO spinlock held.
+   * close stops hardware + disables/synchronizes/detaches IRQ + hardware deinit
+   * + disables clock. Called in THREAD context under ctrl_lock, NO spinlock held.
+   * SMP Backend IRQ-Quiesce Contract (see platform.h): both stop() and close()
+   * MUST mask affected hardware IRQ source(s) and invoke
+   * os_device_irq_synchronize_all(dev) before returning.
    */
   os_result (*open)(os_timer_backend *hw);
   os_result (*close)(os_timer_backend *hw);

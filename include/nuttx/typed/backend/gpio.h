@@ -38,6 +38,10 @@ typedef struct os_gpio_backend os_gpio_backend;
  * read_phys and write_phys for read-modify-write atomicity. read_phys may
  * also execute from timer-ISR context during software debounce evaluation.
  * set_irq_edge and shutdown are invoked strictly in thread context.
+ * SMP Backend IRQ-Quiesce Contract (see platform.h): set_irq_edge() when
+ * disabling edges (OS_GPIO_PHYS_EDGE_NONE) and shutdown() MUST mask affected
+ * hardware IRQ source(s) and invoke os_device_irq_synchronize_all(dev) before
+ * returning.
  */
 typedef struct os_gpio_backend_ops
 {
@@ -62,6 +66,9 @@ os_result os_gpio_register_device(const os_device_desc *dev,
  * narrow pulses (debounce_ms == 0) are not dropped; pass
  * OS_GPIO_PHYS_EDGE_NONE on shared dual-edge pending hardware to infer from
  * current_phys_high.
+ * SMP Lock-Order Contract: backends MUST NOT hold any spinlock across
+ * os_gpio_backend_irq_event() (debounce arming acquires NuttX Level-2
+ * enter_critical_section()).
  */
 void os_gpio_backend_irq_event(os_gpio_dev *line,
                                os_gpio_phys_edge latched_edge,

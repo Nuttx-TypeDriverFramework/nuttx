@@ -94,6 +94,7 @@ typedef enum sdmmc_abort_kind
 #define SDMMC_FLAG_CSD_WRITE_PROTECT (UINT8_C(1) << 1)
 #define SDMMC_FLAG_CARD_BUSY_PENDING (UINT8_C(1) << 2)
 #define SDMMC_FLAG_ERASE_SEQ_PENDING (UINT8_C(1) << 3)
+#define SDMMC_FLAG_DMA_UNQUIESCED    (UINT8_C(1) << 4)
 
 #define SDMMC_LD(p)       __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define SDMMC_ST(p, v)    __atomic_store_n((p), (v), __ATOMIC_RELEASE)

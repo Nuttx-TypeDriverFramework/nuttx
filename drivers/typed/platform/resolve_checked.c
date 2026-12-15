@@ -58,7 +58,8 @@ os_result os_typed_open_device_checked(const struct os_device_desc *dev,
       return os_typed_res(OS_TYPE_MISMATCH, domain, 0u, 0u);
     }
 
-  if (dev->state != OS_DEVICE_STATE_READY || dev->runtime == NULL)
+  if (os_device_state_load_acq(dev) != OS_DEVICE_STATE_READY ||
+      dev->runtime == NULL)
     {
       return os_typed_res(OS_UNAVAILABLE, domain, 0u, 0u);
     }

@@ -1,6 +1,7 @@
 #include <nuttx/config.h>
 
 #include <nuttx/clock.h>
+#include <nuttx/irq.h>
 #include <nuttx/wdog.h>
 
 #define OS_TYPED_ALLOW_STORAGE_HEADERS 1
@@ -13,10 +14,11 @@
 #include <string.h>
 
 /* Lock hierarchy (strictly monotone across all paths):
- *   priv->irq_cfg_lock (os_typed_pi_lock, thread context only)
- *     < g_gpio_reg.lock (spinlock_t)
- *       < priv->sync.session.lock (spinlock_t)
- *   priv->io_lock (spinlock_t, leaf lock for write/toggle fallback RMW only)
+ *   priv->irq_cfg_lock (Level 1: os_typed_pi_lock, thread context only)
+ *     < enter_critical_section() (Level 2: NuttX wdog_s / g_cpu_irqlock)
+ *       < g_gpio_reg.lock (Level 3: spinlock_t)
+ *         < priv->sync.session.lock (Level 4: spinlock_t)
+ *   priv->io_lock (Level 4: spinlock_t, leaf lock for write/toggle RMW only)
  */
 
 typedef struct gpio_sync_state
@@ -27,6 +29,7 @@ typedef struct gpio_sync_state
   spinlock_t             io_lock;
   os_typed_wait_queue    wait_q;
   struct wdog_s          debounce_wdog;
+  uint32_t               debounce_seq; /* Strictly monotonic; never reset to 0 */
 } gpio_sync_state;
 
 typedef struct gpio_reg_ctx
@@ -159,6 +162,8 @@ static uint32_t compute_desired_phys_edge_locked(const os_gpio_dev *line)
 
 static void gpio_reset_transient_locked(os_gpio_dev *line, bool reset_counters)
 {
+  gpio_sync_state *priv = dev_priv(line);
+
   line->listener = NULL;
   line->listener_mask = OS_GPIO_EDGE_NONE;
   line->wait_mask = OS_GPIO_EDGE_NONE;
@@ -166,6 +171,7 @@ static void gpio_reset_transient_locked(os_gpio_dev *line, bool reset_counters)
   line->wait_busy = false;
   line->wait_event_ready = false;
   line->debounce_pending = false;
+  priv->debounce_seq++;
   if (reset_counters)
     {
       line->irq_cfg_seq = 0u;
@@ -227,13 +233,16 @@ static bool gpio_config_valid(const os_gpio_family_config_t *fcfg,
 static void cancel_debounce_timer(os_gpio_dev *line)
 {
   gpio_sync_state *priv = dev_priv(line);
-  irqstate_t flags;
+  irqstate_t cflags;
+  irqstate_t sflags;
 
-  (void)wd_cancel(&priv->debounce_wdog);
-
-  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  cflags = enter_critical_section();
+  sflags = spin_lock_irqsave(&priv->sync.session.lock);
   line->debounce_pending = false;
-  spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+  priv->debounce_seq++;
+  spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
+  (void)wd_cancel(&priv->debounce_wdog);
+  leave_critical_section(cflags);
 }
 
 static os_result sync_hw_irq_edge(os_gpio_dev *line, os_deadline deadline)
@@ -462,7 +471,9 @@ static void gpio_debounce_wdog_cb(wdparm_t arg)
 {
   os_gpio_dev *line = (os_gpio_dev *)(uintptr_t)arg;
   gpio_sync_state *priv;
+  uint32_t expected_seq;
   bool cur_high = false;
+  bool read_ok;
   irqstate_t flags;
 
   if (line == NULL ||
@@ -483,15 +494,18 @@ static void gpio_debounce_wdog_cb(wdparm_t arg)
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
       return;
     }
-  line->debounce_pending = false;
+  expected_seq = priv->debounce_seq;
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  if (line->hw->ops->read_phys(line->hw, &cur_high).code == OS_OK)
+  read_ok = (line->hw->ops->read_phys(line->hw, &cur_high).code == OS_OK);
+
+  flags = spin_lock_irqsave(&priv->sync.session.lock);
+  if (line->debounce_pending && priv->debounce_seq == expected_seq)
     {
-      flags = spin_lock_irqsave(&priv->sync.session.lock);
-      if (os_typed_dev_is_ready_acq(&priv->sync.slot_state) &&
+      line->debounce_pending = false;
+      if (read_ok &&
+          os_typed_dev_is_ready_acq(&priv->sync.slot_state) &&
           os_typed_session_tracks_hw_locked(&priv->sync.session) &&
-          !line->debounce_pending &&
           cur_high != line->stable_phys_high)
         {
           dispatch_confirmed_edge_unlock(line, cur_high, cur_high,
@@ -501,6 +515,10 @@ static void gpio_debounce_wdog_cb(wdparm_t arg)
         {
           spin_unlock_irqrestore(&priv->sync.session.lock, flags);
         }
+    }
+  else
+    {
+      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
     }
 
   os_typed_session_release_op(&priv->sync.session);
@@ -567,6 +585,7 @@ static os_typed_waiter *gpio_reset_pass1_locked(os_typed_dev_sync *sync)
   line->listener = NULL;
   line->listener_mask = OS_GPIO_EDGE_NONE;
   line->debounce_pending = false;
+  priv->debounce_seq++;
   line->irq_cfg_seq++;
   return os_typed_wq_harvest_all_locked(&priv->wait_q,
                                         OS_TYPED_WAIT_CANCELLED);
@@ -807,7 +826,6 @@ void os_gpio_backend_irq_event(os_gpio_dev *line,
   gpio_sync_state *priv;
   uint32_t debounce_ms;
   irqstate_t flags;
-  bool start_wdog = false;
 
   if (line == NULL ||
       !os_typed_dev_is_ready_acq(&dev_priv_const(line)->sync.slot_state))
@@ -837,49 +855,65 @@ void os_gpio_backend_irq_event(os_gpio_dev *line,
       return;
     }
 
-  if ((line->listener_mask | line->wait_mask) != 0u &&
-      os_typed_session_try_enter_op_locked(&priv->sync.session))
-    {
-      line->debounce_pending = true;
-      start_wdog = true;
-    }
+  /* Release Level-4 session.lock before acquiring Level-2 critical section
+   * so lock order remains strictly Level-2 -> Level-4.
+   */
   spin_unlock_irqrestore(&priv->sync.session.lock, flags);
 
-  if (start_wdog)
-    {
-      clock_t ticks = MSEC2TICK((clock_t)debounce_ms);
-      bool need_cancel = false;
-      int wd_ret;
+  {
+    irqstate_t cflags = enter_critical_section();
+    irqstate_t sflags = spin_lock_irqsave(&priv->sync.session.lock);
+    uint32_t armed_seq = 0u;
+    bool pinned = false;
 
-      if (ticks <= 0)
-        {
-          ticks = 1;
-        }
-      else if (ticks > (clock_t)WDOG_MAX_DELAY)
-        {
-          ticks = (clock_t)WDOG_MAX_DELAY;
-        }
+    if (os_typed_dev_is_ready_acq(&priv->sync.slot_state) &&
+        os_typed_session_accepts_user_io_locked(&priv->sync.session) &&
+        line->config.debounce_ms > 0u &&
+        (line->listener_mask | line->wait_mask) != 0u &&
+        os_typed_session_try_enter_op_locked(&priv->sync.session))
+      {
+        debounce_ms = line->config.debounce_ms;
+        armed_seq = ++priv->debounce_seq;
+        line->debounce_pending = true;
+        pinned = true;
+      }
+    spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
 
-      wd_ret = wd_start(&priv->debounce_wdog, ticks,
-                        gpio_debounce_wdog_cb, (wdparm_t)(uintptr_t)line);
+    if (pinned)
+      {
+        clock_t ticks = MSEC2TICK((clock_t)debounce_ms);
+        int wd_ret;
 
-      flags = spin_lock_irqsave(&priv->sync.session.lock);
-      if (wd_ret < 0 ||
-          os_typed_session_is_teardown_locked(&priv->sync.session) ||
-          !line->debounce_pending)
-        {
-          line->debounce_pending = false;
-          need_cancel = true;
-        }
-      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
+        if (ticks <= 0)
+          {
+            ticks = 1;
+          }
+        else if (ticks > (clock_t)WDOG_MAX_DELAY)
+          {
+            ticks = (clock_t)WDOG_MAX_DELAY;
+          }
 
-      if (need_cancel)
-        {
-          (void)wd_cancel(&priv->debounce_wdog);
-        }
+        wd_ret = wd_start(&priv->debounce_wdog, ticks,
+                          gpio_debounce_wdog_cb, (wdparm_t)(uintptr_t)line);
+        if (wd_ret < 0)
+          {
+            sflags = spin_lock_irqsave(&priv->sync.session.lock);
+            if (priv->debounce_seq == armed_seq)
+              {
+                line->debounce_pending = false;
+                priv->debounce_seq++;
+              }
+            spin_unlock_irqrestore(&priv->sync.session.lock, sflags);
+          }
+      }
 
-      os_typed_session_release_op(&priv->sync.session);
-    }
+    leave_critical_section(cflags);
+
+    if (pinned)
+      {
+        os_typed_session_release_op(&priv->sync.session);
+      }
+  }
 }
 
 os_result os_gpio_open_device(const struct os_device_desc *dev, os_gpio *out)

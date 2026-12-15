@@ -20,7 +20,7 @@ typedef struct planned_heap
   dma_heap_slot *created_slot;
 } planned_heap;
 
-spinlock_t g_os_dma_lock = SP_UNLOCKED;
+spinlock_t g_os_dma_lock = OS_TYPED_SPINLOCK_STATIC_INIT;
 os_memory_window *g_os_dma_windows;
 uint32_t g_os_dma_window_count;
 const os_cache_ops *g_os_dma_cache_ops;
@@ -406,7 +406,6 @@ void os_dma_priv_retire_all_heaps(bool clear_topology)
   dma_heap_slot *retire_head = NULL;
   dma_heap_slot *h;
   dma_topo_view *free_view = NULL;
-  uint32_t remaining = 0u;
   irqstate_t flags;
 
   if (os_typed_in_bad_thread_context())
@@ -422,6 +421,13 @@ void os_dma_priv_retire_all_heaps(bool clear_topology)
                                     dma_topology_is_updating_locked, 0u);
     }
   g_os_dma_topology_updating = true;
+
+  if (g_os_dma_active_mappings > 0u ||
+      os_dma_priv_any_heap_op_active_locked())
+    {
+      os_dma_priv_finish_topology_update_from_locked(flags);
+      return;
+    }
 
   if (clear_topology)
     {
@@ -440,19 +446,13 @@ void os_dma_priv_retire_all_heaps(bool clear_topology)
         {
           continue;
         }
-      DEBUGASSERT(h->active_ops == 0u);
-      if (h->active_ops > 0u)
-        {
-          remaining++;
-          continue;
-        }
       h->active = false;
       h->generation++;
       h->retiring = true;
       h->retire_next = retire_head;
       retire_head = h;
     }
-  g_os_dma_heap_count = remaining;
+  g_os_dma_heap_count = 0u;
   spin_unlock_irqrestore(&g_os_dma_lock, flags);
 
   os_typed_free(free_view);
@@ -989,8 +989,6 @@ static os_result check_cpu_access_common(uintptr_t addr, size_t len,
                                          uint8_t req_access,
                                          bool require_full_coverage)
 {
-  const os_memory_window *plat_windows = NULL;
-  uint32_t plat_count = 0u;
   irqstate_t flags;
 
   if (len == 0u || (!require_full_coverage && req_access == 0u))
@@ -1016,13 +1014,8 @@ static os_result check_cpu_access_common(uintptr_t addr, size_t len,
     }
   spin_unlock_irqrestore(&g_os_dma_lock, flags);
 
-  plat_windows = os_platform_memory_windows(&plat_count);
-  if (plat_windows == NULL || plat_count == 0u)
-    {
-      return OS_RESULT_OK;
-    }
-  return eval_cpu_windows(plat_windows, plat_count, addr, len,
-                          req_access, require_full_coverage);
+  return os_platform_check_memory_window(addr, len, req_access,
+                                         require_full_coverage);
 }
 
 os_result os_dma_validate_cpu_span_access(uintptr_t addr, size_t len,

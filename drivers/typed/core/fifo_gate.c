@@ -25,6 +25,7 @@ static void fifo_gate_push_tail_locked(os_typed_fifo_gate *g,
   w->next = NULL;
   w->outcome = (uint8_t)OS_TYPED_WAIT_NONE;
   w->linked = true;
+  w->post_done = 0u;
   if (g->tail != NULL)
     {
       g->tail->next = w;

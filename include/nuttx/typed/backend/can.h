@@ -44,6 +44,13 @@ typedef struct os_can_hw_state
  * recover_bus_off(). set_filters() and set_mode() may cancel queued hardware
  * TX frames on either success or error; backends clearing non-zero in-flight
  * TX masks should account for the aborted count.
+ * SMP Contracts (see platform.h & <nuttx/typed/backend/sync.h>):
+ * - close() and shutdown() (thread context only) MUST mask affected hardware
+ *   IRQ source(s) and invoke os_device_irq_synchronize_all(dev) before return.
+ * - tx_abort_all() (allow_isr = true) is strictly non-blocking and MUST NOT
+ *   invoke os_device_irq_synchronize_all(dev).
+ * - recover_bus_off() MUST poll abort_flag via
+ *   os_typed_abort_requested(abort_flag) for SMP acquire visibility.
  */
 typedef struct os_can_backend_ops
 {

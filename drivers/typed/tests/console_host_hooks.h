@@ -51,7 +51,7 @@ void os_console_host_reset(void)
     {
       (void)nxmutex_init(&g_console.tx_lock);
       (void)nxmutex_init(&g_console.rx_lock);
-      spin_lock_init(&g_console.poll_lock);
+      spin_lock_init(&g_console.lowputc_lock);
       (void)nxsem_init(&g_console.rx_sem, 0, 0);
       (void)nxsem_set_protocol(&g_console.rx_sem, SEM_PRIO_NONE);
       s_sync_inited = true;
@@ -87,14 +87,16 @@ void os_console_host_reset(void)
   g_console.tc = k_default_termios;
   __atomic_store_n(&g_console.oflag, k_default_termios.c_oflag,
                    __ATOMIC_RELEASE);
+  flags = spin_lock_irqsave(&g_console.lowputc_lock);
   g_console.escape = 0u;
+  spin_unlock_irqrestore(&g_console.lowputc_lock, flags);
   g_console.early_registered = false;
   os_console_host_set_lowputc(NULL);
   __atomic_store_n(&g_host_syslog_channel, NULL, __ATOMIC_RELEASE);
 
-  flags = spin_lock_irqsave(&g_console.poll_lock);
+  flags = enter_critical_section();
   memset(g_console.fds, 0, sizeof(g_console.fds));
-  spin_unlock_irqrestore(&g_console.poll_lock, flags);
+  leave_critical_section(flags);
 
   while (nxsem_trywait(&g_console.rx_sem) == 0)
     {

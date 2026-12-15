@@ -355,10 +355,14 @@ ConvertedConfig LoadSyntheticTuningVisibility(IHardwareFacts facts) => Converted
         RejectWithMessage(() => BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", usbNetProfile, baseline: noNetPath), "CONFIG_OS_USB_NET");
         RejectWithMessage(() => BoardProfiles.LoadBoard(nuttxRoot, "ics-stm32h723zg:nsh", usbNetProfile, baseline: noHpworkPath), "CONFIG_OS_USB_NET");
 
-        // C5: Negative mutual-exclusion constraints in Kconfig & CSConfig.cs
-        Check(File.ReadAllText(Path.Combine(nuttxRoot, "drivers", "typed", "Kconfig")).Contains("depends on BUILD_FLAT && !SMP", StringComparison.Ordinal) &&
-              File.ReadAllText(Path.Combine(nuttxRoot, "drivers", "typed", "CSConfig.cs")).Contains("!Symbols.Smp.Value", StringComparison.Ordinal),
-            "C5: typed/{Kconfig,CSConfig.cs} must require !SMP.");
+        // C5: Kconfig & CSConfig.cs enablement (BUILD_FLAT required; SMP allowed) and mutual-exclusion constraints
+        string typedKconfig = File.ReadAllText(Path.Combine(nuttxRoot, "drivers", "typed", "Kconfig"));
+        string typedCsConfig = File.ReadAllText(Path.Combine(nuttxRoot, "drivers", "typed", "CSConfig.cs"));
+        Check(typedKconfig.Contains("depends on BUILD_FLAT", StringComparison.Ordinal) &&
+              !typedKconfig.Contains("!SMP", StringComparison.Ordinal) &&
+              typedCsConfig.Contains("if (Symbols.BuildFlat.Value)", StringComparison.Ordinal) &&
+              !typedCsConfig.Contains("!Symbols.Smp.Value", StringComparison.Ordinal),
+            "C5: typed/{Kconfig,CSConfig.cs} must require BUILD_FLAT without blocking SMP.");
         Check(File.ReadAllText(Path.Combine(nuttxRoot, "drivers", "typed", "net", "Kconfig")).Contains("!NET_VLAN", StringComparison.Ordinal) &&
               File.ReadAllText(Path.Combine(nuttxRoot, "drivers", "typed", "net", "CSConfig.cs")).Contains("!Symbols.NetVlan.Value", StringComparison.Ordinal),
             "C5: typed/net/{Kconfig,CSConfig.cs} must require !NET_VLAN.");
@@ -385,7 +389,8 @@ ConvertedConfig LoadSyntheticTuningVisibility(IHardwareFacts facts) => Converted
         Check(ethCfg.Find("NET_VLAN").Value == "n" && usbNetCfg.Find("NET_VLAN").Value == "n",
             "C5: Rejected NET_VLAN=y must roll back cleanly.");
 
-        // C5b & C5c: SMP=y rejects TYPED_DRIVER_FRAMEWORK, and upstream legacy driver symbols
+        // C5b & C5c: TYPED_DRIVER_FRAMEWORK + driver families load cleanly under BOTH SMP=n and SMP=y
+        // (while BUILD_FLAT=n continues to reject TYPED_DRIVER_FRAMEWORK), and upstream legacy driver symbols
         // (RTC, DEV_RANDOM, DEV_URANDOM_ARCH, TIMER/!TIMER_ARCH, ONESHOT, CAPTURE, SENSORS_QENCODER)
         // reject the corresponding typed families (OS_RTC, OS_RNG, OS_TIMER) at CSConfig load time.
         var upstreamConflictModule = new ConfigModule("@test/c5_conflicts", menu =>
@@ -446,17 +451,49 @@ ConvertedConfig LoadSyntheticTuningVisibility(IHardwareFacts facts) => Converted
             });
         }
 
-        // C5b: SMP=y rejects TYPED_DRIVER_FRAMEWORK (with real nuttx/sched/CSConfig.cs SMP active)
+        // C5b: TYPED_DRIVER_FRAMEWORK + driver families load cleanly under BOTH SMP=n and SMP=y
+        // (with real nuttx/sched/CSConfig.cs SMP active), while BUILD_FLAT=n rejects TYPED_DRIVER_FRAMEWORK.
         var smpHwSyms = new Dictionary<string, HardwareSymbolFact>(StringComparer.Ordinal)
         {
             ["ARCH_HAVE_MULTICPU"] = new("ARCH_HAVE_MULTICPU", ConfigValueType.Bool, "y", "c5-test"),
             ["ARCH_HAVE_TESTSET"] = new("ARCH_HAVE_TESTSET", ConfigValueType.Bool, "y", "c5-test"),
             ["ARCH_HAVE_INTERRUPTSTACK"] = new("ARCH_HAVE_INTERRUPTSTACK", ConfigValueType.Bool, "y", "c5-test"),
-            ["ARCH_INTERRUPTSTACK"] = new("ARCH_INTERRUPTSTACK", ConfigValueType.Int, "2048", "c5-test")
+            ["ARCH_INTERRUPTSTACK"] = new("ARCH_INTERRUPTSTACK", ConfigValueType.Int, "2048", "c5-test"),
+            ["ARCH_HAVE_MPU"] = new("ARCH_HAVE_MPU", ConfigValueType.Bool, "y", "c5-test"),
+            ["OS_DMA"] = new("OS_DMA", ConfigValueType.Bool, "y", "c5-test")
         };
-        Check(LoadWithConflicts("OS_RTC", new Dictionary<string, string>(), smpHwSyms).Find("TYPED_DRIVER_FRAMEWORK").Value == "y",
-            "C5: TYPED_DRIVER_FRAMEWORK must load cleanly on SMP-capable arch when SMP=n.");
-        RejectWithMessage(() => LoadWithConflicts("OS_RTC", new Dictionary<string, string> { ["SMP"] = "y" }, smpHwSyms),
+        foreach (string famSym in new[] { "OS_RTC", "OS_UART", "OS_GPIO", "OS_TIMER", "OS_WDT", "OS_JPEG", "OS_USB_DEV", "OS_SPI", "OS_I2C" })
+        {
+            var upCfg = LoadWithConflicts(famSym, new Dictionary<string, string>(), smpHwSyms);
+            Check(upCfg.Find("SMP").Value == "n" &&
+                  upCfg.Find("TYPED_DRIVER_FRAMEWORK").Value == "y" &&
+                  upCfg.Find(famSym).Value == "y",
+                $"C5: TYPED_DRIVER_FRAMEWORK + {famSym} must load cleanly on SMP-capable arch when SMP=n.");
+
+            var smpCfg = LoadWithConflicts(famSym, new Dictionary<string, string> { ["SMP"] = "y" }, smpHwSyms);
+            Check(smpCfg.Find("SMP").Value == "y" &&
+                  smpCfg.Find("TYPED_DRIVER_FRAMEWORK").Value == "y" &&
+                  smpCfg.Find(famSym).Value == "y",
+                $"C5: TYPED_DRIVER_FRAMEWORK + {famSym} must load cleanly on SMP-capable arch when SMP=y.");
+        }
+
+        // BUILD_FLAT=n negative check remains intact under both SMP=n and SMP=y
+        RejectWithMessage(
+            () => LoadWithConflicts("OS_RTC", new Dictionary<string, string>
+            {
+                ["ARCH_USE_MPU"] = "y",
+                ["BUILD_FLAT"] = "n",
+                ["BUILD_PROTECTED"] = "y"
+            }, smpHwSyms),
+            "CONFIG_TYPED_DRIVER_FRAMEWORK");
+        RejectWithMessage(
+            () => LoadWithConflicts("OS_RTC", new Dictionary<string, string>
+            {
+                ["ARCH_USE_MPU"] = "y",
+                ["BUILD_FLAT"] = "n",
+                ["BUILD_PROTECTED"] = "y",
+                ["SMP"] = "y"
+            }, smpHwSyms),
             "CONFIG_TYPED_DRIVER_FRAMEWORK");
 
         // Positive baseline (no conflicting legacy symbols enabled)

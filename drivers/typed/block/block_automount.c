@@ -124,9 +124,9 @@ static block_automount_slot *g_am_head;
 
 static block_automount_mgr g_am_mgr =
 {
-  .ev_lock    = SP_UNLOCKED,
-  .ctrl_lock  = NXMUTEX_INITIALIZER,
-  .mount_lock = NXMUTEX_INITIALIZER
+  .ev_lock    = OS_TYPED_SPINLOCK_STATIC_INIT,
+  .ctrl_lock  = OS_TYPED_MUTEX_STATIC_INIT,
+  .mount_lock = OS_TYPED_MUTEX_STATIC_INIT
 };
 
 static bool am_validate_mount_args(const char *mount_point,

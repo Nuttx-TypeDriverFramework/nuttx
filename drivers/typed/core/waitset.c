@@ -211,6 +211,7 @@ static inline void push_waiter_tail_locked(waitset_priv *priv,
   w->base.next = NULL;
   w->base.outcome = (uint8_t)OS_TYPED_WAIT_NONE;
   w->base.linked = true;
+  w->base.post_done = 0u;
   w->prev = priv->waiters_tail;
   if (priv->waiters_tail != NULL)
     {
@@ -644,10 +645,14 @@ os_result os_waitset_wait(os_waitset *ws,
         {
           unlink_waiter_locked(priv, &w);
         }
-      else if (os_typed_waiter_is_harvested(&w.base) && wres.code != OS_OK)
+      else if (os_typed_waiter_is_harvested(&w.base))
         {
           spin_unlock_irqrestore(&priv->lock, irq_flags);
-          os_typed_sem_drain_guaranteed_post(&w.base.sem);
+          if (wres.code != OS_OK)
+            {
+              os_typed_sem_drain_guaranteed_post(&w.base.sem);
+            }
+          os_typed_waiter_wait_post_done(&w.base);
           irq_flags = spin_lock_irqsave(&priv->lock);
         }
 

@@ -4,6 +4,7 @@
 #include <drivers/typed/core/thread_internal.h>
 
 #include <errno.h>
+#include <nuttx/sched.h>
 #include <string.h>
 #include <time.h>
 
@@ -12,7 +13,6 @@
 #  include <nuttx/clock.h>
 #  include <nuttx/kmalloc.h>
 #  include <nuttx/kthread.h>
-#  include <nuttx/sched.h>
 #  ifdef CONFIG_ENABLE_ALL_SIGNALS
 #    include <nuttx/signal.h>
 #    include <signal.h>
@@ -62,6 +62,7 @@ typedef struct typed_nx_thread_state
 {
   sem_t                 exit_sem;
   os_typed_thread_task *task;
+  uint8_t               exited;
 } typed_nx_thread_state;
 
 _Static_assert(sizeof(typed_nx_thread_state) <=
@@ -109,11 +110,13 @@ static int typed_kthread_trampoline(int argc, FAR char *argv[])
       task->run(task);
     }
 
-  /* Lock scheduler across exit_sem post so a higher-priority joiner cannot
-   * preempt mid-post and destroy exit_sem before nxsem_post completes.
+  /* Lock scheduler across exit_sem post + release fence so neither a local
+   * higher-priority joiner nor a peer-CPU lockless sem_wait fastpath can
+   * destroy exit_sem before nxsem_post completes.
    */
   sched_lock();
   (void)nxsem_post(&st->exit_sem);
+  __atomic_store_n(&st->exited, 1u, __ATOMIC_RELEASE);
   sched_unlock();
   return 0;
 }
@@ -151,6 +154,7 @@ bool os_typed_thread_spawn(os_typed_thread *th,
 
   (void)nxsem_set_protocol(&st->exit_sem, SEM_PRIO_NONE);
   st->task = task;
+  st->exited = 0u;
   snprintf(ptr_buf, sizeof(ptr_buf), "%llx",
            (unsigned long long)(uintptr_t)th);
   argv[0] = ptr_buf;
@@ -179,6 +183,10 @@ void os_typed_thread_join(os_typed_thread *th)
 
   st = (typed_nx_thread_state *)(uintptr_t)th->opaque;
   os_typed_sem_drain_guaranteed_post(&st->exit_sem);
+  while (__atomic_load_n(&st->exited, __ATOMIC_ACQUIRE) == 0u)
+    {
+      os_typed_cpu_relax();
+    }
   (void)nxsem_destroy(&st->exit_sem);
   memset(th, 0, sizeof(*th));
 }
@@ -325,6 +333,7 @@ bool os_typed_waiter_init(os_typed_waiter *w, uintptr_t tag)
   w->tag = tag;
   w->outcome = (uint8_t)OS_TYPED_WAIT_NONE;
   w->linked = false;
+  w->post_done = 0u;
   if (nxsem_init(&w->sem, 0, 0) != 0)
     {
       return false;
@@ -341,11 +350,17 @@ void os_typed_waiter_destroy(os_typed_waiter *w)
       return;
     }
 
+  if (os_typed_waiter_is_harvested(w))
+    {
+      os_typed_waiter_wait_post_done(w);
+    }
+
   (void)nxsem_destroy(&w->sem);
   w->next = NULL;
   w->tag = 0u;
   w->outcome = (uint8_t)OS_TYPED_WAIT_NONE;
   w->linked = false;
+  w->post_done = 0u;
 }
 
 void os_typed_wq_push_head_locked(os_typed_wait_queue *q, os_typed_waiter *w)
@@ -357,6 +372,7 @@ void os_typed_wq_push_head_locked(os_typed_wait_queue *q, os_typed_waiter *w)
 
   w->outcome = (uint8_t)OS_TYPED_WAIT_NONE;
   w->linked = true;
+  w->post_done = 0u;
   w->next = q->head;
   q->head = w;
 }
@@ -465,10 +481,13 @@ void os_typed_wq_post(os_typed_waiter *ready)
 {
   while (ready != NULL)
     {
-      os_typed_waiter *next = ready->next;
-      ready->next = NULL;
-      (void)nxsem_post(&ready->sem);
-      ready = next;
+      os_typed_waiter *cur = ready;
+      ready = cur->next;
+      cur->next = NULL;
+      sched_lock();
+      (void)nxsem_post(&cur->sem);
+      __atomic_store_n(&cur->post_done, 1u, __ATOMIC_RELEASE);
+      sched_unlock();
     }
 }
 
@@ -1079,15 +1098,18 @@ void os_typed_session_release_op(os_typed_session *s)
   os_typed_wq_post(wake);
 }
 
-os_result os_typed_session_abort(os_typed_session *s,
+os_result os_typed_session_abort(os_typed_session *sess,
                                  uint32_t handle_u32,
-                                 uint8_t domain)
+                                 uint8_t domain,
+                                 os_typed_session_abort_hook_fn hook_locked,
+                                 os_typed_cb_ctx *hook_ctx)
 {
+  os_typed_waiter *wake = NULL;
   uint16_t slot = 0u;
   uint16_t gen = 0u;
   irqstate_t flags;
 
-  if (s == NULL)
+  if (sess == NULL)
     {
       return os_typed_res(OS_INVALID_ARGUMENT, domain, 0u, 0u);
     }
@@ -1097,16 +1119,22 @@ os_result os_typed_session_abort(os_typed_session *s,
       return os_typed_res(OS_NOT_FOUND, domain, 0u, 0u);
     }
 
-  flags = spin_lock_irqsave(&s->lock);
-  if (s->slot != slot || s->generation != gen ||
-      s->_state != OS_TYPED_SESS_OPEN || s->_force_reset)
+  flags = spin_lock_irqsave(&sess->lock);
+  if (sess->slot != slot || sess->generation != gen ||
+      sess->_state != OS_TYPED_SESS_OPEN || sess->_force_reset)
     {
-      spin_unlock_irqrestore(&s->lock, flags);
+      spin_unlock_irqrestore(&sess->lock, flags);
       return os_typed_res(OS_NOT_FOUND, domain, 0u, 0u);
     }
 
-  s->abort_seq++;
-  spin_unlock_irqrestore(&s->lock, flags);
+  sess->abort_seq++;
+  if (hook_locked != NULL)
+    {
+      wake = hook_locked(sess, hook_ctx);
+    }
+  spin_unlock_irqrestore(&sess->lock, flags);
+
+  os_typed_wq_post(wake);
   return OS_RESULT_OK;
 }
 

@@ -32,7 +32,11 @@ typedef struct os_rtc_backend_ops
                         const os_rtc_time *time,
                         os_deadline deadline);
 
-  /* Optional: required iff OS_RTC_CAP_ALARM is set */
+  /* Optional: required iff OS_RTC_CAP_ALARM is set.
+   * SMP Backend IRQ-Quiesce Contract (see platform.h): cancel_alarm() MUST
+   * mask the affected hardware alarm IRQ source(s) and invoke
+   * os_device_irq_synchronize_all(dev) before returning.
+   */
   os_result (*set_alarm)(os_rtc_backend *backend,
                          uint8_t alarm_id,
                          const os_rtc_alarm_config *cfg,

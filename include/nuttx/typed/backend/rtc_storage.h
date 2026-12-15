@@ -31,12 +31,12 @@ typedef struct os_rtc_dev
   uint8_t                    alarm_mode[OS_RTC_MAX_ALARMS];
   bool                       alarm_fired_in_gen[OS_RTC_MAX_ALARMS];
   os_rtc_alarm_event         last_alarm_event[OS_RTC_MAX_ALARMS];
-  _Alignas(uint64_t) uint64_t sync_storage[24];
+  _Alignas(uint64_t) uint64_t sync_storage[sizeof(uintptr_t) == 4u ? 24u : 34u];
 } os_rtc_dev;
 
 _Static_assert(sizeof(((struct os_rtc_dev *)0)->sync_storage) ==
-                 24u * sizeof(uint64_t),
-               "os_rtc_dev.sync_storage must be 192 bytes");
+                 (sizeof(uintptr_t) == 4u ? 24u : 34u) * sizeof(uint64_t),
+               "os_rtc_dev.sync_storage size mismatch");
 _Static_assert((offsetof(struct os_rtc_dev, sync_storage) %
                  _Alignof(uint64_t)) == 0u,
                "os_rtc_dev.sync_storage must be 8-byte aligned");

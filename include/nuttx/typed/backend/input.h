@@ -71,6 +71,9 @@ typedef struct os_input_backend_ops
 
   /* Required: called on session close (1->0) or os_input_family_reset() under ctrl_lock.
    * Detach IRQ listeners, abort in-flight bus I/O, drain deferred work, close bus/GPIO.
+   * SMP Backend IRQ-Quiesce Contract (see platform.h): stop() MUST mask
+   * affected hardware IRQ source(s) and invoke
+   * os_device_irq_synchronize_all(dev) before returning.
    */
   os_result (*stop)(os_input_backend *hw);
 

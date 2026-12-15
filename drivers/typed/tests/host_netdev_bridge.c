@@ -56,7 +56,7 @@ _Static_assert(sizeof(netdev_host_bridge_priv) <=
 _Static_assert(_Alignof(netdev_host_bridge_priv) <= _Alignof(uint64_t),
                "os_netdev_bridge.priv_storage alignment mismatch for host bridge");
 
-static spinlock_t g_host_if_lock = SP_UNLOCKED;
+static spinlock_t g_host_if_lock = OS_TYPED_SPINLOCK_STATIC_INIT;
 static uint32_t g_host_active_bridges;
 static host_prefix_counter g_host_prefixes[HOST_PREFIX_SLOTS];
 

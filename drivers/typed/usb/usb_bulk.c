@@ -360,6 +360,7 @@ static os_result bulk_fn_set_config(os_usb_function *fn,
 
 static void bulk_fn_on_ep_in_done(os_usb_function *fn,
                                   uint8_t ep_in,
+                                  uint32_t ep_gen,
                                   uint32_t xferred,
                                   os_result status)
 {
@@ -376,7 +377,7 @@ static void bulk_fn_on_ep_in_done(os_usb_function *fn,
     }
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  if (port->configured && port->tx_ep_busy)
+  if (port->configured && port->ep_in_gen == ep_gen && port->tx_ep_busy)
     {
       port->tx_ep_busy = false;
       port->tx_completed = true;
@@ -395,6 +396,7 @@ static void bulk_fn_on_ep_in_done(os_usb_function *fn,
 
 static void bulk_fn_on_ep_out_done(os_usb_function *fn,
                                    uint8_t ep_out,
+                                   uint32_t ep_gen,
                                    uint32_t xferred,
                                    os_result status)
 {
@@ -411,12 +413,12 @@ static void bulk_fn_on_ep_out_done(os_usb_function *fn,
     }
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  port->rx_armed = false;
-  if (!port->configured)
+  if (!port->configured || port->ep_out_gen != ep_gen)
     {
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
       return;
     }
+  port->rx_armed = false;
 
   if (status.code != OS_OK)
     {
@@ -1050,25 +1052,27 @@ os_result os_usb_bulk_recv_packet(os_usb_bulk bulk,
   return res;
 }
 
+static os_typed_waiter *bulk_abort_hook_locked(os_typed_session *sess,
+                                               os_typed_cb_ctx *ctx)
+{
+  os_typed_dev_sync *sync = OS_CONTAINER_OF(sess, os_typed_dev_sync, session);
+  usb_bulk_sync_priv *priv = OS_CONTAINER_OF(sync, usb_bulk_sync_priv, sync);
+
+  (void)ctx;
+  return bulk_wake_all_locked(priv, OS_TYPED_WAIT_CANCELLED);
+}
+
 os_result os_usb_bulk_abort(os_usb_bulk bulk)
 {
   struct os_usb_bulk_port *port = NULL;
   usb_bulk_sync_priv *priv;
-  os_typed_waiter *ready;
   os_result res;
-  irqstate_t flags;
 
   OS_TRY(bulk_acquire_op(bulk, true, &port, NULL));
   priv = bulk_priv(port);
 
-  res = os_typed_session_abort(&priv->sync.session, bulk.v, OS_DOMAIN_USB);
-  if (res.code == OS_OK)
-    {
-      flags = spin_lock_irqsave(&priv->sync.session.lock);
-      ready = bulk_wake_all_locked(priv, OS_TYPED_WAIT_CANCELLED);
-      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
-      os_typed_wq_post(ready);
-    }
+  res = os_typed_session_abort(&priv->sync.session, bulk.v, OS_DOMAIN_USB,
+                               bulk_abort_hook_locked, NULL);
 
   bulk_release_op(port);
   return res;

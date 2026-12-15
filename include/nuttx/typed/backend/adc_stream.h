@@ -32,6 +32,10 @@ typedef struct os_adc_stream_backend_ops
                     uint16_t **out_ring_buf,
                     uint32_t *out_ring_samples);
   os_result (*start)(os_adc_stream_backend *hw);
+  /* Thread-context SMP Backend IRQ-Quiesce Contract (see platform.h):
+   * close() and shutdown() MUST mask affected hardware/DMA interrupt source(s)
+   * and invoke os_device_irq_synchronize_all(dev) before returning.
+   */
   os_result (*close)(os_adc_stream_backend *hw, os_deadline deadline);
   /* Optional: ISR-safe, non-blocking calibration-status query (called from
    * os_adc_stream_get_state(), which permits ISR context).

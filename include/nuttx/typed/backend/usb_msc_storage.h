@@ -106,12 +106,12 @@ struct os_usb_msc_port
   uint32_t                    listener_mask;
 
   /* Preserved across reset: opaque kernel synchronization storage */
-  _Alignas(uint64_t) uint64_t sync_storage[48];
+  _Alignas(uint64_t) uint64_t sync_storage[sizeof(uintptr_t) == 4u ? 48u : 64u];
 };
 
 _Static_assert(sizeof(((struct os_usb_msc_port *)0)->sync_storage) ==
-                 48u * sizeof(uint64_t),
-               "os_usb_msc_port.sync_storage must be 384 bytes");
+                 (sizeof(uintptr_t) == 4u ? 48u : 64u) * sizeof(uint64_t),
+               "os_usb_msc_port.sync_storage size mismatch");
 _Static_assert((offsetof(struct os_usb_msc_port, sync_storage) %
                  _Alignof(uint64_t)) == 0u,
                "os_usb_msc_port.sync_storage must be 8-byte aligned");

@@ -3,10 +3,7 @@
 
 #ifdef __NuttX__
 #  include <nuttx/config.h>
-#endif
-
-#if defined(__NuttX__) && defined(CONFIG_SMP)
-#  error "nuttx/drivers/typed requires CONFIG_SMP=n (UP interrupt-masked spinlocks)"
+#  include <limits.h>
 #endif
 
 #include <assert.h>
@@ -22,6 +19,69 @@
 
 #ifndef DEBUGASSERT
 #  define DEBUGASSERT(expr) assert(expr)
+#endif
+
+/* Strict ISO C11 static synchronization initializers across NuttX SMP/UP
+ * spinlock/semaphore/mutex feature matrices and Host test builds.
+ */
+#if defined(CONFIG_SPINLOCK) && defined(CONFIG_TICKET_SPINLOCK)
+#  define OS_TYPED_SPINLOCK_STATIC_INIT { 0u, 0u }
+#elif !defined(__NuttX__)
+#  define OS_TYPED_SPINLOCK_STATIC_INIT { 0u }
+#else
+#  define OS_TYPED_SPINLOCK_STATIC_INIT SP_UNLOCKED
+#endif
+
+#ifdef __NuttX__
+#  ifdef CONFIG_CUSTOM_SEMAPHORE_MAXVALUE
+#    define OS_TYPED_SEM_INIT_MAXVAL_ , .maxvalue = SEM_VALUE_MAX
+#  else
+#    define OS_TYPED_SEM_INIT_MAXVAL_
+#  endif
+#  ifdef CONFIG_PRIORITY_INHERITANCE
+#    if CONFIG_SEM_PREALLOCHOLDERS > 0
+#      define OS_TYPED_SEM_INIT_PI_ , .hhead = NULL
+#    else
+#      define OS_TYPED_SEM_INIT_PI_ , .holder = SEMHOLDER_INITIALIZER
+#    endif
+#  else
+#    define OS_TYPED_SEM_INIT_PI_
+#  endif
+#  ifdef CONFIG_PRIORITY_PROTECT
+#    define OS_TYPED_SEM_INIT_PP_ , .ceiling = 0u, .saved = 0u
+#  else
+#    define OS_TYPED_SEM_INIT_PP_
+#  endif
+#  define OS_TYPED_SEM_STATIC_INIT_RAW_(val_init, f) \
+     { \
+       .val = val_init, \
+       .flags = (uint8_t)(f), \
+       .waitlist = SEM_WAITLIST_INITIALIZER \
+       OS_TYPED_SEM_INIT_MAXVAL_ \
+       OS_TYPED_SEM_INIT_PI_ \
+       OS_TYPED_SEM_INIT_PP_ \
+     }
+#  define OS_TYPED_SEM_STATIC_INIT(c, f) \
+     OS_TYPED_SEM_STATIC_INIT_RAW_({ .semcount = (int32_t)(c) }, (f))
+#  if defined(CONFIG_LIBC_MUTEX_BACKTRACE) && CONFIG_LIBC_MUTEX_BACKTRACE > 0
+#    define OS_TYPED_MUTEX_STATIC_INIT \
+       { \
+         .sem = OS_TYPED_SEM_STATIC_INIT_RAW_( \
+           { .mholder = NXSEM_NO_MHOLDER }, \
+           SEM_TYPE_MUTEX | SEM_PRIO_INHERIT), \
+         .backtrace = { NULL } \
+       }
+#  else
+#    define OS_TYPED_MUTEX_STATIC_INIT \
+       { \
+         .sem = OS_TYPED_SEM_STATIC_INIT_RAW_( \
+           { .mholder = NXSEM_NO_MHOLDER }, \
+           SEM_TYPE_MUTEX | SEM_PRIO_INHERIT) \
+       }
+#  endif
+#else
+#  define OS_TYPED_SEM_STATIC_INIT(c, f) { { (uintptr_t)(c), 0u } }
+#  define OS_TYPED_MUTEX_STATIC_INIT     NXMUTEX_INITIALIZER
 #endif
 
 static inline os_result os_typed_res(uint16_t code,
@@ -122,11 +182,12 @@ typedef enum os_typed_wait_outcome
 
 typedef struct os_typed_waiter
 {
-  struct os_typed_waiter *next;    /* Queue link when linked; ready-list link when harvested */
-  sem_t                   sem;     /* Stack-local SEM_PRIO_NONE; init/destroy outside lock */
-  uintptr_t               tag;     /* Optional filter key; 0 = untagged */
-  uint8_t                 outcome; /* os_typed_wait_outcome; != NONE <=> harvested */
-  bool                    linked;  /* true <=> currently linked in a queue or gate */
+  struct os_typed_waiter *next;      /* Queue link when linked; ready-list link when harvested */
+  sem_t                   sem;       /* Stack-local SEM_PRIO_NONE; init/destroy outside lock */
+  uintptr_t               tag;       /* Optional filter key; 0 = untagged */
+  uint8_t                 outcome;   /* os_typed_wait_outcome; != NONE <=> harvested */
+  bool                    linked;    /* true <=> currently linked in a queue or gate */
+  uint8_t                 post_done; /* 1u (RELEASE) once os_typed_wq_post completes nxsem_post */
 } os_typed_waiter;
 
 typedef struct os_typed_wait_queue
@@ -137,6 +198,19 @@ typedef struct os_typed_wait_queue
 static inline bool os_typed_waiter_is_harvested(const os_typed_waiter *w)
 {
   return w != NULL && w->outcome != (uint8_t)OS_TYPED_WAIT_NONE;
+}
+
+static inline void os_typed_waiter_wait_post_done(const os_typed_waiter *w)
+{
+  if (w == NULL)
+    {
+      return;
+    }
+
+  while (__atomic_load_n(&w->post_done, __ATOMIC_ACQUIRE) == 0u)
+    {
+      os_typed_cpu_relax();
+    }
 }
 
 bool os_typed_waiter_init(os_typed_waiter *w, uintptr_t tag);
@@ -363,13 +437,8 @@ typedef struct os_typed_registry
   bool                resetting;
 } os_typed_registry;
 
-#ifdef __NuttX__
-#  define OS_TYPED_REGISTRY_INIT \
-     { SP_UNLOCKED, NULL, { NULL }, { { NULL }, 0u }, 0u, 0u, false }
-#else
-#  define OS_TYPED_REGISTRY_INIT \
-     { { 0u }, NULL, { NULL }, { { NULL }, 0u }, 0u, 0u, false }
-#endif
+#define OS_TYPED_REGISTRY_INIT \
+  { OS_TYPED_SPINLOCK_STATIC_INIT, NULL, { NULL }, { { NULL }, 0u }, 0u, 0u, false }
 
 bool os_typed_dev_is_ready_acq(const uint8_t *slot_state);
 
@@ -460,9 +529,15 @@ os_result os_typed_session_acquire_op(os_typed_session *s,
 void os_typed_session_release_op(os_typed_session *s);
 bool os_typed_session_try_enter_op_locked(os_typed_session *s);
 os_typed_waiter *os_typed_session_leave_op_locked(os_typed_session *s);
-os_result os_typed_session_abort(os_typed_session *s,
+typedef os_typed_waiter *(*os_typed_session_abort_hook_fn)(
+  os_typed_session *sess,
+  os_typed_cb_ctx *ctx);
+
+os_result os_typed_session_abort(os_typed_session *sess,
                                  uint32_t handle_u32,
-                                 uint8_t domain);
+                                 uint8_t domain,
+                                 os_typed_session_abort_hook_fn hook_locked,
+                                 os_typed_cb_ctx *hook_ctx);
 os_result os_typed_session_begin_close_locked(os_typed_session *s,
                                               uint32_t handle_u32,
                                               uint8_t domain);

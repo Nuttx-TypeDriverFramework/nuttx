@@ -139,6 +139,10 @@ static os_result sdmmc_begin_media_op(os_sdmmc_slot *slot, bool *out_wp,
       sdmmc_clear_abort_locked(slot, priv, false);
       res = sdmmc_res(OS_CANCELLED);
     }
+  else if ((priv->flags & SDMMC_FLAG_DMA_UNQUIESCED) != 0u)
+    {
+      res = sdmmc_res(OS_IO_ERROR);
+    }
   spin_unlock_irqrestore(&priv->lock, flags);
   if (res.code != OS_OK)
     {
@@ -270,6 +274,7 @@ static os_result sdmmc_enumerate_card(os_sdmmc_slot *slot,
   res = sdmmc_init_sd(slot, deadline, staged_info, &sd_no_resp);
   if (res.code != OS_OK && res.code != OS_CANCELLED &&
       res.code != OS_MEDIA_CHANGED &&
+      !sdmmc_flag_test(slot, SDMMC_FLAG_DMA_UNQUIESCED) &&
       (sd_no_resp || res.code == OS_NO_MEDIA || res.code == OS_TIMEOUT) &&
       sdmmc_check_deadline(slot, deadline).code == OS_OK)
     {
@@ -333,6 +338,7 @@ static os_result sdmmc_block_open(os_block_backend *hw, os_deadline deadline,
       return sdmmc_norm_res(res);
     }
 
+  sdmmc_flag_update(slot, SDMMC_FLAG_DMA_UNQUIESCED, false);
   sdmmc_flag_update(slot, SDMMC_FLAG_BUS_ACQUIRED, true);
   res = sdmmc_require_present(slot, &wp, true);
   if (res.code != OS_OK)
@@ -357,6 +363,12 @@ static os_result sdmmc_block_open(os_block_backend *hw, os_deadline deadline,
   if (!SDMMC_IS_LIVE(SDMMC_LD(&priv->state)))
     {
       res = sdmmc_res(OS_UNAVAILABLE);
+      spin_unlock_irqrestore(&priv->lock, flags);
+      goto fail_rollback;
+    }
+  if ((priv->flags & SDMMC_FLAG_DMA_UNQUIESCED) != 0u)
+    {
+      res = sdmmc_res(OS_IO_ERROR);
       spin_unlock_irqrestore(&priv->lock, flags);
       goto fail_rollback;
     }
@@ -527,6 +539,7 @@ static os_result sdmmc_block_probe_media(os_block_backend *hw,
   bool present = false;
   bool wp = false;
   bool bus_on;
+  bool dma_unquiesced;
   bool was_init;
   bool is_init;
   bool ro;
@@ -538,12 +551,19 @@ static os_result sdmmc_block_probe_media(os_block_backend *hw,
       return sdmmc_res(OS_UNAVAILABLE);
     }
   bus_on = (priv->flags & SDMMC_FLAG_BUS_ACQUIRED) != 0u;
+  dma_unquiesced = (priv->flags & SDMMC_FLAG_DMA_UNQUIESCED) != 0u;
   was_init = SDMMC_LD(&slot->card_initialized);
   rca_snap = slot->rca;
   spin_unlock_irqrestore(&priv->lock, flags);
 
   if (bus_on)
     {
+      if (allow_bus_xfer && dma_unquiesced)
+        {
+          os_typed_drain_leave(&priv->notify_ref, &priv->lock);
+          return sdmmc_res(OS_IO_ERROR);
+        }
+
       res = sdmmc_read_slot_signals(slot, &present, &wp);
       if (res.code != OS_OK)
         {

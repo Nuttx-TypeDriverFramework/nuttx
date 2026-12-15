@@ -50,7 +50,7 @@ _Static_assert(CONFIG_OS_CONSOLE_MAX_POLLWAITERS > 0,
     .c_cflag = CS8 | CREAD | CLOCAL, .c_lflag = ECHO | ICANON, \
     .c_speed = B115200 }
 
-/* Lock order: tx_lock -> rx_lock -> poll_lock.
+/* Lock order: tx_lock -> rx_lock -> enter_critical_section() -> lowputc_lock.
  * Invariant: handed_off == true (release/acquire) guarantees ops != NULL,
  * required ops (open_device, close, write, read) != NULL, and handle != 0u
  * while holding tx_lock or rx_lock (permanently after handoff on NuttX).
@@ -59,7 +59,7 @@ struct os_console_state
 {
   mutex_t            tx_lock;
   mutex_t            rx_lock;
-  spinlock_t         poll_lock;
+  spinlock_t         lowputc_lock;
   sem_t              rx_sem;
   struct termios     tc;
   tcflag_t           oflag;
@@ -92,19 +92,15 @@ static void console_on_rx_ready(os_console_rx_listener *self);
 
 static struct os_console_state g_console =
 {
-  .tx_lock    = NXMUTEX_INITIALIZER,
-  .rx_lock    = NXMUTEX_INITIALIZER,
-  .poll_lock  = SP_UNLOCKED,
-#ifdef NXSEM_INITIALIZER
-  .rx_sem     = NXSEM_INITIALIZER(0, SEM_PRIO_NONE),
-#else
-  .rx_sem     = SEM_INITIALIZER(0),
-#endif
-  .tc         = CONSOLE_DEFAULT_TERMIOS,
-  .oflag      = CONSOLE_DEFAULT_OFLAG,
-  .handed_off = false,
+  .tx_lock      = OS_TYPED_MUTEX_STATIC_INIT,
+  .rx_lock      = OS_TYPED_MUTEX_STATIC_INIT,
+  .lowputc_lock = OS_TYPED_SPINLOCK_STATIC_INIT,
+  .rx_sem       = OS_TYPED_SEM_STATIC_INIT(0, SEM_PRIO_NONE),
+  .tc           = CONSOLE_DEFAULT_TERMIOS,
+  .oflag        = CONSOLE_DEFAULT_OFLAG,
+  .handed_off   = false,
 #ifdef CONFIG_OS_CONSOLE
-  .rx_listener = { .on_rx_ready = console_on_rx_ready },
+  .rx_listener  = { .on_rx_ready = console_on_rx_ready },
 #endif
 };
 
@@ -124,7 +120,8 @@ static void console_lowputc(const char *buf, size_t len,
 {
 #ifdef CONFIG_ARCH_LOWPUTC
   irqstate_t flags = 0u;
-  bool per_char_irq;
+  bool panic;
+  bool per_char_lock;
   char prev = '\0';
 
   if (buf == NULL || len == 0u)
@@ -132,35 +129,60 @@ static void console_lowputc(const char *buf, size_t len,
       return;
     }
 
-  per_char_irq = !up_interrupt_context() && !OSINIT_IS_PANIC();
-  if (!per_char_irq)
+  panic = OSINIT_IS_PANIC();
+  per_char_lock = !panic && !up_interrupt_context();
+  if (panic)
     {
       flags = up_irq_save();
     }
+  else if (!per_char_lock)
+    {
+      flags = spin_lock_irqsave(&g_console.lowputc_lock);
+#  ifdef CONFIG_OS_CONSOLE
+      if (__atomic_load_n(&g_console.handoff_in_progress, __ATOMIC_ACQUIRE))
+        {
+          spin_unlock_irqrestore(&g_console.lowputc_lock, flags);
+          return;
+        }
+#  endif
+    }
+
   for (size_t i = 0u; i < len; i++)
     {
       char ch = buf[i];
       bool cr = crlf_dedup ? (ch == '\n' && prev != '\r')
                            : ((oflag & OPOST) != 0u &&
                               console_format_tx_char(&ch, oflag));
-      if (per_char_irq)
+      if (per_char_lock)
         {
-          flags = up_irq_save();
+          flags = spin_lock_irqsave(&g_console.lowputc_lock);
+#  ifdef CONFIG_OS_CONSOLE
+          if (__atomic_load_n(&g_console.handoff_in_progress, __ATOMIC_ACQUIRE))
+            {
+              spin_unlock_irqrestore(&g_console.lowputc_lock, flags);
+              return;
+            }
+#  endif
         }
       if (cr)
         {
           up_putc((unsigned char)'\r');
         }
       up_putc((unsigned char)ch);
-      if (per_char_irq)
+      if (per_char_lock)
         {
-          up_irq_restore(flags);
+          spin_unlock_irqrestore(&g_console.lowputc_lock, flags);
         }
       prev = ch;
     }
-  if (!per_char_irq)
+
+  if (panic)
     {
       up_irq_restore(flags);
+    }
+  else if (!per_char_lock)
+    {
+      spin_unlock_irqrestore(&g_console.lowputc_lock, flags);
     }
 #else
   (void)buf;
@@ -363,9 +385,11 @@ static void console_wake_rx_waiters(struct os_console_state *con)
   irqstate_t flags;
 
   console_signal_rx_sem();
-  flags = spin_lock_irqsave(&con->poll_lock);
+  flags = enter_critical_section();
+  sched_lock();
   poll_notify(con->fds, CONFIG_OS_CONSOLE_MAX_POLLWAITERS, POLLIN);
-  spin_unlock_irqrestore(&con->poll_lock, flags);
+  sched_unlock();
+  leave_critical_section(flags);
 }
 
 static void console_on_rx_ready(os_console_rx_listener *self)
@@ -936,7 +960,8 @@ static int console_poll(FAR struct file *filep, FAR struct pollfd *fds,
       return -ENOSYS;
     }
 
-  flags = spin_lock_irqsave(&g_console.poll_lock);
+  flags = enter_critical_section();
+  sched_lock();
   if (!setup)
     {
       if (fds->priv != NULL)
@@ -952,7 +977,8 @@ static int console_poll(FAR struct file *filep, FAR struct pollfd *fds,
             }
           fds->priv = NULL;
         }
-      spin_unlock_irqrestore(&g_console.poll_lock, flags);
+      sched_unlock();
+      leave_critical_section(flags);
       return 0;
     }
 
@@ -969,10 +995,12 @@ static int console_poll(FAR struct file *filep, FAR struct pollfd *fds,
   if (slot_idx < 0)
     {
       fds->priv = NULL;
-      spin_unlock_irqrestore(&g_console.poll_lock, flags);
+      sched_unlock();
+      leave_critical_section(flags);
       return -EBUSY;
     }
-  spin_unlock_irqrestore(&g_console.poll_lock, flags);
+  sched_unlock();
+  leave_critical_section(flags);
 
 #ifdef CONFIG_OS_CONSOLE
   if (nxmutex_lock(&g_console.rx_lock) >= 0)
@@ -985,12 +1013,14 @@ static int console_poll(FAR struct file *filep, FAR struct pollfd *fds,
     }
 #endif
 
-  flags = spin_lock_irqsave(&g_console.poll_lock);
+  flags = enter_critical_section();
+  sched_lock();
   if (g_console.fds[slot_idx] == fds)
     {
       poll_notify(&g_console.fds[slot_idx], 1, eventset);
     }
-  spin_unlock_irqrestore(&g_console.poll_lock, flags);
+  sched_unlock();
+  leave_critical_section(flags);
   return 0;
 }
 
@@ -1124,6 +1154,15 @@ os_result os_console_late_initialize(void)
       res = os_plat_res(OS_CONFIG_CONFLICT);
       goto out;
     }
+
+  /* Quiesce any peer-CPU console_lowputc() currently outputting via up_putc()
+   * before opening the typed console transport; subsequent console_lowputc()
+   * acquisitions observe handoff_in_progress == true inside lowputc_lock.
+   */
+  {
+    irqstate_t flags = spin_lock_irqsave(&g_console.lowputc_lock);
+    spin_unlock_irqrestore(&g_console.lowputc_lock, flags);
+  }
 
   memset(&caps, 0, sizeof(caps));
   memset(&g_console.transport_ctx, 0, sizeof(g_console.transport_ctx));

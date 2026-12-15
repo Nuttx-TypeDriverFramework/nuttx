@@ -3184,9 +3184,10 @@ static os_result rt_sd_xfer_poll(os_sdmmc_hc_backend *hc,
   return OS_RESULT_OK;
 }
 
-static void rt_sd_abort_halt(os_sdmmc_hc_backend *hc)
+static bool rt_sd_abort_halt(os_sdmmc_hc_backend *hc)
 {
   (void)hc;
+  return true;
 }
 
 static void rt_sd_wake_waiters(os_sdmmc_hc_backend *hc)
@@ -5277,11 +5278,13 @@ static os_result r3_usb_fn_class_setup(os_usb_function *fn,
 
 static void r3_usb_fn_on_ep_in_done(os_usb_function *fn,
                                     uint8_t ep_in,
+                                    uint32_t ep_gen,
                                     uint32_t xferred,
                                     os_result status)
 {
   r3_usb_test_fn *f = OS_CONTAINER_OF(fn, r3_usb_test_fn, base);
   (void)ep_in;
+  (void)ep_gen;
   (void)xferred;
   (void)status;
   f->ep_in_calls++;
@@ -5290,11 +5293,13 @@ static void r3_usb_fn_on_ep_in_done(os_usb_function *fn,
 
 static void r3_usb_fn_on_ep_out_done(os_usb_function *fn,
                                      uint8_t ep_out,
+                                     uint32_t ep_gen,
                                      uint32_t xferred,
                                      os_result status)
 {
   r3_usb_test_fn *f = OS_CONTAINER_OF(fn, r3_usb_test_fn, base);
   (void)ep_out;
+  (void)ep_gen;
   (void)xferred;
   (void)status;
   f->ep_out_calls++;
@@ -5539,13 +5544,21 @@ static int test_r3_usb_dev_reset_quiesce_notify_and_fn_unregister(void)
 
         if (cb_kind == 0u)
           {
+            uint8_t tx_buf[16];
+            memset(tx_buf, 0xA5, sizeof(tx_buf));
             TEST_CHECK(rt_usb_ep_open(udc.port, &fn->base, 0x81u,
                                           OS_USB_EP_TYPE_BULK, 64u).code == OS_OK);
+            TEST_CHECK(rt_usb_ep_tx(udc.port, 0x81u, tx_buf, 16u).code ==
+                       OS_OK);
           }
         else if (cb_kind == 1u)
           {
+            uint8_t rx_buf[16];
+            memset(rx_buf, 0, sizeof(rx_buf));
             TEST_CHECK(rt_usb_ep_open(udc.port, &fn->base, 0x01u,
                                           OS_USB_EP_TYPE_BULK, 64u).code == OS_OK);
+            TEST_CHECK(rt_usb_ep_rx(udc.port, 0x01u, rx_buf, 16u).code ==
+                       OS_OK);
           }
         else if (cb_kind == 3u)
           {
@@ -8067,22 +8080,26 @@ static void r5_usb_fn_ep_clear_halt(os_usb_function *fn, uint8_t ep_addr)
 
 static void r5_usb_fn_ep_in_done(os_usb_function *fn,
                                  uint8_t ep_in,
+                                 uint32_t ep_gen,
                                  uint32_t xferred,
                                  os_result status)
 {
   (void)fn;
   (void)ep_in;
+  (void)ep_gen;
   (void)xferred;
   (void)status;
 }
 
 static void r5_usb_fn_ep_out_done(os_usb_function *fn,
                                   uint8_t ep_out,
+                                  uint32_t ep_gen,
                                   uint32_t xferred,
                                   os_result status)
 {
   (void)fn;
   (void)ep_out;
+  (void)ep_gen;
   (void)xferred;
   (void)status;
 }
@@ -9454,11 +9471,13 @@ static os_result r6_usb_fn_class_setup(os_usb_function *fn,
 
 static void r6_usb_fn_on_ep_in_done(os_usb_function *fn,
                                     uint8_t ep_in,
+                                    uint32_t ep_gen,
                                     uint32_t xferred,
                                     os_result status)
 {
   r6_usb_fn *f = OS_CONTAINER_OF(fn, r6_usb_fn, base);
   (void)ep_in;
+  (void)ep_gen;
   (void)xferred;
   (void)status;
   __atomic_fetch_add(&f->ep_in_done_calls, 1u, __ATOMIC_RELAXED);
@@ -9471,11 +9490,13 @@ static void r6_usb_fn_on_ep_in_done(os_usb_function *fn,
 
 static void r6_usb_fn_on_ep_out_done(os_usb_function *fn,
                                      uint8_t ep_out,
+                                     uint32_t ep_gen,
                                      uint32_t xferred,
                                      os_result status)
 {
   r6_usb_fn *f = OS_CONTAINER_OF(fn, r6_usb_fn, base);
   (void)ep_out;
+  (void)ep_gen;
   (void)xferred;
   (void)status;
   __atomic_fetch_add(&f->ep_out_done_calls, 1u, __ATOMIC_RELAXED);
@@ -10097,13 +10118,16 @@ static test_thread_ret_t TEST_THREAD_CALL r6_usb_hammer_worker(void *arg)
   ctx->stall1_res = rt_usb_ep_stall(ctx->port, 0x81u, true);
   rt_usb_ep_abort(ctx->port, 0x80u);
   rt_usb_ep_abort(ctx->port, 0x00u);
+  ctx->open1_res = rt_usb_ep_open(ctx->port, ctx->fn, 0x81u,
+                                      OS_USB_EP_TYPE_BULK, 64u);
+  __atomic_store_n(&ctx->ep_ops_done, true, __ATOMIC_RELEASE);
+  /* Non-EP0 abort/close wait on the STOPPING teardown barrier until stop()
+   * returns, issuing zero concurrent or post-stop HW ops.
+   */
   rt_usb_ep_abort(ctx->port, 0x81u);
   rt_usb_ep_abort(ctx->port, 0x01u);
   rt_usb_ep_close(ctx->port, 0x81u);
   rt_usb_ep_close(ctx->port, 0x01u);
-  ctx->open1_res = rt_usb_ep_open(ctx->port, ctx->fn, 0x81u,
-                                      OS_USB_EP_TYPE_BULK, 64u);
-  __atomic_store_n(&ctx->ep_ops_done, true, __ATOMIC_RELEASE);
   ctx->unreg_res = os_usb_dev_unregister_function(ctx->port, ctx->fn);
   __atomic_store_n(&ctx->unreg_done, true, __ATOMIC_RELEASE);
   return TEST_THREAD_RET_ZERO;
@@ -10453,6 +10477,7 @@ static int test_r6_usb_dev_r6_bugs_1_to_8(void)
     os_usb_udc_on_reset(udc.port, OS_USB_SPEED_FULL);
     TEST_CHECK(rt_usb_ep_open(udc.port, &fn.base, 0x81u,
                                   OS_USB_EP_TYPE_BULK, 64u).code == OS_OK);
+    TEST_CHECK(rt_usb_ep_tx(udc.port, 0x81u, NULL, 0u).code == OS_OK);
 
     /* Part 2a: SETUP #2 arrives while unregister_function drains bus_ref */
     rt_usb_enter_configured(udc.port, setup_dma_buf);
@@ -10695,6 +10720,11 @@ static int test_r6_usb_dev_r6_bugs_1_to_8(void)
     aborts_before = __atomic_load_n(&udc.ep_abort_calls, __ATOMIC_ACQUIRE);
     closes_before = __atomic_load_n(&udc.ep_close_calls, __ATOMIC_ACQUIRE);
 
+    /* SMP v3 RESETTING (!ep_teardown_active): EP0 calls remain ignored, while
+     * non-EP0 abort/close immediately invoke hw->ops->ep_abort() to halt HW DMA
+     * without closing slots or stealing DMA mappings (owned by unregister /
+     * reset_pass2()).
+     */
     rt_usb_ep_abort(udc.port, 0x80u);
     rt_usb_ep_abort(udc.port, 0x00u);
     rt_usb_ep_abort(udc.port, 0x81u);
@@ -10702,7 +10732,7 @@ static int test_r6_usb_dev_r6_bugs_1_to_8(void)
     rt_usb_ep_close(udc.port, 0x81u);
     rt_usb_ep_close(udc.port, 0x01u);
     TEST_CHECK(__atomic_load_n(&udc.ep_abort_calls, __ATOMIC_ACQUIRE) ==
-               aborts_before);
+               aborts_before + 4u);
     TEST_CHECK(__atomic_load_n(&udc.ep_close_calls, __ATOMIC_ACQUIRE) ==
                closes_before);
 
@@ -10714,7 +10744,7 @@ static int test_r6_usb_dev_r6_bugs_1_to_8(void)
     TEST_CHECK(os_usb_dev_unregister_function(udc.port, &fn.base).code == OS_OK);
 
     TEST_CHECK(__atomic_load_n(&udc.ep_abort_calls, __ATOMIC_ACQUIRE) ==
-               aborts_before + 2u);
+               aborts_before + 6u);
     TEST_CHECK(__atomic_load_n(&udc.ep_close_calls, __ATOMIC_ACQUIRE) ==
                closes_before + 2u);
     TEST_CHECK(udc.port->ep0_out_fn == NULL);
@@ -10734,7 +10764,7 @@ static int test_r6_usb_dev_r6_bugs_1_to_8(void)
     TEST_CHECK(test_thread_join(reset_th));
     TEST_CHECK(__atomic_load_n(&udc.stop_calls, __ATOMIC_ACQUIRE) == 1u);
     TEST_CHECK(__atomic_load_n(&udc.ep_abort_calls, __ATOMIC_ACQUIRE) ==
-               aborts_before + 4u);
+               aborts_before + 8u);
     TEST_CHECK(__atomic_load_n(&udc.ep_close_calls, __ATOMIC_ACQUIRE) ==
                closes_before + 2u);
     TEST_CHECK(__atomic_load_n(&udc.post_stop_active_hw_ops,

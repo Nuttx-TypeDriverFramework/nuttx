@@ -108,7 +108,11 @@ typedef struct os_jpeg_encode_rgb_req
 
 typedef struct os_jpeg_backend_ops
 {
-  /* Optional lifecycle hooks under lifecycle_lock (open_count 0->1 / 1->0) */
+  /* Optional lifecycle hooks under lifecycle_lock (open_count 0->1 / 1->0).
+   * SMP Backend IRQ-Quiesce Contract (see platform.h): session_close() MUST
+   * mask affected hardware IRQ source(s) and invoke
+   * os_device_irq_synchronize_all(dev) before returning.
+   */
   os_result (*session_open)(os_jpeg_backend *backend);
   void      (*session_close)(os_jpeg_backend *backend);
 
@@ -139,16 +143,21 @@ typedef struct os_jpeg_backend_ops
 
   /* Optional ISR-safe wakeup hook invoked unlocked (no family spinlock held,
    * device pinned by lifecycle_ref) after os_jpeg_abort() latches cancel state:
-   * MUST NOT store sticky cancel state; only wakes any blocked backend
-   * semaphore (< 5 us latency).
+   * MUST NOT store sticky cancel state and MUST NOT invoke
+   * os_device_irq_synchronize_all(dev); strictly non-blocking (< 5 us latency,
+   * waking blocked backend semaphore only; cross-CPU IRQ quiesce is handled by
+   * thread-context abort_hw() and session_close()).
    */
   void      (*signal_abort)(os_jpeg_backend *backend);
 
   /* Required, idempotent, thread context ONLY, NO spinlock held, IRQs enabled:
    * unconditionally invoked by jpeg.c after any non-OS_OK job exit (cancel,
-   * timeout, consumer error, HW/DMA error) or active reset. Must quiesce all
-   * hardware/DMA activity before jpeg.c unmaps os_surface or releases hw_owner.
-   * Return OS_TIMEOUT (detail OS_JPEG_ERR_ABORT_TIMEOUT) if engine fails to stop.
+   * timeout, consumer error, HW/DMA error) or active reset. Per SMP Backend
+   * IRQ-Quiesce Contract (platform.h), MUST mask affected hardware IRQ
+   * source(s), stop hardware/DMA activity, and invoke
+   * os_device_irq_synchronize_all(dev) before jpeg.c unmaps os_surface or
+   * releases hw_owner. Return OS_TIMEOUT (detail OS_JPEG_ERR_ABORT_TIMEOUT) if
+   * engine fails to stop.
    */
   os_result (*abort_hw)(os_jpeg_backend *backend);
 } os_jpeg_backend_ops;

@@ -51,6 +51,8 @@ typedef struct os_usb_ep_slot
   os_usb_function *owner;
   os_dma_mapping   dma;
   bool             hw_open;
+  bool             xfer_active;
+  uint8_t          aborting;
   uint32_t         xfer_len;
   uint32_t         open_gen;
   uint32_t         halt_seq;

@@ -54,12 +54,18 @@ typedef struct os_usb_function os_usb_function;
 typedef struct os_usb_udc_backend_ops
 {
   os_result (*start)(os_usb_udc_backend *hw, uintptr_t setup_dma_addr);
+  /* Thread-context teardown hook: under CONFIG_SMP=y, MUST mask hardware IRQ
+   * sources and invoke os_device_irq_synchronize_all(dev) before returning.
+   */
   void      (*stop)(os_usb_udc_backend *hw);
   /* Controller & endpoint hooks below (set_address through ep_abort):
    * - Invoked by usb_dev.c while holding the controller IRQ-safe spinlock.
-   * - MUST be strictly non-blocking and MUST NOT synchronously re-enter
+   * - MUST be strictly non-blocking, MUST NOT invoke
+   *   os_device_irq_synchronize_all(dev), and MUST NOT synchronously re-enter
    *   os_usb_udc_on_* upcalls (matching real hardware IRQ-masked semantics
    *   where completion ISRs fire only after leaving the critical section).
+   * - For ep_abort(), cross-CPU IRQ quiesce is performed strictly by the
+   *   thread-context callers (usb_dev_ep_stop_one / quiesce_and_stop_hw).
    */
   os_result (*set_address)(os_usb_udc_backend *hw, uint8_t addr);
   os_result (*ep0_arm_setup)(os_usb_udc_backend *hw, uintptr_t setup_dma_addr);
@@ -120,12 +126,14 @@ typedef struct os_usb_function_ops
                            uint8_t *data,
                            uint32_t data_len,
                            uint32_t *out_len);
-  void      (*on_ep_in_done)(os_usb_function *fn,
-                             uint8_t ep_in,
+  void      (*on_ep_in_done)(struct os_usb_function *fn,
+                             uint8_t ep_addr,
+                             uint32_t ep_gen,
                              uint32_t xferred,
                              os_result status);
-  void      (*on_ep_out_done)(os_usb_function *fn,
-                              uint8_t ep_out,
+  void      (*on_ep_out_done)(struct os_usb_function *fn,
+                              uint8_t ep_addr,
+                              uint32_t ep_gen,
                               uint32_t xferred,
                               os_result status);
   void      (*on_ep_clear_halt)(os_usb_function *fn, uint8_t ep_addr);
@@ -141,7 +149,11 @@ struct os_usb_function
 };
 
 /* UDC backend registration and serialized ISR-upcall entrypoints.
- * Backends MUST serialize all os_usb_udc_on_*() upcalls per controller port.
+ * Backends (including CONFIG_SMP=y UDC backends) MUST serialize ALL
+ * os_usb_udc_on_*() upcalls per controller port (never narrowing serialization
+ * to bus/EP0 upcalls only), and MUST NOT hold any spinlock across
+ * os_usb_udc_on_*() because usb_dev.c invokes fn->ops->*, DMA ops, and
+ * usb_dev_notify_events() unlocked.
  */
 
 os_result os_usb_dev_register_device(const os_device_desc *dev,

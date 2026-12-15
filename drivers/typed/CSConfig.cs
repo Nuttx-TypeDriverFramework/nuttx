@@ -9,7 +9,7 @@ internal sealed class TypedMenu : Menu
 
     internal TypedMenu()
     {
-        if (Symbols.BuildFlat.Value && !Symbols.Smp.Value)
+        if (Symbols.BuildFlat.Value)
         {
             TypedDriverFramework = this.Config<bool>("TYPED_DRIVER_FRAMEWORK")
                 .Prompt("C typed device and driver framework")

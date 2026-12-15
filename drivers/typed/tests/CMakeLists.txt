@@ -603,6 +603,33 @@ typed_add_host_test(
   LIBS typed_firmware_core
 )
 
+add_library(typed_firmware_core_smp STATIC ${TYPED_FAMILY_SRCS})
+target_link_libraries(typed_firmware_core_smp PUBLIC typed_host_base)
+target_include_directories(typed_firmware_core_smp PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/wqueue_host_include"
+)
+target_compile_definitions(typed_firmware_core_smp PRIVATE
+  CONFIG_SMP=1
+)
+
+typed_add_host_test(
+  NAME typed_smp_concurrency
+  SOURCES
+    test_smp_concurrency.c
+    console_host_tu.c
+  LIBS typed_firmware_core_smp
+)
+target_include_directories(typed_smp_concurrency BEFORE PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/console_host_include"
+)
+target_compile_definitions(typed_smp_concurrency PRIVATE
+  CONFIG_SMP=1
+  CONFIG_OS_CONSOLE=1
+  CONFIG_DEV_CONSOLE=1
+  CONFIG_ARCH_LOWPUTC=1
+  CONFIG_SYSLOG_REGISTER=1
+)
+
 set(STM32H7_TESTS_DIR "${REPO_ROOT}/modules/ST/soc/stm32/h7/tests")
 set(STM32H7_NATIVE_DIR "${REPO_ROOT}/modules/ST/soc/stm32/h7/native")
 
@@ -628,6 +655,7 @@ if(EXISTS "${STM32H7_TESTS_DIR}/test_stm32h7_redteam_regressions.c")
       "${STM32H7_TESTS_DIR}/test_h7_boot_core.c"
       "${STM32H7_TESTS_DIR}/test_h7_storage_dma.c"
       "${STM32H7_TESTS_DIR}/test_h7_bus_net_usb.c"
+      "${STM32H7_TESTS_DIR}/test_h7_usb_device.c"
       "${STM32H7_TESTS_DIR}/test_h7_analog_tim.c"
       "${STM32H7_TESTS_DIR}/test_h7_gfx_rtc_wdt.c"
       "${NUTTX_DIR}/drivers/typed/core/core.c"

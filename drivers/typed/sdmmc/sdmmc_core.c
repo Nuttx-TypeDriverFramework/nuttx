@@ -572,7 +572,7 @@ static os_result sdmmc_exec_poll_xfer(os_sdmmc_slot *slot, os_sdmmc_cmd *cmd,
 
   if (res.code != OS_OK)
     {
-      slot->hc->ops->abort_halt(slot->hc);
+      (void)slot->hc->ops->abort_halt(slot->hc);
       return res;
     }
 
@@ -582,11 +582,26 @@ static os_result sdmmc_exec_poll_xfer(os_sdmmc_slot *slot, os_sdmmc_cmd *cmd,
                                  &slot->abort_requested);
   if (res.code != OS_OK)
     {
-      slot->hc->ops->abort_halt(slot->hc);
+      (void)slot->hc->ops->abort_halt(slot->hc);
       return sdmmc_is_aborted(slot) ? sdmmc_abort_status(slot)
                                     : sdmmc_norm_res(res);
     }
   return OS_RESULT_OK;
+}
+
+static void sdmmc_abort_halt_track(os_sdmmc_slot *slot, bool track_dma,
+                                   bool *out_quiesced)
+{
+  bool halted = slot->hc->ops->abort_halt(slot->hc);
+
+  if (!halted && track_dma)
+    {
+      sdmmc_flag_update(slot, SDMMC_FLAG_DMA_UNQUIESCED, true);
+    }
+  if (out_quiesced != NULL)
+    {
+      *out_quiesced = halted;
+    }
 }
 
 static os_result sdmmc_run_async_xfer(os_sdmmc_slot *slot, os_sdmmc_cmd *cmd,
@@ -594,7 +609,7 @@ static os_result sdmmc_run_async_xfer(os_sdmmc_slot *slot, os_sdmmc_cmd *cmd,
                                       uint8_t *rx_buf, uintptr_t safe_dma_addr,
                                       bool is_rx, uint32_t byte_len,
                                       uint8_t blk_log2, uint32_t timeout_ms,
-                                      os_deadline deadline)
+                                      os_deadline deadline, bool *out_quiesced)
 {
   sdmmc_sync_priv *priv = sdmmc_slot_priv(slot);
   os_result wait_res = OS_RESULT_OK;
@@ -602,6 +617,10 @@ static os_result sdmmc_run_async_xfer(os_sdmmc_slot *slot, os_sdmmc_cmd *cmd,
   bool waited = false;
   irqstate_t flags;
 
+  if (out_quiesced != NULL)
+    {
+      *out_quiesced = true;
+    }
   OS_TRY(sdmmc_check_deadline(slot, deadline));
   memset(cmd->resp, 0, sizeof(cmd->resp));
   os_typed_sem_drain(&priv->xfer_done_sem);
@@ -676,7 +695,7 @@ static os_result sdmmc_run_async_xfer(os_sdmmc_slot *slot, os_sdmmc_cmd *cmd,
     }
 
 fail_halt:
-  slot->hc->ops->abort_halt(slot->hc);
+  sdmmc_abort_halt_track(slot, use_dma, out_quiesced);
   os_typed_sem_drain(&priv->xfer_done_sem);
   return sdmmc_is_aborted(slot) ? sdmmc_abort_status(slot)
                                 : sdmmc_norm_res(done_res);
@@ -697,6 +716,10 @@ os_result sdmmc_ctrl_read(os_sdmmc_slot *slot, os_sdmmc_cmd *cmd,
     }
 
   OS_TRY(sdmmc_check_deadline(slot, deadline));
+  if (sdmmc_flag_test(slot, SDMMC_FLAG_DMA_UNQUIESCED))
+    {
+      return sdmmc_res(OS_IO_ERROR);
+    }
   memset(slot->ctrl_scratch, 0, sizeof(slot->ctrl_scratch));
   cmd->flags |= OS_SDMMC_CMD_FLAG_DATA_XFER;
 
@@ -713,7 +736,7 @@ os_result sdmmc_ctrl_read(os_sdmmc_slot *slot, os_sdmmc_cmd *cmd,
     {
       OS_TRY(sdmmc_run_async_xfer(slot, cmd, false, NULL, slot->ctrl_scratch,
                                   0u, true, byte_len, block_size_log2,
-                                  data_timeout_ms, deadline));
+                                  data_timeout_ms, deadline, NULL));
     }
   else
     {
@@ -724,6 +747,7 @@ os_result sdmmc_ctrl_read(os_sdmmc_slot *slot, os_sdmmc_cmd *cmd,
                          ? fcfg->dma.rx_align_bytes : 4u;
       os_dma_mapping map = OS_DMA_MAPPING_NONE;
       os_dma_mapping_info info;
+      bool dma_quiesced = true;
       os_result res;
 
       line = line < 4u ? 4u : line;
@@ -741,13 +765,16 @@ os_result sdmmc_ctrl_read(os_sdmmc_slot *slot, os_sdmmc_cmd *cmd,
           res = sdmmc_run_async_xfer(slot, cmd, true, NULL, NULL,
                                      info.bus_addr, true, byte_len,
                                      block_size_log2, data_timeout_ms,
-                                     deadline);
+                                     deadline, &dma_quiesced);
         }
       if (res.code == OS_OK)
         {
           res = os_dma_mapping_complete(&map, byte_len, true);
         }
-      (void)os_dma_mapping_release(&map);
+      if (dma_quiesced)
+        {
+          (void)os_dma_mapping_release(&map);
+        }
       OS_TRY(res);
 #else
       return sdmmc_res(OS_UNSUPPORTED);
@@ -1082,7 +1109,8 @@ static os_result sdmmc_exec_sector_data_phase(os_sdmmc_slot *slot,
                                               uint8_t *rx_buf,
                                               uintptr_t dma_addr, bool use_dma,
                                               os_deadline deadline,
-                                              bool *out_need_cmd12)
+                                              bool *out_need_cmd12,
+                                              bool *out_quiesced)
 {
   const os_block_family_config_t *fcfg = sdmmc_slot_fcfg(slot);
   uint32_t byte_len = nblocks * OS_SDMMC_SECTOR_BYTES;
@@ -1095,6 +1123,10 @@ static os_result sdmmc_exec_sector_data_phase(os_sdmmc_slot *slot,
   os_result res;
 
   *out_need_cmd12 = (nblocks > 1u) && !use_cmd23;
+  if (out_quiesced != NULL)
+    {
+      *out_quiesced = true;
+    }
 
   if (use_cmd23)
     {
@@ -1111,7 +1143,7 @@ static os_result sdmmc_exec_sector_data_phase(os_sdmmc_slot *slot,
         }
       if (res.code != OS_OK)
         {
-          slot->hc->ops->abort_halt(slot->hc);
+          (void)slot->hc->ops->abort_halt(slot->hc);
           return res;
         }
     }
@@ -1136,7 +1168,8 @@ static os_result sdmmc_exec_sector_data_phase(os_sdmmc_slot *slot,
                                  use_dma ? NULL : tx_buf,
                                  use_dma ? NULL : rx_buf,
                                  use_dma ? dma_addr : 0u, !is_write,
-                                 byte_len, 9u, timeout_ms, deadline)
+                                 byte_len, 9u, timeout_ms, deadline,
+                                 out_quiesced)
           : sdmmc_exec_poll_xfer(slot, &dcmd, tx_buf, rx_buf, byte_len, 9u,
                                  timeout_ms, deadline);
 
@@ -1149,7 +1182,7 @@ static os_result sdmmc_exec_sector_data_phase(os_sdmmc_slot *slot,
   res = sdmmc_decode_r1_error(dcmd.resp[0] & ~SDMMC_R1_ERASE_RESET, false);
   if (res.code != OS_OK)
     {
-      slot->hc->ops->abort_halt(slot->hc);
+      sdmmc_abort_halt_track(slot, use_dma, out_quiesced);
     }
   return res;
 }
@@ -1173,7 +1206,7 @@ static os_result sdmmc_finish_sector_tail(os_sdmmc_slot *slot, bool is_write,
       res = sdmmc_exec_cmd(slot, &cmd12, deadline);
       if (res.code != OS_OK)
         {
-          slot->hc->ops->abort_halt(slot->hc);
+          (void)slot->hc->ops->abort_halt(slot->hc);
           return sdmmc_recover_after_xfer_error(slot, res);
         }
 
@@ -1233,6 +1266,7 @@ static os_result sdmmc_run_mapped_dma_batch(os_sdmmc_slot *slot,
   uint32_t step_bytes = sectors * OS_SDMMC_SECTOR_BYTES;
   os_dma_mapping_info info;
   bool need_cmd12 = false;
+  bool dma_quiesced = true;
   os_result res = os_dma_mapping_get_info(map, &info);
 
   if (res.code != OS_OK)
@@ -1243,9 +1277,14 @@ static os_result sdmmc_run_mapped_dma_batch(os_sdmmc_slot *slot,
 
   res = sdmmc_exec_sector_data_phase(slot, cur_lba, sectors, is_write,
                                      NULL, NULL, info.bus_addr, true,
-                                     deadline, &need_cmd12);
+                                     deadline, &need_cmd12, &dma_quiesced);
   if (res.code != OS_OK)
     {
+      if (!dma_quiesced)
+        {
+          /* Fail closed: DMA_UNQUIESCED already latched; withhold DMA release. */
+          return sdmmc_finish_error_recovery(slot, res);
+        }
       (void)os_dma_mapping_release(map);
       return sdmmc_recover_after_xfer_error(slot, res);
     }
@@ -1279,6 +1318,11 @@ os_result sdmmc_xfer_sectors_dma(os_sdmmc_slot *slot, uint64_t start_lba,
   uint64_t cur_lba = start_lba;
   uint32_t rem = sector_count;
   size_t off = 0u;
+
+  if (sdmmc_flag_test(slot, SDMMC_FLAG_DMA_UNQUIESCED))
+    {
+      return sdmmc_res(OS_IO_ERROR);
+    }
 
   align = align == 0u ? 4u : align;
   while (rem > 0u)
@@ -1394,7 +1438,8 @@ os_result sdmmc_xfer_sectors_cpu(os_sdmmc_slot *slot, uint64_t start_lba,
       res = sdmmc_exec_sector_data_phase(slot, cur_lba, batch, is_write,
                                          is_write ? (tx_buf + off) : NULL,
                                          !is_write ? (rx_buf + off) : NULL,
-                                         0u, false, deadline, &need_cmd12);
+                                         0u, false, deadline, &need_cmd12,
+                                         NULL);
       if (res.code != OS_OK)
         {
           return sdmmc_recover_after_xfer_error(slot, res);

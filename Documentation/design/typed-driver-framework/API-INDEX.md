@@ -56,6 +56,7 @@
 | `<nuttx/typed/backend/gpio.h>` | Backend contract for gpio (`os_gpio_phys_edge`, `os_gpio_family_config_t`, `os_gpio_dev`). |
 | `<nuttx/typed/backend/i2c.h>` | Backend contract for i2c (`os_i2c_family_config_t`, `os_i2c_step_flags`, `os_i2c_step_desc`). |
 | `<nuttx/typed/backend/input.h>` | Backend contract for input (`os_input_dev`, `os_input_backend`, `os_input_error_event`). |
+| `<nuttx/typed/backend/irq_smp.h>` | Backend contract for irq smp (`os_irq_smp_slot`). |
 | `<nuttx/typed/backend/jpeg.h>` | Backend contract for jpeg (`os_jpeg_dev`, `os_jpeg_backend`, `os_jpeg_family_config_t`). |
 | `<nuttx/typed/backend/mtd.h>` | Backend contract for mtd (`os_mtd_family_config_t`, `os_mtd_port`, `os_mtd_backend`). |
 | `<nuttx/typed/backend/netdev_bridge.h>` | Backend contract for netdev bridge (`os_netdev_bridge_wq`, `os_netdev_bridge`, `os_netdev_bridge_ops`). |
@@ -65,7 +66,7 @@
 | `<nuttx/typed/backend/sdmmc.h>` | Backend contract for sdmmc (`os_sdmmc_bus_width`, `os_sdmmc_timing`, `os_sdmmc_media_policy`). |
 | `<nuttx/typed/backend/spi.h>` | Backend contract for spi (`os_spi_family_config_t`, `os_spi_bus`, `os_spi_backend`). |
 | `<nuttx/typed/backend/surface.h>` | Backend contract for surface (`os_surface_cpu_addr_uptr`, `os_surface_effective_align`, `os_surface_format_align`). |
-| `<nuttx/typed/backend/sync.h>` | Backend contract for sync (`os_typed_sem_wait_deadline`, `os_typed_sem_drain`). |
+| `<nuttx/typed/backend/sync.h>` | Backend contract for sync (`os_typed_cpu_relax`, `os_typed_abort_requested`, `os_typed_sem_wait_deadline`). |
 | `<nuttx/typed/backend/timer.h>` | Backend contract for timer (`os_timer_dev`, `os_timer_backend`, `os_timer_family_config_t`). |
 | `<nuttx/typed/backend/uart.h>` | Backend contract for uart (`os_uart_rx_mode`, `os_uart_delimiter`, `os_uart_family_config_t`). |
 | `<nuttx/typed/backend/usb_dev.h>` | Backend contract for usb dev (`os_usb_dev_family_config_t`, `os_usb_dev_port`, `os_usb_udc_backend`). |
@@ -518,6 +519,7 @@ Public typed platform API (`os_dtb_bytes`, `os_boot_flags`, `os_dtb_field_kind`)
   - `os_platform_chosen_console(void)`
   - `os_platform_chosen_console_ops(void)`
   - `os_platform_last_boot_error(void)`
+  - `os_device_state_load_acq(const os_device_desc *dev)`
   - `os_platform_resolve_alias(const char *alias_name, bool optional, os_family_kind expected_family, const os_device_desc **out_dev)`
   - `os_platform_resolve_path(const char *path, os_family_kind expected_family, const os_device_desc **out_dev)`
   - `os_platform_resolve_device_alias(const os_device_alias *alias, const char *expected_compatible, const os_device_desc **out_dev)`
@@ -531,6 +533,8 @@ Public typed platform API (`os_dtb_bytes`, `os_boot_flags`, `os_dtb_field_kind`)
   - `os_device_irq_detach(const os_device_desc *dev, uint32_t index)`
   - `os_device_irq_enable(const os_device_desc *dev)`
   - `os_device_irq_disable(const os_device_desc *dev)`
+  - `os_device_irq_synchronize(const os_device_desc *dev, uint32_t index)`
+  - `os_device_irq_synchronize_all(const os_device_desc *dev)`
   - `os_device_dma_reserve(const os_device_desc *dev)`
   - `os_device_dma_release(const os_device_desc *dev)`
   - `os_device_dma_token(const os_device_desc *dev, uint32_t index, os_dma_token *out_token)`
@@ -540,7 +544,7 @@ Public typed platform API (`os_dtb_bytes`, `os_boot_flags`, `os_dtb_field_kind`)
 Public typed provider API (`os_resource_kind`, `os_provider`, `os_resource`).
 
 - **Types**: `os_resource_kind`, `os_provider`, `os_resource`, `os_clock_provider`, `os_pin_provider`, `os_irq_listener`, `os_irq_provider`, `os_dma_token`, `os_dma_provider`
-- **Macros**: `OS_PROVIDER_CONFIG_TYPE(sym, cfg_type)`, `OS_CLOCK_PROVIDER_DECLARE(sym, cfg_type)`, `OS_PIN_PROVIDER_DECLARE(sym, cfg_type)`, `OS_IRQ_PROVIDER_DECLARE(sym, cfg_type)`, `OS_DMA_PROVIDER_DECLARE(sym, cfg_type)`, `OS_CLOCK_PROVIDER(sym, cfg_type, enable_fn, disable_fn, rate_fn)`, `OS_PIN_PROVIDER(sym, cfg_type, apply_fn, release_fn)`, `OS_IRQ_PROVIDER(sym, cfg_type, enable_fn, disable_fn, attach_fn)`, `OS_DMA_PROVIDER(sym, cfg_type, reserve_fn, release_fn)`
+- **Macros**: `OS_PROVIDER_CONFIG_TYPE(sym, cfg_type)`, `OS_CLOCK_PROVIDER_DECLARE(sym, cfg_type)`, `OS_PIN_PROVIDER_DECLARE(sym, cfg_type)`, `OS_IRQ_PROVIDER_DECLARE(sym, cfg_type)`, `OS_DMA_PROVIDER_DECLARE(sym, cfg_type)`, `OS_CLOCK_PROVIDER(sym, cfg_type, enable_fn, disable_fn, rate_fn)`, `OS_PIN_PROVIDER(sym, cfg_type, apply_fn, release_fn)`, `OS_IRQ_PROVIDER(sym, cfg_type, enable_fn, disable_fn, attach_fn)`, `OS_IRQ_PROVIDER_SMP(sym, cfg_type, enable_fn, disable_fn, attach_fn, sync_fn)`, `OS_DMA_PROVIDER(sym, cfg_type, reserve_fn, release_fn)`
 
 ## `<nuttx/typed/pwm.h>`
 
@@ -1071,6 +1075,19 @@ Backend contract for input (`os_input_dev`, `os_input_backend`, `os_input_error_
   - `os_input_backend_submit_event(os_input_dev *dev, const os_input_event *event)`
   - `os_input_backend_report_error(os_input_dev *dev, os_input_error_event event)`
 
+## `<nuttx/typed/backend/irq_smp.h>`
+
+Backend contract for irq smp (`os_irq_smp_slot`).
+
+- **Types**: `os_irq_smp_slot`
+- **Functions**:
+  - `os_irq_smp_attach(os_irq_smp_slot *slot, os_irq_listener *listener)`
+  - `os_irq_smp_enable(os_irq_smp_slot *slot)`
+  - `os_irq_smp_disable(os_irq_smp_slot *slot)`
+  - `os_irq_smp_dispatch(os_irq_smp_slot *slot)`
+  - `os_irq_smp_synchronize(os_irq_smp_slot *slot)`
+  - `os_irq_smp_detach(os_irq_smp_slot *slot)`
+
 ## `<nuttx/typed/backend/jpeg.h>`
 
 Backend contract for jpeg (`os_jpeg_dev`, `os_jpeg_backend`, `os_jpeg_family_config_t`).
@@ -1180,9 +1197,11 @@ Backend contract for surface (`os_surface_cpu_addr_uptr`, `os_surface_effective_
 
 ## `<nuttx/typed/backend/sync.h>`
 
-Backend contract for sync (`os_typed_sem_wait_deadline`, `os_typed_sem_drain`).
+Backend contract for sync (`os_typed_cpu_relax`, `os_typed_abort_requested`, `os_typed_sem_wait_deadline`).
 
 - **Functions**:
+  - `os_typed_cpu_relax(void)`
+  - `os_typed_abort_requested(const volatile bool *flag)`
   - `os_typed_sem_wait_deadline(sem_t *sem, os_deadline deadline, uint8_t domain)`
   - `os_typed_sem_drain(sem_t *sem)`
 

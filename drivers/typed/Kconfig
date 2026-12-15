@@ -1,6 +1,6 @@
 config TYPED_DRIVER_FRAMEWORK
 	bool "C typed device and driver framework"
-	depends on BUILD_FLAT && !SMP
+	depends on BUILD_FLAT
 	default n
 	select BOARD_LATE_INITIALIZE
 	help

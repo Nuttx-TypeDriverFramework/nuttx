@@ -31,7 +31,10 @@ typedef struct os_spi_backend_ops
                          uint32_t *out_actual_hz);
   os_result (*set_cs)(os_spi_backend *hw, uint32_t cs_id, bool active);
 
-  /* Three-tier transfer primitives: unused transport slots may be NULL */
+  /* Three-tier transfer primitives: unused transport slots may be NULL.
+   * xfer_poll() MUST poll abort_flag via os_typed_abort_requested(abort_flag)
+   * (<nuttx/typed/backend/sync.h>) for SMP acquire visibility.
+   */
   os_result (*xfer_poll)(os_spi_backend *hw,
                          const uint8_t *tx_buf,
                          uint8_t *rx_buf,
@@ -50,6 +53,10 @@ typedef struct os_spi_backend_ops
                         uint32_t len,
                         bool is_last_chunk);
 
+  /* Thread-context SMP Backend IRQ-Quiesce Contract (see platform.h):
+   * abort() and shutdown() MUST mask affected hardware interrupt source(s)
+   * and invoke os_device_irq_synchronize_all(dev) before returning.
+   */
   void (*abort)(os_spi_backend *hw);
   os_result (*shutdown)(os_spi_backend *hw);
 } os_spi_backend_ops;

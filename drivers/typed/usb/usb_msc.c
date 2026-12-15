@@ -1496,14 +1496,27 @@ os_result os_usb_msc_poll_step(os_usb_msc msc, os_deadline deadline)
   return res;
 }
 
+static os_typed_waiter *msc_abort_hook_locked(os_typed_session *sess,
+                                              os_typed_cb_ctx *ctx)
+{
+  os_typed_dev_sync *sync = OS_CONTAINER_OF(sess, os_typed_dev_sync, session);
+  usb_msc_sync_priv *priv = OS_CONTAINER_OF(sync, usb_msc_sync_priv, sync);
+  os_typed_waiter *ready = NULL;
+  os_typed_waiter **tail = &ready;
+
+  (void)ctx;
+  os_typed_wq_splice(&tail,
+                     msc_wake_bot_locked(priv, OS_TYPED_WAIT_CANCELLED));
+  os_typed_wq_splice(&tail,
+                     msc_wake_event_locked(priv, OS_TYPED_WAIT_CANCELLED));
+  return ready;
+}
+
 os_result os_usb_msc_abort(os_usb_msc msc)
 {
   struct os_usb_msc_port *port = NULL;
   usb_msc_sync_priv *priv;
-  os_typed_waiter *ready = NULL;
-  os_typed_waiter **tail = &ready;
   os_result res;
-  irqstate_t flags;
 
   res = msc_acquire_op(msc, true, &port, NULL);
   if (res.code != OS_OK)
@@ -1512,16 +1525,10 @@ os_result os_usb_msc_abort(os_usb_msc msc)
     }
 
   priv = msc_priv(port);
-  res = os_typed_session_abort(&priv->sync.session, msc.v, OS_DOMAIN_USB);
+  res = os_typed_session_abort(&priv->sync.session, msc.v, OS_DOMAIN_USB,
+                               msc_abort_hook_locked, NULL);
   if (res.code == OS_OK)
     {
-      flags = spin_lock_irqsave(&priv->sync.session.lock);
-      os_typed_wq_splice(&tail,
-                         msc_wake_bot_locked(priv, OS_TYPED_WAIT_CANCELLED));
-      os_typed_wq_splice(&tail,
-                         msc_wake_event_locked(priv, OS_TYPED_WAIT_CANCELLED));
-      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
-      os_typed_wq_post(ready);
       msc_abort_block_unlocked(port);
     }
 

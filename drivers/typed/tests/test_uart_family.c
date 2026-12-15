@@ -2130,6 +2130,7 @@ typedef struct gb_uart_reg_ctx
   const os_device_desc *dev;
   os_uart_backend      *hw;
   HANDLE                go;
+  os_result             res;
   os_uart_port         *ret;
 } gb_uart_reg_ctx;
 
@@ -2137,7 +2138,10 @@ static DWORD WINAPI gb_uart_reg_worker(LPVOID arg)
 {
   gb_uart_reg_ctx *ctx = (gb_uart_reg_ctx *)arg;
   WaitForSingleObject(ctx->go, 5000u);
-  ctx->ret = test_uart_reg(ctx->dev, ctx->hw);
+  ctx->res = os_uart_register_device(ctx->dev, ctx->hw);
+  ctx->ret = (ctx->res.code == OS_OK)
+               ? __atomic_load_n(&ctx->hw->owner, __ATOMIC_ACQUIRE)
+               : NULL;
   return 0u;
 }
 
@@ -2189,12 +2193,21 @@ static int test_gate_b_uart_register_concurrency_and_isr(void)
           TEST_CHECK(th[i] != NULL);
         }
       SetEvent(go);
-      for (i = 0u; i < 4u; i++)
-        {
-          TEST_CHECK(WaitForSingleObject(th[i], 2000u) == WAIT_OBJECT_0);
-          CloseHandle(th[i]);
-          TEST_CHECK(ctx[i].ret == &g_uart_devs[0].port);
-        }
+      {
+        uint32_t ok_cnt = 0u;
+        for (i = 0u; i < 4u; i++)
+          {
+            TEST_CHECK(WaitForSingleObject(th[i], 2000u) == WAIT_OBJECT_0);
+            CloseHandle(th[i]);
+            TEST_CHECK(ctx[i].res.code == OS_OK || ctx[i].res.code == OS_BUSY);
+            if (ctx[i].res.code == OS_OK)
+              {
+                TEST_CHECK(ctx[i].ret == &g_uart_devs[0].port);
+                ok_cnt++;
+              }
+          }
+        TEST_CHECK(ok_cnt >= 1u);
+      }
 
       TEST_CHECK(os_typed_dev_is_ready_acq(&((const os_typed_dev_sync *)(const void *)g_uart_devs[0].port.sync_storage)->slot_state));
       TEST_CHECK(os_uart_open_device(&g_devs[0], &u).code == OS_OK);

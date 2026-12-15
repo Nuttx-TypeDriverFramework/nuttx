@@ -324,6 +324,7 @@ typedef struct mock_sdmmc_hc
   bool saw_abort_halt_since_fault;
   bool bounce_still_held_at_abort_halt;
   bool bounce_released_before_cmd12;
+  bool fail_abort_halt;
 
   volatile bool stall_async_xfer;
   volatile bool async_halted;
@@ -506,7 +507,7 @@ static os_result mock_hc_acquire_bus_hw(os_sdmmc_hc_backend *b)
   return OS_RESULT_OK;
 }
 
-static void mock_hc_abort_halt(os_sdmmc_hc_backend *b)
+static bool mock_hc_abort_halt(os_sdmmc_hc_backend *b)
 {
   mock_sdmmc_hc *hc = OS_CONTAINER_OF(b, mock_sdmmc_hc, base);
 
@@ -550,6 +551,8 @@ static void mock_hc_abort_halt(os_sdmmc_hc_backend *b)
         (void)nxsem_post(&hc->busy_sem);
       }
   }
+
+  return !hc->fail_abort_halt;
 }
 
 static void mock_hc_wake_waiters(os_sdmmc_hc_backend *b)
@@ -582,7 +585,7 @@ static void mock_hc_release_bus_hw(os_sdmmc_hc_backend *b)
   const os_block_family_config_t *fcfg =
     (const os_block_family_config_t *)(uintptr_t)hc->dev->family_config;
 
-  mock_hc_abort_halt(b);
+  (void)mock_hc_abort_halt(b);
   mock_hc_power_off(b);
 
   if (hc->bus_acquired)
@@ -4798,9 +4801,10 @@ static os_result w4_hc_xfer_irq(os_sdmmc_hc_backend *b,
   return OS_RESULT_OK;
 }
 
-static void w4_hc_abort_halt(os_sdmmc_hc_backend *b)
+static bool w4_hc_abort_halt(os_sdmmc_hc_backend *b)
 {
   (void)b;
+  return true;
 }
 
 static void w4_hc_wake_waiters(os_sdmmc_hc_backend *b)
@@ -6222,6 +6226,187 @@ static int test_f4_staged_info_no_partial_leak_on_enum_fail(void)
   return 0;
 }
 
+static uint8_t  g_f5_dma_ctrl_mode; /* 0=pass, 1=ACMD51 DTIMEOUT, 2=CMD6 ILLEGAL_CMD */
+static bool     g_f5_in_release;
+static uint32_t g_f5_enum_power_off_calls;
+static uint32_t g_f5_cmd1_calls;
+static bool     g_f5_cmd6_seen;
+
+static void f5_release_bus_hw_hook(os_sdmmc_hc_backend *hc)
+{
+  g_f5_in_release = true;
+  mock_hc_release_bus_hw(hc);
+  g_f5_in_release = false;
+}
+
+static void f5_power_off_hook(os_sdmmc_hc_backend *hc)
+{
+  if (!g_f5_in_release)
+    {
+      g_f5_enum_power_off_calls++;
+    }
+  mock_hc_power_off(hc);
+}
+
+static os_result f5_exec_cmd_hook(os_sdmmc_hc_backend *hc,
+                                  os_sdmmc_cmd *cmd,
+                                  os_deadline deadline,
+                                  const volatile bool *abort_flag)
+{
+  if (cmd != NULL && cmd->cmd_index == 1u)
+    {
+      g_f5_cmd1_calls++;
+    }
+  return mock_hc_exec_cmd(hc, cmd, deadline, abort_flag);
+}
+
+static os_result f5_xfer_dma_hook(os_sdmmc_hc_backend *hc,
+                                  os_sdmmc_cmd *cmd,
+                                  uintptr_t safe_dma_addr,
+                                  bool is_rx,
+                                  uint32_t byte_len,
+                                  uint8_t blk_log2,
+                                  uint32_t timeout_ms,
+                                  os_deadline deadline)
+{
+  if (cmd != NULL && g_f5_dma_ctrl_mode == 1u && cmd->cmd_index == 51u)
+    {
+      g_hc.fail_abort_halt = true;
+      return mock_typed_res(OS_TIMEOUT, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+  if (cmd != NULL && g_f5_dma_ctrl_mode == 2u && cmd->cmd_index == 6u)
+    {
+      g_f5_cmd6_seen = true;
+      cmd->resp[0] = make_r1(4u, UINT32_C(0x00400000)); /* SDMMC_R1_ILLEGAL_COMMAND */
+      g_hc.fail_abort_halt = true;
+      return mock_typed_res(OS_IO_ERROR, OS_DOMAIN_STORAGE, 0u, 0u);
+    }
+  return mock_hc_xfer_dma(hc, cmd, safe_dma_addr, is_rx, byte_len,
+                          blk_log2, timeout_ms, deadline);
+}
+
+/* F-1 / F-5 defense-in-depth (runs last because pinned DMA mappings
+ * intentionally block subsequent os_dma_set_memory_topology() retirement).
+ */
+static int test_f1_abort_halt_false_pins_dma_mapping(void)
+{
+  static os_sdmmc_hc_backend_ops s_f5_ops;
+  os_block blk = OS_BLOCK_INVALID;
+  uint32_t halts_before;
+  uint32_t dma_before;
+  os_result res;
+
+  /* Pure-DMA (xfer_poll == NULL) MEDIA_AUTO slot with 1024B dedicated bounce_buf */
+  s_f5_ops = k_hc_ops_pure_dma;
+  s_f5_ops.release_bus_hw = f5_release_bus_hw_hook;
+  s_f5_ops.power_off      = f5_power_off_hook;
+  s_f5_ops.exec_cmd       = f5_exec_cmd_hook;
+  s_f5_ops.xfer_dma       = f5_xfer_dma_hook;
+  s_f5_ops.wake_waiters   = mock_hc_wake_waiters;
+  s_f5_ops.deinit_hw      = mock_hc_deinit_hw;
+
+  TEST_CHECK(boot_sdmmc_env(CARD_SDHC_16G,
+                            true,
+                            OS_SDMMC_BUS_WIDTH_4B,
+                            OS_SDMMC_MEDIA_AUTO,
+                            OS_TRANSPORT_DMA,
+                            50000000u,
+                            1024u,
+                            &s_f5_ops).code == OS_OK);
+
+  /* Case A (F-1 / F-5): DMA-only ACMD51 DTIMEOUT + abort_halt()==false in
+   * MEDIA_AUTO MUST NOT fall through to eMMC power_off() / CMD1!
+   */
+  g_f5_dma_ctrl_mode        = 1u;
+  g_f5_enum_power_off_calls = 0u;
+  g_f5_cmd1_calls           = 0u;
+  res = os_block_open(&k_alias_sdcard, &blk);
+  g_hc.fail_abort_halt = false;
+  g_f5_dma_ctrl_mode   = 0u;
+  TEST_CHECK(res.code == OS_TIMEOUT);
+  TEST_CHECK(g_f5_enum_power_off_calls == 0u);
+  TEST_CHECK(g_f5_cmd1_calls == 0u);
+
+  /* Case B (F-2 / F-5): DMA-only CMD6 CHECK_HS returning ILLEGAL_COMMAND while
+   * abort_halt()==false (DMA_UNQUIESCED) MUST fail closed, never OS_OK!
+   */
+  g_f5_dma_ctrl_mode        = 2u;
+  g_f5_cmd6_seen            = false;
+  g_f5_enum_power_off_calls = 0u;
+  g_f5_cmd1_calls           = 0u;
+  res = os_block_open(&k_alias_sdcard, &blk);
+  g_hc.fail_abort_halt = false;
+  g_f5_dma_ctrl_mode   = 0u;
+  TEST_CHECK(g_f5_cmd6_seen);
+  TEST_CHECK(res.code == OS_IO_ERROR);
+  TEST_CHECK(g_f5_enum_power_off_calls == 0u);
+  TEST_CHECK(g_f5_cmd1_calls == 0u);
+
+  /* Case C (F-1 / F-2 / F-4 / F-5): Clean open, then Tier-2A write with
+   * abort_halt()==false pins mapping & latches DMA_UNQUIESCED -> write, read,
+   * sync, AND probe_media(allow_bus_xfer=true) all fail closed immediately
+   * with ZERO bounce_buf mutation and ZERO bus/DMA commands!
+   */
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  {
+    const os_block_family_config_t *fcfg =
+      (const os_block_family_config_t *)(uintptr_t)g_sdmmc_slot.dev->family_config;
+    static uint8_t snap[512];
+    uint32_t busy_before;
+    uint32_t cmd13_before;
+    bool pm_present = false;
+    bool pm_ro = false;
+    uint32_t pm_gen = 0u;
+
+    TEST_CHECK(fcfg != NULL && fcfg->bounce_buf != NULL);
+    memset(g_dtcm_arena + 256u, 0xAA, 512u);
+    halts_before = g_hc.abort_halt_calls;
+    g_hc.saw_cmd12 = false;
+    g_hc.fail_abort_halt = true;
+    g_hc.next_data_fault = FAULT_IDMATE;
+    res = os_block_write(blk, 4u, g_dtcm_arena + 256u, 1u, OS_DEADLINE_MS(500));
+    g_hc.fail_abort_halt = false;
+    TEST_CHECK(res.code == OS_IO_ERROR);
+    TEST_CHECK(g_hc.abort_halt_calls > halts_before);
+    TEST_CHECK(!g_hc.saw_cmd12);
+    memcpy(snap, fcfg->bounce_buf, sizeof(snap));
+    TEST_CHECK(snap[0] == 0xAAu && snap[511] == 0xAAu);
+
+    /* Unquiesced DMA mapping stays pinned (NOT released!) & blocks topology swap */
+    TEST_CHECK(os_dma_set_memory_topology(&g_mem_topo).code == OS_BUSY);
+
+    /* Retries on still-open handle (write, read, sync, probe_media) fail
+     * immediately with ZERO bounce_buf mutation and ZERO bus/DMA commands!
+     */
+    memset(g_dtcm_arena + 1024u, 0x55, 512u);
+    dma_before   = g_hc.xfer_dma_calls;
+    halts_before = g_hc.abort_halt_calls;
+    busy_before  = g_hc.wait_busy_calls;
+    cmd13_before = g_hc.cmd13_calls;
+    TEST_CHECK(os_block_write(blk, 4u, g_dtcm_arena + 1024u, 1u,
+                              OS_DEADLINE_MS(500)).code == OS_IO_ERROR);
+    TEST_CHECK(os_block_read(blk, 4u, g_dtcm_arena + 1024u, 1u,
+                             OS_DEADLINE_MS(500)).code == OS_IO_ERROR);
+    TEST_CHECK(os_block_sync(blk, OS_DEADLINE_MS(500)).code == OS_IO_ERROR);
+    TEST_CHECK(g_sdmmc_slot.block_hw.ops->probe_media(
+                   &g_sdmmc_slot.block_hw, true, OS_DEADLINE_MS(200),
+                   &pm_present, &pm_ro, &pm_gen).code == OS_IO_ERROR);
+    TEST_CHECK(g_hc.xfer_dma_calls == dma_before);
+    TEST_CHECK(g_hc.abort_halt_calls == halts_before);
+    TEST_CHECK(g_hc.wait_busy_calls == busy_before);
+    TEST_CHECK(g_hc.cmd13_calls == cmd13_before);
+    TEST_CHECK(memcmp(fcfg->bounce_buf, snap, sizeof(snap)) == 0);
+  }
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(200)).code == OS_OK);
+
+  /* Subsequent clean open (acquire_bus_hw == OS_OK) clears DMA_UNQUIESCED */
+  TEST_CHECK(os_block_open(&k_alias_sdcard, &blk).code == OS_OK);
+  TEST_CHECK(os_block_read(blk, 4u, g_dtcm_arena + 1024u, 1u,
+                           OS_DEADLINE_MS(500)).code == OS_OK);
+  TEST_CHECK(os_block_close(blk, OS_DEADLINE_MS(200)).code == OS_OK);
+  return 0;
+}
+
 int main(void)
 {
   int rc = 0;
@@ -6330,6 +6515,12 @@ int main(void)
     }
 
   rc = test_f4_staged_info_no_partial_leak_on_enum_fail();
+  if (rc != 0)
+    {
+      goto cleanup;
+    }
+
+  rc = test_f1_abort_halt_false_pins_dma_mapping();
   if (rc != 0)
     {
       goto cleanup;

@@ -639,6 +639,7 @@ static os_result serial_fn_class_setup(os_usb_function *fn,
 
 static void serial_fn_on_ep_in_done(os_usb_function *fn,
                                     uint8_t ep_in,
+                                    uint32_t ep_gen,
                                     uint32_t xferred,
                                     os_result status)
 {
@@ -656,7 +657,7 @@ static void serial_fn_on_ep_in_done(os_usb_function *fn,
     }
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  if (port->configured && port->tx_ep_busy)
+  if (port->configured && priv->ep_in_gen == ep_gen && port->tx_ep_busy)
     {
       port->tx_ep_busy = false;
       port->tx_completed = true;
@@ -681,6 +682,7 @@ static void serial_fn_on_ep_in_done(os_usb_function *fn,
 
 static void serial_fn_on_ep_out_done(os_usb_function *fn,
                                      uint8_t ep_out,
+                                     uint32_t ep_gen,
                                      uint32_t xferred,
                                      os_result status)
 {
@@ -699,12 +701,12 @@ static void serial_fn_on_ep_out_done(os_usb_function *fn,
     }
 
   flags = spin_lock_irqsave(&priv->sync.session.lock);
-  port->rx_armed = false;
-  if (!port->configured)
+  if (!port->configured || priv->ep_out_gen != ep_gen)
     {
       spin_unlock_irqrestore(&priv->sync.session.lock, flags);
       return;
     }
+  port->rx_armed = false;
 
   if (status.code != OS_OK)
     {
@@ -1385,25 +1387,28 @@ os_result os_usb_serial_drain(os_usb_serial ser, os_deadline deadline)
   return res;
 }
 
+static os_typed_waiter *serial_abort_hook_locked(os_typed_session *sess,
+                                                 os_typed_cb_ctx *ctx)
+{
+  os_typed_dev_sync *sync = OS_CONTAINER_OF(sess, os_typed_dev_sync, session);
+  usb_serial_sync_priv *priv =
+    OS_CONTAINER_OF(sync, usb_serial_sync_priv, sync);
+
+  (void)ctx;
+  return serial_wake_all_locked(priv, OS_TYPED_WAIT_CANCELLED);
+}
+
 os_result os_usb_serial_abort(os_usb_serial ser)
 {
   struct os_usb_serial_port *port = NULL;
   usb_serial_sync_priv *priv;
-  os_typed_waiter *ready;
   os_result res;
-  irqstate_t flags;
 
   OS_TRY(serial_acquire_op(ser, true, &port, NULL));
   priv = serial_priv(port);
 
-  res = os_typed_session_abort(&priv->sync.session, ser.v, OS_DOMAIN_USB);
-  if (res.code == OS_OK)
-    {
-      flags = spin_lock_irqsave(&priv->sync.session.lock);
-      ready = serial_wake_all_locked(priv, OS_TYPED_WAIT_CANCELLED);
-      spin_unlock_irqrestore(&priv->sync.session.lock, flags);
-      os_typed_wq_post(ready);
-    }
+  res = os_typed_session_abort(&priv->sync.session, ser.v, OS_DOMAIN_USB,
+                               serial_abort_hook_locked, NULL);
 
   serial_release_op(port);
   return res;

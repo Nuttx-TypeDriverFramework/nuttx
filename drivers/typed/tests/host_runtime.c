@@ -12,6 +12,7 @@
 #include <nuttx/fs/fs.h>
 #include <nuttx/irq.h>
 #include <nuttx/mutex.h>
+#include <nuttx/sched.h>
 #include <nuttx/semaphore.h>
 #include <nuttx/spinlock.h>
 #include <nuttx/wdog.h>
@@ -43,6 +44,10 @@ static _Thread_local uint32_t g_tls_sem_wait_hits;
 static _Thread_local int      g_tls_mutex_lock_err;
 static _Thread_local uint32_t g_tls_mutex_lock_count;
 static _Thread_local uint32_t g_tls_mutex_lock_hits;
+static _Thread_local int      g_tls_wd_start_err;
+static _Thread_local uint32_t g_tls_wd_start_count;
+static _Thread_local uint32_t g_tls_wd_start_hits;
+static host_sem_post_after_hook_fn g_host_sem_post_after_hook;
 
 void host_fault_inject_reset(void)
 {
@@ -55,6 +60,10 @@ void host_fault_inject_reset(void)
   g_tls_mutex_lock_err = 0;
   g_tls_mutex_lock_count = 0u;
   g_tls_mutex_lock_hits = 0u;
+  g_tls_wd_start_err = 0;
+  g_tls_wd_start_count = 0u;
+  g_tls_wd_start_hits = 0u;
+  __atomic_store_n(&g_host_sem_post_after_hook, NULL, __ATOMIC_RELEASE);
 }
 
 void host_fault_inject_sem_init_err(int err, uint32_t count)
@@ -75,6 +84,17 @@ void host_fault_inject_mutex_lock_err(int err, uint32_t count)
   g_tls_mutex_lock_count = count;
 }
 
+void host_fault_inject_wd_start_err(int err, uint32_t count)
+{
+  g_tls_wd_start_err = err;
+  g_tls_wd_start_count = count;
+}
+
+void host_fault_inject_set_sem_post_after_hook(host_sem_post_after_hook_fn fn)
+{
+  __atomic_store_n(&g_host_sem_post_after_hook, fn, __ATOMIC_RELEASE);
+}
+
 uint32_t host_fault_inject_sem_init_hits(void)
 {
   return g_tls_sem_init_hits;
@@ -88,6 +108,11 @@ uint32_t host_fault_inject_sem_wait_hits(void)
 uint32_t host_fault_inject_mutex_lock_hits(void)
 {
   return g_tls_mutex_lock_hits;
+}
+
+uint32_t host_fault_inject_wd_start_hits(void)
+{
+  return g_tls_wd_start_hits;
 }
 
 static bool host_fault_consume_sem_init(int *out_err)
@@ -129,6 +154,19 @@ static bool host_fault_consume_mutex_lock(int *out_err)
   return false;
 }
 
+static bool host_fault_consume_wd_start(int *out_err)
+{
+  if (g_tls_wd_start_count > 0u)
+    {
+      g_tls_wd_start_count--;
+      g_tls_wd_start_hits++;
+      *out_err = g_tls_wd_start_err;
+      return true;
+    }
+
+  return false;
+}
+
 bool up_interrupt_context(void)
 {
   return g_host_in_isr;
@@ -142,6 +180,36 @@ irqstate_t up_irq_save(void)
 void up_irq_restore(irqstate_t flags)
 {
   (void)flags;
+}
+
+static INIT_ONCE g_host_csection_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_host_csection_cs;
+
+static BOOL CALLBACK host_csection_init_cb(PINIT_ONCE once,
+                                           PVOID param,
+                                           PVOID *context)
+{
+  (void)once;
+  (void)param;
+  (void)context;
+  InitializeCriticalSection(&g_host_csection_cs);
+  return TRUE;
+}
+
+irqstate_t enter_critical_section(void)
+{
+  (void)InitOnceExecuteOnce(&g_host_csection_once, host_csection_init_cb,
+                            NULL, NULL);
+  EnterCriticalSection(&g_host_csection_cs);
+  return 0u;
+}
+
+void leave_critical_section(irqstate_t flags)
+{
+  (void)flags;
+  (void)InitOnceExecuteOnce(&g_host_csection_once, host_csection_init_cb,
+                            NULL, NULL);
+  LeaveCriticalSection(&g_host_csection_cs);
 }
 
 void spin_lock_init(volatile spinlock_t *lock)
@@ -345,6 +413,7 @@ int nxsem_trywait(sem_t *sem)
 int nxsem_post(sem_t *sem)
 {
   HANDLE h;
+  int rc;
 
   if (sem == NULL || sem->opaque[0] == 0u)
     {
@@ -352,7 +421,17 @@ int nxsem_post(sem_t *sem)
     }
 
   h = (HANDLE)sem->opaque[0];
-  return ReleaseSemaphore(h, 1, NULL) ? 0 : -EINVAL;
+  rc = ReleaseSemaphore(h, 1, NULL) ? 0 : -EINVAL;
+  if (rc == 0)
+    {
+      host_sem_post_after_hook_fn hook =
+        __atomic_load_n(&g_host_sem_post_after_hook, __ATOMIC_ACQUIRE);
+      if (hook != NULL)
+        {
+          hook(sem);
+        }
+    }
+  return rc;
 }
 
 int nxsem_set_protocol(sem_t *sem, int protocol)
@@ -607,13 +686,34 @@ bool nxmutex_is_hold(mutex_t *mutex)
          (uintptr_t)GetCurrentThreadId();
 }
 
+typedef struct host_thread_state
+{
+  HANDLE                handle;
+  sem_t                 exit_sem;
+  os_typed_thread_task *task;
+  uint8_t               exited;
+} host_thread_state;
+
+_Static_assert(sizeof(host_thread_state) <=
+                 sizeof(((os_typed_thread *)0)->opaque) &&
+               alignof(host_thread_state) <= alignof(uint64_t),
+               "os_typed_thread.opaque must fit host_thread_state");
+
 static DWORD WINAPI host_thread_trampoline(LPVOID param)
 {
-  os_typed_thread_task *task = (os_typed_thread_task *)param;
+  host_thread_state *st = (host_thread_state *)param;
 
-  if (task != NULL && task->run != NULL)
+  if (st != NULL)
     {
-      task->run(task);
+      os_typed_thread_task *task = st->task;
+      if (task != NULL && task->run != NULL)
+        {
+          task->run(task);
+        }
+      (void)sched_lock();
+      (void)nxsem_post(&st->exit_sem);
+      __atomic_store_n(&st->exited, 1u, __ATOMIC_RELEASE);
+      (void)sched_unlock();
     }
   return 0u;
 }
@@ -707,6 +807,7 @@ bool os_typed_thread_spawn(os_typed_thread *th,
                            uint32_t stack_bytes,
                            os_typed_thread_task *task)
 {
+  host_thread_state *st;
   HANDLE h;
 
   if (th == NULL || task == NULL || task->run == NULL ||
@@ -716,21 +817,42 @@ bool os_typed_thread_spawn(os_typed_thread *th,
     }
 
   memset(th, 0, sizeof(*th));
-  h = CreateThread(NULL, (SIZE_T)stack_bytes, host_thread_trampoline,
-                   task, 0u, NULL);
-  if (h == NULL)
+  st = (host_thread_state *)(uintptr_t)th->opaque;
+  if (nxsem_init(&st->exit_sem, 0, 0) < 0)
     {
+      memset(th, 0, sizeof(*th));
       return false;
     }
 
-  th->opaque[0] = (uint64_t)(uintptr_t)h;
+  (void)nxsem_set_protocol(&st->exit_sem, SEM_PRIO_NONE);
+  st->task = task;
+  st->exited = 0u;
+  h = CreateThread(NULL, (SIZE_T)stack_bytes, host_thread_trampoline,
+                   st, CREATE_SUSPENDED, NULL);
+  if (h == NULL)
+    {
+      (void)nxsem_destroy(&st->exit_sem);
+      memset(th, 0, sizeof(*th));
+      return false;
+    }
+
+  st->handle = h;
   th->active = true;
+  if (ResumeThread(h) == (DWORD)-1)
+    {
+      CloseHandle(h);
+      (void)nxsem_destroy(&st->exit_sem);
+      memset(th, 0, sizeof(*th));
+      return false;
+    }
+
   host_thread_record_spawn(name);
   return true;
 }
 
 void os_typed_thread_join(os_typed_thread *th)
 {
+  host_thread_state *st;
   HANDLE h;
 
   if (th == NULL || !th->active)
@@ -738,7 +860,23 @@ void os_typed_thread_join(os_typed_thread *th)
       return;
     }
 
-  h = (HANDLE)(uintptr_t)th->opaque[0];
+  st = (host_thread_state *)(uintptr_t)th->opaque;
+  while (nxsem_wait_uninterruptible(&st->exit_sem) != 0)
+    {
+      if (st->exit_sem.opaque[0] == 0u)
+        {
+          break;
+        }
+      SwitchToThread();
+    }
+
+  while (__atomic_load_n(&st->exited, __ATOMIC_ACQUIRE) == 0u)
+    {
+      YieldProcessor();
+    }
+
+  (void)nxsem_destroy(&st->exit_sem);
+  h = st->handle;
   if (h != NULL)
     {
       (void)WaitForSingleObject(h, INFINITE);
@@ -777,9 +915,19 @@ static void host_wdog_unlink_locked(struct wdog_s *wdog)
 int wd_start(struct wdog_s *wdog, int32_t delay, wdentry_t wdentry,
              wdparm_t arg)
 {
+  irqstate_t flags;
+  int inj_err = 0;
+
   if (wdog == NULL || wdentry == NULL || delay < 0)
     {
       return -EINVAL;
+    }
+
+  flags = enter_critical_section();
+  if (host_fault_consume_wd_start(&inj_err))
+    {
+      leave_critical_section(flags);
+      return inj_err;
     }
 
   AcquireSRWLockExclusive(&g_host_wdog_lock);
@@ -791,26 +939,33 @@ int wd_start(struct wdog_s *wdog, int32_t delay, wdentry_t wdentry,
   wdog->next = g_host_wdog_head;
   g_host_wdog_head = wdog;
   ReleaseSRWLockExclusive(&g_host_wdog_lock);
+  leave_critical_section(flags);
   return 0;
 }
 
 int wd_cancel(struct wdog_s *wdog)
 {
+  irqstate_t flags;
+
   if (wdog == NULL)
     {
       return -EINVAL;
     }
 
+  flags = enter_critical_section();
   AcquireSRWLockExclusive(&g_host_wdog_lock);
   host_wdog_unlink_locked(wdog);
   ReleaseSRWLockExclusive(&g_host_wdog_lock);
+  leave_critical_section(flags);
   return 0;
 }
 
 void host_wdog_advance_ticks(uint32_t ticks)
 {
+  irqstate_t flags;
   uint64_t now;
 
+  flags = enter_critical_section();
   AcquireSRWLockExclusive(&g_host_wdog_lock);
   g_host_wdog_tick += (uint64_t)ticks;
   now = g_host_wdog_tick;
@@ -848,6 +1003,7 @@ void host_wdog_advance_ticks(uint32_t ticks)
       AcquireSRWLockExclusive(&g_host_wdog_lock);
     }
   ReleaseSRWLockExclusive(&g_host_wdog_lock);
+  leave_critical_section(flags);
 }
 
 #define HOST_FS_MAX_BLK_SLOTS 16u

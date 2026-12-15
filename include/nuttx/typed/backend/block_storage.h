@@ -33,12 +33,12 @@ struct os_block_port
   bool session_read_only;
   bool session_supports_trim;
   bool io_in_backend;
-  _Alignas(uint64_t) uint64_t sync_storage[32];
+  _Alignas(uint64_t) uint64_t sync_storage[sizeof(uintptr_t) == 4u ? 32u : 40u];
 };
 
 _Static_assert(sizeof(((struct os_block_port *)0)->sync_storage) ==
-                 32u * sizeof(uint64_t),
-               "os_block_port.sync_storage must be 256 bytes");
+                 (sizeof(uintptr_t) == 4u ? 32u : 40u) * sizeof(uint64_t),
+               "os_block_port.sync_storage size mismatch");
 _Static_assert((offsetof(struct os_block_port, sync_storage) %
                  _Alignof(uint64_t)) == 0u,
                "os_block_port.sync_storage must be 8-byte aligned");

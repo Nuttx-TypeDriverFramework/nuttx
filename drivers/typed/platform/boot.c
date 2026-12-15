@@ -57,7 +57,7 @@ static const os_init_level k_boot_stages[6] =
 
 /* Lock order: g_boot_running -> g_dma_op_busy (dma_op_lock) -> g_boot_lock */
 
-static spinlock_t g_boot_lock = SP_UNLOCKED;
+static spinlock_t g_boot_lock = OS_TYPED_SPINLOCK_STATIC_INIT;
 static bool g_boot_running;
 static uint32_t g_boot_flags;
 static bool g_hold_console_boot_clock = false;
@@ -116,7 +116,7 @@ static void clear_active_boot_locked(void)
 static void set_device_state(os_device_desc *dev, os_device_state state)
 {
   irqstate_t irq = spin_lock_irqsave(&g_boot_lock);
-  dev->state = state;
+  __atomic_store_n(&dev->state, state, __ATOMIC_RELEASE);
   spin_unlock_irqrestore(&g_boot_lock, irq);
 }
 
@@ -670,17 +670,78 @@ void os_device_pin_release(const os_device_desc *dev)
   if (dev != NULL) device_res_undo_prefix(dev, OS_RESOURCE_PIN, dev->resource_count);
 }
 
+static inline bool irq_provider_smp_supported(const os_irq_provider *ip)
+{
+#ifdef CONFIG_SMP
+  return ip != NULL && ip->synchronize != NULL;
+#else
+  (void)ip;
+  return true;
+#endif
+}
+
+#ifdef CONFIG_SMP
+static os_result device_irq_check_smp_support(const os_device_desc *dev)
+{
+  uint32_t i;
+
+  for (i = 0u; i < dev->resource_count; i++)
+    {
+      const os_resource *r = &dev->resources[i];
+      if (r->kind == OS_RESOURCE_IRQ && r->provider != NULL)
+        {
+          const os_irq_provider *ip =
+            OS_CONTAINER_OF(r->provider, const os_irq_provider, base);
+          if (ip->synchronize == NULL)
+            {
+              return os_plat_res(OS_UNSUPPORTED);
+            }
+        }
+    }
+  return OS_RESULT_OK;
+}
+#endif
+
+static os_result irq_detach_one(const os_irq_provider *ip, const uint8_t *cfg)
+{
+  os_result sync_res = OS_RESULT_OK;
+  os_result att_res = OS_RESULT_OK;
+  bool had_disable = (ip->disable != NULL);
+
+  if (had_disable)
+    {
+      (void)ip->disable(ip, cfg);
+      if (ip->synchronize != NULL)
+        {
+          sync_res = ip->synchronize(ip, cfg);
+        }
+    }
+  if (ip->attach != NULL)
+    {
+      att_res = ip->attach(ip, cfg, NULL);
+    }
+  if (!had_disable && ip->synchronize != NULL)
+    {
+      sync_res = ip->synchronize(ip, cfg);
+    }
+  return att_res.code != OS_OK ? att_res : sync_res;
+}
+
 os_result os_device_irq_attach(const os_device_desc *dev,
                                uint32_t index, os_irq_listener *listener)
 {
   const os_resource *r = NULL;
   const os_irq_provider *ip;
 
+  if (os_typed_in_bad_thread_context()) return os_plat_res(OS_INVALID_CONTEXT);
   if (listener == NULL || listener->on_irq == NULL) return os_plat_res(OS_INVALID_ARGUMENT);
   OS_TRY(find_resource_at(dev, OS_RESOURCE_IRQ, index, &r));
   ip = OS_CONTAINER_OF(r->provider, const os_irq_provider, base);
-  return ip->attach != NULL ? ip->attach(ip, r->config, listener)
-                            : os_plat_res(OS_UNSUPPORTED);
+  if (ip->attach == NULL || !irq_provider_smp_supported(ip))
+    {
+      return os_plat_res(OS_UNSUPPORTED);
+    }
+  return ip->attach(ip, r->config, listener);
 }
 
 os_result os_device_irq_detach(const os_device_desc *dev, uint32_t index)
@@ -688,21 +749,115 @@ os_result os_device_irq_detach(const os_device_desc *dev, uint32_t index)
   const os_resource *r = NULL;
   const os_irq_provider *ip;
 
+  if (os_typed_in_bad_thread_context()) return os_plat_res(OS_INVALID_CONTEXT);
   OS_TRY(find_resource_at(dev, OS_RESOURCE_IRQ, index, &r));
   ip = OS_CONTAINER_OF(r->provider, const os_irq_provider, base);
-  if (ip->disable != NULL) (void)ip->disable(ip, r->config);
-  return ip->attach != NULL ? ip->attach(ip, r->config, NULL)
-                            : os_plat_res(OS_UNSUPPORTED);
+  if (ip->attach == NULL || !irq_provider_smp_supported(ip))
+    {
+      return os_plat_res(OS_UNSUPPORTED);
+    }
+  return irq_detach_one(ip, r->config);
 }
 
 os_result os_device_irq_enable(const os_device_desc *dev)
 {
+#ifndef CONFIG_SMP
   return device_res_apply_all(dev, OS_RESOURCE_IRQ);
+#else
+  uint32_t i;
+
+  if (dev == NULL) return os_plat_res(OS_INVALID_ARGUMENT);
+  if (dev->resources == NULL || dev->resource_count == 0u) return OS_RESULT_OK;
+  OS_TRY(device_irq_check_smp_support(dev));
+
+  for (i = 0u; i < dev->resource_count; i++)
+    {
+      const os_resource *r = &dev->resources[i];
+      if (r->kind == OS_RESOURCE_IRQ && r->provider != NULL)
+        {
+          os_result res = step_resource_one(r, true);
+          if (res.code != OS_OK)
+            {
+              bool can_sync = !os_typed_in_bad_thread_context();
+              uint32_t j = i;
+              while (j > 0u)
+                {
+                  const os_resource *prev = &dev->resources[--j];
+                  if (prev->kind == OS_RESOURCE_IRQ && prev->provider != NULL)
+                    {
+                      const os_irq_provider *rp =
+                        OS_CONTAINER_OF(prev->provider,
+                                        const os_irq_provider, base);
+                      if (rp->disable != NULL) (void)rp->disable(rp, prev->config);
+                      if (can_sync && rp->synchronize != NULL)
+                        {
+                          (void)rp->synchronize(rp, prev->config);
+                        }
+                    }
+                }
+              return res;
+            }
+        }
+    }
+  return OS_RESULT_OK;
+#endif
 }
 
 void os_device_irq_disable(const os_device_desc *dev)
 {
   if (dev != NULL) device_res_undo_prefix(dev, OS_RESOURCE_IRQ, dev->resource_count);
+}
+
+os_result os_device_irq_synchronize(const os_device_desc *dev, uint32_t index)
+{
+  const os_resource *r = NULL;
+  const os_irq_provider *ip;
+
+  if (os_typed_in_bad_thread_context()) return os_plat_res(OS_INVALID_CONTEXT);
+  OS_TRY(find_resource_at(dev, OS_RESOURCE_IRQ, index, &r));
+  ip = OS_CONTAINER_OF(r->provider, const os_irq_provider, base);
+  if (ip->synchronize == NULL)
+    {
+#ifdef CONFIG_SMP
+      return os_plat_res(OS_UNSUPPORTED);
+#else
+      return OS_RESULT_OK;
+#endif
+    }
+  return ip->synchronize(ip, r->config);
+}
+
+os_result os_device_irq_synchronize_all(const os_device_desc *dev)
+{
+  os_result first_err = OS_RESULT_OK;
+  uint32_t i;
+
+  if (os_typed_in_bad_thread_context()) return os_plat_res(OS_INVALID_CONTEXT);
+  if (dev == NULL) return os_plat_res(OS_INVALID_ARGUMENT);
+  if (dev->resources == NULL || dev->resource_count == 0u) return OS_RESULT_OK;
+
+#ifdef CONFIG_SMP
+  OS_TRY(device_irq_check_smp_support(dev));
+#endif
+
+  for (i = 0u; i < dev->resource_count; i++)
+    {
+      const os_resource *r = &dev->resources[i];
+      if (r->kind == OS_RESOURCE_IRQ && r->provider != NULL)
+        {
+          const os_irq_provider *ip =
+            OS_CONTAINER_OF(r->provider, const os_irq_provider, base);
+          if (ip->synchronize != NULL)
+            {
+              os_result res = ip->synchronize(ip, r->config);
+              if (res.code != OS_OK && first_err.code == OS_OK)
+                {
+                  first_err = res;
+                }
+            }
+        }
+    }
+  return first_err;
 }
 
 static void device_irq_detach_all(const os_device_desc *dev)
@@ -717,8 +872,7 @@ static void device_irq_detach_all(const os_device_desc *dev)
         {
           const os_irq_provider *ip =
             OS_CONTAINER_OF(res->provider, const os_irq_provider, base);
-          if (ip->disable != NULL) (void)ip->disable(ip, res->config);
-          if (ip->attach != NULL) (void)ip->attach(ip, res->config, NULL);
+          (void)irq_detach_one(ip, res->config);
         }
     }
 }
@@ -1714,29 +1868,45 @@ os_result os_typed_validate_window_policy_fields(uintptr_t cpu_base,
   return OS_RESULT_OK;
 }
 
+os_result os_platform_check_memory_window(uintptr_t addr,
+                                          size_t len,
+                                          uint8_t req_access,
+                                          bool full_coverage)
+{
+  const os_memory_window *windows;
+  uint32_t window_count;
+  irqstate_t irq;
+  os_result res;
+
+  irq = spin_lock_irqsave(&g_boot_lock);
+  windows = g_active_boot_desc != NULL
+              ? g_active_boot_desc->memory_windows
+              : NULL;
+  window_count = g_active_boot_desc != NULL
+                   ? g_active_boot_desc->memory_window_count
+                   : 0u;
+  res = full_coverage
+          ? os_typed_validate_cpu_span_in_windows(windows, window_count,
+                                                  addr, len, req_access)
+          : os_typed_check_cpu_span_overlap(windows, window_count,
+                                            addr, len, req_access);
+  spin_unlock_irqrestore(&g_boot_lock, irq);
+  return res;
+}
+
 #ifndef CONFIG_OS_DMA
 os_result os_dma_check_cpu_access(uintptr_t addr,
                                   size_t len,
                                   uint8_t req_access)
 {
-  const os_memory_window *windows = NULL;
-  uint32_t window_count = 0u;
-
-  windows = os_platform_memory_windows(&window_count);
-  return os_typed_check_cpu_span_overlap(windows, window_count,
-                                         addr, len, req_access);
+  return os_platform_check_memory_window(addr, len, req_access, false);
 }
 
 os_result os_dma_validate_cpu_span_access(uintptr_t addr,
                                           size_t len,
                                           uint8_t req_access)
 {
-  const os_memory_window *windows = NULL;
-  uint32_t window_count = 0u;
-
-  windows = os_platform_memory_windows(&window_count);
-  return os_typed_validate_cpu_span_in_windows(windows, window_count,
-                                               addr, len, req_access);
+  return os_platform_check_memory_window(addr, len, req_access, true);
 }
 #endif
 

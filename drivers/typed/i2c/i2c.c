@@ -499,6 +499,12 @@ static void i2c_on_last_close(os_typed_shared_bus *shared)
   os_i2c_bus *bus = bus_from_shared(shared);
   os_result sres = OS_RESULT_OK;
 
+  if (bus->dev != NULL && i2c_needs_irq(bus))
+    {
+      os_device_irq_disable(bus->dev);
+      (void)os_device_irq_synchronize_all(bus->dev);
+    }
+
   if (bus->hw != NULL && bus->hw->ops != NULL &&
       bus->hw->ops->shutdown != NULL)
     {
@@ -521,10 +527,6 @@ static void i2c_on_last_close(os_typed_shared_bus *shared)
 
   if (bus->dev != NULL)
     {
-      if (i2c_needs_irq(bus))
-        {
-          os_device_irq_disable(bus->dev);
-        }
       os_device_dma_release(bus->dev);
       os_device_clock_disable(bus->dev);
     }

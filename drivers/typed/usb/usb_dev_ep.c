@@ -48,14 +48,36 @@ static bool usb_dev_ep_gen_ready_locked(os_usb_dev_port *port,
   return slot->open_gen == ep_gen;
 }
 
+static inline bool usb_dev_slot_is_busy_locked(const os_usb_ep_slot *slot)
+{
+  return slot->xfer_active || slot->aborting != 0u ||
+         os_dma_mapping_is_active(&slot->dma);
+}
+
+static bool usb_dev_ep_teardown_busy_locked(os_typed_wait_queue *q,
+                                            uintptr_t arg)
+{
+  const usb_dev_sync_priv *priv =
+    OS_CONTAINER_OF(q, usb_dev_sync_priv, ep_stop_waiters);
+
+  (void)arg;
+  return priv->ep_teardown_active;
+}
+
 uint32_t usb_dev_ep_halt_seq_acq(const os_usb_dev_port *port, uint8_t ep_addr)
 {
   uint8_t ep_num = os_usb_ep_num(ep_addr);
+  const usb_dev_sync_priv *priv;
   const os_usb_ep_slot *slot;
 
   if (port == NULL || ep_num == 0u || ep_num >= OS_USB_DEV_MAX_ENDPOINTS ||
-      usb_dev_phase_load_acq(port) == OS_USB_DEV_PHASE_UNINIT ||
-      ep_num >= port->config.max_endpoints)
+      usb_dev_phase_load_acq(port) == OS_USB_DEV_PHASE_UNINIT)
+    {
+      return 0u;
+    }
+
+  priv = usb_dev_priv_const(port);
+  if (ep_num >= __atomic_load_n(&priv->max_endpoints_atomic, __ATOMIC_ACQUIRE))
     {
       return 0u;
     }
@@ -68,10 +90,16 @@ uint32_t usb_dev_ep_halt_seq_acq(const os_usb_dev_port *port, uint8_t ep_addr)
 void usb_dev_ep_bump_halt_seq(os_usb_dev_port *port, uint8_t ep_addr)
 {
   uint8_t ep_num = os_usb_ep_num(ep_addr);
+  const usb_dev_sync_priv *priv;
 
   if (port == NULL || ep_num == 0u || ep_num >= OS_USB_DEV_MAX_ENDPOINTS ||
-      usb_dev_phase_load_acq(port) == OS_USB_DEV_PHASE_UNINIT ||
-      ep_num >= port->config.max_endpoints)
+      usb_dev_phase_load_acq(port) == OS_USB_DEV_PHASE_UNINIT)
+    {
+      return;
+    }
+
+  priv = usb_dev_priv_const(port);
+  if (ep_num >= __atomic_load_n(&priv->max_endpoints_atomic, __ATOMIC_ACQUIRE))
     {
       return;
     }
@@ -95,7 +123,8 @@ void usb_dev_detach_slot_locked(os_usb_dev_port *port,
       *out_has_bus_ref = false;
     }
 
-  if (slot->hw_open || os_dma_mapping_is_active(&slot->dma))
+  if (slot->hw_open || slot->xfer_active || slot->aborting != 0u ||
+      os_dma_mapping_is_active(&slot->dma))
     {
       if (slot->hw_open && port->hw != NULL && port->hw->ops != NULL)
         {
@@ -105,6 +134,8 @@ void usb_dev_detach_slot_locked(os_usb_dev_port *port,
           port->hw->ops->ep_close(port->hw, addr);
         }
       slot->hw_open = false;
+      slot->xfer_active = false;
+      slot->aborting = 0u;
       slot->owner = NULL;
       slot->xfer_len = 0u;
       slot->open_gen =
@@ -217,7 +248,7 @@ os_result os_usb_dev_ep_open(os_usb_dev_port *port,
   else
     {
       slot = usb_dev_ep_slot_ptr(port, is_in, ep_num);
-      if (slot->hw_open || os_dma_mapping_is_active(&slot->dma))
+      if (slot->hw_open || usb_dev_slot_is_busy_locked(slot))
         {
           res = usb_dev_res(OS_BUSY);
         }
@@ -230,6 +261,7 @@ os_result os_usb_dev_ep_open(os_usb_dev_port *port,
                 os_typed_seq_bump_nonzero_u32_atomic(&g_usb_dev_ep_gen_seq);
               slot->owner = owner;
               slot->hw_open = true;
+              slot->xfer_active = false;
               slot->xfer_len = 0u;
               slot->open_gen = opened_gen;
               usb_dev_ep_bump_slot_halt_seq(slot);
@@ -255,8 +287,14 @@ static os_result usb_dev_ep_stop_one(os_usb_dev_port *port,
   usb_dev_sync_priv *priv;
   uint8_t ep_num = os_usb_ep_num(ep_addr);
   bool is_in = os_usb_ep_is_in(ep_addr);
+  bool in_thread = !os_typed_in_bad_thread_context();
+  const os_device_desc *sync_dev = NULL;
+  os_typed_waiter *port_wake = NULL;
   os_dma_mapping map;
   bool has_bus_ref = false;
+  bool has_port_ref = false;
+  bool inc_aborting = false;
+  os_usb_dev_phase ph;
   os_result res;
   irqstate_t flags;
 
@@ -280,10 +318,13 @@ static os_result usb_dev_ep_stop_one(os_usb_dev_port *port,
       return usb_dev_res(OS_CANCELLED);
     }
 
+  os_usb_ep_slot *slot = NULL;
   memset(&map, 0, sizeof(map));
+  res = usb_dev_res(OS_DISCONNECTED);
   priv = usb_dev_priv(port);
   flags = spin_lock_irqsave(&priv->lock);
-  if (usb_dev_phase_load_rlx(port) == OS_USB_DEV_PHASE_UNINIT)
+  ph = usb_dev_phase_load_rlx(port);
+  if (ph == OS_USB_DEV_PHASE_UNINIT)
     {
       res = usb_dev_res(OS_UNAVAILABLE);
     }
@@ -291,52 +332,149 @@ static os_result usb_dev_ep_stop_one(os_usb_dev_port *port,
     {
       res = usb_dev_res(OS_INVALID_ARGUMENT);
     }
-  else if (!usb_dev_is_connected_locked(port) ||
-           port->hw == NULL || port->hw->ops == NULL)
-    {
-      res = usb_dev_res(OS_DISCONNECTED);
-    }
   else
     {
-      os_usb_ep_slot *slot = usb_dev_ep_slot_ptr(port, is_in, ep_num);
-      if (!slot->hw_open || slot->open_gen != ep_gen)
+      slot = usb_dev_ep_slot_ptr(port, is_in, ep_num);
+      if (ph == OS_USB_DEV_PHASE_CONNECTED)
         {
-          res = usb_dev_res(OS_DISCONNECTED);
-        }
-      else if (check_seq &&
-               __atomic_load_n(&slot->halt_seq, __ATOMIC_ACQUIRE) !=
-                 expected_halt_seq)
-        {
-          res = usb_dev_res(OS_CANCELLED);
-        }
-      else
-        {
-          if (do_close)
+          if (port->hw != NULL && port->hw->ops != NULL &&
+              slot->hw_open && slot->open_gen == ep_gen)
             {
-              usb_dev_detach_slot_locked(port, is_in, ep_num, true,
-                                         &map, &has_bus_ref);
-            }
-          else
-            {
-              slot->xfer_len = 0u;
-              port->hw->ops->ep_abort(port->hw, ep_addr);
-              if (os_dma_mapping_is_active(&slot->dma) &&
-                  os_typed_drain_try_enter_locked(&priv->bus_ref))
+              if (check_seq &&
+                  __atomic_load_n(&slot->halt_seq, __ATOMIC_ACQUIRE) !=
+                    expected_halt_seq)
                 {
-                  map = slot->dma;
-                  memset(&slot->dma, 0, sizeof(slot->dma));
-                  has_bus_ref = true;
+                  res = usb_dev_res(OS_CANCELLED);
+                }
+              else
+                {
+                  bool ready_to_stop = true;
+                  if (in_thread)
+                    {
+                      if ((!do_close && slot->aborting == UINT8_MAX) ||
+                          !os_typed_drain_try_enter_locked(&priv->port_ref))
+                        {
+                          res = usb_dev_res(OS_BUSY);
+                          ready_to_stop = false;
+                        }
+                      else if (!os_typed_drain_try_enter_locked(&priv->bus_ref))
+                        {
+                          port_wake = os_typed_drain_leave_locked(&priv->port_ref);
+                          res = usb_dev_res(OS_BUSY);
+                          ready_to_stop = false;
+                        }
+                      else
+                        {
+                          has_port_ref = true;
+                          has_bus_ref = true;
+                          if (!do_close)
+                            {
+                              slot->aborting++;
+                              inc_aborting = true;
+                            }
+                          sync_dev = port->dev;
+                        }
+                    }
+                  if (ready_to_stop)
+                    {
+                      if (do_close)
+                        {
+                          usb_dev_detach_slot_locked(port, is_in, ep_num,
+                                                     !in_thread, &map,
+                                                     in_thread ? NULL
+                                                               : &has_bus_ref);
+                        }
+                      else
+                        {
+                          slot->xfer_active = false;
+                          slot->xfer_len = 0u;
+                          port->hw->ops->ep_abort(port->hw, ep_addr);
+                          if (os_dma_mapping_is_active(&slot->dma) &&
+                              (in_thread ||
+                               os_typed_drain_try_enter_locked(&priv->bus_ref)))
+                            {
+                              map = slot->dma;
+                              memset(&slot->dma, 0, sizeof(slot->dma));
+                              has_bus_ref = true;
+                            }
+                        }
+                      res = OS_RESULT_OK;
+                    }
                 }
             }
-          res = OS_RESULT_OK;
+        }
+      else if (ph == OS_USB_DEV_PHASE_STOPPING ||
+               (ph == OS_USB_DEV_PHASE_RESETTING && priv->ep_teardown_active))
+        {
+          /* A thread currently inside a serialized UDC upcall (e.g. set_config()
+           * rollback) holds priv->bus_ref, which disconnect() is waiting to drain;
+           * waiting on ep_stop_waiters here would self-deadlock.
+           */
+          bool in_upcall = in_thread && priv->upcall_depth > 0u &&
+                           priv->upcall_tid == os_typed_thread_self();
+          if (in_thread && !in_upcall && priv->ep_teardown_active &&
+              os_typed_drain_try_enter_locked(&priv->port_ref))
+            {
+              while (priv->ep_teardown_active)
+                {
+                  os_typed_wq_wait_force_locked(&priv->ep_stop_waiters,
+                                                &priv->lock, &flags, 0u,
+                                                usb_dev_ep_teardown_busy_locked,
+                                                0u);
+                }
+              port_wake = os_typed_drain_leave_locked(&priv->port_ref);
+            }
+        }
+      else if (ph == OS_USB_DEV_PHASE_RESETTING)
+        {
+          if (port->hw != NULL && port->hw->ops != NULL &&
+              slot->hw_open && slot->open_gen == ep_gen &&
+              (!check_seq ||
+               __atomic_load_n(&slot->halt_seq, __ATOMIC_ACQUIRE) ==
+                 expected_halt_seq))
+            {
+              slot->xfer_active = false;
+              slot->xfer_len = 0u;
+              port->hw->ops->ep_abort(port->hw, ep_addr);
+            }
+          if (in_thread && port->dev != NULL &&
+              os_typed_drain_try_enter_locked(&priv->port_ref))
+            {
+              sync_dev = port->dev;
+              has_port_ref = true;
+            }
         }
     }
   spin_unlock_irqrestore(&priv->lock, flags);
 
-  (void)usb_dev_dma_release(&map, false, 0u);
-  if (has_bus_ref)
+  os_typed_drain_post(port_wake);
+
+  if (sync_dev != NULL)
     {
-      os_typed_drain_leave(&priv->bus_ref, &priv->lock);
+      (void)os_device_irq_synchronize_all(sync_dev);
+    }
+  (void)usb_dev_dma_release(&map, false, 0u);
+  if (inc_aborting || has_bus_ref || has_port_ref)
+    {
+      os_typed_waiter *bus_wake = NULL;
+      os_typed_waiter *ep_port_wake = NULL;
+
+      flags = spin_lock_irqsave(&priv->lock);
+      if (inc_aborting && slot->open_gen == ep_gen && slot->aborting > 0u)
+        {
+          slot->aborting--;
+        }
+      if (has_bus_ref)
+        {
+          bus_wake = os_typed_drain_leave_locked(&priv->bus_ref);
+        }
+      if (has_port_ref)
+        {
+          ep_port_wake = os_typed_drain_leave_locked(&priv->port_ref);
+        }
+      spin_unlock_irqrestore(&priv->lock, flags);
+      os_typed_drain_post(bus_wake);
+      os_typed_drain_post(ep_port_wake);
     }
   return res;
 }
@@ -426,7 +564,7 @@ static os_result usb_dev_ep_submit(os_usb_dev_port *port,
     }
   if (!port->use_dma || len == 0u)
     {
-      if (port->use_dma && os_dma_mapping_is_active(&slot->dma))
+      if (usb_dev_slot_is_busy_locked(slot))
         {
           res = usb_dev_res(OS_BUSY);
         }
@@ -443,6 +581,7 @@ static os_result usb_dev_ep_submit(os_usb_dev_port *port,
         }
       if (res.code == OS_OK)
         {
+          slot->xfer_active = true;
           slot->xfer_len = len;
         }
       spin_unlock_irqrestore(&priv->lock, flags);
@@ -453,7 +592,7 @@ static os_result usb_dev_ep_submit(os_usb_dev_port *port,
   spin_unlock_irqrestore(&priv->lock, flags);
   return usb_dev_res(OS_UNSUPPORTED);
 #else
-  if (os_dma_mapping_is_active(&slot->dma) ||
+  if (usb_dev_slot_is_busy_locked(slot) ||
       !os_typed_drain_try_enter_locked(&priv->bus_ref))
     {
       spin_unlock_irqrestore(&priv->lock, flags);
@@ -510,7 +649,7 @@ static os_result usb_dev_ep_submit(os_usb_dev_port *port,
       {
         res = usb_dev_res(OS_UNAVAILABLE);
       }
-    else if (os_dma_mapping_is_active(&slot->dma))
+    else if (usb_dev_slot_is_busy_locked(slot))
       {
         res = usb_dev_res(OS_BUSY);
       }
@@ -524,6 +663,7 @@ static os_result usb_dev_ep_submit(os_usb_dev_port *port,
                                            info.bus_addr, len);
         if (res.code == OS_OK)
           {
+            slot->xfer_active = true;
             slot->xfer_len = 0u;
             ready = os_typed_drain_leave_locked(&priv->bus_ref);
             spin_unlock_irqrestore(&priv->lock, flags);
@@ -725,7 +865,7 @@ static void usb_dev_on_ep_done(os_usb_dev_port *port,
   uint8_t ep_num = os_usb_ep_num(ep_addr);
   os_dma_mapping map;
   os_usb_function *fn = NULL;
-  void (*cb)(os_usb_function *, uint8_t, uint32_t, os_result) = NULL;
+  void (*cb)(os_usb_function *, uint8_t, uint32_t, uint32_t, os_result) = NULL;
   os_result rel_res;
   os_result status;
   uint32_t snap_gen = 0u;
@@ -805,6 +945,12 @@ static void usb_dev_on_ep_done(os_usb_dev_port *port,
     }
   {
     os_usb_ep_slot *slot = usb_dev_ep_slot_ptr(port, is_in, ep_num);
+    if (!slot->xfer_active || slot->aborting != 0u)
+      {
+        spin_unlock_irqrestore(&priv->lock, flags);
+        goto out_leave;
+      }
+    slot->xfer_active = false;
     use_dma = port->use_dma;
     snap_gen = slot->open_gen;
     snap_xfer_len = slot->xfer_len;
@@ -824,31 +970,35 @@ static void usb_dev_on_ep_done(os_usb_dev_port *port,
     }
 
   flags = spin_lock_irqsave(&priv->lock);
-  if (status.code != OS_OK &&
-      usb_dev_phase_load_rlx(port) != OS_USB_DEV_PHASE_UNINIT)
-    {
-      usb_dev_sat_inc_ep_error_locked(port);
-    }
-  if (usb_dev_is_connected_locked(port))
+  if (usb_dev_phase_load_rlx(port) != OS_USB_DEV_PHASE_UNINIT &&
+      ep_num < port->config.max_endpoints)
     {
       os_usb_ep_slot *slot = usb_dev_ep_slot_ptr(port, is_in, ep_num);
-      if (slot->hw_open && slot->open_gen == snap_gen &&
-          slot->owner != NULL && slot->owner->parent == port &&
-          slot->owner->ops != NULL)
+      if (slot->open_gen == snap_gen && slot->aborting == 0u)
         {
-          fn = slot->owner;
-          cb = is_in ? fn->ops->on_ep_in_done : fn->ops->on_ep_out_done;
+          if (status.code != OS_OK)
+            {
+              usb_dev_sat_inc_ep_error_locked(port);
+            }
+          if (usb_dev_is_connected_locked(port) &&
+              slot->hw_open &&
+              slot->owner != NULL && slot->owner->parent == port &&
+              slot->owner->ops != NULL)
+            {
+              fn = slot->owner;
+              cb = is_in ? fn->ops->on_ep_in_done : fn->ops->on_ep_out_done;
+            }
         }
     }
   spin_unlock_irqrestore(&priv->lock, flags);
 
   if (cb != NULL)
     {
-      cb(fn, ep_addr, xferred, status);
+      cb(fn, ep_addr, snap_gen, xferred, status);
     }
 
 out_leave:
-  os_typed_drain_leave(&priv->bus_ref, &priv->lock);
+  usb_dev_bus_leave(port);
 }
 
 void os_usb_udc_on_ep_in_done(os_usb_dev_port *port,

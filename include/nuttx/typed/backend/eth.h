@@ -55,6 +55,9 @@ struct os_phy_backend
 /* All non-ISR backend callbacks and MDIO operations are serialized by the ETH
  * family mac_lock. Buffers returned by tx_begin() must remain valid across a
  * concurrent set_link() call until tx_commit() or tx_abort() completes.
+ * SMP Backend IRQ-Quiesce Contract (see platform.h): thread-context ifdown()
+ * and shutdown() MUST mask affected MAC/DMA interrupt source(s) and invoke
+ * os_device_irq_synchronize_all(dev) before returning.
  */
 typedef struct os_eth_backend_ops
 {

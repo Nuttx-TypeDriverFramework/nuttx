@@ -46,12 +46,12 @@ struct os_spi_bus
   uintptr_t dummy_tx_bus_addr;
   uintptr_t dummy_rx_bus_addr;
 
-  _Alignas(uint64_t) uint64_t sync_storage[32];
+  _Alignas(uint64_t) uint64_t sync_storage[sizeof(uintptr_t) == 4u ? 32u : 38u];
 };
 
 _Static_assert(sizeof(((struct os_spi_bus *)0)->sync_storage) ==
-                 32u * sizeof(uint64_t),
-               "os_spi_bus.sync_storage must be 256 bytes");
+                 (sizeof(uintptr_t) == 4u ? 32u : 38u) * sizeof(uint64_t),
+               "os_spi_bus.sync_storage size mismatch");
 _Static_assert((offsetof(struct os_spi_bus, sync_storage) %
                  _Alignof(uint64_t)) == 0u,
                "os_spi_bus.sync_storage must be 8-byte aligned");

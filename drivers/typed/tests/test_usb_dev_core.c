@@ -876,11 +876,13 @@ static os_result mock_fn_class_setup(os_usb_function *fn,
 
 static void mock_fn_on_ep_in_done(os_usb_function *fn,
                                   uint8_t ep_in,
+                                  uint32_t ep_gen,
                                   uint32_t xferred,
                                   os_result status)
 {
   mock_fn *m = OS_CONTAINER_OF(fn, mock_fn, base);
   (void)ep_in;
+  (void)ep_gen;
   m->ep_in_done_calls++;
   m->ep_in_last_xferred = xferred;
   m->ep_in_last_status = status;
@@ -888,11 +890,13 @@ static void mock_fn_on_ep_in_done(os_usb_function *fn,
 
 static void mock_fn_on_ep_out_done(os_usb_function *fn,
                                    uint8_t ep_out,
+                                   uint32_t ep_gen,
                                    uint32_t xferred,
                                    os_result status)
 {
   mock_fn *m = OS_CONTAINER_OF(fn, mock_fn, base);
   (void)ep_out;
+  (void)ep_gen;
   m->ep_out_done_calls++;
   m->ep_out_last_xferred = xferred;
   m->ep_out_last_status = status;

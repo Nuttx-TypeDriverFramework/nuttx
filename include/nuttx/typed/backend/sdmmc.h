@@ -91,7 +91,9 @@ typedef struct os_sdmmc_hc_backend_ops
 {
   /* 总线硬件生命周期所有权：
    * acquire_bus_hw: 开启 os_device_clock_enable(dev)，非 Poll 模式再调 os_device_irq_enable(dev)（失败回滚关时钟）；
-   * release_bus_hw: 先执行 abort_halt + power_off，再逆序配对 os_device_irq_disable(dev) + os_device_clock_disable(dev)。 */
+   *   若此前 abort_halt() 曾返回 false，acquire_bus_hw 必须持续 fail-closed 直到硬件 DPSM/DMA 确凿停机（上层会在 acquire_bus_hw 返回 OS_OK 后清除 DMA_UNQUIESCED 锁存）。
+   * release_bus_hw: 先执行 abort_halt + power_off，再逆序配对 os_device_irq_disable(dev) +
+   *   os_device_irq_synchronize_all(dev)（SMP 契约，见 platform.h）+ os_device_clock_disable(dev)。 */
   os_result (*acquire_bus_hw)(os_sdmmc_hc_backend *hc);
   void      (*release_bus_hw)(os_sdmmc_hc_backend *hc);
 
@@ -105,6 +107,10 @@ typedef struct os_sdmmc_hc_backend_ops
                                 bool *out_card_present,
                                 bool *out_write_protected);
 
+  /* Poll loops in exec_cmd / wait_busy / xfer_poll MUST check abort_flag via
+   * os_typed_abort_requested(abort_flag) (<nuttx/typed/backend/sync.h>) for
+   * SMP acquire visibility.
+   */
   os_result (*exec_cmd)(os_sdmmc_hc_backend *hc,
                         os_sdmmc_cmd *cmd,
                         os_deadline deadline,
@@ -143,7 +149,20 @@ typedef struct os_sdmmc_hc_backend_ops
                         uint32_t data_timeout_ms,
                         os_deadline deadline);
 
-  void      (*abort_halt)(os_sdmmc_hc_backend *hc);
+  /* SMP Backend IRQ-Quiesce & DMA-Stop Contract (see platform.h):
+   * - abort_halt / release_bus_hw / deinit_hw (thread context only): MUST mask
+   *   affected hardware interrupt source(s) and invoke
+   *   os_device_irq_synchronize_all(dev) before returning (deinit_hw MUST also
+   *   quiesce idle-slot card-detect IRQ even when was_acquired == false).
+   * - abort_halt returns true iff hardware DPSM/DMA is provably stopped and
+   *   safe for DMA unmapping/buffer reuse; returning false instructs the common
+   *   layer to fail closed and withhold DMA mapping release to prevent DMA UAF,
+   *   and requires acquire_bus_hw() to fail closed until hardware is provably
+   *   idle (common open clears DMA_UNQUIESCED once acquire_bus_hw returns OS_OK).
+   * - wake_waiters (ISR-callable / spinlock-safe): strictly non-blocking; MUST
+   *   NOT invoke os_device_irq_synchronize_all(dev).
+   */
+  bool      (*abort_halt)(os_sdmmc_hc_backend *hc);
   void      (*wake_waiters)(os_sdmmc_hc_backend *hc);
   void      (*deinit_hw)(os_sdmmc_hc_backend *hc);
 } os_sdmmc_hc_backend_ops;
@@ -167,7 +186,7 @@ struct os_sdmmc_slot
   bool                  supports_cmd23;     /* SCR CMD23 位或 eMMC 原生支持 */
   bool                  emmc_supports_trim; /* EXT_CSD SEC_FEATURE_SUPPORT bit 4 */
   volatile bool         abort_requested;
-  _Alignas(uint64_t) uint64_t sync_storage[16];
+  _Alignas(uint64_t) uint64_t sync_storage[sizeof(uintptr_t) == 4u ? 16u : 22u];
   _Alignas(64) uint8_t  ctrl_scratch[512];  /* 64B 对齐控制面缓冲（SCR 8B / CMD6 64B / EXT_CSD 512B） */
 };
 
@@ -179,8 +198,8 @@ _Static_assert(_Alignof(struct os_sdmmc_slot) >= 64u,
 _Static_assert((offsetof(struct os_sdmmc_slot, ctrl_scratch) % 64u) == 0u,
                "os_sdmmc_slot.ctrl_scratch must be 64-byte aligned");
 _Static_assert(sizeof(((struct os_sdmmc_slot *)0)->sync_storage) ==
-               16u * sizeof(uint64_t),
-               "os_sdmmc_slot.sync_storage must be 16 uint64_t words");
+               (sizeof(uintptr_t) == 4u ? 16u : 22u) * sizeof(uint64_t),
+               "os_sdmmc_slot.sync_storage size mismatch");
 _Static_assert((offsetof(struct os_sdmmc_slot, sync_storage) %
                 _Alignof(uint64_t)) == 0u,
                "os_sdmmc_slot.sync_storage must be uint64_t aligned");

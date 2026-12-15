@@ -20,12 +20,12 @@ struct os_adc_dev
   os_adc_family_config_t  config;
   uint32_t                sample_count;
   uint32_t                error_count;
-  _Alignas(uint64_t) uint64_t sync_storage[16];
+  _Alignas(uint64_t) uint64_t sync_storage[sizeof(uintptr_t) == 4u ? 16u : 22u];
 };
 
 _Static_assert(sizeof(((struct os_adc_dev *)0)->sync_storage) ==
-                 16u * sizeof(uint64_t),
-               "os_adc_dev.sync_storage must be 128 bytes");
+                 (sizeof(uintptr_t) == 4u ? 16u : 22u) * sizeof(uint64_t),
+               "os_adc_dev.sync_storage size mismatch");
 _Static_assert((offsetof(struct os_adc_dev, sync_storage) %
                  _Alignof(uint64_t)) == 0u,
                "os_adc_dev.sync_storage must be 8-byte aligned");

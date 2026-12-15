@@ -229,7 +229,8 @@ os_result sdmmc_init_sd(os_sdmmc_slot *slot, os_deadline deadline,
                                  OS_SDMMC_TIMING_HS, false));
         }
       else if (res.code != OS_OK &&
-               (cmd.resp[0] & SDMMC_R1_ILLEGAL_COMMAND) == 0u)
+               ((cmd.resp[0] & SDMMC_R1_ILLEGAL_COMMAND) == 0u ||
+                sdmmc_flag_test(slot, SDMMC_FLAG_DMA_UNQUIESCED)))
         {
           return res;
         }

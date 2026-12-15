@@ -28,7 +28,7 @@ typedef struct block_listener_ctx
 } block_listener_ctx;
 
 os_typed_registry g_block_registry = OS_TYPED_REGISTRY_INIT;
-static spinlock_t g_block_reset_hooks_lock = SP_UNLOCKED;
+static spinlock_t g_block_reset_hooks_lock = OS_TYPED_SPINLOCK_STATIC_INIT;
 static os_block_reset_hook *g_block_reset_hooks_head;
 static os_typed_drain_ref g_block_reset_hooks_active;
 static bool g_block_reset_hooks_walker_valid;
@@ -1089,7 +1089,8 @@ os_result block_resolve_device_to_port(const os_device_desc *dev,
     {
       return block_res(OS_TYPE_MISMATCH);
     }
-  if (dev->state != OS_DEVICE_STATE_READY || dev->runtime == NULL)
+  if (os_device_state_load_acq(dev) != OS_DEVICE_STATE_READY ||
+      dev->runtime == NULL)
     {
       return block_res(OS_UNAVAILABLE);
     }

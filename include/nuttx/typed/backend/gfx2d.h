@@ -50,6 +50,9 @@ typedef struct os_gfx2d_backend_ops
 {
   /* Thread context, serialized under lifecycle_lock (open_count 0->1 / 1->0).
    * Optional (may be NULL for backends with no session clock/power state).
+   * SMP Backend IRQ-Quiesce Contract (see platform.h): session_close() MUST
+   * mask affected hardware IRQ source(s) and invoke
+   * os_device_irq_synchronize_all(dev) before returning.
    */
   os_result (*session_open)(os_gfx2d_backend *backend);
   void      (*session_close)(os_gfx2d_backend *backend);
@@ -72,7 +75,10 @@ typedef struct os_gfx2d_backend_ops
 
   /* Required, thread context ONLY, NO spinlock held, IRQs enabled:
    * stop any in-flight hardware op, quiesce completion callbacks, and clear
-   * hardware status flags. Return OS_TIMEOUT if the engine fails to stop.
+   * hardware status flags. Per SMP Backend IRQ-Quiesce Contract (platform.h),
+   * MUST mask affected hardware IRQ source(s) and invoke
+   * os_device_irq_synchronize_all(dev) before returning. Return OS_TIMEOUT if
+   * the engine fails to stop.
    */
   os_result (*abort_hw)(os_gfx2d_backend *backend);
 } os_gfx2d_backend_ops;

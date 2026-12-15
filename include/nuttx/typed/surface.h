@@ -141,6 +141,10 @@ typedef struct os_surface_spec
  * row-band coherency tracking ([_cpu_dirty_y0, _cpu_dirty_y1) disjoint from
  * [_hw_dirty_y0, _hw_dirty_y1)). Hardware bus addresses are resolved per master
  * at submission time via os_dma_resolve_range().
+ *
+ * SMP Ownership Contract: mutable value-typed os_surface handles (_map_state,
+ * _cpu_dirty_y*, _hw_dirty_y*) are strictly single-owner / caller-serialized
+ * across map, unmap, dirty-tracking, sync, and display/gfx2d submission calls.
  */
 typedef struct os_surface
 {

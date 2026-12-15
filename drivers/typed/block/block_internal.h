@@ -166,7 +166,7 @@ static inline bool block_is_port_ready_locked(const os_block_port *port)
          port->hw != NULL &&
          port->hw->ops != NULL &&
          port->dev != NULL &&
-         port->dev->state == OS_DEVICE_STATE_READY;
+         os_device_state_load_acq(port->dev) == OS_DEVICE_STATE_READY;
 }
 
 static inline bool block_is_port_ready_epoch_locked(const os_block_port *port,
